@@ -76,7 +76,8 @@ pub struct JxlEncodeOptions {
     pub quality: Option<f32>,
     /// Bit-exact lossless mode (`true` forces `q_step = 1`).
     pub lossless: bool,
-    /// Whether the first extra channel (`channel 1` for 2-ch, `channel 3` for 4+-ch) is an
+    /// Whether the last extra channel (`channel == num_channels - 1`, e.g. `channel 1` for 2-ch
+    /// `LA`, `channel 3` for 4-ch `RGBA`, or trailing mask on `N+1`-band scientific rasters) is an
     /// unassociated straight-alpha channel (`ExtraChannelType::Alpha { alpha_associated: false }`).
     pub has_alpha: bool,
 }
@@ -2045,20 +2046,121 @@ fn prequantize_visual_u8_channels(
     out
 }
 
+/// Compare `SelfCorrecting` vs `Gradient` on 16 active contiguous rows of a `Float32` bitcast plane,
+/// accumulating bit costs only on finite same-sign interior pixels (matching `finite_interior` leaves).
+fn prefers_self_correcting_f32(plane: &[i32], width: u32, height: u32) -> bool {
+    const NEG_FIN_MAX: i32 = -8_388_609;
+    const POS_FIN_MAX: i32 = 0x7F7F_FFFF;
+    let is_pos_fin = |v: i32| (0..=POS_FIN_MAX).contains(&v);
+    let is_neg_fin = |v: i32| v <= NEG_FIN_MAX;
+
+    let w = width as usize;
+    let h = height as usize;
+    if w < 8 || h < 8 {
+        return false;
+    }
+    let mut start_y = 0usize;
+    while start_y + 8 < h {
+        let r = &plane[start_y * w..(start_y + 1) * w];
+        if r.iter().any(|&v| is_pos_fin(v) || is_neg_fin(v)) && r.iter().any(|&v| v != r[0]) {
+            break;
+        }
+        start_y += 1;
+    }
+    let end_y = (start_y + 16).min(h);
+    let mut st_grad = ChannelPredictorState::new(width, false);
+    let mut st_sc = ChannelPredictorState::new(width, true);
+    let mut grad_bits = 0u64;
+    let mut sc_bits = 0u64;
+    let mut counted = 0u32;
+
+    for y in start_y..end_y {
+        let row = y * w;
+        for x in 0..w {
+            let v = plane[row + x];
+            let (pg, _) = st_grad.step_properties(0);
+            let pred_g = st_grad.predict(PredictorId::Gradient, None);
+            st_grad.record(pg[9], None, v);
+
+            let (ps, sp) = st_sc.step_properties(0);
+            let pred_s = st_sc.predict(PredictorId::SelfCorrecting, sp);
+            st_sc.record(ps[9], sp, v);
+
+            let n = ps[6];
+            let w_nb = ps[7];
+            let same_sign_finite = (is_pos_fin(n) && is_pos_fin(w_nb) && is_pos_fin(v))
+                || (is_neg_fin(n) && is_neg_fin(w_nb) && is_neg_fin(v));
+            if same_sign_finite {
+                grad_bits += residual_bit_cost(v.wrapping_sub(pred_g));
+                sc_bits += residual_bit_cost(v.wrapping_sub(pred_s));
+                counted += 1;
+            }
+        }
+    }
+    counted >= 64 && sc_bits * 200 < grad_bits * 198
+}
+
 /// Build the `Float32` NaN / Sign / Multi-scale Smoothness subtree for a single channel
-/// (`7` clusters `0..=6`, multiplier `mul`).
+/// (`7` clusters `0..=6`, multiplier `mul`, finite interior predictor `interior_pred`).
 ///
 /// Signed `i32` intervals of IEEE-754 `f32::to_bits() as i32`:
 /// - `i32::MIN ..= -8_388_609`: negative finite (including `-0.0`)
 /// - `-8_388_608 ..= -1`: `-Inf` and negative `NaN`
 /// - `0 ..= 2_139_095_039` (`0x7F7F_FFFF`): positive finite (including `+0.0`)
 /// - `2_139_095_040 ..= i32::MAX`: `+Inf` and positive `NaN`
-fn build_float32_channel_subtree(mul: u32) -> MaTreeNode {
+fn build_float32_channel_subtree(mul: u32, interior_pred: PredictorId) -> MaTreeNode {
     const NEG_FIN_MAX: i32 = -8_388_609;
     const POS_FIN_MAX: i32 = 0x7F7F_FFFF;
 
-    // 5-bucket variance ladder on `prop 10 = W - NW` (`|W - NW|` bands: <=16, <=512, <=16384, <=524288, >524288)
-    let finite_interior = {
+    let finite_interior = if interior_pred == PredictorId::SelfCorrecting {
+        // 5-bucket WP `max_error` (`prop 15`, scaled by `<< 3`) variance ladder:
+        // <= 256 (32 ULPs), <= 4096 (512 ULPs), <= 65536 (8192 ULPs), <= 1048576 (131k ULPs), > 131k ULPs.
+        let band_0_1 = MaTreeNode::decision(
+            15,
+            256,
+            MaTreeNode::leaf(3, interior_pred, mul),
+            MaTreeNode::decision(
+                15,
+                -257,
+                MaTreeNode::leaf(2, interior_pred, mul),
+                MaTreeNode::leaf(3, interior_pred, mul),
+            ),
+        );
+        let band_2 = MaTreeNode::decision(
+            15,
+            4096,
+            MaTreeNode::leaf(4, interior_pred, mul),
+            MaTreeNode::decision(
+                15,
+                -4097,
+                band_0_1,
+                MaTreeNode::leaf(4, interior_pred, mul),
+            ),
+        );
+        let band_3 = MaTreeNode::decision(
+            15,
+            65_536,
+            MaTreeNode::leaf(5, interior_pred, mul),
+            MaTreeNode::decision(
+                15,
+                -65_537,
+                band_2,
+                MaTreeNode::leaf(5, interior_pred, mul),
+            ),
+        );
+        MaTreeNode::decision(
+            15,
+            1_048_576,
+            MaTreeNode::leaf(6, interior_pred, mul),
+            MaTreeNode::decision(
+                15,
+                -1_048_577,
+                band_3,
+                MaTreeNode::leaf(6, interior_pred, mul),
+            ),
+        )
+    } else {
+        // 5-bucket variance ladder on `prop 10 = W - NW` (`|W - NW|` bands: <=16, <=512, <=16384, <=524288, >524288)
         let ultra_or_smooth = MaTreeNode::decision(
             10,
             16,
@@ -2416,7 +2518,14 @@ fn encode_subimage(
                 });
             } else {
                 let tz = channel_trailing_zeros(&pl.samples);
-                ch_trees.push(build_float32_channel_subtree(1u32 << tz));
+                let interior_pred = if tz == 0
+                    && prefers_self_correcting_f32(&pl.samples, pl.width, pl.height)
+                {
+                    PredictorId::SelfCorrecting
+                } else {
+                    PredictorId::Gradient
+                };
+                ch_trees.push(build_float32_channel_subtree(1u32 << tz, interior_pred));
             }
         }
         build_channel_dispatch_tree(&ch_trees)
@@ -3697,7 +3806,11 @@ mod tests {
         for (i, px) in rgba.chunks_exact(4).enumerate() {
             assert_eq!(a[i], px[3], "alpha must stay 100% lossless in near-lossless mode");
             if px[3] == 0 {
-                assert!(r[i] <= 3 && g[i] <= 3 && b[i] <= 3);
+                assert_eq!(
+                    (r[i], g[i], b[i]),
+                    (0, 0, 0),
+                    "transparent pixel {i} must stay exact 0 in near-lossless mode"
+                );
             } else {
                 // q=75 -> q_step = 6 -> max quantization error <= 3
                 assert!(r[i].abs_diff(px[0]) <= 3, "r diff at {i}: {} vs {}", r[i], px[0]);
