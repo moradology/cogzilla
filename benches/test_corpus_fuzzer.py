@@ -9,9 +9,23 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import corpus_fuzzer as cf  # noqa: E402
+
+
+def _make_minimal_png_bytes() -> bytes:
+    """Build a structurally valid minimal 1x1 PNG (signature + IHDR + IDAT + IEND)."""
+    import zlib
+
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
 
 
 def _make_bigtiff_bytes() -> bytes:
@@ -107,6 +121,91 @@ class TiffFingerprintingTests(unittest.TestCase):
             got, _ = cf.fingerprint_tiff(p)
             self.assertEqual(got, sig)
 
+    def test_int8_signed_byte_shrinker_does_not_crash(self):
+        sig = cf.TiffSignature(
+            compression="DEFLATE",
+            predictor=2,
+            sample_format="int",
+            bits_per_sample=8,
+            photometric="MINISBLACK",
+            planar_config="CONTIG",
+            extra_samples="none",
+            mask_layout="nodata",
+            overview_ratios=(2,),
+            crs_family="epsg:4326",
+            geotransform_type="north_up",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "int8.tif"
+            cf.write_minimal_geotiff(p, sig, size=64, nodata=-128)
+            got, _ = cf.fingerprint_tiff(p)
+            self.assertEqual(got, sig)
+
+    def test_classic_tiff_subifd_type_13_decoded(self):
+        # Main IFD at offset 8 with SubIFDs tag 330 using TIFF type 13 (IFD) pointing to a 32x32 overview.
+        sub_ifd_off = 8 + 2 + 5 * 12 + 4
+        main_entries = [
+            (256, 4, 1, struct.pack("<I", 64)),
+            (257, 4, 1, struct.pack("<I", 64)),
+            (258, 3, 1, struct.pack("<H", 8)),
+            (259, 3, 1, struct.pack("<H", 1)),
+            (330, 13, 1, struct.pack("<I", sub_ifd_off)),  # type 13 = IFD
+        ]
+        sub_entries = [
+            (254, 4, 1, struct.pack("<I", 1)),  # reduced-res overview
+            (256, 4, 1, struct.pack("<I", 32)),
+            (257, 4, 1, struct.pack("<I", 32)),
+        ]
+        hdr = b"II" + struct.pack("<HI", 42, 8)
+        raw = hdr + cf._pack_ifd_block(main_entries, 8, 0) + cf._pack_ifd_block(sub_entries, sub_ifd_off, 0)
+        sig, _ = cf.fingerprint_tiff(raw)
+        self.assertEqual(sig.overview_ratios, (2,))
+
+    def test_bigtiff_header_validation_and_ifd_tag_count_cap(self):
+        # Invalid offset_size (4 instead of 8)
+        bad_hdr = b"II" + struct.pack("<HHHQ", 43, 4, 0, 16)
+        with self.assertRaises(ValueError):
+            cf.fingerprint_tiff(bad_hdr)
+
+        # Invalid reserved != 0
+        bad_res = b"II" + struct.pack("<HHHQ", 43, 8, 1, 16)
+        with self.assertRaises(ValueError):
+            cf.fingerprint_tiff(bad_res)
+
+        # Huge BigTIFF IFD tag count exceeds MAX_IFD_TAGS
+        huge_count = b"II" + struct.pack("<HHHQ", 43, 8, 0, 16) + struct.pack("<Q", 999_999_999)
+        with self.assertRaises(ValueError):
+            cf.fingerprint_tiff(huge_count)
+
+    def test_http_byte_source_validates_206_content_range_and_caps_200(self):
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes, headers: dict[str, str]):
+                self.status = status
+                self._body = body
+                self.headers = headers
+
+            def read(self, n: int = -1) -> bytes:
+                return self._body if n < 0 else self._body[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+        # Mismatched Content-Range start on 206 must fail
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp(206, b"abcdef", {"Content-Range": "bytes 10-15/100"})):
+            with cf._ByteSource("https://example.invalid/test.tif", header_prefetch=8) as src:
+                with self.assertRaises(ValueError):
+                    src.read_at(0, 4)
+
+        # 200 OK slices cleanly within cap, and rejects offset >= MAX_FALLBACK_HTTP_BYTES
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp(200, b"0123456789ABCDEF", {})):
+            with cf._ByteSource("https://example.invalid/test.tif", header_prefetch=8) as src:
+                self.assertEqual(src.read_at(8, 4), b"89AB")
+                with self.assertRaises(ValueError):
+                    src.read_at(cf.MAX_FALLBACK_HTTP_BYTES, 4)
+
 
 class ZarrFingerprintingTests(unittest.TestCase):
     def test_zarr_v3_sharded_3d_noleap_lon_0_360(self):
@@ -146,6 +245,57 @@ class ZarrFingerprintingTests(unittest.TestCase):
             got, meta = cf.fingerprint_zarr(store)
             self.assertEqual(got, sig)
             self.assertEqual(meta["variable"], "pr")
+
+    def test_zarr_v2_filters_and_v3_chunk_key_encoding_and_path_traversal(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Path traversal in write_minimal_zarr must be sanitized inside out_dir
+            sig = cf.ZarrSignature(
+                zarr_format=3,
+                codec_pipeline=("bytes", "gzip"),
+                chunk_order="C",
+                sharding="none",
+                dim_count=2,
+                coord_monotonicity="desc_y_asc_x",
+                calendar="none",
+                fill_value_kind="nan",
+            )
+            store = root / "safe_store.zarr"
+            cf.write_minimal_zarr(store, sig, variable="../../etc/passwd")
+            self.assertFalse((root / "etc").exists())
+            self.assertTrue((store / "passwd" / "zarr.json").is_file())
+
+            # 2. Zarr v3 dot-separated chunk_key_encoding on coordinates
+            v3_dot = root / "v3_dot.zarr"
+            (v3_dot / "x").mkdir(parents=True)
+            (v3_dot / "y").mkdir(parents=True)
+            (v3_dot / "data").mkdir(parents=True)
+            (v3_dot / "zarr.json").write_text(json.dumps({"zarr_format": 3, "node_type": "group"}))
+            (v3_dot / "data" / "zarr.json").write_text(json.dumps({
+                "zarr_format": 3, "node_type": "array", "shape": [2, 2], "data_type": "float32",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0.0,
+            }))
+            for cname, vals in (("x", [10.0, 20.0]), ("y", [50.0, 40.0])):
+                (v3_dot / cname / "zarr.json").write_text(json.dumps({
+                    "zarr_format": 3, "node_type": "array", "shape": [2], "data_type": "float64",
+                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "."}},
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
+                }))
+                (v3_dot / cname / "c.0").write_bytes(struct.pack("<2d", *vals))
+            got_v3, _ = cf.fingerprint_zarr(v3_dot)
+            self.assertEqual(got_v3.coord_monotonicity, "desc_y_asc_x")
+
+            # 3. Zarr v2 filters + compressor captured in codec_pipeline
+            v2_flt = root / "v2_flt.zarr"
+            v2_flt.mkdir()
+            (v2_flt / ".zarray").write_text(json.dumps({
+                "zarr_format": 2, "shape": [4, 4], "chunks": [2, 2], "dtype": "<i4",
+                "filters": [{"id": "delta", "dtype": "<i4"}],
+                "compressor": {"id": "blosc", "cname": "zstd"},
+                "fill_value": -9999, "order": "C",
+            }))
+            got_v2, _ = cf.fingerprint_zarr(v2_flt)
+            self.assertEqual(got_v2.codec_pipeline, ("delta", "blosc:zstd"))
 
 
 class DiscoveryAndNoveltyRankerTests(unittest.TestCase):
@@ -256,6 +406,10 @@ class DiscoveryAndNoveltyRankerTests(unittest.TestCase):
         ranked7 = cf.rank_by_novelty(all_cands, max_select=7)
         self.assertFalse(ranked7[-1].new_tuple)
         self.assertEqual(ranked7[-1].novelty_score, 0.0)
+
+        # Tie-breaking is deterministic under input reversal
+        ranked_rev = cf.rank_by_novelty(list(reversed(all_cands)), max_select=6)
+        self.assertEqual([r.candidate.url for r in ranked], [r.candidate.url for r in ranked_rev])
 
     def test_discover_local_dir_and_manifest(self):
         with tempfile.TemporaryDirectory() as td:
@@ -374,7 +528,7 @@ class DifferentialOracleAndShrinkerTests(unittest.TestCase):
             self.assertEqual(s["errors_5xx"], 1)
             self.assertEqual(s["shrunk_fixtures"], 2)
 
-            # Verify shrunk fixtures exist, are valid, and preserve their signatures
+            # Verify shrunk fixtures exist, are valid, preserve their signatures, and record reproduction status
             for rec in report["shrunk_fixtures"]:
                 fpath = Path(rec["fixture"])
                 mpath = Path(rec["metadata"])
@@ -382,6 +536,8 @@ class DifferentialOracleAndShrinkerTests(unittest.TestCase):
                 self.assertTrue(mpath.exists())
                 meta = json.loads(mpath.read_text(encoding="utf-8"))
                 self.assertEqual(meta["approximated_dimensions"], {})
+                self.assertIn("reproduced", meta)
+                self.assertIn(meta["verification"], ("verified", "synthetic_only"))
                 if fpath.suffix == ".tif":
                     re_sig, re_meta = cf.fingerprint_tiff(fpath)
                     self.assertEqual(re_sig, tif_sig)
@@ -389,6 +545,70 @@ class DifferentialOracleAndShrinkerTests(unittest.TestCase):
                 else:
                     re_sig, _ = cf.fingerprint_zarr(fpath)
                     self.assertEqual(re_sig, zarr_sig)
+
+    def test_no_false_passes_and_zarr_variable_forwarding_and_shrink_resilience(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            z_sig = cf.ZarrSignature(
+                zarr_format=3,
+                codec_pipeline=("bytes", "gzip"),
+                chunk_order="C",
+                sharding="none",
+                dim_count=2,
+                coord_monotonicity="desc_y_asc_x",
+                calendar="none",
+                fill_value_kind="nan",
+            )
+            zpath = root / "multi.zarr"
+            cf.write_minimal_zarr(zpath, z_sig, variable="tas")
+            cands = cf.discover_local_dir(root)
+            ranked = cf.rank_by_novelty(cands)
+
+            # 1. Valid payloads with NO reference oracle must be marked 'unverified', never 'pass'
+            seen_urls: list[str] = []
+            valid_png = _make_minimal_png_bytes()
+
+            def ok_no_ref(url: str):
+                seen_urls.append(url)
+                if "/bounds" in url:
+                    return 200, json.dumps({"bounds": [-122.4, 37.5, -122.0, 37.9]}).encode(), {"content-type": "application/json"}
+                if "/statistics" in url:
+                    return 200, json.dumps({"b1": {"min": 0.0, "max": 10.0, "mean": 5.0}}).encode(), {"content-type": "application/json"}
+                return 200, valid_png, {"content-type": "image/png"}
+
+            rep_unv = cf.run_differential_checks(ranked, cogzilla_url="http://cw", http_get=ok_no_ref)
+            self.assertEqual(rep_unv["summary"]["passes"], 0)
+            self.assertEqual(rep_unv["summary"]["unverified"], 3)
+            self.assertEqual(rep_unv["summary"]["divergences"], 0)
+            self.assertTrue(all("variable=tas" in u for u in seen_urls))
+
+            # 2. Empty {} bounds, empty {} stats, and 4-byte PNG stub must all be flagged as divergences
+            def bad_payloads(url: str):
+                if "/bounds" in url:
+                    return 200, b"{}", {"content-type": "application/json"}
+                return 200, b"\x89PNG", {"content-type": "image/png"}
+
+            rep_bad = cf.run_differential_checks(ranked, cogzilla_url="http://cw", http_get=bad_payloads)
+            self.assertEqual(rep_bad["summary"]["divergences"], 1)
+            self.assertEqual(rep_bad["summary"]["passes"], 0)
+
+            # 3. Shrinker exception must not abort the report
+            with mock.patch.object(cf, "shrink_failing_candidate", side_effect=RuntimeError("disk full")):
+                rep_err = cf.run_differential_checks(
+                    ranked,
+                    cogzilla_url="http://cw",
+                    shrink_dir=root / "shrunk_fail",
+                    http_get=bad_payloads,
+                )
+            self.assertEqual(rep_err["summary"]["divergences"], 1)
+            self.assertIn("shrink_error", rep_err["results"][0]["detail"])
+
+    def test_cli_oracle_mode_exits_nonzero_on_empty_corpus(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc_fail = cf.main(["--local-dir", td, "--cogzilla-url", "http://127.0.0.1:9999"])
+            self.assertEqual(rc_fail, 1)
+            rc_allow = cf.main(["--local-dir", td, "--cogzilla-url", "http://127.0.0.1:9999", "--allow-empty"])
+            self.assertEqual(rc_allow, 0)
 
     def test_cli_offline_discovery_and_json_report(self):
         with tempfile.TemporaryDirectory() as td:

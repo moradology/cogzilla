@@ -62,7 +62,7 @@ jobs:
       - name: Run novelty-ranked corpus fuzzer
         env:
           MAX_SELECT: ${{ inputs.max_select || '20' }}
-          DISCOVER_PUBLIC: ${{ inputs.discover_public == false && 'false' || 'true' }}
+          DISCOVER_PUBLIC: ${{ (github.event_name == 'schedule' || inputs.discover_public) && 'true' || 'false' }}
           EXTRA_STAC_URL: ${{ inputs.stac_url || '' }}
         run: |
           set -o pipefail

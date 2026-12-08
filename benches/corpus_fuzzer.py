@@ -110,10 +110,14 @@ TIFF_TYPE_SIZES: dict[int, int] = {
     10: 8,  # SRATIONAL
     11: 4,  # FLOAT
     12: 8,  # DOUBLE
+    13: 4,  # IFD (Classic TIFF SubIFD offset)
     16: 8,  # LONG8
     17: 8,  # SLONG8
     18: 8,  # IFD8
 }
+
+MAX_IFD_TAGS = 1024
+MAX_FALLBACK_HTTP_BYTES = 4 * 1024 * 1024  # 4 MiB cap when server ignores HTTP Range
 
 # Curated public STAC catalogs & open geospatial endpoints (used only when --discover-public is passed)
 DEFAULT_PUBLIC_CATALOGS: tuple[dict[str, Any], ...] = (
@@ -361,7 +365,25 @@ class _ByteSource:
                     headers={"Range": f"bytes={page_start}-{page_end}"},
                 )
                 with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                    page = resp.read()
+                    status = getattr(resp, "status", 200)
+                    if status == 206:
+                        cr = resp.headers.get("Content-Range", "")
+                        m = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr.strip())
+                        if m is None or int(m.group(1)) != page_start:
+                            raise ValueError(
+                                f"Unexpected Content-Range {cr!r} for requested start {page_start}"
+                            )
+                        page = resp.read(self._page_size)
+                    elif status == 200:
+                        if page_start >= MAX_FALLBACK_HTTP_BYTES:
+                            raise ValueError(
+                                f"Remote server ignored Range request (200 OK) at offset {page_start} "
+                                f">= {MAX_FALLBACK_HTTP_BYTES} byte cap"
+                            )
+                        capped = resp.read(min(MAX_FALLBACK_HTTP_BYTES, page_end + 1))
+                        page = capped[page_start : page_end + 1]
+                    else:
+                        raise ValueError(f"Unexpected HTTP status {status} for Range request")
                 self._cache[page_idx] = page
             rel = pos - page_start
             if rel >= len(page):
@@ -437,6 +459,8 @@ def _parse_ifd(src: _ByteSource, offset: int, endian: str, bigtiff: bool) -> tup
         if len(cnt_bytes) < 8:
             return tags, 0
         count = struct.unpack(endian + "Q", cnt_bytes)[0]
+        if count > MAX_IFD_TAGS:
+            raise ValueError(f"BigTIFF IFD tag count {count} exceeds safety cap {MAX_IFD_TAGS}")
         entry_size = 20
         entries_raw = src.read_at(offset + 8, count * entry_size + 8)
         if len(entries_raw) < count * entry_size + 8:
@@ -447,6 +471,8 @@ def _parse_ifd(src: _ByteSource, offset: int, endian: str, bigtiff: bool) -> tup
         if len(cnt_bytes) < 2:
             return tags, 0
         count = struct.unpack(endian + "H", cnt_bytes)[0]
+        if count > MAX_IFD_TAGS:
+            raise ValueError(f"TIFF IFD tag count {count} exceeds safety cap {MAX_IFD_TAGS}")
         entry_size = 12
         entries_raw = src.read_at(offset + 2, count * entry_size + 4)
         if len(entries_raw) < count * entry_size + 4:
@@ -502,6 +528,7 @@ def _decode_tiff_value(raw: bytes, tag_type: int, count: int, endian: str) -> An
         9: "i",
         11: "f",
         12: "d",
+        13: "I",
         16: "Q",
         17: "q",
         18: "Q",
@@ -617,6 +644,9 @@ def fingerprint_tiff(
             bigtiff = True
             if len(hdr) < 16:
                 raise ValueError("Truncated BigTIFF header (< 16 bytes)")
+            offset_size, reserved = struct.unpack(endian + "HH", hdr[4:8])
+            if offset_size != 8 or reserved != 0:
+                raise ValueError(f"Invalid BigTIFF header: offset_size={offset_size}, reserved={reserved}")
             first_ifd = struct.unpack(endian + "Q", hdr[8:16])[0]
         else:
             raise ValueError(f"Unsupported TIFF version: {version}")
@@ -877,7 +907,16 @@ def _decode_small_1d_coord_v3(root: str | Path, name: str, zmeta: Mapping[str, A
     sfmt = fmt_map.get(dt)
     if sfmt is None:
         return None
-    raw = _read_store_bytes(root, f"{name}/c/0")
+    cke = zmeta.get("chunk_key_encoding") or {}
+    cke_name = str(cke.get("name", "default"))
+    cke_sep = str((cke.get("configuration") or {}).get("separator", "/"))
+    if cke_name == "v2":
+        chunk_rel = f"{name}/0"
+    else:
+        chunk_rel = f"{name}/c{cke_sep}0"
+    raw = _read_store_bytes(root, chunk_rel)
+    if raw is None and chunk_rel != f"{name}/c/0":
+        raw = _read_store_bytes(root, f"{name}/c/0")
     if raw is None:
         return None
     codecs = zmeta.get("codecs") or []
@@ -1333,7 +1372,7 @@ def rank_by_novelty(
         if not remaining:
             break
         best_idx = 0
-        best_key: tuple[float, str, str] | None = None
+        best_key: tuple[float, str, str, str, str] | None = None
         best_info: tuple[float, bool, tuple[str, ...], list[tuple[str, str]], list[tuple[tuple[str, str], tuple[str, str]]]] | None = None
 
         min_kind_count = min(kind_counts.values())
@@ -1351,7 +1390,7 @@ def rank_by_novelty(
             if kind_counts.get(cand.kind, 0) == min_kind_count and new_tuple:
                 score += 0.25
 
-            sort_key = (-score, cand.signature.fingerprint_hash(), cand.url)
+            sort_key = (-score, cand.signature.fingerprint_hash(), cand.source, cand.name, cand.url)
             if best_key is None or sort_key < best_key:
                 best_key = sort_key
                 best_idx = idx
@@ -1472,9 +1511,12 @@ def _make_sample_tile_bytes(
         fmt = {8: "<B", 16: "<H", 32: "<I", 64: "<Q"}[bps]
 
     def pixel_val(x: int, y: int, s: int) -> Any:
-        v = (x * 3 + y * 5 + s * 17) % 200 + 10
         if sample_format == "ieee_float":
+            v = (x * 3 + y * 5 + s * 17) % 200 + 10
             return float(v) * 0.25
+        if sample_format == "int" and bps == 8:
+            return int(((x * 3 + y * 5 + s * 17) % 200) - 100)
+        v = (x * 3 + y * 5 + s * 17) % 200 + 10
         return int(v)
 
     tile_specs = [(spp, list(range(spp)))] if planar_config == "CONTIG" else [(1, [s]) for s in range(spp)]
@@ -1763,6 +1805,17 @@ def _build_v3_shard_bytes(inner_chunks: list[bytes]) -> bytes:
     return bytes(body) + bytes(index)
 
 
+def _sanitize_zarr_variable(variable: str) -> str:
+    """Sanitize a Zarr variable name so it can never escape the target fixture directory."""
+    raw = str(variable or "").strip()
+    # Reject path separators and traversal segments; keep only safe identifier characters.
+    leaf = raw.replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", leaf).lstrip(".")
+    if not cleaned or cleaned in (".", "..") or ".." in cleaned:
+        return "data"
+    return cleaned[:64]
+
+
 def write_minimal_zarr(
     out_dir: Path,
     sig: ZarrSignature,
@@ -1777,6 +1830,12 @@ def write_minimal_zarr(
 
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    safe_var = _sanitize_zarr_variable(variable)
+    root_resolved = out_dir.resolve()
+    var_resolved = (root_resolved / safe_var).resolve()
+    if not var_resolved.is_relative_to(root_resolved) or var_resolved == root_resolved:
+        raise ValueError(f"Unsafe Zarr variable path: {variable!r}")
+    variable = safe_var
 
     dims = max(2, min(4, sig.dim_count))
     nx, ny = 8, 8
@@ -2084,6 +2143,85 @@ def _local_rasterio_bounds_wgs84(url: str) -> list[float] | None:
         return None
 
 
+def _validate_bounds_payload(body: bytes) -> tuple[list[float] | None, str | None]:
+    """Validate `/bounds` JSON payload: must have a 4-element finite `[w, s, e, n]` list."""
+    try:
+        doc = json.loads(body.decode("utf-8"))
+    except Exception as exc:
+        return None, f"invalid bounds JSON: {exc}"
+    if not isinstance(doc, dict) or "bounds" not in doc:
+        return None, "missing 'bounds' key in bounds response"
+    b = doc["bounds"]
+    if not isinstance(b, list) or len(b) != 4:
+        return None, f"expected 4-element bounds list, got {b!r}"
+    vals: list[float] = []
+    for v in b:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            return None, f"non-finite bounds element: {b!r}"
+        vals.append(float(v))
+    if vals[0] > vals[2] or vals[1] > vals[3]:
+        return None, f"inverted bounds: {vals!r}"
+    return vals, None
+
+
+def _validate_stats_payload(body: bytes) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate `/statistics` JSON payload: non-empty dict of band summaries with finite numeric stats."""
+    try:
+        doc = json.loads(body.decode("utf-8"))
+    except Exception as exc:
+        return None, f"invalid statistics JSON: {exc}"
+    if not isinstance(doc, dict) or not doc:
+        return None, "empty or non-object statistics response"
+    valid_bands = 0
+    for band, stats in doc.items():
+        if not isinstance(stats, dict):
+            continue
+        if any(
+            k in stats and not isinstance(stats[k], bool) and isinstance(stats[k], (int, float)) and math.isfinite(float(stats[k]))
+            for k in ("min", "max", "mean", "count", "valid_percent")
+        ):
+            valid_bands += 1
+    if valid_bands == 0:
+        return None, f"statistics response contains no valid band metrics: keys={sorted(doc.keys())!r}"
+    return doc, None
+
+
+def _validate_png_payload(body: bytes) -> tuple[bool, str]:
+    """Validate that `body` is a structurally valid PNG (signature, IHDR with positive dims, IEND; or PIL decode)."""
+    if len(body) < 33 or body[:8] != b"\x89PNG\r\n\x1a\n":
+        return False, f"not a valid PNG signature (len={len(body)}, head={body[:8]!r})"
+    if body[12:16] != b"IHDR":
+        return False, f"PNG missing IHDR chunk (got {body[12:16]!r})"
+    w, h = struct.unpack(">II", body[16:24])
+    if w == 0 or h == 0 or w > 16384 or h > 16384:
+        return False, f"PNG has invalid dimensions {w}x{h}"
+    if b"IEND" not in body[-16:]:
+        return False, "PNG missing IEND trailer"
+    try:
+        from PIL import Image
+        import io as _io
+
+        im = Image.open(_io.BytesIO(body))
+        im.load()
+    except ImportError:
+        pass
+    except Exception as exc:
+        return False, f"PIL failed to decode PNG: {exc}"
+    return True, f"valid PNG ({w}x{h})"
+
+
+def _rewrite_endpoint_url(endpoint: str, local_path: Path) -> str:
+    """Replace the `url=` query parameter in `endpoint` with `local_path` (stripping gpu/cpu_vs_gpu prefix)."""
+    ep = endpoint
+    for pfx in ("cpu_vs_gpu:", "gpu:"):
+        if ep.startswith(pfx):
+            ep = ep[len(pfx) :]
+    parsed = urllib.parse.urlsplit(ep)
+    q = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    new_q = [(k, str(local_path.resolve()) if k == "url" else v) for k, v in q]
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(new_q), ""))
+
+
 def run_differential_checks(
     ranked: Sequence[RankedCandidate],
     *,
@@ -2101,30 +2239,104 @@ def run_differential_checks(
     fetcher: HttpFn = http_get if http_get is not None else (lambda u: _default_http_get(u, timeout=timeout))
 
     results: list[CheckResult] = []
-    shrunk_records: list[dict[str, str]] = []
+    shrunk_records: list[dict[str, Any]] = []
     shrunk_hashes: set[str] = set()
+
+    def _replay_shrunk(fpath: Path, mpath: Path, res: CheckResult) -> bool:
+        """Replay the failing check against the shrunk local fixture and update regression metadata."""
+        replay_ep = _rewrite_endpoint_url(res.endpoint, fpath)
+        replay_url = f"{base}{replay_ep}"
+        reproduced = False
+        replay_status: int | None = None
+        replay_note = ""
+        try:
+            rst, rbody, rhdrs = fetcher(replay_url)
+            replay_status = rst
+            if res.status == "error_5xx":
+                reproduced = rst >= 500
+                replay_note = f"HTTP {rst}"
+            elif rst >= 500:
+                reproduced = True
+                replay_note = f"HTTP {rst}"
+            elif rst == 200:
+                if "/bounds" in replay_ep:
+                    _, err = _validate_bounds_payload(rbody)
+                    if err is not None:
+                        reproduced = True
+                        replay_note = err
+                    elif ref_base is not None:
+                        ref_st, ref_body, _ = fetcher(f"{ref_base}{replay_ep}")
+                        if ref_st == 200:
+                            ok, note = olib.compare_json(rbody, ref_body, rel_tol=1e-3, abs_tol=1e-3)
+                            reproduced = not ok
+                            replay_note = note
+                elif "/statistics" in replay_ep:
+                    _, err = _validate_stats_payload(rbody)
+                    if err is not None:
+                        reproduced = True
+                        replay_note = err
+                    elif ref_base is not None:
+                        ref_st, ref_body, _ = fetcher(f"{ref_base}{replay_ep}")
+                        if ref_st == 200:
+                            diff = olib.stats_diff(json.loads(rbody), json.loads(ref_body))
+                            reproduced = diff is not None
+                            replay_note = diff or "stats matched on replay"
+                elif "/tiles/" in replay_ep:
+                    ct = rhdrs.get("content-type", rhdrs.get("Content-Type", "image/png"))
+                    if res.endpoint.startswith("cpu_vs_gpu:") and gpu_base is not None:
+                        gst, gbody, _ = fetcher(f"{gpu_base}{replay_ep}")
+                        if gst == 200:
+                            ok, note = olib.compare_response(ct, rbody, gbody)
+                            reproduced = not ok
+                            replay_note = note
+                    elif ref_base is not None:
+                        ref_st, ref_body, _ = fetcher(f"{ref_base}{replay_ep}")
+                        if ref_st == 200:
+                            ok, note = olib.compare_response(ct, rbody, ref_body)
+                            reproduced = not ok
+                            replay_note = note
+        except Exception as exc:
+            replay_note = f"replay error: {exc}"
+
+        try:
+            doc = json.loads(mpath.read_text(encoding="utf-8"))
+            doc["reproduced"] = reproduced
+            doc["verification"] = "verified" if reproduced else "synthetic_only"
+            doc["reproduction_url"] = replay_url
+            doc["reproduction_status"] = replay_status
+            doc["reproduction_note"] = replay_note
+            mpath.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+        return reproduced
 
     def record_and_maybe_shrink(cand: CorpusCandidate, res: CheckResult) -> None:
         if res.status in ("divergence", "error_5xx") and shrink_dir is not None:
             key = f"{cand.kind}:{cand.signature.fingerprint_hash()}"
             if key not in shrunk_hashes:
                 shrunk_hashes.add(key)
-                fpath, mpath = shrink_failing_candidate(
-                    cand,
-                    failure_reason=res.detail,
-                    endpoint=res.endpoint,
-                    out_dir=shrink_dir,
-                )
-                res.shrunk_fixture = str(fpath)
-                res.regression_meta = str(mpath)
-                shrunk_records.append(
-                    {
-                        "candidate": cand.name,
-                        "signature_hash": cand.signature.fingerprint_hash(),
-                        "fixture": str(fpath),
-                        "metadata": str(mpath),
-                    }
-                )
+                try:
+                    fpath, mpath = shrink_failing_candidate(
+                        cand,
+                        failure_reason=res.detail,
+                        endpoint=res.endpoint,
+                        out_dir=shrink_dir,
+                    )
+                    reproduced = _replay_shrunk(fpath, mpath, res)
+                    res.shrunk_fixture = str(fpath)
+                    res.regression_meta = str(mpath)
+                    shrunk_records.append(
+                        {
+                            "candidate": cand.name,
+                            "signature_hash": cand.signature.fingerprint_hash(),
+                            "fixture": str(fpath),
+                            "metadata": str(mpath),
+                            "reproduced": reproduced,
+                            "verification": "verified" if reproduced else "synthetic_only",
+                        }
+                    )
+                except Exception as exc:
+                    res.detail = f"{res.detail} [shrink_error: {exc}]"
         results.append(res)
 
     for item in ranked:
@@ -2132,10 +2344,13 @@ def run_differential_checks(
         sig_hash = cand.signature.fingerprint_hash()
         q_url = urllib.parse.quote(cand.url, safe="")
         prefix = "/zarr" if cand.kind == "zarr" else "/cog"
+        var_q = ""
+        if cand.kind == "zarr" and cand.metadata.get("variable"):
+            var_q = f"&variable={urllib.parse.quote(str(cand.metadata['variable']), safe='')}"
 
-        # 1. Info / Bounds check
-        bounds_ep = f"{prefix}/bounds?url={q_url}"
-        st, body, hdrs = fetcher(f"{base}{bounds_ep}")
+        # 1. Bounds check
+        bounds_ep = f"{prefix}/bounds?url={q_url}{var_q}"
+        st, body, _ = fetcher(f"{base}{bounds_ep}")
         bounds: list[float] | None = None
         if st >= 500:
             record_and_maybe_shrink(
@@ -2162,15 +2377,13 @@ def run_differential_checks(
                     endpoint=bounds_ep,
                     status="skipped",
                     http_status=st,
-                    detail=f"non-200 ({st}): {body[:160].decode('utf-8', errors='replace')}",
+                    detail=f"HTTP {st}: {body[:160].decode('utf-8', errors='replace')}",
                 )
             )
             continue
         else:
-            try:
-                bdoc = json.loads(body.decode("utf-8"))
-                bounds = bdoc.get("bounds")
-            except Exception as exc:
+            bounds, bounds_err = _validate_bounds_payload(body)
+            if bounds_err is not None or bounds is None:
                 record_and_maybe_shrink(
                     cand,
                     CheckResult(
@@ -2181,25 +2394,31 @@ def run_differential_checks(
                         endpoint=bounds_ep,
                         status="divergence",
                         http_status=st,
-                        detail=f"invalid bounds JSON: {exc}",
+                        detail=bounds_err or "invalid bounds",
                     ),
                 )
                 continue
 
-            # Compare bounds against reference server or local rasterio/pyproj when available
-            bounds_ok = True
-            bounds_note = "bounds valid"
+            # Independent comparison required for PASS; otherwise record UNVERIFIED.
+            bounds_status = "unverified"
+            bounds_note = "bounds schema valid (no independent oracle configured)"
             if ref_base is not None:
                 rst, rbody, _ = fetcher(f"{ref_base}{bounds_ep}")
                 if rst == 200:
-                    bounds_ok, bounds_note = olib.compare_json(body, rbody, rel_tol=1e-3, abs_tol=1e-3)
+                    ok, bounds_note = olib.compare_json(body, rbody, rel_tol=1e-3, abs_tol=1e-3)
+                    bounds_status = "pass" if ok else "divergence"
+                else:
+                    bounds_note = f"bounds schema valid (reference returned HTTP {rst})"
             elif cand.kind == "tiff":
                 rio_bounds = _local_rasterio_bounds_wgs84(cand.url)
-                if rio_bounds is not None and isinstance(bounds, list) and len(bounds) == 4:
+                if rio_bounds is not None:
                     err = max(abs(float(a) - float(b)) for a, b in zip(bounds, rio_bounds))
                     if err > 0.05:
-                        bounds_ok = False
+                        bounds_status = "divergence"
                         bounds_note = f"bounds diverged from rasterio/pyproj: cw={bounds} vs rio={rio_bounds}"
+                    else:
+                        bounds_status = "pass"
+                        bounds_note = f"bounds matched rasterio/pyproj (max_err={err:.5f})"
 
             record_and_maybe_shrink(
                 cand,
@@ -2209,14 +2428,14 @@ def run_differential_checks(
                     kind=cand.kind,
                     signature_hash=sig_hash,
                     endpoint=bounds_ep,
-                    status="pass" if bounds_ok else "divergence",
+                    status=bounds_status,
                     http_status=st,
                     detail=bounds_note,
                 ),
             )
 
         # 2. Statistics differential check
-        stats_ep = f"{prefix}/statistics?url={q_url}"
+        stats_ep = f"{prefix}/statistics?url={q_url}{var_q}"
         sst, sbody, _ = fetcher(f"{base}{stats_ep}")
         if sst >= 500:
             record_and_maybe_shrink(
@@ -2232,14 +2451,42 @@ def run_differential_checks(
                     detail=f"HTTP {sst}: {sbody[:200].decode('utf-8', errors='replace')}",
                 ),
             )
-        elif sst == 200:
-            if ref_base is not None:
+        elif sst != 200:
+            results.append(
+                CheckResult(
+                    candidate_url=cand.url,
+                    candidate_name=cand.name,
+                    kind=cand.kind,
+                    signature_hash=sig_hash,
+                    endpoint=stats_ep,
+                    status="skipped",
+                    http_status=sst,
+                    detail=f"HTTP {sst}: {sbody[:160].decode('utf-8', errors='replace')}",
+                )
+            )
+        else:
+            sdoc, serr = _validate_stats_payload(sbody)
+            if serr is not None or sdoc is None:
+                record_and_maybe_shrink(
+                    cand,
+                    CheckResult(
+                        candidate_url=cand.url,
+                        candidate_name=cand.name,
+                        kind=cand.kind,
+                        signature_hash=sig_hash,
+                        endpoint=stats_ep,
+                        status="divergence",
+                        http_status=sst,
+                        detail=serr or "invalid statistics payload",
+                    ),
+                )
+            elif ref_base is not None:
                 rst, rbody, _ = fetcher(f"{ref_base}{stats_ep}")
                 if rst == 200:
                     try:
-                        diff = olib.stats_diff(json.loads(sbody), json.loads(rbody))
+                        diff = olib.stats_diff(sdoc, json.loads(rbody))
                     except Exception as exc:
-                        diff = f"invalid stats JSON: {exc}"
+                        diff = f"invalid reference stats JSON: {exc}"
                     record_and_maybe_shrink(
                         cand,
                         CheckResult(
@@ -2261,9 +2508,9 @@ def run_differential_checks(
                             kind=cand.kind,
                             signature_hash=sig_hash,
                             endpoint=stats_ep,
-                            status="pass",
+                            status="unverified",
                             http_status=sst,
-                            detail=f"cogzilla 200 (ref status={rst})",
+                            detail=f"stats schema valid (reference returned HTTP {rst})",
                         )
                     )
             else:
@@ -2274,15 +2521,15 @@ def run_differential_checks(
                         kind=cand.kind,
                         signature_hash=sig_hash,
                         endpoint=stats_ep,
-                        status="pass",
+                        status="unverified",
                         http_status=sst,
-                        detail="statistics HTTP 200",
+                        detail="stats schema valid (no independent oracle configured)",
                     )
                 )
 
         # 3. Tile differential check (vs reference_url and/or CPU vs GPU)
         z, x, y = _compute_tile_xyz(bounds)
-        tile_ep = f"{prefix}/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={q_url}"
+        tile_ep = f"{prefix}/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={q_url}{var_q}"
         tst, tbody, thdrs = fetcher(f"{base}{tile_ep}")
         ct = thdrs.get("content-type", thdrs.get("Content-Type", "image/png"))
         if tst >= 500:
@@ -2299,7 +2546,41 @@ def run_differential_checks(
                     detail=f"HTTP {tst}: {tbody[:200].decode('utf-8', errors='replace')}",
                 ),
             )
-        elif tst == 200:
+        elif tst != 200:
+            results.append(
+                CheckResult(
+                    candidate_url=cand.url,
+                    candidate_name=cand.name,
+                    kind=cand.kind,
+                    signature_hash=sig_hash,
+                    endpoint=tile_ep,
+                    status="skipped",
+                    http_status=tst,
+                    detail=f"HTTP {tst}: {tbody[:160].decode('utf-8', errors='replace')}",
+                )
+            )
+        else:
+            is_png_ct = "png" in ct.lower()
+            if is_png_ct:
+                png_ok, png_note = _validate_png_payload(tbody)
+                if not png_ok:
+                    record_and_maybe_shrink(
+                        cand,
+                        CheckResult(
+                            candidate_url=cand.url,
+                            candidate_name=cand.name,
+                            kind=cand.kind,
+                            signature_hash=sig_hash,
+                            endpoint=tile_ep,
+                            status="divergence",
+                            http_status=tst,
+                            detail=png_note,
+                        ),
+                    )
+                    continue
+            else:
+                png_note = f"tile payload ({len(tbody)} B, ct={ct})"
+
             if ref_base is not None:
                 rtst, rtbody, _ = fetcher(f"{ref_base}{tile_ep}")
                 if rtst == 200:
@@ -2325,25 +2606,23 @@ def run_differential_checks(
                             kind=cand.kind,
                             signature_hash=sig_hash,
                             endpoint=tile_ep,
-                            status="pass",
+                            status="unverified",
                             http_status=tst,
-                            detail=f"cogzilla 200 (ref status={rtst})",
+                            detail=f"{png_note} (reference returned HTTP {rtst})",
                         )
                     )
-            else:
-                valid_png = tbody[:4] == b"\x89PNG"
-                record_and_maybe_shrink(
-                    cand,
+            elif gpu_base is None:
+                results.append(
                     CheckResult(
                         candidate_url=cand.url,
                         candidate_name=cand.name,
                         kind=cand.kind,
                         signature_hash=sig_hash,
                         endpoint=tile_ep,
-                        status="pass" if valid_png else "divergence",
+                        status="unverified",
                         http_status=tst,
-                        detail="valid PNG tile" if valid_png else f"unexpected tile payload head={tbody[:8]!r}",
-                    ),
+                        detail=f"{png_note} (no independent oracle configured)",
+                    )
                 )
 
             # Optional CPU vs GPU parity check
@@ -2378,6 +2657,19 @@ def run_differential_checks(
                             detail=f"CPU vs GPU: {note}",
                         ),
                     )
+                else:
+                    results.append(
+                        CheckResult(
+                            candidate_url=cand.url,
+                            candidate_name=cand.name,
+                            kind=cand.kind,
+                            signature_hash=sig_hash,
+                            endpoint=f"cpu_vs_gpu:{tile_ep}",
+                            status="unverified",
+                            http_status=gst,
+                            detail=f"GPU returned HTTP {gst}",
+                        )
+                    )
 
     return build_report(ranked, results, shrunk_records)
 
@@ -2385,7 +2677,7 @@ def run_differential_checks(
 def build_report(
     ranked: Sequence[RankedCandidate],
     results: Sequence[CheckResult],
-    shrunk_records: Sequence[dict[str, str]] = (),
+    shrunk_records: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """Assemble a structured JSON report of signature coverage, oracle verdicts, and shrunk fixtures."""
     unique_tiff: set[str] = set()
@@ -2404,6 +2696,7 @@ def build_report(
     divergences = [r for r in results if r.status == "divergence"]
     errors_5xx = [r for r in results if r.status == "error_5xx"]
     skipped = [r for r in results if r.status == "skipped"]
+    unverified = [r for r in results if r.status == "unverified"]
 
     return {
         "schema_version": 1,
@@ -2417,6 +2710,7 @@ def build_report(
             "divergences": len(divergences),
             "errors_5xx": len(errors_5xx),
             "skipped": len(skipped),
+            "unverified": len(unverified),
             "shrunk_fixtures": len(shrunk_records),
         },
         "dimension_coverage": {k: sorted(v) for k, v in sorted(dim_coverage.items())},
@@ -2444,6 +2738,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--gpu-url", default="", help="Cogzilla GPU server base URL when --check-cpu-vs-gpu is set")
     p.add_argument("--shrink-dir", default="benches/results/corpus_shrunk", help="Output directory for shrunk fixtures")
     p.add_argument("--json-out", default="", help="Path to write structured JSON report")
+    p.add_argument("--allow-empty", action="store_true", help="Allow 0 executed checks in oracle mode without failing")
     p.add_argument("--timeout", type=float, default=20.0, help="HTTP request timeout in seconds")
     return p
 
@@ -2493,9 +2788,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         f"Corpus fuzzer: discovered={len(candidates)} selected={s['selected_candidates']} "
         f"(tiff_sigs={s['unique_tiff_signatures']}, zarr_sigs={s['unique_zarr_signatures']}) "
-        f"checks={s['total_checks']} pass={s['passes']} div={s['divergences']} "
-        f"5xx={s['errors_5xx']} shrunk={s['shrunk_fixtures']}"
+        f"checks={s['total_checks']} pass={s['passes']} unverified={s['unverified']} "
+        f"div={s['divergences']} 5xx={s['errors_5xx']} shrunk={s['shrunk_fixtures']}"
     )
+    if args.cogzilla_url and s["total_checks"] == 0 and not args.allow_empty:
+        print("Corpus fuzzer error: 0 checks executed in oracle mode (pass --allow-empty to override).", file=sys.stderr)
+        return 1
     return 1 if (s["divergences"] > 0 or s["errors_5xx"] > 0) else 0
 
 
