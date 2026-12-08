@@ -152,8 +152,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 return_mask: true,
                 ortho: plan.ortho.clone(),
             };
-            let (buf, _, gpu_used) = self.composite_geobox(&target_geobox, &read_opts).await?;
-            let mut out = encode_mosaic_composited_buffer(&buf, &plan, product)?;
+            let (composited, _, gpu_used) = self
+                .composite_geobox_planes(&target_geobox, &read_opts)
+                .await?;
+            let mut out = encode_mosaic_composited_planes(
+                &target_geobox,
+                &composited,
+                &plan,
+                product,
+            )?;
             if gpu_used {
                 out.path = RenderPath::Gpu;
             }

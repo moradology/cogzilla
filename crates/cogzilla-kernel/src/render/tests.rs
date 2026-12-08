@@ -2172,8 +2172,8 @@ fn scaled_point_interpolation_matches_checked_taps() {
             for yi in -2..=30 {
                 for xi in -2..=30 {
                     let (u, v) = (xi as f32 * 0.25, yi as f32 * 0.25);
-                    let p = stencil::PointStencil::for_band(&src, u, v).unwrap();
-                    let read = |x, y| src.sample_checked(x as i32, y as i32);
+                    let p = stencil::BandStencil::for_band(&src, u, v).unwrap();
+                    let read = |x, y| src.sample_checked(x, y);
                     for (got, expected) in [
                         (sample_bilinear::<false>(&src, u, v), p.bilinear(read)),
                         (sample_cubic(&src, u, v), p.cubic(read)),

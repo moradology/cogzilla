@@ -230,6 +230,7 @@ impl<T: Sample> OpenFold<T> {
     /// Push one scene's band-major samples, uncollapsed [`DtypeRule`] bitset, and integer-source
     /// flag into the fold, consuming `self` and transitioning to [`FoldStep::Done`] as soon as
     /// the reduction reaches completion.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn push_scene(
         mut self,
         samples: impl Iterator<Item = T>,
@@ -244,6 +245,26 @@ impl<T: Sample> OpenFold<T> {
             FoldStep::Continue(self)
         }
     }
+}
+
+impl OpenFold<f32> {
+    pub(crate) fn push_f32_scene_slice(
+        mut self,
+        samples: &[f32],
+        scene_rule: DtypeRule,
+        integer: bool,
+    ) -> FoldStep<f32> {
+        self.dtype_rule = self.dtype_rule.merge(scene_rule);
+        self.fold.add_f32_slice(samples, integer);
+        if self.fold.is_done() {
+            FoldStep::Done(self.close())
+        } else {
+            FoldStep::Continue(self)
+        }
+    }
+}
+
+impl<T: Sample> OpenFold<T> {
 
     pub(crate) fn push_last_band_scene(
         mut self,
@@ -1222,6 +1243,7 @@ pub(crate) fn scene_absent_f64(nodata_override: Option<f64>, cog: &OpenedCog) ->
 }
 
 /// Dtype imposed by a selection before the route's source-dtype fallback.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn selection_sample_type(method: Selection) -> Option<SampleType> {
     match method {
         Selection::Count => Some(SampleType::Uint8),
@@ -1231,6 +1253,7 @@ pub(crate) fn selection_sample_type(method: Selection) -> Option<SampleType> {
 }
 
 /// Resolve the typed `.npy` [`SampleType`] for `f64` mosaic outputs.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn resolve_f64_npy_sample_type(
     method: Selection,

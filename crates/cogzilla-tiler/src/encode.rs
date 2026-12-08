@@ -4,8 +4,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_kernel::OutputFormat;
 use cogzilla_kernel::jpeg_fast::{encode_jpeg_rgba, encode_jpeg_rgba_colour};
 use cogzilla_kernel::png_fast::{
-    encode_filtered_png, encode_filtered_png_depth, filter_sub_ga_row, filter_sub_rgb_row,
-    filter_sub_rgba_row, filter_sub_u8_row,
+    encode_filtered_png_depth, encode_filtered_png_from_scratch, filter_sub_ga_row,
+    filter_sub_rgb_row, filter_sub_rgba_row, filter_sub_u8_row, prepare_png_scratch,
 };
 use cogzilla_kernel::webp_fast::{encode_webp_rgb, encode_webp_rgba};
 use cogzilla_raster::SampleType;
@@ -221,7 +221,8 @@ fn encode_png_rgba_impl(w: usize, h: usize, rgba: &[u8], is_gray: bool, alpha: b
         let (ref mut filtered, ref mut row_buf) = *guard;
         let out = if is_gray && !alpha {
             let stride = 1 + w;
-            filtered.resize(h * stride, 0);
+            let total = h * stride;
+            prepare_png_scratch(filtered, total);
             row_buf.resize(w, 0);
             for py in 0..h {
                 let src_row = &rgba[py * w * 4..(py + 1) * w * 4];
@@ -230,10 +231,11 @@ fn encode_png_rgba_impl(w: usize, h: usize, rgba: &[u8], is_gray: bool, alpha: b
                 }
                 filter_sub_u8_row(row_buf, &mut filtered[py * stride..(py + 1) * stride]);
             }
-            encode_filtered_png(w as u32, h as u32, 0, filtered)
+            encode_filtered_png_from_scratch(w as u32, h as u32, 0, filtered, total)
         } else if is_gray {
             let stride = 1 + w * 2;
-            filtered.resize(h * stride, 0);
+            let total = h * stride;
+            prepare_png_scratch(filtered, total);
             row_buf.resize(w * 2, 0);
             for py in 0..h {
                 let src_row = &rgba[py * w * 4..(py + 1) * w * 4];
@@ -243,10 +245,11 @@ fn encode_png_rgba_impl(w: usize, h: usize, rgba: &[u8], is_gray: bool, alpha: b
                 }
                 filter_sub_ga_row(row_buf, &mut filtered[py * stride..(py + 1) * stride]);
             }
-            encode_filtered_png(w as u32, h as u32, 4, filtered)
+            encode_filtered_png_from_scratch(w as u32, h as u32, 4, filtered, total)
         } else if !alpha {
             let stride = 1 + w * 3;
-            filtered.resize(h * stride, 0);
+            let total = h * stride;
+            prepare_png_scratch(filtered, total);
             row_buf.resize(w * 3, 0);
             for py in 0..h {
                 let src_row = &rgba[py * w * 4..(py + 1) * w * 4];
@@ -259,14 +262,15 @@ fn encode_png_rgba_impl(w: usize, h: usize, rgba: &[u8], is_gray: bool, alpha: b
                 }
                 filter_sub_rgb_row(row_buf, &mut filtered[py * stride..(py + 1) * stride]);
             }
-            encode_filtered_png(w as u32, h as u32, 2, filtered)
+            encode_filtered_png_from_scratch(w as u32, h as u32, 2, filtered, total)
         } else {
             let stride = 1 + w * 4;
-            filtered.resize(h * stride, 0);
+            let total = h * stride;
+            prepare_png_scratch(filtered, total);
             for py in 0..h {
                 filter_sub_rgba_row(&rgba[py * w * 4..(py + 1) * w * 4], &mut filtered[py * stride..(py + 1) * stride]);
             }
-            encode_filtered_png(w as u32, h as u32, 6, filtered)
+            encode_filtered_png_from_scratch(w as u32, h as u32, 6, filtered, total)
         };
         if filtered.capacity() > MAX_TLS_SCRATCH {
             *filtered = Vec::new();
@@ -289,9 +293,24 @@ fn encode_rgba_output_as(
     match format {
         OutputFormat::Png => {
             let pixels = w.saturating_mul(h);
-            let is_gray = grey_if_grey
-                && rgba.chunks_exact(4).take(pixels).all(|p| p[3] == 0 || (p[0] == p[1] && p[1] == p[2]));
-            let all_opaque = return_mask && rgba.chunks_exact(4).take(pixels).all(|p| p[3] == 255);
+            let mut is_gray = grey_if_grey;
+            let mut all_opaque = return_mask;
+            if is_gray || all_opaque {
+                for p in rgba.chunks_exact(4).take(pixels) {
+                    if is_gray && p[3] != 0 && (p[0] != p[1] || p[1] != p[2]) {
+                        is_gray = false;
+                        if !all_opaque {
+                            break;
+                        }
+                    }
+                    if all_opaque && p[3] != 255 {
+                        all_opaque = false;
+                        if !is_gray {
+                            break;
+                        }
+                    }
+                }
+            }
             let alpha = return_mask && !(is_gray && all_opaque);
             encode_png_rgba_impl(w, h, rgba, is_gray, alpha)
         }

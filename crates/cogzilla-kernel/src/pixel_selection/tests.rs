@@ -538,3 +538,112 @@ fn last_band_scores_compare_signed_unsigned_and_float_without_rounding() {
     assert_eq!(Signed(-1).compare(Unsigned(0)), Some(Less));
     assert_eq!(Signed(0).compare(Float(-0.0)), Some(Equal));
 }
+
+#[test]
+fn add_f32_slice_matches_generic_add_across_selections_and_nan_signed_zero() {
+    // Non-multiple-of-4 total length (3 * 19 = 57) exercises 4-wide SIMD lanes + scalar tail,
+    // NaN handling, signed zero (+0.0 vs -0.0), and +/-INFINITY.
+    let bands = 3usize;
+    let pixels = 19usize;
+    let len = bands * pixels;
+    let scenes: Vec<Vec<f32>> = (0..5)
+        .map(|s| {
+            (0..len)
+                .map(|i| match (s + i * 3) % 11 {
+                    0 => f32::NAN,
+                    1 => 0.0,
+                    2 => -0.0,
+                    3 => f32::INFINITY,
+                    4 => f32::NEG_INFINITY,
+                    k => (k as f32 - 5.5) * (s as f32 + 1.25) + (i as f32) * 0.125,
+                })
+                .collect()
+        })
+        .collect();
+
+    let methods: &[(_, Option<&str>)] = &[
+        (Selection::First, None),
+        (Selection::Lowest, None),
+        (Selection::Highest, None),
+        (Selection::Mean, None),
+        (Selection::Median, None),
+        (Selection::Stdev, None),
+        (Selection::Count, None),
+        (Selection::LastBandLow, None),
+        (Selection::LastBandHigh, None),
+        (Selection::Percentile(25), None),
+        (Selection::Iqr, None),
+        (Selection::Medoid, None),
+        #[cfg(feature = "expr-vm")]
+        (Selection::QualityHigh, Some("b1 - b2 + 0.5 * b3")),
+        #[cfg(feature = "expr-vm")]
+        (Selection::QualityLow, Some("b2 * 2.0 - b1")),
+    ];
+
+    for integer in [false, true] {
+        for &(sel, qexpr) in methods {
+            let mut f_slice = Fold::<f32>::try_new(sel, bands, pixels, qexpr).unwrap();
+            let mut f_iter = Fold::<f32>::try_new(sel, bands, pixels, qexpr).unwrap();
+            for sc in &scenes {
+                f_slice.add_f32_slice(sc, integer);
+                f_iter.add(sc.iter().copied(), integer);
+            }
+            let got = f_slice.finish().unwrap();
+            let want = f_iter.finish().unwrap();
+            assert_eq!(got.bands, want.bands, "bands mismatch for {sel} integer={integer}");
+            assert_eq!(
+                got.values.len(),
+                want.values.len(),
+                "len mismatch for {sel} integer={integer}"
+            );
+            let exact_bits = matches!(sel, Selection::First | Selection::Lowest | Selection::Highest);
+            for (idx, (&g, &w)) in got.values.iter().zip(want.values.iter()).enumerate() {
+                if w.is_nan() {
+                    assert!(g.is_nan(), "{sel}[{idx}] integer={integer}: expected NaN, got {g}");
+                } else if exact_bits {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "{sel}[{idx}] integer={integer}: bit mismatch got {g} ({:#010x}), want {w} ({:#010x})",
+                        g.to_bits(),
+                        w.to_bits()
+                    );
+                } else {
+                    assert!(
+                        (g - w).abs() <= 1e-6 || (g == w),
+                        "{sel}[{idx}] integer={integer}: got {g} ({:#010x}), want {w} ({:#010x})",
+                        g.to_bits(),
+                        w.to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    // Explicit signed-zero (`-0.0` vs `+0.0`) tie-breaking parity across SIMD lanes & tail pixels.
+    let zero_scene_a = [
+        -0.0f32, 0.0, f32::NAN, f32::NAN, -0.0, 0.0, -0.0, 0.0, f32::NAN, -0.0,
+    ];
+    let zero_scene_b = [
+        0.0f32, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0, 0.0, 0.0, 0.0,
+    ];
+    for sel in [Selection::First, Selection::Lowest, Selection::Highest] {
+        let mut f_slice = Fold::<f32>::try_new(sel, 1, zero_scene_a.len(), None).unwrap();
+        let mut f_iter = Fold::<f32>::try_new(sel, 1, zero_scene_a.len(), None).unwrap();
+        for sc in [&zero_scene_a[..], &zero_scene_b[..]] {
+            f_slice.add_f32_slice(sc, false);
+            f_iter.add(sc.iter().copied(), false);
+        }
+        let got = f_slice.finish().unwrap().values;
+        let want = f_iter.finish().unwrap().values;
+        for (idx, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "signed-zero tie parity failed for {sel}[{idx}]: got {:#010x}, want {:#010x}",
+                g.to_bits(),
+                w.to_bits()
+            );
+        }
+    }
+}

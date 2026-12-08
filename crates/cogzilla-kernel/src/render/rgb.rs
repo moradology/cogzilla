@@ -5,7 +5,9 @@ use std::cell::RefCell;
 use bytes::Bytes;
 use cogzilla_proj::CoordPlan;
 
-use crate::png_fast::{encode_filtered_png, filter_sub_rgb_row, filter_sub_rgba_row};
+use crate::png_fast::{
+    encode_filtered_png_from_scratch, filter_sub_rgb_row, filter_sub_rgba_row, prepare_png_scratch,
+};
 use crate::source::BandSource;
 
 use super::{
@@ -1283,9 +1285,7 @@ impl<'a, const N: usize, const RGBA: bool> PackedRgbRowSink<'a, N, RGBA> {
         let (stride, total) = if matches!(format, OutputFormat::Png) {
             let stride = 1 + N * Self::BPP;
             let total = N * stride;
-            if img_buf.len() < total {
-                img_buf.resize(total, 0);
-            }
+            prepare_png_scratch(img_buf, total);
             if row_buf.len() < N * Self::BPP {
                 row_buf.resize(N * Self::BPP, 0);
             }
@@ -1326,7 +1326,13 @@ impl<'a, const N: usize, const RGBA: bool> PackedRgbRowSink<'a, N, RGBA> {
     #[inline(always)]
     pub(super) fn finish(self) -> Bytes {
         if matches!(self.format, OutputFormat::Png) {
-            encode_filtered_png(N as u32, N as u32, Self::PNG_COLOR, &self.img_buf[..self.total])
+            encode_filtered_png_from_scratch(
+                N as u32,
+                N as u32,
+                Self::PNG_COLOR,
+                self.img_buf,
+                self.total,
+            )
         } else {
             encode_rgba_or_rgb_tail(N as u32, &self.img_buf[..self.total], !RGBA, self.format)
         }

@@ -718,6 +718,7 @@ impl WasmEngine {
             (prev, next)
         });
         if let Some(old) = prev_alias {
+            self.invalidate_cog_uri(&old);
             self.ctx.store.remove_local(&old);
         }
         next_alias

@@ -2186,12 +2186,16 @@ fn eval_ops_rect(
 }
 
 #[inline(always)]
-fn row_source_band<'a, const N: usize>(src: &'a RowSource<'_, N>, slot: u8) -> Option<&'a [f32]> {
+fn row_source_band<'a, const N: usize>(
+    src: &'a RowSource<'_, N>,
+    slot: u8,
+) -> Option<&'a [f32; N]> {
     match src {
-        RowSource::Array(band_rows) => band_rows.get(slot as usize).map(|r| r.as_slice()),
+        RowSource::Array(band_rows) => band_rows.get(slot as usize),
         RowSource::Slices { bands, x_off, .. } => bands
             .get(slot as usize)
-            .and_then(|r| r.get(*x_off..*x_off + N)),
+            .and_then(|r| r.get(*x_off..))
+            .and_then(|r| r.first_chunk::<N>()),
     }
 }
 
@@ -2413,21 +2417,10 @@ fn eval_ops_row_with_slice<const N: usize>(
                 sp += 1;
             }
             Op::LoadBand(slot) => {
-                match &src {
-                    RowSource::Array(band_rows) => {
-                        if let Some(row) = band_rows.get(slot as usize) {
-                            stack[sp] = *row;
-                        } else {
-                            stack[sp].fill(f32::NAN);
-                        }
-                    }
-                    RowSource::Slices { bands, x_off, .. } => {
-                        if let Some(row) = bands.get(slot as usize) {
-                            stack[sp].copy_from_slice(&row[*x_off..*x_off + N]);
-                        } else {
-                            stack[sp].fill(f32::NAN);
-                        }
-                    }
+                if let Some(row) = row_source_band(&src, slot) {
+                    stack[sp] = *row;
+                } else {
+                    stack[sp].fill(f32::NAN);
                 }
                 sp += 1;
             }
@@ -2435,10 +2428,12 @@ fn eval_ops_row_with_slice<const N: usize>(
                 match &src {
                     RowSource::Array(_) => stack[sp].fill(f32::NAN),
                     RowSource::Slices { stages, x_off, .. } => {
-                        if let Some(row) = stages.get(stage_idx as usize)
-                            && row.len() >= *x_off + N
+                        if let Some(row) = stages
+                            .get(stage_idx as usize)
+                            .and_then(|r| r.get(*x_off..))
+                            .and_then(|r| r.first_chunk::<N>())
                         {
-                            stack[sp].copy_from_slice(&row[*x_off..*x_off + N]);
+                            stack[sp] = *row;
                         } else {
                             stack[sp].fill(f32::NAN);
                         }

@@ -4,10 +4,11 @@
 //! parsed indices across neighbouring chunks), verifies optional `crc32c`, and fetches only the
 //! exact inner-chunk byte ranges through [`ZarrStore::get_range`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 
 use futures_util::stream::{self, StreamExt};
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
@@ -318,7 +319,7 @@ const DEFAULT_MAX_SHARD_INDICES: usize = 256;
 
 #[derive(Debug)]
 pub(crate) struct BoundedFifoCache<V> {
-    map: HashMap<String, V>,
+    map: FxHashMap<String, V>,
     order: VecDeque<String>,
     cap: usize,
 }
@@ -326,7 +327,7 @@ pub(crate) struct BoundedFifoCache<V> {
 impl<V> BoundedFifoCache<V> {
     pub(crate) fn new(cap: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: FxHashMap::default(),
             order: VecDeque::new(),
             cap: cap.max(1),
         }
@@ -574,8 +575,8 @@ pub(crate) struct ShardFetchMeta {
 
 /// Verify that separate raw batches never publish different versions of one shard.
 pub(crate) fn check_batch_revisions(
-    revisions: &mut HashMap<String, Option<String>>,
-    observed: &HashMap<String, ShardFetchMeta>,
+    revisions: &mut FxHashMap<String, Option<String>>,
+    observed: &FxHashMap<String, ShardFetchMeta>,
 ) -> Result<(), ZarrError> {
     for (key, revision) in observed {
         if let Some(prior) = revisions.insert(key.clone(), revision.validator.clone())
@@ -637,7 +638,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
     index_cache: &ShardIndexCache,
     inner_indices: &[Vec<u64>],
     max_concurrency: usize,
-) -> Result<(Vec<Option<(Vec<u8>, String)>>, HashMap<String, ShardFetchMeta>), ZarrError> {
+) -> Result<(Vec<Option<(Vec<u8>, String)>>, FxHashMap<String, ShardFetchMeta>), ZarrError> {
     let (chunks, meta_map) = fetch_sharded_raw_batch_with_meta_and_prefix(
         store,
         array_prefix,
@@ -668,13 +669,13 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
     inner_indices: &[Vec<u64>],
     max_concurrency: usize,
     max_prefix_bytes: Option<u64>,
-) -> Result<(Vec<Option<ShardedRawChunk>>, HashMap<String, ShardFetchMeta>), ZarrError> {
+) -> Result<(Vec<Option<ShardedRawChunk>>, FxHashMap<String, ShardFetchMeta>), ZarrError> {
     if inner_indices.is_empty() {
-        return Ok((Vec::new(), HashMap::new()));
+        return Ok((Vec::new(), FxHashMap::default()));
     }
 
     let prefix = array_prefix.trim_matches('/');
-    let mut shard_pos: HashMap<String, usize> = HashMap::new();
+    let mut shard_pos: FxHashMap<String, usize> = FxHashMap::default();
     // Per shard: list of (flat_idx, local_idx, caller_slots)
     struct ShardItem {
         flat: usize,
@@ -684,7 +685,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
     struct ShardGroup {
         shard_key: String,
         items: Vec<ShardItem>,
-        flat_to_item: HashMap<usize, usize>,
+        flat_to_item: FxHashMap<usize, usize>,
     }
     let mut groups: Vec<ShardGroup> = Vec::new();
 
@@ -746,7 +747,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
                 groups.push(ShardGroup {
                     shard_key,
                     items: Vec::new(),
-                    flat_to_item: HashMap::new(),
+                    flat_to_item: FxHashMap::default(),
                 });
                 i
             }
@@ -1008,7 +1009,8 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
             .await;
 
     let mut out: Vec<Option<ShardedRawChunk>> = (0..inner_indices.len()).map(|_| None).collect();
-    let mut shard_meta: HashMap<String, ShardFetchMeta> = HashMap::with_capacity(shard_results.len());
+    let mut shard_meta: FxHashMap<String, ShardFetchMeta> =
+        FxHashMap::with_capacity_and_hasher(shard_results.len(), Default::default());
     for res in shard_results {
         let (shard_key, smeta, items) = res?;
         shard_meta.insert(shard_key, smeta);

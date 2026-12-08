@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 use crate::fixture::{
     IcechunkArraySpec as TestArraySpec, IcechunkTestChunk as TestChunk,
     build_icechunk_manifest, build_icechunk_snapshot as build_test_snapshot,

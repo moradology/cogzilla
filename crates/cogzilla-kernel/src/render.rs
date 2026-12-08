@@ -8,8 +8,8 @@ pub use cogzilla_raster::coord_scale::{exact_coord_scale, grid_coord_scale, sepa
 use crate::colormap::{ColormapLut, ColormapName};
 use crate::jpeg_fast::{empty_black_jpeg, encode_jpeg_rgb, encode_jpeg_rgba};
 use crate::png_fast::{
-    empty_transparent_png, encode_filtered_png, filter_sub_ga_row,
-    filter_sub_rgb_row, filter_sub_rgba_row, filter_sub_u8_row,
+    empty_transparent_png, encode_filtered_png_from_scratch, filter_sub_ga_row,
+    filter_sub_rgb_row, filter_sub_rgba_row, filter_sub_u8_row, prepare_png_scratch,
 };
 
 #[inline]
@@ -97,7 +97,7 @@ use self::widened::{
 };
 pub use self::rgb::{LuptonParams, lupton_rgb_f32, lupton_rgb_u8, render_lupton_rgb, render_rgb_bands};
 pub use self::scalar_color::{ScalarColorizer, colorize_f32_plane_rgba, formula_levels, rescale_byte};
-pub use self::single_band::render_single_band;
+pub use self::single_band::{render_single_band, sample_bands_into, sample_single_band_into};
 pub use self::vector_field::{
     DEFAULT_WIND_PNG_RANGE, EARTH_RADIUS_M, UvFrame, VectorAlgorithm, compute_kinematics, pack_wind_png_rgba,
     rotate_uv_grid_to_earth,
@@ -992,15 +992,17 @@ fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f
             }
         }
     }
-    let Some(p) = stencil::PointStencil::for_band(src, u, v) else { return f32::NAN };
-    if p.x >= 0 && p.y >= 0 && p.x + 1 < i64::from(src.ifd_w()) && p.y + 1 < i64::from(src.ifd_h())
-        && src.nodata_override().is_none() && src.scale_offset().is_none()
+    let Some(p) = stencil::BandStencil::for_band(src, u, v) else { return f32::NAN };
+    if (p.x as u32) < (src.ifd_w().saturating_sub(1).max(0) as u32)
+        && (p.y as u32) < (src.ifd_h().saturating_sub(1).max(0) as u32)
+        && src.nodata_override().is_none()
+        && src.scale_offset().is_none()
     {
         let (a, b, c, d) = src.sample_quad_inbounds(p.x as u32, p.y as u32);
         let quad = [[a, b], [c, d]];
         p.bilinear(|x, y| quad[(y - p.y) as usize][(x - p.x) as usize])
     } else {
-        p.bilinear(|x, y| src.sample_checked(x as i32, y as i32))
+        p.bilinear(|x, y| src.sample_checked(x, y))
     }
 }
 
@@ -1030,7 +1032,12 @@ pub use cogzilla_raster::nearest_index_f64;
 
 #[inline(always)]
 fn nearest_block_index(x: f32, origin: u32, max: i32) -> usize {
-    (nearest_index(x) as i64 - i64::from(origin)).clamp(0, i64::from(max)) as usize
+    let idx = nearest_index(x);
+    if idx <= 0 {
+        0
+    } else {
+        (idx as u32).saturating_sub(origin).min(max.max(0) as u32) as usize
+    }
 }
 
 #[inline(always)]
@@ -1063,10 +1070,10 @@ fn cubic_weights<T: ResampleFloat>(t: T) -> [T; 4] {
 
 #[inline(always)]
 pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
-    let Some(p) = stencil::PointStencil::for_band(src, u, v) else { return f32::NAN };
+    let Some(p) = stencil::BandStencil::for_band(src, u, v) else { return f32::NAN };
 
     // Fast SIMD path: all 16 samples lie strictly inside one clean f32 block.
-    if let Some((base_ptr, stride)) = src.interior_4x4_f32(p.x as i32, p.y as i32) {
+    if let Some((base_ptr, stride)) = src.interior_4x4_f32(p.x, p.y) {
         let (wx, wy) = p.cubic_weights();
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -1139,8 +1146,8 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 #[cfg_attr(not(target_arch = "wasm32"), inline)]
-fn sample_cubic_checked(src: &BandSource<'_>, p: stencil::PointStencil<f32>) -> f32 {
-    p.cubic(|x, y| src.sample_checked(x as i32, y as i32))
+fn sample_cubic_checked(src: &BandSource<'_>, p: stencil::BandStencil) -> f32 {
+    p.cubic(|x, y| src.sample_checked(x, y))
 }
 
 #[inline(always)]
@@ -1992,9 +1999,7 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
                 if all_opaque {
                     let row_len = n * 3 + 1;
                     let total = n * row_len;
-                    if filtered.len() < total {
-                        filtered.resize(total, 0);
-                    }
+                    prepare_png_scratch(filtered, total);
                     if rgb_row.len() < n * 3 {
                         rgb_row.resize(n * 3, 0);
                     }
@@ -2011,18 +2016,16 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
                             &mut filtered[y * row_len..(y + 1) * row_len],
                         );
                     }
-                    encode_filtered_png(size, size, 2, &filtered[..total])
+                    encode_filtered_png_from_scratch(size, size, 2, filtered, total)
                 } else {
                     let row_len = n * 4 + 1;
                     let total = n * row_len;
-                    if filtered.len() < total {
-                        filtered.resize(total, 0);
-                    }
+                    prepare_png_scratch(filtered, total);
                     for y in 0..n {
                         let src = &rgba[y * n * 4..(y + 1) * n * 4];
                         filter_sub_rgba_row(src, &mut filtered[y * row_len..(y + 1) * row_len]);
                     }
-                    encode_filtered_png(size, size, 6, &filtered[..total])
+                    encode_filtered_png_from_scratch(size, size, 6, filtered, total)
                 }
             };
             SCRATCH.with(|cell| {
@@ -2061,25 +2064,48 @@ pub fn encode_grey_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: O
         OutputFormat::Png => {
             let channels = if all_opaque { 1 } else { 2 };
             let row_len = n * channels + 1;
-            let mut filtered = vec![0u8; n * row_len];
-            let mut row = vec![0u8; n * channels];
-            for y in 0..n {
-                let src = &rgba[y * n * 4..(y + 1) * n * 4];
-                let dst = &mut filtered[y * row_len..(y + 1) * row_len];
-                if all_opaque {
-                    for (p, v) in src.chunks_exact(4).zip(row.iter_mut()) {
-                        *v = p[0];
-                    }
-                    filter_sub_u8_row(&row, dst);
-                } else {
-                    for (p, v) in src.chunks_exact(4).zip(row.chunks_exact_mut(2)) {
-                        v[0] = luma(p);
-                        v[1] = p[3];
-                    }
-                    filter_sub_ga_row(&row, dst);
+            let total = n * row_len;
+            let row_need = n * channels;
+            let encode_with = |filtered: &mut Vec<u8>, row: &mut Vec<u8>| -> Bytes {
+                prepare_png_scratch(filtered, total);
+                if row.len() < row_need {
+                    row.resize(row_need, 0);
                 }
-            }
-            encode_filtered_png(size, size, if all_opaque { 0 } else { 4 }, &filtered)
+                let row_buf = &mut row[..row_need];
+                for y in 0..n {
+                    let src = &rgba[y * n * 4..(y + 1) * n * 4];
+                    let dst = &mut filtered[y * row_len..(y + 1) * row_len];
+                    if all_opaque {
+                        for (p, v) in src.chunks_exact(4).zip(row_buf.iter_mut()) {
+                            *v = p[0];
+                        }
+                        filter_sub_u8_row(row_buf, dst);
+                    } else {
+                        for (p, v) in src.chunks_exact(4).zip(row_buf.chunks_exact_mut(2)) {
+                            v[0] = luma(p);
+                            v[1] = p[3];
+                        }
+                        filter_sub_ga_row(row_buf, dst);
+                    }
+                }
+                encode_filtered_png_from_scratch(
+                    size,
+                    size,
+                    if all_opaque { 0 } else { 4 },
+                    filtered,
+                    total,
+                )
+            };
+            SCRATCH.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    let sc = &mut *guard;
+                    encode_with(&mut sc.img_buf, &mut sc.row_buf)
+                } else {
+                    let mut filtered = Vec::new();
+                    let mut row = Vec::new();
+                    encode_with(&mut filtered, &mut row)
+                }
+            })
         }
         OutputFormat::Jpeg { quality } => {
             let grey: Vec<u8> = rgba.chunks_exact(4).take(n * n).map(luma).collect();

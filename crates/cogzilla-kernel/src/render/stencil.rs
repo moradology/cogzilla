@@ -2,15 +2,17 @@
 
 use super::{ResampleFloat, cubic_weights};
 
-pub(super) struct PointStencil<T> {
-    pub(super) x: i64,
-    pub(super) y: i64,
-    fx: T,
-    fy: T,
-    dims: (i64, i64),
+/// 32-bit checked point stencil specialized for [`super::BandSource`] (`0 <= ifd_w, ifd_h <= i32::MAX`)
+/// so `wasm32` resampling hot loops emit pure 32-bit `i32`/`u32` ops with zero `i64` widening.
+pub(super) struct BandStencil {
+    pub(super) x: i32,
+    pub(super) y: i32,
+    fx: f32,
+    fy: f32,
+    dims: (u32, u32),
 }
 
-impl PointStencil<f32> {
+impl BandStencil {
     #[inline]
     pub(super) fn for_band(src: &super::BandSource<'_>, u: f32, v: f32) -> Option<Self> {
         if !src.contains_sample(u, v) {
@@ -19,13 +21,87 @@ impl PointStencil<f32> {
         let (x, fx) = super::fast_floor_i32(u);
         let (y, fy) = super::fast_floor_i32(v);
         Some(Self {
-            x: x.into(),
-            y: y.into(),
+            x,
+            y,
             fx,
             fy,
-            dims: (src.ifd_w().into(), src.ifd_h().into()),
+            dims: (src.ifd_w().max(0) as u32, src.ifd_h().max(0) as u32),
         })
     }
+
+    #[inline(always)]
+    fn in_bounds(&self, x: i32, y: i32) -> bool {
+        // Since `self.dims <= (i32::MAX as u32, i32::MAX as u32)`, both negative coordinates and
+        // `i32::MAX` wrapping additions cast to `>= 0x8000_0000 > self.dims` in one unsigned check.
+        (x as u32) < self.dims.0 && (y as u32) < self.dims.1
+    }
+
+    #[inline]
+    pub(super) fn bilinear(&self, read: impl Fn(i32, i32) -> f32) -> f32 {
+        let mut sum = 0.0f32;
+        let mut valid = 0.0f32;
+        let mut total = 0.0f32;
+        for (dy, wy) in [1.0 - self.fy, self.fy].into_iter().enumerate() {
+            for (dx, wx) in [1.0 - self.fx, self.fx].into_iter().enumerate() {
+                let x = self.x.wrapping_add(dx as i32);
+                let y = self.y.wrapping_add(dy as i32);
+                let weight = wx * wy;
+                if weight != 0.0 && self.in_bounds(x, y) {
+                    total += weight;
+                    let value = read(x, y);
+                    if !value.is_nan() {
+                        sum += value * weight;
+                        valid += weight;
+                    }
+                }
+            }
+        }
+        if valid >= 0.5 * total && valid > f32::POINT_WEIGHT_EPS {
+            sum / valid
+        } else {
+            f32::NAN
+        }
+    }
+
+    #[inline]
+    pub(super) fn cubic_weights(&self) -> ([f32; 4], [f32; 4]) {
+        (cubic_weights(self.fx), cubic_weights(self.fy))
+    }
+
+    #[inline]
+    pub(super) fn cubic(&self, read: impl Fn(i32, i32) -> f32) -> f32 {
+        let (wx, wy) = self.cubic_weights();
+        let mut sum = 0.0f32;
+        for (dy, wy) in wy.into_iter().enumerate() {
+            if wy == 0.0 {
+                continue;
+            }
+            for (dx, wx) in wx.into_iter().enumerate() {
+                if wx == 0.0 {
+                    continue;
+                }
+                let x = self.x.wrapping_add(dx as i32 - 1);
+                let y = self.y.wrapping_add(dy as i32 - 1);
+                if !self.in_bounds(x, y) {
+                    return self.bilinear(&read);
+                }
+                let value = read(x, y);
+                if value.is_nan() {
+                    return self.bilinear(&read);
+                }
+                sum += value * (wx * wy);
+            }
+        }
+        sum
+    }
+}
+
+struct PointStencil<T> {
+    x: i64,
+    y: i64,
+    fx: T,
+    fy: T,
+    dims: (i64, i64),
 }
 
 impl PointStencil<f64> {
