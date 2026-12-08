@@ -88,9 +88,9 @@ pub enum CustomColormap {
         /// Sorted `(stop_value, [r, g, b, a])` control points.
         stops: Vec<(f32, [u8; 4])>,
         direct_lookup: bool,
-        /// 256 entries spanning `stops[0].0..=stops[last].0`, baked once by
+        /// Each stop's OKLab coordinates (same order as `stops`), converted once by
         /// [`CustomColormap::with_space`] for [`ColormapSpace::Oklab`]; `None` lerps in sRGB.
-        baked: Option<Box<ColormapLut>>,
+        oklab: Option<Box<[[f32; 3]]>>,
     },
     Intervals {
         intervals: Vec<(f32, f32, [u8; 4])>,
@@ -191,7 +191,7 @@ impl CustomColormap {
                 return Ok(Some(Self::Linear {
                     stops,
                     direct_lookup: !rescale_explicit,
-                    baked: None,
+                    oklab: None,
                 }));
             }
             let mut rgba_u32 = [0u32; 256];
@@ -271,23 +271,13 @@ impl CustomColormap {
         }
     }
 
-    /// Interpolate a linear ramp in `space`. For [`ColormapSpace::Oklab`] the ramp is baked once
-    /// into a 256-entry table here, so rendering does no colour-space math per pixel.
+    /// Interpolate a linear ramp in `space`. For [`ColormapSpace::Oklab`] each stop is converted
+    /// to OKLab once here, so rendering only lerps between the two enclosing stops per pixel.
     pub fn with_space(self, space: ColormapSpace) -> Self {
         match self {
             Self::Linear { stops, direct_lookup, .. } if space == ColormapSpace::Oklab && stops.len() >= 2 => {
-                let (k0, k1) = (stops[0].0, stops[stops.len() - 1].0);
-                let rgba: [[u8; 4]; 256] = std::array::from_fn(|i| {
-                    let x = k0 + (k1 - k0) * (i as f32 / 255.0);
-                    let hi = stops.partition_point(|&(k, _)| k < x).clamp(1, stops.len() - 1);
-                    let ((a, ca), (b, cb)) = (stops[hi - 1], stops[hi]);
-                    crate::oklab::lerp_oklab_rgba(ca, cb, ((x - a) / (b - a)).clamp(0.0, 1.0))
-                });
-                let lut = ColormapLut::new(
-                    rgba.map(u32::from_le_bytes),
-                    rgba.map(|[r, g, b, _]| [r, g, b]),
-                );
-                Self::Linear { stops, direct_lookup, baked: Some(Box::new(lut)) }
+                let lab = stops.iter().map(|&(_, [r, g, b, _])| crate::oklab::srgb_to_oklab([r, g, b])).collect();
+                Self::Linear { stops, direct_lookup, oklab: Some(lab) }
             }
             other => other,
         }
@@ -343,15 +333,10 @@ impl CustomColormap {
                     extra.get(&key).copied().unwrap_or([0; 4])
                 }
             }
-            Self::Linear { stops, baked, .. } => {
+            Self::Linear { stops, oklab, .. } => {
                 let x = x as f32;
                 if stops.is_empty() {
                     return [0, 0, 0, 0];
-                }
-                if let Some(lut) = baked {
-                    let (k0, k1) = (stops[0].0, stops[stops.len() - 1].0);
-                    let i = ((x - k0) / (k1 - k0) * 255.0).round().clamp(0.0, 255.0) as usize;
-                    return lut.rgba_u32[i].to_le_bytes();
                 }
                 if x <= stops[0].0 {
                     return stops[0].1;
@@ -371,6 +356,12 @@ impl CustomColormap {
                     return c1;
                 }
                 let t = ((x - k0) / span).clamp(0.0, 1.0);
+                if let Some(lab) = oklab {
+                    let (p, q) = (lab[hi_idx - 1], lab[hi_idx]);
+                    let [r, g, b] = crate::oklab::oklab_to_srgb(std::array::from_fn(|k| p[k] + t * (q[k] - p[k])));
+                    let a = (f32::from(c0[3]) + t * (f32::from(c1[3]) - f32::from(c0[3]))).round().clamp(0.0, 255.0) as u8;
+                    return [r, g, b, a];
+                }
                 let lerp = |a: u8, b: u8| -> u8 {
                     (a as f32 + t * (b as f32 - a as f32))
                         .round()

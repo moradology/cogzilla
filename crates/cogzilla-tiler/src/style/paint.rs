@@ -197,9 +197,11 @@ pub fn paint_masked_npy(npy: &[u8], pixels: usize, paint: &Paint) -> Result<Vec<
         Some(_) => 12 + u32::from_le_bytes(npy.get(8..12).ok_or_else(bad)?.try_into().map_err(|_| bad())?) as usize,
         None => return Err(bad()),
     };
-    let floats: Vec<f32> = npy
-        .get(data_at..data_at + pixels * 12)
-        .ok_or_else(bad)?
+    // Exactly `(3, pixels)` f32s: two channels plus the mask, so a size mismatch cannot shift planes.
+    if npy.len() != data_at + pixels * 12 {
+        return Err(bad());
+    }
+    let floats: Vec<f32> = npy[data_at..]
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();

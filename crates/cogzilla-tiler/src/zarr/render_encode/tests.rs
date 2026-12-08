@@ -111,7 +111,7 @@ fn zarr_exact_int64_dtype_covers_all_guards() {
             custom_cmap: Some(cogzilla_kernel::CustomColormap::Linear {
                 stops: vec![(0.0, [0, 0, 0, 255])],
                 direct_lookup: false,
-                baked: None,
+                oklab: None,
             }),
             ..ZarrRenderSpec::default()
         },
@@ -294,7 +294,7 @@ fn zarr_wide_f64_dtype_and_encode_zarr_f64_plane_handle_wide_cf_unscale_and_form
             custom_cmap: Some(cogzilla_kernel::CustomColormap::Linear {
                 stops: vec![(0.0, [0, 0, 0, 255])],
                 direct_lookup: false,
-                baked: None,
+                oklab: None,
             }),
             ..ZarrRenderSpec::default()
         },

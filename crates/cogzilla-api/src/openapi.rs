@@ -120,7 +120,6 @@ fn common_band_render_params() -> Vec<Value> {
         P::Str("colormap", "JSON-encoded custom discrete or interval colormap"),
         P::Str("colormap_type", "Colormap type (explicit or linear)"),
         P::Str("colormap_space", "Interpolation space for linear colormaps (srgb or oklab)"),
-        P::Str("colormap_2d", "Built-in 2D colormap for two-channel images (see /colorMaps2d)"),
         P::Bool("return_mask", ""),
         P::Str("algorithm", "Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...)"),
         P::Str("algorithm_params", "JSON-encoded algorithm parameters"),
@@ -335,6 +334,10 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     let mut tile_q = concat(&[&extra_render, &ps(&[
         P::Int("tilesize", "Tile pixel dimension"), P::Num("buffer", "Tile buffer in pixels"), P::Int("padding", "Accepted (0..=64) for TiTiler compatibility (no-op; ignored)"),
     ])]);
+    // Only the COG tile routes paint two channels through a 2D colormap.
+    if prefix == "/cog" {
+        tile_q.push(P::Str("colormap_2d", "Built-in 2D colormap for two-channel images (see /colorMaps2d)").to_json());
+    }
     if caps.mosaic {
         tile_q.push(P::Str("output_dtype", "Fixed sample dtype for numeric NPY or GeoTIFF tiles, for example float64. Defaults to the mosaic declaration or per-tile inference.").to_json());
     }

@@ -74,3 +74,13 @@ fn oklab_baked_linear_colormap_matches_direct_interpolation() {
     let mid = cm.lookup_range(127.5, 0.0, 255.0);
     assert!(srgb_to_oklab([mid[0], mid[1], mid[2]])[0] > srgb_to_oklab([128, 0, 128])[0]);
 }
+
+#[test]
+fn oklab_linear_colormap_keeps_closely_spaced_stops() {
+    let cm = CustomColormap::from_json_str_with_type(r##"{"0":"#000000","1":"#ffffff","1000":"#000000"}"##, false, true)
+        .unwrap()
+        .with_space(ColormapSpace::Oklab);
+    assert_eq!(cm.lookup_range(1.0, 0.0, 1000.0), [255, 255, 255, 255]);
+    assert_eq!(cm.lookup_range(0.0, 0.0, 1000.0), [0, 0, 0, 255]);
+    assert_eq!(cm.lookup_range(1000.0, 0.0, 1000.0), [0, 0, 0, 255]);
+}

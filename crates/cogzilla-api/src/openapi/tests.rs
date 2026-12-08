@@ -347,3 +347,16 @@ fn pgstac_paths_have_matching_path_params_and_valid_methods() {
         }
     }
 }
+
+#[test]
+fn colormap_2d_is_documented_only_on_cog_tile_routes() {
+    let spec = build_openapi_spec();
+    let has = |path: &str| {
+        spec["paths"][path]["get"]["parameters"].as_array().is_some_and(|ps| ps.iter().any(|p| p["name"] == "colormap_2d"))
+    };
+    assert!(has("/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}"));
+    for path in ["/cog/preview", "/cog/bbox/{minx},{miny},{maxx},{maxy}.{format}", "/stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}"] {
+        assert!(spec["paths"].get(path).is_some(), "{path} missing");
+        assert!(!has(path), "{path} advertises colormap_2d");
+    }
+}

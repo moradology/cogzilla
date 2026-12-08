@@ -309,6 +309,18 @@ async fn colormap_2d_paints_two_bands_and_plain_two_band_png_stays_400() {
     }
     let one = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={}&bidx=1&colormap_2d=teal_magenta", tif.url());
     assert_eq!(send_req(&engine, Method::GET, &one, b"", &[]).await.0, StatusCode::BAD_REQUEST);
+
+    // A buffered tile is `(256 + 2·buffer)²`; the planes must split at that size.
+    let (status, _, body) = send_req(&engine, Method::GET, &format!("{base}&buffer=2&colormap_2d=joshua_stevens"), b"", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (w, h, buffered) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+    assert_eq!((w, h), (260, 260));
+    let crop: Vec<u8> = buffered.chunks_exact(260 * 4).skip(2).take(256).flat_map(|row| &row[8..8 + 256 * 4]).copied().collect();
+    let (_, _, plain) = cogzilla_codec::decode_png_rgba(&send_req(&engine, Method::GET, &format!("{base}&colormap_2d=joshua_stevens"), b"", &[]).await.2).unwrap();
+    assert_eq!(crop, plain, "buffered tile interior matches the unbuffered tile");
+
+    let tif = format!("/cog/tiles/WebMercatorQuad/0/0/0.tif?url={}&bidx=1&bidx=2&colormap_2d=joshua_stevens&rescale=0,100", tif.url());
+    assert_eq!(send_req(&engine, Method::GET, &tif, b"", &[]).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

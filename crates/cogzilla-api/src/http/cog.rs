@@ -378,6 +378,13 @@ async fn render_cog_raster_tile(
         &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st },
         tms, true,
     ).await?;
+    // Check before `.tif` is rewritten into an RGBA render below.
+    if pq.colormap_2d.is_some()
+        && (ct == GEOTIFF_CONTENT_TYPE
+            || matches!(treq.format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64))
+    {
+        return Err(TilerError::BadRequest("colormap_2d requires .png, .webp, or .jpg output".into()));
+    }
     if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
         treq.format = geotiff_render_format(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st, true);
     }
@@ -427,7 +434,7 @@ async fn render_cog_raster_tile(
         ortho,
     };
     if let (Some(colormap), Some((fmt, ct))) = (pq.colormap_2d, bivariate_fmt) {
-        return render_bivariate_tile(engine, &cogs, &geobox, plan, &pq, colormap, (fmt, ct), auto_etag).await;
+        return render_bivariate_tile(engine, &cogs, &geobox, out_dim, plan, &pq, colormap, (fmt, ct), auto_etag).await;
     }
     if auto_fmt
         && cogs.len() == 1
@@ -453,7 +460,7 @@ async fn render_cog_raster_tile(
 /// paint them through the 2D colormap into a true-colour image.
 #[allow(clippy::too_many_arguments)]
 async fn render_bivariate_tile(
-    engine: &TileEngine, cogs: &[Arc<cogzilla_tiler::OpenedCog>], geobox: &GeoBox, mut plan: RenderPlan,
+    engine: &TileEngine, cogs: &[Arc<cogzilla_tiler::OpenedCog>], geobox: &GeoBox, out_dim: u32, mut plan: RenderPlan,
     pq: &ParsedQuery, colormap: cogzilla_tiler::Colormap2dName, (fmt, ct): (OutputFormat, &'static str),
     auto_etag: Option<String>,
 ) -> Result<(Bytes, &'static str, Option<String>), TilerError> {
@@ -468,7 +475,8 @@ async fn render_bivariate_tile(
     plan.return_mask = true;
     plan.custom_colormap = None;
     let npy = render_cogs_with_plan(engine, cogs, geobox, &plan).await?;
-    let (w, h) = (geobox.width as usize, geobox.height as usize);
+    // With `buffer`, the render is `out_dim × out_dim`, not the geobox's tile size.
+    let (w, h) = (out_dim as usize, out_dim as usize);
     let rgba = cogzilla_tiler::style::paint::paint_masked_npy(&npy, w * h, &paint)?;
     let out = cogzilla_tiler::encode::encode_rgba_output_colour(w, h, &rgba, fmt, pq.return_mask);
     Ok((out, ct, auto_etag))
