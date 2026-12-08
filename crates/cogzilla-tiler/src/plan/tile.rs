@@ -264,7 +264,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     let vector_field = bq.algorithm.and_then(crate::algorithms::vector_field_algorithm).is_some();
     if vector_field && !q.vector_field {
         return Err(TilerError::BadRequest(format!(
-            "algorithm '{}' is only supported on /cog/tiles",
+            "algorithm '{}' is only supported on /cog, /stac, and /zarr tiles and /zarr/bbox",
             bq.algorithm.unwrap_or_default()
         )));
     }

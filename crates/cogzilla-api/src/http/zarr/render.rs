@@ -139,6 +139,19 @@ pub(super) fn resolve_zarr_tile_size(
     Ok(tile_size)
 }
 
+/// Side of a tile of `tile_size` with `buffer` pixels on each side, refused past `max_buffered`.
+pub(super) fn buffered_tile_dim(tile_size: u32, buffer: f32, max_buffered: u32, tms_id: &str) -> Result<u32, ZarrError> {
+    let out_dim = (tile_size as f32 + 2.0 * buffer).round() as u32;
+    if out_dim == 0 || out_dim > max_buffered {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "buffered tile size {out_dim} (tile_size={tile_size}, buffer={buffer}) exceeds maximum ({max_buffered}) for {tms_id}"
+            ),
+        });
+    }
+    Ok(out_dim)
+}
+
 fn zarr_binary_ok(
     body: Bytes,
     content_type: &'static str,
@@ -236,6 +249,22 @@ pub(super) async fn handle_tile(
     };
 
     let tile_size = resolve_zarr_tile_size(q, tms_id, matrix.tile_width, scale_opt)?;
+    // Before any dispatch: every raster path (vector fields included) renders `out_dim` pixels.
+    let out_dim = buffered_tile_dim(tile_size, q.common.buffer, crate::config::Config::global().max_tilesize.max(4096), tms_id)?;
+    if let Some((alg, vars)) = super::vector_field::vector_request(q)? {
+        let Some(tile_bounds) = tms.tile_bounds(z, x, y, q.common.buffer, tile_size) else {
+            return Err(ZarrError::NotFound { key: format!("tile {z}/{x}/{y} is out of matrix bounds for {tms_id}") }.into());
+        };
+        let dst_crs = tms.crs_model().map_err(|e| ZarrError::UnsupportedCrs { crs: tms_id.to_string(), detail: e.to_string() })?;
+        let (body, ct, token) = super::vector_field::render_vector_rect(
+            engine, q, alg, &vars, &dst_crs, tile_bounds, (out_dim, out_dim), ext_opt,
+        ).await?;
+        engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
+        let etag_key = format!("zarr:vector:{path}?{raw_query}#{token}");
+        let mut resp = zarr_binary_ok(body, ct, None, Some(&etag_key), if_none_match);
+        crate::http::responses::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), tms_id == "WorldCRS84Quad");
+        return Ok(resp);
+    }
 
     q.validate_single_band_bidx()?;
     let render_spec = zarr_render_spec_from_query(q)?;
@@ -246,17 +275,6 @@ pub(super) async fn handle_tile(
         None
     };
 
-    let out_dim = (tile_size as f32 + 2.0 * q.common.buffer).round() as u32;
-    let max_buffered = crate::config::Config::global().max_tilesize.max(4096);
-    if out_dim == 0 || out_dim > max_buffered {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "buffered tile size {out_dim} (tile_size={tile_size}, buffer={}) exceeds maximum ({max_buffered}) for {tms_id}",
-                q.common.buffer
-            ),
-        }
-        .into());
-    }
     let Some(tile_bounds) = tms.tile_bounds(z, x, y, q.common.buffer, tile_size) else {
         return Err(ZarrError::NotFound {
             key: format!("tile {z}/{x}/{y} is out of matrix bounds for {tms_id}"),
@@ -488,6 +506,20 @@ async fn handle_rect_common(
     dims: Option<(u32, u32)>,
 ) -> Result<Response<Full<Bytes>>, TilerError> {
     let RectReqMeta { ext, raw_query, if_none_match, etag_prefix } = *meta;
+    if let Some((alg, vars)) = super::vector_field::vector_request(q)? {
+        let Some((crs, epsg, bounds)) = target else {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("algorithm '{alg}' renders on /zarr/tiles and /zarr/bbox"),
+            }
+            .into());
+        };
+        let (w, h) = dims.unwrap_or_else(|| bbox_dims(q, bounds));
+        let (body, ct, token) = super::vector_field::render_vector_rect(engine, q, alg, &vars, &crs, bounds, (w, h), ext).await?;
+        let etag_key = format!("{etag_prefix}:{w}x{h}?{raw_query}#{token}");
+        let mut resp = zarr_binary_ok(body, ct, None, Some(&etag_key), if_none_match);
+        crate::http::responses::attach_geo_headers(&mut resp, bounds, (epsg != 0).then_some(epsg), false);
+        return Ok(resp);
+    }
     q.validate_single_band_bidx()?;
     let render_spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
@@ -495,21 +527,7 @@ async fn handle_rect_common(
     let (opts, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
     let (dst_crs, dst_epsg, dst_bounds, (out_w, out_h)) = match target {
         Some((crs, epsg, bounds)) => {
-            let wh = dims.unwrap_or_else(|| {
-                let (dw, dh) = if let Some(ms) = q.max_size().filter(|&m| m > 0) {
-                    crate::http::band_request::aspect_preserving_dims(bounds, ms)
-                } else if q.common.width.is_some() || q.common.height.is_some() {
-                    crate::http::band_request::aspect_preserving_dims(bounds, 256)
-                } else {
-                    (256, 256)
-                };
-                cogzilla_tiler::plan::dims::resolve_query_dims(
-                    dw,
-                    dh,
-                    q.common.width,
-                    q.common.height,
-                )
-            });
+            let wh = dims.unwrap_or_else(|| bbox_dims(q, bounds));
             (crs, epsg, bounds, wh)
         }
         None => {
@@ -563,6 +581,18 @@ async fn handle_rect_common(
         false,
     );
     Ok(resp)
+}
+
+/// Output size of a `/zarr/bbox` request without `{width}x{height}` in its path.
+fn bbox_dims(q: &ZarrQuery, bounds: [f64; 4]) -> (u32, u32) {
+    let (dw, dh) = if let Some(ms) = q.max_size().filter(|&m| m > 0) {
+        crate::http::band_request::aspect_preserving_dims(bounds, ms)
+    } else if q.common.width.is_some() || q.common.height.is_some() {
+        crate::http::band_request::aspect_preserving_dims(bounds, 256)
+    } else {
+        (256, 256)
+    };
+    cogzilla_tiler::plan::dims::resolve_query_dims(dw, dh, q.common.width, q.common.height)
 }
 
 pub(super) async fn handle_preview(

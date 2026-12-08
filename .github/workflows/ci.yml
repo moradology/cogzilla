@@ -324,7 +324,8 @@ jobs:
         run: |
           cargo test -p cogzilla-codec --no-default-features --locked
           cargo test -p cogzilla-kernel --no-default-features --locked
-          cargo test -p cogzilla-tiler --no-default-features --locked
+          cargo check -p cogzilla-tiler --no-default-features --locked
+          cargo test -p cogzilla-tiler --no-default-features --features full-codecs,expr-vm,vector,writer --locked
           cargo check -p cogzilla-tiler --no-default-features --features pmtiles --locked
           cargo check -p cogzilla-tiler --no-default-features --features native-io --locked
           if cargo tree -p cogzilla-tiler --no-default-features --features native-io --locked | grep -E "cogzilla-(zarr|pmtiles|catalog|parquet)"; then

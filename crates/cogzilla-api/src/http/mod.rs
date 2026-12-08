@@ -41,6 +41,7 @@ mod stac;
 mod statistics;
 mod vertical;
 mod viewshed;
+mod vector_field;
 mod wms;
 pub(crate) mod zarr;
 #[cfg(test)]

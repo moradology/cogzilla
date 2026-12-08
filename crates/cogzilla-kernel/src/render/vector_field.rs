@@ -19,10 +19,15 @@ pub enum VectorAlgorithm {
     ShearStrain,
     /// `U` packed into red and `V` into green of an RGBA8 PNG.
     WindPng,
+    /// WMO wind barbs on a global pixel lattice, RGBA8.
+    WindBarbs,
+    /// Quiver arrows on a global pixel lattice, RGBA8.
+    Quiver,
 }
 
 impl VectorAlgorithm {
-    pub const ALL: [Self; 4] = [Self::Divergence, Self::Vorticity, Self::ShearStrain, Self::WindPng];
+    pub const ALL: [Self; 6] =
+        [Self::Divergence, Self::Vorticity, Self::ShearStrain, Self::WindPng, Self::WindBarbs, Self::Quiver];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -30,12 +35,28 @@ impl VectorAlgorithm {
             Self::Vorticity => "vorticity",
             Self::ShearStrain => "shear_strain",
             Self::WindPng => "wind_png",
+            Self::WindBarbs => "wind_barbs",
+            Self::Quiver => "quiver",
         }
     }
 
-    /// Whether the kernel reads neighbours (and so wants a one-pixel halo around a tile).
+    /// Whether the kernel differentiates neighbours (and so wants a one-pixel halo around a tile).
     pub const fn needs_halo(self) -> bool {
-        !matches!(self, Self::WindPng)
+        self.is_kinematic()
+    }
+
+    /// Divergence, vorticity, or shear strain: a derivative of the field.
+    pub const fn is_kinematic(self) -> bool {
+        matches!(self, Self::Divergence | Self::Vorticity | Self::ShearStrain)
+    }
+
+    /// The glyph a lattice algorithm draws.
+    pub const fn glyph(self) -> Option<super::wind_glyph::GlyphKind> {
+        match self {
+            Self::WindBarbs => Some(super::wind_glyph::GlyphKind::WindBarbs),
+            Self::Quiver => Some(super::wind_glyph::GlyphKind::Quiver),
+            _ => None,
+        }
     }
 }
 
@@ -52,7 +73,7 @@ impl std::str::FromStr for VectorAlgorithm {
         Self::ALL
             .into_iter()
             .find(|a| a.as_str().eq_ignore_ascii_case(s.trim()))
-            .ok_or_else(|| format!("unknown vector algorithm '{s}' (expected divergence, vorticity, shear_strain, or wind_png)"))
+            .ok_or_else(|| format!("unknown vector algorithm '{s}' (expected divergence, vorticity, shear_strain, wind_png, wind_barbs, or quiver)"))
     }
 }
 
@@ -139,7 +160,7 @@ fn deriv(i: usize, n: usize, step_m: f64, at: impl Fn(usize) -> f32) -> f64 {
 /// `dx_m[r]` / `dy_m[r]` are ground pixel spacings and `lat_rad_per_row[r]` the latitude of row
 /// `r`. Derivatives are central inside and one-sided on borders; any non-finite neighbour makes
 /// the pixel `NaN`. Spherical metric terms (`tan φ / R`) make the results exact on lat/lon and
-/// Mercator grids. [`VectorAlgorithm::WindPng`] yields the wind speed `|V|`.
+/// Mercator grids. Non-kinematic algorithms yield the wind speed `|V|`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_kinematics(
     u: &[f32],
@@ -162,7 +183,7 @@ pub fn compute_kinematics(
             if !uc.is_finite() || !vc.is_finite() {
                 continue;
             }
-            if alg == VectorAlgorithm::WindPng {
+            if !alg.is_kinematic() {
                 out[i] = uc.hypot(vc) as f32;
                 continue;
             }
@@ -177,7 +198,7 @@ pub fn compute_kinematics(
                 VectorAlgorithm::ShearStrain => {
                     (du_dx - dv_dy - vc * metric).hypot(dv_dx + du_dy + uc * metric)
                 }
-                VectorAlgorithm::WindPng => unreachable!(),
+                _ => unreachable!(),
             };
             out[i] = val as f32;
         }
