@@ -1164,9 +1164,7 @@ impl FetchByteStore {
             .await
             .map_err(|e| IoError::Transport(format!("Response.arrayBuffer() rejected: {e:?}")))?;
         let u8arr = js_sys::Uint8Array::new(&buf);
-        let mut vec = vec![0u8; u8arr.length() as usize];
-        u8arr.copy_to(&mut vec);
-        Ok(Bytes::from(vec))
+        Ok(Bytes::from(u8arr.to_vec()))
     }
 
     /// Cancel an unconsumed `Response.body` `ReadableStream` without blocking (CSP-safe: avoids
@@ -1205,12 +1203,13 @@ impl FetchByteStore {
         resp: &web_sys::Response,
         max_bytes: usize,
     ) -> Result<Result<Bytes, (u64, Option<u64>)>, IoError> {
-        if let Some(cl) = resp
+        let content_length = resp
             .headers()
             .get("content-length")
             .ok()
             .flatten()
-            .and_then(|s| s.trim().parse::<u64>().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if let Some(cl) = content_length
             && cl > max_bytes as u64
         {
             Self::cancel_response_body(resp);
@@ -1218,7 +1217,7 @@ impl FetchByteStore {
         }
 
         if let Some(reader) = WebResponseStreamReader::try_open(resp.as_ref()) {
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(content_length.unwrap_or(0) as usize);
             let mut total_read: u64 = 0;
 
             while let Some(u8arr) = reader.next_chunk().await? {

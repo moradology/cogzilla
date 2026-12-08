@@ -157,12 +157,15 @@ fn copy_lz4_sequences(mut src: &[u8], out: &mut Vec<u8>, max_out: usize) -> Opti
     Some(())
 }
 
-/// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle).
-pub fn unshuffle_bytes(
+/// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle) into a caller-supplied
+/// destination buffer (resized to `src.len()`, reusing its existing allocation without zeroing
+/// when `dst.len() >= src.len()`).
+pub fn unshuffle_bytes_into(
     src: &[u8],
+    dst: &mut Vec<u8>,
     elem_size: usize,
     chunk_key: &str,
-) -> Result<Vec<u8>, ZarrError> {
+) -> Result<(), ZarrError> {
     if elem_size == 0 {
         return Err(ZarrError::Codec {
             codec: "shuffle".into(),
@@ -170,11 +173,23 @@ pub fn unshuffle_bytes(
             detail: "elementsize must be >= 1".into(),
         });
     }
+    dst.resize(src.len(), 0);
     if elem_size == 1 || src.is_empty() {
-        return Ok(src.to_vec());
+        dst.copy_from_slice(src);
+        return Ok(());
     }
-    let mut out = vec![0u8; src.len()];
-    unshuffle_into(src, &mut out, elem_size);
+    unshuffle_into(src, dst, elem_size);
+    Ok(())
+}
+
+/// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle).
+pub fn unshuffle_bytes(
+    src: &[u8],
+    elem_size: usize,
+    chunk_key: &str,
+) -> Result<Vec<u8>, ZarrError> {
+    let mut out = Vec::new();
+    unshuffle_bytes_into(src, &mut out, elem_size, chunk_key)?;
     Ok(out)
 }
 
@@ -270,19 +285,23 @@ fn unshuffle_16(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Bit-unshuffle a buffer whose bits were transposed across all of its elements.
+/// Bit-unshuffle a buffer into a caller-supplied destination buffer (resized to `src.len()`,
+/// reusing its existing allocation without zeroing when `dst.len() >= src.len()`), using `scratch`
+/// for non-standard element widths (`elem_size` not in `{1, 2, 4, 8, 16}`).
 ///
 /// Groups of 8 elements (`8 * elem_size` bytes) have their bits transposed across the 8 elements;
 /// trailing elements `< 8` are byte-unshuffled, and any remaining bytes `< elem_size` are copied.
 ///
 /// Blosc does not use the trailing-element rule: c-blosc stores a block whose element count is
-/// not a multiple of 8 as-is. `blosc::decompress_blosc` therefore calls this only for blocks
-/// with a multiple-of-8 element count and copies the others.
-pub fn unbitshuffle_bytes(
+/// not a multiple of 8 as-is. `blosc::decompress_blosc` therefore calls `unbitshuffle_into` only
+/// for blocks with a multiple-of-8 element count and copies the others.
+pub fn unbitshuffle_bytes_into(
     src: &[u8],
+    dst: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
     elem_size: usize,
     chunk_key: &str,
-) -> Result<Vec<u8>, ZarrError> {
+) -> Result<(), ZarrError> {
     if elem_size == 0 {
         return Err(ZarrError::Codec {
             codec: "bitshuffle".into(),
@@ -290,11 +309,22 @@ pub fn unbitshuffle_bytes(
             detail: "elementsize must be >= 1".into(),
         });
     }
+    dst.resize(src.len(), 0);
     if src.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let mut out = vec![0u8; src.len()];
-    unbitshuffle_into(src, &mut out, elem_size, &mut Vec::new());
+    unbitshuffle_into(src, dst, elem_size, scratch);
+    Ok(())
+}
+
+/// Bit-unshuffle a buffer whose bits were transposed across all of its elements.
+pub fn unbitshuffle_bytes(
+    src: &[u8],
+    elem_size: usize,
+    chunk_key: &str,
+) -> Result<Vec<u8>, ZarrError> {
+    let mut out = Vec::new();
+    unbitshuffle_bytes_into(src, &mut out, &mut Vec::new(), elem_size, chunk_key)?;
     Ok(out)
 }
 

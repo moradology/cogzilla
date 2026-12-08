@@ -18,14 +18,17 @@ use cogzilla_tiler::{
     TilerOutputFormat,
 };
 #[cfg(feature = "mosaic")]
-use cogzilla_tiler::{InMemoryCatalog, MosaicQuery, MosaicReader, OpenedCog, SceneEntry, wgs84_bbox_to_3857};
+use cogzilla_tiler::{
+    InMemoryCatalog, MosaicQuery, MosaicReader, OpenedCog, SceneEntry, Selection,
+    wgs84_bbox_to_3857,
+};
 #[cfg(feature = "zarr")]
 use cogzilla_tiler::{CoordValues, ZarrCaches, ZarrError, ZarrOpenOpts, ZarrReader, read_coord_1d_values};
 use futures_util::future::try_join_all;
 
 use crate::options::{
-    CogMetadata, RenderOptions, WasmCacheStats, build_render_plan, non_empty_trimmed,
-    parse_colormap, parse_resample, resolve_tile_geobox,
+    CogMetadata, RenderOptions, WasmCacheStats, build_render_plan_with_resample,
+    non_empty_trimmed, parse_colormap, parse_resample, resolve_tile_geobox,
 };
 #[cfg(feature = "mosaic")]
 use crate::options::parse_pixel_selection;
@@ -335,6 +338,10 @@ fn next_option_handle() -> u32 {
 
 struct Compiled<T> {
     opts: T,
+    resample: ResampleMode,
+    colormap: ColormapName,
+    #[cfg(feature = "mosaic")]
+    pixel_selection: Option<Selection>,
     custom_colormap: Option<CustomColormap>,
 }
 
@@ -348,6 +355,40 @@ impl<'a, T> Call<'a, T> {
         match self {
             Self::Raw(opts) => opts,
             Self::Compiled(compiled) => &compiled.opts,
+        }
+    }
+
+    fn resolve_resample(
+        &self,
+        raw: impl FnOnce(&'a T) -> Option<&'a str>,
+    ) -> Result<ResampleMode, WasmError> {
+        match self {
+            Self::Compiled(compiled) => Ok(compiled.resample),
+            Self::Raw(opts) => parse_resample(raw(opts)).map_err(WasmError::bad_request),
+        }
+    }
+
+    fn resolve_colormap(
+        &self,
+        fallback: ColormapName,
+        raw: impl FnOnce(&'a T) -> Option<&'a str>,
+    ) -> Result<ColormapName, WasmError> {
+        match self {
+            Self::Compiled(compiled) => Ok(compiled.colormap),
+            Self::Raw(opts) => {
+                parse_colormap(raw(opts), fallback).map_err(WasmError::bad_request)
+            }
+        }
+    }
+
+    #[cfg(feature = "mosaic")]
+    fn resolve_pixel_selection(
+        &self,
+        raw: impl FnOnce(&'a T) -> Option<&'a str>,
+    ) -> Result<Option<Selection>, WasmError> {
+        match self {
+            Self::Compiled(compiled) => Ok(compiled.pixel_selection),
+            Self::Raw(opts) => parse_pixel_selection(raw(opts)).map_err(WasmError::bad_request),
         }
     }
 
@@ -923,18 +964,18 @@ impl WasmEngine {
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
         let opts = call.opts();
-        // Validate options upfront so typos and invalid specs fail fast before any I/O.
+        // Validate options upfront so typos and invalid specs fail fast before any I/O;
+        // compiled handles reuse the pre-parsed resample, colormap, and pixel selection.
         #[cfg(feature = "mosaic")]
-        let pixel_selection = parse_pixel_selection(opts.pixel_selection.as_deref())
-            .map_err(WasmError::bad_request)?;
-        let _ = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
-        let _ = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Grayscale)
-            .map_err(WasmError::bad_request)?;
+        let pixel_selection = call.resolve_pixel_selection(|o| o.pixel_selection.as_deref())?;
+        let resample = call.resolve_resample(|o| o.reproject.as_deref())?;
+        let _ = call.resolve_colormap(ColormapName::Grayscale, |o| o.colormap_name.as_deref())?;
         let custom_colormap = call
             .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?;
         let make_plan = |band_count: u16, asset_count: usize| -> Result<RenderPlan, WasmError> {
             let mut plan =
-                build_render_plan(opts, band_count, asset_count).map_err(WasmError::bad_request)?;
+                build_render_plan_with_resample(opts, band_count, asset_count, resample)
+                    .map_err(WasmError::bad_request)?;
             attach_custom_colormap(&mut plan, custom_colormap.as_deref())?;
             plan.format = TilerOutputFormat::Raster(format);
             Ok(plan)
@@ -1342,9 +1383,9 @@ impl WasmEngine {
         let opts = call.opts();
         let geobox = resolve_tile_geobox(opts.tms.as_deref(), z, x, y, 256)
             .map_err(WasmError::bad_request)?;
-        let colormap = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis)
-            .map_err(WasmError::bad_request)?;
-        let resample = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
+        let colormap =
+            call.resolve_colormap(ColormapName::Viridis, |o| o.colormap_name.as_deref())?;
+        let resample = call.resolve_resample(|o| o.reproject.as_deref())?;
         let custom_colormap = call
             .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?;
 
@@ -1381,13 +1422,18 @@ impl WasmEngine {
         Ok(out.bytes)
     }
 
-    /// Pre-validate and store [`RenderOptions`] (plus any pre-parsed `custom_colormap`) under an
-    /// integer handle so repeated tile renders skip per-tile JSON parsing.
+    /// Pre-validate and store [`RenderOptions`] (plus pre-parsed resample, colormap,
+    /// pixel selection, and `custom_colormap`) under an integer handle so repeated tile renders
+    /// skip per-tile JSON and string parsing.
     pub fn compile_render_options(&self, opts: RenderOptions) -> Result<u32, WasmError> {
         #[cfg(feature = "mosaic")]
-        let _ = parse_pixel_selection(opts.pixel_selection.as_deref())
+        let pixel_selection = parse_pixel_selection(opts.pixel_selection.as_deref())
             .map_err(WasmError::bad_request)?;
-        let plan = build_render_plan(&opts, 1, 1).map_err(WasmError::bad_request)?;
+        let resample = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
+        let colormap = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Grayscale)
+            .map_err(WasmError::bad_request)?;
+        let plan = build_render_plan_with_resample(&opts, 1, 1, resample)
+            .map_err(WasmError::bad_request)?;
         let custom_colormap =
             parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
         if custom_colormap.is_some() && !supports_custom_colormap(&plan.style) {
@@ -1398,6 +1444,10 @@ impl WasmEngine {
         let h = next_option_handle();
         let compiled = Arc::new(Compiled {
             opts,
+            resample,
+            colormap,
+            #[cfg(feature = "mosaic")]
+            pixel_selection,
             custom_colormap,
         });
         self.with_tables_mut(|t| {
@@ -1473,18 +1523,23 @@ impl WasmEngine {
         self.render_tile_handle_fmt(url, z, x, y, handle, OutputFormat::RawF32).await
     }
 
-    /// Pre-validate and store [`ZarrRenderOptions`] (plus any pre-parsed `custom_colormap`) under
-    /// an integer handle so repeated Zarr tile renders skip per-tile JSON parsing.
+    /// Pre-validate and store [`ZarrRenderOptions`] (plus pre-parsed resample, colormap, and
+    /// `custom_colormap`) under an integer handle so repeated Zarr tile renders skip per-tile JSON
+    /// and string parsing.
     #[cfg(feature = "zarr")]
     pub fn compile_zarr_options(&self, opts: ZarrRenderOptions) -> Result<u32, WasmError> {
-        let _ = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis)
+        let colormap = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis)
             .map_err(WasmError::bad_request)?;
-        let _ = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
+        let resample = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
         let custom_colormap =
             parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
         let h = next_option_handle();
         let compiled = Arc::new(Compiled {
             opts,
+            resample,
+            colormap,
+            #[cfg(feature = "mosaic")]
+            pixel_selection: None,
             custom_colormap,
         });
         self.with_tables_mut(|t| {

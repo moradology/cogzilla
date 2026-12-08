@@ -13,7 +13,8 @@ use crate::scientific::{self, native_endian};
 use crate::{ArrayMeta, CodecSpec, Endianness, SampleType, StringDtype, ZarrError, ZarrVersion};
 
 pub use crate::codec_primitives::{
-    MAX_DECODED_CHUNK_BYTES, decompress_lz4_block, unbitshuffle_bytes, unshuffle_bytes,
+    MAX_DECODED_CHUNK_BYTES, decompress_lz4_block, unbitshuffle_bytes, unbitshuffle_bytes_into,
+    unshuffle_bytes, unshuffle_bytes_into,
 };
 
 /// Human-readable list of codecs supported by this build (included in `UnsupportedCodec` errors).
@@ -387,6 +388,32 @@ fn decompress_bytes_stage(
     }
 }
 
+/// Cap retained thread-local shuffle scratch buffers so a single huge chunk cannot pin excessive
+/// heap / WASM linear memory indefinitely.
+const MAX_RETAINED_SHUFFLE_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct ShuffleScratch {
+    dst: Vec<u8>,
+    bit_tmp: Vec<u8>,
+}
+
+impl ShuffleScratch {
+    fn trim_oversized(&mut self) {
+        if self.dst.capacity() > MAX_RETAINED_SHUFFLE_SCRATCH_BYTES {
+            self.dst = Vec::new();
+        }
+        if self.bit_tmp.capacity() > MAX_RETAINED_SHUFFLE_SCRATCH_BYTES {
+            self.bit_tmp = Vec::new();
+        }
+    }
+}
+
+thread_local! {
+    static SHUFFLE_SCRATCH: std::cell::RefCell<ShuffleScratch> =
+        std::cell::RefCell::new(ShuffleScratch::default());
+}
+
 /// Decode a raw chunk payload with an explicit chunk shape and codec list (also usable by
 /// inner chunks of a v3 shard).
 pub fn decode_chunk_with_shape(
@@ -424,11 +451,71 @@ pub fn decode_chunk_with_shape(
             }
             StageOp::Shuffle(explicit) => {
                 let elem_size = explicit.unwrap_or_else(|| stage.wire_dtype.bytes_per_sample());
-                buf = Cow::Owned(unshuffle_bytes(&buf, elem_size, chunk_key)?);
+                if elem_size == 0 {
+                    return Err(ZarrError::Codec {
+                        codec: "shuffle".into(),
+                        chunk_key: chunk_key.into(),
+                        detail: "elementsize must be >= 1".into(),
+                    });
+                }
+                if elem_size > 1 && !buf.is_empty() {
+                    match &mut buf {
+                        Cow::Owned(vec) => {
+                            SHUFFLE_SCRATCH.with(|cell| {
+                                let mut scratch = cell.borrow_mut();
+                                unshuffle_bytes_into(vec, &mut scratch.dst, elem_size, chunk_key)?;
+                                std::mem::swap(vec, &mut scratch.dst);
+                                scratch.trim_oversized();
+                                Ok::<(), ZarrError>(())
+                            })?;
+                        }
+                        Cow::Borrowed(slice) => {
+                            let mut out = Vec::new();
+                            unshuffle_bytes_into(slice, &mut out, elem_size, chunk_key)?;
+                            buf = Cow::Owned(out);
+                        }
+                    }
+                }
             }
             StageOp::BitShuffle(explicit) => {
                 let elem_size = explicit.unwrap_or_else(|| stage.wire_dtype.bytes_per_sample());
-                buf = Cow::Owned(unbitshuffle_bytes(&buf, elem_size, chunk_key)?);
+                if elem_size == 0 {
+                    return Err(ZarrError::Codec {
+                        codec: "bitshuffle".into(),
+                        chunk_key: chunk_key.into(),
+                        detail: "elementsize must be >= 1".into(),
+                    });
+                }
+                if !buf.is_empty() {
+                    match &mut buf {
+                        Cow::Owned(vec) => {
+                            SHUFFLE_SCRATCH.with(|cell| {
+                                let mut scratch = cell.borrow_mut();
+                                let ShuffleScratch { dst, bit_tmp } = &mut *scratch;
+                                unbitshuffle_bytes_into(vec, dst, bit_tmp, elem_size, chunk_key)?;
+                                std::mem::swap(vec, dst);
+                                scratch.trim_oversized();
+                                Ok::<(), ZarrError>(())
+                            })?;
+                        }
+                        Cow::Borrowed(slice) => {
+                            let mut out = Vec::new();
+                            SHUFFLE_SCRATCH.with(|cell| {
+                                let mut scratch = cell.borrow_mut();
+                                unbitshuffle_bytes_into(
+                                    slice,
+                                    &mut out,
+                                    &mut scratch.bit_tmp,
+                                    elem_size,
+                                    chunk_key,
+                                )?;
+                                scratch.trim_oversized();
+                                Ok::<(), ZarrError>(())
+                            })?;
+                            buf = Cow::Owned(out);
+                        }
+                    }
+                }
             }
             StageOp::Bytes(endian) => {
                 ensure_exact_len(&buf, stage.wire_bytes, "bytes", chunk_key)?;
