@@ -9,9 +9,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use cogzilla_codec::jxl::decode_jxl_tile;
-use cogzilla_codec::jxl_encode::{
-    JxlEncodeOptions, encode_jxl_f32_planes, encode_jxl_u16_planes,
-};
+use cogzilla_codec::jxl_encode::{JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes};
 use cogzilla_codec::slab::BandData;
 use cogzilla_codec::{BlockLayout, ByteOrder, Compression, PlanarConfig, Predictor};
 use cogzilla_kernel::OutputFormat;
@@ -223,7 +221,13 @@ fn main() {
         let mut jxl_bytes = Vec::new();
         let (jxl_sz, jxl_med, _) = measure_ms(5, 35, || {
             jxl_bytes =
-                encode_jxl_u16_planes(&[&u16_dem], W, H, JxlEncodeOptions::lossless()).unwrap();
+                encode_jxl_planes(
+                    JxlPlanes::U16(&[&u16_dem]),
+                    W,
+                    H,
+                    JxlBitDepth::Uint16,
+                    JxlEncodeOptions::lossless(),
+                ).unwrap();
             jxl_bytes.len()
         });
         let dec = decode_jxl_tile(&jxl_bytes, &jxl_layout(1, SampleType::Uint16), H, 1, None)
@@ -278,7 +282,13 @@ fn main() {
         let f64_all: Vec<f64> = bands.iter().flatten().map(|&v| f64::from(v)).collect();
         let mut jxl_bytes = Vec::new();
         let (jxl_sz, jxl_med, _) = measure_ms(3, 25, || {
-            jxl_bytes = encode_jxl_u16_planes(&refs, W, H, JxlEncodeOptions::lossless()).unwrap();
+            jxl_bytes = encode_jxl_planes(
+                JxlPlanes::U16(&refs),
+                W,
+                H,
+                JxlBitDepth::Uint16,
+                JxlEncodeOptions::lossless(),
+            ).unwrap();
             jxl_bytes.len()
         });
         let dec = decode_jxl_tile(&jxl_bytes, &jxl_layout(4, SampleType::Uint16), H, 4, None)
@@ -338,7 +348,13 @@ fn main() {
         let mut jxl_bytes = Vec::new();
         let (jxl_sz, jxl_med, _) = measure_ms(3, 25, || {
             jxl_bytes =
-                encode_jxl_f32_planes(&[&plane], W, H, JxlEncodeOptions::lossless()).unwrap();
+                encode_jxl_planes(
+                    JxlPlanes::F32(&[&plane]),
+                    W,
+                    H,
+                    JxlBitDepth::Float32,
+                    JxlEncodeOptions::lossless(),
+                ).unwrap();
             jxl_bytes.len()
         });
         let dec = decode_jxl_tile(&jxl_bytes, &jxl_layout(1, SampleType::Float32), H, 1, None)

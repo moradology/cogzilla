@@ -879,7 +879,7 @@ pub(super) fn encode_planes_scientific_jxl(
     #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
     {
         use cogzilla_codec::jxl_encode::{
-            JxlEncodeOptions, encode_jxl_f32_planes, encode_jxl_u8_planes, encode_jxl_u16_planes,
+            JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
         };
 
         let pixels = width.saturating_mul(height);
@@ -934,7 +934,7 @@ pub(super) fn encode_planes_scientific_jxl(
                     opts.has_alpha = true;
                 }
                 let refs: Vec<&[u8]> = u8_planes.iter().map(Vec::as_slice).collect();
-                encode_jxl_u8_planes(&refs, w, h, opts)
+                encode_jxl_planes(JxlPlanes::U8(&refs), w, h, JxlBitDepth::Uint8, opts)
                     .map(|b| Some(Bytes::from(b)))
                     .map_err(|e| TilerError::Io(e.into()))
             }
@@ -983,7 +983,7 @@ pub(super) fn encode_planes_scientific_jxl(
                     opts.has_alpha = true;
                 }
                 let refs: Vec<&[u16]> = u16_planes.iter().map(Vec::as_slice).collect();
-                encode_jxl_u16_planes(&refs, w, h, opts)
+                encode_jxl_planes(JxlPlanes::U16(&refs), w, h, JxlBitDepth::Uint16, opts)
                     .map(|b| Some(Bytes::from(b)))
                     .map_err(|e| TilerError::Io(e.into()))
             }
@@ -999,7 +999,13 @@ pub(super) fn encode_planes_scientific_jxl(
                 let refs: Vec<&[f32]> = (0..bands)
                     .map(|b| &values[b * pixels..(b + 1) * pixels])
                     .collect();
-                encode_jxl_f32_planes(&refs, w, h, JxlEncodeOptions::lossless())
+                encode_jxl_planes(
+                    JxlPlanes::F32(&refs),
+                    w,
+                    h,
+                    JxlBitDepth::Float32,
+                    JxlEncodeOptions::lossless(),
+                )
                     .map(|b| Some(Bytes::from(b)))
                     .map_err(|e| TilerError::Io(e.into()))
             }

@@ -826,7 +826,7 @@ pub fn encode_zarr_plane_with_halo_typed(
         #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
         {
             use cogzilla_codec::jxl_encode::{
-                JxlEncodeOptions, encode_jxl_f32_planes, encode_jxl_u16_planes,
+                JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
             };
             if jxl_kind == SampleType::Uint16 {
                 let nodata_u16 = opts
@@ -858,16 +858,29 @@ pub fn encode_zarr_plane_with_halo_typed(
                 let mut jxl_opts = JxlEncodeOptions::lossless();
                 let res = if opts.return_mask && any_transparent {
                     jxl_opts.has_alpha = true;
-                    encode_jxl_u16_planes(&[&u16_plane, &alpha_u16], out_w, out_h, jxl_opts)
+                    encode_jxl_planes(
+                        JxlPlanes::U16(&[&u16_plane, &alpha_u16]),
+                        out_w,
+                        out_h,
+                        JxlBitDepth::Uint16,
+                        jxl_opts,
+                    )
                 } else {
-                    encode_jxl_u16_planes(&[&u16_plane], out_w, out_h, jxl_opts)
+                    encode_jxl_planes(
+                        JxlPlanes::U16(&[&u16_plane]),
+                        out_w,
+                        out_h,
+                        JxlBitDepth::Uint16,
+                        jxl_opts,
+                    )
                 };
                 return res.map_or_else(|_| Bytes::new(), Bytes::from);
             }
-            return encode_jxl_f32_planes(
-                &[final_plane],
+            return encode_jxl_planes(
+                JxlPlanes::F32(&[final_plane]),
                 out_w,
                 out_h,
+                JxlBitDepth::Float32,
                 JxlEncodeOptions::lossless(),
             )
             .map_or_else(|_| Bytes::new(), Bytes::from);

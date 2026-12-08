@@ -977,7 +977,9 @@ mod compat {
         nodata: Option<&str>,
     ) -> Result<Bytes, TilerError> {
         use cogzilla_codec::CodecError;
-        use cogzilla_codec::jxl_encode::{JxlEncodeOptions, encode_jxl_f32_planes};
+        use cogzilla_codec::jxl_encode::{
+            JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
+        };
 
         let jxl_err = |msg: String| TilerError::Io(CodecError::Jxl(msg).into());
         let map_codec = |e: CodecError| TilerError::Io(e.into());
@@ -1077,14 +1079,26 @@ mod compat {
                             let refs: Vec<&[f32]> = (0..total_planes)
                                 .map(|b| &vals[b * n_px..(b + 1) * n_px])
                                 .collect();
-                            encode_jxl_f32_planes(&refs, w, h, opts)
+                            encode_jxl_planes(
+                                JxlPlanes::F32(&refs),
+                                w,
+                                h,
+                                JxlBitDepth::Float32,
+                                opts,
+                            )
                                 .map(Bytes::from)
                                 .map_err(map_codec)
                         } else {
                             let refs: Vec<&[f32]> = (0..n_bands)
                                 .map(|b| &vals[b * n_px..(b + 1) * n_px])
                                 .collect();
-                            encode_jxl_f32_planes(&refs, w, h, opts)
+                            encode_jxl_planes(
+                                JxlPlanes::F32(&refs),
+                                w,
+                                h,
+                                JxlBitDepth::Float32,
+                                opts,
+                            )
                                 .map(Bytes::from)
                                 .map_err(map_codec)
                         }
@@ -1115,7 +1129,13 @@ mod compat {
                         let refs: Vec<&[f32]> = (0..n_bands)
                             .map(|b| &vals[b * n_px..(b + 1) * n_px])
                             .collect();
-                        encode_jxl_f32_planes(&refs, w, h, JxlEncodeOptions::lossless())
+                        encode_jxl_planes(
+                            JxlPlanes::F32(&refs),
+                            w,
+                            h,
+                            JxlBitDepth::Float32,
+                            JxlEncodeOptions::lossless(),
+                        )
                             .map(Bytes::from)
                             .map_err(map_codec)
                     }
@@ -1146,7 +1166,9 @@ mod compat {
         return_mask: bool,
         nodata_u16: u16,
     ) -> Result<Bytes, TilerError> {
-        use cogzilla_codec::jxl_encode::{JxlEncodeOptions, encode_jxl_u16_planes};
+        use cogzilla_codec::jxl_encode::{
+            JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
+        };
 
         let n_px = (w as usize) * (h as usize);
         let mut u16_planes: Vec<Vec<u16>> = (0..n_bands)
@@ -1203,7 +1225,7 @@ mod compat {
             opts.has_alpha = true;
         }
         let refs: Vec<&[u16]> = u16_planes.iter().map(Vec::as_slice).collect();
-        encode_jxl_u16_planes(&refs, w, h, opts)
+        encode_jxl_planes(JxlPlanes::U16(&refs), w, h, JxlBitDepth::Uint16, opts)
             .map(Bytes::from)
             .map_err(|e| TilerError::Io(e.into()))
     }

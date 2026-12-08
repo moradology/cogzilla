@@ -2341,10 +2341,11 @@ async fn jxl_visual_scientific_and_accept_negotiation_791() {
         }
     }
     let tmp_f32 = std::env::temp_dir().join(format!("cogzilla_jxl_f32_791_{pid}.tif"));
-    let jxl_f32_block = cogzilla_codec::jxl_encode::encode_jxl_f32_planes(
-        &[&f32_expected],
+    let jxl_f32_block = cogzilla_codec::jxl_encode::encode_jxl_planes(
+        cogzilla_codec::jxl_encode::JxlPlanes::F32(&[&f32_expected]),
         256,
         256,
+        cogzilla_codec::jxl_encode::JxlBitDepth::Float32,
         cogzilla_codec::jxl_encode::JxlEncodeOptions::lossless(),
     )
     .unwrap();

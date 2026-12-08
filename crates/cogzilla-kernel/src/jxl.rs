@@ -65,8 +65,8 @@ mod imp {
 
     use bytes::Bytes;
     use cogzilla_codec::jxl_encode::{
-        encode_jxl_empty_rgba8, encode_jxl_gray8, encode_jxl_gray_alpha8, encode_jxl_rgb8,
-        encode_jxl_rgba8,
+        JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_empty_rgba8, encode_jxl_gray_alpha8,
+        encode_jxl_planes, encode_jxl_rgb8, encode_jxl_rgba8,
     };
 
     pub(super) fn empty_transparent(size: u32) -> Bytes {
@@ -112,7 +112,18 @@ mod imp {
         quality: Option<f32>,
         lossless: bool,
     ) -> Bytes {
-        encode_jxl_gray8(gray, w, h, quality, lossless).map_or_else(|_| Bytes::new(), Bytes::from)
+        encode_jxl_planes(
+            JxlPlanes::U8(&[gray]),
+            w,
+            h,
+            JxlBitDepth::Uint8,
+            JxlEncodeOptions {
+                quality,
+                lossless,
+                has_alpha: false,
+            },
+        )
+        .map_or_else(|_| Bytes::new(), Bytes::from)
     }
 
     pub(super) fn encode_grey_rgba(

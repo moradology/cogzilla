@@ -13,9 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cogzilla_codec::jxl::decode_jxl_tile;
 use cogzilla_codec::jxl_encode::{
-    JxlBitDepth, JxlEncodeOptions, encode_jxl_empty_rgba8, encode_jxl_f32_planes,
-    encode_jxl_gray_alpha8, encode_jxl_gray8, encode_jxl_rgb8, encode_jxl_rgba8,
-    encode_jxl_u8_planes, encode_jxl_u16_planes, encode_jxl_u16_planes_with_depth,
+    JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_empty_rgba8, encode_jxl_gray_alpha8,
+    encode_jxl_planes, encode_jxl_rgb8, encode_jxl_rgba8,
 };
 use cogzilla_codec::{BandData, BlockLayout, ByteOrder, Compression, DecodedBand, PlanarConfig, Predictor};
 use cogzilla_raster::SampleType;
@@ -339,7 +338,13 @@ pub fn run(data: &[u8]) {
                 }
             } else {
                 let gray = fill_bytes(body, npix, pattern);
-                let jxl = encode_jxl_gray8(&gray, w, h, quality, lossless)
+                let jxl = encode_jxl_planes(
+                    JxlPlanes::U8(&[&gray]),
+                    w,
+                    h,
+                    JxlBitDepth::Uint8,
+                    JxlEncodeOptions { quality: quality, lossless: lossless, has_alpha: false },
+                )
                     .expect("encode_jxl_gray8");
                 verify_djxl(&jxl, &format!("gray8 {w}x{h} lossless={lossless}"));
 
@@ -376,7 +381,7 @@ pub fn run(data: &[u8]) {
             let refs: Vec<&[u8]> = planes.iter().map(Vec::as_slice).collect();
             let mut opts = JxlEncodeOptions::lossless();
             opts.has_alpha = has_alpha;
-            let jxl = encode_jxl_u8_planes(&refs, w, h, opts).expect("encode_jxl_u8_planes");
+            let jxl = encode_jxl_planes(JxlPlanes::U8(&refs), w, h, JxlBitDepth::Uint8, opts).expect("encode_jxl_u8_planes");
             verify_djxl(&jxl, &format!("u8_planes {w}x{h} bands={n_bands} alpha={has_alpha}"));
 
             let bands = decode_jxl_tile(
@@ -408,9 +413,9 @@ pub fn run(data: &[u8]) {
             let mut opts = JxlEncodeOptions::lossless();
             opts.has_alpha = has_alpha;
             let jxl = if is_u12 {
-                encode_jxl_u16_planes_with_depth(&refs, w, h, JxlBitDepth::Uint12, opts)
+                encode_jxl_planes(JxlPlanes::U16(&refs), w, h, JxlBitDepth::Uint12, opts)
             } else {
-                encode_jxl_u16_planes(&refs, w, h, opts)
+                encode_jxl_planes(JxlPlanes::U16(&refs), w, h, JxlBitDepth::Uint16, opts)
             }
             .expect("encode u16/u12 planes");
             let st = if is_u12 { SampleType::Uint12 } else { SampleType::Uint16 };
@@ -437,7 +442,13 @@ pub fn run(data: &[u8]) {
                 })
                 .collect();
             let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-            let jxl = encode_jxl_f32_planes(&refs, w, h, JxlEncodeOptions::lossless())
+            let jxl = encode_jxl_planes(
+                JxlPlanes::F32(&refs),
+                w,
+                h,
+                JxlBitDepth::Float32,
+                JxlEncodeOptions::lossless(),
+            )
                 .expect("encode_jxl_f32_planes");
             verify_djxl(&jxl, &format!("f32_planes {w}x{h} bands={n_bands}"));
 
@@ -475,7 +486,13 @@ pub fn run(data: &[u8]) {
             match (flags >> 1) % 3 {
                 0 => {
                     let plane = fill_bytes(body, mnpix, pattern);
-                    let jxl = encode_jxl_u8_planes(&[&plane], mw, mh, JxlEncodeOptions::lossless())
+                    let jxl = encode_jxl_planes(
+                        JxlPlanes::U8(&[&plane]),
+                        mw,
+                        mh,
+                        JxlBitDepth::Uint8,
+                        JxlEncodeOptions::lossless(),
+                    )
                         .expect("encode multigroup u8");
                     verify_djxl(&jxl, &format!("multigroup u8 {mw}x{mh}"));
                     let bands = decode_jxl_tile(&jxl, &layout(mw, mh, 1, SampleType::Uint8), mh, 1, None)
@@ -484,7 +501,13 @@ pub fn run(data: &[u8]) {
                 }
                 1 => {
                     let plane = fill_u16(body, mnpix, pattern, 0xFFFF);
-                    let jxl = encode_jxl_u16_planes(&[&plane], mw, mh, JxlEncodeOptions::lossless())
+                    let jxl = encode_jxl_planes(
+                        JxlPlanes::U16(&[&plane]),
+                        mw,
+                        mh,
+                        JxlBitDepth::Uint16,
+                        JxlEncodeOptions::lossless(),
+                    )
                         .expect("encode multigroup u16");
                     verify_djxl(&jxl, &format!("multigroup u16 {mw}x{mh}"));
                     let bands = decode_jxl_tile(&jxl, &layout(mw, mh, 1, SampleType::Uint16), mh, 1, None)
@@ -493,7 +516,13 @@ pub fn run(data: &[u8]) {
                 }
                 _ => {
                     let plane = fill_f32(body, mnpix, pattern);
-                    let jxl = encode_jxl_f32_planes(&[&plane], mw, mh, JxlEncodeOptions::lossless())
+                    let jxl = encode_jxl_planes(
+                        JxlPlanes::F32(&[&plane]),
+                        mw,
+                        mh,
+                        JxlBitDepth::Float32,
+                        JxlEncodeOptions::lossless(),
+                    )
                         .expect("encode multigroup f32");
                     verify_djxl(&jxl, &format!("multigroup f32 {mw}x{mh}"));
                     let bands = decode_jxl_tile(&jxl, &layout(mw, mh, 1, SampleType::Float32), mh, 1, None)
