@@ -15,8 +15,11 @@ fn render_f32_array_non_square_png_jpeg_webp_and_raw() {
     let style = SingleBandStyle::default().rescale(0.0, 510.0);
     let png = render_f32_array(&data, w, h, &style).unwrap();
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-    let (dec_w, dec_h, _rgba) = cogzilla_codec::decode_png_rgba(&png).unwrap();
-    assert_eq!((dec_w, dec_h), (w, h));
+    #[cfg(feature = "deflate")]
+    {
+        let (dec_w, dec_h, _rgba) = cogzilla_codec::decode_png_rgba(&png).unwrap();
+        assert_eq!((dec_w, dec_h), (w, h));
+    }
 
     // PNG (colormapped + NaN transparency)
     let mut data_nan = data.clone();
@@ -30,10 +33,14 @@ fn render_f32_array_non_square_png_jpeg_webp_and_raw() {
             .colormap(ColormapName::Viridis),
     )
     .unwrap();
-    let (cmap_w, cmap_h, cmap_rgba) = cogzilla_codec::decode_png_rgba(&png_cmap).unwrap();
-    assert_eq!((cmap_w, cmap_h), (w, h));
-    assert_eq!(cmap_rgba[3], 0, "NaN pixel must be transparent");
-    assert_eq!(cmap_rgba[7], 255, "valid pixel must be opaque");
+    assert!(png_cmap.starts_with(b"\x89PNG\r\n\x1a\n"));
+    #[cfg(feature = "deflate")]
+    {
+        let (cmap_w, cmap_h, cmap_rgba) = cogzilla_codec::decode_png_rgba(&png_cmap).unwrap();
+        assert_eq!((cmap_w, cmap_h), (w, h));
+        assert_eq!(cmap_rgba[3], 0, "NaN pixel must be transparent");
+        assert_eq!(cmap_rgba[7], 255, "valid pixel must be opaque");
+    }
 
     // JPEG
     #[cfg(any(all(feature = "mozjpeg", not(target_arch = "wasm32")), feature = "jpeg-encode"))]
@@ -127,13 +134,21 @@ fn render_f32_array_to_size_upsample_and_downsample() {
 
     // Upsample to non-square 120x60
     let up = render_f32_array_to_size(&data, src_w, src_h, 120, 60, &style).unwrap();
-    let (up_w, up_h, _) = cogzilla_codec::decode_png_rgba(&up).unwrap();
-    assert_eq!((up_w, up_h), (120, 60));
+    assert!(up.starts_with(b"\x89PNG\r\n\x1a\n"));
+    #[cfg(feature = "deflate")]
+    {
+        let (up_w, up_h, _) = cogzilla_codec::decode_png_rgba(&up).unwrap();
+        assert_eq!((up_w, up_h), (120, 60));
+    }
 
     // Downsample to non-square 15x10 (triggers widened separable kernel)
     let down = render_f32_array_to_size(&data, src_w, src_h, 15, 10, &style).unwrap();
-    let (down_w, down_h, _) = cogzilla_codec::decode_png_rgba(&down).unwrap();
-    assert_eq!((down_w, down_h), (15, 10));
+    assert!(down.starts_with(b"\x89PNG\r\n\x1a\n"));
+    #[cfg(feature = "deflate")]
+    {
+        let (down_w, down_h, _) = cogzilla_codec::decode_png_rgba(&down).unwrap();
+        assert_eq!((down_w, down_h), (15, 10));
+    }
 
     // Same-size fast path
     let same = render_f32_array_to_size(&data, src_w, src_h, src_w, src_h, &style).unwrap();

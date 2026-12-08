@@ -54,3 +54,11 @@ wasm-bindgen-test = "0.3"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "expr_refactor"
+required-features = ["expr-vm"]
+
+[[test]]
+name = "mvt_topology_oracle"
+required-features = ["vector"]

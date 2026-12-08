@@ -21,6 +21,7 @@ fn eight_bits_is_what_it_was() {
     assert_eq!(header(&plain), (3, 2, 8, 0));
 }
 
+#[cfg(feature = "deflate")]
 #[test]
 fn sixteen_bits_says_so_and_holds_its_rows() {
     // One row of two grey-and-alpha pixels of 16 bits: 0x0102 opaque, 0xfffe clear.
@@ -107,6 +108,7 @@ fn direct_png_encoding_is_byte_identical_to_two_buffer_reference() {
     assert_eq!(got_idx.as_ref(), exp_idx.as_slice());
 }
 
+#[cfg(feature = "deflate")]
 #[test]
 fn zlib_stored_roundtrips_all_block_boundaries() {
     for &len in &[0usize, 1, 5_552, 65_534, 65_535, 65_536, 256 * (1 + 256 * 4)] {

@@ -74,6 +74,8 @@
 //! # Example: Band-math expression VM & colormaps
 //!
 //! ```
+//! # #[cfg(feature = "expr-vm")]
+//! # {
 //! use std::str::FromStr;
 //! use cogzilla_kernel::{ColormapName, ColorFormula, ExprProgram, SpectralExpr};
 //!
@@ -91,12 +93,15 @@
 //! let formula = ColorFormula::parse("Gamma RGB 1.5")?;
 //! let (r, g, b) = formula.apply_rgb(rgb[0], rgb[1], rgb[2]);
 //! assert!(r >= rgb[0] && g >= rgb[1] && b >= rgb[2]);
+//! # }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! # Example: Marching-squares contours & discrete polygonization
 //!
 //! ```
+//! # #[cfg(feature = "vector")]
+//! # {
 //! use cogzilla_kernel::vector::{ContourGrid, march_contours, polygonize_grid};
 //!
 //! // Simple 3x3 elevation ramp from 0.0 to 2.0 across [0, 3] x [0, 3].
@@ -120,6 +125,7 @@
 //! assert_eq!(polys.len(), 2);
 //! assert_eq!(polys[0].value, 1);
 //! assert_eq!(polys[1].value, 2);
+//! # }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
