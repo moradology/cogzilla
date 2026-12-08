@@ -459,3 +459,29 @@ fn parse_scene_spec_splits_comma_paths_and_rejects_missing() {
 fn worker_thread_stack_size_is_16_mib() {
     assert_eq!(WORKER_THREAD_STACK_BYTES, 16 * 1024 * 1024);
 }
+
+#[test]
+fn server_flags_still_parse_without_a_subcommand() {
+    let args = Args::try_parse_from(["cogzilla-server", "--bind", "0.0.0.0:8080"]).unwrap();
+    assert!(args.command.is_none());
+    assert_eq!(args.bind, "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
+    let err = Args::try_parse_from(["cogzilla-server", "--help"]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+    assert!(err.to_string().contains("bake"));
+}
+
+#[test]
+fn bake_subcommand_parses_into_a_request() {
+    let args = Args::try_parse_from([
+        "cogzilla-server", "bake", "input.tif", "--output", "out.pmtiles", "--min-zoom", "0",
+        "--max-zoom", "2",
+    ])
+    .unwrap();
+    let Some(Commands::Bake(bake)) = args.command else { panic!("expected bake") };
+    let req = bake.into_request(8);
+    assert_eq!((req.input.as_str(), req.min_zoom, req.max_zoom), ("input.tif", 0, 2));
+    assert_eq!(req.output, PathBuf::from("out.pmtiles"));
+    assert_eq!((req.format.as_str(), req.concurrency, req.query), ("png", 8, None));
+    // Server flags conflict with the subcommand rather than being silently ignored.
+    assert!(Args::try_parse_from(["cogzilla-server", "--bind", "0.0.0.0:1", "bake", "a.tif", "-o", "b", "--max-zoom", "1"]).is_err());
+}

@@ -38,6 +38,8 @@ use cogzilla_tiler::{
 };
 use cogzilla_tiler::GeoBox;
 
+pub(super) mod bake;
+
 
 fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_tiler::OpenedCog>) -> CogReader<cogzilla_tiler::CogStore> {
     CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog))
