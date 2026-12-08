@@ -8,6 +8,17 @@
 #
 # Usage:
 #   scripts/build-wasm.sh [simd128|scalar|relaxed-simd|threads|dual] [out-dir]
+#
+# Environment variables:
+#   WASM_PROFILE            Cargo profile (default: wasm-release)
+#   WASM_SPLIT              Enable wasm-split-cli: auto|1|0 (default: auto)
+#   WASM_BROTLI             Emit quality-11 .wasm.br via brotli CLI: 1|0 (default: 1)
+#   WASM_SIZE_OPT           Opt-in nightly build-std size optimization: 1|0 (default: 0)
+#                           Uses -Z build-std=std,panic_abort,
+#                           -Z build-std-features=optimize_for_size, and
+#                           RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort
+#                           -Z location-detail=none -Z fmt-debug=none".
+#   WASM_NIGHTLY_TOOLCHAIN  Nightly toolchain for WASM_SIZE_OPT=1 (default: nightly)
 set -euo pipefail
 
 VARIANT="${1:-simd128}"
@@ -15,6 +26,87 @@ OUT_DIR="${2:-examples/wasm-demo/pkg}"
 PROFILE="${WASM_PROFILE:-wasm-release}"
 WASM_SPLIT="${WASM_SPLIT:-auto}"
 WASM_BROTLI="${WASM_BROTLI:-1}"
+WASM_SIZE_OPT="${WASM_SIZE_OPT:-0}"
+WASM_NIGHTLY_TOOLCHAIN="${WASM_NIGHTLY_TOOLCHAIN:-nightly}"
+
+validate_size_opt_toolchain() {
+  local sysroot=""
+  if command -v rustup >/dev/null 2>&1; then
+    # Verify the exact requested toolchain is installed without triggering an implicit download.
+    if ! sysroot="$(rustup run "$WASM_NIGHTLY_TOOLCHAIN" rustc --print sysroot 2>/dev/null)"; then
+      echo "ERROR: WASM_SIZE_OPT=1 requires a Rust nightly toolchain ('$WASM_NIGHTLY_TOOLCHAIN'), which is not installed." >&2
+      echo "Install it with: rustup toolchain install $WASM_NIGHTLY_TOOLCHAIN --component rust-src --target wasm32-unknown-unknown" >&2
+      echo "Or omit WASM_SIZE_OPT=1 to build with the default stable toolchain (profile=$PROFILE)." >&2
+      exit 1
+    fi
+  elif ! sysroot="$(rustc "+$WASM_NIGHTLY_TOOLCHAIN" --print sysroot 2>/dev/null)"; then
+    echo "ERROR: WASM_SIZE_OPT=1 requires a Rust nightly toolchain ('$WASM_NIGHTLY_TOOLCHAIN'), which is not installed." >&2
+    echo "Install it with: rustup toolchain install $WASM_NIGHTLY_TOOLCHAIN --component rust-src --target wasm32-unknown-unknown" >&2
+    echo "Or omit WASM_SIZE_OPT=1 to build with the default stable toolchain (profile=$PROFILE)." >&2
+    exit 1
+  fi
+  if [ -z "$sysroot" ] || [ ! -f "$sysroot/lib/rustlib/src/rust/library/std/Cargo.toml" ]; then
+    echo "ERROR: WASM_SIZE_OPT=1 requires the 'rust-src' component on toolchain '$WASM_NIGHTLY_TOOLCHAIN' (for -Z build-std)." >&2
+    echo "Install it with: rustup component add rust-src --toolchain $WASM_NIGHTLY_TOOLCHAIN" >&2
+    exit 1
+  fi
+  if command -v rustup >/dev/null 2>&1 &&
+    ! rustup target list --toolchain "$WASM_NIGHTLY_TOOLCHAIN" --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
+    echo "ERROR: WASM_SIZE_OPT=1 requires the 'wasm32-unknown-unknown' target on toolchain '$WASM_NIGHTLY_TOOLCHAIN'." >&2
+    echo "Install it with: rustup target add wasm32-unknown-unknown --toolchain $WASM_NIGHTLY_TOOLCHAIN" >&2
+    exit 1
+  fi
+}
+
+print_size_summary() {
+  local dir="$1"
+  echo "==> WASM size summary ($dir):"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$dir" <<'PY'
+import gzip, os, sys
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+
+def fmt(n: int) -> str:
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.2f} MiB ({n:,} B)"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KiB ({n:,} B)"
+    return f"{n:,} B"
+
+for wasm_path in sorted(out_dir.glob("*.wasm")):
+    raw = wasm_path.read_bytes()
+    raw_len = len(raw)
+    gz_len = len(gzip.compress(raw, compresslevel=9, mtime=0))
+    br_path = Path(f"{wasm_path}.br")
+    if br_path.exists():
+        br_len = br_path.stat().st_size
+        delta_pct = (100.0 * (br_len - gz_len) / gz_len) if gz_len else 0.0
+        br_str = f"brotli -11 {fmt(br_len)} ({delta_pct:+.1f}% vs gzip)"
+    else:
+        br_str = "brotli -11 n/a"
+    print(f"  {wasm_path.name}: raw {fmt(raw_len)} | gzip -9 {fmt(gz_len)} | {br_str}")
+PY
+  else
+    for module in "$dir"/*.wasm; do
+      [ -e "$module" ] || continue
+      local raw_bytes gz_bytes br_bytes
+      raw_bytes="$(wc -c < "$module" | tr -d ' ')"
+      gz_bytes="$(gzip -9 -c "$module" | wc -c | tr -d ' ')"
+      if [ -f "${module}.br" ]; then
+        br_bytes="$(wc -c < "${module}.br" | tr -d ' ')"
+        echo "  ${module##*/}: raw ${raw_bytes} B | gzip -9 ${gz_bytes} B | brotli -11 ${br_bytes} B"
+      else
+        echo "  ${module##*/}: raw ${raw_bytes} B | gzip -9 ${gz_bytes} B | brotli -11 n/a"
+      fi
+    done
+  fi
+}
+
+if [ "$WASM_SIZE_OPT" = "1" ]; then
+  validate_size_opt_toolchain
+fi
 
 build_one() {
   local variant="$1"
@@ -53,19 +145,31 @@ build_one() {
     use_split=1
   fi
 
+  local cargo_cmd=(cargo)
+  local cargo_extra_args=()
+  if [ "$WASM_SIZE_OPT" = "1" ]; then
+    cargo_cmd=(cargo "+$WASM_NIGHTLY_TOOLCHAIN")
+    cargo_extra_args=(
+      -Z build-std=std,panic_abort
+      -Z build-std-features=optimize_for_size
+    )
+    rustflags="${rustflags:+$rustflags }-Zunstable-options -Cpanic=immediate-abort -Z location-detail=none -Z fmt-debug=none"
+  fi
+
   local cargo_features=()
   if [ "$use_split" -eq 1 ]; then
     rustflags="${rustflags:+$rustflags }-C link-arg=--emit-relocs"
     cargo_features=(--features wasm-split)
   fi
 
-  echo "==> Building cogzilla-wasm ($variant, profile=$PROFILE, split=$use_split) -> $out_dir"
+  echo "==> Building cogzilla-wasm ($variant, profile=$PROFILE, split=$use_split, size_opt=$WASM_SIZE_OPT) -> $out_dir"
   # In debug builds zlib-rs needs optimization to eliminate its unreachable SIMD paths.
-  RUSTFLAGS="$rustflags" cargo build \
+  RUSTFLAGS="$rustflags" "${cargo_cmd[@]}" build \
     --config 'profile.dev.package.zlib-rs.opt-level=1' \
     --target wasm32-unknown-unknown \
     --profile "$PROFILE" \
     --locked \
+    ${cargo_extra_args[@]+"${cargo_extra_args[@]}"} \
     ${cargo_features[@]+"${cargo_features[@]}"} \
     -p cogzilla-wasm
 
@@ -141,12 +245,17 @@ TS
       mv "${module}.opt" "$module"
     done
   fi
-  if [ "$WASM_BROTLI" != "0" ] && command -v brotli >/dev/null 2>&1; then
-    for module in "$out_dir"/*.wasm; do
-      [ -e "$module" ] || continue
-      brotli -q 11 -f -o "${module}.br" "$module"
-    done
+  if [ "$WASM_BROTLI" != "0" ]; then
+    if command -v brotli >/dev/null 2>&1; then
+      for module in "$out_dir"/*.wasm; do
+        [ -e "$module" ] || continue
+        brotli -q 11 -f -o "${module}.br" "$module"
+      done
+    else
+      echo "NOTE: 'brotli' CLI not found; skipping quality-11 .wasm.br pre-compression (set WASM_BROTLI=0 to silence)." >&2
+    fi
   fi
+  print_size_summary "$out_dir"
 
   cp LICENSE NOTICE "$out_dir/"
   if [ -f "scripts/generate_third_party_licenses.py" ] && command -v python3 >/dev/null 2>&1; then

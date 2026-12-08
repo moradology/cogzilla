@@ -17,6 +17,23 @@ python3 -m http.server 8090 --directory examples/wasm-demo
 # Open http://localhost:8090/
 ```
 
+### Size Optimization & Brotli-11 Delivery
+
+- **Default build (stable `wasm-release`)**: Preserves readable panic messages for development and debugging. When the `brotli` CLI is installed (`WASM_BROTLI=1`, the default), `scripts/build-wasm.sh` emits a quality-11 `.wasm.br` file alongside every `.wasm` module and prints a Raw / Gzip-9 / Brotli-11 size summary.
+- **Opt-in nightly size-optimized build (`WASM_SIZE_OPT=1`)**: Reduces panic and debug formatting and strips `core::panic::Location` file/line strings via nightly `-Z build-std=std,panic_abort`, `-Z build-std-features=optimize_for_size`, `-Zunstable-options -Cpanic=immediate-abort`, `-Z location-detail=none`, and `-Z fmt-debug=none`:
+  ```bash
+  rustup toolchain install nightly --component rust-src --target wasm32-unknown-unknown
+  WASM_SIZE_OPT=1 bash scripts/build-wasm.sh dual
+  ```
+  Override the nightly channel with `WASM_NIGHTLY_TOOLCHAIN=nightly-YYYY-MM-DD` if needed. Trade-off: panics become silent `unreachable` traps, so keep the default stable build for local debugging.
+- **Streaming instantiation & CDN headers**: `worker-pool.js` compiles the binary via `WebAssembly.compileStreaming`, and the `wasm-bindgen` entry point (`pkg/cogzilla.js` / `worker.js` calling `init()`) uses `WebAssembly.instantiateStreaming`. When serving pre-compressed `.wasm.br` artifacts from a CDN or reverse proxy, send:
+  - `Content-Type: application/wasm`
+  - `Content-Encoding: br`
+  - `Vary: Accept-Encoding`
+
+  If `Content-Type` is not `application/wasm`, browsers reject streaming compilation and fall back to slower buffered `arrayBuffer()` compilation.
+- **Browser-native codec guardrail (display-only vs. scientific data)**: Any future evaluation of browser-native decoders (`DecompressionStream`, `createImageBitmap`, `OffscreenCanvas`, WebCodecs `ImageDecoder`) is strictly limited to **display-only RGB tiles** after benchmarking confirms no speed or correctness regression (note: Safari lacks `ImageDecoder`, and `DecompressionStream` does not support Zstd and incurs per-tile async stream overhead on small COG tiles). **Never** use browser image decoders for scientific or analytical data tiles (DEM, SAR, multi-band reflectance, expressions, or nodata/mask workflows), because browser color-space conversion and premultiplied-alpha transforms can alter bit-exact pixel values.
+
 ## Use from JavaScript
 
 With a dual build, import `pkg/cogzilla.js` and serve `pkg-scalar` alongside
