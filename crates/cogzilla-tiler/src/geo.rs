@@ -57,7 +57,11 @@ pub(crate) fn project_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Option<[f
         return Some(wgs84);
     }
     let [w, mut s, e, mut n] = wgs84;
-    if matches!(dst, CrsModel::TransverseMercator(_)) {
+    let unshifted_grid = match dst {
+        CrsModel::GridShifted { inner, .. } => &**inner,
+        d => d,
+    };
+    if matches!(unshifted_grid, CrsModel::TransverseMercator(_)) {
         const MAX_TM_LAT: f64 = 89.35;
         s = s.clamp(-MAX_TM_LAT, MAX_TM_LAT);
         n = n.clamp(-MAX_TM_LAT, MAX_TM_LAT);

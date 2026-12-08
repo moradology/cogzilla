@@ -568,6 +568,9 @@ fn ellipsoid_to_a_rf(ellip: Ellipsoid) -> (f64, f64) {
 
 impl ExpectedEpsgParams {
     fn from_epsg_and_model(code: u16, model: &CrsModel) -> Self {
+        // Grid-shifted models validate as the CRS they were attached to.
+        let base = model.shift_grid().map(|_| model.without_shift_grid());
+        let model = base.as_ref().unwrap_or(model);
         let is_geographic = model.is_geographic();
         let datum = datum_from_model(code, model);
         let non_greenwich_pm_allowed = matches!(code, 2065 | 5221 | 29702);
@@ -591,7 +594,7 @@ impl ExpectedEpsgParams {
             CrsModel::HotineObliqueMercator(_) => Some(ExpectedMethod::HotineObliqueMercator),
             CrsModel::Krovak(_) => Some(ExpectedMethod::Krovak),
             CrsModel::Geostationary(_) => Some(ExpectedMethod::Geostationary),
-            CrsModel::DatumShifted { .. } => None,
+            CrsModel::DatumShifted { .. } | CrsModel::GridShifted { .. } => None,
         };
 
         let linear_unit_m = if is_geographic {

@@ -419,12 +419,12 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     {
         return Err(only_on(k, "/colorMaps routes"));
     }
-    if !(is_sized_route || route("wms") || family == "colorMaps")
+    if !(is_sized_route || route("wms") || route("viewshed") || family == "colorMaps")
         && let Some(k) = has(&["width", "height"])
     {
         return Err(only_on(
             k,
-            "preview, bbox, feature, contours, map, wms, statistics, and colorMaps routes",
+            "preview, bbox, feature, contours, viewshed, map, wms, statistics, and colorMaps routes",
         ));
     }
     if !(is_sized_route || is_vector_tile)

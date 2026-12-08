@@ -349,6 +349,21 @@ fn pgstac_paths_have_matching_path_params_and_valid_methods() {
 }
 
 #[test]
+fn openapi_viewshed_requires_observer_and_lists_formats() {
+    let spec = build_openapi_spec();
+    for path in ["/cog/viewshed", "/cog/viewshed.{format}"] {
+        let params = spec["paths"][path]["get"]["parameters"].as_array().unwrap();
+        for name in ["url", "lon", "lat"] {
+            assert!(params.iter().any(|p| p["name"] == name && p["required"] == true), "{path} {name}");
+        }
+    }
+    let content = spec["paths"]["/cog/viewshed.{format}"]["get"]["responses"]["200"]["content"].as_object().unwrap();
+    let mut types: Vec<_> = content.keys().map(String::as_str).collect();
+    types.sort_unstable();
+    assert_eq!(types, ["application/x-binary", "image/png", "image/tiff"]);
+}
+
+#[test]
 fn colormap_2d_is_documented_only_on_cog_tile_routes() {
     let spec = build_openapi_spec();
     let has = |path: &str| {
