@@ -1460,6 +1460,12 @@ impl PlaneSlicePlan {
             .checked_add(self.elem_size)
     }
 
+    /// True when full-chunk plane extraction streams bounded L2 blocks without allocating a
+    /// full-volume decode buffer (uncompressed or Blosc).
+    pub(crate) fn is_streaming_plane(&self) -> bool {
+        matches!(self.compressor, None | Some(Compressor::Blosc))
+    }
+
     /// Bounded compressed prefix size (in bytes) sufficient to extract this 2-D plane from a
     /// sharded inner chunk without downloading trailing unselected bands/timesteps.
     pub(crate) fn max_prefix_bytes(&self) -> Option<u64> {
@@ -1473,6 +1479,9 @@ impl PlaneSlicePlan {
         const BLOCK_MAX: usize = 128 * 1024;
         let bound = match self.compressor {
             Some(Compressor::Zstd) => {
+                if !cogzilla_codec::zstd_prefix_supported() {
+                    return None;
+                }
                 let n_blocks = end_bytes.div_ceil(BLOCK_MAX);
                 18usize.checked_add(n_blocks.checked_mul(BLOCK_MAX + 3)?)?
             }
@@ -1611,8 +1620,9 @@ impl PlaneSlicePlan {
         let mut block_buf = vec![0u8; dec.max_block_len()];
 
         for j in block_range {
-            // Always decode every block into bounded L2 scratch so corrupt blocks anywhere in
-            // the chunk surface the exact same error as full-chunk decode.
+            // Decode every block in `block_range` into bounded L2 scratch (the full-chunk path
+            // covers `0..nblocks` to preserve whole-chunk corruption semantics; prefix reads cover
+            // only `j_start..=j_end`).
             let cur_bsize = dec.decode_block_into(j, &mut block_buf, &mut scratch, chunk_key)?;
             let b_lo = j * bsize;
             let b_hi = b_lo + cur_bsize;

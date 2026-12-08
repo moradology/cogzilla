@@ -761,20 +761,16 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                 } else if has_cached_entry {
                     let zarr_uri = format!("{base_uri}/zarr.json");
                     let zmeta_uri = format!("{base_uri}/.zmetadata");
-                    let ordered: Option<[(&str, RootObject); 2]> =
-                        match caches.hierarchies.cached_remote_root_object(url) {
-                            Some(RootObject::ZarrJson) => Some([
-                                (zarr_uri.as_str(), RootObject::ZarrJson),
-                                (zmeta_uri.as_str(), RootObject::ConsolidatedMetadata),
-                            ]),
-                            Some(RootObject::ConsolidatedMetadata) => Some([
-                                (zmeta_uri.as_str(), RootObject::ConsolidatedMetadata),
-                                (zarr_uri.as_str(), RootObject::ZarrJson),
-                            ]),
-                            _ => None,
-                        };
-                    if let Some(pair) = ordered {
-                        for (uri_cand, object) in pair {
+                    // Only short-circuit with a single HEAD when the cached root is already v3
+                    // (`zarr.json`, highest precedence). For cached v2 stores, probe both in
+                    // parallel so a v2->v3 migration is never hidden across TTLs.
+                    if caches.hierarchies.cached_remote_root_object(url)
+                        == Some(RootObject::ZarrJson)
+                    {
+                        for (uri_cand, object) in [
+                            (zarr_uri.as_str(), RootObject::ZarrJson),
+                            (zmeta_uri.as_str(), RootObject::ConsolidatedMetadata),
+                        ] {
                             if let Some(v) = inner_store.head_validator(uri_cand).await {
                                 remote_root = Some(ZarrRootRevision::Remote {
                                     object,
@@ -801,8 +797,9 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                     }
                 } else {
                     // Cold remote open: race GET zarr.json + GET .zmetadata in a single RTT,
-                    // extracting the root validator from GET headers. Tolerate a 403/error on
-                    // `zarr.json` when `.zmetadata` succeeds (e.g. S3 v2 store without ListBucket).
+                    // extracting the root validator from GET headers. Fall through from a
+                    // `zarr.json` error to `.zmetadata` only on auth/forbidden (e.g. S3 v2 store
+                    // without ListBucket returning 403 for missing keys), never on 5xx/timeout.
                     let zarr_uri = format!("{base_uri}/zarr.json");
                     let zmeta_uri = format!("{base_uri}/.zmetadata");
                     let (r_zarr, r_zmeta) = Box::pin(futures_util::future::join(
@@ -810,26 +807,33 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                         fetch_cold_root_meta(inner_store, &zmeta_uri, ".zmetadata"),
                     ))
                     .await;
+                    let is_auth_fallthrough = |e: &ZarrError| match e {
+                        ZarrError::UpstreamError { detail, .. } => {
+                            let d = detail.to_ascii_lowercase();
+                            d.contains("403") || d.contains("401") || d.contains("forbidden") || d.contains("accessdenied")
+                        }
+                        _ => false,
+                    };
                     let winner = match (r_zarr, r_zmeta) {
                         (Ok(Some(hit)), _) => Some((RootObject::ZarrJson, zarr_uri.as_str(), hit)),
-                        (_, Ok(Some(hit))) => {
+                        (Ok(None), Ok(Some(hit))) => {
                             Some((RootObject::ConsolidatedMetadata, zmeta_uri.as_str(), hit))
                         }
-                        (Err(e), Ok(None)) | (Ok(None), Err(e)) | (Err(e), Err(_)) => {
-                            return Err(e);
+                        (Err(e), Ok(Some(hit))) if is_auth_fallthrough(&e) => {
+                            Some((RootObject::ConsolidatedMetadata, zmeta_uri.as_str(), hit))
                         }
+                        (Err(e), _) | (Ok(None), Err(e)) => return Err(e),
                         (Ok(None), Ok(None)) => None,
                     };
                     if let Some((object, meta_uri, (bytes, val))) = winner {
-                        let v = match format_conditional_root_validator(
+                        // Only attach a validator obtained from the same GET response as `bytes`
+                        // so a concurrent mutation between GET and a separate HEAD cannot pair
+                        // old metadata with a new validator.
+                        if let Some(v) = format_conditional_root_validator(
                             meta_uri,
                             val.as_ref(),
                             bytes.len(),
                         ) {
-                            Some(s) => Some(s),
-                            None => inner_store.head_validator(meta_uri).await,
-                        };
-                        if let Some(v) = v {
                             remote_root = Some(ZarrRootRevision::Remote {
                                 object,
                                 validator: Arc::from(v),

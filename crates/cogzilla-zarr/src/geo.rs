@@ -745,17 +745,48 @@ fn try_resolve_spatial_convention_geo(
     let (Ok(width), Ok(height)) = (u32::try_from(w), u32::try_from(h)) else {
         return Ok(None);
     };
-    let attrs = if meta.attributes.contains_key("spatial:transform") {
-        &meta.attributes
+    let (attrs, from_group) = if meta.attributes.contains_key("spatial:transform") {
+        (&meta.attributes, false)
     } else if group.attributes().contains_key("spatial:transform") {
-        group.attributes()
+        (group.attributes(), true)
     } else {
         return Ok(None);
     };
-    if let Some(tt) = attrs.get("spatial:transform_type").and_then(Value::as_str)
-        && tt != "affine"
-    {
-        return Ok(None);
+    // If the transform came from the enclosing group, do not mix it with a variable-level CRS
+    // override (which may use different units) or apply it to an array without a matching shape.
+    if from_group {
+        const VAR_CRS_KEYS: &[&str] = &[
+            "grid_mapping",
+            "proj:code",
+            "proj:wkt2",
+            "proj:projjson",
+            "spatial:crs",
+            "crs",
+        ];
+        if VAR_CRS_KEYS.iter().any(|k| meta.attributes.contains_key(*k))
+            || !attrs.contains_key("spatial:shape")
+        {
+            return Ok(None);
+        }
+    }
+    // If the variable explicitly declares `coordinates` pointing to a 2-D auxiliary grid,
+    // defer to coordinate-array discovery rather than assuming an axis-aligned affine grid.
+    if let Some(coords_attr) = meta.attributes.get("coordinates").and_then(Value::as_str) {
+        for name in coords_attr.split_whitespace() {
+            if let Some(cm) = group.array(name)
+                && cm.rank() >= 2
+            {
+                return Ok(None);
+            }
+        }
+    }
+    if let Some(tt_val) = attrs.get("spatial:transform_type") {
+        let Some(tt) = tt_val.as_str() else {
+            return Ok(None);
+        };
+        if tt != "affine" {
+            return Ok(None);
+        }
     }
     let Some(t_arr) = attrs.get("spatial:transform").and_then(Value::as_array) else {
         return Ok(None);
@@ -777,14 +808,21 @@ fn try_resolve_spatial_convention_geo(
     {
         return Ok(None);
     }
-    if let Some(sh) = attrs.get("spatial:shape").and_then(Value::as_array)
-        && (sh.len() != 2
+    if let Some(sh_val) = attrs.get("spatial:shape") {
+        let Some(sh) = sh_val.as_array() else {
+            return Ok(None);
+        };
+        if sh.len() != 2
             || sh[0].as_u64() != Some(h as u64)
-            || sh[1].as_u64() != Some(w as u64))
-    {
-        return Ok(None);
+            || sh[1].as_u64() != Some(w as u64)
+        {
+            return Ok(None);
+        }
     }
-    let (y_name, x_name) = if let Some(sd) = attrs.get("spatial:dimensions").and_then(Value::as_array) {
+    let (y_name, x_name) = if let Some(sd_val) = attrs.get("spatial:dimensions") {
+        let Some(sd) = sd_val.as_array() else {
+            return Ok(None);
+        };
         if sd.len() != 2 {
             return Ok(None);
         }
@@ -803,17 +841,22 @@ fn try_resolve_spatial_convention_geo(
             dims.x_name.clone().unwrap_or_else(|| "x".to_string()),
         )
     };
-    for coord_name in [&x_name, &y_name] {
+    for (coord_name, expected_len) in [(&x_name, w as u64), (&y_name, h as u64)] {
         if let Some(cm) = group.array(coord_name)
-            && (cm.rank() != 1 || cm.attributes.contains_key("bounds"))
+            && (cm.rank() != 1
+                || cm.shape.first().copied() != Some(expected_len)
+                || cm.attributes.contains_key("bounds"))
         {
             return Ok(None);
         }
     }
-    let (mut x_origin, y_origin) = match attrs.get("spatial:registration").and_then(Value::as_str) {
-        None | Some("pixel") => (c, f),
-        Some("node") => (c - 0.5 * a, f - 0.5 * e),
-        Some(_) => return Ok(None),
+    let (mut x_origin, y_origin) = match attrs.get("spatial:registration") {
+        None => (c, f),
+        Some(v) => match v.as_str() {
+            Some("pixel") => (c, f),
+            Some("node") => (c - 0.5 * a, f - 0.5 * e),
+            _ => return Ok(None),
+        },
     };
     let x_units = group
         .array(&x_name)

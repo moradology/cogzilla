@@ -52,8 +52,9 @@ impl ValidatedChunkEntry {
 pub enum DecodedFlightResult {
     /// Chunk (or extracted 2-D plane) was fetched and decoded successfully.
     Ready(Arc<ValidatedChunkEntry>),
-    /// Chunk is an unwritten hole (absent from store or shard sentinel).
-    Missing,
+    /// Chunk is an unwritten hole (absent from store or shard sentinel), carrying the observed
+    /// shard validator (when sharded) so followers reconcile revision transitions (#1703).
+    Missing { validator: Option<String> },
     /// Leader fetch or decode failed; waiters should retry independently.
     Failed,
 }

@@ -197,39 +197,6 @@ impl ZarrHierarchyCache {
             .flatten()
     }
 
-    pub(crate) fn hierarchy_for(
-        &self,
-        url: &str,
-        revision: &ZarrSourceRevision,
-    ) -> Option<Arc<ZarrHierarchy>> {
-        let key = match revision {
-            ZarrSourceRevision::Icechunk { snapshot_id, .. } => format!("{url}#snap:{snapshot_id}"),
-            _ => url.to_string(),
-        };
-        self.map
-            .with_value(&key, |entry| {
-                (entry.revision == *revision).then(|| Arc::clone(&entry.hierarchy))
-            })
-            .flatten()
-    }
-
-    pub(crate) fn update_hierarchy_if_revision(
-        &self,
-        url: &str,
-        revision: &ZarrSourceRevision,
-        hierarchy: Arc<ZarrHierarchy>,
-    ) {
-        let key = match revision {
-            ZarrSourceRevision::Icechunk { snapshot_id, .. } => format!("{url}#snap:{snapshot_id}"),
-            _ => url.to_string(),
-        };
-        let _ = self.map.with_value_mut(&key, |entry| {
-            if entry.revision == *revision {
-                entry.hierarchy = hierarchy;
-            }
-        });
-    }
-
     pub(crate) fn cached_remote_root_object(&self, url: &str) -> Option<super::RootObject> {
         self.map
             .with_value(url, |entry| match entry.revision.root() {

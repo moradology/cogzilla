@@ -337,9 +337,12 @@ impl ZarrDecodedChunkCache {
     }
 
     /// Resize the decoded-chunk cache budget in place, evicting excess `Ready` entries while
-    /// preserving in-flight singleflight locks.
+    /// preserving in-flight singleflight locks (detaching flights when disabled with `0`).
     pub fn set_max_bytes(&self, max_bytes: u64) {
         self.inner.set_max_bytes(max_bytes);
+        if max_bytes == 0 {
+            self.clear();
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<Arc<cogzilla_zarr::ValidatedChunkEntry>> {

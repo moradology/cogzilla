@@ -1259,22 +1259,61 @@ fn check_zstd_prefix_bounds(
     Ok((dst_len as u64) <= fcs)
 }
 
+/// Whether the active Zstd backend supports true streaming prefix decoding without buffering
+/// the entire single-segment frame window (currently native `zstd-sys` only; `ruzstd` retains
+/// the full single-segment window before yielding output).
+pub const fn zstd_prefix_supported() -> bool {
+    cfg!(all(
+        feature = "zstd",
+        feature = "c-codecs",
+        not(target_arch = "wasm32")
+    ))
+}
+
+#[cfg(feature = "zstd")]
+fn zstd_prefix_header_ready(src: &[u8]) -> bool {
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    if src.len() < 5 || src[0..4] != ZSTD_MAGIC {
+        return false;
+    }
+    let desc = src[4];
+    // Reject checksummed frames (bit 2) and non-zero reserved bit (bit 3, RFC 8878 §3.1.1.1.1).
+    if (desc & 0x0C) != 0 {
+        return false;
+    }
+    let single_seg = (desc & 0x20) != 0;
+    let dict_id_bytes = match desc & 0x03 {
+        0 => 0usize,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let fcs_bytes = match desc >> 6 {
+        0 => usize::from(single_seg),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let header_len = 5 + usize::from(!single_seg) + dict_id_bytes + fcs_bytes;
+    src.len() >= header_len
+}
+
 /// Stream-decompress the first `dst.len()` uncompressed bytes from a compressed prefix `src` of a
 /// single Zstd data frame without content checksums (`Content_Checksum_flag == 0`).
 ///
 /// Returns `Ok(Some(dst.len()))` when filled, `Ok(None)` when the frame cannot be satisfied from
-/// a prefix (skippable/multi-frame, checksummed, or truncated prefix), or `Err(_)` on corrupt data.
+/// a prefix (skippable/multi-frame, checksummed, incomplete header, window too large, or truncated
+/// prefix), or `Err(_)` on corrupt data.
 #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
 pub fn zstd_prefix_into(
     src: &[u8],
     dst: &mut [u8],
     expected_frame_size: Option<usize>,
 ) -> Result<Option<usize>, CodecError> {
-    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
-    if src.len() < 5 || src[0..4] != ZSTD_MAGIC || (src[4] & 0x04) != 0 {
+    if !zstd_prefix_header_ready(src) {
         return Ok(None);
     }
-    // SAFETY: `src` is non-empty and starts with the 4-byte Zstd magic.
+    // SAFETY: `src` contains a complete Zstd frame header starting with `ZSTD_MAGIC`.
     let fcs = unsafe { zstd_sys::ZSTD_getFrameContentSize(src.as_ptr().cast(), src.len()) };
     if fcs == zstd_sys::ZSTD_CONTENTSIZE_ERROR as u64 {
         return Err(CodecError::ZstdHeader("corrupt zstd frame header"));
@@ -1315,8 +1354,13 @@ pub fn zstd_prefix_into(
             let (prev_in, prev_out) = (input.pos, output.pos);
             // SAFETY: `state.zstd_dctx`, `output.dst[..dst.len()]`, and `input.src[..src.len()]` are valid.
             let rc = unsafe { zstd_sys::ZSTD_decompressStream(state.zstd_dctx, &mut output, &mut input) };
-            // SAFETY: `ZSTD_isError` inspects the return code only.
+            // SAFETY: `ZSTD_isError` and `ZSTD_getErrorCode` inspect the return code only.
             if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 {
+                if unsafe { zstd_sys::ZSTD_getErrorCode(rc) }
+                    == zstd_sys::ZSTD_ErrorCode::ZSTD_error_frameParameter_windowTooLarge
+                {
+                    return Ok(None);
+                }
                 return Err(CodecError::Zstd(rc));
             }
             if output.pos == dst.len() {
@@ -1341,8 +1385,7 @@ pub fn zstd_prefix_into(
     expected_frame_size: Option<usize>,
 ) -> Result<Option<usize>, CodecError> {
     use std::io::Read;
-    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
-    if src.len() < 5 || src[0..4] != ZSTD_MAGIC || (src[4] & 0x04) != 0 {
+    if !zstd_prefix_header_ready(src) {
         return Ok(None);
     }
     if dst.is_empty() {
