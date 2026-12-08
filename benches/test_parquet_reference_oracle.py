@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for `benches/parquet_reference_oracle.py` (#1021)."""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import parquet_reference_oracle as oracle  # noqa: E402
+
+HAS_PYARROW = importlib.util.find_spec("pyarrow") is not None
+HAS_DUCKDB = importlib.util.find_spec("duckdb") is not None
+
+
+class ParquetOracleComparisonTests(unittest.TestCase):
+    def test_wide_integers_above_2_pow_53_compared_exact(self) -> None:
+        a = 9_007_199_254_740_992  # 2^53
+        b = 9_007_199_254_740_993  # 2^53 + 1 (identical in f64!)
+        self.assertTrue(oracle.values_equal(a, a))
+        self.assertFalse(oracle.values_equal(a, b))
+        self.assertTrue(oracle.values_equal((1 << 64) - 1, (1 << 64) - 1))
+        self.assertFalse(oracle.values_equal((1 << 64) - 1, (1 << 64) - 2))
+
+    def test_nan_inf_null_and_bytes_canonicalization(self) -> None:
+        self.assertTrue(oracle.values_equal(float("nan"), {"__float__": "NaN"}))
+        self.assertTrue(oracle.values_equal(float("inf"), {"__float__": "Inf"}))
+        self.assertTrue(oracle.values_equal(float("-inf"), {"__float__": "-Inf"}))
+        self.assertFalse(oracle.values_equal(float("inf"), float("-inf")))
+        self.assertTrue(oracle.values_equal(None, None))
+        self.assertFalse(oracle.values_equal(None, 0))
+        self.assertFalse(oracle.values_equal(True, 1))
+        self.assertTrue(oracle.values_equal(b"\x00\xff", {"__bytes_hex__": "00ff"}))
+        self.assertFalse(oracle.values_equal(b"\x00\xff", {"__bytes_hex__": "00fe"}))
+
+    def test_compare_parquet_dumps_detects_value_null_and_schema_mismatches(self) -> None:
+        ref = {
+            "num_rows": 3,
+            "num_row_groups": 1,
+            "columns": [
+                {"name": "id", "physical_type": "INT64", "values": [1, None, 9007199254740993]},
+                {"name": "score", "physical_type": "DOUBLE", "values": [1.5, {"__float__": "NaN"}, 2.5]},
+            ],
+        }
+        self.assertEqual(oracle.compare_parquet_dumps(ref, ref), [])
+
+        wrong_val = {
+            **ref,
+            "columns": [
+                {"name": "id", "physical_type": "INT64", "values": [1, None, 9007199254740992]},
+                ref["columns"][1],
+            ],
+        }
+        errs = oracle.compare_parquet_dumps(ref, wrong_val)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("row 2 mismatch", errs[0])
+
+        wrong_null = {
+            **ref,
+            "columns": [
+                {"name": "id", "physical_type": "INT64", "values": [1, 0, 9007199254740993]},
+                ref["columns"][1],
+            ],
+        }
+        errs_null = oracle.compare_parquet_dumps(ref, wrong_null)
+        self.assertEqual(len(errs_null), 1)
+        self.assertIn("row 1 mismatch", errs_null[0])
+
+    def test_wkb_polygon_encoding_header_and_ring(self) -> None:
+        wkb = oracle.wkb_polygon_from_bbox(-10.0, -5.0, 10.0, 5.0)
+        byte_order, geom_type, num_rings, num_pts = struct.unpack("<BIII", wkb[:13])
+        self.assertEqual((byte_order, geom_type, num_rings, num_pts), (1, 3, 1, 5))
+        self.assertEqual(len(wkb), 13 + 5 * 16)
+
+    def test_geoparquet_python_reference_null_safety_and_ordering(self) -> None:
+        rgs = oracle.canonical_geoparquet_rows()
+        self.assertEqual(len(rgs), 3)
+        by_name = {q["name"]: q for q in oracle.default_geoparquet_queries()}
+
+        # Sorted bbox query skips RG 0 and places NULL datetime last.
+        self.assertEqual(
+            oracle.evaluate_geoparquet_query_python(rgs, by_name["bbox_sorted"]),
+            [
+                "rg2_match_newest",
+                "rg2_match_exact_cloud",
+                "rg2_match_mid",
+                "rg1_null_cloud",
+                "rg1_high_cloud",
+                "rg1_null_datetime",
+            ],
+        )
+        # Unsorted preserves file order across RG 1 -> RG 2.
+        self.assertEqual(
+            oracle.evaluate_geoparquet_query_python(rgs, by_name["bbox_unsorted"]),
+            [
+                "rg1_null_cloud",
+                "rg1_null_datetime",
+                "rg1_high_cloud",
+                "rg2_match_mid",
+                "rg2_match_newest",
+                "rg2_match_exact_cloud",
+            ],
+        )
+        # NULL cloud_cover must NOT match `< 20`; RG 2 matches + RG 1 null-datetime (cloud=5.0) match.
+        self.assertEqual(
+            oracle.evaluate_geoparquet_query_python(rgs, by_name["cloud_lt_20_null_safe"]),
+            ["rg2_match_newest", "rg2_match_mid", "rg1_null_datetime"],
+        )
+        # Datetime + cloud_cover <= 20 excludes NULL datetime & NULL cloud_cover, includes exact 20.0.
+        self.assertEqual(
+            oracle.evaluate_geoparquet_query_python(rgs, by_name["cloud_lte_20_and_datetime"]),
+            ["rg2_match_newest", "rg2_match_exact_cloud", "rg2_match_mid"],
+        )
+        # IS NULL selects only rg1_null_cloud.
+        self.assertEqual(
+            oracle.evaluate_geoparquet_query_python(rgs, by_name["cloud_is_null"]),
+            ["rg1_null_cloud"],
+        )
+        # Limit 2 with platform='sentinel-2a' + 2024 datetime returns top 2 newest from RG 2.
+        self.assertEqual(
+            oracle.evaluate_geoparquet_query_python(rgs, by_name["platform_sentinel_2a_limit_2"]),
+            ["rg2_match_newest", "rg2_match_exact_cloud"],
+        )
+
+    @unittest.skipUnless(HAS_PYARROW and HAS_DUCKDB, "requires pyarrow and duckdb")
+    def test_duckdb_matches_python_reference_on_pyarrow_3rg_fixture(self) -> None:
+        rgs = oracle.canonical_geoparquet_rows()
+        with tempfile.TemporaryDirectory(prefix="cogzilla_test_duckdb_") as tmp:
+            path = oracle.build_pyarrow_geoparquet_3rg_fixture(Path(tmp) / "fixture.parquet")
+            for q in oracle.default_geoparquet_queries():
+                with self.subTest(query=q["name"]):
+                    duck_ids = oracle.evaluate_geoparquet_query_duckdb(path, q)
+                    py_ids = oracle.evaluate_geoparquet_query_python(rgs, q)
+                    self.assertEqual(duck_ids, py_ids)
+
+
+if __name__ == "__main__":
+    unittest.main()
