@@ -219,6 +219,9 @@ const CONFORMANCE_JSON: &str = concat!(
     r#""http://www.opengis.net/spec/ogcapi-maps-1/1.0/conf/png","#,
     r#""http://www.opengis.net/spec/ogcapi-maps-1/1.0/conf/jpeg","#,
     r#""http://www.opengis.net/spec/ogcapi-maps-1/1.0/conf/tiff","#,
+    r#""http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/subsetting","#,
+    r#""http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/geotiff","#,
+    r#""http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/png","#,
     r#""http://www.opengis.net/spec/tms/2.0/conf/tilematrixset","#,
     r#""http://www.opengis.net/spec/tms/2.0/conf/json-tilematrixset","#,
     r#""http://www.opengis.net/spec/tms/2.0/conf/tilematrixsetlimits"]}"#
@@ -770,6 +773,20 @@ where
         Some((h, p)) => (h.as_str(), p.as_str()),
         None => ("", ""),
     };
+    if method == Method::GET {
+        let accept = req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok());
+        let routed = if let Some(layer) = super::wms::route_wms_layer(&segs) {
+            Some(Box::pin(super::wms::handle_route_wms(engine, host, path, raw_query_orig, layer)).await)
+        } else if let ["cog" | "zarr", "coverage", rest @ ..] = segs.as_slice() {
+            Some(Box::pin(super::coverages::handle_coverage(engine, segs[0], rest, raw_query_orig, accept)).await)
+        } else {
+            None
+        };
+        if let Some(mut resp) = routed {
+            append_host_vary(resp.headers_mut(), engine);
+            return Ok(resp);
+        }
+    }
     #[cfg(feature = "pgstac")]
     let query::FamilyRequestParams {
         common: mut pq,

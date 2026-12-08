@@ -25,9 +25,11 @@ use crate::http::responses::{attach_geo_headers, to_http_response};
 
 pub(super) use crate::api::wms::{
     WmsNativeCrs, WmsVersion, build_wms_capabilities, build_wms_service_exception,
-    WMS_COG_LAYER, WMS_INFO_FORMATS, negotiate_wms_version, parse_wms_format, validate_wms_layers,
-    wms_layer_crs, wms_projected_crs_is_northing_first,
+    WMS_COG_LAYER, WMS_INFO_FORMATS, WmsLayer, build_wms_layer_capabilities, negotiate_wms_version,
+    parse_wms_format, validate_wms_layer_names, wms_layer_crs, wms_projected_crs_is_northing_first,
 };
+#[cfg(test)]
+pub(super) use crate::api::wms::validate_wms_layers;
 
 enum WmsOutcome {
     Payload(Bytes, &'static str),
@@ -57,6 +59,79 @@ impl WmsFault {
     }
 }
 
+/// The WMS protocol parameters of a request, as sent (keys case-insensitive).
+#[derive(Default)]
+pub(super) struct WmsParams {
+    pub(super) request: Option<String>,
+    pub(super) version: Option<String>,
+    pub(super) wmtver: Option<String>,
+    pub(super) service: Option<String>,
+    pub(super) layers: Option<String>,
+    pub(super) styles: Option<String>,
+    pub(super) srs: Option<String>,
+    pub(super) crs: Option<String>,
+    pub(super) bbox: Option<String>,
+    pub(super) width: Option<String>,
+    pub(super) height: Option<String>,
+    pub(super) format: Option<String>,
+    pub(super) transparent: Option<String>,
+    pub(super) bgcolor: Option<String>,
+    pub(super) query_layers: Option<String>,
+    pub(super) info_format: Option<String>,
+    /// The point of GetFeatureInfo: I and J in WMS 1.3.0, X and Y in WMS 1.1.1.
+    pub(super) i: Option<String>,
+    pub(super) j: Option<String>,
+    pub(super) x: Option<String>,
+    pub(super) y: Option<String>,
+    pub(super) time: Option<String>,
+    pub(super) elevation: Option<String>,
+}
+
+impl WmsParams {
+    pub(super) fn parse(raw_query: &str) -> Self {
+        let mut p = Self::default();
+        for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let slot = match query_key(k).to_ascii_lowercase().as_str() {
+                "request" => {
+                    p.request = Some(percent_decode(v).trim().to_ascii_lowercase());
+                    continue;
+                }
+                "version" => {
+                    p.version = Some(percent_decode(v).trim().to_string());
+                    continue;
+                }
+                "wmtver" => {
+                    p.wmtver = Some(percent_decode(v).trim().to_string());
+                    continue;
+                }
+                "service" => &mut p.service,
+                "layers" => &mut p.layers,
+                "styles" => &mut p.styles,
+                "srs" => &mut p.srs,
+                "crs" => &mut p.crs,
+                "bbox" => &mut p.bbox,
+                "width" => &mut p.width,
+                "height" => &mut p.height,
+                "format" | "f" => &mut p.format,
+                "transparent" => &mut p.transparent,
+                "bgcolor" => &mut p.bgcolor,
+                "query_layers" => &mut p.query_layers,
+                "info_format" => &mut p.info_format,
+                "i" => &mut p.i,
+                "j" => &mut p.j,
+                "x" => &mut p.x,
+                "y" => &mut p.y,
+                "time" => &mut p.time,
+                "elevation" => &mut p.elevation,
+                _ => continue,
+            };
+            *slot = Some(percent_decode(v));
+        }
+        p
+    }
+}
+
 /// Handle OGC WMS 1.1.1 / 1.3.0 (`GET /cog/wms`) `GetCapabilities`, `GetMap` and
 /// `GetFeatureInfo` requests.
 pub(super) async fn handle_cog_wms(
@@ -81,104 +156,53 @@ pub(super) async fn handle_cog_wms(
     resp
 }
 
-async fn handle_cog_wms_inner(
-    engine: &Arc<TileEngine>,
-    host: &str,
-    raw_query: &str,
-    pq: &ParsedQuery,
-    geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-) -> Result<WmsOutcome, TilerError> {
-    let mut wms_request: Option<String> = None;
-    let mut wms_version: Option<String> = None;
-    let mut wms_wmtver: Option<String> = None;
-    let mut wms_service: Option<String> = None;
-    let mut wms_layers_raw: Option<String> = None;
-    let mut wms_styles_raw: Option<String> = None;
-    let mut wms_srs: Option<String> = None;
-    let mut wms_crs_raw: Option<String> = None;
-    let mut wms_bbox_raw: Option<String> = None;
-    let mut wms_width_raw: Option<String> = None;
-    let mut wms_height_raw: Option<String> = None;
-    let mut wms_format_raw: Option<String> = None;
-    let mut wms_transparent_raw: Option<String> = None;
-    let mut wms_bgcolor_raw: Option<String> = None;
-    let mut wms_query_layers: Option<String> = None;
-    let mut wms_info_format: Option<String> = None;
-    // The point of GetFeatureInfo: I and J in WMS 1.3.0, X and Y in WMS 1.1.1.
-    let (mut wms_i, mut wms_j, mut wms_x, mut wms_y) = (None, None, None, None);
-    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        match query_key(k).to_ascii_lowercase().as_str() {
-            "request" => wms_request = Some(percent_decode(v).trim().to_ascii_lowercase()),
-            "version" => wms_version = Some(percent_decode(v).trim().to_string()),
-            "wmtver" => wms_wmtver = Some(percent_decode(v).trim().to_string()),
-            "service" => wms_service = Some(percent_decode(v)),
-            "layers" => wms_layers_raw = Some(percent_decode(v)),
-            "styles" => wms_styles_raw = Some(percent_decode(v)),
-            "srs" => wms_srs = Some(percent_decode(v)),
-            "crs" => wms_crs_raw = Some(percent_decode(v)),
-            "bbox" => wms_bbox_raw = Some(percent_decode(v)),
-            "width" => wms_width_raw = Some(percent_decode(v)),
-            "height" => wms_height_raw = Some(percent_decode(v)),
-            "format" | "f" => wms_format_raw = Some(percent_decode(v)),
-            "transparent" => wms_transparent_raw = Some(percent_decode(v)),
-            "bgcolor" => wms_bgcolor_raw = Some(percent_decode(v)),
-            "query_layers" => wms_query_layers = Some(percent_decode(v)),
-            "info_format" => wms_info_format = Some(percent_decode(v)),
-            "i" => wms_i = Some(percent_decode(v)),
-            "j" => wms_j = Some(percent_decode(v)),
-            "x" => wms_x = Some(percent_decode(v)),
-            "y" => wms_y = Some(percent_decode(v)),
-            _ => {}
-        }
-    }
+/// A request that is valid by the WMS standard, checked before any dataset is opened.
+enum WmsCall {
+    Capabilities { version: WmsVersion, content_type: &'static str },
+    Map { version: WmsVersion, request: Box<GetMapRequest>, feature_info: Option<FeatureInfoPoint> },
+}
 
+/// Check a WMS request against the standard for a service whose one layer is `layer`. An `Err`
+/// is the service exception report the request gets.
+fn classify_wms_request(
+    p: &WmsParams,
+    layer: &str,
+    webp_quality: Option<f32>,
+    jpeg_quality: u8,
+) -> Result<WmsCall, WmsOutcome> {
     // WMS 1.1.1 §7.1.3.1: WMS 1.0.0 named the parameter WMTVER, a later server accepts either
     // form, and VERSION takes precedence when both are given.
-    let wms_version = wms_version.or(wms_wmtver);
+    let wms_version = p.version.clone().or_else(|| p.wmtver.clone());
     // The version a report is written for when the request's own cannot be used: the one it
     // names if that is a version number, else 1.1.1 for a request that names its reference
     // system the 1.1.1 way (SRS and no CRS), else 1.3.0.
     let report_as = match wms_version.as_deref().filter(|v| !v.is_empty()).map(|v| negotiate_wms_version(Some(v))) {
         Some(Ok(version)) => version,
-        _ if wms_crs_raw.is_none() && wms_srs.is_some() => WmsVersion::V1_1_1,
+        _ if p.crs.is_none() && p.srs.is_some() => WmsVersion::V1_1_1,
         _ => WmsVersion::V1_3_0,
     };
-    match wms_request.as_deref() {
+    match p.request.as_deref() {
         // WMS 1.1.1 §7.1.3.3: the WMS 1.0.0 value "capabilities" is deprecated, "but for
         // backwards compatibility a post-1.0.0 server shall accept either form without issuing
         // a Service Exception". §7.2.3.2 says "should" of the 1.0.0 value "map".
         Some(request @ ("getcapabilities" | "capabilities")) => {
             // SERVICE=WMS is mandatory in GetCapabilities (WMS 1.3.0 Table 3, WMS 1.1.1 Table 4).
             // The 1.0.0 request had no such parameter, so its form may leave it out.
-            let service = wms_service.as_deref().map(str::trim);
+            let service = p.service.as_deref().map(str::trim);
             if service != Some("WMS") && !(request == "capabilities" && service.is_none()) {
-                return Ok(WmsFault::uncoded("WMS GetCapabilities requires SERVICE=WMS").report(report_as));
+                return Err(WmsFault::uncoded("WMS GetCapabilities requires SERVICE=WMS").report(report_as));
             }
-            let version = match negotiate_wms_version(wms_version.as_deref()) {
-                Ok(version) => version,
-                Err(e) => return Ok(WmsFault::uncoded(fault_text(&e)).report(report_as)),
-            };
-            let cogs = open_query_urls(engine, &pq.urls, None).await?;
-            let crs = engine.get_or_build_crs(&cogs[0])?;
-            let full = cogs[0].index.full_res();
-            let bounds = crs.wgs84_bounds(
-                &full.pixel_to_crs,
-                full.gcp_poly.as_deref(),
-                full.width,
-                full.height,
-            );
-            let native = wms_native_crs(&cogs[0]);
-            let xml = build_wms_capabilities(host, raw_query, bounds, native, version);
+            let version = negotiate_wms_version(wms_version.as_deref())
+                .map_err(|e| WmsFault::uncoded(fault_text(&e)).report(report_as))?;
             // WMS 1.1.1 §6.5.3 gives its capabilities document a MIME type of its own, and §6.6
             // has the server return it. WMS 1.3.0 §7.2.3.1: the default is text/xml, FORMAT may
             // ask for another advertised format, and an unsupported one gets the default.
             let content_type = match version {
                 WmsVersion::V1_1_1 => "application/vnd.ogc.wms_xml",
-                WmsVersion::V1_3_0 if wms_format_raw.as_deref().map(str::trim) == Some("application/xml") => "application/xml",
+                WmsVersion::V1_3_0 if p.format.as_deref().map(str::trim) == Some("application/xml") => "application/xml",
                 WmsVersion::V1_3_0 => "text/xml",
             };
-            Ok(WmsOutcome::Payload(Bytes::from(xml), content_type))
+            Ok(WmsCall::Capabilities { version, content_type })
         }
         Some(request @ ("getmap" | "map" | "getfeatureinfo")) => {
             let operation = if request == "getfeatureinfo" { "GetFeatureInfo" } else { "GetMap" };
@@ -187,52 +211,85 @@ async fn handle_cog_wms_inner(
             // 1.3.0, or for 1.1.1 when the request names its reference system the 1.1.1 way
             // (SRS and no CRS).
             let Some(version) = wms_version.as_deref().filter(|v| !v.is_empty()) else {
-                return Ok(WmsFault::uncoded(format!("WMS {operation} requires VERSION (1.3.0 or 1.1.1)")).report(report_as));
+                return Err(WmsFault::uncoded(format!("WMS {operation} requires VERSION (1.3.0 or 1.1.1)")).report(report_as));
             };
-            let wms_ver = match negotiate_wms_version(Some(version)) {
-                Ok(v) => v,
-                Err(e) => return Ok(WmsFault::uncoded(fault_text(&e)).report(report_as)),
-            };
+            let wms_ver = negotiate_wms_version(Some(version)).map_err(|e| WmsFault::uncoded(fault_text(&e)).report(report_as))?;
             let is_wms_130 = wms_ver == WmsVersion::V1_3_0;
             // Everything the standard makes invalid in the request itself is checked here, before
             // the dataset is opened, and answered with a service exception report.
-            let request = match parse_getmap_request(&GetMapParams {
-                is_wms_130,
-                layers: wms_layers_raw.as_deref(),
-                styles: wms_styles_raw.as_deref(),
-                // The reference system is CRS in 1.3.0 (Table 8) and SRS in 1.1.1 (Table 8).
-                crs: if is_wms_130 { wms_crs_raw.as_deref() } else { wms_srs.as_deref() },
-                bbox: wms_bbox_raw.as_deref(),
-                width: wms_width_raw.as_deref(),
-                height: wms_height_raw.as_deref(),
-                format: wms_format_raw.as_deref(),
-                transparent: wms_transparent_raw.as_deref(),
-                bgcolor: wms_bgcolor_raw.as_deref(),
-                webp_quality: pq.webp_quality,
-                jpeg_quality: pq.jpeg_quality,
-            }) {
-                Ok(request) => request,
-                Err(fault) => return Ok(fault.report(wms_ver)),
-            };
+            let request = parse_getmap_request_for(
+                &GetMapParams {
+                    is_wms_130,
+                    layers: p.layers.as_deref(),
+                    styles: p.styles.as_deref(),
+                    // The reference system is CRS in 1.3.0 (Table 8) and SRS in 1.1.1 (Table 8).
+                    crs: if is_wms_130 { p.crs.as_deref() } else { p.srs.as_deref() },
+                    bbox: p.bbox.as_deref(),
+                    width: p.width.as_deref(),
+                    height: p.height.as_deref(),
+                    format: p.format.as_deref(),
+                    transparent: p.transparent.as_deref(),
+                    bgcolor: p.bgcolor.as_deref(),
+                    webp_quality,
+                    jpeg_quality,
+                },
+                layer,
+            )
+            .map_err(|fault| fault.report(wms_ver))?;
             // GetFeatureInfo repeats the map request ("map request part", Table 9) and adds
             // its own parameters; they too are checked before the dataset is opened.
             let feature_info = if operation == "GetFeatureInfo" {
-                let (column, row) = if is_wms_130 { (("I", &wms_i), ("J", &wms_j)) } else { (("X", &wms_x), ("Y", &wms_y)) };
-                match parse_feature_info_request(&FeatureInfoParams {
-                    is_wms_130,
-                    query_layers: wms_query_layers.as_deref(),
-                    info_format: wms_info_format.as_deref(),
-                    column: (column.0, column.1.as_deref()),
-                    row: (row.0, row.1.as_deref()),
-                    width: request.out_w,
-                    height: request.out_h,
-                }) {
-                    Ok(point) => Some(point),
-                    Err(fault) => return Ok(fault.report(wms_ver)),
-                }
+                let (column, row) = if is_wms_130 { (("I", &p.i), ("J", &p.j)) } else { (("X", &p.x), ("Y", &p.y)) };
+                let point = parse_feature_info_request_for(
+                    &FeatureInfoParams {
+                        is_wms_130,
+                        query_layers: p.query_layers.as_deref(),
+                        info_format: p.info_format.as_deref(),
+                        column: (column.0, column.1.as_deref()),
+                        row: (row.0, row.1.as_deref()),
+                        width: request.out_w,
+                        height: request.out_h,
+                    },
+                    layer,
+                )
+                .map_err(|fault| fault.report(wms_ver))?;
+                Some(point)
             } else {
                 None
             };
+            Ok(WmsCall::Map { version: wms_ver, request: Box::new(request), feature_info })
+        }
+        Some(other) => Err(WmsFault::uncoded(format!(
+            "unsupported WMS REQUEST '{other}' (use GetCapabilities, GetMap or GetFeatureInfo)"
+        ))
+        .report(report_as)),
+        None => Err(WmsFault::uncoded("WMS requires REQUEST=GetCapabilities, GetMap or GetFeatureInfo").report(report_as)),
+    }
+}
+
+async fn handle_cog_wms_inner(
+    engine: &Arc<TileEngine>,
+    host: &str,
+    raw_query: &str,
+    pq: &ParsedQuery,
+    geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+) -> Result<WmsOutcome, TilerError> {
+    let (wms_ver, request, feature_info) =
+        match classify_wms_request(&WmsParams::parse(raw_query), WMS_COG_LAYER, pq.webp_quality, pq.jpeg_quality) {
+            Err(report) => return Ok(report),
+            Ok(WmsCall::Capabilities { version, content_type }) => {
+                let cogs = open_query_urls(engine, &pq.urls, None).await?;
+                let crs = engine.get_or_build_crs(&cogs[0])?;
+                let full = cogs[0].index.full_res();
+                let bounds = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
+                let native = wms_native_crs(&cogs[0]);
+                let xml = build_wms_capabilities(host, raw_query, bounds, native, version);
+                return Ok(WmsOutcome::Payload(Bytes::from(xml), content_type));
+            }
+            Ok(WmsCall::Map { version, request, feature_info }) => (version, *request, feature_info),
+        };
+    {
+        {
             let GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent: wms_transparent, bgcolor, crs_name } = request;
             let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
             if let Err(fault) = check_crs_is_offered(&crs_name, &cogs[0], wms_ver) {
@@ -259,13 +316,14 @@ async fn handle_cog_wms_inner(
                 } else {
                     usize::from(data_band_count(cogs[0].index.full_res()))
                 };
-                let body = match super::cog::cog_point_json(engine, pq, cogs, (x, y), Some(&dst_crs)).await {
-                    Ok(json) => feature_info_text(&json, kind),
+                let point = match super::cog::cog_point_json(engine, pq, cogs, (x, y), Some(&dst_crs)).await {
+                    Ok(json) => json,
                     Err(TilerError::NotFound(why)) if why.contains("is outside dataset bounds") => {
-                        vec!["nan"; bands.max(1)].join(",")
+                        serde_json::json!({ "values": vec![serde_json::Value::Null; bands.max(1)] })
                     }
                     Err(e) => return Err(e),
                 };
+                let body = feature_info_body(&point, kind, info_format, (x, y));
                 return Ok(WmsOutcome::Payload(Bytes::from(body), info_format));
             }
             let full = cogs[0].index.full_res();
@@ -370,11 +428,6 @@ async fn handle_cog_wms_inner(
             let ct = if ct.starts_with("image/tiff") { "image/tiff" } else { ct };
             Ok(WmsOutcome::Payload(data, ct))
         }
-        Some(other) => Ok(WmsFault::uncoded(format!(
-            "unsupported WMS REQUEST '{other}' (use GetCapabilities, GetMap or GetFeatureInfo)"
-        ))
-        .report(report_as)),
-        None => Ok(WmsFault::uncoded("WMS requires REQUEST=GetCapabilities, GetMap or GetFeatureInfo").report(report_as)),
     }
 }
 
@@ -478,7 +531,12 @@ struct FeatureInfoPoint {
 }
 
 /// Check the GetFeatureInfo parameters against WMS 1.3.0 §7.4.3 / WMS 1.1.1 §7.3.3.
+#[cfg(test)]
 fn parse_feature_info_request(p: &FeatureInfoParams<'_>) -> Result<FeatureInfoPoint, WmsFault> {
+    parse_feature_info_request_for(p, WMS_COG_LAYER)
+}
+
+fn parse_feature_info_request_for(p: &FeatureInfoParams<'_>, layer: &str) -> Result<FeatureInfoPoint, WmsFault> {
     // "This parameter shall contain at least one layer name ... If any layer in the
     // QUERY_LAYERS parameter is not defined in the service metadata of the WMS, the server
     // shall issue a service exception (code = LayerNotDefined)." (1.3.0 §7.4.3.4) The one
@@ -486,8 +544,8 @@ fn parse_feature_info_request(p: &FeatureInfoParams<'_>) -> Result<FeatureInfoPo
     let query_layers = p
         .query_layers
         .filter(|layers| !layers.trim().is_empty())
-        .ok_or_else(|| WmsFault::uncoded(format!("WMS GetFeatureInfo requires QUERY_LAYERS (available layer: {WMS_COG_LAYER})")))?;
-    validate_wms_layers(Some(query_layers)).map_err(|msg| WmsFault::coded("LayerNotDefined", msg))?;
+        .ok_or_else(|| WmsFault::uncoded(format!("WMS GetFeatureInfo requires QUERY_LAYERS (available layer: {layer})")))?;
+    validate_wms_layer_names(Some(query_layers), layer).map_err(|msg| WmsFault::coded("LayerNotDefined", msg))?;
     // INFO_FORMAT is mandatory in WMS 1.3.0 (Table 9) and optional in WMS 1.1.1 (Table 9),
     // where its absence gets the format the capabilities list first. "If the request
     // specifies a format not supported by the server, the server shall issue a service
@@ -535,6 +593,26 @@ fn feature_info_text(point: &serde_json::Value, kind: SampleType) -> String {
     values.iter().map(text).collect::<Vec<_>>().join(",")
 }
 
+/// The body of a GetFeatureInfo answer in `info_format`: the values as text (see
+/// [`feature_info_text`]), or for JSON a GeoJSON FeatureCollection with one Point feature at
+/// `at` (in the request CRS) whose properties are the point answer's fields.
+fn feature_info_body(point: &serde_json::Value, kind: SampleType, info_format: &str, at: (f64, f64)) -> String {
+    if !info_format.contains("json") {
+        return feature_info_text(point, kind);
+    }
+    let mut properties = point.as_object().cloned().unwrap_or_default();
+    properties.remove("coordinates");
+    serde_json::json!({
+        "type": "FeatureCollection",
+        "features": [{
+            "type": "Feature",
+            "geometry": { "type": "Point", "coordinates": [at.0, at.1] },
+            "properties": properties,
+        }],
+    })
+    .to_string()
+}
+
 /// The GetMap parameters the WMS standards define, as sent.
 struct GetMapParams<'a> {
     is_wms_130: bool,
@@ -571,8 +649,13 @@ struct GetMapRequest {
 
 /// Check a GetMap request against WMS 1.3.0 §7.3.3 / WMS 1.1.1 §7.2.3. An `Err` is a request
 /// the standard calls invalid, with the exception code the standard gives that case, if any.
+#[cfg(test)]
 fn parse_getmap_request(p: &GetMapParams<'_>) -> Result<GetMapRequest, WmsFault> {
-    validate_wms_layers(p.layers).map_err(|msg| WmsFault::coded("LayerNotDefined", msg))?;
+    parse_getmap_request_for(p, WMS_COG_LAYER)
+}
+
+fn parse_getmap_request_for(p: &GetMapParams<'_>, layer: &str) -> Result<GetMapRequest, WmsFault> {
+    validate_wms_layer_names(p.layers, layer).map_err(|msg| WmsFault::coded("LayerNotDefined", msg))?;
     // "A server shall throw a service exception (code = StyleNotDefined) if an unadvertised
     // Style is requested. A client may request the default Style using a null value (as in
     // "STYLES=")." (1.3.0 §7.3.3.4) The layer advertises no named style.
@@ -650,6 +733,9 @@ fn parse_getmap_request(p: &GetMapParams<'_>) -> Result<GetMapRequest, WmsFault>
     };
     Ok(GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent, bgcolor, crs_name: crs_str.to_string() })
 }
+
+mod route;
+pub(super) use route::{encode_component, handle_route_wms, internal_get, internal_get_resp, route_wms_layer};
 
 #[cfg(test)]
 mod tests;

@@ -784,7 +784,7 @@ async fn getfeatureinfo_answers_with_the_values_of_the_point_route() {
         let document = text(&wms(&engine, &url, &format!("SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}")).await);
         let listed = document.split("<GetFeatureInfo>").nth(1).expect("advertised").split("</GetFeatureInfo>").next().unwrap();
         let formats: Vec<&str> = listed.split("<Format>").skip(1).map(|f| f.split("</Format>").next().unwrap()).collect();
-        assert_eq!(formats, ["text/html"], "{version}");
+        assert_eq!(formats, ["text/html", "text/plain", "application/json", "application/geo+json"], "{version}");
         assert!(listed.contains("<Get>"), "{version}");
         assert_eq!(attribute(&document, "Layer", "queryable").as_deref(), Some("1"), "{version}");
     }
@@ -878,7 +878,7 @@ async fn an_invalid_getfeatureinfo_is_a_service_exception() {
         (with(&info_130, "QUERY_LAYERS", "cog,roads"), "1.3.0", Some("LayerNotDefined"), "roads"),
         (with(&info_111, "QUERY_LAYERS", "roads"), "1.1.1", Some("LayerNotDefined"), "roads"),
         (without(&info_130, "INFO_FORMAT"), "1.3.0", None, "INFO_FORMAT"),
-        (with(&info_130, "INFO_FORMAT", "application/json"), "1.3.0", Some("InvalidFormat"), "application/json"),
+        (with(&info_130, "INFO_FORMAT", "text/xml"), "1.3.0", Some("InvalidFormat"), "text/xml"),
         (with(&info_111, "INFO_FORMAT", "application/vnd.ogc.gml"), "1.1.1", Some("InvalidFormat"), "gml"),
         (without(&info_130, "I"), "1.3.0", None, "I"),
         (without(&info_130, "J"), "1.3.0", None, "J"),
@@ -905,4 +905,128 @@ async fn an_invalid_getfeatureinfo_is_a_service_exception() {
         let message = assert_exception(&wms(&engine, &url, &query).await, version, code);
         assert!(message.contains(word), "{query}: {message}");
     }
+}
+
+/// A 4-D Zarr v3 store `[time=2, level=2, lat=8, lon=8]` over lon 10..12, lat 20..22 whose
+/// value is `1000 t + 100 level + 10 row + col + 1`, and a STAC item and a registered mosaic of
+/// a COG over the same box.
+async fn multiroute_fixture(engine: &Arc<TileEngine>) -> (TempDir, String, String) {
+    use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+    use serde_json::json;
+    let temp = TempDir::new("wms_multiroute");
+    let zarr = temp.join("cube.zarr");
+    let lons: Vec<f64> = (0..8).map(|c| 10.125 + f64::from(c) * 0.25).collect();
+    let lats: Vec<f64> = (0..8).map(|r| 21.875 - f64::from(r) * 0.25).collect();
+    let mut px = Vec::new();
+    for v in 0..256u32 {
+        let (t, l, r, c) = (v / 128, (v / 64) % 2, (v / 8) % 8, v % 8);
+        px.extend_from_slice(&((t * 1000 + l * 100 + r * 10 + c + 1) as f32).to_le_bytes());
+    }
+    ZarrFixtureBuilder::v3()
+        .coord_f64("lon", &lons, json!({}))
+        .coord_f64("lat", &lats, json!({}))
+        .coord_f64("time", &[0.0, 1.0], json!({}))
+        .coord_f64("level", &[500.0, 850.0], json!({}))
+        .array_meta("temp", &[2, 2, 8, 8], &[2, 2, 8, 8], "float32", &["time", "level", "lat", "lon"], json!("NaN"), json!({}))
+        .chunk("temp", &[0, 0, 0, 0], px)
+        .write_to_dir(&zarr);
+    let tif = temp.join("scene.tif");
+    let grid = common::Grid4326 { width: 16, height: 16, origin_lon: 10.0, origin_lat: 22.0, px_w: 0.125, px_h: 0.125 };
+    common::write_f32_cog_4326(&tif, grid, |x, y| (x + y) as f32);
+    let item = temp.join("item.json");
+    common::write_stac_item_json(&item, "scene", [10.0, 20.0, 12.0, 22.0], &[("data", &tif)]);
+    let feature = json!({"type": "Feature", "bbox": [10.0, 20.0, 12.0, 22.0],
+        "geometry": {"type": "Polygon", "coordinates": [[[10.0, 20.0], [12.0, 20.0], [12.0, 22.0], [10.0, 22.0], [10.0, 20.0]]]},
+        "properties": {"datetime": "2024-01-01T00:00:00Z"}, "assets": {"data": {"href": tif.to_string_lossy()}}});
+    let (status, body) = common::post_json(engine, "/mosaic/register", &json!({"name": "scenes", "catalog": {"type": "FeatureCollection", "features": [feature]}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    (temp, zarr.to_string_lossy().into_owned(), item.to_string_lossy().into_owned())
+}
+
+// The same WMS service on every route family: capabilities whose OnlineResource is the route's
+// own path, a map from the route's renderer, and GetFeatureInfo in JSON.
+#[tokio::test]
+async fn wms_is_served_on_stac_zarr_and_mosaic_routes() {
+    let engine = test_engine();
+    let (_temp, zarr, item) = multiroute_fixture(&engine).await;
+    let routes = [
+        ("/stac/wms", "stac", format!("url={item}&assets=data")),
+        ("/zarr/wms", "zarr", format!("url={zarr}&variable=temp&sel=time=0&sel=level=500")),
+        ("/mosaic/scenes/wms", "scenes", "assets=data".to_string()),
+    ];
+    let bbox = "BBOX=20.5,10.5,21.5,11.5&CRS=EPSG:4326&WIDTH=8&HEIGHT=8";
+    for (path, layer, dataset) in &routes {
+        let caps = get(&engine, &format!("{path}?{dataset}&SERVICE=WMS&REQUEST=GetCapabilities")).await;
+        let xml = text(&caps);
+        assert_eq!(caps.status, StatusCode::OK, "{path}: {xml}");
+        assert!(xml.contains(&format!("<Name>{layer}</Name>")), "{path}: {xml}");
+        let href = attribute(&xml, "OnlineResource", "xlink:href").unwrap();
+        assert!(href.contains(&format!("{path}?")) && !href.contains("REQUEST"), "{path}: {href}");
+
+        let map = get(&engine, &format!("{path}?{dataset}&VERSION=1.3.0&REQUEST=GetMap&LAYERS={layer}&STYLES=&{bbox}&FORMAT=image/png&rescale=0,2000")).await;
+        assert!(is_png(&map), "{path}: {}", text(&map));
+        let (w, h, rgba) = decode_png_rgba(&map.body);
+        assert_eq!((w, h), (8, 8));
+        assert!(rgba.chunks(4).all(|p| p[3] == 255), "{path}: an opaque map by default");
+
+        let info = get(&engine, &format!("{path}?{dataset}&VERSION=1.3.0&REQUEST=GetFeatureInfo&LAYERS={layer}&QUERY_LAYERS={layer}&STYLES=&{bbox}&FORMAT=image/png&INFO_FORMAT=application/json&I=0&J=0")).await;
+        assert_eq!(info.status, StatusCode::OK, "{path}: {}", text(&info));
+        assert_eq!(info.content_type(), Some("application/json"));
+        let doc = info.json();
+        assert_eq!(doc["type"], "FeatureCollection");
+        assert_eq!(doc["features"][0]["geometry"]["type"], "Point");
+        assert!(doc["features"][0]["properties"].to_string().contains("\"values\""), "{path}: {doc}");
+
+        // Bad requests are WMS reports before any dataset is looked up.
+        let missing = get(&engine, &format!("{path}?VERSION=1.3.0&REQUEST=GetMap")).await;
+        assert_exception(&missing, "1.3.0", Some("LayerNotDefined"));
+    }
+}
+
+// WMS 1.3.0 Annex C: TIME and ELEVATION select a slice of the Zarr cube (as sel=), and a value
+// naming more than one slice is an InvalidDimensionValue report.
+#[tokio::test]
+async fn zarr_wms_time_and_elevation_select_one_slice() {
+    let engine = test_engine();
+    let (_temp, zarr, _) = multiroute_fixture(&engine).await;
+    // The pixel (I=0, J=0) of an 8 x 8 map over the cube is row 0, column 0.
+    let info = |dims: &str| {
+        let engine = Arc::clone(&engine);
+        let uri = format!(
+            "/zarr/wms?url={zarr}&variable=temp&elevation_dim=level&{dims}&VERSION=1.3.0&REQUEST=GetFeatureInfo&LAYERS=zarr&QUERY_LAYERS=zarr&STYLES=&CRS=CRS:84&BBOX=10,20,12,22&WIDTH=8&HEIGHT=8&FORMAT=image/png&INFO_FORMAT=text/plain&I=0&J=0"
+        );
+        async move { get(&engine, &uri).await }
+    };
+    for (dims, value) in [("TIME=0&ELEVATION=500", "1"), ("TIME=1&ELEVATION=500", "1001"), ("TIME=1&ELEVATION=850", "1101")] {
+        let response = info(dims).await;
+        assert_eq!(response.status, StatusCode::OK, "{dims}: {}", text(&response));
+        assert_eq!(text(&response), value, "{dims}");
+    }
+    for dims in ["TIME=0/1&ELEVATION=500", "TIME=0&ELEVATION=500,850"] {
+        let message = assert_exception(&info(dims).await, "1.3.0", Some("InvalidDimensionValue"));
+        assert!(message.contains("one slice"), "{message}");
+    }
+}
+
+// OGC API - Coverages: a 2-D subset of a COG as GeoTIFF or PNG, its domain set and range type.
+#[tokio::test]
+async fn cog_coverage_subsets_and_describes_the_grid() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    let subset = "subset=Lon(-122.98:-122.86),Lat(37.93:38.03)";
+    let tif = get(&engine, &format!("/cog/coverage?url={url}&{subset}")).await;
+    assert_eq!(tif.status, StatusCode::OK, "{}", text(&tif));
+    assert!(tif.body.starts_with(b"II*\0") || tif.body.starts_with(b"II+\0"), "a GeoTIFF");
+    let png = get(&engine, &format!("/cog/coverage?url={url}&subset=x(-122.98:-122.86),y(37.93:38.03)&f=png&bidx=1&rescale=0,1")).await;
+    assert!(is_png(&png), "{}", text(&png));
+    assert_eq!(get(&engine, &format!("/cog/coverage?url={url}&subset=x(1)")).await.status, StatusCode::BAD_REQUEST);
+
+    let domain = get(&engine, &format!("/cog/coverage/domainset?url={url}")).await.json();
+    assert_eq!(domain["type"], "DomainSet");
+    assert_eq!(domain["generalGrid"]["axisLabels"], serde_json::json!(["Lon", "Lat"]));
+    assert_eq!(domain["generalGrid"]["gridLimits"]["axis"][0]["upperBound"], 511.0);
+    let range = get(&engine, &format!("/cog/coverage/rangetype?url={url}")).await.json();
+    assert_eq!(range["type"], "DataRecord");
+    assert_eq!(range["field"].as_array().map(Vec::len), Some(3), "{range}");
+    assert_eq!(range["field"][0]["encodingInfo"]["dataType"], "http://www.opengis.net/def/dataType/OGC/0/float32");
 }
