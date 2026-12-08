@@ -18,6 +18,16 @@ fn invalid(detail: impl Into<String>) -> ZarrError {
 /// The vector-field algorithm and its `(U, V)` variable names, if the request asks for one.
 pub(super) fn vector_request(q: &ZarrQuery) -> Result<Option<(VectorAlgorithm, [String; 2])>, ZarrError> {
     let alg = q.common.algorithm.as_deref().and_then(cogzilla_tiler::vector_field_algorithm);
+    if alg.is_some() || !q.zp.variables.is_empty() {
+        // The components are read as plain planes: an expression would apply to one at a time
+        // (or, pointwise, not at all), and a second `bidx` would silently read the first.
+        if q.common.expr_raw.is_some() {
+            return Err(invalid("expression is not supported with vector-field algorithms: they read the (U, V) variables themselves"));
+        }
+        if q.zp.bidx.len() > 1 {
+            return Err(invalid("vector-field algorithms read one bidx slice for both (U, V) variables; pass at most one bidx"));
+        }
+    }
     match (alg, q.zp.variables.as_slice()) {
         (None, []) => Ok(None),
         (Some(_), [_, _]) if q.zp.variable.is_some() => Err(invalid("pass either variable= or variables=, not both")),
@@ -60,10 +70,12 @@ pub(super) async fn render_vector_rect(
         readers.push(open_zarr_reader_for_tile(engine, &plain, dst_crs, padded, w.max(h)).await?);
     }
     let (ru, rv) = (&readers[0], &readers[1]);
-    cogzilla_tiler::select_vector_pair(&ru.hierarchy, q.zp.group.as_deref(), vars)?;
+    // Compare what each reader actually selected (a multiscale level's arrays, not the names
+    // looked up again in the query group) and the resolved projections, parameters included.
+    cogzilla_tiler::check_vector_pair(&ru.asset.selected_variable(), &rv.asset.selected_variable())?;
     let (gu, gv) = (&ru.asset.geo, &rv.asset.geo);
-    if (gu.width, gu.height, gu.bounds, gu.crs.epsg, &gu.crs.description)
-        != (gv.width, gv.height, gv.bounds, gv.crs.epsg, &gv.crs.description)
+    if (gu.width, gu.height, gu.bounds, gu.lon_wrap_shift, &gu.crs.model)
+        != (gv.width, gv.height, gv.bounds, gv.lon_wrap_shift, &gv.crs.model)
     {
         return Err(invalid(format!("variables '{}' and '{}' are not on the same grid or CRS", vars[0], vars[1])).into());
     }

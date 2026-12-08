@@ -104,7 +104,7 @@ pub use self::vector_field::{
 };
 pub use self::wind_glyph::{
     BarbShape, DEFAULT_GLYPH_LINE_WIDTH, DEFAULT_GLYPH_SPACING, DEFAULT_QUIVER_SCALE, GLYPH_SPACING_RANGE,
-    GlyphKind, GlyphStyle, GlyphVector, KNOTS_PER_MPS, MIN_GLYPH_HALO, SpeedUnits, barb_shape,
+    GlyphKind, GlyphStyle, GlyphVector, KNOTS_PER_MPS, MAX_BARB_KNOTS, MIN_GLYPH_HALO, SpeedUnits, barb_shape,
     barb_staff_bearing_deg, quiver_bearing_deg, render_wind_glyphs,
 };
 pub use self::widened::{

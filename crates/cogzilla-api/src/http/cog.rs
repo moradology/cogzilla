@@ -458,6 +458,7 @@ async fn render_cog_raster_tile(
     if let Some((alg, fmt)) = vector_fmt {
         let (out, ct) = crate::http::vector_field::render_cog_vector_tile(
             engine, &cogs, tms_def, (tms, z, x, y, treq.tile_size), pq.buffer, plan, &pq, alg, fmt,
+            async |geobox, plan| render_cogs_with_plan(engine, &cogs, &geobox, &plan).await,
         ).await?;
         return Ok((out, ct, auto_etag));
     }

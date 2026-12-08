@@ -318,7 +318,7 @@ pub use cogzilla_zarr::{
     ArrayMeta, ArrangedDims, CfTimeUnits, CoordValues, GroupView, IcechunkRef, OpenMode, SelectedVariable,
     ShardIndexTail, TemporalParams, TemporalSlice, VirtualChunkResolver, ZarrCaps, ZarrError,
     ZarrErrorKind, ZarrGeo, ZarrHierarchy, ZarrNode, ZarrStore, parse_sel_params,
-    read_coord_1d_values, resolve_sel_indices_values, select_variable, select_vector_pair,
+    read_coord_1d_values, resolve_sel_indices_values, select_variable, check_vector_pair,
     ZARR_MAX_CHUNKS_PER_REQUEST_ENV, ZARR_MAX_COORD_BYTES_ENV, ZARR_MAX_DECODED_WINDOW_BYTES_ENV,
     ZARR_MAX_TIMESERIES_CHUNKS_ENV,
 };

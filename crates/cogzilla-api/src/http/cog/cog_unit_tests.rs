@@ -482,6 +482,48 @@ async fn wind_glyphs_render_on_cog_and_stac_and_are_refused_by_statistics() {
 }
 
 #[tokio::test]
+async fn stac_vector_fields_read_the_selected_band_of_each_asset_and_refuse_mixed_frames() {
+    let bounds = [-90.0, -45.0, 90.0, 45.0];
+    // Band 1 of each asset is a decoy (a 30 m/s southerly); band 2 is the wind (a 25.72 m/s westerly).
+    let plane = |x: f64| vec![x; 16];
+    let uv = TempTestFile::write_geotiff("uv_ref", 4326, bounds, 2, SampleType::Float32, &[plane(25.72), plane(0.0)].concat(), 4, 4);
+    let u2 = TempTestFile::write_geotiff("u_two", 4326, bounds, 2, SampleType::Float32, &[plane(0.0), plane(25.72)].concat(), 4, 4);
+    let v2 = TempTestFile::write_geotiff("v_two", 4326, bounds, 2, SampleType::Float32, &[plane(30.0), plane(0.0)].concat(), 4, 4);
+    let item = |name: &str, u: &TempTestFile, v: &TempTestFile, b: [f64; 4]| {
+        let asset = |f: &TempTestFile| serde_json::json!({ "href": f.path_str(), "type": "image/tiff; application=geotiff" });
+        TempTestFile::write_json(name, &serde_json::json!({
+            "type": "Feature", "stac_version": "1.0.0", "id": name,
+            "geometry": { "type": "Polygon", "coordinates": [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]], [b[0], b[1]]]] },
+            "bbox": b, "properties": { "datetime": "2025-01-01T00:00:00Z" },
+            "assets": { "u": asset(u), "v": asset(v) },
+        }))
+    };
+    let multi = item("uv_multi", &u2, &v2, bounds);
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let get = async |uri: String| send_req(&engine, Method::GET, &uri, b"", &[]).await;
+    let png = |body: &Bytes| cogzilla_codec::decode_png_rgba(body).unwrap().2;
+    for alg in ["wind_barbs", "quiver"] {
+        let (st, _, want) = get(format!("/cog/tiles/WebMercatorQuad/1/0/0.png?url={}&algorithm={alg}", uv.url())).await;
+        assert_eq!(st, StatusCode::OK);
+        let uri = format!("/stac/tiles/WebMercatorQuad/1/0/0.png?url={}&assets=u&assets=v&asset_bidx=u%7C2&asset_bidx=v%7C2&algorithm={alg}", multi.path_str());
+        let (st, _, got) = get(uri).await;
+        assert_eq!(st, StatusCode::OK, "{alg}: {}", String::from_utf8_lossy(&got));
+        assert_eq!(png(&got), png(&want), "{alg}: band 2 of each asset");
+    }
+
+    // Grid-relative components from two UTM zones have no common basis to rotate.
+    let utm = [400_000.0, 4_900_000.0, 600_000.0, 5_100_000.0];
+    let u31 = TempTestFile::write_geotiff("u31", 32631, utm, 1, SampleType::Float32, &plane(10.0), 4, 4);
+    let v32 = TempTestFile::write_geotiff("v32", 32632, utm, 1, SampleType::Float32, &plane(0.0), 4, 4);
+    let mixed = item("uv_mixed", &u31, &v32, [-6.0, 40.0, 15.0, 50.0]);
+    let tile = |frame: &str| format!("/stac/tiles/WebMercatorQuad/3/4/2.png?url={}&assets=u&assets=v&algorithm=quiver&uv_frame={frame}", mixed.path_str());
+    let (st, _, body) = get(tile("grid")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&body));
+    let (st, _, body) = get(tile("earth")).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+}
+
+#[tokio::test]
 async fn colormaps_2d_routes_list_and_draw_legends() {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
     let (status, _, body) = send_req(&engine, Method::GET, "/colorMaps2d", b"", &[]).await;

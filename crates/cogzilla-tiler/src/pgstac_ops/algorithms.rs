@@ -269,7 +269,7 @@ impl BandAlgorithm {
             AlgorithmId::Divergence | AlgorithmId::Vorticity | AlgorithmId::ShearStrain | AlgorithmId::WindPng
             | AlgorithmId::WindBarbs | AlgorithmId::Quiver => {
                 return Err(TilerError::BadRequest(format!(
-                    "algorithm '{}' is only supported on /cog, /stac, and /zarr tiles",
+                    "algorithm '{}' is only supported on /cog, /stac, and /zarr tiles and /zarr/bbox",
                     def.name
                 )));
             }

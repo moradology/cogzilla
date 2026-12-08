@@ -139,6 +139,19 @@ pub(super) fn resolve_zarr_tile_size(
     Ok(tile_size)
 }
 
+/// Side of a tile of `tile_size` with `buffer` pixels on each side, refused past `max_buffered`.
+pub(super) fn buffered_tile_dim(tile_size: u32, buffer: f32, max_buffered: u32, tms_id: &str) -> Result<u32, ZarrError> {
+    let out_dim = (tile_size as f32 + 2.0 * buffer).round() as u32;
+    if out_dim == 0 || out_dim > max_buffered {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "buffered tile size {out_dim} (tile_size={tile_size}, buffer={buffer}) exceeds maximum ({max_buffered}) for {tms_id}"
+            ),
+        });
+    }
+    Ok(out_dim)
+}
+
 fn zarr_binary_ok(
     body: Bytes,
     content_type: &'static str,
@@ -236,8 +249,9 @@ pub(super) async fn handle_tile(
     };
 
     let tile_size = resolve_zarr_tile_size(q, tms_id, matrix.tile_width, scale_opt)?;
+    // Before any dispatch: every raster path (vector fields included) renders `out_dim` pixels.
+    let out_dim = buffered_tile_dim(tile_size, q.common.buffer, crate::config::Config::global().max_tilesize.max(4096), tms_id)?;
     if let Some((alg, vars)) = super::vector_field::vector_request(q)? {
-        let out_dim = (tile_size as f32 + 2.0 * q.common.buffer).round() as u32;
         let Some(tile_bounds) = tms.tile_bounds(z, x, y, q.common.buffer, tile_size) else {
             return Err(ZarrError::NotFound { key: format!("tile {z}/{x}/{y} is out of matrix bounds for {tms_id}") }.into());
         };
@@ -261,17 +275,6 @@ pub(super) async fn handle_tile(
         None
     };
 
-    let out_dim = (tile_size as f32 + 2.0 * q.common.buffer).round() as u32;
-    let max_buffered = crate::config::Config::global().max_tilesize.max(4096);
-    if out_dim == 0 || out_dim > max_buffered {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "buffered tile size {out_dim} (tile_size={tile_size}, buffer={}) exceeds maximum ({max_buffered}) for {tms_id}",
-                q.common.buffer
-            ),
-        }
-        .into());
-    }
     let Some(tile_bounds) = tms.tile_bounds(z, x, y, q.common.buffer, tile_size) else {
         return Err(ZarrError::NotFound {
             key: format!("tile {z}/{x}/{y} is out of matrix bounds for {tms_id}"),

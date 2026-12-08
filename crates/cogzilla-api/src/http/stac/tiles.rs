@@ -192,6 +192,8 @@ pub(super) async fn handle_tile(
                 let cogs: Vec<_> = r.assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
                 let (out, ct) = crate::http::vector_field::render_cog_vector_tile(
                     engine, &cogs, tms_def, (tms, z, x, y, treq.tile_size), pq_stac.buffer, plan, &pq_stac, alg, fmt,
+                    // The STAC reader applies the request's per-asset band selection (`asset_bidx`).
+                    async |geobox, plan| render_stac_with_plan(engine, &r.items[0], r.names, &r.assets, slot_bands, &geobox, &plan).await,
                 ).await?;
                 return Ok((out, ct, auto_etag));
             }

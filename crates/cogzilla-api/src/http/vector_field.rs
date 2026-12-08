@@ -94,14 +94,19 @@ pub(in crate::http) fn check_output(alg: VectorAlgorithm, fmt: OutputFormat, ct:
 }
 
 /// Render one vector-field tile from COGs (`/cog` and `/stac` tiles): the tile grid is padded by
-/// `buffer` plus the algorithm's halo, `plan` reads the two `(U, V)` bands over it, and the halo
-/// is cropped away.
+/// `buffer` plus the algorithm's halo, `read` renders `plan` (the two `(U, V)` bands, through the
+/// route's own band mapping) over it, and the halo is cropped away. `cogs` are the sources the
+/// components come from, whose frames must agree when `uv_frame` rotates them.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::http) async fn render_cog_vector_tile(
+pub(in crate::http) async fn render_cog_vector_tile<F, Fut>(
     engine: &TileEngine, cogs: &[Arc<cogzilla_tiler::OpenedCog>], tms_def: &'static cogzilla_tiler::TmsDef,
     tile: (&str, u8, u32, u32, u32), buffer: f32, mut plan: RenderPlan, pq: &ParsedQuery, alg: VectorAlgorithm,
-    fmt: OutputFormat,
-) -> Result<(Bytes, &'static str), TilerError> {
+    fmt: OutputFormat, read: F,
+) -> Result<(Bytes, &'static str), TilerError>
+where
+    F: FnOnce(GeoBox, RenderPlan) -> Fut,
+    Fut: std::future::Future<Output = Result<Bytes, TilerError>>,
+{
     let (tms, z, x, y, tile_size) = tile;
     let opts = VectorFieldOpts::new(alg, pq)?;
     let halo = opts.halo();
@@ -112,10 +117,22 @@ pub(in crate::http) async fn render_cog_vector_tile(
     plan.return_mask = true;
     plan.custom_colormap = None;
     let (w, h) = (grid.width as usize, grid.height as usize);
-    let npy = super::cog::render_cogs_with_plan(engine, cogs, &geobox, &plan).await?;
+    let mut sources = Vec::with_capacity(cogs.len());
+    for cog in cogs {
+        sources.push(super::geo::dataset_native_crs_and_bounds_with_ortho(engine, cog, &plan.ortho)?.0);
+    }
+    let source = sources[0].clone();
+    // Each component is rotated by one frame: grid-relative components from differently
+    // projected sources have no common basis.
+    if opts.frame.rotates(source.is_geographic()) && sources.iter().any(|s| *s != source) {
+        return Err(TilerError::BadRequest(format!(
+            "uv_frame={} rotates grid-relative (U, V) by their source grid's convergence, but the components come from sources in different CRSes; pass uv_frame=earth if they are earth-relative",
+            opts.frame
+        )));
+    }
+    let npy = read(geobox, plan).await?;
     let mut uv = masked_npy_planes(&npy, w * h)?;
     let (u, v) = uv.split_at_mut(w * h);
-    let source = super::geo::dataset_native_crs_and_bounds_with_ortho(engine, &cogs[0], &plan.ortho)?.0;
     finish_vector_field(u, v, &grid, halo, &source, pq, &opts, fmt)
 }
 
@@ -196,8 +213,7 @@ fn render_glyphs(
 ) -> (Bytes, &'static str) {
     let (w, h) = (grid.width as usize, grid.height as usize);
     let af = &grid.affine;
-    // Global pixel index of the padded grid's top-left pixel, from the CRS origin.
-    let origin = ((af.c / af.a).round() as i64, (af.f / af.e).round() as i64);
+    let origin = (lattice_index(af.c / af.a), lattice_index(af.f / af.e));
     let rgba = cogzilla_tiler::render_wind_glyphs(w, h, halo, origin, style, |c, r| {
         let p = r * w + c;
         let (gu, gv) = (u[p], v[p]);
@@ -225,6 +241,15 @@ fn render_glyphs(
         _ => (OutputFormat::Png, "image/png"),
     };
     (cogzilla_tiler::encode::encode_rgba_output_colour(ow, oh, &rgba, fmt, true), ct)
+}
+
+/// Global index of a pixel whose left (top) edge sits `edge` pixels from the CRS origin.
+///
+/// Buffered grids start on half pixels, so `edge` is snapped to the half-pixel lattice and then
+/// floored after adding a half: a translation by whole pixels shifts the index by exactly that
+/// many, on either side of the origin (`round()` would take -46.5 to -47 but 209.5 to 210).
+fn lattice_index(edge: f64) -> i64 {
+    ((edge * 2.0).round() as i64 + 1).div_euclid(2)
 }
 
 fn mask_plane(valid: impl Iterator<Item = bool>) -> Vec<f32> {
@@ -275,6 +300,13 @@ fn rotate_to_earth(u: &mut [f32], v: &mut [f32], grid: &GeoBox, source: &CrsMode
 mod tests {
     use super::*;
     use cogzilla_tiler::Affine2D;
+
+    #[test]
+    fn lattice_index_advances_by_whole_pixels_across_the_origin() {
+        for (a, b) in [(-46.5, 209.5), (-302.5, -46.5), (-1.0, 255.0), (-0.5, 255.5), (-46.500000001, 209.49999999)] {
+            assert_eq!(lattice_index(b) - lattice_index(a), 256, "{a} -> {b}");
+        }
+    }
 
     #[test]
     fn rotate_to_earth_evaluates_pixels_whose_lattice_corner_is_unresolvable() {

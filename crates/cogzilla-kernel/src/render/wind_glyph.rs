@@ -12,6 +12,9 @@ pub const GLYPH_SPACING_RANGE: (u32, u32) = (12, 128);
 pub const DEFAULT_GLYPH_LINE_WIDTH: f32 = 1.5;
 /// Default quiver scale: the speed, in the request's units, drawn one lattice spacing long.
 pub const DEFAULT_QUIVER_SCALE: f32 = 20.0;
+/// Fastest wind a barb draws, knots: faster (or non-finite) speeds draw as this, so a finite
+/// fill value such as `1e20` cannot ask for millions of pennants.
+pub const MAX_BARB_KNOTS: f64 = 500.0;
 /// Smallest halo a glyph render reads around its output, output pixels.
 pub const MIN_GLYPH_HALO: usize = 24;
 
@@ -133,8 +136,9 @@ pub struct BarbShape {
     pub southern: bool,
 }
 
-/// The barb parts for `speed_kt` at `lat_deg`.
+/// The barb parts for `speed_kt` (capped at [`MAX_BARB_KNOTS`]) at `lat_deg`.
 pub fn barb_shape(speed_kt: f64, lat_deg: f64) -> BarbShape {
+    let speed_kt = if speed_kt.is_nan() { 0.0 } else { speed_kt.min(MAX_BARB_KNOTS) };
     let calm = speed_kt < 2.5;
     let knots = if calm { 0 } else { ((speed_kt / 5.0).round() * 5.0) as u32 };
     BarbShape {
@@ -303,7 +307,8 @@ pub fn render_wind_glyphs(
     let (ow, oh) = (width.saturating_sub(2 * halo), height.saturating_sub(2 * halo));
     let mut alpha = vec![0f32; ow * oh];
     let spacing = i64::from(style.spacing.max(1));
-    let first = |o: i64| (-o).rem_euclid(spacing) as usize;
+    // Offset of the first node: `-o mod spacing`, without negating `o` (which overflows at i64::MIN).
+    let first = |o: i64| ((spacing - o.rem_euclid(spacing)) % spacing) as usize;
     let reach = style.radius_px().ceil() as i64;
     let mut shapes = Vec::new();
     for r in (first(origin.1)..height).step_by(spacing as usize) {
@@ -440,6 +445,26 @@ mod tests {
             (0..n).filter(|y| (0..n).any(|x| rgba[(y * n + x) * 4 + 3] > 0)).count()
         };
         assert!(reach(7.5) > reach(2.6));
+    }
+
+    #[test]
+    fn absurd_speeds_draw_a_bounded_barb_and_extreme_origins_do_not_overflow() {
+        let shape = barb_shape(SpeedUnits::MetersPerSecond.to_knots(1e20), 10.0);
+        assert_eq!((shape.knots, shape.pennants), (500, 10));
+        assert_eq!(barb_shape(f64::INFINITY, 0.0).pennants, 10);
+        let style = GlyphStyle::new(GlyphKind::WindBarbs);
+        let start = std::time::Instant::now();
+        let (_, rgba) = draw(&style, 1e20, 0.0, 30.0);
+        assert!(rgba.chunks_exact(4).any(|p| p[3] == 255) && start.elapsed().as_secs() < 5);
+        for origin in [i64::MIN, i64::MAX, i64::MIN + 1] {
+            let mut nodes = Vec::new();
+            render_wind_glyphs(8, 8, 0, (origin, origin), &style, |c, r| {
+                nodes.push((c, r));
+                None
+            });
+            let want = ((40 - origin.rem_euclid(40)) % 40) as usize;
+            assert!(nodes.iter().all(|&(c, r)| c == want && r == want), "{origin}: {nodes:?}");
+        }
     }
 
     #[test]
