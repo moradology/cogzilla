@@ -452,9 +452,33 @@ fn handle_catalog_route<B>(req_ctx: RequestCtx<'_>, segs: &[&str], pq: &ParsedQu
                     "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
                     "png" => Ok((OutputFormat::Png, "image/png")),
                     "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: pq.jpeg_quality }, "image/jpeg")),
-                    "webp" => Ok((OutputFormat::Webp { quality: pq.webp_quality }, "image/webp")),
+                    "webp" => Ok((
+                        OutputFormat::Webp {
+                            quality: if pq.quality_lossless { None } else { pq.webp_quality },
+                        },
+                        "image/webp",
+                    )),
+                    #[cfg(feature = "avif-encode")]
+                    "avif" => Ok((
+                        OutputFormat::Avif {
+                            quality: 65,
+                            speed: 8,
+                        },
+                        "image/avif",
+                    )),
+                    #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+                    "jxl" => {
+                        let eff_q = if pq.quality_lossless { None } else { pq.jxl_quality };
+                        Ok((
+                            OutputFormat::Jxl {
+                                quality: eff_q,
+                                lossless: pq.quality_lossless || eff_q.is_none(),
+                            },
+                            "image/jxl",
+                        ))
+                    }
                     other => Err(TilerError::BadRequest(format!(
-                        "unsupported colormap format '{other}' (use json, html, npy, png, jpg, or webp)"
+                        "unsupported colormap format '{other}' (use json, html, npy, png, jpg, webp, avif, or jxl)"
                     ))),
                 }
                 .and_then(|(of, ct)| {
@@ -820,11 +844,18 @@ where
     let raw_query: &str = normalized_query.as_deref().unwrap_or(raw_query_orig);
     #[cfg(not(feature = "pgstac"))]
     let raw_query: &str = raw_query_orig;
-    // Opt-in `Accept` negotiation: an extensionless tile with no `format` picks AVIF/WebP only
-    // when explicitly accepted; the cache key (built from `path`) is salted with the winner.
-    let negotiable = engine.accept_negotiation()
-        && pq.format_param.is_none()
-        && crate::http::accept::is_negotiable_tile_path(&segs);
+    // Opt-in `Accept` negotiation (`COGZILLA_ACCEPT_NEGOTIATION=true` on extensionless tiles, or
+    // explicit `?format=auto` on negotiable raster routes): picks AVIF / JXL / WebP only when
+    // explicitly accepted; the cache key (built from `path`) is salted with the winner.
+    let explicit_auto = pq.format_param.as_deref() == Some("auto")
+        && crate::http::accept::is_negotiable_auto_path(&segs);
+    if explicit_auto {
+        pq.format_param = None;
+    }
+    let negotiable = explicit_auto
+        || (engine.accept_negotiation()
+            && pq.format_param.is_none()
+            && crate::http::accept::is_negotiable_tile_path(&segs));
     let salted_path;
     let path = match negotiable
         .then(|| crate::http::accept::joined_accept(req.headers()))
@@ -833,6 +864,7 @@ where
     {
         Some(fmt) => {
             pq.format_param = Some(fmt.to_string());
+            pq.accept_negotiated = true;
             salted_path = format!("{path}|accept={fmt}");
             salted_path.as_str()
         }
@@ -858,6 +890,9 @@ where
     let (req, segs, pgstac_item, pgstac_item_extent, route_mode) =
         match resolve_pgstac_item_route(req_ctx, &method, &segs, &mut pq, req).await {
             PgStacItemOutcome::Done(mut resp) => {
+                if negotiable {
+                    resp.headers_mut().append(hyper::header::VARY, HeaderValue::from_static("Accept"));
+                }
                 if host_and_prefix.is_some() {
                     append_host_vary(resp.headers_mut(), engine);
                 }

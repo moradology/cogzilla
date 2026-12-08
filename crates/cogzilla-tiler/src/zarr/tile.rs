@@ -32,7 +32,7 @@ use crate::zarr::render_encode::{sample_window_f32, sample_window_f64, zarr_meta
 use crate::zarr::render::{
     ZarrBandSelection, ZarrCoordsTarget, ZarrRenderOpts, ZarrRenderSpec, configure_band_source,
     encode_zarr_npy, encode_zarr_raw_tif, make_zarr_slab_key, render_zarr_coords_with_ctx,
-    resolve_zarr_tif_dtype, zarr_wide_f64_dtype,
+    resolve_zarr_tif_dtype, wants_zarr_scientific_jxl, zarr_wide_f64_dtype,
 };
 
 pub(crate) struct ZarrTileTarget<'a> {
@@ -84,7 +84,15 @@ pub(crate) async fn render_zarr_tile_with_ctx<Z: ZarrStore>(
         || spec.color_formula.is_some()
         || spec.custom_cmap.is_some()
         || buffer > 0.0
-        || !opts.return_mask;
+        || !opts.return_mask
+        || wants_zarr_scientific_jxl(
+            ctx.var.sel_var.meta.dtype,
+            opts,
+            spec,
+            fmt,
+            selection.is_temporal(),
+        )
+        .is_some();
 
     if !use_wide_f64 && tile_size == 256 && out_dim == 256 && !needs_general && !styled_array {
         render_zarr_tile_fast_256_with_ctx(ctx, target, caps).await

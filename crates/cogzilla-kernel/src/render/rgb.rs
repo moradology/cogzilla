@@ -1442,7 +1442,12 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
                 srcs.each_ref().map(|src| sample_val::<BILINEAR, CLEAN>(src, u, v))
             })
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             if CLEAN {
                 let nearest_plan = (!BILINEAR).then(|| CleanRgbNearestPlan::build(plan, srcs, inv, mins));
                 encode_packed_rgb_rows::<N, false>(style.format, |py, row_rgb| {
@@ -1508,7 +1513,11 @@ pub fn render_rgb_bands<const N: usize>(
                 if clean
                     && matches!(
                         style.format,
-                        OutputFormat::Jpeg { .. } | OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Png
+                        OutputFormat::Jpeg { .. }
+                            | OutputFormat::Webp { .. }
+                            | OutputFormat::Avif { .. }
+                            | OutputFormat::Jxl { .. }
+                            | OutputFormat::Png
                     )
                 {
                     let inv = [
@@ -1661,7 +1670,12 @@ fn render_rgb_from_source<const N: usize>(
                 source.sample_pixel(px, py, u, v)
             })
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             if clean && !matches!(style.format, OutputFormat::RawRgba) {
                 encode_packed_rgb_rows::<N, false>(style.format, |py, row| {
                     source.for_each_row_pixel(plan, py, |px, [r, g, b]| {
@@ -1857,7 +1871,12 @@ pub fn render_lupton_rgb<const N: usize>(
                 }
             })
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             encode_packed_rgb_rows::<N, true>(format, |py, row| {
                 for_each_pixel_in_row(plan, py, |px, u, v| {
                     let (r, g, b) = sample_rgb(u, v);

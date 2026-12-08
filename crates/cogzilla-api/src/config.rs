@@ -60,7 +60,7 @@ pub const PUBLIC_URL_ENV: &str = "COGZILLA_PUBLIC_URL";
 /// `/openapi.json`, `/healthz`, and all raster/API endpoints active (default `false`).
 pub const DISABLE_HTML_UI_ENV: &str = "COGZILLA_DISABLE_HTML_UI";
 /// Negotiate the image format of extensionless tile requests from the `Accept` header
-/// (`image/avif` > `image/webp` > PNG, only when explicitly accepted; default `false`).
+/// (`image/avif` > `image/jxl` > `image/webp` > PNG, only when explicitly accepted; default `false`).
 pub const ACCEPT_NEGOTIATION_ENV: &str = "COGZILLA_ACCEPT_NEGOTIATION";
 /// Directory that relative [`DATUM_GRIDS_ENV`] files resolve against (#789).
 pub const PROJ_DATA_ENV: &str = "COGZILLA_PROJ_DATA";

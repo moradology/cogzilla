@@ -10,7 +10,7 @@ use cogzilla_raster::SampleType;
 
 use crate::cog::{TileRequest, TilerContext};
 use crate::array_type::ArrayRule;
-use crate::output::select::{parse_ext_format, wrap_geotiff_fmt};
+use crate::output::select::{parse_ext_format_with_quality, wrap_geotiff_fmt};
 use crate::plan::RenderStyle;
 use crate::plan::dims::{has_embedded_palette, reads_whole_numbers};
 use crate::plan::tile::{TileInputs, build_tile_request_for_tms};
@@ -160,8 +160,13 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             let asked = if p.auto_format {
                 None
             } else {
-                let (format, content_type) =
-                    parse_ext_format(p.explicit, p.tile_inputs.webp_quality, p.jpeg_quality)?;
+                let (format, content_type) = parse_ext_format_with_quality(
+                    p.explicit,
+                    p.tile_inputs.webp_quality,
+                    p.jpeg_quality,
+                    p.tile_inputs.jxl_quality,
+                    p.tile_inputs.quality_lossless,
+                )?;
                 if matches!(format, OutputFormat::RawF32) {
                     return Err(TilerError::BadRequest("raw array formats are not supported with these assets and options yet".into()));
                 }
@@ -260,6 +265,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
         let is_band_math = p.expression.is_some()
             && matches!(treq.bands, RenderStyle::Spectral { .. } | RenderStyle::ExprVm { .. });
         if matches!(treq.format, OutputFormat::Npy)
+            && content_type == "application/x-binary"
             && (own_bands && p.expression.is_none() || is_band_math)
             && first_selection
             && !p.colormap_explicit
@@ -309,6 +315,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                 return Err(TilerError::BadRequest("pixel_selection other than 'first' cannot be used with a terrain encoding".into()));
             }
             let array = matches!(treq.format, OutputFormat::Npy)
+                && content_type == "application/x-binary"
                 && own_bands
                 && !p.colormap_explicit
                 && formula.is_none()

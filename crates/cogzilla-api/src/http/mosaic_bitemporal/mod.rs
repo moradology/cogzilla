@@ -35,7 +35,7 @@ use crate::http::format::wrap_geotiff_fmt;
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_render::MAX_MEDIAN_BUFFER_BYTES;
 use crate::http::ogc::{TileRequestParams, build_tile_request};
-use crate::http::parsing::{parse_ext_format, resolve_input_bbox};
+use crate::http::parsing::{parse_pq_ext_format, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{ensure_sources_fresh_for_cache, read_feature_polygon_mask, read_limited_body, resolve_custom_lut_opt};
 use crate::http::responses::{MosaicResponseMeta, attach_tile_geo_headers, finish_mosaic_response, to_http_response, to_http_response_cached};
@@ -254,7 +254,7 @@ async fn render_temporal_mosaic_bbox(
 ) -> Result<(Bytes, &'static str), TilerError> {
     let TemporalBboxTarget { out_bbox, wgs_bbox, dst_crs, dst_epsg, out_w, out_h, poly_mask, ext } = *target;
     let windows = parse_window_specs(pq)?;
-    let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+    let (fmt, ct) = parse_pq_ext_format(ext, pq)?;
     let eff_fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { fmt };
     let grid = SampleGrid::for_image(out_w.max(1), out_h.max(1), dst_epsg == 3857);
     let window_urls = cogzilla_tiler::mosaic::bitemporal::query_catalog_windows_with_assets(

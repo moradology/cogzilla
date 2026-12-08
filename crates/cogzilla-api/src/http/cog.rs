@@ -18,7 +18,7 @@ use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, aspect_preser
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type, wrap_geotiff_fmt_with_nodata};
 use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds, tile_intersects_cog_with_ortho};
 use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, build_wmts_params, effective_bbox_max_size, finalize_prepared_render_style, lookup_tms_or_404, method_not_allowed_resp, ogc_tileset_resp, ogc_tilesets_list_resp, reads_type, resolve_geotiff_nodata, utc_now_rfc3339};
-use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_tile_path, ParsedTilePath, parse_wxh_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
+use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_point_coord, parse_pq_ext_format, parse_tile_path, ParsedTilePath, parse_wxh_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{CogSource, TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, plain_resp, read_feature_polygon_mask, read_limited_body, resolve_custom_lut};
 use crate::http::responses::{TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response, to_http_response, to_http_response_cached};
@@ -126,7 +126,7 @@ async fn prepare_cog_render(
     let ortho = pq.ortho_options();
     let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
-    let (raw_fmt, ct) = parse_ext_format(ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"), pq.webp_quality, pq.jpeg_quality)?;
+    let (raw_fmt, ct) = parse_pq_ext_format(ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"), pq)?;
     let st = widest_sample_type(&cogs);
     let style = build_resolved_style_for_output(engine, pq, &cogs, &OutputStyleSpec { slot_bands: None, default_bands: db, sample_type: st, fmt: raw_fmt, ct }).await?;
     let render = finalize_prepared_render_style(

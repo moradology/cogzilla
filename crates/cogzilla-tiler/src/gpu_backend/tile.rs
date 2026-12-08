@@ -404,7 +404,11 @@ impl GpuBackend {
         let gpu_mode = gpu_mode?;
         let out_kind = match style.format {
             OutputFormat::Png => GpuPixelOutput::IndexedU8,
-            OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+            OutputFormat::Webp { .. }
+            | OutputFormat::Avif { .. }
+            | OutputFormat::Jxl { .. }
+            | OutputFormat::Jpeg { .. }
+            | OutputFormat::RawRgba => {
                 GpuPixelOutput::Rgba8
             }
             _ => return None,

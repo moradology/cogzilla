@@ -26,8 +26,11 @@ use crate::http::responses::{attach_geo_headers, to_http_response};
 pub(super) use crate::api::wms::{
     WmsNativeCrs, WmsVersion, build_wms_capabilities, build_wms_service_exception,
     WMS_COG_LAYER, WMS_INFO_FORMATS, WmsLayer, build_wms_layer_capabilities, negotiate_wms_version,
-    parse_wms_format, validate_wms_layer_names, wms_layer_crs, wms_projected_crs_is_northing_first,
+    parse_wms_format_with_quality, validate_wms_layer_names, wms_layer_crs,
+    wms_projected_crs_is_northing_first,
 };
+#[cfg(test)]
+pub(super) use crate::api::wms::parse_wms_format;
 #[cfg(test)]
 pub(super) use crate::api::wms::validate_wms_layers;
 
@@ -169,6 +172,8 @@ fn classify_wms_request(
     layer: &str,
     webp_quality: Option<f32>,
     jpeg_quality: u8,
+    jxl_quality: Option<f32>,
+    quality_lossless: bool,
 ) -> Result<WmsCall, WmsOutcome> {
     // WMS 1.1.1 §7.1.3.1: WMS 1.0.0 named the parameter WMTVER, a later server accepts either
     // form, and VERSION takes precedence when both are given.
@@ -232,6 +237,8 @@ fn classify_wms_request(
                     bgcolor: p.bgcolor.as_deref(),
                     webp_quality,
                     jpeg_quality,
+                    jxl_quality,
+                    quality_lossless,
                 },
                 layer,
             )
@@ -274,8 +281,14 @@ async fn handle_cog_wms_inner(
     pq: &ParsedQuery,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<WmsOutcome, TilerError> {
-    let (wms_ver, request, feature_info) =
-        match classify_wms_request(&WmsParams::parse(raw_query), WMS_COG_LAYER, pq.webp_quality, pq.jpeg_quality) {
+    let (wms_ver, request, feature_info) = match classify_wms_request(
+        &WmsParams::parse(raw_query),
+        WMS_COG_LAYER,
+        pq.webp_quality,
+        pq.jpeg_quality,
+        pq.jxl_quality,
+        pq.quality_lossless,
+    ) {
             Err(report) => return Ok(report),
             Ok(WmsCall::Capabilities { version, content_type }) => {
                 let cogs = open_query_urls(engine, &pq.urls, None).await?;
@@ -346,7 +359,12 @@ async fn handle_cog_wms_inner(
             // values has no colour to give a pixel, and keeps its nodata and mask as before.
             let picture = matches!(
                 fmt,
-                OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
+                OutputFormat::Png
+                    | OutputFormat::Webp { .. }
+                    | OutputFormat::Avif { .. }
+                    | OutputFormat::Jxl { .. }
+                    | OutputFormat::Jpeg { .. }
+                    | OutputFormat::RawRgba
             );
             let opaque = picture && !wms_transparent.unwrap_or(false);
             let return_mask = if picture { !opaque } else { wms_transparent.unwrap_or(pq.return_mask) };
@@ -404,7 +422,8 @@ async fn handle_cog_wms_inner(
                     if matches!(fmt, OutputFormat::RawF64) {
                         (Bytes::from(f64::NAN.to_le_bytes().repeat(samples)), fmt)
                     } else {
-                        (Bytes::from(f32::NAN.to_le_bytes().repeat(samples)), OutputFormat::RawF32)
+                        let out_fmt = if ct == "image/jxl" { fmt } else { OutputFormat::RawF32 };
+                        (Bytes::from(f32::NAN.to_le_bytes().repeat(samples)), out_fmt)
                     }
                 }
             };
@@ -632,6 +651,8 @@ struct GetMapParams<'a> {
     bgcolor: Option<&'a str>,
     webp_quality: Option<f32>,
     jpeg_quality: u8,
+    jxl_quality: Option<f32>,
+    quality_lossless: bool,
 }
 
 /// A GetMap request that is valid by the standard.
@@ -722,8 +743,14 @@ fn parse_getmap_request_for(p: &GetMapParams<'_>, layer: &str) -> Result<GetMapR
         .format
         .filter(|format| !format.trim().is_empty())
         .ok_or_else(|| WmsFault::uncoded("WMS GetMap requires FORMAT"))?;
-    let (fmt, ct) = parse_wms_format(Some(format), p.webp_quality, p.jpeg_quality)
-        .map_err(|e| WmsFault::coded("InvalidFormat", fault_text(&e)))?;
+    let (fmt, ct) = parse_wms_format_with_quality(
+        Some(format),
+        p.webp_quality,
+        p.jpeg_quality,
+        p.jxl_quality,
+        p.quality_lossless,
+    )
+    .map_err(|e| WmsFault::coded("InvalidFormat", fault_text(&e)))?;
     let transparent = match p.transparent {
         None => None,
         Some(raw) => Some(parse_bool_param(raw.trim()).ok_or_else(|| {

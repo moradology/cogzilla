@@ -118,6 +118,8 @@ impl GpuBackend {
                         OutputFormat::Png if *return_mask => Some(GpuPixelOutput::IndexedU8),
                         OutputFormat::Png
                         | OutputFormat::Webp { .. }
+                        | OutputFormat::Avif { .. }
+                        | OutputFormat::Jxl { .. }
                         | OutputFormat::Jpeg { .. }
                         | OutputFormat::RawRgba => Some(GpuPixelOutput::Rgba8),
                         _ => None,
@@ -160,6 +162,8 @@ impl GpuBackend {
                         format,
                         OutputFormat::Png
                             | OutputFormat::Webp { .. }
+                            | OutputFormat::Avif { .. }
+                            | OutputFormat::Jxl { .. }
                             | OutputFormat::Jpeg { .. }
                             | OutputFormat::RawRgba
                     ) =>

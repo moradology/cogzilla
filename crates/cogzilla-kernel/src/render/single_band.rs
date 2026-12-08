@@ -754,7 +754,29 @@ pub(super) fn encode_opaque_u8_index_rows_wh(
             }
             encode_opaque_filtered_png(width as u32, height as u32, style.colormap, &img_buf[..total])
         }
-        OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Jxl { quality, lossless }
+            if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) =>
+        {
+            let total = width * height;
+            if img_buf.len() < total {
+                img_buf.resize(total, 0);
+            }
+            for py in 0..height {
+                fill_u8_row(py, &mut img_buf[py * width..(py + 1) * width]);
+            }
+            crate::jxl::encode_jxl_gray(
+                width as u32,
+                height as u32,
+                &img_buf[..total],
+                quality,
+                lossless,
+            )
+        }
+        OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             let lut: &ColormapLut = style.colormap.lut();
             let total = width * height * 3;
             if img_buf.len() < total {
@@ -887,7 +909,11 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                 )
             }
         }
-        OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             let total = width * height * 4;
             if img_buf.len() < total {
                 img_buf.resize(total, 0);
@@ -908,6 +934,18 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                     let off = row_off + px * 4;
                     buf[off..off + 4].copy_from_slice(&px_u32.to_le_bytes());
                 }
+            }
+            if let OutputFormat::Jxl { quality, lossless } = style.format
+                && matches!(style.colormap, crate::colormap::ColormapName::Grayscale)
+            {
+                return crate::jxl::encode_jxl_grey_rgba(
+                    width as u32,
+                    height as u32,
+                    buf,
+                    false,
+                    quality,
+                    lossless,
+                );
             }
             encode_rgba_or_rgb_tail_wh(width as u32, height as u32, buf, false, style.format)
         }
@@ -1031,7 +1069,9 @@ pub(super) fn render_single_specialized<const N: usize, const BILINEAR: bool, co
                     });
                 }
                 OutputFormat::Png
-                | OutputFormat::Webp { .. } | OutputFormat::Avif { .. }
+                | OutputFormat::Webp { .. }
+                | OutputFormat::Avif { .. }
+                | OutputFormat::Jxl { .. }
                 | OutputFormat::Jpeg { .. }
                 | OutputFormat::RawRgba => {
                     return SCRATCH.with(|cell| {

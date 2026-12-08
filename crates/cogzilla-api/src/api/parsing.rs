@@ -125,6 +125,8 @@ pub fn parse_bbox4(seg: &str) -> Option<([f64; 4], Option<&str>)> {
             "png"
                 | "pngraw"
                 | "webp"
+                | "avif"
+                | "jxl"
                 | "f32"
                 | "bin"
                 | "raw"

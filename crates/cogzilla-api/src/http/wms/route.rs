@@ -30,7 +30,15 @@ pub(in crate::http) async fn handle_route_wms(
     layer: &str,
 ) -> Resp {
     let p = WmsParams::parse(raw_query);
-    let call = match classify_wms_request(&p, layer, None, 85) {
+    let pq = crate::http::query::parse_query(Some(raw_query));
+    let call = match classify_wms_request(
+        &p,
+        layer,
+        pq.webp_quality,
+        pq.jpeg_quality,
+        pq.jxl_quality,
+        pq.quality_lossless,
+    ) {
         Ok(call) => call,
         Err(report) => return outcome_resp(StatusCode::BAD_REQUEST, report),
     };
@@ -104,11 +112,20 @@ pub(in crate::http) async fn handle_route_wms(
                 };
                 return plain_resp(StatusCode::OK, Bytes::from(body), info_format);
             }
-            let picture = matches!(fmt, OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. });
+            let picture = matches!(
+                fmt,
+                OutputFormat::Png
+                    | OutputFormat::Webp { .. }
+                    | OutputFormat::Avif { .. }
+                    | OutputFormat::Jxl { .. }
+                    | OutputFormat::Jpeg { .. }
+            );
             let opaque = picture && !transparent.unwrap_or(false);
             let ext = match ct {
                 "image/jpeg" => "jpg",
                 "image/webp" => "webp",
+                "image/avif" => "avif",
+                "image/jxl" => "jxl",
                 "image/png" => "png",
                 _ => "tif",
             };

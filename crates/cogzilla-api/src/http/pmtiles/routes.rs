@@ -8,7 +8,7 @@ use crate::engine::TileEngine;
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format};
 use crate::http::geo::reproject_wgs84_bounds;
 use crate::http::ogc::apply_point_filters;
-use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_point_coord, parse_tile_path, percent_decode, resolve_zoom_range};
+use crate::http::parsing::{apply_tilejson_overrides, parse_point_coord, parse_pq_ext_format, parse_tile_path, percent_decode, resolve_zoom_range};
 use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
 use crate::http::query::{ParsedQuery, PmTilesParams};
 use crate::http::request_helpers::plain_resp;
@@ -500,8 +500,7 @@ async fn handle_tile(
             }
 
             let req_ext = output_ext.unwrap_or("png").to_ascii_lowercase();
-            let (base_fmt, content_type) =
-                parse_ext_format(&req_ext, pq.webp_quality, pq.jpeg_quality)?;
+            let (base_fmt, content_type) = parse_pq_ext_format(&req_ext, pq)?;
             let use_terrain_decode = terrain_encoding.is_some()
                 && (pq.algorithm.is_some()
                     || !pq.rescale.is_empty()

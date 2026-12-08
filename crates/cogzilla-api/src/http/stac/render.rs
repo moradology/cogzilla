@@ -12,7 +12,7 @@ use crate::http::band_request::{BboxDimsQuery, aspect_preserving_dims};
 use crate::http::format::{default_band_count, widest_sample_type};
 use crate::http::geo::{bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bounds};
 use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, effective_bbox_max_size, finalize_prepared_render_style};
-use crate::http::parsing::{parse_bbox4, parse_ext_format, resolve_input_bbox, resolve_query_dims};
+use crate::http::parsing::{parse_bbox4, parse_pq_ext_format, resolve_input_bbox, resolve_query_dims};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::read_feature_polygon_mask;
 use super::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
@@ -38,7 +38,7 @@ async fn prepare_render_style(
     engine: &TileEngine, pq: &mut ParsedQuery, assets: &[StacRasterAsset], slot_bands: Option<&[u16]>, ext: &str, auto_fmt: bool,
 ) -> Result<PreparedRenderStyle, TilerError> {
     let db = default_band_count(assets);
-    let (raw_fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+    let (raw_fmt, ct) = parse_pq_ext_format(ext, pq)?;
     let st = widest_sample_type(assets);
     let style = build_resolved_style_for_assets(engine, pq, assets, &OutputStyleSpec { slot_bands, default_bands: db, sample_type: st, fmt: raw_fmt, ct }).await?;
     let first_cog = target_grid_asset(assets, &style).as_cog().map(|c| c.as_ref());

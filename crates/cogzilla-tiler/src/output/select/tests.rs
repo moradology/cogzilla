@@ -39,6 +39,7 @@ fn wide_dtypes_select_exact_f64_for_mode_and_average() {
                 resample: mode,
                 reproject: mode,
                 return_mask: false,
+                accept_negotiated: false,
             };
             assert_eq!(
                 geotiff_render_format(
@@ -116,6 +117,7 @@ fn default_inputs() -> OutputInputs<'static> {
         reproject: ResampleMode::Nearest,
         return_mask: false,
         has_embedded_palette: false,
+        accept_negotiated: false,
     }
 }
 

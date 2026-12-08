@@ -9,7 +9,9 @@ use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::error::TilerError;
-use crate::output::select::{OutputInputs, geotiff_render_format, parse_ext_format};
+use crate::output::select::{
+    OutputInputs, geotiff_render_format, parse_ext_format_with_quality,
+};
 use crate::plan::RenderStyle;
 use crate::plan::dims::resolve_resample;
 use crate::style::resolve::{StyleInputs, build_render_style};
@@ -123,6 +125,9 @@ pub struct TileInputs<'a> {
     pub format_param: Option<&'a str>,
     pub webp_quality: Option<f32>,
     pub jpeg_quality: u8,
+    pub jxl_quality: Option<f32>,
+    pub quality_lossless: bool,
+    pub accept_negotiated: bool,
     pub pixel_selection: Selection,
     pub has_explicit_tile_size: bool,
     pub tile_size: u32,
@@ -188,7 +193,13 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         )));
     }
     let eff_ext = ext_opt.or(q.format_param).unwrap_or("png");
-    let (format, content_type) = parse_ext_format(eff_ext, q.webp_quality, q.jpeg_quality)?;
+    let (format, content_type) = parse_ext_format_with_quality(
+        eff_ext,
+        q.webp_quality,
+        q.jpeg_quality,
+        q.jxl_quality,
+        q.quality_lossless,
+    )?;
     let eff_default_bands = default_bands;
     let bq = &q.style;
     let changes_layout = q.pixel_selection.by_last_band() || q.pixel_selection == Selection::Count;
@@ -197,10 +208,19 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     } else {
         build_render_style(bq, eff_default_bands, sample_type)?
     };
+    let multiband_ct = if content_type == "image/jxl"
+        && !q.accept_negotiated
+        && matches!(format, OutputFormat::Jxl { lossless: true, .. })
+        && !matches!(sample_type, SampleType::Uint8)
+    {
+        GEOTIFF_CONTENT_TYPE
+    } else {
+        content_type
+    };
     let style = maybe_upgrade_multiband_default(
         style,
         format,
-        content_type,
+        multiband_ct,
         MultibandDefaultHints {
             bidx_empty: bq.bidx.is_empty(),
             has_expr: bq.expr_raw.is_some(),
@@ -216,7 +236,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         keep_algorithm_bands(
             style,
             format,
-            content_type,
+            multiband_ct,
             &AlgorithmBandHints {
                 bidx: bq.bidx,
                 algorithm: bq.algorithm,
@@ -242,6 +262,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         reproject: q.reproject,
         return_mask: q.return_mask,
         has_embedded_palette: false,
+        accept_negotiated: q.accept_negotiated,
     };
     let format = geotiff_render_format(
         format,

@@ -12,7 +12,7 @@ use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::band_request::{build_render_style, to_style_inputs};
-use crate::http::parsing::parse_ext_format;
+use crate::http::parsing::parse_pq_ext_format;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::plain_resp;
 use crate::stats::StatsOptions;
@@ -175,7 +175,7 @@ pub(super) async fn build_resolved_tile_request_for_tms(
     typed_arrays: bool,
 ) -> Result<(ResolvedTileRequest, &'static str, Option<String>), TilerError> {
     let eff_ext = params.ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-    let (_format, _content_type) = parse_ext_format(eff_ext, pq.webp_quality, pq.jpeg_quality)?;
+    let (_format, _content_type) = parse_pq_ext_format(eff_ext, pq)?;
     let source_cog = cogs.first().map(Arc::as_ref);
     let eff_default_bands = match source_cog {
         Some(c) if params.default_bands == c.index.full_res().samples_per_pixel => {
@@ -355,8 +355,17 @@ pub(super) fn build_style_for_output(
     ct: &str,
 ) -> Result<RenderStyle, TilerError> {
     let style = build_render_style(pq, default_bands, sample_type)?;
-    let style = maybe_upgrade_multiband_default(style, fmt, ct, pq, default_bands);
-    Ok(keep_algorithm_bands(style, fmt, ct, pq, default_bands))
+    let eff_ct = if ct == "image/jxl"
+        && !pq.accept_negotiated
+        && matches!(fmt, OutputFormat::Jxl { lossless: true, .. })
+        && !matches!(sample_type, cogzilla_tiler::SampleType::Uint8)
+    {
+        crate::http::format::GEOTIFF_CONTENT_TYPE
+    } else {
+        ct
+    };
+    let style = maybe_upgrade_multiband_default(style, fmt, eff_ct, pq, default_bands);
+    Ok(keep_algorithm_bands(style, fmt, eff_ct, pq, default_bands))
 }
 
 pub(super) fn build_tile_request(
@@ -380,6 +389,9 @@ pub(super) fn tile_inputs(pq: &ParsedQuery) -> core_tile::TileInputs<'_> {
         format_param: pq.format_param.as_deref(),
         webp_quality: pq.webp_quality,
         jpeg_quality: pq.jpeg_quality,
+        jxl_quality: pq.jxl_quality,
+        quality_lossless: pq.quality_lossless,
+        accept_negotiated: pq.accept_negotiated,
         pixel_selection: pq.pixel_selection,
         has_explicit_tile_size: pq.has_explicit_tile_size(),
         tile_size: pq.tile_size,

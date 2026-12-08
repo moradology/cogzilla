@@ -58,6 +58,9 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) area_weighted: bool,
     pub(in crate::http) webp_quality: Option<f32>,
     pub(in crate::http) jpeg_quality: u8,
+    pub(in crate::http) jxl_quality: Option<f32>,
+    pub(in crate::http) quality_lossless: bool,
+    pub(in crate::http) accept_negotiated: bool,
     pub(crate) expr_raw: Option<String>,
     pub(crate) nodata: Option<f64>,
     pub(crate) nodata_i64: Option<i64>,
@@ -329,8 +332,13 @@ pub(in crate::http) fn parse_bool(v: &str) -> Option<bool> {
 pub(in crate::http) fn decode_format_alias(raw: &str) -> String {
     let fmt = percent_decode(raw).trim().to_ascii_lowercase();
     match fmt.as_str() {
-        "geotiff" => "tif".to_string(),
+        "geotiff" | "image/tiff" | "image/geotiff" => "tif".to_string(),
         "raw_f32" => "f32".to_string(),
+        "image/png" => "png".to_string(),
+        "image/jpeg" | "image/jpg" => "jpg".to_string(),
+        "image/webp" => "webp".to_string(),
+        "image/avif" => "avif".to_string(),
+        "image/jxl" => "jxl".to_string(),
         _ => fmt,
     }
 }

@@ -17,10 +17,12 @@ targets = ["x86_64-unknown-linux-gnu"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["native", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet", "vector", "expr-vm", "writer"]
+default = ["native", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet", "vector", "expr-vm", "writer", "jxl-encode"]
 native = ["native-io", "c-codecs", "mozjpeg", "full-codecs", "vector", "expr-vm", "writer"]
 # Pure-Rust AVIF tile encoding; never enabled for wasm or Lambda.
 avif-encode = ["cogzilla-kernel/avif-encode"]
+# Pure-Rust Modular JPEG-XL tile encoding; never enabled for wasm or Lambda.
+jxl-encode = ["cogzilla-kernel/jxl-encode", "cogzilla-codec/jxl-encode"]
 vector = ["cogzilla-kernel/vector"]
 expr-vm = ["cogzilla-kernel/expr-vm"]
 writer = ["cogzilla-tiff/writer"]
@@ -143,6 +145,10 @@ required-features = ["native-io", "stac"]
 [[example]]
 name = "mosaic_reader"
 required-features = ["native-io", "mosaic"]
+
+[[example]]
+name = "jxl_tile_bench"
+required-features = ["native", "avif-encode", "jxl-encode"]
 
 [[test]]
 name = "grid_alignment_tests"

@@ -144,6 +144,7 @@ pub mod expr_ops;
 #[cfg(feature = "expr-vm")]
 pub mod expr_vm;
 pub mod jpeg_fast;
+pub mod jxl;
 pub mod oklab;
 pub(crate) mod math_fast;
 pub mod pixel_selection;

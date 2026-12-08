@@ -793,6 +793,8 @@ impl PlanesTile {
                     let driver = match look.asked {
                         Some((OutputFormat::Jpeg { .. }, _)) => "JPEG",
                         Some((OutputFormat::Webp { .. }, _)) => "WEBP",
+                        Some((OutputFormat::Avif { .. }, _)) => "AVIF",
+                        Some((OutputFormat::Jxl { .. }, _)) => "JXL",
                         Some(_) => "PNG",
                         None if (0..per_band).all(|i| selected.values.iter().skip(i).step_by(per_band).any(|v| !v.is_nan())) => "JPEG",
                         None => "PNG",

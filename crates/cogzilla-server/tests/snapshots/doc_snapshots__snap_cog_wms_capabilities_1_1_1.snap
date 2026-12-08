@@ -20,6 +20,8 @@ expression: "xml_document(&temp,\n&format!(\"/cog/wms?SERVICE=WMS&VERSION=1.1.1&
         <Format>image/png</Format>
         <Format>image/jpeg</Format>
         <Format>image/webp</Format>
+        <Format>image/avif</Format>
+        <Format>image/jxl</Format>
         <Format>image/tiff</Format>
         <DCPType><HTTP><Get><OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="http://SERVER/cog/wms?url=FIXTURES/synth_sat_utm10n_rgb.tif&amp;"/></Get></HTTP></DCPType>
       </GetMap>

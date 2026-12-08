@@ -653,6 +653,72 @@ pub fn encode_zarr_plane_raw_f32(
     }
 }
 
+/// Return `Some(SampleType::Uint16 | SampleType::Float32)` when an explicit unstyled lossless
+/// `.jxl` Zarr render (`OutputFormat::Jxl { quality: None, lossless: true }`) should emit
+/// bit-exact scientific Modular JPEG-XL instead of downscaling to visual 8-bit RGB/RGBA.
+pub fn wants_zarr_scientific_jxl(
+    src_dtype: SampleType,
+    opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+    is_temporal: bool,
+) -> Option<SampleType> {
+    if !cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) {
+        return None;
+    }
+    if !matches!(
+        fmt,
+        OutputFormat::Jxl {
+            quality: None,
+            lossless: true,
+        }
+    ) {
+        return None;
+    }
+    if opts.rescale.is_some()
+        || opts.colormap_explicit
+        || spec.custom_cmap.is_some()
+        || spec.color_formula.is_some()
+    {
+        return None;
+    }
+    match &spec.alg {
+        Some(
+            ZarrAlg::ShadedRelief { .. }
+            | ZarrAlg::TerrainRgb(_)
+            | ZarrAlg::Bitonal { .. }
+            | ZarrAlg::Vector(_),
+        ) => return None,
+        Some(ZarrAlg::DemStencil {
+            alg:
+                cogzilla_kernel::DemAlgorithm::Hillshade { .. }
+                | cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { .. }
+                | cogzilla_kernel::DemAlgorithm::Contours { .. },
+            ..
+        }) => return None,
+        _ => {}
+    }
+    if !is_temporal
+        && !opts.unscale
+        && opts.complex_mode.is_none()
+        && spec.expr.is_none()
+        && spec.alg.is_none()
+        && matches!(src_dtype, SampleType::Uint12 | SampleType::Uint16)
+    {
+        Some(SampleType::Uint16)
+    } else if is_temporal
+        || opts.unscale
+        || opts.complex_mode.is_some()
+        || spec.expr.is_some()
+        || spec.alg.is_some()
+        || !matches!(src_dtype, SampleType::Uint8)
+    {
+        Some(SampleType::Float32)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_zarr_plane_with_halo_typed(
     plane: &[f32],
@@ -687,6 +753,65 @@ pub fn encode_zarr_plane_with_halo_typed(
         || opts.colormap_explicit
         || spec.custom_cmap.is_some()
         || spec.color_formula.is_some();
+    if let Some(jxl_kind) =
+        wants_zarr_scientific_jxl(src_dtype, opts, spec, fmt, is_temporal)
+    {
+        #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+        {
+            use cogzilla_codec::jxl_encode::{
+                JxlEncodeOptions, encode_jxl_f32_planes, encode_jxl_u16_planes,
+            };
+            if jxl_kind == SampleType::Uint16 {
+                let nodata_u16 = opts
+                    .nodata
+                    .filter(|v| v.is_finite())
+                    .map_or(0u16, |v| v.round().clamp(0.0, 65_535.0) as u16);
+                let n_px = w * h;
+                let mut u16_plane = Vec::with_capacity(n_px);
+                let mut alpha_u16 = if opts.return_mask {
+                    Vec::with_capacity(n_px)
+                } else {
+                    Vec::new()
+                };
+                let mut any_transparent = false;
+                for &v in final_plane.iter().take(n_px) {
+                    if v.is_finite() {
+                        u16_plane.push(v.round().clamp(0.0, 65_535.0) as u16);
+                        if opts.return_mask {
+                            alpha_u16.push(u16::MAX);
+                        }
+                    } else {
+                        any_transparent = true;
+                        u16_plane.push(nodata_u16);
+                        if opts.return_mask {
+                            alpha_u16.push(0);
+                        }
+                    }
+                }
+                let mut jxl_opts = JxlEncodeOptions::lossless();
+                let res = if opts.return_mask && any_transparent {
+                    jxl_opts.has_alpha = true;
+                    encode_jxl_u16_planes(&[&u16_plane, &alpha_u16], out_w, out_h, jxl_opts)
+                } else {
+                    encode_jxl_u16_planes(&[&u16_plane], out_w, out_h, jxl_opts)
+                };
+                return res.map_or_else(|_| Bytes::new(), Bytes::from);
+            }
+            return encode_jxl_f32_planes(
+                &[final_plane],
+                out_w,
+                out_h,
+                JxlEncodeOptions::lossless(),
+            )
+            .map_or_else(|_| Bytes::new(), Bytes::from);
+        }
+        #[cfg(not(all(feature = "jxl-encode", not(target_arch = "wasm32"))))]
+        {
+            let _ = jxl_kind;
+            return Bytes::new();
+        }
+    }
+
     let styled_tif = fmt == OutputFormat::RawF32 && is_styled;
     let styled_npy = fmt == OutputFormat::Npy && is_styled;
     match fmt {

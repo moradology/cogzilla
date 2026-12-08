@@ -52,7 +52,7 @@ pub fn build_wmts_xml(
     }
     let tile_format = query_value(pairs, "tile_format").unwrap_or("png");
     let media_type = match tile_format {
-        "png" | "pngraw" | "jpeg" | "jpg" | "webp" | "npy" | "tif" | "tiff" => {
+        "png" | "pngraw" | "jpeg" | "jpg" | "webp" | "avif" | "jxl" | "npy" | "tif" | "tiff" => {
             crate::api::ogc_docs::wmts_media_type(tile_format)
         }
         "jp2" => {

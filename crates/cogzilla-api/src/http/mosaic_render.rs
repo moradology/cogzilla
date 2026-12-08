@@ -143,7 +143,13 @@ pub(super) async fn prepare_mosaic_tile_format(
         return None;
     }
     let raw = matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
-        || content_type == GEOTIFF_CONTENT_TYPE;
+        || content_type == GEOTIFF_CONTENT_TYPE
+        || (content_type == "image/jxl"
+            && !pq.accept_negotiated
+            && pq.rescale.is_empty()
+            && !pq.colormap_explicit
+            && pq.custom_colormap_json.is_none()
+            && pq.color_formula.is_none());
     let may_need_u16_png = content_type == "image/png"
         && !pq.unscale
         && pq.rescale.is_empty()

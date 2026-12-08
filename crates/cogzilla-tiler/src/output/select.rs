@@ -16,9 +16,10 @@ pub use crate::encode::GEOTIFF_CONTENT_TYPE;
 
 #[doc(hidden)]
 pub use compat::{
-    OutputInputs, StacAssetLike, geotiff_render_format, masked_f32_render_format, parse_ext_format, reads_type,
-    render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
-    default_band_count, widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
+    OutputInputs, ScientificJxlKind, StacAssetLike, default_band_count, geotiff_render_format,
+    masked_f32_render_format, parse_ext_format, parse_ext_format_with_quality, reads_type,
+    render_output_format, u16_png_render_format, wants_f32_geotiff, wants_scientific_jxl,
+    wants_u16_png, widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
 };
 
 /// Single source of truth for the `absent` fill value passed to typed `.npy` encoders:
@@ -224,6 +225,7 @@ pub(crate) fn apply_miniswhite_visual_rescale(
             OutputFormat::Png
                 | OutputFormat::Webp { .. }
                 | OutputFormat::Avif { .. }
+                | OutputFormat::Jxl { .. }
                 | OutputFormat::Jpeg { .. }
                 | OutputFormat::RawRgba
         )
@@ -258,12 +260,23 @@ mod compat {
         webp_quality: Option<f32>,
         jpeg_quality: u8,
     ) -> Result<(OutputFormat, &'static str), TilerError> {
+        parse_ext_format_with_quality(ext, webp_quality, jpeg_quality, None, false)
+    }
+
+    pub fn parse_ext_format_with_quality(
+        ext: &str,
+        webp_quality: Option<f32>,
+        jpeg_quality: u8,
+        jxl_quality: Option<f32>,
+        quality_lossless: bool,
+    ) -> Result<(OutputFormat, &'static str), TilerError> {
+        let _ = jxl_quality;
         match ext {
             "png" | "pngraw" => Ok((OutputFormat::Png, "image/png")),
             "tif" | "tiff" => Ok((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE)),
             "webp" => Ok((
                 OutputFormat::Webp {
-                    quality: webp_quality,
+                    quality: if quality_lossless { None } else { webp_quality },
                 },
                 "image/webp",
             )),
@@ -276,13 +289,24 @@ mod compat {
                 },
                 "image/avif",
             )),
+            #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+            "jxl" => {
+                let eff_q = if quality_lossless { None } else { jxl_quality };
+                Ok((
+                    OutputFormat::Jxl {
+                        quality: eff_q,
+                        lossless: quality_lossless || eff_q.is_none(),
+                    },
+                    "image/jxl",
+                ))
+            }
             "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
             "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
             "" => Err(TilerError::BadRequest(
-                "format must not be empty (use png, webp, jpg, avif, f32, npy, or tif)".into(),
+                "format must not be empty (use png, webp, jpg, avif, jxl, f32, npy, or tif)".into(),
             )),
             other => Err(TilerError::BadRequest(format!(
-                "unsupported format '.{other}' (use .png, .webp, .jpg, .avif, or .f32)"
+                "unsupported format '.{other}' (use .png, .webp, .jpg, .avif, .jxl, or .f32)"
             ))),
         }
     }
@@ -392,6 +416,90 @@ mod compat {
         pub reproject: ResampleMode,
         pub return_mask: bool,
         pub has_embedded_palette: bool,
+        pub accept_negotiated: bool,
+    }
+
+    /// Native lossless scientific sample representation for explicit unstyled `.jxl` requests.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ScientificJxlKind {
+        Uint16,
+        Float32,
+    }
+
+    /// Return `Some(ScientificJxlKind)` when an explicit (non-`Accept`-negotiated), unstyled,
+    /// lossless `.jxl` request on non-`Uint8` data should emit bit-exact scientific Modular JXL
+    /// (`Uint16` or `Float32`) instead of downscaling to visual 8-bit RGB/RGBA.
+    pub fn wants_scientific_jxl(
+        fmt: OutputFormat,
+        ct: &str,
+        q: &OutputInputs<'_>,
+        source_cog: Option<&cogzilla_io::OpenedCog>,
+        bands: &RenderStyle,
+        sample_type: SampleType,
+    ) -> Option<ScientificJxlKind> {
+        if !cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) {
+            return None;
+        }
+        if ct != "image/jxl"
+            || q.accept_negotiated
+            || q.has_rescale
+            || q.colormap_explicit
+            || q.has_custom_colormap
+            || q.has_color_formula
+            || q.is_shown
+            || q.has_embedded_palette
+            || !matches!(
+                fmt,
+                OutputFormat::Jxl { lossless: true, .. } | OutputFormat::RawF32 | OutputFormat::Npy
+            )
+            || source_cog.is_some_and(|c| {
+                c.index.color_map.is_some() || miniswhite_visual_max(c).is_some()
+            })
+        {
+            return None;
+        }
+        match bands {
+            RenderStyle::Terrain { .. }
+            | RenderStyle::LuptonRgb { .. }
+            | RenderStyle::Vector { .. } => None,
+            RenderStyle::Dem { algorithm, .. } => {
+                let is_u8 = if let Some(name) = q.algorithm
+                    && let Some(def) = crate::algorithms::lookup_algorithm(name)
+                {
+                    def.out_dtype.is_uint8()
+                } else {
+                    matches!(
+                        algorithm,
+                        cogzilla_kernel::DemAlgorithm::Hillshade { .. }
+                            | cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { .. }
+                            | cogzilla_kernel::DemAlgorithm::Contours { .. }
+                    )
+                };
+                (!is_u8).then_some(ScientificJxlKind::Float32)
+            }
+            RenderStyle::SingleBand { .. }
+            | RenderStyle::Rgb { .. }
+            | RenderStyle::Pansharpen { .. }
+            | RenderStyle::MultiBand { .. } => {
+                if q.unscale {
+                    Some(ScientificJxlKind::Float32)
+                } else {
+                    match sample_type {
+                        SampleType::Uint8 => None,
+                        SampleType::Uint12 | SampleType::Uint16 => Some(ScientificJxlKind::Uint16),
+                        _ => Some(ScientificJxlKind::Float32),
+                    }
+                }
+            }
+            RenderStyle::ExprVm { .. }
+            | RenderStyle::ExprRgb { .. }
+            | RenderStyle::ExprMulti { .. }
+            | RenderStyle::Speckle { .. }
+            | RenderStyle::Complex { .. }
+            | RenderStyle::ComplexCoherence { .. }
+            | RenderStyle::Spectral { .. }
+            | RenderStyle::SarRgb { .. } => Some(ScientificJxlKind::Float32),
+        }
     }
 
     /// Return true when a `.tif`/`.tiff` request should emit a native IEEE Float32 GeoTIFF
@@ -480,6 +588,13 @@ mod compat {
                 }
             } else {
                 masked_f32_render_format(source_cog, q.return_mask)
+            }
+        } else if let Some(jxl_kind) =
+            wants_scientific_jxl(fmt, ct, q, source_cog, bands, sample_type)
+        {
+            match jxl_kind {
+                ScientificJxlKind::Uint16 => OutputFormat::Npy,
+                ScientificJxlKind::Float32 => OutputFormat::RawF32,
             }
         } else if fmt == OutputFormat::Npy && can_exact_f64 {
             OutputFormat::NpyF64
@@ -711,9 +826,219 @@ mod compat {
                 h
             );
             png_of_16_bits(&[], 1, w.max(1) as usize, h.max(1) as usize, return_mask)
+        } else if ct == "image/jxl" && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
+            #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+            {
+                encode_scientific_jxl_from_staged(&data, fmt, w, h, return_mask, nodata)
+            }
+            #[cfg(not(all(feature = "jxl-encode", not(target_arch = "wasm32"))))]
+            {
+                let _ = (data, fmt, w, h, return_mask, nodata);
+                Bytes::new()
+            }
         } else {
             data
         }
+    }
+
+    #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+    fn encode_scientific_jxl_from_staged(
+        data: &[u8],
+        fmt: OutputFormat,
+        w: u32,
+        h: u32,
+        return_mask: bool,
+        nodata: Option<&str>,
+    ) -> Bytes {
+        use cogzilla_codec::jxl_encode::{
+            JxlEncodeOptions, encode_jxl_f32_planes, encode_jxl_u16_planes,
+        };
+
+        let n_px = (w as usize).saturating_mul(h as usize);
+        if n_px == 0 {
+            return Bytes::new();
+        }
+        if matches!(fmt, OutputFormat::Npy) {
+            let nodata_u16 = nodata
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .map_or(0u16, |v| v.round().clamp(0.0, 65_535.0) as u16);
+            if let Some((shape, start)) = cogzilla_raster::f32_npy_shape(data)
+                && let [planes, nh, nw] = shape[..]
+                && nh == h as usize
+                && nw == w as usize
+                && planes >= 1
+                && let Some(body) = data.get(start..)
+                && body.len() == planes * n_px * 4
+            {
+                let vals: Vec<f32> = body
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c))
+                    .collect();
+                let has_alpha_plane = return_mask && planes >= 2;
+                let n_bands = planes - usize::from(has_alpha_plane);
+                if n_bands >= 1 {
+                    let alpha_src = has_alpha_plane.then(|| &vals[n_bands * n_px..]);
+                    return encode_u16_jxl_from_f32_vals(
+                        &vals[..n_bands * n_px],
+                        alpha_src,
+                        n_bands,
+                        w,
+                        h,
+                        return_mask,
+                        nodata_u16,
+                    );
+                }
+            }
+            if !data.starts_with(b"\x93NUMPY") && data.len().is_multiple_of(n_px * 4) {
+                let n_bands = data.len() / (n_px * 4);
+                if n_bands >= 1 {
+                    let vals: Vec<f32> = data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect();
+                    return encode_u16_jxl_from_f32_vals(
+                        &vals,
+                        None,
+                        n_bands,
+                        w,
+                        h,
+                        return_mask,
+                        nodata_u16,
+                    );
+                }
+            }
+            let empty = vec![nodata_u16; n_px];
+            return encode_jxl_u16_planes(&[&empty], w, h, JxlEncodeOptions::lossless())
+                .map_or_else(|_| Bytes::new(), Bytes::from);
+        }
+
+        // OutputFormat::RawF32 -> lossless IEEE-754 Float32 Modular JXL.
+        if let Some((shape, start)) = cogzilla_raster::f32_npy_shape(data)
+            && let [planes, nh, nw] = shape[..]
+            && nh == h as usize
+            && nw == w as usize
+            && planes >= 1
+            && let Some(body) = data.get(start..)
+            && body.len() == planes * n_px * 4
+        {
+            let has_alpha_plane = return_mask && planes >= 2;
+            let n_bands = planes - usize::from(has_alpha_plane);
+            let mut vals: Vec<f32> = body
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            if has_alpha_plane {
+                let (data_vals, alpha_vals) = vals.split_at_mut(n_bands * n_px);
+                for (i, &av) in alpha_vals.iter().enumerate().take(n_px) {
+                    if !av.is_finite() || av <= 0.0 {
+                        for b in 0..n_bands {
+                            data_vals[b * n_px + i] = f32::NAN;
+                        }
+                    }
+                }
+            }
+            let refs: Vec<&[f32]> = (0..n_bands)
+                .map(|b| &vals[b * n_px..(b + 1) * n_px])
+                .collect();
+            return encode_jxl_f32_planes(&refs, w, h, JxlEncodeOptions::lossless())
+                .map_or_else(|_| Bytes::new(), Bytes::from);
+        }
+        if !data.starts_with(b"\x93NUMPY") && data.len().is_multiple_of(n_px * 4) {
+            let n_bands = data.len() / (n_px * 4);
+            if n_bands >= 1 {
+                let vals: Vec<f32> = data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c))
+                    .collect();
+                let refs: Vec<&[f32]> = (0..n_bands)
+                    .map(|b| &vals[b * n_px..(b + 1) * n_px])
+                    .collect();
+                return encode_jxl_f32_planes(&refs, w, h, JxlEncodeOptions::lossless())
+                    .map_or_else(|_| Bytes::new(), Bytes::from);
+            }
+        }
+        let empty = vec![f32::NAN; n_px];
+        encode_jxl_f32_planes(&[&empty], w, h, JxlEncodeOptions::lossless())
+            .map_or_else(|_| Bytes::new(), Bytes::from)
+    }
+
+    #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+    fn encode_u16_jxl_from_f32_vals(
+        vals: &[f32],
+        alpha_plane: Option<&[f32]>,
+        n_bands: usize,
+        w: u32,
+        h: u32,
+        return_mask: bool,
+        nodata_u16: u16,
+    ) -> Bytes {
+        use cogzilla_codec::jxl_encode::{JxlEncodeOptions, encode_jxl_u16_planes};
+
+        let n_px = (w as usize) * (h as usize);
+        let mut u16_planes: Vec<Vec<u16>> = (0..n_bands)
+            .map(|_| Vec::with_capacity(n_px))
+            .collect();
+        let can_attach_alpha = return_mask;
+        let mut alpha_u16 = if can_attach_alpha {
+            Vec::with_capacity(n_px)
+        } else {
+            Vec::new()
+        };
+        let mut any_transparent = false;
+        for i in 0..n_px {
+            let mut any_valid = false;
+            for b in 0..n_bands {
+                let v = vals[b * n_px + i];
+                if v.is_finite() {
+                    any_valid = true;
+                }
+            }
+            let a16 = if !any_valid {
+                0u16
+            } else if let Some(ap) = alpha_plane {
+                let av = ap.get(i).copied().unwrap_or(0.0);
+                if !av.is_finite() || av <= 0.0 {
+                    0u16
+                } else if av >= 255.0 {
+                    u16::MAX
+                } else {
+                    (f64::from(av) * (f64::from(u16::MAX) / 255.0)).round() as u16
+                }
+            } else {
+                u16::MAX
+            };
+            if a16 < u16::MAX {
+                any_transparent = true;
+            }
+            if can_attach_alpha {
+                alpha_u16.push(a16);
+            }
+            for (b, dst) in u16_planes.iter_mut().enumerate() {
+                let v = vals[b * n_px + i];
+                let sample = if !v.is_finite() || a16 == 0 {
+                    nodata_u16
+                } else {
+                    v.round().clamp(0.0, 65_535.0) as u16
+                };
+                dst.push(sample);
+            }
+        }
+        let mut opts = JxlEncodeOptions::lossless();
+        if can_attach_alpha && any_transparent {
+            u16_planes.push(alpha_u16);
+            opts.has_alpha = true;
+        }
+        let refs: Vec<&[u16]> = u16_planes.iter().map(Vec::as_slice).collect();
+        encode_jxl_u16_planes(&refs, w, h, opts).map_or_else(|_| Bytes::new(), Bytes::from)
     }
 
     fn png16_from_raw_f32(data: &[u8], w: u32, h: u32, return_mask: bool) -> Option<Bytes> {

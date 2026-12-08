@@ -63,6 +63,7 @@ pub const fn raster_content_type(format: OutputFormat) -> &'static str {
         OutputFormat::Webp { .. } => "image/webp",
         OutputFormat::Jpeg { .. } => "image/jpeg",
         OutputFormat::Avif { .. } => "image/avif",
+        OutputFormat::Jxl { .. } => "image/jxl",
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::RawRgba => "application/octet-stream",
         OutputFormat::Npy | OutputFormat::NpyF64 => "application/x-binary",
     }
@@ -317,6 +318,31 @@ fn encode_rgba_output_as(
                     .flat_map(|p| if p[3] == 0 { [0; 3] } else { [p[0], p[1], p[2]] })
                     .collect();
                 cogzilla_kernel::avif::encode_avif_rgb(w as u32, h as u32, &rgb, quality, speed)
+            }
+        }
+        OutputFormat::Jxl { quality, lossless } => {
+            let pixels = w.saturating_mul(h);
+            let rgba = &rgba[..pixels.saturating_mul(4).min(rgba.len())];
+            let is_gray = grey_if_grey
+                && rgba
+                    .chunks_exact(4)
+                    .take(pixels)
+                    .all(|p| p[3] == 0 || (p[0] == p[1] && p[1] == p[2]));
+            if is_gray {
+                cogzilla_kernel::jxl::encode_jxl_grey_rgba(
+                    w as u32, h as u32, rgba, !return_mask, quality, lossless,
+                )
+            } else if return_mask {
+                cogzilla_kernel::jxl::encode_jxl_rgba(
+                    w as u32, h as u32, rgba, quality, lossless,
+                )
+            } else {
+                let rgb: Vec<u8> = rgba
+                    .chunks_exact(4)
+                    .take(pixels)
+                    .flat_map(|p| if p[3] == 0 { [0; 3] } else { [p[0], p[1], p[2]] })
+                    .collect();
+                cogzilla_kernel::jxl::encode_jxl_rgb(w as u32, h as u32, &rgb, quality, lossless)
             }
         }
         OutputFormat::Jpeg { quality } if grey_if_grey => encode_jpeg_rgba(w as u32, h as u32, rgba, quality),

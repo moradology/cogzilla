@@ -913,6 +913,8 @@ fn is_rgba_format(format: OutputFormat) -> bool {
         format,
         OutputFormat::Png
             | OutputFormat::Webp { .. }
+            | OutputFormat::Avif { .. }
+            | OutputFormat::Jxl { .. }
             | OutputFormat::Jpeg { .. }
             | OutputFormat::RawRgba
     )
@@ -934,6 +936,8 @@ fn styled_pixel_output(
         OutputFormat::Png if return_mask && !force_rgba => Some(GpuPixelOutput::IndexedU8),
         OutputFormat::Png
         | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
         | OutputFormat::Jpeg { .. }
         | OutputFormat::RawRgba => Some(GpuPixelOutput::Rgba8),
         _ => None,

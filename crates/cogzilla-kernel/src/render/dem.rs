@@ -245,7 +245,9 @@ pub fn empty_terrain_tile_bytes(tile_size: u32, missing: [u8; 4], format: Output
     let n = tile_size as usize;
     match format {
         OutputFormat::Png
-        | OutputFormat::Webp { .. } | OutputFormat::Avif { .. }
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
         | OutputFormat::Jpeg { .. }
         | OutputFormat::RawRgba => missing_terrain_tile(n, missing, format),
         OutputFormat::RawF32 | OutputFormat::Npy => {
@@ -428,7 +430,13 @@ pub fn render_terrain_tile<const N: usize>(
                 });
             })
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Jpeg { .. } if clean => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+            if clean =>
+        {
             SCRATCH.with(|cell| {
                 let mut guard = cell.borrow_mut();
                 let sc = &mut *guard;
@@ -486,7 +494,12 @@ pub fn render_terrain_tile<const N: usize>(
                 )
             })
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             super::rgb::encode_packed_rgb_rows::<N, true>(format, |py, row_rgba| {
                 if clean {
                     terrain_row!(py, |px, elev| {

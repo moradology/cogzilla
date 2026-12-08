@@ -2219,3 +2219,501 @@ async fn avif_tile_and_opt_in_accept_negotiation_791() {
     assert!(vary_accept(&h));
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn jxl_visual_scientific_and_accept_negotiation_791() {
+    use cogzilla_codec::slab::BandData;
+    use cogzilla_codec::{BlockLayout, ByteOrder, Compression, PlanarConfig, Predictor};
+    use cogzilla_raster::SampleType;
+    use cogzilla_tiff::geotiff::{
+        GeoTiffGridSpec, GeoTiffWriteOptions, encode_geotiff_f32_with_options,
+        encode_geotiff_rgba_with_options, write_geotiff_typed_f64_with_options,
+    };
+
+    let pid = std::process::id();
+    let world = 20_037_508.342_789_244;
+    let full_bbox = [-world, -world, world, world];
+    let half_bbox = [0.0, 0.0, world, world];
+    let ct = |h: &hyper::HeaderMap| h.get(CONTENT_TYPE).unwrap().to_str().unwrap().to_string();
+    let vary_accept = |h: &hyper::HeaderMap| {
+        h.get_all(hyper::header::VARY)
+            .iter()
+            .any(|v| v.to_str().unwrap().contains("Accept"))
+    };
+    let make_layout = |w: u32, h: u32, bands: u16, sample_type: SampleType| BlockLayout {
+        tile_width: w,
+        tile_height: h,
+        sample_type,
+        samples_per_pixel: bands,
+        planar_config: PlanarConfig::Chunky,
+        compression: Compression::Jxl,
+        predictor: Predictor::None,
+        byte_order: ByteOrder::Little,
+        photometric: if bands >= 3 { 2 } else { 1 },
+        extra_samples: Vec::new(),
+        jpeg_tables: None,
+        is_stripped: false,
+        ycbcr: None,
+    };
+
+    // 1. Visual 8-bit RGBA COG covering NE quadrant -> partial tile (0,0,0) has transparent pixels.
+    let mut rgba_src = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            rgba_src.extend_from_slice(&[
+                ((x * 3 + y) & 0xFF) as u8,
+                ((x + y * 5) & 0xFF) as u8,
+                ((x ^ y) & 0xFF) as u8,
+                255,
+            ]);
+        }
+    }
+    let tmp_rgba = std::env::temp_dir().join(format!("cogzilla_jxl_rgba_791_{pid}.tif"));
+    std::fs::write(
+        &tmp_rgba,
+        encode_geotiff_rgba_with_options(
+            64,
+            64,
+            &rgba_src,
+            half_bbox,
+            3857,
+            true,
+            GeoTiffWriteOptions::default(),
+        ),
+    )
+    .unwrap();
+
+    // 2. Scientific 256x256 Uint16 (2-band) and Float32 (1-band with NaN) COGs aligned to z=0 tile.
+    let mut u16_b0 = Vec::with_capacity(256 * 256);
+    let mut u16_b1 = Vec::with_capacity(256 * 256);
+    let mut u16_f64 = Vec::with_capacity(2 * 256 * 256);
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            let v0 = ((x * 211 + y * 97 + ((x ^ y) & 31)) & 0xFFFF) as u16;
+            let v1 = (65_535u32 - u32::from(v0) / 2) as u16;
+            u16_b0.push(v0);
+            u16_b1.push(v1);
+            u16_f64.push(f64::from(v0));
+        }
+    }
+    for &v1 in &u16_b1 {
+        u16_f64.push(f64::from(v1));
+    }
+    let tmp_u16 = std::env::temp_dir().join(format!("cogzilla_jxl_u16_791_{pid}.tif"));
+    std::fs::write(
+        &tmp_u16,
+        write_geotiff_typed_f64_with_options(
+            &u16_f64,
+            2,
+            SampleType::Uint16,
+            GeoTiffGridSpec {
+                width: 256,
+                height: 256,
+                bbox: full_bbox,
+                epsg: 3857,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        ),
+    )
+    .unwrap();
+
+    let mut f32_expected = Vec::with_capacity(256 * 256);
+    let mut f32_raw = Vec::with_capacity(256 * 256 * 4);
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            let v = if x == 0 && y == 0 {
+                // First two LE bytes are 0xFF 0x0A (JXL codestream magic!) -> must still encode!
+                f32::from_bits(0x3F80_0AFF)
+            } else if x < 16 && y < 16 {
+                f32::from_bits(0x7FC0_1234)
+            } else if x == 20 && y == 20 {
+                -0.0f32
+            } else {
+                (x as f32) * 3.125 - (y as f32) * 1.75 + ((x ^ y) as f32) * 0.015_625
+            };
+            f32_expected.push(v);
+            f32_raw.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let tmp_f32 = std::env::temp_dir().join(format!("cogzilla_jxl_f32_791_{pid}.tif"));
+    std::fs::write(
+        &tmp_f32,
+        encode_geotiff_f32_with_options(
+            256,
+            256,
+            &f32_raw,
+            full_bbox,
+            3857,
+            false,
+            GeoTiffWriteOptions::default(),
+        ),
+    )
+    .unwrap();
+
+    let cached = || {
+        TileEngine::with_store_and_tile_cache(
+            Arc::new(cogzilla_tiler::CogStore::new(32 << 20)),
+            8 << 20,
+        )
+    };
+    let off = Arc::new(cached());
+
+    // Visual lossless RGBA8 .jxl with transparent pixels: verify straight alpha & RGB==0 where A==0.
+    let (st, h, jxl_rgba) = get_req(
+        &off,
+        &format!(
+            "/cog/tiles/WebMercatorQuad/0/0/0.jxl?url={}",
+            tmp_rgba.display()
+        ),
+    )
+    .await;
+    assert_eq!((st, ct(&h).as_str()), (StatusCode::OK, "image/jxl"));
+    assert!(jxl_rgba.starts_with(&[0xFF, 0x0A]));
+    let rgba_bands = cogzilla_codec::jxl::decode_jxl_tile(
+        &jxl_rgba,
+        &make_layout(256, 256, 4, SampleType::Uint8),
+        256,
+        4,
+        None,
+    )
+    .unwrap();
+    let (BandData::U8 { data: r_ch, .. }, BandData::U8 { data: g_ch, .. }, BandData::U8 { data: b_ch, .. }, BandData::U8 { data: a_ch, .. }) = (
+        &rgba_bands[0].data,
+        &rgba_bands[1].data,
+        &rgba_bands[2].data,
+        &rgba_bands[3].data,
+    ) else {
+        panic!("expected 4 Uint8 bands");
+    };
+    let mut transparent_count = 0usize;
+    let mut opaque_count = 0usize;
+    for i in 0..256 * 256 {
+        if a_ch[i] == 0 {
+            transparent_count += 1;
+            assert_eq!(
+                (r_ch[i], g_ch[i], b_ch[i]),
+                (0, 0, 0),
+                "transparent pixel {i} must clear RGB to 0"
+            );
+        } else {
+            opaque_count += 1;
+        }
+    }
+    assert!(transparent_count > 10_000 && opaque_count > 10_000);
+
+    // ?quality=75 near-lossless vs ?quality=lossless override.
+    let (st_q75, _, jxl_q75) = get_req(
+        &off,
+        &format!(
+            "/cog/tiles/WebMercatorQuad/0/0/0.jxl?url={}&quality=75",
+            tmp_rgba.display()
+        ),
+    )
+    .await;
+    let (st_qlossless, _, jxl_qlossless) = get_req(
+        &off,
+        &format!(
+            "/cog/tiles/WebMercatorQuad/0/0/0.jxl?url={}&quality=lossless",
+            tmp_rgba.display()
+        ),
+    )
+    .await;
+    assert_eq!((st_q75, st_qlossless), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(jxl_qlossless, jxl_rgba);
+    assert!(
+        jxl_q75.len() < jxl_rgba.len(),
+        "near-lossless q=75 ({} B) should be smaller than lossless ({} B)",
+        jxl_q75.len(),
+        jxl_rgba.len()
+    );
+    let q75_bands = cogzilla_codec::jxl::decode_jxl_tile(
+        &jxl_q75,
+        &make_layout(256, 256, 4, SampleType::Uint8),
+        256,
+        4,
+        None,
+    )
+    .unwrap();
+    assert_eq!(q75_bands[3].data.as_u8_slice(), Some(&a_ch[..]));
+    for i in 0..256 * 256 {
+        if a_ch[i] == 0 {
+            assert_eq!(
+                (
+                    q75_bands[0].data.as_u8_slice().unwrap()[i],
+                    q75_bands[1].data.as_u8_slice().unwrap()[i],
+                    q75_bands[2].data.as_u8_slice().unwrap()[i],
+                ),
+                (0, 0, 0),
+                "near-lossless transparent pixel {i} must also keep RGB == 0"
+            );
+        }
+    }
+
+    // Scientific lossless 2-band Uint16 .jxl tile -> bit-exact round-trip via decode_jxl_tile.
+    let (st, h, jxl_u16) = get_req(
+        &off,
+        &format!(
+            "/cog/tiles/WebMercatorQuad/0/0/0.jxl?url={}&resampling=nearest",
+            tmp_u16.display()
+        ),
+    )
+    .await;
+    assert_eq!((st, ct(&h).as_str()), (StatusCode::OK, "image/jxl"));
+    let dec_u16 = cogzilla_codec::jxl::decode_jxl_tile(
+        &jxl_u16,
+        &make_layout(256, 256, 2, SampleType::Uint16),
+        256,
+        2,
+        None,
+    )
+    .unwrap();
+    assert_eq!(dec_u16[0].data.as_u16_slice().unwrap(), u16_b0.as_slice());
+    assert_eq!(dec_u16[1].data.as_u16_slice().unwrap(), u16_b1.as_slice());
+
+    // Scientific lossless Float32 .jxl tile & /cog/bbox/.../256x256.jxl -> bit-exact round-trip (NaN & -0.0).
+    for uri in [
+        format!(
+            "/cog/tiles/WebMercatorQuad/0/0/0.jxl?url={}&resampling=nearest",
+            tmp_f32.display()
+        ),
+        format!(
+            "/cog/bbox/{},{},{},{}/256x256.jxl?url={}&coord_crs=EPSG:3857&dst_crs=EPSG:3857&resampling=nearest",
+            full_bbox[0],
+            full_bbox[1],
+            full_bbox[2],
+            full_bbox[3],
+            tmp_f32.display()
+        ),
+    ] {
+        let (st, h, jxl_f32) = get_req(&off, &uri).await;
+        assert_eq!((st, ct(&h).as_str()), (StatusCode::OK, "image/jxl"));
+        let dec_f32 = cogzilla_codec::jxl::decode_jxl_tile(
+            &jxl_f32,
+            &make_layout(256, 256, 1, SampleType::Float32),
+            256,
+            1,
+            None,
+        )
+        .unwrap();
+        let got = dec_f32[0].data.as_f32_slice().unwrap();
+        assert_eq!(got.len(), f32_expected.len());
+        for (idx, (&g, &e)) in got.iter().zip(f32_expected.iter()).enumerate() {
+            if e.is_nan() {
+                assert!(g.is_nan(), "expected NaN at {idx} for {uri}, got {g}");
+            } else {
+                assert_eq!(
+                    g.to_bits(),
+                    e.to_bits(),
+                    "bit mismatch at {idx} for {uri}: got {g} ({:#010x}) vs expected {e} ({:#010x})",
+                    g.to_bits(),
+                    e.to_bits()
+                );
+            }
+        }
+    }
+
+    // Visual grayscale JXL with partial coverage: return_mask=true preserves 2-channel LA,
+    // while return_mask=false omits alpha (1-channel L) and clears hidden luma to 0.
+    let (st_ga, _, jxl_ga) = get_req(
+        &off,
+        &format!(
+            "/cog/tiles/WebMercatorQuad/0/0/0.jxl?url={}&bidx=1&return_mask=true",
+            tmp_rgba.display()
+        ),
+    )
+    .await;
+    assert_eq!(st_ga, StatusCode::OK);
+    let ga_bands = cogzilla_codec::jxl::decode_jxl_tile(
+        &jxl_ga,
+        &make_layout(256, 256, 2, SampleType::Uint8),
+        256,
+        2,
+        None,
+    )
+    .expect("return_mask=true partial grayscale JXL must carry 2 channels (L + Alpha)");
+    let (BandData::U8 { data: ga_l, .. }, BandData::U8 { data: ga_a, .. }) =
+        (&ga_bands[0].data, &ga_bands[1].data)
+    else {
+        panic!("expected 2 Uint8 bands");
+    };
+    assert!(ga_a.contains(&0) && ga_a.contains(&255));
+    for (&l, &a) in ga_l.iter().zip(ga_a.iter()) {
+        if a == 0 {
+            assert_eq!(l, 0);
+        }
+    }
+
+    let (st_g, _, jxl_g) = get_req(
+        &off,
+        &format!(
+            "/cog/tiles/WebMercatorQuad/0/0/0.jxl?url={}&bidx=1&return_mask=false",
+            tmp_rgba.display()
+        ),
+    )
+    .await;
+    assert_eq!(st_g, StatusCode::OK);
+    assert!(
+        cogzilla_codec::jxl::decode_jxl_tile(
+            &jxl_g,
+            &make_layout(256, 256, 2, SampleType::Uint8),
+            256,
+            2,
+            None,
+        )
+        .is_err(),
+        "return_mask=false grayscale JXL must omit alpha extra channel"
+    );
+
+    // OGC WMTSCapabilities.xml, /cog/wms, and /colorMaps/viridis?format=jxl.
+    let (st, _, wmts_xml) = get_req(
+        &off,
+        &format!(
+            "/cog/WebMercatorQuad/WMTSCapabilities.xml?url={}&tile_format=jxl",
+            tmp_rgba.display()
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let wmts_str = std::str::from_utf8(&wmts_xml).unwrap();
+    assert!(wmts_str.contains("<Format>image/jxl</Format>"));
+    assert!(wmts_str.contains("format=\"image/jxl\""));
+
+    let (st, _, wms_caps) = get_req(
+        &off,
+        &format!(
+            "/cog/wms?url={}&SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0",
+            tmp_rgba.display()
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(std::str::from_utf8(&wms_caps).unwrap().contains("<Format>image/jxl</Format>"));
+
+    let (st, h, wms_jxl) = get_req(
+        &off,
+        &format!(
+            "/cog/wms?url={}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=cog&STYLES=&CRS=EPSG:3857&BBOX=0,0,{world},{world}&WIDTH=64&HEIGHT=64&FORMAT=image/jxl&TRANSPARENT=TRUE",
+            tmp_rgba.display()
+        ),
+    )
+    .await;
+    assert_eq!((st, ct(&h).as_str()), (StatusCode::OK, "image/jxl"));
+    assert!(wms_jxl.starts_with(&[0xFF, 0x0A]));
+
+    let (st, h, cmap_jxl) = get_req(&off, "/colorMaps/viridis?format=jxl").await;
+    assert_eq!((st, ct(&h).as_str()), (StatusCode::OK, "image/jxl"));
+    assert!(cmap_jxl.starts_with(&[0xFF, 0x0A]));
+
+    // Accept negotiation:
+    // (a) When COGZILLA_ACCEPT_NEGOTIATION=false, extensionless tile ignores Accept: image/jxl,
+    //     while explicit ?format=auto negotiates image/jxl with Vary: Accept.
+    let extless = format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0?url={}&rescale=0,1000",
+        tmp_f32.display()
+    );
+    let (_, h_def, def_body) = get_req(&off, &extless).await;
+    let def_ct = ct(&h_def);
+    assert_ne!(def_ct, "image/jxl");
+    let (_, h_ignored, _) = send_req(
+        &off,
+        Method::GET,
+        &extless,
+        &[("accept", "image/jxl")],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(ct(&h_ignored), def_ct);
+
+    let (st, h_auto, b_auto) = send_req(
+        &off,
+        Method::GET,
+        &format!("{extless}&format=auto"),
+        &[("accept", "image/jxl, image/webp;q=0.8")],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!((st, ct(&h_auto).as_str()), (StatusCode::OK, "image/jxl"));
+    assert!(b_auto.starts_with(&[0xFF, 0x0A]) && vary_accept(&h_auto));
+
+    // (b) When COGZILLA_ACCEPT_NEGOTIATION=true, Accept: image/jxl on an unrescaled Float32 DEM
+    //     emits visual 8-bit JXL (never scientific Float32), emits Vary: Accept on 200 & 304,
+    //     and salts TileCache + ETag per format.
+    let on = Arc::new(cached().with_accept_negotiation(true));
+    let unstyled_extless = format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0?url={}",
+        tmp_f32.display()
+    );
+    let (st, h_jxl, b_jxl) = send_req(
+        &on,
+        Method::GET,
+        &unstyled_extless,
+        &[("accept", "image/avif;q=0.7, image/jxl;q=0.9, image/webp;q=0.8")],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!((st, ct(&h_jxl).as_str()), (StatusCode::OK, "image/jxl"));
+    assert!(b_jxl.starts_with(&[0xFF, 0x0A]) && vary_accept(&h_jxl));
+    // Verify negotiated JXL is 8-bit visual, not 32-bit float.
+    let neg_bands = cogzilla_codec::jxl::decode_jxl_tile(
+        &b_jxl,
+        &make_layout(256, 256, 1, SampleType::Uint8),
+        256,
+        1,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(neg_bands[0].data, BandData::U8 { .. }));
+    let jxl_etag = h_jxl
+        .get(hyper::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Conditional GET with matching Accept -> 304 Not Modified + Vary: Accept.
+    let (st_304, h_304, _) = send_req(
+        &on,
+        Method::GET,
+        &unstyled_extless,
+        &[
+            ("accept", "image/jxl"),
+            ("if-none-match", jxl_etag.as_str()),
+        ],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_304, StatusCode::NOT_MODIFIED);
+    assert!(vary_accept(&h_304));
+
+    // Different Accept (image/webp and */*) must NOT hit JXL cache entry or return 304 on jxl_etag!
+    let (st_webp, h_webp, _) = send_req(
+        &on,
+        Method::GET,
+        &unstyled_extless,
+        &[
+            ("accept", "image/webp"),
+            ("if-none-match", jxl_etag.as_str()),
+        ],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!((st_webp, ct(&h_webp).as_str()), (StatusCode::OK, "image/webp"));
+    assert!(vary_accept(&h_webp));
+
+    let (st_wild, h_wild, b_wild) = send_req(
+        &on,
+        Method::GET,
+        &extless,
+        &[("accept", "image/jxl;q=0, image/*;q=0.8")],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!((st_wild, ct(&h_wild)), (StatusCode::OK, def_ct));
+    assert_eq!(b_wild, def_body);
+
+    let _ = std::fs::remove_file(&tmp_rgba);
+    let _ = std::fs::remove_file(&tmp_u16);
+    let _ = std::fs::remove_file(&tmp_f32);
+}

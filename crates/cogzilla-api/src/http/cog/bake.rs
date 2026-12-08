@@ -13,7 +13,7 @@ use crate::engine::TileEngine;
 use crate::http::format::{data_band_count, widest_sample_type};
 use crate::http::geo::tile_intersects_cog_with_ortho;
 use crate::http::ogc::{TileRequestParams, build_resolved_tile_request_for_tms};
-use crate::http::parsing::parse_ext_format;
+use crate::http::parsing::parse_pq_ext_format;
 use crate::http::query::{ParsedQuery, parse_query};
 use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, open_query_urls_exact, resolve_custom_lut};
 
@@ -79,7 +79,7 @@ pub async fn bake_cog_pmtiles(engine: &Arc<TileEngine>, req: &BakeRequest) -> Re
     }
     let pq = parse_query(Some(&query));
     check_bake_query(&pq)?;
-    let (format, _) = parse_ext_format(&req.format, pq.webp_quality, pq.jpeg_quality)?;
+    let (format, _) = parse_pq_ext_format(&req.format, &pq)?;
     let ortho = pq.ortho_options();
     let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let bounds = cog_bounds(engine, &cogs[0], &ortho)?;

@@ -27,7 +27,7 @@ pub use super::render_encode::{
     ZarrExactInt64EncodeParams, ZarrF64EncodeParams, configure_band_source,
     encode_zarr_exact_int64_plane, encode_zarr_f64_plane, encode_zarr_npy, encode_zarr_plane_typed,
     encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif, f32_plane_to_le_bytes,
-    resolve_zarr_tif_dtype, zarr_exact_int64_dtype, zarr_wide_f64_dtype,
+    resolve_zarr_tif_dtype, wants_zarr_scientific_jxl, zarr_exact_int64_dtype, zarr_wide_f64_dtype,
 };
 pub use super::selection::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrNonSpatialSliceParams,
@@ -47,13 +47,28 @@ pub fn try_build_zarr_render_plan(
 ) -> Option<crate::plan::RenderPlan> {
     use crate::plan::{RenderPlan, RenderStyle, TilerOutputFormat};
 
-    if !matches!(
+    let is_visual_jxl = match fmt {
+        OutputFormat::Jxl {
+            quality: None,
+            lossless: true,
+        } => {
+            opts.rescale.is_some()
+                || opts.colormap_explicit
+                || spec.custom_cmap.is_some()
+                || spec.color_formula.is_some()
+        }
+        OutputFormat::Jxl { .. } => true,
+        _ => false,
+    };
+    if !(matches!(
         fmt,
         OutputFormat::Png
             | OutputFormat::Webp { .. }
+            | OutputFormat::Avif { .. }
             | OutputFormat::Jpeg { .. }
             | OutputFormat::RawRgba
-    ) || !matches!(dst_epsg, 3857 | 4326)
+    ) || is_visual_jxl)
+        || !matches!(dst_epsg, 3857 | 4326)
     {
         return None;
     }
@@ -437,9 +452,17 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         });
     }
 
+    if wants_zarr_scientific_jxl(src_dtype, opts, spec, fmt, selection.is_temporal()).is_some() {
+        return None;
+    }
     if !matches!(
         fmt,
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
+        OutputFormat::Png
+            | OutputFormat::Webp { .. }
+            | OutputFormat::Avif { .. }
+            | OutputFormat::Jxl { .. }
+            | OutputFormat::Jpeg { .. }
+            | OutputFormat::RawRgba
     ) {
         return None;
     }

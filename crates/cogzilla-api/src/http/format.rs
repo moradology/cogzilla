@@ -32,6 +32,7 @@ fn output_inputs<'a>(
         reproject: pq.reproject,
         return_mask: pq.return_mask,
         has_embedded_palette: source_cog.is_some_and(|c| has_embedded_palette(pq, c, bands)),
+        accept_negotiated: pq.accept_negotiated,
     }
 }
 
