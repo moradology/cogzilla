@@ -97,14 +97,8 @@ impl HelmertTransform {
 
     #[inline(always)]
     fn geodetic_to_ecef(ellip: Ellipsoid, lon: f64, lat: f64) -> (f64, f64, f64) {
-        let (sin_lat, cos_lat) = lat.sin_cos();
-        let (sin_lon, cos_lon) = lon.sin_cos();
-        let nu = ellip.a / (1.0 - ellip.e2 * sin_lat * sin_lat).sqrt();
-        (
-            nu * cos_lat * cos_lon,
-            nu * cos_lat * sin_lon,
-            nu * (1.0 - ellip.e2) * sin_lat,
-        )
+        let [x, y, z] = ellip.geodetic_rad_to_ecef(lon, lat, 0.0);
+        (x, y, z)
     }
 
     #[inline(always)]

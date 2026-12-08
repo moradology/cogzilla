@@ -16,6 +16,7 @@
 //! | Look up built-in EPSG projection definitions | [`lookup_epsg`], [`EpsgDef`], [`epsg_table`] |
 //! | Use closed-form map projections directly | [`TransverseMercator`], [`LambertConformalConic`], [`AlbersEqualArea`], [`PolarStereographic`], [`HotineObliqueMercator`], [`HotineObliqueMercatorParams`], [`Krovak`], [`KrovakParams`] |
 //! | Apply ellipsoid & 7-parameter Helmert datum shifts | [`Ellipsoid`], [`HelmertTransform`] |
+//! | ECEF, radii of curvature, horizon occlusion; local grid frame & convergence | [`Ellipsoid::geodetic_to_ecef`], [`Ellipsoid::gaussian_radius`], [`Ellipsoid::horizon_occlusion_point`], [`CrsModel::local_frame`], [`LocalFrame`] |
 //! | Solve WGS84 forward & inverse geodesics | [`geodesic_inverse`], [`geodesic_direct`], [`unwrap_lon_near`] |
 //! | Orthorectify & project RPC sensor models | [`RpcModel`], [`RpcPlanSpec`], [`ElevationSampler`], [`rpc`] |
 //! | Fit and evaluate Ground Control Point (GCP) warps | [`fit_gcps`], [`GcpPoly`], [`gcp_pixel_to_crs`], [`gcp_crs_to_pixel`] |
@@ -46,6 +47,7 @@ pub mod epsg_extended;
 pub mod epsg_extended_table;
 pub mod epsg_table;
 pub(crate) mod gcp;
+mod local_frame;
 pub mod geodesic;
 pub(crate) mod parse;
 pub(crate) mod plan;
@@ -58,6 +60,7 @@ mod zoom;
 
 pub use cogzilla_raster::mercator;
 pub use cogzilla_raster::{Affine2D, Bounds, Crs, GcpPoly, GeoKeys, LonSpan, RpcCoeffs, Size, ValueRange};
+pub use local_frame::LocalFrame;
 pub use crs::{CrsModel, ErrorKind, LonDomain, ProjError, parse_linear_unit_metres};
 pub use projection_spec::{ProjectionMethod, ProjectionSpec};
 pub use gcp::{GcpFit, GcpPolyExt, fit_gcps, gcp_crs_to_pixel, gcp_pixel_to_crs, gcp_scaled_for_overview};
