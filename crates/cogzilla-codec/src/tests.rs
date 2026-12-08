@@ -1359,3 +1359,35 @@ fn zstd_prefix_into_matches_full_decode_and_handles_fallbacks() {
         Err(CodecError::SizeMismatch { .. })
     ));
 }
+
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_prefix_into_decodes_single_segment_prefix_on_all_backends() {
+    // Build a valid RFC 8878 single-segment Zstd frame with FCS = 128 KiB and two 64 KiB Raw blocks.
+    // Magic (4) + FHD (1: Single_Segment=1, FCS_Flag=2 -> 4-byte FCS, Checksum=0) + FCS (4) = 9 bytes.
+    let block0: Vec<u8> = (0usize..65_536).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
+    let total_len: u32 = 131_072;
+    let mut frame_prefix = Vec::with_capacity(9 + 3 + block0.len());
+    frame_prefix.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+    frame_prefix.push((2 << 6) | 0x20); // FCS_Flag=2 (4B), Single_Segment=1, Checksum=0
+    frame_prefix.extend_from_slice(&total_len.to_le_bytes());
+    // Block 0 header: Last_Block=0, Block_Type=0 (Raw), Block_Size=65536
+    let bh0: u32 = (block0.len() as u32) << 3;
+    frame_prefix.extend_from_slice(&bh0.to_le_bytes()[..3]);
+    frame_prefix.extend_from_slice(&block0);
+    // Deliberately omit block 1 (simulating a narrowed HTTP Range prefix GET).
+
+    assert!(zstd_prefix_supported());
+    let mut dst = vec![0u8; 65_536];
+    assert_eq!(
+        zstd_prefix_into(&frame_prefix, &mut dst, Some(total_len as usize)).unwrap(),
+        Some(65_536)
+    );
+    assert_eq!(dst, block0);
+
+    // Incomplete frame header (6 bytes < 9-byte header) must return Ok(None), not Err.
+    assert_eq!(
+        zstd_prefix_into(&frame_prefix[..6], &mut dst, Some(total_len as usize)).unwrap(),
+        None
+    );
+}

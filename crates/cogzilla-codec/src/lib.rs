@@ -1259,15 +1259,11 @@ fn check_zstd_prefix_bounds(
     Ok((dst_len as u64) <= fcs)
 }
 
-/// Whether the active Zstd backend supports true streaming prefix decoding without buffering
-/// the entire single-segment frame window (currently native `zstd-sys` only; `ruzstd` retains
-/// the full single-segment window before yielding output).
+/// Whether the active Zstd backend supports streaming prefix decoding without downloading
+/// trailing compressed blocks (supported on both native `zstd-sys` and pure-Rust `ruzstd`
+/// via [`ruzstd::decoding::FrameDecoder`]).
 pub const fn zstd_prefix_supported() -> bool {
-    cfg!(all(
-        feature = "zstd",
-        feature = "c-codecs",
-        not(target_arch = "wasm32")
-    ))
+    cfg!(feature = "zstd")
 }
 
 #[cfg(feature = "zstd")]
@@ -1374,7 +1370,9 @@ pub fn zstd_prefix_into(
     })
 }
 
-/// Pure-Rust `ruzstd` fallback for [`zstd_prefix_into`].
+/// Pure-Rust `ruzstd` implementation of [`zstd_prefix_into`] using [`ruzstd::decoding::FrameDecoder`]
+/// block-level decoding so single-segment frames yield their leading prefix after decoding only
+/// the blocks covering `dst.len()` (enabling sub-chunk prefix Range GETs on `wasm32` too).
 #[cfg(all(
     feature = "zstd",
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
@@ -1384,30 +1382,47 @@ pub fn zstd_prefix_into(
     dst: &mut [u8],
     expected_frame_size: Option<usize>,
 ) -> Result<Option<usize>, CodecError> {
-    use std::io::Read;
+    use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
     if !zstd_prefix_header_ready(src) {
+        return Ok(None);
+    }
+    let mut cursor = src;
+    let mut dec = FrameDecoder::new();
+    if dec.init(&mut cursor).is_err() {
+        return Ok(None);
+    }
+    let has_fcs = (src[4] >> 6) != 0 || (src[4] & 0x20) != 0;
+    if has_fcs && !check_zstd_prefix_bounds(dec.content_size(), dst.len(), expected_frame_size)? {
         return Ok(None);
     }
     if dst.is_empty() {
         return Ok(Some(0));
     }
-    let Ok(mut dec) = ruzstd::decoding::StreamingDecoder::new(src) else {
+    let Ok(finished) = dec.decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBytes(dst.len()))
+    else {
         return Ok(None);
     };
-    let has_fcs = (src[4] >> 6) != 0 || (src[4] & 0x20) != 0;
-    if has_fcs
-        && !check_zstd_prefix_bounds(dec.decoder.content_size(), dst.len(), expected_frame_size)?
-    {
-        return Ok(None);
-    }
-    let mut total = 0usize;
-    while total < dst.len() {
-        match dec.read(&mut dst[total..]) {
-            Ok(0) | Err(_) => return Ok(None),
-            Ok(n) => total += n,
+    if !finished {
+        // `FrameDecoder::collect` retains `window_size` bytes (the full FCS on single-segment
+        // frames) while `!is_finished()`. Since `zstd_prefix_header_ready` already verified
+        // `Content_Checksum_flag == 0`, feeding a 3-byte empty `Last_Block=1, Raw, Size=0`
+        // header cleanly finalizes the decoder so `collect()` drains the decoded prefix.
+        const EMPTY_LAST_RAW_BLOCK: [u8; 3] = [0x01, 0x00, 0x00];
+        if dec
+            .decode_blocks(&EMPTY_LAST_RAW_BLOCK[..], BlockDecodingStrategy::UptoBlocks(1))
+            .is_err()
+        {
+            return Ok(None);
         }
     }
-    Ok(Some(total))
+    let Some(buf) = dec.collect() else {
+        return Ok(None);
+    };
+    if buf.len() < dst.len() {
+        return Ok(None);
+    }
+    dst.copy_from_slice(&buf[..dst.len()]);
+    Ok(Some(dst.len()))
 }
 
 #[cfg(not(feature = "zstd"))]
