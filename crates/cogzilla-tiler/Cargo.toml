@@ -145,6 +145,10 @@ name = "mosaic_reader"
 required-features = ["native-io", "mosaic"]
 
 [[test]]
+name = "grid_alignment_tests"
+required-features = ["writer"]
+
+[[test]]
 name = "render_path_tests"
 required-features = ["mosaic", "zarr"]
 

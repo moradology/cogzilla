@@ -1,12 +1,13 @@
 use super::*;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::MemoryByteStore;
+#[cfg(feature = "writer")]
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{ColormapName, ResampleMode};
 use cogzilla_proj::CrsModel;
 
 use cogzilla_tiff::fixture::GeoTiffBuilder;
-use crate::buffer::{BandMeta, RasterMask, RasterPlanes, RasterStorage};
+use crate::buffer::{BandBuffer, BandMeta, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::TilerContext;
 use crate::cog_reader::CogReader;
 use crate::ortho::OrthoOptions;
@@ -18,6 +19,7 @@ fn make_sf_wgs84_cog_bytes() -> Vec<u8> {
         .build_f32_fn(1, |_, x, y| (x as f32) * 1.5 + (y as f32) * 2.0 + 10.0)
 }
 
+#[cfg(feature = "writer")]
 fn geotiff_single_band_plan() -> RenderPlan {
     RenderPlan {
         style: RenderStyle::SingleBand {
@@ -37,6 +39,7 @@ fn geotiff_single_band_plan() -> RenderPlan {
     }
 }
 
+#[cfg(feature = "writer")]
 #[tokio::test]
 async fn geotiff_utm_crs_tagging_via_cog_reader_and_encode_raster_buffer() {
     let store = MemoryByteStore::new();
@@ -82,6 +85,7 @@ async fn geotiff_utm_crs_tagging_via_cog_reader_and_encode_raster_buffer() {
     assert_eq!(parsed_albers.geo_keys.geographic_type, None);
 }
 
+#[cfg(feature = "writer")]
 #[tokio::test]
 async fn geotiff_untaggable_crs_returns_error_instead_of_4326() {
     let store = MemoryByteStore::new();
@@ -139,6 +143,7 @@ async fn geotiff_untaggable_crs_returns_error_instead_of_4326() {
     );
 }
 
+#[cfg(feature = "writer")]
 #[tokio::test]
 async fn geotiff_roundtrip_preserves_coordinates_and_epsg_and_rejects_mismatch() {
     let store = MemoryByteStore::new();
@@ -234,10 +239,15 @@ async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() 
         "expected NotImplemented from encode_raster_buffer for Dem style, got {encode_err:?}"
     );
 
-    for (style, fmt) in [
+    let mut bad_cases = vec![
         (RenderStyle::MultiBand { bands_1based: vec![1] }, TilerOutputFormat::Raster(OutputFormat::Png)),
-        (RenderStyle::ExprMulti { progs: vec![cogzilla_kernel::ExprProgram::compile("b1").unwrap()] }, TilerOutputFormat::Auto),
-    ] {
+    ];
+    #[cfg(feature = "expr-vm")]
+    bad_cases.push((
+        RenderStyle::ExprMulti { progs: vec![cogzilla_kernel::ExprProgram::compile("b1").unwrap()] },
+        TilerOutputFormat::Auto,
+    ));
+    for (style, fmt) in bad_cases {
         let bad = RenderPlan::new(style, fmt);
         assert!(matches!(render_via_read(&reader, &geobox, &bad).await, Err(TilerError::BadRequest(_))));
         assert!(matches!(encode_raster_buffer(&buf, &bad), Err(TilerError::BadRequest(_))));
@@ -266,6 +276,7 @@ async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() 
     assert!(vals[..64].iter().all(|&v| v == 1.5) && vals[64..].iter().all(|&v| v == 42.25));
 }
 
+#[cfg(feature = "writer")]
 #[test]
 fn encode_raster_buffer_preserves_native_dtypes_and_rejects_unsupported() {
     use cogzilla_raster::SampleType;
@@ -337,6 +348,7 @@ fn encode_raster_buffer_preserves_native_dtypes_and_rejects_unsupported() {
     let _ = SampleType::Float32;
 }
 
+#[cfg(feature = "writer")]
 #[test]
 fn encode_raster_buffer_preserves_rotated_sheared_affine() {
     use cogzilla_tiff::geotiff::GeoTiffWriteOptions;

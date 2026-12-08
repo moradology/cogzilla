@@ -69,6 +69,7 @@ fn band_scale_offset_handles_valid_zero_and_out_of_range_bands() {
     assert_eq!(band_scale_offset(&cog, 99), (1.0, 0.0));
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn terrain_blocks_chunky_planar_and_compute_math_with_and_without_unscale() {
     let tile = TileCoord { z: 4, x: 5, y: 6 };
@@ -128,6 +129,7 @@ fn terrain_blocks_chunky_planar_and_compute_math_with_and_without_unscale() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn read_terrain_blocks_validates_band_bounds_and_reads_chunky_and_planar() {
     let tile = TileCoord { z: 4, x: 5, y: 6 };

@@ -1,5 +1,6 @@
 use super::*;
 use cogzilla_kernel::ResampleMode;
+#[cfg(feature = "writer")]
 use cogzilla_tiff::geotiff::{
     encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
 };
@@ -179,6 +180,7 @@ fn reads_type_and_widest_sample_type_promote_and_default() {
     assert_eq!(widest_sample_type(&float_mix), SampleType::Float32);
 }
 
+#[cfg(feature = "writer")]
 #[tokio::test]
 async fn data_band_count_excludes_alpha_and_floors_at_one() {
     let rgba = [10u8, 20, 30, 255].repeat(4);
@@ -282,28 +284,33 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
     let bbox = [-10.0, 40.0, -9.0, 41.0];
     let opts = GeoTiffWriteOptions::default();
 
-    // RawRgba -> GeoTIFF
-    let rgba = Bytes::from([255u8, 0, 128, 255].repeat(4));
-    let tif_rgba = wrap_geotiff_fmt(rgba, GEOTIFF_CONTENT_TYPE, OutputFormat::RawRgba, 2, 2, bbox, 4326, true, opts);
-    assert!(tif_rgba.starts_with(b"II*\0"));
-
-    // RawF32 -> GeoTIFF
     let f32_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, f32::NAN].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let tif_f32 = wrap_geotiff_fmt(Bytes::from(f32_bytes.clone()), GEOTIFF_CONTENT_TYPE, OutputFormat::RawF32, 2, 2, bbox, 4326, true, opts);
-    assert!(tif_f32.starts_with(b"II*\0"));
 
-    // RawF64 -> GeoTIFF
-    let f64_bytes: Vec<u8> = [10.5f64, 20.5, 30.5, 40.5].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let tif_f64 = wrap_geotiff_fmt(Bytes::from(f64_bytes), GEOTIFF_CONTENT_TYPE, OutputFormat::RawF64, 2, 2, bbox, 4326, false, opts);
-    assert!(tif_f64.starts_with(b"II*\0"));
+    #[cfg(feature = "writer")]
+    {
+        // RawRgba -> GeoTIFF
+        let rgba = Bytes::from([255u8, 0, 128, 255].repeat(4));
+        let tif_rgba = wrap_geotiff_fmt(rgba, GEOTIFF_CONTENT_TYPE, OutputFormat::RawRgba, 2, 2, bbox, 4326, true, opts);
+        assert!(tif_rgba.starts_with(b"II*\0"));
 
-    // Npy (f32) -> GeoTIFF
-    let hdr = cogzilla_kernel::encode_npy_header("<f4", &[1, 2, 2]);
-    let mut npy = Vec::with_capacity(hdr.len() + f32_bytes.len());
-    npy.extend_from_slice(&hdr);
-    npy.extend_from_slice(&f32_bytes);
-    let tif_npy = wrap_geotiff_fmt(Bytes::from(npy), GEOTIFF_CONTENT_TYPE, OutputFormat::Npy, 2, 2, bbox, 4326, false, opts);
-    assert!(tif_npy.starts_with(b"II*\0"));
+        // RawF32 -> GeoTIFF
+        let tif_f32 = wrap_geotiff_fmt(Bytes::from(f32_bytes.clone()), GEOTIFF_CONTENT_TYPE, OutputFormat::RawF32, 2, 2, bbox, 4326, true, opts);
+        assert!(tif_f32.starts_with(b"II*\0"));
+
+        // RawF64 -> GeoTIFF
+        let f64_bytes: Vec<u8> = [10.5f64, 20.5, 30.5, 40.5].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tif_f64 = wrap_geotiff_fmt(Bytes::from(f64_bytes), GEOTIFF_CONTENT_TYPE, OutputFormat::RawF64, 2, 2, bbox, 4326, false, opts);
+        assert!(tif_f64.starts_with(b"II*\0"));
+
+        // Npy (f32) -> GeoTIFF
+        let hdr = cogzilla_kernel::encode_npy_header("<f4", &[1, 2, 2]);
+        let mut npy = Vec::with_capacity(hdr.len() + f32_bytes.len());
+        npy.extend_from_slice(&hdr);
+        npy.extend_from_slice(&f32_bytes);
+        let tif_npy = wrap_geotiff_fmt(Bytes::from(npy), GEOTIFF_CONTENT_TYPE, OutputFormat::Npy, 2, 2, bbox, 4326, false, opts);
+        assert!(tif_npy.starts_with(b"II*\0"));
+    }
+    let _ = f32_bytes;
 
     // RawF32 + image/png -> 16-bit PNG
     let u16_f32: Vec<u8> = [0.0f32, 1000.0, 32768.0, 65535.0].iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -409,16 +416,19 @@ fn array_in_its_type_retypes_npy_and_geotiff_with_nodata_and_rounding() {
     assert_eq!(&tail[4..], &[255u8, 255, 0, 255]);
 
     // Retype float32 GeoTIFF -> uint16
-    let raw_f32: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let tif_f32 = encode_geotiff_f32_with_options(
-        2,
-        2,
-        &raw_f32,
-        [0.0, 0.0, 1.0, 1.0],
-        4326,
-        false,
-        GeoTiffWriteOptions::default(),
-    );
-    let tif_u16 = array_in_its_type(tif_f32, Some(SampleType::Uint16), false, GeoTiffWriteOptions::default());
-    assert!(tif_u16.starts_with(b"II*\0"));
+    #[cfg(feature = "writer")]
+    {
+        let raw_f32: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tif_f32 = encode_geotiff_f32_with_options(
+            2,
+            2,
+            &raw_f32,
+            [0.0, 0.0, 1.0, 1.0],
+            4326,
+            false,
+            GeoTiffWriteOptions::default(),
+        );
+        let tif_u16 = array_in_its_type(tif_f32, Some(SampleType::Uint16), false, GeoTiffWriteOptions::default());
+        assert!(tif_u16.starts_with(b"II*\0"));
+    }
 }

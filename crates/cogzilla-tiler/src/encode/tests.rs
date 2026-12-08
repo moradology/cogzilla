@@ -42,6 +42,7 @@ fn a_mosaic_fills_clear_pixels_only_when_nodata_height_is_asked() {
     assert_eq!(vals, vec![128.0, 128.0, 128.0, 128.0, 250.0, 250.0, 250.0, 250.0, 0.0, 0.0, 0.0, 0.0]);
 }
 
+#[cfg(feature = "writer")]
 #[test]
 fn npy_as_geotiff_and_as_geotiff_match_canonical_geotiff_writer() {
     let values = [1.0f32, f32::NAN, 3.0, 4.0];

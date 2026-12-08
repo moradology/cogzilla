@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-#[cfg(test)]
+#[cfg(all(test, feature = "expr-vm"))]
 use cogzilla_kernel::ExprProgram;
 use cogzilla_kernel::{
     OutputFormat, empty_tile_bytes,

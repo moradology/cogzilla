@@ -1,7 +1,9 @@
 use super::*;
 
 use cogzilla_io::{MemoryByteStore, OpenedCog};
-use cogzilla_kernel::{ColormapName, ExprProgram, SpectralExpr};
+#[cfg(feature = "expr-vm")]
+use cogzilla_kernel::ExprProgram;
+use cogzilla_kernel::{ColormapName, SpectralExpr};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, SampleType};
 use cogzilla_tiff::GeoKeys;
@@ -586,6 +588,7 @@ fn reads_whole_numbers_checks_unscale_style_and_sample_type() {
         rescale: (-1.0, 1.0),
         colormap: ColormapName::Viridis,
     };
+    #[cfg(feature = "expr-vm")]
     let expr_vm = RenderStyle::ExprVm {
         prog: ExprProgram::compile("b1 + 1").expect("valid expr"),
         rescale: (0.0, 255.0),
@@ -607,6 +610,7 @@ fn reads_whole_numbers_checks_unscale_style_and_sample_type() {
         assert!(reads_whole_numbers(false, &multi, st));
         assert!(!reads_whole_numbers(true, &single, st));
         assert!(!reads_whole_numbers(false, &spectral, st));
+        #[cfg(feature = "expr-vm")]
         assert!(!reads_whole_numbers(false, &expr_vm, st));
     }
 
