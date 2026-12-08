@@ -39,6 +39,7 @@ use cogzilla_tiler::{
 use cogzilla_tiler::GeoBox;
 
 pub(super) mod bake;
+mod vector_field;
 
 
 fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_tiler::OpenedCog>) -> CogReader<cogzilla_tiler::CogStore> {
@@ -375,6 +376,8 @@ async fn render_cog_raster_tile(
     };
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
     let st = widest_sample_type(&cogs);
+    let vector_alg = pq.algorithm.as_deref().and_then(cogzilla_tiler::vector_field_algorithm);
+    pq.vector_field_route = true;
     let (mut treq, ct, auto_etag) = build_resolved_tile_request_for_tms(
         engine, &mut pq, &cogs, None,
         &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st },
@@ -387,6 +390,10 @@ async fn render_cog_raster_tile(
     {
         return Err(TilerError::BadRequest("colormap_2d requires .png, .webp, or .jpg output".into()));
     }
+    if let Some(alg) = vector_alg {
+        vector_field::check_output(alg, treq.format, ct)?;
+    }
+    let vector_fmt = vector_alg.map(|alg| (alg, treq.format));
     if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
         treq.format = geotiff_render_format(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st, true);
     }
@@ -435,6 +442,15 @@ async fn render_cog_raster_tile(
         color_formula: cf,
         ortho,
     };
+    if let Some((alg, fmt)) = vector_fmt {
+        // Stencils read one pixel past the tile; that halo is rendered and cropped away.
+        let halo = u32::from(alg.needs_halo());
+        let TileGridPlan { geobox, buffer_px, .. } = build_tile_geobox(tms_def, tms, z, x, y, treq.tile_size, pq.buffer + halo as f32)?;
+        let grid = if buffer_px > 0 { geobox.pad_pixels(buffer_px)? } else { geobox.clone() };
+        plan.buffer_px = buffer_px;
+        let (out, ct) = vector_field::render_vector_field_tile(engine, &cogs, &geobox, &grid, halo as usize, plan, &pq, alg, fmt).await?;
+        return Ok((out, ct, auto_etag));
+    }
     if let (Some(colormap), Some((fmt, ct))) = (pq.colormap_2d, bivariate_fmt) {
         return render_bivariate_tile(engine, &cogs, &geobox, out_dim, plan, &pq, colormap, (fmt, ct), auto_etag).await;
     }

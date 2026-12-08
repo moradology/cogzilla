@@ -910,7 +910,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     let (one, three, four) = (vec![plane(10.0)], vec![plane(10.0), plane(50.0), plane(100.0)], vec![plane(10.0), plane(50.0), plane(100.0), plane(75.0)]);
     for def in ALGORITHMS {
         let pq = crate::http::query::parse_query(Some(&format!("algorithm={}", def.name)));
-        if def.kind == AlgorithmKind::Vector {
+        if matches!(def.kind, AlgorithmKind::Vector | AlgorithmKind::VectorField) {
             assert!(crate::http::band_request::build_render_style(&pq, 1, SampleType::Float32).is_err() && BandAlgorithm::parse(def.name, None).is_err(), "{}", def.name);
             continue;
         }

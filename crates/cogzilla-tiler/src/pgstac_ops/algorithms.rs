@@ -266,6 +266,12 @@ impl BandAlgorithm {
                     def.name
                 )));
             }
+            AlgorithmId::Divergence | AlgorithmId::Vorticity | AlgorithmId::ShearStrain | AlgorithmId::WindPng => {
+                return Err(TilerError::BadRequest(format!(
+                    "algorithm '{}' is only supported on /cog/tiles",
+                    def.name
+                )));
+            }
         }))
     }
 

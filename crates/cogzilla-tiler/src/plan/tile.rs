@@ -134,6 +134,8 @@ pub struct TileInputs<'a> {
     pub return_mask: bool,
     /// `colormap_2d=`: the only way two channels may become a visual image.
     pub colormap_2d: Option<cogzilla_kernel::Colormap2dName>,
+    /// The route renders vector-field algorithms (`divergence`, `wind_png`, ...) itself.
+    pub vector_field: bool,
 }
 
 /// Resolved tile coordinate, dimensions, and [`RenderStyle`] produced by [`build_tile_request_for_tms`].
@@ -259,7 +261,14 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     } else {
         style
     };
-    if !changes_layout && !numeric && q.colormap_2d.is_none() {
+    let vector_field = bq.algorithm.and_then(crate::algorithms::vector_field_algorithm).is_some();
+    if vector_field && !q.vector_field {
+        return Err(TilerError::BadRequest(format!(
+            "algorithm '{}' is only supported on /cog/tiles",
+            bq.algorithm.unwrap_or_default()
+        )));
+    }
+    if !changes_layout && !numeric && q.colormap_2d.is_none() && !vector_field {
         match style {
             RenderStyle::MultiBand { .. } =>
             {

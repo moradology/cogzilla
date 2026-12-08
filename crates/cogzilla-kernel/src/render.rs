@@ -41,6 +41,7 @@ mod single_band;
 mod speckle;
 mod stencil;
 mod support;
+mod vector_field;
 mod widened;
 
 pub use stencil::{checked_bilinear, checked_cubic};
@@ -91,6 +92,10 @@ use self::widened::{
 pub use self::rgb::{LuptonParams, lupton_rgb_f32, lupton_rgb_u8, render_lupton_rgb, render_rgb_bands};
 pub use self::scalar_color::{ScalarColorizer, colorize_f32_plane_rgba, formula_levels, rescale_byte};
 pub use self::single_band::render_single_band;
+pub use self::vector_field::{
+    DEFAULT_WIND_PNG_RANGE, EARTH_RADIUS_M, UvFrame, VectorAlgorithm, compute_kinematics, pack_wind_png_rgba,
+    rotate_uv_grid_to_earth,
+};
 pub use self::widened::{
     WidenedSampler, gdal_kernel_scale, kernel_widens, plan_widened_scale,
     sample_f64_kernel_widened, sample_kernel_widened, separable_axes, widened_kernel_radius,

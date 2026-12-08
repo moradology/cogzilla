@@ -245,6 +245,14 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         .aliases(&["topographic_openness"]).pydantic("Openness").bands(Some(1), Some(1)).range(0.0, 180.0).params(OPENNESS_PARAMS),
     AlgorithmDef::new(Id::Shadows, "shadows", "Solar Cast Shadows", "Calculate ray-marched solar terrain cast shadows and self-shadowing in [0, 1] (0=umbra, 1=sunlit).", Kind::Dem, Out::Fixed(St::Float32))
         .aliases(&["cast_shadows"]).pydantic("Shadows").bands(Some(1), Some(1)).range(0.0, 1.0).params(SHADOWS_PARAMS),
+    AlgorithmDef::new(Id::Divergence, "divergence", "Divergence", "Horizontal divergence (s^-1) of a 2-band (U, V) vector field, with spherical metric terms (uv_frame=auto|earth|grid).", Kind::VectorField, Out::Fixed(St::Float32))
+        .bands(Some(2), Some(1)),
+    AlgorithmDef::new(Id::Vorticity, "vorticity", "Vorticity", "Relative vorticity (s^-1) of a 2-band (U, V) vector field, with spherical metric terms (uv_frame=auto|earth|grid).", Kind::VectorField, Out::Fixed(St::Float32))
+        .bands(Some(2), Some(1)),
+    AlgorithmDef::new(Id::ShearStrain, "shear_strain", "Shear Strain", "Total deformation sqrt(stretching^2 + shearing^2) (s^-1) of a 2-band (U, V) vector field.", Kind::VectorField, Out::Fixed(St::Float32))
+        .bands(Some(2), Some(1)).min(0.0),
+    AlgorithmDef::new(Id::WindPng, "wind_png", "Wind PNG", "Pack earth-relative (U, V) into PNG red/green over rescale= ranges (default -50,50), blue 0, alpha 0 where missing.", Kind::VectorField, Out::Fixed(St::Uint8))
+        .bands(Some(2), Some(3)).range(0.0, 255.0),
 ];
 
 /// Canonical list of advertised algorithm names, derived from [`ALGORITHMS`].
@@ -256,6 +264,7 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[20].name, ALGORITHMS[21].name, ALGORITHMS[22].name, ALGORITHMS[23].name, ALGORITHMS[24].name,
     ALGORITHMS[25].name, ALGORITHMS[26].name, ALGORITHMS[27].name, ALGORITHMS[28].name, ALGORITHMS[29].name,
     ALGORITHMS[30].name, ALGORITHMS[31].name, ALGORITHMS[32].name, ALGORITHMS[33].name, ALGORITHMS[34].name,
+    ALGORITHMS[35].name, ALGORITHMS[36].name, ALGORITHMS[37].name, ALGORITHMS[38].name,
 ];
 
 #[cfg(test)]

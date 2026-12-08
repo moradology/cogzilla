@@ -324,6 +324,44 @@ async fn colormap_2d_paints_two_bands_and_plain_two_band_png_stays_400() {
 }
 
 #[tokio::test]
+async fn vector_field_algorithms_render_uv_tiles() {
+    // U = 10 m/s and V = 0 everywhere: a uniform zonal wind.
+    let values: Vec<f64> = (0..32).map(|i| if i < 16 { 10.0 } else { 0.0 }).collect();
+    let tif = TempTestFile::write_geotiff("uv", 4326, [-90.0, -45.0, 90.0, 45.0], 2, SampleType::Float32, &values, 4, 4);
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let tile = |ext: &str, q: &str| format!("/cog/tiles/WebMercatorQuad/0/0/0.{ext}?url={}&{q}", tif.url());
+    let ok = async |uri: String| {
+        let (status, hdrs, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {}", String::from_utf8_lossy(&body));
+        (hdrs[hyper::header::CONTENT_TYPE].to_str().unwrap().to_owned(), body)
+    };
+
+    for alg in ["divergence", "vorticity", "shear_strain"] {
+        let (ct, png) = ok(tile("png", &format!("algorithm={alg}&colormap_name=rdbu"))).await;
+        assert_eq!(ct, "image/png");
+        assert_eq!(cogzilla_codec::decode_png_rgba(&png).unwrap().0, 256);
+    }
+    let (_, npy) = ok(tile("npy", "algorithm=vorticity&uv_frame=grid")).await;
+    assert!(String::from_utf8_lossy(&npy[..128]).contains("(2, 256, 256)"));
+
+    let (_, png) = ok(tile("png", "algorithm=wind_png")).await;
+    let (w, _, rgba) = cogzilla_codec::decode_png_rgba(&png).unwrap();
+    assert_eq!(w, 256);
+    // Default range [-50, 50]: U = 10 → round(0.6 · 255) = 153, V = 0 → 128.
+    assert!(rgba.chunks_exact(4).any(|p| p == [153, 128, 0, 255]));
+    assert!(rgba.chunks_exact(4).filter(|p| p[3] != 255).all(|p| p == [0, 0, 0, 0]));
+    let (_, npy) = ok(tile("npy", "algorithm=wind_png")).await;
+    assert!(String::from_utf8_lossy(&npy[..128]).contains("(3, 256, 256)"));
+
+    let status = |uri: String| { let engine = &engine; async move { send_req(engine, Method::GET, &uri, b"", &[]).await.0 } };
+    assert_eq!(status(tile("png", "algorithm=vorticity&uv_frame=bogus")).await, StatusCode::UNPROCESSABLE_ENTITY);
+    let one = TempTestFile::write_geotiff("u_only", 4326, [-90.0, -45.0, 90.0, 45.0], 1, SampleType::Float32, &values[..16], 4, 4);
+    let one = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={}&algorithm=vorticity", one.url());
+    assert_eq!(status(one).await, StatusCode::BAD_REQUEST);
+    assert_eq!(status(tile("jpg", "algorithm=wind_png")).await, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn colormaps_2d_routes_list_and_draw_legends() {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
     let (status, _, body) = send_req(&engine, Method::GET, "/colorMaps2d", b"", &[]).await;

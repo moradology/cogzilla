@@ -191,6 +191,12 @@ impl Paint {
 /// Paint a rendered 2-band `.npy` with its validity mask plane (`return_mask=true`, so
 /// `[x, y, mask]` band-major `f32`) through `paint`, as `pixels` RGBA8 pixels.
 pub fn paint_masked_npy(npy: &[u8], pixels: usize, paint: &Paint) -> Result<Vec<u8>, crate::TilerError> {
+    let values = masked_npy_planes(npy, pixels)?;
+    Ok(paint.rgba(&Selected { bands: 2, values }, pixels))
+}
+
+/// The two `pixels`-long channels of a 2-band masked `.npy`, `NaN` where the mask is unset.
+pub fn masked_npy_planes(npy: &[u8], pixels: usize) -> Result<Vec<f32>, crate::TilerError> {
     let bad = || crate::TilerError::NotImplemented("2-band render did not produce a masked .npy".into());
     let data_at = match npy.get(6) {
         Some(1) => 10 + usize::from(u16::from_le_bytes(npy.get(8..10).ok_or_else(bad)?.try_into().map_err(|_| bad())?)),
@@ -206,12 +212,11 @@ pub fn paint_masked_npy(npy: &[u8], pixels: usize, paint: &Paint) -> Result<Vec<
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     let (values, mask) = floats.split_at(pixels * 2);
-    let values = values
+    Ok(values
         .iter()
         .enumerate()
         .map(|(i, &v)| if mask[i % pixels] == 0.0 { f32::NAN } else { v })
-        .collect();
-    Ok(paint.rgba(&Selected { bands: 2, values }, pixels))
+        .collect())
 }
 
 /// Paint a composited [`Selected`] raster into an RGBA byte buffer using `bands`, optional
