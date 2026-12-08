@@ -37,15 +37,12 @@ from rasterio.transform import from_bounds
 from rasterio.warp import transform_bounds
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oracle_lib import lonlat_to_tile, measure_images, time_request, wait_ready, write_cog
+from oracle_lib import lonlat_to_tile, measure_images, pick_distinct_ports, time_request, wait_ready, write_cog
 
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS_DIR = ROOT / "benches" / "fixtures" / "parity_corpus"
 RESULTS_DIR = ROOT / "benches" / "results"
 COGZILLA_BIN = ROOT / "target" / "release" / "cogzilla-server"
-
-PORT_CW = 18811
-PORT_TT = 18812
 
 
 @dataclass
@@ -329,8 +326,12 @@ def main():
         "app.include_router(TilerFactory().router, prefix='/cog')\n"
     )
 
+    cw_override = int(os.environ["COGZILLA_PORT"]) if os.environ.get("COGZILLA_PORT") else None
+    tt_override = int(os.environ["TITILER_PORT"]) if os.environ.get("TITILER_PORT") else None
+    port_cw, port_tt = pick_distinct_ports(2, overrides=(cw_override, tt_override))
+
     cw_proc = subprocess.Popen(
-        [str(COGZILLA_BIN), "--bind", f"127.0.0.1:{PORT_CW}", "--cache-mb", "512"],
+        [str(COGZILLA_BIN), "--bind", f"127.0.0.1:{port_cw}", "--cache-mb", "512"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -339,7 +340,7 @@ def main():
     tt_proc = subprocess.Popen(
         [
             sys.executable, "-m", "uvicorn", "_titiler_gauntlet_app:app",
-            "--app-dir", str(RESULTS_DIR), "--host", "127.0.0.1", "--port", str(PORT_TT),
+            "--app-dir", str(RESULTS_DIR), "--host", "127.0.0.1", "--port", str(port_tt),
             "--workers", "1", "--log-level", "error",
         ],
         env=tt_env,
@@ -348,11 +349,11 @@ def main():
     )
 
     try:
-        wait_ready(f"http://127.0.0.1:{PORT_CW}/healthz")
-        wait_ready(f"http://127.0.0.1:{PORT_TT}/openapi.json")
+        wait_ready(f"http://127.0.0.1:{port_cw}/healthz", proc=cw_proc)
+        wait_ready(f"http://127.0.0.1:{port_tt}/openapi.json", proc=tt_proc)
 
-        cw_base = f"http://127.0.0.1:{PORT_CW}"
-        tt_base = f"http://127.0.0.1:{PORT_TT}"
+        cw_base = f"http://127.0.0.1:{port_cw}"
+        tt_base = f"http://127.0.0.1:{port_tt}"
 
         hdr = f"{'Case':32s} | {'Cat':10s} | {'Info':6s} | {'Point':9s} | {'Stats':9s} | {'Mask%':6s} | {'MAE':5s} | {'PSNR':7s} | {'CW ms':6s} | {'TT ms':6s} | {'Speed':6s} | Status"
         print(hdr)

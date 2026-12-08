@@ -41,11 +41,12 @@ from oracle_lib import (
     compare_images,
     compare_npy,
     compare_wmts_xml,
+    ensure_dtype_fixtures as _ensure_dtype_fixtures,
     geometry_stats_checks,
+    pick_distinct_ports,
     require_nonzero_cases,
     time_request,
     wait_ready,
-    write_cog,
 )
 
 
@@ -53,9 +54,6 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "benches" / "fixtures"
 RESULTS = ROOT / "benches" / "results"
 COGZILLA_BIN = ROOT / "target" / "release" / "cogzilla-server"
-
-PORT_CW = 18801
-PORT_TT = 18802
 
 # Family registry (#450): every route family cogzilla serves, its prefix, whether it runs
 # by default, and any optional reference dependency required on the TiTiler side.
@@ -188,45 +186,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=str(RESULTS / "titiler_diff_oracle.json"),
         help="Path to write JSON summary report",
     )
+    parser.add_argument(
+        "--port-cw",
+        type=int,
+        default=None,
+        help="Port for cogzilla-server (default: COGZILLA_PORT env or dynamically picked free port)",
+    )
+    parser.add_argument(
+        "--port-tt",
+        type=int,
+        default=None,
+        help="Port for TiTiler (default: TITILER_PORT env or dynamically picked free port)",
+    )
     return parser.parse_args(argv)
 
 
 def ensure_dtype_fixtures() -> dict[str, tuple[str, str]]:
     """Generate 1024x1024 DEFLATE COG fixtures for ALL 8 standard GDAL numeric dtypes."""
-    out_dir = FIXTURES / "dtypes"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    y = np.linspace(0.0, 4.0 * np.pi, 1024, dtype=np.float64)[:, None]
-    x = np.linspace(0.0, 4.0 * np.pi, 1024, dtype=np.float64)[None, :]
-    norm = 0.5 + 0.45 * np.sin(x * 0.9) * np.cos(y * 0.7)  # [0.05, 0.95]
-    transform = from_bounds(-13650000.0, 4500000.0, -13550000.0, 4600000.0, 1024, 1024)
-    crs = CRS.from_epsg(3857)
-
-    specs = [
-        ("uint8", (norm * 240 + 5).astype(np.uint8), 2, "0,255"),
-        ("int8", (norm * 200 - 100).astype(np.int8), 2, "-100,100"),
-        ("uint16", (norm * 50000 + 1000).astype(np.uint16), 2, "0,60000"),
-        ("int16", (norm * 20000 - 10000).astype(np.int16), 2, "-10000,10000"),
-        ("uint32", (norm * 100000 + 500).astype(np.uint32), 2, "0,110000"),
-        ("int32", (norm * 100000 - 50000).astype(np.int32), 2, "-50000,50000"),
-        ("float32", (norm * 1000.0).astype(np.float32), 3, "0,1000"),
-        ("float64", (norm * 1000.0).astype(np.float64), 3, "0,1000"),
-    ]
-    paths = {}
-    for dtype_name, arr, pred, rescale in specs:
-        p = out_dir / f"dtype_{dtype_name}.tif"
-        write_cog(
-            p,
-            arr,
-            crs,
-            transform=transform,
-            dtype=dtype_name,
-            compress="DEFLATE",
-            predictor=pred,
-            blocksize=512,
-            overwrite=False,
-        )
-        paths[dtype_name] = (str(p.resolve()), rescale)
-    return paths
+    return _ensure_dtype_fixtures(FIXTURES / "dtypes")
 
 
 def check_error_status(kind: str, cw_status: int, tt_status: int) -> tuple[bool, str]:
@@ -333,7 +310,9 @@ def evaluate_response(kind: str, path: str, r_cw: object, r_tt: object) -> tuple
     if kind == "png":
         return compare_images(r_cw.content, r_tt.content)
     if kind == "png_mask":
-        return compare_images(r_cw.content, r_tt.content, min_mask_pct=99.0, min_psnr=0.0)
+        # Hillshade border pixels can differ slightly at buffer=0, but RGB pixel content must
+        # still pass a real PSNR floor alongside the 99% alpha mask check (#950).
+        return compare_images(r_cw.content, r_tt.content, min_mask_pct=99.0, min_psnr=15.0)
     if kind == "png_loose":
         return compare_images(r_cw.content, r_tt.content, min_mask_pct=98.0, min_psnr=15.0)
     if kind == "geotiff_warped":
@@ -634,8 +613,16 @@ def main(argv: list[str] | None = None):
     tt_app = RESULTS / "_titiler_oracle_app.py"
     tt_app.write_text("\n".join(app_lines) + "\n")
 
+    cw_override = args.port_cw if args.port_cw is not None else (
+        int(os.environ["COGZILLA_PORT"]) if os.environ.get("COGZILLA_PORT") else None
+    )
+    tt_override = args.port_tt if args.port_tt is not None else (
+        int(os.environ["TITILER_PORT"]) if os.environ.get("TITILER_PORT") else None
+    )
+    port_cw, port_tt = pick_distinct_ports(2, overrides=(cw_override, tt_override))
+
     cw_proc = subprocess.Popen(
-        [str(COGZILLA_BIN), "--bind", f"127.0.0.1:{PORT_CW}", "--cache-mb", "512"],
+        [str(COGZILLA_BIN), "--bind", f"127.0.0.1:{port_cw}", "--cache-mb", "512"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -658,7 +645,7 @@ def main(argv: list[str] | None = None):
             "--host",
             "127.0.0.1",
             "--port",
-            str(PORT_TT),
+            str(port_tt),
             "--workers",
             "1",
             "--log-level",
@@ -670,9 +657,9 @@ def main(argv: list[str] | None = None):
     )
 
     try:
-        wait_ready(f"http://127.0.0.1:{PORT_CW}/healthz")
+        wait_ready(f"http://127.0.0.1:{port_cw}/healthz", proc=cw_proc)
         try:
-            wait_ready(f"http://127.0.0.1:{PORT_TT}/openapi.json")
+            wait_ready(f"http://127.0.0.1:{port_tt}/openapi.json", proc=tt_proc)
         except Exception:
             tt_stderr_file.flush()
             if tt_stderr_path.exists():
@@ -686,8 +673,8 @@ def main(argv: list[str] | None = None):
         sat = str((FIXTURES / "satellite_utm10n_rgb_zstd_p3.tif").resolve())
         merc = str((FIXTURES / "mercator_4k_zstd_p3.tif").resolve())
         stac_item = str((FIXTURES / "landsat_c2_stac.json").resolve())
-        cw_base = f"http://127.0.0.1:{PORT_CW}"
-        tt_base = f"http://127.0.0.1:{PORT_TT}"
+        cw_base = f"http://127.0.0.1:{port_cw}"
+        tt_base = f"http://127.0.0.1:{port_tt}"
 
         poly_feature = {
             "type": "Feature",
@@ -897,8 +884,8 @@ def main(argv: list[str] | None = None):
             ("ERR /stac/info missing assets -> 400/422", "GET", f"/stac/info?url={stac_item}", None, "status_in:400,422"),
             ("ERR /colorMaps/nonexistent -> 404/422", "GET", "/colorMaps/nonexistent_cmap_xyz", None, "status_in:404,422"),
             ("ERR /algorithms/nonexistent -> 404/422", "GET", "/algorithms/nonexistent_alg_xyz", None, "status_in:404,422"),
-            # Intentionally open 4xx: colormap on multi-band RGB is rejected by both servers with a 4xx.
-            ("ERR /cog/tiles 3-band RGB + colormap_name -> 4xx", "GET", f"/cog/tiles/WebMercatorQuad/12/652/1583.png?url={sat}&bidx=1&bidx=2&bidx=3&colormap_name=viridis", None, "status_4xx"),
+            # Multi-band RGB + colormap_name: cogzilla returns 400 (BadRequest), TiTiler returns 400 or 422.
+            ("ERR /cog/tiles 3-band RGB + colormap_name -> 400/422", "GET", f"/cog/tiles/WebMercatorQuad/12/652/1583.png?url={sat}&bidx=1&bidx=2&bidx=3&colormap_name=viridis", None, "status_in:400,422"),
         ]
 
         # ALL 8 GDAL numeric data types

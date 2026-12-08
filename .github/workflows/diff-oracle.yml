@@ -36,7 +36,7 @@ jobs:
       (contains(github.event.pull_request.labels.*.name, 'run-oracle') &&
        (github.event.action != 'labeled' || github.event.label.name == 'run-oracle'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -65,6 +65,11 @@ jobs:
           benches/.venv/bin/python benches/generate_landsat_sar_fixtures.py
           benches/.venv/bin/python -c "import sys; sys.path.insert(0, 'benches'); import parity_gauntlet; parity_gauntlet.build_corpus()"
 
+      - name: Install Mesa Lavapipe Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+
       - name: Build cogzilla-server (release)
         run: cargo build --release --locked -p cogzilla-server
 
@@ -80,12 +85,25 @@ jobs:
             --json-out benches/results/titiler_diff_oracle.json \
             | tee benches/results/titiler_diff_oracle.txt
 
-      - name: "Run Adversarial Differential Oracle (1,566 checks: 1,269 vs TiTiler / 297 structural)"
+      - name: "Run Adversarial Differential Oracle with CPU-vs-GPU Lavapipe parity (1,566 checks: 1,269 vs TiTiler / 297 structural)"
+        env:
+          WGPU_BACKEND: vulkan
+          LP_NUM_THREADS: "1"
+          MESA_SHADER_CACHE_DISABLE: "true"
+          COGZILLA_ALLOW_SOFTWARE_GPU: "1"
+          COGZILLA_GPU_POLICY: always
         run: |
-          set -o pipefail
+          set -euo pipefail
+          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)"
+          if [[ -z "$LVP_ICD" || ! -f "$LVP_ICD" ]]; then
+            echo "::error::Lavapipe ICD JSON not found in /usr/share/vulkan/icd.d/" >&2
+            exit 1
+          fi
+          export VK_DRIVER_FILES="$LVP_ICD"
+          export VK_ICD_FILENAMES="$LVP_ICD"
           mkdir -p benches/results
           benches/.venv/bin/python benches/adversarial_diff_oracle.py \
-            --cpu-only \
+            --check-cpu-vs-gpu \
             --cogzilla-bin target/release/cogzilla-server \
             --json-out benches/results/adversarial_diff_oracle.json \
             | tee benches/results/adversarial_diff_oracle.txt

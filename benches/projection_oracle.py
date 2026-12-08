@@ -32,11 +32,10 @@ from rasterio.transform import from_origin
 from rasterio.warp import transform
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oracle_lib import wait_ready
+from oracle_lib import pick_free_port, wait_ready
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "target" / "release" / "cogzilla-server"
-PORT = 18811
 SIZE = 512
 
 # (label, CRS definition, lon, lat of raster centre, pixel size in CRS units)
@@ -156,14 +155,19 @@ def main() -> int:
     if "--keep" in sys.argv:
         keep = Path(sys.argv[sys.argv.index("--keep") + 1])
         keep.mkdir(parents=True, exist_ok=True)
+    port = (
+        int(sys.argv[sys.argv.index("--port") + 1])
+        if "--port" in sys.argv
+        else (int(os.environ["COGZILLA_PORT"]) if os.environ.get("COGZILLA_PORT") else pick_free_port())
+    )
     tmp = keep or Path(tempfile.mkdtemp(prefix="cogzilla-proj-"))
 
     env = dict(os.environ)
     env.pop("COGZILLA_ALLOWED_URL_PREFIXES", None)
     srv = subprocess.Popen(
-        [str(BIN), "--bind", f"127.0.0.1:{PORT}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env
+        [str(BIN), "--bind", f"127.0.0.1:{port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env
     )
-    base = f"http://127.0.0.1:{PORT}"
+    base = f"http://127.0.0.1:{port}"
     client = httpx.Client(timeout=30)
 
     rng = np.random.default_rng(7)
@@ -171,7 +175,7 @@ def main() -> int:
     server_errors = 0
     print(f"{'CRS':44s} {'result':9s} detail")
     try:
-        wait_ready(f"{base}/healthz", timeout_s=5.0, client=client)
+        wait_ready(f"{base}/healthz", timeout_s=5.0, client=client, proc=srv)
         for i, (label, crs_def, lon, lat, res) in enumerate(CASES):
             path = tmp / f"case_{i:02d}.tif"
             try:
