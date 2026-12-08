@@ -4,18 +4,18 @@
 
 /// A regular lon/lat grid of horizontal offsets (in degrees) from a source datum to WGS84.
 ///
-/// `west_deg` / `north_deg` locate pixel `(0, 0)` as in the GeoTIFF tiepoint: its centre for
+/// [`Self::west_deg`] / [`Self::north_deg`] locate pixel `(0, 0)` as in the GeoTIFF tiepoint: its centre for
 /// `PixelIsPoint`, its outer corner for `PixelIsArea`. Offsets are stored east- and
 /// north-positive in degrees, whatever the file's units and sign convention were.
 #[derive(Clone)]
 pub struct ShiftGrid {
-    pub west_deg: f64,
-    pub north_deg: f64,
-    pub step_lon_deg: f64,
-    pub step_lat_deg: f64,
-    pub width: usize,
-    pub height: usize,
-    pub pixel_is_point: bool,
+    west_deg: f64,
+    north_deg: f64,
+    step_lon_deg: f64,
+    step_lat_deg: f64,
+    width: usize,
+    height: usize,
+    pixel_is_point: bool,
     dlon_deg: Vec<f64>,
     dlat_deg: Vec<f64>,
     id: u64,
@@ -43,6 +43,7 @@ impl PartialEq for ShiftGrid {
 impl ShiftGrid {
     const MAX_INVERSE_ITERS: usize = 10;
     const INVERSE_TOL_DEG: f64 = 1e-12;
+    const INVERSE_CHECK_DEG: f64 = 1e-10;
 
     /// Build a grid from row-major (north to south) east/north offsets in degrees. Returns
     /// `None` unless the grid is at least 2×2, steps are finite and positive, and both offset
@@ -107,12 +108,64 @@ impl ShiftGrid {
         self.id
     }
 
-    /// Fractional column of `lon_deg`, wrapping by ±360° into the grid's longitude span.
+    #[inline]
+    pub fn west_deg(&self) -> f64 {
+        self.west_deg
+    }
+
+    #[inline]
+    pub fn north_deg(&self) -> f64 {
+        self.north_deg
+    }
+
+    #[inline]
+    pub fn step_lon_deg(&self) -> f64 {
+        self.step_lon_deg
+    }
+
+    #[inline]
+    pub fn step_lat_deg(&self) -> f64 {
+        self.step_lat_deg
+    }
+
+    #[inline]
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    #[inline]
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    #[inline]
+    pub fn pixel_is_point(&self) -> bool {
+        self.pixel_is_point
+    }
+
+    /// Whether the columns tile the full 360° without a duplicated closing column, so the last
+    /// column interpolates back to the first.
+    #[inline]
+    fn periodic(&self) -> bool {
+        (self.width as f64 * self.step_lon_deg - 360.0).abs() < 1e-6
+    }
+
+    #[inline]
+    fn half(&self) -> f64 {
+        if self.pixel_is_point { 0.0 } else { 0.5 }
+    }
+
+    /// Fractional column of `lon_deg`, wrapping by ±360° into the grid's longitude span
+    /// (`0..width` for periodic grids, else nominally `0..=width - 1`).
     fn col(&self, lon_deg: f64) -> f64 {
-        let half = if self.pixel_is_point { 0.0 } else { 0.5 };
-        let at = |lon: f64| (lon - self.west_deg) / self.step_lon_deg - half;
-        let last = (self.width - 1) as f64;
+        let at = |lon: f64| (lon - self.west_deg) / self.step_lon_deg - self.half();
         let c = at(lon_deg);
+        if self.periodic() {
+            let w = self.width as f64;
+            let r = c.rem_euclid(w);
+            return if r >= w { 0.0 } else { r };
+        }
+        let last = (self.width - 1) as f64;
         if c < 0.0 {
             let w = at(lon_deg + 360.0);
             if w <= last {
@@ -133,20 +186,27 @@ impl ShiftGrid {
         if !lon_deg.is_finite() || !lat_deg.is_finite() {
             return None;
         }
-        let half = if self.pixel_is_point { 0.0 } else { 0.5 };
         let col = self.col(lon_deg);
-        let row = (self.north_deg - lat_deg) / self.step_lat_deg - half;
+        let row = (self.north_deg - lat_deg) / self.step_lat_deg - self.half();
         const EPS: f64 = 1e-9;
-        let (last_c, last_r) = ((self.width - 1) as f64, (self.height - 1) as f64);
+        let periodic = self.periodic();
+        let last_c = if periodic { self.width as f64 } else { (self.width - 1) as f64 };
+        let last_r = (self.height - 1) as f64;
         if !(-EPS..=last_c + EPS).contains(&col) || !(-EPS..=last_r + EPS).contains(&row) {
             return None;
         }
         let (col, row) = (col.clamp(0.0, last_c), row.clamp(0.0, last_r));
-        let c0 = (col.floor() as usize).min(self.width - 2);
+        let (c0, c1) = if periodic {
+            let c0 = (col.floor() as usize).min(self.width - 1);
+            (c0, (c0 + 1) % self.width)
+        } else {
+            let c0 = (col.floor() as usize).min(self.width - 2);
+            (c0, c0 + 1)
+        };
         let r0 = (row.floor() as usize).min(self.height - 2);
         let (fx, fy) = (col - c0 as f64, row - r0 as f64);
-        let i = r0 * self.width + c0;
-        let idx = [i, i + 1, i + self.width, i + self.width + 1];
+        let (top, bot) = (r0 * self.width, (r0 + 1) * self.width);
+        let idx = [top + c0, top + c1, bot + c0, bot + c1];
         let w = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
         let interp = |v: &[f64]| -> Option<f64> {
             let mut acc = 0.0;
@@ -169,20 +229,45 @@ impl ShiftGrid {
         Some((lon_deg + dlon, lat_deg + dlat))
     }
 
+    /// Clamp a point into the grid's sampling domain (longitude only for non-periodic grids).
+    fn clamp_to_domain(&self, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
+        let col = self.col(lon_deg);
+        let lon = if self.periodic() {
+            lon_deg
+        } else {
+            let c = col.clamp(0.0, (self.width - 1) as f64);
+            lon_deg + (c - col) * self.step_lon_deg
+        };
+        let half = self.half();
+        let top = self.north_deg - half * self.step_lat_deg;
+        let bottom = top - (self.height - 1) as f64 * self.step_lat_deg;
+        (lon, lat_deg.clamp(bottom, top))
+    }
+
     /// Target (WGS84) → source datum degrees by fixed-point iteration on [`Self::forward`].
+    ///
+    /// Iterates are kept inside the grid so targets just past its edge still resolve. Returns
+    /// `None` unless the iteration converges to a source point whose forward shift reproduces
+    /// the target.
     pub fn inverse(&self, lon_deg: f64, lat_deg: f64) -> Option<(f64, f64)> {
-        let (mut lon, mut lat) = (lon_deg, lat_deg);
+        if !lon_deg.is_finite() || !lat_deg.is_finite() {
+            return None;
+        }
+        let (mut lon, mut lat) = self.clamp_to_domain(lon_deg, lat_deg);
         for _ in 0..Self::MAX_INVERSE_ITERS {
             let (dlon, dlat) = self.sample(lon, lat)?;
-            let (nlon, nlat) = (lon_deg - dlon, lat_deg - dlat);
-            let done = (nlon - lon).abs() < Self::INVERSE_TOL_DEG
-                && (nlat - lat).abs() < Self::INVERSE_TOL_DEG;
+            let (nlon, nlat) = self.clamp_to_domain(lon_deg - dlon, lat_deg - dlat);
+            let done = (nlon - lon).abs() <= Self::INVERSE_TOL_DEG
+                && (nlat - lat).abs() <= Self::INVERSE_TOL_DEG;
             (lon, lat) = (nlon, nlat);
             if done {
-                break;
+                let (fl, ft) = self.forward(lon, lat)?;
+                let ok = (fl - lon_deg).abs() <= Self::INVERSE_CHECK_DEG
+                    && (ft - lat_deg).abs() <= Self::INVERSE_CHECK_DEG;
+                return ok.then_some((lon, lat));
             }
         }
-        Some((lon, lat))
+        None
     }
 }
 

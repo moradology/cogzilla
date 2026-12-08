@@ -59,13 +59,13 @@ pub const PUBLIC_URL_ENV: &str = "COGZILLA_PUBLIC_URL";
 /// `*/viewer`, and `f=html` representations), returning `404 Not Found` while keeping
 /// `/openapi.json`, `/healthz`, and all raster/API endpoints active (default `false`).
 pub const DISABLE_HTML_UI_ENV: &str = "COGZILLA_DISABLE_HTML_UI";
-/// Base cross-request remote range coalescing idle window in milliseconds (`0` disables; server
-/// default `3`, clamped to `0..=25`).
 /// Directory that relative [`DATUM_GRIDS_ENV`] files resolve against (#789).
 pub const PROJ_DATA_ENV: &str = "COGZILLA_PROJ_DATA";
 /// Comma-separated `EPSG=file` PROJ GeoTIFF horizontal shift grids, e.g.
 /// `4267=us_noaa_conus.tif,4283=au_icsm_GDA94_GDA2020_conformal.tif` (#789).
 pub const DATUM_GRIDS_ENV: &str = "COGZILLA_DATUM_GRIDS";
+/// Base cross-request remote range coalescing idle window in milliseconds (`0` disables; server
+/// default `3`, clamped to `0..=25`).
 pub const RANGE_COALESCE_MS_ENV: &str = cogzilla_tiler::RANGE_COALESCE_MS_ENV;
 /// Maximum adaptive cross-request remote range coalescing hold window in milliseconds (server
 /// default `10`, clamped to `range_coalesce_ms..=50`; `0` when coalescing is disabled).

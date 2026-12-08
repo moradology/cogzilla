@@ -11,23 +11,41 @@ const H: u32 = 3;
 /// 4×3 2-band f32 GTG at 0.25° from (-100 W, 40 N); band 0 is latitude, band 1 longitude.
 /// Arc-second offsets: lat = 36·(col+1), lon = -72·(row+1).
 fn gtg(raster_type: u16, units: [&str; 2], descs: [&str; 2], page: bool) -> Vec<u8> {
+    gtg_with(raster_type, "UNIT", units, descs, "", None, page)
+}
+
+/// [`gtg`] with the unit metadata key, extra dataset-level items, and a `GDAL_NODATA` value.
+fn gtg_with(
+    raster_type: u16,
+    unit_key: &str,
+    units: [&str; 2],
+    descs: [&str; 2],
+    extra: &str,
+    nodata: Option<&str>,
+    page: bool,
+) -> Vec<u8> {
     let xml = format!(
-        "<GDALMetadata><Item name=\"TYPE\">HORIZONTAL_OFFSET</Item>\
+        "<GDALMetadata><Item name=\"TYPE\">HORIZONTAL_OFFSET</Item>{extra}\
          <Item name=\"DESCRIPTION\" sample=\"0\" role=\"description\">{}</Item>\
-         <Item name=\"UNIT\" sample=\"0\">{}</Item>\
+         <Item name=\"{unit_key}\" sample=\"0\">{}</Item>\
          <Item name=\"DESCRIPTION\" sample=\"1\" role=\"description\">{}</Item>\
-         <Item name=\"UNIT\" sample=\"1\">{}</Item></GDALMetadata>",
+         <Item name=\"{unit_key}\" sample=\"1\">{}</Item></GDALMetadata>",
         descs[0], units[0], descs[1], units[1]
     );
-    let px: Vec<f32> = (0..H)
+    let mut px: Vec<f32> = (0..H)
         .flat_map(|r| (0..W).flat_map(move |c| [36.0 * (c + 1) as f32, -72.0 * (r + 1) as f32]))
         .collect();
+    if nodata.is_some() {
+        px[2 * (W as usize + 1)] = -9999.0; // latitude band at (col 1, row 1)
+    }
     let keys: Vec<u8> = [1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, raster_type, 2048, 0, 1, 4267]
         .iter()
         .flat_map(|v: &u16| v.to_le_bytes())
         .collect();
     let build = || {
-        RawTiffBuilder::new(W, H)
+        let b = RawTiffBuilder::new(W, H);
+        let b = match nodata { Some(nd) => b.nodata(nd), None => b };
+        b
             .bands(2)
             .bps(32)
             .sample_format(3)
@@ -50,8 +68,8 @@ fn assert_shift(got: (f64, f64), want: (f64, f64)) {
 #[test]
 fn loads_bands_by_description_not_position() {
     let area = load_gtg_horizontal_grid(&gtg(1, ARCSEC, LAT_LON, false)).unwrap();
-    assert!(!area.pixel_is_point);
-    assert_eq!((area.west_deg, area.north_deg, area.width, area.height), (-100.0, 40.0, 4, 3));
+    assert!(!area.pixel_is_point());
+    assert_eq!((area.west_deg(), area.north_deg(), area.width(), area.height()), (-100.0, 40.0, 4, 3));
     // Centre of pixel (col 1, row 2): lat +72", lon -216".
     let (lon, lat) = (-100.0 + 1.5 * 0.25, 40.0 - 2.5 * 0.25);
     assert_shift(area.sample(lon, lat).unwrap(), (-216.0 / 3600.0, 72.0 / 3600.0));
@@ -59,11 +77,44 @@ fn loads_bands_by_description_not_position() {
 
     // PixelIsPoint: the tiepoint is pixel (0, 0)'s centre.
     let point = load_gtg_horizontal_grid(&gtg(2, ARCSEC, LAT_LON, false)).unwrap();
-    assert!(point.pixel_is_point);
+    assert!(point.pixel_is_point());
     assert_shift(point.sample(-100.0, 40.0).unwrap(), (-72.0 / 3600.0, 36.0 / 3600.0));
 
     let deg = load_gtg_horizontal_grid(&gtg(1, ["degrees", "arc-seconds"], LAT_LON, false)).unwrap();
     assert_shift(deg.sample(lon, lat).unwrap(), (-216.0 / 3600.0, 72.0));
+}
+
+#[test]
+fn reads_proj_unittype_key() {
+    let (lon, lat) = (-100.0 + 1.5 * 0.25, 40.0 - 2.5 * 0.25);
+    let g = load_gtg_horizontal_grid(&gtg_with(1, "UNITTYPE", ["degree", "arc-second"], LAT_LON, "", None, false))
+        .unwrap();
+    assert_shift(g.sample(lon, lat).unwrap(), (-216.0 / 3600.0, 72.0));
+}
+
+#[test]
+fn masks_gdal_nodata_before_scaling() {
+    let g = load_gtg_horizontal_grid(&gtg_with(1, "UNIT", ARCSEC, LAT_LON, "", Some("-9999"), false)).unwrap();
+    // Pixel (1, 1) centre and a point interpolating from it.
+    assert!(g.sample(-100.0 + 1.5 * 0.25, 40.0 - 1.5 * 0.25).is_none());
+    assert!(g.sample(-100.0 + 1.75 * 0.25, 40.0 - 1.25 * 0.25).is_none());
+    assert!(g.sample(-100.0 + 3.5 * 0.25, 40.0 - 2.5 * 0.25).is_some());
+}
+
+#[test]
+fn checks_target_crs() {
+    let load = |extra: &str| load_gtg_horizontal_grid(&gtg_with(1, "UNIT", ARCSEC, LAT_LON, extra, None, false));
+    let item = |k: &str, v: &str| format!("<Item name=\"{k}\">{v}</Item>");
+    for ok in ["4326", "4979", "4269", "4258", "7844"] {
+        assert!(load(&item("target_crs_epsg_code", ok)).is_ok(), "{ok}");
+    }
+    assert!(load(&item("target_crs_wkt", "GEOGCRS[&quot;WGS 84&quot;]")).is_ok());
+    for bad in [item("target_crs_epsg_code", "4267"), item("target_crs_wkt", "GEOGCRS[&quot;NAD27&quot;]")] {
+        match load(&bad) {
+            Err(TilerError::BadRequest(m)) => assert!(m.contains("target_crs"), "{m}"),
+            other => panic!("expected BadRequest for {bad}, got {other:?}"),
+        }
+    }
 }
 
 #[test]

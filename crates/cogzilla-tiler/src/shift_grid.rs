@@ -22,9 +22,11 @@ fn bad(msg: impl std::fmt::Display) -> TilerError {
 /// radians are normalised to east/north-positive degrees.
 pub fn load_gtg_horizontal_grid(bytes: &[u8]) -> Result<ShiftGrid, TilerError> {
     let index = cogzilla_tiff::parse_cog(bytes).map_err(bad)?;
-    if index.ifds.len() != 1 || has_subgrids(bytes, &index).unwrap_or(true) {
+    let main_ifd = read_main_ifd(bytes, &index).ok_or_else(|| bad("unreadable IFD"))?;
+    if index.ifds.len() != 1 || main_ifd.has_subgrids {
         return Err(bad("files with several subgrids are not supported"));
     }
+    check_target_crs(main_ifd.gdal_metadata.as_deref())?;
     let ifd = &index.ifds[0];
     let t = ifd.pixel_to_crs;
     if index.georef != Georef::Affine || t.b != 0.0 || t.d != 0.0 || t.a <= 0.0 || t.e >= 0.0 {
@@ -48,7 +50,8 @@ pub fn load_gtg_horizontal_grid(bytes: &[u8]) -> Result<ShiftGrid, TilerError> {
         index.band_metadata.get(b)?.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.trim())
     };
     let to_deg = |b: usize| -> Result<f64, TilerError> {
-        match meta(b, "UNIT").map(str::to_ascii_lowercase).as_deref() {
+        let unit = meta(b, "UNITTYPE").or_else(|| meta(b, "UNIT"));
+        match unit.map(str::to_ascii_lowercase).as_deref() {
             None | Some("arc-second" | "arc-seconds" | "arcsec") => Ok(1.0 / 3600.0),
             Some("degree" | "degrees") => Ok(1.0),
             Some("radian" | "radians") => Ok(1f64.to_degrees()),
@@ -63,10 +66,17 @@ pub fn load_gtg_horizontal_grid(bytes: &[u8]) -> Result<ShiftGrid, TilerError> {
     let (lat_k, lon_k) = (to_deg(lat_b)?, west_sign * to_deg(lon_b)?);
 
     let mut planes = decode_planes(bytes, ifd)?;
+    // A finite GDAL_NODATA sentinel marks holes; mask it before scaling so it never becomes a
+    // shift. Float32 samples compare at f32 precision, as GDAL does.
+    let nodata = index.nodata_f64.or(index.nodata.map(f64::from)).filter(|v| v.is_finite());
+    let f32_samples = ifd.sample_type == SampleType::Float32;
+    let is_nodata = |v: f64| {
+        nodata.is_some_and(|nd| v == nd || (f32_samples && (v as f32) == (nd as f32)))
+    };
     let scaled = |b: usize, k: f64, plane: Vec<f64>| -> Vec<f64> {
         let s = index.scales_f64.get(b).copied().unwrap_or(1.0);
         let o = index.offsets_f64.get(b).copied().unwrap_or(0.0);
-        plane.into_iter().map(|v| (v * s + o) * k).collect()
+        plane.into_iter().map(|v| if is_nodata(v) { f64::NAN } else { (v * s + o) * k }).collect()
     };
     let dlat = scaled(lat_b, lat_k, std::mem::take(&mut planes[lat_b]));
     let dlon = scaled(lon_b, lon_k, std::mem::take(&mut planes[lon_b]));
@@ -88,9 +98,70 @@ pub fn load_gtg_horizontal_grid(bytes: &[u8]) -> Result<ShiftGrid, TilerError> {
     .ok_or_else(|| bad("grid must be at least 2×2 with finite geometry"))
 }
 
-/// Whether the first IFD chains to another IFD or carries `SubIFDs` (tag 330), the layouts
-/// PROJ uses for multi-grid files. `None` when the IFD cannot be read.
-fn has_subgrids(bytes: &[u8], index: &CogIndex) -> Option<bool> {
+/// Target CRS EPSG codes accepted as WGS84 for this WGS84-target shift model.
+const WGS84_TARGETS: [u32; 5] = [4326, 4979, 4269, 4258, 7844];
+
+/// Reject grids whose dataset-level `target_crs_epsg_code` / `target_crs_wkt` is not WGS84 (or
+/// a WGS84-equivalent realisation); an absent target is accepted.
+fn check_target_crs(xml: Option<&str>) -> Result<(), TilerError> {
+    let Some(xml) = xml else { return Ok(()) };
+    if let Some(code) = dataset_item(xml, "target_crs_epsg_code") {
+        return match code.trim().parse::<u32>() {
+            Ok(c) if WGS84_TARGETS.contains(&c) => Ok(()),
+            _ => Err(bad(format!("unsupported target_crs_epsg_code '{}' (only WGS84 targets)", code.trim()))),
+        };
+    }
+    if let Some(wkt) = dataset_item(xml, "target_crs_wkt") {
+        let upper = wkt.to_ascii_uppercase();
+        let wgs84 = ["WGS 84", "WGS84", "WORLD GEODETIC SYSTEM 1984"].iter().any(|n| upper.contains(n))
+            || ["\"EPSG\",4326]", "\"EPSG\",4979]", "ID[\"EPSG\",4326", "ID[\"EPSG\",4979"]
+                .iter()
+                .any(|n| upper.replace(' ', "").contains(n));
+        if !wgs84 {
+            return Err(bad("unsupported target_crs_wkt (only WGS84 targets)"));
+        }
+    }
+    Ok(())
+}
+
+/// Value of the default-domain, dataset-level (no `sample`) `GDAL_METADATA` item `name`.
+fn dataset_item(xml: &str, name: &str) -> Option<String> {
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Item") {
+        rest = &rest[start + 5..];
+        let open_end = rest.find('>')?;
+        let attrs = &rest[..open_end];
+        let body = &rest[open_end + 1..];
+        let attr = |key: &str| -> Option<&str> {
+            let at = attrs.find(&format!("{key}=\""))? + key.len() + 2;
+            attrs[at..].split('"').next()
+        };
+        if attr("name").is_some_and(|n| n.eq_ignore_ascii_case(name))
+            && attr("sample").is_none()
+            && attr("domain").is_none_or(str::is_empty)
+            && !attrs.ends_with('/')
+        {
+            let text = &body[..body.find("</Item>")?];
+            return Some(
+                text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"),
+            );
+        }
+        rest = body;
+    }
+    None
+}
+
+/// Facts about the main IFD that `parse_cog` does not keep.
+struct MainIfd {
+    /// It chains to another IFD or carries `SubIFDs` (tag 330), the layouts PROJ uses for
+    /// multi-grid files.
+    has_subgrids: bool,
+    /// Raw `GDAL_METADATA` (tag 42112) XML.
+    gdal_metadata: Option<String>,
+}
+
+/// Walk the main IFD's entries; `None` when it cannot be read.
+fn read_main_ifd(bytes: &[u8], index: &CogIndex) -> Option<MainIfd> {
     let rd = |at: usize, n: usize| -> Option<u64> {
         let b = bytes.get(at..at.checked_add(n)?)?;
         let fold = |acc: u64, &x: &u8| (acc << 8) | u64::from(x);
@@ -103,8 +174,24 @@ fn has_subgrids(bytes: &[u8], index: &CogIndex) -> Option<bool> {
     let ifd = usize::try_from(index.main_ifd_offset).ok()?;
     let n = usize::try_from(rd(ifd, count_len)?).ok()?;
     let entries = ifd + count_len;
-    let sub_ifds = (0..n).try_fold(false, |found, i| Some(found || rd(entries + i * entry_len, 2)? == 330))?;
-    Some(sub_ifds || rd(entries.checked_add(n.checked_mul(entry_len)?)?, ptr_len)? != 0)
+    let mut out = MainIfd { has_subgrids: false, gdal_metadata: None };
+    for i in 0..n {
+        let e = entries.checked_add(i.checked_mul(entry_len)?)?;
+        match rd(e, 2)? {
+            330 => out.has_subgrids = true,
+            42112 => {
+                let count = usize::try_from(rd(e + 4, ptr_len)?).ok()?;
+                let value_at = e + 4 + ptr_len;
+                let at = if count <= ptr_len { value_at } else { usize::try_from(rd(value_at, ptr_len)?).ok()? };
+                let raw = bytes.get(at..at.checked_add(count)?)?;
+                let raw = raw.split(|&b| b == 0).next().unwrap_or(raw);
+                out.gdal_metadata = Some(String::from_utf8_lossy(raw).into_owned());
+            }
+            _ => {}
+        }
+    }
+    out.has_subgrids |= rd(entries.checked_add(n.checked_mul(entry_len)?)?, ptr_len)? != 0;
+    Some(out)
 }
 
 /// Decode every band of `ifd` into full-raster row-major `f64` planes.

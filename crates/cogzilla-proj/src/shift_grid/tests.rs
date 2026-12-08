@@ -69,6 +69,39 @@ fn forward_inverse_round_trip() {
 }
 
 #[test]
+fn inverse_rejects_non_convergence() {
+    // dlon = col (1°/°): the fixed-point map flips 2 → 0 → 2 forever around the root at 1.
+    let dlon: Vec<f64> = (0..16).map(|i| f64::from(i % 4)).collect();
+    let g = ShiftGrid::new(0.0, 3.0, 1.0, 1.0, 4, 4, true, dlon, vec![0.0; 16]).unwrap();
+    assert_eq!(g.forward(1.0, 1.0), Some((2.0, 1.0)));
+    assert!(g.inverse(2.0, 1.0).is_none());
+}
+
+#[test]
+fn inverse_seeds_edge_targets_inside_grid() {
+    let g = grid(0.0, 3.0, 1.0, true); // centres 0..=3 in both axes
+    for (lon, lat) in [(3.0, 1.0), (3.0, 0.0), (0.0, 0.0)] {
+        let (x, y) = g.forward(lon, lat).unwrap();
+        assert!(g.sample(x, y).is_none(), "target {x},{y} should fall outside the grid");
+        let (bl, bt) = g.inverse(x, y).unwrap();
+        assert!((bl - lon).abs() < 1e-10 && (bt - lat).abs() < 1e-10, "{lon},{lat} -> {bl},{bt}");
+        let (fx, fy) = g.forward(bl, bt).unwrap();
+        assert!((fx - x).abs() < 1e-10 && (fy - y).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn periodic_grid_interpolates_across_seam() {
+    // Centres at 0, 90, 180, 270 with no duplicated 360° column.
+    let dlon: Vec<f64> = (0..8).map(|i| [1.0, 2.0, 3.0, 4.0][i % 4]).collect();
+    let g = ShiftGrid::new(0.0, 10.0, 90.0, 10.0, 4, 2, true, dlon, vec![0.0; 8]).unwrap();
+    assert_eq!(g.sample(315.0, 5.0), Some((2.5, 0.0)));
+    assert_eq!(g.sample(-45.0, 5.0), Some((2.5, 0.0)));
+    assert_eq!(g.sample(-0.0, 5.0), Some((1.0, 0.0)));
+    assert_eq!(g.sample(45.0, 5.0), Some((1.5, 0.0)));
+}
+
+#[test]
 fn crs_model_with_grid() {
     let g = Arc::new(grid(140.0, -30.0, 1.0, true));
     for code in [4283, 7844, 4267] {
