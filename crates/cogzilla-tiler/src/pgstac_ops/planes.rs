@@ -874,7 +874,7 @@ pub(super) fn encode_planes_scientific_jxl(
     #[cfg(not(all(feature = "jxl-encode", not(target_arch = "wasm32"))))]
     {
         let _ = (values, bands, width, height, kind, return_mask, nodata);
-        return Ok(None);
+        Ok(None)
     }
     #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
     {
