@@ -14,18 +14,23 @@ exclude = ["tests/codec_parity.rs"]
 
 [package.metadata.docs.rs]
 no-default-features = true
-features = ["full-codecs"]
+features = ["full-codecs", "writer"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["c-codecs", "full-codecs"]
+default = ["c-codecs", "full-codecs", "writer"]
 c-codecs = ["cogzilla-codec/c-codecs"]
-full-codecs = ["cogzilla-codec/all-pure"]
-test-util = []
+full-codecs = ["cogzilla-codec/all-pure", "deflate", "zstd", "jpeg", "webp"]
+deflate = ["cogzilla-codec/deflate"]
+zstd = ["cogzilla-codec/zstd"]
+jpeg = ["cogzilla-codec/jpeg"]
+webp = ["cogzilla-codec/webp"]
+writer = ["dep:bytes"]
+test-util = ["writer"]
 
 [dependencies]
-bytes.workspace = true
-cogzilla-codec = { workspace = true, features = ["deflate", "zstd", "jpeg", "webp"] }
+bytes = { workspace = true, optional = true }
+cogzilla-codec.workspace = true
 cogzilla-raster.workspace = true
 thiserror.workspace = true
 

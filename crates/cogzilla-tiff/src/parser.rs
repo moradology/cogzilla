@@ -553,6 +553,7 @@ pub fn parse_cog(bytes: &[u8]) -> Result<CogIndex, TiffError> {
 }
 
 /// Read the original GDAL_NODATA text when rewriting a TIFF without changing dtype.
+#[cfg(feature = "writer")]
 pub(crate) fn read_nodata_tag(bytes: &[u8], index: &CogIndex) -> Result<Option<String>, TiffError> {
     let reader = Reader { backing: Backing::Contiguous(bytes), bo: index.byte_order };
     let (entries, _) = parse_ifd_entries(&reader, index.main_ifd_offset, index.is_bigtiff)?;

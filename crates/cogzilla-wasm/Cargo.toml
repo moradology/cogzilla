@@ -12,13 +12,17 @@ description = "Serverless browser/WASM Cloud Optimized GeoTIFF and Zarr tile ren
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["zarr", "mosaic", "export-cog", "zonal", "parquet"]
+default = ["zarr", "mosaic", "export-cog", "zonal", "parquet", "deflate", "zstd", "jpeg", "webp"]
 wasm-split = ["dep:wasm_split_helpers"]
 zarr = ["cogzilla-tiler/zarr"]
 mosaic = ["cogzilla-tiler/mosaic"]
 export-cog = []
 zonal = ["cogzilla-tiler/polygon-stats"]
 parquet = ["cogzilla-tiler/browser-parquet"]
+deflate = ["cogzilla-tiler/deflate"]
+zstd = ["cogzilla-tiler/zstd"]
+jpeg = ["cogzilla-tiler/jpeg"]
+webp = ["cogzilla-tiler/webp"]
 full-codecs = ["cogzilla-tiler/full-codecs"]
 
 [dependencies]

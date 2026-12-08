@@ -52,10 +52,11 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod block;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(all(any(test, feature = "test-util"), feature = "writer"))]
 pub mod fixture;
 pub mod gcp;
 mod gdal_meta;
+#[cfg(feature = "writer")]
 pub mod geotiff;
 pub mod parser;
 pub mod rpc;

@@ -19,11 +19,39 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["native", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet"]
 native = ["native-io", "c-codecs", "mozjpeg", "full-codecs"]
+deflate = [
+    "cogzilla-codec/deflate",
+    "cogzilla-tiff/deflate",
+    "cogzilla-io/deflate",
+    "cogzilla-kernel/deflate",
+]
+zstd = [
+    "cogzilla-codec/zstd",
+    "cogzilla-tiff/zstd",
+    "cogzilla-io/zstd",
+    "cogzilla-kernel/zstd",
+]
+jpeg = [
+    "cogzilla-codec/jpeg",
+    "cogzilla-tiff/jpeg",
+    "cogzilla-io/jpeg",
+    "cogzilla-kernel/jpeg",
+]
+webp = [
+    "cogzilla-codec/webp",
+    "cogzilla-tiff/webp",
+    "cogzilla-io/webp",
+    "cogzilla-kernel/webp",
+]
 full-codecs = [
     "cogzilla-codec/all-pure",
     "cogzilla-tiff/full-codecs",
     "cogzilla-io/full-codecs",
     "cogzilla-kernel/full-codecs",
+    "deflate",
+    "zstd",
+    "jpeg",
+    "webp",
     "cogzilla-zarr?/brotli",
     "cogzilla-zarr?/pcodec",
     "cogzilla-catalog?/brotli",
@@ -60,11 +88,11 @@ test-util = ["cogzilla-io/test-util", "cogzilla-tiff/test-util"]
 [dependencies]
 cogzilla-raster.workspace = true
 cogzilla-rt.workspace = true
-cogzilla-tiff.workspace = true
+cogzilla-tiff = { workspace = true, features = ["writer"] }
 cogzilla-codec.workspace = true
 cogzilla-proj.workspace = true
 cogzilla-tms.workspace = true
-cogzilla-kernel.workspace = true
+cogzilla-kernel = { workspace = true, features = ["vector", "expr-vm"] }
 cogzilla-io.workspace = true
 cogzilla-catalog = { workspace = true, optional = true }
 cogzilla-parquet = { workspace = true, optional = true }

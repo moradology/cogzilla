@@ -12,20 +12,26 @@ categories = ["science::geo", "multimedia::images", "algorithms"]
 
 [package.metadata.docs.rs]
 no-default-features = true
-features = ["full-codecs"]
+features = ["full-codecs", "vector", "expr-vm"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode"]
+default = ["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode", "vector", "expr-vm"]
 c-codecs = ["cogzilla-codec/c-codecs", "dep:libdeflater", "dep:libwebp-sys"]
 mozjpeg = ["dep:mozjpeg"]
 jpeg-encode = ["dep:jpeg-encoder"]
 webp-encode = ["dep:image-webp"]
-full-codecs = ["cogzilla-codec/all-pure", "jpeg-encode", "webp-encode"]
+deflate = ["cogzilla-codec/deflate"]
+zstd = ["cogzilla-codec/zstd"]
+jpeg = ["cogzilla-codec/jpeg"]
+webp = ["cogzilla-codec/webp"]
+full-codecs = ["cogzilla-codec/all-pure", "deflate", "zstd", "jpeg", "webp", "jpeg-encode", "webp-encode"]
+vector = []
+expr-vm = []
 
 [dependencies]
 cogzilla-raster.workspace = true
-cogzilla-codec = { workspace = true, features = ["deflate", "zstd", "jpeg", "webp"] }
+cogzilla-codec.workspace = true
 cogzilla-proj.workspace = true
 thiserror.workspace = true
 bytes.workspace = true

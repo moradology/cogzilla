@@ -127,13 +127,19 @@ pub(crate) mod bandmath;
 pub mod color_formula;
 pub mod colormap;
 pub mod colormap_catalog;
+#[cfg(feature = "expr-vm")]
 pub mod expr_ast;
+#[cfg(feature = "expr-vm")]
 pub mod expr_focal;
+#[cfg(feature = "expr-vm")]
 pub mod expr_ops;
+#[cfg(feature = "expr-vm")]
 pub mod expr_vm;
 pub mod jpeg_fast;
+pub(crate) mod math_fast;
 pub mod pixel_selection;
 pub mod png_fast;
+#[cfg(feature = "expr-vm")]
 pub mod point_expr;
 pub mod render;
 #[cfg(any(
@@ -143,6 +149,7 @@ pub mod render;
 ))]
 pub(crate) mod simd_f32;
 pub mod source;
+#[cfg(feature = "vector")]
 pub mod vector;
 pub mod webp_fast;
 
@@ -154,7 +161,9 @@ pub use bandmath::{SpectralExpr, fast_db_from_power};
 pub use color_formula::ColorFormula;
 pub use colormap::{ColormapLut, ColormapName, CustomColormap};
 pub use colormap_catalog::try_catalog_lut;
+#[cfg(feature = "expr-vm")]
 pub use expr_focal::SpatialOp;
+#[cfg(feature = "expr-vm")]
 pub use expr_vm::{
     ExprArithmetic, ExprCapabilities, ExprPrecision, ExprProgram, ExprStage, OpBudget,
 };
@@ -183,7 +192,7 @@ pub use render::{
     eval_tpi_windowed, lupton_rgb_f32, lupton_rgb_u8, npy_descr, oklab_modulate_rgb,
     oklab_modulate_rgb_horizon, lowpass_pan_box_into, pansharpen_hpm_strip, pansharpen_pixel,
     pansharpen_scanline, render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3,
-    render_bandmath4, render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands,
+    render_bandmath4, render_dem_algorithm, render_lupton_rgb, render_rgb_bands,
     render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
     empty_terrain_tile_bytes, terrain_missing_planes, terrain_missing_rgba, terrain_sample_f32,
     terrain_sample_rgba, write_terrain_plane_rgba, safe_rescale_denom, sample_cubic, kernel_widens, sample_f64_general, sample_f64_kernel_widened, sample_f64_scaled,
@@ -192,12 +201,16 @@ pub use render::{
     speckle_filter_unpadded, widened_kernel_radius, wrap_raw_f32_as_npy, WidenedSampler,
     separable_axes, wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
 };
+#[cfg(feature = "expr-vm")]
+pub use render::render_expr_vm;
 pub use source::{
     BandSource, BandSourceError, alpha_full_opaque, apply_continuous_alpha_to_rgba,
-    band_math_blocks, band_math_nan_to_num, band_math_nan_to_num_f64, copy_band_data_rect_to_f32,
+    band_math_nan_to_num, band_math_nan_to_num_f64, copy_band_data_rect_to_f32,
     copy_band_data_rect_to_f64,
     has_intermediate_alpha,
 };
+#[cfg(feature = "expr-vm")]
+pub use source::band_math_blocks;
 
 #[cfg(test)]
 mod standard_traits_tests;

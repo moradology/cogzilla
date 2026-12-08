@@ -29,7 +29,7 @@ gpu = ["cogzilla-tiler/gpu"]
 [dependencies]
 cogzilla-tiler = { workspace = true, features = ["native-io", "full-codecs", "zarr", "mosaic", "zones", "parquet", "zonal"] }
 cogzilla-parquet.workspace = true
-cogzilla-tiff.workspace = true
+cogzilla-tiff = { workspace = true, features = ["writer"] }
 bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true

@@ -1228,7 +1228,7 @@ pub fn eval_dem_stencil(
             let dz_dx = gx * inv_dx;
             let dz_dy = gy * inv_dy;
             let grad = (dz_dx * dz_dx + dz_dy * dz_dy).sqrt() * z_factor;
-            crate::expr_vm::fast_atan_f32(grad).to_degrees()
+            crate::math_fast::fast_atan_f32(grad).to_degrees()
         }
         DemAlgorithm::Aspect => {
             let dz_dx = gx * inv_dx;
@@ -1237,7 +1237,7 @@ pub fn eval_dem_stencil(
                 return f32::NAN;
             }
             // Downhill vector in (East, North) is (-dz_dx, +dz_dy)
-            let bearing = crate::expr_vm::fast_atan2_f32(-dz_dx, dz_dy).to_degrees();
+            let bearing = crate::math_fast::fast_atan2_f32(-dz_dx, dz_dy).to_degrees();
             bearing.rem_euclid(360.0)
         }
         DemAlgorithm::Curvature { kind, z_factor } => {

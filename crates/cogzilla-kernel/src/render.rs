@@ -99,8 +99,10 @@ pub use self::widened::{
 use self::expr::{render_eval_fn, render_plane_single};
 pub use self::expr::{
     render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3, render_bandmath4,
-    render_expr_vm, render_sar_rgb,
+    render_sar_rgb,
 };
+#[cfg(feature = "expr-vm")]
+pub use self::expr::render_expr_vm;
 
 /// A palette for a colour-mapped tile that may have empty pixels, and the colour-map entry
 /// that gives up its index (see `ColormapLut::nodata_plte`; `nodata_index` places a byte value).

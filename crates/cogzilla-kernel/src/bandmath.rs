@@ -1,4 +1,4 @@
-pub use crate::expr_vm::fast_db_from_power;
+pub use crate::math_fast::fast_db_from_power;
 
 /// Fused satellite spectral & SAR band-math expressions evaluated directly in registers
 /// during tile resampling (zero intermediate `f32` tile buffer).
@@ -138,7 +138,7 @@ impl SpectralExpr {
 
     #[inline(always)]
     pub fn eval2(self, a: f32, b: f32) -> f32 {
-        use crate::expr_vm::tile_div;
+        use crate::math_fast::tile_div_f32 as tile_div;
         match self {
             Self::NormalizedDiff => {
                 let (a, b) = if a.abs().max(b.abs()) > f32::MAX * 0.5 {
@@ -169,19 +169,20 @@ impl SpectralExpr {
 
     #[inline(always)]
     pub fn eval3(self, nir: f32, red: f32, blue: f32) -> f32 {
-        crate::expr_vm::tile_div(2.5 * (nir - red), nir + 6.0 * red - 7.5 * blue + 1.0)
+        crate::math_fast::tile_div_f32(2.5 * (nir - red), nir + 6.0 * red - 7.5 * blue + 1.0)
     }
 
     #[inline(always)]
     pub fn eval4(self, swir: f32, red: f32, nir: f32, blue: f32) -> f32 {
         let sr = swir + red;
         let nb = nir + blue;
-        crate::expr_vm::tile_div(sr - nb, sr + nb)
+        crate::math_fast::tile_div_f32(sr - nb, sr + nb)
     }
 
     /// Canonical `expr_vm::Op` bytecode sequence for built-in single-output spectral indices.
     /// Returns `None` for multi-channel `SarRgb`. Used as the single source of truth so GPU
     /// compilation (`compile_spectral_to_gpu`) cannot drift from the CPU definitions above.
+    #[cfg(feature = "expr-vm")]
     pub fn to_ops(self) -> Option<&'static [crate::expr_vm::Op]> {
         use crate::expr_vm::Op::*;
         use std::sync::LazyLock;
@@ -234,9 +235,10 @@ impl SpectralExpr {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 fn preset_ops(expr: &str) -> Option<Vec<crate::expr_vm::Op>> {
     crate::expr_vm::ExprProgram::compile(expr).ok().map(|program| program.ops)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "expr-vm"))]
 mod tests;
