@@ -78,3 +78,56 @@ async fn bake_cog_round_trips_every_non_empty_tile_and_omits_empty_ones() {
     assert!(empty > 0, "bounds should include fully transparent tiles");
     assert_eq!(written + empty, summary.tiles_rendered);
 }
+
+#[test]
+fn lazy_hilbert_walk_matches_sorted_enumeration() {
+    for bounds in [[-180.0, -85.0, 180.0, 85.0], [10.0, 10.0, 20.0, 20.0], [-75.3, -40.0, 3.1, 61.0]] {
+        let lazy: Vec<_> = bake_tiles(bounds, 0, 4).collect();
+        let mut sorted = Vec::new();
+        for z in 0..=4u8 {
+            let n = f64::from(1u32 << z);
+            let col = |lon: f64| ((lon + 180.0) / 360.0 * n).clamp(0.0, n - 1.0) as u32;
+            let row = |lat: f64| {
+                let lat = lat.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT).to_radians();
+                ((1.0 - lat.tan().asinh() / std::f64::consts::PI) / 2.0 * n).clamp(0.0, n - 1.0) as u32
+            };
+            let mut zs: Vec<_> = (row(bounds[3])..=row(bounds[1]))
+                .flat_map(|y| (col(bounds[0])..=col(bounds[2])).map(move |x| (x, y)))
+                .map(|(x, y)| (zxy_to_tile_id(z, x, y).unwrap(), TileCoord { z, x, y }))
+                .collect();
+            zs.sort_unstable_by_key(|t| (t.0, t.1.x, t.1.y));
+            sorted.extend(zs);
+        }
+        assert_eq!(lazy, sorted, "{bounds:?}");
+        assert!(lazy.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+}
+
+#[test]
+fn antimeridian_bounds_visit_both_sides_and_normalize_header() {
+    for bounds in [[170.0, -20.0, 190.0, 0.0], [-190.0, -20.0, -170.0, 0.0]] {
+        let z4: Vec<_> = bake_tiles(bounds, 4, 4).map(|t| (t.1.x, t.1.y)).collect();
+        assert!(z4.windows(2).all(|w| w[0] != w[1]));
+        let mut xy = z4.clone();
+        xy.sort_unstable();
+        assert_eq!(xy, vec![(0, 8), (15, 8)], "{bounds:?}");
+        assert_eq!(normalized_bounds(bounds), [-180.0, -20.0, 180.0, 0.0]);
+    }
+    assert_eq!(normalized_bounds([190.0, -95.0, 200.0, 95.0]), [-170.0, -90.0, -160.0, 90.0]);
+    assert_eq!(normalized_bounds([-200.0, 0.0, 200.0, 1.0]), [-180.0, 0.0, 180.0, 1.0]);
+}
+
+#[test]
+fn temp_files_are_exclusive_and_unique() {
+    let dir = std::env::temp_dir().join(format!("cogzilla-bake-tmp-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("a.pmtiles");
+    let mut cleanup = TempFiles(Vec::new());
+    let (_, p1) = create_unique_temp(&out, "a.pmtiles", "out", &mut cleanup).unwrap();
+    let (_, p2) = create_unique_temp(&out, "a.pmtiles", "out", &mut cleanup).unwrap();
+    assert_ne!(p1, p2);
+    assert_eq!(cleanup.0, vec![p1, p2]);
+    drop(cleanup);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    fs::remove_dir_all(&dir).unwrap();
+}

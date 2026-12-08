@@ -47,6 +47,29 @@ fn percent_encode(s: &str) -> String {
         .collect()
 }
 
+/// Reject query errors and options a PMTiles bake cannot honour.
+fn check_bake_query(pq: &ParsedQuery) -> Result<(), TilerError> {
+    if let Some(e) = pq.errors.first() {
+        return Err(TilerError::BadRequest(e.message.clone()));
+    }
+    if let Some(msg) = pq.algorithm_error.as_deref() {
+        return Err(TilerError::BadRequest(msg.to_string()));
+    }
+    if pq.buffer != 0.0 {
+        // `/cog/tiles` grows a buffered tile past `tile_size`; PMTiles tiles must stay square.
+        return Err(TilerError::BadRequest("buffer is not supported when baking PMTiles".into()));
+    }
+    Ok(())
+}
+
+/// Archive display name: the input's last path segment, without query, fragment, or userinfo
+/// (signed URL credentials must never reach archive metadata); `"cog"` when nothing remains.
+fn archive_name(input: &str) -> String {
+    let path = input.split(['?', '#']).next().unwrap_or_default();
+    let path = path.split_once("://").map_or(path, |(_, rest)| rest.split_once('/').map_or("", |(_, p)| p));
+    path.rsplit(['/', '\\']).find(|seg| !seg.is_empty()).unwrap_or("cog").to_string()
+}
+
 /// Bake `req.input` into a PMTiles v3 archive at `req.output`.
 pub async fn bake_cog_pmtiles(engine: &Arc<TileEngine>, req: &BakeRequest) -> Result<BakeSummary, TilerError> {
     let mut query = format!("url={}", percent_encode(&req.input));
@@ -55,17 +78,12 @@ pub async fn bake_cog_pmtiles(engine: &Arc<TileEngine>, req: &BakeRequest) -> Re
         query.push_str(extra);
     }
     let pq = parse_query(Some(&query));
-    if let Some(e) = pq.errors.first() {
-        return Err(TilerError::BadRequest(e.message.clone()));
-    }
-    if let Some(msg) = pq.algorithm_error.as_deref() {
-        return Err(TilerError::BadRequest(msg.to_string()));
-    }
+    check_bake_query(&pq)?;
     let (format, _) = parse_ext_format(&req.format, pq.webp_quality, pq.jpeg_quality)?;
     let ortho = pq.ortho_options();
     let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let bounds = cog_bounds(engine, &cogs[0], &ortho)?;
-    let mut metadata = json!({ "name": req.input, "type": "baselayer" });
+    let mut metadata = json!({ "name": archive_name(&req.input), "type": "baselayer" });
     match pq.algorithm.as_deref() {
         Some("terrarium") => metadata["encoding"] = json!("terrarium"),
         Some("terrainrgb") => metadata["encoding"] = json!("mapbox"),
@@ -117,4 +135,24 @@ async fn render_rgba_tile(
         ortho,
     };
     Ok(Some(render_cogs_with_plan(engine, cogs, &geobox, &plan).await?.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TilerError, archive_name, check_bake_query, parse_query};
+
+    #[test]
+    fn bake_rejects_nonzero_buffer() {
+        assert!(check_bake_query(&parse_query(Some("url=a.tif&buffer=0"))).is_ok());
+        let err = check_bake_query(&parse_query(Some("url=a.tif&buffer=8"))).unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(m) if m.contains("buffer")));
+    }
+
+    #[test]
+    fn archive_name_strips_credentials_query_and_fragment() {
+        assert_eq!(archive_name("https://user:pass@example.com/path/dem.tif?X-Amz-Signature=secret"), "dem.tif");
+        assert_eq!(archive_name("s3://bucket/a/b.tif#frag"), "b.tif");
+        assert_eq!(archive_name("/data/local.tif"), "local.tif");
+        assert_eq!(archive_name("https://user:pass@example.com?sig=x"), "cog");
+    }
 }

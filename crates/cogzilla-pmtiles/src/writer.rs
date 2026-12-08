@@ -5,7 +5,7 @@
 //! `max_root_bytes` (default `14_336` bytes so open fits inside the 16 KiB speculative GET).
 
 use std::collections::HashMap;
-use std::collections::hash_map::{DefaultHasher, Entry};
+use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
@@ -276,7 +276,11 @@ pub struct PmTilesStreamWriter<W: Write, T: Read + Write + Seek = std::fs::File>
     spill: T,
     spill_len: u64,
     entries: Vec<DirEntry>,
-    content: HashMap<[u8; 16], (u64, u32)>,
+    content: HashMap<([u8; 16], u32), u64>,
+    /// Set when a spill I/O error leaves the scratch stream in an unknown state.
+    poisoned: bool,
+    /// Distinct payloads written to `spill`.
+    contents: u64,
     addressed: u64,
     zooms: Option<(u8, u8)>,
     extent: [f64; 4],
@@ -311,6 +315,8 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
             spill_len: 0,
             entries: Vec::new(),
             content: HashMap::new(),
+            poisoned: false,
+            contents: 0,
             addressed: 0,
             zooms: None,
             extent: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
@@ -328,9 +334,15 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
         self
     }
 
-    pub fn with_tile_compression(mut self, comp: Compression) -> Self {
+    /// Set the tile payload compression; errors once any tile has been added.
+    pub fn with_tile_compression(mut self, comp: Compression) -> Result<Self, PmTilesError> {
+        if self.addressed > 0 {
+            return Err(PmTilesError::InvalidHeader(
+                "tile compression cannot change after tiles were added".into(),
+            ));
+        }
         self.tile_compression = comp;
-        self
+        Ok(self)
     }
 
     pub fn with_metadata(mut self, metadata: Value) -> Self {
@@ -340,8 +352,11 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
 
     /// Header WGS84 bounds `[min_lon, min_lat, max_lon, max_lat]`; defaults to the union of
     /// added tile extents.
+    /// Longitudes are clamped to `[-180, 180]` and latitudes to `[-90, 90]`.
     pub fn with_bounds(mut self, bounds: [f64; 4]) -> Self {
-        self.bounds = Some(bounds);
+        let [w, s, e, n] = bounds;
+        let (lon, lat) = (|v: f64| v.clamp(-180.0, 180.0), |v: f64| v.clamp(-90.0, 90.0));
+        self.bounds = Some([lon(w), lat(s), lon(e), lat(n)]);
         self
     }
 
@@ -352,7 +367,10 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
     }
 
     /// Append one tile; `tile_id` must be strictly greater than every previous one.
+    ///
+    /// A spill I/O failure poisons the writer: every later `add_tile`/`finish` errors.
     pub fn add_tile(&mut self, tile_id: u64, data: &[u8]) -> Result<(), PmTilesError> {
+        self.check_poisoned()?;
         let (z, x, y) = tile_id_to_zxy(tile_id)?;
         if let Some(last) = self.entries.last()
             && tile_id < last.tile_id + last.run_length
@@ -367,13 +385,11 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
             limit: u32::MAX as usize,
             actual: stored.len(),
         })?;
-        let (offset, length) = match self.content.entry(content_hash(&stored)) {
-            Entry::Occupied(e) => *e.get(),
-            Entry::Vacant(e) => {
-                self.spill.write_all(&stored)?;
-                let off = self.spill_len;
-                self.spill_len += u64::from(length);
-                *e.insert((off, length))
+        let offset = match self.stage(&stored, length) {
+            Ok(off) => off,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(e);
             }
         };
         self.addressed += 1;
@@ -394,6 +410,36 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
         Ok(())
     }
 
+    /// Spill offset of `stored`: an existing byte-identical payload, or a fresh append.
+    fn stage(&mut self, stored: &[u8], length: u32) -> Result<u64, PmTilesError> {
+        let key = (content_hash(stored), length);
+        if let Some(&off) = self.content.get(&key) {
+            // Verify on hit so a hash collision can never alias two different payloads.
+            let mut existing = vec![0u8; stored.len()];
+            self.spill.seek(SeekFrom::Start(off))?;
+            self.spill.read_exact(&mut existing)?;
+            self.spill.seek(SeekFrom::Start(self.spill_len))?;
+            if existing == stored {
+                return Ok(off);
+            }
+        }
+        let off = self.spill_len;
+        self.spill.write_all(stored)?;
+        self.spill_len += u64::from(length);
+        self.contents += 1;
+        self.content.entry(key).or_insert(off);
+        Ok(off)
+    }
+
+    fn check_poisoned(&self) -> Result<(), PmTilesError> {
+        if self.poisoned {
+            return Err(PmTilesError::Io(io::Error::other(
+                "PMTiles stream writer is poisoned by an earlier spill I/O error",
+            )));
+        }
+        Ok(())
+    }
+
     /// Number of tiles added so far.
     pub fn addressed_tiles(&self) -> u64 {
         self.addressed
@@ -402,6 +448,7 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
     /// Write directories, metadata, and staged tile data to the output; returns the output
     /// writer and the encoded header.
     pub fn finish(mut self) -> Result<(W, PmTilesHeader), PmTilesError> {
+        self.check_poisoned()?;
         let Some((min_zoom, max_zoom)) = self.zooms else {
             return Err(PmTilesError::InvalidHeader(
                 "cannot build an empty PMTiles archive with zero tiles".into(),
@@ -413,7 +460,7 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
             tile_type: self.tile_type,
             max_root_bytes: self.max_root_bytes,
             addressed_tiles: self.addressed,
-            tile_contents: self.content.len() as u64,
+            tile_contents: self.contents,
             min_zoom,
             max_zoom,
             bounds: self.bounds.unwrap_or(self.extent),

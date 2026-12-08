@@ -5,10 +5,12 @@
 //! encoded, and streamed in order into a [`PmTilesStreamWriter`]. The archive is written to a
 //! hidden sibling temp file and atomically renamed onto the output path.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cogzilla_io::IoError;
 use cogzilla_kernel::OutputFormat;
@@ -50,25 +52,89 @@ pub struct BakeSummary {
     pub archive_bytes: u64,
 }
 
+/// Split WGS84 bounds into 1 or 2 longitude intervals inside `[-180, 180]` (wrapping across
+/// the antimeridian), plus the latitude range clamped to `[-90, 90]`.
+fn lon_intervals(bounds: [f64; 4]) -> (Vec<(f64, f64)>, (f64, f64)) {
+    let [w, s, e, n] = bounds;
+    let lat = (s.clamp(-90.0, 90.0), n.clamp(-90.0, 90.0));
+    if e - w >= 360.0 {
+        return (vec![(-180.0, 180.0)], lat);
+    }
+    let w0 = (w + 180.0).rem_euclid(360.0) - 180.0;
+    let e0 = w0 + (e - w);
+    let lons = if e0 <= 180.0 { vec![(w0, e0)] } else { vec![(w0, 180.0), (-180.0, e0 - 360.0)] };
+    (lons, lat)
+}
+
+/// Header bounds: `bounds` normalized into valid WGS84, spanning every longitude when it wraps.
+pub fn normalized_bounds(bounds: [f64; 4]) -> [f64; 4] {
+    let (lons, (s, n)) = lon_intervals(bounds);
+    match lons[..] {
+        [(w, e)] => [w, s, e, n],
+        _ => [-180.0, s, 180.0, n],
+    }
+}
+
+/// Lazy depth-first walk of one zoom's Hilbert quadrants, pruned to inclusive tile-index boxes.
+///
+/// Children of each quadrant are pushed in descending `tile_id` order (the curve visits every
+/// quadrant contiguously, so any cell orders it), giving ascending output with an O(z) stack.
+struct HilbertTiles {
+    z: u8,
+    xs: Vec<(u32, u32)>,
+    ys: (u32, u32),
+    /// `(x, y, size)` quadrants still to visit.
+    stack: Vec<(u32, u32, u32)>,
+}
+
+impl HilbertTiles {
+    fn new(z: u8, xs: Vec<(u32, u32)>, ys: (u32, u32)) -> Self {
+        Self { z, xs, ys, stack: vec![(0, 0, 1u32 << z)] }
+    }
+
+    fn intersects(&self, x: u32, y: u32, size: u32) -> bool {
+        let (x1, y1) = (x + size - 1, y + size - 1);
+        y <= self.ys.1 && y1 >= self.ys.0 && self.xs.iter().any(|&(a, b)| x <= b && x1 >= a)
+    }
+}
+
+impl Iterator for HilbertTiles {
+    type Item = (u64, TileCoord);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some((x, y, size)) = self.stack.pop() {
+            if !self.intersects(x, y, size) {
+                continue;
+            }
+            let z = self.z;
+            if size == 1 {
+                return Some((zxy_to_tile_id(z, x, y).ok()?, TileCoord { z, x, y }));
+            }
+            let h = size / 2;
+            let mut kids = [(x, y), (x + h, y), (x, y + h), (x + h, y + h)]
+                .map(|(cx, cy)| (zxy_to_tile_id(z, cx, cy).unwrap_or(u64::MAX), cx, cy));
+            kids.sort_unstable_by_key(|k| std::cmp::Reverse(k.0));
+            self.stack.extend(kids.iter().map(|&(_, cx, cy)| (cx, cy, h)));
+        }
+        None
+    }
+}
+
 /// XYZ tiles intersecting `bounds` for zooms `min_zoom..=max_zoom`, in ascending `tile_id` order.
+///
+/// Lazy, O(z) memory; longitudes outside `[-180, 180]` wrap across the antimeridian.
 pub fn bake_tiles(bounds: [f64; 4], min_zoom: u8, max_zoom: u8) -> impl Iterator<Item = (u64, TileCoord)> {
+    let (lons, (s, nn)) = lon_intervals(bounds);
     (min_zoom..=max_zoom).flat_map(move |z| {
         let n = 1u64 << z;
         let last = (n - 1) as f64;
-        let col = |lon: f64| ((lon + 180.0) / 360.0 * n as f64).clamp(0.0, last);
+        let col = |lon: f64| ((lon + 180.0) / 360.0 * n as f64).clamp(0.0, last) as u32;
         let row = |lat: f64| {
             let lat = lat.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT).to_radians();
-            ((1.0 - lat.tan().asinh() / std::f64::consts::PI) / 2.0 * n as f64).clamp(0.0, last)
+            ((1.0 - lat.tan().asinh() / std::f64::consts::PI) / 2.0 * n as f64).clamp(0.0, last) as u32
         };
-        let [w, s, e, nn] = bounds;
-        let (x0, x1) = (col(w) as u32, col(e) as u32);
-        let (y0, y1) = (row(nn) as u32, row(s) as u32);
-        let mut tiles: Vec<(u64, TileCoord)> = (y0..=y1)
-            .flat_map(|y| (x0..=x1).map(move |x| (x, y)))
-            .filter_map(|(x, y)| Some((zxy_to_tile_id(z, x, y).ok()?, TileCoord { z, x, y })))
-            .collect();
-        tiles.sort_unstable_by_key(|t| t.0);
-        tiles
+        let xs = lons.iter().map(|&(w, e)| (col(w), col(e))).collect();
+        HilbertTiles::new(z, xs, (row(nn), row(s)))
     })
 }
 
@@ -92,6 +158,29 @@ impl Drop for TempFiles {
             let _ = fs::remove_file(p);
         }
     }
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Exclusively create a fresh hidden sibling of `output` (never opening an existing path or
+/// symlink) and register it for cleanup only once it is ours.
+fn create_unique_temp(output: &Path, name: &str, kind: &str, cleanup: &mut TempFiles) -> Result<(File, PathBuf), TilerError> {
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let path = output.with_file_name(format!(".{name}.{pid}.{seq}.{nanos:08x}.{kind}.tmp"));
+        match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+            Ok(f) => {
+                cleanup.0.push(path.clone());
+                return Ok((f, path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(fs_err(e)),
+        }
+    }
+    Err(fs_err(last_err.unwrap_or_else(|| std::io::Error::other("no unique temp path"))))
 }
 
 /// Bake a WebMercatorQuad pyramid into `output`.
@@ -125,6 +214,7 @@ where
         return Err(TilerError::BadRequest(format!("invalid bake bounds {:?}", opts.bounds)));
     }
 
+    let header_bounds = normalized_bounds(opts.bounds);
     let mut metadata = match &opts.metadata {
         Value::Object(m) => m.clone(),
         _ => serde_json::Map::new(),
@@ -133,7 +223,7 @@ where
         ("format", json!(opts.format.as_str())),
         ("minzoom", json!(opts.min_zoom)),
         ("maxzoom", json!(opts.max_zoom)),
-        ("bounds", json!(opts.bounds)),
+        ("bounds", json!(header_bounds)),
     ] {
         metadata.entry(k).or_insert(v);
     }
@@ -141,21 +231,14 @@ where
     let name = output
         .file_name()
         .ok_or_else(|| TilerError::BadRequest(format!("invalid output path {}", output.display())))?
-        .to_string_lossy();
-    let pid = std::process::id();
-    let tmp_out = output.with_file_name(format!(".{name}.{pid}.tmp"));
-    let tmp_spill = output.with_file_name(format!(".{name}.{pid}.tiles.tmp"));
-    let _cleanup = TempFiles(vec![tmp_out.clone(), tmp_spill.clone()]);
-    let spill = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp_spill)
-        .map_err(fs_err)?;
-    let out = BufWriter::new(File::create(&tmp_out).map_err(fs_err)?);
+        .to_string_lossy()
+        .into_owned();
+    let mut cleanup = TempFiles(Vec::new());
+    let (spill, _) = create_unique_temp(output, &name, "tiles", &mut cleanup)?;
+    let (out, tmp_out) = create_unique_temp(output, &name, "out", &mut cleanup)?;
+    let out = BufWriter::new(out);
     let mut writer = PmTilesStreamWriter::new(out, spill, tile_type)
-        .with_bounds(opts.bounds)
+        .with_bounds(header_bounds)
         .with_metadata(Value::Object(metadata));
 
     let format = opts.format;

@@ -257,3 +257,75 @@ fn stream_writer_matches_builder_byte_for_byte_with_dedup_and_leaf_dirs() {
 fn zoom_base_tile_id_for(z: u8) -> u64 {
     crate::hilbert::zoom_base_tile_id(z).unwrap()
 }
+
+#[test]
+fn stream_writer_freezes_tile_compression_after_first_tile() {
+    let w = PmTilesStreamWriter::new(Vec::new(), std::io::Cursor::new(Vec::new()), TileType::Png);
+    let mut w = w.with_tile_compression(Compression::Gzip).unwrap();
+    w.add_tile(0, b"a").unwrap();
+    assert!(matches!(w.with_tile_compression(Compression::None), Err(PmTilesError::InvalidHeader(_))));
+}
+
+/// Spill that fails its `fail_at`-th write.
+struct FlakySpill {
+    inner: std::io::Cursor<Vec<u8>>,
+    writes: usize,
+    fail_at: usize,
+}
+
+impl std::io::Write for FlakySpill {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.writes += 1;
+        if self.writes == self.fail_at {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::io::Read for FlakySpill {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::Seek for FlakySpill {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+#[test]
+fn stream_writer_is_poisoned_by_a_spill_write_error() {
+    let spill = FlakySpill { inner: std::io::Cursor::new(Vec::new()), writes: 0, fail_at: 2 };
+    let mut w = PmTilesStreamWriter::new(Vec::new(), spill, TileType::Png);
+    w.add_tile(0, b"a").unwrap();
+    assert!(matches!(w.add_tile(1, b"b"), Err(PmTilesError::Io(_))));
+    assert!(matches!(w.add_tile(2, b"c"), Err(PmTilesError::Io(_))));
+    assert!(matches!(w.finish(), Err(PmTilesError::Io(_))));
+}
+
+#[test]
+fn stream_writer_dedup_verifies_bytes_on_hash_hit() {
+    let mut w = PmTilesStreamWriter::new(Vec::new(), std::io::Cursor::new(Vec::new()), TileType::Png);
+    w.add_tile(0, b"aaaa").unwrap();
+    // Forge a colliding key for different bytes of the same length: must not alias.
+    let forged = (content_hash(b"bbbb"), 4);
+    w.content.insert(forged, 0);
+    w.add_tile(1, b"bbbb").unwrap();
+    w.add_tile(2, b"aaaa").unwrap();
+    let (archive, hdr) = w.finish().unwrap();
+    assert_eq!(hdr.tile_contents_count, 2);
+    let read = |id: u64| {
+        let (z, x, y) = crate::hilbert::tile_id_to_zxy(id).unwrap();
+        let t = hdr
+            .find_tile(TileCoord { z, x, y }, |r| Ok(&archive[r.start as usize..r.end as usize]))
+            .unwrap()
+            .unwrap();
+        archive[t.range().start as usize..t.range().end as usize].to_vec()
+    };
+    assert_eq!((read(0), read(1), read(2)), (b"aaaa".to_vec(), b"bbbb".to_vec(), b"aaaa".to_vec()));
+}
