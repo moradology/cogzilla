@@ -32,7 +32,7 @@ fn fill_path_params(path: &str) -> String {
         ("{scale}", "1"), ("{format}", "png"), ("{lon}", "0"), ("{lat}", "0"),
         ("{minx}", "0"), ("{miny}", "0"), ("{maxx}", "1"), ("{maxy}", "1"),
         ("{width}", "64"), ("{height}", "64"), ("{algorithmId}", "hillshade"),
-        ("{colorMapId}", "viridis"), ("{render_id}", "default"), ("{name}", "x"),
+        ("{colorMapId}", "viridis"), ("{colorMap2dId}", "joshua_stevens"), ("{render_id}", "default"), ("{name}", "x"),
     ] {
         out = out.replace(pat, val);
     }

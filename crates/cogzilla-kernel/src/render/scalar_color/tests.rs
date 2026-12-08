@@ -65,6 +65,7 @@ fn custom_discrete_interval_and_linear_colormaps() {
     let linear = CustomColormap::Linear {
         stops: vec![(0.0, [0, 0, 255, 255]), (100.0, [255, 0, 0, 255])],
         direct_lookup: true,
+        baked: None,
     };
     let out = colorize_f32_plane_rgba(&[0.0, 50.0, 100.0], (0.0, 100.0), ColormapName::Grayscale, Some(&linear), None);
     assert_eq!(&out[0..4], &[0, 0, 255, 255]);

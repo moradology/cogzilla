@@ -74,6 +74,7 @@ pub(super) fn resolve_custom_lut_opt(
     cogzilla_tiler::plan::dims::resolve_custom_lut(
         pq.custom_colormap_json.as_deref(), !pq.rescale.is_empty(), pq.colormap_type_linear, pq.colormap_explicit, cog, bands,
     )
+    .map(|c| c.map(|c| c.with_space(pq.colormap_space)))
 }
 
 pub(super) fn resolve_custom_lut(
