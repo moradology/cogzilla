@@ -6,6 +6,8 @@ paths:
   - benches/COGMARK.md
   - benches/titiler_diff_oracle.py
   - benches/zarr_parity_oracle.py
+  - benches/corpus_fuzzer.py
+  - .github/workflows/corpus-fuzzer.yml
   - scripts/build-wasm.sh
   - .github/workflows/pages.yml
 ---
@@ -30,7 +32,24 @@ Before claiming a TiTiler, GDAL, or Zarr behavior difference is intentional, che
 - TiTiler HTTP parity: [benches/titiler_diff_oracle.py](../../../benches/titiler_diff_oracle.py)
 - Zarr parity: [benches/zarr_parity_oracle.py](../../../benches/zarr_parity_oracle.py)
 - GDAL / resampler / projection oracles: [benches/gdal_oracle.py](../../../benches/gdal_oracle.py), [benches/gdal_resampler_oracle.py](../../../benches/gdal_resampler_oracle.py), [benches/projection_oracle.py](../../../benches/projection_oracle.py)
-- Oracle helper unit tests: `python3 -m unittest benches/test_oracle_lib.py -v`
+- Real-world COG/Zarr corpus fuzzer & semantic shrinker: [benches/corpus_fuzzer.py](../../../benches/corpus_fuzzer.py) (workflow: [.github/workflows/corpus-fuzzer.yml](../../../.github/workflows/corpus-fuzzer.yml))
+- Oracle helper unit tests: `python3 -m unittest benches/test_oracle_lib.py benches/test_corpus_fuzzer.py -v`
+
+### Real-world COG/Zarr corpus fuzzer
+
+`benches/corpus_fuzzer.py` fingerprints local or public STAC COG/Zarr datasets by their structural feature signatures, greedily selects the most diverse subset, runs differential checks (including optional `--check-cpu-vs-gpu`), and shrinks any failure into a self-contained 64x64 GeoTIFF or 2-chunk Zarr fixture with `.regression.json` metadata:
+
+```bash
+# Offline unit tests (no network or GDAL/Zarr packages required)
+python3 -m unittest benches/test_corpus_fuzzer.py -v
+
+# Local corpus discovery + differential checks against a running cogzilla-server
+python3 benches/corpus_fuzzer.py \
+  --local-dir benches/fixtures \
+  --cogzilla-url http://127.0.0.1:8080 \
+  --shrink-dir benches/results/corpus_shrunk \
+  --json-out benches/results/corpus_fuzzer_report.json
+```
 
 ## WASM demo build
 

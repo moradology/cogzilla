@@ -1,0 +1,106 @@
+name: Real-World Corpus Fuzzer
+
+# Periodic and on-demand real-world COG/Zarr corpus discovery, novelty-ranked
+# differential oracle runner, and semantic shrinker (#1825).
+on:
+  schedule:
+    - cron: "0 7 * * 0"
+  workflow_dispatch:
+    inputs:
+      max_select:
+        description: "Maximum novelty-ranked datasets to test"
+        type: string
+        default: "20"
+      discover_public:
+        description: "Sample curated public STAC catalogs (Earth Search, Planetary Computer)"
+        type: boolean
+        default: true
+      stac_url:
+        description: "Optional extra STAC items URL to sample"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: corpus-fuzzer-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: ""
+
+jobs:
+  corpus-fuzzer:
+    name: COG/Zarr Corpus Fuzzer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Run offline unit tests
+        run: python3 -m unittest benches/test_corpus_fuzzer.py -v
+
+      - name: Python environment (rasterio, xarray, zarr, pyproj, pillow)
+        run: |
+          uv venv --python 3.12 benches/.venv
+          uv pip install --python benches/.venv/bin/python \
+            "rasterio==1.5.2" "rio-tiler==9.4.14" \
+            pyproj xarray "zarr>=2,<4" cftime numpy pillow
+
+      - name: Build cogzilla-server (release)
+        run: cargo build --release --locked -p cogzilla-server
+
+      - name: Run novelty-ranked corpus fuzzer
+        env:
+          MAX_SELECT: ${{ inputs.max_select || '20' }}
+          DISCOVER_PUBLIC: ${{ inputs.discover_public == false && 'false' || 'true' }}
+          EXTRA_STAC_URL: ${{ inputs.stac_url || '' }}
+        run: |
+          set -o pipefail
+          mkdir -p benches/results/corpus_shrunk
+          target/release/cogzilla-server --port 18085 > benches/results/cogzilla_corpus_server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18085/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          ARGS=(
+            --cogzilla-url http://127.0.0.1:18085
+            --max-select "$MAX_SELECT"
+            --shrink-dir benches/results/corpus_shrunk
+            --json-out benches/results/corpus_fuzzer_report.json
+          )
+          if [ "$DISCOVER_PUBLIC" = "true" ]; then
+            ARGS+=(--discover-public)
+          fi
+          if [ -n "$EXTRA_STAC_URL" ]; then
+            ARGS+=(--stac-url "$EXTRA_STAC_URL")
+          fi
+
+          benches/.venv/bin/python benches/corpus_fuzzer.py "${ARGS[@]}" \
+            | tee benches/results/corpus_fuzzer.txt
+
+      - name: Upload corpus report and shrunk regression fixtures
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: corpus-fuzzer-results
+          path: |
+            benches/results/corpus_fuzzer_report.json
+            benches/results/corpus_fuzzer.txt
+            benches/results/corpus_shrunk/
+          if-no-files-found: warn
