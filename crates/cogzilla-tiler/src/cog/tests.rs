@@ -601,7 +601,6 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
         reproject: ResampleMode::Nearest,
         return_mask: false,
         has_embedded_palette: false,
-        accept_negotiated: false,
     };
     assert_eq!(
         crate::output::select::render_output_format(

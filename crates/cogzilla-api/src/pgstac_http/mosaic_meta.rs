@@ -55,7 +55,7 @@ pub fn build_wmts_xml(
         "png" | "pngraw" | "jpeg" | "jpg" | "webp" | "avif" | "npy" | "tif" | "tiff" => {
             crate::api::ogc_docs::wmts_media_type(tile_format)
         }
-        "jxl" if cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) => {
+        "jxl" if cogzilla_tiler::JXL_ENCODE_ENABLED => {
             crate::api::ogc_docs::wmts_media_type(tile_format)
         }
         "jp2" => {

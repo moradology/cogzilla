@@ -137,11 +137,7 @@ pub fn parse_output_format_with_quality(
             quality: jpeg_quality.unwrap_or(cogzilla_kernel::avif::DEFAULT_AVIF_QUALITY),
             speed: cogzilla_kernel::avif::DEFAULT_AVIF_SPEED,
         })),
-        #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
-        "jxl" => Ok(TilerOutputFormat::Raster(OutputFormat::Jxl {
-            quality: webp_quality,
-            lossless: webp_quality.is_none(),
-        })),
+        "jxl" if crate::JXL_ENCODE_ENABLED => Ok(TilerOutputFormat::Raster(OutputFormat::jxl(webp_quality, webp_quality.is_none()))),
         "npy" => Ok(TilerOutputFormat::Raster(OutputFormat::Npy)),
         "tif" | "tiff" | "geotiff" => Ok(TilerOutputFormat::GeoTiff(Default::default())),
         "mvt" => Ok(TilerOutputFormat::Mvt),

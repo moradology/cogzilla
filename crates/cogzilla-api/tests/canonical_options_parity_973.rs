@@ -296,10 +296,7 @@ fn canonical_output_format_and_tiler_output_format_roundtrip_and_rejections() {
         #[cfg(feature = "avif-encode")]
         OutputFormat::Avif { quality: 65, speed: 8 },
         #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
-        OutputFormat::Jxl {
-            quality: None,
-            lossless: true,
-        },
+        OutputFormat::jxl(None, true),
         OutputFormat::RawF32,
         OutputFormat::RawF64,
         OutputFormat::Npy,

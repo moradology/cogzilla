@@ -399,7 +399,7 @@ pub fn is_known_format(ext: &str) -> bool {
     matches!(
         ext,
         "png" | "npy" | "tif" | "tiff" | "jpeg" | "jpg" | "jp2" | "webp" | "avif" | "pngraw" | "bin" | "raw" | "f32"
-    ) || (ext == "jxl" && cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))))
+    ) || (ext == "jxl" && cogzilla_tiler::JXL_ENCODE_ENABLED)
 }
 
 /// Validate `tilesize`, `padding`, and `buffer` query parameters (> 0, whole for tilesize/padding).

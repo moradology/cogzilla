@@ -15,28 +15,15 @@ pub(super) fn parse_pq_ext_format(
     ext: &str,
     pq: &ParsedQuery,
 ) -> Result<(cogzilla_tiler::OutputFormat, &'static str), cogzilla_tiler::TilerError> {
-    let (mut fmt, ct) = parse_ext_format_with_quality(
+    let (fmt, ct) = parse_ext_format_with_quality(
         ext,
         pq.webp_quality,
         pq.jpeg_quality,
         pq.jxl_quality,
         pq.quality_lossless,
     )?;
-    if pq.accept_negotiated
-        && matches!(
-            fmt,
-            cogzilla_tiler::OutputFormat::Jxl {
-                quality: None,
-                lossless: true,
-            }
-        )
-    {
-        fmt = cogzilla_tiler::OutputFormat::Jxl {
-            quality: Some(100.0),
-            lossless: true,
-        };
-    }
-    Ok((fmt, ct))
+    // An `Accept`-negotiated `.jxl` is always a visual image.
+    Ok((if pq.accept_negotiated { fmt.visual_jxl() } else { fmt }, ct))
 }
 pub(super) use cogzilla_tiler::plan::dims::{
     resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range,

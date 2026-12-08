@@ -8,7 +8,7 @@ use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options}
 use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, to_style_inputs};
 use crate::http::format::{
     ScientificJxlKind, render_output_format, try_wrap_geotiff_fmt_with_nodata,
-    validate_lossless_jxl_sample_type, wants_scientific_jxl,
+    wants_scientific_jxl,
 };
 use crate::http::mosaic_render::{mosaic_look, prepare_mosaic_pq};
 use crate::http::ogc::{build_style_for_output, resolve_geotiff_nodata};
@@ -58,12 +58,13 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
             } else {
                 build_style_for_output(pq, db, st, fmt, ct)?
             };
-            validate_lossless_jxl_sample_type(fmt, ct, pq, None, &style, st)?;
+            wants_scientific_jxl(fmt, ct, pq, None, &style, st)?;
             Ok(style)
         },
         |cog, bands, st| {
             let _ = primary_nodata.set(resolve_geotiff_nodata(pq, Some(cog)));
-            let _ = primary_jxl_kind.set(wants_scientific_jxl(fmt, ct, pq, Some(cog), bands, st));
+            // Wide sample types were rejected when the style was built above.
+            let _ = primary_jxl_kind.set(wants_scientific_jxl(fmt, ct, pq, Some(cog), bands, st).ok().flatten());
             if fmt == OutputFormat::NpyF64 { fmt } else { render_output_format(fmt, ct, pq, Some(cog), bands, st, true) }
         },
         |bands, cogs| apply_unscale_cogs(bands, cogs, None),

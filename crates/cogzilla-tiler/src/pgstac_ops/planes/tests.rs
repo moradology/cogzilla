@@ -1194,10 +1194,7 @@ async fn planes_tile_routes_scientific_jxl_for_u16_f32_and_rejects_wide_types() 
     );
     let mut look_sci = default_look();
     look_sci.asked = Some((
-        OutputFormat::Jxl {
-            quality: None,
-            lossless: true,
-        },
+        OutputFormat::jxl(None, true),
         "image/jxl",
     ));
     let (jxl_u16, ct_u16) = pt_2b
@@ -1269,13 +1266,10 @@ async fn planes_tile_routes_scientific_jxl_for_u16_f32_and_rejects_wide_types() 
         .unwrap_err();
     assert!(matches!(err_wide, crate::TilerError::BadRequest(_)));
 
-    // 4. `Accept: image/jxl` negotiated visual mode (`quality: Some(100.0)`) renders 8-bit visual JXL even on Float64!
+    // 4. `Accept: image/jxl` negotiated visual intent renders 8-bit visual JXL even on Float64.
     let mut look_neg = default_look();
     look_neg.asked = Some((
-        OutputFormat::Jxl {
-            quality: Some(100.0),
-            lossless: true,
-        },
+        OutputFormat::jxl(None, true).visual_jxl(),
         "image/jxl",
     ));
     let (jxl_vis, _) = pt_1b

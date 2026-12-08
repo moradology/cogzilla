@@ -343,9 +343,13 @@ pub fn run(data: &[u8]) {
                     w,
                     h,
                     JxlBitDepth::Uint8,
-                    JxlEncodeOptions { quality: quality, lossless: lossless, has_alpha: false },
+                    JxlEncodeOptions {
+                        quality,
+                        lossless,
+                        has_alpha: false,
+                    },
                 )
-                    .expect("encode_jxl_gray8");
+                .expect("encode_jxl_gray8");
                 verify_djxl(&jxl, &format!("gray8 {w}x{h} lossless={lossless}"));
 
                 let bands = decode_jxl_tile(&jxl, &layout(w, h, 1, SampleType::Uint8), h, 1, None)
@@ -381,7 +385,8 @@ pub fn run(data: &[u8]) {
             let refs: Vec<&[u8]> = planes.iter().map(Vec::as_slice).collect();
             let mut opts = JxlEncodeOptions::lossless();
             opts.has_alpha = has_alpha;
-            let jxl = encode_jxl_planes(JxlPlanes::U8(&refs), w, h, JxlBitDepth::Uint8, opts).expect("encode_jxl_u8_planes");
+            let jxl = encode_jxl_planes(JxlPlanes::U8(&refs), w, h, JxlBitDepth::Uint8, opts)
+                .expect("encode_jxl_u8_planes");
             verify_djxl(&jxl, &format!("u8_planes {w}x{h} bands={n_bands} alpha={has_alpha}"));
 
             let bands = decode_jxl_tile(
@@ -449,7 +454,7 @@ pub fn run(data: &[u8]) {
                 JxlBitDepth::Float32,
                 JxlEncodeOptions::lossless(),
             )
-                .expect("encode_jxl_f32_planes");
+            .expect("encode_jxl_f32_planes");
             verify_djxl(&jxl, &format!("f32_planes {w}x{h} bands={n_bands}"));
 
             let bands = decode_jxl_tile(
@@ -493,7 +498,7 @@ pub fn run(data: &[u8]) {
                         JxlBitDepth::Uint8,
                         JxlEncodeOptions::lossless(),
                     )
-                        .expect("encode multigroup u8");
+                    .expect("encode multigroup u8");
                     verify_djxl(&jxl, &format!("multigroup u8 {mw}x{mh}"));
                     let bands = decode_jxl_tile(&jxl, &layout(mw, mh, 1, SampleType::Uint8), mh, 1, None)
                         .expect("decode multigroup u8");
@@ -508,7 +513,7 @@ pub fn run(data: &[u8]) {
                         JxlBitDepth::Uint16,
                         JxlEncodeOptions::lossless(),
                     )
-                        .expect("encode multigroup u16");
+                    .expect("encode multigroup u16");
                     verify_djxl(&jxl, &format!("multigroup u16 {mw}x{mh}"));
                     let bands = decode_jxl_tile(&jxl, &layout(mw, mh, 1, SampleType::Uint16), mh, 1, None)
                         .expect("decode multigroup u16");
@@ -523,7 +528,7 @@ pub fn run(data: &[u8]) {
                         JxlBitDepth::Float32,
                         JxlEncodeOptions::lossless(),
                     )
-                        .expect("encode multigroup f32");
+                    .expect("encode multigroup f32");
                     verify_djxl(&jxl, &format!("multigroup f32 {mw}x{mh}"));
                     let bands = decode_jxl_tile(&jxl, &layout(mw, mh, 1, SampleType::Float32), mh, 1, None)
                         .expect("decode multigroup f32");

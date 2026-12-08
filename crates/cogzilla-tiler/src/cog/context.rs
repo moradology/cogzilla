@@ -539,7 +539,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     OutputFormat::Avif { quality, speed } => {
                         (4, Some((u32::from(quality) << 8) | u32::from(speed)))
                     }
-                    OutputFormat::Jxl { quality, lossless } => (
+                    OutputFormat::Jxl { quality, lossless, .. } => (
                         if lossless { 5 } else { 6 },
                         quality.map(f32::to_bits),
                     ),

@@ -466,14 +466,10 @@ fn handle_catalog_route<B>(req_ctx: RequestCtx<'_>, segs: &[&str], pq: &ParsedQu
                         },
                         "image/avif",
                     )),
-                    #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
-                    "jxl" => {
+                    "jxl" if cogzilla_tiler::JXL_ENCODE_ENABLED => {
                         let eff_q = if pq.quality_lossless { None } else { pq.jxl_quality };
                         Ok((
-                            OutputFormat::Jxl {
-                                quality: eff_q,
-                                lossless: pq.quality_lossless || eff_q.is_none(),
-                            },
+                            OutputFormat::jxl(eff_q, pq.quality_lossless || eff_q.is_none()),
                             "image/jxl",
                         ))
                     }

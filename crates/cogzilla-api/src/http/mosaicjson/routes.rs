@@ -250,7 +250,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
             Some(&first_cog),
             &treq.style,
             eff_st,
-        );
+        )?;
         let wm = cogzilla_tiler::lookup_tms("WebMercatorQuad")
             .ok_or_else(|| TilerError::BadRequest("unsupported TMS 'WebMercatorQuad'".into()))?;
         let TileGridPlan { out_dim, out_bbox: buf_bbox, .. } = build_tile_geobox(wm, "WebMercatorQuad", z, x, y, ts, pq.buffer)?;

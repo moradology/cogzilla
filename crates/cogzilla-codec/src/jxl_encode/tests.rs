@@ -742,7 +742,7 @@ fn ma_tree_node_budget_handles_tiny_64_band_float32_roundtrip() {
         JxlBitDepth::Float32,
         JxlEncodeOptions::lossless(),
     )
-        .expect("encode 2x1x64 f32 within MA-tree node budget");
+    .expect("encode 2x1x64 f32 within MA-tree node budget");
     let dec = decode_jxl_tile(
         &jxl,
         &test_layout(2, 1, 64, SampleType::Float32),

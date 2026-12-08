@@ -173,7 +173,7 @@ pub fn build_wms_layer_capabilities(
     } else {
         ""
     };
-    let jxl_fmt = if cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) {
+    let jxl_fmt = if cogzilla_tiler::JXL_ENCODE_ENABLED {
         "        <Format>image/jxl</Format>\n"
     } else {
         ""
@@ -373,8 +373,7 @@ pub fn parse_wms_format_with_quality(
         Some("image/webp") | Some("webp") => "webp",
         #[cfg(feature = "avif-encode")]
         Some("image/avif") | Some("avif") => "avif",
-        #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
-        Some("image/jxl") | Some("jxl") => "jxl",
+        Some("image/jxl") | Some("jxl") if cogzilla_tiler::JXL_ENCODE_ENABLED => "jxl",
         Some("image/tiff") | Some("image/geotiff") | Some("tif") | Some("tiff") => "tif",
         Some(other) => {
             return Err(TilerError::BadRequest(format!(

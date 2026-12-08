@@ -32,7 +32,7 @@ use crate::zarr::render_encode::{sample_window_f32, sample_window_f64, zarr_meta
 use crate::zarr::render::{
     ZarrBandSelection, ZarrCoordsTarget, ZarrRenderOpts, ZarrRenderSpec, configure_band_source,
     encode_zarr_npy, encode_zarr_raw_tif, make_zarr_slab_key, render_zarr_coords_with_ctx,
-    resolve_zarr_tif_dtype, validate_zarr_lossless_jxl_sample_type, wants_zarr_scientific_jxl,
+    resolve_zarr_tif_dtype, zarr_scientific_jxl_kind,
     zarr_wide_f64_dtype,
 };
 
@@ -71,13 +71,14 @@ pub(crate) async fn render_zarr_tile_with_ctx<Z: ZarrStore>(
         fmt,
         ..
     } = *target;
-    validate_zarr_lossless_jxl_sample_type(
+    let scientific_jxl = zarr_scientific_jxl_kind(
         ctx.var.sel_var.meta.dtype,
         opts,
         spec,
         fmt,
         selection.is_temporal(),
-    )?;
+    )?
+    .is_some();
     let use_wide_f64 = zarr_wide_f64_dtype(ctx.var.sel_var.meta, opts, spec, selection).is_some()
         && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
     let styled_array = matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy)
@@ -93,14 +94,7 @@ pub(crate) async fn render_zarr_tile_with_ctx<Z: ZarrStore>(
         || spec.custom_cmap.is_some()
         || buffer > 0.0
         || !opts.return_mask
-        || wants_zarr_scientific_jxl(
-            ctx.var.sel_var.meta.dtype,
-            opts,
-            spec,
-            fmt,
-            selection.is_temporal(),
-        )
-        .is_some();
+        || scientific_jxl;
 
     if !use_wide_f64 && tile_size == 256 && out_dim == 256 && !needs_general && !styled_array {
         render_zarr_tile_fast_256_with_ctx(ctx, target, caps).await

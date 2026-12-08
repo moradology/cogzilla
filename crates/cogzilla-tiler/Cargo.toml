@@ -146,8 +146,9 @@ required-features = ["native-io", "stac"]
 name = "mosaic_reader"
 required-features = ["native-io", "mosaic"]
 
-[[example]]
+[[bench]]
 name = "jxl_tile_bench"
+harness = false
 required-features = ["native", "avif-encode", "jxl-encode"]
 
 [[test]]

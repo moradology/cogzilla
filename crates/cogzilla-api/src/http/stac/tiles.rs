@@ -162,7 +162,7 @@ pub(super) async fn handle_tile(
             if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
                 treq.format = geotiff_render_format(treq.format, ct, &pq_stac, first_cog, &treq.style, st, all_cog);
             }
-            let jxl_kind = wants_scientific_jxl(treq.format, ct, &pq_stac, first_cog, &treq.style, st);
+            let jxl_kind = wants_scientific_jxl(treq.format, ct, &pq_stac, first_cog, &treq.style, st)?;
             check_stac_tile_bounds_native(
                 &engine.tiler, &r.assets, all_cog, &r.slot_epochs, &r.referenced_epochs,
                 r.footprint_mode, tms, coord, pq_stac.buffer, treq.tile_size, &ortho,

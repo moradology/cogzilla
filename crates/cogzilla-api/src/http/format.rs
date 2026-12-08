@@ -10,7 +10,7 @@ use cogzilla_tiler::output::select as core_format;
 pub(super) use core_format::target_grid_cog;
 pub(super) use core_format::{
     GEOTIFF_CONTENT_TYPE, ScientificJxlKind, StacAssetLike, data_band_count, default_band_count,
-    may_be_f32_array, try_wrap_geotiff_fmt_with_nodata, widest_sample_type, wrap_geotiff_fmt,
+    may_be_f32_array, try_wrap_geotiff_fmt, try_wrap_geotiff_fmt_with_nodata, widest_sample_type,
 };
 
 
@@ -32,7 +32,6 @@ fn output_inputs<'a>(
         reproject: pq.reproject,
         return_mask: pq.return_mask,
         has_embedded_palette: source_cog.is_some_and(|c| has_embedded_palette(pq, c, bands)),
-        accept_negotiated: pq.accept_negotiated,
     }
 }
 
@@ -93,19 +92,7 @@ pub(super) fn wants_scientific_jxl(
     source_cog: Option<&cogzilla_tiler::OpenedCog>,
     bands: &RenderStyle,
     sample_type: cogzilla_tiler::SampleType,
-) -> Option<ScientificJxlKind> {
+) -> Result<Option<ScientificJxlKind>, cogzilla_tiler::TilerError> {
     let view = output_inputs(pq, source_cog, bands);
     core_format::wants_scientific_jxl(fmt, ct, &view, source_cog, bands, sample_type)
-}
-
-pub(super) fn validate_lossless_jxl_sample_type(
-    fmt: OutputFormat,
-    ct: &str,
-    pq: &ParsedQuery,
-    source_cog: Option<&cogzilla_tiler::OpenedCog>,
-    bands: &RenderStyle,
-    sample_type: cogzilla_tiler::SampleType,
-) -> Result<(), cogzilla_tiler::TilerError> {
-    let view = output_inputs(pq, source_cog, bands);
-    core_format::validate_lossless_jxl_sample_type(fmt, ct, &view, source_cog, bands, sample_type)
 }

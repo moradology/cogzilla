@@ -39,7 +39,6 @@ fn wide_dtypes_select_exact_f64_for_mode_and_average() {
                 resample: mode,
                 reproject: mode,
                 return_mask: false,
-                accept_negotiated: false,
             };
             assert_eq!(
                 geotiff_render_format(
@@ -117,7 +116,6 @@ fn default_inputs() -> OutputInputs<'static> {
         reproject: ResampleMode::Nearest,
         return_mask: false,
         has_embedded_palette: false,
-        accept_negotiated: false,
     }
 }
 
@@ -292,16 +290,16 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
     {
         // RawRgba -> GeoTIFF
         let rgba = Bytes::from([255u8, 0, 128, 255].repeat(4));
-        let tif_rgba = wrap_geotiff_fmt(rgba, GEOTIFF_CONTENT_TYPE, OutputFormat::RawRgba, 2, 2, bbox, 4326, true, opts);
+        let tif_rgba = try_wrap_geotiff_fmt(rgba, GEOTIFF_CONTENT_TYPE, OutputFormat::RawRgba, 2, 2, bbox, 4326, true, opts).unwrap();
         assert!(tif_rgba.starts_with(b"II*\0"));
 
         // RawF32 -> GeoTIFF
-        let tif_f32 = wrap_geotiff_fmt(Bytes::from(f32_bytes.clone()), GEOTIFF_CONTENT_TYPE, OutputFormat::RawF32, 2, 2, bbox, 4326, true, opts);
+        let tif_f32 = try_wrap_geotiff_fmt(Bytes::from(f32_bytes.clone()), GEOTIFF_CONTENT_TYPE, OutputFormat::RawF32, 2, 2, bbox, 4326, true, opts).unwrap();
         assert!(tif_f32.starts_with(b"II*\0"));
 
         // RawF64 -> GeoTIFF
         let f64_bytes: Vec<u8> = [10.5f64, 20.5, 30.5, 40.5].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let tif_f64 = wrap_geotiff_fmt(Bytes::from(f64_bytes), GEOTIFF_CONTENT_TYPE, OutputFormat::RawF64, 2, 2, bbox, 4326, false, opts);
+        let tif_f64 = try_wrap_geotiff_fmt(Bytes::from(f64_bytes), GEOTIFF_CONTENT_TYPE, OutputFormat::RawF64, 2, 2, bbox, 4326, false, opts).unwrap();
         assert!(tif_f64.starts_with(b"II*\0"));
 
         // Npy (f32) -> GeoTIFF
@@ -309,14 +307,14 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
         let mut npy = Vec::with_capacity(hdr.len() + f32_bytes.len());
         npy.extend_from_slice(&hdr);
         npy.extend_from_slice(&f32_bytes);
-        let tif_npy = wrap_geotiff_fmt(Bytes::from(npy), GEOTIFF_CONTENT_TYPE, OutputFormat::Npy, 2, 2, bbox, 4326, false, opts);
+        let tif_npy = try_wrap_geotiff_fmt(Bytes::from(npy), GEOTIFF_CONTENT_TYPE, OutputFormat::Npy, 2, 2, bbox, 4326, false, opts).unwrap();
         assert!(tif_npy.starts_with(b"II*\0"));
     }
     let _ = f32_bytes;
 
     // RawF32 + image/png -> 16-bit PNG
     let u16_f32: Vec<u8> = [0.0f32, 1000.0, 32768.0, 65535.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let png16 = wrap_geotiff_fmt(Bytes::from(u16_f32), "image/png", OutputFormat::RawF32, 2, 2, bbox, 4326, false, opts);
+    let png16 = try_wrap_geotiff_fmt(Bytes::from(u16_f32), "image/png", OutputFormat::RawF32, 2, 2, bbox, 4326, false, opts).unwrap();
     assert!(png16.starts_with(b"\x89PNG"));
 
     // Npy + image/png with continuous alpha preserves intermediate 16-bit alpha (#1675)
@@ -330,7 +328,7 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
         Some(&alpha_1px),
         true,
     );
-    let png16_alpha = wrap_geotiff_fmt(npy_alpha, "image/png", OutputFormat::Npy, 1, 1, bbox, 4326, true, opts);
+    let png16_alpha = try_wrap_geotiff_fmt(npy_alpha, "image/png", OutputFormat::Npy, 1, 1, bbox, 4326, true, opts).unwrap();
     let expected = crate::encode::png_of_16_bits_with_alpha(&[1234.0], 1, 1, 1, Some(&alpha_1px), true);
     let binary = crate::encode::png_of_16_bits(&[1234.0], 1, 1, 1, true);
     assert!(png16_alpha.starts_with(b"\x89PNG"));
@@ -341,7 +339,7 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
 
     // Npy + image/png with RawF32 fallback bytes still encodes a valid 16-bit PNG (not blank)
     let raw_fb: Vec<u8> = [1234.0f32].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let png16_fb = wrap_geotiff_fmt(Bytes::from(raw_fb), "image/png", OutputFormat::Npy, 1, 1, bbox, 4326, true, opts);
+    let png16_fb = try_wrap_geotiff_fmt(Bytes::from(raw_fb), "image/png", OutputFormat::Npy, 1, 1, bbox, 4326, true, opts).unwrap();
     assert_eq!(png16_fb, binary);
 
     // Unified npy_absent_fill single source of truth
@@ -352,7 +350,7 @@ fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
     // Non-GeoTIFF / non-RawF32 passes through untouched
     let raw_pass = Bytes::from_static(b"passthrough");
     assert_eq!(
-        wrap_geotiff_fmt(raw_pass.clone(), "image/webp", OutputFormat::Webp { quality: None }, 2, 2, bbox, 4326, false, opts),
+        try_wrap_geotiff_fmt(raw_pass.clone(), "image/webp", OutputFormat::Webp { quality: None }, 2, 2, bbox, 4326, false, opts).unwrap(),
         raw_pass
     );
 }
@@ -439,8 +437,7 @@ fn array_in_its_type_retypes_npy_and_geotiff_with_nodata_and_rounding() {
 #[test]
 fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_malformed_or_wide() {
     use super::{
-        OutputInputs, ScientificJxlKind, try_wrap_geotiff_fmt_with_nodata,
-        validate_lossless_jxl_sample_type, wants_scientific_jxl,
+        OutputInputs, ScientificJxlKind, try_wrap_geotiff_fmt_with_nodata, wants_scientific_jxl,
     };
     use cogzilla_codec::{BlockLayout, ByteOrder, Compression, PlanarConfig, Predictor};
     use cogzilla_kernel::ColormapName;
@@ -595,17 +592,13 @@ fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_m
         reproject: ResampleMode::Nearest,
         return_mask: true,
         has_embedded_palette: false,
-        accept_negotiated: false,
     };
     let single = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 255.0),
         colormap: ColormapName::Grayscale,
     };
-    let jxl_fmt = OutputFormat::Jxl {
-        quality: None,
-        lossless: true,
-    };
+    let jxl_fmt = OutputFormat::jxl(None, true);
     for exact_f32 in [
         SampleType::Int8,
         SampleType::Int16,
@@ -613,12 +606,8 @@ fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_m
         SampleType::Float32,
     ] {
         assert_eq!(
-            wants_scientific_jxl(jxl_fmt, "image/jxl", &q, None, &single, exact_f32),
+            wants_scientific_jxl(jxl_fmt, "image/jxl", &q, None, &single, exact_f32).unwrap(),
             Some(ScientificJxlKind::Float32)
-        );
-        assert!(
-            validate_lossless_jxl_sample_type(jxl_fmt, "image/jxl", &q, None, &single, exact_f32)
-                .is_ok()
         );
     }
     for wide in [
@@ -628,15 +617,15 @@ fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_m
         SampleType::Int64,
         SampleType::Float64,
     ] {
-        assert_eq!(
-            wants_scientific_jxl(jxl_fmt, "image/jxl", &q, None, &single, wide),
-            None,
-            "{wide:?} must not silently route to Float32"
-        );
         assert!(
-            validate_lossless_jxl_sample_type(jxl_fmt, "image/jxl", &q, None, &single, wide)
-                .is_err(),
+            wants_scientific_jxl(jxl_fmt, "image/jxl", &q, None, &single, wide).is_err(),
             "{wide:?} must return BadRequest in unstyled lossless JXL mode"
+        );
+        assert_eq!(
+            wants_scientific_jxl(jxl_fmt.visual_jxl(), "image/jxl", &q, None, &single, wide)
+                .unwrap(),
+            None,
+            "an Accept-negotiated {wide:?} request stays visual"
         );
     }
 }

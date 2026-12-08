@@ -3,7 +3,7 @@
 //! scientific tiles, and against PNG, WebP, and AVIF on 8-bit RGBA visual tiles (#791).
 //!
 //! Run with:
-//! `cargo run --release -p cogzilla-tiler --example jxl_tile_bench --features avif-encode,jxl-encode`
+//! `cargo bench -p cogzilla-tiler --bench jxl_tile_bench --features avif-encode,jxl-encode`
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -432,10 +432,7 @@ fn main() {
                 256,
                 256,
                 &rgba,
-                OutputFormat::Jxl {
-                    quality: None,
-                    lossless: true,
-                },
+                OutputFormat::jxl(None, true),
                 true,
             );
             jxl_ll_bytes.len()
@@ -501,10 +498,7 @@ fn main() {
                 256,
                 256,
                 &rgba,
-                OutputFormat::Jxl {
-                    quality: Some(75.0),
-                    lossless: false,
-                },
+                OutputFormat::jxl(Some(75.0), false),
                 true,
             )
             .len()

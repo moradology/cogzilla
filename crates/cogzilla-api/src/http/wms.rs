@@ -17,8 +17,7 @@ use crate::http::geo::cog_native_epsg_and_bounds;
 use crate::http::array_resolve::{geotiff_stage_options, try_finalize_image_output};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::format::{
-    data_band_count, geotiff_render_format, validate_lossless_jxl_sample_type,
-    wants_scientific_jxl, widest_sample_type,
+    data_band_count, geotiff_render_format, wants_scientific_jxl, widest_sample_type,
 };
 use crate::http::parsing::{parse_bbox4, percent_decode, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
@@ -354,8 +353,7 @@ async fn handle_cog_wms_inner(
             )
             .await?;
             let pq = &pq_wms;
-            validate_lossless_jxl_sample_type(fmt, ct, pq, Some(&cogs[0]), &bands, st)?;
-            let jxl_kind = wants_scientific_jxl(fmt, ct, pq, Some(&cogs[0]), &bands, st);
+            let jxl_kind = wants_scientific_jxl(fmt, ct, pq, Some(&cogs[0]), &bands, st)?;
             let fmt = geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             // "The default value is FALSE if this parameter is absent from the request. ... When
             // TRANSPARENT is set to FALSE, non-data pixels shall be set to the value of BGCOLOR"

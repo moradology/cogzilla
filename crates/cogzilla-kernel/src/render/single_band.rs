@@ -754,7 +754,7 @@ pub(super) fn encode_opaque_u8_index_rows_wh(
             }
             encode_opaque_filtered_png(width as u32, height as u32, style.colormap, &img_buf[..total])
         }
-        OutputFormat::Jxl { quality, lossless }
+        OutputFormat::Jxl { quality, lossless, .. }
             if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) =>
         {
             let total = width * height;
@@ -935,7 +935,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                     buf[off..off + 4].copy_from_slice(&px_u32.to_le_bytes());
                 }
             }
-            if let OutputFormat::Jxl { quality, lossless } = style.format
+            if let OutputFormat::Jxl { quality, lossless, .. } = style.format
                 && matches!(style.colormap, crate::colormap::ColormapName::Grayscale)
             {
                 return crate::jxl::encode_jxl_grey_rgba(

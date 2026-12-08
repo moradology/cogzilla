@@ -11,7 +11,8 @@ use cogzilla_raster::SampleType;
 use crate::cog::{TileRequest, TilerContext};
 use crate::array_type::ArrayRule;
 use crate::output::select::{
-    ScientificJxlKind, parse_ext_format_with_quality, try_wrap_geotiff_fmt_with_nodata,
+    JxlStyling, ScientificJxlKind, has_source_palette, is_unstyled, parse_ext_format_with_quality,
+    try_wrap_geotiff_fmt_with_nodata,
 };
 use crate::plan::RenderStyle;
 use crate::plan::dims::{has_embedded_palette, reads_whole_numbers};
@@ -138,14 +139,27 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
         }
         let raw = matches!(p.explicit, "bin" | "raw" | "f32");
         let array = p.explicit == "npy";
+        let parse_asked = || -> Result<(OutputFormat, &'static str), TilerError> {
+            let (format, content_type) = parse_ext_format_with_quality(
+                p.explicit,
+                p.tile_inputs.webp_quality,
+                p.jpeg_quality,
+                p.tile_inputs.jxl_quality,
+                p.tile_inputs.quality_lossless,
+            )?;
+            let format = if p.tile_inputs.accept_negotiated { format.visual_jxl() } else { format };
+            Ok((format, content_type))
+        };
+        let jxl_styling = JxlStyling {
+            has_rescale: !p.rescale.is_empty(),
+            has_colormap: p.colormap_explicit || p.custom.is_some(),
+            has_color_formula: formula.is_some(),
+            is_shown: false,
+            has_palette: has_source_palette(Some(&first)),
+        };
         let sci_jxl = !p.auto_format
             && p.explicit == "jxl"
-            && !p.tile_inputs.accept_negotiated
-            && (p.tile_inputs.quality_lossless || p.tile_inputs.jxl_quality.is_none())
-            && p.rescale.is_empty()
-            && !p.colormap_explicit
-            && p.custom.is_none()
-            && formula.is_none();
+            && parse_asked().is_ok_and(|(format, ct)| is_unstyled(format, ct, jxl_styling));
         let preferred = p.planes_preferred
             && !raw
             && full.extra_samples.is_empty()
@@ -170,27 +184,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             let asked = if p.auto_format {
                 None
             } else {
-                let (mut format, content_type) = parse_ext_format_with_quality(
-                    p.explicit,
-                    p.tile_inputs.webp_quality,
-                    p.jpeg_quality,
-                    p.tile_inputs.jxl_quality,
-                    p.tile_inputs.quality_lossless,
-                )?;
-                if p.tile_inputs.accept_negotiated
-                    && matches!(
-                        format,
-                        OutputFormat::Jxl {
-                            quality: None,
-                            lossless: true
-                        }
-                    )
-                {
-                    format = OutputFormat::Jxl {
-                        quality: Some(100.0),
-                        lossless: true,
-                    };
-                }
+                let (format, content_type) = parse_asked()?;
                 if matches!(format, OutputFormat::RawF32) {
                     return Err(TilerError::BadRequest("raw array formats are not supported with these assets and options yet".into()));
                 }
@@ -347,11 +341,9 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                 && !p.has_algorithm
                 && full.extra_samples.is_empty()
                 && !palette(&treq.bands);
-            let sci_jxl_fold = content_type == "image/jxl"
-                && raw_array
+            let sci_jxl_fold = raw_array
+                && is_unstyled(treq.format, content_type, jxl_styling)
                 && own_bands
-                && !p.colormap_explicit
-                && formula.is_none()
                 && p.expression.is_none()
                 && !p.has_algorithm
                 && !palette(&treq.bands);

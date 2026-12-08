@@ -16,11 +16,12 @@ pub use crate::encode::GEOTIFF_CONTENT_TYPE;
 
 #[doc(hidden)]
 pub use compat::{
-    OutputInputs, ScientificJxlKind, StacAssetLike, default_band_count, geotiff_render_format,
+    JxlStyling, OutputInputs, ScientificJxlKind, StacAssetLike, WideJxlSampleType,
+    default_band_count, geotiff_render_format, has_source_palette, is_unstyled,
     masked_f32_render_format, parse_ext_format, parse_ext_format_with_quality, reads_type,
-    render_output_format, try_wrap_geotiff_fmt_with_nodata, u16_png_render_format,
-    validate_lossless_jxl_sample_type, wants_f32_geotiff, wants_scientific_jxl, wants_u16_png,
-    widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
+    render_output_format, scientific_jxl_kind, try_wrap_geotiff_fmt,
+    try_wrap_geotiff_fmt_with_nodata, u16_png_render_format, wants_f32_geotiff,
+    wants_scientific_jxl, wants_u16_png, widest_sample_type,
 };
 
 /// Single source of truth for the `absent` fill value passed to typed `.npy` encoders:
@@ -271,7 +272,6 @@ mod compat {
         jxl_quality: Option<f32>,
         quality_lossless: bool,
     ) -> Result<(OutputFormat, &'static str), TilerError> {
-        let _ = jxl_quality;
         match ext {
             "png" | "pngraw" => Ok((OutputFormat::Png, "image/png")),
             "tif" | "tiff" => Ok((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE)),
@@ -290,14 +290,10 @@ mod compat {
                 },
                 "image/avif",
             )),
-            #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
-            "jxl" => {
+            "jxl" if crate::JXL_ENCODE_ENABLED => {
                 let eff_q = if quality_lossless { None } else { jxl_quality };
                 Ok((
-                    OutputFormat::Jxl {
-                        quality: eff_q,
-                        lossless: quality_lossless || eff_q.is_none(),
-                    },
+                    OutputFormat::jxl(eff_q, quality_lossless || eff_q.is_none()),
                     "image/jxl",
                 ))
             }
@@ -417,7 +413,19 @@ mod compat {
         pub reproject: ResampleMode,
         pub return_mask: bool,
         pub has_embedded_palette: bool,
-        pub accept_negotiated: bool,
+    }
+
+    impl OutputInputs<'_> {
+        /// Visual styling that keeps a `.jxl` request off the scientific path.
+        pub fn jxl_styling(&self, source_cog: Option<&cogzilla_io::OpenedCog>) -> JxlStyling {
+            JxlStyling {
+                has_rescale: self.has_rescale,
+                has_colormap: self.colormap_explicit || self.has_custom_colormap,
+                has_color_formula: self.has_color_formula,
+                is_shown: self.is_shown,
+                has_palette: self.has_embedded_palette || has_source_palette(source_cog),
+            }
+        }
     }
 
     /// Native lossless scientific sample representation for explicit unstyled `.jxl` requests.
@@ -427,9 +435,98 @@ mod compat {
         Float32,
     }
 
-    /// Return `Some(ScientificJxlKind)` when an explicit (non-`Accept`-negotiated), unstyled,
-    /// lossless `.jxl` request on non-`Uint8` data should emit bit-exact scientific Modular JXL
-    /// (`Uint16` or `Float32`) instead of downscaling to visual 8-bit RGB/RGBA.
+    /// A raw sample type that lossless scientific JPEG-XL cannot hold without precision loss.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct WideJxlSampleType(pub SampleType);
+
+    impl std::fmt::Display for WideJxlSampleType {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "lossless scientific JPEG-XL (.jxl) cannot represent raw `{}` without precision loss; pass `rescale=`/`colormap_name=` or `quality=<1..99>` for visual 8-bit JXL, or use `.tif`/`.npy` for wide numeric output",
+                self.0.numpy_name()
+            )
+        }
+    }
+
+    impl From<WideJxlSampleType> for TilerError {
+        fn from(e: WideJxlSampleType) -> Self {
+            Self::BadRequest(e.to_string())
+        }
+    }
+
+    /// Map a raw sample type to its lossless scientific JPEG-XL representation: `None` for
+    /// `uint8` (served as visual JXL), an error for types wider than `float32`.
+    pub fn scientific_jxl_kind(
+        sample_type: SampleType,
+    ) -> Result<Option<ScientificJxlKind>, WideJxlSampleType> {
+        match sample_type {
+            SampleType::Uint8 => Ok(None),
+            SampleType::Bool
+            | SampleType::Uint1
+            | SampleType::Uint4
+            | SampleType::Uint12
+            | SampleType::Uint16 => Ok(Some(ScientificJxlKind::Uint16)),
+            SampleType::Int8 | SampleType::Int16 | SampleType::Float16 | SampleType::Float32 => {
+                Ok(Some(ScientificJxlKind::Float32))
+            }
+            SampleType::Uint32
+            | SampleType::Int32
+            | SampleType::Uint64
+            | SampleType::Int64
+            | SampleType::Float64
+            | SampleType::CInt16
+            | SampleType::CInt32
+            | SampleType::CFloat32
+            | SampleType::CFloat64 => Err(WideJxlSampleType(sample_type)),
+        }
+    }
+
+    /// Visual styling that turns a `.jxl` request into an 8-bit visual image.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct JxlStyling {
+        pub has_rescale: bool,
+        /// A named or custom colormap.
+        pub has_colormap: bool,
+        pub has_color_formula: bool,
+        /// Output styled for display (`shown`).
+        pub is_shown: bool,
+        /// An embedded palette, source colormap or MinIsWhite photometric.
+        pub has_palette: bool,
+    }
+
+    /// Whether the source COG carries a colormap or MinIsWhite photometric that renders visually.
+    pub fn has_source_palette(source_cog: Option<&cogzilla_io::OpenedCog>) -> bool {
+        source_cog.is_some_and(|c| c.index.color_map.is_some() || miniswhite_visual_max(c).is_some())
+    }
+
+    /// Whether a request keeps raw sample values as scientific JPEG-XL: a `.jxl` response with
+    /// [`JxlIntent::Scientific`](cogzilla_kernel::JxlIntent::Scientific) (or the `RawF32`/`Npy`
+    /// staging format it was remapped to) and no visual styling.
+    pub fn is_unstyled(fmt: OutputFormat, ct: &str, styling: JxlStyling) -> bool {
+        let JxlStyling {
+            has_rescale,
+            has_colormap,
+            has_color_formula,
+            is_shown,
+            has_palette,
+        } = styling;
+        crate::JXL_ENCODE_ENABLED
+            && ct == "image/jxl"
+            && matches!(
+                fmt,
+                OutputFormat::Jxl {
+                    intent: cogzilla_kernel::JxlIntent::Scientific,
+                    ..
+                } | OutputFormat::RawF32
+                    | OutputFormat::Npy
+            )
+            && !(has_rescale || has_colormap || has_color_formula || is_shown || has_palette)
+    }
+
+    /// Return `Some(ScientificJxlKind)` when an unstyled scientific `.jxl` request on non-`uint8`
+    /// data should emit bit-exact Modular JXL instead of visual 8-bit RGB/RGBA. Raw band styles on
+    /// types wider than `float32` are rejected rather than silently narrowed.
     pub fn wants_scientific_jxl(
         fmt: OutputFormat,
         ct: &str,
@@ -437,29 +534,11 @@ mod compat {
         source_cog: Option<&cogzilla_io::OpenedCog>,
         bands: &RenderStyle,
         sample_type: SampleType,
-    ) -> Option<ScientificJxlKind> {
-        if !cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) {
-            return None;
+    ) -> Result<Option<ScientificJxlKind>, TilerError> {
+        if !is_unstyled(fmt, ct, q.jxl_styling(source_cog)) {
+            return Ok(None);
         }
-        if ct != "image/jxl"
-            || q.accept_negotiated
-            || q.has_rescale
-            || q.colormap_explicit
-            || q.has_custom_colormap
-            || q.has_color_formula
-            || q.is_shown
-            || q.has_embedded_palette
-            || !matches!(
-                fmt,
-                OutputFormat::Jxl { lossless: true, .. } | OutputFormat::RawF32 | OutputFormat::Npy
-            )
-            || source_cog.is_some_and(|c| {
-                c.index.color_map.is_some() || miniswhite_visual_max(c).is_some()
-            })
-        {
-            return None;
-        }
-        match bands {
+        Ok(match bands {
             RenderStyle::Terrain { .. }
             | RenderStyle::LuptonRgb { .. }
             | RenderStyle::Vector { .. } => None,
@@ -485,27 +564,7 @@ mod compat {
                 if q.unscale {
                     Some(ScientificJxlKind::Float32)
                 } else {
-                    match sample_type {
-                        SampleType::Uint8 => None,
-                        SampleType::Bool
-                        | SampleType::Uint1
-                        | SampleType::Uint4
-                        | SampleType::Uint12
-                        | SampleType::Uint16 => Some(ScientificJxlKind::Uint16),
-                        SampleType::Int8
-                        | SampleType::Int16
-                        | SampleType::Float16
-                        | SampleType::Float32 => Some(ScientificJxlKind::Float32),
-                        SampleType::Uint32
-                        | SampleType::Int32
-                        | SampleType::Uint64
-                        | SampleType::Int64
-                        | SampleType::Float64
-                        | SampleType::CInt16
-                        | SampleType::CInt32
-                        | SampleType::CFloat32
-                        | SampleType::CFloat64 => None,
-                    }
+                    scientific_jxl_kind(sample_type)?
                 }
             }
             RenderStyle::ExprVm { .. }
@@ -516,63 +575,7 @@ mod compat {
             | RenderStyle::ComplexCoherence { .. }
             | RenderStyle::Spectral { .. }
             | RenderStyle::SarRgb { .. } => Some(ScientificJxlKind::Float32),
-        }
-    }
-
-    /// Reject explicit (`!q.accept_negotiated`), unstyled, lossless `.jxl` requests on wide raw
-    /// `SampleType`s (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`, raw complex) instead of
-    /// silently narrowing them to `Float32` or 8-bit visual output.
-    pub fn validate_lossless_jxl_sample_type(
-        fmt: OutputFormat,
-        ct: &str,
-        q: &OutputInputs<'_>,
-        source_cog: Option<&cogzilla_io::OpenedCog>,
-        bands: &RenderStyle,
-        sample_type: SampleType,
-    ) -> Result<(), TilerError> {
-        if !cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) {
-            return Ok(());
-        }
-        if ct != "image/jxl"
-            || q.accept_negotiated
-            || q.unscale
-            || q.has_rescale
-            || q.colormap_explicit
-            || q.has_custom_colormap
-            || q.has_color_formula
-            || q.is_shown
-            || q.has_embedded_palette
-            || !matches!(fmt, OutputFormat::Jxl { lossless: true, .. })
-            || source_cog.is_some_and(|c| {
-                c.index.color_map.is_some() || miniswhite_visual_max(c).is_some()
-            })
-        {
-            return Ok(());
-        }
-        if matches!(
-            bands,
-            RenderStyle::SingleBand { .. }
-                | RenderStyle::Rgb { .. }
-                | RenderStyle::Pansharpen { .. }
-                | RenderStyle::MultiBand { .. }
-        ) && matches!(
-            sample_type,
-            SampleType::Uint32
-                | SampleType::Int32
-                | SampleType::Uint64
-                | SampleType::Int64
-                | SampleType::Float64
-                | SampleType::CInt16
-                | SampleType::CInt32
-                | SampleType::CFloat32
-                | SampleType::CFloat64
-        ) {
-            return Err(TilerError::BadRequest(format!(
-                "lossless scientific JPEG-XL (.jxl) cannot represent raw `{}` without precision loss; pass `rescale=`/`colormap_name=` or `quality=<1..99>` for visual 8-bit JXL, or use `.tif`/`.npy` for wide numeric output",
-                sample_type.numpy_name()
-            )));
-        }
-        Ok(())
+        })
     }
 
     /// Return true when a `.tif`/`.tiff` request should emit a native IEEE Float32 GeoTIFF
@@ -662,7 +665,8 @@ mod compat {
             } else {
                 masked_f32_render_format(source_cog, q.return_mask)
             }
-        } else if let Some(jxl_kind) =
+        } else if let Ok(Some(jxl_kind)) =
+            // Wide sample types are rejected when the request is planned.
             wants_scientific_jxl(fmt, ct, q, source_cog, bands, sample_type)
         {
             match jxl_kind {
@@ -742,7 +746,7 @@ mod compat {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn wrap_geotiff_fmt(
+    pub fn try_wrap_geotiff_fmt(
         data: Bytes,
         ct: &'static str,
         fmt: OutputFormat,
@@ -752,41 +756,20 @@ mod compat {
         epsg: u16,
         return_mask: bool,
         tiff_options: GeoTiffWriteOptions,
-    ) -> Bytes {
-        wrap_geotiff_fmt_with_nodata(data, ct, fmt, w, h, bbox, epsg, return_mask, None, tiff_options)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn wrap_geotiff_fmt_with_nodata(
-        data: Bytes,
-        ct: &'static str,
-        fmt: OutputFormat,
-        w: u32,
-        h: u32,
-        bbox: [f64; 4],
-        epsg: u16,
-        return_mask: bool,
-        nodata: Option<&str>,
-        tiff_options: GeoTiffWriteOptions,
-    ) -> Bytes {
-        let inferred_jxl_kind = (ct == "image/jxl").then_some(match fmt {
-            OutputFormat::Npy => ScientificJxlKind::Uint16,
-            _ => ScientificJxlKind::Float32,
-        });
+    ) -> Result<Bytes, TilerError> {
         try_wrap_geotiff_fmt_with_nodata(
             data,
             ct,
             fmt,
-            inferred_jxl_kind,
+            None,
             w,
             h,
             bbox,
             epsg,
             return_mask,
-            nodata,
+            None,
             tiff_options,
         )
-        .unwrap_or_default()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -803,7 +786,6 @@ mod compat {
         nodata: Option<&str>,
         tiff_options: GeoTiffWriteOptions,
     ) -> Result<Bytes, TilerError> {
-        let _ = jxl_kind;
         let out = if ct == GEOTIFF_CONTENT_TYPE {
             #[cfg(not(feature = "writer"))]
             {
@@ -935,31 +917,15 @@ mod compat {
             );
             png_of_16_bits(&[], 1, w.max(1) as usize, h.max(1) as usize, return_mask)
         } else if ct == "image/jxl" && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
-            #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
-            {
-                let kind = jxl_kind.ok_or_else(|| {
-                    TilerError::Io(cogzilla_codec::CodecError::Jxl(
-                        "missing explicit ScientificJxlKind for staged scientific JXL output"
-                            .into(),
-                    ).into())
-                })?;
-                return try_encode_scientific_jxl_from_staged(
-                    &data,
-                    fmt,
-                    kind,
-                    w,
-                    h,
-                    return_mask,
-                    nodata,
-                );
-            }
-            #[cfg(not(all(feature = "jxl-encode", not(target_arch = "wasm32"))))]
-            {
-                let _ = (data, fmt, w, h, return_mask, nodata);
-                return Err(TilerError::NotImplemented(
-                    "JPEG-XL encoding is not enabled in this build".into(),
-                ));
-            }
+            let kind = jxl_kind.ok_or_else(|| {
+                TilerError::Io(
+                    cogzilla_codec::CodecError::Jxl(
+                        "missing explicit ScientificJxlKind for staged scientific JXL output".into(),
+                    )
+                    .into(),
+                )
+            })?;
+            return try_encode_scientific_jxl_from_staged(&data, fmt, kind, w, h, return_mask, nodata);
         } else {
             data
         };
@@ -1086,8 +1052,8 @@ mod compat {
                                 JxlBitDepth::Float32,
                                 opts,
                             )
-                                .map(Bytes::from)
-                                .map_err(map_codec)
+                            .map(Bytes::from)
+                            .map_err(map_codec)
                         } else {
                             let refs: Vec<&[f32]> = (0..n_bands)
                                 .map(|b| &vals[b * n_px..(b + 1) * n_px])
@@ -1099,8 +1065,8 @@ mod compat {
                                 JxlBitDepth::Float32,
                                 opts,
                             )
-                                .map(Bytes::from)
-                                .map_err(map_codec)
+                            .map(Bytes::from)
+                            .map_err(map_codec)
                         }
                     }
                 }
@@ -1136,8 +1102,8 @@ mod compat {
                             JxlBitDepth::Float32,
                             JxlEncodeOptions::lossless(),
                         )
-                            .map(Bytes::from)
-                            .map_err(map_codec)
+                        .map(Bytes::from)
+                        .map_err(map_codec)
                     }
                     ScientificJxlKind::Uint16 => try_encode_u16_jxl_from_f32_vals(
                         &vals,
@@ -1154,6 +1120,21 @@ mod compat {
                 "unexpected staging format {other:?} for scientific JXL"
             ))),
         }
+    }
+
+    #[cfg(not(all(feature = "jxl-encode", not(target_arch = "wasm32"))))]
+    fn try_encode_scientific_jxl_from_staged(
+        _: &[u8],
+        _: OutputFormat,
+        _: ScientificJxlKind,
+        _: u32,
+        _: u32,
+        _: bool,
+        _: Option<&str>,
+    ) -> Result<Bytes, TilerError> {
+        Err(TilerError::NotImplemented(
+            "JPEG-XL encoding is not enabled in this build".into(),
+        ))
     }
 
     #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]

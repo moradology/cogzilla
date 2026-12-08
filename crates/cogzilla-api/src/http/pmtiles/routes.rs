@@ -7,7 +7,7 @@ use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesPointValues, PmTilesRenderPa
 use crate::engine::TileEngine;
 use crate::http::format::{
     GEOTIFF_CONTENT_TYPE, ScientificJxlKind, geotiff_render_format,
-    validate_lossless_jxl_sample_type, wants_scientific_jxl,
+    wants_scientific_jxl,
 };
 use crate::http::geo::reproject_wgs84_bounds;
 use crate::http::ogc::apply_point_filters;
@@ -547,7 +547,6 @@ async fn handle_tile(
                             params,
                             |data_bands, sample_type| {
                                 let style = crate::http::band_request::build_render_style(pq, data_bands, sample_type)?;
-                                validate_lossless_jxl_sample_type(base_fmt, content_type, pq, None, &style, sample_type)?;
                                 let _ = resolved_jxl_kind.set(wants_scientific_jxl(
                                     base_fmt,
                                     content_type,
@@ -555,7 +554,7 @@ async fn handle_tile(
                                     None,
                                     &style,
                                     sample_type,
-                                ));
+                                )?);
                                 let eff_fmt = geotiff_render_format(base_fmt, content_type, pq, None, &style, sample_type, false);
                                 if !matches!(
                                     eff_fmt,

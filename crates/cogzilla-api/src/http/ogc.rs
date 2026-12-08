@@ -325,14 +325,6 @@ pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLi
     let jxl_kind = if spec.auto_fmt {
         None
     } else {
-        crate::http::format::validate_lossless_jxl_sample_type(
-            spec.raw_fmt,
-            spec.ct,
-            pq,
-            spec.primary_cog,
-            &style,
-            spec.sample_type,
-        )?;
         crate::http::format::wants_scientific_jxl(
             spec.raw_fmt,
             spec.ct,
@@ -340,7 +332,7 @@ pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLi
             spec.primary_cog,
             &style,
             spec.sample_type,
-        )
+        )?
     };
     let fmt = if spec.auto_fmt {
         OutputFormat::RawRgba
@@ -384,7 +376,6 @@ pub(super) fn build_style_for_output(
         style,
         fmt,
         ct,
-        pq.accept_negotiated,
         core_tile::MultibandDefaultHints {
             bidx_empty: pq.bidx.is_empty(),
             has_expr: pq.expr_raw.is_some(),

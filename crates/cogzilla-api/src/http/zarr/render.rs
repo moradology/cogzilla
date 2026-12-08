@@ -214,6 +214,7 @@ pub(super) fn encode_zarr_plane(
         plane, dims.0, dims.1, dst_bounds, dst_epsg, &q.to_render_opts(), spec, fmt,
         cogzilla_tiler::SampleType::Float32, false,
     )
+    .expect("test Zarr plane encodes")
 }
 
 #[derive(Debug, Clone, Copy)]

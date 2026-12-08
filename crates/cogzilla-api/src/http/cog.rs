@@ -424,7 +424,7 @@ async fn render_cog_raster_tile(
     if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
         treq.format = geotiff_render_format(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st, true);
     }
-    let jxl_kind = wants_scientific_jxl(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st);
+    let jxl_kind = wants_scientific_jxl(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st)?;
     // A 2D colormap paints the two channels itself: never an indexed or 16-bit PNG.
     let bivariate_fmt = pq.colormap_2d.map(|_| (treq.format, ct));
     let ortho = pq.ortho_options();

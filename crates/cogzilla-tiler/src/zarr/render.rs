@@ -27,7 +27,7 @@ pub use super::render_encode::{
     ZarrExactInt64EncodeParams, ZarrF64EncodeParams, configure_band_source,
     encode_zarr_exact_int64_plane, encode_zarr_f64_plane, encode_zarr_npy, encode_zarr_plane_typed,
     encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif, f32_plane_to_le_bytes,
-    resolve_zarr_tif_dtype, validate_zarr_lossless_jxl_sample_type, wants_zarr_scientific_jxl,
+    resolve_zarr_tif_dtype, zarr_jxl_styling, zarr_scientific_jxl_kind,
     zarr_exact_int64_dtype, zarr_wide_f64_dtype,
 };
 pub use super::selection::{
@@ -48,19 +48,8 @@ pub fn try_build_zarr_render_plan(
 ) -> Option<crate::plan::RenderPlan> {
     use crate::plan::{RenderPlan, RenderStyle, TilerOutputFormat};
 
-    let is_visual_jxl = match fmt {
-        OutputFormat::Jxl {
-            quality: None,
-            lossless: true,
-        } => {
-            opts.rescale.is_some()
-                || opts.colormap_explicit
-                || spec.custom_cmap.is_some()
-                || spec.color_formula.is_some()
-        }
-        OutputFormat::Jxl { .. } => true,
-        _ => false,
-    };
+    let is_visual_jxl = matches!(fmt, OutputFormat::Jxl { .. })
+        && !crate::output::select::is_unstyled(fmt, "image/jxl", zarr_jxl_styling(opts, spec));
     if !(matches!(
         fmt,
         OutputFormat::Png
@@ -453,7 +442,11 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         });
     }
 
-    if wants_zarr_scientific_jxl(src_dtype, opts, spec, fmt, selection.is_temporal()).is_some() {
+    // Scientific (or rejected wide-type) `.jxl` renders take the general path.
+    if !matches!(
+        zarr_scientific_jxl_kind(src_dtype, opts, spec, fmt, selection.is_temporal()),
+        Ok(None)
+    ) {
         return None;
     }
     if !matches!(
@@ -730,7 +723,7 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
             ),
         });
     }
-    validate_zarr_lossless_jxl_sample_type(
+    zarr_scientific_jxl_kind(
         sel_var.meta.dtype,
         opts,
         spec,
@@ -922,7 +915,7 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
                 fmt,
                 sel_var.meta.dtype,
                 selection.is_temporal(),
-            ),
+            )?,
             RenderPath::FusedCpu,
         ));
     }
@@ -940,7 +933,7 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
             fmt,
             sel_var.meta.dtype,
             selection.is_temporal(),
-        ),
+        )?,
         RenderPath::FusedCpu,
     ))
 }

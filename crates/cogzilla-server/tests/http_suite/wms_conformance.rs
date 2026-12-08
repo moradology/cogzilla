@@ -338,7 +338,7 @@ async fn getmap_content_type_is_exactly_the_requested_format() {
         if cfg!(feature = "avif-encode") {
             expected.push("image/avif");
         }
-        if cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) {
+        if cogzilla_tiler::JXL_ENCODE_ENABLED {
             expected.push("image/jxl");
         }
         expected.push("image/tiff");

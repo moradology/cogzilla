@@ -217,10 +217,7 @@ mod tests {
         let f: OutputFormat = "jxl".parse().unwrap();
         assert_eq!(
             f,
-            OutputFormat::Jxl {
-                quality: None,
-                lossless: true
-            }
+            OutputFormat::jxl(None, true)
         );
         assert_eq!(f.as_str(), "jxl");
 

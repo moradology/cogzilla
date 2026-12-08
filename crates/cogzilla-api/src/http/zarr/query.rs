@@ -293,25 +293,11 @@ pub(super) fn parse_output_format(
         "tif" | "tiff" => Ok((OutputFormat::RawF32, "image/tiff; application=geotiff")),
         "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
         other => {
-            let (mut fmt, ct) = crate::http::parsing::parse_pq_ext_format(other, &q.common)
-                .map_err(|e| ZarrError::InvalidSelection {
+            crate::http::parsing::parse_pq_ext_format(other, &q.common).map_err(|e| {
+                ZarrError::InvalidSelection {
                     detail: e.to_string(),
-                })?;
-            if q.common.accept_negotiated
-                && matches!(
-                    fmt,
-                    OutputFormat::Jxl {
-                        quality: None,
-                        lossless: true
-                    }
-                )
-            {
-                fmt = OutputFormat::Jxl {
-                    quality: Some(100.0),
-                    lossless: true,
-                };
-            }
-            Ok((fmt, ct))
+                }
+            })
         }
     }
 }

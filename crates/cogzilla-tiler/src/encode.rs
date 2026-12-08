@@ -320,7 +320,7 @@ fn encode_rgba_output_as(
                 cogzilla_kernel::avif::encode_avif_rgb(w as u32, h as u32, &rgb, quality, speed)
             }
         }
-        OutputFormat::Jxl { quality, lossless } => {
+        OutputFormat::Jxl { quality, lossless, .. } => {
             let pixels = w.saturating_mul(h);
             let rgba = &rgba[..pixels.saturating_mul(4).min(rgba.len())];
             let is_gray = grey_if_grey

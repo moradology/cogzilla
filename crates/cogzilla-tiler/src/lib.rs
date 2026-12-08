@@ -292,9 +292,12 @@ pub use cogzilla_kernel::{
     render_legend_png, UvFrame, VectorAlgorithm, DEFAULT_WIND_PNG_RANGE, compute_kinematics,
     pack_wind_png_rgba, rotate_uv_grid_to_earth,
     GlyphKind, GlyphStyle, GlyphVector, SpeedUnits, render_wind_glyphs, GLYPH_SPACING_RANGE,
-    OutputFormat, PansharpenParams, ResampleMode, SpectralExpr,
+    JxlIntent, OutputFormat, PansharpenParams, ResampleMode, SpectralExpr,
 };
 pub use crate::shims::{ExprProgram, GeoTiffWriteOptions};
+
+/// Whether this build encodes JPEG-XL (`jxl-encode` feature on a non-`wasm32` target).
+pub const JXL_ENCODE_ENABLED: bool = cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32")));
 pub use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 pub use cogzilla_proj::{mercator_to_lonlat_deg, normalize_geographic_lon, tile_bounds_3857};
 pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, VerticalDatum, WEB_MERCATOR_MAX_LAT};

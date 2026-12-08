@@ -9,10 +9,11 @@ async fn empty_stac_items_preserve_requested_geotiff_encoding() {
     let typed = matches!(asked, Some(ArrayAsked::Typed(..)));
     assert!(typed);
     let fmt = OutputFormat::RawF32;
-    let (stage, _) = finalize_image_output(
+    let (stage, _) = try_finalize_image_output(
         Bytes::from(1f32.to_le_bytes().repeat(4)),
         GEOTIFF_CONTENT_TYPE,
         fmt,
+        None,
         false,
         2,
         2,
@@ -21,7 +22,7 @@ async fn empty_stac_items_preserve_requested_geotiff_encoding() {
         85,
         pq.return_mask,
         geotiff_stage_options(&pq, fmt, GEOTIFF_CONTENT_TYPE, typed),
-    );
+    ).unwrap();
     let engine = TileEngine::new(0);
     assert!(cogzilla_tiff::parse_cog(&stage).unwrap().full_res().is_stripped);
     for result in [

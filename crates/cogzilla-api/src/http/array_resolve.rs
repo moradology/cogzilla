@@ -13,7 +13,7 @@ use std::sync::Arc;
 use cogzilla_tiler::output::array as tiler_ar;
 pub(super) type ArrayAsked = tiler_ar::ArrayAsked<ParsedQuery>;
 pub(super) use cogzilla_tiler::output::finalize::{
-    finalize_image_output, try_finalize_image_output, try_finalize_image_output_with_nodata,
+    try_finalize_image_output, try_finalize_image_output_with_nodata,
 };
 pub(super) fn array_asked(pq: &ParsedQuery, last: Option<&&str>) -> Option<ArrayAsked> {
     let folded;

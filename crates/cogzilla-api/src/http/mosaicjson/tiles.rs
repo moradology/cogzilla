@@ -13,7 +13,7 @@ use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::array_resolve::{ArrayAsked, array_asked, mosaic_array_in_its_type, try_finalize_image_output_with_nodata};
-use crate::http::format::{ScientificJxlKind, try_wrap_geotiff_fmt_with_nodata, wants_scientific_jxl, wrap_geotiff_fmt};
+use crate::http::format::{ScientificJxlKind, try_wrap_geotiff_fmt, try_wrap_geotiff_fmt_with_nodata, wants_scientific_jxl};
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_composite::{
     MosaicCompositeTarget, compute_mosaic_empty_polygon_stats,
@@ -94,7 +94,7 @@ fn handle_empty_mosaic_tile(
         let npy = cogzilla_tiler::encode_npy_typed_f64(
             &vec![f64::NAN; bands * dim * dim], bands, dim, dim, kind, pq.nodata, pq.return_mask,
         );
-        return Ok((wrap_geotiff_fmt(npy, ct, OutputFormat::NpyF64, out_dim, out_dim, bbox, epsg, pq.return_mask, pq.geotiff_write_options()), ct));
+        return Ok((try_wrap_geotiff_fmt(npy, ct, OutputFormat::NpyF64, out_dim, out_dim, bbox, epsg, pq.return_mask, pq.geotiff_write_options())?, ct));
     }
     if auto_fmt {
         let raw = if let Some(fill) = bands.terrain_nodata_fill() {
@@ -368,7 +368,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                     first_cogs.first().map(Arc::as_ref),
                     &treq.style,
                     eff_st,
-                );
+                )?;
                 finalize_mosaic_tile_output(
                     engine,
                     pq,

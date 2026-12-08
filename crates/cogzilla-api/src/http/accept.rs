@@ -101,7 +101,7 @@ pub(super) fn negotiate(accept: &str) -> Option<&'static str> {
     let baseline = png.max(jpeg_explicit);
     // Builds without the AVIF or JXL encoder never offer them.
     let avif = if cfg!(feature = "avif-encode") { q[0].unwrap_or(0.0) } else { 0.0 };
-    let jxl = if cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) {
+    let jxl = if cogzilla_tiler::JXL_ENCODE_ENABLED {
         q[1].unwrap_or(0.0)
     } else {
         0.0

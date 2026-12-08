@@ -766,8 +766,8 @@ impl PlanesTile {
                 if let (
                     Some((
                         OutputFormat::Jxl {
-                            quality: None,
-                            lossless: true,
+                            intent: cogzilla_kernel::JxlIntent::Scientific,
+                            ..
                         },
                         content_type,
                     )),
@@ -1006,8 +1006,8 @@ pub(super) fn encode_planes_scientific_jxl(
                     JxlBitDepth::Float32,
                     JxlEncodeOptions::lossless(),
                 )
-                    .map(|b| Some(Bytes::from(b)))
-                    .map_err(|e| TilerError::Io(e.into()))
+                .map(|b| Some(Bytes::from(b)))
+                .map_err(|e| TilerError::Io(e.into()))
             }
             SampleType::Uint32
             | SampleType::Int32

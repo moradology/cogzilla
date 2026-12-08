@@ -10,8 +10,8 @@ use crate::context::TilerContext;
 use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::error::TilerError;
 use crate::output::select::{
-    OutputInputs, geotiff_render_format, parse_ext_format_with_quality,
-    validate_lossless_jxl_sample_type,
+    JxlStyling, OutputInputs, geotiff_render_format, is_unstyled, parse_ext_format_with_quality,
+    wants_scientific_jxl,
 };
 use crate::plan::RenderStyle;
 use crate::plan::dims::resolve_resample;
@@ -119,7 +119,7 @@ pub fn keep_algorithm_bands(
     bands
 }
 
-/// Upgrade explicit (non-`Accept`-negotiated), unstyled, lossless scientific `.jxl` requests with
+/// Upgrade unstyled scientific `.jxl` requests ([`cogzilla_kernel::JxlIntent::Scientific`]) with
 /// no `bidx` to [`RenderStyle::MultiBand`] across `2` or `4..` bands (including `16+` band
 /// hyperspectral/multispectral COGs, up to JPEG-XL's 259-channel limit), without altering
 /// `.tif`/`.npy` `(4..=15)` parity.
@@ -128,31 +128,27 @@ pub fn upgrade_scientific_jxl_multiband_default(
     bands: RenderStyle,
     fmt: OutputFormat,
     ct: &str,
-    accept_negotiated: bool,
     hints: MultibandDefaultHints,
     alg_hints: &AlgorithmBandHints<'_>,
     sample_type: SampleType,
     return_mask: bool,
 ) -> Result<RenderStyle, TilerError> {
-    if !cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) {
-        return Ok(bands);
-    }
     if matches!(
         bands,
         RenderStyle::Complex { .. } | RenderStyle::ComplexCoherence { .. }
     ) {
         return Ok(bands);
     }
-    let eligible = ct == "image/jxl"
-        && !accept_negotiated
-        && matches!(fmt, OutputFormat::Jxl { lossless: true, .. })
+    let styling = JxlStyling {
+        has_rescale: hints.has_rescale,
+        has_colormap: hints.colormap_explicit || hints.has_custom_colormap,
+        has_color_formula: hints.has_color_formula,
+        ..JxlStyling::default()
+    };
+    let eligible = is_unstyled(fmt, ct, styling)
         && !matches!(sample_type, SampleType::Uint8)
         && hints.bidx_empty
-        && !hints.has_expr
-        && !hints.has_rescale
-        && !hints.colormap_explicit
-        && !hints.has_custom_colormap
-        && !hints.has_color_formula;
+        && !hints.has_expr;
     if !eligible {
         return Ok(bands);
     }
@@ -249,13 +245,16 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         )));
     }
     let eff_ext = ext_opt.or(q.format_param).unwrap_or("png");
-    let (format, content_type) = parse_ext_format_with_quality(
+    let (mut format, content_type) = parse_ext_format_with_quality(
         eff_ext,
         q.webp_quality,
         q.jpeg_quality,
         q.jxl_quality,
         q.quality_lossless,
     )?;
+    if q.accept_negotiated {
+        format = format.visual_jxl();
+    }
     let eff_default_bands = default_bands;
     let bq = &q.style;
     let changes_layout = q.pixel_selection.by_last_band() || q.pixel_selection == Selection::Count;
@@ -298,7 +297,6 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
             style,
             format,
             content_type,
-            q.accept_negotiated,
             mb_hints,
             &alg_hints,
             sample_type,
@@ -320,9 +318,8 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         reproject: q.reproject,
         return_mask: q.return_mask,
         has_embedded_palette: false,
-        accept_negotiated: q.accept_negotiated,
     };
-    validate_lossless_jxl_sample_type(
+    wants_scientific_jxl(
         format,
         content_type,
         &fmt_view,
