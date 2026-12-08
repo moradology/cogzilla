@@ -13,9 +13,9 @@ use cogzilla_tiler::statistics::compute_statistics_with_options_and_ortho;
 use crate::engine::{RenderStyle, TileEngine};
 use cogzilla_tiler::TilerError;
 use crate::http::{RequestCtx, Resp};
-use crate::http::array_resolve::{ArrayAsked, array_asked, cog_array_in_its_type, cog_tile_in_its_type, finalize_image_output_with_nodata, geotiff_stage_options};
+use crate::http::array_resolve::{ArrayAsked, array_asked, cog_array_in_its_type, cog_tile_in_its_type, geotiff_stage_options, try_finalize_image_output_with_nodata};
 use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, aspect_preserving_dims, build_render_style, resolve_bbox_query_dims_with_ortho, resolve_resample};
-use crate::http::format::{GEOTIFF_CONTENT_TYPE, data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type, wrap_geotiff_fmt_with_nodata};
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, data_band_count, geotiff_render_format, target_grid_cog, try_wrap_geotiff_fmt_with_nodata, wants_scientific_jxl, wants_u16_png, widest_sample_type};
 use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds, tile_intersects_cog_with_ortho};
 use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, build_wmts_params, effective_bbox_max_size, finalize_prepared_render_style, lookup_tms_or_404, method_not_allowed_resp, ogc_tileset_resp, ogc_tilesets_list_resp, reads_type, resolve_geotiff_nodata, utc_now_rfc3339};
 use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_point_coord, parse_pq_ext_format, parse_tile_path, ParsedTilePath, parse_wxh_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
@@ -424,6 +424,7 @@ async fn render_cog_raster_tile(
     if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
         treq.format = geotiff_render_format(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st, true);
     }
+    let jxl_kind = wants_scientific_jxl(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st);
     // A 2D colormap paints the two channels itself: never an indexed or 16-bit PNG.
     let bivariate_fmt = pq.colormap_2d.map(|_| (treq.format, ct));
     let ortho = pq.ortho_options();
@@ -511,10 +512,10 @@ async fn render_cog_raster_tile(
         }
         None => data,
     };
-    let (out_bytes, out_ct) = finalize_image_output_with_nodata(
-        data, ct, treq.format, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,
+    let (out_bytes, out_ct) = try_finalize_image_output_with_nodata(
+        data, ct, treq.format, jxl_kind, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,
         pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), geotiff_opts,
-    );
+    )?;
     Ok((out_bytes, out_ct, auto_etag))
 }
 
@@ -607,11 +608,11 @@ async fn handle_cog_map(
     };
     let resample = resolve_resample(Some(engine), pq, Some(&r.cogs[0]), dst_epsg.unwrap_or(0));
     let data = r.render_bbox(engine, pq, BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h }, resample).await?;
-    let data = wrap_geotiff_fmt_with_nodata(
-        data, r.render.ct, r.render.fmt, out_w, out_h, out_bbox, dst_epsg.unwrap_or(4326),
+    let data = try_wrap_geotiff_fmt_with_nodata(
+        data, r.render.ct, r.render.fmt, r.render.jxl_kind, out_w, out_h, out_bbox, dst_epsg.unwrap_or(4326),
         pq.return_mask, r.render.geotiff_nodata.as_deref(),
         geotiff_stage_options(pq, r.render.fmt, r.render.ct, cog_has_typed_retype),
-    );
+    )?;
     *geo_meta = Some((out_bbox, dst_epsg, false));
     Ok((data, r.render.ct))
 }
@@ -765,7 +766,7 @@ async fn handle_cog_preview(
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         }
     };
-    Ok(r.render.finalize_output(pq, data, FinalizeOutputSpec { out_w, out_h, out_bbox, out_epsg, has_typed_retype: cog_has_typed_retype, set_geo_meta: is_georef }, geo_meta))
+    r.render.finalize_output(pq, data, FinalizeOutputSpec { out_w, out_h, out_bbox, out_epsg, has_typed_retype: cog_has_typed_retype, set_geo_meta: is_georef }, geo_meta)
 }
 
 async fn handle_cog_bbox(
@@ -787,7 +788,7 @@ async fn handle_cog_bbox(
     });
     let rs = resolve_resample(Some(engine), pq, Some(grid_cog), epsg);
     let data = r.render_bbox(engine, pq, BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h }, rs).await?;
-    Ok(r.render.finalize_output(pq, data, FinalizeOutputSpec { out_w, out_h, out_bbox, out_epsg: epsg, has_typed_retype: cog_has_typed_retype, set_geo_meta: true }, geo_meta))
+    r.render.finalize_output(pq, data, FinalizeOutputSpec { out_w, out_h, out_bbox, out_epsg: epsg, has_typed_retype: cog_has_typed_retype, set_geo_meta: true }, geo_meta)
 }
 
 async fn handle_cog_feature<B>(
@@ -838,7 +839,7 @@ where
     } else {
         r.render_bbox(engine, pq, BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h }, resample).await?
     };
-    Ok(r.render.finalize_output(pq, data, FinalizeOutputSpec { out_w, out_h, out_bbox, out_epsg, has_typed_retype: cog_has_typed_retype, set_geo_meta: true }, geo_meta))
+    r.render.finalize_output(pq, data, FinalizeOutputSpec { out_w, out_h, out_bbox, out_epsg, has_typed_retype: cog_has_typed_retype, set_geo_meta: true }, geo_meta)
 }
 
 fn build_dem_bands(pq: &ParsedQuery, cogs: &[Arc<cogzilla_tiler::OpenedCog>]) -> Result<RenderStyle, TilerError> {

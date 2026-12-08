@@ -32,7 +32,8 @@ use crate::zarr::render_encode::{sample_window_f32, sample_window_f64, zarr_meta
 use crate::zarr::render::{
     ZarrBandSelection, ZarrCoordsTarget, ZarrRenderOpts, ZarrRenderSpec, configure_band_source,
     encode_zarr_npy, encode_zarr_raw_tif, make_zarr_slab_key, render_zarr_coords_with_ctx,
-    resolve_zarr_tif_dtype, wants_zarr_scientific_jxl, zarr_wide_f64_dtype,
+    resolve_zarr_tif_dtype, validate_zarr_lossless_jxl_sample_type, wants_zarr_scientific_jxl,
+    zarr_wide_f64_dtype,
 };
 
 pub(crate) struct ZarrTileTarget<'a> {
@@ -70,6 +71,13 @@ pub(crate) async fn render_zarr_tile_with_ctx<Z: ZarrStore>(
         fmt,
         ..
     } = *target;
+    validate_zarr_lossless_jxl_sample_type(
+        ctx.var.sel_var.meta.dtype,
+        opts,
+        spec,
+        fmt,
+        selection.is_temporal(),
+    )?;
     let use_wide_f64 = zarr_wide_f64_dtype(ctx.var.sel_var.meta, opts, spec, selection).is_some()
         && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
     let styled_array = matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy)

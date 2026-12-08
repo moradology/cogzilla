@@ -27,7 +27,8 @@ pub use super::render_encode::{
     ZarrExactInt64EncodeParams, ZarrF64EncodeParams, configure_band_source,
     encode_zarr_exact_int64_plane, encode_zarr_f64_plane, encode_zarr_npy, encode_zarr_plane_typed,
     encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif, f32_plane_to_le_bytes,
-    resolve_zarr_tif_dtype, wants_zarr_scientific_jxl, zarr_exact_int64_dtype, zarr_wide_f64_dtype,
+    resolve_zarr_tif_dtype, validate_zarr_lossless_jxl_sample_type, wants_zarr_scientific_jxl,
+    zarr_exact_int64_dtype, zarr_wide_f64_dtype,
 };
 pub use super::selection::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrNonSpatialSliceParams,
@@ -729,6 +730,13 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
             ),
         });
     }
+    validate_zarr_lossless_jxl_sample_type(
+        sel_var.meta.dtype,
+        opts,
+        spec,
+        fmt,
+        selection.is_temporal(),
+    )?;
     let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
         dst_crs,
         dst_bounds,

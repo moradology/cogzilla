@@ -10,7 +10,9 @@ use cogzilla_raster::SampleType;
 
 use crate::cog::{TileRequest, TilerContext};
 use crate::array_type::ArrayRule;
-use crate::output::select::{parse_ext_format_with_quality, wrap_geotiff_fmt};
+use crate::output::select::{
+    ScientificJxlKind, parse_ext_format_with_quality, try_wrap_geotiff_fmt_with_nodata,
+};
 use crate::plan::RenderStyle;
 use crate::plan::dims::{has_embedded_palette, reads_whole_numbers};
 use crate::plan::tile::{TileInputs, build_tile_request_for_tms};
@@ -25,7 +27,7 @@ use super::encoding::{
     MapAfterFormula, MosaicColormap, as_geotiff, encode_picture, npy_array, one_grey_band,
     rescale_byte,
 };
-use super::planes::{Look, PlanesTile, Window};
+use super::planes::{Look, PlanesTile, Window, encode_planes_scientific_jxl};
 use super::warp_math::{
     AssetSpec, engine_gathers_too_little, f32s, create_fold, FoldMemory,
 };
@@ -136,10 +138,18 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
         }
         let raw = matches!(p.explicit, "bin" | "raw" | "f32");
         let array = p.explicit == "npy";
+        let sci_jxl = !p.auto_format
+            && p.explicit == "jxl"
+            && !p.tile_inputs.accept_negotiated
+            && (p.tile_inputs.quality_lossless || p.tile_inputs.jxl_quality.is_none())
+            && p.rescale.is_empty()
+            && !p.colormap_explicit
+            && p.custom.is_none()
+            && formula.is_none();
         let preferred = p.planes_preferred
             && !raw
             && full.extra_samples.is_empty()
-            && (array || p.scenes[0].len() > 1 || matches!(full.samples_per_pixel, 1 | 3));
+            && (array || sci_jxl || p.scenes[0].len() > 1 || matches!(full.samples_per_pixel, 1 | 3));
         let mut specs = p.specs.to_vec();
         if !p.planes_wanted && one_grid && preferred && specs.len() == 1 && p.scenes[0].len() == 1 {
             let spec = &mut specs[0];
@@ -160,13 +170,27 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             let asked = if p.auto_format {
                 None
             } else {
-                let (format, content_type) = parse_ext_format_with_quality(
+                let (mut format, content_type) = parse_ext_format_with_quality(
                     p.explicit,
                     p.tile_inputs.webp_quality,
                     p.jpeg_quality,
                     p.tile_inputs.jxl_quality,
                     p.tile_inputs.quality_lossless,
                 )?;
+                if p.tile_inputs.accept_negotiated
+                    && matches!(
+                        format,
+                        OutputFormat::Jxl {
+                            quality: None,
+                            lossless: true
+                        }
+                    )
+                {
+                    format = OutputFormat::Jxl {
+                        quality: Some(100.0),
+                        lossless: true,
+                    };
+                }
                 if matches!(format, OutputFormat::RawF32) {
                     return Err(TilerError::BadRequest("raw array formats are not supported with these assets and options yet".into()));
                 }
@@ -323,7 +347,15 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                 && !p.has_algorithm
                 && full.extra_samples.is_empty()
                 && !palette(&treq.bands);
-            if raw_array && !array {
+            let sci_jxl_fold = content_type == "image/jxl"
+                && raw_array
+                && own_bands
+                && !p.colormap_explicit
+                && formula.is_none()
+                && p.expression.is_none()
+                && !p.has_algorithm
+                && !palette(&treq.bands);
+            if raw_array && !array && !sci_jxl_fold {
                 return Err(TilerError::BadRequest("raw array formats are not supported with pixel_selection other than 'first' yet".into()));
             }
             let bands = value_bands(&treq.bands);
@@ -382,6 +414,43 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                 })
                 .await?;
             let selected = fold.try_gpu_composite(tiler, dim as u32, dim as u32).or_else(|| fold.finish());
+            if sci_jxl_fold {
+                let inferred_kind = opened_rule.resolve().unwrap_or(full.sample_type);
+                let kind = p
+                    .output_dtype
+                    .or_else(|| selection_sample_type(method))
+                    .unwrap_or(if p.unscale {
+                        SampleType::Float32
+                    } else {
+                        inferred_kind
+                    });
+                let whole = !matches!(
+                    kind,
+                    SampleType::Float16 | SampleType::Float32 | SampleType::Float64
+                );
+                let values: Vec<f32> = match selected.as_ref() {
+                    Some(selected) => selected
+                        .values
+                        .iter()
+                        .map(|v| if whole { v.round() } else { *v })
+                        .collect(),
+                    None => {
+                        vec![f32::NAN; if method == Selection::Count { 1 } else { bands } * dim * dim]
+                    }
+                };
+                let shown = values.len() / (dim * dim);
+                if let Some(jxl) = encode_planes_scientific_jxl(
+                    &values,
+                    shown,
+                    dim,
+                    dim,
+                    kind,
+                    p.return_mask,
+                    p.nodata,
+                )? {
+                    return Ok((jxl, content_type));
+                }
+            }
             if array {
                 let inferred_kind = opened_rule.resolve().unwrap_or(full.sample_type);
                 let kind = p.output_dtype.or_else(|| selection_sample_type(method)).unwrap_or(if p.unscale { SampleType::Float32 } else { inferred_kind });
@@ -412,7 +481,42 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
         } else {
             if !p.auto_format && (raw_array || (formula.is_none() && p.return_mask)) {
                 let made = tiler.render_mosaic_scenes_serial(p.scenes, &treq).await?;
-                let made = wrap_geotiff_fmt(made, content_type, treq.format, dim as u32, dim as u32, lies, 3857, p.return_mask, p.geotiff_opts);
+                let jxl_kind = (content_type == "image/jxl" && raw_array).then_some(
+                    if !p.unscale
+                        && matches!(
+                            full.sample_type,
+                            SampleType::Bool
+                                | SampleType::Uint1
+                                | SampleType::Uint4
+                                | SampleType::Uint12
+                                | SampleType::Uint16
+                        )
+                        && matches!(
+                            treq.bands,
+                            RenderStyle::SingleBand { .. }
+                                | RenderStyle::Rgb { .. }
+                                | RenderStyle::Pansharpen { .. }
+                                | RenderStyle::MultiBand { .. }
+                        )
+                    {
+                        ScientificJxlKind::Uint16
+                    } else {
+                        ScientificJxlKind::Float32
+                    },
+                );
+                let made = try_wrap_geotiff_fmt_with_nodata(
+                    made,
+                    content_type,
+                    treq.format,
+                    jxl_kind,
+                    dim as u32,
+                    dim as u32,
+                    lies,
+                    3857,
+                    p.return_mask,
+                    None,
+                    p.geotiff_opts,
+                )?;
                 return Ok((made, content_type));
             }
             treq.format = OutputFormat::RawRgba;

@@ -96,6 +96,7 @@ pub(super) fn negotiate(accept: &str) -> Option<&'static str> {
     let wildcard = q[5].or(q[6]);
     let png_explicit = q[3].is_some();
     let png = q[3].or(wildcard).unwrap_or(0.0);
+    let jpeg_is_explicit = q[4].is_some();
     let jpeg_explicit = q[4].unwrap_or(0.0);
     let baseline = png.max(jpeg_explicit);
     // Builds without the AVIF or JXL encoder never offer them.
@@ -111,7 +112,15 @@ pub(super) fn negotiate(accept: &str) -> Option<&'static str> {
         .filter(|&(_, v)| v > 0.0 && v >= baseline)
         .max_by(|a, b| a.1.total_cmp(&b.1).then(std::cmp::Ordering::Greater))
         .map(|(f, _)| f);
-    best.or_else(|| (png_explicit && png > 0.0 && png >= jpeg_explicit).then_some("png"))
+    if best.is_some() {
+        best
+    } else if png_explicit && png > 0.0 && png >= jpeg_explicit {
+        Some("png")
+    } else if jpeg_is_explicit && jpeg_explicit > 0.0 {
+        Some("jpg")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -138,7 +147,12 @@ mod tests {
         assert_eq!(negotiate("image/jxl;q=0, image/webp;q=0.8"), Some("webp"));
         assert_eq!(negotiate("image/jxl;q=0, image/*;q=0.8"), None);
         assert_eq!(negotiate("image/jxl;profile=foo;q=1, image/png;q=0.8"), Some("png"));
-        assert_eq!(negotiate("image/jpeg;q=1, image/jxl;q=0.1"), None);
+        assert_eq!(negotiate("image/jpeg;q=1, image/jxl;q=0.1"), Some("jpg"));
+        assert_eq!(
+            negotiate("image/jpeg, image/jxl;q=0.5, image/png;q=0"),
+            Some("jpg")
+        );
+        assert_eq!(negotiate("image/jpeg;q=0, image/*;q=0.8"), None);
         #[cfg(feature = "avif-encode")]
         {
             assert_eq!(negotiate("image/avif, image/jxl, image/webp"), Some("avif"));

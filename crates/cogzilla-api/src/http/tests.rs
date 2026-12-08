@@ -2227,8 +2227,8 @@ async fn jxl_visual_scientific_and_accept_negotiation_791() {
     use cogzilla_codec::{BlockLayout, ByteOrder, Compression, PlanarConfig, Predictor};
     use cogzilla_raster::SampleType;
     use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, encode_geotiff_f32_with_options,
-        encode_geotiff_rgba_with_options, write_geotiff_typed_f64_with_options,
+        GeoTiffGridSpec, GeoTiffWriteOptions, encode_geotiff_rgba_with_options,
+        write_geotiff_typed_f64_with_options,
     };
 
     let pid = std::process::id();
@@ -2320,10 +2320,14 @@ async fn jxl_visual_scientific_and_accept_negotiation_791() {
     .unwrap();
 
     let mut f32_expected = Vec::with_capacity(256 * 256);
-    let mut f32_raw = Vec::with_capacity(256 * 256 * 4);
     for y in 0..256u32 {
         for x in 0..256u32 {
             let v = if x == 0 && y == 0 {
+                // Pixels (0,0) and (1,0) have LE bytes `\x93NUMPY\x50\x59` -> must NEVER trigger NPY sniffing!
+                f32::from_bits(0x4D55_4E93)
+            } else if x == 1 && y == 0 {
+                f32::from_bits(0x3F00_5950)
+            } else if x == 2 && y == 0 {
                 // First two LE bytes are 0xFF 0x0A (JXL codestream magic!) -> must still encode!
                 f32::from_bits(0x3F80_0AFF)
             } else if x < 16 && y < 16 {
@@ -2334,21 +2338,26 @@ async fn jxl_visual_scientific_and_accept_negotiation_791() {
                 (x as f32) * 3.125 - (y as f32) * 1.75 + ((x ^ y) as f32) * 0.015_625
             };
             f32_expected.push(v);
-            f32_raw.extend_from_slice(&v.to_le_bytes());
         }
     }
     let tmp_f32 = std::env::temp_dir().join(format!("cogzilla_jxl_f32_791_{pid}.tif"));
+    let jxl_f32_block = cogzilla_codec::jxl_encode::encode_jxl_f32_planes(
+        &[&f32_expected],
+        256,
+        256,
+        cogzilla_codec::jxl_encode::JxlEncodeOptions::lossless(),
+    )
+    .unwrap();
     std::fs::write(
         &tmp_f32,
-        encode_geotiff_f32_with_options(
-            256,
-            256,
-            &f32_raw,
-            full_bbox,
-            3857,
-            false,
-            GeoTiffWriteOptions::default(),
-        ),
+        cogzilla_tiff::fixture::RawTiffBuilder::new(256, 256)
+            .bps(32)
+            .sample_format(3)
+            .compression(50002)
+            .tiled(256, 256)
+            .geo_projected(3857, -world, world, (2.0 * world) / 256.0)
+            .pixels_bytes(jxl_f32_block)
+            .build(),
     )
     .unwrap();
 
@@ -2489,6 +2498,10 @@ async fn jxl_visual_scientific_and_accept_negotiation_791() {
     ] {
         let (st, h, jxl_f32) = get_req(&off, &uri).await;
         assert_eq!((st, ct(&h).as_str()), (StatusCode::OK, "image/jxl"));
+        assert!(
+            jxl_f32.starts_with(b"\x00\x00\x00\x0CJXL \r\n\x87\n"),
+            "Float32 JXL must emit ISO/IEC 18181-2 Level 10 ISOBMFF container"
+        );
         let dec_f32 = cogzilla_codec::jxl::decode_jxl_tile(
             &jxl_f32,
             &make_layout(256, 256, 1, SampleType::Float32),
@@ -2500,17 +2513,13 @@ async fn jxl_visual_scientific_and_accept_negotiation_791() {
         let got = dec_f32[0].data.as_f32_slice().unwrap();
         assert_eq!(got.len(), f32_expected.len());
         for (idx, (&g, &e)) in got.iter().zip(f32_expected.iter()).enumerate() {
-            if e.is_nan() {
-                assert!(g.is_nan(), "expected NaN at {idx} for {uri}, got {g}");
-            } else {
-                assert_eq!(
-                    g.to_bits(),
-                    e.to_bits(),
-                    "bit mismatch at {idx} for {uri}: got {g} ({:#010x}) vs expected {e} ({:#010x})",
-                    g.to_bits(),
-                    e.to_bits()
-                );
-            }
+            assert_eq!(
+                g.to_bits(),
+                e.to_bits(),
+                "bit mismatch (incl. NaN payload 0x7FC01234 / -0.0 / \\x93NUMPY floats) at {idx} for {uri}: got {:#010x} vs expected {:#010x}",
+                g.to_bits(),
+                e.to_bits()
+            );
         }
     }
 
@@ -2713,7 +2722,316 @@ async fn jxl_visual_scientific_and_accept_negotiation_791() {
     assert_eq!((st_wild, ct(&h_wild)), (StatusCode::OK, def_ct));
     assert_eq!(b_wild, def_body);
 
+    // Explicit JPEG preference over JXL and disabled PNG (`image/png;q=0`) returns `image/jpeg`!
+    let (st_jpg_pref, h_jpg_pref, b_jpg_pref) = send_req(
+        &on,
+        Method::GET,
+        &extless,
+        &[("accept", "image/jpeg, image/jxl;q=0.5, image/png;q=0")],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(
+        (st_jpg_pref, ct(&h_jpg_pref).as_str()),
+        (StatusCode::OK, "image/jpeg")
+    );
+    assert!(b_jpg_pref.starts_with(&[0xFF, 0xD8]) && vary_accept(&h_jpg_pref));
+
     let _ = std::fs::remove_file(&tmp_rgba);
     let _ = std::fs::remove_file(&tmp_u16);
     let _ = std::fs::remove_file(&tmp_f32);
+}
+
+#[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn jxl_wide_types_16band_and_float32_partial_alpha_791() {
+    use cogzilla_codec::{BlockLayout, ByteOrder, Compression, PlanarConfig, Predictor};
+    use cogzilla_raster::SampleType;
+    use cogzilla_tiff::geotiff::{
+        GeoTiffGridSpec, GeoTiffWriteOptions, encode_geotiff_f32_with_alpha_mask_options,
+        write_geotiff_typed_f64_with_options,
+    };
+
+    let pid = std::process::id();
+    let world = 20_037_508.342_789_244;
+    let full_bbox = [-world, -world, world, world];
+    let ct = |h: &hyper::HeaderMap| h.get(CONTENT_TYPE).unwrap().to_str().unwrap().to_string();
+    let make_layout = |w: u32, h: u32, spp: u16, st: SampleType| BlockLayout {
+        tile_width: w,
+        tile_height: h,
+        sample_type: st,
+        samples_per_pixel: spp,
+        planar_config: PlanarConfig::Chunky,
+        compression: Compression::Jxl,
+        predictor: Predictor::None,
+        byte_order: ByteOrder::Little,
+        photometric: if spp >= 3 { 2 } else { 1 },
+        extra_samples: Vec::new(),
+        jpeg_tables: None,
+        is_stripped: false,
+        ycbcr: None,
+    };
+
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        Arc::new(cogzilla_tiler::CogStore::new(32 << 20)),
+        8 << 20,
+    ));
+    let engine_neg = Arc::new(
+        TileEngine::with_store_and_tile_cache(
+            Arc::new(cogzilla_tiler::CogStore::new(32 << 20)),
+            8 << 20,
+        )
+        .with_accept_negotiation(true),
+    );
+
+    // 1. Wide types (`Uint32` and `Float64`) reject unstyled lossless `.jxl` with 400 Bad Request,
+    // while styled `?rescale=...` or `Accept: image/jxl` visual negotiation succeeds with 200 OK.
+    let tmp_u32 = std::env::temp_dir().join(format!("cogzilla_jxl_u32_791_{pid}.tif"));
+    let tmp_f64 = std::env::temp_dir().join(format!("cogzilla_jxl_f64_791_{pid}.tif"));
+    let wide_vals: Vec<f64> = (0..16 * 16).map(|i| 100_000.0 + f64::from(i) * 17.25).collect();
+    std::fs::write(
+        &tmp_u32,
+        write_geotiff_typed_f64_with_options(
+            &wide_vals.iter().map(|v| v.round()).collect::<Vec<_>>(),
+            1,
+            SampleType::Uint32,
+            GeoTiffGridSpec {
+                width: 16,
+                height: 16,
+                bbox: full_bbox,
+                epsg: 3857,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &tmp_f64,
+        write_geotiff_typed_f64_with_options(
+            &wide_vals,
+            1,
+            SampleType::Float64,
+            GeoTiffGridSpec {
+                width: 16,
+                height: 16,
+                bbox: full_bbox,
+                epsg: 3857,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        ),
+    )
+    .unwrap();
+
+    for wide_path in [&tmp_u32, &tmp_f64] {
+        for uri in [
+            format!(
+                "/cog/tiles/WebMercatorQuad/0/0/0.jxl?url={}",
+                wide_path.display()
+            ),
+            format!(
+                "/cog/bbox/{},{},{},{}/16x16.jxl?url={}&coord_crs=EPSG:3857&dst_crs=EPSG:3857",
+                full_bbox[0],
+                full_bbox[1],
+                full_bbox[2],
+                full_bbox[3],
+                wide_path.display()
+            ),
+        ] {
+            let (st_bad, _, _) = get_req(&engine, &uri).await;
+            assert_eq!(
+                st_bad,
+                StatusCode::BAD_REQUEST,
+                "unstyled lossless .jxl on wide {} must return 400: {uri}",
+                wide_path.display()
+            );
+        }
+
+        // Explicit visual styling (`?rescale=...`) succeeds with 8-bit visual JXL.
+        let (st_styled, h_styled, b_styled) = get_req(
+            &engine,
+            &format!(
+                "/cog/tiles/WebMercatorQuad/0/0/0.jxl?url={}&rescale=100000,105000",
+                wide_path.display()
+            ),
+        )
+        .await;
+        assert_eq!((st_styled, ct(&h_styled).as_str()), (StatusCode::OK, "image/jxl"));
+        assert!(b_styled.starts_with(&[0xFF, 0x0A]));
+
+        // `Accept: image/jxl` negotiation also succeeds with 8-bit visual JXL.
+        let (st_neg, h_neg, b_neg) = send_req(
+            &engine_neg,
+            Method::GET,
+            &format!(
+                "/cog/tiles/WebMercatorQuad/0/0/0?url={}",
+                wide_path.display()
+            ),
+            &[("accept", "image/jxl")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!((st_neg, ct(&h_neg).as_str()), (StatusCode::OK, "image/jxl"));
+        assert!(b_neg.starts_with(&[0xFF, 0x0A]));
+    }
+
+    // 2. 16-band scientific `Uint16` COG requested as `.jxl` with NO `bidx` preserves all 16 bands
+    // (not truncated to 3!) across BOTH `/cog/tiles` and `/cog/bbox`, using Level 10 container.
+    let tmp_16b = std::env::temp_dir().join(format!("cogzilla_jxl_16band_791_{pid}.tif"));
+    let npix16 = 16 * 16;
+    let mut vals_16b = Vec::with_capacity(16 * npix16);
+    for b in 0..16usize {
+        for i in 0..npix16 {
+            vals_16b.push(f64::from((b * 1000 + i * 3 + 7) as u16));
+        }
+    }
+    std::fs::write(
+        &tmp_16b,
+        write_geotiff_typed_f64_with_options(
+            &vals_16b,
+            16,
+            SampleType::Uint16,
+            GeoTiffGridSpec {
+                width: 16,
+                height: 16,
+                bbox: full_bbox,
+                epsg: 3857,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        ),
+    )
+    .unwrap();
+
+    // Check `/cog/bbox` at exact 16x16 (bit-exact 1:1) and `/cog/tiles` at 256x256 (all 16 bands).
+    let (st_bb16, h_bb16, jxl_bb16) = get_req(
+        &engine,
+        &format!(
+            "/cog/bbox/{},{},{},{}/16x16.jxl?url={}&coord_crs=EPSG:3857&dst_crs=EPSG:3857&resampling=nearest",
+            full_bbox[0],
+            full_bbox[1],
+            full_bbox[2],
+            full_bbox[3],
+            tmp_16b.display()
+        ),
+    )
+    .await;
+    assert_eq!((st_bb16, ct(&h_bb16).as_str()), (StatusCode::OK, "image/jxl"));
+    assert!(jxl_bb16.starts_with(b"\x00\x00\x00\x0CJXL \r\n\x87\n"));
+    let dec_bb16 = cogzilla_codec::jxl::decode_jxl_tile(
+        &jxl_bb16,
+        &make_layout(16, 16, 16, SampleType::Uint16),
+        16,
+        16,
+        None,
+    )
+    .expect("16-band bbox JXL must decode all 16 bands");
+    for b in 0..16usize {
+        let exp: Vec<u16> = (0..npix16).map(|i| (b * 1000 + i * 3 + 7) as u16).collect();
+        assert_eq!(dec_bb16[b].data.as_u16_slice().unwrap(), exp.as_slice(), "band {b}");
+    }
+
+    let (st_tl16, _, jxl_tl16) = get_req(
+        &engine,
+        &format!(
+            "/cog/tiles/WebMercatorQuad/0/0/0.jxl?url={}&resampling=nearest",
+            tmp_16b.display()
+        ),
+    )
+    .await;
+    assert_eq!(st_tl16, StatusCode::OK);
+    let dec_tl16 = cogzilla_codec::jxl::decode_jxl_tile(
+        &jxl_tl16,
+        &make_layout(256, 256, 16, SampleType::Uint16),
+        256,
+        16,
+        None,
+    )
+    .expect("16-band tile JXL must carry all 16 bands, not 3");
+    assert_eq!(dec_tl16.len(), 16);
+    assert_eq!(dec_tl16[15].data.as_u16_slice().unwrap()[0], 15_007);
+
+    // 3. `Float32` + continuous partial alpha (`0`, `64`, `192`, `255`) with `return_mask=true`
+    // preserves continuous straight alpha (`0.0`, `64/255`, `192/255`, `1.0`) as an extra Float32 channel!
+    let tmp_f32_alpha = std::env::temp_dir().join(format!("cogzilla_jxl_f32_alpha_791_{pid}.tif"));
+    let mut f32_data_bytes = Vec::with_capacity(npix16 * 4);
+    let mut f32_alpha_vals = Vec::with_capacity(npix16);
+    for i in 0..npix16 {
+        let v = (i as f32) * 0.5 - 30.25;
+        let a = match i % 4 {
+            0 => 0.0f32,
+            1 => 64.0f32,
+            2 => 192.0f32,
+            _ => 255.0f32,
+        };
+        f32_data_bytes.extend_from_slice(&v.to_le_bytes());
+        f32_alpha_vals.push(a);
+    }
+    std::fs::write(
+        &tmp_f32_alpha,
+        encode_geotiff_f32_with_alpha_mask_options(
+            &f32_data_bytes,
+            Some(&f32_alpha_vals),
+            GeoTiffGridSpec {
+                width: 16,
+                height: 16,
+                bbox: full_bbox,
+                epsg: 3857,
+                return_mask: true,
+                options: GeoTiffWriteOptions::default(),
+            },
+        ),
+    )
+    .unwrap();
+
+    let (st_fa, h_fa, jxl_fa) = get_req(
+        &engine,
+        &format!(
+            "/cog/bbox/{},{},{},{}/16x16.jxl?url={}&coord_crs=EPSG:3857&dst_crs=EPSG:3857&resampling=nearest&return_mask=true",
+            full_bbox[0],
+            full_bbox[1],
+            full_bbox[2],
+            full_bbox[3],
+            tmp_f32_alpha.display()
+        ),
+    )
+    .await;
+    assert_eq!((st_fa, ct(&h_fa).as_str()), (StatusCode::OK, "image/jxl"));
+    let dec_fa = cogzilla_codec::jxl::decode_jxl_tile(
+        &jxl_fa,
+        &make_layout(16, 16, 2, SampleType::Float32),
+        16,
+        2,
+        None,
+    )
+    .expect("masked Float32 with continuous source alpha must carry 2 Float32 channels");
+    let got_d = dec_fa[0].data.as_f32_slice().unwrap();
+    let got_a = dec_fa[1].data.as_f32_slice().unwrap();
+    for i in 0..npix16 {
+        let exp_v = (i as f32) * 0.5 - 30.25;
+        match i % 4 {
+            0 => {
+                assert!(got_d[i].is_nan());
+                assert_eq!(got_a[i].to_bits(), 0.0f32.to_bits());
+            }
+            1 => {
+                assert_eq!(got_d[i].to_bits(), exp_v.to_bits());
+                assert_eq!(got_a[i].to_bits(), (64.0f32 / 255.0f32).to_bits());
+            }
+            2 => {
+                assert_eq!(got_d[i].to_bits(), exp_v.to_bits());
+                assert_eq!(got_a[i].to_bits(), (192.0f32 / 255.0f32).to_bits());
+            }
+            _ => {
+                assert_eq!(got_d[i].to_bits(), exp_v.to_bits());
+                assert_eq!(got_a[i].to_bits(), 1.0f32.to_bits());
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&tmp_u32);
+    let _ = std::fs::remove_file(&tmp_f64);
+    let _ = std::fs::remove_file(&tmp_16b);
+    let _ = std::fs::remove_file(&tmp_f32_alpha);
 }

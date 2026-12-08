@@ -10,8 +10,8 @@ use cogzilla_tiler::TilerError;
 use hyper::StatusCode;
 
 use super::html::append_vary_accept;
-use crate::http::array_resolve::{finalize_image_output, geotiff_stage_options};
-use crate::http::format::GEOTIFF_CONTENT_TYPE;
+use crate::http::array_resolve::{geotiff_stage_options, try_finalize_image_output};
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, ScientificJxlKind};
 use crate::http::query::ParsedQuery;
 
 pub(crate) use cogzilla_tiler::pmtiles::pmtiles_stats_json;
@@ -38,22 +38,31 @@ fn finalize_pmtiles_output(
     raw_bytes: Bytes,
     content_type: &'static str,
     eff_fmt: OutputFormat,
+    jxl_kind: Option<ScientificJxlKind>,
     out_dim: u32,
     bbox_3857: [f64; 4],
     pq: &ParsedQuery,
-) -> Bytes {
-    if content_type != GEOTIFF_CONTENT_TYPE
-        && matches!(eff_fmt, OutputFormat::Npy)
-        && !raw_bytes.starts_with(b"\x93NUMPY")
-    {
-        let n_px = (out_dim as usize).saturating_mul(out_dim as usize).max(1);
-        let bands = (raw_bytes.len() / (n_px * 4)).max(1);
-        return wrap_raw_f32_as_npy_with_mask(raw_bytes, bands, out_dim, out_dim, pq.return_mask);
-    }
-    finalize_image_output(
+) -> Result<Bytes, TilerError> {
+    let raw_bytes = if matches!(eff_fmt, OutputFormat::Npy) && !raw_bytes.starts_with(b"\x93NUMPY") {
+        if content_type != GEOTIFF_CONTENT_TYPE && content_type != "image/jxl" {
+            let n_px = (out_dim as usize).saturating_mul(out_dim as usize).max(1);
+            let bands = (raw_bytes.len() / (n_px * 4)).max(1);
+            return Ok(wrap_raw_f32_as_npy_with_mask(raw_bytes, bands, out_dim, out_dim, pq.return_mask));
+        } else if content_type == "image/jxl" {
+            let n_px = (out_dim as usize).saturating_mul(out_dim as usize).max(1);
+            let bands = (raw_bytes.len() / (n_px * 4)).max(1);
+            wrap_raw_f32_as_npy_with_mask(raw_bytes, bands, out_dim, out_dim, pq.return_mask)
+        } else {
+            raw_bytes
+        }
+    } else {
+        raw_bytes
+    };
+    try_finalize_image_output(
         raw_bytes,
         content_type,
         eff_fmt,
+        jxl_kind,
         false,
         out_dim,
         out_dim,
@@ -63,7 +72,7 @@ fn finalize_pmtiles_output(
         pq.return_mask,
         geotiff_stage_options(pq, eff_fmt, content_type, false),
     )
-    .0
+    .map(|(b, _)| b)
 }
 
 mod routes;

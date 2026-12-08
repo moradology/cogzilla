@@ -120,7 +120,7 @@ async fn render_and_finalize(
         )
         .await?
     };
-    Ok(style.finalize_output(
+    style.finalize_output(
         pq,
         data,
         FinalizeOutputSpec {
@@ -132,7 +132,7 @@ async fn render_and_finalize(
             set_geo_meta: true,
         },
         geo_meta,
-    ))
+    )
 }
 
 pub(super) async fn handle_map(

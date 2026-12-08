@@ -14,9 +14,12 @@ use cogzilla_tiler::encode::encode_rgba_output;
 
 use super::{Resp, parse_coord_crs_with_epsg, query_key};
 use crate::http::geo::cog_native_epsg_and_bounds;
-use crate::http::array_resolve::{finalize_image_output, geotiff_stage_options};
+use crate::http::array_resolve::{geotiff_stage_options, try_finalize_image_output};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
-use crate::http::format::{data_band_count, geotiff_render_format, widest_sample_type};
+use crate::http::format::{
+    data_band_count, geotiff_render_format, validate_lossless_jxl_sample_type,
+    wants_scientific_jxl, widest_sample_type,
+};
 use crate::http::parsing::{parse_bbox4, percent_decode, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{open_query_urls, plain_resp, resolve_custom_lut};
@@ -351,6 +354,8 @@ async fn handle_cog_wms_inner(
             )
             .await?;
             let pq = &pq_wms;
+            validate_lossless_jxl_sample_type(fmt, ct, pq, Some(&cogs[0]), &bands, st)?;
+            let jxl_kind = wants_scientific_jxl(fmt, ct, pq, Some(&cogs[0]), &bands, st);
             let fmt = geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             // "The default value is FALSE if this parameter is absent from the request. ... When
             // TRANSPARENT is set to FALSE, non-data pixels shall be set to the value of BGCOLOR"
@@ -418,19 +423,32 @@ async fn handle_cog_wms_inner(
                 }
                 // A blank GeoTIFF of sample values: every sample is no data.
                 _ => {
-                    let samples = pixels * bands.output_bands().max(1);
+                    let out_nb = bands.output_bands().max(1);
+                    let samples = pixels * out_nb;
                     if matches!(fmt, OutputFormat::RawF64) {
                         (Bytes::from(f64::NAN.to_le_bytes().repeat(samples)), fmt)
+                    } else if matches!(fmt, OutputFormat::Npy) {
+                        let raw = Bytes::from(f32::NAN.to_le_bytes().repeat(samples));
+                        (
+                            cogzilla_tiler::wrap_raw_f32_as_npy_with_mask(
+                                raw,
+                                out_nb,
+                                out_h,
+                                out_w,
+                                return_mask,
+                            ),
+                            OutputFormat::Npy,
+                        )
                     } else {
-                        let out_fmt = if ct == "image/jxl" { fmt } else { OutputFormat::RawF32 };
-                        (Bytes::from(f32::NAN.to_le_bytes().repeat(samples)), out_fmt)
+                        (Bytes::from(f32::NAN.to_le_bytes().repeat(samples)), OutputFormat::RawF32)
                     }
                 }
             };
-            let (data, ct) = finalize_image_output(
+            let (data, ct) = try_finalize_image_output(
                 data,
                 ct,
                 fmt,
+                jxl_kind,
                 false,
                 out_w,
                 out_h,
@@ -439,7 +457,7 @@ async fn handle_cog_wms_inner(
                 pq.jpeg_quality,
                 return_mask,
                 geotiff_stage_options(pq, fmt, ct, false),
-            );
+            )?;
             *geo_meta = Some((bbox, Some(dst_epsg), is_crs84));
             // "the Content-type header of the response shall be exactly the MIME type given in
             // the valid request" (WMS 1.3.0 §6.10, WMS 1.1.1 §6.6): the GeoTIFF the other routes

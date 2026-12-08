@@ -11,6 +11,7 @@ use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::error::TilerError;
 use crate::output::select::{
     OutputInputs, geotiff_render_format, parse_ext_format_with_quality,
+    validate_lossless_jxl_sample_type,
 };
 use crate::plan::RenderStyle;
 use crate::plan::dims::resolve_resample;
@@ -118,6 +119,61 @@ pub fn keep_algorithm_bands(
     bands
 }
 
+/// Upgrade explicit (non-`Accept`-negotiated), unstyled, lossless scientific `.jxl` requests with
+/// no `bidx` to [`RenderStyle::MultiBand`] across `2` or `4..` bands (including `16+` band
+/// hyperspectral/multispectral COGs, up to JPEG-XL's 259-channel limit), without altering
+/// `.tif`/`.npy` `(4..=15)` parity.
+#[allow(clippy::too_many_arguments)]
+pub fn upgrade_scientific_jxl_multiband_default(
+    bands: RenderStyle,
+    fmt: OutputFormat,
+    ct: &str,
+    accept_negotiated: bool,
+    hints: MultibandDefaultHints,
+    alg_hints: &AlgorithmBandHints<'_>,
+    sample_type: SampleType,
+    return_mask: bool,
+) -> Result<RenderStyle, TilerError> {
+    if !cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) {
+        return Ok(bands);
+    }
+    if matches!(
+        bands,
+        RenderStyle::Complex { .. } | RenderStyle::ComplexCoherence { .. }
+    ) {
+        return Ok(bands);
+    }
+    let eligible = ct == "image/jxl"
+        && !accept_negotiated
+        && matches!(fmt, OutputFormat::Jxl { lossless: true, .. })
+        && !matches!(sample_type, SampleType::Uint8)
+        && hints.bidx_empty
+        && !hints.has_expr
+        && !hints.has_rescale
+        && !hints.colormap_explicit
+        && !hints.has_custom_colormap
+        && !hints.has_color_formula;
+    if !eligible {
+        return Ok(bands);
+    }
+    let allow_alg = !hints.has_algorithm
+        || (matches!(alg_hints.algorithm, Some("cast" | "ceil" | "floor"))
+            && !alg_hints.is_shown
+            && !alg_hints.has_asset_exprs);
+    let default_bands = alg_hints.default_bands;
+    if allow_alg && (default_bands == 2 || default_bands >= 4) {
+        if usize::from(default_bands) + usize::from(return_mask) > 259 {
+            return Err(TilerError::BadRequest(format!(
+                "band count {default_bands} (with mask={return_mask}) exceeds JPEG-XL 259-channel limit"
+            )));
+        }
+        return Ok(RenderStyle::MultiBand {
+            bands_1based: (1..=default_bands).collect(),
+        });
+    }
+    Ok(bands)
+}
+
 /// Borrowed inputs for [`build_tile_request_for_tms`].
 #[derive(Debug)]
 pub struct TileInputs<'a> {
@@ -208,44 +264,46 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     } else {
         build_render_style(bq, eff_default_bands, sample_type)?
     };
-    let multiband_ct = if content_type == "image/jxl"
-        && !q.accept_negotiated
-        && matches!(format, OutputFormat::Jxl { lossless: true, .. })
-        && !matches!(sample_type, SampleType::Uint8)
-    {
-        GEOTIFF_CONTENT_TYPE
-    } else {
-        content_type
+    let mb_hints = MultibandDefaultHints {
+        bidx_empty: bq.bidx.is_empty(),
+        has_expr: bq.expr_raw.is_some(),
+        has_algorithm: bq.algorithm.is_some(),
+        has_rescale: bq.has_any_rescale,
+        colormap_explicit: bq.colormap_explicit,
+        has_custom_colormap: bq.has_custom_colormap,
+        has_color_formula: q.has_color_formula,
+    };
+    let alg_hints = AlgorithmBandHints {
+        bidx: bq.bidx,
+        algorithm: bq.algorithm,
+        has_expr: bq.expr_raw.is_some(),
+        is_shown: q.is_shown,
+        has_asset_exprs: q.has_asset_exprs,
+        default_bands: eff_default_bands,
     };
     let style = maybe_upgrade_multiband_default(
         style,
         format,
-        multiband_ct,
-        MultibandDefaultHints {
-            bidx_empty: bq.bidx.is_empty(),
-            has_expr: bq.expr_raw.is_some(),
-            has_algorithm: bq.algorithm.is_some(),
-            has_rescale: bq.has_any_rescale,
-            colormap_explicit: bq.colormap_explicit,
-            has_custom_colormap: bq.has_custom_colormap,
-            has_color_formula: q.has_color_formula,
-        },
+        content_type,
+        mb_hints,
         eff_default_bands,
     );
     let style = if typed_arrays && !changes_layout {
-        keep_algorithm_bands(
+        keep_algorithm_bands(style, format, content_type, &alg_hints)
+    } else {
+        style
+    };
+    let style = if !changes_layout {
+        upgrade_scientific_jxl_multiband_default(
             style,
             format,
-            multiband_ct,
-            &AlgorithmBandHints {
-                bidx: bq.bidx,
-                algorithm: bq.algorithm,
-                has_expr: bq.expr_raw.is_some(),
-                is_shown: q.is_shown,
-                has_asset_exprs: q.has_asset_exprs,
-                default_bands: eff_default_bands,
-            },
-        )
+            content_type,
+            q.accept_negotiated,
+            mb_hints,
+            &alg_hints,
+            sample_type,
+            q.return_mask,
+        )?
     } else {
         style
     };
@@ -264,6 +322,14 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         has_embedded_palette: false,
         accept_negotiated: q.accept_negotiated,
     };
+    validate_lossless_jxl_sample_type(
+        format,
+        content_type,
+        &fmt_view,
+        source_cog,
+        &style,
+        sample_type,
+    )?;
     let format = geotiff_render_format(
         format,
         content_type,

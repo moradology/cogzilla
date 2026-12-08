@@ -6,7 +6,10 @@ use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
 use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, to_style_inputs};
-use crate::http::format::{render_output_format, wrap_geotiff_fmt_with_nodata};
+use crate::http::format::{
+    ScientificJxlKind, render_output_format, try_wrap_geotiff_fmt_with_nodata,
+    validate_lossless_jxl_sample_type, wants_scientific_jxl,
+};
 use crate::http::mosaic_render::{mosaic_look, prepare_mosaic_pq};
 use crate::http::ogc::{build_style_for_output, resolve_geotiff_nodata};
 use crate::http::query::ParsedQuery;
@@ -44,17 +47,23 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     let look = mosaic_look(pq, cf.as_ref());
     let typed = matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..)));
     let primary_nodata: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    composite_ops::render_mosaic_scenes_bbox_composite(
+    let primary_jxl_kind: std::sync::OnceLock<Option<ScientificJxlKind>> =
+        std::sync::OnceLock::new();
+    let wrap_err: std::sync::Mutex<Option<TilerError>> = std::sync::Mutex::new(None);
+    let out = composite_ops::render_mosaic_scenes_bbox_composite(
         &engine.tiler, scenes, bbox, dst_crs, out_w, out_h, poly_mask, &opts, fmt, ct,
         |db, st| {
-            if pq.pixel_selection.by_last_band() || pq.pixel_selection == cogzilla_tiler::Selection::Count {
-                cogzilla_tiler::style::resolve::build_selection_read_style(&to_style_inputs(pq), db, st, pq.pixel_selection)
+            let style = if pq.pixel_selection.by_last_band() || pq.pixel_selection == cogzilla_tiler::Selection::Count {
+                cogzilla_tiler::style::resolve::build_selection_read_style(&to_style_inputs(pq), db, st, pq.pixel_selection)?
             } else {
-                build_style_for_output(pq, db, st, fmt, ct)
-            }
+                build_style_for_output(pq, db, st, fmt, ct)?
+            };
+            validate_lossless_jxl_sample_type(fmt, ct, pq, None, &style, st)?;
+            Ok(style)
         },
         |cog, bands, st| {
             let _ = primary_nodata.set(resolve_geotiff_nodata(pq, Some(cog)));
+            let _ = primary_jxl_kind.set(wants_scientific_jxl(fmt, ct, pq, Some(cog), bands, st));
             if fmt == OutputFormat::NpyF64 { fmt } else { render_output_format(fmt, ct, pq, Some(cog), bands, st, true) }
         },
         |bands, cogs| apply_unscale_cogs(bands, cogs, None),
@@ -71,9 +80,38 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
                     fallback_nodata.as_deref()
                 }
             };
-            wrap_geotiff_fmt_with_nodata(data, ct, f, out_w.clamp(1, 4096), out_h.clamp(1, 4096), bbox, epsg, pq.return_mask, nodata, gt_opts)
+            let jxl_kind = primary_jxl_kind.get().copied().flatten();
+            match try_wrap_geotiff_fmt_with_nodata(
+                data,
+                ct,
+                f,
+                jxl_kind,
+                out_w.clamp(1, 4096),
+                out_h.clamp(1, 4096),
+                bbox,
+                epsg,
+                pq.return_mask,
+                nodata,
+                gt_opts,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    if let Ok(mut slot) = wrap_err.lock()
+                        && slot.is_none()
+                    {
+                        *slot = Some(e);
+                    }
+                    Bytes::new()
+                }
+            }
         },
-    ).await
+    ).await?;
+    if let Ok(mut slot) = wrap_err.lock()
+        && let Some(e) = slot.take()
+    {
+        return Err(e);
+    }
+    Ok(out)
 }
 
 pub(super) async fn compute_mosaic_empty_polygon_stats(

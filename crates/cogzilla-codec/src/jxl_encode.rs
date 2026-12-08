@@ -155,6 +155,9 @@ pub fn encode_jxl_rgba8(
         });
     }
     let src = &rgba[..byte_len];
+    if src.chunks_exact(4).all(|p| p[3] == 0) {
+        return encode_jxl_empty_rgba8(width, height);
+    }
     let all_opaque = src.chunks_exact(4).all(|p| p[3] == 255);
 
     let mut r = Vec::with_capacity(npix);
@@ -199,6 +202,87 @@ pub fn encode_jxl_rgba8(
             JxlBitDepth::Uint8,
             JxlEncodeOptions::visual(quality, lossless),
         )
+    }
+}
+
+/// Encode a constant all-zero transparent `width x height` RGBA8 JPEG-XL image without allocating
+/// pixel or residual buffers (`O(1)` memory for single-group tiles, `O(num_groups)` TOC for multi-group).
+pub fn encode_jxl_empty_rgba8(width: u32, height: u32) -> Result<Vec<u8>, CodecError> {
+    let _ = validate_dims(width, height, 4)?;
+    let bit_depth = JxlBitDepth::Uint8;
+    let is_gray = false;
+    let num_extra = 1usize;
+    let has_alpha = true;
+
+    let mut bw = LsbBitWriter::with_capacity(256);
+    write_image_header(
+        &mut bw,
+        width,
+        height,
+        bit_depth,
+        true,
+        is_gray,
+        num_extra,
+        has_alpha,
+    );
+    bw.zero_pad_to_byte();
+    write_frame_header(&mut bw, num_extra);
+
+    if width <= GROUP_DIM && height <= GROUP_DIM {
+        let mut lf_bw = LsbBitWriter::with_capacity(32);
+        lf_bw.write_bool(true); // LfChannelDequantization: all_default = true
+        lf_bw.write_bool(false); // GlobalModular: has_global_tree = false
+        write_modular_header(&mut lf_bw, &[]);
+        write_trivial_zero_ma_config(&mut lf_bw);
+        let section_bytes = lf_bw.finish();
+
+        bw.write_bool(false); // permutated_toc = false
+        bw.zero_pad_to_byte();
+        write_toc_size(&mut bw, section_bytes.len() as u32);
+        bw.zero_pad_to_byte();
+        bw.append_aligned_bytes(&section_bytes);
+    } else {
+        let groups_x = width.div_ceil(GROUP_DIM);
+        let groups_y = height.div_ceil(GROUP_DIM);
+        let num_groups = groups_x * groups_y;
+        let lf_group_dim = GROUP_DIM * 8;
+        let num_lf_groups = width.div_ceil(lf_group_dim) * height.div_ceil(lf_group_dim);
+
+        let mut lf_global_bw = LsbBitWriter::with_capacity(32);
+        lf_global_bw.write_bool(true);
+        lf_global_bw.write_bool(false);
+        write_modular_header(&mut lf_global_bw, &[]);
+        write_trivial_zero_ma_config(&mut lf_global_bw);
+        let lf_global_bytes = lf_global_bw.finish();
+
+        let mut zero_grp_bw = LsbBitWriter::with_capacity(32);
+        write_modular_header(&mut zero_grp_bw, &[]);
+        write_trivial_zero_ma_config(&mut zero_grp_bw);
+        let zero_grp_bytes = zero_grp_bw.finish();
+
+        bw.write_bool(false); // permutated_toc = false
+        bw.zero_pad_to_byte();
+        write_toc_size(&mut bw, lf_global_bytes.len() as u32);
+        for _ in 0..num_lf_groups {
+            write_toc_size(&mut bw, 0);
+        }
+        write_toc_size(&mut bw, 0); // HfGlobal
+        for _ in 0..num_groups {
+            write_toc_size(&mut bw, zero_grp_bytes.len() as u32);
+        }
+        bw.zero_pad_to_byte();
+
+        bw.append_aligned_bytes(&lf_global_bytes);
+        for _ in 0..num_groups {
+            bw.append_aligned_bytes(&zero_grp_bytes);
+        }
+    }
+
+    let codestream = bw.finish();
+    if requires_level10_container(width, height, bit_depth, num_extra) {
+        Ok(wrap_jxl_level10_container(codestream))
+    } else {
+        Ok(codestream)
     }
 }
 
@@ -581,7 +665,62 @@ pub fn encode_jxl_planar_i32(
         }
     }
 
-    Ok(bw.finish())
+    let codestream = bw.finish();
+    if requires_level10_container(width, height, bit_depth, num_extra) {
+        Ok(wrap_jxl_level10_container(codestream))
+    } else {
+        Ok(codestream)
+    }
+}
+
+#[inline]
+const fn requires_level10_container(
+    width: u32,
+    height: u32,
+    bit_depth: JxlBitDepth,
+    num_extra: usize,
+) -> bool {
+    const LEVEL5_MAX_DIM: u32 = 1 << 18; // 262_144
+    const LEVEL5_MAX_PIXELS: u64 = 1u64 << 28; // 268_435_456
+    const LEVEL5_MAX_EXTRA_CHANNELS: usize = 4;
+    matches!(bit_depth, JxlBitDepth::Float32)
+        || width > LEVEL5_MAX_DIM
+        || height > LEVEL5_MAX_DIM
+        || (width as u64) * (height as u64) > LEVEL5_MAX_PIXELS
+        || num_extra > LEVEL5_MAX_EXTRA_CHANNELS
+}
+
+fn wrap_jxl_level10_container(codestream: Vec<u8>) -> Vec<u8> {
+    // ISO/IEC 18181-2 Annex A ISOBMFF container signaling Level 10 (`jxll` = 10):
+    // 1. `JXL ` signature box (12 B)
+    // 2. `ftyp` file type box (20 B)
+    // 3. `jxll` level box (9 B, level = 10)
+    // 4. `jxlc` codestream box (8 + N B, or 16 + N B for > 4 GiB extended box)
+    const JXL_LEVEL10_PREFIX: [u8; 41] = [
+        0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+        0x00, 0x00, 0x00, 0x14, b'f', b't', b'y', b'p', b'j', b'x', b'l', b' ', 0x00, 0x00, 0x00,
+        0x00, b'j', b'x', b'l', b' ',
+        0x00, 0x00, 0x00, 0x09, b'j', b'x', b'l', b'l', 10,
+    ];
+    let use_compact_box = codestream
+        .len()
+        .checked_add(8)
+        .is_some_and(|n| n <= u32::MAX as usize);
+    let hdr_len = if use_compact_box { 8 } else { 16 };
+    let mut out = Vec::with_capacity(JXL_LEVEL10_PREFIX.len() + hdr_len + codestream.len());
+    out.extend_from_slice(&JXL_LEVEL10_PREFIX);
+    if use_compact_box {
+        let box_len = (8 + codestream.len()) as u32;
+        out.extend_from_slice(&box_len.to_be_bytes());
+        out.extend_from_slice(b"jxlc");
+    } else {
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(b"jxlc");
+        let box_len = (16 + codestream.len()) as u64;
+        out.extend_from_slice(&box_len.to_be_bytes());
+    }
+    out.extend_from_slice(&codestream);
+    out
 }
 
 fn validate_dims(width: u32, height: u32, num_channels: usize) -> Result<usize, CodecError> {
@@ -1367,6 +1506,20 @@ impl MaTreeNode {
                     || right.uses_self_correcting_for_channel(channel_idx)
             }
             Self::Leaf { predictor, .. } => *predictor == PredictorId::SelfCorrecting,
+        }
+    }
+
+    fn node_count(&self) -> usize {
+        match self {
+            Self::Decision { left, right, .. } => 1 + left.node_count() + right.node_count(),
+            Self::Leaf { .. } => 1,
+        }
+    }
+
+    fn max_depth(&self) -> usize {
+        match self {
+            Self::Decision { left, right, .. } => 1 + left.max_depth().max(right.max_depth()),
+            Self::Leaf { .. } => 1,
         }
     }
 }
@@ -2387,14 +2540,11 @@ fn encode_subimage(
     });
     let eff_channels: &[Vec<i32>] = prequant_storage.as_deref().unwrap_or(raw_channels);
 
-    // Fast path 0: all channels are constant 0 (e.g. empty transparent tile) -> 1-leaf Zero tree!
+    // Fast path 0: all channels are constant 0 (e.g. empty transparent tile) -> 1-leaf Zero tree
+    // with single-symbol Prefix alphabet_size=1 (0 payload bits, 0 allocations)!
     if eff_channels.iter().all(|ch| ch.iter().all(|&v| v == 0)) {
         write_modular_header(bw, &[]);
-        let root = MaTreeNode::leaf(0, PredictorId::Zero, 1);
-        write_ma_tree_header(bw, &root);
-        let total_samples: usize = eff_channels.iter().map(Vec::len).sum();
-        let seq: Vec<(u8, u32)> = vec![(0, 0); total_samples];
-        encode_data_entropy_stream(bw, &[0], &seq, width);
+        write_trivial_zero_ma_config(bw);
         return;
     }
 
@@ -2584,6 +2734,33 @@ fn encode_subimage(
             }
         }
         build_channel_dispatch_tree(&ch_trees)
+    };
+
+    // Enforce ISO/IEC 18181-1 / `jxl-modular` local MA-tree node budget `(1024 + local_samples)`
+    // and depth limit `2048`. For tiny multi-band tiles (e.g. `2x1 x 64-band Float32`), per-channel
+    // trees can exceed `1024 + local_samples`; fall back to a channel-agnostic shared subtree.
+    let raw_samples: u64 = eff_channels.iter().map(|c| c.len() as u64).sum();
+    let plane_samples: u64 = planes
+        .iter()
+        .map(|p| u64::from(p.width) * u64::from(p.height))
+        .sum();
+    let local_samples = raw_samples.min(plane_samples);
+    let node_limit = (1024 + local_samples).min(1 << 20) as usize;
+    let root = if root.node_count() >= node_limit || root.max_depth() >= 2048 {
+        let shared = if !has_palette && bit_depth == JxlBitDepth::Float32 {
+            build_float32_channel_subtree(1, PredictorId::Gradient)
+        } else if !has_palette {
+            build_integer_channel_subtree(0, PredictorId::Gradient, 1, t_flat, t_edge)
+        } else {
+            MaTreeNode::leaf(0, PredictorId::Gradient, 1)
+        };
+        if shared.node_count() < node_limit && shared.max_depth() < 2048 {
+            shared
+        } else {
+            MaTreeNode::leaf(0, PredictorId::Gradient, 1)
+        }
+    } else {
+        root
     };
 
     // Simulate predictor state & emit packed `(raw_cluster, packed_residual)` sequence.
@@ -4243,5 +4420,138 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn level10_isobmff_container_signaling_and_level5_bare_codestream() {
+        const JXL_SIG_BOX: &[u8] = &[
+            0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+        ];
+        // 1. Level 5 tiles (`Uint8` RGBA, 4-band `Uint16`) stay bare `0xFF 0x0A` codestreams.
+        let u16_4b = [100u16, 200, 300, 400];
+        let jxl_u16_l5 = encode_jxl_u16_planes(
+            &[&u16_4b, &u16_4b, &u16_4b, &u16_4b],
+            2,
+            2,
+            JxlEncodeOptions::lossless(),
+        )
+        .unwrap();
+        assert_eq!(&jxl_u16_l5[..2], &[0xFF, 0x0A]);
+
+        // 2. Float32 exceeds Level 5 (32-bit samples) -> wrapped in ISOBMFF container with `jxll` = 10.
+        let f32_vals = [
+            f32::from_bits(0x4D55_4E93),
+            f32::from_bits(0x3F00_5950),
+            f32::from_bits(0x7FC0_1234),
+            -0.0f32,
+        ];
+        let jxl_f32 =
+            encode_jxl_f32_planes(&[&f32_vals], 2, 2, JxlEncodeOptions::lossless()).unwrap();
+        assert!(jxl_f32.starts_with(JXL_SIG_BOX));
+        assert_eq!(&jxl_f32[16..20], b"ftyp");
+        assert_eq!(&jxl_f32[36..41], &[b'j', b'x', b'l', b'l', 10]);
+        assert_eq!(&jxl_f32[45..49], b"jxlc");
+        assert_eq!(&jxl_f32[49..51], &[0xFF, 0x0A]);
+        let dec_f32 = decode_jxl_tile(
+            &jxl_f32,
+            &test_layout(2, 2, 1, SampleType::Float32),
+            2,
+            1,
+            None,
+        )
+        .unwrap();
+        let got = dec_f32[0].data.as_f32_slice().unwrap();
+        for (g, e) in got.iter().zip(f32_vals.iter()) {
+            assert_eq!(g.to_bits(), e.to_bits());
+        }
+
+        // 3. 8-band `Uint16` (`num_extra = 5 > 4`) exceeds Level 5 -> also wrapped in Level 10 container.
+        let bands8: Vec<&[u16]> = vec![&u16_4b; 8];
+        let jxl_u16_8b =
+            encode_jxl_u16_planes(&bands8, 2, 2, JxlEncodeOptions::lossless()).unwrap();
+        assert!(jxl_u16_8b.starts_with(JXL_SIG_BOX));
+        let dec_8b = decode_jxl_tile(
+            &jxl_u16_8b,
+            &test_layout(2, 2, 8, SampleType::Uint16),
+            2,
+            8,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dec_8b.len(), 8);
+        for b in &dec_8b {
+            assert_eq!(b.data.as_u16_slice(), Some(&u16_4b[..]));
+        }
+    }
+
+    #[test]
+    fn ma_tree_node_budget_handles_tiny_64_band_float32_roundtrip() {
+        // 2x1 x 64-band Float32 has only `local_samples = 128` -> `node_limit = 1152`, whereas
+        // 64 separate Float32 per-channel trees would exceed 1,800 nodes without budget fallback!
+        let mut bands_data: Vec<[f32; 2]> = Vec::with_capacity(64);
+        for b in 0..64u32 {
+            let v0 = if b % 9 == 0 {
+                f32::from_bits(0x7FC0_0000 | (b + 1))
+            } else {
+                (b as f32) * 1.375 - 20.0
+            };
+            let v1 = -((b as f32) * 0.25 + 0.125);
+            bands_data.push([v0, v1]);
+        }
+        let band_refs: Vec<&[f32]> = bands_data.iter().map(|a| &a[..]).collect();
+        let jxl = encode_jxl_f32_planes(&band_refs, 2, 1, JxlEncodeOptions::lossless())
+            .expect("encode 2x1x64 f32 within MA-tree node budget");
+        let dec = decode_jxl_tile(
+            &jxl,
+            &test_layout(2, 1, 64, SampleType::Float32),
+            1,
+            64,
+            None,
+        )
+        .expect("jxl-oxide must accept MA-tree node count <= 1024 + local_samples");
+        assert_eq!(dec.len(), 64);
+        for (b, plane) in bands_data.iter().enumerate() {
+            let got = dec[b].data.as_f32_slice().unwrap();
+            assert_eq!(got[0].to_bits(), plane[0].to_bits(), "band {b} px 0");
+            assert_eq!(got[1].to_bits(), plane[1].to_bits(), "band {b} px 1");
+        }
+    }
+
+    #[test]
+    fn empty_rgba8_encoder_uses_bounded_memory_across_single_and_multigroup_tiles() {
+        let jxl_256 = encode_jxl_empty_rgba8(256, 256).unwrap();
+        assert_eq!(&jxl_256[..2], &[0xFF, 0x0A]);
+        assert!(jxl_256.len() <= 64);
+        let dec_256 = decode_jxl_tile(
+            &jxl_256,
+            &test_layout(256, 256, 4, SampleType::Uint8),
+            256,
+            4,
+            None,
+        )
+        .unwrap();
+        for b in &dec_256 {
+            assert!(band_u8(b).iter().all(|&v| v == 0));
+        }
+
+        // Multi-group 1040x1040 empty transparent tile decodes cleanly to all zeros.
+        let jxl_mg = encode_jxl_empty_rgba8(1040, 1040).unwrap();
+        let dec_mg = decode_jxl_tile(
+            &jxl_mg,
+            &test_layout(1040, 1040, 4, SampleType::Uint8),
+            1040,
+            4,
+            None,
+        )
+        .unwrap();
+        for b in &dec_mg {
+            assert_eq!(band_u8(b).len(), 1040 * 1040);
+            assert!(band_u8(b).iter().all(|&v| v == 0));
+        }
+
+        // 16384x16384 (1 GiB raw RGBA) encodes in microseconds without allocating pixel buffers.
+        let jxl_16k = encode_jxl_empty_rgba8(16_384, 16_384).unwrap();
+        assert_eq!(&jxl_16k[..2], &[0xFF, 0x0A]);
+        assert!(jxl_16k.len() <= 4096, "16k empty tile was {} B", jxl_16k.len());
     }
 }

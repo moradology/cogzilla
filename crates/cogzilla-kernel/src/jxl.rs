@@ -65,7 +65,8 @@ mod imp {
 
     use bytes::Bytes;
     use cogzilla_codec::jxl_encode::{
-        encode_jxl_gray8, encode_jxl_gray_alpha8, encode_jxl_rgb8, encode_jxl_rgba8,
+        encode_jxl_empty_rgba8, encode_jxl_gray8, encode_jxl_gray_alpha8, encode_jxl_rgb8,
+        encode_jxl_rgba8,
     };
 
     pub(super) fn empty_transparent(size: u32) -> Bytes {
@@ -75,14 +76,7 @@ mod imp {
             if n == 0 || n > 16_384 {
                 return Bytes::new();
             }
-            let Some(len) = (n as usize)
-                .checked_mul(n as usize)
-                .and_then(|px| px.checked_mul(4))
-            else {
-                return Bytes::new();
-            };
-            let raw = vec![0u8; len];
-            encode_rgba(n, n, &raw, None, true)
+            encode_jxl_empty_rgba8(n, n).map_or_else(|_| Bytes::new(), Bytes::from)
         };
         match size {
             256 => JXL_256.get_or_init(|| build(256)).clone(),
@@ -218,5 +212,10 @@ mod tests {
             }
         );
         assert_eq!(f.as_str(), "jxl");
+
+        // Large 4096 and 16384 empty tiles encode directly without allocating raw RGBA buffers.
+        let empty_16k = empty_transparent_jxl(16_384);
+        assert!(!empty_16k.is_empty() && empty_16k.len() <= 4096);
+        assert_eq!(&empty_16k[..2], &[0xFF, 0x0A]);
     }
 }

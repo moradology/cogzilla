@@ -239,6 +239,18 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
             auto_fmt, pq.urls.len() > 1,
         ).await;
         let (ts, fmt) = (treq.tile_size, treq.format);
+        let eff_st = headers
+            .as_ref()
+            .and_then(|h| h.sample_types().resolve())
+            .unwrap_or(st);
+        let jxl_kind = crate::http::format::wants_scientific_jxl(
+            fmt,
+            ct,
+            pq,
+            Some(&first_cog),
+            &treq.style,
+            eff_st,
+        );
         let wm = cogzilla_tiler::lookup_tms("WebMercatorQuad")
             .ok_or_else(|| TilerError::BadRequest("unsupported TMS 'WebMercatorQuad'".into()))?;
         let TileGridPlan { out_dim, out_bbox: buf_bbox, .. } = build_tile_geobox(wm, "WebMercatorQuad", z, x, y, ts, pq.buffer)?;
@@ -246,13 +258,14 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         let b = render_mosaic_scenes_styled_with_coverage(
             engine, &scenes, treq, pq, first_cog.index.color_map.is_some(), true, false, &mut failed, headers.as_ref(), None,
         ).await?.bytes;
-        Ok(tiles::finalize_mosaic_tile_output(
+        tiles::finalize_mosaic_tile_output(
             engine,
             pq,
             b,
             tiles::MosaicTileFinalizeSpec {
                 ct,
                 fmt,
+                jxl_kind,
                 auto_fmt,
                 out_dim,
                 buf_bbox,
@@ -263,7 +276,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
                 headers: headers.as_ref(),
             },
         )
-        .await)
+        .await
     }).await;
 
     let mut resp = to_http_response_cached(engine, cached, if_none_match);

@@ -1,10 +1,15 @@
 use super::{ElevationOutput, EllipsoidFrame, ShiftOptions, SourceHeights, dataset_heights, shift_elevation_output};
-use crate::shift_grid::{GridSources, GtgHeader, RemoteGtg, ShiftGridRegistry, load_gtg_geoid_grid};
+use crate::shift_grid::{GridSources, GtgHeader, ShiftGridRegistry, load_gtg_geoid_grid};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::shift_grid::RemoteGtg;
 use bytes::Bytes;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::ProjGridStore;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 use cogzilla_proj::{GeoKeys, VerticalDatum};
 use cogzilla_tiff::fixture_gtg::{GtgGridSpec, build_gtg};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::sync::Arc;
 
 /// Linear-in-node undulation on a 0..360 periodic 2° grid (PixelIsPoint, 60 N..60 S).
@@ -64,15 +69,18 @@ async fn geoid_from_proj_data_or_network() {
     assert!(local.vertical_shift(egm, VerticalDatum::Egm2008, &[(10.5, 40.5)]).await.unwrap().is_none());
     assert!(local.vertical_shift(egm, VerticalDatum::Egm96, &[(10.5, 40.5)]).await.is_err());
 
-    let data = bytes.clone();
-    let srv = MockHttpServer::spawn(move |req| MockResponse::range_bytes(&req, &data)).await;
-    let net = Arc::new(RemoteGtg::new(ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap()));
-    let (remote, _) = ShiftGridRegistry::load_with(GridSources { network: Some(Arc::clone(&net)), ..GridSources::default() }, &[]);
-    let n = remote.geoid_undulations(VerticalDatum::Egm2008, &[(-1.0, 10.0)]).await.unwrap();
-    let want = 0.5 * (n_at(358.0, 10.0) + n_at(0.0, 10.0));
-    assert!((n[0].unwrap() - want).abs() < 1e-4);
-    // Header plus the seam's two blocks, not the whole file.
-    assert!(net.store().request_count() <= 3, "{}", net.store().request_count());
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    {
+        let data = bytes.clone();
+        let srv = MockHttpServer::spawn(move |req| MockResponse::range_bytes(&req, &data)).await;
+        let net = Arc::new(RemoteGtg::new(ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap()));
+        let (remote, _) = ShiftGridRegistry::load_with(GridSources { network: Some(Arc::clone(&net)), ..GridSources::default() }, &[]);
+        let n = remote.geoid_undulations(VerticalDatum::Egm2008, &[(-1.0, 10.0)]).await.unwrap();
+        let want = 0.5 * (n_at(358.0, 10.0) + n_at(0.0, 10.0));
+        assert!((n[0].unwrap() - want).abs() < 1e-4);
+        // Header plus the seam's two blocks, not the whole file.
+        assert!(net.store().request_count() <= 3, "{}", net.store().request_count());
+    }
 }
 
 #[tokio::test]
@@ -111,6 +119,7 @@ fn dataset_heights_from_geokeys() {
     assert_eq!(dataset_heights(&nad).unwrap().frame, EllipsoidFrame::Nad83_2011);
 }
 
+#[cfg(feature = "deflate")]
 fn terrarium_png(heights: &[f32], alpha: Option<&[u8]>) -> Bytes {
     let ch = if alpha.is_some() { 4 } else { 3 };
     let px: Vec<u8> = heights
@@ -129,6 +138,7 @@ fn terrarium_png(heights: &[f32], alpha: Option<&[u8]>) -> Bytes {
     cogzilla_kernel::png_fast::encode_filtered_png(2, 2, if ch == 4 { 6 } else { 2 }, &filtered)
 }
 
+#[cfg(feature = "deflate")]
 fn terrarium_at(png: &[u8], i: usize) -> (f64, u8) {
     let img = cogzilla_codec::decode_png_image(png).unwrap();
     let ch = usize::from(img.channels);
@@ -136,6 +146,7 @@ fn terrarium_at(png: &[u8], i: usize) -> (f64, u8) {
     (f64::from(p[0]) * 256.0 + f64::from(p[1]) + f64::from(p[2]) / 256.0 - 32768.0, if ch == 4 { p[3] } else { 255 })
 }
 
+#[cfg(feature = "deflate")]
 #[test]
 fn shifts_terrain_png_and_keeps_validity_consistent() {
     let delta = |c: usize, r: usize| (c != 1 || r != 1).then_some(10.0 + c as f64);

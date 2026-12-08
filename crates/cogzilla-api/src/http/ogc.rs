@@ -208,6 +208,7 @@ pub(super) async fn build_resolved_tile_request_for_tms(
 pub(super) struct PreparedRenderStyle {
     pub(super) style: RenderStyle,
     pub(super) fmt: OutputFormat,
+    pub(super) jxl_kind: Option<crate::http::format::ScientificJxlKind>,
     pub(super) ct: &'static str,
     pub(super) auto_fmt: bool,
     pub(super) custom_lut: Option<cogzilla_tiler::CustomColormap>,
@@ -292,11 +293,12 @@ impl PreparedRenderStyle {
         data: Bytes,
         spec: FinalizeOutputSpec,
         geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-    ) -> (Bytes, &'static str) {
-        let out = crate::http::array_resolve::finalize_image_output_with_nodata(
+    ) -> Result<(Bytes, &'static str), TilerError> {
+        let out = crate::http::array_resolve::try_finalize_image_output_with_nodata(
             data,
             self.ct,
             self.fmt,
+            self.jxl_kind,
             self.auto_fmt,
             spec.out_w,
             spec.out_h,
@@ -306,11 +308,11 @@ impl PreparedRenderStyle {
             pq.return_mask,
             self.geotiff_nodata.as_deref(),
             crate::http::array_resolve::geotiff_stage_options(pq, self.fmt, self.ct, spec.has_typed_retype),
-        );
+        )?;
         if spec.set_geo_meta {
             *geo_meta = Some((spec.out_bbox, Some(spec.out_epsg), false));
         }
-        out
+        Ok(out)
     }
 }
 
@@ -320,6 +322,26 @@ pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLi
     style: RenderStyle,
     spec: &PreparedStyleSpec<'_>,
 ) -> Result<PreparedRenderStyle, TilerError> {
+    let jxl_kind = if spec.auto_fmt {
+        None
+    } else {
+        crate::http::format::validate_lossless_jxl_sample_type(
+            spec.raw_fmt,
+            spec.ct,
+            pq,
+            spec.primary_cog,
+            &style,
+            spec.sample_type,
+        )?;
+        crate::http::format::wants_scientific_jxl(
+            spec.raw_fmt,
+            spec.ct,
+            pq,
+            spec.primary_cog,
+            &style,
+            spec.sample_type,
+        )
+    };
     let fmt = if spec.auto_fmt {
         OutputFormat::RawRgba
     } else {
@@ -339,6 +361,7 @@ pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLi
     Ok(PreparedRenderStyle {
         style,
         fmt,
+        jxl_kind,
         ct: spec.ct,
         auto_fmt: spec.auto_fmt,
         custom_lut,
@@ -355,17 +378,33 @@ pub(super) fn build_style_for_output(
     ct: &str,
 ) -> Result<RenderStyle, TilerError> {
     let style = build_render_style(pq, default_bands, sample_type)?;
-    let eff_ct = if ct == "image/jxl"
-        && !pq.accept_negotiated
-        && matches!(fmt, OutputFormat::Jxl { lossless: true, .. })
-        && !matches!(sample_type, cogzilla_tiler::SampleType::Uint8)
-    {
-        crate::http::format::GEOTIFF_CONTENT_TYPE
-    } else {
-        ct
-    };
-    let style = maybe_upgrade_multiband_default(style, fmt, eff_ct, pq, default_bands);
-    Ok(keep_algorithm_bands(style, fmt, eff_ct, pq, default_bands))
+    let style = maybe_upgrade_multiband_default(style, fmt, ct, pq, default_bands);
+    let style = keep_algorithm_bands(style, fmt, ct, pq, default_bands);
+    core_tile::upgrade_scientific_jxl_multiband_default(
+        style,
+        fmt,
+        ct,
+        pq.accept_negotiated,
+        core_tile::MultibandDefaultHints {
+            bidx_empty: pq.bidx.is_empty(),
+            has_expr: pq.expr_raw.is_some(),
+            has_algorithm: pq.algorithm.is_some(),
+            has_rescale: !pq.rescale.is_empty(),
+            colormap_explicit: pq.colormap_explicit,
+            has_custom_colormap: pq.custom_colormap_json.is_some(),
+            has_color_formula: pq.color_formula.is_some(),
+        },
+        &core_tile::AlgorithmBandHints {
+            bidx: &pq.bidx,
+            algorithm: pq.algorithm.as_deref(),
+            has_expr: pq.expr_raw.is_some(),
+            is_shown: array_type::shown(pq),
+            has_asset_exprs: !pq.asset_exprs.is_empty(),
+            default_bands,
+        },
+        sample_type,
+        pq.return_mask,
+    )
 }
 
 pub(super) fn build_tile_request(

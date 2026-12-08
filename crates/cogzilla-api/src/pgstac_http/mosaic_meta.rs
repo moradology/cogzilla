@@ -52,7 +52,10 @@ pub fn build_wmts_xml(
     }
     let tile_format = query_value(pairs, "tile_format").unwrap_or("png");
     let media_type = match tile_format {
-        "png" | "pngraw" | "jpeg" | "jpg" | "webp" | "avif" | "jxl" | "npy" | "tif" | "tiff" => {
+        "png" | "pngraw" | "jpeg" | "jpg" | "webp" | "avif" | "npy" | "tif" | "tiff" => {
+            crate::api::ogc_docs::wmts_media_type(tile_format)
+        }
+        "jxl" if cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) => {
             crate::api::ogc_docs::wmts_media_type(tile_format)
         }
         "jp2" => {

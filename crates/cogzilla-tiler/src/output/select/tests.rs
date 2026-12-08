@@ -434,3 +434,209 @@ fn array_in_its_type_retypes_npy_and_geotiff_with_nodata_and_rounding() {
         assert!(tif_u16.starts_with(b"II*\0"));
     }
 }
+
+#[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+#[test]
+fn explicit_jxl_staging_preserves_numpy_magic_floats_partial_alpha_and_rejects_malformed_or_wide() {
+    use super::{
+        OutputInputs, ScientificJxlKind, try_wrap_geotiff_fmt_with_nodata,
+        validate_lossless_jxl_sample_type, wants_scientific_jxl,
+    };
+    use cogzilla_codec::{BlockLayout, ByteOrder, Compression, PlanarConfig, Predictor};
+    use cogzilla_kernel::ColormapName;
+
+    let make_layout = |w: u32, h: u32, spp: u16, st: SampleType| BlockLayout {
+        tile_width: w,
+        tile_height: h,
+        sample_type: st,
+        samples_per_pixel: spp,
+        planar_config: PlanarConfig::Chunky,
+        compression: Compression::Jxl,
+        predictor: Predictor::None,
+        byte_order: ByteOrder::Little,
+        photometric: if spp >= 3 { 2 } else { 1 },
+        extra_samples: Vec::new(),
+        jpeg_tables: None,
+        is_stripped: false,
+        ycbcr: None,
+    };
+
+    // 1. RawF32 pixels whose LE bytes begin with `\x93NUMPY` (`0x4D55_4E93`, `0x3F00_5950`) must
+    // round-trip bit-exactly instead of sniffing as a malformed `.npy` and turning into NaN!
+    let tricky = [
+        f32::from_bits(0x4D55_4E93),
+        f32::from_bits(0x3F00_5950),
+        f32::from_bits(0x7FC0_1234),
+        -0.0f32,
+    ];
+    let raw_bytes: Vec<u8> = tricky.iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert!(
+        raw_bytes.starts_with(b"\x93NUMPY"),
+        "fixture must trigger `\\x93NUMPY` prefix collision"
+    );
+    let jxl_tricky = try_wrap_geotiff_fmt_with_nodata(
+        Bytes::from(raw_bytes),
+        "image/jxl",
+        OutputFormat::RawF32,
+        Some(ScientificJxlKind::Float32),
+        2,
+        2,
+        [0.0, 0.0, 1.0, 1.0],
+        4326,
+        true,
+        None,
+        GeoTiffWriteOptions::default(),
+    )
+    .expect("RawF32 with \\x93NUMPY float prefix must succeed");
+    let dec_tricky = cogzilla_codec::jxl::decode_jxl_tile(
+        &jxl_tricky,
+        &make_layout(2, 2, 1, SampleType::Float32),
+        2,
+        1,
+        None,
+    )
+    .unwrap();
+    let got_tricky = dec_tricky[0].data.as_f32_slice().unwrap();
+    for (i, (&g, &e)) in got_tricky.iter().zip(tricky.iter()).enumerate() {
+        assert_eq!(g.to_bits(), e.to_bits(), "bit mismatch at {i}");
+    }
+
+    // 2. Malformed staging buffers return `Err(...)` instead of silently emitting blank/NaN tiles.
+    assert!(
+        try_wrap_geotiff_fmt_with_nodata(
+            Bytes::from_static(&[1, 2, 3]),
+            "image/jxl",
+            OutputFormat::RawF32,
+            Some(ScientificJxlKind::Float32),
+            2,
+            2,
+            [0.0; 4],
+            4326,
+            true,
+            None,
+            GeoTiffWriteOptions::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        try_wrap_geotiff_fmt_with_nodata(
+            Bytes::from_static(b"not-an-npy-buffer-sixteen!"),
+            "image/jxl",
+            OutputFormat::Npy,
+            Some(ScientificJxlKind::Uint16),
+            2,
+            2,
+            [0.0; 4],
+            4326,
+            true,
+            None,
+            GeoTiffWriteOptions::default(),
+        )
+        .is_err()
+    );
+
+    // 3. Staged Float32 `.npy` with continuous partial alpha (`0`, `64`, `192`, `255`) preserves
+    // straight alpha as an extra Float32 channel (`0.0`, `64/255`, `192/255`, `1.0`).
+    let data_f32 = [10.5f32, 25.25, -42.125, 100.0];
+    let alpha_f32 = [0.0f32, 64.0, 192.0, 255.0];
+    let npy_hdr = cogzilla_kernel::encode_npy_header("<f4", &[2, 2, 2]);
+    let mut npy_buf = Vec::with_capacity(npy_hdr.len() + 32);
+    npy_buf.extend_from_slice(&npy_hdr);
+    for v in data_f32 {
+        npy_buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for a in alpha_f32 {
+        npy_buf.extend_from_slice(&a.to_le_bytes());
+    }
+    let jxl_alpha = try_wrap_geotiff_fmt_with_nodata(
+        Bytes::from(npy_buf),
+        "image/jxl",
+        OutputFormat::Npy,
+        Some(ScientificJxlKind::Float32),
+        2,
+        2,
+        [0.0, 0.0, 1.0, 1.0],
+        4326,
+        true,
+        None,
+        GeoTiffWriteOptions::default(),
+    )
+    .expect("staged Float32 NPY with continuous alpha");
+    let dec_alpha = cogzilla_codec::jxl::decode_jxl_tile(
+        &jxl_alpha,
+        &make_layout(2, 2, 2, SampleType::Float32),
+        2,
+        2,
+        None,
+    )
+    .expect("2-channel Float32 (data + straight alpha)");
+    let got_d = dec_alpha[0].data.as_f32_slice().unwrap();
+    let got_a = dec_alpha[1].data.as_f32_slice().unwrap();
+    assert!(got_d[0].is_nan() && got_a[0].to_bits() == 0.0f32.to_bits());
+    assert_eq!(got_d[1].to_bits(), 25.25f32.to_bits());
+    assert_eq!(got_a[1].to_bits(), (64.0f32 / 255.0f32).to_bits());
+    assert_eq!(got_d[2].to_bits(), (-42.125f32).to_bits());
+    assert_eq!(got_a[2].to_bits(), (192.0f32 / 255.0f32).to_bits());
+    assert_eq!(got_d[3].to_bits(), 100.0f32.to_bits());
+    assert_eq!(got_a[3].to_bits(), 1.0f32.to_bits());
+
+    // 4. Wide raw types (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`) are never silently
+    // narrowed in lossless scientific mode and return 400 BadRequest unless styled/converted.
+    let q = OutputInputs {
+        unscale: false,
+        has_rescale: false,
+        colormap_explicit: false,
+        has_custom_colormap: false,
+        has_color_formula: false,
+        is_shown: false,
+        algorithm: None,
+        has_expr_raw: false,
+        resample: ResampleMode::Nearest,
+        reproject: ResampleMode::Nearest,
+        return_mask: true,
+        has_embedded_palette: false,
+        accept_negotiated: false,
+    };
+    let single = RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (0.0, 255.0),
+        colormap: ColormapName::Grayscale,
+    };
+    let jxl_fmt = OutputFormat::Jxl {
+        quality: None,
+        lossless: true,
+    };
+    for exact_f32 in [
+        SampleType::Int8,
+        SampleType::Int16,
+        SampleType::Float16,
+        SampleType::Float32,
+    ] {
+        assert_eq!(
+            wants_scientific_jxl(jxl_fmt, "image/jxl", &q, None, &single, exact_f32),
+            Some(ScientificJxlKind::Float32)
+        );
+        assert!(
+            validate_lossless_jxl_sample_type(jxl_fmt, "image/jxl", &q, None, &single, exact_f32)
+                .is_ok()
+        );
+    }
+    for wide in [
+        SampleType::Uint32,
+        SampleType::Int32,
+        SampleType::Uint64,
+        SampleType::Int64,
+        SampleType::Float64,
+    ] {
+        assert_eq!(
+            wants_scientific_jxl(jxl_fmt, "image/jxl", &q, None, &single, wide),
+            None,
+            "{wide:?} must not silently route to Float32"
+        );
+        assert!(
+            validate_lossless_jxl_sample_type(jxl_fmt, "image/jxl", &q, None, &single, wide)
+                .is_err(),
+            "{wide:?} must return BadRequest in unstyled lossless JXL mode"
+        );
+    }
+}

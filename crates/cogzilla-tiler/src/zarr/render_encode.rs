@@ -698,25 +698,92 @@ pub fn wants_zarr_scientific_jxl(
         }) => return None,
         _ => {}
     }
-    if !is_temporal
-        && !opts.unscale
-        && opts.complex_mode.is_none()
-        && spec.expr.is_none()
-        && spec.alg.is_none()
-        && matches!(src_dtype, SampleType::Uint12 | SampleType::Uint16)
-    {
-        Some(SampleType::Uint16)
-    } else if is_temporal
+    if is_temporal
         || opts.unscale
         || opts.complex_mode.is_some()
         || spec.expr.is_some()
         || spec.alg.is_some()
-        || !matches!(src_dtype, SampleType::Uint8)
     {
         Some(SampleType::Float32)
     } else {
-        None
+        match src_dtype {
+            SampleType::Uint8 => None,
+            SampleType::Bool
+            | SampleType::Uint1
+            | SampleType::Uint4
+            | SampleType::Uint12
+            | SampleType::Uint16 => Some(SampleType::Uint16),
+            SampleType::Int8
+            | SampleType::Int16
+            | SampleType::Float16
+            | SampleType::Float32 => Some(SampleType::Float32),
+            SampleType::Uint32
+            | SampleType::Int32
+            | SampleType::Uint64
+            | SampleType::Int64
+            | SampleType::Float64
+            | SampleType::CInt16
+            | SampleType::CInt32
+            | SampleType::CFloat32
+            | SampleType::CFloat64 => None,
+        }
     }
+}
+
+/// Reject explicit, unstyled, lossless `.jxl` Zarr requests on wide raw `SampleType`s (`Uint32`,
+/// `Int32`, `Uint64`, `Int64`, `Float64`, raw complex without `complex_mode`) instead of silently
+/// narrowing them to `Float32` or 8-bit visual output.
+pub fn validate_zarr_lossless_jxl_sample_type(
+    src_dtype: SampleType,
+    opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+    is_temporal: bool,
+) -> Result<(), cogzilla_zarr::ZarrError> {
+    if !cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) {
+        return Ok(());
+    }
+    if !matches!(
+        fmt,
+        OutputFormat::Jxl {
+            quality: None,
+            lossless: true,
+        }
+    ) {
+        return Ok(());
+    }
+    if is_temporal
+        || opts.unscale
+        || opts.complex_mode.is_some()
+        || spec.expr.is_some()
+        || spec.alg.is_some()
+        || opts.rescale.is_some()
+        || opts.colormap_explicit
+        || spec.custom_cmap.is_some()
+        || spec.color_formula.is_some()
+    {
+        return Ok(());
+    }
+    if matches!(
+        src_dtype,
+        SampleType::Uint32
+            | SampleType::Int32
+            | SampleType::Uint64
+            | SampleType::Int64
+            | SampleType::Float64
+            | SampleType::CInt16
+            | SampleType::CInt32
+            | SampleType::CFloat32
+            | SampleType::CFloat64
+    ) {
+        return Err(cogzilla_zarr::ZarrError::InvalidSelection {
+            detail: format!(
+                "lossless scientific JPEG-XL (.jxl) cannot represent raw `{}` without precision loss; pass `rescale=`/`colormap_name=` or `quality=<1..99>` for visual 8-bit JXL, or use `.tif`/`.npy` for wide numeric output",
+                src_dtype.numpy_name()
+            ),
+        });
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
