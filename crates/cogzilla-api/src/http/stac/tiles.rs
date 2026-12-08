@@ -129,6 +129,13 @@ pub(super) async fn handle_tile(
             let (coord, first_cog) = (TileCoord { z, x, y }, r.assets[0].as_cog().map(|c| c.as_ref()));
             let db = default_band_count(&r.assets);
             let st = widest_sample_type(&r.assets);
+            let vector_alg = pq_stac.algorithm.as_deref().and_then(cogzilla_tiler::vector_field_algorithm);
+            if let Some(alg) = vector_alg {
+                if !all_cog {
+                    return Err(TilerError::BadRequest(format!("algorithm '{alg}' reads its (U, V) assets as COGs")));
+                }
+                pq_stac.vector_field_route = true;
+            }
 
             let (mut treq, ct, auto_etag) = if all_cog {
                 let cogs: Vec<_> = r.assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
@@ -148,6 +155,10 @@ pub(super) async fn handle_tile(
                 (tr, ct, None)
             };
             let ct = if item_route && ext == Some("jpg") { "image/jpg" } else { ct };
+            if let Some(alg) = vector_alg {
+                crate::http::vector_field::check_output(alg, treq.format, ct)?;
+            }
+            let vector_fmt = vector_alg.map(|alg| (alg, treq.format));
             if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
                 treq.format = geotiff_render_format(treq.format, ct, &pq_stac, first_cog, &treq.style, st, all_cog);
             }
@@ -177,6 +188,15 @@ pub(super) async fn handle_tile(
                 color_formula: cf,
                 ortho,
             };
+            if let Some((alg, fmt)) = vector_fmt {
+                let cogs: Vec<_> = r.assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
+                let (out, ct) = crate::http::vector_field::render_cog_vector_tile(
+                    engine, &cogs, tms_def, (tms, z, x, y, treq.tile_size), pq_stac.buffer, plan, &pq_stac, alg, fmt,
+                    // The STAC reader applies the request's per-asset band selection (`asset_bidx`).
+                    async |geobox, plan| render_stac_with_plan(engine, &r.items[0], r.names, &r.assets, slot_bands, &geobox, &plan).await,
+                ).await?;
+                return Ok((out, ct, auto_etag));
+            }
             let data = render_stac_with_plan(
                 engine, &r.items[0], r.names, &r.assets, slot_bands, &geobox, &plan,
             ).await?;

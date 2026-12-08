@@ -410,7 +410,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     // AlgorithmFactory JSON responses (/algorithms and /algorithms/{id})
     let algs = list_algorithms_json("http://localhost:8080");
     let list = algs["algorithms"].as_array().unwrap();
-    assert_eq!((list.len(), &list[0]["id"], &list[0]["links"][0]["href"]), (39, &serde_json::json!("hillshade"), &serde_json::json!("http://localhost:8080/algorithms/hillshade")));
+    assert_eq!((list.len(), &list[0]["id"], &list[0]["links"][0]["href"]), (41, &serde_json::json!("hillshade"), &serde_json::json!("http://localhost:8080/algorithms/hillshade")));
     for (id, title) in [
         ("hillshade", "Hillshade"), ("isobands", "Filled Isobands"), ("polygonize", "Discrete Polygonize"),
         ("multidirectional_hillshade", "Multidirectional Hillshade"), ("shaded_relief", "Shaded Relief"),

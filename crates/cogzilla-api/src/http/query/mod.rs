@@ -46,6 +46,8 @@ fn parse_zarr_epsg(v: &str) -> Option<u16> {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ZarrParams {
     pub(super) variable: Option<String>,
+    /// `variables=`: `(U, V)` names for vector-field algorithms, repeated or comma-separated.
+    pub(super) variables: Vec<String>,
     pub(super) group: Option<String>,
     pub(super) snapshot: Option<String>,
     pub(super) branch: Option<String>,
@@ -65,7 +67,7 @@ pub(super) struct ZarrParams {
 impl Default for ZarrParams {
     fn default() -> Self {
         Self {
-            variable: None, group: None, snapshot: None, branch: None, tag: None,
+            variable: None, variables: Vec::new(), group: None, snapshot: None, branch: None, tag: None,
             profile_pairs: Vec::new(), decode_times: true, show_times: false, temporal_op: None, trend_unit: None,
             threshold_explicit: None, bidx: Vec::new(), resample: ResampleMode::Nearest,
             coord_crs_raw_epsg: None, dst_crs_raw_epsg: None,
@@ -77,6 +79,9 @@ pub(super) fn apply_zarr_param(zp: &mut ZarrParams, k: &str, v: &str) {
     match k {
         "samples" | "step_m" | "mode" => zp.profile_pairs.push((k.to_owned(), v.to_owned())),
         "variable" => zp.variable = Some(percent_decode(v)),
+        "variables" => zp.variables.extend(
+            percent_decode(v).split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        ),
         "group" => zp.group = Some(percent_decode(v)),
         "snapshot" => zp.snapshot = Some(percent_decode(v)),
         "branch" => zp.branch = Some(percent_decode(v)),
