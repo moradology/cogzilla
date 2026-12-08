@@ -430,12 +430,31 @@ def inspect_wasm(path: Path, run_external_tools: bool = True) -> dict[str, Any]:
     gz_bytes = len(gzip.compress(raw, compresslevel=9, mtime=0))
     sha256_hex = hashlib.sha256(raw).hexdigest()
     br_bytes = None
+    sibling_br = Path(f"{path}.br")
     try:
-        import brotli  # type: ignore[import-not-found]
-
-        br_bytes = len(brotli.compress(raw, quality=11))
-    except Exception:
+        if sibling_br.is_file() and sibling_br.stat().st_mtime >= path.stat().st_mtime:
+            br_bytes = sibling_br.stat().st_size
+    except OSError:
         pass
+    if br_bytes is None:
+        try:
+            import brotli  # type: ignore[import-not-found]
+
+            br_bytes = len(brotli.compress(raw, quality=11))
+        except Exception:
+            if shutil.which("brotli"):
+                try:
+                    proc = subprocess.run(
+                        ["brotli", "-q", "11", "-c"],
+                        input=raw,
+                        capture_output=True,
+                        check=False,
+                        timeout=60,
+                    )
+                    if proc.returncode == 0:
+                        br_bytes = len(proc.stdout)
+                except Exception:
+                    pass
 
     imports_by_module: dict[str, int] = {}
     for imp in imports:
@@ -519,7 +538,17 @@ def print_report(report: dict[str, Any], baseline: dict[str, Any] | None = None)
         delta = f"  [Δ {fmt_delta(sz[key], bsz[key])}]" if bsz and key in bsz else ""
         print(f"    {label:16s}: {fmt_bytes(sz[key])}{delta}")
     if sz["brotli_bytes"] is not None:
-        print(f"    {'Brotli -11':16s}: {fmt_bytes(sz['brotli_bytes'])}")
+        br_delta = (
+            f"  [Δ {fmt_delta(sz['brotli_bytes'], bsz['brotli_bytes'])}]"
+            if bsz and bsz.get("brotli_bytes") is not None
+            else ""
+        )
+        vs_gz = (
+            f"  ({100.0 * (sz['brotli_bytes'] - sz['gzip_bytes']) / sz['gzip_bytes']:+.1f}% vs gzip)"
+            if sz["gzip_bytes"]
+            else ""
+        )
+        print(f"    {'Brotli -11':16s}: {fmt_bytes(sz['brotli_bytes'])}{vs_gz}{br_delta}")
 
     print("  Structure:")
     print(
