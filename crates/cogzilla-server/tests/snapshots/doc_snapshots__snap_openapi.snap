@@ -423,7 +423,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /cog/coverage": {
-      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews subset bbox subset-crs bbox-crs f",
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews subset bbox subset-crs bbox-crs f",
       "responses": "200 image/tiff | 400 | 404 | 422 application/json",
       "summary": "Cloud Optimized GeoTIFF OGC API - Coverages 2-D coverage (GeoTIFF, PNG or NPY)",
       "tags": [
@@ -855,7 +855,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /mosaic/{name}/wms": {
-      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews REQUEST* SERVICE VERSION LAYERS STYLES CRS SRS BBOX WIDTH HEIGHT FORMAT TRANSPARENT BGCOLOR QUERY_LAYERS INFO_FORMAT I J X Y FEATURE_COUNT",
+      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews REQUEST* SERVICE VERSION LAYERS STYLES CRS SRS BBOX WIDTH HEIGHT FORMAT TRANSPARENT BGCOLOR QUERY_LAYERS INFO_FORMAT I J X Y FEATURE_COUNT",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Mosaic Catalog OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)",
       "tags": [
@@ -1055,7 +1055,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /mosaicjson/wms": {
-      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews REQUEST* SERVICE VERSION LAYERS STYLES CRS SRS BBOX WIDTH HEIGHT FORMAT TRANSPARENT BGCOLOR QUERY_LAYERS INFO_FORMAT I J X Y FEATURE_COUNT",
+      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews REQUEST* SERVICE VERSION LAYERS STYLES CRS SRS BBOX WIDTH HEIGHT FORMAT TRANSPARENT BGCOLOR QUERY_LAYERS INFO_FORMAT I J X Y FEATURE_COUNT",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "MosaicJSON OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)",
       "tags": [
@@ -1447,7 +1447,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /stac/wms": {
-      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews REQUEST* SERVICE VERSION LAYERS STYLES CRS SRS BBOX WIDTH HEIGHT FORMAT TRANSPARENT BGCOLOR QUERY_LAYERS INFO_FORMAT I J X Y FEATURE_COUNT",
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews REQUEST* SERVICE VERSION LAYERS STYLES CRS SRS BBOX WIDTH HEIGHT FORMAT TRANSPARENT BGCOLOR QUERY_LAYERS INFO_FORMAT I J X Y FEATURE_COUNT",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "SpatioTemporal Asset Catalog OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)",
       "tags": [
@@ -1535,7 +1535,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/coverage": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews subset bbox subset-crs bbox-crs f",
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews subset bbox subset-crs bbox-crs f",
       "responses": "200 image/tiff | 400 | 404 | 422 application/json",
       "summary": "Zarr OGC API - Coverages 2-D coverage (GeoTIFF, PNG or NPY)",
       "tags": [
@@ -1719,7 +1719,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/wms": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews REQUEST* SERVICE VERSION LAYERS STYLES CRS SRS BBOX WIDTH HEIGHT FORMAT TRANSPARENT BGCOLOR QUERY_LAYERS INFO_FORMAT I J X Y FEATURE_COUNT TIME ELEVATION time_dim elevation_dim",
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews REQUEST* SERVICE VERSION LAYERS STYLES CRS SRS BBOX WIDTH HEIGHT FORMAT TRANSPARENT BGCOLOR QUERY_LAYERS INFO_FORMAT I J X Y FEATURE_COUNT TIME ELEVATION time_dim elevation_dim",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Zarr OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)",
       "tags": [
