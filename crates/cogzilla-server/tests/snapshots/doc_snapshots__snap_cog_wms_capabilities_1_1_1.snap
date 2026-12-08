@@ -25,6 +25,9 @@ expression: "xml_document(&temp,\n&format!(\"/cog/wms?SERVICE=WMS&VERSION=1.1.1&
       </GetMap>
       <GetFeatureInfo>
         <Format>text/html</Format>
+        <Format>text/plain</Format>
+        <Format>application/json</Format>
+        <Format>application/geo+json</Format>
         <DCPType><HTTP><Get><OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="http://SERVER/cog/wms?url=FIXTURES/synth_sat_utm10n_rgb.tif&amp;"/></Get></HTTP></DCPType>
       </GetFeatureInfo>
     </Request>
