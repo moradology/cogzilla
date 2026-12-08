@@ -156,10 +156,13 @@ pub struct CogExportRequest {
     pub max_pixels: Option<u64>,
     /// Include an explicit alpha/validity mask band when output has masked pixels (`None` = auto:
     /// include mask iff any pixel is invalid; `Some(true)` = always include; `Some(false)` = omit).
+    /// Canonical JSON key is `return_mask`; legacy spelling `include_mask` is accepted as a
+    /// backwards-compatible alias (#973).
+    #[serde(rename = "return_mask", alias = "include_mask")]
     pub include_mask: Option<bool>,
     /// Optional calculation, band selection (`bidx` / `bands` scalar or array), and reading options
-    /// (`expression`, `algorithm`, `extra_urls`, `pixel_selection`, `reproject`, `nodata`,
-    /// `unscale`, etc.).
+    /// (`expression`, `algorithm`, `extra_urls`, `pixel_selection`, `resampling`/`reproject`,
+    /// `nodata`, `unscale`, etc.).
     #[serde(flatten)]
     pub render: RenderOptions,
     /// COG encoding options (lossless DEFLATE, 256×256 tiles, internal overviews by default).

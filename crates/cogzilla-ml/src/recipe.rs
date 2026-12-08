@@ -94,8 +94,9 @@ pub struct ModalitySpec {
     pub kind: ModalityKind,
     /// Primary URI (COG path/URL, Zarr store, STAC item, or GeoParquet catalog).
     pub uri: String,
-    /// Optional 1-based band indices (empty => all bands).
-    #[serde(default)]
+    /// Optional 1-based band indices (empty => all bands). Accepts canonical `bidx` or legacy
+    /// alias `bands` (#973).
+    #[serde(default, alias = "bidx")]
     pub bands: Vec<u16>,
     /// Optional asset names for STAC/mosaic modalities.
     #[serde(default)]
@@ -112,8 +113,9 @@ pub struct ModalitySpec {
     /// Resampling mode (any canonical [`ResampleMode`] name such as `"nearest"`, `"bilinear"`,
     /// `"cubic"`, `"cubic_spline"`, `"lanczos"`, `"average"`, `"mode"`, `"gauss"`, `"rms"`,
     /// `"min"`, `"max"`, `"med"`, `"q1"`, `"q3"`, `"sum"`, or backwards-compatible aliases
-    /// `"near"`, `"linear"`, `"cubicspline"`, `"avg"`, `"median"`).
-    #[serde(default = "default_resample")]
+    /// `"near"`, `"linear"`, `"cubicspline"`, `"avg"`, `"median"`). Accepts canonical
+    /// `resampling` or legacy aliases `resample` / `reproject` (#973).
+    #[serde(default = "default_resample", alias = "resampling", alias = "reproject")]
     pub resample: String,
     /// Optional nodata override.
     #[serde(default)]
@@ -223,12 +225,15 @@ const MODALITY_KEYS: &[&str] = &[
     "name",
     "kind",
     "uri",
+    "bidx",
     "bands",
     "assets",
     "variable",
     "expression",
     "sar_filter",
+    "resampling",
     "resample",
+    "reproject",
     "nodata",
     "unscale",
 ];
@@ -338,7 +343,7 @@ pub fn parse_simple_toml_recipe(src: &str) -> Result<DatasetRecipe, MlError> {
                         )));
                     }
                 }
-                if key == "resample" {
+                if matches!(key, "resample" | "resampling" | "reproject") {
                     let Some(s) = val.as_str() else {
                         return Err(MlError::InvalidArgument(format!(
                             "invalid resample mode at line {lineno}: expected string"

@@ -172,7 +172,9 @@ pub struct RenderOptions {
     pub rescale_rgb: Option<[[f32; 2]; 3]>,
     /// Resampling filter (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`, `average`,
     /// `mode`, `gauss`, `rms`, `min`, `max`, `med`, `q1`, `q3`, `sum`, plus canonical aliases).
-    #[serde(alias = "resample")]
+    /// Canonical JSON key is `resampling`; legacy spellings `reproject` and `resample` are
+    /// accepted as backwards-compatible aliases (#973).
+    #[serde(rename = "resampling", alias = "reproject", alias = "resample")]
     pub reproject: Option<String>,
     /// 1-based band index (`2`) or list (`[4, 3, 2]`) for band selection (defaults to 1 or RGB).
     #[serde(alias = "bands")]
@@ -203,7 +205,7 @@ pub struct RenderOptions {
     pub radius: Option<u8>,
     #[serde(alias = "tpi_radius_m")]
     pub radius_m: Option<f32>,
-    #[serde(alias = "contour_increment")]
+    #[serde(alias = "contour_increment", alias = "increment")]
     pub interval: Option<f32>,
     pub contour_thickness: Option<u32>,
     pub contour_minz: Option<f32>,
@@ -260,7 +262,9 @@ pub struct ZarrRenderOptions {
     pub rescale: Option<[f32; 2]>,
     /// Resampling filter (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`, `average`,
     /// `mode`, `gauss`, `rms`, `min`, `max`, `med`, `q1`, `q3`, `sum`, plus canonical aliases).
-    #[serde(alias = "resample")]
+    /// Canonical JSON key is `resampling`; legacy spellings `reproject` and `resample` are
+    /// accepted as backwards-compatible aliases (#973).
+    #[serde(rename = "resampling", alias = "reproject", alias = "resample")]
     pub reproject: Option<String>,
     /// Optional TileMatrixSet identifier (defaults to `WebMercatorQuad`).
     pub tms: Option<String>,

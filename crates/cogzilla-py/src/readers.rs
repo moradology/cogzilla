@@ -85,6 +85,82 @@ pub fn parse_pixel_selection(name: &str) -> PyResult<Selection> {
         .map_err(|e| BadRequestError::new_err(e.to_string()))
 }
 
+/// Single 1-based band index (`1`) or sequence of 1-based band indices (`[4, 3, 2]`) accepted
+/// by canonical `bidx` (#973).
+#[derive(Debug, Clone, FromPyObject)]
+pub enum PyBandIndex {
+    Single(u16),
+    Multiple(Vec<u16>),
+}
+
+impl PyBandIndex {
+    pub fn into_vec(self) -> Vec<u16> {
+        match self {
+            Self::Single(b) => vec![b],
+            Self::Multiple(v) => v,
+        }
+    }
+}
+
+/// Resolve canonical `bidx` vs deprecated alias `bands`, rejecting conflicting dual arguments.
+pub(crate) fn resolve_bands_arg(
+    bidx: Option<PyBandIndex>,
+    bands: Option<Vec<u16>>,
+) -> PyResult<Option<Vec<u16>>> {
+    match (bidx, bands) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(
+            "pass either canonical 'bidx' or deprecated alias 'bands', not both",
+        )),
+        (Some(b), None) => Ok(Some(b.into_vec())),
+        (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Resolve canonical `resampling` vs deprecated alias `resample`, defaulting to `default`.
+pub(crate) fn resolve_resampling_arg<'a>(
+    resampling: Option<&'a str>,
+    resample: Option<&'a str>,
+    default: &'a str,
+) -> PyResult<&'a str> {
+    match (resampling, resample) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(
+            "pass either canonical 'resampling' or deprecated alias 'resample', not both",
+        )),
+        (Some(r), None) | (None, Some(r)) => Ok(r),
+        (None, None) => Ok(default),
+    }
+}
+
+/// Resolve canonical `colormap_name` vs deprecated alias `colormap`.
+fn resolve_colormap_arg<'a>(
+    colormap_name: Option<&'a str>,
+    colormap: Option<&'a str>,
+) -> PyResult<Option<&'a str>> {
+    match (colormap_name, colormap) {
+        (Some(_), Some(_)) => Err(BadRequestError::new_err(
+            "pass either canonical 'colormap_name' or deprecated alias 'colormap', not both",
+        )),
+        (Some(c), None) | (None, Some(c)) => Ok(Some(c)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Resolve canonical `scan_limit` vs deprecated alias (`limit` or `max_scenes`).
+fn resolve_scan_limit_arg(
+    scan_limit: Option<usize>,
+    legacy: Option<usize>,
+    legacy_name: &str,
+) -> PyResult<Option<usize>> {
+    match (scan_limit, legacy) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(format!(
+            "pass either canonical 'scan_limit' or deprecated alias '{legacy_name}', not both"
+        ))),
+        (Some(v), None) | (None, Some(v)) => Ok(Some(v)),
+        (None, None) => Ok(None),
+    }
+}
+
 fn build_ortho_opts(ortho_dem: Option<String>) -> OrthoOptions {
     let mut ortho = OrthoOptions::default();
     if let Some(dem_url) = ortho_dem {
@@ -123,6 +199,7 @@ struct RenderGeoboxParams<'a> {
     resample: &'a str,
     rescale: Option<(f32, f32)>,
     colormap: Option<&'a str>,
+    return_mask: Option<bool>,
     unscale: bool,
     nodata: Option<f64>,
     ortho_dem: Option<String>,
@@ -157,6 +234,9 @@ fn build_render_plan(
     .into_render_plan(band_count)
     .map_err(|e| BadRequestError::new_err(e.to_string()))?;
     plan.format = format;
+    if let Some(return_mask) = params.return_mask {
+        plan.return_mask = return_mask;
+    }
     Ok(plan)
 }
 
@@ -472,10 +552,13 @@ impl PyDatasetReader {
         geobox,
         bands=None,
         expression=None,
-        resample="bilinear",
+        resample=None,
         unscale=false,
         nodata=None,
-        ortho_dem=None
+        ortho_dem=None,
+        *,
+        bidx=None,
+        resampling=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn read(
@@ -484,12 +567,23 @@ impl PyDatasetReader {
         geobox: &PyGeoBox,
         bands: Option<Vec<u16>>,
         expression: Option<&str>,
-        resample: &str,
+        resample: Option<&str>,
         unscale: bool,
         nodata: Option<f64>,
         ortho_dem: Option<String>,
+        bidx: Option<PyBandIndex>,
+        resampling: Option<&str>,
     ) -> PyResult<PyRasterArray> {
-        let opts = build_read_opts(bands, expression, resample, unscale, nodata, ortho_dem)?;
+        let resolved_bands = resolve_bands_arg(bidx, bands)?;
+        let resolved_resample = resolve_resampling_arg(resampling, resample, "bilinear")?;
+        let opts = build_read_opts(
+            resolved_bands,
+            expression,
+            resolved_resample,
+            unscale,
+            nodata,
+            ortho_dem,
+        )?;
         let reader = self.current_reader(py)?;
         let gbox = geobox.inner.clone();
         let buf = self
@@ -506,10 +600,13 @@ impl PyDatasetReader {
         tile_size=256,
         bands=None,
         expression=None,
-        resample="bilinear",
+        resample=None,
         unscale=false,
         nodata=None,
-        ortho_dem=None
+        ortho_dem=None,
+        *,
+        bidx=None,
+        resampling=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn read_tile(
@@ -522,13 +619,24 @@ impl PyDatasetReader {
         tile_size: u32,
         bands: Option<Vec<u16>>,
         expression: Option<&str>,
-        resample: &str,
+        resample: Option<&str>,
         unscale: bool,
         nodata: Option<f64>,
         ortho_dem: Option<String>,
+        bidx: Option<PyBandIndex>,
+        resampling: Option<&str>,
     ) -> PyResult<PyRasterArray> {
+        let resolved_bands = resolve_bands_arg(bidx, bands)?;
+        let resolved_resample = resolve_resampling_arg(resampling, resample, "bilinear")?;
         let gbox = tile_geobox_for(tms, z, x, y, Some(tile_size))?;
-        let opts = build_read_opts(bands, expression, resample, unscale, nodata, ortho_dem)?;
+        let opts = build_read_opts(
+            resolved_bands,
+            expression,
+            resolved_resample,
+            unscale,
+            nodata,
+            ortho_dem,
+        )?;
         let reader = self.current_reader(py)?;
         let buf = self
             .ctx
@@ -541,12 +649,17 @@ impl PyDatasetReader {
         format="png",
         bands=None,
         expression=None,
-        resample="bilinear",
+        resample=None,
         rescale=None,
         colormap=None,
         unscale=false,
         nodata=None,
-        ortho_dem=None
+        ortho_dem=None,
+        *,
+        bidx=None,
+        resampling=None,
+        colormap_name=None,
+        return_mask=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn render<'py>(
@@ -556,23 +669,31 @@ impl PyDatasetReader {
         format: &str,
         bands: Option<Vec<u16>>,
         expression: Option<&str>,
-        resample: &str,
+        resample: Option<&str>,
         rescale: Option<(f32, f32)>,
         colormap: Option<&str>,
         unscale: bool,
         nodata: Option<f64>,
         ortho_dem: Option<String>,
+        bidx: Option<PyBandIndex>,
+        resampling: Option<&str>,
+        colormap_name: Option<&str>,
+        return_mask: Option<bool>,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        let resolved_bands = resolve_bands_arg(bidx, bands)?;
+        let resolved_resample = resolve_resampling_arg(resampling, resample, "bilinear")?;
+        let resolved_colormap = resolve_colormap_arg(colormap_name, colormap)?;
         self.render_geobox(
             py,
             geobox.inner.clone(),
             RenderGeoboxParams {
                 format,
-                bands,
+                bands: resolved_bands,
                 expression,
-                resample,
+                resample: resolved_resample,
                 rescale,
-                colormap,
+                colormap: resolved_colormap,
+                return_mask,
                 unscale,
                 nodata,
                 ortho_dem,
@@ -589,12 +710,17 @@ impl PyDatasetReader {
         format="png",
         bands=None,
         expression=None,
-        resample="bilinear",
+        resample=None,
         rescale=None,
         colormap=None,
         unscale=false,
         nodata=None,
-        ortho_dem=None
+        ortho_dem=None,
+        *,
+        bidx=None,
+        resampling=None,
+        colormap_name=None,
+        return_mask=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn render_tile<'py>(
@@ -608,24 +734,32 @@ impl PyDatasetReader {
         format: &str,
         bands: Option<Vec<u16>>,
         expression: Option<&str>,
-        resample: &str,
+        resample: Option<&str>,
         rescale: Option<(f32, f32)>,
         colormap: Option<&str>,
         unscale: bool,
         nodata: Option<f64>,
         ortho_dem: Option<String>,
+        bidx: Option<PyBandIndex>,
+        resampling: Option<&str>,
+        colormap_name: Option<&str>,
+        return_mask: Option<bool>,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        let resolved_bands = resolve_bands_arg(bidx, bands)?;
+        let resolved_resample = resolve_resampling_arg(resampling, resample, "bilinear")?;
+        let resolved_colormap = resolve_colormap_arg(colormap_name, colormap)?;
         let gbox = tile_geobox_for(tms, z, x, y, Some(tile_size))?;
         self.render_geobox(
             py,
             gbox,
             RenderGeoboxParams {
                 format,
-                bands,
+                bands: resolved_bands,
                 expression,
-                resample,
+                resample: resolved_resample,
                 rescale,
-                colormap,
+                colormap: resolved_colormap,
+                return_mask,
                 unscale,
                 nodata,
                 ortho_dem,
@@ -638,10 +772,13 @@ impl PyDatasetReader {
         max_concurrency=32,
         bands=None,
         expression=None,
-        resample="bilinear",
+        resample=None,
         unscale=false,
         nodata=None,
-        ortho_dem=None
+        ortho_dem=None,
+        *,
+        bidx=None,
+        resampling=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn read_batch(
@@ -651,12 +788,23 @@ impl PyDatasetReader {
         max_concurrency: usize,
         bands: Option<Vec<u16>>,
         expression: Option<&str>,
-        resample: &str,
+        resample: Option<&str>,
         unscale: bool,
         nodata: Option<f64>,
         ortho_dem: Option<String>,
+        bidx: Option<PyBandIndex>,
+        resampling: Option<&str>,
     ) -> PyResult<Vec<PyRasterArray>> {
-        let opts = build_read_opts(bands, expression, resample, unscale, nodata, ortho_dem)?;
+        let resolved_bands = resolve_bands_arg(bidx, bands)?;
+        let resolved_resample = resolve_resampling_arg(resampling, resample, "bilinear")?;
+        let opts = build_read_opts(
+            resolved_bands,
+            expression,
+            resolved_resample,
+            unscale,
+            nodata,
+            ortho_dem,
+        )?;
         let gboxes: Vec<GeoBox> = geoboxes.into_iter().map(|g| g.inner).collect();
         let reader = Arc::new(self.current_reader(py)?);
         self.ctx.run_gil_free(
@@ -698,10 +846,13 @@ impl PyDatasetReader {
         percentiles=None,
         histogram_bins=None,
         categorical=false,
-        resample="nearest",
+        resample=None,
         unscale=false,
         nodata=None,
-        ortho_dem=None
+        ortho_dem=None,
+        *,
+        bidx=None,
+        resampling=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn statistics(
@@ -712,13 +863,17 @@ impl PyDatasetReader {
         percentiles: Option<Vec<f64>>,
         histogram_bins: Option<usize>,
         categorical: bool,
-        resample: &str,
+        resample: Option<&str>,
         unscale: bool,
         nodata: Option<f64>,
         ortho_dem: Option<String>,
+        bidx: Option<PyBandIndex>,
+        resampling: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
+        let resolved_bands = resolve_bands_arg(bidx, bands)?;
+        let resolved_resample = resolve_resampling_arg(resampling, resample, "nearest")?;
         let mut stats_opts = StatsOptions::default();
-        if let Some(b) = bands {
+        if let Some(b) = resolved_bands {
             stats_opts.bidx = Some(b);
         }
         if let Some(p) = percentiles {
@@ -728,7 +883,7 @@ impl PyDatasetReader {
             stats_opts.histogram_bins = bins;
         }
         stats_opts.categorical = categorical;
-        stats_opts.resample = parse_resample(resample)?;
+        stats_opts.resample = parse_resample(resolved_resample)?;
         let opts = DatasetStatsOpts {
             max_size,
             unscale,
@@ -896,7 +1051,9 @@ impl PyCatalog {
         collections=None,
         filter=None,
         assets=None,
-        limit=None
+        limit=None,
+        *,
+        scan_limit=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn search(
@@ -908,7 +1065,9 @@ impl PyCatalog {
         filter: Option<String>,
         assets: Option<Vec<String>>,
         limit: Option<usize>,
+        scan_limit: Option<usize>,
     ) -> PyResult<PyTable> {
+        let limit = resolve_scan_limit_arg(scan_limit, limit, "limit")?;
         let bbox_wgs84 = bbox.unwrap_or([-180.0, -90.0, 180.0, 90.0]);
         let [w, s, e, n] = bbox_wgs84;
         let (s_min, n_max) = (s.min(n), s.max(n));
@@ -1022,8 +1181,10 @@ impl PyMosaicReader {
         filter=None,
         datetime=None,
         collections=None,
-        max_scenes=64,
-        ctx=None
+        max_scenes=None,
+        ctx=None,
+        *,
+        scan_limit=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1034,10 +1195,13 @@ impl PyMosaicReader {
         filter: Option<String>,
         datetime: Option<String>,
         collections: Option<Vec<String>>,
-        max_scenes: usize,
+        max_scenes: Option<usize>,
         ctx: Option<&PyContext>,
+        scan_limit: Option<usize>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let sel = parse_pixel_selection(pixel_selection)?;
+        let resolved_max_scenes =
+            resolve_scan_limit_arg(scan_limit, max_scenes, "max_scenes")?.unwrap_or(64);
         let context = match ctx {
             Some(c) => c.inner.clone(),
             None => catalog.ctx.clone(),
@@ -1050,7 +1214,7 @@ impl PyMosaicReader {
             collections: collections.unwrap_or_default(),
             assets: assets.unwrap_or_default(),
             pixel_selection: sel,
-            max_scenes: max_scenes.max(1),
+            max_scenes: resolved_max_scenes.max(1),
             ..MosaicQuery::default()
         };
         let reader = Arc::new(MosaicReader::<PyByteStore, dyn SceneCatalog>::new(
@@ -1223,10 +1387,13 @@ pub fn open_catalog(
     max_concurrency=32,
     bands=None,
     expression=None,
-    resample="bilinear",
+    resample=None,
     unscale=false,
     nodata=None,
-    ortho_dem=None
+    ortho_dem=None,
+    *,
+    bidx=None,
+    resampling=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn read_batch(
@@ -1236,12 +1403,23 @@ pub fn read_batch(
     max_concurrency: usize,
     bands: Option<Vec<u16>>,
     expression: Option<&str>,
-    resample: &str,
+    resample: Option<&str>,
     unscale: bool,
     nodata: Option<f64>,
     ortho_dem: Option<String>,
+    bidx: Option<PyBandIndex>,
+    resampling: Option<&str>,
 ) -> PyResult<Vec<PyRasterArray>> {
-    let opts = build_read_opts(bands, expression, resample, unscale, nodata, ortho_dem)?;
+    let resolved_bands = resolve_bands_arg(bidx, bands)?;
+    let resolved_resample = resolve_resampling_arg(resampling, resample, "bilinear")?;
+    let opts = build_read_opts(
+        resolved_bands,
+        expression,
+        resolved_resample,
+        unscale,
+        nodata,
+        ortho_dem,
+    )?;
 
     if let Some(geoboxes) = geoboxes {
         let ds = reader

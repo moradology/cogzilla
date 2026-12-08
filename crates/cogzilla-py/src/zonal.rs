@@ -21,7 +21,9 @@ use crate::context::{PyContext, resolve_context};
 use crate::error::{CogzillaError, io_err, tiler_err};
 use crate::ffi_buffer::burned_labels_to_numpy;
 use crate::geobox::{PyGeoBox, parse_crs};
-use crate::readers::{PyDatasetReader, build_read_opts};
+use crate::readers::{
+    PyBandIndex, PyDatasetReader, build_read_opts, resolve_bands_arg, resolve_resampling_arg,
+};
 pub use crate::table::{PyTable, json_to_py, py_to_json};
 
 fn geojson_value_to_zone_features_with_crs(
@@ -457,7 +459,10 @@ enum ZonesInput {
     max_size=1024,
     id_field=None,
     ctx=None,
-    resample="nearest"
+    resample=None,
+    *,
+    bidx=None,
+    resampling=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn zonal_stats(
@@ -473,9 +478,20 @@ pub fn zonal_stats(
     max_size: u32,
     id_field: Option<String>,
     ctx: Option<&PyContext>,
-    resample: &str,
+    resample: Option<&str>,
+    bidx: Option<PyBandIndex>,
+    resampling: Option<&str>,
 ) -> PyResult<PyTable> {
-    let read_opts = build_read_opts(bands, expression, resample, unscale, nodata, None)?;
+    let resolved_bands = resolve_bands_arg(bidx, bands)?;
+    let resolved_resample = resolve_resampling_arg(resampling, resample, "nearest")?;
+    let read_opts = build_read_opts(
+        resolved_bands,
+        expression,
+        resolved_resample,
+        unscale,
+        nodata,
+        None,
+    )?;
     let stats_opts = build_stats_options(stats.as_deref());
 
     let zones_input = if let Ok(s) = zones.extract::<String>() {

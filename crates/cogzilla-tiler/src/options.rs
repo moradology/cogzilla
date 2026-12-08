@@ -36,6 +36,63 @@ pub const DEFAULT_JPEG_QUALITY: u8 = 85;
 /// Canonical default WebP encoding quality.
 pub const DEFAULT_WEBP_QUALITY: f32 = 85.0;
 
+/// Canonical cross-surface option-name specification (#973).
+///
+/// Defines the single canonical option spelling for each cross-surface concept so HTTP
+/// (`cogzilla-api`), WASM (`cogzilla-wasm`), ML (`cogzilla-ml`), and Python (`cogzilla-py`)
+/// stay aligned and assert parity against one shared table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanonicalOptionSpec {
+    /// Semantic concept identifier (e.g. `"bands"`, `"resampling"`, `"colormap"`).
+    pub concept: &'static str,
+    /// Single canonical option name accepted on every surface where the concept exists.
+    pub canonical: &'static str,
+    /// Documented backwards-compatible / deprecated aliases accepted on one or more surfaces.
+    pub deprecated_aliases: &'static [&'static str],
+}
+
+/// Authoritative concept -> canonical option-name table shared across HTTP, WASM, ML, and Python (#973).
+pub const CANONICAL_OPTION_NAMES: &[CanonicalOptionSpec] = &[
+    CanonicalOptionSpec {
+        concept: "bands",
+        canonical: "bidx",
+        deprecated_aliases: &["bands", "indexes"],
+    },
+    // Note: HTTP treats `reproject` as a separate warp-stage parameter distinct from overview/read
+    // `resampling` (both may be supplied together with different values), whereas single-stage
+    // surfaces (WASM, ML) also accept `reproject` as a legacy alias for `resampling`.
+    CanonicalOptionSpec {
+        concept: "resampling",
+        canonical: "resampling",
+        deprecated_aliases: &["resample"],
+    },
+    CanonicalOptionSpec {
+        concept: "colormap",
+        canonical: "colormap_name",
+        deprecated_aliases: &["colormap"],
+    },
+    CanonicalOptionSpec {
+        concept: "rescale",
+        canonical: "rescale",
+        deprecated_aliases: &[],
+    },
+    CanonicalOptionSpec {
+        concept: "nodata",
+        canonical: "nodata",
+        deprecated_aliases: &[],
+    },
+    CanonicalOptionSpec {
+        concept: "return_mask",
+        canonical: "return_mask",
+        deprecated_aliases: &["include_mask"],
+    },
+    CanonicalOptionSpec {
+        concept: "scan_limit",
+        canonical: "scan_limit",
+        deprecated_aliases: &["limit", "max_scenes", "max_patches"],
+    },
+];
+
 /// Parse a resampling mode name (ASCII case-insensitive) into [`ResampleMode`].
 ///
 /// Delegates to [`std::str::FromStr`] on [`ResampleMode`] and rejects unknown names with [`TilerError::BadRequest`].
