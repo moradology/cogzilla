@@ -1217,7 +1217,11 @@ impl FetchByteStore {
         }
 
         if let Some(reader) = WebResponseStreamReader::try_open(resp.as_ref()) {
-            let mut out = Vec::with_capacity(content_length.unwrap_or(0) as usize);
+            const MAX_INITIAL_STREAM_CAPACITY: u64 = 64 * 1024;
+            let initial_cap = content_length
+                .unwrap_or(0)
+                .min(MAX_INITIAL_STREAM_CAPACITY) as usize;
+            let mut out = Vec::with_capacity(initial_cap);
             let mut total_read: u64 = 0;
 
             while let Some(u8arr) = reader.next_chunk().await? {

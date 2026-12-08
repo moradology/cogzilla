@@ -27,8 +27,8 @@ use cogzilla_tiler::{CoordValues, ZarrCaches, ZarrError, ZarrOpenOpts, ZarrReade
 use futures_util::future::try_join_all;
 
 use crate::options::{
-    CogMetadata, RenderOptions, WasmCacheStats, build_render_plan_with_resample,
-    non_empty_trimmed, parse_colormap, parse_resample, resolve_tile_geobox,
+    CogMetadata, RenderOptions, WasmCacheStats, build_render_plan_with_parsed, non_empty_trimmed,
+    parse_colormap, parse_opt_colormap, parse_resample, resolve_tile_geobox,
 };
 #[cfg(feature = "mosaic")]
 use crate::options::parse_pixel_selection;
@@ -339,7 +339,7 @@ fn next_option_handle() -> u32 {
 struct Compiled<T> {
     opts: T,
     resample: ResampleMode,
-    colormap: ColormapName,
+    colormap: Option<ColormapName>,
     #[cfg(feature = "mosaic")]
     pixel_selection: Option<Selection>,
     custom_colormap: Option<CustomColormap>,
@@ -368,16 +368,13 @@ impl<'a, T> Call<'a, T> {
         }
     }
 
-    fn resolve_colormap(
+    fn resolve_opt_colormap(
         &self,
-        fallback: ColormapName,
         raw: impl FnOnce(&'a T) -> Option<&'a str>,
-    ) -> Result<ColormapName, WasmError> {
+    ) -> Result<Option<ColormapName>, WasmError> {
         match self {
             Self::Compiled(compiled) => Ok(compiled.colormap),
-            Self::Raw(opts) => {
-                parse_colormap(raw(opts), fallback).map_err(WasmError::bad_request)
-            }
+            Self::Raw(opts) => parse_opt_colormap(raw(opts)).map_err(WasmError::bad_request),
         }
     }
 
@@ -969,13 +966,18 @@ impl WasmEngine {
         #[cfg(feature = "mosaic")]
         let pixel_selection = call.resolve_pixel_selection(|o| o.pixel_selection.as_deref())?;
         let resample = call.resolve_resample(|o| o.reproject.as_deref())?;
-        let _ = call.resolve_colormap(ColormapName::Grayscale, |o| o.colormap_name.as_deref())?;
+        let explicit_colormap = call.resolve_opt_colormap(|o| o.colormap_name.as_deref())?;
         let custom_colormap = call
             .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?;
         let make_plan = |band_count: u16, asset_count: usize| -> Result<RenderPlan, WasmError> {
-            let mut plan =
-                build_render_plan_with_resample(opts, band_count, asset_count, resample)
-                    .map_err(WasmError::bad_request)?;
+            let mut plan = build_render_plan_with_parsed(
+                opts,
+                band_count,
+                asset_count,
+                resample,
+                explicit_colormap,
+            )
+            .map_err(WasmError::bad_request)?;
             attach_custom_colormap(&mut plan, custom_colormap.as_deref())?;
             plan.format = TilerOutputFormat::Raster(format);
             Ok(plan)
@@ -1383,8 +1385,9 @@ impl WasmEngine {
         let opts = call.opts();
         let geobox = resolve_tile_geobox(opts.tms.as_deref(), z, x, y, 256)
             .map_err(WasmError::bad_request)?;
-        let colormap =
-            call.resolve_colormap(ColormapName::Viridis, |o| o.colormap_name.as_deref())?;
+        let colormap = call
+            .resolve_opt_colormap(|o| o.colormap_name.as_deref())?
+            .unwrap_or(ColormapName::Viridis);
         let resample = call.resolve_resample(|o| o.reproject.as_deref())?;
         let custom_colormap = call
             .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?;
@@ -1430,9 +1433,9 @@ impl WasmEngine {
         let pixel_selection = parse_pixel_selection(opts.pixel_selection.as_deref())
             .map_err(WasmError::bad_request)?;
         let resample = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
-        let colormap = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Grayscale)
-            .map_err(WasmError::bad_request)?;
-        let plan = build_render_plan_with_resample(&opts, 1, 1, resample)
+        let colormap =
+            parse_opt_colormap(opts.colormap_name.as_deref()).map_err(WasmError::bad_request)?;
+        let plan = build_render_plan_with_parsed(&opts, 1, 1, resample, colormap)
             .map_err(WasmError::bad_request)?;
         let custom_colormap =
             parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
@@ -1528,8 +1531,8 @@ impl WasmEngine {
     /// and string parsing.
     #[cfg(feature = "zarr")]
     pub fn compile_zarr_options(&self, opts: ZarrRenderOptions) -> Result<u32, WasmError> {
-        let colormap = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis)
-            .map_err(WasmError::bad_request)?;
+        let colormap =
+            parse_opt_colormap(opts.colormap_name.as_deref()).map_err(WasmError::bad_request)?;
         let resample = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
         let custom_colormap =
             parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;

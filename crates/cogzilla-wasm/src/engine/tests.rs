@@ -701,9 +701,16 @@ fn compiled_handles_preparse_resample_colormap_and_pixel_selection() {
     engine.with_tables(|t| {
         let entry = t.compiled_render_opts.get(&h).unwrap();
         assert_eq!(entry.resample, ResampleMode::Lanczos);
-        assert_eq!(entry.colormap, ColormapName::Inferno);
+        assert_eq!(entry.colormap, Some(ColormapName::Inferno));
         #[cfg(feature = "mosaic")]
         assert_eq!(entry.pixel_selection, Some(Selection::Medoid));
+    });
+
+    // Omitted colormap stays None so automatic RGB selection is preserved.
+    let h_default = engine.compile_render_options(RenderOptions::default()).unwrap();
+    engine.with_tables(|t| {
+        let entry = t.compiled_render_opts.get(&h_default).unwrap();
+        assert_eq!(entry.colormap, None);
     });
 
     // Invalid colormap fails fast at compile time even for multi-band RGB options.
@@ -721,7 +728,7 @@ fn compiled_handles_preparse_resample_colormap_and_pixel_selection() {
         engine.with_tables(|t| {
             let entry = t.compiled_zarr_opts.get(&zh).unwrap();
             assert_eq!(entry.resample, ResampleMode::Cubic);
-            assert_eq!(entry.colormap, ColormapName::Plasma);
+            assert_eq!(entry.colormap, Some(ColormapName::Plasma));
         });
     }
 }

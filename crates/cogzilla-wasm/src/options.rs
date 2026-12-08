@@ -301,15 +301,25 @@ pub fn parse_resample(s: Option<&str>) -> Result<ResampleMode, String> {
     }
 }
 
+/// Parse an optional colormap name via the canonical [`ColormapName`] `FromStr` implementation.
+///
+/// Returns `Ok(None)` when omitted or blank, and an error on unrecognized colormap names.
+pub(crate) fn parse_opt_colormap(s: Option<&str>) -> Result<Option<ColormapName>, String> {
+    match s.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<ColormapName>()
+            .map(Some)
+            .map_err(|e| e.to_string()),
+    }
+}
+
 /// Parse a colormap name via the canonical [`ColormapName`] `FromStr` implementation,
 /// with an explicit fallback when omitted or blank.
 ///
 /// Returns an error on unrecognized colormap names instead of silently falling back.
 pub fn parse_colormap(s: Option<&str>, fallback: ColormapName) -> Result<ColormapName, String> {
-    match s.map(str::trim).filter(|raw| !raw.is_empty()) {
-        None => Ok(fallback),
-        Some(raw) => raw.parse::<ColormapName>().map_err(|e| e.to_string()),
-    }
+    Ok(parse_opt_colormap(s)?.unwrap_or(fallback))
 }
 
 #[cfg(feature = "mosaic")]
@@ -425,12 +435,13 @@ pub(crate) fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
 
 #[cfg(test)]
 fn to_tiler_options(opts: &RenderOptions) -> Result<TilerRenderOptions, String> {
-    to_tiler_options_inner(opts, true)
+    to_tiler_options_inner(opts, true, true)
 }
 
 fn to_tiler_options_inner(
     opts: &RenderOptions,
     include_resample: bool,
+    include_colormap: bool,
 ) -> Result<TilerRenderOptions, String> {
     if let Some(raw) = non_empty_trimmed(opts.curvature_kind.as_deref()) {
         raw.parse::<CurvatureKind>().map_err(|e| e.to_string())?;
@@ -465,7 +476,9 @@ fn to_tiler_options_inner(
         rescale_rgb: opts
             .rescale_rgb
             .map(|[r, g, b]| [(r[0], r[1]), (g[0], g[1]), (b[0], b[1])]),
-        colormap: non_empty_trimmed(opts.colormap_name.as_deref()).map(str::to_string),
+        colormap: include_colormap
+            .then(|| non_empty_trimmed(opts.colormap_name.as_deref()).map(str::to_string))
+            .flatten(),
         color_formula: non_empty_trimmed(opts.color_formula.as_deref()).map(str::to_string),
         nodata: opts.nodata,
         unscale: opts.unscale,
@@ -488,7 +501,7 @@ pub fn resolve_render_style(
     } else {
         band_count
     };
-    to_tiler_options_inner(opts, true)?
+    to_tiler_options_inner(opts, true, true)?
         .resolve_style(|| total_bands)
         .map_err(|e| e.to_string())
 }
@@ -504,29 +517,29 @@ pub fn build_render_plan(
     } else {
         band_count
     };
-    to_tiler_options_inner(opts, true)?
+    to_tiler_options_inner(opts, true, true)?
         .into_render_plan(|| total_bands)
         .map_err(|e| e.to_string())
 }
 
-/// Build a PNG [`RenderPlan`] using a pre-parsed [`ResampleMode`] so per-tile renders on compiled
-/// handles skip repeated resampling string allocation and parsing.
-pub(crate) fn build_render_plan_with_resample(
+/// Build a PNG [`RenderPlan`] using pre-parsed [`ResampleMode`] and optional explicit
+/// [`ColormapName`] so per-tile renders on compiled handles skip repeated string allocation and
+/// parsing.
+pub(crate) fn build_render_plan_with_parsed(
     opts: &RenderOptions,
     band_count: u16,
     multi_cog_count: usize,
     resample: ResampleMode,
+    explicit_colormap: Option<ColormapName>,
 ) -> Result<RenderPlan, String> {
     let total_bands = if multi_cog_count > 1 {
         multi_cog_count as u16
     } else {
         band_count
     };
-    let mut plan = to_tiler_options_inner(opts, false)?
-        .into_render_plan(|| total_bands)
-        .map_err(|e| e.to_string())?;
-    plan.resample = resample;
-    Ok(plan)
+    to_tiler_options_inner(opts, false, false)?
+        .into_render_plan_with_parsed(|| total_bands, explicit_colormap, resample)
+        .map_err(|e| e.to_string())
 }
 
 /// Inspect `sel` entries for `dim=latest` and `dim=first` shorthands, separating them from
