@@ -62,6 +62,32 @@ fn sample(dem: &[f32], w: usize, h: usize, x: f64, y: f64) -> f32 {
     }
 }
 
+/// Ground elevation at the fractional observer position: bilinear over the cells around it when
+/// they are all finite, otherwise the nearest finite one; `None` when every one is nodata. Only
+/// cells with a non-zero bilinear weight count, so an observer on a cell centre uses that cell.
+fn observer_ground(dem: &[f32], w: usize, h: usize, x: f64, y: f64) -> Option<f32> {
+    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    let (fx, fy) = (x - x0 as f64, y - y0 as f64);
+    let x1 = if fx > 0.0 { (x0 + 1).min(w - 1) } else { x0 };
+    let y1 = if fy > 0.0 { (y0 + 1).min(h - 1) } else { y0 };
+    let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
+    let z = corners.map(|(c, r)| f64::from(dem[r * w + c]));
+    if z.iter().all(|v| v.is_finite()) {
+        let top = z[0] + (z[1] - z[0]) * fx;
+        let bot = z[2] + (z[3] - z[2]) * fx;
+        return Some((top + (bot - top) * fy) as f32);
+    }
+    corners
+        .iter()
+        .zip(z)
+        .filter(|(_, v)| v.is_finite())
+        .min_by(|((ac, ar), _), ((bc, br), _)| {
+            let d = |c: usize, r: usize| (c as f64 - x).hypot(r as f64 - y);
+            d(*ac, *ar).total_cmp(&d(*bc, *br))
+        })
+        .map(|(_, v)| v as f32)
+}
+
 /// Run the R2 viewshed over a row-major `width * height` elevation grid (NaN = nodata).
 ///
 /// Returns one byte per cell: [`VIEWSHED_VISIBLE`], [`VIEWSHED_OCCLUDED`], or
@@ -72,6 +98,18 @@ pub fn compute_viewshed(
     width: usize,
     height: usize,
     p: &ViewshedParams,
+) -> Result<Vec<u8>, ViewshedError> {
+    run_viewshed(dem, width, height, p, None)
+}
+
+/// [`compute_viewshed`], optionally recording for every cell the perimeter target of the ray that
+/// decided it (for tests).
+fn run_viewshed(
+    dem: &[f32],
+    width: usize,
+    height: usize,
+    p: &ViewshedParams,
+    mut owner: Option<&mut Vec<(f64, f64)>>,
 ) -> Result<Vec<u8>, ViewshedError> {
     if width == 0 || height == 0 || dem.len() != width * height {
         return Err(ViewshedError::GridSize { width, height, len: dem.len() });
@@ -90,12 +128,12 @@ pub fn compute_viewshed(
     if !(oc >= 0.0 && or >= 0.0 && oc < width as f64 && or < height as f64) {
         return Err(ViewshedError::ObserverOutside { col: p.observer_col, row: p.observer_row });
     }
-    let ground = dem[or as usize * width + oc as usize];
+    // The observer may sit between cell centres (e.g. the middle of an even grid): interpolate
+    // rather than read the rounded cell, which would bias the eye height on slopes.
     let ground = match p.observer_elevation_override {
         Some(z) if z.is_finite() => z,
         Some(_) => return Err(ViewshedError::InvalidParam("observer elevation must be finite")),
-        None if ground.is_finite() => ground,
-        None => return Err(ViewshedError::ObserverNodata),
+        None => observer_ground(dem, width, height, ox.max(0.0), oy.max(0.0)).ok_or(ViewshedError::ObserverNodata)?,
     };
     let eye = f64::from(ground) + f64::from(p.observer_height_m);
     let cell = f64::from(p.cell_size_m);
@@ -110,10 +148,14 @@ pub fn compute_viewshed(
         })
         .collect();
     out[or as usize * width + oc as usize] = VIEWSHED_VISIBLE;
-    let mut closest = vec![f32::INFINITY; width * height];
+    let mut closest = vec![f64::INFINITY; width * height];
+    if let Some(o) = owner.as_deref_mut() {
+        *o = vec![(f64::NAN, f64::NAN); width * height];
+    }
 
     // Rays end every half cell along the perimeter, so the closest ray passes within a quarter
-    // cell of every centre.
+    // cell of every centre. Rays are ranked per cell by the exact perpendicular distance from the
+    // cell centre to the ray line, not by the distance to the discrete step sample.
     let (wl, hl) = ((width - 1) as f64, (height - 1) as f64);
     let perimeter = (0..=2 * (width - 1))
         .flat_map(|c| [(c as f64 / 2.0, 0.0), (c as f64 / 2.0, hl)])
@@ -121,11 +163,12 @@ pub fn compute_viewshed(
     for (tx, ty) in perimeter {
         let (rx, ry) = (tx - ox, ty - oy);
         let n = rx.abs().max(ry.abs()).ceil() as usize;
+        let ray_len = rx.hypot(ry);
         let mut horizon = f64::NEG_INFINITY;
         for i in 1..=n {
             let t = i as f64 / n as f64;
             let (x, y) = (ox + rx * t, oy + ry * t);
-            let s = rx.hypot(ry) * t * cell;
+            let s = ray_len * t * cell;
             if s > max_d + cell {
                 break;
             }
@@ -133,9 +176,12 @@ pub fn compute_viewshed(
             // horizon built so far.
             let (cx, cy) = (x.round() as usize, y.round() as usize);
             let idx = cy * width + cx;
-            let miss = (x - cx as f64).hypot(y - cy as f64) as f32;
+            let miss = ((cx as f64 - ox) * ry - (cy as f64 - oy) * rx).abs() / ray_len;
             if out[idx] != VIEWSHED_NODATA && miss < closest[idx] {
                 closest[idx] = miss;
+                if let Some(o) = owner.as_deref_mut() {
+                    o[idx] = (tx, ty);
+                }
                 let sc = (cx as f64 - ox).hypot(cy as f64 - oy) * cell;
                 let target = f64::from(dem[idx]) + f64::from(p.target_height_m);
                 if sc > 0.0 {

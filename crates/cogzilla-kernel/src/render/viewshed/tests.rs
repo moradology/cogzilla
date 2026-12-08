@@ -112,3 +112,41 @@ fn max_distance_marks_nodata() {
     assert_eq!(out[10 * n + 16], VIEWSHED_NODATA);
     assert_eq!(out[0], VIEWSHED_NODATA);
 }
+
+#[test]
+fn even_grid_observer_elevation_is_interpolated() {
+    // 4x4 plane z = 10 col + 2 row; the even-grid centre (1.5, 1.5) sits at 18 m, not the 26 m of
+    // the rounded cell (2, 2).
+    let n = 4;
+    let dem: Vec<f32> = (0..n * n).map(|i| 10.0 * (i % n) as f32 + 2.0 * (i / n) as f32).collect();
+    assert_eq!(observer_ground(&dem, n, n, 1.5, 1.5), Some(18.0));
+    // A nodata corner falls back to the nearest finite corner; all-nodata is an error.
+    let mut holed = dem.clone();
+    holed[2 * n + 2] = f32::NAN;
+    assert_eq!(observer_ground(&holed, n, n, 1.6, 1.6), Some(dem[n + 2]));
+    for i in [n + 1, n + 2, 2 * n + 1] {
+        holed[i] = f32::NAN;
+    }
+    let p = params(1.5, 1.5, 2.0, 1.0, 1.0);
+    assert_eq!(compute_viewshed(&holed, n, n, &p), Err(ViewshedError::ObserverNodata));
+
+    // End to end: raise cells off the 2x2 so the line of sight to (0, 0) clears the slope from
+    // the old rounded-cell eye (26 m + 0.5 m) but not from the interpolated one (18 m + 0.5 m).
+    let mut ridge = dem.clone();
+    (ridge[0], ridge[1], ridge[n]) = (24.6, 40.0, 40.0);
+    let p = params(1.5, 1.5, 0.5, 1.0, 1.0);
+    let got = compute_viewshed(&ridge, n, n, &p).unwrap();
+    assert_eq!(got, compute_viewshed(&ridge, n, n, &ViewshedParams { observer_elevation_override: Some(18.0), ..p }).unwrap());
+    assert_eq!(got[0], VIEWSHED_OCCLUDED);
+    let rounded = ViewshedParams { observer_elevation_override: Some(26.0), ..p };
+    assert_eq!(compute_viewshed(&ridge, n, n, &rounded).unwrap()[0], VIEWSHED_VISIBLE);
+}
+
+#[test]
+fn exact_diagonal_ray_decides_cell_on_it() {
+    let n = 4;
+    let dem = vec![0.0f32; n * n];
+    let mut owner = Vec::new();
+    run_viewshed(&dem, n, n, &params(1.5, 1.5, 2.0, 1.0, 1.0), Some(&mut owner)).unwrap();
+    assert_eq!(owner[n + 1], (0.0, 0.0));
+}

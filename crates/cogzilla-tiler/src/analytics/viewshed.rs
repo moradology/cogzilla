@@ -3,6 +3,11 @@
 //! The DEM is resampled onto a Lambert Azimuthal Equal-Area grid centred on the observer, so
 //! every pixel step is a true ground distance, and handed to the R2 kernel
 //! [`cogzilla_kernel::render::compute_viewshed`].
+//!
+//! LAEA keeps directions from the centre exact but not radial distance: its radius is
+//! `2 R sin(s / 2R)` for a ground distance `s`, about `s^3 / (24 R^2)` short. That is ~8 m at the
+//! 200 km maximum radius (under one cell at every accepted size), so cells are treated as true
+//! ground distances.
 
 use std::sync::Arc;
 
@@ -100,12 +105,11 @@ pub async fn compute_cog_viewshed<S: CogBlockStore>(
 ) -> Result<(Bytes, &'static str), TilerError> {
     req.validate()?;
     let [minx, miny, maxx, maxy] = dataset_wgs84;
-    let lon_in = if minx <= maxx { (minx..=maxx).contains(&req.lon) } else { req.lon >= minx || req.lon <= maxx };
-    if !lon_in || !(miny..=maxy).contains(&req.lat) {
+    if !lon_in_bounds(req.lon, minx, maxx) || !(miny..=maxy).contains(&req.lat) {
         return Err(TilerError::NotFound(format!("observer ({}, {}) lies outside the dataset bounds", req.lon, req.lat)));
     }
     let (w, h) = (req.width as usize, req.height as usize);
-    let cell = 2.0 * req.radius_m / w.max(h) as f64;
+    let cell = viewshed_cell_size(req.radius_m, req.width, req.height);
     let (ex, ey) = (cell * w as f64 / 2.0, cell * h as f64 / 2.0);
     let laea = LambertAzimuthalEqualArea::new(Ellipsoid::WGS84, req.lat, req.lon, 0.0, 0.0);
     let crs = CrsModel::Laea(laea);
@@ -143,10 +147,25 @@ pub async fn compute_cog_viewshed<S: CogBlockStore>(
         ViewshedFormat::Npy => {
             let mut out = encode_npy_header("|u1", &[h, w]);
             out.extend_from_slice(&mask);
-            Ok((Bytes::from(out), "application/x-npy"))
+            Ok((Bytes::from(out), "application/x-binary"))
         }
         ViewshedFormat::Tif => encode_wgs84_tif(&mask, req, &crs, cell, [ex, ey]),
     }
+}
+
+/// Whether `lon` lies in `[west, east]`, allowing bounds written past ±180 (e.g. `[170, 190]`)
+/// and antimeridian-crossing bounds with `west > east`.
+fn lon_in_bounds(lon: f64, west: f64, east: f64) -> bool {
+    if west > east {
+        return lon >= west || lon <= east;
+    }
+    [lon, lon + 360.0, lon - 360.0].iter().any(|l| (west..=east).contains(l))
+}
+
+/// Ground size of one output cell: the shorter side spans the full diameter, so the whole
+/// `radius_m` circle fits inside a rectangular output.
+fn viewshed_cell_size(radius_m: f64, width: u32, height: u32) -> f64 {
+    2.0 * radius_m / f64::from(width.min(height))
 }
 
 fn encode_png(mask: &[u8], width: u32, height: u32) -> Bytes {
@@ -250,6 +269,24 @@ mod tests {
         }
         assert_eq!(ViewshedFormat::from_ext("TIF").unwrap(), ViewshedFormat::Tif);
         assert!(ViewshedFormat::from_ext("jpg").is_err());
+    }
+
+    #[test]
+    fn observer_bounds_handle_antimeridian() {
+        assert!(lon_in_bounds(-175.0, 170.0, 190.0));
+        assert!(lon_in_bounds(175.0, 170.0, 190.0));
+        assert!(!lon_in_bounds(-165.0, 170.0, 190.0));
+        assert!(lon_in_bounds(175.0, -190.0, -170.0));
+        assert!(lon_in_bounds(-175.0, 170.0, -170.0));
+        assert!(!lon_in_bounds(0.0, 170.0, -170.0));
+        assert!(lon_in_bounds(10.0, 0.0, 20.0) && !lon_in_bounds(30.0, 0.0, 20.0));
+    }
+
+    #[test]
+    fn rectangular_output_fits_the_radius() {
+        // 512x256 over a 5 km radius: the 256-px side spans the 10 km diameter.
+        assert_eq!(viewshed_cell_size(5_000.0, 512, 256), 10_000.0 / 256.0);
+        assert_eq!(viewshed_cell_size(5_000.0, 256, 512), 10_000.0 / 256.0);
     }
 
     #[test]

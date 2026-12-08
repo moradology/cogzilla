@@ -302,8 +302,9 @@ async fn cog_viewshed_route_encodes_and_validates() {
     assert_eq!(h["content-type"], "image/png");
     assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n");
 
-    let (s, _, body) = get(format!("/cog/viewshed.npy?{base}&max_distance=5000&observer_height=10")).await;
+    let (s, h, body) = get(format!("/cog/viewshed.npy?{base}&max_distance=5000&observer_height=10")).await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(h["content-type"], "application/x-binary");
     assert_eq!(&body[..6], b"\x93NUMPY");
     let data = &body[body.len() - 64 * 64..];
     assert!(data.contains(&1) && data.contains(&255) && data.iter().all(|v| matches!(v, 0 | 1 | 255)));
