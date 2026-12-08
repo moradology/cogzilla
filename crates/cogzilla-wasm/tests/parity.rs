@@ -549,7 +549,7 @@ async fn zarr_v3_open_shorthands_and_render_parity() {
                 sel: vec!["init_time=latest".into()],
                 colormap_name: Some("rdylbu_r".into()),
                 rescale: Some([-25.0, 40.0]),
-                resampling: Some("bilinear".into()),
+                reproject: Some("bilinear".into()),
                 tms: None,
                 ..Default::default()
             },
@@ -574,12 +574,12 @@ async fn validation_rejects_unknown_keys_and_enums_and_supports_aliases_and_clea
     let canonical: RenderOptions =
         serde_json::from_str(r#"{"colormap":"viridis","resample":"cubic"}"#).unwrap();
     assert_eq!(canonical.colormap_name.as_deref(), Some("viridis"));
-    assert_eq!(canonical.resampling.as_deref(), Some("cubic"));
+    assert_eq!(canonical.reproject.as_deref(), Some("cubic"));
 
     let legacy: RenderOptions =
         serde_json::from_str(r#"{"colormap_name":"viridis","reproject":"cubic"}"#).unwrap();
     assert_eq!(legacy.colormap_name.as_deref(), Some("viridis"));
-    assert_eq!(legacy.resampling.as_deref(), Some("cubic"));
+    assert_eq!(legacy.reproject.as_deref(), Some("cubic"));
 
     // 3. Unknown enum strings return structured BAD_REQUEST errors instead of silent fallbacks.
     assert!(parse_resample(Some("not_a_filter")).is_err());
@@ -600,7 +600,7 @@ async fn validation_rejects_unknown_keys_and_enums_and_supports_aliases_and_clea
             0,
             0,
             &RenderOptions {
-                resampling: Some("bogus_resample".into()),
+                reproject: Some("bogus_resample".into()),
                 ..Default::default()
             },
         )
@@ -667,7 +667,7 @@ async fn validation_rejects_unknown_keys_and_enums_and_supports_aliases_and_clea
                 0,
                 &ZarrRenderOptions {
                     variable: "t2m".into(),
-                    resampling: Some("bogus_resample".into()),
+                    reproject: Some("bogus_resample".into()),
                     ..Default::default()
                 },
             )
@@ -844,7 +844,7 @@ async fn zarr_v3_latest_resolves_most_recent_on_ascending_and_descending_numeric
         sel: vec![sel.into()],
         colormap_name: Some("viridis".into()),
         rescale: Some([0.0, 40.0]),
-        resampling: Some("nearest".into()),
+        reproject: Some("nearest".into()),
         tms: None,
         ..Default::default()
     };
@@ -966,7 +966,7 @@ async fn zarr_v3_latest_discovers_appended_slice_at_same_url_while_caching_immut
         sel: vec!["init_time=latest".into()],
         colormap_name: Some("viridis".into()),
         rescale: Some([0.0, 40.0]),
-        resampling: Some("nearest".into()),
+        reproject: Some("nearest".into()),
         tms: None,
         ..Default::default()
     };
@@ -1107,7 +1107,7 @@ async fn zarr_v3_latest_rollover_reused_chunk_url_reloads_once_and_updates_pixel
         sel: vec!["init_time=latest".into()],
         colormap_name: Some("grayscale".into()),
         rescale: Some([0.0, 255.0]),
-        resampling: Some("nearest".into()),
+        reproject: Some("nearest".into()),
         tms: None,
         ..Default::default()
     };
@@ -1207,7 +1207,7 @@ async fn compiled_render_options_handle_lifecycle_and_parity() {
 
     let opts = RenderOptions {
         algorithm: Some("hillshade".into()),
-        resampling: Some("bilinear".into()),
+        reproject: Some("bilinear".into()),
         ..Default::default()
     };
     let handle = engine.compile_render_options(opts.clone()).unwrap();
@@ -1231,7 +1231,7 @@ async fn compiled_render_options_handle_lifecycle_and_parity() {
     // Invalid option strings are rejected upfront at compile time.
     let bad = engine
         .compile_render_options(RenderOptions {
-            resampling: Some("not_a_resampler".into()),
+            reproject: Some("not_a_resampler".into()),
             ..Default::default()
         })
         .unwrap_err();

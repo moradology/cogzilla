@@ -58,10 +58,13 @@ pub const CANONICAL_OPTION_NAMES: &[CanonicalOptionSpec] = &[
         canonical: "bidx",
         deprecated_aliases: &["bands", "indexes"],
     },
+    // Note: HTTP treats `reproject` as a separate warp-stage parameter distinct from overview/read
+    // `resampling` (both may be supplied together with different values), whereas single-stage
+    // surfaces (WASM, ML) also accept `reproject` as a legacy alias for `resampling`.
     CanonicalOptionSpec {
         concept: "resampling",
         canonical: "resampling",
-        deprecated_aliases: &["resample", "reproject"],
+        deprecated_aliases: &["resample"],
     },
     CanonicalOptionSpec {
         concept: "colormap",

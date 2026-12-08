@@ -970,13 +970,25 @@ async fn http_canonical_option_names_table_parity_973() {
             }
             "resampling" => {
                 assert_eq!(spec.canonical, "resampling");
-                for key in [spec.canonical, "resample", "reproject"] {
+                for key in [spec.canonical, "resample"] {
                     let uri = format!(
                         "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}=bilinear"
                     );
                     let (status, _) = get_status_and_ct(&api, &uri).await;
                     assert_eq!(status, StatusCode::OK, "HTTP resampling key '{key}' failed");
                 }
+                // HTTP distinguishes read/overview `resampling` from warp-stage `reproject`,
+                // so both may be supplied together with different values without conflict.
+                let combined_uri = format!(
+                    "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{}=bilinear&reproject=cubic",
+                    spec.canonical
+                );
+                let (status, _) = get_status_and_ct(&api, &combined_uri).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "HTTP should accept distinct resampling and reproject values together"
+                );
             }
             "colormap" => {
                 assert_eq!(spec.canonical, "colormap_name");

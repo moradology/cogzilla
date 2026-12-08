@@ -156,9 +156,10 @@ pub struct CogExportRequest {
     pub max_pixels: Option<u64>,
     /// Include an explicit alpha/validity mask band when output has masked pixels (`None` = auto:
     /// include mask iff any pixel is invalid; `Some(true)` = always include; `Some(false)` = omit).
-    /// Legacy spelling `include_mask` is accepted as a deprecated alias (#973).
-    #[serde(alias = "include_mask")]
-    pub return_mask: Option<bool>,
+    /// Canonical JSON key is `return_mask`; legacy spelling `include_mask` is accepted as a
+    /// backwards-compatible alias (#973).
+    #[serde(rename = "return_mask", alias = "include_mask")]
+    pub include_mask: Option<bool>,
     /// Optional calculation, band selection (`bidx` / `bands` scalar or array), and reading options
     /// (`expression`, `algorithm`, `extra_urls`, `pixel_selection`, `resampling`/`reproject`,
     /// `nodata`, `unscale`, etc.).
@@ -549,7 +550,7 @@ fn finish_crop_export(
         None => buf,
     };
     on_progress("encoding", 0.85);
-    let return_mask = req.return_mask.unwrap_or(!buf.mask().is_all_valid());
+    let return_mask = req.include_mask.unwrap_or(!buf.mask().is_all_valid());
     let bytes = encode_geotiff_buffer(&buf, gt_opts, return_mask)?;
     on_progress("done", 1.0);
     Ok(bytes)
@@ -731,7 +732,7 @@ async fn render_derived_export(
     plan.return_mask = false;
     let raw = reader.render(&geobox, &plan).await.map_err(WasmError::from)?;
     on_progress("encoding", 0.85);
-    let bytes = encode_derived_raw_f32_cog(&raw.bytes, geobox, req.return_mask, gt_opts)?;
+    let bytes = encode_derived_raw_f32_cog(&raw.bytes, geobox, req.include_mask, gt_opts)?;
     on_progress("done", 1.0);
     Ok(bytes)
 }
@@ -771,7 +772,7 @@ impl WasmEngine {
         F: FnMut(&'static str, f32),
     {
         let gt_opts = req.write.to_geotiff_options()?;
-        let resample = parse_resample(req.render.resampling.as_deref()).map_err(WasmError::bad_request)?;
+        let resample = parse_resample(req.render.reproject.as_deref()).map_err(WasmError::bad_request)?;
         #[cfg(feature = "mosaic")]
         let pixel_selection =
             parse_pixel_selection(req.render.pixel_selection.as_deref()).map_err(WasmError::bad_request)?;

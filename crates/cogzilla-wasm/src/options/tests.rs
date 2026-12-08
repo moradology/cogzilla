@@ -28,14 +28,14 @@ fn supports_canonical_aliases_and_existing_keys() {
     )
     .unwrap();
     assert_eq!(legacy.colormap_name.as_deref(), Some("viridis"));
-    assert_eq!(legacy.resampling.as_deref(), Some("cubic"));
+    assert_eq!(legacy.reproject.as_deref(), Some("cubic"));
 
     let canonical: RenderOptions = serde_json::from_str(
         r#"{"colormap":"inferno","resample":"lanczos"}"#,
     )
     .unwrap();
     assert_eq!(canonical.colormap_name.as_deref(), Some("inferno"));
-    assert_eq!(canonical.resampling.as_deref(), Some("lanczos"));
+    assert_eq!(canonical.reproject.as_deref(), Some("lanczos"));
 
     #[cfg(feature = "zarr")]
     {
@@ -44,14 +44,14 @@ fn supports_canonical_aliases_and_existing_keys() {
         )
         .unwrap();
         assert_eq!(z_legacy.colormap_name.as_deref(), Some("rdbu_r"));
-        assert_eq!(z_legacy.resampling.as_deref(), Some("bilinear"));
+        assert_eq!(z_legacy.reproject.as_deref(), Some("bilinear"));
 
         let z_canonical: ZarrRenderOptions = serde_json::from_str(
             r#"{"variable":"t2m","colormap":"coolwarm","resample":"nearest"}"#,
         )
         .unwrap();
         assert_eq!(z_canonical.colormap_name.as_deref(), Some("coolwarm"));
-        assert_eq!(z_canonical.resampling.as_deref(), Some("nearest"));
+        assert_eq!(z_canonical.reproject.as_deref(), Some("nearest"));
     }
 }
 
@@ -188,7 +188,7 @@ fn empty_json_deserializes_to_defaults_and_invalid_types_fail() {
     assert!(opts.colormap_name.is_none());
     assert!(opts.rescale.is_none());
     assert!(opts.rescale_rgb.is_none());
-    assert!(opts.resampling.is_none());
+    assert!(opts.reproject.is_none());
     assert!(opts.bidx.is_none());
     assert!(opts.tms.is_none());
 
@@ -199,7 +199,7 @@ fn empty_json_deserializes_to_defaults_and_invalid_types_fail() {
         assert!(zopts.sel.is_empty());
         assert!(zopts.colormap_name.is_none());
         assert!(zopts.rescale.is_none());
-        assert!(zopts.resampling.is_none());
+        assert!(zopts.reproject.is_none());
         assert!(zopts.tms.is_none());
     }
 
@@ -357,7 +357,7 @@ fn resolve_render_style_and_build_render_plan_handle_valid_blank_and_invalid_opt
         algorithm: Some("   ".into()),
         expression: Some("".into()),
         colormap_name: Some("  ".into()),
-        resampling: Some(" ".into()),
+        reproject: Some(" ".into()),
         ..Default::default()
     };
     assert!(build_render_plan(&blanks, 1, 1).is_ok());
@@ -394,7 +394,7 @@ fn resolve_render_style_and_build_render_plan_handle_valid_blank_and_invalid_opt
     assert!(build_render_plan(&bad_cmap, 1, 1).is_err());
 
     let bad_resample = RenderOptions {
-        resampling: Some("not_a_resample".into()),
+        reproject: Some("not_a_resample".into()),
         ..Default::default()
     };
     assert!(build_render_plan(&bad_resample, 1, 1).is_err());
@@ -897,14 +897,14 @@ fn wasm_canonical_option_names_table_parity_973() {
                 for key in [spec.canonical, "reproject", "resample"] {
                     let opts: RenderOptions =
                         serde_json::from_str(&format!(r#"{{"{key}":"cubic"}}"#)).unwrap();
-                    assert_eq!(opts.resampling.as_deref(), Some("cubic"), "COG key {key}");
+                    assert_eq!(opts.reproject.as_deref(), Some("cubic"), "COG key {key}");
                     #[cfg(feature = "zarr")]
                     {
                         let zopts: ZarrRenderOptions = serde_json::from_str(&format!(
                             r#"{{"variable":"t2m","{key}":"cubic"}}"#
                         ))
                         .unwrap();
-                        assert_eq!(zopts.resampling.as_deref(), Some("cubic"), "Zarr key {key}");
+                        assert_eq!(zopts.reproject.as_deref(), Some("cubic"), "Zarr key {key}");
                     }
                 }
             }
@@ -961,12 +961,13 @@ fn wasm_canonical_option_names_table_parity_973() {
             }
             "return_mask" => {
                 assert_eq!(spec.canonical, "return_mask");
+                #[cfg(feature = "export-cog")]
                 for key in [spec.canonical, "include_mask"] {
                     let req: crate::export::CogExportRequest = serde_json::from_str(&format!(
-                        r#"{{"bbox":[0,0,1,1],"width":16,"height":16,"{key}":false}}"#
+                        r#"{{"bounds":[0,0,1,1],"width":16,"height":16,"{key}":false}}"#
                     ))
                     .unwrap();
-                    assert_eq!(req.return_mask, Some(false), "export key {key}");
+                    assert_eq!(req.include_mask, Some(false), "export key {key}");
                 }
             }
             "scan_limit" => {
