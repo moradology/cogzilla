@@ -349,6 +349,19 @@ impl PixelWindow {
         (cols.start < cols.end && rows.start < rows.end).then_some(Self { cols, rows })
     }
 
+    /// Construct a validated half-open [`PixelWindow`] from `[x0, y0, x1, y1]`
+    /// (`[col_start, row_start, col_end, row_end]`), returning `None` if empty or reversed.
+    #[inline]
+    pub fn from_xy_bounds([x0, y0, x1, y1]: [u32; 4]) -> Option<Self> {
+        Self::new(x0..x1, y0..y1)
+    }
+
+    /// Return this window as half-open `[col_start, row_start, col_end, row_end]` (`[x0, y0, x1, y1]`).
+    #[inline]
+    pub const fn to_xy_bounds(&self) -> [u32; 4] {
+        [self.cols.start, self.rows.start, self.cols.end, self.rows.end]
+    }
+
     /// Half-open column range `col_start..col_end`.
     #[inline]
     pub fn cols(&self) -> Range<u32> {

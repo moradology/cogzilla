@@ -47,6 +47,7 @@ pub struct ChannelStatsReport {
     pub band: String,
     pub count: u64,
     pub total_pixels: u64,
+    /// Fraction of nodata/masked pixels in `[0.0, 1.0]` (`1.0 - valid_fraction`).
     pub nodata_fraction: f64,
     pub mean: f64,
     pub std: f64,
@@ -55,6 +56,14 @@ pub struct ChannelStatsReport {
     pub p02: Option<f64>,
     pub p50: Option<f64>,
     pub p98: Option<f64>,
+}
+
+impl ChannelStatsReport {
+    /// Percentage of valid pixels on the `0.0..=100.0` scale, matching `BandStats::valid_percent`.
+    #[inline]
+    pub fn valid_percent(&self) -> f64 {
+        (1.0 - self.nodata_fraction).clamp(0.0, 1.0) * 100.0
+    }
 }
 
 /// Per-class label counts and training weights emitted in `stats.json`.

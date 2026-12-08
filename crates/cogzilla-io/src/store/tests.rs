@@ -671,16 +671,21 @@ async fn byte_range_conversions_with_memory_byte_store_and_cog_store() {
     let r_empty = ByteRange::from_start_end(12, 12).unwrap();
     let r3 = ByteRange::from_start_end(30, 36).unwrap();
 
-    // 1. MemoryByteStore (offset, len) via ByteRange::to_offset_len
+    // 1. MemoryByteStore (offset, len) via ByteRange::to_offset_len and ByteStore::get_byte_range*
     let mem = MemoryByteStore::new();
     mem.insert("mem://blob.bin", payload.as_slice());
     for range in [r1, r2, r_empty, r3] {
         let (offset, len) = range.to_offset_len();
         let resp = mem.get_range("mem://blob.bin", offset, len).await.unwrap();
-        assert_eq!(
-            &resp.bytes[..],
-            &payload[range.start as usize..range.end as usize]
-        );
+        let typed = mem.get_byte_range("mem://blob.bin", range).await.unwrap();
+        let validated = mem
+            .get_byte_range_validated("mem://blob.bin", range, None)
+            .await
+            .unwrap();
+        let expected = &payload[range.start as usize..range.end as usize];
+        assert_eq!(&resp.bytes[..], expected);
+        assert_eq!(&typed.bytes[..], expected);
+        assert_eq!(&validated.bytes[..], expected);
     }
 
     // 2. CogStore fetch_uri_byte_range & fetch_uri_byte_ranges on a local file

@@ -204,12 +204,28 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
     }
 
     /// Fetch exact byte slice `[offset .. offset + len)` from `uri`.
+    ///
+    /// Prefer [`ByteStore::get_byte_range`] with [`crate::ByteRange`] to avoid mixing up
+    /// `(offset, len)` with half-open `[start, end)` bounds.
     fn get_range(
         &self,
         uri: &str,
         offset: u64,
         len: u64,
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend;
+
+    /// Fetch a typed half-open [`crate::ByteRange`] (`[range.start, range.end)`) from `uri`.
+    ///
+    /// Zero-overhead default helper around [`ByteStore::get_range`] that converts `range` via
+    /// [`crate::ByteRange::to_offset_len`], preventing `(offset, len)` vs `[start, end)` mistakes.
+    fn get_byte_range(
+        &self,
+        uri: &str,
+        range: crate::ByteRange,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        let (offset, len) = range.to_offset_len();
+        self.get_range(uri, offset, len)
+    }
 
     /// Optional validator-aware range fetch (response `ETag` / `Last-Modified` check; native
     /// backends may also send `If-Match`, while browser `fetch()` relies on response-header
@@ -233,6 +249,18 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
             }
             Ok(resp)
         }
+    }
+
+    /// Validator-aware typed [`crate::ByteRange`] fetch, delegating to
+    /// [`ByteStore::get_range_validated`] via [`crate::ByteRange::to_offset_len`].
+    fn get_byte_range_validated(
+        &self,
+        uri: &str,
+        range: crate::ByteRange,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        let (offset, len) = range.to_offset_len();
+        self.get_range_validated(uri, offset, len, validator)
     }
 
     /// Fetch up to the last `suffix_len` bytes of `uri` in 1 RTT (e.g. `Range: bytes=-N`),

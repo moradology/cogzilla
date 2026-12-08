@@ -100,6 +100,20 @@ pub enum TileLocation {
     Sparse,
 }
 
+impl TileLocation {
+    /// Return the half-open [`ByteRange`] when `self` is [`Self::Data`] and `offset + len` does
+    /// not overflow `u64`.
+    #[inline]
+    pub const fn byte_range(self) -> Option<cogzilla_raster::ByteRange> {
+        match self {
+            Self::Data { offset, len } => {
+                cogzilla_raster::ByteRange::from_offset_len(offset, len as u64)
+            }
+            Self::Sparse => None,
+        }
+    }
+}
+
 pub use cogzilla_codec::{
     BlockLayout, ByteOrder, Compression, MaskBlockLayout, PlanarConfig, Predictor,
 };
@@ -136,6 +150,9 @@ impl MaskIfdMeta {
         self.height.saturating_sub(row_start).min(self.tile_height).max(1)
     }
 
+    /// Return `(offset, len)` for a populated mask tile, or `None` when out of bounds or sparse.
+    ///
+    /// Prefer [`Self::tile_byte_range_checked`] for a typed half-open [`cogzilla_raster::ByteRange`].
     #[inline(always)]
     pub fn tile_byte_range(&self, tile_idx: usize) -> Option<(u64, u32)> {
         let count = *self.tile_byte_counts.get(tile_idx)?;
@@ -144,6 +161,14 @@ impl MaskIfdMeta {
         }
         let offset = *self.tile_offsets.get(tile_idx)?;
         Some((offset, count))
+    }
+
+    /// Return the checked half-open [`cogzilla_raster::ByteRange`] for a populated mask tile,
+    /// or `None` when out of bounds, sparse (`byte_count == 0`), or `offset + len` overflows `u64`.
+    #[inline]
+    pub fn tile_byte_range_checked(&self, tile_idx: usize) -> Option<cogzilla_raster::ByteRange> {
+        let (offset, len) = self.tile_byte_range(tile_idx)?;
+        cogzilla_raster::ByteRange::from_offset_len(offset, u64::from(len))
     }
 }
 
@@ -276,6 +301,11 @@ impl IfdMeta {
         }
     }
 
+    /// Return `(offset, len)` for a populated tile `(tx, ty, band)` (0-based `band`), or `None`
+    /// when out of bounds or sparse (`byte_count == 0`).
+    ///
+    /// Prefer [`Self::tile_byte_range_checked`] or [`Self::tile`] + [`TileLocation::byte_range`]
+    /// for a typed half-open [`cogzilla_raster::ByteRange`].
     #[inline(always)]
     pub fn tile_byte_range(&self, tx: u32, ty: u32, band: u16) -> Option<(u64, u32)> {
         if tx >= self.tiles_across || ty >= self.tiles_down || band >= self.samples_per_pixel {
@@ -288,6 +318,19 @@ impl IfdMeta {
         }
         let offset = *self.tile_offsets.get(idx)?;
         Some((offset, count))
+    }
+
+    /// Return the checked half-open [`cogzilla_raster::ByteRange`] for a populated tile
+    /// `(tx, ty, band)` (0-based `band`), or `None` when out of bounds, sparse, or overflowing `u64`.
+    #[inline]
+    pub fn tile_byte_range_checked(
+        &self,
+        tx: u32,
+        ty: u32,
+        band: u16,
+    ) -> Option<cogzilla_raster::ByteRange> {
+        let (offset, len) = self.tile_byte_range(tx, ty, band)?;
+        cogzilla_raster::ByteRange::from_offset_len(offset, u64::from(len))
     }
 
     /// Resolution magnitude in CRS units per pixel `(abs(scale_x), abs(scale_y))`.

@@ -317,6 +317,22 @@ fn pixel_window_validates_half_open_bounds() {
     assert_eq!((w.row_start(), w.row_end()), (2, 6));
     assert_eq!((w.width(), w.height()), (5, 4));
     assert_eq!(w.size(), Size::new(5, 4));
+    assert_eq!(w.to_xy_bounds(), [3, 2, 8, 6]);
+    assert_eq!(PixelWindow::from_xy_bounds([3, 2, 8, 6]), Some(w));
+    assert_eq!(PixelWindow::from_xy_bounds([3, 2, 3, 6]), None);
+    assert_eq!(PixelWindow::from_xy_bounds([8, 2, 3, 6]), None);
+
+    // quantile_linear_type7_percent (0..=100) agrees with quantile_linear_type7 (0..=1)
+    let sorted = [10.0_f64, 20.0, 30.0, 40.0, 50.0];
+    assert_eq!(crate::quantile_linear_type7_percent(&sorted, 0.0), 10.0);
+    assert_eq!(crate::quantile_linear_type7_percent(&sorted, 50.0), 30.0);
+    assert_eq!(crate::quantile_linear_type7_percent(&sorted, 100.0), 50.0);
+    assert!(
+        (crate::quantile_linear_type7_percent(&sorted, 25.0)
+            - crate::quantile_linear_type7(&sorted, 0.25))
+        .abs()
+            < 1e-12
+    );
 
     // Empty and reversed ranges are rejected
     assert!(PixelWindow::new(4..4, 0..1).is_none());

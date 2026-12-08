@@ -257,7 +257,10 @@ pub fn f32_npy_shape(npy: &[u8]) -> Option<(Vec<usize>, usize)> {
     Some((hdr.shape, hdr.data_offset))
 }
 
-/// Interpolate a type-7 quantile on a sorted non-empty slice.
+/// Interpolate a type-7 quantile (`numpy.quantile` / Hyndman-Fan type 7) on a sorted non-empty
+/// slice for probability `p` in `[0.0, 1.0]` (clamped).
+///
+/// For callers holding a percentage in `[0.0, 100.0]`, use [`quantile_linear_type7_percent`].
 #[inline]
 pub fn quantile_linear_type7<T: Copy + Into<f64>>(sorted: &[T], p: f64) -> f64 {
     let n = sorted.len();
@@ -285,6 +288,15 @@ pub fn quantile_linear_type7<T: Copy + Into<f64>>(sorted: &[T], p: f64) -> f64 {
     } else {
         a + frac * (b - a)
     }
+}
+
+/// Interpolate a type-7 percentile (`numpy.nanpercentile` / Hyndman-Fan type 7) on a sorted
+/// non-empty slice for percentage `p_pct` in `[0.0, 100.0]` (clamped).
+///
+/// Explicit 0–100 companion to [`quantile_linear_type7`] (which takes probability `p` in `[0.0, 1.0]`).
+#[inline]
+pub fn quantile_linear_type7_percent<T: Copy + Into<f64>>(sorted: &[T], p_pct: f64) -> f64 {
+    quantile_linear_type7(sorted, p_pct / 100.0)
 }
 
 /// True when two axis-aligned 2D bounding boxes `[min_x, min_y, max_x, max_y]` intersect (inclusive).

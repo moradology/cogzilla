@@ -169,6 +169,7 @@ pub use codecs::{
     hdf5_fletcher32,
 };
 pub use icechunk::{IcechunkRef, IcechunkStore};
+pub use cogzilla_raster::ByteRange;
 pub use store::{
     BoxFuture, ChunkLocation, DecodedChunkClaim, DecodedChunkFlightLeader, DecodedChunkToken,
     DecodedFlightResult, MaybeSend, MaybeSync, RefsGeneration, ShardIndexTail,
