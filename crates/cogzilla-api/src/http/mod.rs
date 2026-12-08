@@ -39,6 +39,7 @@ mod responses;
 mod router;
 mod stac;
 mod statistics;
+mod vertical;
 mod viewshed;
 mod wms;
 pub(crate) mod zarr;

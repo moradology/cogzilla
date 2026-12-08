@@ -55,6 +55,8 @@ pub mod block;
 #[cfg(all(any(test, feature = "test-util"), feature = "writer"))]
 pub mod fixture;
 pub mod gcp;
+#[cfg(any(test, feature = "test-util"))]
+pub mod fixture_gtg;
 mod gdal_meta;
 #[cfg(feature = "writer")]
 pub mod geotiff;
@@ -72,6 +74,7 @@ pub use cogzilla_codec::{
     PlanarConfig, Predictor,
 };
 pub use cogzilla_raster::{Affine2D, GcpFit, GcpPoly, GeoKeys, RpcCoeffs, SampleType, fit_gcps};
+pub use parser::gtg::{GridIfd, parse_grid_ifds};
 pub use parser::{
     SparseParseResult, parse_cog, parse_cog_sparse, parse_cog_sparse_batch, parse_gdal_nodata,
 };

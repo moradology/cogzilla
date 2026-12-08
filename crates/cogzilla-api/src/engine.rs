@@ -58,6 +58,12 @@ pub struct EngineBootConfig {
     pub proj_data_dir: Option<std::path::PathBuf>,
     /// `(source EPSG, file)` PROJ GeoTIFF horizontal shift grids loaded at boot (#789).
     pub datum_grids: Vec<(u16, String)>,
+    /// Range-read grids missing locally from the PROJ CDN; `false` makes no grid requests (#789).
+    pub proj_network: bool,
+    /// Trusted grid base URL replacing `https://cdn.proj.org/` (mirrors, tests).
+    pub proj_network_url: Option<String>,
+    /// Refuse Helmert fallbacks when a datum's grid is unavailable.
+    pub proj_strict_grids: bool,
 }
 
 /// Default byte budget for the per-engine MosaicJSON document cache (32 MiB).
@@ -557,6 +563,14 @@ impl TileEngine {
         Self::with_store(Arc::new(CogStore::new(cache_max_bytes)))
     }
 
+    /// Test engine whose tiler uses `grids` for datum and geoid grids (#789).
+    #[cfg(test)]
+    pub(crate) fn with_shift_grids_for_test(grids: Arc<cogzilla_tiler::shift_grid::ShiftGridRegistry>) -> Self {
+        let store = Arc::new(CogStore::new(1 << 20));
+        let tiler = TilerContext::from_cog_store((*store).clone()).with_shift_grids(grids);
+        Self::with_tiler(store, tiler, 1 << 20)
+    }
+
     pub fn with_store(store: Arc<CogStore>) -> Self {
         Self::with_store_and_tile_cache(store, 0)
     }
@@ -796,6 +810,7 @@ impl TileEngine {
                 "configured transient working-memory budget"
             );
         }
+        let (shift_grids, grid_errors) = load_proj_grids(&cfg);
         let mut store = CogStore::new(cfg.cache_mb.saturating_mul(1024 * 1024))
             .with_working_mem(working_mem)
             .with_adaptive_range_coalescing(
@@ -827,10 +842,6 @@ impl TileEngine {
                 }
             }
         }
-        let (shift_grids, grid_errors) = cogzilla_tiler::shift_grid::ShiftGridRegistry::load(
-            cfg.proj_data_dir.as_deref(),
-            &cfg.datum_grids,
-        );
         for error in &grid_errors {
             tracing::warn!(%error, "skipping datum shift grid");
         }
@@ -1396,3 +1407,23 @@ impl TileEngine {
 
 #[cfg(test)]
 mod tests;
+
+/// Datum and geoid grid sources from boot config (#789). The network store exists only when
+/// `proj_network` is on, so with it off no grid request can be made.
+fn load_proj_grids(cfg: &EngineBootConfig) -> (cogzilla_tiler::shift_grid::ShiftGridRegistry, Vec<String>) {
+    use cogzilla_tiler::shift_grid::{GridSources, ProjGridStore, RemoteGtg, ShiftGridRegistry};
+    let mut errors = Vec::new();
+    let network = if cfg.proj_network {
+        let store = match cfg.proj_network_url.as_deref() {
+            Some(url) => ProjGridStore::with_base(url).map_err(|e| errors.push(e.to_string())).ok(),
+            None => Some(ProjGridStore::cdn()),
+        };
+        store.map(|s| Arc::new(RemoteGtg::new(s)))
+    } else {
+        None
+    };
+    let sources = GridSources { proj_data: cfg.proj_data_dir.clone(), network, strict: cfg.proj_strict_grids };
+    let (reg, more) = ShiftGridRegistry::load_with(sources, &cfg.datum_grids);
+    errors.extend(more);
+    (reg, errors)
+}

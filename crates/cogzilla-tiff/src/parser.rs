@@ -1919,5 +1919,7 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
     }
 }
 
+pub mod gtg;
+
 #[cfg(test)]
 mod tests;

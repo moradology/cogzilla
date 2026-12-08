@@ -1,4 +1,4 @@
-use super::{ShiftGridRegistry, load_gtg_horizontal_grid};
+use super::{GridSources, GtgHeader, RemoteGtg, ShiftGridRegistry, load_gtg_horizontal_grid};
 use crate::TilerError;
 use crate::geo::reproject_wgs84_bounds;
 use cogzilla_proj::{CrsModel, GeoKeys};
@@ -125,7 +125,8 @@ fn rejects_unsupported_grids() {
     };
     assert!(err(gtg(1, ["metre", "metre"], LAT_LON, false)).contains("unit 'metre'"));
     assert!(err(gtg(1, ARCSEC, ["geoid_undulation", "x"], false)).contains("horizontal"));
-    assert!(err(gtg(1, ARCSEC, LAT_LON, true)).contains("subgrids"));
+    // Chained grids are siblings now, not an error.
+    assert!(load_gtg_horizontal_grid(&gtg(1, ARCSEC, LAT_LON, true)).is_ok());
 }
 
 #[test]
@@ -155,4 +156,179 @@ fn registry_load_reports_missing_files() {
     let (reg, errs) = ShiftGridRegistry::load(Some(std::path::Path::new("/nonexistent")), &[(4267, "x.tif".into())]);
     assert!(reg.is_empty());
     assert!(errs[0].contains("/nonexistent/x.tif"), "{errs:?}");
+}
+
+mod multi_grid {
+    use super::*;
+    use cogzilla_io::ProjGridStore;
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
+    use cogzilla_tiff::fixture_gtg::{GtgGridSpec, build_gtg};
+    use std::sync::Mutex;
+
+    fn parent_arcsec(k: usize, lon: f64, lat: f64) -> f64 {
+        match k {
+            0 => 0.3 + 0.01 * (lon + 100.0) + 0.02 * (lat - 37.0),
+            _ => -1.2 + 0.03 * (lon + 100.0) - 0.01 * (lat - 37.0),
+        }
+    }
+
+    fn child_metres(k: usize, lon: f64, lat: f64) -> f64 {
+        match k {
+            0 => 2.0 + 0.5 * (lon + 98.0),
+            _ => -1.0 + 0.25 * (43.0 - lat),
+        }
+    }
+
+    /// NAD27-style GTG: a 0.25° arc-second parent over 100–84 W, 37–45 N (PixelIsArea) with a
+    /// 1/32° metre child patch (PixelIsPoint) as its SubIFD over 98–97 W, 42–43 N.
+    pub(crate) fn fixture() -> Vec<u8> {
+        let child = GtgGridSpec::from_fn(33, 33, -98.0, 43.0, 1.0 / 32.0, true, &[("easting_offset", "metre"), ("northing_offset", "metre")], child_metres);
+        let parent = GtgGridSpec::from_fn(64, 32, -100.0, 45.0, 0.25, false, &[("latitude_offset", "arc-second"), ("longitude_offset", "arc-second")], parent_arcsec)
+            .epsg(4267)
+            .item("TYPE", "HORIZONTAL_OFFSET")
+            .item("target_crs_epsg_code", "4326")
+            .child(child);
+        build_gtg(&[parent])
+    }
+
+    /// Metres between two lon/lat points (local equirectangular, ample below 1 m).
+    fn metres(a: (f64, f64), b: (f64, f64)) -> f64 {
+        let lat = a.1.to_radians();
+        let dx = (a.0 - b.0).to_radians() * 6_378_137.0 * lat.cos();
+        let dy = (a.1 - b.1).to_radians() * 6_356_752.0;
+        dx.hypot(dy)
+    }
+
+    pub(crate) fn check_analytic(g: &cogzilla_proj::ShiftGrid) {
+        // Parent only: linear offsets, so bilinear sampling is exact.
+        let p = (-98.1, 41.8);
+        let want = (p.0 + parent_arcsec(1, p.0, p.1) / 3600.0, p.1 + parent_arcsec(0, p.0, p.1) / 3600.0);
+        assert!(metres(g.forward(p.0, p.1).unwrap(), want) < 1e-4);
+        // Child node: metre offsets converted on GRS80.
+        let c = (-97.5, 42.5);
+        let (dlon, dlat) = cogzilla_proj::metres_to_degrees(c.1, child_metres(0, c.0, c.1), child_metres(1, c.0, c.1));
+        assert!(metres(g.forward(c.0, c.1).unwrap(), (c.0 + dlon, c.1 + dlat)) < 1e-4);
+        // Fixed-point inverse to 1e-12 rad in both grids.
+        for q in [p, c, (-97.77, 42.21)] {
+            let (x, y) = g.forward(q.0, q.1).unwrap();
+            let (bl, bt) = g.inverse(x, y).unwrap();
+            assert!((bl - q.0).to_radians().abs() < 1e-12 && (bt - q.1).to_radians().abs() < 1e-12, "{q:?}");
+        }
+    }
+
+    #[test]
+    fn subifd_child_wins_over_parent() {
+        let g = load_gtg_horizontal_grid(&fixture()).unwrap();
+        assert_eq!(g.subgrid_count(), 1);
+        check_analytic(&g);
+    }
+
+    #[test]
+    fn proj_data_supplies_default_datum_grid() {
+        let dir = std::env::temp_dir().join(format!("cgz_proj_data_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("us_noaa_conus.tif"), fixture()).unwrap();
+        let (reg, errs) = ShiftGridRegistry::load(Some(&dir), &[]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(errs.is_empty(), "{errs:?}");
+        let gk = GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() };
+        let m = reg.attach_for(CrsModel::from_epsg(4267).unwrap(), &gk, None).unwrap();
+        check_analytic(m.shift_grid().unwrap());
+        // A NAD27 UTM zone finds the NAD27 grid too.
+        let utm = GeoKeys { projected_cs_type: Some(26715), ..GeoKeys::default() };
+        assert!(reg.attach_for(CrsModel::from_epsg(26715).unwrap(), &utm, None).unwrap().shift_grid().is_some());
+    }
+
+    #[test]
+    fn strict_mode_refuses_helmert_fallback() {
+        let gk = GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() };
+        let nad27 = CrsModel::from_epsg(4267).unwrap();
+        let lax = ShiftGridRegistry::default();
+        assert_eq!(lax.attach_for(nad27.clone(), &gk, None).unwrap(), nad27);
+        let (strict, _) = ShiftGridRegistry::load_with(GridSources { strict: true, ..GridSources::default() }, &[]);
+        let err = strict.attach_for(nad27, &gk, None).unwrap_err();
+        assert!(matches!(err, cogzilla_proj::ProjError::UnsupportedCrs { .. }));
+        assert_eq!(crate::TilerError::from(err).kind(), cogzilla_proj::ErrorKind::Unsupported);
+        // Datums with no Helmert approximation are unaffected.
+        let wgs = GeoKeys { geographic_type: Some(4326), ..GeoKeys::default() };
+        assert!(strict.attach_for(CrsModel::Geographic, &wgs, None).is_ok());
+    }
+
+    /// Serve `data` with HTTP ranges, recording each requested `(start, end_inclusive)`.
+    pub(crate) async fn range_server(data: Vec<u8>) -> (MockHttpServer, Arc<Mutex<Vec<(usize, usize)>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let srv = MockHttpServer::spawn(move |req| {
+            if let Some(span) = req.range_span(data.len()) {
+                log.lock().unwrap().push(span);
+            }
+            MockResponse::range_bytes(&req, &data)
+        })
+        .await;
+        (srv, seen)
+    }
+
+    #[tokio::test]
+    async fn network_fetches_header_and_touched_blocks_only() {
+        let bytes = fixture();
+        let (srv, seen) = range_server(bytes.clone()).await;
+        let remote = RemoteGtg::new(ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap());
+        let bbox = [-98.2, 41.6, -97.4, 42.6];
+        let g = remote.horizontal("us_noaa_conus.tif", bbox).await.unwrap().unwrap();
+        check_analytic(&g);
+
+        let header = GtgHeader::parse_whole(&bytes).unwrap();
+        let touched = header.blocks_for(Some(bbox));
+        let all = header.blocks_for(None);
+        assert!(touched.len() < all.len() / 2, "{} of {}", touched.len(), all.len());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].0, 0, "header first");
+        let fetched: usize = seen[1..].iter().map(|(a, b)| b - a + 1).sum();
+        assert_eq!(fetched as u64, touched.iter().map(|(_, l)| l).sum::<u64>());
+        for &(a, b) in &seen[1..] {
+            assert!(touched.iter().any(|&(o, _)| o as usize == a), "request {a}..={b} starts at a touched block");
+        }
+        // Cached: a second window over the same blocks issues no requests.
+        let n = remote.store().request_count();
+        remote.horizontal("us_noaa_conus.tif", bbox).await.unwrap();
+        assert_eq!(remote.store().request_count(), n);
+    }
+
+    #[tokio::test]
+    async fn context_fetches_grid_for_dataset_footprint() {
+        use crate::TilerContext;
+        use cogzilla_io::MemoryByteStore;
+        let (srv, seen) = range_server(fixture()).await;
+        let net = Arc::new(RemoteGtg::new(ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap()));
+        let sources = GridSources { network: Some(Arc::clone(&net)), ..GridSources::default() };
+        let (reg, errs) = ShiftGridRegistry::load_with(sources, &[]);
+        assert!(errs.is_empty());
+
+        let store = MemoryByteStore::new();
+        let keys: Vec<u8> = [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4267].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let cog = RawTiffBuilder::new(8, 8)
+            .scale_tiepoint([0.1, 0.125, 0.0], vec![0.0, 0.0, 0.0, -98.2, 42.6, 0.0])
+            .extra_tag(34735, 3, 12, keys)
+            .pixels_u8(&[1; 64])
+            .build();
+        store.insert("mem://nad27.tif", cog);
+        let ctx = TilerContext::new(store, 1 << 20).with_shift_grids(Arc::new(reg));
+        let cog = ctx.open_cog("mem://nad27.tif").await.unwrap();
+        let crs = ctx.get_or_build_crs_arc(&cog).unwrap();
+        check_analytic(crs.shift_grid().unwrap());
+        assert!(seen.lock().unwrap().len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn no_requests_when_network_is_off() {
+        let (srv, seen) = range_server(fixture()).await;
+        let _unused = ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap();
+        let (reg, errs) = ShiftGridRegistry::load_with(GridSources::default(), &[(4267, "us_noaa_conus.tif".into())]);
+        assert!(errs[0].contains("not found"), "{errs:?}");
+        let gk = GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() };
+        let m = reg.attach_for(CrsModel::from_epsg(4267).unwrap(), &gk, Some(1)).unwrap();
+        assert!(m.shift_grid().is_none());
+        assert!(reg.geoid(cogzilla_proj::VerticalDatum::Egm2008, [0.0, 0.0, 1.0, 1.0]).await.is_err());
+        assert!(seen.lock().unwrap().is_empty());
+    }
 }

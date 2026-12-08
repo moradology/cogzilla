@@ -773,6 +773,11 @@ impl<S: CogBlockStore> TilerContext<S> {
         self
     }
 
+    /// Datum shift and geoid grids (#789).
+    pub fn shift_grids(&self) -> &Arc<crate::shift_grid::ShiftGridRegistry> {
+        &self.shift_grids
+    }
+
     /// Attach a shared transient [`cogzilla_rt::WorkingMemoryBudget`] to this context (#1746).
     pub fn with_working_mem(
         mut self,
@@ -858,6 +863,15 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 
     pub(crate) async fn open_cog_io(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
+        let cog = self.open_cog_io_uncached_grids(uri).await?;
+        // Fetch the datum grid window this dataset needs before its CRS is built (#789);
+        // a no-op unless `COGZILLA_PROJ_NETWORK` configured a grid store.
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        self.shift_grids.prepare(&cog).await;
+        Ok(cog)
+    }
+
+    async fn open_cog_io_uncached_grids(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
         if self.store.caches_opened_cogs() {
             let id = cogzilla_io::next_dataset_id();
             return self.store.open_cog(uri, id).await;
@@ -981,6 +995,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 
     fn evict_cog_data(&self, id: u64) {
+        self.shift_grids.forget(id);
         self.block_cache.evict_dataset(id);
         self.raw_block_cache.evict_dataset(id);
         self.crs_cache.remove(&id);
@@ -1223,7 +1238,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             CrsModel::Geographic
         } else {
             let gk = &cog.index.geo_keys;
-            self.shift_grids.attach(CrsModel::from_geo_keys(gk)?, gk)
+            self.shift_grids.attach_for(CrsModel::from_geo_keys(gk)?, gk, Some(cog.id))?
         });
         self.crs_cache.insert(cog.id, Arc::clone(&crs));
         Ok(crs)

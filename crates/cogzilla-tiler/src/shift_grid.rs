@@ -1,127 +1,485 @@
-//! PROJ GeoTIFF (GTG) horizontal datum shift grids (#789): loading local grid files and
-//! attaching them to dataset CRS models by source EPSG code.
+//! PROJ GeoTIFF (GTG) grids (#789): parsing multi-grid files, decoding the blocks a lon/lat
+//! window touches, and attaching horizontal shift grids to dataset CRS models.
 //!
-//! Only single-grid horizontal offset files are supported; network fetching from
-//! `cdn.proj.org` and vertical grids are out of scope.
+//! Grids come from `COGZILLA_PROJ_DATA` / `COGZILLA_DATUM_GRIDS` files, or — only when
+//! `COGZILLA_PROJ_NETWORK=true` — from range reads of `cdn.proj.org` through a dedicated
+//! [`cogzilla_io::ProjGridStore`]. With the network off nothing here issues a request.
 
 use crate::TilerError;
-use cogzilla_proj::{CrsModel, GeoKeys, ShiftGrid};
-use cogzilla_tiff::{ByteOrder, CogIndex, Georef, IfdMeta, PlanarConfig, SampleType};
+use cogzilla_proj::{CrsModel, GeoKeys, GeoidGrid, ProjError, ShiftGrid};
+use cogzilla_tiff::{GridIfd, IfdMeta, PlanarConfig, SampleType};
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+mod remote;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use remote::RemoteGtg;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_io::{PROJ_CDN_BASE, ProjGridStore};
 
 fn bad(msg: impl std::fmt::Display) -> TilerError {
-    TilerError::BadRequest(format!("GTG shift grid: {msg}"))
+    TilerError::BadRequest(format!("GTG grid: {msg}"))
 }
 
-/// Parse a single-grid horizontal PROJ GeoTIFF (GTG) into a [`ShiftGrid`].
+/// Lon/lat window `[west, south, east, north]` in degrees.
+pub type LonLatBox = [f64; 4];
+
+/// The grid IFDs of one GTG file.
+#[derive(Debug, Clone)]
+pub struct GtgHeader {
+    grids: Vec<GridIfd>,
+}
+
+/// Byte offset and length of one block of one grid.
+pub type BlockRef = (u64, u64);
+
+/// Where encoded blocks come from: a whole file in memory, or fetched blocks keyed by offset.
+#[derive(Debug)]
+pub enum Blocks<'a> {
+    Whole(&'a [u8]),
+    Fetched(&'a HashMap<u64, bytes::Bytes>),
+}
+
+impl Blocks<'_> {
+    fn get(&self, off: u64, len: u64) -> Option<&[u8]> {
+        match self {
+            Self::Whole(b) => b.get(usize::try_from(off).ok()?..usize::try_from(off.checked_add(len)?).ok()?),
+            Self::Fetched(m) => m.get(&off).map(|b| &b[..]).filter(|b| b.len() as u64 >= len),
+        }
+    }
+}
+
+/// How the bands of a grid map to offsets.
+#[derive(Clone, Copy, Debug)]
+enum Bands {
+    /// Angular offsets: band indices and factors to east/north-positive degrees.
+    Angular { lat: usize, lon: usize, lat_k: f64, lon_k: f64 },
+    /// `easting_offset` / `northing_offset` in metres.
+    Metres { east: usize, north: usize },
+    /// `geoid_undulation` in metres.
+    Geoid { band: usize },
+}
+
+/// A pixel window `[x0, x1) × [y0, y1)` of one grid `w` columns wide; when `x1 <= x0` it wraps
+/// around a 0..360 grid's seam (columns `x0..w` then `0..x1`).
+#[derive(Clone, Copy, Debug)]
+struct Window {
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+    w: usize,
+}
+
+impl Window {
+    fn wraps(&self) -> bool {
+        self.x1 <= self.x0
+    }
+
+    fn cols(&self) -> usize {
+        if self.wraps() { self.w - self.x0 + self.x1 } else { self.x1 - self.x0 }
+    }
+
+    /// Window column of grid column `gx`.
+    fn col_of(&self, gx: usize) -> Option<usize> {
+        if gx >= self.x0 && (self.wraps() || gx < self.x1) {
+            Some(gx - self.x0)
+        } else if self.wraps() && gx < self.x1 {
+            Some(self.w - self.x0 + gx)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the block at `(bx, by)` of size `tw`×`th` overlaps the window.
+    fn touches(&self, bx: usize, by: usize, tw: usize, th: usize) -> bool {
+        let rows = by < self.y1 && by + th > self.y0;
+        let cols = if self.wraps() {
+            bx + tw > self.x0 || bx < self.x1
+        } else {
+            bx < self.x1 && bx + tw > self.x0
+        };
+        rows && cols
+    }
+}
+
+impl GtgHeader {
+    /// Parse the grid IFDs (top-level chain and `SubIFDs`) from a file prefix. A too-short
+    /// prefix yields [`cogzilla_tiff::TiffError::NeedMoreBytes`] through `Err(Ok(required))`.
+    pub fn parse(prefix: &[u8]) -> Result<Self, Result<u64, TilerError>> {
+        match cogzilla_tiff::parse_grid_ifds(prefix) {
+            Ok(grids) => Ok(Self { grids }),
+            Err(cogzilla_tiff::TiffError::NeedMoreBytes { required, .. }) => Err(Ok(required)),
+            Err(e) => Err(Err(bad(e))),
+        }
+    }
+
+    /// Parse a whole in-memory file.
+    pub fn parse_whole(bytes: &[u8]) -> Result<Self, TilerError> {
+        Self::parse(bytes).map_err(|e| match e {
+            Ok(_) => bad("truncated file"),
+            Err(e) => e,
+        })
+    }
+
+    fn base(&self) -> &GridIfd {
+        &self.grids[0]
+    }
+
+    /// Band metadata value of grid `g`, inheriting from the first grid when `g` has none.
+    fn meta<'a>(&'a self, g: &'a GridIfd, b: usize, key: &str) -> Option<&'a str> {
+        let find = |gi: &'a GridIfd| {
+            gi.index.band_metadata.get(b)?.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.trim())
+        };
+        find(g).or_else(|| find(self.base()))
+    }
+
+    fn band(&self, g: &GridIfd, name: &str) -> Option<usize> {
+        let find = |gi: &GridIfd| gi.index.band_descriptions.iter().position(|d| d.trim().eq_ignore_ascii_case(name));
+        let own_named = g.index.band_descriptions.iter().any(|d| !d.trim().is_empty());
+        if own_named { find(g) } else { find(g).or_else(|| find(self.base())) }
+    }
+
+    fn bands(&self, g: &GridIfd, want_geoid: bool) -> Result<Bands, TilerError> {
+        if want_geoid {
+            return match self.band(g, "geoid_undulation") {
+                Some(band) => {
+                    match self.meta(g, band, "UNITTYPE").or_else(|| self.meta(g, band, "UNIT")).map(str::to_ascii_lowercase).as_deref() {
+                        None | Some("metre" | "metres" | "meter" | "meters" | "m") => Ok(Bands::Geoid { band }),
+                        Some(other) => Err(bad(format!("unsupported undulation unit '{other}'"))),
+                    }
+                }
+                None => Err(bad("no geoid_undulation band (not a vertical geoid grid)")),
+            };
+        }
+        if let (Some(east), Some(north)) = (self.band(g, "easting_offset"), self.band(g, "northing_offset")) {
+            for b in [east, north] {
+                match self.meta(g, b, "UNITTYPE").or_else(|| self.meta(g, b, "UNIT")).map(str::to_ascii_lowercase).as_deref() {
+                    None | Some("metre" | "metres" | "meter" | "meters" | "m") => {}
+                    Some(other) => return Err(bad(format!("unsupported offset unit '{other}'"))),
+                }
+            }
+            return Ok(Bands::Metres { east, north });
+        }
+        let (Some(lat), Some(lon)) = (self.band(g, "latitude_offset"), self.band(g, "longitude_offset")) else {
+            return Err(bad(
+                "no latitude_offset/longitude_offset or easting_offset/northing_offset bands (only horizontal offset grids are supported)",
+            ));
+        };
+        let to_deg = |b: usize| -> Result<f64, TilerError> {
+            match self.meta(g, b, "UNITTYPE").or_else(|| self.meta(g, b, "UNIT")).map(str::to_ascii_lowercase).as_deref() {
+                None | Some("arc-second" | "arc-seconds" | "arcsec") => Ok(1.0 / 3600.0),
+                Some("degree" | "degrees") => Ok(1.0),
+                Some("radian" | "radians") => Ok(1f64.to_degrees()),
+                Some(other) => Err(bad(format!("unsupported offset unit '{other}'"))),
+            }
+        };
+        let west = self.meta(g, lon, "positive_value").is_some_and(|v| v.eq_ignore_ascii_case("west"));
+        Ok(Bands::Angular { lat, lon, lat_k: to_deg(lat)?, lon_k: if west { -1.0 } else { 1.0 } * to_deg(lon)? })
+    }
+
+    fn check_geometry(g: &GridIfd) -> Result<(), TilerError> {
+        let ifd = &g.index.ifds[0];
+        let t = ifd.pixel_to_crs;
+        if g.index.georef != cogzilla_tiff::Georef::Affine || t.b != 0.0 || t.d != 0.0 || t.a <= 0.0 || t.e >= 0.0 {
+            return Err(bad("needs a north-up ModelPixelScale/ModelTiepoint georeference"));
+        }
+        if g.index.geo_keys.model_type == Some(1) {
+            return Err(bad("grid must be in a geographic CRS"));
+        }
+        if !matches!(ifd.sample_type, SampleType::Float32 | SampleType::Float64) {
+            return Err(bad("offset bands must be Float32 or Float64"));
+        }
+        Ok(())
+    }
+
+    /// Pixel window of grid `g` covering `bbox` (plus one node of margin), aligned to whole
+    /// blocks; the full grid when `bbox` is `None`. `None` when they do not intersect.
+    fn window(g: &GridIfd, bbox: Option<LonLatBox>) -> Option<Window> {
+        let ifd = &g.index.ifds[0];
+        let (w, h) = (ifd.width as usize, ifd.height as usize);
+        let Some([bw, bs, be, bn]) = bbox else {
+            return Some(Window { x0: 0, x1: w, y0: 0, y1: h, w });
+        };
+        let t = ifd.pixel_to_crs;
+        let rows = ((t.f - bn) / -t.e).floor() - 1.0..=((t.f - bs) / -t.e).ceil() + 1.0;
+        let (y0, y1) = (rows.start().max(0.0), rows.end().min(h as f64));
+        if y0 >= y1 {
+            return None;
+        }
+        // Longitude may be expressed in the other ±360 convention than the grid.
+        let mut ranges: Vec<(f64, f64)> = Vec::new();
+        for shift in [-360.0, 0.0, 360.0] {
+            let c0 = ((bw + shift - t.c) / t.a).floor() - 1.0;
+            let c1 = ((be + shift - t.c) / t.a).ceil() + 1.0;
+            let (c0, c1) = (c0.max(0.0), c1.min(w as f64));
+            if c0 < c1 {
+                ranges.push((c0, c1));
+            }
+        }
+        if ranges.is_empty() {
+            return None;
+        }
+        let (tw, th) = (ifd.tile_width.max(1) as usize, ifd.tile_height.max(1) as usize);
+        let align = |lo: f64, hi: f64, t: usize, n: usize| {
+            let lo = (lo as usize / t) * t;
+            let hi = ((hi as usize).div_ceil(t) * t).min(n);
+            // Keep at least 2 nodes per axis.
+            if hi - lo < 2 {
+                let lo = lo.min(n.saturating_sub(2));
+                (lo, (lo + 2).min(n))
+            } else {
+                (lo, hi)
+            }
+        };
+        let (y0, y1) = align(y0, y1, th, h);
+        // A window across the seam of a 0..360 grid wraps from its last columns to its first.
+        let periodic = (w as f64 * t.a - 360.0).abs() < 1e-6;
+        let low = ranges.iter().find(|r| r.0 == 0.0).copied();
+        let high = ranges.iter().find(|r| r.1 == w as f64 && r.0 > 0.0).copied();
+        if periodic
+            && let (Some(low), Some(high)) = (low, high)
+            && low.1 < high.0
+        {
+            let (_, x1) = align(0.0, low.1, tw, w);
+            let (x0, _) = align(high.0, w as f64, tw, w);
+            if x1 < x0 {
+                return Some(Window { x0, x1, y0, y1, w });
+            }
+        }
+        let lo = ranges.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
+        let hi = ranges.iter().map(|r| r.1).fold(f64::NEG_INFINITY, f64::max);
+        let (x0, x1) = align(lo, hi, tw, w);
+        Some(Window { x0, x1, y0, y1, w })
+    }
+
+    /// Blocks of every grid that `bbox` touches (all blocks when `None`).
+    pub fn blocks_for(&self, bbox: Option<LonLatBox>) -> Vec<BlockRef> {
+        let mut out = Vec::new();
+        for g in &self.grids {
+            if let Some(win) = Self::window(g, bbox) {
+                for_each_block(&g.index.ifds[0], win, |_, off, len| out.push((off, len)));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Target CRS EPSG codes accepted as WGS84 for this WGS84-target shift model.
+    const WGS84_TARGETS: [u32; 5] = [4326, 4979, 4269, 4258, 7844];
+
+    /// Reject grids whose dataset-level `target_crs_epsg_code` / `target_crs_wkt` is not WGS84
+    /// (or a WGS84-equivalent realisation); an absent target is accepted.
+    fn check_target_crs(&self) -> Result<(), TilerError> {
+        let Some(xml) = self.base().gdal_metadata.as_deref() else { return Ok(()) };
+        if let Some(code) = dataset_item(xml, "target_crs_epsg_code") {
+            return match code.trim().parse::<u32>() {
+                Ok(c) if Self::WGS84_TARGETS.contains(&c) => Ok(()),
+                _ => Err(bad(format!("unsupported target_crs_epsg_code '{}' (only WGS84 targets)", code.trim()))),
+            };
+        }
+        if let Some(wkt) = dataset_item(xml, "target_crs_wkt") {
+            let upper = wkt.to_ascii_uppercase();
+            let wgs84 = ["WGS 84", "WGS84", "WORLD GEODETIC SYSTEM 1984"].iter().any(|n| upper.contains(n))
+                || ["\"EPSG\",4326]", "\"EPSG\",4979]", "ID[\"EPSG\",4326", "ID[\"EPSG\",4979"]
+                    .iter()
+                    .any(|n| upper.replace(' ', "").contains(n));
+            if !wgs84 {
+                return Err(bad("unsupported target_crs_wkt (only WGS84 targets)"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode every grid intersecting `bbox` and nest them: the coarsest grid becomes the
+    /// root and the rest its subgrids. Planes come out scaled and nodata-masked.
+    fn assemble<G>(
+        &self,
+        bbox: Option<LonLatBox>,
+        blocks: &Blocks<'_>,
+        want_geoid: bool,
+        build: impl Fn(&GridIfd, Window, Bands, Vec<Vec<f64>>) -> Option<G>,
+        cell: impl Fn(&G) -> f64,
+        nest: impl FnOnce(G, Vec<G>) -> G,
+    ) -> Result<Option<G>, TilerError> {
+        if !want_geoid {
+            self.check_target_crs()?;
+        }
+        let mut built = Vec::new();
+        for g in &self.grids {
+            Self::check_geometry(g)?;
+            let Some(win) = Self::window(g, bbox) else { continue };
+            let bands = self.bands(g, want_geoid)?;
+            let planes = decode_window(blocks, g, win)?;
+            let nodata = g.index.nodata_f64.or(g.index.nodata.map(f64::from)).filter(|v| v.is_finite());
+            let f32_samples = g.index.ifds[0].sample_type == SampleType::Float32;
+            let scaled = |b: usize, plane: &[f64]| -> Vec<f64> {
+                let s = g.index.scales_f64.get(b).copied().unwrap_or(1.0);
+                let o = g.index.offsets_f64.get(b).copied().unwrap_or(0.0);
+                plane
+                    .iter()
+                    .map(|&v| {
+                        let hole = nodata.is_some_and(|nd| v == nd || (f32_samples && (v as f32) == (nd as f32)));
+                        if hole { f64::NAN } else { v * s + o }
+                    })
+                    .collect()
+            };
+            let planes = planes.iter().enumerate().map(|(b, p)| scaled(b, p)).collect();
+            let grid = build(g, win, bands, planes).ok_or_else(|| bad("grid must be at least 2×2 with finite geometry"))?;
+            built.push(grid);
+        }
+        if built.is_empty() {
+            return Ok(None);
+        }
+        let root = built
+            .iter()
+            .enumerate()
+            .max_by(|a, b| cell(a.1).total_cmp(&cell(b.1)))
+            .map_or(0, |(i, _)| i);
+        let root_grid = built.swap_remove(root);
+        Ok(Some(nest(root_grid, built)))
+    }
+
+    /// Geometry `(west, north, step_lon, step_lat, width, height, pixel_is_point)` of a window.
+    fn geometry(g: &GridIfd, win: Window) -> (f64, f64, f64, f64, usize, usize, bool) {
+        let t = g.index.ifds[0].pixel_to_crs;
+        // The parsed affine addresses pixel corners; PixelIsPoint tiepoints are centres.
+        let pixel_is_point = g.index.geo_keys.raster_type == Some(2);
+        let half = if pixel_is_point { 0.5 } else { 0.0 };
+        (
+            t.c + (win.x0 as f64 + half) * t.a,
+            t.f + (win.y0 as f64 + half) * t.e,
+            t.a,
+            -t.e,
+            win.cols(),
+            win.y1 - win.y0,
+            pixel_is_point,
+        )
+    }
+
+    /// Horizontal shift grid (with subgrids) over `bbox`, or the whole file when `None`.
+    pub fn horizontal(&self, bbox: Option<LonLatBox>, blocks: &Blocks<'_>) -> Result<Option<ShiftGrid>, TilerError> {
+        self.assemble(
+            bbox,
+            blocks,
+            false,
+            |g, win, bands, mut planes| {
+                let (w, n, sx, sy, wd, ht, pip) = Self::geometry(g, win);
+                match bands {
+                    Bands::Angular { lat, lon, lat_k, lon_k } => {
+                        let dlat = std::mem::take(&mut planes[lat]).into_iter().map(|v| v * lat_k).collect();
+                        let dlon = std::mem::take(&mut planes[lon]).into_iter().map(|v| v * lon_k).collect();
+                        ShiftGrid::new(w, n, sx, sy, wd, ht, pip, dlon, dlat)
+                    }
+                    Bands::Metres { east, north } => {
+                        let e = std::mem::take(&mut planes[east]);
+                        let nn = std::mem::take(&mut planes[north]);
+                        ShiftGrid::from_metres(w, n, sx, sy, wd, ht, pip, e, nn)
+                    }
+                    Bands::Geoid { .. } => None,
+                }
+            },
+            |g| g.step_lon_deg() * g.step_lat_deg(),
+            |root, subs| root.with_subgrids(subs),
+        )
+    }
+
+    /// Geoid undulation grid (with subgrids) over `bbox`, or the whole file when `None`.
+    pub fn geoid(&self, bbox: Option<LonLatBox>, blocks: &Blocks<'_>) -> Result<Option<GeoidGrid>, TilerError> {
+        // Order grids by cell size through a side table: GeoidGrid keeps its geometry private.
+        self.assemble(
+            bbox,
+            blocks,
+            true,
+            |g, win, bands, mut planes| {
+                let (w, n, sx, sy, wd, ht, pip) = Self::geometry(g, win);
+                let Bands::Geoid { band } = bands else { return None };
+                GeoidGrid::new(w, n, sx, sy, wd, ht, pip, std::mem::take(&mut planes[band])).map(|gg| (sx * sy, gg))
+            },
+            |(cell, _)| *cell,
+            |(cell, root), subs| (cell, root.with_subgrids(subs.into_iter().map(|(_, g)| g))),
+        )
+        .map(|o| o.map(|(_, g)| g))
+    }
+}
+
+/// Visit every block of `ifd` intersecting `win` as `(band0, offset, len)`.
+fn for_each_block(ifd: &IfdMeta, win: Window, mut f: impl FnMut(usize, u64, u64)) {
+    let (tw, th) = (ifd.tile_width.max(1) as usize, ifd.tile_height.max(1) as usize);
+    let across = (ifd.tiles_across as usize).max(1);
+    let per_plane = across * ifd.tiles_down as usize;
+    let planar = ifd.planar_config == PlanarConfig::Planar;
+    for (k, (&off, &len)) in ifd.tile_offsets.iter().zip(ifd.tile_byte_counts.iter()).enumerate() {
+        let (band0, t) = if planar { (k / per_plane, k % per_plane) } else { (0, k % per_plane) };
+        let (x0, y0) = ((t % across) * tw, (t / across) * th);
+        if !win.touches(x0, y0, tw, th) || len == 0 {
+            continue;
+        }
+        f(band0, off, u64::from(len));
+    }
+}
+
+/// Decode the bands of grid `g` over `win` into row-major `f64` planes of the window size.
+fn decode_window(blocks: &Blocks<'_>, g: &GridIfd, win: Window) -> Result<Vec<Vec<f64>>, TilerError> {
+    let ifd = &g.index.ifds[0];
+    let (w, h) = (ifd.width as usize, ifd.height as usize);
+    let (ww, wh) = (win.cols(), win.y1 - win.y0);
+    let n_bands = usize::from(ifd.samples_per_pixel);
+    let (tw, th) = (ifd.tile_width as usize, ifd.tile_height as usize);
+    let across = (ifd.tiles_across as usize).max(1);
+    let per_plane = across * ifd.tiles_down as usize;
+    let planar = ifd.planar_config == PlanarConfig::Planar;
+    let mut planes = vec![vec![f64::NAN; ww * wh]; n_bands];
+    for (k, (&off, &len)) in ifd.tile_offsets.iter().zip(ifd.tile_byte_counts.iter()).enumerate() {
+        let (band0, t) = if planar { (k / per_plane, k % per_plane) } else { (0, k % per_plane) };
+        let (x0, y0) = ((t % across) * tw, (t / across) * th);
+        if !win.touches(x0, y0, tw, th) || y0 >= h || x0 >= w || len == 0 {
+            continue;
+        }
+        let rows = if ifd.is_stripped { (h - y0).min(th) } else { th };
+        let chunk = blocks.get(off, u64::from(len)).ok_or_else(|| bad("truncated file or missing block"))?;
+        let tile = cogzilla_codec::decode_tile_rows_exact(chunk, &ifd.layout, None, rows as u32).map_err(bad)?;
+        for (bi, band) in tile.bands.iter().enumerate() {
+            let Some(plane) = planes.get_mut(band0 + bi) else { break };
+            let bw = band.width as usize;
+            let get: Box<dyn Fn(usize) -> f64> = match (band.data.as_f32_slice(), band.data.as_f64_slice()) {
+                (Some(s), _) => Box::new(move |i| f64::from(s[i])),
+                (_, Some(s)) => Box::new(move |i| s[i]),
+                _ => return Err(bad("unexpected decoded sample type")),
+            };
+            for r in 0..rows.min(h - y0).min(band.height as usize) {
+                let gy = y0 + r;
+                if gy < win.y0 || gy >= win.y1 {
+                    continue;
+                }
+                for c in 0..bw.min(w - x0) {
+                    let Some(wx) = win.col_of(x0 + c) else { continue };
+                    plane[(gy - win.y0) * ww + wx] = get(r * bw + c);
+                }
+            }
+        }
+    }
+    Ok(planes)
+}
+
+/// Parse a whole in-memory GTG file into a horizontal [`ShiftGrid`] (all grids and subgrids).
 ///
 /// Bands are identified by their `GDAL_METADATA` `DESCRIPTION` (`latitude_offset` /
-/// `longitude_offset`), never by position. Offsets in arc-seconds (the default), degrees, or
-/// radians are normalised to east/north-positive degrees.
+/// `longitude_offset`, or `easting_offset` / `northing_offset` in metres), never by position.
+/// Angular offsets in arc-seconds (the default), degrees, or radians are normalised to
+/// east/north-positive degrees.
 pub fn load_gtg_horizontal_grid(bytes: &[u8]) -> Result<ShiftGrid, TilerError> {
-    let index = cogzilla_tiff::parse_cog(bytes).map_err(bad)?;
-    let main_ifd = read_main_ifd(bytes, &index).ok_or_else(|| bad("unreadable IFD"))?;
-    if index.ifds.len() != 1 || main_ifd.has_subgrids {
-        return Err(bad("files with several subgrids are not supported"));
-    }
-    check_target_crs(main_ifd.gdal_metadata.as_deref())?;
-    let ifd = &index.ifds[0];
-    let t = ifd.pixel_to_crs;
-    if index.georef != Georef::Affine || t.b != 0.0 || t.d != 0.0 || t.a <= 0.0 || t.e >= 0.0 {
-        return Err(bad("needs a north-up ModelPixelScale/ModelTiepoint georeference"));
-    }
-    if index.geo_keys.model_type == Some(1) {
-        return Err(bad("grid must be in a geographic CRS"));
-    }
-    if !matches!(ifd.sample_type, SampleType::Float32 | SampleType::Float64) {
-        return Err(bad("offset bands must be Float32 or Float64"));
-    }
-    let band = |name: &str| {
-        index.band_descriptions.iter().position(|d| d.trim().eq_ignore_ascii_case(name))
-    };
-    let (Some(lat_b), Some(lon_b)) = (band("latitude_offset"), band("longitude_offset")) else {
-        return Err(bad(
-            "no latitude_offset/longitude_offset bands (only horizontal offset grids are supported)",
-        ));
-    };
-    let meta = |b: usize, key: &str| {
-        index.band_metadata.get(b)?.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.trim())
-    };
-    let to_deg = |b: usize| -> Result<f64, TilerError> {
-        let unit = meta(b, "UNITTYPE").or_else(|| meta(b, "UNIT"));
-        match unit.map(str::to_ascii_lowercase).as_deref() {
-            None | Some("arc-second" | "arc-seconds" | "arcsec") => Ok(1.0 / 3600.0),
-            Some("degree" | "degrees") => Ok(1.0),
-            Some("radian" | "radians") => Ok(1f64.to_degrees()),
-            Some(other) => Err(bad(format!("unsupported offset unit '{other}'"))),
-        }
-    };
-    let west_sign = if meta(lon_b, "positive_value").is_some_and(|v| v.eq_ignore_ascii_case("west")) {
-        -1.0
-    } else {
-        1.0
-    };
-    let (lat_k, lon_k) = (to_deg(lat_b)?, west_sign * to_deg(lon_b)?);
-
-    let mut planes = decode_planes(bytes, ifd)?;
-    // A finite GDAL_NODATA sentinel marks holes; mask it before scaling so it never becomes a
-    // shift. Float32 samples compare at f32 precision, as GDAL does.
-    let nodata = index.nodata_f64.or(index.nodata.map(f64::from)).filter(|v| v.is_finite());
-    let f32_samples = ifd.sample_type == SampleType::Float32;
-    let is_nodata = |v: f64| {
-        nodata.is_some_and(|nd| v == nd || (f32_samples && (v as f32) == (nd as f32)))
-    };
-    let scaled = |b: usize, k: f64, plane: Vec<f64>| -> Vec<f64> {
-        let s = index.scales_f64.get(b).copied().unwrap_or(1.0);
-        let o = index.offsets_f64.get(b).copied().unwrap_or(0.0);
-        plane.into_iter().map(|v| if is_nodata(v) { f64::NAN } else { (v * s + o) * k }).collect()
-    };
-    let dlat = scaled(lat_b, lat_k, std::mem::take(&mut planes[lat_b]));
-    let dlon = scaled(lon_b, lon_k, std::mem::take(&mut planes[lon_b]));
-
-    // The parsed affine always addresses pixel corners; PixelIsPoint tiepoints are centres.
-    let pixel_is_point = index.geo_keys.raster_type == Some(2);
-    let half = if pixel_is_point { 0.5 } else { 0.0 };
-    ShiftGrid::new(
-        t.c + half * t.a,
-        t.f + half * t.e,
-        t.a,
-        -t.e,
-        ifd.width as usize,
-        ifd.height as usize,
-        pixel_is_point,
-        dlon,
-        dlat,
-    )
-    .ok_or_else(|| bad("grid must be at least 2×2 with finite geometry"))
+    let header = GtgHeader::parse_whole(bytes)?;
+    header.horizontal(None, &Blocks::Whole(bytes))?.ok_or_else(|| bad("no grids"))
 }
 
-/// Target CRS EPSG codes accepted as WGS84 for this WGS84-target shift model.
-const WGS84_TARGETS: [u32; 5] = [4326, 4979, 4269, 4258, 7844];
-
-/// Reject grids whose dataset-level `target_crs_epsg_code` / `target_crs_wkt` is not WGS84 (or
-/// a WGS84-equivalent realisation); an absent target is accepted.
-fn check_target_crs(xml: Option<&str>) -> Result<(), TilerError> {
-    let Some(xml) = xml else { return Ok(()) };
-    if let Some(code) = dataset_item(xml, "target_crs_epsg_code") {
-        return match code.trim().parse::<u32>() {
-            Ok(c) if WGS84_TARGETS.contains(&c) => Ok(()),
-            _ => Err(bad(format!("unsupported target_crs_epsg_code '{}' (only WGS84 targets)", code.trim()))),
-        };
-    }
-    if let Some(wkt) = dataset_item(xml, "target_crs_wkt") {
-        let upper = wkt.to_ascii_uppercase();
-        let wgs84 = ["WGS 84", "WGS84", "WORLD GEODETIC SYSTEM 1984"].iter().any(|n| upper.contains(n))
-            || ["\"EPSG\",4326]", "\"EPSG\",4979]", "ID[\"EPSG\",4326", "ID[\"EPSG\",4979"]
-                .iter()
-                .any(|n| upper.replace(' ', "").contains(n));
-        if !wgs84 {
-            return Err(bad("unsupported target_crs_wkt (only WGS84 targets)"));
-        }
-    }
-    Ok(())
+/// Parse a whole in-memory vertical GTG file (`geoid_undulation`) into a [`GeoidGrid`].
+pub fn load_gtg_geoid_grid(bytes: &[u8]) -> Result<GeoidGrid, TilerError> {
+    let header = GtgHeader::parse_whole(bytes)?;
+    header.geoid(None, &Blocks::Whole(bytes))?.ok_or_else(|| bad("no grids"))
 }
 
 /// Value of the default-domain, dataset-level (no `sample`) `GDAL_METADATA` item `name`.
@@ -151,93 +509,79 @@ fn dataset_item(xml: &str, name: &str) -> Option<String> {
     None
 }
 
-/// Facts about the main IFD that `parse_cog` does not keep.
-struct MainIfd {
-    /// It chains to another IFD or carries `SubIFDs` (tag 330), the layouts PROJ uses for
-    /// multi-grid files.
-    has_subgrids: bool,
-    /// Raw `GDAL_METADATA` (tag 42112) XML.
-    gdal_metadata: Option<String>,
-}
-
-/// Walk the main IFD's entries; `None` when it cannot be read.
-fn read_main_ifd(bytes: &[u8], index: &CogIndex) -> Option<MainIfd> {
-    let rd = |at: usize, n: usize| -> Option<u64> {
-        let b = bytes.get(at..at.checked_add(n)?)?;
-        let fold = |acc: u64, &x: &u8| (acc << 8) | u64::from(x);
-        Some(match index.byte_order {
-            ByteOrder::Big => b.iter().fold(0, fold),
-            ByteOrder::Little => b.iter().rev().fold(0, fold),
-        })
-    };
-    let (count_len, entry_len, ptr_len) = if index.is_bigtiff { (8, 20, 8) } else { (2, 12, 4) };
-    let ifd = usize::try_from(index.main_ifd_offset).ok()?;
-    let n = usize::try_from(rd(ifd, count_len)?).ok()?;
-    let entries = ifd + count_len;
-    let mut out = MainIfd { has_subgrids: false, gdal_metadata: None };
-    for i in 0..n {
-        let e = entries.checked_add(i.checked_mul(entry_len)?)?;
-        match rd(e, 2)? {
-            330 => out.has_subgrids = true,
-            42112 => {
-                let count = usize::try_from(rd(e + 4, ptr_len)?).ok()?;
-                let value_at = e + 4 + ptr_len;
-                let at = if count <= ptr_len { value_at } else { usize::try_from(rd(value_at, ptr_len)?).ok()? };
-                let raw = bytes.get(at..at.checked_add(count)?)?;
-                let raw = raw.split(|&b| b == 0).next().unwrap_or(raw);
-                out.gdal_metadata = Some(String::from_utf8_lossy(raw).into_owned());
-            }
-            _ => {}
-        }
+/// Default `cdn.proj.org` grid bridging a geographic datum to WGS84 (or a WGS84-equivalent
+/// realisation): NAD27, OSGB36, CH1903, and GDA94 → GDA2020.
+pub fn default_grid_for(geographic_epsg: u16) -> Option<&'static str> {
+    match geographic_epsg {
+        4267 => Some("us_noaa_conus.tif"),
+        4277 => Some("uk_os_OSTN15_NTv2_OSGBtoETRS.tif"),
+        4149 => Some("ch_swisstopo_CHENyx06_ETRS.tif"),
+        4283 => Some("au_icsm_GDA94_GDA2020_conformal.tif"),
+        _ => None,
     }
-    out.has_subgrids |= rd(entries.checked_add(n.checked_mul(entry_len)?)?, ptr_len)? != 0;
-    Some(out)
 }
 
-/// Decode every band of `ifd` into full-raster row-major `f64` planes.
-fn decode_planes(bytes: &[u8], ifd: &IfdMeta) -> Result<Vec<Vec<f64>>, TilerError> {
-    let (w, h) = (ifd.width as usize, ifd.height as usize);
-    let n_bands = usize::from(ifd.samples_per_pixel);
-    let (tw, th) = (ifd.tile_width as usize, ifd.tile_height as usize);
-    let across = (ifd.tiles_across as usize).max(1);
-    let per_plane = across * ifd.tiles_down as usize;
-    let planar = ifd.planar_config == PlanarConfig::Planar;
-    let mut planes = vec![vec![f64::NAN; w * h]; n_bands];
-    for (k, (&off, &len)) in ifd.tile_offsets.iter().zip(ifd.tile_byte_counts.iter()).enumerate() {
-        let (band0, t) = if planar { (k / per_plane, k % per_plane) } else { (0, k % per_plane) };
-        let (x0, y0) = ((t % across) * tw, (t / across) * th);
-        if y0 >= h || x0 >= w {
-            continue;
-        }
-        let rows = if ifd.is_stripped { (h - y0).min(th) } else { th };
-        let start = usize::try_from(off).map_err(bad)?;
-        let chunk = bytes
-            .get(start..start.saturating_add(len as usize))
-            .ok_or_else(|| bad("truncated file"))?;
-        let tile = cogzilla_codec::decode_tile_rows_exact(chunk, &ifd.layout, None, rows as u32)
-            .map_err(bad)?;
-        for (bi, band) in tile.bands.iter().enumerate() {
-            let Some(plane) = planes.get_mut(band0 + bi) else { break };
-            let bw = band.width as usize;
-            let get: Box<dyn Fn(usize) -> f64> = match (band.data.as_f32_slice(), band.data.as_f64_slice()) {
-                (Some(s), _) => Box::new(move |i| f64::from(s[i])),
-                (_, Some(s)) => Box::new(move |i| s[i]),
-                _ => return Err(bad("unexpected decoded sample type")),
-            };
-            for r in 0..rows.min(h - y0).min(band.height as usize) {
-                for c in 0..bw.min(w - x0) {
-                    plane[(y0 + r) * w + x0 + c] = get(r * bw + c);
-                }
-            }
-        }
+/// The geographic datum of a projected EPSG code whose default grid we know.
+fn base_geographic(code: u16) -> Option<u16> {
+    match code {
+        27700 => Some(4277),
+        21781 => Some(4149),
+        28348..=28358 => Some(4283),
+        26701..=26722 | 26729..=26799 | 32001..=32161 => Some(4267),
+        c if default_grid_for(c).is_some() => Some(c),
+        _ => None,
     }
-    Ok(planes)
 }
 
-/// Horizontal shift grids keyed by the source CRS EPSG code they bridge to WGS84.
+/// Where grid files come from.
 #[derive(Debug, Clone, Default)]
+pub struct GridSources {
+    /// `COGZILLA_PROJ_DATA`: searched first for every grid file.
+    pub proj_data: Option<PathBuf>,
+    /// `COGZILLA_PROJ_NETWORK=true`: range-read missing grids from this trusted store.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub network: Option<Arc<RemoteGtg>>,
+    /// `COGZILLA_PROJ_STRICT_GRIDS=true`: no Helmert fallback when a datum's grid is missing.
+    pub strict: bool,
+}
+
+impl GridSources {
+    /// The local path of grid `file` (absolute, or relative to `proj_data`) when it exists.
+    pub fn local_path(&self, file: &str) -> Option<PathBuf> {
+        let path = match &self.proj_data {
+            Some(dir) if Path::new(file).is_relative() => dir.join(file),
+            _ => PathBuf::from(file),
+        };
+        path.is_file().then_some(path)
+    }
+
+    fn network_enabled(&self) -> bool {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.network.is_some()
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            false
+        }
+    }
+}
+
+/// Maximum datasets whose fetched grid windows are remembered.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const MAX_PREPARED: usize = 1024;
+
+/// Horizontal shift grids keyed by the source CRS EPSG code they bridge to WGS84, plus the
+/// vertical geoid grids, and where to find more.
+#[derive(Debug, Default)]
 pub struct ShiftGridRegistry {
     grids: HashMap<u16, Arc<ShiftGrid>>,
+    /// Explicit `EPSG=file` entries not loaded locally (fetched lazily when networked).
+    remote: HashMap<u16, String>,
+    sources: GridSources,
+    /// Network windows fetched per dataset id (`None`: tried, no grid there).
+    prepared: Mutex<HashMap<u64, Option<Arc<ShiftGrid>>>>,
+    pub(crate) vertical: crate::vertical::GeoidRegistry,
 }
 
 impl ShiftGridRegistry {
@@ -250,44 +594,170 @@ impl ShiftGridRegistry {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.grids.is_empty()
+        self.grids.is_empty() && self.remote.is_empty() && !self.sources.network_enabled() && !self.sources.strict
+    }
+
+    /// Grid sources in effect.
+    pub fn sources(&self) -> &GridSources {
+        &self.sources
     }
 
     /// Load each `(epsg, file)` entry, resolving relative files against `proj_data`. Entries
     /// that fail to read or parse are skipped and reported as messages.
     pub fn load(proj_data: Option<&Path>, entries: &[(u16, String)]) -> (Self, Vec<String>) {
-        let mut reg = Self::default();
+        Self::load_with(GridSources { proj_data: proj_data.map(Path::to_path_buf), ..GridSources::default() }, entries)
+    }
+
+    /// [`Self::load`] with network and strictness settings. Explicit entries load from disk
+    /// when present; the default grid of each known datum (see [`default_grid_for`]) loads
+    /// from `proj_data` when the file is there. Everything else is fetched lazily from the
+    /// network store when one is configured, and never otherwise.
+    pub fn load_with(sources: GridSources, entries: &[(u16, String)]) -> (Self, Vec<String>) {
+        let mut reg = Self { sources, ..Self::default() };
         let mut errors = Vec::new();
-        for (epsg, file) in entries {
-            let path = match proj_data {
-                Some(dir) if Path::new(file).is_relative() => dir.join(file),
-                _ => Path::new(file).to_path_buf(),
-            };
-            let loaded = std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|b| load_gtg_horizontal_grid(&b).map_err(|e| e.to_string()));
-            match loaded {
-                Ok(grid) => reg.insert(*epsg, Arc::new(grid)),
-                Err(e) => errors.push(format!("EPSG:{epsg} grid '{}': {e}", path.display())),
+        let mut wanted: Vec<(u16, String, bool)> = entries.iter().map(|(c, f)| (*c, f.clone(), true)).collect();
+        for code in [4267, 4277, 4149, 4283] {
+            if !entries.iter().any(|(c, _)| *c == code)
+                && let Some(f) = default_grid_for(code)
+            {
+                wanted.push((code, f.to_string(), false));
+            }
+        }
+        for (epsg, file, explicit) in wanted {
+            match reg.sources.local_path(&file) {
+                Some(path) => {
+                    let loaded = std::fs::read(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| load_gtg_horizontal_grid(&b).map_err(|e| e.to_string()));
+                    match loaded {
+                        Ok(grid) => reg.insert(epsg, Arc::new(grid)),
+                        Err(e) => errors.push(format!("EPSG:{epsg} grid '{}': {e}", path.display())),
+                    }
+                }
+                None if reg.sources.network_enabled() => {
+                    reg.remote.insert(epsg, file);
+                }
+                None if explicit => {
+                    let shown = match &reg.sources.proj_data {
+                        Some(dir) if Path::new(&file).is_relative() => dir.join(&file),
+                        _ => PathBuf::from(&file),
+                    };
+                    errors.push(format!("EPSG:{epsg} grid '{}': not found", shown.display()));
+                }
+                None => {}
             }
         }
         (reg, errors)
     }
 
-    /// Attach the grid registered for the dataset's geographic, projected, or model EPSG code.
-    pub fn attach(&self, model: CrsModel, gk: &GeoKeys) -> CrsModel {
-        if self.grids.is_empty() {
-            return model;
-        }
-        let grid = [gk.geographic_type, gk.projected_cs_type, model.epsg()]
-            .into_iter()
+    /// The EPSG code (dataset geographic, projected, or model code) a grid is registered for.
+    fn grid_code(&self, model: &CrsModel, gk: &GeoKeys, has: impl Fn(u16) -> bool) -> Option<u16> {
+        let codes = [gk.geographic_type, gk.projected_cs_type, model.epsg()];
+        codes
+            .iter()
             .flatten()
-            .find_map(|code| self.get(code));
-        match grid {
-            Some(g) => model.with_shift_grid(Arc::clone(g)),
-            None => model,
+            .copied()
+            .find(|&c| has(c))
+            .or_else(|| codes.iter().flatten().filter_map(|&c| base_geographic(c)).find(|&c| has(c)))
+    }
+
+    /// Whether `prepare` would fetch anything for this dataset.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    fn remote_file_for(&self, model: &CrsModel, gk: &GeoKeys) -> Option<(u16, String)> {
+        self.sources.network.as_ref()?;
+        if self.grid_code(model, gk, |c| self.grids.contains_key(&c)).is_some() {
+            return None;
+        }
+        let code = self.grid_code(model, gk, |c| self.remote.contains_key(&c))?;
+        Some((code, self.remote[&code].clone()))
+    }
+
+    /// Fetch (over the network store) the grid window covering a dataset, once per dataset.
+    /// Failures are logged and leave the Helmert fallback (or the strict-mode error) in place.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub async fn prepare(&self, cog: &cogzilla_io::OpenedCog) {
+        let gk = &cog.index.geo_keys;
+        if cog.index.georef != cogzilla_tiff::Georef::Affine {
+            return;
+        }
+        let Ok(model) = CrsModel::from_geo_keys(gk) else { return };
+        let Some((_, file)) = self.remote_file_for(&model, gk) else { return };
+        if self.prepared.lock().is_ok_and(|m| m.contains_key(&cog.id)) {
+            return;
+        }
+        let Some(network) = self.sources.network.as_ref() else { return };
+        let bbox = dataset_lonlat_box(cog, model.unshifted());
+        let grid = match bbox {
+            Some(b) => match network.horizontal(&file, b).await {
+                Ok(g) => g.map(Arc::new),
+                // A failed fetch leaves the Helmert fallback (or the strict-mode error).
+                Err(_) => None,
+            },
+            None => None,
+        };
+        if let Ok(mut m) = self.prepared.lock() {
+            if m.len() >= MAX_PREPARED {
+                m.clear();
+            }
+            m.insert(cog.id, grid);
         }
     }
+
+    /// Attach the grid registered for the dataset's geographic, projected, or model EPSG code
+    /// (or a grid fetched for dataset `cog_id`). Without a grid, strict mode rejects datums
+    /// that would otherwise fall back to a Helmert approximation.
+    pub fn attach_for(&self, model: CrsModel, gk: &GeoKeys, cog_id: Option<u64>) -> Result<CrsModel, ProjError> {
+        if self.is_empty() {
+            return Ok(model);
+        }
+        let local = self.grid_code(&model, gk, |c| self.grids.contains_key(&c)).and_then(|c| self.grids.get(&c).cloned());
+        let fetched = || cog_id.and_then(|id| self.prepared.lock().ok()?.get(&id).cloned().flatten());
+        match local.or_else(fetched) {
+            Some(g) => Ok(model.with_shift_grid(g)),
+            None if self.sources.strict && matches!(model, CrsModel::DatumShifted { .. }) => Err(ProjError::UnsupportedCrs {
+                reason: "no datum shift grid available and COGZILLA_PROJ_STRICT_GRIDS=true forbids the Helmert fallback".into(),
+                projected: gk.projected_cs_type,
+                geographic: gk.geographic_type,
+                coord_trans: gk.proj_coord_trans,
+            }),
+            None => Ok(model),
+        }
+    }
+
+    /// [`Self::attach_for`] without a dataset id, keeping the model when strict mode rejects it.
+    pub fn attach(&self, model: CrsModel, gk: &GeoKeys) -> CrsModel {
+        match self.attach_for(model.clone(), gk, None) {
+            Ok(m) => m,
+            Err(_) => model,
+        }
+    }
+
+    /// Drop the fetched window of a dataset (on eviction).
+    pub fn forget(&self, cog_id: u64) {
+        if let Ok(mut m) = self.prepared.lock() {
+            m.remove(&cog_id);
+        }
+    }
+}
+
+/// Lon/lat box (in the dataset's own datum) of a dataset's footprint, with a 0.25° margin.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn dataset_lonlat_box(cog: &cogzilla_io::OpenedCog, model: &CrsModel) -> Option<LonLatBox> {
+    let ifd = cog.index.ifds.first()?;
+    let t = ifd.pixel_to_crs;
+    let (w, h) = (f64::from(ifd.width), f64::from(ifd.height));
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for i in 0..=8 {
+        for j in 0..=8 {
+            let (px, py) = (w * f64::from(i) / 8.0, h * f64::from(j) / 8.0);
+            let (x, y) = (t.a * px + t.b * py + t.c, t.d * px + t.e * py + t.f);
+            let (lon, lat) = model.to_lonlat_deg(x, y);
+            if lon.is_finite() && lat.is_finite() {
+                b = [b[0].min(lon), b[1].min(lat), b[2].max(lon), b[3].max(lat)];
+            }
+        }
+    }
+    b[0].is_finite().then_some([b[0] - 0.25, b[1] - 0.25, b[2] + 0.25, b[3] + 0.25])
 }
 
 #[cfg(test)]

@@ -83,6 +83,9 @@ fn boot_cfg_64mb() -> cogzilla_api::EngineBootConfig {
         range_coalesce_max_ms: 0,
         proj_data_dir: None,
         datum_grids: Vec::new(),
+        proj_network: false,
+        proj_network_url: None,
+        proj_strict_grids: false,
     }
 }
 

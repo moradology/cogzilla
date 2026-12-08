@@ -39,7 +39,8 @@ fn defaults_and_zarr_cache_control_fallback() {
     assert!(!cfg.disable_html_ui);
     assert_eq!(cfg.range_coalesce_ms, DEFAULT_RANGE_COALESCE_MS);
     assert_eq!(cfg.range_coalesce_max_ms, DEFAULT_RANGE_COALESCE_MAX_MS);
-    assert_eq!(cfg.effective_entries().len(), 30);
+    assert!(!cfg.proj_network && !cfg.proj_strict_grids && cfg.proj_network_url.is_none());
+    assert_eq!(cfg.effective_entries().len(), 33);
 }
 
 #[test]

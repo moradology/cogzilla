@@ -171,6 +171,10 @@ where
             Err(e) => error_to_http_response(&e),
         };
     }
+    // `vertical_datum` shifts DEM tiles and points only; elsewhere it would be silently ignored.
+    if pq.vertical_datum.is_some() && !matches!(sub, ["tiles", ..] | ["point", _]) {
+        return error_to_http_response(&TilerError::BadRequest("vertical_datum applies to /cog/tiles and /cog/point only".into()));
+    }
     let res: Result<(Bytes, &'static str), TilerError> = match (method.clone(), sub) {
         (Method::GET, ["info"]) => handle_cog_info(&engine, &pq, false).await,
         (Method::GET, ["info.geojson"]) => handle_cog_info(&engine, &pq, true).await,
@@ -350,6 +354,12 @@ pub(super) async fn handle_cog_tile(
     {
         return error_to_http_response(&TilerError::Io(e));
     }
+    if pq.vertical_datum.is_some()
+        && let Some((_, _, _, _, Some(ext))) = parsed_xyz
+        && (ext == "terrain" || cogzilla_tiler::vector::VectorTileFormat::from_ext(ext).is_some())
+    {
+        return error_to_http_response(&TilerError::BadRequest(format!("vertical_datum is not supported for .{ext} tiles")));
+    }
     if let Some((z, x, y, None, Some("terrain"))) = parsed_xyz {
         let cached = engine.tile_cache.get_or_render(cache_key, || {
             Box::pin(terrain::handle_cog_terrain_tile(engine, pq, raw_query, tms, z, x, y))
@@ -436,6 +446,10 @@ async fn render_cog_raster_tile(
     } else if wants_u16_png(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st) {
         treq.format = cogzilla_tiler::output::select::u16_png_render_format(Some(&cogs[0]), pq.return_mask);
     }
+    let vertical = match pq.vertical_datum {
+        Some(d) => Some((d, crate::http::vertical::tile_elevation_output(&pq, treq.format, ct, auto_fmt)?)),
+        None => None,
+    };
     let custom_lut = resolve_custom_lut(&pq, &cogs[0], &treq.style)?;
     let cf = pq.parse_color_formula()?;
     let tms_def = cogzilla_tiler::lookup_tms(tms)
@@ -481,6 +495,13 @@ async fn render_cog_raster_tile(
     }
     let data = render_cogs_with_plan(engine, &cogs, &geobox, &plan).await?;
     let geotiff_nodata = resolve_geotiff_nodata(&pq, cogs.first().map(Arc::as_ref));
+    let data = match vertical {
+        Some((datum, kind)) => {
+            let nodata = geotiff_nodata.as_deref().and_then(|s| s.trim().parse::<f64>().ok());
+            crate::http::vertical::shift_tile(engine, &cogs[0], datum, kind, data, (out_dim, out_dim), out_bbox, tms_def.epsg, nodata).await?
+        }
+        None => data,
+    };
     let (out_bytes, out_ct) = finalize_image_output_with_nodata(
         data, ct, treq.format, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,
         pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), geotiff_opts,
@@ -633,11 +654,15 @@ pub(super) async fn cog_point_json(
 ) -> Result<serde_json::Value, TilerError> {
     let (lon, lat) = coord_to_lonlat(x, y, coord_crs)?;
     let opts = PointOpts { unscale: pq.unscale, nodata_override: effective_nodata_override(&cogs, pq.nodata), ortho: pq.ortho_options() };
-    let pt = if cogs.len() == 1 {
+    let first = Arc::clone(&cogs[0]);
+    let mut pt = if cogs.len() == 1 {
         cog_reader(engine, &cogs[0]).point(lon, lat, &opts).await?
     } else {
         MultiCogReader::new(Arc::clone(&engine.tiler), cogs).point(lon, lat, &opts).await?
     };
+    if let Some(datum) = pq.vertical_datum {
+        crate::http::vertical::shift_point(engine, &first, datum, (lon, lat), &mut pt.values).await?;
+    }
     let mut json = crate::http::request_helpers::point_result_json(
         if coord_crs.is_some() { [x, y] } else { pt.coordinates },
         &pt.values,

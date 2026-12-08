@@ -366,6 +366,7 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     if prefix == "/cog" {
         tile_q.push(P::Str("colormap_2d", "Built-in 2D colormap for two-channel images (see /colorMaps2d)").to_json());
         tile_q.push(P::Str("uv_frame", "Frame of (U, V) for the /cog/tiles vector-field algorithms divergence, vorticity, shear_strain, wind_png: auto (grid on projected CRSes), earth, or grid").to_json());
+        tile_q.push(P::Str("vertical_datum", "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal): terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only").to_json());
     }
     if caps.mosaic {
         tile_q.push(P::Str("output_dtype", "Fixed sample dtype for numeric NPY or GeoTIFF tiles, for example float64. Defaults to the mosaic declaration or per-tile inference.").to_json());
@@ -416,8 +417,9 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     }
 
     // Point
+    let point_vd = if prefix == "/cog" { ps(&[P::Str("vertical_datum", "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal): terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only")]) } else { Vec::new() };
     get(paths, format!("{prefix}/point/{{lon}},{{lat}}"), tag, format!("Sample {tag} pixel values at point"),
-        concat(&[&ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]), &extra, &declared(ps(&[
+        concat(&[&ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]), &extra, &point_vd, &declared(ps(&[
             P::Arr("bidx", "integer", "1-based band indexes"), P::Str("expression", "Band math expression"),
             P::Str("nodata", "Override nodata value"), P::Bool("unscale", "Apply dataset scale/offset"),
             P::Str("resampling", ""), P::Str("reproject", "Warp resampling method"),
