@@ -144,6 +144,7 @@ pub mod expr_ops;
 #[cfg(feature = "expr-vm")]
 pub mod expr_vm;
 pub mod jpeg_fast;
+pub mod jxl;
 pub mod oklab;
 pub(crate) mod math_fast;
 pub mod pixel_selection;
@@ -183,7 +184,7 @@ pub use jpeg_fast::{
 pub use render::{
     checked_bilinear, checked_cubic, footprint_cells, nearest_index, nearest_index_f64,
     ArrayEncoding, ComplexMode, CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams,
-    OpennessKind, OutputFormat, PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle,
+    JxlIntent, OpennessKind, OutputFormat, PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle,
     ScalarColorizer, SingleBandStyle, SpeckleAlgorithm, apply_speckle_post_planes,
     colorize_f32_plane_rgba, coord_plan_scale, formula_levels, rescale_byte,
     encode_f32_array, eval_coherence_plane, exact_coord_scale, grid_coord_scale, project_complex,

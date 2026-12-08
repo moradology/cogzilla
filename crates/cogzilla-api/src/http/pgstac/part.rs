@@ -11,7 +11,7 @@ use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::array_type::ArrayRule;
 use crate::http::band_request::to_style_inputs;
-use crate::http::parsing::parse_ext_format;
+use crate::http::parsing::parse_pq_ext_format;
 use crate::http::pgstac::{Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items, placed_as};
 use crate::http::pgstac::search::collect_scenes;
 use crate::http::pgstac::validation::{check_mosaic_query, expression_names, format_error, normalized_index_as_band_math, parse_feature_body, parse_feature_path, part_grid, planes_read_all, renderer_assets, resolve_coord_crs, resolve_dst_crs, resolve_pg_part_bboxes, wants_planes};
@@ -80,7 +80,7 @@ pub(super) async fn part_image_of(
             return Err(detail(StatusCode::BAD_REQUEST, "dst_crs 'epsg:3857' is not drawn for a posted shape with `algorithm`, or with band math only the renderer reads"));
         }
         let explicit = ext.map(str::to_string).or_else(|| pq.format_param.clone());
-        let format = explicit.as_deref().map(|e| parse_ext_format(e, pq.webp_quality, pq.jpeg_quality)).transpose().map_err(|e| engine_error(&e))?;
+        let format = explicit.as_deref().map(|e| parse_pq_ext_format(e, &pq)).transpose().map_err(|e| engine_error(&e))?;
         if matches!(format, Some((OutputFormat::RawF32, _))) {
             return Err(detail(StatusCode::BAD_REQUEST, "bare arrays are not written on pgSTAC bbox and feature routes; ask for `.npy`"));
         }

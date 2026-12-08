@@ -174,7 +174,7 @@ fn tms_tilejson_params() -> Vec<Value> {
     ps(&[
         P::Int("minzoom", "Override minimum zoom level"),
         P::Int("maxzoom", "Override maximum zoom level"),
-        P::Str("tile_format", "Tile output format (png, jpg, webp, tif, npy, mvt, pbf, geojson)"),
+        P::Str("tile_format", "Tile output format (png, jpg, webp, avif, jxl, tif, npy, mvt, pbf, geojson)"),
         P::Int("tile_scale", "Tile scale factor (1..4)"),
         P::Int("tilesize", "Tile pixel dimension"),
         P::Num("buffer", "Tile buffer in pixels"),
@@ -187,7 +187,7 @@ fn wmts_params() -> Vec<Value> {
         P::Int("minzoom", "Override minimum zoom level"),
         P::Int("maxzoom", "Override maximum zoom level"),
         P::Arr("zooms", "string", "Per-TMS zoom overrides"),
-        P::Str("tile_format", "Tile image format (png, jpg, webp, tif)"),
+        P::Str("tile_format", "Tile image format (png, jpg, webp, avif, jxl, tif)"),
         P::Int("tile_scale", "Tile scale factor (1..4)"),
         P::Num("buffer", "Tile buffer in pixels"),
         P::Int("padding", "Accepted (0..=64) for TiTiler compatibility (no-op; ignored)"),
@@ -277,7 +277,7 @@ fn wms_params() -> Vec<Value> {
             P::Str("BBOX", "Bounding box for GetMap (required): minx,miny,maxx,maxy in the axis order of the CRS; where it lies outside the layer the map is blank"),
             P::Int("WIDTH", "Output image width for GetMap (required; 1..4096)"),
             P::Int("HEIGHT", "Output image height for GetMap (required; 1..4096)"),
-            P::Str("FORMAT", "Output format for GetMap (required: image/png, image/jpeg, image/webp, image/tiff); for a 1.3.0 GetCapabilities, text/xml or application/xml"),
+            P::Str("FORMAT", "Output format for GetMap (required: image/png, image/jpeg, image/webp, image/avif, image/jxl, image/tiff); for a 1.3.0 GetCapabilities, text/xml or application/xml"),
             P::Str("TRANSPARENT", "TRUE or FALSE (default FALSE): whether pixels without data are transparent, in the formats that can be"),
             P::Str("BGCOLOR", "Background of an opaque map as 0xRRGGBB (default 0xFFFFFF)"),
             P::Str("QUERY_LAYERS", "Layers for GetFeatureInfo (required): the one layer"),
@@ -388,8 +388,8 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
             verb_label: &format!("Render {tag}"),
             path_base: &tile_xyz_path(Some(TMS_DESC)),
             query: &tile_q,
-            fmt_override_desc: "Output image format override (png, jpg, webp, avif, tif, npy)",
-            fmt_path_desc: "Output image format (png, jpg, webp, avif, tif, npy)",
+            fmt_override_desc: "Output image format override (png, jpg, webp, avif, jxl, tif, npy, auto)",
+            fmt_path_desc: "Output image format (png, jpg, webp, avif, jxl, tif, npy)",
         },
     );
 
@@ -528,7 +528,7 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
                 P::Str("bbox", "Bounding box minx,miny,maxx,maxy"), P::Str("bbox-crs", "CRS of bbox parameter"),
                 P::Str("crs", "Output map CRS"), P::Int("width", "Output image width in pixels"),
                 P::Int("height", "Output image height in pixels"), P::Int("max_size", "Maximum output dimension"),
-                P::Str("f", "Output image format (png, jpeg, webp, tif, npy)"),
+                P::Str("f", "Output image format (png, jpeg, webp, avif, jxl, tif, npy)"),
             ])]), "image/png");
         }
 
@@ -581,8 +581,8 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
                 verb_label: "Serve or dynamically render PMTiles",
                 path_base: &tile_xyz_path(tms_desc),
                 query: &tile_q,
-                fmt_override_desc: "Output tile format override (png, jpg, webp, avif, tif, npy, mvt, pbf)",
-                fmt_path_desc: "Output tile format (png, jpg, webp, avif, tif, npy, mvt, pbf)",
+                fmt_override_desc: "Output tile format override (png, jpg, webp, avif, jxl, tif, npy, mvt, pbf)",
+                fmt_path_desc: "Output tile format (png, jpg, webp, avif, jxl, tif, npy, mvt, pbf)",
             },
         );
     }
@@ -833,7 +833,7 @@ pub fn build_openapi_spec() -> Value {
     get(&mut paths, "/algorithms/{algorithmId}", "Algorithms", "Get algorithm metadata and parameters",
         ps(&[P::Path("algorithmId", "string", "Algorithm identifier"), F_JSON_HTML]), "application/json");
     get(&mut paths, "/colorMaps/{colorMapId}", "ColorMaps", "Get colormap RGBA LUT or colorbar image", ps(&[
-        P::Path("colorMapId", "string", "Colormap identifier"), P::Str("f", "Response format (json, png, jpg, webp)"),
+        P::Path("colorMapId", "string", "Colormap identifier"), P::Str("f", "Response format (json, png, jpg, webp, avif, jxl)"),
         P::Str("format", "Alias for f"), P::Str("orientation", "Colorbar orientation (horizontal or vertical)"),
         P::Int("width", "Colorbar width"), P::Int("height", "Colorbar height"),
     ]), "application/json");

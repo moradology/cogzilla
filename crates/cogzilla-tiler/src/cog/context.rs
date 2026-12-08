@@ -252,7 +252,11 @@ impl<S: CogBlockStore> TilerContext<S> {
         if has_alpha_channel
             && matches!(
                 req.format,
-                OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::RawRgba
+                OutputFormat::Png
+                    | OutputFormat::Webp { .. }
+                    | OutputFormat::Avif { .. }
+                    | OutputFormat::Jxl { .. }
+                    | OutputFormat::RawRgba
             )
         {
             let alpha_sample = Box::pin(
@@ -532,6 +536,13 @@ impl<S: CogBlockStore> TilerContext<S> {
                     OutputFormat::RawRgba => (1, None),
                     OutputFormat::Webp { quality } => (2, quality.map(f32::to_bits)),
                     OutputFormat::Jpeg { quality } => (3, Some(u32::from(quality))),
+                    OutputFormat::Avif { quality, speed } => {
+                        (4, Some((u32::from(quality) << 8) | u32::from(speed)))
+                    }
+                    OutputFormat::Jxl { quality, lossless, .. } => (
+                        if lossless { 5 } else { 6 },
+                        quality.map(f32::to_bits),
+                    ),
                     _ => continue,
                 };
                 let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, req.tile_size);

@@ -83,7 +83,9 @@
 
 mod block;
 #[cfg(feature = "jxl")]
-pub(crate) mod jxl;
+pub mod jxl;
+#[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+pub mod jxl_encode;
 pub(crate) mod layout;
 pub mod lzw;
 pub mod png;

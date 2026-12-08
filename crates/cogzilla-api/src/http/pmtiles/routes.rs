@@ -5,10 +5,13 @@ use cogzilla_tiler::pmtiles::{TerrainEncoding, TileType};
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesPointValues, PmTilesRenderParams, PmTilesState, ext_matches_tile_type, fetch_passthrough_tile, is_source_changed, open_pmtiles, render_pmtiles_decoded, sample_pmtiles_point, tile_type_image_hint};
 use crate::engine::TileEngine;
-use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format};
+use crate::http::format::{
+    GEOTIFF_CONTENT_TYPE, ScientificJxlKind, geotiff_render_format,
+    wants_scientific_jxl,
+};
 use crate::http::geo::reproject_wgs84_bounds;
 use crate::http::ogc::apply_point_filters;
-use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_point_coord, parse_tile_path, percent_decode, resolve_zoom_range};
+use crate::http::parsing::{apply_tilejson_overrides, parse_point_coord, parse_pq_ext_format, parse_tile_path, percent_decode, resolve_zoom_range};
 use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
 use crate::http::query::{ParsedQuery, PmTilesParams};
 use crate::http::request_helpers::plain_resp;
@@ -500,8 +503,7 @@ async fn handle_tile(
             }
 
             let req_ext = output_ext.unwrap_or("png").to_ascii_lowercase();
-            let (base_fmt, content_type) =
-                parse_ext_format(&req_ext, pq.webp_quality, pq.jpeg_quality)?;
+            let (base_fmt, content_type) = parse_pq_ext_format(&req_ext, pq)?;
             let use_terrain_decode = terrain_encoding.is_some()
                 && (pq.algorithm.is_some()
                     || !pq.rescale.is_empty()
@@ -534,6 +536,8 @@ async fn handle_tile(
                     let arch = Arc::clone(&archive);
                     let params = &render_params;
                     async move {
+                        let resolved_jxl_kind: std::sync::OnceLock<Option<ScientificJxlKind>> =
+                            std::sync::OnceLock::new();
                         let out = render_pmtiles_decoded(
                             pmtiles,
                             engine.gpu.as_deref(),
@@ -543,6 +547,14 @@ async fn handle_tile(
                             params,
                             |data_bands, sample_type| {
                                 let style = crate::http::band_request::build_render_style(pq, data_bands, sample_type)?;
+                                let _ = resolved_jxl_kind.set(wants_scientific_jxl(
+                                    base_fmt,
+                                    content_type,
+                                    pq,
+                                    None,
+                                    &style,
+                                    sample_type,
+                                )?);
                                 let eff_fmt = geotiff_render_format(base_fmt, content_type, pq, None, &style, sample_type, false);
                                 if !matches!(
                                     eff_fmt,
@@ -573,8 +585,14 @@ async fn handle_tile(
                         )
                         .await?;
                         let final_bytes = finalize_pmtiles_output(
-                            out.raw_bytes, content_type, out.eff_fmt, out.out_dim, out.bbox_3857, pq,
-                        );
+                            out.raw_bytes,
+                            content_type,
+                            out.eff_fmt,
+                            resolved_jxl_kind.get().copied().flatten(),
+                            out.out_dim,
+                            out.bbox_3857,
+                            pq,
+                        )?;
                         Ok((final_bytes, content_type))
                     }
                 })

@@ -16,8 +16,9 @@ targets = ["x86_64-unknown-linux-gnu"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["gpu", "pgstac", "avif-encode"]
+default = ["gpu", "pgstac", "avif-encode", "jxl-encode"]
 avif-encode = ["cogzilla-api/avif-encode"]
+jxl-encode = ["cogzilla-api/jxl-encode"]
 gpu = ["cogzilla-api/gpu"]
 pgstac = ["cogzilla-api/pgstac"]
 

@@ -166,6 +166,7 @@ fn binary_vs_text_content_type_classification() {
         "image/tiff",
         "image/webp",
         "image/avif",
+        "image/jxl",
         "image/png; charset=binary",
         "application/octet-stream",
         "application/x-binary",

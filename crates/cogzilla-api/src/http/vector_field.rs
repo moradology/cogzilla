@@ -78,7 +78,9 @@ pub(in crate::http) fn check_output(alg: VectorAlgorithm, fmt: OutputFormat, ct:
         && match fmt {
             OutputFormat::Png | OutputFormat::RawRgba => true,
             OutputFormat::Npy => alg.glyph().is_none(),
-            OutputFormat::Webp { .. } => alg != VectorAlgorithm::WindPng,
+            OutputFormat::Webp { .. }
+            | OutputFormat::Avif { .. }
+            | OutputFormat::Jxl { .. } => alg != VectorAlgorithm::WindPng,
             OutputFormat::Jpeg { .. } => alg.is_kinematic(),
             _ => false,
         };
@@ -155,7 +157,7 @@ pub(in crate::http) fn finish_vector_field(
     let (w, h) = (grid.width as usize, grid.height as usize);
     let rotates = opts.frame.rotates(source.is_geographic());
     if let Some(style) = opts.glyph {
-        return Ok(render_glyphs(u, v, grid, halo, source, rotates, &style, fmt));
+        return Ok(render_glyphs(u, v, grid, halo, source, rotates, &style, fmt, pq.return_mask));
     }
     if rotates {
         rotate_to_earth(u, v, grid, source);
@@ -198,6 +200,8 @@ pub(in crate::http) fn finish_vector_field(
     let (fmt, ct) = match fmt {
         OutputFormat::RawRgba | OutputFormat::Png => (OutputFormat::Png, "image/png"),
         OutputFormat::Webp { .. } => (fmt, "image/webp"),
+        OutputFormat::Avif { .. } => (fmt, "image/avif"),
+        OutputFormat::Jxl { .. } => (fmt, "image/jxl"),
         _ => (fmt, "image/jpeg"),
     };
     Ok((cogzilla_tiler::encode::encode_rgba_output_colour(ow, oh, &rgba, fmt, pq.return_mask), ct))
@@ -209,7 +213,7 @@ pub(in crate::http) fn finish_vector_field(
 #[allow(clippy::too_many_arguments)]
 fn render_glyphs(
     u: &[f32], v: &[f32], grid: &GeoBox, halo: usize, source: &CrsModel, rotates: bool, style: &GlyphStyle,
-    fmt: OutputFormat,
+    fmt: OutputFormat, return_mask: bool,
 ) -> (Bytes, &'static str) {
     let (w, h) = (grid.width as usize, grid.height as usize);
     let af = &grid.affine;
@@ -238,9 +242,11 @@ fn render_glyphs(
     let (ow, oh) = (w - 2 * halo, h - 2 * halo);
     let (fmt, ct) = match fmt {
         OutputFormat::Webp { .. } => (fmt, "image/webp"),
+        OutputFormat::Avif { .. } => (fmt, "image/avif"),
+        OutputFormat::Jxl { .. } => (fmt, "image/jxl"),
         _ => (OutputFormat::Png, "image/png"),
     };
-    (cogzilla_tiler::encode::encode_rgba_output_colour(ow, oh, &rgba, fmt, true), ct)
+    (cogzilla_tiler::encode::encode_rgba_output_colour(ow, oh, &rgba, fmt, return_mask), ct)
 }
 
 /// Global index of a pixel whose left (top) edge sits `edge` pixels from the CRS origin.

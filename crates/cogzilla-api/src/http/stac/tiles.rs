@@ -15,9 +15,9 @@ use cogzilla_tiler::OutputFormat;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;
-use crate::http::array_resolve::{ArrayAsked, finalize_image_output_with_nodata, geotiff_stage_options, stac_tile_in_its_type};
+use crate::http::array_resolve::{ArrayAsked, geotiff_stage_options, stac_tile_in_its_type, try_finalize_image_output_with_nodata};
 use crate::http::band_request::resolve_resample;
-use crate::http::format::{data_band_count, default_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type};
+use crate::http::format::{data_band_count, default_band_count, geotiff_render_format, target_grid_cog, wants_scientific_jxl, wants_u16_png, widest_sample_type};
 use crate::http::ogc::{TileRequestParams, build_resolved_tile_request_for_tms, build_tile_request_for_tms, resolve_geotiff_nodata};
 use crate::http::parsing::parse_tile_path;
 use crate::http::query::ParsedQuery;
@@ -162,6 +162,7 @@ pub(super) async fn handle_tile(
             if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
                 treq.format = geotiff_render_format(treq.format, ct, &pq_stac, first_cog, &treq.style, st, all_cog);
             }
+            let jxl_kind = wants_scientific_jxl(treq.format, ct, &pq_stac, first_cog, &treq.style, st)?;
             check_stac_tile_bounds_native(
                 &engine.tiler, &r.assets, all_cog, &r.slot_epochs, &r.referenced_epochs,
                 r.footprint_mode, tms, coord, pq_stac.buffer, treq.tile_size, &ortho,
@@ -213,11 +214,11 @@ pub(super) async fn handle_tile(
                 ));
             }
             let geotiff_nodata = resolve_geotiff_nodata(&pq_stac, first_cog);
-            let (out_bytes, out_ct) = finalize_image_output_with_nodata(
-                data, ct, treq.format, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,
+            let (out_bytes, out_ct) = try_finalize_image_output_with_nodata(
+                data, ct, treq.format, jxl_kind, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,
                 pq_stac.jpeg_quality, pq_stac.return_mask, geotiff_nodata.as_deref(),
                 geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
-            );
+            )?;
             Ok((out_bytes, out_ct, auto_etag))
         }).await?;
         Ok((bytes, ct, auto_etag, extra_headers))

@@ -270,13 +270,27 @@ pub(super) fn parse_extended_param(
             }
             None => bad("expected a number"),
         },
-        "quality" if v != "lossless" => match v.parse::<f32>() {
-            Ok(qual) if qual.is_finite() => {
-                pq.webp_quality = Some(qual.clamp(1.0, 100.0));
-                pq.jpeg_quality = qual.round().clamp(1.0, 100.0) as u8;
+        "quality" => {
+            let dec = percent_decode(v);
+            let trimmed = dec.trim();
+            if trimmed.eq_ignore_ascii_case("lossless") {
+                pq.quality_lossless = true;
+                pq.webp_quality = None;
+                pq.jxl_quality = None;
+            } else {
+                match trimmed.parse::<f32>() {
+                    Ok(qual) if qual.is_finite() => {
+                        let q = qual.clamp(1.0, 100.0);
+                        let q_u8 = q.round().clamp(1.0, 100.0) as u8;
+                        pq.quality_lossless = false;
+                        pq.webp_quality = Some(q);
+                        pq.jxl_quality = Some(q);
+                        pq.jpeg_quality = q_u8;
+                    }
+                    _ => bad("expected a finite quality in 1..=100 or 'lossless'"),
+                }
             }
-            _ => bad("expected a finite quality in 1..=100 or 'lossless'"),
-        },
+        }
         "expr" | "expression" | "index" => {
             let lower = v.to_ascii_lowercase();
             let plus_is_space = EXPR_PLUS_MARKERS.iter().any(|m| lower.contains(m));
@@ -305,7 +319,7 @@ pub(super) fn parse_extended_param(
             {
                 pq.tile_format = Some(fmt);
             } else {
-                bad("unsupported tile_format (use png, webp, jpg, f32, npy, mvt, pbf, or geojson)");
+                bad("unsupported tile_format (use png, webp, jpg, avif, jxl, f32, npy, mvt, pbf, or geojson)");
             }
         }
         "orientation" => match v.to_ascii_lowercase().as_str() {

@@ -82,6 +82,8 @@ fn named_enums_display_and_from_str_roundtrip() {
         OutputFormat::Png,
         OutputFormat::Webp { quality: Some(82.0) },
         OutputFormat::Jpeg { quality: 85 },
+        #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+        OutputFormat::jxl(None, true),
         OutputFormat::RawF32,
         OutputFormat::RawF64,
         OutputFormat::Npy,

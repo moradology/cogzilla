@@ -132,6 +132,12 @@ pub fn parse_output_format_with_quality(
         "webp" => Ok(TilerOutputFormat::Raster(OutputFormat::Webp {
             quality: Some(webp_quality.unwrap_or(DEFAULT_WEBP_QUALITY)),
         })),
+        #[cfg(feature = "avif-encode")]
+        "avif" => Ok(TilerOutputFormat::Raster(OutputFormat::Avif {
+            quality: jpeg_quality.unwrap_or(cogzilla_kernel::avif::DEFAULT_AVIF_QUALITY),
+            speed: cogzilla_kernel::avif::DEFAULT_AVIF_SPEED,
+        })),
+        "jxl" if crate::JXL_ENCODE_ENABLED => Ok(TilerOutputFormat::Raster(OutputFormat::jxl(webp_quality, webp_quality.is_none()))),
         "npy" => Ok(TilerOutputFormat::Raster(OutputFormat::Npy)),
         "tif" | "tiff" | "geotiff" => Ok(TilerOutputFormat::GeoTiff(Default::default())),
         "mvt" => Ok(TilerOutputFormat::Mvt),

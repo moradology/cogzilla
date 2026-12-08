@@ -22,6 +22,8 @@ expression: "xml_document(&temp,\n&format!(\"/cog/wms?SERVICE=WMS&VERSION=1.3.0&
         <Format>image/png</Format>
         <Format>image/jpeg</Format>
         <Format>image/webp</Format>
+        <Format>image/avif</Format>
+        <Format>image/jxl</Format>
         <Format>image/tiff</Format>
         <DCPType><HTTP><Get><OnlineResource xlink:type="simple" xlink:href="http://SERVER/cog/wms?url=FIXTURES/synth_sat_utm10n_rgb.tif&amp;"/></Get></HTTP></DCPType>
       </GetMap>

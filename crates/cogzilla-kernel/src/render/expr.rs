@@ -296,7 +296,12 @@ pub fn render_sar_rgb<const N: usize>(
                 }
             })
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             super::rgb::encode_packed_rgb_rows::<N, true>(style.format, |py, row_rgba| {
                 for_each_pixel_in_row(plan, py, |px, u, v| {
                     let (r, g, b) = sample_pair(u, v);

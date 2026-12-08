@@ -1134,3 +1134,154 @@ async fn numeric_first_only_opens_scenes_needed_for_coverage() {
         assert_eq!(opened, expected_opens);
     }
 }
+
+#[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn planes_tile_routes_scientific_jxl_for_u16_f32_and_rejects_wide_types() {
+    use cogzilla_codec::{BlockLayout, ByteOrder, Compression, PlanarConfig, Predictor};
+    use cogzilla_proj::{TileCoord, tile_bounds_3857};
+
+    let make_layout = |w: u32, h: u32, spp: u16, st: SampleType| BlockLayout {
+        tile_width: w,
+        tile_height: h,
+        sample_type: st,
+        samples_per_pixel: spp,
+        planar_config: PlanarConfig::Chunky,
+        compression: Compression::Jxl,
+        predictor: Predictor::None,
+        byte_order: ByteOrder::Little,
+        photometric: if spp >= 3 { 2 } else { 1 },
+        extra_samples: Vec::new(),
+        jpeg_tables: None,
+        is_stripped: false,
+        ycbcr: None,
+    };
+
+    let (west, south, east, north) = tile_bounds_3857(TileCoord { z: 0, x: 0, y: 0 });
+    let bbox = [west, south, east, north];
+    let mem = MemoryByteStore::new();
+    let uri_u16 = "mem://jxl_planes/u16_2b.tif";
+    let uri_f32 = "mem://jxl_planes/f32_1b.tif";
+    let uri_f64 = "mem://jxl_planes/f64_1b.tif";
+    mem.insert(
+        uri_u16,
+        make_typed_cog(2, 4, 4, bbox, 3857, SampleType::Uint16, None, |b, x, y| {
+            f64::from(1000 + (b as u32) * 500 + y * 10 + x)
+        }),
+    );
+    mem.insert(
+        uri_f32,
+        make_typed_cog(1, 4, 4, bbox, 3857, SampleType::Float32, None, |_, x, y| {
+            -12.5 + f64::from(x) * 1.25 + f64::from(y) * 0.5
+        }),
+    );
+    mem.insert(
+        uri_f64,
+        make_typed_cog(1, 4, 4, bbox, 3857, SampleType::Float64, None, |_, x, y| {
+            f64::from(x + y) + 0.123_456_789_012_3
+        }),
+    );
+    let tiler = TilerContext::new(mem, 0);
+
+    // 1. 2-band Uint16 scientific lossless `.jxl` (before `paint_bands` -> 2 exact Uint16 planes!)
+    let pt_2b = make_planes_tile(
+        vec![AssetSpec {
+            name: "data".into(),
+            indexes: Some(vec![1, 2]),
+            expression: None,
+        }],
+        Window::Tile(make_tile_request(0, 0, 0, 4, false)),
+    );
+    let mut look_sci = default_look();
+    look_sci.asked = Some((
+        OutputFormat::jxl(None, true),
+        "image/jxl",
+    ));
+    let (jxl_u16, ct_u16) = pt_2b
+        .picture(
+            &tiler,
+            &[vec![uri_u16.into()]],
+            4,
+            4,
+            &look_sci,
+            |st, _| st,
+        )
+        .await
+        .expect("PlanesTile 2-band Uint16 scientific JXL");
+    assert_eq!(ct_u16, "image/jxl");
+    assert_eq!(&jxl_u16[..2], &[0xFF, 0x0A]);
+    let dec_u16 = cogzilla_codec::jxl::decode_jxl_tile(
+        &jxl_u16,
+        &make_layout(4, 4, 2, SampleType::Uint16),
+        4,
+        2,
+        None,
+    )
+    .unwrap();
+    assert_eq!(dec_u16[0].data.as_u16_slice().unwrap()[0], 1000);
+    assert_eq!(dec_u16[1].data.as_u16_slice().unwrap()[0], 1500);
+
+    // 2. 1-band Float32 scientific lossless `.jxl` -> Level 10 ISOBMFF container + exact Float32
+    let pt_1b = make_planes_tile(
+        vec![AssetSpec {
+            name: "data".into(),
+            indexes: Some(vec![1]),
+            expression: None,
+        }],
+        Window::Tile(make_tile_request(0, 0, 0, 4, false)),
+    );
+    let (jxl_f32, _) = pt_1b
+        .picture(
+            &tiler,
+            &[vec![uri_f32.into()]],
+            4,
+            4,
+            &look_sci,
+            |st, _| st,
+        )
+        .await
+        .expect("PlanesTile 1-band Float32 scientific JXL");
+    assert!(jxl_f32.starts_with(b"\x00\x00\x00\x0CJXL \r\n\x87\n"));
+    let dec_f32 = cogzilla_codec::jxl::decode_jxl_tile(
+        &jxl_f32,
+        &make_layout(4, 4, 1, SampleType::Float32),
+        4,
+        1,
+        None,
+    )
+    .unwrap();
+    assert_eq!(dec_f32[0].data.as_f32_slice().unwrap()[0], -12.5f32);
+
+    // 3. Wide Float64 unstyled lossless `.jxl` returns 400 BadRequest instead of narrowing.
+    let err_wide = pt_1b
+        .picture(
+            &tiler,
+            &[vec![uri_f64.into()]],
+            4,
+            4,
+            &look_sci,
+            |st, _| st,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_wide, crate::TilerError::BadRequest(_)));
+
+    // 4. `Accept: image/jxl` negotiated visual intent renders 8-bit visual JXL even on Float64.
+    let mut look_neg = default_look();
+    look_neg.asked = Some((
+        OutputFormat::jxl(None, true).visual_jxl(),
+        "image/jxl",
+    ));
+    let (jxl_vis, _) = pt_1b
+        .picture(
+            &tiler,
+            &[vec![uri_f64.into()]],
+            4,
+            4,
+            &look_neg,
+            |st, _| st,
+        )
+        .await
+        .expect("Accept-negotiated visual JXL on Float64");
+    assert_eq!(&jxl_vis[..2], &[0xFF, 0x0A]);
+}

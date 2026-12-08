@@ -16,7 +16,7 @@ use crate::http::geo::{bbox_to_wgs84, coord_to_lonlat};
 use crate::http::mosaic_composite::{MosaicCompositeTarget, render_mosaic_scenes_bbox_composite};
 use crate::http::mosaic_render::{prepare_mosaic_pq, prepare_mosaic_tile_format, render_mosaic_scenes_styled_with_coverage, validate_mosaic_tile_params};
 use crate::http::ogc::{TileRequestParams, apply_point_filters, build_tile_request, build_wmts_params, lookup_tms_or_404, ogc_tileset_resp, ogc_tilesets_list_resp, strip_null_object_fields};
-use crate::http::parsing::{apply_info_bounds_crs, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, resolve_input_bbox, resolve_zoom_range};
+use crate::http::parsing::{apply_info_bounds_crs, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_point_coord, parse_pq_ext_format, parse_u32_like, parse_u8_like, parse_y_scale_ext, resolve_input_bbox, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_first_mosaic_cog, plain_resp, read_feature_polygon_mask, read_limited_body};
 use crate::http::responses::{MosaicResponseMeta, attach_tile_geo_headers, error_to_http_response, json_error_resp, to_http_response, to_http_response_cached};
@@ -239,6 +239,18 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
             auto_fmt, pq.urls.len() > 1,
         ).await;
         let (ts, fmt) = (treq.tile_size, treq.format);
+        let eff_st = headers
+            .as_ref()
+            .and_then(|h| h.sample_types().resolve())
+            .unwrap_or(st);
+        let jxl_kind = crate::http::format::wants_scientific_jxl(
+            fmt,
+            ct,
+            pq,
+            Some(&first_cog),
+            &treq.style,
+            eff_st,
+        )?;
         let wm = cogzilla_tiler::lookup_tms("WebMercatorQuad")
             .ok_or_else(|| TilerError::BadRequest("unsupported TMS 'WebMercatorQuad'".into()))?;
         let TileGridPlan { out_dim, out_bbox: buf_bbox, .. } = build_tile_geobox(wm, "WebMercatorQuad", z, x, y, ts, pq.buffer)?;
@@ -246,13 +258,14 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         let b = render_mosaic_scenes_styled_with_coverage(
             engine, &scenes, treq, pq, first_cog.index.color_map.is_some(), true, false, &mut failed, headers.as_ref(), None,
         ).await?.bytes;
-        Ok(tiles::finalize_mosaic_tile_output(
+        tiles::finalize_mosaic_tile_output(
             engine,
             pq,
             b,
             tiles::MosaicTileFinalizeSpec {
                 ct,
                 fmt,
+                jxl_kind,
                 auto_fmt,
                 out_dim,
                 buf_bbox,
@@ -263,7 +276,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
                 headers: headers.as_ref(),
             },
         )
-        .await)
+        .await
     }).await;
 
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
@@ -299,7 +312,7 @@ async fn composite_and_attach(
     meta: &mut MosaicResponseMeta,
 ) -> Result<(Bytes, &'static str), TilerError> {
     let MosaicCompositeReq { out_bbox, dst_crs, dst_epsg, out_w, out_h, mask, ext, last_seg } = *req;
-    let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+    let (fmt, ct) = parse_pq_ext_format(ext, pq)?;
     let (data, used, failed) = render_mosaic_scenes_bbox_composite(
         engine,
         scenes,

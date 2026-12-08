@@ -204,6 +204,15 @@ impl std::str::FromStr for ResampleMode {
     }
 }
 
+/// What a `.jxl` request may become, decided once when the format is parsed or negotiated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JxlIntent {
+    /// Explicit lossless `.jxl`: unstyled non-`uint8` data is served as bit-exact scientific JXL.
+    Scientific,
+    /// `Accept`-negotiated or lossy `quality=`: always 8-bit visual RGB(A).
+    Visual,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OutputFormat {
     Png,
@@ -214,6 +223,13 @@ pub enum OutputFormat {
     /// AVIF (AV1 still image; `quality` `1..=100`, default `65`; rav1e `speed` `1..=10`,
     /// default `8`). Encodes only with the `avif-encode` feature.
     Avif { quality: u8, speed: u8 },
+    /// JPEG-XL (`image/jxl`; `lossless: true` or near-lossless `quality` `1.0..=100.0`).
+    /// Encodes only with the `jxl-encode` feature on non-`wasm32` targets.
+    Jxl {
+        quality: Option<f32>,
+        lossless: bool,
+        intent: JxlIntent,
+    },
     RawF32,
     /// Raw CHW little-endian `f64` array (`8` bytes/sample), used for unstyled wide-dtype GeoTIFFs.
     RawF64,
@@ -226,12 +242,41 @@ pub enum OutputFormat {
 }
 
 impl OutputFormat {
+    /// JPEG-XL output; lossless requests ask for scientific output, lossy ones stay visual.
+    pub const fn jxl(quality: Option<f32>, lossless: bool) -> Self {
+        Self::Jxl {
+            quality,
+            lossless,
+            intent: if lossless {
+                JxlIntent::Scientific
+            } else {
+                JxlIntent::Visual
+            },
+        }
+    }
+
+    /// Restrict a JPEG-XL format to visual output (used for `Accept`-negotiated responses).
+    #[must_use]
+    pub const fn visual_jxl(self) -> Self {
+        match self {
+            Self::Jxl {
+                quality, lossless, ..
+            } => Self::Jxl {
+                quality,
+                lossless,
+                intent: JxlIntent::Visual,
+            },
+            other => other,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Png => "png",
             Self::Webp { .. } => "webp",
             Self::Jpeg { .. } => "jpeg",
             Self::Avif { .. } => "avif",
+            Self::Jxl { .. } => "jxl",
             Self::RawF32 => "raw_f32",
             Self::RawF64 => "raw_f64",
             Self::Npy => "npy",
@@ -260,13 +305,15 @@ impl std::str::FromStr for OutputFormat {
                 quality: crate::avif::DEFAULT_AVIF_QUALITY,
                 speed: crate::avif::DEFAULT_AVIF_SPEED,
             }),
+            #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+            "jxl" => Ok(Self::jxl(None, true)),
             "raw_f32" => Ok(Self::RawF32),
             "raw_f64" => Ok(Self::RawF64),
             "npy" => Ok(Self::Npy),
             "npy_f64" => Ok(Self::NpyF64),
             "raw_rgba" => Ok(Self::RawRgba),
             _ => Err(cogzilla_raster::ParseEnumError(format!(
-                "unknown output format '{s}' (expected one of: png, webp, jpeg, avif, raw_f32, raw_f64, npy, npy_f64, raw_rgba)"
+                "unknown output format '{s}' (expected one of: png, webp, jpeg, avif, jxl, raw_f32, raw_f64, npy, npy_f64, raw_rgba)"
             ))),
         }
     }
@@ -1823,6 +1870,7 @@ pub fn empty_tile_bytes(tile_size: u32, format: OutputFormat, num_bands: usize) 
         OutputFormat::Webp { .. } => empty_transparent_webp(tile_size),
         OutputFormat::Jpeg { .. } => empty_black_jpeg(tile_size),
         OutputFormat::Avif { .. } => crate::avif::empty_transparent_avif(tile_size),
+        OutputFormat::Jxl { .. } => crate::jxl::empty_transparent_jxl(tile_size),
         OutputFormat::RawF64 => {
             let count = (tile_size as usize) * (tile_size as usize) * num_bands;
             let mut buf = BytesMut::with_capacity(count * 8);
@@ -1908,6 +1956,9 @@ pub(super) fn encode_rgba_or_rgb_tail_wh(
             OutputFormat::Avif { quality, speed } => {
                 crate::avif::encode_avif_rgb(width, height, buf, quality, speed)
             }
+            OutputFormat::Jxl { quality, lossless, .. } => {
+                crate::jxl::encode_jxl_rgb(width, height, buf, quality, lossless)
+            }
             OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
             _ => unreachable!(),
         }
@@ -1917,6 +1968,9 @@ pub(super) fn encode_rgba_or_rgb_tail_wh(
             OutputFormat::Webp { quality } => encode_webp_rgba(width, height, buf, quality),
             OutputFormat::Avif { quality, speed } => {
                 crate::avif::encode_avif_rgba(width, height, buf, quality, speed)
+            }
+            OutputFormat::Jxl { quality, lossless, .. } => {
+                crate::jxl::encode_jxl_rgba(width, height, buf, quality, lossless)
             }
             OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
             _ => unreachable!(),
@@ -1990,6 +2044,9 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
         OutputFormat::Avif { quality, speed } => {
             crate::avif::encode_avif_rgba(size, size, rgba, quality, speed)
         }
+        OutputFormat::Jxl { quality, lossless, .. } => {
+            crate::jxl::encode_jxl_rgba(size, size, rgba, quality, lossless)
+        }
         OutputFormat::RawRgba | OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
             Bytes::copy_from_slice(rgba)
         }
@@ -2053,6 +2110,9 @@ pub fn encode_grey_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: O
         OutputFormat::Jpeg { quality } => {
             let grey: Vec<u8> = rgba.chunks_exact(4).take(n * n).map(luma).collect();
             crate::jpeg_fast::encode_jpeg_gray(size, size, &grey, quality)
+        }
+        OutputFormat::Jxl { quality, lossless, .. } => {
+            crate::jxl::encode_jxl_grey_rgba(size, size, rgba, all_opaque, quality, lossless)
         }
         _ => encode_rgba_tile(rgba, size, all_opaque, format),
     }

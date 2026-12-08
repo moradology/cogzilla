@@ -177,7 +177,10 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         && method != Selection::First
         && (matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy)
             || ct == GEOTIFF_CONTENT_TYPE
-            || (ct == "image/png" && !opts.unscale && !opts.has_custom_colormap && opts.color_formula.is_none()))
+            || (matches!(ct, "image/png" | "image/jxl")
+                && !opts.unscale
+                && !opts.has_custom_colormap
+                && opts.color_formula.is_none()))
     {
         Some(MosaicHeaders::scan(tiler, scenes.iter().flatten().cloned().collect(), &[], false).await)
     } else {
@@ -562,17 +565,19 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 && ct != GEOTIFF_CONTENT_TYPE
                 && ct != "image/png"
             {
-                return Ok((
-                    cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
-                        raw,
-                        out_nb,
-                        out_h,
-                        out_w,
-                        opts.return_mask,
-                    ),
-                    used_assets,
-                    failed_assets,
-                ));
+                let npy = cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+                    raw,
+                    out_nb,
+                    out_h,
+                    out_w,
+                    opts.return_mask,
+                );
+                let out = if ct == "image/jxl" {
+                    wrap_output(npy, OutputFormat::Npy, true)
+                } else {
+                    npy
+                };
+                return Ok((out, used_assets, failed_assets));
             }
             let wrap_fmt = if ct == "image/png" && matches!(final_fmt, OutputFormat::Npy) {
                 OutputFormat::RawF32

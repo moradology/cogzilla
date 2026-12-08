@@ -16,13 +16,15 @@ features = ["full-codecs", "vector", "expr-vm"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode", "avif-encode", "vector", "expr-vm"]
+default = ["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode", "avif-encode", "jxl-encode", "vector", "expr-vm"]
 c-codecs = ["cogzilla-codec/c-codecs", "dep:libdeflater", "dep:libwebp-sys"]
 mozjpeg = ["dep:mozjpeg"]
 jpeg-encode = ["dep:jpeg-encoder"]
 webp-encode = ["dep:image-webp"]
 # Pure-Rust AV1 still-image encoder (rav1e, no asm/threads); never enabled for wasm/lambda.
 avif-encode = ["dep:ravif"]
+# Pure-Rust Modular JPEG-XL encoder; never enabled for wasm.
+jxl-encode = ["cogzilla-codec/jxl-encode"]
 deflate = ["cogzilla-codec/deflate"]
 zstd = ["cogzilla-codec/zstd"]
 jpeg = ["cogzilla-codec/jpeg"]

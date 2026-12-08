@@ -104,6 +104,8 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
             | OutputFormat::NpyF64
             | OutputFormat::Png
             | OutputFormat::Webp { .. }
+            | OutputFormat::Avif { .. }
+            | OutputFormat::Jxl { .. }
             | OutputFormat::Jpeg { .. }
             | OutputFormat::RawRgba
     ) {
