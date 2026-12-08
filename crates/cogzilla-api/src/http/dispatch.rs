@@ -820,6 +820,24 @@ where
     let raw_query: &str = normalized_query.as_deref().unwrap_or(raw_query_orig);
     #[cfg(not(feature = "pgstac"))]
     let raw_query: &str = raw_query_orig;
+    // Opt-in `Accept` negotiation: an extensionless tile with no `format` picks AVIF/WebP only
+    // when explicitly accepted; the cache key (built from `path`) is salted with the winner.
+    let negotiable = engine.accept_negotiation()
+        && pq.format_param.is_none()
+        && crate::http::accept::is_negotiable_tile_path(&segs);
+    let salted_path;
+    let path = match negotiable
+        .then(|| crate::http::accept::joined_accept(req.headers()))
+        .flatten()
+        .and_then(|a| crate::http::accept::negotiate(&a))
+    {
+        Some(fmt) => {
+            pq.format_param = Some(fmt.to_string());
+            salted_path = format!("{path}|accept={fmt}");
+            salted_path.as_str()
+        }
+        None => path,
+    };
     if is_viewshed_route(&segs) {
         // `/cog/viewshed` reads `radius` as metres, not as the 1..=64 algorithm pixel radius.
         pq.errors.retain(|e| e.param.as_deref() != Some("radius"));
@@ -877,6 +895,9 @@ where
         pgstac_item_extent,
     };
     let mut resp = dispatch_family_route(req_ctx, method, &segs, pq, req_family, stac_ctx, req).await;
+    if negotiable {
+        resp.headers_mut().append(hyper::header::VARY, HeaderValue::from_static("Accept"));
+    }
     if host_and_prefix.is_some() {
         append_host_vary(resp.headers_mut(), engine);
     }

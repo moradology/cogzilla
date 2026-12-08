@@ -359,8 +359,8 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     let dispatch_mode = match format {
         OutputFormat::RawF32 | OutputFormat::RawF64 => DispatchMode::Float(OutputFormat::RawF32),
         OutputFormat::Npy | OutputFormat::NpyF64 => DispatchMode::Float(OutputFormat::Npy),
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. }
-        | OutputFormat::RawRgba => DispatchMode::Rgba,
+        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Avif { .. }
+        | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => DispatchMode::Rgba,
     };
     let render_cpu = move |probe: &cogzilla_rt::work::CancelProbe,
                            coord_map: BboxCoordMap,

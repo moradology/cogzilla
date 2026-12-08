@@ -377,8 +377,8 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
             verb_label: &format!("Render {tag}"),
             path_base: &tile_xyz_path(Some(TMS_DESC)),
             query: &tile_q,
-            fmt_override_desc: "Output image format override (png, jpg, webp, tif, npy)",
-            fmt_path_desc: "Output image format (png, jpg, webp, tif, npy)",
+            fmt_override_desc: "Output image format override (png, jpg, webp, avif, tif, npy)",
+            fmt_path_desc: "Output image format (png, jpg, webp, avif, tif, npy)",
         },
     );
 
@@ -565,8 +565,8 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
                 verb_label: "Serve or dynamically render PMTiles",
                 path_base: &tile_xyz_path(tms_desc),
                 query: &tile_q,
-                fmt_override_desc: "Output tile format override (png, jpg, webp, tif, npy, mvt, pbf)",
-                fmt_path_desc: "Output tile format (png, jpg, webp, tif, npy, mvt, pbf)",
+                fmt_override_desc: "Output tile format override (png, jpg, webp, avif, tif, npy, mvt, pbf)",
+                fmt_path_desc: "Output tile format (png, jpg, webp, avif, tif, npy, mvt, pbf)",
             },
         );
     }

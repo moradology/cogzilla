@@ -48,6 +48,8 @@ pub struct EngineBootConfig {
     /// Whether to disable all HTML UI pages (`/`, `/docs`, `*/map.html`, `*/viewer`, etc.),
     /// returning `404 Not Found` while keeping JSON/API/raster routes active (default `false`).
     pub disable_html_ui: bool,
+    /// Whether extensionless tile requests negotiate AVIF/WebP from `Accept` (default `false`).
+    pub accept_negotiation: bool,
     /// Base cross-request remote range coalescing idle window in ms (`0` disables; server default `3`).
     pub range_coalesce_ms: u64,
     /// Maximum adaptive cross-request remote range coalescing hold window in ms (server default `10`).
@@ -523,6 +525,7 @@ pub struct TileEngine {
     trust_proxy_headers: bool,
     public_url: Option<String>,
     disable_html_ui: bool,
+    accept_negotiation: bool,
 }
 
 impl std::fmt::Debug for TileEngine {
@@ -544,6 +547,7 @@ impl std::fmt::Debug for TileEngine {
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("public_url", &self.public_url)
             .field("disable_html_ui", &self.disable_html_ui)
+            .field("accept_negotiation", &self.accept_negotiation)
             .finish_non_exhaustive()
     }
 }
@@ -616,6 +620,7 @@ impl TileEngine {
             trust_proxy_headers: false,
             public_url: None,
             disable_html_ui: false,
+            accept_negotiation: false,
         }
     }
 
@@ -742,6 +747,18 @@ impl TileEngine {
         self.disable_html_ui
     }
 
+    /// Configure `Accept`-header format negotiation for extensionless tile routes (default `false`).
+    pub fn with_accept_negotiation(mut self, enabled: bool) -> Self {
+        self.accept_negotiation = enabled;
+        self
+    }
+
+    /// Whether extensionless tile routes negotiate AVIF/WebP from `Accept`.
+    #[inline]
+    pub fn accept_negotiation(&self) -> bool {
+        self.accept_negotiation
+    }
+
     /// Returns the active GPU backend when the `gpu` feature is enabled and hardware initialized,
     /// or `None` on CPU-only builds / hosts without a usable GPU.
     #[inline]
@@ -830,7 +847,8 @@ impl TileEngine {
             )
             .with_trust_proxy_headers(cfg.trust_proxy_headers)
             .with_public_url(cfg.public_url)
-            .with_disable_html_ui(cfg.disable_html_ui),
+            .with_disable_html_ui(cfg.disable_html_ui)
+            .with_accept_negotiation(cfg.accept_negotiation),
         )
     }
 
