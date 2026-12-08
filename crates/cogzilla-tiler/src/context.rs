@@ -548,6 +548,8 @@ pub struct TilerContext<S: CogBlockStore> {
     pub raw_block_cache: Arc<RawBlockCache>,
     cog_cache: BoundedLruMap<String, Arc<OpenedCog>>,
     crs_cache: BoundedLruMap<u64, Arc<CrsModel>>,
+    /// Horizontal datum shift grids attached to COG CRS models by source EPSG (#789).
+    shift_grids: Arc<crate::shift_grid::ShiftGridRegistry>,
     pub auto_rescale_cache: Arc<crate::auto_rescale::AutoRescaleCache>,
     #[cfg(feature = "zarr")]
     pub zarr_caches: Arc<crate::zarr::ZarrCaches>,
@@ -697,6 +699,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             raw_block_cache,
             cog_cache: BoundedLruMap::new(MAX_COG_CACHE_ENTRIES),
             crs_cache: BoundedLruMap::new(MAX_CRS_CACHE_ENTRIES),
+            shift_grids: Arc::default(),
             auto_rescale_cache: Arc::new(crate::auto_rescale::AutoRescaleCache::new()),
             #[cfg(feature = "zarr")]
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
@@ -761,6 +764,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                 Arc::clone(&self.working_mem);
             self.pmtiles = Arc::new(state);
         }
+        self
+    }
+
+    /// Use `grids` to bridge matching COG source datums to WGS84 (#789). Call before sharing.
+    pub fn with_shift_grids(mut self, grids: Arc<crate::shift_grid::ShiftGridRegistry>) -> Self {
+        self.shift_grids = grids;
         self
     }
 
@@ -1213,7 +1222,8 @@ impl<S: CogBlockStore> TilerContext<S> {
         let crs = Arc::new(if !cog.index.has_geo_transform() && cog.index.rpc.is_some() {
             CrsModel::Geographic
         } else {
-            CrsModel::from_geo_keys(&cog.index.geo_keys)?
+            let gk = &cog.index.geo_keys;
+            self.shift_grids.attach(CrsModel::from_geo_keys(gk)?, gk)
         });
         self.crs_cache.insert(cog.id, Arc::clone(&crs));
         Ok(crs)

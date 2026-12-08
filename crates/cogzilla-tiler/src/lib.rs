@@ -167,6 +167,7 @@ pub mod contours;
 pub mod dispatch;
 pub mod encode;
 pub mod geo;
+pub mod shift_grid;
 pub mod metadata;
 #[cfg(feature = "mosaic")]
 pub mod mosaic;
