@@ -72,15 +72,27 @@ fn dump_parquet_file(path: &str) -> Result<Value, Box<dyn Error>> {
     let file = ParquetFile::from_slice(&bytes)?;
     let meta = file.metadata();
 
-    let scalar_leaves: Vec<_> = meta
-        .leaves
-        .iter()
-        .filter(|leaf| leaf.max_rep_level == 0)
-        .collect();
+    let mut scalar_leaves = Vec::new();
+    let mut skipped_columns = Vec::new();
+    for leaf in &meta.leaves {
+        if leaf.max_rep_level > 0 {
+            continue;
+        }
+        if leaf.physical_type == PhysicalType::Int96 {
+            skipped_columns.push(json!({
+                "name": leaf.path.join("."),
+                "physical_type": physical_type_label(leaf.physical_type),
+                "reason": "INT96 is unsupported by cogzilla-parquet",
+            }));
+            continue;
+        }
+        scalar_leaves.push(leaf);
+    }
 
+    let initial_cap = meta.num_rows.clamp(0, 4096) as usize;
     let mut column_values: Vec<Vec<Value>> = scalar_leaves
         .iter()
-        .map(|_| Vec::with_capacity(meta.num_rows.max(0) as usize))
+        .map(|_| Vec::with_capacity(initial_cap))
         .collect();
 
     let path_refs: Vec<Vec<&str>> = scalar_leaves
@@ -171,6 +183,7 @@ fn dump_parquet_file(path: &str) -> Result<Value, Box<dyn Error>> {
         "num_rows": meta.num_rows,
         "num_row_groups": meta.row_groups.len(),
         "columns": cols_json,
+        "skipped_columns": skipped_columns,
     }))
 }
 

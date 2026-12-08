@@ -827,21 +827,22 @@ async fn run_py_bytestore_empty_object_conformance(store: &PyByteStore, empty_ur
     assert_eq!(batch.len(), 3);
     assert!(batch.iter().all(|b| b.is_empty()));
 
-    if let Some(suf0) = store
+    let suf0 = store
         .get_suffix(empty_uri, 0)
         .await
-        .expect("get_suffix(empty, 0) should succeed")
-    {
+        .expect("get_suffix(empty, 0) should succeed");
+    if let Some(suf0) = suf0 {
         assert!(suf0.bytes.is_empty());
+        assert_eq!(suf0.total_size, Some(0));
     }
-    if let Some(suf16) = store
+
+    let suf16 = store
         .get_suffix(empty_uri, 16)
         .await
         .expect("get_suffix(empty, 16) should succeed")
-    {
-        assert!(suf16.bytes.is_empty());
-        assert_eq!(suf16.total_size, Some(0));
-    }
+        .expect("both MemoryByteStore and local CogStore return Some for get_suffix(empty, 16)");
+    assert!(suf16.bytes.is_empty());
+    assert_eq!(suf16.total_size, Some(0));
 
     let capped0 = store
         .get_bytes_capped(empty_uri, 0)

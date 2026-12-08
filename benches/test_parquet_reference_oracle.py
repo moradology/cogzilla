@@ -24,8 +24,53 @@ class ParquetOracleComparisonTests(unittest.TestCase):
         b = 9_007_199_254_740_993  # 2^53 + 1 (identical in f64!)
         self.assertTrue(oracle.values_equal(a, a))
         self.assertFalse(oracle.values_equal(a, b))
+        # Negative control: int vs float must NEVER match (prevents f64 rounding masking wide ints).
+        self.assertFalse(oracle.values_equal(b, float(a)))
+        self.assertFalse(oracle.values_equal(1, 1.0))
         self.assertTrue(oracle.values_equal((1 << 64) - 1, (1 << 64) - 1))
         self.assertFalse(oracle.values_equal((1 << 64) - 1, (1 << 64) - 2))
+
+    def test_strict_pairing_rejects_count_and_name_mismatches(self) -> None:
+        p1, p2 = Path("/tmp/a.parquet"), Path("/tmp/b.parquet")
+        with self.assertRaises(AssertionError):
+            oracle.pair_parquet_dumps([p1, p2], [{"path": str(p1)}])
+        with self.assertRaises(AssertionError):
+            oracle.pair_parquet_dumps([p1], [{"path": str(p2)}])
+        self.assertEqual(
+            len(oracle.pair_parquet_dumps([p1], [{"path": str(p1)}])),
+            1,
+        )
+
+        q1, q2 = {"name": "q1"}, {"name": "q2"}
+        with self.assertRaises(AssertionError):
+            oracle.pair_geoparquet_results([q1, q2], [{"name": "q1"}])
+        with self.assertRaises(AssertionError):
+            oracle.pair_geoparquet_results([q1], [{"name": "q2"}])
+        self.assertEqual(
+            len(oracle.pair_geoparquet_results([q1], [{"name": "q1"}])),
+            1,
+        )
+
+    def test_compare_parquet_dumps_requires_supported_columns_and_matches_skipped(self) -> None:
+        empty_cols = {
+            "num_rows": 2,
+            "num_row_groups": 1,
+            "columns": [],
+            "skipped_columns": [{"name": "ts_int96", "physical_type": "INT96"}],
+        }
+        errs = oracle.compare_parquet_dumps(empty_cols, empty_cols)
+        self.assertTrue(any("no supported columns" in e for e in errs))
+
+        with_skipped = {
+            "num_rows": 2,
+            "num_row_groups": 1,
+            "columns": [{"name": "id", "physical_type": "INT32", "values": [1, 2]}],
+            "skipped_columns": [{"name": "ts_int96", "physical_type": "INT96"}],
+        }
+        self.assertEqual(oracle.compare_parquet_dumps(with_skipped, with_skipped), [])
+        mismatched_skipped = {**with_skipped, "skipped_columns": []}
+        errs_skip = oracle.compare_parquet_dumps(with_skipped, mismatched_skipped)
+        self.assertTrue(any("skipped_columns mismatch" in e for e in errs_skip))
 
     def test_nan_inf_null_and_bytes_canonicalization(self) -> None:
         self.assertTrue(oracle.values_equal(float("nan"), {"__float__": "NaN"}))

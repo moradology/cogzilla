@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use cogzilla_catalog::{
     CatalogQuery, GeoparquetCatalog, GeoparquetOptions, SceneCatalog, wgs84_bbox_to_3857,
 };
-use cogzilla_io::{ByteStore, Bytes, IoError, MemoryByteStore, RangeResponse};
+use cogzilla_io::{ByteStore, Bytes, IoError, MemoryByteStore, RangeResponse, RemoteValidator, TileByteReq};
 use cogzilla_parquet::ParquetFile;
 use serde_json::{Value, json};
 
@@ -31,6 +31,12 @@ impl RecordingByteStore {
 
     fn insert(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
         self.inner.insert(uri, bytes);
+    }
+
+    fn record_range(&self, offset: u64, len: u64) {
+        if let Ok(mut g) = self.ranges.lock() {
+            g.push((offset, len));
+        }
     }
 
     fn clear_ranges(&self) {
@@ -54,10 +60,48 @@ impl ByteStore for RecordingByteStore {
         offset: u64,
         len: u64,
     ) -> Result<RangeResponse, IoError> {
-        if let Ok(mut g) = self.ranges.lock() {
-            g.push((offset, len));
-        }
+        self.record_range(offset, len);
         self.inner.get_range(uri, offset, len).await
+    }
+
+    async fn get_range_validated(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+        validator: Option<&RemoteValidator>,
+    ) -> Result<RangeResponse, IoError> {
+        self.record_range(offset, len);
+        self.inner
+            .get_range_validated(uri, offset, len, validator)
+            .await
+    }
+
+    async fn get_ranges(
+        &self,
+        uri: &str,
+        reqs: &[TileByteReq],
+        max_concurrency: usize,
+    ) -> Result<Vec<Bytes>, IoError> {
+        for req in reqs {
+            self.record_range(req.offset, u64::from(req.len));
+        }
+        self.inner.get_ranges(uri, reqs, max_concurrency).await
+    }
+
+    async fn get_ranges_validated(
+        &self,
+        uri: &str,
+        reqs: &[TileByteReq],
+        max_concurrency: usize,
+        validator: Option<&RemoteValidator>,
+    ) -> Result<Vec<Bytes>, IoError> {
+        for req in reqs {
+            self.record_range(req.offset, u64::from(req.len));
+        }
+        self.inner
+            .get_ranges_validated(uri, reqs, max_concurrency, validator)
+            .await
     }
 
     async fn get_suffix(
@@ -65,7 +109,14 @@ impl ByteStore for RecordingByteStore {
         uri: &str,
         suffix_len: u64,
     ) -> Result<Option<RangeResponse>, IoError> {
-        self.inner.get_suffix(uri, suffix_len).await
+        let resp = self.inner.get_suffix(uri, suffix_len).await?;
+        if let Some(ref r) = resp
+            && let Some(total) = r.total_size
+        {
+            let len = r.bytes.len() as u64;
+            self.record_range(total.saturating_sub(len), len);
+        }
+        Ok(resp)
     }
 
     async fn get_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
@@ -73,7 +124,9 @@ impl ByteStore for RecordingByteStore {
     }
 
     async fn get_bytes_capped(&self, uri: &str, max_bytes: usize) -> Result<Bytes, IoError> {
-        self.inner.get_bytes_capped(uri, max_bytes).await
+        let bytes = self.inner.get_bytes_capped(uri, max_bytes).await?;
+        self.record_range(0, bytes.len() as u64);
+        Ok(bytes)
     }
 
     fn store_id(&self) -> u64 {

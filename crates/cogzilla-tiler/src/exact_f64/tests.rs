@@ -1395,6 +1395,7 @@ async fn f64_resampling_kernels_and_int32_uint32_npy_rounding_and_masks() {
             // For 4x4 -> 8x8 pixel-center mapping u = (x + 0.5) * 0.5 - 0.5 = 0.5*x - 0.25,
             // interior pixel (row=3, col=3) maps to (u=1.25, v=1.25):
             // f(1.25, 1.25) = 4*1.25 + 1.25 + 1 = 7.25; (row=4, col=4) -> (1.75, 1.75) -> 9.75.
+            // Off-diagonal checks (row=3, col=4) -> 7.75 and (row=4, col=3) -> 9.25 fail on transpose.
             assert!(
                 (up[3 * 8 + 3] - 7.25).abs() < 1e-9,
                 "bilinear interior (3,3) expected 7.25, got {}",
@@ -1404,6 +1405,16 @@ async fn f64_resampling_kernels_and_int32_uint32_npy_rounding_and_masks() {
                 (up[4 * 8 + 4] - 9.75).abs() < 1e-9,
                 "bilinear interior (4,4) expected 9.75, got {}",
                 up[4 * 8 + 4]
+            );
+            assert!(
+                (up[3 * 8 + 4] - 7.75).abs() < 1e-9,
+                "bilinear off-diagonal (3,4) expected 7.75, got {}",
+                up[3 * 8 + 4]
+            );
+            assert!(
+                (up[4 * 8 + 3] - 9.25).abs() < 1e-9,
+                "bilinear off-diagonal (4,3) expected 9.25, got {}",
+                up[4 * 8 + 3]
             );
         }
     }

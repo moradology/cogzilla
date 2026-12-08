@@ -90,18 +90,26 @@ def canonicalize_value(value: Any, *, float_tol: float = 0.0) -> Any:
     return value
 
 
-def values_equal(expected: Any, actual: Any, *, float_tol: float = 1e-6) -> bool:
-    """Compare two canonicalized Parquet values (handling NaN/Inf and float tolerance)."""
+def values_equal(expected: Any, actual: Any, *, float_tol: float = 0.0) -> bool:
+    """Compare two canonicalized Parquet values with strict numeric type matching.
+
+    - `None` matches only `None`.
+    - `bool` matches only `bool`.
+    - `int` matches only `int` (never `float`, so `2**53 + 1` vs `float(2**53)` fails).
+    - `float` matches only `float`, using exact equality by default (`float_tol == 0.0`).
+    """
     e = canonicalize_value(expected)
     a = canonicalize_value(actual)
     if e is None or a is None:
         return e is None and a is None
     if isinstance(e, bool) or isinstance(a, bool):
-        return isinstance(e, bool) and isinstance(a, bool) and e == a
-    if isinstance(e, int) and isinstance(a, int):
-        return e == a
-    if isinstance(e, (int, float)) and isinstance(a, (int, float)):
-        return abs(float(e) - float(a)) <= float_tol * max(1.0, abs(float(e)))
+        return type(e) is bool and type(a) is bool and e == a
+    if isinstance(e, int) or isinstance(a, int):
+        return type(e) is int and type(a) is int and e == a
+    if isinstance(e, float) and isinstance(a, float):
+        if float_tol == 0.0:
+            return e == a
+        return math.isclose(e, a, rel_tol=float_tol, abs_tol=float_tol)
     return e == a
 
 
@@ -109,7 +117,7 @@ def compare_parquet_dumps(
     expected: dict[str, Any],
     actual: dict[str, Any],
     *,
-    float_tol: float = 1e-6,
+    float_tol: float = 0.0,
 ) -> list[str]:
     """Compare reference (PyArrow) dump against `cogzilla-parquet` dump.
 
@@ -128,6 +136,15 @@ def compare_parquet_dumps(
 
     exp_cols = {c["name"]: c for c in expected["columns"]}
     act_cols = {c["name"]: c for c in actual["columns"]}
+    if not exp_cols:
+        errors.append("no supported columns were compared (expected at least 1)")
+
+    exp_skipped = {c["name"] for c in expected.get("skipped_columns", [])}
+    act_skipped = {c["name"] for c in actual.get("skipped_columns", [])}
+    if exp_skipped != act_skipped:
+        errors.append(
+            f"skipped_columns mismatch: expected={sorted(exp_skipped)} actual={sorted(act_skipped)}"
+        )
 
     missing = sorted(set(exp_cols) - set(act_cols))
     extra = sorted(set(act_cols) - set(exp_cols))
@@ -255,22 +272,70 @@ def canonical_geoparquet_rows() -> list[list[dict[str, Any]]]:
     ]
 
 
+def pair_parquet_dumps(
+    parquet_files: list[Path],
+    rust_dumps: list[dict[str, Any]],
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Strictly pair requested Parquet files with Rust dumps (no truncating zip)."""
+    if len(parquet_files) != len(rust_dumps):
+        raise AssertionError(
+            f"parquet dump count mismatch: expected={len(parquet_files)} actual={len(rust_dumps)}"
+        )
+    paired: list[tuple[Path, dict[str, Any]]] = []
+    for expected_path, dump in zip(parquet_files, rust_dumps):
+        actual_path = dump.get("path")
+        if actual_path is None or Path(actual_path) != expected_path:
+            raise AssertionError(
+                f"parquet dump path mismatch: expected={expected_path} actual={actual_path!r}"
+            )
+        paired.append((expected_path, dump))
+    return paired
+
+
+def pair_geoparquet_results(
+    queries: list[dict[str, Any]],
+    rust_results: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Strictly pair GeoParquet query specs with Rust results (no truncating zip)."""
+    if len(queries) != len(rust_results):
+        raise AssertionError(
+            f"geoparquet result count mismatch: expected={len(queries)} actual={len(rust_results)}"
+        )
+    paired: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for query, result in zip(queries, rust_results):
+        if result.get("name") != query["name"]:
+            raise AssertionError(
+                f"geoparquet result name mismatch: expected={query['name']!r} actual={result.get('name')!r}"
+            )
+        paired.append((query, result))
+    return paired
+
+
 def default_geoparquet_queries() -> list[dict[str, Any]]:
-    """Query matrix exercising bbox pruning, null predicates, CQL2, and ordering."""
+    """Query matrix exercising bbox, datetime, null-predicate pruning, CQL2, and ordering.
+
+    Note on spatial pruning vs PyArrow statistics: PyArrow does not emit Thrift
+    `Statistics.nan_count` for float64 `bbox` columns, so `cogzilla-parquet`
+    conservatively withholds spatial RG pruning per PARQUET-2249 (preventing false
+    drops of rows with NaN bbox components), while still pruning RG 0 via INT64
+    `datetime` statistics and pruning RG 0 + RG 2 via `null_count == 0` on `IS NULL`.
+    """
     return [
         {
             "name": "bbox_sorted",
             "bbox_wgs84": [-4.0, -4.0, 4.0, 4.0],
             "sort_by_datetime": True,
             "sql_where": "bbox.xmax >= -4.0 AND bbox.xmin <= 4.0 AND bbox.ymax >= -4.0 AND bbox.ymin <= 4.0",
-            "expect_rg0_pruned": True,
+            "expect_rg_pruned": [],
+            "expect_rg_touched": [1, 2],
         },
         {
             "name": "bbox_unsorted",
             "bbox_wgs84": [-4.0, -4.0, 4.0, 4.0],
             "sort_by_datetime": False,
             "sql_where": "bbox.xmax >= -4.0 AND bbox.xmin <= 4.0 AND bbox.ymax >= -4.0 AND bbox.ymin <= 4.0",
-            "expect_rg0_pruned": True,
+            "expect_rg_pruned": [],
+            "expect_rg_touched": [1, 2],
         },
         {
             "name": "cloud_lt_20_null_safe",
@@ -281,7 +346,8 @@ def default_geoparquet_queries() -> list[dict[str, Any]]:
                 "bbox.xmax >= -4.0 AND bbox.xmin <= 4.0 AND bbox.ymax >= -4.0 AND bbox.ymin <= 4.0 "
                 'AND "eo:cloud_cover" < 20.0'
             ),
-            "expect_rg0_pruned": True,
+            "expect_rg_pruned": [],
+            "expect_rg_touched": [2],
         },
         {
             "name": "cloud_lte_20_and_datetime",
@@ -295,7 +361,8 @@ def default_geoparquet_queries() -> list[dict[str, Any]]:
                 "AND datetime <= TIMESTAMPTZ '2024-12-31T23:59:59Z' "
                 'AND "eo:cloud_cover" <= 20.0'
             ),
-            "expect_rg0_pruned": True,
+            "expect_rg_pruned": [0],
+            "expect_rg_touched": [1, 2],
         },
         {
             "name": "cloud_is_null",
@@ -306,7 +373,8 @@ def default_geoparquet_queries() -> list[dict[str, Any]]:
                 "bbox.xmax >= -4.0 AND bbox.xmin <= 4.0 AND bbox.ymax >= -4.0 AND bbox.ymin <= 4.0 "
                 'AND "eo:cloud_cover" IS NULL'
             ),
-            "expect_rg0_pruned": True,
+            "expect_rg_pruned": [0, 2],
+            "expect_rg_touched": [1],
         },
         {
             "name": "platform_sentinel_2a_limit_2",
@@ -321,7 +389,8 @@ def default_geoparquet_queries() -> list[dict[str, Any]]:
                 "AND datetime <= TIMESTAMPTZ '2024-12-31T23:59:59Z' "
                 "AND platform = 'sentinel-2a'"
             ),
-            "expect_rg0_pruned": True,
+            "expect_rg_pruned": [0],
+            "expect_rg_touched": [1, 2],
         },
     ]
 
@@ -574,6 +643,9 @@ def build_pyarrow_geoparquet_3rg_fixture(out_path: Path) -> Path:
             pa.field("eo:cloud_cover", pa.float64(), nullable=True),
             pa.field("platform", pa.string(), nullable=True),
             pa.field("assets", assets_type, nullable=False),
+            # Unprojected 80 KiB uncompressed padding column per row group so each RG exceeds
+            # SPECULATIVE_FOOTER_BYTES (64 KiB) and real ranged I/O pruning is exercised.
+            pa.field("pad_blob", pa.binary(), nullable=False),
         ],
         metadata={b"geo": geo_meta.encode("utf-8")},
     )
@@ -582,10 +654,16 @@ def build_pyarrow_geoparquet_3rg_fixture(out_path: Path) -> Path:
     with pq.ParquetWriter(
         out_path,
         schema,
-        compression="snappy",
+        compression="none",
+        use_dictionary=False,
         write_statistics=True,
     ) as writer:
-        for rg in row_groups:
+        for rg_idx, rg in enumerate(row_groups):
+            # Give the first row in each RG an 80 KiB payload so each RG spans > 80 KiB on disk.
+            pad_blobs = [
+                bytes([0xA0 + rg_idx]) * (80 * 1024 if i == 0 else 16)
+                for i in range(len(rg))
+            ]
             tbl = pa.table(
                 {
                     "id": pa.array([r["id"] for r in rg], type=pa.string()),
@@ -618,6 +696,7 @@ def build_pyarrow_geoparquet_3rg_fixture(out_path: Path) -> Path:
                         [{"red": {"href": r["red_href"]}} for r in rg],
                         type=assets_type,
                     ),
+                    "pad_blob": pa.array(pad_blobs, type=pa.binary()),
                 },
                 schema=schema,
             )
@@ -635,13 +714,24 @@ def dump_with_pyarrow(parquet_path: Path) -> dict[str, Any]:
     meta = pf.metadata
     schema = meta.schema
 
-    # Map top-level scalar columns (skipping repeated/list columns, matching parquet_oracle_dump).
+    # Map top-level scalar columns (skipping repeated/list columns and unsupported INT96,
+    # matching parquet_oracle_dump).
     columns = []
+    skipped_columns = []
     for col_idx in range(len(schema)):
         col_schema = schema.column(col_idx)
         if col_schema.max_repetition_level > 0:
             continue
         path = col_schema.path
+        if col_schema.physical_type == "INT96":
+            skipped_columns.append(
+                {
+                    "name": path,
+                    "physical_type": col_schema.physical_type,
+                    "reason": "INT96 is unsupported by cogzilla-parquet",
+                }
+            )
+            continue
         if "." in path:
             # Nested struct leaf; extract via dotted field walk.
             parts = path.split(".")
@@ -677,6 +767,7 @@ def dump_with_pyarrow(parquet_path: Path) -> dict[str, Any]:
         "num_rows": meta.num_rows,
         "num_row_groups": meta.num_row_groups,
         "columns": columns,
+        "skipped_columns": skipped_columns,
     }
 
 
@@ -796,7 +887,7 @@ def run_oracle(parquet_testing_dir: Path | None = None) -> dict[str, Any]:
                     parquet_files.append(candidate)
 
         rust_dumps = run_rust_parquet_dump(parquet_files)
-        for path, rust_dump in zip(parquet_files, rust_dumps):
+        for path, rust_dump in pair_parquet_dumps(parquet_files, rust_dumps):
             pa_dump = dump_with_pyarrow(path)
             mismatches = compare_parquet_dumps(pa_dump, rust_dump)
             if mismatches:
@@ -809,6 +900,7 @@ def run_oracle(parquet_testing_dir: Path | None = None) -> dict[str, Any]:
                     "num_rows": pa_dump["num_rows"],
                     "num_row_groups": pa_dump["num_row_groups"],
                     "num_columns": len(pa_dump["columns"]),
+                    "skipped_columns": [c["name"] for c in pa_dump["skipped_columns"]],
                 }
             )
 
@@ -821,7 +913,7 @@ def run_oracle(parquet_testing_dir: Path | None = None) -> dict[str, Any]:
         assert rust_geo["num_row_groups"] == 3, f"expected 3 row groups, got {rust_geo}"
 
         row_groups = canonical_geoparquet_rows()
-        for q, got in zip(queries, rust_geo["results"]):
+        for q, got in pair_geoparquet_results(queries, rust_geo["results"]):
             expected_ids = (
                 evaluate_geoparquet_query_duckdb(geoparquet_path, q)
                 if has_duckdb
@@ -842,16 +934,24 @@ def run_oracle(parquet_testing_dir: Path | None = None) -> dict[str, Any]:
                     f"GeoParquet oracle mismatch on {q['name']}: "
                     f"expected={expected_ids} actual={actual_ids}"
                 )
-            if q.get("expect_rg0_pruned") and 0 in got["touched_row_groups"]:
-                raise AssertionError(
-                    f"GeoParquet pruning regression on {q['name']}: "
-                    f"RG 0 was read (touched={got['touched_row_groups']})"
-                )
+            touched = got["touched_row_groups"]
+            for pruned_rg in q.get("expect_rg_pruned", []):
+                if pruned_rg in touched:
+                    raise AssertionError(
+                        f"GeoParquet pruning regression on {q['name']}: "
+                        f"RG {pruned_rg} was read (touched={touched})"
+                    )
+            for req_rg in q.get("expect_rg_touched", []):
+                if req_rg not in touched:
+                    raise AssertionError(
+                        f"GeoParquet positive-control failure on {q['name']}: "
+                        f"expected RG {req_rg} to be read, but touched={touched}"
+                    )
             report["geoparquet_queries_checked"].append(
                 {
                     "name": q["name"],
                     "ids": actual_ids,
-                    "touched_row_groups": got["touched_row_groups"],
+                    "touched_row_groups": touched,
                 }
             )
 
