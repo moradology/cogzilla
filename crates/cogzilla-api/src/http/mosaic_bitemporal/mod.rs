@@ -29,13 +29,13 @@ use crate::stats::PolygonMask;
 use crate::tile_cache::TileHeaders;
 
 use super::Resp;
-use crate::http::array_resolve::finalize_image_output;
+use crate::http::array_resolve::try_finalize_image_output;
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
-use crate::http::format::wrap_geotiff_fmt;
+use crate::http::format::{ScientificJxlKind, try_wrap_geotiff_fmt_with_nodata};
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_render::MAX_MEDIAN_BUFFER_BYTES;
 use crate::http::ogc::{TileRequestParams, build_tile_request};
-use crate::http::parsing::{parse_ext_format, resolve_input_bbox};
+use crate::http::parsing::{parse_pq_ext_format, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{ensure_sources_fresh_for_cache, read_feature_polygon_mask, read_limited_body, resolve_custom_lut_opt};
 use crate::http::responses::{MosaicResponseMeta, attach_tile_geo_headers, finish_mosaic_response, to_http_response, to_http_response_cached};
@@ -134,7 +134,8 @@ pub(in crate::http) fn encode_temporal_selected_output(
     let TemporalOutputSpec { out_w, out_h, bbox, epsg, fmt, ct, auto_fmt } = *spec;
     if matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy) {
         let data = encode_temporal_raw_f32_or_npy(&selected, out_w, out_h, matches!(fmt, OutputFormat::Npy), pq.return_mask);
-        return Ok((wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, bbox, epsg, pq.return_mask, pq.geotiff_write_options()), ct));
+        let jxl_kind = (ct == "image/jxl").then_some(if fmt == OutputFormat::Npy { ScientificJxlKind::Uint16 } else { ScientificJxlKind::Float32 });
+        return Ok((try_wrap_geotiff_fmt_with_nodata(data, ct, fmt, jxl_kind, out_w, out_h, bbox, epsg, pq.return_mask, None, pq.geotiff_write_options())?, ct));
     }
     if !(selected.bands == 1 || selected.bands == 3) {
         return Err(TilerError::BadRequest(format!("unsupported expression band count {} for visual output (expected 1 or 3; use .tif, .npy, or .f32)", selected.bands)));
@@ -160,7 +161,7 @@ pub(in crate::http) fn encode_temporal_selected_output(
     } else {
         encode_rgba_output(out_w as usize, out_h as usize, &rgba_bytes, fmt, pq.return_mask)
     };
-    Ok(finalize_image_output(encoded, ct, fmt, false, out_w, out_h, bbox, epsg, pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options()))
+    try_finalize_image_output(encoded, ct, fmt, None, false, out_w, out_h, bbox, epsg, pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -254,7 +255,7 @@ async fn render_temporal_mosaic_bbox(
 ) -> Result<(Bytes, &'static str), TilerError> {
     let TemporalBboxTarget { out_bbox, wgs_bbox, dst_crs, dst_epsg, out_w, out_h, poly_mask, ext } = *target;
     let windows = parse_window_specs(pq)?;
-    let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+    let (fmt, ct) = parse_pq_ext_format(ext, pq)?;
     let eff_fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { fmt };
     let grid = SampleGrid::for_image(out_w.max(1), out_h.max(1), dst_epsg == 3857);
     let window_urls = cogzilla_tiler::mosaic::bitemporal::query_catalog_windows_with_assets(

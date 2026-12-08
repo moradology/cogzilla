@@ -7,7 +7,24 @@ use crate::http::query::ParsedQuery;
 pub(crate) use core_parsing::query_key;
 #[cfg(any(feature = "pgstac", test))]
 pub(super) use cogzilla_tiler::plan::dims::reads_whole_numbers;
-pub(super) use cogzilla_tiler::output::select::parse_ext_format;
+pub(super) use cogzilla_tiler::output::select::{
+    parse_ext_format, parse_ext_format_with_quality,
+};
+
+pub(super) fn parse_pq_ext_format(
+    ext: &str,
+    pq: &ParsedQuery,
+) -> Result<(cogzilla_tiler::OutputFormat, &'static str), cogzilla_tiler::TilerError> {
+    let (fmt, ct) = parse_ext_format_with_quality(
+        ext,
+        pq.webp_quality,
+        pq.jpeg_quality,
+        pq.jxl_quality,
+        pq.quality_lossless,
+    )?;
+    // An `Accept`-negotiated `.jxl` is always a visual image.
+    Ok((if pq.accept_negotiated { fmt.visual_jxl() } else { fmt }, ct))
+}
 pub(super) use cogzilla_tiler::plan::dims::{
     resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range,
 };

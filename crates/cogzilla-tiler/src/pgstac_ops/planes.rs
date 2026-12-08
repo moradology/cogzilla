@@ -763,6 +763,30 @@ impl PlanesTile {
                 {
                     return Ok((png_of_16_bits(&selected.values, selected.bands, width, height, look.return_mask), content_type));
                 }
+                if let (
+                    Some((
+                        OutputFormat::Jxl {
+                            intent: cogzilla_kernel::JxlIntent::Scientific,
+                            ..
+                        },
+                        content_type,
+                    )),
+                    false,
+                ) = (look.asked, shown)
+                {
+                    let kind = resolve_kind(widest, math);
+                    if let Some(bytes) = encode_planes_scientific_jxl(
+                        &selected.values,
+                        selected.bands,
+                        width,
+                        height,
+                        kind,
+                        look.return_mask,
+                        self.nodata,
+                    )? {
+                        return Ok((bytes, content_type));
+                    }
+                }
                 if let (Some((OutputFormat::Npy, content_type)), false) = (look.asked, shown) {
                     let kind = resolve_kind(widest, math);
                     return Ok((npy_array(&selected.values, selected.bands, width, height, kind, look.return_mask, self.nodata.map(|v| v as f32)), content_type));
@@ -793,6 +817,8 @@ impl PlanesTile {
                     let driver = match look.asked {
                         Some((OutputFormat::Jpeg { .. }, _)) => "JPEG",
                         Some((OutputFormat::Webp { .. }, _)) => "WEBP",
+                        Some((OutputFormat::Avif { .. }, _)) => "AVIF",
+                        Some((OutputFormat::Jxl { .. }, _)) => "JXL",
                         Some(_) => "PNG",
                         None if (0..per_band).all(|i| selected.values.iter().skip(i).step_by(per_band).any(|v| !v.is_nan())) => "JPEG",
                         None => "PNG",
@@ -830,6 +856,105 @@ impl PlanesTile {
                 grey,
             },
         )
+    }
+}
+
+/// Encode unstyled lossless `PlanesTile` scientific bands (`Uint16`, `Float32`, or multi-band `Uint8`)
+/// as Modular JPEG-XL before `paint_bands`. Returns `Ok(None)` for 1/3-band `Uint8` so standard
+/// visual lossless 8-bit JXL handles it, and `Err(TilerError::BadRequest)` for wide raw types.
+pub(super) fn encode_planes_scientific_jxl(
+    values: &[f32],
+    bands: usize,
+    width: usize,
+    height: usize,
+    kind: SampleType,
+    return_mask: bool,
+    nodata: Option<f64>,
+) -> Result<Option<Bytes>, TilerError> {
+    #[cfg(not(all(feature = "jxl-encode", not(target_arch = "wasm32"))))]
+    {
+        let _ = (values, bands, width, height, kind, return_mask, nodata);
+        Ok(None)
+    }
+    #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+    {
+        use cogzilla_codec::jxl_encode::{
+            JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
+        };
+
+        let invalid_dimensions = || {
+            TilerError::BadRequest(format!(
+                "invalid PlanesTile dimensions ({bands},{height},{width}) for JPEG-XL encoding"
+            ))
+        };
+        let w = u32::try_from(width).map_err(|_| invalid_dimensions())?;
+        let h = u32::try_from(height).map_err(|_| invalid_dimensions())?;
+        let pixels = width
+            .checked_mul(height)
+            .filter(|&n| n > 0)
+            .ok_or_else(invalid_dimensions)?;
+        let len = bands
+            .checked_mul(pixels)
+            .filter(|&n| n > 0)
+            .ok_or_else(invalid_dimensions)?;
+        let values = values.get(..len).ok_or_else(invalid_dimensions)?;
+
+        match kind {
+            SampleType::Uint8 if matches!(bands, 1 | 3) => Ok(None),
+            SampleType::Uint8
+            | SampleType::Bool
+            | SampleType::Uint1
+            | SampleType::Uint4
+            | SampleType::Uint12
+            | SampleType::Uint16 => {
+                use crate::output::scientific_jxl::{IntegerDepth, encode_integer_planes};
+                if bands + usize::from(return_mask) > 259 {
+                    return Err(TilerError::BadRequest(format!(
+                        "band count {bands} exceeds JPEG-XL 259-channel limit"
+                    )));
+                }
+                let depth = if kind == SampleType::Uint8 {
+                    IntegerDepth::U8
+                } else {
+                    IntegerDepth::U16
+                };
+                let refs: Vec<_> = values.chunks_exact(pixels).collect();
+                encode_integer_planes(&refs, (w, h), depth, None, return_mask, nodata)
+                    .map(|b| Some(Bytes::from(b)))
+                    .map_err(|e| TilerError::Io(e.into()))
+            }
+            SampleType::Int8 | SampleType::Int16 | SampleType::Float16 | SampleType::Float32 => {
+                if bands > 259 {
+                    return Err(TilerError::BadRequest(format!(
+                        "band count {bands} exceeds JPEG-XL 259-channel limit"
+                    )));
+                }
+                let refs: Vec<&[f32]> = (0..bands)
+                    .map(|b| &values[b * pixels..(b + 1) * pixels])
+                    .collect();
+                encode_jxl_planes(
+                    JxlPlanes::F32(&refs),
+                    w,
+                    h,
+                    JxlBitDepth::Float32,
+                    JxlEncodeOptions::lossless(),
+                )
+                .map(|b| Some(Bytes::from(b)))
+                .map_err(|e| TilerError::Io(e.into()))
+            }
+            SampleType::Uint32
+            | SampleType::Int32
+            | SampleType::Uint64
+            | SampleType::Int64
+            | SampleType::Float64
+            | SampleType::CInt16
+            | SampleType::CInt32
+            | SampleType::CFloat32
+            | SampleType::CFloat64 => Err(TilerError::BadRequest(format!(
+                "lossless scientific JPEG-XL (.jxl) cannot represent raw `{}` without precision loss; pass `rescale=`/`colormap_name=` or `quality=<1..99>` for visual 8-bit JXL, or use `.tif`/`.npy` for wide numeric output",
+                kind.numpy_name()
+            ))),
+        }
     }
 }
 

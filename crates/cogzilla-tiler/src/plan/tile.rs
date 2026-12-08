@@ -9,7 +9,10 @@ use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::encode::GEOTIFF_CONTENT_TYPE;
 use crate::error::TilerError;
-use crate::output::select::{OutputInputs, geotiff_render_format, parse_ext_format};
+use crate::output::select::{
+    JxlStyling, OutputInputs, geotiff_render_format, is_unstyled, parse_ext_format_with_quality,
+    wants_scientific_jxl,
+};
 use crate::plan::RenderStyle;
 use crate::plan::dims::resolve_resample;
 use crate::style::resolve::{StyleInputs, build_render_style};
@@ -116,6 +119,57 @@ pub fn keep_algorithm_bands(
     bands
 }
 
+/// Upgrade unstyled scientific `.jxl` requests ([`cogzilla_kernel::JxlIntent::Scientific`]) with
+/// no `bidx` to [`RenderStyle::MultiBand`] across `2` or `4..` bands (including `16+` band
+/// hyperspectral/multispectral COGs, up to JPEG-XL's 259-channel limit), without altering
+/// `.tif`/`.npy` `(4..=15)` parity.
+#[allow(clippy::too_many_arguments)]
+pub fn upgrade_scientific_jxl_multiband_default(
+    bands: RenderStyle,
+    fmt: OutputFormat,
+    ct: &str,
+    hints: MultibandDefaultHints,
+    alg_hints: &AlgorithmBandHints<'_>,
+    sample_type: SampleType,
+    return_mask: bool,
+) -> Result<RenderStyle, TilerError> {
+    if matches!(
+        bands,
+        RenderStyle::Complex { .. } | RenderStyle::ComplexCoherence { .. }
+    ) {
+        return Ok(bands);
+    }
+    let styling = JxlStyling {
+        has_rescale: hints.has_rescale,
+        has_colormap: hints.colormap_explicit || hints.has_custom_colormap,
+        has_color_formula: hints.has_color_formula,
+        ..JxlStyling::default()
+    };
+    let eligible = is_unstyled(fmt, ct, styling)
+        && !matches!(sample_type, SampleType::Uint8)
+        && hints.bidx_empty
+        && !hints.has_expr;
+    if !eligible {
+        return Ok(bands);
+    }
+    let allow_alg = !hints.has_algorithm
+        || (matches!(alg_hints.algorithm, Some("cast" | "ceil" | "floor"))
+            && !alg_hints.is_shown
+            && !alg_hints.has_asset_exprs);
+    let default_bands = alg_hints.default_bands;
+    if allow_alg && (default_bands == 2 || default_bands >= 4) {
+        if usize::from(default_bands) + usize::from(return_mask) > 259 {
+            return Err(TilerError::BadRequest(format!(
+                "band count {default_bands} (with mask={return_mask}) exceeds JPEG-XL 259-channel limit"
+            )));
+        }
+        return Ok(RenderStyle::MultiBand {
+            bands_1based: (1..=default_bands).collect(),
+        });
+    }
+    Ok(bands)
+}
+
 /// Borrowed inputs for [`build_tile_request_for_tms`].
 #[derive(Debug)]
 pub struct TileInputs<'a> {
@@ -123,6 +177,9 @@ pub struct TileInputs<'a> {
     pub format_param: Option<&'a str>,
     pub webp_quality: Option<f32>,
     pub jpeg_quality: u8,
+    pub jxl_quality: Option<f32>,
+    pub quality_lossless: bool,
+    pub accept_negotiated: bool,
     pub pixel_selection: Selection,
     pub has_explicit_tile_size: bool,
     pub tile_size: u32,
@@ -188,7 +245,16 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         )));
     }
     let eff_ext = ext_opt.or(q.format_param).unwrap_or("png");
-    let (format, content_type) = parse_ext_format(eff_ext, q.webp_quality, q.jpeg_quality)?;
+    let (mut format, content_type) = parse_ext_format_with_quality(
+        eff_ext,
+        q.webp_quality,
+        q.jpeg_quality,
+        q.jxl_quality,
+        q.quality_lossless,
+    )?;
+    if q.accept_negotiated {
+        format = format.visual_jxl();
+    }
     let eff_default_bands = default_bands;
     let bq = &q.style;
     let changes_layout = q.pixel_selection.by_last_band() || q.pixel_selection == Selection::Count;
@@ -197,35 +263,45 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     } else {
         build_render_style(bq, eff_default_bands, sample_type)?
     };
+    let mb_hints = MultibandDefaultHints {
+        bidx_empty: bq.bidx.is_empty(),
+        has_expr: bq.expr_raw.is_some(),
+        has_algorithm: bq.algorithm.is_some(),
+        has_rescale: bq.has_any_rescale,
+        colormap_explicit: bq.colormap_explicit,
+        has_custom_colormap: bq.has_custom_colormap,
+        has_color_formula: q.has_color_formula,
+    };
+    let alg_hints = AlgorithmBandHints {
+        bidx: bq.bidx,
+        algorithm: bq.algorithm,
+        has_expr: bq.expr_raw.is_some(),
+        is_shown: q.is_shown,
+        has_asset_exprs: q.has_asset_exprs,
+        default_bands: eff_default_bands,
+    };
     let style = maybe_upgrade_multiband_default(
         style,
         format,
         content_type,
-        MultibandDefaultHints {
-            bidx_empty: bq.bidx.is_empty(),
-            has_expr: bq.expr_raw.is_some(),
-            has_algorithm: bq.algorithm.is_some(),
-            has_rescale: bq.has_any_rescale,
-            colormap_explicit: bq.colormap_explicit,
-            has_custom_colormap: bq.has_custom_colormap,
-            has_color_formula: q.has_color_formula,
-        },
+        mb_hints,
         eff_default_bands,
     );
     let style = if typed_arrays && !changes_layout {
-        keep_algorithm_bands(
+        keep_algorithm_bands(style, format, content_type, &alg_hints)
+    } else {
+        style
+    };
+    let style = if !changes_layout {
+        upgrade_scientific_jxl_multiband_default(
             style,
             format,
             content_type,
-            &AlgorithmBandHints {
-                bidx: bq.bidx,
-                algorithm: bq.algorithm,
-                has_expr: bq.expr_raw.is_some(),
-                is_shown: q.is_shown,
-                has_asset_exprs: q.has_asset_exprs,
-                default_bands: eff_default_bands,
-            },
-        )
+            mb_hints,
+            &alg_hints,
+            sample_type,
+            q.return_mask,
+        )?
     } else {
         style
     };
@@ -243,6 +319,14 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         return_mask: q.return_mask,
         has_embedded_palette: false,
     };
+    wants_scientific_jxl(
+        format,
+        content_type,
+        &fmt_view,
+        source_cog,
+        &style,
+        sample_type,
+    )?;
     let format = geotiff_render_format(
         format,
         content_type,

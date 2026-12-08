@@ -103,7 +103,7 @@ fn decode_jxl_float_sample(raw: i32, bits_per_sample: u32, exp_bits: u32) -> f32
 
 /// Decode a single JPEG-XL TIFF tile (bare codestream or ISOBMFF container) directly into
 /// compact planar [`DecodedBand`]s, bypassing TIFF byte-stream predictors and sub-byte unpacking.
-pub(crate) fn decode_jxl_tile(
+pub fn decode_jxl_tile(
     compressed: &[u8],
     ifd: &BlockLayout,
     tile_h: u32,
@@ -200,12 +200,14 @@ pub(crate) fn decode_jxl_tile(
                 "JPEG-XL stream has {total_ch} channels, expected at least {bands_in_tile}"
             )));
         }
-        let max_bytes = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|px| px.checked_mul(bands_in_tile))
-            .and_then(|s| s.checked_mul(crate::decoded_bytes_per_sample(ifd.sample_type)))
-            .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES);
-        if max_bytes.is_none() {
+        let check_budget = |tw: u32, th: u32| {
+            (tw as usize)
+                .checked_mul(th as usize)
+                .and_then(|px| px.checked_mul(bands_in_tile))
+                .and_then(|s| s.checked_mul(crate::decoded_bytes_per_sample(ifd.sample_type)))
+                .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
+        };
+        if check_budget(w, h).is_none() || check_budget(ifd.tile_width, tile_h).is_none() {
             return Err(CodecError::SizeMismatch {
                 expected: MAX_DECODED_TILE_BYTES,
                 got: compressed.len(),
@@ -479,9 +481,9 @@ fn extract_band(
                 let row_off = y * dst_w;
                 for x in 0..copy_w {
                     let raw_v = grid_sample_f32(buf, x, y, bd);
-                    let is_nd = raw_v.is_nan()
-                        || finite_nodata.is_some_and(|nd| raw_v == nd);
-                    dst[row_off + x] = if is_nd { f32::NAN } else { raw_v };
+                    let is_finite_nd = finite_nodata.is_some_and(|nd| raw_v == nd);
+                    let is_nd = raw_v.is_nan() || is_finite_nd;
+                    dst[row_off + x] = if is_finite_nd { f32::NAN } else { raw_v };
                     stats.record(raw_v, is_nd);
                 }
             }

@@ -12,7 +12,7 @@ use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::band_request::{build_render_style, to_style_inputs};
-use crate::http::parsing::parse_ext_format;
+use crate::http::parsing::parse_pq_ext_format;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::plain_resp;
 use crate::stats::StatsOptions;
@@ -175,7 +175,7 @@ pub(super) async fn build_resolved_tile_request_for_tms(
     typed_arrays: bool,
 ) -> Result<(ResolvedTileRequest, &'static str, Option<String>), TilerError> {
     let eff_ext = params.ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-    let (_format, _content_type) = parse_ext_format(eff_ext, pq.webp_quality, pq.jpeg_quality)?;
+    let (_format, _content_type) = parse_pq_ext_format(eff_ext, pq)?;
     let source_cog = cogs.first().map(Arc::as_ref);
     let eff_default_bands = match source_cog {
         Some(c) if params.default_bands == c.index.full_res().samples_per_pixel => {
@@ -208,6 +208,7 @@ pub(super) async fn build_resolved_tile_request_for_tms(
 pub(super) struct PreparedRenderStyle {
     pub(super) style: RenderStyle,
     pub(super) fmt: OutputFormat,
+    pub(super) jxl_kind: Option<crate::http::format::ScientificJxlKind>,
     pub(super) ct: &'static str,
     pub(super) auto_fmt: bool,
     pub(super) custom_lut: Option<cogzilla_tiler::CustomColormap>,
@@ -292,11 +293,12 @@ impl PreparedRenderStyle {
         data: Bytes,
         spec: FinalizeOutputSpec,
         geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-    ) -> (Bytes, &'static str) {
-        let out = crate::http::array_resolve::finalize_image_output_with_nodata(
+    ) -> Result<(Bytes, &'static str), TilerError> {
+        let out = crate::http::array_resolve::try_finalize_image_output_with_nodata(
             data,
             self.ct,
             self.fmt,
+            self.jxl_kind,
             self.auto_fmt,
             spec.out_w,
             spec.out_h,
@@ -306,11 +308,11 @@ impl PreparedRenderStyle {
             pq.return_mask,
             self.geotiff_nodata.as_deref(),
             crate::http::array_resolve::geotiff_stage_options(pq, self.fmt, self.ct, spec.has_typed_retype),
-        );
+        )?;
         if spec.set_geo_meta {
             *geo_meta = Some((spec.out_bbox, Some(spec.out_epsg), false));
         }
-        out
+        Ok(out)
     }
 }
 
@@ -320,6 +322,18 @@ pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLi
     style: RenderStyle,
     spec: &PreparedStyleSpec<'_>,
 ) -> Result<PreparedRenderStyle, TilerError> {
+    let jxl_kind = if spec.auto_fmt {
+        None
+    } else {
+        crate::http::format::wants_scientific_jxl(
+            spec.raw_fmt,
+            spec.ct,
+            pq,
+            spec.primary_cog,
+            &style,
+            spec.sample_type,
+        )?
+    };
     let fmt = if spec.auto_fmt {
         OutputFormat::RawRgba
     } else {
@@ -339,6 +353,7 @@ pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLi
     Ok(PreparedRenderStyle {
         style,
         fmt,
+        jxl_kind,
         ct: spec.ct,
         auto_fmt: spec.auto_fmt,
         custom_lut,
@@ -356,7 +371,31 @@ pub(super) fn build_style_for_output(
 ) -> Result<RenderStyle, TilerError> {
     let style = build_render_style(pq, default_bands, sample_type)?;
     let style = maybe_upgrade_multiband_default(style, fmt, ct, pq, default_bands);
-    Ok(keep_algorithm_bands(style, fmt, ct, pq, default_bands))
+    let style = keep_algorithm_bands(style, fmt, ct, pq, default_bands);
+    core_tile::upgrade_scientific_jxl_multiband_default(
+        style,
+        fmt,
+        ct,
+        core_tile::MultibandDefaultHints {
+            bidx_empty: pq.bidx.is_empty(),
+            has_expr: pq.expr_raw.is_some(),
+            has_algorithm: pq.algorithm.is_some(),
+            has_rescale: !pq.rescale.is_empty(),
+            colormap_explicit: pq.colormap_explicit,
+            has_custom_colormap: pq.custom_colormap_json.is_some(),
+            has_color_formula: pq.color_formula.is_some(),
+        },
+        &core_tile::AlgorithmBandHints {
+            bidx: &pq.bidx,
+            algorithm: pq.algorithm.as_deref(),
+            has_expr: pq.expr_raw.is_some(),
+            is_shown: array_type::shown(pq),
+            has_asset_exprs: !pq.asset_exprs.is_empty(),
+            default_bands,
+        },
+        sample_type,
+        pq.return_mask,
+    )
 }
 
 pub(super) fn build_tile_request(
@@ -380,6 +419,9 @@ pub(super) fn tile_inputs(pq: &ParsedQuery) -> core_tile::TileInputs<'_> {
         format_param: pq.format_param.as_deref(),
         webp_quality: pq.webp_quality,
         jpeg_quality: pq.jpeg_quality,
+        jxl_quality: pq.jxl_quality,
+        quality_lossless: pq.quality_lossless,
+        accept_negotiated: pq.accept_negotiated,
         pixel_selection: pq.pixel_selection,
         has_explicit_tile_size: pq.has_explicit_tile_size(),
         tile_size: pq.tile_size,

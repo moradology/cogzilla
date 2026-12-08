@@ -26,11 +26,11 @@ fn staged_geotiff_preserves_encoding_when_retype_returns_input() {
         (OutputFormat::RawF64, 7f64.to_le_bytes().repeat(4), None, SampleType::Float64),
         (OutputFormat::Npy, typed_npy, Some(SampleType::Int16), SampleType::Int16),
     ] {
-        let (stage, _) = finalize_image_output_with_nodata(
-            payload.into(), GEOTIFF_CONTENT_TYPE, fmt, false, 2, 2,
+        let (stage, _) = try_finalize_image_output_with_nodata(
+            payload.into(), GEOTIFF_CONTENT_TYPE, fmt, None, false, 2, 2,
             [10.0, 20.0, 30.0, 40.0], 3857, 85, false, Some("-9999"),
             geotiff_stage_options(options, fmt, GEOTIFF_CONTENT_TYPE, true),
-        );
+        ).unwrap();
         let result = array_in_its_type(stage.clone(), target, false, options);
         let staged = cogzilla_tiff::parse_cog(&stage).unwrap();
         assert!(staged.full_res().is_stripped);
@@ -71,11 +71,11 @@ fn typed_retype_from_single_strip_writes_exact_tiled_pyramid() {
         .flat_map(|i| (value(i % 32, i / 32) as f32).to_le_bytes())
         .collect();
     let fmt = OutputFormat::RawF32;
-    let (stage, _) = finalize_image_output(
-        pixels.into(), GEOTIFF_CONTENT_TYPE, fmt, false, 32, 32,
+    let (stage, _) = try_finalize_image_output(
+        pixels.into(), GEOTIFF_CONTENT_TYPE, fmt, None, false, 32, 32,
         [10.0, 20.0, 42.0, 52.0], 3857, 85, false,
         geotiff_stage_options(options, fmt, GEOTIFF_CONTENT_TYPE, true),
-    );
+    ).unwrap();
     let staged = cogzilla_tiff::parse_cog(&stage).unwrap();
     let strip = staged.full_res();
     assert_eq!(staged.ifds.len(), 1);
@@ -111,10 +111,11 @@ fn typed_retype_from_single_strip_writes_exact_tiled_pyramid() {
 #[test]
 fn finalize_image_output_auto_fmt_picks_jpeg_when_opaque_and_png_when_transparent() {
     let opaque_rgba = Bytes::from([200u8, 100, 50, 255].repeat(4));
-    let (jpeg_bytes, jpeg_ct) = finalize_image_output(
+    let (jpeg_bytes, jpeg_ct) = try_finalize_image_output(
         opaque_rgba,
         "image/png",
         OutputFormat::RawRgba,
+        None,
         true,
         2,
         2,
@@ -123,7 +124,7 @@ fn finalize_image_output_auto_fmt_picks_jpeg_when_opaque_and_png_when_transparen
         85,
         true,
         GeoTiffWriteOptions::default(),
-    );
+    ).unwrap();
     // Builds without a JPEG encoder fall back to PNG.
     let (want_ct, magic): (_, &[u8]) = if cfg!(any(feature = "mozjpeg", feature = "full-codecs")) {
         ("image/jpeg", &[0xFF, 0xD8])
@@ -135,10 +136,11 @@ fn finalize_image_output_auto_fmt_picks_jpeg_when_opaque_and_png_when_transparen
 
     let mut transparent_rgba = [200u8, 100, 50, 255].repeat(4);
     transparent_rgba[3] = 0;
-    let (png_bytes, png_ct) = finalize_image_output(
+    let (png_bytes, png_ct) = try_finalize_image_output(
         Bytes::from(transparent_rgba),
         "image/png",
         OutputFormat::RawRgba,
+        None,
         true,
         2,
         2,
@@ -147,7 +149,7 @@ fn finalize_image_output_auto_fmt_picks_jpeg_when_opaque_and_png_when_transparen
         85,
         true,
         GeoTiffWriteOptions::default(),
-    );
+    ).unwrap();
     assert_eq!(png_ct, "image/png");
     assert!(png_bytes.starts_with(b"\x89PNG"));
 }
@@ -156,10 +158,11 @@ fn finalize_image_output_auto_fmt_picks_jpeg_when_opaque_and_png_when_transparen
 #[test]
 fn finalize_image_output_non_auto_wraps_geotiff_and_passes_through_png() {
     let rgba = Bytes::from([10u8, 20, 30, 255].repeat(4));
-    let (tif, ct) = finalize_image_output(
+    let (tif, ct) = try_finalize_image_output(
         rgba,
         GEOTIFF_CONTENT_TYPE,
         OutputFormat::RawRgba,
+        None,
         false,
         2,
         2,
@@ -168,15 +171,16 @@ fn finalize_image_output_non_auto_wraps_geotiff_and_passes_through_png() {
         85,
         true,
         GeoTiffWriteOptions::default(),
-    );
+    ).unwrap();
     assert_eq!(ct, GEOTIFF_CONTENT_TYPE);
     assert!(tif.starts_with(b"II*\0"));
 
     let fake_png = Bytes::from_static(b"\x89PNG\r\n\x1a\npayload");
-    let (passed, pass_ct) = finalize_image_output(
+    let (passed, pass_ct) = try_finalize_image_output(
         fake_png.clone(),
         "image/png",
         OutputFormat::Png,
+        None,
         false,
         2,
         2,
@@ -185,7 +189,7 @@ fn finalize_image_output_non_auto_wraps_geotiff_and_passes_through_png() {
         85,
         false,
         GeoTiffWriteOptions::default(),
-    );
+    ).unwrap();
     assert_eq!(pass_ct, "image/png");
     assert_eq!(passed, fake_png);
 }
@@ -206,10 +210,11 @@ fn finalize_image_output_with_nodata_writes_gdal_nodata_for_typed_npy_dtypes() {
     ] {
         let mut npy = cogzilla_kernel::encode_npy_header(descr, &[1, 2, 2]);
         npy.extend_from_slice(&payload);
-        let (tif, ct) = finalize_image_output_with_nodata(
+        let (tif, ct) = try_finalize_image_output_with_nodata(
             Bytes::from(npy),
             GEOTIFF_CONTENT_TYPE,
             OutputFormat::NpyF64,
+            None,
             false,
             2,
             2,
@@ -219,7 +224,7 @@ fn finalize_image_output_with_nodata_writes_gdal_nodata_for_typed_npy_dtypes() {
             false,
             Some(nd_str),
             GeoTiffWriteOptions::default(),
-        );
+        ).unwrap();
         assert_eq!(ct, GEOTIFF_CONTENT_TYPE);
         let idx = cogzilla_tiff::parse_cog(&tif).expect("parse geotiff");
         assert_eq!(idx.nodata_i64, exp_i64, "dtype {descr}");

@@ -3,7 +3,7 @@
 use cogzilla_tiler::OutputFormat;
 
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::output::select::parse_ext_format;
+use cogzilla_tiler::output::select::parse_ext_format_with_quality;
 use super::parsing::query_key;
 
 /// Strip WMS protocol parameters (case-insensitively) from a query string so `OnlineResource`
@@ -168,6 +168,16 @@ pub fn build_wms_layer_capabilities(
     let native = native.filter(|c| c.epsg != 4326 && c.epsg != 3857);
     let info_formats: String =
         WMS_INFO_FORMATS.iter().map(|format| format!("        <Format>{format}</Format>\n")).collect();
+    let avif_fmt = if cfg!(feature = "avif-encode") {
+        "        <Format>image/avif</Format>\n"
+    } else {
+        ""
+    };
+    let jxl_fmt = if cogzilla_tiler::JXL_ENCODE_ENABLED {
+        "        <Format>image/jxl</Format>\n"
+    } else {
+        ""
+    };
     let element = if version == WmsVersion::V1_1_1 { "SRS" } else { "CRS" };
     let crs_lines: String = wms_layer_crs(native, version)
         .iter()
@@ -200,7 +210,7 @@ pub fn build_wms_layer_capabilities(
         <Format>image/png</Format>
         <Format>image/jpeg</Format>
         <Format>image/webp</Format>
-        <Format>image/tiff</Format>
+{avif_fmt}{jxl_fmt}        <Format>image/tiff</Format>
         <DCPType><HTTP><Get><OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="{href_esc}"/></Get></HTTP></DCPType>
       </GetMap>
       <GetFeatureInfo>
@@ -250,7 +260,7 @@ pub fn build_wms_layer_capabilities(
         <Format>image/png</Format>
         <Format>image/jpeg</Format>
         <Format>image/webp</Format>
-        <Format>image/tiff</Format>
+{avif_fmt}{jxl_fmt}        <Format>image/tiff</Format>
         <DCPType><HTTP><Get><OnlineResource xlink:type="simple" xlink:href="{href_esc}"/></Get></HTTP></DCPType>
       </GetMap>
       <GetFeatureInfo>
@@ -346,19 +356,32 @@ pub fn parse_wms_format(
     webp_quality: Option<f32>,
     jpeg_quality: u8,
 ) -> Result<(OutputFormat, &'static str), TilerError> {
+    parse_wms_format_with_quality(raw, webp_quality, jpeg_quality, None, false)
+}
+
+pub fn parse_wms_format_with_quality(
+    raw: Option<&str>,
+    webp_quality: Option<f32>,
+    jpeg_quality: u8,
+    jxl_quality: Option<f32>,
+    quality_lossless: bool,
+) -> Result<(OutputFormat, &'static str), TilerError> {
     let norm = raw.map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase());
     let ext = match norm.as_deref() {
         None | Some("") | Some("image/png") | Some("png") => "png",
         Some("image/jpeg") | Some("image/jpg") | Some("jpeg") | Some("jpg") => "jpg",
         Some("image/webp") | Some("webp") => "webp",
+        #[cfg(feature = "avif-encode")]
+        Some("image/avif") | Some("avif") => "avif",
+        Some("image/jxl") | Some("jxl") if cogzilla_tiler::JXL_ENCODE_ENABLED => "jxl",
         Some("image/tiff") | Some("image/geotiff") | Some("tif") | Some("tiff") => "tif",
         Some(other) => {
             return Err(TilerError::BadRequest(format!(
-                "unsupported WMS FORMAT '{other}' (use image/png, image/jpeg, image/webp, or image/tiff)"
+                "unsupported WMS FORMAT '{other}' (use image/png, image/jpeg, image/webp, image/avif, image/jxl, or image/tiff)"
             )));
         }
     };
-    parse_ext_format(ext, webp_quality, jpeg_quality)
+    parse_ext_format_with_quality(ext, webp_quality, jpeg_quality, jxl_quality, quality_lossless)
 }
 
 #[cfg(test)]

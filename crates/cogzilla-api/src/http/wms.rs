@@ -14,9 +14,11 @@ use cogzilla_tiler::encode::encode_rgba_output;
 
 use super::{Resp, parse_coord_crs_with_epsg, query_key};
 use crate::http::geo::cog_native_epsg_and_bounds;
-use crate::http::array_resolve::{finalize_image_output, geotiff_stage_options};
+use crate::http::array_resolve::{geotiff_stage_options, try_finalize_image_output};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
-use crate::http::format::{data_band_count, geotiff_render_format, widest_sample_type};
+use crate::http::format::{
+    data_band_count, geotiff_render_format, wants_scientific_jxl, widest_sample_type,
+};
 use crate::http::parsing::{parse_bbox4, percent_decode, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{open_query_urls, plain_resp, resolve_custom_lut};
@@ -26,8 +28,11 @@ use crate::http::responses::{attach_geo_headers, to_http_response};
 pub(super) use crate::api::wms::{
     WmsNativeCrs, WmsVersion, build_wms_capabilities, build_wms_service_exception,
     WMS_COG_LAYER, WMS_INFO_FORMATS, WmsLayer, build_wms_layer_capabilities, negotiate_wms_version,
-    parse_wms_format, validate_wms_layer_names, wms_layer_crs, wms_projected_crs_is_northing_first,
+    parse_wms_format_with_quality, validate_wms_layer_names, wms_layer_crs,
+    wms_projected_crs_is_northing_first,
 };
+#[cfg(test)]
+pub(super) use crate::api::wms::parse_wms_format;
 #[cfg(test)]
 pub(super) use crate::api::wms::validate_wms_layers;
 
@@ -169,6 +174,8 @@ fn classify_wms_request(
     layer: &str,
     webp_quality: Option<f32>,
     jpeg_quality: u8,
+    jxl_quality: Option<f32>,
+    quality_lossless: bool,
 ) -> Result<WmsCall, WmsOutcome> {
     // WMS 1.1.1 §7.1.3.1: WMS 1.0.0 named the parameter WMTVER, a later server accepts either
     // form, and VERSION takes precedence when both are given.
@@ -232,6 +239,8 @@ fn classify_wms_request(
                     bgcolor: p.bgcolor.as_deref(),
                     webp_quality,
                     jpeg_quality,
+                    jxl_quality,
+                    quality_lossless,
                 },
                 layer,
             )
@@ -274,8 +283,14 @@ async fn handle_cog_wms_inner(
     pq: &ParsedQuery,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<WmsOutcome, TilerError> {
-    let (wms_ver, request, feature_info) =
-        match classify_wms_request(&WmsParams::parse(raw_query), WMS_COG_LAYER, pq.webp_quality, pq.jpeg_quality) {
+    let (wms_ver, request, feature_info) = match classify_wms_request(
+        &WmsParams::parse(raw_query),
+        WMS_COG_LAYER,
+        pq.webp_quality,
+        pq.jpeg_quality,
+        pq.jxl_quality,
+        pq.quality_lossless,
+    ) {
             Err(report) => return Ok(report),
             Ok(WmsCall::Capabilities { version, content_type }) => {
                 let cogs = open_query_urls(engine, &pq.urls, None).await?;
@@ -338,6 +353,7 @@ async fn handle_cog_wms_inner(
             )
             .await?;
             let pq = &pq_wms;
+            let jxl_kind = wants_scientific_jxl(fmt, ct, pq, Some(&cogs[0]), &bands, st)?;
             let fmt = geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             // "The default value is FALSE if this parameter is absent from the request. ... When
             // TRANSPARENT is set to FALSE, non-data pixels shall be set to the value of BGCOLOR"
@@ -346,7 +362,12 @@ async fn handle_cog_wms_inner(
             // values has no colour to give a pixel, and keeps its nodata and mask as before.
             let picture = matches!(
                 fmt,
-                OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
+                OutputFormat::Png
+                    | OutputFormat::Webp { .. }
+                    | OutputFormat::Avif { .. }
+                    | OutputFormat::Jxl { .. }
+                    | OutputFormat::Jpeg { .. }
+                    | OutputFormat::RawRgba
             );
             let opaque = picture && !wms_transparent.unwrap_or(false);
             let return_mask = if picture { !opaque } else { wms_transparent.unwrap_or(pq.return_mask) };
@@ -400,18 +421,32 @@ async fn handle_cog_wms_inner(
                 }
                 // A blank GeoTIFF of sample values: every sample is no data.
                 _ => {
-                    let samples = pixels * bands.output_bands().max(1);
+                    let out_nb = bands.output_bands().max(1);
+                    let samples = pixels * out_nb;
                     if matches!(fmt, OutputFormat::RawF64) {
                         (Bytes::from(f64::NAN.to_le_bytes().repeat(samples)), fmt)
+                    } else if matches!(fmt, OutputFormat::Npy) {
+                        let raw = Bytes::from(f32::NAN.to_le_bytes().repeat(samples));
+                        (
+                            cogzilla_tiler::wrap_raw_f32_as_npy_with_mask(
+                                raw,
+                                out_nb,
+                                out_h,
+                                out_w,
+                                return_mask,
+                            ),
+                            OutputFormat::Npy,
+                        )
                     } else {
                         (Bytes::from(f32::NAN.to_le_bytes().repeat(samples)), OutputFormat::RawF32)
                     }
                 }
             };
-            let (data, ct) = finalize_image_output(
+            let (data, ct) = try_finalize_image_output(
                 data,
                 ct,
                 fmt,
+                jxl_kind,
                 false,
                 out_w,
                 out_h,
@@ -420,7 +455,7 @@ async fn handle_cog_wms_inner(
                 pq.jpeg_quality,
                 return_mask,
                 geotiff_stage_options(pq, fmt, ct, false),
-            );
+            )?;
             *geo_meta = Some((bbox, Some(dst_epsg), is_crs84));
             // "the Content-type header of the response shall be exactly the MIME type given in
             // the valid request" (WMS 1.3.0 §6.10, WMS 1.1.1 §6.6): the GeoTIFF the other routes
@@ -632,6 +667,8 @@ struct GetMapParams<'a> {
     bgcolor: Option<&'a str>,
     webp_quality: Option<f32>,
     jpeg_quality: u8,
+    jxl_quality: Option<f32>,
+    quality_lossless: bool,
 }
 
 /// A GetMap request that is valid by the standard.
@@ -722,8 +759,14 @@ fn parse_getmap_request_for(p: &GetMapParams<'_>, layer: &str) -> Result<GetMapR
         .format
         .filter(|format| !format.trim().is_empty())
         .ok_or_else(|| WmsFault::uncoded("WMS GetMap requires FORMAT"))?;
-    let (fmt, ct) = parse_wms_format(Some(format), p.webp_quality, p.jpeg_quality)
-        .map_err(|e| WmsFault::coded("InvalidFormat", fault_text(&e)))?;
+    let (fmt, ct) = parse_wms_format_with_quality(
+        Some(format),
+        p.webp_quality,
+        p.jpeg_quality,
+        p.jxl_quality,
+        p.quality_lossless,
+    )
+    .map_err(|e| WmsFault::coded("InvalidFormat", fault_text(&e)))?;
     let transparent = match p.transparent {
         None => None,
         Some(raw) => Some(parse_bool_param(raw.trim()).ok_or_else(|| {

@@ -124,7 +124,8 @@ fn finalize_prepared_render_style_to_render_plan_and_finalize_output() {
             set_geo_meta: false,
         },
         &mut geo_meta,
-    );
+    )
+    .unwrap();
     assert_eq!(out_ct, "image/jpeg");
     assert!(geo_meta.is_none());
 
@@ -142,7 +143,8 @@ fn finalize_prepared_render_style_to_render_plan_and_finalize_output() {
             set_geo_meta: true,
         },
         &mut geo_meta,
-    );
+    )
+    .unwrap();
     assert_eq!(out_ct2, "image/png");
     assert_eq!(geo_meta, Some(([1.0, 2.0, 3.0, 4.0], Some(3857), false)));
 
@@ -479,6 +481,7 @@ fn resolve_geotiff_nodata_and_finalize_output_propagate_gdal_nodata() {
             colormap: cogzilla_tiler::ColormapName::Grayscale,
         },
         fmt: OutputFormat::NpyF64,
+        jxl_kind: None,
         ct: crate::http::format::GEOTIFF_CONTENT_TYPE,
         auto_fmt: false,
         custom_lut: None,
@@ -500,7 +503,8 @@ fn resolve_geotiff_nodata_and_finalize_output_propagate_gdal_nodata() {
             set_geo_meta: true,
         },
         &mut geo_meta,
-    );
+    )
+    .unwrap();
     assert_eq!(ct, crate::http::format::GEOTIFF_CONTENT_TYPE);
     let idx = cogzilla_tiff::parse_cog(&tif).expect("parse geotiff");
     assert_eq!(idx.nodata_i64, Some(9_007_199_254_740_993));

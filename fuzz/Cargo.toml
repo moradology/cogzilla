@@ -101,6 +101,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "jxl_encode"
+path = "fuzz_targets/jxl_encode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ffi_arrow_dlpack"
 path = "fuzz_targets/ffi_arrow_dlpack.rs"
 test = false
