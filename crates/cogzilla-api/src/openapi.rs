@@ -8,6 +8,7 @@ enum P<'a> {
     Path(&'a str, &'a str, &'a str),
     Str(&'a str, &'a str),
     ReqStr(&'a str, &'a str),
+    ReqNum(&'a str, &'a str),
     Int(&'a str, &'a str),
     Num(&'a str, &'a str),
     Bool(&'a str, &'a str),
@@ -22,6 +23,7 @@ impl P<'_> {
             P::ReqStr(n, d) => (n, "query", true, d, json!({ "type": "string" })),
             P::Int(n, d) => (n, "query", false, d, json!({ "type": "integer" })),
             P::Num(n, d) => (n, "query", false, d, json!({ "type": "number" })),
+            P::ReqNum(n, d) => (n, "query", true, d, json!({ "type": "number" })),
             P::Bool(n, d) => (n, "query", false, d, json!({ "type": "boolean" })),
             P::Arr(n, ty, d) => (n, "query", false, d, json!({ "type": "array", "items": { "type": ty } })),
         };
@@ -796,6 +798,21 @@ pub fn build_openapi_spec() -> Value {
         FamilyCaps { assets: false, mosaic: false, viewer: true, ogc_maps: true, requires_url: true, catalog_filters: false });
     get(&mut paths, "/cog/validate", cog_tag, "Validate COG structure and layout",
         ps(&[P::ReqStr("url", "Dataset URL"), P::Bool("strict", "Treat warnings as validation errors")]), "application/json");
+    let viewshed_q = [
+        P::ReqStr("url", "DEM dataset URL"), P::ReqNum("lon", "Observer longitude in degrees"),
+        P::ReqNum("lat", "Observer latitude in degrees"),
+        P::Num("radius", "Viewshed radius in metres, at most 200000 (required; alias max_distance)"),
+        P::Num("max_distance", "Alias for radius"), P::Num("observer_height", "Eye height above ground in metres (default 1.7)"),
+        P::Num("target_height", "Target height above ground in metres (default 0)"),
+        P::Num("refraction", "Atmospheric refraction coefficient (default 0.13)"),
+        P::Int("width", "Output width, 2..=1024 (default 256)"), P::Int("height", "Output height, 2..=1024 (default 256)"),
+    ];
+    let viewshed_desc = "Geodesic R2 viewshed around an observer on an observer-centred LAEA grid: PNG mask (visible green), uint8 npy (0 occluded, 1 visible, 255 nodata), or EPSG:4326 GeoTIFF";
+    get(&mut paths, "/cog/viewshed", cog_tag, viewshed_desc, ps(&viewshed_q), "image/png");
+    get(&mut paths, "/cog/viewshed.{format}", cog_tag, viewshed_desc,
+        concat(&[&ps(&[P::Path("format", "string", "Output format (png, npy, tif)")]), &ps(&viewshed_q)]), "image/png");
+    paths["/cog/viewshed.{format}"]["get"]["responses"]["200"]["content"] =
+        json!({ "image/png": {}, "application/x-binary": {}, "image/tiff": {} });
     get(&mut paths, "/cog/stac", cog_tag, "Generate STAC 1.1.0 Item for COG", ps(&[
         P::ReqStr("url", "Dataset URL"), P::Str("id", "STAC Item ID"), P::Str("collection", "STAC Collection ID"),
         P::Str("collection_url", "STAC Collection link URL"), P::Str("datetime", "RFC3339 datetime"),
