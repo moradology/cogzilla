@@ -2567,3 +2567,116 @@ mod oklab_lut_tests;
 
 #[cfg(test)]
 mod dem_plane_tests;
+
+#[cfg(test)]
+mod shaded_relief_simd_tests {
+    use super::*;
+
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    fn shaded_relief_wasm_simd128_matches_scalar() {
+        let mut lut_rgb = [[0u8; 3]; 256];
+        for (i, rgb) in lut_rgb.iter_mut().enumerate() {
+            let v = i as u8;
+            *rgb = [v, v.wrapping_mul(3), 255u8.wrapping_sub(v)];
+        }
+        let min_val = 0.0f32;
+        let inv_range = 255.0 / 1000.0;
+        let halo = 1usize;
+
+        for multidirectional in [false, true] {
+            let fast = ShadedReliefFastPlan::build(
+                &lut_rgb,
+                315.0,
+                45.0,
+                2.0,
+                0.7,
+                multidirectional,
+            );
+            for w in [1usize, 3, 4, 5, 11, 16, 17] {
+                let h = 4usize;
+                let rw = w + 2 * halo;
+                let rh = h + 2 * halo;
+                let mut padded = vec![0.0f32; rw * rh];
+                for y in 0..rh {
+                    for x in 0..rw {
+                        let xf = x as f32;
+                        let yf = y as f32;
+                        padded[y * rw + x] =
+                            300.0 + 180.0 * (xf * 0.45).sin() + 140.0 * (yf * 0.6).cos() + xf * 12.0;
+                    }
+                }
+                // Also exercise NaN center and NaN neighbor edge handling.
+                if w >= 5 {
+                    padded[(halo + 1) * rw + halo + 2] = f32::NAN;
+                    padded[(halo + 2) * rw + halo + 4] = f32::NAN;
+                }
+
+                let mut scalar_rgba = vec![0u8; w * h * 4];
+                let mut scalar_all_opaque = true;
+                for py in 0..h {
+                    let r0 = (py + halo - 1) * rw;
+                    let r1 = (py + halo) * rw;
+                    let r2 = (py + halo + 1) * rw;
+                    let row_off = py * w * 4;
+                    for px in 0..w {
+                        let c = px + halo;
+                        let z_c = padded[r1 + c];
+                        let dst = &mut scalar_rgba[row_off + px * 4..row_off + px * 4 + 4];
+                        if z_c.is_finite() {
+                            let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                            let gx = dem_gradient(padded[r1 + c - 1], z_c, padded[r1 + c + 1]);
+                            let gy = dem_gradient(padded[r0 + c], z_c, padded[r2 + c]);
+                            dst.copy_from_slice(&fast.eval_pixel(idx, gx, gy));
+                        } else {
+                            scalar_all_opaque = false;
+                            dst.copy_from_slice(&[0, 0, 0, 0]);
+                        }
+                    }
+                }
+
+                let mut got_rgba = vec![0u8; w * h * 4];
+                let got_all_opaque = eval_shaded_relief_into(
+                    &padded,
+                    DemPlaneGrid {
+                        w,
+                        h,
+                        halo,
+                        dx_m: 1.0,
+                        dy_m: 1.0,
+                    },
+                    ShadedReliefStyle {
+                        lut_rgb: &lut_rgb,
+                        min_val,
+                        inv_range,
+                        custom: None,
+                        alg: DemAlgorithm::ShadedRelief {
+                            azimuth_deg: 315.0,
+                            altitude_deg: 45.0,
+                            z_factor: 2.0,
+                            blend_intensity: 0.7,
+                            multidirectional,
+                            cast_shadows: false,
+                            ambient_svf: 0.0,
+                            shadow_radius: 0,
+                            penumbra_deg: 0.0,
+                        },
+                    },
+                    false,
+                    &mut got_rgba,
+                );
+                assert_eq!(
+                    got_all_opaque, scalar_all_opaque,
+                    "opacity flag mismatch multidir={multidirectional} w={w}"
+                );
+                for (i, (&g, &s)) in got_rgba.iter().zip(scalar_rgba.iter()).enumerate() {
+                    let diff = g.abs_diff(s);
+                    assert!(
+                        diff <= 1,
+                        "pixel byte {i} mismatch multidir={multidirectional} w={w}: got={g}, scalar={s}"
+                    );
+                }
+            }
+        }
+    }
+}

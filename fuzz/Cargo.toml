@@ -21,6 +21,7 @@ bytes = { version = "1", optional = true }
 hyper = { version = "1", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 cogzilla-parquet = { path = "../crates/cogzilla-parquet" }
+cogzilla-raster = { path = "../crates/cogzilla-raster" }
 cogzilla-zarr = { path = "../crates/cogzilla-zarr" }
 cogzilla-codec = { path = "../crates/cogzilla-codec" }
 cogzilla-kernel = { path = "../crates/cogzilla-kernel" }
@@ -95,6 +96,13 @@ bench = false
 [[bin]]
 name = "predictor"
 path = "fuzz_targets/predictor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ffi_arrow_dlpack"
+path = "fuzz_targets/ffi_arrow_dlpack.rs"
 test = false
 doc = false
 bench = false

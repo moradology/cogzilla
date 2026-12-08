@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-api"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "ahash",
  "bytes",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-catalog"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "ahash",
  "bytes",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-codec"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "brotli",
  "cogzilla-raster",
@@ -234,6 +234,7 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-kernel",
  "cogzilla-parquet",
+ "cogzilla-raster",
  "cogzilla-tiff",
  "cogzilla-zarr",
  "hyper",
@@ -244,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-io"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "ahash",
  "base64 0.22.1",
@@ -277,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-kernel"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "cogzilla-codec",
@@ -296,11 +297,11 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-lz4"
-version = "0.14.0"
+version = "0.15.0"
 
 [[package]]
 name = "cogzilla-parquet"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "cogzilla-codec",
  "cogzilla-raster",
@@ -312,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-pmtiles"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "cogzilla-codec",
  "cogzilla-raster",
@@ -323,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-proj"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
@@ -333,18 +334,18 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-raster"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "cogzilla-rt"
-version = "0.14.0"
+version = "0.15.0"
 
 [[package]]
 name = "cogzilla-tiff"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bytes",
  "cogzilla-codec",
@@ -354,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-tiler"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "ahash",
  "bytes",
@@ -382,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-tms"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "cogzilla-proj",
  "cogzilla-raster",
@@ -393,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-zarr"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "cogzilla-codec",
@@ -415,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-zonal"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "cogzilla-kernel",
  "cogzilla-proj",

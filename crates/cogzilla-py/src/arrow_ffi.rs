@@ -15,6 +15,10 @@ use arrow_array::{
     downcast_dictionary_array,
 };
 use arrow_schema::{DataType, Field, Schema};
+use cogzilla_tiler::ffi_abi::{
+    ArrowFormat, select_wkb_geometry_field, validate_arrow_32bit_offset_bytes,
+    validate_arrow_dictionary_formats,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
@@ -85,11 +89,7 @@ pub fn arrow_table_to_c_stream_capsule(
             ArrowColumnData::Binary(values) => values.iter().flatten().map(Vec::len).sum(),
             _ => 0,
         };
-        if bytes > i32::MAX as usize {
-            return Err(PyValueError::new_err(format!(
-                "column '{name}' holds {bytes} bytes, more than a 32-bit Arrow offset can address"
-            )));
-        }
+        validate_arrow_32bit_offset_bytes(name, bytes).map_err(PyValueError::new_err)?;
     }
 
     let (fields, columns) = table
@@ -202,39 +202,58 @@ pub fn read_arrow_c_stream_wkb(
     .map_err(PyValueError::new_err)
 }
 
+fn data_type_to_arrow_format(dt: &DataType) -> Option<ArrowFormat> {
+    match dt {
+        DataType::Int8 => Some(ArrowFormat::Int(1)),
+        DataType::Int16 => Some(ArrowFormat::Int(2)),
+        DataType::Int32 => Some(ArrowFormat::Int(4)),
+        DataType::Int64 => Some(ArrowFormat::Int(8)),
+        DataType::UInt8 => Some(ArrowFormat::Uint(1)),
+        DataType::UInt16 => Some(ArrowFormat::Uint(2)),
+        DataType::UInt32 => Some(ArrowFormat::Uint(4)),
+        DataType::UInt64 => Some(ArrowFormat::Uint(8)),
+        DataType::Float16 => Some(ArrowFormat::Float(2)),
+        DataType::Float32 => Some(ArrowFormat::Float(4)),
+        DataType::Float64 => Some(ArrowFormat::Float(8)),
+        DataType::Boolean => Some(ArrowFormat::Bool),
+        DataType::Utf8 => Some(ArrowFormat::Utf8),
+        DataType::LargeUtf8 => Some(ArrowFormat::LargeUtf8),
+        DataType::Utf8View => Some(ArrowFormat::Utf8View),
+        DataType::Binary => Some(ArrowFormat::Binary),
+        DataType::LargeBinary => Some(ArrowFormat::LargeBinary),
+        DataType::BinaryView => Some(ArrowFormat::BinaryView),
+        DataType::Null => Some(ArrowFormat::Null),
+        _ => None,
+    }
+}
+
 fn read_arrow_stream_wkb(
     reader: RecordBatchStreamReader,
     attribute: Option<&str>,
 ) -> Result<Vec<ArrowWkbRow>, String> {
     let schema = reader.schema();
-    let mut geom_idx = None;
+    let geom_idx = select_wkb_geometry_field(schema.fields().iter().map(|field| {
+        (
+            field.name().as_str(),
+            data_type_to_arrow_format(field.data_type()).is_some_and(ArrowFormat::is_binary),
+        )
+    }));
     let mut attr_idx = None;
     for (idx, field) in schema.fields().iter().enumerate() {
         let name = field.name().as_str();
-        if matches!(
-            field.data_type(),
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-        ) && (matches!(name, "geometry" | "wkb_geometry") || geom_idx.is_none())
-        {
-            geom_idx = Some(idx);
-        }
         if Some(name) == attribute {
             if let DataType::Dictionary(keys, values) = field.data_type() {
-                if !keys.is_integer() {
-                    return Err(format!(
+                let key_fmt = data_type_to_arrow_format(keys).ok_or_else(|| {
+                    format!(
                         "Arrow dictionary attribute '{name}' has unsupported index type '{keys}'"
-                    ));
-                }
-                if !values.is_integer()
-                    && !matches!(
-                        values.as_ref(),
-                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
                     )
-                {
-                    return Err(format!(
+                })?;
+                let val_fmt = data_type_to_arrow_format(values).ok_or_else(|| {
+                    format!(
                         "Arrow dictionary attribute '{name}' has unsupported value type '{values}'"
-                    ));
-                }
+                    )
+                })?;
+                validate_arrow_dictionary_formats(name, key_fmt, val_fmt)?;
             }
             attr_idx = Some(idx);
         }

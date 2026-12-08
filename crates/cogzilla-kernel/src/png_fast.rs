@@ -390,3 +390,66 @@ pub fn empty_transparent_png(size: u32) -> Bytes {
 
 #[cfg(test)]
 mod depth_tests;
+
+#[cfg(test)]
+mod filter_sub_tests {
+    use super::*;
+
+    fn filter_sub_scalar<const BPP: usize>(src: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + src.len());
+        out.push(1);
+        for i in 0..src.len() {
+            let left = if i >= BPP { src[i - BPP] } else { 0 };
+            out.push(src[i].wrapping_sub(left));
+        }
+        out
+    }
+
+    #[test]
+    fn filter_sub_simd_matches_scalar_across_bpp_and_lengths() {
+        let lengths = [
+            0usize, 1, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 255, 256, 257,
+        ];
+        for &len in &lengths {
+            let src: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(73) ^ (i >> 2) ^ 0x5A) & 0xFF) as u8)
+                .collect();
+
+            let mut dst = vec![0xEEu8; 1 + len];
+            filter_sub_u8_row(&src, &mut dst);
+            assert_eq!(dst, filter_sub_scalar::<1>(&src), "bpp=1 len={len}");
+
+            dst.fill(0xEE);
+            filter_sub_ga_row(&src, &mut dst);
+            assert_eq!(dst, filter_sub_scalar::<2>(&src), "bpp=2 len={len}");
+
+            dst.fill(0xEE);
+            filter_sub_rgb_row(&src, &mut dst);
+            assert_eq!(dst, filter_sub_scalar::<3>(&src), "bpp=3 len={len}");
+
+            dst.fill(0xEE);
+            filter_sub_rgba_row(&src, &mut dst);
+            assert_eq!(dst, filter_sub_scalar::<4>(&src), "bpp=4 len={len}");
+
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                let mut avx = vec![0xDDu8; len];
+                // SAFETY: AVX2 availability verified above; `avx.len() == src.len()`.
+                unsafe { filter_sub_avx2::<1, 15>(&src, &mut avx) };
+                assert_eq!(&avx, &filter_sub_scalar::<1>(&src)[1..], "avx2 bpp=1 len={len}");
+
+                avx.fill(0xDD);
+                unsafe { filter_sub_avx2::<2, 14>(&src, &mut avx) };
+                assert_eq!(&avx, &filter_sub_scalar::<2>(&src)[1..], "avx2 bpp=2 len={len}");
+
+                avx.fill(0xDD);
+                unsafe { filter_sub_avx2::<3, 13>(&src, &mut avx) };
+                assert_eq!(&avx, &filter_sub_scalar::<3>(&src)[1..], "avx2 bpp=3 len={len}");
+
+                avx.fill(0xDD);
+                unsafe { filter_sub_avx2::<4, 12>(&src, &mut avx) };
+                assert_eq!(&avx, &filter_sub_scalar::<4>(&src)[1..], "avx2 bpp=4 len={len}");
+            }
+        }
+    }
+}

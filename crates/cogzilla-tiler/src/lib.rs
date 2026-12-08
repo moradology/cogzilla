@@ -294,7 +294,7 @@ pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, WEB_MERCAT
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodeMask, DecodedTile, OpennessKind,
     PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
-    datetime, hash,
+    datetime, ffi_abi, hash,
 };
 pub use cogzilla_rt::work::CancelTrigger;
 pub use cogzilla_rt::{WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, telemetry, text};

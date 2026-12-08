@@ -486,11 +486,12 @@ jobs:
         run: |
           RUSTFLAGS="" cargo check -p cogzilla-codec -p cogzilla-kernel --no-default-features --target wasm32-unknown-unknown --locked
           RUSTFLAGS="" cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked
-      - name: Test cogzilla-kernel horizon and expr pilot wasm32 under Node
+      - name: Test cogzilla-kernel horizon, shaded-relief, and expr pilot wasm32 under Node
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
         run: |
           RUSTFLAGS="-C target-feature=+simd128" cargo test -p cogzilla-kernel --locked --no-default-features --target wasm32-unknown-unknown --lib horizon
+          RUSTFLAGS="-C target-feature=+simd128" cargo test -p cogzilla-kernel --locked --no-default-features --target wasm32-unknown-unknown --lib shaded_relief_wasm_simd128_matches_scalar
           RUSTFLAGS="-C target-feature=+simd128" cargo test -p cogzilla-kernel --locked --no-default-features --features expr-vm --target wasm32-unknown-unknown --lib expr_pilot_declared_cases
           RUSTFLAGS="-C target-feature=-simd128" cargo test -p cogzilla-kernel --locked --no-default-features --features expr-vm --target wasm32-unknown-unknown --lib expr_pilot_declared_cases
       - name: Test WASM binary inspector and JS helpers
