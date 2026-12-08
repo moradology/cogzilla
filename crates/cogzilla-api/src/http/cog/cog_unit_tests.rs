@@ -284,3 +284,56 @@ async fn cog_preview_bbox_map_feature_render_png_and_oob_tile_returns_404() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(std::str::from_utf8(&body).unwrap_or("").contains("outside dataset bounds"));
 }
+
+#[tokio::test]
+async fn colormap_2d_paints_two_bands_and_plain_two_band_png_stays_400() {
+    let values: Vec<f64> = (0..32).map(|i| f64::from(i % 16) * 6.0).collect();
+    let tif = TempTestFile::write_geotiff("bivariate", 4326, [-90.0, -45.0, 90.0, 45.0], 2, SampleType::Float32, &values, 4, 4);
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let base = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={}&bidx=1&bidx=2", tif.url());
+
+    let (status, _, _) = send_req(&engine, Method::GET, &base, b"", &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "2-band PNG without colormap_2d");
+
+    let uri = format!("{base}&colormap_2d=joshua_stevens&rescale=0,100&rescale=0,100");
+    let (status, hdrs, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(hdrs[hyper::header::CONTENT_TYPE], "image/png");
+    let (w, h, rgba) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+    assert_eq!((w, h), (256, 256));
+    assert!(rgba.chunks_exact(4).any(|p| p[3] == 255) && rgba.chunks_exact(4).any(|p| p[3] == 0));
+
+    for bad in ["colormap_2d=nope", "colormap_space=hsv"] {
+        let (status, _, body) = send_req(&engine, Method::GET, &format!("{base}&{bad}"), b"", &[]).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {}", String::from_utf8_lossy(&body));
+    }
+    let one = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={}&bidx=1&colormap_2d=teal_magenta", tif.url());
+    assert_eq!(send_req(&engine, Method::GET, &one, b"", &[]).await.0, StatusCode::BAD_REQUEST);
+
+    // A buffered tile is `(256 + 2·buffer)²`; the planes must split at that size.
+    let (status, _, body) = send_req(&engine, Method::GET, &format!("{base}&buffer=2&colormap_2d=joshua_stevens"), b"", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (w, h, buffered) = cogzilla_codec::decode_png_rgba(&body).unwrap();
+    assert_eq!((w, h), (260, 260));
+    let crop: Vec<u8> = buffered.chunks_exact(260 * 4).skip(2).take(256).flat_map(|row| &row[8..8 + 256 * 4]).copied().collect();
+    let (_, _, plain) = cogzilla_codec::decode_png_rgba(&send_req(&engine, Method::GET, &format!("{base}&colormap_2d=joshua_stevens"), b"", &[]).await.2).unwrap();
+    assert_eq!(crop, plain, "buffered tile interior matches the unbuffered tile");
+
+    let tif = format!("/cog/tiles/WebMercatorQuad/0/0/0.tif?url={}&bidx=1&bidx=2&colormap_2d=joshua_stevens&rescale=0,100", tif.url());
+    assert_eq!(send_req(&engine, Method::GET, &tif, b"", &[]).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn colormaps_2d_routes_list_and_draw_legends() {
+    let engine = Arc::new(TileEngine::new(1024 * 1024));
+    let (status, _, body) = send_req(&engine, Method::GET, "/colorMaps2d", b"", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["colormaps"].as_array().unwrap().len(), 4);
+
+    let (status, hdrs, body) = send_req(&engine, Method::GET, "/colorMaps2d/blue_orange.png?width=32", b"", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hdrs[hyper::header::CONTENT_TYPE], "image/png");
+    assert_eq!(cogzilla_codec::decode_png_rgba(&body).unwrap().0, 32);
+    assert_eq!(send_req(&engine, Method::GET, "/colorMaps2d/viridis.png", b"", &[]).await.0, StatusCode::NOT_FOUND);
+}
