@@ -730,6 +730,7 @@ async fn snap_root_tile_matrix_sets() {
     insta::assert_json_snapshot!(json_document(None, "/tileMatrixSets").await);
 }
 
+#[cfg(all(feature = "avif-encode", feature = "jxl-encode"))]
 #[tokio::test]
 async fn snap_cog_wms_capabilities_1_3_0() {
     let (temp, url) = cog_fixture();
@@ -742,6 +743,7 @@ async fn snap_cog_wms_capabilities_1_3_0() {
     );
 }
 
+#[cfg(all(feature = "avif-encode", feature = "jxl-encode"))]
 #[tokio::test]
 async fn snap_cog_wms_capabilities_1_1_1() {
     let (temp, url) = cog_fixture();
