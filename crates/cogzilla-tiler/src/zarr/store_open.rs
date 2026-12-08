@@ -807,12 +807,14 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                         fetch_cold_root_meta(inner_store, &zmeta_uri, ".zmetadata"),
                     ))
                     .await;
-                    let is_auth_fallthrough = |e: &ZarrError| match e {
-                        ZarrError::UpstreamError { detail, .. } => {
-                            let d = detail.to_ascii_lowercase();
-                            d.contains("403") || d.contains("401") || d.contains("forbidden") || d.contains("accessdenied")
-                        }
-                        _ => false,
+                    let is_auth_fallthrough = |e: &ZarrError| {
+                        matches!(
+                            e,
+                            ZarrError::UpstreamRefused {
+                                status: 401 | 403,
+                                ..
+                            } | ZarrError::Forbidden(_)
+                        )
                     };
                     let winner = match (r_zarr, r_zmeta) {
                         (Ok(Some(hit)), _) => Some((RootObject::ZarrJson, zarr_uri.as_str(), hit)),

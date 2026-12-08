@@ -1460,12 +1460,6 @@ impl PlaneSlicePlan {
             .checked_add(self.elem_size)
     }
 
-    /// True when full-chunk plane extraction streams bounded L2 blocks without allocating a
-    /// full-volume decode buffer (uncompressed or Blosc).
-    pub(crate) fn is_streaming_plane(&self) -> bool {
-        matches!(self.compressor, None | Some(Compressor::Blosc))
-    }
-
     /// Bounded compressed prefix size (in bytes) sufficient to extract this 2-D plane from a
     /// sharded inner chunk without downloading trailing unselected bands/timesteps.
     pub(crate) fn max_prefix_bytes(&self) -> Option<u64> {

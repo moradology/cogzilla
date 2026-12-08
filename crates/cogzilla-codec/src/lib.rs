@@ -1388,11 +1388,19 @@ pub fn zstd_prefix_into(
     }
     let mut cursor = src;
     let mut dec = FrameDecoder::new();
+    // Cap `max_window_size` BEFORE `init()` so a hostile 9-byte header cannot reserve 100 MiB
+    // inside `DecodeBuffer::reset` before `check_zstd_prefix_bounds` runs (important on wasm32).
+    let window_cap = expected_frame_size
+        .unwrap_or(dst.len())
+        .max(dst.len())
+        .max(128 * 1024) as u64;
+    dec.set_max_window_size(window_cap);
     if dec.init(&mut cursor).is_err() {
         return Ok(None);
     }
     let has_fcs = (src[4] >> 6) != 0 || (src[4] & 0x20) != 0;
-    if has_fcs && !check_zstd_prefix_bounds(dec.content_size(), dst.len(), expected_frame_size)? {
+    let declared_fcs = dec.content_size();
+    if has_fcs && !check_zstd_prefix_bounds(declared_fcs, dst.len(), expected_frame_size)? {
         return Ok(None);
     }
     if dst.is_empty() {
@@ -1407,6 +1415,7 @@ pub fn zstd_prefix_into(
         // frames) while `!is_finished()`. Since `zstd_prefix_header_ready` already verified
         // `Content_Checksum_flag == 0`, feeding a 3-byte empty `Last_Block=1, Raw, Size=0`
         // header cleanly finalizes the decoder so `collect()` drains the decoded prefix.
+        debug_assert_eq!(src[4] & 0x04, 0, "synthetic last block requires no checksum");
         const EMPTY_LAST_RAW_BLOCK: [u8; 3] = [0x01, 0x00, 0x00];
         if dec
             .decode_blocks(&EMPTY_LAST_RAW_BLOCK[..], BlockDecodingStrategy::UptoBlocks(1))
@@ -1418,6 +1427,12 @@ pub fn zstd_prefix_into(
     let Some(buf) = dec.collect() else {
         return Ok(None);
     };
+    if finished && has_fcs && buf.len() as u64 != declared_fcs {
+        return Err(CodecError::SizeMismatch {
+            expected: usize::try_from(declared_fcs).unwrap_or(usize::MAX),
+            got: buf.len(),
+        });
+    }
     if buf.len() < dst.len() {
         return Ok(None);
     }

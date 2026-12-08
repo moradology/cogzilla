@@ -1866,13 +1866,11 @@ where
             Ok(prefix_fallbacks)
         };
 
-    // Budget batch concurrency by the actual per-item working set for the active decode route.
+    // Budget batch concurrency by the actual per-item working set for the active fetch+decode route.
     let per_item_bytes = if let (Some(plan), Some(prefix_cap)) = (sharded_prefix_plan, max_prefix_bytes) {
         plan.plane_end_bytes()
             .unwrap_or(plane_bytes)
             .saturating_add(prefix_cap as usize)
-    } else if batch_plane_plan.as_ref().is_some_and(PlaneSlicePlan::is_streaming_plane) {
-        plane_bytes
     } else {
         decoded_chunk_bytes
     };
