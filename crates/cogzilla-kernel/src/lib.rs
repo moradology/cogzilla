@@ -133,6 +133,7 @@ pub(crate) mod bandmath;
 pub mod color_formula;
 pub mod colormap;
 pub mod colormap_catalog;
+pub mod colormap2d;
 #[cfg(feature = "expr-vm")]
 pub mod expr_ast;
 #[cfg(feature = "expr-vm")]
@@ -142,6 +143,7 @@ pub mod expr_ops;
 #[cfg(feature = "expr-vm")]
 pub mod expr_vm;
 pub mod jpeg_fast;
+pub mod oklab;
 pub(crate) mod math_fast;
 pub mod pixel_selection;
 pub mod png_fast;
@@ -165,7 +167,8 @@ pub use cogzilla_proj::{Affine2D, CoordPlan, CrsModel, TileCoord};
 
 pub use bandmath::{SpectralExpr, fast_db_from_power};
 pub use color_formula::ColorFormula;
-pub use colormap::{ColormapLut, ColormapName, CustomColormap};
+pub use colormap::{ColormapLut, ColormapName, ColormapSpace, CustomColormap};
+pub use colormap2d::{Colormap2d, Colormap2dName, Lut2d, colorize_bivariate_rgba, render_legend_png};
 pub use colormap_catalog::try_catalog_lut;
 #[cfg(feature = "expr-vm")]
 pub use expr_focal::SpatialOp;

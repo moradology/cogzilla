@@ -75,6 +75,7 @@ fn base_params<'a>(
             has_asset_exprs: false,
             has_color_formula: false,
             return_mask: true,
+            colormap_2d: None,
         },
     }
 }

@@ -20,6 +20,8 @@ pub const MAX_LEAF_DIR_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_DECODED_TILE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod bake;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod cache;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod dispatch;

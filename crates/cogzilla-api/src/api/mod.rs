@@ -106,6 +106,26 @@ pub fn list_colormaps_json(host: &str) -> serde_json::Value {
     serde_json::json!({ "colormaps": items })
 }
 
+/// `GET /colorMaps2d`: the built-in 2D colormaps and their legend images.
+pub fn list_colormaps_2d_json(host: &str) -> serde_json::Value {
+    let origin = normalize_http_origin(host);
+    let items: Vec<serde_json::Value> = cogzilla_tiler::Colormap2dName::ALL
+        .iter()
+        .map(|id| {
+            serde_json::json!({
+                "id": id.as_str(),
+                "links": [{
+                    "href": format!("{origin}/colorMaps2d/{id}.png"),
+                    "rel": "item",
+                    "type": "image/png",
+                    "title": format!("Legend of {id} 2D ColorMap")
+                }]
+            })
+        })
+        .collect();
+    serde_json::json!({ "colormaps": items })
+}
+
 /// Build the JSON response for `POST /mosaic/register`.
 pub fn build_register_response_json(
     name: &str,

@@ -127,6 +127,10 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) colormap_explicit: bool,
     pub(in crate::http) colormap_name_set: bool,
     pub(in crate::http) colormap_type_linear: bool,
+    /// `colormap_2d=`: built-in 2D colormap for two-channel visual output.
+    pub(in crate::http) colormap_2d: Option<cogzilla_tiler::Colormap2dName>,
+    /// `colormap_space=`: colour space for `colormap_type=linear` ramps.
+    pub(in crate::http) colormap_space: cogzilla_tiler::ColormapSpace,
     pub(in crate::http) max_size_zero: bool,
     pub(in crate::http) zarr_variable: Option<String>,
     pub(in crate::http) zarr_group: Option<String>,

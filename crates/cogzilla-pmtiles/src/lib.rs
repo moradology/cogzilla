@@ -20,7 +20,7 @@
 //! | Bounded payload compression and decompression | [`compress_pmtiles_bytes`], [`decompress_pmtiles_bytes`] |
 //! | Map between XYZ `(z, x, y)` and Hilbert `tile_id` | [`zxy_to_tile_id`], [`tile_id_to_zxy`], [`zoom_base_tile_id`] |
 //! | Parse JSON metadata and detect terrain elevation encodings | [`PmTilesMetadata`], [`TerrainEncoding`], [`MAX_METADATA_BYTES`] |
-//! | Build clustered PMTiles v3 archives in memory | [`PmTilesBuilder`] |
+//! | Build clustered PMTiles v3 archives in memory or streamed to disk | [`PmTilesBuilder`], [`PmTilesStreamWriter`] |
 //! | Handle parsing, bounds, and size-cap errors | [`PmTilesError`] |
 //!
 //! # Example
@@ -88,7 +88,7 @@ pub use header::{
 };
 pub use hilbert::{tile_id_to_zxy, zoom_base_tile_id, zxy_to_tile_id};
 pub use metadata::{MAX_METADATA_BYTES, PmTilesMetadata};
-pub use writer::PmTilesBuilder;
+pub use writer::{PmTilesBuilder, PmTilesStreamWriter};
 
 pub use cogzilla_rt::ErrorKind;
 
@@ -112,6 +112,8 @@ pub enum PmTilesError {
     InvalidTileCoord(String),
     #[error("PMTiles payload exceeds limit ({actual} > {limit})")]
     SizeCapExceeded { limit: usize, actual: usize },
+    #[error("PMTiles I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 impl PmTilesError {
@@ -125,6 +127,7 @@ impl PmTilesError {
             Self::UnsupportedVersion(_) | Self::UnsupportedCompression(_) => ErrorKind::Unsupported,
             Self::InvalidTileCoord(_) => ErrorKind::OutOfBounds,
             Self::SizeCapExceeded { .. } => ErrorKind::LimitExceeded,
+            Self::Io(_) => ErrorKind::Io,
         }
     }
 }

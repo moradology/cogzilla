@@ -205,6 +205,7 @@ pub(super) struct RequestCtx<'a> {
     pub(super) if_none_match: Option<&'a str>,
 }
 
+pub use self::cog::bake::{BakeRequest, bake_cog_pmtiles};
 pub use self::router::{handle_bytes_request, handle_request};
 pub(crate) use self::band_request::to_auto_channel_query;
 pub(crate) use self::geo::parse_coord_crs_with_epsg;

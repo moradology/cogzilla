@@ -194,6 +194,7 @@ fn plainly(paint: &Paint, selected: &Selected, pixels: usize) -> Vec<u8> {
                 Paint::Gray { min, max, colormap } => (*min, *max, *colormap),
                 Paint::Rgb { min, max } => (min[0], max[0], ColormapName::Grayscale),
                 Paint::Lupton(_) => (0.0, 255.0, ColormapName::Grayscale),
+                Paint::Bivariate { min, max, .. } => (min[0], max[0], ColormapName::Grayscale),
             };
             let lut = (colormap != ColormapName::Grayscale).then(|| colormap.lut());
             for (px, v) in out.chunks_exact_mut(4).zip(&selected.values) {

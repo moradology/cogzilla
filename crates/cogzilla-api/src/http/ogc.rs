@@ -389,6 +389,7 @@ pub(super) fn tile_inputs(pq: &ParsedQuery) -> core_tile::TileInputs<'_> {
         has_asset_exprs: !pq.asset_exprs.is_empty(),
         has_color_formula: pq.color_formula.is_some(),
         return_mask: pq.return_mask,
+        colormap_2d: pq.colormap_2d,
     }
 }
 
