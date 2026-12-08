@@ -325,6 +325,9 @@ export class SharedFetchPool {
 
     // Active in-flight shared fetches: flightKey -> { consumers, controller }
     this._inFlight = new Map();
+    // Active in-flight `cache: 'reload'` flights keyed by baseFlightKey so concurrent Web Workers
+    // revalidating the exact same URL/range coalesce onto one reload GET instead of stampeding.
+    this._inFlightReloads = new Map();
     // Active in-flight explicit-range spans per URL for overlapping sub-range joining
     this._inFlightSpans = new Map();
     // Per-origin active flights, active hedges, and free-socket wakeup callbacks
@@ -803,16 +806,26 @@ export class SharedFetchPool {
       }
     }
 
-    if (bypassCache) {
-      this._invalidateUrl(url, { countAsVersion: false });
-    }
-    const dispatchGen = bypassCache
-      ? this._bumpUrlGeneration(url, { explicit: true })
-      : this._getUrlGeneration(url);
-    const dispatchExplicitGen = this._getExplicitInvalidationGen(url);
-    const flightKey = makeFlightKey(dispatchGen);
+    let flight = bypassCache ? this._inFlightReloads.get(baseFlightKey) : undefined;
+    let flightKey;
+    let dispatchGen;
+    let dispatchExplicitGen;
     const flightOrigin = urlOrigin(url);
-    let flight = this._inFlight.get(flightKey);
+    if (flight && !flight.aborted) {
+      flightKey = flight.flightKey;
+      dispatchGen = flight.dispatchGen;
+      dispatchExplicitGen = flight.dispatchExplicitGen;
+    } else {
+      if (bypassCache) {
+        this._invalidateUrl(url, { countAsVersion: false });
+      }
+      dispatchGen = bypassCache
+        ? this._bumpUrlGeneration(url, { explicit: true })
+        : this._getUrlGeneration(url);
+      dispatchExplicitGen = this._getExplicitInvalidationGen(url);
+      flightKey = makeFlightKey(dispatchGen);
+      flight = this._inFlight.get(flightKey);
+    }
     if (flight?.aborted) {
       flight = undefined;
     }
@@ -1107,6 +1120,9 @@ export class SharedFetchPool {
             this._decOrigin(this._originFlights, flightOrigin);
             this._notifySlotFreed(flightOrigin);
           }
+          if (bypassCache && this._inFlightReloads.get(baseFlightKey) === entry) {
+            this._inFlightReloads.delete(baseFlightKey);
+          }
           if (spanRec) {
             const set = this._inFlightSpans.get(url);
             if (set) {
@@ -1118,8 +1134,14 @@ export class SharedFetchPool {
       })();
 
       entry.promise = promise;
+      entry.flightKey = flightKey;
+      entry.dispatchGen = dispatchGen;
+      entry.dispatchExplicitGen = dispatchExplicitGen;
       flight = entry;
       this._inFlight.set(flightKey, flight);
+      if (bypassCache) {
+        this._inFlightReloads.set(baseFlightKey, flight);
+      }
       this._incOrigin(this._originFlights, flightOrigin);
       if (spanRec) {
         spanRec.flight = flight;
@@ -1150,6 +1172,9 @@ export class SharedFetchPool {
             this._inFlight.delete(flightKey);
             this._decOrigin(this._originFlights, flightOrigin);
             this._notifySlotFreed(flightOrigin);
+          }
+          if (bypassCache && this._inFlightReloads.get(baseFlightKey) === flight) {
+            this._inFlightReloads.delete(baseFlightKey);
           }
           flight.releaseGate?.('aborted');
           this._stats.abortedOriginFetches += 1;
