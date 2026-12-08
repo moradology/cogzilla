@@ -334,7 +334,15 @@ async fn getmap_content_type_is_exactly_the_requested_format() {
         let document = text(&wms(&engine, &url, &format!("SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}")).await);
         let listed = document.split("<GetMap>").nth(1).unwrap().split("</GetMap>").next().unwrap();
         let formats: Vec<&str> = listed.split("<Format>").skip(1).map(|f| f.split("</Format>").next().unwrap()).collect();
-        assert_eq!(formats, ["image/png", "image/jpeg", "image/webp", "image/tiff"], "{version}");
+        let mut expected = vec!["image/png", "image/jpeg", "image/webp"];
+        if cfg!(feature = "avif-encode") {
+            expected.push("image/avif");
+        }
+        if cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32"))) {
+            expected.push("image/jxl");
+        }
+        expected.push("image/tiff");
+        assert_eq!(formats, expected, "{version}");
         for format in formats {
             let query = format!("REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{crs}&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT={format}");
             let response = wms(&engine, &url, &query).await;
