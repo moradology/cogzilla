@@ -95,6 +95,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"Algorithm identifier\",\"in\":\"path\",\"name\":\"algorithmId\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Alias for f\",\"in\":\"query\",\"name\":\"format\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Apply TIFF/Zarr scale & offset\",\"in\":\"query\",\"name\":\"unscale\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Apply band scale/offset\",\"in\":\"query\",\"name\":\"unscale\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Apply dataset internal scale/offset\",\"in\":\"query\",\"name\":\"unscale\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Apply dataset scale/offset\",\"in\":\"query\",\"name\":\"unscale\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Asset key name (default 'data')\",\"in\":\"query\",\"name\":\"asset_name\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -135,6 +136,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"Colorbar width\",\"in\":\"query\",\"name\":\"width\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Colormap identifier\",\"in\":\"path\",\"name\":\"colorMapId\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Colormap type (explicit or linear)\",\"in\":\"query\",\"name\":\"colormap_type\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Column\",\"in\":\"path\",\"name\":\"x\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Comma-separated 1-based band indices\",\"in\":\"query\",\"name\":\"bidx\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Comma-separated STAC collection IDs\",\"in\":\"query\",\"name\":\"collections\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Comma-separated collection IDs\",\"in\":\"query\",\"name\":\"collections\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -148,6 +150,8 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"DEM COG/GeoTIFF URL for live per-pixel DEM-assisted RPC00B orthorectification\",\"in\":\"query\",\"name\":\"dem_url\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Dataset URL\",\"in\":\"query\",\"name\":\"url\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Decode CF time coordinates to ISO-8601 (default true)\",\"in\":\"query\",\"name\":\"decode_times\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Elevation band\",\"in\":\"query\",\"name\":\"bidx\",\"required\":false,\"schema\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"}}",
+    "{\"description\":\"Elevation lattice size per side: 17, 33, 65 (default), 129 or 257\",\"in\":\"query\",\"name\":\"grid_size\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Emit Cloud-Optimized tiled GeoTIFF (256x256 default tile size)\",\"in\":\"query\",\"name\":\"tiff_tiled\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Emit EPSG:<code> instead of OGC URI\",\"in\":\"query\",\"name\":\"use_epsg\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Epoch t1 ISO-8601/RFC3339 instant or interval for dual/multi-window mosaic differencing\",\"in\":\"query\",\"name\":\"datetime_a\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -187,6 +191,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"Maximum grid dimension for vector extraction (default 512)\",\"in\":\"query\",\"name\":\"max_size\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Maximum image dimension for statistics sampling\",\"in\":\"query\",\"name\":\"max_size\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Maximum matching scenes to scan per query\",\"in\":\"query\",\"name\":\"scan_limit\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Maximum mesh error in metres (default 1.0; 0 = full lattice)\",\"in\":\"query\",\"name\":\"mesh_error\",\"required\":false,\"schema\":{\"type\":\"number\"}}",
     "{\"description\":\"Maximum output dimension\",\"in\":\"query\",\"name\":\"max_size\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Maximum preview dimension\",\"in\":\"query\",\"name\":\"max_size\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Maximum size for raster statistics\",\"in\":\"query\",\"name\":\"max_size\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
@@ -196,6 +201,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count, iqr, medoid, quality_high, quality_low, p10..p90, p<N>, percentile_<N>)\",\"in\":\"query\",\"name\":\"pixel_selection\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"MosaicJSON document URL\",\"in\":\"query\",\"name\":\"url\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Named rio-tiler colormap\",\"in\":\"query\",\"name\":\"colormap_name\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Nodata override\",\"in\":\"query\",\"name\":\"nodata\",\"required\":false,\"schema\":{\"type\":\"number\"}}",
     "{\"description\":\"Optional bounding box `minx,miny,maxx,maxy` (defaults to full dataset bounds)\",\"in\":\"query\",\"name\":\"bbox\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Optional bounding box minx,miny,maxx,maxy\",\"in\":\"query\",\"name\":\"bbox\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Optional epoch t3 ISO-8601/RFC3339 instant or interval (max 4 windows)\",\"in\":\"query\",\"name\":\"datetime_c\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -266,6 +272,8 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"Response format (json or ndjson)\",\"in\":\"query\",\"name\":\"f\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Response format (json, png, jpg, webp)\",\"in\":\"query\",\"name\":\"f\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Return categorical pixel counts\",\"in\":\"query\",\"name\":\"categorical\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Row addressing: xyz (default, north origin) or tms (south origin)\",\"in\":\"query\",\"name\":\"scheme\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Row\",\"in\":\"path\",\"name\":\"y\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"SRS for a 1.1.1 GetMap (required): one the layer lists, which are EPSG:4326, EPSG:3857, the dataset's own and those of the TileMatrixSets\",\"in\":\"query\",\"name\":\"SRS\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"STAC Collection ID\",\"in\":\"query\",\"name\":\"collection\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"STAC Collection link URL\",\"in\":\"query\",\"name\":\"collection_url\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -274,6 +282,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"STAC Item URL\",\"in\":\"query\",\"name\":\"url\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"STAC asset names (optionally with |bidx= or |expression=)\",\"in\":\"query\",\"name\":\"assets\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
     "{\"description\":\"Scalar band-math quality score expression evaluated per scene for pixel_selection=quality_high or quality_low\",\"in\":\"query\",\"name\":\"quality_expr\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Scalar elevation expression\",\"in\":\"query\",\"name\":\"expression\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Set to 'native' to emit exact native grid cell intersections along the transect\",\"in\":\"query\",\"name\":\"mode\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Sort scenes newest-first before compositing\",\"in\":\"query\",\"name\":\"sort_by_datetime\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Streaming temporal reducer across selected time slices (mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, degree_days)\",\"in\":\"query\",\"name\":\"temporal_op\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -294,6 +303,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"Tile scale factor (1..4)\",\"in\":\"query\",\"name\":\"tile_scale\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Tile zoom level override (defaults to archive max_zoom)\",\"in\":\"query\",\"name\":\"z\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Tile zoom level\",\"in\":\"path\",\"name\":\"z\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"TileMatrixSet (WorldCRS84Quad)\",\"in\":\"path\",\"name\":\"tileMatrixSetId\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"TileMatrixSet identifier (WebMercatorQuad)\",\"in\":\"path\",\"name\":\"tileMatrixSetId\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"TileMatrixSet identifier\",\"in\":\"path\",\"name\":\"tileMatrixSetId\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Time denominator for trend_slope / harmonic reducers (year, day, step)\",\"in\":\"query\",\"name\":\"trend_unit\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -312,15 +322,18 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"Zarr group subtree path\",\"in\":\"query\",\"name\":\"group\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Zarr store URL\",\"in\":\"query\",\"name\":\"url\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)\",\"in\":\"query\",\"name\":\"id_field\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Zoom\",\"in\":\"path\",\"name\":\"z\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"rio-color formula (e.g. Gamma RGB 1.5)\",\"in\":\"query\",\"name\":\"color_formula\",\"required\":false,\"schema\":{\"type\":\"string\"}}"
   ],
   "distinct_responses": [
     "200 {\"content\":{\"application/geo+json\":{}},\"description\":\"Successful Response\"}",
     "200 {\"content\":{\"application/json\":{}},\"description\":\"Successful Response\"}",
     "200 {\"content\":{\"application/vnd.oai.openapi+json\":{}},\"description\":\"Successful Response\"}",
+    "200 {\"content\":{\"application/vnd.quantized-mesh\":{}},\"description\":\"Successful Response\"}",
     "200 {\"content\":{\"application/xml\":{}},\"description\":\"Successful Response\"}",
     "200 {\"content\":{\"image/png\":{}},\"description\":\"Successful Response\"}",
     "200 {\"content\":{\"text/html\":{}},\"description\":\"Successful Response\"}",
+    "204 {\"description\":\"No Content (tile outside the data or all nodata)\"}",
     "400 {\"description\":\"Bad Request\"}",
     "404 {\"description\":\"Not Found\"}",
     "422 {\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/HTTPValidationError\"}}},\"description\":\"Validation Error\"}"
@@ -428,6 +441,14 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
         "Cloud Optimized GeoTIFF"
       ]
     },
+    "GET /cog/layer.json": {
+      "parameters": "url* maxzoom",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Cesium quantized-mesh terrain layer.json",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
     "GET /cog/map": {
       "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews bbox bbox-crs crs width height max_size f",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
@@ -520,6 +541,14 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding colormap_2d format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Cloud Optimized GeoTIFF tile (auto format)",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.terrain": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* scheme mesh_error grid_size bidx expression nodata unscale",
+      "responses": "200 application/vnd.quantized-mesh | 204 | 400 | 404 | 422 application/json",
+      "summary": "Cesium Quantized-Mesh 1.0 terrain tile (Martini RTIN; WorldCRS84Quad only; 204 when all nodata)",
       "tags": [
         "Cloud Optimized GeoTIFF"
       ]
