@@ -1,0 +1,114 @@
+use super::*;
+
+const R: f64 = 6_371_000.0;
+
+fn params(col: f32, row: f32, eye: f32, cell: f32, k: f64) -> ViewshedParams {
+    ViewshedParams {
+        observer_col: col,
+        observer_row: row,
+        observer_height_m: eye,
+        target_height_m: 0.0,
+        max_distance_m: f32::INFINITY,
+        cell_size_m: cell,
+        earth_radius_m: R,
+        refraction_k: k,
+        observer_elevation_override: None,
+    }
+}
+
+#[test]
+fn flat_earth_horizon_matches_curvature_formula() {
+    let (n, cell) = (121, 1000.0f32);
+    let dem = vec![0.0f32; n * n];
+    let c = (n / 2) as f32;
+    let out = compute_viewshed(&dem, n, n, &params(c, c, 100.0, cell, 0.13)).unwrap();
+    let expected_px = (2.0 * R * 100.0 / 0.87).sqrt() / f64::from(cell);
+    let row = &out[(n / 2) * n..(n / 2 + 1) * n];
+    let last_visible = (n / 2..n).take_while(|&x| row[x] == VIEWSHED_VISIBLE).last().unwrap();
+    let got = (last_visible - n / 2) as f64;
+    assert!((got - expected_px).abs() <= 1.0, "horizon {got} px vs {expected_px} px");
+    assert!(row[n / 2 + expected_px.ceil() as usize + 1..].iter().all(|&v| v == VIEWSHED_OCCLUDED));
+}
+
+#[test]
+fn wall_casts_exact_geometric_shadow() {
+    let n = 81;
+    let mut dem = vec![0.0f32; n * n];
+    for r in 0..n {
+        dem[r * n + 30] = 5.0;
+    }
+    // Eye 10 m up, wall top 5 m at 20 px: the shadow ends at 40 px.
+    let out = compute_viewshed(&dem, n, n, &params(10.0, 40.0, 10.0, 1.0, 1.0)).unwrap();
+    let row = &out[40 * n..41 * n];
+    assert!(row[..=30].iter().all(|&v| v == VIEWSHED_VISIBLE));
+    assert!(row[31..50].iter().all(|&v| v == VIEWSHED_OCCLUDED), "{:?}", &row[31..50]);
+    assert!(row[51..].iter().all(|&v| v == VIEWSHED_VISIBLE));
+}
+
+/// Exact line of sight from the observer to one cell centre, sampled every 1/8 px.
+fn brute_force(dem: &[f32], n: usize, p: &ViewshedParams, cx: usize, cy: usize) -> bool {
+    let (ox, oy) = (f64::from(p.observer_col), f64::from(p.observer_row));
+    let eye = f64::from(dem[oy as usize * n + ox as usize]) + f64::from(p.observer_height_m);
+    let curv = (1.0 - p.refraction_k) / (2.0 * p.earth_radius_m);
+    let (rx, ry) = (cx as f64 - ox, cy as f64 - oy);
+    let len = rx.hypot(ry);
+    let cell = f64::from(p.cell_size_m);
+    let slope = |z: f64, s: f64| (z - s * s * curv - eye) / s;
+    let target = slope(f64::from(dem[cy * n + cx]) + f64::from(p.target_height_m), len * cell);
+    let steps = (len * 8.0).ceil() as usize;
+    (1..steps).all(|i| {
+        let t = i as f64 / steps as f64;
+        let z = sample(dem, n, n, ox + rx * t, oy + ry * t);
+        slope(f64::from(z), len * t * cell) <= target
+    })
+}
+
+#[test]
+fn r2_agrees_with_brute_force_on_rolling_hills() {
+    let n = 65;
+    let dem: Vec<f32> = (0..n * n)
+        .map(|i| {
+            let (x, y) = ((i % n) as f32, (i / n) as f32);
+            40.0 * (x * 0.31).sin() * (y * 0.23).cos() + 25.0 * ((x + y) * 0.17).sin()
+        })
+        .collect();
+    let p = params(32.0, 32.0, 10.0, 30.0, 0.13);
+    let out = compute_viewshed(&dem, n, n, &p).unwrap();
+    let agree = (0..n * n)
+        .filter(|&i| (out[i] == VIEWSHED_VISIBLE) == (i == 32 * n + 32 || brute_force(&dem, n, &p, i % n, i / n)))
+        .count();
+    let ratio = agree as f64 / (n * n) as f64;
+    assert!(ratio >= 0.99, "agreement {ratio}");
+}
+
+#[test]
+fn nodata_observer_errors_and_nodata_cells_are_transparent() {
+    let n = 41;
+    let mut dem = vec![0.0f32; n * n];
+    dem[20 * n + 20] = f32::NAN;
+    let p = params(20.0, 20.0, 2.0, 1.0, 1.0);
+    assert_eq!(compute_viewshed(&dem, n, n, &p), Err(ViewshedError::ObserverNodata));
+    let ok = ViewshedParams { observer_elevation_override: Some(0.0), ..p };
+    assert!(compute_viewshed(&dem, n, n, &ok).is_ok());
+
+    // A tall wall with a nodata gap: the gap does not block, the cells behind it stay visible.
+    let mut dem = vec![0.0f32; n * n];
+    for r in 0..n {
+        dem[r * n + 25] = if (18..=22).contains(&r) { f32::NAN } else { 100.0 };
+    }
+    let out = compute_viewshed(&dem, n, n, &p).unwrap();
+    assert_eq!(out[20 * n + 25], VIEWSHED_NODATA);
+    assert!(out[20 * n + 26..21 * n].iter().all(|&v| v == VIEWSHED_VISIBLE));
+    assert_eq!(out[10 * n + 35], VIEWSHED_OCCLUDED);
+}
+
+#[test]
+fn max_distance_marks_nodata() {
+    let n = 21;
+    let dem = vec![0.0f32; n * n];
+    let p = ViewshedParams { max_distance_m: 5.0, ..params(10.0, 10.0, 2.0, 1.0, 1.0) };
+    let out = compute_viewshed(&dem, n, n, &p).unwrap();
+    assert_eq!(out[10 * n + 15], VIEWSHED_VISIBLE);
+    assert_eq!(out[10 * n + 16], VIEWSHED_NODATA);
+    assert_eq!(out[0], VIEWSHED_NODATA);
+}

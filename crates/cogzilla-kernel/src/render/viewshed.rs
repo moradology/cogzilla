@@ -1,0 +1,156 @@
+//! R2 perimeter-ray viewshed over a square-cell elevation grid (#793).
+//!
+//! Rays run from the observer to every half-cell step along the grid perimeter. Each ray keeps a
+//! running maximum elevation slope (the local horizon); the ray passing closest to a cell centre
+//! decides that cell: visible when its target slope reaches the horizon built so far. Earth
+//! curvature and refraction lower every sample by `s^2 * (1 - k) / (2 R)`.
+
+/// Output value for a cell the observer cannot see.
+pub const VIEWSHED_OCCLUDED: u8 = 0;
+/// Output value for a visible cell.
+pub const VIEWSHED_VISIBLE: u8 = 1;
+/// Output value for nodata cells and cells beyond `max_distance_m`.
+pub const VIEWSHED_NODATA: u8 = 255;
+
+/// Viewshed inputs. Pixel coordinates put the centre of cell `(col, row)` at `(col, row)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewshedParams {
+    pub observer_col: f32,
+    pub observer_row: f32,
+    /// Eye height above the ground (or above `observer_elevation_override`).
+    pub observer_height_m: f32,
+    /// Height above the ground of the target seen at every cell.
+    pub target_height_m: f32,
+    /// Cells whose centre lies farther than this ground distance are nodata.
+    pub max_distance_m: f32,
+    /// Ground size of one (square) cell.
+    pub cell_size_m: f32,
+    /// Earth radius for the curvature drop, e.g. `Ellipsoid::WGS84.gaussian_radius(lat)`.
+    pub earth_radius_m: f64,
+    /// Atmospheric refraction coefficient (`0.13` is the usual default; `1.0` disables curvature).
+    pub refraction_k: f64,
+    /// Ground elevation at the observer; required when the observer cell is nodata.
+    pub observer_elevation_override: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ViewshedError {
+    #[error("viewshed grid {width}x{height} does not match {len} elevation samples")]
+    GridSize { width: usize, height: usize, len: usize },
+    #[error("observer pixel ({col}, {row}) lies outside the elevation grid")]
+    ObserverOutside { col: f32, row: f32 },
+    #[error("observer elevation is nodata; pass an explicit observer elevation")]
+    ObserverNodata,
+    #[error("invalid viewshed parameter: {0}")]
+    InvalidParam(&'static str),
+}
+
+/// Elevation at a fractional pixel position: bilinear when all four neighbours are finite,
+/// otherwise the nearest cell (NaN when that is nodata too).
+fn sample(dem: &[f32], w: usize, h: usize, x: f64, y: f64) -> f32 {
+    let (x0, y0) = (x.floor().max(0.0) as usize, y.floor().max(0.0) as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (fx, fy) = ((x - x0 as f64) as f32, (y - y0 as f64) as f32);
+    let q = [dem[y0 * w + x0], dem[y0 * w + x1], dem[y1 * w + x0], dem[y1 * w + x1]];
+    if q.iter().all(|v| v.is_finite()) {
+        let top = q[0] + (q[1] - q[0]) * fx;
+        let bot = q[2] + (q[3] - q[2]) * fx;
+        top + (bot - top) * fy
+    } else {
+        let (cx, cy) = ((x.round() as usize).min(w - 1), (y.round() as usize).min(h - 1));
+        dem[cy * w + cx]
+    }
+}
+
+/// Run the R2 viewshed over a row-major `width * height` elevation grid (NaN = nodata).
+///
+/// Returns one byte per cell: [`VIEWSHED_VISIBLE`], [`VIEWSHED_OCCLUDED`], or
+/// [`VIEWSHED_NODATA`] for nodata cells and cells beyond `max_distance_m`. Nodata cells are
+/// transparent: they neither raise the horizon nor hide what lies behind them.
+pub fn compute_viewshed(
+    dem: &[f32],
+    width: usize,
+    height: usize,
+    p: &ViewshedParams,
+) -> Result<Vec<u8>, ViewshedError> {
+    if width == 0 || height == 0 || dem.len() != width * height {
+        return Err(ViewshedError::GridSize { width, height, len: dem.len() });
+    }
+    if !(p.cell_size_m.is_finite() && p.cell_size_m > 0.0) {
+        return Err(ViewshedError::InvalidParam("cell_size_m must be > 0"));
+    }
+    if !(p.earth_radius_m.is_finite() && p.earth_radius_m > 0.0 && p.refraction_k.is_finite()) {
+        return Err(ViewshedError::InvalidParam("earth radius and refraction must be finite"));
+    }
+    if !(p.max_distance_m >= 0.0 && p.observer_height_m.is_finite() && p.target_height_m.is_finite()) {
+        return Err(ViewshedError::InvalidParam("heights and max distance must be finite"));
+    }
+    let (ox, oy) = (f64::from(p.observer_col), f64::from(p.observer_row));
+    let (oc, or) = (ox.round(), oy.round());
+    if !(oc >= 0.0 && or >= 0.0 && oc < width as f64 && or < height as f64) {
+        return Err(ViewshedError::ObserverOutside { col: p.observer_col, row: p.observer_row });
+    }
+    let ground = dem[or as usize * width + oc as usize];
+    let ground = match p.observer_elevation_override {
+        Some(z) if z.is_finite() => z,
+        Some(_) => return Err(ViewshedError::InvalidParam("observer elevation must be finite")),
+        None if ground.is_finite() => ground,
+        None => return Err(ViewshedError::ObserverNodata),
+    };
+    let eye = f64::from(ground) + f64::from(p.observer_height_m);
+    let cell = f64::from(p.cell_size_m);
+    let max_d = f64::from(p.max_distance_m);
+    let curv = (1.0 - p.refraction_k) / (2.0 * p.earth_radius_m);
+    let slope = |z: f64, s: f64| (z - s * s * curv - eye) / s;
+
+    let mut out: Vec<u8> = (0..width * height)
+        .map(|i| {
+            let (dx, dy) = ((i % width) as f64 - ox, (i / width) as f64 - oy);
+            if !dem[i].is_finite() || dx.hypot(dy) * cell > max_d { VIEWSHED_NODATA } else { VIEWSHED_OCCLUDED }
+        })
+        .collect();
+    out[or as usize * width + oc as usize] = VIEWSHED_VISIBLE;
+    let mut closest = vec![f32::INFINITY; width * height];
+
+    // Rays end every half cell along the perimeter, so the closest ray passes within a quarter
+    // cell of every centre.
+    let (wl, hl) = ((width - 1) as f64, (height - 1) as f64);
+    let perimeter = (0..=2 * (width - 1))
+        .flat_map(|c| [(c as f64 / 2.0, 0.0), (c as f64 / 2.0, hl)])
+        .chain((1..2 * (height - 1)).flat_map(|r| [(0.0, r as f64 / 2.0), (wl, r as f64 / 2.0)]));
+    for (tx, ty) in perimeter {
+        let (rx, ry) = (tx - ox, ty - oy);
+        let n = rx.abs().max(ry.abs()).ceil() as usize;
+        let mut horizon = f64::NEG_INFINITY;
+        for i in 1..=n {
+            let t = i as f64 / n as f64;
+            let (x, y) = (ox + rx * t, oy + ry * t);
+            let s = rx.hypot(ry) * t * cell;
+            if s > max_d + cell {
+                break;
+            }
+            // The ray passing closest to a cell centre decides it: test that centre against the
+            // horizon built so far.
+            let (cx, cy) = (x.round() as usize, y.round() as usize);
+            let idx = cy * width + cx;
+            let miss = (x - cx as f64).hypot(y - cy as f64) as f32;
+            if out[idx] != VIEWSHED_NODATA && miss < closest[idx] {
+                closest[idx] = miss;
+                let sc = (cx as f64 - ox).hypot(cy as f64 - oy) * cell;
+                let target = f64::from(dem[idx]) + f64::from(p.target_height_m);
+                if sc > 0.0 {
+                    out[idx] = if slope(target, sc) >= horizon - 1e-12 { VIEWSHED_VISIBLE } else { VIEWSHED_OCCLUDED };
+                }
+            }
+            let z = sample(dem, width, height, x, y);
+            if z.is_finite() {
+                horizon = horizon.max(slope(f64::from(z), s));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[path = "viewshed/tests.rs"]
+mod tests;

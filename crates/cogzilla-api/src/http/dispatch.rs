@@ -111,6 +111,7 @@ fn route_needs_host_and_prefix(segs: &[&str]) -> bool {
         ] => false,
         ["cog" | "stac" | "mosaicjson" | "mosaic" | "zarr", first, ..]
             if *first == "preview"
+                || first.starts_with("viewshed")
                 || first.starts_with("preview.")
                 || *first == "feature"
                 || first.starts_with("feature.") =>
@@ -557,6 +558,10 @@ where
     }
 }
 
+pub(super) fn is_viewshed_route(segs: &[&str]) -> bool {
+    matches!(segs, ["cog", v] if *v == "viewshed" || v.starts_with("viewshed."))
+}
+
 fn validate_request_query(
     segs: &[&str],
     pq: &ParsedQuery,
@@ -780,7 +785,7 @@ where
     } = query::parse_family_request(path, segs.first().copied(), raw_query_orig);
     #[cfg(not(feature = "pgstac"))]
     let query::FamilyRequestParams {
-        common: pq,
+        common: mut pq,
         family: req_family,
         dialect: req_dialect,
     } = query::parse_family_request(path, segs.first().copied(), raw_query_orig);
@@ -788,6 +793,10 @@ where
     let raw_query: &str = normalized_query.as_deref().unwrap_or(raw_query_orig);
     #[cfg(not(feature = "pgstac"))]
     let raw_query: &str = raw_query_orig;
+    if is_viewshed_route(&segs) {
+        // `/cog/viewshed` reads `radius` as metres, not as the 1..=64 algorithm pixel radius.
+        pq.errors.retain(|e| e.param.as_deref() != Some("radius"));
+    }
     let req_ctx = RequestCtx {
         engine, path, raw_query,
         #[cfg(feature = "pgstac")]
