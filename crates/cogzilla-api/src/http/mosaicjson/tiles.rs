@@ -176,7 +176,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
         );
     }
 
-    let (tile, auto_fmt) = (TileCoord { z, x, y }, ext.is_none() && pq.format_param.is_none());
+    let (tile, auto_fmt) = (TileCoord { z, x, y }, crate::http::format::FormatRequest::is_auto_request(ext, pq));
     let output_dtype = match crate::http::mosaic_render::resolve_output_dtype(pq, ext, default_dtype) {
         Ok(dtype) => dtype,
         Err(e) => return to_http_response(engine, Err(e), if_none_match),

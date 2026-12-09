@@ -13,9 +13,9 @@ use cogzilla_tiler::statistics::compute_statistics_with_options_and_ortho;
 use crate::engine::{RenderStyle, TileEngine};
 use cogzilla_tiler::TilerError;
 use crate::http::{RequestCtx, Resp};
-use crate::http::array_resolve::{ArrayAsked, array_asked, cog_array_in_its_type, cog_tile_in_its_type, geotiff_stage_options, try_finalize_image_output_with_nodata};
+use crate::http::array_resolve::{ArrayAsked, array_asked, cog_array_in_its_type, cog_tile_in_its_type, geotiff_stage_options};
 use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, aspect_preserving_dims, build_render_style, resolve_bbox_query_dims_with_ortho, resolve_resample};
-use crate::http::format::{GEOTIFF_CONTENT_TYPE, data_band_count, geotiff_render_format, target_grid_cog, try_wrap_geotiff_fmt_with_nodata, wants_scientific_jxl, wants_u16_png, widest_sample_type};
+use crate::http::format::{FormatRequest, FormatSource, GEOTIFF_CONTENT_TYPE, data_band_count, target_grid_cog, try_wrap_geotiff_fmt_with_nodata, widest_sample_type};
 use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds, tile_intersects_cog_with_ortho};
 use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, build_wmts_params, effective_bbox_max_size, finalize_prepared_render_style, lookup_tms_or_404, method_not_allowed_resp, ogc_tileset_resp, ogc_tilesets_list_resp, reads_type, resolve_geotiff_nodata, utc_now_rfc3339};
 use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_point_coord, parse_pq_ext_format, parse_tile_path, ParsedTilePath, parse_wxh_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
@@ -409,7 +409,7 @@ async fn render_cog_raster_tile(
     let st = widest_sample_type(&cogs);
     let vector_alg = pq.algorithm.as_deref().and_then(cogzilla_tiler::vector_field_algorithm);
     pq.vector_field_route = true;
-    let (mut treq, ct, auto_etag) = build_resolved_tile_request_for_tms(
+    let (treq, ct, auto_etag) = build_resolved_tile_request_for_tms(
         engine, &mut pq, &cogs, None,
         &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st },
         tms, true,
@@ -425,12 +425,12 @@ async fn render_cog_raster_tile(
         crate::http::vector_field::check_output(alg, treq.format, ct)?;
     }
     let vector_fmt = vector_alg.map(|alg| (alg, treq.format));
-    if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-        treq.format = geotiff_render_format(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st, true);
-    }
-    let jxl_kind = wants_scientific_jxl(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st)?;
     // A 2D colormap paints the two channels itself: never an indexed or 16-bit PNG.
     let bivariate_fmt = pq.colormap_2d.map(|_| (treq.format, ct));
+    let rf = FormatRequest::from_request(ext, &pq, (treq.format, ct)).resolve(&FormatSource {
+        pq: &pq, source_cog: Some(&cogs[0]), style: &treq.style, sample_type: st,
+        allow_f64: true, will_retype: cog_has_typed_retype,
+    })?;
     let ortho = pq.ortho_options();
     // Registered tiles historically render empty coverage outside the scene.
     if matches!(source, CogSource::Urls(_)) {
@@ -447,17 +447,10 @@ async fn render_cog_raster_tile(
         }
     }
 
-    let geotiff_opts = geotiff_stage_options(&pq, treq.format, ct, cog_has_typed_retype);
-    let auto_fmt = ext.is_none() && pq.format_param.is_none();
-    if auto_fmt {
-        treq.format = OutputFormat::RawRgba;
-    } else if wants_u16_png(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st) {
-        treq.format = cogzilla_tiler::output::select::u16_png_render_format(Some(&cogs[0]), pq.return_mask);
-    }
     let vertical = match pq.vertical_datum {
         Some(d) => Some((
             d,
-            crate::http::vertical::tile_elevation_output(&pq, treq.format, ct, auto_fmt)?,
+            crate::http::vertical::tile_elevation_output(&pq, &rf)?,
             crate::http::vertical::elevation_band(&pq, &cogs)?,
         )),
         None => None,
@@ -472,7 +465,7 @@ async fn render_cog_raster_tile(
 
     let mut plan = RenderPlan {
         style: treq.style.clone(),
-        format: if auto_fmt { TilerOutputFormat::Auto } else { TilerOutputFormat::Raster(treq.format) },
+        format: if rf.is_auto() { TilerOutputFormat::Auto } else { TilerOutputFormat::Raster(rf.render_fmt()) },
         resample: treq.resample,
         unscale: pq.unscale,
         nodata_override: effective_nodata_override(&cogs, pq.nodata),
@@ -492,7 +485,7 @@ async fn render_cog_raster_tile(
     if let (Some(colormap), Some((fmt, ct))) = (pq.colormap_2d, bivariate_fmt) {
         return render_bivariate_tile(engine, &cogs, &geobox, out_dim, plan, &pq, colormap, (fmt, ct), auto_etag).await;
     }
-    if auto_fmt
+    if rf.is_auto()
         && cogs.len() == 1
         && let Some(out) = cog_reader(engine, &cogs[0])
             .try_auto_jpeg_passthrough(&geobox, &plan)
@@ -500,8 +493,8 @@ async fn render_cog_raster_tile(
     {
         return Ok((out.bytes, out.content_type, auto_etag));
     }
-    if auto_fmt {
-        plan.format = TilerOutputFormat::Raster(treq.format);
+    if rf.is_auto() {
+        plan.format = TilerOutputFormat::Raster(rf.render_fmt());
     }
     let data = render_cogs_with_plan(engine, &cogs, &geobox, &plan).await?;
     let geotiff_nodata = resolve_geotiff_nodata(&pq, cogs.first().map(Arc::as_ref));
@@ -516,9 +509,8 @@ async fn render_cog_raster_tile(
         }
         None => data,
     };
-    let (out_bytes, out_ct) = try_finalize_image_output_with_nodata(
-        data, ct, treq.format, jxl_kind, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,
-        pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), geotiff_opts,
+    let (out_bytes, out_ct) = rf.finalize(
+        data, out_dim, out_dim, out_bbox, tms_def.epsg, pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(),
     )?;
     Ok((out_bytes, out_ct, auto_etag))
 }
@@ -694,7 +686,7 @@ async fn handle_cog_preview(
     engine: &Arc<TileEngine>, pq: &mut ParsedQuery, ext_opt: Option<&str>, explicit_dims: Option<(u32, u32)>,
     cog_has_typed_retype: bool, geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
+    let auto_fmt = explicit_dims.is_none() && FormatRequest::is_auto_request(ext_opt, pq);
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
     let full = grid_cog.index.full_res();
@@ -779,7 +771,7 @@ async fn handle_cog_bbox(
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), TilerError> {
     let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
-    let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
+    let auto_fmt = explicit_dims.is_none() && FormatRequest::is_auto_request(ext_opt, pq);
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
     let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
@@ -804,7 +796,7 @@ where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
+    let auto_fmt = explicit_dims.is_none() && FormatRequest::is_auto_request(ext_opt, pq);
     let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
