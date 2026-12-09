@@ -348,6 +348,9 @@ self.onmessage = async (event) => {
               cache_hits: s.cache_hits,
               cache_misses: s.cache_misses,
               remote_bytes_fetched: s.remote_bytes_fetched,
+              compressed_cache_bytes: s.compressed_cache_bytes ?? 0,
+              compressed_cache_cap: s.compressed_cache_cap ?? 0,
+              compressed_cache_hits: s.compressed_cache_hits ?? 0,
               memory_bytes: wasmMemory ? wasmMemory.buffer.byteLength : 0,
             },
           });

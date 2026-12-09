@@ -3,7 +3,7 @@
  * compressed-range reuse cache for multi-worker WASM tile rendering (`#1385`, `#1393`).
  *
  * Key properties:
- * - Tiles/workers requesting the same URL and range with matching credentials and mode share one origin
+ * - Tiles/workers requesting the same URL and range with matching credentials, mode, and authorization share one origin
  *   `fetch()` and one `AbortController`.
  * - Canceling an obsolete tile removes only that consumer; the underlying `fetch()` is
  *   aborted ONLY when its final consumer cancels.
@@ -14,6 +14,7 @@
  *   sliced directly from memory with 0 origin GETs.
  */
 
+const MAX_META_ENTRIES = 1024;
 export const DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024; // 32 MiB
 export const MAX_RANGE_FALLBACK_200_BYTES = 4 * 1024 * 1024; // Mirror WasmByteStore #1383 cap on 200 OK fallback
 export const DEFAULT_PREFLIGHT_WARM_TTL_MS = 5_000; // Matches Chromium's default 5 s CORS preflight cache TTL
@@ -103,10 +104,17 @@ export function parseSuffixRange(rangeHeader) {
 }
 
 // HTTP URLs always begin with a scheme. Keep the common default bucket URL-keyed.
-function requestBucket(url, credentials, mode) {
-  return credentials === 'same-origin' && mode === 'cors'
+function requestBucket(url, credentials, mode, headers) {
+  const auth = headers.get('authorization');
+  const proxyAuth = headers.get('proxy-authorization');
+  return credentials === 'same-origin' && mode === 'cors' && auth === null && proxyAuth === null
     ? url
-    : JSON.stringify([url, credentials, mode]);
+    : JSON.stringify([url, credentials, mode, auth, proxyAuth]);
+}
+
+function setMetadata(map, bucket, value) {
+  map.set(bucket, value);
+  if (map.size > MAX_META_ENTRIES) map.delete(map.keys().next().value);
 }
 
 function upperBoundStart(spans, start) {
@@ -682,10 +690,11 @@ export class SharedFetchPool {
   }
 
   _storeCache(bucket, rangeHeader, payload) {
+    if (this.maxCacheBytes === 0) return;
     if (payload.validator) {
       const prevVer = this._urlVersion.get(bucket);
       if (prevVer !== payload.validator) {
-        if (prevVer || this._totalSize.has(bucket)) {
+        if (prevVer || this._totalSize.has(bucket) || this._urlSpans.has(bucket)) {
           this._invalidateBucket(bucket);
         }
         this._bumpUrlGeneration(bucket);
@@ -701,9 +710,9 @@ export class SharedFetchPool {
       this._usedBytes += payload.bytes.byteLength;
       insertSpan(this._urlSpans, bucket, payload);
     }
-    if (Number.isSafeInteger(total) && total >= 0) this._totalSize.set(bucket, total);
+    if (Number.isSafeInteger(total) && total >= 0) setMetadata(this._totalSize, bucket, total);
     if (payload.validator && payload.bytes.byteLength) {
-      this._urlVersion.set(bucket, payload.validator);
+      setMetadata(this._urlVersion, bucket, payload.validator);
     }
   }
 
@@ -743,7 +752,8 @@ export class SharedFetchPool {
       throw makeAbortError();
     }
 
-    if (method !== 'GET' || !/^https?:\/\//i.test(url)) {
+    const mode = init.mode ?? (isRequest ? input.mode : 'cors');
+    if (method !== 'GET' || mode === 'no-cors' || !/^https?:\/\//i.test(url)) {
       return this.baseFetch(input, init);
     }
 
@@ -751,8 +761,7 @@ export class SharedFetchPool {
     const rangeHeader = reqHeaders.get('range');
     const explicitRange = parseExplicitRange(rangeHeader);
     const credentials = init.credentials ?? (isRequest ? input.credentials : 'same-origin');
-    const mode = init.mode ?? (isRequest ? input.mode : 'cors');
-    const bucket = requestBucket(url, credentials, mode);
+    const bucket = requestBucket(url, credentials, mode, reqHeaders);
     const suffix = parseSuffixRange(rangeHeader);
     const lookupRange = () => {
       const total = suffix && this._totalSize.get(bucket);
@@ -827,9 +836,14 @@ export class SharedFetchPool {
       const spans = this._inFlightSpans.get(spanKey(this._getUrlGeneration(bucket)));
       const covering = spans && coveringSpan(spans, coveringRange);
       if (covering?.flight.joinable) {
+        if (!suffix) this._stats.inFlightSubrangeHits += 1;
         const joined = await this._joinInFlightSpan(covering, coveringRange, signal);
-        const cr = suffix && parseContentRange(joined.headers.get('content-range'));
-        if (!suffix || (cr && cr.total === coveringRange.end + 1)) return joined;
+        if (!suffix) return joined;
+        const cr = parseContentRange(joined.headers.get('content-range'));
+        if (cr && cr.end === coveringRange.end && cr.total === coveringRange.end + 1) {
+          this._stats.inFlightSubrangeHits += 1;
+          return joined;
+        }
         // The covering response could not confirm the tail. Ask the origin for it.
         if (signal?.aborted) throw makeAbortError();
       }
@@ -1146,7 +1160,7 @@ export class SharedFetchPool {
           const knownSize = suffix && this._totalSize.get(bucket);
           const inferredTail = resp.status === 206 && knownSize > 0 &&
             buf.byteLength === Math.min(suffix, knownSize) &&
-            validator === (this._urlVersion.get(bucket) ?? null)
+            validator !== null && validator === this._urlVersion.get(bucket)
             ? { start: knownSize - buf.byteLength, end: knownSize - 1, total: knownSize }
             : null;
           const rawCr = resp.headers.get('content-range');
@@ -1288,7 +1302,6 @@ export class SharedFetchPool {
 
   _joinInFlightSpan(spanRec, explicitRange, signal) {
     if (signal?.aborted) return Promise.reject(makeAbortError());
-    this._stats.inFlightSubrangeHits += 1;
     const len = explicitRange.end - explicitRange.start + 1;
     const relStart = explicitRange.start - spanRec.start;
     const relEnd = relStart + len;

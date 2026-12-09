@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import {
   MAX_RANGE_FALLBACK_200_BYTES,
@@ -2507,20 +2508,25 @@ test('in-flight cache:reload singleflights concurrent callers but never coalesce
   assert.equal(await r3.text(), '{"v":2}');
 });
 
-test('credentials and mode isolate concurrent GETs, cached bytes, and adaptive groups', async () => {
+test('credentials, mode, and authorization headers isolate concurrent GETs, cached bytes, and adaptive groups', async () => {
   const url = 'https://cdn.example/private/data';
   const contexts = [
     { credentials: 'include', mode: 'cors' },
     { credentials: 'omit', mode: 'cors' },
     { credentials: 'include', mode: 'same-origin' },
     { credentials: 'same-origin', mode: 'cors' },
+    { auth: 'Bearer A', proxy: 'Basic P' },
+    { auth: 'Bearer B', proxy: 'Basic P' },
+    { auth: 'Bearer A', proxy: 'Basic Q' },
   ];
   for (const adaptive of [false, true]) {
     let calls = 0;
     const pool = new SharedFetchPool({
       baseFetch: async (_, { credentials, mode, headers }) => {
         calls++;
-        const id = contexts.findIndex(ctx => ctx.credentials === credentials && ctx.mode === mode);
+        const id = contexts.findIndex(ctx => (ctx.credentials ?? 'same-origin') === credentials &&
+          (ctx.mode ?? 'cors') === mode && (ctx.auth ?? null) === headers.get('authorization') &&
+          (ctx.proxy ?? null) === headers.get('proxy-authorization'));
         assert.ok(id >= 0);
         const { start, end } = parseExplicitRange(headers.get('range'));
         return new Response(new Uint8Array(end - start + 1).fill(id), {
@@ -2531,7 +2537,11 @@ test('credentials and mode isolate concurrent GETs, cached bytes, and adaptive g
     });
     if (adaptive) pool.setAdaptiveCoalesce({ initialMs: 2, extendMs: 1, maxDeadlineMs: 4 });
     const fetchBytes = async (context, range) => {
-      const response = await pool.fetch(url, { ...context, headers: { Range: range } });
+      const { auth, proxy, ...init } = context;
+      const headers = { Range: range };
+      if (auth) headers.Authorization = auth;
+      if (proxy) headers['Proxy-Authorization'] = proxy;
+      const response = await pool.fetch(url, { ...init, headers });
       return [...new Uint8Array(await response.arrayBuffer())];
     };
     const results = await Promise.all(contexts.map(ctx => fetchBytes(ctx, 'bytes=0-3')));
@@ -2540,11 +2550,12 @@ test('credentials and mode isolate concurrent GETs, cached bytes, and adaptive g
       assert.deepEqual(await fetchBytes(ctx, 'bytes=1-1'), [i]);
     }
     assert.deepEqual(await fetchBytes({}, 'bytes=1-1'), [3]);
-    assert.equal(calls, 4);
-    assert.equal(pool.invalidateUrl(url), 4);
+    assert.deepEqual(await fetchBytes({ auth: ' Bearer A ', proxy: 'Basic P' }, 'bytes=1-1'), [4]);
+    assert.equal(calls, contexts.length);
+    assert.equal(pool.invalidateUrl(url), contexts.length);
     await Promise.all(contexts.map(ctx => fetchBytes(ctx, 'bytes=1-1')));
-    assert.equal(calls, 8);
-    assert.equal(pool.invalidatePrefix('https://cdn.example/private'), 4);
+    assert.equal(calls, 2 * contexts.length);
+    assert.equal(pool.invalidatePrefix('https://cdn.example/private'), contexts.length);
   }
 });
 
@@ -2659,4 +2670,82 @@ test('suffix with a hidden Content-Range caches an explicit span only for the kn
   assert.equal(changed.headers.get('content-range'), null);
   await get('bytes=6-7');
   assert.equal(calls, 4);
+});
+
+test('standalone demo ships the package pool byte for byte', async () => {
+  const contents = await Promise.all([
+    './shared-fetch-pool.js',
+    '../../packages/cogzilla-wasm/src/shared-fetch-pool.js',
+  ].map(path => readFile(new URL(path, import.meta.url))));
+  assert.deepEqual(contents[0], contents[1]);
+});
+
+test('validatorless suffix with hidden Content-Range cannot establish a cached extent', async () => {
+  const url = 'https://cdn.example/validatorless';
+  const calls = [];
+  const pool = new SharedFetchPool({ baseFetch: async (_, { headers }) => {
+    const range = headers.get('range');
+    calls.push(range);
+    if (range === 'bytes=0-0') {
+      return new Response('a', { status: 206, headers: { 'Content-Range': 'bytes 0-0/8' } });
+    }
+    return new Response(range === 'bytes=-2' ? 'ij' : 'gh', { status: 206 });
+  } });
+  const get = range => pool.fetch(url, { headers: { Range: range } });
+  await get('bytes=0-0');
+  const tail = await get('bytes=-2');
+  assert.equal(tail.headers.get('content-range'), null);
+  assert.equal(await tail.text(), 'ij');
+  assert.equal(await (await get('bytes=6-7')).text(), 'gh');
+  assert.deepEqual(calls, ['bytes=0-0', 'bytes=-2', 'bytes=6-7']);
+});
+
+test('no-cors forwards URL and Request inputs and returns the original status-zero response', async () => {
+  const url = 'https://cdn.example/opaque';
+  const request = new Request(url, { mode: 'no-cors' });
+  const init = { mode: 'no-cors' };
+  const opaque = Response.error();
+  const calls = [];
+  const pool = new SharedFetchPool({ baseFetch: (input, options) => {
+    calls.push([input, options]);
+    return opaque;
+  } });
+  const responses = await Promise.all([pool.fetch(url, init), pool.fetch(request)]);
+  for (const response of responses) assert.equal(response, opaque);
+  assert.deepEqual(calls, [[url, init], [request, {}]]);
+});
+
+test('disabled caches skip metadata and oversized responses retain at most 1024 buckets', async () => {
+  const baseFetch = () => new Response('ab', { headers: { ETag: '"A"' } });
+  const url = 'https://cdn.example/meta/';
+  for (const [budget, count] of [[0, 1], [1, 1025]]) {
+    const pool = new SharedFetchPool({ baseFetch, maxCacheBytes: budget });
+    for (let i = 0; i < count; i++) await pool.fetch(url + i);
+    for (const map of [pool._totalSize, pool._urlVersion]) {
+      assert.equal(map.size, count - 1);
+      assert.equal(map.has(url + 0), false);
+      if (budget) assert.ok(map.has(url + 1) && map.has(url + 1024));
+    }
+  }
+});
+
+test('suffix falling back to origin after a covering flight sees a resize records no hit', async () => {
+  const url = 'https://cdn.example/resized';
+  const calls = [];
+  const pool = new SharedFetchPool({ baseFetch: async (_, { headers }) => {
+    const range = headers.get('range');
+    calls.push(range);
+    const [extent, body] = {
+      'bytes=0-0': ['0-0/4', 'a'],
+      'bytes=1-3': ['1-3/6', 'bcd'],
+      'bytes=-2': ['4-5/6', 'ef'],
+    }[range];
+    return new Response(body, { status: 206, headers: { 'Content-Range': 'bytes ' + extent } });
+  } });
+  const get = range => pool.fetch(url, { headers: { Range: range } });
+  await get('bytes=0-0');
+  const [, suffix] = await Promise.all([get('bytes=1-3'), get('bytes=-2')]);
+  assert.equal(await suffix.text(), 'ef');
+  assert.equal(pool.stats().inFlightSubrangeHits, 0);
+  assert.deepEqual(calls, ['bytes=0-0', 'bytes=1-3', 'bytes=-2']);
 });
