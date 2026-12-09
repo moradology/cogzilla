@@ -73,8 +73,10 @@ pub enum ScanlineMode<'a> {
     DemRingBuffer {
         /// Terrain operator.
         algorithm: DemAlgorithm,
-        /// Finite, positive grid spacing in meters.
-        pixel_size: f32,
+        /// Column spacing in meters.
+        dx_m: f32,
+        /// Row spacing in meters.
+        dy_m: f32,
         /// Stretch and colormap for the output.
         style: SingleBandStyle,
     },
@@ -131,7 +133,8 @@ impl DemRows {
     fn render(
         &mut self,
         alg: DemAlgorithm,
-        pixel_size: f32,
+        dx_m: f32,
+        dy_m: f32,
         style: SingleBandStyle,
         out: &mut Vec<u8>,
     ) {
@@ -141,8 +144,8 @@ impl DemRows {
             w,
             h: 1,
             halo: 1,
-            dx_m: pixel_size.max(1e-9),
-            dy_m: pixel_size.max(1e-9),
+            dx_m: dx_m.max(1e-9),
+            dy_m: dy_m.max(1e-9),
         };
         if alg.is_pointwise_terrain() {
             out.extend(encode_terrain_plane_rgba(
@@ -207,13 +210,15 @@ impl<'a> ScanlineKernel<'a> {
         let window = match &mut mode {
             ScanlineMode::DemRingBuffer {
                 algorithm,
-                pixel_size,
+                dx_m,
+                dy_m,
                 ..
             } => {
-                if !pixel_size.is_finite() || *pixel_size <= 0.0 {
+                if ![*dx_m, *dy_m].iter().all(|v| v.is_finite() && *v > 0.0) {
                     return Err(ScanlineError::Unsupported);
                 }
-                *algorithm = algorithm.resolve_for_pixel_size(f64::from(*pixel_size));
+                *algorithm =
+                    algorithm.resolve_for_pixel_size((f64::from(*dx_m) + f64::from(*dy_m)) / 2.0);
                 if algorithm.halo_pixels() > 1
                     || algorithm.is_horizon()
                     || algorithm.uses_horizon_lighting()
@@ -384,10 +389,11 @@ impl<'a> ScanlineKernel<'a> {
                 Window::Dem(dem),
                 ScanlineMode::DemRingBuffer {
                     algorithm,
-                    pixel_size,
+                    dx_m,
+                    dy_m,
                     style,
                 },
-            ) => dem.render(algorithm, pixel_size, style, rgba),
+            ) => dem.render(algorithm, dx_m, dy_m, style, rgba),
             (Window::Speckle(filter), ScanlineMode::FocalRingBuffer { style, .. }) => {
                 let lut = style.colormap.lut();
                 let inv = inverse_range(style);

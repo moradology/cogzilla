@@ -305,7 +305,8 @@ fn dem_with_clamped_tile_border_matches_whole_tile() {
         compare(
             ScanlineMode::DemRingBuffer {
                 algorithm,
-                pixel_size: 10.0,
+                dx_m: 10.0,
+                dy_m: 10.0,
                 style,
             },
             &[&data],
@@ -372,7 +373,8 @@ fn skew_and_bad_batches_are_retryable() {
         1,
         ScanlineMode::DemRingBuffer {
             algorithm: DemAlgorithm::Slope { z_factor: 1. },
-            pixel_size: 1.,
+            dx_m: 1.,
+            dy_m: 1.,
             style: style(),
         },
     )
@@ -550,4 +552,14 @@ fn impossible_skew_is_rejected_before_input() {
         z.push(stream, &[1.]).unwrap();
     }
     z.finish().unwrap();
+}
+
+#[test]
+fn zipper_byte_budget_accounts_for_every_plane_and_minimum_feasible_skew() {
+    let mut zipper = RowZipper::with_byte_budget(4, 8, &[VerticalSampling::Native; 3], 96).unwrap();
+    assert_eq!(zipper.ready_after_push(0, 3), Err(ScanlineError::Skew));
+    zipper.push(0, &[1.; 8]).unwrap();
+    let mut half = RowZipper::with_byte_budget(4, 8, &[VerticalSampling::Nearest2x; 2], 1).unwrap();
+    half.push(0, &[1.; 4]).unwrap();
+    assert_eq!(half.push(1, &[2.; 4]).unwrap().rows, 2);
 }

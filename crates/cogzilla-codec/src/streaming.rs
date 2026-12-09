@@ -47,6 +47,34 @@ pub struct StreamingBlockSpec {
     pub compression: StreamingCompression,
 }
 
+impl StreamingBlockSpec {
+    /// Validate packed and unpacked block sizes without allocating a decoder.
+    /// Returns the packed row stride and total bytes before predictor reconstruction.
+    pub fn validated_sizes(&self) -> Result<(usize, usize), CodecError> {
+        let bands = usize::from(self.samples_per_pixel);
+        let limit = || CodecError::OutputLimitExceeded {
+            limit: MAX_DECODED_TILE_BYTES,
+        };
+        let stride = self
+            .sample_type
+            .row_bytes(self.width as usize, bands)
+            .ok_or_else(limit)?;
+        let expected = stride
+            .checked_mul(self.height as usize)
+            .filter(|n| *n <= MAX_DECODED_TILE_BYTES)
+            .ok_or_else(limit)?;
+        // Mirror decode_block's unpacked limit for bit-packed TIFF samples, independently
+        // of how many rows happen to arrive in one push.
+        (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(bands))
+            .and_then(|n| n.checked_mul(self.sample_type.bytes_per_sample()))
+            .filter(|n| *n <= MAX_DECODED_TILE_BYTES)
+            .ok_or_else(limit)?;
+        Ok((stride, expected))
+    }
+}
+
 /// Complete reconstructed rows with native typed, band-local sample access.
 #[derive(Debug)]
 pub struct StreamingRowBatch {
@@ -134,25 +162,7 @@ impl StreamingBlockDecoder {
             ));
         }
         crate::validate_predictor_for_sample_type(spec.predictor, spec.sample_type)?;
-        let limit = || CodecError::OutputLimitExceeded {
-            limit: MAX_DECODED_TILE_BYTES,
-        };
-        let stride = spec
-            .sample_type
-            .row_bytes(spec.width as usize, bands)
-            .ok_or_else(limit)?;
-        let expected = stride
-            .checked_mul(spec.height as usize)
-            .filter(|n| *n <= MAX_DECODED_TILE_BYTES)
-            .ok_or_else(limit)?;
-        // Mirror decode_block's unpacked limit for bit-packed TIFF samples, independently
-        // of how many rows happen to arrive in one push.
-        (spec.width as usize)
-            .checked_mul(spec.height as usize)
-            .and_then(|n| n.checked_mul(bands))
-            .and_then(|n| n.checked_mul(spec.sample_type.bytes_per_sample()))
-            .filter(|n| *n <= MAX_DECODED_TILE_BYTES)
-            .ok_or_else(limit)?;
+        let (stride, expected) = spec.validated_sizes()?;
         Ok(Self {
             codec: spec.compression,
             layout: BlockLayout {

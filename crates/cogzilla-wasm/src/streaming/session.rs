@@ -4,6 +4,7 @@ use cogzilla_tiler::{ColorFormula, RenderStyle};
 
 enum KernelStyle {
     Persistent(ScanlineMode<'static>),
+    Dem(cogzilla_tiler::DemAlgorithm, SingleBandStyle),
     Rgb(RgbStyle, Option<ColorFormula>, bool),
     #[cfg(feature = "expr-vm")]
     Expr(cogzilla_tiler::ExprProgram, SingleBandStyle),
@@ -88,11 +89,7 @@ impl Style {
                 colormap,
             } => (
                 vec![band_1based],
-                KernelStyle::Persistent(ScanlineMode::DemRingBuffer {
-                    algorithm,
-                    pixel_size: 1.,
-                    style: scalar(rescale, colormap),
-                }),
+                KernelStyle::Dem(algorithm, scalar(rescale, colormap)),
             ),
             RenderStyle::Terrain {
                 algorithm,
@@ -100,11 +97,7 @@ impl Style {
                 math: None,
             } => (
                 vec![band_1based],
-                KernelStyle::Persistent(ScanlineMode::DemRingBuffer {
-                    algorithm,
-                    pixel_size: 1.,
-                    style: Default::default(),
-                }),
+                KernelStyle::Dem(algorithm, Default::default()),
             ),
             RenderStyle::Speckle {
                 algorithm,
@@ -139,13 +132,59 @@ impl Style {
         Ok(Self { bands, kernel })
     }
 
+    pub(super) fn validate_pyramid(&self, cog: &OpenedCog) -> Result<()> {
+        let KernelStyle::Dem(algorithm, style) = self.kernel else {
+            return Ok(());
+        };
+        let crs = CrsModel::from_geo_keys(&cog.index.geo_keys).map_err(err)?;
+        let metric_radius = matches!(
+            algorithm,
+            cogzilla_tiler::DemAlgorithm::Tpi {
+                radius_m: Some(_),
+                ..
+            }
+        );
+        for i in cog.index.ifds.iter() {
+            // A metre-based radius can cross the supported halo threshold as
+            // latitude changes, even between tiles of the same overview.
+            for ty in 0..if metric_radius { i.tiles_down } else { 1 } {
+                for tx in 0..if metric_radius { i.tiles_across } else { 1 } {
+                    let mode = dem_mode(algorithm, style, &crs, i, tile_extent(i, tx, ty)?);
+                    ScanlineKernel::new(1, 1, mode).map_err(err)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn tier(&self) -> &'static str {
         match self.kernel {
-            KernelStyle::Persistent(
-                ScanlineMode::DemRingBuffer { .. } | ScanlineMode::FocalRingBuffer { .. },
-            ) => "tier2",
+            KernelStyle::Dem(..)
+            | KernelStyle::Persistent(ScanlineMode::FocalRingBuffer { .. }) => "tier2",
             _ => "tier1",
         }
+    }
+}
+
+fn dem_mode(
+    algorithm: cogzilla_tiler::DemAlgorithm,
+    style: SingleBandStyle,
+    crs: &CrsModel,
+    i: &IfdMeta,
+    (x, y, w, h): (u32, u32, u32, u32),
+) -> ScanlineMode<'static> {
+    let cx = f64::from(x) + f64::from(w) / 2.;
+    let cy = f64::from(y) + f64::from(h) / 2.;
+    let (lon, lat) = lonlat(crs, i, cx, cy);
+    let spacing = |x, y| {
+        let (lon2, lat2) = lonlat(crs, i, x, y);
+        geodesic_inverse(lon, lat, lon2, lat2).distance_m as f32
+    };
+    ScanlineMode::DemRingBuffer {
+        algorithm,
+        style,
+        dx_m: spacing(cx + 1., cy),
+        dy_m: spacing(cx, cy + 1.),
     }
 }
 
@@ -185,6 +224,7 @@ impl Transform {
 }
 
 struct Input {
+    stream_idx: usize,
     decoder: StreamingBlockDecoder,
     first_plane: usize,
     transforms: Vec<Transform>,
@@ -194,6 +234,7 @@ struct Input {
 
 pub(super) struct Tile {
     inputs: Vec<Input>,
+    stream_count: usize,
     zipper: RowZipper,
     renderer: Renderer,
     channels: Vec<usize>,
@@ -210,8 +251,10 @@ impl Tile {
             .ifds
             .get(level)
             .ok_or("invalid IFD index")?;
-        let (x, y, width, height) = tile_extent(base, tx, ty)?;
+        let extent = tile_extent(base, tx, ty)?;
+        let (_, _, width, height) = extent;
         let mut inputs = Vec::new();
+        let mut stream_count = 0;
         let mut samplings = Vec::new();
         let mut data = Vec::new();
         let mut masks = Vec::new();
@@ -227,16 +270,22 @@ impl Tile {
             };
             let planar = i.planar_config == PlanarConfig::Planar;
             let planes = if planar { i.samples_per_pixel } else { 1 };
-            let mut spec = StreamingBlockSpec {
-                width: i.tile_width,
-                height: i.block_height(i.tile_index(tx, ty, 0) as u32),
-                samples_per_pixel: if planar { 1 } else { i.samples_per_pixel },
-                sample_type: i.sample_type,
-                byte_order: index.byte_order,
-                predictor: i.predictor,
-                compression: compression(i.compression)?,
-            };
+            let idx = i.tile_index(tx, ty, 0);
+            let (spec, mask_spec) = block_specs(cog, i, idx)?;
             for plane in 0..planes {
+                let stream_idx = stream_count;
+                stream_count += 1;
+                let band = if src.cogs.len() == 1 {
+                    plane + 1
+                } else {
+                    (n + 1) as u16
+                };
+                // A constant expression still needs one input to drive row emission.
+                let drives_constant = style.bands.is_empty() && n == 0 && plane == 0;
+                if planar && !drives_constant && !style.bands.contains(&band) {
+                    data.push(None);
+                    continue;
+                }
                 if i.tile_byte_range_checked(tx, ty, plane).is_none() {
                     return Err("sparse data block requires fallback".into());
                 }
@@ -267,12 +316,13 @@ impl Tile {
                             0.
                         },
                     };
-                    data.push(samplings.len());
+                    data.push(Some(samplings.len()));
                     samplings.push(sampling);
                     fills.push(t.nodata.map_or(0., |nd| (nd * t.scale + t.offset) as f32));
                     transforms.push(t);
                 }
                 inputs.push(Input {
+                    stream_idx,
                     decoder: StreamingBlockDecoder::new(spec).map_err(err)?,
                     first_plane,
                     transforms,
@@ -280,28 +330,20 @@ impl Tile {
                     valid_rows: rows as usize,
                 });
             }
-            if let Some(m) = &i.mask_ifd {
-                let idx = i.tile_index(tx, ty, 0);
+            if let (Some(m), Some(spec)) = (&i.mask_ifd, mask_spec) {
                 if m.tile_byte_range_checked(idx).is_none() {
                     return Err("sparse mask block requires fallback".into());
                 }
-                spec.samples_per_pixel = 1;
-                spec.height = m.block_height(idx);
-                spec.predictor = m.predictor;
-                spec.compression = compression(m.compression)?;
-                spec.sample_type = if m.bits_per_sample == 1 {
-                    SampleType::Uint1
-                } else {
-                    SampleType::Uint8
-                };
                 let first_plane = samplings.len();
                 masks.push(first_plane);
+                fills.push(0.);
                 samplings.push(if sampling == VerticalSampling::Native {
                     sampling
                 } else {
                     VerticalSampling::Nearest2x
                 });
                 inputs.push(Input {
+                    stream_idx: stream_count,
                     decoder: StreamingBlockDecoder::new(spec).map_err(err)?,
                     first_plane,
                     transforms: vec![Transform {
@@ -312,43 +354,36 @@ impl Tile {
                     stored_width: i.tile_width as usize,
                     valid_rows: rows as usize,
                 });
+                stream_count += 1;
             }
         }
-        let channels = style
+        let channels: Vec<_> = style
             .bands
             .iter()
-            .map(|b| data[usize::from(*b - 1)])
-            .collect();
+            .map(|b| data[usize::from(*b - 1)].ok_or("missing selected plane"))
+            .collect::<std::result::Result<_, _>>()?;
         let width = width as usize;
         let height = height as usize;
-        let zipper = RowZipper::new(width, height, &samplings, height.max(3)).map_err(err)?;
+        const QUEUE_BYTES: usize = 32 * 1024 * 1024;
+        let zipper =
+            RowZipper::with_byte_budget(width, height, &samplings, QUEUE_BYTES).map_err(err)?;
         let renderer = match style.kernel {
-            KernelStyle::Persistent(mut mode) => {
-                if let ScanlineMode::DemRingBuffer {
-                    ref mut pixel_size, ..
-                } = mode
-                {
-                    let crs = CrsModel::from_geo_keys(&src.cogs[0].index.geo_keys).map_err(err)?;
-                    let cx = f64::from(x) + width as f64 / 2.;
-                    let cy = f64::from(y) + height as f64 / 2.;
-                    let (lon, lat) = lonlat(&crs, base, cx, cy);
-                    let (lon2, lat2) = lonlat(&crs, base, cx + 1., cy);
-                    *pixel_size = geodesic_inverse(lon, lat, lon2, lat2).distance_m as f32;
-                }
+            KernelStyle::Dem(algorithm, style) => {
+                let crs = CrsModel::from_geo_keys(&src.cogs[0].index.geo_keys).map_err(err)?;
+                let mode = dem_mode(algorithm, style, &crs, base, extent);
+                Renderer::Stateful(ScanlineKernel::new(width, height, mode).map_err(err)?)
+            }
+            KernelStyle::Persistent(mode) => {
                 Renderer::Stateful(ScanlineKernel::new(width, height, mode).map_err(err)?)
             }
             kernel => {
-                let fill = std::array::from_fn(|i| {
-                    style
-                        .bands
-                        .get(i)
-                        .map_or(0., |b| fills[usize::from(*b - 1)])
-                });
+                let fill = std::array::from_fn(|i| channels.get(i).map_or(0., |&b| fills[b]));
                 Renderer::Pointwise(kernel, fill)
             }
         };
         Ok(Self {
             inputs,
+            stream_count,
             zipper,
             renderer,
             channels,
@@ -368,7 +403,17 @@ impl Tile {
 
     fn push(&mut self, idx: usize, chunk: &[u8], raw: bool) -> Result<RgbaRowBatch> {
         let mut out = self.empty();
-        let input = self.inputs.get_mut(idx).ok_or("invalid stream index")?;
+        if idx >= self.stream_count {
+            return Err("invalid stream index".into());
+        }
+        let Ok(pos) = self
+            .inputs
+            .binary_search_by_key(&idx, |input| input.stream_idx)
+        else {
+            // Keep the physical range numbering stable for existing callers.
+            return Ok(out);
+        };
+        let input = &mut self.inputs[pos];
         let batch = if raw {
             input.decoder.push_raw_decompressed(chunk)
         } else {
@@ -381,6 +426,9 @@ impl Tile {
             .saturating_sub(batch.first_row as usize)
             .min(batch.row_count as usize);
         for (b, t) in input.transforms.iter().enumerate() {
+            self.zipper
+                .ready_after_push(input.first_plane + b, rows)
+                .map_err(err)?;
             let band = batch
                 .block
                 .band(BandIndex::from_zero_based(b as u16).unwrap())

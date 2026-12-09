@@ -436,3 +436,157 @@ async fn projected_antimeridian_mesh_spans_only_the_tile() {
         }
     }
 }
+
+#[tokio::test]
+async fn global_geographic_mesh_preserves_the_source_world_copy() {
+    for west in [0., -180.125] {
+        let s = GeoTiffSpec {
+            epsg: 4326,
+            bbox: [west, -90., west + 360., 90.],
+            ..spec()
+        };
+        let src = opened(fixture(&s, Compression::None, &[0; 16]), "{}").await;
+        let i = src.cogs[0].index.full_res();
+        for n in [2, 8] {
+            let vertices = mesh(&CrsModel::Geographic, i, 0, 0, Some(n)).unwrap();
+            for row in vertices.chunks_exact((n as usize + 1) * 4) {
+                for (col, p) in row.chunks_exact(4).enumerate() {
+                    let x = (west + 180.) / 360. + col as f64 / f64::from(n);
+                    assert!((f64::from(p[0]) - x).abs() < 1e-6);
+                }
+            }
+        }
+        assert!(mesh(&CrsModel::Geographic, i, 0, 0, Some(1)).is_err());
+    }
+}
+
+#[tokio::test]
+async fn polar_mesh_rejects_a_longitude_discontinuity() {
+    let s = GeoTiffSpec {
+        epsg: 3413,
+        bbox: [-10000., -10000., 10000., 10000.],
+        ..spec()
+    };
+    let src = opened(fixture(&s, Compression::None, &[0; 16]), "{}").await;
+    let crs = CrsModel::from_geo_keys(&src.cogs[0].index.geo_keys).unwrap();
+    assert!(
+        mesh(&crs, src.cogs[0].index.full_res(), 0, 0, Some(7))
+            .unwrap_err()
+            .contains("longitude discontinuity")
+    );
+}
+
+#[tokio::test]
+async fn geographic_slope_and_metric_tpi_use_tile_center_spacing() {
+    let s = GeoTiffSpec {
+        epsg: 4269,
+        bbox: [-100.002, 39.998, -99.998, 40.002],
+        ..spec()
+    };
+    let pixels: Vec<_> = [0, 60, 120, 180].into_iter().flat_map(|v| [v; 4]).collect();
+    let bytes = fixture(&s, Compression::None, &pixels);
+    let src = opened(
+        bytes.clone(),
+        r#"{"algorithm":"slope","rescale":[0,255],"colormap":"gray"}"#,
+    )
+    .await;
+    let dx = geodesic_inverse(-100., 40., -99.999, 40.).distance_m;
+    let dy = geodesic_inverse(-100., 40., -100., 39.999).distance_m;
+    assert!((dx - dy).abs() > 25.);
+    let mut session = Session::new(Tile::new(&src, 0, 0, 0).unwrap(), None);
+    let rgba = session.advance(Some((0, &pixels, true))).unwrap().rgba;
+    let expected = (60. / dy).atan().to_degrees() as u8;
+    assert_eq!(&rgba[20..24], &[expected, expected, expected, 255]);
+    for (radius, supported) in [(100., true), (200., false)] {
+        let opts = json!({"algorithm":"tpi","radius_m":radius});
+        let src = opened(bytes.clone(), &opts.to_string()).await;
+        assert_eq!(src.plan()["streamable"], supported);
+        assert_eq!(Tile::new(&src, 0, 0, 0).is_ok(), supported);
+    }
+}
+
+#[tokio::test]
+async fn masked_half_height_rows_never_mix_into_valid_pixels() {
+    let full = fixture(&spec(), Compression::None, &[0; 16]);
+    let half = write_geotiff_typed_f64_with_nodata_and_options(
+        &[f64::NAN, f64::NAN, f64::NAN, f64::NAN, 0., 0., 0., 0.],
+        1,
+        SampleType::Float64,
+        Some(100.),
+        GeoTiffGridSpec {
+            width: 4,
+            height: 2,
+            bbox: spec().bbox,
+            epsg: 3857,
+            return_mask: true,
+            options: Default::default(),
+        },
+    );
+    let engine = WasmEngine::default();
+    engine.register_local_cog("a".into(), full);
+    engine.register_local_cog("b".into(), half);
+    let src = Sources::open(
+        &engine,
+        "a",
+        r#"{"extra_urls":["b"],"expression":"b1+b2","rescale":[0,255],"colormap":"gray"}"#,
+    )
+    .await
+    .unwrap();
+    let mut session = Session::new(Tile::new(&src, 0, 0, 0).unwrap(), None);
+    session.advance(Some((0, &[0; 16], true))).unwrap();
+    let data: Vec<_> = [100f64, 0.]
+        .into_iter()
+        .flat_map(|v| v.to_le_bytes().repeat(4))
+        .collect();
+    session.advance(Some((1, &data, true))).unwrap();
+    let rgba = session.advance(Some((2, &[0, 0xf0], true))).unwrap().rgba;
+    assert_eq!(rgba, [vec![0; 32], [0, 0, 0, 255].repeat(8)].concat());
+    session.advance(None).unwrap();
+}
+
+#[tokio::test]
+async fn selected_planar_band_keeps_its_physical_stream_index() {
+    let s = GeoTiffSpec {
+        bands: 4,
+        layout: GeoTiffLayout::Planar,
+        ..spec()
+    };
+    let src = opened(
+        fixture(&s, Compression::None, &[0; 64]),
+        r#"{"bidx":[4],"colormap":"gray","rescale":[0,255]}"#,
+    )
+    .await;
+    let mut session = Session::new(Tile::new(&src, 0, 0, 0).unwrap(), None);
+    assert_eq!(
+        session.advance(Some((3, &[42; 16], true))).unwrap().rgba,
+        [42, 42, 42, 255].repeat(16)
+    );
+    session.advance(None).unwrap();
+}
+
+#[tokio::test]
+async fn probe_rejects_oversize_unpacked_tile() {
+    let mut src = opened(fixture(&spec(), Compression::None, &[0; 16]), "{}").await;
+    let mut index = (*src.cogs[0].index).clone();
+    let i = &mut Arc::make_mut(&mut index.ifds)[0];
+    i.sample_type = SampleType::Uint1;
+    i.tile_width = 32768;
+    i.layout.tile_height = 4097;
+    i.layout.is_stripped = false;
+    src.cogs[0] = Arc::new(OpenedCog::from_index(1, "a", index));
+    assert_eq!(src.plan()["streamable"], false);
+    assert!(Tile::new(&src, 0, 0, 0).is_err());
+}
+
+#[tokio::test]
+async fn sources_preserve_reader_errors_and_classify_invalid_options() {
+    let engine = WasmEngine::default();
+    let uri = "local://missing";
+    let reader_error = engine.open_reader(uri).await.err().unwrap();
+    let src_error = Sources::open(&engine, uri, "{}").await.err().unwrap();
+    assert_eq!(src_error, reader_error);
+    assert_eq!(
+        Sources::open(&engine, uri, "{").await.err().unwrap().code,
+        WasmError::BAD_REQUEST
+    );
+}

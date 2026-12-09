@@ -1,7 +1,7 @@
 //! Native-grid TIFF streaming. A session pins its opened sources during setup.
 //! Each physical block has its own decoder, while each decoded band (including
 //! masks) has its own zipper input.
-use crate::{RenderOptions, WasmEngine};
+use crate::{RenderOptions, WasmEngine, WasmError};
 use cogzilla_tiler::streaming::*;
 use cogzilla_tiler::{
     Compression, CrsModel, IfdMeta, OpenedCog, SampleType, lonlat_deg_to_mercator,
@@ -28,19 +28,24 @@ struct Sources {
 }
 
 impl Sources {
-    async fn open(engine: &WasmEngine, url: &str, json: &str) -> Result<Self> {
-        let mut value: Value = serde_json::from_str(json).map_err(err)?;
+    async fn open(
+        engine: &WasmEngine,
+        url: &str,
+        json: &str,
+    ) -> std::result::Result<Self, WasmError> {
+        let invalid = |e: serde_json::Error| WasmError::bad_request(e.to_string());
+        let mut value: Value = serde_json::from_str(json).map_err(invalid)?;
         let auto_stretch = value
             .as_object_mut()
             .and_then(|v| v.remove("auto_stretch"))
             .map(serde_json::from_value)
             .transpose()
-            .map_err(err)?
+            .map_err(invalid)?
             .unwrap_or(false);
-        let options: RenderOptions = serde_json::from_value(value).map_err(err)?;
+        let options: RenderOptions = serde_json::from_value(value).map_err(invalid)?;
         let mut cogs = Vec::new();
         for uri in std::iter::once(url).chain(options.extra_urls.iter().map(String::as_str)) {
-            cogs.push(engine.open_reader(uri).await.map_err(err)?.cog);
+            cogs.push(engine.open_reader(uri).await?.cog);
         }
         Ok(Self {
             cogs,
@@ -69,7 +74,8 @@ impl Sources {
                 return Err("unaligned source CRS or overview pyramid".into());
             }
             for (ifd, base) in index.ifds.iter().zip(primary.ifds.iter()) {
-                compression(ifd.compression)?;
+                let (data, mask) = block_specs(cog, ifd, 0)?;
+                data.validated_sizes().map_err(err)?;
                 if ifd.sample_type.is_complex()
                     || matches!(
                         ifd.sample_type,
@@ -94,16 +100,12 @@ impl Sources {
                 if n > 0 {
                     sampling(base, ifd)?;
                 }
-                if let Some(m) = &ifd.mask_ifd {
-                    compression(m.compression)?;
+                if let (Some(m), Some(mask)) = (&ifd.mask_ifd, mask) {
+                    mask.validated_sizes().map_err(err)?;
                     if (m.width, m.height, m.tile_width, m.tile_height)
                         != (ifd.width, ifd.height, ifd.tile_width, ifd.tile_height)
                         || !matches!(m.bits_per_sample, 1 | 8)
-                        || !m.predictor.is_supported_for(if m.bits_per_sample == 1 {
-                            SampleType::Uint1
-                        } else {
-                            SampleType::Uint8
-                        })
+                        || !m.predictor.is_supported_for(mask.sample_type)
                     {
                         return Err("unsupported internal mask grid or predictor".into());
                     }
@@ -144,7 +146,10 @@ impl Sources {
 
     fn plan(&self) -> Value {
         let index = &self.cogs[0].index;
-        let style = self.style();
+        let style = self.style().and_then(|style| {
+            style.validate_pyramid(&self.cogs[0])?;
+            Ok(style)
+        });
         let tier = style.as_ref().map_or("fallback", Style::tier);
         let nodata = self.nodata(&self.cogs[0]);
         let ifds: Vec<_> = index
@@ -208,6 +213,46 @@ fn compression(c: Compression) -> Result<StreamingCompression> {
     StreamingCompression::try_from(c).map_err(err)
 }
 
+// Block zero is the largest stored block for a stripped IFD. A session
+// supplies its actual index so the final partial strip uses its stored height.
+fn block_specs(
+    cog: &OpenedCog,
+    i: &IfdMeta,
+    idx: usize,
+) -> Result<(StreamingBlockSpec, Option<StreamingBlockSpec>)> {
+    let data = StreamingBlockSpec {
+        width: i.tile_width,
+        height: i.block_height(u32::try_from(idx).map_err(err)?),
+        samples_per_pixel: if i.planar_config == PlanarConfig::Planar {
+            1
+        } else {
+            i.samples_per_pixel
+        },
+        sample_type: i.sample_type,
+        byte_order: cog.index.byte_order,
+        predictor: i.predictor,
+        compression: compression(i.compression)?,
+    };
+    let mask = if let Some(m) = &i.mask_ifd {
+        Some(StreamingBlockSpec {
+            width: m.tile_width,
+            height: m.block_height(idx),
+            samples_per_pixel: 1,
+            sample_type: if m.bits_per_sample == 1 {
+                SampleType::Uint1
+            } else {
+                SampleType::Uint8
+            },
+            byte_order: cog.index.byte_order,
+            predictor: m.predictor,
+            compression: compression(m.compression)?,
+        })
+    } else {
+        None
+    };
+    Ok((data, mask))
+}
+
 // Equal corner coordinates plus doubled row vectors establish co-location over
 // the entire affine grid, including rotated grids.
 fn sampling(base: &IfdMeta, i: &IfdMeta) -> Result<VerticalSampling> {
@@ -225,6 +270,8 @@ fn sampling(base: &IfdMeta, i: &IfdMeta) -> Result<VerticalSampling> {
         {
             return Ok(if ratio == 1 {
                 VerticalSampling::Native
+            } else if i.mask_ifd.is_some() || i.tiles_down > 1 {
+                VerticalSampling::Nearest2x
             } else {
                 VerticalSampling::Bilinear2x
             });
@@ -250,7 +297,9 @@ fn tile_extent(i: &IfdMeta, tx: u32, ty: u32) -> Result<(u32, u32, u32, u32)> {
 fn ranges(i: &IfdMeta, tx: u32, ty: u32) -> Result<Value> {
     tile_extent(i, tx, ty)?;
     // Decimal offsets preserve every BigTIFF offset when JSON crosses into JS.
-    let range = |o: u64, n: u32| json!({"offset":o.to_string(),"byte_count":n});
+    let range = |o: u64, n: u64| -> Result<Value> {
+        Ok(json!({"offset":o.to_string(),"byte_count":u32::try_from(n).map_err(err)?}))
+    };
     let planes = if i.planar_config == PlanarConfig::Planar {
         i.samples_per_pixel
     } else {
@@ -259,15 +308,17 @@ fn ranges(i: &IfdMeta, tx: u32, ty: u32) -> Result<Value> {
     let data: Vec<_> = (0..planes)
         .map(|b| {
             i.tile_byte_range_checked(tx, ty, b)
-                .map(|r| range(r.start, r.len() as u32))
+                .map(|r| range(r.start, r.len()))
+                .transpose()
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let mask = if let Some(m) = &i.mask_ifd {
         if (m.tile_width, m.tile_height) != (i.tile_width, i.tile_height) {
             return Err("internal mask uses a different tile grid".into());
         }
         m.tile_byte_range_checked(i.tile_index(tx, ty, 0))
-            .map(|r| range(r.start, r.len() as u32))
+            .map(|r| range(r.start, r.len()))
+            .transpose()?
     } else {
         None
     };
@@ -282,30 +333,49 @@ fn lonlat(crs: &CrsModel, i: &IfdMeta, x: f64, y: f64) -> (f64, f64) {
 fn mesh(crs: &CrsModel, i: &IfdMeta, tx: u32, ty: u32, n: Option<u32>) -> Result<Vec<f32>> {
     let (x, y, w, h) = tile_extent(i, tx, ty)?;
     let point = |u: f64, v: f64| {
-        lonlat(
-            crs,
-            i,
+        let (px, py) = i.pixel_to_crs_pt(
             f64::from(x) + u * f64::from(w),
             f64::from(y) + v * f64::from(h),
-        )
+        );
+        // Geographic coordinates already identify the source world copy, even
+        // for a 180-degree step where normalized endpoints are ambiguous.
+        if matches!(crs, CrsModel::Geographic) {
+            (px, py)
+        } else {
+            crs.to_lonlat_deg(px, py)
+        }
     };
-    let center = point(0.5, 0.5).0;
     let n = n.unwrap_or(8).clamp(1, 64);
     let mut out = Vec::with_capacity(((n + 1).pow(2) * 4) as usize);
+    let mut previous = vec![0.; n as usize + 1];
     for row in 0..=n {
         for col in 0..=n {
             let u = f64::from(col) / f64::from(n);
             let v = f64::from(row) / f64::from(n);
             let (lon, lat) = point(u, v);
-            if !center.is_finite() || !lon.is_finite() || !lat.is_finite() {
+            if !lon.is_finite() || !lat.is_finite() {
                 return Err("non-finite mesh projection".into());
             }
-            let delta = lon - center;
-            let lon = if delta.abs() <= 180. {
+            let col = col as usize;
+            let above = previous[col];
+            let reference = if col > 0 {
+                previous[col - 1]
+            } else if row > 0 {
+                above
+            } else {
+                lon
+            };
+            let lon = if matches!(crs, CrsModel::Geographic) || (lon - reference).abs() <= 180. {
                 lon
             } else {
-                unwrap_lon_near(lon, center)
+                unwrap_lon_near(lon, reference)
             };
+            if (col > 0 && (lon - previous[col - 1]).abs() > 180.)
+                || (row > 0 && (lon - above).abs() > 180.)
+            {
+                return Err("longitude discontinuity in tile mesh (possible pole)".into());
+            }
+            previous[col] = lon;
             let (mx, my) = lonlat_deg_to_mercator(lon, lat);
             out.extend([
                 (0.5 + mx / (2.0 * ORIGIN_SHIFT)) as f32,

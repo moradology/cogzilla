@@ -30,7 +30,7 @@ pub async fn probe_streaming_plan(
 ) -> Result<JsValue, JsValue> {
     let src = Sources::open(&engine(), &url, options_json.as_deref().unwrap_or("{}"))
         .await
-        .map_err(invalid)?;
+        .map_err(to_js_error)?;
     let plan = serialize_to_js(&src.plan())?;
     // JSON serialization maps non-finite floats to null. Preserve the
     // distinction between an explicit NaN sentinel and an absent TIFF tag.
@@ -93,7 +93,9 @@ pub async fn project_tile_mesh(
 
 /// Register render_id synchronously, then open the tile session. Feed streams
 /// in any arrival order. Number them by URL (primary then extra_urls), with
-/// each URL's data ranges first and its internal mask last. Sparse tiles
+/// each URL's data ranges first and its internal mask last. Unselected separate
+/// planes may be skipped and retain their indices. Interleave large streams to
+/// stay within the session's row skew budget. Sparse selected tiles
 /// require fallback. Free the session when abandoning an unfinished tile.
 #[wasm_bindgen(unchecked_return_type = "Promise<StreamingTileSession>")]
 pub fn create_streaming_tile_session(
@@ -112,7 +114,7 @@ pub fn create_streaming_tile_session(
         let setup = async {
             let src = Sources::open(&engine(), &url, options_json.as_deref().unwrap_or("{}"))
                 .await
-                .map_err(invalid)?;
+                .map_err(to_js_error)?;
             Tile::new(&src, ifd_index, tx, ty).map_err(invalid)
         };
         let tile = match &guard {
