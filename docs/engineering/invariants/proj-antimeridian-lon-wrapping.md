@@ -4,18 +4,14 @@ kind: invariant
 crates:
   - cogzilla-proj
 paths:
-  - crates/cogzilla-proj/src/crs.rs
-  - crates/cogzilla-proj/src/crs
+  - crates/cogzilla-proj/src/lib.rs
 enforced_by:
-  - crates/cogzilla-proj/src/crs/tests.rs::lon_domain_matches_between_pixel_to_crs_and_crs_to_pixel
-  - crates/cogzilla-proj/src/crs/tests.rs::geographic_0_360_wraps_western_hemisphere
-  - crates/cogzilla-proj/src/crs/tests.rs::west_antimeridian_neg190_geographic_raster_wraps_eastern_hemisphere_tiles
-  - crates/cogzilla-proj/src/crs/tests.rs::shifted_global_grid_wraps_to_native_column
+  - unenforced
 ---
 
 # Longitude domain wrapping and half-cell antimeridian clamping
 
-Tile, bbox, point, Zarr, and statistics paths all rely on `LonDomain` in [crates/cogzilla-proj/src/crs.rs](../../../crates/cogzilla-proj/src/crs.rs) to map queries onto geographic rasters spanning `[-180, 180]`, `[0, 360]`, or shifted domains.
+Tile, bbox, point, Zarr, and statistics paths all rely on `LonDomain` (re-exported via [crates/cogzilla-proj/src/lib.rs](../../../crates/cogzilla-proj/src/lib.rs) from the external `pure-proj` crate, where the unit tests live) to map queries onto geographic rasters spanning `[-180, 180]`, `[0, 360]`, or shifted domains.
 
 ## Invariants
 
@@ -26,6 +22,4 @@ Tile, bbox, point, Zarr, and statistics paths all rely on `LonDomain` in [crates
 
 ## Verify
 
-```bash
-RUST_MIN_STACK=8388608 cargo test -p cogzilla-proj --locked --lib crs::tests
-```
+Enforced by `pure-proj` unit tests (`lon_domain_matches_between_pixel_to_crs_and_crs_to_pixel`, `geographic_0_360_wraps_western_hemisphere`, `west_antimeridian_neg190_geographic_raster_wraps_eastern_hemisphere_tiles`, `shifted_global_grid_wraps_to_native_column`).
