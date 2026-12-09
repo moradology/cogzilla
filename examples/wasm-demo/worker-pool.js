@@ -666,8 +666,24 @@ export class CogzillaWorkerPool {
     return this._firstReadyClient().call({ op: 'open_zarr', url, variable, selJson });
   }
 
+  /**
+   * Ready, non-draining worker with the fewest requests in flight; ties go to the tile's spatial
+   * affinity worker (then the next ones round-robin) so neighbouring tiles share block caches.
+   */
+  _leastLoadedClient(url, z, x, y) {
+    const n = this.clients.length;
+    const start = pickWorkerIndex(url, z, x, y, n);
+    let best = null;
+    for (let k = 0; k < n; k++) {
+      const c = this.clients[(start + k) % n];
+      if (c.ready && !c.draining && (!best || c.inFlightCount < best.inFlightCount)) best = c;
+    }
+    if (!best) throw new Error('No ready workers available');
+    return best;
+  }
+
   async renderTerrainTile(url, z, x, y, opts = {}) {
-    return this._firstReadyClient().call({
+    return this._leastLoadedClient(url, z, x, y).call({
       op: 'render_terrain_tile',
       url,
       z,

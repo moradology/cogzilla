@@ -35,85 +35,105 @@ impl Martini {
             return None;
         }
         let heights: Vec<f32> = heights.iter().map(|&h| if h.is_finite() { h } else { 0.0 }).collect();
-        let mut errors = vec![0.0f32; grid * grid];
-        let num_tri = tile * tile * 2 - 2;
-        let num_parent = num_tri - tile * tile;
-        // Visit triangles finest-first so each midpoint error already folds in its children.
-        for i in (0..num_tri).rev() {
-            let [ax, ay, bx, by] = triangle_coords(i, tile);
-            let (mx, my) = ((ax + bx) >> 1, (ay + by) >> 1);
-            let (cx, cy) = (mx + my - ay, my + ax - mx);
-            let interp = (heights[ay * grid + ax] + heights[by * grid + bx]) * 0.5;
-            let mid = my * grid + mx;
-            let mut e = errors[mid].max((interp - heights[mid]).abs());
-            if i < num_parent {
-                let l = ((ay + cy) >> 1) * grid + ((ax + cx) >> 1);
-                let r = ((by + cy) >> 1) * grid + ((bx + cx) >> 1);
-                e = e.max(errors[l]).max(errors[r]);
-            }
-            errors[mid] = e;
-        }
+        let errors = error_pyramid(&heights, grid);
         Some(Self { size: grid, heights, errors })
     }
 
-    /// Extract the adaptive mesh: `(vertex grid indices, triangles as vertex indices)`.
-    /// Triangles are split while the hypotenuse-midpoint error exceeds `max_error`;
-    /// `max_error <= 0` yields the full lattice mesh. Every triangle is also split at least
-    /// `min_depth` times (lattice permitting), regardless of error.
-    pub fn mesh(&self, max_error: f32, min_depth: u32) -> (Vec<u32>, Vec<[u32; 3]>) {
-        let mut vmap = vec![u32::MAX; self.size * self.size];
+    /// Extract the adaptive mesh. Triangles are split while the hypotenuse-midpoint error
+    /// exceeds `max_error`; `max_error <= 0` yields the full lattice mesh. Every triangle is also
+    /// split at least `min_depth` times (lattice permitting), regardless of error.
+    pub fn mesh(&self, max_error: f32, min_depth: u32) -> RtinMesh {
+        let n = self.size;
+        let mut vertex_of = vec![u32::MAX; n * n];
         let mut verts = Vec::new();
         let mut tris = Vec::new();
-        let m = self.size - 1;
+        let m = n - 1;
         let mut stack = vec![([0, 0, m, m, m, 0], 0u32), ([m, m, 0, 0, 0, m], 0)];
         while let Some(([ax, ay, bx, by, cx, cy], depth)) = stack.pop() {
             let (mx, my) = ((ax + bx) >> 1, (ay + by) >> 1);
             if ax.abs_diff(cx) + ay.abs_diff(cy) > 1
-                && (depth < min_depth || max_error <= 0.0 || self.errors[my * self.size + mx] > max_error)
+                && (depth < min_depth || max_error <= 0.0 || self.errors[my * n + mx] > max_error)
             {
                 stack.push(([bx, by, cx, cy, mx, my], depth + 1));
                 stack.push(([cx, cy, ax, ay, mx, my], depth + 1));
                 continue;
             }
             let mut id = |x: usize, y: usize| {
-                let g = y * self.size + x;
-                if vmap[g] == u32::MAX {
-                    vmap[g] = verts.len() as u32;
+                let g = y * n + x;
+                if vertex_of[g] == u32::MAX {
+                    vertex_of[g] = verts.len() as u32;
                     verts.push(g as u32);
                 }
-                vmap[g]
+                vertex_of[g]
             };
             // Counter-clockwise with north up, i.e. clockwise in row-down grid space.
             let cross = (bx as isize - ax as isize) * (cy as isize - ay as isize) - (by as isize - ay as isize) * (cx as isize - ax as isize);
             let ((bx, by), (cx, cy)) = if cross > 0 { ((cx, cy), (bx, by)) } else { ((bx, by), (cx, cy)) };
             tris.push([id(ax, ay), id(bx, by), id(cx, cy)]);
         }
-        (verts, tris)
+        RtinMesh { verts, tris, vertex_of }
     }
 }
 
-fn triangle_coords(i: usize, tile: usize) -> [usize; 4] {
-    let mut id = i + 2;
-    let (mut ax, mut ay, mut bx, mut by, mut cx, mut cy) = (0, 0, 0, 0, 0, 0);
-    if id & 1 == 1 {
-        (bx, by, cx) = (tile, tile, tile);
-    } else {
-        (ax, ay, cy) = (tile, tile, tile);
-    }
-    loop {
-        id >>= 1;
-        if id <= 1 {
-            break;
+/// An adaptive mesh extracted by [`Martini::mesh`].
+#[derive(Debug)]
+pub struct RtinMesh {
+    /// Lattice index (`row * grid + col`) of each vertex, in first-use order.
+    pub verts: Vec<u32>,
+    /// Triangles as vertex indices, counter-clockwise with north up.
+    pub tris: Vec<[u32; 3]>,
+    /// Vertex index of each lattice point, `u32::MAX` where the mesh does not use it.
+    pub vertex_of: Vec<u32>,
+}
+
+/// Martini's per-vertex error pyramid, built on the lattice level by level.
+///
+/// Every lattice point is the shared hypotenuse midpoint of the RTIN triangles of exactly one
+/// depth: the midpoint of an axis-aligned side of length `s` (whose triangles' children have
+/// their midpoints `s / 4` away diagonally) or the centre of an `s × s` square (whose children's
+/// midpoints are its side midpoints). A point's error is the largest of its interpolation error
+/// across the hypotenuse and its children's errors, and `max` is exact and order-independent, so
+/// visiting depths finest-first reproduces Martini's per-triangle walk bit for bit in `O(grid²)`.
+fn error_pyramid(h: &[f32], grid: usize) -> Vec<f32> {
+    let t = grid - 1;
+    let mut err = vec![0.0f32; grid * grid];
+    let interp = |a: usize, b: usize, m: usize| 0.0f32.max(((h[a] + h[b]) * 0.5 - h[m]).abs());
+    let mut s = 2;
+    while s <= t {
+        let (half, q) = (s / 2, s / 4);
+        let (vh, vq) = (half * grid, q * grid);
+        // Axis-aligned hypotenuses (the sides of the s-squares): rows on multiples of `s` hold
+        // horizontal sides, rows between them vertical ones. The finest sides (`s == 2`) are leaves.
+        for y in (0..=t).step_by(half) {
+            let horizontal = y % s == 0;
+            for x in (if horizontal { half } else { 0 }..=t).step_by(s) {
+                let m = y * grid + x;
+                let mut e = if horizontal { interp(m - half, m + half, m) } else { interp(m - vh, m + vh, m) };
+                if q > 0 {
+                    // Children of the triangle on each side of the hypotenuse that lies in the tile.
+                    let (before, after) = if horizontal { (y >= half, y + half <= t) } else { (x >= half, x + half <= t) };
+                    let (across, along) = if horizontal { (vq, q) } else { (q, vq) };
+                    if before {
+                        e = e.max(err[m - across - along]).max(err[m - across + along]);
+                    }
+                    if after {
+                        e = e.max(err[m + across - along]).max(err[m + across + along]);
+                    }
+                }
+                err[m] = e;
+            }
         }
-        let (mx, my) = ((ax + bx) >> 1, (ay + by) >> 1);
-        if id & 1 == 1 {
-            (bx, by, ax, ay) = (ax, ay, cx, cy);
-        } else {
-            (ax, ay, bx, by) = (bx, by, cx, cy);
+        // Diagonal hypotenuses (the s-squares' diagonals), which alternate in a checkerboard.
+        for (j, y) in (half..t).step_by(s).enumerate() {
+            for (i, x) in (half..t).step_by(s).enumerate() {
+                let m = y * grid + x;
+                let e = if (i + j) % 2 == 0 { interp(m - vh - half, m + vh + half, m) } else { interp(m - vh + half, m + vh - half, m) };
+                err[m] = e.max(err[m - half]).max(err[m + half]).max(err[m - vh]).max(err[m + vh]);
+            }
         }
-        (cx, cy) = (mx, my);
+        s *= 2;
     }
-    [ax, ay, bx, by]
+    err
 }
 
 #[inline]
@@ -128,7 +148,7 @@ pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max
     let martini = Martini::new(heights, grid)?;
     let [w, s, e, n] = bounds;
     let min_depth = if (e - w).abs() >= WIDE_TILE_DEG || (n - s).abs() >= WIDE_TILE_DEG { WIDE_TILE_MIN_DEPTH } else { 0 };
-    let (verts, tris) = martini.mesh(max_error.max(0.0), min_depth);
+    let RtinMesh { verts, tris, vertex_of } = martini.mesh(max_error.max(0.0), min_depth);
     let h = &martini.heights;
     // Header range covers the whole sampled lattice, so simplified-away peaks still count.
     let (min_h, max_h) = heights
@@ -136,29 +156,32 @@ pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max
         .filter(|v| v.is_finite())
         .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
     let span = f64::from(max_h) - f64::from(min_h);
+    let ell = Ellipsoid::WGS84;
+    // Quantized u (v) and the longitude (latitude) trigonometry depend only on the column (row).
     let m = (grid - 1) as f64;
-    let quv = |g: u32| {
-        let (col, row) = ((g as usize % grid) as f64, (g as usize / grid) as f64);
-        ((col / m * QMAX).round() as i32, (QMAX - (row / m * QMAX).round()) as i32)
-    };
-    let uvh: Vec<[i32; 3]> = verts
+    let q_of = |i: usize| (i as f64 / m * QMAX).round();
+    let cols: Vec<(i32, (f64, f64))> = (0..grid)
+        .map(|c| {
+            let u = q_of(c) as i32;
+            (u, (w + (e - w) * f64::from(u) / QMAX).to_radians().sin_cos())
+        })
+        .collect();
+    let rows: Vec<(i32, (f64, f64))> = (0..grid)
+        .map(|r| {
+            let v = (QMAX - q_of(r)) as i32;
+            (v, (s + (n - s) * f64::from(v) / QMAX).to_radians().sin_cos())
+        })
+        .collect();
+    let (uvh, ecef): (Vec<[i32; 3]>, Vec<[f64; 3]>) = verts
         .iter()
         .map(|&g| {
-            let (u, v) = quv(g);
-            let hq = if span > 0.0 { ((f64::from(h[g as usize]) - f64::from(min_h)) / span * QMAX).round().clamp(0.0, QMAX) as i32 } else { 0 };
-            [u, v, hq]
+            let g = g as usize;
+            let ((u, lon), (v, lat)) = (cols[g % grid], rows[g / grid]);
+            let height = f64::from(h[g]);
+            let hq = if span > 0.0 { ((height - f64::from(min_h)) / span * QMAX).round().clamp(0.0, QMAX) as i32 } else { 0 };
+            ([u, v, hq], ell.geodetic_sin_cos_to_ecef(lat, lon, height))
         })
-        .collect();
-    let ell = Ellipsoid::WGS84;
-    let ecef: Vec<[f64; 3]> = uvh
-        .iter()
-        .zip(&verts)
-        .map(|(q, &g)| {
-            let lon = w + (e - w) * f64::from(q[0]) / QMAX;
-            let lat = s + (n - s) * f64::from(q[1]) / QMAX;
-            ell.geodetic_to_ecef(lon, lat, f64::from(h[g as usize]))
-        })
-        .collect();
+        .unzip();
     let center = ell.geodetic_to_ecef((w + e) * 0.5, (s + n) * 0.5, (f64::from(min_h) + f64::from(max_h)) * 0.5);
     let radius = ecef
         .iter()
@@ -201,19 +224,11 @@ pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max
             highest += 1;
         }
     }
-    // Edges: west N→S, south W→E, east S→N, north E→W.
-    let edge = |pred: &dyn Fn(&[i32; 3]) -> bool, key: &dyn Fn(&[i32; 3]) -> i32| {
-        let mut ids: Vec<u32> = (0..nv as u32).filter(|&i| pred(&uvh[i as usize])).collect();
-        ids.sort_by_key(|&i| key(&uvh[i as usize]));
-        ids
-    };
-    let q = QMAX as i32;
-    for ids in [
-        edge(&|p| p[0] == 0, &|p| -p[1]),
-        edge(&|p| p[1] == 0, &|p| p[0]),
-        edge(&|p| p[0] == q, &|p| p[1]),
-        edge(&|p| p[1] == q, &|p| -p[0]),
-    ] {
+    // Edges: west N→S, south W→E, east S→N, north E→W, walked along the lattice in that order.
+    let (gi, last) = (grid as isize, grid * grid - 1);
+    for (start, stride) in [(0, gi), (last + 1 - grid, 1), (last, -gi), (grid - 1, -1)] {
+        let ids: Vec<u32> =
+            (0..gi).map(|k| vertex_of[(start as isize + k * stride) as usize]).filter(|&i| i != u32::MAX).collect();
         out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
         ids.into_iter().for_each(|i| put(&mut out, i));
     }
@@ -417,6 +432,44 @@ mod tests {
         let d = decode_quantized_mesh(&encode_quantized_mesh(&h, 65, B, 100.0).unwrap());
         assert_eq!(d.tris.len(), 2);
         assert_eq!((d.min_h, d.max_h), (0.0, 50.0));
+    }
+
+    /// Martini's original error pass: every RTIN triangle decoded from its heap id, finest first.
+    fn reference_errors(h: &[f32], grid: usize) -> Vec<f32> {
+        let tile = grid - 1;
+        let coords = |i: usize| {
+            let mut id = i + 2;
+            let (mut a, mut b, mut c) = if id & 1 == 1 { ((0, 0), (tile, tile), (tile, 0)) } else { ((tile, tile), (0, 0), (0, tile)) };
+            loop {
+                id >>= 1;
+                if id <= 1 {
+                    return (a, b, c);
+                }
+                let m = ((a.0 + b.0) >> 1, (a.1 + b.1) >> 1);
+                (a, b, c) = if id & 1 == 1 { (c, a, m) } else { (b, c, m) };
+            }
+        };
+        let mut errors = vec![0.0f32; grid * grid];
+        let num_tri = tile * tile * 2 - 2;
+        for i in (0..num_tri).rev() {
+            let ((ax, ay), (bx, by), (cx, cy)) = coords(i);
+            let mid = ((ay + by) >> 1) * grid + ((ax + bx) >> 1);
+            let mut e = errors[mid].max(((h[ay * grid + ax] + h[by * grid + bx]) * 0.5 - h[mid]).abs());
+            if i < num_tri - tile * tile {
+                e = e.max(errors[((ay + cy) >> 1) * grid + ((ax + cx) >> 1)]).max(errors[((by + cy) >> 1) * grid + ((bx + cx) >> 1)]);
+            }
+            errors[mid] = e;
+        }
+        errors
+    }
+
+    #[test]
+    fn lattice_error_pyramid_matches_per_triangle_walk() {
+        for grid in [3, 5, 9, 17, 33, 65, 129, 257] {
+            let h = grid_of(grid, |x, y| ((x * 12.9898 + y * 78.233).sin() * 43758.547).fract() * 900.0 + 3.0 * x - y);
+            let errors = Martini::new(&h, grid).unwrap().errors;
+            assert_eq!(errors.iter().map(|e| e.to_bits()).collect::<Vec<_>>(), reference_errors(&h, grid).iter().map(|e| e.to_bits()).collect::<Vec<_>>(), "grid {grid}");
+        }
     }
 
     #[test]

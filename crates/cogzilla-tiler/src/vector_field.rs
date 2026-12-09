@@ -3,7 +3,7 @@ use crate::style::paint::Paint;
 use crate::{
     ColormapName, CrsModel, GeoBox, GlyphStyle, GlyphVector, OutputFormat, Selected, SpeedUnits,
     TilerError, UvFrame, VectorAlgorithm, compute_kinematics, pack_wind_png_rgba,
-    rotate_uv_grid_to_earth,
+    rotate_uv_grid_to_earth, rotate_uv_grid_to_earth_sin_cos,
 };
 use bytes::Bytes;
 
@@ -146,13 +146,10 @@ pub fn finish_vector_field(
     }
     let full = compute_kinematics(u, v, w, h, &dx, &dy, &lat, alg);
     let (ow, oh) = (w - 2 * halo, h - 2 * halo);
-    let scalar: Vec<f32> = full
-        .chunks_exact(w)
-        .skip(halo)
-        .take(oh)
-        .flat_map(|row| &row[halo..halo + ow])
-        .copied()
-        .collect();
+    let mut scalar = Vec::with_capacity(ow * oh);
+    for row in full.chunks_exact(w).skip(halo).take(oh) {
+        scalar.extend_from_slice(&row[halo..halo + ow]);
+    }
     if fmt == OutputFormat::Npy {
         let mask = mask_plane(scalar.iter().map(|s| s.is_finite()));
         return Ok((
@@ -262,9 +259,9 @@ fn mask_plane(valid: impl Iterator<Item = bool>) -> Vec<f32> {
 }
 
 /// Rotate source-grid `(u, v)` into earth-relative (East, North) by the source CRS's grid
-/// convergence at each render pixel. Convergence is sampled every [`CONVERGENCE_STEP`] pixels and
-/// bilinearly interpolated as a unit vector; pixels whose cell has an unresolvable lattice corner
-/// evaluate the source frame directly.
+/// convergence at each render pixel. Convergence is sampled every [`CONVERGENCE_STEP`] pixels as
+/// a unit vector `(sin γ, cos γ)`, bilinearly interpolated and renormalised; pixels whose cell has
+/// an unresolvable lattice corner evaluate the source frame directly.
 fn rotate_to_earth(u: &mut [f32], v: &mut [f32], grid: &GeoBox, source: &CrsModel) {
     let (w, h) = (grid.width as usize, grid.height as usize);
     let (nx, ny) = (
@@ -286,29 +283,39 @@ fn rotate_to_earth(u: &mut [f32], v: &mut [f32], grid: &GeoBox, source: &CrsMode
             )
         })
         .collect();
+    // Lattice cell and fraction of a pixel centre along one axis.
+    let cell = |px: usize, n: usize| {
+        let f = (px as f64 + 0.5) / CONVERGENCE_STEP as f64;
+        ((f as usize).min(n - 2), f.fract())
+    };
+    let cols: Vec<(usize, f64)> = (0..w).map(|c| cell(c, nx)).collect();
     for r in 0..h {
-        let fy = (r as f64 + 0.5) / CONVERGENCE_STEP as f64;
-        let (j, ty) = ((fy as usize).min(ny - 2), fy.fract());
-        for c in 0..w {
-            let fx = (c as f64 + 0.5) / CONVERGENCE_STEP as f64;
-            let (i, tx) = ((fx as usize).min(nx - 2), fx.fract());
-            let corners =
-                [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(dj, di)| lattice[(j + dj) * nx + i + di]);
+        let (j, ty) = cell(r, ny);
+        let (top, bottom) = (&lattice[j * nx..][..nx], &lattice[(j + 1) * nx..][..nx]);
+        for (c, &(i, tx)) in cols.iter().enumerate() {
             let p = r * w + c;
-            let angle = if let [Some(a), Some(b), Some(cc), Some(d)] = corners {
+            let sin_cos = if let (Some(a), Some(b), Some(cc), Some(d)) =
+                (top[i], top[i + 1], bottom[i], bottom[i + 1])
+            {
                 let lerp = |k: fn((f64, f64)) -> f64| {
                     (k(a) * (1.0 - tx) + k(b) * tx) * (1.0 - ty)
                         + (k(cc) * (1.0 - tx) + k(d) * tx) * ty
                 };
-                lerp(|p| p.0).atan2(lerp(|p| p.1))
-            } else if let Some((s, co)) = convergence_at(c as f64 + 0.5, r as f64 + 0.5) {
-                s.atan2(co)
+                unit(lerp(|p| p.0), lerp(|p| p.1))
             } else {
-                f64::NAN
+                convergence_at(c as f64 + 0.5, r as f64 + 0.5).unwrap_or((f64::NAN, f64::NAN))
             };
-            (u[p], v[p]) = rotate_uv_grid_to_earth(u[p], v[p], angle);
+            (u[p], v[p]) = rotate_uv_grid_to_earth_sin_cos(u[p], v[p], sin_cos);
         }
     }
+}
+
+/// `(s, c)` scaled to unit length: the `(sin, cos)` of `atan2(s, c)` without the round trip
+/// through an angle (`(0, 1)`, like `atan2(0, 0) = 0`, for the zero vector).
+#[inline]
+fn unit(s: f64, c: f64) -> (f64, f64) {
+    let n = (s * s + c * c).sqrt();
+    if n > 0.0 { (s / n, c / n) } else { (0.0, 1.0) }
 }
 
 #[cfg(test)]

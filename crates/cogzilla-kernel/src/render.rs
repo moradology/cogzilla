@@ -100,7 +100,7 @@ pub use self::scalar_color::{ScalarColorizer, colorize_f32_plane_rgba, formula_l
 pub use self::single_band::{render_single_band, sample_bands_into, sample_single_band_into};
 pub use self::vector_field::{
     DEFAULT_WIND_PNG_RANGE, EARTH_RADIUS_M, UvFrame, VectorAlgorithm, compute_kinematics, pack_wind_png_rgba,
-    rotate_uv_grid_to_earth,
+    rotate_uv_grid_to_earth, rotate_uv_grid_to_earth_sin_cos,
 };
 pub use self::wind_glyph::{
     BarbShape, DEFAULT_GLYPH_LINE_WIDTH, DEFAULT_GLYPH_SPACING, DEFAULT_QUIVER_SCALE, GLYPH_SPACING_RANGE,

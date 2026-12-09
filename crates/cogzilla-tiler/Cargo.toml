@@ -152,6 +152,11 @@ name = "jxl_tile_bench"
 harness = false
 required-features = ["native", "avif-encode", "jxl-encode"]
 
+[[bench]]
+name = "vector_terrain_bench"
+harness = false
+required-features = ["native", "vector"]
+
 [[test]]
 name = "grid_alignment_tests"
 required-features = ["writer"]

@@ -27,8 +27,14 @@ impl Ellipsoid {
 
     #[inline(always)]
     pub(crate) fn geodetic_rad_to_ecef(&self, lon: f64, lat: f64, h: f64) -> [f64; 3] {
-        let (sin_lat, cos_lat) = lat.sin_cos();
-        let (sin_lon, cos_lon) = lon.sin_cos();
+        self.geodetic_sin_cos_to_ecef(lat.sin_cos(), lon.sin_cos(), h)
+    }
+
+    /// [`Self::geodetic_to_ecef`] from precomputed `(sin, cos)` of latitude and longitude (in
+    /// that order), bit-identical to it, so lattices can evaluate the trigonometry once per row
+    /// and column instead of once per point.
+    #[inline(always)]
+    pub fn geodetic_sin_cos_to_ecef(&self, (sin_lat, cos_lat): (f64, f64), (sin_lon, cos_lon): (f64, f64), h: f64) -> [f64; 3] {
         let nu = self.a / (1.0 - self.e2 * sin_lat * sin_lat).sqrt();
         [
             (nu + h) * cos_lat * cos_lon,
@@ -75,7 +81,11 @@ impl Ellipsoid {
             let p = scale(*v);
             let mag_sq = dot(p, p);
             let mag = mag_sq.sqrt();
-            let Some(u) = normalize(p) else { continue }; // vertex at the centre: never visible anyway
+            // `normalize(p)` without recomputing the norm; a vertex at the centre is never visible.
+            if !(mag > 0.0 && mag.is_finite()) {
+                continue;
+            }
+            let u = p.map(|c| c / mag);
             let (mag_sq, mag) = (mag_sq.max(1.0), mag.max(1.0));
             let cos_alpha = dot(u, dir);
             let sin_alpha = norm(cross(u, dir));

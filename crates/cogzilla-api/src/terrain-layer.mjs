@@ -58,35 +58,53 @@ function visibleTiles(map) {
   return tiles.sort((a, b) => a.distance - b.distance).slice(0, 12);
 }
 
-function geometry(mesh, tile) {
+// MapLibre's `earthCircumference` (2πR, R = 6371008.8 m), the divisor of `mercatorZfromAltitude`.
+const EARTH_CIRCUMFERENCE = 2 * Math.PI * 6371008.8;
+
+// Latitude-only Mercator terms by quantized v, valid where `rowEpoch[v] === epoch`.
+const rowY = new Float64Array(32768), rowCircumference = new Float64Array(32768), rowEpoch = new Uint32Array(32768);
+let epoch = 0;
+
+// Interleaved position, area-weighted normal, normalized elevation, per vertex.
+export function meshGeometry(mesh, tile) {
   const { nv, u, v, h, minH, maxH, indices } = mesh;
-  // Interleaved position, area-weighted normal, normalized elevation.
   const vertices = new Float32Array(nv * 7);
-  for (let i = 0; i < nv; i++) {
+  if (++epoch > 0xffffffff) { rowEpoch.fill(0); epoch = 1; }
+  for (let i = 0, o = 0; i < nv; i++, o += 7) {
     const lon = tile.west + tile.span * u[i] / 32767;
-    const lat = tile.south + tile.span * v[i] / 32767;
     const height = h[i] / 32767;
-    const p = maplibregl.MercatorCoordinate.fromLngLat([lon, lat], minH + height * (maxH - minH));
-    vertices.set([p.x, p.y, p.z, 0, 0, 0, height], i * 7);
+    // `maplibregl.MercatorCoordinate.fromLngLat([lon, lat], altitude)`, without the objects and
+    // with the latitude terms computed once per lattice row.
+    const q = v[i];
+    if (rowEpoch[q] !== epoch) {
+      const lat = tile.south + tile.span * q / 32767;
+      rowY[q] = (180 - (180 / Math.PI * Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360)))) / 360;
+      rowCircumference[q] = EARTH_CIRCUMFERENCE * Math.cos(lat * Math.PI / 180);
+      rowEpoch[q] = epoch;
+    }
+    vertices[o] = (180 + lon) / 360;
+    vertices[o + 1] = rowY[q];
+    vertices[o + 2] = (minH + height * (maxH - minH)) / rowCircumference[q];
+    vertices[o + 6] = height;
   }
   const lines = new indices.constructor(indices.length * 2);
   for (let i = 0; i < indices.length; i += 3) {
     const a = indices[i], b = indices[i + 1], c = indices[i + 2];
-    lines.set([a, b, b, c, c, a], 2 * i);
+    const l = 2 * i;
+    lines[l] = a; lines[l + 1] = b; lines[l + 2] = b; lines[l + 3] = c; lines[l + 4] = c; lines[l + 5] = a;
     const ia = a * 7, ib = b * 7, ic = c * 7;
     const ax = vertices[ib] - vertices[ia], bx = vertices[ic] - vertices[ia];
     const ay = vertices[ib + 1] - vertices[ia + 1], by = vertices[ic + 1] - vertices[ia + 1];
     const az = vertices[ib + 2] - vertices[ia + 2], bz = vertices[ic + 2] - vertices[ia + 2];
     // Mercator Y increases southwards, reversing the geographic winding.
-    for (const j of [ia, ib, ic]) {
-      vertices[j + 3] += by * az - bz * ay;
-      vertices[j + 4] += bz * ax - bx * az;
-      vertices[j + 5] += bx * ay - by * ax;
-    }
+    const nx = by * az - bz * ay, ny = bz * ax - bx * az, nz = bx * ay - by * ax;
+    vertices[ia + 3] += nx; vertices[ia + 4] += ny; vertices[ia + 5] += nz;
+    vertices[ib + 3] += nx; vertices[ib + 4] += ny; vertices[ib + 5] += nz;
+    vertices[ic + 3] += nx; vertices[ic + 4] += ny; vertices[ic + 5] += nz;
   }
   for (let i = 3; i < vertices.length; i += 7) {
     const len = Math.hypot(vertices[i], vertices[i + 1], vertices[i + 2]) || 1;
-    for (let j = i; j < i + 3; j++) vertices[j] /= len;
+    vertices[i] /= len; vertices[i + 1] /= len; vertices[i + 2] /= len;
   }
   return { vertices, indices, lines };
 }
@@ -148,7 +166,7 @@ function upload(gl, data, uintIndices) {
     // WebGL1 without uint indices: expand this tile's two draw streams.
     const expand = ids => {
       const out = new Float32Array(ids.length * 7);
-      ids.forEach((v, i) => out.set(vertices.subarray(v * 7, v * 7 + 7), i * 7));
+      for (let i = 0; i < ids.length; i++) out.set(vertices.subarray(ids[i] * 7, ids[i] * 7 + 7), i * 7);
       return buffer(gl.ARRAY_BUFFER, out);
     };
     return { buffers, solid: expand(indices), wire: expand(lines) };
@@ -161,24 +179,41 @@ function upload(gl, data, uintIndices) {
 export function createTerrainLayer(map, demUrl, fetchTile) {
   const el = id => document.getElementById(id);
   const tiles = new Map();
+  // In-flight tile jobs by key, shared by overlapping refreshes and aborted once no longer wanted.
+  const pending = new Map();
+  let wanted = new Set();
   let gl, program, attributes, uniforms, uintIndices, reqId = 0, qmeshActive = false;
-  let controller;
   function dispose(tile) {
     tile.gpu?.buffers.forEach(b => gl.deleteBuffer(b));
   }
+  function job(id, tile, opts) {
+    let entry = pending.get(id);
+    if (entry) return entry.promise;
+    const controller = new AbortController();
+    const promise = fetchTile(demUrl, tile, opts, controller.signal).then(buf => {
+      if (!buf?.byteLength) return { nt: 0 };
+      const mesh = decodeQuantizedMesh(buf);
+      return { data: meshGeometry(mesh, tile), nv: mesh.nv, nt: mesh.nt, bytes: buf.byteLength };
+    });
+    entry = { controller, promise };
+    pending.set(id, entry);
+    const settle = () => { if (pending.get(id) === entry) pending.delete(id); };
+    promise.then(settle, settle);
+    return promise;
+  }
   async function refresh() {
     const request = ++reqId;
-    controller?.abort();
-    controller = new AbortController();
-    const { signal } = controller;
     const current = () => qmeshActive && request === reqId;
     const started = performance.now();
     const grid = Number(el('qm-grid').value), error = Number(el('qm-error').value);
     const visible = visibleTiles(map);
     const key = tile => [grid, error, tile.key].join('/');
-    const wanted = new Set(visible.map(key));
+    wanted = new Set(visible.map(key));
     for (const [id, tile] of tiles) {
       if (!wanted.has(id)) { dispose(tile); tiles.delete(id); }
+    }
+    for (const [id, entry] of pending) {
+      if (!wanted.has(id)) { entry.controller.abort(); pending.delete(id); }
     }
     let failure = '';
     function stats() {
@@ -193,22 +228,19 @@ export function createTerrainLayer(map, demUrl, fetchTile) {
     stats();
     map.triggerRepaint();
     await Promise.all(visible.map(async tile => {
-      if (tiles.has(key(tile))) return;
+      const id = key(tile);
+      if (tiles.has(id)) return;
       try {
-        const buf = await fetchTile(demUrl, tile, { mesh_error: error, grid_size: grid }, signal);
-        if (!current()) return;
-        if (buf?.byteLength) {
-          const mesh = decodeQuantizedMesh(buf);
-          tiles.set(key(tile), { data: geometry(mesh, tile), nv: mesh.nv, nt: mesh.nt, bytes: buf.byteLength });
-        } else {
-          tiles.set(key(tile), { nt: 0 });
-        }
+        const entry = await job(id, tile, { mesh_error: error, grid_size: grid });
+        // A job started by an earlier refresh still lands if its tile is wanted now.
+        if (!qmeshActive || !wanted.has(id)) return;
+        if (!tiles.has(id)) tiles.set(id, entry);
         map.triggerRepaint();
       } catch (err) {
         if (!current()) return;
         failure = ' · ' + (err.message || err);
       }
-      stats();
+      if (current()) stats();
     }));
   }
   return {
@@ -267,7 +299,8 @@ export function createTerrainLayer(map, demUrl, fetchTile) {
     onRemove() {
       qmeshActive = false;
       reqId++;
-      controller?.abort();
+      pending.forEach(entry => entry.controller.abort());
+      pending.clear();
       map.off('moveend', refresh);
       tiles.forEach(dispose);
       tiles.clear();
