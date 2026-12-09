@@ -176,15 +176,45 @@ function upload(gl, data, uintIndices) {
     indexType: wide ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT };
 }
 
+// Offscreen tiles kept (meshed and uploaded) so panning back needs no fetch or upload.
+export const OFFSCREEN_TILE_LIMIT = 12;
+export const OFFSCREEN_BYTE_BUDGET = 16 * 1024 * 1024;
+
 export function createTerrainLayer(map, demUrl, fetchTile) {
   const el = id => document.getElementById(id);
   const tiles = new Map();
+  // Least recently visible first; evicted from the front past the tile or byte budget.
+  const offscreen = new Map();
+  let offscreenBytes = 0, settings = '';
   // In-flight tile jobs by key, shared by overlapping refreshes and aborted once no longer wanted.
   const pending = new Map();
   let wanted = new Set();
   let gl, program, attributes, uniforms, uintIndices, reqId = 0, qmeshActive = false;
   function dispose(tile) {
     tile.gpu?.buffers.forEach(b => gl.deleteBuffer(b));
+  }
+  function retain(id, tile) {
+    offscreen.set(id, tile);
+    offscreenBytes += tile.size || 0;
+    for (const [oldest, t] of offscreen) {
+      if (offscreen.size <= OFFSCREEN_TILE_LIMIT && offscreenBytes <= OFFSCREEN_BYTE_BUDGET) break;
+      offscreen.delete(oldest);
+      offscreenBytes -= t.size || 0;
+      dispose(t);
+    }
+  }
+  function revive(id) {
+    const tile = offscreen.get(id);
+    if (!tile) return false;
+    offscreen.delete(id);
+    offscreenBytes -= tile.size || 0;
+    tiles.set(id, tile);
+    return true;
+  }
+  function disposeOffscreen() {
+    offscreen.forEach(dispose);
+    offscreen.clear();
+    offscreenBytes = 0;
   }
   function job(id, tile, opts) {
     let entry = pending.get(id);
@@ -193,7 +223,9 @@ export function createTerrainLayer(map, demUrl, fetchTile) {
     const promise = fetchTile(demUrl, tile, opts, controller.signal).then(buf => {
       if (!buf?.byteLength) return { nt: 0 };
       const mesh = decodeQuantizedMesh(buf);
-      return { data: meshGeometry(mesh, tile), nv: mesh.nv, nt: mesh.nt, bytes: buf.byteLength };
+      const data = meshGeometry(mesh, tile);
+      const size = data.vertices.byteLength + data.indices.byteLength + data.lines.byteLength;
+      return { data, size, nv: mesh.nv, nt: mesh.nt, bytes: buf.byteLength };
     });
     entry = { controller, promise };
     pending.set(id, entry);
@@ -209,9 +241,12 @@ export function createTerrainLayer(map, demUrl, fetchTile) {
     const visible = visibleTiles(map);
     const key = tile => [grid, error, tile.key].join('/');
     wanted = new Set(visible.map(key));
-    for (const [id, tile] of tiles) {
-      if (!wanted.has(id)) { dispose(tile); tiles.delete(id); }
-    }
+    // Other mesh settings never reuse these tiles.
+    if (`${grid}/${error}` !== settings) { settings = `${grid}/${error}`; disposeOffscreen(); }
+    // Revive before retaining, so tiles leaving the view cannot evict the ones coming back.
+    const leaving = [...tiles].filter(([id]) => !wanted.has(id));
+    for (const id of wanted) revive(id);
+    for (const [id, tile] of leaving) { tiles.delete(id); retain(id, tile); }
     for (const [id, entry] of pending) {
       if (!wanted.has(id)) { entry.controller.abort(); pending.delete(id); }
     }
@@ -304,6 +339,7 @@ export function createTerrainLayer(map, demUrl, fetchTile) {
       map.off('moveend', refresh);
       tiles.forEach(dispose);
       tiles.clear();
+      disposeOffscreen();
       gl.deleteProgram(program);
     },
   };

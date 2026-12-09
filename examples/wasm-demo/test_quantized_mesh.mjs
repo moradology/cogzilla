@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createTerrainLayer, decodeQuantizedMesh, meshGeometry } from './terrain-layer.mjs';
+import { OFFSCREEN_TILE_LIMIT, createTerrainLayer, decodeQuantizedMesh, meshGeometry } from './terrain-layer.mjs';
 import { CogzillaWorkerPool } from './worker-pool.js';
 
 // Four corners in SW, SE, NE, NW order. Include all four edge lists after
@@ -138,4 +138,75 @@ test('terrain tiles spread across the least-loaded ready workers', async () => {
   const pool = new CogzillaWorkerPool({ clients, workerUrl: 'mock://w.js', jsUrl: 'mock://c.js', compiled: null, blockCacheBytes: 0, fetchPool: null });
   await Promise.all(Array.from({ length: 12 }, (_, i) => pool.renderTerrainTile('mem://dem.tif', 10, i % 4, i >> 2)));
   assert.deepEqual(clients.map(c => c.served), [4, 4, 4, 0]);
+});
+
+test('panning A -> B -> A reuses offscreen tiles without refetch or re-upload', async () => {
+  const controls = { 'qm-grid': { value: '65' }, 'qm-error': { value: '1' }, 'qmesh-stats': {}, 'qm-wire': { checked: false }, 'qm-exag': { value: '1' } };
+  globalThis.document = { getElementById: id => controls[id] };
+  let view = { lng: 10, lat: 46 };
+  const map = {
+    getZoom: () => 10, getCenter: () => view,
+    getBounds: () => ({ getNorth: () => view.lat + 0.3, getSouth: () => view.lat - 0.3, getWest: () => view.lng - 0.5, getEast: () => view.lng + 0.5 }),
+    triggerRepaint() {}, on() {}, off() {},
+  };
+  const fetched = [];
+  const fetchTile = async (_url, tile) => { fetched.push(tile.key); return terrainQuad(); };
+  let created = 0, deleted = 0;
+  const noop = () => {};
+  const gl = new Proxy({ createVertexArray: noop, createProgram: () => ({}), createShader: () => ({}), getShaderParameter: () => true,
+    getProgramParameter: () => true, getAttribLocation: () => 0, getUniformLocation: () => ({}),
+    createBuffer: () => ({ id: ++created }), deleteBuffer: () => { deleted++; } }, { get: (t, k) => t[k] ?? noop });
+  const layer = createTerrainLayer(map, 'mem://dem.tif', fetchTile);
+  layer.onAdd(map, gl);
+  await layer.refresh();
+  layer.render(gl, new Float32Array(16));
+  const [fetchesA, buffersA] = [fetched.length, created];
+  assert.ok(fetchesA > 0 && buffersA > 0);
+  view = { lng: 20, lat: 46 }; // B: no tile in common with A
+  await layer.refresh();
+  layer.render(gl, new Float32Array(16));
+  assert.equal(deleted, 0, 'A stays uploaded while offscreen');
+  const [fetchesB, buffersB] = [fetched.length, created];
+  view = { lng: 10, lat: 46 }; // back to A
+  await layer.refresh();
+  layer.render(gl, new Float32Array(16));
+  assert.equal(fetched.length, fetchesB, 'no refetch of A');
+  assert.equal(created, buffersB, 'no re-upload of A');
+  // New mesh settings drop every offscreen buffer; removal drops the rest.
+  controls['qm-error'].value = '2';
+  await layer.refresh();
+  assert.ok(deleted > 0);
+  layer.onRemove();
+  assert.equal(deleted, created, 'every buffer deleted');
+  delete globalThis.document;
+});
+
+test('offscreen retention evicts the least recently visible tiles past the limit', async () => {
+  const controls = { 'qm-grid': { value: '65' }, 'qm-error': { value: '1' }, 'qmesh-stats': {} };
+  globalThis.document = { getElementById: id => controls[id] };
+  let view = { lng: 0, lat: 0 };
+  const map = {
+    getZoom: () => 10, getCenter: () => view,
+    getBounds: () => ({ getNorth: () => view.lat + 0.1, getSouth: () => view.lat - 0.1, getWest: () => view.lng - 0.1, getEast: () => view.lng + 0.1 }),
+    triggerRepaint() {}, on() {}, off() {},
+  };
+  const fetched = [];
+  const layer = createTerrainLayer(map, 'mem://dem.tif', async (_u, tile) => { fetched.push(tile.key); return terrainQuad(); });
+  const gl = new Proxy({ getShaderParameter: () => true, getProgramParameter: () => true }, { get: (t, k) => t[k] ?? (() => ({})) });
+  layer.onAdd(map, gl);
+  // Visit far more one-tile views than the cache holds, then return to the first.
+  const first = { lng: 0.17, lat: 0.17 };
+  for (let i = 0; i < OFFSCREEN_TILE_LIMIT + 4; i++) {
+    view = { lng: first.lng + i, lat: first.lat };
+    await layer.refresh();
+  }
+  const before = fetched.length;
+  view = { lng: first.lng + OFFSCREEN_TILE_LIMIT + 2, lat: first.lat }; // recently seen: reused
+  await layer.refresh();
+  assert.equal(fetched.length, before);
+  view = first; // evicted long ago: fetched again
+  await layer.refresh();
+  assert.equal(fetched.length, before + 1);
+  layer.onRemove();
+  delete globalThis.document;
 });
