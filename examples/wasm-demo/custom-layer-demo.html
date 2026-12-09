@@ -36,24 +36,19 @@
 <div id="bar">
   <div>
     <strong>MapLibre CustomLayerInterface</strong>
-    <div class="sub">Zero fork · Direct WebGL2 upload · <span id="active-strategy"></span></div>
+    <div class="sub">Zero fork · Pre-coalesced 4×1 strips · Direct WebGL2 upload</div>
   </div>
   <select id="ds">
     <option value="rainier-hillshade">Mt. Rainier DEM Hillshade (USGS S3)</option>
     <option value="rainier-relief">Mt. Rainier Shaded Relief (USGS S3)</option>
     <option value="s2-rgb">Sentinel-2 Puget Sound RGB (AWS S3)</option>
-    <option value="s2-ndvi">Sentinel-2 NDVI (B08 + B04)</option>
-  </select>
-  <select id="strategy" aria-label="Rendering strategy">
-    <option value="strip">Strip layer</option>
-    <option value="streaming-gpu">Streaming GPU</option>
   </select>
   <button id="btn-borders" type="button" aria-pressed="true">Strip Borders</button>
   <button id="btn-reload" type="button">Cold Reload</button>
   <div class="kpi-row">
     <div class="kpi"><b id="k-gets">0</b><span>burst GETs</span></div>
     <div class="kpi"><b id="k-strips">0</b><span>strips</span></div>
-    <div class="kpi"><b id="k-ttft">–</b><span>first draw</span></div>
+    <div class="kpi"><b id="k-ttft">–</b><span>TTFT</span></div>
     <div class="kpi"><b id="k-tot">–</b><span>viewport</span></div>
     <div class="kpi"><b id="k-vram">0</b><span>VRAM tex</span></div>
   </div>
@@ -81,12 +76,6 @@ const DATASETS = {
     opts: { algorithm: 'shaded_relief', rescale: [0, 4400], reproject: 'cubic' },
     center: [-121.76, 46.853],
     zoom: 11,
-  },
-  's2-ndvi': {
-    url: S2_RGB.replace('TCI.tif', 'B08.tif'),
-    opts: { extra_urls: [S2_RGB.replace('TCI.tif', 'B04.tif')],
-      expression: '(b1-b2)/(b1+b2)', rescale: [-0.2, 0.8], colormap_name: 'rdylgn' },
-    center: [-122.35, 47.62], zoom: 12,
   },
   's2-rgb': {
     url: S2_RGB,
@@ -118,12 +107,7 @@ const map = new maplibregl.Map({
 });
 map.addControl(new maplibregl.NavigationControl(), 'bottom-right');
 
-const selector = $('strategy');
-selector.value = new URLSearchParams(location.search).get('strategy') === 'streaming-gpu'
-  ? 'streaming-gpu' : 'strip';
 const layer = new CogzillaStripLayer({
-  strategy: selector.value,
-  onFirstDraw: ms => { $('k-ttft').textContent = Math.round(ms) + 'ms'; },
   id: 'cogzilla-custom-strips',
   engine,
   url: initial.url,
@@ -133,16 +117,10 @@ const layer = new CogzillaStripLayer({
   onTelemetry: (t) => {
     $('k-gets').textContent = String(t.gets);
     $('k-strips').textContent = `${t.completedStrips}/${t.plannedStrips}`;
-    $('active-strategy').textContent = t.strategy;
+    $('k-ttft').textContent = t.ttftMs != null ? `${t.ttftMs}ms` : '–';
     $('k-tot').textContent = `${t.totalMs}ms`;
     $('k-vram').textContent = String(t.vramTextures);
   },
-});
-
-selector.addEventListener('change', () => {
-  layer.strategy = selector.value;
-  $('k-ttft').textContent = '–';
-  void layer.coldReload();
 });
 
 map.on('load', () => {

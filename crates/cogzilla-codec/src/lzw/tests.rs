@@ -2,13 +2,6 @@ use super::*;
 
 /// Encode a sequence of MSB-first TIFF LZW codes at variable bit widths (9..=12).
 fn pack_lzw_codes(codes: &[(u16, u8)]) -> Vec<u8> {
-    let mut out = pack_exact_codes(codes);
-    // Exercise the whole-block decoder's speculative 8-byte load fast path.
-    out.extend_from_slice(&[0; 16]);
-    out
-}
-
-fn pack_exact_codes(codes: &[(u16, u8)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut acc: u64 = 0;
     let mut bits: u32 = 0;
@@ -23,6 +16,8 @@ fn pack_exact_codes(codes: &[(u16, u8)]) -> Vec<u8> {
     if bits > 0 {
         out.push(((acc << (8 - bits)) & 0xFF) as u8);
     }
+    // Pad with 16 trailing bytes so `(bit_pos >> 3) + 8 <= src_len` holds in the 12-bit batch loop.
+    out.extend_from_slice(&[0u8; 16]);
     out
 }
 
@@ -459,7 +454,7 @@ fn lzw_12bit_batch_path_matches_single_code_reference() {
 }
 
 /// Minimal TIFF MSB-first (early-change) LZW encoder for property testing.
-pub(crate) fn encode_tiff_lzw(data: &[u8]) -> Vec<u8> {
+fn encode_tiff_lzw(data: &[u8]) -> Vec<u8> {
     use std::collections::HashMap;
     let mut codes: Vec<(u16, u8)> = Vec::with_capacity(data.len() + 2);
     let mut table: HashMap<(u16, u8), u16> = HashMap::new();
@@ -497,7 +492,7 @@ pub(crate) fn encode_tiff_lzw(data: &[u8]) -> Vec<u8> {
         }
     }
     codes.push((EOI_CODE, width));
-    pack_exact_codes(&codes)
+    pack_lzw_codes(&codes)
 }
 
 #[test]

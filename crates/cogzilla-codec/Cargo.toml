@@ -40,7 +40,7 @@ lerc-reader = { workspace = true, optional = true }
 jxl-oxide = { workspace = true, optional = true }
 jxl-render = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
-ruzstd = { workspace = true, optional = true, features = ["hash"] }
+ruzstd = { workspace = true, optional = true }
 image-webp = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

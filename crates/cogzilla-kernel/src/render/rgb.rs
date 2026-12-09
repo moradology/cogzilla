@@ -1029,7 +1029,7 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
 }
 
 #[inline(always)]
-pub(super) fn write_rgb_nonclean_px(
+fn write_rgb_nonclean_px(
     row_rgba: &mut [u8],
     off: usize,
     rgb: [f32; 3],

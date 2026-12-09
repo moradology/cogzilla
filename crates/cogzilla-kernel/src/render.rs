@@ -41,8 +41,6 @@ mod single_band;
 mod speckle;
 mod viewshed;
 mod stencil;
-mod streaming;
-pub use streaming::{RgbaRowBatch, RowZipper, ScanlineError, ScanlineKernel, ScanlineMode, VerticalSampling, ZippedRowBatch};
 mod support;
 mod vector_field;
 mod wind_glyph;
