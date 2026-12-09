@@ -144,7 +144,7 @@ export class CogzillaStripLayer {
     };
     map.on('styledata', this._onStyleData);
 
-    void this._initAndLoad();
+    void this._initAndLoad().catch(err => console.warn('CogzillaStripLayer load error:', err));
   }
 
   onRemove(map, gl) {
@@ -199,17 +199,19 @@ export class CogzillaStripLayer {
     const start = performance.now();
     this._firstDrawStart = start;
     if (['auto', 'streaming-gpu'].includes(this.strategy) && this.engine.probe_streaming_plan &&
-        this._gl?.texStorage2D && !this.url.startsWith('local://')) {
+        this._gl?.texStorage2D && this._gl.getParameter(this._gl.STENCIL_BITS) > 0 && !this.url.startsWith('local://')) {
       try {
         const plan = await this.engine.probe_streaming_plan(this.url, JSON.stringify(this.opts));
         if (gen !== this._gen) return;
         if (plan.streamable) {
-          const extra = await Promise.all((this.opts.extra_urls || []).map(url =>
+          const extra = await Promise.all((this.opts?.extra_urls || []).map(url =>
             this.engine.probe_streaming_plan(url, '{}')));
           if (gen !== this._gen) return;
-          this._streaming = new StreamingViewport(this, [plan, ...extra]);
-          this._scheduleViewport(start);
-          return;
+          if (extra.every(p => p.streamable)) {
+            this._streaming = new StreamingViewport(this, [plan, ...extra]);
+            this._scheduleViewport(start);
+            return;
+          }
         }
       } catch {
         if (gen !== this._gen) return;
@@ -220,7 +222,7 @@ export class CogzillaStripLayer {
 
   async _loadStrips(gen, start) {
     // auto_stretch is a streaming probe hint, outside the render-options schema.
-    const { auto_stretch, ...opts } = this.opts;
+    const { auto_stretch, ...opts } = this.opts || {};
     const handle = await this.engine.compileOptions('cog', JSON.stringify(opts));
     if (gen !== this._gen) {
       await this.engine.dropOptions(handle);
@@ -268,19 +270,27 @@ export class CogzillaStripLayer {
     }
   }
 
+  _fallbackToStrips(gen, start) {
+    this._cancelInFlight();
+    // Keep the overview visible until the first replacement strip arrives.
+    this._backdrop = this._streaming;
+    this._streaming = null;
+    for (const entry of this._backdrop.entries.values()) {
+      if (entry.tile.ifd !== this._backdrop.coarse) this._backdrop.remove(entry);
+    }
+    this._backdrop.releaseTarget(this._gl);
+    void this._loadStrips(gen, start).catch(err => console.warn('CogzillaStripLayer fallback error:', err));
+  }
+
   _scheduleViewport(start = performance.now()) {
     if (this._streaming) {
       this._cancelInFlight();
       if (this._map.isMoving?.()) return;
       const ac = this._abortCtrl = new AbortController();
       const gen = this._gen;
-      void this._streaming.update(ac.signal, start).catch(async () => {
+      void this._streaming.update(ac.signal, start).catch(() => {
         if (ac.signal.aborted || gen !== this._gen) return;
-        this._cancelInFlight();
-        // Keep already loaded overview pixels on screen while fallback strips arrive.
-        this._backdrop = this._streaming;
-        this._streaming = null;
-        await this._loadStrips(gen, start);
+        this._fallbackToStrips(gen, start);
       });
       return;
     }
@@ -342,12 +352,10 @@ export class CogzillaStripLayer {
             idx,
           );
           if (ac.signal.aborted || gen !== this._gen || !this._gl) return;
+          this._backdrop?.dispose();
+          this._backdrop = null;
           this._uploadStripTexture(s, res);
           completed += 1;
-          if (completed === plannedStrips.length && this._backdrop) {
-            this._backdrop.dispose();
-            this._backdrop = null;
-          }
           const now = performance.now() - t0;
           if (ttft === null) ttft = now;
           this._map?.triggerRepaint();
@@ -443,21 +451,24 @@ export class CogzillaStripLayer {
       `attribute vec2 a_pos;
        attribute vec2 a_uv;
        uniform float u_world;
+       uniform bool u_composite;
        uniform mat4 u_matrix;
        varying highp vec2 v_uv;
        void main() {
          v_uv = a_uv;
-         gl_Position = u_matrix * vec4(a_pos.x + u_world, a_pos.y, 0.0, 1.0);
+         gl_Position = u_composite ? vec4(a_pos, 0.0, 1.0) :
+           u_matrix * vec4(a_pos.x + u_world, a_pos.y, 0.0, 1.0);
        }`,
       `precision mediump float;
        uniform sampler2D u_tex;
        uniform float u_opacity;
+       uniform bool u_composite;
        uniform highp float u_loadedV;
        varying highp vec2 v_uv;
        void main() {
          if (v_uv.y > u_loadedV) discard;
          vec4 c = texture2D(u_tex, v_uv);
-         gl_FragColor = vec4(c.rgb * c.a, c.a) * u_opacity;
+         gl_FragColor = u_composite ? c : vec4(c.rgb * c.a, c.a) * u_opacity;
        }`,
     );
 
@@ -507,8 +518,12 @@ export class CogzillaStripLayer {
     gl.enableVertexAttribArray(locUv);
     gl.activeTexture(gl.TEXTURE0);
     if (viewport?.entries.size) {
-      const visible = viewport.draw(gl, this._progTex, locPos, locUv);
-      if (visible) this._recordFirstDraw();
+      try {
+        if (viewport.draw(gl, this._progTex, locPos, locUv)) this._recordFirstDraw();
+      } catch (error) {
+        if (!this._streaming) throw error;
+        this._fallbackToStrips(this._gen, this._firstDrawStart ?? performance.now());
+      }
       if (!entries.length) return;
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, this._vbo);

@@ -63,6 +63,9 @@ function nativeDecoder(session, index, emit, stopped, signal, Decoder) {
       try {
         if (complete && !stopped() && !signal.aborted) await writer.close();
         else cancel();
+      } catch (error) {
+        await drain;
+        if (!stopped()) throw error;
       } finally {
         try {
           await drain;

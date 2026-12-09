@@ -28,8 +28,7 @@ function visibleCells(mesh, view, visit) {
   }
 }
 
-// Clip both mesh triangles to the viewport to find the exact visible V prefix,
-// including rotated tiles and source grids whose scanlines run south to north.
+// Interpolate UVs along every clipped triangle edge, including wrapped copies.
 function clipPolygon(points, axis, bound, direction) {
   const out = [];
   for (let i = 0; i < points.length; i++) {
@@ -46,12 +45,10 @@ function clipPolygon(points, axis, bound, direction) {
   return out;
 }
 
-function visibleRows(tile, view) {
-  let maxV = 0;
-  visibleCells(tile.mesh, view, (x, y) => {
+function clippedCells(mesh, view, visit) {
+  visibleCells(mesh, view, (x, y) => {
     const p = y * stride + x * 4;
-    const corners = [p, p + 4, p + stride, p + stride + 4].map(i =>
-      [tile.mesh[i], tile.mesh[i + 1], tile.mesh[i + 3]]);
+    const corners = [p, p + 4, p + stride, p + stride + 4].map(i => Array.from(mesh.subarray(i, i + 4)));
     const xs = corners.map(pt => pt[0]);
     for (let w = Math.ceil(view.west - Math.max(...xs)); w <= Math.floor(view.east - Math.min(...xs)); w++) {
       for (let poly of [[corners[0], corners[1], corners[2]], [corners[1], corners[2], corners[3]]]) {
@@ -59,11 +56,22 @@ function visibleRows(tile, view) {
         poly = clipPolygon(poly, 0, view.east - w, -1);
         poly = clipPolygon(poly, 1, view.north, 1);
         poly = clipPolygon(poly, 1, view.south, -1);
-        for (const pt of poly) maxV = Math.max(maxV, pt[2]);
+        if (!poly.length) continue;
+        const us = poly.map(pt => pt[2]), vs = poly.map(pt => pt[3]);
+        visit(p, Math.min(...us), Math.max(...us), Math.min(...vs), Math.max(...vs));
       }
     }
   });
-  return Math.min(tile.drawH, Math.ceil(maxV * tile.drawH));
+}
+
+function visibleRows(tile, view) {
+  let start = Infinity, end = 0;
+  clippedCells(tile.mesh, view, (_, u0, u1, v0, v1) => {
+    if (u0 >= u1 || v0 >= v1) return;
+    start = Math.min(start, Math.floor(v0 * tile.drawH));
+    end = Math.max(end, Math.ceil(v1 * tile.drawH));
+  });
+  return { start, end: Math.min(tile.drawH, end) };
 }
 
 export class StreamingViewport {
@@ -80,6 +88,16 @@ export class StreamingViewport {
     const gl = this.layer._gl;
     for (const entry of this.entries.values()) this.remove(entry);
     if (this.indexBuffer) gl.deleteBuffer(this.indexBuffer);
+    this.releaseTarget(gl);
+  }
+
+  releaseTarget(gl) {
+    if (this.target) {
+      gl.deleteFramebuffer(this.target.framebuffer);
+      gl.deleteRenderbuffer(this.target.stencil);
+      gl.deleteTexture(this.target.color);
+      this.target = null;
+    }
   }
 
   remove(entry) {
@@ -101,7 +119,7 @@ export class StreamingViewport {
 
   async inputs(tile) {
     const { engine, opts, url } = this.layer;
-    const groups = await Promise.all([url, ...(opts.extra_urls || [])].map(async (uri, i) => {
+    const groups = await Promise.all([url, ...(opts?.extra_urls || [])].map(async (uri, i) => {
       const meta = this.plans[i].ifds[tile.ifd];
       const { data, mask } = await engine.streaming_tile_ranges(uri, tile.ifd, tile.tx, tile.ty);
       const input = (range, compression) => {
@@ -137,7 +155,7 @@ export class StreamingViewport {
       const elapsed = performance.now() - startTime;
       layer.onTelemetry?.({ strategy: 'streaming-gpu', gets, ttftMs: first,
         totalMs: Math.round(elapsed), plannedStrips: planned, completedStrips: completed,
-        vramTextures: this.entries.size });
+        vramTextures: this.entries.size + Number(!!this.target) });
     };
     const load = async tiles => {
       const missing = tiles.filter(t => (this.entries.get(t.key)?.loaded ?? 0) < t.needRows);
@@ -172,38 +190,38 @@ export class StreamingViewport {
     const cells = [];
     let scale = 0;
     for (const t of this.overview) {
-      visibleCells(t.mesh, view, (x, y) => {
-        const p = y * stride + x * 4;
+      clippedCells(t.mesh, view, (p, u0, u1, v0, v1) => {
         const distance = q => Math.hypot(t.mesh[q] - t.mesh[p], t.mesh[q + 1] - t.mesh[p + 1]);
         scale = Math.max(scale, worldPixels * gridN * distance(p + 4) / t.width,
           worldPixels * gridN * distance(p + stride) / t.drawH);
-        cells.push({ t, x, y });
+        cells.push({ t, u0, u1, v0, v1 });
       });
     }
     let level = coarse;
     while (level > 0 && scale * base.width / levels[level].width > 1.5) level--;
-    const wanted = new Map();
-    const meta = levels[level];
-    if (level !== coarse) {
-      // Restrict fine mesh queries to the visible cells of the pinned overview.
-      for (const { t, x, y } of cells) {
-        const col = u => Math.floor((t.tx * base.tile_width + u * t.width / gridN) /
-          base.width * meta.width / meta.tile_width);
-        const row = v => Math.floor((t.ty * base.tile_height + v * t.drawH / gridN) /
-          base.height * meta.height / meta.tile_height);
-        for (let ty = row(y); ty <= Math.min(meta.tiles_down - 1, row(y + 1)); ty++) {
-          for (let tx = col(x); tx <= Math.min(meta.tiles_across - 1, col(x + 1)); tx++) {
-            wanted.set(`${level}/${tx}/${ty}`, { tx, ty });
+    const fineSlots = layer.maxTextures - this.overview.length - 1; // One compositing texture during refinement.
+    const visible = [];
+    if (level !== coarse && fineSlots > 0) {
+      const meta = levels[level];
+      const seen = new Set();
+      candidates: for (const { t, u0, u1, v0, v1 } of cells) {
+        const col = u => (t.tx * base.tile_width + u * t.width) / base.width * meta.width / meta.tile_width;
+        const row = v => (t.ty * base.tile_height + v * t.drawH) / base.height * meta.height / meta.tile_height;
+        for (let ty = Math.floor(row(v0)); ty < Math.ceil(row(v1)); ty++) {
+          for (let tx = Math.floor(col(u0)); tx < Math.ceil(col(u1)); tx++) {
+            signal.throwIfAborted();
+            const key = `${level}/${tx}/${ty}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const tile = this.entries.get(key)?.tile ?? await this.tile(level, tx, ty, signal);
+            signal.throwIfAborted();
+            const needRows = visibleRows(tile, view).end;
+            if (needRows) visible.push({ ...tile, needRows });
+            if (visible.length >= fineSlots) break candidates;
           }
         }
       }
     }
-    const active = await Promise.all([...wanted].map(async ([key, { tx, ty }]) => {
-      const tile = this.entries.get(key)?.tile ?? await this.tile(level, tx, ty, signal);
-      return { ...tile, needRows: visibleRows(tile, view) };
-    }));
-    signal.throwIfAborted();
-    const visible = active.filter(t => t.needRows > 0);
     const keep = new Set(visible.map(t => t.key));
     for (const entry of this.entries.values()) {
       if (entry.tile.ifd !== coarse && !keep.has(entry.key)) this.remove(entry);
@@ -240,6 +258,32 @@ export class StreamingViewport {
     entry.loaded = Math.max(entry.loaded, startRow + rowCount);
   }
 
+  // Clear and write only our private stencil attachment. MapLibre can have live
+  // tile IDs in every bit of its stencil buffer even when STENCIL_TEST is off.
+  bindTarget(gl, width, height) {
+    if (!this.target) {
+      this.target = { framebuffer: gl.createFramebuffer(), stencil: gl.createRenderbuffer(),
+        color: gl.createTexture() };
+    }
+    const target = this.target;
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.framebuffer);
+    if (target.width === width && target.height === height) return;
+    gl.bindTexture(gl.TEXTURE_2D, target.color);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target.color, 0);
+    const previous = gl.getParameter(gl.RENDERBUFFER_BINDING);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, target.stencil);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.STENCIL_INDEX8, width, height);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, previous);
+    gl.framebufferRenderbuffer(gl.DRAW_FRAMEBUFFER, gl.STENCIL_ATTACHMENT, gl.RENDERBUFFER, target.stencil);
+    if (gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      throw new Error('Streaming composite framebuffer is incomplete');
+    }
+    Object.assign(target, { width, height });
+  }
+
   draw(gl, program, pos, uv) {
     const previous = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
     if (!this.indexBuffer) {
@@ -260,24 +304,98 @@ export class StreamingViewport {
     const clip = gl.getUniformLocation(program, 'u_loadedV');
     const wrap = gl.getUniformLocation(program, 'u_world');
     let visible = false;
-    // Overview entries are inserted first and remain pinned across camera changes.
-    for (const entry of this.entries.values()) {
+    const drawEntry = entry => {
       gl.bindBuffer(gl.ARRAY_BUFFER, entry.vbo);
       gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 16, 0);
       gl.vertexAttribPointer(uv, 2, gl.FLOAT, false, 16, 8);
       gl.bindTexture(gl.TEXTURE_2D, entry.tex);
       gl.uniform1f(clip, entry.loaded / entry.tile.drawH);
       if (!visible && this.layer._firstDrawStart != null) {
-        visibleCells(entry.tile.mesh, view, (_, y) => {
-          if (y * entry.tile.drawH / gridN < entry.loaded) visible = true;
-        });
+        visible = visibleRows(entry.tile, view).start < entry.loaded;
       }
       for (let world = Math.ceil(view.west - entry.east); world <= Math.floor(view.east - entry.west); world++) {
         gl.uniform1f(wrap, world);
         gl.drawElements(gl.TRIANGLES, gridN * gridN * 6, gl.UNSIGNED_SHORT, 0);
       }
+    };
+    const entries = [...this.entries.values()];
+    const stencilEnabled = gl.isEnabled(gl.STENCIL_TEST);
+    const frontMask = stencilEnabled && gl.getParameter(gl.STENCIL_WRITEMASK);
+    const backMask = stencilEnabled && gl.getParameter(gl.STENCIL_BACK_WRITEMASK);
+    try {
+      if (stencilEnabled) gl.stencilMask(0);
+      if (entries.some(e => e.tile.ifd !== this.coarse)) {
+        this.drawComposite(gl, program, pos, uv, entries, drawEntry);
+      } else {
+        entries.forEach(drawEntry);
+      }
+    } finally {
+      if (stencilEnabled) {
+        gl.stencilMaskSeparate(gl.FRONT, frontMask);
+        gl.stencilMaskSeparate(gl.BACK, backMask);
+      }
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, previous);
     }
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, previous);
     return visible;
+  }
+
+  drawComposite(gl, program, pos, uv, entries, drawEntry) {
+    const framebuffer = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING);
+    const viewport = gl.getParameter(gl.VIEWPORT);
+    const stencilTest = gl.isEnabled(gl.STENCIL_TEST);
+    const scissor = gl.isEnabled(gl.SCISSOR_TEST);
+    const colorMask = gl.getParameter(gl.COLOR_WRITEMASK);
+    const faces = ['', 'BACK_'].map(prefix => {
+      const get = name => gl.getParameter(gl[`STENCIL_${prefix}${name}`]);
+      return { face: prefix ? gl.BACK : gl.FRONT, func: [get('FUNC'), get('REF'), get('VALUE_MASK')],
+        mask: get('WRITEMASK'), op: [get('FAIL'), get('PASS_DEPTH_FAIL'), get('PASS_DEPTH_PASS')] };
+    });
+    try {
+      this.bindTarget(gl, viewport[2], viewport[3]);
+      gl.viewport(0, 0, viewport[2], viewport[3]);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.colorMask(true, true, true, true);
+      gl.enable(gl.STENCIL_TEST);
+      gl.stencilMask(0xff);
+      gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
+      gl.clearBufferiv(gl.STENCIL, 0, [0]);
+      gl.stencilFunc(gl.ALWAYS, 1, 0xff);
+      gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+      entries.filter(e => e.tile.ifd !== this.coarse).forEach(drawEntry);
+      gl.stencilMask(0);
+      gl.stencilFunc(gl.EQUAL, 0, 0xff);
+      entries.filter(e => e.tile.ifd === this.coarse).forEach(drawEntry);
+    } finally {
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffer);
+      gl.viewport(...viewport);
+      gl.colorMask(...colorMask);
+      if (scissor) gl.enable(gl.SCISSOR_TEST);
+      if (!stencilTest) gl.disable(gl.STENCIL_TEST);
+      for (const { face, func, mask, op } of faces) {
+        gl.stencilFuncSeparate(face, ...func);
+        gl.stencilMaskSeparate(face, mask);
+        gl.stencilOpSeparate(face, ...op);
+      }
+    }
+
+    // The target already contains premultiplied RGBA at the layer opacity.
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.layer._vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+      -1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1,
+    ]), gl.STREAM_DRAW);
+    gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribPointer(uv, 2, gl.FLOAT, false, 16, 8);
+    gl.bindTexture(gl.TEXTURE_2D, this.target.color);
+    gl.uniform1f(gl.getUniformLocation(program, 'u_loadedV'), 1);
+    const composite = gl.getUniformLocation(program, 'u_composite');
+    const depthMask = gl.getParameter(gl.DEPTH_WRITEMASK);
+    gl.depthMask(false);
+    gl.uniform1i(composite, 1);
+    try {
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    } finally {
+      gl.uniform1i(composite, 0);
+      gl.depthMask(depthMask);
+    }
   }
 }

@@ -103,6 +103,7 @@ class WorkerClient {
       }
       if (msg?.type === 'row-batch') {
         const entry = this.pending.get(msg.id);
+        if (entry?.rowError) return;
         try {
           entry?.onProgress?.(msg);
         } catch (error) {
@@ -1809,17 +1810,17 @@ export async function createCogzillaEngine(opts = {}) {
     size: 1,
     openCog: (url) => mod.open_cog(url),
     async renderTileStripRgba(url, z, minX, maxX, y, poolHandle, signal) {
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       const id = nextMainThreadRenderId++;
       const cancel = () => mod.cancel_render(id);
-      signal.addEventListener('abort', cancel);
+      signal?.addEventListener('abort', cancel);
       try {
         const rgba = await mod.render_tile_strip_rgba_with_handle_cancelable(
           id, url, z, minX, maxX, y, poolHandle.handles[0]);
-        signal.throwIfAborted();
+        signal?.throwIfAborted();
         return { buffer: rgba.buffer, width: 256 * (maxX - minX + 1), height: 256, workerIdx: 0 };
       } finally {
-        signal.removeEventListener('abort', cancel);
+        signal?.removeEventListener('abort', cancel);
       }
     },
     async renderTerrainTile(url, z, x, y, opts = {}) {

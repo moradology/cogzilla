@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deflateSync } from 'node:zlib';
 import { planRowStrips, streamStrip } from '../../examples/wasm-demo/streaming-gpu.js';
-import { CogzillaWorkerPool, WorkerClient } from '../../examples/wasm-demo/worker-pool.js';
+import { CogzillaWorkerPool, WorkerClient, createCogzillaEngine } from '../../examples/wasm-demo/worker-pool.js';
 import { CogzillaStripLayer } from '../../examples/wasm-demo/cogzilla-custom-layer.js';
+
+import { StreamingViewport } from '../../examples/wasm-demo/streaming-viewport.js';
 
 const url = 'https://example.org/scene.tif';
 const tile = (tx, offset, count, needRows = 100, compression = 1) => ({
@@ -169,7 +171,7 @@ for (const strategy of ['auto', 'streaming-gpu']) {
       const layer = new CogzillaStripLayer({ url, engine, strategy });
       layer._map = { getBounds: () => ({ getWest: () => 0, getEast: () => 1,
         getNorth: () => 1, getSouth: () => 0 }), getZoom: () => 0, triggerRepaint() {} };
-      layer._gl = { texStorage2D() {} };
+      layer._gl = { getParameter: () => 8, texStorage2D() {} };
       layer._uploadStripTexture = drawn.resolve;
       await layer._initAndLoad();
       await drawn.promise;
@@ -203,7 +205,7 @@ test('camera, style and removal abort active streams and suppress late texture u
   };
   const layer = new CogzillaStripLayer({ engine, url, strategy: 'auto' });
   layer._initShaders = () => {};
-  const gl = { texStorage2D() {}, createTexture: assert.fail };
+  const gl = { getParameter: () => 8, texStorage2D() {}, createTexture: assert.fail };
   layer.onAdd(map, gl);
   await next.promise;
   events.get('movestart')();
@@ -218,4 +220,158 @@ test('camera, style and removal abort active streams and suppress late texture u
   layer.onRemove(map, gl);
   assert.ok(streams[2].aborted);
   assert.equal(events.size, 0);
+});
+
+test('cancelling a middle tile during DEFLATE flush still decodes the tail of its strip', async () => {
+  let cancelled = false;
+  class FlushDecoder {
+    constructor() {
+      const flush = Promise.withResolvers();
+      let out;
+      this.readable = new ReadableStream({
+        start(c) { out = c; },
+        cancel() { cancelled = true; flush.reject(new Error('decoder cancelled')); },
+      });
+      this.writable = new WritableStream({
+        close() { out.enqueue(Uint8Array.of(42)); return flush.promise; },
+      });
+    }
+  }
+  const finished = [], batches = [];
+  const emit = (rows, bytes) => ({ row_count: rows, start_row: 0, width: 1, rgba: bytes });
+  const wasm = mockWasm(tx => ({
+    push_compressed: (_, bytes) => emit(100, bytes),
+    push_raw_decompressed: (_, bytes) => emit(80, bytes),
+    finish() { finished.push(tx); return { row_count: 0 }; },
+  }));
+  const tiles = [tile(0, 0, 1), tile(1, 1, 1, 80, 8), tile(2, 2, 1)];
+  await streamStrip(request(tiles), wasm, new AbortController().signal,
+    b => batches.push([b.tileIndex, b.rowCount, ...b.rgba]),
+    async () => new Response(Uint8Array.of(1, 2, 3), { status: 206 }), FlushDecoder);
+  assert.ok(cancelled);
+  assert.deepEqual(batches, [[0, 100, 1], [1, 80, 42], [2, 100, 3]]);
+  assert.deepEqual(finished, [0, 2]);
+});
+
+test('rejects whole-file responses and 206 responses for the wrong byte range', async () => {
+  for (const [status, range] of [[200, 'bytes 4-6/10'], [206, 'bytes 3-5/10']]) {
+    const wasm = mockWasm(() => ({ push_compressed: assert.fail }));
+    await assert.rejects(streamStrip(request([tile(0, 4, 3)]), wasm, new AbortController().signal,
+      assert.fail, async () => new Response(new Uint8Array(3), { status, headers: { 'Content-Range': range } })),
+    /did not honor the streaming byte range/);
+    assert.deepEqual(wasm.freed, [10]);
+  }
+});
+
+test('main-thread strip rendering accepts an omitted signal', async () => {
+  const jsUrl = 'data:text/javascript,' + encodeURIComponent(`
+    export default function init() {}
+    export function render_tile_strip_rgba_with_handle_cancelable(id, url, z, x0, x1, y, handle) {
+      return Uint8Array.of(handle);
+    }
+  `);
+  const engine = await createCogzillaEngine({ jsUrl });
+  const res = await engine.renderTileStripRgba(url, 4, 0, 1, 2, { handles: [42] });
+  assert.deepEqual([...new Uint8Array(res.buffer)], [42]);
+  assert.equal(res.width, 512);
+});
+
+function projectedMesh(tx, ty, across) {
+  const mesh = [];
+  for (let y = 0; y <= 8; y++) {
+    for (let x = 0; x <= 8; x++) {
+      mesh.push((tx + x / 8) / across, (ty + y / 8) / across, x / 8, y / 8);
+    }
+  }
+  return Float32Array.from(mesh);
+}
+
+test('deep zoom clips mesh queries and evicts fine tiles within the shared texture budget', async () => {
+  let left = 65.25, right = 65.75;
+  const queries = [], allocated = new Set();
+  const gl = {
+    getParameter: () => 4096,
+    createTexture() {
+      const tex = {};
+      allocated.add(tex);
+      assert.ok(allocated.size <= layer.maxTextures);
+      return tex;
+    },
+    deleteTexture(tex) { assert.ok(allocated.delete(tex)); },
+    createBuffer: () => ({}), deleteBuffer() {}, bindTexture() {}, texParameteri() {}, texStorage2D() {},
+    bindBuffer() {}, bufferData() {}, pixelStorei() {}, texSubImage2D() {},
+  };
+  const lat = row => Math.atan(Math.sinh(Math.PI * (1 - 2 * row / 256))) * 180 / Math.PI;
+  const layer = {
+    _gl: gl, url, maxTextures: 4, maxStripWidth: 4, opts: {},
+    _map: { triggerRepaint() {}, getZoom: () => 18, getBounds: () => ({
+      getWest: () => left / 256 * 360 - 180, getEast: () => right / 256 * 360 - 180,
+      getNorth: () => lat(74.25), getSouth: () => lat(74.75),
+    }) },
+    engine: {
+      async project_tile_mesh(_, ifd, tx, ty) {
+        if (!ifd) queries.push([tx, ty]);
+        return projectedMesh(tx, ty, ifd ? 1 : 256);
+      },
+      streaming_tile_ranges: async () => ({ data: [{ offset: '0', byte_count: 1 }] }),
+      async streamTile({ tiles }, _, batch) {
+        tiles.forEach((t, tileIndex) => batch({ tileIndex, startRow: 0, width: 256, rowCount: t.needRows }));
+      },
+    },
+  };
+  const viewport = new StreamingViewport(layer, [{ coarsest_ifd_index: 1,
+    ifds: [256, 1].map(n => ({ width: n * 256, height: n * 256, tile_width: 256, tile_height: 256,
+      tiles_across: n, tiles_down: n, compression: 1 })) }]);
+  const update = () => viewport.update(new AbortController().signal, performance.now());
+  await update();
+  assert.deepEqual(queries, [[65, 74]]);
+  // Account for the composite target allocated on first refined draw.
+  viewport.target = { color: gl.createTexture() };
+  left = 68.25;
+  right = 76.75;
+  await update();
+  assert.equal(allocated.size, layer.maxTextures);
+  assert.ok(viewport.entries.has('1/0/0'));
+  assert.ok(!viewport.entries.has('0/65/74'));
+  assert.equal(queries.length, 3);
+
+  left = 80;
+  right = 92;
+  const ac = new AbortController();
+  layer.engine.project_tile_mesh = async () => { queries.push('aborted'); ac.abort(); };
+  await assert.rejects(viewport.update(ac.signal, performance.now()), { name: 'AbortError' });
+  assert.equal(queries.length, 4);
+});
+
+test('first draw waits for the first viewport-clipped scanline inside a mesh cell', () => {
+  const lat = y => Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180 / Math.PI;
+  const layer = { _firstDrawStart: 0, _map: { getBounds: () => ({
+    getWest: () => 10, getEast: () => 12, getNorth: () => lat(0.085), getSouth: () => lat(0.095),
+  }) } };
+  const viewport = new StreamingViewport(layer, [{ coarsest_ifd_index: 0 }]);
+  const entry = { west: 0, east: 1, tile: { ifd: 0, drawH: 100, mesh: projectedMesh(0, 0, 1) }, loaded: 8 };
+  viewport.entries.set('0/0/0', entry);
+  const gl = {
+    createBuffer: () => ({}), getParameter() {}, getUniformLocation() {}, bindBuffer() {},
+    isEnabled: () => false, bufferData() {}, vertexAttribPointer() {}, bindTexture() {}, uniform1f() {},
+    drawElements() {},
+  };
+  assert.equal(viewport.draw(gl), false);
+  entry.loaded++;
+  assert.equal(viewport.draw(gl), true);
+});
+
+test('zero stencil bits and an unstreamable extra source each select strip fallback', async () => {
+  for (const bits of [0, 8]) {
+    const probed = [];
+    const layer = new CogzillaStripLayer({ url, strategy: 'auto', opts: { extra_urls: ['extra'] }, engine: {
+      async probe_streaming_plan(uri) { probed.push(uri); return { streamable: uri === url }; },
+      async compileOptions() { return 42; },
+    } });
+    layer._gl = { texStorage2D() {}, getParameter: () => bits };
+    layer._scheduleViewport = () => {};
+    await layer._initAndLoad();
+    assert.equal(layer._handle, 42);
+    assert.deepEqual(probed, bits ? [url, 'extra'] : []);
+  }
 });
