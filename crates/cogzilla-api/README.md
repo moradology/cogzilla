@@ -17,7 +17,7 @@ Shared by `cogzilla-server` (standalone HTTP/1.1 + HTTP/2 server), `cogzilla-lam
 
 ```toml
 [dependencies]
-cogzilla-api = "0.14"
+cogzilla-api = "0.15"
 ```
 
 Enables `default = ["gpu", "pgstac", "avif-encode", "jxl-encode"]` (pulls in `cogzilla-tiler/gpu` and `cogzilla-pgstac`).
@@ -28,14 +28,14 @@ Enables `default = ["gpu", "pgstac", "avif-encode", "jxl-encode"]` (pulls in `co
 
 ```toml
 [dependencies]
-cogzilla-api = { version = "0.14", default-features = false }
+cogzilla-api = { version = "0.15", default-features = false }
 ```
 
 - **Slim `axum` / `tower` embedder** (no GPU, no `pgstac`, enables `tower_service::Service` on `Api`):
 
 ```toml
 [dependencies]
-cogzilla-api = { version = "0.14", default-features = false, features = ["tower"] }
+cogzilla-api = { version = "0.15", default-features = false, features = ["tower"] }
 ```
 
 Requires Rust **1.88+** and a Tokio runtime (`rt-multi-thread`, `time`, `io`).

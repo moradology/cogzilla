@@ -52,7 +52,7 @@ The release scope is declared explicitly in root [`Cargo.toml`](../Cargo.toml) u
 
 1. Check out the release tag in a clean checkout. Dispatch the credential-free verification below for that tag and wave and wait for success. Confirm the pending crate names and intended owners.
 2. Create a short-lived crates.io API token under the maintainer account with the `publish-new` scope. Limit it to the intended names where supported. Supply it locally through `CARGO_REGISTRY_TOKEN` using your secret manager.
-3. From the verified checkout, run `python3 scripts/crates_release.py publish --tag v0.15.1 --wave tiler-api --packages <new-crates>`, substituting the tag and comma-separated names verified above. New crate registrations allow a burst of five followed by one every ten minutes. On HTTP 429, wait until the registry's retry time and rerun the same selection from the same tag. The helper checks the registry and skips accepted versions.
+3. First publish any already-registered lower-wave dependencies at the new version (for example, dispatch `wave=standalone` at `v0.15.1` via OIDC so `cogzilla-kernel` etc. satisfy `^0.15.1`). Then, from the verified checkout, run `python3 scripts/crates_release.py publish --tag v0.15.1 --wave tiler-api --packages <new-crates>`, substituting the tag and comma-separated names verified above. New crate registrations allow a burst of five followed by one every ten minutes. On HTTP 429, wait until the registry's retry time and rerun the same selection from the same tag. The helper checks the registry and skips accepted versions.
 4. Configure the Trusted Publisher above for each new crate, verify the owners, revoke the bootstrap token on crates.io and unset `CARGO_REGISTRY_TOKEN`. Subsequent updates use the OIDC workflow.
 
 ## Release procedure
@@ -102,10 +102,10 @@ You can trigger `publish-crates.yml` on any existing release tag via `workflow_d
 
 ```bash
 # Credential-free verification in CI (no upload, no OIDC token):
-gh workflow run publish-crates.yml -f tag=v0.15.1 -f wave=tiler-api -f dry_run=true
+gh workflow run publish-crates.yml --ref v0.15.1 -f tag=v0.15.1 -f wave=tiler-api -f dry_run=true
 
 # Publish (or resume) from an existing tag:
-gh workflow run publish-crates.yml -f tag=v0.15.1 -f wave=tiler-api -f dry_run=false
+gh workflow run publish-crates.yml --ref v0.15.1 -f tag=v0.15.1 -f wave=tiler-api -f dry_run=false
 ```
 
 The workflow reads wave definitions from the tagged manifest. For older tags such as the original `v0.15.0`, supply the intended crate names with `-f packages=...`.
