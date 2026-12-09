@@ -154,7 +154,7 @@ async fn two_lane_compute_scheduling_keeps_full_tile_permits_and_caps_heavy_lane
     assert_eq!(ctx.cpu_render_semaphore().available_permits(), cores);
     assert_eq!(
         ctx.heavy_lane_sem.available_permits(),
-        cogzilla_io::heavy_lane_permits(cores)
+        cogzilla_io::internal::heavy_lane_permits(cores)
     );
 
     let two_core =

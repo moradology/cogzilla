@@ -5,7 +5,7 @@ pub const DEFAULT_RANGE_GAP_KB: u64 = 32;
 pub const MAX_RANGE_GAP_KB: u64 = 1024;
 pub(super) const MAX_COALESCED_SPAN: u64 = 4 * 1024 * 1024;
 
-/// Parse `COGZILLA_RANGE_GAP_KB` from an arbitrary lookup function into bytes (clamped to
+/// Parse [`RANGE_GAP_KB_ENV`] from an arbitrary lookup function into bytes (clamped to
 /// `0..=MAX_RANGE_GAP_KB` KiB), warning and falling back to [`DEFAULT_RANGE_GAP_KB`] on
 /// unparseable non-empty values.
 pub fn range_gap_threshold_bytes_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> u64 {
@@ -24,7 +24,7 @@ pub fn range_gap_threshold_bytes_from_lookup(get: &dyn Fn(&str) -> Option<String
     kb.min(MAX_RANGE_GAP_KB).saturating_mul(1024)
 }
 
-/// Process-wide range coalescing gap threshold in bytes, parsed once from `COGZILLA_RANGE_GAP_KB`.
+/// Process-wide range coalescing gap threshold in bytes, parsed once from [`RANGE_GAP_KB_ENV`].
 pub fn range_gap_threshold_bytes() -> u64 {
     static THRESHOLD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *THRESHOLD.get_or_init(|| range_gap_threshold_bytes_from_lookup(&|k| std::env::var(k).ok()))

@@ -1,3 +1,5 @@
+#![warn(missing_docs)]
+
 //! Vector GeoJSON and Mapbox Vector Tile (.mvt / .pbf) extraction bridge over
 //! `cogzilla_kernel::vector` (`march_contours`, `march_isobands`, `polygonize_grid`, and `mvt`, #734 / #788).
 //!
@@ -31,20 +33,28 @@ use super::bbox::{
     ExactF64RenderRequest, render_bbox_with_request, render_exact_f64_array_with_ortho,
 };
 
+/// Maximum number of contour levels per extraction.
 pub const MAX_CONTOUR_LEVELS: usize = 256;
+/// Default interval between contour levels, in sample units.
 pub const DEFAULT_CONTOUR_INCREMENT: f64 = 35.0;
+/// Default maximum contour preview dimension, in pixels.
 pub const DEFAULT_CONTOUR_MAX_SIZE: u32 = 512;
+/// Maximum number of vertices per extraction.
 pub const MAX_CONTOUR_VERTICES: usize = 500_000;
+/// Maximum encoded contour response size, in bytes.
 pub const MAX_CONTOUR_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Output wire encoding for vector endpoints and tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorTileFormat {
+    /// GeoJSON feature collection.
     GeoJson,
+    /// Mapbox Vector Tile protobuf.
     Mvt,
 }
 
 impl VectorTileFormat {
+    /// Canonical filename extension.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GeoJson => "geojson",
@@ -52,6 +62,7 @@ impl VectorTileFormat {
         }
     }
 
+    /// Parse a filename extension, accepting pbf as an alias for mvt.
     pub fn from_ext(ext: &str) -> Option<Self> {
         match ext.trim().to_ascii_lowercase().as_str() {
             "geojson" => Some(Self::GeoJson),
@@ -60,6 +71,7 @@ impl VectorTileFormat {
         }
     }
 
+    /// Media type of the encoded output.
     pub const fn content_type(self) -> &'static str {
         match self {
             Self::GeoJson => "application/geo+json",
@@ -96,6 +108,7 @@ impl VectorExtractMode {
         self.as_str()
     }
 
+    /// Resolve the required algorithm for a vector tile.
     pub fn from_tile_algorithm(alg: Option<&str>) -> Result<Self, TilerError> {
         match alg.map(str::trim) {
             Some(s) if s.eq_ignore_ascii_case("contours") => Ok(Self::Contours),
@@ -107,6 +120,7 @@ impl VectorExtractMode {
         }
     }
 
+    /// Resolve a contour request, defaulting to contour lines.
     pub fn from_contours_route_algorithm(alg: Option<&str>) -> Result<Self, TilerError> {
         match alg.map(str::trim) {
             None => Ok(Self::Contours),

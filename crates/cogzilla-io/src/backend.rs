@@ -14,9 +14,9 @@ use crate::cloud::{
     parse_gcs_uri,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use crate::error::io_error_from_reqwest;
+pub(crate) use crate::error::io_error_from_reqwest;
 pub use crate::error::{
-    ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator, parse_content_range_total_str,
+    ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator,
     redact_http_url, validate_content_range_headers,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -160,6 +160,7 @@ pub struct CoalescedSpan {
 
 /// Coalesce nearby byte ranges separated by `<= gap_threshold` bytes (up to `max_span_bytes`)
 /// to minimize HTTP/S3 round trips.
+#[doc(hidden)]
 pub fn coalesce_ranges(
     mut reqs: Vec<TileByteReq>,
     gap_threshold: u64,

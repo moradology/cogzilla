@@ -867,6 +867,7 @@ impl EvictTarget for SingleflightBlockCache {
 
 /// RAII guard guaranteeing an `InFlight` singleflight slot is always completed or aborted,
 /// even if the owning HTTP request future is cancelled/dropped mid-S3 fetch.
+#[doc(hidden)]
 pub struct InFlightGuard {
     cache: Arc<SingleflightBlockCache>,
     inner: FlightGuard<ViewBlock, DecodedTile, IoError>,

@@ -1519,7 +1519,7 @@ pub async fn fetch_gcs_size(
 }
 
 /// Fetch a full object from Google Cloud Storage with AIMD concurrency control, retry, and a hard byte cap.
-pub async fn fetch_gcs_object_capped(
+pub(crate) async fn fetch_gcs_object_capped(
     ctx: &GcsRequestContext<'_>,
     bucket: &str,
     key: &str,

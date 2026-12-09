@@ -563,7 +563,7 @@ pub struct TilerContext<S: CogBlockStore> {
     pub catalog_caches: Arc<CatalogCaches>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     cpu_render_sem: Arc<tokio::sync::Semaphore>,
-    /// Bounded bulk-compute lane (sized via [`cogzilla_io::heavy_lane_permits`]) so heavy
+    /// Bounded bulk-compute lane (sized via [`cogzilla_io::internal::heavy_lane_permits`]) so heavy
     /// analytics/zonal/bbox tasks (`run_heavy_cpu`) can never saturate all cores, head-of-line
     /// block interactive tile renders (`run_cpu_render`), or starve Tokio async worker threads.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -715,7 +715,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             cpu_render_sem: Arc::new(tokio::sync::Semaphore::new(default_cpu_render_permits())),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             heavy_lane_sem: Arc::new(tokio::sync::Semaphore::new(
-                cogzilla_io::heavy_lane_permits(default_cpu_render_permits()),
+                cogzilla_io::internal::heavy_lane_permits(default_cpu_render_permits()),
             )),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             bulk_export_sem: default_bulk_export_permits()
@@ -820,7 +820,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         let total = permits.max(1);
         self.cpu_render_sem = Arc::new(tokio::sync::Semaphore::new(total));
         self.heavy_lane_sem = Arc::new(tokio::sync::Semaphore::new(
-            cogzilla_io::heavy_lane_permits(total),
+            cogzilla_io::internal::heavy_lane_permits(total),
         ));
         self
     }
@@ -885,7 +885,7 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     async fn open_cog_io_uncached_grids(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
         if self.store.caches_opened_cogs() {
-            let id = cogzilla_io::next_dataset_id();
+            let id = cogzilla_io::internal::next_dataset_id();
             return self.store.open_cog(uri, id).await;
         }
         let mut stale = false;
@@ -905,7 +905,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 break;
             }
         }
-        let id = cogzilla_io::next_dataset_id();
+        let id = cogzilla_io::internal::next_dataset_id();
         let opened = if stale {
             self.store.reopen_stale_cog(uri, id).await?
         } else {
@@ -1153,7 +1153,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 
     /// Run a heavy synchronous CPU computation on the bounded bulk-compute lane (sized via
-    /// [`cogzilla_io::heavy_lane_permits`], gated by the unified `cpu_render_sem`), offloading via
+    /// [`cogzilla_io::internal::heavy_lane_permits`], gated by the unified `cpu_render_sem`), offloading via
     /// `block_in_place` on native multi-threaded Tokio runtimes and running inline on `wasm32`.
     pub async fn run_heavy_cpu<R>(&self, f: impl FnOnce() -> R) -> R {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

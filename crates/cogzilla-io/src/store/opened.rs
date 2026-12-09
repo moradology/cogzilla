@@ -1,3 +1,5 @@
+#![warn(missing_docs)]
+
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use super::PhysicalBlockIndex;
 #[cfg(doc)]
@@ -17,19 +19,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[derive(Debug)]
 pub enum SourceFreshness {
+    /// Filesystem identity observed when the source was opened.
     Local {
+        /// Canonical local file path.
         path: std::path::PathBuf,
+        /// File length in bytes.
         len: u64,
+        /// Last modification time, when supplied by the filesystem.
         mtime: Option<std::time::SystemTime>,
+        /// Filesystem inode used to detect replacement.
         inode: u64,
     },
     /// Remote HTTP or cloud (`s3://`, `gs://`, `az://`, `abfs(s)://`) object store:
     /// carries the object's `ETag` / `Last-Modified` validator for `If-Match` range reads,
     /// TTL-bounded conditional revalidation, and validator-scoped disk-cache keys.
     Remote {
+        /// Identifier of the owning store.
         store_id: u64,
+        /// Entity tag or modification date supplied by the origin.
         validator: crate::backend::RemoteValidator,
+        /// Start of the freshness interval.
         opened_at: std::time::Instant,
+        /// Elapsed milliseconds since opening at the last successful check.
         last_checked_ms: AtomicU64,
         /// Serializes TTL-expired conditional revalidation so N concurrent requests don't fire N
         /// simultaneous `Range: bytes=0-0` GETs when the TTL ticks over.
@@ -59,12 +70,18 @@ impl SourceFreshness {
     }
 }
 
+/// Decoded tiles sampled on a strided grid of the selected overview.
 #[derive(Debug)]
 pub struct CoarseBlockSample {
+    /// Index of the sampled IFD.
     pub ifd_idx: usize,
+    /// Tile coordinates in sampling order.
     pub tile_coords: Vec<(u32, u32)>,
+    /// Whether each sample plane occupies separate TIFF blocks.
     pub planar: bool,
+    /// Zero-based planes fetched for planar data.
     pub planes: Vec<u16>,
+    /// Decoded blocks, ordered by plane and then coordinate.
     pub tiles: Vec<Option<Arc<DecodedTile>>>,
 }
 
@@ -142,6 +159,7 @@ pub fn next_dataset_id() -> u64 {
     NEXT_DATASET_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A parsed TIFF index and the source identity used to fetch and cache its blocks.
 pub struct OpenedCog {
     /// Identity of these decoded blocks in the block and GPU caches. Unique in the process;
     /// see [`next_dataset_id`].
@@ -153,7 +171,9 @@ pub struct OpenedCog {
     /// valid data rather than no data: `Some(0.0)` when the file declares no `GDAL_NODATA` and no
     /// mask/alpha band, or `Some(file_nodata)` on a `?nodata=` view whose override differs from it.
     pub sparse_fill: Option<f64>,
+    /// Location used to open the dataset.
     pub uri: String,
+    /// Parsed TIFF image and overview directories.
     pub index: Arc<CogIndex>,
     /// HTTP cache validators (`ETag` / `Last-Modified`) captured when opening a remote source.
     pub validator: Option<crate::backend::RemoteValidator>,
@@ -256,9 +276,18 @@ impl OpenedCog {
         x1: u32,
         y1: u32,
     ) -> Vec<u32> {
-        let Some(ifd) = self.index.ifds.get(ifd_idx) else {
-            return Vec::new();
-        };
+        self.window_indices(ifd_idx, [x0, y0, x1, y1])
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    pub(super) fn window_indices(
+        &self,
+        ifd_idx: usize,
+        [x0, y0, x1, y1]: [u32; 4],
+    ) -> Option<impl Iterator<Item = u32> + '_> {
+        let ifd = self.index.ifds.get(ifd_idx)?;
         if ifd.width == 0
             || ifd.height == 0
             || ifd.tile_width == 0
@@ -266,14 +295,14 @@ impl OpenedCog {
             || ifd.tiles_across == 0
             || ifd.tiles_down == 0
         {
-            return Vec::new();
+            return None;
         }
         let x_start = x0.min(ifd.width);
         let x_end = x1.min(ifd.width);
         let y_start = y0.min(ifd.height);
         let y_end = y1.min(ifd.height);
         if x_start >= x_end || y_start >= y_end {
-            return Vec::new();
+            return None;
         }
         let tx0 = (x_start / ifd.tile_width).min(ifd.tiles_across - 1);
         let tx1 = ((x_end - 1) / ifd.tile_width).min(ifd.tiles_across - 1);
@@ -284,31 +313,25 @@ impl OpenedCog {
             cogzilla_tiff::PlanarConfig::Chunky => 1,
             cogzilla_tiff::PlanarConfig::Planar => ifd.samples_per_pixel,
         };
-        let count = (planes as usize)
-            .saturating_mul((ty1 - ty0 + 1) as usize)
-            .saturating_mul((tx1 - tx0 + 1) as usize);
-        let mut out = Vec::with_capacity(count);
-        for band in 0..planes {
-            for ty in ty0..=ty1 {
-                for tx in tx0..=tx1 {
-                    if let Ok(idx) = u32::try_from(ifd.tile_index(tx, ty, band)) {
-                        out.push(idx);
-                    }
-                }
-            }
-        }
-        out
+        Some((0..planes).flat_map(move |band| {
+            (ty0..=ty1).flat_map(move |ty| {
+                (tx0..=tx1).filter_map(move |tx| u32::try_from(ifd.tile_index(tx, ty, band)).ok())
+            })
+        }))
     }
 
+    /// Attach the remote validator used for conditional reads.
     pub fn with_validator(mut self, validator: Option<crate::backend::RemoteValidator>) -> Self {
         self.validator = validator;
         self
     }
 
+    /// Validator used to pin reads to this object version.
     pub fn remote_validator(&self) -> Option<&crate::backend::RemoteValidator> {
         self.validator.as_ref()
     }
 
+    /// Native backend attached to this handle, when opened by a store.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub fn source(&self) -> Option<&CogSource> {
         self.source.as_ref()

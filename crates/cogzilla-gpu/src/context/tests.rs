@@ -161,11 +161,32 @@ fn gpu_options_default_and_custom_fields() {
     let custom = GpuOptions {
         adapter_index: Some(1),
         allow_software: true,
+        ..Default::default()
     };
     let cloned = custom.clone();
     assert_eq!(cloned.adapter_index, Some(1));
     assert!(cloned.allow_software);
     assert!(format!("{cloned:?}").contains("allow_software: true"));
+}
+
+#[test]
+fn gpu_options_parse_all_process_overrides() {
+    let options = GpuOptions::from_lookup(&|key| Some(match key {
+        "COGZILLA_GPU_INDEX" => " 2 ",
+        "COGZILLA_ALLOW_SOFTWARE_GPU" => "yes",
+        "COGZILLA_REQUIRE_GPU" => "ON",
+        "COGZILLA_GPU_POLICY" => "cpu",
+        "COGZILLA_GPU_COALESCE_US" => "0",
+        "COGZILLA_GPU_RING_DEPTH" => "4",
+        "COGZILLA_GPU_MAX_QUEUED" => "128",
+        _ => return None,
+    }.into()));
+    assert_eq!(options.adapter_index, Some(2));
+    assert!(options.allow_software && options.require_gpu);
+    assert_eq!(options.policy, crate::PolicyOverride::Never);
+    assert_eq!(options.coalesce_us, Some(0));
+    assert_eq!(options.ring_depth, Some(4));
+    assert_eq!(options.max_queued, Some(128));
 }
 
 #[test]
@@ -280,7 +301,7 @@ fn concurrent_gpu_context_new_default_serializes_cleanly() {
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
                 barrier.wait();
-                let ctx = GpuContext::new_default()
+                let ctx = GpuContext::new(crate::GpuOptions::from_env())
                     .expect("concurrent GpuContext::new_default must succeed");
                 assert!(ctx.is_healthy());
             })
@@ -293,7 +314,7 @@ fn concurrent_gpu_context_new_default_serializes_cleanly() {
 }
 
 pub(crate) fn test_gpu_context(test_name: &str) -> Option<GpuContext> {
-    match GpuContext::new_default() {
+    match GpuContext::new(crate::GpuOptions::from_env()) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
             if gpu_required_by_env() {

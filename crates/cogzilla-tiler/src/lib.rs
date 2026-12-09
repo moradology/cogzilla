@@ -261,7 +261,7 @@ pub use cogzilla_io::{
     CogSourceVersion, EvictTarget, InvalidationDelta, SampledCandidates, SyncMap,
     UPSTREAM_PERMIT_WAIT_US_BOUNDS, UpstreamPermitTimeoutPhase, UpstreamPermitWaitOutcome,
     UpstreamWaitObserver, UpstreamWaitTracker, UriFreshness, check_uri_allowed,
-    current_upstream_wait_tracker, find_forbidden_source, is_remote_uri,
+    current_upstream_wait_tracker, is_remote_uri,
     maybe_scope_upstream_wait, scope_upstream_wait, strip_file_uri_prefix, track_upstream_wait,
 };
 pub use cogzilla_io::{PinnedTailReader, ReadBudget};
@@ -271,11 +271,15 @@ pub use cogzilla_io::{
     ByteBudget, ByteStore, CoarseBlockSample, CoalescedSpan, ConditionalBytes, IoError, MaybeSend,
     MemoryByteStore, OpenedCog,
     PinPolicy, RangeResponse, RawBlockCache, ReadDecision, ReadShape, ReadSpec, RemoteValidator,
-    SingleflightBlockCache, TileByteReq, check_bytes_capped, classify_read, coalesce_ranges,
+    SingleflightBlockCache, TileByteReq, check_bytes_capped, classify_read,
     INITIAL_HEADER_FETCH_BYTES, open_cog_from_header, open_cog_with_store,
-    parse_content_range_total_str, redact_http_url, redact_urls_in_text, slice_bytes_range, slice_bytes_suffix,
-    validate_content_range_headers,
+    redact_http_url, redact_urls_in_text, slice_bytes_range, slice_bytes_suffix,
 };
+#[doc(hidden)]
+pub use cogzilla_io::internal::{coalesce_ranges, parse_content_range_total_str, validate_content_range_headers};
+#[doc(hidden)]
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_io::internal::find_forbidden_source;
 pub use cogzilla_codec::{CodecError, compress_brotli, compress_gzip, decode_png_rgba, decompress_gzip_limited};
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::{PixelSelectionError, Selected, Selection};

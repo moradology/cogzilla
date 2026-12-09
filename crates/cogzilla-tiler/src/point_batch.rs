@@ -1,3 +1,5 @@
+#![warn(missing_docs)]
+
 //! Morton-ordered sparse block-grouped coordinate sampler over COG stacks and Zarr stores,
 //! shared by `GET /*/point/{lon},{lat}`, `POST /*/points` (#733), and `POST /*/profile` (#732).
 
@@ -38,14 +40,20 @@ pub const fn morton2d(x: u32, y: u32) -> u64 {
 /// Out-of-bounds or nodata values are represented as `f64::NAN`.
 #[derive(Debug, Clone)]
 pub struct SampledPointMatrix {
+    /// Band identifiers in column order.
     pub band_names: Vec<String>,
+    /// Band descriptions in column order.
     pub band_descriptions: Vec<String>,
+    /// One row per requested point, one value per band.
     pub rows: Vec<Vec<f64>>,
+    /// Number of source blocks fetched for this batch.
     pub blocks_fetched: usize,
+    /// Number of input points inside the sampling grid.
     pub in_bounds_points: usize,
 }
 
 impl SampledPointMatrix {
+    /// Allocate one all-NaN row per input point.
     pub fn empty(band_names: Vec<String>, band_descriptions: Vec<String>, n_pts: usize) -> Self {
         let nb = band_names.len();
         Self {
@@ -57,6 +65,7 @@ impl SampledPointMatrix {
         }
     }
 
+    /// Convert rows to JSON numbers, mapping non-finite samples to null.
     pub fn values_as_json_rows(&self) -> Vec<Vec<serde_json::Value>> {
         self.rows
             .iter()
@@ -115,14 +124,19 @@ pub fn normalize_batch_coords(
     Ok(out)
 }
 
+/// Interpolation kernel for a point sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointResample {
+    /// Use the nearest pixel.
     Nearest,
+    /// Interpolate four neighboring samples.
     Bilinear,
+    /// Interpolate a four-by-four neighborhood.
     Cubic,
 }
 
 impl PointResample {
+    /// Canonical lowercase kernel name.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Nearest => "nearest",
@@ -131,6 +145,7 @@ impl PointResample {
         }
     }
 
+    /// Convert a raster resampling mode to a supported point kernel.
     pub fn from_mode(mode: ResampleMode) -> Result<Self, TilerError> {
         match mode {
             ResampleMode::Nearest => Ok(Self::Nearest),
@@ -427,12 +442,19 @@ pub async fn sample_cog_points_at_ifd<S: CogBlockStore>(
 /// Options for [`sample_cog_points_at_ifd_with_ortho`].
 #[derive(Clone, Copy, Debug)]
 pub struct CogPointSampleOptions<'a> {
+    /// Zero-based IFD index to sample.
     pub ifd_idx: usize,
+    /// One-based band indices, in output order.
     pub selected_bands_1based: Option<&'a [u16]>,
+    /// Interpolation method at each point.
     pub resample: ResampleMode,
+    /// Apply band scale and offset.
     pub unscale: bool,
+    /// Value to treat as missing instead of the source nodata value.
     pub nodata_override: Option<f64>,
+    /// Maximum number of source blocks per batch.
     pub max_blocks: usize,
+    /// Height and DEM settings for RPC orthorectification.
     pub ortho: &'a crate::ortho::OrthoOptions,
 }
 
@@ -690,14 +712,19 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
 #[derive(Debug, Clone)]
 pub struct ZarrPointProjection {
     geo: ZarrGeo,
+    /// Number of columns along the spatial x axis.
     pub ifd_w: i64,
+    /// Number of rows along the spatial y axis.
     pub ifd_h: i64,
+    /// Width of one decoded chunk, in pixels.
     pub tile_w: u32,
+    /// Height of one decoded chunk, in pixels.
     pub tile_h: u32,
 }
 
 #[cfg(feature = "zarr")]
 impl ZarrPointProjection {
+    /// Build a projector using the spatial axes and effective chunk shape.
     pub fn new(
         meta: &cogzilla_zarr::ArrayMeta,
         x_axis: usize,
@@ -754,6 +781,7 @@ impl ZarrPointProjection {
         })
     }
 
+    /// Map normalized longitude and latitude in degrees to fractional pixel coordinates.
     #[inline]
     pub fn project_lonlat(&self, norm_lon: f64, lat: f64) -> Option<(f64, f64)> {
         if !norm_lon.is_finite() || !lat.is_finite() || lat.abs() > 90.0 {
@@ -762,6 +790,7 @@ impl ZarrPointProjection {
         self.geo.lonlat_to_pixel(norm_lon, lat)
     }
 
+    /// Add the chunks needed for a sample to the set, returning whether it is in bounds.
     #[inline]
     pub fn collect_stencil(
         &self,
@@ -784,6 +813,7 @@ impl ZarrPointProjection {
         )
     }
 
+    /// Interpolate a point using the supplied pixel reader.
     #[inline]
     pub fn eval_stencil_f64(
         &self,

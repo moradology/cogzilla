@@ -125,6 +125,27 @@ impl CogStore {
         Ok(Some(out))
     }
 
+    /// Fetch decoded blocks intersecting a half-open pixel window, clipped to the IFD.
+    /// Blocks are ordered by plane, then tile row and column, with the same masking,
+    /// sparse-block handling and request limits as [`Self::get_blocks`]. A missing IFD
+    /// or a window outside the image yields an empty vector.
+    pub async fn blocks_for_window(
+        &self,
+        cog: &OpenedCog,
+        ifd_idx: usize,
+        window: crate::PixelWindow,
+    ) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
+        let Some(indices) = cog.window_indices(ifd_idx, window.to_xy_bounds()) else {
+            return Ok(Vec::new());
+        };
+        // Let get_blocks enforce its batch cap without allocating the full window first.
+        let indices: Vec<_> = indices
+            .take(crate::MAX_BLOCKS_PER_REQUEST + 1)
+            .map(Some)
+            .collect();
+        self.get_blocks(cog, ifd_idx, &indices).await
+    }
+
     /// Async path: satisfies any mix of cache hits, singleflight waiters, local mmap,
     /// and coalesced concurrent remote HTTP/S3 Range requests!
     pub async fn get_blocks(

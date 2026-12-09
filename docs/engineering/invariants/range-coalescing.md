@@ -33,7 +33,7 @@ enforced_by:
 
 # HTTP range coalescing, EOF truncation, and cancellation
 
-Both native (`cogzilla-io`) and browser (`cogzilla-wasm`) coalescers merge concurrent and adjacent byte ranges into fewer HTTP fetches to minimize cloud RTTs and egress. Both share span-merging logic via `cogzilla_io::coalesce_ranges` and must preserve consistent EOF and cancellation semantics.
+Both native (`cogzilla-io`) and browser (`cogzilla-wasm`) coalescers merge concurrent and adjacent byte ranges into fewer HTTP fetches to minimize cloud RTTs and egress. Both share span-merging logic via `cogzilla_io::internal::coalesce_ranges` and must preserve consistent EOF and cancellation semantics.
 
 > Note: `enforced_by` includes `unenforced` because the browser-side `SpanFlight` / JS `AbortController` abort behavior in `cogzilla-wasm` is `wasm32`-only and is not yet covered by native `cargo test`.
 
@@ -42,7 +42,7 @@ Both native (`cogzilla-io`) and browser (`cogzilla-wasm`) coalescers merge concu
 1. **Known vs. unknown `total_size` truncation:**
    - When `total_size` is known and a coalesced span hits true EOF, trailing slices clamp cleanly; mid-file truncation must be rejected as an error (#1685).
    - When `total_size` is unknown, a short coalesced span must be rejected rather than silently returning truncated slices.
-2. **Overflow-safe span merging:** Offsets near `u64::MAX` must not wrap or panic; both native and WASM merge paths go through `cogzilla_io::coalesce_ranges` (#1665).
+2. **Overflow-safe span merging:** Offsets near `u64::MAX` must not wrap or panic; both native and WASM merge paths go through `cogzilla_io::internal::coalesce_ranges` (#1665).
 
 ## Native / Server (`cogzilla-io`)
 

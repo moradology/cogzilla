@@ -107,7 +107,7 @@ pub mod zone_types;
 
 pub use self::band_stats::{
     BandHistogram, BandStats, BandStatsAcc, BandStatsFinalize, StatCount, StatScalar, StatsOptions,
-    TileStrideWindow, TileTransformParams, compute_f32_band_stats, compute_f64_band_stats,
+    TileStrideWindow, TileTransformParams, compute_f32_band_stats, compute_f32_band_stats_typed, compute_f64_band_stats,
     compute_weighted_step_band_stats, empty_band_stats_json, format_category_key, percentile_key,
     quantile_linear_type7, quantile_linear_type7_f32, quantile_rank,
 };

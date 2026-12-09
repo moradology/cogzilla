@@ -910,7 +910,8 @@ fn dense_and_weighted_stats_handle_underflow_categorical_midpoint_and_p100() {
         &StatsOptions::default(),
         HistDtype::Float64,
         |v| v.sort_unstable_by(f64::total_cmp),
-    );
+    )
+    .to_json();
     assert_eq!(s["std"].as_f64(), Some(2.0f64.powi(-601)));
 
     // 2. Toggling categorical must not change sum or mean.
@@ -923,7 +924,8 @@ fn dense_and_weighted_stats_handle_underflow_categorical_midpoint_and_p100() {
         &StatsOptions::default(),
         HistDtype::Float64,
         |v| v.sort_unstable_by(f64::total_cmp),
-    );
+    )
+    .to_json();
     let s2 = BandStatsAcc::finalize_sorted(
         data,
         4,
@@ -931,7 +933,8 @@ fn dense_and_weighted_stats_handle_underflow_categorical_midpoint_and_p100() {
         &StatsOptions { categorical: true, ..Default::default() },
         HistDtype::Float64,
         |v| v.sort_unstable_by(f64::total_cmp),
-    );
+    )
+    .to_json();
     assert_eq!(s1["sum"], s2["sum"]);
     assert_eq!(s1["mean"], s2["mean"]);
 

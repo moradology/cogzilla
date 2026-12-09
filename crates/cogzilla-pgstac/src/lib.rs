@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![warn(missing_debug_implementations, unreachable_pub)]
+#![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 //! Pure async PostgreSQL/pgSTAC database client.
@@ -16,6 +16,8 @@
 //! - **Compatibility path** ([`PgStac::register_search`], [`PgStac::compile_search`],
 //!   [`PgStac::items_for_geometry`], [`PgStac::items_for_search_geometry`]): runs pgSTAC's
 //!   `search_query` and `geojsonsearch` SQL functions directly.
+//! - [`PgStac::search_catalog`] builds a single-asset [`PgStacSearchCatalog`] snapshot for
+//!   spatial queries against the ordered results of a registered search.
 //! - **Lean pixel-coverage path** ([`PgStac::items_for_pixels`],
 //!   [`PgStac::items_for_search_pixels`]): lists only the items needed to cover a [`SampleGrid`]
 //!   with plain indexed queries, falling back automatically to the reference path for any search
@@ -153,6 +155,9 @@
 //! # }
 //! ```
 
+mod catalog;
+pub use catalog::PgStacSearchCatalog;
+
 mod config;
 mod coverage;
 mod lean;
@@ -185,19 +190,26 @@ pub enum Lookup {
 
 pub use cogzilla_rt::ErrorKind;
 
+/// Failures configuring the client, executing a search or interpreting a database response.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum PgStacError {
+    /// Invalid client configuration.
     #[error("database configuration: {0}")]
     Config(String),
+    /// The pool could not provide a connection.
     #[error("database unavailable: {0}")]
     Unavailable(String),
+    /// PostgreSQL rejected the operation or the connection failed.
     #[error("database error: {0}")]
     Db(#[from] tokio_postgres::Error),
+    /// A write was requested on a read-only database.
     #[error("pgSTAC is in read-only mode, so searches cannot be registered")]
     ReadOnly,
+    /// The returned data could not be interpreted as a pgSTAC result.
     #[error("unexpected pgSTAC result: {0}")]
     Shape(String),
+    /// An item with a remote self link referenced a local asset.
     #[error("remote pgSTAC item forbidden from referencing local href {0:?}")]
     ForbiddenLocalAsset(String),
 }
@@ -251,7 +263,9 @@ pub fn jsonb_key_order(keys: &mut [String]) {
 /// One row of `pgstac.searches`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchRecord {
+    /// Registered search identifier.
     pub hash: String,
+    /// STAC search parameters.
     pub search: Value,
     /// pgSTAC's compiled SQL filter. Stored only by some pgSTAC versions.
     pub where_clause: Option<String>,
@@ -259,17 +273,24 @@ pub struct SearchRecord {
     pub orderby: Option<String>,
     /// UTC timestamp formatted as RFC 3339 with microseconds (e.g. `2026-11-24T05:34:04.949443Z`).
     pub lastused: Option<String>,
+    /// Recorded number of uses, when available.
     pub usecount: Option<i64>,
+    /// Application metadata associated with the search.
     pub metadata: Value,
 }
 
 /// Execution limits passed to pgSTAC's `geojsonsearch` and lean lookup paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SearchLimits {
+    /// Maximum number of candidate items to examine.
     pub scan_limit: i32,
+    /// Maximum number of items to return.
     pub items_limit: i32,
+    /// Time budget for the search, in seconds.
     pub time_limit_secs: i32,
+    /// Stop once earlier items cover the query geometry.
     pub exitwhenfull: bool,
+    /// Skip items whose footprint is already covered.
     pub skipcovered: bool,
 }
 
@@ -288,8 +309,11 @@ impl Default for SearchLimits {
 /// An item as the mosaic path needs it: who it is and where its assets live.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MosaicItem {
+    /// STAC item identifier.
     pub id: String,
+    /// Owning STAC collection, when supplied.
     pub collection: Option<String>,
+    /// WGS84 bounds in west, south, east, north order.
     pub bbox: Option<[f64; 4]>,
     /// Asset key to the asset object exactly as pgSTAC returned it.
     pub assets: BTreeMap<String, Value>,
@@ -467,15 +491,20 @@ fn search_from_row(row: &tokio_postgres::Row) -> Result<SearchRecord, PgStacErro
 /// the metadata a search was registered with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchField {
+    /// Sort by the most recent use.
     LastUsed,
+    /// Sort by the recorded number of uses.
     UseCount,
+    /// Sort by the named search metadata property.
     Metadata(String),
 }
 
 /// One term of the order of a list of searches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchOrder {
+    /// Field used for ordering.
     pub field: SearchField,
+    /// Order larger values first.
     pub descending: bool,
 }
 
@@ -729,13 +758,21 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
 /// Snapshot of pgSTAC connection pool and TTL cache occupancy for diagnostics and telemetry.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgStacStats {
+    /// Connections currently in the pool.
     pub pool_size: usize,
+    /// Connections available to check out.
     pub pool_available: usize,
+    /// Callers waiting for a connection.
     pub pool_waiting: usize,
+    /// Cached spatial item-query results.
     pub cache_items: usize,
+    /// Cached registered searches.
     pub cache_searches: usize,
+    /// Cached collection documents.
     pub cache_collections: usize,
+    /// Cached individual item documents.
     pub cache_item_docs: usize,
+    /// Cached lookup plans.
     pub cache_plans: usize,
 }
 
@@ -1475,6 +1512,21 @@ impl PgStac {
             Ok((searches, matched))
         })
         .await
+    }
+
+    /// Materialize one asset of a registered search as a [`cogzilla_catalog::SceneCatalog`].
+    /// The snapshot covers the supplied WGS84 GeoJSON geometry and respects the item,
+    /// scan, time and coverage limits. Set both `exitwhenfull` and `skipcovered` to
+    /// false to include overlapping scenes for subsequent subregion queries.
+    pub async fn search_catalog(
+        &self,
+        geometry: &Value,
+        search_hash: &str,
+        asset: &str,
+        limits: SearchLimits,
+    ) -> Result<PgStacSearchCatalog, PgStacError> {
+        let items = self.items_for_geometry(geometry, search_hash, limits).await?;
+        PgStacSearchCatalog::from_items(&items, asset)
     }
 
     /// The items of a search that cover `geometry` (GeoJSON, WGS84), in the search's
