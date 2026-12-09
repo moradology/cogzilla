@@ -21,6 +21,7 @@ env:
   # RUSTFLAGS overrides it, so cached artifacts stay valid across the mixed
   # CPUs in the hosted runner pool.
   RUSTFLAGS: ""
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
   changes:
@@ -158,6 +159,9 @@ jobs:
           --health-retries 30
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -202,6 +206,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -260,6 +267,9 @@ jobs:
           --health-retries 30
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -279,6 +289,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -336,6 +349,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -387,6 +403,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -404,6 +423,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -443,6 +465,9 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.88.0"
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: rustc --version | grep -q "^rustc 1\.88\.0 "
       - uses: Swatinem/rust-cache@v2
@@ -492,6 +517,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -550,6 +578,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories licenses bans sources
@@ -584,6 +615,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
