@@ -56,8 +56,6 @@ The worker pool uses `cogzilla_wasm.js` to share a precompiled module across wor
 - **Local GeoTIFF drag-and-drop**: Drop any `.tif` onto the sidebar to inspect it locally via `register_local_cog()` with zero upload.
 - **STAC-backed live mosaic discovery** (`stac-catalog.js`): Pick an area (preset or current viewport), date range, collection, asset key, and compositing mode (`first`, `p25`, `median`, `lowest`, `highest`, `mean`, `medoid`). Works out of the box against public CORS-enabled STAC APIs (defaults to Element 84 Earth Search `sentinel-2-l2a`) with zero backend server, and draws the discovered STAC item footprints on the map with hover highlighting.
 
-For progressive WebGL2 rendering, open the [custom-layer demo](custom-layer-demo.html) and select **Streaming GPU**. See the [strategy and compatibility matrix](../../docs/engineering/invariants/wasm-streaming-gpu.md) for fallback behavior and transport invariants.
-
 ## STAC Catalog Mosaic Demo
 
 ### 1. Public STAC API (Zero Setup)

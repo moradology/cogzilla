@@ -1,6 +1,3 @@
-import { streamStrip } from './streaming-gpu.js';
-
-const streamControllers = new Map();
 let mod = null;
 let wasmMemory = null;
 let initialized = false;
@@ -141,10 +138,6 @@ self.onmessage = async (event) => {
   }
 
   const { id, op } = msg;
-  if (op === 'stream-cancel') {
-    streamControllers.get(msg.targetId)?.abort();
-    return;
-  }
   if (op === 'cancel_render') {
     if (mod && typeof mod.cancel_render === 'function') {
       mod.cancel_render(msg.targetId);
@@ -168,26 +161,6 @@ self.onmessage = async (event) => {
     await ensureInit(msg.jsUrl, null, 0, false);
 
     switch (op) {
-      case 'probe_streaming_plan':
-      case 'streaming_tile_ranges':
-      case 'project_tile_mesh': {
-        const result = await mod[op](...msg.args);
-        self.postMessage({ id, ok: true, result }, op === 'project_tile_mesh' ? [result.buffer] : []);
-        return;
-      }
-      case 'stream-tile': {
-        const ac = new AbortController();
-        streamControllers.set(id, ac);
-        try {
-          await streamStrip(msg, mod, ac.signal, batch => {
-            self.postMessage({ id, ...batch }, [batch.rgba.buffer]);
-          }, nativeFetch);
-          self.postMessage({ id, ok: true });
-        } finally {
-          streamControllers.delete(id);
-        }
-        return;
-      }
       case 'open_cog': {
         const meta = await mod.open_cog(msg.url);
         self.postMessage({ id, ok: true, result: meta });

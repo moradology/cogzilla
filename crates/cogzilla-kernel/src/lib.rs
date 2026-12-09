@@ -182,7 +182,6 @@ pub use jpeg_fast::{
     try_encode_jpeg_gray, try_encode_jpeg_rgb, try_encode_jpeg_rgba, try_encode_jpeg_rgba_as,
 };
 pub use render::{
-    RgbaRowBatch, RowZipper, ScanlineError, ScanlineKernel, ScanlineMode, VerticalSampling, ZippedRowBatch,
     checked_bilinear, checked_cubic, footprint_cells, nearest_index, nearest_index_f64,
     ArrayEncoding, ComplexMode, CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams,
     JxlIntent, OpennessKind, OutputFormat, PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle,
