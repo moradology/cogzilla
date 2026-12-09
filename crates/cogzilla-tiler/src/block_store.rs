@@ -222,7 +222,7 @@ pub trait CogBlockStore: ByteStore {
         async move {
             let key = BlockKey {
                 dataset_id: cog_id,
-                ifd_idx: ifd_idx as u16,
+                ifd_idx,
                 tile_idx,
             };
             if let Some(hit) = raw_cache.get(&key) {

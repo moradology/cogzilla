@@ -54,7 +54,7 @@ impl CogStore {
             }
             let key = BlockKey {
                 dataset_id: cog.id,
-                ifd_idx: ifd_idx as u16,
+                ifd_idx,
                 tile_idx,
             };
             if let Some(hit) = self.cache.try_get_fast(&key) {
@@ -138,7 +138,7 @@ impl CogStore {
 
     /// Like [`Self::get_blocks`], but skips internal 1-bit mask and `ExtraSamples` alpha zeroing
     /// so `return_mask=false` preserves raw underlying RGB/band samples (#620). Cached under a
-    /// distinct `BlockKey` namespace (`ifd_idx | 0x8000`) so it never pollutes masked tiles.
+    /// distinct `BlockKey` namespace so it never pollutes masked tiles.
     pub async fn get_blocks_unmasked(
         &self,
         cog: &OpenedCog,
@@ -302,13 +302,10 @@ impl CogStore {
             }
             let key = BlockKey {
                 dataset_id: cog.id,
-                ifd_idx: if APPLY_MASK {
-                    ifd_idx as u16
-                } else {
-                    (ifd_idx as u16) | 0x8000
-                },
+                ifd_idx,
                 tile_idx,
             };
+            let key = if APPLY_MASK { key } else { key.unmasked() };
             match self.cache.acquire_for_source(key, cog.source_id) {
                 LookupResult::Hit(tile) => {
                     results[slot] = Some(tile);
@@ -522,7 +519,7 @@ impl CogStore {
             if let Some(Some(tidx)) = ctx.tile_indices.get(item.slot) {
                 let bkey = BlockKey {
                     dataset_id: ctx.cog.source_id,
-                    ifd_idx: ctx.ifd_idx as u16,
+                    ifd_idx: ctx.ifd_idx,
                     tile_idx: *tidx,
                 };
                 if let Some(compressed) = self.raw_cache.get(&bkey)
@@ -569,7 +566,7 @@ impl CogStore {
         let mut disk_candidates = Vec::new();
         for item in prev_owned {
             if let Some(tidx) = ctx.tile_indices[item.slot]
-                && let Some((key, path)) = dc.lookup_path(&dc_uri, ctx.ifd_idx as u16, tidx)
+                && let Some((key, path)) = dc.lookup_path(&dc_uri, ctx.ifd_idx, tidx)
             {
                 disk_candidates.push((item, key, path));
             } else {
@@ -690,7 +687,7 @@ impl CogStore {
         self.raw_cache.put(
             BlockKey {
                 dataset_id: cog.source_id,
-                ifd_idx: ifd_idx as u16,
+                ifd_idx,
                 tile_idx,
             },
             compressed.clone(),
@@ -699,7 +696,7 @@ impl CogStore {
         if let Some(dc) = &self.disk_cache
             && let Some(dc_uri) = cog.disk_cache_uri()
         {
-            dc.put_async(&dc_uri, ifd_idx as u16, tile_idx, compressed);
+            dc.put_async(&dc_uri, ifd_idx, tile_idx, compressed);
         }
     }
 
@@ -1114,7 +1111,7 @@ impl CogStore {
                         let stash_ctx = GapStashContext {
                             raw_cache: &self.raw_cache,
                             dataset_id: ctx.cog.source_id,
-                            ifd_idx: ctx.ifd_idx as u16,
+                            ifd_idx: ctx.ifd_idx,
                             decoded_block_bytes,
                             tile_offsets: &ctx.ifd.tile_offsets,
                             tile_byte_counts: &ctx.ifd.tile_byte_counts,
@@ -1199,14 +1196,14 @@ impl CogStore {
                 self.raw_cache.clone(),
                 BlockKey {
                     dataset_id: ctx.cog.source_id,
-                    ifd_idx: ctx.ifd_idx as u16,
+                    ifd_idx: ctx.ifd_idx,
                     tile_idx: tidx,
                 },
             )
         });
         let disk_put = self.disk_cache.as_ref().and_then(|dc| {
             let dc_uri = ctx.cog.disk_cache_uri()?.into_owned();
-            tidx.map(|tidx| (dc.clone(), dc_uri, ctx.ifd_idx as u16, tidx))
+            tidx.map(|tidx| (dc.clone(), dc_uri, ctx.ifd_idx, tidx))
         });
         let sem = ctx.heavy_block.then(|| self.heavy_cpu_sem.clone());
         decode_set.spawn(async move {
@@ -1228,8 +1225,8 @@ impl CogStore {
                     let db: usize = decoded.bands.iter().map(|b| b.data.byte_len()).sum();
                     rc.put(bkey, raw_bytes.clone(), db);
                 }
-                if let Some((dc, dc_uri, ifd_u16, tidx)) = disk_put {
-                    dc.put_async(&dc_uri, ifd_u16, tidx, raw_bytes);
+                if let Some((dc, dc_uri, ifd_idx, tidx)) = disk_put {
+                    dc.put_async(&dc_uri, ifd_idx, tidx, raw_bytes);
                 }
             }
             Ok((orig_slot, finish_block_guard(guard, decode_res)?))
@@ -1397,11 +1394,11 @@ impl CogStore {
         let want = byte_len as usize;
         let dc_uri = cog.disk_cache_uri();
         if let (Some(dc), Some(dcu)) = (&self.disk_cache, &dc_uri)
-            && let Some((cached, generation)) = dc.get_with_gen(dcu, ifd_idx as u16, tile_idx).await {
+            && let Some((cached, generation)) = dc.get_with_gen(dcu, ifd_idx, tile_idx).await {
                 if cached.len() == want {
                     return Ok(cached);
                 }
-                let key = DiskBlockCache::key_bytes(dcu, ifd_idx as u16, tile_idx);
+                let key = DiskBlockCache::key_bytes(dcu, ifd_idx, tile_idx);
                 dc.invalidate_if_gen(key, generation);
             }
         let end = offset.checked_add(byte_len as u64).ok_or_else(|| {
@@ -1437,7 +1434,7 @@ impl CogStore {
             let valid_passthrough_magic = (raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xD8)
                 || (raw.len() >= 12 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WEBP");
             if valid_passthrough_magic {
-                dc.put_async(dcu, ifd_idx as u16, tile_idx, raw.clone());
+                dc.put_async(dcu, ifd_idx, tile_idx, raw.clone());
             }
         }
         Ok(raw)

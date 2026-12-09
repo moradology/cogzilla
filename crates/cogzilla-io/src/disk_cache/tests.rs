@@ -131,6 +131,7 @@ fn key_generation_oversized_skip_overwrite_and_invalidate() {
     let k1 = DiskBlockCache::key_bytes("s3://b/a.tif", 0, 1);
     let k2 = DiskBlockCache::key_bytes("s3://b/a.tif", 1, 1);
     let k3 = DiskBlockCache::key_bytes("s3://b/a.tif", 0, 2);
+    assert_ne!(k1, DiskBlockCache::key_bytes("s3://b/a.tif", 1 << 16, 1));
     assert_ne!(k1, k2);
     assert_ne!(k1, k3);
     let hex = DiskBlockCache::key_hex("s3://b/a.tif", 0, 1);

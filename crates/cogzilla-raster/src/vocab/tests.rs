@@ -322,6 +322,10 @@ fn pixel_window_validates_half_open_bounds() {
     assert_eq!(PixelWindow::from_xy_bounds([3, 2, 3, 6]), None);
     assert_eq!(PixelWindow::from_xy_bounds([8, 2, 3, 6]), None);
 
+    let last = PixelWindow::from_xy_bounds([u32::MAX - 1, 0, u32::MAX, 1]).unwrap();
+    assert_eq!(last.size(), Size::new(1, 1));
+    assert_eq!(last.col_end(), u32::MAX);
+
     // quantile_linear_type7_percent (0..=100) agrees with quantile_linear_type7 (0..=1)
     let sorted = [10.0_f64, 20.0, 30.0, 40.0, 50.0];
     assert_eq!(crate::quantile_linear_type7_percent(&sorted, 0.0), 10.0);

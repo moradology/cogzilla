@@ -840,7 +840,7 @@ fn stash_gap_blocks(gs: &GapStashTarget, span: &crate::backend::CoalescedSpan, d
     let ctx = GapStashContext {
         raw_cache: &gs.raw_cache,
         dataset_id: gs.dataset_id,
-        ifd_idx: gs.ifd_idx as u16,
+        ifd_idx: gs.ifd_idx,
         decoded_block_bytes: gs.decoded_block_bytes,
         tile_offsets: &ifd.tile_offsets,
         tile_byte_counts: &ifd.tile_byte_counts,
