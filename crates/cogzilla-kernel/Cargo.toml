@@ -30,7 +30,7 @@ zstd = ["cogzilla-codec/zstd"]
 jpeg = ["cogzilla-codec/jpeg"]
 webp = ["cogzilla-codec/webp"]
 full-codecs = ["cogzilla-codec/all-pure", "deflate", "zstd", "jpeg", "webp", "jpeg-encode", "webp-encode"]
-vector = []
+vector = ["dep:isoline"]
 expr-vm = []
 
 [dependencies]
@@ -42,6 +42,7 @@ bytes.workspace = true
 crc32fast.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
+isoline = { workspace = true, optional = true }
 image-webp = { workspace = true, optional = true }
 jpeg-encoder = { workspace = true, optional = true }
 
@@ -63,7 +64,3 @@ workspace = true
 [[test]]
 name = "expr_refactor"
 required-features = ["expr-vm"]
-
-[[test]]
-name = "mvt_topology_oracle"
-required-features = ["vector"]

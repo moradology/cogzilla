@@ -143,6 +143,10 @@ cli = [
 needless_range_loop = "allow"
 
 [workspace.dependencies]
+# Extracted external crates (moradology/*).
+isoline = { git = "ssh://git@github.com/moradology/isoline.git", branch = "main" }
+cmaps = { git = "ssh://git@github.com/moradology/cmaps.git", branch = "main" }
+rastermath = { git = "ssh://git@github.com/moradology/rastermath.git", branch = "main" }
 # Internal publishable workspace crates (lockstep version with [workspace.package]).
 # Crates with default features set `default-features = false` here so members can
 # opt into minimal/WASM feature sets cleanly under Rust 1.88 workspace inheritance
