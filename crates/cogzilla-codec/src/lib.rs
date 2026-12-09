@@ -90,6 +90,7 @@ pub(crate) mod layout;
 pub mod lzw;
 pub mod png;
 pub mod predictor;
+mod streaming;
 pub mod unshuffle;
 pub(crate) mod varint;
 
@@ -107,6 +108,7 @@ pub use layout::{
 };
 pub use png::{decode_png_image, decode_png_rgba};
 pub use predictor::{f16_to_f32, f32_to_f16_bits, quantize_f16_nodata};
+pub use streaming::{StreamingBlockDecoder, StreamingBlockSpec, StreamingCompression, StreamingRowBatch};
 pub use varint::{
     VarintError, decode_varint_u32, decode_varint_u64, encode_varint_u32, encode_varint_u64,
 };
@@ -1279,6 +1281,11 @@ fn zstd_prefix_header_ready(src: &[u8]) -> bool {
     if (desc & 0x0C) != 0 {
         return false;
     }
+    src.len() >= zstd_frame_header_len(desc)
+}
+
+#[cfg(feature = "zstd")]
+fn zstd_frame_header_len(desc: u8) -> usize {
     let single_seg = (desc & 0x20) != 0;
     let dict_id_bytes = match desc & 0x03 {
         0 => 0usize,
@@ -1292,8 +1299,7 @@ fn zstd_prefix_header_ready(src: &[u8]) -> bool {
         2 => 4,
         _ => 8,
     };
-    let header_len = 5 + usize::from(!single_seg) + dict_id_bytes + fcs_bytes;
-    src.len() >= header_len
+    5 + usize::from(!single_seg) + dict_id_bytes + fcs_bytes
 }
 
 /// Stream-decompress the first `dst.len()` uncompressed bytes from a compressed prefix `src` of a

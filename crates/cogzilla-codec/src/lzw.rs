@@ -5,6 +5,7 @@ const EOI_CODE: u16 = 257;
 const FIRST_CODE: u16 = 258;
 const MAX_TABLE: usize = 4096;
 
+#[derive(Debug)]
 struct DictionaryCursor {
     next_code: u16,
     code_bits: u32,
@@ -17,13 +18,14 @@ impl DictionaryCursor {
     }
 
     #[inline(always)]
-    fn insert<const GROW_WIDTH: bool>(&mut self, entries: &mut [u64; MAX_TABLE], entry: u64) {
-        entries[self.next_code as usize] = entry;
+    fn allocate<const GROW_WIDTH: bool>(&mut self) -> usize {
+        let slot = self.next_code as usize;
         self.next_code += 1;
         if GROW_WIDTH && self.next_code == self.max_code && self.code_bits < 12 {
             self.code_bits += 1;
             self.max_code = (1 << self.code_bits) - 1;
         }
+        slot
     }
 }
 
@@ -188,7 +190,7 @@ impl LzwDecoder {
                 }
                 if $insert_table && (cursor.next_code as usize) < MAX_TABLE {
                     let new_entry = extend_entry(prev_entry, first, prev_out_pos);
-                    cursor.insert::<$variable_width>(entries, new_entry);
+                    entries[cursor.allocate::<$variable_width>()] = new_entry;
                 }
                 prev_out_pos = out_pos;
                 prev_entry = entry;
@@ -319,7 +321,7 @@ impl LzwDecoder {
                 }
 
                 if (cursor.next_code as usize) < MAX_TABLE {
-                    cursor.insert::<true>(entries, new_entry);
+                    entries[cursor.allocate::<true>()] = new_entry;
                 }
                 prev_out_pos = out_pos;
                 prev_entry = new_entry;
@@ -372,7 +374,7 @@ impl LzwDecoder {
                 }
                 let new_entry = extend_entry(prev_entry, first, out_pos);
                 if (cursor.next_code as usize) < MAX_TABLE {
-                    cursor.insert::<true>(entries, new_entry);
+                    entries[cursor.allocate::<true>()] = new_entry;
                 }
                 prev_out_pos = out_pos;
                 prev_entry = new_entry;
@@ -394,5 +396,10 @@ impl Default for LzwDecoder {
     }
 }
 
+mod streaming;
+pub(crate) use streaming::StreamingLzw;
+
+#[cfg(test)]
+pub(crate) use tests::encode_tiff_lzw;
 #[cfg(test)]
 mod tests;
