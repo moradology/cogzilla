@@ -63,6 +63,7 @@ jobs:
             wasm:
               - 'crates/cogzilla-rt/**'
               - 'crates/cogzilla-wasm/**'
+              - 'packages/cogzilla-wasm/**'
               - 'examples/wasm-demo/**'
               - 'benches/wasm/**'
               - 'scripts/build-wasm.sh'
@@ -515,6 +516,10 @@ jobs:
             --no-external-tools \
             --max-raw-bytes 7340032 \
             --max-gzip-bytes 2516582
+          rm -rf packages/cogzilla-wasm/pkg
+          cp -r /tmp/cogzilla-wasm-ci-pkg packages/cogzilla-wasm/pkg
+          node packages/cogzilla-wasm/scripts/session-bindings.mjs
+          node --test packages/cogzilla-wasm/test/package.test.mjs
 
   deny:
     name: Security & License Audit

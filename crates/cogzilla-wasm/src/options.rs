@@ -359,6 +359,14 @@ pub struct ViewshedOptions {
     pub unscale: bool,
 }
 
+/// Resolved selection for one non-spatial Zarr dimension (`#1337`).
+#[cfg(feature = "zarr")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedDimSelection {
+    pub index: u64,
+    pub label: String,
+}
+
 #[cfg(feature = "zarr")]
 /// Metadata returned by `open_zarr()` to JS / MapLibre.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -372,6 +380,8 @@ pub struct ZarrMetadata {
     pub dtype: String,
     pub time_steps: u64,
     pub selected_time_idx: u64,
+    #[serde(default)]
+    pub selection: std::collections::BTreeMap<String, ResolvedDimSelection>,
 }
 
 /// Parse a resampling mode string via the canonical [`ResampleMode`] `FromStr` implementation
@@ -643,13 +653,14 @@ pub(crate) fn build_render_plan_with_parsed(
         .map_err(|e| e.to_string())
 }
 
-/// Inspect `sel` entries for `dim=latest` and `dim=first` shorthands, separating them from
-/// standard `cogzilla_zarr::parse_sel_params` selectors.
+/// Inspect `sel` entries for `dim=latest`, `dim=first`, and `dim=index::N` (or `dim=index:N`)
+/// shorthands, separating them from standard `cogzilla_zarr::parse_sel_params` selectors.
 #[cfg(feature = "zarr")]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ParsedWasmZarrSel {
     pub latest_dims: Vec<String>,
     pub first_dims: Vec<String>,
+    pub index_pins: Vec<(String, u64)>,
     pub explicit_sel: Vec<String>,
 }
 
@@ -658,13 +669,22 @@ pub fn split_zarr_sel_shorthands(sel: &[String]) -> ParsedWasmZarrSel {
     let mut out = ParsedWasmZarrSel::default();
     for entry in sel {
         if let Some((dim, val)) = entry.split_once('=') {
+            let dim_trimmed = dim.trim();
             let v = val.trim();
             if v.eq_ignore_ascii_case("latest") {
-                out.latest_dims.push(dim.trim().to_string());
+                out.latest_dims.push(dim_trimmed.to_string());
                 continue;
             }
             if v.eq_ignore_ascii_case("first") {
-                out.first_dims.push(dim.trim().to_string());
+                out.first_dims.push(dim_trimmed.to_string());
+                continue;
+            }
+            if let Some(rest) = v
+                .strip_prefix("index::")
+                .or_else(|| v.strip_prefix("index:"))
+                && let Ok(idx) = rest.trim().parse::<u64>()
+            {
+                out.index_pins.push((dim_trimmed.to_string(), idx));
                 continue;
             }
         }

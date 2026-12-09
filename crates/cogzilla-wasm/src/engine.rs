@@ -1250,6 +1250,16 @@ impl WasmEngine {
         self.ctx.store.register_local_blob(next_alias, blob);
     }
 
+    /// Unregister a previously registered local virtual URL, releasing its bytes/blob and
+    /// evicting its cached COG metadata without affecting other registered sources (`#1337`).
+    pub fn unregister_local(&self, name: &str) {
+        let prev_alias = self.with_tables_mut(|t| t.local_aliases.remove(name));
+        if let Some(old) = prev_alias {
+            self.invalidate_cog_uri(&old);
+            self.ctx.store.remove_local(&old);
+        }
+    }
+
     fn invalidate_cog_uri(&self, uri: &str) {
         self.ctx.evict_cog_by_uri(uri);
         self.ctx.store.invalidate_uri(uri);
@@ -1704,6 +1714,15 @@ impl WasmEngine {
 
         let var_opt = (!var_trimmed.is_empty()).then_some(var_trimmed.as_str());
         let mut shorthand_pins: FxHashMap<String, u64> = FxHashMap::default();
+        for (dim, idx) in parsed_sel.index_pins {
+            if let Some(prev_idx) = shorthand_pins.insert(dim.clone(), idx)
+                && prev_idx != idx
+            {
+                return Err(WasmError::bad_request(format!(
+                    "conflicting index selectors for dimension '{dim}'"
+                )));
+            }
+        }
         let mut resolved_fingerprint = Vec::new();
 
         if !parsed_sel.latest_dims.is_empty() || !parsed_sel.first_dims.is_empty() {
@@ -1896,6 +1915,46 @@ impl WasmEngine {
             })
             .unwrap_or((1, 0));
 
+        let mut selection = std::collections::BTreeMap::new();
+        let group_for_labels = reader
+            .hierarchy
+            .group(reader.asset.group_path.as_deref())
+            .ok();
+        for ns in &reader.asset.dims.non_spatial {
+            let Some(dim_name) = ns.name.as_deref() else {
+                continue;
+            };
+            let Some(&(_, idx)) = reader.asset.pinned.iter().find(|(axis, _)| *axis == ns.axis)
+            else {
+                continue;
+            };
+            let mut label = idx.to_string();
+            if let Some(ref grp) = group_for_labels
+                && let Some(coord_meta) = grp.array(dim_name)
+                && let Ok(vals) = read_coord_1d_values(
+                    &reader.asset.store,
+                    &grp.child_prefix(dim_name),
+                    coord_meta,
+                )
+                .await
+            {
+                let cf_time = if coord_meta.is_string() {
+                    None
+                } else {
+                    cogzilla_tiler::CfTimeUnits::from_meta(coord_meta)
+                        .ok()
+                        .flatten()
+                };
+                if let Some(formatted) = vals.format_label(idx as usize, cf_time.as_ref()) {
+                    label = formatted;
+                }
+            }
+            selection.insert(
+                dim_name.to_string(),
+                crate::options::ResolvedDimSelection { index: idx, label },
+            );
+        }
+
         let info = reader.info();
         let meta = ZarrMetadata {
             bounds: info.bounds_wgs84,
@@ -1907,6 +1966,7 @@ impl WasmEngine {
             dtype: reader.asset.meta.dtype_label(),
             time_steps,
             selected_time_idx,
+            selection,
         };
         Ok(self.cache_opened_zarr(
             cache_key,

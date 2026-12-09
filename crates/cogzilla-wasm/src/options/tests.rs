@@ -247,6 +247,7 @@ fn metadata_and_stats_serde_round_trip() {
             dtype: "float32".into(),
             time_steps: 24,
             selected_time_idx: 23,
+            selection: std::collections::BTreeMap::new(),
         };
         let zarr_json = serde_json::to_string(&zarr).unwrap();
         assert_eq!(serde_json::from_str::<ZarrMetadata>(&zarr_json).unwrap(), zarr);
@@ -411,14 +412,25 @@ fn split_zarr_sel_shorthands_separates_latest_first_and_explicit_entries() {
         "time=nearest::2026-01-01".to_string(),
         "ensemble=LATEST".to_string(),
         "level=first".to_string(),
+        "member=index::3".to_string(),
+        "step=index:0".to_string(),
+        "tag=exact::latest".to_string(),
         "bare_token".to_string(),
     ];
     let parsed = split_zarr_sel_shorthands(&input);
     assert_eq!(parsed.latest_dims, vec!["init_time", "ensemble"]);
     assert_eq!(parsed.first_dims, vec!["lead_time", "level"]);
     assert_eq!(
+        parsed.index_pins,
+        vec![("member".to_string(), 3), ("step".to_string(), 0)]
+    );
+    assert_eq!(
         parsed.explicit_sel,
-        vec!["time=nearest::2026-01-01", "bare_token"]
+        vec![
+            "time=nearest::2026-01-01",
+            "tag=exact::latest",
+            "bare_token"
+        ]
     );
 }
 
