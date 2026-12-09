@@ -122,6 +122,7 @@ fn rgb_and_rgba_match_rescale_and_formula() {
     compare(
         ScanlineMode::Rgb {
             style,
+            nodata_fill: [0.0; 3],
             alpha: false,
             color_formula: None,
         },
@@ -130,11 +131,11 @@ fn rgb_and_rgba_match_rescale_and_formula() {
         0,
         &expected,
     );
-    let alpha: Vec<_> = (0..N * N).map(|i| (i % 256) as f32).collect();
+    let alpha: Vec<_> = (0..N * N).map(|i| (i % 256) as f32 + 0.5).collect();
     let formula = ColorFormula::parse("Gamma RGB 1.8").unwrap();
     for (px, &a) in expected.chunks_exact_mut(4).zip(&alpha) {
-        px[3] = a as u8;
-        if a == 0.0 {
+        px[3] = a.round() as u8;
+        if px[3] == 0 {
             px.fill(0);
         }
     }
@@ -142,6 +143,7 @@ fn rgb_and_rgba_match_rescale_and_formula() {
     compare(
         ScanlineMode::Rgb {
             style,
+            nodata_fill: [0.0; 3],
             alpha: true,
             color_formula: Some(&formula),
         },
@@ -454,4 +456,98 @@ fn mask_distinguishes_samples_that_round_to_the_same_float() {
         .push(batch.rows, &[&batch.bands[0]], Some(&batch.bands[1]))
         .unwrap();
     assert_eq!(out.rgba, [0, 0, 0, 0, 255, 255, 255, 255]);
+}
+
+#[test]
+fn mixed_sign_speckle_matches_unpadded_tile() {
+    let a = 2.0_f32.powi(80);
+    let samples = [a, -a, 3.0, -3.0];
+    for alg in [
+        SpeckleAlgorithm::GammaMap {
+            window: 3,
+            looks: 1.0,
+            to_db: false,
+        },
+        SpeckleAlgorithm::Lee {
+            window: 3,
+            looks: 1.0,
+            to_db: false,
+        },
+    ] {
+        let expected = crate::render::speckle_filter_unpadded(&samples, 4, 1, alg);
+        let mut filter = RollingSpeckle::new(4, alg);
+        filter.push(&samples);
+        let mut actual = Vec::new();
+        filter.render(0, 0..4, |_, v| actual.push(v));
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn rgb_uses_source_nodata_fill_for_partial_pixel() {
+    let blocks = [255_u8, 10, 20].map(|value| DecodedBand {
+        width: N as u32,
+        height: N as u32,
+        data: BandData::U8 {
+            data: vec![value; N * N].into_boxed_slice(),
+            nodata: Some(255),
+        },
+        stats: BlockStats {
+            all_nodata: value == 255,
+            no_nodata: value != 255,
+            min: value as f32,
+            max: value as f32,
+        },
+    });
+    let refs = blocks.each_ref().map(|b| [Some(b)]);
+    let sources = refs.each_ref().map(source);
+    let style = RgbStyle::default()
+        .rescale_channels([0.0; 3], [255.0; 3])
+        .resample(ResampleMode::Nearest)
+        .format(OutputFormat::RawRgba);
+    let expected = render_rgb_bands(&grid(0), &sources, &style);
+    assert_eq!(&expected[..4], &[255, 10, 20, 255]);
+    compare(
+        ScanlineMode::Rgb {
+            style,
+            alpha: false,
+            nodata_fill: sources.each_ref().map(BandSource::nodata_fill),
+            color_formula: None,
+        },
+        &[&[f32::NAN; N * N], &[10.; N * N], &[20.; N * N]],
+        None,
+        0,
+        &expected,
+    );
+}
+
+#[test]
+fn bilinear_nodata_requires_majority_tap() {
+    let mut zipper = RowZipper::new(2, 4, &[VerticalSampling::Bilinear2x], 0).unwrap();
+    let batch = zipper.push(0, &[f32::NAN, 10., 20., f32::NAN]).unwrap();
+    let middle = &batch.bands[0][2..6];
+    assert!(middle[0].is_nan() && middle[3].is_nan());
+    assert_eq!(&middle[1..3], &[10., 20.]);
+    zipper.finish().unwrap();
+}
+
+#[test]
+fn impossible_skew_is_rejected_before_input() {
+    use VerticalSampling::*;
+    for (sampling, budget) in [
+        (Native, 0),
+        (Nearest2x, 1),
+        (Bilinear2x, 1),
+        (Bilinear2x, 2),
+    ] {
+        assert_eq!(
+            RowZipper::new(1, 4, &[sampling; 2], budget).unwrap_err(),
+            ScanlineError::Skew
+        );
+    }
+    let mut z = RowZipper::new(1, 4, &[Bilinear2x; 2], 3).unwrap();
+    for stream in [0, 1, 0, 1] {
+        z.push(stream, &[1.]).unwrap();
+    }
+    z.finish().unwrap();
 }

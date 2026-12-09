@@ -5,10 +5,15 @@ use std::collections::VecDeque;
 
 /// Input rows already have the output width. Half-height streams cover the same
 /// vertical extent as the output, with samples at pixel centers.
+/// Callers must select Native or Nearest2x for validity masks. The zipper
+/// receives untyped planes and cannot identify mask streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerticalSampling {
+    /// One input row per output row.
     Native,
+    /// Repeat each half-height input row twice. Suitable for masks.
     Nearest2x,
+    /// Interpolate half-height data at pixel centers. Requires at least half the tap weight to be valid.
     Bilinear2x,
 }
 
@@ -52,8 +57,11 @@ struct Stream {
 /// constructor stream order (a mask IFD is an ordinary plane here).
 #[derive(Debug)]
 pub struct ZippedRowBatch {
+    /// Zero-based output index of the first synchronized row.
     pub start_row: usize,
+    /// Number of synchronized rows in each plane.
     pub rows: usize,
+    /// Row-major output planes in constructor order.
     pub bands: Vec<Vec<f32>>,
 }
 
@@ -70,6 +78,8 @@ pub struct RowZipper {
 impl RowZipper {
     /// Limit skew in ready-to-emit output rows. Bilinear interpolation also
     /// retains its two native taps. Doubled streams require an even height.
+    /// Streams carry no band or mask identifiers. Callers must select
+    /// [`VerticalSampling::Native`] or [`VerticalSampling::Nearest2x`] for masks.
     pub fn new(
         width: usize,
         height: usize,
@@ -82,6 +92,29 @@ impl RowZipper {
                 && sampling.iter().any(|s| *s != VerticalSampling::Native))
         {
             return Err(ScanlineError::Layout);
+        }
+        let half = sampling
+            .iter()
+            .filter(|&&s| s != VerticalSampling::Native)
+            .count();
+        let bilinear = sampling
+            .iter()
+            .filter(|&&s| s == VerticalSampling::Bilinear2x)
+            .count();
+        // The last bilinear input unlocks three rows (including the clamped edge).
+        // Two such streams must bridge that entire gap; a native peer can meet
+        // a single doubled stream halfway through its jump.
+        let min_skew = if sampling.len() == 1 {
+            0
+        } else if height > 2 && bilinear >= 2 {
+            3
+        } else if half >= 2 || (height > 2 && bilinear > 0) {
+            2
+        } else {
+            1
+        };
+        if max_skew_rows < min_skew {
+            return Err(ScanlineError::Skew);
         }
         let streams = sampling
             .iter()
@@ -152,10 +185,8 @@ impl RowZipper {
                     band.extend_from_slice(row(lo));
                 } else {
                     band.extend(row(lo).iter().zip(row(hi)).map(|(&a, &b)| {
-                        if a.is_nan() {
-                            b
-                        } else if b.is_nan() {
-                            a
+                        if a.is_nan() || b.is_nan() {
+                            if t >= 0.5 { b } else { a }
                         } else {
                             a * (1.0 - t) + b * t
                         }
@@ -183,6 +214,7 @@ impl RowZipper {
         Ok(batch)
     }
 
+    /// Validate that all input rows arrived. Every ready row is emitted by [`Self::push`].
     pub fn finish(&self) -> Result<(), ScanlineError> {
         if self.emitted == self.height {
             Ok(())

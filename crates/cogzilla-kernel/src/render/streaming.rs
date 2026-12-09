@@ -1,27 +1,37 @@
 //! Incremental rendering of aligned, decoded raster rows on their native grid.
-//! Source nodata is represented by NaN. A separately decoded mask may be
-//! supplied to every push, preserving validity independently of f32 rounding.
+//! Callers must evaluate nodata in the source type before narrowing samples to
+//! `f32`. Mark invalid samples as NaN or pass a separate validity mask.
+//! Focal and DEM ring buffers use only the submitted tile's rows, without
+//! cross-tile neighbor halos. [`ScanlineKernel::finish`] flushes their pending
+//! rows. [`RowZipper::finish`] only validates that all streams are complete.
 
 use super::{
     DemAlgorithm, DemPlaneGrid, RgbStyle, ShadedReliefStyle, SingleBandStyle, SpeckleAlgorithm,
     encode_terrain_plane_rgba, eval_dem_scalar_plane, eval_shaded_relief_plane_rgba,
     is_valid_mask_sample, rgb::write_rgb_nonclean_px, safe_rescale_denom, single_band::scalar_rgba,
-    speckle::rolling::RollingSpeckle,
 };
 use crate::ColorFormula;
 use std::collections::VecDeque;
 
+#[path = "speckle/rolling.rs"]
+mod rolling;
+use rolling::RollingSpeckle;
 mod zipper;
 pub use zipper::{RowZipper, VerticalSampling, ZippedRowBatch};
 
+/// Failure to configure, advance, or finish a scanline stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ScanlineError {
+    /// Invalid tile dimensions, band layout, or row count.
     #[error("invalid tile dimensions, band layout, or row count")]
     Layout,
+    /// The mode cannot evaluate the algorithm or pixel size.
     #[error("the requested algorithm or pixel size is unsupported for this streaming mode")]
     Unsupported,
+    /// The skew budget cannot accommodate this configuration or push.
     #[error("stream exceeds the configured maximum skew in output rows")]
     Skew,
+    /// One or more input rows have yet to arrive.
     #[error("tile is missing input rows")]
     Incomplete,
 }
@@ -38,26 +48,41 @@ fn check_dimensions(width: usize, height: usize) -> Result<(), ScanlineError> {
 /// render styles apply. The caller supplies already horizontally aligned rows.
 #[derive(Debug, Clone, Copy)]
 pub enum ScanlineMode<'a> {
+    /// Colorize one scalar band.
     SingleBand(SingleBandStyle),
     /// Three color bands with an optional fourth straight alpha band (0..255).
     Rgb {
+        /// Per-channel stretch.
         style: RgbStyle,
+        /// Scaled per-channel fills from [`crate::BandSource::nodata_fill`].
+        nodata_fill: [f32; 3],
+        /// Supply a fourth straight alpha band in 0..=255, rounded to the nearest byte.
         alpha: bool,
+        /// Optional color correction applied after stretching.
         color_formula: Option<&'a ColorFormula>,
     },
     /// Supply input bands in the compiled program's `used_bands` slot order.
     #[cfg(feature = "expr-vm")]
     Expression {
+        /// Compiled pointwise expression.
         program: &'a crate::ExprProgram,
+        /// Stretch and colormap for the output.
         style: SingleBandStyle,
     },
+    /// Render a terrain algorithm using tile-local neighboring rows.
     DemRingBuffer {
+        /// Terrain operator.
         algorithm: DemAlgorithm,
+        /// Finite, positive grid spacing in meters.
         pixel_size: f32,
+        /// Stretch and colormap for the output.
         style: SingleBandStyle,
     },
+    /// Apply a rectangular Lee or Gamma-MAP filter to tile-local rows.
     FocalRingBuffer {
+        /// Speckle filter and window size.
         algorithm: SpeckleAlgorithm,
+        /// Stretch and colormap for the output.
         style: SingleBandStyle,
     },
 }
@@ -65,8 +90,11 @@ pub enum ScanlineMode<'a> {
 /// Consecutive, tightly packed RGBA8 rows. Empty while waiting for lookahead.
 #[derive(Debug)]
 pub struct RgbaRowBatch {
+    /// Zero-based output index of the first row.
     pub start_row: usize,
+    /// Number of output rows in this batch.
     pub rows: usize,
+    /// Row-major red, green, blue, and alpha bytes.
     pub rgba: Vec<u8>,
 }
 
@@ -169,6 +197,7 @@ pub struct ScanlineKernel<'a> {
 }
 
 impl<'a> ScanlineKernel<'a> {
+    /// Create a renderer for a nonempty tile and validate its mode.
     pub fn new(
         width: usize,
         height: usize,
@@ -203,7 +232,7 @@ impl<'a> ScanlineKernel<'a> {
                 if matches!(algorithm, SpeckleAlgorithm::RefinedLee { .. }) {
                     return Err(ScanlineError::Unsupported);
                 }
-                if width + 1 > isize::MAX as usize / 24 {
+                if width + 1 > isize::MAX as usize / 32 {
                     return Err(ScanlineError::Layout);
                 }
                 Window::Speckle(RollingSpeckle::new(width, *algorithm))
@@ -257,6 +286,7 @@ impl<'a> ScanlineKernel<'a> {
             ScanlineMode::SingleBand(style) => append_scalar(bands[0], style, &mut rgba),
             ScanlineMode::Rgb {
                 style,
+                nodata_fill,
                 alpha,
                 color_formula,
             } => {
@@ -272,10 +302,10 @@ impl<'a> ScanlineKernel<'a> {
                         [bands[0][i], bands[1][i], bands[2][i]],
                         inv,
                         mins,
-                        [0.0; 3],
+                        nodata_fill,
                     );
                     if alpha && px[3] != 0 {
-                        px[3] = bands[3][i] as u8;
+                        px[3] = bands[3][i].round().clamp(0.0, 255.0) as u8;
                         if px[3] == 0 {
                             px.fill(0);
                         }
