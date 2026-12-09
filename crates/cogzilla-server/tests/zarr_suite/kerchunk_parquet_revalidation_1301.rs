@@ -8,8 +8,8 @@ use crate::common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cogzilla_parquet::CompressionCodec;
-use cogzilla_parquet::writer::{
+use mini_parquet::CompressionCodec;
+use mini_parquet::writer::{
     ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
 };
 use cogzilla_server::engine::TileEngine;

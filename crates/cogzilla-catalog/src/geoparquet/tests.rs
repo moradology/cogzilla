@@ -2,7 +2,7 @@ use super::test_fixtures::*;
 use super::*;
 use crate::datetime::{DatetimeRange, parse_rfc3339_to_utc_ns};
 use cogzilla_io::is_local_or_non_remote_uri;
-use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
+use mini_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn build_three_rg_stac_geoparquet(
@@ -856,7 +856,7 @@ struct ParityRow<'a> {
     assets_json: &'a str,
 }
 
-use cogzilla_parquet::fixture::{
+use mini_parquet::fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
 
@@ -1521,14 +1521,14 @@ async fn geoparquet_cql2_int64_precision_matches_with_and_without_row_group_stat
     let bytes_without_stats = build_int64_precision_geoparquet(&rows, false);
 
     // Verify Parquet row-group statistics pruning directly on FileMetaData.
-    let cogzilla_parquet::FooterParse::Complete(meta_with) =
-        cogzilla_parquet::parse_footer_from_tail(&bytes_with_stats, bytes_with_stats.len() as u64)
+    let mini_parquet::FooterParse::Complete(meta_with) =
+        mini_parquet::parse_footer_from_tail(&bytes_with_stats, bytes_with_stats.len() as u64)
             .unwrap()
     else {
         panic!("expected complete footer for with_stats");
     };
-    let cogzilla_parquet::FooterParse::Complete(meta_without) =
-        cogzilla_parquet::parse_footer_from_tail(
+    let mini_parquet::FooterParse::Complete(meta_without) =
+        mini_parquet::parse_footer_from_tail(
             &bytes_without_stats,
             bytes_without_stats.len() as u64,
         )
@@ -1903,7 +1903,7 @@ fn build_two_rg_partial_stats_stac_geoparquet(
         let mut chunks = Vec::new();
         for (name, val) in [("xmin", bb[0]), ("ymin", bb[1]), ("xmax", bb[2]), ("ymax", bb[3])] {
             let raw = val.to_le_bytes();
-            let pg = cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), &raw, 1, Encoding::Plain);
+            let pg = mini_parquet::writer::wrap_data_page_v1(raw.len(), &raw, 1, Encoding::Plain);
             let mm = emit_bbox_stats.then(|| raw.to_vec());
             push_fixture_chunk(&mut fb, &mut chunks, PhysicalType::Double, CompressionCodec::Uncompressed, &["bbox", name], pg, 1, mm.clone(), mm, Some(0));
         }
@@ -1911,7 +1911,7 @@ fn build_two_rg_partial_stats_stac_geoparquet(
             let mut raw = Vec::with_capacity(4 + s.len());
             raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
             raw.extend_from_slice(s.as_bytes());
-            let pg = cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), &raw, 1, Encoding::Plain);
+            let pg = mini_parquet::writer::wrap_data_page_v1(raw.len(), &raw, 1, Encoding::Plain);
             push_fixture_chunk(&mut fb, &mut chunks, PhysicalType::ByteArray, CompressionCodec::Uncompressed, &[col_name], pg, 1, None, None, Some(0));
         }
         fb.push_row_group(rg_start, 1, 128, chunks);
@@ -2032,7 +2032,7 @@ async fn unknown_rg_stats_and_unknown_partition_bounds_never_false_prune_1697() 
 
 #[tokio::test]
 async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697() {
-    use cogzilla_parquet::writer::{
+    use mini_parquet::writer::{
         GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
     };
 
@@ -2095,7 +2095,7 @@ async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697()
 
 #[tokio::test]
 async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_error_1697() {
-    use cogzilla_parquet::writer::{
+    use mini_parquet::writer::{
         GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
     };
 
@@ -2234,7 +2234,7 @@ async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_er
 
 #[tokio::test]
 async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_null_bbox_sibling() {
-    use cogzilla_parquet::writer::{
+    use mini_parquet::writer::{
         GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
     };
 
@@ -2339,7 +2339,7 @@ async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_n
     assert_eq!(parsed.len(), 1);
     assert_eq!(
         parsed[0].bbox_wgs84,
-        cogzilla_parquet::SpatialBoundEvidence::Unknown,
+        mini_parquet::SpatialBoundEvidence::Unknown,
         "omitted null_value_counts must yield Unknown"
     );
 
@@ -2407,7 +2407,7 @@ async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_n
     assert_eq!(parsed_nan.len(), 1);
     assert_eq!(
         parsed_nan[0].bbox_wgs84,
-        cogzilla_parquet::SpatialBoundEvidence::Unknown,
+        mini_parquet::SpatialBoundEvidence::Unknown,
         "non-zero nan_value_counts must yield Unknown"
     );
 
@@ -2449,7 +2449,7 @@ async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_n
     assert_eq!(parsed_no_nan.len(), 1);
     assert_eq!(
         parsed_no_nan[0].bbox_wgs84,
-        cogzilla_parquet::SpatialBoundEvidence::Unknown,
+        mini_parquet::SpatialBoundEvidence::Unknown,
         "omitted nan_value_counts on floating-point bbox columns must yield Unknown"
     );
 
@@ -2560,7 +2560,7 @@ async fn parquet_nan_bbox_row_beside_distant_finite_bbox_is_not_pruned() {
 
 #[tokio::test]
 async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_errors() {
-    use cogzilla_parquet::writer::{
+    use mini_parquet::writer::{
         GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
     };
 
@@ -2820,7 +2820,7 @@ impl ByteStore for VersionedMemoryByteStore {
 }
 
 fn build_large_geoparquet_outside_tail(bbox: [f64; 4], tag: &str, pad_byte: u8) -> Vec<u8> {
-    use cogzilla_parquet::writer::{
+    use mini_parquet::writer::{
         GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
     };
 
@@ -2875,7 +2875,7 @@ fn build_large_multi_row_assets_geoparquet_outside_tail(
         let mut raw = Vec::with_capacity(4 + pad_slice.len());
         raw.extend_from_slice(&(pad_slice.len() as u32).to_le_bytes());
         raw.extend_from_slice(pad_slice);
-        let pg = cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), &raw, 1, Encoding::Plain);
+        let pg = mini_parquet::writer::wrap_data_page_v1(raw.len(), &raw, 1, Encoding::Plain);
         push_fixture_chunk(&mut fb, &mut cols, PhysicalType::ByteArray, CompressionCodec::Uncompressed, &["pad"], pg, 1, None, None, None);
         let total_bytes: i64 = cols.iter().map(|c| c.comp as i64).sum();
         fb.push_row_group(rg_start, 1, total_bytes, cols);
@@ -2932,7 +2932,7 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
         "test fixture requires equal-sized revision B"
     );
     assert!(
-        bytes_a.len() > cogzilla_parquet::SPECULATIVE_FOOTER_BYTES as usize + 8192,
+        bytes_a.len() > mini_parquet::SPECULATIVE_FOOTER_BYTES as usize + 8192,
         "test fixture must place queried columns outside the 64 KiB cached tail"
     );
 
@@ -3096,7 +3096,7 @@ async fn geoparquet_local_filesystem_equal_size_replacement_outside_tail_detecte
     let bytes_a = build_large_geoparquet_outside_tail([0.0, 0.0, 10.0, 10.0], "loc-a", b'A');
     let bytes_b = build_large_geoparquet_outside_tail([0.0, 0.0, 10.0, 10.0], "loc-b", b'B');
     assert_eq!(bytes_a.len(), bytes_b.len());
-    assert!(bytes_a.len() > cogzilla_parquet::SPECULATIVE_FOOTER_BYTES as usize + 8192);
+    assert!(bytes_a.len() > mini_parquet::SPECULATIVE_FOOTER_BYTES as usize + 8192);
 
     let dir = std::env::temp_dir().join(format!(
         "cogzilla_local_rev_pin_1701_{}_{}",
@@ -3339,7 +3339,7 @@ fn resolve_child_uri_handles_slash_in_signed_url_query_1701() {
 
 #[tokio::test]
 async fn spatial_queries_respect_wrapped_boxes_geometry_ownership_and_spherical_edges() {
-    use cogzilla_parquet::writer::{
+    use mini_parquet::writer::{
         ParquetWriterOptions, WriteColumn as Col, WriteColumnData::*, write_parquet,
     };
 
@@ -3444,7 +3444,7 @@ async fn sorted_scan_limit_counts_contributions_and_extents_use_timestamp_units(
 
 #[tokio::test]
 async fn temporal_filters_keep_offset_equivalents_open_intervals_and_null_datetimes() {
-    use cogzilla_parquet::writer::{
+    use mini_parquet::writer::{
         ParquetWriterOptions, WriteColumn as Col, WriteColumnData::*, write_parquet,
     };
 

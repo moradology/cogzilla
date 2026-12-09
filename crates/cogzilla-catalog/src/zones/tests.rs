@@ -291,7 +291,7 @@ async fn geoparquet_wkb_all_types_id_coercion_pruning_and_geoarrow_501() {
         encode_wkb_opts,
     };
     use crate::zones_parquet::wkb_to_zone_geometry;
-    use cogzilla_parquet::CompressionCodec;
+    use mini_parquet::CompressionCodec;
 
     // 1. WKB decoder coverage: all 7 OGC types + ISO Z/M/ZM + EWKB + XDR + NaN/empty -> Null
     let pt = ZoneGeometry::Point([10.5, -45.25]);
@@ -508,7 +508,7 @@ async fn memory_byte_store_reads_fgb_and_geoparquet_zones() {
     use crate::zones_parquet::test_parquet_builder::{
         GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
     };
-    use cogzilla_parquet::CompressionCodec;
+    use mini_parquet::CompressionCodec;
 
     let store = MemoryByteStore::new();
 

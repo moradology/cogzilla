@@ -186,7 +186,7 @@ async fn fgb_rtree_prunes_10k_zones_matches_post_stats_and_streams_ndjson() {
         &cogzilla_catalog::zones_parquet::test_parquet_builder::GeoParquetBuildConfig {
             geom_col: "geometry",
             geo_json: Some(r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"geoarrow.polygon","geometry_types":["Polygon"]}}}"#.to_string()),
-            include_bbox_cols: false, codec: cogzilla_parquet::CompressionCodec::Uncompressed,
+            include_bbox_cols: false, codec: mini_parquet::CompressionCodec::Uncompressed,
             use_dict_v2_for_geom: false, pad_between_row_groups: 0,
         },
     );

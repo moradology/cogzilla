@@ -2,7 +2,7 @@
 //! Parquet footer and page-header parsing, as the zone, catalog and Kerchunk-Parquet readers call it.
 //!
 //! Input: raw bytes, tried as a footer, as the tail of a file, and as a page header.
-use cogzilla_parquet::*;
+use mini_parquet::*;
 use libfuzzer_sys::fuzz_target;
 fn poke(meta: &FileMetaData) {
     let geo = parse_geo_metadata(meta);
@@ -29,5 +29,5 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(FooterParse::Complete(m)) = parse_footer_from_tail(data, data.len() as u64) { poke(&m); }
     // tail of a larger file
     let _ = parse_footer_from_tail(data, (data.len() as u64).saturating_mul(3) + 7);
-    let _ = cogzilla_parquet::metadata::read_page_header(data);
+    let _ = mini_parquet::metadata::read_page_header(data);
 });

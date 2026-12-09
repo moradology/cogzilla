@@ -48,14 +48,12 @@ EXCLUDED_REPO_TESTS: dict[str, tuple[str, ...]] = {
 # Crates whose full unit + integration test suites are run from unpacked
 # archives outside the checkout with `CI=true`.
 UNPACKED_FULL_TEST_CRATES: tuple[str, ...] = (
-    "cogzilla-lz4",
     "cogzilla-rt",
     "cogzilla-raster",
     "cogzilla-codec",
     "cogzilla-proj",
     "cogzilla-tms",
     "cogzilla-kernel",
-    "cogzilla-parquet",
     "cogzilla-pmtiles",
     "cogzilla-tiff",
     "cogzilla-io",
@@ -222,7 +220,6 @@ def run_downstream_smoke(
     (downstream_dir / "src").mkdir(parents=True, exist_ok=True)
 
     downstream_crates = [
-        "cogzilla-lz4",
         "cogzilla-raster",
         "cogzilla-codec",
         "cogzilla-proj",
@@ -230,7 +227,6 @@ def run_downstream_smoke(
         "cogzilla-kernel",
         "cogzilla-tiff",
         "cogzilla-zarr",
-        "cogzilla-parquet",
         "cogzilla-pmtiles",
     ]
     deps_block = "\n".join(f'{c} = "{version}"' for c in downstream_crates)
@@ -247,8 +243,6 @@ edition = "2024"
 
     main_rs = r"""use cogzilla_codec::{compress_zlib, decode_tile};
 use cogzilla_kernel::colormap_catalog::{catalog_lut, lookup_catalog_index};
-use cogzilla_lz4::decompress_into;
-use cogzilla_parquet::footer_tail_range;
 use cogzilla_pmtiles::{tile_id_to_zxy, zxy_to_tile_id};
 use cogzilla_proj::{CrsModel, lookup_epsg};
 use cogzilla_raster::{Affine2D, Bounds, SampleType};
@@ -258,15 +252,7 @@ use cogzilla_tms::{lookup_tms_or_err, tile_origin_span};
 use cogzilla_zarr::ZarrVersion;
 
 fn main() {
-    // 1. cogzilla-lz4: decompress a literal-only LZ4 block ("cogzilla")
-    let raw = b"cogzilla";
-    let mut lz4_block = vec![(raw.len() as u8) << 4];
-    lz4_block.extend_from_slice(raw);
-    let mut out = vec![0u8; raw.len()];
-    let n = decompress_into(&lz4_block, &mut out).expect("lz4 decompress");
-    assert_eq!(&out[..n], raw);
-
-    // 2. cogzilla-raster: core geometry & affine types
+    // 1. cogzilla-raster: core geometry & affine types
     let bounds = Bounds::new(-122.5, 37.5, -122.0, 38.0);
     assert!(bounds.width() > 0.0 && bounds.height() > 0.0);
     let affine = Affine2D::from_gdal([500_000.0, 10.0, 0.0, 4_200_000.0, 0.0, -10.0]);
@@ -274,29 +260,29 @@ fn main() {
     assert_eq!((x, y), (500_010.0, 4_199_980.0));
     assert_eq!(SampleType::Uint8.bytes_per_sample(), 1);
 
-    // 3. cogzilla-codec: zlib compression smoke
+    // 2. cogzilla-codec: zlib compression smoke
     let compressed = compress_zlib(b"cogzilla-codec-smoke-payload").expect("zlib compress");
     assert!(!compressed.is_empty());
 
-    // 4. cogzilla-proj: embedded PROJ-derived EPSG table + CRS transform
+    // 3. cogzilla-proj: embedded PROJ-derived EPSG table + CRS transform
     let utm = lookup_epsg(32610).expect("EPSG:32610 present in bundled table");
     assert_eq!(utm.code, 32610);
     let model = CrsModel::from_epsg(32610).expect("CrsModel::from_epsg(32610)");
     let (lon, lat) = model.to_lonlat_deg(551_000.0, 4_180_000.0);
     assert!((-123.0..=-122.0).contains(&lon) && (37.0..=38.5).contains(&lat));
 
-    // 5. cogzilla-tms: embedded morecantile-derived OGC TileMatrixSet 2.0 table
+    // 4. cogzilla-tms: embedded morecantile-derived OGC TileMatrixSet 2.0 table
     let tms = lookup_tms_or_err("WebMercatorQuad").expect("WebMercatorQuad TMS");
     let (ox, oy, span_x, span_y) =
         tile_origin_span(&tms.matrices[0], 0, 0).expect("zoom 0 tile span");
     assert!(span_x > 0.0 && span_y > 0.0 && ox < 0.0 && oy > 0.0);
 
-    // 6. cogzilla-kernel: embedded colormaps_all.bin catalog
+    // 5. cogzilla-kernel: embedded colormaps_all.bin catalog
     let idx = lookup_catalog_index("viridis").expect("viridis colormap in bundled catalog");
     let lut = catalog_lut(idx);
     assert_eq!(lut.rgb.len(), 256);
 
-    // 7. cogzilla-tiff: encode GeoTIFF RGBA and round-trip parse_cog + decode_tile
+    // 6. cogzilla-tiff: encode GeoTIFF RGBA and round-trip parse_cog + decode_tile
     let rgba = [100u8, 150, 200, 255].repeat(16 * 16);
     let tif = encode_geotiff_rgba(16, 16, &rgba, [-122.5, 37.5, -122.0, 38.0], 4326, false);
     let cog = parse_cog(&tif).expect("parse_cog round-trip");
@@ -308,18 +294,14 @@ fn main() {
         .expect("decode_tile");
     assert!(!decoded.bands.is_empty());
 
-    // 8. cogzilla-zarr: core version enum
+    // 7. cogzilla-zarr: core version enum
     assert_ne!(ZarrVersion::V2, ZarrVersion::V3);
 
-    // 9. cogzilla-parquet: footer range helper
-    let (start, len) = footer_tail_range(1024, 256);
-    assert_eq!((start, len), (768, 256));
-
-    // 10. cogzilla-pmtiles: Hilbert tile ID round-trip
+    // 8. cogzilla-pmtiles: Hilbert tile ID round-trip
     let tid = zxy_to_tile_id(10, 163, 395).expect("zxy_to_tile_id");
     assert_eq!(tile_id_to_zxy(tid).expect("tile_id_to_zxy"), (10, 163, 395));
 
-    println!("downstream smoke passed: all 10 core crates verified from unpacked .crate archives");
+    println!("downstream smoke passed: all 8 core crates verified from unpacked .crate archives");
 }
 """
     (downstream_dir / "src" / "main.rs").write_text(main_rs, encoding="utf-8")

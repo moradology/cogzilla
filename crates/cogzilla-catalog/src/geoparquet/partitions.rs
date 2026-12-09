@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cogzilla_io::{ByteStore, is_local_or_non_remote_uri};
-use cogzilla_parquet::{
+use mini_parquet::{
     GeoCrsState, GeoParquetSpatialIndex, PhysicalType, SPECULATIVE_FOOTER_BYTES,
     SpatialBoundEvidence, is_geoparquet_path, parse_footer_with_fetch,
 };

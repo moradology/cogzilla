@@ -1,6 +1,6 @@
 use super::*;
 use cogzilla_tiler::MemoryByteStore;
-use cogzilla_parquet::writer::{
+use mini_parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
     encode_wkb_bbox_polygon, write_geoparquet,
 };
@@ -411,7 +411,7 @@ async fn sample_patches_aoi_and_positive_fraction_filtering() {
 
 #[tokio::test]
 async fn read_catalog_scenes_recovers_null_bbox_row_from_wkb_geometry() {
-    use cogzilla_parquet::writer::{
+    use mini_parquet::writer::{
         ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
     };
 

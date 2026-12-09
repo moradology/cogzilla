@@ -828,10 +828,10 @@ mod geoparquet_conformance {
 
     use cogzilla_catalog::{GeoparquetCatalog, GeoparquetOptions, parse_iso_datetime_bounds_ns};
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_parquet::fixture::{
+    use mini_parquet::fixture::{
         FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
     };
-    use cogzilla_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+    use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
     struct StacRow<'a> {
         id: &'a str,
@@ -845,7 +845,7 @@ mod geoparquet_conformance {
     }
 
     fn uncompressed_page(num_values: usize, raw: &[u8]) -> (Vec<u8>, usize, usize) {
-        cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), raw, num_values, Encoding::Plain)
+        mini_parquet::writer::wrap_data_page_v1(raw.len(), raw, num_values, Encoding::Plain)
     }
 
     fn f64_page(vals: &[f64]) -> (Vec<u8>, usize, usize) {

@@ -1,8 +1,8 @@
 #[tokio::test]
 async fn zone_source_preserves_default_unknown_and_declared_geoparquet_crs_states() {
     use cogzilla_io::{IoError, MemoryByteStore};
-    use cogzilla_parquet::GeoCrsState;
-    use cogzilla_parquet::writer::{
+    use mini_parquet::GeoCrsState;
+    use mini_parquet::writer::{
         GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
         write_geoparquet,
     };

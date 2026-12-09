@@ -3,8 +3,8 @@ use super::test_parquet_builder::{
 };
 use super::*;
 use cogzilla_io::MemoryByteStore;
-use cogzilla_parquet::CompressionCodec;
-use cogzilla_parquet::writer::{
+use mini_parquet::CompressionCodec;
+use mini_parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
     write_geoparquet,
 };

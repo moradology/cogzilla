@@ -78,7 +78,7 @@ pub enum CatalogError {
     NotFound(String),
     #[cfg(feature = "parquet")]
     #[error("parquet error: {0}")]
-    Parquet(#[from] cogzilla_parquet::ParquetError),
+    Parquet(#[from] mini_parquet::ParquetError),
     #[error("codec error: {0}")]
     Codec(#[from] cogzilla_codec::CodecError),
     #[error("I/O error: {0}")]
@@ -95,11 +95,11 @@ impl CatalogError {
             Self::NotFound(_) => ErrorKind::NotFound,
             // A missing Parquet column in a catalog query is a bad request, not a missing resource.
             #[cfg(feature = "parquet")]
-            Self::Parquet(cogzilla_parquet::ParquetError::UnknownColumn { .. }) => {
+            Self::Parquet(mini_parquet::ParquetError::UnknownColumn { .. }) => {
                 ErrorKind::InvalidInput
             }
             #[cfg(feature = "parquet")]
-            Self::Parquet(err) => err.kind(),
+            Self::Parquet(err) => cogzilla_io::parquet_bridge::error_kind(err.kind()),
             Self::Codec(err) => match err {
                 cogzilla_codec::CodecError::Unsupported(_) => ErrorKind::Unsupported,
                 cogzilla_codec::CodecError::OutputLimitExceeded { .. } => ErrorKind::LimitExceeded,
@@ -113,7 +113,7 @@ impl CatalogError {
     /// catalog/mosaic scanning rather than being skipped.
     pub fn is_fatal(&self) -> bool {
         #[cfg(feature = "parquet")]
-        if matches!(self, Self::Parquet(cogzilla_parquet::ParquetError::Work(_))) {
+        if matches!(self, Self::Parquet(mini_parquet::ParquetError::Work(_))) {
             return true;
         }
         matches!(self, Self::Io(e) if e.is_fatal())

@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::Bytes;
-use cogzilla_parquet::{
+use mini_parquet::{
     BboxCols, DecodedColumn, FileMetaData, GeoCrs, GeoCrsState, GeoParquetMeta,
     GeoParquetSpatialIndex, LeafColumn, LogicalType, PARQUET_MAGIC, PhysicalType,
     SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence, parse_footer_with_fetch,
@@ -662,7 +662,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         &mut self,
         rg_idx: usize,
         leaf_indices: &[usize],
-        leases: &mut Vec<cogzilla_rt::WorkingMemoryLease>,
+        leases: &mut Vec<mini_parquet::work::WorkingMemoryLease>,
     ) -> Result<HashMap<usize, DecodedColumn>, IoError> {
         let probe = cogzilla_io::current_cancel_probe();
         probe.check()?;
@@ -672,13 +672,13 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         let reader = &mut self.reader;
         let (meta, tail, store) = (&reader.meta, &reader.tail, &reader.store);
         let (max_bytes, metrics) = (reader.max_zones_bytes, &mut reader.metrics);
-        let (cols, lease) = cogzilla_parquet::fetch_row_group_leaves_with_probe(
+        let (cols, lease) = mini_parquet::fetch_row_group_leaves_with_probe(
             meta,
             rg_idx,
             tail.file_size,
             leaf_indices,
-            store.decode_working_memory(),
-            &probe,
+            cogzilla_io::parquet_bridge::working_memory(store.decode_working_memory()).as_ref(),
+            &cogzilla_io::parquet_bridge::cancel_probe(probe),
             |ranges| async move {
                 let mut budget = cogzilla_io::ReadBudget {
                     max_bytes,
@@ -691,11 +691,13 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
                 res
             },
             |stage, e| match (stage, e) {
-                (_, cogzilla_parquet::ParquetError::Work(w)) => IoError::Work(w),
-                (cogzilla_parquet::RowGroupStage::Decode, other) => {
+                (_, mini_parquet::ParquetError::Work(w)) => {
+                    IoError::Work(cogzilla_io::parquet_bridge::work_error(w))
+                }
+                (mini_parquet::RowGroupStage::Decode, other) => {
                     IoError::InvalidZone(format!("GeoParquet decode error: {other}"))
                 }
-                (cogzilla_parquet::RowGroupStage::Plan, e) => IoError::InvalidZone(e.to_string()),
+                (mini_parquet::RowGroupStage::Plan, e) => IoError::InvalidZone(e.to_string()),
                 (_, other) => IoError::InvalidZone(other.to_string()),
             },
         )
@@ -877,7 +879,7 @@ fn decode_prop_values(
     n_rows: usize,
     strict_utf8: bool,
 ) -> Result<Vec<ZoneValue>, IoError> {
-    let map_err = |e: cogzilla_parquet::ParquetError| {
+    let map_err = |e: mini_parquet::ParquetError| {
         IoError::InvalidZone(format!(
             "GeoParquet column '{}' decode error: {e}",
             leaf.path.join(".")

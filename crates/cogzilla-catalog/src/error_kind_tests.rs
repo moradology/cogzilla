@@ -2,7 +2,7 @@ use super::*;
 use cogzilla_codec::CodecError;
 use cogzilla_io::IoError;
 #[cfg(feature = "parquet")]
-use cogzilla_parquet::ParquetError;
+use mini_parquet::ParquetError;
 
 #[test]
 fn catalog_error_kind_classifies_every_variant() {

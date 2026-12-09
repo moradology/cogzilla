@@ -456,7 +456,6 @@ jobs:
             -p cogzilla-codec \
             -p cogzilla-proj \
             -p cogzilla-kernel \
-            -p cogzilla-parquet \
             -p cogzilla-pmtiles \
             -p cogzilla-tiff \
             -p cogzilla-tms \

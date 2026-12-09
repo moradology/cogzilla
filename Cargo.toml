@@ -10,7 +10,6 @@ members = [
     "crates/cogzilla-kernel",
     "crates/cogzilla-gpu",
     "crates/cogzilla-io",
-    "crates/cogzilla-parquet",
     "crates/cogzilla-zarr",
     "crates/cogzilla-zonal",
     "crates/cogzilla-pmtiles",
@@ -47,7 +46,6 @@ allowlist = [
     "cogzilla-proj",
     # Layer 3
     "cogzilla-kernel",
-    "cogzilla-parquet",
     "cogzilla-pmtiles",
     "cogzilla-tiff",
     "cogzilla-tms",
@@ -81,7 +79,6 @@ standalone = [
     "cogzilla-codec",
     "cogzilla-proj",
     "cogzilla-kernel",
-    "cogzilla-parquet",
     "cogzilla-pmtiles",
     "cogzilla-tiff",
     "cogzilla-tms",
@@ -95,7 +92,6 @@ tiler-api = [
     "cogzilla-codec",
     "cogzilla-proj",
     "cogzilla-kernel",
-    "cogzilla-parquet",
     "cogzilla-pmtiles",
     "cogzilla-tiff",
     "cogzilla-tms",
@@ -114,7 +110,6 @@ cli = [
     "cogzilla-codec",
     "cogzilla-proj",
     "cogzilla-kernel",
-    "cogzilla-parquet",
     "cogzilla-pmtiles",
     "cogzilla-tiff",
     "cogzilla-tms",
@@ -152,7 +147,7 @@ cogzilla-tms = { version = "0.15.0", path = "crates/cogzilla-tms" }
 cogzilla-kernel = { version = "0.15.0", path = "crates/cogzilla-kernel", default-features = false }
 cogzilla-gpu = { version = "0.15.0", path = "crates/cogzilla-gpu" }
 cogzilla-io = { version = "0.15.0", path = "crates/cogzilla-io", default-features = false }
-cogzilla-parquet = { version = "0.15.0", path = "crates/cogzilla-parquet", default-features = false }
+mini-parquet = { git = "ssh://git@github.com/moradology/mini-parquet.git", branch = "main", default-features = false }
 cogzilla-zarr = { version = "0.15.0", path = "crates/cogzilla-zarr", default-features = false }
 cogzilla-zonal = { version = "0.15.0", path = "crates/cogzilla-zonal", default-features = false }
 cogzilla-pmtiles = { version = "0.15.0", path = "crates/cogzilla-pmtiles", default-features = false }
@@ -167,7 +162,6 @@ thiserror = "2"
 base64 = "0.22"
 bytes = "1"
 crc32fast = "1"
-snap = "1"
 libdeflater = "1.22"
 brotli = { version = "8", default-features = false, features = ["std"] }
 zstd-sys = "2"

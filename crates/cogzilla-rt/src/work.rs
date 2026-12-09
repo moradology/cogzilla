@@ -1,7 +1,7 @@
 //! Process-wide transient working-memory budgeting.
 //!
 //! Kept `std`-only with zero dependencies so every crate in the workspace (`cogzilla-io`,
-//! `cogzilla-kernel`, `cogzilla-zonal`, `cogzilla-zarr`, `cogzilla-parquet`, `cogzilla-tiler`,
+//! `cogzilla-kernel`, `cogzilla-zonal`, `cogzilla-zarr`, `mini-parquet`, `cogzilla-tiler`,
 //! `cogzilla-api`, `cogzilla-wasm`, `cogzilla-py`) can share one vocabulary for bounding transient
 //! allocations without depending on an async runtime.
 //!

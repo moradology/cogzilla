@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use cogzilla_parquet::{DecodedColumn, FileMetaData, PhysicalType, TypedValues};
+use mini_parquet::{DecodedColumn, FileMetaData, PhysicalType, TypedValues};
 use serde_json::Value;
 
 use crate::CatalogError;
@@ -84,9 +84,9 @@ pub(super) fn detect_asset_schema(meta: &FileMetaData) -> Result<AssetSchema, Ca
 
 pub(super) fn decode_datetime_intervals_column(
     dc: DecodedColumn,
-    leaf: &cogzilla_parquet::LeafColumn,
+    leaf: &mini_parquet::LeafColumn,
     n_rows: usize,
-) -> Result<Vec<Option<(i128, i128)>>, cogzilla_parquet::ParquetError> {
+) -> Result<Vec<Option<(i128, i128)>>, mini_parquet::ParquetError> {
     match dc.values {
         TypedValues::ByteArray(_) => {
             let strs = dc.into_flat_strings()?;
@@ -134,14 +134,14 @@ fn map_def_values<T>(
     dc: &DecodedColumn,
     vals: &[T],
     out: &mut Vec<RowValue>,
-    leaf: &cogzilla_parquet::LeafColumn,
+    leaf: &mini_parquet::LeafColumn,
     mut map: impl FnMut(&T) -> RowValue,
-) -> Result<(), cogzilla_parquet::ParquetError> {
+) -> Result<(), mini_parquet::ParquetError> {
     let mut vi = 0usize;
     for &d in &dc.def_levels {
         if d == dc.max_def_level {
             let v = vals.get(vi).ok_or_else(|| {
-                cogzilla_parquet::ParquetError::Format(format!(
+                mini_parquet::ParquetError::Format(format!(
                     "corrupt Parquet column {:?}: fewer non-null values than definition levels",
                     leaf.path.join(".")
                 ))
@@ -155,7 +155,7 @@ fn map_def_values<T>(
     Ok(())
 }
 
-pub(super) fn is_datetime_string_leaf(leaf: &cogzilla_parquet::LeafColumn) -> bool {
+pub(super) fn is_datetime_string_leaf(leaf: &mini_parquet::LeafColumn) -> bool {
     leaf.physical_type == PhysicalType::ByteArray
         && leaf.path.last().is_some_and(|name| name == "datetime" || name == "timestamp")
 }
@@ -165,12 +165,12 @@ pub(super) fn is_datetime_string_leaf(leaf: &cogzilla_parquet::LeafColumn) -> bo
 /// named `datetime` or `timestamp` are parsed as RFC 3339 [`RowValue::TimestampNs`].
 pub fn decoded_column_to_row_values_with_dt(
     dc: &DecodedColumn,
-    leaf: &cogzilla_parquet::LeafColumn,
+    leaf: &mini_parquet::LeafColumn,
     n_rows: usize,
     parse_dt_strings: bool,
-) -> Result<Vec<RowValue>, cogzilla_parquet::ParquetError> {
+) -> Result<Vec<RowValue>, mini_parquet::ParquetError> {
     if leaf.is_decimal() {
-        return Err(cogzilla_parquet::ParquetError::Unsupported(format!(
+        return Err(mini_parquet::ParquetError::Unsupported(format!(
             "CQL2 DECIMAL operand {:?}",
             leaf.path.join(".")
         )));
@@ -178,7 +178,7 @@ pub fn decoded_column_to_row_values_with_dt(
     let cap = n_rows.max(dc.def_levels.len());
     let mut out = Vec::new();
     out.try_reserve_exact(cap).map_err(|_| {
-        cogzilla_parquet::ParquetError::Format(format!(
+        mini_parquet::ParquetError::Format(format!(
             "cannot allocate {cap} row values for column {:?}",
             leaf.path.join(".")
         ))
@@ -230,9 +230,9 @@ pub fn decoded_column_to_row_values_with_dt(
 
 pub(super) fn decoded_column_to_row_values(
     dc: &DecodedColumn,
-    leaf: &cogzilla_parquet::LeafColumn,
+    leaf: &mini_parquet::LeafColumn,
     n_rows: usize,
-) -> Result<Vec<RowValue>, cogzilla_parquet::ParquetError> {
+) -> Result<Vec<RowValue>, mini_parquet::ParquetError> {
     decoded_column_to_row_values_with_dt(dc, leaf, n_rows, false)
 }
 

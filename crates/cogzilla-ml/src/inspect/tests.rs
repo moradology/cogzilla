@@ -1,6 +1,6 @@
 use super::*;
 use cogzilla_tiler::MemoryByteStore;
-use cogzilla_parquet::writer::{
+use mini_parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
     encode_wkb_bbox_polygon, write_geoparquet,
 };

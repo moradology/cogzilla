@@ -137,6 +137,8 @@ pub mod fork_safe;
 #[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod limiter;
+#[cfg(feature = "parquet")]
+pub mod parquet_bridge;
 #[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod proj_grids;

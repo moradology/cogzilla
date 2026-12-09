@@ -62,7 +62,7 @@ full-codecs = [
     "cogzilla-zarr?/brotli",
     "cogzilla-zarr?/pcodec",
     "cogzilla-catalog?/brotli",
-    "cogzilla-parquet?/brotli",
+    "mini-parquet?/brotli",
 ]
 native-io = [
     "cogzilla-io/native-io",
@@ -83,7 +83,7 @@ mozjpeg = ["cogzilla-kernel/mozjpeg"]
 gpu = ["dep:cogzilla-gpu", "dep:tokio", "dep:tracing", "dep:ahash", "expr-vm"]
 polygon-stats = ["dep:cogzilla-zonal", "vector", "expr-vm"]
 zonal = ["polygon-stats"]
-parquet = ["dep:cogzilla-parquet", "cogzilla-catalog?/parquet"]
+parquet = ["dep:mini-parquet", "cogzilla-io/parquet", "cogzilla-catalog?/parquet"]
 zones = ["dep:cogzilla-catalog", "cogzilla-catalog/zones", "parquet", "zonal", "cogzilla-proj/projjson"]
 browser-parquet = ["parquet", "dep:cogzilla-catalog", "cogzilla-catalog/browser-parquet"]
 zarr = ["dep:cogzilla-zarr", "expr-vm", "writer"]
@@ -102,7 +102,7 @@ cogzilla-tms.workspace = true
 cogzilla-kernel.workspace = true
 cogzilla-io.workspace = true
 cogzilla-catalog = { workspace = true, optional = true }
-cogzilla-parquet = { workspace = true, optional = true }
+mini-parquet = { workspace = true, optional = true }
 cogzilla-pmtiles = { workspace = true, optional = true }
 cogzilla-zonal = { workspace = true, optional = true }
 cogzilla-zarr = { workspace = true, optional = true }

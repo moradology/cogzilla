@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 #[cfg(feature = "parquet")]
-use cogzilla_parquet::{ColumnOrder, ColumnStats, FileMetaData, LeafColumn, PhysicalType, RowGroupMetaData, TimeUnit};
+use mini_parquet::{ColumnOrder, ColumnStats, FileMetaData, LeafColumn, PhysicalType, RowGroupMetaData, TimeUnit};
 use serde_json::Value;
 
 use crate::CatalogError;

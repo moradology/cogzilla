@@ -1,5 +1,5 @@
 use super::*;
-use cogzilla_parquet::{LeafColumn, LogicalType, TimeUnit};
+use mini_parquet::{LeafColumn, LogicalType, TimeUnit};
 use serde_json::json;
 
 fn make_leaf(
@@ -398,7 +398,7 @@ fn decoded_column_to_row_values_covers_all_types_nulls_and_padding() {
     let raw =
         DecodedColumn { values: TypedValues::Int32(vec![125]), def_levels: vec![1], ..dc_i32.clone() };
     let err = decoded_column_to_row_values(&raw, &decimal, 1).unwrap_err();
-    assert!(matches!(err, cogzilla_parquet::ParquetError::Unsupported(msg) if msg.contains("DECIMAL")));
+    assert!(matches!(err, mini_parquet::ParquetError::Unsupported(msg) if msg.contains("DECIMAL")));
 
     let unsigned = make_leaf(
         0,

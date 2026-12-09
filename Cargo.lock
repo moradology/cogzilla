@@ -709,7 +709,6 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-io",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-pgstac",
  "cogzilla-pmtiles",
  "cogzilla-proj",
@@ -725,6 +724,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "libdeflater",
+ "mini-parquet",
  "serde",
  "serde_json",
  "tempfile",
@@ -743,12 +743,12 @@ dependencies = [
  "bytes",
  "cogzilla-codec",
  "cogzilla-io",
- "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
  "cogzilla-zonal",
  "futures-util",
+ "mini-parquet",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -813,6 +813,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "js-sys",
+ "mini-parquet",
  "parking_lot",
  "quick-xml",
  "reqwest",
@@ -868,28 +869,16 @@ version = "0.15.0"
 dependencies = [
  "bytes",
  "clap",
- "cogzilla-parquet",
  "cogzilla-tiff",
  "cogzilla-tiler",
  "futures-util",
+ "mini-parquet",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "cogzilla-parquet"
-version = "0.15.0"
-dependencies = [
- "cogzilla-codec",
- "cogzilla-raster",
- "cogzilla-rt",
- "serde_json",
- "snap",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -976,7 +965,6 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-io",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-pgstac",
  "cogzilla-pmtiles",
  "cogzilla-proj",
@@ -992,6 +980,7 @@ dependencies = [
  "insta",
  "libdeflater",
  "mimalloc",
+ "mini-parquet",
  "reqwest",
  "serde_json",
  "tokio",
@@ -1023,7 +1012,6 @@ dependencies = [
  "cogzilla-gpu",
  "cogzilla-io",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-pmtiles",
  "cogzilla-proj",
  "cogzilla-raster",
@@ -1035,6 +1023,7 @@ dependencies = [
  "dashmap",
  "futures-util",
  "half",
+ "mini-parquet",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
@@ -2736,6 +2725,19 @@ name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
+
+[[package]]
+name = "mini-parquet"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/mini-parquet.git?branch=main#29ce31d497545eb6e8cebbba45f998391f74d631"
+dependencies = [
+ "brotli",
+ "flate2",
+ "ruzstd 0.9.1",
+ "serde_json",
+ "snap",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "minicov"

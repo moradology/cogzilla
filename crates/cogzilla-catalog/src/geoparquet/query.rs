@@ -3,7 +3,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use cogzilla_io::ByteStore;
-use cogzilla_parquet::SpatialBoundEvidence;
+use mini_parquet::SpatialBoundEvidence;
 use crate::coverage::{
     Coverage, Polygon, SampleGrid, WkbDecodeError, decode_wkb_with_edges, walk_catalog_wkb,
 };
@@ -239,7 +239,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
     let mut scenes = Vec::new();
     let probe = cogzilla_io::current_cancel_probe();
     for (rg_idx, rg) in part.meta.row_groups.iter().enumerate() {
-        probe.check().map_err(cogzilla_parquet::ParquetError::from)?;
+        cogzilla_io::parquet_bridge::check_cancelled(&probe)?;
         if let Some(qb) = query_bbox
             && part.rg_bounds[rg_idx].can_prune_for_query(qb)
         {
@@ -384,15 +384,15 @@ async fn read_and_decode_row_group<S: ByteStore>(
     rg_idx: usize,
     leaves: &[usize],
     concurrency: usize,
-) -> Result<(HashMap<usize, cogzilla_parquet::DecodedColumn>, cogzilla_rt::WorkingMemoryLease), CatalogError> {
+) -> Result<(HashMap<usize, mini_parquet::DecodedColumn>, mini_parquet::work::WorkingMemoryLease), CatalogError> {
     let probe = cogzilla_io::current_cancel_probe();
-    cogzilla_parquet::fetch_row_group_leaves_with_probe(
+    mini_parquet::fetch_row_group_leaves_with_probe(
         &part.meta,
         rg_idx,
         part.tail.file_size,
         leaves,
-        io.decode_working_memory(),
-        &probe,
+        cogzilla_io::parquet_bridge::working_memory(io.decode_working_memory()).as_ref(),
+        &cogzilla_io::parquet_bridge::cancel_probe(probe),
         |ranges| async move { part.read_ranges(io, &ranges, concurrency).await },
         |_, e| CatalogError::from(e),
     )
@@ -404,8 +404,8 @@ async fn read_and_decode_row_group<S: ByteStore>(
 /// When `expected_rows` is `None`, all 4 bbox columns must be present and share identical length;
 /// when `Some(n)`, missing columns fall back to `None` entries and lengths are bounded to `n`.
 fn extract_row_bboxes(
-    cols: &mut HashMap<usize, cogzilla_parquet::DecodedColumn>,
-    bb: cogzilla_parquet::BboxCols,
+    cols: &mut HashMap<usize, mini_parquet::DecodedColumn>,
+    bb: mini_parquet::BboxCols,
     expected_rows: Option<usize>,
     uri: &str,
     rg_idx: usize,
@@ -687,7 +687,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 params.cql_filter,
             );
             for rg_idx in rg_indices {
-                probe.check().map_err(cogzilla_parquet::ParquetError::from)?;
+                cogzilla_io::parquet_bridge::check_cancelled(&probe)?;
                 let rows = self
                     .scan_row_group(epoch, part_idx, &part, rg_idx, params)
                     .await?;
@@ -808,7 +808,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             Err(e) => return Err(e),
         };
 
-        let parse_err = |e: cogzilla_parquet::ParquetError| CatalogError::BadRequest(e.to_string());
+        let parse_err = |e: mini_parquet::ParquetError| CatalogError::BadRequest(e.to_string());
 
         // Pre-decode CQL2 extra property columns into RowValues (before removing bbox/asset leaves)
         let mut cql_cols: HashMap<String, Vec<RowValue>> = HashMap::new();

@@ -1,13 +1,13 @@
 use super::*;
 use cogzilla_io::MemoryByteStore;
-use cogzilla_parquet::fixture::{
+use mini_parquet::fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
-use cogzilla_parquet::writer::{
+use mini_parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
     encode_wkb_bbox_polygon, encode_wkb_point, write_geoparquet,
 };
-use cogzilla_parquet::{CompressionCodec, Encoding, Repetition};
+use mini_parquet::{CompressionCodec, Encoding, Repetition};
 
 fn encode_wkb_rect(bb: [f64; 4]) -> Vec<u8> {
     encode_wkb_bbox_polygon(bb)
@@ -26,7 +26,7 @@ fn build_custom_zonal_geoparquet(
                       path: &[&str],
                       raw: &[u8],
                       min_max: Option<(Vec<u8>, Vec<u8>)>| {
-        let (pg, uncomp, comp) = cogzilla_parquet::writer::wrap_data_page_v1(
+        let (pg, uncomp, comp) = mini_parquet::writer::wrap_data_page_v1(
             raw.len(),
             raw,
             1,
@@ -404,7 +404,7 @@ fn build_two_rg_large_zonal_geoparquet(
         ..GeoParquetV11Spec::default()
     };
     let opts = ParquetWriterOptions {
-        compression: cogzilla_parquet::CompressionCodec::Uncompressed,
+        compression: mini_parquet::CompressionCodec::Uncompressed,
         row_group_size: 1,
         ..ParquetWriterOptions::default()
     };

@@ -59,7 +59,7 @@ FRONTEND_CRATES = (
 )
 ALLOWED_FRONTEND_DEPS = frozenset({"cogzilla-api", "cogzilla-tiler", "cogzilla-pgstac"})
 # `cogzilla-ml` is a standalone CLI that writes GeoParquet/GeoTIFF directly (L1 format writers).
-FRONTEND_EXTRA_DEPS = {"cogzilla-ml": frozenset({"cogzilla-parquet", "cogzilla-tiff"})}
+FRONTEND_EXTRA_DEPS = {"cogzilla-ml": frozenset({"cogzilla-tiff"})}
 
 FN_HEAD_RE = re.compile(
     r"(?m)^[ \t]*(?P<vis>pub(?:\s*\([^)]*\))?\s+)?"

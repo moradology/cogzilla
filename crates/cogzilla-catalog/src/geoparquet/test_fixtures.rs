@@ -1,10 +1,10 @@
-use cogzilla_parquet::fixture::{
+use mini_parquet::fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
-use cogzilla_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
 pub(super) fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
-    cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
+    mini_parquet::writer::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
 }
 
 fn wrap_zstd_v1(num_values: usize, raw: &[u8]) -> (Vec<u8>, usize, usize) {

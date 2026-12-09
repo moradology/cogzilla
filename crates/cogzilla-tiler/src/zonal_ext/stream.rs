@@ -255,17 +255,17 @@ fn validate_geoparquet_projjson(
 }
 
 fn resolve_geoparquet_crs(
-    crs_state: &cogzilla_parquet::GeoCrsState,
+    crs_state: &mini_parquet::GeoCrsState,
 ) -> Result<Option<CrsModel>, TilerError> {
     let geo_crs = match crs_state {
-        cogzilla_parquet::GeoCrsState::DefaultCrs84 => return Ok(None),
-        cogzilla_parquet::GeoCrsState::Unknown => {
+        mini_parquet::GeoCrsState::DefaultCrs84 => return Ok(None),
+        mini_parquet::GeoCrsState::Unknown => {
             return Err(TilerError::BadRequest(
                 "GeoParquet geometry column declares an unknown CRS (\"crs\": null); specify coord_crs"
                     .into(),
             ));
         }
-        cogzilla_parquet::GeoCrsState::Declared(geo_crs) => geo_crs,
+        mini_parquet::GeoCrsState::Declared(geo_crs) => geo_crs,
     };
     if geo_crs
         .authority
