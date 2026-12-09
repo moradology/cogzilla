@@ -10,7 +10,8 @@ pub(crate) struct StreamingLzw {
     bits: u32,
     count: u32,
     phrase: Vec<u8>,
-    pub(crate) ended: bool,
+    needs_clear: bool,
+    ended: bool,
 }
 
 impl StreamingLzw {
@@ -22,6 +23,7 @@ impl StreamingLzw {
             bits: 0,
             count: 0,
             phrase: Vec::new(),
+            needs_clear: true,
             ended: false,
         }
     }
@@ -33,7 +35,7 @@ impl StreamingLzw {
     ) -> Result<(), CodecError> {
         for &byte in input {
             if self.ended {
-                return Err(CodecError::Lzw("trailing bytes after EOI"));
+                break;
             }
             self.bits = (self.bits << 8) | u32::from(byte);
             self.count += 8;
@@ -43,8 +45,12 @@ impl StreamingLzw {
             self.count -= self.cursor.code_bits;
             let code = (self.bits >> self.count) as u16;
             self.bits &= (1 << self.count) - 1;
+            if self.needs_clear && code != CLEAR_CODE {
+                return Err(CodecError::Lzw("missing initial CLEAR"));
+            }
             match code {
                 CLEAR_CODE => {
+                    self.needs_clear = false;
                     self.cursor = DictionaryCursor::reset();
                     self.previous = None;
                 }

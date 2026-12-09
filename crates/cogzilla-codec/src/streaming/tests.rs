@@ -120,7 +120,10 @@ fn assert_parity(
             rows += batch.row_count;
         }
         if bypass || spec.compression == StreamingCompression::Raw {
-            assert_eq!(rows as usize, ((idx * chunk_size + chunk.len()) / stride));
+            assert_eq!(
+                rows as usize,
+                ((idx * chunk_size + chunk.len()) / stride).min(spec.height as usize)
+            );
         }
     }
     decoder.finish().unwrap();
@@ -191,44 +194,160 @@ fn chunked_rows_match_whole_block_bit_for_bit() {
 }
 
 #[test]
-fn missing_end_trailing_bytes_and_output_overrun_fail() {
+fn short_output_and_decompressed_overrun_fail() {
     for &(_, codec) in CODECS {
         let spec = spec(codec);
         let bytes = encoded_bytes((spec.width * spec.height) as usize);
-        for bypass in [false, true] {
-            let encoded = if bypass {
-                bytes.clone()
-            } else {
-                compress(codec, &bytes)
-            };
-            let push = |decoder: &mut StreamingBlockDecoder, chunk: &[u8]| {
-                if bypass {
-                    decoder.push_raw_decompressed(chunk)
-                } else {
-                    decoder.push_compressed(chunk)
-                }
-            };
-            let mut short = StreamingBlockDecoder::new(spec).unwrap();
-            push(&mut short, &encoded[..encoded.len() - 1]).unwrap();
-            assert!(short.finish().is_err());
-            for split in [false, true] {
+        let mut short = StreamingBlockDecoder::new(spec).unwrap();
+        short.push_compressed(&compress(codec, &bytes[1..])).ok();
+        assert!(short.finish().is_err());
+        let extra = [bytes.as_slice(), &[0]].concat();
+        let mut bypass = StreamingBlockDecoder::new(spec).unwrap();
+        assert!(bypass.push_raw_decompressed(&extra).is_err());
+        assert!(bypass.finish().is_err());
+        if codec != StreamingCompression::Raw {
+            let mut dec = StreamingBlockDecoder::new(spec).unwrap();
+            assert!(dec.push_compressed(&compress(codec, &extra)).is_err());
+            assert!(dec.finish().is_err());
+        }
+    }
+}
+
+#[test]
+fn trailing_padding_matches_whole_block_in_same_or_later_push() {
+    for &(codec, compression) in CODECS {
+        let spec = spec(compression);
+        let raw = encoded_bytes((spec.width * spec.height) as usize);
+        let mut encoded = compress(compression, &raw);
+        let split = encoded.len();
+        encoded.extend([0xff; 40]);
+        if compression == StreamingCompression::Zstd {
+            for chunk_size in [encoded.len(), split] {
                 let mut dec = StreamingBlockDecoder::new(spec).unwrap();
-                if split {
-                    push(&mut dec, &encoded).unwrap();
-                    assert!(push(&mut dec, &[0]).is_err());
-                } else {
-                    assert!(push(&mut dec, &[encoded.as_slice(), &[0]].concat()).is_err());
-                }
-                assert!(dec.finish().is_err());
+                assert!(
+                    encoded
+                        .chunks(chunk_size)
+                        .try_for_each(|chunk| dec.push_compressed(chunk).map(drop))
+                        .is_err()
+                );
+            }
+        } else {
+            let expected = decode_block(
+                &encoded,
+                &whole_layout(spec, codec),
+                &BlockDecodeOptions::new(spec.height),
+            )
+            .unwrap();
+            for chunk_size in [encoded.len(), split, 1] {
+                assert_parity(spec, &encoded, false, &expected, chunk_size);
             }
         }
-        let extra = compress(codec, &[bytes.as_slice(), &[0]].concat());
-        assert!(
-            StreamingBlockDecoder::new(spec)
-                .unwrap()
-                .push_compressed(&extra)
-                .is_err()
-        );
+    }
+}
+
+#[test]
+fn lzw_requires_initial_clear_and_accepts_exact_output_without_eoi() {
+    let spec = StreamingBlockSpec {
+        width: 1,
+        height: 1,
+        ..spec(StreamingCompression::Lzw)
+    };
+    // MSB-first 9-bit codes: literal 65 without CLEAR, then separately CLEAR + literal 65.
+    let mut dec = StreamingBlockDecoder::new(spec).unwrap();
+    dec.push_compressed(&[0x20]).unwrap();
+    assert!(matches!(
+        dec.push_compressed(&[0x80]),
+        Err(CodecError::Lzw(_))
+    ));
+    let encoded = [0x80, 0x10, 0x40];
+    let expected = decode_block(
+        &encoded,
+        &whole_layout(spec, Compression::Lzw),
+        &BlockDecodeOptions::new(1),
+    )
+    .unwrap();
+    assert_parity(spec, &encoded, false, &expected, 1);
+}
+
+#[cfg(feature = "deflate")]
+#[test]
+fn raw_deflate_accepts_split_header_and_trailing_bytes() {
+    use std::io::Write;
+    let spec = spec(StreamingCompression::Deflate);
+    let raw = encoded_bytes((spec.width * spec.height) as usize);
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&raw).unwrap();
+    let mut encoded = encoder.finish().unwrap();
+    let split = encoded.len();
+    encoded.extend_from_slice(&[0xfe, 0xff]);
+    let expected = decode_block(
+        &encoded,
+        &whole_layout(spec, Compression::Deflate),
+        &BlockDecodeOptions::new(spec.height),
+    )
+    .unwrap();
+    for chunk_size in [1, split, encoded.len()] {
+        assert_parity(spec, &encoded, false, &expected, chunk_size);
+    }
+    let wrapped = compress(spec.compression, &raw);
+    let mut dec = StreamingBlockDecoder::new(spec).unwrap();
+    dec.push_compressed(&wrapped[..wrapped.len() - 1]).unwrap();
+    assert!(dec.finish().is_err());
+}
+
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_bounds_large_windows_before_initializing_tiny_tiles() {
+    let spec = StreamingBlockSpec {
+        width: 3,
+        height: 1,
+        ..spec(StreamingCompression::Zstd)
+    };
+    let expected = decode_block(
+        &[42; 3],
+        &whole_layout(spec, Compression::None),
+        &BlockDecodeOptions::new(1),
+    )
+    .unwrap();
+    // Unknown content size, 2 MiB, 8 MiB and 128 MiB advertised windows, final RLE block.
+    for descriptor in [11 << 3, 13 << 3, 17 << 3] {
+        let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, descriptor, 27, 0, 0, 42];
+        assert_parity(spec, &frame, false, &expected, 1);
+    }
+    // Single-segment frames use their declared content size as their window.
+    for size in [1024u32, 1025, 128 << 20] {
+        let header = [&[0x28, 0xb5, 0x2f, 0xfd, 0xa0][..], &size.to_le_bytes()].concat();
+        let mut dec = StreamingBlockDecoder::new(spec).unwrap();
+        if size == 1024 {
+            assert!(matches!(
+                dec.push_compressed(&header),
+                Err(CodecError::SizeMismatch {
+                    expected: 3,
+                    got: 1024
+                })
+            ));
+        } else {
+            assert!(matches!(
+                dec.push_compressed(&header),
+                Err(CodecError::ZstdHeader(_))
+            ));
+        }
+    }
+}
+
+#[cfg(not(all(feature = "deflate", feature = "zstd")))]
+#[test]
+fn disabled_compression_fails_at_construction() {
+    for codec in [
+        #[cfg(not(feature = "deflate"))]
+        StreamingCompression::Deflate,
+        #[cfg(not(feature = "zstd"))]
+        StreamingCompression::Zstd,
+    ] {
+        assert!(matches!(
+            StreamingBlockDecoder::new(spec(codec)),
+            Err(CodecError::Unsupported(_))
+        ));
     }
 }
 
@@ -298,7 +417,7 @@ fn bypass_requires_no_compressor_and_rejects_mixed_input() {
     let spec = StreamingBlockSpec {
         width: 1,
         height: 2,
-        ..spec(StreamingCompression::Deflate)
+        ..spec(StreamingCompression::Lzw)
     };
     let mut dec = StreamingBlockDecoder::new(spec).unwrap();
     assert!(dec.push_compressed(&[]).unwrap().is_none());

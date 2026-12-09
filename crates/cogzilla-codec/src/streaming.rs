@@ -57,6 +57,8 @@ pub struct StreamingRowBatch {
 
 enum Input {
     Unstarted,
+    #[cfg(feature = "deflate")]
+    DeflateHeader(Option<u8>),
     Bypass,
     Raw,
     Lzw(StreamingLzw),
@@ -67,22 +69,16 @@ enum Input {
 }
 
 impl Input {
-    fn compressed(codec: StreamingCompression, _expected: usize) -> Result<Self, CodecError> {
+    fn compressed(codec: StreamingCompression, _expected: usize) -> Self {
         match codec {
-            StreamingCompression::Raw => Ok(Self::Raw),
-            StreamingCompression::Lzw => Ok(Self::Lzw(StreamingLzw::new())),
+            StreamingCompression::Raw => Self::Raw,
+            StreamingCompression::Lzw => Self::Lzw(StreamingLzw::new()),
             #[cfg(feature = "deflate")]
-            StreamingCompression::Deflate => {
-                Ok(Self::Deflate(flate2::Decompress::new(true), false))
-            }
+            StreamingCompression::Deflate => Self::DeflateHeader(None),
             #[cfg(feature = "zstd")]
-            StreamingCompression::Zstd => {
-                Ok(Self::Zstd(Box::new(zstd::ZstdStream::new(_expected))))
-            }
+            StreamingCompression::Zstd => Self::Zstd(Box::new(zstd::ZstdStream::new(_expected))),
             #[cfg(not(all(feature = "deflate", feature = "zstd")))]
-            other => Err(CodecError::Unsupported(format!(
-                "streaming {other:?} feature disabled"
-            ))),
+            _ => unreachable!("disabled codec rejected at construction"),
         }
     }
 }
@@ -114,6 +110,22 @@ impl std::fmt::Debug for StreamingBlockDecoder {
 
 impl StreamingBlockDecoder {
     pub fn new(spec: StreamingBlockSpec) -> Result<Self, CodecError> {
+        #[cfg(not(all(feature = "deflate", feature = "zstd")))]
+        match spec.compression {
+            #[cfg(not(feature = "deflate"))]
+            StreamingCompression::Deflate => {
+                return Err(CodecError::Unsupported(
+                    "streaming Deflate feature disabled".into(),
+                ));
+            }
+            #[cfg(not(feature = "zstd"))]
+            StreamingCompression::Zstd => {
+                return Err(CodecError::Unsupported(
+                    "streaming Zstd feature disabled".into(),
+                ));
+            }
+            _ => {}
+        }
         let bands = usize::from(spec.samples_per_pixel);
         if spec.sample_type == SampleType::Bool || spec.width == 0 || spec.height == 0 || bands == 0
         {
@@ -167,7 +179,7 @@ impl StreamingBlockDecoder {
         })
     }
 
-    /// Feed a fragment of the compressed block (zlib wrapper for both TIFF DEFLATE tags).
+    /// Feed a fragment of the compressed block (zlib-wrapped or raw for DEFLATE).
     pub fn push_compressed(
         &mut self,
         chunk: &[u8],
@@ -202,7 +214,7 @@ impl StreamingBlockDecoder {
             self.input = if bypass {
                 Input::Bypass
             } else {
-                Input::compressed(self.codec, self.expected)?
+                Input::compressed(self.codec, self.expected)
             };
         }
         if bypass != matches!(self.input, Input::Bypass) {
@@ -211,6 +223,7 @@ impl StreamingBlockDecoder {
             ));
         }
         let consumed = self.row as usize * self.stride;
+        let remaining = self.expected - consumed - self.pending.len();
         let mut emit = |bytes: &[u8]| {
             let got = (consumed + self.pending.len()).saturating_add(bytes.len());
             if got > self.expected {
@@ -223,7 +236,30 @@ impl StreamingBlockDecoder {
             Ok(())
         };
         match &mut self.input {
-            Input::Bypass | Input::Raw => emit(chunk)?,
+            Input::Bypass => emit(chunk)?,
+            Input::Raw => emit(&chunk[..chunk.len().min(remaining)])?,
+            #[cfg(feature = "deflate")]
+            Input::DeflateHeader(first) => {
+                let (cmf, rest) = match first.take() {
+                    Some(cmf) => (cmf, chunk),
+                    None => (chunk[0], &chunk[1..]),
+                };
+                if let Some((&flg, rest)) = rest.split_first() {
+                    let header = [cmf, flg];
+                    // RFC 1950 CM, CINFO and FCHECK. TIFF supplies no preset dictionary.
+                    let wrapped = cmf & 15 == 8
+                        && cmf >> 4 <= 7
+                        && flg & 32 == 0
+                        && u16::from_be_bytes(header).is_multiple_of(31);
+                    let mut inflater = flate2::Decompress::new(wrapped);
+                    let mut ended = false;
+                    inflate(&mut inflater, &mut ended, &header, &mut emit)?;
+                    inflate(&mut inflater, &mut ended, rest, emit)?;
+                    self.input = Input::Deflate(inflater, ended);
+                } else {
+                    *first = Some(cmf);
+                }
+            }
             Input::Lzw(lzw) => lzw.push(chunk, emit)?,
             #[cfg(feature = "deflate")]
             Input::Deflate(inflater, ended) => inflate(inflater, ended, chunk, emit)?,
@@ -254,7 +290,7 @@ impl StreamingBlockDecoder {
         Ok(batch)
     }
 
-    /// Verify the exact decoded length and the codec end marker, consuming this decoder.
+    /// Verify the exact decoded length and any required codec end marker, consuming this decoder.
     pub fn finish(self) -> Result<(), CodecError> {
         if self.failed {
             return Err(CodecError::Unsupported(
@@ -269,9 +305,8 @@ impl StreamingBlockDecoder {
             });
         }
         match self.input {
-            Input::Lzw(state) if !state.ended => Err(CodecError::Lzw("missing EOI")),
             #[cfg(feature = "deflate")]
-            Input::Deflate(_, false) => Err(CodecError::Deflate("truncated zlib stream".into())),
+            Input::Deflate(_, false) => Err(CodecError::Deflate("truncated deflate stream".into())),
             #[cfg(feature = "zstd")]
             Input::Zstd(state) if !state.ended() => Err(CodecError::ZstdHeader("truncated frame")),
             _ => Ok(()),
@@ -287,12 +322,7 @@ fn inflate(
     mut emit: impl FnMut(&[u8]) -> Result<(), CodecError>,
 ) -> Result<(), CodecError> {
     let mut buf = [0; 8192];
-    loop {
-        if *ended {
-            return Err(CodecError::Deflate(
-                "trailing bytes after zlib stream".into(),
-            ));
-        }
+    while !*ended {
         let (before_in, before_out) = (inflater.total_in(), inflater.total_out());
         let status = inflater
             .decompress(chunk, &mut buf, flate2::FlushDecompress::None)
@@ -302,11 +332,12 @@ fn inflate(
         chunk = &chunk[read..];
         emit(&buf[..written])?;
         *ended = status == flate2::Status::StreamEnd;
-        if chunk.is_empty() && (*ended || written < buf.len()) {
+        if *ended || (chunk.is_empty() && written < buf.len()) {
             return Ok(());
         }
         if read == 0 && written == 0 {
             return Err(CodecError::Deflate("inflate made no progress".into()));
         }
     }
+    Ok(())
 }

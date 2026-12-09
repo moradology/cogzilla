@@ -26,8 +26,14 @@ enum Stage {
 
 impl ZstdStream {
     pub(super) fn new(expected: usize) -> Self {
+        let mut decoder = FrameDecoder::new();
+        decoder.set_max_window_size(
+            expected
+                .next_power_of_two()
+                .clamp(1024, crate::MAX_DECODED_TILE_BYTES) as u64,
+        );
         Self {
-            decoder: FrameDecoder::new(),
+            decoder,
             pending: Vec::new(),
             expected,
             checksum: false,
@@ -68,6 +74,14 @@ impl ZstdStream {
                     self.stage = Stage::Header(crate::zstd_frame_header_len(desc));
                 }
                 Stage::Header(_) => {
+                    if self.pending[4] & 0x20 == 0 {
+                        // Some TIFF writers advertise their compressor window even for tiny tiles.
+                        // No match can reach farther back than the entire decoded tile. Encode
+                        // our power-of-two cap with a zero mantissa in the staged header.
+                        let max_descriptor =
+                            ((self.decoder.max_window_size().ilog2() - 10) << 3) as u8;
+                        self.pending[5] = self.pending[5].min(max_descriptor);
+                    }
                     self.decoder.init(self.pending.as_slice()).map_err(|_| {
                         CodecError::ZstdHeader("invalid or unsupported frame header")
                     })?;
