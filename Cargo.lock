@@ -1095,6 +1095,7 @@ dependencies = [
  "tokio",
  "tracing",
  "twox-hash",
+ "zarr-virtual",
 ]
 
 [[package]]
@@ -3774,6 +3775,9 @@ name = "ruzstd"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "ruzstd"
@@ -5271,6 +5275,18 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
+]
+
+[[package]]
+name = "zarr-virtual"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/zarr-virtual.git?branch=main#d730b970a0ce45ddab07abee3ac6f574e4fec4e1"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "ruzstd 0.8.3",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

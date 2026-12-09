@@ -158,6 +158,7 @@ pub mod sharding;
 pub mod store;
 pub(crate) mod temporal;
 mod validity;
+mod virtual_bridge;
 pub mod virtual_store;
 
 #[cfg(test)]

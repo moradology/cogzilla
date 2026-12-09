@@ -136,6 +136,7 @@ needless_range_loop = "allow"
 # Extracted external crates (moradology/*).
 isoline = { git = "ssh://git@github.com/moradology/isoline.git", branch = "main" }
 cmaps = { git = "ssh://git@github.com/moradology/cmaps.git", branch = "main" }
+zarr-virtual = { git = "ssh://git@github.com/moradology/zarr-virtual.git", branch = "main" }
 rastermath = { git = "ssh://git@github.com/moradology/rastermath.git", branch = "main" }
 # Internal publishable workspace crates (lockstep version with [workspace.package]).
 # Crates with default features set `default-features = false` here so members can
