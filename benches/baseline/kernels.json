@@ -1,0 +1,122 @@
+[
+  {
+    "schema_version": 1,
+    "benchmark_id": "BM-21-svf-nodata-aware-control",
+    "group": "kernels",
+    "metric": "median_us",
+    "value": 693.334,
+    "unit": "us",
+    "deterministic": false,
+    "commit": "cfe244eb03ed1c6cede4a167d0045bd9f3f77911-dirty",
+    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "build_flags": "profile=release opt-level=3 -C target-cpu=native"
+  },
+  {
+    "schema_version": 1,
+    "benchmark_id": "BM-21-svf-nodata-aware-control",
+    "group": "kernels",
+    "metric": "p25_us",
+    "value": 634.052,
+    "unit": "us",
+    "deterministic": false,
+    "commit": "cfe244eb03ed1c6cede4a167d0045bd9f3f77911-dirty",
+    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "build_flags": "profile=release opt-level=3 -C target-cpu=native"
+  },
+  {
+    "schema_version": 1,
+    "benchmark_id": "BM-21-svf-nodata-aware-control",
+    "group": "kernels",
+    "metric": "p75_us",
+    "value": 767.4895,
+    "unit": "us",
+    "deterministic": false,
+    "commit": "cfe244eb03ed1c6cede4a167d0045bd9f3f77911-dirty",
+    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "build_flags": "profile=release opt-level=3 -C target-cpu=native"
+  },
+  {
+    "schema_version": 1,
+    "benchmark_id": "BM-21-svf-nodata-aware-control",
+    "group": "kernels",
+    "metric": "sample_count",
+    "value": 10.0,
+    "unit": "samples",
+    "deterministic": false,
+    "commit": "cfe244eb03ed1c6cede4a167d0045bd9f3f77911-dirty",
+    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "build_flags": "profile=release opt-level=3 -C target-cpu=native"
+  },
+  {
+    "schema_version": 1,
+    "benchmark_id": "BM-21-svf-nodata-aware-control",
+    "group": "kernels",
+    "metric": "pixels_per_second",
+    "value": 13292294.911254894,
+    "unit": "pixels/s",
+    "deterministic": false,
+    "commit": "cfe244eb03ed1c6cede4a167d0045bd9f3f77911-dirty",
+    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "build_flags": "profile=release opt-level=3 -C target-cpu=native"
+  },
+  {
+    "schema_version": 1,
+    "benchmark_id": "BM-21-svf-neon",
+    "group": "kernels",
+    "metric": "median_us",
+    "value": 50.0205,
+    "unit": "us",
+    "deterministic": false,
+    "commit": "cfe244eb03ed1c6cede4a167d0045bd9f3f77911-dirty",
+    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "build_flags": "profile=release opt-level=3 -C target-cpu=native"
+  },
+  {
+    "schema_version": 1,
+    "benchmark_id": "BM-21-svf-neon",
+    "group": "kernels",
+    "metric": "p25_us",
+    "value": 46.271,
+    "unit": "us",
+    "deterministic": false,
+    "commit": "cfe244eb03ed1c6cede4a167d0045bd9f3f77911-dirty",
+    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "build_flags": "profile=release opt-level=3 -C target-cpu=native"
+  },
+  {
+    "schema_version": 1,
+    "benchmark_id": "BM-21-svf-neon",
+    "group": "kernels",
+    "metric": "p75_us",
+    "value": 56.57275,
+    "unit": "us",
+    "deterministic": false,
+    "commit": "cfe244eb03ed1c6cede4a167d0045bd9f3f77911-dirty",
+    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "build_flags": "profile=release opt-level=3 -C target-cpu=native"
+  },
+  {
+    "schema_version": 1,
+    "benchmark_id": "BM-21-svf-neon",
+    "group": "kernels",
+    "metric": "sample_count",
+    "value": 10.0,
+    "unit": "samples",
+    "deterministic": false,
+    "commit": "cfe244eb03ed1c6cede4a167d0045bd9f3f77911-dirty",
+    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "build_flags": "profile=release opt-level=3 -C target-cpu=native"
+  },
+  {
+    "schema_version": 1,
+    "benchmark_id": "BM-21-svf-neon",
+    "group": "kernels",
+    "metric": "pixels_per_second",
+    "value": 184244459.7714937,
+    "unit": "pixels/s",
+    "deterministic": false,
+    "commit": "cfe244eb03ed1c6cede4a167d0045bd9f3f77911-dirty",
+    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "build_flags": "profile=release opt-level=3 -C target-cpu=native"
+  }
+]

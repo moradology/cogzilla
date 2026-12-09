@@ -1,27 +1,24 @@
 name: COGMark
 
-# Nightly (schedule) and manually triggered: runs the COGMark suite and the GDAL / rio-tiler / TiTiler
-# baseline on a hosted Linux x86-64 runner, then publishes a comparison table
-# in the run summary and the raw JSON as an artifact.
-#
-# Hosted runners are shared VMs, so absolute timings vary between runs. The
-# cogzilla-to-baseline ratios are the meaningful output: both sides run back to
-# back on the same machine.
-#
-# Regression gate: when `fail_regression_pct` is non-zero and a cogzilla baseline
-# JSON exists, `compare_results.py --baseline-cogzilla <file> --fail-regression-pct <pct>`
-# fails the run if any COGMark case is more than <pct>% slower than the baseline.
-# Only 0 (or empty) disables the gate; negative or non-numeric values fail the
-# step. With no baseline file the gate is skipped with a warning, so manual runs
-# never break before a baseline is committed. Hosted runners are noisy: run the
-# strict ratchet with `runner: self-hosted` (the dedicated `thales` box).
-# Scheduled runs use the repo variables COGMARK_RUNNER and
-# COGMARK_FAIL_REGRESSION_PCT (defaults: ubuntu-24.04, 0 = no gate).
 on:
   schedule:
     - cron: "0 7 * * *"
+  pull_request:
+    types: [labeled, synchronize, reopened]
   workflow_dispatch:
     inputs:
+      group:
+        description: Benchmark group
+        type: choice
+        options: [all, cog, zarr, mosaic, stats, reproj, cache, gpu, kernels, wasm]
+        default: all
+      max_seconds:
+        description: Optional wall-clock budget in seconds (blank for full suite)
+        type: string
+      deterministic_only:
+        description: Only run reproducible counters and size checks
+        type: boolean
+        default: false
       target_cpu:
         description: >-
           CPU target for the cogzilla build. "generic" matches the published
@@ -50,6 +47,10 @@ on:
         type: string
         default: benches/baseline/cogzilla_results.json
 
+concurrency:
+  group: ${{ github.event_name == 'schedule' && 'bench-nightly' || format('bench-{0}', github.run_id) }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -61,23 +62,72 @@ env:
 
 jobs:
   cogmark:
-    name: COGMark (linux x86_64, ${{ inputs.target_cpu || 'generic' }})
-    runs-on: ${{ (inputs.runner || vars.COGMARK_RUNNER) == 'self-hosted' && fromJSON('["self-hosted","thales"]') || 'ubuntu-24.04' }}
-    timeout-minutes: 45
+    if: >-
+      (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'run-bench') ||
+      (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-bench'))
+    name: ${{ (!inputs.max_seconds && !inputs.deterministic_only && (!inputs.group || inputs.group == 'all')) && 'Full benchmark suite' || 'Selected benchmarks' }}
+    env:
+      FULL_SUITE: ${{ !inputs.max_seconds && !inputs.deterministic_only && (!inputs.group || inputs.group == 'all') }}
+      GROUP: ${{ inputs.group || 'all' }}
+      MAX_SECONDS: ${{ inputs.max_seconds }}
+      DETERMINISTIC_ONLY: ${{ inputs.deterministic_only }}
+    outputs:
+      ratchet: ${{ steps.ratchet.outcome }}
+    runs-on: ${{ github.event_name != 'pull_request' && (inputs.runner || vars.COGMARK_RUNNER) == 'self-hosted' && fromJSON('["self-hosted","thales"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 180
+    services:
+      pgstac:
+        image: ${{ !inputs.deterministic_only && (!inputs.group || inputs.group == 'all' || inputs.group == 'mosaic') && 'ghcr.io/stac-utils/pgstac:v0.10.2' || '' }}
+        env:
+          POSTGRES_USER: username
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: postgis
+          PGUSER: username
+          PGPASSWORD: password
+          PGDATABASE: postgis
+        ports: [5432/tcp]
+        options: >-
+          --health-cmd "psql -U username -d postgis -tAc 'SELECT pgstac.get_version()'"
+          --health-interval 5s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+      - name: Enable pgSTAC cases
+        if: (env.GROUP == 'all' || env.GROUP == 'mosaic') && env.DETERMINISTIC_ONLY != 'true'
+        run: echo "COGZILLA_TEST_DATABASE_URL=postgresql://username:password@127.0.0.1:${{ job.services.pgstac.ports[5432] }}/postgis" >> "$GITHUB_ENV"
+      - name: Enable hosted GPU cases with Lavapipe
+        if: runner.environment == 'github-hosted' && (env.GROUP == 'all' || env.GROUP == 'gpu') && env.DETERMINISTIC_ONLY != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          echo "COGZILLA_ALLOW_SOFTWARE_GPU=1" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@v2
+        if: env.GROUP == 'wasm' || env.GROUP == 'all'
+        with:
+          tool: wasm-bindgen-cli@0.2.130,wasm-opt
+      - name: Build simd128 benchmark package
+        if: env.GROUP == 'wasm' || env.GROUP == 'all'
+        run: bash scripts/build-wasm.sh simd128
       - uses: astral-sh/setup-uv@v5
+        if: (env.GROUP == 'all' || env.GROUP == 'cog') && env.DETERMINISTIC_ONLY != 'true'
 
       - name: Python environment
+        if: (env.GROUP == 'all' || env.GROUP == 'cog') && env.DETERMINISTIC_ONLY != 'true'
         run: |
           uv venv --python 3.12 benches/.venv
           uv pip install --python benches/.venv/bin/python \
             rasterio rio-tiler titiler.core uvicorn numpy pillow httpx
 
       - name: Generate fixtures
+        if: (env.GROUP == 'all' || env.GROUP == 'cog') && env.DETERMINISTIC_ONLY != 'true'
         run: |
           benches/.venv/bin/python benches/generate_fixtures.py
           benches/.venv/bin/python benches/generate_landsat_sar_fixtures.py
@@ -97,21 +147,43 @@ jobs:
             echo
             lscpu
             echo
-            benches/.venv/bin/python -c "import rasterio; print('GDAL (rasterio wheel):', rasterio.__gdal_version__)"
-            echo
-            uv pip freeze --python benches/.venv/bin/python
+            if [[ -x benches/.venv/bin/python ]]; then
+              benches/.venv/bin/python -c "import rasterio; print('GDAL (rasterio wheel):', rasterio.__gdal_version__)"
+              uv pip freeze --python benches/.venv/bin/python
+            fi
           } | tee benches/results/environment.txt
 
-      - name: Build
-        run: cargo build --release --locked -p cogmark
+      - name: Run selected benchmarks
+        run: |
+          args=(--group "$GROUP" --output benches/results/suite.json)
+          if [[ -n "$MAX_SECONDS" ]]; then args+=(--max-seconds "$MAX_SECONDS"); fi
+          if [[ "$DETERMINISTIC_ONLY" == true ]]; then args+=(--deterministic-only); fi
+          if [[ "$FULL_SUITE" == true ]]; then args+=(--dump-parity benches/results/parity); fi
+          python3 benches/run_suite.py "${args[@]}"
 
-      - name: Run cogzilla benchmarks
-        run: cargo run --release --locked -p cogmark -- --dump-parity benches/results/parity
+      - name: Render suite report
+        run: python3 benches/render_benchmarks_md.py benches/results/suite.json --output benches/results/benchmarks.md
+
+      - name: Check committed ratchet
+        id: ratchet
+        run: |
+          args=()
+          if [[ "$FULL_SUITE" == true ]]; then args+=(--require-complete); fi
+          python3 benches/check_ratchet.py --results benches/results/suite.json "${args[@]}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+
+      - name: Bisect nightly regression
+        if: failure() && github.event_name == 'schedule' && steps.ratchet.outcome == 'failure'
+        shell: bash
+        run: |
+          python3 benches/bisect_regression.py --results benches/results/suite.json | tee benches/results/regression.txt >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run GDAL / TiTiler baseline
+        if: env.FULL_SUITE == 'true'
         run: COGMARK_TITILER_WORKERS="$(nproc)" benches/.venv/bin/python benches/gdal_oracle.py
 
       - name: Summary
+        if: env.FULL_SUITE == 'true'
         run: |
           {
             echo "## COGMark: linux x86_64 (${{ inputs.target_cpu || 'generic' }})"
@@ -128,6 +200,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Regression gate
+        if: env.FULL_SUITE == 'true'
         env:
           FAIL_PCT: ${{ inputs.fail_regression_pct || vars.COGMARK_FAIL_REGRESSION_PCT || '0' }}
           BASELINE: ${{ inputs.baseline_path || 'benches/baseline/cogzilla_results.json' }}
@@ -157,5 +230,32 @@ jobs:
           name: cogmark-linux-x86_64-${{ inputs.target_cpu || 'generic' }}
           path: |
             benches/results/*.json
+            benches/results/benchmarks.md
             benches/results/environment.txt
+            benches/results/regression.txt
           if-no-files-found: warn
+
+  report:
+    needs: cogmark
+    if: failure() && github.event_name == 'schedule' && needs.cogmark.outputs.ratchet == 'failure'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cogmark-linux-x86_64-generic
+      - name: Report nightly regression
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -f regression.txt ]]; then
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> regression.txt
+            title="Nightly benchmark regression on main"
+            issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$title in:title" --json title,number --jq '.[] | select(.title == "Nightly benchmark regression on main") | .number' | head -1)
+            if [[ -n "$issue" ]]; then
+              gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body-file regression.txt
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file regression.txt
+            fi
+          fi

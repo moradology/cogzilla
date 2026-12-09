@@ -97,6 +97,13 @@ jobs:
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
+      - name: Require pre-release benchmark before publishing
+        # This workflow also finishes publish waves for tags predating the ratchet.
+        if: ${{ !inputs.dry_run && hashFiles('benches/ratchet.json') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash benches/check_release_bench.sh
+
       - name: Install Rust stable (>= 1.93 for multi-package publish dry-run and cargo-semver-checks)
         uses: dtolnay/rust-toolchain@master
         with:

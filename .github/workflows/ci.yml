@@ -92,6 +92,29 @@ jobs:
               - 'scripts/check_wiki.py'
               - 'scripts/test_check_wiki.py'
 
+  benchmark-contract:
+    name: Benchmark ratchet
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 -m unittest benches/test_ratchet.py -v
+      - run: python3 benches/render_benchmarks_md.py --check
+      - name: Review ratchet edits
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git rev-parse --verify "$BASE^{commit}"
+          if git cat-file -e "$BASE:benches/ratchet.json"; then
+            git show "$BASE:benches/ratchet.json" > "$RUNNER_TEMP/base.json"
+          else
+            echo '{"schema_version":1,"entries":{},"waivers":[]}' > "$RUNNER_TEMP/base.json"
+          fi
+          python3 benches/check_ratchet.py --check-diff --base-ratchet "$RUNNER_TEMP/base.json" --head-ratchet benches/ratchet.json
+
   wiki:
     name: Engineering docs
     needs: changes
@@ -592,6 +615,7 @@ jobs:
     if: always()
     needs:
       - changes
+      - benchmark-contract
       - test
       - test-cpu-only
       - pgstac-09

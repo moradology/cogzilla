@@ -12,7 +12,7 @@
 
 ## Benchmarks
 
-Measured against TiTiler 2.5.0 on a 24-core / 48-thread Threadripper 3960X + RTX 3090 Ti (see [docs/benchmarks.md](docs/benchmarks.md) for full methodology, hardware details, raw JSON results, and caveats).
+Measured against TiTiler 2.5.0 on a 24-core / 48-thread Threadripper 3960X + RTX 3090 Ti (see [the v0.15 report](docs/benchmarks-v0.15.md) for full methodology, hardware details, raw JSON results, and caveats).
 
 | Workload | `cogzilla` | TiTiler 2.5 | Speedup |
 | :--- | ---: | ---: | :--- |
@@ -124,7 +124,7 @@ Point your client at the new base URL. Routes pass 1,462 live differential check
 | [Running and configuring](docs/configuration.md) | Flags, cache sizing, GPU/AIMD tuning, cloud credentials, pgSTAC, and operational endpoints |
 | [HA Docker Compose + NGINX](examples/ha-nginx/README.md) | Two-node cluster with consistent-hash routing on `?url=` and automatic failover |
 | [AWS Lambda](deploy/lambda/README.md) | One-command deploy script, SAM template, and Terraform snippet |
-| [Benchmarks](docs/benchmarks.md) | Method, raw results and honest caveats for every number above |
+| [Benchmarks](docs/benchmarks-v0.15.md) | Method, raw results and honest caveats for every number above |
 | [GPU benchmarks](docs/gpu-benchmarks.md) | RTX 3090 Ti Vulkan against the 48-thread CPU, and how GPU batching works |
 | [How it works](docs/architecture.md) | Why there is no GDAL, the 23-crate workspace graph, `DatasetReader`, CI boundary checks, and pipeline stages |
 | [Glossary & naming conventions](docs/glossary.md) | Canonical vocabulary (block/tile/strip, slab, window, store, source, bounds, CRS/GeoBox) and public type suffix rules |

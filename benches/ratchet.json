@@ -1,0 +1,266 @@
+{
+  "schema_version": 1,
+  "entries": {
+    "BM-15-chunks-cold::origin_bytes": {
+      "benchmark_id": "BM-15-chunks-cold",
+      "group": "zarr",
+      "metric": "origin_bytes",
+      "value": 1048576.0,
+      "deterministic": true,
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-15-chunks-cold::origin_gets": {
+      "benchmark_id": "BM-15-chunks-cold",
+      "group": "zarr",
+      "metric": "origin_gets",
+      "value": 64.0,
+      "deterministic": true,
+      "unit": "requests",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-15-chunks-warm::origin_bytes": {
+      "benchmark_id": "BM-15-chunks-warm",
+      "group": "zarr",
+      "metric": "origin_bytes",
+      "value": 0.0,
+      "deterministic": true,
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-15-chunks-warm::origin_gets": {
+      "benchmark_id": "BM-15-chunks-warm",
+      "group": "zarr",
+      "metric": "origin_gets",
+      "value": 0.0,
+      "deterministic": true,
+      "unit": "requests",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-15-shard-coalesced-cold::origin_bytes": {
+      "benchmark_id": "BM-15-shard-coalesced-cold",
+      "group": "zarr",
+      "metric": "origin_bytes",
+      "value": 1311744.0,
+      "deterministic": true,
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-15-shard-coalesced-cold::origin_gets": {
+      "benchmark_id": "BM-15-shard-coalesced-cold",
+      "group": "zarr",
+      "metric": "origin_gets",
+      "value": 5.0,
+      "deterministic": true,
+      "unit": "requests",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-15-shard-coalesced-warm::origin_bytes": {
+      "benchmark_id": "BM-15-shard-coalesced-warm",
+      "group": "zarr",
+      "metric": "origin_bytes",
+      "value": 0.0,
+      "deterministic": true,
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-15-shard-coalesced-warm::origin_gets": {
+      "benchmark_id": "BM-15-shard-coalesced-warm",
+      "group": "zarr",
+      "metric": "origin_gets",
+      "value": 0.0,
+      "deterministic": true,
+      "unit": "requests",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-15-shard-concurrent-control-cold::origin_bytes": {
+      "benchmark_id": "BM-15-shard-concurrent-control-cold",
+      "group": "zarr",
+      "metric": "origin_bytes",
+      "value": 1311744.0,
+      "deterministic": true,
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-15-shard-concurrent-control-cold::origin_gets": {
+      "benchmark_id": "BM-15-shard-concurrent-control-cold",
+      "group": "zarr",
+      "metric": "origin_gets",
+      "value": 65.0,
+      "deterministic": true,
+      "unit": "requests",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-15-shard-concurrent-control-warm::origin_bytes": {
+      "benchmark_id": "BM-15-shard-concurrent-control-warm",
+      "group": "zarr",
+      "metric": "origin_bytes",
+      "value": 0.0,
+      "deterministic": true,
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-15-shard-concurrent-control-warm::origin_gets": {
+      "benchmark_id": "BM-15-shard-concurrent-control-warm",
+      "group": "zarr",
+      "metric": "origin_gets",
+      "value": 0.0,
+      "deterministic": true,
+      "unit": "requests",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-19-block-1024B-8entries-full::evicted_entries": {
+      "benchmark_id": "BM-19-block-1024B-8entries-full",
+      "group": "cache",
+      "metric": "evicted_entries",
+      "value": 128.0,
+      "deterministic": true,
+      "unit": "entries",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-19-block-1024B-8entries-full::hits": {
+      "benchmark_id": "BM-19-block-1024B-8entries-full",
+      "group": "cache",
+      "metric": "hits",
+      "value": 128.0,
+      "deterministic": true,
+      "unit": "lookups",
+      "direction": "higher_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-19-block-1024B-8entries-full::misses": {
+      "benchmark_id": "BM-19-block-1024B-8entries-full",
+      "group": "cache",
+      "metric": "misses",
+      "value": 128.0,
+      "deterministic": true,
+      "unit": "lookups",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-19-block-1024B-8entries-headroom-control::evicted_entries": {
+      "benchmark_id": "BM-19-block-1024B-8entries-headroom-control",
+      "group": "cache",
+      "metric": "evicted_entries",
+      "value": 0.0,
+      "deterministic": true,
+      "unit": "entries",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-19-block-1024B-8entries-headroom-control::hits": {
+      "benchmark_id": "BM-19-block-1024B-8entries-headroom-control",
+      "group": "cache",
+      "metric": "hits",
+      "value": 128.0,
+      "deterministic": true,
+      "unit": "lookups",
+      "direction": "higher_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-19-block-1024B-8entries-headroom-control::misses": {
+      "benchmark_id": "BM-19-block-1024B-8entries-headroom-control",
+      "group": "cache",
+      "metric": "misses",
+      "value": 128.0,
+      "deterministic": true,
+      "unit": "lookups",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-19-block-1048576B-8entries-full::evicted_entries": {
+      "benchmark_id": "BM-19-block-1048576B-8entries-full",
+      "group": "cache",
+      "metric": "evicted_entries",
+      "value": 128.0,
+      "deterministic": true,
+      "unit": "entries",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-19-block-1048576B-8entries-full::hits": {
+      "benchmark_id": "BM-19-block-1048576B-8entries-full",
+      "group": "cache",
+      "metric": "hits",
+      "value": 128.0,
+      "deterministic": true,
+      "unit": "lookups",
+      "direction": "higher_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-19-block-1048576B-8entries-full::misses": {
+      "benchmark_id": "BM-19-block-1048576B-8entries-full",
+      "group": "cache",
+      "metric": "misses",
+      "value": 128.0,
+      "deterministic": true,
+      "unit": "lookups",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-19-block-1048576B-8entries-headroom-control::evicted_entries": {
+      "benchmark_id": "BM-19-block-1048576B-8entries-headroom-control",
+      "group": "cache",
+      "metric": "evicted_entries",
+      "value": 0.0,
+      "deterministic": true,
+      "unit": "entries",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-19-block-1048576B-8entries-headroom-control::hits": {
+      "benchmark_id": "BM-19-block-1048576B-8entries-headroom-control",
+      "group": "cache",
+      "metric": "hits",
+      "value": 128.0,
+      "deterministic": true,
+      "unit": "lookups",
+      "direction": "higher_is_better",
+      "tolerance_pct": 0
+    },
+    "BM-19-block-1048576B-8entries-headroom-control::misses": {
+      "benchmark_id": "BM-19-block-1048576B-8entries-headroom-control",
+      "group": "cache",
+      "metric": "misses",
+      "value": 128.0,
+      "deterministic": true,
+      "unit": "lookups",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "wasm-simd128::gzip_bytes": {
+      "benchmark_id": "wasm-simd128",
+      "group": "wasm",
+      "metric": "gzip_bytes",
+      "value": 2516582,
+      "deterministic": true,
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    },
+    "wasm-simd128::raw_bytes": {
+      "benchmark_id": "wasm-simd128",
+      "group": "wasm",
+      "metric": "raw_bytes",
+      "value": 7340032,
+      "deterministic": true,
+      "unit": "bytes",
+      "direction": "lower_is_better",
+      "tolerance_pct": 0
+    }
+  },
+  "waivers": []
+}
