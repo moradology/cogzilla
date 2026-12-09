@@ -247,6 +247,7 @@ fn metadata_and_stats_serde_round_trip() {
             dtype: "float32".into(),
             time_steps: 24,
             selected_time_idx: 23,
+            selection: std::collections::BTreeMap::new(),
         };
         let zarr_json = serde_json::to_string(&zarr).unwrap();
         assert_eq!(serde_json::from_str::<ZarrMetadata>(&zarr_json).unwrap(), zarr);

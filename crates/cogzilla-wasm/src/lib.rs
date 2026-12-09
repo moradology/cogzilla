@@ -374,6 +374,13 @@ mod browser_bindings {
         engine().register_local_file(name, file);
     }
 
+    /// Unregister a previously registered local virtual URL, releasing its bytes/blob and
+    /// evicting its cached COG metadata without affecting other registered sources (`#1337`).
+    #[wasm_bindgen]
+    pub fn unregister_local(name: String) {
+        engine().unregister_local(&name);
+    }
+
     /// Clear all registered `local://` COGs, opened dataset handles, and decoded block/chunk
     /// caches held by the WASM engine, preserving the configured decoded-block cache budget.
     #[wasm_bindgen]
@@ -1173,7 +1180,7 @@ pub use browser_bindings::{
     render_tile_view_with_handle, render_tile_with_handle, render_tile_with_handle_cancelable,
     render_tiles_batch_with_handle, set_block_cache_bytes,
     set_cog_latest_ttl_ms, set_compressed_range_cache_bytes, set_fetch, set_range_coalescer_config,
-    set_range_coalescer_streaming,
+    set_range_coalescer_streaming, unregister_local,
 };
 #[cfg(all(target_arch = "wasm32", feature = "zarr"))]
 pub use browser_bindings::{

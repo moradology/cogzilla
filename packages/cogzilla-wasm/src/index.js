@@ -1,0 +1,427 @@
+import { SharedFetchPool } from './shared-fetch-pool.js';
+export { SharedFetchPool };
+
+export class CogzillaError extends Error {
+  constructor(code, message, options) {
+    super(message, options);
+    this.name = 'CogzillaError';
+    this.code = code;
+  }
+}
+
+function requireValue(ok, message) {
+  if (!ok) throw new CogzillaError('BAD_REQUEST', message);
+}
+
+function keys(value, allowed, context) {
+  requireValue(Object.prototype.toString.call(value) === '[object Object]', context + ' must be an object');
+  for (const key of Reflect.ownKeys(value)) {
+    requireValue(allowed.includes(key), 'Unknown ' + context + ' property ' + String(key));
+  }
+}
+
+function nonempty(value, key) {
+  requireValue(typeof value === 'string' && value.trim().length > 0, key + ' must be a non-empty string');
+}
+
+function abortError() {
+  const error = new DOMException('Aborted', 'AbortError');
+  Object.defineProperty(error, 'code', { value: 'ABORTED' });
+  return error;
+}
+
+function validateTile(tile) {
+  const { z, x, y } = tile ?? {};
+  if (!Number.isInteger(z) || z < 0 || z > 30 ||
+      !Number.isInteger(x) || x < 0 || x >= 2 ** z ||
+      !Number.isInteger(y) || y < 0 || y >= 2 ** z) {
+    throw new CogzillaError('INVALID_TILE', 'Expected integer XYZ coordinates within zoom 0–30');
+  }
+}
+
+const demNumbers = ['azimuth', 'altitude', 'zFactor', 'blendIntensity', 'ambientSvf', 'penumbraDeg',
+  'radiusM', 'interval', 'contourMinz', 'contourMaxz', 'nodataHeight'];
+const demIntegers = ['shadowRadius', 'radius', 'contourThickness'];
+const demFlags = ['multidirectional', 'castShadows', 'normalize'];
+const styleKeys = {
+  band: ['band', 'colormap', 'rescale', 'customColormap'],
+  rgb: ['bands', 'rescale'],
+  expression: ['expression', 'colormap', 'rescale'],
+  dem: ['algorithm', ...demNumbers, ...demIntegers, ...demFlags, 'curvatureKind', 'colormap', 'rescale'],
+};
+const isBand = n => Number.isInteger(n) && n >= 1 && n <= 65535;
+const isPair = a => Array.isArray(a) && a.length === 2 && Number.isFinite(a[0]) && Number.isFinite(a[1]);
+const snake = key => key.replace(/[A-Z]/g, c => '_' + c.toLowerCase());
+
+function styleOptions(style, zarr) {
+  requireValue(style && Object.hasOwn(styleKeys, style.kind), 'Unknown style kind');
+  const kind = style.kind;
+  keys(style, ['kind', ...styleKeys[kind]], 'style');
+  const out = {};
+  if (zarr) requireValue(kind === 'band' && style.band === 1, 'Zarr variable styles select band 1');
+  if (kind === 'band') {
+    requireValue(isBand(style.band), 'band must be a positive 16-bit integer');
+    if (!zarr) out.bidx = style.band;
+  }
+  if (kind === 'rgb') {
+    requireValue(Array.isArray(style.bands) && style.bands.length === 3 &&
+      Array.from(style.bands).every(isBand), 'RGB requires three one-based bands');
+    out.bidx = style.bands;
+  }
+  if (kind === 'expression' || kind === 'dem') {
+    const key = kind === 'expression' ? 'expression' : 'algorithm';
+    nonempty(style[key], key);
+    out[key] = style[key];
+  }
+  if (style.colormap !== undefined) {
+    nonempty(style.colormap, 'colormap');
+    out.colormap_name = style.colormap;
+  }
+  if (style.customColormap !== undefined) {
+    const map = style.customColormap;
+    let parsed = map;
+    if (typeof map === 'string') {
+      try { parsed = JSON.parse(map); }
+      catch { throw new CogzillaError('BAD_REQUEST', 'customColormap must contain valid JSON'); }
+    }
+    const color = c => typeof c === 'string' || (Array.isArray(c) && [3, 4].includes(c.length) &&
+      Array.from(c).every(n => Number.isInteger(n) && n >= 0 && n <= 255));
+    if (Array.isArray(parsed)) {
+      requireValue(Array.from(parsed).every(row => Array.isArray(row) && row.length === 2 &&
+        isPair(row[0]) && color(row[1])), 'Invalid customColormap intervals');
+    } else {
+      requireValue(Object.prototype.toString.call(parsed) === '[object Object]' &&
+        Object.values(parsed).every(color), 'Invalid customColormap entries');
+    }
+    out.custom_colormap = map;
+  }
+  if (style.rescale !== undefined) {
+    if (isPair(style.rescale)) out.rescale = style.rescale;
+    else {
+      requireValue(kind === 'rgb' && Array.isArray(style.rescale) && style.rescale.length === 3 &&
+        Array.from(style.rescale).every(isPair), 'Invalid rescale range');
+      out.rescale_rgb = style.rescale;
+    }
+  }
+  if (kind === 'dem') {
+    for (const key of [...demNumbers, ...demIntegers, ...demFlags, 'curvatureKind']) {
+      const value = style[key];
+      if (value === undefined) continue;
+      if (demFlags.includes(key)) requireValue(typeof value === 'boolean', key + ' must be boolean');
+      else if (key === 'curvatureKind') nonempty(value, key);
+      else if (demIntegers.includes(key)) requireValue(Number.isInteger(value) && value >= 0 &&
+        value <= (key === 'contourThickness' ? 0xffffffff : 255), 'Invalid ' + key);
+      else requireValue(Number.isFinite(value), key + ' must be finite');
+      out[snake(key)] = value;
+    }
+  }
+  return out;
+}
+
+const renderKeys = ['style', 'tms', 'reproject', 'nodata', 'unscale', 'colorFormula'];
+function renderOptions(options, zarr = false, extra = []) {
+  keys(options, [...renderKeys, ...extra], 'options');
+  const out = options.style === undefined ? {} : styleOptions(options.style, zarr);
+  for (const key of ['tms', 'reproject', 'colorFormula']) {
+    if (options[key] !== undefined) {
+      nonempty(options[key], key);
+      requireValue(!(zarr && key === 'colorFormula'), 'colorFormula requires a COG');
+      out[snake(key)] = options[key];
+    }
+  }
+  if (options.unscale !== undefined) {
+    requireValue(typeof options.unscale === 'boolean', 'unscale must be boolean');
+    out.unscale = options.unscale;
+  }
+  if (options.nodata !== undefined) {
+    const n = options.nodata;
+    requireValue(Number.isFinite(n) || (typeof n === 'string' && n.trim() &&
+      (Number.isFinite(Number(n)) || /^([+-]?inf|nan)$/i.test(n))), 'Invalid nodata');
+    out.nodata = n;
+  }
+  return out;
+}
+
+function sourceUrl(url) {
+  return globalThis.location?.href ? new URL(url, globalThis.location.href).href : url;
+}
+
+function selectors(select) {
+  requireValue(Object.prototype.toString.call(select) === '[object Object]', 'select must be an object');
+  return Object.entries(select).map(([dim, s]) => {
+    requireValue(dim.trim() && !dim.includes('='), 'Invalid dimension name');
+    let value;
+    switch (s?.by) {
+      case 'index':
+        keys(s, ['by', 'index'], 'selector');
+        requireValue(Number.isSafeInteger(s.index) && s.index >= 0, 'Invalid dimension index');
+        value = 'index:' + s.index;
+        break;
+      case 'label':
+      case 'nearest':
+        keys(s, ['by', 'label'], 'selector');
+        nonempty(s.label, 'label');
+        value = s.by === 'nearest' ? 'nearest:' + s.label : s.label;
+        break;
+      case 'latest':
+      case 'first':
+        keys(s, ['by'], 'selector');
+        value = s.by;
+        break;
+      default:
+        throw new CogzillaError('BAD_REQUEST', 'Unknown dimension selector');
+    }
+    return dim + '=' + value;
+  });
+}
+
+let sessionNumber = 0;
+let requestNumber = 0;
+const liveIds = new Set();
+function allocateRequest() {
+  do { requestNumber = (requestNumber + 1) >>> 0; } while (!requestNumber || liveIds.has(requestNumber));
+  liveIds.add(requestNumber);
+  return requestNumber;
+}
+
+export async function createRenderer(options = {}) {
+  keys(options, ['wasmUrl', 'module', 'wasmModule', 'fetch', 'blockCacheBytes',
+    'compressedRangeCacheBytes', 'zarrLatestTtlMs'], 'renderer options');
+  const settings = { blockCacheBytes: 'set_block_cache_bytes',
+    compressedRangeCacheBytes: 'set_compressed_range_cache_bytes', zarrLatestTtlMs: 'set_zarr_latest_ttl_ms' };
+  for (const key of Object.keys(settings)) {
+    const n = options[key];
+    requireValue(n === undefined || (Number.isInteger(n) && n >= 0 && n <= 0xffffffff), 'Invalid ' + key);
+  }
+  requireValue(options.fetch === undefined || typeof options.fetch === 'function', 'Invalid fetch');
+  const bindings = options.wasmModule ?? await import('../pkg/cogzilla_wasm.js');
+  let wasm = bindings.createSessionBindings?.() ?? bindings;
+  const input = options.module ?? options.wasmUrl;
+  await wasm.default?.(input === undefined ? undefined : { module_or_path: input });
+
+  for (const [key, setter] of Object.entries(settings)) {
+    if (options[key] !== undefined) wasm[setter](options[key]);
+  }
+  const session = ++sessionNumber;
+  let localNumber = 0;
+  const locals = new Set();
+  const active = new Map();
+  const compiled = [new Map(), new Map()];
+  let legacyRefreshes = 0;
+  const optionsFetch = options.fetch ?? ((...args) => globalThis.fetch(...args));
+  const latestTtl = options.zarrLatestTtlMs ?? 60_000;
+  const legacyZarr = wasm.legacyZarrSelectors === true;
+  const groups = new Map();
+  const draining = new Set();
+  // A native block-cache waiter may issue its range only after the cancelled
+  // reader releases its decode lock. Keep that range joinable for the waiter.
+  if (bindings.createSessionBindings) {
+    const pool = new SharedFetchPool({ baseFetch: options.fetch });
+    wasm.set_fetch(async (input, init) => {
+      const request = new Request(input, init);
+      const controller = new AbortController();
+      let lease;
+      const stop = () => controller.abort();
+      const detach = () => {
+        lease = [...draining].find(group => group.urls.some(url =>
+          request.url === url || request.url.startsWith(url + '/')));
+        if (lease) lease.done.signal.addEventListener('abort', stop, { once: true });
+        else stop();
+      };
+      if (request.signal.aborted) detach();
+      else request.signal.addEventListener('abort', detach, { once: true });
+      try { return await pool.fetch(request, { signal: controller.signal }); }
+      finally {
+        lease?.done.signal.removeEventListener('abort', stop);
+        request.signal.removeEventListener('abort', detach);
+      }
+    });
+  } else if (options.fetch) wasm.set_fetch(options.fetch);
+
+
+  function ready() {
+    if (!wasm) throw new CogzillaError('DISPOSED', 'Renderer has been disposed');
+  }
+
+  async function render(url, tile, opts, signal, zarr) {
+    if (signal !== undefined) {
+      requireValue(typeof signal?.aborted === 'boolean' && typeof signal.addEventListener === 'function' &&
+        typeof signal.removeEventListener === 'function', 'Invalid AbortSignal');
+      if (signal.aborted) throw abortError();
+    }
+    let json;
+    try { json = JSON.stringify(opts); }
+    catch (cause) { throw new CogzillaError('BAD_REQUEST', 'Options must be JSON serializable', { cause }); }
+    const prefix = zarr ? 'render_zarr_tile' : 'render_tile';
+    const method = wasm[prefix + '_with_handle_cancelable'] ?? wasm[prefix + '_cancelable'];
+    const cache = compiled[Number(zarr)];
+    const compile = zarr ? wasm.compile_zarr_options : wasm.compile_render_options;
+    if (compile && !cache.has(json)) cache.set(json, compile.call(wasm, json));
+    const argument = compile ? cache.get(json) : json;
+    const id = allocateRequest();
+    const { z, x, y } = tile;
+    const groupKey = JSON.stringify([url, z, x, y, zarr, argument]);
+    let group = groups.get(groupKey);
+    if (!group) {
+      group = { count: 0, urls: [url, ...(opts.extra_urls ?? [])], done: new AbortController() };
+      groups.set(groupKey, group);
+    }
+    ++group.count;
+    let cancel;
+    try {
+      const result = new Promise((resolve, reject) => {
+        cancel = () => {
+          if (!active.delete(id)) return;
+          if (group.count > 1) draining.add(group);
+          try { wasm.cancel_render(id); } finally { reject(abortError()); }
+        };
+        active.set(id, cancel);
+        signal?.addEventListener('abort', cancel, { once: true });
+        Promise.resolve(method.call(wasm, id, url, z, x, y, argument)).then(resolve, reject);
+      });
+      const bytes = await result;
+      return Uint8Array.from(bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes).buffer;
+    } finally {
+      active.delete(id);
+      liveIds.delete(id);
+      if (--group.count === 0) {
+        groups.delete(groupKey);
+        draining.delete(group);
+        group.done.abort();
+      }
+      signal?.removeEventListener('abort', cancel);
+    }
+  }
+
+  function handle(url, meta, base, defaults, refresh) {
+    const bounds = Object.freeze([...meta.bounds]);
+    const metadata = Object.freeze({ ...meta, bounds, boundsWgs84: bounds });
+    return Object.freeze({ metadata, ...(refresh && { refresh }),
+      async renderTile(tile, options = {}) {
+        ready();
+        validateTile(tile);
+        const zarr = Boolean(refresh);
+        const overrides = renderOptions(options, zarr, ['signal']);
+        // A tile style replaces the whole default style, including its band selection.
+        const style = options.style === undefined ? defaults.style : {};
+        return render(url, tile, { ...base, ...defaults.common, ...style, ...overrides }, options.signal, zarr);
+      },
+    });
+  }
+
+  async function openSources(sources, options, mode) {
+    ready();
+    const mosaic = mode === 'mosaic';
+    keys(options, mosaic ? [...renderKeys, 'pixelSelection'] : renderKeys, 'options');
+    const { style, pixelSelection, ...common } = options;
+    const defaults = { common: renderOptions(common), style: structuredClone(renderOptions({ style })) };
+    const base = {};
+    if (mosaic) {
+      base.pixel_selection = pixelSelection === undefined ? 'first' : pixelSelection;
+      nonempty(base.pixel_selection, 'pixelSelection');
+    }
+    requireValue(Array.isArray(sources) && sources.length > 0, 'Expected at least one source');
+    const urls = [];
+    const registered = [];
+    try {
+      for (const source of sources) {
+        if (typeof source === 'string') { nonempty(source, 'URL'); urls.push(sourceUrl(source)); continue; }
+        requireValue(mode === 'cog', 'Expected a URL string');
+        const url = 'local://renderer-' + session + '/source-' + (++localNumber) + '.tif';
+        if (source instanceof Uint8Array || source instanceof ArrayBuffer) {
+          wasm.register_local_cog(url, source instanceof ArrayBuffer ? new Uint8Array(source) : source);
+        } else {
+          requireValue(typeof Blob !== 'undefined' && source instanceof Blob, 'Unsupported COG source');
+          wasm.register_local_file(url, source);
+        }
+        locals.add(url);
+        registered.push(url);
+        urls.push(url);
+      }
+      if (mode !== 'cog') base.extra_urls = urls.slice(1);
+      const meta = await wasm.open_cog(urls[0]);
+      ready();
+      return handle(urls[0], meta, base, defaults);
+    } catch (error) {
+      for (const url of registered) if (locals.delete(url)) wasm.unregister_local(url);
+      throw error;
+    }
+  }
+
+  async function openZarr(url, options) {
+    ready();
+    nonempty(url, 'URL');
+    url = sourceUrl(url);
+    keys(options, ['variable', 'select'], 'Zarr options');
+    const { variable } = options;
+    nonempty(variable, 'variable');
+    const select = options.select === undefined ? {} : options.select;
+    const original = selectors(select);
+    const requested = Object.entries(select).map(([dim, selector]) => [dim, { ...selector }]);
+    const dynamic = requested.some(([, selector]) => selector.by === 'latest');
+    async function open(refresh) {
+      ready();
+      let wire = original;
+      if (legacyZarr) {
+        wire = await Promise.all(requested.map(async ([dim, selector], i) => {
+          if (selector.by === 'nearest') return dim + '=nearest::' + selector.label;
+          if (selector.by !== 'index') return original[i];
+          const { coordinateLabel } = await import('../pkg/coordinate-label.js');
+          const label = await coordinateLabel(optionsFetch, url, dim, selector.index);
+          return dim + '=' + label;
+        }));
+      }
+      ready();
+      const reload = refresh && dynamic;
+      if (legacyZarr && reload && legacyRefreshes++ === 0) wasm.set_zarr_latest_ttl_ms(0);
+      let meta;
+      try { meta = await wasm.open_zarr(url, variable, JSON.stringify(wire), reload); }
+      finally {
+        if (legacyZarr && reload && --legacyRefreshes === 0) wasm?.set_zarr_latest_ttl_ms(latestTtl);
+      }
+      ready();
+      const entries = Object.entries(meta.selection);
+      const selection = Object.freeze(Object.fromEntries(entries.map(([dim, { index, label }]) => {
+        if (!Number.isSafeInteger(index) || index < 0 || typeof label !== 'string') {
+          throw new CogzillaError('INTERNAL', 'Invalid resolved selection for ' + dim);
+        }
+        return [dim, Object.freeze({ index, label })];
+      })));
+      for (const [dim, selector] of requested) {
+        if (!Object.hasOwn(selection, dim) || (selector.by === 'index' && selection[dim].index !== selector.index)) {
+          throw new CogzillaError('BAD_REQUEST', 'Could not pin the requested position for ' + dim);
+        }
+      }
+      const sel = entries.map(([dim, value]) => dim + '=' + (legacyZarr ? value.label : 'index:' + value.index));
+      if (legacyZarr && entries.length) {
+        // Warm the static reader and confirm its exact label resolves to the same physical slice.
+        const pinned = await wasm.open_zarr(url, variable, JSON.stringify(sel));
+        ready();
+        for (const [dim, value] of entries) {
+          if (pinned.selection[dim]?.index !== value.index) {
+            throw new CogzillaError('BAD_REQUEST', 'Coordinate label does not uniquely pin ' + dim);
+          }
+        }
+      }
+      return handle(url, { ...meta, selection }, { variable, sel }, {}, () => open(true));
+    }
+    return open(false);
+  }
+
+  return Object.freeze({
+    openCog: (source, options = {}) => openSources([source], options, 'cog'),
+    openBandStack: (urls, options = {}) => openSources(urls, options, 'stack'),
+    openMosaic: (urls, options = {}) => openSources(urls, options, 'mosaic'),
+    openZarr,
+    dispose() {
+      if (!wasm) return;
+      for (const cancel of active.values()) cancel();
+      for (const id of compiled[0].values()) wasm.drop_render_options(id);
+      for (const id of compiled[1].values()) wasm.drop_zarr_options(id);
+      for (const uri of locals) wasm.unregister_local(uri);
+      for (const cache of compiled) cache.clear();
+      locals.clear();
+      wasm = null;
+    },
+  });
+}

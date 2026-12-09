@@ -359,6 +359,14 @@ pub struct ViewshedOptions {
     pub unscale: bool,
 }
 
+/// Resolved selection for one non-spatial Zarr dimension (`#1337`).
+#[cfg(feature = "zarr")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedDimSelection {
+    pub index: u64,
+    pub label: String,
+}
+
 #[cfg(feature = "zarr")]
 /// Metadata returned by `open_zarr()` to JS / MapLibre.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -372,6 +380,8 @@ pub struct ZarrMetadata {
     pub dtype: String,
     pub time_steps: u64,
     pub selected_time_idx: u64,
+    #[serde(default)]
+    pub selection: std::collections::BTreeMap<String, ResolvedDimSelection>,
 }
 
 /// Parse a resampling mode string via the canonical [`ResampleMode`] `FromStr` implementation
