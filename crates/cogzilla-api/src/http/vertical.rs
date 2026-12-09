@@ -18,14 +18,16 @@ fn refuse(msg: &str) -> TilerError {
 }
 
 /// Which elevation output a tile request renders, or `400` when it renders something else.
-pub(super) fn tile_elevation_output(pq: &ParsedQuery, fmt: OutputFormat, ct: &str, auto_fmt: bool) -> Result<ElevationOutput, TilerError> {
+pub(super) fn tile_elevation_output(pq: &ParsedQuery, rf: &crate::http::format::RenderFormat) -> Result<ElevationOutput, TilerError> {
+    use crate::http::format::RenderFormat;
     use cogzilla_tiler::algorithms::AlgorithmId;
     let unsupported = || {
         refuse("applies to elevation outputs only: algorithm=terrarium|terrainrgb as .png, raw .tif / .npy tiles, and /point")
     };
-    if auto_fmt {
-        return Err(unsupported());
-    }
+    let (fmt, ct) = match *rf {
+        RenderFormat::Auto => return Err(unsupported()),
+        RenderFormat::Scientific { render_fmt, ct, .. } | RenderFormat::Image { render_fmt, ct } => (render_fmt, ct),
+    };
     let alg = pq.algorithm.as_deref().map(|a| cogzilla_tiler::lookup_algorithm(a).map(|d| d.id));
     match alg {
         Some(Some(AlgorithmId::Terrarium)) if ct == "image/png" => Ok(ElevationOutput::Terrarium),

@@ -269,7 +269,7 @@ async fn handle_temporal_tile(
         .map(|(p, items)| (p.range.normalized_key(), p.selection.name().into_owned(), items.iter().map(item_name).collect()))
         .collect();
     let cache_key = temporal_tile_cache_key(base, rest, ctx.raw_query, &pq.negotiation, &temporal_window_cache_sig(&sig_entries));
-    let auto_fmt = ext.is_empty() && pq.format_param.is_none();
+    let auto_fmt = crate::http::format::FormatRequest::is_auto_request((!ext.is_empty()).then_some(ext), &pq);
     let dim = (side as f32 + 2.0 * pq.buffer).round() as u32;
     let (pq_c, engine) = (pq.clone(), Arc::clone(ctx.engine));
 

@@ -192,7 +192,7 @@ pub(super) async fn render_temporal_mosaic_tile(
 
     let base_key = format!("{path}?{raw_query}");
     let cache_key = cache_key_for_windows(&base_key, &windows, &plan.window_urls);
-    let auto_fmt = ext.is_none() && pq.format_param.is_none();
+    let auto_fmt = crate::http::format::FormatRequest::is_auto_request(ext, pq);
     let (pq_owned, windows_owned, urls_owned) = (pq.clone(), windows, plan.window_urls.clone());
     let (buf_bbox, dst_crs, dst_epsg, out_dim) = (plan.buf_bbox, plan.dst_crs, plan.dst_epsg, plan.out_dim);
 
