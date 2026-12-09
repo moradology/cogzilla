@@ -2411,3 +2411,63 @@ fn format_request_classifies_and_resolves_render_format() {
         assert!(matches!(resolve(&req(None, "", Some("jxl")), T::Float32), RenderFormat::Image { ct: "image/jxl", .. }));
     }
 }
+
+#[tokio::test]
+async fn dynamic_metatile_cog_route_matches_direct_tiles_across_formats() {
+    let world = 20_037_508.342_789_244;
+    let path = std::env::temp_dir().join(format!("cogzilla-metatile-{}.tif", std::process::id()));
+    let samples: Vec<_> = (0..512_u32 * 512)
+        .flat_map(|i| {
+            let (x, y) = (i % 512, i / 512);
+            (((x * x + y * x + y * y) % 251) as f32).to_le_bytes()
+        })
+        .collect();
+    std::fs::write(
+        &path,
+        cogzilla_tiff::geotiff::encode_geotiff_f32(
+            512,
+            512,
+            &samples,
+            [-world, -world, world, world],
+            3857,
+            false,
+        ),
+    )
+    .unwrap();
+    let mut engine = TileEngine::new(16 << 20);
+    engine.metatiles = None;
+    let direct = Arc::new(engine);
+    let mut engine = TileEngine::new(16 << 20);
+    engine.metatiles = Some(Arc::new(
+        cogzilla_tiler::metatile::DynamicMetatileScheduler::new(std::time::Duration::from_millis(
+            3,
+        )),
+    ));
+    let grouped = Arc::new(engine);
+    let urls = ["0/0.png","1/0.webp","0/1.jpg","1/1.png"].map(|tile|
+        format!("/cog/tiles/WebMercatorQuad/1/{tile}?url={}&algorithm=roughness&rescale=0,255&resampling=nearest",path.display()));
+    let results =
+        futures_util::future::join_all(urls.iter().map(|url| get_req(&grouped, url))).await;
+    for (url, (status, headers, body)) in urls.iter().zip(results) {
+        let (expected_status, expected_headers, expected) = get_req(&direct, url).await;
+        assert_eq!(expected_status, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            headers[hyper::header::CONTENT_TYPE],
+            expected_headers[hyper::header::CONTENT_TYPE]
+        );
+        if url.contains(".png") {
+            let pixels = cogzilla_tiler::decode_png_rgba(&body).unwrap();
+            let oracle = cogzilla_tiler::decode_png_rgba(&expected).unwrap();
+            assert!(pixels == oracle, "pixel mismatch for {url}");
+        } else {
+            assert!(body == expected, "encoded tile mismatch for {url}");
+        }
+    }
+    // A shared rectangular strip takes the bbox path instead of a separate XYZ render
+    // for each requested coordinate. This also detects a disconnected scheduler hook.
+    use std::sync::atomic::Ordering;
+    assert!(grouped.tiler.stats.tiles_served.load(Ordering::Relaxed)
+        < direct.tiler.stats.tiles_served.load(Ordering::Relaxed));
+    std::fs::remove_file(path).unwrap();
+}

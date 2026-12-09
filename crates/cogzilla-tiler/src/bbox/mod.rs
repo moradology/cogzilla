@@ -17,6 +17,7 @@ type StatsOptions = std::convert::Infallible;
 pub use self::coord_map::BboxCoordMap;
 pub use self::core::BboxRenderRequest;
 pub use self::geom::select_ifd_for_bbox;
+pub(crate) use self::geom::select_ifd_for_bbox_with_affine;
 pub use crate::exact_f64::{ExactF64RenderRequest, render_exact_f64_array_with_ortho};
 pub use self::grid::{
     affines_match, cogs_share_base_grid, geo_keys_match, validate_multi_cog_grid,
