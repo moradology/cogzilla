@@ -3,12 +3,11 @@
 
 The [v0.15 benchmark report](benchmarks-v0.15.md) covers TiTiler comparisons,
 real cloud I/O, scaling, and memory. See also the [GPU measurements](gpu-benchmarks.md).
-The tables below come from the [deterministic counters](../benches/baseline/deterministic.json)
-and [kernel timing samples](../benches/baseline/kernels.json).
+The tables below use the committed [benchmark baselines](../benches/baseline/).
 
 ## Recorded suite results
 
-Machine `Nathans-MacBook-Air.local-macos-aarch64-10cpu` · Commit `76957062a24d7bd3272983099e0e8d7bc18c1086-dirty` · Build `profile=debug opt-level=0 -C target-cpu=native`
+Machine `portable` · Commit `97392993526b8b5e8b1f0b487c0039f5f33bfde0` · Build `profile=debug opt-level=0 -C target-cpu=native`
 
 | Group | Benchmark | Metric | Value | Unit | p25 (µs) | p75 (µs) | Samples |
 | --- | --- | --- | ---: | --- | ---: | ---: | ---: |
@@ -36,12 +35,3 @@ Machine `Nathans-MacBook-Air.local-macos-aarch64-10cpu` · Commit `76957062a24d7
 | zarr | BM-15-shard-concurrent-control-cold | origin_gets | 65 | requests | — | — | — |
 | zarr | BM-15-shard-concurrent-control-warm | origin_bytes | 0 | bytes | — | — | — |
 | zarr | BM-15-shard-concurrent-control-warm | origin_gets | 0 | requests | — | — | — |
-
-Machine `Nathans-MacBook-Air.local-macos-aarch64-10cpu` · Commit `cfe244eb03ed1c6cede4a167d0045bd9f3f77911-dirty` · Build `profile=release opt-level=3 -C target-cpu=native`
-
-| Group | Benchmark | Metric | Value | Unit | p25 (µs) | p75 (µs) | Samples |
-| --- | --- | --- | ---: | --- | ---: | ---: | ---: |
-| kernels | BM-21-svf-neon | median_us | 50.0205 | us | 46.271 | 56.57275 | 10 |
-| kernels | BM-21-svf-neon | pixels_per_second | 1.8424446e+08 | pixels/s | — | — | — |
-| kernels | BM-21-svf-nodata-aware-control | median_us | 693.334 | us | 634.052 | 767.4895 | 10 |
-| kernels | BM-21-svf-nodata-aware-control | pixels_per_second | 13292295 | pixels/s | — | — | — |

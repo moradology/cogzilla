@@ -37,6 +37,7 @@ def measure_revision(tree, sha, section, group, deterministic):
     git("checkout", "--detach", sha, cwd=tree)
     env = dict(os.environ, CARGO_TARGET_DIR=str(Path("target").resolve()))
     if group == "wasm":
+        env["WASM_SPLIT"] = "0"
         subprocess.run(["bash", "scripts/build-wasm.sh", "simd128"], cwd=tree, env=env,
                        stdout=sys.stderr, check=True)
         rows = wasm_records(tree / WASM, repo=tree)
@@ -59,7 +60,7 @@ def locate(tree, commits, name, entry, measure):
     def probe(sha):
         rows = measure(tree, sha, section, entry["group"], entry["deterministic"])
         if name not in rows:
-            raise ValueError(f"{sha} has no measurement for {name}")
+            return True
         failures, _ = compare([rows[name]], {name: entry})
         return bool(failures)
 

@@ -48,8 +48,10 @@ on:
         default: benches/baseline/cogzilla_results.json
 
 concurrency:
-  group: ${{ github.event_name == 'schedule' && 'bench-nightly' || format('bench-{0}', github.run_id) }}
-  cancel-in-progress: false
+  group: >-
+    ${{ github.event_name == 'pull_request' && format('bench-pr-{0}', github.event.pull_request.number) ||
+        github.event_name == 'schedule' && 'bench-nightly' || format('bench-dispatch-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -115,7 +117,7 @@ jobs:
           tool: wasm-bindgen-cli@0.2.130,wasm-opt
       - name: Build simd128 benchmark package
         if: env.GROUP == 'wasm' || env.GROUP == 'all'
-        run: bash scripts/build-wasm.sh simd128
+        run: WASM_SPLIT=0 bash scripts/build-wasm.sh simd128
       - uses: astral-sh/setup-uv@v5
         if: (env.GROUP == 'all' || env.GROUP == 'cog') && env.DETERMINISTIC_ONLY != 'true'
 
@@ -168,7 +170,12 @@ jobs:
         id: ratchet
         run: |
           args=()
-          if [[ "$FULL_SUITE" == true ]]; then args+=(--require-complete); fi
+          if [[ "$FULL_SUITE" == true ]]; then
+            args+=(--require-complete)
+          elif [[ -z "$MAX_SECONDS" ]]; then
+            args+=(--require-groups "$GROUP")
+            if [[ "$DETERMINISTIC_ONLY" == true ]]; then args+=(--deterministic-only); fi
+          fi
           python3 benches/check_ratchet.py --results benches/results/suite.json "${args[@]}" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash
 

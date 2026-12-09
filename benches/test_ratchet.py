@@ -29,8 +29,8 @@ BASE = dict(schema_version=1, entries={NAME: ENTRY}, waivers=[])
 
 
 class RatchetTests(unittest.TestCase):
-    def compare(self, value, **changes):
-        return ratchet.compare([dict(ROW, value=value)], {NAME: dict(ENTRY, **changes)})
+    def compare(self, measured, **changes):
+        return ratchet.compare([dict(ROW, value=measured)], {NAME: dict(ENTRY, **changes)})
 
     def test_improvement_recommends_tighten(self):
         errors, notes = self.compare(94)
@@ -48,6 +48,35 @@ class RatchetTests(unittest.TestCase):
         errors, notes = self.compare(106, direction="higher_is_better")
         self.assertFalse(errors)
         self.assertIn("tighten", notes[0])
+
+    def test_inclusive_decimal_boundaries(self):
+        for direction, outside in [("lower_is_better", 1.100001), ("higher_is_better", 0.899999)]:
+            entry = dict(value=1.0, tolerance_pct=10, direction=direction)
+            with self.subTest(direction=direction):
+                for boundary in (0.9, 1.1, 1.1 + 1e-14, 0.9 - 1e-14):
+                    self.assertEqual(self.compare(boundary, **entry), ({}, []))
+                self.assertIn(NAME, self.compare(outside, **entry)[0])
+
+    def test_require_groups_checks_only_selected_metrics(self):
+        timing = dict(ENTRY, metric="median_us", deterministic=False)
+        wasm = dict(ENTRY, group="wasm", metric="raw_bytes")
+        entries = {schema.key(e): e for e in (ENTRY, timing, wasm)}
+        with tempfile.TemporaryDirectory() as tmp:
+            base, results = Path(tmp) / "base", Path(tmp) / "results"
+            base.write_text(json.dumps(dict(BASE, entries=entries)))
+            results.write_text(json.dumps([ROW]))
+            cmd = [sys.executable, HERE / "check_ratchet.py", "--results", results, "--ratchet", base,
+                   "--require-groups"]
+            for groups, flags, missing in [
+                ("cache,zarr", [], [timing]),
+                ("cache,zarr", ["--deterministic-only"], []),
+                ("all", ["--deterministic-only"], [wasm]),
+            ]:
+                with self.subTest(groups=groups, flags=flags):
+                    run = subprocess.run(cmd + [groups, *flags], capture_output=True, text=True)
+                    self.assertEqual(run.returncode, int(bool(missing)))
+                    self.assertEqual(run.stderr.splitlines(),
+                                     [f"missing required measurement {schema.key(e)}" for e in missing])
 
     def test_skips_partial_groups_and_full_gate(self):
         skip = {k: v for k, v in ROW.items() if k not in ("metric", "value", "unit")}
@@ -186,6 +215,12 @@ class ReportAndRunnerTests(unittest.TestCase):
 
 
 class WorkflowHelperTests(unittest.TestCase):
+    def test_bisect_attributes_a_dropped_metric(self):
+        def measure(tree, sha, section, group, deterministic):
+            return {NAME: ROW} if sha < 2 else {}
+
+        self.assertEqual(bisect_regression.locate(None, range(5), NAME, ENTRY, measure), 2)
+
     def test_bisect_attributes_a_measured_size_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

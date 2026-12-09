@@ -7,8 +7,8 @@
     "value": 64.0,
     "unit": "requests",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -19,8 +19,8 @@
     "value": 1048576.0,
     "unit": "bytes",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -31,8 +31,8 @@
     "value": 0.0,
     "unit": "requests",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -43,8 +43,8 @@
     "value": 0.0,
     "unit": "bytes",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -55,8 +55,8 @@
     "value": 65.0,
     "unit": "requests",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -67,8 +67,8 @@
     "value": 1311744.0,
     "unit": "bytes",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -79,8 +79,8 @@
     "value": 0.0,
     "unit": "requests",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -91,8 +91,8 @@
     "value": 0.0,
     "unit": "bytes",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -103,8 +103,8 @@
     "value": 5.0,
     "unit": "requests",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -115,8 +115,8 @@
     "value": 1311744.0,
     "unit": "bytes",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -127,8 +127,8 @@
     "value": 0.0,
     "unit": "requests",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -139,8 +139,8 @@
     "value": 0.0,
     "unit": "bytes",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -151,8 +151,8 @@
     "value": 0.0,
     "unit": "entries",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -163,8 +163,8 @@
     "value": 128.0,
     "unit": "lookups",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -175,8 +175,8 @@
     "value": 128.0,
     "unit": "lookups",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -187,8 +187,8 @@
     "value": 128.0,
     "unit": "entries",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -199,8 +199,8 @@
     "value": 128.0,
     "unit": "lookups",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -211,8 +211,8 @@
     "value": 128.0,
     "unit": "lookups",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -223,8 +223,8 @@
     "value": 0.0,
     "unit": "entries",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -235,8 +235,8 @@
     "value": 128.0,
     "unit": "lookups",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -247,8 +247,8 @@
     "value": 128.0,
     "unit": "lookups",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -259,8 +259,8 @@
     "value": 128.0,
     "unit": "entries",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -271,8 +271,8 @@
     "value": 128.0,
     "unit": "lookups",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   },
   {
@@ -283,8 +283,8 @@
     "value": 128.0,
     "unit": "lookups",
     "deterministic": true,
-    "commit": "76957062a24d7bd3272983099e0e8d7bc18c1086-dirty",
-    "machine": "Nathans-MacBook-Air.local-macos-aarch64-10cpu",
+    "commit": "97392993526b8b5e8b1f0b487c0039f5f33bfde0",
+    "machine": "portable",
     "build_flags": "profile=debug opt-level=0 -C target-cpu=native"
   }
 ]

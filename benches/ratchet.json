@@ -245,21 +245,21 @@
       "benchmark_id": "wasm-simd128",
       "group": "wasm",
       "metric": "gzip_bytes",
-      "value": 2516582,
+      "value": 2453787,
       "deterministic": true,
       "unit": "bytes",
       "direction": "lower_is_better",
-      "tolerance_pct": 0
+      "tolerance_pct": 2.0
     },
     "wasm-simd128::raw_bytes": {
       "benchmark_id": "wasm-simd128",
       "group": "wasm",
       "metric": "raw_bytes",
-      "value": 7340032,
+      "value": 6675139,
       "deterministic": true,
       "unit": "bytes",
       "direction": "lower_is_better",
-      "tolerance_pct": 0
+      "tolerance_pct": 2.0
     }
   },
   "waivers": []

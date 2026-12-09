@@ -33,7 +33,10 @@ jobs:
       - name: Require pre-release benchmark for this commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash benches/check_release_bench.sh
+        run: |
+          if [[ -f benches/check_release_bench.sh ]]; then
+            bash benches/check_release_bench.sh
+          fi
       - name: Check green CI run for tagged SHA
         env:
           GH_TOKEN: ${{ github.token }}

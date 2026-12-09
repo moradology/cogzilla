@@ -2,8 +2,10 @@
 """Check a benchmark run or review a proposed baseline change."""
 
 import argparse
+import math
 import sys
 
+from run_suite import GROUPS
 from bench_schema import key, number, read, records, require, strings, version
 
 
@@ -31,7 +33,7 @@ def loss(entry, value):
     return delta if entry["direction"] == "lower_is_better" else -delta
 
 
-def compare(rows, entries, complete=False):
+def compare(rows, entries, complete=False, require_groups=(), deterministic_only=False):
     failures, notes, seen = {}, [], set()
     for row in rows:
         if row.get("skipped"):
@@ -43,15 +45,21 @@ def compare(rows, entries, complete=False):
         seen.add(name)
         entry = entries[name]
         require(all(row[k] == entry[k] for k in ("group", "unit", "deterministic")), f"{name}: metadata changed")
-        change = loss(entry, row["value"])
+        value = row["value"]
         margin = abs(entry["value"]) * entry["tolerance_pct"] / 100
         detail = f"{name}: {entry['value']} -> {row['value']} {entry['unit']}"
-        if change > margin:
+        lower, upper = entry["value"] - margin, entry["value"] + margin
+        below = value < lower and not math.isclose(value, lower, rel_tol=1e-12, abs_tol=1e-12)
+        above = value > upper and not math.isclose(value, upper, rel_tol=1e-12, abs_tol=1e-12)
+        lower_is_better = entry["direction"] == "lower_is_better"
+        if (above and lower_is_better) or (below and not lower_is_better):
             failures[name] = f"regression {detail}"
-        elif change < -margin:
+        elif below or above:
             notes.append(f"tighten {detail}")
-    if complete:
-        for name in sorted(entries.keys() - seen):
+    for name in sorted(entries.keys() - seen):
+        entry = entries[name]
+        selected = entry["group"] in require_groups or "all" in require_groups
+        if complete or (selected and (entry["deterministic"] or not deterministic_only)):
             failures[name] = f"missing required measurement {name}"
     return failures, notes
 
@@ -92,13 +100,20 @@ def main():
     p.add_argument("--base-ratchet")
     p.add_argument("--head-ratchet")
     p.add_argument("--require-complete", action="store_true", help="Require every committed metric on a full run")
+    p.add_argument("--require-groups", help="Require metrics from these comma-separated groups (or all)")
+    p.add_argument("--deterministic-only", action="store_true", help="Only require deterministic metrics in selected groups")
     args = p.parse_args()
     if args.check_diff:
         if not args.base_ratchet or not args.head_ratchet:
             p.error("--check-diff requires --base-ratchet and --head-ratchet")
         errors = check_diff(validate(read(args.base_ratchet)), validate(read(args.head_ratchet)))
     else:
-        failures, notes = compare(records(read(args.results)), validate(read(args.ratchet))["entries"], args.require_complete)
+        groups = {group.strip() for group in args.require_groups.split(",")} if args.require_groups is not None else set()
+        unknown = groups.difference(GROUPS, {"all"})
+        if unknown:
+            p.error(f"unknown required groups: {sorted(unknown)}")
+        failures, notes = compare(records(read(args.results)), validate(read(args.ratchet))["entries"],
+                                  args.require_complete, groups, args.deterministic_only)
         for note in notes:
             print(note)
         errors = failures.values()
