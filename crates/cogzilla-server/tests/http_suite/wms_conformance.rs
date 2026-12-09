@@ -5,7 +5,7 @@ use crate::common;
 use std::sync::Arc;
 
 use cogzilla_server::TileEngine;
-use common::{GeoTiffBuilder, TempDir, TestResp, decode_png_rgba, get, test_engine};
+use common::{GeoTiffBuilder, TempDir, TestResp, decode_png_rgba, get, get_hdrs, test_engine};
 use hyper::StatusCode;
 
 /// A 512 x 512, 30 m, three-band float32 COG in EPSG:32610 with its corner at
@@ -1027,6 +1027,12 @@ async fn cog_coverage_subsets_and_describes_the_grid() {
     assert!(tif.body.starts_with(b"II*\0") || tif.body.starts_with(b"II+\0"), "a GeoTIFF");
     let png = get(&engine, &format!("/cog/coverage?url={url}&subset=x(-122.98:-122.86),y(37.93:38.03)&f=png&bidx=1&rescale=0,1")).await;
     assert!(is_png(&png), "{}", text(&png));
+    // Without `f=`, `Accept` picks the representation, so the response varies on it; `f=` does not.
+    let vary = |r: &TestResp| r.headers.get_all("vary").iter().any(|v| v.to_str().unwrap().contains("Accept"));
+    assert!(vary(&tif));
+    assert!(!vary(&png));
+    let by_accept = get_hdrs(&engine, &format!("/cog/coverage?url={url}&{subset}&bidx=1&rescale=0,1"), &[("accept", "image/png")]).await;
+    assert!(is_png(&by_accept) && vary(&by_accept), "{}", text(&by_accept));
     assert_eq!(get(&engine, &format!("/cog/coverage?url={url}&subset=x(1)")).await.status, StatusCode::BAD_REQUEST);
     // One axis in EPSG:3857 metres: the other spans the coverage in the same CRS.
     let one_axis = get(&engine, &format!("/cog/coverage?url={url}&subset-crs=EPSG:3857&subset=x(-13690070:-13676712)&f=png&bidx=1&rescale=0,1")).await;

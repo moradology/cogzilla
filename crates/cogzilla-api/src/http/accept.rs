@@ -288,8 +288,12 @@ mod tests {
             TileVariantKey::new("/p", &Negotiation::Chosen { fmt: "webp" }, None).cache_key("q"),
             TileVariantKey::new("/p", &Negotiation::Chosen { fmt: "webp" }, Some(1)).cache_key("q"),
             TileVariantKey::new("/p", &Negotiation::Chosen { fmt: "webp" }, Some(2)).cache_key("q"),
-            TileVariantKey::new("/p", &Negotiation::NoMatch { explicit_auto: true }, None).cache_key("q"),
         ];
+        // `NoMatch` serves the default output: same key as `Off` for the same path and query.
+        assert_eq!(
+            TileVariantKey::new("/p", &Negotiation::NoMatch { explicit_auto: true }, None).cache_key("q"),
+            TileVariantKey::new("/p", &Negotiation::Off, None).cache_key("q"),
+        );
         assert_eq!(keys[3], "/p|accept=webp?q#grids=1");
         let set: std::collections::HashSet<_> = keys.iter().collect();
         assert_eq!(set.len(), keys.len());
