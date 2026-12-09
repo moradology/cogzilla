@@ -131,3 +131,104 @@ test('transitioning a previously cached URL to Cache-Control: max-age=0 evicts s
   assert.equal(pool.stats().usedBytes, 0);
   assert.equal(await (await pool.fetch('https://cdn.example/flip.zarr/.zmetadata')).text(), 'v3');
 });
+
+test('span-joiner abort then same-key re-request does not leak the origin slot', async () => {
+  const pending = [];
+  const pool = new SharedFetchPool({
+    baseFetch: (url, init) =>
+      new Promise((resolve, reject) => {
+        const req = { resolve, signal: init.signal };
+        pending.push(req);
+        // The aborted fetch rejects late, leaving room for a same-key request to slip in.
+        init.signal.addEventListener('abort', () => setTimeout(() => reject(init.signal.reason), 20), {
+          once: true,
+        });
+      }),
+  });
+  const url = 'https://cdn.example/leak.tif';
+  const origin = 'https://cdn.example';
+
+  const ctlA = new AbortController();
+  const a = pool.fetch(url, { headers: { Range: 'bytes=0-99' }, signal: ctlA.signal });
+  const ctlB = new AbortController();
+  const b = pool.fetch(url, { headers: { Range: 'bytes=10-19' }, signal: ctlB.signal });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(pending.length, 1, 'B joins A’s span');
+  assert.equal(pool.stats().inFlightSubrangeHits, 1);
+
+  ctlA.abort();
+  ctlB.abort();
+  await assert.rejects(a, { name: 'AbortError' });
+  await assert.rejects(b, { name: 'AbortError' });
+
+  // C reuses A's flight key before the aborted fetch has rejected.
+  const c = pool.fetch(url, { headers: { Range: 'bytes=0-99' } });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(pending.length, 2, 'C dispatches a fresh fetch');
+  pending[1].resolve(
+    new Response(new Uint8Array(100), {
+      status: 206,
+      headers: { 'Content-Range': 'bytes 0-99/1000' },
+    }),
+  );
+  assert.equal((await (await c).arrayBuffer()).byteLength, 100);
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(pool._originFlights.get(origin) ?? 0, 0);
+  assert.equal(pool._originBusyCount(origin), 0);
+  assert.equal(pool._slotWaiters.size, 0);
+  assert.equal(pool._inFlight.size, 0);
+  assert.equal(pool._inFlightSpans.size, 0);
+});
+
+test('synchronous baseFetch throw leaves no flight registered', async () => {
+  const pool = new SharedFetchPool({
+    baseFetch: () => {
+      throw new TypeError('sync boom');
+    },
+  });
+  await assert.rejects(
+    pool.fetch('https://cdn.example/sync.tif', { headers: { Range: 'bytes=0-99' } }),
+    { message: 'sync boom' },
+  );
+  assert.equal(pool._originFlights.size, 0);
+  assert.equal(pool._inFlight.size, 0);
+  assert.equal(pool._inFlightSpans.size, 0);
+});
+
+test('last-consumer abort does not dispatch its own waiting hedge', async () => {
+  const calls = [];
+  const pool = new SharedFetchPool({
+    hedgeMs: 5,
+    baseFetch: (url, init) => {
+      calls.push(url);
+      return new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+      });
+    },
+  });
+  // Five un-hedged full-object flights hold the other origin slots.
+  const fillers = new AbortController();
+  const held = [];
+  for (let i = 0; i < 5; i++) {
+    held.push(pool.fetch(`https://cdn.example/fill${i}`, { signal: fillers.signal }).catch(() => {}));
+  }
+  const ctl = new AbortController();
+  const p = pool.fetch('https://cdn.example/hedge.tif', {
+    headers: { Range: 'bytes=0-99' },
+    signal: ctl.signal,
+  });
+  await new Promise((r) => setTimeout(r, 30)); // hedge timer fires and waits on a slot
+  assert.equal(calls.length, 6);
+  assert.equal(pool.stats().hedgesFired, 0);
+
+  ctl.abort();
+  await assert.rejects(p, { name: 'AbortError' });
+  assert.equal(calls.length, 6, 'no hedge GET after the last consumer aborted');
+  assert.equal(pool.stats().hedgesFired, 0);
+
+  fillers.abort();
+  await Promise.all(held);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(pool._originBusyCount('https://cdn.example'), 0);
+});
