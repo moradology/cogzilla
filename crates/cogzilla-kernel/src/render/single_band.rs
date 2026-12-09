@@ -836,6 +836,15 @@ pub(super) fn encode_opaque_u8_index_rows<const N: usize>(
     encode_opaque_u8_index_rows_wh(N, N, style, img_buf, row_buf, fill_u8_row)
 }
 
+#[inline]
+pub(super) fn scalar_rgba(val: f32, lut: &ColormapLut, inv_range: f32, min_val: f32) -> [u8; 4] {
+    if val.is_nan() {
+        [0; 4]
+    } else {
+        lut.rgba_u32[usize::from(rescale_u8(val, inv_range, min_val))].to_le_bytes()
+    }
+}
+
 /// Encode a styled single-band `width x height` visual image using caller-provided scratch buffers
 /// and a monomorphized row-producing closure `sample_row(py, &mut row_f32)`.
 #[inline(always)]
@@ -941,15 +950,8 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                 let row_off = py * width * 4;
                 for px in 0..width {
                     let val = row_f32[px];
-                    let px_u32 = if val.is_nan() {
-                        0
-                    } else {
-                        let idx = rescale_u8(val, inv_range, min_val) as usize;
-                        // SAFETY: `rescale_u8` returns `u8` and `lut.rgba_u32` has length 256.
-                        unsafe { *lut.rgba_u32.get_unchecked(idx) }
-                    };
                     let off = row_off + px * 4;
-                    buf[off..off + 4].copy_from_slice(&px_u32.to_le_bytes());
+                    buf[off..off + 4].copy_from_slice(&scalar_rgba(val, lut, inv_range, min_val));
                 }
             }
             if let OutputFormat::Jxl { quality, lossless, .. } = style.format

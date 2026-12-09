@@ -4,6 +4,8 @@
 //! Operates strictly in linear power domain before any optional `fast_db_from_power` /
 //! `SpectralExpr::SarRgb` decibel conversion so multiplicative speckle statistics remain valid.
 
+pub(super) mod rolling;
+
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_proj::CoordPlan;
 pub use cogzilla_raster::SpeckleAlgorithm;
@@ -633,6 +635,9 @@ pub fn speckle_filter_plane_into(
         out[..n].fill(f32::NAN);
         return;
     }
+    if !matches!(alg, SpeckleAlgorithm::RefinedLee { .. }) {
+        return rolling::filter(padded, pw, ph, h, alg, out);
+    }
     filter_sat_into(
         padded,
         pw,
@@ -676,6 +681,10 @@ pub fn speckle_filter_unpadded(plane: &[f32], w: usize, h: usize, alg: SpeckleAl
     }
     let mut out = vec![f32::NAN; nout];
     if plane.len() < nout {
+        return out;
+    }
+    if !matches!(alg, SpeckleAlgorithm::RefinedLee { .. }) {
+        rolling::filter(plane, w, h, 0, alg, &mut out);
         return out;
     }
     filter_sat_into(
