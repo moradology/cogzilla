@@ -35,6 +35,14 @@ pub struct StoreTelemetrySnapshot {
     pub remote_bytes_fetched: u64,
 }
 
+/// Compressed HTTP byte-range cache snapshot (`#1494`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompressedRangeCacheStats {
+    pub used_bytes: usize,
+    pub max_bytes: usize,
+    pub hits: u64,
+}
+
 fn slice_local_range(local: &Bytes, offset: u64, len: u64) -> RangeResponse {
     let total = local.len() as u64;
     RangeResponse {
@@ -393,6 +401,20 @@ impl WasmByteStore {
 
     pub fn compressed_range_cache_bytes(&self) -> usize {
         self.backend.compressed_range_cache_bytes()
+    }
+
+    pub fn compressed_range_cache_stats(&self) -> CompressedRangeCacheStats {
+        self.backend.compressed_range_cache_stats()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_fetch(&self, fetch_fn: Option<js_sys::Function>) {
+        self.backend.set_fetch(fetch_fn);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn custom_fetch(&self) -> Option<js_sys::Function> {
+        self.backend.custom_fetch()
     }
 
     pub fn set_compressed_range_cache_bytes(&self, max_bytes: usize) {

@@ -148,7 +148,7 @@ class WorkerClient {
   }
 
   async _handleProxyFetch(msg) {
-    const { fetchId, url, method, headers, cache } = msg;
+    const { fetchId, url, method, headers, cache, credentials, mode } = msg;
     const safeCache = sanitizeCacheMode(cache);
     const ac = new AbortController();
     this.fetchControllers.set(fetchId, ac);
@@ -157,6 +157,8 @@ class WorkerClient {
         method,
         headers,
         ...(safeCache && safeCache !== 'default' ? { cache: safeCache } : {}),
+        ...(credentials ? { credentials } : {}),
+        ...(mode ? { mode } : {}),
         signal: ac.signal,
       });
       const body = await resp.arrayBuffer();

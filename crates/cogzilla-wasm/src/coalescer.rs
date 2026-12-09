@@ -470,11 +470,16 @@ pub(crate) mod wasm_impl {
         if flight.is_aborted() || span_len == 0 {
             return Ok(true);
         }
-        let global = js_sys::global();
-        let Ok(fetch_fn) = js_sys::Reflect::get(&global, &JsValue::from_str("fetch"))
-            .and_then(|v| v.dyn_into::<js_sys::Function>())
-        else {
-            return Ok(false);
+        let (this_arg, fetch_fn) = if let Some(custom) = inner.custom_fetch() {
+            (JsValue::UNDEFINED, custom)
+        } else {
+            let global = js_sys::global();
+            let Ok(fetch_fn) = js_sys::Reflect::get(&global, &JsValue::from_str("fetch"))
+                .and_then(|v| v.dyn_into::<js_sys::Function>())
+            else {
+                return Ok(false);
+            };
+            (global.into(), fetch_fn)
         };
 
         let init = js_sys::Object::new();
@@ -500,7 +505,7 @@ pub(crate) mod wasm_impl {
         let _ = js_sys::Reflect::set(&init, &JsValue::from_str("headers"), &headers);
 
         let promise = fetch_fn
-            .call2(&global, &JsValue::from_str(uri), &init)
+            .call2(&this_arg, &JsValue::from_str(uri), &init)
             .map_err(|e| IoError::Transport(format!("fetch() call failed: {e:?}")))?
             .dyn_into::<js_sys::Promise>()
             .map_err(|_| IoError::Transport("fetch() did not return Promise".into()))?;

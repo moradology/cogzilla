@@ -949,6 +949,7 @@ pub struct FetchByteStore {
     telemetry: std::rc::Rc<std::cell::RefCell<FetchTelemetry>>,
     capture_cache_control: Option<std::rc::Rc<std::cell::RefCell<Option<String>>>>,
     cache_reload: bool,
+    custom_fetch: std::rc::Rc<std::cell::RefCell<Option<js_sys::Function>>>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1168,30 +1169,53 @@ impl FetchByteStore {
         t.bytes_read = 0;
     }
 
-    async fn fetch_request(req: &web_sys::Request) -> Result<web_sys::Response, IoError> {
+    /// Install or clear an injectable JS `fetch(input, init?) -> Promise<Response>` transport
+    /// (`#1494`). Passing `None` restores the default `Window`/`WorkerGlobalScope`/`globalThis.fetch`.
+    pub fn set_fetch(&self, fetch_fn: Option<js_sys::Function>) {
+        *self.custom_fetch.borrow_mut() = fetch_fn;
+    }
+
+    /// Return the currently installed custom JS fetch transport, if any.
+    pub fn custom_fetch(&self) -> Option<js_sys::Function> {
+        self.custom_fetch.borrow().clone()
+    }
+
+    async fn fetch_request(&self, req: &web_sys::Request) -> Result<web_sys::Response, IoError> {
         use wasm_bindgen::JsCast;
         use wasm_bindgen_futures::JsFuture;
 
-        let global = js_sys::global();
-        let promise = if let Some(win) = global.dyn_ref::<web_sys::Window>() {
-            win.fetch_with_request(req)
-        } else if let Some(worker) = global.dyn_ref::<web_sys::WorkerGlobalScope>() {
-            worker.fetch_with_request(req)
-        } else if let Ok(fetch_fn) =
-            js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("fetch"))
-                .and_then(|v| v.dyn_into::<js_sys::Function>())
-        {
+        let promise = if let Some(fetch_fn) = self.custom_fetch() {
             fetch_fn
-                .call1(&global, req.as_ref())
-                .map_err(|e| IoError::Transport(format!("globalThis.fetch() threw: {e:?}")))?
+                .call1(&wasm_bindgen::JsValue::UNDEFINED, req.as_ref())
+                .map_err(|e| IoError::Transport(format!("custom fetch() threw: {e:?}")))?
                 .dyn_into::<js_sys::Promise>()
                 .map_err(|_| {
-                    IoError::Transport("globalThis.fetch() did not return a Promise".to_string())
+                    IoError::Transport("custom fetch() did not return a Promise".to_string())
                 })?
         } else {
-            return Err(IoError::Transport(
-                "neither Window, WorkerGlobalScope, nor globalThis.fetch available".to_string(),
-            ));
+            let global = js_sys::global();
+            if let Some(win) = global.dyn_ref::<web_sys::Window>() {
+                win.fetch_with_request(req)
+            } else if let Some(worker) = global.dyn_ref::<web_sys::WorkerGlobalScope>() {
+                worker.fetch_with_request(req)
+            } else if let Ok(fetch_fn) =
+                js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("fetch"))
+                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+            {
+                fetch_fn
+                    .call1(&global, req.as_ref())
+                    .map_err(|e| IoError::Transport(format!("globalThis.fetch() threw: {e:?}")))?
+                    .dyn_into::<js_sys::Promise>()
+                    .map_err(|_| {
+                        IoError::Transport(
+                            "globalThis.fetch() did not return a Promise".to_string(),
+                        )
+                    })?
+            } else {
+                return Err(IoError::Transport(
+                    "neither Window, WorkerGlobalScope, nor globalThis.fetch available".to_string(),
+                ));
+            }
         };
         let resp_val = JsFuture::from(promise)
             .await
@@ -1518,7 +1542,7 @@ impl FetchByteStore {
     ) -> Result<BrowserRangeOutcome, IoError> {
         self.telemetry.borrow_mut().requests += 1;
         let req = self.build_request_with_signal(p.uri, "GET", Some(p.range_hdr), p.signal)?;
-        let resp = Self::fetch_request(&req).await?;
+        let resp = self.fetch_request(&req).await?;
         if let Some(header) = &self.capture_cache_control {
             header.replace(resp.headers().get("cache-control").ok().flatten());
         }
@@ -1596,7 +1620,7 @@ impl FetchByteStore {
         store.telemetry.borrow_mut().requests += 1;
         let req_epoch = store.next_size_epoch();
         let req = store.build_request_with_signal(&uri_owned, "HEAD", None, signal)?;
-        let resp = Self::fetch_request(&req).await?;
+        let resp = self.fetch_request(&req).await?;
         let status = resp.status();
         if status == 404 {
             return Ok(None);
@@ -1644,7 +1668,7 @@ impl FetchByteStore {
         }
         store.telemetry.borrow_mut().requests += 1;
         let req = store.build_request_with_signal(&uri_owned, "GET", None, signal)?;
-        let resp = Self::fetch_request(&req).await?;
+        let resp = self.fetch_request(&req).await?;
         let status = resp.status();
         if !(200..300).contains(&status) {
             return Err(IoError::HttpStatus {

@@ -243,6 +243,12 @@ pub struct WasmCacheStats {
     pub cache_misses: u64,
     pub remote_bytes_fetched: u64,
     pub tiles_rendered: u64,
+    #[serde(default)]
+    pub compressed_cache_bytes: usize,
+    #[serde(default)]
+    pub compressed_cache_cap: usize,
+    #[serde(default)]
+    pub compressed_cache_hits: u64,
 }
 
 #[cfg(feature = "zarr")]

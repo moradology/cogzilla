@@ -7,10 +7,8 @@ let proxyFetchInstalled = false;
 let nextFetchId = 1;
 const pendingFetches = new Map();
 
-function installSharedFetchProxy() {
-  if (proxyFetchInstalled) return;
-  proxyFetchInstalled = true;
-  globalThis.fetch = async (input, init = {}) => {
+function createSharedFetchTransport() {
+  return async (input, init = {}) => {
     const isReq = typeof Request !== 'undefined' && input instanceof Request;
     const url = isReq ? input.url : String(input);
     const method = (init.method || (isReq ? input.method : 'GET') || 'GET').toUpperCase();
@@ -29,6 +27,9 @@ function installSharedFetchProxy() {
     });
     const rawCache = init.cache !== undefined ? init.cache : (isReq ? input.cache : undefined);
     const cache = rawCache && rawCache !== 'default' ? rawCache : undefined;
+    const credentials =
+      init.credentials !== undefined ? init.credentials : (isReq ? input.credentials : undefined);
+    const mode = init.mode !== undefined ? init.mode : (isReq ? input.mode : undefined);
     const fetchId = nextFetchId++;
     return new Promise((resolve, reject) => {
       const onAbort = () => {
@@ -55,9 +56,22 @@ function installSharedFetchProxy() {
         method,
         headers: hdrObj,
         ...(cache ? { cache } : {}),
+        ...(credentials ? { credentials } : {}),
+        ...(mode ? { mode } : {}),
       });
     });
   };
+}
+
+function installSharedFetchProxy(wasmMod) {
+  if (proxyFetchInstalled) return;
+  proxyFetchInstalled = true;
+  const proxyFetch = createSharedFetchTransport();
+  if (wasmMod && typeof wasmMod.set_fetch === 'function') {
+    wasmMod.set_fetch(proxyFetch);
+  } else {
+    globalThis.fetch = proxyFetch;
+  }
 }
 
 async function ensureInit(
@@ -68,9 +82,6 @@ async function ensureInit(
   compressedRangeCacheBytes,
   zarrLatestTtlMs,
 ) {
-  if (useSharedFetch) {
-    installSharedFetchProxy();
-  }
   if (!mod) {
     mod = await import(jsUrl || './pkg/cogzilla_wasm.js');
   }
@@ -79,6 +90,9 @@ async function ensureInit(
       ? await mod.default({ module_or_path: module })
       : await mod.default();
     wasmMemory = exports?.memory || null;
+    if (useSharedFetch) {
+      installSharedFetchProxy(mod);
+    }
     if (blockCacheBytes > 0 && typeof mod.set_block_cache_bytes === 'function') {
       mod.set_block_cache_bytes(blockCacheBytes);
     }
