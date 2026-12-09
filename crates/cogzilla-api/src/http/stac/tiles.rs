@@ -15,9 +15,9 @@ use cogzilla_tiler::OutputFormat;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;
-use crate::http::array_resolve::{ArrayAsked, geotiff_stage_options, stac_tile_in_its_type, try_finalize_image_output_with_nodata};
+use crate::http::array_resolve::{ArrayAsked, stac_tile_in_its_type};
 use crate::http::band_request::resolve_resample;
-use crate::http::format::{data_band_count, default_band_count, geotiff_render_format, target_grid_cog, wants_scientific_jxl, wants_u16_png, widest_sample_type};
+use crate::http::format::{FormatRequest, FormatSource, data_band_count, default_band_count, target_grid_cog, widest_sample_type};
 use crate::http::ogc::{TileRequestParams, build_resolved_tile_request_for_tms, build_tile_request_for_tms, resolve_geotiff_nodata};
 use crate::http::parsing::parse_tile_path;
 use crate::http::query::ParsedQuery;
@@ -124,8 +124,7 @@ pub(super) async fn handle_tile(
             };
             let all_cog = r.assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
             let (slot_bands, ortho, item_route) = (r.slot_bands, pq_stac.ortho_options(), route_mode.is_pgstac_item());
-            let auto_fmt = ext.is_none() && pq_stac.format_param.is_none();
-            let item_auto_format = item_route && auto_fmt;
+            let item_auto_format = item_route && FormatRequest::is_auto_request(ext, &pq_stac);
             let (coord, first_cog) = (TileCoord { z, x, y }, r.assets[0].as_cog().map(|c| c.as_ref()));
             let db = default_band_count(&r.assets);
             let st = widest_sample_type(&r.assets);
@@ -137,7 +136,7 @@ pub(super) async fn handle_tile(
                 pq_stac.vector_field_route = true;
             }
 
-            let (mut treq, ct, auto_etag) = if all_cog {
+            let (treq, ct, auto_etag) = if all_cog {
                 let cogs: Vec<_> = r.assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
                 let db_cog = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
                 let (mut tr, ct, etag) = build_resolved_tile_request_for_tms(
@@ -159,16 +158,14 @@ pub(super) async fn handle_tile(
                 crate::http::vector_field::check_output(alg, treq.format, ct)?;
             }
             let vector_fmt = vector_alg.map(|alg| (alg, treq.format));
-            if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-                treq.format = geotiff_render_format(treq.format, ct, &pq_stac, first_cog, &treq.style, st, all_cog);
-            }
-            let jxl_kind = wants_scientific_jxl(treq.format, ct, &pq_stac, first_cog, &treq.style, st)?;
+            let rf = FormatRequest::from_request(ext, &pq_stac, (treq.format, ct)).resolve(&FormatSource {
+                pq: &pq_stac, source_cog: first_cog, style: &treq.style, sample_type: st,
+                allow_f64: all_cog, will_retype: stac_has_typed_retype,
+            })?;
             check_stac_tile_bounds_native(
                 &engine.tiler, &r.assets, all_cog, &r.slot_epochs, &r.referenced_epochs,
                 r.footprint_mode, tms, coord, pq_stac.buffer, treq.tile_size, &ortho,
             )?;
-            if auto_fmt { treq.format = OutputFormat::RawRgba; }
-            else if wants_u16_png(treq.format, ct, &pq_stac, first_cog, &treq.style, st) { treq.format = cogzilla_tiler::output::select::u16_png_render_format(first_cog, pq_stac.return_mask); }
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.style)?;
             let cf = pq_stac.parse_color_formula()?;
             let tms_def = cogzilla_tiler::lookup_tms(tms)
@@ -179,7 +176,7 @@ pub(super) async fn handle_tile(
 
             let plan = RenderPlan {
                 style: treq.style,
-                format: TilerOutputFormat::Raster(treq.format),
+                format: TilerOutputFormat::Raster(rf.render_fmt()),
                 resample: treq.resample,
                 unscale: pq_stac.unscale,
                 nodata_override: pq_stac.nodata,
@@ -214,10 +211,9 @@ pub(super) async fn handle_tile(
                 ));
             }
             let geotiff_nodata = resolve_geotiff_nodata(&pq_stac, first_cog);
-            let (out_bytes, out_ct) = try_finalize_image_output_with_nodata(
-                data, ct, treq.format, jxl_kind, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,
+            let (out_bytes, out_ct) = rf.finalize(
+                data, out_dim, out_dim, out_bbox, tms_def.epsg,
                 pq_stac.jpeg_quality, pq_stac.return_mask, geotiff_nodata.as_deref(),
-                geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
             )?;
             Ok((out_bytes, out_ct, auto_etag))
         }).await?;

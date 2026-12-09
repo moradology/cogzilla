@@ -230,7 +230,10 @@ impl<T: Sample> OpenFold<T> {
     /// Push one scene's band-major samples, uncollapsed [`DtypeRule`] bitset, and integer-source
     /// flag into the fold, consuming `self` and transitioning to [`FoldStep::Done`] as soon as
     /// the reduction reaches completion.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(
+        any(target_arch = "wasm32", not(all(feature = "native-io", feature = "zonal"))),
+        allow(dead_code)
+    )]
     pub(crate) fn push_scene(
         mut self,
         samples: impl Iterator<Item = T>,
@@ -1243,7 +1246,10 @@ pub(crate) fn scene_absent_f64(nodata_override: Option<f64>, cog: &OpenedCog) ->
 }
 
 /// Dtype imposed by a selection before the route's source-dtype fallback.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(
+    any(target_arch = "wasm32", not(all(feature = "native-io", feature = "zonal"))),
+    allow(dead_code)
+)]
 pub(crate) fn selection_sample_type(method: Selection) -> Option<SampleType> {
     match method {
         Selection::Count => Some(SampleType::Uint8),
@@ -1253,7 +1259,10 @@ pub(crate) fn selection_sample_type(method: Selection) -> Option<SampleType> {
 }
 
 /// Resolve the typed `.npy` [`SampleType`] for `f64` mosaic outputs.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(
+    any(target_arch = "wasm32", not(all(feature = "native-io", feature = "zonal"))),
+    allow(dead_code)
+)]
 #[inline]
 pub(crate) fn resolve_f64_npy_sample_type(
     method: Selection,

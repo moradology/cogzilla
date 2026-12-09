@@ -306,6 +306,13 @@ impl WasmByteStore {
         Self::default()
     }
 
+    /// Returns `true` when `uri` is backed by an in-memory [`Bytes`] buffer (as opposed to an
+    /// async HTTP `fetch()` or `Blob.slice()` source), allowing batch renders to execute on the
+    /// stack without per-tile `FuturesUnordered` task allocations.
+    pub(crate) fn is_in_memory_local(&self, uri: &str) -> bool {
+        self.local.read(|m| m.contains_key(uri))
+    }
+
     /// Return a shallow clone that bypasses local range/in-flight caches and sets
     /// `RequestInit.cache = "reload"` on every browser `fetch()` call (recorded in
     /// `reload_uris()` on host targets for unit testing).

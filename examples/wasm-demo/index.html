@@ -1666,7 +1666,10 @@ async function runWasmViewshed(lon, lat, demOverride) {
     map.addLayer({ id: 'viewshed-obs-pt', type: 'circle', source: 'viewshed-obs', paint: { 'circle-radius': 6, 'circle-color': '#f0a35e', 'circle-stroke-color': '#14171c', 'circle-stroke-width': 2 } });
     $('vs-status').textContent = `(${lon.toFixed(4)}, ${lat.toFixed(4)}) · ${(radiusM / 1000).toFixed(0)} km · ${dt} ms (WASM)`;
   } catch (err) {
-    if (reqId === viewshedReqId) $('vs-status').textContent = 'Viewshed error: ' + (err?.message || err);
+    if (reqId === viewshedReqId) {
+      clearViewshedOverlay();
+      $('vs-status').textContent = 'Viewshed error: ' + (err?.message || err);
+    }
   }
 }
 
