@@ -593,14 +593,30 @@ const MAX_PREPARED: usize = if cfg!(test) { 8 } else { 1024 };
 /// Wait before refetching a grid window whose fetch failed.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const PREPARE_RETRY: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 0 } else { 30 });
+/// Fetches per preparation while the grid file keeps changing under them.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const PREPARE_ATTEMPTS: usize = 3;
+
+/// How a [`GridWindow::Fetching`] entry ended, as its waiters see it.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchEnd {
+    Pending,
+    /// The entry holds the outcome (or was dropped because there is nothing to fetch).
+    Done,
+    /// The leading open was cancelled; a waiter takes over.
+    Cancelled,
+    /// [`ShiftGridRegistry::forget`] dropped the dataset; waiters stop.
+    Forgotten,
+}
 
 /// Network grid-window state of one dataset.
 #[derive(Debug)]
 enum GridWindow {
-    /// One fetch in flight; others wait on `tx` (set, or dropped, when it ends).
+    /// One fetch in flight; other opens wait on `tx` for its [`FetchEnd`].
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    Fetching { epoch: u64, tx: Arc<tokio::sync::watch::Sender<bool>> },
-    /// Fetched under grid `generation` (read before the fetch); `None`: no coverage there.
+    Fetching { epoch: u64, tx: Arc<tokio::sync::watch::Sender<FetchEnd>> },
+    /// Fetched from grid `generation`; `None`: no coverage there.
     #[cfg_attr(not(all(feature = "native-io", not(target_arch = "wasm32"))), allow(dead_code))]
     Ready { generation: u64, grid: Option<Arc<ShiftGrid>> },
     /// Last fetch failed; retried after [`PREPARE_RETRY`], never a final answer.
@@ -608,7 +624,7 @@ enum GridWindow {
     Failed { at: std::time::Instant },
 }
 
-/// Network grid windows per dataset id, bounded by [`MAX_PREPARED`].
+/// Network grid windows per dataset id, at most [`MAX_PREPARED`] of them.
 #[derive(Debug, Default)]
 struct Prepared {
     windows: HashMap<u64, GridWindow>,
@@ -617,7 +633,7 @@ struct Prepared {
 }
 
 impl Prepared {
-    /// The grid fetched for `cog_id` under `generation`, if any.
+    /// The grid fetched for `cog_id` from `generation`, if any.
     fn ready(&self, cog_id: u64, generation: u64) -> Option<&Option<Arc<ShiftGrid>>> {
         match self.windows.get(&cog_id) {
             Some(GridWindow::Ready { generation: g, grid }) if *g == generation => Some(grid),
@@ -626,15 +642,18 @@ impl Prepared {
     }
 }
 
-/// Ends a [`GridWindow::Fetching`] entry: stores the outcome (or, when the fetch was cancelled,
-/// removes the entry) only while the entry is still this fetch's, then wakes the waiters.
+/// Ends a [`GridWindow::Fetching`] entry. While the entry is still this fetch's, stores
+/// `outcome` (or removes the entry) and signals `end` to the waiters; a forgotten entry was
+/// already signalled by [`ShiftGridRegistry::forget`]. Dropped unfinished (the leading open
+/// was cancelled), it removes the entry and lets a waiter take over.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct FetchGuard<'a> {
     prepared: &'a Mutex<Prepared>,
     cog_id: u64,
     epoch: u64,
-    tx: Arc<tokio::sync::watch::Sender<bool>>,
+    tx: Arc<tokio::sync::watch::Sender<FetchEnd>>,
     outcome: Option<GridWindow>,
+    end: FetchEnd,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -646,9 +665,9 @@ impl Drop for FetchGuard<'_> {
                 Some(w) => p.windows.insert(self.cog_id, w),
                 None => p.windows.remove(&self.cog_id),
             };
+            drop(p);
+            self.tx.send_replace(self.end);
         }
-        drop(p);
-        self.tx.send_replace(true);
     }
 }
 
@@ -760,12 +779,6 @@ impl ShiftGridRegistry {
         self.grid_code(model, gk, |c| self.remote.contains_key(&c))
     }
 
-    /// Whether dataset `cog_id` needs a network grid window that has not been fetched yet
-    /// (the CRS built meanwhile must not be cached).
-    pub fn awaiting_grid(&self, model: &CrsModel, gk: &GeoKeys, cog_id: u64) -> bool {
-        self.remote_code(model, gk).is_some() && self.lock_prepared().ready(cog_id, self.generation()).is_none()
-    }
-
     fn lock_prepared(&self) -> std::sync::MutexGuard<'_, Prepared> {
         // Every critical section leaves `Prepared` consistent, so a poisoned lock is still usable.
         self.prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -782,48 +795,69 @@ impl ShiftGridRegistry {
         let Ok(model) = CrsModel::from_geo_keys(gk) else { return };
         let Some(code) = self.remote_code(&model, gk) else { return };
         let Some(network) = self.sources.network.as_ref() else { return };
-        let Some(bbox) = dataset_lonlat_box(&cog.index, model.unshifted(), 0.25) else { return };
+        let bbox = || dataset_lonlat_box(&cog.index, model.unshifted(), 0.25);
         self.prepare_window(network, cog.id, &self.remote[&code], bbox).await;
     }
 
-    /// [`Self::prepare`] once the grid file and window are known. Concurrent calls for one
-    /// dataset share a single fetch; a [`Self::forget`] meanwhile sticks.
+    /// [`Self::prepare`] once the grid file is known; `bbox` (the window) is only computed by
+    /// the open that fetches. Concurrent opens of one dataset share a single fetch, a waiter
+    /// takes over when the fetching open is cancelled, and a [`Self::forget`] meanwhile sticks.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    async fn prepare_window(&self, network: &RemoteGtg, cog_id: u64, file: &str, bbox: LonLatBox) {
-        let generation = network.generation();
-        let lead = {
-            let mut p = self.lock_prepared();
-            match p.windows.get(&cog_id) {
-                Some(GridWindow::Ready { generation: g, .. }) if *g == generation => return,
-                Some(GridWindow::Failed { at }) if at.elapsed() < PREPARE_RETRY => return,
-                Some(GridWindow::Fetching { tx, .. }) => Err(tx.subscribe()),
-                _ => {
-                    if p.windows.len() >= MAX_PREPARED && !p.windows.contains_key(&cog_id) {
-                        // In-flight fetches keep their entries so their epochs still resolve.
-                        p.windows.retain(|_, w| matches!(w, GridWindow::Fetching { .. }));
+    async fn prepare_window(&self, network: &RemoteGtg, cog_id: u64, file: &str, bbox: impl Fn() -> Option<LonLatBox>) {
+        loop {
+            let mut generation = network.generation();
+            let lead = {
+                let mut p = self.lock_prepared();
+                match p.windows.get(&cog_id) {
+                    Some(GridWindow::Ready { generation: g, .. }) if *g == generation => return,
+                    Some(GridWindow::Failed { at }) if at.elapsed() < PREPARE_RETRY => return,
+                    Some(GridWindow::Fetching { tx, .. }) => Err(tx.subscribe()),
+                    _ => {
+                        if p.windows.len() >= MAX_PREPARED && !p.windows.contains_key(&cog_id) {
+                            // In-flight fetches keep their entries so their epochs still resolve.
+                            p.windows.retain(|_, w| matches!(w, GridWindow::Fetching { .. }));
+                            if p.windows.len() >= MAX_PREPARED {
+                                return; // Every slot is mid-fetch; a later open retries.
+                            }
+                        }
+                        p.next_epoch += 1;
+                        let epoch = p.next_epoch;
+                        let tx = Arc::new(tokio::sync::watch::channel(FetchEnd::Pending).0);
+                        p.windows.insert(cog_id, GridWindow::Fetching { epoch, tx: Arc::clone(&tx) });
+                        Ok((epoch, tx))
                     }
-                    p.next_epoch += 1;
-                    let epoch = p.next_epoch;
-                    let tx = Arc::new(tokio::sync::watch::channel(false).0);
-                    p.windows.insert(cog_id, GridWindow::Fetching { epoch, tx: Arc::clone(&tx) });
-                    Ok((epoch, tx))
                 }
-            }
-        };
-        let (epoch, tx) = match lead {
-            Ok(lead) => lead,
-            Err(mut rx) => {
-                // Woken by the outcome or by a cancelled fetch; either way a later open sees
-                // the current state (`awaiting_grid` keeps a missing window uncached).
-                let _ = rx.wait_for(|done| *done).await;
+            };
+            let (epoch, tx) = match lead {
+                Ok(lead) => lead,
+                Err(mut rx) => match rx.wait_for(|e| *e != FetchEnd::Pending).await.map(|e| *e) {
+                    Ok(FetchEnd::Cancelled) => continue,
+                    _ => return,
+                },
+            };
+            let mut guard =
+                FetchGuard { prepared: &self.prepared, cog_id, epoch, tx, outcome: None, end: FetchEnd::Cancelled };
+            let Some(bbox) = bbox() else {
+                guard.end = FetchEnd::Done;
                 return;
+            };
+            for attempt in 1..=PREPARE_ATTEMPTS {
+                let result = network.horizontal(file, bbox).await;
+                // A fetch that found the file changed returns the new file's window: stamp it
+                // with the new generation only after a re-read under that generation.
+                let after = network.generation();
+                if result.is_err() || after == generation || attempt == PREPARE_ATTEMPTS {
+                    guard.outcome = Some(match result {
+                        Ok(g) => GridWindow::Ready { generation, grid: g.map(Arc::new) },
+                        Err(_) => GridWindow::Failed { at: std::time::Instant::now() },
+                    });
+                    break;
+                }
+                generation = after;
             }
-        };
-        let mut guard = FetchGuard { prepared: &self.prepared, cog_id, epoch, tx, outcome: None };
-        guard.outcome = Some(match network.horizontal(file, bbox).await {
-            Ok(g) => GridWindow::Ready { generation, grid: g.map(Arc::new) },
-            Err(_) => GridWindow::Failed { at: std::time::Instant::now() },
-        });
+            guard.end = FetchEnd::Done;
+            return;
+        }
     }
 
     /// Attach the grid registered for the dataset's geographic, projected, or model EPSG code
@@ -839,18 +873,50 @@ impl ShiftGridRegistry {
         cog_id: Option<u64>,
         footprint: Option<LonLatBox>,
     ) -> Result<CrsModel, ProjError> {
+        match cog_id {
+            Some(id) => Ok(self.attach_prepared(model, gk, id, footprint)?.0),
+            None => self.attach_with(model, gk, None, footprint),
+        }
+    }
+
+    /// [`Self::attach_for`] for dataset `cog_id`, from one snapshot of its prepared window.
+    /// Also returns the grid generation the model may be cached under, or `None` while the
+    /// dataset still awaits a network grid window (the model must not be cached).
+    pub fn attach_prepared(
+        &self,
+        model: CrsModel,
+        gk: &GeoKeys,
+        cog_id: u64,
+        footprint: Option<LonLatBox>,
+    ) -> Result<(CrsModel, Option<u64>), ProjError> {
+        let generation = self.generation();
+        if self.is_empty() {
+            return Ok((model, Some(generation)));
+        }
+        let fetched = self.lock_prepared().ready(cog_id, generation).cloned();
+        let awaiting = fetched.is_none() && self.remote_code(&model, gk).is_some();
+        let model = self.attach_with(model, gk, fetched.flatten(), footprint)?;
+        Ok((model, (!awaiting).then_some(generation)))
+    }
+
+    fn attach_with(
+        &self,
+        model: CrsModel,
+        gk: &GeoKeys,
+        fetched: Option<Arc<ShiftGrid>>,
+        footprint: Option<LonLatBox>,
+    ) -> Result<CrsModel, ProjError> {
         if self.is_empty() {
             return Ok(model);
         }
         let local = self.grid_code(&model, gk, |c| self.grids.contains_key(&c)).and_then(|c| self.grids.get(&c).cloned());
-        let fetched = || cog_id.and_then(|id| self.lock_prepared().ready(id, self.generation()).cloned().flatten());
         let refuse = |reason: &str| ProjError::UnsupportedCrs {
             reason: format!("{reason} and COGZILLA_PROJ_STRICT_GRIDS=true forbids the Helmert fallback"),
             projected: gk.projected_cs_type,
             geographic: gk.geographic_type,
             coord_trans: gk.proj_coord_trans,
         };
-        match local.or_else(fetched) {
+        match local.or(fetched) {
             Some(g) if self.sources.strict => {
                 if let Some([w, s, e, n]) = footprint {
                     let covered = (0..=8).all(|i| {
@@ -884,7 +950,14 @@ impl ShiftGridRegistry {
 
     /// Drop the fetched window of a dataset (on eviction).
     pub fn forget(&self, cog_id: u64) {
-        self.lock_prepared().windows.remove(&cog_id);
+        let removed = self.lock_prepared().windows.remove(&cog_id);
+        // Waiters on a forgotten fetch stop now rather than when that fetch ends.
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        if let Some(GridWindow::Fetching { tx, .. }) = removed {
+            tx.send_replace(FetchEnd::Forgotten);
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        drop(removed);
     }
 }
 

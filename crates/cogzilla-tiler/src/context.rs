@@ -547,7 +547,8 @@ pub struct TilerContext<S: CogBlockStore> {
     pub block_cache: Arc<SingleflightBlockCache>,
     pub raw_block_cache: Arc<RawBlockCache>,
     cog_cache: BoundedLruMap<String, Arc<OpenedCog>>,
-    crs_cache: BoundedLruMap<u64, Arc<CrsModel>>,
+    /// CRS models per dataset id, with the grid generation they were built under.
+    crs_cache: BoundedLruMap<u64, (u64, Arc<CrsModel>)>,
     /// Horizontal datum shift grids attached to COG CRS models by source EPSG (#789).
     shift_grids: Arc<crate::shift_grid::ShiftGridRegistry>,
     pub auto_rescale_cache: Arc<crate::auto_rescale::AutoRescaleCache>,
@@ -1242,10 +1243,14 @@ impl<S: CogBlockStore> TilerContext<S> {
             };
             return Err(TilerError::BadRequest(msg.into()));
         }
-        if let Some(c) = self.crs_cache.get(&cog.id) {
+        // A grid-file change makes models built from the old file stale.
+        let generation = self.shift_grids.generation();
+        if let Some((g, c)) = self.crs_cache.get(&cog.id)
+            && g == generation
+        {
             return Ok(c);
         }
-        let mut cacheable = true;
+        let mut cache_as = Some(generation);
         let crs = Arc::new(if !cog.index.has_geo_transform() && cog.index.rpc.is_some() {
             CrsModel::Geographic
         } else {
@@ -1255,13 +1260,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                 model
             } else {
                 // A model built before its network grid arrived must not stick (#789).
-                cacheable = !self.shift_grids.awaiting_grid(&model, gk, cog.id);
                 let footprint = crate::shift_grid::dataset_lonlat_box(&cog.index, model.unshifted(), 0.0);
-                self.shift_grids.attach_for(model, gk, Some(cog.id), footprint)?
+                let (model, generation) = self.shift_grids.attach_prepared(model, gk, cog.id, footprint)?;
+                cache_as = generation;
+                model
             }
         });
-        if cacheable {
-            self.crs_cache.insert(cog.id, Arc::clone(&crs));
+        if let Some(g) = cache_as {
+            self.crs_cache.insert(cog.id, (g, Arc::clone(&crs)));
         }
         Ok(crs)
     }
