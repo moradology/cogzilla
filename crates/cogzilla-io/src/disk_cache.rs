@@ -198,11 +198,13 @@ impl DiskBlockCache {
     }
 
     #[inline]
-    pub fn key_bytes(uri: &str, ifd_idx: u16, tile_idx: u32) -> [u8; 16] {
+    pub fn key_bytes(uri: &str, ifd_idx: usize, tile_idx: u32) -> [u8; 16] {
         let mut h = Sha256::new();
         h.update(uri.as_bytes());
         h.update(b"\0");
-        h.update(ifd_idx.to_le_bytes());
+        // Use a fixed width on disk across 32- and 64-bit hosts. Old u16 keys
+        // could contain blocks from a truncated index and must miss.
+        h.update((ifd_idx as u64).to_le_bytes());
         h.update(tile_idx.to_le_bytes());
         let digest = h.finalize();
         let mut out = [0u8; 16];
@@ -210,7 +212,7 @@ impl DiskBlockCache {
         out
     }
 
-    pub fn key_hex(uri: &str, ifd_idx: u16, tile_idx: u32) -> String {
+    pub fn key_hex(uri: &str, ifd_idx: usize, tile_idx: u32) -> String {
         hex::encode(Self::key_bytes(uri, ifd_idx, tile_idx))
     }
 
@@ -302,7 +304,7 @@ impl DiskBlockCache {
     /// present in the disk cache index, or increments `misses` and returns `None` immediately
     /// without touching the filesystem or Tokio's blocking pool.
     #[inline]
-    pub fn lookup_path(&self, uri: &str, ifd_idx: u16, tile_idx: u32) -> Option<([u8; 16], PathBuf)> {
+    pub fn lookup_path(&self, uri: &str, ifd_idx: usize, tile_idx: u32) -> Option<([u8; 16], PathBuf)> {
         let key = Self::key_bytes(uri, ifd_idx, tile_idx);
         let Some(entry) = self.entries.get(&key) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
@@ -367,19 +369,19 @@ impl DiskBlockCache {
 
     /// Synchronous read + CRC32 verification (call from `spawn_blocking` on async paths).
     /// Returns `Some(compressed_bytes)` on a valid hit, or `None` on miss/corruption.
-    pub fn get_sync(&self, uri: &str, ifd_idx: u16, tile_idx: u32) -> Option<Bytes> {
+    pub fn get_sync(&self, uri: &str, ifd_idx: usize, tile_idx: u32) -> Option<Bytes> {
         let (key, path) = self.lookup_path(uri, ifd_idx, tile_idx)?;
         self.read_verified_sync(key, &path)
     }
 
     /// Async wrapper: checks the in-memory index synchronously first (zero blocking-pool hops on
     /// misses), and only dispatches to `spawn_blocking` when a cached file actually exists.
-    pub async fn get(self: &Arc<Self>, uri: &str, ifd_idx: u16, tile_idx: u32) -> Option<Bytes> {
+    pub async fn get(self: &Arc<Self>, uri: &str, ifd_idx: usize, tile_idx: u32) -> Option<Bytes> {
         self.get_with_gen(uri, ifd_idx, tile_idx).await.map(|(bytes, _)| bytes)
     }
 
     pub(crate) async fn get_with_gen(
-        self: &Arc<Self>, uri: &str, ifd_idx: u16, tile_idx: u32,
+        self: &Arc<Self>, uri: &str, ifd_idx: usize, tile_idx: u32,
     ) -> Option<(Bytes, u32)> {
         let (key, path) = self.lookup_path(uri, ifd_idx, tile_idx)?;
         let c = self.clone();
@@ -399,7 +401,7 @@ impl DiskBlockCache {
 
     /// Queue a non-blocking background write of raw compressed block bytes.
     /// Never blocks or fails the caller; drops and increments `write_errors` if queue is full.
-    pub fn put_async(&self, uri: &str, ifd_idx: u16, tile_idx: u32, data: Bytes) {
+    pub fn put_async(&self, uri: &str, ifd_idx: usize, tile_idx: u32, data: Bytes) {
         if (data.len() + HEADER_LEN) as u64 > self.budget.max_bytes()
             || data.len() + HEADER_LEN > u32::MAX as usize
         {
@@ -427,7 +429,7 @@ impl DiskBlockCache {
     }
 
     /// Synchronous atomic write (also used directly in unit tests).
-    pub fn put_sync(&self, uri: &str, ifd_idx: u16, tile_idx: u32, data: &[u8]) {
+    pub fn put_sync(&self, uri: &str, ifd_idx: usize, tile_idx: u32, data: &[u8]) {
         let epoch = self.clear_epoch.load(Ordering::Acquire);
         if (data.len() + HEADER_LEN) as u64 > self.budget.max_bytes()
             || data.len() + HEADER_LEN > u32::MAX as usize

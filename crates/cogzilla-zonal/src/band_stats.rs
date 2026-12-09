@@ -921,13 +921,13 @@ pub struct BandStatsFinalize<'a> {
     pub dtype: Option<HistDtype>,
 }
 
-/// The rank rio-tiler takes a quantile `q` (0 to 1) at among `n` sorted values: with every
-/// pixel's weight 1, `numpy.searchsorted(cumsum, q * n)` is the first value whose count reaches
-/// `q * n`, so an even count's median is the lower of its two middle values.
+/// Zero-based rank of a quantile fraction (0 to 1 inclusive) among `n` sorted values.
+/// With unit pixel weights, rio-tiler selects the first value whose cumulative count
+/// reaches `quantile_fraction * n`. An even count's median is the lower middle value.
 ///
 /// See [`quantile_linear_type7`] for the full table of quantile rules used across the workspace.
-pub fn quantile_rank(n: usize, q: f64) -> usize {
-    let target = q * n as f64;
+pub fn quantile_rank(n: usize, quantile_fraction: f64) -> usize {
+    let target = quantile_fraction * n as f64;
     (target.ceil() as usize).saturating_sub(1).min(n.saturating_sub(1))
 }
 

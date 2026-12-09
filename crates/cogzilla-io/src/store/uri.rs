@@ -241,7 +241,7 @@ impl CogStore {
     /// `/vsi*`, `file://`, or local path), reusing the shared client pool, cloud credential chain,
     /// allowlist, AIMD concurrency limiter, and `IoMetrics`.
     ///
-    /// Note: takes half-open `[start, end)` bounds (matching `CogSource::fetch_range`), unlike
+    /// Legacy scalar form. Takes half-open `[start, end)` bounds (matching `CogSource::fetch_range`), unlike
     /// [`Self::fetch_uri_ranges`] and [`ByteStore::get_range`], which take `(offset, len)`.
     /// Prefer [`Self::fetch_uri_byte_range`] with [`crate::ByteRange`] to avoid mixing up the
     /// two conventions.
@@ -300,7 +300,7 @@ impl CogStore {
     /// even when cross-request batching is disabled (`COGZILLA_RANGE_COALESCE_MS=0`, the
     /// library default). The server defaults to a 3 ms adaptive window and a 10 ms maximum.
     ///
-    /// Note: each element of `ranges` is `(offset, len)` (byte offset + byte length, matching
+    /// Legacy tuple form. Each element of `ranges` is `(offset, len)` (byte offset + byte length, matching
     /// [`ByteStore::get_range`]), NOT half-open `[start, end)` like [`Self::fetch_uri_range`].
     /// Prefer [`Self::fetch_uri_byte_ranges`] with [`crate::ByteRange`] to avoid mixing up the
     /// two conventions. Ranges with `len > u32::MAX` are fetched directly via

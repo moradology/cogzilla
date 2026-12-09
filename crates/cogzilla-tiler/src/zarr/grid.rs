@@ -133,7 +133,8 @@ pub struct ZarrRectUvParams<'a> {
     pub pad: u32,
 }
 
-/// Plan `(u, v)` source pixel coordinates and covering chunk window `[wx0..wx1, wy0..wy1]`
+/// Plan `(u, v)` source pixel coordinates and half-open source pixel bounds
+/// `(col_start, row_start, col_end, row_end)` (exclusive ends)
 /// for any rectangular output grid `(out_w × out_h)` with `halo` border pixels.
 pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<(ZarrRectCoords, (u32, u32, u32, u32))> {
     let ZarrRectUvParams {

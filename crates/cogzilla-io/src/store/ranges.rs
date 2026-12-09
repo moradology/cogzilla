@@ -72,7 +72,7 @@ impl PhysicalBlockIndex {
 pub(crate) struct GapStashContext<'a> {
     pub raw_cache: &'a crate::cache::RawBlockCache,
     pub dataset_id: u64,
-    pub ifd_idx: u16,
+    pub ifd_idx: usize,
     pub decoded_block_bytes: usize,
     pub tile_offsets: &'a [u64],
     pub tile_byte_counts: &'a [u32],

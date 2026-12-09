@@ -361,7 +361,7 @@ pub(crate) fn sparse_tile_for_cog(
     let fill = cog.sparse_fill?;
     let key = BlockKey {
         dataset_id: cog.source_id,
-        ifd_idx: ifd_idx as u16,
+        ifd_idx,
         tile_idx: u32::MAX,
     };
     if let Some(t) = cache.try_get_fast(&key) {

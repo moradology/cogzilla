@@ -696,7 +696,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
         }
         let key = BlockKey {
             dataset_id: cog.id,
-            ifd_idx: ifd_idx as u16,
+            ifd_idx,
             tile_idx,
         };
         match cache.acquire_for_source(key, cog.source_id) {
@@ -737,7 +737,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             }
             let bkey = BlockKey {
                 dataset_id: cog.source_id,
-                ifd_idx: ifd_idx as u16,
+                ifd_idx,
                 tile_idx,
             };
             if let Some(rc) = raw_cache
@@ -821,7 +821,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             {
                 let bkey = BlockKey {
                     dataset_id: cog.source_id,
-                    ifd_idx: ifd_idx as u16,
+                    ifd_idx,
                     tile_idx,
                 };
                 rc.put(bkey, raw, decoded_block_bytes);

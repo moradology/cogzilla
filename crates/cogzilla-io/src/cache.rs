@@ -218,8 +218,17 @@ pub type SingleflightNotified<'a> = PortableNotified<'a>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockKey {
     pub dataset_id: u64,
-    pub ifd_idx: u16,
+    pub ifd_idx: usize,
     pub tile_idx: u32,
+}
+
+#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
+impl BlockKey {
+    /// Key for the decoded tile before masking. Valid indices into the IFD slice
+    /// fit in `isize`, so their complements are disjoint from all masked keys.
+    pub(crate) fn unmasked(self) -> Self {
+        Self { ifd_idx: !self.ifd_idx, ..self }
+    }
 }
 
 /// Shared singleflight slot carrying a leader's terminal `Ok(Arc<V>)` or `Err(Arc<E>)` to parked
