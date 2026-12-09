@@ -1,3 +1,5 @@
+import { StreamingViewport } from './streaming-viewport.js';
+
 /**
  * Stock MapLibre GL JS `CustomLayerInterface` powered by `cogzilla-wasm` (#1932).
  *
@@ -82,11 +84,13 @@ export class CogzillaStripLayer {
     engine,
     url,
     opts = {},
+    strategy = 'strip',
     maxStripWidth = 4,
     maxTextures = 72,
     opacity = 1.0,
     showBorders = true,
     onTelemetry = null,
+    onFirstDraw = null,
   }) {
     this.id = id;
     this.type = 'custom';
@@ -95,11 +99,13 @@ export class CogzillaStripLayer {
     this.engine = engine;
     this.url = url;
     this.opts = opts;
+    this.strategy = strategy;
     this.maxStripWidth = maxStripWidth;
     this.maxTextures = maxTextures;
     this.opacity = opacity;
     this.showBorders = showBorders;
     this.onTelemetry = onTelemetry;
+    this.onFirstDraw = onFirstDraw;
 
     this._map = null;
     this._gl = null;
@@ -122,6 +128,7 @@ export class CogzillaStripLayer {
     this._initShaders(gl);
 
     this._onMoveStart = () => {
+      if (this._streaming) this._cancelInFlight();
       if (this._moveTimer) {
         clearTimeout(this._moveTimer);
         this._moveTimer = null;
@@ -132,11 +139,17 @@ export class CogzillaStripLayer {
     };
     map.on('movestart', this._onMoveStart);
     map.on('moveend', this._onMoveEnd);
+    this._onStyleData = () => {
+      if (this._streaming) this._scheduleViewport();
+    };
+    map.on('styledata', this._onStyleData);
 
-    void this._initAndLoad();
+    void this._initAndLoad().catch(err => console.warn('CogzillaStripLayer load error:', err));
   }
 
   onRemove(map, gl) {
+    this._gen++;
+    map.off('styledata', this._onStyleData);
     if (this._onMoveStart) map.off('movestart', this._onMoveStart);
     if (this._onMoveEnd) map.off('moveend', this._onMoveEnd);
     this._cancelInFlight();
@@ -149,6 +162,7 @@ export class CogzillaStripLayer {
       this._handle = null;
       void this.engine.dropOptions(h);
     }
+    this._map = this._gl = null;
   }
 
   setShowBorders(show) {
@@ -157,6 +171,7 @@ export class CogzillaStripLayer {
   }
 
   async setSource(url, opts = {}) {
+    const gen = ++this._gen;
     this.url = url;
     this.opts = opts;
     this._cancelInFlight();
@@ -166,20 +181,49 @@ export class CogzillaStripLayer {
       this._handle = null;
       await this.engine.dropOptions(old);
     }
-    await this._initAndLoad();
+    if (gen === this._gen && this._gl) await this._initAndLoad();
   }
 
   async coldReload() {
+    const gen = ++this._gen;
     this._cancelInFlight();
     if (this._gl) this._clearTextures(this._gl);
-    await this.engine.clearCaches();
     this._handle = null;
+    await this.engine.clearCaches();
+    if (gen !== this._gen || !this._gl) return;
     await this._initAndLoad();
   }
 
   async _initAndLoad() {
     const gen = ++this._gen;
-    const handle = await this.engine.compileOptions('cog', JSON.stringify(this.opts || {}));
+    const start = performance.now();
+    this._firstDrawStart = start;
+    if (['auto', 'streaming-gpu'].includes(this.strategy) && this.engine.probe_streaming_plan &&
+        this._gl?.texStorage2D && this._gl.getParameter(this._gl.STENCIL_BITS) > 0 && !this.url.startsWith('local://')) {
+      try {
+        const plan = await this.engine.probe_streaming_plan(this.url, JSON.stringify(this.opts));
+        if (gen !== this._gen) return;
+        if (plan.streamable) {
+          const extra = await Promise.all((this.opts?.extra_urls || []).map(url =>
+            this.engine.probe_streaming_plan(url, '{}')));
+          if (gen !== this._gen) return;
+          if (extra.every(p => p.streamable)) {
+            this._streaming = new StreamingViewport(this, [plan, ...extra]);
+            this._scheduleViewport(start);
+            return;
+          }
+        }
+      } catch {
+        if (gen !== this._gen) return;
+      }
+    }
+    await this._loadStrips(gen, start);
+  }
+
+  async _loadStrips(gen, start) {
+    // auto_stretch is a streaming probe hint, outside the render-options schema.
+    const { auto_stretch, ...opts } = this.opts || {};
+    const handle = await this.engine.compileOptions('cog', JSON.stringify(opts));
     if (gen !== this._gen) {
       await this.engine.dropOptions(handle);
       return;
@@ -189,7 +233,7 @@ export class CogzillaStripLayer {
     if (typeof this.engine.setAdaptiveCoalesce === 'function') {
       this.engine.setAdaptiveCoalesce(null);
     }
-    this._scheduleViewport();
+    this._scheduleViewport(start);
   }
 
   _cancelInFlight() {
@@ -201,6 +245,10 @@ export class CogzillaStripLayer {
   }
 
   _clearTextures(gl) {
+    this._streaming?.dispose();
+    this._streaming = null;
+    this._backdrop?.dispose();
+    this._backdrop = null;
     for (const entry of this._textures.values()) {
       gl.deleteTexture(entry.tex);
     }
@@ -222,7 +270,30 @@ export class CogzillaStripLayer {
     }
   }
 
-  _scheduleViewport() {
+  _fallbackToStrips(gen, start) {
+    this._cancelInFlight();
+    // Keep the overview visible until the first replacement strip arrives.
+    this._backdrop = this._streaming;
+    this._streaming = null;
+    for (const entry of this._backdrop.entries.values()) {
+      if (entry.tile.ifd !== this._backdrop.coarse) this._backdrop.remove(entry);
+    }
+    this._backdrop.releaseTarget(this._gl);
+    void this._loadStrips(gen, start).catch(err => console.warn('CogzillaStripLayer fallback error:', err));
+  }
+
+  _scheduleViewport(start = performance.now()) {
+    if (this._streaming) {
+      this._cancelInFlight();
+      if (this._map.isMoving?.()) return;
+      const ac = this._abortCtrl = new AbortController();
+      const gen = this._gen;
+      void this._streaming.update(ac.signal, start).catch(() => {
+        if (ac.signal.aborted || gen !== this._gen) return;
+        this._fallbackToStrips(gen, start);
+      });
+      return;
+    }
     if (!this._map || !this._gl || !this._handle) return;
     const b = this._map.getBounds();
     const z = Math.max(0, Math.min(18, Math.floor(this._map.getZoom())));
@@ -262,7 +333,7 @@ export class CogzillaStripLayer {
     }
 
     const fBefore = this.engine.fetchStats ? this.engine.fetchStats() : null;
-    const t0 = performance.now();
+    const t0 = start;
     let ttft = null;
     let completed = 0;
 
@@ -281,6 +352,8 @@ export class CogzillaStripLayer {
             idx,
           );
           if (ac.signal.aborted || gen !== this._gen || !this._gl) return;
+          this._backdrop?.dispose();
+          this._backdrop = null;
           this._uploadStripTexture(s, res);
           completed += 1;
           const now = performance.now() - t0;
@@ -344,6 +417,7 @@ export class CogzillaStripLayer {
     if (!this.onTelemetry) return;
     const fAfter = this.engine.fetchStats ? this.engine.fetchStats() : null;
     this.onTelemetry({
+      strategy: 'strip',
       gets: fAfter && fBefore ? fAfter.originDispatches - fBefore.originDispatches : 0,
       totalOriginGets: fAfter ? fAfter.originDispatches : 0,
       dedup: fAfter ? fAfter.inFlightDedupHits : 0,
@@ -376,19 +450,25 @@ export class CogzillaStripLayer {
     this._progTex = link(
       `attribute vec2 a_pos;
        attribute vec2 a_uv;
+       uniform float u_world;
+       uniform bool u_composite;
        uniform mat4 u_matrix;
-       varying vec2 v_uv;
+       varying highp vec2 v_uv;
        void main() {
          v_uv = a_uv;
-         gl_Position = u_matrix * vec4(a_pos, 0.0, 1.0);
+         gl_Position = u_composite ? vec4(a_pos, 0.0, 1.0) :
+           u_matrix * vec4(a_pos.x + u_world, a_pos.y, 0.0, 1.0);
        }`,
       `precision mediump float;
        uniform sampler2D u_tex;
        uniform float u_opacity;
-       varying vec2 v_uv;
+       uniform bool u_composite;
+       uniform highp float u_loadedV;
+       varying highp vec2 v_uv;
        void main() {
+         if (v_uv.y > u_loadedV) discard;
          vec4 c = texture2D(u_tex, v_uv);
-         gl_FragColor = vec4(c.rgb * c.a, c.a) * u_opacity;
+         gl_FragColor = u_composite ? c : vec4(c.rgb * c.a, c.a) * u_opacity;
        }`,
     );
 
@@ -406,8 +486,15 @@ export class CogzillaStripLayer {
     this._vbo = gl.createBuffer();
   }
 
+  _recordFirstDraw() {
+    if (this._firstDrawStart == null) return;
+    this.onFirstDraw?.(performance.now() - this._firstDrawStart);
+    this._firstDrawStart = null;
+  }
+
   render(gl, matrix) {
-    if (this._textures.size === 0 || !this._progTex) return;
+    const viewport = this._streaming ?? this._backdrop;
+    if ((!this._textures.size && !viewport?.entries.size) || !this._progTex) return;
     const curZ = Math.max(0, Math.min(18, Math.floor(this._map.getZoom())));
 
     // Draw older zoom levels underneath, current zoom on top
@@ -419,7 +506,6 @@ export class CogzillaStripLayer {
 
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._vbo);
 
     // Pass 1: Textured strip quads
     gl.useProgram(this._progTex);
@@ -430,9 +516,21 @@ export class CogzillaStripLayer {
     const locUv = gl.getAttribLocation(this._progTex, 'a_uv');
     gl.enableVertexAttribArray(locPos);
     gl.enableVertexAttribArray(locUv);
+    gl.activeTexture(gl.TEXTURE0);
+    if (viewport?.entries.size) {
+      try {
+        if (viewport.draw(gl, this._progTex, locPos, locUv)) this._recordFirstDraw();
+      } catch (error) {
+        if (!this._streaming) throw error;
+        this._fallbackToStrips(this._gen, this._firstDrawStart ?? performance.now());
+      }
+      if (!entries.length) return;
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._vbo);
     gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 16, 0);
     gl.vertexAttribPointer(locUv, 2, gl.FLOAT, false, 16, 8);
-    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1f(gl.getUniformLocation(this._progTex, 'u_loadedV'), 1);
+    gl.uniform1f(gl.getUniformLocation(this._progTex, 'u_world'), 0);
 
     for (const e of entries) {
       const n = Math.pow(2, e.z);
@@ -451,6 +549,8 @@ export class CogzillaStripLayer {
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       e.lastUsed = ++this._tick;
     }
+
+    this._recordFirstDraw();
 
     // Pass 2: Optional colored strip outlines for current zoom
     if (this.showBorders && this._progLine) {

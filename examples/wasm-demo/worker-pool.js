@@ -19,6 +19,7 @@ import { SharedFetchPool, sanitizeCacheMode } from './shared-fetch-pool.js';
 const DEFAULT_AGGREGATE_BLOCK_CACHE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_SHARED_FETCH_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_ZARR_LATEST_TTL_MS = 0xffff_ffff;
+let nextMainThreadRenderId = 1;
 
 /**
  * Validate and normalize `zarrLatestTtlMs` to an integer in `[0, 0xFFFF_FFFF]`.
@@ -100,6 +101,18 @@ class WorkerClient {
         }
         return;
       }
+      if (msg?.type === 'row-batch') {
+        const entry = this.pending.get(msg.id);
+        if (entry?.rowError) return;
+        try {
+          entry?.onProgress?.(msg);
+        } catch (error) {
+          this.cancelStream(msg.id);
+          // Retain the slot until the worker acknowledges cleanup.
+          entry.rowError = error;
+        }
+        return;
+      }
       if (msg && msg.type === 'progress') {
         const entry = this.pending.get(msg.id);
         if (entry && typeof entry.onProgress === 'function') {
@@ -115,7 +128,8 @@ class WorkerClient {
       const entry = this.pending.get(id);
       if (!entry) return;
       this.pending.delete(id);
-      if (ok) entry.resolve(result);
+      if (entry.rowError) entry.reject(entry.rowError);
+      else if (ok) entry.resolve(result);
       else {
         let err;
         if (name === 'AbortError') {
@@ -202,7 +216,8 @@ class WorkerClient {
     if (this._terminated) {
       return { id: 0, promise: Promise.reject(new Error('Worker terminated')) };
     }
-    const id = this.nextId++;
+    const id = this.nextId;
+    this.nextId += payload.op === 'stream-tile' ? payload.tiles.length : 1;
     const promise = new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, onProgress });
       try {
@@ -213,6 +228,10 @@ class WorkerClient {
       }
     });
     return { id, promise };
+  }
+
+  cancelStream(targetId) {
+    if (!this._terminated) this.worker.postMessage({ op: 'stream-cancel', targetId });
   }
 
   cancelRender(targetId) {
@@ -292,6 +311,8 @@ export class CogzillaWorkerPool {
     createClient = null,
   }) {
     this.clients = clients;
+    this._streamSlots = 6;
+    this._streamWaiters = new Set();
     this._workerUrl = workerUrl;
     this._jsUrl = jsUrl;
     this._compiled = compiled;
@@ -629,6 +650,61 @@ export class CogzillaWorkerPool {
       client._everReady = true;
     } else if (clearDraining) {
       client.draining = false;
+    }
+  }
+
+  probe_streaming_plan(url, optsJson) {
+    return this._firstReadyClient().call({ op: 'probe_streaming_plan', args: [url, optsJson] });
+  }
+
+  streaming_tile_ranges(url, ifd, tx, ty) {
+    return this._firstReadyClient().call({ op: 'streaming_tile_ranges', args: [url, ifd, tx, ty] });
+  }
+
+  project_tile_mesh(url, ifd, tx, ty, gridN) {
+    return this._firstReadyClient().call({ op: 'project_tile_mesh', args: [url, ifd, tx, ty, gridN] });
+  }
+
+  _reserveStreamSlots(count, signal) {
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const acquire = () => {
+        if (this._streamSlots < count) return;
+        this._streamSlots -= count;
+        this._streamWaiters.delete(acquire);
+        signal.removeEventListener('abort', abort);
+        resolve();
+      };
+      const abort = () => {
+        this._streamWaiters.delete(acquire);
+        reject(signal.reason);
+      };
+      this._streamWaiters.add(acquire);
+      signal.addEventListener('abort', abort, { once: true });
+      acquire();
+    });
+  }
+
+  async streamTile(request, signal, onBatch) {
+    const slots = request.tiles[0].inputs.length;
+    if (slots > 6 || !slots) throw new Error('Tile exceeds streaming connection budget');
+    // Reserve all planes together so a partially admitted band group cannot stall the zipper.
+    await this._reserveStreamSlots(slots, signal);
+    let cancel;
+    try {
+      signal.throwIfAborted();
+      const client = this.clients.filter(c => c.ready && !c.draining)
+        .sort((a, b) => a.inFlightCount - b.inFlightCount)[0];
+      if (!client) throw new Error('No ready workers available');
+      const { id, promise } = client.callWithId({ ...request, op: 'stream-tile' }, [],
+        batch => { if (!signal.aborted) onBatch(batch); });
+      cancel = () => client.cancelStream(id);
+      signal.addEventListener('abort', cancel);
+      await promise;
+    } finally {
+      if (cancel) signal.removeEventListener('abort', cancel);
+      this._streamSlots += slots;
+      for (const acquire of this._streamWaiters) acquire();
     }
   }
 
@@ -1733,6 +1809,20 @@ export async function createCogzillaEngine(opts = {}) {
   return {
     size: 1,
     openCog: (url) => mod.open_cog(url),
+    async renderTileStripRgba(url, z, minX, maxX, y, poolHandle, signal) {
+      signal?.throwIfAborted();
+      const id = nextMainThreadRenderId++;
+      const cancel = () => mod.cancel_render(id);
+      signal?.addEventListener('abort', cancel);
+      try {
+        const rgba = await mod.render_tile_strip_rgba_with_handle_cancelable(
+          id, url, z, minX, maxX, y, poolHandle.handles[0]);
+        signal?.throwIfAborted();
+        return { buffer: rgba.buffer, width: 256 * (maxX - minX + 1), height: 256, workerIdx: 0 };
+      } finally {
+        signal?.removeEventListener('abort', cancel);
+      }
+    },
     async renderTerrainTile(url, z, x, y, opts = {}) {
       const bytes = await mod.render_terrain_tile(url, z, x, y, typeof opts === 'string' ? opts : JSON.stringify(opts));
       return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
@@ -1780,7 +1870,7 @@ export async function createCogzillaEngine(opts = {}) {
       const requestJson = typeof request === 'string' ? request : JSON.stringify(request || {});
       let u8;
       if (typeof mod.export_cog_cancelable === 'function') {
-        const reqId = (Math.floor(Math.random() * 0x7ffffffe) + 1) >>> 0;
+        const reqId = nextMainThreadRenderId++;
         const p = mod.export_cog_cancelable(
           reqId,
           url,
