@@ -277,6 +277,80 @@ pub struct ZarrRenderOptions {
     /// Optional TiTiler-style custom JSON colormap (JSON string, discrete object, or interval array).
     #[serde(deserialize_with = "deserialize_opt_custom_colormap")]
     pub custom_colormap: Option<String>,
+    /// Two `(U, V)` variable names for vector-field algorithms (`wind_barbs`, `quiver`,
+    /// `divergence`, `vorticity`, `shear_strain`, `wind_png`).
+    pub variables: Vec<String>,
+    /// Optional vector-field algorithm name (`wind_barbs`, `quiver`, `divergence`, `vorticity`,
+    /// `shear_strain`, `wind_png`).
+    pub algorithm: Option<String>,
+    /// `(U, V)` reference frame (`auto`, `earth`, or `grid`).
+    pub uv_frame: Option<String>,
+    /// Wind speed units for `wind_barbs` (`m/s`, `kt`, `km/h`, `mph`).
+    pub units: Option<String>,
+    /// Glyph lattice spacing in pixels (`wind_barbs`, `quiver`).
+    pub spacing: Option<u32>,
+    /// Glyph stroke width in pixels (`wind_barbs`, `quiver`).
+    pub line_width: Option<f32>,
+    /// Arrow length scale in pixels per unit speed (`quiver`).
+    pub scale: Option<f32>,
+}
+
+/// Options for Cesium Quantized-Mesh 1.0 (`.terrain`) tile rendering.
+#[cfg(feature = "vector")]
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerrainTileOptions {
+    /// Tile row addressing (`xyz` or `tms`; defaults to `xyz`).
+    pub scheme: Option<String>,
+    /// Elevation lattice size per side (`17`, `33`, `65`, `129`, or `257`; defaults to `65`).
+    pub grid_size: Option<u32>,
+    /// Martini RTIN max geometric error in metres (`0` = full lattice; defaults to `1.0`).
+    pub mesh_error: Option<f32>,
+    /// 1-based elevation band index (defaults to `1`).
+    pub bidx: Option<u16>,
+    /// Optional nodata override value.
+    #[serde(deserialize_with = "deserialize_opt_nodata")]
+    pub nodata: Option<f64>,
+    /// Apply TIFF `GDAL_SCALE` / `GDAL_OFFSET` unscaling.
+    pub unscale: bool,
+}
+
+/// Options for observer-centred R2 geodesic viewshed computation over a DEM COG.
+#[cfg(feature = "vector")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewshedOptions {
+    /// Observer longitude in WGS84 degrees.
+    pub lon: f64,
+    /// Observer latitude in WGS84 degrees.
+    pub lat: f64,
+    /// Maximum sightline radius in metres (`(0, 200_000]`).
+    #[serde(alias = "radius_m", alias = "max_distance")]
+    pub radius: f64,
+    /// Output width in pixels (`2..=1024`; defaults to `256`).
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Output height in pixels (`2..=1024`; defaults to `256`).
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// Observer height above ground in metres (defaults to `1.7`).
+    #[serde(default)]
+    pub observer_height: Option<f64>,
+    /// Target height above ground in metres (defaults to `0.0`).
+    #[serde(default)]
+    pub target_height: Option<f64>,
+    /// Atmospheric refraction coefficient `k` (defaults to `0.13`).
+    #[serde(default)]
+    pub refraction: Option<f64>,
+    /// 1-based elevation band index (defaults to `1`).
+    #[serde(default)]
+    pub bidx: Option<u16>,
+    /// Optional nodata override value.
+    #[serde(default, deserialize_with = "deserialize_opt_nodata")]
+    pub nodata: Option<f64>,
+    /// Apply TIFF `GDAL_SCALE` / `GDAL_OFFSET` unscaling.
+    #[serde(default)]
+    pub unscale: bool,
 }
 
 #[cfg(feature = "zarr")]

@@ -34,6 +34,8 @@ pub use options::{
 };
 #[cfg(feature = "zarr")]
 pub use options::{ParsedWasmZarrSel, ZarrMetadata, ZarrRenderOptions, split_zarr_sel_shorthands};
+#[cfg(feature = "vector")]
+pub use options::{TerrainTileOptions, ViewshedOptions};
 #[cfg(feature = "mosaic")]
 pub use options::parse_pixel_selection;
 pub use store::{StoreTelemetrySnapshot, WasmByteStore};
@@ -888,6 +890,51 @@ mod browser_bindings {
         limit: Option<u32>,
     ) -> Result<JsValue, JsValue> {
         feature_ops::parquet_op(engine(), url, bbox_json, limit).await
+    }
+
+    /// Render a Cesium Quantized-Mesh 1.0 (`.terrain`) tile in `WorldCRS84Quad` from a DEM COG.
+    /// Returns an empty `Uint8Array` when the tile lies outside the dataset or is entirely nodata.
+    #[cfg(feature = "vector")]
+    #[wasm_bindgen]
+    pub async fn render_terrain_tile(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        options_json: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let opts: crate::TerrainTileOptions = if options_json.trim().is_empty() {
+            crate::TerrainTileOptions::default()
+        } else {
+            serde_json::from_str(&options_json).map_err(|e| {
+                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
+            })?
+        };
+        let bytes = engine()
+            .render_terrain_tile(&url, z, x, y, &opts)
+            .await
+            .map_err(to_js_error)?;
+        Ok(match bytes {
+            Some(b) => js_sys::Uint8Array::from(b.as_ref()),
+            None => js_sys::Uint8Array::new_with_length(0),
+        })
+    }
+
+    /// Compute an observer-centred R2 geodesic viewshed over a DEM COG and return PNG bytes.
+    #[cfg(feature = "vector")]
+    #[wasm_bindgen]
+    pub async fn compute_viewshed_cog(
+        url: String,
+        options_json: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let opts: crate::ViewshedOptions = serde_json::from_str(&options_json).map_err(|e| {
+            to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
+        })?;
+        let bytes = engine()
+            .compute_viewshed_cog(&url, &opts)
+            .await
+            .map_err(to_js_error)?;
+        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 
     /// Return live client-side cache & fetch telemetry without JSON serialization.

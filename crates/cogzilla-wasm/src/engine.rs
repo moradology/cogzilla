@@ -30,6 +30,8 @@ use crate::options::{
     CogMetadata, RenderOptions, WasmCacheStats, build_render_plan_with_parsed, non_empty_trimmed,
     parse_colormap, parse_opt_colormap, parse_resample, resolve_tile_geobox,
 };
+#[cfg(feature = "vector")]
+use crate::options::{TerrainTileOptions, ViewshedOptions};
 #[cfg(feature = "mosaic")]
 use crate::options::parse_pixel_selection;
 #[cfg(feature = "zarr")]
@@ -1393,6 +1395,17 @@ impl WasmEngine {
         let custom_colormap = call
             .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?;
 
+        if let Some(alg_name) = opts.algorithm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let alg = cogzilla_tiler::vector_field_algorithm(alg_name).ok_or_else(|| {
+                WasmError::bad_request(format!(
+                    "unsupported Zarr algorithm '{alg_name}' (expected one of wind_barbs, quiver, divergence, vorticity, shear_strain, wind_png)"
+                ))
+            })?;
+            return self
+                .render_zarr_vector_tile(url, &geobox, opts, alg, colormap, resample, format)
+                .await;
+        }
+
         let opened = self.get_or_open_zarr(url, &opts.variable, &opts.sel).await?;
         let default_rescale = resolve_zarr_default_rescale(
             opened.reader.asset.valid_min,
@@ -1604,6 +1617,333 @@ impl WasmEngine {
             #[cfg(feature = "zarr")]
             t.compiled_zarr_opts.clear();
         });
+    }
+
+    /// Render a 2-variable `(U, V)` Zarr vector-field tile (`wind_barbs`, `quiver`, `divergence`,
+    /// `vorticity`, `shear_strain`, or `wind_png`).
+    #[cfg(feature = "zarr")]
+    #[allow(clippy::too_many_arguments)]
+    async fn render_zarr_vector_tile(
+        &self,
+        url: &str,
+        geobox: &cogzilla_tiler::GeoBox,
+        opts: &ZarrRenderOptions,
+        alg: cogzilla_tiler::VectorAlgorithm,
+        colormap: ColormapName,
+        resample: ResampleMode,
+        format: OutputFormat,
+    ) -> Result<Bytes, WasmError> {
+        use cogzilla_tiler::style::paint::Paint;
+        use cogzilla_tiler::{
+            CrsModel, DEFAULT_WIND_PNG_RANGE, GLYPH_SPACING_RANGE, GlyphStyle, GlyphVector,
+            Selected, SpeedUnits, UvFrame, VectorAlgorithm, ZarrRenderOpts, ZarrRenderSpec,
+            compute_kinematics, pack_wind_png_rgba, render_wind_glyphs, rotate_uv_grid_to_earth,
+        };
+
+        if opts.variables.len() != 2 {
+            return Err(WasmError::bad_request(format!(
+                "algorithm '{alg}' reads two (U, V) variables: pass variables: [\"u\", \"v\"] (got {})",
+                opts.variables.len()
+            )));
+        }
+        let frame: UvFrame = match opts.uv_frame.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s.parse().map_err(WasmError::bad_request)?,
+            None => UvFrame::Auto,
+        };
+        let glyph = alg
+            .glyph()
+            .map(|kind| -> Result<GlyphStyle, WasmError> {
+                let mut style = GlyphStyle::new(kind);
+                if let Some(u) = opts.units.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    style.units = u.parse::<SpeedUnits>().map_err(WasmError::bad_request)?;
+                }
+                let (lo, hi) = GLYPH_SPACING_RANGE;
+                if let Some(s) = opts.spacing {
+                    style.spacing = s.clamp(lo, hi);
+                }
+                if let Some(w) = opts.line_width {
+                    style.line_width = w.clamp(0.5, 6.0);
+                }
+                if let Some(s) = opts.scale.filter(|s| *s > 0.0) {
+                    style.scale = s;
+                }
+                Ok(style)
+            })
+            .transpose()?;
+        let halo = match glyph {
+            Some(style) => style.halo_px(),
+            None => usize::from(alg.needs_halo()),
+        };
+        let grid = if halo > 0 {
+            geobox
+                .pad_pixels(halo as u32)
+                .map_err(|e| WasmError::bad_request(e.to_string()))?
+        } else {
+            geobox.clone()
+        };
+        if alg.is_kinematic()
+            && !matches!(
+                grid.crs.unshifted(),
+                CrsModel::Epsg3857 | CrsModel::WorldMercator | CrsModel::Geographic
+            )
+        {
+            return Err(WasmError::bad_request(
+                "vector-field kinematics require an east/north-aligned grid",
+            ));
+        }
+
+        let (ou, ov) = futures_util::future::try_join(
+            self.get_or_open_zarr(url, &opts.variables[0], &opts.sel),
+            self.get_or_open_zarr(url, &opts.variables[1], &opts.sel),
+        )
+        .await?;
+        let (ru, rv) = (&ou.reader, &ov.reader);
+        cogzilla_tiler::check_vector_pair(
+            &ru.asset.selected_variable(),
+            &rv.asset.selected_variable(),
+        )
+        .map_err(WasmError::from)?;
+        let (gu, gv) = (&ru.asset.geo, &rv.asset.geo);
+        if (gu.width, gu.height, gu.bounds, gu.lon_wrap_shift, &gu.crs.model)
+            != (gv.width, gv.height, gv.bounds, gv.lon_wrap_shift, &gv.crs.model)
+        {
+            return Err(WasmError::bad_request(format!(
+                "variables '{}' and '{}' are not on the same grid or CRS",
+                opts.variables[0], opts.variables[1]
+            )));
+        }
+
+        let render_opts = ZarrRenderOpts {
+            resample,
+            unscale: opts.unscale,
+            nodata: opts.nodata,
+            ..ZarrRenderOpts::default()
+        };
+        let padded = grid.bounds();
+        let (pw, ph) = (grid.width, grid.height);
+        let ((mut u, _, _), (mut v, _, _)) = futures_util::future::try_join(
+            ru.render_scalar_plane(&grid.crs, padded, pw, ph, &render_opts, ZarrRenderSpec::default(), None),
+            rv.render_scalar_plane(&grid.crs, padded, pw, ph, &render_opts, ZarrRenderSpec::default(), None),
+        )
+        .await
+        .map_err(WasmError::from)?;
+
+        let (w, h) = (pw as usize, ph as usize);
+        let source = &gu.crs.model;
+        let rotates = frame.rotates(source.is_geographic());
+        let (ow, oh) = (w - 2 * halo, h - 2 * halo);
+
+        let rgba: Vec<u8> = if let Some(style) = glyph {
+            let af = &grid.affine;
+            let lattice_index = |edge: f64| ((edge * 2.0).round() as i64 + 1).div_euclid(2);
+            let origin = (lattice_index(af.c / af.a), lattice_index(af.f / af.e));
+            render_wind_glyphs(w, h, halo, origin, &style, |c, r| {
+                let p = r * w + c;
+                let (gu_v, gv_v) = (u[p], v[p]);
+                if !gu_v.is_finite() || !gv_v.is_finite() {
+                    return None;
+                }
+                let (x, y) = af.forward(c as f64 + 0.5, r as f64 + 0.5);
+                let (lon, lat) = grid.crs.to_lonlat_deg(x, y);
+                let (east, north) = if rotates {
+                    let (sx, sy) = source.from_lonlat_deg(lon, lat);
+                    let gamma = source.local_frame(sx, sy)?.grid_convergence_rad;
+                    if !gamma.is_finite() {
+                        return None;
+                    }
+                    rotate_uv_grid_to_earth(gu_v, gv_v, gamma)
+                } else {
+                    (gu_v, gv_v)
+                };
+                let screen = grid
+                    .crs
+                    .local_frame(x, y)
+                    .map(|f| f.grid_convergence_rad)
+                    .filter(|g| g.is_finite());
+                Some(GlyphVector {
+                    east,
+                    north,
+                    lat_deg: lat,
+                    screen_convergence_rad: screen.unwrap_or(0.0),
+                })
+            })
+        } else {
+            if rotates {
+                for r in 0..h {
+                    for c in 0..w {
+                        let p = r * w + c;
+                        let (x, y) = grid.affine.forward(c as f64 + 0.5, r as f64 + 0.5);
+                        let (lon, lat) = grid.crs.to_lonlat_deg(x, y);
+                        let (sx, sy) = source.from_lonlat_deg(lon, lat);
+                        let gamma = source
+                            .local_frame(sx, sy)
+                            .map(|f| f.grid_convergence_rad)
+                            .filter(|g| g.is_finite())
+                            .unwrap_or(f64::NAN);
+                        (u[p], v[p]) = rotate_uv_grid_to_earth(u[p], v[p], gamma);
+                    }
+                }
+            }
+            if alg == VectorAlgorithm::WindPng {
+                let (r0, r1) = opts.rescale.map(|[a, b]| (a, b)).unwrap_or(DEFAULT_WIND_PNG_RANGE);
+                pack_wind_png_rgba(&u, &v, r0, r1, r0, r1)
+            } else {
+                let (mut dx, mut dy, mut lat) = (vec![f64::NAN; h], vec![f64::NAN; h], vec![0.0; h]);
+                for r in 0..h {
+                    let (x, y) = grid.pixel_center(grid.width / 2, r as u32);
+                    if let Some(f) = grid.crs.local_frame(x, y) {
+                        dx[r] = grid.affine.a.hypot(grid.affine.d) * f.meters_per_unit_x;
+                        dy[r] = grid.affine.b.hypot(grid.affine.e) * f.meters_per_unit_y;
+                        lat[r] = f.lat_deg.to_radians();
+                    }
+                }
+                let full = compute_kinematics(&u, &v, w, h, &dx, &dy, &lat, alg);
+                let scalar: Vec<f32> = full
+                    .chunks_exact(w)
+                    .skip(halo)
+                    .take(oh)
+                    .flat_map(|row| &row[halo..halo + ow])
+                    .copied()
+                    .collect();
+                let (min, max) = opts.rescale.map(|[a, b]| (a, b)).unwrap_or(match alg {
+                    VectorAlgorithm::ShearStrain => (0.0, 2e-4),
+                    _ => (-1e-4, 1e-4),
+                });
+                let paint = Paint::Gray {
+                    min,
+                    max,
+                    colormap,
+                };
+                paint.rgba(&Selected { bands: 1, values: scalar }, ow * oh)
+            }
+        };
+
+        let bytes = match format {
+            OutputFormat::RawRgba => Bytes::from(rgba),
+            _ => cogzilla_tiler::encode::encode_rgba_output_colour(
+                ow,
+                oh,
+                &rgba,
+                OutputFormat::Png,
+                true,
+            ),
+        };
+        self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
+        Ok(bytes)
+    }
+
+    /// Render a Cesium Quantized-Mesh 1.0 (`.terrain`) tile in `WorldCRS84Quad` from a DEM COG.
+    /// Returns `Ok(None)` when the tile lies outside the dataset or is entirely nodata.
+    #[cfg(feature = "vector")]
+    pub async fn render_terrain_tile(
+        &self,
+        url: &str,
+        z: u8,
+        x: u32,
+        y: u32,
+        opts: &TerrainTileOptions,
+    ) -> Result<Option<Bytes>, WasmError> {
+        use cogzilla_tiler::ortho::OrthoOptions;
+        use cogzilla_tiler::terrain::{
+            DEFAULT_MESH_MAX_ERROR, TerrainTileRequest, parse_terrain_grid_size,
+            render_cog_terrain_tile, terrain_flip_y,
+        };
+        use cogzilla_tiler::TileCoord;
+
+        let y = match opts.scheme.as_deref().map(str::trim) {
+            Some("tms") => terrain_flip_y(z, y).map_err(WasmError::from)?,
+            None | Some("") | Some("xyz") => y,
+            Some(other) => {
+                return Err(WasmError::bad_request(format!(
+                    "scheme must be 'tms' or 'xyz' (got '{other}')"
+                )));
+            }
+        };
+        let grid_size = parse_terrain_grid_size(opts.grid_size).map_err(WasmError::from)?;
+        let max_error = opts.mesh_error.unwrap_or(DEFAULT_MESH_MAX_ERROR);
+        if !max_error.is_finite() || max_error < 0.0 {
+            return Err(WasmError::bad_request(
+                "mesh_error must be a finite non-negative number",
+            ));
+        }
+
+        let resolved = self.resolve_uri(url);
+        let reader = CogReader::open(Arc::clone(&self.ctx), &resolved)
+            .await
+            .map_err(WasmError::from)?;
+        let bands = RenderStyle::SingleBand {
+            band_1based: opts.bidx.unwrap_or(1).max(1),
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Viridis,
+        };
+        let ortho = OrthoOptions::default();
+        let req = TerrainTileRequest {
+            tile: TileCoord { z, x, y },
+            grid_size,
+            max_error,
+            bands: &bands,
+            nodata: opts.nodata,
+            unscale: opts.unscale,
+            ortho: &ortho,
+        };
+        let bytes = render_cog_terrain_tile(&self.ctx, &[reader.cog], &req)
+            .await
+            .map_err(WasmError::from)?;
+        if bytes.is_some() {
+            self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(bytes)
+    }
+
+    /// Compute an observer-centred R2 geodesic viewshed over a DEM COG and return a translucent PNG.
+    #[cfg(feature = "vector")]
+    pub async fn compute_viewshed_cog(
+        &self,
+        url: &str,
+        opts: &ViewshedOptions,
+    ) -> Result<Bytes, WasmError> {
+        use cogzilla_tiler::analytics::viewshed::{
+            ViewshedFormat, ViewshedRequest, compute_cog_viewshed,
+        };
+        use cogzilla_tiler::ortho::OrthoOptions;
+
+        let req = ViewshedRequest {
+            lon: opts.lon,
+            lat: opts.lat,
+            radius_m: opts.radius,
+            width: opts.width.unwrap_or(256),
+            height: opts.height.unwrap_or(256),
+            observer_height_m: opts.observer_height.unwrap_or(1.7),
+            target_height_m: opts.target_height.unwrap_or(0.0),
+            refraction_k: opts.refraction.unwrap_or(0.13),
+            format: ViewshedFormat::Png,
+        };
+        req.validate().map_err(WasmError::from)?;
+
+        let resolved = self.resolve_uri(url);
+        let reader = CogReader::open(Arc::clone(&self.ctx), &resolved)
+            .await
+            .map_err(WasmError::from)?;
+        let bounds = reader.info().bounds_wgs84;
+        let bands = RenderStyle::SingleBand {
+            band_1based: opts.bidx.unwrap_or(1).max(1),
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Viridis,
+        };
+        let ortho = OrthoOptions::default();
+        let (bytes, _) = compute_cog_viewshed(
+            &self.ctx,
+            &[reader.cog],
+            &bands,
+            opts.nodata,
+            opts.unscale,
+            &ortho,
+            bounds,
+            &req,
+        )
+        .await
+        .map_err(WasmError::from)?;
+        Ok(bytes)
     }
 
     /// Return live client-side cache & fetch telemetry.

@@ -666,6 +666,25 @@ export class CogzillaWorkerPool {
     return this._firstReadyClient().call({ op: 'open_zarr', url, variable, selJson });
   }
 
+  async renderTerrainTile(url, z, x, y, opts = {}) {
+    return this._firstReadyClient().call({
+      op: 'render_terrain_tile',
+      url,
+      z,
+      x,
+      y,
+      optsJson: typeof opts === 'string' ? opts : JSON.stringify(opts),
+    });
+  }
+
+  async computeViewshed(url, opts = {}) {
+    return this._firstReadyClient().call({
+      op: 'compute_viewshed_cog',
+      url,
+      optsJson: typeof opts === 'string' ? opts : JSON.stringify(opts),
+    });
+  }
+
   async registerLocalCog(vurl, bytes) {
     if (this._terminated) throw new Error('Worker pool terminated');
     const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);

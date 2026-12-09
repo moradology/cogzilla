@@ -301,6 +301,28 @@ self.onmessage = async (event) => {
         self.postMessage({ id, ok: true, result: buf }, [buf]);
         return;
       }
+      case 'render_terrain_tile': {
+        const u8 = await mod.render_terrain_tile(
+          msg.url,
+          msg.z,
+          msg.x,
+          msg.y,
+          msg.optsJson || '{}',
+        );
+        const buf = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+          ? u8.buffer
+          : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+        self.postMessage({ id, ok: true, result: buf }, [buf]);
+        return;
+      }
+      case 'compute_viewshed_cog': {
+        const u8 = await mod.compute_viewshed_cog(msg.url, msg.optsJson || '{}');
+        const buf = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+          ? u8.buffer
+          : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+        self.postMessage({ id, ok: true, result: buf }, [buf]);
+        return;
+      }
       case 'cache_stats': {
         const s = mod.cache_stats();
         try {
