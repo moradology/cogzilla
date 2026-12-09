@@ -9,7 +9,7 @@ pub fn gpu(metrics: &mut metrics::Metrics) {
     let ctx = match GpuContext::new(GpuOptions::from_env()) {
         Ok(ctx) => Some(ctx),
         Err(GpuError::NoAdapter { .. }) => {
-            metrics.skipped("BM-20-gpu-mean", "no adapter");
+            metrics.skipped("BM-20-gpu-mean-upload-readback", "no adapter");
             None
         }
         Err(e) => panic!("GPU initialization failed: {e}"),
@@ -25,10 +25,7 @@ pub fn gpu(metrics: &mut metrics::Metrics) {
     };
     let expected = cpu();
     let mut samples = vec![Vec::new(); if gpu.is_some() { 2 } else { 1 }];
-    for i in metrics::balanced(samples.len())
-        .cycle()
-        .take(samples.len() * 6)
-    {
+    let mut run_case = |i: usize| {
         let start = Instant::now();
         let out = if i == 0 {
             cpu()
@@ -51,8 +48,15 @@ pub fn gpu(metrics: &mut metrics::Metrics) {
             };
             out
         };
-        samples[i].push(fixtures::elapsed_us(start));
+        let us = fixtures::elapsed_us(start);
         assert_eq!(out, expected);
+        us
+    };
+    for i in 0..samples.len() {
+        run_case(i);
+    }
+    for i in metrics::timings(samples.len()) {
+        samples[i].push(run_case(i));
     }
     for (id, times) in ["BM-20-cpu-mean-control", "BM-20-gpu-mean-upload-readback"]
         .into_iter()
@@ -76,12 +80,19 @@ pub fn horizon(metrics: &mut metrics::Metrics) {
     };
     let mut samples = [Vec::new(), Vec::new()];
     let mut reference = None;
-    for i in metrics::balanced(2).cycle().take(8) {
+    let mut run_case = |i: usize| {
         let start = Instant::now();
         let out = eval_horizon_plane_with_clean(&dem, W, H, R, 30., 30., alg, i == 1);
-        samples[i].push(fixtures::elapsed_us(start));
+        let us = fixtures::elapsed_us(start);
         let expected = reference.get_or_insert_with(|| out.clone());
         assert!(expected.iter().zip(out).all(|(a, b)| (a - b).abs() < 1e-4));
+        us
+    };
+    for i in 0..samples.len() {
+        run_case(i);
+    }
+    for i in metrics::timings(samples.len()) {
+        samples[i].push(run_case(i));
     }
     #[cfg(target_arch = "aarch64")]
     let backend = "neon";

@@ -226,7 +226,12 @@ pub async fn mosaic(metrics: &mut metrics::Metrics) {
         ));
         Some((tx, cid))
     } else {
-        metrics.skipped("BM-16-pgstac", "COGZILLA_TEST_DATABASE_URL unset");
+        for state in ["cold", "warm"] {
+            metrics.skipped(
+                &format!("BM-16-pgstac-mean-4-{state}"),
+                "COGZILLA_TEST_DATABASE_URL unset",
+            );
+        }
         None
     };
     let mut samples = vec![Vec::new(); cases.len() * 2];

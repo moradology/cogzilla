@@ -104,8 +104,16 @@ struct BenchResult {
 
 fn summarize_us(mut samples: Vec<f64>) -> (f64, f64) {
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    summarize_sorted_us(&samples)
+}
+
+fn summarize_sorted_us(samples: &[f64]) -> (f64, f64) {
     let n = samples.len();
-    let median = samples[n / 2];
+    let median = if n.is_multiple_of(2) {
+        (samples[n / 2 - 1] + samples[n / 2]) * 0.5
+    } else {
+        samples[n / 2]
+    };
     let p99 = samples[((n as f64) * 0.99).min((n - 1) as f64) as usize];
     (median, p99)
 }
@@ -1592,7 +1600,7 @@ async fn main() {
             _ => unreachable!(),
         }
     }
-    metrics.finish(&args);
+    results.extend(metrics.finish(&args));
     if results.is_empty() {
         return;
     }

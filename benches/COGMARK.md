@@ -173,8 +173,12 @@ cargo run --locked -p cogmark -- --deterministic-only --schema-json /tmp/cogmark
 `--group cog` selects BM-01 through BM-14. Groups intersect with `--only`.
 `--max-seconds N` stops admitting sections when the elapsed budget reaches N. A section already
 running finishes its counterbalanced passes. Unified metrics default to
-`benches/results/cogmark_metrics.json`. Each array element identifies the case, group, metric,
-numeric value, unit, determinism, build commit, machine, and build flags.
+`benches/results/cogmark_metrics.json`. Each record carries `schema_version: 1`, case and group IDs, determinism, build commit,
+machine, and build flags. The commit has a `-dirty` suffix for uncommitted changes.
+Set `COGZILLA_BENCH_MACHINE` to override the hostname in the machine identifier.
+Measurements include a metric name, numeric value, and unit. Skipped cases carry
+`skipped: true` and a `skip_reason`. BM-15 through BM-21 report timing medians,
+quartiles, and sample counts, and also write timing rows to `cogzilla_results.json`.
 
 | Group | What the measurement includes |
 | --- | --- |
@@ -182,7 +186,7 @@ numeric value, unit, determinism, build commit, machine, and build flags.
 | mosaic | In-process HTTP tile requests for one- and three-asset STAC and 1/2/4/16-scene mean MosaicJSON, plus two-scene First. The encoded tile cache is disabled. A configured test pgSTAC database adds a temporary four-item collection, removed after the run. |
 | stats | Single-point and 16-point batch requests, and zonal statistics on one- and two-polygon FeatureCollections. |
 | reproj | Coordinate plan construction and warm PNG rendering at z2 through z8. Compare aligned and half-pixel-shifted EPSG:3857 against UTM zone 10N reprojection, with nearest, bilinear and downsampling cubic. |
-| cache | Decoded block-cache publication at 1 KiB and 1 MiB per entry. Shared immutable slabs isolate insertion and eviction bookkeeping. Headroom controls absorb every insertion. Cold and warm mixed HTTP workloads report request throughput and median process RSS. |
+| cache | Decoded block-cache publication at 1 KiB and 1 MiB per entry. Shared immutable slabs isolate insertion and eviction bookkeeping. Headroom controls absorb every insertion. Cold and warm mixed HTTP workloads report request throughput, median process RSS, and the change from RSS at the start of the mixed workload. |
 | gpu | Two-plane mean on CPU and GPU, including upload and readback. Each output is checked against the CPU result. |
 | kernels | Sky-view factor on a finite synthetic DEM. The nodata-aware scalar control uses the same elevations as the native SIMD path. |
 

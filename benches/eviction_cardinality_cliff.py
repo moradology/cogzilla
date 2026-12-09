@@ -38,33 +38,42 @@ def fetch(conn, path):
         raise RuntimeError(f"GET {path} returned {response.status}, {data[:120]!r}")
 
 
-def load(port, concurrency, seconds, cardinality, prefill=False):
-    next_hot, next_cold = count(), count()
+def load(port, concurrency, seconds, cardinality, prefill=False, cold_counter=None):
+    next_hot = count()
+    next_cold = cold_counter if cold_counter is not None else count()
     start = time.monotonic()
     end = start + seconds
+    seen_cold = set()
 
     def worker(index):
         rng = random.Random(1578 + index)
         latencies = ([], [])
+        local_cold = set()
         conn = HTTPConnection("127.0.0.1", port, timeout=60)
         try:
             while time.monotonic() < end:
                 churn = prefill or rng.random() >= 0.7
-                path = cold_url(next(next_cold) % cardinality) if churn else hot_url(next(next_hot) % 256)
+                if churn:
+                    key_id = next(next_cold) % cardinality
+                    local_cold.add(key_id)
+                    path = cold_url(key_id)
+                else:
+                    path = hot_url(next(next_hot) % 256)
                 t0 = time.monotonic_ns()
                 fetch(conn, path)
                 latencies[churn].append((time.monotonic_ns() - t0) / 1e6)
         finally:
             conn.close()
-        return latencies
+        return latencies, local_cold
 
     samples = [[], []]
     with ThreadPoolExecutor(concurrency) as pool:
-        for pair in pool.map(worker, range(concurrency)):
+        for pair, local_cold in pool.map(worker, range(concurrency)):
+            seen_cold.update(local_cold)
             for dst, src in zip(samples, pair):
                 dst.extend(src)
     elapsed = time.monotonic() - start
-    summary = {}
+    summary = {"observed_distinct_churn_keys": len(seen_cold)}
     for kind, times in zip(("hot", "churn"), samples):
         if times:
             times.sort()
@@ -91,14 +100,24 @@ def main():
                     fetch(conn, hot_url(i))
             finally:
                 conn.close()
-            prefill = load(port, min(128, args.concurrency), args.prefill_seconds, cardinality, True)
+            cold_counter = count()
+            prefill = load(
+                port, min(128, args.concurrency), args.prefill_seconds, cardinality, True, cold_counter
+            )
             before = counters(port)
-            result = load(port, args.concurrency, args.seconds, cardinality)
+            result = load(port, args.concurrency, args.seconds, cardinality, False, cold_counter)
             after = counters(port)
-            emit(cache_mib=cache_mb, distinct_churn_keys=cardinality, prefill=prefill, **result,
-                 cache_hits=after["cogzilla_tile_cache_hits_total"]-before["cogzilla_tile_cache_hits_total"],
-                 cache_misses=after["cogzilla_tile_cache_misses_total"]-before["cogzilla_tile_cache_misses_total"],
-                 tile_cache_bytes=after["cogzilla_tile_cache_bytes"], **memory(pid))
+            emit(
+                cache_mib=cache_mb,
+                target_distinct_churn_keys=cardinality,
+                observed_distinct_churn_keys=result["observed_distinct_churn_keys"],
+                prefill=prefill,
+                **result,
+                cache_hits=after["cogzilla_tile_cache_hits_total"] - before["cogzilla_tile_cache_hits_total"],
+                cache_misses=after["cogzilla_tile_cache_misses_total"] - before["cogzilla_tile_cache_misses_total"],
+                tile_cache_bytes=after["cogzilla_tile_cache_bytes"],
+                **memory(pid),
+            )
 
 
 if __name__ == "__main__":

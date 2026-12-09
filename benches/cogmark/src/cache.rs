@@ -29,7 +29,10 @@ fn trial(size: usize, capacity: u32, full: bool) -> Trial {
         }],
     });
     let entries = if full { capacity } else { capacity + INSERTS };
-    let cache = Arc::new(SingleflightBlockCache::new(entries as usize * size));
+    let budget_bytes = (entries as usize)
+        .checked_mul(size)
+        .expect("BM-19 cache budget exceeds usize::MAX");
+    let cache = Arc::new(SingleflightBlockCache::new(budget_bytes));
     let key = |tile_idx| BlockKey {
         dataset_id: 1,
         ifd_idx: 0,
@@ -98,13 +101,29 @@ pub async fn run(args: &Args, metrics: &mut metrics::Metrics) {
     } else if args.deterministic_only {
         vec![8]
     } else {
-        vec![8, 4096]
+        #[cfg(target_pointer_width = "64")]
+        {
+            vec![8, 4096]
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            vec![8, 1024]
+        }
     };
     for capacity in capacities {
         let mut samples = [const { Vec::new() }; 4];
-        for i in metrics::balanced(4) {
-            let size = [1024, 1 << 20][i / 2];
-            samples[i].push(trial(size, capacity, i % 2 == 1));
+        let run_case = |i: usize| trial([1024, 1 << 20][i / 2], capacity, i % 2 == 1);
+        if args.deterministic_only {
+            for i in metrics::balanced(4) {
+                samples[i].push(run_case(i));
+            }
+        } else {
+            for i in 0..4 {
+                run_case(i);
+            }
+            for i in metrics::timings(4) {
+                samples[i].push(run_case(i));
+            }
         }
         for (i, rows) in samples.into_iter().enumerate() {
             let size = [1024, 1 << 20][i / 2];
@@ -152,6 +171,7 @@ pub async fn run(args: &Args, metrics: &mut metrics::Metrics) {
     if args.deterministic_only || args.cache_entries.is_some() {
         return;
     }
+    let initial_rss = rss();
     let routes = routes::Routes::new(1);
     let requests = routes.mixed_requests();
     let mut timings = [Vec::new(), Vec::new()];
@@ -183,16 +203,19 @@ pub async fn run(args: &Args, metrics: &mut metrics::Metrics) {
             "requests/s",
             false,
         );
-        if memory[i].is_empty() {
-            metrics.skipped(&format!("{id}-rss"), "RSS unavailable");
-        } else {
-            metrics.add(
-                id,
-                "median_resident_bytes",
-                summarize_us(std::mem::take(&mut memory[i])).0,
-                "bytes",
-                false,
-            );
+        metrics.time(id, times);
+        if !memory[i].is_empty() {
+            let resident = summarize_us(std::mem::take(&mut memory[i])).0;
+            metrics.add(id, "median_resident_bytes", resident, "bytes", false);
+            if let Some(start) = initial_rss {
+                metrics.add(
+                    id,
+                    "rss_delta_bytes",
+                    resident - start as f64,
+                    "bytes",
+                    false,
+                );
+            }
         }
     }
 }

@@ -8,23 +8,13 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    for name in [
-        "HEAD",
-        &git(&["symbolic-ref", "-q", "HEAD"]).unwrap_or_default(),
-        "packed-refs",
-    ] {
-        if !name.is_empty()
-            && let Some(path) = git(&["rev-parse", "--git-path", name])
-            && std::path::Path::new(&path).exists()
-        {
-            println!("cargo:rerun-if-changed={path}");
-        }
-    }
-    println!("cargo:rerun-if-changed=build.rs");
-    println!(
-        "cargo:rustc-env=BENCH_COMMIT={}",
-        git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into())
-    );
+    // An untracked file anywhere in the worktree can change the stamp, so refresh
+    // it on every cogmark build without recursively watching the target directory.
+    println!("cargo:rerun-if-changed=cogmark-provenance-always-rerun");
+    let commit = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let dirty = git(&["status", "--porcelain"]).is_some_and(|status| !status.is_empty());
+    let suffix = if dirty { "-dirty" } else { "" };
+    println!("cargo:rustc-env=BENCH_COMMIT={commit}{suffix}");
     println!(
         "cargo:rustc-env=BENCH_FLAGS=profile={} opt-level={} {}",
         env::var("PROFILE").unwrap(),

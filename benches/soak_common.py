@@ -73,11 +73,15 @@ def server(args, names, cache_mb, tile_mb):
 
 
 def memory(pid):
+    result = dict.fromkeys(("rss_bytes", "peak_rss_bytes", "anonymous_pss_bytes"))
     status = Path(f"/proc/{pid}/status")
     if not status.exists():
-        rss = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True)
-        return {"rss_bytes": int(rss) * 1024}
-    result = {}
+        try:
+            rss = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True)
+            result["rss_bytes"] = int(rss) * 1024
+        except (OSError, subprocess.CalledProcessError):
+            pass
+        return result
     for path, keys in [(status, {"VmRSS:": "rss_bytes", "VmHWM:": "peak_rss_bytes"}),
                        (status.with_name("smaps_rollup"), {"Pss_Anon:": "anonymous_pss_bytes"})]:
         try:
