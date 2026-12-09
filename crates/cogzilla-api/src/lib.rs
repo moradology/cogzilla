@@ -8,6 +8,8 @@
 //! Shared by `cogzilla-server` (standalone HTTP/1.1+HTTP/2 binary), `cogzilla-lambda`
 //! (AWS Lambda API Gateway / ALB adapter), and embedders.
 //!
+//! Offline example: [`embedded_axum`](https://github.com/moradology/cogzilla/blob/main/crates/cogzilla-api/examples/embedded_axum.rs).
+//!
 //! # Where to Find Common Operations
 //!
 //! | Operation | Where to find it |

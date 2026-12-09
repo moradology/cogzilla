@@ -40,6 +40,9 @@ tracing.workspace = true
 futures-util.workspace = true
 
 [dev-dependencies]
+axum = { version = "0.8", default-features = false }
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 cogzilla-catalog = { workspace = true, features = ["test-fixtures"] }
 cogzilla-io = { workspace = true, features = ["test-util"] }
 cogzilla-kernel.workspace = true

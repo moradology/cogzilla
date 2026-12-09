@@ -684,3 +684,136 @@ async fn dataset_reader_cross_backend_numerical_agreement() {
     check_value(&stac, "StacReader").await;
     check_value(&mosaic, "MosaicReader").await;
 }
+
+#[cfg(feature = "zarr")]
+#[tokio::test]
+async fn cog_zarr_wave2_reader_parity() {
+    use cogzilla_tiler::{SampleType, ZarrOpenOpts};
+    let values = std::array::from_fn(|i| 1.0 + i as f32);
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://grid.tif",
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 4)
+            .bounds(BOUNDS)
+            .build_f32_fn(1, |_, x, y| values[(4 * y + x) as usize]),
+    );
+    insert_zarr_v2_fixture(&store, "mem://grid.zarr", &values);
+    let ctx = Arc::new(TilerContext::new(store, 4 << 20));
+    let cog = CogReader::open(ctx.clone(), "mem://grid.tif")
+        .await
+        .unwrap();
+    let zarr = ctx
+        .open_zarr(
+            "mem://grid.zarr",
+            Some("var"),
+            None,
+            &ZarrOpenOpts::default(),
+        )
+        .await
+        .unwrap();
+
+    async fn check(reader: &impl DatasetReader, values: &[f32]) -> Vec<u8> {
+        let info = reader.try_info().unwrap();
+        assert_eq!((info.width, info.height, info.band_count), (4, 4, 1));
+        assert_eq!(info.sample_type, SampleType::Float32);
+        assert_eq!(info.bounds_wgs84, BOUNDS);
+        assert_eq!(info.crs, Some(CrsModel::Geographic));
+        let window = GeoBox::from_bbox(BOUNDS, CrsModel::Geographic, 4, 4).unwrap();
+        let samples = reader.read(&window, &ReadOpts::default()).await.unwrap();
+        assert_eq!(samples.band_to_f32(0).unwrap(), values);
+        let plan = RenderPlan::new(
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (1., 16.),
+                colormap: ColormapName::Viridis,
+            },
+            TilerOutputFormat::Raster(OutputFormat::Png),
+        );
+        let png = reader.render(&window, &plan).await.unwrap();
+        assert_eq!(png.content_type, "image/png");
+        let (w, h, rgba) = cogzilla_codec::decode_png_rgba(&png.bytes).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_ne!(rgba[..4], rgba[60..]);
+        rgba
+    }
+    assert_eq!(check(&cog, &values).await, check(&zarr, &values).await);
+}
+
+#[cfg(feature = "zarr")]
+#[tokio::test]
+async fn cog_zarr_wave2_metadata_failures() {
+    use cogzilla_tiler::ZarrOpenOpts;
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://unknown.tif",
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(4, 4)
+            .bounds(BOUNDS)
+            .epsg(65000)
+            .build_f32_const(&[1.]),
+    );
+    for (uri, attrs, latitudes) in [
+        (
+            "mem://unknown.zarr",
+            serde_json::json!({"proj:epsg": 65000}),
+            [3.5, 2.5, 1.5, 0.5],
+        ),
+        ("mem://no-bounds.zarr", serde_json::json!({}), [f64::NAN; 4]),
+    ] {
+        let fixture = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .group_attrs(attrs)
+            .lat_lon_f64(&latitudes, &[0.5, 1.5, 2.5, 3.5])
+            .array_meta(
+                "var",
+                &[4, 4],
+                &[4, 4],
+                "<f4",
+                &["y", "x"],
+                serde_json::Value::Null,
+                serde_json::json!({}),
+            );
+        for (key, bytes) in fixture.build_files() {
+            store.insert(format!("{uri}/{key}"), bytes);
+        }
+    }
+    let ctx = Arc::new(TilerContext::new(store, 4 << 20));
+    let cog = CogReader::open(ctx.clone(), "mem://unknown.tif")
+        .await
+        .unwrap();
+    assert!(matches!(cog.try_info(), Err(TilerError::Proj(_))));
+    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(4, 4).build();
+    let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+        .georeferenced(false)
+        .build();
+    let opened = cogzilla_io::OpenedCog::from_index(123, "mem://no-bounds.tif", index);
+    let unreferenced = CogReader::from_opened(ctx.clone(), Arc::new(opened));
+    assert!(matches!(
+        unreferenced.try_info(),
+        Err(TilerError::BadRequest(_))
+    ));
+
+    // Zarr resolves its native grid during open, before a DatasetReader is available.
+    let opts = ZarrOpenOpts::default();
+    let unsupported = ctx
+        .open_zarr("mem://unknown.zarr", Some("var"), None, &opts)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &unsupported,
+            TilerError::BadRequest(message) if message.contains("EPSG:65000")
+        ),
+        "{unsupported:?}"
+    );
+    let unavailable = ctx
+        .open_zarr("mem://no-bounds.zarr", Some("var"), None, &opts)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &unavailable,
+            TilerError::BadRequest(message) if message.contains("non-finite")
+        ),
+        "{unavailable:?}"
+    );
+}
