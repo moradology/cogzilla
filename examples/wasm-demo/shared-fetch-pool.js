@@ -311,8 +311,8 @@ class Flight {
    * a still-running flight the origin fetch is aborted, otherwise the fetch is preserved.
    */
   removeConsumer(consumer, { aborted = false } = {}) {
-    if (!this._consumers.delete(consumer) || !aborted) return;
-    if (this._consumers.size === 0 && this.state === 'dispatched') {
+    if (!this._consumers.delete(consumer) || !aborted || this.state !== 'dispatched') return;
+    if (this._consumers.size === 0) {
       this.abort();
     } else {
       this._pool._stats.sharedFetchesPreserved += 1;
@@ -324,8 +324,10 @@ class Flight {
     this.state = 'aborting';
     this.releaseGate?.('aborted');
     this._pool._stats.abortedOriginFetches += 1;
-    this.release();
+    // Abort first so this flight's own hedge, if it is waiting on a slot, sees the abort
+    // instead of being woken by the slot this release frees.
     this.controller.abort();
+    this.release();
   }
 
   settle() {
@@ -996,6 +998,9 @@ export class SharedFetchPool {
           ? (this._adaptiveCoalesce?.hedgeMs ?? this.hedgeMs)
           : 0;
 
+      // Register before starting the fetch: a synchronous `baseFetch` throw runs the
+      // `finally` below (and so `settle()`) before the IIFE returns.
+      this._registerFlight(entry);
       const promise = (async () => {
         try {
           const resp =
@@ -1189,7 +1194,6 @@ export class SharedFetchPool {
 
       entry.promise = promise;
       flight = entry;
-      this._registerFlight(flight);
     } else {
       isFollower = true;
       this._stats.inFlightDedupHits += 1;
