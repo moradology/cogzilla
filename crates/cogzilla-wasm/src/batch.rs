@@ -8,16 +8,13 @@
 //! - **Zero gather-copy per-slot pinning (`BatchStorage::Slots`)**: Immediately after rendering,
 //!   each successful tile's exclusive, 4-byte-aligned [`Bytes`] buffer is retained directly in its
 //!   slot with **zero** WASM→WASM gather `memcpy` and **zero** WASM→JS copy. Per-tile consumers
-//!   calling `WasmTileBatch::tile_view`, `WasmTileBatch::tile_clamped_view`,
-//!   `WasmTileBatch::tile_f32_view`, `WasmTileBatch::with_tile_view`, or
-//!   `WasmTileBatch::tile_ptr` pay `0` copies end-to-end (`1×` payload memory high-water mark).
+//!   calling `WasmTileBatch::tile_view` or `WasmTileBatch::tile_f32_view` pay `0` copies
+//!   end-to-end (`1×` payload memory high-water mark).
 //! - **On-demand 4-byte-aligned contiguous arena (`BatchStorage::Packed`)**: Bulk consumers that
-//!   request `WasmTileBatch::payload_view`, `WasmTileBatch::payload_ptr`, or
-//!   `WasmTileBatch::copy_payload` materialize one contiguous 4-byte-aligned arena lazily on
+//!   request `WasmTileBatch::payload_view` or `WasmTileBatch::copy_payload` materialize one contiguous 4-byte-aligned arena lazily on
 //!   first call (adopting single-tile batches with `0` copies). Borrowed slots are tracked
 //!   individually (`[AtomicU64; 4]` bitset with `Acquire`/`Release` ordering) so **only** the
-//!   specific slot(s) whose live view/pointer (`tile_view`, `tile_clamped_view`, `tile_f32_view`,
-//!   `tile_ptr`, `with_tile_view`) was previously handed out are retained in `retired_slots` until
+//!   specific slot(s) whose live view (`tile_view`, `tile_f32_view`) was previously handed out are retained in `retired_slots` until
 //!   `.free()`, while all unborrowed slot buffers release immediately during packing. Note that
 //!   `payload_view()` packs a snapshot of the slot bytes at pack time: mutating a pre-pack
 //!   `tile_view(i)` in-place after `payload_view()` has materialized does not retroactively mutate
@@ -29,14 +26,16 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use cogzilla_tiler::OutputFormat;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
 use crate::WasmError;
+#[cfg(target_arch = "wasm32")]
+use crate::browser_bindings::to_js_error;
+pub use crate::tile_view::BatchTileFormat;
 use crate::tile_view::align_bytes_4;
 #[cfg(target_arch = "wasm32")]
-use crate::tile_view::{current_wasm_memory_buffer, view_js_error};
+use crate::tile_view::{current_wasm_memory_buffer, f32_view_at};
 
 /// Maximum number of tiles permitted in a single `render_tiles_batch*` call.
 pub const MAX_BATCH_TILES: usize = 256;
@@ -45,26 +44,26 @@ pub const MAX_BATCH_TILES: usize = 256;
 pub const MAX_BATCH_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum number of tile render futures polled concurrently inside a single async I/O batch attempt.
-pub const DEFAULT_BATCH_CONCURRENCY: usize = 32;
+pub(crate) const DEFAULT_BATCH_CONCURRENCY: usize = 32;
 
 /// Per-tile status code: tile rendered successfully.
-pub const BATCH_TILE_OK: u8 = 0;
+pub(crate) const BATCH_TILE_OK: u8 = 0;
 /// Per-tile status code: invalid tile coordinate or request parameter (`BAD_REQUEST`).
-pub const BATCH_TILE_BAD_REQUEST: u8 = 1;
+pub(crate) const BATCH_TILE_BAD_REQUEST: u8 = 1;
 /// Per-tile status code: tile outside dataset coverage or missing resource (`NOT_FOUND`).
-pub const BATCH_TILE_NOT_FOUND: u8 = 2;
+pub(crate) const BATCH_TILE_NOT_FOUND: u8 = 2;
 /// Per-tile status code: unsupported codec/crs/operation (`UNSUPPORTED`).
-pub const BATCH_TILE_UNSUPPORTED: u8 = 3;
+pub(crate) const BATCH_TILE_UNSUPPORTED: u8 = 3;
 /// Per-tile status code: output size exceeded budget (`OUTPUT_LIMIT_EXCEEDED`).
-pub const BATCH_TILE_OUTPUT_LIMIT_EXCEEDED: u8 = 4;
+pub(crate) const BATCH_TILE_OUTPUT_LIMIT_EXCEEDED: u8 = 4;
 /// Per-tile status code: upstream transport/HTTP failure (`IO_ERROR`).
-pub const BATCH_TILE_IO_ERROR: u8 = 5;
+pub(crate) const BATCH_TILE_IO_ERROR: u8 = 5;
 /// Per-tile status code: internal decoding/rendering failure (`INTERNAL`).
-pub const BATCH_TILE_INTERNAL: u8 = 6;
+pub(crate) const BATCH_TILE_INTERNAL: u8 = 6;
 
 /// Map a [`WasmError`] `.code` string to a compact `u8` batch slot status code (`1..=6`).
 #[inline]
-pub fn classify_batch_error_status(code: &str) -> u8 {
+pub(crate) fn classify_batch_error_status(code: &str) -> u8 {
     match code {
         WasmError::BAD_REQUEST => BATCH_TILE_BAD_REQUEST,
         WasmError::NOT_FOUND => BATCH_TILE_NOT_FOUND,
@@ -75,54 +74,10 @@ pub fn classify_batch_error_status(code: &str) -> u8 {
     }
 }
 
-/// Output encoding requested for every tile in a batch render call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BatchTileFormat {
-    /// 256×256 PNG (stored-block uncompressed zlib on `wasm32`).
-    Png,
-    /// 256×256 raw RGBA8 (`262,144` bytes per tile).
-    Rgba,
-    /// 256×256 raw little-endian `f32` plane(s) (`262,144` bytes per band, CHW order).
-    F32,
-}
-
-impl BatchTileFormat {
-    /// Parse `"png"`, `"rgba"`, or `"f32"` (case-insensitive, trimmed).
-    pub fn parse(raw: &str) -> Result<Self, WasmError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "png" => Ok(Self::Png),
-            "rgba" | "raw_rgba" | "rgba8" => Ok(Self::Rgba),
-            "f32" | "raw_f32" | "float32" => Ok(Self::F32),
-            _ => Err(WasmError::bad_request(format!(
-                "invalid batch tile format {raw:?}; expected \"png\", \"rgba\", or \"f32\""
-            ))),
-        }
-    }
-
-    /// Canonical lowercase format identifier (`"png"`, `"rgba"`, or `"f32"`).
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Png => "png",
-            Self::Rgba => "rgba",
-            Self::F32 => "f32",
-        }
-    }
-
-    /// Corresponding `cogzilla_tiler` raster [`OutputFormat`].
-    #[inline]
-    pub const fn to_output_format(self) -> OutputFormat {
-        match self {
-            Self::Png => OutputFormat::Png,
-            Self::Rgba => OutputFormat::RawRgba,
-            Self::F32 => OutputFormat::RawF32,
-        }
-    }
-}
-
 /// Validate and unpack a flat `[z0, x0, y0, z1, x1, y1, ...]` coordinate slice into `[z, x, y]`
 /// triples, enforcing [`MAX_BATCH_TILES`].
-pub fn parse_packed_tile_coords(flat: &[u32]) -> Result<Vec<[u32; 3]>, WasmError> {
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn parse_packed_tile_coords(flat: &[u32]) -> Result<Vec<[u32; 3]>, WasmError> {
     if !flat.len().is_multiple_of(3) {
         return Err(WasmError::bad_request(format!(
             "packed batch coordinates length ({}) must be a multiple of 3 ([z, x, y, ...])",
@@ -224,34 +179,19 @@ fn compute_packed_offsets_and_len(
             continue;
         }
         let pad = (4 - (cursor & 3)) & 3;
-        let aligned_start = cursor.checked_add(pad).ok_or_else(|| {
-            WasmError::new(
-                WasmError::OUTPUT_LIMIT_EXCEEDED,
-                "batch payload offset overflow",
-            )
-        })?;
+        let aligned_start = cursor
+            .checked_add(pad)
+            .ok_or_else(|| WasmError::output_limit("batch payload offset overflow"))?;
         let end = aligned_start
             .checked_add(lengths[i] as usize)
-            .ok_or_else(|| {
-                WasmError::new(
-                    WasmError::OUTPUT_LIMIT_EXCEEDED,
-                    "batch payload size overflow",
-                )
-            })?;
+            .ok_or_else(|| WasmError::output_limit("batch payload size overflow"))?;
         if end > MAX_BATCH_OUTPUT_BYTES {
-            return Err(WasmError::new(
-                WasmError::OUTPUT_LIMIT_EXCEEDED,
-                format!(
-                    "batch output ({end} bytes) exceeds batch limit ({MAX_BATCH_OUTPUT_BYTES} bytes)"
-                ),
-            ));
+            return Err(WasmError::output_limit(format!(
+                "batch output ({end} bytes) exceeds batch limit ({MAX_BATCH_OUTPUT_BYTES} bytes)"
+            )));
         }
-        offsets[i] = u32::try_from(aligned_start).map_err(|_| {
-            WasmError::new(
-                WasmError::OUTPUT_LIMIT_EXCEEDED,
-                "batch payload offset exceeds u32::MAX",
-            )
-        })?;
+        offsets[i] = u32::try_from(aligned_start)
+            .map_err(|_| WasmError::output_limit("batch payload offset exceeds u32::MAX"))?;
         cursor = end;
     }
     Ok((offsets, cursor))
@@ -275,12 +215,9 @@ impl BatchAssembler {
         upfront_required_bytes: usize,
     ) -> Result<Self, WasmError> {
         if upfront_required_bytes > MAX_BATCH_OUTPUT_BYTES {
-            return Err(WasmError::new(
-                WasmError::OUTPUT_LIMIT_EXCEEDED,
-                format!(
-                    "batch output ({upfront_required_bytes} bytes) exceeds batch limit ({MAX_BATCH_OUTPUT_BYTES} bytes)"
-                ),
-            ));
+            return Err(WasmError::output_limit(format!(
+                "batch output ({upfront_required_bytes} bytes) exceeds batch limit ({MAX_BATCH_OUTPUT_BYTES} bytes)"
+            )));
         }
         Ok(Self {
             format,
@@ -295,38 +232,29 @@ impl BatchAssembler {
 
     /// Pin an exclusive, 4-byte-aligned [`Bytes`] tile output into slot `index` with zero gather
     /// copy.
-    pub(crate) fn put_ok_bytes(&mut self, index: usize, tile_bytes: Bytes) -> Result<(), WasmError> {
+    pub(crate) fn put_ok_bytes(
+        &mut self,
+        index: usize,
+        tile_bytes: Bytes,
+    ) -> Result<(), WasmError> {
         // Account for worst-case 4-byte inter-slot padding regardless of completion order.
-        let padded_tile = tile_bytes.len().checked_add(3).map(|n| n & !3).ok_or_else(|| {
-            WasmError::new(
-                WasmError::OUTPUT_LIMIT_EXCEEDED,
-                "tile byte size overflow",
-            )
-        })?;
+        let padded_tile = tile_bytes
+            .len()
+            .checked_add(3)
+            .map(|n| n & !3)
+            .ok_or_else(|| WasmError::output_limit("tile byte size overflow"))?;
         let next_running = self
             .running_aligned_bytes
             .checked_add(padded_tile)
-            .ok_or_else(|| {
-                WasmError::new(
-                    WasmError::OUTPUT_LIMIT_EXCEEDED,
-                    "batch payload size overflow",
-                )
-            })?;
+            .ok_or_else(|| WasmError::output_limit("batch payload size overflow"))?;
         // Use exact unpadded bound when checking single or final packed size.
         if next_running.saturating_sub(3) > MAX_BATCH_OUTPUT_BYTES {
-            return Err(WasmError::new(
-                WasmError::OUTPUT_LIMIT_EXCEEDED,
-                format!(
-                    "batch output exceeds batch limit ({MAX_BATCH_OUTPUT_BYTES} bytes)"
-                ),
-            ));
+            return Err(WasmError::output_limit(format!(
+                "batch output exceeds batch limit ({MAX_BATCH_OUTPUT_BYTES} bytes)"
+            )));
         }
-        let len_u32 = u32::try_from(tile_bytes.len()).map_err(|_| {
-            WasmError::new(
-                WasmError::OUTPUT_LIMIT_EXCEEDED,
-                "tile byte length exceeds u32::MAX",
-            )
-        })?;
+        let len_u32 = u32::try_from(tile_bytes.len())
+            .map_err(|_| WasmError::output_limit("tile byte length exceeds u32::MAX"))?;
         let aligned = align_bytes_4(tile_bytes);
         self.slots[index] = Some(aligned);
         self.lengths[index] = len_u32;
@@ -348,8 +276,7 @@ impl BatchAssembler {
     /// Finalize into a [`WasmTileBatch`], validating exact input-order packed offsets & total byte
     /// budget without copying tile payloads.
     pub(crate) fn finish(self) -> Result<WasmTileBatch, WasmError> {
-        let (offsets, packed_len) =
-            compute_packed_offsets_and_len(&self.lengths, &self.statuses)?;
+        let (offsets, packed_len) = compute_packed_offsets_and_len(&self.lengths, &self.statuses)?;
         // Zero-copy fast path for 0 or 1 successful slot: already contiguous!
         let storage = if self.ok_count == 0 {
             BatchStorage::Packed {
@@ -359,10 +286,7 @@ impl BatchAssembler {
             }
         } else if self.ok_count == 1 {
             let mut slots = self.slots;
-            let single = slots
-                .iter_mut()
-                .find_map(Option::take)
-                .unwrap_or_default();
+            let single = slots.iter_mut().find_map(Option::take).unwrap_or_default();
             BatchStorage::Packed {
                 payload: single,
                 offsets: offsets.clone(),
@@ -484,7 +408,9 @@ impl WasmTileBatch {
                 .as_ref()
                 .cloned()
                 .ok_or_else(|| WasmError::internal("missing batch slot buffer")),
-            BatchStorage::Packed { payload, offsets, .. } => {
+            BatchStorage::Packed {
+                payload, offsets, ..
+            } => {
                 let off = offsets[index] as usize;
                 let end = off
                     .checked_add(len)
@@ -528,13 +454,10 @@ impl WasmTileBatch {
         let mut buf = Vec::new();
         buf.try_reserve_exact(self.packed_byte_len.saturating_add(3))
             .map_err(|_| {
-                WasmError::new(
-                    WasmError::OUTPUT_LIMIT_EXCEEDED,
-                    format!(
-                        "failed to allocate {} bytes for contiguous batch arena",
-                        self.packed_byte_len
-                    ),
-                )
+                WasmError::output_limit(format!(
+                    "failed to allocate {} bytes for contiguous batch arena",
+                    self.packed_byte_len
+                ))
             })?;
         let base = buf.as_ptr() as usize;
         let lead_pad = (4 - (base & 3)) & 3;
@@ -643,8 +566,13 @@ impl WasmTileBatch {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 impl WasmTileBatch {
     /// Total number of requested tile slots in input coordinate order.
-    pub fn tile_count(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.statuses.len()
+    }
+
+    /// Returns `true` for a zero-coordinate batch.
+    pub fn is_empty(&self) -> bool {
+        self.statuses.is_empty()
     }
 
     /// Number of tiles that rendered successfully (`status === 0`).
@@ -666,29 +594,6 @@ impl WasmTileBatch {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 impl WasmTileBatch {
-    /// Linear-memory base pointer of the packed contiguous payload buffer (`0` when empty).
-    ///
-    /// Materializes the contiguous arena on demand if not yet packed.
-    pub fn payload_ptr(&self) -> Result<u32, JsValue> {
-        self.ensure_packed().map_err(view_js_error)?;
-        Ok(self.with_storage_read(|st| match st {
-            BatchStorage::Packed { payload, .. } => {
-                if payload.is_empty() {
-                    0
-                } else {
-                    payload.as_ptr() as u32
-                }
-            }
-            BatchStorage::Slots(_) => unreachable!(),
-        }))
-    }
-
-    /// Total byte length of the packed payload buffer (including 0..3-byte alignment padding
-    /// between variable-length PNG tiles). Computed in `O(1)` without forcing arena packing.
-    pub fn payload_len(&self) -> u32 {
-        u32::try_from(self.packed_byte_len).unwrap_or(u32::MAX)
-    }
-
     /// Owned `Uint32Array` snapshot of per-tile byte offsets into [`Self::payload_view`].
     pub fn offsets(&self) -> js_sys::Uint32Array {
         js_sys::Uint32Array::from(self.planned_offsets.as_slice())
@@ -706,104 +611,54 @@ impl WasmTileBatch {
 
     /// Per-slot status code (`0 = OK`, non-zero on error).
     pub fn tile_status(&self, index: usize) -> Result<u8, JsValue> {
-        self.check_index(index).map_err(view_js_error)?;
+        self.check_index(index).map_err(to_js_error)?;
         Ok(self.statuses[index])
-    }
-
-    /// Planned byte offset of slot `index` within [`Self::payload_view`].
-    pub fn tile_offset(&self, index: usize) -> Result<u32, JsValue> {
-        self.check_index(index).map_err(view_js_error)?;
-        Ok(self.planned_offsets[index])
-    }
-
-    /// Direct linear-memory pointer for slot `index` (`0` if empty; works without packing!).
-    pub fn tile_ptr(&self, index: usize) -> Result<u32, JsValue> {
-        let (ptr, _) = self.slot_ptr_and_len(index).map_err(view_js_error)?;
-        Ok(ptr as u32)
-    }
-
-    /// Unpadded byte length of slot `index`.
-    pub fn tile_len(&self, index: usize) -> Result<u32, JsValue> {
-        self.check_index(index).map_err(view_js_error)?;
-        Ok(self.lengths[index])
     }
 
     /// Error `.code` string for slot `index` (`undefined` in JS when slot `index` succeeded).
     pub fn tile_error_code(&self, index: usize) -> Result<Option<String>, JsValue> {
-        self.check_index(index).map_err(view_js_error)?;
+        self.check_index(index).map_err(to_js_error)?;
         Ok(self.errors[index].as_ref().map(|e| e.code.to_string()))
     }
 
     /// Error message string for slot `index` (`undefined` in JS when slot `index` succeeded).
     pub fn tile_error_message(&self, index: usize) -> Result<Option<String>, JsValue> {
-        self.check_index(index).map_err(view_js_error)?;
+        self.check_index(index).map_err(to_js_error)?;
         Ok(self.errors[index].as_ref().map(|e| e.message.clone()))
     }
 
     /// Live zero-copy `Uint8Array` view over the entire packed payload buffer in WASM linear
     /// memory (materializing the contiguous arena once on first bulk access).
     ///
-    /// Note: `payload_view()` packs a snapshot of the slot buffers at pack time; in-place JS writes
-    /// to a pre-pack `tile_view(i)` after `payload_view()` has materialized do not retroactively
-    /// modify `payload_view()` (and vice versa).
+    /// `payload_view()` packs a snapshot of the slot buffers at pack time; in-place JS writes to a
+    /// pre-pack `tile_view(i)` after packing do not modify `payload_view()` (and vice versa).
     pub fn payload_view(&self) -> Result<js_sys::Uint8Array, JsValue> {
-        let ptr = self.payload_ptr()?;
-        let buf = current_wasm_memory_buffer();
+        let payload = self.payload_bytes().map_err(to_js_error)?;
+        let ptr = if payload.is_empty() {
+            0
+        } else {
+            payload.as_ptr() as u32
+        };
         Ok(js_sys::Uint8Array::new_with_byte_offset_and_length(
-            &buf,
+            &current_wasm_memory_buffer(),
             ptr,
-            self.payload_len(),
+            payload.len() as u32,
         ))
-    }
-
-    /// Invoke `consumer(payloadView)` while keeping `self` pinned on the WASM call stack.
-    pub fn with_payload_view(&self, consumer: &js_sys::Function) -> Result<JsValue, JsValue> {
-        let view = self.payload_view()?;
-        consumer.call1(&JsValue::NULL, &view)
     }
 
     /// Copy the entire packed payload buffer into an independent JS-heap `Uint8Array` surviving
     /// `memory.grow()` and `.free()`.
     pub fn copy_payload(&self) -> Result<js_sys::Uint8Array, JsValue> {
-        let bytes = self.payload_bytes().map_err(view_js_error)?;
+        let bytes = self.payload_bytes().map_err(to_js_error)?;
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 
-    /// Copy the entire packed payload buffer into an owned JS-heap `Uint8Array` and consume/free
-    /// this [`WasmTileBatch`] in a single JS→WASM call.
-    pub fn into_owned_payload(self) -> Result<js_sys::Uint8Array, JsValue> {
-        let bytes = self.payload_bytes().map_err(view_js_error)?;
-        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
-    }
-
-    /// Live zero-copy `Uint8Array` view for slot `index` directly in WASM linear memory (zero
-    /// gather copy when accessed per-slot!).
+    /// Live zero-copy `Uint8Array` view for slot `index` directly in WASM linear memory (no
+    /// gather copy).
     pub fn tile_view(&self, index: usize) -> Result<js_sys::Uint8Array, JsValue> {
-        let (ptr, len) = self.slot_ptr_and_len(index).map_err(view_js_error)?;
-        let buf = current_wasm_memory_buffer();
+        let (ptr, len) = self.slot_ptr_and_len(index).map_err(to_js_error)?;
         Ok(js_sys::Uint8Array::new_with_byte_offset_and_length(
-            &buf,
-            ptr as u32,
-            len,
-        ))
-    }
-
-    /// Invoke `consumer(tileView)` while keeping `self` pinned on the WASM call stack.
-    pub fn with_tile_view(
-        &self,
-        index: usize,
-        consumer: &js_sys::Function,
-    ) -> Result<JsValue, JsValue> {
-        let view = self.tile_view(index)?;
-        consumer.call1(&JsValue::NULL, &view)
-    }
-
-    /// Live zero-copy `Uint8ClampedArray` view for slot `index` (zero gather copy).
-    pub fn tile_clamped_view(&self, index: usize) -> Result<js_sys::Uint8ClampedArray, JsValue> {
-        let (ptr, len) = self.slot_ptr_and_len(index).map_err(view_js_error)?;
-        let buf = current_wasm_memory_buffer();
-        Ok(js_sys::Uint8ClampedArray::new_with_byte_offset_and_length(
-            &buf,
+            &current_wasm_memory_buffer(),
             ptr as u32,
             len,
         ))
@@ -813,35 +668,16 @@ impl WasmTileBatch {
     /// `format = "f32"`.
     pub fn tile_f32_view(&self, index: usize) -> Result<js_sys::Float32Array, JsValue> {
         if self.format != BatchTileFormat::F32 {
-            return Err(view_js_error(WasmError::bad_request(format!(
-                "tile_f32_view requires batch format \"f32\" (batch format is {:?})",
-                self.format.as_str()
-            ))));
+            return f32_view_at(self.format, 0, 0);
         }
-        let (ptr_usize, len) = self.slot_ptr_and_len(index).map_err(view_js_error)?;
-        let ptr = ptr_usize as u32;
-        if !len.is_multiple_of(4) {
-            return Err(view_js_error(WasmError::bad_request(format!(
-                "tile {index} byte length ({len}) is not a multiple of 4"
-            ))));
-        }
-        if !ptr.is_multiple_of(4) {
-            return Err(view_js_error(WasmError::bad_request(format!(
-                "tile {index} offset ({ptr:#x}) is not 4-byte aligned"
-            ))));
-        }
-        let buf = current_wasm_memory_buffer();
-        Ok(js_sys::Float32Array::new_with_byte_offset_and_length(
-            &buf,
-            ptr,
-            len / 4,
-        ))
+        let (ptr, len) = self.slot_ptr_and_len(index).map_err(to_js_error)?;
+        f32_view_at(self.format, ptr as u32, len)
     }
 
     /// Copy slot `index` into an independent JS-heap `Uint8Array` surviving `memory.grow()` and
     /// `.free()` without forcing full-batch arena packing.
     pub fn copy_tile(&self, index: usize) -> Result<js_sys::Uint8Array, JsValue> {
-        let bytes = self.tile_bytes(index).map_err(view_js_error)?;
+        let bytes = self.tile_bytes(index).map_err(to_js_error)?;
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 }
@@ -891,7 +727,10 @@ mod tests {
             .unwrap();
 
         let batch = asm.finish().unwrap();
-        assert!(!batch.is_packed(), "multi-tile batch must stay zero-gather-copy until bulk arena requested");
+        assert!(
+            !batch.is_packed(),
+            "multi-tile batch must stay zero-gather-copy until bulk arena requested"
+        );
         assert_eq!(batch.offsets_slice(), &[0, 0, 8]);
         assert_eq!(batch.lengths_slice(), &[5, 0, 8]);
         assert_eq!(
@@ -903,7 +742,10 @@ mod tests {
         assert_eq!(batch.tile_bytes(2).unwrap().as_ref(), b"ABCDEFGH");
         assert!((batch.tile_bytes(0).unwrap().as_ptr() as usize).is_multiple_of(4));
         assert!((batch.tile_bytes(2).unwrap().as_ptr() as usize).is_multiple_of(4));
-        assert!(!batch.is_packed(), "per-slot tile_bytes must not trigger arena packing");
+        assert!(
+            !batch.is_packed(),
+            "per-slot tile_bytes must not trigger arena packing"
+        );
 
         // Trigger lazy packing via payload_bytes() and confirm arena + per-slot alignment!
         let arena = batch.payload_bytes().unwrap();
@@ -928,12 +770,16 @@ mod tests {
         let mut asm = BatchAssembler::with_tile_count(1, BatchTileFormat::Rgba, 64).unwrap();
         asm.put_ok_bytes(0, Bytes::from(unique)).unwrap();
         let batch = asm.finish().unwrap();
-        assert!(batch.is_packed(), "1-slot batch is already contiguous without copying");
+        assert!(
+            batch.is_packed(),
+            "1-slot batch is already contiguous without copying"
+        );
         assert_eq!(batch.payload_bytes().unwrap().as_ptr(), orig_ptr);
 
-        let err = BatchAssembler::with_tile_count(1, BatchTileFormat::Rgba, MAX_BATCH_OUTPUT_BYTES + 1)
-            .err()
-            .expect("must reject over-limit upfront capacity");
+        let err =
+            BatchAssembler::with_tile_count(1, BatchTileFormat::Rgba, MAX_BATCH_OUTPUT_BYTES + 1)
+                .err()
+                .expect("must reject over-limit upfront capacity");
         assert_eq!(err.code, WasmError::OUTPUT_LIMIT_EXCEEDED);
     }
 

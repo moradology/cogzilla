@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Reproducible Node/V8 benchmark suite for GitHub Issue #1323:
- *   - Zero-copy `WasmTileView` (`render_tile_*_view_with_handle*`)
- *   - Batched `WasmTileBatch` (`render_tiles_batch_with_handle*`)
+ *   - Zero-copy `WasmTileView` (`render_tile_view_with_handle`)
+ *   - Batched `WasmTileBatch` (`render_tiles_batch_with_handle`)
  *   - Baseline owned per-tile exports (`render_tile_*_with_handle*` & inline JSON)
  *
  * Benchmarks 16-tile (4×4), 32-tile (8×4), and 64-tile (8×8) viewports against 2048×2048 tiled
@@ -320,7 +320,7 @@ export async function runViewportBenchmarks(rawArgs = []) {
   const hExprVm = mod.compile_render_options(exprVmJson);
 
   // 1. Pure host-copy vs zero-copy view microbenchmark on a live 256 KiB pinned tile (64 × 256 KiB = 16 MiB)
-  const pinnedSingle = await mod.render_tile_rgba_view_with_handle('local://rgb2k.tif', 3, 0, 0, hBilinear);
+  const pinnedSingle = await mod.render_tile_view_with_handle('local://rgb2k.tif', 3, 0, 0, hBilinear, 'rgba');
   let sink = 0;
   for (let i = 0; i < 64; i++) sink ^= consumePixels(pinnedSingle.copy_to_owned()) ^ consumePixels(pinnedSingle.as_view());
   const copy64Samples = [];
@@ -394,7 +394,7 @@ export async function runViewportBenchmarks(rawArgs = []) {
     return acc;
   };
   const runBatchSlotsU8 = (url, packed, count, handle, fmt) => async () => {
-    const batch = await mod.render_tiles_batch_with_handle_cancelable(30_000, url, packed, handle, fmt);
+    const batch = await mod.render_tiles_batch_with_handle(url, packed, handle, fmt, 30_000);
     let acc = 0;
     for (let i = 0; i < count; i++) acc ^= consumePixels(batch.tile_view(i));
     batch.free();
@@ -413,7 +413,7 @@ export async function runViewportBenchmarks(rawArgs = []) {
     for (let i = 0; i < count; i++) {
       const t = tiles[i];
       const ownedTile = await mod.render_tile_rgba_with_handle('local://rgb2k.tif', t.z, t.x, t.y, hBilinear);
-      const v = await mod.render_tile_rgba_view_with_handle('local://rgb2k.tif', t.z, t.x, t.y, hBilinear);
+      const v = await mod.render_tile_view_with_handle('local://rgb2k.tif', t.z, t.x, t.y, hBilinear, 'rgba');
       assert.equal(Buffer.compare(v.as_view(), ownedTile), 0, `WasmTileView mismatch at slot ${i}`);
       assert.equal(Buffer.compare(bWarm.tile_view(i), ownedTile), 0, `WasmTileBatch mismatch at slot ${i}`);
       v.free();
@@ -422,7 +422,7 @@ export async function runViewportBenchmarks(rawArgs = []) {
     (await mod.render_tiles_batch_with_handle('local://dem2k.tif', packed, hDemHill, 'rgba')).free();
 
     const bPng = await mod.render_tiles_batch_with_handle('local://rgb2k.tif', packed, hBilinear, 'png');
-    const pngTotalBytes = bPng.payload_len();
+    const pngTotalBytes = bPng.payload_view().byteLength;
     bPng.free();
 
     const flushCold = (alias, bytes) => () => {
@@ -463,7 +463,7 @@ export async function runViewportBenchmarks(rawArgs = []) {
       iters: args.iters,
       fn: async () => {
         let reqId = 19_000;
-        const views = await Promise.all(tiles.map((t) => mod.render_tile_f32_view_with_handle_cancelable(reqId++, 'local://dem2k.tif', t.z, t.x, t.y, hNearest)));
+        const views = await Promise.all(tiles.map((t) => mod.render_tile_view_with_handle('local://dem2k.tif', t.z, t.x, t.y, hNearest, 'f32', reqId++)));
         let acc = 0;
         for (const v of views) {
           const f32 = v.as_f32_view();
@@ -483,7 +483,7 @@ export async function runViewportBenchmarks(rawArgs = []) {
       warmup: args.warmup,
       iters: args.iters,
       fn: async () => {
-        const batch = await mod.render_tiles_batch_with_handle_cancelable(29_000, 'local://dem2k.tif', packed, hNearest, 'f32');
+        const batch = await mod.render_tiles_batch_with_handle('local://dem2k.tif', packed, hNearest, 'f32', 29_000);
         let acc = 0;
         for (let i = 0; i < count; i++) {
           const f32 = batch.tile_f32_view(i);
@@ -508,7 +508,7 @@ export async function runViewportBenchmarks(rawArgs = []) {
       const warmup = s.cache === 'warm' ? args.warmup : 2;
       const iters = s.cache === 'warm' ? args.iters : args.coldIters;
       const fnOwned = isPng ? mod.render_tile_with_handle_cancelable : mod.render_tile_rgba_with_handle_cancelable;
-      const fnView = isPng ? mod.render_tile_view_with_handle_cancelable : mod.render_tile_rgba_view_with_handle_cancelable;
+      const fnView = (id, url, z, x, y, h) => mod.render_tile_view_with_handle(url, z, x, y, h, s.fmt, id);
 
       await measureMode({ viewport: count, workload: s.wl, cacheMode: s.cache, apiMode: 'owned_per_tile', boundaryCalls: count, jsCopiedBytes: s.bytes, warmup, iters, beforeIter: s.before, fn: runOwnedU8(fnOwned, s.url, tiles, s.h) });
       await measureMode({ viewport: count, workload: s.wl, cacheMode: s.cache, apiMode: 'zero_copy_view', boundaryCalls: count * 3, jsCopiedBytes: 0, warmup, iters, beforeIter: s.before, fn: runViewU8(fnView, s.url, tiles, s.h) });
@@ -524,7 +524,7 @@ export async function runViewportBenchmarks(rawArgs = []) {
           warmup,
           iters,
           fn: async () => {
-            const batch = await mod.render_tiles_batch_with_handle_cancelable(31_500, s.url, packed, s.h, 'rgba');
+            const batch = await mod.render_tiles_batch_with_handle(s.url, packed, s.h, 'rgba', 31_500);
             const acc = consumePixels(batch.payload_view());
             batch.free();
             return acc;

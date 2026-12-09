@@ -55,7 +55,7 @@ pub(super) async fn zarr_op(
             .map_err(to_js_error)?;
             if as_view {
                 let view = if rgba {
-                    WasmTileView::new(bytes)
+                    WasmTileView::new_rgba(bytes)
                 } else {
                     WasmTileView::new_png(bytes)
                 };

@@ -275,10 +275,9 @@ pub(crate) mod wasm_impl {
         let _ = JsFuture::from(p).await;
     }
 
-    /// Yield one macrotask turn (`setTimeout(cb, 0)`) so pending `Worker.onmessage` cancellation
-    /// messages and timers can execute between slices of a long warm-cache batch render (`#1323`).
-    /// Fast zero-clamp macrotask yield allowing pending `cancel_render(id)` messages or expired
-    /// timers to execute without `setTimeout(cb, 0)`'s 1–4 ms minimum timer clamp.
+    /// Yield one macrotask turn between slices of a long warm-cache batch render so pending
+    /// `cancel_render(id)` messages and expired timers can run (`#1323`), without paying
+    /// `setTimeout(cb, 0)`'s 1–4 ms minimum clamp where a zero-clamp primitive exists:
     ///
     /// - On Node.js (`globalThis.setImmediate`), schedules a two-turn `setImmediate` hop (`~0.1 ms`,
     ///   stepping across `poll -> check -> timers -> check` so expired timers and I/O run).

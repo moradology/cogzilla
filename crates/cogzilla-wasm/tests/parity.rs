@@ -1463,10 +1463,7 @@ async fn wasm_opens_and_renders_non_consolidated_zarr_v3_store_1830() {
 
 #[tokio::test]
 async fn render_tiles_batch_parity_across_formats_multiband_tms_and_partial_errors() {
-    use cogzilla_wasm::{
-        BATCH_TILE_BAD_REQUEST, BATCH_TILE_OK, BatchTileFormat, MAX_BATCH_TILES,
-        parse_packed_tile_coords,
-    };
+    use cogzilla_wasm::{BatchTileFormat, MAX_BATCH_TILES};
 
     let store = WasmByteStore::new();
     let engine = WasmEngine::new(store);
@@ -1499,7 +1496,7 @@ async fn render_tiles_batch_parity_across_formats_multiband_tms_and_partial_erro
         .render_tiles_batch_with_handle("local://missing_never_opened.tif", &[], h_dem, BatchTileFormat::Rgba)
         .await
         .unwrap();
-    assert_eq!(empty_batch.tile_count(), 0);
+    assert_eq!(empty_batch.len(), 0);
     assert_eq!(empty_batch.ok_count(), 0);
     assert_eq!(empty_batch.error_count(), 0);
     assert!(empty_batch.payload_bytes().unwrap().is_empty());
@@ -1533,7 +1530,7 @@ async fn render_tiles_batch_parity_across_formats_multiband_tms_and_partial_erro
             .render_tiles_batch_with_handle("local://batch_dem.tif", &coords, h_dem, fmt)
             .await
             .unwrap();
-        assert_eq!(batch.tile_count(), coords.len());
+        assert_eq!(batch.len(), coords.len());
         assert_eq!(batch.ok_count(), coords.len());
         assert_eq!(batch.error_count(), 0);
         assert_eq!(batch.format(), fmt.as_str());
@@ -1594,29 +1591,21 @@ async fn render_tiles_batch_parity_across_formats_multiband_tms_and_partial_erro
     // 5. Partial per-slot coordinate errors (z > 255 and out-of-matrix x) do not abort valid siblings,
     //    and tiles_rendered counts only successful slots.
     let rendered_before = engine.cache_stats().tiles_rendered;
-    let mixed_flat = [
-        1_u32, 0, 0, // slot 0: valid
-        300, 0, 0, // slot 1: z > 255 -> BAD_REQUEST
-        1, 99, 0, // slot 2: x out of range for z=1 -> BAD_REQUEST
-        1, 1, 1, // slot 3: valid
+    let mixed_coords = [
+        [1_u32, 0, 0], // slot 0: valid
+        [300, 0, 0],   // slot 1: z > 255 -> BAD_REQUEST
+        [1, 99, 0],    // slot 2: x out of range for z=1 -> BAD_REQUEST
+        [1, 1, 1],     // slot 3: valid
     ];
-    let mixed_coords = parse_packed_tile_coords(&mixed_flat).unwrap();
     let mixed_batch = engine
         .render_tiles_batch_with_handle("local://batch_dem.tif", &mixed_coords, h_dem, BatchTileFormat::Rgba)
         .await
         .unwrap();
-    assert_eq!(mixed_batch.tile_count(), 4);
+    assert_eq!(mixed_batch.len(), 4);
     assert_eq!(mixed_batch.ok_count(), 2);
     assert_eq!(mixed_batch.error_count(), 2);
-    assert_eq!(
-        mixed_batch.statuses_slice(),
-        &[
-            BATCH_TILE_OK,
-            BATCH_TILE_BAD_REQUEST,
-            BATCH_TILE_BAD_REQUEST,
-            BATCH_TILE_OK
-        ]
-    );
+    // JS status contract: 0 = OK, 1 = BAD_REQUEST.
+    assert_eq!(mixed_batch.statuses_slice(), &[0, 1, 1, 0]);
     assert_eq!(
         engine.cache_stats().tiles_rendered - rendered_before,
         2,
