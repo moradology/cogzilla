@@ -292,8 +292,12 @@ mod browser_bindings {
             let bytes = fut.await.map_err(to_js_error)?;
             Ok(JsValue::from(js_sys::Uint8Array::from(bytes.as_ref())))
         };
-        start_cancelable_js(request_id, mapped)
+        start_cancelable_js(request_id, Box::pin(mapped))
     }
+
+    /// Type-erased binding future: every JS entry point shares one `future_to_promise` and one
+    /// cancel-registry instantiation instead of monomorphizing them per async state machine.
+    type JsResultFuture = std::pin::Pin<Box<dyn Future<Output = Result<JsValue, JsValue>>>>;
 
     /// Run `fut` as a plain `Promise`, or register it under `request_id` so `cancel_render` can
     /// abort it (`#1664`).
@@ -301,16 +305,19 @@ mod browser_bindings {
         request_id: Option<u32>,
         fut: impl Future<Output = Result<JsValue, JsValue>> + 'static,
     ) -> js_sys::Promise {
+        start_maybe_cancelable_boxed(request_id, Box::pin(fut))
+    }
+
+    #[inline(never)]
+    fn start_maybe_cancelable_boxed(request_id: Option<u32>, fut: JsResultFuture) -> js_sys::Promise {
         match request_id {
             Some(id) => start_cancelable_js(id, fut),
             None => future_to_promise(fut),
         }
     }
 
-    fn start_cancelable_js(
-        request_id: u32,
-        fut: impl Future<Output = Result<JsValue, JsValue>> + 'static,
-    ) -> js_sys::Promise {
+    #[inline(never)]
+    fn start_cancelable_js(request_id: u32, fut: JsResultFuture) -> js_sys::Promise {
         match ACTIVE_RENDERS.with(|reg| reg.start(request_id, fut, to_abort_error)) {
             Ok(cancelable) => future_to_promise(cancelable),
             Err(()) => js_sys::Promise::reject(&to_js_error(WasmError::bad_request(format!(
@@ -460,17 +467,19 @@ mod browser_bindings {
     macro_rules! wasm_tile_json_export {
         ($(#[$meta:meta])* $fn_name:ident, $opts_ty:ty, $method:ident) => {
             $(#[$meta])*
-            #[wasm_bindgen]
-            pub async fn $fn_name(
+            #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+            pub fn $fn_name(
                 url: String,
                 z: u8,
                 x: u32,
                 y: u32,
                 options_json: String,
-            ) -> Result<js_sys::Uint8Array, JsValue> {
-                let opts: $opts_ty = parse_json_or_default(&options_json, "options_json")?;
-                let bytes = engine().$method(&url, z, x, y, &opts).await.map_err(to_js_error)?;
-                Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+            ) -> js_sys::Promise {
+                start_maybe_cancelable(None, async move {
+                    let opts: $opts_ty = parse_json_or_default(&options_json, "options_json")?;
+                    let bytes = engine().$method(&url, z, x, y, &opts).await.map_err(to_js_error)?;
+                    Ok(js_sys::Uint8Array::from(bytes.as_ref()).into())
+                })
             }
         };
     }
@@ -478,16 +487,18 @@ mod browser_bindings {
     macro_rules! wasm_tile_handle_exports {
         ($(#[$meta:meta])* $fn_name:ident, $cancel_name:ident, $method:ident) => {
             $(#[$meta])*
-            #[wasm_bindgen]
-            pub async fn $fn_name(
+            #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+            pub fn $fn_name(
                 url: String,
                 z: u8,
                 x: u32,
                 y: u32,
                 handle: u32,
-            ) -> Result<js_sys::Uint8Array, JsValue> {
-                let bytes = engine().$method(&url, z, x, y, handle).await.map_err(to_js_error)?;
-                Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+            ) -> js_sys::Promise {
+                start_maybe_cancelable(None, async move {
+                    let bytes = engine().$method(&url, z, x, y, handle).await.map_err(to_js_error)?;
+                    Ok(js_sys::Uint8Array::from(bytes.as_ref()).into())
+                })
             }
 
             #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
@@ -532,15 +543,17 @@ mod browser_bindings {
     }
 
     #[cfg(feature = "zarr")]
-    #[wasm_bindgen]
-    pub async fn render_zarr_tile(
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_zarr_tile(
         url: String,
         z: u8,
         x: u32,
         y: u32,
         options_json: String,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
-        feature_ops::zarr_op(
+    ) -> js_sys::Promise {
+        start_maybe_cancelable(
+            None,
+            feature_ops::zarr_op(
             engine(),
             url,
             ZarrOp::Tile {
@@ -551,9 +564,8 @@ mod browser_bindings {
                 rgba: false,
                 as_view: false,
             },
+            ),
         )
-        .await
-        .map(JsCast::unchecked_into)
     }
 
     /// Pre-parse and validate `RenderOptions` JSON once per layer, returning an integer handle
@@ -739,15 +751,17 @@ mod browser_bindings {
 
     /// Render a 256×256 PNG Zarr tile using a pre-compiled handle from [`compile_zarr_options`].
     #[cfg(feature = "zarr")]
-    #[wasm_bindgen]
-    pub async fn render_zarr_tile_with_handle(
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_zarr_tile_with_handle(
         url: String,
         z: u8,
         x: u32,
         y: u32,
         handle: u32,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
-        feature_ops::zarr_op(
+    ) -> js_sys::Promise {
+        start_maybe_cancelable(
+            None,
+            feature_ops::zarr_op(
             engine(),
             url,
             ZarrOp::Tile {
@@ -758,9 +772,8 @@ mod browser_bindings {
                 rgba: false,
                 as_view: false,
             },
+            ),
         )
-        .await
-        .map(JsCast::unchecked_into)
     }
 
     /// Cancelable variant of [`render_zarr_tile_with_handle`] keyed by `request_id` (`#1385`, `#1393`).
@@ -776,7 +789,7 @@ mod browser_bindings {
     ) -> js_sys::Promise {
         start_cancelable_js(
             request_id,
-            feature_ops::zarr_op(
+            Box::pin(feature_ops::zarr_op(
                 engine(),
                 url,
                 ZarrOp::Tile {
@@ -787,21 +800,23 @@ mod browser_bindings {
                     rgba: false,
                     as_view: false,
                 },
-            ),
+            )),
         )
     }
 
     /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
     #[cfg(feature = "zarr")]
-    #[wasm_bindgen]
-    pub async fn render_zarr_tile_rgba(
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_zarr_tile_rgba(
         url: String,
         z: u8,
         x: u32,
         y: u32,
         options_json: String,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
-        feature_ops::zarr_op(
+    ) -> js_sys::Promise {
+        start_maybe_cancelable(
+            None,
+            feature_ops::zarr_op(
             engine(),
             url,
             ZarrOp::Tile {
@@ -812,23 +827,24 @@ mod browser_bindings {
                 rgba: true,
                 as_view: false,
             },
+            ),
         )
-        .await
-        .map(JsCast::unchecked_into)
     }
 
     /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) using a pre-compiled handle
     /// from [`compile_zarr_options`].
     #[cfg(feature = "zarr")]
-    #[wasm_bindgen]
-    pub async fn render_zarr_tile_rgba_with_handle(
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_zarr_tile_rgba_with_handle(
         url: String,
         z: u8,
         x: u32,
         y: u32,
         handle: u32,
-    ) -> Result<js_sys::Uint8Array, JsValue> {
-        feature_ops::zarr_op(
+    ) -> js_sys::Promise {
+        start_maybe_cancelable(
+            None,
+            feature_ops::zarr_op(
             engine(),
             url,
             ZarrOp::Tile {
@@ -839,9 +855,8 @@ mod browser_bindings {
                 rgba: true,
                 as_view: false,
             },
+            ),
         )
-        .await
-        .map(JsCast::unchecked_into)
     }
 
     /// Cancelable variant of [`render_zarr_tile_rgba_with_handle`] keyed by `request_id` (`#1385`, `#1393`, `#1520`).
@@ -857,7 +872,7 @@ mod browser_bindings {
     ) -> js_sys::Promise {
         start_cancelable_js(
             request_id,
-            feature_ops::zarr_op(
+            Box::pin(feature_ops::zarr_op(
                 engine(),
                 url,
                 ZarrOp::Tile {
@@ -868,7 +883,7 @@ mod browser_bindings {
                     rgba: true,
                     as_view: false,
                 },
-            ),
+            )),
         )
     }
 
@@ -1000,7 +1015,7 @@ mod browser_bindings {
         on_progress: Option<js_sys::Function>,
     ) -> js_sys::Promise {
         let fut = feature_ops::export_op(engine(), ExportOp::Crop(url, request_json, on_progress));
-        start_cancelable_js(request_id, async move { fut.await.map(Into::into) })
+        start_cancelable_js(request_id, Box::pin(async move { fut.await.map(Into::into) }))
     }
 
     /// Encode an already-computed in-browser raster buffer (CHW little-endian bytes from a

@@ -589,6 +589,24 @@ impl PreparedCogBatchReader {
     }
 }
 
+/// The one tile renderer a batch attempt drives; enum dispatch keeps [`execute_batch_attempt`]
+/// a single non-generic async state machine shared by the COG and Zarr batch paths.
+enum BatchRenderer<'a> {
+    Cog(&'a PreparedCogBatchReader, &'a RenderPlan),
+    #[cfg(feature = "zarr")]
+    Zarr(&'a ZarrReader<WasmByteStore>, &'a RenderPlan),
+}
+
+impl BatchRenderer<'_> {
+    async fn render_tile(&self, geobox: &cogzilla_tiler::GeoBox) -> Result<Bytes, TilerError> {
+        match *self {
+            Self::Cog(reader, plan) => reader.render_tile(geobox, plan).await,
+            #[cfg(feature = "zarr")]
+            Self::Zarr(reader, plan) => Ok(reader.render(geobox, plan).await?.bytes),
+        }
+    }
+}
+
 /// Outcome of one render attempt: a `SourceChanged` failure is retried once after invalidation.
 enum AttemptError {
     SourceChanged(TilerError),
@@ -758,17 +776,14 @@ fn record_tile(
     Ok(())
 }
 
-async fn execute_batch_attempt<'a, R, Fut>(
+async fn execute_batch_attempt(
     format: BatchTileFormat,
     upfront_required_bytes: usize,
     all_in_memory_local: bool,
-    slot_geoboxes: &'a [Result<cogzilla_tiler::GeoBox, WasmError>],
-    render_one: R,
-) -> Result<WasmTileBatch, AttemptError>
-where
-    R: Fn(&'a cogzilla_tiler::GeoBox) -> Fut,
-    Fut: std::future::Future<Output = Result<Bytes, TilerError>>,
-{
+    slot_geoboxes: &[Result<cogzilla_tiler::GeoBox, WasmError>],
+    renderer: BatchRenderer<'_>,
+) -> Result<WasmTileBatch, AttemptError> {
+    let render_one = |gb| renderer.render_tile(gb);
     let mut asm = BatchAssembler::with_tile_count(slot_geoboxes.len(), format, upfront_required_bytes)?;
     let mut valid_slots = Vec::with_capacity(slot_geoboxes.len());
     for (idx, slot) in slot_geoboxes.iter().enumerate() {
@@ -1331,25 +1346,53 @@ impl WasmEngine {
         )
     }
 
-    async fn render_with_source_changed_retry<F, Fut>(
+    /// Open the reader for `resolved_urls` (single COG, multi-COG, or mosaic) and build its plan.
+    ///
+    /// Shared by single-tile and batch COG renders so the open/plan/render paths monomorphize
+    /// once. `plan_errors_as_tiler` keeps the single-tile contract of reporting plan-build
+    /// failures as `TilerError::BadRequest`.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_cog_batch_reader(
         &self,
         resolved_urls: &[String],
-        mut render_once: F,
-    ) -> Result<Bytes, WasmError>
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<Bytes, TilerError>>,
-    {
-        let bytes = retry_once_on_source_changed(
-            |_| {
-                let fut = render_once();
-                async move { Ok(fut.await?) }
-            },
-            |err| self.invalidate_source_changed_uris(resolved_urls, err),
-        )
-        .await?;
-        self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
-        Ok(bytes)
+        call: &Call<'_, RenderOptions>,
+        preparsed_raw: Option<&PreparsedRawRender>,
+        #[cfg(feature = "mosaic")] pixel_selection: Option<cogzilla_tiler::Selection>,
+        out_fmt: OutputFormat,
+        plan_errors_as_tiler: bool,
+    ) -> Result<(PreparedCogBatchReader, RenderPlan), AttemptError> {
+        let make_plan = |band_count: u16, asset_count: usize| -> Result<RenderPlan, AttemptError> {
+            match call.build_base_plan_with_preparsed(band_count, asset_count, preparsed_raw) {
+                Ok(mut plan) => {
+                    plan.format = TilerOutputFormat::Raster(out_fmt);
+                    Ok(plan)
+                }
+                Err(e) if plan_errors_as_tiler => Err(TilerError::BadRequest(e.message).into()),
+                Err(e) => Err(e.into()),
+            }
+        };
+        if call.opts().extra_urls.is_empty() {
+            let reader = CogReader::open(Arc::clone(&self.ctx), &resolved_urls[0]).await?;
+            let mut plan = make_plan(reader.cog.index.full_res().samples_per_pixel, 1)?;
+            apply_embedded_palette_if_applicable(
+                &mut plan,
+                call.opts(),
+                out_fmt,
+                reader.cog.index.color_map.as_deref(),
+            );
+            return Ok((PreparedCogBatchReader::Single(reader), plan));
+        }
+        let cogs = try_join_all(resolved_urls.iter().map(|u| self.ctx.open_cog(u))).await?;
+        let band_count = cogs.first().map(|c| c.index.full_res().samples_per_pixel);
+        #[cfg(feature = "mosaic")]
+        if let Some(method) = pixel_selection {
+            let plan = make_plan(band_count.unwrap_or(3), 1)?;
+            let reader = self.build_mosaic_reader(resolved_urls, &cogs, method);
+            return Ok((PreparedCogBatchReader::Mosaic(Box::new(reader)), plan));
+        }
+        let plan = make_plan(band_count.unwrap_or(1), cogs.len())?;
+        let reader = MultiCogReader::new(Arc::clone(&self.ctx), cogs);
+        Ok((PreparedCogBatchReader::Multi(reader), plan))
     }
 
     async fn render_geobox_with_format(
@@ -1365,51 +1408,31 @@ impl WasmEngine {
         #[cfg(feature = "mosaic")]
         let pixel_selection = call.resolve_pixel_selection(|o| o.pixel_selection.as_deref())?;
         let preparsed_raw = call.preparse_raw()?;
-        let make_plan = |band_count: u16, asset_count: usize| -> Result<RenderPlan, WasmError> {
-            let mut plan =
-                call.build_base_plan_with_preparsed(band_count, asset_count, preparsed_raw.as_ref())?;
-            plan.format = TilerOutputFormat::Raster(format);
-            Ok(plan)
+        let resolved_urls = if opts.extra_urls.is_empty() {
+            vec![self.resolve_uri(url)]
+        } else {
+            self.resolve_urls(url, &opts.extra_urls)
         };
-
-        // 0 & 1. Multi-URL paths: mosaic (`pixel_selection` + `extra_urls`) or multi-COG expression/SAR.
-        if !opts.extra_urls.is_empty() {
-            let resolved_urls = self.resolve_urls(url, &opts.extra_urls);
-            return self
-                .render_with_source_changed_retry(&resolved_urls, || async {
-                    let cogs = try_join_all(resolved_urls.iter().map(|u| self.ctx.open_cog(u))).await?;
-                    let band_count = cogs.first().map(|c| c.index.full_res().samples_per_pixel);
-                    #[cfg(feature = "mosaic")]
-                    if let Some(method) = pixel_selection {
-                        let plan = make_plan(band_count.unwrap_or(3), 1)
-                            .map_err(|e| TilerError::BadRequest(e.message))?;
-                        return Ok(self.build_mosaic_reader(&resolved_urls, &cogs, method)
-                            .render(&geobox, &plan).await?.bytes);
-                    }
-                    let plan = make_plan(band_count.unwrap_or(1), cogs.len())
-                        .map_err(|e| TilerError::BadRequest(e.message))?;
-                    let out = MultiCogReader::new(Arc::clone(&self.ctx), cogs)
-                        .render(&geobox, &plan).await?;
-                    Ok(out.bytes)
-                })
-                .await;
-        }
-
-        // 2. Single-COG path via `CogReader::render`.
-        let resolved = [self.resolve_uri(url)];
-        self.render_with_source_changed_retry(&resolved, || async {
-            let reader = CogReader::open(Arc::clone(&self.ctx), &resolved[0]).await?;
-            let mut plan = make_plan(reader.info().band_count, 1)
-                .map_err(|e| TilerError::BadRequest(e.message))?;
-            apply_embedded_palette_if_applicable(
-                &mut plan,
-                opts,
-                format,
-                reader.cog.index.color_map.as_deref(),
-            );
-            Ok(reader.render(&geobox, &plan).await?.bytes)
-        })
-        .await
+        let bytes = retry_once_on_source_changed(
+            |_| async {
+                let (reader, plan) = self
+                    .open_cog_batch_reader(
+                        &resolved_urls,
+                        &call,
+                        preparsed_raw.as_ref(),
+                        #[cfg(feature = "mosaic")]
+                        pixel_selection,
+                        format,
+                        true,
+                    )
+                    .await?;
+                Ok(reader.render_tile(&geobox, &plan).await?)
+            },
+            |err| self.invalidate_source_changed_uris(&resolved_urls, err),
+        )
+        .await?;
+        self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
+        Ok(bytes)
     }
 
     #[cfg(feature = "zarr")]
@@ -2000,12 +2023,6 @@ impl WasmEngine {
 
         required_fixed_batch_bytes(valid_count, format, 1)?;
         let out_fmt = format.to_output_format();
-        let make_plan = |band_count: u16, asset_count: usize| -> Result<RenderPlan, WasmError> {
-            let mut plan =
-                call.build_base_plan_with_preparsed(band_count, asset_count, preparsed_raw.as_ref())?;
-            plan.format = TilerOutputFormat::Raster(out_fmt);
-            Ok(plan)
-        };
         let resolved_urls = if opts.extra_urls.is_empty() {
             vec![self.resolve_uri(url)]
         } else {
@@ -2015,36 +2032,22 @@ impl WasmEngine {
             .iter()
             .all(|u| self.ctx.store.is_in_memory_local(u));
 
-        let open = || async {
-            if opts.extra_urls.is_empty() {
-                let reader = CogReader::open(Arc::clone(&self.ctx), &resolved_urls[0]).await?;
-                let mut plan = make_plan(reader.cog.index.full_res().samples_per_pixel, 1)?;
-                apply_embedded_palette_if_applicable(
-                    &mut plan,
-                    opts,
-                    out_fmt,
-                    reader.cog.index.color_map.as_deref(),
-                );
-                return Ok::<_, AttemptError>((PreparedCogBatchReader::Single(reader), plan));
-            }
-            let cogs = try_join_all(resolved_urls.iter().map(|u| self.ctx.open_cog(u))).await?;
-            let band_count = cogs.first().map(|c| c.index.full_res().samples_per_pixel);
-            #[cfg(feature = "mosaic")]
-            if let Some(method) = pixel_selection {
-                let plan = make_plan(band_count.unwrap_or(3), 1)?;
-                let reader = self.build_mosaic_reader(&resolved_urls, &cogs, method);
-                return Ok((PreparedCogBatchReader::Mosaic(Box::new(reader)), plan));
-            }
-            let plan = make_plan(band_count.unwrap_or(1), cogs.len())?;
-            let reader = MultiCogReader::new(Arc::clone(&self.ctx), cogs);
-            Ok((PreparedCogBatchReader::Multi(reader), plan))
-        };
-
         let batch = retry_once_on_source_changed(
             |_| {
-                let (open, slot_geoboxes) = (&open, &slot_geoboxes);
+                let (call, slot_geoboxes, resolved_urls) = (&call, &slot_geoboxes, &resolved_urls);
+                let preparsed_raw = preparsed_raw.as_ref();
                 async move {
-                    let (reader, plan) = open().await?;
+                    let (reader, plan) = self
+                        .open_cog_batch_reader(
+                            resolved_urls,
+                            call,
+                            preparsed_raw,
+                            #[cfg(feature = "mosaic")]
+                            pixel_selection,
+                            out_fmt,
+                            false,
+                        )
+                        .await?;
                     let upfront =
                         required_fixed_batch_bytes(valid_count, format, plan.style.output_bands())?;
                     execute_batch_attempt(
@@ -2052,7 +2055,7 @@ impl WasmEngine {
                         upfront,
                         all_in_memory_local,
                         slot_geoboxes,
-                        |gb| reader.render_tile(gb, &plan),
+                        BatchRenderer::Cog(&reader, &plan),
                     )
                     .await
                 }
@@ -2177,9 +2180,13 @@ impl WasmEngine {
                         .get_or_open_zarr_inner(url, &opts.variable, &opts.sel, reload)
                         .await?;
                     let plan = style.plan(&opened, opts, out_fmt);
-                    execute_batch_attempt(format, upfront_bytes, false, slot_geoboxes, |gb| async {
-                        Ok(opened.reader.render(gb, &plan).await?.bytes)
-                    })
+                    execute_batch_attempt(
+                        format,
+                        upfront_bytes,
+                        false,
+                        slot_geoboxes,
+                        BatchRenderer::Zarr(&opened.reader, &plan),
+                    )
                     .await
                 }
             },
