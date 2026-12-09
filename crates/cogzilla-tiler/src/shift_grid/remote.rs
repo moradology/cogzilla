@@ -36,12 +36,12 @@ struct Pinned {
     validator: Option<String>,
 }
 
-/// `None` until the leader pins the header; a leader that fails or is dropped closes the
-/// channel instead, and its waiters retry.
-type HeaderSlot = watch::Receiver<Option<Arc<Pinned>>>;
+/// `None` until the leader finishes; its outcome (pin or error) is shared with every waiter.
+/// The channel closes without a value only when the leader is cancelled, and waiters retry.
+type Outcome = Option<Result<Arc<Pinned>, Arc<TilerError>>>;
 
 enum GridFile {
-    Loading { epoch: u64, rx: HeaderSlot },
+    Loading { epoch: u64, tx: Arc<watch::Sender<Outcome>> },
     Pinned { epoch: u64, pinned: Arc<Pinned>, blocks: HashMap<u64, Bytes> },
 }
 
@@ -85,30 +85,55 @@ fn is_changed(e: &TilerError) -> bool {
     matches!(e, TilerError::Io(IoError::SourceChanged { .. }))
 }
 
-/// Held by the header-read leader: unless disarmed by a successful pin, dropping it (error or
-/// cancellation) removes its `Loading` entry, then closes the channel so waiters retry.
+/// Held by the header-read leader. Dropped without [`LoadGuard::finish`] (cancellation), it
+/// removes its `Loading` entry; the last sender then goes and waiters see a closed channel.
 struct LoadGuard<'a> {
     gtg: &'a RemoteGtg,
     file: &'a str,
     epoch: u64,
-    tx: watch::Sender<Option<Arc<Pinned>>>,
+    tx: Arc<watch::Sender<Outcome>>,
     armed: bool,
+}
+
+impl LoadGuard<'_> {
+    /// Replace the `Loading` entry (a pin on success, nothing on error), then publish.
+    fn finish(mut self, got: Result<Pinned, TilerError>) -> Result<(u64, Arc<Pinned>), TilerError> {
+        let got = got.map(Arc::new).map_err(Arc::new);
+        {
+            let mut st = self.gtg.lock();
+            match &got {
+                Ok(pinned) => {
+                    st.files.insert(
+                        self.file.to_string(),
+                        GridFile::Pinned { epoch: self.epoch, pinned: Arc::clone(pinned), blocks: HashMap::new() },
+                    );
+                }
+                Err(_) => self.remove(&mut st),
+            }
+        }
+        self.armed = false;
+        self.tx.send_replace(Some(got.clone()));
+        got.map(|p| (self.epoch, p)).map_err(TilerError::Shared)
+    }
+
+    fn remove(&self, st: &mut State) {
+        if matches!(st.files.get(self.file), Some(GridFile::Loading { epoch, .. }) if *epoch == self.epoch) {
+            st.files.remove(self.file);
+        }
+    }
 }
 
 impl Drop for LoadGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let mut st = self.gtg.lock();
-            if matches!(st.files.get(self.file), Some(GridFile::Loading { epoch, .. }) if *epoch == self.epoch) {
-                st.files.remove(self.file);
-            }
+            self.remove(&mut self.gtg.lock());
         }
     }
 }
 
 enum Step<'a> {
     Ready(u64, Arc<Pinned>),
-    Wait(u64, HeaderSlot),
+    Wait(u64, watch::Receiver<Outcome>),
     Lead(LoadGuard<'a>),
 }
 
@@ -148,10 +173,15 @@ impl RemoteGtg {
     /// returns false (and caches nothing) for a reply that outlived its pin.
     fn publish(&self, file: &str, epoch: u64, validator: &Option<String>, got: &[(u64, Bytes)]) -> bool {
         let mut st = self.lock();
-        let add: usize = got.iter().map(|(_, b)| b.len()).sum();
-        match st.files.get(file) {
-            Some(GridFile::Pinned { epoch: e, pinned, .. }) if *e == epoch && pinned.validator == *validator => {}
+        let add: usize = match st.files.get(file) {
+            Some(GridFile::Pinned { epoch: e, pinned, blocks }) if *e == epoch && pinned.validator == *validator => {
+                got.iter().filter(|(off, _)| !blocks.contains_key(off)).map(|(_, b)| b.len()).sum()
+            }
             _ => return false,
+        };
+        if add > MAX_CACHED_BYTES {
+            // Larger than the whole budget: serve it uncached rather than overshoot.
+            return true;
         }
         if st.bytes + add > MAX_CACHED_BYTES {
             for f in st.files.values_mut() {
@@ -164,10 +194,11 @@ impl RemoteGtg {
         let State { files, bytes, .. } = &mut *st;
         if let Some(GridFile::Pinned { blocks, .. }) = files.get_mut(file) {
             for (off, b) in got {
-                if let Some(old) = blocks.insert(*off, b.clone()) {
-                    *bytes -= old.len();
+                // An offset already cached holds the same pinned bytes: keep it.
+                if let std::collections::hash_map::Entry::Vacant(v) = blocks.entry(*off) {
+                    *bytes += b.len();
+                    v.insert(b.clone());
                 }
-                *bytes += b.len();
             }
         }
         true
@@ -180,12 +211,12 @@ impl RemoteGtg {
                 let mut st = self.lock();
                 match st.files.get(file) {
                     Some(GridFile::Pinned { epoch, pinned, .. }) => Step::Ready(*epoch, Arc::clone(pinned)),
-                    Some(GridFile::Loading { epoch, rx }) => Step::Wait(*epoch, rx.clone()),
+                    Some(GridFile::Loading { epoch, tx }) => Step::Wait(*epoch, tx.subscribe()),
                     None => {
                         st.next_epoch += 1;
                         let epoch = st.next_epoch;
-                        let (tx, rx) = watch::channel(None);
-                        st.files.insert(file.to_string(), GridFile::Loading { epoch, rx });
+                        let tx = Arc::new(watch::channel(None).0);
+                        st.files.insert(file.to_string(), GridFile::Loading { epoch, tx: Arc::clone(&tx) });
                         Step::Lead(LoadGuard { gtg: self, file, epoch, tx, armed: true })
                     }
                 }
@@ -193,24 +224,17 @@ impl RemoteGtg {
             match step {
                 Step::Ready(epoch, p) => return Ok((epoch, p)),
                 Step::Wait(epoch, mut rx) => {
-                    // Closed without a value: the leader failed or was cancelled; go again.
-                    if let Ok(v) = rx.wait_for(Option::is_some).await
-                        && let Some(p) = v.clone()
-                    {
-                        return Ok((epoch, p));
+                    // Closed without a value: the leader was cancelled; go again.
+                    let outcome = rx.wait_for(Option::is_some).await.ok().and_then(|v| v.clone());
+                    match outcome {
+                        Some(Ok(p)) => return Ok((epoch, p)),
+                        Some(Err(e)) => return Err(TilerError::Shared(e)),
+                        None => {}
                     }
                 }
-                Step::Lead(mut guard) => {
-                    let pinned = Arc::new(self.read_header(file).await?);
-                    let mut st = self.lock();
-                    st.files.insert(
-                        file.to_string(),
-                        GridFile::Pinned { epoch: guard.epoch, pinned: Arc::clone(&pinned), blocks: HashMap::new() },
-                    );
-                    guard.armed = false;
-                    drop(st);
-                    guard.tx.send_replace(Some(Arc::clone(&pinned)));
-                    return Ok((guard.epoch, pinned));
+                Step::Lead(guard) => {
+                    let got = self.read_header(file).await;
+                    return guard.finish(got);
                 }
             }
         }
@@ -347,6 +371,25 @@ mod tests {
         Arc::new(RemoteGtg::new(ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap()))
     }
 
+    /// Receivers waiting on `file`'s in-flight header read, if one is in flight.
+    fn waiting(net: &RemoteGtg, file: &str) -> Option<usize> {
+        match net.lock().files.get(file) {
+            Some(GridFile::Loading { tx, .. }) => Some(tx.receiver_count()),
+            _ => None,
+        }
+    }
+
+    /// Poll `cond` every few ms, failing the test after 10 s.
+    async fn until(mut cond: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !cond() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("condition never held");
+    }
+
     fn assert_v2(g: &ShiftGrid, lon: f64, lat: f64) {
         let (dlon, dlat) = g.sample(lon, lat).unwrap();
         assert!((dlon - 0.002).abs() < 1e-9 && (dlat - 0.002).abs() < 1e-9, "{dlon} {dlat}");
@@ -405,16 +448,14 @@ mod tests {
         let net = gtg(&srv);
         let n = Arc::clone(&net);
         let leader = tokio::spawn(async move { n.header("g.tif").await.map(|_| ()) });
-        while headers.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        until(|| headers.load(Ordering::SeqCst) == 1).await;
         let waiters: Vec<_> = (0..8)
             .map(|_| {
                 let n = Arc::clone(&net);
                 tokio::spawn(async move { n.horizontal("g.tif", WEST).await })
             })
             .collect();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        until(|| waiting(&net, "g.tif") == Some(8)).await;
         leader.abort();
         for w in waiters {
             let g = tokio::time::timeout(Duration::from_secs(10), w).await.expect("waiter hung").unwrap().unwrap().unwrap();
@@ -449,5 +490,65 @@ mod tests {
         assert!(!net.repin("g.tif", e1));
         assert_eq!(net.header("g.tif").await.unwrap().0, e2);
         assert_eq!(net.generation(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_header_read_is_shared_with_its_waiters() {
+        let headers = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&headers);
+        let srv = MockHttpServer::spawn_async(move |_req| {
+            h.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                MockResponse::status(404, [])
+            }
+        })
+        .await;
+        let net = gtg(&srv);
+        let n = Arc::clone(&net);
+        let leader = tokio::spawn(async move { n.header("g.tif").await.map(|_| ()) });
+        until(|| headers.load(Ordering::SeqCst) == 1).await;
+        let waiters: Vec<_> = (0..8)
+            .map(|_| {
+                let n = Arc::clone(&net);
+                tokio::spawn(async move { n.header("g.tif").await.map(|_| ()) })
+            })
+            .collect();
+        until(|| waiting(&net, "g.tif") == Some(8)).await;
+        assert!(leader.await.unwrap().is_err());
+        for w in waiters {
+            let e = tokio::time::timeout(Duration::from_secs(10), w).await.expect("waiter hung").unwrap().unwrap_err();
+            assert!(matches!(e, TilerError::Shared(_)), "{e:?}");
+        }
+        assert_eq!(headers.load(Ordering::SeqCst), 1);
+        // Failures are not cached: the next read tries again.
+        assert!(net.lock().files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_block_budget_is_never_exceeded() {
+        let data = fixture();
+        let srv = MockHttpServer::spawn(move |req| MockResponse::range_bytes(&req, &data).header("ETag", "\"g\"")).await;
+        let net = gtg(&srv);
+        let (e, p) = net.header("g.tif").await.unwrap();
+        let v = &p.validator;
+        let cached = |off: u64| match net.lock().files.get("g.tif") {
+            Some(GridFile::Pinned { blocks, .. }) => blocks.contains_key(&off),
+            _ => false,
+        };
+        let half = Bytes::from(vec![0u8; MAX_CACHED_BYTES / 2]);
+        // Re-publishing a cached offset adds nothing.
+        assert!(net.publish("g.tif", e, v, &[(0, half.clone())]));
+        assert!(net.publish("g.tif", e, v, &[(0, half.clone())]));
+        assert_eq!(net.lock().bytes, MAX_CACHED_BYTES / 2);
+        // A batch larger than the whole budget is served uncached and evicts nothing.
+        let big = [(1, half.clone()), (2, half.clone()), (3, Bytes::from_static(b"x"))];
+        assert!(net.publish("g.tif", e, v, &big));
+        assert_eq!(net.lock().bytes, MAX_CACHED_BYTES / 2);
+        assert!(cached(0) && !cached(1));
+        // One that fits only after eviction evicts, then fits.
+        assert!(net.publish("g.tif", e, v, &[(1, half.clone()), (2, Bytes::from_static(b"x"))]));
+        assert_eq!(net.lock().bytes, MAX_CACHED_BYTES / 2 + 1);
+        assert!(!cached(0) && cached(1) && cached(2));
     }
 }
