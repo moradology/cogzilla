@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures_util::future::try_join;
 use cogzilla_tiler::{CrsModel, GeoBox, TilerError, VectorAlgorithm, ZarrError};
 
 use super::query::{ZarrQuery, open_zarr_reader_for_tile, parse_output_format, zarr_render_spec_from_query};
@@ -64,12 +65,17 @@ pub(super) async fn render_vector_rect(
     plain.zp.variables.clear();
     let spec = zarr_render_spec_from_query(&plain)?;
     let render_opts = plain.to_render_opts();
-    let mut readers = Vec::with_capacity(2);
-    for name in vars {
-        plain.zp.variable = Some(name.clone());
-        readers.push(open_zarr_reader_for_tile(engine, &plain, dst_crs, padded, w.max(h)).await?);
-    }
-    let (ru, rv) = (&readers[0], &readers[1]);
+    let [qu, qv] = vars.clone().map(|name| {
+        let mut q = plain.clone();
+        q.zp.variable = Some(name);
+        q
+    });
+    // Open and render both components concurrently: their metadata and chunk fetches overlap.
+    let (ru, rv) = try_join(
+        open_zarr_reader_for_tile(engine, &qu, dst_crs, padded, w.max(h)),
+        open_zarr_reader_for_tile(engine, &qv, dst_crs, padded, w.max(h)),
+    )
+    .await?;
     // Compare what each reader actually selected (a multiscale level's arrays, not the names
     // looked up again in the query group) and the resolved projections, parameters included.
     cogzilla_tiler::check_vector_pair(&ru.asset.selected_variable(), &rv.asset.selected_variable())?;
@@ -79,12 +85,11 @@ pub(super) async fn render_vector_rect(
     {
         return Err(invalid(format!("variables '{}' and '{}' are not on the same grid or CRS", vars[0], vars[1])).into());
     }
-    let mut planes = Vec::with_capacity(2);
-    for reader in &readers {
-        let (plane, _, _) = reader.render_scalar_plane(dst_crs, padded, w, h, &render_opts, spec.clone(), None).await?;
-        planes.push(plane);
-    }
-    let [mut u, mut v]: [Vec<f32>; 2] = planes.try_into().map_err(|_| invalid("expected two planes"))?;
+    let ((mut u, _, _), (mut v, _, _)) = try_join(
+        ru.render_scalar_plane(dst_crs, padded, w, h, &render_opts, spec.clone(), None),
+        rv.render_scalar_plane(dst_crs, padded, w, h, &render_opts, spec, None),
+    )
+    .await?;
     let grid = GeoBox::from_bbox(padded, dst_crs.clone(), w, h).map_err(|e| invalid(e.to_string()))?;
     let (body, ct) = finish_vector_field(&mut u, &mut v, &grid, halo, &gu.crs.model, &q.common, &opts, fmt)?;
     let token = format!("{}|{}", ru.asset.revision.stable_etag_token(), rv.asset.revision.stable_etag_token());

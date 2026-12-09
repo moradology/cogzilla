@@ -290,7 +290,7 @@ pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
     ColorFormula, Colormap2dName, ColormapName, ColormapSpace, CustomColormap, DemAlgorithm, LuptonParams,
     render_legend_png, UvFrame, VectorAlgorithm, DEFAULT_WIND_PNG_RANGE, compute_kinematics,
-    pack_wind_png_rgba, rotate_uv_grid_to_earth,
+    pack_wind_png_rgba, rotate_uv_grid_to_earth, rotate_uv_grid_to_earth_sin_cos,
     GlyphKind, GlyphStyle, GlyphVector, SpeedUnits, render_wind_glyphs, GLYPH_SPACING_RANGE,
     JxlIntent, OutputFormat, PansharpenParams, ResampleMode, SpectralExpr,
 };

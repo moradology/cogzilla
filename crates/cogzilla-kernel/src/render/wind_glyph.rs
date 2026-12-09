@@ -210,6 +210,17 @@ impl Shape {
         };
         (0.5 - d).clamp(0.0, 1.0)
     }
+
+    /// `[min_x, min_y, max_x, max_y]` offsets outside which coverage is zero. Coverage needs a
+    /// signed distance below `0.5`; the extra pixel keeps rounding in the distance far away.
+    fn bounds(&self) -> [f32; 4] {
+        let (lo, hi, pad) = match *self {
+            Self::Segment(a, b, w) => ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)), w),
+            Self::Triangle(a, b, c) => ((a.0.min(b.0).min(c.0), a.1.min(b.1).min(c.1)), (a.0.max(b.0).max(c.0), a.1.max(b.1).max(c.1)), 0.0),
+            Self::Ring(r, w) => ((-r, -r), (r, r), w),
+        };
+        [lo.0 - pad - 1.5, lo.1 - pad - 1.5, hi.0 + pad + 1.5, hi.1 + pad + 1.5]
+    }
 }
 
 /// Screen (`x` right, `y` down) unit vector the wind blows toward, and its speed.
@@ -324,14 +335,22 @@ pub fn render_wind_glyphs(
             }
             // Node and interior pixel offsets, both in padded-grid pixels.
             let (nc, nr, h) = (c as i64, r as i64, halo as i64);
-            let rows = (nr - reach - h).max(0)..(nr + reach + 1 - h).min(oh as i64);
-            let cols = (nc - reach - h).max(0)..(nc + reach + 1 - h).min(ow as i64);
-            for y in rows {
-                for x in cols.clone() {
-                    let p = ((x + h - nc) as f32, (y + h - nr) as f32);
-                    let cov = shapes.iter().map(|s| s.coverage(p)).fold(0.0f32, f32::max);
-                    let a = &mut alpha[y as usize * ow + x as usize];
-                    *a = a.max(cov);
+            // Composite shape by shape over its own bounds (within the glyph's reach): coverage is
+            // zero outside them and `max` is order-independent, so this equals the per-pixel max
+            // over every shape across the whole reach square.
+            for shape in &shapes {
+                let [x0, y0, x1, y1] = shape.bounds();
+                let span = |lo: f32, hi: f32, node: i64, len: usize| {
+                    (node - h + (lo.floor() as i64).max(-reach)).max(0)..(node - h + (hi.ceil() as i64).min(reach) + 1).min(len as i64)
+                };
+                let cols = span(x0, x1, nc, ow);
+                for y in span(y0, y1, nr, oh) {
+                    let py = (y + h - nr) as f32;
+                    let row = &mut alpha[y as usize * ow..][..ow];
+                    for x in cols.clone() {
+                        let a = &mut row[x as usize];
+                        *a = a.max(shape.coverage(((x + h - nc) as f32, py)));
+                    }
                 }
             }
         }
@@ -464,6 +483,44 @@ mod tests {
             });
             let want = ((40 - origin.rem_euclid(40)) % 40) as usize;
             assert!(nodes.iter().all(|&(c, r)| c == want && r == want), "{origin}: {nodes:?}");
+        }
+    }
+
+    #[test]
+    fn per_shape_bounds_match_evaluating_every_shape_over_the_whole_reach() {
+        for kind in [GlyphKind::WindBarbs, GlyphKind::Quiver] {
+            let style = GlyphStyle { spacing: 24, line_width: 2.5, ..GlyphStyle::new(kind) };
+            let (n, halo) = (160usize, style.halo_px());
+            let wind = |c: usize, r: usize| {
+                let k = (c * 7 + r * 13) as f32;
+                // Calm through 500 kt, all directions, both hemispheres.
+                let speed = [0.4, 3.0, 9.0, 27.0, 70.0, 300.0][(c + r) % 6];
+                Some(GlyphVector { east: speed * k.sin(), north: speed * k.cos(), lat_deg: if r.is_multiple_of(2) { 20.0 } else { -20.0 }, screen_convergence_rad: 0.1 })
+            };
+            let fast = render_wind_glyphs(n, n, halo, (5, -7), &style, wind);
+            // The pre-bounds loop: every pixel within reach, max over all of the node's shapes.
+            let (ow, reach) = (n - 2 * halo, style.radius_px().ceil() as i64);
+            let mut alpha = vec![0f32; ow * ow];
+            let mut shapes = Vec::new();
+            for r in (((24 - (-7i64).rem_euclid(24)) % 24) as usize..n).step_by(24) {
+                for c in (19usize..n).step_by(24) {
+                    shapes.clear();
+                    match kind {
+                        GlyphKind::WindBarbs => barb_shapes(&style, &wind(c, r).unwrap(), &mut shapes),
+                        GlyphKind::Quiver => quiver_shapes(&style, &wind(c, r).unwrap(), &mut shapes),
+                    }
+                    for y in (r as i64 - reach - halo as i64).max(0)..(r as i64 + reach + 1 - halo as i64).min(ow as i64) {
+                        for x in (c as i64 - reach - halo as i64).max(0)..(c as i64 + reach + 1 - halo as i64).min(ow as i64) {
+                            let p = ((x + halo as i64 - c as i64) as f32, (y + halo as i64 - r as i64) as f32);
+                            let a = &mut alpha[y as usize * ow + x as usize];
+                            *a = shapes.iter().map(|s| s.coverage(p)).fold(*a, f32::max);
+                        }
+                    }
+                }
+            }
+            let slow: Vec<u8> = alpha.iter().map(|a| (a * 255.0).round() as u8).collect();
+            assert!(slow.iter().filter(|&&a| a > 0).count() > 300, "{kind:?} draws");
+            assert_eq!(fast.iter().skip(3).step_by(4).copied().collect::<Vec<_>>(), slow, "{kind:?}");
         }
     }
 
