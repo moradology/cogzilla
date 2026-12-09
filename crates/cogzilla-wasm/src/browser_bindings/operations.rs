@@ -177,3 +177,32 @@ pub(super) async fn parquet_op(
     }
     serialize_to_js(&hrefs)
 }
+
+#[cfg(feature = "vector")]
+pub(super) async fn vector_op(
+    eng: Rc<WasmEngine>,
+    url: String,
+    op: VectorOp,
+    options_json: String,
+) -> Result<js_sys::Uint8Array, JsValue> {
+    let bytes = match op {
+        VectorOp::Terrain { z, x, y } => {
+            let opts = if options_json.trim().is_empty() {
+                Default::default()
+            } else {
+                serde_json::from_str(&options_json).map_err(invalid)?
+            };
+            eng.render_terrain_tile(&url, z, x, y, &opts)
+                .await
+                .map_err(to_js_error)?
+                .unwrap_or_default()
+        }
+        VectorOp::Viewshed => {
+            let opts = serde_json::from_str(&options_json).map_err(invalid)?;
+            eng.compute_viewshed_cog(&url, &opts)
+                .await
+                .map_err(to_js_error)?
+        }
+    };
+    Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+}

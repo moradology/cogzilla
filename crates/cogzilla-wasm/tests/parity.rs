@@ -1461,6 +1461,67 @@ async fn wasm_opens_and_renders_non_consolidated_zarr_v3_store_1830() {
     assert!((rgba[center] as i32 - 128).abs() <= 2, "got {}", rgba[center]);
 }
 
+#[cfg(feature = "vector")]
+#[tokio::test]
+async fn dem_operations_require_one_elevation_band() {
+    use cogzilla_wasm::{TerrainTileOptions, ViewshedOptions};
+    let engine = WasmEngine::default();
+    let url = "local://multiband-dem.tif";
+    engine.register_local_cog(url.into(), make_synthetic_geotiff(64, 64, 3, 100.0));
+    for bidx in [None, Some(0), Some(2)] {
+        let terrain = TerrainTileOptions {
+            bidx,
+            grid_size: Some(33),
+            ..Default::default()
+        };
+        let viewshed: ViewshedOptions = serde_json::from_value(serde_json::json!({
+            "lon":0, "lat":0, "radius":12000, "width":32, "height":32, "bidx":bidx,
+        }))
+        .unwrap();
+        let mesh = engine.render_terrain_tile(url, 6, 64, 32, &terrain).await;
+        let mask = engine.compute_viewshed_cog(url, &viewshed).await;
+        if bidx == Some(2) {
+            assert!(mesh.unwrap().unwrap().len() > 92);
+            assert!(mask.unwrap().starts_with(PNG_MAGIC));
+        } else {
+            assert_eq!(mesh.unwrap_err().code, WasmError::BAD_REQUEST);
+            assert_eq!(mask.unwrap_err().code, WasmError::BAD_REQUEST);
+        }
+    }
+}
+
+#[cfg(feature = "zarr")]
+#[test]
+fn compile_rejects_invalid_vector_options_before_opening_zarr() {
+    let engine = WasmEngine::default();
+    let base = serde_json::json!({"algorithm":"quiver", "variables":["u","v"]});
+    for patch in [
+        serde_json::json!({"algorithm":"bogus"}),
+        serde_json::json!({"algorithm":null}),
+        serde_json::json!({"variables":["u"]}),
+        serde_json::json!({"variable":"u"}),
+        serde_json::json!({"uv_frame":"screen"}),
+        serde_json::json!({"units":"mphh"}),
+        serde_json::json!({"custom_colormap":"0:#000000ff,255:#ffffffff"}),
+    ] {
+        let mut value = base.clone();
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        let opts = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            engine.compile_zarr_options(opts).unwrap_err().code,
+            WasmError::BAD_REQUEST
+        );
+    }
+    assert!(
+        engine
+            .compile_zarr_options(serde_json::from_value(base).unwrap())
+            .is_ok()
+    );
+}
+
 #[tokio::test]
 async fn render_tiles_batch_parity_across_formats_multiband_tms_and_partial_errors() {
     use cogzilla_wasm::{BatchTileFormat, MAX_BATCH_TILES};
@@ -1805,4 +1866,35 @@ async fn zarr_batch_parity_across_formats_and_latest_rollover() {
         &batch_v2.tile_bytes(0).unwrap()[center..center + 4],
         &[225, 225, 225, 255]
     );
+}
+
+#[cfg(feature = "zarr")]
+#[tokio::test]
+async fn zarr_vector_batch_parity_with_single_tile() {
+    use cogzilla_wasm::BatchTileFormat;
+
+    let store = WasmByteStore::new();
+    let base = "https://example.test/batch-vector-2702.zarr";
+    seed_zarr_v3_numeric_time(&store, base, &[1_700_000_000_i64], &[12.0]);
+
+    let engine = WasmEngine::new(store);
+    let opts = ZarrRenderOptions {
+        variables: vec!["temperature_2m".into(), "temperature_2m".into()],
+        algorithm: Some("quiver".into()),
+        sel: vec!["init_time=latest".into()],
+        reproject: Some("nearest".into()),
+        ..Default::default()
+    };
+    let handle = engine.compile_zarr_options(opts).unwrap();
+    let coords = [[0, 0, 0]];
+    let single = engine
+        .render_zarr_tile_rgba_with_handle(base, 0, 0, 0, handle)
+        .await
+        .unwrap();
+    let batch = engine
+        .render_zarr_tiles_batch_with_handle(base, &coords, handle, BatchTileFormat::Rgba)
+        .await
+        .unwrap();
+    assert_eq!(batch.ok_count(), 1);
+    assert_eq!(batch.tile_bytes(0).unwrap(), single.as_ref());
 }

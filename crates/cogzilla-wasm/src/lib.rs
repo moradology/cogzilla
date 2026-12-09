@@ -38,6 +38,8 @@ pub use options::{
 };
 #[cfg(feature = "zarr")]
 pub use options::{ParsedWasmZarrSel, ZarrMetadata, ZarrRenderOptions, split_zarr_sel_shorthands};
+#[cfg(feature = "vector")]
+pub use options::{TerrainTileOptions, ViewshedOptions};
 #[cfg(feature = "mosaic")]
 pub use options::parse_pixel_selection;
 pub use store::{StoreTelemetrySnapshot, WasmByteStore};
@@ -255,7 +257,7 @@ mod browser_bindings {
     #[cfg(feature = "zarr")]
     use crate::ZarrRenderOptions;
 
-    #[cfg(any(feature = "zarr", feature = "export-cog", feature = "zonal", feature = "parquet"))]
+    #[cfg(any(feature = "zarr", feature = "export-cog", feature = "zonal", feature = "parquet", feature = "vector"))]
     #[cfg_attr(feature = "wasm-split", path = "split_points.rs")]
     #[cfg_attr(not(feature = "wasm-split"), path = "operations.rs")]
     mod feature_ops;
@@ -1096,6 +1098,36 @@ mod browser_bindings {
         limit: Option<u32>,
     ) -> Result<JsValue, JsValue> {
         feature_ops::parquet_op(engine(), url, bbox_json, limit).await
+    }
+
+    #[cfg(feature = "vector")]
+    enum VectorOp {
+        Terrain { z: u8, x: u32, y: u32 },
+        Viewshed,
+    }
+
+    /// Render a Cesium Quantized-Mesh 1.0 (`.terrain`) tile in `WorldCRS84Quad` from a DEM COG.
+    /// Returns an empty `Uint8Array` when the tile lies outside the dataset or is entirely nodata.
+    #[cfg(feature = "vector")]
+    #[wasm_bindgen]
+    pub async fn render_terrain_tile(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        options_json: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        feature_ops::vector_op(engine(), url, VectorOp::Terrain { z, x, y }, options_json).await
+    }
+
+    /// Compute an observer-centred R2 geodesic viewshed over a DEM COG and return PNG bytes.
+    #[cfg(feature = "vector")]
+    #[wasm_bindgen]
+    pub async fn compute_viewshed_cog(
+        url: String,
+        options_json: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        feature_ops::vector_op(engine(), url, VectorOp::Viewshed, options_json).await
     }
 
     /// Return live client-side cache & fetch telemetry without JSON serialization.

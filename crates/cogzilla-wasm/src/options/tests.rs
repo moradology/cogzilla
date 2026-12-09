@@ -977,3 +977,46 @@ fn wasm_canonical_option_names_table_parity_973() {
         }
     }
 }
+
+#[cfg(feature = "vector")]
+#[test]
+fn terrain_options_decode_strictly_and_preserve_band_for_validation() {
+    let opts: TerrainTileOptions =
+        serde_json::from_str(r#"{"grid_size":129,"mesh_error":4,"bidx":0}"#).unwrap();
+    assert_eq!(
+        (opts.grid_size, opts.mesh_error, opts.bidx),
+        (Some(129), Some(4.0), Some(0))
+    );
+    assert!(
+        serde_json::from_str::<TerrainTileOptions>(r#"{"typo":4}"#)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown field")
+    );
+}
+
+#[cfg(feature = "vector")]
+#[test]
+fn viewshed_options_decode_aliases_and_require_observer() {
+    for key in ["radius", "radius_m", "max_distance"] {
+        let opts: ViewshedOptions = serde_json::from_value(serde_json::json!({
+            "lon":-121.76, "lat":46.85, key:18000, "bidx":0
+        }))
+        .unwrap();
+        assert_eq!((opts.radius, opts.bidx), (18000.0, Some(0)));
+    }
+    for (json, message) in [
+        (r#"{"lat":0,"radius":100}"#, "missing field `lon`"),
+        (
+            r#"{"lon":0,"lat":0,"radius":100,"typo":1}"#,
+            "unknown field",
+        ),
+    ] {
+        assert!(
+            serde_json::from_str::<ViewshedOptions>(json)
+                .unwrap_err()
+                .to_string()
+                .contains(message)
+        );
+    }
+}
