@@ -1296,7 +1296,7 @@ impl WasmEngine {
         }
     }
 
-    async fn open_reader(&self, url: &str) -> Result<CogReader<WasmByteStore>, WasmError> {
+    pub(crate) async fn open_reader(&self, url: &str) -> Result<CogReader<WasmByteStore>, WasmError> {
         let resolved = self.resolve_uri(url);
         match CogReader::open(Arc::clone(&self.ctx), &resolved).await {
             Ok(r) => Ok(r),

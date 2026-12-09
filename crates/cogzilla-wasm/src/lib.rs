@@ -16,6 +16,10 @@ pub mod export;
 pub mod options;
 pub mod range_cache;
 pub mod store;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod streaming;
+#[cfg(target_arch = "wasm32")]
+pub use streaming::bindings::{StreamingTileSession, create_streaming_tile_session, probe_streaming_plan, project_tile_mesh, streaming_tile_ranges};
 pub mod tile_view;
 
 pub use batch::{MAX_BATCH_OUTPUT_BYTES, MAX_BATCH_TILES, WasmTileBatch};
@@ -124,10 +128,37 @@ mod cancel_registry {
         }
     }
 
-    struct CancelGuard {
+    pub(crate) struct CancelGuard {
         active: ActiveMapRc,
         request_id: u32,
         slot: CancelSlotRc,
+    }
+
+    impl CancelGuard {
+        pub(crate) fn cancelled(&self) -> bool {
+            self.slot.borrow().cancelled
+        }
+
+        pub(crate) async fn run<T, E>(
+            &self,
+            fut: impl Future<Output = Result<T, E>>,
+            make_abort: impl FnOnce() -> E,
+        ) -> Result<T, E> {
+            let cancel_fut = CancelFuture { slot: Rc::clone(&self.slot) };
+            pin_mut!(fut);
+            let scoped_fut = poll_fn(|cx| {
+                let _scope = CancelablePollScope::enter();
+                fut.as_mut().poll(cx)
+            });
+            pin_mut!(scoped_fut);
+            // Cancellation wins simultaneous readiness, including reentrant JS on the final poll.
+            let result = select(cancel_fut, scoped_fut).await;
+            self.slot.borrow_mut().waker.take();
+            match result {
+                Either::Right((res, _)) if !self.cancelled() => res,
+                _ => Err(make_abort()),
+            }
+        }
     }
 
     impl Drop for CancelGuard {
@@ -153,6 +184,16 @@ mod cancel_registry {
             }
         }
 
+        pub(crate) fn register(&self, request_id: u32) -> Result<CancelGuard, ()> {
+            let mut active = self.active.borrow_mut();
+            let std::collections::hash_map::Entry::Vacant(entry) = active.entry(request_id) else {
+                return Err(());
+            };
+            let slot = Rc::new(RefCell::new(CancelSlot { cancelled: false, waker: None }));
+            entry.insert(Rc::clone(&slot));
+            Ok(CancelGuard { active: Rc::clone(&self.active), request_id, slot })
+        }
+
         /// Synchronously register `request_id` and return the cancelable future, or `Err(())`
         /// if another uncancelled render is already active with `request_id`.
         pub(crate) fn start<F, T, E, A>(
@@ -165,51 +206,8 @@ mod cancel_registry {
             F: Future<Output = Result<T, E>>,
             A: FnOnce() -> E,
         {
-            let slot: CancelSlotRc = Rc::new(RefCell::new(CancelSlot {
-                cancelled: false,
-                waker: None,
-            }));
-            let registered = match self.active.borrow_mut().entry(request_id) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(Rc::clone(&slot));
-                    true
-                }
-                std::collections::hash_map::Entry::Occupied(_) => false,
-            };
-            if !registered {
-                return Err(());
-            }
-            let guard = CancelGuard {
-                active: Rc::clone(&self.active),
-                request_id,
-                slot: Rc::clone(&slot),
-            };
-            let slot_check = Rc::clone(&slot);
-            let cancel_fut = CancelFuture { slot };
-            Ok(async move {
-                let _guard = guard;
-                pin_mut!(cancel_fut);
-                pin_mut!(fut);
-                let scoped_fut = poll_fn(|cx| {
-                    let _scope = CancelablePollScope::enter();
-                    fut.as_mut().poll(cx)
-                });
-                pin_mut!(scoped_fut);
-                // Poll cancellation FIRST so if cancellation and render completion are both ready
-                // on the same resumption tick, cancellation always wins (#1664).
-                match select(cancel_fut, scoped_fut).await {
-                    Either::Left(((), _dropped_render_fut)) => Err(make_abort()),
-                    Either::Right((res, _)) => {
-                        // Also re-check `cancelled` in case a synchronous JS callback invoked
-                        // `cancel_render(id)` during the render's final poll (#1664).
-                        if slot_check.borrow().cancelled {
-                            Err(make_abort())
-                        } else {
-                            res
-                        }
-                    }
-                }
-            })
+            let guard = self.register(request_id)?;
+            Ok(async move { guard.run(fut, make_abort).await })
         }
 
         /// Synchronously detach `request_id` from the active table, flag its slot cancelled, and
@@ -264,14 +262,14 @@ mod browser_bindings {
 
     thread_local! {
         static ENGINE: RefCell<Rc<WasmEngine>> = RefCell::new(Rc::new(WasmEngine::default()));
-        static ACTIVE_RENDERS: ActiveRenderRegistry = ActiveRenderRegistry::new();
+        pub(crate) static ACTIVE_RENDERS: ActiveRenderRegistry = ActiveRenderRegistry::new();
     }
 
-    fn engine() -> Rc<WasmEngine> {
+    pub(crate) fn engine() -> Rc<WasmEngine> {
         ENGINE.with(|cell| Rc::clone(&cell.borrow()))
     }
 
-    fn to_abort_error() -> JsValue {
+    pub(crate) fn to_abort_error() -> JsValue {
         let js_err = js_sys::Error::new("Render aborted");
         let _ = js_sys::Reflect::set(
             js_err.as_ref(),
@@ -350,7 +348,7 @@ mod browser_bindings {
         js_err.into()
     }
 
-    fn serialize_to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsValue> {
+    pub(crate) fn serialize_to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsValue> {
         let json = serde_json::to_string(value)
             .map_err(|e| to_js_error(WasmError::internal(e.to_string())))?;
         js_sys::JSON::parse(&json)
