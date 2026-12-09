@@ -1532,6 +1532,7 @@ async fn fetch_s3_query_inner(
             validator,
             max_bytes.map(|cap| cap as u64),
             max_bytes,
+            None,
             attempt_ctx,
         )
         .await

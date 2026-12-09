@@ -502,7 +502,7 @@ impl CogStore {
         if owned.is_empty() {
             return Ok(());
         }
-        if ctx.no_sidecar_mask && self.range_coalescer.is_enabled() {
+        if self.range_coalescer.is_enabled() {
             match self.range_coalescer.try_bypass_sparse(ctx.cog_source) {
                 Ok(bypass) => {
                     self.fetch_remote_coalesced_spans::<APPLY_MASK>(
@@ -729,6 +729,11 @@ impl CogStore {
         results: &mut [Option<Arc<DecodedTile>>],
         origin: Option<crate::coalescer::OriginHandle>,
     ) -> Result<(), IoError> {
+        if !ctx.no_sidecar_mask {
+            return self
+                .fetch_coalesced_masked_blocks::<APPLY_MASK>(ctx, owned, results, origin)
+                .await;
+        }
         let remote_val = ctx.cog.remote_validator().cloned();
         let ranges: Vec<(u64, u32)> = owned
             .iter()
@@ -835,6 +840,146 @@ impl CogStore {
             record_decode_join(res, results, &mut fetch_err, "remote coalesced decode task failed");
         }
         fetch_err.map_or(Ok(()), Err)
+    }
+
+    async fn fetch_coalesced_masked_blocks<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        owned: &mut Vec<OwnedBlockSlot>,
+        results: &mut [Option<Arc<DecodedTile>>],
+        origin: Option<crate::coalescer::OriginHandle>,
+    ) -> Result<(), IoError> {
+        use futures_util::FutureExt;
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
+        // Plan each tile independently so it can decode as soon as its last mask
+        // piece arrives. Neighbouring tiles can share the same stitched-mask input.
+        let mut plans = Vec::with_capacity(owned.len());
+        let mut ranges = Vec::new();
+        let mut slots = FxHashMap::default();
+        for item in owned.iter() {
+            let mut sidecars = SidecarBatch::new(1);
+            let mut reqs = Vec::new();
+            let mut targets = Vec::new();
+            let tidx = ctx.tile_indices[item.slot];
+            let sparse = tidx.is_some_and(|tidx| {
+                sidecars.plan_slot(
+                    0,
+                    ctx.ifd,
+                    ctx.ifd.validity_sidecar(APPLY_MASK),
+                    tidx,
+                    &mut reqs,
+                    &mut targets,
+                )
+            });
+            if !sparse {
+                targets.push(BatchRangeTarget::Primary(0));
+                reqs.push(TileByteReq {
+                    slot: targets.len() - 1,
+                    offset: item.offset,
+                    len: item.count,
+                });
+            }
+            let inputs: Vec<_> = reqs
+                .into_iter()
+                .map(|r| {
+                    let range = (r.offset, r.len);
+                    let slot = *slots.entry(range).or_insert_with(|| {
+                        ranges.push(range);
+                        ranges.len() - 1
+                    });
+                    (targets[r.slot], slot)
+                })
+                .collect();
+            plans.push((sidecars, inputs, tidx));
+        }
+        let receivers: Vec<_> = self
+            .range_coalescer
+            .fetch_ranges_streaming(
+                ctx.cog.source_id,
+                ctx.cog_source.clone(),
+                ctx.cog.remote_validator().cloned(),
+                &ranges,
+                None,
+                origin,
+            )
+            .into_iter()
+            .map(|rx| async move { crate::coalescer::recv_coalesced(rx.await) }.shared())
+            .collect();
+        let mut pending = FuturesUnordered::new();
+        for (item, (mut sidecars, inputs, tidx)) in owned.drain(..).zip(plans) {
+            let inputs: Vec<_> = inputs
+                .into_iter()
+                .map(|(target, slot)| (target, receivers[slot].clone()))
+                .collect();
+            let rows = ctx.block_rows(item.slot);
+            pending.push(async move {
+                let read_decode = async {
+                    let mut primary = [None];
+                    {
+                        let _wait = crate::upstream_wait::track_upstream_wait();
+                        for (target, input) in inputs {
+                            let bytes = input.await.map_err(IoError::Shared)?;
+                            sidecars.record_target(target, bytes, Some(&mut primary));
+                        }
+                    }
+                    if sidecars.sparse_transparent[0] {
+                        return Ok(synthetic_tile_for_ifd(ctx.ifd, rows, None));
+                    }
+                    let bytes =
+                        primary[0]
+                            .take()
+                            .ok_or(IoError::Tiff(TiffError::NeedMoreBytes {
+                                required: item.offset.saturating_add(u64::from(item.count)),
+                                available: 0,
+                            }))?;
+                    let index = ctx.cog.index.clone();
+                    let ifd_idx = ctx.ifd_idx;
+                    let nodata = cog_tile_nodata(&index);
+                    run_heavy_cpu_with_sem(
+                        self.heavy_cpu_sem.clone(),
+                        "masked block decode failed",
+                        move || {
+                            let ifd = &index.ifds[ifd_idx];
+                            let mut tile = decode_tile_rows_for_mode::<APPLY_MASK>(
+                                &bytes,
+                                ifd,
+                                index.byte_order,
+                                nodata,
+                                tidx,
+                                rows,
+                            )?;
+                            sidecars.apply_to_tile(
+                                0,
+                                &mut tile,
+                                ifd,
+                                index.byte_order,
+                                tidx,
+                                rows,
+                            )?;
+                            Ok(tile)
+                        },
+                    )
+                    .await?
+                }
+                .await;
+                (item.slot, finish_block_guard(item.guard, read_decode))
+            });
+        }
+        drop(receivers);
+        let mut error = None;
+        while let Some((slot, result)) = pending.next().await {
+            match result {
+                Ok(tile) => results[slot] = Some(tile),
+                Err(e) => {
+                    if matches!(e.root(), IoError::SourceChanged { .. }) {
+                        self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
+                    }
+                    error.get_or_insert(e);
+                }
+            }
+        }
+        error.map_or(Ok(()), Err)
     }
 
     /// Fetch primary imagery + internal `mask_ifd` + `planar_alpha` sidecar ranges in ONE
@@ -1012,8 +1157,7 @@ impl CogStore {
         Ok(())
     }
 
-    /// Fetch remaining remote misses by coalescing spans directly (used when sidecar masks
-    /// are present or the cross-request coalescer is disabled).
+    /// Fetch remote misses directly when batching is disabled or a sparse read bypasses it.
     async fn fetch_remote_coalesced_spans<const APPLY_MASK: bool>(
         &self,
         ctx: &BlockFetchContext<'_>,
@@ -1025,9 +1169,12 @@ impl CogStore {
         // sidecar byte ranges into ONE `coalesce_ranges` wave so adjacent image/mask pairs
         // collapse to 1 GET / 1 RTT and distant sidecars fetch in parallel in 1 RTT.
         if !ctx.no_sidecar_mask {
-            return self
-                .fetch_remote_joint_sidecars::<APPLY_MASK>(ctx, owned, results)
-                .await;
+            self.fetch_remote_joint_sidecars::<APPLY_MASK>(ctx, owned, results)
+                .await?;
+            if let Some(guard) = bypass {
+                guard.finish_ok();
+            }
+            return Ok(());
         }
 
         let reqs: Vec<TileByteReq> = owned

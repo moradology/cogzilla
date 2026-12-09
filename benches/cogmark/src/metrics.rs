@@ -10,6 +10,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("BM-19", "cache"),
     ("BM-20", "gpu"),
     ("BM-21", "kernels"),
+    ("BM-22", "viewport"),
 ];
 
 pub fn group(id: &str) -> &'static str {

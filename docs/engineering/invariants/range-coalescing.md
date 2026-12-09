@@ -8,6 +8,10 @@ paths:
   - crates/cogzilla-io/src/byte_store.rs
   - crates/cogzilla-io/src/backend.rs
   - crates/cogzilla-io/src/coalescer
+  - crates/cogzilla-io/src/coalescer.rs
+  - crates/cogzilla-io/src/retry.rs
+  - crates/cogzilla-io/src/store/block_fetch.rs
+  - crates/cogzilla-io/src/store/uri.rs
   - crates/cogzilla-io/src/store.rs
   - crates/cogzilla-wasm/src/coalescer.rs
   - crates/cogzilla-wasm/src/coalescer/tests.rs
@@ -19,6 +23,12 @@ enforced_by:
   - crates/cogzilla-io/src/byte_store/tests.rs::ignored_range_200_cap_bounds_small_and_large_requests_1383
   - crates/cogzilla-io/src/coalescer/tests.rs::coalesces_concurrent_adjacent_ranges_and_prunes_pending_slot
   - crates/cogzilla-io/src/coalescer/tests.rs::coalescer_aborts_inflight_range_get_when_all_callers_cancel
+  - crates/cogzilla-io/src/coalescer/tests.rs::streamed_prefix_and_late_join_do_not_wait_for_chunked_tail
+  - crates/cogzilla-io/src/coalescer/tests.rs::masked_block_is_decoded_while_siblings_alpha_bytes_are_outstanding
+  - crates/cogzilla-io/src/coalescer/tests.rs::classified_partial_body_validates_before_publishing_and_checks_tail
+  - crates/cogzilla-io/src/coalescer/tests.rs::active_prefix_requires_matching_generation_validator_and_live_waiters
+  - crates/cogzilla-io/src/store/tests.rs::coalesces_remote_masked_tiles_across_block_requests
+  - crates/cogzilla-io/src/store/tests.rs::concurrent_multi_range_uri_reads_preserve_order_empty_ranges_and_eof
   - crates/cogzilla-io/src/coalescer/tests.rs::local_file_atomic_replacement_never_coalesces_stale_fd_1660
   - crates/cogzilla-io/src/coalescer/tests.rs::adaptive_defaults_and_disable
   - crates/cogzilla-io/src/coalescer/tests.rs::adaptive_bypasses_sparse_idle_and_coalesces_staggered_bursts
@@ -52,6 +62,7 @@ Both native (`cogzilla-io`) and browser (`cogzilla-wasm`) coalescers merge concu
 4. **Atomic local file replacement:** Replacing a local file via rename must never coalesce reads across the old and new file descriptors (#1660).
 5. **Configured `ByteStore` range coalescing:** `CogStore`'s `ByteStore` range methods (`get_ranges` / `get_ranges_validated`) honour `COGZILLA_RANGE_*` gap, span, and coalesce-window settings.
 6. **Default-on adaptive server window, sparse bypass, cold span cap, and cancel pruning:** The server defaults to an adaptive `3 ms` / `10 ms` sliding window (`COGZILLA_RANGE_COALESCE_MS=3`, `COGZILLA_RANGE_COALESCE_MAX_MS=10`; library `CogStore::new()` stays `0 ms`). Per-origin telemetry bypasses quiet solo streams (`>= 20 ms` idle) and `< 6 ms` low-RTT origins at 0 ms wait, caps cold tracked origins (`ewma_rtt_us == 0`) to `2 MiB` spans until warm, prunes `tx.is_closed()` waiters on enqueue, and charges coalesced URI/indexed receiver waits to `upstream_wait`.
+7. **Active spans and streaming delivery.** A covered read can attach immediately to an active span for the same object generation and validator. A native HTTP 206 can publish complete interior slices once the headers establish the requested extent and validator. The final slice waits for body framing to complete. A truncated tail fails outstanding waiters. Satisfying or cancelling one waiter preserves the GET while another waiter needs bytes.
 
 ## WASM (`cogzilla-wasm` & `examples/wasm-demo/shared-fetch-pool.js`)
 

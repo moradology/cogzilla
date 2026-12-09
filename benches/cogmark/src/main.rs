@@ -4,6 +4,7 @@ mod kernels;
 mod metrics;
 mod reproj;
 mod routes;
+mod viewport_trace;
 mod zarr;
 
 use std::convert::Infallible;
@@ -42,8 +43,20 @@ struct Args {
     #[arg(long, default_value = "benches/results")]
     results_dir: PathBuf,
     /// Select groups (repeatable). Default: all.
-    #[arg(long, value_parser = ["cog","zarr","mosaic","stats","reproj","cache","gpu","kernels","all"])]
+    #[arg(long, value_parser = ["cog","zarr","mosaic","stats","reproj","cache","gpu","kernels","viewport","all"])]
     group: Vec<String>,
+    /// Origin round-trip delays for viewport traces, in milliseconds.
+    #[arg(long, value_delimiter = ',', default_value = "5,25,80")]
+    viewport_rtt_ms: Vec<u64>,
+    /// Range batching windows to compare at each RTT.
+    #[arg(long, value_delimiter = ',', default_value = "0,3,10,20")]
+    viewport_window_ms: Vec<u64>,
+    /// Per-connection body bandwidth cap in MiB/s.
+    #[arg(long, default_value_t = 16, value_parser=clap::value_parser!(u32).range(1..))]
+    viewport_mib_s: u32,
+    /// Independent cold starts per viewport configuration.
+    #[arg(long, default_value_t = 10, value_parser=clap::value_parser!(u32).range(1..))]
+    viewport_rounds: u32,
     /// Resident block count for a targeted eviction-cardinality trial.
     #[arg(long, value_parser=clap::value_parser!(u32).range(4..=1000000))]
     cache_entries: Option<u32>,
@@ -1590,6 +1603,7 @@ async fn main() {
         }
         println!("Running {id} {group}");
         match group {
+            "viewport" => viewport_trace::run(&args, &mut metrics).await,
             "zarr" => zarr::run(&args, &mut metrics).await,
             "mosaic" => routes::mosaic(&mut metrics).await,
             "stats" => routes::stats(&mut metrics).await,

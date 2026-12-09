@@ -604,6 +604,12 @@ impl CogStore {
             .invalidation_log
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.range_coalescer.is_enabled() {
+            match &source {
+                Some(invalidated) => self.range_coalescer.invalidate_uri(&invalidated.uri),
+                None => self.range_coalescer.clear(),
+            }
+        }
         let ep = self.invalidation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         if log.len() >= INVALIDATION_LOG_CAP {
             log.pop_front();
