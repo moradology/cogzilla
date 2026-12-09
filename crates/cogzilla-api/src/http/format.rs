@@ -158,11 +158,9 @@ impl FormatRequest {
             return Ok(RenderFormat::Auto);
         };
         let FormatSource { pq, source_cog, style, sample_type, allow_f64, will_retype } = *src;
-        let staged = if matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy) {
-            geotiff_render_format(fmt, ct, pq, source_cog, style, sample_type, allow_f64)
-        } else {
-            fmt
-        };
+        // Staging is idempotent: a parsed `.tif`/`.jxl`/`.npy` and one already staged by
+        // `build_tile_request_for_tms` (`RawF32`/`Npy`) resolve to the same render format.
+        let staged = geotiff_render_format(fmt, ct, pq, source_cog, style, sample_type, allow_f64);
         let jxl_kind = wants_scientific_jxl(staged, ct, pq, source_cog, style, sample_type)?;
         let scientific = ct == GEOTIFF_CONTENT_TYPE
             || jxl_kind.is_some()

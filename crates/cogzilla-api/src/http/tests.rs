@@ -2395,15 +2395,18 @@ fn format_request_classifies_and_resolves_render_format() {
     assert!(matches!(req(Some("png"), "", Some("webp")).0, FormatRequest::Explicit { ct: "image/png", .. }));
 
     // `.tif` / `.npy` are scientific; 16-bit sources upgrade `.png` to a 16-bit render.
-    assert!(matches!(resolve(&req(Some("tif"), "", None), T::Float32), RenderFormat::Scientific { ct: GEOTIFF_CONTENT_TYPE, jxl_kind: None, .. }));
-    assert!(matches!(resolve(&req(Some("npy"), "", None), T::Float32), RenderFormat::Scientific { .. }));
+    // Parsed (unstaged) `.tif` is `RawRgba`; resolve stages it exactly as the routes' pre-staged input.
+    assert!(matches!(resolve(&req(Some("tif"), "", None), T::Float32), RenderFormat::Scientific { render_fmt: OutputFormat::RawF32, ct: GEOTIFF_CONTENT_TYPE, jxl_kind: None, .. }));
+    let pre_staged = (FormatRequest::Explicit { fmt: OutputFormat::RawF32, ct: GEOTIFF_CONTENT_TYPE }, parse_query(Some("")));
+    assert_eq!(resolve(&pre_staged, T::Float32), resolve(&req(Some("tif"), "", None), T::Float32));
+    assert!(matches!(resolve(&req(Some("npy"), "", None), T::Float32), RenderFormat::Scientific { render_fmt: OutputFormat::Npy, .. }));
     assert_eq!(resolve(&req(Some("png"), "", None), T::Uint8), RenderFormat::Image { render_fmt: OutputFormat::Png, ct: "image/png" });
-    let RenderFormat::Image { render_fmt, ct: "image/png" } = resolve(&req(Some("png"), "", None), T::Uint16) else { panic!("16-bit png") };
-    assert_ne!(render_fmt, OutputFormat::Png);
+    assert_eq!(resolve(&req(Some("png"), "", None), T::Uint16), RenderFormat::Image { render_fmt: OutputFormat::RawF32, ct: "image/png" });
 
     // Unstyled `.jxl` is lossless scientific; negotiated or styled `.jxl` stays a visual image.
     if cogzilla_tiler::JXL_ENCODE_ENABLED {
-        assert!(matches!(resolve(&req(Some("jxl"), "", None), T::Float32), RenderFormat::Scientific { jxl_kind: Some(_), ct: "image/jxl", .. }));
+        assert!(matches!(resolve(&req(Some("jxl"), "", None), T::Float32), RenderFormat::Scientific { render_fmt: OutputFormat::RawF32, jxl_kind: Some(_), ct: "image/jxl", .. }));
+        assert!(matches!(resolve(&req(Some("jxl"), "", None), T::Uint16), RenderFormat::Scientific { render_fmt: OutputFormat::Npy, jxl_kind: Some(_), .. }));
         assert!(matches!(resolve(&req(Some("jxl"), "rescale=0,1", None), T::Float32), RenderFormat::Image { ct: "image/jxl", .. }));
         assert!(matches!(resolve(&req(None, "", Some("jxl")), T::Float32), RenderFormat::Image { ct: "image/jxl", .. }));
     }
