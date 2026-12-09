@@ -96,6 +96,23 @@ impl Backend {
         self.coalescer.range_cache().borrow().max_bytes()
     }
 
+    pub(super) fn compressed_range_cache_stats(&self) -> CompressedRangeCacheStats {
+        let rc = self.coalescer.range_cache().borrow();
+        CompressedRangeCacheStats {
+            used_bytes: rc.used_bytes(),
+            max_bytes: rc.max_bytes(),
+            hits: rc.hits(),
+        }
+    }
+
+    pub(super) fn set_fetch(&self, fetch_fn: Option<js_sys::Function>) {
+        self.inner.set_fetch(fetch_fn);
+    }
+
+    pub(super) fn custom_fetch(&self) -> Option<js_sys::Function> {
+        self.inner.custom_fetch()
+    }
+
     pub(super) fn set_compressed_range_cache_bytes(&self, max_bytes: usize) {
         self.coalescer
             .range_cache()

@@ -381,6 +381,7 @@ mod browser_bindings {
         ENGINE.with(|cell| {
             let cfg = cell.borrow().ctx.store.coalescer_config();
             let rc_bytes = cell.borrow().ctx.store.compressed_range_cache_bytes();
+            let custom_fetch = cell.borrow().ctx.store.custom_fetch();
             let budget = cell.borrow().block_cache_bytes();
             #[cfg(feature = "zarr")]
             let latest_ttl = cell.borrow().zarr_latest_ttl();
@@ -389,6 +390,7 @@ mod browser_bindings {
             store.set_cog_latest_ttl(cell.borrow().ctx.store.cog_latest_ttl());
             store.set_coalescer_config(cfg);
             store.set_compressed_range_cache_bytes(rc_bytes);
+            store.set_fetch(custom_fetch);
             let engine = WasmEngine::with_block_cache_bytes(store, budget);
             #[cfg(feature = "zarr")]
             let engine = engine.with_zarr_latest_ttl(latest_ttl);
@@ -408,6 +410,13 @@ mod browser_bindings {
     #[wasm_bindgen]
     pub fn set_compressed_range_cache_bytes(bytes: u32) {
         engine().ctx.store.set_compressed_range_cache_bytes(bytes as usize);
+    }
+
+    /// Install or clear an injectable JS `fetch(input, init?) -> Promise<Response>` transport
+    /// (`#1494`). Passing `null`/`undefined` restores the default `globalThis.fetch` transport.
+    #[wasm_bindgen]
+    pub fn set_fetch(fetch_fn: Option<js_sys::Function>) {
+        engine().ctx.store.set_fetch(fetch_fn);
     }
 
     /// Configure the cross-tile HTTP byte-range coalescer (`#1392`, `#1384`, `#1394`).
@@ -989,6 +998,12 @@ mod browser_bindings {
         pub remote_bytes_fetched: f64,
         #[wasm_bindgen(readonly)]
         pub tiles_rendered: f64,
+        #[wasm_bindgen(readonly)]
+        pub compressed_cache_bytes: usize,
+        #[wasm_bindgen(readonly)]
+        pub compressed_cache_cap: usize,
+        #[wasm_bindgen(readonly)]
+        pub compressed_cache_hits: f64,
     }
 
     /// Export a selected area of a local or remote COG (plain crop preserving native dtype,
@@ -1141,6 +1156,9 @@ mod browser_bindings {
             cache_misses: stats.cache_misses as f64,
             remote_bytes_fetched: stats.remote_bytes_fetched as f64,
             tiles_rendered: stats.tiles_rendered as f64,
+            compressed_cache_bytes: stats.compressed_cache_bytes,
+            compressed_cache_cap: stats.compressed_cache_cap,
+            compressed_cache_hits: stats.compressed_cache_hits as f64,
         }
     }
 }
@@ -1154,7 +1172,7 @@ pub use browser_bindings::{
     render_tile_rgba_with_handle_cancelable, render_tile_strip_rgba_with_handle_cancelable,
     render_tile_view_with_handle, render_tile_with_handle, render_tile_with_handle_cancelable,
     render_tiles_batch_with_handle, set_block_cache_bytes,
-    set_cog_latest_ttl_ms, set_compressed_range_cache_bytes, set_range_coalescer_config,
+    set_cog_latest_ttl_ms, set_compressed_range_cache_bytes, set_fetch, set_range_coalescer_config,
     set_range_coalescer_streaming,
 };
 #[cfg(all(target_arch = "wasm32", feature = "zarr"))]

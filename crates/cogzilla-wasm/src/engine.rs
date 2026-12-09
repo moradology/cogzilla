@@ -2580,6 +2580,7 @@ impl WasmEngine {
         let cog_and_store_misses = store_tel
             .cache_misses
             .max(block_misses.saturating_sub(store_tel.cache_hits));
+        let rc_stats = self.ctx.store.compressed_range_cache_stats();
         let stats = WasmCacheStats {
             opened_cogs,
             cached_blocks: cog_blocks_est,
@@ -2587,6 +2588,9 @@ impl WasmEngine {
             cache_misses: cog_and_store_misses,
             remote_bytes_fetched: store_tel.remote_bytes_fetched,
             tiles_rendered: self.tiles_rendered.load(Ordering::Relaxed),
+            compressed_cache_bytes: rc_stats.used_bytes,
+            compressed_cache_cap: rc_stats.max_bytes,
+            compressed_cache_hits: rc_stats.hits,
         };
         #[cfg(feature = "zarr")]
         let stats = {

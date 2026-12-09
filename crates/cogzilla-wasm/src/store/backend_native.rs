@@ -30,6 +30,14 @@ impl Backend {
         crate::range_cache::DEFAULT_COMPRESSED_RANGE_CACHE_BYTES
     }
 
+    pub(super) fn compressed_range_cache_stats(&self) -> CompressedRangeCacheStats {
+        CompressedRangeCacheStats {
+            used_bytes: 0,
+            max_bytes: crate::range_cache::DEFAULT_COMPRESSED_RANGE_CACHE_BYTES,
+            hits: 0,
+        }
+    }
+
     pub(super) fn set_compressed_range_cache_bytes(&self, _max_bytes: usize) {}
 
     pub(super) fn clear_compressed_range_cache(&self) {}

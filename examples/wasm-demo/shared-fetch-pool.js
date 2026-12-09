@@ -3,7 +3,7 @@
  * compressed-range reuse cache for multi-worker WASM tile rendering (`#1385`, `#1393`).
  *
  * Key properties:
- * - Multiple concurrent tiles/workers requesting the same `(url, range)` share one origin
+ * - Tiles/workers requesting the same URL and range with matching credentials, mode, and authorization share one origin
  *   `fetch()` and one `AbortController`.
  * - Canceling an obsolete tile removes only that consumer; the underlying `fetch()` is
  *   aborted ONLY when its final consumer cancels.
@@ -14,6 +14,7 @@
  *   sliced directly from memory with 0 origin GETs.
  */
 
+const MAX_META_ENTRIES = 1024;
 export const DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024; // 32 MiB
 export const MAX_RANGE_FALLBACK_200_BYTES = 4 * 1024 * 1024; // Mirror WasmByteStore #1383 cap on 200 OK fallback
 export const DEFAULT_PREFLIGHT_WARM_TTL_MS = 5_000; // Matches Chromium's default 5 s CORS preflight cache TTL
@@ -94,6 +95,80 @@ export function parseExplicitRange(rangeHeader) {
   const end = Number(m[2]);
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return null;
   return { start, end };
+}
+
+export function parseSuffixRange(rangeHeader) {
+  const match = /^bytes=-(\d+)$/i.exec(String(rangeHeader).trim());
+  const length = match && Number(match[1]);
+  return Number.isSafeInteger(length) && length > 0 ? length : null;
+}
+
+// HTTP URLs always begin with a scheme. Keep the common default bucket URL-keyed.
+function requestBucket(url, credentials, mode, headers) {
+  const auth = headers.get('authorization');
+  const proxyAuth = headers.get('proxy-authorization');
+  return credentials === 'same-origin' && mode === 'cors' && auth === null && proxyAuth === null
+    ? url
+    : JSON.stringify([url, credentials, mode, auth, proxyAuth]);
+}
+
+function setMetadata(map, bucket, value) {
+  map.set(bucket, value);
+  if (map.size > MAX_META_ENTRIES) map.delete(map.keys().next().value);
+}
+
+function upperBoundStart(spans, start) {
+  let lo = 0;
+  let hi = spans.length;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (spans[mid].start <= start) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Rebuild only the suffix affected by insertion or removal.
+function updatePrefixEnds(spans, from) {
+  let maxEnd = spans[from - 1]?.maxEnd ?? -1;
+  let strongMaxEnd = spans[from - 1]?.strongMaxEnd ?? -1;
+  for (let i = from; i < spans.length; i++) {
+    const span = spans[i];
+    maxEnd = Math.max(maxEnd, span.end ?? -1);
+    span.maxEnd = maxEnd;
+    if (getStrongEtag(span.etag)) strongMaxEnd = Math.max(strongMaxEnd, span.end ?? -1);
+    span.strongMaxEnd = strongMaxEnd;
+  }
+}
+
+function insertSpan(index, key, entry) {
+  const spans = index.get(key) ?? [];
+  const position = upperBoundStart(spans, entry.start);
+  spans.splice(position, 0, entry);
+  updatePrefixEnds(spans, position);
+  index.set(key, spans);
+}
+
+function removeSpan(index, key, entry) {
+  const spans = index.get(key);
+  const position = spans.indexOf(entry);
+  spans.splice(position, 1);
+  if (spans.length) updatePrefixEnds(spans, position);
+  else index.delete(key);
+}
+
+// Among starts <= range.start, the first prefix reaching range.end ends at a covering span.
+function coveringSpan(spans, range, strongOnly = false) {
+  const limit = upperBoundStart(spans, range.start);
+  let lo = 0;
+  let hi = limit;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    const maxEnd = strongOnly ? spans[mid].strongMaxEnd : spans[mid].maxEnd;
+    if (maxEnd < range.end) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < limit ? spans[lo] : null;
 }
 
 /**
@@ -370,12 +445,13 @@ export class SharedFetchPool {
     this._motionActive = false;
     this._now = now;
 
-    // LRU map: cacheKey -> { url, start, end, total, bytes, etag, lastModified, validator, status, contentType }
+    // LRU map: cacheKey -> { bucket, start, end, total, bytes, etag, lastModified, validator, status, contentType }
     this._cache = new Map();
-    // Per-URL list of cached range keys for sub-range covering lookups
+    // Per-bucket entries sorted by start with prefix maximum ends for covering lookups.
     this._urlSpans = new Map();
+    this._totalSize = new Map();
     this._urlVersion = new Map();
-    // Per-URL generation counters (+ global epoch on clearCache) to prevent pre-invalidation
+    // Per-bucket generation counters (+ global epoch on clearCache) to prevent pre-invalidation
     // or pre-reload in-flight requests from coalescing with newer requests or writing stale
     // bytes back into `_cache` after a fresher reload completes.
     this._globalGeneration = 0;
@@ -388,7 +464,7 @@ export class SharedFetchPool {
     // Active in-flight `cache: 'reload'` flights keyed by baseFlightKey so concurrent Web Workers
     // revalidating the exact same URL/range coalesce onto one reload GET instead of stampeding.
     this._inFlightReloads = new Map();
-    // Active in-flight explicit-range spans per URL for overlapping sub-range joining
+    // Active in-flight explicit-range spans per bucket for overlapping sub-range joining
     this._inFlightSpans = new Map();
     // Per-origin active flights, active hedges, and free-socket wakeup callbacks
     this._originFlights = new Map();
@@ -451,39 +527,36 @@ export class SharedFetchPool {
     this._cache.set(key, entry);
   }
 
-  _getUrlGeneration(url) {
-    return `${this._globalGeneration}:${this._urlGeneration.get(url) || 0}`;
+  _getUrlGeneration(bucket) {
+    return `${this._globalGeneration}:${this._urlGeneration.get(bucket) || 0}`;
   }
 
-  _getExplicitInvalidationGen(url) {
-    return `${this._globalGeneration}:${this._urlInvalidationGen.get(url) || 0}`;
+  _getExplicitInvalidationGen(bucket) {
+    return `${this._globalGeneration}:${this._urlInvalidationGen.get(bucket) || 0}`;
   }
 
-  _bumpUrlGeneration(url, { explicit = false } = {}) {
-    const next = (this._urlGeneration.get(url) || 0) + 1;
-    this._urlGeneration.set(url, next);
+  _bumpUrlGeneration(bucket, { explicit = false } = {}) {
+    const next = (this._urlGeneration.get(bucket) || 0) + 1;
+    this._urlGeneration.set(bucket, next);
     if (explicit) {
-      const nextExplicit = (this._urlInvalidationGen.get(url) || 0) + 1;
-      this._urlInvalidationGen.set(url, nextExplicit);
+      const nextExplicit = (this._urlInvalidationGen.get(bucket) || 0) + 1;
+      this._urlInvalidationGen.set(bucket, nextExplicit);
     }
     if (this._urlGeneration.size > 4096 && this._inFlight.size === 0) {
       this._globalGeneration += 1;
       this._urlGeneration.clear();
       this._urlInvalidationGen.clear();
     }
-    return this._getUrlGeneration(url);
+    return this._getUrlGeneration(bucket);
   }
 
   _deleteCacheKey(key, entry) {
     this._cache.delete(key);
     this._usedBytes -= entry.bytes.byteLength;
-    const set = this._urlSpans.get(entry.url);
-    if (set) {
-      set.delete(key);
-      if (set.size === 0) {
-        this._urlSpans.delete(entry.url);
-        this._urlVersion.delete(entry.url);
-      }
+    removeSpan(this._urlSpans, entry.bucket, entry);
+    if (!this._urlSpans.has(entry.bucket)) {
+      this._urlVersion.delete(entry.bucket);
+      this._totalSize.delete(entry.bucket);
     }
   }
 
@@ -498,76 +571,56 @@ export class SharedFetchPool {
     return true;
   }
 
-  _invalidateUrl(url, { countAsVersion = true } = {}) {
-    const keys = this._urlSpans.get(url);
-    if (!keys) return 0;
+  _invalidateBucket(bucket, { countAsVersion = true } = {}) {
+    const spans = this._urlSpans.get(bucket) ?? [];
+    for (const entry of spans) {
+      this._cache.delete(entry.key);
+      this._usedBytes -= entry.bytes.byteLength;
+    }
+    if (countAsVersion) this._stats.versionInvalidations += spans.length;
+    this._urlSpans.delete(bucket);
+    this._urlVersion.delete(bucket);
+    this._totalSize.delete(bucket);
+    this._noStrongEtagUrls.delete(bucket);
+    return spans.length;
+  }
+
+  _explicitlyInvalidateBucket(bucket) {
+    this._bumpUrlGeneration(bucket, { explicit: true });
+    return this._invalidateBucket(bucket, { countAsVersion: false });
+  }
+
+  _invalidateMatching(matches) {
+    const buckets = new Set([
+      ...this._urlSpans.keys(),
+      ...this._urlVersion.keys(),
+      ...this._totalSize.keys(),
+      ...this._noStrongEtagUrls,
+    ]);
+    for (const flight of this._inFlight.values()) buckets.add(flight.bucket);
     let removed = 0;
-    for (const k of keys) {
-      const entry = this._cache.get(k);
-      if (entry) {
-        this._usedBytes -= entry.bytes.byteLength;
-        this._cache.delete(k);
-        if (countAsVersion) {
-          this._stats.versionInvalidations += 1;
-        }
-        removed += 1;
+    for (const bucket of buckets) {
+      const url = bucket.startsWith('[') ? JSON.parse(bucket)[0] : bucket;
+      if (matches(url)) {
+        removed += this._explicitlyInvalidateBucket(bucket);
       }
     }
-    this._urlSpans.delete(url);
-    this._noStrongEtagUrls.delete(url);
     return removed;
   }
 
-  /**
-   * Evict all cached spans and version metadata for an exact URL, and advance its generation
-   * so in-flight pre-invalidation requests cannot write stale bytes back or coalesce with
-   * subsequent requests. Returns the number of cached entries removed.
-   */
   invalidateUrl(url) {
-    this._bumpUrlGeneration(url, { explicit: true });
-    const removed = this._invalidateUrl(url, { countAsVersion: false });
-    this._urlVersion.delete(url);
-    return removed;
+    return this._invalidateMatching(candidate => candidate === url);
   }
 
-  /**
-   * Evict all cached spans and version metadata for URLs matching `prefix` on a path/query
-   * boundary, and advance generations for matching cached and in-flight URLs.
-   * Returns the total number of cached entries removed.
-   */
   invalidatePrefix(prefix) {
-    if (!prefix) return 0;
-    let removed = 0;
-    const bumped = new Set();
-    for (const url of Array.from(this._urlSpans.keys())) {
-      if (matchesUrlPrefix(url, prefix)) {
-        removed += this.invalidateUrl(url);
-        bumped.add(url);
-      }
-    }
-    for (const url of Array.from(this._urlVersion.keys())) {
-      if (matchesUrlPrefix(url, prefix)) {
-        this._urlVersion.delete(url);
-        if (!bumped.has(url)) {
-          this._bumpUrlGeneration(url, { explicit: true });
-          bumped.add(url);
-        }
-      }
-    }
-    for (const flight of this._inFlight.values()) {
-      if (flight.url && !bumped.has(flight.url) && matchesUrlPrefix(flight.url, prefix)) {
-        this._bumpUrlGeneration(flight.url, { explicit: true });
-        bumped.add(flight.url);
-      }
-    }
-    return removed;
+    return prefix ? this._invalidateMatching(url => matchesUrlPrefix(url, prefix)) : 0;
   }
 
   _isExpired(entry, nowMs) {
     return entry.expiresAt != null && nowMs >= entry.expiresAt;
   }
 
-  _lookupCache(url, rangeHeader, explicitRange, ifMatch = null, ifUnmodifiedSince = null) {
+  _lookupCache(bucket, rangeHeader, explicitRange, ifMatch = null, ifUnmodifiedSince = null) {
     // Conditional requests with `If-Unmodified-Since` must validate at the origin.
     if (ifUnmodifiedSince) return null;
     // RFC 9110 §13.1.1: `If-Match` requires strong ETag comparison (weak `W/` ETags never match).
@@ -579,8 +632,10 @@ export class SharedFetchPool {
         entry.etag === ifMatch);
 
     const nowMs = this._now();
-    const exactKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
-    const exact = this._cache.get(exactKey);
+    const exactKey = `${bucket}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
+    // A previously opaque suffix response has no proven offset. Once resolved, use
+    // the span index so only entries covering the known tail can satisfy the request.
+    const exact = explicitRange && parseSuffixRange(rangeHeader) ? null : this._cache.get(exactKey);
     if (exact) {
       if (this._isExpired(exact, nowMs)) {
         this._deleteCacheKey(exactKey, exact);
@@ -603,82 +658,61 @@ export class SharedFetchPool {
 
     // Sub-range covering lookup: reuse bytes already downloaded inside a wider coalesced span
     if (explicitRange) {
-      const spanKeys = this._urlSpans.get(url);
-      if (spanKeys) {
-        for (const k of Array.from(spanKeys)) {
-          const entry = this._cache.get(k);
-          if (!entry) continue;
-          if (this._isExpired(entry, nowMs)) {
-            this._deleteCacheKey(k, entry);
-            continue;
-          }
-          if (
-            matchesIfMatch(entry) &&
-            entry.start !== null &&
-            entry.end !== null &&
-            explicitRange.start >= entry.start &&
-            explicitRange.end <= entry.end
-          ) {
-            this._touch(k, entry);
-            const relStart = explicitRange.start - entry.start;
-            const relEnd = explicitRange.end - entry.start + 1;
-            const slice = entry.bytes.subarray(relStart, relEnd);
-            this._stats.cacheHitsSubrange += 1;
-            this._stats.bytesServedFromCache += slice.byteLength;
-            return {
-              bytes: slice,
-              status: 206,
-              start: explicitRange.start,
-              end: explicitRange.end,
-              total: entry.total,
-              etag: entry.etag,
-              lastModified: entry.lastModified,
-              contentType: entry.contentType,
-            };
-          }
+      const spans = this._urlSpans.get(bucket);
+      // Validator changes evict the bucket, so all strong spans share its current ETag.
+      if (ifMatch && this._urlVersion.get(bucket) !== `etag:${ifMatch}`) return null;
+      while (spans?.length) {
+        const entry = coveringSpan(spans, explicitRange, Boolean(ifMatch));
+        if (!entry) break;
+        if (this._isExpired(entry, nowMs)) {
+          this._deleteCacheKey(entry.key, entry);
+          continue;
         }
+        this._touch(entry.key, entry);
+        const relStart = explicitRange.start - entry.start;
+        const relEnd = explicitRange.end - entry.start + 1;
+        const slice = entry.bytes.subarray(relStart, relEnd);
+        this._stats.cacheHitsSubrange += 1;
+        this._stats.bytesServedFromCache += slice.byteLength;
+        return {
+          bytes: slice,
+          status: 206,
+          start: explicitRange.start,
+          end: explicitRange.end,
+          total: entry.total,
+          etag: entry.etag,
+          lastModified: entry.lastModified,
+          contentType: entry.contentType,
+        };
       }
     }
     return null;
   }
 
-  _storeCache(url, rangeHeader, payload) {
+  _storeCache(bucket, rangeHeader, payload) {
+    if (this.maxCacheBytes === 0) return;
     if (payload.validator) {
-      const prevVer = this._urlVersion.get(url);
+      const prevVer = this._urlVersion.get(bucket);
       if (prevVer !== payload.validator) {
-        if (prevVer) {
-          this._invalidateUrl(url);
-          this._urlVersion.delete(url);
+        if (prevVer || this._totalSize.has(bucket) || this._urlSpans.has(bucket)) {
+          this._invalidateBucket(bucket);
         }
-        this._bumpUrlGeneration(url);
+        this._bumpUrlGeneration(bucket);
       }
     }
-    if (this.maxCacheBytes <= 0 || payload.bytes.byteLength === 0) return;
-    const key = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
+    const total = payload.total ?? this._totalSize.get(bucket);
+    const key = `${bucket}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
     const prev = this._cache.get(key);
-    if (prev) {
-      this._usedBytes -= prev.bytes.byteLength;
-      this._cache.delete(key);
-      const prevSet = this._urlSpans.get(url);
-      if (prevSet) {
-        prevSet.delete(key);
-        if (prevSet.size === 0) {
-          this._urlSpans.delete(url);
-        }
-      }
+    if (prev) this._deleteCacheKey(key, prev);
+    if (payload.bytes.byteLength && this._evictToFit(payload.bytes.byteLength)) {
+      payload.key = key;
+      this._cache.set(key, payload);
+      this._usedBytes += payload.bytes.byteLength;
+      insertSpan(this._urlSpans, bucket, payload);
     }
-    if (!this._evictToFit(payload.bytes.byteLength)) return;
-
-    this._cache.set(key, payload);
-    this._usedBytes += payload.bytes.byteLength;
-    let set = this._urlSpans.get(url);
-    if (!set) {
-      set = new Set();
-      this._urlSpans.set(url, set);
-    }
-    set.add(key);
-    if (payload.validator) {
-      this._urlVersion.set(url, payload.validator);
+    if (Number.isSafeInteger(total) && total >= 0) setMetadata(this._totalSize, bucket, total);
+    if (payload.validator && payload.bytes.byteLength) {
+      setMetadata(this._urlVersion, bucket, payload.validator);
     }
   }
 
@@ -718,13 +752,21 @@ export class SharedFetchPool {
       throw makeAbortError();
     }
 
-    if (method !== 'GET' || !/^https?:\/\//i.test(url)) {
+    const mode = init.mode ?? (isRequest ? input.mode : 'cors');
+    if (method !== 'GET' || mode === 'no-cors' || !/^https?:\/\//i.test(url)) {
       return this.baseFetch(input, init);
     }
 
     const reqHeaders = new Headers(init.headers ?? (isRequest ? input.headers : undefined));
     const rangeHeader = reqHeaders.get('range');
     const explicitRange = parseExplicitRange(rangeHeader);
+    const credentials = init.credentials ?? (isRequest ? input.credentials : 'same-origin');
+    const bucket = requestBucket(url, credentials, mode, reqHeaders);
+    const suffix = parseSuffixRange(rangeHeader);
+    const lookupRange = () => {
+      const total = suffix && this._totalSize.get(bucket);
+      return total > 0 ? { start: Math.max(0, total - suffix), end: total - 1 } : explicitRange;
+    };
     const ifMatch = reqHeaders.get('if-match')?.trim() || null;
     const ifUnmodifiedSince = reqHeaders.get('if-unmodified-since')?.trim() || null;
     const rawCacheMode =
@@ -738,7 +780,7 @@ export class SharedFetchPool {
 
     // 1. Check compressed-range cache (exact or covered sub-range)
     if (!bypassCache) {
-      const cached = this._lookupCache(url, rangeHeader, explicitRange, ifMatch, ifUnmodifiedSince);
+      const cached = this._lookupCache(bucket, rangeHeader, lookupRange(), ifMatch, ifUnmodifiedSince);
       if (cached) {
         return this._buildResponse(cached);
       }
@@ -766,9 +808,9 @@ export class SharedFetchPool {
       // Re-check cache after queue delay in case an earlier flight populated it
       if (!bypassCache) {
         const cachedAfter = this._lookupCache(
-          url,
+          bucket,
           rangeHeader,
-          explicitRange,
+          lookupRange(),
           ifMatch,
           ifUnmodifiedSince
         );
@@ -777,27 +819,33 @@ export class SharedFetchPool {
     }
 
     // 3. Join an existing shared in-flight fetch or start a new one
-    const baseFlightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}\0${bypassCache ? cacheMode || 'revalidate' : ''}`;
+    const baseFlightKey = `${bucket}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}\0${bypassCache ? cacheMode || 'revalidate' : ''}`;
     const makeFlightKey = (gen) => `${baseFlightKey}\0g${gen}`;
 
     // 2a. Join an active in-flight range span that already covers this sub-range
     //     (0 extra origin GETs, 0 ms coalescer wait, early wakeup via streaming chunks).
     //     Exact in-flight matches route to step 3 so exact dedup telemetry stays accurate.
+    const spanKey = gen => JSON.stringify([bucket, gen, ifMatch, ifUnmodifiedSince]);
+    const coveringRange = lookupRange();
     if (
       !bypassCache &&
-      explicitRange &&
+      coveringRange &&
       !init._bypassInFlightSpan &&
-      !this._inFlight.has(makeFlightKey(this._getUrlGeneration(url)))
+      !this._inFlight.has(makeFlightKey(this._getUrlGeneration(bucket)))
     ) {
-      const coveringSpan = this._findCoveringInFlightSpan(
-        url,
-        explicitRange,
-        this._getUrlGeneration(url),
-        ifMatch,
-        ifUnmodifiedSince,
-      );
-      if (coveringSpan) {
-        return this._joinInFlightSpan(coveringSpan, explicitRange, signal);
+      const spans = this._inFlightSpans.get(spanKey(this._getUrlGeneration(bucket)));
+      const covering = spans && coveringSpan(spans, coveringRange);
+      if (covering?.flight.joinable) {
+        if (!suffix) this._stats.inFlightSubrangeHits += 1;
+        const joined = await this._joinInFlightSpan(covering, coveringRange, signal);
+        if (!suffix) return joined;
+        const cr = parseContentRange(joined.headers.get('content-range'));
+        if (cr && cr.end === coveringRange.end && cr.total === coveringRange.end + 1) {
+          this._stats.inFlightSubrangeHits += 1;
+          return joined;
+        }
+        // The covering response could not confirm the tail. Ask the origin for it.
+        if (signal?.aborted) throw makeAbortError();
       }
     }
 
@@ -808,10 +856,10 @@ export class SharedFetchPool {
       !init._bypassAdaptive &&
       !bypassCache &&
       explicitRange &&
-      !this._inFlight.has(makeFlightKey(this._getUrlGeneration(url)))
+      !this._inFlight.has(makeFlightKey(this._getUrlGeneration(bucket)))
     ) {
       return this._fetchViaAdaptiveCoalescer(
-        url,
+        { url, bucket, credentials, mode },
         explicitRange,
         reqHeaders,
         ifMatch,
@@ -820,7 +868,8 @@ export class SharedFetchPool {
         signal,
       );
     }
-    const preflightKey = this.preflightGate ? computePreflightKey(url, reqHeaders) : null;
+    const headerKey = this.preflightGate ? computePreflightKey(url, reqHeaders) : null;
+    const preflightKey = headerKey && JSON.stringify([bucket, headerKey]);
     let bypassPreflightGate = false;
 
     // 3a. CORS preflight warm-up gate: if a different range/request for the same
@@ -829,7 +878,7 @@ export class SharedFetchPool {
     while (
       preflightKey &&
       !bypassPreflightGate &&
-      !this._inFlight.has(makeFlightKey(this._getUrlGeneration(url))) &&
+      !this._inFlight.has(makeFlightKey(this._getUrlGeneration(bucket))) &&
       !this._isPreflightWarm(preflightKey)
     ) {
       const gate = this._preflightGate.get(preflightKey);
@@ -850,9 +899,9 @@ export class SharedFetchPool {
       }
       if (!bypassCache) {
         const cachedAfterGate = this._lookupCache(
-          url,
+          bucket,
           rangeHeader,
-          explicitRange,
+          lookupRange(),
           ifMatch,
           ifUnmodifiedSince,
         );
@@ -871,18 +920,18 @@ export class SharedFetchPool {
     let dispatchGen;
     let dispatchExplicitGen;
     const flightOrigin = urlOrigin(url);
-    if (flight?.joinable && flight.dispatchGen === this._getUrlGeneration(url)) {
+    if (flight?.joinable && flight.dispatchGen === this._getUrlGeneration(bucket)) {
       flightKey = flight.flightKey;
       dispatchGen = flight.dispatchGen;
       dispatchExplicitGen = flight.dispatchExplicitGen;
     } else {
       if (bypassCache) {
-        this._invalidateUrl(url, { countAsVersion: false });
+        this._invalidateBucket(bucket, { countAsVersion: false });
       }
       dispatchGen = bypassCache
-        ? this._bumpUrlGeneration(url, { explicit: true })
-        : this._getUrlGeneration(url);
-      dispatchExplicitGen = this._getExplicitInvalidationGen(url);
+        ? this._bumpUrlGeneration(bucket, { explicit: true })
+        : this._getUrlGeneration(bucket);
+      dispatchExplicitGen = this._getExplicitInvalidationGen(bucket);
       flightKey = makeFlightKey(dispatchGen);
       flight = this._inFlight.get(flightKey);
     }
@@ -926,6 +975,8 @@ export class SharedFetchPool {
       const forwardInit = {
         method: 'GET',
         headers: forwardHeaders,
+        credentials,
+        mode,
         signal: controller.signal,
       };
       if (cacheMode && cacheMode !== 'default') {
@@ -934,12 +985,9 @@ export class SharedFetchPool {
       const spanRec =
         !bypassCache && explicitRange
           ? {
-              url,
+              key: spanKey(dispatchGen),
               start: explicitRange.start,
               end: explicitRange.end,
-              dispatchGen,
-              ifMatch,
-              ifUnmodifiedSince,
               flight: null,
               buf: null,
               received: 0,
@@ -949,6 +997,7 @@ export class SharedFetchPool {
           : null;
       const entry = new Flight(this, {
         url,
+        bucket,
         origin: flightOrigin,
         flightKey,
         reloadKey: bypassCache ? baseFlightKey : null,
@@ -1016,7 +1065,7 @@ export class SharedFetchPool {
           let buf;
           let capped200 = false;
           let cappedContentLength = null;
-          if (explicitRange && resp.status === 200) {
+          if ((explicitRange || suffix) && resp.status === 200) {
             const bounded = await readBounded200ForRange(resp, MAX_RANGE_FALLBACK_200_BYTES);
             buf = bounded.bytes;
             capped200 = bounded.capped;
@@ -1105,8 +1154,17 @@ export class SharedFetchPool {
           } else {
             buf = new Uint8Array(await resp.arrayBuffer());
           }
+          const validator = getValidator(resp.headers);
+          // CORS may hide Content-Range. A known size of the same version still locates
+          // a complete suffix body; a changed validator must establish its own extent.
+          const knownSize = suffix && this._totalSize.get(bucket);
+          const inferredTail = resp.status === 206 && knownSize > 0 &&
+            buf.byteLength === Math.min(suffix, knownSize) &&
+            validator !== null && validator === this._urlVersion.get(bucket)
+            ? { start: knownSize - buf.byteLength, end: knownSize - 1, total: knownSize }
+            : null;
           const rawCr = resp.headers.get('content-range');
-          const cr = resp.status === 200 ? null : parseContentRange(rawCr);
+          const cr = resp.status === 200 ? null : (parseContentRange(rawCr) ?? inferredTail);
           const unsatisfiableTotal =
             resp.status === 416 && rawCr
               ? (() => {
@@ -1120,7 +1178,7 @@ export class SharedFetchPool {
           const remainingFreshMs = maxAgeMs !== null ? Math.max(0, maxAgeMs - ageMs) : null;
           const expiresAt = remainingFreshMs !== null ? nowAtStore + remainingFreshMs : null;
           const record = {
-            url,
+            bucket,
             start:
               resp.status === 200
                 ? 0
@@ -1149,36 +1207,39 @@ export class SharedFetchPool {
             status: resp.status,
             etag: resp.headers.get('etag'),
             lastModified: resp.headers.get('last-modified'),
-            validator: getValidator(resp.headers),
+            validator,
             contentType: resp.headers.get('content-type'),
             expiresAt,
             capped200,
           };
           if (entry.joinable) {
-            const sameGen = this._getUrlGeneration(url) === dispatchGen;
+            const sameGen = this._getUrlGeneration(bucket) === dispatchGen;
             const sameValidatorNoExplicitInvalidation =
               !sameGen &&
-              this._getExplicitInvalidationGen(url) === dispatchExplicitGen &&
-              Boolean(record.validator && this._urlVersion.get(url) === record.validator);
+              this._getExplicitInvalidationGen(bucket) === dispatchExplicitGen &&
+              Boolean(record.validator && this._urlVersion.get(bucket) === record.validator);
             if (sameGen || sameValidatorNoExplicitInvalidation) {
               if (isNonReusable(resp.headers) || (expiresAt !== null && expiresAt <= nowAtStore)) {
-                this.invalidateUrl(url);
+                this._explicitlyInvalidateBucket(bucket);
               } else if (
                 !capped200 &&
                 (resp.status === 200 || resp.status === 206) &&
                 cacheMode !== 'no-store'
               ) {
                 if (bypassCache) {
-                  this._bumpUrlGeneration(url, { explicit: true });
+                  this._bumpUrlGeneration(bucket, { explicit: true });
                 }
-                this._storeCache(url, rangeHeader, record);
+                let storedRange = rangeHeader;
+                if (suffix && resp.status === 200) storedRange = null;
+                if (suffix && cr) storedRange = `bytes=${cr.start}-${cr.end}`;
+                this._storeCache(bucket, storedRange, record);
               } else if (
                 resp.status === 412 ||
                 (record.validator &&
-                  this._urlVersion.has(url) &&
-                  this._urlVersion.get(url) !== record.validator)
+                  this._urlVersion.has(bucket) &&
+                  this._urlVersion.get(bucket) !== record.validator)
               ) {
-                this.invalidateUrl(url);
+                this._explicitlyInvalidateBucket(bucket);
               }
             }
           }
@@ -1239,27 +1300,8 @@ export class SharedFetchPool {
     });
   }
 
-  _findCoveringInFlightSpan(url, explicitRange, gen, ifMatch, ifUnmodifiedSince) {
-    const set = this._inFlightSpans.get(url);
-    if (!set || set.size === 0) return null;
-    for (const s of set) {
-      if (
-        s.flight?.joinable &&
-        s.dispatchGen === gen &&
-        s.ifMatch === ifMatch &&
-        s.ifUnmodifiedSince === ifUnmodifiedSince &&
-        s.start <= explicitRange.start &&
-        explicitRange.end <= s.end
-      ) {
-        return s;
-      }
-    }
-    return null;
-  }
-
   _joinInFlightSpan(spanRec, explicitRange, signal) {
     if (signal?.aborted) return Promise.reject(makeAbortError());
-    this._stats.inFlightSubrangeHits += 1;
     const len = explicitRange.end - explicitRange.start + 1;
     const relStart = explicitRange.start - spanRec.start;
     const relEnd = relStart + len;
@@ -1361,12 +1403,7 @@ export class SharedFetchPool {
     this._inFlight.set(flight.flightKey, flight);
     if (flight.reloadKey !== null) this._inFlightReloads.set(flight.reloadKey, flight);
     if (flight.spanRec) {
-      let set = this._inFlightSpans.get(flight.url);
-      if (!set) {
-        set = new Set();
-        this._inFlightSpans.set(flight.url, set);
-      }
-      set.add(flight.spanRec);
+      insertSpan(this._inFlightSpans, flight.spanRec.key, flight.spanRec);
     }
     this._incOrigin(this._originFlights, flight.origin);
   }
@@ -1382,11 +1419,7 @@ export class SharedFetchPool {
       this._inFlightReloads.delete(flight.reloadKey);
     }
     if (flight.spanRec) {
-      const set = this._inFlightSpans.get(flight.url);
-      if (set) {
-        set.delete(flight.spanRec);
-        if (set.size === 0) this._inFlightSpans.delete(flight.url);
-      }
+      removeSpan(this._inFlightSpans, flight.spanRec.key, flight.spanRec);
     }
     this._decOrigin(this._originFlights, flight.origin);
     this._notifySlotFreed(flight.origin);
@@ -1400,6 +1433,7 @@ export class SharedFetchPool {
     this._urlInvalidationGen.clear();
     this._cache.clear();
     this._urlSpans.clear();
+    this._totalSize.clear();
     this._urlVersion.clear();
     this._noStrongEtagUrls.clear();
     this._preflightWarm.clear();
@@ -1828,11 +1862,11 @@ export class SharedFetchPool {
     }
   }
 
-  _fetchViaAdaptiveCoalescer(url, range, reqHeaders, ifMatch, ifUnmodifiedSince, cacheMode, signal) {
+  _fetchViaAdaptiveCoalescer(request, range, reqHeaders, ifMatch, ifUnmodifiedSince, cacheMode, signal) {
     if (signal?.aborted) return Promise.reject(makeAbortError());
     const cfg = this._adaptiveCoalesce;
     if (!this._adaptiveGroups) this._adaptiveGroups = new Map();
-    const gkey = `${url}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}`;
+    const gkey = `${request.bucket}\0${ifMatch || ''}\0${ifUnmodifiedSince || ''}`;
 
     return new Promise((resolve, reject) => {
       const len = range.end - range.start + 1;
@@ -1868,7 +1902,7 @@ export class SharedFetchPool {
       if (!group) {
         group = {
           gkey,
-          url,
+          ...request,
           reqHeaders,
           ifMatch,
           ifUnmodifiedSince,
@@ -1983,7 +2017,7 @@ export class SharedFetchPool {
       }
     }
     const minParallelBytes = cfg.minParallelSpanBytes ?? 256 * 1024;
-    const balanceSpans = cfg.balanceSpans !== false && !this._noStrongEtagUrls.has(group.url);
+    const balanceSpans = cfg.balanceSpans !== false && !this._noStrongEtagUrls.has(group.bucket);
     const spans = [];
 
     // Pass 1: Always deduplicate strictly overlapping/contained ranges, and coalesce
@@ -2051,7 +2085,7 @@ export class SharedFetchPool {
       for (const it of span.items) {
         if (it.aborted || it.signal?.aborted) continue;
         const cached = this._lookupCache(
-          group.url,
+          group.bucket,
           `bytes=${it.start}-${it.end}`,
           { start: it.start, end: it.end },
           group.ifMatch,
@@ -2241,10 +2275,12 @@ export class SharedFetchPool {
         if (acc.settled) return;
         acc.settled = true;
         abortOtherParts();
-        if (isMismatch) this._invalidateUrl(group.url);
+        if (isMismatch) this._invalidateBucket(group.bucket);
         const fbHdrs = new Headers(group.reqHeaders);
         fbHdrs.set('Range', `bytes=${it.start}-${it.end}`);
         this.fetch(group.url, {
+          credentials: group.credentials,
+          mode: group.mode,
           method: 'GET',
           headers: fbHdrs,
           cache: isMismatch ? 'reload' : group.cacheMode,
@@ -2333,7 +2369,7 @@ export class SharedFetchPool {
           // Only a matching strong ETag proves split responses are byte-identical;
           // without one, remember the URL and fall back to a plain single GET.
           if (!strongEtag) {
-            this._noStrongEtagUrls.add(group.url);
+            this._noStrongEtagUrls.add(group.bucket);
             fallbackSingleFetch(false);
             return;
           }
@@ -2469,6 +2505,8 @@ export class SharedFetchPool {
     };
 
     this.fetch(group.url, {
+      credentials: group.credentials,
+      mode: group.mode,
       method: 'GET',
       headers: hdrs,
       cache: group.cacheMode,

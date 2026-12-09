@@ -148,7 +148,7 @@ class WorkerClient {
   }
 
   async _handleProxyFetch(msg) {
-    const { fetchId, url, method, headers, cache } = msg;
+    const { fetchId, url, method, headers, cache, credentials, mode } = msg;
     const safeCache = sanitizeCacheMode(cache);
     const ac = new AbortController();
     this.fetchControllers.set(fetchId, ac);
@@ -157,6 +157,8 @@ class WorkerClient {
         method,
         headers,
         ...(safeCache && safeCache !== 'default' ? { cache: safeCache } : {}),
+        ...(credentials ? { credentials } : {}),
+        ...(mode ? { mode } : {}),
         signal: ac.signal,
       });
       const body = await resp.arrayBuffer();
@@ -1622,6 +1624,9 @@ export class CogzillaWorkerPool {
         acc.cache_hits += s.cache_hits || 0;
         acc.cache_misses += s.cache_misses || 0;
         acc.remote_bytes_fetched += s.remote_bytes_fetched || 0;
+        acc.compressed_cache_bytes += s.compressed_cache_bytes || 0;
+        acc.compressed_cache_cap += s.compressed_cache_cap || 0;
+        acc.compressed_cache_hits += s.compressed_cache_hits || 0;
         acc.memory_bytes += s.memory_bytes || 0;
         return acc;
       },
@@ -1630,6 +1635,9 @@ export class CogzillaWorkerPool {
         cache_hits: 0,
         cache_misses: 0,
         remote_bytes_fetched: 0,
+        compressed_cache_bytes: 0,
+        compressed_cache_cap: 0,
+        compressed_cache_hits: 0,
         memory_bytes: 0,
       },
     );
@@ -1641,6 +1649,9 @@ export class CogzillaWorkerPool {
         cache_hits: workers.cache_hits,
         cache_misses: workers.cache_misses,
         remote_bytes_fetched: workers.remote_bytes_fetched,
+        compressed_cache_bytes: workers.compressed_cache_bytes,
+        compressed_cache_cap: workers.compressed_cache_cap,
+        compressed_cache_hits: workers.compressed_cache_hits,
         memory_bytes: workers.memory_bytes,
         worker_cache_hits: workers.cache_hits,
         worker_cache_misses: workers.cache_misses,
@@ -1656,6 +1667,9 @@ export class CogzillaWorkerPool {
       cache_hits: workers.cache_hits + brokerHits,
       cache_misses: Math.max(0, workers.cache_misses - brokerHits),
       remote_bytes_fetched: Math.max(0, workers.remote_bytes_fetched - brokerBytesSaved),
+      compressed_cache_bytes: workers.compressed_cache_bytes,
+      compressed_cache_cap: workers.compressed_cache_cap,
+      compressed_cache_hits: workers.compressed_cache_hits,
       memory_bytes: workers.memory_bytes,
       worker_cache_hits: workers.cache_hits,
       worker_cache_misses: workers.cache_misses,
@@ -1828,6 +1842,9 @@ export async function createCogzillaEngine(opts = {}) {
           cache_hits: s.cache_hits,
           cache_misses: s.cache_misses,
           remote_bytes_fetched: s.remote_bytes_fetched,
+          compressed_cache_bytes: s.compressed_cache_bytes ?? 0,
+          compressed_cache_cap: s.compressed_cache_cap ?? 0,
+          compressed_cache_hits: s.compressed_cache_hits ?? 0,
           memory_bytes: 0,
           worker_cache_hits: s.cache_hits,
           worker_cache_misses: s.cache_misses,
