@@ -341,7 +341,8 @@ pub use cogzilla_catalog::zones;
 pub use cogzilla_catalog::zones_parquet::wkb_to_zone_geometry;
 #[cfg(feature = "zonal")]
 pub use cogzilla_zonal::{
-    BurnMerge, BurnMode, BurnedLabels, MAX_POLYGON_VERTICES, PolygonMask, StatsOptions, ZonalError,
+    BurnMerge, BurnMode, BurnedLabels, MAX_POLYGON_VERTICES, PolygonMask, PolygonMaskCrsExt,
+    StatsOptions, ZonalError, ZonalErrorExt,
     burn_zones_to_grid, compute_f32_band_stats, extract_geojson_crs, quantile_linear_type7_f32,
     zone_value_to_json,
 };

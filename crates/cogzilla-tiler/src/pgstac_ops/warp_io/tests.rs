@@ -1,3 +1,4 @@
+use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_raster::SampleType;

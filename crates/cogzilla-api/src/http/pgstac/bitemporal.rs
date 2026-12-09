@@ -1,5 +1,6 @@
 //! Dual/multi-window temporal mosaic composite differencing (#800).
 
+use cogzilla_tiler::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use bytes::Bytes;

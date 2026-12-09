@@ -1,3 +1,4 @@
+use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
@@ -232,7 +233,7 @@ fn rectilinear_uneven_axes_diagonal_line_lengths_and_per_cell_weights() {
     let opts = StatsOptions::default();
     let st = compute_typed_weighted_band_stats(
         &pixels,
-        &zone.weighted_params(true, "b1", &opts),
+        &zone.weighted_params(true, "b1", &opts.core()),
     );
     let expected_mean = 0.05 * 10.0 + 0.20 * 20.0 + 0.30 * 30.0 + 0.20 * 40.0 + 0.25 * 50.0;
     assert!(

@@ -1,3 +1,4 @@
+use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
 use std::collections::BTreeMap;
 use cogzilla_io::MemoryByteStore;

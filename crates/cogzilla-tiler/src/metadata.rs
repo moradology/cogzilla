@@ -1,5 +1,6 @@
 //! COG dataset metadata, GeoJSON feature, and structural validation builders.
 
+use cogzilla_proj::{CrsZoomExt, RpcZoomExt};
 use cogzilla_io::OpenedCog;
 use cogzilla_tiff::PlanarConfig;
 

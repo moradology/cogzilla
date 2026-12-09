@@ -2,7 +2,7 @@
 //! Auto-generated from `morecantile` so every matrix's `scaleDenominator`, `cellSize`,
 //! `pointOfOrigin`, `matrixWidth`, and `matrixHeight` matches TiTiler bit-for-bit.
 
-use cogzilla_proj::CrsModel;
+use cogzilla_proj::{CrsModel, CrsZoomExt};
 use cogzilla_proj::crs::EdgeBoundsAcc;
 use cogzilla_raster::{Affine2D, LonSpan, TileCoord};
 

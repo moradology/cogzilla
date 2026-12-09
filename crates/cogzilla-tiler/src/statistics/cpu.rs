@@ -156,7 +156,7 @@ impl StatsTileSampler<'_> {
             let xs = &xs_all[tx as usize];
             let ys = &ys_all[ty as usize];
             if !xs.is_empty() && !ys.is_empty() {
-                let _ = acc.push_tile_coords(&band.data, tw, xs, ys, transform);
+                let _ = acc.push_tile_coords(&cogzilla_zonal::band_data(&band.data), tw, xs, ys, transform);
             }
         } else if self.step > 1 {
             let x0_tile = (tx * self.ifd.tile_width) as usize;
@@ -174,7 +174,7 @@ impl StatsTileSampler<'_> {
                 None => None,
             };
             let _ = acc.push_tile_strided_with(
-                &band.data,
+                &cogzilla_zonal::band_data(&band.data),
                 TileStrideWindow {
                     tile_width: tw,
                     x_max,
@@ -188,10 +188,10 @@ impl StatsTileSampler<'_> {
             );
         } else if let Some(masks) = self.tile_masks {
             if let Some(ref mask_bits) = masks[ti] {
-                let _ = acc.push_tile_masked(&band.data, tw, x_max, y_max, mask_bits, transform);
+                let _ = acc.push_tile_masked(&cogzilla_zonal::band_data(&band.data), tw, x_max, y_max, mask_bits, transform);
             }
         } else {
-            let _ = acc.push_tile_unmasked(&band.data, tw, x_max, y_max, transform);
+            let _ = acc.push_tile_unmasked(&cogzilla_zonal::band_data(&band.data), tw, x_max, y_max, transform);
         }
     }
 }
@@ -366,8 +366,8 @@ pub(super) fn compute_statistics_checked(
                         )
                         .and_then(crate::gpu::GpuBboxResult::into_stats)?;
                     let bname = format!("b{}", b + 1);
-                    let dtype = HistDtype::for_sample_type(ifd.sample_type, unscale);
-                    Some((bname.clone(), gpu_band_stats_to_json(&gs, total_pixels, &bname, opts, dtype, None)?))
+                    let dtype = cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale);
+                    Some((bname.clone(), gpu_band_stats_to_json(&gs, total_pixels, &bname, &opts.core(), dtype, None)?))
                 }) {
                     return Ok(gpu_val);
                 }
@@ -380,7 +380,7 @@ pub(super) fn compute_statistics_checked(
             if unscale && band_unscale_needs_f64(cog, b) {
                 BandStatsAcc::Floats64(Vec::with_capacity(denom_pixels))
             } else {
-                BandStatsAcc::for_sample_type(ifd.sample_type, denom_pixels)
+                cogzilla_zonal::band_stats_acc_for(ifd.sample_type, denom_pixels)
             }
         })
         .collect();
@@ -444,7 +444,7 @@ pub(super) fn compute_statistics_checked(
         let val = finalize_acc_with_optional_gpu(
             acc,
             gpu,
-            HistDtype::for_sample_type(ifd.sample_type, unscale),
+            cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale),
             &BandStatsFinalize {
                 denom_pixels,
                 unscale,
@@ -452,7 +452,7 @@ pub(super) fn compute_statistics_checked(
                 offset: cog.index.band_offset_f64(b),
                 nodata_override,
                 description: &bname,
-                opts,
+                opts: &opts.core(),
                 dtype: Some(band_hist_dtype(
                     ifd.sample_type,
                     unscale,

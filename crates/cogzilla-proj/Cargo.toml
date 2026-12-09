@@ -5,20 +5,19 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Zero-unsafe coordinate reference system (CRS), EPSG, ellipsoid, geodesic, Web Mercator, and RPC projection engine"
+description = "Cogzilla CoordPlan / TMS zoom-range layer over the external pure-proj CRS, EPSG, geodesic, and RPC engine"
 readme = "README.md"
 keywords = ["gis", "crs", "epsg", "projection", "geodesic"]
 categories = ["science::geo", "mathematics", "algorithms"]
 
 [features]
-# PROJJSON parameter/identifier extraction (needs serde_json).
-projjson = ["dep:serde_json"]
+# PROJJSON parameter/identifier extraction (forwarded to pure-proj).
+projjson = ["pure-proj/projjson"]
 
 [dependencies]
 cogzilla-raster.workspace = true
 cogzilla-rt.workspace = true
-serde_json = { workspace = true, optional = true }
-thiserror.workspace = true
+pure-proj.workspace = true
 
 [lints]
 workspace = true

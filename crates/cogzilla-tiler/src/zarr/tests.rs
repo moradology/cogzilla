@@ -1,3 +1,4 @@
+use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
 #[cfg(feature = "zonal")]
 use crate::plan::DatasetStatsOpts;

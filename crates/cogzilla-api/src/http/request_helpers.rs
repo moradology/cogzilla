@@ -1,4 +1,5 @@
 
+use cogzilla_tiler::PolygonMaskCrsExt;
 use cogzilla_tiler::hash::fnv1a64;
 use cogzilla_tiler::TileCoord;
 use bytes::Bytes;
@@ -424,7 +425,7 @@ fn wrap_feature_error(idx: usize, feat: &serde_json::Value, err: TilerError) -> 
     };
     match err {
         TilerError::BadRequest(msg) => TilerError::BadRequest(format!("{prefix}: {msg}")),
-        TilerError::Zonal(e) if e.kind() == cogzilla_tiler::ErrorKind::InvalidInput => {
+        TilerError::Zonal(e) if cogzilla_tiler::ZonalErrorExt::error_kind(&e) == cogzilla_tiler::ErrorKind::InvalidInput => {
             TilerError::BadRequest(format!("{prefix}: {e}"))
         }
         other => other,

@@ -940,8 +940,7 @@ version = "0.15.0"
 dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
- "serde_json",
- "thiserror 2.0.21",
+ "pure-proj",
 ]
 
 [[package]]
@@ -967,6 +966,7 @@ dependencies = [
 name = "cogzilla-raster"
 version = "0.15.0"
 dependencies = [
+ "pure-proj",
  "serde_json",
 ]
 
@@ -1116,8 +1116,8 @@ dependencies = [
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
+ "exactcover",
  "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1451,6 +1451,15 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "exactcover"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#a50a6ab37c24dba4b1ef5e754424c42bf4887e8a"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3285,6 +3294,15 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
+]
+
+[[package]]
+name = "pure-proj"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?branch=main#aea65653780b477cc7c50001bcb7c74ae7ae1fae"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

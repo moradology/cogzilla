@@ -7,6 +7,7 @@ pub(crate) mod dem;
 mod encode;
 pub(crate) mod pansharpen;
 
+use cogzilla_zonal::PolygonMaskCrsExt;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -954,7 +955,7 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
     let halo_poly_keep: Option<Vec<bool>> = None;
     #[cfg(feature = "zonal")]
     let halo_poly_keep = (any_halo > 0)
-        .then(|| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)))
+        .then(|| poly_mask.map(|pm| pm.rasterize_all_touched_in_crs(w, h, eff_bbox, eff_crs)))
         .flatten();
 
     // Reserve aggregate working memory once at the request level before per-asset sub-renders
@@ -1023,7 +1024,7 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
         let mut coh = coh;
         #[cfg(feature = "zonal")]
         if let Some(pm) = poly_mask {
-            apply_bool_mask_nan(&mut coh, &pm.rasterize_all_touched(w, h, eff_bbox, eff_crs));
+            apply_bool_mask_nan(&mut coh, &pm.rasterize_all_touched_in_crs(w, h, eff_bbox, eff_crs));
         }
         planes.push((0, coh));
     } else {

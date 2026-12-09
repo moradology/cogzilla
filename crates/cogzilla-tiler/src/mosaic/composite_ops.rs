@@ -1,5 +1,6 @@
 //! Mosaic bbox compositing and folded zonal/global statistics helpers.
 
+use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -519,7 +520,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         if method == Selection::Count
             && let Some(mask) = poly_mask
         {
-            let kept = mask.rasterize_all_touched(out_w as usize, out_h as usize, bbox, dst_crs);
+            let kept = mask.rasterize_all_touched_in_crs(out_w as usize, out_h as usize, bbox, dst_crs);
             for (v, &inside) in vals_f64.iter_mut().zip(&kept) {
                 if !inside {
                     *v = f64::NAN;
@@ -552,7 +553,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         if method == Selection::Count
             && let Some(mask) = poly_mask
         {
-            let kept = mask.rasterize_all_touched(out_w as usize, out_h as usize, bbox, dst_crs);
+            let kept = mask.rasterize_all_touched_in_crs(out_w as usize, out_h as usize, bbox, dst_crs);
             for (v, &inside) in combined.iter_mut().zip(&kept) {
                 if !inside {
                     *v = f32::NAN;
@@ -683,7 +684,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         let mut exact_opts = stats_opts.clone();
         if exact_opts.hist_dtype.is_none() {
             let band_dtype =
-                HistDtype::for_sample_type(opened[0].1.index.full_res().sample_type, opts.unscale);
+                cogzilla_zonal::hist_dtype_for(opened[0].1.index.full_res().sample_type, opts.unscale);
             exact_opts.hist_dtype = Some(if method == Selection::Count {
                 HistDtype::Float64
             } else {
@@ -978,7 +979,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     if eff_opts.hist_dtype.is_none()
         && let Some(st) = first_sample_type
     {
-        let band_dtype = HistDtype::for_sample_type(st, opts.unscale);
+        let band_dtype = cogzilla_zonal::hist_dtype_for(st, opts.unscale);
         eff_opts.hist_dtype = Some(if method == Selection::Count {
             HistDtype::Float64
         } else if let Some(expr) = opts.expr_raw {
@@ -1177,7 +1178,7 @@ fn build_empty_mosaic_stats_json(
     if eff_opts.hist_dtype.is_none()
         && let Some(st) = first_sample_type
     {
-        let band_dtype = HistDtype::for_sample_type(st, opts.unscale);
+        let band_dtype = cogzilla_zonal::hist_dtype_for(st, opts.unscale);
         eff_opts.hist_dtype = Some(if method == Selection::Count {
             HistDtype::Float64
         } else if let Some(expr) = opts.expr_raw {

@@ -3,6 +3,7 @@
 //!
 //! Polygon statistics use [`crate::CoverageModel::ExactAreaFraction`].
 
+use cogzilla_zonal::PixelAreaModelCrsExt;
 use std::sync::Arc;
 
 use cogzilla_codec::DecodedTile;
@@ -428,7 +429,7 @@ impl ExactGeomContext {
         })
     }
 
-    fn weighted_params<'a>(&'a self, desc: &'a str, opts: &'a StatsOptions) -> WeightedStatsParams<'a> {
+    fn weighted_params<'a>(&'a self, desc: &'a str, opts: &'a cogzilla_zonal::CoreStatsOptions) -> WeightedStatsParams<'a> {
         WeightedStatsParams {
             cov: &self.cov,
             win_w: self.win_w,
@@ -441,11 +442,11 @@ impl ExactGeomContext {
     }
 
     pub(crate) fn stats_for_plane(&self, pixels: &[f32], desc: &str, opts: &StatsOptions) -> serde_json::Value {
-        compute_typed_weighted_band_stats(pixels, &self.weighted_params(desc, opts))
+        compute_typed_weighted_band_stats(pixels, &self.weighted_params(desc, &opts.core()))
     }
 
     pub(crate) fn stats_for_plane_f64(&self, pixels: &[f64], desc: &str, opts: &StatsOptions) -> serde_json::Value {
-        compute_typed_weighted_f64_band_stats(pixels, &self.weighted_params(desc, opts))
+        compute_typed_weighted_f64_band_stats(pixels, &self.weighted_params(desc, &opts.core()))
     }
 
     pub(crate) fn try_gpu_bands(

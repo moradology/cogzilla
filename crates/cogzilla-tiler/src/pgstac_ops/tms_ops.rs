@@ -9,7 +9,7 @@ use cogzilla_catalog::catalog::CatalogScene;
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::point_expr::Program;
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
-use cogzilla_proj::{CrsModel, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
+use cogzilla_proj::{CrsModel, CrsZoomExt, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
 use cogzilla_raster::Affine2D;
 use cogzilla_tms::{TileMatrixDef, TmsDef};
 use cogzilla_zonal::PolygonMask;

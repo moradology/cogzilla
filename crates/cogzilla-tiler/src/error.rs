@@ -121,13 +121,13 @@ impl TilerError {
         match self {
             Self::Shared(inner) => inner.kind(),
             Self::Io(io) => io.kind(),
-            Self::Proj(p) => p.kind(),
+            Self::Proj(p) => cogzilla_proj::ProjErrorExt::error_kind(p),
             Self::Tms(t) => t.kind(),
             #[cfg(feature = "zarr")]
             Self::Zarr(z) => z.kind(),
             Self::BadRequest(_) => ErrorKind::InvalidInput,
             #[cfg(feature = "polygon-stats")]
-            Self::Zonal(z) => z.kind(),
+            Self::Zonal(z) => cogzilla_zonal::ZonalErrorExt::error_kind(z),
             #[cfg(any(feature = "mosaic", feature = "zones"))]
             Self::Catalog(c) => c.kind(),
             Self::LimitExceeded(_) => ErrorKind::LimitExceeded,

@@ -1,6 +1,7 @@
 //! Vector label burning (`burn_zones`), zonal statistics (`zonal_stats`),
 //! and Arrow C Stream [`PyTable`] (zero `unsafe`).
 
+use cogzilla_tiler::PolygonMaskCrsExt;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 

@@ -58,7 +58,7 @@ pub fn compile_stats_parts(
             c.outputs,
             c.max_ops,
             c.kind
-                .map(|kind| cogzilla_zonal::histogram::HistDtype::for_sample_type(kind, false)),
+                .map(|kind| cogzilla_zonal::hist_dtype_for(kind, false)),
         ),
         None => (parts, ExprProgram::MAX_OPS, None),
     };

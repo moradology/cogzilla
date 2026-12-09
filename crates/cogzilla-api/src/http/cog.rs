@@ -2,6 +2,7 @@
 //! (`DatasetReader`) for tile, bbox, preview, map, point, and bounds queries, delegating
 //! COG analytics, STAC-item assembly, and DEM stats to `cogzilla-tiler`.
 
+use cogzilla_tiler::PolygonMaskCrsExt;
 use cogzilla_tiler::TileCoord;
 use crate::http::{analytics, contours, viewshed};
 use bytes::Bytes;

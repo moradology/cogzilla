@@ -1,5 +1,6 @@
 //! Exact f64 array extraction over bounding boxes with optional orthorectification.
 
+use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -474,7 +475,7 @@ async fn sample_exact_into<S: CogBlockStore>(
         let touched_mask: Option<Vec<bool>> = None;
         #[cfg(feature = "zonal")]
         let touched_mask: Option<Vec<bool>> =
-            poly_mask.map(|pm| pm.rasterize_all_touched(w, h, bbox, dst_crs));
+            poly_mask.map(|pm| pm.rasterize_all_touched_in_crs(w, h, bbox, dst_crs));
         let full = cog.index.full_res();
         let rpc_scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
         let rpc_scale_y = (full.height as f64) / (ifd.height.max(1) as f64);

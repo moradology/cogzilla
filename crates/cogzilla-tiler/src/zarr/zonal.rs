@@ -3,6 +3,7 @@
 //!
 //! Polygon statistics use [`crate::CoverageModel::ExactAreaFraction`].
 
+use cogzilla_zonal::PixelAreaModelCrsExt;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
@@ -346,7 +347,7 @@ impl PreparedZarrZone {
         &'a self,
         area_weighted: bool,
         description: &'a str,
-        opts: &'a StatsOptions,
+        opts: &'a cogzilla_zonal::CoreStatsOptions,
     ) -> WeightedStatsParams<'a> {
         WeightedStatsParams {
             cov: &self.cov,
@@ -586,7 +587,7 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
             }
             compute_typed_weighted_f64_band_stats(
                 &pixels,
-                &zone.weighted_params(area_weighted, var_name, &f64_opts),
+                &zone.weighted_params(area_weighted, var_name, &f64_opts.core()),
             )
         } else {
             let pixels = sample_window_f32(&src, zone.c0, zone.r0, zone.win_w, zone.win_h);
@@ -594,7 +595,7 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
                 Some(if selection.is_temporal() {
                     HistDtype::Float64
                 } else {
-                    HistDtype::for_sample_type(
+                    cogzilla_zonal::hist_dtype_for(
                         var_meta.dtype,
                         unscale && src.scale_offset().is_some(),
                     )
@@ -663,7 +664,7 @@ fn compute_zonal_f32_band_stat(
     }
     Ok(compute_typed_weighted_band_stats(
         pixels,
-        &zone.weighted_params(req.area_weighted, band_name, cpu_opts),
+        &zone.weighted_params(req.area_weighted, band_name, &cpu_opts.core()),
     ))
 }
 
