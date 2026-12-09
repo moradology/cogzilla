@@ -1278,29 +1278,34 @@ impl GpuBackend {
     /// wedged driver costs CPU fallback, not a hang. Prefer [`Self::init_in_background`] where
     /// the caller can start on CPU: it does not wait and never discards a slow init.
     pub fn try_init(slab_cache_bytes: usize) -> Option<Arc<Self>> {
-        if PolicyOverride::from_env() == PolicyOverride::Never {
+        let options = cogzilla_gpu::GpuOptions::from_env();
+        if options.policy == PolicyOverride::Never {
             return None;
         }
-        gpu_init_worker().run_with_timeout(DEFAULT_GPU_INIT_TIMEOUT, Self::init_job(slab_cache_bytes))
+        gpu_init_worker().run_with_timeout(DEFAULT_GPU_INIT_TIMEOUT, Self::init_job(slab_cache_bytes, options))
     }
 
     /// Queue GPU init and return at once. The returned slot is empty until init finishes, then
     /// holds the backend (or stays empty when there is no GPU); nothing is discarded for being
     /// slow.
     pub fn init_in_background(slab_cache_bytes: usize) -> GpuSlot {
-        if PolicyOverride::from_env() == PolicyOverride::Never {
+        let options = cogzilla_gpu::GpuOptions::from_env();
+        if options.policy == PolicyOverride::Never {
             return GpuSlot::none();
         }
-        gpu_init_worker().start(Self::init_job(slab_cache_bytes))
+        gpu_init_worker().start(Self::init_job(slab_cache_bytes, options))
     }
 
     /// Device creation runs on the shared GPU init thread, one at a time (concurrent Vulkan
     /// device creation can deadlock the NVIDIA driver, #2018). Calibration and pipeline builds,
     /// most of the init time, then finish on their own thread, as they did before, so the next
     /// device can start and inits finish as fast as when each engine had its own init thread.
-    fn init_job(slab_cache_bytes: usize) -> impl FnOnce(init::Fill<Arc<Self>>) + Send + 'static {
+    fn init_job(
+        slab_cache_bytes: usize,
+        options: cogzilla_gpu::GpuOptions,
+    ) -> impl FnOnce(init::Fill<Arc<Self>>) + Send + 'static {
         move |fill| {
-            let ctx = match gpu_init_worker().with_device_lifecycle(GpuContext::new_default) {
+            let ctx = match gpu_init_worker().with_device_lifecycle(|| GpuContext::new(options)) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::info!("GPU backend disabled (no hardware adapter): {e}");

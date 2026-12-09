@@ -3,7 +3,7 @@
 //!
 //! Batches concurrent `ByteStore::get_range_validated` misses targeting the same `(uri, validator)`
 //! across neighboring viewport tiles, prunes canceled callers before dispatch, merges
-//! overlapping/adjacent/gap-bounded spans with `cogzilla_io::coalesce_ranges`, streams `206`
+//! overlapping/adjacent/gap-bounded spans with `cogzilla_io::internal::coalesce_ranges`, streams `206`
 //! merged responses via `Response.body` (`ReadableStream`) so each tile wakes as soon as its
 //! sub-range arrives, and aborts a shared in-flight `AbortController` only when its final
 //! consumer cancels.

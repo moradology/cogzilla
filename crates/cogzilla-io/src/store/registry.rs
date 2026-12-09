@@ -224,7 +224,7 @@ pub struct CogStore {
     #[cfg(test)]
     pub(super) gcs_cfg: Option<crate::cloud::GcsConfig>,
     pub metrics: Arc<IoMetrics>,
-    /// Bounded TTL for remote source cache revalidation (`COGZILLA_CACHE_TTL_SECS`, default 5s).
+    /// Bounded TTL for remote source cache revalidation (default 5s).
     pub remote_cache_ttl: Duration,
     /// Monotonic counter incremented whenever any cached source is invalidated or deleted,
     /// allowing downstream caches (e.g. rendered tile cache) to flush stale entries in O(1).

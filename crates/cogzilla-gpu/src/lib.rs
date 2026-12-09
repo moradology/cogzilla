@@ -10,18 +10,17 @@
 //! - [`GpuContext`] & [`GpuAdapterInfo`] — shared `wgpu` device, queue, and selected adapter
 //!   metadata (backend, device type, driver info, unified-memory flag, and
 //!   [`GpuAdapterInfo::is_software`]). Created via [`GpuContext::new`], which blocks on
-//!   adapter/device selection and honors `COGZILLA_GPU_INDEX` unless overridden in [`GpuOptions`].
+//!   adapter/device selection using the supplied [`GpuOptions`].
 //! - **Software-adapter opt-in**: hardware GPU adapters are preferred by default and CPU/software
 //!   rasterizers (such as Mesa Lavapipe / llvmpipe) are excluded unless explicitly enabled via
-//!   [`GpuOptions::allow_software`] or by setting `COGZILLA_ALLOW_SOFTWARE_GPU` to a truthy value
-//!   (`1`, `true`, `yes`).
+//!   [`GpuOptions::allow_software`]. Command-line applications can load settings via [`GpuOptions::from_env`].
 //! - [`GpuCoalescer`] — heterogeneous command-buffer micro-batcher that amortizes GPU submission
 //!   overhead across concurrent single-band, RGB/SAR/pansharpening, band-math ([`expr`]), DEM
 //!   terrain, and speckle-filtering jobs (complemented by [`GpuTileBatcher`] for homogeneous 3D
 //!   batches).
 //! - [`DispatchPolicy`] & [`PolicyOverride`] — startup-calibrated CPU-vs-GPU cost model that
-//!   decides whether a given [`DispatchRequest`] is faster on GPU or CPU, with process-wide
-//!   override via `COGZILLA_GPU_POLICY` (`auto` / `always` / `never`).
+//!   decides whether a given [`DispatchRequest`] is faster on GPU or CPU, with a per-context
+//!   override via [`GpuOptions::policy`].
 //!
 //! ## Modules
 //!

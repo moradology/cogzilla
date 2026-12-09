@@ -65,7 +65,7 @@ impl UrlAllowlist {
         self
     }
 
-    /// Read `COGZILLA_ALLOWED_URL_PREFIXES` and `COGZILLA_ALLOWLIST_RESOLVE_SYMLINKS`
+    /// Read [`ALLOWED_URL_PREFIXES_ENV`] and [`ALLOWLIST_RESOLVE_SYMLINKS_ENV`]
     /// directly from the current process environment (without caching in a `OnceLock`).
     pub fn from_env() -> Self {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -173,7 +173,7 @@ pub use cogzilla_rt::is_local_or_non_remote_uri;
 
 /// Enforce that a child/asset URI referenced from `parent_uri` does not cross from a remote
 /// document into a local filesystem path (`file://`, bare path, `/...`, or non-remote scheme),
-/// and also satisfies `COGZILLA_ALLOWED_URL_PREFIXES` when configured.
+/// and also satisfies the prefix allowlist when configured.
 pub fn check_child_uri_allowed(
     parent_uri: &str,
     child_uri: &str,
@@ -230,8 +230,7 @@ pub fn matches_any_prefix(prefixes: &[String], uri: &str) -> bool {
     matches_any_prefix_with_opts(prefixes, uri, false)
 }
 
-/// Same as [`matches_any_prefix`], with opt-in symlink canonicalization for local paths
-/// (`COGZILLA_ALLOWLIST_RESOLVE_SYMLINKS=1`).
+/// Same as [`matches_any_prefix`], with opt-in symlink canonicalization for local paths.
 pub(super) fn matches_any_prefix_with_opts(
     prefixes: &[String],
     uri: &str,

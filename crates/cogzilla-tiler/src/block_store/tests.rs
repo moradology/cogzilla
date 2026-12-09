@@ -62,7 +62,7 @@ fn valid_rpc() -> cogzilla_tiff::RpcCoeffs {
 #[test]
 fn next_block_store_cog_id_is_monotonic_and_shares_the_process_counter() {
     let a = next_block_store_cog_id();
-    let b = cogzilla_io::next_dataset_id();
+    let b = cogzilla_io::internal::next_dataset_id();
     let c = next_block_store_cog_id();
     assert!(b > a);
     assert!(c > b);

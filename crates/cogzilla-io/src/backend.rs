@@ -14,9 +14,9 @@ use crate::cloud::{
     parse_gcs_uri,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use crate::error::io_error_from_reqwest;
+pub(crate) use crate::error::io_error_from_reqwest;
 pub use crate::error::{
-    ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator, parse_content_range_total_str,
+    ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator,
     redact_http_url, validate_content_range_headers,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -111,6 +111,7 @@ impl std::fmt::Debug for CogSource {
 
 /// Strip `file://` / `file://localhost` for local paths, or reject any unrecognized `<scheme>://`
 /// URI with [`IoError::InvalidUri`] naming the unsupported scheme and the supported ones.
+#[doc(hidden)]
 pub fn resolve_local_or_reject_scheme(uri: &str) -> Result<&str, IoError> {
     match crate::allowlist::strip_file_uri_prefix(uri) {
         Ok(Some(local)) => return Ok(local),
@@ -160,6 +161,7 @@ pub struct CoalescedSpan {
 
 /// Coalesce nearby byte ranges separated by `<= gap_threshold` bytes (up to `max_span_bytes`)
 /// to minimize HTTP/S3 round trips.
+#[doc(hidden)]
 pub fn coalesce_ranges(
     mut reqs: Vec<TileByteReq>,
     gap_threshold: u64,

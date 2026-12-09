@@ -4024,7 +4024,7 @@ impl GpuCoalescer {
     /// Spawn a new heterogeneous GPU coalescer for `ctx`.
     ///
     /// `coalesce_window_us` controls the maximum time the worker waits to scoop concurrent burst
-    /// arrivals before submitting (overridable via `COGZILLA_GPU_COALESCE_US`). When idle
+    /// arrivals before submitting (overridable via [`crate::GpuOptions::coalesce_us`]). When idle
     /// (`pending_count == 0` and no recent burst), isolated requests dispatch with **0 µs** wait.
     pub fn new(ctx: &GpuContext, max_batch: usize, coalesce_window_us: u64) -> Self {
         let jpeg_pipeline = Arc::new(JpegDctPipeline::new(&ctx.device));
@@ -4049,22 +4049,10 @@ impl GpuCoalescer {
         stats_pipeline: Arc<StatsPipeline>,
     ) -> Self {
         let max_batch = max_batch.clamp(1, 64);
-        let env_us = std::env::var("COGZILLA_GPU_COALESCE_US")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok());
-        let window = Duration::from_micros(env_us.unwrap_or(coalesce_window_us));
+        let window = Duration::from_micros(ctx.options.coalesce_us.unwrap_or(coalesce_window_us));
         let default_depth = if ctx.info.unified_memory { 2 } else { 3 };
-        let ring_depth = std::env::var("COGZILLA_GPU_RING_DEPTH")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(default_depth)
-            .clamp(1, 4);
-
-        let max_pending = std::env::var("COGZILLA_GPU_MAX_QUEUED")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(4096)
-            .max(max_batch);
+        let ring_depth = ctx.options.ring_depth.unwrap_or(default_depth).clamp(1, 4);
+        let max_pending = ctx.options.max_queued.unwrap_or(4096).max(max_batch);
         let limits = ctx.device.limits();
         let max_slot_storage_bytes =
             (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);

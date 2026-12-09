@@ -104,18 +104,16 @@ pub struct OriginPermitWaitSnapshot {
     pub timeouts: [u64; 3],
 }
 
-/// Default per-origin maximum concurrent upstream fetches (`COGZILLA_MAX_UPSTREAM_FETCHES`).
+/// Default per-origin maximum concurrent upstream fetches.
 pub const DEFAULT_UPSTREAM_MAX_FETCHES: usize = 64;
 /// Default per-origin minimum concurrent upstream fetches (AIMD floor).
 pub const DEFAULT_UPSTREAM_MIN_FETCHES: usize = 4;
-/// Default maximum number of distinct upstream origins tracked in [`OriginLimiterPool`]
-/// (`COGZILLA_MAX_UPSTREAM_ORIGINS`).
+/// Default maximum number of distinct upstream origins tracked in [`OriginLimiterPool`].
 pub const DEFAULT_UPSTREAM_MAX_ORIGINS: usize = 1024;
-/// Default maximum seconds to wait for a per-origin concurrency permit
-/// (`COGZILLA_UPSTREAM_PERMIT_TIMEOUT_SECS`).
+/// Default maximum seconds to wait for a per-origin concurrency permit.
 pub const DEFAULT_UPSTREAM_PERMIT_TIMEOUT_SECS: u64 = 30;
 /// Default total wall-clock deadline in seconds for an upstream fetch including retries and body
-/// streaming (`COGZILLA_UPSTREAM_FETCH_DEADLINE_SECS`).
+/// streaming.
 pub const DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS: u64 = 60;
 
 fn parse_env_positive_usize(key: &str, default: usize) -> usize {
@@ -252,9 +250,7 @@ impl AimdLimiter {
         self
     }
 
-    /// Construct from `COGZILLA_MAX_UPSTREAM_FETCHES` (default `64`, floor `4`),
-    /// `COGZILLA_UPSTREAM_PERMIT_TIMEOUT_SECS` (default `30`), and
-    /// `COGZILLA_UPSTREAM_FETCH_DEADLINE_SECS` (default `60`).
+    /// Read concurrency, permit timeout and fetch deadline settings from the environment.
     pub fn from_env() -> Self {
         let max_limit = parse_env_positive_usize(
             "COGZILLA_MAX_UPSTREAM_FETCHES",
@@ -616,8 +612,7 @@ impl OriginLimiterPool {
         self
     }
 
-    /// Construct from `COGZILLA_MAX_UPSTREAM_FETCHES`, `COGZILLA_MAX_UPSTREAM_ORIGINS`,
-    /// `COGZILLA_UPSTREAM_PERMIT_TIMEOUT_SECS`, and `COGZILLA_UPSTREAM_FETCH_DEADLINE_SECS`.
+    /// Read per-origin concurrency limits, pool capacity and timeouts from the environment.
     pub fn from_env() -> Self {
         let max_limit = parse_env_positive_usize(
             "COGZILLA_MAX_UPSTREAM_FETCHES",

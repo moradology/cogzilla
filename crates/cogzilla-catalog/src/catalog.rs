@@ -1,3 +1,7 @@
+#![warn(missing_docs)]
+
+//! Spatial scene queries and in-memory STAC and MosaicJSON indexes.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -16,6 +20,7 @@ const WORLD_SPAN: f64 = ORIGIN_SHIFT * 2.0;
 /// A single scene footprint in a spatial mosaic catalog.
 #[derive(Debug, Clone)]
 pub struct SceneEntry {
+    /// URI of the raster to open.
     pub uri: String,
     /// `[min_x, min_y, max_x, max_y]` in EPSG:3857 meters.
     pub bbox_3857: [f64; 4],
@@ -26,9 +31,13 @@ pub struct SceneEntry {
 /// Multi-asset STAC scene returned by [`SceneCatalog::query_scenes_3857_async`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogScene {
+    /// STAC item identifier, when supplied by the catalog.
     pub id: Option<String>,
+    /// STAC collection identifier, when known.
     pub collection: Option<String>,
+    /// Geographic bounds in west, south, east, north order.
     pub bbox_wgs84: Option<[f64; 4]>,
+    /// Resolved asset hrefs keyed by STAC asset name.
     pub assets: BTreeMap<String, String>,
 }
 
@@ -309,6 +318,7 @@ impl CatalogScene {
         Some(out)
     }
 
+    /// Choose the preferred raster asset using the catalog asset priority order.
     pub fn primary_href(&self) -> Option<&str> {
         let entries: Vec<(&str, &str, Option<&str>)> = self
             .assets
@@ -322,6 +332,7 @@ impl CatalogScene {
 /// Dynamic query options passed to [`SceneCatalog::query_scenes_3857_async`].
 #[derive(Debug, Clone, Default)]
 pub struct CatalogQuery {
+    /// Query bounds in Web Mercator meters, ordered west, south, east, north.
     pub bbox_3857: [f64; 4],
     /// Optional exact WGS84 `[west, south, east, north]` (degrees) query bounds.
     ///
@@ -330,13 +341,21 @@ pub struct CatalogQuery {
     /// reverse-projecting `bbox_3857`, avoiding Web Mercator's `±85.051129°` latitude clamp
     /// on polar requests. Catalogs indexed in EPSG:3857 continue to use `bbox_3857`.
     pub wgs84_bbox: Option<[f64; 4]>,
+    /// Optional pixel grid for footprint coverage tests.
     pub grid: Option<crate::coverage::SampleGrid>,
+    /// Requested STAC asset keys in band order.
     pub assets: Vec<String>,
+    /// Acquisition instant or interval in STAC datetime syntax.
     pub datetime: Option<String>,
+    /// Collection identifiers to include. An empty list accepts any collection.
     pub collections: Vec<String>,
+    /// Optional CQL2 predicate.
     pub filter: Option<String>,
+    /// Language used to encode the filter.
     pub filter_lang: Option<String>,
+    /// Optional upper bound on the number of scenes returned.
     pub scan_limit: Option<usize>,
+    /// Optional datetime ordering (true for descending).
     pub sort_by_datetime: Option<bool>,
     /// Whether the catalog may skip scenes that add no new spatial coverage and
     /// early-exit once the query footprint is 100% covered.
@@ -450,14 +469,17 @@ pub trait SceneCatalog: Send + Sync {
         None
     }
 
+    /// Lowest advertised tile zoom.
     fn minzoom(&self) -> u8 {
         0
     }
 
+    /// Highest advertised tile zoom.
     fn maxzoom(&self) -> u8 {
         24
     }
 
+    /// Catalog document version string.
     fn doc_version(&self) -> &str {
         "1.0.0"
     }
@@ -468,14 +490,17 @@ pub trait SceneCatalog: Send + Sync {
         0
     }
 
+    /// Named assets available for selection.
     fn asset_names(&self) -> Vec<String> {
         Vec::new()
     }
 
+    /// Whether the catalog can resolve a scene by STAC asset name.
     fn supports_named_assets(&self) -> bool {
         false
     }
 
+    /// Describe the catalog bounds, tiling scheme and indexed scene count.
     fn info_json(&self) -> serde_json::Value {
         serde_json::json!({
             "bounds": self.bounds_wgs84(),
@@ -492,6 +517,7 @@ pub trait SceneCatalog: Send + Sync {
     /// Total number of indexed scenes.
     fn len(&self) -> usize;
 
+    /// Whether the index contains any scenes.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -602,12 +628,6 @@ impl FlatGrid {
     }
 }
 
-/// High-speed two-tier CSR spatial grid index in EPSG:3857.
-///
-/// Scenes are sorted once at construction time by descending `priority`, so scene index
-/// `0..len` directly encodes priority order. Small/medium scenes go into a `256×256` fine
-/// CSR grid, larger scenes into a `32×32` coarse CSR grid, and global scenes into an
-/// overflow list. Typical tile queries touch 1 fine cell + 1 coarse cell in `< 1 µs`.
 static NEXT_CACHE_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
@@ -619,6 +639,12 @@ pub(crate) fn next_cache_generation() -> u64 {
 type NamedAssetMap = BTreeMap<String, String>;
 type TimedAssetEntry = (SceneEntry, Option<(i128, i128)>, Option<NamedAssetMap>);
 
+/// High-speed two-tier CSR spatial grid index in EPSG:3857.
+///
+/// Scenes are sorted once at construction time by descending `priority`, so scene index
+/// `0..len` directly encodes priority order. Small/medium scenes go into a `256×256` fine
+/// CSR grid, larger scenes into a `32×32` coarse CSR grid, and global scenes into an
+/// overflow list. Typical tile queries touch 1 fine cell + 1 coarse cell in `< 1 µs`.
 pub struct InMemoryCatalog {
     uris: Vec<String>,
     named_assets: Vec<Option<NamedAssetMap>>,
@@ -650,11 +676,13 @@ fn utc_ns_to_priority(ns: i128) -> i64 {
 }
 
 impl InMemoryCatalog {
+    /// Index scene footprints by bounding box and descending priority. Equal priorities retain input order.
     pub fn new(entries: Vec<SceneEntry>) -> Self {
         let with_dt = entries.into_iter().map(|e| (e, None)).collect();
         Self::new_with_datetimes(with_dt)
     }
 
+    /// Index scenes with optional acquisition intervals in Unix epoch nanoseconds.
     pub fn new_with_datetimes(entries: Vec<(SceneEntry, Option<(i128, i128)>)>) -> Self {
         let with_assets = entries.into_iter().map(|(e, dt)| (e, dt, None)).collect();
         Self::new_with_datetimes_and_assets(with_assets)
@@ -862,6 +890,7 @@ impl InMemoryCatalog {
         ))
     }
 
+    /// Read and index a local scene catalog document.
     pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, crate::CatalogError> {
         let raw = std::fs::read_to_string(path.as_ref()).map_err(|e| {
             crate::CatalogError::Io(cogzilla_io::IoError::Fs(std::io::Error::new(
@@ -1165,13 +1194,21 @@ pub fn tile_to_quadkey(z: u8, x: u32, y: u32) -> String {
 /// Implements [`SceneCatalog`] so MosaicJSON documents can be queried through the same
 /// spatial catalog interface as STAC and in-memory catalogs.
 pub struct MosaicJsonCatalog {
+    /// MosaicJSON format version.
     pub version: String,
+    /// Version of the mosaic document.
     pub doc_version: String,
+    /// Optional display name.
     pub name: Option<String>,
+    /// Minimum advertised tile zoom.
     pub minzoom: u8,
+    /// Maximum advertised tile zoom.
     pub maxzoom: u8,
+    /// Zoom level used to index assets by quadkey.
     pub quadkey_zoom: u8,
+    /// WGS84 bounding box in west, south, east, north order.
     pub bounds: [f64; 4],
+    /// Original parsed MosaicJSON document.
     pub raw_json: serde_json::Value,
     tiles: HashMap<String, Vec<String>, FastHasher>,
     instance_id: u64,
@@ -1204,6 +1241,7 @@ fn apply_asset_prefix(prefix: &str, asset: &str) -> String {
 }
 
 impl MosaicJsonCatalog {
+    /// Parse a MosaicJSON document and index its tile assets.
     pub fn from_json_str(json: &str) -> Result<Self, crate::CatalogError> {
         let val: serde_json::Value = serde_json::from_str(json)
             .map_err(|e| crate::CatalogError::InvalidJson(format!("invalid MosaicJSON: {e}")))?;
@@ -1357,6 +1395,7 @@ impl MosaicJsonCatalog {
         })
     }
 
+    /// Return an example asset URI from a nonempty tile entry.
     pub fn first_asset(&self) -> Option<&str> {
         self.tiles
             .values()
@@ -1382,6 +1421,7 @@ impl MosaicJsonCatalog {
         Ok(())
     }
 
+    /// Describe this mosaic, its bounds and its indexed quadkeys.
     pub fn info_json(&self) -> serde_json::Value {
         let mut quadkeys: Vec<&String> = self.tiles.keys().collect();
         quadkeys.sort();
@@ -1607,6 +1647,7 @@ pub fn load_catalog_json_str_for_uri(
     load_catalog_json_inner(json, Some(parent_uri))
 }
 
+/// Read a local catalog document and select its spatial index implementation.
 pub fn load_catalog_json_file(
     path: impl AsRef<Path>,
 ) -> Result<Arc<dyn SceneCatalog>, crate::CatalogError> {

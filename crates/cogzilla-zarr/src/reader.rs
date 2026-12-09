@@ -899,7 +899,10 @@ impl<'a, T> LazyV3FillProbe<'a, T> {
     }
 }
 
-/// Read all covering chunks for pixel window `[x0..x1, y0..y1]` of a 2-D array.
+/// Low-level read of decoded chunks intersecting a 2-D pixel window. Ends are exclusive
+/// and clipped to the array. An empty intersection returns no blocks.
+/// For contiguous samples use [`crate::ZarrArray::read_window`], optionally after
+/// [`crate::ZarrArray::select_index`] or [`crate::ZarrArray::select_coord`].
 pub async fn read_chunk_window(
     store: &dyn ZarrStore,
     array_prefix: &str,

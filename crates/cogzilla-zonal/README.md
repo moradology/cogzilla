@@ -6,7 +6,7 @@ Pure IO-free compute crate for unweighted and sub-pixel fractional-coverage / el
 
 ## Main Public Entry Points
 
-- **Band & tile statistics**: `BandStats`, `BandStatsAcc`, `BandStatsFinalize`, `TileTransformParams`, `TileStrideWindow`, `StatsOptions`, `compute_f64_band_stats`, `compute_f32_band_stats`, `compute_weighted_step_band_stats`, `quantile_linear_type7`.
+- **Band & tile statistics**: `BandStats`, `BandStatsAcc`, `BandStatsFinalize`, `TileTransformParams`, `TileStrideWindow`, `StatsOptions`, `compute_f64_band_stats`, `compute_f32_band_stats`, `compute_f32_band_stats_typed`, `compute_weighted_step_band_stats`, `quantile_linear_type7`.
 - **Exact polygon & coverage-weighted zonal statistics**: `PolygonMask`, `WeightedStatsParams`, `compute_weighted_band_stats_with_params`, `compute_weighted_f64_band_stats_with_params`, `compute_exact_grid_polygon_stats`, `compute_exact_grid_polygon_stats_in_crs`, `StreamingZonalAcc`.
 - **Histograms**: `BandHistogram`, `Binner`, `AscendingBins` — linear and custom-edge histogram builders.
 - **Zone value types**: `ZoneFeature`, `ZoneGeometry`, `ZoneValue` — pure feature types; the streaming FlatGeobuf/GeoParquet readers live in `cogzilla-catalog::zones`.

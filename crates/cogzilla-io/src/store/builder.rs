@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const DEFAULT_MAX_OPEN_URIS: usize = 4096;
-/// Default remote cache revalidation TTL in seconds (`COGZILLA_CACHE_TTL_SECS`).
+/// Default remote cache revalidation TTL in seconds.
 const DEFAULT_REMOTE_CACHE_TTL_SECS: u64 = 5;
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
@@ -102,7 +102,7 @@ pub(crate) fn apply_custom_ca_certs(
 
 /// Build default outbound HTTP headers from standard GDAL environment variables:
 /// `GDAL_HTTP_BEARER`, `GDAL_HTTP_USERPWD`, `GDAL_HTTP_HEADERS`, and `GDAL_HTTP_HEADER_FILE`.
-/// Only attached when `COGZILLA_ALLOWED_URL_PREFIXES` is explicitly set so credentials can
+/// Only attached when an explicit prefix allowlist is configured so credentials can
 /// never be exfiltrated to arbitrary attacker-controlled origins via SSRF.
 fn build_gdal_http_headers(allowlist: &crate::allowlist::UrlAllowlist) -> reqwest::header::HeaderMap {
     use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
@@ -169,7 +169,7 @@ const DEFAULT_BUILDER_CACHE_MB: usize = 256;
 /// - `cache_mb`: `256` MiB decoded L1 block cache
 /// - `raw_cache_mb`: half of `cache_mb` (compressed L1 raw-block cache)
 /// - `disk_cache`: disabled (`None`)
-/// - `allowlist`: inherited from `COGZILLA_ALLOWED_URL_PREFIXES`
+/// - `allowlist`: loaded by [`crate::UrlAllowlist::from_env`]
 /// - `range_coalescing`: enabled (`true`)
 #[derive(Debug, Clone)]
 pub struct CogStoreBuilder {
@@ -373,12 +373,12 @@ impl CogStore {
         &self.inner.azure_token_cache
     }
 
-    /// Configured maximum number of cached open URIs (`COGZILLA_MAX_OPEN_URIS`, default 4096).
+    /// Configured maximum number of cached open URIs (default 4096).
     pub fn max_open_uris(&self) -> usize {
         self.inner.uri_budget.limit() as usize
     }
 
-    /// Configured remote cache revalidation TTL (`COGZILLA_CACHE_TTL_SECS`, default 5s).
+    /// Configured remote cache revalidation TTL (default 5s).
     pub fn remote_cache_ttl(&self) -> Duration {
         self.remote_cache_ttl
     }

@@ -9,10 +9,15 @@ use crate::context::GpuContext;
 /// Environment variable overriding [`PolicyOverride`].
 pub const GPU_POLICY_ENV: &str = "COGZILLA_GPU_POLICY";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Selection rule for eligible GPU operations.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyOverride {
+    /// Use the calibrated cost estimate.
+    #[default]
     Auto,
+    /// Prefer the GPU for eligible operations.
     Always,
+    /// Always use the CPU.
     Never,
 }
 
@@ -53,7 +58,7 @@ impl PolicyOverride {
     /// [`OnceLock`].
     pub fn global() -> Self {
         static OVERRIDE: OnceLock<PolicyOverride> = OnceLock::new();
-        *OVERRIDE.get_or_init(|| Self::from_lookup(&|k| std::env::var(k).ok()))
+        *OVERRIDE.get_or_init(|| crate::GpuOptions::from_env().policy)
     }
 
     /// Return the process-wide [`PolicyOverride`] cached from `COGZILLA_GPU_POLICY`.
@@ -342,14 +347,17 @@ impl DispatchPolicy {
     pub fn new(profile: GpuProfile) -> Self {
         Self {
             profile,
-            override_mode: PolicyOverride::from_env(),
+            override_mode: PolicyOverride::Auto,
             safety_margin: 1.25,
             max_in_flight: 4,
         }
     }
 
     pub fn calibrate(ctx: &GpuContext) -> Self {
-        Self::new(GpuProfile::calibrate(ctx))
+        Self {
+            override_mode: ctx.options.policy,
+            ..Self::new(GpuProfile::calibrate(ctx))
+        }
     }
 
     /// Deterministic `Auto` minimum pixel cutoff for operations whose GPU vs CPU outputs differ

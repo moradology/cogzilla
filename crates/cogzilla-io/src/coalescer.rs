@@ -1,8 +1,7 @@
 //! Cross-request byte-range coalescer for remote blobstore COGs (`s3://`, `gs://`, `az://`, `https://`).
 //!
 //! Micro-batches remote block misses per source and validator over an adaptive per-origin window
-//! (library `CogStore::new()` defaults to `0 ms`; server defaults to `COGZILLA_RANGE_COALESCE_MS=3`,
-//! `COGZILLA_RANGE_COALESCE_MAX_MS=10`, with `0` disabling), merges concurrent byte ranges through
+//! (disabled by default), merges concurrent byte ranges through
 //! `coalesce_ranges`, executes merged spans in parallel, and fans slices back via `oneshot`.
 //!
 //! - Zero overhead on local files, cache hits, and sparse/low-RTT origins (zero-alloc bypass).

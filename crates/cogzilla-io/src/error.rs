@@ -116,7 +116,7 @@ impl IoError {
     }
 
     /// An error that must never be absorbed by a per-asset fallback:
-    /// allowlist rejection (`COGZILLA_ALLOWED_URL_PREFIXES`), where silence
+    /// allowlist rejection, where silence
     /// would hide a security refusal.
     pub fn is_fatal(&self) -> bool {
         matches!(self.root(), IoError::Forbidden(_) | IoError::Work(_))
@@ -288,6 +288,7 @@ pub fn format_reqwest_error(err: &reqwest::Error) -> String {
 /// Walk an error's `source()` chain and return the first nested [`IoError::Forbidden`] (if any),
 /// such as an allowlist refusal thrown by the redirect policy hook.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[doc(hidden)]
 pub fn find_forbidden_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a IoError> {
     let mut src = err.source();
     while let Some(s) = src {
@@ -303,6 +304,7 @@ pub fn find_forbidden_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> 
 /// by the redirect-allowlist policy hook as top-level `IoError::Forbidden` so every caller maps
 /// cross-allowlist redirects to `403 Forbidden`.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[doc(hidden)]
 pub fn io_error_from_reqwest(e: reqwest::Error) -> IoError {
     if let Some(IoError::Forbidden(u)) = find_forbidden_source(&e) {
         return IoError::Forbidden(u.clone());
@@ -360,6 +362,7 @@ pub fn redact_urls_in_text(text: &str) -> String {
 /// Validate that a `206 Partial Content` response's `Content-Range` (when present) starts at
 /// `expected_start` in `bytes` units and is not `multipart/byteranges`. Prevents misconfigured
 /// CDNs or proxies from silently serving offset-0 or misaligned bytes into TIFF/tile caches.
+#[doc(hidden)]
 pub fn validate_content_range_headers(
     content_type: Option<&str>,
     content_range: Option<&str>,
@@ -386,6 +389,7 @@ pub fn validate_content_range_headers(
 
 /// Extract the total object length from a `Content-Range: bytes <start>-<end>/<total>` string.
 /// Returns `None` when malformed or using unknown length `/*`.
+#[doc(hidden)]
 pub fn parse_content_range_total_str(content_range: &str) -> Option<u64> {
     let cr = content_range.trim();
     if !cr.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes ")) {

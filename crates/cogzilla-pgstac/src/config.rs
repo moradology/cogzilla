@@ -42,6 +42,7 @@ pub enum LeanMode {
     Auto,
     /// On every version. A request it cannot answer still goes to `geojsonsearch`.
     On,
+    /// Always use the reference lookup.
     Off,
 }
 

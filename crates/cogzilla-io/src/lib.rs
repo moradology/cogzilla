@@ -20,7 +20,7 @@
 //!   [`OpenedCog::block_indices_for_window`] for mapping a pixel window `[x0..x1, y0..y1]` to
 //!   TIFF tile/strip indices without manual tile-grid math.
 //! - [`UrlAllowlist`] — prefix-based SSRF/path allowlist enforced on opens and HTTP redirects
-//!   (from `COGZILLA_ALLOWED_URL_PREFIXES` or explicit prefixes via `CogStoreBuilder::allowlist`).
+//!   (configure explicit prefixes via `CogStoreBuilder::allowlist`).
 //! - [`open_cog_with_store`] and [`fetch_cog_blocks_with_store`] — target-portable COG header
 //!   parsing and block fetching over any [`ByteStore`].
 //! - [`SingleflightBlockCache`] — concurrent singleflight LRU cache for decoded raster blocks.
@@ -35,7 +35,7 @@
 //! | Read byte ranges portably (in-memory, WASM, or native) | [`ByteStore`], [`MemoryByteStore`], [`ByteRange`], [`RangeResponse`], `FetchByteStore` *(on `wasm32`)* |
 //! | Configure a cached native HTTP/S3/GCS/Azure/mmap store | `CogStore`, `CogStoreBuilder`, `CogSource` *(requires `native-io`)* |
 //! | Open a COG and fetch decoded/raw blocks over any store | [`OpenedCog`], [`OpenedCog::block_indices_for_window`], [`open_cog_with_store`], [`fetch_cog_blocks_with_store`], [`ConditionalBytes`] |
-//! | Coalesce adjacent byte ranges and classify conditional reads | [`coalesce_ranges`], [`CoalescedSpan`], [`TileByteReq`], [`classify_read`], [`ReadDecision`], [`ReadSpec`], [`PinPolicy`], [`RemoteValidator`], [`UriFreshness`] |
+//! | Classify conditional reads | [`classify_read`], [`ReadDecision`], [`ReadSpec`], [`PinPolicy`], [`RemoteValidator`], [`UriFreshness`] |
 //! | Cache decoded/raw blocks in RAM or on disk with singleflight | [`SingleflightBlockCache`], [`RawBlockCache`], [`BlockKey`], [`ByteBudget`], [`SingleflightLruCache`], `DiskBlockCache`, `DiskCacheStats` *(requires `native-io`)* |
 //! | Enforce SSRF URL allowlists and normalize local `file://` URIs | [`UrlAllowlist`], [`check_uri_allowed`], [`check_child_uri_allowed`], [`strip_file_uri_prefix`], [`is_remote_uri`], [`redact_http_url`] |
 //! | Configure S3, GCS, and Azure Blob auth & URI parsing | `S3Config`, `GcsConfig`, `AzureConfig`, `parse_s3_uri`, `parse_gcs_uri`, `parse_azure_uri` *(requires `native-io`)* |
@@ -86,12 +86,12 @@
 //! ```
 //!
 //! Configuring a native `CogStore` with `CogStoreBuilder`, an explicit [`UrlAllowlist`], and
-//! fetching blocks for a pixel window via [`OpenedCog::block_indices_for_window`]:
+//! fetching blocks for a pixel window via `CogStore::blocks_for_window`:
 //!
 //! ```no_run
 //! # #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 //! # async fn example() -> Result<(), cogzilla_io::IoError> {
-//! use cogzilla_io::{CogStore, UrlAllowlist};
+//! use cogzilla_io::{CogStore, PixelWindow, UrlAllowlist};
 //!
 //! let allowlist = UrlAllowlist::new(vec!["https://example.com/cogs/".into()], false);
 //! let store = CogStore::builder()
@@ -102,12 +102,9 @@
 //!     .build();
 //!
 //! let cog = store.open_uri("https://example.com/cogs/scene.tif").await?;
-//! let indices: Vec<Option<u32>> = cog
-//!     .block_indices_for_window(0, 0, 0, 512, 512)
-//!     .into_iter()
-//!     .map(Some)
-//!     .collect();
-//! let _blocks = store.get_blocks(&cog, 0, &indices).await?;
+//! if let Some(window) = PixelWindow::new(0..512, 0..512) {
+//!     let _blocks = store.blocks_for_window(&cog, 0, window).await?;
+//! }
 //! # Ok(())
 //! # }
 //! ```
@@ -165,7 +162,7 @@ pub mod upstream_wait;
 mod xml;
 
 pub use bytes::Bytes;
-pub use cogzilla_raster::ByteRange;
+pub use cogzilla_raster::{ByteRange, PixelWindow};
 
 pub use allowlist::{
     ALLOWED_URL_PREFIXES_ENV, ALLOWLIST_RESOLVE_SYMLINKS_ENV, NonLocalFileUriError, UrlAllowlist,
@@ -173,14 +170,23 @@ pub use allowlist::{
     is_remote_uri, strip_file_uri_prefix,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use backend::{CogSource, io_error_from_reqwest};
+pub use backend::CogSource;
 pub use backend::{
     CoalescedSpan, ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator, TileByteReq,
-    coalesce_ranges, parse_content_range_total_str, redact_http_url,
-    resolve_local_or_reject_scheme, validate_content_range_headers,
+    redact_http_url,
 };
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use error::find_forbidden_source;
+/// Implementation details shared by workspace adapters.
+#[doc(hidden)]
+pub mod internal {
+    pub use crate::cache::InFlightGuard;
+    pub use crate::backend::{coalesce_ranges, resolve_local_or_reject_scheme};
+    pub use crate::error::{parse_content_range_total_str, validate_content_range_headers};
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub use crate::error::{find_forbidden_source, io_error_from_reqwest};
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub use crate::cloud::read_response_capped;
+    pub use crate::store::{heavy_lane_permits, next_dataset_id};
+}
 pub use error::{UriFreshness, redact_urls_in_text};
 pub use range_classify::{
     PinPolicy, ReadDecision, ReadShape, ReadSpec, ResponseHead, ValidatorHeaders, classify_read,
@@ -200,14 +206,13 @@ pub use byte_store::{
 };
 pub use cache::{
     BlockKey, BroadcastClaim, BroadcastFlight, FlightCell, FlightGuard, InFlightBlock,
-    InFlightGuard, LookupResult, RawBlockCache, SingleflightBlockCache, SingleflightNotified,
+    LookupResult, RawBlockCache, SingleflightBlockCache, SingleflightNotified,
     SingleflightNotify,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cloud::{
-    AzureConfig, AzureTarget, GcsConfig, GcsRequestContext, GcsTokenCache,
-    fetch_azure_object_capped, fetch_azure_range, fetch_gcs_object_capped, fetch_gcs_range,
-    parse_azure_uri, parse_gcs_uri, read_response_capped,
+    AzureConfig, AzureTarget, GcsConfig, GcsTokenCache,
+    parse_azure_uri, parse_gcs_uri,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use coalescer::{
@@ -229,8 +234,8 @@ pub use proj_grids::{GridRange, PROJ_CDN_BASE, ProjGridStore};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use store::{CogSourceVersion, CogStore, CogStoreBuilder, InvalidatedSource, InvalidationDelta};
 pub use store::{
-    CoarseBlockSample, ConditionalBytes, OpenedCog, fetch_cog_blocks_with_store, heavy_lane_permits,
-    ifd_has_alpha_or_mask, next_dataset_id, INITIAL_HEADER_FETCH_BYTES, open_cog_from_header, open_cog_with_store, pick_strided_coords,
+    CoarseBlockSample, ConditionalBytes, OpenedCog, fetch_cog_blocks_with_store,
+    ifd_has_alpha_or_mask, INITIAL_HEADER_FETCH_BYTES, open_cog_from_header, open_cog_with_store, pick_strided_coords,
 };
 pub use sync_map::SyncMap;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

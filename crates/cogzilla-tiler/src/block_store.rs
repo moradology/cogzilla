@@ -24,7 +24,7 @@ pub(crate) const DEFAULT_MAX_OPEN_URIS: usize = 1024;
 /// standalone opens, from the same counter every other opener uses.
 #[inline]
 pub(crate) fn next_block_store_cog_id() -> u64 {
-    cogzilla_io::next_dataset_id()
+    cogzilla_io::internal::next_dataset_id()
 }
 
 /// Generic fallback helper for fetching COG blocks over any [`ByteStore`].
@@ -616,14 +616,14 @@ impl CogBlockStore for cogzilla_io::CogStore {
                 .body(body_owned)
                 .send()
                 .await
-                .map_err(cogzilla_io::io_error_from_reqwest)?;
+                .map_err(cogzilla_io::internal::io_error_from_reqwest)?;
             if !resp.status().is_success() {
                 return Err(IoError::HttpStatus {
                     status: resp.status().as_u16(),
                     url: url_owned,
                 });
             }
-            cogzilla_io::read_response_capped(resp, max_bytes).await
+            cogzilla_io::internal::read_response_capped(resp, max_bytes).await
         }
     }
 

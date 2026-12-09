@@ -740,6 +740,24 @@ fn build_non_sparse_tiled_u8_tiff(tile_dim: u32) -> Vec<u8> {
         .build()
 }
 
+#[tokio::test]
+async fn blocks_for_window_decodes_only_intersecting_tiles_in_order() {
+    let bytes = cogzilla_tiff::fixture::RawTiffBuilder::new(32, 32)
+        .tiled(16, 16)
+        .tiles_bytes((1..=4).map(|n| vec![n; 256]).collect())
+        .build();
+    let path = std::env::temp_dir().join(format!("cogzilla-window-{}.tif", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let store = CogStore::builder().build();
+    let cog = store.open_uri(path.to_str().unwrap()).await.unwrap();
+    let window = crate::PixelWindow::new(16..100, 15..17).unwrap();
+    let blocks = store.blocks_for_window(&cog, 0, window.clone()).await.unwrap();
+    let values: Vec<_> = blocks.iter().map(|b| b.as_ref().unwrap().bands[0].data.get_f32(0)).collect();
+    assert_eq!(values, [2.0, 4.0]);
+    assert!(store.blocks_for_window(&cog, 1, window).await.unwrap().is_empty());
+    std::fs::remove_file(path).unwrap();
+}
+
 fn sample_valid_rpc(lat_off: f64) -> cogzilla_tiff::RpcCoeffs {
     let mut line_num = [0.0f64; 20];
     line_num[2] = -1.0;

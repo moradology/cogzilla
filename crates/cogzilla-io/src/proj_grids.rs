@@ -1,6 +1,6 @@
 //! Range reads of PROJ GeoTIFF grids from a single trusted origin (#789).
 //!
-//! [`ProjGridStore`] owns its HTTP client: it never shares `COGZILLA_ALLOWED_URL_PREFIXES`
+//! [`ProjGridStore`] owns its HTTP client: it never shares the dataset allowlist
 //! or the dataset client's default headers (`GDAL_HTTP_BEARER`, `GDAL_HTTP_USERPWD`,
 //! `GDAL_HTTP_HEADERS`, `GDAL_HTTP_HEADER_FILE`), so dataset credentials never reach the grid
 //! origin. Redirects that leave the base are refused, and only bare grid file names are

@@ -1,3 +1,5 @@
+#![warn(missing_docs)]
+
 //! High-level [`ZarrArray`] handle for opening Zarr v2/v3 arrays, selecting non-spatial slices
 //! by positional index or exact coordinate label, and reading exact half-open [`PixelWindow`]s
 //! with native stored dtypes and explicit CF interpretation.
@@ -29,17 +31,29 @@ pub struct SelectedDim {
 /// Native typed pixel buffer for a 2-D [`ZarrWindow`], stored in row-major `(row, col)` order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ZarrWindowData {
+    /// Buffer of 8-bit unsigned integer samples.
     U8(Vec<u8>),
+    /// Buffer of 8-bit signed integer samples.
     I8(Vec<i8>),
+    /// Buffer of 16-bit unsigned integer samples.
     U16(Vec<u16>),
+    /// Buffer of 16-bit signed integer samples.
     I16(Vec<i16>),
+    /// Buffer of 32-bit unsigned integer samples.
     U32(Vec<u32>),
+    /// Buffer of 32-bit signed integer samples.
     I32(Vec<i32>),
+    /// Buffer of 64-bit unsigned integer samples.
     U64(Vec<u64>),
+    /// Buffer of 64-bit signed integer samples.
     I64(Vec<i64>),
+    /// Buffer of 32-bit floating-point samples.
     F32(Vec<f32>),
+    /// Buffer of 64-bit floating-point samples.
     F64(Vec<f64>),
+    /// Buffer of 32-bit complex (real, imaginary) components.
     ComplexF32(Vec<(f32, f32)>),
+    /// Buffer of 64-bit complex (real, imaginary) components.
     ComplexF64(Vec<(f64, f64)>),
 }
 

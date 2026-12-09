@@ -8,7 +8,7 @@ Powers zero-copy remote and local Cloud Optimized GeoTIFF (COG) and object-store
 
 - `ByteStore` & `MemoryByteStore` — target-portable async byte-range storage trait and in-memory implementation (`FetchByteStore` on `wasm32`).
 - `CogStore` & `CogStoreBuilder` *(requires `native-io`)* — high-level COG/object store with URI allowlist enforcement, HTTP/S3/GCS/Azure + local `mmap` backends, range coalescing, and L1/L2/disk caching.
-- `OpenedCog`, `OpenedCog::block_indices_for_window` — parsed COG handle and pixel-window to TIFF block-index mapping.
+- `OpenedCog`, `OpenedCog::block_indices_for_window` — parsed COG handle and pixel-window to TIFF block-index mapping. Use `CogStore::blocks_for_window` to fetch the decoded blocks directly.
 - `UrlAllowlist` — prefix-based SSRF/path allowlist (`COGZILLA_ALLOWED_URL_PREFIXES` or explicit prefixes).
 - `open_cog_with_store`, `fetch_cog_blocks_with_store`, `SingleflightBlockCache`, `DiskBlockCache`.
 
