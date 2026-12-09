@@ -3,7 +3,7 @@ use super::test_parquet_builder::{
 };
 use super::*;
 use cogzilla_io::MemoryByteStore;
-use cogzilla_parquet::CompressionCodec;
+use mini_parquet::CompressionCodec;
 
 fn rect_row(id: i64, bb: [f64; 4]) -> RowSpec {
     let [x0, y0, x1, y1] = bb;

@@ -21,7 +21,7 @@ Keeping crates.io publishing in its own workflow and concurrency group means:
 
 The release scope is declared explicitly in root [`Cargo.toml`](../Cargo.toml) under `[workspace.metadata.publish]`:
 
-- `allowlist`: the 20 publishable workspace crates (from leaf crates `cogzilla-lz4`, `cogzilla-rt`, and `cogzilla-raster` up to `cogzilla-server`).
+- `allowlist`: the 20 publishable workspace crates (from leaf crates `cogzilla-rt`, and `cogzilla-raster` up to `cogzilla-server`).
 - `default_wave = "standalone"` / `waves.standalone`: the 11 standalone libraries, also the default for local `scripts/crates_release.py` commands without `--wave` or `--packages`.
 - `waves.tiler-api` adds the seven tiler and HTTP libraries. `waves.cli` adds `cogzilla-server` and `cogzilla-ml`. Each wave includes all earlier crates so that optional and target-specific dependencies can be checked together. Already-live versions are skipped during upload.
 - `excluded`: non-crates.io workspace members (`cogzilla-lambda`, `cogzilla-py`, `cogzilla-wasm`, `cogmark`), each required to set `publish = false`.

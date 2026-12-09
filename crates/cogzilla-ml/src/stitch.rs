@@ -16,7 +16,7 @@ use cogzilla_tiff::geotiff::{
     BigTiffMode, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
     GeoTiffWriteOptions, try_write_geotiff_tiled_with_options,
 };
-use cogzilla_parquet::writer::{
+use mini_parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_multipolygon,
     encode_wkb_polygon, write_geoparquet,
 };

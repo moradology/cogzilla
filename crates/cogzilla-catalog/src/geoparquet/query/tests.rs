@@ -34,7 +34,7 @@ fn cache_key_with_id(id: i64) -> QueryCacheKey {
 fn empty_partition_source() -> PartitionSource {
     PartitionSource {
         uri: "mem://p.parquet".to_string(),
-        bbox_wgs84: cogzilla_parquet::SpatialBoundEvidence::Unknown,
+        bbox_wgs84: mini_parquet::SpatialBoundEvidence::Unknown,
         datetime_ns: None,
         collections: None,
         properties_bounds: HashMap::new(),
@@ -137,7 +137,7 @@ fn partition_matches_prunes_by_bbox_datetime_collections_and_cql2() {
 
     // Bbox pruning (all 4 disjoint directions + touching edge)
     part.bbox_wgs84 =
-        cogzilla_parquet::SpatialBoundEvidence::KnownOuterBound([10.0, 20.0, 30.0, 40.0]);
+        mini_parquet::SpatialBoundEvidence::KnownOuterBound([10.0, 20.0, 30.0, 40.0]);
     assert!(!partition_matches(&part, [31.0, 20.0, 40.0, 40.0], None, &[], None)); // east
     assert!(!partition_matches(&part, [0.0, 20.0, 9.0, 40.0], None, &[], None)); // west
     assert!(!partition_matches(&part, [10.0, 41.0, 30.0, 50.0], None, &[], None)); // north

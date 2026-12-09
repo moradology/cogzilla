@@ -12,7 +12,6 @@ on:
       - "crates/cogzilla-tms/**"
       - "crates/cogzilla-kernel/**"
       - "crates/cogzilla-io/**"
-      - "crates/cogzilla-parquet/**"
       - "crates/cogzilla-pmtiles/**"
       - "crates/cogzilla-catalog/**"
       - "crates/cogzilla-zonal/**"

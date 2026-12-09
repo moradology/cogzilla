@@ -1,7 +1,7 @@
 //! Pure-Rust VirtualiZarr / Kerchunk Parquet reference store reader (`#713`).
 //!
 //! Opens partitioned Kerchunk Parquet stores (`.zmetadata` with optional `"record_size"` +
-//! `<var>/refs.<N>.parq` or `refs.<N>.parq`) via `cogzilla-parquet`, resolving chunks lazily:
+//! `<var>/refs.<N>.parq` or `refs.<N>.parq`) via `mini-parquet`, resolving chunks lazily:
 //! - Opening reads only `.zmetadata` (0 Parquet files fetched up front).
 //! - Resolving a chunk maps its C-order grid coordinate to `(file_idx, row_in_file)`, reads the
 //!   Parquet footer in 1 suffix Range GET (cached), binary-searches the single containing RowGroup,
@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use cogzilla_parquet::{
+use mini_parquet::{
     ParquetError, SPECULATIVE_FOOTER_BYTES, decode_admitted_row_group_with_probe, parse_footer_with_fetch,
     plan_row_group_leaves,
 };
@@ -65,7 +65,7 @@ struct CachedFooter {
     parq_key: String,
     file_size: u64,
     validator: Option<String>,
-    meta: Arc<cogzilla_parquet::FileMetaData>,
+    meta: Arc<mini_parquet::FileMetaData>,
     rg_row_starts: Vec<u64>,
 }
 
@@ -443,8 +443,8 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             .map_err(|er| parquet_err(&footer.parq_key, er))?;
         let probe = crate::work::current_cancel_probe();
         probe.check()?;
-        let mut lease = cogzilla_parquet::reserve_row_group(
-            self.working_mem.as_ref(),
+        let mut lease = mini_parquet::reserve_row_group(
+            cogzilla_io::parquet_bridge::working_memory(self.working_mem.as_ref()).as_ref(),
             &footer.meta.row_groups[rg_idx],
             &planned,
         )
@@ -490,7 +490,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut decoded = decode_admitted_row_group_with_probe(&footer.meta, rg_idx, &planned, &raw_chunks, &mut lease, &probe)
+        let mut decoded = decode_admitted_row_group_with_probe(&footer.meta, rg_idx, &planned, &raw_chunks, &mut lease, &cogzilla_io::parquet_bridge::cancel_probe(probe))
             .map_err(|er| parquet_err(&footer.parq_key, er))?;
 
         let paths = match path_leaf.and_then(|li| decoded.remove(&li)) {
@@ -815,7 +815,7 @@ fn parse_chunk_coords(rel: &str, enc: &ChunkKeyEncoding, rank: usize) -> Option<
 
 fn parquet_err(key: &str, err: ParquetError) -> ZarrError {
     if let ParquetError::Work(w) = err {
-        return ZarrError::Work(w);
+        return ZarrError::Work(cogzilla_io::parquet_bridge::work_error(w));
     }
     ZarrError::Io {
         key: key.to_string(),

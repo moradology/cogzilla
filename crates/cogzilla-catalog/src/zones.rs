@@ -141,7 +141,7 @@ pub struct ZoneHeader {
 #[derive(Debug, Clone)]
 pub enum ZoneCrsInfo {
     Fgb(ZoneCrsMeta),
-    GeoParquet(cogzilla_parquet::GeoCrsState),
+    GeoParquet(mini_parquet::GeoCrsState),
 }
 
 fn is_fgb_uri(uri: &str) -> bool {
@@ -151,7 +151,7 @@ fn is_fgb_uri(uri: &str) -> bool {
 
 fn is_geoparquet_uri(uri: &str) -> bool {
     {
-        cogzilla_parquet::is_geoparquet_path(uri)
+        mini_parquet::is_geoparquet_path(uri)
     }
 }
 

@@ -1,6 +1,6 @@
 use super::*;
-use cogzilla_parquet::fixture::{FixtureSchema, ParquetFixtureBuilder};
-use cogzilla_parquet::{PhysicalType, Repetition};
+use mini_parquet::fixture::{FixtureSchema, ParquetFixtureBuilder};
+use mini_parquet::{PhysicalType, Repetition};
 
 #[cfg(feature = "parquet")]
 fn build_minimal_stac_geoparquet(bbox: [f64; 4]) -> Vec<u8> {

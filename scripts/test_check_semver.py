@@ -274,8 +274,8 @@ class RunSemverChecksTest(unittest.TestCase):
 
     def test_standalone_wave_is_semver_noop_while_tiler_and_api_still_checked(self) -> None:
         standalone = (
-            "cogzilla-lz4,cogzilla-raster,cogzilla-rt,cogzilla-codec,cogzilla-proj,"
-            "cogzilla-kernel,cogzilla-parquet,cogzilla-pmtiles,cogzilla-tiff,"
+            "cogzilla-raster,cogzilla-rt,cogzilla-codec,cogzilla-proj,"
+            "cogzilla-kernel,cogzilla-pmtiles,cogzilla-tiff,"
             "cogzilla-tms,cogzilla-zarr"
         )
         buf = io.StringIO()

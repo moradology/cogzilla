@@ -12,7 +12,7 @@ use cogzilla_catalog::{
     CatalogQuery, GeoparquetCatalog, GeoparquetOptions, SceneCatalog, wgs84_bbox_to_3857,
 };
 use cogzilla_io::{ByteStore, Bytes, IoError, MemoryByteStore, RangeResponse, RemoteValidator, TileByteReq};
-use cogzilla_parquet::ParquetFile;
+use mini_parquet::ParquetFile;
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]

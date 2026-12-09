@@ -8,7 +8,6 @@ on:
   pull_request:
     paths:
       - "fuzz/**"
-      - "crates/cogzilla-parquet/**"
       - "crates/cogzilla-zarr/**"
       - "crates/cogzilla-codec/**"
       - "crates/cogzilla-tiff/**"

@@ -15,7 +15,7 @@ use cogzilla_catalog::zones::{ColumnType, ZoneGeometry, ZoneValue, test_fgb_buil
 use cogzilla_catalog::zones_parquet::test_parquet_builder::{
     GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb, encode_wkb_opts,
 };
-use cogzilla_parquet::CompressionCodec;
+use mini_parquet::CompressionCodec;
 use cogzilla_server::http::{handle_request, serve_listener_with_shutdown};
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};

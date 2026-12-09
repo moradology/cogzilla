@@ -3,7 +3,7 @@
 //!
 //! Input: a structured header (type, levels, codec, value count) followed by the chunk bytes.
 use arbitrary::Arbitrary;
-use cogzilla_parquet::*;
+use mini_parquet::*;
 use libfuzzer_sys::fuzz_target;
 #[derive(Arbitrary, Debug)]
 struct In<'a> {

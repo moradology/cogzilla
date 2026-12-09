@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashMap;
-use cogzilla_parquet::CompressionCodec;
-use cogzilla_parquet::writer::{
+use mini_parquet::CompressionCodec;
+use mini_parquet::writer::{
     ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
 };
 use cogzilla_zarr::codecs::hdf5_fletcher32;

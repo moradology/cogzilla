@@ -45,7 +45,7 @@ pub fn decompress_lz4_block(
     out.try_reserve_exact(room)
         .map_err(|error| codec_error(error.to_string()))?;
     out.resize(start + room, 0);
-    match cogzilla_lz4::decompress_into(src, &mut out[start..]) {
+    match blosc_decode::lz4::decompress_into(src, &mut out[start..]) {
         Ok(written) => {
             out.truncate(start + written);
             Ok(())
@@ -293,7 +293,7 @@ fn unshuffle_16(src: &[u8], dst: &mut [u8]) {
 /// trailing elements `< 8` are byte-unshuffled, and any remaining bytes `< elem_size` are copied.
 ///
 /// Blosc does not use the trailing-element rule: c-blosc stores a block whose element count is
-/// not a multiple of 8 as-is. `blosc::decompress_blosc` therefore calls `unbitshuffle_into` only
+/// not a multiple of 8 as-is. `codecs::decompress_blosc` therefore calls `unbitshuffle_into` only
 /// for blocks with a multiple-of-8 element count and copies the others.
 pub fn unbitshuffle_bytes_into(
     src: &[u8],

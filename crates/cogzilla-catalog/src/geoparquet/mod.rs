@@ -7,7 +7,7 @@
 //! - Pure-Rust Apache Iceberg JSON `metadata.json` snapshot tables (no `apache-avro` dep)
 //!
 //! Prunes non-matching partitions and RowGroups using `bbox`, `datetime`, `collections`,
-//! and CQL2 predicates (`Cql2Filter`) via `cogzilla_parquet::ColumnStats` +
+//! and CQL2 predicates (`Cql2Filter`) via `mini_parquet::ColumnStats` +
 //! `ColumnOrder::TypeDefinedOrder`, projects only needed columns, extracts multi-asset
 //! [`CatalogScene`]s, enforces `cogzilla_io::check_uri_allowed` + remote-local SSRF guards
 //! on every manifest/partition/asset URI, and stops scanning once pixel [`crate::coverage::Coverage`] is full.
@@ -27,9 +27,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use cogzilla_io::{ByteStore, Bytes};
 #[cfg(not(target_arch = "wasm32"))]
 use cogzilla_io::CogStore;
-pub use cogzilla_parquet::is_geoparquet_path;
+pub use mini_parquet::is_geoparquet_path;
 pub use decode::decoded_column_to_row_values_with_dt;
-use cogzilla_parquet::{BboxCols, FileMetaData, SpatialBoundEvidence};
+use mini_parquet::{BboxCols, FileMetaData, SpatialBoundEvidence};
 #[cfg(not(target_arch = "wasm32"))]
 use cogzilla_proj::mercator_to_lonlat_deg;
 #[cfg(not(target_arch = "wasm32"))]

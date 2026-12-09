@@ -1,5 +1,5 @@
 use super::*;
-use cogzilla_parquet::{GeoCrs, GeoCrsState};
+use mini_parquet::{GeoCrs, GeoCrsState};
 use serde_json::json;
 
 #[test]

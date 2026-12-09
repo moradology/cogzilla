@@ -10,10 +10,10 @@
 use crate::common;
 use std::sync::Arc;
 
-use cogzilla_parquet::fixture::{
+use mini_parquet::fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
-use cogzilla_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
 use common::{MockHttpRangeServer, get, get_ok_json, post_json};
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -36,7 +36,7 @@ where
 }
 
 fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
-    cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
+    mini_parquet::writer::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
 }
 
 fn req_f64_page(vals: &[f64]) -> (Vec<u8>, usize, usize) {

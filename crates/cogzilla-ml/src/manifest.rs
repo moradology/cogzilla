@@ -3,11 +3,11 @@
 
 use std::path::Path;
 
-use cogzilla_parquet::writer::{
+use mini_parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
     write_geoparquet,
 };
-use cogzilla_parquet::{
+use mini_parquet::{
     FooterParse, decode_row_group_leaves_from_slice, parse_footer_from_tail,
 };
 use cogzilla_tiler::{Affine2D, CrsModel, GeoBox};

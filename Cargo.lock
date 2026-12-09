@@ -442,6 +442,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blosc-decode"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/blosc-decode.git?branch=main#3689bcdee34c182ecc8594870b8317fd2c4fe636"
+dependencies = [
+ "flate2",
+ "ruzstd 0.8.3",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "borsh"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -707,7 +717,6 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-io",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-pgstac",
  "cogzilla-pmtiles",
  "cogzilla-proj",
@@ -723,6 +732,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "libdeflater",
+ "mini-parquet",
  "serde",
  "serde_json",
  "tempfile",
@@ -741,12 +751,12 @@ dependencies = [
  "bytes",
  "cogzilla-codec",
  "cogzilla-io",
- "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
  "cogzilla-zonal",
  "futures-util",
+ "mini-parquet",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -769,7 +779,7 @@ dependencies = [
  "libdeflater",
  "libwebp-sys",
  "proptest",
- "ruzstd",
+ "ruzstd 0.9.1",
  "thiserror 2.0.21",
  "zstd-sys",
  "zune-jpeg",
@@ -811,6 +821,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "js-sys",
+ "mini-parquet",
  "parking_lot",
  "quick-xml",
  "reqwest",
@@ -864,40 +875,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "cogzilla-lz4"
-version = "0.15.0"
-dependencies = [
- "lz4_flex",
-]
-
-[[package]]
 name = "cogzilla-ml"
 version = "0.15.0"
 dependencies = [
  "bytes",
  "clap",
- "cogzilla-parquet",
  "cogzilla-tiff",
  "cogzilla-tiler",
  "futures-util",
+ "mini-parquet",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "cogzilla-parquet"
-version = "0.15.0"
-dependencies = [
- "cogzilla-codec",
- "cogzilla-raster",
- "cogzilla-rt",
- "serde_json",
- "snap",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -984,7 +976,6 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-io",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-pgstac",
  "cogzilla-pmtiles",
  "cogzilla-proj",
@@ -1000,6 +991,7 @@ dependencies = [
  "insta",
  "libdeflater",
  "mimalloc",
+ "mini-parquet",
  "reqwest",
  "serde_json",
  "tokio",
@@ -1031,7 +1023,6 @@ dependencies = [
  "cogzilla-gpu",
  "cogzilla-io",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-pmtiles",
  "cogzilla-proj",
  "cogzilla-raster",
@@ -1043,6 +1034,7 @@ dependencies = [
  "dashmap",
  "futures-util",
  "half",
+ "mini-parquet",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
@@ -1085,9 +1077,9 @@ name = "cogzilla-zarr"
 version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
+ "blosc-decode",
  "cogzilla-codec",
  "cogzilla-kernel",
- "cogzilla-lz4",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
@@ -2751,6 +2743,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
+name = "mini-parquet"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/mini-parquet.git?branch=main#29ce31d497545eb6e8cebbba45f998391f74d631"
+dependencies = [
+ "brotli",
+ "flate2",
+ "ruzstd 0.9.1",
+ "serde_json",
+ "snap",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "minicov"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3763,6 +3768,12 @@ dependencies = [
  "tempfile",
  "wait-timeout",
 ]
+
+[[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
 
 [[package]]
 name = "ruzstd"

@@ -27,11 +27,11 @@ use cogzilla_ml::tensor::{
 use cogzilla_tiff::geotiff::{
     GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
 };
-use cogzilla_parquet::writer::{
+use mini_parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
     write_geoparquet,
 };
-use cogzilla_parquet::{FooterParse, parse_footer_from_tail, parse_geo_metadata};
+use mini_parquet::{FooterParse, parse_footer_from_tail, parse_geo_metadata};
 use cogzilla_tiler::{
     CogReader, CrsModel, DatasetReader, MemoryByteStore, SampleType, SpeckleAlgorithm,
     TilerContext, ZarrCaches, get_algorithm_json,
@@ -236,7 +236,7 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
     assert_eq!(patches_run1, patches_run2, "--seed 42 sampling must be deterministic");
     assert_eq!(patches_run1[0].epsg, 32610);
 
-    // Verify GeoParquet v1.1 manifest via cogzilla_parquet reader
+    // Verify GeoParquet v1.1 manifest via mini_parquet reader
     let manifest_bytes = std::fs::read(&manifest_path).unwrap();
     let FooterParse::Complete(meta) =
         parse_footer_from_tail(&manifest_bytes, manifest_bytes.len() as u64).unwrap()

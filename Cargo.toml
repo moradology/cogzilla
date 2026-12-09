@@ -10,8 +10,6 @@ members = [
     "crates/cogzilla-kernel",
     "crates/cogzilla-gpu",
     "crates/cogzilla-io",
-    "crates/cogzilla-parquet",
-    "crates/cogzilla-lz4",
     "crates/cogzilla-zarr",
     "crates/cogzilla-zonal",
     "crates/cogzilla-pmtiles",
@@ -41,7 +39,6 @@ default_wave = "standalone"
 # Members excluded from crates.io set `publish = false` in their Cargo.toml.
 allowlist = [
     # Layer 1: leaf crates (no internal dependencies)
-    "cogzilla-lz4",
     "cogzilla-rt",
     "cogzilla-raster",
     # Layer 2
@@ -49,7 +46,6 @@ allowlist = [
     "cogzilla-proj",
     # Layer 3
     "cogzilla-kernel",
-    "cogzilla-parquet",
     "cogzilla-pmtiles",
     "cogzilla-tiff",
     "cogzilla-tms",
@@ -78,13 +74,11 @@ excluded = [
 
 [workspace.metadata.publish.waves]
 standalone = [
-    "cogzilla-lz4",
     "cogzilla-raster",
     "cogzilla-rt",
     "cogzilla-codec",
     "cogzilla-proj",
     "cogzilla-kernel",
-    "cogzilla-parquet",
     "cogzilla-pmtiles",
     "cogzilla-tiff",
     "cogzilla-tms",
@@ -93,13 +87,11 @@ standalone = [
 
 # Later waves include their registry dependencies. The publisher skips live versions.
 tiler-api = [
-    "cogzilla-lz4",
     "cogzilla-rt",
     "cogzilla-raster",
     "cogzilla-codec",
     "cogzilla-proj",
     "cogzilla-kernel",
-    "cogzilla-parquet",
     "cogzilla-pmtiles",
     "cogzilla-tiff",
     "cogzilla-tms",
@@ -113,13 +105,11 @@ tiler-api = [
     "cogzilla-api",
 ]
 cli = [
-    "cogzilla-lz4",
     "cogzilla-rt",
     "cogzilla-raster",
     "cogzilla-codec",
     "cogzilla-proj",
     "cogzilla-kernel",
-    "cogzilla-parquet",
     "cogzilla-pmtiles",
     "cogzilla-tiff",
     "cogzilla-tms",
@@ -153,7 +143,7 @@ rastermath = { git = "ssh://git@github.com/moradology/rastermath.git", branch = 
 # (members wanting defaults pass `default-features = true`).
 cogzilla-rt = { version = "0.15.0", path = "crates/cogzilla-rt" }
 cogzilla-raster = { version = "0.15.0", path = "crates/cogzilla-raster" }
-cogzilla-lz4 = { version = "0.15.0", path = "crates/cogzilla-lz4" }
+blosc-decode = { git = "ssh://git@github.com/moradology/blosc-decode.git", branch = "main" }
 cogzilla-codec = { version = "0.15.0", path = "crates/cogzilla-codec", default-features = false }
 cogzilla-proj = { version = "0.15.0", path = "crates/cogzilla-proj" }
 cogzilla-tiff = { version = "0.15.0", path = "crates/cogzilla-tiff", default-features = false }
@@ -161,7 +151,7 @@ cogzilla-tms = { version = "0.15.0", path = "crates/cogzilla-tms" }
 cogzilla-kernel = { version = "0.15.0", path = "crates/cogzilla-kernel", default-features = false }
 cogzilla-gpu = { version = "0.15.0", path = "crates/cogzilla-gpu" }
 cogzilla-io = { version = "0.15.0", path = "crates/cogzilla-io", default-features = false }
-cogzilla-parquet = { version = "0.15.0", path = "crates/cogzilla-parquet", default-features = false }
+mini-parquet = { git = "ssh://git@github.com/moradology/mini-parquet.git", branch = "main", default-features = false }
 cogzilla-zarr = { version = "0.15.0", path = "crates/cogzilla-zarr", default-features = false }
 cogzilla-zonal = { version = "0.15.0", path = "crates/cogzilla-zonal", default-features = false }
 cogzilla-pmtiles = { version = "0.15.0", path = "crates/cogzilla-pmtiles", default-features = false }
@@ -176,7 +166,6 @@ thiserror = "2"
 base64 = "0.22"
 bytes = "1"
 crc32fast = "1"
-snap = "1"
 libdeflater = "1.22"
 brotli = { version = "8", default-features = false, features = ["std"] }
 zstd-sys = "2"

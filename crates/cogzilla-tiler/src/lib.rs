@@ -52,7 +52,7 @@
 //! - `default` = `["native", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet"]`
 //! - `native` = `["native-io", "c-codecs", "mozjpeg", "full-codecs"]`
 //! - `native-io` — Tokio/DashMap async I/O and concurrent caches (disable for `wasm32`)
-//! - `full-codecs` — all pure-Rust codecs across `cogzilla-codec`, `cogzilla-tiff`, `cogzilla-kernel`, `cogzilla-zarr`, and `cogzilla-parquet`
+//! - `full-codecs` — all pure-Rust codecs across `cogzilla-codec`, `cogzilla-tiff`, `cogzilla-kernel`, `cogzilla-zarr`, and `mini-parquet`
 //! - `c-codecs` / `mozjpeg` — C-accelerated codecs and MozJPEG SIMD encoder (requires a C compiler, plus `nasm` on x86/x86_64)
 //! - `zonal` enables polygon masks, dataset statistics, and zonal reducers. `zones` adds catalog-backed zone sources.
 //! - Format features: `zarr`, `pmtiles`, `stac`, `mosaic`, `parquet`
