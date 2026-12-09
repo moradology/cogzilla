@@ -275,6 +275,90 @@ pub(crate) mod wasm_impl {
         let _ = JsFuture::from(p).await;
     }
 
+    /// Yield one macrotask turn between slices of a long warm-cache batch render so pending
+    /// `cancel_render(id)` messages and expired timers can run (`#1323`), without paying
+    /// `setTimeout(cb, 0)`'s 1–4 ms minimum clamp where a zero-clamp primitive exists:
+    ///
+    /// - On Node.js (`globalThis.setImmediate`), schedules a two-turn `setImmediate` hop (`~0.1 ms`,
+    ///   stepping across `poll -> check -> timers -> check` so expired timers and I/O run).
+    /// - On Browsers / Web Workers (`globalThis.MessageChannel`), posts a zero-delay `MessagePort`
+    ///   task (`~0.02 ms`, avoiding HTML5's 4 ms nested `setTimeout` clamp while delivering
+    ///   `Worker.onmessage` and expired timers).
+    /// - Falls back to `setTimeout(cb, 0)` or a microtask tick otherwise.
+    pub(crate) async fn yield_macrotask() {
+        let global = js_sys::global();
+        if let Ok(set_immediate) =
+            js_sys::Reflect::get(&global, &JsValue::from_str("setImmediate"))
+                .and_then(|v| v.dyn_into::<js_sys::Function>())
+        {
+            let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+                let g2 = global.clone();
+                let si2 = set_immediate.clone();
+                let outer = Closure::once_into_js(move || {
+                    let inner = Closure::once_into_js(move || {
+                        let _ = resolve.call0(&JsValue::UNDEFINED);
+                    });
+                    let _ = si2.call1(&g2, &inner);
+                });
+                let _ = set_immediate.call1(&global, &outer);
+            });
+            let _ = JsFuture::from(promise).await;
+            return;
+        }
+
+        if let Ok(mc_ctor) = js_sys::Reflect::get(&global, &JsValue::from_str("MessageChannel"))
+            .and_then(|v| v.dyn_into::<js_sys::Function>())
+            && let Ok(ch) = js_sys::Reflect::construct(&mc_ctor, &js_sys::Array::new())
+            && let Ok(port1) = js_sys::Reflect::get(&ch, &JsValue::from_str("port1"))
+            && let Ok(port2) = js_sys::Reflect::get(&ch, &JsValue::from_str("port2"))
+            && let Ok(post_fn) = js_sys::Reflect::get(&port2, &JsValue::from_str("postMessage"))
+                .and_then(|v| v.dyn_into::<js_sys::Function>())
+        {
+            let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+                let p1_cleanup = port1.clone();
+                let p2_cleanup = port2.clone();
+                let cb = Closure::once_into_js(move || {
+                    let _ = js_sys::Reflect::set(
+                        &p1_cleanup,
+                        &JsValue::from_str("onmessage"),
+                        &JsValue::NULL,
+                    );
+                    if let Ok(close1) =
+                        js_sys::Reflect::get(&p1_cleanup, &JsValue::from_str("close"))
+                            .and_then(|v| v.dyn_into::<js_sys::Function>())
+                    {
+                        let _ = close1.call0(&p1_cleanup);
+                    }
+                    if let Ok(close2) =
+                        js_sys::Reflect::get(&p2_cleanup, &JsValue::from_str("close"))
+                            .and_then(|v| v.dyn_into::<js_sys::Function>())
+                    {
+                        let _ = close2.call0(&p2_cleanup);
+                    }
+                    let _ = resolve.call0(&JsValue::UNDEFINED);
+                });
+                let _ = js_sys::Reflect::set(&port1, &JsValue::from_str("onmessage"), &cb);
+                let _ = post_fn.call1(&port2, &JsValue::NULL);
+            });
+            let _ = JsFuture::from(promise).await;
+            return;
+        }
+
+        let Ok(set_timeout) = js_sys::Reflect::get(&global, &JsValue::from_str("setTimeout"))
+            .and_then(|v| v.dyn_into::<js_sys::Function>())
+        else {
+            yield_microtask().await;
+            return;
+        };
+        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+            let cb = Closure::once_into_js(move || {
+                let _ = resolve.call0(&JsValue::UNDEFINED);
+            });
+            let _ = set_timeout.call2(&global, &cb, &JsValue::from_f64(0.0));
+        });
+        let _ = JsFuture::from(promise).await;
+    }
+
     async fn sleep_ms(ms: u32) {
         if ms == 0 {
             yield_microtask().await;

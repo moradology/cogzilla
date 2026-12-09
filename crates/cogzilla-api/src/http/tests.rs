@@ -2361,3 +2361,53 @@ async fn jxl_visual_scientific_wide_and_accept_negotiation_791() {
         let _ = std::fs::remove_file(path);
     }
 }
+
+#[test]
+fn format_request_classifies_and_resolves_render_format() {
+    use crate::http::accept::Negotiation;
+    use crate::http::format::{FormatRequest, FormatSource, RenderFormat};
+    use cogzilla_tiler::SampleType as T;
+    let req = |ext: Option<&str>, q: &str, chosen: Option<&'static str>| {
+        let mut pq = parse_query(Some(q));
+        if let Some(fmt) = chosen {
+            pq.negotiation = Negotiation::Chosen { fmt };
+            pq.format_param = Some(fmt.into());
+        }
+        let parsed = crate::http::parsing::parse_pq_ext_format(ext.or(pq.format_param.as_deref()).unwrap_or("png"), &pq).unwrap();
+        (FormatRequest::from_request(ext, &pq, parsed), pq)
+    };
+    let style = single((0.0, 255.0), ColormapName::Grayscale);
+    let resolve = |(fr, pq): &(FormatRequest, crate::http::query::ParsedQuery), st| {
+        fr.resolve(&FormatSource { pq, source_cog: None, style: &style, sample_type: st, allow_f64: true, will_retype: false }).unwrap()
+    };
+
+    // Auto: nothing asked for. Renders RawRgba and is the only state without a content type.
+    let auto = req(None, "", None);
+    assert_eq!(auto.0, FormatRequest::Auto);
+    assert_eq!(resolve(&auto, T::Uint8), RenderFormat::Auto);
+    assert_eq!(RenderFormat::Auto.render_fmt(), OutputFormat::RawRgba);
+    // An extension or `?format=` is explicit; a negotiated `Accept` winner is not.
+    assert!(matches!(req(Some("png"), "", None).0, FormatRequest::Explicit { ct: "image/png", .. }));
+    assert!(matches!(req(None, "format=webp", None).0, FormatRequest::Explicit { ct: "image/webp", .. }));
+    let webp = req(None, "", Some("webp"));
+    assert!(matches!(webp.0, FormatRequest::Negotiated { ct: "image/webp", .. }));
+    assert!(matches!(resolve(&webp, T::Uint8), RenderFormat::Image { ct: "image/webp", .. }));
+    assert!(matches!(req(Some("png"), "", Some("webp")).0, FormatRequest::Explicit { ct: "image/png", .. }));
+
+    // `.tif` / `.npy` are scientific; 16-bit sources upgrade `.png` to a 16-bit render.
+    // Parsed (unstaged) `.tif` is `RawRgba`; resolve stages it exactly as the routes' pre-staged input.
+    assert!(matches!(resolve(&req(Some("tif"), "", None), T::Float32), RenderFormat::Scientific { render_fmt: OutputFormat::RawF32, ct: GEOTIFF_CONTENT_TYPE, jxl_kind: None, .. }));
+    let pre_staged = (FormatRequest::Explicit { fmt: OutputFormat::RawF32, ct: GEOTIFF_CONTENT_TYPE }, parse_query(Some("")));
+    assert_eq!(resolve(&pre_staged, T::Float32), resolve(&req(Some("tif"), "", None), T::Float32));
+    assert!(matches!(resolve(&req(Some("npy"), "", None), T::Float32), RenderFormat::Scientific { render_fmt: OutputFormat::Npy, .. }));
+    assert_eq!(resolve(&req(Some("png"), "", None), T::Uint8), RenderFormat::Image { render_fmt: OutputFormat::Png, ct: "image/png" });
+    assert_eq!(resolve(&req(Some("png"), "", None), T::Uint16), RenderFormat::Image { render_fmt: OutputFormat::RawF32, ct: "image/png" });
+
+    // Unstyled `.jxl` is lossless scientific; negotiated or styled `.jxl` stays a visual image.
+    if cogzilla_tiler::JXL_ENCODE_ENABLED {
+        assert!(matches!(resolve(&req(Some("jxl"), "", None), T::Float32), RenderFormat::Scientific { render_fmt: OutputFormat::RawF32, jxl_kind: Some(_), ct: "image/jxl", .. }));
+        assert!(matches!(resolve(&req(Some("jxl"), "", None), T::Uint16), RenderFormat::Scientific { render_fmt: OutputFormat::Npy, jxl_kind: Some(_), .. }));
+        assert!(matches!(resolve(&req(Some("jxl"), "rescale=0,1", None), T::Float32), RenderFormat::Image { ct: "image/jxl", .. }));
+        assert!(matches!(resolve(&req(None, "", Some("jxl")), T::Float32), RenderFormat::Image { ct: "image/jxl", .. }));
+    }
+}
