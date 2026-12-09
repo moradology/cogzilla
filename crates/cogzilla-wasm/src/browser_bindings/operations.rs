@@ -30,6 +30,7 @@ pub(super) async fn zarr_op(
             y,
             options,
             rgba,
+            as_view,
         } => {
             let bytes = match options {
                 ZarrOptions::Handle(h) if rgba => {
@@ -52,7 +53,27 @@ pub(super) async fn zarr_op(
                 }
             }
             .map_err(to_js_error)?;
-            Ok(js_sys::Uint8Array::from(bytes.as_ref()).into())
+            if as_view {
+                let view = if rgba {
+                    WasmTileView::new_rgba(bytes)
+                } else {
+                    WasmTileView::new_png(bytes)
+                };
+                Ok(JsValue::from(view))
+            } else {
+                Ok(js_sys::Uint8Array::from(bytes.as_ref()).into())
+            }
+        }
+        ZarrOp::Batch {
+            parsed_inputs,
+            handle,
+        } => {
+            let (coords, format) = parsed_inputs.map_err(to_js_error)?;
+            let batch = eng
+                .render_zarr_tiles_batch_with_handle(&url, &coords, handle, format)
+                .await
+                .map_err(to_js_error)?;
+            Ok(JsValue::from(batch))
         }
     }
 }

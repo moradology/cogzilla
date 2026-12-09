@@ -412,6 +412,28 @@ pub fn build_dem_params(opts: &RenderOptions) -> DemParams {
     p
 }
 
+/// Resolve a [`cogzilla_tiler::TmsDef`] by identifier (defaulting to `WebMercatorQuad` when
+/// omitted or blank).
+pub fn resolve_tms_def(tms_id: Option<&str>) -> Result<&'static cogzilla_tiler::TmsDef, String> {
+    let id = tms_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("WebMercatorQuad");
+    lookup_tms(id).ok_or_else(|| format!("unknown TileMatrixSet '{id}'"))
+}
+
+/// Resolve a [`GeoBox`] for tile `(z, x, y)` against a pre-resolved [`cogzilla_tiler::TmsDef`].
+pub fn resolve_tile_geobox_with_tms(
+    tms: &cogzilla_tiler::TmsDef,
+    z: u8,
+    x: u32,
+    y: u32,
+    tile_size: u32,
+) -> Result<GeoBox, String> {
+    GeoBox::from_tms_tile(tms, z, x, y, Some(tile_size))
+        .map_err(|e| format!("invalid tile ({z}/{x}/{y}) for TMS '{}': {e}", tms.id))
+}
+
 /// Resolve a [`GeoBox`] for tile `(z, x, y)` in the requested TileMatrixSet (defaulting to
 /// `WebMercatorQuad`).
 pub fn resolve_tile_geobox(
@@ -421,13 +443,8 @@ pub fn resolve_tile_geobox(
     y: u32,
     tile_size: u32,
 ) -> Result<GeoBox, String> {
-    let id = tms_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("WebMercatorQuad");
-    let tms = lookup_tms(id).ok_or_else(|| format!("unknown TileMatrixSet '{id}'"))?;
-    GeoBox::from_tms_tile(tms, z, x, y, Some(tile_size))
-        .map_err(|e| format!("invalid tile ({z}/{x}/{y}) for TMS '{id}': {e}"))
+    let tms = resolve_tms_def(tms_id)?;
+    resolve_tile_geobox_with_tms(tms, z, x, y, tile_size)
 }
 
 /// Maximum number of bands accepted in `bidx`/`bands` (matches server/tiler limit).

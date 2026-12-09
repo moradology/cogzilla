@@ -260,24 +260,27 @@ impl WasmByteStore {
             let key_w = key.clone();
             let entry_ref: Rc<RefCell<Option<FlightSlot<T>>>> = Rc::new(RefCell::new(None));
             let entry_ref_w = Rc::clone(&entry_ref);
-            let p = future_to_promise(async move {
-                let stored = fetch(sig).await.inspect(|val| {
-                    let n = remote_bytes(val);
-                    if n > 0 {
-                        telemetry.write(|t| t.remote_bytes_fetched += n);
+            // Type-erase so all `singleflight` instantiations share one `future_to_promise`.
+            let flight: std::pin::Pin<Box<dyn Future<Output = Result<JsValue, JsValue>>>> =
+                Box::pin(async move {
+                    let stored = fetch(sig).await.inspect(|val| {
+                        let n = remote_bytes(val);
+                        if n > 0 {
+                            telemetry.write(|t| t.remote_bytes_fetched += n);
+                        }
+                    });
+                    let me = entry_ref_w.borrow_mut().take();
+                    if let Some(me) = me {
+                        *me.state.borrow_mut() = FlightState::Settled(stored);
+                        let mut guard = in_flight.borrow_mut();
+                        let map = map_of(&mut guard);
+                        if map.get(&key_w).is_some_and(|cur| Rc::ptr_eq(cur, &me)) {
+                            map.remove(&key_w);
+                        }
                     }
+                    Ok(JsValue::UNDEFINED)
                 });
-                let me = entry_ref_w.borrow_mut().take();
-                if let Some(me) = me {
-                    *me.state.borrow_mut() = FlightState::Settled(stored);
-                    let mut guard = in_flight.borrow_mut();
-                    let map = map_of(&mut guard);
-                    if map.get(&key_w).is_some_and(|cur| Rc::ptr_eq(cur, &me)) {
-                        map.remove(&key_w);
-                    }
-                }
-                Ok(JsValue::UNDEFINED)
-            });
+            let p = future_to_promise(flight);
             let created = Rc::new(FlightEntry {
                 promise: p,
                 state: RefCell::new(FlightState::Pending {
