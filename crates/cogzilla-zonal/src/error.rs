@@ -1,37 +1,22 @@
-//! Typed error model for `cogzilla-zonal`.
+//! Typed error model for `cogzilla-zonal`: the `exactcover` error plus a bridge to the
+//! workspace-wide [`ErrorKind`].
 
 pub use cogzilla_rt::ErrorKind;
+pub use exactcover::Error as ZonalError;
 
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum ZonalError {
-    #[error("invalid zonal input: {0}")]
-    BadRequest(String),
-    #[error("singular affine transform")]
-    SingularTransform,
-    #[error("invalid geometry: {0}")]
-    InvalidGeometry(String),
-    #[error("invalid class id {value} (expected 0..{num_classes})")]
-    InvalidClassId { value: String, num_classes: usize },
-    #[error("unsupported geometry {kind} for burn mode {mode}")]
-    UnsupportedGeometry { kind: &'static str, mode: &'static str },
-    #[error("burned label tensor size {requested_bytes} bytes exceeds cap {max_bytes} bytes")]
-    AllocationLimitExceeded { requested_bytes: usize, max_bytes: usize },
+/// Classify a [`ZonalError`] with the workspace-wide [`ErrorKind`].
+pub trait ZonalErrorExt {
+    /// Classify this error into a high-level [`ErrorKind`] cause.
+    fn error_kind(&self) -> ErrorKind;
 }
 
-impl ZonalError {
-    /// Classify this error into a high-level [`ErrorKind`] cause.
-    pub fn kind(&self) -> ErrorKind {
-        match self {
-            Self::BadRequest(_)
-            | Self::SingularTransform
-            | Self::InvalidGeometry(_)
-            | Self::InvalidClassId { .. }
-            | Self::UnsupportedGeometry { .. } => ErrorKind::InvalidInput,
-            Self::AllocationLimitExceeded { .. } => ErrorKind::LimitExceeded,
+impl ZonalErrorExt for ZonalError {
+    fn error_kind(&self) -> ErrorKind {
+        match self.kind() {
+            exactcover::ErrorKind::LimitExceeded => ErrorKind::LimitExceeded,
+            // `exactcover::ErrorKind` is `#[non_exhaustive]`; anything else is a caller-input
+            // problem.
+            _ => ErrorKind::InvalidInput,
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

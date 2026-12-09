@@ -1,3 +1,4 @@
+use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use cogzilla_raster::Affine2D;

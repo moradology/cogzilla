@@ -1,6 +1,7 @@
 //! Thin HTTP handlers for `/zarr/statistics` (GET/POST), `/zarr/points`, `/zarr/profile`,
 //! and `/zarr/feature` (POST), backed by [`ZarrReader`](cogzilla_tiler::ZarrReader) (`DatasetReader`).
 
+use cogzilla_tiler::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use bytes::Bytes;

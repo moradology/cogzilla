@@ -3,6 +3,7 @@
 //! `cogzilla_zonal::StreamingZonalAcc` (#828, #855).
 
 #[cfg(any(test, feature = "zonal"))]
+use cogzilla_zonal::PolygonMaskCrsExt;
 use std::borrow::Cow;
 #[cfg(any(feature = "zonal", test))]
 use std::collections::BTreeMap;

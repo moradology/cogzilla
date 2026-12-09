@@ -80,7 +80,7 @@ fn compute_f32_band_stats_with_gpu_impl(
         let dtype = opts
             .hist_dtype
             .unwrap_or_else(|| HistDtype::infer(pixels.iter().copied()));
-        if let Some(stats) = gpu_band_stats_to_json(&gs, pixels.len(), description, opts, dtype, None) {
+        if let Some(stats) = gpu_band_stats_to_json(&gs, pixels.len(), description, &opts.core(), dtype, None) {
             return stats;
         }
     }
@@ -103,7 +103,7 @@ fn gpu_band_stats_to_json_impl(
     gs: &crate::gpu::ReducedBandStats,
     denom_pixels: usize,
     description: &str,
-    opts: &StatsOptions,
+    opts: &cogzilla_zonal::CoreStatsOptions,
     dtype: HistDtype,
     values: Option<&[f32]>,
 ) -> Option<serde_json::Value> {
@@ -170,7 +170,7 @@ pub fn gpu_band_stats_to_json(
     gs: &crate::gpu::ReducedBandStats,
     denom_pixels: usize,
     description: &str,
-    opts: &StatsOptions,
+    opts: &cogzilla_zonal::CoreStatsOptions,
     dtype: HistDtype,
     values: Option<&[f32]>,
 ) -> Option<serde_json::Value> {

@@ -14,7 +14,7 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_rt::WorkingMemorySite;
 use cogzilla_tiff::PlanarConfig;
-use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
+use cogzilla_zonal::{HistDtype, PolygonMask, PolygonMaskCrsExt, StatsOptions};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{
@@ -56,7 +56,7 @@ pub(crate) fn band_hist_dtype(
     f64_unscale: bool,
 ) -> HistDtype {
     let st = if f64_unscale { cogzilla_raster::SampleType::Float64 } else { sample_type };
-    HistDtype::for_sample_type(st, unscale)
+    cogzilla_zonal::hist_dtype_for(st, unscale)
 }
 
 /// Estimate peak transient working memory (bytes) for `PolygonMask::rasterize_all_touched_bits`:
@@ -271,7 +271,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 let expr_dtype = exprs.first().map(|(desc, _)| {
                     HistDtype::for_expression(
                         desc,
-                        HistDtype::for_sample_type(full.sample_type, unscale),
+                        cogzilla_zonal::hist_dtype_for(full.sample_type, unscale),
                     )
                 });
                 for (i, (desc, prog)) in exprs.iter().enumerate() {
@@ -348,7 +348,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 StatsOptions {
                     hist_dtype: opts
                         .hist_dtype
-                        .or(Some(HistDtype::for_sample_type(full.sample_type, unscale))),
+                        .or(Some(cogzilla_zonal::hist_dtype_for(full.sample_type, unscale))),
                     ..opts.clone()
                 }
             };
@@ -378,7 +378,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 WorkingMemorySite::StatisticsCoverage,
                 burn_bytes,
             )?;
-            pm.rasterize_all_touched_bits(
+            pm.rasterize_all_touched_bits_in_crs(
                 out_w as usize,
                 out_h as usize,
                 eff_bbox,
@@ -410,7 +410,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 let expr_opts = StatsOptions {
                     hist_dtype: opts.hist_dtype.or(Some(HistDtype::for_expression(
                         desc,
-                        HistDtype::for_sample_type(full.sample_type, unscale),
+                        cogzilla_zonal::hist_dtype_for(full.sample_type, unscale),
                     ))),
                     ..opts.clone()
                 };
@@ -448,7 +448,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         let band_opts = StatsOptions {
             hist_dtype: opts
                 .hist_dtype
-                .or(Some(HistDtype::for_sample_type(full.sample_type, unscale))),
+                .or(Some(cogzilla_zonal::hist_dtype_for(full.sample_type, unscale))),
             ..opts.clone()
         };
         for chunk in sel_bands.chunks(15) {

@@ -137,7 +137,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
                 offset: 0.0,
                 nodata_override: None,
                 description: desc,
-                opts: &opts,
+                opts: &opts.core(),
                 dtype: Some(opts.hist_dtype.unwrap_or(dtype)),
             })
         };

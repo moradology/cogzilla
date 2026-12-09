@@ -197,10 +197,10 @@ pub(super) fn compute_expression_statistics_cpu(
                         &gs,
                         denom_pixels,
                         expr_str,
-                        opts,
+                        &opts.core(),
                         HistDtype::for_expression(
                             expr_str,
-                            HistDtype::for_sample_type(ifd.sample_type, unscale),
+                            cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale),
                         ),
                         None,
                     )?,
@@ -368,7 +368,7 @@ pub(super) fn compute_expression_statistics_cpu(
     let mut out = serde_json::Map::new();
     for (i, ((expr_str, _), vals)) in exprs.iter().zip(accs).enumerate() {
         let dtype = opts.hist_dtype.unwrap_or_else(|| {
-            HistDtype::for_expression(expr_str, HistDtype::for_sample_type(ifd.sample_type, unscale))
+            HistDtype::for_expression(expr_str, cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale))
         });
         let val = super::cpu::finalize_acc_with_optional_gpu(
             BandStatsAcc::Floats(vals),
@@ -381,7 +381,7 @@ pub(super) fn compute_expression_statistics_cpu(
                 offset: 0.0,
                 nodata_override: None,
                 description: expr_str,
-                opts,
+                opts: &opts.core(),
                 dtype: Some(dtype),
             },
         );

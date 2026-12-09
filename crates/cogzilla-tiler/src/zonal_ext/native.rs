@@ -293,7 +293,7 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     let opts_owned = opts.clone();
     let exprs_owned = exprs.to_vec();
     let band_dtype = if cogs.iter().all(|c| {
-        HistDtype::for_sample_type(c.index.ifds[ifd_idx].sample_type, unscale) == HistDtype::Float32
+        cogzilla_zonal::hist_dtype_for(c.index.ifds[ifd_idx].sample_type, unscale) == HistDtype::Float32
     }) {
         HistDtype::Float32
     } else {

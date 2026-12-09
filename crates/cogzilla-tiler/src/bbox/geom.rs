@@ -1,5 +1,6 @@
 //! Coordinate grid geometry construction for bbox and preview renders.
 
+use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use cogzilla_io::OpenedCog;
@@ -229,7 +230,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         rpc_ctx,
     } = params;
     #[cfg(feature = "zonal")]
-    let coverage = || poly_mask.map(|pm| pm.rasterize_all_touched_bits(w, h, bbox, dst_crs));
+    let coverage = || poly_mask.map(|pm| pm.rasterize_all_touched_bits_in_crs(w, h, bbox, dst_crs));
     #[cfg(not(feature = "zonal"))]
     let coverage = || None::<(Vec<u32>, usize)>;
     let ifd = &primary.index.ifds[ifd_idx];
@@ -607,7 +608,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                     #[cfg(feature = "zonal")]
                     let touched_mask: Option<Vec<bool>> = poly_mask_owned
                         .as_ref()
-                        .map(|pm| pm.rasterize_all_touched(w, h, bbox, &dst_crs));
+                        .map(|pm| pm.rasterize_all_touched_in_crs(w, h, bbox, &dst_crs));
                     #[cfg(not(feature = "zonal"))]
                     let touched_mask: Option<Vec<bool>> = None;
                     let uv_ctx = crate::geo::DstToIfdUvContext {

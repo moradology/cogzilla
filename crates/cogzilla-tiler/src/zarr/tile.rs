@@ -596,12 +596,12 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
                     let dtype = if selection.is_temporal() {
                         HistDtype::Float64
                     } else {
-                        HistDtype::for_sample_type(
+                        cogzilla_zonal::hist_dtype_for(
                             sel_var.meta.dtype,
                             unscale && src.scale_offset().is_some(),
                         )
                     };
-                    gpu_band_stats_to_json(&gs, n_pix, &sel_var.name, opts, dtype, None)
+                    gpu_band_stats_to_json(&gs, n_pix, &sel_var.name, &opts.core(), dtype, None)
                 })
             } else {
                 None

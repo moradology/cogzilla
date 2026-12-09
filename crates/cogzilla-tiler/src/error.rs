@@ -127,7 +127,7 @@ impl TilerError {
             Self::Zarr(z) => z.kind(),
             Self::BadRequest(_) => ErrorKind::InvalidInput,
             #[cfg(feature = "polygon-stats")]
-            Self::Zonal(z) => z.kind(),
+            Self::Zonal(z) => cogzilla_zonal::ZonalErrorExt::error_kind(z),
             #[cfg(any(feature = "mosaic", feature = "zones"))]
             Self::Catalog(c) => c.kind(),
             Self::LimitExceeded(_) => ErrorKind::LimitExceeded,

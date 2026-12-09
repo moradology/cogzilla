@@ -1,3 +1,4 @@
+use cogzilla_zonal::PixelAreaModelCrsExt;
 use super::*;
 use cogzilla_kernel::ExprProgram;
 use cogzilla_proj::CrsModel;
@@ -716,7 +717,7 @@ fn gpu_bands_parity_with_cpu_weighted_stats() {
                 },
                 area_weighted: opts.area_weighted,
                 description: desc,
-                opts: &opts,
+                opts: &opts.core(),
             },
         );
 
@@ -838,7 +839,7 @@ fn gpu_exprs_parity_with_cpu_weighted_stats() {
             },
             area_weighted: opts.area_weighted,
             description: expr_str,
-            opts: &opts,
+            opts: &opts.core(),
         },
     );
 

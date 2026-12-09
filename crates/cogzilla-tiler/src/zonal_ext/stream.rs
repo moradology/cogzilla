@@ -4,6 +4,7 @@
 //!
 //! Polygon statistics use [`crate::CoverageModel::ExactAreaFraction`].
 
+use cogzilla_zonal::PolygonMaskCrsExt;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -410,7 +411,7 @@ where
         let geom_crs = srid_crs.filter(|crs| !crs.is_wgs84_degrees());
         let (mask, bbox) = PolygonMask::from_zone_geometry_in_crs(&zf.geometry, geom_crs)
             .map_err(|e| {
-                if e.kind() == crate::ErrorKind::InvalidInput {
+                if cogzilla_zonal::ZonalErrorExt::error_kind(&e) == crate::ErrorKind::InvalidInput {
                     TilerError::BadRequest(format!("zone feature[{idx}]: {e}"))
                 } else {
                     e.into()

@@ -1,9 +1,7 @@
-use cogzilla_proj::CrsModel;
 use cogzilla_zonal::{
-    HistDtype, PolygonMask, StatsOptions, WeightedGeom, WeightedStatsParams,
-    compute_exact_grid_polygon_stats_in_crs, compute_typed_weighted_f64_band_stats,
-    wgs84_geographic_cell_area_m2,
+    PolygonMask, StatsOptions, compute_exact_grid_polygon_stats_in_crs, wgs84_geographic_cell_area_m2,
 };
+use cogzilla_proj::CrsModel;
 use serde_json::{Value, json};
 
 fn grid_stats(geom: Value, bbox: [f64; 4], crs: &CrsModel, pixels: &[f32], opts: &StatsOptions) -> Value {
@@ -85,55 +83,4 @@ fn tiny_rectangle_half_outside_keeps_fractional_count() {
     assert_eq!(stats["count"], 2.0_f64.powi(-23));
     assert_eq!(stats["valid_percent"], 50.0);
     assert_eq!(stats["categories"]["3"], stats["count"]);
-}
-
-fn weighted(values: &[f64], cov: &[f64], opts: &StatsOptions) -> Value {
-    compute_typed_weighted_f64_band_stats(
-        values,
-        &WeightedStatsParams {
-            cov,
-            win_w: values.len(),
-            win_h: 1,
-            geom: WeightedGeom::Point,
-            area_weighted: false,
-            description: "",
-            opts,
-        },
-    )
-}
-
-#[test]
-fn typed_histogram_preserves_f64_endpoints_and_explicit_override() {
-    let mut opts = StatsOptions { histogram_bins: 2, ..Default::default() };
-    let stats = weighted(&[0.1, 0.7], &[1., 1.], &opts);
-    assert_eq!(stats["histogram"][0], json!([1.0, 1.0]));
-    opts.hist_dtype = Some(HistDtype::Float32);
-    let stats = weighted(&[0.1, 0.7], &[1., 1.], &opts);
-    assert_eq!(stats["histogram"][1][0], f64::from(0.1_f32));
-    assert_eq!(stats["histogram"][1][2], f64::from(0.7_f32));
-}
-
-#[test]
-fn midpoint_quantiles_group_equal_values_before_interpolation() {
-    let opts = StatsOptions { percentiles: vec![50.0], ..Default::default() };
-    for cov in [[0.25, 0.75, 1.], [0.75, 0.25, 1.]] {
-        let stats = weighted(&[0., 0., 10.], &cov, &opts);
-        assert_eq!(stats["median"], 5.0);
-        assert_eq!(stats["percentile_50"], 5.0);
-    }
-    let stats = weighted(&[0., 0., 10.], &[1.; 3], &opts);
-    assert_eq!(stats["median"], 0.0);
-}
-
-#[test]
-fn weighted_moments_and_quantiles_survive_extreme_ranges_and_offsets() {
-    for cov in [[1., 1.], [0.5, 0.5]] {
-        let stats = weighted(&[-1e308, 1e308], &cov, &StatsOptions::default());
-        assert_eq!(stats["std"], 1e308);
-        assert_eq!(stats["median"], 0.0);
-        let a = 2.0_f64.powi(53);
-        let stats = weighted(&[a, a + 2.], &cov, &StatsOptions::default());
-        assert_eq!(stats["std"], 1.0);
-        assert!(stats["histogram"]["error"].is_string());
-    }
 }

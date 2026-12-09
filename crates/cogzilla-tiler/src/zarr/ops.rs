@@ -2,6 +2,7 @@
 //! render-spec validation, CRS/bbox resolution, tile/contours/point/profile orchestration,
 //! and telemetry formatting.
 
+use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use cogzilla_kernel::{ColorFormula, CustomColormap};

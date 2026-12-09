@@ -613,13 +613,12 @@ fn error_kind_alignment_matrix_across_crates() {
         ErrorKind::InvalidInput
     );
     assert_eq!(CatalogError::InvalidCql2("bad filter".into()).kind(), ErrorKind::InvalidInput);
-    assert_eq!(ZonalError::SingularTransform.kind(), ErrorKind::InvalidInput);
+    assert_eq!(cogzilla_zonal::ZonalErrorExt::error_kind(&ZonalError::SingularTransform), ErrorKind::InvalidInput);
     assert_eq!(
-        ZonalError::UnsupportedGeometry {
+        cogzilla_zonal::ZonalErrorExt::error_kind(&ZonalError::UnsupportedGeometry {
             kind: "Point",
             mode: "FractionalCoverage",
-        }
-        .kind(),
+        }),
         ErrorKind::InvalidInput
     );
     assert_eq!(TmsError::InvalidGeoBox("degenerate".into()).kind(), ErrorKind::InvalidInput);
@@ -743,11 +742,10 @@ fn error_kind_alignment_matrix_across_crates() {
         ErrorKind::LimitExceeded
     );
     assert_eq!(
-        ZonalError::AllocationLimitExceeded {
+        cogzilla_zonal::ZonalErrorExt::error_kind(&ZonalError::AllocationLimitExceeded {
             requested_bytes: 2048,
             max_bytes: 1024,
-        }
-        .kind(),
+        }),
         ErrorKind::LimitExceeded
     );
     assert_eq!(
