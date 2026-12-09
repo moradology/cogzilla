@@ -23,18 +23,25 @@ struct FlightState {
     bytes: BytesMut,
     body_len: u64,
     published: bool,
+    slices: ahash::AHashMap<(u64, u32), Bytes>,
     closed: bool,
 }
 
 impl FlightState {
-    fn ready_slice(&self, start: u64, item: &PendingItem) -> Option<Bytes> {
-        let from = usize::try_from(item.offset.checked_sub(start)?).ok()?;
-        let to = from.checked_add(item.len as usize)?;
+    fn ready_slice(&mut self, start: u64, offset: u64, len: u32) -> Option<Bytes> {
+        let from = usize::try_from(offset.checked_sub(start)?).ok()?;
+        let to = from.checked_add(len as usize)?;
         // Commit the last byte only after checking the final HTTP body framing.
         if to as u64 >= self.body_len {
             return None;
         }
-        self.bytes.get(from..to).map(Bytes::copy_from_slice)
+        let data = self.bytes.get(from..to)?;
+        Some(
+            self.slices
+                .entry((offset, len))
+                .or_insert_with(|| Bytes::copy_from_slice(data))
+                .clone(),
+        )
     }
 }
 
@@ -57,12 +64,16 @@ impl SpanFlight {
         }
     }
 
-    pub(super) fn covers(&self, item: &PendingItem, validator: Option<&RemoteValidator>) -> bool {
+    pub(super) fn covers(
+        &self,
+        offset: u64,
+        len: u32,
+        validator: Option<&RemoteValidator>,
+    ) -> bool {
         self.validator.as_ref() == validator
-            && self.start <= item.offset
-            && item
-                .offset
-                .checked_add(u64::from(item.len))
+            && self.start <= offset
+            && offset
+                .checked_add(u64::from(len))
                 .is_some_and(|end| end <= self.end)
     }
 
@@ -71,7 +82,7 @@ impl SpanFlight {
         if state.closed {
             return Err(item);
         }
-        if let Some(slice) = state.ready_slice(self.start, &item) {
+        if let Some(slice) = state.ready_slice(self.start, item.offset, item.len) {
             state.published |= item.tx.send(Ok(slice)).is_ok();
         } else {
             state.waiters.push(item);
@@ -95,10 +106,13 @@ impl SpanFlight {
     }
 
     pub(super) fn finish(&self, source: &CogSource, result: Result<RangeResponse, IoError>) {
-        let waiters = {
+        let (waiters, mut slices) = {
             let mut state = self.state.lock();
             state.closed = true;
-            std::mem::take(&mut state.waiters)
+            (
+                std::mem::take(&mut state.waiters),
+                std::mem::take(&mut state.slices),
+            )
         };
         let result = result.map_err(Arc::new);
         let uri = source_display_uri(source);
@@ -127,7 +141,10 @@ impl SpanFlight {
                 }
                 let slice = slice.map_err(Arc::new)?;
                 Ok(if resp.bytes.len() > slice.len().saturating_mul(2) {
-                    Bytes::copy_from_slice(&slice)
+                    slices
+                        .entry((item.offset, slice.len() as u32))
+                        .or_insert_with(|| Bytes::copy_from_slice(&slice))
+                        .clone()
                 } else {
                     slice
                 })
@@ -140,11 +157,15 @@ impl SpanFlight {
 impl PartialBody for SpanFlight {
     fn append(&self, chunk: &Bytes, expected: u64) {
         let mut state = self.state.lock();
+        if state.body_len == 0 {
+            state.bytes.reserve(expected.min(1024 * 1024) as usize);
+        }
         state.bytes.extend_from_slice(chunk);
         state.body_len = expected;
         let mut i = 0;
         while i < state.waiters.len() {
-            if let Some(slice) = state.ready_slice(self.start, &state.waiters[i]) {
+            let PendingItem { offset, len, .. } = state.waiters[i];
+            if let Some(slice) = state.ready_slice(self.start, offset, len) {
                 let item = state.waiters.swap_remove(i);
                 state.published |= item.tx.send(Ok(slice)).is_ok();
             } else {
@@ -160,12 +181,24 @@ impl PartialBody for SpanFlight {
         self.state.lock().bytes.split().freeze()
     }
 
-    fn reset_unpublished(&self) -> bool {
+    fn reset_for_retry(&self) -> bool {
         let mut state = self.state.lock();
-        if state.published {
+        // Only a single strong entity-tag pins a replay to the published revision.
+        let pinned = self
+            .validator
+            .as_ref()
+            .and_then(RemoteValidator::strong_etag)
+            .and_then(|tag| tag.trim().strip_prefix('"')?.strip_suffix('"'))
+            .is_some_and(|opaque| {
+                opaque
+                    .bytes()
+                    .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
+            });
+        if state.published && !pinned {
             return false;
         }
         state.bytes.clear();
+        state.slices.clear();
         state.body_len = 0;
         true
     }

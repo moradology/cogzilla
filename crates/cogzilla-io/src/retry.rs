@@ -421,7 +421,7 @@ async fn read_body_with_deadline(
 pub(crate) trait PartialBody: Sync {
     fn append(&self, chunk: &Bytes, expected: u64);
     fn take_bytes(&self) -> Bytes;
-    fn reset_unpublished(&self) -> bool;
+    fn reset_for_retry(&self) -> bool;
 }
 
 fn partial_body_len(
@@ -432,21 +432,16 @@ fn partial_body_len(
     url: &str,
 ) -> Result<u64, IoError> {
     // classify_read has already checked the unit, start, content type and validator.
-    let expected = total.unwrap_or(end).min(end).saturating_sub(start);
-    let valid_extent = head
+    let expected = head
         .content_range
         .and_then(|cr| cr.split_once('-'))
         .and_then(|(_, rest)| rest.split_once('/'))
-        .is_some_and(|(last, size)| {
-            (size.trim() == "*" || size.trim().parse::<u64>().is_ok())
-                && expected > 0
-                && last.trim().parse::<u64>().ok() == Some(start + expected - 1)
-        });
-    if !valid_extent || head.content_length.is_some_and(|n| n != expected) {
-        return Err(IoError::Transport(format!(
-            "inconsistent 206 range for {url}"
-        )));
-    }
+        .filter(|(_, size)| size.trim() == "*" || size.trim().parse::<u64>().is_ok())
+        .and_then(|(last, _)| last.trim().parse::<u64>().ok())
+        .filter(|&last| last >= start && last < total.unwrap_or(end).min(end))
+        .map(|last| last - start + 1)
+        .filter(|&len| head.content_length.is_none_or(|n| n == len))
+        .ok_or_else(|| IoError::Transport(format!("inconsistent 206 range for {url}")))?;
     Ok(expected)
 }
 
@@ -473,7 +468,7 @@ async fn read_partial_body(
             }
             Ok(Ok(None)) => break,
             // Once bytes have been published, replaying an unpinned GET could mix revisions.
-            Ok(Err(e)) if sink.reset_unpublished() => {
+            Ok(Err(e)) if sink.reset_for_retry() => {
                 return Err(transport_error(e, permit, ctx.attempt));
             }
             Ok(Err(e)) => return Err(io_error_from_reqwest(e).into()),

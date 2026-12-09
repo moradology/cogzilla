@@ -259,7 +259,11 @@ impl CogStore {
             && len > 0
             && len <= u32::MAX as u64
         {
-            match self.range_coalescer.try_bypass_sparse(&source) {
+            match self.range_coalescer.try_bypass_sparse(
+                &source,
+                None,
+                std::iter::once((start, len as u32)),
+            ) {
                 Ok(bypass) => {
                     let resp = source.fetch_range_with_meta(start, end, None).await?;
                     let item = crate::backend::TileByteReq { slot: 0, offset: start, len: len as u32 };
@@ -271,11 +275,9 @@ impl CogStore {
                     let mut results = self
                         .range_coalescer
                         .fetch_uri_ranges(source, None, &[(start, len as u32)], None, origin)
-                        .await;
-                    return results
-                        .pop()
-                        .unwrap_or_else(|| Ok(bytes::Bytes::new()))
-                        .map_err(IoError::Shared);
+                        .await
+                        .map_err(IoError::Shared)?;
+                    return Ok(results.pop().unwrap_or_default());
                 }
             }
         }
@@ -388,7 +390,11 @@ impl CogStore {
         let mut sparse_bypass = None;
         if !source.is_local() && !reqs.is_empty() && self.range_coalescer.is_enabled() {
             let bypass = if reqs.len() == 1 {
-                self.range_coalescer.try_bypass_sparse(&source)
+                self.range_coalescer.try_bypass_sparse(
+                    &source,
+                    validator,
+                    reqs.iter().map(|r| (r.offset, r.len)),
+                )
             } else {
                 Err(None)
             };
@@ -405,9 +411,10 @@ impl CogStore {
                             max_concurrency,
                             origin,
                         )
-                        .await;
+                        .await
+                        .map_err(IoError::Shared)?;
                     for (req, slice) in reqs.drain(..).zip(slices) {
-                        out[req.slot] = slice.map_err(IoError::Shared)?;
+                        out[req.slot] = slice;
                     }
                 }
             }

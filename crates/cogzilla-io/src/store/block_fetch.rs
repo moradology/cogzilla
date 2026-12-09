@@ -503,7 +503,24 @@ impl CogStore {
             return Ok(());
         }
         if self.range_coalescer.is_enabled() {
-            match self.range_coalescer.try_bypass_sparse(ctx.cog_source) {
+            // Resolve mask/alpha ranges lazily, only when sparse bypass needs
+            // to check a live object for an already-covered read.
+            let ranges = owned.iter().flat_map(|item| {
+                let (primary, masked) = if ctx.no_sidecar_mask {
+                    (Some((item.offset, item.count)), Vec::new())
+                } else {
+                    let (_, reqs, _) = ctx.masked_block_plan::<APPLY_MASK>(item);
+                    (None, reqs)
+                };
+                primary
+                    .into_iter()
+                    .chain(masked.into_iter().map(|r| (r.offset, r.len)))
+            });
+            match self.range_coalescer.try_bypass_sparse(
+                ctx.cog_source,
+                ctx.cog.remote_validator(),
+                ranges,
+            ) {
                 Ok(bypass) => {
                     self.fetch_remote_coalesced_spans::<APPLY_MASK>(
                         ctx,
@@ -858,28 +875,8 @@ impl CogStore {
         let mut ranges = Vec::new();
         let mut slots = FxHashMap::default();
         for item in owned.iter() {
-            let mut sidecars = SidecarBatch::new(1);
-            let mut reqs = Vec::new();
-            let mut targets = Vec::new();
+            let (sidecars, reqs, targets) = ctx.masked_block_plan::<APPLY_MASK>(item);
             let tidx = ctx.tile_indices[item.slot];
-            let sparse = tidx.is_some_and(|tidx| {
-                sidecars.plan_slot(
-                    0,
-                    ctx.ifd,
-                    ctx.ifd.validity_sidecar(APPLY_MASK),
-                    tidx,
-                    &mut reqs,
-                    &mut targets,
-                )
-            });
-            if !sparse {
-                targets.push(BatchRangeTarget::Primary(0));
-                reqs.push(TileByteReq {
-                    slot: targets.len() - 1,
-                    offset: item.offset,
-                    len: item.count,
-                });
-            }
             let inputs: Vec<_> = reqs
                 .into_iter()
                 .map(|r| {
@@ -1668,6 +1665,35 @@ struct BlockFetchContext<'a> {
 }
 
 impl<'a> BlockFetchContext<'a> {
+    fn masked_block_plan<const APPLY_MASK: bool>(
+        &self,
+        item: &OwnedBlockSlot,
+    ) -> (SidecarBatch, Vec<TileByteReq>, Vec<BatchRangeTarget>) {
+        let mut sidecars = SidecarBatch::new(1);
+        let mut reqs = Vec::new();
+        let mut targets = Vec::new();
+        let tidx = self.tile_indices[item.slot];
+        let sparse = tidx.is_some_and(|tidx| {
+            sidecars.plan_slot(
+                0,
+                self.ifd,
+                self.ifd.validity_sidecar(APPLY_MASK),
+                tidx,
+                &mut reqs,
+                &mut targets,
+            )
+        });
+        if !sparse {
+            targets.push(BatchRangeTarget::Primary(0));
+            reqs.push(TileByteReq {
+                slot: targets.len() - 1,
+                offset: item.offset,
+                len: item.count,
+            });
+        }
+        (sidecars, reqs, targets)
+    }
+
     fn new<const APPLY_MASK: bool>(
         cog: &'a OpenedCog,
         cog_source: &'a CogSource,
