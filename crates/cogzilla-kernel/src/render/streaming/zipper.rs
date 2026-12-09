@@ -76,6 +76,49 @@ pub struct RowZipper {
 }
 
 impl RowZipper {
+    fn minimum_skew(height: usize, sampling: &[VerticalSampling]) -> usize {
+        let half = sampling
+            .iter()
+            .filter(|&&s| s != VerticalSampling::Native)
+            .count();
+        let bilinear = sampling
+            .iter()
+            .filter(|&&s| s == VerticalSampling::Bilinear2x)
+            .count();
+        // The last bilinear input unlocks three rows (including the clamped edge).
+        // Two such streams must bridge that entire gap; a native peer can meet
+        // a single doubled stream halfway through its jump.
+        if sampling.len() == 1 {
+            0
+        } else if height > 2 && bilinear >= 2 {
+            3
+        } else if half >= 2 || (height > 2 && bilinear > 0) {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Budget queued f32 samples across all streams, allowing at least the skew
+    /// required to advance one row at a time on the supplied grids.
+    pub fn with_byte_budget(
+        width: usize,
+        height: usize,
+        sampling: &[VerticalSampling],
+        bytes: usize,
+    ) -> Result<Self, ScanlineError> {
+        let row_bytes = width
+            .saturating_mul(sampling.len())
+            .saturating_mul(size_of::<f32>());
+        let rows = bytes.checked_div(row_bytes).ok_or(ScanlineError::Layout)?;
+        Self::new(
+            width,
+            height,
+            sampling,
+            rows.min(height).max(Self::minimum_skew(height, sampling)),
+        )
+    }
+
     /// Limit skew in ready-to-emit output rows. Bilinear interpolation also
     /// retains its two native taps. Doubled streams require an even height.
     /// Streams carry no band or mask identifiers. Callers must select
@@ -93,27 +136,7 @@ impl RowZipper {
         {
             return Err(ScanlineError::Layout);
         }
-        let half = sampling
-            .iter()
-            .filter(|&&s| s != VerticalSampling::Native)
-            .count();
-        let bilinear = sampling
-            .iter()
-            .filter(|&&s| s == VerticalSampling::Bilinear2x)
-            .count();
-        // The last bilinear input unlocks three rows (including the clamped edge).
-        // Two such streams must bridge that entire gap; a native peer can meet
-        // a single doubled stream halfway through its jump.
-        let min_skew = if sampling.len() == 1 {
-            0
-        } else if height > 2 && bilinear >= 2 {
-            3
-        } else if half >= 2 || (height > 2 && bilinear > 0) {
-            2
-        } else {
-            1
-        };
-        if max_skew_rows < min_skew {
+        if max_skew_rows < Self::minimum_skew(height, sampling) {
             return Err(ScanlineError::Skew);
         }
         let streams = sampling
@@ -133,18 +156,11 @@ impl RowZipper {
         })
     }
 
-    /// Append consecutive native rows. A skew error consumes no input, so
-    /// the caller may advance another stream or retry with a shorter slice.
-    pub fn push(
-        &mut self,
-        stream: usize,
-        samples: &[f32],
-    ) -> Result<ZippedRowBatch, ScanlineError> {
+    /// Validate a prospective push before allocating its converted samples.
+    /// Returns the end of the synchronized output prefix.
+    pub fn ready_after_push(&self, stream: usize, count: usize) -> Result<usize, ScanlineError> {
         let s = self.streams.get(stream).ok_or(ScanlineError::Layout)?;
-        let count = samples.len() / self.width;
-        if !samples.len().is_multiple_of(self.width)
-            || count > s.sampling.height(self.height) - s.received
-        {
+        if count > s.sampling.height(self.height) - s.received {
             return Err(ScanlineError::Layout);
         }
         let mut ready = self.height;
@@ -159,6 +175,21 @@ impl RowZipper {
             return Err(ScanlineError::Skew);
         }
 
+        Ok(ready)
+    }
+
+    /// Append consecutive native rows. A skew error consumes no input, so
+    /// the caller may advance another stream or retry with a shorter slice.
+    pub fn push(
+        &mut self,
+        stream: usize,
+        samples: &[f32],
+    ) -> Result<ZippedRowBatch, ScanlineError> {
+        if !samples.len().is_multiple_of(self.width) {
+            return Err(ScanlineError::Layout);
+        }
+        let count = samples.len() / self.width;
+        let ready = self.ready_after_push(stream, count)?;
         let rows = ready - self.emitted;
         let mut batch = ZippedRowBatch {
             start_row: self.emitted,

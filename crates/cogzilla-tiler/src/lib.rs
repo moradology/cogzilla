@@ -283,6 +283,17 @@ pub use cogzilla_io::internal::{coalesce_ranges, parse_content_range_total_str, 
 #[doc(hidden)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::internal::find_forbidden_source;
+/// Incremental TIFF block decoding and native-grid row rendering for frontends.
+pub mod streaming {
+    pub use cogzilla_codec::{
+        PlanarConfig, StreamingBlockDecoder, StreamingBlockSpec, StreamingCompression, quantize_f16_nodata,
+    };
+    pub use cogzilla_kernel::render::{
+        RgbStyle, RgbaRowBatch, RowZipper, ScanlineKernel, ScanlineMode, SingleBandStyle, VerticalSampling,
+    };
+    pub use cogzilla_proj::{ORIGIN_SHIFT, geodesic_inverse, unwrap_lon_near};
+    pub use cogzilla_raster::{BandIndex, SampleValue};
+}
 pub use cogzilla_codec::{CodecError, compress_brotli, compress_gzip, decode_png_rgba, decompress_gzip_limited};
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::{PixelSelectionError, Selected, Selection};
