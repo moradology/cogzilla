@@ -1516,15 +1516,17 @@ impl PgStac {
 
     /// Materialize one asset of a registered search as a [`cogzilla_catalog::SceneCatalog`].
     /// The snapshot covers the supplied WGS84 GeoJSON geometry and respects the item,
-    /// scan, time and coverage limits. Set both `exitwhenfull` and `skipcovered` to
-    /// false to include overlapping scenes for subsequent subregion queries.
+    /// scan, and time limits. Coverage pruning (`exitwhenfull`, `skipcovered`) is disabled
+    /// during materialization so items lacking `asset` cannot hide later items that supply it.
     pub async fn search_catalog(
         &self,
         geometry: &Value,
         search_hash: &str,
         asset: &str,
-        limits: SearchLimits,
+        mut limits: SearchLimits,
     ) -> Result<PgStacSearchCatalog, PgStacError> {
+        limits.exitwhenfull = false;
+        limits.skipcovered = false;
         let items = self.items_for_geometry(geometry, search_hash, limits).await?;
         PgStacSearchCatalog::from_items(&items, asset)
     }

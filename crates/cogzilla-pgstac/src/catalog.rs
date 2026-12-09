@@ -10,6 +10,7 @@ use crate::{MosaicItem, PgStacError};
 #[derive(Debug)]
 pub struct PgStacSearchCatalog {
     index: InMemoryCatalog,
+    scene_count: usize,
 }
 
 impl PgStacSearchCatalog {
@@ -17,6 +18,7 @@ impl PgStacSearchCatalog {
     /// An item contributing an asset must have bounds and pass its remote-href policy.
     pub fn from_items(items: &[MosaicItem], asset: &str) -> Result<Self, PgStacError> {
         let mut entries = Vec::new();
+        let mut scene_count = 0usize;
         for item in items {
             if let Some(href) = item.asset_href(asset) {
                 item.check_asset_href_remote_policy(&href)?;
@@ -29,23 +31,46 @@ impl PgStacSearchCatalog {
                             item.id
                         ))
                     })?;
-                entries.push(SceneEntry {
-                    uri: href.into_owned(),
-                    bbox_3857: wgs84_bbox_to_3857(bbox),
-                    // The index's stable sort preserves search order among equal priorities.
-                    priority: 0,
-                });
+                let uri = href.into_owned();
+                scene_count += 1;
+                if bbox[0] > bbox[2] {
+                    // Dateline-crossing bbox: split into east and west hemispheres so
+                    // queries near Greenwich do not false-match.
+                    for hemi in [
+                        [bbox[0], bbox[1], 180.0, bbox[3]],
+                        [-180.0, bbox[1], bbox[2], bbox[3]],
+                    ] {
+                        entries.push(SceneEntry {
+                            uri: uri.clone(),
+                            bbox_3857: wgs84_bbox_to_3857(hemi),
+                            priority: 0,
+                        });
+                    }
+                } else {
+                    entries.push(SceneEntry {
+                        uri,
+                        bbox_3857: wgs84_bbox_to_3857(bbox),
+                        // The index's stable sort preserves search order among equal priorities.
+                        priority: 0,
+                    });
+                }
             }
         }
         Ok(Self {
             index: InMemoryCatalog::new(entries),
+            scene_count,
         })
     }
 }
 
 impl SceneCatalog for PgStacSearchCatalog {
     fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
-        self.index.query_bbox_3857(min_x, min_y, max_x, max_y)
+        let mut hits = self.index.query_bbox_3857(min_x, min_y, max_x, max_y);
+        if hits.len() > 1 {
+            let mut seen = std::collections::HashSet::with_capacity(hits.len());
+            hits.retain(|uri| seen.insert(uri.clone()));
+        }
+        hits
     }
 
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {
@@ -53,7 +78,7 @@ impl SceneCatalog for PgStacSearchCatalog {
     }
 
     fn len(&self) -> usize {
-        self.index.len()
+        self.scene_count
     }
 
     fn cache_generation(&self) -> u64 {
@@ -89,5 +114,22 @@ mod tests {
             PgStacSearchCatalog::from_items(&[item("file:///private/a")], "red"),
             Err(PgStacError::ForbiddenLocalAsset(_))
         ));
+
+        let antimeridian = MosaicItem {
+            id: "fiji".into(),
+            collection: None,
+            bbox: Some([170., -10., -170., 10.]),
+            assets: [("red".into(), json!({"href": "https://example.org/fiji.tif"}))].into(),
+            self_href: None,
+        };
+        let split = PgStacSearchCatalog::from_items(&[antimeridian], "red").unwrap();
+        assert_eq!(split.len(), 1);
+        // Greenwich (0 lon) must not false-match a dateline-crossing scene.
+        assert!(split.query_bbox_3857(-1000., -1000., 1000., 1000.).is_empty());
+        // Full-world query must return the scene once, not twice.
+        assert_eq!(
+            split.query_bbox_3857(-20_037_508., -1_000_000., 20_037_508., 1_000_000.),
+            ["https://example.org/fiji.tif"]
+        );
     }
 }

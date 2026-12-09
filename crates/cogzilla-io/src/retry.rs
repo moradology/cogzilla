@@ -132,6 +132,7 @@ pub fn retry_backoff_duration(attempt: u32, retry_after_secs: Option<u64>) -> Du
 }
 
 /// Stream a `reqwest::Response` body up to `max_bytes`, failing cleanly before OOM if exceeded.
+#[doc(hidden)]
 pub async fn read_response_capped(
     mut resp: reqwest::Response,
     max_bytes: usize,

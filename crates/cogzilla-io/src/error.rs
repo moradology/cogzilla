@@ -288,6 +288,7 @@ pub fn format_reqwest_error(err: &reqwest::Error) -> String {
 /// Walk an error's `source()` chain and return the first nested [`IoError::Forbidden`] (if any),
 /// such as an allowlist refusal thrown by the redirect policy hook.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[doc(hidden)]
 pub fn find_forbidden_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a IoError> {
     let mut src = err.source();
     while let Some(s) = src {
@@ -361,6 +362,7 @@ pub fn redact_urls_in_text(text: &str) -> String {
 /// Validate that a `206 Partial Content` response's `Content-Range` (when present) starts at
 /// `expected_start` in `bytes` units and is not `multipart/byteranges`. Prevents misconfigured
 /// CDNs or proxies from silently serving offset-0 or misaligned bytes into TIFF/tile caches.
+#[doc(hidden)]
 pub fn validate_content_range_headers(
     content_type: Option<&str>,
     content_range: Option<&str>,

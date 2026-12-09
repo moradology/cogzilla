@@ -12,7 +12,9 @@ mod registry;
 mod uri;
 
 pub(crate) use opened::sparse_tile_for_cog;
-pub use blocks::{fetch_cog_blocks_with_store, heavy_lane_permits, ifd_has_alpha_or_mask};
+pub use blocks::{fetch_cog_blocks_with_store, ifd_has_alpha_or_mask};
+#[doc(hidden)]
+pub use blocks::heavy_lane_permits;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use builder::CogStoreBuilder;
 pub use header::{
@@ -21,7 +23,9 @@ pub use header::{
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use opened::SourceFreshness;
-pub use opened::{CoarseBlockSample, OpenedCog, next_dataset_id, pick_strided_coords};
+pub use opened::{CoarseBlockSample, OpenedCog, pick_strided_coords};
+#[doc(hidden)]
+pub use opened::next_dataset_id;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use ranges::{
     DEFAULT_RANGE_GAP_KB, MAX_RANGE_GAP_KB, RANGE_GAP_KB_ENV, range_gap_threshold_bytes,

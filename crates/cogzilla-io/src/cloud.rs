@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use sha2::Sha256;
 
 use crate::error::{IoError, IoMetrics};
+#[doc(hidden)]
 pub use crate::retry::read_response_capped;
 use crate::limiter::AimdLimiter;
 use crate::s3::{
@@ -1084,6 +1085,7 @@ async fn resolve_azure_managed_bearer(
 
 /// Borrowed client, configuration, token cache, metrics, and rate-limiter for Google Cloud Storage requests.
 #[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
 pub struct GcsRequestContext<'a> {
     /// Shared HTTP client.
     pub client: &'a reqwest::Client,
@@ -1334,6 +1336,7 @@ async fn list_azure_page(
 }
 
 /// Fetch a byte range `[start, end)` from Google Cloud Storage with AIMD concurrency control and retry.
+#[doc(hidden)]
 pub async fn fetch_gcs_range(
     ctx: &GcsRequestContext<'_>,
     bucket: &str,
@@ -1653,6 +1656,7 @@ fn sign_azure_shared_key_with_conditionals(req: &AzureSharedKeySignRequest<'_>) 
 }
 
 /// Fetch a byte range `[start, end)` from Azure Blob Storage with AIMD concurrency control and retry.
+#[doc(hidden)]
 pub async fn fetch_azure_range(
     client: &reqwest::Client,
     target: &AzureTarget,
@@ -1899,6 +1903,7 @@ pub async fn fetch_azure_size_with_cache(
 }
 
 /// Fetch a full object from Azure Blob Storage with AIMD concurrency control, retry, and a hard byte cap.
+#[doc(hidden)]
 pub async fn fetch_azure_object_capped(
     client: &reqwest::Client,
     target: &AzureTarget,

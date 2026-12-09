@@ -111,6 +111,7 @@ impl std::fmt::Debug for CogSource {
 
 /// Strip `file://` / `file://localhost` for local paths, or reject any unrecognized `<scheme>://`
 /// URI with [`IoError::InvalidUri`] naming the unsupported scheme and the supported ones.
+#[doc(hidden)]
 pub fn resolve_local_or_reject_scheme(uri: &str) -> Result<&str, IoError> {
     match crate::allowlist::strip_file_uri_prefix(uri) {
         Ok(Some(local)) => return Ok(local),
