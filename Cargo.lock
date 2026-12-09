@@ -664,8 +664,10 @@ dependencies = [
  "bytes",
  "clap",
  "cogzilla-codec",
+ "cogzilla-gpu",
  "cogzilla-io",
  "cogzilla-kernel",
+ "cogzilla-pgstac",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-server",
@@ -673,13 +675,17 @@ dependencies = [
  "cogzilla-tiler",
  "cogzilla-tms",
  "cogzilla-zarr",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]

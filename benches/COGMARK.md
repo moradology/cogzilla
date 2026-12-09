@@ -159,3 +159,34 @@ benches/.venv/bin/python benches/gdal_oracle.py
 To run the suite on a Linux x86-64 runner instead, trigger the COGMark workflow (`.github/workflows/bench.yml`) from the Actions tab; it writes the comparison table to the run summary and uploads the raw JSON. After a local run, `python benches/compare_results.py` prints the same table.
 
 The S3 comparison has its own scripts and instructions in [S3_BENCHMARK.md](S3_BENCHMARK.md#reproducing) (about 25 minutes and 4 GB of downloads from public buckets).
+
+### Synthetic groups and CI counters
+
+BM-15 through BM-21 construct their own fixtures. To run them without the generated COG corpus:
+
+```sh
+cargo run --release --locked -p cogmark -- \
+  --group zarr --group mosaic --group stats --group reproj --group cache --group gpu --group kernels
+cargo run --locked -p cogmark -- --deterministic-only --schema-json /tmp/cogmark_smoke.json
+```
+
+`--group cog` selects BM-01 through BM-14. Groups intersect with `--only`.
+`--max-seconds N` stops admitting sections when the elapsed budget reaches N. A section already
+running finishes its counterbalanced passes. Unified metrics default to
+`benches/results/cogmark_metrics.json`. Each array element identifies the case, group, metric,
+numeric value, unit, determinism, build commit, machine, and build flags.
+
+| Group | What the measurement includes |
+| --- | --- |
+| zarr | PNG renders from an opened 512×512 array. Cold starts with empty payload caches. Warm primes the reader. Additional cold timings include metadata open and render. In-memory origin counters count whole, suffix and range GETs and their returned bytes. The sharded control fetches independent ranges concurrently. |
+| mosaic | In-process HTTP tile requests for one- and three-asset STAC and 1/2/4/16-scene mean MosaicJSON, plus two-scene First. The encoded tile cache is disabled. A configured test pgSTAC database adds a temporary four-item collection, removed after the run. |
+| stats | Single-point and 16-point batch requests, and zonal statistics on one- and two-polygon FeatureCollections. |
+| reproj | Coordinate plan construction and warm PNG rendering at z2 through z8. Compare aligned and half-pixel-shifted EPSG:3857 against UTM zone 10N reprojection, with nearest, bilinear and downsampling cubic. |
+| cache | Decoded block-cache publication at 1 KiB and 1 MiB per entry. Shared immutable slabs isolate insertion and eviction bookkeeping. Headroom controls absorb every insertion. Cold and warm mixed HTTP workloads report request throughput and median process RSS. |
+| gpu | Two-plane mean on CPU and GPU, including upload and readback. Each output is checked against the CPU result. |
+| kernels | Sky-view factor on a finite synthetic DEM. The nodata-aware scalar control uses the same elevations as the native SIMD path. |
+
+The standalone server workloads use the local COG fixtures from `benches/generate_fixtures.py`
+and a release server binary. Both print their workload with `--dry-run` and accept `--binary`
+and `--fixtures`. Run `python3 benches/rss_soak.py` for the three-phase #1653 retention workload,
+or `python3 benches/eviction_cardinality_cliff.py` for the #1578 cardinality sweep.
