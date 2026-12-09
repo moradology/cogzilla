@@ -471,4 +471,140 @@ mod review_fixes {
         let (dlon, dlat) = g.sample(-89.5, 38.5).unwrap();
         assert!((dlon - 0.002).abs() < 1e-9 && (dlat - 0.002).abs() < 1e-9, "{dlon} {dlat}");
     }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    mod prepared_windows {
+        use super::super::super::{GridWindow, MAX_PREPARED};
+        use super::*;
+        use std::time::Duration;
+
+        const BBOX: [f64; 4] = [-97.9, 42.1, -97.4, 42.6];
+
+        /// A grid server that answers only once `open` is set (or at once when it already is),
+        /// counting requests and header reads (ranges starting at 0).
+        async fn gated(data: Vec<u8>, open: bool) -> (MockHttpServer, tokio::sync::watch::Sender<bool>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let (gate, rx) = tokio::sync::watch::channel(open);
+            let (hits, headers) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let (h, hd) = (Arc::clone(&hits), Arc::clone(&headers));
+            let data = Arc::new(data);
+            let srv = MockHttpServer::spawn_async(move |req| {
+                let (mut rx, data, h, hd) = (rx.clone(), Arc::clone(&data), Arc::clone(&h), Arc::clone(&hd));
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    if req.range_span(data.len()).is_some_and(|(a, _)| a == 0) {
+                        hd.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = rx.wait_for(|o| *o).await;
+                    MockResponse::range_bytes(&req, &data)
+                }
+            })
+            .await;
+            (srv, gate, hits, headers)
+        }
+
+        fn registry(srv: &MockHttpServer) -> (Arc<ShiftGridRegistry>, Arc<RemoteGtg>) {
+            let net = Arc::new(RemoteGtg::new(ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap()));
+            let sources = GridSources { network: Some(Arc::clone(&net)), ..GridSources::default() };
+            (Arc::new(ShiftGridRegistry::load_with(sources, &[]).0), net)
+        }
+
+        fn spawn_prepare(reg: &Arc<ShiftGridRegistry>, net: &Arc<RemoteGtg>, id: u64) -> tokio::task::JoinHandle<()> {
+            let (reg, net) = (Arc::clone(reg), Arc::clone(net));
+            tokio::spawn(async move { reg.prepare_window(&net, id, "g.tif", BBOX).await })
+        }
+
+        async fn until(f: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !f() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("condition never held");
+        }
+
+        fn nad27() -> (CrsModel, GeoKeys) {
+            (CrsModel::from_epsg(4267).unwrap(), GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() })
+        }
+
+        #[tokio::test]
+        async fn stale_generation_is_refetched() {
+            let (old, new) = (fixture(), fixture_v2());
+            let swapped = Arc::new(AtomicUsize::new(0));
+            let sw = Arc::clone(&swapped);
+            let srv = MockHttpServer::spawn(move |req| {
+                let v = sw.load(Ordering::SeqCst);
+                MockResponse::range_bytes(&req, if v == 0 { &old } else { &new }).header("ETag", format!("\"g{v}\""))
+            })
+            .await;
+            let net = Arc::new(RemoteGtg::new(ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap()));
+            let sources = GridSources { network: Some(Arc::clone(&net)), ..GridSources::default() };
+            let reg = ShiftGridRegistry::load_with(sources, &[(4267, "g.tif".into())]).0;
+            let (model, gk) = nad27();
+            assert!(reg.awaiting_grid(&model, &gk, 1));
+            reg.prepare_window(&net, 1, "g.tif", BBOX).await;
+            assert!(!reg.awaiting_grid(&model, &gk, 1));
+            check_analytic(reg.attach_for(model.clone(), &gk, Some(1), None).unwrap().shift_grid().unwrap());
+
+            swapped.store(1, Ordering::SeqCst);
+            net.horizontal("g.tif", [-90.0, 38.0, -89.0, 39.0]).await.unwrap();
+            assert_eq!(net.generation(), 1);
+            assert!(reg.awaiting_grid(&model, &gk, 1), "a window from an older generation is stale");
+            reg.prepare_window(&net, 1, "g.tif", BBOX).await;
+            assert!(!reg.awaiting_grid(&model, &gk, 1));
+            let m = reg.attach_for(model, &gk, Some(1), None).unwrap();
+            let (dlon, dlat) = m.shift_grid().unwrap().sample(-97.6, 42.3).unwrap();
+            // v2's child patch (which covers this window) carries no offset.
+            assert!(dlon.abs() < 1e-12 && dlat.abs() < 1e-12, "{dlon} {dlat}");
+        }
+
+        #[tokio::test]
+        async fn forget_during_fetch_sticks() {
+            let (srv, gate, hits, _) = gated(fixture(), false).await;
+            let (reg, net) = registry(&srv);
+            let task = spawn_prepare(&reg, &net, 7);
+            until(|| hits.load(Ordering::SeqCst) > 0).await;
+            reg.forget(7);
+            gate.send_replace(true);
+            task.await.unwrap();
+            assert!(!reg.lock_prepared().windows.contains_key(&7));
+        }
+
+        #[tokio::test]
+        async fn concurrent_opens_share_one_fetch_and_survive_a_cancelled_leader() {
+            let (srv, gate, hits, headers) = gated(fixture(), false).await;
+            let (reg, net) = registry(&srv);
+            let leader = spawn_prepare(&reg, &net, 3);
+            until(|| hits.load(Ordering::SeqCst) > 0).await;
+            let waiters: Vec<_> = (0..8).map(|_| spawn_prepare(&reg, &net, 3)).collect();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "waiters must not fetch");
+            leader.abort();
+            for w in waiters {
+                tokio::time::timeout(Duration::from_secs(5), w).await.expect("waiter hung").unwrap();
+            }
+            assert!(!reg.lock_prepared().windows.contains_key(&3), "a cancelled fetch leaves no entry");
+
+            // One fetch for a herd that completes.
+            gate.send_replace(true);
+            let herd: Vec<_> = (0..8).map(|_| spawn_prepare(&reg, &net, 4)).collect();
+            for t in herd {
+                t.await.unwrap();
+            }
+            assert!(matches!(reg.lock_prepared().windows.get(&4), Some(GridWindow::Ready { grid: Some(_), .. })));
+            assert_eq!(headers.load(Ordering::SeqCst), 2, "the aborted fetch and one shared fetch");
+        }
+
+        #[tokio::test]
+        async fn failed_windows_stay_bounded() {
+            let srv = MockHttpServer::spawn(|_| MockResponse::status(503, [])).await;
+            let (reg, net) = registry(&srv);
+            for id in 0..(3 * MAX_PREPARED as u64) {
+                reg.prepare_window(&net, id, "g.tif", BBOX).await;
+                let p = reg.lock_prepared();
+                assert!(p.windows.len() <= MAX_PREPARED, "{}", p.windows.len());
+                assert!(matches!(p.windows.get(&id), Some(GridWindow::Failed { .. })));
+            }
+        }
+    }
 }
