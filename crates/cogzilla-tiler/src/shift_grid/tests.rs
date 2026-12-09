@@ -160,7 +160,7 @@ fn registry_load_reports_missing_files() {
     assert!(errs[0].contains("/nonexistent/x.tif"), "{errs:?}");
 }
 
-mod multi_grid {
+pub(super) mod multi_grid {
     use super::*;
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     use cogzilla_io::ProjGridStore;
@@ -202,6 +202,18 @@ mod multi_grid {
         let dx = (a.0 - b.0).to_radians() * 6_378_137.0 * lat.cos();
         let dy = (a.1 - b.1).to_radians() * 6_356_752.0;
         dx.hypot(dy)
+    }
+
+    /// [`fixture`]'s next generation: same layout, a constant 7.2" shift (0.002 deg).
+    pub(crate) fn fixture_v2() -> Vec<u8> {
+        let child = GtgGridSpec::from_fn(33, 33, -98.0, 43.0, 1.0 / 32.0, true, &[("easting_offset", "metre"), ("northing_offset", "metre")], |_, _, _| 0.0);
+        let new = build_gtg(&[GtgGridSpec::from_fn(64, 32, -100.0, 45.0, 0.25, false, &[("latitude_offset", "arc-second"), ("longitude_offset", "arc-second")], |_, _, _| 7.2)
+            .epsg(4267)
+            .item("TYPE", "HORIZONTAL_OFFSET")
+            .item("target_crs_epsg_code", "4326")
+            .child(child)]);
+        assert_eq!(fixture().len(), new.len());
+        new
     }
 
     pub(crate) fn check_analytic(g: &cogzilla_proj::ShiftGrid) {
@@ -343,7 +355,7 @@ mod multi_grid {
 }
 
 mod review_fixes {
-    use super::multi_grid::{check_analytic, fixture};
+    use super::multi_grid::{check_analytic, fixture, fixture_v2};
     use super::*;
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     use cogzilla_io::ProjGridStore;
@@ -438,15 +450,7 @@ mod review_fixes {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn a_changed_grid_file_is_never_mixed_with_its_old_blocks() {
-        let old = fixture();
-        // Same layout, every offset doubled: a new generation of the file.
-        let child = GtgGridSpec::from_fn(33, 33, -98.0, 43.0, 1.0 / 32.0, true, &[("easting_offset", "metre"), ("northing_offset", "metre")], |_, _, _| 0.0);
-        let new = build_gtg(&[GtgGridSpec::from_fn(64, 32, -100.0, 45.0, 0.25, false, &[("latitude_offset", "arc-second"), ("longitude_offset", "arc-second")], |_, _, _| 7.2)
-            .epsg(4267)
-            .item("TYPE", "HORIZONTAL_OFFSET")
-            .item("target_crs_epsg_code", "4326")
-            .child(child)]);
-        assert_eq!(old.len(), new.len());
+        let (old, new) = (fixture(), fixture_v2());
         let swapped = Arc::new(AtomicUsize::new(0));
         let sw = Arc::clone(&swapped);
         let srv = MockHttpServer::spawn(move |req| {
