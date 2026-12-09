@@ -451,7 +451,6 @@ jobs:
       - name: Check publishable crates on Rust 1.88 (default features)
         run: |
           cargo check --locked \
-            -p cogzilla-lz4 \
             -p cogzilla-rt \
             -p cogzilla-raster \
             -p cogzilla-codec \

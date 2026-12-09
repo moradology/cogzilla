@@ -25,7 +25,7 @@ flowchart TD
     L3["Layer 3: Storage & Catalogs<br/>cogzilla-io · cogzilla-catalog · cogzilla-pgstac"]
     L2["Layer 2: Compute, Zarr & Zonal (IO-free)<br/>cogzilla-kernel · cogzilla-gpu · cogzilla-zarr · cogzilla-zonal"]
     L1["Layer 1: Formats, Codecs & Projections (IO-free)<br/>cogzilla-codec · cogzilla-tiff · cogzilla-proj · cogzilla-tms · cogzilla-parquet · cogzilla-pmtiles"]
-    L0["Layer 0: Foundation Vocabulary & Primitives (zero deps)<br/>cogzilla-rt · cogzilla-raster · cogzilla-lz4"]
+    L0["Layer 0: Foundation Vocabulary & Primitives (zero deps)<br/>cogzilla-rt · cogzilla-raster"]
 
     L5B --> L5A
     L5A --> L4
@@ -42,7 +42,6 @@ flowchart TD
 ### Layer 0 — Foundation vocabulary & primitives
 - **`crates/cogzilla-rt`**: Zero-dependency runtime primitives (`ErrorKind`, `WorkingMemoryBudget`, `WorkingMemoryLease`, `WorkError`, `MaybeSend`, `MaybeSync`, `BoxFuture`, telemetry histograms, URI/text/fs helpers) shared across the workspace.
 - **`crates/cogzilla-raster`**: Pure, zero-dependency format-agnostic raster vocabulary (`SampleType`, `Affine2D`, `Bounds`, `Size`, `Crs`, `GeoKeys`, `GcpPoly`, `RpcCoeffs`, `DemAlgorithm`, `slab` pixel buffers, and `mercator`/`TileCoord`) shared across every crate in the workspace.
-- **`crates/cogzilla-lz4`**: Safe, `no_std`, zero-dependency LZ4 block decoder matching `lz4 1.10.0` acceptance rules (used by `cogzilla-zarr` for LZ4 and Blosc decompression).
 
 ### Layer 1 — IO-free formats, codecs & projections
 - **`crates/cogzilla-codec`**: Raster block decompression and image encoding codecs with granular per-format features (`deflate`, `zstd`, `brotli`, `jpeg`, `webp`, `jxl`, `lerc`, grouped as `all-pure` for pure-Rust/`wasm32` builds plus optional native `c-codecs`), NEON/AVX2 predictors 1/2/3, and per-block nodata statistics. Depends only on `cogzilla-raster` (no `cogzilla-tiff` dependency).

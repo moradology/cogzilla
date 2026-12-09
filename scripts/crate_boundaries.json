@@ -57,7 +57,6 @@
     "cogzilla-lambda": [
       "cogzilla-api"
     ],
-    "cogzilla-lz4": [],
     "cogzilla-ml": [
       "cogzilla-parquet",
       "cogzilla-tiff",
@@ -120,7 +119,6 @@
     ],
     "cogzilla-zarr": [
       "cogzilla-codec",
-      "cogzilla-lz4",
       "cogzilla-proj",
       "cogzilla-raster",
       "cogzilla-rt"

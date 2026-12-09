@@ -442,6 +442,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blosc-decode"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/blosc-decode.git?branch=main#3689bcdee34c182ecc8594870b8317fd2c4fe636"
+dependencies = [
+ "flate2",
+ "ruzstd 0.8.3",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "borsh"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -761,7 +771,7 @@ dependencies = [
  "libdeflater",
  "libwebp-sys",
  "proptest",
- "ruzstd",
+ "ruzstd 0.9.1",
  "thiserror 2.0.21",
  "zstd-sys",
  "zune-jpeg",
@@ -850,13 +860,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "cogzilla-lz4"
-version = "0.15.0"
-dependencies = [
- "lz4_flex",
 ]
 
 [[package]]
@@ -1074,9 +1077,9 @@ name = "cogzilla-zarr"
 version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
+ "blosc-decode",
  "cogzilla-codec",
  "cogzilla-kernel",
- "cogzilla-lz4",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
@@ -3742,6 +3745,12 @@ dependencies = [
  "tempfile",
  "wait-timeout",
 ]
+
+[[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
 
 [[package]]
 name = "ruzstd"
