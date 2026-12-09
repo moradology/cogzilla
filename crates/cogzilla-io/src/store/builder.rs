@@ -429,6 +429,7 @@ impl CogStore {
             _ => Duration::from_secs(DEFAULT_REMOTE_CACHE_TTL_SECS),
         };
         let (cache, raw_cache) = SingleflightBlockCache::linked_pair(cache_max_bytes);
+        let invalidation_epoch = Arc::new(AtomicU64::new(0));
         Self {
             inner: Arc::new(CogStoreInner {
                 store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
@@ -445,10 +446,13 @@ impl CogStore {
             cache,
             raw_cache,
             disk_cache: None,
-            range_coalescer: Arc::new(crate::coalescer::RemoteRangeCoalescer::from_env(
-                range_gap_threshold_bytes(),
-                MAX_COALESCED_SPAN,
-            )),
+            range_coalescer: Arc::new(
+                crate::coalescer::RemoteRangeCoalescer::from_env(
+                    range_gap_threshold_bytes(),
+                    MAX_COALESCED_SPAN,
+                )
+                .with_invalidation_epoch(invalidation_epoch.clone()),
+            ),
             upstream_limiter,
             heavy_cpu_sem: Arc::new(tokio::sync::Semaphore::new(heavy_permits)),
             working_mem: Arc::new(cogzilla_rt::WorkingMemoryBudget::unlimited()),
@@ -464,7 +468,7 @@ impl CogStore {
             gcs_cfg: None,
             metrics: Arc::new(IoMetrics::default()),
             remote_cache_ttl,
-            invalidation_epoch: Arc::new(AtomicU64::new(0)),
+            invalidation_epoch,
             invalidation_log: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         }
     }
@@ -566,13 +570,8 @@ impl CogStore {
 
     /// Disable cross-request remote range coalescing (useful in tests that assert exact per-block
     /// upstream request counts against `AimdLimiter`).
-    pub fn without_range_coalescing(mut self) -> Self {
-        self.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
-            Duration::ZERO,
-            range_gap_threshold_bytes(),
-            MAX_COALESCED_SPAN,
-        ));
-        self
+    pub fn without_range_coalescing(self) -> Self {
+        self.with_adaptive_range_coalescing(Duration::ZERO, Duration::ZERO)
     }
 
     /// Configure adaptive cross-request remote range coalescing (`Duration::ZERO` disables cleanly).
@@ -581,22 +580,28 @@ impl CogStore {
         window: Duration,
         max_window: Duration,
     ) -> Self {
-        self.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new_adaptive(
-            window,
-            max_window,
-            range_gap_threshold_bytes(),
-            MAX_COALESCED_SPAN,
-        ));
+        self.range_coalescer = Arc::new(
+            crate::coalescer::RemoteRangeCoalescer::new_adaptive(
+                window,
+                max_window,
+                range_gap_threshold_bytes(),
+                MAX_COALESCED_SPAN,
+            )
+            .with_invalidation_epoch(self.invalidation_epoch.clone()),
+        );
         self
     }
 
     #[cfg(test)]
     pub(crate) fn with_range_coalesce_window(mut self, window: Duration) -> Self {
-        self.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
-            window,
-            range_gap_threshold_bytes(),
-            MAX_COALESCED_SPAN,
-        ));
+        self.range_coalescer = Arc::new(
+            crate::coalescer::RemoteRangeCoalescer::new(
+                window,
+                range_gap_threshold_bytes(),
+                MAX_COALESCED_SPAN,
+            )
+            .with_invalidation_epoch(self.invalidation_epoch.clone()),
+        );
         self
     }
 

@@ -259,7 +259,11 @@ impl CogStore {
             && len > 0
             && len <= u32::MAX as u64
         {
-            match self.range_coalescer.try_bypass_sparse(&source) {
+            match self.range_coalescer.try_bypass_sparse(
+                &source,
+                None,
+                std::iter::once((start, len as u32)),
+            ) {
                 Ok(bypass) => {
                     let resp = source.fetch_range_with_meta(start, end, None).await?;
                     let item = crate::backend::TileByteReq { slot: 0, offset: start, len: len as u32 };
@@ -271,11 +275,9 @@ impl CogStore {
                     let mut results = self
                         .range_coalescer
                         .fetch_uri_ranges(source, None, &[(start, len as u32)], None, origin)
-                        .await;
-                    return results
-                        .pop()
-                        .unwrap_or_else(|| Ok(bytes::Bytes::new()))
-                        .map_err(IoError::Shared);
+                        .await
+                        .map_err(IoError::Shared)?;
+                    return Ok(results.pop().unwrap_or_default());
                 }
             }
         }
@@ -360,36 +362,6 @@ impl CogStore {
 
         let source = self.cached_or_open_source(uri)?;
 
-        let mut sparse_bypass = None;
-        if !source.is_local() && ranges.len() == 1 && self.range_coalescer.is_enabled() {
-            let (offset, len) = to_offset_len(&ranges[0]);
-            if len == 0 {
-                return Ok(vec![bytes::Bytes::new()]);
-            }
-            if len <= u32::MAX as u64 && offset.checked_add(len).is_some() {
-                match self.range_coalescer.try_bypass_sparse(&source) {
-                    Ok(bypass) => sparse_bypass = Some(bypass),
-                    Err(origin) => {
-                        let mut results = self
-                            .range_coalescer
-                            .fetch_uri_ranges(
-                                source,
-                                validator.cloned(),
-                                &[(offset, len as u32)],
-                                None,
-                                origin,
-                            )
-                            .await;
-                        let res = results
-                            .pop()
-                            .unwrap_or_else(|| Ok(bytes::Bytes::new()))
-                            .map_err(IoError::Shared)?;
-                        return Ok(vec![res]);
-                    }
-                }
-            }
-        }
-
         let mut reqs = Vec::with_capacity(ranges.len());
         let mut oversized = Vec::new();
         for (slot, item) in ranges.iter().enumerate() {
@@ -414,13 +386,44 @@ impl CogStore {
             }
         }
 
+        let mut out = vec![bytes::Bytes::new(); ranges.len()];
+        let mut sparse_bypass = None;
+        if !source.is_local() && !reqs.is_empty() && self.range_coalescer.is_enabled() {
+            let bypass = if reqs.len() == 1 {
+                self.range_coalescer.try_bypass_sparse(
+                    &source,
+                    validator,
+                    reqs.iter().map(|r| (r.offset, r.len)),
+                )
+            } else {
+                Err(None)
+            };
+            match bypass {
+                Ok(guard) => sparse_bypass = Some(guard),
+                Err(origin) => {
+                    let offsets = reqs.iter().map(|r| (r.offset, r.len)).collect::<Vec<_>>();
+                    let slices = self
+                        .range_coalescer
+                        .fetch_uri_ranges(
+                            source.clone(),
+                            validator.cloned(),
+                            &offsets,
+                            max_concurrency,
+                            origin,
+                        )
+                        .await
+                        .map_err(IoError::Shared)?;
+                    for (req, slice) in reqs.drain(..).zip(slices) {
+                        out[req.slot] = slice;
+                    }
+                }
+            }
+        }
         let spans = coalesce_ranges(
             reqs,
             self.range_coalescer.gap_threshold(),
             self.range_coalescer.max_span_bytes(),
         );
-        let mut out = vec![bytes::Bytes::new(); ranges.len()];
-
         let mut fetched_spans = Vec::with_capacity(spans.len());
         if spans.len() <= 1 {
             for span in spans {

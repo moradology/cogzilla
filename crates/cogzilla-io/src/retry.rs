@@ -417,7 +417,84 @@ async fn read_body_with_deadline(
     }
 }
 
+/// A validated 206 body can publish complete subranges while the GET is still active.
+pub(crate) trait PartialBody: Sync {
+    fn append(&self, chunk: &Bytes, expected: u64);
+    fn take_bytes(&self) -> Bytes;
+    fn reset_for_retry(&self) -> bool;
+}
+
+fn partial_body_len(
+    head: &ResponseHead<'_>,
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+    url: &str,
+) -> Result<u64, IoError> {
+    // classify_read has already checked the unit, start, content type and validator.
+    let expected = head
+        .content_range
+        .and_then(|cr| cr.split_once('-'))
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .filter(|(_, size)| size.trim() == "*" || size.trim().parse::<u64>().is_ok())
+        .and_then(|(last, _)| last.trim().parse::<u64>().ok())
+        .filter(|&last| last >= start && last < total.unwrap_or(end).min(end))
+        .map(|last| last - start + 1)
+        .filter(|&len| head.content_length.is_none_or(|n| n == len))
+        .ok_or_else(|| IoError::Transport(format!("inconsistent 206 range for {url}")))?;
+    Ok(expected)
+}
+
+async fn read_partial_body(
+    mut resp: reqwest::Response,
+    permit: Option<AimdPermit<'_>>,
+    expected: u64,
+    sink: &dyn PartialBody,
+    ctx: AttemptContext<'_>,
+) -> Result<Bytes, AttemptError> {
+    let mut received = 0;
+    loop {
+        match tokio::time::timeout_at(ctx.overall_deadline, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                received += chunk.len() as u64;
+                if let Some(m) = ctx.metrics {
+                    m.remote_bytes_fetched
+                        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                }
+                if received > expected {
+                    break;
+                }
+                sink.append(&chunk, expected);
+            }
+            Ok(Ok(None)) => break,
+            // Once bytes have been published, replaying an unpinned GET could mix revisions.
+            Ok(Err(e)) if sink.reset_for_retry() => {
+                return Err(transport_error(e, permit, ctx.attempt));
+            }
+            Ok(Err(e)) => return Err(io_error_from_reqwest(e).into()),
+            Err(_) => {
+                if let Some(p) = permit {
+                    p.on_throttle();
+                }
+                return Err(deadline_exceeded_error(ctx.fetch_deadline, &ctx.redacted_url).into());
+            }
+        }
+    }
+    if received != expected {
+        return Err(IoError::Transport(format!(
+            "206 body length mismatch for {}: expected {expected} bytes, received {received}",
+            ctx.redacted_url
+        ))
+        .into());
+    }
+    if let Some(p) = permit {
+        p.on_success();
+    }
+    Ok(sink.take_bytes())
+}
+
 /// Classify and read a single GET response (ranged, suffix, or whole-object).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish_classified_get_response(
     resp: reqwest::Response,
     permit: Option<AimdPermit<'_>>,
@@ -425,6 +502,7 @@ pub(crate) async fn finish_classified_get_response(
     validator: Option<&RemoteValidator>,
     max_full_response_len: Option<u64>,
     body_cap: Option<usize>,
+    stream: Option<(&dyn PartialBody, (u64, u64))>,
     ctx: AttemptContext<'_>,
 ) -> Result<RangeResponse, AttemptError> {
     let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
@@ -452,14 +530,28 @@ pub(crate) async fn finish_classified_get_response(
         ReadDecision::Full => None,
     };
 
-    let data = read_body_with_deadline(
-        resp,
-        permit,
-        body_cap,
-        matches!(decision, ReadDecision::Full) && !matches!(shape, ReadShape::Whole),
-        ctx,
-    )
-    .await?;
+    let data = if let (ReadDecision::Partial { total }, Some((flight, (start, end)))) =
+        (decision, stream)
+    {
+        let expected = partial_body_len(&head, start, end, total, &ctx.redacted_url)?;
+        if expected > body_cap.unwrap_or(usize::MAX) as u64 {
+            return Err(IoError::ResponseTooLarge {
+                limit: body_cap.unwrap_or(usize::MAX),
+                actual: Some(expected),
+            }
+            .into());
+        }
+        read_partial_body(resp, permit, expected, flight, ctx).await?
+    } else {
+        read_body_with_deadline(
+            resp,
+            permit,
+            body_cap,
+            matches!(decision, ReadDecision::Full) && !matches!(shape, ReadShape::Whole),
+            ctx,
+        )
+        .await?
+    };
 
     let total_size = match decision {
         ReadDecision::Partial { .. } => content_range_total,
@@ -560,7 +652,7 @@ pub(crate) async fn execute_get_with_retry<F>(
 where
     F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
 {
-    execute_get_with_shape_and_retry(build_req, spec, None, limiter, metrics).await
+    execute_get_with_shape_and_retry(build_req, spec, None, None, limiter, metrics).await
 }
 
 /// Like [`execute_get_with_retry`], allowing callers such as suffix reads (`Range: bytes=-N`)
@@ -569,6 +661,7 @@ pub(crate) async fn execute_get_with_shape_and_retry<F>(
     build_req: F,
     spec: FetchSpec<'_>,
     shape_override: Option<ReadShape>,
+    flight: Option<&dyn PartialBody>,
     limiter: &AimdLimiter,
     metrics: &IoMetrics,
 ) -> Result<RangeResponse, IoError>
@@ -606,6 +699,7 @@ where
                 spec.validator,
                 max_full_response_len,
                 eff_cap,
+                flight.zip(spec.range),
                 ctx,
             )
         },

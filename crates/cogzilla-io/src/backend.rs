@@ -579,6 +579,16 @@ impl CogSource {
         end: u64,
         validator: Option<&RemoteValidator>,
     ) -> Result<RangeResponse, IoError> {
+        self.fetch_range_observed(start, end, validator, None).await
+    }
+
+    pub(crate) async fn fetch_range_observed(
+        &self,
+        start: u64,
+        end: u64,
+        validator: Option<&RemoteValidator>,
+        flight: Option<&dyn crate::retry::PartialBody>,
+    ) -> Result<RangeResponse, IoError> {
         if start >= end {
             return Ok(RangeResponse {
                 bytes: Bytes::new(),
@@ -628,7 +638,7 @@ impl CogSource {
                     .and_then(|v| v.etag.as_deref())
                     .filter(|e| !e.trim_start().starts_with("W/"));
                 let redacted = redact_http_url(url);
-                crate::retry::execute_get_with_retry(
+                crate::retry::execute_get_with_shape_and_retry(
                     || {
                         let mut req = client.get(url).header("Range", &range_hdr);
                         if let Some(etag) = strong_etag {
@@ -642,6 +652,8 @@ impl CogSource {
                         validator,
                         max_retries: *max_retries,
                     },
+                    None,
+                    flight,
                     limiter,
                     metrics,
                 )
@@ -726,6 +738,7 @@ impl CogSource {
                         max_retries: *max_retries,
                     },
                     Some(crate::range_classify::ReadShape::Suffix),
+                    None,
                     limiter,
                     metrics,
                 )

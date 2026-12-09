@@ -9,9 +9,11 @@
 //!   cancel pruning on enqueue.
 //! - 100% cancel-safe: dropping a caller's future drops its `oneshot::Receiver` cleanly.
 
+mod flight;
+
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -19,10 +21,12 @@ use tokio::time::Instant;
 use bytes::Bytes;
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
+use flight::SpanFlight;
+use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use crate::backend::{
-    CogSource, IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
+    CogSource, IoError, RemoteValidator, TileByteReq, coalesce_ranges,
 };
 use crate::cache::RawBlockCache;
 use crate::store::{GapStashContext, PhysicalBlockIndex, stash_gap_blocks_indexed};
@@ -54,6 +58,7 @@ enum RangeSliceMode {
 }
 
 struct PendingItem {
+    mode: RangeSliceMode,
     offset: u64,
     len: u32,
     tx: oneshot::Sender<Result<Bytes, Arc<IoError>>>,
@@ -170,7 +175,8 @@ impl AdaptiveState {
             let oldest = origins
                 .iter()
                 .filter(|(_, state)| {
-                    state.pending_batches.load(Ordering::Acquire) == 0 && Arc::strong_count(state) == 1
+                    state.pending_batches.load(Ordering::Acquire) == 0
+                        && Arc::strong_count(state) == 1
                 })
                 .min_by_key(|(_, state)| state.last_enqueue_us.load(Ordering::Relaxed))
                 .map(|(&key, _)| key)?;
@@ -203,6 +209,7 @@ struct PendingBatch {
     validator: Option<RemoteValidator>,
     items: Vec<PendingItem>,
     total_bytes: u64,
+    span_concurrency: usize,
     callers: usize,
     pruned_at_enqueue: usize,
     enqueue_us: u64,
@@ -259,9 +266,32 @@ impl BatchKind {
     }
 }
 
-type BatchKey = (ObjectKey, Option<RemoteValidator>, BatchKind);
+struct BatchOptions {
+    kind: BatchKind,
+    gap_stash: Option<GapStashTarget>,
+    span_concurrency: usize,
+}
+
+// Reconfigured CogStore clones still sample the same invalidation epoch. Old
+// flights remain available to existing waiters until their final GET completes.
+type GenerationKey = (u64, ObjectKey);
+type ObjectRegistry = DashMap<GenerationKey, Weak<ObjectFlights>, ahash::RandomState>;
+
+struct ObjectFlights {
+    registry: Arc<ObjectRegistry>,
+    key: GenerationKey,
+    spans: Mutex<Vec<Weak<SpanFlight>>>,
+}
+
+impl Drop for ObjectFlights {
+    fn drop(&mut self) {
+        self.registry
+            .remove_if(&self.key, |_, weak| std::ptr::eq(weak.as_ptr(), self));
+    }
+}
+
+type BatchKey = (usize, Option<RemoteValidator>, BatchKind);
 type PendingBatchMap = DashMap<BatchKey, PendingBatch, ahash::RandomState>;
-type RangeResultSender = oneshot::Sender<Result<Bytes, Arc<IoError>>>;
 
 /// Owns a newly installed [`PendingBatch`] from before `tokio::spawn` until `take_batch()`.
 /// If the flusher task is dropped before taking its batch (e.g. runtime teardown before first
@@ -275,13 +305,9 @@ struct BatchOwnerGuard {
 }
 
 impl BatchOwnerGuard {
-    fn take_batch(mut self) -> Option<PendingBatch> {
-        self.detach_batch()
-    }
-
-    fn detach_batch(&mut self) -> Option<PendingBatch> {
+    fn take_batch(&mut self) -> Option<PendingBatch> {
         let key = self.key.take()?;
-        if let Some(origin) = &self.origin {
+        if let Some(origin) = self.origin.take() {
             origin.pending_batches.fetch_sub(1, Ordering::Release);
         }
         self.pending
@@ -292,7 +318,7 @@ impl BatchOwnerGuard {
 
 impl Drop for BatchOwnerGuard {
     fn drop(&mut self) {
-        drop(self.detach_batch());
+        drop(self.take_batch());
     }
 }
 
@@ -302,6 +328,8 @@ pub struct RemoteRangeCoalescer {
     gap_threshold: u64,
     max_span_bytes: u64,
     pending: Arc<PendingBatchMap>,
+    objects: Arc<ObjectRegistry>,
+    invalidation_epoch: Arc<AtomicU64>,
     adaptive: Arc<AdaptiveState>,
 }
 
@@ -355,6 +383,8 @@ impl RemoteRangeCoalescer {
             gap_threshold,
             max_span_bytes,
             pending: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
+            objects: Default::default(),
+            invalidation_epoch: Default::default(),
             adaptive: Arc::new(AdaptiveState::new(false)),
         }
     }
@@ -375,6 +405,8 @@ impl RemoteRangeCoalescer {
             gap_threshold,
             max_span_bytes,
             pending: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
+            objects: Default::default(),
+            invalidation_epoch: Default::default(),
             adaptive: Arc::new(AdaptiveState::new(true)),
         }
     }
@@ -399,6 +431,33 @@ impl RemoteRangeCoalescer {
         self.max_span_bytes
     }
 
+    pub(crate) fn with_invalidation_epoch(mut self, epoch: Arc<AtomicU64>) -> Self {
+        self.invalidation_epoch = epoch;
+        self
+    }
+
+    fn generation_key(&self, source: &CogSource) -> GenerationKey {
+        (
+            self.invalidation_epoch.load(Ordering::Acquire),
+            ObjectKey::from(source),
+        )
+    }
+
+    fn object_flights(&self, source: &CogSource) -> Arc<ObjectFlights> {
+        let key = self.generation_key(source);
+        let mut entry = self.objects.entry(key.clone()).or_default();
+        if let Some(object) = entry.upgrade() {
+            return object;
+        }
+        let object = Arc::new(ObjectFlights {
+            registry: self.objects.clone(),
+            key,
+            spans: Default::default(),
+        });
+        *entry = Arc::downgrade(&object);
+        object
+    }
+
     /// Bypass check for sparse single-tile streams and low-RTT VPC origins.
     ///
     /// Returns `Ok(SparseBypassGuard)` when the caller should run its direct parallel path at 0 ms
@@ -407,6 +466,8 @@ impl RemoteRangeCoalescer {
     pub(crate) fn try_bypass_sparse(
         &self,
         source: &CogSource,
+        validator: Option<&RemoteValidator>,
+        mut ranges: impl Iterator<Item = (u64, u32)>,
     ) -> Result<SparseBypassGuard, Option<OriginHandle>> {
         if !self.adaptive.enabled {
             return Err(None);
@@ -419,6 +480,23 @@ impl RemoteRangeCoalescer {
         let solo = origin.solo_streak.load(Ordering::Relaxed);
         let rtt_us = origin.ewma_rtt_us.load(Ordering::Relaxed);
         if pending == 0 && gap_us >= SPARSE_IDLE_US && (solo >= 1 || (rtt_us > 0 && rtt_us < LOW_RTT_US)) {
+            if !self.objects.is_empty()
+                && let Some(object) = self
+                    .objects
+                    .get(&self.generation_key(source))
+                    .and_then(|v| v.upgrade())
+                && {
+                    let spans = object.spans.lock();
+                    ranges.any(|(offset, len)| {
+                        spans
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .any(|flight| flight.covers(offset, len, validator))
+                    })
+                }
+            {
+                return Err(Some(OriginHandle(origin)));
+            }
             Ok(SparseBypassGuard { origin, enqueue_us: now_us, started_at: Instant::now() })
         } else {
             Err(Some(OriginHandle(origin)))
@@ -452,7 +530,12 @@ impl RemoteRangeCoalescer {
         gap_stash: Option<GapStashTarget>,
         origin: Option<OriginHandle>,
     ) -> Vec<oneshot::Receiver<Result<Bytes, Arc<IoError>>>> {
-        self.enqueue_ranges(BatchKind::Indexed(source_id), source, validator, ranges, gap_stash, origin)
+        let options = BatchOptions {
+            kind: BatchKind::Indexed(source_id),
+            gap_stash,
+            span_concurrency: usize::MAX,
+        };
+        self.enqueue_ranges(options, source, validator, ranges, origin)
     }
 
     pub(crate) async fn fetch_uri_ranges(
@@ -460,27 +543,45 @@ impl RemoteRangeCoalescer {
         source: CogSource,
         validator: Option<RemoteValidator>,
         ranges: &[(u64, u32)],
-        gap_stash: Option<GapStashTarget>,
+        max_concurrency: Option<usize>,
         origin: Option<OriginHandle>,
-    ) -> Vec<Result<Bytes, Arc<IoError>>> {
-        let receivers = self.enqueue_ranges(BatchKind::Uri, source, validator, ranges, gap_stash, origin);
-        let mut out = Vec::with_capacity(receivers.len());
+    ) -> Result<Vec<Bytes>, Arc<IoError>> {
+        let limit = max_concurrency.unwrap_or(8).max(1);
+        // A small caller cannot exceed its own limit, even if its neighbours
+        // dispatch concurrently. Larger callers bound the merged wire wave.
+        let options = BatchOptions {
+            kind: BatchKind::Uri,
+            gap_stash: None,
+            span_concurrency: if ranges.len() > limit {
+                limit
+            } else {
+                usize::MAX
+            },
+        };
+        let receivers = self.enqueue_ranges(options, source, validator, ranges, origin);
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        let mut out = vec![Bytes::new(); receivers.len()];
+        let mut pending: FuturesUnordered<_> = receivers
+            .into_iter()
+            .enumerate()
+            .map(|(slot, rx)| async move { (slot, recv_coalesced(rx.await)) })
+            .collect();
         let _upstream_wait = crate::upstream_wait::track_upstream_wait();
-        for rx in receivers {
-            out.push(recv_coalesced(rx.await));
+        while let Some((slot, result)) = pending.next().await {
+            out[slot] = result?;
         }
-        out
+        Ok(out)
     }
 
     fn enqueue_ranges(
         &self,
-        kind: BatchKind,
+        options: BatchOptions,
         source: CogSource,
         validator: Option<RemoteValidator>,
         ranges: &[(u64, u32)],
-        gap_stash: Option<GapStashTarget>,
         origin_hint: Option<OriginHandle>,
     ) -> Vec<oneshot::Receiver<Result<Bytes, Arc<IoError>>>> {
+        let BatchOptions { kind, gap_stash, span_concurrency } = options;
         if ranges.is_empty() {
             return Vec::new();
         }
@@ -488,11 +589,25 @@ impl RemoteRangeCoalescer {
         let mut receivers = Vec::with_capacity(ranges.len());
         let mut new_items = Vec::with_capacity(ranges.len());
         let mut added_bytes = 0u64;
+        let object = self.object_flights(&source);
+        let mut spans = object.spans.lock();
+        spans.retain(|weak| weak.strong_count() > 0);
         for &(offset, len) in ranges {
             let (tx, rx) = oneshot::channel();
             receivers.push(rx);
-            new_items.push(PendingItem { offset, len, tx });
-            added_bytes = added_bytes.saturating_add(len as u64);
+            let item = PendingItem {
+                offset,
+                len,
+                mode: kind.slice_mode(),
+                tx,
+            };
+            if let Some(item) = attach_to_active(&spans, item, validator.as_ref()) {
+                new_items.push(item);
+                added_bytes = added_bytes.saturating_add(u64::from(len));
+            }
+        }
+        if new_items.is_empty() {
+            return receivers;
         }
 
         let origin = origin_hint
@@ -507,7 +622,7 @@ impl RemoteRangeCoalescer {
         let burst_idle_us = (window_us / 2).max(MIN_BURST_IDLE_US).min(window_us);
         let adaptive_sliding = self.adaptive.enabled && self.max_window > self.window;
 
-        let key = (ObjectKey::from(&source), validator.clone(), kind);
+        let key = (Arc::as_ptr(&object) as usize, validator.clone(), kind);
         let spawn_flusher = match self.pending.entry(key.clone()) {
             Entry::Occupied(mut entry) => {
                 let batch = entry.get_mut();
@@ -521,6 +636,7 @@ impl RemoteRangeCoalescer {
                         batch.callers = 0;
                     }
                 }
+                batch.span_concurrency = batch.span_concurrency.min(span_concurrency);
                 batch.callers = batch.callers.saturating_add(1);
                 batch.enqueue_us = now_us;
                 batch.items.extend(new_items);
@@ -561,6 +677,7 @@ impl RemoteRangeCoalescer {
                     validator,
                     items: new_items,
                     total_bytes: added_bytes,
+                    span_concurrency,
                     callers: 1,
                     pruned_at_enqueue: 0,
                     enqueue_us: now_us,
@@ -572,6 +689,8 @@ impl RemoteRangeCoalescer {
                 Some((notify, idle_deadline_us, immediate, initial_deadline, hard_deadline))
             }
         };
+
+        drop(spans);
 
         if let Some((notify, idle_deadline_us, immediate, initial_deadline, hard_deadline)) =
             spawn_flusher
@@ -610,9 +729,7 @@ impl RemoteRangeCoalescer {
                         }
                     }
                 }
-                if let Some(batch) = owner_guard.take_batch() {
-                    execute_batch(batch, kind.slice_mode(), gap, max_span, adaptive.enabled).await;
-                }
+                execute_batch(owner_guard, object, gap, max_span, adaptive.enabled).await;
             });
         }
 
@@ -620,174 +737,149 @@ impl RemoteRangeCoalescer {
     }
 }
 
+fn attach_to_active(
+    spans: &[Weak<SpanFlight>],
+    mut item: PendingItem,
+    validator: Option<&RemoteValidator>,
+) -> Option<PendingItem> {
+    for flight in spans.iter().filter_map(Weak::upgrade) {
+        if flight.covers(item.offset, item.len, validator) {
+            match flight.attach(item) {
+                Ok(()) => return None,
+                Err(returned) => item = returned,
+            }
+        }
+    }
+    Some(item)
+}
+
+impl PendingBatch {
+    fn promote(
+        &mut self,
+        active: &mut Vec<Weak<SpanFlight>>,
+        gap_threshold: u64,
+        max_span_bytes: u64,
+        adaptive_enabled: bool,
+    ) -> (Vec<(crate::backend::CoalescedSpan, Arc<SpanFlight>)>, usize) {
+        let submitted = self.items.len();
+        self.items.retain(|item| !item.tx.is_closed());
+        let pruned_cancelled = self.pruned_at_enqueue + (submitted - self.items.len());
+        let items: Vec<_> = self
+            .items
+            .drain(..)
+            .filter_map(|item| attach_to_active(active, item, self.validator.as_ref()))
+            .collect();
+
+        let reqs: Vec<TileByteReq> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| TileByteReq {
+                slot: i,
+                offset: item.offset,
+                len: item.len,
+            })
+            .collect();
+        let mut items: Vec<_> = items.into_iter().map(Some).collect();
+        // Before origin RTT is measured (cold TCP/TLS pool), cap merged spans to avoid slow-start
+        // stragglers on wide multi-block rows; once warm (or untracked), allow full `max_span_bytes`.
+        let eff_max_span = if adaptive_enabled
+            && self
+                .origin
+                .as_ref()
+                .is_some_and(|o| o.ewma_rtt_us.load(Ordering::Relaxed) == 0)
+        {
+            max_span_bytes.min(COLD_SPAN_CAP_BYTES)
+        } else {
+            max_span_bytes
+        };
+        let spans = coalesce_ranges(reqs, gap_threshold, eff_max_span);
+
+        let flights: Vec<_> = spans
+            .into_iter()
+            .map(|span| {
+                let waiters = span
+                    .items
+                    .iter()
+                    .filter_map(|req| items[req.slot].take())
+                    .collect();
+                let flight = Arc::new(SpanFlight::new(
+                    span.start,
+                    span.end,
+                    self.validator.clone(),
+                    waiters,
+                ));
+                active.push(Arc::downgrade(&flight));
+                (span, flight)
+            })
+            .collect();
+        (flights, pruned_cancelled)
+    }
+}
+
 async fn execute_batch(
-    batch: PendingBatch,
-    mode: RangeSliceMode,
+    mut owner: BatchOwnerGuard,
+    object: Arc<ObjectFlights>,
     gap_threshold: u64,
     max_span_bytes: u64,
     adaptive_enabled: bool,
 ) {
+    // Serialize batch removal and promotion with enqueue, including across batch kinds.
+    let (batch, flights, pruned_cancelled) = {
+        let mut active = object.spans.lock();
+        let Some(mut batch) = owner.take_batch() else {
+            return;
+        };
+        let (flights, pruned_cancelled) =
+            batch.promote(&mut active, gap_threshold, max_span_bytes, adaptive_enabled);
+        (batch, flights, pruned_cancelled)
+    };
     let PendingBatch {
         source,
-        validator,
-        items,
-        callers,
-        pruned_at_enqueue,
-        enqueue_us,
         origin,
+        enqueue_us,
+        callers,
+        span_concurrency,
         gap_stashes,
         ..
     } = batch;
-
-    // Drop ranges whose caller already cancelled before the coalescing window flushed (#1393).
-    let submitted = items.len();
-    let items: Vec<PendingItem> = items.into_iter().filter(|it| !it.tx.is_closed()).collect();
-    let pruned_cancelled = pruned_at_enqueue + (submitted - items.len());
-    if items.is_empty() {
-        if adaptive_enabled
-            && let Some(origin) = origin
-        {
-            origin.record_batch(enqueue_us, callers, pruned_cancelled, false);
-        }
-        return;
-    }
-
-    let reqs: Vec<TileByteReq> = items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| TileByteReq { slot: i, offset: item.offset, len: item.len })
-        .collect();
-    let mut senders: Vec<Option<RangeResultSender>> = items.into_iter().map(|it| Some(it.tx)).collect();
-    // Before origin RTT is measured (cold TCP/TLS pool), cap merged spans to avoid slow-start
-    // stragglers on wide multi-block rows; once warm (or untracked), allow full `max_span_bytes`.
-    let eff_max_span = if adaptive_enabled
-        && origin.as_ref().is_some_and(|o| o.ewma_rtt_us.load(Ordering::Relaxed) == 0)
-    {
-        max_span_bytes.min(COLD_SPAN_CAP_BYTES)
-    } else {
-        max_span_bytes
-    };
-    let spans = coalesce_ranges(reqs, gap_threshold, eff_max_span);
-
-    let deliver_span = |span: crate::backend::CoalescedSpan,
-                        res: Result<RangeResponse, IoError>,
-                        mut span_senders: Vec<(TileByteReq, RangeResultSender)>,
-                        gap_stashes: &[GapStashTarget]| {
-        match res {
-            Ok(resp) => {
-                let data = &resp.bytes;
-                if !gap_stashes.is_empty() && span.items.len() >= 2 {
-                    for gs in gap_stashes {
-                        stash_gap_blocks(gs, &span, data);
-                    }
-                }
-                for (item, tx) in span_senders.drain(..) {
-                    if tx.is_closed() {
-                        continue;
-                    }
-                    match mode {
-                        RangeSliceMode::Exact => {
-                            let rel_start = (item.offset - span.start) as usize;
-                            let rel_end = rel_start + item.len as usize;
-                            if rel_end <= data.len() {
-                                // Tight copy when the coalesced span is much larger than the block so
-                                // callers caching `Bytes` never pin a multi-MiB span buffer in RAM.
-                                let slice = if data.len() > (item.len as usize).saturating_mul(2) {
-                                    Bytes::copy_from_slice(&data[rel_start..rel_end])
-                                } else {
-                                    data.slice(rel_start..rel_end)
-                                };
-                                let _ = tx.send(Ok(slice));
-                            } else {
-                                let _ = tx.send(Err(Arc::new(IoError::Tiff(
-                                    cogzilla_tiff::TiffError::NeedMoreBytes {
-                                        required: item.offset.saturating_add(item.len as u64),
-                                        available: span.start.saturating_add(data.len() as u64),
-                                    },
-                                ))));
-                            }
-                        }
-                        RangeSliceMode::EofAware => {
-                            let uri = source_display_uri(&source);
-                            match crate::byte_store::slice_coalesced_span_item(
-                                &uri, span.start, span.end, item, &resp,
-                            ) {
-                                Ok(slice) => {
-                                    let slice = if !slice.is_empty()
-                                        && data.len() > slice.len().saturating_mul(2)
-                                    {
-                                        Bytes::copy_from_slice(&slice)
-                                    } else {
-                                        slice
-                                    };
-                                    let _ = tx.send(Ok(slice));
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(Err(Arc::new(e)));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                let shared = Arc::new(e);
-                for (_, tx) in span_senders.drain(..) {
-                    let _ = tx.send(Err(shared.clone()));
-                }
-            }
-        }
-    };
-
-    let take_span_senders =
-        |span: &crate::backend::CoalescedSpan,
-         senders: &mut [Option<RangeResultSender>]|
-         -> Vec<(TileByteReq, RangeResultSender)> {
-            span.items
-                .iter()
-                .filter_map(|item| senders[item.slot].take().map(|tx| (*item, tx)))
-                .collect()
-        };
-
     let t0 = Instant::now();
+    use futures_util::{StreamExt, stream};
+    let concurrency = span_concurrency.min(flights.len()).max(1);
+    let mut fetches = stream::iter(flights)
+        .map(|(span, flight)| {
+            let src = &source;
+            let stashes = &gap_stashes;
+            async move {
+                let fetch = src.fetch_range_observed(
+                    span.start,
+                    span.end,
+                    flight.validator.as_ref(),
+                    Some(flight.as_ref()),
+                );
+                let res = tokio::select! {
+                    biased;
+                    () = std::future::poll_fn(|cx| flight.poll_cancelled(cx)) => return false,
+                    res = fetch => res,
+                };
+                let ok = res.is_ok();
+                if let Ok(response) = &res
+                    && span.items.len() > 1
+                {
+                    for stash in stashes {
+                        stash_gap_blocks(stash, &span, &response.bytes);
+                    }
+                }
+                flight.finish(src, res);
+                ok
+            }
+        })
+        .buffer_unordered(concurrency);
     let mut any_ok = false;
-
-    if spans.len() == 1 {
-        if let Some(span) = spans.into_iter().next() {
-            let mut span_senders = take_span_senders(&span, &mut senders);
-            if let Some(res) = fetch_span_cancellable(
-                &source, span.start, span.end, validator.as_ref(), &mut span_senders,
-            )
-            .await
-            {
-                any_ok = res.is_ok();
-                deliver_span(span, res, span_senders, &gap_stashes);
-            }
-        }
-    } else {
-        let mut join_set = tokio::task::JoinSet::new();
-        for span in spans {
-            let (src, rv) = (source.clone(), validator.clone());
-            let mut span_senders = take_span_senders(&span, &mut senders);
-            join_set.spawn(async move {
-                let res = fetch_span_cancellable(
-                    &src, span.start, span.end, rv.as_ref(), &mut span_senders,
-                )
-                .await;
-                (span, res, span_senders)
-            });
-        }
-        while let Some(joined) = join_set.join_next().await {
-            if let Ok((span, Some(res), span_senders)) = joined {
-                any_ok |= res.is_ok();
-                deliver_span(span, res, span_senders, &gap_stashes);
-            }
-        }
+    while let Some(ok) = fetches.next().await {
+        any_ok |= ok;
     }
 
-    if adaptive_enabled
-        && let Some(origin) = origin
-    {
+    if adaptive_enabled && let Some(origin) = origin {
         if any_ok {
             origin.record_rtt(t0.elapsed());
         }
@@ -804,31 +896,6 @@ fn source_display_uri(source: &CogSource) -> Cow<'_, str> {
         CogSource::RemoteAzure { target, .. } => {
             Cow::Owned(format!("az://{}/{}", target.container, target.blob))
         }
-    }
-}
-
-/// Fetch a coalesced byte span while watching all caller `oneshot::Sender`s.
-/// If every caller waiting on this span cancels mid-flight, drops the upstream
-/// `fetch_range_with_meta` future immediately so the HTTP Range GET is aborted.
-async fn fetch_span_cancellable(
-    source: &CogSource,
-    start: u64,
-    end: u64,
-    validator: Option<&RemoteValidator>,
-    span_senders: &mut [(TileByteReq, RangeResultSender)],
-) -> Option<Result<RangeResponse, IoError>> {
-    if span_senders.iter().all(|(_, tx)| tx.is_closed()) {
-        return None;
-    }
-    let all_closed = async {
-        for (_, tx) in span_senders.iter_mut() {
-            tx.closed().await;
-        }
-    };
-    tokio::select! {
-        biased;
-        res = source.fetch_range_with_meta(start, end, validator) => Some(res),
-        () = all_closed => None,
     }
 }
 

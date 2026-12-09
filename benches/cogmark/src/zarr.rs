@@ -58,7 +58,7 @@ impl ByteStore for Origin {
     }
 }
 
-fn origin(sharded: bool, independent: bool) -> Origin {
+pub(super) fn fixture_files(sharded: bool) -> Vec<(String, Vec<u8>)> {
     const N: usize = 512;
     const C: usize = 64;
     let coords = |span: f64| {
@@ -99,8 +99,12 @@ fn origin(sharded: bool, independent: bool) -> Origin {
         shard.extend(index);
         b = b.chunk("elev", &[0, 0], shard);
     }
+    b.build_files()
+}
+
+fn origin(sharded: bool, independent: bool) -> Origin {
     let objects = MemoryByteStore::new();
-    for (key, data) in b.build_files() {
+    for (key, data) in fixture_files(sharded) {
         objects.insert(format!("mem://bench.zarr/{key}"), data);
     }
     Origin {

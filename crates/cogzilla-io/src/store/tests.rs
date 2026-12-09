@@ -2523,3 +2523,73 @@ fn open_publication_checks_only_its_uri_and_full_flushes() {
     store.clear_open_uris();
     assert!(store.uri_invalidated_since(epoch, "b"));
 }
+
+#[tokio::test]
+async fn concurrent_multi_range_uri_reads_preserve_order_empty_ranges_and_eof() {
+    use crate::test_http::{MockHttpServer, MockResponse};
+    let server = MockHttpServer::spawn(|req| {
+        assert_eq!(req.header("if-match"), Some("\"v1\""));
+        MockResponse::range_bytes(&req, b"0123456789").header("ETag", "\"v1\"")
+    })
+    .await;
+    let store = CogStore::new(1024).with_range_coalesce_window(Duration::from_millis(8));
+    let uri = server.url();
+    let validator = crate::RemoteValidator {
+        etag: Some("\"v1\"".into()),
+        last_modified: None,
+    };
+    let (a, b) = tokio::join!(
+        store.fetch_uri_ranges_validated(&uri, &[(8, 8), (4, 0), (1, 2)], Some(&validator)),
+        store.fetch_uri_ranges_validated(&uri, &[(5, 2), (0, 1)], Some(&validator)),
+    );
+    assert_eq!(
+        a.unwrap().iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        [b"89".as_slice(), b"", b"12"]
+    );
+    assert_eq!(b.unwrap().concat(), b"560");
+    assert_eq!(server.hits(), 1);
+}
+
+#[tokio::test]
+async fn coalesces_remote_masked_tiles_across_block_requests() {
+    use crate::test_http::{MockHttpServer, MockResponse};
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+    // Primary blocks larger than the speculative header force remote block misses.
+    let data = RawTiffBuilder::new(1024, 512)
+        .tiled(512, 512)
+        .tiles_bytes(vec![vec![7; 512 * 512], vec![8; 512 * 512]])
+        .page(
+            RawTiffBuilder::new(1024, 512)
+                .new_subfile_type(4)
+                .photometric(4)
+                .tiled(512, 512)
+                .tiles_bytes(vec![vec![0; 512 * 512], vec![255; 512 * 512]]),
+        )
+        .build();
+    let server = MockHttpServer::spawn(move |req| MockResponse::range_bytes(&req, &data)).await;
+    let store = CogStore::new(8 << 20).with_range_coalesce_window(Duration::from_millis(10));
+    let cog = store.open_uri(&server.url()).await.unwrap();
+    assert!(cog.index.ifds[0].mask_ifd.is_some());
+    let before = server.hits();
+    let (left, right) = tokio::join!(
+        store.get_blocks(&cog, 0, &[Some(0)]),
+        store.get_blocks(&cog, 0, &[Some(1)]),
+    );
+    assert!(
+        left.unwrap()[0].as_ref().unwrap().bands[0]
+            .data
+            .get_f32(0)
+            .is_nan()
+    );
+    assert_eq!(
+        right.unwrap()[0].as_ref().unwrap().bands[0].data.get_f32(0),
+        8.
+    );
+    assert_eq!(server.hits() - before, 1);
+}
+
+impl CogStore {
+    pub(crate) fn coalescer_for_test(&self) -> &crate::coalescer::RemoteRangeCoalescer {
+        &self.range_coalescer
+    }
+}

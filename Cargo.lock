@@ -800,6 +800,8 @@ dependencies = [
  "hashbrown 0.15.5",
  "hex",
  "hmac 0.12.1",
+ "http-body-util",
+ "hyper",
  "js-sys",
  "parking_lot",
  "quick-xml",
