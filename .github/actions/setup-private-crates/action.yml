@@ -14,5 +14,15 @@ runs:
       env:
         PRIVATE_CRATES_TOKEN: ${{ inputs.token }}
       run: |
-        git config --global url."https://x-access-token:${PRIVATE_CRATES_TOKEN}@github.com/moradology/".insteadOf "ssh://git@github.com/moradology/"
-        git config --global url."https://x-access-token:${PRIVATE_CRATES_TOKEN}@github.com/moradology/".insteadOf "https://github.com/moradology/"
+        TARGET="https://x-access-token:${PRIVATE_CRATES_TOKEN}@github.com/moradology/"
+        git config --global --add "url.${TARGET}.insteadOf" "ssh://git@github.com/moradology/"
+        git config --global --add "url.${TARGET}.insteadOf" "https://github.com/moradology/"
+        # Also export GIT_CONFIG_* env vars so container-based actions (e.g. cargo-deny-action)
+        # that do not mount ~/.gitconfig inherit the URL rewrite.
+        {
+          echo "GIT_CONFIG_COUNT=2"
+          echo "GIT_CONFIG_KEY_0=url.${TARGET}.insteadOf"
+          echo "GIT_CONFIG_VALUE_0=ssh://git@github.com/moradology/"
+          echo "GIT_CONFIG_KEY_1=url.${TARGET}.insteadOf"
+          echo "GIT_CONFIG_VALUE_1=https://github.com/moradology/"
+        } >> "$GITHUB_ENV"
