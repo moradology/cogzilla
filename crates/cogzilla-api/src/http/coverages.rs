@@ -137,6 +137,7 @@ async fn coverage(engine: &Arc<TileEngine>, family: &str, raw_query: &str, accep
             _ => passed.push(pair.to_string()),
         }
     }
+    let accept_selects = format.is_none();
     let asked = format.as_deref().or(accept.and_then(|a| ["tiff", "png", "npy"].iter().find(|t| a.contains(*t)).copied()));
     let ext = match asked.map(|f| f.trim().to_ascii_lowercase()).as_deref() {
         None | Some("tif" | "tiff" | "geotiff" | "image/tiff" | "image/tiff; application=geotiff") => "tif",
@@ -163,7 +164,12 @@ async fn coverage(engine: &Arc<TileEngine>, family: &str, raw_query: &str, accep
             (x.unwrap_or([bounds[0], bounds[2]]), y.unwrap_or([bounds[1], bounds[3]]))
         }
     };
-    Ok(internal_get_resp(engine, &format!("/{family}/bbox/{},{},{},{}.{ext}?{query}", x[0], y[0], x[1], y[1])).await)
+    let mut resp = internal_get_resp(engine, &format!("/{family}/bbox/{},{},{},{}.{ext}?{query}", x[0], y[0], x[1], y[1])).await;
+    if accept_selects {
+        // Without `f=`, `Accept` chose the representation: shared caches must key on it.
+        resp.headers_mut().append(hyper::header::VARY, hyper::header::HeaderValue::from_static("Accept"));
+    }
+    Ok(resp)
 }
 
 async fn bounds_of(engine: &Arc<TileEngine>, family: &str, query: &str) -> Result<[f64; 4], Box<Resp>> {

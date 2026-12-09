@@ -23,7 +23,7 @@ pub(super) fn parse_pq_ext_format(
         pq.quality_lossless,
     )?;
     // An `Accept`-negotiated `.jxl` is always a visual image.
-    Ok((if pq.accept_negotiated { fmt.visual_jxl() } else { fmt }, ct))
+    Ok((if pq.negotiation.is_chosen() { fmt.visual_jxl() } else { fmt }, ct))
 }
 pub(super) use cogzilla_tiler::plan::dims::{
     resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range,

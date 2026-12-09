@@ -421,7 +421,7 @@ pub(super) fn tile_inputs(pq: &ParsedQuery) -> core_tile::TileInputs<'_> {
         jpeg_quality: pq.jpeg_quality,
         jxl_quality: pq.jxl_quality,
         quality_lossless: pq.quality_lossless,
-        accept_negotiated: pq.accept_negotiated,
+        accept_negotiated: pq.negotiation.is_chosen(),
         pixel_selection: pq.pixel_selection,
         has_explicit_tile_size: pq.has_explicit_tile_size(),
         tile_size: pq.tile_size,
