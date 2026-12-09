@@ -777,21 +777,56 @@ impl WasmEngine {
         }
     }
 
-    /// Open a remote (CORS-enabled) or registered local COG and return its bounds & metadata.
-    ///
-    /// Warm HTTP opens and renders revalidate the validator and object size after the freshness TTL.
-    pub async fn open_cog(&self, url: &str) -> Result<CogMetadata, WasmError> {
+    async fn open_reader(&self, url: &str) -> Result<CogReader<WasmByteStore>, WasmError> {
         let resolved = self.resolve_uri(url);
-        let reader = match CogReader::open(Arc::clone(&self.ctx), &resolved).await {
-            Ok(r) => r,
+        match CogReader::open(Arc::clone(&self.ctx), &resolved).await {
+            Ok(r) => Ok(r),
             Err(err) if err.is_source_changed() => {
                 self.invalidate_cog_uri(&resolved);
                 CogReader::open(Arc::clone(&self.ctx), &resolved)
                     .await
-                    .map_err(WasmError::from)?
+                    .map_err(WasmError::from)
             }
-            Err(err) => return Err(WasmError::from(err)),
-        };
+            Err(err) => Err(WasmError::from(err)),
+        }
+    }
+
+    #[cfg(feature = "vector")]
+    async fn open_dem(
+        &self,
+        url: &str,
+        bidx: Option<u16>,
+    ) -> Result<(CogReader<WasmByteStore>, RenderStyle), WasmError> {
+        if bidx == Some(0) {
+            return Err(WasmError::bad_request("bidx is 1-based"));
+        }
+        let reader = self.open_reader(url).await?;
+        let count = cogzilla_tiler::output::data_band_count(reader.cog.index.full_res());
+        if bidx.is_some_and(|band| band > count) {
+            return Err(WasmError::bad_request(format!(
+                "bidx exceeds the {count} available data bands"
+            )));
+        }
+        if count != 1 && bidx.is_none() {
+            return Err(WasmError::bad_request(
+                "multi-band DEM requires an explicit bidx",
+            ));
+        }
+        Ok((
+            reader,
+            RenderStyle::SingleBand {
+                band_1based: bidx.unwrap_or(1),
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Viridis,
+            },
+        ))
+    }
+
+    /// Open a remote (CORS-enabled) or registered local COG and return its bounds & metadata.
+    ///
+    /// Warm HTTP opens and renders revalidate the validator and object size after the freshness TTL.
+    pub async fn open_cog(&self, url: &str) -> Result<CogMetadata, WasmError> {
+        let reader = self.open_reader(url).await?;
         let info = reader.info();
         let epsg = reader
             .cog
@@ -1395,14 +1430,9 @@ impl WasmEngine {
         let custom_colormap = call
             .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?;
 
-        if let Some(alg_name) = opts.algorithm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let alg = cogzilla_tiler::vector_field_algorithm(alg_name).ok_or_else(|| {
-                WasmError::bad_request(format!(
-                    "unsupported Zarr algorithm '{alg_name}' (expected one of wind_barbs, quiver, divergence, vorticity, shear_strain, wind_png)"
-                ))
-            })?;
+        if let Some(vector) = Self::vector_options(opts)? {
             return self
-                .render_zarr_vector_tile(url, &geobox, opts, alg, colormap, resample, format)
+                .render_zarr_vector_tile(url, &geobox, opts, vector, colormap, resample, format)
                 .await;
         }
 
@@ -1545,6 +1575,7 @@ impl WasmEngine {
     /// and string parsing.
     #[cfg(feature = "zarr")]
     pub fn compile_zarr_options(&self, opts: ZarrRenderOptions) -> Result<u32, WasmError> {
+        Self::vector_options(&opts)?;
         let colormap =
             parse_opt_colormap(opts.colormap_name.as_deref()).map_err(WasmError::bad_request)?;
         let resample = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
@@ -1619,6 +1650,50 @@ impl WasmEngine {
         });
     }
 
+    #[cfg(feature = "zarr")]
+    fn vector_options(
+        opts: &ZarrRenderOptions,
+    ) -> Result<Option<cogzilla_tiler::vector_field::VectorFieldOpts>, WasmError> {
+        let frame = non_empty_trimmed(opts.uv_frame.as_deref())
+            .map(str::parse)
+            .transpose()
+            .map_err(WasmError::bad_request)?
+            .unwrap_or(cogzilla_tiler::UvFrame::Auto);
+        let units = non_empty_trimmed(opts.units.as_deref())
+            .map(str::parse)
+            .transpose()
+            .map_err(WasmError::bad_request)?;
+        let Some(name) = non_empty_trimmed(opts.algorithm.as_deref()) else {
+            if !opts.variables.is_empty() {
+                return Err(WasmError::bad_request(
+                    "variables requires a vector-field algorithm",
+                ));
+            }
+            return Ok(None);
+        };
+        let alg = cogzilla_tiler::vector_field_algorithm(name).ok_or_else(|| {
+            WasmError::bad_request(format!("unsupported Zarr algorithm '{name}'"))
+        })?;
+        if !opts.variable.is_empty() {
+            return Err(WasmError::bad_request(
+                "pass either variable or variables, not both",
+            ));
+        }
+        if opts.variables.len() != 2 {
+            return Err(WasmError::bad_request(
+                "vector-field algorithms require two (U, V) variables",
+            ));
+        }
+        Ok(Some(cogzilla_tiler::vector_field::VectorFieldOpts::new(
+            alg,
+            frame,
+            units,
+            opts.spacing,
+            opts.line_width,
+            opts.scale,
+        )))
+    }
+
     /// Render a 2-variable `(U, V)` Zarr vector-field tile (`wind_barbs`, `quiver`, `divergence`,
     /// `vorticity`, `shear_strain`, or `wind_png`).
     #[cfg(feature = "zarr")]
@@ -1628,52 +1703,13 @@ impl WasmEngine {
         url: &str,
         geobox: &cogzilla_tiler::GeoBox,
         opts: &ZarrRenderOptions,
-        alg: cogzilla_tiler::VectorAlgorithm,
+        vector: cogzilla_tiler::vector_field::VectorFieldOpts,
         colormap: ColormapName,
         resample: ResampleMode,
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
-        use cogzilla_tiler::style::paint::Paint;
-        use cogzilla_tiler::{
-            CrsModel, DEFAULT_WIND_PNG_RANGE, GLYPH_SPACING_RANGE, GlyphStyle, GlyphVector,
-            Selected, SpeedUnits, UvFrame, VectorAlgorithm, ZarrRenderOpts, ZarrRenderSpec,
-            compute_kinematics, pack_wind_png_rgba, render_wind_glyphs, rotate_uv_grid_to_earth,
-        };
-
-        if opts.variables.len() != 2 {
-            return Err(WasmError::bad_request(format!(
-                "algorithm '{alg}' reads two (U, V) variables: pass variables: [\"u\", \"v\"] (got {})",
-                opts.variables.len()
-            )));
-        }
-        let frame: UvFrame = match opts.uv_frame.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => s.parse().map_err(WasmError::bad_request)?,
-            None => UvFrame::Auto,
-        };
-        let glyph = alg
-            .glyph()
-            .map(|kind| -> Result<GlyphStyle, WasmError> {
-                let mut style = GlyphStyle::new(kind);
-                if let Some(u) = opts.units.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    style.units = u.parse::<SpeedUnits>().map_err(WasmError::bad_request)?;
-                }
-                let (lo, hi) = GLYPH_SPACING_RANGE;
-                if let Some(s) = opts.spacing {
-                    style.spacing = s.clamp(lo, hi);
-                }
-                if let Some(w) = opts.line_width {
-                    style.line_width = w.clamp(0.5, 6.0);
-                }
-                if let Some(s) = opts.scale.filter(|s| *s > 0.0) {
-                    style.scale = s;
-                }
-                Ok(style)
-            })
-            .transpose()?;
-        let halo = match glyph {
-            Some(style) => style.halo_px(),
-            None => usize::from(alg.needs_halo()),
-        };
+        use cogzilla_tiler::{ZarrRenderOpts, ZarrRenderSpec};
+        let halo = vector.halo();
         let grid = if halo > 0 {
             geobox
                 .pad_pixels(halo as u32)
@@ -1681,17 +1717,6 @@ impl WasmEngine {
         } else {
             geobox.clone()
         };
-        if alg.is_kinematic()
-            && !matches!(
-                grid.crs.unshifted(),
-                CrsModel::Epsg3857 | CrsModel::WorldMercator | CrsModel::Geographic
-            )
-        {
-            return Err(WasmError::bad_request(
-                "vector-field kinematics require an east/north-aligned grid",
-            ));
-        }
-
         let (ou, ov) = futures_util::future::try_join(
             self.get_or_open_zarr(url, &opts.variables[0], &opts.sel),
             self.get_or_open_zarr(url, &opts.variables[1], &opts.sel),
@@ -1728,106 +1753,10 @@ impl WasmEngine {
         .await
         .map_err(WasmError::from)?;
 
-        let (w, h) = (pw as usize, ph as usize);
-        let source = &gu.crs.model;
-        let rotates = frame.rotates(source.is_geographic());
-        let (ow, oh) = (w - 2 * halo, h - 2 * halo);
-
-        let rgba: Vec<u8> = if let Some(style) = glyph {
-            let af = &grid.affine;
-            let lattice_index = |edge: f64| ((edge * 2.0).round() as i64 + 1).div_euclid(2);
-            let origin = (lattice_index(af.c / af.a), lattice_index(af.f / af.e));
-            render_wind_glyphs(w, h, halo, origin, &style, |c, r| {
-                let p = r * w + c;
-                let (gu_v, gv_v) = (u[p], v[p]);
-                if !gu_v.is_finite() || !gv_v.is_finite() {
-                    return None;
-                }
-                let (x, y) = af.forward(c as f64 + 0.5, r as f64 + 0.5);
-                let (lon, lat) = grid.crs.to_lonlat_deg(x, y);
-                let (east, north) = if rotates {
-                    let (sx, sy) = source.from_lonlat_deg(lon, lat);
-                    let gamma = source.local_frame(sx, sy)?.grid_convergence_rad;
-                    if !gamma.is_finite() {
-                        return None;
-                    }
-                    rotate_uv_grid_to_earth(gu_v, gv_v, gamma)
-                } else {
-                    (gu_v, gv_v)
-                };
-                let screen = grid
-                    .crs
-                    .local_frame(x, y)
-                    .map(|f| f.grid_convergence_rad)
-                    .filter(|g| g.is_finite());
-                Some(GlyphVector {
-                    east,
-                    north,
-                    lat_deg: lat,
-                    screen_convergence_rad: screen.unwrap_or(0.0),
-                })
-            })
-        } else {
-            if rotates {
-                for r in 0..h {
-                    for c in 0..w {
-                        let p = r * w + c;
-                        let (x, y) = grid.affine.forward(c as f64 + 0.5, r as f64 + 0.5);
-                        let (lon, lat) = grid.crs.to_lonlat_deg(x, y);
-                        let (sx, sy) = source.from_lonlat_deg(lon, lat);
-                        let gamma = source
-                            .local_frame(sx, sy)
-                            .map(|f| f.grid_convergence_rad)
-                            .filter(|g| g.is_finite())
-                            .unwrap_or(f64::NAN);
-                        (u[p], v[p]) = rotate_uv_grid_to_earth(u[p], v[p], gamma);
-                    }
-                }
-            }
-            if alg == VectorAlgorithm::WindPng {
-                let (r0, r1) = opts.rescale.map(|[a, b]| (a, b)).unwrap_or(DEFAULT_WIND_PNG_RANGE);
-                pack_wind_png_rgba(&u, &v, r0, r1, r0, r1)
-            } else {
-                let (mut dx, mut dy, mut lat) = (vec![f64::NAN; h], vec![f64::NAN; h], vec![0.0; h]);
-                for r in 0..h {
-                    let (x, y) = grid.pixel_center(grid.width / 2, r as u32);
-                    if let Some(f) = grid.crs.local_frame(x, y) {
-                        dx[r] = grid.affine.a.hypot(grid.affine.d) * f.meters_per_unit_x;
-                        dy[r] = grid.affine.b.hypot(grid.affine.e) * f.meters_per_unit_y;
-                        lat[r] = f.lat_deg.to_radians();
-                    }
-                }
-                let full = compute_kinematics(&u, &v, w, h, &dx, &dy, &lat, alg);
-                let scalar: Vec<f32> = full
-                    .chunks_exact(w)
-                    .skip(halo)
-                    .take(oh)
-                    .flat_map(|row| &row[halo..halo + ow])
-                    .copied()
-                    .collect();
-                let (min, max) = opts.rescale.map(|[a, b]| (a, b)).unwrap_or(match alg {
-                    VectorAlgorithm::ShearStrain => (0.0, 2e-4),
-                    _ => (-1e-4, 1e-4),
-                });
-                let paint = Paint::Gray {
-                    min,
-                    max,
-                    colormap,
-                };
-                paint.rgba(&Selected { bands: 1, values: scalar }, ow * oh)
-            }
-        };
-
-        let bytes = match format {
-            OutputFormat::RawRgba => Bytes::from(rgba),
-            _ => cogzilla_tiler::encode::encode_rgba_output_colour(
-                ow,
-                oh,
-                &rgba,
-                OutputFormat::Png,
-                true,
-            ),
-        };
+        let rescale = opts.rescale.map(|[lo, hi]| (lo, hi));
+        let (bytes, _) = cogzilla_tiler::vector_field::finish_vector_field(
+            &mut u, &mut v, &grid, halo, &gu.crs.model, rescale.as_slice(), colormap, true, &vector, format,
+        ).map_err(WasmError::from)?;
         self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
         Ok(bytes)
     }
@@ -1867,15 +1796,7 @@ impl WasmEngine {
             ));
         }
 
-        let resolved = self.resolve_uri(url);
-        let reader = CogReader::open(Arc::clone(&self.ctx), &resolved)
-            .await
-            .map_err(WasmError::from)?;
-        let bands = RenderStyle::SingleBand {
-            band_1based: opts.bidx.unwrap_or(1).max(1),
-            rescale: (0.0, 1.0),
-            colormap: ColormapName::Viridis,
-        };
+        let (reader, bands) = self.open_dem(url, opts.bidx).await?;
         let ortho = OrthoOptions::default();
         let req = TerrainTileRequest {
             tile: TileCoord { z, x, y },
@@ -1920,16 +1841,8 @@ impl WasmEngine {
         };
         req.validate().map_err(WasmError::from)?;
 
-        let resolved = self.resolve_uri(url);
-        let reader = CogReader::open(Arc::clone(&self.ctx), &resolved)
-            .await
-            .map_err(WasmError::from)?;
+        let (reader, bands) = self.open_dem(url, opts.bidx).await?;
         let bounds = reader.info().bounds_wgs84;
-        let bands = RenderStyle::SingleBand {
-            band_1based: opts.bidx.unwrap_or(1).max(1),
-            rescale: (0.0, 1.0),
-            colormap: ColormapName::Viridis,
-        };
         let ortho = OrthoOptions::default();
         let (bytes, _) = compute_cog_viewshed(
             &self.ctx,

@@ -1703,6 +1703,14 @@ export async function createCogzillaEngine(opts = {}) {
   return {
     size: 1,
     openCog: (url) => mod.open_cog(url),
+    async renderTerrainTile(url, z, x, y, opts = {}) {
+      const bytes = await mod.render_terrain_tile(url, z, x, y, typeof opts === 'string' ? opts : JSON.stringify(opts));
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    },
+    async computeViewshed(url, opts = {}) {
+      const bytes = await mod.compute_viewshed_cog(url, typeof opts === 'string' ? opts : JSON.stringify(opts));
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    },
     openZarr: (url, variable = '', selJson = '[]') => mod.open_zarr(url, variable, selJson),
     setZarrLatestTtlMs: async (ms) => {
       const normalized = validateZarrLatestTtlMs(ms);

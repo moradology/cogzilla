@@ -203,15 +203,15 @@
   #viewshed-hud label { display: inline-flex; align-items: center; gap: 5px; color: var(--fg); font-variant-numeric: tabular-nums; }
   #viewshed-hud input[type="range"] { width: 78px; accent-color: var(--accent); }
   #viewshed-hud b { color: var(--accent); font-weight: 600; }
-  #qmesh-overlay {
-    position: absolute; inset: 0; z-index: 30; background: #0e1116;
-    display: flex; flex-direction: column;
+  #qmesh-hud {
+    position: absolute; bottom: 54px; left: 12px; right: 12px;
+    width: fit-content; max-width: calc(100% - 24px); z-index: 7;
   }
-  #qmesh-overlay[hidden] { display: none; }
+  #qmesh-hud[hidden] { display: none; }
   #qmesh-bar {
     display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
     padding: 8px 14px; background: rgba(20, 23, 28, 0.95);
-    border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted);
+    border: 1px solid var(--line); border-radius: 8px; font-size: 12px; color: var(--muted);
   }
   #qmesh-bar b { color: var(--fg); font-size: 13px; }
   #qmesh-bar label { display: inline-flex; align-items: center; gap: 5px; color: var(--fg); font-variant-numeric: tabular-nums; }
@@ -221,13 +221,6 @@
     border-radius: 4px; padding: 2px 6px; font-size: 12px;
   }
   #qmesh-stats { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--accent); font-size: 11.5px; }
-  #qmesh-canvas { flex: 1; width: 100%; height: 100%; display: block; cursor: grab; }
-  #qmesh-canvas:active { cursor: grabbing; }
-  #qmesh-hint {
-    position: absolute; left: 14px; bottom: 12px; padding: 5px 10px;
-    background: rgba(20, 23, 28, 0.85); border: 1px solid var(--line); border-radius: 6px;
-    font-size: 11px; color: var(--muted); pointer-events: none;
-  }
   @media (max-width: 760px) {
     body { flex-direction: column-reverse; }
     aside { width: 100%; height: 52%; border-right: 0; border-top: 1px solid var(--line); }
@@ -319,22 +312,20 @@
     </div>
     <div id="point-hud">Click the map to sample raw source bands.</div>
   </div>
-  <div id="qmesh-overlay" hidden>
+  <div id="qmesh-hud" hidden>
     <div id="qmesh-bar">
-      <b id="qmesh-title">Quantized-Mesh 1.0 (.terrain)</b>
+      <b>Quantized-Mesh 1.0 (.terrain)</b>
       <label>Error <input id="qm-error" type="range" min="0" max="60" step="1" value="4" /><span id="qm-error-val">4 m</span></label>
       <label>Grid <select id="qm-grid"><option value="33">33²</option><option value="65">65²</option><option value="129" selected>129²</option><option value="257">257²</option></select></label>
       <label>Exag <input id="qm-exag" type="range" min="0.5" max="3.0" step="0.1" value="1.5" /><span id="qm-exag-val">1.5×</span></label>
       <label><input id="qm-wire" type="checkbox" checked /> Wireframe</label>
       <span id="qmesh-stats">Loading .terrain…</span>
-      <button class="hud-btn" id="qmesh-close" type="button">Back to map</button>
     </div>
-    <canvas id="qmesh-canvas"></canvas>
-    <div id="qmesh-hint">Drag to orbit/pitch · Scroll to zoom · Real Cesium Quantized-Mesh 1.0 adaptive Martini RTIN binary</div>
   </div>
 </div>
 
-<script>
+<script type="module">
+/* TERRAIN_LAYER_MODULE */
 const BASE_PATH = {{BASE_PATH_JS}};
 const BUILD_SHA = {{GIT_SHA_JS}};
 
@@ -424,8 +415,7 @@ const DEMOS = [
     requiresPath: '/cog/layer.json',
     action: 'qmesh',
     demUrl: DEM_RAINIER,
-    qmeshTile: { z: 9, x: 165, y: 122 },
-    name: 'Mt. Rainier Quantized-Mesh 1.0 (.terrain)', desc: 'Adaptive Martini RTIN 3D mesh tiles in WebGL2 with live error slider',
+    name: 'Mt. Rainier Quantized-Mesh 1.0 (.terrain)', desc: 'Adaptive Martini RTIN 3D mesh tiles on the map with live error slider',
     urls: [DEM_RAINIER],
     view: RAINIER,
     tags: ['dem', '3d', 'quantized-mesh', 'terrain', 'rtin', 'martini', 'cesium', 'wireframe', 'rainier'],
@@ -435,7 +425,6 @@ const DEMOS = [
     requiresPath: '/cog/layer.json',
     action: 'qmesh',
     demUrl: DEM_CANYON,
-    qmeshTile: { z: 9, x: 193, y: 153 },
     name: 'Grand Canyon Quantized-Mesh 1.0 (.terrain)', desc: 'Adaptive Martini RTIN 3D mesh over Colorado River gorge',
     urls: [DEM_CANYON],
     view: CANYON,
@@ -1081,7 +1070,7 @@ const DEMOS = [
     id: 'tool-qmesh', cat: 'analytics',
     requiresPath: '/cog/layer.json',
     action: 'qmesh',
-    name: '3D Quantized-Mesh Viewer (.terrain)', desc: 'Inspect adaptive Martini RTIN .terrain binary tiles in WebGL2',
+    name: '3D Quantized-Mesh Viewer (.terrain)', desc: 'Inspect adaptive Martini RTIN .terrain binary tiles on the map',
     tags: ['analytics', 'terrain', 'quantized-mesh', '3d', 'rtin', 'wireframe'],
   },
 ];
@@ -1354,7 +1343,8 @@ function setLayerOnMap(targetMap, sourceId, layerId, tj, minzoomOverride) {
     minzoom: mz,
     maxzoom: Math.max(tj.maxzoom || 12, 14),
   });
-  const before = targetMap.getLayer('profile-line-layer') ? 'profile-line-layer'
+  const before = targetMap.getLayer('viewshed-img-layer') ? 'viewshed-img-layer'
+    : targetMap.getLayer('profile-line-layer') ? 'profile-line-layer'
     : targetMap.getLayer('contours-line-layer') ? 'contours-line-layer' : undefined;
   targetMap.addLayer({ id: layerId, type: 'raster', source: sourceId }, before);
 }
@@ -1499,6 +1489,7 @@ function renderProfileSvg(data) {
 
 $('profile-toggle').addEventListener('click', () => {
   profileMode = !profileMode;
+  if (profileMode && viewshedMode) setViewshedMode(false);
   $('profile-toggle').setAttribute('aria-pressed', String(profileMode));
   if (!profileMode) {
     clearProfileVisuals();
@@ -1512,7 +1503,8 @@ $('profile-toggle').addEventListener('click', () => {
 async function show(layer, button) {
   const mine = ++generation;
   status('');
-  if (typeof qmesh !== 'undefined' && qmesh.open) closeQmesh();
+  if (meshLayer) closeQmesh();
+  if (layer.action !== 'viewshed') setViewshedMode(false);
   activeDemoId = layer.id || null;
   document.querySelectorAll('.demo').forEach((b) => {
     b.setAttribute('aria-pressed', String(b === button || (activeDemoId && b.dataset.id === activeDemoId)));
@@ -1564,9 +1556,17 @@ async function show(layer, button) {
     if (!hasCmp && compareActive) applyCompareState(false);
     else if (compareActive) applyCompareState(true);
 
+    if (layer.action === 'qmesh') openQmesh(layer.demUrl, layer.view.center);
+    if (layer.action === 'viewshed') {
+      setViewshedMode(true);
+      void runViewshed(...layer.observer, layer.demUrl);
+    }
     if (contoursEnabled) setTimeout(refreshContoursOverlay, 100);
   } catch (err) {
-    if (mine === generation) status(err.message);
+    if (mine === generation) {
+      setViewshedMode(false);
+      status(err.message);
+    }
   }
 }
 
@@ -1597,7 +1597,13 @@ function demoMatchesFilter(d, q) {
 }
 
 function triggerAnalyticsAction(d) {
-  if (d.action !== 'qmesh' && typeof qmesh !== 'undefined' && qmesh.open) closeQmesh();
+  if (d.urls && (d.action === 'qmesh' || d.action === 'viewshed')) {
+    void show(d, document.querySelector(`.demo[data-id="${d.id}"]`));
+    return;
+  }
+  generation++;
+  if (meshLayer) closeQmesh();
+  if (d.action !== 'viewshed' && viewshedMode) setViewshedMode(false);
   if (d.action === 'point') {
     if (profileMode) $('profile-toggle').click();
     if (viewshedMode) setViewshedMode(false);
@@ -1610,19 +1616,9 @@ function triggerAnalyticsAction(d) {
   } else if (d.action === 'points') {
     $('points-toggle').click();
   } else if (d.action === 'viewshed') {
-    const startViewshed = async () => {
-      if (d.urls && d.params && (!activeLayer || activeLayer.id !== d.id)) {
-        await show(d, document.querySelector(`.demo[data-id="${d.id}"]`));
-      }
-      setViewshedMode(true);
-      const obs = d.observer || [map.getCenter().lng, map.getCenter().lat];
-      runViewshed(obs[0], obs[1], d.demUrl);
-    };
-    startViewshed();
+    if (!viewshedMode) $('viewshed-toggle').click();
   } else if (d.action === 'qmesh') {
-    const demUrl = d.demUrl || (activeLayer && activeLayer.cat === 'terrain' && activeLayer.urls?.[0]) || DEM_RAINIER;
-    const tile = d.qmeshTile || tileForLonLat(map.getCenter().lng, map.getCenter().lat, 9);
-    openQmesh(demUrl, tile, d.name || 'Quantized-Mesh 1.0 (.terrain)');
+    $('qmesh-toggle').click();
   }
 }
 
@@ -1848,12 +1844,15 @@ function clearViewshedOverlay() {
 }
 
 function setViewshedMode(on) {
+  if (on && meshLayer) closeQmesh();
   viewshedMode = Boolean(on);
   $('viewshed-toggle').setAttribute('aria-pressed', String(viewshedMode));
   $('viewshed-hud').hidden = !viewshedMode;
   if (viewshedMode && profileMode) $('profile-toggle').click();
   if (!viewshedMode) {
+    viewshedReqId++;
     clearViewshedOverlay();
+    viewshedDemUrl = null;
     viewshedObserver = null;
     $('point-hud').textContent = 'Click the map to sample raw source bands.';
   } else {
@@ -1862,26 +1861,16 @@ function setViewshedMode(on) {
 }
 
 function viewshedImageCoords(lon, lat, radiusM) {
-  const R = 6371008.8;
-  const dLat = (radiusM / R) * (180 / Math.PI);
-  const dLon = (radiusM / (R * Math.max(0.05, Math.cos(lat * Math.PI / 180)))) * (180 / Math.PI);
-  return [
-    [lon - dLon, lat + dLat],
-    [lon + dLon, lat + dLat],
-    [lon + dLon, lat - dLat],
-    [lon - dLon, lat - dLat],
-  ];
+  const inverse = inverseViewshedProjection(lon, lat);
+  return [[-1, 1], [1, 1], [1, -1], [-1, -1]].map(([x, y]) => inverse(x * radiusM, y * radiusM));
 }
 
 function circleGeoJson(lon, lat, radiusM, steps = 64) {
-  const R = 6371008.8;
-  const dLat = (radiusM / R) * (180 / Math.PI);
-  const dLon = (radiusM / (R * Math.max(0.05, Math.cos(lat * Math.PI / 180)))) * (180 / Math.PI);
-  const ring = [];
-  for (let i = 0; i <= steps; i++) {
-    const a = (i / steps) * Math.PI * 2;
-    ring.push([lon + Math.cos(a) * dLon, lat + Math.sin(a) * dLat]);
-  }
+  const inverse = inverseViewshedProjection(lon, lat);
+  const ring = Array.from({ length: steps + 1 }, (_, i) => {
+    const angle = 2 * Math.PI * i / steps;
+    return inverse(radiusM * Math.cos(angle), radiusM * Math.sin(angle));
+  });
   return { type: 'Feature', geometry: { type: 'LineString', coordinates: ring } };
 }
 
@@ -1894,7 +1883,7 @@ async function runViewshed(lon, lat, demOverride) {
   const tgtH = Number($('vs-tgt').value);
   const reqId = ++viewshedReqId;
   $('vs-status').textContent = 'Computing geodesic viewshed…';
-  const url = `${BASE_PATH}/cog/viewshed.png?url=${encodeURIComponent(demUrl)}&lon=${lon.toFixed(5)}&lat=${lat.toFixed(5)}&radius=${radiusM}&observer_height=${obsH}&target_height=${tgtH}&width=512&height=512`;
+  const url = `${BASE_PATH}/cog/viewshed.png?url=${encodeURIComponent(demUrl)}&lon=${lon}&lat=${lat}&radius=${radiusM}&observer_height=${obsH}&target_height=${tgtH}&width=512&height=512`;
   const t0 = performance.now();
   try {
     const r = await fetch(url);
@@ -1924,7 +1913,8 @@ async function runViewshed(lon, lat, demOverride) {
 $('viewshed-toggle').addEventListener('click', () => {
   setViewshedMode(!viewshedMode);
   if (viewshedMode && !viewshedObserver) {
-    const c = map.getCenter();
+    if (!(activeLayer?.cat === 'terrain' && activeLayer.urls?.[0])) map.jumpTo({ ...RAINIER, pitch: 0, bearing: 0, center: [-121.7603, 46.8523] });
+    const c = map.getCenter().wrap();
     runViewshed(c.lng, c.lat);
   }
 });
@@ -1933,254 +1923,54 @@ for (const [id, lbl, suffix] of [['vs-radius', 'vs-radius-val', ' km'], ['vs-obs
   $(id).addEventListener('change', () => { if (viewshedMode && viewshedObserver) runViewshed(viewshedObserver[0], viewshedObserver[1]); });
 }
 
-// --- Quantized-Mesh 1.0 (.terrain) Binary Decoder & WebGL2 Adaptive RTIN Viewer ---
-function tileForLonLat(lon, lat, z) {
-  const cols = 2 * (1 << z), rows = 1 << z;
-  const x = Math.max(0, Math.min(cols - 1, Math.floor(((lon + 180) / 360) * cols)));
-  const y = Math.max(0, Math.min(rows - 1, Math.floor(((90 - lat) / 180) * rows)));
-  return { z, x, y };
+let meshLayer = null;
+let previousTerrain = null;
+
+async function fetchMeshTile(demUrl, { z, x, y }, opts, signal) {
+  const params = new URLSearchParams({ url: demUrl, ...opts });
+  const res = await fetch(`${BASE_PATH}/cog/tiles/WorldCRS84Quad/${z}/${x}/${y}.terrain?${params}`, { signal });
+  if (!res.ok) throw new Error(`Terrain tile HTTP ${res.status}`);
+  return res.arrayBuffer();
 }
 
-function decodeQuantizedMesh(buf) {
-  const dv = new DataView(buf);
-  let p = 0;
-  p += 24; // centerX, centerY, centerZ
-  const minH = dv.getFloat32(p, true); p += 4;
-  const maxH = dv.getFloat32(p, true); p += 4;
-  p += 56; // boundingSphere (32) + horizonOcclusionPoint (24)
-  const nv = dv.getUint32(p, true); p += 4;
-  const u = new Uint16Array(nv), v = new Uint16Array(nv), h = new Uint16Array(nv);
-  for (const arr of [u, v, h]) {
-    let acc = 0;
-    for (let i = 0; i < nv; i++) {
-      const zz = dv.getUint16(p, true); p += 2;
-      acc += (zz >> 1) ^ -(zz & 1);
-      arr[i] = acc;
-    }
-  }
-  const wide = nv > 65536;
-  const align = wide ? 4 : 2;
-  if (p % align) p += align - (p % align);
-  const nt = dv.getUint32(p, true); p += 4;
-  const indices = wide ? new Uint32Array(nt * 3) : new Uint16Array(nt * 3);
-  let highest = 0;
-  for (let i = 0; i < nt * 3; i++) {
-    const code = wide ? dv.getUint32(p, true) : dv.getUint16(p, true);
-    p += wide ? 4 : 2;
-    indices[i] = highest - code;
-    if (code === 0) highest++;
-  }
-  return { minH, maxH, nv, nt, u, v, h, indices, wide };
-}
-
-const qmesh = {
-  open: false, demUrl: DEM_RAINIER, tile: { z: 9, x: 165, y: 122 },
-  gl: null, prog: null, vbo: null, nbo: null, ibo: null, wbo: null,
-  triCount: 0, wireCount: 0, wide: false,
-  yaw: 0.62, pitch: 0.58, dist: 1.95, exag: 1.5, mesh: null,
-};
-
-function initQmeshGL() {
-  if (qmesh.gl) return qmesh.gl;
-  const canvas = $('qmesh-canvas');
-  const gl = canvas.getContext('webgl2', { antialias: true });
-  if (!gl) throw new Error('WebGL2 is not available in this browser');
-  const vs = `#version 300 es
-    in vec3 aPos; in vec3 aNorm;
-    uniform mat4 uMvp; uniform float uExag;
-    out float vH; out vec3 vNorm;
-    void main() {
-      vH = aPos.z; vNorm = normalize(vec3(aNorm.x, aNorm.y, aNorm.z / max(0.05, uExag)));
-      gl_Position = uMvp * vec4(aPos.x, aPos.y, aPos.z * uExag, 1.0);
-    }`;
-  const fs = `#version 300 es
-    precision highp float;
-    in float vH; in vec3 vNorm;
-    uniform int uWire;
-    out vec4 fragColor;
-    vec3 hypsometric(float t) {
-      vec3 c0 = vec3(0.15, 0.36, 0.25);
-      vec3 c1 = vec3(0.45, 0.56, 0.34);
-      vec3 c2 = vec3(0.65, 0.55, 0.42);
-      vec3 c3 = vec3(0.92, 0.94, 0.98);
-      if (t < 0.33) return mix(c0, c1, t / 0.33);
-      if (t < 0.66) return mix(c1, c2, (t - 0.33) / 0.33);
-      return mix(c2, c3, (t - 0.66) / 0.34);
-    }
-    void main() {
-      if (uWire == 1) { fragColor = vec4(0.37, 0.82, 0.54, 0.42); return; }
-      vec3 light = normalize(vec3(-0.55, 0.45, 0.7));
-      float ndl = max(0.22, dot(normalize(vNorm), light));
-      vec3 col = hypsometric(clamp(vH * 3.2, 0.0, 1.0)) * ndl;
-      fragColor = vec4(col, 1.0);
-    }`;
-  const compile = (type, src) => {
-    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
-    return s;
-  };
-  const prog = gl.createProgram();
-  gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs));
-  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs));
-  gl.linkProgram(prog);
-  qmesh.gl = gl; qmesh.prog = prog;
-  qmesh.vbo = gl.createBuffer(); qmesh.nbo = gl.createBuffer();
-  qmesh.ibo = gl.createBuffer(); qmesh.wbo = gl.createBuffer();
-  gl.enable(gl.DEPTH_TEST); gl.enable(gl.BLEND);
-  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  return gl;
-}
-
-function uploadQmesh(m) {
-  const gl = initQmeshGL();
-  qmesh.mesh = m; qmesh.wide = m.wide; qmesh.triCount = m.nt * 3;
-  const pos = new Float32Array(m.nv * 3);
-  const norm = new Float32Array(m.nv * 3);
-  const spanH = Math.max(1, m.maxH - m.minH);
-  const tileDeg = 180 / (1 << qmesh.tile.z);
-  const tileM = tileDeg * 111320 * 0.72;
-  const zScale = Math.min(0.45, (spanH / tileM) * 1.4);
-  for (let i = 0; i < m.nv; i++) {
-    pos[i * 3]     = (m.u[i] / 32767) - 0.5;
-    pos[i * 3 + 1] = (m.v[i] / 32767) - 0.5;
-    pos[i * 3 + 2] = (m.h[i] / 32767) * zScale;
-  }
-  const wire = m.wide ? new Uint32Array(m.nt * 6) : new Uint16Array(m.nt * 6);
-  for (let t = 0; t < m.nt; t++) {
-    const i0 = m.indices[t * 3], i1 = m.indices[t * 3 + 1], i2 = m.indices[t * 3 + 2];
-    wire[t * 6] = i0; wire[t * 6 + 1] = i1;
-    wire[t * 6 + 2] = i1; wire[t * 6 + 3] = i2;
-    wire[t * 6 + 4] = i2; wire[t * 6 + 5] = i0;
-    const ax = pos[i1 * 3] - pos[i0 * 3], ay = pos[i1 * 3 + 1] - pos[i0 * 3 + 1], az = pos[i1 * 3 + 2] - pos[i0 * 3 + 2];
-    const bx = pos[i2 * 3] - pos[i0 * 3], by = pos[i2 * 3 + 1] - pos[i0 * 3 + 1], bz = pos[i2 * 3 + 2] - pos[i0 * 3 + 2];
-    const nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
-    for (const idx of [i0, i1, i2]) { norm[idx * 3] += nx; norm[idx * 3 + 1] += ny; norm[idx * 3 + 2] += nz; }
-  }
-  qmesh.wireCount = m.nt * 6;
-  gl.bindBuffer(gl.ARRAY_BUFFER, qmesh.vbo); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW);
-  gl.bindBuffer(gl.ARRAY_BUFFER, qmesh.nbo); gl.bufferData(gl.ARRAY_BUFFER, norm, gl.STATIC_DRAW);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, qmesh.ibo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, m.indices, gl.STATIC_DRAW);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, qmesh.wbo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, wire, gl.STATIC_DRAW);
-  drawQmesh();
-}
-
-function mat4Mul(a, b) {
-  const o = new Float32Array(16);
-  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
-    o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
-  }
-  return o;
-}
-
-function drawQmesh() {
-  if (!qmesh.open || !qmesh.gl || !qmesh.triCount) return;
-  const gl = qmesh.gl, canvas = $('qmesh-canvas');
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
-  const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
-  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-  gl.viewport(0, 0, w, h);
-  gl.clearColor(0.055, 0.067, 0.086, 1);
-  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-  const aspect = w / h, fov = 42 * Math.PI / 180, f = 1 / Math.tan(fov / 2), near = 0.05, far = 20;
-  const proj = new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, (2 * far * near) / (near - far), 0]);
-  const cy = Math.cos(qmesh.yaw), sy = Math.sin(qmesh.yaw), cp = Math.cos(qmesh.pitch), sp = Math.sin(qmesh.pitch);
-  const eye = [qmesh.dist * cp * Math.sin(qmesh.yaw), -qmesh.dist * cp * Math.cos(qmesh.yaw), qmesh.dist * sp + 0.08];
-  const tgt = [0, 0, 0.08];
-  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-  const norm3 = (v) => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
-  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-  const zAxis = norm3(sub(eye, tgt)), xAxis = norm3(cross([0, 0, 1], zAxis)), yAxis = cross(zAxis, xAxis);
-  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  const view = new Float32Array([
-    xAxis[0], yAxis[0], zAxis[0], 0, xAxis[1], yAxis[1], zAxis[1], 0, xAxis[2], yAxis[2], zAxis[2], 0,
-    -dot(xAxis, eye), -dot(yAxis, eye), -dot(zAxis, eye), 1,
-  ]);
-  const mvp = mat4Mul(proj, view);
-  gl.useProgram(qmesh.prog);
-  gl.uniformMatrix4fv(gl.getUniformLocation(qmesh.prog, 'uMvp'), false, mvp);
-  gl.uniform1f(gl.getUniformLocation(qmesh.prog, 'uExag'), qmesh.exag);
-  const aPos = gl.getAttribLocation(qmesh.prog, 'aPos');
-  const aNorm = gl.getAttribLocation(qmesh.prog, 'aNorm');
-  gl.bindBuffer(gl.ARRAY_BUFFER, qmesh.vbo); gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
-  gl.bindBuffer(gl.ARRAY_BUFFER, qmesh.nbo); gl.enableVertexAttribArray(aNorm); gl.vertexAttribPointer(aNorm, 3, gl.FLOAT, false, 0, 0);
-  const idxType = qmesh.wide ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT;
-  gl.uniform1i(gl.getUniformLocation(qmesh.prog, 'uWire'), 0);
-  gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, qmesh.ibo);
-  gl.drawElements(gl.TRIANGLES, qmesh.triCount, idxType, 0);
-  gl.disable(gl.POLYGON_OFFSET_FILL);
-  if ($('qm-wire').checked) {
-    gl.uniform1i(gl.getUniformLocation(qmesh.prog, 'uWire'), 1);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, qmesh.wbo);
-    gl.drawElements(gl.LINES, qmesh.wireCount, idxType, 0);
-  }
-}
-
-async function fetchQmeshTile() {
-  const { z, x, y } = qmesh.tile;
-  const err = Number($('qm-error').value);
-  const grid = Number($('qm-grid').value);
-  $('qmesh-stats').textContent = 'Fetching .terrain…';
-  const url = `${BASE_PATH}/cog/tiles/WorldCRS84Quad/${z}/${x}/${y}.terrain?url=${encodeURIComponent(qmesh.demUrl)}&mesh_error=${err}&grid_size=${grid}`;
-  const t0 = performance.now();
-  try {
-    const r = await fetch(url);
-    if (r.status === 204) throw new Error('Tile outside DEM bounds (204)');
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const buf = await r.arrayBuffer();
-    const dt = (performance.now() - t0).toFixed(0);
-    const m = decodeQuantizedMesh(buf);
-    uploadQmesh(m);
-    const fullTris = (grid - 1) * (grid - 1) * 2;
-    const pct = ((1 - m.nt / fullTris) * 100).toFixed(0);
-    $('qmesh-stats').textContent = `${m.nv.toLocaleString()} verts · ${m.nt.toLocaleString()} tris (−${pct}% vs ${grid}²) · ${(buf.byteLength / 1024).toFixed(1)} KB · ${dt} ms · ${m.minH.toFixed(0)}–${m.maxH.toFixed(0)} m`;
-    $('tile-url').textContent = location.origin + url;
-  } catch (e) {
-    $('qmesh-stats').textContent = 'Error: ' + e.message;
-  }
-}
-
-function openQmesh(demUrl, tile, title) {
-  qmesh.open = true; qmesh.demUrl = demUrl; qmesh.tile = tile;
-  $('qmesh-title').textContent = title || 'Quantized-Mesh 1.0 (.terrain)';
-  $('qmesh-overlay').hidden = false;
-  $('qmesh-toggle').setAttribute('aria-pressed', 'true');
-  fetchQmeshTile();
-}
 function closeQmesh() {
-  qmesh.open = false;
-  $('qmesh-overlay').hidden = true;
+  if (map.getLayer('qmesh-3d')) map.removeLayer('qmesh-3d');
+  meshLayer = null;
+  if (previousTerrain && map.getSource(previousTerrain.source)) map.setTerrain(previousTerrain);
+  previousTerrain = null;
+  $('qmesh-hud').hidden = true;
   $('qmesh-toggle').setAttribute('aria-pressed', 'false');
 }
 
+function openQmesh(demUrl, center) {
+  closeQmesh();
+  setViewshedMode(false);
+  previousTerrain = map.getTerrain();
+  if (previousTerrain) map.setTerrain(null);
+  map.jumpTo({ center, pitch: 58, bearing: 20, zoom: 10.5 });
+  meshLayer = createTerrainLayer(map, demUrl, fetchMeshTile);
+  $('qmesh-hud').hidden = false;
+  $('qmesh-toggle').setAttribute('aria-pressed', 'true');
+  try {
+    map.addLayer(meshLayer);
+  } catch (err) {
+    closeQmesh();
+    status('Mesh layer failed: ' + err.message);
+  }
+}
+
 $('qmesh-toggle').addEventListener('click', () => {
-  if (qmesh.open) return closeQmesh();
-  const demUrl = (activeLayer && activeLayer.cat === 'terrain' && activeLayer.urls?.[0]) || DEM_RAINIER;
-  openQmesh(demUrl, tileForLonLat(map.getCenter().lng, map.getCenter().lat, 9), 'Quantized-Mesh 1.0 (.terrain)');
+  if (meshLayer) return closeQmesh();
+  const dem = activeLayer?.cat === 'terrain' && activeLayer.urls?.[0];
+  openQmesh(dem || DEM_RAINIER, dem ? map.getCenter().wrap() : RAINIER.center);
 });
-$('qmesh-close').addEventListener('click', closeQmesh);
 $('qm-error').addEventListener('input', () => { $('qm-error-val').textContent = $('qm-error').value + ' m'; });
-$('qm-error').addEventListener('change', fetchQmeshTile);
-$('qm-grid').addEventListener('change', fetchQmeshTile);
-$('qm-exag').addEventListener('input', () => { qmesh.exag = Number($('qm-exag').value); $('qm-exag-val').textContent = qmesh.exag.toFixed(1) + '×'; drawQmesh(); });
-$('qm-wire').addEventListener('change', drawQmesh);
-(() => {
-  const c = $('qmesh-canvas');
-  let drag = null;
-  c.addEventListener('pointerdown', (e) => { drag = [e.clientX, e.clientY]; c.setPointerCapture(e.pointerId); });
-  c.addEventListener('pointermove', (e) => {
-    if (!drag) return;
-    qmesh.yaw += (e.clientX - drag[0]) * 0.008;
-    qmesh.pitch = Math.max(0.12, Math.min(1.48, qmesh.pitch + (e.clientY - drag[1]) * 0.008));
-    drag = [e.clientX, e.clientY];
-    drawQmesh();
-  });
-  c.addEventListener('pointerup', () => { drag = null; });
-  c.addEventListener('wheel', (e) => { e.preventDefault(); qmesh.dist = Math.max(0.85, Math.min(4.2, qmesh.dist * (1 + e.deltaY * 0.001))); drawQmesh(); }, { passive: false });
-  window.addEventListener('resize', drawQmesh);
-  window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && qmesh.open) closeQmesh(); });
-})();
+for (const id of ['qm-grid', 'qm-error']) $(id).addEventListener('change', () => meshLayer?.refresh());
+$('qm-exag').addEventListener('input', () => {
+  $('qm-exag-val').textContent = Number($('qm-exag').value).toFixed(1) + '×';
+  map.triggerRepaint();
+});
+$('qm-wire').addEventListener('change', () => map.triggerRepaint());
 
 renderCategoryPills();
 renderDemos();
@@ -2205,8 +1995,9 @@ $('custom').addEventListener('submit', (ev) => {
 map.on('click', async (ev) => {
   const layer = activeLayer;
   if (!layer) return;
-  const lon = ev.lngLat.lng.toFixed(5);
-  const lat = ev.lngLat.lat.toFixed(5);
+  const wrapped = ev.lngLat.wrap();
+  const lon = wrapped.lng.toFixed(5);
+  const lat = wrapped.lat.toFixed(5);
 
   if (viewshedMode && CAPS.paths.has('/cog/viewshed')) {
     runViewshed(Number(lon), Number(lat));
@@ -2232,12 +2023,13 @@ map.on('click', async (ev) => {
         paint: { 'line-color': '#f0a35e', 'line-width': 2.5 },
       });
     }
-    const prefix = BASE_PATH + (layer.kind === 'zarr' ? '/zarr' : layer.kind === 'stac' ? '/stac' : '/cog');
+    const prefix = BASE_PATH + (['zarr', 'zarr-vector'].includes(layer.kind) ? '/zarr' : layer.kind === 'stac' ? '/stac' : '/cog');
     const lp = new URLSearchParams(activeResolvedParams || layer.params);
     const profParams = new URLSearchParams();
     for (const k of ['variable', 'group', 'decode_times', 'expression']) {
       if (lp.get(k) !== null) profParams.set(k, lp.get(k));
     }
+    if (layer.kind === 'zarr-vector') profParams.set('variable', lp.get('variables').split(',')[0]);
     lp.getAll('sel').forEach((s) => profParams.append('sel', s));
     (layer.pointAssets || lp.getAll('assets')).forEach((a) => profParams.append('assets', a));
     profParams.set('samples', '128');
@@ -2263,10 +2055,6 @@ map.on('click', async (ev) => {
   const layerParams = new URLSearchParams(activeResolvedParams || layer.params);
   const pointParams = new URLSearchParams();
   if (isZarr) {
-    if (layer.kind === 'zarr-vector') {
-      const firstVar = (layerParams.get('variables') || '').split(',')[0];
-      if (firstVar) pointParams.set('variable', firstVar);
-    }
     for (const k of ['variable', 'group', 'decode_times']) {
       const v = layerParams.get(k);
       if (v !== null) pointParams.set(k, v);
@@ -2279,9 +2067,13 @@ map.on('click', async (ev) => {
   const t0 = performance.now();
   hud.textContent = 'Sampling raw source bands…';
   try {
-    const samples = await Promise.all(layer.urls.map(async (url) => {
+    const variables = layer.kind === 'zarr-vector' ? layerParams.getAll('variables').flatMap(v => v.split(',')) : [null];
+    const requests = layer.urls.flatMap(url => variables.map(variable => ({ url, variable })));
+    const samples = await Promise.all(requests.map(async ({ url, variable }) => {
+      const params = new URLSearchParams(pointParams);
+      if (variable) params.set('variable', variable);
       const path = BASE_PATH + (isZarr ? '/zarr/point' : isStac ? '/stac/point' : '/cog/point');
-      const r = await fetch(`${path}/${lon},${lat}?${query([url], pointParams.toString())}`);
+      const r = await fetch(`${path}/${lon},${lat}?${query([url], params.toString())}`);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return r.json();
     }));
@@ -2294,7 +2086,7 @@ map.on('click', async (ev) => {
       }).join('  ');
     } else {
       text = samples.flatMap((data, source) => (data.band_names || []).map((name, i) => {
-        const label = samples.length > 1 ? `COG ${source + 1} ${name}` : name;
+        const label = requests[source].variable || (samples.length > 1 ? `COG ${source + 1} ${name}` : name);
         const value = data.values?.[i];
         return `${label}=${value == null ? 'nodata' : Number(value).toFixed(2)}`;
       })).join('  ');

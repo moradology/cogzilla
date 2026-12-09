@@ -98,3 +98,24 @@ pub(super) async fn parquet_op(
 ) -> Result<JsValue, JsValue> {
     run(load_parquet(eng, url, bbox_json, limit)).await
 }
+
+#[cfg(feature = "vector")]
+#[wasm_split(vector, fallible)]
+fn load_vector(
+    eng: Rc<WasmEngine>,
+    url: String,
+    op: VectorOp,
+    options_json: String,
+) -> Result<Operation<js_sys::Uint8Array>, SplitLoaderError> {
+    Ok(Box::pin(operations::vector_op(eng, url, op, options_json)))
+}
+
+#[cfg(feature = "vector")]
+pub(super) async fn vector_op(
+    eng: Rc<WasmEngine>,
+    url: String,
+    op: VectorOp,
+    options_json: String,
+) -> Result<js_sys::Uint8Array, JsValue> {
+    run(load_vector(eng, url, op, options_json)).await
+}

@@ -258,6 +258,7 @@ fn render_landing_response(
         plain_resp(StatusCode::OK, Bytes::from(landing.to_string()), "application/json")
     } else {
         let html = include_str!("../landing.html")
+            .replace("/* TERRAIN_LAYER_MODULE */", include_str!("../terrain-layer.mjs"))
             .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
             .replace("{{BASE_PATH}}", forwarded_prefix)
             .replace("{{BASE_PATH_JS}}", &js_str_literal(forwarded_prefix))

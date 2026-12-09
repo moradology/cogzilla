@@ -429,3 +429,5 @@ pub use crate::zonal_ext::{
     ZoneStatsRecord, ZoneStreamOptions, compute_dataset_zone_stats,
     compute_dataset_zone_stats_with_mode, open_zone_stream, parse_crs_identifier,
 };
+
+pub mod vector_field;

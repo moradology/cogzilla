@@ -9,7 +9,7 @@ use cogzilla_tiler::{CrsModel, GeoBox, TilerError, VectorAlgorithm, ZarrError};
 
 use super::query::{ZarrQuery, open_zarr_reader_for_tile, parse_output_format, zarr_render_spec_from_query};
 use crate::engine::TileEngine;
-use crate::http::vector_field::{VectorFieldOpts, check_output, finish_vector_field};
+use crate::http::vector_field::{check_output, finish_vector_field, vector_options};
 
 fn invalid(detail: impl Into<String>) -> ZarrError {
     ZarrError::InvalidSelection { detail: detail.into() }
@@ -51,7 +51,7 @@ pub(super) async fn render_vector_rect(
 ) -> Result<(Bytes, &'static str, String), TilerError> {
     let (fmt, ct) = parse_output_format(ext, q)?;
     check_output(alg, fmt, ct)?;
-    let opts = VectorFieldOpts::new(alg, &q.common)?;
+    let opts = vector_options(alg, &q.common)?;
     let halo = opts.halo();
     let (rx, ry) = ((bounds[2] - bounds[0]) / f64::from(out_w), (bounds[3] - bounds[1]) / f64::from(out_h));
     let (hx, hy) = (halo as f64 * rx, halo as f64 * ry);
