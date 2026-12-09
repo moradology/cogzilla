@@ -63,6 +63,35 @@ impl<S: CogBlockStore> CogReader<S> {
         Self { ctx, cog }
     }
 
+    /// Overview used by a raw RGBA render, including the WebMercator XYZ fast path.
+    pub fn rgba_overview(&self, geobox: &GeoBox, plan: &RenderPlan) -> Result<usize, TilerError> {
+        if self.cog.index.ifds.len() == 1 {
+            return Ok(0);
+        }
+        let (_, geobox) = crate::reader::prepare_render_target(geobox, plan)?;
+        let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
+        let cog = self.ctx.store.with_nodata(&self.cog, plan.nodata_override);
+        let nodata = normalize_nodata_override(&cog, plan.nodata_override);
+        let rpc = crate::ortho::resolve_cog_rpc(&cog, &plan.ortho)?;
+        if crate::plan::XyzFastPathCheck::from_plan(
+            plan, OutputFormat::RawRgba, geobox.width, nodata.is_some(), false,
+        ).can_use_fast_path() && let Some(tile) = grid.webmercator_xyz() {
+            if let Some(rpc) = rpc {
+                let (rx, ry) = CrsModel::Geographic.target_resolution_for_tile(tile, geobox.width);
+                return Ok(crate::ortho::select_rpc_ifd(&cog.index, &rpc.model, rx, ry));
+            }
+            let crs = self.ctx.get_or_build_crs_arc(&cog)?;
+            let (rx, ry) = crs.target_resolution_for_tile(tile, geobox.width);
+            return Ok(cog.index.select_ifd(rx, ry));
+        }
+        let bbox = crate::geo::normalize_render_bbox(grid.envelope(), &geobox.crs)?;
+        let (_, ifd, ..) = crate::bbox::select_ifd_for_bbox_with_affine(
+            &self.ctx, &cog, bbox, grid.general_affine(), &geobox.crs, false,
+            geobox.width as usize, geobox.height as usize, rpc.as_ref(),
+        )?;
+        Ok(ifd)
+    }
+
     /// Render `plan` over `geobox` and return both the [`EncodedOutput`] and the full
     /// [`crate::dispatch::ExecutionReceipt`] (distinguishing true zero-decode passthrough,
     /// synthesized empty tiles, GPU success, and GPU-declined CPU fallback).

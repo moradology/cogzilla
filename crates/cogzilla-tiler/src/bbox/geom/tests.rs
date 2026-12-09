@@ -84,6 +84,27 @@ fn is_separable_crs_classifies_cylindrical_and_projected_models() {
 }
 
 #[tokio::test]
+async fn metatile_overview_threshold_on_adjacent_reprojected_grids() {
+    // The 2x UTM overview has 37 km pixels. A 20-degree tile near the
+    // central meridian selects full resolution, while its eastern neighbor
+    // crosses the overview threshold at the same destination pixel size.
+    let bytes = make_cog(64, 64, [0., 0., 1_184_000., 1_184_000.], 32631, Some(16), true);
+    let (ctx, cog) = open_cog("mem://overview-threshold", bytes).await;
+    let reader = crate::CogReader::from_opened(Arc::new(ctx), cog);
+    let plan = crate::RenderPlan {
+        format: crate::TilerOutputFormat::Raster(crate::OutputFormat::RawRgba),
+        ..Default::default()
+    };
+    let overview = |left, right, width| {
+        let grid = crate::GeoBox::from_bbox([left, -10., right, 10.], CrsModel::Geographic, width, 64).unwrap();
+        reader.rgba_overview(&grid, &plan).unwrap()
+    };
+    assert_eq!(overview(-7., 13., 64), 0);
+    assert_eq!(overview(13., 33., 64), 1);
+    assert_eq!(overview(-7., 33., 128), 0);
+}
+
+#[tokio::test]
 async fn select_ifd_for_bbox_overviews_native_preview_and_crs_variants() {
     let bytes = make_cog(64, 64, [0.0, 0.0, 64.0, 64.0], 4326, Some(16), true);
     let (ctx, cog) = open_cog("mem://geom_ov.tif", bytes).await;

@@ -6,7 +6,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use cogzilla_io::{BatchingBudget, with_batching_budget};
 use futures_util::future::{BoxFuture, join_all};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+use tokio::time::Instant;
 
 use crate::{RenderStyle, TilerError};
 
@@ -19,6 +20,7 @@ pub struct MetatileCompatKey {
     pub z: u8,
     pub tms_id: String,
     pub tile_size: u32,
+    pub ifd_idx: usize,
     /// Identity of all pre-encoding render options.
     pub render_fingerprint: String,
 }
@@ -124,43 +126,20 @@ struct Demand {
 }
 type Requests = BTreeMap<Tile, Vec<Demand>>;
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 struct Queue {
     requests: Requests,
-    live: BTreeMap<Tile, usize>,
-    phase: CollectionPhase,
+    deadline: watch::Sender<Instant>,
+    waiting: bool,
 }
 
-#[derive(Default, Debug, PartialEq)]
-enum CollectionPhase {
-    #[default]
-    Idle,
-    CheckingNeighbors,
-    Waiting,
-}
-
-struct Interest<'a> {
-    scheduler: &'a DynamicMetatileScheduler,
-    key: MetatileCompatKey,
-    tile: Tile,
-}
-
-impl Drop for Interest<'_> {
-    fn drop(&mut self) {
-        let mut queues = self.scheduler.queues();
-        let Some(queue) = queues.get_mut(&self.key) else {
-            return;
-        };
-        let Some(count) = queue.live.get_mut(&self.tile) else {
-            return;
-        };
-        *count -= 1;
-        if *count == 0 {
-            queue.live.remove(&self.tile);
-        }
-        if queue.live.is_empty() && queue.phase == CollectionPhase::Idle {
-            queues.remove(&self.key);
-        }
+impl Queue {
+    fn has_pending_neighbor(&self, tile: Tile) -> bool {
+        neighbors(tile).any(|n| {
+            self.requests
+                .get(&n)
+                .is_some_and(|ds| ds.iter().any(|d| !d.result.is_closed()))
+        })
     }
 }
 
@@ -175,14 +154,7 @@ struct Collector {
 impl Drop for Collector {
     fn drop(&mut self) {
         if self.armed {
-            let mut queues = self.scheduler.queues();
-            if let Some(queue) = queues.get_mut(&self.key) {
-                queue.requests.clear();
-                queue.phase = CollectionPhase::Idle;
-                if queue.live.is_empty() {
-                    queues.remove(&self.key);
-                }
-            }
+            self.scheduler.queues().remove(&self.key);
         }
     }
 }
@@ -221,6 +193,22 @@ impl DynamicMetatileScheduler {
         F: Fn(TileRow) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Bytes, TilerError>> + Send + 'static,
     {
+        self.render_metatile_rows_if(key, tile, |_| true, render)
+            .await
+    }
+
+    /// Split a proposed strip into single tiles when its grid is incompatible.
+    pub async fn render_metatile_rows_if<F, Fut>(
+        self: &Arc<Self>,
+        key: MetatileCompatKey,
+        tile: Tile,
+        can_merge: impl Fn(TileRow) -> bool + Send + Sync + 'static,
+        render: F,
+    ) -> Result<Bytes, TilerError>
+    where
+        F: Fn(TileRow) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Bytes, TilerError>> + Send + 'static,
+    {
         if key.tile_size == 0 {
             return Err(TilerError::BadRequest(
                 "metatile tile size must be positive".into(),
@@ -233,58 +221,71 @@ impl DynamicMetatileScheduler {
             y: tile.1,
             columns: 1,
         };
+        let render: RowRenderer = Arc::new(move |row| Box::pin(render(row)));
         if max_dim == 1 {
             return render(single).await;
         }
-        let render: RowRenderer = Arc::new(move |row| Box::pin(render(row)));
         let (result, rx) = oneshot::channel();
         let (_alive, cancelled) = oneshot::channel();
-        let _interest = Interest {
-            scheduler: self,
-            key: key.clone(),
-            tile,
-        };
-        let collect = {
+        let budget = cogzilla_io::current_batching_deadline();
+        let mut collector = None;
+        {
             let mut queues = self.queues();
-            let queue = queues.entry(key.clone()).or_default();
-            *queue.live.entry(tile).or_default() += 1;
-            let demand = Demand { result, cancelled };
-            if queue.phase == CollectionPhase::Waiting
-                && !neighbors(tile).any(|n| queue.live.contains_key(&n))
-            {
-                let _ = demand.result.send(None);
-                false
+            let queue = queues.entry(key.clone()).or_insert_with(|| {
+                let window_end = Instant::now() + self.window;
+                let (deadline, rx) = watch::channel(budget.unwrap_or(window_end).min(window_end));
+                collector = Some(rx);
+                Queue {
+                    requests: Requests::new(),
+                    deadline,
+                    waiting: false,
+                }
+            });
+            if queue.waiting && !queue.has_pending_neighbor(tile) {
+                let _ = result.send(None);
             } else {
-                queue.requests.entry(tile).or_default().push(demand);
-                if queue.phase == CollectionPhase::Idle {
-                    queue.phase = CollectionPhase::CheckingNeighbors;
-                    true
-                } else {
-                    false
+                queue
+                    .requests
+                    .entry(tile)
+                    .or_default()
+                    .push(Demand { result, cancelled });
+                if let Some(limit) = budget {
+                    queue.deadline.send_if_modified(|deadline| {
+                        if limit >= *deadline {
+                            return false;
+                        }
+                        *deadline = limit;
+                        true
+                    });
                 }
             }
-        };
-        if collect {
+        }
+        if let Some(deadline) = collector {
             let mut owner = Collector {
                 scheduler: self.clone(),
                 key,
                 armed: true,
             };
             let render = render.clone();
-            let deadline = tokio::time::Instant::now() + self.window;
             tokio::spawn(async move {
-                owner
-                    .scheduler
-                    .collect(&owner.key, deadline, max_dim, render)
-                    .await;
+                let mut requests = owner.scheduler.collect(&owner.key, deadline).await;
                 owner.armed = false;
+                for cluster in cluster_tiles(requests.keys().copied(), max_dim, 0.5) {
+                    let group = cluster
+                        .into_iter()
+                        .filter_map(|t| requests.remove(&t).map(|ds| (t, ds)))
+                        .collect();
+                    start_cluster(group, owner.key.tile_size, &can_merge, &render);
+                }
                 drop(owner);
             });
         }
-        if let Some(result) = rx
-            .await
-            .map_err(|_| TilerError::Upstream("metatile worker stopped".into()))?
-        {
+        let response = {
+            let _wait = cogzilla_io::track_upstream_wait();
+            rx.await
+                .map_err(|_| TilerError::Upstream("metatile worker stopped".into()))?
+        };
+        if let Some(result) = response {
             return result.map_err(TilerError::Shared);
         }
         // Isolated demand resumes on the requesting task with its original I/O budget.
@@ -294,21 +295,19 @@ impl DynamicMetatileScheduler {
     async fn collect(
         &self,
         key: &MetatileCompatKey,
-        deadline: tokio::time::Instant,
-        max_dim: u32,
-        render: RowRenderer,
-    ) {
+        mut deadline: watch::Receiver<Instant>,
+    ) -> Requests {
         tokio::task::yield_now().await;
         {
             let mut queues = self.queues();
             let Some(queue) = queues.get_mut(key) else {
-                return;
+                return Requests::new();
             };
             let singles: Vec<_> = queue
                 .requests
                 .keys()
                 .copied()
-                .filter(|&t| !neighbors(t).any(|n| queue.live.contains_key(&n)))
+                .filter(|&t| !queue.has_pending_neighbor(t))
                 .collect();
             for tile in singles {
                 let Some(demands) = queue.requests.remove(&tile) else {
@@ -319,91 +318,118 @@ impl DynamicMetatileScheduler {
                 }
             }
             if queue.requests.is_empty() {
-                queue.phase = CollectionPhase::Idle;
-                if queue.live.is_empty() {
-                    queues.remove(key);
-                }
-                return;
-            }
-            queue.phase = CollectionPhase::Waiting;
-        }
-        tokio::time::sleep_until(deadline).await;
-        let mut requests = {
-            let mut queues = self.queues();
-            let Some(queue) = queues.get_mut(key) else {
-                return;
-            };
-            queue.phase = CollectionPhase::Idle;
-            let requests = std::mem::take(&mut queue.requests);
-            if queue.live.is_empty() {
                 queues.remove(key);
+                return Requests::new();
             }
-            requests
+            queue.waiting = true;
+        }
+        loop {
+            let end = *deadline.borrow_and_update();
+            if end <= Instant::now() {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(end) => break,
+                _ = deadline.changed() => {}
+            }
+        }
+        let Some(queue) = self.queues().remove(key) else {
+            return Requests::new();
         };
+        let mut requests = queue.requests;
         requests.retain(|_, ds| {
             ds.retain(|d| !d.result.is_closed());
             !ds.is_empty()
         });
-        for cluster in cluster_tiles(requests.keys().copied(), max_dim, 0.5) {
-            let group = cluster
-                .into_iter()
-                .filter_map(|t| requests.remove(&t).map(|ds| (t, ds)))
-                .collect();
-            start_cluster(group, key.tile_size, render.clone());
+        requests
+    }
+}
+
+fn start_cluster(
+    requests: Requests,
+    size: u32,
+    check: &impl Fn(TileRow) -> bool,
+    render: &RowRenderer,
+) {
+    let mut rows = BTreeMap::<u32, BTreeMap<u32, Vec<Demand>>>::new();
+    for ((x, y), demands) in requests {
+        rows.entry(y).or_default().insert(x, demands);
+    }
+    for (y, tiles) in rows {
+        let mut xs = tiles.keys().copied();
+        let Some(first_x) = xs.next() else { continue };
+        let columns = xs.next_back().unwrap_or(first_x) - first_x + 1;
+        let row = TileRow {
+            first_x,
+            y,
+            columns,
+        };
+        if columns == 1 || check(row) {
+            start_row(row, tiles, size, render.clone());
+        } else {
+            for (x, ds) in tiles {
+                start_row(
+                    TileRow {
+                        first_x: x,
+                        y,
+                        columns: 1,
+                    },
+                    BTreeMap::from([(x, ds)]),
+                    size,
+                    render.clone(),
+                );
+            }
         }
     }
 }
 
-fn start_cluster(requests: Requests, size: u32, render: RowRenderer) {
+fn start_row(row: TileRow, tiles: BTreeMap<u32, Vec<Demand>>, size: u32, render: RowRenderer) {
     let mut cancelled = Vec::new();
-    let mut rows = BTreeMap::<u32, BTreeMap<u32, Vec<_>>>::new();
-    for ((x, y), demands) in requests {
-        let waiters = rows.entry(y).or_default().entry(x).or_default();
-        for d in demands {
-            cancelled.push(d.cancelled);
-            waiters.push(d.result);
-        }
-    }
+    let tiles: Vec<_> = tiles
+        .into_iter()
+        .map(|(x, ds)| {
+            let waiters: Vec<_> = ds
+                .into_iter()
+                .map(|d| {
+                    cancelled.push(d.cancelled);
+                    d.result
+                })
+                .collect();
+            (x, waiters)
+        })
+        .collect();
     let work = async move {
-        for (y, tiles) in rows {
-            let mut xs = tiles.keys().copied();
-            let Some(first_x) = xs.next() else { continue };
-            let columns = xs.next_back().unwrap_or(first_x) - first_x + 1;
-            let data = render(TileRow {
-                first_x,
-                y,
-                columns,
-            })
-            .await
-            .map_err(Arc::new);
-            for (x, waiters) in tiles {
-                let tile = data.as_ref().map_err(Arc::clone).and_then(|rgba| {
-                    if columns == 1
-                        && size != 0
-                        && (size as usize)
-                            .checked_pow(2)
-                            .and_then(|n| n.checked_mul(4))
-                            == Some(rgba.len())
-                    {
-                        return Ok(rgba.clone());
-                    }
-                    slice_metatile_rgba(
-                        rgba,
-                        size as usize * columns as usize,
-                        size as usize,
-                        size as usize,
-                        (x - first_x, 0),
-                        0,
-                    )
-                    .ok_or_else(|| {
-                        Arc::new(TilerError::Upstream(
-                            "invalid metatile strip dimensions".into(),
-                        ))
-                    })
-                });
-                for tx in waiters {
-                    let _ = tx.send(Some(tile.clone()));
+        let TileRow {
+            first_x, columns, ..
+        } = row;
+        let data = render(row).await.map_err(Arc::new);
+        for (x, waiters) in tiles {
+            let tile = data.as_ref().map_err(Arc::clone).and_then(|rgba| {
+                if columns == 1
+                    && size != 0
+                    && (size as usize)
+                        .checked_pow(2)
+                        .and_then(|n| n.checked_mul(4))
+                        == Some(rgba.len())
+                {
+                    return Ok(rgba.clone());
                 }
+                slice_metatile_rgba(
+                    rgba,
+                    size as usize * columns as usize,
+                    size as usize,
+                    size as usize,
+                    (x - first_x, 0),
+                    0,
+                )
+                .ok_or_else(|| {
+                    Arc::new(TilerError::Upstream(
+                        "invalid metatile strip dimensions".into(),
+                    ))
+                })
+            });
+            for tx in waiters {
+                let _ = tx.send(Some(tile.clone()));
             }
         }
     };
@@ -434,6 +460,7 @@ mod tests {
             z: 2,
             tms_id: "WebMercatorQuad".into(),
             tile_size: 1,
+            ifd_idx: 0,
             render_fingerprint: "hillshade".into(),
         }
     }
@@ -471,6 +498,134 @@ mod tests {
                 .unwrap(),
             &b"rgba"[..]
         );
+    }
+
+    #[tokio::test]
+    async fn different_overview_keys_and_incompatible_widened_grids_stay_separate() {
+        let scheduler = Arc::new(DynamicMetatileScheduler::new(Duration::ZERO));
+        let request = |x, ifd_idx| {
+            scheduler.render_metatile_rows_if(
+                MetatileCompatKey { ifd_idx, ..key() },
+                (x, 0),
+                move |row| {
+                    // Only the two tiles with overview 1 can reach the strip check.
+                    assert_eq!((ifd_idx, row.first_x, row.columns), (1, 1, 2));
+                    false
+                },
+                move |row| async move {
+                    assert_eq!(row.columns, 1);
+                    Ok(vec![ifd_idx as u8; 4].into())
+                },
+            )
+        };
+        let (a, b, c) = tokio::join!(request(0, 0), request(1, 1), request(2, 1));
+        assert_eq!([a.unwrap()[0], b.unwrap()[0], c.unwrap()[0]], [0, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn already_batched_skips_metatile_collection_wait() {
+        let scheduler = Arc::new(DynamicMetatileScheduler::new(Duration::from_secs(60)));
+        let request = |x| {
+            scheduler.render_metatile_rows(key(), (x, 0), |row| async move {
+                assert_eq!(row.columns, 2);
+                Ok(vec![0; 8].into())
+            })
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            with_batching_budget(BatchingBudget::already_batched(), async {
+                tokio::try_join!(request(0), request(1))
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_row_wait_is_charged_to_each_caller() {
+        let scheduler = Arc::new(DynamicMetatileScheduler::new(Duration::ZERO));
+        let gate = Arc::new(Notify::new());
+        let (started, mut entered) = mpsc::unbounded_channel();
+        let mut requests = Vec::new();
+        for x in 0..2 {
+            let tracker = Arc::new(cogzilla_io::UpstreamWaitTracker::new());
+            let gate = gate.clone();
+            let started = started.clone();
+            let render = scheduler.render_metatile_rows(key(), (x, 0), move |row| {
+                let gate = gate.clone();
+                let started = started.clone();
+                async move {
+                    assert_eq!(row.columns, 2);
+                    started.send(()).unwrap();
+                    gate.notified().await;
+                    Ok(vec![0; 8].into())
+                }
+            });
+            let mut request = Box::pin(cogzilla_io::scope_upstream_wait(tracker.clone(), render));
+            assert!(request.as_mut().now_or_never().is_none());
+            requests.push((request, tracker));
+        }
+        entered.recv().await.unwrap();
+        assert!(requests.iter().all(|(_, t)| t.elapsed() > Duration::ZERO));
+        gate.notify_one();
+        for (request, tracker) in requests {
+            request.await.unwrap();
+            let elapsed = tracker.elapsed();
+            tokio::task::yield_now().await;
+            assert_eq!(tracker.elapsed(), elapsed);
+        }
+    }
+
+    #[tokio::test]
+    async fn earlier_arrival_deadline_wakes_waiting_collector() {
+        let scheduler = Arc::new(DynamicMetatileScheduler::new(Duration::from_secs(60)));
+        let request = |x| {
+            scheduler.render_metatile_rows(key(), (x, 0), |row| async move {
+                assert_eq!(row.columns, 3);
+                Ok(vec![0; 12].into())
+            })
+        };
+        let mut pair = Box::pin(async { tokio::try_join!(request(0), request(1)) });
+        assert!(pair.as_mut().now_or_never().is_none());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !scheduler.queues()[&key()].waiting {
+                tokio::task::yield_now().await;
+            }
+            let early = BatchingBudget::deadline(Instant::now() + Duration::from_millis(10));
+            tokio::try_join!(pair, with_batching_budget(early, request(2)))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatched_neighbor_does_not_open_a_collection_window() {
+        let scheduler = Arc::new(DynamicMetatileScheduler::new(Duration::from_secs(60)));
+        let (started, mut entered) = mpsc::unbounded_channel();
+        let worker = scheduler.clone();
+        let first = tokio::spawn(async move {
+            worker
+                .render_metatile_rows(key(), (0, 0), move |_| {
+                    started.send(()).unwrap();
+                    std::future::pending()
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), entered.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let second = scheduler.render_metatile_rows(key(), (1, 0), |row| async move {
+            assert_eq!(row.columns, 1);
+            Ok(Bytes::from_static(b"rgba"))
+        });
+        tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .unwrap()
+            .unwrap();
+        first.abort();
     }
 
     #[tokio::test]
@@ -536,11 +691,16 @@ mod tests {
             assert!(req.as_mut().now_or_never().is_none());
             requests.push(req);
         }
-        assert_eq!(rows.recv().await, Some(0));
+        let mut running = tokio::time::timeout(Duration::from_secs(1), async {
+            [rows.recv().await.unwrap(), rows.recv().await.unwrap()]
+        })
+        .await
+        .unwrap();
+        running.sort();
+        assert_eq!(running, [0, 1]);
         drop(requests.remove(0));
         gates[0].notify_one();
         assert_eq!(requests.remove(0).await.unwrap()[0], 0);
-        assert_eq!(rows.recv().await, Some(1));
         assert!(requests[0].as_mut().now_or_never().is_none());
         gates[1].notify_one();
         for req in requests {
@@ -560,16 +720,25 @@ mod tests {
                 async move {
                     assert_eq!(row.columns, 2);
                     let (_guard, dropped) = oneshot::channel::<()>();
-                    started.send(dropped).unwrap();
+                    started.send((row.y, dropped)).unwrap();
                     std::future::pending().await
                 }
             }));
             assert!(req.as_mut().now_or_never().is_none());
             requests.push(req);
         }
-        let mut dropped = entered.recv().await.unwrap();
+        let mut running = tokio::time::timeout(Duration::from_secs(1), async {
+            [entered.recv().await.unwrap(), entered.recv().await.unwrap()]
+        })
+        .await
+        .unwrap();
+        running.sort_by_key(|(y, _)| *y);
+        let [(_, mut dropped), (_, other_row)] = running;
         requests.truncate(1);
-        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(1), other_row)
+            .await
+            .unwrap()
+            .unwrap_err();
         assert!(
             dropped
                 .try_recv()

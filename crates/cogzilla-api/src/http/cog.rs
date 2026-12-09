@@ -520,7 +520,10 @@ async fn render_cog_raster_tile(
                 )
             })
             .collect();
+        let reader = Arc::new(cog_reader(engine, cog));
+        let ifd_idx = reader.rgba_overview(&geobox, &plan)?;
         let key = cogzilla_tiler::metatile::MetatileCompatKey {
+            ifd_idx,
             source_uri: cog.uri.clone(),
             validator_or_gen: cog.id,
             z,
@@ -529,16 +532,25 @@ async fn render_cog_raster_tile(
             render_fingerprint: format!("{render_params:?}/{auto_etag:?}"),
         };
         let grey = plan.style.draws_one_grey_band() && plan.custom_colormap.is_none();
-        let reader = Arc::new(cog_reader(engine, cog));
         let plan = Arc::new(plan);
+        let row_grid = move |row: cogzilla_tiler::metatile::TileRow| -> Result<GeoBox, TilerError> {
+            let mut grid = GeoBox::from_tms_tile(tms_def, z, row.first_x, row.y, Some(size))?;
+            grid.width *= row.columns;
+            Ok(grid)
+        };
+        let can_merge = {
+            let reader = reader.clone();
+            let plan = plan.clone();
+            move |row| row_grid(row)
+                .and_then(|grid| reader.rgba_overview(&grid, &plan))
+                .is_ok_and(|overview| overview == ifd_idx)
+        };
         let rgba = scheduler
-            .render_metatile_rows(key, (x, y), move |row| {
+            .render_metatile_rows_if(key, (x, y), can_merge, move |row| {
                 let reader = reader.clone();
                 let plan = plan.clone();
                 async move {
-                    let mut grid =
-                        GeoBox::from_tms_tile(tms_def, z, row.first_x, row.y, Some(size))?;
-                    grid.width *= row.columns;
+                    let grid = row_grid(row)?;
                     Ok(reader.render(&grid, &plan).await?.bytes)
                 }
             })

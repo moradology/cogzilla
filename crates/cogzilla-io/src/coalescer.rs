@@ -56,13 +56,17 @@ impl BatchingBudget {
     }
 }
 
+/// Earliest intentional batching deadline in the current task.
+pub fn current_batching_deadline() -> Option<Instant> {
+    BATCHING_BUDGET.try_with(|budget| budget.0).ok()
+}
+
 /// Nested scopes can only shorten the caller's deadline.
 pub async fn with_batching_budget<F: std::future::Future>(
     budget: BatchingBudget,
     fut: F,
 ) -> F::Output {
-    let deadline = BATCHING_BUDGET
-        .try_with(|outer| outer.0.min(budget.0))
+    let deadline = current_batching_deadline().map(|outer| outer.min(budget.0))
         .unwrap_or(budget.0);
     BATCHING_BUDGET.scope(BatchingBudget(deadline), fut).await
 }
@@ -651,8 +655,7 @@ impl RemoteRangeCoalescer {
         let adaptive_sliding = self.adaptive.enabled && self.max_window > self.window;
 
         let now = Instant::now();
-        let budget = BATCHING_BUDGET
-            .try_with(|b| b.0)
+        let budget = current_batching_deadline()
             .unwrap_or(now + self.max_window);
         let span_limit = effective_span_limit(
             self.max_span_bytes,

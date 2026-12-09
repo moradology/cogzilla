@@ -628,7 +628,7 @@ impl TileEngine {
             metatiles: match env_u64_positive("COGZILLA_DYNAMIC_METATILE_MS", 0) {
                 0 => None,
                 ms => Some(Arc::new(cogzilla_tiler::metatile::DynamicMetatileScheduler::new(
-                    std::time::Duration::from_millis(ms.min(60_000)),
+                    std::time::Duration::from_millis(ms.min(100)),
                 ))),
             },
             tile_cache: Arc::new(TileCache::new(tile_cache_max_bytes)),
