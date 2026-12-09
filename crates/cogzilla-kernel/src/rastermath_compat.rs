@@ -1,3 +1,5 @@
+#![allow(unused_imports, unreachable_pub)]
+
 //! Re-exports of the external [`rastermath`] crate under the kernel's historical module paths
 //! (`expr_ast`, `expr_vm`, `expr_focal`, `expr_ops`, `point_expr`).
 

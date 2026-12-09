@@ -7,6 +7,7 @@ pub(crate) mod dem;
 mod encode;
 pub(crate) mod pansharpen;
 
+#[allow(unused_imports)]
 use cogzilla_zonal::PolygonMaskCrsExt;
 use std::future::Future;
 use std::sync::Arc;

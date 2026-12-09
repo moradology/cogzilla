@@ -4,6 +4,7 @@
 
 #[cfg(any(test, feature = "zonal"))]
 use cogzilla_zonal::PolygonMaskCrsExt;
+#[allow(unused_imports)]
 use std::borrow::Cow;
 #[cfg(any(feature = "zonal", test))]
 use std::collections::BTreeMap;
