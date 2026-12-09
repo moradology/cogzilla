@@ -231,8 +231,14 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<(ZarrRectCoord
         }
         let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
         let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-        let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
-        let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+        let wx1 = (max_u.ceil().max(0.0) as u32)
+            .saturating_add(1)
+            .saturating_add(pad)
+            .min(ifd_w);
+        let wy1 = (max_v.ceil().max(0.0) as u32)
+            .saturating_add(1)
+            .saturating_add(pad)
+            .min(ifd_h);
         return Some((
             ZarrRectCoords::Separable { u_cols, v_rows },
             (wx0, wy0, wx1, wy1),
@@ -248,8 +254,14 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<(ZarrRectCoord
         }
         let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
         let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-        let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
-        let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+        let wx1 = (max_u.ceil().max(0.0) as u32)
+            .saturating_add(1)
+            .saturating_add(pad)
+            .min(ifd_w);
+        let wy1 = (max_v.ceil().max(0.0) as u32)
+            .saturating_add(1)
+            .saturating_add(pad)
+            .min(ifd_h);
         return Some((
             ZarrRectCoords::Exact2D {
                 u_map: u_coords,
@@ -308,8 +320,14 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<(ZarrRectCoord
     }
     let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
     let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-    let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
-    let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+    let wx1 = (max_u.ceil().max(0.0) as u32)
+        .saturating_add(1)
+        .saturating_add(pad)
+        .min(ifd_w);
+    let wy1 = (max_v.ceil().max(0.0) as u32)
+        .saturating_add(1)
+        .saturating_add(pad)
+        .min(ifd_h);
 
     Some((
         ZarrRectCoords::Exact2D {
