@@ -25,10 +25,16 @@ use cogzilla_tiler::{
 #[cfg(feature = "zarr")]
 use cogzilla_tiler::{CoordValues, ZarrCaches, ZarrError, ZarrOpenOpts, ZarrReader, read_coord_1d_values};
 use futures_util::future::try_join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 
+use crate::batch::{
+    BatchAssembler, BatchTileFormat, DEFAULT_BATCH_CONCURRENCY, MAX_BATCH_OUTPUT_BYTES,
+    MAX_BATCH_TILES, WasmTileBatch,
+};
 use crate::options::{
     CogMetadata, RenderOptions, WasmCacheStats, build_render_plan_with_parsed, non_empty_trimmed,
-    parse_colormap, parse_opt_colormap, parse_resample, resolve_tile_geobox,
+    parse_colormap, parse_opt_colormap, parse_resample, resolve_tile_geobox_with_tms,
+    resolve_tms_def,
 };
 #[cfg(feature = "mosaic")]
 use crate::options::parse_pixel_selection;
@@ -336,13 +342,20 @@ fn next_option_handle() -> u32 {
     }
 }
 
+/// Maximum distinct `(band_count, asset_count)` base [`RenderPlan`] entries cached per compiled
+/// handle (eliminates per-tile expression VM compilation, `ColorFormula::parse`, and option string
+/// cloning on warm handle renders; `#1323`).
+const MAX_COMPILED_BASE_PLANS: usize = 4;
+
 struct Compiled<T> {
     opts: T,
+    tms: &'static cogzilla_tiler::TmsDef,
     resample: ResampleMode,
     colormap: Option<ColormapName>,
     #[cfg(feature = "mosaic")]
     pixel_selection: Option<Selection>,
     custom_colormap: Option<CustomColormap>,
+    base_plans: std::sync::RwLock<Vec<((u16, usize), RenderPlan)>>,
 }
 
 enum Call<'a, T> {
@@ -355,6 +368,16 @@ impl<'a, T> Call<'a, T> {
         match self {
             Self::Raw(opts) => opts,
             Self::Compiled(compiled) => &compiled.opts,
+        }
+    }
+
+    fn resolve_tms(
+        &self,
+        raw: impl FnOnce(&'a T) -> Option<&'a str>,
+    ) -> Result<&'static cogzilla_tiler::TmsDef, WasmError> {
+        match self {
+            Self::Compiled(compiled) => Ok(compiled.tms),
+            Self::Raw(opts) => resolve_tms_def(raw(opts)).map_err(WasmError::bad_request),
         }
     }
 
@@ -401,6 +424,314 @@ impl<'a, T> Call<'a, T> {
             }
         }
     }
+}
+
+struct PreparsedRawRender {
+    resample: ResampleMode,
+    colormap: Option<ColormapName>,
+    custom_colormap: Option<CustomColormap>,
+}
+
+impl Call<'_, RenderOptions> {
+    fn preparse_raw(&self) -> Result<Option<PreparsedRawRender>, WasmError> {
+        match self {
+            Self::Compiled(_) => Ok(None),
+            Self::Raw(_) => {
+                let resample = self.resolve_resample(|o| o.reproject.as_deref())?;
+                let colormap = self.resolve_opt_colormap(|o| o.colormap_name.as_deref())?;
+                let custom_colormap = self
+                    .resolve_custom_colormap(|o| {
+                        (o.custom_colormap.as_deref(), o.rescale.is_some())
+                    })?
+                    .map(Cow::into_owned);
+                Ok(Some(PreparsedRawRender {
+                    resample,
+                    colormap,
+                    custom_colormap,
+                }))
+            }
+        }
+    }
+
+    fn build_base_plan_with_preparsed(
+        &self,
+        band_count: u16,
+        asset_count: usize,
+        preparsed_raw: Option<&PreparsedRawRender>,
+    ) -> Result<RenderPlan, WasmError> {
+        match self {
+            Self::Compiled(compiled) => {
+                let key = (band_count, asset_count);
+                if let Some((_, cached)) = compiled
+                    .base_plans
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                {
+                    return Ok(cached.clone());
+                }
+
+                let mut plan = build_render_plan_with_parsed(
+                    &compiled.opts,
+                    band_count,
+                    asset_count,
+                    compiled.resample,
+                    compiled.colormap,
+                )
+                .map_err(WasmError::bad_request)?;
+                attach_custom_colormap(&mut plan, compiled.custom_colormap.as_ref())?;
+
+                {
+                    let mut cache = compiled
+                        .base_plans
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if cache.len() < MAX_COMPILED_BASE_PLANS
+                        && !cache.iter().any(|(k, _)| *k == key)
+                    {
+                        cache.push((key, plan.clone()));
+                    }
+                }
+                Ok(plan)
+            }
+            Self::Raw(opts) => {
+                let owned;
+                let parsed = match preparsed_raw {
+                    Some(p) => p,
+                    None => {
+                        owned = self
+                            .preparse_raw()?
+                            .expect("Call::Raw always produces PreparsedRawRender");
+                        &owned
+                    }
+                };
+                let mut plan = build_render_plan_with_parsed(
+                    opts,
+                    band_count,
+                    asset_count,
+                    parsed.resample,
+                    parsed.colormap,
+                )
+                .map_err(WasmError::bad_request)?;
+                attach_custom_colormap(&mut plan, parsed.custom_colormap.as_ref())?;
+                Ok(plan)
+            }
+        }
+    }
+}
+
+enum PreparedCogBatchReader {
+    Single(CogReader<WasmByteStore>),
+    Multi(MultiCogReader<WasmByteStore>),
+    #[cfg(feature = "mosaic")]
+    Mosaic(Box<MosaicReader<WasmByteStore>>),
+}
+
+impl PreparedCogBatchReader {
+    async fn render_tile(
+        &self,
+        geobox: &cogzilla_tiler::GeoBox,
+        plan: &RenderPlan,
+    ) -> Result<Bytes, TilerError> {
+        match self {
+            Self::Single(r) => Ok(r.render(geobox, plan).await?.bytes),
+            Self::Multi(r) => Ok(r.render(geobox, plan).await?.bytes),
+            #[cfg(feature = "mosaic")]
+            Self::Mosaic(r) => Ok(r.render(geobox, plan).await?.bytes),
+        }
+    }
+}
+
+enum BatchAttemptFail {
+    SourceChanged(TilerError),
+    Fatal(WasmError),
+}
+
+fn required_fixed_batch_bytes(
+    valid_count: usize,
+    format: BatchTileFormat,
+    f32_output_bands: usize,
+) -> Result<usize, WasmError> {
+    match format {
+        BatchTileFormat::Rgba => {
+            let exact = valid_count
+                .checked_mul(256 * 256 * 4)
+                .ok_or_else(|| {
+                    WasmError::new(
+                        WasmError::OUTPUT_LIMIT_EXCEEDED,
+                        "batch RGBA byte size overflow",
+                    )
+                })?;
+            if exact > MAX_BATCH_OUTPUT_BYTES {
+                return Err(WasmError::new(
+                    WasmError::OUTPUT_LIMIT_EXCEEDED,
+                    format!(
+                        "batch RGBA output ({exact} bytes) exceeds batch limit ({MAX_BATCH_OUTPUT_BYTES} bytes)"
+                    ),
+                ));
+            }
+            Ok(exact)
+        }
+        BatchTileFormat::F32 => {
+            let exact_f32 = valid_count
+                .checked_mul(256 * 256 * 4)
+                .and_then(|b| b.checked_mul(f32_output_bands.max(1)))
+                .ok_or_else(|| {
+                    WasmError::new(
+                        WasmError::OUTPUT_LIMIT_EXCEEDED,
+                        "batch f32 byte size overflow",
+                    )
+                })?;
+            if exact_f32 > MAX_BATCH_OUTPUT_BYTES {
+                return Err(WasmError::new(
+                    WasmError::OUTPUT_LIMIT_EXCEEDED,
+                    format!(
+                        "batch f32 output ({exact_f32} bytes) exceeds batch limit ({MAX_BATCH_OUTPUT_BYTES} bytes)"
+                    ),
+                ));
+            }
+            Ok(exact_f32)
+        }
+        BatchTileFormat::Png => Ok(0),
+    }
+}
+
+fn resolve_batch_geoboxes(
+    tms: &cogzilla_tiler::TmsDef,
+    coords: &[[u32; 3]],
+) -> (Vec<Result<cogzilla_tiler::GeoBox, WasmError>>, usize) {
+    let mut valid_count = 0;
+    let slots = coords
+        .iter()
+        .map(|&[z_u32, x, y]| {
+            let z = u8::try_from(z_u32).map_err(|_| {
+                WasmError::bad_request(format!(
+                    "invalid tile zoom z={z_u32} (must be in 0..=255)"
+                ))
+            })?;
+            let gb = resolve_tile_geobox_with_tms(tms, z, x, y, 256)
+                .map_err(WasmError::bad_request)?;
+            valid_count += 1;
+            Ok(gb)
+        })
+        .collect();
+    (slots, valid_count)
+}
+
+async fn indexed_tile_fut<Fut: std::future::Future>(idx: usize, fut: Fut) -> (usize, Fut::Output) {
+    (idx, fut.await)
+}
+
+/// Time-slice budget between cooperative macrotask yields on `wasm32` (`24 ms`) for cancelable
+/// batches so mid-flight `cancel_render(request_id)` timers/messages abort long CPU batches
+/// promptly while normal 16/32/64-tile viewports pay near-zero scheduling overhead.
+#[cfg(target_arch = "wasm32")]
+const BATCH_COOPERATIVE_YIELD_BUDGET: Duration = Duration::from_millis(24);
+
+async fn execute_batch_attempt<'a, R, Fut>(
+    format: BatchTileFormat,
+    upfront_required_bytes: usize,
+    all_in_memory_local: bool,
+    slot_geoboxes: &'a [Result<cogzilla_tiler::GeoBox, WasmError>],
+    render_one: R,
+) -> Result<WasmTileBatch, BatchAttemptFail>
+where
+    R: Fn(&'a cogzilla_tiler::GeoBox) -> Fut,
+    Fut: std::future::Future<Output = Result<Bytes, TilerError>>,
+{
+    let mut asm = BatchAssembler::with_tile_count(slot_geoboxes.len(), format, upfront_required_bytes)
+        .map_err(BatchAttemptFail::Fatal)?;
+
+    #[cfg(target_arch = "wasm32")]
+    let should_yield = crate::cancel_registry::is_polling_cancelable();
+    #[cfg(target_arch = "wasm32")]
+    let mut slice_clock = FreshnessClock::now();
+
+    // Fast path for synchronous in-memory `local://` sources: avoids 64 heap-allocated
+    // `FuturesUnordered` `Arc<Task>` nodes when reads never suspend on async network/Blob I/O,
+    // while retaining each tile's `Bytes` directly in its slot (zero gather copy).
+    if all_in_memory_local {
+        let total = slot_geoboxes.len();
+        for (idx, slot) in slot_geoboxes.iter().enumerate() {
+            match slot {
+                Ok(gb) => match render_one(gb).await {
+                    Ok(bytes) => {
+                        asm.put_ok_bytes(idx, bytes).map_err(BatchAttemptFail::Fatal)?;
+                    }
+                    Err(err) if err.is_source_changed() => {
+                        return Err(BatchAttemptFail::SourceChanged(err));
+                    }
+                    Err(err) => {
+                        asm.put_err(idx, WasmError::from(err));
+                    }
+                },
+                Err(err) => asm.put_err(idx, err.clone()),
+            }
+            #[cfg(target_arch = "wasm32")]
+            if should_yield
+                && idx + 1 < total
+                && slice_clock.elapsed() >= BATCH_COOPERATIVE_YIELD_BUDGET
+            {
+                crate::coalescer::wasm_impl::yield_macrotask().await;
+                slice_clock = FreshnessClock::now();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = total;
+        }
+        return asm.finish().map_err(BatchAttemptFail::Fatal);
+    }
+
+    let mut valid_slots: Vec<(usize, &'a cogzilla_tiler::GeoBox)> =
+        Vec::with_capacity(slot_geoboxes.len());
+    for (idx, slot) in slot_geoboxes.iter().enumerate() {
+        match slot {
+            Ok(gb) => valid_slots.push((idx, gb)),
+            Err(err) => asm.put_err(idx, err.clone()),
+        }
+    }
+    if valid_slots.is_empty() {
+        return asm.finish().map_err(BatchAttemptFail::Fatal);
+    }
+
+    let first_wave = valid_slots.len().min(DEFAULT_BATCH_CONCURRENCY);
+    let mut next_pos = first_wave;
+    let mut in_flight = FuturesUnordered::new();
+    // `FuturesUnordered::push` prepends to its ready queue; seed in reverse so warm-cache
+    // synchronous hits poll in ascending input slot order `0, 1, ...`.
+    for &(idx, gb) in valid_slots[..first_wave].iter().rev() {
+        in_flight.push(indexed_tile_fut(idx, render_one(gb)));
+    }
+
+    while let Some((slot_idx, res)) = in_flight.next().await {
+        match res {
+            Ok(bytes) => {
+                asm.put_ok_bytes(slot_idx, bytes)
+                    .map_err(BatchAttemptFail::Fatal)?;
+            }
+            Err(err) if err.is_source_changed() => {
+                return Err(BatchAttemptFail::SourceChanged(err));
+            }
+            Err(err) => {
+                asm.put_err(slot_idx, WasmError::from(err));
+            }
+        }
+        if next_pos < valid_slots.len() {
+            let (idx, gb) = valid_slots[next_pos];
+            next_pos += 1;
+            in_flight.push(indexed_tile_fut(idx, render_one(gb)));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if should_yield
+            && !in_flight.is_empty()
+            && slice_clock.elapsed() >= BATCH_COOPERATIVE_YIELD_BUDGET
+        {
+            crate::coalescer::wasm_impl::yield_macrotask().await;
+            slice_clock = FreshnessClock::now();
+        }
+    }
+
+    asm.finish().map_err(BatchAttemptFail::Fatal)
 }
 
 /// Returns `true` when `style` produces a single scalar channel that can accept a custom colormap.
@@ -881,7 +1212,8 @@ impl WasmEngine {
         call: Call<'_, RenderOptions>,
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
-        let geobox = resolve_tile_geobox(call.opts().tms.as_deref(), z, x, y, 256)
+        let tms = call.resolve_tms(|o| o.tms.as_deref())?;
+        let geobox = resolve_tile_geobox_with_tms(tms, z, x, y, 256)
             .map_err(WasmError::bad_request)?;
         self.render_geobox_with_format(url, geobox, call, format)
             .await
@@ -963,23 +1295,13 @@ impl WasmEngine {
     ) -> Result<Bytes, WasmError> {
         let opts = call.opts();
         // Validate options upfront so typos and invalid specs fail fast before any I/O;
-        // compiled handles reuse the pre-parsed resample, colormap, and pixel selection.
+        // compiled handles reuse their pre-parsed options and cached base RenderPlans (#1323).
         #[cfg(feature = "mosaic")]
         let pixel_selection = call.resolve_pixel_selection(|o| o.pixel_selection.as_deref())?;
-        let resample = call.resolve_resample(|o| o.reproject.as_deref())?;
-        let explicit_colormap = call.resolve_opt_colormap(|o| o.colormap_name.as_deref())?;
-        let custom_colormap = call
-            .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?;
+        let preparsed_raw = call.preparse_raw()?;
         let make_plan = |band_count: u16, asset_count: usize| -> Result<RenderPlan, WasmError> {
-            let mut plan = build_render_plan_with_parsed(
-                opts,
-                band_count,
-                asset_count,
-                resample,
-                explicit_colormap,
-            )
-            .map_err(WasmError::bad_request)?;
-            attach_custom_colormap(&mut plan, custom_colormap.as_deref())?;
+            let mut plan =
+                call.build_base_plan_with_preparsed(band_count, asset_count, preparsed_raw.as_ref())?;
             plan.format = TilerOutputFormat::Raster(format);
             Ok(plan)
         };
@@ -1011,7 +1333,7 @@ impl WasmEngine {
         let resolved = [self.resolve_uri(url)];
         self.render_with_source_changed_retry(&resolved, || async {
             let reader = CogReader::open(Arc::clone(&self.ctx), &resolved[0]).await?;
-            let mut plan = make_plan(reader.info().band_count, 1)
+            let mut plan = make_plan(reader.cog.index.full_res().samples_per_pixel, 1)
                 .map_err(|e| TilerError::BadRequest(e.message))?;
             apply_embedded_palette_if_applicable(
                 &mut plan,
@@ -1092,11 +1414,55 @@ impl WasmEngine {
     }
 
     #[cfg(feature = "zarr")]
+    fn invalidate_zarr_source_changed(&self, url: &str, err: &TilerError) {
+        fn extract_zarr_changed(e: &TilerError, base_url: &str) -> Option<String> {
+            match e {
+                TilerError::Shared(inner) => extract_zarr_changed(inner, base_url),
+                TilerError::Io(io) => match io.root() {
+                    IoError::SourceChanged { url } => Some(url.clone()),
+                    _ => None,
+                },
+                TilerError::Zarr(ZarrError::SourceChanged { key }) => {
+                    if key.starts_with("http://")
+                        || key.starts_with("https://")
+                        || key.starts_with("local://")
+                    {
+                        Some(key.clone())
+                    } else {
+                        Some(format!("{base_url}/{}", key.trim_start_matches('/')))
+                    }
+                }
+                _ => None,
+            }
+        }
+        let base_url = url.trim_end_matches('/');
+        if let Some(failing_uri) = extract_zarr_changed(err, base_url) {
+            self.ctx.store.invalidate_uri(&failing_uri);
+        }
+        self.ctx.store.mark_prefix_needs_reload(base_url);
+        self.ctx.clear_zarr_caches();
+        self.with_tables_mut(|t| {
+            t.opened_zarr.retain(|(u, _, _), _| u != base_url);
+        });
+    }
+
+    #[cfg(feature = "zarr")]
     async fn get_or_open_zarr(
         &self,
         url: &str,
         variable: &str,
         sel: &[String],
+    ) -> Result<Arc<CachedZarr>, WasmError> {
+        self.get_or_open_zarr_inner(url, variable, sel, false).await
+    }
+
+    #[cfg(feature = "zarr")]
+    async fn get_or_open_zarr_inner(
+        &self,
+        url: &str,
+        variable: &str,
+        sel: &[String],
+        force_reload: bool,
     ) -> Result<Arc<CachedZarr>, WasmError> {
         let base_url = url.trim_end_matches('/').to_string();
         let var_trimmed = variable.trim().to_string();
@@ -1113,7 +1479,8 @@ impl WasmEngine {
             }
             (entry, t.zarr_latest_ttl, t.zarr_clear_epoch)
         });
-        if let Some(ref entry) = existing
+        if !force_reload
+            && let Some(ref entry) = existing
             && (!is_dynamic || (latest_ttl > Duration::ZERO && entry.fetched_at.elapsed() < latest_ttl))
         {
             return Ok(Arc::clone(entry));
@@ -1276,7 +1643,7 @@ impl WasmEngine {
             self.ctx.store.mark_prefix_needs_reload(&base_url);
         }
 
-        let open_store = if is_dynamic {
+        let open_store = if is_dynamic || force_reload {
             self.ctx.store.clone()
         } else {
             self.ctx.store.without_prefix_reload()
@@ -1384,52 +1751,67 @@ impl WasmEngine {
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
         let opts = call.opts();
-        let geobox = resolve_tile_geobox(opts.tms.as_deref(), z, x, y, 256)
+        let tms = call.resolve_tms(|o| o.tms.as_deref())?;
+        let geobox = resolve_tile_geobox_with_tms(tms, z, x, y, 256)
             .map_err(WasmError::bad_request)?;
         let colormap = call
             .resolve_opt_colormap(|o| o.colormap_name.as_deref())?
             .unwrap_or(ColormapName::Viridis);
         let resample = call.resolve_resample(|o| o.reproject.as_deref())?;
         let custom_colormap = call
-            .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?;
+            .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?
+            .map(Cow::into_owned);
 
-        let opened = self.get_or_open_zarr(url, &opts.variable, &opts.sel).await?;
-        let default_rescale = resolve_zarr_default_rescale(
-            opened.reader.asset.valid_min,
-            opened.reader.asset.valid_max,
-            opts.unscale,
-            opened.reader.asset.meta.scale_offset_f64(),
-        );
-        let rescale = opts
-            .rescale
-            .map(|[a, b]| (a, b))
-            .unwrap_or(default_rescale);
-        let mut plan = RenderPlan::new(
-            RenderStyle::SingleBand {
-                band_1based: 1,
-                rescale,
-                colormap,
-            },
-            TilerOutputFormat::Raster(format),
-        );
-        plan.resample = resample;
-        plan.unscale = opts.unscale;
-        plan.nodata_override = opts.nodata;
-        plan.custom_colormap = custom_colormap.map(Cow::into_owned);
+        for attempt in 0..2 {
+            let opened = self
+                .get_or_open_zarr_inner(url, &opts.variable, &opts.sel, attempt > 0)
+                .await?;
+            let default_rescale = resolve_zarr_default_rescale(
+                opened.reader.asset.valid_min,
+                opened.reader.asset.valid_max,
+                opts.unscale,
+                opened.reader.asset.meta.scale_offset_f64(),
+            );
+            let rescale = opts
+                .rescale
+                .map(|[a, b]| (a, b))
+                .unwrap_or(default_rescale);
+            let mut plan = RenderPlan::new(
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale,
+                    colormap,
+                },
+                TilerOutputFormat::Raster(format),
+            );
+            plan.resample = resample;
+            plan.unscale = opts.unscale;
+            plan.nodata_override = opts.nodata;
+            plan.custom_colormap.clone_from(&custom_colormap);
 
-        let out = opened
-            .reader
-            .render(&geobox, &plan)
-            .await
-            .map_err(WasmError::from)?;
-        self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
-        Ok(out.bytes)
+            match opened.reader.render(&geobox, &plan).await {
+                Ok(out) => {
+                    self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
+                    return Ok(out.bytes);
+                }
+                Err(err) if err.is_source_changed() => {
+                    self.invalidate_zarr_source_changed(url, &err);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(WasmError::from(err));
+                }
+                Err(err) => return Err(WasmError::from(err)),
+            }
+        }
+        unreachable!("Zarr SourceChanged retry loop always returns")
     }
 
-    /// Pre-validate and store [`RenderOptions`] (plus pre-parsed resample, colormap,
-    /// pixel selection, and `custom_colormap`) under an integer handle so repeated tile renders
-    /// skip per-tile JSON and string parsing.
+    /// Pre-validate and store [`RenderOptions`] (plus pre-parsed TMS, resample, colormap,
+    /// pixel selection, `custom_colormap`, and memoized base [`RenderPlan`] cache) under an
+    /// integer handle so repeated tile renders skip per-tile JSON, string, and expression parsing.
     pub fn compile_render_options(&self, opts: RenderOptions) -> Result<u32, WasmError> {
+        let tms = resolve_tms_def(opts.tms.as_deref()).map_err(WasmError::bad_request)?;
         #[cfg(feature = "mosaic")]
         let pixel_selection = parse_pixel_selection(opts.pixel_selection.as_deref())
             .map_err(WasmError::bad_request)?;
@@ -1448,11 +1830,13 @@ impl WasmEngine {
         let h = next_option_handle();
         let compiled = Arc::new(Compiled {
             opts,
+            tms,
             resample,
             colormap,
             #[cfg(feature = "mosaic")]
             pixel_selection,
             custom_colormap,
+            base_plans: std::sync::RwLock::new(Vec::new()),
         });
         self.with_tables_mut(|t| {
             t.compiled_render_opts.insert(h, compiled);
@@ -1511,7 +1895,7 @@ impl WasmEngine {
             )));
         }
         let compiled = self.lookup_render_handle(handle)?;
-        let mut geobox = resolve_tile_geobox(compiled.opts.tms.as_deref(), z, min_x, y, 256)
+        let mut geobox = resolve_tile_geobox_with_tms(compiled.tms, z, min_x, y, 256)
             .map_err(WasmError::bad_request)?;
         geobox.width = (max_x - min_x + 1) * 256;
         self.render_geobox_with_format(
@@ -1527,11 +1911,196 @@ impl WasmEngine {
         self.render_tile_handle_fmt(url, z, x, y, handle, OutputFormat::RawF32).await
     }
 
-    /// Pre-validate and store [`ZarrRenderOptions`] (plus pre-parsed resample, colormap, and
+    /// Render a batch of `[z, x, y]` viewport tiles for a COG, multi-COG expression, or mosaic
+    /// using inline [`RenderOptions`], sharing reader setup, `RenderPlan` construction, block
+    /// caches, and byte-range coalescing across the entire batch (`#1323`).
+    pub async fn render_tiles_batch(
+        &self,
+        url: &str,
+        coords: &[[u32; 3]],
+        opts: &RenderOptions,
+        format: BatchTileFormat,
+    ) -> Result<WasmTileBatch, WasmError> {
+        self.render_tiles_batch_inner(url, coords, Call::Raw(opts), format)
+            .await
+    }
+
+    /// Render a batch of `[z, x, y]` viewport tiles using a pre-compiled option handle from
+    /// [`Self::compile_render_options`] (`#1323`).
+    pub async fn render_tiles_batch_with_handle(
+        &self,
+        url: &str,
+        coords: &[[u32; 3]],
+        handle: u32,
+        format: BatchTileFormat,
+    ) -> Result<WasmTileBatch, WasmError> {
+        let compiled = self.lookup_render_handle(handle)?;
+        self.render_tiles_batch_inner(url, coords, Call::Compiled(&compiled), format)
+            .await
+    }
+
+    async fn render_tiles_batch_inner(
+        &self,
+        url: &str,
+        coords: &[[u32; 3]],
+        call: Call<'_, RenderOptions>,
+        format: BatchTileFormat,
+    ) -> Result<WasmTileBatch, WasmError> {
+        if coords.len() > MAX_BATCH_TILES {
+            return Err(WasmError::bad_request(format!(
+                "batch tile count ({}) exceeds maximum supported batch size ({MAX_BATCH_TILES})",
+                coords.len()
+            )));
+        }
+        let opts = call.opts();
+        let tms = call.resolve_tms(|o| o.tms.as_deref())?;
+        #[cfg(feature = "mosaic")]
+        let pixel_selection = call.resolve_pixel_selection(|o| o.pixel_selection.as_deref())?;
+        let preparsed_raw = call.preparse_raw()?;
+        if preparsed_raw.is_some() {
+            let _ = call.build_base_plan_with_preparsed(1, 1, preparsed_raw.as_ref())?;
+        }
+        if coords.is_empty() {
+            return Ok(WasmTileBatch::empty(format));
+        }
+
+        let (slot_geoboxes, valid_count) = resolve_batch_geoboxes(tms, coords);
+        if valid_count == 0 {
+            return match execute_batch_attempt(format, 0, true, &slot_geoboxes, |_| async {
+                unreachable!("no valid slots")
+            })
+            .await
+            {
+                Ok(batch) => Ok(batch),
+                Err(BatchAttemptFail::Fatal(e)) => Err(e),
+                Err(BatchAttemptFail::SourceChanged(e)) => Err(WasmError::from(e)),
+            };
+        }
+
+        let _ = required_fixed_batch_bytes(valid_count, format, 1)?;
+        let out_fmt = format.to_output_format();
+        let resolved_urls = if opts.extra_urls.is_empty() {
+            vec![self.resolve_uri(url)]
+        } else {
+            self.resolve_urls(url, &opts.extra_urls)
+        };
+        let all_in_memory_local = resolved_urls
+            .iter()
+            .all(|u| self.ctx.store.is_in_memory_local(u));
+
+        for attempt in 0..2 {
+            let prepared: Result<(PreparedCogBatchReader, RenderPlan), WasmError> =
+                if !opts.extra_urls.is_empty() {
+                    match try_join_all(resolved_urls.iter().map(|u| self.ctx.open_cog(u))).await {
+                        Ok(cogs) => {
+                            let band_count =
+                                cogs.first().map(|c| c.index.full_res().samples_per_pixel);
+                            #[cfg(feature = "mosaic")]
+                            if let Some(method) = pixel_selection {
+                                let mut plan = call.build_base_plan_with_preparsed(
+                                    band_count.unwrap_or(3),
+                                    1,
+                                    preparsed_raw.as_ref(),
+                                )?;
+                                plan.format = TilerOutputFormat::Raster(out_fmt);
+                                let reader =
+                                    self.build_mosaic_reader(&resolved_urls, &cogs, method);
+                                Ok((PreparedCogBatchReader::Mosaic(Box::new(reader)), plan))
+                            } else {
+                                let mut plan = call.build_base_plan_with_preparsed(
+                                    band_count.unwrap_or(1),
+                                    cogs.len(),
+                                    preparsed_raw.as_ref(),
+                                )?;
+                                plan.format = TilerOutputFormat::Raster(out_fmt);
+                                let reader = MultiCogReader::new(Arc::clone(&self.ctx), cogs);
+                                Ok((PreparedCogBatchReader::Multi(reader), plan))
+                            }
+                            #[cfg(not(feature = "mosaic"))]
+                            {
+                                let mut plan = call.build_base_plan_with_preparsed(
+                                    band_count.unwrap_or(1),
+                                    cogs.len(),
+                                    preparsed_raw.as_ref(),
+                                )?;
+                                plan.format = TilerOutputFormat::Raster(out_fmt);
+                                let reader = MultiCogReader::new(Arc::clone(&self.ctx), cogs);
+                                Ok((PreparedCogBatchReader::Multi(reader), plan))
+                            }
+                        }
+                        Err(err) if err.is_source_changed() => {
+                            self.invalidate_source_changed_uris(&resolved_urls, &err);
+                            if attempt == 0 {
+                                continue;
+                            }
+                            Err(WasmError::from(err))
+                        }
+                        Err(err) => Err(WasmError::from(err)),
+                    }
+                } else {
+                    match CogReader::open(Arc::clone(&self.ctx), &resolved_urls[0]).await {
+                        Ok(reader) => {
+                            let mut plan = call.build_base_plan_with_preparsed(
+                                reader.cog.index.full_res().samples_per_pixel,
+                                1,
+                                preparsed_raw.as_ref(),
+                            )?;
+                            plan.format = TilerOutputFormat::Raster(out_fmt);
+                            apply_embedded_palette_if_applicable(
+                                &mut plan,
+                                opts,
+                                out_fmt,
+                                reader.cog.index.color_map.as_deref(),
+                            );
+                            Ok((PreparedCogBatchReader::Single(reader), plan))
+                        }
+                        Err(err) if err.is_source_changed() => {
+                            self.invalidate_source_changed_uris(&resolved_urls, &err);
+                            if attempt == 0 {
+                                continue;
+                            }
+                            Err(WasmError::from(err))
+                        }
+                        Err(err) => Err(WasmError::from(err)),
+                    }
+                };
+
+            let (reader, plan) = prepared?;
+            let exact_upfront_bytes =
+                required_fixed_batch_bytes(valid_count, format, plan.style.output_bands())?;
+            match execute_batch_attempt(
+                format,
+                exact_upfront_bytes,
+                all_in_memory_local,
+                &slot_geoboxes,
+                |gb| reader.render_tile(gb, &plan),
+            )
+            .await
+            {
+                Ok(batch) => {
+                    self.tiles_rendered
+                        .fetch_add(batch.ok_count() as u64, Ordering::Relaxed);
+                    return Ok(batch);
+                }
+                Err(BatchAttemptFail::SourceChanged(err)) => {
+                    self.invalidate_source_changed_uris(&resolved_urls, &err);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(WasmError::from(err));
+                }
+                Err(BatchAttemptFail::Fatal(err)) => return Err(err),
+            }
+        }
+        unreachable!("SourceChanged batch retry loop always returns")
+    }
+
+    /// Pre-validate and store [`ZarrRenderOptions`] (plus pre-parsed TMS, resample, colormap, and
     /// `custom_colormap`) under an integer handle so repeated Zarr tile renders skip per-tile JSON
     /// and string parsing.
     #[cfg(feature = "zarr")]
     pub fn compile_zarr_options(&self, opts: ZarrRenderOptions) -> Result<u32, WasmError> {
+        let tms = resolve_tms_def(opts.tms.as_deref()).map_err(WasmError::bad_request)?;
         let colormap =
             parse_opt_colormap(opts.colormap_name.as_deref()).map_err(WasmError::bad_request)?;
         let resample = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
@@ -1540,11 +2109,13 @@ impl WasmEngine {
         let h = next_option_handle();
         let compiled = Arc::new(Compiled {
             opts,
+            tms,
             resample,
             colormap,
             #[cfg(feature = "mosaic")]
             pixel_selection: None,
             custom_colormap,
+            base_plans: std::sync::RwLock::new(Vec::new()),
         });
         self.with_tables_mut(|t| {
             t.compiled_zarr_opts.insert(h, compiled);
@@ -1584,6 +2155,132 @@ impl WasmEngine {
     #[cfg(feature = "zarr")]
     pub async fn render_zarr_tile_rgba_with_handle(&self, url: &str, z: u8, x: u32, y: u32, handle: u32) -> Result<Bytes, WasmError> {
         self.render_zarr_handle_fmt(url, z, x, y, handle, OutputFormat::RawRgba).await
+    }
+
+    /// Render a batch of `[z, x, y]` Zarr viewport tiles using inline [`ZarrRenderOptions`]
+    /// (`#1323`).
+    #[cfg(feature = "zarr")]
+    pub async fn render_zarr_tiles_batch(
+        &self,
+        url: &str,
+        coords: &[[u32; 3]],
+        opts: &ZarrRenderOptions,
+        format: BatchTileFormat,
+    ) -> Result<WasmTileBatch, WasmError> {
+        self.render_zarr_tiles_batch_inner(url, coords, Call::Raw(opts), format)
+            .await
+    }
+
+    /// Render a batch of `[z, x, y]` Zarr viewport tiles using a pre-compiled handle from
+    /// [`Self::compile_zarr_options`] (`#1323`).
+    #[cfg(feature = "zarr")]
+    pub async fn render_zarr_tiles_batch_with_handle(
+        &self,
+        url: &str,
+        coords: &[[u32; 3]],
+        handle: u32,
+        format: BatchTileFormat,
+    ) -> Result<WasmTileBatch, WasmError> {
+        let compiled = self
+            .with_tables(|t| t.compiled_zarr_opts.get(&handle).cloned())
+            .ok_or_else(|| {
+                WasmError::bad_request(format!("unknown zarr options handle {handle}"))
+            })?;
+        self.render_zarr_tiles_batch_inner(url, coords, Call::Compiled(&compiled), format)
+            .await
+    }
+
+    #[cfg(feature = "zarr")]
+    async fn render_zarr_tiles_batch_inner(
+        &self,
+        url: &str,
+        coords: &[[u32; 3]],
+        call: Call<'_, ZarrRenderOptions>,
+        format: BatchTileFormat,
+    ) -> Result<WasmTileBatch, WasmError> {
+        if coords.len() > MAX_BATCH_TILES {
+            return Err(WasmError::bad_request(format!(
+                "batch tile count ({}) exceeds maximum supported batch size ({MAX_BATCH_TILES})",
+                coords.len()
+            )));
+        }
+        let opts = call.opts();
+        let tms = call.resolve_tms(|o| o.tms.as_deref())?;
+        let colormap = call
+            .resolve_opt_colormap(|o| o.colormap_name.as_deref())?
+            .unwrap_or(ColormapName::Viridis);
+        let resample = call.resolve_resample(|o| o.reproject.as_deref())?;
+        let custom_colormap = call
+            .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?;
+        if coords.is_empty() {
+            return Ok(WasmTileBatch::empty(format));
+        }
+
+        let (slot_geoboxes, valid_count) = resolve_batch_geoboxes(tms, coords);
+        if valid_count == 0 {
+            return match execute_batch_attempt(format, 0, true, &slot_geoboxes, |_| async {
+                unreachable!("no valid slots")
+            })
+            .await
+            {
+                Ok(batch) => Ok(batch),
+                Err(BatchAttemptFail::Fatal(e)) => Err(e),
+                Err(BatchAttemptFail::SourceChanged(e)) => Err(WasmError::from(e)),
+            };
+        }
+
+        let upfront_bytes = required_fixed_batch_bytes(valid_count, format, 1)?;
+        let out_fmt = format.to_output_format();
+        let custom_colormap_owned = custom_colormap.map(Cow::into_owned);
+
+        for attempt in 0..2 {
+            let opened = self
+                .get_or_open_zarr_inner(url, &opts.variable, &opts.sel, attempt > 0)
+                .await?;
+            let default_rescale = resolve_zarr_default_rescale(
+                opened.reader.asset.valid_min,
+                opened.reader.asset.valid_max,
+                opts.unscale,
+                opened.reader.asset.meta.scale_offset_f64(),
+            );
+            let rescale = opts
+                .rescale
+                .map(|[a, b]| (a, b))
+                .unwrap_or(default_rescale);
+            let mut plan = RenderPlan::new(
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale,
+                    colormap,
+                },
+                TilerOutputFormat::Raster(out_fmt),
+            );
+            plan.resample = resample;
+            plan.unscale = opts.unscale;
+            plan.nodata_override = opts.nodata;
+            plan.custom_colormap.clone_from(&custom_colormap_owned);
+
+            match execute_batch_attempt(format, upfront_bytes, false, &slot_geoboxes, |gb| async {
+                Ok(opened.reader.render(gb, &plan).await?.bytes)
+            })
+            .await
+            {
+                Ok(batch) => {
+                    self.tiles_rendered
+                        .fetch_add(batch.ok_count() as u64, Ordering::Relaxed);
+                    return Ok(batch);
+                }
+                Err(BatchAttemptFail::SourceChanged(err)) => {
+                    self.invalidate_zarr_source_changed(url, &err);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(WasmError::from(err));
+                }
+                Err(BatchAttemptFail::Fatal(err)) => return Err(err),
+            }
+        }
+        unreachable!("Zarr SourceChanged batch retry loop always returns")
     }
 
     /// Clear all registered in-memory `local://` COGs and opened-dataset caches.

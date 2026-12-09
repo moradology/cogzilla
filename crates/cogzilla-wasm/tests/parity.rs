@@ -1460,3 +1460,360 @@ async fn wasm_opens_and_renders_non_consolidated_zarr_v3_store_1830() {
     assert_eq!(rgba[center + 3], 255);
     assert!((rgba[center] as i32 - 128).abs() <= 2, "got {}", rgba[center]);
 }
+
+#[tokio::test]
+async fn render_tiles_batch_parity_across_formats_multiband_tms_and_partial_errors() {
+    use cogzilla_wasm::{
+        BATCH_TILE_BAD_REQUEST, BATCH_TILE_OK, BatchTileFormat, MAX_BATCH_TILES,
+        parse_packed_tile_coords,
+    };
+
+    let store = WasmByteStore::new();
+    let engine = WasmEngine::new(store);
+    engine.register_local_cog(
+        "local://batch_dem.tif".into(),
+        make_synthetic_geotiff(64, 64, 1, 120.0),
+    );
+    engine.register_local_cog(
+        "local://batch_rgb.tif".into(),
+        make_synthetic_geotiff(64, 64, 3, 40.0),
+    );
+
+    // 1. Unknown TMS must fail upfront at compile_render_options time (#1323).
+    let bad_tms_err = engine
+        .compile_render_options(RenderOptions {
+            tms: Some("NotARealTms".into()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(bad_tms_err.code, WasmError::BAD_REQUEST);
+
+    // 2. Empty batch validates handle/options upfront and performs zero dataset reads.
+    let dem_opts = RenderOptions {
+        algorithm: Some("hillshade".into()),
+        reproject: Some("bilinear".into()),
+        ..Default::default()
+    };
+    let h_dem = engine.compile_render_options(dem_opts.clone()).unwrap();
+    let empty_batch = engine
+        .render_tiles_batch_with_handle("local://missing_never_opened.tif", &[], h_dem, BatchTileFormat::Rgba)
+        .await
+        .unwrap();
+    assert_eq!(empty_batch.tile_count(), 0);
+    assert_eq!(empty_batch.ok_count(), 0);
+    assert_eq!(empty_batch.error_count(), 0);
+    assert!(empty_batch.payload_bytes().unwrap().is_empty());
+
+    // Invalid raw options on an empty batch still reject upfront.
+    let bad_raw_empty = engine
+        .render_tiles_batch(
+            "local://batch_dem.tif",
+            &[],
+            &RenderOptions {
+                reproject: Some("bogus_filter".into()),
+                ..Default::default()
+            },
+            BatchTileFormat::Png,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_raw_empty.code, WasmError::BAD_REQUEST);
+
+    // 3. 16-tile z=2 grid + duplicate coordinate byte-for-byte parity across PNG, RGBA, and F32.
+    let mut coords = Vec::with_capacity(17);
+    for y in 0..4_u32 {
+        for x in 0..4_u32 {
+            coords.push([2, x, y]);
+        }
+    }
+    coords.push([2, 1, 2]); // intentional duplicate coordinate
+
+    for fmt in [BatchTileFormat::Png, BatchTileFormat::Rgba, BatchTileFormat::F32] {
+        let batch = engine
+            .render_tiles_batch_with_handle("local://batch_dem.tif", &coords, h_dem, fmt)
+            .await
+            .unwrap();
+        assert_eq!(batch.tile_count(), coords.len());
+        assert_eq!(batch.ok_count(), coords.len());
+        assert_eq!(batch.error_count(), 0);
+        assert_eq!(batch.format(), fmt.as_str());
+
+        for (i, &[z_u32, x, y]) in coords.iter().enumerate() {
+            let z = z_u32 as u8;
+            let single = match fmt {
+                BatchTileFormat::Png => {
+                    engine
+                        .render_tile_with_handle("local://batch_dem.tif", z, x, y, h_dem)
+                        .await
+                        .unwrap()
+                }
+                BatchTileFormat::Rgba => {
+                    engine
+                        .render_tile_rgba_with_handle("local://batch_dem.tif", z, x, y, h_dem)
+                        .await
+                        .unwrap()
+                }
+                BatchTileFormat::F32 => {
+                    engine
+                        .render_tile_f32_with_handle("local://batch_dem.tif", z, x, y, h_dem)
+                        .await
+                        .unwrap()
+                }
+            };
+            let slice = batch.tile_bytes(i).unwrap();
+            assert_eq!(slice, single.as_ref(), "mismatch at slot {i} ({fmt:?})");
+            assert!(
+                (slice.as_ptr() as usize).is_multiple_of(4),
+                "slot {i} ({fmt:?}) must be 4-byte aligned"
+            );
+        }
+        // Duplicate coordinate slot 16 matches slot (2*4 + 1) = 9 identically.
+        assert_eq!(batch.tile_bytes(16).unwrap(), batch.tile_bytes(9).unwrap());
+    }
+
+    // 4. Multi-band F32 (3 bands -> 786,432 bytes/tile) + non-default TMS (`WorldCRS84Quad`).
+    let mb_opts: RenderOptions =
+        serde_json::from_str(r#"{"bidx":[1,2,3],"tms":"WorldCRS84Quad"}"#).unwrap();
+    let h_mb = engine.compile_render_options(mb_opts).unwrap();
+    let crs84_coords = [[0, 0, 0], [0, 1, 0]];
+    let mb_batch = engine
+        .render_tiles_batch_with_handle("local://batch_rgb.tif", &crs84_coords, h_mb, BatchTileFormat::F32)
+        .await
+        .unwrap();
+    assert_eq!(mb_batch.ok_count(), 2);
+    for (i, &[z, x, y]) in crs84_coords.iter().enumerate() {
+        let single = engine
+            .render_tile_f32_with_handle("local://batch_rgb.tif", z as u8, x, y, h_mb)
+            .await
+            .unwrap();
+        assert_eq!(single.len(), 256 * 256 * 4 * 3);
+        assert_eq!(mb_batch.tile_bytes(i).unwrap(), single.as_ref());
+        assert!((mb_batch.tile_bytes(i).unwrap().as_ptr() as usize).is_multiple_of(4));
+    }
+
+    // 5. Partial per-slot coordinate errors (z > 255 and out-of-matrix x) do not abort valid siblings,
+    //    and tiles_rendered counts only successful slots.
+    let rendered_before = engine.cache_stats().tiles_rendered;
+    let mixed_flat = [
+        1_u32, 0, 0, // slot 0: valid
+        300, 0, 0, // slot 1: z > 255 -> BAD_REQUEST
+        1, 99, 0, // slot 2: x out of range for z=1 -> BAD_REQUEST
+        1, 1, 1, // slot 3: valid
+    ];
+    let mixed_coords = parse_packed_tile_coords(&mixed_flat).unwrap();
+    let mixed_batch = engine
+        .render_tiles_batch_with_handle("local://batch_dem.tif", &mixed_coords, h_dem, BatchTileFormat::Rgba)
+        .await
+        .unwrap();
+    assert_eq!(mixed_batch.tile_count(), 4);
+    assert_eq!(mixed_batch.ok_count(), 2);
+    assert_eq!(mixed_batch.error_count(), 2);
+    assert_eq!(
+        mixed_batch.statuses_slice(),
+        &[
+            BATCH_TILE_OK,
+            BATCH_TILE_BAD_REQUEST,
+            BATCH_TILE_BAD_REQUEST,
+            BATCH_TILE_OK
+        ]
+    );
+    assert_eq!(
+        engine.cache_stats().tiles_rendered - rendered_before,
+        2,
+        "tiles_rendered must only count ok_count() slots"
+    );
+    assert_eq!(mixed_batch.tile_bytes(0).unwrap().len(), 256 * 256 * 4);
+    assert_eq!(mixed_batch.tile_bytes(3).unwrap().len(), 256 * 256 * 4);
+    assert_eq!(
+        mixed_batch.tile_bytes(1).unwrap_err().code,
+        WasmError::BAD_REQUEST
+    );
+    assert_eq!(
+        mixed_batch.tile_error(2).unwrap().unwrap().code,
+        WasmError::BAD_REQUEST
+    );
+
+    // 6. Batch tile cap and aggregate output byte cap enforcement.
+    let over_tiles = vec![[0_u32, 0, 0]; MAX_BATCH_TILES + 1];
+    assert_eq!(
+        engine
+            .render_tiles_batch_with_handle("local://batch_dem.tif", &over_tiles, h_dem, BatchTileFormat::Rgba)
+            .await
+            .unwrap_err()
+            .code,
+        WasmError::BAD_REQUEST
+    );
+
+    // 180 tiles * 3 bands * 262,144 B = 141.55 MiB > MAX_BATCH_OUTPUT_BYTES (128 MiB).
+    let over_bytes_coords = vec![[0_u32, 0, 0]; 180];
+    let over_bytes_err = engine
+        .render_tiles_batch_with_handle(
+            "local://batch_rgb.tif",
+            &over_bytes_coords,
+            h_mb,
+            BatchTileFormat::F32,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(over_bytes_err.code, WasmError::OUTPUT_LIMIT_EXCEEDED);
+}
+
+#[tokio::test]
+async fn render_tiles_batch_self_heals_transactional_source_changed_1323() {
+    use cogzilla_wasm::BatchTileFormat;
+
+    let store = WasmByteStore::new();
+    let engine = WasmEngine::new(store.clone());
+    let handle = engine
+        .compile_render_options(RenderOptions {
+            rescale: Some([0.0, 255.0]),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut grid = Vec::with_capacity(16);
+    for y in 0..4_u32 {
+        for x in 0..4_u32 {
+            grid.push([2, x, y]);
+        }
+    }
+    let center = (128 * 256 + 128) * 4;
+
+    // Rotate object in place to gen-B (~210) while only header was opened (forcing mid-render SourceChanged):
+    let rot_uri = "https://example.test/batch_rotate_mid_1323.tif";
+    store.insert_remote(rot_uri, make_synthetic_geotiff(64, 64, 1, 20.0));
+    engine.open_cog(rot_uri).await.unwrap();
+    store.insert_remote(rot_uri, make_synthetic_geotiff(64, 64, 1, 210.0));
+
+    let rendered_before_rot = engine.cache_stats().tiles_rendered;
+    let healed = engine
+        .render_tiles_batch_with_handle(rot_uri, &grid, handle, BatchTileFormat::Rgba)
+        .await
+        .expect("batch must self-heal transactionally on SourceChanged");
+    assert_eq!(healed.ok_count(), 16);
+    assert_eq!(
+        engine.cache_stats().tiles_rendered - rendered_before_rot,
+        16,
+        "retried attempt must not double-count tiles_rendered"
+    );
+    for i in 0..16 {
+        let px = healed.tile_bytes(i).unwrap();
+        assert!(
+            px.iter().step_by(4).any(|&r| r >= 190),
+            "every tile in healed batch must reflect gen-B (slot {i})"
+        );
+    }
+
+    // Mosaic 1-band -> 3-band rotation inside render_tiles_batch_with_handle must rebuild RenderPlan!
+    #[cfg(feature = "mosaic")]
+    {
+        let m_primary = "https://example.test/batch_mos_1to3_a.tif";
+        let m_secondary = "https://example.test/batch_mos_1to3_b.tif";
+        store.insert_remote(m_primary, make_synthetic_geotiff(32, 32, 1, 20.0));
+        store.insert_remote(m_secondary, make_synthetic_geotiff(32, 32, 3, 10.0));
+        engine.open_cog(m_primary).await.unwrap();
+        engine.open_cog(m_secondary).await.unwrap();
+
+        let h_mos = engine
+            .compile_render_options(RenderOptions {
+                extra_urls: vec![m_secondary.to_string()],
+                pixel_selection: Some("highest".into()),
+                rescale: Some([0.0, 255.0]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Rotate primary from 1-band (~20) to 3-band RGB (~200, ~210, ~220).
+        store.insert_remote(m_primary, make_synthetic_geotiff(32, 32, 3, 200.0));
+        let mos_batch = engine
+            .render_tiles_batch_with_handle(m_primary, &[[0, 0, 0]], h_mos, BatchTileFormat::Rgba)
+            .await
+            .expect("mosaic batch must rebuild plan on 1-band -> 3-band rotation");
+        let px = mos_batch.tile_bytes(0).unwrap();
+        assert!(
+            px[center + 1] > px[center] && px[center + 2] > px[center + 1],
+            "expected distinct RGB channels after 1-band -> 3-band batch rotation, got {:?}",
+            &px[center..center + 4]
+        );
+    }
+}
+
+#[cfg(feature = "zarr")]
+#[tokio::test]
+async fn zarr_batch_parity_across_formats_and_latest_rollover() {
+    use cogzilla_wasm::BatchTileFormat;
+
+    let store = WasmByteStore::new();
+    let base = "https://example.test/batch-zarr-1323.zarr";
+    let t0 = 1_700_000_000_i64;
+    let t1 = 1_700_021_600_i64;
+    let t2 = 1_700_043_200_i64;
+    seed_zarr_v3_numeric_time(&store, base, &[t0, t1], &[25.0, 125.0]);
+
+    let engine = WasmEngine::new(store.clone()).with_zarr_latest_ttl(Duration::ZERO);
+    assert_eq!(
+        engine
+            .compile_zarr_options(ZarrRenderOptions {
+                variable: "temperature_2m".into(),
+                tms: Some("InvalidZarrTms".into()),
+                ..Default::default()
+            })
+            .unwrap_err()
+            .code,
+        WasmError::BAD_REQUEST
+    );
+
+    let zopts = ZarrRenderOptions {
+        variable: "temperature_2m".into(),
+        sel: vec!["init_time=latest".into()],
+        colormap_name: Some("grayscale".into()),
+        rescale: Some([0.0, 255.0]),
+        reproject: Some("nearest".into()),
+        ..Default::default()
+    };
+    let zh = engine.compile_zarr_options(zopts).unwrap();
+    let coords = [[1, 0, 0], [1, 1, 0], [1, 0, 1], [1, 1, 1]];
+
+    for fmt in [BatchTileFormat::Png, BatchTileFormat::Rgba, BatchTileFormat::F32] {
+        let batch = engine
+            .render_zarr_tiles_batch_with_handle(base, &coords, zh, fmt)
+            .await
+            .unwrap();
+        assert_eq!(batch.ok_count(), 4);
+        for (i, &[z, x, y]) in coords.iter().enumerate() {
+            let slice = batch.tile_bytes(i).unwrap();
+            assert!((slice.as_ptr() as usize).is_multiple_of(4));
+            match fmt {
+                BatchTileFormat::Png => {
+                    let single = engine
+                        .render_zarr_tile_with_handle(base, z as u8, x, y, zh)
+                        .await
+                        .unwrap();
+                    assert_eq!(slice, single.as_ref());
+                }
+                BatchTileFormat::Rgba => {
+                    let single = engine
+                        .render_zarr_tile_rgba_with_handle(base, z as u8, x, y, zh)
+                        .await
+                        .unwrap();
+                    assert_eq!(slice, single.as_ref());
+                }
+                BatchTileFormat::F32 => {
+                    assert_eq!(slice.len(), 256 * 256 * 4);
+                }
+            }
+        }
+    }
+
+    // Append t2=225.0 and confirm Zarr batch resolves `latest` once and renders updated pixels.
+    seed_zarr_v3_numeric_time(&store, base, &[t0, t1, t2], &[25.0, 125.0, 225.0]);
+    let batch_v2 = engine
+        .render_zarr_tiles_batch_with_handle(base, &[[0, 0, 0]], zh, BatchTileFormat::Rgba)
+        .await
+        .unwrap();
+    let center = (128 * 256 + 128) * 4;
+    assert_eq!(
+        &batch_v2.tile_bytes(0).unwrap()[center..center + 4],
+        &[225, 225, 225, 255]
+    );
+}

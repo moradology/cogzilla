@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod batch;
 pub mod coalescer;
 pub mod engine;
 #[cfg(feature = "export-cog")]
@@ -15,7 +16,14 @@ pub mod export;
 pub mod options;
 pub mod range_cache;
 pub mod store;
+pub mod tile_view;
 
+pub use batch::{
+    BATCH_TILE_BAD_REQUEST, BATCH_TILE_INTERNAL, BATCH_TILE_IO_ERROR, BATCH_TILE_NOT_FOUND,
+    BATCH_TILE_OK, BATCH_TILE_OUTPUT_LIMIT_EXCEEDED, BATCH_TILE_UNSUPPORTED, BatchTileFormat,
+    DEFAULT_BATCH_CONCURRENCY, MAX_BATCH_OUTPUT_BYTES, MAX_BATCH_TILES, WasmTileBatch,
+    classify_batch_error_status, parse_packed_tile_coords,
+};
 pub use coalescer::CoalescerConfig;
 pub use engine::{
     DEFAULT_WASM_BLOCK_CACHE_BYTES, WasmEngine, WasmError, normalize_block_cache_bytes,
@@ -31,12 +39,14 @@ pub use range_cache::{CompressedRangeCache, DEFAULT_COMPRESSED_RANGE_CACHE_BYTES
 pub use options::{
     CogMetadata, RenderOptions, WasmCacheStats, build_dem_params, build_render_plan,
     parse_colormap, parse_resample, resolve_render_style, resolve_tile_geobox,
+    resolve_tile_geobox_with_tms, resolve_tms_def,
 };
 #[cfg(feature = "zarr")]
 pub use options::{ParsedWasmZarrSel, ZarrMetadata, ZarrRenderOptions, split_zarr_sel_shorthands};
 #[cfg(feature = "mosaic")]
 pub use options::parse_pixel_selection;
 pub use store::{StoreTelemetrySnapshot, WasmByteStore};
+pub use tile_view::{WasmTileView, align_bytes_4};
 
 /// Single-threaded cancelable render registry shared by `browser_bindings` and native unit tests (#1664).
 ///
@@ -50,15 +60,46 @@ pub use store::{StoreTelemetrySnapshot, WasmByteStore};
 ///    with abort instead of resolving with stale pixels.
 #[cfg(any(test, target_arch = "wasm32"))]
 mod cancel_registry {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::future::Future;
     use std::pin::Pin;
     use std::rc::Rc;
     use std::task::{Context, Poll, Waker};
 
-    use futures_util::future::{Either, select};
+    use futures_util::future::{Either, poll_fn, select};
     use futures_util::pin_mut;
     use rustc_hash::FxHashMap;
+
+    thread_local! {
+        static POLLING_CANCELABLE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Returns `true` iff the current synchronous `Future::poll` frame belongs to a render
+    /// registered in [`ActiveRenderRegistry`].
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    pub(crate) fn is_polling_cancelable() -> bool {
+        POLLING_CANCELABLE.with(Cell::get)
+    }
+
+    struct CancelablePollScope {
+        prev: bool,
+    }
+
+    impl CancelablePollScope {
+        #[inline]
+        fn enter() -> Self {
+            let prev = POLLING_CANCELABLE.with(|c| c.replace(true));
+            Self { prev }
+        }
+    }
+
+    impl Drop for CancelablePollScope {
+        #[inline]
+        fn drop(&mut self) {
+            POLLING_CANCELABLE.with(|c| c.set(self.prev));
+        }
+    }
 
     struct CancelSlot {
         cancelled: bool,
@@ -152,9 +193,14 @@ mod cancel_registry {
                 let _guard = guard;
                 pin_mut!(cancel_fut);
                 pin_mut!(fut);
+                let scoped_fut = poll_fn(|cx| {
+                    let _scope = CancelablePollScope::enter();
+                    fut.as_mut().poll(cx)
+                });
+                pin_mut!(scoped_fut);
                 // Poll cancellation FIRST so if cancellation and render completion are both ready
                 // on the same resumption tick, cancellation always wins (#1664).
-                match select(cancel_fut, fut).await {
+                match select(cancel_fut, scoped_fut).await {
                     Either::Left(((), _dropped_render_fut)) => Err(make_abort()),
                     Either::Right((res, _)) => {
                         // Also re-check `cancelled` in case a synchronous JS callback invoked
@@ -205,7 +251,9 @@ mod browser_bindings {
     use wasm_bindgen::prelude::*;
     use wasm_bindgen_futures::future_to_promise;
 
+    use crate::batch::{BatchTileFormat, snapshot_js_tile_coords};
     use crate::cancel_registry::ActiveRenderRegistry;
+    use crate::tile_view::WasmTileView;
     use crate::{RenderOptions, WasmEngine, WasmError};
     #[cfg(feature = "export-cog")]
     use crate::{CogExportRequest, EncodeCogSpec, encode_cog_buffer};
@@ -248,6 +296,25 @@ mod browser_bindings {
         let mapped = async move {
             let bytes = fut.await.map_err(to_js_error)?;
             Ok(JsValue::from(js_sys::Uint8Array::from(bytes.as_ref())))
+        };
+        start_cancelable_js(request_id, mapped)
+    }
+
+    fn start_cancelable_view<F>(
+        request_id: u32,
+        format: BatchTileFormat,
+        width: u32,
+        height: u32,
+        fut: F,
+    ) -> js_sys::Promise
+    where
+        F: Future<Output = Result<Bytes, WasmError>> + 'static,
+    {
+        let mapped = async move {
+            let bytes = fut.await.map_err(to_js_error)?;
+            Ok(JsValue::from(WasmTileView::with_format(
+                bytes, format, width, height,
+            )))
         };
         start_cancelable_js(request_id, mapped)
     }
@@ -494,6 +561,7 @@ mod browser_bindings {
                 y,
                 options: ZarrOptions::Json(options_json),
                 rgba: false,
+                as_view: false,
             },
         )
         .await
@@ -563,6 +631,186 @@ mod browser_bindings {
         let eng = engine();
         start_cancelable(request_id, async move {
             eng.render_tile_f32_with_handle(&url, z, x, y, handle).await
+        })
+    }
+
+    /// Zero-copy variant of [`render_tile_with_handle`] returning a [`WasmTileView`] pinned in
+    /// WASM linear memory until `.free()` (`#1323`).
+    #[wasm_bindgen]
+    pub async fn render_tile_view_with_handle(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<WasmTileView, JsValue> {
+        let bytes = engine()
+            .render_tile_with_handle(&url, z, x, y, handle)
+            .await
+            .map_err(to_js_error)?;
+        Ok(WasmTileView::new_png(bytes))
+    }
+
+    /// Cancelable zero-copy variant of [`render_tile_view_with_handle`] keyed by `request_id`
+    /// (`#1323`, `#1664`).
+    #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileView>")]
+    pub fn render_tile_view_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        let eng = engine();
+        start_cancelable_view(request_id, BatchTileFormat::Png, 256, 256, async move {
+            eng.render_tile_with_handle(&url, z, x, y, handle).await
+        })
+    }
+
+    /// Zero-copy variant of [`render_tile_rgba_with_handle`] returning a [`WasmTileView`] pinned
+    /// in WASM linear memory (`262,144` bytes) for zero-copy WebGL `texImage2D` or Canvas2D
+    /// `ImageData` consumption (`#1323`).
+    #[wasm_bindgen]
+    pub async fn render_tile_rgba_view_with_handle(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<WasmTileView, JsValue> {
+        let bytes = engine()
+            .render_tile_rgba_with_handle(&url, z, x, y, handle)
+            .await
+            .map_err(to_js_error)?;
+        Ok(WasmTileView::new(bytes))
+    }
+
+    /// Cancelable zero-copy variant of [`render_tile_rgba_view_with_handle`] keyed by `request_id`
+    /// (`#1323`, `#1664`).
+    #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileView>")]
+    pub fn render_tile_rgba_view_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        let eng = engine();
+        start_cancelable_view(request_id, BatchTileFormat::Rgba, 256, 256, async move {
+            eng.render_tile_rgba_with_handle(&url, z, x, y, handle)
+                .await
+        })
+    }
+
+    /// Zero-copy variant of [`render_tile_strip_rgba_with_handle_cancelable`] returning a pinned
+    /// [`WasmTileView`] (`(K * 256) * 256 * 4` bytes) (`#1323`, `#1932`).
+    #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileView>")]
+    pub fn render_tile_strip_rgba_view_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        min_x: u32,
+        max_x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        let eng = engine();
+        let strip_w = max_x
+            .saturating_sub(min_x)
+            .saturating_add(1)
+            .saturating_mul(256);
+        start_cancelable_view(request_id, BatchTileFormat::Rgba, strip_w, 256, async move {
+            eng.render_tile_strip_rgba_with_handle(&url, z, min_x, max_x, y, handle)
+                .await
+        })
+    }
+
+    /// Render a 4-byte-aligned 256×256 raw little-endian `f32` tile plane as a zero-copy
+    /// [`WasmTileView`] (consumable via `view.as_f32_view()` for WebGL2 `R32F` upload; `#1323`).
+    #[wasm_bindgen]
+    pub async fn render_tile_f32_view_with_handle(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<WasmTileView, JsValue> {
+        let bytes = engine()
+            .render_tile_f32_with_handle(&url, z, x, y, handle)
+            .await
+            .map_err(to_js_error)?;
+        Ok(WasmTileView::new_f32(bytes))
+    }
+
+    /// Cancelable zero-copy variant of [`render_tile_f32_view_with_handle`] keyed by `request_id`
+    /// (`#1323`, `#1664`).
+    #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileView>")]
+    pub fn render_tile_f32_view_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        let eng = engine();
+        start_cancelable_view(request_id, BatchTileFormat::F32, 256, 256, async move {
+            eng.render_tile_f32_with_handle(&url, z, x, y, handle).await
+        })
+    }
+
+    /// Render a batch of packed `[z0, x0, y0, z1, x1, y1, ...]` viewport tiles using a compiled
+    /// option handle and format (`"png"`, `"rgba"`, or `"f32"`), returning a single pinned
+    /// [`WasmTileBatch`] (`#1323`).
+    ///
+    /// Snapshots `coords` synchronously before returning the `Promise` so caller-side mutations
+    /// to the `Uint32Array` after calling this function never alter the in-flight batch.
+    #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileBatch>")]
+    pub fn render_tiles_batch_with_handle(
+        url: String,
+        coords: js_sys::Uint32Array,
+        handle: u32,
+        format: String,
+    ) -> js_sys::Promise {
+        let parsed_inputs =
+            snapshot_js_tile_coords(&coords).and_then(|c| Ok((c, BatchTileFormat::parse(&format)?)));
+        let eng = engine();
+        future_to_promise(async move {
+            let (triples, fmt) = parsed_inputs.map_err(to_js_error)?;
+            let batch = eng
+                .render_tiles_batch_with_handle(&url, &triples, handle, fmt)
+                .await
+                .map_err(to_js_error)?;
+            Ok(JsValue::from(batch))
+        })
+    }
+
+    /// Cancelable variant of [`render_tiles_batch_with_handle`] keyed by `request_id` (`#1323`,
+    /// `#1664`).
+    ///
+    /// Synchronously snapshots `coords` before yielding and registers `request_id` so
+    /// `cancel_render(request_id)` aborts all in-flight batch tile futures and rejects with
+    /// `AbortError` (`code = "ABORTED"`).
+    #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileBatch>")]
+    pub fn render_tiles_batch_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        coords: js_sys::Uint32Array,
+        handle: u32,
+        format: String,
+    ) -> js_sys::Promise {
+        let parsed_inputs =
+            snapshot_js_tile_coords(&coords).and_then(|c| Ok((c, BatchTileFormat::parse(&format)?)));
+        let eng = engine();
+        start_cancelable_js(request_id, async move {
+            let (triples, fmt) = parsed_inputs.map_err(to_js_error)?;
+            let batch = eng
+                .render_tiles_batch_with_handle(&url, &triples, handle, fmt)
+                .await
+                .map_err(to_js_error)?;
+            Ok(JsValue::from(batch))
         })
     }
 
@@ -640,6 +888,7 @@ mod browser_bindings {
                 y,
                 options: ZarrOptions::Handle(handle),
                 rgba: false,
+                as_view: false,
             },
         )
         .await
@@ -668,6 +917,7 @@ mod browser_bindings {
                     y,
                     options: ZarrOptions::Handle(handle),
                     rgba: false,
+                    as_view: false,
                 },
             ),
         )
@@ -692,6 +942,7 @@ mod browser_bindings {
                 y,
                 options: ZarrOptions::Json(options_json),
                 rgba: true,
+                as_view: false,
             },
         )
         .await
@@ -718,6 +969,7 @@ mod browser_bindings {
                 y,
                 options: ZarrOptions::Handle(handle),
                 rgba: true,
+                as_view: false,
             },
         )
         .await
@@ -746,6 +998,164 @@ mod browser_bindings {
                     y,
                     options: ZarrOptions::Handle(handle),
                     rgba: true,
+                    as_view: false,
+                },
+            ),
+        )
+    }
+
+    /// Zero-copy variant of [`render_zarr_tile_with_handle`] returning a pinned [`WasmTileView`]
+    /// (`#1323`).
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileView>")]
+    pub fn render_zarr_tile_view_with_handle(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        future_to_promise(feature_ops::zarr_op(
+            engine(),
+            url,
+            ZarrOp::Tile {
+                z,
+                x,
+                y,
+                options: ZarrOptions::Handle(handle),
+                rgba: false,
+                as_view: true,
+            },
+        ))
+    }
+
+    /// Cancelable zero-copy variant of [`render_zarr_tile_view_with_handle`] keyed by `request_id`
+    /// (`#1323`, `#1664`).
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileView>")]
+    pub fn render_zarr_tile_view_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        start_cancelable_js(
+            request_id,
+            feature_ops::zarr_op(
+                engine(),
+                url,
+                ZarrOp::Tile {
+                    z,
+                    x,
+                    y,
+                    options: ZarrOptions::Handle(handle),
+                    rgba: false,
+                    as_view: true,
+                },
+            ),
+        )
+    }
+
+    /// Zero-copy variant of [`render_zarr_tile_rgba_with_handle`] returning a pinned
+    /// [`WasmTileView`] (`262,144` bytes) (`#1323`).
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileView>")]
+    pub fn render_zarr_tile_rgba_view_with_handle(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        future_to_promise(feature_ops::zarr_op(
+            engine(),
+            url,
+            ZarrOp::Tile {
+                z,
+                x,
+                y,
+                options: ZarrOptions::Handle(handle),
+                rgba: true,
+                as_view: true,
+            },
+        ))
+    }
+
+    /// Cancelable zero-copy variant of [`render_zarr_tile_rgba_view_with_handle`] keyed by
+    /// `request_id` (`#1323`, `#1664`).
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileView>")]
+    pub fn render_zarr_tile_rgba_view_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        start_cancelable_js(
+            request_id,
+            feature_ops::zarr_op(
+                engine(),
+                url,
+                ZarrOp::Tile {
+                    z,
+                    x,
+                    y,
+                    options: ZarrOptions::Handle(handle),
+                    rgba: true,
+                    as_view: true,
+                },
+            ),
+        )
+    }
+
+    /// Render a batch of packed `[z0, x0, y0, z1, x1, y1, ...]` Zarr viewport tiles using a
+    /// compiled Zarr option handle and format (`"png"`, `"rgba"`, or `"f32"`), returning a single
+    /// pinned [`WasmTileBatch`] (`#1323`).
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileBatch>")]
+    pub fn render_zarr_tiles_batch_with_handle(
+        url: String,
+        coords: js_sys::Uint32Array,
+        handle: u32,
+        format: String,
+    ) -> js_sys::Promise {
+        let parsed_inputs =
+            snapshot_js_tile_coords(&coords).and_then(|c| Ok((c, BatchTileFormat::parse(&format)?)));
+        future_to_promise(feature_ops::zarr_op(
+            engine(),
+            url,
+            ZarrOp::Batch {
+                parsed_inputs,
+                handle,
+            },
+        ))
+    }
+
+    /// Cancelable variant of [`render_zarr_tiles_batch_with_handle`] keyed by `request_id`
+    /// (`#1323`, `#1664`).
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<WasmTileBatch>")]
+    pub fn render_zarr_tiles_batch_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        coords: js_sys::Uint32Array,
+        handle: u32,
+        format: String,
+    ) -> js_sys::Promise {
+        let parsed_inputs =
+            snapshot_js_tile_coords(&coords).and_then(|c| Ok((c, BatchTileFormat::parse(&format)?)));
+        start_cancelable_js(
+            request_id,
+            feature_ops::zarr_op(
+                engine(),
+                url,
+                ZarrOp::Batch {
+                    parsed_inputs,
+                    handle,
                 },
             ),
         )
@@ -857,6 +1267,11 @@ mod browser_bindings {
             y: u32,
             options: ZarrOptions,
             rgba: bool,
+            as_view: bool,
+        },
+        Batch {
+            parsed_inputs: Result<(Vec<[u32; 3]>, BatchTileFormat), WasmError>,
+            handle: u32,
         },
     }
     #[cfg(feature = "export-cog")]
@@ -910,18 +1325,27 @@ pub use browser_bindings::{
     WasmCacheStatsJs, block_cache_bytes, cache_stats, cancel_render, clear_caches,
     colorize_f32_tile_png, colorize_f32_tile_rgba, compile_render_options,
     drop_render_options, open_cog, register_local_cog, register_local_file, render_tile,
-    render_tile_f32_with_handle_cancelable, render_tile_rgba, render_tile_rgba_with_handle,
-    render_tile_rgba_with_handle_cancelable, render_tile_with_handle,
-    render_tile_with_handle_cancelable, set_block_cache_bytes,
+    render_tile_f32_view_with_handle, render_tile_f32_view_with_handle_cancelable,
+    render_tile_f32_with_handle_cancelable, render_tile_rgba,
+    render_tile_rgba_view_with_handle, render_tile_rgba_view_with_handle_cancelable,
+    render_tile_rgba_with_handle, render_tile_rgba_with_handle_cancelable,
+    render_tile_strip_rgba_view_with_handle_cancelable,
+    render_tile_strip_rgba_with_handle_cancelable, render_tile_view_with_handle,
+    render_tile_view_with_handle_cancelable, render_tile_with_handle,
+    render_tile_with_handle_cancelable, render_tiles_batch_with_handle,
+    render_tiles_batch_with_handle_cancelable, set_block_cache_bytes,
     set_cog_latest_ttl_ms, set_compressed_range_cache_bytes, set_range_coalescer_config,
     set_range_coalescer_streaming,
 };
 #[cfg(all(target_arch = "wasm32", feature = "zarr"))]
 pub use browser_bindings::{
     compile_zarr_options, drop_zarr_options, open_zarr, render_zarr_tile,
-    render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle,
-    render_zarr_tile_rgba_with_handle_cancelable, render_zarr_tile_with_handle,
-    render_zarr_tile_with_handle_cancelable, set_zarr_latest_ttl_ms,
+    render_zarr_tile_rgba, render_zarr_tile_rgba_view_with_handle,
+    render_zarr_tile_rgba_view_with_handle_cancelable, render_zarr_tile_rgba_with_handle,
+    render_zarr_tile_rgba_with_handle_cancelable, render_zarr_tile_view_with_handle,
+    render_zarr_tile_view_with_handle_cancelable, render_zarr_tile_with_handle,
+    render_zarr_tile_with_handle_cancelable, render_zarr_tiles_batch_with_handle,
+    render_zarr_tiles_batch_with_handle_cancelable, set_zarr_latest_ttl_ms,
 };
 #[cfg(all(target_arch = "wasm32", feature = "export-cog"))]
 pub use browser_bindings::{encode_cog, export_cog, export_cog_cancelable};

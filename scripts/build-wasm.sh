@@ -213,13 +213,26 @@ JS
   cat >> "$out_dir/cogzilla.js" <<'JS'
 
 let selectedBindings;
-const lazy = (name) => async (...args) => {
-  const bindings = await (selectedBindings ??= loadBindings().catch((e) => {
-    selectedBindings = undefined;
-    throw e;
-  }));
-  await bindings.default();
-  return bindings[name](...args);
+// Synchronously snapshot packed [z, x, y] coordinate Uint32Arrays (<= MAX_BATCH_TILES * 3) on
+// batched tile render entrypoints before awaiting dynamic WASM module initialization (#1323).
+const MAX_BATCH_COORD_WORDS = 256 * 3;
+const isUint32Coords = (a) =>
+  ArrayBuffer.isView(a) && Object.prototype.toString.call(a) === '[object Uint32Array]';
+const lazy = (name) => {
+  const snapshotCoords = name.includes('_tiles_batch_');
+  return async (...args) => {
+    const safeArgs = snapshotCoords
+      ? args.map((a) =>
+          isUint32Coords(a) && a.length <= MAX_BATCH_COORD_WORDS ? new Uint32Array(a) : a
+        )
+      : args;
+    const bindings = await (selectedBindings ??= loadBindings().catch((e) => {
+      selectedBindings = undefined;
+      throw e;
+    }));
+    await bindings.default();
+    return bindings[name](...safeArgs);
+  };
 };
 JS
   cat > "$out_dir/cogzilla.d.ts" <<'TS'
@@ -233,6 +246,10 @@ TS
       [ "$name" != initSync ] || continue
       printf "export const %s = lazy('%s');\n" "$name" "$name" >> "$out_dir/cogzilla.js"
       printf 'export const %s: Lazy<typeof bindings.%s>;\n' "$name" "$name" >> "$out_dir/cogzilla.d.ts"
+    done
+  sed -n 's/^export class \([a-zA-Z_][a-zA-Z0-9_]*\)[ {].*/\1/p' "$out_dir/cogzilla_wasm.d.ts" |
+    while IFS= read -r cls; do
+      printf "export type { %s } from './cogzilla_wasm.js';\n" "$cls" >> "$out_dir/cogzilla.d.ts"
     done
 
   local wasm_out="$out_dir/cogzilla_wasm_bg.wasm"

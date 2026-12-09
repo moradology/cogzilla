@@ -913,3 +913,58 @@ async fn register_local_cog_overwrite_evicts_superseded_opened_cog_and_blocks() 
         );
     }
 }
+
+#[tokio::test]
+async fn batch_render_revalidates_warm_no_store_cog_once_and_caches_compiled_base_plans() {
+    use crate::batch::BatchTileFormat;
+
+    let url = "https://example.test/batch_no_store_1323.tif";
+    let store = WasmByteStore::new();
+    store.set_remote_headers(url, "no-store", true);
+    store.insert_remote(url, remote_cog_fixture(512, 42));
+
+    let engine = WasmEngine::new(store);
+    let handle = engine
+        .compile_render_options(RenderOptions {
+            rescale: Some([0.0, 255.0]),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut coords = Vec::with_capacity(16);
+    for y in 0..4_u32 {
+        for x in 0..4_u32 {
+            coords.push([2, x, y]);
+        }
+    }
+
+    let warm = engine
+        .render_tiles_batch_with_handle(url, &coords, handle, BatchTileFormat::Rgba)
+        .await
+        .unwrap();
+    assert_eq!(warm.ok_count(), 16);
+
+    // Confirm base_plans memoized `(band_count=1, asset_count=1)` on the compiled handle.
+    engine.with_tables(|t| {
+        let entry = t.compiled_render_opts.get(&handle).unwrap();
+        let plans = entry.base_plans.read().unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].0, (1, 1));
+    });
+
+    // Warm repeat of 16 tiles on a `no-store` COG opens CogReader ONCE -> 1-byte probe total!
+    let before = engine.cache_stats();
+    let repeat = engine
+        .render_tiles_batch_with_handle(url, &coords, handle, BatchTileFormat::Rgba)
+        .await
+        .unwrap();
+    let after = engine.cache_stats();
+    assert_eq!(repeat.ok_count(), 16);
+    assert_eq!(
+        after.remote_bytes_fetched - before.remote_bytes_fetched,
+        1,
+        "16-tile warm no-store batch must issue 1 revalidation byte probe, not 16"
+    );
+    assert_eq!(after.cache_misses, before.cache_misses);
+    assert_eq!(after.tiles_rendered - before.tiles_rendered, 16);
+}
