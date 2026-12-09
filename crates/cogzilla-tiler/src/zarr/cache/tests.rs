@@ -14,15 +14,105 @@ fn test_cached_store(
     revision: ZarrSourceRevision,
     stamp: u64,
 ) -> CachedZarrStore {
-    CachedZarrStore {
-        hierarchy,
-        virtual_store: None,
-        parquet_revalidator: None,
-        revision,
-        geo_cache: Arc::new(ZarrGeoCache::default()),
-        fetched_at: Timestamp::now(),
-        last_used: AtomicU64::new(stamp),
+    let source = match revision {
+        ZarrSourceRevision::Icechunk {
+            snapshot_id,
+            config_digest,
+        } => CachedSource::Icechunk {
+            store: Arc::new(cogzilla_zarr::MemoryStore::new()),
+            snapshot_id,
+            config_digest,
+        },
+        ZarrSourceRevision::Mutable {
+            root,
+            data_generation,
+        } => CachedSource::Mutable {
+            root,
+            data_generation,
+        },
+        ZarrSourceRevision::Root(root) => CachedSource::LocalRoot(root),
+        other => unimplemented!("test_cached_store: {other:?}"),
+    };
+    CachedZarrStore::new(hierarchy, source, stamp)
+}
+
+struct FakeRevalidator(std::sync::atomic::AtomicU64);
+
+impl ParquetRefsRevalidator for FakeRevalidator {
+    fn revalidate_refs<'a>(&'a self) -> BoxFuture<'a, bool> {
+        Box::pin(async { true })
     }
+    fn refs_generation(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn remote_root(v: &str) -> ZarrRootRevision {
+    ZarrRootRevision::Remote {
+        object: RootObject::ZarrJson,
+        validator: Arc::from(v),
+    }
+}
+
+#[test]
+fn on_ttl_expiry_rotates_geo_cache_only_for_mutable_sources() {
+    let mut mutable = test_cached_store(
+        empty_v3_hierarchy(),
+        ZarrSourceRevision::Mutable {
+            root: remote_root("v1"),
+            data_generation: DataGeneration(1),
+        },
+        1,
+    );
+    let (rev0, geo0) = (mutable.revision(), Arc::clone(mutable.geo_cache()));
+    assert!(mutable.on_ttl_expiry());
+    assert_ne!(mutable.revision(), rev0);
+    assert_eq!(mutable.root(), rev0.root());
+    assert!(!Arc::ptr_eq(mutable.geo_cache(), &geo0));
+
+    let mut local = test_cached_store(
+        empty_v3_hierarchy(),
+        ZarrSourceRevision::Root(ZarrRootRevision::Local {
+            validator: Arc::from("fs:1"),
+        }),
+        1,
+    );
+    let (rev0, geo0) = (local.revision(), Arc::clone(local.geo_cache()));
+    assert!(!local.on_ttl_expiry());
+    assert_eq!(local.revision(), rev0);
+    assert!(Arc::ptr_eq(local.geo_cache(), &geo0));
+}
+
+#[test]
+fn on_refs_revalidated_rotates_geo_cache_iff_refs_generation_moves() {
+    let fake = Arc::new(FakeRevalidator(std::sync::atomic::AtomicU64::new(1)));
+    let reval: Arc<dyn ParquetRefsRevalidator> = fake.clone();
+    let store: Arc<dyn cogzilla_zarr::ZarrStore> = Arc::new(cogzilla_zarr::MemoryStore::new());
+    let mut entry = CachedZarrStore::new(
+        empty_v3_hierarchy(),
+        CachedSource::virtual_over_root(store, Some(Arc::clone(&reval)), remote_root("v1")),
+        1,
+    );
+    let geo0 = Arc::clone(entry.geo_cache());
+    assert!(!entry.on_refs_revalidated(&reval), "unchanged generation must not rotate");
+    assert!(Arc::ptr_eq(entry.geo_cache(), &geo0));
+
+    let other: Arc<dyn ParquetRefsRevalidator> =
+        Arc::new(FakeRevalidator(std::sync::atomic::AtomicU64::new(9)));
+    assert!(!entry.on_refs_revalidated(&other), "foreign revalidator must be ignored");
+    assert!(Arc::ptr_eq(entry.geo_cache(), &geo0));
+
+    fake.0.store(2, Ordering::Relaxed);
+    assert!(entry.on_refs_revalidated(&reval));
+    assert_eq!(
+        entry.revision(),
+        ZarrSourceRevision::ParquetRefs {
+            root: remote_root("v1"),
+            refs_generation: cogzilla_zarr::RefsGeneration(2),
+        }
+    );
+    assert!(!Arc::ptr_eq(entry.geo_cache(), &geo0));
+    assert!(!entry.on_ttl_expiry(), "TTL renewal never moves a Parquet revision");
 }
 
 #[test]
@@ -374,7 +464,7 @@ fn hierarchy_cache_pre_clear_insert_if_epoch_cannot_overwrite_v2_1663() {
     // Late v1 attempts to publish with its stale epoch -> rejected, v2 preserved.
     assert!(!hc.insert_if_epoch(epoch_v1, "https://example.com/a.zarr".into(), mk_entry("v1"), 16));
     let got = hc
-        .get_if("https://example.com/a.zarr", |e| Some(e.revision.clone()))
+        .get_if("https://example.com/a.zarr", |e| Some(e.revision()))
         .unwrap();
     assert_eq!(got, mk_rev("v2"));
 }
