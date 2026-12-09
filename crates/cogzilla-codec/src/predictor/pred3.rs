@@ -949,137 +949,11 @@ pub(crate) fn reconstruct_complex_float_impl(
 }
 
 // ============================================================================
-// Forward Predictor 3 Encoders (NEON / AVX2 + Scalar)
+// Forward Predictor 3 encoders (delegated to `tiff-predictor`)
 // ============================================================================
 
-#[inline(always)]
-fn diff_bytes_from(src: &[u8], dst: &mut [u8], stride: usize) {
-    let len = src.len();
-    debug_assert_eq!(len, dst.len());
-    let head = stride.min(len);
-    dst[..head].copy_from_slice(&src[..head]);
-    let mut i = head;
-    #[cfg(target_arch = "aarch64")]
-    {
-        use std::arch::aarch64::*;
-        while i + 16 <= len {
-            // SAFETY: NEON is mandatory on `aarch64`; `i >= stride` and `i + 16 <= len == dst.len()`
-            // guarantee 16 readable bytes at `src.as_ptr().add(i)` and `src.as_ptr().add(i - stride)`
-            // and 16 writable bytes at `dst.as_mut_ptr().add(i)`.
-            unsafe {
-                let a = vld1q_u8(src.as_ptr().add(i));
-                let b = vld1q_u8(src.as_ptr().add(i - stride));
-                vst1q_u8(dst.as_mut_ptr().add(i), vsubq_u8(a, b));
-            }
-            i += 16;
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 availability verified above; `*i >= stride` and `src.len() == dst.len()`.
-        unsafe { diff_bytes_from_avx2_tail(src, dst, stride, &mut i) };
-    }
-    while i < len {
-        dst[i] = src[i].wrapping_sub(src[i - stride]);
-        i += 1;
-    }
-}
-
-/// AVX2 32-byte horizontal byte differencing loop `dst[i] = src[i] - src[i - stride]`.
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")`, ensure `src.len() == dst.len()`,
-/// and ensure `*i >= stride`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn diff_bytes_from_avx2_tail(src: &[u8], dst: &mut [u8], stride: usize, i: &mut usize) {
-    use std::arch::x86_64::*;
-    let len = src.len();
-    while *i + 32 <= len {
-        // SAFETY: `*i + 32 <= len` guarantees 32 readable bytes at `src.as_ptr().add(*i)`.
-        let a = unsafe { _mm256_loadu_si256(src.as_ptr().add(*i) as *const __m256i) };
-        // SAFETY: `*i >= stride` and `*i + 32 <= len` guarantee 32 readable bytes at `src.as_ptr().add(*i - stride)`.
-        let b = unsafe { _mm256_loadu_si256(src.as_ptr().add(*i - stride) as *const __m256i) };
-        // SAFETY: `*i + 32 <= len == dst.len()` guarantees 32 writable bytes at `dst.as_mut_ptr().add(*i)`.
-        unsafe {
-            _mm256_storeu_si256(
-                dst.as_mut_ptr().add(*i) as *mut __m256i,
-                _mm256_sub_epi8(a, b),
-            );
-        }
-        *i += 32;
-    }
-}
-
-/// AVX2/SSSE3 4-plane MSB-first byte shuffle for little-endian `f32` rows.
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")` and ensure `src.len() >= samples_per_row * 4`
-/// and `shuffled.len() >= samples_per_row * 4`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn shuffle_f32_row_avx2(src: &[u8], shuffled: &mut [u8], samples_per_row: usize) {
-    use std::arch::x86_64::*;
-    // 4-lane byte transpose per 16 samples using 4x4 SSE unpacks.
-    let mut i = 0usize;
-    let p0 = shuffled.as_mut_ptr();
-    // SAFETY: Caller guarantees `shuffled.len() >= samples_per_row * 4`, so `p1`, `p2`, `p3` stay within `shuffled`.
-    let p1 = unsafe { p0.add(samples_per_row) };
-    // SAFETY: Caller guarantees `shuffled.len() >= samples_per_row * 4`.
-    let p2 = unsafe { p0.add(2 * samples_per_row) };
-    // SAFETY: Caller guarantees `shuffled.len() >= samples_per_row * 4`.
-    let p3 = unsafe { p0.add(3 * samples_per_row) };
-    let sptr = src.as_ptr();
-    while i + 16 <= samples_per_row {
-        // Load 16 f32s = 64 bytes as 4x 16-byte vectors (each holding 4 f32s).
-        // SAFETY: `i + 16 <= samples_per_row` and `src.len() >= samples_per_row * 4` guarantee 64 readable bytes at `sptr.add(i * 4)`.
-        let r0 = unsafe { _mm_loadu_si128(sptr.add(i * 4) as *const __m128i) };
-        // SAFETY: `i * 4 + 32 <= samples_per_row * 4 <= src.len()`.
-        let r1 = unsafe { _mm_loadu_si128(sptr.add(i * 4 + 16) as *const __m128i) };
-        // SAFETY: `i * 4 + 48 <= samples_per_row * 4 <= src.len()`.
-        let r2 = unsafe { _mm_loadu_si128(sptr.add(i * 4 + 32) as *const __m128i) };
-        // SAFETY: `i * 4 + 64 <= samples_per_row * 4 <= src.len()`.
-        let r3 = unsafe { _mm_loadu_si128(sptr.add(i * 4 + 48) as *const __m128i) };
-
-        let shuf = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
-        let a0 = _mm_shuffle_epi8(r0, shuf);
-        let a1 = _mm_shuffle_epi8(r1, shuf);
-        let a2 = _mm_shuffle_epi8(r2, shuf);
-        let a3 = _mm_shuffle_epi8(r3, shuf);
-
-        let lo01 = _mm_unpacklo_epi32(a0, a1); // [b0:0..7, b1:0..7]
-        let lo23 = _mm_unpacklo_epi32(a2, a3); // [b0:8..15, b1:8..15]
-        let hi01 = _mm_unpackhi_epi32(a0, a1); // [b2:0..7, b3:0..7]
-        let hi23 = _mm_unpackhi_epi32(a2, a3); // [b2:8..15, b3:8..15]
-
-        let lsb = _mm_unpacklo_epi64(lo01, lo23); // b0 (LSB)
-        let b1 = _mm_unpackhi_epi64(lo01, lo23);
-        let b2 = _mm_unpacklo_epi64(hi01, hi23);
-        let msb = _mm_unpackhi_epi64(hi01, hi23); // b3 (MSB)
-
-        // SAFETY: `i + 16 <= samples_per_row` guarantees 16 writable bytes at `p{0..3}.add(i)`.
-        unsafe {
-            _mm_storeu_si128(p0.add(i) as *mut __m128i, msb);
-            _mm_storeu_si128(p1.add(i) as *mut __m128i, b2);
-            _mm_storeu_si128(p2.add(i) as *mut __m128i, b1);
-            _mm_storeu_si128(p3.add(i) as *mut __m128i, lsb);
-        }
-        i += 16;
-    }
-    shuffle_f32_row_scalar(src, shuffled, samples_per_row, i);
-}
-
-#[inline(always)]
-fn shuffle_f32_row_scalar(src: &[u8], shuffled: &mut [u8], samples_per_row: usize, start: usize) {
-    for i in start..samples_per_row {
-        shuffled[i] = src[i * 4 + 3];
-        shuffled[samples_per_row + i] = src[i * 4 + 2];
-        shuffled[2 * samples_per_row + i] = src[i * 4 + 1];
-        shuffled[3 * samples_per_row + i] = src[i * 4];
-    }
-}
-
-fn encode_predictor3_le_impl<const B: usize>(
+fn encode_predictor3_le(
+    bytes_per_sample: usize,
     buf: &mut [u8],
     tile_w: u32,
     tile_h: u32,
@@ -1090,70 +964,10 @@ fn encode_predictor3_le_impl<const B: usize>(
             "encode_predictor3: bands_in_tile must be >= 1".into(),
         ));
     }
-    let (_, samples_per_row, row_bytes) =
-        validate_tile_buf(buf.len(), tile_w, tile_h, bands_in_tile, B)?;
-    if row_bytes == 0 || tile_h == 0 {
-        return Ok(());
-    }
-
-    let mut stack_buf = [0u8; 16384];
-    let mut heap_buf = if row_bytes > stack_buf.len() {
-        vec![0u8; row_bytes]
-    } else {
-        Vec::new()
-    };
-    let shuffled = if row_bytes > stack_buf.len() {
-        &mut heap_buf[..row_bytes]
-    } else {
-        &mut stack_buf[..row_bytes]
-    };
-
-    #[cfg(target_arch = "x86_64")]
-    let has_avx2 = std::is_x86_feature_detected!("avx2");
-
-    for y in 0..tile_h as usize {
-        let row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
-        if B == 4 {
-            #[cfg(target_arch = "aarch64")]
-            {
-                use std::arch::aarch64::*;
-                let mut i = 0usize;
-                let sp = row.as_ptr();
-                let dp = shuffled.as_mut_ptr();
-                while i + 16 <= samples_per_row {
-                    // SAFETY: NEON is mandatory on `aarch64`; `row.len() == shuffled.len() == samples_per_row * 4`
-                    // and `i + 16 <= samples_per_row` guarantee 64 readable bytes at `sp.add(i * 4)`
-                    // and 16 writable bytes in each of the 4 byte planes of `shuffled`.
-                    unsafe {
-                        let v = vld4q_u8(sp.add(i * 4));
-                        vst1q_u8(dp.add(i), v.3);
-                        vst1q_u8(dp.add(samples_per_row + i), v.2);
-                        vst1q_u8(dp.add(2 * samples_per_row + i), v.1);
-                        vst1q_u8(dp.add(3 * samples_per_row + i), v.0);
-                    }
-                    i += 16;
-                }
-                shuffle_f32_row_scalar(row, shuffled, samples_per_row, i);
-            }
-            #[cfg(target_arch = "x86_64")]
-            if has_avx2 {
-                // SAFETY: AVX2 availability verified above; `row.len() == shuffled.len() == samples_per_row * 4`.
-                unsafe { shuffle_f32_row_avx2(row, shuffled, samples_per_row) };
-            } else {
-                shuffle_f32_row_scalar(row, shuffled, samples_per_row, 0);
-            }
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-            shuffle_f32_row_scalar(row, shuffled, samples_per_row, 0);
-        } else {
-            for i in 0..samples_per_row {
-                for k in 0..B {
-                    shuffled[k * samples_per_row + i] = row[i * B + (B - 1 - k)];
-                }
-            }
-        }
-        diff_bytes_from(shuffled, row, bands_in_tile);
-    }
-    Ok(())
+    validate_tile_buf(buf.len(), tile_w, tile_h, bands_in_tile, bytes_per_sample)?;
+    let layout = tiff_predictor::TileLayout::new(tile_w as usize, tile_h as usize, bands_in_tile);
+    tiff_predictor::predictor3::encode_in_place(buf, layout, bytes_per_sample)
+        .map_err(|e| CodecError::Unsupported(format!("encode_predictor3: {e}")))
 }
 
 /// Apply TIFF Technical Note 3 floating-point Predictor 3 (MSB-first 4-plane byte shuffle +
@@ -1164,7 +978,7 @@ pub fn encode_predictor3_f32(
     tile_h: u32,
     bands_in_tile: usize,
 ) -> Result<(), CodecError> {
-    encode_predictor3_le_impl::<4>(buf, tile_w, tile_h, bands_in_tile)
+    encode_predictor3_le(4, buf, tile_w, tile_h, bands_in_tile)
 }
 
 /// Apply TIFF Technical Note 3 floating-point Predictor 3 (MSB-first 8-plane byte shuffle +
@@ -1175,7 +989,7 @@ pub fn encode_predictor3_f64(
     tile_h: u32,
     bands_in_tile: usize,
 ) -> Result<(), CodecError> {
-    encode_predictor3_le_impl::<8>(buf, tile_w, tile_h, bands_in_tile)
+    encode_predictor3_le(8, buf, tile_w, tile_h, bands_in_tile)
 }
 
 /// Apply TIFF Technical Note 3 floating-point Predictor 3 (MSB-first 2-plane byte shuffle +
@@ -1186,7 +1000,7 @@ pub fn encode_predictor3_f16(
     tile_h: u32,
     bands_in_tile: usize,
 ) -> Result<(), CodecError> {
-    encode_predictor3_le_impl::<2>(buf, tile_w, tile_h, bands_in_tile)
+    encode_predictor3_le(2, buf, tile_w, tile_h, bands_in_tile)
 }
 
 #[cfg(test)]

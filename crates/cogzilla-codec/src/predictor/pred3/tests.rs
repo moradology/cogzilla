@@ -93,50 +93,6 @@ fn build_f32_planes(vals: &[f32]) -> [Vec<u8>; 4] {
     [p0, p1, p2, p3]
 }
 
-#[test]
-fn diff_bytes_from_matches_scalar_across_strides_and_lengths() {
-    for stride in [1usize, 2, 3, 4] {
-        for len in [0usize, 1, 2, 3, 4, 15, 16, 17, 31, 32, 33, 65] {
-            let src: Vec<u8> = (0..len)
-                .map(|i| ((i.wrapping_mul(59) ^ (i >> 2) ^ 0x7E) & 0xFF) as u8)
-                .collect();
-            let mut got = vec![0u8; len];
-            diff_bytes_from(&src, &mut got, stride);
-
-            let mut exp = src.clone();
-            for i in stride..len {
-                exp[i] = src[i].wrapping_sub(src[i - stride]);
-            }
-            assert_eq!(got, exp, "diff_bytes_from stride={stride} len={len}");
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn shuffle_f32_row_avx2_matches_scalar() {
-    if !std::is_x86_feature_detected!("avx2") {
-        return;
-    }
-    for samples in [0usize, 1, 15, 16, 17, 31, 32, 33, 65] {
-        let src: Vec<u8> = (0..samples * 4)
-            .map(|i| ((i.wrapping_mul(37) ^ (i >> 1)) & 0xFF) as u8)
-            .collect();
-        let mut got = vec![0u8; samples * 4];
-        // SAFETY: AVX2 availability verified above; both slices have length `samples * 4`.
-        unsafe { shuffle_f32_row_avx2(&src, &mut got, samples) };
-
-        let mut exp = vec![0u8; samples * 4];
-        for i in 0..samples {
-            exp[i] = src[i * 4 + 3];
-            exp[samples + i] = src[i * 4 + 2];
-            exp[2 * samples + i] = src[i * 4 + 1];
-            exp[3 * samples + i] = src[i * 4];
-        }
-        assert_eq!(got, exp, "shuffle_f32_row_avx2 samples={samples}");
-    }
-}
-
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[test]
 fn simd_unshuffle_stride1_and_stride3_match_scalar_across_widths_and_nodata() {

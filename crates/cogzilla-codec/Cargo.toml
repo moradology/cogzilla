@@ -32,6 +32,7 @@ lerc = ["dep:lerc-core", "dep:lerc-reader"]
 cogzilla-raster.workspace = true
 cogzilla-rt.workspace = true
 crc32fast.workspace = true
+tiff-predictor.workspace = true
 thiserror.workspace = true
 brotli = { workspace = true, optional = true }
 zune-jpeg = { workspace = true, optional = true }

@@ -789,6 +789,7 @@ dependencies = [
  "proptest",
  "ruzstd 0.9.1",
  "thiserror 2.0.21",
+ "tiff-predictor",
  "zstd-sys",
  "zune-jpeg",
 ]
@@ -4217,6 +4218,11 @@ checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
 ]
+
+[[package]]
+name = "tiff-predictor"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/tiff-predictor.git?branch=main#71b204b3261ae55ff97da9df5d17c17f67943b21"
 
 [[package]]
 name = "time"
