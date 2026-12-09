@@ -1,18 +1,8 @@
-//! Multi-grid PROJ GeoTIFF (GTG) layouts (#789): every grid IFD, whether chained from the
-//! header or nested through `SubIFDs` (tag 330), parsed as its own single-image index.
-//!
-//! Unlike [`super::parse_cog`], nothing here treats later IFDs as overviews: each grid keeps
-//! its own geotransform, GeoKeys, and `GDAL_METADATA`, and nesting is reported via `parent`.
+//! Multi-grid PROJ GeoTIFF (GTG) layouts (#789), parsed by `cog-header` and converted to
+//! cogzilla's typed [`CogIndex`].
 
-use super::{
-    Backing, CogParseState, finalize_cog_index, finalize_single_ifd, decode_ifd_tags,
-    parse_ifd_entries, parse_tiff_header,
-};
-use crate::tags::TAG_SUB_IFDS;
+use crate::convert::{cog_index, tiff_error};
 use crate::types::{CogIndex, TiffError};
-
-/// Upper bound on grid IFDs in one file (chained plus nested).
-const MAX_GRID_IFDS: usize = 4096;
 
 /// One grid image of a GTG file.
 #[derive(Debug, Clone)]
@@ -32,51 +22,13 @@ pub struct GridIfd {
 /// Returns [`TiffError::NeedMoreBytes`] when `bytes` stops short of the metadata, so callers
 /// reading over a network can retry with a longer prefix.
 pub fn parse_grid_ifds(bytes: &[u8]) -> Result<Vec<GridIfd>, TiffError> {
-    let header = parse_tiff_header(Backing::Contiguous(bytes))?;
-    let reader = header.reader;
-    let mut out: Vec<GridIfd> = Vec::new();
-    let mut visited: Vec<u64> = Vec::new();
-    // (ifd offset, parent, follow the next-IFD chain)
-    let mut stack: Vec<(u64, Option<usize>, bool)> = vec![(header.first_ifd, None, true)];
-    while let Some((offset, parent, chain)) = stack.pop() {
-        if offset == 0 {
-            continue;
-        }
-        if visited.contains(&offset) {
-            return Err(TiffError::Corrupt("cyclic IFD chain"));
-        }
-        if visited.len() >= MAX_GRID_IFDS {
-            return Err(TiffError::Corrupt("too many grid IFDs"));
-        }
-        visited.push(offset);
-        let (entries, next) = parse_ifd_entries(&reader, offset, header.is_bigtiff)?;
-        let sub_ifds: Vec<u64> = match entries.iter().find(|e| e.tag == TAG_SUB_IFDS) {
-            Some(e) => e.read_typed_vec::<u64>(&reader)?,
-            None => Vec::new(),
-        };
-        // Chained siblings come after this grid's subtree.
-        if chain {
-            stack.push((next, parent, true));
-        }
-        let mut state = CogParseState::new();
-        let raw = decode_ifd_tags(&reader, &entries, &mut state, true, None)?;
-        if raw.subfile_type & 5 != 0 {
-            continue;
-        }
-        let gdal_metadata = raw.gdal_metadata_xml.clone();
-        finalize_single_ifd(reader.bo, offset, raw, &mut state)?;
-        let index = finalize_cog_index(reader.bo, header.is_bigtiff, offset, state)?;
-        let me = out.len();
-        out.push(GridIfd { index, gdal_metadata, parent });
-        for &sub in sub_ifds.iter().rev() {
-            stack.push((sub, Some(me), false));
-        }
-    }
-    if out.is_empty() {
-        return Err(TiffError::Corrupt("no grid IFDs found"));
-    }
-    Ok(out)
+    Ok(cog_header::parse_grid_ifds(bytes)
+        .map_err(tiff_error)?
+        .into_iter()
+        .map(|g| GridIfd {
+            index: cog_index(g.index),
+            gdal_metadata: g.gdal_metadata,
+            parent: g.parent,
+        })
+        .collect())
 }
-
-#[cfg(test)]
-mod tests;

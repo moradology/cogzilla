@@ -52,12 +52,12 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod block;
+mod convert;
 #[cfg(all(any(test, feature = "test-util"), feature = "writer"))]
 pub mod fixture;
 pub mod gcp;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fixture_gtg;
-mod gdal_meta;
 #[cfg(feature = "writer")]
 pub mod geotiff;
 pub mod parser;
@@ -81,3 +81,6 @@ pub use parser::{
 pub use types::{
     CogIndex, ErrorKind, Georef, IfdMeta, MaskIfdMeta, TiffError, TileLocation, photometric_name,
 };
+
+#[cfg(all(test, feature = "writer"))]
+mod parse_decode_tests;

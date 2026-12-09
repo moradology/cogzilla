@@ -676,6 +676,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cog-header"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/cog-header.git?branch=main#1812e916b720566c1d21745d99c89ca72437cae7"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cogmark"
 version = "0.15.0"
 dependencies = [
@@ -1006,6 +1014,7 @@ name = "cogzilla-tiff"
 version = "0.15.0"
 dependencies = [
  "bytes",
+ "cog-header",
  "cogzilla-codec",
  "cogzilla-raster",
  "cogzilla-tiff",
