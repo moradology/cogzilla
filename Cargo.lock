@@ -642,6 +642,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "cmaps"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#960e80767a5012384de749c40c2760173b927314"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -823,6 +831,7 @@ name = "cogzilla-kernel"
 version = "0.15.0"
 dependencies = [
  "bytes",
+ "cmaps",
  "cogzilla-codec",
  "cogzilla-proj",
  "cogzilla-raster",

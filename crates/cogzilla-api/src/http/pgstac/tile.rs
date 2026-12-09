@@ -90,7 +90,7 @@ pub(super) async fn render_non_mercator_tms_tile(
         let query = check_mosaic_query(&pq, pairs)?;
         let custom_lut = pq.custom_colormap_json.as_deref()
             .map(|j| cogzilla_tiler::CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
-            .transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e))?
+            .transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e.to_string()))?
             .flatten();
         let has_expr = pq.expr_raw.is_some();
         let names = renderer_assets(&mut pq, &query)?;

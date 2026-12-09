@@ -287,7 +287,7 @@ impl ParsedQuery {
             .as_deref()
             .map(ColorFormula::parse)
             .transpose()
-            .map_err(TilerError::BadRequest)
+            .map_err(|e| TilerError::BadRequest(e.to_string()))
     }
 
     #[inline]

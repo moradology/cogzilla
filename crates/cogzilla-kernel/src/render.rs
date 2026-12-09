@@ -124,7 +124,7 @@ pub use self::expr::render_expr_vm;
 /// that gives up its index (see `ColormapLut::nodata_plte`; `nodata_index` places a byte value).
 #[inline]
 fn build_plte_nodata(lut: &ColormapLut) -> (&[u8; 768], u8) {
-    (&lut.nodata_plte, lut.nodata_merged)
+    lut.nodata_plte()
 }
 
 use crate::source::BandSource;

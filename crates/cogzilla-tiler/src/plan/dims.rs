@@ -288,7 +288,7 @@ pub fn resolve_custom_lut(
     bands: &RenderStyle,
 ) -> Result<Option<cogzilla_kernel::CustomColormap>, TilerError> {
     if let Some(json) = custom_colormap_json {
-        return cogzilla_kernel::CustomColormap::parse_opt(json, has_rescale, linear).map_err(TilerError::BadRequest);
+        return cogzilla_kernel::CustomColormap::parse_opt(json, has_rescale, linear).map_err(|e| TilerError::BadRequest(e.to_string()));
     }
     if let Some(cog) = cog
         && has_embedded_palette(false, colormap_explicit, has_rescale, cog, bands)

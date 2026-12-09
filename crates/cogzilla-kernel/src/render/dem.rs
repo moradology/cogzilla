@@ -594,11 +594,18 @@ pub(super) fn hillshade_dot_from_grad(
     (dot, sin_alt)
 }
 
-pub(super) use crate::oklab::{oklab_plan_to_srgb, srgb_to_oklab_plan};
+pub(super) use crate::oklab::oklab_plan_to_srgb;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::oklab::linear_to_srgb_ch_exact;
-#[cfg(test)]
-use crate::oklab::{fast_cbrt_nonneg_f32, linear_to_srgb_ch, srgb_to_linear_lut};
+
+/// Convert an sRGB triple into `[l_ok, dl, dm, ds]` where `dl/dm/ds` are the pre-multiplied
+/// OKLab `(a, b)` offsets for inverse LMS reconstruction (see [`oklab_plan_to_srgb`]).
+#[inline(always)]
+pub(super) fn srgb_to_oklab_plan(rgb: [u8; 3]) -> [f32; 4] {
+    let [l, a, b] = crate::oklab::srgb_to_oklab(rgb);
+    let [dl, dm, ds] = crate::oklab::ab_to_lms_offsets(a, b);
+    [l, dl, dm, ds]
+}
 
 /// Perceptually modulate an sRGB triple's OKLab lightness `L` around flat-ground illumination
 /// `flat_dot = sin(alt)`, with smooth linear-sRGB radial gamut preservation.

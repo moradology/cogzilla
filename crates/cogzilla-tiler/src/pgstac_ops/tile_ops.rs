@@ -128,7 +128,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             .color_formula
             .map(ColorFormula::parse)
             .transpose()
-            .map_err(TilerError::BadRequest)?;
+            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
         let mut one_grid = true;
         if !p.planes_wanted && p.scenes[0].len() > 1 {
             let mut cogs = vec![first.clone()];

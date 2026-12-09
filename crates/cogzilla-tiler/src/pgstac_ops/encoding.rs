@@ -53,7 +53,7 @@ impl MosaicColormap {
             _ => false,
         };
         let Some(map) =
-            CustomColormap::from_json_value(&given, has_rescale, linear).map_err(TilerError::BadRequest)?
+            CustomColormap::from_json_value(&given, has_rescale, linear).map_err(|e| TilerError::BadRequest(e.to_string()))?
         else {
             return Ok(None);
         };

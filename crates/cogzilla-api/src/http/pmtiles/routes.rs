@@ -434,7 +434,7 @@ async fn handle_tile(
         .as_deref()
         .map(|j| CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
         .transpose()
-        .map_err(TilerError::BadRequest)?
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?
         .flatten();
 
     for attempt in 0..2 {

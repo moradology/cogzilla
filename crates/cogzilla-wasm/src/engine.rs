@@ -949,7 +949,7 @@ fn parse_custom_colormap(
         None => Ok(None),
         Some(trimmed) => CustomColormap::from_json_str(trimmed, rescale_explicit)
             .map(Some)
-            .map_err(WasmError::bad_request),
+            .map_err(|e| WasmError::bad_request(e.to_string())),
     }
 }
 

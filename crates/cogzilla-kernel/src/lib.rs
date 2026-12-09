@@ -131,9 +131,9 @@
 
 pub(crate) mod bandmath;
 pub mod avif;
-pub mod color_formula;
-pub mod colormap;
-pub mod colormap_catalog;
+#[doc(hidden)]
+mod cmaps_compat;
+pub use cmaps_compat::{color_formula, colormap, colormap_catalog, oklab};
 pub mod colormap2d;
 #[cfg(feature = "expr-vm")]
 pub mod expr_ast;
@@ -145,7 +145,6 @@ pub mod expr_ops;
 pub mod expr_vm;
 pub mod jpeg_fast;
 pub mod jxl;
-pub mod oklab;
 pub(crate) mod math_fast;
 pub mod pixel_selection;
 pub mod png_fast;

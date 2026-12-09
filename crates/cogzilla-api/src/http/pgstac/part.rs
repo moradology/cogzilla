@@ -93,7 +93,7 @@ pub(super) async fn part_image_of(
 
         let engine = ctx.engine;
         let made: (Bytes, &'static str) = async {
-            let formula = pq.color_formula.as_deref().map(cogzilla_tiler::ColorFormula::parse).transpose().map_err(TilerError::BadRequest)?;
+            let formula = pq.color_formula.as_deref().map(cogzilla_tiler::ColorFormula::parse).transpose().map_err(|e| TilerError::BadRequest(e.to_string()))?;
             let (first, alpha) = open_first_scene_cogs(&engine.tiler, &scenes[0], pq.nodata).await?;
             if mercator && alpha && !planes_needed && mask.is_some() {
                 return Err(TilerError::BadRequest("dst_crs 'epsg:3857' is not supported for a posted shape over a raster with an alpha band, or of two bands or more than three asked for whole".into()));

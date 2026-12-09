@@ -136,7 +136,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         .color_formula
         .map(ColorFormula::parse)
         .transpose()
-        .map_err(TilerError::BadRequest)?;
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     let (mut width, mut height) = p.fixed_dims.unwrap_or((0, 0));
     let mut acc = MosaicAcc::Unstarted;
     let mut fold_lease = tiler.working_mem.try_acquire(0)?;
