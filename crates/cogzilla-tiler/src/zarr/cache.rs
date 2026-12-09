@@ -32,7 +32,7 @@ use bytes::Bytes;
 use cogzilla_zarr::{ZarrGeo, ZarrHierarchy};
 #[cfg(test)]
 use std::{
-    sync::{Arc, atomic::AtomicU64},
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 

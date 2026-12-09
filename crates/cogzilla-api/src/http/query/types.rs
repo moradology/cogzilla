@@ -60,7 +60,7 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) jpeg_quality: u8,
     pub(in crate::http) jxl_quality: Option<f32>,
     pub(in crate::http) quality_lossless: bool,
-    pub(in crate::http) accept_negotiated: bool,
+    pub(in crate::http) negotiation: crate::http::accept::Negotiation,
     pub(crate) expr_raw: Option<String>,
     pub(crate) nodata: Option<f64>,
     pub(crate) nodata_i64: Option<i64>,

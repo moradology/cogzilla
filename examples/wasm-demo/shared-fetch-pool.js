@@ -282,6 +282,66 @@ function awaitWithAbort(promise, signal) {
 /**
  * Shared fetch + ref-counted cancellation + byte-bounded compressed-span LRU cache.
  */
+/**
+ * One shared origin GET. Lifecycle: 'dispatched' -> ('aborting' ->) 'settled'.
+ * Registered with the pool once at dispatch; released exactly once, either when its last
+ * consumer aborts or when the underlying fetch settles, whichever comes first.
+ */
+class Flight {
+  constructor(pool, fields) {
+    this._pool = pool;
+    Object.assign(this, fields);
+    this.state = 'dispatched';
+    this.promise = null;
+    this._consumers = new Set();
+    this._released = false;
+  }
+
+  /** Only a still-dispatched flight may take new consumers or write to the cache. */
+  get joinable() {
+    return this.state === 'dispatched';
+  }
+
+  addConsumer(consumer) {
+    this._consumers.add(consumer);
+  }
+
+  /**
+   * Drop a consumer. `aborted` marks a caller cancellation: if it was the last consumer of
+   * a still-running flight the origin fetch is aborted, otherwise the fetch is preserved.
+   */
+  removeConsumer(consumer, { aborted = false } = {}) {
+    if (!this._consumers.delete(consumer) || !aborted || this.state !== 'dispatched') return;
+    if (this._consumers.size === 0) {
+      this.abort();
+    } else {
+      this._pool._stats.sharedFetchesPreserved += 1;
+    }
+  }
+
+  abort() {
+    if (this.state !== 'dispatched') return;
+    this.state = 'aborting';
+    this.releaseGate?.('aborted');
+    this._pool._stats.abortedOriginFetches += 1;
+    // Abort first so this flight's own hedge, if it is waiting on a slot, sees the abort
+    // instead of being woken by the slot this release frees.
+    this.controller.abort();
+    this.release();
+  }
+
+  settle() {
+    this.state = 'settled';
+    this.release();
+  }
+
+  release() {
+    if (this._released) return;
+    this._released = true;
+    this._pool._unregisterFlight(this);
+  }
+}
+
 export class SharedFetchPool {
   constructor({
     baseFetch = globalThis.fetch.bind(globalThis),
@@ -323,7 +383,7 @@ export class SharedFetchPool {
     this._urlInvalidationGen = new Map();
     this._usedBytes = 0;
 
-    // Active in-flight shared fetches: flightKey -> { consumers, controller }
+    // Active in-flight shared fetches: flightKey -> Flight (only flights in state 'dispatched')
     this._inFlight = new Map();
     // Active in-flight `cache: 'reload'` flights keyed by baseFlightKey so concurrent Web Workers
     // revalidating the exact same URL/range coalesce onto one reload GET instead of stampeding.
@@ -811,7 +871,7 @@ export class SharedFetchPool {
     let dispatchGen;
     let dispatchExplicitGen;
     const flightOrigin = urlOrigin(url);
-    if (flight && !flight.aborted && flight.dispatchGen === this._getUrlGeneration(url)) {
+    if (flight?.joinable && flight.dispatchGen === this._getUrlGeneration(url)) {
       flightKey = flight.flightKey;
       dispatchGen = flight.dispatchGen;
       dispatchExplicitGen = flight.dispatchExplicitGen;
@@ -826,14 +886,13 @@ export class SharedFetchPool {
       flightKey = makeFlightKey(dispatchGen);
       flight = this._inFlight.get(flightKey);
     }
-    if (flight?.aborted) {
+    if (flight && !flight.joinable) {
       flight = undefined;
     }
     let isFollower = false;
 
     if (!flight) {
       const controller = new AbortController();
-      const consumers = new Set();
       this._stats.originDispatches += 1;
 
       const isPreflightLeader = Boolean(
@@ -872,7 +931,6 @@ export class SharedFetchPool {
       if (cacheMode && cacheMode !== 'default') {
         forwardInit.cache = cacheMode;
       }
-      const entry = { url, consumers, controller, promise: null, aborted: false, releaseGate };
       const spanRec =
         !bypassCache && explicitRange
           ? {
@@ -889,6 +947,18 @@ export class SharedFetchPool {
               waiters: [],
             }
           : null;
+      const entry = new Flight(this, {
+        url,
+        origin: flightOrigin,
+        flightKey,
+        reloadKey: bypassCache ? baseFlightKey : null,
+        dispatchGen,
+        dispatchExplicitGen,
+        controller,
+        releaseGate,
+        spanRec,
+      });
+      if (spanRec) spanRec.flight = entry;
 
       const notifySpanWaiters = (buf, received, resp) => {
         if (!spanRec) return;
@@ -928,13 +998,16 @@ export class SharedFetchPool {
           ? (this._adaptiveCoalesce?.hedgeMs ?? this.hedgeMs)
           : 0;
 
+      // Register before starting the fetch: a synchronous `baseFetch` throw runs the
+      // `finally` below (and so `settle()`) before the IIFE returns.
+      this._registerFlight(entry);
       const promise = (async () => {
         try {
           const resp =
             effectiveHedgeMs > 0
               ? await this._fetchWithHedge(url, forwardInit, effectiveHedgeMs)
               : await this.baseFetch(url, forwardInit);
-          if (entry.aborted) {
+          if (!entry.joinable) {
             releaseGate('aborted');
             throw makeAbortError();
           }
@@ -1081,7 +1154,7 @@ export class SharedFetchPool {
             expiresAt,
             capped200,
           };
-          if (!entry.aborted) {
+          if (entry.joinable) {
             const sameGen = this._getUrlGeneration(url) === dispatchGen;
             const sameValidatorNoExplicitInvalidation =
               !sameGen &&
@@ -1115,43 +1188,12 @@ export class SharedFetchPool {
           throw err;
         } finally {
           releaseGate('failed');
-          if (this._inFlight.get(flightKey) === entry) {
-            this._inFlight.delete(flightKey);
-            this._decOrigin(this._originFlights, flightOrigin);
-            this._notifySlotFreed(flightOrigin);
-          }
-          if (bypassCache && this._inFlightReloads.get(baseFlightKey) === entry) {
-            this._inFlightReloads.delete(baseFlightKey);
-          }
-          if (spanRec) {
-            const set = this._inFlightSpans.get(url);
-            if (set) {
-              set.delete(spanRec);
-              if (set.size === 0) this._inFlightSpans.delete(url);
-            }
-          }
+          entry.settle();
         }
       })();
 
       entry.promise = promise;
-      entry.flightKey = flightKey;
-      entry.dispatchGen = dispatchGen;
-      entry.dispatchExplicitGen = dispatchExplicitGen;
       flight = entry;
-      this._inFlight.set(flightKey, flight);
-      if (bypassCache) {
-        this._inFlightReloads.set(baseFlightKey, flight);
-      }
-      this._incOrigin(this._originFlights, flightOrigin);
-      if (spanRec) {
-        spanRec.flight = flight;
-        let set = this._inFlightSpans.get(url);
-        if (!set) {
-          set = new Set();
-          this._inFlightSpans.set(url, set);
-        }
-        set.add(spanRec);
-      }
     } else {
       isFollower = true;
       this._stats.inFlightDedupHits += 1;
@@ -1160,28 +1202,12 @@ export class SharedFetchPool {
     // 4. Register this consumer with ref-counted AbortSignal handling
     return new Promise((resolve, reject) => {
       const consumer = { settled: false };
-      flight.consumers.add(consumer);
+      flight.addConsumer(consumer);
 
       const onAbort = () => {
         if (consumer.settled) return;
         consumer.settled = true;
-        flight.consumers.delete(consumer);
-        if (flight.consumers.size === 0) {
-          flight.aborted = true;
-          if (this._inFlight.get(flightKey) === flight) {
-            this._inFlight.delete(flightKey);
-            this._decOrigin(this._originFlights, flightOrigin);
-            this._notifySlotFreed(flightOrigin);
-          }
-          if (bypassCache && this._inFlightReloads.get(baseFlightKey) === flight) {
-            this._inFlightReloads.delete(baseFlightKey);
-          }
-          flight.releaseGate?.('aborted');
-          this._stats.abortedOriginFetches += 1;
-          flight.controller.abort();
-        } else {
-          this._stats.sharedFetchesPreserved += 1;
-        }
+        flight.removeConsumer(consumer, { aborted: true });
         reject(makeAbortError());
       };
 
@@ -1192,7 +1218,7 @@ export class SharedFetchPool {
           signal?.removeEventListener('abort', onAbort);
           if (consumer.settled) return;
           consumer.settled = true;
-          flight.consumers.delete(consumer);
+          flight.removeConsumer(consumer);
           if (isFollower) {
             this._stats.bytesSavedByDedup += record.bytes.byteLength;
           }
@@ -1206,7 +1232,7 @@ export class SharedFetchPool {
           signal?.removeEventListener('abort', onAbort);
           if (consumer.settled) return;
           consumer.settled = true;
-          flight.consumers.delete(consumer);
+          flight.removeConsumer(consumer);
           reject(err);
         },
       );
@@ -1218,7 +1244,7 @@ export class SharedFetchPool {
     if (!set || set.size === 0) return null;
     for (const s of set) {
       if (
-        !s.flight?.aborted &&
+        s.flight?.joinable &&
         s.dispatchGen === gen &&
         s.ifMatch === ifMatch &&
         s.ifUnmodifiedSince === ifUnmodifiedSince &&
@@ -1255,7 +1281,7 @@ export class SharedFetchPool {
     const flight = spanRec.flight;
     return new Promise((resolve, reject) => {
       const consumer = { settled: false };
-      flight.consumers.add(consumer);
+      flight.addConsumer(consumer);
 
       const waiter = {
         start: explicitRange.start,
@@ -1266,7 +1292,7 @@ export class SharedFetchPool {
           waiter.settled = true;
           consumer.settled = true;
           signal?.removeEventListener('abort', onAbort);
-          flight.consumers.delete(consumer);
+          flight.removeConsumer(consumer);
           const slice = buf.slice(relStart, Math.min(relEnd, buf.byteLength));
           const outHdrs = new Headers();
           outHdrs.set('content-length', String(slice.byteLength));
@@ -1284,15 +1310,7 @@ export class SharedFetchPool {
         if (waiter.settled) return;
         waiter.settled = true;
         consumer.settled = true;
-        flight.consumers.delete(consumer);
-        if (flight.consumers.size === 0) {
-          flight.aborted = true;
-          flight.releaseGate?.('aborted');
-          this._stats.abortedOriginFetches += 1;
-          flight.controller.abort();
-        } else {
-          this._stats.sharedFetchesPreserved += 1;
-        }
+        flight.removeConsumer(consumer, { aborted: true });
         reject(makeAbortError());
       };
 
@@ -1305,7 +1323,7 @@ export class SharedFetchPool {
           waiter.settled = true;
           consumer.settled = true;
           signal?.removeEventListener('abort', onAbort);
-          flight.consumers.delete(consumer);
+          flight.removeConsumer(consumer);
           if (record.status === 206 && record.start !== null) {
             const rStart = explicitRange.start - record.start;
             const rEnd = rStart + len;
@@ -1328,18 +1346,58 @@ export class SharedFetchPool {
           waiter.settled = true;
           consumer.settled = true;
           signal?.removeEventListener('abort', onAbort);
-          flight.consumers.delete(consumer);
+          flight.removeConsumer(consumer);
           reject(err);
         },
       );
     });
   }
 
+  /**
+   * Sole registration path for a dispatched flight: the only place origin slots are taken
+   * and `_inFlight` / `_inFlightReloads` / `_inFlightSpans` entries are added.
+   */
+  _registerFlight(flight) {
+    this._inFlight.set(flight.flightKey, flight);
+    if (flight.reloadKey !== null) this._inFlightReloads.set(flight.reloadKey, flight);
+    if (flight.spanRec) {
+      let set = this._inFlightSpans.get(flight.url);
+      if (!set) {
+        set = new Set();
+        this._inFlightSpans.set(flight.url, set);
+      }
+      set.add(flight.spanRec);
+    }
+    this._incOrigin(this._originFlights, flight.origin);
+  }
+
+  /**
+   * Called exactly once per flight (via `Flight#release`). Map entries are removed only if
+   * they still point at this flight, but the origin slot is always given back: a newer
+   * flight that took over the key owns its own slot.
+   */
+  _unregisterFlight(flight) {
+    if (this._inFlight.get(flight.flightKey) === flight) this._inFlight.delete(flight.flightKey);
+    if (flight.reloadKey !== null && this._inFlightReloads.get(flight.reloadKey) === flight) {
+      this._inFlightReloads.delete(flight.reloadKey);
+    }
+    if (flight.spanRec) {
+      const set = this._inFlightSpans.get(flight.url);
+      if (set) {
+        set.delete(flight.spanRec);
+        if (set.size === 0) this._inFlightSpans.delete(flight.url);
+      }
+    }
+    this._decOrigin(this._originFlights, flight.origin);
+    this._notifySlotFreed(flight.origin);
+  }
+
   clearCache() {
+    // The global generation bump makes every live flight (including reloads) unjoinable
+    // and stops it writing back into the cache; registered flights release themselves.
     this._globalGeneration += 1;
     this._urlGeneration.clear();
     this._urlInvalidationGen.clear();
-    this._inFlightReloads.clear();
     this._cache.clear();
     this._urlSpans.clear();
     this._urlVersion.clear();

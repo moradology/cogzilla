@@ -226,6 +226,15 @@ async fn handle_temporal_point(
     Ok(resp)
 }
 
+/// Temporal tile cache key; salted with the `Accept`-negotiated format so variants never collide.
+fn temporal_tile_cache_key(
+    base: &str, rest: &[&str], raw_query: &str, negotiation: &crate::http::accept::Negotiation, sig: &str,
+) -> String {
+    let path = format!("pgstac_twin:{base}:{}", rest.join("/"));
+    let key = crate::http::accept::TileVariantKey::new(&path, negotiation, None).cache_key(raw_query);
+    format!("{key}|[{sig}]")
+}
+
 struct PgTemporalTileReq<'a> {
     base: &'a str,
     rest: &'a [&'a str],
@@ -259,7 +268,7 @@ async fn handle_temporal_tile(
     let sig_entries: Vec<_> = rw.plans.iter().zip(&per_win)
         .map(|(p, items)| (p.range.normalized_key(), p.selection.name().into_owned(), items.iter().map(item_name).collect()))
         .collect();
-    let cache_key = format!("pgstac_twin:{base}:{}?{}|[{}]", rest.join("/"), ctx.raw_query, temporal_window_cache_sig(&sig_entries));
+    let cache_key = temporal_tile_cache_key(base, rest, ctx.raw_query, &pq.negotiation, &temporal_window_cache_sig(&sig_entries));
     let auto_fmt = ext.is_empty() && pq.format_param.is_none();
     let dim = (side as f32 + 2.0 * pq.buffer).round() as u32;
     let (pq_c, engine) = (pq.clone(), Arc::clone(ctx.engine));

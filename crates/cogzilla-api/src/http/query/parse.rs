@@ -72,7 +72,7 @@ fn new_parsed_query() -> ParsedQuery {
         quality_expr: None, use_epsg: false, percentiles: vec![], histogram_bins: None,
         histogram_range: None, categorical: false, categories: vec![],
         area_weighted: true, webp_quality: None, jpeg_quality: 85,
-        jxl_quality: None, quality_lossless: false, accept_negotiated: false,
+        jxl_quality: None, quality_lossless: false, negotiation: crate::http::accept::Negotiation::Off,
         expr_raw: None, nodata: None, nodata_i64: None, nodata_u64: None,
         unscale: false, vertical_datum: None, strict: false, return_mask: super::spec::DEFAULT_RETURN_MASK, return_geometry: true, zones_url: None,
         id_field: None, columns: None, shape_mask: true, buffer: 0.0, alg_buffer: None,
