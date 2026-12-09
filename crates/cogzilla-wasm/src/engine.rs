@@ -597,6 +597,16 @@ enum BatchRenderer<'a> {
     Cog(&'a PreparedCogBatchReader, &'a RenderPlan),
     #[cfg(feature = "zarr")]
     Zarr(&'a ZarrReader<WasmByteStore>, &'a RenderPlan),
+    #[cfg(feature = "zarr")]
+    ZarrVector {
+        u: &'a ZarrReader<WasmByteStore>,
+        v: &'a ZarrReader<WasmByteStore>,
+        opts: &'a ZarrRenderOptions,
+        vector: cogzilla_tiler::vector_field::VectorFieldOpts,
+        colormap: ColormapName,
+        resample: ResampleMode,
+        format: OutputFormat,
+    },
 }
 
 impl BatchRenderer<'_> {
@@ -605,8 +615,88 @@ impl BatchRenderer<'_> {
             Self::Cog(reader, plan) => reader.render_tile(geobox, plan).await,
             #[cfg(feature = "zarr")]
             Self::Zarr(reader, plan) => Ok(reader.render(geobox, plan).await?.bytes),
+            #[cfg(feature = "zarr")]
+            Self::ZarrVector {
+                u,
+                v,
+                opts,
+                vector,
+                colormap,
+                resample,
+                format,
+            } => {
+                render_zarr_vector_geobox(u, v, geobox, opts, &vector, colormap, resample, format)
+                    .await
+            }
         }
     }
+}
+
+/// Render a single 2-variable `(U, V)` Zarr vector-field tile from already-opened readers.
+#[cfg(feature = "zarr")]
+#[allow(clippy::too_many_arguments)]
+async fn render_zarr_vector_geobox(
+    ru: &ZarrReader<WasmByteStore>,
+    rv: &ZarrReader<WasmByteStore>,
+    geobox: &cogzilla_tiler::GeoBox,
+    opts: &ZarrRenderOptions,
+    vector: &cogzilla_tiler::vector_field::VectorFieldOpts,
+    colormap: ColormapName,
+    resample: ResampleMode,
+    format: OutputFormat,
+) -> Result<Bytes, TilerError> {
+    use cogzilla_tiler::{ZarrRenderOpts, ZarrRenderSpec};
+    let halo = vector.halo();
+    let grid = if halo > 0 {
+        geobox
+            .pad_pixels(halo as u32)
+            .map_err(|e| TilerError::BadRequest(e.to_string()))?
+    } else {
+        geobox.clone()
+    };
+    let render_opts = ZarrRenderOpts {
+        resample,
+        unscale: opts.unscale,
+        nodata: opts.nodata,
+        ..ZarrRenderOpts::default()
+    };
+    let padded = grid.bounds();
+    let (pw, ph) = (grid.width, grid.height);
+    let ((mut u, _, _), (mut v, _, _)) = futures_util::future::try_join(
+        ru.render_scalar_plane(
+            &grid.crs,
+            padded,
+            pw,
+            ph,
+            &render_opts,
+            ZarrRenderSpec::default(),
+            None,
+        ),
+        rv.render_scalar_plane(
+            &grid.crs,
+            padded,
+            pw,
+            ph,
+            &render_opts,
+            ZarrRenderSpec::default(),
+            None,
+        ),
+    )
+    .await?;
+    let rescale = opts.rescale.map(|[lo, hi]| (lo, hi));
+    let (bytes, _) = cogzilla_tiler::vector_field::finish_vector_field(
+        &mut u,
+        &mut v,
+        &grid,
+        halo,
+        &ru.asset.geo.crs.model,
+        rescale.as_slice(),
+        colormap,
+        true,
+        vector,
+        format,
+    )?;
+    Ok(bytes)
 }
 
 /// Outcome of one render attempt: a `SourceChanged` failure is retried once after invalidation.
@@ -1882,29 +1972,31 @@ impl WasmEngine {
             .map_err(WasmError::bad_request)?;
         let style = ZarrStyle::resolve(&call)?;
 
-        if let Some(vector) = Self::vector_options(opts)? {
-            return self
-                .render_zarr_vector_tile(
-                    url,
-                    &geobox,
-                    opts,
-                    vector,
-                    style.colormap,
-                    style.resample,
-                    format,
-                )
-                .await;
-        }
-
+        let vector = Self::vector_options(opts)?;
         let bytes = retry_once_on_source_changed(
             |reload| {
                 let (geobox, style) = (&geobox, &style);
                 async move {
-                    let opened = self
-                        .get_or_open_zarr_inner(url, &opts.variable, &opts.sel, reload)
-                        .await?;
-                    let plan = style.plan(&opened, opts, format);
-                    Ok(opened.reader.render(geobox, &plan).await?.bytes)
+                    if let Some(vector) = vector {
+                        let (ou, ov) = self.open_zarr_vector_pair(url, opts, reload).await?;
+                        Ok(render_zarr_vector_geobox(
+                            &ou.reader,
+                            &ov.reader,
+                            geobox,
+                            opts,
+                            &vector,
+                            style.colormap,
+                            style.resample,
+                            format,
+                        )
+                        .await?)
+                    } else {
+                        let opened = self
+                            .get_or_open_zarr_inner(url, &opts.variable, &opts.sel, reload)
+                            .await?;
+                        let plan = style.plan(&opened, opts, format);
+                        Ok(opened.reader.render(geobox, &plan).await?.bytes)
+                    }
                 }
             },
             |err| self.invalidate_zarr_source_changed(url, err),
@@ -2213,6 +2305,7 @@ impl WasmEngine {
         let opts = call.opts();
         let tms = call.resolve_tms(|o| o.tms.as_deref())?;
         let style = ZarrStyle::resolve(&call)?;
+        let vector = Self::vector_options(opts)?;
         if coords.is_empty() {
             return Ok(WasmTileBatch::empty(format));
         }
@@ -2228,18 +2321,38 @@ impl WasmEngine {
             |reload| {
                 let (style, slot_geoboxes) = (&style, &slot_geoboxes);
                 async move {
-                    let opened = self
-                        .get_or_open_zarr_inner(url, &opts.variable, &opts.sel, reload)
-                        .await?;
-                    let plan = style.plan(&opened, opts, out_fmt);
-                    execute_batch_attempt(
-                        format,
-                        upfront_bytes,
-                        false,
-                        slot_geoboxes,
-                        BatchRenderer::Zarr(&opened.reader, &plan),
-                    )
-                    .await
+                    if let Some(vector) = vector {
+                        let (ou, ov) = self.open_zarr_vector_pair(url, opts, reload).await?;
+                        execute_batch_attempt(
+                            format,
+                            upfront_bytes,
+                            false,
+                            slot_geoboxes,
+                            BatchRenderer::ZarrVector {
+                                u: &ou.reader,
+                                v: &ov.reader,
+                                opts,
+                                vector,
+                                colormap: style.colormap,
+                                resample: style.resample,
+                                format: out_fmt,
+                            },
+                        )
+                        .await
+                    } else {
+                        let opened = self
+                            .get_or_open_zarr_inner(url, &opts.variable, &opts.sel, reload)
+                            .await?;
+                        let plan = style.plan(&opened, opts, out_fmt);
+                        execute_batch_attempt(
+                            format,
+                            upfront_bytes,
+                            false,
+                            slot_geoboxes,
+                            BatchRenderer::Zarr(&opened.reader, &plan),
+                        )
+                        .await
+                    }
                 }
             },
             |err| self.invalidate_zarr_source_changed(url, err),
@@ -2304,6 +2417,11 @@ impl WasmEngine {
                 "vector-field algorithms require two (U, V) variables",
             ));
         }
+        if non_empty_trimmed(opts.custom_colormap.as_deref()).is_some() {
+            return Err(WasmError::bad_request(
+                "custom_colormap is not supported for vector-field algorithms",
+            ));
+        }
         Ok(Some(cogzilla_tiler::vector_field::VectorFieldOpts::new(
             alg,
             frame,
@@ -2314,32 +2432,17 @@ impl WasmEngine {
         )))
     }
 
-    /// Render a 2-variable `(U, V)` Zarr vector-field tile (`wind_barbs`, `quiver`, `divergence`,
-    /// `vorticity`, `shear_strain`, or `wind_png`).
+    /// Open and validate the `(U, V)` Zarr readers for a 2-variable vector-field render.
     #[cfg(feature = "zarr")]
-    #[allow(clippy::too_many_arguments)]
-    async fn render_zarr_vector_tile(
+    async fn open_zarr_vector_pair(
         &self,
         url: &str,
-        geobox: &cogzilla_tiler::GeoBox,
         opts: &ZarrRenderOptions,
-        vector: cogzilla_tiler::vector_field::VectorFieldOpts,
-        colormap: ColormapName,
-        resample: ResampleMode,
-        format: OutputFormat,
-    ) -> Result<Bytes, WasmError> {
-        use cogzilla_tiler::{ZarrRenderOpts, ZarrRenderSpec};
-        let halo = vector.halo();
-        let grid = if halo > 0 {
-            geobox
-                .pad_pixels(halo as u32)
-                .map_err(|e| WasmError::bad_request(e.to_string()))?
-        } else {
-            geobox.clone()
-        };
+        reload: bool,
+    ) -> Result<(Arc<CachedZarr>, Arc<CachedZarr>), AttemptError> {
         let (ou, ov) = futures_util::future::try_join(
-            self.get_or_open_zarr(url, &opts.variables[0], &opts.sel),
-            self.get_or_open_zarr(url, &opts.variables[1], &opts.sel),
+            self.get_or_open_zarr_inner(url, &opts.variables[0], &opts.sel, reload),
+            self.get_or_open_zarr_inner(url, &opts.variables[1], &opts.sel, reload),
         )
         .await?;
         let (ru, rv) = (&ou.reader, &ov.reader);
@@ -2352,33 +2455,12 @@ impl WasmEngine {
         if (gu.width, gu.height, gu.bounds, gu.lon_wrap_shift, &gu.crs.model)
             != (gv.width, gv.height, gv.bounds, gv.lon_wrap_shift, &gv.crs.model)
         {
-            return Err(WasmError::bad_request(format!(
+            return Err(AttemptError::Fatal(WasmError::bad_request(format!(
                 "variables '{}' and '{}' are not on the same grid or CRS",
                 opts.variables[0], opts.variables[1]
-            )));
+            ))));
         }
-
-        let render_opts = ZarrRenderOpts {
-            resample,
-            unscale: opts.unscale,
-            nodata: opts.nodata,
-            ..ZarrRenderOpts::default()
-        };
-        let padded = grid.bounds();
-        let (pw, ph) = (grid.width, grid.height);
-        let ((mut u, _, _), (mut v, _, _)) = futures_util::future::try_join(
-            ru.render_scalar_plane(&grid.crs, padded, pw, ph, &render_opts, ZarrRenderSpec::default(), None),
-            rv.render_scalar_plane(&grid.crs, padded, pw, ph, &render_opts, ZarrRenderSpec::default(), None),
-        )
-        .await
-        .map_err(WasmError::from)?;
-
-        let rescale = opts.rescale.map(|[lo, hi]| (lo, hi));
-        let (bytes, _) = cogzilla_tiler::vector_field::finish_vector_field(
-            &mut u, &mut v, &grid, halo, &gu.crs.model, rescale.as_slice(), colormap, true, &vector, format,
-        ).map_err(WasmError::from)?;
-        self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
-        Ok(bytes)
+        Ok((ou, ov))
     }
 
     /// Render a Cesium Quantized-Mesh 1.0 (`.terrain`) tile in `WorldCRS84Quad` from a DEM COG.

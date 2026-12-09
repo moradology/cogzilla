@@ -1906,7 +1906,10 @@ async function runViewshed(lon, lat, demOverride) {
     $('vs-status').textContent = `(${lon.toFixed(4)}, ${lat.toFixed(4)}) · ${(radiusM / 1000).toFixed(0)} km · ${dt} ms`;
     $('tile-url').textContent = location.origin + url;
   } catch (err) {
-    if (reqId === viewshedReqId) $('vs-status').textContent = 'Viewshed failed: ' + err.message;
+    if (reqId === viewshedReqId) {
+      clearViewshedOverlay();
+      $('vs-status').textContent = 'Viewshed failed: ' + err.message;
+    }
   }
 }
 

@@ -1502,6 +1502,7 @@ fn compile_rejects_invalid_vector_options_before_opening_zarr() {
         serde_json::json!({"variable":"u"}),
         serde_json::json!({"uv_frame":"screen"}),
         serde_json::json!({"units":"mphh"}),
+        serde_json::json!({"custom_colormap":"0:#000000ff,255:#ffffffff"}),
     ] {
         let mut value = base.clone();
         value
@@ -1865,4 +1866,35 @@ async fn zarr_batch_parity_across_formats_and_latest_rollover() {
         &batch_v2.tile_bytes(0).unwrap()[center..center + 4],
         &[225, 225, 225, 255]
     );
+}
+
+#[cfg(feature = "zarr")]
+#[tokio::test]
+async fn zarr_vector_batch_parity_with_single_tile() {
+    use cogzilla_wasm::BatchTileFormat;
+
+    let store = WasmByteStore::new();
+    let base = "https://example.test/batch-vector-2702.zarr";
+    seed_zarr_v3_numeric_time(&store, base, &[1_700_000_000_i64], &[12.0]);
+
+    let engine = WasmEngine::new(store);
+    let opts = ZarrRenderOptions {
+        variables: vec!["temperature_2m".into(), "temperature_2m".into()],
+        algorithm: Some("quiver".into()),
+        sel: vec!["init_time=latest".into()],
+        reproject: Some("nearest".into()),
+        ..Default::default()
+    };
+    let handle = engine.compile_zarr_options(opts).unwrap();
+    let coords = [[0, 0, 0]];
+    let single = engine
+        .render_zarr_tile_rgba_with_handle(base, 0, 0, 0, handle)
+        .await
+        .unwrap();
+    let batch = engine
+        .render_zarr_tiles_batch_with_handle(base, &coords, handle, BatchTileFormat::Rgba)
+        .await
+        .unwrap();
+    assert_eq!(batch.ok_count(), 1);
+    assert_eq!(batch.tile_bytes(0).unwrap(), single.as_ref());
 }
