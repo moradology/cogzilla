@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cogzilla_codec::DecodedTile;
 use cogzilla_io::OpenedCog;
-use cogzilla_proj::{CrsModel, ElevationSampler, LonDomain, RpcModel};
+use cogzilla_proj::{CrsModel, CrsZoomExt, ElevationSampler, LonDomain, RpcModel, RpcZoomExt};
 use cogzilla_tiff::CogIndex;
 
 use crate::block_store::CogBlockStore;

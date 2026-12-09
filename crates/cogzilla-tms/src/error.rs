@@ -51,7 +51,7 @@ impl TmsError {
             Self::InvalidGeoBox(_) | Self::CrsMismatch { .. } | Self::InvalidCoord { .. } => {
                 ErrorKind::InvalidInput
             }
-            Self::Proj(p) => p.kind(),
+            Self::Proj(p) => cogzilla_proj::ProjErrorExt::error_kind(p),
         }
     }
 }

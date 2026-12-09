@@ -931,8 +931,7 @@ version = "0.15.0"
 dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
- "serde_json",
- "thiserror 2.0.21",
+ "pure-proj",
 ]
 
 [[package]]
@@ -958,6 +957,7 @@ dependencies = [
 name = "cogzilla-raster"
 version = "0.15.0"
 dependencies = [
+ "pure-proj",
  "serde_json",
 ]
 
@@ -3274,6 +3274,15 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
+]
+
+[[package]]
+name = "pure-proj"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?branch=main#aea65653780b477cc7c50001bcb7c74ae7ae1fae"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
