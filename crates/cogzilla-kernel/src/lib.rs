@@ -134,22 +134,16 @@ pub mod avif;
 #[doc(hidden)]
 mod cmaps_compat;
 pub use cmaps_compat::{color_formula, colormap, colormap_catalog, oklab};
+#[doc(hidden)]
+mod rastermath_compat;
+#[cfg(feature = "expr-vm")]
+pub use rastermath_compat::{expr_ast, expr_focal, expr_ops, expr_vm, point_expr};
+pub(crate) use rastermath::math_fast;
 pub mod colormap2d;
-#[cfg(feature = "expr-vm")]
-pub mod expr_ast;
-#[cfg(feature = "expr-vm")]
-pub mod expr_focal;
-#[cfg(feature = "expr-vm")]
-pub mod expr_ops;
-#[cfg(feature = "expr-vm")]
-pub mod expr_vm;
 pub mod jpeg_fast;
 pub mod jxl;
-pub(crate) mod math_fast;
 pub mod pixel_selection;
 pub mod png_fast;
-#[cfg(feature = "expr-vm")]
-pub mod point_expr;
 pub mod render;
 #[cfg(any(
     target_arch = "aarch64",

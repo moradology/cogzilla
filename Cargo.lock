@@ -843,6 +843,7 @@ dependencies = [
  "libdeflater",
  "libwebp-sys",
  "mozjpeg",
+ "rastermath",
  "ravif",
  "serde_json",
  "sha2 0.10.9",
@@ -3515,6 +3516,11 @@ name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
+
+[[package]]
+name = "rastermath"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/rastermath.git?branch=main#3c423665eb052086adef405b28ec9081496bde7a"
 
 [[package]]
 name = "rav1e"

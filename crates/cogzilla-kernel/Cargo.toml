@@ -38,6 +38,7 @@ cogzilla-raster.workspace = true
 cogzilla-codec.workspace = true
 cogzilla-proj.workspace = true
 cmaps.workspace = true
+rastermath.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
@@ -61,7 +62,3 @@ wasm-bindgen-test = "0.3"
 
 [lints]
 workspace = true
-
-[[test]]
-name = "expr_refactor"
-required-features = ["expr-vm"]
