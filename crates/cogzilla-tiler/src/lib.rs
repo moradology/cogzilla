@@ -15,6 +15,8 @@
 //! - `StacReader` & `StacMultiEpochReader` *(requires `stac`)* — STAC items with mixed COG/Zarr assets & band math
 //! - `MosaicReader` & `MosaicDiffReader` *(requires `mosaic`)* — catalog-backed streaming scene mosaics
 //!
+//! Offline example: [`read_and_render_cog`](https://github.com/moradology/cogzilla/blob/main/crates/cogzilla-tiler/examples/read_and_render_cog.rs).
+//!
 //! # Where to Find Common Operations
 //!
 //! | Operation | Where to find it |
@@ -121,6 +123,7 @@
 //! `stac_reader`, and `mosaic_reader`).
 
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"] // Native reader futures exceed the default layout-query depth.
 #![warn(missing_debug_implementations)]
 #![warn(unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]

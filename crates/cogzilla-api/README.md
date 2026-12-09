@@ -20,7 +20,7 @@ Shared by `cogzilla-server` (standalone HTTP/1.1 + HTTP/2 server), `cogzilla-lam
 cogzilla-api = "0.14"
 ```
 
-Enables `default = ["gpu", "pgstac"]` (pulls in `cogzilla-tiler/gpu` and `cogzilla-pgstac`).
+Enables `default = ["gpu", "pgstac", "avif-encode", "jxl-encode"]` (pulls in `cogzilla-tiler/gpu` and `cogzilla-pgstac`).
 
 ### Slim downstream configurations
 
@@ -44,6 +44,14 @@ Multiple `Api` / `TileEngine` instances can be embedded in the same process with
 
 ## Usage
 
+Mount two independent `Api` instances in Axum routers. The example sends in-process requests to `/healthz`, checks each router’s HTML policy, and renders a PNG through the tile route using a temporary local GeoTIFF. [Runnable source](examples/embedded_axum.rs)
+
+```bash
+cargo run -p cogzilla-api --example embedded_axum --locked
+```
+
+The example forwards Axum requests to `Api::handle` with the default features. With the optional `tower` feature enabled, mount the same instance directly with `let app: axum::Router = axum::Router::new().fallback_service(api);`.
+
 ```rust
 use std::sync::Arc;
 use cogzilla_api::{Api, TileEngine};
@@ -64,7 +72,7 @@ assert_eq!(resp.status(), hyper::StatusCode::OK);
 
 ## Features & Toolchain Requirements
 
-- `default` = `["gpu", "pgstac"]`
+- `default` = `["gpu", "pgstac", "avif-encode", "jxl-encode"]`
 - `gpu` — enables `cogzilla-tiler/gpu` (`wgpu` Metal/Vulkan/DX12 acceleration).
 - `pgstac` — enables `cogzilla-pgstac` dynamic pgSTAC mosaic endpoints.
 - `tower` — implements `tower_service::Service<hyper::Request<B>>` for `Api`.

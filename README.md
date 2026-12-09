@@ -85,11 +85,10 @@ Request tiles from any COG over HTTP, S3, GCS, or Azure Blob:
 GET http://localhost:8080/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url=s3://your-bucket/your.tif
 ```
 
-Prebuilt Linux/macOS binaries and **AWS Lambda** zips ([deploy guide](deploy/lambda/README.md)) are on the [releases page](https://github.com/moradology/cogzilla/releases/latest), or install from crates.io (Rust 1.88+ and a C compiler):
+Prebuilt Linux/macOS binaries and **AWS Lambda** zips ([deploy guide](deploy/lambda/README.md)) are on the [releases page](https://github.com/moradology/cogzilla/releases/latest). Cargo installs from crates.io are planned for the CLI release wave. To build both binaries from this checkout:
 
 ```bash
-cargo install --locked cogzilla-server        # HTTP server (default: gpu, pgstac; add --no-default-features for slim)
-cargo install --locked cogzilla-ml            # Standalone GeoAI ML CLI
+cargo build --release --locked -p cogzilla-server -p cogzilla-ml
 ```
 
 See [`crates/cogzilla-server/README.md`](crates/cogzilla-server/README.md) and [`crates/cogzilla-ml/README.md`](crates/cogzilla-ml/README.md) for feature flags and portable source builds (`RUSTFLAGS=""` overrides `.cargo/config.toml`'s `target-cpu=native`).

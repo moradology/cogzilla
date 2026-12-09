@@ -91,6 +91,50 @@ standalone = [
     "cogzilla-zarr",
 ]
 
+# Later waves include their registry dependencies. The publisher skips live versions.
+tiler-api = [
+    "cogzilla-lz4",
+    "cogzilla-rt",
+    "cogzilla-raster",
+    "cogzilla-codec",
+    "cogzilla-proj",
+    "cogzilla-kernel",
+    "cogzilla-parquet",
+    "cogzilla-pmtiles",
+    "cogzilla-tiff",
+    "cogzilla-tms",
+    "cogzilla-gpu",
+    "cogzilla-io",
+    "cogzilla-zarr",
+    "cogzilla-zonal",
+    "cogzilla-catalog",
+    "cogzilla-pgstac",
+    "cogzilla-tiler",
+    "cogzilla-api",
+]
+cli = [
+    "cogzilla-lz4",
+    "cogzilla-rt",
+    "cogzilla-raster",
+    "cogzilla-codec",
+    "cogzilla-proj",
+    "cogzilla-kernel",
+    "cogzilla-parquet",
+    "cogzilla-pmtiles",
+    "cogzilla-tiff",
+    "cogzilla-tms",
+    "cogzilla-gpu",
+    "cogzilla-io",
+    "cogzilla-zarr",
+    "cogzilla-zonal",
+    "cogzilla-catalog",
+    "cogzilla-pgstac",
+    "cogzilla-tiler",
+    "cogzilla-api",
+    "cogzilla-ml",
+    "cogzilla-server",
+]
+
 [workspace.lints.clippy]
 # `too_many_arguments` and `type_complexity` are enforced workspace-wide;
 # targeted `#[allow]` attributes remain on SIMD/pixel kernels, FFI entrypoints,
