@@ -7,7 +7,7 @@
 //!
 //! ### Safety, Exclusivity & `memory.grow()` Detachment Contract
 //! - **Exclusive backing**: `cogzilla-kernel` caches process-wide static/shared empty PNG, RGBA,
-//!   and `f32` buffers for transparent/nodata tiles. [`ensure_exclusive_bytes`] uses
+//!   and `f32` buffers for transparent/nodata tiles. `ensure_exclusive_bytes` uses
 //!   `Bytes::try_into_mut()` (`O(1)` zero-copy when refcount is 1) and clones shared/static slices
 //!   so writable JS `TypedArray` views can never mutate shared renderer constants.
 //! - **Pinned linear address across `memory.grow()`**: [`WasmTileView`] pins its exclusive
