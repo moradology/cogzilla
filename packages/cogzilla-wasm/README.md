@@ -64,6 +64,4 @@ The public declarations are handwritten over wasm-bindgen's web exports. [Bindin
 
 ## Verifying a checkout
 
-From this package directory, `npm run build:wasm` builds the binary and session bindings using the repository toolchain. `npm test` exercises the facade, transport and compiled WASM. `node scripts/test-browser.mjs` packs and installs the tarball in a temporary app, type-checks the public API and runs the Vite production page and dedicated worker against a second-origin range server. Use `--build-only` to run through the production build.
-
-The bundled native ABI resolves exact labels. For positional opens the compatibility layer reads the selected coordinate chunk, then verifies the resolved native index. It supports numeric byte arrays and variable-length UTF-8 coordinates, including gzip, deflate and browser-supported zstd compression. Positional opens on other codecs or ambiguous duplicate labels require a binding with native positional selection.
+From this package directory, `WASM_SPLIT=0 npm run build:wasm` builds the binary and session bindings using the repository toolchain. `npm test` exercises the facade, transport and compiled WASM. `node scripts/test-browser.mjs` packs and installs the tarball in a temporary app, type-checks the public API and runs the Vite production page and dedicated worker against a second-origin range server. Use `--build-only` to run through the production build.

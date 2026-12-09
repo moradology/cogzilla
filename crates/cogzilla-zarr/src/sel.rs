@@ -155,13 +155,14 @@ pub fn parse_sel_params(params: &[String]) -> Result<Vec<SelDimSpec>, ZarrError>
 
         let (method, val_str) = if let Some((m_str, v_str)) = rhs.split_once("::") {
             let m = match m_str.trim().to_ascii_lowercase().as_str() {
+                "exact" => SelMethod::Exact,
                 "nearest" => SelMethod::Nearest,
                 "pad" | "ffill" => SelMethod::Pad,
                 "backfill" | "bfill" => SelMethod::Backfill,
                 other => {
                     return Err(ZarrError::InvalidSel {
                         detail: format!(
-                            "unsupported sel method {other:?} on dimension {dim:?} (expected nearest, pad, ffill, backfill, bfill)"
+                            "unsupported sel method {other:?} on dimension {dim:?} (expected exact, nearest, pad, ffill, backfill, bfill)"
                         ),
                     });
                 }

@@ -1714,6 +1714,15 @@ impl WasmEngine {
 
         let var_opt = (!var_trimmed.is_empty()).then_some(var_trimmed.as_str());
         let mut shorthand_pins: FxHashMap<String, u64> = FxHashMap::default();
+        for (dim, idx) in parsed_sel.index_pins {
+            if let Some(prev_idx) = shorthand_pins.insert(dim.clone(), idx)
+                && prev_idx != idx
+            {
+                return Err(WasmError::bad_request(format!(
+                    "conflicting index selectors for dimension '{dim}'"
+                )));
+            }
+        }
         let mut resolved_fingerprint = Vec::new();
 
         if !parsed_sel.latest_dims.is_empty() || !parsed_sel.first_dims.is_empty() {

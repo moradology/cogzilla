@@ -5,14 +5,15 @@
   "sideEffects": false,
   "license": "MIT",
   "exports": {
-    ".": { "types": "./src/index.d.ts", "import": "./src/index.js" },
-    "./shared-fetch-pool": { "types": "./src/shared-fetch-pool.d.ts", "import": "./src/shared-fetch-pool.js" },
+    ".": { "types": "./src/index.d.ts", "import": "./src/index.js", "default": "./src/index.js" },
+    "./shared-fetch-pool": { "types": "./src/shared-fetch-pool.d.ts", "import": "./src/shared-fetch-pool.js", "default": "./src/shared-fetch-pool.js" },
     "./pkg/*": "./pkg/*"
   },
   "files": ["src/index.js", "src/index.d.ts", "src/shared-fetch-pool.js", "src/shared-fetch-pool.d.ts", "pkg/", "examples/", "README.md"],
   "scripts": {
+    "prepack": "node scripts/prepack.mjs",
     "test": "node --test test/*.test.mjs",
-    "build:wasm": "bash ../../scripts/build-wasm.sh simd128 ./pkg",
+    "build:wasm": "cd ../.. && bash scripts/build-wasm.sh simd128 packages/cogzilla-wasm/pkg && node packages/cogzilla-wasm/scripts/session-bindings.mjs",
     "postbuild:wasm": "node scripts/session-bindings.mjs"
   }
 }

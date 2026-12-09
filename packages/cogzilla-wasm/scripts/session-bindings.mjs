@@ -16,13 +16,8 @@ if (!source.includes('export function createSessionBindings()')) {
   if (/^export /m.test(body)) throw new Error('Unrecognized wasm-bindgen export');
   const members = [...names, 'initSync'].join(', ');
   writeFileSync(path, 'export function createSessionBindings() {\n' + body +
-    '\nreturn { ' + members + ', legacyZarrSelectors: true, default: __wbg_init };\n}\n' +
+    '\nreturn { ' + members + ', default: __wbg_init };\n}\n' +
     'export const { ' + members + ', default: init } = createSessionBindings();\nexport default init;\n');
   writeFileSync(types, readFileSync(types, 'utf8') +
     '\nexport function createSessionBindings(): Omit<typeof import("./cogzilla_wasm.js"), "createSessionBindings">;\n');
 }
-const { copyFileSync } = await import('node:fs');
-const { execFileSync } = await import('node:child_process');
-copyFileSync(new URL('./coordinate-label.js', import.meta.url), new URL('../pkg/coordinate-label.js', import.meta.url));
-execFileSync('python3', ['../../scripts/generate_third_party_licenses.py', '--package', 'cogzilla-wasm',
-  '--target', 'wasm32-unknown-unknown', '--output', './pkg/THIRD-PARTY-LICENSES.txt'], { stdio: 'inherit' });

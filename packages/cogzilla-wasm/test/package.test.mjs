@@ -122,7 +122,7 @@ test('Zarr selectors are lossless, immutable and refreshable', async () => {
   }
   assert.equal(w.opens.length, 0);
   const view = await r.openZarr('/z', { variable: 't', select });
-  assert.deepEqual(w.opens[0].selectors, ['i=index:1','exact=9007199254740993','n=nearest:123','time=latest','first=first']);
+  assert.deepEqual(w.opens[0].selectors, ['i=index::1','exact=exact::9007199254740993','n=nearest::123','time=latest','first=first']);
   select.time.by = 'first';
   const updated = await view.refresh();
   assert.notEqual(view, updated);
@@ -132,7 +132,7 @@ test('Zarr selectors are lossless, immutable and refreshable', async () => {
   for (const [v, i] of [[updated, 2], [view, 1]]) {
     assert.equal(v.metadata.selection.time.index, i);
     await v.renderTile(tile, { style: { kind: 'band', band: 1, colormap: 'gray' } });
-    assert.deepEqual(w.renders.at(-1).sel, Object.keys(select).map(k => k + '=index:' + (k === 'i' ? 1 : i)));
+    assert.deepEqual(w.renders.at(-1).sel, Object.keys(select).map(k => k + '=index::' + (k === 'i' ? 1 : i)));
     assert.equal(w.renders.at(-1).variable, 't');
     assert.equal(w.renders.at(-1).bidx, undefined);
   }
@@ -197,7 +197,7 @@ test('npm pack includes the matching binary, JS, declarations and example', () =
     const files = pack.files.map(f => f.path);
     assert.equal(pack.name, '@cogzilla/wasm');
     for (const path of ['src/index.js','src/index.d.ts','src/shared-fetch-pool.js','src/shared-fetch-pool.d.ts',
-      'pkg/cogzilla_wasm.js','pkg/cogzilla_wasm_bg.wasm','examples/maplibre-protocol.js','README.md']) {
+      'pkg/LICENSE','pkg/NOTICE','pkg/cogzilla_wasm.js','pkg/cogzilla_wasm_bg.wasm','examples/maplibre-protocol.js','README.md']) {
       assert.ok(files.includes(path), path);
     }
     assert.ok(files.every(p => !p.startsWith('test/') && !p.startsWith('scripts/')));
@@ -305,4 +305,100 @@ test('default binding locates its sibling binary and respects an explicit wasmUr
     }
     assert.deepEqual(fetched, [binary.href, override]);
   } finally { globalThis.fetch = original; }
+});
+
+test('tile bounds follow the open TMS and per-render overrides', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { geotiff } = await import('./fixtures.mjs');
+  const module = await readFile(new URL('../pkg/cogzilla_wasm_bg.wasm', import.meta.url));
+  const renderer = await createRenderer({ module });
+  const source = geotiff(16, 37);
+  try {
+    const cog = await renderer.openCog(source, { tms: 'WorldCRS84Quad' });
+    const east = { ...tile, x: 1 };
+    const png = await cog.renderTile(east);
+    assert.deepEqual([...new Uint8Array(png, 0, 8)], [137,80,78,71,13,10,26,10]);
+    for (const tms of ['WebMercatorQuad', 'WorldMercatorWGS84Quad']) {
+      await assert.rejects(cog.renderTile(east, { tms }), { code: 'INVALID_TILE' });
+    }
+    await assert.rejects(cog.renderTile({ ...east, x: 2 }), { code: 'INVALID_TILE' });
+    await assert.rejects(cog.renderTile({ ...east, y: 1 }), { code: 'INVALID_TILE' });
+    const web = await renderer.openCog(source);
+    await assert.rejects(web.renderTile(east), { code: 'INVALID_TILE' });
+    assert.deepEqual(await web.renderTile(east, { tms: 'WorldCRS84Quad' }), png);
+  } finally { renderer.dispose(); }
+});
+
+test('compiled styles use a bounded LRU and retire active handles after their last render', async () => {
+  const w = mock(), gates = [Promise.withResolvers(), Promise.withResolvers()];
+  let started = 0;
+  w.render_tile_with_handle_cancelable = async (_id, _url, _z, _x, _y, handle) => {
+    if (handle === 1) await gates[started++].promise;
+    assert.ok(w.handles.has(handle));
+    return Uint8Array.of(1);
+  };
+  const r = await createRenderer({ wasmModule: w });
+  try {
+    const cog = await r.openCog('scene');
+    const render = max => cog.renderTile(tile, { style: { kind: 'band', band: 1, rescale: [0, max] } });
+    const first = render(1), second = render(1);
+    for (let i = 2; i <= 64; i++) await render(i);
+    await render(2); // Retain handle 2 when the oldest inactive handle is evicted.
+    await render(65);
+    await render(66);
+    assert.equal(w.handles.size, 65);
+    assert.ok(w.handles.has(2));
+    assert.ok(!w.handles.has(3));
+    gates[0].resolve();
+    await first;
+    assert.ok(w.handles.has(1));
+    gates[1].resolve();
+    await second;
+    assert.ok(!w.handles.has(1));
+    assert.equal(w.handles.size, 64);
+  } finally {
+    for (const gate of gates) gate.resolve();
+    r.dispose();
+  }
+  assert.equal(w.handles.size, 0);
+});
+
+test('real WASM distinguishes the literal label latest from the latest selector', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { fixtureStore } = await import('./fixtures.mjs');
+  const store = fixtureStore({ timeLabels: ['latest', 'first'] });
+  const module = await readFile(new URL('../pkg/cogzilla_wasm_bg.wasm', import.meta.url));
+  const renderer = await createRenderer({ module, fetch: store.fetch });
+  try {
+    const open = selector => renderer.openZarr('https://fixtures.test/forecast', {
+      variable: 'temperature_2m', select: { init_time: selector },
+    });
+    const exact = await open({ by: 'label', label: 'latest' });
+    assert.deepEqual(exact.metadata.selection.init_time, { index: 0, label: 'latest' });
+    await assert.rejects(open({ by: 'latest' }), /cannot resolve 'latest'/);
+    const exactFirst = await open({ by: 'label', label: 'first' });
+    const first = await open({ by: 'first' });
+    assert.deepEqual(exactFirst.metadata.selection.init_time, { index: 1, label: 'first' });
+    assert.deepEqual(first.metadata.selection.init_time, { index: 0, label: 'latest' });
+  } finally { renderer.dispose(); }
+});
+
+test('aborting one style preserves the gated COG payload for a sibling style', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { fixtureStore } = await import('./fixtures.mjs');
+  const store = fixtureStore();
+  const module = await readFile(new URL('../pkg/cogzilla_wasm_bg.wasm', import.meta.url));
+  const renderer = await createRenderer({ module, fetch: store.fetch });
+  try {
+    const cog = await renderer.openCog('https://fixtures.test/gated');
+    const controller = new AbortController();
+    const aborted = assert.rejects(cog.renderTile(tile, { signal: controller.signal }), { code: 'ABORTED' });
+    await store.requested;
+    const sibling = cog.renderTile(tile, { style: { kind: 'band', band: 1, rescale: [0, 80] } });
+    controller.abort();
+    await aborted;
+    store.release();
+    assert.deepEqual([...new Uint8Array(await sibling, 0, 8)], [137,80,78,71,13,10,26,10]);
+    assert.equal(store.payloads(), 1);
+  } finally { store.release(); renderer.dispose(); }
 });

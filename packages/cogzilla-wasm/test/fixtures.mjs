@@ -35,7 +35,7 @@ function arrayMetadata(shape, chunks, dimensions, type, attributes = {}) {
     codecs: [{ name: 'bytes', configuration: { endian: 'little' } }] };
 }
 
-export function fixtureStore({ numericTime = false } = {}) {
+export function fixtureStore({ numericTime = false, timeLabels } = {}) {
   const assets = new Map(), counts = new Map();
   let n = 2;
   function forecast() {
@@ -52,13 +52,16 @@ export function fixtureStore({ numericTime = false } = {}) {
       consolidated_metadata: { kind: 'inline', must_understand: false, metadata } })));
     put('latitude/c/0', new Float64Array([60,20,-20,-60]).buffer);
     put('longitude/c/0', new Float64Array([-120,-40,40,120]).buffer);
-    const labels = new Uint8Array(4 + n * 24);
+    const encoded = Array.from({length: n}, (_, i) => new TextEncoder().encode(
+      timeLabels?.[i] ?? ('2026-01-' + String(i + 1).padStart(2, '0') + 'T00:00:00Z')));
+    const labels = new Uint8Array(4 + encoded.reduce((sum, text) => sum + 4 + text.length, 0));
     const lengths = new DataView(labels.buffer);
     lengths.setUint32(0, n, true);
-    for (let i = 0; i < n; i++) {
-      const p = 4 + i * 24;
-      lengths.setUint32(p, 20, true);
-      labels.set(new TextEncoder().encode('2026-01-' + String(i + 1).padStart(2, '0') + 'T00:00:00Z'), p + 4);
+    let offset = 4;
+    for (const text of encoded) {
+      lengths.setUint32(offset, text.length, true);
+      labels.set(text, offset + 4);
+      offset += 4 + text.length;
     }
     const ints = BigUint64Array.from({length: n}, (_, i) => 9007199254740993n + BigInt(i) * 4n);
     put('init_time/c/0', numericTime ? ints.buffer : labels);
