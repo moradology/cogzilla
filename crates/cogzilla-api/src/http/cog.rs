@@ -385,7 +385,7 @@ pub(super) async fn handle_cog_tile(
     let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let cached = engine.tile_cache.get_or_render(cache_key, || {
         Box::pin(cog_tile_in_its_type(engine, cog_array, source, Box::pin(render_cog_raster_tile(
-            engine, pq.clone(), tms, parsed_xyz, cog_has_typed_retype, source,
+            engine, pq.clone(), req, cog_has_typed_retype, source,
         ))))
     }).await;
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
@@ -396,11 +396,11 @@ pub(super) async fn handle_cog_tile(
 }
 
 async fn render_cog_raster_tile(
-    engine: &Arc<TileEngine>, mut pq: ParsedQuery, tms: &str,
-    parsed_xyz: Option<ParsedTilePath<'_>>,
+    engine: &Arc<TileEngine>, mut pq: ParsedQuery, req: &CogTileReq<'_>,
     cog_has_typed_retype: bool,
     source: CogSource<'_>,
 ) -> Result<(Bytes, &'static str, Option<String>), TilerError> {
+    let CogTileReq { tms, parsed_xyz, raw_query, .. } = *req;
     let cogs = source.open(engine, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let Some((z, x, y, sc, ext)) = parsed_xyz else {
         return Err(TilerError::BadRequest("invalid z/x/y tile coord".into()));
@@ -495,6 +495,67 @@ async fn render_cog_raster_tile(
     }
     if rf.is_auto() {
         plan.format = TilerOutputFormat::Raster(rf.render_fmt());
+    }
+    if let Some(scheduler) = &engine.metatiles
+        && let [cog] = &cogs[..]
+        // A variable-width matrix can assign several x coordinates to the same footprint.
+        && tms_def.matrix(z).is_some_and(|m| m.variable_matrix_widths.is_empty())
+        && pq.buffer == 0.0 && vertical.is_none() && plan.ortho.dem_url.is_none()
+        && matches!(rf.render_fmt(), OutputFormat::Png | OutputFormat::Jpeg { .. } | OutputFormat::Webp { .. })
+        && cogzilla_tiler::metatile::is_metatile_eligible(&plan.style, engine.tiler.accelerated().is_some(), {
+            let affine = cog.index.full_res().pixel_to_crs;
+            affine.b != 0.0 || affine.d != 0.0
+        })
+    {
+        plan.format = TilerOutputFormat::Raster(OutputFormat::RawRgba);
+        let size = treq.tile_size;
+        // Preserve repeated parameters and their order. Only the encoder fields are
+        // immaterial after resolving an 8-bit visual product.
+        let render_params: Vec<_> = raw_query
+            .split('&')
+            .filter(|pair| {
+                !matches!(
+                    pair.split_once('=').map(|(name, _)| name),
+                    Some("format" | "f" | "quality")
+                )
+            })
+            .collect();
+        let key = cogzilla_tiler::metatile::MetatileCompatKey {
+            source_uri: cog.uri.clone(),
+            validator_or_gen: cog.id,
+            z,
+            tms_id: tms.to_owned(),
+            tile_size: size,
+            render_fingerprint: format!("{render_params:?}/{auto_etag:?}"),
+        };
+        let grey = plan.style.draws_one_grey_band() && plan.custom_colormap.is_none();
+        let reader = Arc::new(cog_reader(engine, cog));
+        let plan = Arc::new(plan);
+        let rgba = scheduler
+            .render_metatile_rows(key, (x, y), move |row| {
+                let reader = reader.clone();
+                let plan = plan.clone();
+                async move {
+                    let mut grid =
+                        GeoBox::from_tms_tile(tms_def, z, row.first_x, row.y, Some(size))?;
+                    grid.width *= row.columns;
+                    Ok(reader.render(&grid, &plan).await?.bytes)
+                }
+            })
+            .await?;
+        let encode = if grey {
+            cogzilla_tiler::encode_rgba_output
+        } else {
+            cogzilla_tiler::encode::encode_rgba_output_colour
+        };
+        let data = encode(
+            size as usize,
+            size as usize,
+            &rgba,
+            rf.render_fmt(),
+            pq.return_mask,
+        );
+        return Ok((data, ct, auto_etag));
     }
     let data = render_cogs_with_plan(engine, &cogs, &geobox, &plan).await?;
     let geotiff_nodata = resolve_geotiff_nodata(&pq, cogs.first().map(Arc::as_ref));

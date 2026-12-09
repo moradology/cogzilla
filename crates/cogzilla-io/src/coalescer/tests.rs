@@ -783,14 +783,11 @@ async fn active_prefix_requires_matching_generation_validator_and_live_waiters()
     ));
     object.spans.lock().push(Arc::downgrade(&flight));
     flight.append(&Bytes::from_static(b"abcd"), 8);
-    let mut late = coalescer.fetch_ranges_streaming(
-        7,
-        source.clone(),
-        validator.clone(),
-        &[(101, 2), (105, 2)],
-        None,
-        None,
-    );
+    let mut late = with_batching_budget(BatchingBudget::already_batched(), async {
+        coalescer.fetch_ranges_streaming(
+            7, source.clone(), validator.clone(), &[(101, 2), (105, 2)], None, None,
+        )
+    }).await;
     assert_eq!(&late[0].try_recv().unwrap().unwrap()[..], b"bc");
     assert_eq!(coalescer.pending_len(), 0);
 
@@ -1197,4 +1194,73 @@ async fn promotion_joins_new_coverage_and_sparse_bypass_checks_the_requested_ran
             .try_bypass_sparse(&source, None, [(8, 2)].into_iter())
             .is_ok()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn batching_budget_caps_initial_and_live_adaptive_deadlines() {
+    let source = CogSource::open_local(std::path::Path::new("Cargo.toml")).unwrap();
+    let ms = Duration::from_millis;
+    for late_budget in [false, true] {
+        let coalescer = RemoteRangeCoalescer::new_adaptive(ms(50), ms(100), 0, 1024);
+        let enqueue = |offset| {
+            coalescer.fetch_ranges_streaming(1, source.clone(), None, &[(offset, 1)], None, None)
+        };
+        let deadline = Instant::now() + ms(10);
+        let budget = BatchingBudget::deadline(deadline);
+        let _first = if late_budget {
+            enqueue(0)
+        } else {
+            with_batching_budget(budget, async { enqueue(0) }).await
+        };
+        tokio::time::advance(ms(8)).await;
+        let _second = if late_budget {
+            with_batching_budget(budget, async { enqueue(1) }).await
+        } else {
+            enqueue(1)
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(coalescer.pending_len(), 1);
+        tokio::time::advance(ms(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(coalescer.pending_len(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn already_batched_dispatches_without_advancing_time() {
+    let source = CogSource::open_local(std::path::Path::new("Cargo.toml")).unwrap();
+    let coalescer = RemoteRangeCoalescer::new(Duration::from_secs(30), 0, 1024);
+    for budget in [
+        BatchingBudget::already_batched(),
+        BatchingBudget::deadline(Instant::now() - Duration::from_secs(1)),
+    ] {
+        let start = Instant::now();
+        let _rx = with_batching_budget(budget, async {
+            coalescer.fetch_ranges_streaming(1, source.clone(), None, &[(0, 1)], None, None)
+        })
+        .await;
+        tokio::task::yield_now().await;
+        assert_eq!(coalescer.pending_len(), 0);
+        assert_eq!(Instant::now(), start);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn adaptive_disjoint_arrivals_do_not_extend_and_full_span_flushes() {
+    let source = CogSource::open_local("Cargo.toml").unwrap();
+    let ms = Duration::from_millis;
+    let coalescer = RemoteRangeCoalescer::new_adaptive(ms(10), ms(30), 2, 16);
+    let enqueue = |offset, len| {
+        coalescer.fetch_ranges_streaming(1, source.clone(), None, &[(offset, len)], None, None)
+    };
+    let _a = enqueue(0, 4);
+    tokio::time::advance(ms(8)).await;
+    let _b = enqueue(25, 4);
+    tokio::time::advance(ms(2)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(coalescer.pending_len(), 0);
+    let _c = enqueue(50, 6);
+    let _d = enqueue(58, 8);
+    tokio::task::yield_now().await;
+    assert_eq!(coalescer.pending_len(), 0);
 }

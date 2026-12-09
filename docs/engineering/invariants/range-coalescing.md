@@ -30,6 +30,8 @@ enforced_by:
   - crates/cogzilla-io/src/store/tests.rs::coalesces_remote_masked_tiles_across_block_requests
   - crates/cogzilla-io/src/store/tests.rs::concurrent_multi_range_uri_reads_preserve_order_empty_ranges_and_eof
   - crates/cogzilla-io/src/coalescer/tests.rs::local_file_atomic_replacement_never_coalesces_stale_fd_1660
+  - crates/cogzilla-io/src/coalescer/tests.rs::batching_budget_caps_initial_and_live_adaptive_deadlines
+  - crates/cogzilla-io/src/coalescer/tests.rs::already_batched_dispatches_without_advancing_time
   - crates/cogzilla-io/src/coalescer/tests.rs::adaptive_defaults_and_disable
   - crates/cogzilla-io/src/coalescer/tests.rs::adaptive_bypasses_sparse_idle_and_coalesces_staggered_bursts
   - crates/cogzilla-io/src/coalescer/tests.rs::adaptive_window_extends_on_near_deadline_arrival_and_caps_at_max_window
@@ -63,6 +65,9 @@ Both native (`cogzilla-io`) and browser (`cogzilla-wasm`) coalescers merge concu
 5. **Configured `ByteStore` range coalescing:** `CogStore`'s `ByteStore` range methods (`get_ranges` / `get_ranges_validated`) honour `COGZILLA_RANGE_*` gap, span, and coalesce-window settings.
 6. **Default-on adaptive server window, sparse bypass, cold span cap, and cancel pruning:** The server defaults to an adaptive `3 ms` / `10 ms` sliding window (`COGZILLA_RANGE_COALESCE_MS=3`, `COGZILLA_RANGE_COALESCE_MAX_MS=10`; library `CogStore::new()` stays `0 ms`). Per-origin telemetry bypasses quiet solo streams (`>= 20 ms` idle) and `< 6 ms` low-RTT origins at 0 ms wait, caps cold tracked origins (`ewma_rtt_us == 0`) to `2 MiB` spans until warm, prunes `tx.is_closed()` waiters on enqueue, and charges coalesced URI/indexed receiver waits to `upstream_wait`.
 7. **Active spans and streaming delivery.** A covered read can attach immediately to an active span for the same object generation and validator. A native HTTP 206 can publish complete interior slices once the headers establish the requested extent and validator. The final slice waits for body framing to complete. A valid shorter 206 serves covered slices and applies the usual EOF rules to the rest. After publishing an interior slice, a transient body read error can replay the GET for outstanding waiters only under a strong ETag pin. Satisfying or cancelling one waiter preserves the GET while another waiter needs bytes.
+8. **One batching budget across schedulers.** Native range reads attach to compatible active spans immediately. Each pending batch honors the earliest scoped `BatchingBudget` deadline of its callers, including late arrivals. Metatile row renders use `already_batched()` so downstream misses dispatch without another intentional wait. Only a mergeable arrival can extend the idle window, up to the absolute deadline. A saturated wire span or item/byte threshold flushes the batch.
+
+The COG tile handler enables dynamic metatiles when `COGZILLA_DYNAMIC_METATILE_MS` is positive (milliseconds, default `0`). Eligible single-source PNG, JPEG, and WebP requests share raw RGBA row strips across formats. Isolated requests skip the collection timer. User-buffered tiles, variable-width matrices, vertical shifts, and external RPC DEMs follow the individual tile path.
 
 ## WASM (`cogzilla-wasm` & `examples/wasm-demo/shared-fetch-pool.js`)
 

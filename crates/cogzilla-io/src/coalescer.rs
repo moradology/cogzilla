@@ -40,6 +40,33 @@ pub const DEFAULT_SERVER_COALESCE_MAX_MS: u64 = 10;
 pub const MAX_COALESCE_MS: u64 = 25;
 pub const MAX_COALESCE_MAX_MS: u64 = 50;
 
+/// Absolute limit on intentional batching delay across cooperating schedulers.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchingBudget(Instant);
+
+tokio::task_local! { static BATCHING_BUDGET: BatchingBudget; }
+
+impl BatchingBudget {
+    pub fn already_batched() -> Self {
+        Self(Instant::now())
+    }
+
+    pub fn deadline(deadline: Instant) -> Self {
+        Self(deadline)
+    }
+}
+
+/// Nested scopes can only shorten the caller's deadline.
+pub async fn with_batching_budget<F: std::future::Future>(
+    budget: BatchingBudget,
+    fut: F,
+) -> F::Output {
+    let deadline = BATCHING_BUDGET
+        .try_with(|outer| outer.0.min(budget.0))
+        .unwrap_or(budget.0);
+    BATCHING_BUDGET.scope(BatchingBudget(deadline), fut).await
+}
+
 const FLUSH_ITEM_THRESHOLD: usize = 64;
 const FLUSH_BYTE_THRESHOLD: u64 = 16 * 1024 * 1024;
 const SPARSE_IDLE_US: u64 = 20_000;
@@ -213,7 +240,8 @@ struct PendingBatch {
     callers: usize,
     pruned_at_enqueue: usize,
     enqueue_us: u64,
-    idle_deadline_us: Arc<AtomicU64>,
+    deadline: Arc<Mutex<Instant>>,
+    hard_deadline: Instant,
     origin: Option<Arc<OriginState>>,
     flush_notify: Arc<Notify>,
     gap_stashes: Vec<GapStashTarget>,
@@ -622,6 +650,16 @@ impl RemoteRangeCoalescer {
         let burst_idle_us = (window_us / 2).max(MIN_BURST_IDLE_US).min(window_us);
         let adaptive_sliding = self.adaptive.enabled && self.max_window > self.window;
 
+        let now = Instant::now();
+        let budget = BATCHING_BUDGET
+            .try_with(|b| b.0)
+            .unwrap_or(now + self.max_window);
+        let span_limit = effective_span_limit(
+            self.max_span_bytes,
+            self.adaptive.enabled,
+            origin.as_deref(),
+        );
+
         let key = (Arc::as_ptr(&object) as usize, validator.clone(), kind);
         let spawn_flusher = match self.pending.entry(key.clone()) {
             Entry::Occupied(mut entry) => {
@@ -639,6 +677,7 @@ impl RemoteRangeCoalescer {
                 batch.span_concurrency = batch.span_concurrency.min(span_concurrency);
                 batch.callers = batch.callers.saturating_add(1);
                 batch.enqueue_us = now_us;
+                let old_count = batch.items.len();
                 batch.items.extend(new_items);
                 batch.total_bytes = batch.total_bytes.saturating_add(added_bytes);
                 if let Some(gs) = gap_stash
@@ -648,27 +687,32 @@ impl RemoteRangeCoalescer {
                 {
                     batch.gap_stashes.push(gs);
                 }
-                if batch.items.len() >= FLUSH_ITEM_THRESHOLD
-                    || batch.total_bytes >= FLUSH_BYTE_THRESHOLD
-                {
-                    batch.flush_notify.notify_one();
-                } else if adaptive_sliding {
-                    batch
-                        .idle_deadline_us
-                        .fetch_max(now_us.saturating_add(burst_idle_us), Ordering::Release);
+                let (flush, merge) = classify_arrival(
+                    &batch.items, old_count, batch.total_bytes, self.gap_threshold, span_limit,
+                );
+                batch.hard_deadline = batch.hard_deadline.min(budget);
+                let mut deadline = batch.deadline.lock();
+                let next = if flush || *deadline <= now {
+                    now
+                } else if adaptive_sliding && merge {
+                    (*deadline).max(now + Duration::from_micros(burst_idle_us))
+                } else {
+                    *deadline
                 }
+                .min(batch.hard_deadline);
+                if next < *deadline {
+                    batch.flush_notify.notify_one();
+                }
+                *deadline = next;
                 None
             }
             Entry::Vacant(entry) => {
                 let notify = Arc::new(Notify::new());
-                let immediate =
-                    new_items.len() >= FLUSH_ITEM_THRESHOLD || added_bytes >= FLUSH_BYTE_THRESHOLD;
-                let initial_us = now_us.saturating_add(window_us);
-                let idle_deadline_us = Arc::new(AtomicU64::new(initial_us));
-                let start = Instant::now();
-                let hard_deadline = start + self.max_window;
-                let initial_deadline =
-                    (self.adaptive.epoch + Duration::from_micros(initial_us)).min(hard_deadline);
+                let hard_deadline = budget.min(now + self.max_window);
+                let (flush, _) =
+                    classify_arrival(&new_items, 0, added_bytes, self.gap_threshold, span_limit);
+                let until = if flush { now } else { (now + self.window).min(hard_deadline) };
+                let deadline = Arc::new(Mutex::new(until));
                 if let Some(ref origin) = origin {
                     origin.pending_batches.fetch_add(1, Ordering::Release);
                 }
@@ -681,21 +725,19 @@ impl RemoteRangeCoalescer {
                     callers: 1,
                     pruned_at_enqueue: 0,
                     enqueue_us: now_us,
-                    idle_deadline_us: idle_deadline_us.clone(),
+                    deadline: deadline.clone(),
+                    hard_deadline,
                     origin: origin.clone(),
                     flush_notify: notify.clone(),
                     gap_stashes: gap_stash.into_iter().collect(),
                 });
-                Some((notify, idle_deadline_us, immediate, initial_deadline, hard_deadline))
+                Some((notify, deadline))
             }
         };
 
         drop(spans);
 
-        if let Some((notify, idle_deadline_us, immediate, initial_deadline, hard_deadline)) =
-            spawn_flusher
-        {
-            let window = self.window;
+        if let Some((notify, deadline)) = spawn_flusher {
             let gap = self.gap_threshold;
             let max_span = self.max_span_bytes;
             let adaptive = self.adaptive.clone();
@@ -708,25 +750,14 @@ impl RemoteRangeCoalescer {
                 origin,
             };
             tokio::spawn(async move {
-                if !immediate && !window.is_zero() {
-                    let mut deadline = initial_deadline;
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = owner_guard.notify.notified() => break,
-                            _ = tokio::time::sleep_until(deadline) => {
-                                if adaptive_sliding {
-                                    let target_us = idle_deadline_us.load(Ordering::Acquire);
-                                    let next = (adaptive.epoch + Duration::from_micros(target_us))
-                                        .min(hard_deadline);
-                                    if next > deadline {
-                                        deadline = next;
-                                        continue;
-                                    }
-                                }
-                                break;
-                            }
-                        }
+                loop {
+                    let until = *deadline.lock();
+                    if until <= Instant::now() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = owner_guard.notify.notified() => {},
+                        _ = tokio::time::sleep_until(until) => {},
                     }
                 }
                 execute_batch(owner_guard, object, gap, max_span, adaptive.enabled).await;
@@ -751,6 +782,46 @@ fn attach_to_active(
         }
     }
     Some(item)
+}
+
+fn effective_span_limit(max_span: u64, adaptive: bool, origin: Option<&OriginState>) -> u64 {
+    if adaptive && origin.is_some_and(|o| o.ewma_rtt_us.load(Ordering::Relaxed) == 0) {
+        max_span.min(COLD_SPAN_CAP_BYTES)
+    } else {
+        max_span
+    }
+}
+
+/// Use the wire planner so gaps, overlaps and the span cap match dispatch exactly.
+fn classify_arrival(
+    items: &[PendingItem],
+    old_count: usize,
+    bytes: u64,
+    gap: u64,
+    limit: u64,
+) -> (bool, bool) {
+    if items.len() >= FLUSH_ITEM_THRESHOLD || bytes >= FLUSH_BYTE_THRESHOLD {
+        return (true, false);
+    }
+    if let [item] = items {
+        return (u64::from(item.len) >= limit, false);
+    }
+    let reqs = items
+        .iter()
+        .enumerate()
+        .map(|(slot, item)| TileByteReq {
+            slot,
+            offset: item.offset,
+            len: item.len,
+        })
+        .collect();
+    let spans = coalesce_ranges(reqs, gap, limit);
+    let saturated = spans.iter().any(|span| span.end - span.start >= limit);
+    let merge = spans.iter().any(|span| {
+        span.items.iter().any(|r| r.slot < old_count)
+            && span.items.iter().any(|r| r.slot >= old_count)
+    });
+    (saturated, merge)
 }
 
 impl PendingBatch {
@@ -782,16 +853,7 @@ impl PendingBatch {
         let mut items: Vec<_> = items.into_iter().map(Some).collect();
         // Before origin RTT is measured (cold TCP/TLS pool), cap merged spans to avoid slow-start
         // stragglers on wide multi-block rows; once warm (or untracked), allow full `max_span_bytes`.
-        let eff_max_span = if adaptive_enabled
-            && self
-                .origin
-                .as_ref()
-                .is_some_and(|o| o.ewma_rtt_us.load(Ordering::Relaxed) == 0)
-        {
-            max_span_bytes.min(COLD_SPAN_CAP_BYTES)
-        } else {
-            max_span_bytes
-        };
+        let eff_max_span = effective_span_limit(max_span_bytes, adaptive_enabled, self.origin.as_deref());
         let spans = coalesce_ranges(reqs, gap_threshold, eff_max_span);
 
         let flights: Vec<_> = spans

@@ -173,6 +173,8 @@ pub mod geo;
 pub mod shift_grid;
 pub mod vertical;
 pub mod metadata;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod metatile;
 #[cfg(feature = "mosaic")]
 pub mod mosaic;
 pub mod multi_cog;

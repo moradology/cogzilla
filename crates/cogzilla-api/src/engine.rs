@@ -521,6 +521,7 @@ pub struct TileEngine {
     pub mosaicjson_cache: Arc<BoundedDocCache<MosaicJsonCacheEntry>>,
     pub geoparquet_cache: cogzilla_tiler::BoundedGeoparquetCache,
     pub tile_cache: Arc<TileCache>,
+    pub(crate) metatiles: Option<Arc<cogzilla_tiler::metatile::DynamicMetatileScheduler>>,
     pub auto_rescale_cache: Arc<cogzilla_tiler::AutoRescaleCache>,
     tile_cache_epoch: AtomicU64,
     tile_cache_sync_lock: std::sync::Mutex<()>,
@@ -624,6 +625,12 @@ impl TileEngine {
             stac_cache: cogzilla_tiler::stac::BoundedStacCache::default(),
             mosaicjson_cache,
             geoparquet_cache: cogzilla_tiler::BoundedGeoparquetCache::default(),
+            metatiles: match env_u64_positive("COGZILLA_DYNAMIC_METATILE_MS", 0) {
+                0 => None,
+                ms => Some(Arc::new(cogzilla_tiler::metatile::DynamicMetatileScheduler::new(
+                    std::time::Duration::from_millis(ms.min(60_000)),
+                ))),
+            },
             tile_cache: Arc::new(TileCache::new(tile_cache_max_bytes)),
             auto_rescale_cache,
             tile_cache_epoch: AtomicU64::new(0),

@@ -216,6 +216,7 @@ pub use cloud::{
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use coalescer::{
+    BatchingBudget, with_batching_budget,
     DEFAULT_COALESCE_MS, DEFAULT_SERVER_COALESCE_MAX_MS, DEFAULT_SERVER_COALESCE_MS,
     MAX_COALESCE_MAX_MS, MAX_COALESCE_MS, RANGE_COALESCE_MAX_MS_ENV, RANGE_COALESCE_MS_ENV,
 };
