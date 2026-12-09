@@ -131,3 +131,52 @@ test('transitioning a previously cached URL to Cache-Control: max-age=0 evicts s
   assert.equal(pool.stats().usedBytes, 0);
   assert.equal(await (await pool.fetch('https://cdn.example/flip.zarr/.zmetadata')).text(), 'v3');
 });
+
+test('span-joiner abort then same-key re-request does not leak the origin slot', async () => {
+  const pending = [];
+  const pool = new SharedFetchPool({
+    baseFetch: (url, init) =>
+      new Promise((resolve, reject) => {
+        const req = { resolve, signal: init.signal };
+        pending.push(req);
+        // The aborted fetch rejects late, leaving room for a same-key request to slip in.
+        init.signal.addEventListener('abort', () => setTimeout(() => reject(init.signal.reason), 20), {
+          once: true,
+        });
+      }),
+  });
+  const url = 'https://cdn.example/leak.tif';
+  const origin = 'https://cdn.example';
+
+  const ctlA = new AbortController();
+  const a = pool.fetch(url, { headers: { Range: 'bytes=0-99' }, signal: ctlA.signal });
+  const ctlB = new AbortController();
+  const b = pool.fetch(url, { headers: { Range: 'bytes=10-19' }, signal: ctlB.signal });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(pending.length, 1, 'B joins A’s span');
+  assert.equal(pool.stats().inFlightSubrangeHits, 1);
+
+  ctlA.abort();
+  ctlB.abort();
+  await assert.rejects(a, { name: 'AbortError' });
+  await assert.rejects(b, { name: 'AbortError' });
+
+  // C reuses A's flight key before the aborted fetch has rejected.
+  const c = pool.fetch(url, { headers: { Range: 'bytes=0-99' } });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(pending.length, 2, 'C dispatches a fresh fetch');
+  pending[1].resolve(
+    new Response(new Uint8Array(100), {
+      status: 206,
+      headers: { 'Content-Range': 'bytes 0-99/1000' },
+    }),
+  );
+  assert.equal((await (await c).arrayBuffer()).byteLength, 100);
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(pool._originFlights.get(origin) ?? 0, 0);
+  assert.equal(pool._originBusyCount(origin), 0);
+  assert.equal(pool._slotWaiters.size, 0);
+  assert.equal(pool._inFlight.size, 0);
+  assert.equal(pool._inFlightSpans.size, 0);
+});
