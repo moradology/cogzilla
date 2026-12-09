@@ -8,12 +8,12 @@
 //! - **Zero gather-copy per-slot pinning (`BatchStorage::Slots`)**: Immediately after rendering,
 //!   each successful tile's exclusive, 4-byte-aligned [`Bytes`] buffer is retained directly in its
 //!   slot with **zero** WASM→WASM gather `memcpy` and **zero** WASM→JS copy. Per-tile consumers
-//!   calling [`WasmTileBatch::tile_view`], [`WasmTileBatch::tile_clamped_view`],
-//!   [`WasmTileBatch::tile_f32_view`], [`WasmTileBatch::with_tile_view`], or
-//!   [`WasmTileBatch::tile_ptr`] pay `0` copies end-to-end (`1×` payload memory high-water mark).
+//!   calling `WasmTileBatch::tile_view`, `WasmTileBatch::tile_clamped_view`,
+//!   `WasmTileBatch::tile_f32_view`, `WasmTileBatch::with_tile_view`, or
+//!   `WasmTileBatch::tile_ptr` pay `0` copies end-to-end (`1×` payload memory high-water mark).
 //! - **On-demand 4-byte-aligned contiguous arena (`BatchStorage::Packed`)**: Bulk consumers that
-//!   request [`WasmTileBatch::payload_view`], [`WasmTileBatch::payload_ptr`], or
-//!   [`WasmTileBatch::copy_payload`] materialize one contiguous 4-byte-aligned arena lazily on
+//!   request `WasmTileBatch::payload_view`, `WasmTileBatch::payload_ptr`, or
+//!   `WasmTileBatch::copy_payload` materialize one contiguous 4-byte-aligned arena lazily on
 //!   first call (adopting single-tile batches with `0` copies). Borrowed slots are tracked
 //!   individually (`[AtomicU64; 4]` bitset with `Acquire`/`Release` ordering) so **only** the
 //!   specific slot(s) whose live view/pointer (`tile_view`, `tile_clamped_view`, `tile_f32_view`,

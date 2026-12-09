@@ -13,13 +13,13 @@
 //! - **Pinned linear address across `memory.grow()`**: [`WasmTileView`] pins its exclusive
 //!   [`Bytes`] at `[ptr() .. ptr() + len())` until `.free()` (or `[Symbol.dispose]()`) runs.
 //!   WASM `memory.grow()` never relocates live allocations, while every call to
-//!   [`WasmTileView::as_view`], [`WasmTileView::as_clamped_view`], or [`WasmTileView::as_f32_view`]
+//!   `WasmTileView::as_view`, `WasmTileView::as_clamped_view`, or `WasmTileView::as_f32_view`
 //!   re-reads the current `WebAssembly.Memory.buffer` so views can be re-acquired cleanly after
 //!   buffer detachment.
-//! - **Scoped consumption**: Prefer [`WasmTileView::with_view`] or
-//!   [`WasmTileView::consume_and_free`] so the owner handle stays pinned on the WASM stack for the
+//! - **Scoped consumption**: Prefer `WasmTileView::with_view` or
+//!   `WasmTileView::consume_and_free` so the owner handle stays pinned on the WASM stack for the
 //!   exact duration of synchronous consumption and raw `TypedArray` views never outlive `.free()`.
-//!   Call [`WasmTileView::copy_to_owned`] whenever bytes must outlive `.free()` or transfer across
+//!   Call `WasmTileView::copy_to_owned` whenever bytes must outlive `.free()` or transfer across
 //!   `postMessage`.
 
 use bytes::Bytes;
