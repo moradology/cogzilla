@@ -60,7 +60,7 @@ fn on_ttl_expiry_rotates_geo_cache_only_for_mutable_sources() {
         empty_v3_hierarchy(),
         ZarrSourceRevision::Mutable {
             root: remote_root("v1"),
-            data_generation: DataGeneration(1),
+            data_generation: DataGeneration(next_store_generation()),
         },
         1,
     );

@@ -229,24 +229,26 @@ impl CachedZarrStore {
         }
     }
 
-    /// Store handle to serve for this entry: the virtual store, or `adapter` scoped to the
-    /// current revision.
-    pub(crate) fn out_store<S: ByteStore>(
+    /// Store handle for this entry: the virtual store, or `adapter` scoped to `revision`
+    /// (which must be `self.revision()`).
+    fn out_store<S: ByteStore>(
         &self,
         adapter: &ByteStoreZarrAdapter<S>,
+        revision: &ZarrSourceRevision,
     ) -> ByteStoreZarrAdapter<S> {
         match self.source.virtual_store() {
             Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-            None => adapter.with_revision(&self.source.revision()),
+            None => adapter.with_revision(revision),
         }
     }
 
-    /// `(out_store, hierarchy, revision)` cache-hit triple.
+    /// `(out_store, hierarchy, revision)` cache-hit triple, deriving the revision once.
     pub(crate) fn hit<S: ByteStore>(
         &self,
         adapter: &ByteStoreZarrAdapter<S>,
     ) -> (ByteStoreZarrAdapter<S>, Arc<ZarrHierarchy>, ZarrSourceRevision) {
-        (self.out_store(adapter), Arc::clone(&self.hierarchy), self.revision())
+        let revision = self.revision();
+        (self.out_store(adapter, &revision), Arc::clone(&self.hierarchy), revision)
     }
 
     /// Root revalidated after TTL expiry: refresh `fetched_at` and, for [`CachedSource::Mutable`],
