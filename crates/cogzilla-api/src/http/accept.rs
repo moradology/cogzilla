@@ -31,6 +31,89 @@ pub(super) fn is_negotiable_auto_path(segs: &[&str]) -> bool {
     matches!(segs.last().copied(), Some("preview" | "feature"))
 }
 
+/// Outcome of `Accept` negotiation for one request: the single source of truth for the chosen
+/// format, `Vary: Accept`, and the tile-cache variant salt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Negotiation {
+    /// The route/request is not negotiable: no `Vary`, no salt (TiTiler default).
+    #[default]
+    Off,
+    /// Negotiable, but no `Accept` header picked a format; default output still varies by `Accept`.
+    NoMatch { explicit_auto: bool },
+    /// `Accept` picked this format extension (`"avif"`, `"jxl"`, `"webp"`, `"png"`, or `"jpg"`).
+    Chosen { fmt: &'static str },
+}
+
+impl Negotiation {
+    /// Resolve negotiation for a request. `negotiable` says whether the route takes part at all
+    /// (explicit `?format=auto` or the opt-in default); `accept` is the joined `Accept` header.
+    pub(crate) fn resolve(negotiable: bool, explicit_auto: bool, accept: Option<&str>) -> Self {
+        if !negotiable {
+            return Self::Off;
+        }
+        match accept.and_then(negotiate) {
+            Some(fmt) => Self::Chosen { fmt },
+            None => Self::NoMatch { explicit_auto },
+        }
+    }
+
+    /// `Vary` value every response of a negotiable request must carry.
+    pub(crate) fn vary(&self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::NoMatch { .. } | Self::Chosen { .. } => Some("Accept"),
+        }
+    }
+
+    /// Cache-key salt: the chosen format, so negotiated variants never share an entry.
+    pub(crate) fn cache_salt(&self) -> Option<&'static str> {
+        self.chosen_format()
+    }
+
+    pub(crate) fn chosen_format(&self) -> Option<&'static str> {
+        match *self {
+            Self::Chosen { fmt } => Some(fmt),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_chosen(&self) -> bool {
+        matches!(self, Self::Chosen { .. })
+    }
+}
+
+/// Typed tile-cache variant key: a request path plus the salts that select a distinct encoded
+/// variant (`Accept`-negotiated format, vertical-datum shift-grid generation).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TileVariantKey<'a> {
+    path: &'a str,
+    accept: Option<&'static str>,
+    grids_gen: Option<u64>,
+}
+
+impl<'a> TileVariantKey<'a> {
+    pub(crate) fn new(path: &'a str, negotiation: &Negotiation, grids_gen: Option<u64>) -> Self {
+        Self { path, accept: negotiation.cache_salt(), grids_gen }
+    }
+
+    /// The path salted with the negotiated format (`{path}|accept={fmt}`); borrowed when unsalted.
+    pub(crate) fn salted_path(&self) -> std::borrow::Cow<'a, str> {
+        match self.accept {
+            Some(fmt) => format!("{}|accept={fmt}", self.path).into(),
+            None => self.path.into(),
+        }
+    }
+
+    /// Full cache key: `{salted_path}?{raw_query}[#grids={gen}]`.
+    pub(crate) fn cache_key(&self, raw_query: &str) -> String {
+        let base = self.salted_path();
+        match self.grids_gen {
+            Some(g) => format!("{base}?{raw_query}#grids={g}"),
+            None => format!("{base}?{raw_query}"),
+        }
+    }
+}
+
 /// All `Accept` header lines joined with `", "` (RFC 9110 §5.3 list combination).
 pub(super) fn joined_accept(headers: &hyper::HeaderMap) -> Option<String> {
     let parts: Vec<&str> =
@@ -176,6 +259,40 @@ mod tests {
         assert!(!is_negotiable_tile_path(&["cog", "tiles", "WebMercatorQuad", "1", "2", "3.png"]));
         assert!(!is_negotiable_tile_path(&["cog", "tiles", "WebMercatorQuad"]));
         assert!(!is_negotiable_tile_path(&["pmtiles", "tiles", "WebMercatorQuad", "1", "2", "3"]));
+    }
+
+    #[test]
+    fn negotiation_states() {
+        let off = Negotiation::resolve(false, false, Some("image/png"));
+        assert_eq!(off, Negotiation::Off);
+        assert_eq!((off.vary(), off.cache_salt(), off.is_chosen()), (None, None, false));
+
+        let none = Negotiation::resolve(true, true, Some("*/*"));
+        assert_eq!(none, Negotiation::NoMatch { explicit_auto: true });
+        assert_eq!(Negotiation::resolve(true, false, None), Negotiation::NoMatch { explicit_auto: false });
+        assert_eq!((none.vary(), none.cache_salt(), none.chosen_format()), (Some("Accept"), None, None));
+
+        let png = Negotiation::resolve(true, false, Some("image/png"));
+        assert_eq!(png, Negotiation::Chosen { fmt: "png" });
+        assert_eq!((png.vary(), png.cache_salt(), png.is_chosen()), (Some("Accept"), Some("png"), true));
+    }
+
+    #[test]
+    fn tile_variant_keys_are_distinct() {
+        let off = TileVariantKey::new("/cog/tiles/1/2/3", &Negotiation::Off, None);
+        assert!(matches!(off.salted_path(), std::borrow::Cow::Borrowed("/cog/tiles/1/2/3")));
+        assert_eq!(off.cache_key("url=a"), "/cog/tiles/1/2/3?url=a");
+        let keys = [
+            off.cache_key("url=a"),
+            TileVariantKey::new("/p", &Negotiation::Chosen { fmt: "png" }, None).cache_key("q"),
+            TileVariantKey::new("/p", &Negotiation::Chosen { fmt: "webp" }, None).cache_key("q"),
+            TileVariantKey::new("/p", &Negotiation::Chosen { fmt: "webp" }, Some(1)).cache_key("q"),
+            TileVariantKey::new("/p", &Negotiation::Chosen { fmt: "webp" }, Some(2)).cache_key("q"),
+            TileVariantKey::new("/p", &Negotiation::NoMatch { explicit_auto: true }, None).cache_key("q"),
+        ];
+        assert_eq!(keys[3], "/p|accept=webp?q#grids=1");
+        let set: std::collections::HashSet<_> = keys.iter().collect();
+        assert_eq!(set.len(), keys.len());
     }
 
     #[test]

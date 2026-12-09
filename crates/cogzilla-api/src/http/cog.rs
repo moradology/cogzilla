@@ -342,10 +342,14 @@ pub(super) async fn handle_cog_tile(
 ) -> Resp {
     let CogTileReq { tms, parsed_xyz, path, raw_query, if_none_match } = *req;
     // Shifted heights depend on the grid files too: a changed network grid gets new keys.
-    let cache_key = match pq.vertical_datum {
-        Some(_) => format!("{path}?{raw_query}#grids={}", engine.tiler.shift_grids().generation()),
-        None => format!("{path}?{raw_query}"),
-    };
+    // `path` already carries the `Accept` salt (applied once in dispatch), hence `Off` here.
+    let grids_gen = pq.vertical_datum.map(|_| engine.tiler.shift_grids().generation());
+    let cache_key = crate::http::accept::TileVariantKey::new(
+        path,
+        &crate::http::accept::Negotiation::Off,
+        grids_gen,
+    )
+    .cache_key(raw_query);
     // When the encoded tile cache is enabled, validate freshness before looking up a warm entry
     // so overwritten/deleted local files and TTL-expired remote sources invalidate cached tiles.
     // When tile caching is disabled (max_bytes == 0), every request renders via `open_query_urls`,

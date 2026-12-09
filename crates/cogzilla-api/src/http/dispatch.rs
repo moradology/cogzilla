@@ -852,82 +852,72 @@ where
         || (engine.accept_negotiation()
             && pq.format_param.is_none()
             && crate::http::accept::is_negotiable_tile_path(&segs));
-    let salted_path;
-    let path = match negotiable
-        .then(|| crate::http::accept::joined_accept(req.headers()))
-        .flatten()
-        .and_then(|a| crate::http::accept::negotiate(&a))
-    {
-        Some(fmt) => {
-            pq.format_param = Some(fmt.to_string());
-            pq.accept_negotiated = true;
-            salted_path = format!("{path}|accept={fmt}");
-            salted_path.as_str()
-        }
-        None => path,
-    };
+    let accept = negotiable.then(|| crate::http::accept::joined_accept(req.headers())).flatten();
+    let negotiation =
+        crate::http::accept::Negotiation::resolve(negotiable, explicit_auto, accept.as_deref());
+    if let Some(fmt) = negotiation.chosen_format() {
+        pq.format_param = Some(fmt.to_string());
+    }
+    pq.negotiation = negotiation;
+    let salted_path = crate::http::accept::TileVariantKey::new(path, &negotiation, None).salted_path();
+    let path: &str = &salted_path;
     if is_viewshed_route(&segs) {
         // `/cog/viewshed` reads `radius` as metres, not as the 1..=64 algorithm pixel radius.
         pq.errors.retain(|e| e.param.as_deref() != Some("radius"));
     }
-    let req_ctx = RequestCtx {
-        engine, path, raw_query,
-        #[cfg(feature = "pgstac")]
-        query_pairs: &req_pairs,
-        host,
-        forwarded_prefix, if_none_match,
-    };
-
-    #[cfg(feature = "pgstac")]
-    let item_preview_holder: Option<String>;
-    #[cfg(feature = "pgstac")]
-    let item_prefix: String;
-    #[cfg(feature = "pgstac")]
-    let (req, segs, pgstac_item, pgstac_item_extent, route_mode) =
-        match resolve_pgstac_item_route(req_ctx, &method, &segs, &mut pq, req).await {
-            PgStacItemOutcome::Done(mut resp) => {
-                if negotiable {
-                    resp.headers_mut().append(hyper::header::VARY, HeaderValue::from_static("Accept"));
-                }
-                if host_and_prefix.is_some() {
-                    append_host_vary(resp.headers_mut(), engine);
-                }
-                return Ok(resp);
-            }
-            PgStacItemOutcome::Continue(req) => (
-                req,
-                segs,
-                None,
-                None,
-                stac::StacRouteMode::Stac,
-            ),
-            PgStacItemOutcome::RewriteToStac { req, item, extent, stac_prefix: prefix, item_preview } => {
-                item_preview_holder = item_preview;
-                let mut as_stac = vec!["stac"];
-                match &item_preview_holder {
-                    Some(preview) => as_stac.push(preview.as_str()),
-                    None => as_stac.extend_from_slice(&segs[4..]),
-                }
-                item_prefix = prefix;
-                (req, as_stac, Some(item), extent, stac::StacRouteMode::PgstacItem(&item_prefix))
-            }
+    let mut resp = 'resp: {
+        let req_ctx = RequestCtx {
+            engine, path, raw_query,
+            #[cfg(feature = "pgstac")]
+            query_pairs: &req_pairs,
+            host,
+            forwarded_prefix, if_none_match,
         };
-    #[cfg(not(feature = "pgstac"))]
-    let (pgstac_item, route_mode) = (None::<Arc<StacItem>>, stac::StacRouteMode::Stac);
 
-    if let Some(resp) = validate_request_query(&segs, &pq, req_dialect, pgstac_item.is_some()) {
-        return Ok(resp);
-    }
-
-    let stac_ctx = stac::StacContext {
-        route_mode,
-        pgstac_item,
         #[cfg(feature = "pgstac")]
-        pgstac_item_extent,
+        let item_preview_holder: Option<String>;
+        #[cfg(feature = "pgstac")]
+        let item_prefix: String;
+        #[cfg(feature = "pgstac")]
+        let (req, segs, pgstac_item, pgstac_item_extent, route_mode) =
+            match resolve_pgstac_item_route(req_ctx, &method, &segs, &mut pq, req).await {
+                PgStacItemOutcome::Done(resp) => break 'resp resp,
+                PgStacItemOutcome::Continue(req) => (
+                    req,
+                    segs,
+                    None,
+                    None,
+                    stac::StacRouteMode::Stac,
+                ),
+                PgStacItemOutcome::RewriteToStac { req, item, extent, stac_prefix: prefix, item_preview } => {
+                    item_preview_holder = item_preview;
+                    let mut as_stac = vec!["stac"];
+                    match &item_preview_holder {
+                        Some(preview) => as_stac.push(preview.as_str()),
+                        None => as_stac.extend_from_slice(&segs[4..]),
+                    }
+                    item_prefix = prefix;
+                    (req, as_stac, Some(item), extent, stac::StacRouteMode::PgstacItem(&item_prefix))
+                }
+            };
+        #[cfg(not(feature = "pgstac"))]
+        let (pgstac_item, route_mode) = (None::<Arc<StacItem>>, stac::StacRouteMode::Stac);
+
+        if let Some(resp) = validate_request_query(&segs, &pq, req_dialect, pgstac_item.is_some()) {
+            break 'resp resp;
+        }
+
+        let stac_ctx = stac::StacContext {
+            route_mode,
+            pgstac_item,
+            #[cfg(feature = "pgstac")]
+            pgstac_item_extent,
+        };
+        dispatch_family_route(req_ctx, method, &segs, pq, req_family, stac_ctx, req).await
     };
-    let mut resp = dispatch_family_route(req_ctx, method, &segs, pq, req_family, stac_ctx, req).await;
-    if negotiable {
-        resp.headers_mut().append(hyper::header::VARY, HeaderValue::from_static("Accept"));
+    // The one exit for every negotiable response (200, 304, errors, early returns).
+    if let Some(v) = negotiation.vary() {
+        resp.headers_mut().append(hyper::header::VARY, HeaderValue::from_static(v));
     }
     if host_and_prefix.is_some() {
         append_host_vary(resp.headers_mut(), engine);
