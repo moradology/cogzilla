@@ -16,7 +16,7 @@ cargo build --release -p cogzilla-server
 | Flag | Default | Meaning |
 | :--- | :--- | :--- |
 | `--bind` | `127.0.0.1:8080` | Listen address. The Docker image fixes this to `0.0.0.0:8080`; remap the port with `-p`. |
-| `--cache-mb` | `256` | Decoded-block cache size in MiB (Tier 1, RAM; overrides `COGZILLA_CACHE_MB`). Also sizes the Tier 1.5 compressed-in-RAM `RawBlockCache` to `cache_mb / 2` — see [cache-tiers.md](cache-tiers.md) and [the cache note](benchmarks.md#3-memory-overload-and-resource-knobs). |
+| `--cache-mb` | `256` | Decoded-block cache size in MiB (Tier 1, RAM; overrides `COGZILLA_CACHE_MB`). Also sizes the Tier 1.5 compressed-in-RAM `RawBlockCache` to `cache_mb / 2` — see [cache-tiers.md](cache-tiers.md) and [the cache note](benchmarks-v0.15.md#3-memory-overload-and-resource-knobs). |
 | `--tile-cache-mb` | `0` | Optional encoded-tile LRU micro-cache in MiB (Tier 0, RAM; overrides `COGZILLA_TILE_CACHE_MB`; `0` keeps request-level singleflight deduplication enabled with no retention). |
 | `--zarr-cache-mb` | `144` | Total Zarr byte-cache budget in MiB (overrides `COGZILLA_ZARR_CACHE_MB`): 1/9 shard indexes, the rest split evenly between raw compressed and decoded chunks (`16` + `64` + `64` MiB at the default). `0` disables Zarr chunk and shard-index retention. |
 | `--pmtiles-cache-mb` | `80` | Total PMTiles byte-cache budget in MiB (overrides `COGZILLA_PMTILES_CACHE_MB`): 1/5 leaf directories, 4/5 decoded tiles (`16` + `64` MiB at the default). `0` disables both caches. |

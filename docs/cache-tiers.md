@@ -1,6 +1,6 @@
 # Cache Architecture & Freshness
 
-`cogzilla` runs a single shared process with explicit, bounded in-process caches across every storage and compute layer. This document describes the caches that actually exist on `main`, their tier names (matching [configuration.md](configuration.md) and [benchmarks.md](benchmarks.md)), sizing knobs, eviction rules, freshness semantics, and invalidation hooks.
+`cogzilla` runs a single shared process with explicit, bounded in-process caches across every storage and compute layer. This document describes the caches that actually exist on `main`, their tier names (matching [configuration.md](configuration.md) and [the v0.15 benchmarks](benchmarks-v0.15.md)), sizing knobs, eviction rules, freshness semantics, and invalidation hooks.
 
 ## Raster block & tile cache tiers
 

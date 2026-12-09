@@ -2,7 +2,7 @@
 
 When a hardware Vulkan or Metal adapter is present, `cogzilla-server` can render some tiles on the GPU. It checks for a GPU at startup, ignores software renderers, measures how expensive a GPU call is on that machine, and uses the GPU only for work where that pays off. With no GPU it silently uses the CPU. You can force the CPU with `COGZILLA_GPU_POLICY=never`. The GPU code adds under 2 MiB to the server binary, and `cogzilla-lambda` never includes it.
 
-These are the results from the v0.15 run. Method, hardware and statistics are the same as in [benchmarks.md](benchmarks.md#methodology-and-scientific-controls).
+These are the results from the v0.15 run. Method, hardware and statistics are the same as in [benchmarks.md](benchmarks-v0.15.md#methodology-and-scientific-controls).
 
 ## Setup
 
