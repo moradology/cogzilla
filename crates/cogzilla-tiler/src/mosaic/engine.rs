@@ -208,8 +208,8 @@ pub(crate) fn composite_rgba_first(
     }
 }
 
-struct MosaicSceneFoldParams<'a> {
-    scenes: &'a [Vec<String>],
+struct MosaicSceneFoldParams<'a, H> {
+    scenes: &'a [H],
     scene_req: TileDispatch<'a>,
     unscale: bool,
     ahead: usize,
@@ -306,12 +306,16 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok((bytes, failed))
     }
 
-    pub(crate) async fn render_mosaic_scenes_style_with_report_and_path(
+    pub(crate) async fn render_mosaic_scenes_style_with_report_and_path<H, U>(
         &self,
-        scenes: &[Vec<String>],
+        scenes: &[H],
         req: TileDispatch<'_>,
         skip_unopened: bool,
-    ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath), TilerError> {
+    ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath), TilerError>
+    where
+        H: AsRef<[U]>,
+        U: AsRef<str>,
+    {
         if scenes.is_empty() {
             return Err(TilerError::BadRequest(
                 "mosaic requires at least one scene".into(),
@@ -321,14 +325,16 @@ impl<S: CogBlockStore> TilerContext<S> {
         self.render_mosaic_impl(scenes, req, 1, MOSAIC_SCENES_AHEAD, skip_unopened).await
     }
 
-    async fn open_scene(&self, scene: &[String]) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
+    async fn open_scene<U: AsRef<str>>(&self, scene: &[U]) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
         if let [only] = scene {
+            let only = only.as_ref();
             return Ok(vec![self.open_cog(only).await.map_err(|e| match e {
                 TilerError::Io(io) => asset_fetch_error(only, io),
                 other => other,
             })?]);
         }
         let futs = scene.iter().map(|uri| async move {
+            let uri = uri.as_ref();
             self.open_cog(uri).await.map_err(|e| match e {
                 TilerError::Io(io) => asset_fetch_error(uri, io),
                 other => other,
@@ -337,9 +343,9 @@ impl<S: CogBlockStore> TilerContext<S> {
         try_join_all(futs).await
     }
 
-    async fn render_mosaic_scene(
+    async fn render_mosaic_scene<U: AsRef<str>>(
         &self,
-        scene: &[String],
+        scene: &[U],
         base: TileDispatch<'_>,
         unscale: bool,
     ) -> Result<(Bytes, crate::array_type::DtypeRule), SceneFailure> {
@@ -549,12 +555,16 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     /// Render a front-to-back mosaic across `scenes` directly from [`TileDispatch`] and return
     /// the exact [`crate::plan::RenderPath`] executed.
-    pub(crate) async fn render_mosaic_scenes_style_with_path(
+    pub(crate) async fn render_mosaic_scenes_style_with_path<H, U>(
         &self,
-        scenes: &[Vec<String>],
+        scenes: &[H],
         req: TileDispatch<'_>,
         skip_unopened: bool,
-    ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
+    ) -> Result<(Bytes, crate::plan::RenderPath), TilerError>
+    where
+        H: AsRef<[U]>,
+        U: AsRef<str>,
+    {
         let (bytes, _, path) = self.render_mosaic_impl(scenes, req, 1, MOSAIC_SCENES_AHEAD, skip_unopened).await?;
         Ok((bytes, path))
     }
@@ -603,11 +613,15 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok((values, kind))
     }
 
-    async fn fold_mosaic_numeric(
+    async fn fold_mosaic_numeric<H, U>(
         &self,
-        params: &MosaicSceneFoldParams<'_>,
+        params: &MosaicSceneFoldParams<'_, H>,
         bands: usize,
-    ) -> Result<(FirstAccumulator, SceneErrorTracker), TilerError> {
+    ) -> Result<(FirstAccumulator, SceneErrorTracker), TilerError>
+    where
+        H: AsRef<[U]>,
+        U: AsRef<str>,
+    {
         let req = params.scene_req;
         let mut acc = FirstAccumulator::f64((req.tile_size as usize).pow(2), Some(bands));
         let tracker = self.fold_mosaic_scenes(params, &mut acc, |acc, src, rule| {
@@ -620,12 +634,16 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok((acc, tracker))
     }
 
-    async fn fold_mosaic_scenes(
+    async fn fold_mosaic_scenes<H, U>(
         &self,
-        p: &MosaicSceneFoldParams<'_>,
+        p: &MosaicSceneFoldParams<'_, H>,
         acc: &mut FirstAccumulator,
         mut on_scene: impl FnMut(&mut FirstAccumulator, &Bytes, crate::array_type::DtypeRule) -> Result<(), TilerError>,
-    ) -> Result<SceneErrorTracker, TilerError> {
+    ) -> Result<SceneErrorTracker, TilerError>
+    where
+        H: AsRef<[U]>,
+        U: AsRef<str>,
+    {
         let MosaicSceneFoldParams {
             scenes,
             scene_req,
@@ -639,10 +657,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         let scene_req = TileDispatch { style: &scene_style, ..scene_req };
         let mut window = ahead.clamp(1, max_ahead);
         let mut reading = OrderedLoads::new((0..scenes.len()).map(|i| {
-            let scene = &scenes[i];
+            let scene = scenes[i].as_ref();
             async move {
                 (
-                    scene.as_slice(),
+                    scene,
                     self.render_mosaic_scene(scene, scene_req, unscale).await,
                 )
             }
@@ -675,16 +693,20 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok(tracker)
     }
 
-    async fn render_mosaic_impl(
+    async fn render_mosaic_impl<H, U>(
         &self,
-        scenes: &[Vec<String>],
+        scenes: &[H],
         req: TileDispatch<'_>,
         ahead: usize,
         max_ahead: usize,
         skip_unopened: bool,
-    ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath), TilerError> {
+    ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath), TilerError>
+    where
+        H: AsRef<[U]>,
+        U: AsRef<str>,
+    {
         use crate::plan::RenderPath;
-        if scenes.is_empty() || scenes.iter().any(|s| s.is_empty()) {
+        if scenes.is_empty() || scenes.iter().any(|s| s.as_ref().is_empty()) {
             return Err(TilerError::BadRequest(
                 "mosaic requires at least one asset per scene".into(),
             ));
@@ -697,9 +719,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         // `RawF64` / `NpyF64` stay on it only for sources the single-COG renderer encodes
         // exactly (wide types, incl. exact 64-bit integers); narrower ones need the f64 mosaic
         // path below to be widened and typed (#2031).
-        if scenes.len() == 1 && scenes[0].len() == 1 {
-            let cog = self.open_cog(&scenes[0][0]).await.map_err(|e| match e {
-                TilerError::Io(io) => asset_fetch_error(&scenes[0][0], io),
+        if scenes.len() == 1 && scenes[0].as_ref().len() == 1 {
+            let only_uri = scenes[0].as_ref()[0].as_ref();
+            let cog = self.open_cog(only_uri).await.map_err(|e| match e {
+                TilerError::Io(io) => asset_fetch_error(only_uri, io),
                 other => other,
             })?;
             let f64_out = matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64);

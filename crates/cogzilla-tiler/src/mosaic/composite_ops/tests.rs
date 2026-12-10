@@ -1702,7 +1702,7 @@ fn mosaic_scene_tracker_propagates_work_when_skipping_failed_assets() {
     });
     let mut tracker = SceneErrorTracker::default();
     assert!(matches!(
-        tracker.observe_render::<()>(Err(err), &[], true),
+        tracker.observe_render::<()>(Err(err), &[] as &[&str], true),
         Err(TilerError::Work(_))
     ));
 }

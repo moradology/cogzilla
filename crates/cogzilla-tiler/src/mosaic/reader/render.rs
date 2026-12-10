@@ -37,15 +37,19 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         Some((tile, fmt))
     }
 
-    pub(super) async fn render_fast_xyz_scenes(
+    pub(super) async fn render_fast_xyz_scenes<H, U>(
         &self,
-        scenes: &[Vec<String>],
+        scenes: &[H],
         tile: cogzilla_proj::TileCoord,
         tile_size: u32,
         fmt: OutputFormat,
         plan: &RenderPlan,
         with_report: bool,
-    ) -> Result<MosaicRenderReport, TilerError> {
+    ) -> Result<MosaicRenderReport, TilerError>
+    where
+        H: AsRef<[U]>,
+        U: AsRef<str>,
+    {
         if scenes.is_empty() {
             return Ok(MosaicRenderReport {
                 output: EncodedOutput {
@@ -166,7 +170,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         };
         let scenes = self
             .catalog
-            .query_scenes_3857_async(&cq)
+            .lookup_scenes_3857(&cq)
             .await?;
 
         let mut out = Vec::new();
@@ -274,6 +278,46 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         grid: &GeoBox,
         plan: &RenderPlan,
     ) -> Result<Option<MosaicRenderReport>, TilerError> {
+        match scenes {
+            Some(scenes) => self.try_render_integer_selection_inner(scenes, grid, plan).await,
+            None => {
+                // Check cheap eligibility before querying the catalog.
+                let method = self.query.pixel_selection;
+                if !matches!(plan.format, TilerOutputFormat::Raster(OutputFormat::NpyF64))
+                    || plan.unscale
+                    || plan.color_formula.is_some()
+                    || !matches!(
+                        method,
+                        Selection::First
+                            | Selection::Highest
+                            | Selection::Lowest
+                            | Selection::LastBandHigh
+                            | Selection::LastBandLow
+                            | Selection::Medoid
+                            | Selection::QualityHigh
+                            | Selection::QualityLow
+                    )
+                    || !crate::plan::grid::ValidatedGrid::try_new(grid)?.is_north_up()
+                    || grid.width.max(grid.height) > 4096
+                {
+                    return Ok(None);
+                }
+                let (queried, _) = self.catalog_scene_hrefs(grid, false).await?;
+                self.try_render_integer_selection_inner(&queried, grid, plan).await
+            }
+        }
+    }
+
+    async fn try_render_integer_selection_inner<H, U>(
+        &self,
+        scenes: &[H],
+        grid: &GeoBox,
+        plan: &RenderPlan,
+    ) -> Result<Option<MosaicRenderReport>, TilerError>
+    where
+        H: AsRef<[U]>,
+        U: AsRef<str>,
+    {
         let probe = crate::work::current_cancel_probe();
         use crate::exact_f64::{
             ExactF64RenderRequest, exact_output_kind, sample_exact_array, sample_exact_stack,
@@ -327,14 +371,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             return Ok(None);
         }
 
-        let queried;
-        let scenes = match scenes {
-            Some(scenes) => scenes,
-            None => {
-                (queried, _) = self.catalog_scene_hrefs(grid, false).await?;
-                &queried
-            }
-        };
         // Preserve per-scene transparency masks when compositing multiple scenes even if the
         // final NPY output omits the mask band; restore `plan.return_mask` before encoding.
         req.return_mask = plan.return_mask || scenes.len() > 1;
@@ -348,10 +384,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             .ctx
             .working_mem
             .try_acquire_at(cogzilla_rt::WorkingMemorySite::BboxRender, 0)?;
-        for hrefs in scenes {
+        for scene_entry in scenes {
+            let hrefs = scene_entry.as_ref();
             probe.check()?;
             let cogs = match try_join_all(hrefs.iter().map(|uri| async {
-                let cog = self.ctx.open_cog(uri).await?;
+                let cog = self.ctx.open_cog(uri.as_ref()).await?;
                 Ok(self.ctx.store.with_nodata(&cog, plan.nodata_override))
             }))
             .await
@@ -481,13 +518,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 
         loop {
             {
-                let pass_hrefs: &[Vec<String>] = &scene_hrefs;
+                let pass_hrefs: &[SceneUris] = &scene_hrefs;
                 let mut opens = OrderedLoads::new((0..pass_hrefs.len()).map(|i| {
-                    let hrefs = &pass_hrefs[i];
+                    let hrefs = pass_hrefs[i].as_slice();
                     async move {
                         let open_res = try_join_all(hrefs.iter().map(|uri| async {
                             self.ctx
-                                .open_cog(uri)
+                                .open_cog(uri.as_ref())
                                 .await
                                 .map(|c| self.ctx.store.with_nodata(&c, plan.nodata_override))
                         }))

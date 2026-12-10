@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cogzilla_catalog::{CatalogQuery, SceneCatalog, wgs84_bbox_to_3857};
+use cogzilla_catalog::{CatalogQuery, SceneCatalog, SceneUris, wgs84_bbox_to_3857};
 #[cfg(not(target_arch = "wasm32"))]
 use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};

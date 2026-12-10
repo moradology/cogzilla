@@ -25,6 +25,7 @@ fn decode_manifest_rejects_invalid_epsg_width_or_height() {
         bbox: Some(bb),
         bbox_column: Some("bbox".into()),
         crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
+        ..Default::default()
     };
     let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
     let err = decode_manifest_geoparquet(&bytes).unwrap_err();
@@ -141,6 +142,7 @@ fn decode_manifest_geoparquet_rejects_bad_width_affine_and_missing_columns() {
         bbox: Some(bb),
         bbox_column: Some("bbox".into()),
         crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
+        ..Default::default()
     };
 
     // Missing 'affine' column

@@ -247,11 +247,14 @@ pub use cogzilla_catalog::{
 pub use cogzilla_catalog::load_catalog_json_file;
 #[cfg(all(feature = "browser-parquet", target_arch = "wasm32"))]
 pub use cogzilla_catalog::GeoparquetCatalog;
+#[cfg(all(feature = "mosaic", feature = "parquet"))]
+pub use cogzilla_catalog::wkb_envelope;
 #[cfg(feature = "mosaic")]
 pub use cogzilla_catalog::{
-    CatalogError, CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog, MosaicJsonCatalog,
-    SampleGrid, SceneCatalog, SceneEntry, cql2, load_catalog_json_str,
-    load_catalog_json_str_for_uri, tile_to_quadkey, wgs84_bbox_to_3857, wkb_envelope,
+    CatalogError, CatalogLookup, CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog,
+    MosaicJsonCatalog, SampleGrid, SceneCatalog, SceneEntry, SceneUris, cql2,
+    load_catalog_json_str,
+    load_catalog_json_str_for_uri, tile_to_quadkey, wgs84_bbox_to_3857,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::{CogStore, DiskBlockCache};

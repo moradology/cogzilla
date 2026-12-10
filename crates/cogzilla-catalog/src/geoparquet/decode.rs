@@ -130,28 +130,26 @@ pub(super) fn decode_datetime_intervals_column(
     }
 }
 
-fn map_def_values<T>(
+fn map_def_iter<T>(
     dc: &DecodedColumn,
-    vals: &[T],
+    mut vals: impl Iterator<Item = T>,
     out: &mut Vec<RowValue>,
     leaf: &mini_parquet::LeafColumn,
-    mut map: impl FnMut(&T) -> RowValue,
+    mut map: impl FnMut(T) -> RowValue,
 ) -> Result<(), mini_parquet::ParquetError> {
     let Some(defs) = dc.levels().def_levels() else {
-        out.extend(vals.iter().map(map));
+        out.extend(vals.map(map));
         return Ok(());
     };
     let max_def = dc.levels().max_def_level();
-    let mut vi = 0usize;
     for &d in defs {
         if d == max_def {
-            let v = vals.get(vi).ok_or_else(|| {
+            let v = vals.next().ok_or_else(|| {
                 corrupt(format!(
                     "corrupt Parquet column {:?}: fewer non-null values than definition levels",
                     leaf.path().join(".")
                 ))
             })?;
-            vi += 1;
             out.push(map(v));
         } else {
             out.push(RowValue::Null);
@@ -198,17 +196,17 @@ pub fn decoded_column_to_row_values_with_dt(
         ))
     })?;
     match &dc.values() {
-        TypedValues::Boolean(vals) => map_def_values(dc, vals, &mut out, leaf, |&b| RowValue::Bool(b))?,
+        TypedValues::Boolean(vals) => map_def_iter(dc, vals.iter(), &mut out, leaf, |&b| RowValue::Bool(b))?,
         TypedValues::Int32(vals) => {
             let (is_date, is_unsigned) = (leaf.is_date(), leaf.is_unsigned_int());
-            map_def_values(dc, vals, &mut out, leaf, |&raw| {
+            map_def_iter(dc, vals.iter(), &mut out, leaf, |&raw| {
                 let v = if is_unsigned { i64::from(raw as u32) } else { i64::from(raw) };
                 if is_date { RowValue::TimestampNs(i128::from(v) * NS_PER_DAY) } else { RowValue::Int(v) }
             })?;
         }
         TypedValues::Int64(vals) => {
             let ts_unit = leaf.timestamp_unit();
-            map_def_values(dc, vals, &mut out, leaf, |&v| {
+            map_def_iter(dc, vals.iter(), &mut out, leaf, |&v| {
                 if let Some((unit, _)) = ts_unit {
                     RowValue::TimestampNs(scale_ts_to_ns(v, unit))
                 } else if leaf.is_unsigned_int() {
@@ -218,11 +216,11 @@ pub fn decoded_column_to_row_values_with_dt(
                 }
             })?;
         }
-        TypedValues::Float(vals) => map_def_values(dc, vals, &mut out, leaf, |&v| RowValue::Float(f64::from(v)))?,
-        TypedValues::Double(vals) => map_def_values(dc, vals, &mut out, leaf, |&v| RowValue::Float(v))?,
+        TypedValues::Float(vals) => map_def_iter(dc, vals.iter(), &mut out, leaf, |&v| RowValue::Float(f64::from(v)))?,
+        TypedValues::Double(vals) => map_def_iter(dc, vals.iter(), &mut out, leaf, |&v| RowValue::Float(v))?,
         TypedValues::ByteArray(vals) => {
             let is_dt_col = parse_dt_strings && is_datetime_string_leaf(leaf);
-            map_def_values(dc, vals, &mut out, leaf, |raw| {
+            map_def_iter(dc, vals.iter(), &mut out, leaf, |raw| {
                 let s = if parse_dt_strings {
                     String::from_utf8_lossy(raw).into_owned()
                 } else {

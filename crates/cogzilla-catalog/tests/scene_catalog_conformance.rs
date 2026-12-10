@@ -128,7 +128,32 @@ async fn assert_scene_catalog_conformance<C: SceneCatalog + ?Sized>(
             sync_hits, expected_inside,
             "{name}: sync query_bbox_3857 inside footprint mismatch"
         );
+        let uri_hits: Vec<String> = catalog
+            .query_bbox_3857_uris(in_bb[0], in_bb[1], in_bb[2], in_bb[3])
+            .into_iter()
+            .map(|u| u.as_ref().to_owned())
+            .collect();
+        assert_eq!(
+            uri_hits, expected_inside,
+            "{name}: query_bbox_3857_uris inside footprint mismatch"
+        );
     }
+    let lookup_bbox = catalog.lookup_bbox_3857(in_bb[0], in_bb[1], in_bb[2], in_bb[3], None);
+    assert_eq!(
+        lookup_bbox.is_ready(),
+        spec.supports_sync_query,
+        "{name}: lookup_bbox_3857.is_ready() mismatch"
+    );
+    let lookup_bbox_hits: Vec<String> = lookup_bbox
+        .await
+        .unwrap_or_else(|e| panic!("{name}: lookup_bbox_3857 inside failed: {e}"))
+        .into_iter()
+        .map(|u| u.as_ref().to_owned())
+        .collect();
+    assert_eq!(
+        lookup_bbox_hits, expected_inside,
+        "{name}: lookup_bbox_3857 inside footprint mismatch"
+    );
     let async_hits = catalog
         .query_bbox_3857_async(in_bb[0], in_bb[1], in_bb[2], in_bb[3], None)
         .await
@@ -143,11 +168,16 @@ async fn assert_scene_catalog_conformance<C: SceneCatalog + ?Sized>(
             bbox_3857: in_bb,
             ..Default::default()
         };
-        let scenes_inside = catalog
-            .query_scenes_3857_async(&q_inside)
+        let lookup_scenes = catalog.lookup_scenes_3857(&q_inside);
+        assert_eq!(
+            lookup_scenes.is_ready(),
+            spec.supports_sync_query,
+            "{name}: lookup_scenes_3857.is_ready() mismatch"
+        );
+        let scenes_inside = lookup_scenes
             .await
             .unwrap_or_else(|e| {
-                panic!("{name}: query_scenes_3857_async inside round {round} failed: {e}")
+                panic!("{name}: lookup_scenes_3857 inside round {round} failed: {e}")
             });
         let scene_hrefs: Vec<String> = scenes_inside
             .iter()
@@ -155,7 +185,27 @@ async fn assert_scene_catalog_conformance<C: SceneCatalog + ?Sized>(
             .collect();
         assert_eq!(
             scene_hrefs, expected_inside,
-            "{name}: query_scenes_3857_async primary_hrefs mismatch on round {round}"
+            "{name}: lookup_scenes_3857 primary_hrefs mismatch on round {round}"
+        );
+
+        let lookup_uris = catalog.lookup_scene_uris_3857(&q_inside);
+        assert_eq!(
+            lookup_uris.is_ready(),
+            spec.supports_sync_query,
+            "{name}: lookup_scene_uris_3857.is_ready() mismatch"
+        );
+        let uri_groups = lookup_uris
+            .await
+            .unwrap_or_else(|e| {
+                panic!("{name}: lookup_scene_uris_3857 inside round {round} failed: {e}")
+            });
+        let resolved_firsts: Vec<String> = uri_groups
+            .iter()
+            .filter_map(|g| g.first_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            resolved_firsts, expected_inside,
+            "{name}: lookup_scene_uris_3857 mismatch on round {round}"
         );
     }
 

@@ -172,7 +172,7 @@ async fn geoparquet_zones_rejects_20000_deep_schema_with_invalid_zone_and_stays_
         fmd.write_stop();
     }
     let mut sl = 0i16;
-    fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
+    fmd.write_i32_field(&mut sl, 1, i32::from(PhysicalType::ByteArray));
     fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
     fmd.write_str_field(&mut sl, 4, "geometry");
     fmd.write_stop();

@@ -1179,7 +1179,7 @@ fn write_vector_features(
                 bbox: (!features.is_empty()).then_some(global_bb),
                 bbox_column: Some("bbox".into()),
                 ..GeoParquetV11Spec::default()
-            };
+    };
             let bytes = write_geoparquet(&cols, &geo, WriterOptions::default())?;
             write_atomic(out_path, &bytes)
         }

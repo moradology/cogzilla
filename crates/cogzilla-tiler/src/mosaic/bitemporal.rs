@@ -93,8 +93,8 @@ pub(crate) async fn query_catalog_window_with_assets_wgs84(
     validate_temporal_assets(assets)?;
     let win_grid = (window.selection == Selection::First).then_some(grid).flatten();
     if assets.is_empty() && wgs84_bbox.is_none() {
-        catalog
-            .query_bbox_3857_in_datetime_async(
+        let uris = catalog
+            .lookup_bbox_3857_in_datetime(
                 bbox_3857[0],
                 bbox_3857[1],
                 bbox_3857[2],
@@ -103,7 +103,8 @@ pub(crate) async fn query_catalog_window_with_assets_wgs84(
                 win_grid,
             )
             .await
-            .map_err(TilerError::from)
+            .map_err(TilerError::from)?;
+        Ok(uris.into_iter().map(|u| u.as_ref().to_owned()).collect())
     } else {
         let q = cogzilla_catalog::CatalogQuery {
             bbox_3857,
@@ -115,11 +116,11 @@ pub(crate) async fn query_catalog_window_with_assets_wgs84(
             ..Default::default()
         };
         let scenes = catalog
-            .query_scenes_3857_async(&q)
+            .lookup_scene_uris_3857(&q)
             .await?;
         Ok(scenes
             .into_iter()
-            .filter_map(|s| s.resolve_hrefs(assets, true)?.into_iter().next())
+            .filter_map(|s| s.first_str().map(str::to_owned))
             .collect())
     }
 }

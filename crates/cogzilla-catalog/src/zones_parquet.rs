@@ -31,7 +31,7 @@ use cogzilla_zonal::zone_types::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, Zon
 const LEAF_BATCH_TARGET_FEATURES: usize = 64;
 
 use cogzilla_raster::bboxes_intersect;
-use cogzilla_raster::wkb::{WkbCoordIter, WkbDecodeError, WkbKind, WkbVisitor, walk_wkb};
+use mini_parquet::wkb::{WkbCoordIter, WkbDecodeError, WkbKind, WkbVisitor, walk_wkb};
 
 // ============================================================================
 // Pure-Rust, bounds-checked ISO WKB / EWKB -> ZoneGeometry decoder
@@ -991,6 +991,10 @@ fn decode_prop_values(
         }
         PhysicalType::Int96 => Err(IoError::Unsupported(format!(
             "Parquet INT96 column '{}' is not supported",
+            leaf.path().join(".")
+        ))),
+        other => Err(IoError::Unsupported(format!(
+            "Parquet column '{}' has unsupported physical type {other:?}",
             leaf.path().join(".")
         ))),
     }

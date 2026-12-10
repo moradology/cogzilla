@@ -17,7 +17,7 @@ async fn zone_source_preserves_default_unknown_and_declared_geoparquet_crs_state
             geometry_types: vec!["Point".into()],
             bbox_column: None,
             ..GeoParquetV11Spec::default()
-        };
+    };
         write_geoparquet_with_raw_crs(&cols, &geo, crs, ParquetWriterOptions::default()).unwrap()
     };
 

@@ -296,7 +296,7 @@ impl ParquetFixtureBuilder {
                     rep,
                     timestamp_millis,
                 } => {
-                    fmd.write_i32_field(&mut l, 1, *pt as i32);
+                    fmd.write_i32_field(&mut l, 1, i32::from(*pt));
                     fmd.write_i32_field(&mut l, 3, *rep as i32);
                     fmd.write_str_field(&mut l, 4, name);
                     if *timestamp_millis {
@@ -322,7 +322,7 @@ impl ParquetFixtureBuilder {
                     converted_type,
                     logical_type,
                 } => {
-                    fmd.write_i32_field(&mut l, 1, *pt as i32);
+                    fmd.write_i32_field(&mut l, 1, i32::from(*pt));
                     if let Some(tl) = *type_length {
                         fmd.write_i32_field(&mut l, 2, tl);
                     }
@@ -422,23 +422,23 @@ impl ParquetFixtureBuilder {
                 fmd.write_i64_field(&mut cc, 2, dict_off.unwrap_or(ch.offset));
                 fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
                 let mut cm = 0i16;
-                fmd.write_i32_field(&mut cm, 1, ch.pt as i32);
+                fmd.write_i32_field(&mut cm, 1, i32::from(ch.pt));
                 fmd.write_field_hdr(&mut cm, 2, CompactType::List);
                 if let Some(encs) = rg.encodings_override.get(ci).filter(|e| !e.is_empty()) {
                     fmd.write_list_header(CompactType::I32, encs.len());
                     for &enc in encs {
-                        fmd.write_i32(enc as i32);
+                        fmd.write_i32(i32::from(enc));
                     }
                 } else {
                     fmd.write_list_header(CompactType::I32, 1);
-                    fmd.write_i32(ch.encoding as i32);
+                    fmd.write_i32(i32::from(ch.encoding));
                 }
                 fmd.write_field_hdr(&mut cm, 3, CompactType::List);
                 fmd.write_list_header(CompactType::Binary, ch.path.len());
                 for seg in &ch.path {
                     fmd.write_binary(seg.as_bytes());
                 }
-                fmd.write_i32_field(&mut cm, 4, ch.codec as i32);
+                fmd.write_i32_field(&mut cm, 4, i32::from(ch.codec));
                 fmd.write_i64_field(&mut cm, 5, ch.num_values as i64);
                 fmd.write_i64_field(&mut cm, 6, ch.uncomp as i64);
                 fmd.write_i64_field(&mut cm, 7, ch.comp as i64);

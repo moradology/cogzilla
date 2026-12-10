@@ -339,11 +339,36 @@ fn working_mem_rejections_emit_structured_warn_logs_for_tiler_and_zarr() {
         fn exit(&self, _: &Id) {}
     }
 
+    // Hold a second active Dispatch so tracing-core's `has_just_one` flag is false;
+    // otherwise parallel tests without a subscriber evaluate `Rebuilder::JustOne`
+    // on their own thread and cache `Interest::never()` on newly-registered
+    // callsites in `log_working_mem_rejection`.
+    struct KeepMultiDispatch;
+    impl Subscriber for KeepMultiDispatch {
+        fn enabled(&self, _: &Metadata<'_>) -> bool { false }
+        fn new_span(&self, _: &span::Attributes<'_>) -> Id { Id::from_u64(1) }
+        fn record(&self, _: &Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    let _multi_dispatch = tracing::subscriber::set_default(KeepMultiDispatch);
     let events = Arc::new(Mutex::new(Vec::new()));
     let subscriber = Capture(Arc::clone(&events));
     tracing::subscriber::with_default(subscriber, || {
         let busy = cogzilla_tiler::WorkError::Busy { needed: 500, available: 100, limit: 1000 };
         let too_large = cogzilla_tiler::WorkError::TooLarge { needed: 2000, limit: 1000 };
+        // Ensure both callsites are registered and their interest cache rebuilt
+        // after `has_just_one` is cleared (covers any concurrent registration
+        // already in flight before `_multi_dispatch` + `subscriber` were active).
+        let _ = error_to_full_http_response(&TilerError::Work(busy.clone()));
+        let _ = error_to_full_http_response(&TilerError::Work(too_large.clone()));
+        std::thread::yield_now();
+        tracing::callsite::rebuild_interest_cache();
+        events.lock().unwrap().clear();
+
         assert_eq!(error_to_full_http_response(&TilerError::Work(busy.clone())).status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(error_to_full_http_response(&TilerError::Work(too_large)).status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(error_to_full_http_response(&TilerError::Work(cogzilla_tiler::WorkError::Cancelled)).status(), StatusCode::from_u16(499).unwrap());

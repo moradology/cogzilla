@@ -56,6 +56,7 @@ async fn inspect_parquet_temporal_span_compares_i64_numerically() {
         bbox: Some(bb),
         bbox_column: Some("bbox".into()),
         crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
+        ..Default::default()
     };
     let opts = ParquetWriterOptions {
         row_group_size: 1,

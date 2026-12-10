@@ -204,7 +204,7 @@ fn write_data_page_v2_uncompressed_rle_dict_bytes(
     dhdr.write_field_hdr(&mut l, 7, CompactType::Struct);
     let mut dl = 0i16;
     dhdr.write_i32_field(&mut dl, 1, strings.len() as i32);
-    dhdr.write_i32_field(&mut dl, 2, Encoding::Plain as i32);
+    dhdr.write_i32_field(&mut dl, 2, i32::from(Encoding::Plain));
     dhdr.write_stop();
     dhdr.write_stop();
     let mut out = dhdr.buf;
@@ -237,7 +237,7 @@ fn write_data_page_v2_uncompressed_rle_dict_bytes(
     ph.write_i32_field(&mut v2, 1, strings.len() as i32); // num_values
     ph.write_i32_field(&mut v2, 2, 0); // num_nulls
     ph.write_i32_field(&mut v2, 3, strings.len() as i32); // num_rows
-    ph.write_i32_field(&mut v2, 4, Encoding::RleDictionary as i32);
+    ph.write_i32_field(&mut v2, 4, i32::from(Encoding::RleDictionary));
     ph.write_i32_field(&mut v2, 5, 0); // def_levels_byte_len
     ph.write_i32_field(&mut v2, 6, 0); // rep_levels_byte_len
     ph.write_bool_field(&mut v2, 7, true); // is_compressed

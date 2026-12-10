@@ -100,7 +100,9 @@ async fn geoparquet_extracts_declared_epsg_crs() {
             mini_parquet::geoparquet::GeoCrs::from_json(&serde_json::json!({
                 "type": "ProjectedCRS",
                 "name": "WGS 84 / UTM zone 33N",
-                "id": { "authority": "EPSG", "code": 32633 }
+                "id": { "authority": "EPSG", "code": 32633
+        ..Default::default()
+    }
             }))
             .unwrap(),
         ),

@@ -3,7 +3,7 @@ use super::blocks::{
     synthetic_tile_for_ifd, validate_block_request_caps, wait_for_block,
 };
 use super::blocks::{
-    apply_local_sidecar_to_tile, clone_for_decode, read_local_block_bytes, record_decode_join,
+    apply_local_sidecar_to_tile, clone_for_decode, record_decode_join, with_local_block_bytes,
 };
 use super::builder::run_heavy_cpu_with_sem;
 use super::ranges::MAX_COALESCED_SPAN;
@@ -92,15 +92,16 @@ impl CogStore {
                     let guard = self.cache.guard_for_source(key, cog.source_id, flight);
                     let rows = ifd.block_height(tile_idx);
                     let decode_res: Result<DecodedTile, IoError> = (|| {
-                        let bytes = read_local_block_bytes(cog_src, offset, count)?;
-                        let mut decoded = decode_tile_rows_for_mode::<true>(
-                            &bytes,
-                            ifd,
-                            cog.index.byte_order,
-                            cog_tile_nodata(&cog.index),
-                            Some(tile_idx),
-                            rows,
-                        )?;
+                        let mut decoded = with_local_block_bytes(cog_src, offset, count, |bytes| {
+                            Ok(decode_tile_rows_for_mode::<true>(
+                                bytes,
+                                ifd,
+                                cog.index.byte_order,
+                                cog_tile_nodata(&cog.index),
+                                Some(tile_idx),
+                                rows,
+                            )?)
+                        })?;
                         let mut decoded_mask_cache = FxHashMap::default();
                         apply_local_sidecar_to_tile(
                             &mut decoded,
@@ -419,10 +420,11 @@ impl CogStore {
             let sem = heavy.then(|| self.heavy_cpu_sem.clone());
             decode_set.spawn(async move {
                 let decode = move || {
-                    let bytes = read_local_block_bytes(&src, item.offset, item.count)?;
-                    Ok::<_, IoError>(decode_tile_rows_for_mode::<APPLY_MASK>(
-                        &bytes, &meta, byte_order, nodata, tidx, rows,
-                    )?)
+                    with_local_block_bytes(&src, item.offset, item.count, |bytes| {
+                        Ok(decode_tile_rows_for_mode::<APPLY_MASK>(
+                            bytes, &meta, byte_order, nodata, tidx, rows,
+                        )?)
+                    })
                 };
                 let res = if let Some(sem) = sem {
                     run_heavy_cpu_with_sem(sem, err_label, decode)
@@ -457,12 +459,14 @@ impl CogStore {
         let mut decoded_mask_cache: FxHashMap<usize, Vec<u8>> = FxHashMap::default();
         for item in owned.drain(..) {
             let decode_res: Result<DecodedTile, IoError> = (|| {
-                let bytes = read_local_block_bytes(ctx.cog_source, item.offset, item.count)?;
                 let rows = ctx.block_rows(item.slot);
                 let tidx = ctx.tile_indices.get(item.slot).and_then(|o| *o);
-                let mut decoded = decode_tile_rows_for_mode::<APPLY_MASK>(
-                    &bytes, ctx.ifd, byte_order, nodata, tidx, rows,
-                )?;
+                let mut decoded =
+                    with_local_block_bytes(ctx.cog_source, item.offset, item.count, |bytes| {
+                        Ok(decode_tile_rows_for_mode::<APPLY_MASK>(
+                            bytes, ctx.ifd, byte_order, nodata, tidx, rows,
+                        )?)
+                    })?;
                 if APPLY_MASK && let Some(Some(tidx)) = ctx.tile_indices.get(item.slot) {
                     apply_local_sidecar_to_tile(
                         &mut decoded,

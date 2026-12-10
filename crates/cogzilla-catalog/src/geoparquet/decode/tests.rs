@@ -138,6 +138,10 @@ fn repeated(values: TypedValues, max_def: u16, def: Vec<u16>, rep: Vec<u16>) -> 
     DecodedColumn::new(values, Levels::Repeated { max_def, max_rep: 1, def, rep }).unwrap()
 }
 
+fn byte_array_values<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(vals: I) -> TypedValues {
+    TypedValues::ByteArray(mini_parquet::ByteArrayBuffer::from_slices(vals).unwrap())
+}
+
 fn flat_strings(vals: Vec<Option<&str>>) -> DecodedColumn {
     let mut def_levels = Vec::with_capacity(vals.len());
     let mut bytes = Vec::new();
@@ -150,7 +154,7 @@ fn flat_strings(vals: Vec<Option<&str>>) -> DecodedColumn {
             None => def_levels.push(0),
         }
     }
-    optional(TypedValues::ByteArray(bytes), def_levels)
+    optional(byte_array_values(bytes), def_levels)
 }
 
 #[test]
@@ -508,7 +512,7 @@ fn decoded_column_to_row_values_covers_all_types_nulls_and_padding() {
 
     // ByteArray: valid UTF-8, invalid UTF-8 falls back to empty string, null -> Null
     let s_leaf = make_leaf(8, &["s"], PhysicalType::ByteArray, None, None);
-    let dc_s = optional(TypedValues::ByteArray(vec![b"hello".to_vec(), vec![0xff, 0xfe]]), vec![1, 1, 0]);
+    let dc_s = optional(byte_array_values([b"hello".as_slice(), &[0xff, 0xfe]]), vec![1, 1, 0]);
     assert_eq!(
         decoded_column_to_row_values(&dc_s, &s_leaf, 3).unwrap(),
         vec![
@@ -522,12 +526,12 @@ fn decoded_column_to_row_values_covers_all_types_nulls_and_padding() {
 #[test]
 fn null_map_value_preserves_the_following_href_key() {
     let keys = repeated(
-        TypedValues::ByteArray(vec![b"red".to_vec(), b"nir".to_vec()]),
+        byte_array_values([b"red".as_slice(), b"nir".as_slice()]),
         2,
         vec![2, 2],
         vec![0, 1],
     );
-    let hrefs = repeated(TypedValues::ByteArray(vec![b"nir.tif".to_vec()]), 4, vec![2, 4], vec![0, 1]);
+    let hrefs = repeated(byte_array_values([b"nir.tif".as_slice()]), 4, vec![2, 4], vec![0, 1]);
     let mut cols = HashMap::from([(0, keys), (1, hrefs)]);
     let rows =
         extract_row_assets(&AssetSchema::Map { key_leaf: 0, href_leaf: 1 }, &[], &mut cols, 1, &[])
@@ -538,15 +542,15 @@ fn null_map_value_preserves_the_following_href_key() {
 #[test]
 fn extract_row_assets_map_struct_json_and_direct_href() {
     // 1) Map schema with 3 rows: row 0 has 2 assets (one empty href skipped), row 1 empty, row 2 has 1 asset
-    let key_col = repeated(TypedValues::ByteArray(vec![
-            b"visual".to_vec(),
-            b"empty".to_vec(),
-            b"nir".to_vec(),
+    let key_col = repeated(byte_array_values([
+            b"visual".as_slice(),
+            b"empty".as_slice(),
+            b"nir".as_slice(),
         ]), 2, vec![2, 2, 0, 2], vec![0, 1, 0, 0]);
-    let href_col = repeated(TypedValues::ByteArray(vec![
-            b"s3://b/v.tif".to_vec(),
-            b"".to_vec(),
-            b"s3://b/n.tif".to_vec(),
+    let href_col = repeated(byte_array_values([
+            b"s3://b/v.tif".as_slice(),
+            b"".as_slice(),
+            b"s3://b/n.tif".as_slice(),
         ]), 3, vec![3, 3, 0, 3], vec![0, 1, 0, 0]);
     let mut map_cols = HashMap::from([(0usize, key_col), (1usize, href_col)]);
     let map_assets = extract_row_assets(

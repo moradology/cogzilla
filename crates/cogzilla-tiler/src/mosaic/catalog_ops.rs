@@ -186,7 +186,7 @@ pub async fn query_scenes_wgs84(
             grid,
         );
         let mut out = catalog
-            .query_scenes_3857_async(&q1)
+            .lookup_scenes_3857(&q1)
             .await?;
 
         let (wx0, wy0) = lonlat_deg_to_mercator(-180.0, s_min);
@@ -197,7 +197,7 @@ pub async fn query_scenes_wgs84(
             grid,
         );
         for sc in catalog
-            .query_scenes_3857_async(&q2)
+            .lookup_scenes_3857(&q2)
             .await?
         {
             if !out.contains(&sc) {
@@ -216,7 +216,7 @@ pub async fn query_scenes_wgs84(
             grid,
         );
         catalog
-            .query_scenes_3857_async(&q)
+            .lookup_scenes_3857(&q)
             .await?
     };
 
@@ -244,7 +244,7 @@ pub async fn query_scenes_3857(
     let allow_flat_fallback = !mosaic.supports_named_assets();
     let q = params.to_catalog_query(bbox_3857, grid);
     let mut scenes = catalog
-        .query_scenes_3857_async(&q)
+        .lookup_scenes_3857(&q)
         .await?;
     let mut grouped = Vec::with_capacity(scenes.len());
     scenes.retain(|sc| {
@@ -518,7 +518,7 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
         None,
     );
     let scenes = catalog
-        .query_scenes_3857_async(&q)
+        .lookup_scenes_3857(&q)
         .await?;
     let scenes = scenes.into_iter().filter_map(|scene| {
         let hrefs = scene.resolve_hrefs(&point_params.assets, allow_flat_fallback)?;
@@ -837,7 +837,7 @@ pub async fn query_mosaic_point_assets(
         None,
     );
     let scenes = catalog
-        .query_scenes_3857_async(&q)
+        .lookup_scenes_3857(&q)
         .await?;
     let grouped: Vec<Vec<String>> = scenes
         .into_iter()

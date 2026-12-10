@@ -802,22 +802,24 @@ impl SceneErrorTracker {
         self.rendered_any || self.saw_oob
     }
 
-    pub(crate) fn record_open_error(
+    pub(crate) fn record_open_error<U: AsRef<str>>(
         &mut self,
-        scene: &[String],
+        scene: &[U],
         err: TilerError,
         tolerate_failure: bool,
         redact_urls: bool,
     ) -> Result<(), TilerError> {
         let err = match (err, scene.first()) {
-            (TilerError::Io(io), Some(uri)) => asset_fetch_error(uri, io),
+            (TilerError::Io(io), Some(uri)) => asset_fetch_error(uri.as_ref(), io),
             (other, _) => other,
         };
         if tolerate_failure && is_skippable_scene_error(&err) {
             if redact_urls {
-                self.failed_assets.extend(scene.iter().map(|u| cogzilla_io::redact_http_url(u)));
+                self.failed_assets
+                    .extend(scene.iter().map(|u| cogzilla_io::redact_http_url(u.as_ref())));
             } else {
-                self.failed_assets.extend(scene.iter().cloned());
+                self.failed_assets
+                    .extend(scene.iter().map(|u| u.as_ref().to_owned()));
             }
             self.last_err = Some(err);
             Ok(())
@@ -829,7 +831,7 @@ impl SceneErrorTracker {
     pub(crate) fn observe_render<T>(
         &mut self,
         res: Result<T, TilerError>,
-        scene: &[String],
+        scene: &[impl AsRef<str>],
         tolerate_failure: bool,
     ) -> Result<Option<T>, TilerError> {
         match res {
@@ -844,16 +846,17 @@ impl SceneErrorTracker {
         }
     }
 
-    pub(crate) fn record_render_error(
+    pub(crate) fn record_render_error<U: AsRef<str>>(
         &mut self,
         err: TilerError,
-        scene: &[String],
+        scene: &[U],
         tolerate_failure: bool,
     ) -> Result<(), TilerError> {
         match err {
             TilerError::NotFound(_) => self.saw_oob = true,
             e if tolerate_failure && is_skippable_scene_error(&e) => {
-                self.failed_assets.extend(scene.iter().cloned());
+                self.failed_assets
+                    .extend(scene.iter().map(|u| u.as_ref().to_owned()));
                 self.last_err = Some(e);
             }
             e => return Err(e),

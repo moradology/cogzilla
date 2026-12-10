@@ -53,6 +53,7 @@ fn two_scene_catalog(bb_clear: [f64; 4], bb_cloudy: [f64; 4]) -> Vec<u8> {
         bbox: union_bbox([bb_clear, bb_cloudy].into_iter()).unwrap().map(catalog_envelope),
         bbox_column: Some("bbox".into()),
         crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
+        ..Default::default()
     };
     write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap()
 }

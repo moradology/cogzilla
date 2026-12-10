@@ -2768,10 +2768,11 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 [[package]]
 name = "mini-parquet"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/mini-parquet.git?branch=main#ea72e7b305f7dc4eb889fd84b61cc63a74ca141c"
+source = "git+ssh://git@github.com/moradology/mini-parquet.git?branch=main#0828802d7bf770fbba65e7b6e9331c9759d59260"
 dependencies = [
  "brotli",
  "flate2",
+ "lz4_flex",
  "ruzstd",
  "serde_json",
  "snap",

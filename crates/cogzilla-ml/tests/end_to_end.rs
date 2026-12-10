@@ -140,6 +140,7 @@ fn build_synthetic_labels_geoparquet(origin_x: f64, origin_y: f64) -> Vec<u8> {
         bbox: Some(bb),
         bbox_column: Some("bbox".into()),
         crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
+            ..Default::default()
     };
     write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap()
 }
