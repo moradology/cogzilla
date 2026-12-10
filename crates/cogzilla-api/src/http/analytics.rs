@@ -309,7 +309,7 @@ pub(super) async fn handle_mosaic_catalog_profile(
                 if lon_min.is_finite() && lat_min.is_finite() {
                     q.wgs84_bbox = Some([lon_min, lat_min, lon_max, lat_max]);
                 }
-                catalog.query_scenes_3857_async(&q).await?.into_iter()
+                catalog.lookup_scenes_3857(&q).await?.into_iter()
                     .find_map(|s| s.resolve_hrefs(&pq.assets, allow_flat_fallback))
                     .and_then(|v| v.into_iter().next())
             } else { None }

@@ -1,6 +1,11 @@
 //! Spatial catalog of the ordered results of a pgSTAC search.
 
-use cogzilla_catalog::{InMemoryCatalog, SceneCatalog, SceneEntry, wgs84_bbox_to_3857};
+use std::sync::Arc;
+
+use cogzilla_catalog::{
+    CatalogLookup, CatalogQuery, CatalogScene, InMemoryCatalog, SceneCatalog, SceneEntry,
+    SceneUris, wgs84_bbox_to_3857,
+};
 
 use crate::{MosaicItem, PgStacError};
 
@@ -63,14 +68,117 @@ impl PgStacSearchCatalog {
     }
 }
 
-impl SceneCatalog for PgStacSearchCatalog {
-    fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
-        let mut hits = self.index.query_bbox_3857(min_x, min_y, max_x, max_y);
+impl PgStacSearchCatalog {
+    fn query_dedup_uris(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Vec<Arc<str>> {
+        let mut hits = self.index.query_bbox_3857_uris(min_x, min_y, max_x, max_y);
         if hits.len() > 1 {
-            let mut seen = std::collections::HashSet::with_capacity(hits.len());
-            hits.retain(|uri| seen.insert(uri.clone()));
+            if hits.len() <= 16 {
+                let mut write = 1usize;
+                for read in 1..hits.len() {
+                    let dup = hits[..write].iter().any(|u| u.as_ref() == hits[read].as_ref());
+                    if !dup {
+                        if write != read {
+                            hits.swap(write, read);
+                        }
+                        write += 1;
+                    }
+                }
+                hits.truncate(write);
+            } else {
+                let mut seen = std::collections::HashSet::with_capacity(hits.len());
+                hits.retain(|uri| seen.insert(Arc::clone(uri)));
+            }
         }
         hits
+    }
+}
+
+impl SceneCatalog for PgStacSearchCatalog {
+    fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
+        self.query_dedup_uris(min_x, min_y, max_x, max_y)
+            .into_iter()
+            .map(|u| u.as_ref().to_owned())
+            .collect()
+    }
+
+    fn query_bbox_3857_uris(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Vec<Arc<str>> {
+        self.query_dedup_uris(min_x, min_y, max_x, max_y)
+    }
+
+    fn lookup_bbox_3857<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        _grid: Option<cogzilla_catalog::SampleGrid>,
+    ) -> CatalogLookup<'a, Vec<Arc<str>>> {
+        CatalogLookup::ok(self.query_dedup_uris(min_x, min_y, max_x, max_y))
+    }
+
+    fn lookup_scenes_3857<'a>(&'a self, q: &'a CatalogQuery) -> CatalogLookup<'a, Vec<CatalogScene>> {
+        if q.filter.is_some() || !q.collections.is_empty() {
+            return CatalogLookup::err(cogzilla_catalog::CatalogError::BadRequest(
+                "catalog backend does not support CQL2 / collection filtering".into(),
+            ));
+        }
+        if let Some(ref dt) = q.datetime {
+            if let Err(e) = cogzilla_catalog::DatetimeRange::parse(dt) {
+                return CatalogLookup::err(e);
+            }
+            return CatalogLookup::err(cogzilla_catalog::CatalogError::BadRequest(
+                "temporal datetime filtering (datetime_a / datetime_b) is not supported by this catalog (use STAC FeatureCollection, GeoParquet, or pgSTAC)"
+                    .into(),
+            ));
+        }
+        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
+        let mut uris = self.query_dedup_uris(min_x, min_y, max_x, max_y);
+        if let Some(limit) = q.scan_limit {
+            uris.truncate(limit);
+        }
+        CatalogLookup::ok(
+            uris.into_iter()
+                .map(|u| CatalogScene::from_single_uri(u.as_ref().to_owned()))
+                .collect(),
+        )
+    }
+
+    fn lookup_scene_uris_3857<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> CatalogLookup<'a, Vec<SceneUris>> {
+        if q.filter.is_some() || !q.collections.is_empty() {
+            return CatalogLookup::err(cogzilla_catalog::CatalogError::BadRequest(
+                "catalog backend does not support CQL2 / collection filtering".into(),
+            ));
+        }
+        if let Some(ref dt) = q.datetime {
+            if let Err(e) = cogzilla_catalog::DatetimeRange::parse(dt) {
+                return CatalogLookup::err(e);
+            }
+            return CatalogLookup::err(cogzilla_catalog::CatalogError::BadRequest(
+                "temporal datetime filtering (datetime_a / datetime_b) is not supported by this catalog (use STAC FeatureCollection, GeoParquet, or pgSTAC)"
+                    .into(),
+            ));
+        }
+        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
+        let mut uris = self.query_dedup_uris(min_x, min_y, max_x, max_y);
+        if let Some(limit) = q.scan_limit {
+            uris.truncate(limit);
+        }
+        CatalogLookup::ok(uris.into_iter().map(SceneUris::Single).collect())
     }
 
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {
