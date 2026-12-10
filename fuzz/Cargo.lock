@@ -147,6 +147,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "blosc-decode"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/blosc-decode.git?branch=main#d8d7efcd8ee831fe4166fb3f62ab844ce6ba9dfa"
+
+[[package]]
 name = "brotli"
 version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -243,6 +248,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmaps"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#a9779107f43a6e1884898002982a0b74c2253941"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "cog-header"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/cog-header.git?branch=main#b5743253cf56a12edd180dbdd6e5c81462c471e0"
+dependencies = [
+ "libm",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cogzilla-api"
 version = "0.15.0"
 dependencies = [
@@ -268,12 +290,12 @@ dependencies = [
  "bytes",
  "cogzilla-codec",
  "cogzilla-io",
- "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
  "cogzilla-zonal",
  "futures-util",
+ "mini-parquet",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -297,6 +319,7 @@ dependencies = [
  "libwebp-sys",
  "ruzstd",
  "thiserror 2.0.21",
+ "tiff-predictor",
  "zstd-sys",
  "zune-jpeg",
 ]
@@ -310,12 +333,12 @@ dependencies = [
  "cogzilla-api",
  "cogzilla-codec",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-raster",
  "cogzilla-tiff",
  "cogzilla-zarr",
  "hyper",
  "libfuzzer-sys",
+ "mini-parquet",
  "serde_json",
  "tokio",
 ]
@@ -338,6 +361,7 @@ dependencies = [
  "hex",
  "hmac",
  "js-sys",
+ "mini-parquet",
  "parking_lot",
  "quick-xml",
  "reqwest",
@@ -358,34 +382,21 @@ name = "cogzilla-kernel"
 version = "0.15.0"
 dependencies = [
  "bytes",
+ "cmaps",
  "cogzilla-codec",
  "cogzilla-proj",
  "cogzilla-raster",
  "crc32fast",
  "flate2",
  "image-webp",
+ "isoline",
  "jpeg-encoder",
  "libdeflater",
  "libwebp-sys",
  "mozjpeg",
+ "rastermath",
  "ravif",
  "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cogzilla-lz4"
-version = "0.15.0"
-
-[[package]]
-name = "cogzilla-parquet"
-version = "0.15.0"
-dependencies = [
- "cogzilla-codec",
- "cogzilla-raster",
- "cogzilla-rt",
- "serde_json",
- "snap",
  "thiserror 2.0.21",
 ]
 
@@ -406,14 +417,14 @@ version = "0.15.0"
 dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
- "serde_json",
- "thiserror 2.0.21",
+ "pure-proj",
 ]
 
 [[package]]
 name = "cogzilla-raster"
 version = "0.15.0"
 dependencies = [
+ "pure-proj",
  "serde_json",
 ]
 
@@ -426,6 +437,7 @@ name = "cogzilla-tiff"
 version = "0.15.0"
 dependencies = [
  "bytes",
+ "cog-header",
  "cogzilla-codec",
  "cogzilla-raster",
  "thiserror 2.0.21",
@@ -441,7 +453,6 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-io",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-pmtiles",
  "cogzilla-proj",
  "cogzilla-raster",
@@ -453,6 +464,8 @@ dependencies = [
  "dashmap",
  "futures-util",
  "half",
+ "mini-parquet",
+ "rustc-hash",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -475,8 +488,9 @@ name = "cogzilla-zarr"
 version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
+ "blosc-decode",
+ "bytes",
  "cogzilla-codec",
- "cogzilla-lz4",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
@@ -485,11 +499,13 @@ dependencies = [
  "half",
  "lz4_flex",
  "pco",
+ "rustc-hash",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "twox-hash",
+ "zarr-virtual",
 ]
 
 [[package]]
@@ -500,8 +516,8 @@ dependencies = [
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
+ "exactcover",
  "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -667,6 +683,15 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "exactcover"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#b4f703f770ee791b72d5d798e41a141528b16a00"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1106,6 +1131,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
+name = "isoline"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#b063093ef30fd3eb77bf70a5297244f7fdb19122"
+
+[[package]]
 name = "itertools"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1373,6 +1403,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
 name = "libwebp-sys"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1438,6 +1474,19 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mini-parquet"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/mini-parquet.git?branch=main#ce3c8c127ae5a6f1ed1345b7b39f412e8dc6f199"
+dependencies = [
+ "brotli",
+ "flate2",
+ "ruzstd",
+ "serde_json",
+ "snap",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "mio"
@@ -1680,6 +1729,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pure-proj"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?branch=main#5b1aa55a521536fe06de69b18cecf81cc82ae37c"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1829,6 +1887,11 @@ checksum = "6f97cdb2a36ed4183de61b2f824cc45c9f1037f28afe0a322e9fff4c108b5aaa"
 dependencies = [
  "rand_core 0.6.4",
 ]
+
+[[package]]
+name = "rastermath"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/rastermath.git?branch=main#00fbd9cf3ec54e68f10347ff8bd82e6205cce5b4"
 
 [[package]]
 name = "rav1e"
@@ -2267,6 +2330,11 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "tiff-predictor"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/tiff-predictor.git?branch=main#77cd3be95d62e16553bb48dc5ed7ccf0bd06d2b3"
 
 [[package]]
 name = "time"
@@ -2778,6 +2846,18 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
+]
+
+[[package]]
+name = "zarr-virtual"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/zarr-virtual.git?branch=main#1ab846bc27dae603be6b9ad8024643f46e3f4969"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "ruzstd",
+ "serde_json",
 ]
 
 [[package]]

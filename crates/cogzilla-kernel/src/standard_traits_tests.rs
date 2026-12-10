@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(feature = "expr-vm")]
 use crate::pixel_selection::Selection;
 
 #[test]

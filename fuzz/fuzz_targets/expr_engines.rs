@@ -10,8 +10,8 @@
 
 use arbitrary::Unstructured;
 use cogzilla_fuzz::exprgen::{Dialect, EXACT_BAND_MAX, Gen};
-use cogzilla_kernel::ExprProgram;
-use cogzilla_kernel::point_expr::Program;
+use cogzilla_kernel::expr_vm::Program as TileProgram;
+use cogzilla_kernel::point_expr::NumexprProgram;
 use libfuzzer_sys::fuzz_target;
 
 const BANDS: usize = 4;
@@ -41,8 +41,8 @@ fn run(data: &[u8]) -> arbitrary::Result<()> {
     }
     let bands32 = bands.map(|b| b as f32);
 
-    let vm = ExprProgram::compile(&text);
-    let point = Program::parse(&text, BANDS);
+    let vm = TileProgram::compile(&text).map_err(|e| e.to_string());
+    let point = NumexprProgram::parse(&text, BANDS).map_err(|e| e.to_string());
     let (vm, point) = match (vm, point) {
         (Ok(vm), Ok(point)) => (vm, point),
         (Err(_), Err(_)) => return Ok(()),
@@ -55,8 +55,12 @@ fn run(data: &[u8]) -> arbitrary::Result<()> {
             verdict(point.err()),
         ),
     };
-    let tile = f64::from(vm.eval_by_band(&bands32));
-    let pt = point.eval(0, &bands);
+    let tile = f64::from(
+        vm.as_pointwise()
+            .expect("exact dialect has no spatial ops")
+            .eval_by_band_number(&bands32),
+    );
+    let pt = point.output(0).expect("parsed numexpr has output 0").eval(&bands);
     assert!(
         tile == pt,
         "`{text}` at {bands:?}: tile VM gives {tile}, point evaluator gives {pt}"

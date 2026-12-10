@@ -2,7 +2,7 @@
 //!
 //! `cog-header` is a sans-IO, codec-free parser with its own copy of the small TIFF vocabulary
 //! types; each entry point here parses with it and converts the result into cogzilla's typed
-//! [`CogIndex`] (see [`crate::convert`]).
+//! [`CogIndex`].
 //!
 //! - [`parse_cog`] parses a contiguous prefix (or a whole in-memory file).
 //! - [`HeaderBytes`] accumulates sparse header fetches (e.g. non-COG remote GeoTIFFs whose IFDs

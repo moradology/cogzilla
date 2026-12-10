@@ -1,40 +1,110 @@
 use super::*;
-use cogzilla_catalog::parquet_fixture::{FixtureSchema, ParquetFixtureBuilder};
-use mini_parquet::{PhysicalType, Repetition};
 
 #[cfg(feature = "parquet")]
 fn build_minimal_stac_geoparquet(bbox: [f64; 4]) -> Vec<u8> {
-    let mut fb = ParquetFixtureBuilder::new();
-    fb.set_schema(vec![
-        FixtureSchema::group("schema", Repetition::Required, 2),
-        FixtureSchema::group("bbox", Repetition::Required, 4),
-        FixtureSchema::leaf("xmin", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::leaf("ymin", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::leaf("xmax", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::leaf("ymax", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::group("assets", Repetition::Optional, 1),
-        FixtureSchema::group("key_value", Repetition::Repeated, 2),
-        FixtureSchema::leaf("key", PhysicalType::ByteArray, Repetition::Required),
-        FixtureSchema::group("value", Repetition::Optional, 1),
-        FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
-    ]);
-    fb.add_kv(
-        "geo",
-        json!({
-            "version": "1.1.0",
-            "primary_column": "geometry",
-            "columns": {
-                "geometry": {
-                    "encoding": "WKB",
-                    "geometry_types": ["Polygon"],
-                    "crs": { "id": { "authority": "OGC", "code": "CRS84" }, "name": "WGS 84 (CRS84)" },
-                    "bbox": bbox
-                }
+    fn write_uvarint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
             }
-        })
-        .to_string(),
-    );
-    fb.finish().0
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn write_zigzag(out: &mut Vec<u8>, v: i64) {
+        write_uvarint(out, ((v << 1) ^ (v >> 63)) as u64);
+    }
+    fn write_hdr(out: &mut Vec<u8>, last: &mut i16, id: i16, ty: u8) {
+        let delta = id - *last;
+        if (1..=15).contains(&delta) {
+            out.push(((delta as u8) << 4) | ty);
+        } else {
+            out.push(ty);
+            write_zigzag(out, i64::from(id));
+        }
+        *last = id;
+    }
+    fn write_i32(out: &mut Vec<u8>, last: &mut i16, id: i16, v: i32) {
+        write_hdr(out, last, id, 5);
+        write_zigzag(out, i64::from(v));
+    }
+    fn write_str(out: &mut Vec<u8>, last: &mut i16, id: i16, s: &str) {
+        write_hdr(out, last, id, 8);
+        write_uvarint(out, s.len() as u64);
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn push_group(out: &mut Vec<u8>, name: &str, rep: i32, num_children: i32) {
+        let mut l = 0i16;
+        write_i32(out, &mut l, 3, rep);
+        write_str(out, &mut l, 4, name);
+        write_i32(out, &mut l, 5, num_children);
+        out.push(0);
+    }
+    fn push_leaf(out: &mut Vec<u8>, name: &str, pt: i32, rep: i32) {
+        let mut l = 0i16;
+        write_i32(out, &mut l, 1, pt);
+        write_i32(out, &mut l, 3, rep);
+        write_str(out, &mut l, 4, name);
+        out.push(0);
+    }
+
+    let geo = json!({
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "geometry_types": ["Polygon"],
+                "crs": { "id": { "authority": "OGC", "code": "CRS84" }, "name": "WGS 84 (CRS84)" },
+                "bbox": bbox
+            }
+        }
+    })
+    .to_string();
+
+    let mut fmd = Vec::new();
+    let mut fl = 0i16;
+    write_i32(&mut fmd, &mut fl, 1, 2); // version
+    // Field 2: schema (11 SchemaElements)
+    write_hdr(&mut fmd, &mut fl, 2, 9);
+    fmd.push((11u8 << 4) | 12);
+    push_group(&mut fmd, "schema", 0, 2);
+    push_group(&mut fmd, "bbox", 0, 4);
+    for axis in ["xmin", "ymin", "xmax", "ymax"] {
+        push_leaf(&mut fmd, axis, 5, 0); // DOUBLE, REQUIRED
+    }
+    push_group(&mut fmd, "assets", 1, 1); // OPTIONAL
+    push_group(&mut fmd, "key_value", 2, 2); // REPEATED
+    push_leaf(&mut fmd, "key", 6, 0); // BYTE_ARRAY, REQUIRED
+    push_group(&mut fmd, "value", 1, 1); // OPTIONAL
+    push_leaf(&mut fmd, "href", 6, 0); // BYTE_ARRAY, REQUIRED
+    // Field 3: num_rows = 0
+    write_hdr(&mut fmd, &mut fl, 3, 6);
+    write_zigzag(&mut fmd, 0);
+    // Field 4: row_groups = []
+    write_hdr(&mut fmd, &mut fl, 4, 9);
+    fmd.push(12); // len 0, Struct
+    // Field 5: key_value_metadata = [("geo", geo)]
+    write_hdr(&mut fmd, &mut fl, 5, 9);
+    fmd.push((1u8 << 4) | 12);
+    {
+        let mut kl = 0i16;
+        write_str(&mut fmd, &mut kl, 1, "geo");
+        write_str(&mut fmd, &mut kl, 2, &geo);
+        fmd.push(0);
+    }
+    fmd.push(0);
+
+    let mut out = Vec::with_capacity(8 + fmd.len() + 4);
+    out.extend_from_slice(b"PAR1");
+    out.extend_from_slice(&fmd);
+    out.extend_from_slice(&(fmd.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"PAR1");
+    out
 }
 
 #[cfg(feature = "parquet")]

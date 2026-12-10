@@ -6,7 +6,7 @@
 
 use arbitrary::Unstructured;
 use cogzilla_fuzz::exprgen::{Dialect, Gen};
-use cogzilla_kernel::ExprProgram;
+use cogzilla_kernel::expr_vm::{Program, RowScratch};
 use libfuzzer_sys::fuzz_target;
 
 const N: usize = 16;
@@ -66,14 +66,10 @@ fn run(data: &[u8]) -> arbitrary::Result<()> {
         g.expr(depth)?;
         g.out
     };
-    let Ok(program) = ExprProgram::compile(&text) else {
+    let Ok(Program::Pointwise(program)) = Program::compile(&text) else {
         return Ok(());
     };
-    // Focal and gradient stages read neighbours and have no one-pixel form.
-    if program.first_spatial_op_name().is_some() {
-        return Ok(());
-    }
-    let slots = program.used_bands.len();
+    let slots = program.bands().len();
     let mut rows = vec![[0.0f32; N]; slots];
     for row in &mut rows {
         for v in row.iter_mut() {
@@ -81,7 +77,8 @@ fn run(data: &[u8]) -> arbitrary::Result<()> {
         }
     }
     let mut out = [0.0f32; N];
-    program.eval_row::<N>(&rows, &mut out);
+    let mut scratch = RowScratch::<N>::new();
+    program.eval_row::<N>(&rows, &mut scratch, &mut out);
     let mut pixel = vec![0.0f32; slots];
     for px in 0..N {
         for (slot, row) in rows.iter().enumerate() {

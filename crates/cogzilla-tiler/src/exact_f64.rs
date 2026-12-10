@@ -1,5 +1,6 @@
 //! Exact f64 array extraction over bounding boxes with optional orthorectification.
 
+#[cfg(feature = "zonal")]
 #[allow(unused_imports)]
 use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;

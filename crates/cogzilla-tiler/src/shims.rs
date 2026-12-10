@@ -49,14 +49,17 @@ impl ExprProgram {
         Err("band-math expressions require the `expr-vm` feature".into())
     }
 
+    #[cfg(feature = "zonal")]
     pub fn used_bands_of(program: &cogzilla_kernel::Program) -> Vec<u16> {
         program.bands().iter().map(|b| b.number()).collect()
     }
 
+    #[cfg(feature = "zonal")]
     pub fn wrap_all(_exprs: &[(String, cogzilla_kernel::Program)]) -> Vec<(String, Self)> {
         Vec::new()
     }
 
+    #[cfg(feature = "zonal")]
     pub fn unwrap_all(_exprs: Vec<(String, Self)>) -> Vec<(String, cogzilla_kernel::Program)> {
         Vec::new()
     }

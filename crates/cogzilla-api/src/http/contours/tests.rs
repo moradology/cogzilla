@@ -135,7 +135,8 @@ async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
         },
     )
     .await
-    .unwrap();
+    .unwrap()
+    .into_f64_vec();
     assert_eq!(values, grid_vals);
 
     let spec = ContourExtractSpec::from_opts(Some(step), None, None).unwrap();
