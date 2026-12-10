@@ -78,7 +78,6 @@ pub mod slab;
 pub mod speckle;
 pub mod temporal;
 pub mod vocab;
-pub mod wkb;
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
 pub use georef::{
     GcpFit, GcpPoly, GeoKeys, RpcCoeffs, WGS84_LIKE_GCS, fit_gcps, is_geographic_epsg,
