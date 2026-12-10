@@ -1,7 +1,10 @@
 //! CPU rendering for RawF32/Npy and styled RGBA bbox outputs.
 
 use cogzilla_rt::work::{CancelProbe, WorkError};
-use bytes::{BufMut, Bytes, BytesMut};
+#[cfg(target_endian = "big")]
+use bytes::BufMut;
+use bytes::{Bytes, BytesMut};
+use cogzilla_codec::AlignedF32Slab;
 use cogzilla_kernel::{
     BandSource, ColorFormula, CustomColormap, OutputFormat, fast_db_from_power,
 };
@@ -66,24 +69,36 @@ fn paint_rgb_band_math(
     }
 }
 
-fn write_f32_plane(out: &mut BytesMut, plane: &[f32]) {
-    let start = out.len();
-    out.resize(start + plane.len() * 4, 0);
-    for (dst, &v) in out[start..].chunks_exact_mut(4).zip(plane) {
-        dst.copy_from_slice(&v.to_le_bytes());
+pub(crate) fn f32_slab_to_le_bytes(slab: &AlignedF32Slab) -> Bytes {
+    let src = slab.as_slice();
+    let mut out = BytesMut::with_capacity(src.len() * 4);
+    #[cfg(target_endian = "little")]
+    {
+        out.extend_from_slice(cogzilla_raster::slab::pod_slice_as_bytes(src));
     }
+    #[cfg(target_endian = "big")]
+    {
+        for &v in src {
+            out.put_slice(&v.to_le_bytes());
+        }
+    }
+    out.freeze()
 }
 
-fn write_band_f32(probe: &CancelProbe, sampler: &BboxSampler<'_>, out: &mut BytesMut, b1: u16) -> Result<(), WorkError> {
+fn write_band_f32_into(
+    probe: &CancelProbe,
+    sampler: &BboxSampler<'_>,
+    dst: &mut [f32],
+    b1: u16,
+) -> Result<(), WorkError> {
     probe.check()?;
     let refs = sampler.band_refs(b1);
     let src = sampler.make_src(&refs);
     if let Some(p) = sampler.plane_of(&src) {
-        write_f32_plane(out, &p[..sampler.w * sampler.h]);
+        dst.copy_from_slice(&p[..dst.len()]);
     } else {
-        out.reserve(sampler.w * sampler.h * 4);
-        sampler.coord_map.for_each_uv_checked(probe, sampler.w, sampler.h, |_, u, v| {
-            out.put_slice(&sampler.sample(&src, u, v).to_le_bytes());
+        sampler.coord_map.for_each_uv_checked(probe, sampler.w, sampler.h, |i, u, v| {
+            dst[i] = sampler.sample(&src, u, v);
         })?;
     }
     Ok(())
@@ -95,35 +110,6 @@ fn inv_rgb(rescale_min: [f32; 3], rescale_max: [f32; 3]) -> [f32; 3] {
         255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
         255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
     ]
-}
-
-struct ThreePlaneWriter<'a> {
-    r: &'a mut BytesMut,
-    g: Vec<u8>,
-    b: Vec<u8>,
-}
-
-impl<'a> ThreePlaneWriter<'a> {
-    fn new(out: &'a mut BytesMut, npix: usize) -> Self {
-        out.reserve(npix * 8);
-        Self {
-            r: out,
-            g: Vec::with_capacity(npix * 4),
-            b: Vec::with_capacity(npix * 4),
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, rgb: [f32; 3]) {
-        self.r.put_slice(&rgb[0].to_le_bytes());
-        self.g.extend_from_slice(&rgb[1].to_le_bytes());
-        self.b.extend_from_slice(&rgb[2].to_le_bytes());
-    }
-
-    fn finish(self) {
-        self.r.put_slice(&self.g);
-        self.r.put_slice(&self.b);
-    }
 }
 
 fn with_dem_src<R>(
@@ -164,14 +150,15 @@ fn paint_rgb_planes_strict(
     }
 }
 
-pub(super) fn render_cpu_raw_f32(
+/// Render `bands` directly into a single contiguous `(C, H, W)` [`AlignedF32Slab`],
+/// avoiding intermediate `BytesMut` serialization and 3-plane temporary vectors.
+pub(super) fn render_cpu_f32_slab(
     sampler: &BboxSampler<'_>,
     bands: &RenderStyle,
     custom_lut: Option<&CustomColormap>,
-) -> Result<Bytes, WorkError> {
+) -> Result<AlignedF32Slab, WorkError> {
     let probe = &sampler.probe;
     let npix = sampler.w * sampler.h;
-    let mut out = BytesMut::with_capacity(npix * 4);
     match bands {
         RenderStyle::Dem {
             band_1based,
@@ -179,52 +166,94 @@ pub(super) fn render_cpu_raw_f32(
             rescale,
             colormap,
             math,
-        } => with_dem_src(sampler, *band_1based, math.as_ref(), |src| {
-            if algorithm.is_colorized_rgba() {
-                let pixels = sampler.eval_dem_shaded_relief(
-                    src, *algorithm, *rescale, *colormap, custom_lut,
-                );
-                let mut w3 = ThreePlaneWriter::new(&mut out, npix);
-                for [r, g, b, a] in pixels {
-                    w3.push(if a == 0 { [f32::NAN; 3] } else { [r as f32, g as f32, b as f32] });
-                }
-                w3.finish();
+        } => {
+            let mut slab = AlignedF32Slab::new_uninit(if algorithm.is_colorized_rgba() {
+                3 * npix
             } else {
-                write_f32_plane(&mut out, &sampler.eval_dem_scalar_plane(src, *algorithm));
-            }
-        }),
-        RenderStyle::SingleBand { band_1based, .. } => write_band_f32(probe, sampler, &mut out, *band_1based)?,
+                npix
+            });
+            with_dem_src(sampler, *band_1based, math.as_ref(), |src| {
+                if algorithm.is_colorized_rgba() {
+                    let pixels = sampler.eval_dem_shaded_relief(
+                        src, *algorithm, *rescale, *colormap, custom_lut,
+                    );
+                    let (r_dst, rest) = slab.as_mut_slice().split_at_mut(npix);
+                    let (g_dst, b_dst) = rest.split_at_mut(npix);
+                    for (i, [r, g, b, a]) in pixels.into_iter().enumerate() {
+                        if a == 0 {
+                            r_dst[i] = f32::NAN;
+                            g_dst[i] = f32::NAN;
+                            b_dst[i] = f32::NAN;
+                        } else {
+                            r_dst[i] = r as f32;
+                            g_dst[i] = g as f32;
+                            b_dst[i] = b as f32;
+                        }
+                    }
+                } else {
+                    let plane = sampler.eval_dem_scalar_plane(src, *algorithm);
+                    slab.as_mut_slice().copy_from_slice(&plane[..npix]);
+                }
+            });
+            Ok(slab)
+        }
+        RenderStyle::SingleBand { band_1based, .. } => {
+            let mut slab = AlignedF32Slab::new_uninit(npix);
+            write_band_f32_into(probe, sampler, slab.as_mut_slice(), *band_1based)?;
+            Ok(slab)
+        }
         RenderStyle::Terrain {
             band_1based,
             algorithm,
             math,
-        } => with_dem_src(sampler, *band_1based, math.as_ref(), |src| {
-            let mut w3 = ThreePlaneWriter::new(&mut out, npix);
-            let miss = cogzilla_kernel::terrain_missing_planes(*algorithm);
-            sampler.for_each_nearest_or_sample(src, |_, elev| {
-                w3.push(cogzilla_kernel::terrain_sample_f32(*algorithm, elev, 255, miss));
+        } => {
+            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
+            with_dem_src(sampler, *band_1based, math.as_ref(), |src| {
+                let (r_dst, rest) = slab.as_mut_slice().split_at_mut(npix);
+                let (g_dst, b_dst) = rest.split_at_mut(npix);
+                let miss = cogzilla_kernel::terrain_missing_planes(*algorithm);
+                sampler.for_each_nearest_or_sample(src, |i, elev| {
+                    let [r, g, b] = cogzilla_kernel::terrain_sample_f32(*algorithm, elev, 255, miss);
+                    r_dst[i] = r;
+                    g_dst[i] = g;
+                    b_dst[i] = b;
+                });
             });
-            w3.finish();
-        }),
+            Ok(slab)
+        }
         RenderStyle::ExprVm { prog, .. } => {
-            write_f32_plane(&mut out, &sampler.eval_expr_plane(prog));
+            let mut slab = AlignedF32Slab::new_uninit(npix);
+            let plane = sampler.eval_expr_plane(prog);
+            slab.as_mut_slice().copy_from_slice(&plane[..npix]);
+            Ok(slab)
         }
         RenderStyle::ExprRgb { progs, .. } => {
-            for prog in progs {
+            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
+            let dst = slab.as_mut_slice();
+            for (c, prog) in progs.iter().enumerate() {
                 probe.check()?;
-                write_f32_plane(&mut out, &sampler.eval_expr_plane(prog));
+                let plane = sampler.eval_expr_plane(prog);
+                dst[c * npix..(c + 1) * npix].copy_from_slice(&plane[..npix]);
             }
+            Ok(slab)
         }
         RenderStyle::ExprMulti { progs } => {
-            for prog in progs {
+            let mut slab = AlignedF32Slab::new_uninit(progs.len() * npix);
+            let dst = slab.as_mut_slice();
+            for (c, prog) in progs.iter().enumerate() {
                 probe.check()?;
-                write_f32_plane(&mut out, &sampler.eval_expr_plane(prog));
+                let plane = sampler.eval_expr_plane(prog);
+                dst[c * npix..(c + 1) * npix].copy_from_slice(&plane[..npix]);
             }
+            Ok(slab)
         }
         RenderStyle::Spectral {
             expr, bands_1based, ..
         } => {
-            write_f32_plane(&mut out, &sampler.eval_spectral_plane(*expr, bands_1based));
+            let mut slab = AlignedF32Slab::new_uninit(npix);
+            let plane = sampler.eval_spectral_plane(*expr, bands_1based);
+            slab.as_mut_slice().copy_from_slice(&plane[..npix]);
+            Ok(slab)
         }
         RenderStyle::LuptonRgb {
             bands_1based,
@@ -234,14 +263,16 @@ pub(super) fn render_cpu_raw_f32(
             let r1 = sampler.band_refs(bands_1based[1]);
             let r2 = sampler.band_refs(bands_1based[2]);
             let (s0, s1, s2) = (sampler.make_src(&r0), sampler.make_src(&r1), sampler.make_src(&r2));
-            let mut w3 = ThreePlaneWriter::new(&mut out, npix);
-            sampler.coord_map.for_each_uv_checked(probe, sampler.w, sampler.h, |_, u, v| {
+            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
+            let (r_dst, rest) = slab.as_mut_slice().split_at_mut(npix);
+            let (g_dst, b_dst) = rest.split_at_mut(npix);
+            sampler.coord_map.for_each_uv_checked(probe, sampler.w, sampler.h, |i, u, v| {
                 let (r, g, b) = (
                     sampler.sample(&s0, u, v),
                     sampler.sample(&s1, u, v),
                     sampler.sample(&s2, u, v),
                 );
-                w3.push(if !r.is_finite() && !g.is_finite() && !b.is_finite() {
+                let [ro, go, bo] = if !r.is_finite() && !g.is_finite() && !b.is_finite() {
                     [f32::NAN; 3]
                 } else {
                     cogzilla_kernel::lupton_rgb_f32(
@@ -250,31 +281,44 @@ pub(super) fn render_cpu_raw_f32(
                         if b.is_finite() { b } else { s2.nodata_fill() },
                         params,
                     )
-                });
+                };
+                r_dst[i] = ro;
+                g_dst[i] = go;
+                b_dst[i] = bo;
             })?;
-            w3.finish();
+            Ok(slab)
         }
         RenderStyle::Rgb { bands_1based, .. } => {
-            for &b1 in bands_1based {
-                write_band_f32(probe, sampler, &mut out, b1)?;
+            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
+            let dst = slab.as_mut_slice();
+            for (c, &b1) in bands_1based.iter().enumerate() {
+                write_band_f32_into(probe, sampler, &mut dst[c * npix..(c + 1) * npix], b1)?;
             }
+            Ok(slab)
         }
         RenderStyle::MultiBand { bands_1based } => {
-            for &b1 in bands_1based {
-                write_band_f32(probe, sampler, &mut out, b1)?;
+            let mut slab = AlignedF32Slab::new_uninit(bands_1based.len() * npix);
+            let dst = slab.as_mut_slice();
+            for (c, &b1) in bands_1based.iter().enumerate() {
+                write_band_f32_into(probe, sampler, &mut dst[c * npix..(c + 1) * npix], b1)?;
             }
+            Ok(slab)
         }
         RenderStyle::SarRgb { bands_1based, .. } => {
             let r0 = sampler.band_refs(bands_1based[0]);
             let r1 = sampler.band_refs(bands_1based[1]);
             let (s0, s1) = (sampler.make_src(&r0), sampler.make_src(&r1));
-            let mut w3 = ThreePlaneWriter::new(&mut out, npix);
-            sampler.coord_map.for_each_uv_checked(probe, sampler.w, sampler.h, |_, u, v| {
+            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
+            let (r_dst, rest) = slab.as_mut_slice().split_at_mut(npix);
+            let (g_dst, b_dst) = rest.split_at_mut(npix);
+            sampler.coord_map.for_each_uv_checked(probe, sampler.w, sampler.h, |i, u, v| {
                 let vv = fast_db_from_power(sampler.sample(&s0, u, v));
                 let vh = fast_db_from_power(sampler.sample(&s1, u, v));
-                w3.push([vv, vh, vv - vh]);
+                r_dst[i] = vv;
+                g_dst[i] = vh;
+                b_dst[i] = vv - vh;
             })?;
-            w3.finish();
+            Ok(slab)
         }
         RenderStyle::Speckle {
             bands_1based,
@@ -282,9 +326,13 @@ pub(super) fn render_cpu_raw_f32(
             post,
             ..
         } => {
-            for plane in &sampler.eval_speckle_planes(bands_1based, *algorithm, *post) {
-                write_f32_plane(&mut out, &plane[..npix]);
+            let planes = sampler.eval_speckle_planes(bands_1based, *algorithm, *post);
+            let mut slab = AlignedF32Slab::new_uninit(planes.len() * npix);
+            let dst = slab.as_mut_slice();
+            for (c, plane) in planes.iter().enumerate() {
+                dst[c * npix..(c + 1) * npix].copy_from_slice(&plane[..npix]);
             }
+            Ok(slab)
         }
         RenderStyle::Pansharpen {
             bands_1based,
@@ -293,30 +341,44 @@ pub(super) fn render_cpu_raw_f32(
             ms_resample,
             ..
         } => {
-            for plane in
-                &sampler.eval_pansharpen_planes(bands_1based, *band_count, params, *ms_resample)
-            {
-                write_f32_plane(&mut out, &plane[..npix]);
+            let planes = sampler.eval_pansharpen_planes(bands_1based, *band_count, params, *ms_resample);
+            let mut slab = AlignedF32Slab::new_uninit(planes.len() * npix);
+            let dst = slab.as_mut_slice();
+            for (c, plane) in planes.iter().enumerate() {
+                dst[c * npix..(c + 1) * npix].copy_from_slice(&plane[..npix]);
             }
+            Ok(slab)
         }
         RenderStyle::Complex {
             band_1based, mode, ..
         } => {
-            write_f32_plane(&mut out, &sampler.eval_complex_plane(*band_1based, *mode)[..npix]);
+            let mut slab = AlignedF32Slab::new_uninit(npix);
+            let plane = sampler.eval_complex_plane(*band_1based, *mode);
+            slab.as_mut_slice().copy_from_slice(&plane[..npix]);
+            Ok(slab)
         }
         RenderStyle::ComplexCoherence {
             bands_1based,
             window,
             ..
         } => {
-            write_f32_plane(
-                &mut out,
-                &sampler.eval_complex_coherence_plane(*bands_1based, *window)[..npix],
-            );
+            let mut slab = AlignedF32Slab::new_uninit(npix);
+            let plane = sampler.eval_complex_coherence_plane(*bands_1based, *window);
+            slab.as_mut_slice().copy_from_slice(&plane[..npix]);
+            Ok(slab)
         }
-        RenderStyle::Vector { .. } => {}
+        RenderStyle::Vector { .. } => Ok(AlignedF32Slab::new_uninit(0)),
     }
-    Ok(out.freeze())
+}
+
+#[cfg(test)]
+pub(super) fn render_cpu_raw_f32(
+    sampler: &BboxSampler<'_>,
+    bands: &RenderStyle,
+    custom_lut: Option<&CustomColormap>,
+) -> Result<Bytes, WorkError> {
+    let slab = render_cpu_f32_slab(sampler, bands, custom_lut)?;
+    Ok(f32_slab_to_le_bytes(&slab))
 }
 
 pub(super) fn render_cpu_rgba(

@@ -358,7 +358,7 @@ pub use crate::algorithms::{
 pub use crate::auto_rescale::AutoRescaleCache;
 pub use crate::block_store::CogBlockStore;
 pub use crate::buffer::{
-    BandBuffer, BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage,
+    BandBuffer, BandMeta, BandSlice, RasterBuffer, RasterMask, RasterPlanes, RasterStorage,
 };
 pub use crate::cog::TileRequest;
 pub use crate::cog_reader::CogReader;

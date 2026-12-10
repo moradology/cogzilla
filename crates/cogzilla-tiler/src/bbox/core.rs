@@ -17,7 +17,7 @@ use crate::error::TilerError;
 use crate::exact_f64::{ExactF64RenderRequest, render_exact_f64_array_with_ortho};
 use super::geom::{BboxGridGeomParams, build_bbox_grid_geom};
 use super::grid::validate_multi_cog_grid;
-use super::render::{BboxRenderOutput, BboxResolvedRender, render_bbox_with_geom};
+use super::render::{BboxOutputTarget, BboxRenderOutput, BboxResolvedRender, render_bbox_with_geom};
 
 type BboxReservation = (Option<crate::context::BulkExportPermit>, cogzilla_rt::WorkingMemoryLease);
 
@@ -121,8 +121,19 @@ pub(crate) async fn render_same_grid_bbox_with_ortho<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, None, None, true)).await? {
+    match Box::pin(render_bbox_core_with_ortho_inner(
+        engine,
+        cogs,
+        *req,
+        None,
+        BboxOutputTarget::Encoded,
+        None,
+        true,
+    ))
+    .await?
+    {
         BboxRenderOutput::Bytes(b, _) => Ok(b),
+        BboxRenderOutput::F32Slab(..) => unreachable!("output_target is Encoded"),
         #[cfg(feature = "zonal")]
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
@@ -142,12 +153,74 @@ pub(crate) async fn render_same_grid_bbox_with_ortho_and_affine<S: CogBlockStore
         cogs,
         *req,
         dst_affine,
+        BboxOutputTarget::Encoded,
         None,
         true,
     ))
     .await?
     {
         BboxRenderOutput::Bytes(b, receipt) => Ok((b, receipt)),
+        BboxRenderOutput::F32Slab(..) => unreachable!("output_target is Encoded"),
+        #[cfg(feature = "zonal")]
+        BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
+    }
+}
+
+/// Render a single-COG or same-grid multi-COG bbox directly into a contiguous `(C, H, W)`
+/// [`cogzilla_codec::AlignedF32Slab`], eliminating the `OutputFormat::RawF32` byte round-trip.
+pub(crate) async fn render_same_grid_bbox_to_slab_with_ortho_and_affine<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
+    dst_affine: Option<cogzilla_raster::Affine2D>,
+) -> Result<(cogzilla_codec::AlignedF32Slab, ExecutionReceipt), TilerError> {
+    let raw_req = BboxRenderRequest {
+        format: OutputFormat::RawF32,
+        ..*req
+    };
+    match Box::pin(render_bbox_core_with_ortho_inner(
+        engine,
+        cogs,
+        raw_req,
+        dst_affine,
+        BboxOutputTarget::F32Slab,
+        None,
+        true,
+    ))
+    .await?
+    {
+        BboxRenderOutput::F32Slab(slab, receipt) => Ok((slab, receipt)),
+        BboxRenderOutput::Bytes(..) => unreachable!("output_target is F32Slab"),
+        #[cfg(feature = "zonal")]
+        BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
+    }
+}
+
+/// Same as [`render_same_grid_bbox_to_slab_with_ortho_and_affine`], skipping per-call
+/// working-memory reservation when the caller already reserved aggregate multi-asset budget.
+pub(crate) async fn render_same_grid_bbox_to_slab_preleased<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
+    dst_affine: Option<cogzilla_raster::Affine2D>,
+) -> Result<cogzilla_codec::AlignedF32Slab, TilerError> {
+    let raw_req = BboxRenderRequest {
+        format: OutputFormat::RawF32,
+        ..*req
+    };
+    match Box::pin(render_bbox_core_with_ortho_inner(
+        engine,
+        cogs,
+        raw_req,
+        dst_affine,
+        BboxOutputTarget::F32Slab,
+        None,
+        false,
+    ))
+    .await?
+    {
+        BboxRenderOutput::F32Slab(slab, _) => Ok(slab),
+        BboxRenderOutput::Bytes(..) => unreachable!("output_target is F32Slab"),
         #[cfg(feature = "zonal")]
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
@@ -161,10 +234,19 @@ pub(crate) async fn render_same_grid_bbox_preleased<S: CogBlockStore>(
     req: &BboxRenderRequest<'_>,
     dst_affine: Option<cogzilla_raster::Affine2D>,
 ) -> Result<Bytes, TilerError> {
-    match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, dst_affine, None, false))
-        .await?
+    match Box::pin(render_bbox_core_with_ortho_inner(
+        engine,
+        cogs,
+        *req,
+        dst_affine,
+        BboxOutputTarget::Encoded,
+        None,
+        false,
+    ))
+    .await?
     {
         BboxRenderOutput::Bytes(b, _) => Ok(b),
+        BboxRenderOutput::F32Slab(..) => unreachable!("output_target is Encoded"),
         #[cfg(feature = "zonal")]
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
@@ -309,9 +391,10 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     req: BboxRenderRequest<'_>,
+    output_target: BboxOutputTarget,
     fused_stats: Option<(&StatsOptions, &str)>,
 ) -> Result<BboxRenderOutput, TilerError> {
-    render_bbox_core_with_ortho_inner(engine, cogs, req, None, fused_stats, true).await
+    render_bbox_core_with_ortho_inner(engine, cogs, req, None, output_target, fused_stats, true).await
 }
 
 async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
@@ -319,6 +402,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     mut req: BboxRenderRequest<'_>,
     dst_affine: Option<cogzilla_raster::Affine2D>,
+    output_target: BboxOutputTarget,
     fused_stats: Option<(&StatsOptions, &str)>,
     reserve_working_mem: bool,
 ) -> Result<BboxRenderOutput, TilerError> {
@@ -554,6 +638,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             dly,
             geom,
         },
+        output_target,
         fused_stats,
     )
     .await

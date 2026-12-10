@@ -19,14 +19,21 @@ use crate::error::TilerError;
 
 use super::coord_map::BboxCoordMap;
 use super::core::BboxRenderRequest;
-use super::cpu_render::{render_cpu_raw_f32, render_cpu_rgba};
+use super::cpu_render::{f32_slab_to_le_bytes, render_cpu_f32_slab, render_cpu_rgba};
 use crate::exact_f64::decode_mask_for_ifd;
 use super::geom::BboxGridGeom;
 use super::gpu_dispatch::GpuBboxDispatcher;
 use super::sampler::{BboxSampler, BboxSamplerParams};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BboxOutputTarget {
+    Encoded,
+    F32Slab,
+}
+
 pub(super) enum BboxRenderOutput {
     Bytes(Bytes, ExecutionReceipt),
+    F32Slab(cogzilla_codec::AlignedF32Slab, ExecutionReceipt),
     #[cfg(feature = "zonal")]
     Stats(serde_json::Value),
 }
@@ -136,6 +143,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
     resolved: BboxResolvedRender,
+    output_target: BboxOutputTarget,
     fused_stats: Option<(&StatsOptions, &str)>,
 ) -> Result<BboxRenderOutput, TilerError> {
     let BboxRenderRequest {
@@ -439,24 +447,35 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     stats
                         .gpu_dispatches
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(BboxRenderOutput::Bytes(
-                        encode_f32_float_sink(
-                            raw,
-                            bands.output_bands(),
-                            h,
-                            w,
-                            format,
-                            continuous_alpha.as_deref(),
-                            return_mask,
-                        )?,
-                        ExecutionReceipt::gpu(),
-                    ));
+                    return match output_target {
+                        BboxOutputTarget::F32Slab => Ok(BboxRenderOutput::F32Slab(
+                            crate::cog_reader::raw_f32_bytes_to_slab(
+                                &raw,
+                                bands.output_bands(),
+                                w * h,
+                            )?,
+                            ExecutionReceipt::gpu(),
+                        )),
+                        BboxOutputTarget::Encoded => Ok(BboxRenderOutput::Bytes(
+                            encode_f32_float_sink(
+                                raw,
+                                bands.output_bands(),
+                                h,
+                                w,
+                                format,
+                                continuous_alpha.as_deref(),
+                                return_mask,
+                            )?,
+                            ExecutionReceipt::gpu(),
+                        )),
+                    };
                 }
                 gpu_decision = dispatcher.fallback_decision();
             }
             return render_cpu_fallback(
                 &sampler,
                 true,
+                output_target,
                 bands,
                 bands,
                 w,
@@ -490,6 +509,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         render_cpu_fallback(
             &sampler,
             false,
+            output_target,
             bands,
             visual_bands,
             w,
@@ -630,6 +650,19 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 let pre_encoded_npy = completed.is_pre_encoded_npy();
                                 let raw = gpu.finish_prepared_bbox_job(completed, &working_mem_p3);
+                                if output_target == BboxOutputTarget::F32Slab
+                                    && matches!(dispatch_mode, DispatchMode::Float(_))
+                                    && !pre_encoded_npy
+                                {
+                                    return Ok(BboxRenderOutput::F32Slab(
+                                        crate::cog_reader::raw_f32_bytes_to_slab(
+                                            &raw,
+                                            bands_owned.output_bands(),
+                                            w * h,
+                                        )?,
+                                        ExecutionReceipt::gpu(),
+                                    ));
+                                }
                                 let bytes = if matches!(dispatch_mode, DispatchMode::Float(_))
                                     && !pre_encoded_npy
                                 {
@@ -667,6 +700,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             render_cpu_fallback(
                                 &sampler,
                                 matches!(dispatch_mode, DispatchMode::Float(_)),
+                                output_target,
                                 &bands_owned,
                                 &visual_bands_owned,
                                 w,
@@ -729,6 +763,7 @@ fn should_apply_source_unscale(
 fn render_cpu_fallback(
     sampler: &BboxSampler<'_>,
     is_float: bool,
+    output_target: BboxOutputTarget,
     bands: &RenderStyle,
     visual_bands: &RenderStyle,
     w: usize,
@@ -740,9 +775,14 @@ fn render_cpu_fallback(
     continuous_alpha: Option<&[f32]>,
     gpu_decision: GpuDecision,
 ) -> Result<BboxRenderOutput, TilerError> {
-    let bytes = if is_float {
-        let raw = render_cpu_raw_f32(sampler, bands, custom_lut)?;
-        encode_f32_float_sink(
+    let receipt = ExecutionReceipt::fused_cpu(gpu_decision);
+    if is_float {
+        let slab = render_cpu_f32_slab(sampler, bands, custom_lut)?;
+        if output_target == BboxOutputTarget::F32Slab {
+            return Ok(BboxRenderOutput::F32Slab(slab, receipt));
+        }
+        let raw = f32_slab_to_le_bytes(&slab);
+        let bytes = encode_f32_float_sink(
             raw,
             bands.output_bands(),
             h,
@@ -750,19 +790,19 @@ fn render_cpu_fallback(
             format,
             continuous_alpha,
             return_mask,
-        )?
-    } else {
-        render_cpu_rgba(
-            sampler,
-            visual_bands,
-            format,
-            return_mask,
-            custom_lut,
-            color_formula,
-            continuous_alpha,
-        )?
-    };
-    Ok(BboxRenderOutput::Bytes(bytes, ExecutionReceipt::fused_cpu(gpu_decision)))
+        )?;
+        return Ok(BboxRenderOutput::Bytes(bytes, receipt));
+    }
+    let bytes = render_cpu_rgba(
+        sampler,
+        visual_bands,
+        format,
+        return_mask,
+        custom_lut,
+        color_formula,
+        continuous_alpha,
+    )?;
+    Ok(BboxRenderOutput::Bytes(bytes, receipt))
 }
 
 #[cfg(test)]
