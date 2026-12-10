@@ -146,6 +146,21 @@ pub fn write_geoparquet(
     mini_parquet::writer::write_geoparquet(&to_columns(columns)?, geo, &options.to_writer_options())
 }
 
+/// Write an in-memory Parquet file attaching `geo.to_json_string()` verbatim under `"geo"`,
+/// without running the strict GeoParquet writer's WKB validation or automatic bbox inference.
+/// Useful for hostile / malformed-WKB / bbox-only / missing-file-bbox reader tests.
+pub fn write_geoparquet_raw_meta(
+    columns: &[WriteColumn],
+    geo: &GeoParquetSpec,
+    mut options: ParquetWriterOptions,
+) -> Result<Vec<u8>, ParquetError> {
+    let raw_json = geo.to_json_string().ok_or_else(|| {
+        ParquetError::InvalidInput("write_geoparquet_raw_meta requires v1.1 geo metadata".into())
+    })?;
+    options.key_value_metadata.insert("geo".to_string(), raw_json);
+    write_parquet(columns, &options)
+}
+
 /// Compress a raw page payload with `codec` (Uncompressed, Gzip and Zstd only).
 pub fn compress_page(raw: &[u8], codec: CompressionCodec, zstd_level: i32) -> Result<Vec<u8>, ParquetError> {
     let codec_err = |e: cogzilla_codec::CodecError| ParquetError::InvalidInput(format!("fixture compression failed: {e}"));

@@ -442,7 +442,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         let admitted = footer
             .file
             .plan(rg_idx, &leaf_indices)
-            .and_then(|plan| plan.admit(&*pool))
+            .and_then(|plan| plan.admit(&pool))
             .map_err(|er| parquet_err(&footer.parq_key, er))?;
         let planned_leaves: Vec<usize> = admitted.leaves().collect();
         let ranges: Vec<(u64, u64)> =
@@ -492,13 +492,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             .decode(&raw_chunks, &DecodeOptions::new().with_cancel(&cancel))
             .map_err(|er| parquet_err(&footer.parq_key, er))?;
 
-        let paths = match path_leaf.and_then(|li| decoded.take(li)) {
-            Some(dc) => Some(
-                dc.into_flat_strings()
-                    .map_err(|e| parquet_err(&footer.parq_key, e))?,
-            ),
-            None => None,
-        };
+        let path_col = path_leaf.and_then(|li| decoded.take(li));
         let offsets = match offset_leaf.and_then(|li| decoded.take(li)) {
             Some(dc) => Some(
                 dc.into_flat_i64()
@@ -513,26 +507,41 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             ),
             None => None,
         };
-        let raws = match raw_leaf.and_then(|li| decoded.take(li)) {
+        let raw_col = raw_leaf.and_then(|li| decoded.take(li));
+
+        if path_col.is_none() && raw_col.is_none() {
+            // No path or inline-raw column present: avoid allocating `n_rows` empty entries (#1688).
+            return Ok(Arc::new(Vec::new()));
+        }
+
+        let mut path_iter = match path_col.as_ref() {
             Some(dc) => Some(
-                dc.into_flat_bytes()
+                dc.iter_flat_str()
+                    .map_err(|e| parquet_err(&footer.parq_key, e))?,
+            ),
+            None => None,
+        };
+        let mut raw_iter = match raw_col.as_ref() {
+            Some(dc) => Some(
+                dc.iter_flat_bytes()
                     .map_err(|e| parquet_err(&footer.parq_key, e))?,
             ),
             None => None,
         };
 
-        if paths.is_none() && raws.is_none() {
-            // No path or inline-raw column present: avoid allocating `n_rows` empty entries (#1688).
-            return Ok(Arc::new(Vec::new()));
-        }
-
         let mut uri_interner: ParquetKeyMap<String, Arc<str>> = ParquetKeyMap::default();
         let mut locations = Vec::with_capacity(n_rows);
         for i in 0..n_rows {
-            let p_opt = paths.as_deref().and_then(|v| v.get(i)).and_then(|o| o.as_deref());
+            let p_opt = match path_iter.as_mut() {
+                Some(it) => match it.next() {
+                    Some(res) => res.map_err(|e| parquet_err(&footer.parq_key, e))?,
+                    None => None,
+                },
+                None => None,
+            };
             let off = offsets.as_deref().and_then(|v| v.get(i)).and_then(|o| *o).unwrap_or(0);
             let sz = sizes.as_deref().and_then(|v| v.get(i)).and_then(|o| *o).unwrap_or(0);
-            let r_opt = raws.as_deref().and_then(|v| v.get(i)).and_then(|o| o.as_ref());
+            let r_opt = raw_iter.as_mut().and_then(Iterator::next).flatten();
 
             if off < 0 || sz < 0 {
                 return Err(ZarrError::BadField {
@@ -560,7 +569,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                     Some(ChunkLocation::WholeObject { uri })
                 }
             } else {
-                r_opt.map(|bytes| ChunkLocation::Inline(bytes.clone()))
+                r_opt.map(|bytes| ChunkLocation::Inline(bytes.to_vec()))
             };
             locations.push(loc);
         }

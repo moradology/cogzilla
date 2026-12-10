@@ -32,7 +32,7 @@ use crate::{plan::{DatasetStatistics, DatasetStatsOpts}, reader::json_to_band_st
 #[cfg(feature = "zonal")]
 use crate::statistics::compute_statistics_with_options_and_ortho;
 #[cfg(all(feature = "vector", not(target_arch = "wasm32")))]
-use crate::vector::sample_cog_scalar_grid_with_ortho;
+use crate::vector::sample_cog_scalar_values_with_ortho;
 
 /// Cheaply cloneable COG dataset reader backed by any [`CogBlockStore`] (`CogStore`,
 /// `MemoryByteStore`, `FetchByteStore`, `CogSource`).
@@ -625,7 +625,7 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
         },
     };
     let sample_geobox = vector.sample_geobox(geobox)?;
-    let grid_vals = sample_cog_scalar_grid_with_ortho(
+    let grid_vals = sample_cog_scalar_values_with_ortho(
         ctx,
         cogs,
         &crate::vector::CogScalarGridRequest {

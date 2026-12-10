@@ -221,7 +221,7 @@ impl IcechunkStore {
             .limits(config.limits.clone())
             .open()
             .await?;
-        let hierarchy = Arc::new(rich_hierarchy(&inner).await?);
+        let hierarchy = Arc::new(rich_hierarchy(&inner)?);
         let scope = format!(
             "icechunk/{}/{}",
             inner.snapshot_id(),
@@ -260,9 +260,9 @@ impl IcechunkStore {
     }
 }
 
-/// Build `cogzilla-zarr`'s typed hierarchy from the snapshot's v3 `zarr.json` documents.
-async fn rich_hierarchy<S: zv::Store>(inner: &zv::IcechunkStore<S>) -> Result<ZarrHierarchy, ZarrError> {
-    use zv::Store as _;
+/// Build `cogzilla-zarr`'s typed hierarchy directly from `zarr-virtual`'s parsed snapshot metadata
+/// without re-reading or re-parsing `zarr.json` per array.
+fn rich_hierarchy<S: zv::Store>(inner: &zv::IcechunkStore<S>) -> Result<ZarrHierarchy, ZarrError> {
     let mut nodes = BTreeMap::new();
     for (path, node) in inner.hierarchy().nodes() {
         match node {
@@ -274,21 +274,8 @@ async fn rich_hierarchy<S: zv::Store>(inner: &zv::IcechunkStore<S>) -> Result<Za
                     }),
                 );
             }
-            zv::ZarrNode::Array(_) => {
-                let key = if path.is_empty() {
-                    "zarr.json".to_string()
-                } else {
-                    format!("{path}/zarr.json")
-                };
-                let raw = inner
-                    .get(&key, zv::GetOptions::default())
-                    .await?
-                    .ok_or(ZarrError::NotFound { key })?;
-                let doc: serde_json::Value = serde_json::from_slice(&raw.bytes)?;
-                nodes.insert(
-                    path.clone(),
-                    ZarrNode::Array(ArrayMeta::from_v3_value_listed(&doc)?),
-                );
+            zv::ZarrNode::Array(array) => {
+                nodes.insert(path.clone(), ZarrNode::Array(ArrayMeta::from_zv_v3(array)?));
             }
             _ => {}
         }

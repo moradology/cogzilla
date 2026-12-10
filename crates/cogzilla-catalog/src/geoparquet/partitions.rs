@@ -136,7 +136,7 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
     })?;
     let meta = file.metadata();
 
-    let spatial = GeoParquetSpatialIndex::from_meta(meta)
+    let spatial = GeoParquetSpatialIndex::from_meta_with_heuristic_bbox(meta)
         .map_err(|e| CatalogError::BadRequest(e.to_string()))?;
     let geom_col_name = &spatial.primary_column().to_string();
     if let Some(crs_state) = spatial.crs_state() {
@@ -177,7 +177,7 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
     };
     let spherical_edges = spatial
         .primary_meta()
-        .is_some_and(|c| c.edges() == mini_parquet::geoparquet::Edges::Spherical);
+        .is_some_and(|c| c.edges() != mini_parquet::geoparquet::Edges::Planar);
     let rg_bounds = spatial.row_group_bounds().to_vec();
     let bounds_wgs84 = spatial.file_bounds();
     let mut prop_leaves = HashMap::new();

@@ -156,17 +156,6 @@ impl std::fmt::Display for Carried {
 
 impl std::error::Error for Carried {}
 
-/// Parse the `(observed)` and `(cap)` figures out of a `zarr-virtual` limit message
-/// (`"<what> (<observed>) exceeds the configured limit (<cap>)"`).
-fn limit_figures(message: &str) -> Option<(usize, usize)> {
-    let mut nums = message.split('(').skip(1).filter_map(|part| {
-        part.split(')')
-            .next()
-            .and_then(|n| n.trim().parse::<usize>().ok())
-    });
-    Some((nums.next()?, nums.next()?))
-}
-
 impl From<zv::Error> for ZarrError {
     fn from(err: zv::Error) -> Self {
         let key = err.key().unwrap_or_default().to_string();
@@ -192,11 +181,11 @@ impl From<zv::Error> for ZarrError {
             ErrorKind::NotFound => Self::NotFound { key },
             ErrorKind::InvalidInput => Self::InvalidSelection { detail },
             ErrorKind::Forbidden => Self::Forbidden(if key.is_empty() { detail } else { key }),
-            ErrorKind::LimitExceeded => match limit_figures(err.message()) {
+            ErrorKind::LimitExceeded => match err.limit_exceeded() {
                 Some((bytes, cap)) => Self::ChunkTooLarge {
                     chunk_key: key,
-                    bytes,
-                    cap,
+                    bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
+                    cap: usize::try_from(cap).unwrap_or(usize::MAX),
                 },
                 None => Self::Io { key, message: detail },
             },
@@ -223,11 +212,7 @@ pub(crate) fn to_virtual_error(key: &str, err: ZarrError) -> zv::Error {
             chunk_key,
             bytes,
             cap,
-        } => zv::Error::new(
-            ErrorKind::LimitExceeded,
-            format!("read size in bytes ({bytes}) exceeds the configured limit ({cap})"),
-        )
-        .with_key(chunk_key),
+        } => zv::Error::new_limit("read size in bytes", bytes as u64, cap as u64).with_key(chunk_key),
         ZarrError::UnsupportedOperation { detail } => {
             zv::Error::new(ErrorKind::Unsupported, detail).with_key(key)
         }
@@ -254,11 +239,7 @@ fn zv_ranges(key: &str, ranges: &[(u64, u64)]) -> Result<Vec<zv::ByteRange>, Zar
 }
 
 fn too_large(key: &str, len: usize, cap: u64) -> zv::Error {
-    zv::Error::new(
-        ErrorKind::LimitExceeded,
-        format!("read size in bytes ({len}) exceeds the configured limit ({cap})"),
-    )
-    .with_key(key)
+    zv::Error::new_limit("read size in bytes", len as u64, cap).with_key(key)
 }
 
 fn check_max_bytes(key: &str, bytes: &[u8], max: Option<u64>) -> Result<(), zv::Error> {
@@ -628,8 +609,8 @@ where
 
     /// Resolve `key` for the shared resolved-read helpers (`impl_resolved_reads!`).
     ///
-    /// Keys the manifest does not resolve fall back to `zarr-virtual`'s own read (synthesised
-    /// metadata documents), and are holes otherwise.
+    /// Both `IcechunkStore` and `KerchunkStore` resolve metadata and chunks in `resolve(key)`, so
+    /// `None` is always a chunk hole without a redundant second lookup.
     #[allow(clippy::type_complexity)]
     fn prepare_read<'a>(
         &'a self,
@@ -640,14 +621,7 @@ where
         impl std::future::Future<Output = Result<Option<ChunkTarget>, ZarrError>> + 'a,
     ) {
         (&*self.inner, key, async move {
-            if let Some(loc) = self.zv.resolve(key).await? {
-                return Ok(chunk_target(loc));
-            }
-            Ok(self
-                .zv
-                .get(key, GetOptions::default())
-                .await?
-                .map(|r| ChunkTarget::Inline(r.bytes.to_vec())))
+            Ok(self.zv.resolve(key).await?.and_then(chunk_target))
         })
     }
 }
@@ -754,7 +728,7 @@ where
             let auth = self.authorize(uri)?;
             let wanted = zv_ranges(uri, ranges)?;
             Ok(match self.zv.get_external_ranges(&auth, &wanted).await? {
-                Some(parts) => parts.into_iter().map(|b| Some(b.to_vec())).collect(),
+                Some(parts) => parts.into_iter().map(|b| Some(Vec::from(b))).collect(),
                 None => vec![None; ranges.len()],
             })
         })
@@ -772,7 +746,7 @@ where
                 .zv
                 .get_external(&auth, opts)
                 .await?
-                .map(|r| r.bytes.to_vec()))
+                .map(|r| Vec::from(r.bytes)))
         })
     }
 

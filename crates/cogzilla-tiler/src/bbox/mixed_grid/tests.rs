@@ -320,7 +320,7 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
             3
         )
         .unwrap(),
-        vec![2, 1]
+        vec![1, 2]
     );
     assert_eq!(
         collect_needed_bands(
@@ -332,7 +332,7 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
             3
         )
         .unwrap(),
-        vec![2, 1, 3]
+        vec![1, 2, 3]
     );
     assert_eq!(
         collect_needed_bands(
@@ -342,7 +342,7 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
             3
         )
         .unwrap(),
-        vec![3, 2, 1]
+        vec![3, 1, 2]
     );
     assert_eq!(
         collect_needed_bands(
@@ -385,7 +385,7 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
             3
         )
         .unwrap(),
-        vec![2, 1]
+        vec![1, 2]
     );
     assert_eq!(
         collect_needed_bands(

@@ -43,9 +43,10 @@
 //! ```
 
 mod crs_bridge;
-pub mod edge_bounds;
 pub(crate) mod plan;
 mod zoom;
+
+pub use pure_proj::edge_bounds;
 
 pub use pure_proj::{
     Affine2D, Bounds, CrsError, CrsModel, DatumBridge, Ellipsoid, GeoBounds, GridFallback,
@@ -70,9 +71,7 @@ pub use cogzilla_raster::mercator::{
 };
 
 pub use cogzilla_rt::ErrorKind;
-pub use crs_bridge::{
-    crs_model_from_crs, crs_of_model, project_from_3857_outlined, target_resolution_for_tile,
-};
+pub use crs_bridge::{crs_model_from_crs, crs_of_model, target_resolution_for_tile};
 pub use plan::{
     AdaptiveCell, AdaptiveGridBounds, AdaptiveGridConfig, CoordPlan, GRID_DIM, RpcPlanSpec,
     checked_src_bounds, fill_adaptive_grid, fill_cell, grid2d_has_seam_or_curvature,

@@ -968,6 +968,13 @@ pub(crate) fn reconstruct_complex_float_impl(
 // Forward Predictor 3 encoders (delegated to `tiff-predictor`)
 // ============================================================================
 
+const MAX_RETAINED_PRED3_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static PRED3_ENCODE_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn encode_predictor3_le(
     bytes_per_sample: usize,
     buf: &mut [u8],
@@ -975,23 +982,40 @@ fn encode_predictor3_le(
     tile_h: u32,
     bands_in_tile: usize,
 ) -> Result<(), CodecError> {
-    if bands_in_tile < 1 {
-        return Err(CodecError::Unsupported(
-            "encode_predictor3: bands_in_tile must be >= 1".into(),
-        ));
-    }
-    let Some(width) = tiff_predictor::FloatWidth::from_bytes(bytes_per_sample) else {
-        return Err(CodecError::Unsupported(format!(
-            "encode_predictor3: unsupported float width {bytes_per_sample}"
-        )));
+    let buf_len = buf.len();
+    let map_err = |e: tiff_predictor::Error| match e {
+        tiff_predictor::Error::BufferTooSmall { needed, got, .. } => {
+            CodecError::SizeMismatch { expected: needed, got }
+        }
+        tiff_predictor::Error::LayoutOverflow => CodecError::SizeMismatch {
+            expected: usize::MAX,
+            got: buf_len,
+        },
+        other => CodecError::Unsupported(format!("encode_predictor3: {other}")),
     };
-    validate_tile_buf(buf.len(), tile_w, tile_h, bands_in_tile, bytes_per_sample)?;
-    let layout = tiff_predictor::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile)
-        .map_err(|e| CodecError::Unsupported(format!("encode_predictor3: {e}")))?;
-    // One scanline of scratch, reused across rows by the encoder.
-    let mut scratch = vec![0u8; tiff_predictor::predictor3::scratch_len(layout, width)];
-    tiff_predictor::predictor3::encode_chunky_in_place(buf, layout, width, tiff_predictor::ByteOrder::Little, &mut scratch)
-        .map_err(|e| CodecError::Unsupported(format!("encode_predictor3: {e}")))
+    let width = tiff_predictor::FloatWidth::try_from(bytes_per_sample).map_err(map_err)?;
+    let layout =
+        tiff_predictor::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile).map_err(map_err)?;
+    let needed_scratch = tiff_predictor::predictor3::scratch_len(layout, width);
+    // Reuse a bounded thread-local scanline scratch buffer instead of allocating per tile.
+    PRED3_ENCODE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        if scratch.len() < needed_scratch {
+            scratch.resize(needed_scratch, 0);
+        }
+        let res = tiff_predictor::predictor3::encode_chunky_in_place(
+            buf,
+            layout,
+            width,
+            tiff_predictor::ByteOrder::Little,
+            &mut scratch[..needed_scratch],
+        );
+        if scratch.capacity() > MAX_RETAINED_PRED3_SCRATCH_BYTES {
+            scratch.truncate(MAX_RETAINED_PRED3_SCRATCH_BYTES);
+            scratch.shrink_to(MAX_RETAINED_PRED3_SCRATCH_BYTES);
+        }
+        res.map_err(map_err)
+    })
 }
 
 /// Apply TIFF Technical Note 3 floating-point Predictor 3 (MSB-first 4-plane byte shuffle +

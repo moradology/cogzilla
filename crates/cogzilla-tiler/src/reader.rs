@@ -621,8 +621,7 @@ pub(crate) fn encode_vector_from_buffer(
     let plane = buf
         .band_to_f32(0)
         .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
-    let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
-    vector.encode(grid_vals, target_geobox, clip_bbox, sample_geobox, None)
+    vector.encode(plane, target_geobox, clip_bbox, sample_geobox, None)
     }
 }
 

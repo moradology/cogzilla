@@ -7,24 +7,27 @@ fn br(start: u64, end: u64) -> ByteRange {
 #[test]
 fn header_bytes_coalesces_overlapping_and_touching_inserts() {
     let mut h = HeaderBytes::new();
+    fn slice(h: &HeaderBytes, s: u64, e: u64) -> Option<&[u8]> {
+        h.buf.get(ch::ByteRange::from_start_end(s, e).unwrap())
+    }
     h.insert(10, &[1, 2, 3]);
     h.insert(20, &[9, 9]);
-    assert_eq!(h.chunks.len(), 2);
+    assert_eq!(h.missing(br(10, 22)), vec![br(13, 20)]);
     // Touching append.
     h.insert(13, &[4, 5]);
-    assert_eq!(h.chunks.len(), 2);
-    assert_eq!(h.get(10, 15), Some(&[1, 2, 3, 4, 5][..]));
+    assert_eq!(h.missing(br(10, 22)), vec![br(15, 20)]);
+    assert_eq!(slice(&h, 10, 15), Some(&[1, 2, 3, 4, 5][..]));
     // Bridge both chunks; resident bytes win where they overlap.
     h.insert(12, &[0; 9]);
-    assert_eq!(h.chunks.len(), 1);
+    assert!(h.missing(br(10, 22)).is_empty());
     assert_eq!(
-        h.get(10, 22),
+        slice(&h, 10, 22),
         Some(&[1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 9, 9][..])
     );
     assert_eq!(h.resident_len(), 12);
     // Prepend overlapping the start.
     h.insert(8, &[7, 7, 7]);
-    assert_eq!(h.get(8, 11), Some(&[7, 7, 1][..]));
+    assert_eq!(slice(&h, 8, 11), Some(&[7, 7, 1][..]));
     assert_eq!(h.resident_end_from(9), 22);
     assert_eq!(h.resident_end_from(30), 30);
 }

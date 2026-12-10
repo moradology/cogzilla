@@ -88,7 +88,8 @@ impl CustomColormapLookup {
         match self.keys {
             ColormapKeys::Raw => self.map.color_at(f64::from(v)),
             ColormapKeys::Rescaled => {
-                self.rescaled(v, Rescale::new(f64::from(min), f64::from(max)))
+                self.map
+                    .color_at_rescaled(f64::from(v), Rescale::new(f64::from(min), f64::from(max)))
             }
         }
     }
@@ -107,15 +108,6 @@ impl CustomColormapLookup {
             ((f64::from(v) - f64::from(min)) * f64::from(inv_range)).clamp(0.0, 255.0)
         };
         self.byte_key(x)
-    }
-
-    #[inline]
-    fn rescaled(&self, v: f32, rescale: Rescale) -> [u8; 4] {
-        if self.discrete {
-            self.map.color_at(f64::from(rescale.to_index(f64::from(v))))
-        } else {
-            self.map.color_at(rescale.to_byte(f64::from(v)))
-        }
     }
 
     /// Colour for an already-rescaled key `x` in `0.0..=255.0` (or NaN).

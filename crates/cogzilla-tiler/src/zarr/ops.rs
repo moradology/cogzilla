@@ -426,22 +426,26 @@ pub fn resolve_zarr_feature_bounds(
     Ok((dst_crs, dst_epsg, dst_bounds))
 }
 
+/// Evaluate an optional single-band expression on a scalar `f32` plane in place, returning `Vec<f32>`.
+pub fn eval_scalar_plane_expr_f32(mut plane: Vec<f32>, spec: &ZarrRenderSpec) -> Vec<f32> {
+    if let Some(prog) = spec.expr.as_ref() {
+        for v in &mut plane {
+            *v = if v.is_finite() {
+                prog.eval(&[*v])
+            } else {
+                f32::NAN
+            };
+        }
+    }
+    plane
+}
+
 /// Evaluate an optional single-band expression on a scalar `f32` plane, returning `Vec<f64>`.
 pub fn eval_scalar_plane_expr_f64(plane: Vec<f32>, spec: &ZarrRenderSpec) -> Vec<f64> {
-    if let Some(prog) = spec.expr.as_ref() {
-        plane
-            .into_iter()
-            .map(|v| {
-                if v.is_finite() {
-                    prog.eval(&[v]) as f64
-                } else {
-                    f64::NAN
-                }
-            })
-            .collect()
-    } else {
-        plane.into_iter().map(f64::from).collect()
-    }
+    eval_scalar_plane_expr_f32(plane, spec)
+        .into_iter()
+        .map(f64::from)
+        .collect()
 }
 
 /// Resolved multiscale Zarr variable target for `POST /zarr/profile`.

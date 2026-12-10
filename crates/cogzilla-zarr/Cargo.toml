@@ -45,6 +45,7 @@ twox-hash = { version = "2", default-features = false, features = ["xxhash32"] }
 futures-util.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+blosc-decode = { workspace = true, features = ["simd"] }
 tokio = { workspace = true, optional = true }
 tracing.workspace = true
 

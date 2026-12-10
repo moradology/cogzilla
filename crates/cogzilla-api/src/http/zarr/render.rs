@@ -13,7 +13,7 @@ use cogzilla_tiler::ColormapName;
 use cogzilla_tiler::ComplexMode;
 use cogzilla_tiler::zarr::{
     ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, compile_zarr_pointwise_expressions,
-    compute_contour_grid_dims, eval_scalar_plane_expr_f64, parse_lon_lat_pair,
+    compute_contour_grid_dims, eval_scalar_plane_expr_f32, parse_lon_lat_pair,
     resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
 };
 #[cfg(test)]
@@ -333,7 +333,7 @@ pub(super) async fn handle_tile(
                         Some(plan.resample),
                     )
                     .await?;
-                let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
+                let vals = eval_scalar_plane_expr_f32(plane, &render_spec);
                 super::super::contours::encode_vector_tile_bytes(&plan, vals, &dst_crs, &out_crs, vfmt)
             })
             .await;

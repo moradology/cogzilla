@@ -416,7 +416,8 @@ pub fn build_geoparquet(
 
     // Build FileMetaData via ParquetFixtureBuilder
     use crate::parquet_fixture::{
-        FixtureChunk, FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder,
+        FixtureChunk, FixtureColumnOrders, FixtureLogicalType, FixtureSchema,
+        ParquetFixtureBuilder,
     };
     let mut builder = ParquetFixtureBuilder::from_prefix(file);
     let root_children = (1 + usize::from(cfg.include_bbox_cols) + prop_cols.len()) as i32;
@@ -546,5 +547,6 @@ pub fn build_geoparquet(
     if let Some(ref geo) = cfg.geo_json {
         builder.add_kv("geo", geo);
     }
+    builder.set_column_orders(FixtureColumnOrders::TypeDefined(leaf_specs.len()));
     (builder.finish().0, rg_spans)
 }

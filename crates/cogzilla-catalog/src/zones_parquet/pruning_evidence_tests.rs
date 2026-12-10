@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 use cogzilla_io::MemoryByteStore;
 use crate::parquet_fixture::{
@@ -187,7 +189,12 @@ async fn zonal_null_bbox_row_with_valid_wkb_is_not_pruned_1697() {
     let geo = GeoParquetSpec::default()
         .with_geometry_types(["Point"])
         .without_bbox_column();
-    let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+    let bytes = crate::parquet_fixture::writer::write_geoparquet_raw_meta(
+        &cols,
+        &geo,
+        ParquetWriterOptions::default(),
+    )
+    .unwrap();
     let store = MemoryByteStore::new();
     store.insert("mem://zonal_null_bbox.parquet", bytes);
 

@@ -26,11 +26,12 @@ pub fn parse_grid_ifds(bytes: &[u8]) -> Result<Vec<GridIfd>, TiffError> {
         .map_err(tiff_error)?
         .into_iter()
         .map(|g| {
-            // Grid IFDs are affine-only in cogzilla (no GCP warp), so tiepoints are never needed.
+            let parent = g.parent();
+            let (index, gdal_metadata) = g.into_parts();
             Ok(GridIfd {
-                index: cog_index(g.index(), || None)?,
-                gdal_metadata: g.gdal_metadata().map(str::to_owned),
-                parent: g.parent(),
+                index: cog_index(index)?,
+                gdal_metadata,
+                parent,
             })
         })
         .collect()

@@ -986,10 +986,22 @@ pub fn stitch_patches(
         StitchOutputFormat::GeoParquet
         | StitchOutputFormat::GeoJsonSeq
         | StitchOutputFormat::GeoJson => {
-            let values = if cfg.blend == BlendMode::CenterCrop && cfg.isoband_increment.is_none() {
-                blend_center_crop_band0_f64(patches, &layout)?
+            let bbox = [
+                layout.origin_x,
+                layout.origin_y - f64::from(layout.height) * layout.res_y,
+                layout.origin_x + f64::from(layout.width) * layout.res_x,
+                layout.origin_y,
+            ];
+            let grid = if cfg.blend == BlendMode::CenterCrop && cfg.isoband_increment.is_none() {
+                let values = blend_center_crop_band0_f64(patches, &layout)?;
+                ContourGrid::from_pixel_classes(
+                    bbox,
+                    layout.width as usize,
+                    layout.height as usize,
+                    values,
+                )
             } else {
-                let blended = blend_strip(
+                let mut blended = blend_strip(
                     patches,
                     &layout,
                     0,
@@ -999,19 +1011,14 @@ pub fn stitch_patches(
                     &mut Vec::new(),
                 );
                 let pixels = (layout.width as usize) * (layout.height as usize);
-                blended[..pixels].iter().map(|&v| f64::from(v)).collect()
-            };
-            let grid = ContourGrid::from_pixel_classes(
-                [
-                    layout.origin_x,
-                    layout.origin_y - f64::from(layout.height) * layout.res_y,
-                    layout.origin_x + f64::from(layout.width) * layout.res_x,
-                    layout.origin_y,
-                ],
-                layout.width as usize,
-                layout.height as usize,
-                values,
-            )
+                blended.truncate(pixels);
+                ContourGrid::from_pixel_classes_f32(
+                    bbox,
+                    layout.width as usize,
+                    layout.height as usize,
+                    blended,
+                )
+            }
             .map_err(MlError::Raster)?;
 
             let src_crs = CrsModel::from_epsg(u32::from(layout.epsg))?;

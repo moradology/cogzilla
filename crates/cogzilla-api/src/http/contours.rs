@@ -8,12 +8,14 @@ use cogzilla_tiler::OpenedCog;
 use cogzilla_tiler::{OutputFormat, ResampleMode};
 use cogzilla_tiler::{CrsModel, TileCoord};
 use cogzilla_tiler::contours::{
-    PixelCenterContourRequest, decode_scalar_f32_bytes, encode_pixel_center_contours,
-    extract_cog_contours, extract_cog_vector_tile, resolve_contour_wgs_and_dst_bbox,
-    resolve_contours_route_format,
+    decode_scalar_f32_vec, encode_pixel_center_contours_values, extract_cog_contours,
+    extract_cog_vector_tile, resolve_contour_wgs_and_dst_bbox, resolve_contours_route_format,
 };
+#[cfg(test)]
+use cogzilla_tiler::contours::{PixelCenterContourRequest, encode_pixel_center_contours};
 use cogzilla_tiler::vector::{
-    ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, VectorExtractMode, VectorTileFormat,
+    ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, ScalarGridValues, VectorExtractMode,
+    VectorTileFormat,
 };
 
 use crate::engine::{RenderStyle, TileEngine};
@@ -216,7 +218,7 @@ async fn render_stac_scalar_grid(
     engine: &TileEngine,
     stac: &StacContourCogs,
     spec: &ScalarGridSpec<'_>,
-) -> Result<Vec<f64>, TilerError> {
+) -> Result<ScalarGridValues, TilerError> {
     let ScalarGridSpec { bbox, crs, w, h, resample, ortho, label } = *spec;
     let bands = scalar_band_request_for_contours(&stac.pq, &stac.cogs, stac.slot_bands.as_deref())?;
     if stac.cogs.len() == 1
@@ -262,7 +264,7 @@ async fn render_stac_scalar_grid(
         for &chunk in raw.as_chunks::<8>().0 {
             out.push(f64::from_le_bytes(chunk));
         }
-        return Ok(out);
+        return Ok(ScalarGridValues::F64(out));
     }
     let raw = cogzilla_tiler::stac::tile_helpers::render_stac_bbox_opt_with_ortho(
         &engine.tiler,
@@ -286,7 +288,7 @@ async fn render_stac_scalar_grid(
             ortho,
         },
     ).await?;
-    decode_scalar_f32_bytes(&raw, w, h, label)
+    decode_scalar_f32_vec(&raw, w, h, label).map(ScalarGridValues::F32)
 }
 
 /// `GET /cog/contours`
@@ -313,16 +315,7 @@ pub(super) async fn handle_stac_contours(
     let (dst_bbox, dst_crs, out_w, out_h) = resolve_contour_bbox_dims(engine, &stac.cogs[0], &stac.pq)?;
     let ortho = stac.pq.ortho_options();
     let values = render_stac_scalar_grid(engine, &stac, &ScalarGridSpec { bbox: dst_bbox, crs: &dst_crs, w: out_w, h: out_h, resample: vector_resample(&stac.pq, mode), ortho: &ortho, label: "STAC scalar contour" }).await?;
-    encode_pixel_center_contours(PixelCenterContourRequest {
-        dst_bbox,
-        dst_crs: &dst_crs,
-        out_w,
-        out_h,
-        values,
-        mode,
-        spec: &spec,
-        fmt,
-    })
+    encode_pixel_center_contours_values(dst_bbox, &dst_crs, out_w, out_h, values, mode, &spec, fmt)
 }
 
 /// `GET /cog/tiles/{tms}/{z}/{x}/{y}.{geojson,mvt,pbf}?algorithm=contours|isobands|polygonize`

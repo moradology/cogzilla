@@ -228,13 +228,13 @@ impl PolygonMask {
             1 => parts.remove(0),
             _ => ZoneGeometry::GeometryCollection(parts),
         };
-        Ok(Self::from_core(exactcover::PolygonMask::from_geometry(&geom)?))
+        Ok(Self::from_core(exactcover::PolygonMask::from_lonlat_geometry(&geom)?))
     }
 
     /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` in WGS84 degrees. Returns
     /// the mask and its bbox.
     pub fn from_geojson(val: &serde_json::Value) -> Result<(Self, [f64; 4]), ZonalError> {
-        Ok(Self::wrap(exactcover::PolygonMask::from_geojson(val)?, None))
+        Ok(Self::wrap(exactcover::PolygonMask::from_lonlat_geojson(val)?, None))
     }
 
     /// [`Self::from_geojson`] for coordinates mapped to WGS84 `(lon, lat)` by `to_lonlat`.
@@ -252,7 +252,7 @@ impl PolygonMask {
 
     /// Build a mask from a [`ZoneGeometry`] in WGS84 degrees.
     pub fn from_zone_geometry(geom: &ZoneGeometry) -> Result<(Self, [f64; 4]), ZonalError> {
-        Ok(Self::wrap(exactcover::PolygonMask::from_geometry(geom)?, None))
+        Ok(Self::wrap(exactcover::PolygonMask::from_lonlat_geometry(geom)?, None))
     }
 
     /// [`Self::from_zone_geometry`] for coordinates mapped to WGS84 `(lon, lat)` by `to_lonlat`.
@@ -471,6 +471,24 @@ pub fn cell_areas_in_crs(crs: &CrsModel, grid: &Grid, window: Window) -> CellAre
     mapped
 }
 
+/// Covered ground areas of a projected polygon mask, reusing a precomputed polygon [`Coverage`]:
+/// closed-form clipping for geographic and equal-area cells, otherwise measured through
+/// `to_lonlat` (grid coordinates to degrees).
+pub fn covered_areas_for_with(
+    projected: &ProjectedMask,
+    cells: &CellAreas,
+    coverage: &Coverage,
+    to_lonlat: impl Fn(f64, f64) -> (f64, f64),
+) -> Result<CoveredAreas, ZonalError> {
+    match projected.integrate_area_for(cells, coverage) {
+        Ok(areas) => Ok(areas),
+        Err(ZonalError::InvalidInput(_)) => {
+            projected.integrate_area_for_with(cells, coverage, to_lonlat)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Covered ground areas of a projected polygon mask: closed-form clipping for geographic and
 /// equal-area cells, otherwise measured through `to_lonlat` (grid coordinates to degrees).
 pub fn covered_areas_with(
@@ -518,18 +536,6 @@ pub fn project_mask_to_grid(
             }))
         }
     }
-}
-
-/// Whether every covered area equals `coverage * cell area` (relative `1e-12`).
-fn cells_match_covered(cells: &CellAreas, coverage: &Coverage, covered: &CoveredAreas) -> bool {
-    let w = coverage.window();
-    if covered.window() != w || w.width == 0 {
-        return false;
-    }
-    coverage.as_slice().iter().zip(covered.as_slice()).enumerate().all(|(i, (&c, &a))| {
-        let expect = c * cells.at(i % w.width, i / w.width);
-        (expect - a).abs() <= 1e-12 * expect.abs().max(a.abs())
-    })
 }
 
 /// How the cells of a projected mask's grid map to the ground.
@@ -620,9 +626,11 @@ impl ZonalGeom {
                     GroundMapping::Crs(crs) => cell_areas_in_crs(crs, &grid, window),
                     other => CellAreas::from_mapping(&grid, window, |x, y| other.to_lonlat(x, y)),
                 };
-                let covered = covered_areas_with(&projected, &cells, |x, y| ground.to_lonlat(x, y))?;
-                let full_cells = cells_match_covered(&cells, &coverage, &covered).then_some(cells);
-                (Some(covered), full_cells, None, Some(projected.area_px()))
+                let covered =
+                    covered_areas_for_with(&projected, &cells, &coverage, |x, y| ground.to_lonlat(x, y))?;
+                let full_cells = covered.matches_cell_product().then_some(cells);
+                let total_area_px = projected.union_area_px_for(&coverage);
+                (Some(covered), full_cells, None, Some(total_area_px))
             }
             Some(GeomKind::Line) => {
                 let lengths = if matches!(ground, GroundMapping::Crs(c) if c.is_wgs84_degrees())
@@ -854,15 +862,18 @@ fn same_crs(a: &CrsModel, b: &CrsModel) -> bool {
     std::ptr::eq(a, b) || a == b
 }
 
-fn burn_with(
+fn burn_with<F>(
     target_crs: &CrsModel,
     target_affine: Affine2D,
     width: u32,
     height: u32,
-    features: impl IntoIterator<Item = Result<ZoneFeature, ZonalError>>,
+    features: impl IntoIterator<Item = Result<F, ZonalError>>,
     source_crs: &CrsModel,
     mode: BurnMode<'_>,
-) -> Result<BurnedLabels, ZonalError> {
+) -> Result<BurnedLabels, ZonalError>
+where
+    F: std::borrow::Borrow<ZoneFeature>,
+{
     let grid = ec_grid(&target_affine, width, height, target_crs.is_geographic())?;
     let (mode, max_bytes) = mode.engine()?;
     let reproject = |x: f64, y: f64| {
@@ -876,12 +887,16 @@ fn burn_with(
     if !same_crs(source_crs, target_crs) {
         let mut burner = burner.reproject(reproject);
         for feat in features {
-            burner.push(&feat?.into_core())?;
+            let f = feat?;
+            let f = f.borrow();
+            burner.push_geometry(&f.geometry, &f.properties)?;
         }
         Ok(burner.finish()?.into())
     } else {
         for feat in features {
-            burner.push(&feat?.into_core())?;
+            let f = feat?;
+            let f = f.borrow();
+            burner.push_geometry(&f.geometry, &f.properties)?;
         }
         Ok(burner.finish()?.into())
     }
@@ -903,7 +918,7 @@ pub fn burn_zones_to_grid(
         target_affine,
         width,
         height,
-        features.iter().map(|f| Ok(f.clone())),
+        features.iter().map(Ok),
         source_crs,
         mode,
     )

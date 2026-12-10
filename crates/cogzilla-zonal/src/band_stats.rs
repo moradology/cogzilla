@@ -441,6 +441,137 @@ impl BandStats {
         }
     }
 
+    /// Convert an engine [`exactcover::BandStats`] into TiTiler response shape without cloning
+    /// the whole engine result.
+    pub fn from_engine_ref(
+        stats: &exactcover::BandStats,
+        description: &str,
+        flavor: StatsFlavor,
+        opts: &exactcover::StatsOptions,
+        dtype: Option<HistDtype>,
+    ) -> Self {
+        let empty = matches!(stats.count, StatCount::Int(0)) && stats.min.is_none();
+        let int_counts = !matches!(flavor, StatsFlavor::Zonal);
+        let label = |v: f64| -> serde_json::Value {
+            let as_int = match flavor {
+                StatsFlavor::Dense => {
+                    v.fract() == 0.0 && v >= (i64::MIN as f64) && v <= (i64::MAX as f64)
+                }
+                StatsFlavor::WeightedStep { integral_values } => {
+                    integral_values && v.fract() == 0.0 && v.abs() < 9.0e15
+                }
+                StatsFlavor::Zonal => false,
+            };
+            if as_int { serde_json::json!(v as i64) } else { serde_json::json!(v) }
+        };
+        let count = |c: f64| -> serde_json::Value {
+            if int_counts { serde_json::json!(c as u64) } else { serde_json::json!(c) }
+        };
+        let histogram = match &stats.histogram {
+            Some(Histogram::Numeric { counts, edges }) => {
+                if int_counts {
+                    BandHistogram::NumericInt(
+                        counts.iter().map(|&c| c as u64).collect(),
+                        edges.clone(),
+                    )
+                } else {
+                    BandHistogram::NumericFloat(counts.clone(), edges.clone())
+                }
+            }
+            Some(Histogram::Categorical(pairs)) => BandHistogram::Categorical(serde_json::json!([
+                pairs.iter().map(|&(_, c)| count(c)).collect::<Vec<_>>(),
+                pairs.iter().map(|&(v, _)| label(v)).collect::<Vec<_>>(),
+            ])),
+            // `Histogram` is non-exhaustive; a missing histogram is an unrepresentable bin
+            // request (or a reducer that does not build one).
+            _ => match &opts.histogram {
+                HistogramSpec::Categorical { .. } => {
+                    BandHistogram::Categorical(serde_json::json!([[], []]))
+                }
+                HistogramSpec::Bins { count: bins, range, dtype: spec_dtype } => {
+                    let min_max = stats.min.zip(stats.max).map(|(a, b)| (a.as_f64(), b.as_f64()));
+                    let dt = spec_dtype.or(dtype).unwrap_or(HistDtype::Float64);
+                    let msg = exactcover::histogram::bin_edges(
+                        (*bins).clamp(1, 1000),
+                        None,
+                        *range,
+                        min_max,
+                        dt,
+                    )
+                    .err()
+                    .map_or_else(
+                        || "histogram bins cannot be represented".to_string(),
+                        |e| e.to_string(),
+                    );
+                    BandHistogram::Error(msg)
+                }
+                _ => BandHistogram::Error("histogram bins cannot be represented".to_string()),
+            },
+        };
+        let (categories, category_areas) = match (&stats.categories, flavor) {
+            (_, StatsFlavor::WeightedStep { .. }) | (None, _) => (None, None),
+            (Some(cats), StatsFlavor::Dense) => (
+                Some(cats.iter().map(|c| (format_category_key(c.value), count(c.count))).collect()),
+                None,
+            ),
+            (Some(cats), StatsFlavor::Zonal) => {
+                let counts = cats
+                    .iter()
+                    .map(|c| (format_category_key(c.value), serde_json::json!(c.count)))
+                    .collect();
+                let polygon = matches!(stats.measure, GeomMeasure::Polygon { .. });
+                let areas = (!empty
+                    && polygon
+                    && (cats.is_empty() || cats.iter().any(|c| c.area_m2.is_some())))
+                .then(|| {
+                    cats.iter()
+                        .map(|c| {
+                            (
+                                format_category_key(c.value),
+                                serde_json::json!(c.area_m2.unwrap_or(0.0)),
+                            )
+                        })
+                        .collect()
+                });
+                (Some(counts), areas)
+            }
+        };
+        let (area, length) = match stats.measure {
+            GeomMeasure::Polygon { area_m2 } => (Some(area_m2), None),
+            GeomMeasure::Line { length_m } => (Some(None), Some(length_m)),
+            GeomMeasure::Point => (Some(None), None),
+            _ => (None, None),
+        };
+        let description = match flavor {
+            StatsFlavor::Zonal if !empty => {
+                (!description.is_empty()).then(|| description.to_string())
+            }
+            _ => Some(description.to_string()),
+        };
+        Self {
+            min: stats.min,
+            max: stats.max,
+            mean: stats.mean,
+            count: stats.count,
+            sum: stats.sum,
+            std: stats.std,
+            median: stats.median,
+            majority: stats.majority,
+            minority: stats.minority,
+            unique: stats.unique.unwrap_or(StatCount::Int(0)),
+            valid_percent: stats.valid_percent,
+            masked_pixels: stats.masked_pixels,
+            valid_pixels: stats.valid_pixels,
+            percentiles: stats.percentiles.clone(),
+            histogram,
+            categories,
+            category_areas,
+            area,
+            length,
+            description,
+        }
+    }
+
     /// Serialise into the TiTiler-compatible JSON object.
     pub fn to_json(&self) -> serde_json::Value {
         let mut obj = serde_json::Map::new();
@@ -484,7 +615,7 @@ impl BandStats {
 /// (see [`StatsFlavor::infer`]).
 pub fn to_titiler_json(stats: &exactcover::BandStats, description: &str) -> serde_json::Value {
     let flavor = StatsFlavor::infer(stats);
-    BandStats::from_engine(stats.clone(), description, flavor, &exactcover::StatsOptions::new(), None)
+    BandStats::from_engine_ref(stats, description, flavor, &exactcover::StatsOptions::new(), None)
         .to_json()
 }
 
@@ -556,51 +687,10 @@ pub fn empty_band_stats_json(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Quantile helpers
+// Quantile helpers (re-exported from `exactcover::support`)
 // ---------------------------------------------------------------------------------------------
 
-/// Zero-based rank of a quantile fraction (0 to 1 inclusive) among `n` sorted values: rio-tiler's
-/// lower nearest-rank rule (the first value whose cumulative count reaches `fraction * n`).
-pub fn quantile_rank(n: usize, quantile_fraction: f64) -> usize {
-    let target = quantile_fraction * n as f64;
-    (target.ceil() as usize).saturating_sub(1).min(n.saturating_sub(1))
-}
-
-/// Linear-interpolated quantile (NumPy default / Hyndman-Fan type 7) on a sorted slice of finite
-/// values, with probability `p` clamped to `[0.0, 1.0]`. Returns `NaN` for an empty slice.
-#[inline]
-pub fn quantile_linear_type7<T: Copy + Into<f64>>(sorted: &[T], p: f64) -> f64 {
-    let n = sorted.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n == 1 {
-        return sorted[0].into();
-    }
-    let pos = p.clamp(0.0, 1.0) * ((n - 1) as f64);
-    let lo = (pos.floor() as usize).min(n - 1);
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - (lo as f64);
-    let a: f64 = sorted[lo].into();
-    let b: f64 = sorted[hi].into();
-    if frac == 0.0 {
-        a
-    } else if frac == 1.0 {
-        b
-    } else if frac == 0.5 {
-        a.midpoint(b)
-    } else if (a < 0.0) != (b < 0.0) {
-        (1.0 - frac) * a + frac * b
-    } else {
-        a + frac * (b - a)
-    }
-}
-
-/// `f32` wrapper for [`quantile_linear_type7`], promoting endpoints to `f64` before interpolating.
-#[inline]
-pub fn quantile_linear_type7_f32(sorted: &[f32], p: f64) -> f64 {
-    quantile_linear_type7(sorted, p)
-}
+pub use exactcover::support::{quantile_linear_type7, quantile_linear_type7_f32, quantile_rank};
 
 // ---------------------------------------------------------------------------------------------
 // Dense / weighted-step entry points
@@ -945,35 +1035,15 @@ impl BandStatsAcc {
                         HistDtype::infer(vals.iter().copied())
                     }
                 });
-                let mut acc = exactcover::BandStatsAcc::new(
-                    exactcover::SampleType::Float32,
-                    ValueTransform::IDENTITY,
-                    0,
-                );
-                let n = vals.len();
-                if n > 0 {
-                    let _ = acc.push_tile(
-                        &exactcover::BandData::F32(Cow::Owned(vals)),
-                        TileRegion::new(n, n, 1),
-                    );
-                }
-                (acc, Some(dtype))
+                (
+                    exactcover::BandStatsAcc::from_f32_vec(vals, ValueTransform::IDENTITY),
+                    Some(dtype),
+                )
             }
-            AccState::Floats64(vals) => {
-                let mut acc = exactcover::BandStatsAcc::new(
-                    exactcover::SampleType::Float64,
-                    ValueTransform::IDENTITY,
-                    0,
-                );
-                let n = vals.len();
-                if n > 0 {
-                    let _ = acc.push_tile(
-                        &exactcover::BandData::F64(Cow::Owned(vals)),
-                        TileRegion::new(n, n, 1),
-                    );
-                }
-                (acc, Some(params.dtype.unwrap_or(HistDtype::Float64)))
-            }
+            AccState::Floats64(vals) => (
+                exactcover::BandStatsAcc::from_f64_vec(vals, ValueTransform::IDENTITY),
+                Some(params.dtype.unwrap_or(HistDtype::Float64)),
+            ),
         };
         let core = opts.core_with_dtype(dtype);
         match acc.finish(params.denom_pixels, &core) {

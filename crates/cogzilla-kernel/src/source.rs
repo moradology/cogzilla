@@ -1908,10 +1908,7 @@ pub fn band_math_blocks(
     let use_row_vm = pointwise.is_some() && inputs.len() == slots;
     let blocks = inputs.iter().map(|(b, _, _)| b.len()).max().unwrap_or(0);
     let mut planes: Vec<Vec<f32>> = vec![Vec::new(); inputs.len()];
-    let mut band_rows: Vec<[f32; RUN]> =
-        vec![[0.0f32; RUN]; if use_row_vm { inputs.len() } else { 0 }];
     let mut vm_scratch = RowScratch::<RUN>::new();
-    let mut out_row = [0.0f32; RUN];
     let mut vals = vec![f32::NAN; if use_row_vm { 0 } else { slots }];
     (0..blocks)
         .map(|i| {
@@ -1965,34 +1962,16 @@ pub fn band_math_blocks(
                 (f32::INFINITY, f32::NEG_INFINITY, false, true);
             let dst_all = out.as_mut_slice();
             if let (true, Some(prog)) = (use_row_vm, pointwise) {
-                for start in (0..n).step_by(RUN) {
-                    let chunk = RUN.min(n - start);
-                    let mut valid_mask: u64 = if chunk == 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << chunk) - 1
-                    };
-                    for (row, plane) in band_rows.iter_mut().zip(&planes) {
-                        let src_chunk = &plane[start..start + chunk];
-                        row[..chunk].copy_from_slice(src_chunk);
-                        for (t, &v) in src_chunk.iter().enumerate() {
-                            if v.is_nan() {
-                                valid_mask &= !(1u64 << t);
-                            }
-                        }
-                    }
-                    let dst_chunk = &mut dst_all[start..start + chunk];
-                    if valid_mask == 0 {
-                        dst_chunk.fill(f32::NAN);
-                        all = false;
-                        continue;
-                    }
-                    prog.eval_row::<RUN>(&band_rows, &mut vm_scratch, &mut out_row);
-                    for (t, o) in dst_chunk.iter_mut().enumerate() {
-                        let v = if ((valid_mask >> t) & 1) == 0 {
+                let plane_slices: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+                if prog.eval_slices(&plane_slices, &mut vm_scratch, dst_all).is_err() {
+                    dst_all.fill(f32::NAN);
+                    all = false;
+                } else {
+                    for (px, o) in dst_all.iter_mut().enumerate() {
+                        let v = if plane_slices.iter().any(|p| p[px].is_nan()) {
                             f32::NAN
                         } else {
-                            band_math_nan_to_num(out_row[t])
+                            band_math_nan_to_num(*o)
                         };
                         *o = v;
                         if v.is_nan() {

@@ -1924,6 +1924,7 @@ fn build_two_rg_partial_stats_stac_geoparquet(
         })
         .to_string(),
     );
+    fb.set_column_orders(FixtureColumnOrders::TypeDefined(6));
     fb.finish().0
 }
 
@@ -2021,7 +2022,8 @@ async fn unknown_rg_stats_and_unknown_partition_bounds_never_false_prune_1697() 
 #[tokio::test]
 async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697() {
     use crate::parquet_fixture::writer::{
-        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        write_geoparquet_raw_meta,
     };
 
     let cols = [
@@ -2051,7 +2053,7 @@ async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697()
     let geo = GeoParquetSpec::default()
         .with_geometry_types(["Polygon"])
         .without_bbox_column();
-    let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+    let bytes = write_geoparquet_raw_meta(&cols, &geo, ParquetWriterOptions::default()).unwrap();
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert("mem://null_bbox.parquet", bytes);
@@ -2081,7 +2083,8 @@ async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697()
 #[tokio::test]
 async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_error_1697() {
     use crate::parquet_fixture::writer::{
-        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        write_geoparquet_raw_meta,
     };
 
     let wkb_point = encode_wkb_point_le(-100.0, -20.0);
@@ -2116,7 +2119,7 @@ async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_er
         ),
     ];
     let geo = GeoParquetSpec::default().without_bbox_column();
-    let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+    let bytes = write_geoparquet_raw_meta(&cols, &geo, ParquetWriterOptions::default()).unwrap();
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert("mem://wkb_envelopes.parquet", bytes);
@@ -2190,7 +2193,7 @@ async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_er
             WriteColumnData::Utf8(vec![Some("https://cdn.example/bad.tif".into())]),
         ),
     ];
-    let bad_bytes = write_geoparquet(&bad_cols, &geo, ParquetWriterOptions::default()).unwrap();
+    let bad_bytes = write_geoparquet_raw_meta(&bad_cols, &geo, ParquetWriterOptions::default()).unwrap();
     store.insert("mem://truncated_wkb.parquet", bad_bytes);
     let bad_cat = GeoparquetCatalog::open(
         Arc::clone(&store),
@@ -2215,7 +2218,8 @@ async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_er
 #[tokio::test]
 async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_null_bbox_sibling() {
     use crate::parquet_fixture::writer::{
-        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        write_geoparquet_raw_meta,
     };
 
     // Underlying Parquet file: row 0 has distant bbox [100..110, 10..20], row 1 has NULL bbox +
@@ -2248,7 +2252,7 @@ async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_n
         ),
     ];
     let geo = GeoParquetSpec::default().without_bbox_column();
-    let pq_bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+    let pq_bytes = write_geoparquet_raw_meta(&cols, &geo, ParquetWriterOptions::default()).unwrap();
 
     let tmp_root = std::env::temp_dir().join(format!(
         "cogzilla_gp_iceberg_null_counts_{}",
@@ -2537,7 +2541,8 @@ async fn parquet_nan_bbox_row_beside_distant_finite_bbox_is_not_pruned() {
 #[tokio::test]
 async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_errors() {
     use crate::parquet_fixture::writer::{
-        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        write_geoparquet_raw_meta,
     };
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
@@ -2575,7 +2580,7 @@ async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_er
             ]),
         ),
     ];
-    let bytes_trunc = write_geoparquet(
+    let bytes_trunc = write_geoparquet_raw_meta(
         &cols_trunc,
         &GeoParquetSpec::default(),
         ParquetWriterOptions::default(),
@@ -2631,7 +2636,7 @@ async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_er
             ]),
         ),
     ];
-    let bytes_trailing = write_geoparquet(
+    let bytes_trailing = write_geoparquet_raw_meta(
         &cols_trailing,
         &GeoParquetSpec::default(),
         ParquetWriterOptions::default(),
@@ -2797,7 +2802,8 @@ impl ByteStore for VersionedMemoryByteStore {
 
 fn build_large_geoparquet_outside_tail(bbox: [f64; 4], tag: &str, pad_byte: u8) -> Vec<u8> {
     use crate::parquet_fixture::writer::{
-        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        write_geoparquet_raw_meta,
     };
 
     // Place a 96 KiB uncompressed payload column AFTER row 0's bbox/href/id columns so the
@@ -2816,7 +2822,7 @@ fn build_large_geoparquet_outside_tail(bbox: [f64; 4], tag: &str, pad_byte: u8) 
         compression: CompressionCodec::Uncompressed,
         ..ParquetWriterOptions::default()
     };
-    write_geoparquet(&cols, &geo, opts).unwrap()
+    write_geoparquet_raw_meta(&cols, &geo, opts).unwrap()
 }
 
 fn build_large_multi_row_assets_geoparquet_outside_tail(
@@ -2890,6 +2896,7 @@ fn build_large_multi_row_assets_geoparquet_outside_tail(
         })
         .to_string(),
     );
+    fb.set_column_orders(FixtureColumnOrders::TypeDefined(6 + asset_names.len()));
     fb.finish().0
 }
 

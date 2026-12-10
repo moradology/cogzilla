@@ -8,7 +8,7 @@
 //! bounded 64-feature batches while enforcing `COGZILLA_MAX_ZONES_BYTES` and
 //! `COGZILLA_MAX_STATISTICS_FEATURES`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
 #[cfg(test)]
@@ -17,8 +17,8 @@ use mini_parquet::geoparquet::{
     GeoCrs, GeoCrsState, GeoParquetMeta, GeoParquetSpatialIndex,
 };
 use mini_parquet::{
-    DecodedColumn, FileMetaData, LeafColumn, LogicalType, ParquetFile, PhysicalType, ReadError,
-    Reservation,
+    DecodedColumn, DecodedRowGroup, FileMetaData, LeafColumn, LogicalType, ParquetFile,
+    PhysicalType, ReadError,
 };
 
 /// Parquet file magic (`PAR1`), at both ends of every file.
@@ -331,7 +331,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         })?;
         let meta = file.metadata();
 
-        let spatial = GeoParquetSpatialIndex::from_meta(meta)
+        let spatial = GeoParquetSpatialIndex::from_meta_with_heuristic_bbox(meta)
             .map_err(|e| IoError::InvalidZone(e.to_string()))?;
         let primary_col = spatial.primary_column();
         if let Some(pm) = spatial.primary_meta()
@@ -540,7 +540,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             crate::zones::SpatialFilter::Empty => (None, true),
             crate::zones::SpatialFilter::Unrestricted => (None, false),
             crate::zones::SpatialFilter::Bounds(qb) => {
-                (Some(qb), self.spatial.can_prune_file(qb))
+                (Some(qb), self.spatial.file_bounds().can_prune_planar(qb))
             }
         };
         if prune_all {
@@ -565,8 +565,8 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             if rg.num_rows() == 0 {
                 continue;
             }
-            if let Some(qb) = query_bbox
-                && self.spatial.can_prune_row_group(rg_idx, qb)
+            if let (Some(qb), Some(&ev)) = (query_bbox, self.spatial.row_group_bounds().get(rg_idx))
+                && ev.can_prune_planar(qb)
             {
                 continue;
             }
@@ -663,12 +663,11 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         &mut self,
         rg_idx: usize,
         leaf_indices: &[usize],
-        reservations: &mut Vec<Reservation>,
-    ) -> Result<HashMap<usize, DecodedColumn>, IoError> {
+    ) -> Result<Option<DecodedRowGroup>, IoError> {
         let probe = cogzilla_io::current_cancel_probe();
         probe.check()?;
         if leaf_indices.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(None);
         }
         let reader = &mut self.reader;
         let (file, tail, store) = (&reader.file, &reader.tail, &reader.store);
@@ -680,7 +679,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         let admitted = file
             .plan(rg_idx, leaf_indices)
             .map_err(|e| IoError::InvalidZone(e.to_string()))?
-            .admit(&*pool)
+            .admit(&pool)
             .map_err(parquet_err)?;
         let ranges: Vec<(u64, u64)> = admitted.ranges().map(mini_parquet::ByteRange::to_offset_len).collect();
         let mut budget = cogzilla_io::ReadBudget {
@@ -693,12 +692,10 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         reader.metrics.range_requests = budget.range_requests;
         let chunks = res?;
         let cancel = cogzilla_io::parquet_bridge::cancel_fn(probe);
-        let (cols, reservation) = admitted
+        let decoded = admitted
             .decode(&chunks, &mini_parquet::DecodeOptions::new().with_cancel(&cancel))
-            .map_err(parquet_err)?
-            .into_parts();
-        reservations.push(reservation);
-        Ok(cols.into_iter().collect())
+            .map_err(parquet_err)?;
+        Ok(Some(decoded))
     }
 
     async fn load_row_group(&mut self, rg_idx: usize) -> Result<VecDeque<ZoneFeature>, IoError> {
@@ -710,15 +707,14 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
 
         // Phase 1: when query_bbox and bbox columns exist, read only the 4 scalar bbox columns
         // first so RowGroups with 0 intersecting rows skip geometry + attributes completely.
-        let mut leases = Vec::new();
         let surviving_rows: Option<Vec<(usize, bool)>> = if let (Some(qb), Some(bb)) =
             (self.query_bbox, self.reader.spatial.bbox_cols())
         {
             let mut cols = self
-                .read_and_decode_leaves(rg_idx, &[bb.xmin, bb.ymin, bb.xmax, bb.ymax], &mut leases)
+                .read_and_decode_leaves(rg_idx, &[bb.xmin, bb.ymin, bb.xmax, bb.ymax])
                 .await?;
-            let decode_f64 = |li: usize, map: &mut HashMap<usize, DecodedColumn>| -> Result<Option<Vec<Option<f64>>>, IoError> {
-                match map.remove(&li) {
+            let decode_f64 = |li: usize, rg: &mut Option<DecodedRowGroup>| -> Result<Option<Vec<Option<f64>>>, IoError> {
+                match rg.as_mut().and_then(|g| g.take(li)) {
                     Some(dc) => dc
                         .into_flat_f64()
                         .map(Some)
@@ -773,13 +769,15 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
             phase2_leaves.push(pc.leaf_index);
         }
         let mut col_map = self
-            .read_and_decode_leaves(rg_idx, &phase2_leaves, &mut leases)
+            .read_and_decode_leaves(rg_idx, &phase2_leaves)
             .await?;
 
-        let wkbs = match col_map.remove(&self.reader.geometry_leaf) {
+        let geom_col = col_map.as_mut().and_then(|g| g.take(self.reader.geometry_leaf));
+        let wkbs: Vec<Option<&[u8]>> = match geom_col.as_ref() {
             Some(dc) => dc
-                .into_flat_bytes()
-                .map_err(|e| IoError::InvalidZone(format!("GeoParquet WKB column error: {e}")))?,
+                .iter_flat_bytes()
+                .map_err(|e| IoError::InvalidZone(format!("GeoParquet WKB column error: {e}")))?
+                .collect(),
             None => vec![None; n_rows],
         };
 
@@ -787,7 +785,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
             Vec::with_capacity(self.projected_props.len());
         for pc in &self.projected_props {
             let leaf = &self.reader.metadata().leaves()[pc.leaf_index];
-            let vals = match col_map.remove(&pc.leaf_index) {
+            let vals = match col_map.as_mut().and_then(|g| g.take(pc.leaf_index)) {
                 Some(dc) => decode_prop_values(leaf, dc, n_rows, pc.strict_utf8)?,
                 None => vec![ZoneValue::Null; n_rows],
             };
@@ -801,7 +799,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
 
         let mut rows = VecDeque::new();
         for (r, needs_geometry_check) in row_iter {
-            let (geometry, srid) = match wkbs.get(r).and_then(|o| o.as_deref()) {
+            let (geometry, srid) = match wkbs.get(r).copied().flatten() {
                 Some(raw_wkb) => wkb_to_zone_geometry(raw_wkb)?,
                 None => (ZoneGeometry::Null, None),
             };
@@ -932,25 +930,25 @@ fn decode_prop_values(
                     leaf.logical_type(),
                     Some(LogicalType::String | LogicalType::Enum)
                 );
-            let raw = dc.into_flat_bytes().map_err(map_err)?;
-            let mut out = Vec::with_capacity(raw.len());
-            for item in raw {
+            let iter = dc.iter_flat_bytes().map_err(map_err)?;
+            let mut out = Vec::with_capacity(iter.len());
+            for item in iter {
                 match item {
                     None => out.push(ZoneValue::Null),
                     Some(b) => {
                         if is_json {
-                            let s = String::from_utf8(b).map_err(|e| {
+                            let s = std::str::from_utf8(b).map_err(|e| {
                                 IoError::InvalidZone(format!("invalid UTF-8 JSON property: {e}"))
                             })?;
-                            out.push(ZoneValue::Json(s));
+                            out.push(ZoneValue::Json(s.to_owned()));
                         } else if is_str_typed || strict_utf8 {
-                            let s = String::from_utf8(b).map_err(|e| {
+                            let s = std::str::from_utf8(b).map_err(|e| {
                                 IoError::InvalidZone(format!("invalid UTF-8 string property: {e}"))
                             })?;
-                            out.push(ZoneValue::String(s));
+                            out.push(ZoneValue::String(s.to_owned()));
                         } else {
-                            match String::from_utf8(b) {
-                                Ok(s) => out.push(ZoneValue::String(s)),
+                            match std::str::from_utf8(b) {
+                                Ok(s) => out.push(ZoneValue::String(s.to_owned())),
                                 Err(_) => out.push(ZoneValue::Null),
                             }
                         }
@@ -962,17 +960,17 @@ fn decode_prop_values(
         PhysicalType::FixedLenByteArray => {
             let is_uuid = leaf.type_length() == Some(16)
                 && (matches!(leaf.logical_type(), Some(LogicalType::Uuid)) || strict_utf8);
-            let raw = dc.into_flat_bytes().map_err(map_err)?;
-            let mut out = Vec::with_capacity(raw.len());
-            for item in raw {
+            let iter = dc.iter_flat_bytes().map_err(map_err)?;
+            let mut out = Vec::with_capacity(iter.len());
+            for item in iter {
                 match item {
                     None => out.push(ZoneValue::Null),
                     Some(b) => {
                         if is_uuid && b.len() == 16 {
-                            out.push(ZoneValue::String(format_uuid_bytes(&b)));
+                            out.push(ZoneValue::String(format_uuid_bytes(b)));
                         } else {
-                            match String::from_utf8(b) {
-                                Ok(s) => out.push(ZoneValue::String(s)),
+                            match std::str::from_utf8(b) {
+                                Ok(s) => out.push(ZoneValue::String(s.to_owned())),
                                 Err(_) => out.push(ZoneValue::Null),
                             }
                         }

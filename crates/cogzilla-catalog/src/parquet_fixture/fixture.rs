@@ -67,6 +67,19 @@ impl FixtureSchema {
         }
     }
 
+    /// `BYTE_ARRAY` leaf annotated with `ConvertedType::UTF8`.
+    #[must_use]
+    pub fn utf8_leaf(name: impl Into<String>, rep: Repetition) -> Self {
+        Self::TypedLeaf {
+            name: name.into(),
+            pt: PhysicalType::ByteArray,
+            rep,
+            type_length: None,
+            converted_type: Some(0),
+            logical_type: FixtureLogicalType::None,
+        }
+    }
+
     /// `REQUIRED INT64` leaf annotated with `TIMESTAMP(isAdjustedToUTC=true, unit=MILLIS)`.
     #[must_use]
     pub fn timestamp_millis(name: impl Into<String>) -> Self {

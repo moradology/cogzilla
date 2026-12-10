@@ -1370,26 +1370,27 @@ pub fn encode_predictor2_le(
     bands_in_tile: usize,
     bytes_per_sample: usize,
 ) -> Result<(), CodecError> {
-    let Some(width) = tiff_predictor::SampleWidth::from_bytes(bytes_per_sample) else {
-        return Err(CodecError::Unsupported(format!(
-            "encode_predictor2_le: unsupported sample width {bytes_per_sample}"
-        )));
+    let buf_len = buf.len();
+    let map_err = |e: tiff_predictor::Error| match e {
+        tiff_predictor::Error::BufferTooSmall { needed, got, .. } => {
+            CodecError::SizeMismatch { expected: needed, got }
+        }
+        tiff_predictor::Error::LayoutOverflow => CodecError::SizeMismatch {
+            expected: usize::MAX,
+            got: buf_len,
+        },
+        other => CodecError::Unsupported(format!("encode_predictor2_le: {other}")),
     };
-    if bands_in_tile < 1 {
-        return Err(CodecError::Unsupported(
-            "encode_predictor2_le: bands_in_tile must be >= 1".into(),
-        ));
-    }
-    validate_tile_buf(buf.len(), tile_w, tile_h, bands_in_tile, bytes_per_sample)?;
-    let layout = tiff_predictor::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile)
-        .map_err(|e| CodecError::Unsupported(format!("encode_predictor2_le: {e}")))?;
+    let width = tiff_predictor::SampleWidth::try_from(bytes_per_sample).map_err(map_err)?;
+    let layout =
+        tiff_predictor::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile).map_err(map_err)?;
     tiff_predictor::predictor2::encode_in_place(
         buf,
         layout,
         width,
         tiff_predictor::ByteOrder::Little,
     )
-    .map_err(|e| CodecError::Unsupported(format!("encode_predictor2_le: {e}")))
+    .map_err(map_err)
 }
 
 #[cfg(test)]

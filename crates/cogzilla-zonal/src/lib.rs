@@ -99,9 +99,9 @@ pub use self::crs::{
     PolygonMask, PolygonMaskCrsExt, ZonalGeom, ZonalGeomParts, burn_zone_iter_to_grid, burn_zones_to_grid,
     cell_areas_in_crs, compute_exact_grid_polygon_stats, compute_exact_grid_polygon_stats_f64,
     compute_exact_grid_polygon_stats_in_crs, compute_exact_grid_polygon_stats_in_crs_f64,
-    covered_areas_with, ec_affine, ec_grid, extract_geojson_crs, geom_kind_for_mask,
-    lon_period_px, lonlat_to_dataset_crs, project_mask_to_grid, zone_geometry_to_geojson,
-    zone_value_to_json,
+    covered_areas_for_with, covered_areas_with, ec_affine, ec_grid, extract_geojson_crs,
+    geom_kind_for_mask, lon_period_px, lonlat_to_dataset_crs, project_mask_to_grid,
+    zone_geometry_to_geojson, zone_value_to_json,
 };
 pub use self::error::{ErrorKind, ZonalError, ZonalErrorExt};
 pub use self::zone_types::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
@@ -112,51 +112,9 @@ pub use exactcover::{
     Weighting, Window, ZonalWeights, weighted_stats,
 };
 
-/// Coverage at or below this is treated as outside a zone.
-pub const COV_EPS: f64 = 1e-12;
-/// Minimum coverage for a cell to join a zone's pixel set (`valid_pixels`, `min`, `max`, ...).
-pub const PIXEL_SET_EPS: f64 = 1e-6;
 /// Maximum total vertices of one zone geometry.
 pub const MAX_POLYGON_VERTICES: usize = exactcover::PolygonMask::MAX_VERTICES;
 
-/// Snap `v` to the nearest integer when within `1e-6` of it.
-#[inline]
-pub fn snap_near_int(v: f64) -> f64 {
-    let r = v.round();
-    if (v - r).abs() < 1e-6 { r } else { v }
-}
-
-/// Snap near-integer coverage totals while preserving positive subpixel counts.
-#[inline]
-pub fn snap_count(c: f64) -> f64 {
-    if c < 0.5 { c } else { snap_near_int(c) }
-}
-
-/// Polygon-relative `(valid_percent, masked_pixels)` of a zone: coverage over the polygon's full
-/// pixel area when known (snapping float drift to `(100, 0)` when nothing was masked), else the
-/// valid share of touched pixels.
-pub fn weighted_valid_percent_and_masked(
-    count_cov: f64,
-    valid_pixels: usize,
-    masked_pixels: usize,
-    total_geom_area_px: Option<f64>,
-) -> (f64, f64) {
-    if let Some(poly_area) = total_geom_area_px
-        && poly_area > COV_EPS
-    {
-        let diff = (poly_area - count_cov).max(0.0);
-        if masked_pixels == 0 && diff <= 1e-6 * poly_area {
-            (100.0, 0.0)
-        } else {
-            (((count_cov / poly_area) * 100.0).clamp(0.0, 100.0), diff)
-        }
-    } else {
-        let total_touched = valid_pixels + masked_pixels;
-        let vp = if total_touched > 0 {
-            ((valid_pixels as f64 / total_touched as f64) * 100.0).min(100.0)
-        } else {
-            0.0
-        };
-        (vp, masked_pixels as f64)
-    }
-}
+pub use exactcover::support::{
+    COV_EPS, PIXEL_SET_EPS, snap_count, snap_near_int, weighted_valid_percent_and_masked,
+};

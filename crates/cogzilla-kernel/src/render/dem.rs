@@ -621,20 +621,6 @@ pub(super) fn srgb_to_oklab_plan(rgb: [u8; 3]) -> LightnessPlan {
     LightnessPlan::new(rgb)
 }
 
-/// `[l_ok, dl, dm, ds]` for the wasm SIMD path: OKLab lightness and the pre-multiplied
-/// `(a, b)` LMS offsets, the same values [`LightnessPlan`] keeps privately.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[allow(clippy::excessive_precision)]
-fn srgb_to_lms_plan(rgb: [u8; 3]) -> [f32; 4] {
-    let [l, a, b] = crate::oklab::srgb_to_oklab(rgb);
-    [
-        l,
-        0.3963377774 * a + 0.2158037573 * b,
-        -0.1055613458 * a - 0.0638541728 * b,
-        -0.0894841775 * a - 1.2914855480 * b,
-    ]
-}
-
 /// Exact linear -> sRGB byte encode (the slow path `cmaps` takes near rounding ties).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 fn linear_to_srgb_ch_exact(c: f32) -> u8 {
@@ -716,7 +702,10 @@ impl ShadedReliefFastPlan {
     ) -> Self {
         let oklab = std::array::from_fn(|i| srgb_to_oklab_plan(lut_rgb[i]));
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        let lms = std::array::from_fn(|i| srgb_to_lms_plan(lut_rgb[i]));
+        let lms = std::array::from_fn(|i| {
+            let [dl, dm, ds] = oklab[i].lms_offsets();
+            [oklab[i].lightness(), dl, dm, ds]
+        });
         let alt = altitude_deg.to_radians();
         let (sin_alt, cos_alt) = (alt.sin(), alt.cos());
         let az = azimuth_deg.to_radians();

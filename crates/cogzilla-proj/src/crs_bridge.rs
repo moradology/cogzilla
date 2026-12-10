@@ -18,14 +18,6 @@ pub fn crs_of_model(model: &CrsModel) -> Option<Crs> {
     model.epsg().map(Crs::Epsg)
 }
 
-/// [`pure_proj::tiles::from_3857`] kept out of line on `wasm32` so per-pixel plan builders do not
-/// bloat their callers.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-pub fn project_from_3857_outlined(crs: &CrsModel, mx: f64, my: f64) -> (f64, f64) {
-    pure_proj::tiles::from_3857(crs, mx, my)
-}
-
 /// Target pixel resolution `(rx, ry)` in `crs` units at the centre of a Web Mercator tile of
 /// `tile_size` pixels (see [`pure_proj::tiles::target_resolution_for_tile`]); out-of-grid tile
 /// addresses use the nearest valid tile.

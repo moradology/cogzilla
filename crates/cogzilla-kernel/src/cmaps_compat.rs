@@ -19,9 +19,9 @@ pub mod colormap_catalog {
     use cmaps::ColormapName;
 
     /// The 211 rio-tiler catalog colormaps, in name order.
-    pub const CATALOG: &[ColormapName] = ColormapName::ALL.split_at(1).1;
+    pub const CATALOG: &[ColormapName] = ColormapName::CATALOG;
 
-    const CATALOG_LEN: usize = ColormapName::ALL.len() - 1;
+    const CATALOG_LEN: usize = ColormapName::CATALOG.len();
 
     /// Canonical names of [`CATALOG`], in the same order (what TiTiler's
     /// `/colorMaps` lists).

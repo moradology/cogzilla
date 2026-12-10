@@ -6,11 +6,12 @@ Everything `pure-proj` exports is re-exported unchanged; the CRS engine's own te
 
 ## Main Public Entry Points
 
-- `CrsModel` (`from_epsg`, `from_user_str`, `transform_point`, `from_lonlat_deg`, `to_lonlat_deg`, `is_web_mercator`), `LonDomain` — CRS representation and point transformation.
-- `parse_coord_crs_with_epsg`, `extract_epsg_from_wkt`, `validate_wkt_against_epsg`, `lookup_epsg`, `EpsgDef` — EPSG and WKT CRS resolution and validation.
+- `CrsModel` (`from_epsg`, `from_user_str`, `from_wkt`, `transformer_to`, `from_lonlat_deg`, `to_lonlat_deg`, `is_web_mercator`), `Transformer`, `LonDomain` — CRS representation and point transformation.
+- `wkt::extract_epsg`, `wkt::DeclaredCrs`, `epsg_codes`, `crs_model_from_crs` — EPSG and WKT CRS resolution and validation.
 - `CrsZoomExt`, `RpcZoomExt` — TiTiler-compatible `(minzoom, maxzoom)` estimation for `CrsModel` / `RpcModel`.
-- `ProjErrorExt::error_kind` — bridge from `pure_proj::ErrorKind` to the workspace-wide `cogzilla_rt::ErrorKind`.
+- `ProjErrorExt::error_kind` — bridge from `pure_proj::CrsError` / `TransformError` / `GeoKeyError` to the workspace-wide `cogzilla_rt::ErrorKind`.
 - `CoordPlan`, `RpcPlanSpec`, `fill_adaptive_grid`, `AdaptiveGridConfig` — tile, bounding-box, and RPC reprojection coordinate plans.
+- `edge_bounds::EdgeBoundsAcc`, `edge_bounds::walk_edge_bounds` — raster edge-walk bounding-box accumulation.
 - `TransverseMercator`, `LambertConformalConic`, `AlbersEqualArea`, `PolarStereographic`, `HotineObliqueMercator`, `HotineObliqueMercatorParams`, `Krovak`, `KrovakParams`, `Ellipsoid`, `HelmertTransform` — closed-form projections and datum transforms.
 - `geodesic_inverse`, `geodesic_direct` — WGS84 ellipsoidal geodesics.
 - `RpcModel`, `ElevationSampler`, `fit_gcps`, `GcpPoly` — RPC orthorectification and Ground Control Point warps.
@@ -31,13 +32,13 @@ use cogzilla_proj::CrsModel;
 let mercator = CrsModel::from_epsg(3857)?;
 assert!(mercator.is_web_mercator());
 
-let (x, y) = CrsModel::Geographic
-    .transform_point(&mercator, -122.4194, 37.7749)
-    .expect("valid WGS84 coordinate");
+let (x, y) = CrsModel::WGS84
+    .transformer_to(&mercator)
+    .point(-122.4194, 37.7749)?;
 let (lon, lat) = mercator.to_lonlat_deg(x, y);
 assert!((lon - (-122.4194)).abs() < 1e-6);
 assert!((lat - 37.7749).abs() < 1e-6);
-# Ok::<(), cogzilla_proj::ProjError>(())
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 ## Features & Toolchain Requirements

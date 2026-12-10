@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 use crate::parquet_fixture::{FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder};
 use mini_parquet::{LeafColumn, Levels, LogicalType, Repetition, TimeUnit};

@@ -173,8 +173,11 @@ pub(crate) fn prepare_curvilinear_into_lease(
         for &(x, y) in &px_points {
             geoms.push(ZoneGeometry::Point([x, y]));
         }
-        let (lp_mask, _) = PolygonMask::from_zone_geometry(&ZoneGeometry::GeometryCollection(geoms))
-            .map_err(zonal_err)?;
+        let (lp_mask, _) = PolygonMask::from_zone_geometry_with(
+            &ZoneGeometry::GeometryCollection(geoms),
+            |x, y| Some((x, y)),
+        )
+        .map_err(zonal_err)?;
         let grid = zarr_pixel_grid(ifd_w, ifd_h)?;
         let proj = lp_mask.project(&grid);
         if !has_effective_polygons {

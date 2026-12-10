@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use mini_parquet::{DecodedColumn, FileMetaData, PhysicalType, TypedValues};
 use serde_json::Value;
@@ -88,13 +88,16 @@ pub(super) fn decode_datetime_intervals_column(
     n_rows: usize,
 ) -> Result<Vec<Option<(i128, i128)>>, mini_parquet::ParquetError> {
     match dc.values() {
-        TypedValues::ByteArray(_) => {
-            let strs = dc.into_flat_strings()?;
-            Ok(strs
-                .into_iter()
-                .map(|s| s.and_then(|v| DatetimeRange::parse(&v).ok().map(DatetimeRange::inclusive_bounds)))
-                .collect())
-        }
+        TypedValues::ByteArray(_) => dc
+            .iter_flat_str()?
+            .map(|res| {
+                Ok(res?.and_then(|v| {
+                    DatetimeRange::parse(v)
+                        .ok()
+                        .map(DatetimeRange::inclusive_bounds)
+                }))
+            })
+            .collect(),
         TypedValues::Int64(_) | TypedValues::Int32(_) => {
             let ints = dc.into_flat_i64()?;
             let unit_opt = leaf.timestamp_unit();
@@ -254,22 +257,41 @@ pub(super) fn decoded_column_to_row_values(
     decoded_column_to_row_values_with_dt(dc, leaf, n_rows, false)
 }
 
+pub(super) trait TakeColumn {
+    fn take_col(&mut self, leaf: usize) -> Option<DecodedColumn>;
+}
+
+impl TakeColumn for mini_parquet::DecodedRowGroup {
+    #[inline]
+    fn take_col(&mut self, leaf: usize) -> Option<DecodedColumn> {
+        self.take(leaf)
+    }
+}
+
+#[cfg(test)]
+impl TakeColumn for std::collections::HashMap<usize, DecodedColumn> {
+    #[inline]
+    fn take_col(&mut self, leaf: usize) -> Option<DecodedColumn> {
+        self.remove(&leaf)
+    }
+}
+
 pub(super) fn extract_row_assets(
     schema: &AssetSchema,
     projected_struct_cols: &[(String, usize)],
-    cols: &mut HashMap<usize, DecodedColumn>,
+    cols: &mut impl TakeColumn,
     n_rows: usize,
     wanted: &[String],
 ) -> Result<Vec<BTreeMap<String, String>>, CatalogError> {
     match schema {
         AssetSchema::Map { key_leaf, href_leaf } => {
-            let Some(keys) = cols.remove(key_leaf) else {
+            let Some(keys) = cols.take_col(*key_leaf) else {
                 return Ok(vec![BTreeMap::new(); n_rows]);
             };
             // A Parquet MAP key is required, so its definition level identifies an entry.
             let entry_level = keys.levels().max_def_level();
             let keys_by_row = keys.into_row_grouped_strings_at(n_rows, entry_level)?;
-            let hrefs_by_row = match cols.remove(href_leaf) {
+            let hrefs_by_row = match cols.take_col(*href_leaf) {
                 Some(dc) => dc.into_row_grouped_strings_at(n_rows, entry_level)?,
                 None => vec![Vec::new(); n_rows],
             };
@@ -286,35 +308,34 @@ pub(super) fn extract_row_assets(
             Ok(out)
         }
         AssetSchema::StructHrefs(_) => {
-            let mut decoded: Vec<(String, Vec<Option<String>>)> =
-                Vec::with_capacity(projected_struct_cols.len());
-            for (name, li) in projected_struct_cols {
-                let vals = match cols.remove(li) {
-                    Some(dc) => dc.into_flat_strings()?,
-                    None => vec![None; n_rows],
-                };
-                decoded.push((name.clone(), vals));
-            }
             let mut out = vec![BTreeMap::new(); n_rows];
-            for row in 0..n_rows {
-                for (name, band_vals) in &decoded {
-                    if let Some(Some(h)) = band_vals.get(row)
+            for (name, li) in projected_struct_cols {
+                let Some(dc) = cols.take_col(*li) else {
+                    continue;
+                };
+                for (row, item) in dc.iter_flat_str()?.enumerate() {
+                    if row >= n_rows {
+                        break;
+                    }
+                    if let Some(h) = item?
                         && !h.is_empty()
                     {
-                        out[row].insert(name.clone(), h.clone());
+                        out[row].insert(name.clone(), h.to_string());
                     }
                 }
             }
             Ok(out)
         }
         AssetSchema::JsonString(li) => {
-            let jsons = match cols.remove(li) {
-                Some(dc) => dc.into_flat_strings()?,
-                None => vec![None; n_rows],
-            };
             let mut out = vec![BTreeMap::new(); n_rows];
-            for row in 0..n_rows {
-                let Some(ref raw) = jsons[row] else {
+            let Some(dc) = cols.take_col(*li) else {
+                return Ok(out);
+            };
+            for (row, item) in dc.iter_flat_str()?.enumerate() {
+                if row >= n_rows {
+                    break;
+                }
+                let Some(raw) = item? else {
                     continue;
                 };
                 let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
@@ -346,20 +367,22 @@ pub(super) fn extract_row_assets(
             Ok(out)
         }
         AssetSchema::DirectHref(li) => {
-            let vals = match cols.remove(li) {
-                Some(dc) => dc.into_flat_strings()?,
-                None => vec![None; n_rows],
+            let mut out = vec![BTreeMap::new(); n_rows];
+            let Some(dc) = cols.take_col(*li) else {
+                return Ok(out);
             };
             let key = wanted
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "data".to_string());
-            let mut out = vec![BTreeMap::new(); n_rows];
-            for row in 0..n_rows {
-                if let Some(ref h) = vals[row]
+            for (row, item) in dc.iter_flat_str()?.enumerate() {
+                if row >= n_rows {
+                    break;
+                }
+                if let Some(h) = item?
                     && !h.is_empty()
                 {
-                    out[row].insert(key.clone(), h.clone());
+                    out[row].insert(key.clone(), h.to_string());
                 }
             }
             Ok(out)

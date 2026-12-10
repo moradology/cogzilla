@@ -402,14 +402,29 @@ fn blosc_limits(expected: usize) -> blosc_decode::DecodeLimits {
 }
 
 /// Decompress a Blosc 1.x buffer, enforcing `expected` and `MAX_DECODED_CHUNK_BYTES` before
-/// allocating.
+/// allocating. Reuses a thread-local [`blosc_decode::Scratch`] workspace trimmed to
+/// [`MAX_RETAINED_SHUFFLE_SCRATCH_BYTES`] after each call.
 pub(crate) fn decompress_blosc(
     src: &[u8],
     expected: usize,
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
-    blosc_decode::decompress_with(src, blosc_limits(expected))
+    with_blosc_scratch(|scratch| scratch.decompress_with(src, blosc_limits(expected)))
         .map_err(|e| blosc_err(chunk_key, e))
+}
+
+thread_local! {
+    static BLOSC_SCRATCH: std::cell::RefCell<blosc_decode::Scratch> =
+        std::cell::RefCell::new(blosc_decode::Scratch::new());
+}
+
+fn with_blosc_scratch<R>(f: impl FnOnce(&mut blosc_decode::Scratch) -> R) -> R {
+    BLOSC_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let out = f(&mut scratch);
+        scratch.shrink_to(MAX_RETAINED_SHUFFLE_SCRATCH_BYTES);
+        out
+    })
 }
 
 /// Cap retained thread-local shuffle scratch buffers so a single huge chunk cannot pin excessive
@@ -1723,63 +1738,65 @@ impl PlaneSlicePlan {
             };
         let inner_max_off = inner_len.saturating_sub(1).saturating_mul(inner_stride);
 
-        let mut scratch = blosc_decode::Scratch::new();
         let mut block_buf = vec![0u8; dec.max_block_len()];
 
-        for j in block_range {
-            // Decode every block in `block_range` into bounded L2 scratch (the full-chunk path
-            // covers `0..nblocks` to preserve whole-chunk corruption semantics; prefix reads cover
-            // only `j_start..=j_end`).
-            let cur_bsize = dec
-                .decode_block_into(j, &mut block_buf, &mut scratch)
-                .map_err(|e| blosc_err(chunk_key, e))?;
-            let b_lo = dec.block_range(j).map_or(0, |r| r.start);
-            let b_hi = b_lo + cur_bsize;
-            if b_hi <= self.base_bytes {
-                continue;
-            }
-            let o_end = ((b_hi - 1 - self.base_bytes) / outer_stride).min(outer_len - 1);
-            let o_start = if b_lo > self.base_bytes + inner_max_off {
-                (b_lo - (self.base_bytes + inner_max_off)).div_ceil(outer_stride)
-            } else {
-                0
-            };
-            if o_start > o_end {
-                continue;
-            }
-
-            let blk = &block_buf[..cur_bsize];
-            for o in o_start..=o_end {
-                let o_base = self.base_bytes + o * outer_stride;
-                if o_base >= b_hi {
-                    break;
+        with_blosc_scratch(|scratch| -> Result<(), ZarrError> {
+            for j in block_range {
+                // Decode every block in `block_range` into bounded L2 scratch (the full-chunk path
+                // covers `0..nblocks` to preserve whole-chunk corruption semantics; prefix reads cover
+                // only `j_start..=j_end`).
+                let cur_bsize = dec
+                    .decode_block_into(j, &mut block_buf, scratch)
+                    .map_err(|e| blosc_err(chunk_key, e))?;
+                let b_lo = dec.block_range(j).map_or(0, |r| r.start);
+                let b_hi = b_lo + cur_bsize;
+                if b_hi <= self.base_bytes {
+                    continue;
                 }
-                let i_start = if b_lo > o_base {
-                    (b_lo - o_base).div_ceil(inner_stride)
+                let o_end = ((b_hi - 1 - self.base_bytes) / outer_stride).min(outer_len - 1);
+                let o_start = if b_lo > self.base_bytes + inner_max_off {
+                    (b_lo - (self.base_bytes + inner_max_off)).div_ceil(outer_stride)
                 } else {
                     0
                 };
-                let i_end = ((b_hi - 1 - o_base) / inner_stride).min(inner_len - 1);
-                if i_start > i_end {
+                if o_start > o_end {
                     continue;
                 }
-                if inner_stride == elem_size && outer_is_y {
-                    let rel = (o_base + i_start * elem_size) - b_lo;
-                    let dst_off = (o * cw + i_start) * elem_size;
-                    let run_bytes = (i_end - i_start + 1) * elem_size;
-                    plane[dst_off..dst_off + run_bytes]
-                        .copy_from_slice(&blk[rel..rel + run_bytes]);
-                } else {
-                    for i in i_start..=i_end {
-                        let rel = (o_base + i * inner_stride) - b_lo;
-                        let dst_px = if outer_is_y { o * cw + i } else { i * cw + o };
-                        let dst_off = dst_px * elem_size;
-                        plane[dst_off..dst_off + elem_size]
-                            .copy_from_slice(&blk[rel..rel + elem_size]);
+
+                let blk = &block_buf[..cur_bsize];
+                for o in o_start..=o_end {
+                    let o_base = self.base_bytes + o * outer_stride;
+                    if o_base >= b_hi {
+                        break;
+                    }
+                    let i_start = if b_lo > o_base {
+                        (b_lo - o_base).div_ceil(inner_stride)
+                    } else {
+                        0
+                    };
+                    let i_end = ((b_hi - 1 - o_base) / inner_stride).min(inner_len - 1);
+                    if i_start > i_end {
+                        continue;
+                    }
+                    if inner_stride == elem_size && outer_is_y {
+                        let rel = (o_base + i_start * elem_size) - b_lo;
+                        let dst_off = (o * cw + i_start) * elem_size;
+                        let run_bytes = (i_end - i_start + 1) * elem_size;
+                        plane[dst_off..dst_off + run_bytes]
+                            .copy_from_slice(&blk[rel..rel + run_bytes]);
+                    } else {
+                        for i in i_start..=i_end {
+                            let rel = (o_base + i * inner_stride) - b_lo;
+                            let dst_px = if outer_is_y { o * cw + i } else { i * cw + o };
+                            let dst_off = dst_px * elem_size;
+                            plane[dst_off..dst_off + elem_size]
+                                .copy_from_slice(&blk[rel..rel + elem_size]);
+                        }
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
         if let Some(endian) = self.swap_from {
             convert_endian_to_native(&mut plane, self.dtype.component_bytes(), endian);
         }

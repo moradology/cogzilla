@@ -49,7 +49,7 @@ use super::metadata::{
     resolve_multiscale_target_for_tile,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use super::ops::eval_scalar_plane_expr_f64;
+use super::ops::eval_scalar_plane_expr_f32;
 use super::render::{
     ZarrAlg, ZarrBandSelection, ZarrCoordsTarget, ZarrRectScalarTarget, ZarrRenderOpts,
     ZarrRenderSpec, ZarrSelectionParams, configure_band_source, render_zarr_coords_with_ctx,
@@ -646,7 +646,7 @@ impl<S: ByteStore> ZarrReader<S> {
             )
             .await
             .map_err(TilerError::Zarr)?;
-        let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
+        let vals = eval_scalar_plane_expr_f32(plane, &render_spec);
         vector.encode(
             vals,
             &target_geobox,

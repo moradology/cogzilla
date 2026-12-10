@@ -106,25 +106,35 @@ fn checked_photometric(v: ch::Photometric) -> Result<u16, TiffError> {
     }
 }
 
-fn block_layout(v: &ch::BlockLayout) -> Result<cc::BlockLayout, TiffError> {
+fn block_layout(v: ch::BlockLayout) -> Result<cc::BlockLayout, TiffError> {
     let (tile_width, tile_height) = v.block_size();
+    let sample_type = sample_type(v.sample_type())?;
+    let samples_per_pixel = v.samples_per_pixel();
+    let planar_config = planar_config(v.planar_config());
+    let compression = compression(v.compression())?;
+    let predictor = predictor(v.predictor())?;
+    let byte_order = byte_order(v.byte_order());
+    let photometric = checked_photometric(v.photometric())?;
+    let is_stripped = matches!(v.chunking(), ch::Chunking::Strips { .. });
+    let ycbcr = v.ycbcr().map(|p| cc::YCbCrParams {
+        coefficients: p.coefficients,
+        reference_black_white: p.reference_black_white,
+    });
+    let (extra_samples, jpeg_tables) = v.into_buffers();
     Ok(cc::BlockLayout {
         tile_width,
         tile_height,
-        sample_type: sample_type(v.sample_type())?,
-        samples_per_pixel: v.samples_per_pixel(),
-        planar_config: planar_config(v.planar_config()),
-        compression: compression(v.compression())?,
-        predictor: predictor(v.predictor())?,
-        byte_order: byte_order(v.byte_order()),
-        photometric: checked_photometric(v.photometric())?,
-        extra_samples: v.extra_samples().to_vec(),
-        jpeg_tables: v.jpeg_tables().map(Box::from),
-        is_stripped: matches!(v.chunking(), ch::Chunking::Strips { .. }),
-        ycbcr: v.ycbcr().map(|p| cc::YCbCrParams {
-            coefficients: p.coefficients,
-            reference_black_white: p.reference_black_white,
-        }),
+        sample_type,
+        samples_per_pixel,
+        planar_config,
+        compression,
+        predictor,
+        byte_order,
+        photometric,
+        extra_samples: extra_samples.into_vec(),
+        jpeg_tables,
+        is_stripped,
+        ycbcr,
     })
 }
 
@@ -282,13 +292,12 @@ fn mask_ifd(v: &ch::MaskIfd) -> Result<MaskIfdMeta, TiffError> {
     })
 }
 
-fn ifd(v: &ch::Ifd, gcp_poly: Option<cr::GcpPoly>) -> Result<IfdMeta, TiffError> {
+fn ifd(v: ch::Ifd, gcp_poly: Option<cr::GcpPoly>) -> Result<IfdMeta, TiffError> {
     let (width, height) = v.size();
-    let layout = block_layout(v.layout())?;
     let (tiles_across, tiles_down) = v.tile_grid();
-    let planes = match layout.planar_config {
-        cc::PlanarConfig::Chunky => 1,
-        cc::PlanarConfig::Planar => layout.samples_per_pixel,
+    let planes = match v.layout().planar_config() {
+        ch::PlanarConfig::Chunky => 1,
+        ch::PlanarConfig::Planar => v.layout().samples_per_pixel(),
     };
     let (tile_offsets, tile_byte_counts) =
         block_tables(planes, (tiles_across, tiles_down), |tx, ty, b| {
@@ -302,6 +311,8 @@ fn ifd(v: &ch::Ifd, gcp_poly: Option<cr::GcpPoly>) -> Result<IfdMeta, TiffError>
         }
         None => (IDENTITY, IDENTITY),
     };
+    let mask_ifd = v.mask().map(mask_ifd).transpose()?.map(Box::new);
+    let layout = block_layout(v.into_layout())?;
     Ok(IfdMeta {
         width,
         height,
@@ -317,7 +328,7 @@ fn ifd(v: &ch::Ifd, gcp_poly: Option<cr::GcpPoly>) -> Result<IfdMeta, TiffError>
         photometric: layout.photometric,
         extra_samples: layout.extra_samples.clone(),
         jpeg_tables: layout.jpeg_tables.clone(),
-        mask_ifd: v.mask().map(mask_ifd).transpose()?.map(Box::new),
+        mask_ifd,
         is_stripped: layout.is_stripped,
         layout,
         pixel_to_crs,
@@ -343,89 +354,101 @@ fn nodata_views(v: Option<&ch::Nodata>) -> (Option<f64>, Option<i64>, Option<u64
     }
 }
 
-/// Convert a parsed `cog-header` index into cogzilla's typed [`CogIndex`].
-///
-/// `tiepoints` is consulted only for GCP-georeferenced rasters: it must return the full-res
-/// IFD's `ModelTiepoint` array so the GCP polynomial can be fitted in `cogzilla-raster`'s
-/// (`pure-proj`'s) representation, which `cog-header` does not expose.
-pub(crate) fn cog_index(
-    v: &ch::CogIndex,
-    tiepoints: impl FnOnce() -> Option<Vec<f64>>,
-) -> Result<CogIndex, TiffError> {
-    let full = v.full_res();
-    let rpc_valid = v.rpc().valid();
-    let (georef, rpc) = match v.georef() {
+/// Convert a parsed `cog-header` index into cogzilla's typed [`CogIndex`], moving owned buffers
+/// (bands, palette, tile layouts, RPC) out of `cog-header` without redundant copies.
+pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
+    let parts = v.into_parts();
+    let rpc_unusable = matches!(parts.rpc, ch::RpcState::Invalid);
+    let rpc_valid = match parts.rpc {
+        ch::RpcState::Valid(r) => Some(r),
+        _ => None,
+    };
+    let full_has_transform = parts.full_res.transform().is_some();
+    let (georef, rpc) = match parts.georef {
         ch::GeorefSource::Affine => (Georef::Affine, rpc_valid),
         ch::GeorefSource::Gcp { residual_px } => (Georef::Gcp { residual_px }, rpc_valid),
         // A valid RPC whose tangent affine is singular cannot drive overview selection.
-        ch::GeorefSource::Rpc if full.transform().is_some() => (Georef::RpcOnly, rpc_valid),
+        ch::GeorefSource::Rpc if full_has_transform => (Georef::RpcOnly, rpc_valid),
         ch::GeorefSource::Rpc => (Georef::None { rpc_unusable: true }, None),
-        _ => (
-            Georef::None {
-                rpc_unusable: matches!(v.rpc(), ch::RpcState::Invalid),
-            },
-            None,
-        ),
+        _ => (Georef::None { rpc_unusable }, None),
     };
 
-    // GCP warp: refit from the tiepoints in `pure-proj` (same algorithm as `cog-header`), then
-    // scale per overview exactly as `cog-header` scales its own transforms.
-    let base_poly = if full
+    // GCP warp: fit from `cog-header`'s already-parsed `tiepoints` into `pure-proj`'s `GcpPoly`
+    // (which keeps its coefficients private), then scale per overview.
+    let base_poly = if parts
+        .full_res
         .transform()
         .and_then(ch::PixelTransform::gcp_poly)
         .is_some()
+        && !parts.tiepoints.is_empty()
     {
-        let pixel_is_point = v.geo_keys().raster_type == Some(2);
-        tiepoints()
-            .and_then(|tp| cr::fit_gcps(&tp, pixel_is_point).ok())
-            .and_then(|fit| fit.poly().cloned())
+        let pixel_is_point = parts.geo_keys.raster_type == Some(2);
+        cr::fit_gcps(&parts.tiepoints, pixel_is_point)
+            .ok()
+            .and_then(|fit| fit.into_parts().1)
     } else {
         None
     };
-    let (bw, bh) = full.size();
-    let ifds: Arc<[IfdMeta]> = v
-        .levels()
-        .enumerate()
-        .map(|(i, level)| {
-            let poly = base_poly.as_ref().map(|p| {
-                if i == 0 {
-                    p.clone()
-                } else {
-                    let (w, h) = level.size();
-                    p.scaled_for_overview(
-                        f64::from(bw) / f64::from(w),
-                        f64::from(bh) / f64::from(h),
-                    )
-                }
-            });
-            ifd(level, poly)
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into();
 
-    let (nodata_f64, nodata_i64, nodata_u64, nodata_raw) = nodata_views(v.nodata());
-    let scales_f64: Vec<f64> = v.bands().map(ch::Band::scale).collect();
-    let offsets_f64: Vec<f64> = v.bands().map(ch::Band::offset).collect();
+    let (bw, bh) = parts.full_res.size();
+    let main_ifd_offset = parts.full_res.offset();
+    let mut ifd_offsets = Vec::with_capacity(1 + parts.overviews.len());
+    ifd_offsets.push(main_ifd_offset);
+    for ov in &parts.overviews {
+        ifd_offsets.push(ov.offset());
+    }
+
+    let mut ifds_vec = Vec::with_capacity(1 + parts.overviews.len());
+    ifds_vec.push(ifd(parts.full_res, base_poly.clone())?);
+    for level in parts.overviews {
+        let poly = base_poly.as_ref().map(|p| {
+            let (w, h) = level.size();
+            p.scaled_for_overview(
+                f64::from(bw) / f64::from(w),
+                f64::from(bh) / f64::from(h),
+            )
+        });
+        ifds_vec.push(ifd(level, poly)?);
+    }
+    let ifds: Arc<[IfdMeta]> = ifds_vec.into();
+
+    let (nodata_f64, nodata_i64, nodata_u64, nodata_raw) = nodata_views(parts.nodata.as_ref());
+    let n_bands = parts.bands.len();
+    let mut scales = Vec::with_capacity(n_bands);
+    let mut offsets = Vec::with_capacity(n_bands);
+    let mut scales_f64 = Vec::with_capacity(n_bands);
+    let mut offsets_f64 = Vec::with_capacity(n_bands);
+    let mut band_metadata = Vec::with_capacity(n_bands);
+    let mut band_descriptions = Vec::with_capacity(n_bands);
+    for band in parts.bands {
+        scales.push(band.scale as f32);
+        offsets.push(band.offset as f32);
+        scales_f64.push(band.scale);
+        offsets_f64.push(band.offset);
+        band_metadata.push(band.metadata);
+        band_descriptions.push(band.description);
+    }
+
     Ok(CogIndex {
-        byte_order: byte_order(v.byte_order()),
-        is_bigtiff: v.variant() == ch::TiffVariant::Big,
+        byte_order: byte_order(parts.byte_order),
+        is_bigtiff: parts.variant == ch::TiffVariant::Big,
         georef,
-        rpc: rpc.map(|r| Box::new(rpc_coeffs(r.coeffs().clone()))),
-        main_ifd_offset: full.offset(),
-        ifd_offsets: v.levels().map(ch::Ifd::offset).collect(),
+        rpc: rpc.map(|r| Box::new(rpc_coeffs(r.into_coeffs()))),
+        main_ifd_offset,
+        ifd_offsets,
         nodata: nodata_f64.map(|v| v as f32),
         nodata_f64,
         nodata_i64,
         nodata_u64,
         nodata_raw,
-        scales: scales_f64.iter().map(|&s| s as f32).collect(),
-        offsets: offsets_f64.iter().map(|&o| o as f32).collect(),
+        scales,
+        offsets,
         scales_f64,
         offsets_f64,
-        band_metadata: v.bands().map(|b| b.metadata().to_vec()).collect(),
-        band_descriptions: v.bands().map(|b| b.description().to_owned()).collect(),
-        color_map: v.color_map().map(<[[u8; 4]]>::to_vec),
-        geo_keys: geo_keys(v.geo_keys()),
+        band_metadata,
+        band_descriptions,
+        color_map: parts.color_map.map(Vec::from),
+        geo_keys: geo_keys(&parts.geo_keys),
         ifds,
     })
 }

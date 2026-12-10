@@ -2,10 +2,7 @@ use std::{hint::black_box, time::Instant};
 
 // Keep the legacy bitshuffle tail on the original byte-unshuffle routine.
 use self::legacy_unshuffle_bytes as unshuffle_bytes;
-use super::{
-    ZarrError, bit_planes, transpose_bit_group, unbitshuffle_bytes, unbitshuffle_into,
-    unshuffle_into,
-};
+use super::{ZarrError, unbitshuffle_bytes, unbitshuffle_bytes_into};
 
 const CHUNK_KEY: &str = "c/0/0";
 
@@ -148,25 +145,10 @@ fn unbitshuffle_matches_the_bitwise_loop() {
                 "unbitshuffle elem_size={elem_size} len={len}",
             );
             let mut dst = vec![0xA5u8; len];
-            unbitshuffle_into(src, &mut dst, elem_size, &mut scratch);
+            unbitshuffle_bytes_into(src, &mut dst, &mut scratch, elem_size, CHUNK_KEY).unwrap();
             assert_eq!(dst, expected, "shared scratch elem_size={elem_size} len={len}");
         }
     }
-}
-
-fn unbitshuffle_aligned_variant_a(src: &[u8], elem_size: usize) -> Vec<u8> {
-    let n_groups = src.len() / (8 * elem_size);
-    let mut dst = vec![0u8; src.len()];
-    for (k, byte_planes) in src.chunks_exact(8 * n_groups).enumerate() {
-        let planes = bit_planes(byte_planes, n_groups);
-        for (g, group) in dst.chunks_exact_mut(8 * elem_size).enumerate() {
-            let lanes = transpose_bit_group(&planes, g);
-            for (lane, byte) in lanes.into_iter().enumerate() {
-                group[lane * elem_size + k] = byte;
-            }
-        }
-    }
-    dst
 }
 
 type DecoderFn<'a> = &'a dyn Fn(&[u8]) -> Vec<u8>;
@@ -198,35 +180,23 @@ fn median_mbps<const N: usize>(src: &[u8], decoders: [DecoderFn<'_>; N]) -> [f64
 fn bench_unshuffle_unbitshuffle() {
     let input = xorshift_bytes(4 * 1024 * 1024);
     for elem_size in [2, 4, 8] {
-        assert_eq!(
-            unbitshuffle_bytes(&input, elem_size, CHUNK_KEY).unwrap(),
-            unbitshuffle_aligned_variant_a(&input, elem_size),
-        );
-
         let [legacy, new] = median_mbps(
             &input,
             [
                 &|src| legacy_unshuffle_bytes(src, elem_size, CHUNK_KEY).unwrap(),
-                &|src| {
-                    let mut dst = vec![0u8; src.len()];
-                    unshuffle_into(src, &mut dst, elem_size);
-                    dst
-                },
+                &|src| super::unshuffle_bytes(src, elem_size, CHUNK_KEY).unwrap(),
             ],
         );
         println!("unshuffle\t{elem_size}\tlegacy={legacy:.6} MB/s\tnew={new:.6} MB/s");
 
-        let [legacy, a, b] = median_mbps(
+        let [legacy, new] = median_mbps(
             &input,
             [
                 &|src| legacy_unbitshuffle_bytes(src, elem_size, CHUNK_KEY).unwrap(),
-                &|src| unbitshuffle_aligned_variant_a(src, elem_size),
                 &|src| unbitshuffle_bytes(src, elem_size, CHUNK_KEY).unwrap(),
             ],
         );
-        println!(
-            "unbitshuffle\t{elem_size}\tlegacy={legacy:.6} MB/s\tvariant A={a:.6} MB/s\tvariant B (kept)={b:.6} MB/s"
-        );
+        println!("unbitshuffle\t{elem_size}\tlegacy={legacy:.6} MB/s\tnew={new:.6} MB/s");
     }
 }
 

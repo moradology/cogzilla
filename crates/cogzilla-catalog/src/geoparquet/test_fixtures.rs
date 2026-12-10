@@ -172,6 +172,7 @@ pub fn build_custom_stac_geoparquet(specs: &[([f64; 4], &str)]) -> (Vec<u8>, Vec
         FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
     ]);
     fb.add_kv("geo", stac_geo_json(overall_bbox));
+    fb.set_column_orders(FixtureColumnOrders::TypeDefined(6));
     fb.finish()
 }
 
@@ -288,16 +289,16 @@ pub fn build_rich_stac_geoparquet_with_datetime_null_counts(
         FixtureSchema::leaf("ymin", PhysicalType::Double, Repetition::Required),
         FixtureSchema::leaf("xmax", PhysicalType::Double, Repetition::Required),
         FixtureSchema::leaf("ymax", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::leaf("id", PhysicalType::ByteArray, Repetition::Required),
-        FixtureSchema::leaf("collection", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::utf8_leaf("id", Repetition::Required),
+        FixtureSchema::utf8_leaf("collection", Repetition::Required),
         FixtureSchema::timestamp_millis("datetime"),
         FixtureSchema::leaf("eo:cloud_cover", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::leaf("platform", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::utf8_leaf("platform", Repetition::Required),
         FixtureSchema::group("assets", Repetition::Required, 2),
         FixtureSchema::group("red", Repetition::Required, 1),
-        FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::utf8_leaf("href", Repetition::Required),
         FixtureSchema::group("nir", Repetition::Required, 1),
-        FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::utf8_leaf("href", Repetition::Required),
     ]);
     fb.add_kv("geo", stac_geo_json(overall_bbox));
     fb.set_column_orders(FixtureColumnOrders::TypeDefined(11));

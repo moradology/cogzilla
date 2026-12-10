@@ -7,7 +7,7 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_kernel::vector::mvt::DEFAULT_EXTENT as DEFAULT_MVT_EXTENT;
-use crate::vector_grid::ContourGrid;
+use crate::vector_grid::{ContourGrid, ScalarGridValues};
 
 /// Default MVT clip buffer, in tile extent units (the `isoline` layer default).
 const DEFAULT_MVT_BUFFER: i32 = cogzilla_kernel::vector::mvt::DEFAULT_BUFFER as i32;
@@ -24,7 +24,7 @@ use crate::ortho::OrthoOptions;
 pub use crate::vector::VectorTileFormat;
 use crate::vector::{
     ContourExtractSpec, VectorExtractMode, expanded_corner_bbox,
-    sample_cog_scalar_grid_with_ortho,
+    sample_cog_scalar_values_with_ortho,
 };
 
 /// Parse an optional vector contour output format parameter (`geojson`, `mvt`, or `pbf`),
@@ -166,21 +166,21 @@ pub fn build_vector_tile_plan(
 /// Extract and encode vector features (GeoJSON or MVT) from sampled scalar values for a [`VectorTilePlan`].
 pub fn encode_vector_tile_bytes(
     plan: &VectorTilePlan,
-    values: Vec<f64>,
+    values: impl Into<ScalarGridValues>,
     grid_crs: &CrsModel,
     dst_crs: &CrsModel,
     fmt: VectorTileFormat,
 ) -> Result<(Bytes, &'static str), TilerError> {
     let grid = match plan.mode {
         VectorExtractMode::Contours | VectorExtractMode::Isobands => {
-            ContourGrid::from_vertex_corners(
+            ContourGrid::from_vertex_corners_values(
                 plan.sampled_tb,
                 plan.sample_w as usize,
                 plan.sample_h as usize,
                 values,
             )
         }
-        VectorExtractMode::Polygonize => ContourGrid::from_pixel_centers(
+        VectorExtractMode::Polygonize => ContourGrid::from_pixel_centers_values(
             plan.sampled_tb,
             plan.sample_w as usize,
             plan.sample_h as usize,
@@ -227,33 +227,71 @@ pub struct PixelCenterContourRequest<'a> {
 pub fn encode_pixel_center_contours(
     req: PixelCenterContourRequest<'_>,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    let grid = ContourGrid::from_pixel_centers(
+    encode_pixel_center_values(
         req.dst_bbox,
-        req.out_w as usize,
-        req.out_h as usize,
-        req.values,
+        req.dst_crs,
+        req.out_w,
+        req.out_h,
+        req.values.into(),
+        req.mode,
+        req.spec,
+        req.fmt,
+    )
+}
+
+/// Like [`encode_pixel_center_contours`], accepting either `Vec<f32>` or `Vec<f64>` samples.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_pixel_center_contours_values(
+    dst_bbox: [f64; 4],
+    dst_crs: &CrsModel,
+    out_w: u32,
+    out_h: u32,
+    values: impl Into<ScalarGridValues>,
+    mode: VectorExtractMode,
+    spec: &ContourExtractSpec,
+    fmt: VectorTileFormat,
+) -> Result<(Bytes, &'static str), TilerError> {
+    encode_pixel_center_values(dst_bbox, dst_crs, out_w, out_h, values.into(), mode, spec, fmt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_pixel_center_values(
+    dst_bbox: [f64; 4],
+    dst_crs: &CrsModel,
+    out_w: u32,
+    out_h: u32,
+    values: ScalarGridValues,
+    mode: VectorExtractMode,
+    spec: &ContourExtractSpec,
+    fmt: VectorTileFormat,
+) -> Result<(Bytes, &'static str), TilerError> {
+    let grid = ContourGrid::from_pixel_centers_values(
+        dst_bbox,
+        out_w as usize,
+        out_h as usize,
+        values,
     )
     .map_err(TilerError::BadRequest)?;
     let bytes = crate::vector::encode_vector_grid_bytes(
         &grid,
-        req.dst_bbox,
-        req.dst_crs,
-        req.dst_crs,
-        req.mode,
-        req.spec,
+        dst_bbox,
+        dst_crs,
+        dst_crs,
+        mode,
+        spec,
         0,
-        req.fmt,
+        fmt,
     )?;
-    Ok((Bytes::from(bytes), req.fmt.content_type()))
+    Ok((Bytes::from(bytes), fmt.content_type()))
 }
 
-/// Decode tightly packed little-endian `f32` raster bytes into an `f64` scalar grid.
-pub fn decode_scalar_f32_bytes(
+/// Decode tightly packed little-endian `f32` raster bytes into an `f32` scalar grid.
+pub fn decode_scalar_f32_vec(
     raw: &[u8],
     out_w: u32,
     out_h: u32,
     label: &str,
-) -> Result<Vec<f64>, TilerError> {
+) -> Result<Vec<f32>, TilerError> {
     let expected = (out_w as usize) * (out_h as usize);
     if raw.len() != expected * 4 {
         return Err(TilerError::BadRequest(format!(
@@ -265,8 +303,19 @@ pub fn decode_scalar_f32_bytes(
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|&c| f32::from_le_bytes(c) as f64)
+        .map(|&c| f32::from_le_bytes(c))
         .collect())
+}
+
+/// Decode tightly packed little-endian `f32` raster bytes into an `f64` scalar grid.
+pub fn decode_scalar_f32_bytes(
+    raw: &[u8],
+    out_w: u32,
+    out_h: u32,
+    label: &str,
+) -> Result<Vec<f64>, TilerError> {
+    decode_scalar_f32_vec(raw, out_w, out_h, label)
+        .map(|v| v.into_iter().map(f64::from).collect())
 }
 
 /// Resolve both WGS84 and destination-CRS bounding boxes for a contour extraction request.
@@ -326,7 +375,7 @@ pub async fn extract_cog_contours<S: CogBlockStore>(
     spec: &ContourExtractSpec,
     fmt: VectorTileFormat,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    let values = sample_cog_scalar_grid_with_ortho(
+    let values = sample_cog_scalar_values_with_ortho(
         tiler,
         cogs,
         &crate::vector::CogScalarGridRequest {
@@ -342,16 +391,7 @@ pub async fn extract_cog_contours<S: CogBlockStore>(
         },
     )
     .await?;
-    encode_pixel_center_contours(PixelCenterContourRequest {
-        dst_bbox,
-        dst_crs,
-        out_w,
-        out_h,
-        values,
-        mode,
-        spec,
-        fmt,
-    })
+    encode_pixel_center_values(dst_bbox, dst_crs, out_w, out_h, values, mode, spec, fmt)
 }
 
 /// Sample one or more COGs for a TMS tile and encode vector features according to `plan`.
@@ -388,7 +428,7 @@ pub async fn extract_cog_vector_tile<S: CogBlockStore>(
     if !any_intersects {
         return Err(TilerError::NotFound("tile is outside COG bounds".into()));
     }
-    let values = sample_cog_scalar_grid_with_ortho(
+    let values = sample_cog_scalar_values_with_ortho(
         tiler,
         cogs,
         &crate::vector::CogScalarGridRequest {

@@ -76,12 +76,30 @@ pub fn cancel_fn(probe: cogzilla_rt::work::CancelProbe) -> impl Fn() -> bool + S
     move || probe.check().is_err()
 }
 
+/// Stack-allocated [`MemoryPool`] returned by [`memory_pool`], avoiding heap boxing per row group.
+#[derive(Debug, Clone)]
+pub enum BridgeMemoryPool {
+    /// Enforce the shared `cogzilla-rt` working-memory budget.
+    Bounded(RtMemoryPool),
+    /// No configured budget: admit every reservation.
+    Unbounded,
+}
+
+impl MemoryPool for BridgeMemoryPool {
+    fn try_reserve(&self, bytes: u64) -> Result<Box<dyn MemoryReservation>, MemoryError> {
+        match self {
+            Self::Bounded(pool) => pool.try_reserve(bytes),
+            Self::Unbounded => mini_parquet::Unbounded.try_reserve(bytes),
+        }
+    }
+}
+
 /// The memory pool `mini-parquet` admits decode memory against: the shared `cogzilla-rt`
 /// budget, or [`mini_parquet::Unbounded`] when no budget is configured.
-pub fn memory_pool(budget: Option<&Arc<cogzilla_rt::WorkingMemoryBudget>>) -> Box<dyn MemoryPool> {
+pub fn memory_pool(budget: Option<&Arc<cogzilla_rt::WorkingMemoryBudget>>) -> BridgeMemoryPool {
     match budget {
-        Some(b) => Box::new(RtMemoryPool(Arc::clone(b))),
-        None => Box::new(mini_parquet::Unbounded),
+        Some(b) => BridgeMemoryPool::Bounded(RtMemoryPool(Arc::clone(b))),
+        None => BridgeMemoryPool::Unbounded,
     }
 }
 

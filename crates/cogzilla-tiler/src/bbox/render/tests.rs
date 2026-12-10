@@ -201,7 +201,7 @@ fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
         rescale: (0.0, 1.0),
         colormap: ColormapName::Grayscale,
     };
-    assert_eq!(validate_and_collect_planar_bands(&evm, 3, true).unwrap(), vec![2, 0]);
+    assert_eq!(validate_and_collect_planar_bands(&evm, 3, true).unwrap(), vec![0, 2]);
 
     let ergb = RenderStyle::ExprRgb {
         progs: [
