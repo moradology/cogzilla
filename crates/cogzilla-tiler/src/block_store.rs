@@ -497,6 +497,18 @@ impl<T: CogBlockStore> CogBlockStore for Arc<T> {
 
 impl CogBlockStore for MemoryByteStore {}
 
+impl<S: ByteStore> CogBlockStore for cogzilla_io::AllowlistStore<S> {}
+impl<S: ByteStore> CogBlockStore for cogzilla_io::CachedStore<S> {}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<S: ByteStore> CogBlockStore for cogzilla_io::LimitedStore<S> {}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<S: ByteStore> CogBlockStore for cogzilla_io::CoalescedStore<S> {}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<S: ByteStore> CogBlockStore for cogzilla_io::DiskCachedStore<S> {}
+
 #[cfg(target_arch = "wasm32")]
 impl CogBlockStore for cogzilla_io::FetchByteStore {}
 
