@@ -300,15 +300,17 @@ async fn handle_registered_tile(
             Ok(None) => {
                 if let Some(custom) = engine.custom_dataset(ds) {
                     let parsed = super::parsing::parse_tile_path(segs[2], segs[3], segs[4]);
-                    let res = super::custom_dataset::handle_registered_dataset_tile(
+                    return super::custom_dataset::handle_registered_dataset_tile_cached(
                         engine,
                         &custom,
                         "WebMercatorQuad",
                         parsed,
                         pq,
+                        path,
+                        raw_query,
+                        if_none_match,
                     )
                     .await;
-                    return to_http_response(engine, res, if_none_match);
                 }
                 return to_http_response(engine, Err(TilerError::NotFound(ds.to_string())), if_none_match);
             }
@@ -535,7 +537,11 @@ fn handle_catalog_route<B>(req_ctx: RequestCtx<'_>, segs: &[&str], pq: &ParsedQu
                                 unreachable!()
                             };
                             let lut = cmap.to_rgba_lut();
-                            let (w, h) = (pq.width.unwrap_or(256).clamp(1, 4096) as usize, pq.height.unwrap_or(16).clamp(1, 4096) as usize);
+                            let (def_w, def_h) = if pq.orientation_vertical { (16, 256) } else { (256, 16) };
+                            let (w, h) = (
+                                pq.width.unwrap_or(def_w).clamp(1, 4096) as usize,
+                                pq.height.unwrap_or(def_h).clamp(1, 4096) as usize,
+                            );
                             let mut rgba = vec![0u8; w * h * 4];
                             for y in 0..h {
                                 for x in 0..w {

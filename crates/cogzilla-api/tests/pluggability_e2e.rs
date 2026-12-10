@@ -8,6 +8,7 @@
 //!    `/tiles/{name}/{z}/{x}/{y}.{ext}`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use cogzilla_api::{
@@ -25,21 +26,33 @@ use hyper::{Request, StatusCode};
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const BOUNDS: [f64; 4] = [-10.0, 40.0, -9.0, 41.0];
 
-async fn get(api: &Api, uri: &str) -> (StatusCode, String, Bytes) {
+async fn get_with_headers(api: &Api, uri: &str) -> (StatusCode, hyper::HeaderMap, Bytes) {
     let req = Request::builder()
         .uri(uri)
         .body(Empty::<Bytes>::new())
         .unwrap();
     let resp = api.handle(req).await;
     let status = resp.status();
-    let ct = resp
-        .headers()
+    let headers = resp.headers().clone();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, body)
+}
+
+async fn get(api: &Api, uri: &str) -> (StatusCode, String, Bytes) {
+    let (status, headers, body) = get_with_headers(api, uri).await;
+    let ct = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
     (status, ct, body)
+}
+
+fn png_dimensions(png: &[u8]) -> (u32, u32) {
+    assert!(png.len() >= 24 && png.starts_with(PNG_MAGIC));
+    let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
+    (w, h)
 }
 
 struct GainOffsetAlgorithm;
@@ -93,6 +106,7 @@ impl CustomAlgorithm for GainOffsetAlgorithm {
 struct SyntheticDataset {
     bounds: [f64; 4],
     value: f32,
+    renders: Arc<AtomicUsize>,
 }
 
 impl DatasetReader for SyntheticDataset {
@@ -134,6 +148,7 @@ impl DatasetReader for SyntheticDataset {
     }
 
     async fn render(&self, geobox: &GeoBox, plan: &RenderPlan) -> Result<EncodedOutput, TilerError> {
+        self.renders.fetch_add(1, Ordering::Relaxed);
         render_via_read(self, geobox, plan).await
     }
 
@@ -191,8 +206,9 @@ async fn end_to_end_pluggable_store_hooks_and_custom_dataset() {
         .expect("register mem:// scheme store")
         .build();
 
+    let render_count = Arc::new(AtomicUsize::new(0));
     let engine = Arc::new(
-        TileEngine::with_store(Arc::new(store))
+        TileEngine::with_store_and_tile_cache(Arc::new(store), 4 << 20)
             .with_colormap("brand_heat", brand_heat_lut())
             .with_algorithm("gain_offset", GainOffsetAlgorithm)
             .with_dataset(
@@ -200,10 +216,11 @@ async fn end_to_end_pluggable_store_hooks_and_custom_dataset() {
                 SyntheticDataset {
                     bounds: BOUNDS,
                     value: 25.0,
+                    renders: Arc::clone(&render_count),
                 },
             ),
     );
-    let api = Api::new(engine);
+    let api = Api::new(Arc::clone(&engine));
 
     // 1a. Allowlist/SSRF enforcement on custom scheme (0 requests to MemoryByteStore).
     let (st, _, _) = get(&api, "/cog/info?url=mem://secret/scene.tif").await;
@@ -265,7 +282,12 @@ async fn end_to_end_pluggable_store_hooks_and_custom_dataset() {
     let (st, ct, body) = get(&api, "/colorMaps/brand_heat?f=png").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ct, "image/png");
-    assert!(body.starts_with(PNG_MAGIC));
+    assert_eq!(png_dimensions(&body), (256, 16));
+
+    let (st, ct, body) = get(&api, "/colorMaps/brand_heat?f=png&orientation=vertical").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ct, "image/png");
+    assert_eq!(png_dimensions(&body), (16, 256));
 
     let (st, _, body) = get(&api, "/algorithms").await;
     assert_eq!(st, StatusCode::OK);
@@ -386,4 +408,135 @@ async fn end_to_end_pluggable_store_hooks_and_custom_dataset() {
 
     let (st, _, _) = get(&api, "/datasets/missing/info").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // ── Round 2 Regressions ──
+    // R2-1: /cog/preview honors custom_algorithm (both .f32 exact values and .png pixel diff).
+    let (st, _, preview_base_png) = get(
+        &api,
+        "/cog/preview.png?url=mem://allowed/scene.tif&colormap_name=brand_heat&rescale=0,100",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, preview_alg_png) = get(
+        &api,
+        "/cog/preview.png?url=mem://allowed/scene.tif&algorithm=gain_offset&algorithm_params=%7B%22gain%22%3A2.0%2C%22offset%22%3A10.0%7D&colormap_name=brand_heat&rescale=0,100",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(preview_alg_png.starts_with(PNG_MAGIC));
+    assert_ne!(
+        preview_base_png, preview_alg_png,
+        "/cog/preview.png must apply custom_algorithm instead of silently ignoring it"
+    );
+    let (st, _, preview_alg_f32) = get(
+        &api,
+        "/cog/preview.f32?url=mem://allowed/scene.tif&algorithm=gain_offset&algorithm_params=%7B%22gain%22%3A2.0%2C%22offset%22%3A10.0%7D",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pv = f32::from_le_bytes(preview_alg_f32[0..4].try_into().unwrap());
+    assert!((pv - 60.0).abs() < 1e-4, "expected 25*2+10=60 on /cog/preview.f32, got {pv}");
+
+    // R2-2: GET /datasets lists registered custom datasets; /datasets/{name}/tiles/* hits tile
+    //       cache on 2nd request and attaches geo headers.
+    let (st, _, body) = get(&api, "/datasets").await;
+    assert_eq!(st, StatusCode::OK);
+    let ds_list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        ds_list["datasets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == "synthetic")
+    );
+    let before_renders = render_count.load(Ordering::Relaxed);
+    let tile_uri = "/datasets/synthetic/tiles/WebMercatorQuad/10/484/385.png?colormap_name=brand_heat&rescale=0,100";
+    let (st1, hdrs1, tile1) = get_with_headers(&api, tile_uri).await;
+    assert_eq!(st1, StatusCode::OK);
+    assert!(hdrs1.contains_key("x-tile-bbox") || hdrs1.contains_key("etag"));
+    assert_eq!(render_count.load(Ordering::Relaxed), before_renders + 1);
+    let (st2, _, tile2) = get_with_headers(&api, tile_uri).await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(tile1, tile2);
+    assert_eq!(
+        render_count.load(Ordering::Relaxed),
+        before_renders + 1,
+        "second /datasets/{{name}}/tiles/* request must hit tile cache"
+    );
+
+    // R2-3: Hot-swapping a registered colormap invalidates tile_cache immediately; unregister_*
+    //       removes entries and invalidates tile_cache.
+    let mut inverted_lut = [[0u8; 4]; 256];
+    for (i, entry) in inverted_lut.iter_mut().enumerate() {
+        *entry = [255 - i as u8, i as u8, 200, 255];
+    }
+    engine.register_colormap("brand_heat", inverted_lut);
+    let (st3, _, tile3) = get_with_headers(&api, tile_uri).await;
+    assert_eq!(st3, StatusCode::OK);
+    assert_ne!(
+        tile1, tile3,
+        "re-registering a colormap must clear tile_cache and produce updated pixels"
+    );
+
+    // R2-4: Zarr routes over custom mem:// scheme honor registered custom colormap & algorithm.
+    let zarr_fixture = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .lat_lon_f64(&[40.875, 40.625, 40.375, 40.125], &[-9.875, -9.625, -9.375, -9.125])
+        .array_meta(
+            "var",
+            &[4, 4],
+            &[4, 4],
+            "<f4",
+            &["lat", "lon"],
+            serde_json::Value::Null,
+            serde_json::json!({}),
+        );
+    for (key, bytes) in zarr_fixture.build_files() {
+        mem.insert(format!("mem://allowed/cube.zarr/{key}"), bytes);
+    }
+    let zarr_vals: Vec<u8> = [25.0f32; 16].iter().flat_map(|v| v.to_le_bytes()).collect();
+    mem.insert("mem://allowed/cube.zarr/var/0.0", zarr_vals);
+
+    let (st, ct, z_png) = get(
+        &api,
+        "/zarr/tiles/WebMercatorQuad/10/484/385.png?url=mem://allowed/cube.zarr&variable=var&colormap_name=brand_heat&algorithm=gain_offset&rescale=0,100",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "zarr tile failed: {}", String::from_utf8_lossy(&z_png));
+    assert_eq!(ct, "image/png");
+    assert!(z_png.starts_with(PNG_MAGIC));
+
+    let (st, _, z_f32) = get(
+        &api,
+        "/zarr/bbox/-10,40,-9,41/4x4.f32?url=mem://allowed/cube.zarr&variable=var&algorithm=gain_offset&algorithm_params=%7B%22gain%22%3A2.0%2C%22offset%22%3A10.0%7D",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let zv = f32::from_le_bytes(z_f32[0..4].try_into().unwrap());
+    assert!((zv - 60.0).abs() < 1e-4, "expected 25*2+10=60 on /zarr/bbox.f32, got {zv}");
+
+    // R2-5: unregister_{colormap,algorithm,dataset} clean up registries cleanly.
+    assert!(engine.unregister_colormap("brand_heat"));
+    assert!(!engine.unregister_colormap("brand_heat"));
+    let (st, _, _) = get(&api, tile_uri).await;
+    assert!(st.is_client_error());
+
+    assert!(engine.unregister_algorithm("gain_offset"));
+    let (st, _, _) = get(
+        &api,
+        "/cog/preview.png?url=mem://allowed/scene.tif&algorithm=gain_offset",
+    )
+    .await;
+    assert!(st.is_client_error());
+
+    assert!(engine.unregister_dataset("synthetic"));
+    let (st, _, _) = get(&api, "/datasets/synthetic/info").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // R2-6: TileEngine::with_byte_store one-liner works end-to-end.
+    let one_liner_api = Api::new(Arc::new(TileEngine::with_byte_store(mem, 4 << 20)));
+    let (st, _, body) = get(&one_liner_api, "/cog/point/-9.5,40.5?url=mem://allowed/scene.tif").await;
+    assert_eq!(st, StatusCode::OK);
+    let pt: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(pt["values"][0], 25.0);
 }

@@ -119,6 +119,9 @@ pub trait ErasedByteStore: MaybeSend + MaybeSync + 'static {
     /// Whether this store can open local filesystem paths directly.
     fn is_local_fs(&self) -> bool;
 
+    /// Whether this store handles `uri` via a registered custom scheme or fallback backend.
+    fn handles_custom_uri(&self, uri: &str) -> bool;
+
     /// Process-unique store identifier.
     fn store_id(&self) -> u64;
 }
@@ -233,6 +236,10 @@ impl<S: ByteStore> ErasedByteStore for S {
 
     fn is_local_fs(&self) -> bool {
         ByteStore::is_local_fs(self)
+    }
+
+    fn handles_custom_uri(&self, uri: &str) -> bool {
+        ByteStore::handles_custom_uri(self, uri)
     }
 
     fn store_id(&self) -> u64 {
@@ -416,6 +423,10 @@ impl ByteStore for DynByteStore {
         self.0.is_local_fs()
     }
 
+    fn handles_custom_uri(&self, uri: &str) -> bool {
+        self.0.handles_custom_uri(uri)
+    }
+
     fn store_id(&self) -> u64 {
         self.0.store_id()
     }
@@ -538,5 +549,20 @@ mod tests {
             .await
             .expect("fetch_uri_bytes");
         assert_eq!(Some(full.len() as u64), size);
+
+        // head_uri_validator routes through custom scheme store without error.
+        let _validator = store.head_uri_validator("mem://allowed/scene.tif").await;
+        // Disallowed URI returns None from head_uri_validator without touching inner store.
+        let before = mem.requests();
+        assert_eq!(store.head_uri_validator("mem://secret/scene.tif").await, None);
+        assert_eq!(mem.requests(), before);
+
+        // CogStore::from_byte_store convenience one-liner works for arbitrary URIs.
+        let fb = CogStore::from_byte_store(mem.clone(), 1 << 20);
+        let fb_size = fb
+            .fetch_uri_size("mem://allowed/scene.tif")
+            .await
+            .expect("from_byte_store fetch_uri_size");
+        assert_eq!(fb_size, size);
     }
 }

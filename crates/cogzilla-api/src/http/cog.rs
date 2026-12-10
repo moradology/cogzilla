@@ -793,10 +793,16 @@ async fn handle_cog_preview(
         });
         let (nat_epsg, nat_bbox) = cog_native_epsg_and_bounds(grid_cog);
         let north_up = full.pixel_to_crs.is_axis_aligned() && full.pixel_to_crs.a > 0.0 && full.pixel_to_crs.e < 0.0;
-        if !is_georef {
-            if r.render.ct == GEOTIFF_CONTENT_TYPE {
-                return Err(TilerError::BadRequest("GeoTIFF output requires a georeferenced dataset; use .png, .jpg, .webp, or .npy".into()));
-            }
+        if !is_georef && r.render.ct == GEOTIFF_CONTENT_TYPE {
+            return Err(TilerError::BadRequest("GeoTIFF output requires a georeferenced dataset; use .png, .jpg, .webp, or .npy".into()));
+        }
+        if pq.registered_algorithm.is_some()
+            || (is_georef && ((r.render.ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active)) || (rpc_active && r.ortho.is_explicitly_requested())))
+        {
+            let rs = if is_georef { resolve_resample(Some(engine), pq, Some(grid_cog), 4326) } else { pq.resample };
+            let d = r.render_bbox(engine, pq, BboxRenderTarget { bbox, crs: cogzilla_tiler::CrsModel::Geographic, w: out_w, h: out_h }, rs).await?;
+            (d, bbox, out_w, out_h, 4326)
+        } else if !is_georef {
             let d = cogzilla_tiler::bbox::render_bbox_with_request(
                 &engine.tiler,
                 &r.cogs,
@@ -808,10 +814,6 @@ async fn handle_cog_preview(
                     .return_mask(pq.return_mask)
                     .unscale(pq.unscale),
             ).await?;
-            (d, bbox, out_w, out_h, 4326)
-        } else if (r.render.ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active)) || (rpc_active && r.ortho.is_explicitly_requested()) {
-            let rs = resolve_resample(Some(engine), pq, Some(grid_cog), 4326);
-            let d = r.render_bbox(engine, pq, BboxRenderTarget { bbox, crs: cogzilla_tiler::CrsModel::Geographic, w: out_w, h: out_h }, rs).await?;
             (d, bbox, out_w, out_h, 4326)
         } else if r.render.ct == GEOTIFF_CONTENT_TYPE && !north_up {
             let crs = crs_opt.ok_or_else(|| {

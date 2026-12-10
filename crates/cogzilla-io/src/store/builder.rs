@@ -181,6 +181,7 @@ pub struct CogStoreBuilder {
     upstream_limiter: Option<Arc<OriginLimiterPool>>,
     working_mem: Option<Arc<cogzilla_rt::WorkingMemoryBudget>>,
     scheme_stores: Vec<(String, Arc<dyn crate::erased::ErasedByteStore>)>,
+    fallback_store: Option<Arc<dyn crate::erased::ErasedByteStore>>,
 }
 
 impl std::fmt::Debug for CogStoreBuilder {
@@ -198,6 +199,7 @@ impl std::fmt::Debug for CogStoreBuilder {
                 "scheme_stores",
                 &self.scheme_stores.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(),
             )
+            .field("fallback_store", &self.fallback_store.is_some())
             .finish()
     }
 }
@@ -214,6 +216,7 @@ impl Clone for CogStoreBuilder {
             upstream_limiter: self.upstream_limiter.clone(),
             working_mem: self.working_mem.clone(),
             scheme_stores: self.scheme_stores.clone(),
+            fallback_store: self.fallback_store.clone(),
         }
     }
 }
@@ -237,6 +240,7 @@ impl CogStoreBuilder {
             upstream_limiter: None,
             working_mem: None,
             scheme_stores: Vec::new(),
+            fallback_store: None,
         }
     }
 
@@ -316,6 +320,14 @@ impl CogStoreBuilder {
         Ok(self)
     }
 
+    /// Route all URIs not matched by a registered scheme store through `store` while still
+    /// enforcing this [`CogStore`]'s [`crate::UrlAllowlist`], L1 decoded/raw block caches,
+    /// coalescer, and optional disk cache.
+    pub fn fallback_store<S: crate::byte_store::ByteStore>(mut self, store: S) -> Self {
+        self.fallback_store = Some(Arc::new(store));
+        self
+    }
+
     /// Construct the [`CogStore`] with the configured options.
     pub fn build(self) -> CogStore {
         let mut store = if let Some(pool) = self.upstream_limiter {
@@ -347,6 +359,11 @@ impl CogStoreBuilder {
                 }
             }
         }
+        if let Some(fb) = self.fallback_store
+            && let Some(inner) = Arc::get_mut(&mut store.inner)
+        {
+            inner.fallback_store = Some(fb);
+        }
         for (scheme, scheme_store) in self.scheme_stores {
             store.inner.scheme_stores.insert(scheme, scheme_store);
         }
@@ -358,6 +375,18 @@ impl CogStore {
     /// Return a [`CogStoreBuilder`] for configuring a store with named options.
     pub fn builder() -> CogStoreBuilder {
         CogStoreBuilder::new()
+    }
+
+    /// Convenience one-liner wrapping any [`crate::ByteStore`] (e.g. [`crate::MemoryByteStore`]
+    /// or a `#2721` middleware stack) as this store's catch-all backend with `cache_max_bytes`
+    /// of L1 decoded block cache while preserving [`crate::UrlAllowlist::from_env`].
+    pub fn from_byte_store<S: crate::byte_store::ByteStore>(
+        store: S,
+        cache_max_bytes: usize,
+    ) -> Self {
+        let mut builder = CogStoreBuilder::new().fallback_store(store);
+        builder.cache_bytes = cache_max_bytes;
+        builder.build()
     }
 }
 
@@ -506,6 +535,7 @@ impl CogStore {
                 gcs_token_cache: Arc::new(crate::cloud::GcsTokenCache::default()),
                 azure_token_cache: Arc::new(crate::cloud::AzureTokenCache::default()),
                 scheme_stores: DashMap::with_hasher(ahash::RandomState::new()),
+                fallback_store: None,
             }),
             cache,
             raw_cache,

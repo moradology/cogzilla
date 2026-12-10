@@ -176,6 +176,46 @@ fn try_zarr_plan(
     cogzilla_tiler::zarr::try_build_zarr_render_plan(opts, spec, is_complex, fmt, dst_epsg)
 }
 
+fn build_zarr_custom_alg_plan(
+    opts: &cogzilla_tiler::zarr::ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+    content_type: &str,
+    custom_algorithm: cogzilla_tiler::CustomAlgorithmInvocation,
+) -> RenderPlan {
+    let style = match &spec.expr {
+        Some(prog) => RenderStyle::ExprVm {
+            prog: prog.clone(),
+            rescale: opts.rescale.unwrap_or((0.0, 1.0)),
+            colormap: opts.colormap,
+        },
+        None => RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: opts.rescale.unwrap_or((0.0, 255.0)),
+            colormap: opts.colormap,
+        },
+    };
+    let format = if content_type == crate::http::format::GEOTIFF_CONTENT_TYPE {
+        TilerOutputFormat::GeoTiff(cogzilla_tiler::GeoTiffWriteOptions::default())
+    } else {
+        TilerOutputFormat::Raster(fmt)
+    };
+    RenderPlan {
+        style,
+        format,
+        resample: opts.resample,
+        unscale: opts.unscale,
+        nodata_override: opts.nodata,
+        return_mask: opts.return_mask,
+        buffer_px: 0,
+        custom_colormap: spec.custom_cmap.clone(),
+        custom_algorithm: Some(custom_algorithm),
+        color_formula: spec.color_formula.clone(),
+        ortho: Default::default(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn render_zarr_via_reader(
     reader: &ServerZarrReader,
     grid: &ZarrRenderGrid<'_>,
@@ -184,8 +224,17 @@ pub(super) async fn render_zarr_via_reader(
     spec: ZarrRenderSpec,
     fmt: OutputFormat,
     content_type: &'static str,
+    custom_algorithm: Option<cogzilla_tiler::CustomAlgorithmInvocation>,
 ) -> Result<Bytes, TilerError> {
     let ZarrRenderGrid { dst_crs, dst_bounds, dst_epsg, out_w, out_h } = *grid;
+    if let Some(inv) = custom_algorithm
+        && poly_mask.is_none()
+    {
+        let plan = build_zarr_custom_alg_plan(opts, &spec, fmt, content_type, inv);
+        let geobox = GeoBox::from_bbox(dst_bounds, dst_crs.clone(), out_w, out_h)
+            .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
+        return Ok(reader.render(&geobox, &plan).await?.bytes);
+    }
     if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
         return Ok(reader.render_raw_f32(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, opts, spec).await?);
     }
@@ -353,7 +402,12 @@ pub(super) async fn handle_tile(
         .tile_cache
         .get_or_render_with_policy(cache_key, cache_policy, || async {
             let (opts, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
-            let bytes = if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
+            let bytes = if let Some(inv) = q.common.custom_algorithm_invocation() {
+                let plan = build_zarr_custom_alg_plan(&opts, &render_spec, fmt, content_type, inv);
+                let geobox = GeoBox::from_bbox(tile_bounds, dst_crs.clone(), out_dim, out_dim)
+                    .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
+                reader.render(&geobox, &plan).await?.bytes
+            } else if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
                 reader.render_raw_f32(&dst_crs, tile_bounds, tms.epsg, out_dim, out_dim, None, &opts, render_spec).await?
             } else {
                 let out = if tile_size != 256 && let Some(plan) = try_zarr_plan(&reader, &opts, &render_spec, fmt, tms.epsg) {
@@ -572,6 +626,7 @@ async fn handle_rect_common(
         &reader,
         &ZarrRenderGrid { dst_crs: &dst_crs, dst_bounds, dst_epsg, out_w, out_h },
         None, &opts, render_spec, fmt, content_type,
+        q.common.custom_algorithm_invocation(),
     )
     .await?;
     let mut resp = zarr_binary_ok(body, content_type, None, Some(&etag_key), if_none_match);

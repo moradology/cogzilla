@@ -593,17 +593,26 @@ impl TileEngine {
         )
     }
 
+    /// Convenience one-liner mounting any [`cogzilla_tiler::ByteStore`] (e.g. `MemoryByteStore`
+    /// or a `#2721` middleware-wrapped store) as this engine's storage backend while preserving
+    /// `UrlAllowlist::from_env()` and L1 block caching.
+    pub fn with_byte_store<S: cogzilla_tiler::ByteStore>(store: S, cache_max_bytes: usize) -> Self {
+        Self::with_store(Arc::new(CogStore::from_byte_store(store, cache_max_bytes)))
+    }
+
     /// Register a custom [`cogzilla_tiler::ByteStore`] for a URI scheme (e.g. `"mem"` or `"mycorp"`).
     ///
     /// URIs matching `<scheme>://...` are served transparently across COG, Zarr, STAC, Mosaic, and
     /// PMTiles routes while inheriting this engine's allowlist, singleflight block cache, coalescer,
-    /// and disk cache.
+    /// and disk cache. Clears rendered tiles so re-binding a scheme never serves stale tiles.
     pub fn register_scheme_store<S: cogzilla_tiler::ByteStore>(
         &self,
         scheme: &str,
         store: S,
     ) -> Result<(), cogzilla_tiler::IoError> {
-        self.store.register_scheme_store(scheme, store)
+        self.store.register_scheme_store(scheme, store)?;
+        self.tile_cache.clear();
+        Ok(())
     }
 
     /// Builder-style variant of [`Self::register_scheme_store`].
@@ -612,7 +621,7 @@ impl TileEngine {
         scheme: &str,
         store: S,
     ) -> Result<Self, cogzilla_tiler::IoError> {
-        self.store.register_scheme_store(scheme, store)?;
+        self.register_scheme_store(scheme, store)?;
         Ok(self)
     }
 
@@ -630,6 +639,7 @@ impl TileEngine {
     }
 
     /// Register any [`cogzilla_tiler::CustomColormap`] (discrete, linear, or interval) under `name`.
+    /// Clears rendered tile cache so hot-swapped colormaps take effect immediately.
     pub fn register_custom_colormap(
         &self,
         name: impl Into<String>,
@@ -638,7 +648,18 @@ impl TileEngine {
         let key = name.into().trim().to_ascii_lowercase();
         if !key.is_empty() {
             self.custom_colormaps.insert(key, colormap);
+            self.tile_cache.clear();
         }
+    }
+
+    /// Remove a previously registered custom colormap, clearing cached tiles if present.
+    pub fn unregister_colormap(&self, name: &str) -> bool {
+        let key = name.trim().to_ascii_lowercase();
+        let removed = self.custom_colormaps.remove(&key).is_some();
+        if removed {
+            self.tile_cache.clear();
+        }
+        removed
     }
 
     /// Builder-style variant of [`Self::register_colormap`].
@@ -692,6 +713,7 @@ impl TileEngine {
     }
 
     /// Register a shared `Arc<dyn CustomAlgorithm>` under `name`.
+    /// Clears rendered tile cache so hot-swapped algorithms take effect immediately.
     pub fn register_algorithm_arc(
         &self,
         name: impl Into<String>,
@@ -700,7 +722,18 @@ impl TileEngine {
         let key = name.into().trim().to_ascii_lowercase();
         if !key.is_empty() {
             self.custom_algorithms.insert(key, algorithm);
+            self.tile_cache.clear();
         }
+    }
+
+    /// Remove a previously registered custom algorithm, clearing cached tiles if present.
+    pub fn unregister_algorithm(&self, name: &str) -> bool {
+        let key = name.trim().to_ascii_lowercase();
+        let removed = self.custom_algorithms.remove(&key).is_some();
+        if removed {
+            self.tile_cache.clear();
+        }
+        removed
     }
 
     /// Builder-style variant of [`Self::register_algorithm`].
@@ -748,6 +781,7 @@ impl TileEngine {
     }
 
     /// Register an already-erased [`cogzilla_tiler::DynDatasetReader`] under `name`.
+    /// Clears rendered tile cache so hot-swapped datasets take effect immediately.
     pub fn register_erased_dataset(
         &self,
         name: impl Into<String>,
@@ -756,7 +790,17 @@ impl TileEngine {
         let key = name.into();
         if !key.is_empty() {
             self.custom_datasets.insert(key, reader);
+            self.tile_cache.clear();
         }
+    }
+
+    /// Remove a previously registered custom dataset reader, clearing cached tiles if present.
+    pub fn unregister_dataset(&self, name: &str) -> bool {
+        let removed = self.custom_datasets.remove(name).is_some();
+        if removed {
+            self.tile_cache.clear();
+        }
+        removed
     }
 
     /// Builder-style variant of [`Self::register_dataset`].

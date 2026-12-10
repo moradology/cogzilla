@@ -140,7 +140,8 @@ fn origin_fingerprint(source: &CogSource) -> u64 {
         }
         CogSource::Custom { store, uri } => {
             let scheme = uri.split_once("://").map_or("", |(s, _)| s);
-            (5u8, store.store_id(), scheme).hash(&mut h);
+            let ptr = Arc::as_ptr(store) as *const () as usize;
+            (5u8, store.store_id(), ptr, scheme).hash(&mut h);
         }
     }
     h.finish()
@@ -264,7 +265,7 @@ enum ObjectKey {
     S3(Option<String>, String, String),
     Gcs(String, String, String),
     Azure(Option<String>, String, String, String),
-    Custom(u64, String),
+    Custom(u64, usize, String),
 }
 
 impl From<&CogSource> for ObjectKey {
@@ -284,7 +285,10 @@ impl From<&CogSource> for ObjectKey {
                 target.container.clone(),
                 target.blob.clone(),
             ),
-            CogSource::Custom { uri, store } => Self::Custom(store.store_id(), uri.clone()),
+            CogSource::Custom { uri, store } => {
+                let ptr = Arc::as_ptr(store) as *const () as usize;
+                Self::Custom(store.store_id(), ptr, uri.clone())
+            }
         }
     }
 }

@@ -24,7 +24,10 @@ use crate::http::parsing::{
 };
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, resolve_custom_lut_opt};
-use crate::http::responses::{error_to_http_response, to_http_response};
+use crate::http::responses::{
+    TileGeoOpts, attach_tile_geo_headers_opts, error_to_http_response, to_http_response,
+    to_http_response_cached,
+};
 use crate::http::{RequestCtx, Resp};
 
 fn build_dataset_plan(
@@ -90,31 +93,69 @@ fn dataset_info_json(name: &str, info: &cogzilla_tiler::DatasetInfo) -> serde_js
     })
 }
 
-pub(super) async fn handle_registered_dataset_tile(
-    _engine: &Arc<TileEngine>,
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_registered_dataset_tile_cached(
+    engine: &Arc<TileEngine>,
     dataset: &cogzilla_tiler::DynDatasetReader,
     tms: &str,
     parsed: Option<ParsedTilePath<'_>>,
     pq: &ParsedQuery,
-) -> Result<(Bytes, &'static str), TilerError> {
-    let (z, x, y, scale_opt, ext_opt) = parsed.ok_or_else(|| {
-        TilerError::BadRequest(
-            "expected tile path {z}/{x}/{y}[@{scale}x][.{png|webp|jpg|npy|tif}]".into(),
-        )
-    })?;
-    let tms_def = cogzilla_tiler::lookup_tms(tms)
-        .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
-    let tile_size = scale_opt.map_or(pq.tile_size, |sc| sc.saturating_mul(256));
-    let TileGridPlan {
-        geobox,
-        buffer_px,
-        ..
-    } = build_tile_geobox(tms_def, tms, z, x, y, tile_size, pq.buffer)?;
-    let info = dataset.try_info()?;
-    let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
-    let (plan, _) = build_dataset_plan(pq, &info, ext_opt, auto_fmt, buffer_px)?;
-    let out = dataset.render(&geobox, &plan).await?;
-    Ok((out.bytes, out.content_type))
+    path: &str,
+    raw_query: &str,
+    if_none_match: Option<&str>,
+) -> Resp {
+    let Some((z, x, y, scale_opt, ext_opt)) = parsed else {
+        return to_http_response(
+            engine,
+            Err(TilerError::BadRequest(
+                "expected tile path {z}/{x}/{y}[@{scale}x][.{png|webp|jpg|npy|tif}]".into(),
+            )),
+            if_none_match,
+        );
+    };
+    let geo_opts = TileGeoOpts::from_pq(pq);
+    let cache_key = if raw_query.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{raw_query}")
+    };
+    let dataset = Arc::clone(dataset);
+    let tms_owned = tms.to_string();
+    let ext_owned = ext_opt.map(str::to_string);
+    let pq_owned = pq.clone();
+    let cached = engine
+        .tile_cache
+        .get_or_render(cache_key, || {
+            Box::pin(async move {
+                let tms_def = cogzilla_tiler::lookup_tms(&tms_owned).ok_or_else(|| {
+                    TilerError::NotFound(format!("unknown TileMatrixSet '{tms_owned}'"))
+                })?;
+                let tile_size = scale_opt.map_or(pq_owned.tile_size, |sc| sc.saturating_mul(256));
+                let TileGridPlan {
+                    geobox,
+                    buffer_px,
+                    ..
+                } = build_tile_geobox(
+                    tms_def,
+                    &tms_owned,
+                    z,
+                    x,
+                    y,
+                    tile_size,
+                    pq_owned.buffer,
+                )?;
+                let info = dataset.try_info()?;
+                let auto_fmt = ext_owned.is_none() && pq_owned.format_param.is_none();
+                let (plan, _) =
+                    build_dataset_plan(&pq_owned, &info, ext_owned.as_deref(), auto_fmt, buffer_px)?;
+                let out = dataset.render(&geobox, &plan).await?;
+                Ok((out.bytes, out.content_type, None))
+            })
+        })
+        .await;
+    let mut resp = to_http_response_cached(engine, cached, if_none_match);
+    attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, scale_opt, geo_opts);
+    resp
 }
 
 pub(super) async fn handle(
@@ -125,11 +166,47 @@ pub(super) async fn handle(
 ) -> Resp {
     let RequestCtx {
         engine,
+        path,
         raw_query,
         host,
         if_none_match,
         ..
     } = ctx;
+    if method != Method::GET {
+        return method_not_allowed_resp("GET, HEAD");
+    }
+    if sub.is_empty() || sub == [""] {
+        let origin = crate::api::normalize_http_origin(host);
+        let items: Vec<serde_json::Value> = engine
+            .custom_dataset_names()
+            .into_iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "links": [
+                        {
+                            "href": format!("{origin}/datasets/{id}/info"),
+                            "rel": "item",
+                            "type": "application/json",
+                            "title": format!("Metadata for dataset {id}"),
+                        },
+                        {
+                            "href": format!("{origin}/datasets/{id}/tilejson.json"),
+                            "rel": "data",
+                            "type": "application/json",
+                            "title": format!("TileJSON for dataset {id}"),
+                        },
+                    ],
+                })
+            })
+            .collect();
+        let body = serde_json::json!({ "datasets": items }).to_string();
+        return to_http_response(
+            engine,
+            Ok((Bytes::from(body), "application/json")),
+            if_none_match,
+        );
+    }
     let Some((&name, rest)) = sub.split_first() else {
         return error_to_http_response(&TilerError::NotFound(ctx.path.to_string()));
     };
@@ -138,8 +215,32 @@ pub(super) async fn handle(
             "unknown dataset '{name}'"
         )));
     };
-    if method != Method::GET {
-        return method_not_allowed_resp("GET, HEAD");
+
+    if let ["tiles", tms, zs, xs, ys] = rest {
+        return handle_registered_dataset_tile_cached(
+            engine,
+            &dataset,
+            tms,
+            parse_tile_path(zs, xs, ys),
+            &pq,
+            path,
+            raw_query,
+            if_none_match,
+        )
+        .await;
+    }
+    if let ["tiles", zs, xs, ys] = rest {
+        return handle_registered_dataset_tile_cached(
+            engine,
+            &dataset,
+            "WebMercatorQuad",
+            parse_tile_path(zs, xs, ys),
+            &pq,
+            path,
+            raw_query,
+            if_none_match,
+        )
+        .await;
     }
 
     let res: Result<(Bytes, &'static str), TilerError> = match rest {
@@ -192,26 +293,6 @@ pub(super) async fn handle(
                 }
                 Err(e) => Err(e),
             }
-        }
-        ["tiles", tms, zs, xs, ys] => {
-            handle_registered_dataset_tile(
-                engine,
-                &dataset,
-                tms,
-                parse_tile_path(zs, xs, ys),
-                &pq,
-            )
-            .await
-        }
-        ["tiles", zs, xs, ys] => {
-            handle_registered_dataset_tile(
-                engine,
-                &dataset,
-                "WebMercatorQuad",
-                parse_tile_path(zs, xs, ys),
-                &pq,
-            )
-            .await
         }
         [p] if *p == "preview" || p.starts_with("preview.") => async {
             let info = dataset.try_info()?;

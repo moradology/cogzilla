@@ -190,6 +190,10 @@ pub(super) struct CogStoreInner {
     /// Custom URI scheme stores (lowercased scheme name without `://`) registered via
     /// [`crate::CogStoreBuilder::register_scheme_store`] or [`CogStore::register_scheme_store`].
     pub(super) scheme_stores: DashMap<String, Arc<dyn crate::erased::ErasedByteStore>, ahash::RandomState>,
+    /// Optional catch-all fallback [`crate::ByteStore`] for any URI whose scheme is not
+    /// explicitly matched in `scheme_stores` (configured via [`crate::CogStoreBuilder::fallback_store`]
+    /// or [`CogStore::from_byte_store`]). Still subject to `CogStore::allowlist`.
+    pub(super) fallback_store: Option<Arc<dyn crate::erased::ErasedByteStore>>,
 }
 
 impl crate::budget::EvictTarget for CogStore {
@@ -865,25 +869,27 @@ impl CogStore {
         &self,
         uri: &str,
     ) -> Option<Arc<dyn crate::erased::ErasedByteStore>> {
-        if self.inner.scheme_stores.is_empty() {
-            return None;
+        if !self.inner.scheme_stores.is_empty()
+            && let Some((raw_scheme, _)) = uri.split_once("://")
+            && !raw_scheme.is_empty()
+        {
+            let found = if raw_scheme.bytes().all(|b| !b.is_ascii_uppercase()) {
+                self.inner
+                    .scheme_stores
+                    .get(raw_scheme)
+                    .map(|r| Arc::clone(r.value()))
+            } else {
+                let lower = raw_scheme.to_ascii_lowercase();
+                self.inner
+                    .scheme_stores
+                    .get(&lower)
+                    .map(|r| Arc::clone(r.value()))
+            };
+            if found.is_some() {
+                return found;
+            }
         }
-        let (raw_scheme, _) = uri.split_once("://")?;
-        if raw_scheme.is_empty() {
-            return None;
-        }
-        if raw_scheme.bytes().all(|b| !b.is_ascii_uppercase()) {
-            self.inner
-                .scheme_stores
-                .get(raw_scheme)
-                .map(|r| Arc::clone(r.value()))
-        } else {
-            let lower = raw_scheme.to_ascii_lowercase();
-            self.inner
-                .scheme_stores
-                .get(&lower)
-                .map(|r| Arc::clone(r.value()))
-        }
+        self.inner.fallback_store.as_ref().map(Arc::clone)
     }
 
     /// Register a custom [`crate::ByteStore`] for a URI scheme (e.g. `"mem"` or `"mycorp"`).

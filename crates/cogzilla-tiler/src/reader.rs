@@ -1044,7 +1044,7 @@ fn encode_raster_buffer_validated(
                     rgba[i * 4] = c[0];
                     rgba[i * 4 + 1] = c[1];
                     rgba[i * 4 + 2] = c[2];
-                    rgba[i * 4 + 3] = ((u16::from(c[3]) * u16::from(alpha[i])) / 255) as u8;
+                    rgba[i * 4 + 3] = ((u16::from(c[3]) * u16::from(alpha[i]) + 127) / 255) as u8;
                 }
             }
         } else {
@@ -1131,12 +1131,7 @@ fn encode_raster_buffer_validated(
         }
     }
     if let Some(ref formula) = plan.color_formula {
-        for px in rgba.chunks_exact_mut(4) {
-            let (r, g, b) = formula.apply_rgb(px[0], px[1], px[2]);
-            px[0] = r;
-            px[1] = g;
-            px[2] = b;
-        }
+        formula.apply_buffer_in_place(&mut rgba, 4);
     }
     let fmt = match product {
         ValidatedProduct::AutoVisual if plan.return_mask && alpha.iter().any(|&a| a < 255) => {

@@ -260,6 +260,7 @@ pub(super) async fn handle_post_feature(
         &ZarrRenderGrid { dst_crs: &dst_crs, dst_bounds, dst_epsg, out_w, out_h },
         q.shape_mask.then_some(&mask),
         &opts, spec, fmt, content_type,
+        q.common.custom_algorithm_invocation(),
     )
     .await?;
     let mut resp = Response::new(Full::new(encoded));

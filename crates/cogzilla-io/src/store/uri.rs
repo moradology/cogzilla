@@ -194,6 +194,10 @@ impl ByteStore for CogStore {
         true
     }
 
+    fn handles_custom_uri(&self, uri: &str) -> bool {
+        self.custom_scheme_store(uri).is_some()
+    }
+
     fn store_id(&self) -> u64 {
         self.inner.store_id
     }
