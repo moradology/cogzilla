@@ -2,7 +2,7 @@
 
 //! Spatial scene queries and in-memory STAC and MosaicJSON indexes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -252,6 +252,7 @@ fn select_stac_raster_asset_href<'a>(assets: &[StacAssetCandidate<'a>]) -> Optio
 ///    `rendered_preview`).
 /// 3. `"rendered_preview"` fallback if no raster asset exists.
 /// 4. First remaining non-empty asset href.
+#[cfg(test)]
 pub(crate) fn select_primary_asset_href<'a>(
     assets: &[(&'a str, &'a str, Option<&'a str>)],
 ) -> Option<&'a str> {
@@ -318,14 +319,70 @@ impl CatalogScene {
         Some(out)
     }
 
+    /// Resolve ordered asset hrefs into a [`SceneUris`] value, avoiding an inner `Vec`
+    /// allocation for single-asset scenes.
+    pub fn resolve_scene_uris(
+        &self,
+        requested: &[String],
+        allow_flat_fallback: bool,
+    ) -> Option<SceneUris> {
+        if requested.is_empty() {
+            return self
+                .primary_href()
+                .map(|h| SceneUris::Single(Arc::from(h)));
+        }
+        if allow_flat_fallback && self.assets.len() == 1 && self.assets.contains_key("data") {
+            return self
+                .assets
+                .get("data")
+                .map(|h| SceneUris::Single(Arc::from(h.as_str())));
+        }
+        if requested.len() == 1 {
+            return self
+                .assets
+                .get(&requested[0])
+                .map(|h| SceneUris::Single(Arc::from(h.as_str())));
+        }
+        let mut out = Vec::with_capacity(requested.len());
+        for name in requested {
+            out.push(Arc::from(self.assets.get(name)?.as_str()));
+        }
+        Some(SceneUris::Multi(out))
+    }
+
     /// Choose the preferred raster asset using the catalog asset priority order.
     pub fn primary_href(&self) -> Option<&str> {
-        let entries: Vec<(&str, &str, Option<&str>)> = self
+        if self.assets.len() == 1 {
+            return self
+                .assets
+                .values()
+                .next()
+                .map(String::as_str)
+                .filter(|h| !h.is_empty());
+        }
+        for &preferred in DEFAULT_SCENE_ASSET_PRIORITY {
+            if let Some(href) = self.assets.get(preferred).filter(|h| !h.is_empty()) {
+                return Some(href.as_str());
+            }
+        }
+        if let Some(href) = self
             .assets
-            .iter()
-            .map(|(k, h)| (k.as_str(), h.as_str(), None))
-            .collect();
-        select_primary_asset_href(&entries)
+            .values()
+            .find(|h| !h.is_empty() && is_raster_tiff_asset(h, None))
+        {
+            return Some(href.as_str());
+        }
+        if let Some(href) = self
+            .assets
+            .get("rendered_preview")
+            .filter(|h| !h.is_empty())
+        {
+            return Some(href.as_str());
+        }
+        self.assets
+            .values()
+            .find(|h| !h.is_empty())
+            .map(String::as_str)
     }
 }
 
@@ -373,11 +430,203 @@ pub type CatalogFuture<'a, T> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<T, crate::CatalogError>> + Send + 'a>,
 >;
 
+enum CatalogLookupInner<'a, T> {
+    Ready(Result<T, crate::CatalogError>),
+    Pending(CatalogFuture<'a, T>),
+    Done,
+}
+
+/// Result of a [`SceneCatalog`] query that completes either synchronously (zero future boxing)
+/// or asynchronously via a boxed [`CatalogFuture`].
+///
+/// Implements [`std::future::Future`] directly so callers can `.await` it without matching,
+/// while synchronous catalogs ([`InMemoryCatalog`], [`MosaicJsonCatalog`], etc.) return
+/// [`CatalogLookup::ready`] with zero heap future allocations.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct CatalogLookup<'a, T> {
+    inner: CatalogLookupInner<'a, T>,
+}
+
+impl<'a, T> CatalogLookup<'a, T> {
+    /// Construct a synchronously resolved lookup (zero heap boxing).
+    #[inline]
+    pub fn ready(result: Result<T, crate::CatalogError>) -> Self {
+        Self {
+            inner: CatalogLookupInner::Ready(result),
+        }
+    }
+
+    /// Construct a synchronously resolved `Ok(value)` lookup (zero heap boxing).
+    #[inline]
+    pub fn ok(value: T) -> Self {
+        Self::ready(Ok(value))
+    }
+
+    /// Construct a synchronously resolved `Err(error)` lookup (zero heap boxing).
+    #[inline]
+    pub fn err(error: crate::CatalogError) -> Self {
+        Self::ready(Err(error))
+    }
+
+    /// Construct an asynchronously pending lookup backed by a [`CatalogFuture`].
+    #[inline]
+    pub fn pending(future: CatalogFuture<'a, T>) -> Self {
+        Self {
+            inner: CatalogLookupInner::Pending(future),
+        }
+    }
+
+    /// Whether this lookup is already synchronously resolved without polling an async future.
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        matches!(self.inner, CatalogLookupInner::Ready(_))
+    }
+
+    /// Extract the synchronous result immediately if ready, or return `Err(self)` if pending.
+    #[inline]
+    pub fn into_ready(self) -> Result<Result<T, crate::CatalogError>, Self> {
+        match self.inner {
+            CatalogLookupInner::Ready(res) => Ok(res),
+            other => Err(Self { inner: other }),
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for CatalogLookup<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.inner {
+            CatalogLookupInner::Ready(Ok(_)) => f.write_str("CatalogLookup::Ready(Ok(..))"),
+            CatalogLookupInner::Ready(Err(e)) => f
+                .debug_tuple("CatalogLookup::Ready")
+                .field(&Err::<(), _>(e))
+                .finish(),
+            CatalogLookupInner::Pending(_) => f.write_str("CatalogLookup::Pending(..)"),
+            CatalogLookupInner::Done => f.write_str("CatalogLookup::Done"),
+        }
+    }
+}
+
+impl<T: Unpin> std::future::Future for CatalogLookup<'_, T> {
+    type Output = Result<T, crate::CatalogError>;
+
+    #[inline]
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        match &mut this.inner {
+            CatalogLookupInner::Pending(fut) => fut.as_mut().poll(cx),
+            CatalogLookupInner::Ready(_) => {
+                let prev = std::mem::replace(&mut this.inner, CatalogLookupInner::Done);
+                match prev {
+                    CatalogLookupInner::Ready(res) => std::task::Poll::Ready(res),
+                    _ => unreachable!("matched Ready above"),
+                }
+            }
+            CatalogLookupInner::Done => {
+                panic!("CatalogLookup polled after completion")
+            }
+        }
+    }
+}
+
+/// Resolved asset URI(s) for a single scene returned by [`SceneCatalog::lookup_scene_uris_3857`].
+///
+/// Single-asset scenes (the common case for MosaicJSON, flat catalogs, and single-band STAC
+/// queries) are stored inline as a single [`Arc<str>`] without an inner `Vec` allocation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SceneUris {
+    /// A single asset URI stored inline with no inner `Vec` allocation.
+    Single(Arc<str>),
+    /// Multiple ordered asset URIs (e.g. `?assets=B04,B03,B02`).
+    Multi(Vec<Arc<str>>),
+}
+
+impl SceneUris {
+    /// Construct a single-asset [`SceneUris`] inline.
+    #[inline]
+    pub fn single(uri: impl Into<Arc<str>>) -> Self {
+        Self::Single(uri.into())
+    }
+
+    /// Construct a [`SceneUris`] from a non-empty `Vec<Arc<str>>`, storing 1-element lists inline.
+    #[inline]
+    pub fn from_vec(mut uris: Vec<Arc<str>>) -> Option<Self> {
+        match uris.len() {
+            0 => None,
+            1 => uris.pop().map(Self::Single),
+            _ => Some(Self::Multi(uris)),
+        }
+    }
+
+    /// View the resolved asset URIs as a contiguous slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[Arc<str>] {
+        match self {
+            Self::Single(uri) => std::slice::from_ref(uri),
+            Self::Multi(uris) => uris.as_slice(),
+        }
+    }
+
+    /// First asset URI as a `&str`, if non-empty.
+    #[inline]
+    pub fn first_str(&self) -> Option<&str> {
+        self.as_slice().first().map(Arc::as_ref)
+    }
+
+    /// Convert to owned `Vec<String>` copies (for APIs that require `Vec<String>`).
+    #[inline]
+    pub fn to_strings(&self) -> Vec<String> {
+        self.as_slice().iter().map(|u| u.as_ref().to_owned()).collect()
+    }
+}
+
+impl std::ops::Deref for SceneUris {
+    type Target = [Arc<str>];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[Arc<str>]> for SceneUris {
+    #[inline]
+    fn as_ref(&self) -> &[Arc<str>] {
+        self.as_slice()
+    }
+}
+
 /// The error a catalog without CQL2 or collection filtering answers a filtered query with.
 fn unsupported_filter_error() -> crate::CatalogError {
     crate::CatalogError::BadRequest(
         "catalog backend does not support CQL2 / collection filtering".into(),
     )
+}
+
+/// The error a catalog without per-scene acquisition timestamps answers a datetime query with.
+fn unsupported_datetime_error() -> crate::CatalogError {
+    crate::CatalogError::BadRequest(
+        "temporal datetime filtering (datetime_a / datetime_b) is not supported by this catalog (use STAC FeatureCollection, GeoParquet, or pgSTAC)"
+            .into(),
+    )
+}
+
+fn resolve_catalog_scenes_to_uris(
+    scenes: &[CatalogScene],
+    requested_assets: &[String],
+    allow_flat_fallback: bool,
+) -> Vec<SceneUris> {
+    let mut out = Vec::with_capacity(scenes.len());
+    for sc in scenes {
+        if let Some(uris) = sc.resolve_scene_uris(requested_assets, allow_flat_fallback)
+            && !uris.is_empty()
+        {
+            out.push(uris);
+        }
+    }
+    out
 }
 
 /// Pluggable spatial index for mosaic scene lookups.
@@ -389,6 +638,96 @@ pub trait SceneCatalog: Send + Sync {
     /// Return scene URIs whose bounding box intersects `[min_x, min_y, max_x, max_y]`
     /// (in EPSG:3857 meters), ordered front-to-back (descending priority).
     fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String>;
+
+    /// Return interned [`Arc<str>`] scene URIs whose bounding box intersects
+    /// `[min_x, min_y, max_x, max_y]` (in EPSG:3857 meters), ordered front-to-back.
+    ///
+    /// In-memory catalogs ([`InMemoryCatalog`], [`MosaicJsonCatalog`]) override this to clone
+    /// interned [`Arc<str>`] handles instead of allocating fresh `String` copies per query.
+    fn query_bbox_3857_uris(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Vec<Arc<str>> {
+        self.query_bbox_3857(min_x, min_y, max_x, max_y)
+            .into_iter()
+            .map(Arc::from)
+            .collect()
+    }
+
+    /// Zero-box async spatial query returning interned [`Arc<str>`] scene URIs.
+    ///
+    /// Synchronous catalogs override this to return [`CatalogLookup::ok`] without boxing a
+    /// future or cloning URI `String`s; asynchronous catalogs inherit the default delegation to
+    /// [`Self::query_bbox_3857_async`].
+    fn lookup_bbox_3857<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        grid: Option<crate::coverage::SampleGrid>,
+    ) -> CatalogLookup<'a, Vec<Arc<str>>> {
+        CatalogLookup::pending(Box::pin(async move {
+            Ok(self
+                .query_bbox_3857_async(min_x, min_y, max_x, max_y, grid)
+                .await?
+                .into_iter()
+                .map(Arc::from)
+                .collect())
+        }))
+    }
+
+    /// Zero-box async datetime-filtered spatial query returning interned [`Arc<str>`] URIs.
+    fn lookup_bbox_3857_in_datetime<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        range: &'a DatetimeRange,
+        grid: Option<crate::coverage::SampleGrid>,
+    ) -> CatalogLookup<'a, Vec<Arc<str>>> {
+        CatalogLookup::pending(Box::pin(async move {
+            Ok(self
+                .query_bbox_3857_in_datetime_async(min_x, min_y, max_x, max_y, range, grid)
+                .await?
+                .into_iter()
+                .map(Arc::from)
+                .collect())
+        }))
+    }
+
+    /// Zero-box async multi-asset, filter-aware query returning [`CatalogScene`] entries.
+    fn lookup_scenes_3857<'a>(&'a self, q: &'a CatalogQuery) -> CatalogLookup<'a, Vec<CatalogScene>> {
+        CatalogLookup::pending(self.query_scenes_3857_async(q))
+    }
+
+    /// Zero-box async query returning resolved per-scene asset URI(s) as [`SceneUris`].
+    ///
+    /// Avoids both `Box::pin` future allocation and intermediate [`CatalogScene`] / `BTreeMap`
+    /// construction on synchronous catalogs when callers only need the ordered asset URIs.
+    fn lookup_scene_uris_3857<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> CatalogLookup<'a, Vec<SceneUris>> {
+        let allow_flat_fallback = !self.supports_named_assets();
+        match self.lookup_scenes_3857(q).into_ready() {
+            Ok(res) => CatalogLookup::ready(res.map(|scenes| {
+                resolve_catalog_scenes_to_uris(&scenes, &q.assets, allow_flat_fallback)
+            })),
+            Err(lookup) => CatalogLookup::pending(Box::pin(async move {
+                let scenes = lookup.await?;
+                Ok(resolve_catalog_scenes_to_uris(
+                    &scenes,
+                    &q.assets,
+                    allow_flat_fallback,
+                ))
+            })),
+        }
+    }
 
     /// Async query variant supporting lazy remote catalogs (e.g. STAC-GeoParquet `#716`) with
     /// optional pixel-coverage early exit via `SampleGrid`.
@@ -456,12 +795,7 @@ pub trait SceneCatalog: Send + Sync {
         _range: &'a DatetimeRange,
         _grid: Option<crate::coverage::SampleGrid>,
     ) -> CatalogFuture<'a, Vec<String>> {
-        Box::pin(async move {
-            Err(crate::CatalogError::BadRequest(
-                "temporal datetime filtering (datetime_a / datetime_b) is not supported by this catalog (use STAC FeatureCollection, GeoParquet, or pgSTAC)"
-                    .into(),
-            ))
-        })
+        Box::pin(async move { Err(unsupported_datetime_error()) })
     }
 
     /// Optional WGS84 `[west, south, east, north]` catalog bounds.
@@ -636,7 +970,86 @@ pub(crate) fn next_cache_generation() -> u64 {
     NEXT_CACHE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+const INLINE_HITS_CAP: usize = 64;
+
+/// Stack-first hit buffer for spatial grid queries.
+///
+/// Tracks strict monotonicity while pushing so single-cell queries (already strictly ascending
+/// by construction in [`FlatGrid`]) skip both sorting and deduplication with zero heap
+/// allocations.
+struct SmallHits {
+    buf: [u32; INLINE_HITS_CAP],
+    len: usize,
+    heap: Option<Vec<u32>>,
+    needs_sort: bool,
+    last: u32,
+}
+
+impl SmallHits {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0; INLINE_HITS_CAP],
+            len: 0,
+            heap: None,
+            needs_sort: false,
+            last: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, idx: u32) {
+        if let Some(ref mut v) = self.heap {
+            if !v.is_empty() && idx <= self.last {
+                self.needs_sort = true;
+            }
+            self.last = idx;
+            v.push(idx);
+            return;
+        }
+        if self.len > 0 && idx <= self.last {
+            self.needs_sort = true;
+        }
+        self.last = idx;
+        if self.len < INLINE_HITS_CAP {
+            self.buf[self.len] = idx;
+            self.len += 1;
+        } else {
+            let mut v = Vec::with_capacity(INLINE_HITS_CAP * 2);
+            v.extend_from_slice(&self.buf);
+            v.push(idx);
+            self.heap = Some(v);
+        }
+    }
+
+    #[inline]
+    fn finish(&mut self) -> &[u32] {
+        if let Some(ref mut v) = self.heap {
+            if self.needs_sort && v.len() > 1 {
+                v.sort_unstable();
+                v.dedup();
+            }
+            v.as_slice()
+        } else {
+            if self.needs_sort && self.len > 1 {
+                let slice = &mut self.buf[..self.len];
+                slice.sort_unstable();
+                let mut write = 1usize;
+                for read in 1..slice.len() {
+                    if slice[read] != slice[write - 1] {
+                        slice[write] = slice[read];
+                        write += 1;
+                    }
+                }
+                self.len = write;
+            }
+            &self.buf[..self.len]
+        }
+    }
+}
+
 type NamedAssetMap = BTreeMap<String, String>;
+type InternedNamedAssetMap = BTreeMap<Arc<str>, Arc<str>>;
 type TimedAssetEntry = (SceneEntry, Option<(i128, i128)>, Option<NamedAssetMap>);
 
 /// High-speed two-tier CSR spatial grid index in EPSG:3857.
@@ -646,10 +1059,11 @@ type TimedAssetEntry = (SceneEntry, Option<(i128, i128)>, Option<NamedAssetMap>)
 /// CSR grid, larger scenes into a `32×32` coarse CSR grid, and global scenes into an
 /// overflow list. Typical tile queries touch 1 fine cell + 1 coarse cell in `< 1 µs`.
 pub struct InMemoryCatalog {
-    uris: Vec<String>,
-    named_assets: Vec<Option<NamedAssetMap>>,
+    uris: Vec<Arc<str>>,
+    named_assets: Vec<Option<InternedNamedAssetMap>>,
     bboxes: Vec<[f64; 4]>,
     datetimes_ns: Vec<Option<(i128, i128)>>,
+    has_datetimes: bool,
     fine: FlatGrid,
     coarse: FlatGrid,
     overflow: Vec<u32>,
@@ -692,8 +1106,26 @@ impl InMemoryCatalog {
         // Stable sort by descending priority so ties preserve input order.
         entries.sort_by_key(|(e, _, _)| std::cmp::Reverse(e.priority));
 
+        let any_named_assets = entries.iter().any(|(_, _, a)| a.is_some());
+        let mut has_datetimes = false;
+        let mut interner: HashMap<String, Arc<str>, FastHasher> =
+            HashMap::with_capacity_and_hasher(entries.len(), FastHasher::new());
+        let mut intern = |s: String| -> Arc<str> {
+            if let Some(existing) = interner.get(&s) {
+                Arc::clone(existing)
+            } else {
+                let arc: Arc<str> = Arc::from(s.as_str());
+                interner.insert(s, Arc::clone(&arc));
+                arc
+            }
+        };
+
         let mut uris = Vec::with_capacity(entries.len());
-        let mut named_assets = Vec::with_capacity(entries.len());
+        let mut named_assets = if any_named_assets {
+            Vec::with_capacity(entries.len())
+        } else {
+            Vec::new()
+        };
         let mut bboxes = Vec::with_capacity(entries.len());
         let mut datetimes_ns = Vec::with_capacity(entries.len());
         let mut fine_items = Vec::new();
@@ -708,9 +1140,18 @@ impl InMemoryCatalog {
                 e.bbox_3857[0].max(e.bbox_3857[2]),
                 e.bbox_3857[1].max(e.bbox_3857[3]),
             ];
-            uris.push(e.uri);
-            named_assets.push(assets);
+            uris.push(intern(e.uri));
+            if any_named_assets {
+                named_assets.push(assets.map(|map| {
+                    map.into_iter()
+                        .map(|(k, v)| (intern(k), intern(v)))
+                        .collect()
+                }));
+            }
             bboxes.push(bb);
+            if dt.is_some() {
+                has_datetimes = true;
+            }
             datetimes_ns.push(dt);
 
             let (fx0, fx1) = cell_range(bb[0], bb[2], FINE_DIM);
@@ -736,6 +1177,7 @@ impl InMemoryCatalog {
             named_assets,
             bboxes,
             datetimes_ns,
+            has_datetimes,
             fine,
             coarse,
             overflow,
@@ -743,44 +1185,190 @@ impl InMemoryCatalog {
         }
     }
 
-    fn query_hits_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<u32> {
-        let mut hits: Vec<u32> = Vec::new();
+    fn query_hits_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> SmallHits {
+        let mut hits = SmallHits::new();
 
-        let (fx0, fx1) = cell_range(min_x, max_x, FINE_DIM);
-        let (fy0, fy1) = cell_range(min_y, max_y, FINE_DIM);
-        for cy in fy0..=fy1 {
-            for cx in fx0..=fx1 {
-                for &idx in self.fine.cell_slice(cx, cy) {
-                    if bboxes_intersect(&self.bboxes[idx as usize], min_x, min_y, max_x, max_y) {
-                        hits.push(idx);
+        if !self.fine.entries.is_empty() {
+            let (fx0, fx1) = cell_range(min_x, max_x, FINE_DIM);
+            let (fy0, fy1) = cell_range(min_y, max_y, FINE_DIM);
+            for cy in fy0..=fy1 {
+                for cx in fx0..=fx1 {
+                    for &idx in self.fine.cell_slice(cx, cy) {
+                        if bboxes_intersect(&self.bboxes[idx as usize], min_x, min_y, max_x, max_y)
+                        {
+                            hits.push(idx);
+                        }
                     }
                 }
             }
         }
 
-        let (cx0, cx1) = cell_range(min_x, max_x, COARSE_DIM);
-        let (cy0, cy1) = cell_range(min_y, max_y, COARSE_DIM);
-        for cy in cy0..=cy1 {
-            for cx in cx0..=cx1 {
-                for &idx in self.coarse.cell_slice(cx, cy) {
-                    if bboxes_intersect(&self.bboxes[idx as usize], min_x, min_y, max_x, max_y) {
-                        hits.push(idx);
+        if !self.coarse.entries.is_empty() {
+            let (cx0, cx1) = cell_range(min_x, max_x, COARSE_DIM);
+            let (cy0, cy1) = cell_range(min_y, max_y, COARSE_DIM);
+            for cy in cy0..=cy1 {
+                for cx in cx0..=cx1 {
+                    for &idx in self.coarse.cell_slice(cx, cy) {
+                        if bboxes_intersect(&self.bboxes[idx as usize], min_x, min_y, max_x, max_y)
+                        {
+                            hits.push(idx);
+                        }
                     }
                 }
             }
         }
 
-        for &idx in &self.overflow {
-            if bboxes_intersect(&self.bboxes[idx as usize], min_x, min_y, max_x, max_y) {
-                hits.push(idx);
+        if !self.overflow.is_empty() {
+            for &idx in &self.overflow {
+                if bboxes_intersect(&self.bboxes[idx as usize], min_x, min_y, max_x, max_y) {
+                    hits.push(idx);
+                }
             }
         }
 
-        if hits.len() > 1 {
-            hits.sort_unstable();
-            hits.dedup();
-        }
         hits
+    }
+
+    fn query_scenes_3857_sync(
+        &self,
+        q: &CatalogQuery,
+    ) -> Result<Vec<CatalogScene>, crate::CatalogError> {
+        if q.filter.is_some() || !q.collections.is_empty() {
+            return Err(unsupported_filter_error());
+        }
+        let dt_range = match q.datetime.as_deref() {
+            Some(dt) => Some(DatetimeRange::parse(dt)?),
+            None => None,
+        };
+        if dt_range.is_some() && !self.has_datetimes {
+            return Ok(Vec::new());
+        }
+        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
+        let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
+        let hit_slice = hits.finish();
+        let limit = q.scan_limit.unwrap_or(usize::MAX);
+        if hit_slice.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(hit_slice.len().min(limit));
+        for &idx in hit_slice {
+            let i = idx as usize;
+            if let Some(ref range) = dt_range
+                && !self
+                    .datetimes_ns
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|iv| range.intersects(iv))
+            {
+                continue;
+            }
+            let scene = if q.assets.is_empty() {
+                Some(CatalogScene::from_single_uri(self.uris[i].as_ref().to_owned()))
+            } else if let Some(assets) = self.named_assets.get(i).and_then(|a| a.as_ref()) {
+                let mut selected = BTreeMap::new();
+                let mut all_found = true;
+                for name in &q.assets {
+                    if let Some(href) = assets.get(name.as_str()) {
+                        selected.insert(name.clone(), href.as_ref().to_owned());
+                    } else {
+                        all_found = false;
+                        break;
+                    }
+                }
+                all_found.then_some(CatalogScene {
+                    id: None,
+                    collection: None,
+                    bbox_wgs84: None,
+                    assets: selected,
+                })
+            } else {
+                Some(CatalogScene::from_single_uri(self.uris[i].as_ref().to_owned()))
+            };
+            if let Some(sc) = scene {
+                out.push(sc);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn query_scene_uris_3857_sync(
+        &self,
+        q: &CatalogQuery,
+    ) -> Result<Vec<SceneUris>, crate::CatalogError> {
+        if q.filter.is_some() || !q.collections.is_empty() {
+            return Err(unsupported_filter_error());
+        }
+        let dt_range = match q.datetime.as_deref() {
+            Some(dt) => Some(DatetimeRange::parse(dt)?),
+            None => None,
+        };
+        if dt_range.is_some() && !self.has_datetimes {
+            return Ok(Vec::new());
+        }
+        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
+        let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
+        let hit_slice = hits.finish();
+        let limit = q.scan_limit.unwrap_or(usize::MAX);
+        if hit_slice.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Hot fast path: no datetime filter and either no named assets requested or flat catalog.
+        if dt_range.is_none() && (q.assets.is_empty() || self.named_assets.is_empty()) {
+            let take = hit_slice.len().min(limit);
+            let mut out = Vec::with_capacity(take);
+            for &idx in &hit_slice[..take] {
+                out.push(SceneUris::Single(Arc::clone(&self.uris[idx as usize])));
+            }
+            return Ok(out);
+        }
+        let mut out = Vec::with_capacity(hit_slice.len().min(limit));
+        for &idx in hit_slice {
+            let i = idx as usize;
+            if let Some(ref range) = dt_range
+                && !self
+                    .datetimes_ns
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|iv| range.intersects(iv))
+            {
+                continue;
+            }
+            let uris = if q.assets.is_empty() {
+                Some(SceneUris::Single(Arc::clone(&self.uris[i])))
+            } else if let Some(assets) = self.named_assets.get(i).and_then(|a| a.as_ref()) {
+                if q.assets.len() == 1 {
+                    assets
+                        .get(q.assets[0].as_str())
+                        .map(|href| SceneUris::Single(Arc::clone(href)))
+                } else {
+                    let mut selected = Vec::with_capacity(q.assets.len());
+                    let mut all_found = true;
+                    for name in &q.assets {
+                        if let Some(href) = assets.get(name.as_str()) {
+                            selected.push(Arc::clone(href));
+                        } else {
+                            all_found = false;
+                            break;
+                        }
+                    }
+                    all_found.then_some(SceneUris::Multi(selected))
+                }
+            } else {
+                Some(SceneUris::Single(Arc::clone(&self.uris[i])))
+            };
+            if let Some(u) = uris {
+                out.push(u);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Load a catalog from either:
@@ -924,10 +1512,80 @@ impl InMemoryCatalog {
 
 impl SceneCatalog for InMemoryCatalog {
     fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
-        self.query_hits_3857(min_x, min_y, max_x, max_y)
-            .into_iter()
-            .map(|idx| self.uris[idx as usize].clone())
-            .collect()
+        let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
+        let slice = hits.finish();
+        let mut out = Vec::with_capacity(slice.len());
+        for &idx in slice {
+            out.push(self.uris[idx as usize].as_ref().to_owned());
+        }
+        out
+    }
+
+    fn query_bbox_3857_uris(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Vec<Arc<str>> {
+        let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
+        let slice = hits.finish();
+        let mut out = Vec::with_capacity(slice.len());
+        for &idx in slice {
+            out.push(Arc::clone(&self.uris[idx as usize]));
+        }
+        out
+    }
+
+    fn lookup_bbox_3857<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        _grid: Option<crate::coverage::SampleGrid>,
+    ) -> CatalogLookup<'a, Vec<Arc<str>>> {
+        CatalogLookup::ok(self.query_bbox_3857_uris(min_x, min_y, max_x, max_y))
+    }
+
+    fn lookup_bbox_3857_in_datetime<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        range: &'a DatetimeRange,
+        _grid: Option<crate::coverage::SampleGrid>,
+    ) -> CatalogLookup<'a, Vec<Arc<str>>> {
+        if !self.has_datetimes {
+            return CatalogLookup::ok(Vec::new());
+        }
+        let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
+        let slice = hits.finish();
+        let mut out = Vec::new();
+        for &idx in slice {
+            if self
+                .datetimes_ns
+                .get(idx as usize)
+                .copied()
+                .flatten()
+                .is_some_and(|iv| range.intersects(iv))
+            {
+                out.push(Arc::clone(&self.uris[idx as usize]));
+            }
+        }
+        CatalogLookup::ok(out)
+    }
+
+    fn lookup_scenes_3857<'a>(&'a self, q: &'a CatalogQuery) -> CatalogLookup<'a, Vec<CatalogScene>> {
+        CatalogLookup::ready(self.query_scenes_3857_sync(q))
+    }
+
+    fn lookup_scene_uris_3857<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> CatalogLookup<'a, Vec<SceneUris>> {
+        CatalogLookup::ready(self.query_scene_uris_3857_sync(q))
     }
 
     fn query_bbox_3857_in_datetime_async<'a>(
@@ -939,18 +1597,23 @@ impl SceneCatalog for InMemoryCatalog {
         range: &'a DatetimeRange,
         _grid: Option<crate::coverage::SampleGrid>,
     ) -> CatalogFuture<'a, Vec<String>> {
-        let out: Vec<String> = self
-            .query_hits_3857(min_x, min_y, max_x, max_y)
-            .into_iter()
-            .filter(|&idx| {
-                self.datetimes_ns
-                    .get(idx as usize)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|iv| range.intersects(iv))
-            })
-            .map(|idx| self.uris[idx as usize].clone())
-            .collect();
+        let out: Vec<String> = if !self.has_datetimes {
+            Vec::new()
+        } else {
+            let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
+            hits.finish()
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    self.datetimes_ns
+                        .get(idx as usize)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|iv| range.intersects(iv))
+                })
+                .map(|idx| self.uris[idx as usize].as_ref().to_owned())
+                .collect()
+        };
         Box::pin(async move { Ok(out) })
     }
 
@@ -958,59 +1621,8 @@ impl SceneCatalog for InMemoryCatalog {
         &'a self,
         q: &'a CatalogQuery,
     ) -> CatalogFuture<'a, Vec<CatalogScene>> {
-        if q.filter.is_some() || !q.collections.is_empty() {
-            return Box::pin(async move { Err(unsupported_filter_error()) });
-        }
-        let dt_range = match q.datetime.as_deref() {
-            Some(dt) => match DatetimeRange::parse(dt) {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    return Box::pin(async move { Err(e) });
-                }
-            },
-            None => None,
-        };
-        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
-        let mut out: Vec<CatalogScene> = self
-            .query_hits_3857(min_x, min_y, max_x, max_y)
-            .into_iter()
-            .filter(|&idx| {
-                if let Some(ref range) = dt_range {
-                    self.datetimes_ns
-                        .get(idx as usize)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|iv| range.intersects(iv))
-                } else {
-                    true
-                }
-            })
-            .filter_map(|idx| {
-                let i = idx as usize;
-                if q.assets.is_empty() {
-                    return Some(CatalogScene::from_single_uri(self.uris[i].clone()));
-                }
-                if let Some(assets) = self.named_assets.get(i).and_then(|a| a.as_ref()) {
-                    let mut selected = BTreeMap::new();
-                    for name in &q.assets {
-                        let href = assets.get(name)?;
-                        selected.insert(name.clone(), href.clone());
-                    }
-                    Some(CatalogScene {
-                        id: None,
-                        collection: None,
-                        bbox_wgs84: None,
-                        assets: selected,
-                    })
-                } else {
-                    Some(CatalogScene::from_single_uri(self.uris[i].clone()))
-                }
-            })
-            .collect();
-        if let Some(limit) = q.scan_limit {
-            out.truncate(limit);
-        }
-        Box::pin(async move { Ok(out) })
+        let res = self.query_scenes_3857_sync(q);
+        Box::pin(async move { res })
     }
 
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {
@@ -1189,6 +1801,53 @@ pub fn tile_to_quadkey(z: u8, x: u32, y: u32) -> String {
     qk
 }
 
+#[inline]
+const fn pack_xy(tx: u32, ty: u32) -> u64 {
+    ((tx as u64) << 32) | (ty as u64)
+}
+
+const INLINE_BITSET_WORDS: usize = 16; // 1024 unique URIs on stack, zero heap allocations.
+
+enum UriIdSet {
+    Inline([u64; INLINE_BITSET_WORDS]),
+    Heap(Vec<u64>),
+}
+
+impl UriIdSet {
+    #[inline]
+    fn new(universe: usize) -> Self {
+        let words = universe.div_ceil(64);
+        if words <= INLINE_BITSET_WORDS {
+            Self::Inline([0; INLINE_BITSET_WORDS])
+        } else {
+            Self::Heap(vec![0; words])
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u32) -> bool {
+        let idx = id as usize;
+        let word = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        let slot = match self {
+            Self::Inline(arr) => &mut arr[word],
+            Self::Heap(v) => &mut v[word],
+        };
+        let was_new = (*slot & mask) == 0;
+        *slot |= mask;
+        was_new
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IndexedTile {
+    morton: u64,
+    tx: u32,
+    ty: u32,
+    offset: u32,
+    len: u32,
+}
+
 /// MosaicJSON 0.0.2 / 0.0.3 quadkey-indexed spatial catalog.
 ///
 /// Implements [`SceneCatalog`] so MosaicJSON documents can be queried through the same
@@ -1210,7 +1869,16 @@ pub struct MosaicJsonCatalog {
     pub bounds: [f64; 4],
     /// Original parsed MosaicJSON document.
     pub raw_json: serde_json::Value,
-    tiles: HashMap<String, Vec<String>, FastHasher>,
+    /// Interned unique asset URIs across all indexed quadkeys.
+    uri_pool: Vec<Arc<str>>,
+    /// Flat contiguous array of `uri_pool` indices referenced by `tiles_by_xy` and `sorted_tiles`.
+    tile_uri_ids: Vec<u32>,
+    /// Packed `(tx << 32) | ty` -> `(offset, len)` into `tile_uri_ids` for quadkeys at `quadkey_zoom`.
+    tiles_by_xy: HashMap<u64, (u32, u32), FastHasher>,
+    /// Pre-sorted (by Morton / lexicographical quadkey order) tiles at `quadkey_zoom` for zoomed-out scans.
+    sorted_tiles: Vec<IndexedTile>,
+    /// Sorted list of all non-empty quadkey strings (for `info_json()` and `len()`).
+    quadkeys: Vec<String>,
     instance_id: u64,
 }
 
@@ -1224,7 +1892,7 @@ impl std::fmt::Debug for MosaicJsonCatalog {
             .field("maxzoom", &self.maxzoom)
             .field("quadkey_zoom", &self.quadkey_zoom)
             .field("bounds", &self.bounds)
-            .field("tile_count", &self.tiles.len())
+            .field("tile_count", &self.quadkeys.len())
             .finish_non_exhaustive()
     }
 }
@@ -1335,8 +2003,12 @@ impl MosaicJsonCatalog {
             })?;
 
         let mut inferred_qk_zoom: Option<usize> = None;
-        let mut tiles: HashMap<String, Vec<String>, FastHasher> =
-            HashMap::with_capacity_and_hasher(tiles_obj.len(), FastHasher::new());
+        let mut uri_pool: Vec<Arc<str>> = Vec::new();
+        let mut uri_intern: HashMap<String, u32, FastHasher> =
+            HashMap::with_hasher(FastHasher::new());
+        let mut tile_uri_ids: Vec<u32> = Vec::new();
+        let mut raw_tiles: Vec<(String, u32, u32)> = Vec::with_capacity(tiles_obj.len());
+        let mut quadkeys: Vec<String> = Vec::with_capacity(tiles_obj.len());
         for (qk, arr) in tiles_obj {
             if !qk.bytes().all(|b| matches!(b, b'0'..=b'3')) {
                 return Err(crate::CatalogError::InvalidJson(format!(
@@ -1351,17 +2023,29 @@ impl MosaicJsonCatalog {
                     "MosaicJSON 'tiles[{qk}]' must be an array of asset URI strings"
                 ))
             })?;
-            let mut list: Vec<String> = Vec::with_capacity(urls.len());
+            let start = tile_uri_ids.len() as u32;
             for u in urls {
                 let s = u.as_str().ok_or_else(|| {
                     crate::CatalogError::InvalidJson(format!(
                         "MosaicJSON 'tiles[{qk}]' entries must be strings"
                     ))
                 })?;
-                list.push(apply_asset_prefix(asset_prefix, s));
+                let resolved = apply_asset_prefix(asset_prefix, s);
+                let id = if let Some(&existing_id) = uri_intern.get(&resolved) {
+                    existing_id
+                } else {
+                    let next_id = uri_pool.len() as u32;
+                    let arc: Arc<str> = Arc::from(resolved.as_str());
+                    uri_pool.push(arc);
+                    uri_intern.insert(resolved, next_id);
+                    next_id
+                };
+                tile_uri_ids.push(id);
             }
-            if !list.is_empty() {
-                tiles.insert(qk.clone(), list);
+            let len = (tile_uri_ids.len() as u32) - start;
+            if len > 0 {
+                quadkeys.push(qk.clone());
+                raw_tiles.push((qk.clone(), start, len));
             }
         }
         let raw_qk_zoom = match val.get("quadkey_zoom") {
@@ -1380,6 +2064,26 @@ impl MosaicJsonCatalog {
             )));
         }
         let quadkey_zoom = raw_qk_zoom as u8;
+        quadkeys.sort_unstable();
+
+        let mut tiles_by_xy: HashMap<u64, (u32, u32), FastHasher> =
+            HashMap::with_capacity_and_hasher(raw_tiles.len(), FastHasher::new());
+        let mut sorted_tiles: Vec<IndexedTile> = Vec::with_capacity(raw_tiles.len());
+        for (qk, offset, len) in raw_tiles {
+            if qk.len() == quadkey_zoom as usize
+                && let Some((tx, ty, morton)) = quadkey_to_tile_and_morton(&qk)
+            {
+                tiles_by_xy.insert(pack_xy(tx, ty), (offset, len));
+                sorted_tiles.push(IndexedTile {
+                    morton,
+                    tx,
+                    ty,
+                    offset,
+                    len,
+                });
+            }
+        }
+        sorted_tiles.sort_unstable_by_key(|t| t.morton);
 
         Ok(Self {
             version,
@@ -1390,18 +2094,18 @@ impl MosaicJsonCatalog {
             quadkey_zoom,
             bounds,
             raw_json: val,
-            tiles,
+            uri_pool,
+            tile_uri_ids,
+            tiles_by_xy,
+            sorted_tiles,
+            quadkeys,
             instance_id: next_cache_generation(),
         })
     }
 
     /// Return an example asset URI from a nonempty tile entry.
     pub fn first_asset(&self) -> Option<&str> {
-        self.tiles
-            .values()
-            .flat_map(|v| v.iter())
-            .next()
-            .map(String::as_str)
+        self.uri_pool.first().map(Arc::as_ref)
     }
 
     /// Validate that `asset_prefix` (if non-empty) and every scene URL in this MosaicJSON are
@@ -1413,23 +2117,19 @@ impl MosaicJsonCatalog {
         {
             cogzilla_io::check_child_uri_allowed(parent_uri, prefix, "MosaicJSON")?;
         }
-        for urls in self.tiles.values() {
-            for u in urls {
-                cogzilla_io::check_child_uri_allowed(parent_uri, u, "MosaicJSON")?;
-            }
+        for u in &self.uri_pool {
+            cogzilla_io::check_child_uri_allowed(parent_uri, u, "MosaicJSON")?;
         }
         Ok(())
     }
 
     /// Describe this mosaic, its bounds and its indexed quadkeys.
     pub fn info_json(&self) -> serde_json::Value {
-        let mut quadkeys: Vec<&String> = self.tiles.keys().collect();
-        quadkeys.sort();
         serde_json::json!({
             "bounds": self.bounds,
             "crs": "http://www.opengis.net/def/crs/EPSG/0/4326",
             "name": self.name.as_deref().unwrap_or("mosaic"),
-            "quadkeys": quadkeys,
+            "quadkeys": &self.quadkeys,
             "mosaic_tilematrixset": "WebMercatorQuad",
             "mosaic_minzoom": self.minzoom,
             "mosaic_maxzoom": self.maxzoom,
@@ -1437,13 +2137,18 @@ impl MosaicJsonCatalog {
             "minzoom": self.minzoom,
             "maxzoom": self.maxzoom,
             "quadkey_zoom": self.quadkey_zoom,
-            "tiles_count": self.tiles.len(),
+            "tiles_count": self.quadkeys.len(),
         })
     }
-}
 
-impl SceneCatalog for MosaicJsonCatalog {
-    fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
+    #[inline]
+    fn resolve_bbox_tile_range(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Option<(u32, u32, u32, u32)> {
         if !min_x.is_finite()
             || !min_y.is_finite()
             || !max_x.is_finite()
@@ -1451,7 +2156,7 @@ impl SceneCatalog for MosaicJsonCatalog {
             || min_x > max_x
             || min_y > max_y
         {
-            return Vec::new();
+            return None;
         }
         let qz = self.quadkey_zoom;
         let n = (1u64 << qz) as f64;
@@ -1465,89 +2170,216 @@ impl SceneCatalog for MosaicJsonCatalog {
             0.0
         };
         let max_idx = (1i64 << qz) - 1;
-        let x0 = if min_x == max_x && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x) {
+        let x0 = if min_x == max_x
+            && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x)
+        {
             max_idx
         } else {
             (((min_x + eps) + ORIGIN_SHIFT) / tile_span).floor() as i64
         };
-        let x1 = if min_x == max_x && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x) {
+        let x1 = if min_x == max_x
+            && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x)
+        {
             max_idx
         } else {
             (((max_x - eps) + ORIGIN_SHIFT) / tile_span).floor() as i64
         };
         // WebMercator Y increases northwards while XYZ tile y increases southwards.
-        let y0 = if min_y == max_y && (-ORIGIN_SHIFT - 1e-6..=-ORIGIN_SHIFT + 1e-6).contains(&min_y) {
+        let y0 = if min_y == max_y
+            && (-ORIGIN_SHIFT - 1e-6..=-ORIGIN_SHIFT + 1e-6).contains(&min_y)
+        {
             max_idx
         } else {
             ((ORIGIN_SHIFT - (max_y - eps)) / tile_span).floor() as i64
         };
-        let y1 = if min_y == max_y && (-ORIGIN_SHIFT - 1e-6..=-ORIGIN_SHIFT + 1e-6).contains(&min_y) {
+        let y1 = if min_y == max_y
+            && (-ORIGIN_SHIFT - 1e-6..=-ORIGIN_SHIFT + 1e-6).contains(&min_y)
+        {
             max_idx
         } else {
             ((ORIGIN_SHIFT - (min_y + eps)) / tile_span).floor() as i64
         };
         if x1 < 0 || x0 > max_idx || y1 < 0 || y0 > max_idx || x0 > x1 || y0 > y1 {
-            return Vec::new();
+            return None;
         }
         let cx0 = x0.clamp(0, max_idx) as u32;
         let cx1 = x1.clamp(0, max_idx) as u32;
         let cy0 = y0.clamp(0, max_idx) as u32;
         let cy1 = y1.clamp(0, max_idx) as u32;
         if cx0 > cx1 || cy0 > cy1 {
+            return None;
+        }
+        Some((cx0, cx1, cy0, cy1))
+    }
+
+    fn query_uris_into<T>(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        limit: usize,
+        mut map_uri: impl FnMut(&Arc<str>) -> T,
+    ) -> Vec<T> {
+        if limit == 0 || self.tiles_by_xy.is_empty() {
             return Vec::new();
         }
+        let Some((cx0, cx1, cy0, cy1)) = self.resolve_bbox_tile_range(min_x, min_y, max_x, max_y)
+        else {
+            return Vec::new();
+        };
 
-        // Fast path: single quadkey hit (all requests at z >= quadkey_zoom)
+        // Fast path: single quadkey hit (all requests at z >= quadkey_zoom).
+        // Zero String quadkey formatting, zero HashSet, exact single Vec allocation.
         if cx0 == cx1 && cy0 == cy1 {
-            let qk = tile_to_quadkey(qz, cx0, cy0);
-            return self.tiles.get(&qk).cloned().unwrap_or_default();
+            let Some(&(offset, len)) = self.tiles_by_xy.get(&pack_xy(cx0, cy0)) else {
+                return Vec::new();
+            };
+            let start = offset as usize;
+            let take = (len as usize).min(limit);
+            let mut out = Vec::with_capacity(take);
+            for &id in &self.tile_uri_ids[start..start + take] {
+                out.push(map_uri(&self.uri_pool[id as usize]));
+            }
+            return out;
         }
 
-        // Low-zoom overview request: cap scan to avoid pathological zoom-0 fan-out
+        // Multi-quadkey overview request: stack bitset deduplication over dense u32 URI IDs.
         let span_tiles = (cx1 - cx0 + 1) as u64 * (cy1 - cy0 + 1) as u64;
         let mut out = Vec::new();
-        let mut seen: HashSet<&str, FastHasher> = HashSet::with_hasher(FastHasher::new());
+        let mut seen = UriIdSet::new(self.uri_pool.len());
         if span_tiles <= 4096 {
-            for ty in cy0..=cy1 {
+            'outer: for ty in cy0..=cy1 {
                 for tx in cx0..=cx1 {
-                    let qk = tile_to_quadkey(qz, tx, ty);
-                    if let Some(urls) = self.tiles.get(&qk) {
-                        for u in urls {
-                            if seen.insert(u.as_str()) {
-                                out.push(u.clone());
+                    if let Some(&(offset, len)) = self.tiles_by_xy.get(&pack_xy(tx, ty)) {
+                        let start = offset as usize;
+                        let end = start + len as usize;
+                        for &id in &self.tile_uri_ids[start..end] {
+                            if seen.insert(id) {
+                                out.push(map_uri(&self.uri_pool[id as usize]));
+                                if out.len() >= limit {
+                                    break 'outer;
+                                }
                             }
                         }
                     }
                 }
             }
         } else {
-            // Very zoomed-out request: iterate indexed quadkeys directly, filtering each key's
-            // decoded (tx, ty) against (cx0..=cx1, cy0..=cy1) so out-of-bbox scenes are excluded.
-            let mut matched: Vec<(&str, &Vec<String>)> = self
-                .tiles
-                .iter()
-                .filter_map(|(qk, urls)| {
-                    if qk.len() != qz as usize {
-                        return None;
-                    }
-                    let (tx, ty) = quadkey_to_tile(qk)?;
-                    if tx >= cx0 && tx <= cx1 && ty >= cy0 && ty <= cy1 {
-                        Some((qk.as_str(), urls))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            matched.sort_unstable_by_key(|(qk, _)| *qk);
-            for (_, urls) in matched {
-                for u in urls {
-                    if seen.insert(u.as_str()) {
-                        out.push(u.clone());
+            // Very zoomed-out request: iterate pre-sorted indexed tiles in exact lexicographical
+            // quadkey order with zero intermediate Vec allocation or sorting.
+            'outer_zoom: for t in &self.sorted_tiles {
+                if t.tx >= cx0 && t.tx <= cx1 && t.ty >= cy0 && t.ty <= cy1 {
+                    let start = t.offset as usize;
+                    let end = start + t.len as usize;
+                    for &id in &self.tile_uri_ids[start..end] {
+                        if seen.insert(id) {
+                            out.push(map_uri(&self.uri_pool[id as usize]));
+                            if out.len() >= limit {
+                                break 'outer_zoom;
+                            }
+                        }
                     }
                 }
             }
         }
         out
+    }
+
+    fn validate_query(&self, q: &CatalogQuery) -> Result<(), crate::CatalogError> {
+        if q.filter.is_some() || !q.collections.is_empty() {
+            return Err(unsupported_filter_error());
+        }
+        if let Some(ref dt) = q.datetime {
+            let _ = DatetimeRange::parse(dt)?;
+            return Err(unsupported_datetime_error());
+        }
+        Ok(())
+    }
+}
+
+impl SceneCatalog for MosaicJsonCatalog {
+    fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
+        self.query_uris_into(min_x, min_y, max_x, max_y, usize::MAX, |u| {
+            u.as_ref().to_owned()
+        })
+    }
+
+    fn query_bbox_3857_uris(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Vec<Arc<str>> {
+        self.query_uris_into(min_x, min_y, max_x, max_y, usize::MAX, Arc::clone)
+    }
+
+    fn lookup_bbox_3857<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        _grid: Option<crate::coverage::SampleGrid>,
+    ) -> CatalogLookup<'a, Vec<Arc<str>>> {
+        CatalogLookup::ok(self.query_bbox_3857_uris(min_x, min_y, max_x, max_y))
+    }
+
+    fn lookup_bbox_3857_in_datetime<'a>(
+        &'a self,
+        _min_x: f64,
+        _min_y: f64,
+        _max_x: f64,
+        _max_y: f64,
+        _range: &'a DatetimeRange,
+        _grid: Option<crate::coverage::SampleGrid>,
+    ) -> CatalogLookup<'a, Vec<Arc<str>>> {
+        CatalogLookup::err(unsupported_datetime_error())
+    }
+
+    fn lookup_scenes_3857<'a>(&'a self, q: &'a CatalogQuery) -> CatalogLookup<'a, Vec<CatalogScene>> {
+        if let Err(e) = self.validate_query(q) {
+            return CatalogLookup::err(e);
+        }
+        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
+        let limit = q.scan_limit.unwrap_or(usize::MAX);
+        let scenes = self.query_uris_into(min_x, min_y, max_x, max_y, limit, |u| {
+            CatalogScene::from_single_uri(u.as_ref().to_owned())
+        });
+        CatalogLookup::ok(scenes)
+    }
+
+    fn lookup_scene_uris_3857<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> CatalogLookup<'a, Vec<SceneUris>> {
+        if let Err(e) = self.validate_query(q) {
+            return CatalogLookup::err(e);
+        }
+        let [min_x, min_y, max_x, max_y] = q.bbox_3857;
+        let limit = q.scan_limit.unwrap_or(usize::MAX);
+        let uris = self.query_uris_into(min_x, min_y, max_x, max_y, limit, |u| {
+            SceneUris::Single(Arc::clone(u))
+        });
+        CatalogLookup::ok(uris)
+    }
+
+    fn query_scenes_3857_async<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> CatalogFuture<'a, Vec<CatalogScene>> {
+        let res = match self.validate_query(q) {
+            Ok(()) => {
+                let [min_x, min_y, max_x, max_y] = q.bbox_3857;
+                let limit = q.scan_limit.unwrap_or(usize::MAX);
+                Ok(self.query_uris_into(min_x, min_y, max_x, max_y, limit, |u| {
+                    CatalogScene::from_single_uri(u.as_ref().to_owned())
+                }))
+            }
+            Err(e) => Err(e),
+        };
+        Box::pin(async move { res })
     }
 
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {
@@ -1575,7 +2407,7 @@ impl SceneCatalog for MosaicJsonCatalog {
     }
 
     fn len(&self) -> usize {
-        self.tiles.len()
+        self.quadkeys.len()
     }
 
     fn cache_generation(&self) -> u64 {
@@ -1583,28 +2415,44 @@ impl SceneCatalog for MosaicJsonCatalog {
     }
 }
 
-/// Decode a Bing/MosaicJSON quadkey string into `(tx, ty)`.
-fn quadkey_to_tile(qk: &str) -> Option<(u32, u32)> {
+/// Decode a Bing/MosaicJSON quadkey string into `(tx, ty, morton)`.
+///
+/// For equal-length quadkeys (`len <= 30`), `morton` preserves exact lexicographical ordering.
+fn quadkey_to_tile_and_morton(qk: &str) -> Option<(u32, u32, u64)> {
     if qk.len() > 30 {
         return None;
     }
     let mut tx = 0u32;
     let mut ty = 0u32;
+    let mut morton = 0u64;
     for b in qk.bytes() {
         tx <<= 1;
         ty <<= 1;
+        morton <<= 2;
         match b {
             b'0' => {}
-            b'1' => tx |= 1,
-            b'2' => ty |= 1,
+            b'1' => {
+                tx |= 1;
+                morton |= 1;
+            }
+            b'2' => {
+                ty |= 1;
+                morton |= 2;
+            }
             b'3' => {
                 tx |= 1;
                 ty |= 1;
+                morton |= 3;
             }
             _ => return None,
         }
     }
-    Some((tx, ty))
+    Some((tx, ty, morton))
+}
+
+#[cfg(test)]
+fn quadkey_to_tile(qk: &str) -> Option<(u32, u32)> {
+    quadkey_to_tile_and_morton(qk).map(|(tx, ty, _)| (tx, ty))
 }
 
 fn load_catalog_json_inner(

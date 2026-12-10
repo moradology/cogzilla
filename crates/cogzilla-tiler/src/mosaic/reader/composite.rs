@@ -141,9 +141,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         self
     }
 
-    async fn read_scene_planes(
+    async fn read_scene_planes<U: AsRef<str>>(
         ctx: &Arc<TilerContext<S>>,
-        hrefs: &[String],
+        hrefs: &[U],
         geobox: &GeoBox,
         base_opts: &ReadOpts,
     ) -> Result<(cogzilla_raster::AlignedF32Slab, usize, SampleType, DtypeRule, Option<f64>), TilerError>
@@ -153,9 +153,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let n = w * h;
 
         if hrefs.len() == 1 {
-            let reader = CogReader::open(Arc::clone(ctx), &hrefs[0])
+            let only_href = hrefs[0].as_ref();
+            let reader = CogReader::open(Arc::clone(ctx), only_href)
                 .await
-                .map_err(|e| open_error(&hrefs[0], e))?;
+                .map_err(|e| open_error(only_href, e))?;
             let info = reader.info();
             let st = info.sample_type;
             let rule = DtypeRule::of(st);
@@ -223,6 +224,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let futs = hrefs.iter().map(|uri| {
             let ctx = Arc::clone(ctx);
             let opts = single_opts.clone();
+            let uri = uri.as_ref();
             async move {
                 let reader = CogReader::open(ctx, uri).await.map_err(|e| open_error(uri, e))?;
                 let info = reader.info();
@@ -277,7 +279,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         &self,
         geobox: &GeoBox,
         allow_coverage_pruning: bool,
-    ) -> Result<(Vec<Vec<String>>, bool), TilerError> {
+    ) -> Result<(Vec<SceneUris>, bool), TilerError> {
         let wgs = geobox.bounds_wgs84();
         let [w, s, e, n] = wgs;
         let (s_min, n_max) = (s.min(n), s.max(n));
@@ -311,7 +313,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             sort_by_datetime: self.query.sort_by_datetime,
             allow_coverage_pruning: used_coverage_pruning,
         };
-        let scenes = if is_dateline_split {
+        let mut hrefs = if is_dateline_split {
             let (w1, e2) = if e > 180.0 || w > e {
                 let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
                 (w.clamp(-180.0, 180.0), e_wrapped.clamp(-180.0, 180.0))
@@ -321,12 +323,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let q1 = make_query([w1, s_min, 180.0, n_max]);
             let mut out = self
                 .catalog
-                .query_scenes_3857_async(&q1)
+                .lookup_scene_uris_3857(&q1)
                 .await?;
             let q2 = make_query([-180.0, s_min, e2, n_max]);
             for sc in self
                 .catalog
-                .query_scenes_3857_async(&q2)
+                .lookup_scene_uris_3857(&q2)
                 .await?
             {
                 if !out.contains(&sc) {
@@ -337,28 +339,24 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         } else {
             let cq = make_query([w.min(e), s_min, w.max(e), n_max]);
             self.catalog
-                .query_scenes_3857_async(&cq)
+                .lookup_scene_uris_3857(&cq)
                 .await?
         };
 
-        let hrefs = scenes
-            .iter()
-            .filter_map(|s| s.resolve_hrefs(&self.query.assets, true))
-            .take(self.query.max_scenes.max(1))
-            .collect();
+        hrefs.truncate(self.query.max_scenes.max(1));
         Ok((hrefs, used_coverage_pruning))
     }
 
     pub(super) async fn unpruned_remainder(
         &self,
         geobox: &GeoBox,
-        tried: Vec<Vec<String>>,
-    ) -> Result<Vec<Vec<String>>, TilerError> {
+        tried: Vec<SceneUris>,
+    ) -> Result<Vec<SceneUris>, TilerError> {
         let remaining = self.query.max_scenes.max(1).saturating_sub(tried.len());
         if tried.is_empty() || remaining == 0 {
             return Ok(Vec::new());
         }
-        let seen: std::collections::HashSet<Vec<String>> = tried.into_iter().collect();
+        let seen: std::collections::HashSet<SceneUris> = tried.into_iter().collect();
         let (unpruned, _) = self.catalog_scene_hrefs(geobox, false).await?;
         Ok(unpruned
             .into_iter()
@@ -446,10 +444,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let scene_read_opts_ref = &scene_read_opts;
         loop {
             {
-                let pass_hrefs: &[Vec<String>] = &scene_hrefs;
+                let pass_hrefs: &[SceneUris] = &scene_hrefs;
                 let mut idx = 0usize;
                 let scenes = std::iter::from_fn(|| {
-                    let hrefs = pass_hrefs.get(idx)?;
+                    let hrefs = pass_hrefs.get(idx)?.as_slice();
                     idx += 1;
                     let ctx = Arc::clone(&self.ctx);
                     let opts = scene_read_opts_ref.clone();
