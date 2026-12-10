@@ -16,7 +16,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 base64.workspace = true
-cogzilla-catalog.workspace = true
+cogzilla-catalog = { workspace = true, features = ["parquet"] }
 cogzilla-raster = { workspace = true, features = ["geojson"] }
 cogzilla-rt.workspace = true
 thiserror.workspace = true
