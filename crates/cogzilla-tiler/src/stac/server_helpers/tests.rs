@@ -6,19 +6,19 @@ use crate::error::TilerError;
 #[test]
 fn reproject_wgs84_bounds_geographic_and_epsg3857() {
     let wgs = [-122.5, 37.5, -122.0, 38.0];
-    assert_eq!(reproject_wgs84_bounds(wgs, &CrsModel::Geographic).unwrap(), wgs);
+    assert_eq!(reproject_wgs84_bounds(wgs, &CrsModel::WGS84).unwrap(), wgs);
 
-    let merc = reproject_wgs84_bounds(wgs, &CrsModel::Epsg3857).unwrap();
-    let (x0, y0) = CrsModel::Epsg3857.from_lonlat_deg(wgs[0], wgs[1]);
-    let (x1, y1) = CrsModel::Epsg3857.from_lonlat_deg(wgs[2], wgs[3]);
+    let merc = reproject_wgs84_bounds(wgs, &CrsModel::WEB_MERCATOR).unwrap();
+    let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(wgs[0], wgs[1]);
+    let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(wgs[2], wgs[3]);
     assert!((merc[0] - x0).abs() < 1e-6);
     assert!((merc[1] - y0).abs() < 1e-6);
     assert!((merc[2] - x1).abs() < 1e-6);
     assert!((merc[3] - y1).abs() < 1e-6);
-    assert_eq!(merc, crate::geo::reproject_wgs84_bounds(wgs, &CrsModel::Epsg3857).unwrap());
+    assert_eq!(merc, crate::geo::reproject_wgs84_bounds(wgs, &CrsModel::WEB_MERCATOR).unwrap());
 
     // Global bounds in Web Mercator clamp polar latitudes to WEB_MERCATOR_MAX_LAT.
-    let global = reproject_wgs84_bounds([-180.0, -90.0, 180.0, 90.0], &CrsModel::Epsg3857)
+    let global = reproject_wgs84_bounds([-180.0, -90.0, 180.0, 90.0], &CrsModel::WEB_MERCATOR)
         .unwrap();
     let limit = cogzilla_proj::ORIGIN_SHIFT;
     assert!((global[0] + limit).abs() < 1e-3);
@@ -71,7 +71,7 @@ fn reproject_wgs84_bounds_polar_clamping_and_invalid_bounds() {
     ] {
         assert!(
             matches!(
-                reproject_wgs84_bounds(bad, &CrsModel::Epsg3857),
+                reproject_wgs84_bounds(bad, &CrsModel::WEB_MERCATOR),
                 Err(TilerError::BadRequest(_))
             ),
             "expected BadRequest for {bad:?}"

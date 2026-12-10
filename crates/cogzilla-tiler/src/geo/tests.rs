@@ -9,7 +9,7 @@ use super::*;
 #[test]
 fn seam_contact_and_shifted_web_mercator_bounds() {
     assert!(wgs84_bboxes_intersect([170.0, 0.0, 180.0, 1.0], [-180.0, 0.0, -170.0, 1.0]));
-    let merc = CrsModel::Epsg3857;
+    let merc = CrsModel::WEB_MERCATOR;
     let bounds = reproject_wgs84_bounds([200.0, 0.0, 210.0, 1.0], &merc).unwrap();
     assert_eq!(bounds[0], merc.from_lonlat_deg(-160.0, 0.0).0);
     assert_eq!(bounds[2], merc.from_lonlat_deg(-150.0, 1.0).0);
@@ -19,7 +19,7 @@ fn seam_contact_and_shifted_web_mercator_bounds() {
 
 #[test]
 fn multi_turn_render_bbox_keeps_the_requested_west() {
-    let geo = CrsModel::Geographic;
+    let geo = CrsModel::WGS84;
     assert_eq!(normalize_render_bbox([530.0, 0.0, -170.0, 1.0], &geo).unwrap(), [530.0, 0.0, 550.0, 1.0]);
     assert!(normalize_render_bbox([180.0, 0.0, -180.0, 1.0], &geo).is_err());
 }
@@ -28,7 +28,7 @@ fn multi_turn_render_bbox_keeps_the_requested_west() {
 fn polar_bounds_include_the_cardinal_meridian_between_edge_samples() {
     let polar = CrsModel::from_epsg(3413).unwrap();
     let bb = [-87.0, 70.0, 90.0, 75.0];
-    let projected = CrsModel::Geographic.transform_bbox(&polar, bb).unwrap();
+    let projected = CrsModel::WGS84.transformer_to(&polar).bounds(cogzilla_proj::Bounds::from_array(bb)).ok().map(cogzilla_proj::Bounds::to_array).unwrap();
     assert!((projected[2] - 2_187_927.649).abs() < 0.001);
     assert_eq!(reproject_wgs84_bounds(bb, &polar).unwrap(), projected);
 }
@@ -76,7 +76,7 @@ fn cached_wgs84_bounds_computes_once_and_crs_arc_is_shared() {
     assert!(Arc::ptr_eq(&crs1, &crs2));
 
     let full = cog2.index.full_res();
-    let expected = crs1.wgs84_bounds(&full.pixel_to_crs, None, full.width, full.height);
+    let expected = crs1.wgs84_bounds(&full.pixel_to_crs, None, full.width, full.height).to_unwrapped_bounds().to_array();
     assert_eq!(tiler.cached_wgs84_bounds(&cog2).unwrap(), expected);
     // Second call returns the exact cached bounds from OpenedCog's OnceLock.
     assert_eq!(tiler.cached_wgs84_bounds(&cog2).unwrap(), expected);

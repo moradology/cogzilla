@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat};
+use cogzilla_kernel::{ColorFormula, CustomColormapLookup, OutputFormat};
 use super::StatsOptions;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::HistDtype;
@@ -264,16 +264,19 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         None
     };
     let (ground_meters_scale, is_geographic_crs): (Option<(f64, f64)>, bool) = if native_preview {
-        if (crs.is_geographic() || matches!(crs, cogzilla_proj::CrsModel::Epsg3857))
+        if (crs.is_geographic() || crs == cogzilla_proj::CrsModel::WEB_MERCATOR)
             && primary.index.is_georeferenced()
         {
             let full = primary.index.full_res();
-            let wb = crs.wgs84_bounds(
-                &full.pixel_to_crs,
-                full.gcp_poly.as_deref(),
-                full.width,
-                full.height,
-            );
+            let wb = crs
+                .wgs84_bounds(
+                    &full.pixel_to_crs,
+                    full.gcp_poly.as_deref(),
+                    full.width,
+                    full.height,
+                )
+                .to_unwrapped_bounds()
+                .to_array();
             let mid_lat = 0.5 * (wb[1] + wb[3]);
             if crs.is_geographic() {
                 (
@@ -292,7 +295,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bbox[1] + bbox[3]))),
             true,
         )
-    } else if matches!(dst_crs, cogzilla_proj::CrsModel::Epsg3857) {
+    } else if *dst_crs == cogzilla_proj::CrsModel::WEB_MERCATOR {
         let c = cogzilla_proj::mercator_cos_lat(0.5 * (bbox[1] + bbox[3]));
         (Some((c, c)), false)
     } else {
@@ -372,7 +375,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                            coord_map: BboxCoordMap,
                            cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
                            bands: &RenderStyle,
-                           custom_lut: Option<&CustomColormap>,
+                           custom_lut: Option<&CustomColormapLookup>,
                            color_formula: Option<&ColorFormula>,
                            #[cfg(feature = "zonal")] fused_stats: Option<(&StatsOptions, &str)>,
                            prior_gpu_declined: bool|
@@ -429,7 +432,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     if let Some(gs) = dispatcher.try_stats(bands, &stats_out) {
                         stats.gpu_dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if let Some(json) = gpu_band_stats_to_json(
-                            &gs, w * h, desc, &sopts.core(), sopts.hist_dtype.unwrap_or(HistDtype::Float32), None,
+                            &gs, w * h, desc, sopts, sopts.hist_dtype.unwrap_or(HistDtype::Float32), None,
                         ) {
                             return Ok(BboxRenderOutput::Stats(json));
                         }
@@ -718,11 +721,11 @@ fn should_apply_source_unscale(
     unscale: bool,
     bands: &RenderStyle,
     format: OutputFormat,
-    custom_lut: Option<&CustomColormap>,
+    custom_lut: Option<&CustomColormapLookup>,
 ) -> bool {
     unscale
         && (bands.needs_source_unscale(format)
-            || custom_lut.is_some_and(CustomColormap::uses_direct_lookup))
+            || custom_lut.is_some_and(|l| l.keys() == cogzilla_kernel::ColormapKeys::Raw))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -735,7 +738,7 @@ fn render_cpu_fallback(
     h: usize,
     format: OutputFormat,
     return_mask: bool,
-    custom_lut: Option<&CustomColormap>,
+    custom_lut: Option<&CustomColormapLookup>,
     color_formula: Option<&ColorFormula>,
     continuous_alpha: Option<&[f32]>,
     gpu_decision: GpuDecision,

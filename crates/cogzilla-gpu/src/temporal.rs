@@ -192,9 +192,8 @@ impl GpuTemporalReducer {
             bind_group_layouts: &[&bgl],
             push_constant_ranges: &[],
         });
-        let mk_pipe = |label: &str, entry: &str| {
-            create_compute_pipeline(&device, label, &pl, &shader, entry)
-        };
+        let mk_pipe =
+            |label: &str, entry: &str| create_compute_pipeline(&device, label, &pl, &shader, entry);
         let pipe_shift = mk_pipe("cogzilla-temporal-shift", "temporal_welford_shift");
         let pipe_accum = mk_pipe("cogzilla-temporal-accum", "temporal_welford_accumulate");
         let pipe_finalize = mk_pipe("cogzilla-temporal-finalize", "temporal_welford_finalize");
@@ -229,7 +228,11 @@ impl GpuTemporalReducer {
         (lim.max_storage_buffer_binding_size as u64).min(lim.max_buffer_size) as usize
     }
 
-    fn ensure_cube_and_meta(&mut self, cube_elems: usize, meta_elems: usize) -> Result<(), GpuError> {
+    fn ensure_cube_and_meta(
+        &mut self,
+        cube_elems: usize,
+        meta_elems: usize,
+    ) -> Result<(), GpuError> {
         let max_b = self.max_binding_bytes();
         let req_cube_bytes = cube_elems
             .checked_mul(4)
@@ -242,7 +245,12 @@ impl GpuTemporalReducer {
         if cube_elems > MAX_RETAINED_CUBE_ELEMS || meta_elems > MAX_RETAINED_META_ELEMS {
             self.used_oversized_this_job = true;
         }
-        CUBE_SPEC.grow_pow2(&self.device, &mut self.cube_buf, cube_elems, Some(max_b / 4))?;
+        CUBE_SPEC.grow_pow2(
+            &self.device,
+            &mut self.cube_buf,
+            cube_elems,
+            Some(max_b / 4),
+        )?;
         META_SPEC.grow_pow2(&self.device, &mut self.meta_buf, meta_elems, None)
     }
 
@@ -254,11 +262,7 @@ impl GpuTemporalReducer {
         self.queue.submit(Some(encoder.finish()));
     }
 
-    fn create_bg_for(
-        &self,
-        state_buf: &wgpu::Buffer,
-        out_buf: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
+    fn create_bg_for(&self, state_buf: &wgpu::Buffer, out_buf: &wgpu::Buffer) -> wgpu::BindGroup {
         create_bind_group_buffers(
             &self.device,
             "cogzilla-temporal-bg",
@@ -278,7 +282,9 @@ impl GpuTemporalReducer {
     pub fn create_grid(&self, total_state_elems: usize) -> Result<GpuTemporalGrid, GpuError> {
         self.health.check()?;
         if total_state_elems == 0 {
-            return Err(GpuError::InvalidDimensions("zero temporal grid size".into()));
+            return Err(GpuError::InvalidDimensions(
+                "zero temporal grid size".into(),
+            ));
         }
         let req_state_bytes = total_state_elems
             .checked_mul(WELFORD_STATE_BYTES)
@@ -298,7 +304,11 @@ impl GpuTemporalReducer {
         let staging_buf = with_error_scopes(&self.device, || {
             STAGING_SPEC.alloc(&self.device, total_state_elems)
         })?;
-        self.clear_state_buf("cogzilla-temporal-req-clear", &state_buf, req_state_bytes as u64);
+        self.clear_state_buf(
+            "cogzilla-temporal-req-clear",
+            &state_buf,
+            req_state_bytes as u64,
+        );
         Ok(GpuTemporalGrid {
             state_buf,
             out_buf,
@@ -328,7 +338,9 @@ impl GpuTemporalReducer {
             + u64::from(height.saturating_sub(1)) * u64::from(state_row_stride)
             + u64::from(width);
         if end > extent as u64 {
-            return Err(GpuError::InvalidDimensions("temporal batch out of grid bounds".into()));
+            return Err(GpuError::InvalidDimensions(
+                "temporal batch out of grid bounds".into(),
+            ));
         }
         let w = width as usize;
         let h = height as usize;
@@ -386,8 +398,20 @@ impl GpuTemporalReducer {
                 });
             let wg_x = width.div_ceil(16);
             let wg_y = height.div_ceil(16);
-            encode_compute_pass(&mut encoder, "cogzilla-temporal-push-shift-pass", &self.pipe_shift, &bg, (wg_x, wg_y, 1));
-            encode_compute_pass(&mut encoder, "cogzilla-temporal-push-pass", &self.pipe_accum, &bg, (wg_x, wg_y, 1));
+            encode_compute_pass(
+                &mut encoder,
+                "cogzilla-temporal-push-shift-pass",
+                &self.pipe_shift,
+                &bg,
+                (wg_x, wg_y, 1),
+            );
+            encode_compute_pass(
+                &mut encoder,
+                "cogzilla-temporal-push-pass",
+                &self.pipe_accum,
+                &bg,
+                (wg_x, wg_y, 1),
+            );
             self.queue.submit(Some(encoder.finish()));
             t0 += bt;
             cur_merge = true;
@@ -402,7 +426,12 @@ impl GpuTemporalReducer {
         batch: TemporalSlotBatch<'_>,
     ) -> Result<(), GpuError> {
         self.health.check()?;
-        self.push_slot_batch_into(&grid.state_buf, &grid.out_buf, grid.total_state_elems, batch)
+        self.push_slot_batch_into(
+            &grid.state_buf,
+            &grid.out_buf,
+            grid.total_state_elems,
+            batch,
+        )
     }
 
     /// Finalize a per-request [`GpuTemporalGrid`] inside ONE `queue.submit()` and ONE readback.

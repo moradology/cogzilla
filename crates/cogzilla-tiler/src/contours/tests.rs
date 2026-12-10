@@ -18,7 +18,7 @@ fn default_spec() -> ContourExtractSpec {
 #[test]
 fn vector_tile_plan_rejects_buffer_larger_than_tile_size() {
     let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
-    let coord = TileCoord { z: 8, x: 41, y: 90 };
+    let coord = TileCoord::new(8, 41, 90);
 
     // Issue #911: tile_size=1&buffer=256 previously asked for an 8209x8209 sample grid.
     for fmt in [VectorTileFormat::Mvt, VectorTileFormat::GeoJson] {
@@ -110,7 +110,7 @@ fn vector_tile_plan_rejects_buffer_larger_than_tile_size() {
 #[test]
 fn vector_tile_plan_allows_valid_buffers_within_sample_cap() {
     let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
-    let coord = TileCoord { z: 8, x: 41, y: 90 };
+    let coord = TileCoord::new(8, 41, 90);
 
     for (ts, buf) in [(256, 0.0), (256, 4.0), (256, 16.0), (256, 256.0), (512, 16.0)] {
         let plan = build_vector_tile_plan(

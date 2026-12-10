@@ -75,8 +75,10 @@ pub fn finish_vector_field(
     // Kinematics difference along grid rows/columns as east/north; only these grids are aligned so.
     if alg.is_kinematic()
         && !matches!(
-            grid.crs.unshifted(),
-            CrsModel::Epsg3857 | CrsModel::WorldMercator | CrsModel::Geographic
+            grid.crs.projection(),
+            cogzilla_proj::Projection::WebMercator
+                | cogzilla_proj::Projection::WorldMercator
+                | cogzilla_proj::Projection::Geographic
         )
     {
         return Err(TilerError::BadRequest(
@@ -355,7 +357,7 @@ mod tests {
             e: -0.5,
             f: 90.0,
         };
-        let grid = GeoBox::new(CrsModel::Geographic, affine, 16, 16).unwrap();
+        let grid = GeoBox::new(CrsModel::WGS84, affine, 16, 16).unwrap();
         let (mut u, mut v) = (vec![0.0; 256], vec![10.0; 256]);
         rotate_to_earth(&mut u, &mut v, &grid, &source);
         assert!(

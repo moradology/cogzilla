@@ -12,10 +12,14 @@ pub trait ZonalErrorExt {
 
 impl ZonalErrorExt for ZonalError {
     fn error_kind(&self) -> ErrorKind {
-        match self.kind() {
-            exactcover::ErrorKind::LimitExceeded => ErrorKind::LimitExceeded,
-            // `exactcover::ErrorKind` is `#[non_exhaustive]`; anything else is a caller-input
-            // problem.
+        match self {
+            // Oversized label buffers and coverage windows are resource limits.
+            ZonalError::AllocationLimitExceeded { .. } | ZonalError::WindowTooLarge { .. } => {
+                ErrorKind::LimitExceeded
+            }
+            // Geometry complexity caps are a property of the caller's geometry: Cogzilla has
+            // always answered them as invalid input (HTTP 400), although the engine classifies
+            // them as limits.
             _ => ErrorKind::InvalidInput,
         }
     }

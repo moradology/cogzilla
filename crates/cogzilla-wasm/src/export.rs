@@ -196,10 +196,10 @@ pub struct EncodeCogSpec {
     pub write: CogWriteOptions,
 }
 
-fn parse_epsg_str(raw: &str, native_epsg: Option<u16>) -> Result<(u16, CrsModel), WasmError> {
+fn parse_epsg_str(raw: &str, native_epsg: Option<u16>) -> Result<(u32, CrsModel), WasmError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("native") {
-        let code = native_epsg.ok_or_else(|| {
+        let code = native_epsg.map(u32::from).ok_or_else(|| {
             WasmError::unsupported(
                 "source COG has a custom or non-EPSG native CRS; specify an explicit target CRS such as 'EPSG:3857' or 'EPSG:4326'",
             )
@@ -212,7 +212,7 @@ fn parse_epsg_str(raw: &str, native_epsg: Option<u16>) -> Result<(u16, CrsModel)
         .strip_prefix("EPSG:")
         .or_else(|| trimmed.strip_prefix("epsg:"))
         .unwrap_or(trimmed);
-    let code: u16 = code_str.parse().map_err(|_| {
+    let code: u32 = code_str.parse().map_err(|_| {
         WasmError::bad_request(format!(
             "invalid CRS '{trimmed}' (expected 'native' or 'EPSG:<code>')"
         ))
@@ -261,7 +261,7 @@ fn resolve_export_geobox(
     let (dst_epsg, dst_crs) = parse_epsg_str(req.crs.as_deref().unwrap_or("native"), native_epsg)?;
 
     let native_crs_for_transform = || -> Result<CrsModel, WasmError> {
-        let code = native_epsg.ok_or_else(|| {
+        let code = native_epsg.map(u32::from).ok_or_else(|| {
             WasmError::unsupported(
                 "source COG has a custom or non-EPSG native CRS; specify explicit export bounds in EPSG:4326 or EPSG:3857",
             )
@@ -278,7 +278,7 @@ fn resolve_export_geobox(
         if src_crs == dst_crs {
             b
         } else {
-            src_crs.transform_bbox(&dst_crs, b).ok_or_else(|| {
+            src_crs.transformer_to(&dst_crs).bounds(b.into()).ok().map(|out| out.to_array()).ok_or_else(|| {
                 WasmError::bad_request("failed to project export bounds into target CRS")
             })?
         }
@@ -287,7 +287,7 @@ fn resolve_export_geobox(
         if nat_crs == dst_crs {
             native_bounds
         } else {
-            nat_crs.transform_bbox(&dst_crs, native_bounds).ok_or_else(|| {
+            nat_crs.transformer_to(&dst_crs).bounds(native_bounds.into()).ok().map(|out| out.to_array()).ok_or_else(|| {
                 WasmError::bad_request("failed to project source bounds into target CRS")
             })?
         }
@@ -341,7 +341,7 @@ fn resolve_export_geobox(
                     if nat_crs == dst_crs {
                         Some(native_bounds)
                     } else {
-                        nat_crs.transform_bbox(&dst_crs, native_bounds)
+                        nat_crs.transformer_to(&dst_crs).bounds(native_bounds.into()).ok().map(|out| out.to_array())
                     }
                 })
                 .unwrap_or(dst_bounds);
@@ -423,8 +423,9 @@ pub fn encode_cog_buffer(
     }
     let gt_opts = spec.write.to_geotiff_options()?;
     let sample_type = parse_sample_type(&spec.dtype)?;
-    let crs = CrsModel::from_epsg(spec.epsg)
-        .map_err(|e| WasmError::unsupported(format!("unsupported EPSG:{}: {e}", spec.epsg)))?;
+    let epsg = u32::from(spec.epsg);
+    let crs = CrsModel::from_epsg(epsg)
+        .map_err(|e| WasmError::unsupported(format!("unsupported EPSG:{epsg}: {e}")))?;
 
     let geobox = match (spec.bounds, spec.affine) {
         (Some(_), Some(_)) => {
@@ -441,7 +442,7 @@ pub fn encode_cog_buffer(
             let b = validate_bounds(bounds, "encode_cog")?;
             let mut gb = GeoBox::from_bbox(b, crs, spec.width, spec.height)
                 .map_err(|e| WasmError::bad_request(format!("invalid geobox: {e}")))?;
-            gb.epsg = Some(spec.epsg);
+            gb.epsg = Some(epsg);
             gb
         }
         (None, Some(a)) => {
@@ -458,7 +459,7 @@ pub fn encode_cog_buffer(
             };
             let mut gb = GeoBox::new(crs, affine, spec.width, spec.height)
                 .map_err(|e| WasmError::bad_request(format!("invalid affine geobox: {e}")))?;
-            gb.epsg = Some(spec.epsg);
+            gb.epsg = Some(epsg);
             gb
         }
     };

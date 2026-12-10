@@ -62,11 +62,7 @@ fn rpc_zoom_uses_resolution_at_requested_height() {
 
 #[test]
 fn cubic_rpc_between_zeroes_survives_culling_and_keeps_exact_sample() {
-    let tile = TileCoord {
-        z: 8,
-        x: 128,
-        y: 128,
-    };
+    let tile = TileCoord::new(8, 128, 128);
     for (size, bias, expected) in [(16, -8.0, 2.997253), (64, 16.0, 26.997253)] {
         let mut c = unit_rpc();
         c.long_scale = 360.0 / 65536.0;
@@ -104,11 +100,11 @@ fn geographic_gcp_plan_uses_fitted_longitudes() {
         }
     }
     let fit = fit_gcps(&gcps, false).unwrap();
-    let tile = TileCoord { z: 2, x: 0, y: 1 };
+    let tile = TileCoord::new(2, 0, 1);
     let Some(CoordPlan::Exact2D { u, v, .. }) = CoordPlan::<256>::build(
-        &CrsModel::Geographic,
-        &fit.affine.invert().unwrap(),
-        Some(&fit.poly.unwrap()),
+        &CrsModel::WGS84,
+        &fit.affine().invert().unwrap(),
+        Some(fit.poly().unwrap()),
         360,
         180,
         tile,

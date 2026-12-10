@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Fold, LastBandScore, LastBandScores, Selected, Selection};
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormapLookup, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
@@ -626,7 +626,7 @@ pub struct SceneCrsBboxParams<'a> {
     pub resample: ResampleMode,
     pub fmt: OutputFormat,
     pub nodata: Option<f64>,
-    pub custom_lut: Option<&'a CustomColormap>,
+    pub custom_lut: Option<&'a CustomColormapLookup>,
     pub cf: Option<&'a ColorFormula>,
     pub return_mask: bool,
     pub unscale: bool,
@@ -714,9 +714,12 @@ impl MosaicLook<'_> {
     }
 
     /// The colour map for `bands` read from `cog`: the request's own, else the raster's palette.
-    pub fn custom_lut(&self, cog: &OpenedCog, bands: &RenderStyle) -> Result<Option<CustomColormap>, TilerError> {
+    pub fn custom_lut(&self, cog: &OpenedCog, bands: &RenderStyle) -> Result<Option<CustomColormapLookup>, TilerError> {
         crate::plan::dims::resolve_custom_lut(
-            self.custom_colormap_json, !self.rescale.is_empty(), self.colormap_type_linear, self.colormap_explicit,
+            self.custom_colormap_json,
+            !self.rescale.is_empty(),
+            crate::plan::dims::colormap_json_kind(self.colormap_type_linear, cogzilla_kernel::ColormapSpace::Srgb),
+            self.colormap_explicit,
             Some(cog), bands,
         )
     }
@@ -733,7 +736,7 @@ impl MosaicLook<'_> {
         selected: Selected,
         pixels: usize,
         style: &RenderStyle,
-        lut: Option<&CustomColormap>,
+        lut: Option<&CustomColormapLookup>,
     ) -> Result<Vec<u8>, TilerError> {
         let result_style;
         let style = if method.by_last_band() || method == Selection::Count {
@@ -800,7 +803,7 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
         treq.tile_size,
     );
     let n_px = (out_dim as usize) * (out_dim as usize);
-    let mut first_lut: Option<CustomColormap> = None;
+    let mut first_lut: Option<CustomColormapLookup> = None;
 
     let method = opts.pixel_selection;
     let wide_f64 =
@@ -862,7 +865,7 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
             let base_params = SceneCrsBboxParams {
                 cogs: &cogs,
                 bbox: bbox_3857,
-                dst_crs: &CrsModel::Epsg3857,
+                dst_crs: &CrsModel::WEB_MERCATOR,
                 out_w: out_dim,
                 out_h: out_dim,
                 poly_mask: None,
@@ -1327,7 +1330,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                         &SceneCrsBboxParams {
                             cogs: &cogs,
                             bbox: bbox_3857,
-                            dst_crs: &CrsModel::Epsg3857,
+                            dst_crs: &CrsModel::WEB_MERCATOR,
                             out_w: out_dim,
                             out_h: out_dim,
                             poly_mask: None,
@@ -1461,7 +1464,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         let dim = treq.tile_size as usize;
         let data = if let Some(cf) = opts.look.color_formula {
             let mut buf = raw.to_vec();
-            cf.apply_buffer_in_place(&mut buf, 4);
+            cf.apply_rgba(buf.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
             encode_rgba_output(dim, dim, &buf, orig_format, opts.return_mask)
         } else {
             encode_rgba_output(dim, dim, &raw, orig_format, opts.return_mask)

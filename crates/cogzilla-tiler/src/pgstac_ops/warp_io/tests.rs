@@ -7,7 +7,7 @@ use cogzilla_tiff::geotiff::{
 };
 
 fn lonlat_to_mercator_m(lon: f64, lat: f64) -> (f64, f64) {
-    CrsModel::Epsg3857.from_lonlat_deg(lon, lat)
+    CrsModel::WEB_MERCATOR.from_lonlat_deg(lon, lat)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -903,7 +903,7 @@ async fn warp_nearest_and_f64_mercator_fast_path_cross_crs_int32_precision_and_n
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let cog_3857 = tiler.open_cog("mem://warp_io_3857_i32.tif").await.unwrap();
     let crs_3857 = tiler.get_or_build_crs(&cog_3857).unwrap();
-    assert!(matches!(crs_3857, CrsModel::Epsg3857));
+    assert!(matches!(crs_3857, CrsModel::WEB_MERCATOR));
 
     // 1. EPSG:3857 + mercator=true fast path preserves exact Int32 values in f64.
     let fast = warp_nearest_f64(

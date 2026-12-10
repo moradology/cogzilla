@@ -7,8 +7,13 @@
 
 use crate::convert::rpc_coeffs;
 
-pub use cog_header::rpc::parse_bool_flag;
 pub use cogzilla_raster::RpcCoeffs;
+
+/// Parse a GDAL-style boolean flag (`YES` / `TRUE` / `1`, case-insensitive, trimmed).
+pub fn parse_bool_flag(s: &str) -> bool {
+    let t = s.trim();
+    t.eq_ignore_ascii_case("yes") || t.eq_ignore_ascii_case("true") || t == "1"
+}
 
 /// Validate an [`RpcCoeffs`] struct (delegates to [`RpcCoeffs::is_valid`]).
 #[inline]

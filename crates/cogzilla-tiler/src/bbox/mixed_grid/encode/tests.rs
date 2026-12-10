@@ -1,8 +1,8 @@
 use cogzilla_io::MemoryByteStore;
 #[cfg(feature = "expr-vm")]
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, LuptonParams,
+    ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, LuptonParams,
     OutputFormat, SpeckleAlgorithm, SpectralExpr, fast_db_from_power,
 };
 use cogzilla_raster::ComplexMode;
@@ -380,11 +380,13 @@ fn encode_visual_rgba_single_custom_lut_color_formula_dem_and_terrain() {
     let cf_raw = encode_visual_rgba(&ctx, &single, &ev, &cf_params).unwrap();
     assert_ne!(cf_raw[4], raw[4]);
 
-    // CustomColormap + ColorFormula (post-render branch)
-    let lut = CustomColormap::from_json_str(
+    // CustomColormapLookup + ColorFormula (post-render branch)
+    let lut = CustomColormapLookup::from_json(
         r#"{"0":[10,20,30,255],"255":[200,100,50,255]}"#,
-        true,
+        cogzilla_kernel::colormap::JsonKind::Auto,
+        cogzilla_kernel::ColormapKeys::Rescaled,
     )
+    .unwrap()
     .unwrap();
     let lut_params = VisualEncodeParams {
         custom_lut: Some(&lut),

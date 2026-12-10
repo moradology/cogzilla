@@ -216,7 +216,7 @@ pub fn resolve_dem_algorithm(id: AlgorithmId, p: &DemParams) -> Option<DemAlgori
 
 /// Canonical default rescale and colormap for a resolved [`DemAlgorithm`] (#848 / #818).
 pub fn dem_defaults(alg: &DemAlgorithm, p: &DemParams) -> DemDefaults {
-    let cmap = |name: &str, fallback: ColormapName| Some(ColormapName::from_str_opt(name).unwrap_or(fallback));
+    let cmap = |name: &str, fallback: ColormapName| Some(cogzilla_kernel::parse_catalog_name(name).unwrap_or(fallback));
     let (rescale, colormap, is_direct_terrain) = match alg {
         DemAlgorithm::Hillshade { .. } | DemAlgorithm::MultidirectionalHillshade { .. } => {
             ((0.0, 255.0), cmap("gray", ColormapName::Grayscale), false)
@@ -311,7 +311,7 @@ impl ResolvedDemGrid {
         let mid_y = 0.5 * (bbox[1] + bbox[3]);
         let ground_scale = if crs.is_geographic() {
             Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(mid_y))
-        } else if matches!(crs, cogzilla_proj::CrsModel::Epsg3857) {
+        } else if *crs == cogzilla_proj::CrsModel::WEB_MERCATOR {
             let c = cogzilla_proj::mercator_cos_lat(mid_y);
             Some((c, c))
         } else {
@@ -330,7 +330,7 @@ impl ResolvedDemGrid {
         w: usize,
         h: usize,
     ) -> Self {
-        if let Ok(crs) = cogzilla_proj::CrsModel::from_epsg(epsg) {
+        if let Ok(crs) = cogzilla_proj::CrsModel::from_epsg(u32::from(epsg)) {
             Self::from_bbox(algorithm, bbox, &crs, w, h)
         } else {
             let dx = ((bbox[2] - bbox[0]) / w.max(1) as f64).abs().max(1e-12);

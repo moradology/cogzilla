@@ -43,7 +43,11 @@ fn s3_url_encoding_writes_space_as_plus() {
     let listing = v2(xml);
     assert_eq!(
         listing.keys,
-        ["tasks/ad hoc/", "tasks/ad hoc/scene 1.tif", "tasks/ad hoc/a+b.tif"]
+        [
+            "tasks/ad hoc/",
+            "tasks/ad hoc/scene 1.tif",
+            "tasks/ad hoc/a+b.tif"
+        ]
     );
 }
 
@@ -81,12 +85,8 @@ fn bucket_listing_handles_v1_markers_implicit_encoding_entities_and_errors() {
         "<Contents><Key>my+prefix/a+b.tif</Key></Contents>",
         "</ListBucketResult>"
     );
-    let page = bucket_listing_page(
-        implicit.as_bytes(),
-        BucketListApi::V2,
-        Some("my prefix/"),
-    )
-    .unwrap();
+    let page =
+        bucket_listing_page(implicit.as_bytes(), BucketListApi::V2, Some("my prefix/")).unwrap();
     assert_eq!(page.keys, ["my prefix/a b.tif"]);
 
     // Numeric char ref (including XML 1.0 control char &#x1;), XML entities, CDATA, comments

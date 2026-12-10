@@ -1,11 +1,11 @@
 //! Pure GDAL-parity warp math, asset band selection, and pixel-selection limits.
 
 use cogzilla_kernel::pixel_selection::{Fold, Sample, Selection};
-use cogzilla_kernel::point_expr::Program;
+use cogzilla_kernel::point_expr::NumexprProgram as Program;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
-use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_proj::lonlat_deg_to_mercator;
 use cogzilla_raster::SampleType;
 
 use crate::error::TilerError;
@@ -76,9 +76,9 @@ pub enum AssetBands {
 /// The bands an asset with `bands` bands contributes, and how TiTiler describes them.
 pub fn asset_bands(spec: &AssetSpec, bands: usize, as_band: bool) -> Result<(AssetBands, Vec<String>), TilerError> {
     let (out, mut descriptions) = if let Some(expression) = &spec.expression {
-        let program = Program::parse(expression, bands).map_err(TilerError::BadRequest)?;
+        let program = Program::parse(expression, bands).map_err(|e| TilerError::BadRequest(e.to_string()))?;
         let descriptions: Vec<String> =
-            program.sources().map(|part| format!("{}_{part}", spec.name)).collect();
+            program.outputs().map(|part| format!("{}_{}", spec.name, part.source())).collect();
         (AssetBands::Math(program), descriptions)
     } else {
         let picked: Vec<usize> = match &spec.indexes {
@@ -119,7 +119,8 @@ impl AssetBands {
             }
             AssetBands::Math(program) => {
                 let len = bands.first().map_or(0, Vec::len);
-                let mut out = vec![Vec::with_capacity(len); program.len()];
+                let outputs: Vec<_> = program.outputs().collect();
+                let mut out = vec![Vec::with_capacity(len); outputs.len()];
                 let mut pixel = vec![0f64; bands.len()];
                 for i in 0..len {
                     let mut any = false;
@@ -128,8 +129,8 @@ impl AssetBands {
                         *value = v;
                         any |= !v.is_nan();
                     }
-                    for (part, plane) in out.iter_mut().enumerate() {
-                        let v = if any { program.eval(part, &pixel) } else { f64::NAN };
+                    for (output, plane) in outputs.iter().zip(out.iter_mut()) {
+                        let v = if any { output.eval(&pixel) } else { f64::NAN };
                         plane.push(if v.is_finite() { v } else { f64::NAN });
                     }
                 }
@@ -152,8 +153,8 @@ impl AssetBands {
     pub fn pixel(&self, bands: &[f64], out: &mut Vec<f64>) {
         match self {
             AssetBands::Pick(picked) => out.extend(picked.iter().map(|&i| bands[i])),
-            AssetBands::Math(program) => out.extend((0..program.len()).map(|part| {
-                let v = program.eval(part, bands);
+            AssetBands::Math(program) => out.extend(program.outputs().map(|output| {
+                let v = output.eval(bands);
                 if v.is_finite() { v } else { f64::NAN }
             })),
         }
@@ -166,14 +167,15 @@ fn band_math_typed<T: Copy + Into<f64>>(
     nan: T,
     from_finite: impl Fn(f64) -> T,
 ) -> Result<Vec<Vec<T>>, TilerError> {
-    let program = Program::parse(expression, bands.len()).map_err(TilerError::BadRequest)?;
-    if !program.plain() {
+    let program = Program::parse(expression, bands.len()).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+    if !program.arithmetic_only() {
         return Err(TilerError::BadRequest(format!(
             "expression '{expression}' is read on points and statistics; pictures and arrays take arithmetic and the functions of one argument"
         )));
     }
     let len = bands.first().map_or(0, Vec::len);
-    let mut out = vec![vec![nan; len]; program.len()];
+    let outputs: Vec<_> = program.outputs().collect();
+    let mut out = vec![vec![nan; len]; outputs.len()];
     let mut pixel = vec![0f64; bands.len()];
     for i in 0..len {
         let mut any = false;
@@ -185,8 +187,8 @@ fn band_math_typed<T: Copy + Into<f64>>(
         if !any {
             continue;
         }
-        for (part, plane) in out.iter_mut().enumerate() {
-            let v = program.eval(part, &pixel);
+        for (output, plane) in outputs.iter().zip(out.iter_mut()) {
+            let v = output.eval(&pixel);
             if v.is_finite() {
                 plane[i] = from_finite(v);
             }
@@ -366,7 +368,7 @@ pub fn warped_resolution_crs(crs: &CrsModel, cog: &OpenedCog, dst_crs: &CrsModel
 
 /// A raster's resolution on a grid in degrees, or in Web Mercator metres.
 pub fn warped_resolution(crs: &CrsModel, cog: &OpenedCog, mercator: bool) -> Option<f64> {
-    let dst = if mercator { CrsModel::Epsg3857 } else { CrsModel::Geographic };
+    let dst = if mercator { CrsModel::WEB_MERCATOR } else { CrsModel::WGS84 };
     warped_resolution_crs(crs, cog, &dst)
 }
 

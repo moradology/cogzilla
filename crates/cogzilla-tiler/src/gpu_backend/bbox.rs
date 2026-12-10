@@ -395,7 +395,7 @@ impl GpuBackend {
         }
     }
 
-    /// Single-band GPU render with an explicit 256-entry RGB LUT (supporting `CustomColormap`
+    /// Single-band GPU render with an explicit 256-entry RGB LUT (supporting `CustomColormapLookup`
     /// and zero-cost `ColorFormula` folding).
     pub(super) fn try_render_bbox_single_band_with_lut(
         &self,

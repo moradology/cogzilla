@@ -442,7 +442,7 @@ pub fn sample_channel_from_preloaded(
     // instead of pairing raw normalized (u_norm, v_norm) pixel coordinates.
     let mut slot_crs_models: Vec<Option<(cogzilla_proj::CrsModel, bool)>> = vec![None; cogs.len()];
     if !same_grid_all {
-        let ref_crs = cogzilla_proj::CrsModel::from_geo_keys(&ref_cog.index.geo_keys)
+        let ref_crs = ref_cog.index.geo_keys.to_crs_model()
             .map_err(|_| {
                 TilerError::BadRequest(
                     "auto-rescale sampling requires valid CRS georeferencing across heterogeneous-grid COGs".into(),
@@ -455,7 +455,7 @@ pub fn sample_channel_from_preloaded(
                     &cogs[slot].index.geo_keys,
                     &ref_cog.index.geo_keys,
                 );
-                let s_crs = cogzilla_proj::CrsModel::from_geo_keys(&cogs[slot].index.geo_keys)
+                let s_crs = (cogs[slot].index.geo_keys).to_crs_model()
                     .map_err(|_| {
                         TilerError::BadRequest(
                             "auto-rescale sampling requires valid CRS georeferencing across heterogeneous-grid COGs".into(),

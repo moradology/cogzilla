@@ -12,7 +12,7 @@ fn resolved_dem_grid_matches_mean_spacing_ground_meters_and_f64_tie() {
     let rect = ResolvedDemGrid::from_bbox(
         tpi(40.0),
         [0.0, -150.0, 100.0, 150.0],
-        &cogzilla_proj::CrsModel::Epsg3857,
+        &cogzilla_proj::CrsModel::WEB_MERCATOR,
         10,
         10,
     );
@@ -23,11 +23,11 @@ fn resolved_dem_grid_matches_mean_spacing_ground_meters_and_f64_tie() {
     assert_eq!(rect.halo, 2);
 
     // 2. 60°N Web Mercator: 100m map spacing -> 50m ground spacing -> 200m / 50m = r 4.
-    let (_, y60) = cogzilla_proj::CrsModel::Epsg3857.from_lonlat_deg(0.0, 60.0);
+    let (_, y60) = cogzilla_proj::CrsModel::WEB_MERCATOR.from_lonlat_deg(0.0, 60.0);
     let merc60 = ResolvedDemGrid::from_bbox(
         tpi(200.0),
         [0.0, y60 - 500.0, 1000.0, y60 + 500.0],
-        &cogzilla_proj::CrsModel::Epsg3857,
+        &cogzilla_proj::CrsModel::WEB_MERCATOR,
         10,
         10,
     );

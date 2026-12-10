@@ -143,7 +143,7 @@ pub struct MultiCogExprStatsParams<'a> {
     /// Optional nodata override.
     pub nodata_override: Option<f64>,
     /// Compiled expressions `(description, program)` to evaluate.
-    pub exprs: &'a [(String, cogzilla_kernel::ExprProgram)],
+    pub exprs: &'a [(String, crate::ExprProgram)],
     /// Statistics computation options.
     pub opts: &'a StatsOptions,
 }
@@ -173,7 +173,7 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     let crs = ctx.get_or_build_crs(primary)?;
     if cogs.len() == 1 && slot_bands.is_none() {
         let mut opts_e = opts.clone();
-        opts_e.expressions = Some(exprs.to_vec());
+        opts_e.expressions = Some(crate::ExprProgram::unwrap_all(exprs.to_vec()));
         return compute_native_exact_polygon_stats(
             ctx, primary, &crs, pm, max_size, unscale, nodata_override, &opts_e,
         )
@@ -305,14 +305,14 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     let compute_cpu = move || -> Result<serde_json::Value, cogzilla_zonal::ZonalError> {
         let (band_bufs, _work_lease) = admitted_bufs.into_parts();
         let geom = ExactGeomContext::build(&proj, &crs_owned, &p2c, gcp_poly.as_deref())?;
-        Ok(geom.eval_expr_stats(
+        geom.eval_expr_stats(
             &band_bufs,
             &exprs_owned,
             &opts_owned,
             band_dtype,
             gpu_opt.as_deref(),
             &gpu_stats_counter,
-        ))
+        )
     };
 
     let val = block_in_place_if_multithread(win.n_px >= 65_536, compute_cpu)
@@ -450,7 +450,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         ExactWindowAdmission::FallbackToResampled => return Ok(None),
         ExactWindowAdmission::Admitted(idx, proj) => (idx, *proj),
     };
-    if method == Selection::Count && proj.clipped_outside {
+    if method == Selection::Count && proj.clipped_outside() {
         return Ok(None);
     }
 
@@ -600,7 +600,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         for bi in 0..out_nb {
             let plane = &combined[bi * win.n_px..(bi + 1) * win.n_px];
             let (key, desc) = out_key_desc(bi);
-            out.insert(key, geom.stats_for_plane(plane, &desc, &opts_owned));
+            out.insert(key, geom.stats_for_plane(plane, &desc, &opts_owned)?);
         }
         Ok(serde_json::Value::Object(out))
     };

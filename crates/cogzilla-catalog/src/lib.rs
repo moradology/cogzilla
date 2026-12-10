@@ -57,6 +57,8 @@ pub mod catalog;
 pub mod coverage;
 pub mod cql2;
 pub mod datetime;
+#[cfg(all(feature = "parquet", any(test, feature = "test-fixtures", feature = "test-util")))]
+pub mod parquet_fixture;
 #[cfg(any(all(feature = "parquet", feature = "native-io", not(target_arch = "wasm32")), all(feature = "browser-parquet", target_arch = "wasm32")))]
 pub mod geoparquet;
 #[cfg(feature = "zones")]
@@ -113,7 +115,10 @@ impl CatalogError {
     /// catalog/mosaic scanning rather than being skipped.
     pub fn is_fatal(&self) -> bool {
         #[cfg(feature = "parquet")]
-        if matches!(self, Self::Parquet(mini_parquet::ParquetError::Work(_))) {
+        if matches!(
+            self,
+            Self::Parquet(mini_parquet::ParquetError::Memory(_) | mini_parquet::ParquetError::Cancelled)
+        ) {
             return true;
         }
         matches!(self, Self::Io(e) if e.is_fatal())

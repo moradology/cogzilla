@@ -227,7 +227,8 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
                     tile.z, tms_id
                 )));
             };
-            (m.matrix_width, m.matrix_height, tms_def.epsg, m.tile_width)
+            // GeoKey-width code for resample resolution; non-16-bit codes never match a GeoKey.
+            (m.matrix_width, m.matrix_height, u16::try_from(tms_def.epsg).unwrap_or(0), m.tile_width)
         } else {
             if tile.z > 30 {
                 return Err(TilerError::NotFound(format!(

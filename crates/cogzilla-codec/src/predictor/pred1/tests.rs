@@ -96,17 +96,26 @@ fn reconstruct_predictor1_simd_and_scalar_tail_transitions_and_all_nodata() {
             .map(|i| if i % 2 == 0 { -9999.0 } else { f32::NAN })
             .collect();
         let raw_nd: Vec<u8> = all_nd.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let bands = reconstruct_predictor1(&raw_nd, w, 1, 1, ByteOrder::Little, Some(-9999.0)).unwrap();
-        assert_stats_eq(bands[0].stats, BlockStats::ALL_NODATA, &format!("all_nd w={w}"));
+        let bands =
+            reconstruct_predictor1(&raw_nd, w, 1, 1, ByteOrder::Little, Some(-9999.0)).unwrap();
+        assert_stats_eq(
+            bands[0].stats,
+            BlockStats::ALL_NODATA,
+            &format!("all_nd w={w}"),
+        );
         for p in 0..pixels {
-            assert!(bands[0].data.get_f32(p).is_nan(), "expected NaN at p={p} w={w}");
+            assert!(
+                bands[0].data.get_f32(p).is_nan(),
+                "expected NaN at p={p} w={w}"
+            );
         }
 
         // 2. Valid-in-tail-only (all pixels before the last are nodata; last pixel is valid).
         let mut tail_valid = vec![-9999.0f32; pixels];
         tail_valid[pixels - 1] = 7.25;
         let raw_tv: Vec<u8> = tail_valid.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let bands = reconstruct_predictor1(&raw_tv, w, 1, 1, ByteOrder::Little, Some(-9999.0)).unwrap();
+        let bands =
+            reconstruct_predictor1(&raw_tv, w, 1, 1, ByteOrder::Little, Some(-9999.0)).unwrap();
         let exp_stats = finalize_stats(true, pixels > 1, 7.25, 7.25);
         assert_stats_eq(bands[0].stats, exp_stats, &format!("tail_valid w={w}"));
         assert_eq!(bands[0].data.get_f32(pixels - 1), 7.25);
@@ -115,7 +124,8 @@ fn reconstruct_predictor1_simd_and_scalar_tail_transitions_and_all_nodata() {
         let mut tail_nd: Vec<f32> = (0..pixels).map(|i| (i as f32) * 1.5 - 10.0).collect();
         tail_nd[pixels - 1] = -9999.0;
         let raw_tn: Vec<u8> = tail_nd.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let bands = reconstruct_predictor1(&raw_tn, w, 1, 1, ByteOrder::Little, Some(-9999.0)).unwrap();
+        let bands =
+            reconstruct_predictor1(&raw_tn, w, 1, 1, ByteOrder::Little, Some(-9999.0)).unwrap();
         if pixels == 1 {
             assert_stats_eq(bands[0].stats, BlockStats::ALL_NODATA, "tail_nd w=1");
         } else {
@@ -132,7 +142,8 @@ fn reconstruct_predictor1_simd_and_scalar_tail_transitions_and_all_nodata() {
         // 4. nodata = Some(f32::NAN) only masks NaN pixels, preserving finite values.
         let vals: Vec<f32> = (0..pixels).map(|i| (i as f32) - 5.0).collect();
         let raw_vals: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let bands = reconstruct_predictor1(&raw_vals, w, 1, 1, ByteOrder::Little, Some(f32::NAN)).unwrap();
+        let bands =
+            reconstruct_predictor1(&raw_vals, w, 1, 1, ByteOrder::Little, Some(f32::NAN)).unwrap();
         assert_stats_eq(
             bands[0].stats,
             finalize_stats(true, false, -5.0, (pixels - 1) as f32 - 5.0),
@@ -147,7 +158,8 @@ fn reconstruct_predictor1_simd_and_scalar_tail_transitions_and_all_nodata() {
         let mut padded = vec![0xAAu8; offset];
         padded.extend_from_slice(&raw);
         padded.extend_from_slice(&[0x55; 7]);
-        let bands = reconstruct_predictor1(&padded[offset..], 35, 1, 1, ByteOrder::Little, None).unwrap();
+        let bands =
+            reconstruct_predictor1(&padded[offset..], 35, 1, 1, ByteOrder::Little, None).unwrap();
         for (i, &want) in vals.iter().enumerate() {
             assert_eq!(bands[0].data.get_f32(i).to_bits(), want.to_bits());
         }
@@ -205,7 +217,11 @@ fn reconstruct_predictor1_multiband_independent_band_stats_and_byte_orders() {
         assert_eq!(out[0].stats.max, ((pixels - 1) as f32) * 2.0);
 
         // Band 1: all nodata.
-        assert_stats_eq(out[1].stats, BlockStats::ALL_NODATA, &format!("b1 bo={bo:?}"));
+        assert_stats_eq(
+            out[1].stats,
+            BlockStats::ALL_NODATA,
+            &format!("b1 bo={bo:?}"),
+        );
 
         // Band 2: mixed.
         assert!(!out[2].stats.all_nodata && !out[2].stats.no_nodata);
@@ -223,7 +239,11 @@ fn reconstruct_subbyte_1bit_msb_first_row_padding_multiband_and_nodata() {
     };
     assert_eq!(nodata, None);
     assert_eq!(&**data, &[1, 0, 1, 1, 0, 1, 0, 0]);
-    assert_stats_eq(out[0].stats, finalize_stats(true, false, 0.0, 1.0), "1bit basic");
+    assert_stats_eq(
+        out[0].stats,
+        finalize_stats(true, false, 0.0, 1.0),
+        "1bit basic",
+    );
 
     // Multi-row, odd widths, multi-band with non-zero trailing pad bits per row.
     for &w in &[1u32, 3, 7, 8, 9, 15, 16, 17] {
@@ -252,7 +272,15 @@ fn reconstruct_subbyte_1bit_msb_first_row_padding_multiband_and_nodata() {
                 }
             }
 
-            for nd in [None, Some(0.0f32), Some(1.0), Some(0.5), Some(-1.0), Some(256.0), Some(f32::NAN)] {
+            for nd in [
+                None,
+                Some(0.0f32),
+                Some(1.0),
+                Some(0.5),
+                Some(-1.0),
+                Some(256.0),
+                Some(f32::NAN),
+            ] {
                 let decoded = reconstruct_subbyte(&raw, w, h, bands, 1, nd).unwrap();
                 assert_eq!(decoded.len(), bands);
                 let exp_nd = nd
@@ -263,7 +291,11 @@ fn reconstruct_subbyte_1bit_msb_first_row_padding_multiband_and_nodata() {
                         panic!("expected BandData::U8");
                     };
                     assert_eq!(nodata, exp_nd);
-                    assert_eq!(&**data, expected[b].as_slice(), "1bit w={w} bands={bands} b={b}");
+                    assert_eq!(
+                        &**data,
+                        expected[b].as_slice(),
+                        "1bit w={w} bands={bands} b={b}"
+                    );
                 }
             }
         }
@@ -284,7 +316,11 @@ fn reconstruct_subbyte_4bit_msb_first_row_padding_multiband_and_nodata() {
     };
     assert_eq!(nodata, None);
     assert_eq!(&**data, &[0xA, 0x5]);
-    assert_stats_eq(out[0].stats, finalize_stats(true, false, 5.0, 10.0), "4bit basic");
+    assert_stats_eq(
+        out[0].stats,
+        finalize_stats(true, false, 5.0, 10.0),
+        "4bit basic",
+    );
 
     // Multi-row, odd/even widths, multi-band with non-zero trailing pad nibbles per row.
     for &w in &[1u32, 2, 3, 5, 16, 17] {
@@ -318,7 +354,11 @@ fn reconstruct_subbyte_4bit_msb_first_row_padding_multiband_and_nodata() {
                     panic!("expected BandData::U8");
                 };
                 assert_eq!(nodata, Some(15));
-                assert_eq!(&**data, expected[b].as_slice(), "4bit w={w} bands={bands} b={b}");
+                assert_eq!(
+                    &**data,
+                    expected[b].as_slice(),
+                    "4bit w={w} bands={bands} b={b}"
+                );
             }
         }
     }
@@ -367,7 +407,15 @@ fn reconstruct_uint12_msb_first_odd_even_rows_padding_multiband_and_nodata() {
                 }
             }
 
-            for nd in [None, Some(0.0f32), Some(4095.0), Some(4096.0), Some(-1.0), Some(1.5), Some(f32::NAN)] {
+            for nd in [
+                None,
+                Some(0.0f32),
+                Some(4095.0),
+                Some(4096.0),
+                Some(-1.0),
+                Some(1.5),
+                Some(f32::NAN),
+            ] {
                 let decoded = reconstruct_uint12(&raw, w, h, bands, nd).unwrap();
                 assert_eq!(decoded.len(), bands);
                 let exp_nd = nd
@@ -378,7 +426,11 @@ fn reconstruct_uint12_msb_first_odd_even_rows_padding_multiband_and_nodata() {
                         panic!("expected BandData::U16");
                     };
                     assert_eq!(nodata, exp_nd);
-                    assert_eq!(&**data, expected[b].as_slice(), "uint12 w={w} bands={bands} b={b}");
+                    assert_eq!(
+                        &**data,
+                        expected[b].as_slice(),
+                        "uint12 w={w} bands={bands} b={b}"
+                    );
                 }
             }
         }
@@ -386,7 +438,11 @@ fn reconstruct_uint12_msb_first_odd_even_rows_padding_multiband_and_nodata() {
 
     // All-nodata 12-bit tile (two samples = 4095, 4095 -> 0xFF, 0xFF, 0xFF).
     let nd_only = reconstruct_uint12(&[0xFF, 0xFF, 0xFF], 2, 1, 1, Some(4095.0)).unwrap();
-    assert_stats_eq(nd_only[0].stats, BlockStats::ALL_NODATA, "uint12 all nodata");
+    assert_stats_eq(
+        nd_only[0].stats,
+        BlockStats::ALL_NODATA,
+        "uint12 all nodata",
+    );
 }
 
 #[test]
@@ -419,7 +475,8 @@ fn reconstruct_f16_uncompressed_le_be_multiband_and_quantized_nodata() {
                         ByteOrder::Big => b.to_be_bytes(),
                     })
                     .collect();
-                let decoded = reconstruct_f16_uncompressed(&raw, w, h, bands, bo, Some(-9999.0)).unwrap();
+                let decoded =
+                    reconstruct_f16_uncompressed(&raw, w, h, bands, bo, Some(-9999.0)).unwrap();
                 assert_eq!(decoded.len(), bands);
                 let qnd = Some(quantize_f16_nodata(-9999.0));
                 for b in 0..bands {
@@ -432,7 +489,10 @@ fn reconstruct_f16_uncompressed_le_be_multiband_and_quantized_nodata() {
                         let got = decoded[b].data.get_f32(p);
                         if is_nd {
                             an = true;
-                            assert!(got.is_nan(), "f16 NaN mismatch w={w} bands={bands} bo={bo:?} b={b} p={p}");
+                            assert!(
+                                got.is_nan(),
+                                "f16 NaN mismatch w={w} bands={bands} bo={bo:?} b={b} p={p}"
+                            );
                         } else {
                             av = true;
                             mn = mn.min(exp);
@@ -451,8 +511,12 @@ fn reconstruct_f16_uncompressed_le_be_multiband_and_quantized_nodata() {
     }
 
     // All-nodata f16 tile via quantized nodata.
-    let raw_all_nd: Vec<u8> = [f16_nd_bits; 4].iter().flat_map(|b| b.to_be_bytes()).collect();
-    let all_nd = reconstruct_f16_uncompressed(&raw_all_nd, 2, 2, 1, ByteOrder::Big, Some(-9999.0)).unwrap();
+    let raw_all_nd: Vec<u8> = [f16_nd_bits; 4]
+        .iter()
+        .flat_map(|b| b.to_be_bytes())
+        .collect();
+    let all_nd =
+        reconstruct_f16_uncompressed(&raw_all_nd, 2, 2, 1, ByteOrder::Big, Some(-9999.0)).unwrap();
     assert_stats_eq(all_nd[0].stats, BlockStats::ALL_NODATA, "f16 all nodata");
 }
 
@@ -482,7 +546,8 @@ fn reconstruct_f64_uncompressed_le_be_multiband_precision_and_stat_clamping() {
                         ByteOrder::Big => v.to_be_bytes(),
                     })
                     .collect();
-                let decoded = reconstruct_f64_uncompressed(&raw, w, h, bands, bo, Some(-9999.0)).unwrap();
+                let decoded =
+                    reconstruct_f64_uncompressed(&raw, w, h, bands, bo, Some(-9999.0)).unwrap();
                 assert_eq!(decoded.len(), bands);
                 for b in 0..bands {
                     let BandData::F64(ref slice) = decoded[b].data else {
@@ -497,7 +562,10 @@ fn reconstruct_f64_uncompressed_le_be_multiband_precision_and_stat_clamping() {
                         let got = slice[p];
                         if is_nd {
                             an = true;
-                            assert!(got.is_nan(), "f64 NaN mismatch w={w} bands={bands} bo={bo:?} b={b} p={p}");
+                            assert!(
+                                got.is_nan(),
+                                "f64 NaN mismatch w={w} bands={bands} bo={bo:?} b={b} p={p}"
+                            );
                         } else {
                             av = true;
                             mn = mn.min(exp);
@@ -524,6 +592,8 @@ fn reconstruct_f64_uncompressed_le_be_multiband_precision_and_stat_clamping() {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    let all_nd = reconstruct_f64_uncompressed(&raw_all_nd, 2, 1, 1, ByteOrder::Little, Some(-9999.0)).unwrap();
+    let all_nd =
+        reconstruct_f64_uncompressed(&raw_all_nd, 2, 1, 1, ByteOrder::Little, Some(-9999.0))
+            .unwrap();
     assert_stats_eq(all_nd[0].stats, BlockStats::ALL_NODATA, "f64 all nodata");
 }

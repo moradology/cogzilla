@@ -17,13 +17,28 @@ fn psnr_u16(a: &[f32], b: &[f32], peak: f32) -> f64 {
 #[test]
 fn pointwise_gain_handles_dim_brovey_and_requires_a_neighborhood_for_hpm() {
     let brovey =
-        PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[0.25, 0.5, 0.25]), false).unwrap();
+        PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[0.25, 0.5, 0.25]), false)
+            .unwrap();
     let s = 2.0_f32.powi(-22);
-    assert_eq!(pansharpen_pixel(s, s, s, None, 2.0 * s, &brovey), [2.0 * s; 3]);
+    assert_eq!(
+        pansharpen_pixel(s, s, s, None, 2.0 * s, &brovey),
+        [2.0 * s; 3]
+    );
     let hpm = PansharpenParams::from_weights(PansharpenMethod::Hpm, None, false).unwrap();
-    assert!(pansharpen_pixel(1.0, 1.0, 1.0, None, 2.0, &hpm).into_iter().all(f32::is_nan));
+    assert!(
+        pansharpen_pixel(1.0, 1.0, 1.0, None, 2.0, &hpm)
+            .into_iter()
+            .all(f32::is_nan)
+    );
     let [mut r, mut g, mut b] = [[0.0]; 3];
-    pansharpen_hpm_strip([&[1.0]; 3], None, &[2.0; 9], (1, 1, 1), &hpm, [&mut r, &mut g, &mut b]);
+    pansharpen_hpm_strip(
+        [&[1.0]; 3],
+        None,
+        &[2.0; 9],
+        (1, 1, 1),
+        &hpm,
+        [&mut r, &mut g, &mut b],
+    );
     assert_eq!([r, g, b], [[1.0]; 3]);
 }
 
@@ -38,7 +53,11 @@ fn synthetic_2x_pansharpening_recovers_sharp_edges_and_nan_mask() {
     let mut pan = vec![0.0f32; w * h];
     for y in 0..h {
         for x in 0..w {
-            let edge = if ((x / 4) + (y / 4)) % 2 == 0 { 1.0 } else { 0.45 };
+            let edge = if ((x / 4) + (y / 4)) % 2 == 0 {
+                1.0
+            } else {
+                0.45
+            };
             let fine = 1.0 + 0.35 * ((x as f32) * 0.7).sin() * ((y as f32) * 0.55).cos();
             let base = 4000.0 * edge * fine + 1200.0;
             // Distinct consistent color chroma [1.2, 1.0, 0.8]
@@ -56,7 +75,11 @@ fn synthetic_2x_pansharpening_recovers_sharp_edges_and_nan_mask() {
     // Degrade to 30m (2x2 box average) and bilinearly upsample back to 15m grid.
     let mw = w / 2;
     let mh = h / 2;
-    let mut ms30 = [vec![0.0f32; mw * mh], vec![0.0f32; mw * mh], vec![0.0f32; mw * mh]];
+    let mut ms30 = [
+        vec![0.0f32; mw * mh],
+        vec![0.0f32; mw * mh],
+        vec![0.0f32; mw * mh],
+    ];
     for my in 0..mh {
         for mx in 0..mw {
             for (c, gt) in [&gt_r, &gt_g, &gt_b].iter().enumerate() {
@@ -94,9 +117,17 @@ fn synthetic_2x_pansharpening_recovers_sharp_edges_and_nan_mask() {
     }
     let psnr_ms = psnr_u16(&up_r, &gt_r, 8000.0);
 
-    for method in [PansharpenMethod::Brovey, PansharpenMethod::Ihs, PansharpenMethod::Weighted] {
+    for method in [
+        PansharpenMethod::Brovey,
+        PansharpenMethod::Ihs,
+        PansharpenMethod::Weighted,
+    ] {
         let params = PansharpenParams::from_weights(method, None, false).unwrap();
-        let (mut or, mut og, mut ob) = (vec![0.0f32; w * h], vec![0.0f32; w * h], vec![0.0f32; w * h]);
+        let (mut or, mut og, mut ob) = (
+            vec![0.0f32; w * h],
+            vec![0.0f32; w * h],
+            vec![0.0f32; w * h],
+        );
         pansharpen_scanline(
             [&up_r, &up_g, &up_b],
             Some(&[]),
@@ -113,7 +144,10 @@ fn synthetic_2x_pansharpening_recovers_sharp_edges_and_nan_mask() {
 
     // Conjunctive NaN mask + near-zero I guard + 5-band negative NIR weight.
     let p_zero = PansharpenParams::default();
-    assert_eq!(pansharpen_pixel(0.0, 0.0, 0.0, None, 100.0, &p_zero), [0.0, 0.0, 0.0]);
+    assert_eq!(
+        pansharpen_pixel(0.0, 0.0, 0.0, None, 100.0, &p_zero),
+        [0.0, 0.0, 0.0]
+    );
     assert!(pansharpen_pixel(1.0, 2.0, f32::NAN, None, 5.0, &p_zero)[0].is_nan());
     assert!(pansharpen_pixel(1.0, 2.0, 3.0, None, f32::NAN, &p_zero)[0].is_nan());
 
@@ -167,7 +201,11 @@ fn hpm_preserves_2x_4x_spectral_ratios_and_is_seamless_and_shadow_safe() {
         // Downsample MS by `factor` and bilinearly upsample back to core `w x h`.
         let mw = w / factor;
         let mh = h / factor;
-        let mut ms = [vec![0.0f32; mw * mh], vec![0.0f32; mw * mh], vec![0.0f32; mw * mh]];
+        let mut ms = [
+            vec![0.0f32; mw * mh],
+            vec![0.0f32; mw * mh],
+            vec![0.0f32; mw * mh],
+        ];
         let norm = 1.0 / ((factor * factor) as f32);
         for my in 0..mh {
             for mx in 0..mw {
@@ -240,7 +278,10 @@ fn hpm_preserves_2x_4x_spectral_ratios_and_is_seamless_and_shadow_safe() {
             }
         }
         let p = psnr_u16(&core_hpm_g, &core_gt_g, 6000.0);
-        assert!(p > 35.0, "factor={factor}: expected HPM PSNR > 35 dB, got {p:.2}");
+        assert!(
+            p > 35.0,
+            "factor={factor}: expected HPM PSNR > 35 dB, got {p:.2}"
+        );
 
         // Strip-seam test: 2 strips of 32 rows each with halo collar must match full-frame 100%.
         let sh = h / 2;
@@ -249,7 +290,11 @@ fn hpm_preserves_2x_4x_spectral_ratios_and_is_seamless_and_shadow_safe() {
             let s_off = y0 * w;
             let p_off = y0 * pw;
             let p_len = (sh + 2 * halo) * pw;
-            let (mut sr, mut sg, mut sb) = (vec![0.0f32; w * sh], vec![0.0f32; w * sh], vec![0.0f32; w * sh]);
+            let (mut sr, mut sg, mut sb) = (
+                vec![0.0f32; w * sh],
+                vec![0.0f32; w * sh],
+                vec![0.0f32; w * sh],
+            );
             pansharpen_hpm_strip(
                 [
                     &up_r[s_off..s_off + w * sh],
@@ -288,7 +333,11 @@ fn hpm_preserves_2x_4x_spectral_ratios_and_is_seamless_and_shadow_safe() {
     let ms_r = vec![0.1f32; w * h];
     let ms_g = vec![0.1f32; w * h];
     let ms_b = vec![0.1f32; w * h];
-    let (mut or, mut og, mut ob) = (vec![0.0f32; w * h], vec![0.0f32; w * h], vec![0.0f32; w * h]);
+    let (mut or, mut og, mut ob) = (
+        vec![0.0f32; w * h],
+        vec![0.0f32; w * h],
+        vec![0.0f32; w * h],
+    );
     pansharpen_hpm_strip(
         [&ms_r, &ms_g, &ms_b],
         None,
@@ -297,7 +346,11 @@ fn hpm_preserves_2x_4x_spectral_ratios_and_is_seamless_and_shadow_safe() {
         &params,
         [&mut or, &mut og, &mut ob],
     );
-    assert!(or[4] <= 0.1 * 4.0 + 1e-5 && or[4].is_finite(), "shadow blowout: {}", or[4]);
+    assert!(
+        or[4] <= 0.1 * 4.0 + 1e-5 && or[4].is_finite(),
+        "shadow blowout: {}",
+        or[4]
+    );
 
     // Zero-radiance neighborhood returns unmodulated MS (matching Brovey).
     let pan_zero = vec![0.0f32; pw * ph];
@@ -323,6 +376,9 @@ fn hpm_preserves_2x_4x_spectral_ratios_and_is_seamless_and_shadow_safe() {
         &params,
         [&mut or, &mut og, &mut ob],
     );
-    assert!((or[0] - 0.1).abs() < 1e-5, "valid pixel next to NaN neighbor should normalize over valid neighbors");
+    assert!(
+        (or[0] - 0.1).abs() < 1e-5,
+        "valid pixel next to NaN neighbor should normalize over valid neighbors"
+    );
     assert!(or[8].is_nan(), "NaN center PAN must yield conjunctive NaN");
 }

@@ -10,7 +10,7 @@
 use crate::common;
 use std::sync::Arc;
 
-use mini_parquet::fixture::{
+use cogzilla_catalog::parquet_fixture::fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
 use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
@@ -36,7 +36,7 @@ where
 }
 
 fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
-    mini_parquet::writer::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
+    cogzilla_catalog::parquet_fixture::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
 }
 
 fn req_f64_page(vals: &[f64]) -> (Vec<u8>, usize, usize) {

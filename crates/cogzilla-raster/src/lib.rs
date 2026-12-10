@@ -18,7 +18,7 @@
 //! | Work with bounding boxes, sizes, windows, ranges, bands, and CRS tags | [`Bounds`], [`Size`], [`PixelWindow`], [`ValueRange`], [`ByteRange`], [`BandIndex`], [`Crs`], [`bboxes_intersect`] |
 //! | Convert Web Mercator (`EPSG:3857`) tiles & coordinates | [`TileCoord`], [`tile_bounds_3857`], [`tile_ground_dxy_3857`], [`lonlat_deg_to_mercator`], [`lonlat_deg_to_mercator_checked`], [`mercator_to_lonlat_deg`] |
 //! | Store 64-byte SIMD-aligned decoded raster tiles & checked samples | [`AlignedF32Slab`], [`BandData`], [`BandData::sample`], [`BandValidity`], [`Sample`], [`SampleValue`], [`DecodedBand`], [`DecodedTile`], [`BlockStats`] |
-//! | Carry GeoTIFF GeoKeys, GCP polynomials, RPCs, and geographic EPSG checks | [`GeoKeys`], [`GcpPoly`], [`GcpFit`], [`fit_gcps`], [`RpcCoeffs`], [`is_geographic_epsg`], [`WGS84_LIKE_GCS`] |
+//! | Carry GeoTIFF GeoKeys, GCP polynomials, RPCs, and geographic EPSG checks | [`GeoKeys`], [`GcpPoly`], [`GcpFit`], [`fit_gcps`], [`RpcCoeffs`], [`is_geographic_epsg`] |
 //! | Select DEM terrain, curvature, and openness modes | [`DemAlgorithm`], [`CurvatureKind`], [`OpennessKind`] |
 //! | Configure SAR, speckle, pansharpen, and temporal ops | [`ComplexMode`], [`SpeckleAlgorithm`], [`PansharpenMethod`], [`PansharpenParams`], [`TemporalOp`] |
 //! | Normalize validity masks, exact integer conversions, & inspect `.npy` headers | [`is_valid_mask_sample`], [`retype_value_with_mask`], [`exact_i64_from_f64`], [`exact_u64_from_f64`], [`f32_npy_shape`] |
@@ -45,8 +45,8 @@
 //! assert_eq!(dtype, SampleType::Uint16);
 //! assert_eq!(dtype.bytes_per_sample(), 2);
 //!
-//! let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z: 0, x: 0, y: 0 });
-//! assert!(min_x < max_x && min_y < max_y);
+//! let world = tile_bounds_3857(TileCoord::new(0, 0, 0));
+//! assert!(world.min_x < world.max_x && world.min_y < world.max_y);
 //!
 //! let band = BandData::U16 {
 //!     data: vec![10, 0, 25].into_boxed_slice(),
@@ -80,11 +80,9 @@ pub mod temporal;
 pub mod vocab;
 pub mod wkb;
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
-pub use georef::{
-    GcpFit, GcpPoly, GeoKeys, RpcCoeffs, WGS84_LIKE_GCS, fit_gcps, is_geographic_epsg,
-};
+pub use georef::{GcpFit, GcpPoly, GeoKeyError, GeoKeys, RpcCoeffs, fit_gcps, is_geographic_epsg};
 pub use mercator::{
-    ORIGIN_SHIFT, TileCoord, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, lonlat_deg_to_mercator,
+    MAX_TILE_ZOOM, ORIGIN_SHIFT, XyzTile, TileCoord, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, lonlat_deg_to_mercator,
     lonlat_deg_to_mercator_checked, mercator_cos_lat, mercator_to_lonlat_deg,
     mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
 };
@@ -311,7 +309,7 @@ pub fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
 }
 
-pub use pure_proj::ParseEnumError;
+pub use vocab::ParseEnumError;
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -673,7 +671,10 @@ impl std::str::FromStr for ComplexMode {
     }
 }
 
-pub use pure_proj::{Affine2D, DEFAULT_SUBPIXEL_TOLERANCE};
+pub use pure_proj::Affine2D;
+
+/// Default sub-pixel tolerance for [`Affine2D::matches_grid`] / [`Affine2D::same_basis`].
+pub const DEFAULT_SUBPIXEL_TOLERANCE: f64 = Affine2D::DEFAULT_SUBPIXEL_TOLERANCE;
 
 #[cfg(test)]
 mod tests;

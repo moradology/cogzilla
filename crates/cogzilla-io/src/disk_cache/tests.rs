@@ -62,7 +62,11 @@ fn lru_eviction_enforces_byte_cap() {
     }
     let st = c.stats();
     assert!(st.bytes_used <= 450, "bytes_used={} > 450", st.bytes_used);
-    assert!(st.evictions >= 6, "expected >= 6 evictions, got {}", st.evictions);
+    assert!(
+        st.evictions >= 6,
+        "expected >= 6 evictions, got {}",
+        st.evictions
+    );
     // Most recent entries must survive
     assert!(c.get_sync("s3://bucket/b.tif", 0, 9).is_some());
     // Audit #66 #8: clear() removes all disk files and resets bytes_used
@@ -106,10 +110,15 @@ fn flush_drains_queued_async_writes_to_disk() {
     for i in 0..16u32 {
         let key = DiskBlockCache::key_bytes("s3://bucket/flushed.tif", 0, i);
         let path = c.entry_path(key);
-        assert!(path.exists(), "expected flushed file for tile {i} at {path:?}");
+        assert!(
+            path.exists(),
+            "expected flushed file for tile {i} at {path:?}"
+        );
         let expected = format!("block-payload-{i:02}");
         assert_eq!(
-            c.get_sync("s3://bucket/flushed.tif", 0, i).unwrap().as_ref(),
+            c.get_sync("s3://bucket/flushed.tif", 0, i)
+                .unwrap()
+                .as_ref(),
             expected.as_bytes()
         );
     }
@@ -119,7 +128,9 @@ fn flush_drains_queued_async_writes_to_disk() {
     for i in 0..16u32 {
         let expected = format!("block-payload-{i:02}");
         assert_eq!(
-            c2.get_sync("s3://bucket/flushed.tif", 0, i).unwrap().as_ref(),
+            c2.get_sync("s3://bucket/flushed.tif", 0, i)
+                .unwrap()
+                .as_ref(),
             expected.as_bytes()
         );
     }
@@ -201,7 +212,11 @@ fn corrupt_headers_external_deletion_and_scan_existing_cleanup() {
     let p3 = c.entry_path(k3);
     fs::remove_file(&p3).unwrap();
     assert!(c.get_sync("s3://b/c.tif", 0, 3).is_none());
-    assert_eq!(c.stats().read_errors, 2, "NotFound must not increment read_errors");
+    assert_eq!(
+        c.stats().read_errors,
+        2,
+        "NotFound must not increment read_errors"
+    );
     assert_eq!(c.entry_count(), 0);
     assert_eq!(c.stats().bytes_used, 0);
 
@@ -220,7 +235,10 @@ fn corrupt_headers_external_deletion_and_scan_existing_cleanup() {
 
     // Reopen with cap=60 bytes (each entry is 48 bytes -> must evict at least 1).
     let c2 = DiskBlockCache::open(&dir, 60).unwrap();
-    assert!(!tmp_file.exists(), "stale .tmp.* file must be cleaned on open");
+    assert!(
+        !tmp_file.exists(),
+        "stale .tmp.* file must be cleaned on open"
+    );
     assert!(junk_file.exists(), "unrelated files must not be deleted");
     assert_eq!(c2.entry_count(), 1);
     assert!(c2.stats().bytes_used <= 60);
@@ -265,8 +283,14 @@ fn sibling_open_preserves_live_temp_and_publish_remove_race_keeps_budget_exact_1
     fs::write(&stale_tmp, b"abandoned").unwrap();
 
     let c2 = DiskBlockCache::open(&dir, 64 * 1024).unwrap();
-    assert!(live_tmp.exists(), "live sibling temp file must not be unlinked on open");
-    assert!(!stale_tmp.exists(), "dead-instance temp file must be swept on open");
+    assert!(
+        live_tmp.exists(),
+        "live sibling temp file must not be unlinked on open"
+    );
+    assert!(
+        !stale_tmp.exists(),
+        "dead-instance temp file must be swept on open"
+    );
     let _ = fs::remove_file(&live_tmp);
     drop(c2);
 

@@ -151,8 +151,9 @@ fn geojson_value_and_seq_parsing_and_bbox_filter() {
 #[tokio::test]
 async fn geoparquet_zones_rejects_20000_deep_schema_with_invalid_zone_and_stays_alive() {
     use cogzilla_io::MemoryByteStore;
-    use mini_parquet::compact::{CompactType, CompactWriter};
-    use mini_parquet::{CompressionCodec, PARQUET_MAGIC, PhysicalType, Repetition};
+    use crate::parquet_fixture::thrift::{CompactType, CompactWriter};
+    use crate::parquet_fixture::PARQUET_MAGIC;
+    use mini_parquet::{CompressionCodec, PhysicalType, Repetition};
 
     use crate::zones_parquet::test_parquet_builder::{
         GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,

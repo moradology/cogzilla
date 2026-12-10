@@ -65,7 +65,9 @@ fn require_fixture(rel: &str) -> Option<PathBuf> {
         Some("true" | "1" | "TRUE")
     );
     let allow_missing = matches!(
-        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES").ok().as_deref(),
+        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES")
+            .ok()
+            .as_deref(),
         Some("true" | "1" | "TRUE")
     );
     if is_ci && !allow_missing {
@@ -162,7 +164,11 @@ async fn singleflight_open_uri_and_midflight_cancellation_never_deadlock() {
         tiny_store.cache.exact_ready_bytes(),
         "current_bytes drifted from actual Ready bytes in map"
     );
-    assert_eq!(tiny_store.cache.in_flight_count(), 0, "leaked InFlight entries");
+    assert_eq!(
+        tiny_store.cache.in_flight_count(),
+        0,
+        "leaked InFlight entries"
+    );
 }
 
 fn make_test_tile(floats: usize, val: f32) -> Arc<cogzilla_codec::DecodedTile> {
@@ -200,7 +206,9 @@ async fn cache_thundering_herd_stays_bounded_and_exact() {
     for t in 0..64u32 {
         let c = cache.clone();
         tasks.push(tokio::spawn(async move {
-            let mut rng = (t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+            let mut rng = (t as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(1);
             for step in 0..250u32 {
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
@@ -231,11 +239,12 @@ async fn cache_thundering_herd_stays_bounded_and_exact() {
                         tokio::pin!(fut);
                         fut.as_mut().enable();
                         if let Some(Err(live)) = c.peek_state(&key)
-                            && Arc::ptr_eq(&notify, &live) {
-                                tokio::time::timeout(Duration::from_secs(2), fut)
-                                    .await
-                                    .expect("singleflight waiter deadlocked!");
-                            }
+                            && Arc::ptr_eq(&notify, &live)
+                        {
+                            tokio::time::timeout(Duration::from_secs(2), fut)
+                                .await
+                                .expect("singleflight waiter deadlocked!");
+                        }
                     }
                 }
             }
@@ -391,7 +400,9 @@ async fn flaky_remote_singleflight_and_aborts_never_deadlock() {
     let (srv, _) = spawn_range_server(bytes, None, |_, n| async move {
         tokio::time::sleep(Duration::from_millis(8)).await;
         // Succeed on header (n == 0), then fail requests 1..=6 with 500s
-        (1..=6).contains(&n).then(|| MockResponse::status(500, b"boom"))
+        (1..=6)
+            .contains(&n)
+            .then(|| MockResponse::status(500, b"boom"))
     })
     .await;
 
@@ -431,7 +442,10 @@ async fn flaky_remote_singleflight_and_aborts_never_deadlock() {
         }
     }
     // After transient failures pass, a clean fetch must succeed and leave 0 leaked InFlight slots
-    let clean = store.get_blocks(&cog, 0, &[Some(0), Some(1)]).await.unwrap();
+    let clean = store
+        .get_blocks(&cog, 0, &[Some(0), Some(1)])
+        .await
+        .unwrap();
     assert!(clean[0].is_some() && clean[1].is_some());
     assert!(store.cache.current_bytes() <= 4 * 1024 * 1024);
     assert_eq!(store.cache.current_bytes(), store.cache.exact_ready_bytes());
@@ -580,7 +594,10 @@ async fn disk_cache_serves_ram_misses_with_zero_remote_requests() {
     let store = Arc::new(CogStore::new(16 * 1024 * 1024).with_disk_cache(dc.clone()));
 
     let cog = store.open_uri(&url).await.unwrap();
-    let first = store.get_blocks(&cog, 0, &[Some(0), Some(1), Some(2)]).await.unwrap();
+    let first = store
+        .get_blocks(&cog, 0, &[Some(0), Some(1), Some(2)])
+        .await
+        .unwrap();
     assert!(first.iter().all(|b| b.is_some()));
 
     // Wait for the non-blocking background writer to flush and index all 3 blocks.
@@ -604,7 +621,10 @@ async fn disk_cache_serves_ram_misses_with_zero_remote_requests() {
     store.raw_cache.clear();
 
     // Re-fetch the exact same 3 blocks -> must be served 100% from disk with 0 HTTP requests!
-    let second = store.get_blocks(&cog, 0, &[Some(0), Some(1), Some(2)]).await.unwrap();
+    let second = store
+        .get_blocks(&cog, 0, &[Some(0), Some(1), Some(2)])
+        .await
+        .unwrap();
     assert_eq!(
         reqs.load(Ordering::Relaxed),
         reqs_after_first,
@@ -612,8 +632,14 @@ async fn disk_cache_serves_ram_misses_with_zero_remote_requests() {
     );
     assert_eq!(dc.stats().hits, 3);
     for i in 0..3 {
-        let a = first[i].as_ref().unwrap().bands[0].data.as_f32_slice().unwrap();
-        let b = second[i].as_ref().unwrap().bands[0].data.as_f32_slice().unwrap();
+        let a = first[i].as_ref().unwrap().bands[0]
+            .data
+            .as_f32_slice()
+            .unwrap();
+        let b = second[i].as_ref().unwrap().bands[0]
+            .data
+            .as_f32_slice()
+            .unwrap();
         assert_eq!(a.len(), b.len());
         assert_eq!(a[0].to_bits(), b[0].to_bits());
         assert_eq!(a[a.len() - 1].to_bits(), b[b.len() - 1].to_bits());
@@ -678,8 +704,16 @@ async fn invalidate_uri_never_deadlocks_inflight_open_waiters_and_revalidate_ret
 
     // 2. revalidate_remote must retry the transient 503 and succeed on 304.
     let validator = cog.remote_validator().expect("ETag validator present");
-    let unchanged = cog.source().unwrap().revalidate_remote(validator).await.unwrap();
-    assert!(unchanged, "expected revalidate_remote to retry 503 and return Ok(true) on 304");
+    let unchanged = cog
+        .source()
+        .unwrap()
+        .revalidate_remote(validator)
+        .await
+        .unwrap();
+    assert!(
+        unchanged,
+        "expected revalidate_remote to retry 503 and return Ok(true) on 304"
+    );
     assert_eq!(reval_hits.load(Ordering::Relaxed), 2);
 
     // 3. clear_open_uris must evict Ready entries and bump invalidation_epoch.

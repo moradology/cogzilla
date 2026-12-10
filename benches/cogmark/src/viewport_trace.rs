@@ -47,15 +47,11 @@ fn objects(kind: &str) -> Objects {
     const SIZE: u32 = 2048;
     let [w, s, e, n] = fixtures::BOUNDS;
     let (epsg, affine) = if kind == "rotated-utm" {
-        let tile = TileCoord {
-            z: 12,
-            x: 657,
-            y: 1582,
-        };
-        let (w, _, e, n) = cogzilla_proj::tile_bounds_3857(tile);
+        let tile = TileCoord::new(12, 657, 1582);
+        let [w, _, e, n] = cogzilla_proj::tile_bounds_3857(tile).to_array();
         let crs = cogzilla_proj::CrsModel::from_epsg(32610).expect("UTM zone 10");
-        let (x, y) = crs.from_3857(w, n);
-        let (x2, _) = crs.from_3857(w + 10. * (e - w), n);
+        let (x, y) = cogzilla_proj::tiles::from_3857(&crs, w, n);
+        let (x2, _) = cogzilla_proj::tiles::from_3857(&crs, w + 10. * (e - w), n);
         let scale = (x2 - x) / f64::from(SIZE);
         (
             32610,
@@ -253,20 +249,12 @@ async fn trace<R: DatasetReader + 'static>(
         let arrivals = if sparse { &[0][..] } else { &ORDER[..] };
         for (i, &idx) in arrivals.iter().enumerate() {
             let mut tile = if kind == "rotated-utm" {
-                TileCoord {
-                    z: 12,
-                    x: 657 + x - 16,
-                    y: 1582 + y - 10,
-                }
+                TileCoord::new(12, 657 + x - 16, 1582 + y - 10)
             } else {
-                TileCoord { z: 5, x, y }
+                TileCoord::new(5, x, y)
             };
             if cancelled {
-                tile = TileCoord {
-                    z: tile.z + 1,
-                    x: tile.x * 2,
-                    y: tile.y * 2,
-                };
+                tile = TileCoord::new(tile.z + 1, tile.x * 2, tile.y * 2);
             }
             tile.x += idx % 4;
             tile.y += idx / 4;
@@ -528,13 +516,9 @@ mod tests {
             }
             let ctx = Arc::new(TilerContext::new(store, 8 << 20));
             let coord = if kind == "rotated-utm" {
-                TileCoord {
-                    z: 12,
-                    x: 659,
-                    y: 1584,
-                }
+                TileCoord::new(12, 659, 1584)
             } else {
-                TileCoord { z: 5, x: 18, y: 12 }
+                TileCoord::new(5, 18, 12)
             };
             let mut req = fixtures::tile(coord, 256, ResampleMode::Nearest);
             req.plan.format = TilerOutputFormat::Raster(OutputFormat::RawF32);

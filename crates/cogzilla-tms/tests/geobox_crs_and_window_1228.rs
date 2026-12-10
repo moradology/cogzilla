@@ -63,6 +63,6 @@ fn tile_and_bbox_grids_keep_their_crs() {
     ));
 
     let wrapped = Bounds::new(170., -10., -170., 10.);
-    let grid = GeoBox::from_bounds(wrapped, CrsModel::Geographic, Size::square(20)).unwrap();
+    let grid = GeoBox::from_bounds(wrapped, CrsModel::WGS84, Size::square(20)).unwrap();
     assert_eq!(grid.pixel_center(19, 0), (189.5, 9.5));
 }

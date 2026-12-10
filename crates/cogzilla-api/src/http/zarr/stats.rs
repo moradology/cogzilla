@@ -31,7 +31,7 @@ use super::ServerZarrReader;
 
 fn parse_coord_crs_opt(code: Option<u16>) -> Result<Option<CrsModel>, ZarrError> {
     code.map(|c| {
-        CrsModel::from_epsg(c).map_err(|e| ZarrError::UnsupportedCrs {
+        CrsModel::from_epsg(u32::from(c)).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{c}"),
             detail: e.to_string(),
         })

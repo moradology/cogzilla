@@ -13,7 +13,11 @@ struct DictionaryCursor {
 
 impl DictionaryCursor {
     fn reset() -> Self {
-        Self { next_code: FIRST_CODE, code_bits: 9, max_code: (1 << 9) - 1 }
+        Self {
+            next_code: FIRST_CODE,
+            code_bits: 9,
+            max_code: (1 << 9) - 1,
+        }
     }
 
     #[inline(always)]
@@ -331,9 +335,12 @@ impl LzwDecoder {
         }
 
         // Tail loop (last <= 8 input bytes or last <= 16 output bytes)
-        while bit_pos + (cursor.code_bits as usize) <= src_bits && (!allow_prefix || out_pos < out_len) {
+        while bit_pos + (cursor.code_bits as usize) <= src_bits
+            && (!allow_prefix || out_pos < out_len)
+        {
             // SAFETY: `src_ptr` is valid for `src_len` bytes and `cursor.code_bits` is in `9..=12`.
-            let Some(code) = (unsafe { read_code_slow(src_ptr, src_len, &mut bit_pos, cursor.code_bits) })
+            let Some(code) =
+                (unsafe { read_code_slow(src_ptr, src_len, &mut bit_pos, cursor.code_bits) })
             else {
                 break;
             };

@@ -7,24 +7,44 @@ fn scalar_plane_halo_edges() {
         radius_m: None,
         normalize: false,
     };
-    let g0 = DemPlaneGrid { w: 2, h: 1, halo: 0, dx_m: 1.0, dy_m: 1.0 };
+    let g0 = DemPlaneGrid {
+        w: 2,
+        h: 1,
+        halo: 0,
+        dx_m: 1.0,
+        dy_m: 1.0,
+    };
     let out_h0 = eval_dem_scalar_plane(&[2.0, 8.0], g0, alg);
     assert_eq!(out_h0, vec![-6.0, 6.0]);
 
-    let g1 = DemPlaneGrid { w: 2, h: 1, halo: 1, dx_m: 1.0, dy_m: 1.0 };
+    let g1 = DemPlaneGrid {
+        w: 2,
+        h: 1,
+        halo: 1,
+        dx_m: 1.0,
+        dy_m: 1.0,
+    };
     let nan_border = [
-        f32::NAN, f32::NAN, f32::NAN, f32::NAN,
-        f32::NAN, 2.0,      8.0,      f32::NAN,
-        f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        2.0,
+        8.0,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
     ];
     assert_eq!(eval_dem_scalar_plane(&nan_border, g1, alg), out_h0);
 
-    let zero_border = [
-        0.0, 0.0, 0.0, 0.0,
-        0.0, 2.0, 8.0, 0.0,
-        0.0, 0.0, 0.0, 0.0,
-    ];
-    assert_eq!(eval_dem_scalar_plane(&zero_border, g1, alg), vec![1.0, 7.75]);
+    let zero_border = [0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    assert_eq!(
+        eval_dem_scalar_plane(&zero_border, g1, alg),
+        vec![1.0, 7.75]
+    );
 }
 
 #[test]
@@ -56,7 +76,13 @@ fn windowed_tpi_resolves_radius_and_preserves_halo() {
             normalize,
         };
         for (halo, want) in expected.into_iter().enumerate() {
-            let grid = DemPlaneGrid { w: 1, h: 1, halo, dx_m: 2.0, dy_m: 6.0 };
+            let grid = DemPlaneGrid {
+                w: 1,
+                h: 1,
+                halo,
+                dx_m: 2.0,
+                dy_m: 6.0,
+            };
             let got = eval_dem_scalar_plane(&make_rings(halo), grid, alg);
             assert!(
                 (got[0] - want).abs() < 1e-5,
@@ -78,8 +104,14 @@ fn shaded_relief_plane_dispatch() {
             padded[pr * rw + pc] = 500.0;
         }
     }
-    let grid = DemPlaneGrid { w, h, halo, dx_m: 10.0, dy_m: 10.0 };
-    let lut_rgb = &crate::colormap::ColormapName::Terrain.lut().rgb;
+    let grid = DemPlaneGrid {
+        w,
+        h,
+        halo,
+        dx_m: 10.0,
+        dy_m: 10.0,
+    };
+    let lut_rgb = crate::colormap::ColormapName::Terrain.lut().rgb();
     let make_sr = |cast_shadows| DemAlgorithm::ShadedRelief {
         azimuth_deg: 90.0,
         altitude_deg: 25.0,
@@ -100,29 +132,59 @@ fn shaded_relief_plane_dispatch() {
     };
     let cross_px = eval_shaded_relief_plane(&padded, grid, style_cross);
     let cross_rgba = eval_shaded_relief_plane_rgba(&padded, grid, style_cross);
-    assert_eq!(cross_rgba, cross_px.iter().flatten().copied().collect::<Vec<u8>>());
+    assert_eq!(
+        cross_rgba,
+        cross_px.iter().flatten().copied().collect::<Vec<u8>>()
+    );
 
     let (cr, cc) = (1usize, 1usize);
-    let (r0, r1, r2, c) = ((cr + halo - 1) * rw, (cr + halo) * rw, (cr + halo + 1) * rw, cc + halo);
+    let (r0, r1, r2, c) = (
+        (cr + halo - 1) * rw,
+        (cr + halo) * rw,
+        (cr + halo + 1) * rw,
+        cc + halo,
+    );
     let want_center = eval_shaded_relief_pixel(
-        [padded[r0 + c], padded[r1 + c - 1], padded[r1 + c], padded[r1 + c + 1], padded[r2 + c]],
+        [
+            padded[r0 + c],
+            padded[r1 + c - 1],
+            padded[r1 + c],
+            padded[r1 + c + 1],
+            padded[r2 + c],
+        ],
         style_cross,
     );
     assert_eq!(cross_px[cr * w + cc], want_center);
 
     let horizon_alg = make_sr(true);
-    let style_horizon = ShadedReliefStyle { alg: horizon_alg, ..style_cross };
+    let style_horizon = ShadedReliefStyle {
+        alg: horizon_alg,
+        ..style_cross
+    };
     let horiz_px = eval_shaded_relief_plane(&padded, grid, style_horizon);
     let horiz_rgba = eval_shaded_relief_plane_rgba(&padded, grid, style_horizon);
-    assert_eq!(horiz_rgba, horiz_px.iter().flatten().copied().collect::<Vec<u8>>());
+    assert_eq!(
+        horiz_rgba,
+        horiz_px.iter().flatten().copied().collect::<Vec<u8>>()
+    );
     let want_horiz = super::super::horizon::eval_shaded_relief_horizon_plane(
         &padded,
-        super::super::horizon::HorizonPlaneGrid { w, h, halo, dx_m: 10.0, dy_m: 10.0 },
+        super::super::horizon::HorizonPlaneGrid {
+            w,
+            h,
+            halo,
+            dx_m: 10.0,
+            dy_m: 10.0,
+        },
         style_horizon,
         true,
     );
     assert_eq!(horiz_px, want_horiz);
-    assert_ne!(horiz_px[cr * w + cc], cross_px[cr * w + cc], "ridge should cast shadow on center");
+    assert_ne!(
+        horiz_px[cr * w + cc],
+        cross_px[cr * w + cc],
+        "ridge should cast shadow on center"
+    );
 
     let shadow_alg = DemAlgorithm::Shadows {
         azimuth_deg: 90.0,
@@ -132,9 +194,8 @@ fn shaded_relief_plane_dispatch() {
         penumbra_deg: 0.0,
     };
     let scalar_shadows = eval_dem_scalar_plane(&padded, grid, shadow_alg);
-    let direct_shadows = super::super::horizon::eval_horizon_plane(
-        &padded, w, h, halo, 10.0, 10.0, shadow_alg,
-    );
+    let direct_shadows =
+        super::super::horizon::eval_horizon_plane(&padded, w, h, halo, 10.0, 10.0, shadow_alg);
     assert_eq!(scalar_shadows, direct_shadows);
 }
 
@@ -143,22 +204,38 @@ fn terrain_plane_alpha_and_nodata() {
     let elev = [0.0f32, 0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
     let alpha = [73u8, 0, 255, 255, 255];
 
-    let alg_clear = DemAlgorithm::TerrainRgb { nodata_height: None };
+    let alg_clear = DemAlgorithm::TerrainRgb {
+        nodata_height: None,
+    };
     let mut rgba = vec![0xAAu8; elev.len() * 4];
-    write_terrain_plane_rgba(&mut rgba, &elev, Some(&alpha), alg_clear, terrain_missing_rgba(alg_clear));
+    write_terrain_plane_rgba(
+        &mut rgba,
+        &elev,
+        Some(&alpha),
+        alg_clear,
+        terrain_missing_rgba(alg_clear),
+    );
     assert_eq!(&rgba[0..4], &[1, 134, 160, 73]);
     for i in 1..elev.len() {
         assert_eq!(&rgba[i * 4..i * 4 + 4], &[0, 0, 0, 0]);
     }
 
     let miss_f32 = terrain_missing_planes(alg_clear);
-    assert_eq!(terrain_sample_f32(alg_clear, elev[0], alpha[0], miss_f32), [1.0, 134.0, 160.0]);
+    assert_eq!(
+        terrain_sample_f32(alg_clear, elev[0], alpha[0], miss_f32),
+        [1.0, 134.0, 160.0]
+    );
     for i in 1..elev.len() {
         let s = terrain_sample_f32(alg_clear, elev[i], alpha[i], miss_f32);
-        assert!(s.iter().all(|v| v.is_nan()), "pixel {i} expected all NaN, got {s:?}");
+        assert!(
+            s.iter().all(|v| v.is_nan()),
+            "pixel {i} expected all NaN, got {s:?}"
+        );
     }
 
-    let alg_fill = DemAlgorithm::TerrainRgb { nodata_height: Some(-9999.0) };
+    let alg_fill = DemAlgorithm::TerrainRgb {
+        nodata_height: Some(-9999.0),
+    };
     let fill_rgba = terrain_missing_rgba(alg_fill);
     assert_eq!(fill_rgba, [0, 0, 10, 255]);
     write_terrain_plane_rgba(&mut rgba, &elev, Some(&alpha), alg_fill, fill_rgba);
@@ -168,9 +245,15 @@ fn terrain_plane_alpha_and_nodata() {
     }
 
     let fill_f32 = terrain_missing_planes(alg_fill);
-    assert_eq!(terrain_sample_f32(alg_fill, elev[0], alpha[0], fill_f32), [1.0, 134.0, 160.0]);
+    assert_eq!(
+        terrain_sample_f32(alg_fill, elev[0], alpha[0], fill_f32),
+        [1.0, 134.0, 160.0]
+    );
     for i in 1..elev.len() {
-        assert_eq!(terrain_sample_f32(alg_fill, elev[i], alpha[i], fill_f32), [0.0, 0.0, 10.0]);
+        assert_eq!(
+            terrain_sample_f32(alg_fill, elev[i], alpha[i], fill_f32),
+            [0.0, 0.0, 10.0]
+        );
     }
 
     // Allocating wrapper with absent alpha: valid pixels get alpha 255, missing get fill.

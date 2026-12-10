@@ -26,7 +26,12 @@ fn parse_cog_big_endian_classic_and_bigtiff_decode_blocks() {
         (TAG_STRIP_OFFSETS, TYPE_LONG, 1, pixel_off),
         (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1 << 16),
         (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 2),
-        (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, (u16_pixels.len() * 2) as u32),
+        (
+            TAG_STRIP_BYTE_COUNTS,
+            TYPE_LONG,
+            1,
+            (u16_pixels.len() * 2) as u32,
+        ),
         (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 1 << 16),
         (TAG_GDAL_NODATA, TYPE_ASCII, 2, nodata_inline),
     ];
@@ -45,7 +50,10 @@ fn parse_cog_big_endian_classic_and_bigtiff_decode_blocks() {
     let idx = parse_cog(&be_classic).expect("parse BE classic TIFF");
     assert_eq!(idx.byte_order, ByteOrder::Big);
     assert!(!idx.is_bigtiff);
-    assert_eq!(idx.typed_nodata(SampleType::Uint16), Some(SampleValue::U16(0)));
+    assert_eq!(
+        idx.typed_nodata(SampleType::Uint16),
+        Some(SampleValue::U16(0))
+    );
     let blk = idx
         .block(0, (0, 0), BandIndex::new(1).unwrap())
         .unwrap()
@@ -78,7 +86,12 @@ fn parse_cog_big_endian_classic_and_bigtiff_decode_blocks() {
         (TAG_STRIP_OFFSETS, TYPE_LONG8, 1, big_pixel_off),
         (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1u64 << 48),
         (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 2u64 << 32),
-        (TAG_STRIP_BYTE_COUNTS, TYPE_LONG8, 1, (f32_pixels.len() * 4) as u64),
+        (
+            TAG_STRIP_BYTE_COUNTS,
+            TYPE_LONG8,
+            1,
+            (f32_pixels.len() * 4) as u64,
+        ),
         (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 3u64 << 48),
         (TAG_GDAL_NODATA, TYPE_ASCII, 6, nodata_big),
     ];
@@ -118,11 +131,7 @@ fn parse_cog_big_endian_classic_and_bigtiff_decode_blocks() {
 fn uncompressed_ycbcr_1x1_decodes_bt601_and_rejects_unsupported_subsampling_1698() {
     use cogzilla_raster::{BandIndex, SampleValue};
 
-    fn build_ycbcr_tiff(
-        compression: u16,
-        subsampling: Option<[u16; 2]>,
-        pixels: &[u8],
-    ) -> Vec<u8> {
+    fn build_ycbcr_tiff(compression: u16, subsampling: Option<[u16; 2]>, pixels: &[u8]) -> Vec<u8> {
         let mut b = crate::fixture::RawTiffBuilder::new(2, 1)
             .bands(3)
             .compression(compression)
@@ -207,7 +216,11 @@ fn uncompressed_ycbcr_1x1_respects_reference_black_white_and_coefficients_1698()
         rbw: Option<[(u32, u32); 6]>,
     ) -> Vec<u8> {
         let rat_bytes = |pairs: &[(u32, u32)]| -> Vec<u8> {
-            pairs.iter().flat_map(|&(n, d)| [n.to_le_bytes(), d.to_le_bytes()]).flatten().collect()
+            pairs
+                .iter()
+                .flat_map(|&(n, d)| [n.to_le_bytes(), d.to_le_bytes()])
+                .flatten()
+                .collect()
         };
         let mut b = crate::fixture::RawTiffBuilder::new(2, 1)
             .bands(3)
@@ -215,7 +228,12 @@ fn uncompressed_ycbcr_1x1_respects_reference_black_white_and_coefficients_1698()
             .sample_format(1)
             .tiled(2, 1)
             .pixels_bytes(pixels.to_vec())
-            .extra_tag(TAG_YCBCR_SUBSAMPLING, TYPE_SHORT, 2, [1u16, 1].iter().flat_map(|v| v.to_le_bytes()).collect());
+            .extra_tag(
+                TAG_YCBCR_SUBSAMPLING,
+                TYPE_SHORT,
+                2,
+                [1u16, 1].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            );
         if let Some(c) = coeffs {
             b = b.extra_tag(TAG_YCBCR_COEFFICIENTS, TYPE_RATIONAL, 3, rat_bytes(&c));
         }

@@ -332,8 +332,7 @@ pub(super) fn should_use_ycocgr(channels: &[Vec<i32>], width: u32, height: u32) 
             let (y0, co0, cg0) = forward_ycocgr_pixel(r_ch[idx], g_ch[idx], b_ch[idx]);
             let (yw, cow, cgw) = forward_ycocgr_pixel(r_ch[w_idx], g_ch[w_idx], b_ch[w_idx]);
             let (yn, con, cgn) = forward_ycocgr_pixel(r_ch[n_idx], g_ch[n_idx], b_ch[n_idx]);
-            let (ynw, conw, cgnw) =
-                forward_ycocgr_pixel(r_ch[nw_idx], g_ch[nw_idx], b_ch[nw_idx]);
+            let (ynw, conw, cgnw) = forward_ycocgr_pixel(r_ch[nw_idx], g_ch[nw_idx], b_ch[nw_idx]);
 
             ycocg_cost += residual_bit_cost(y0 - grad_i32(yn, yw, ynw));
             ycocg_cost += residual_bit_cost(co0 - grad_i32(con, cow, conw));
@@ -348,8 +347,9 @@ pub(super) fn should_use_ycocgr(channels: &[Vec<i32>], width: u32, height: u32) 
                 + residual_bit_cost(b_ch[i] - b_ch[i - 1]);
             let (y0, co0, cg0) = forward_ycocgr_pixel(r_ch[i], g_ch[i], b_ch[i]);
             let (y1, co1, cg1) = forward_ycocgr_pixel(r_ch[i - 1], g_ch[i - 1], b_ch[i - 1]);
-            ycocg_cost +=
-                residual_bit_cost(y0 - y1) + residual_bit_cost(co0 - co1) + residual_bit_cost(cg0 - cg1);
+            ycocg_cost += residual_bit_cost(y0 - y1)
+                + residual_bit_cost(co0 - co1)
+                + residual_bit_cost(cg0 - cg1);
         }
     }
     ycocg_cost < rgb_cost
@@ -370,7 +370,12 @@ pub(super) const fn forward_ycocgr_pixel(r: i32, g: i32, b: i32) -> (i32, i32, i
 
 /// Decide whether subtracting reference band `ref_ch` from `target_ch` (`Rct { rct_type: 1 }`)
 /// lowers 2D `Gradient` residual cost by at least 3%.
-pub(super) fn should_subtract_ref_band(target_ch: &[i32], ref_ch: &[i32], width: u32, height: u32) -> bool {
+pub(super) fn should_subtract_ref_band(
+    target_ch: &[i32],
+    ref_ch: &[i32],
+    width: u32,
+    height: u32,
+) -> bool {
     let w = width as usize;
     let h = height as usize;
     if w < 2 || h < 2 {
@@ -435,7 +440,10 @@ pub(super) fn prequantize_visual_u8_channels(
     let alpha = has_alpha.then(|| raw_channels[raw_channels.len() - 1].as_slice());
 
     let mut out = raw_channels.to_vec();
-    if color_channels >= 3 && raw_channels.len() >= 3 && should_use_ycocgr(raw_channels, width, height) {
+    if color_channels >= 3
+        && raw_channels.len() >= 3
+        && should_use_ycocgr(raw_channels, width, height)
+    {
         let step_c = (step * 3) / 2;
         let dead_c = (step_c / 2).max(max_err);
         let mut st_y = ChannelPredictorState::new(width, false);

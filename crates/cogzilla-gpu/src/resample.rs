@@ -41,8 +41,12 @@ impl GpuSlab {
         let total_elems = (height as usize)
             .checked_mul(stride as usize)
             .ok_or_else(|| GpuError::InvalidDimensions("slab size overflow".into()))?;
-        let buffer =
-            crate::wgpu_util::create_mapped_f32_storage(device, "cogzilla-slab", total_elems, fill)?;
+        let buffer = crate::wgpu_util::create_mapped_f32_storage(
+            device,
+            "cogzilla-slab",
+            total_elems,
+            fill,
+        )?;
         Ok(Self {
             buffer,
             width,

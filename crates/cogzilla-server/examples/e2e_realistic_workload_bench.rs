@@ -16,7 +16,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use cogzilla_io::CogStore;
-use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
+use cogzilla_kernel::{ColormapName, DemAlgorithm, OutputFormat, ResampleMode};
+use cogzilla_tiler::ExprProgram;
 use cogzilla_proj::TileCoord;
 use cogzilla_server::engine::{RenderStyle, TileEngine, TileRequest};
 use cogzilla_server::stats::{PolygonMask, StatsOptions};
@@ -76,7 +77,7 @@ fn tile_xy_for_lonlat(z: u8, lon: f64, lat: f64) -> TileCoord {
     let y = ((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0 * n)
         .floor()
         .clamp(0.0, n - 1.0) as u32;
-    TileCoord { z, x, y }
+    TileCoord::new(z, x, y)
 }
 
 fn build_tile_pool() -> Vec<TileCoord> {
@@ -86,7 +87,7 @@ fn build_tile_pool() -> Vec<TileCoord> {
         let t1 = tile_xy_for_lonlat(z, -8.15, 35.15);
         for y in t0.y..=t1.y {
             for x in t0.x..=t1.x {
-                pool.push(TileCoord { z, x, y });
+                pool.push(TileCoord::new(z, x, y));
             }
         }
     }

@@ -31,7 +31,10 @@ pub fn parse_range_header_shape(range_header: Option<&str>) -> ReadShape {
         return ReadShape::Whole;
     };
     let trimmed = raw.trim();
-    if !trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes=")) {
+    if !trimmed
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("bytes="))
+    {
         return ReadShape::UnsupportedRange;
     }
     let spec = trimmed[6..].trim();
@@ -128,8 +131,11 @@ fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
 
 #[inline]
 fn is_multipart_byteranges(content_type: Option<&str>) -> bool {
-    content_type
-        .is_some_and(|s| s.trim_start().to_ascii_lowercase().starts_with("multipart/byteranges"))
+    content_type.is_some_and(|s| {
+        s.trim_start()
+            .to_ascii_lowercase()
+            .starts_with("multipart/byteranges")
+    })
 }
 
 /// Validate that a `206` suffix response's `Content-Range` (when present) uses `bytes` units
@@ -149,8 +155,10 @@ fn validate_suffix_content_range(content_range: Option<&str>) -> bool {
     let Some((start_str, end_str)) = range_part.trim().split_once('-') else {
         return false;
     };
-    let (Ok(start), Ok(end)) = (start_str.trim().parse::<u64>(), end_str.trim().parse::<u64>())
-    else {
+    let (Ok(start), Ok(end)) = (
+        start_str.trim().parse::<u64>(),
+        end_str.trim().parse::<u64>(),
+    ) else {
         return false;
     };
     if start > end {

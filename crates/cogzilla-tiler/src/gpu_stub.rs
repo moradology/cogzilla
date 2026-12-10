@@ -11,7 +11,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, CustomColormap, LuptonParams,
+    BandSource, ColorFormula, ColormapName, CustomColormapLookup, LuptonParams,
     OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
 };
 use cogzilla_proj::CoordPlan;
@@ -167,7 +167,7 @@ impl GpuBackend {
     #[inline(always)]
     pub fn resolve_styled_rgb_lut(
         _colormap: ColormapName,
-        _custom_lut: Option<&CustomColormap>,
+        _custom_lut: Option<&CustomColormapLookup>,
         _color_formula: Option<&ColorFormula>,
     ) -> Option<[[u8; 3]; 256]> {
         None

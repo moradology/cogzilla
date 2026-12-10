@@ -6,7 +6,15 @@ use crate::slab::BandData;
 
 #[test]
 fn u8_rgb3_pred1_and_pred2_match_scalar_across_widths_and_nodata() {
-    for &(w, h) in &[(1u32, 1u32), (7, 3), (15, 2), (16, 4), (17, 5), (63, 7), (256, 4)] {
+    for &(w, h) in &[
+        (1u32, 1u32),
+        (7, 3),
+        (15, 2),
+        (16, 4),
+        (17, 5),
+        (63, 7),
+        (256, 4),
+    ] {
         let pixels = (w * h) as usize;
         let raw: Vec<u8> = (0..pixels * 3)
             .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xFF) as u8)
@@ -57,7 +65,11 @@ fn u8_rgb3_pred1_and_pred2_match_scalar_across_widths_and_nodata() {
                         av[b],
                         an[b],
                         if av[b] { mn[b] as f32 } else { f32::INFINITY },
-                        if av[b] { mx[b] as f32 } else { f32::NEG_INFINITY },
+                        if av[b] {
+                            mx[b] as f32
+                        } else {
+                            f32::NEG_INFINITY
+                        },
                     );
                     assert_eq!(bands[b].stats.all_nodata, exp_stats.all_nodata);
                     assert_eq!(bands[b].stats.no_nodata, exp_stats.no_nodata);
@@ -157,7 +169,8 @@ fn reconstruct_f16_supports_none_horizontal_and_floating_point_predictors() {
     for b in bits {
         raw_le.extend_from_slice(&b.to_le_bytes());
     }
-    let bands = reconstruct_f16_uncompressed(&raw_le, 2, 2, 1, ByteOrder::Little, Some(-4.0)).unwrap();
+    let bands =
+        reconstruct_f16_uncompressed(&raw_le, 2, 2, 1, ByteOrder::Little, Some(-4.0)).unwrap();
     assert_eq!(bands.len(), 1);
     let vals: Vec<f32> = (0..4).map(|i| bands[0].data.get_f32(i)).collect();
     assert_eq!(vals[0], 1.0);
@@ -352,7 +365,19 @@ fn complex_float_predictor3_decodes_with_component_stride() {
         }
         raw_cf32_p3.extend_from_slice(&row_bytes);
     }
-    let bands = reconstruct_complex_float(&[], Some(&mut raw_cf32_p3), ReconstructTileSpec { tile_w: 2, tile_h: 2, bands_in_tile: 1, byte_order: ByteOrder::Little }, false, crate::Predictor::FloatingPoint, None)
+    let bands = reconstruct_complex_float(
+        &[],
+        Some(&mut raw_cf32_p3),
+        ReconstructTileSpec {
+            tile_w: 2,
+            tile_h: 2,
+            bands_in_tile: 1,
+            byte_order: ByteOrder::Little,
+        },
+        false,
+        crate::Predictor::FloatingPoint,
+        None,
+    )
     .unwrap();
     assert_eq!(bands.len(), 1);
     for (i, &(want_re, want_im)) in pairs.iter().enumerate() {
@@ -379,7 +404,19 @@ fn complex_float_predictor3_decodes_with_component_stride() {
         drow[i] = drow[i].wrapping_sub(drow[i - 2]);
     }
     raw_cf64_p3.extend_from_slice(&drow);
-    let dbands = reconstruct_complex_float(&[], Some(&mut raw_cf64_p3), ReconstructTileSpec { tile_w: 2, tile_h: 1, bands_in_tile: 1, byte_order: ByteOrder::Little }, true, crate::Predictor::FloatingPoint, None)
+    let dbands = reconstruct_complex_float(
+        &[],
+        Some(&mut raw_cf64_p3),
+        ReconstructTileSpec {
+            tile_w: 2,
+            tile_h: 1,
+            bands_in_tile: 1,
+            byte_order: ByteOrder::Little,
+        },
+        true,
+        crate::Predictor::FloatingPoint,
+        None,
+    )
     .unwrap();
     for (i, &(want_re, want_im)) in dpairs.iter().enumerate() {
         let (re, im) = dbands[0].data.get_complex_f64(i);
@@ -389,7 +426,15 @@ fn complex_float_predictor3_decodes_with_component_stride() {
 
 #[test]
 fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
-    for &(w, h) in &[(1u32, 1u32), (3, 2), (7, 5), (15, 3), (16, 4), (17, 3), (33, 2)] {
+    for &(w, h) in &[
+        (1u32, 1u32),
+        (3, 2),
+        (7, 5),
+        (15, 3),
+        (16, 4),
+        (17, 3),
+        (33, 2),
+    ] {
         let pixels = (w * h) as usize;
         for bands in [1usize, 2, 3, 4, 5] {
             // u8
@@ -403,7 +448,11 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
             for b in 0..bands {
                 for p in 0..pixels {
                     let expected = raw_u8[p * bands + b] as f32;
-                    assert_eq!(dec_u8[b].data.get_f32(p), expected, "u8 w={w} bands={bands}");
+                    assert_eq!(
+                        dec_u8[b].data.get_f32(p),
+                        expected,
+                        "u8 w={w} bands={bands}"
+                    );
                 }
             }
 
@@ -413,7 +462,8 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
                 .collect();
             let mut enc_u16: Vec<u8> = raw_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
             encode_predictor2_le(&mut enc_u16, w, h, bands, 2).unwrap();
-            let dec_u16 = reconstruct_u16(&enc_u16, w, h, bands, ByteOrder::Little, true, None).unwrap();
+            let dec_u16 =
+                reconstruct_u16(&enc_u16, w, h, bands, ByteOrder::Little, true, None).unwrap();
             for b in 0..bands {
                 let BandData::U16 { ref data, .. } = dec_u16[b].data else {
                     panic!("expected U16");
@@ -429,7 +479,8 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
                 .collect();
             let mut enc_i16: Vec<u8> = raw_i16.iter().flat_map(|v| v.to_le_bytes()).collect();
             encode_predictor2_le(&mut enc_i16, w, h, bands, 2).unwrap();
-            let dec_i16 = reconstruct_i16(&enc_i16, w, h, bands, ByteOrder::Little, true, None).unwrap();
+            let dec_i16 =
+                reconstruct_i16(&enc_i16, w, h, bands, ByteOrder::Little, true, None).unwrap();
             for b in 0..bands {
                 for p in 0..pixels {
                     assert_eq!(
@@ -446,7 +497,19 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
                 .collect();
             let mut enc_i32: Vec<u8> = raw_i32.iter().flat_map(|v| v.to_le_bytes()).collect();
             encode_predictor2_le(&mut enc_i32, w, h, bands, 4).unwrap();
-            let dec_i32 = reconstruct_int32(&enc_i32, ReconstructTileSpec { tile_w: w, tile_h: h, bands_in_tile: bands, byte_order: ByteOrder::Little }, true, true, None).unwrap();
+            let dec_i32 = reconstruct_int32(
+                &enc_i32,
+                ReconstructTileSpec {
+                    tile_w: w,
+                    tile_h: h,
+                    bands_in_tile: bands,
+                    byte_order: ByteOrder::Little,
+                },
+                true,
+                true,
+                None,
+            )
+            .unwrap();
             for b in 0..bands {
                 for p in 0..pixels {
                     assert_eq!(
@@ -459,11 +522,27 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
 
             // u64 & i64 via reconstruct_int64 (including values within exact f64 range)
             let raw_i64: Vec<i64> = (0..pixels * bands)
-                .map(|i| (i as i64).wrapping_mul(1_000_000_007).wrapping_sub(1_000_000_000_000))
+                .map(|i| {
+                    (i as i64)
+                        .wrapping_mul(1_000_000_007)
+                        .wrapping_sub(1_000_000_000_000)
+                })
                 .collect();
             let mut enc_i64: Vec<u8> = raw_i64.iter().flat_map(|v| v.to_le_bytes()).collect();
             encode_predictor2_le(&mut enc_i64, w, h, bands, 8).unwrap();
-            let dec_i64 = reconstruct_int64(&enc_i64, ReconstructTileSpec { tile_w: w, tile_h: h, bands_in_tile: bands, byte_order: ByteOrder::Little }, true, true, None).unwrap();
+            let dec_i64 = reconstruct_int64(
+                &enc_i64,
+                ReconstructTileSpec {
+                    tile_w: w,
+                    tile_h: h,
+                    bands_in_tile: bands,
+                    byte_order: ByteOrder::Little,
+                },
+                true,
+                true,
+                None,
+            )
+            .unwrap();
             for b in 0..bands {
                 for p in 0..pixels {
                     assert_eq!(
@@ -479,7 +558,15 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
 
 #[test]
 fn encode_predictor3_roundtrips_bit_exact_across_widths_and_bands() {
-    for &(w, h) in &[(1u32, 1u32), (3, 2), (7, 5), (15, 3), (16, 4), (17, 3), (33, 2)] {
+    for &(w, h) in &[
+        (1u32, 1u32),
+        (3, 2),
+        (7, 5),
+        (15, 3),
+        (16, 4),
+        (17, 3),
+        (33, 2),
+    ] {
         let pixels = (w * h) as usize;
         for bands in [1usize, 2, 3, 4, 5] {
             // f32
@@ -692,7 +779,19 @@ fn reconstruct_functions_reject_short_and_empty_slices_without_panicking() {
 
     // Missing mutable buffer for reconstruct_complex_float with Predictor::FloatingPoint
     assert!(matches!(
-        reconstruct_complex_float(&short, None, ReconstructTileSpec { tile_w: 1, tile_h: 1, bands_in_tile: 1, byte_order: ByteOrder::Little }, false, crate::Predictor::FloatingPoint, None),
+        reconstruct_complex_float(
+            &short,
+            None,
+            ReconstructTileSpec {
+                tile_w: 1,
+                tile_h: 1,
+                bands_in_tile: 1,
+                byte_order: ByteOrder::Little
+            },
+            false,
+            crate::Predictor::FloatingPoint,
+            None
+        ),
         Err(CodecError::Unsupported(_))
     ));
 
@@ -749,11 +848,33 @@ fn reconstruct_functions_reject_overflowing_dimensions_without_panicking() {
         Err(CodecError::SizeMismatch { .. })
     ));
     assert!(matches!(
-        reconstruct_int32(&buf, ReconstructTileSpec { tile_w: big_w, tile_h: big_h, bands_in_tile: big_b, byte_order: ByteOrder::Little }, false, false, None),
+        reconstruct_int32(
+            &buf,
+            ReconstructTileSpec {
+                tile_w: big_w,
+                tile_h: big_h,
+                bands_in_tile: big_b,
+                byte_order: ByteOrder::Little
+            },
+            false,
+            false,
+            None
+        ),
         Err(CodecError::SizeMismatch { .. })
     ));
     assert!(matches!(
-        reconstruct_int64(&buf, ReconstructTileSpec { tile_w: big_w, tile_h: big_h, bands_in_tile: big_b, byte_order: ByteOrder::Little }, false, false, None),
+        reconstruct_int64(
+            &buf,
+            ReconstructTileSpec {
+                tile_w: big_w,
+                tile_h: big_h,
+                bands_in_tile: big_b,
+                byte_order: ByteOrder::Little
+            },
+            false,
+            false,
+            None
+        ),
         Err(CodecError::SizeMismatch { .. })
     ));
     assert!(matches!(
@@ -797,11 +918,34 @@ fn reconstruct_functions_reject_overflowing_dimensions_without_panicking() {
         Err(CodecError::SizeMismatch { .. })
     ));
     assert!(matches!(
-        reconstruct_complex_float(&buf, None, ReconstructTileSpec { tile_w: big_w, tile_h: big_h, bands_in_tile: big_b, byte_order: ByteOrder::Little }, true, crate::Predictor::None, None),
+        reconstruct_complex_float(
+            &buf,
+            None,
+            ReconstructTileSpec {
+                tile_w: big_w,
+                tile_h: big_h,
+                bands_in_tile: big_b,
+                byte_order: ByteOrder::Little
+            },
+            true,
+            crate::Predictor::None,
+            None
+        ),
         Err(CodecError::SizeMismatch { .. })
     ));
     assert!(matches!(
-        reconstruct_complex_int(&buf, ReconstructTileSpec { tile_w: big_w, tile_h: big_h, bands_in_tile: big_b, byte_order: ByteOrder::Little }, true, false, None),
+        reconstruct_complex_int(
+            &buf,
+            ReconstructTileSpec {
+                tile_w: big_w,
+                tile_h: big_h,
+                bands_in_tile: big_b,
+                byte_order: ByteOrder::Little
+            },
+            true,
+            false,
+            None
+        ),
         Err(CodecError::SizeMismatch { .. })
     ));
 }
@@ -819,7 +963,10 @@ fn encode_predictor_functions_reject_malformed_inputs_without_panicking() {
     ));
     assert!(matches!(
         encode_predictor2_le(&mut short, 4, 4, 1, 1),
-        Err(CodecError::SizeMismatch { expected: 16, got: 3 })
+        Err(CodecError::SizeMismatch {
+            expected: 16,
+            got: 3
+        })
     ));
     assert!(matches!(
         encode_predictor2_le(&mut short, u32::MAX, u32::MAX, usize::MAX / 2, 8),
@@ -832,15 +979,24 @@ fn encode_predictor_functions_reject_malformed_inputs_without_panicking() {
     ));
     assert!(matches!(
         encode_predictor3_f32(&mut short, 4, 4, 1),
-        Err(CodecError::SizeMismatch { expected: 64, got: 3 })
+        Err(CodecError::SizeMismatch {
+            expected: 64,
+            got: 3
+        })
     ));
     assert!(matches!(
         encode_predictor3_f64(&mut short, 4, 4, 1),
-        Err(CodecError::SizeMismatch { expected: 128, got: 3 })
+        Err(CodecError::SizeMismatch {
+            expected: 128,
+            got: 3
+        })
     ));
     assert!(matches!(
         encode_predictor3_f16(&mut short, 4, 4, 1),
-        Err(CodecError::SizeMismatch { expected: 32, got: 3 })
+        Err(CodecError::SizeMismatch {
+            expected: 32,
+            got: 3
+        })
     ));
     assert!(matches!(
         encode_predictor3_f32(&mut short, u32::MAX, u32::MAX, usize::MAX / 2),
@@ -992,7 +1148,10 @@ fn reconstruct_predictor2_types_match_scalar_across_odd_widths_and_bands() {
                         let got = got_u8[b].data.get_f32(p);
                         if is_nd {
                             an = true;
-                            assert!(got.is_nan(), "u8 pred2 nodata w={w} bands={bands} b={b} p={p}");
+                            assert!(
+                                got.is_nan(),
+                                "u8 pred2 nodata w={w} bands={bands} b={b} p={p}"
+                            );
                         } else {
                             av = true;
                             mn = mn.min(v as f32);
@@ -1026,7 +1185,8 @@ fn reconstruct_predictor2_types_match_scalar_across_odd_widths_and_bands() {
                         ByteOrder::Big => v.to_be_bytes(),
                     })
                     .collect();
-                let got_u16 = reconstruct_u16(&raw_bytes, w, h, bands, bo, true, Some(0.0)).unwrap();
+                let got_u16 =
+                    reconstruct_u16(&raw_bytes, w, h, bands, bo, true, Some(0.0)).unwrap();
                 for b in 0..bands {
                     let BandData::U16 { ref data, .. } = got_u16[b].data else {
                         panic!("expected BandData::U16");
@@ -1089,8 +1249,19 @@ fn reconstruct_predictor2_types_match_scalar_across_odd_widths_and_bands() {
                         ByteOrder::Big => v.to_be_bytes(),
                     })
                     .collect();
-                let got_i32 =
-                    reconstruct_int32(&raw_bytes, ReconstructTileSpec { tile_w: w, tile_h: h, bands_in_tile: bands, byte_order: bo }, true, true, None).unwrap();
+                let got_i32 = reconstruct_int32(
+                    &raw_bytes,
+                    ReconstructTileSpec {
+                        tile_w: w,
+                        tile_h: h,
+                        bands_in_tile: bands,
+                        byte_order: bo,
+                    },
+                    true,
+                    true,
+                    None,
+                )
+                .unwrap();
                 for b in 0..bands {
                     for p in 0..pixels {
                         assert_eq!(
@@ -1100,8 +1271,19 @@ fn reconstruct_predictor2_types_match_scalar_across_odd_widths_and_bands() {
                         );
                     }
                 }
-                let got_u32 =
-                    reconstruct_int32(&raw_bytes, ReconstructTileSpec { tile_w: w, tile_h: h, bands_in_tile: bands, byte_order: bo }, false, true, None).unwrap();
+                let got_u32 = reconstruct_int32(
+                    &raw_bytes,
+                    ReconstructTileSpec {
+                        tile_w: w,
+                        tile_h: h,
+                        bands_in_tile: bands,
+                        byte_order: bo,
+                    },
+                    false,
+                    true,
+                    None,
+                )
+                .unwrap();
                 for b in 0..bands {
                     for p in 0..pixels {
                         assert_eq!(
@@ -1200,7 +1382,10 @@ fn reconstruct_predictor3_f32_and_f64_match_scalar_across_odd_widths_and_bands()
                         let got_v = got[b].data.get_f32(p);
                         if is_nd {
                             an = true;
-                            assert!(got_v.is_nan(), "f32 pred3 NaN w={w} bands={bands} b={b} p={p}");
+                            assert!(
+                                got_v.is_nan(),
+                                "f32 pred3 NaN w={w} bands={bands} b={b} p={p}"
+                            );
                         } else {
                             av = true;
                             mn = mn.min(exp_v);
@@ -1269,7 +1454,10 @@ fn reconstruct_predictor3_f32_and_f64_match_scalar_across_odd_widths_and_bands()
                         let (exp_v, is_nd) = check_val_f64(scalar_f64[b][p], nodata);
                         let got_v = slice[p];
                         if is_nd {
-                            assert!(got_v.is_nan(), "f64 pred3 NaN w={w} bands={bands} b={b} p={p}");
+                            assert!(
+                                got_v.is_nan(),
+                                "f64 pred3 NaN w={w} bands={bands} b={b} p={p}"
+                            );
                         } else {
                             assert_eq!(
                                 got_v.to_bits(),
@@ -1295,10 +1483,7 @@ fn hostile_truncated_buffers_across_odd_widths_and_bands_return_err() {
             let expected_4 = pixels * bands * 4;
             let expected_8 = pixels * bands * 8;
 
-            for &(exp, trunc) in &[
-                (expected_1, expected_1 - 1),
-                (expected_1, expected_1 / 2),
-            ] {
+            for &(exp, trunc) in &[(expected_1, expected_1 - 1), (expected_1, expected_1 / 2)] {
                 let buf = vec![0u8; trunc];
                 assert!(matches!(
                     reconstruct_u8(&buf, w, h, bands, false, None),
@@ -1310,10 +1495,7 @@ fn hostile_truncated_buffers_across_odd_widths_and_bands_return_err() {
                 ));
             }
 
-            for &(exp, trunc) in &[
-                (expected_2, expected_2 - 1),
-                (expected_2, expected_2 / 2),
-            ] {
+            for &(exp, trunc) in &[(expected_2, expected_2 - 1), (expected_2, expected_2 / 2)] {
                 let buf = vec![0u8; trunc];
                 assert!(matches!(
                     reconstruct_u16(&buf, w, h, bands, ByteOrder::Little, true, None),
@@ -1325,10 +1507,7 @@ fn hostile_truncated_buffers_across_odd_widths_and_bands_return_err() {
                 ));
             }
 
-            for &(exp, trunc) in &[
-                (expected_4, expected_4 - 1),
-                (expected_4, expected_4 / 2),
-            ] {
+            for &(exp, trunc) in &[(expected_4, expected_4 - 1), (expected_4, expected_4 / 2)] {
                 let mut buf = vec![0u8; trunc];
                 assert!(matches!(
                     reconstruct_predictor1(&buf, w, h, bands, ByteOrder::Little, None),
@@ -1348,10 +1527,7 @@ fn hostile_truncated_buffers_across_odd_widths_and_bands_return_err() {
                 ));
             }
 
-            for &(exp, trunc) in &[
-                (expected_8, expected_8 - 1),
-                (expected_8, expected_8 / 2),
-            ] {
+            for &(exp, trunc) in &[(expected_8, expected_8 - 1), (expected_8, expected_8 / 2)] {
                 let mut buf = vec![0u8; trunc];
                 assert!(matches!(
                     reconstruct_f64(
@@ -1379,7 +1555,11 @@ fn u16_and_u8_slabs_store_compact_bytes_with_exact_nodata() {
     for y in 0..h {
         let mut prev = 0u16;
         for x in 0..w {
-            let val = if x == 0 && y == 0 { 0u16 } else { (y * 100 + x * 10) as u16 };
+            let val = if x == 0 && y == 0 {
+                0u16
+            } else {
+                (y * 100 + x * 10) as u16
+            };
             let diff = val.wrapping_sub(prev);
             raw_u16.extend_from_slice(&diff.to_le_bytes());
             prev = val;
@@ -1432,8 +1612,7 @@ fn chunky_3band_u8_uses_shared_interleaved_rgb_slab() {
     assert_eq!(bands[2].data.get_f32(3), 11.0);
 
     let p2 = vec![
-        10, 20, 30, 1, 2, 3, 1, 2, 3, 1, 2, 3,
-        5, 6, 7, 5, 6, 7, 5, 6, 7, 5, 6, 7,
+        10, 20, 30, 1, 2, 3, 1, 2, 3, 1, 2, 3, 5, 6, 7, 5, 6, 7, 5, 6, 7, 5, 6, 7,
     ];
     let b_p2 = reconstruct_u8(&p2, 4, 2, 3, true, None).unwrap();
     assert_eq!(b_p2[0].data.get_f32(3), 13.0);
@@ -1559,13 +1738,18 @@ fn predictor2_roundtrips_u8_u16_i16_u32_i32_odd_widths_single_pixel_and_big_endi
                     enc_u16_be.extend_from_slice(&v.to_be_bytes());
                 }
             }
-            let dec_u16 = reconstruct_u16(&enc_u16_be, w, h, bands, ByteOrder::Big, true, None).unwrap();
+            let dec_u16 =
+                reconstruct_u16(&enc_u16_be, w, h, bands, ByteOrder::Big, true, None).unwrap();
             for b in 0..bands {
                 let BandData::U16 { ref data, .. } = dec_u16[b].data else {
                     panic!("expected U16");
                 };
                 for p in 0..pixels {
-                    assert_eq!(data[p], raw_u16[p * bands + b], "u16 BE w={w} h={h} bands={bands}");
+                    assert_eq!(
+                        data[p],
+                        raw_u16[p * bands + b],
+                        "u16 BE w={w} h={h} bands={bands}"
+                    );
                 }
             }
 
@@ -1585,7 +1769,8 @@ fn predictor2_roundtrips_u8_u16_i16_u32_i32_odd_widths_single_pixel_and_big_endi
                     enc_i16_be.extend_from_slice(&v.to_be_bytes());
                 }
             }
-            let dec_i16 = reconstruct_i16(&enc_i16_be, w, h, bands, ByteOrder::Big, true, None).unwrap();
+            let dec_i16 =
+                reconstruct_i16(&enc_i16_be, w, h, bands, ByteOrder::Big, true, None).unwrap();
             for b in 0..bands {
                 for p in 0..pixels {
                     assert_eq!(

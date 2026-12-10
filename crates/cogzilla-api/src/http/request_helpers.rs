@@ -4,7 +4,7 @@ use cogzilla_tiler::hash::fnv1a64;
 use cogzilla_tiler::TileCoord;
 use bytes::Bytes;
 use cogzilla_tiler::MosaicJsonCatalog;
-use cogzilla_tiler::CustomColormap;
+use cogzilla_tiler::CustomColormapLookup;
 use cogzilla_tiler::tile_bounds_3857;
 use cogzilla_tiler::RenderStyle;
 use crate::engine::TileEngine;
@@ -17,7 +17,7 @@ use hyper::{Response, StatusCode};
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use std::sync::Arc;
 pub(super) fn web_mercator_buffered_3857_bbox(z: u8, x: u32, y: u32, buffer: f32, tile_size: u32) -> [f64; 4] {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z, x, y });
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(TileCoord::new(z, x, y)).to_array();
     let ratio = buffer as f64 / tile_size as f64;
     let (pad_x, pad_y) = ((max_x - min_x) * ratio, (max_y - min_y) * ratio);
     [min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y]
@@ -71,18 +71,18 @@ pub(super) fn resolve_custom_lut_opt(
     pq: &ParsedQuery,
     cog: Option<&cogzilla_tiler::OpenedCog>,
     bands: &RenderStyle,
-) -> Result<Option<CustomColormap>, TilerError> {
+) -> Result<Option<CustomColormapLookup>, TilerError> {
+    let kind = cogzilla_tiler::plan::dims::colormap_json_kind(pq.colormap_type_linear, pq.colormap_space);
     cogzilla_tiler::plan::dims::resolve_custom_lut(
-        pq.custom_colormap_json.as_deref(), !pq.rescale.is_empty(), pq.colormap_type_linear, pq.colormap_explicit, cog, bands,
+        pq.custom_colormap_json.as_deref(), !pq.rescale.is_empty(), kind, pq.colormap_explicit, cog, bands,
     )
-    .map(|c| c.map(|c| c.with_space(pq.colormap_space)))
 }
 
 pub(super) fn resolve_custom_lut(
     pq: &ParsedQuery,
     cog: &cogzilla_tiler::OpenedCog,
     bands: &RenderStyle,
-) -> Result<Option<CustomColormap>, TilerError> {
+) -> Result<Option<CustomColormapLookup>, TilerError> {
     resolve_custom_lut_opt(pq, Some(cog), bands)
 }
 

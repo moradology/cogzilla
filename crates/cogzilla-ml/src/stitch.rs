@@ -5,7 +5,7 @@
 //!   normalization (zero border vignetting, zero NaN dilution)
 //! - Exact discrete class selection (`--blend center-crop`, $L_\infty$ distance to patch center)
 //! - Bounded-RAM tile-strip streaming into compressed tiled COG (`cogzilla_tiff::geotiff`)
-//! - Discrete polygonization (`polygonize_grid`) & isobands (`march_isobands`) to GeoParquet v1.1
+//! - Discrete polygonization (`ContourGrid::polygonize`) & isobands (`ContourGrid::isobands`) to GeoParquet v1.1
 //!   (`.parquet`), GeoJSONSeq (`.geojsonl`), or GeoJSON (`.geojson`).
 
 use std::collections::BTreeMap;
@@ -17,10 +17,11 @@ use cogzilla_tiff::geotiff::{
     GeoTiffWriteOptions, try_write_geotiff_tiled_with_options,
 };
 use mini_parquet::writer::{
-    GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_multipolygon,
+    Column, ColumnData, GeoParquetV11Spec, Values, WriterOptions, encode_wkb_multipolygon,
     encode_wkb_polygon, write_geoparquet,
 };
-use cogzilla_tiler::{ContourGrid, CrsModel, march_isobands, polygonize_grid};
+use cogzilla_tiler::vector_grid::polygon_rings;
+use cogzilla_tiler::{ContourGrid, CrsModel};
 use serde_json::{Value, json};
 
 use crate::MlError;
@@ -56,8 +57,8 @@ pub struct StitchConfig {
     pub format: StitchOutputFormat,
     pub tile_size: u32,
     pub nodata: Option<f32>,
-    /// Optional isoband increment (when set on vector output, uses `march_isobands` instead of
-    /// discrete `polygonize_grid`).
+    /// Optional isoband increment (when set on vector output, uses `ContourGrid::isobands` instead of
+    /// discrete `ContourGrid::polygonize`).
     pub isoband_increment: Option<f32>,
     /// Optional discrete class ID to exclude during polygonization (e.g. `Some(0)` background).
     pub ignore_class: Option<i64>,
@@ -83,7 +84,7 @@ impl Default for StitchConfig {
 const GRID_SUBPIXEL_TOLERANCE: f64 = 1e-6;
 
 /// Largest integer magnitude (`2^53`) representable without rounding in `f64`
-/// (used by `ContourGrid` / `polygonize_grid`).
+/// (used by `ContourGrid::polygonize`).
 const MAX_EXACT_F64_INT: i64 = 1i64 << 53;
 
 /// In-memory prediction patch with georeferencing metadata.
@@ -1000,17 +1001,20 @@ pub fn stitch_patches(
                 let pixels = (layout.width as usize) * (layout.height as usize);
                 blended[..pixels].iter().map(|&v| f64::from(v)).collect()
             };
-            let grid = ContourGrid {
-                width: layout.width as usize,
-                height: layout.height as usize,
-                origin_x: layout.origin_x + 0.5 * layout.res_x,
-                origin_y: layout.origin_y - 0.5 * layout.res_y,
-                step_x: layout.res_x,
-                step_y: -layout.res_y,
+            let grid = ContourGrid::from_pixel_classes(
+                [
+                    layout.origin_x,
+                    layout.origin_y - f64::from(layout.height) * layout.res_y,
+                    layout.origin_x + f64::from(layout.width) * layout.res_x,
+                    layout.origin_y,
+                ],
+                layout.width as usize,
+                layout.height as usize,
                 values,
-            };
+            )
+            .map_err(MlError::Raster)?;
 
-            let src_crs = CrsModel::from_epsg(layout.epsg)?;
+            let src_crs = CrsModel::from_epsg(u32::from(layout.epsg))?;
             let features = extract_vector_features(&grid, &src_crs, cfg)?;
             write_vector_features(&cfg.out, cfg.format, &features)?;
             features.len()
@@ -1043,20 +1047,12 @@ fn extract_vector_features(
 ) -> Result<Vec<VectorFeatureOut>, MlError> {
     let mut out = Vec::new();
     if let Some(inc) = cfg.isoband_increment {
-        let mut vmin = f64::INFINITY;
-        let mut vmax = f64::NEG_INFINITY;
-        for &v in &grid.values {
-            if v.is_finite() {
-                vmin = vmin.min(v);
-                vmax = vmax.max(v);
-            }
-        }
         if !inc.is_finite() || inc <= 0.0 {
             return Err(MlError::InvalidArgument("isoband increment must be finite and positive".into()));
         }
-        if !vmin.is_finite() {
+        let Some((vmin, vmax)) = grid.finite_min_max() else {
             return Ok(out);
-        }
+        };
         const MAX_LEVELS: usize = 256;
         let step = f64::from(inc);
         let first = (vmin / step).floor();
@@ -1074,32 +1070,34 @@ fn extract_vector_features(
         if levels.iter().any(|v| !v.is_finite()) || levels.windows(2).any(|p| p[0] >= p[1]) {
             return Err(MlError::InvalidArgument("isoband increment is below grid value precision".into()));
         }
-        let bands = march_isobands(grid, &levels, 0).map_err(MlError::Raster)?;
+        let bands = grid.isobands(&levels, 0).map_err(MlError::Raster)?;
         for (idx, band) in bands.into_iter().enumerate() {
-            let (polys_wgs, bb) = reproject_polygons(&band.polygons, src_crs)?;
+            let rings: Vec<PolygonRings> = band.polygons.into_iter().map(polygon_rings).collect();
+            let (polys_wgs, bb) = reproject_polygons(&rings, src_crs)?;
             if polys_wgs.is_empty() {
                 continue;
             }
             out.push(VectorFeatureOut {
                 class_id: idx as i64,
-                min_value: Some(band.min_elevation),
-                max_value: Some(band.max_elevation),
+                min_value: Some(band.lower),
+                max_value: Some(band.upper),
                 polygons: polys_wgs,
                 bbox: bb,
             });
         }
     } else {
-        let classes = polygonize_grid(grid, 0).map_err(MlError::Raster)?;
+        let classes = grid.polygonize(0).map_err(MlError::Raster)?;
         for cls in classes {
-            if cfg.ignore_class == Some(cls.value) {
+            if cfg.ignore_class == Some(cls.class) {
                 continue;
             }
-            let (polys_wgs, bb) = reproject_polygons(&cls.polygons, src_crs)?;
+            let rings: Vec<PolygonRings> = cls.polygons.into_iter().map(polygon_rings).collect();
+            let (polys_wgs, bb) = reproject_polygons(&rings, src_crs)?;
             if polys_wgs.is_empty() {
                 continue;
             }
             out.push(VectorFeatureOut {
-                class_id: cls.value,
+                class_id: cls.class,
                 min_value: None,
                 max_value: None,
                 polygons: polys_wgs,
@@ -1156,14 +1154,14 @@ fn write_vector_features(
             let mut global_bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 
             for f in features {
-                class_ids.push(Some(f.class_id));
+                class_ids.push(f.class_id);
                 bboxes.push(f.bbox);
                 let wkb = if f.polygons.len() == 1 {
                     encode_wkb_polygon(&f.polygons[0])
                 } else {
                     encode_wkb_multipolygon(&f.polygons)
                 };
-                geoms.push(Some(wkb));
+                geoms.push(wkb);
                 global_bb[0] = global_bb[0].min(f.bbox[0]);
                 global_bb[1] = global_bb[1].min(f.bbox[1]);
                 global_bb[2] = global_bb[2].max(f.bbox[2]);
@@ -1171,18 +1169,18 @@ fn write_vector_features(
             }
 
             let cols = vec![
-                WriteColumn::required("class_id", WriteColumnData::Int64(class_ids)),
-                WriteColumn::required("bbox", WriteColumnData::BboxStruct(bboxes)),
-                WriteColumn::required("geometry", WriteColumnData::Binary(geoms)),
+                Column::new("class_id", ColumnData::Int64(Values::Required(class_ids))),
+                Column::new("bbox", ColumnData::Bbox(bboxes)),
+                Column::new("geometry", ColumnData::Binary(Values::Required(geoms))),
             ];
             let geo = GeoParquetV11Spec {
                 primary_column: "geometry".into(),
                 geometry_types: vec!["Polygon".into(), "MultiPolygon".into()],
                 bbox: (!features.is_empty()).then_some(global_bb),
                 bbox_column: Some("bbox".into()),
-                crs: None,
+                ..GeoParquetV11Spec::default()
             };
-            let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default())?;
+            let bytes = write_geoparquet(&cols, &geo, WriterOptions::default())?;
             write_atomic(out_path, &bytes)
         }
         StitchOutputFormat::GeoJsonSeq => {

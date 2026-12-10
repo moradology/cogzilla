@@ -10,9 +10,76 @@
 use crate::TilerError;
 use crate::shift_grid::{Blocks, GtgHeader, ShiftGridRegistry};
 use bytes::Bytes;
-use cogzilla_proj::{GeoKeys, VerticalDatum};
+use cogzilla_proj::GeoKeys;
+use cogzilla_proj::grids::DatumCode;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+/// Vertical reference for DEM heights (`?vertical_datum=`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VerticalDatum {
+    /// Heights above the WGS84 ellipsoid (no geoid applied).
+    Ellipsoid,
+    /// EGM96 orthometric heights.
+    Egm96,
+    /// EGM2008 orthometric heights.
+    Egm2008,
+    /// NAVD88 heights through the NOAA GEOID18 hybrid geoid.
+    Geoid18,
+}
+
+impl VerticalDatum {
+    /// Accepted `?vertical_datum=` values.
+    pub const NAMES: [&'static str; 4] = ["egm2008", "egm96", "geoid18", "ellipsoid"];
+
+    /// Parse a `?vertical_datum=` value (ASCII case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ellipsoid" | "wgs84" => Some(Self::Ellipsoid),
+            "egm96" => Some(Self::Egm96),
+            "egm2008" | "egm08" => Some(Self::Egm2008),
+            "geoid18" | "navd88" => Some(Self::Geoid18),
+            _ => None,
+        }
+    }
+
+    /// The canonical `?vertical_datum=` name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ellipsoid => "ellipsoid",
+            Self::Egm96 => "egm96",
+            Self::Egm2008 => "egm2008",
+            Self::Geoid18 => "geoid18",
+        }
+    }
+
+    /// The vertical datum of a GeoTIFF `VerticalCSTypeGeoKey` (EPSG vertical CRS) code:
+    /// EGM96 (5773), EGM2008 (3855), NAVD88 (5703). Other codes are not recognised.
+    pub fn from_vertical_epsg(code: u16) -> Option<Self> {
+        match code {
+            5773 => Some(Self::Egm96),
+            3855 => Some(Self::Egm2008),
+            5703 => Some(Self::Geoid18),
+            _ => None,
+        }
+    }
+
+    /// The `cdn.proj.org` geoid model file, `None` for the ellipsoid.
+    pub const fn grid_name(self) -> Option<&'static str> {
+        match self {
+            Self::Ellipsoid => None,
+            Self::Egm96 => Some("us_nga_egm96_15.tif"),
+            Self::Egm2008 => Some("us_nga_egm08_25.tif"),
+            Self::Geoid18 => Some("us_noaa_g2018u0.tif"),
+        }
+    }
+}
+
+impl std::fmt::Display for VerticalDatum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// A locally available GTG file, kept whole in memory and sampled per request.
 #[derive(Debug)]
@@ -57,7 +124,8 @@ pub fn dataset_heights(gk: &GeoKeys) -> Result<SourceHeights, TilerError> {
     let horizontal = [gk.geographic_type, gk.projected_cs_type]
         .into_iter()
         .flatten()
-        .find_map(cogzilla_proj::geodetic_datum_epsg);
+        .find_map(|code| DatumCode::of_crs_epsg(u32::from(code)))
+        .map(DatumCode::epsg);
     let mut frame = if horizontal == Some(1116) { EllipsoidFrame::Nad83_2011 } else { EllipsoidFrame::Wgs84 };
     let datum = match gk.vertical_type {
         None => VerticalDatum::Ellipsoid,

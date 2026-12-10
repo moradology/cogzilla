@@ -2,7 +2,7 @@ use super::*;
 use std::collections::HashMap;
 use mini_parquet::CompressionCodec;
 use mini_parquet::writer::{
-    ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
+    Column, ColumnData, Values, WriterOptions, write_parquet,
 };
 use cogzilla_zarr::codecs::hdf5_fletcher32;
 use cogzilla_zarr::hierarchy::MemoryStore;
@@ -20,32 +20,32 @@ fn build_two_rg_parquet(rows: &[(&str, i64, i64, Option<&[u8]>)]) -> Vec<u8> {
     // 2 rows per row group, 2 row groups -> 4 rows total (demonstrates RowGroup skipping!)
     assert_eq!(rows.len(), 4);
     let cols = vec![
-        WriteColumn::optional(
+        Column::new(
             "path",
-            WriteColumnData::Utf8(
+            ColumnData::Utf8(Values::Optional(
                 rows.iter()
                     .map(|r| (!r.0.is_empty()).then(|| r.0.to_string()))
                     .collect(),
-            ),
+            )),
         ),
-        WriteColumn::required(
+        Column::new(
             "offset",
-            WriteColumnData::Int64(rows.iter().map(|r| Some(r.1)).collect()),
+            ColumnData::Int64(Values::Required(rows.iter().map(|r| r.1).collect())),
         ),
-        WriteColumn::required(
+        Column::new(
             "size",
-            WriteColumnData::Int64(rows.iter().map(|r| Some(r.2)).collect()),
+            ColumnData::Int64(Values::Required(rows.iter().map(|r| r.2).collect())),
         ),
-        WriteColumn::optional(
+        Column::new(
             "raw",
-            WriteColumnData::Binary(rows.iter().map(|r| r.3.map(|b| b.to_vec())).collect()),
+            ColumnData::Binary(Values::Optional(
+                rows.iter().map(|r| r.3.map(|b| b.to_vec())).collect(),
+            )),
         ),
     ];
-    let opts = ParquetWriterOptions {
-        compression: CompressionCodec::Zstd,
-        row_group_size: 2,
-        ..Default::default()
-    };
+    let opts = WriterOptions::default()
+        .with_compression(CompressionCodec::Zstd)
+        .with_row_group_size(std::num::NonZeroUsize::new(2).unwrap());
     write_parquet(&cols, &opts).unwrap()
 }
 

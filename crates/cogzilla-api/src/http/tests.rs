@@ -1,7 +1,8 @@
 use cogzilla_tiler::TileCoord;
 use crate::http::{array_type, paint, zarr};
 use bytes::Bytes;
-use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
+use cogzilla_kernel::{ColorFormula, ColormapKeys, ColormapName, ColormapSpace, CustomColormap, CustomColormapLookup, DemAlgorithm, OutputFormat, ResampleMode};
+use cogzilla_tiler::ExprProgram;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_tiler::RenderStyle;
 use crate::engine::TileEngine;
@@ -63,7 +64,7 @@ fn paint_selected_from_pq(
     pixels: usize,
     bands: &RenderStyle,
     pq: &crate::http::query::ParsedQuery,
-    custom: Option<&CustomColormap>,
+    custom: Option<&CustomColormapLookup>,
 ) -> Result<Vec<u8>, TilerError> {
     let formula = pq.parse_color_formula()?;
     let rescales = cogzilla_tiler::mosaic::render_ops::paint_rescales(&pq.rescale, bands, selected.bands)?;
@@ -99,19 +100,19 @@ fn a_pixel_selection_keeps_the_colour_maps_a_raster_or_a_request_brings() {
     let mut palette = vec![[0u8; 4]; 256];
     palette[1] = [10, 20, 30, 255];
     palette[2] = [40, 50, 60, 128];
-    let own = CustomColormap::from_rgba_palette(&palette);
+    let own = CustomColormapLookup::from_rgba_palette(&palette);
     let rgba = paint_selected_from_pq(values.clone(), 5, &grey, &pq, Some(&own)).unwrap();
     assert_eq!((&rgba[..8], &rgba[8..]), (&[10, 20, 30, 255, 40, 50, 60, 128][..], &[0u8; 12][..]));
 
-    let classes = CustomColormap::from_json_str(r##"{"1": [1, 2, 3, 200], "300": "#ff0000"}"##, false).unwrap();
+    let classes = CustomColormapLookup::from_json(r##"{"1": [1, 2, 3, 200], "300": "#ff0000"}"##, cogzilla_kernel::colormap::JsonKind::Auto, ColormapKeys::Raw).unwrap().unwrap();
     let rgba = paint_selected_from_pq(values.clone(), 5, &grey, &pq, Some(&classes)).unwrap();
     assert_eq!((&rgba[..4], &rgba[4..16], &rgba[16..]), (&[1, 2, 3, 200][..], &[0u8; 12][..], &[255, 0, 0, 255][..]));
 
-    let spans = CustomColormap::from_json_str("[[[0, 5], [9, 9, 9, 255]], [[5, 10], [7, 7, 7, 255]]]", false).unwrap();
+    let spans = CustomColormapLookup::from_json("[[[0, 5], [9, 9, 9, 255]], [[5, 10], [7, 7, 7, 255]]]", cogzilla_kernel::colormap::JsonKind::Auto, ColormapKeys::Raw).unwrap().unwrap();
     let rgba = paint_selected_from_pq(values, 5, &grey, &pq, Some(&spans)).unwrap();
     assert_eq!((&rgba[..12], &rgba[12..]), (&[9, 9, 9, 255, 9, 9, 9, 255, 7, 7, 7, 255][..], &[0u8; 8][..]));
 
-    let ramp = CustomColormap::from_json_str_with_type(r#"{"0": [0, 0, 0, 255], "255": [255, 255, 255, 255]}"#, true, true).unwrap();
+    let ramp = CustomColormapLookup::from_json(r#"{"0": [0, 0, 0, 255], "255": [255, 255, 255, 255]}"#, cogzilla_kernel::colormap::JsonKind::Linear(ColormapSpace::Srgb), ColormapKeys::Rescaled).unwrap().unwrap();
     let rgba = paint_selected_from_pq(selected(1, &[0.0, 50.0, 100.0]), 3, &single((0.0, 100.0), ColormapName::Grayscale), &pq, Some(&ramp)).unwrap();
     assert_eq!([rgba[0], rgba[8]], [0, 255]);
     assert!((126..=128).contains(&rgba[4]), "{}", rgba[4]);
@@ -135,7 +136,7 @@ fn an_array_asked_with_a_rescale_is_the_pictures_bytes() {
     assert_eq!(body(&grey), [127, 0, 255, 0]);
 
     let mapped = shown("rescale=0,100&colormap_name=viridis", &f32_npy(&[50.0, f32::NAN], true));
-    let rgb = ColormapName::Viridis.lut().rgb[127];
+    let rgb = ColormapName::Viridis.lut().rgb()[127];
     assert_eq!(body(&mapped), [rgb[0], 0, rgb[1], 0, rgb[2], 0, 255, 0]);
 
     let bare = shown("rescale=0,100&return_mask=false", &f32_npy(&[50.0, 100.0], false));
@@ -158,7 +159,7 @@ fn an_array_asked_with_a_rescale_is_the_pictures_bytes() {
 fn a_pixel_selection_keeps_a_range_given_upside_down() {
     let pq = parse_query(None);
     assert_eq!(paint_selected_from_pq(selected(1, &[0.0, 51.0, 255.0, f32::NAN]), 4, &single((255.0, 0.0), ColormapName::Grayscale), &pq, None).unwrap(), [255, 255, 255, 255, 204, 204, 204, 255, 0, 0, 0, 255, 0, 0, 0, 0]);
-    assert_eq!(paint_selected_from_pq(selected(1, &[0.0]), 1, &single((255.0, 0.0), ColormapName::Viridis), &pq, None).unwrap()[..3], ColormapName::Viridis.lut().rgb[255]);
+    assert_eq!(paint_selected_from_pq(selected(1, &[0.0]), 1, &single((255.0, 0.0), ColormapName::Viridis), &pq, None).unwrap()[..3], ColormapName::Viridis.lut().rgb()[255]);
     let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0, 100.0, 0.0], rescale_max: [100.0, 0.0, 100.0] };
     assert_eq!(paint_selected_from_pq(selected(3, &[20.0, 20.0, 20.0]), 1, &rgb, &pq, None).unwrap(), [51, 204, 51, 255]);
 }
@@ -174,7 +175,7 @@ fn a_pixel_selection_paints_whatever_bands_the_request_leaves() {
     let four = RenderStyle::MultiBand { bands_1based: vec![1, 2, 3, 4] };
     assert_eq!(paint_selected_from_pq(selected(4, &[1.0, 2.0, 3.0, 4.0]), 1, &four, &pq, None).unwrap(), [1, 2, 3, 255]);
     let two = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
-    assert_eq!(paint_selected_from_pq(selected(2, &[64.0, 200.0]), 1, &two, &parse_query(Some("colormap_name=viridis")), None).unwrap()[..3], ColormapName::Viridis.lut().rgb[64]);
+    assert_eq!(paint_selected_from_pq(selected(2, &[64.0, 200.0]), 1, &two, &parse_query(Some("colormap_name=viridis")), None).unwrap()[..3], ColormapName::Viridis.lut().rgb()[64]);
     let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [4000.0; 3] };
     assert_eq!(paint_selected_from_pq(selected(1, &[2.0]), 1, &rgb, &pq, None).unwrap(), [2, 2, 2, 255]);
     assert_eq!(paint_selected_from_pq(selected(3, &[1.0, 2.0, 3.0]), 1, &single((0.0, 4000.0), ColormapName::Viridis), &pq, None).unwrap(), [1, 2, 3, 255]);
@@ -188,16 +189,17 @@ fn a_pixel_selection_takes_a_colour_formula_before_the_colour_map() {
     assert_ne!(levels[64], 64);
 
     let rgba = paint_selected_from_pq(selected(1, &[64.0, f32::NAN]), 2, &single((0.0, 255.0), ColormapName::Viridis), &pq, None).unwrap();
-    assert_eq!((&rgba[..3], &rgba[3..]), (&ColormapName::Viridis.lut().rgb[usize::from(levels[64])][..], &[255, 0, 0, 0, 0][..]));
+    assert_eq!((&rgba[..3], &rgba[3..]), (&ColormapName::Viridis.lut().rgb()[usize::from(levels[64])][..], &[255, 0, 0, 0, 0][..]));
     assert_eq!(paint_selected_from_pq(selected(1, &[64.0]), 1, &single((0.0, 255.0), ColormapName::Grayscale), &pq, None).unwrap(), [levels[64], levels[64], levels[64], 255]);
 
     let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
     assert_eq!(paint_selected_from_pq(selected(3, &[64.0, 0.0, 255.0]), 1, &rgb, &pq, None).unwrap(), [levels[64], 0, 255, 255]);
 
-    let classes = CustomColormap::from_json_str(r#"{"64": [1, 2, 3, 255]}"#, false).unwrap();
+    let classes = CustomColormapLookup::from_json(r#"{"64": [1, 2, 3, 255]}"#, cogzilla_kernel::colormap::JsonKind::Auto, ColormapKeys::Raw).unwrap().unwrap();
     let rgba = paint_selected_from_pq(selected(1, &[64.0]), 1, &single((0.0, 255.0), ColormapName::Grayscale), &pq, Some(&classes)).unwrap();
-    let mut mapped = [1u8, 2, 3, 255];
-    formula.apply_buffer_in_place(&mut mapped, 4);
+    let mut px = [[1u8, 2, 3, 255]];
+    formula.apply_rgba(&mut px, cogzilla_kernel::color_formula::Transparent::Skip);
+    let mapped = px[0];
     assert_ne!(mapped, [1, 2, 3, 255]);
     assert_eq!(rgba, mapped);
 
@@ -258,7 +260,7 @@ fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
     let decoded: Vec<(u16, u16)> = scanline[1..].chunks_exact(4).map(|c| (u16::from_be_bytes([c[0], c[1]]), u16::from_be_bytes([c[2], c[3]]))).collect();
     assert_eq!(decoded, vec![(0, 65535), (124, 65535), (65535, 65535), (0, 0)]);
 
-    let res = build_tile_request_for_tms(None, &parse_query(Some("bidx=1&bidx=2")), &TileRequestParams { tile: TileCoord { z: 0, x: 0, y: 0 }, scale_opt: None, ext_opt: Some("png"), default_bands: 2, sample_type: T::Uint16 }, "WebMercatorQuad", None, false);
+    let res = build_tile_request_for_tms(None, &parse_query(Some("bidx=1&bidx=2")), &TileRequestParams { tile: TileCoord::new(0, 0, 0), scale_opt: None, ext_opt: Some("png"), default_bands: 2, sample_type: T::Uint16 }, "WebMercatorQuad", None, false);
     assert!(matches!(res, Err(TilerError::BadRequest(_))), "got: {res:?}");
 }
 
@@ -327,7 +329,7 @@ fn colormap_param_sets_explicit_for_hillshade_and_stac_bbox_accepts_coord_crs() 
     let pq = parse_query(Some("algorithm=hillshade&colormap=terrain"));
     assert!(pq.colormap_explicit);
     match build_render_style(&pq, 1, cogzilla_tiler::SampleType::Float32).unwrap() {
-        RenderStyle::Dem { colormap, .. } => assert_eq!(colormap, ColormapName::from_str_opt("terrain").unwrap()),
+        RenderStyle::Dem { colormap, .. } => assert_eq!(colormap, "terrain".parse::<ColormapName>().unwrap()),
         other => panic!("expected RenderStyle::Dem, got {other:?}"),
     }
     assert!(validate_query(&["stac", "bbox", "0,0,1000,1000.png"], &parse_query(Some("url=foo.json&coord_crs=EPSG:3857"))).is_ok());
@@ -340,7 +342,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert_eq!((pq.resample, pq.reproject, pq.colormap), (ResampleMode::Nearest, ResampleMode::Nearest, ColormapName::Grayscale));
 
     for (x, y, crs84, ok) in [(3, 3, false, true), (4, 0, false, false), (0, 4, false, false), (7, 3, true, true), (8, 0, true, false), (0, 4, true, false)] {
-        let r = build_tile_request(None, &pq, &TileRequestParams { tile: TileCoord { z: 2, x, y }, scale_opt: None, ext_opt: Some("png"), default_bands: 3, sample_type: T::Uint8 }, crs84, None);
+        let r = build_tile_request(None, &pq, &TileRequestParams { tile: TileCoord::new(2, x, y), scale_opt: None, ext_opt: Some("png"), default_bands: 3, sample_type: T::Uint8 }, crs84, None);
         if ok { assert!(r.is_ok()); } else { assert!(matches!(r, Err(TilerError::NotFound(_)))); }
     }
 
@@ -358,7 +360,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
 
     let (y_p, sc_p, ext_o) = parse_y_scale_ext("1@2x").unwrap();
     assert_eq!((y_p, sc_p, ext_o), (1, Some(2), None));
-    let (treq, ct) = build_tile_request(None, &parse_query(Some("format=webp")), &TileRequestParams { tile: TileCoord { z: 2, x: 1, y: y_p }, scale_opt: sc_p, ext_opt: ext_o, default_bands: 3, sample_type: T::Uint8 }, false, None).unwrap();
+    let (treq, ct) = build_tile_request(None, &parse_query(Some("format=webp")), &TileRequestParams { tile: TileCoord::new(2, 1, y_p), scale_opt: sc_p, ext_opt: ext_o, default_bands: 3, sample_type: T::Uint8 }, false, None).unwrap();
     assert_eq!(ct, "image/webp");
     assert!(matches!(treq.format, OutputFormat::Webp { .. }));
 
@@ -367,14 +369,14 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert_eq!(default_rescale_for_dtype(T::Int16, true), (-32768.0, 32767.0));
     assert_eq!(aspect_preserving_dims([0.0, 0.0, 2.0, 1.0], 512), (512, 256));
     assert_eq!(aspect_preserving_dims([0.0, 0.0, 1.0, 4.0], 512), (128, 512));
-    let hex_lut = cogzilla_kernel::ColormapLut::from_json_str(r##"{"0":"#112233","255":"#ff000080"}"##).unwrap();
-    assert_eq!((hex_lut.rgb[0], hex_lut.rgba_u32[255].to_le_bytes()), ([0x11, 0x22, 0x33], [0xff, 0x00, 0x00, 0x80]));
+    let hex_lut = CustomColormap::from_json(r##"{"0":"#112233","255":"#ff000080"}"##, cogzilla_kernel::colormap::JsonKind::Auto).unwrap();
+    assert_eq!((hex_lut.color_at(0.0), hex_lut.color_at(255.0)), ([0x11, 0x22, 0x33, 0xff], [0xff, 0x00, 0x00, 0x80]));
 
     let pq_nd = parse_query(Some("nodata=nan&rescale=[0,%201000]&algorithm_params=%7B%22z_exaggeration%22:2.5%7D"));
     assert!(pq_nd.errors.is_empty() && pq_nd.nodata.unwrap().is_nan() && pq_nd.rescale == vec![RescaleSpec::Numeric(0.0, 1000.0)] && (pq_nd.z_factor - 2.5).abs() < 1e-6);
 
     let pq_cm = parse_query(Some("colormap=%7B%220%22:[0,0,0,255]%7D&colormap_name=viridis"));
-    assert!(pq_cm.errors.is_empty() && pq_cm.custom_colormap_json.is_none() && pq_cm.colormap == ColormapName::from_str_opt("viridis").unwrap());
+    assert!(pq_cm.errors.is_empty() && pq_cm.custom_colormap_json.is_none() && pq_cm.colormap == "viridis".parse::<ColormapName>().unwrap());
 
     let pq_tj = parse_query(Some("url=a.tif&minzoom=4&maxzoom=14&tile_format=webp"));
     assert!(pq_tj.errors.is_empty() && validate_query(&["cog", "WebMercatorQuad", "tilejson.json"], &pq_tj).is_ok());
@@ -508,11 +510,22 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
     }
 
     // 2. cog_standard_epsg: user-defined (32767) -> None, standard projected -> Some(32610), geographic -> Some(4326)
-    let mut gk = cogzilla_tiff::GeoKeys { model_type: Some(1), projected_cs_type: Some(32767), geographic_type: Some(4326), ..Default::default() };
+    let mut gk = {
+        let mut gk = cogzilla_tiff::GeoKeys::default();
+        gk.model_type = Some(1);
+        gk.projected_cs_type = Some(32767);
+        gk.geographic_type = Some(4326);
+        gk
+    };
     assert_eq!(cog_standard_epsg(&gk), None);
     gk.projected_cs_type = Some(32610);
     assert_eq!(cog_standard_epsg(&gk), Some(32610));
-    assert_eq!(cog_standard_epsg(&cogzilla_tiff::GeoKeys { model_type: Some(2), geographic_type: Some(4326), ..Default::default() }), Some(4326));
+    assert_eq!(cog_standard_epsg(&{
+        let mut gk = cogzilla_tiff::GeoKeys::default();
+        gk.model_type = Some(2);
+        gk.geographic_type = Some(4326);
+        gk
+    }), Some(4326));
 
     // 3. GEOTIFF_CONTENT_TYPE matches parse_ext_format("tif", ...)
     assert_eq!(parse_ext_format("tif", None, 85).unwrap().1, GEOTIFF_CONTENT_TYPE);
@@ -525,8 +538,8 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
     // 5-10. Per-asset bidx, linear_unit_metres, resolve_bbox_dst_crs, form exprs, resolve_zoom_range, WMTS tif, map.html
     let pq_ab = parse_query(Some("assets=visual|bidx=2&assets=nir&asset_as_band=true"));
     assert!(pq_ab.assets == ["visual", "nir"] && pq_ab.bidx.is_empty() && pq_ab.asset_bidx == [("visual".to_string(), vec![2])] && pq_ab.asset_as_band);
-    assert!((CrsModel::from_epsg(2227).unwrap().linear_unit_metres() - 1200.0 / 3937.0).abs() < 1e-6);
-    assert!((CrsModel::from_epsg(32610).unwrap().linear_unit_metres() - 1.0).abs() < 1e-9);
+    assert!((CrsModel::from_epsg(2227).unwrap().linear_unit().metres() - 1200.0 / 3937.0).abs() < 1e-6);
+    assert!((CrsModel::from_epsg(32610).unwrap().linear_unit().metres() - 1.0).abs() < 1e-9);
     assert_eq!(resolve_bbox_dst_crs(&parse_query(Some("url=a.tif&coord_crs=EPSG:32610"))).map(|(_, e)| e), Some(32610));
     assert_eq!(parse_query(Some("expression=b1+%3E+100")).expr_raw.as_deref(), Some("b1 > 100"));
     assert_eq!(parse_query(Some("expression=b1%3B+b2%3B+b3")).expr_raw.as_deref(), Some("b1; b2; b3"));
@@ -553,10 +566,10 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
     let (fx, fy) = utm01s.from_lonlat_deg(179.5, -18.0);
     assert!(fx >= fiji_b[0] && fx <= fiji_b[2] && fy >= fiji_b[1] && fy <= fiji_b[3] && (fiji_b[2] - fiji_b[0]) < 1_000_000.0);
 
-    let fiji_geo = normalize_render_bbox([177.0, -20.0, -178.0, -16.0], &CrsModel::Geographic).unwrap();
+    let fiji_geo = normalize_render_bbox([177.0, -20.0, -178.0, -16.0], &CrsModel::WGS84).unwrap();
     assert_eq!((fiji_geo, aspect_preserving_dims(fiji_geo, 512)), ([177.0, -20.0, 182.0, -16.0], (512, 410)));
-    assert!(normalize_render_bbox([0.0, 10.0, 1.0, -10.0], &CrsModel::Geographic).is_err());
-    assert!(normalize_render_bbox([10.0, 0.0, 5.0, 1.0], &CrsModel::Epsg3857).is_err());
+    assert!(normalize_render_bbox([0.0, 10.0, 1.0, -10.0], &CrsModel::WGS84).is_err());
+    assert!(normalize_render_bbox([10.0, 0.0, 5.0, 1.0], &CrsModel::WEB_MERCATOR).is_err());
 
     let am_wgs = bbox_to_wgs84([800_000.0, 0.0, 900_000.0, 100_000.0], Some(&CrsModel::from_epsg(32660).unwrap())).unwrap();
     assert!(am_wgs[0] > 179.0 && am_wgs[2] > 180.0 && (am_wgs[2] - am_wgs[0]) < 2.0);
@@ -565,10 +578,10 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
     let utm31_global = reproject_wgs84_bounds([-180.0, -90.0, 180.0, 90.0], &utm31).unwrap();
     assert!(utm31.from_lonlat_deg(3.0, 78.0).1 <= utm31_global[3]);
 
-    assert!(build_tile_request_for_tms(None, &parse_query(Some("url=a.tif&buffer=64")), &TileRequestParams { tile: TileCoord { z: 0, x: 0, y: 0 }, scale_opt: Some(4), ext_opt: Some("png"), default_bands: 1, sample_type: cogzilla_tiler::SampleType::Uint8 }, "CDB1GlobalGrid", None, true).is_err());
+    assert!(build_tile_request_for_tms(None, &parse_query(Some("url=a.tif&buffer=64")), &TileRequestParams { tile: TileCoord::new(0, 0, 0), scale_opt: Some(4), ext_opt: Some("png"), default_bands: 1, sample_type: cogzilla_tiler::SampleType::Uint8 }, "CDB1GlobalGrid", None, true).is_err());
 
     let m = 20_037_508.342_789_244;
-    let glob_3857 = bbox_to_wgs84([-m, -m, m, m], Some(&CrsModel::Epsg3857)).unwrap();
+    let glob_3857 = bbox_to_wgs84([-m, -m, m, m], Some(&CrsModel::WEB_MERCATOR)).unwrap();
     assert!((glob_3857[0] + 180.0).abs() < 1e-6 && (glob_3857[2] - 180.0).abs() < 1e-6);
     let polar_wgs = bbox_to_wgs84([-2_000_000.0, -2_000_000.0, 2_000_000.0, 2_000_000.0], Some(&CrsModel::from_epsg(3413).unwrap())).unwrap();
     assert_eq!((polar_wgs[0], polar_wgs[2], polar_wgs[3]), (-180.0, 180.0, 90.0));
@@ -676,7 +689,7 @@ fn audit91_native_bbox_dims_aspect_antimeridian_and_0_360() {
             .offsets_and_counts(Vec::new(), Vec::new())
             .build()
     };
-    let (geo, merc) = (cogzilla_tiler::CrsModel::Geographic, cogzilla_tiler::CrsModel::Epsg3857);
+    let (geo, merc) = (cogzilla_tiler::CrsModel::WGS84, cogzilla_tiler::CrsModel::WEB_MERCATOR);
     let m = 20_037_508.342_789_244;
 
     assert_eq!(native_bbox_dims_in_crs(&make_ifd(21600, 10800, 360.0 / 21600.0, -180.0 / 10800.0, -180.0, 90.0), &geo, &geo, [-180.0, -90.0, 180.0, 90.0], [-180.0, -90.0, 180.0, 90.0]), (4096, 2048));

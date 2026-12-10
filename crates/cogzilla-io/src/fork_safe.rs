@@ -61,10 +61,7 @@ impl<T: Send + Sync> ForkSafeStatic<T> {
                     return &entry.value;
                 }
             }
-            let fresh = Box::into_raw(Box::new(PidEntry {
-                pid,
-                value: init(),
-            }));
+            let fresh = Box::into_raw(Box::new(PidEntry { pid, value: init() }));
             match self
                 .active
                 .compare_exchange(ptr, fresh, Ordering::AcqRel, Ordering::Acquire)
@@ -98,7 +95,8 @@ mod unit_tests {
         static CELL: ForkSafeStatic<usize> = ForkSafeStatic::new();
         static INIT_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-        let first: &'static usize = CELL.get_or_init(|| INIT_CALLS.fetch_add(1, Ordering::SeqCst) + 1);
+        let first: &'static usize =
+            CELL.get_or_init(|| INIT_CALLS.fetch_add(1, Ordering::SeqCst) + 1);
         let first_again: &'static usize =
             CELL.get_or_init(|| INIT_CALLS.fetch_add(1, Ordering::SeqCst) + 1);
         assert_eq!(*first, 1);
@@ -157,7 +155,10 @@ mod unit_tests {
         );
         let first = results[0];
         for r in &results[1..] {
-            assert_eq!(*r, first, "all threads must observe the same published &'static value");
+            assert_eq!(
+                *r, first,
+                "all threads must observe the same published &'static value"
+            );
         }
     }
 }

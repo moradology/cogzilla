@@ -47,8 +47,8 @@ fn engine_with_tile_cache() -> Arc<TileEngine> {
 #[tokio::test]
 async fn registered_dataset_truncate_in_place_returns_error_and_server_keeps_running() {
     let dir = TempDir::new("reg_truncate_1226");
-    let tile = TileCoord { z: 10, x: 163, y: 395 };
-    let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(10, 163, 395);
+    let [minx, miny, maxx, maxy] = tile_bounds_3857(tile).to_array();
     let bbox = [minx, miny, maxx, maxy];
 
     let reg_path = dir.join("reg.tif");
@@ -103,8 +103,8 @@ async fn registered_dataset_truncate_in_place_returns_error_and_server_keeps_run
 #[tokio::test]
 async fn registered_dataset_same_size_inplace_rewrite_updates_pixels_and_etag_with_tile_cache() {
     let dir = TempDir::new("reg_rewrite_1226");
-    let tile = TileCoord { z: 10, x: 163, y: 395 };
-    let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(10, 163, 395);
+    let [minx, miny, maxx, maxy] = tile_bounds_3857(tile).to_array();
     let bbox = [minx, miny, maxx, maxy];
 
     let reg_path = dir.join("reg.tif");

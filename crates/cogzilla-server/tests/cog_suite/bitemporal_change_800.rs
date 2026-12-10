@@ -13,7 +13,7 @@ use hyper::StatusCode;
 use serde_json::json;
 
 fn lonlat_to_utm(epsg: u16, lon: f64, lat: f64) -> (f64, f64) {
-    CrsModel::from_epsg(epsg).unwrap().from_lonlat_deg(lon, lat)
+    CrsModel::from_epsg(u32::from(epsg)).unwrap().from_lonlat_deg(lon, lat)
 }
 
 #[tokio::test]
@@ -50,18 +50,24 @@ async fn multi_item_stac_cross_utm_dnbr_and_sar_log_ratio_all_routes() {
     write_f32_projected_cog(&post_swir_path, &g11, &vec![0.5f32; px_count]);
 
     // Derive exact WGS84 bboxes matching each COG so bounds/tiles tests are consistent
-    let wgs10 = utm10.wgs84_bounds(
-        &cogzilla_raster::Affine2D { a: 80.0, b: 0.0, c: ox10, d: 0.0, e: -80.0, f: oy10 },
-        None,
-        64,
-        64,
-    );
-    let wgs11 = utm11.wgs84_bounds(
-        &cogzilla_raster::Affine2D { a: 90.0, b: 0.0, c: ox11, d: 0.0, e: -90.0, f: oy11 },
-        None,
-        64,
-        64,
-    );
+    let wgs10 = utm10
+        .wgs84_bounds(
+            &cogzilla_raster::Affine2D { a: 80.0, b: 0.0, c: ox10, d: 0.0, e: -80.0, f: oy10 },
+            None,
+            64,
+            64,
+        )
+        .to_unwrapped_bounds()
+        .to_array();
+    let wgs11 = utm11
+        .wgs84_bounds(
+            &cogzilla_raster::Affine2D { a: 90.0, b: 0.0, c: ox11, d: 0.0, e: -90.0, f: oy11 },
+            None,
+            64,
+            64,
+        )
+        .to_unwrapped_bounds()
+        .to_array();
 
     let pre_item_path = p.join("pre_item.json");
     let post_item_path = p.join("post_item.json");
@@ -235,18 +241,24 @@ async fn mosaic_dual_window_stac_catalog_and_validation() {
     write_f32_projected_cog(&t2_low, &g_main, &vec![0.8f32; n_px]);
     write_f32_projected_cog(&t2_high, &g_main, &vec![1.0f32; n_px]);
 
-    let wgs_main = utm.wgs84_bounds(
-        &cogzilla_raster::Affine2D { a: 150.0, b: 0.0, c: ox, d: 0.0, e: -150.0, f: oy },
-        None,
-        64,
-        64,
-    );
-    let wgs_t1_only = utm.wgs84_bounds(
-        &cogzilla_raster::Affine2D { a: 150.0, b: 0.0, c: ox_t1_only, d: 0.0, e: -150.0, f: oy_t1_only },
-        None,
-        64,
-        64,
-    );
+    let wgs_main = utm
+        .wgs84_bounds(
+            &cogzilla_raster::Affine2D { a: 150.0, b: 0.0, c: ox, d: 0.0, e: -150.0, f: oy },
+            None,
+            64,
+            64,
+        )
+        .to_unwrapped_bounds()
+        .to_array();
+    let wgs_t1_only = utm
+        .wgs84_bounds(
+            &cogzilla_raster::Affine2D { a: 150.0, b: 0.0, c: ox_t1_only, d: 0.0, e: -150.0, f: oy_t1_only },
+            None,
+            64,
+            64,
+        )
+        .to_unwrapped_bounds()
+        .to_array();
 
     let fc_path = p.join("catalog.json");
     let fc_json = json!({
@@ -415,12 +427,15 @@ async fn mosaic_dual_window_named_asset_parity_all_routes() {
     write_f32_projected_cog(&t2_red, &g_red, &vec![13.0f32; 64 * 64]);
     write_f32_projected_cog(&t2_nir, &g_nir, &vec![89.0f32; 32 * 32]);
 
-    let wgs_main = utm.wgs84_bounds(
-        &cogzilla_raster::Affine2D { a: 150.0, b: 0.0, c: ox, d: 0.0, e: -150.0, f: oy },
-        None,
-        64,
-        64,
-    );
+    let wgs_main = utm
+        .wgs84_bounds(
+            &cogzilla_raster::Affine2D { a: 150.0, b: 0.0, c: ox, d: 0.0, e: -150.0, f: oy },
+            None,
+            64,
+            64,
+        )
+        .to_unwrapped_bounds()
+        .to_array();
 
     let fc_path = p.join("multi_asset_catalog.json");
     let fc_json = json!({

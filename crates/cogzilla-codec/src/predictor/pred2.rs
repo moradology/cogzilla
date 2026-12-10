@@ -2,12 +2,12 @@
 
 use crate::ByteOrder;
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use super::prefix_sum_stride1_simd;
 use super::{
     BandStatAcc, check_complex_f32, check_complex_f64, check_val, check_val_f64, finalize_stats,
     validate_tile_buf,
 };
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-use super::prefix_sum_stride1_simd;
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
 
@@ -804,7 +804,13 @@ pub fn reconstruct_int32(
             }
         },
         u32::wrapping_add,
-        |bits| if signed { (bits as i32) as f64 } else { bits as f64 },
+        |bits| {
+            if signed {
+                (bits as i32) as f64
+            } else {
+                bits as f64
+            }
+        },
     )
 }
 
@@ -956,11 +962,7 @@ pub fn reconstruct_int64(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn reconstruct_complex_int_impl<
-    T: Copy + Default,
-    F: Copy,
-    S: std::ops::DerefMut<Target = [F]>,
->(
+fn reconstruct_complex_int_impl<T: Copy + Default, F: Copy, S: std::ops::DerefMut<Target = [F]>>(
     raw_len: usize,
     tile: super::ReconstructTileSpec,
     bytes_per_complex: usize,
@@ -1161,9 +1163,7 @@ pub fn reconstruct_u8(
         let handled = false;
 
         if !handled {
-            if horizontal_diff
-                && let Some(slice) = std::sync::Arc::get_mut(&mut rgb)
-            {
+            if horizontal_diff && let Some(slice) = std::sync::Arc::get_mut(&mut rgb) {
                 for y in 0..h {
                     let row = &mut slice[y * w * 3..(y + 1) * w * 3];
                     let mut acc = [0u8; 3];
@@ -1370,22 +1370,23 @@ pub fn encode_predictor2_le(
     bands_in_tile: usize,
     bytes_per_sample: usize,
 ) -> Result<(), CodecError> {
-    if !matches!(bytes_per_sample, 1 | 2 | 4 | 8) {
+    let Some(width) = tiff_predictor::SampleWidth::from_bytes(bytes_per_sample) else {
         return Err(CodecError::Unsupported(format!(
             "encode_predictor2_le: unsupported sample width {bytes_per_sample}"
         )));
-    }
+    };
     if bands_in_tile < 1 {
         return Err(CodecError::Unsupported(
             "encode_predictor2_le: bands_in_tile must be >= 1".into(),
         ));
     }
     validate_tile_buf(buf.len(), tile_w, tile_h, bands_in_tile, bytes_per_sample)?;
-    let layout = tiff_predictor::TileLayout::new(tile_w as usize, tile_h as usize, bands_in_tile);
+    let layout = tiff_predictor::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile)
+        .map_err(|e| CodecError::Unsupported(format!("encode_predictor2_le: {e}")))?;
     tiff_predictor::predictor2::encode_in_place(
         buf,
         layout,
-        bytes_per_sample,
+        width,
         tiff_predictor::ByteOrder::Little,
     )
     .map_err(|e| CodecError::Unsupported(format!("encode_predictor2_le: {e}")))

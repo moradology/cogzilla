@@ -227,7 +227,7 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
         &BboxDimsQuery {
             wgs_bbox: [0.0, 0.0, 2.0, 2.0],
             dst_bbox: [0.0, 0.0, 2.0, 2.0],
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: &CrsModel::WGS84,
             q_w: Some(64),
             q_h: Some(32),
             max_dim: 256,
@@ -239,7 +239,7 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
     // asset_info_json (default WGS84 + explicit EPSG:3857 bounds_crs)
     let info_wgs = asset_info_json(&engine, asset0, None, &ortho).unwrap();
     assert!(info_wgs.get("bounds").is_some());
-    let info_3857 = asset_info_json(&engine, asset0, Some(&(CrsModel::Epsg3857, 3857)), &ortho).unwrap();
+    let info_3857 = asset_info_json(&engine, asset0, Some(&(CrsModel::WEB_MERCATOR, 3857)), &ortho).unwrap();
     assert!(info_3857.get("bounds").is_some());
 
     // build_resolved_style_for_assets & target_grid_asset & stac_reader_from_assets

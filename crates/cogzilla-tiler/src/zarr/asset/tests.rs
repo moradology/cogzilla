@@ -20,7 +20,7 @@ fn zarr_open_opts_defaults_and_pinned() {
 
 #[test]
 fn temporal_raster_cube_dimension_accessors() {
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 6, 5)
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 6, 5)
         .expect("geobox");
     let cube = TemporalRasterCube {
         geobox,
@@ -202,20 +202,20 @@ mod async_tests {
         let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").expect("WebMercatorQuad");
         let (minz, maxz) = zarr_zoom_range(tms, &temp);
         assert!(minz <= maxz);
-        assert!(zarr_asset_covers_bbox(&temp, &CrsModel::Geographic, [1.0, 1.0, 2.0, 2.0]));
-        assert!(!zarr_asset_covers_bbox(&temp, &CrsModel::Geographic, [50.0, 50.0, 60.0, 60.0]));
+        assert!(zarr_asset_covers_bbox(&temp, &CrsModel::WGS84, [1.0, 1.0, 2.0, 2.0]));
+        assert!(!zarr_asset_covers_bbox(&temp, &CrsModel::WGS84, [50.0, 50.0, 60.0, 60.0]));
 
         // Footprint checks inside and outside bounds.
-        let fp_in = sample_zarr_footprint(&temp, [0.0, 0.0, 4.0, 4.0], &CrsModel::Geographic, 4, 4, None);
+        let fp_in = sample_zarr_footprint(&temp, [0.0, 0.0, 4.0, 4.0], &CrsModel::WGS84, 4, 4, None);
         assert_eq!(fp_in.len(), 16);
         assert!(fp_in.iter().all(|&v| v));
 
-        let fp_out = sample_zarr_footprint(&temp, [50.0, 50.0, 54.0, 54.0], &CrsModel::Geographic, 2, 2, None);
+        let fp_out = sample_zarr_footprint(&temp, [50.0, 50.0, 54.0, 54.0], &CrsModel::WGS84, 2, 2, None);
         assert_eq!(fp_out, vec![false; 4]);
 
         // sample_zarr_plane in-bounds, out-of-bounds, and with nodata_override.
         let plane = sample_zarr_plane(
-            &temp, [0.0, 0.0, 4.0, 4.0], &CrsModel::Geographic, 4, 4, None,
+            &temp, [0.0, 0.0, 4.0, 4.0], &CrsModel::WGS84, 4, 4, None,
             ResampleMode::Nearest, None, true, false,
         )
         .await
@@ -224,7 +224,7 @@ mod async_tests {
         assert!((plane[15] - 160.0).abs() < 1e-3);
 
         let plane_oob = sample_zarr_plane(
-            &temp, [50.0, 50.0, 54.0, 54.0], &CrsModel::Geographic, 2, 2, None,
+            &temp, [50.0, 50.0, 54.0, 54.0], &CrsModel::WGS84, 2, 2, None,
             ResampleMode::Nearest, None, true, false,
         )
         .await
@@ -232,7 +232,7 @@ mod async_tests {
         assert!(plane_oob.iter().all(|v| v.is_nan()));
 
         let plane_nd = sample_zarr_plane(
-            &temp, [0.0, 0.0, 4.0, 4.0], &CrsModel::Geographic, 4, 4, None,
+            &temp, [0.0, 0.0, 4.0, 4.0], &CrsModel::WGS84, 4, 4, None,
             ResampleMode::Nearest, Some(10.0), true, false,
         )
         .await

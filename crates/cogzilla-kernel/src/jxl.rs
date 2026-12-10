@@ -215,10 +215,7 @@ mod tests {
         assert_eq!(&opaque[..2], &[0xFF, 0x0A]);
 
         let f: OutputFormat = "jxl".parse().unwrap();
-        assert_eq!(
-            f,
-            OutputFormat::jxl(None, true)
-        );
+        assert_eq!(f, OutputFormat::jxl(None, true));
         assert_eq!(f.as_str(), "jxl");
 
         // Large 4096 and 16384 empty tiles encode directly without allocating raw RGBA buffers.

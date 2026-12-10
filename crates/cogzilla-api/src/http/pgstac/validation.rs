@@ -59,7 +59,7 @@ pub(super) fn check_coord_crs(pq: &ParsedQuery, pairs: &[(String, String)]) -> R
 
 pub(super) fn in_degrees(pq: &ParsedQuery, pairs: &[(String, String)], x: f64, y: f64) -> Result<(f64, f64), Resp> {
     coords_in_degrees(pq.coord_crs_3857, pq.coord_crs.as_ref(), query_value(pairs, "coord_crs"), x, y, |raw| {
-        crate::http::parse_coord_crs_with_epsg(raw).ok()
+        crate::http::parse_coord_crs_with_epsg(raw).ok().and_then(|(c, e)| Some((c, u16::try_from(e).ok()?)))
     }).map_err(|e| engine_error(&e))
 }
 
@@ -206,7 +206,7 @@ pub(super) fn renderer_assets(pq: &mut ParsedQuery, query: &MosaicQuery) -> Resu
 }
 
 pub(super) fn parse_zxy(zs: &str, xs: &str, y: u32) -> Result<Option<TileCoord>, Resp> {
-    parse_zxy_raw(zs, xs, y).map(|opt| opt.map(|(z, x, y)| TileCoord { z, x, y })).map_err(param_error)
+    parse_zxy_raw(zs, xs, y).map(|opt| opt.map(|(z, x, y)| TileCoord::new(z, x, y))).map_err(param_error)
 }
 
 #[derive(Clone, Copy)]
@@ -263,18 +263,20 @@ pub(super) fn normalized_index_as_band_math(pq: &mut ParsedQuery, ext: Option<&s
 /// Resolve input `coord_crs` on pgSTAC bbox/part routes (defaults to WGS84 / EPSG:4326).
 pub(super) fn resolve_coord_crs(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<(CrsModel, u16), Resp> {
     if pq.coord_crs_3857 {
-        Ok((CrsModel::Epsg3857, 3857))
+        Ok((CrsModel::WEB_MERCATOR, 3857))
     } else if let (Some(crs), Some(epsg)) = (pq.coord_crs.clone(), pq.coord_crs_epsg) {
         Ok((crs, epsg))
     } else if let Some(raw) = query_value(pairs, "coord_crs") {
-        crate::http::parse_coord_crs_with_epsg(raw).map_err(|_| {
-            detail(
-                StatusCode::BAD_REQUEST,
-                format!("coord_crs '{}' is not supported on pgSTAC mosaic routes", raw.to_ascii_lowercase()),
-            )
-        })
+        crate::http::parse_coord_crs_with_epsg(raw)
+            .and_then(|(c, e)| u16::try_from(e).map(|e| (c, e)).map_err(|_| String::new()))
+            .map_err(|_| {
+                detail(
+                    StatusCode::BAD_REQUEST,
+                    format!("coord_crs '{}' is not supported on pgSTAC mosaic routes", raw.to_ascii_lowercase()),
+                )
+            })
     } else {
-        Ok((CrsModel::Geographic, 4326))
+        Ok((CrsModel::WGS84, 4326))
     }
 }
 
@@ -282,12 +284,14 @@ pub(super) fn resolve_coord_crs(pq: &ParsedQuery, pairs: &[(String, String)]) ->
 pub(super) fn resolve_dst_crs(pairs: &[(String, String)], default: (CrsModel, u16)) -> Result<(CrsModel, u16), Resp> {
     match query_value(pairs, "dst_crs") {
         None => Ok(default),
-        Some(dst) => crate::http::parse_coord_crs_with_epsg(dst).map_err(|_| {
-            detail(
-                StatusCode::BAD_REQUEST,
-                format!("dst_crs '{dst}' is not supported on pgSTAC mosaic routes"),
-            )
-        }),
+        Some(dst) => crate::http::parse_coord_crs_with_epsg(dst)
+            .and_then(|(c, e)| u16::try_from(e).map(|e| (c, e)).map_err(|_| String::new()))
+            .map_err(|_| {
+                detail(
+                    StatusCode::BAD_REQUEST,
+                    format!("dst_crs '{dst}' is not supported on pgSTAC mosaic routes"),
+                )
+            }),
     }
 }
 

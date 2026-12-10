@@ -5,7 +5,7 @@ use crate::common;
 use common::{Grid4326, TempDir, get, get_hdrs, test_engine, write_f32_cog_4326, write_zarr_v3_f32_4326};
 
 use cogzilla_proj::{TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
-use cogzilla_kernel::vector::mvt::{shoelace_2x_f64, shoelace_2x_i64};
+use cogzilla_kernel::vector::{shoelace_2x_f64, shoelace_2x_i64};
 use hyper::StatusCode;
 use serde_json::json;
 
@@ -167,10 +167,10 @@ async fn mvt_contours_isobands_and_polygonize_across_cog_stac_and_zarr() {
     let tmp = TempDir::new("788_e2e");
 
     // 1. Continuous Gaussian hill + sloped ramp COG + Zarr + STAC item
-    let b_left = tile_bounds_3857(TileCoord { z: 8, x: 41, y: 90 });
-    let b_right = tile_bounds_3857(TileCoord { z: 8, x: 42, y: 90 });
-    let (lon_min, lat_min) = mercator_to_lonlat_deg(b_left.0, b_left.1);
-    let (lon_max, lat_max) = mercator_to_lonlat_deg(b_right.2, b_right.3);
+    let b_left = tile_bounds_3857(TileCoord::new(8, 41, 90));
+    let b_right = tile_bounds_3857(TileCoord::new(8, 42, 90));
+    let (lon_min, lat_min) = mercator_to_lonlat_deg(b_left.min_x, b_left.min_y);
+    let (lon_max, lat_max) = mercator_to_lonlat_deg(b_right.max_x, b_right.max_y);
     let (c_lon, c_lat) = (0.5 * (lon_min + lon_max), 0.5 * (lat_min + lat_max));
 
     let hill_fn = |lon: f64, lat: f64| -> f32 {

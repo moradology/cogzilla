@@ -142,7 +142,7 @@ fn buffer_band_f32(buf: &RasterBuffer, band: usize) -> Vec<f32> {
 
 #[test]
 fn f32_planes_to_raster_buffer_all_valid_and_metadata() {
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 2.0, 2.0], CrsModel::Geographic, 2, 2).unwrap();
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 2.0, 2.0], CrsModel::WGS84, 2, 2).unwrap();
     let planes = vec![vec![1.0, 2.0, 3.0, 4.0], vec![10.0, 20.0, 30.0, 40.0]];
     let meta = vec![
         BandMeta {
@@ -170,7 +170,7 @@ fn f32_planes_to_raster_buffer_all_valid_and_metadata() {
 
 #[test]
 fn f32_planes_to_raster_buffer_marks_non_finite_and_short_planes_invalid() {
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 1.0], CrsModel::Geographic, 4, 1).unwrap();
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 1.0], CrsModel::WGS84, 4, 1).unwrap();
     // Pixel 0: finite in both; Pixel 1: NaN in band 0; Pixel 2: +Inf in band 1; Pixel 3: short plane
     let planes = vec![
         vec![1.0, f32::NAN, 3.0, 4.0],
@@ -286,7 +286,7 @@ async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
         &SlotPlaneParams {
             src_band: 1,
             eff_bbox: bounds,
-            eff_crs: &CrsModel::Geographic,
+            eff_crs: &CrsModel::WGS84,
             w: 4,
             h: 4,
             poly_mask: None,
@@ -309,7 +309,7 @@ async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
             &SlotPlaneParams {
                 src_band: 2,
                 eff_bbox: bounds,
-                eff_crs: &CrsModel::Geographic,
+                eff_crs: &CrsModel::WGS84,
                 w: 4,
                 h: 4,
                 poly_mask: None,
@@ -335,7 +335,7 @@ async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
         &SlotPlaneParams {
             src_band: 1,
             eff_bbox: bounds,
-            eff_crs: &CrsModel::Geographic,
+            eff_crs: &CrsModel::WGS84,
             w: 4,
             h: 4,
             poly_mask: None,
@@ -368,7 +368,7 @@ async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
         &SlotPlaneParams {
             src_band: 1,
             eff_bbox: bounds,
-            eff_crs: &CrsModel::Geographic,
+            eff_crs: &CrsModel::WGS84,
             w: 4,
             h: 4,
             poly_mask: Some(&pm),
@@ -411,7 +411,7 @@ async fn resolve_expr_footprint_mask_union_intersection_constant_and_cache() {
     let params = SlotFootprintParams {
         eff_bbox: [0.0, 0.0, 6.0, 4.0],
         dst_affine: None,
-        eff_crs: &CrsModel::Geographic,
+        eff_crs: &CrsModel::WGS84,
         w: 6,
         h: 2,
         poly_mask: None,
@@ -487,7 +487,7 @@ async fn read_mixed_raster_geobox_empty_assets_and_out_of_range_errors() {
         StacRasterAsset::Cog(ctx.open_cog("mem://a1.tif").await.unwrap()),
         StacRasterAsset::Cog(ctx.open_cog("mem://a2.tif").await.unwrap()),
     ];
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
 
     // Empty assets
     let empty: Vec<StacRasterAsset<MemoryByteStore>> = Vec::new();
@@ -541,7 +541,7 @@ async fn read_mixed_raster_geobox_all_indices_slot_bands_and_names() {
         StacRasterAsset::Cog(ctx.open_cog("mem://hi.tif").await.unwrap()),
         StacRasterAsset::Cog(ctx.open_cog("mem://lo.tif").await.unwrap()),
     ];
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
 
     // BandSelection::All with slot_bands=[2, 1] and partial slot_names=["nir"]
     let opts = ReadOpts {
@@ -606,7 +606,7 @@ async fn read_mixed_raster_geobox_expr_expr_multi_halo_and_reprojection() {
         StacRasterAsset::Cog(ctx.open_cog("mem://red.tif").await.unwrap()),
         StacRasterAsset::Cog(ctx.open_cog("mem://nir.tif").await.unwrap()),
     ];
-    let geobox = GeoBox::from_bbox([1.0, 1.0, 7.0, 7.0], CrsModel::Geographic, 4, 4).unwrap();
+    let geobox = GeoBox::from_bbox([1.0, 1.0, 7.0, 7.0], CrsModel::WGS84, 4, 4).unwrap();
 
     // Single Expr (NDVI = (30 - 10) / (30 + 10) = 0.5)
     let ndvi = read_mixed_raster_geobox(
@@ -714,7 +714,7 @@ async fn read_mixed_raster_geobox_rejects_unsupported_ops_with_zero_fetches() {
         StacRasterAsset::Cog(ctx.open_cog("mem://a3.tif").await.unwrap()),
         StacRasterAsset::Cog(ctx.open_cog("mem://a4.tif").await.unwrap()),
     ];
-    let geobox = GeoBox::from_bbox([1.0, 1.0, 7.0, 7.0], CrsModel::Geographic, 4, 4).unwrap();
+    let geobox = GeoBox::from_bbox([1.0, 1.0, 7.0, 7.0], CrsModel::WGS84, 4, 4).unwrap();
 
     let unsupported = vec![
         BandSelection::Speckle {
@@ -759,7 +759,7 @@ async fn read_mixed_raster_geobox_working_mem_limit_fails_fast() {
         .with_working_mem(Arc::new(WorkingMemoryBudget::new(1024 * 1024)));
     let assets: Vec<StacRasterAsset<MemoryByteStore>> =
         vec![StacRasterAsset::Cog(ctx.open_cog("mem://a1.tif").await.unwrap())];
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 2048, 1024).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 2048, 1024).unwrap();
 
     let err = read_mixed_raster_geobox(&ctx, &assets, None, &[], &geobox, &ReadOpts::default())
         .await
@@ -789,7 +789,7 @@ async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
     };
     let req = BboxRenderRequest {
         bbox: bounds,
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 4,
         height: 4,
@@ -908,7 +908,7 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
         &SlotPlaneParams {
             src_band: 1,
             eff_bbox: bounds,
-            eff_crs: &CrsModel::Geographic,
+            eff_crs: &CrsModel::WGS84,
             w: 4,
             h: 4,
             poly_mask: None,
@@ -937,7 +937,7 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
             &SlotFootprintParams {
                 eff_bbox: bounds,
                 dst_affine: None,
-                eff_crs: &CrsModel::Geographic,
+                eff_crs: &CrsModel::WGS84,
                 w: 4,
                 h: 4,
                 poly_mask: None,
@@ -952,7 +952,7 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
 
     // 3. Mixed COG + Zarr read_mixed_raster_geobox
     let assets = vec![cog_asset, zarr_asset.clone()];
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
     let buf = read_mixed_raster_geobox(
         &ctx,
         &assets,
@@ -977,7 +977,7 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
     };
     let req = BboxRenderRequest {
         bbox: bounds,
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 4,
         height: 4,
@@ -1042,7 +1042,7 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
 
     let bounds = [0.0, 0.0, 4.0, 4.0];
     let geobox = |a, b, c, d, e, f, w, h| {
-        GeoBox::new(CrsModel::Geographic, Affine2D { a, b, c, d, e, f }, w, h).unwrap()
+        GeoBox::new(CrsModel::WGS84, Affine2D { a, b, c, d, e, f }, w, h).unwrap()
     };
     let store = MemoryByteStore::new();
     store.insert("mem://nu1.tif", make_const_cog_bytes(4, 4, bounds, &[10.0]));
@@ -1219,7 +1219,7 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
     );
 
     // 4096x1 target + halo=1 -> padded 4098 > 4096 must fail fast with BadRequest.
-    let edge_4096 = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4096, 1).unwrap();
+    let edge_4096 = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4096, 1).unwrap();
     let err_halo = read_mixed_raster_geobox(
         &hctx, &hassets, None, &names, &edge_4096,
         &ReadOpts { bands: BandSelection::Expr(focal_prog), ..ReadOpts::default() },
@@ -1251,7 +1251,7 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
     // A rectangular 8x4 grid over [0, 0, 4, 2] has 0.5-unit pixels on both axes. The corner
     // lattice is (W + 1) x (H + 1), with sample centers on the exact pixel corners; Polygonize
     // keeps pixel-center sampling even when corner_lattice is set.
-    let rect = GeoBox::from_bbox([0.0, 0.0, 4.0, 2.0], CrsModel::Geographic, 8, 4).unwrap();
+    let rect = GeoBox::from_bbox([0.0, 0.0, 4.0, 2.0], CrsModel::WGS84, 8, 4).unwrap();
     let lattice = crate::vector::vector_sample_geobox(&rect, Contours, true).unwrap();
     assert_eq!((lattice.width, lattice.height), (9, 5));
     assert_eq!(lattice.bounds(), [-0.25, -0.25, 4.25, 2.25]);
@@ -1260,7 +1260,7 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
         assert_eq!((poly.width, poly.height, poly.bounds()), (8, 4, rect.bounds()));
     }
     // Polygonize accepts a single-row grid, which needs no 2x2 marching-squares cell.
-    let row = GeoBox::from_bbox([0.0, 0.0, 4.0, 1.0], CrsModel::Geographic, 4, 1).unwrap();
+    let row = GeoBox::from_bbox([0.0, 0.0, 4.0, 1.0], CrsModel::WGS84, 4, 1).unwrap();
     for corner_lattice in [false, true] {
         let out = crate::vector::encode_vector_grid(
             vec![1.0, 1.0, 2.0, 2.0],

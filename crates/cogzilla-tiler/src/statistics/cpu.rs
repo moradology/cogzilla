@@ -102,7 +102,7 @@ pub(super) fn finalize_acc_with_optional_gpu(
     gpu_dtype: HistDtype,
     finalize: &BandStatsFinalize<'_>,
 ) -> serde_json::Value {
-    if let BandStatsAcc::Floats(ref vals) = acc
+    if let Some(vals) = acc.f32_values()
         && !finalize.opts.categorical
         && finalize.opts.histogram_edges.is_none()
         && let Some(gpu_ref) = gpu
@@ -269,6 +269,7 @@ pub(super) fn compute_statistics_checked(
     if let Some(ref exprs) = opts.expressions
         && !exprs.is_empty()
     {
+        let exprs = &crate::ExprProgram::wrap_all(exprs);
         return Ok(compute_expression_statistics_cpu(
             &ExprStatsParams {
                 cog,
@@ -367,7 +368,7 @@ pub(super) fn compute_statistics_checked(
                         .and_then(crate::gpu::GpuBboxResult::into_stats)?;
                     let bname = format!("b{}", b + 1);
                     let dtype = cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale);
-                    Some((bname.clone(), gpu_band_stats_to_json(&gs, total_pixels, &bname, &opts.core(), dtype, None)?))
+                    Some((bname.clone(), gpu_band_stats_to_json(&gs, total_pixels, &bname, opts, dtype, None)?))
                 }) {
                     return Ok(gpu_val);
                 }
@@ -378,7 +379,7 @@ pub(super) fn compute_statistics_checked(
     let mut per_band: Vec<BandStatsAcc> = (0..count)
         .map(|b| {
             if unscale && band_unscale_needs_f64(cog, b) {
-                BandStatsAcc::Floats64(Vec::with_capacity(denom_pixels))
+                BandStatsAcc::f64_with_capacity(denom_pixels)
             } else {
                 cogzilla_zonal::band_stats_acc_for(ifd.sample_type, denom_pixels)
             }
@@ -452,7 +453,7 @@ pub(super) fn compute_statistics_checked(
                 offset: cog.index.band_offset_f64(b),
                 nodata_override,
                 description: &bname,
-                opts: &opts.core(),
+                opts,
                 dtype: Some(band_hist_dtype(
                     ifd.sample_type,
                     unscale,

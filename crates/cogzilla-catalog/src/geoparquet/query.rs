@@ -3,7 +3,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use cogzilla_io::ByteStore;
-use mini_parquet::SpatialBoundEvidence;
+use mini_parquet::geoparquet::SpatialBoundEvidence;
 use crate::coverage::{
     Coverage, Polygon, SampleGrid, WkbDecodeError, decode_wkb_with_edges, walk_catalog_wkb,
 };
@@ -205,14 +205,14 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
         )));
     }
     let id_leaf = part.id_leaf.or_else(|| {
-        part.meta
+        part.meta()
             .leaf_by_path(&["href"])
-            .or_else(|| part.meta.leaf_by_path(&["patch_id"]))
-            .map(|l| l.leaf_index)
+            .or_else(|| part.meta().leaf_by_path(&["patch_id"]))
+            .map(|l| l.leaf_index())
     });
     let dt_leaf = part
         .datetime_leaf
-        .or_else(|| part.meta.leaf_by_path(&["timestamp"]).map(|l| l.leaf_index));
+        .or_else(|| part.meta().leaf_by_path(&["timestamp"]).map(|l| l.leaf_index()));
 
     let resolve_prop = |prop: &str| -> Option<usize> {
         part.prop_leaves.get(prop).copied().or(match prop {
@@ -238,7 +238,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
 
     let mut scenes = Vec::new();
     let probe = cogzilla_io::current_cancel_probe();
-    for (rg_idx, rg) in part.meta.row_groups.iter().enumerate() {
+    for (rg_idx, rg) in part.meta().row_groups().iter().enumerate() {
         cogzilla_io::parquet_bridge::check_cancelled(&probe)?;
         if let Some(qb) = query_bbox
             && part.rg_bounds[rg_idx].can_prune_for_query(qb)
@@ -246,9 +246,9 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             continue;
         }
         if let Some(filter) = cql2
-            && filter.prune_row_group(&part.meta, rg, &|prop| {
+            && filter.prune_row_group(part.meta(), rg, &|prop| {
                 let li = resolve_prop(prop)?;
-                let leaf = &part.meta.leaves[li];
+                let leaf = &part.meta().leaves()[li];
                 // RFC 3339 offsets make lexical bounds unsafe after timestamp coercion.
                 (!super::decode::is_datetime_string_leaf(leaf)).then_some(li)
             }) == PruneDecision::DefiniteSkip
@@ -287,7 +287,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             let dc = cols.get(li).ok_or_else(|| {
                 CatalogError::BadRequest(format!("missing decoded column for --filter property {prop:?}"))
             })?;
-            let vals = decoded_column_to_row_values_with_dt(dc, &part.meta.leaves[*li], dc.def_levels.len(), true)?;
+            let vals = decoded_column_to_row_values_with_dt(dc, &part.meta().leaves()[*li], dc.num_slots(), true)?;
             cql_cols.insert(prop.clone(), vals);
         }
 
@@ -297,7 +297,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             (rbs, None, n)
         } else {
             let gl = part.geometry_leaf.ok_or_else(|| CatalogError::BadRequest("missing geometry column".into()))?;
-            let geom_bytes = cols.remove(&gl).ok_or_else(|| CatalogError::BadRequest("missing geometry column".into()))?.take_flat_bytes()?;
+            let geom_bytes = cols.remove(&gl).ok_or_else(|| CatalogError::BadRequest("missing geometry column".into()))?.into_flat_bytes()?;
             let n = geom_bytes.len();
             (vec![None; n], Some(geom_bytes), n)
         };
@@ -311,7 +311,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
                 read_and_decode_row_group(io, &part, rg_idx, &[gl], 4).await?;
             _geometry_lease = glease;
             if let Some(dc) = gcols.remove(&gl) {
-                let gb = dc.take_flat_bytes()?;
+                let gb = dc.into_flat_bytes()?;
                 if gb.len() != n_rows {
                     return Err(CatalogError::BadRequest(format!("catalog {uri:?} row group {rg_idx} geometry column length {} != {n_rows}", gb.len())));
                 }
@@ -324,7 +324,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             None => vec![None; n_rows],
         };
         let dts = match dt_leaf
-            .and_then(|li| cols.remove(&li).map(|dc| (dc, part.meta.leaves[li].timestamp_unit())))
+            .and_then(|li| cols.remove(&li).map(|dc| (dc, part.meta().leaves()[li].timestamp_unit())))
         {
             Some((dc, Some((unit, true)))) => dc
                 .into_flat_i64()?
@@ -384,19 +384,16 @@ async fn read_and_decode_row_group<S: ByteStore>(
     rg_idx: usize,
     leaves: &[usize],
     concurrency: usize,
-) -> Result<(HashMap<usize, mini_parquet::DecodedColumn>, mini_parquet::work::WorkingMemoryLease), CatalogError> {
+) -> Result<(HashMap<usize, mini_parquet::DecodedColumn>, mini_parquet::Reservation), CatalogError> {
     let probe = cogzilla_io::current_cancel_probe();
-    mini_parquet::fetch_row_group_leaves_with_probe(
-        &part.meta,
-        rg_idx,
-        part.tail.file_size,
-        leaves,
-        cogzilla_io::parquet_bridge::working_memory(io.decode_working_memory()).as_ref(),
-        &cogzilla_io::parquet_bridge::cancel_probe(probe),
-        |ranges| async move { part.read_ranges(io, &ranges, concurrency).await },
-        |_, e| CatalogError::from(e),
-    )
-    .await
+    let pool = cogzilla_io::parquet_bridge::memory_pool(io.decode_working_memory());
+    let admitted = part.file.plan(rg_idx, leaves)?.admit(&*pool)?;
+    let ranges: Vec<(u64, u64)> = admitted.ranges().map(mini_parquet::ByteRange::to_offset_len).collect();
+    let chunks = part.read_ranges(io, &ranges, concurrency).await?;
+    let cancel = cogzilla_io::parquet_bridge::cancel_fn(probe);
+    let decoded = admitted.decode(&chunks, &mini_parquet::DecodeOptions::new().with_cancel(&cancel))?;
+    let (cols, reservation) = decoded.into_parts();
+    Ok((cols.into_iter().collect(), reservation))
 }
 
 /// Extract per-row finite `[xmin, ymin, xmax, ymax]` bboxes from decoded Parquet columns.
@@ -405,7 +402,7 @@ async fn read_and_decode_row_group<S: ByteStore>(
 /// when `Some(n)`, missing columns fall back to `None` entries and lengths are bounded to `n`.
 fn extract_row_bboxes(
     cols: &mut HashMap<usize, mini_parquet::DecodedColumn>,
-    bb: mini_parquet::BboxCols,
+    bb: mini_parquet::geoparquet::BboxCols,
     expected_rows: Option<usize>,
     uri: &str,
     rg_idx: usize,
@@ -716,8 +713,8 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             wanted_assets,
             need_datetime,
         } = params;
-        let rg = &part.meta.row_groups[rg_idx];
-        let n_rows = rg.num_rows.max(0) as usize;
+        let rg = &part.meta().row_groups()[rg_idx];
+        let n_rows = rg.num_rows() as usize;
         if n_rows == 0 {
             return Ok(Vec::new());
         }
@@ -817,7 +814,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 if let Some(&li) = part.prop_leaves.get(prop)
                     && let Some(dc) = col_map.get(&li)
                 {
-                    let leaf = &part.meta.leaves[li];
+                    let leaf = &part.meta().leaves()[li];
                     let row_vals = decoded_column_to_row_values(dc, leaf, n_rows)
                         .map_err(parse_err)?;
                     cql_cols.insert(prop.clone(), row_vals);
@@ -832,7 +829,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         };
 
         let wkbs = match part.geometry_leaf.and_then(|li| col_map.remove(&li)) {
-            Some(dc) => dc.take_flat_bytes().map_err(parse_err)?,
+            Some(dc) => dc.into_flat_bytes().map_err(parse_err)?,
             None => vec![None; n_rows],
         };
 
@@ -846,7 +843,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 leaf_opt
                     .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
                     .map(|(li, dc)| {
-                        decode_datetime_intervals_column(dc, &part.meta.leaves[li], n_rows)
+                        decode_datetime_intervals_column(dc, &part.meta().leaves()[li], n_rows)
                             .map_err(parse_err)
                     })
                     .transpose()
@@ -1114,8 +1111,8 @@ pub(super) fn surviving_rgs_in_partition(
     collections: &[String],
     cql_filter: Option<&Cql2Filter>,
 ) -> Vec<usize> {
-    part.meta
-        .row_groups
+    part.meta()
+        .row_groups()
         .iter()
         .enumerate()
         .filter_map(|(idx, rg)| {
@@ -1126,24 +1123,24 @@ pub(super) fn surviving_rgs_in_partition(
             }
             if !collections.is_empty()
                 && let Some(cl) = part.collection_leaf
-                && let Some(cm) = rg.columns.get(cl).and_then(|c| c.meta_data.as_ref())
-                && let Some(st) = cm.statistics.as_ref()
+                && let Some(cm) = rg.columns().get(cl).and_then(|c| c.meta_data())
+                && let Some(st) = cm.statistics()
                 && let Some((cmin, cmax)) =
-                    st.min_max_str(&part.meta.leaves[cl], part.meta.column_order(cl))
+                    st.min_max_str(&part.meta().leaves()[cl], part.meta().column_order(cl))
                 && !collections.iter().any(|w| w.as_str() >= cmin && w.as_str() <= cmax)
             {
                 return None;
             }
             if let Some(q_dt) = dt_range
                 && let Some(dl) = part.datetime_leaf
-                && let Some(cm) = rg.columns.get(dl).and_then(|c| c.meta_data.as_ref())
-                && let Some(st) = cm.statistics.as_ref()
+                && let Some(cm) = rg.columns().get(dl).and_then(|c| c.meta_data())
+                && let Some(st) = cm.statistics()
             {
                 let summary = summary_from_parquet_stats(
-                    &part.meta.leaves[dl],
-                    part.meta.column_order(dl),
+                    &part.meta().leaves()[dl],
+                    part.meta().column_order(dl),
                     st,
-                    rg.num_rows,
+                    rg.num_rows(),
                 );
                 let has_fallback_cols =
                     part.start_datetime_leaf.is_some() || part.end_datetime_leaf.is_some();
@@ -1151,7 +1148,7 @@ pub(super) fn surviving_rgs_in_partition(
                 if (!has_fallback_cols || datetime_has_no_nulls)
                     && let Some(PropertyBound::TimestampNs(lo, mut hi)) = summary.bound
                 {
-                    if part.meta.leaves[dl].is_date() {
+                    if part.meta().leaves()[dl].is_date() {
                         hi += NS_PER_DAY - 1;
                     }
                     if !q_dt.intersects((lo, hi)) {
@@ -1160,7 +1157,7 @@ pub(super) fn surviving_rgs_in_partition(
                 }
             }
             if let Some(filter) = cql_filter {
-                let dec = filter.prune_row_group(&part.meta, rg, &|prop| {
+                let dec = filter.prune_row_group(part.meta(), rg, &|prop| {
                     part.prop_leaves.get(prop).copied()
                 });
                 if dec == PruneDecision::DefiniteSkip {

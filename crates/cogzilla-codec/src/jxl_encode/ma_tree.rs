@@ -369,7 +369,6 @@ pub(super) fn prefers_self_correcting_f32(plane: &[i32], width: u32, height: u32
 /// - `0 ..= 2_139_095_039` (`0x7F7F_FFFF`): positive finite (including `+0.0`)
 /// - `2_139_095_040 ..= i32::MAX`: `+Inf` and positive `NaN`
 pub(super) fn build_float32_channel_subtree(mul: u32, interior_pred: PredictorId) -> MaTreeNode {
-
     let finite_interior = if interior_pred == PredictorId::SelfCorrecting {
         // 5-bucket WP `max_error` (`prop 15`, scaled by `<< 3`) variance ladder:
         // <= 256 (32 ULPs), <= 4096 (512 ULPs), <= 65536 (8192 ULPs), <= 1048576 (131k ULPs), > 131k ULPs.
@@ -388,23 +387,13 @@ pub(super) fn build_float32_channel_subtree(mul: u32, interior_pred: PredictorId
             15,
             4096,
             MaTreeNode::leaf(4, interior_pred, mul),
-            MaTreeNode::decision(
-                15,
-                -4097,
-                band_0_1,
-                MaTreeNode::leaf(4, interior_pred, mul),
-            ),
+            MaTreeNode::decision(15, -4097, band_0_1, MaTreeNode::leaf(4, interior_pred, mul)),
         );
         let band_3 = MaTreeNode::decision(
             15,
             65_536,
             MaTreeNode::leaf(5, interior_pred, mul),
-            MaTreeNode::decision(
-                15,
-                -65_537,
-                band_2,
-                MaTreeNode::leaf(5, interior_pred, mul),
-            ),
+            MaTreeNode::decision(15, -65_537, band_2, MaTreeNode::leaf(5, interior_pred, mul)),
         );
         MaTreeNode::decision(
             15,
@@ -527,7 +516,12 @@ pub(super) fn build_float32_channel_subtree(mul: u32, interior_pred: PredictorId
         6,
         -1,
         // N >= 0
-        MaTreeNode::decision(6, POS_FIN_MAX, n_nonfinite_branch.clone(), n_pos_finite_branch),
+        MaTreeNode::decision(
+            6,
+            POS_FIN_MAX,
+            n_nonfinite_branch.clone(),
+            n_pos_finite_branch,
+        ),
         // N < 0
         MaTreeNode::decision(6, NEG_FIN_MAX, n_nonfinite_branch, n_neg_finite_branch),
     )

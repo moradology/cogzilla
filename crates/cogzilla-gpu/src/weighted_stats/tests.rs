@@ -90,7 +90,10 @@ fn decode_weighted_readback_empty_when_valid_px_zero() {
     assert_eq!(stats.majority, 0.0);
     assert_eq!(stats.minority, 0.0);
     assert_eq!(stats.unique_bins, 0);
-    assert_eq!(stats.percentiles, vec![(10.0, 0.0), (50.0, 0.0), (90.0, 0.0)]);
+    assert_eq!(
+        stats.percentiles,
+        vec![(10.0, 0.0), (50.0, 0.0), (90.0, 0.0)]
+    );
     assert_eq!(stats.hist_counts, vec![0.0; 4]);
     assert_eq!(stats.hist_edges, vec![0.0; 5]);
 }
@@ -241,13 +244,7 @@ fn decode_weighted_readback_constant_span_returns_min() {
         ..Zeroable::zeroed()
     };
     let words = pack_weighted_readback(res, &[3.0], &[(12.5, 3.0, 3.0)], &[0.0]);
-    let stats = decode_weighted_readback(
-        bytemuck::cast_slice(&words),
-        1,
-        2,
-        None,
-        &[5.0, 95.0],
-    );
+    let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 2, None, &[5.0, 95.0]);
     assert_eq!(stats.median, 12.5);
     assert_eq!(stats.majority, 12.5);
     assert_eq!(stats.minority, 12.5);
@@ -266,13 +263,7 @@ fn decode_weighted_readback_zero_cdf_weights_returns_min() {
         ..Zeroable::zeroed()
     };
     let words = pack_weighted_readback(res, &[], &[], &[0.0]);
-    let stats = decode_weighted_readback(
-        bytemuck::cast_slice(&words),
-        1,
-        2,
-        None,
-        &[25.0, 75.0],
-    );
+    let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 2, None, &[25.0, 75.0]);
     assert_eq!(stats.median, 5.0);
     assert_eq!(stats.percentiles, vec![(25.0, 5.0), (75.0, 5.0)]);
     assert_eq!(stats.unique_bins, 0);
@@ -328,13 +319,8 @@ fn decode_weighted_readback_explicit_hist_range_preserves_in_range_coverage() {
     };
     // An explicit range can exclude some covered pixels.
     let words = pack_weighted_readback(res, &[0.5, 1.0, 0.0, 1.5], &[], &[0.0]);
-    let stats = decode_weighted_readback(
-        bytemuck::cast_slice(&words),
-        1,
-        4,
-        Some((0.0, 100.0)),
-        &[],
-    );
+    let stats =
+        decode_weighted_readback(bytemuck::cast_slice(&words), 1, 4, Some((0.0, 100.0)), &[]);
     assert_eq!(stats.hist_edges, vec![0.0, 25.0, 50.0, 75.0, 100.0]);
     assert_eq!(stats.hist_counts, vec![0.5, 1.0, 0.0, 1.5]);
 }
@@ -453,9 +439,9 @@ fn reduce_weighted_bands_rejects_band_length_mismatch() {
 
 #[test]
 fn reduce_weighted_exprs_rejects_more_than_eight_raw_bands() {
-    let Some(ctx) = crate::context::test_gpu_context(
-        "reduce_weighted_exprs_rejects_more_than_eight_raw_bands",
-    ) else {
+    let Some(ctx) =
+        crate::context::test_gpu_context("reduce_weighted_exprs_rejects_more_than_eight_raw_bands")
+    else {
         return;
     };
     let mut red = GpuWeightedStatsReducer::new(&ctx);
@@ -509,7 +495,8 @@ fn reduce_weighted_exprs_rejects_empty_instructions() {
 
 #[test]
 fn gpu_weighted_expr_stats_matches_two_pass() {
-    let Some(ctx) = crate::context::test_gpu_context("gpu_weighted_expr_stats_matches_two_pass") else {
+    let Some(ctx) = crate::context::test_gpu_context("gpu_weighted_expr_stats_matches_two_pass")
+    else {
         return;
     };
     let mut red = GpuWeightedStatsReducer::new(&ctx);
@@ -608,8 +595,7 @@ fn gpu_weighted_expr_stats_matches_two_pass() {
             ndwi_cpu[i] = (b1[i] - b3[i]) / (b1[i] + b3[i]);
         }
         if b0[i].is_finite() && b2[i].is_finite() && b3[i].is_finite() {
-            evi_cpu[i] =
-                2.5 * (b3[i] - b2[i]) / (b3[i] + 6.0 * b2[i] - 7.5 * b0[i] + 10000.0);
+            evi_cpu[i] = 2.5 * (b3[i] - b2[i]) / (b3[i] + 6.0 * b2[i] - 7.5 * b0[i] + 10000.0);
         }
     }
 
@@ -627,11 +613,7 @@ fn gpu_weighted_expr_stats_matches_two_pass() {
     let fused = red
         .reduce_weighted_exprs(
             &[&b0, &b1, &b2, &b3],
-            &[
-                (&ndvi_ins, 0b1100),
-                (&ndwi_ins, 0b1010),
-                (&evi_ins, 0b1101),
-            ],
+            &[(&ndvi_ins, 0b1100), (&ndwi_ins, 0b1010), (&evi_ins, 0b1101)],
             req,
         )
         .unwrap();
@@ -643,10 +625,30 @@ fn gpu_weighted_expr_stats_matches_two_pass() {
     for (ei, (g, r)) in fused.iter().zip(&ref_2pass).enumerate() {
         assert_eq!(g.valid_pixels, r.valid_pixels, "expr {ei} valid_pixels");
         assert_eq!(g.masked_pixels, r.masked_pixels, "expr {ei} masked_pixels");
-        assert!((g.min - r.min).abs() < 1e-5, "expr {ei} min {} vs {}", g.min, r.min);
-        assert!((g.max - r.max).abs() < 1e-5, "expr {ei} max {} vs {}", g.max, r.max);
-        assert!((g.mean - r.mean).abs() < 1e-5, "expr {ei} mean {} vs {}", g.mean, r.mean);
-        assert!((g.std - r.std).abs() < 1e-5, "expr {ei} std {} vs {}", g.std, r.std);
+        assert!(
+            (g.min - r.min).abs() < 1e-5,
+            "expr {ei} min {} vs {}",
+            g.min,
+            r.min
+        );
+        assert!(
+            (g.max - r.max).abs() < 1e-5,
+            "expr {ei} max {} vs {}",
+            g.max,
+            r.max
+        );
+        assert!(
+            (g.mean - r.mean).abs() < 1e-5,
+            "expr {ei} mean {} vs {}",
+            g.mean,
+            r.mean
+        );
+        assert!(
+            (g.std - r.std).abs() < 1e-5,
+            "expr {ei} std {} vs {}",
+            g.std,
+            r.std
+        );
         assert!(
             (g.area_valid_m2 - r.area_valid_m2).abs() < 1e-2,
             "expr {ei} area {} vs {}",

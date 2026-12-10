@@ -51,7 +51,11 @@ fn cpu_welford_f64(
     (0..npix)
         .map(|idx| match op {
             TemporalOp::Mean => {
-                if n[idx] == 0 { f64::NAN } else { mean_y[idx] }
+                if n[idx] == 0 {
+                    f64::NAN
+                } else {
+                    mean_y[idx]
+                }
             }
             TemporalOp::Std => {
                 if n[idx] == 0 {
@@ -61,10 +65,18 @@ fn cpu_welford_f64(
                 }
             }
             TemporalOp::Min => {
-                if n[idx] == 0 { f64::NAN } else { min_v[idx] }
+                if n[idx] == 0 {
+                    f64::NAN
+                } else {
+                    min_v[idx]
+                }
             }
             TemporalOp::Max => {
-                if n[idx] == 0 { f64::NAN } else { max_v[idx] }
+                if n[idx] == 0 {
+                    f64::NAN
+                } else {
+                    max_v[idx]
+                }
             }
             TemporalOp::TrendSlope => {
                 if n[idx] < 2 || m2_t[idx] <= 0.0 {
@@ -99,7 +111,9 @@ fn cpu_welford_f64(
 
 #[test]
 fn gpu_temporal_reducer_matches_f64_across_all_ops_with_300k_offset_and_t120() {
-    let Some(ctx) = crate::context::test_gpu_context("gpu_temporal_reducer_matches_f64_across_all_ops_with_300k_offset_and_t120") else {
+    let Some(ctx) = crate::context::test_gpu_context(
+        "gpu_temporal_reducer_matches_f64_across_all_ops_with_300k_offset_and_t120",
+    ) else {
         return;
     };
     let mut reducer = GpuTemporalReducer::new(&ctx);
@@ -144,7 +158,11 @@ fn gpu_temporal_reducer_matches_f64_across_all_ops_with_300k_offset_and_t120() {
                 3 => 285.0,
                 // Case 4: single valid point at k == 47
                 4 => {
-                    if k == 47 { 312.5 } else { f32::NAN }
+                    if k == 47 {
+                        312.5
+                    } else {
+                        f32::NAN
+                    }
                 }
                 // Case 5: all NaN
                 _ => f32::NAN,
@@ -436,8 +454,7 @@ fn temporal_slot_batch_preserves_fields_on_copy() {
 
 #[test]
 fn create_grid_rejects_zero_elements() {
-    let Some(ctx) = crate::context::test_gpu_context("create_grid_rejects_zero_elements")
-    else {
+    let Some(ctx) = crate::context::test_gpu_context("create_grid_rejects_zero_elements") else {
         return;
     };
     let reducer = GpuTemporalReducer::new(&ctx);
@@ -466,7 +483,9 @@ fn create_grid_rejects_elements_exceeding_device_limit() {
     let reducer = GpuTemporalReducer::new(&ctx);
     let over_limit = reducer.max_grid_state_elems().saturating_add(1);
     let err = reducer.create_grid(over_limit).unwrap_err();
-    assert!(matches!(err, GpuError::InvalidDimensions(ref m) if m.contains("exceeds device limit")));
+    assert!(
+        matches!(err, GpuError::InvalidDimensions(ref m) if m.contains("exceeds device limit"))
+    );
 }
 
 #[test]
@@ -550,8 +569,7 @@ fn push_grid_batch_rejects_mismatched_slice_buffer_len() {
 
 #[test]
 fn push_grid_batch_rejects_out_of_bounds_slot() {
-    let Some(ctx) =
-        crate::context::test_gpu_context("push_grid_batch_rejects_out_of_bounds_slot")
+    let Some(ctx) = crate::context::test_gpu_context("push_grid_batch_rejects_out_of_bounds_slot")
     else {
         return;
     };
@@ -634,8 +652,12 @@ fn isolated_per_request_grids_compute_independent_means() {
         )
         .unwrap();
 
-    let out_a = reducer.finish_grid_buf(&mut grid_a, TemporalOp::Mean, 2).unwrap();
-    let out_b = reducer.finish_grid_buf(&mut grid_b, TemporalOp::Mean, 2).unwrap();
+    let out_a = reducer
+        .finish_grid_buf(&mut grid_a, TemporalOp::Mean, 2)
+        .unwrap();
+    let out_b = reducer
+        .finish_grid_buf(&mut grid_b, TemporalOp::Mean, 2)
+        .unwrap();
     assert_eq!(out_a, vec![20.0, 30.0, 40.0, 50.0]);
     assert_eq!(out_b, vec![100.0, 200.0, 300.0, 400.0]);
 }

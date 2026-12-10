@@ -14,11 +14,7 @@ use std::f32::consts::TAU;
 
 use cogzilla_raster::dem::{DemAlgorithm, OpennessKind};
 
-
-use super::dem::{
-    dem_gradient, hillshade_dot_from_grad, oklab_modulate_rgb, oklab_plan_to_srgb,
-    srgb_to_oklab_plan,
-};
+use super::dem::{dem_gradient, hillshade_dot_from_grad, oklab_modulate_rgb, srgb_to_oklab_plan};
 use super::rescale_u8;
 
 const RAD_TO_DEG: f32 = 180.0 / std::f32::consts::PI;
@@ -145,11 +141,20 @@ fn sample_tap_scalar(elev: &[f32], pad: usize, cx: isize, cy: isize, tap: RayTap
 
 #[inline(always)]
 fn shadow_altitude_tan(altitude_deg: f32) -> f32 {
-    if altitude_deg == 90.0 { f32::INFINITY } else { altitude_deg.to_radians().tan() }
+    if altitude_deg == 90.0 {
+        f32::INFINITY
+    } else {
+        altitude_deg.to_radians().tan()
+    }
 }
 
 #[inline(always)]
-fn shadow_lit_from_max_tan(max_tan: f32, altitude_deg: f32, penumbra_deg: f32, tan_alt: f32) -> f32 {
+fn shadow_lit_from_max_tan(
+    max_tan: f32,
+    altitude_deg: f32,
+    penumbra_deg: f32,
+    tan_alt: f32,
+) -> f32 {
     if altitude_deg <= 0.0 && (penumbra_deg <= 1e-4 || altitude_deg <= -0.5 * penumbra_deg) {
         return 0.0;
     }
@@ -541,7 +546,8 @@ fn eval_horizon_row_scalar(
                 penumbra_deg,
                 z_factor,
             } => {
-                if altitude_deg <= 0.0 && (penumbra_deg <= 1e-4 || altitude_deg <= -0.5 * penumbra_deg)
+                if altitude_deg <= 0.0
+                    && (penumbra_deg <= 1e-4 || altitude_deg <= -0.5 * penumbra_deg)
                 {
                     0.0
                 } else {
@@ -578,7 +584,10 @@ mod simd {
     #[cfg(test)]
     pub(super) const LANES: usize = ops::LANES;
 
-    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        target_feature(enable = "avx2", enable = "fma")
+    )]
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     #[cfg_attr(target_arch = "x86_64", inline)]
     unsafe fn combine<const IS_MIN: bool>(acc: ops::V, slope: ops::V) -> ops::V {
@@ -591,7 +600,10 @@ mod simd {
         }
     }
 
-    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        target_feature(enable = "avx2", enable = "fma")
+    )]
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     #[cfg_attr(target_arch = "x86_64", inline)]
     unsafe fn sample_flat_tap_generic(base_ptr: *const f32, pad: usize, tap: FlatTap) -> ops::V {
@@ -626,7 +638,10 @@ mod simd {
 
     /// Vectorized `atan(x)` using Cephes 3-interval range reduction.
     /// Max error < 2e-7 rad (< 1.2e-5 deg) across all finite `f32` and `±Inf`.
-    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        target_feature(enable = "avx2", enable = "fma")
+    )]
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     #[cfg_attr(target_arch = "x86_64", inline)]
     pub(super) unsafe fn atan_ps(x: ops::V) -> ops::V {
@@ -662,7 +677,10 @@ mod simd {
         }
     }
 
-    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        target_feature(enable = "avx2", enable = "fma")
+    )]
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     #[cfg_attr(target_arch = "x86_64", inline)]
     unsafe fn march_slice_n<const IS_MIN: bool, const N: usize>(
@@ -682,8 +700,7 @@ mod simd {
                         let sc = ops::splat(t.scale);
                         for k in 0..N {
                             let z_k = ops::load(p.add(k * L));
-                            acc[k] =
-                                combine::<IS_MIN>(acc[k], ops::mul(ops::sub(z_k, z_c[k]), sc));
+                            acc[k] = combine::<IS_MIN>(acc[k], ops::mul(ops::sub(z_k, z_c[k]), sc));
                         }
                     }
                 }
@@ -740,7 +757,10 @@ mod simd {
         }
     }
 
-    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        target_feature(enable = "avx2", enable = "fma")
+    )]
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     #[cfg_attr(target_arch = "x86_64", inline)]
     unsafe fn eval_svf_chunk<const N: usize>(
@@ -757,7 +777,14 @@ mod simd {
             let z_c = std::array::from_fn(|k| ops::load(base_ptr.add(k * L)));
             let mut s = [v_zero; N];
             for ray in rays {
-                let m = march_slice_n::<false, N>(base_ptr, pad, z_c, ray.pattern, &ray.taps, [v_zero; N]);
+                let m = march_slice_n::<false, N>(
+                    base_ptr,
+                    pad,
+                    z_c,
+                    ray.pattern,
+                    &ray.taps,
+                    [v_zero; N],
+                );
                 for k in 0..N {
                     s[k] = ops::add(s[k], ops::sin_atan_nonneg(m[k]));
                 }
@@ -769,7 +796,10 @@ mod simd {
         }
     }
 
-    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        target_feature(enable = "avx2", enable = "fma")
+    )]
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     #[cfg_attr(target_arch = "x86_64", inline)]
     unsafe fn eval_openness_chunk<const IS_NEG: bool, const N: usize>(
@@ -785,7 +815,11 @@ mod simd {
             let v_90 = ops::splat(90.0);
             let v_180 = ops::splat(180.0);
             let v_rad_to_deg = ops::splat(RAD_TO_DEG);
-            let v_init = ops::splat(if IS_NEG { f32::INFINITY } else { f32::NEG_INFINITY });
+            let v_init = ops::splat(if IS_NEG {
+                f32::INFINITY
+            } else {
+                f32::NEG_INFINITY
+            });
             let z_c = std::array::from_fn(|k| ops::load(base_ptr.add(k * L)));
             let mut s = [v_zero; N];
             for ray in rays {
@@ -795,7 +829,14 @@ mod simd {
                     }
                     continue;
                 }
-                let e = march_slice_n::<IS_NEG, N>(base_ptr, pad, z_c, ray.pattern, &ray.taps, [v_init; N]);
+                let e = march_slice_n::<IS_NEG, N>(
+                    base_ptr,
+                    pad,
+                    z_c,
+                    ray.pattern,
+                    &ray.taps,
+                    [v_init; N],
+                );
                 for k in 0..N {
                     let deg = if IS_NEG {
                         ops::fma(atan_ps(e[k]), v_rad_to_deg, v_90)
@@ -812,7 +853,10 @@ mod simd {
         }
     }
 
-    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        target_feature(enable = "avx2", enable = "fma")
+    )]
     pub(super) unsafe fn eval_horizon_row(
         elev: &[f32],
         w: usize,
@@ -835,11 +879,23 @@ mod simd {
                 FlatOp::Svf { rays } => {
                     let inv_d = ops::splat(1.0 / (rays.len().max(1) as f32));
                     while px + L4 <= w {
-                        eval_svf_chunk::<4>(elev.as_ptr().add(row_base + px), out_ptr.add(px), pad, rays, inv_d);
+                        eval_svf_chunk::<4>(
+                            elev.as_ptr().add(row_base + px),
+                            out_ptr.add(px),
+                            pad,
+                            rays,
+                            inv_d,
+                        );
                         px += L4;
                     }
                     while px + L <= w {
-                        eval_svf_chunk::<1>(elev.as_ptr().add(row_base + px), out_ptr.add(px), pad, rays, inv_d);
+                        eval_svf_chunk::<1>(
+                            elev.as_ptr().add(row_base + px),
+                            out_ptr.add(px),
+                            pad,
+                            rays,
+                            inv_d,
+                        );
                         px += L;
                     }
                 }
@@ -849,8 +905,12 @@ mod simd {
                         let base = elev.as_ptr().add(row_base + px);
                         let out = out_ptr.add(px);
                         match kind {
-                            OpennessKind::Positive => eval_openness_chunk::<false, 4>(base, out, pad, rays, inv_d),
-                            OpennessKind::Negative => eval_openness_chunk::<true, 4>(base, out, pad, rays, inv_d),
+                            OpennessKind::Positive => {
+                                eval_openness_chunk::<false, 4>(base, out, pad, rays, inv_d)
+                            }
+                            OpennessKind::Negative => {
+                                eval_openness_chunk::<true, 4>(base, out, pad, rays, inv_d)
+                            }
                         }
                         px += L4;
                     }
@@ -858,8 +918,12 @@ mod simd {
                         let base = elev.as_ptr().add(row_base + px);
                         let out = out_ptr.add(px);
                         match kind {
-                            OpennessKind::Positive => eval_openness_chunk::<false, 1>(base, out, pad, rays, inv_d),
-                            OpennessKind::Negative => eval_openness_chunk::<true, 1>(base, out, pad, rays, inv_d),
+                            OpennessKind::Positive => {
+                                eval_openness_chunk::<false, 1>(base, out, pad, rays, inv_d)
+                            }
+                            OpennessKind::Negative => {
+                                eval_openness_chunk::<true, 1>(base, out, pad, rays, inv_d)
+                            }
                         }
                         px += L;
                     }
@@ -956,7 +1020,10 @@ mod simd {
     }
 
     #[cfg(test)]
-    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        target_feature(enable = "avx2", enable = "fma")
+    )]
     pub(super) unsafe fn eval_atan_chunk(input: &[f32], out: &mut [f32]) {
         debug_assert_eq!(input.len(), ops::LANES);
         debug_assert_eq!(out.len(), ops::LANES);
@@ -967,7 +1034,10 @@ mod simd {
     }
 
     #[cfg(test)]
-    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        target_feature(enable = "avx2", enable = "fma")
+    )]
     pub(super) unsafe fn eval_sin_atan_chunk(input: &[f32], out: &mut [f32]) {
         debug_assert_eq!(input.len(), ops::LANES);
         debug_assert_eq!(out.len(), ops::LANES);
@@ -1245,8 +1315,9 @@ pub fn eval_horizon_plane(
     dy_m: f32,
     alg: DemAlgorithm,
 ) -> Vec<f32> {
-    let all_finite = super::checked_halo_dims(w, h, halo)
-        .is_some_and(|(_, _, needed)| elev.len() >= needed && elev[..needed].iter().all(|v| v.is_finite()));
+    let all_finite = super::checked_halo_dims(w, h, halo).is_some_and(|(_, _, needed)| {
+        elev.len() >= needed && elev[..needed].iter().all(|v| v.is_finite())
+    });
     eval_horizon_plane_with_clean(elev, w, h, halo, dx_m, dy_m, alg, all_finite)
 }
 
@@ -1300,7 +1371,8 @@ pub fn oklab_modulate_rgb_horizon(rgb: [u8; 3], p: HorizonModulateParams) -> [u8
         dot
     };
 
-    let [l_ok, dl, dm, ds] = srgb_to_oklab_plan(rgb);
+    let plan = srgb_to_oklab_plan(rgb);
+    let l_ok = plan.lightness();
 
     let mut l_new = if blend > 0.0 {
         let delta = eff_dot - flat_dot;
@@ -1324,7 +1396,7 @@ pub fn oklab_modulate_rgb_horizon(rgb: [u8; 3], p: HorizonModulateParams) -> [u8
     }
     l_new = l_new.clamp(0.0, 1.0);
 
-    oklab_plan_to_srgb(l_new, dl, dm, ds)
+    plan.with_lightness(l_new)
 }
 
 /// Evaluate fused hypsometric `ShadedRelief` with optional horizon cast shadows and Sky-View Factor
@@ -1403,7 +1475,12 @@ pub fn eval_shaded_relief_horizon_plane(
             let start = (y + halo) * stride + halo;
             padded[start..start + w].copy_from_slice(row);
         }
-        return eval_shaded_relief_horizon_plane(&padded, HorizonPlaneGrid { halo, ..grid }, style, false);
+        return eval_shaded_relief_horizon_plane(
+            &padded,
+            HorizonPlaneGrid { halo, ..grid },
+            style,
+            false,
+        );
     }
     let shadow_plane = if cast_shadows {
         Some(eval_horizon_plane_with_clean(
@@ -1456,7 +1533,7 @@ pub fn eval_shaded_relief_horizon_plane(
                 continue;
             }
             let [r, g, b, a] = if let Some(cmap) = custom {
-                cmap.lookup(z_c, min_val, inv_range)
+                cmap.color_scaled(z_c, min_val, inv_range)
             } else {
                 let idx = rescale_u8(z_c, inv_range, min_val) as usize;
                 let [cr, cg, cb] = lut_rgb[idx];
@@ -1467,8 +1544,14 @@ pub fn eval_shaded_relief_horizon_plane(
             }
             let gx = dem_gradient(elev[r1 + c - 1], z_c, elev[r1 + c + 1]);
             let gy = dem_gradient(elev[r0 + c], z_c, elev[r2 + c]);
-            let (dot, flat_dot) =
-                hillshade_dot_from_grad(gx, gy, azimuth_deg, altitude_deg, z_factor, multidirectional);
+            let (dot, flat_dot) = hillshade_dot_from_grad(
+                gx,
+                gy,
+                azimuth_deg,
+                altitude_deg,
+                z_factor,
+                multidirectional,
+            );
             let i = py * w + px;
             let shadow_lit = shadow_plane.as_ref().map_or(1.0, |p| p[i]);
             let svf = svf_plane.as_ref().map_or(1.0, |p| p[i]);

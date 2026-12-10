@@ -167,12 +167,14 @@ pub struct GpuProfile {
 impl GpuProfile {
     /// Run a fast (<15 ms) startup micro-probe to measure dispatch floor and transfer bandwidth.
     pub fn calibrate(ctx: &GpuContext) -> Self {
-        let noop_shader = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cogzilla-cal-noop-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(
-                "@compute @workgroup_size(1, 1, 1) fn noop_dispatch() {}".into(),
-            ),
-        });
+        let noop_shader = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("cogzilla-cal-noop-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(
+                    "@compute @workgroup_size(1, 1, 1) fn noop_dispatch() {}".into(),
+                ),
+            });
         let noop_layout = ctx
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

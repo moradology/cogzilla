@@ -74,7 +74,8 @@ fn widened_scale(mode: ResampleMode, s: f32) -> f32 {
 /// `(scale_x, scale_y)` shrinks the image on either axis, so the kernel must widen.
 #[inline]
 pub fn kernel_widens(mode: ResampleMode, scale_x: f32, scale_y: f32) -> bool {
-    mode.convolution_radius() != 0 && (gdal_kernel_scale(scale_x) > 1.0 || gdal_kernel_scale(scale_y) > 1.0)
+    mode.convolution_radius() != 0
+        && (gdal_kernel_scale(scale_x) > 1.0 || gdal_kernel_scale(scale_y) > 1.0)
 }
 
 /// Support radius, in source pixels, of `mode` at the source-pixel footprint `scale` (for fetch
@@ -231,7 +232,14 @@ impl WidenedFloat for f64 {
     }
 
     #[inline(always)]
-    fn accumulate_fast_block(_: &BandSource<'_>, _: i32, _: &[Self], _: i32, _: &[Self], _: Self) -> Option<(Self, Self, Self, Self)> {
+    fn accumulate_fast_block(
+        _: &BandSource<'_>,
+        _: i32,
+        _: &[Self],
+        _: i32,
+        _: &[Self],
+        _: Self,
+    ) -> Option<(Self, Self, Self, Self)> {
         None
     }
 }
@@ -240,7 +248,12 @@ impl WidenedFloat for f64 {
 /// coordinates) at kernel scale `s`: every source pixel `j` with `|j - c| < radius * s`, weighed
 /// `K((j - c) / s)`. Writes the weights into `w` and returns `(first_pixel, tap_count)`.
 #[inline(always)]
-fn widened_axis_taps<T: WidenedFloat>(mode: ResampleMode, c: T, s: f32, w: &mut [T]) -> (i32, usize) {
+fn widened_axis_taps<T: WidenedFloat>(
+    mode: ResampleMode,
+    c: T,
+    s: f32,
+    w: &mut [T],
+) -> (i32, usize) {
     let s_t = T::from_f64(s as f64);
     let r = T::from_f64(conv_kernel_radius(mode) as f64) * s_t;
     let start = (c - r).to_f64().floor() as i32 + 1;
@@ -252,7 +265,13 @@ fn widened_axis_taps<T: WidenedFloat>(mode: ResampleMode, c: T, s: f32, w: &mut 
 
 /// `sum_j wy[j] * sum_i wx[i] * sl[base + j * stride + i]` over `K` columns (`wx` zero-padded).
 #[inline(always)]
-fn widened_accumulate_fixed<const K: usize>(sl: &[f32], base: usize, stride: usize, wx: &[f32], wy: &[f32]) -> f32 {
+fn widened_accumulate_fixed<const K: usize>(
+    sl: &[f32],
+    base: usize,
+    stride: usize,
+    wx: &[f32],
+    wy: &[f32],
+) -> f32 {
     let mut wk = [0.0f32; K];
     wk[..wx.len()].copy_from_slice(wx);
     let mut col = [0.0f32; K];
@@ -372,12 +391,22 @@ fn widened_accumulate<T: WidenedFloat>(
 /// in-raster kernel weight (`in_wtot`) to be valid so raster corners stay intact while interior
 /// nodata collars do not bloat.
 #[inline(always)]
-fn widened_finish<T: WidenedFloat>(mode: ResampleMode, sum: T, wsum: T, wtot: T, in_wtot: T) -> Option<T> {
+fn widened_finish<T: WidenedFloat>(
+    mode: ResampleMode,
+    sum: T,
+    wsum: T,
+    wtot: T,
+    in_wtot: T,
+) -> Option<T> {
     let positive = matches!(mode, ResampleMode::Bilinear | ResampleMode::CubicSpline);
     let half = T::from_f64(0.5);
     let eps = T::from_f64(1e-6);
     if positive {
-        if wsum >= half * in_wtot && wsum > eps { Some(sum / wsum) } else { Some(T::NAN) }
+        if wsum >= half * in_wtot && wsum > eps {
+            Some(sum / wsum)
+        } else {
+            Some(T::NAN)
+        }
     } else if wsum >= half * wtot && wsum > eps {
         Some(sum / wsum)
     } else {
@@ -537,7 +566,12 @@ struct GridPlane {
 /// The column coordinates of row 0 and the row coordinates of column 0 when the `w x h`
 /// row-major maps are separable (every row of `u_map` equal, `v_map` constant along each row)
 /// and finite; `None` otherwise.
-pub fn separable_axes(u_map: &[f32], v_map: &[f32], w: usize, h: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+pub fn separable_axes(
+    u_map: &[f32],
+    v_map: &[f32],
+    w: usize,
+    h: usize,
+) -> Option<(Vec<f32>, Vec<f32>)> {
     let n = w.checked_mul(h)?;
     if n == 0 || u_map.len() < n || v_map.len() < n {
         return None;
@@ -552,7 +586,10 @@ pub fn separable_axes(u_map: &[f32], v_map: &[f32], w: usize, h: usize) -> Optio
         let row_v = &v_map[y * w..(y + 1) * w];
         let v0 = row_v[0];
         if !v0.is_finite()
-            || row_u.iter().zip(us).any(|(a, b)| a.to_bits() != b.to_bits())
+            || row_u
+                .iter()
+                .zip(us)
+                .any(|(a, b)| a.to_bits() != b.to_bits())
             || row_v.iter().any(|a| a.to_bits() != v0.to_bits())
         {
             return None;
@@ -566,12 +603,25 @@ impl WidenedSampler {
     /// A sampler that also knows the maps are the separable source grid `us` x `vs` (see
     /// [`separable_axes`]): [`Self::grid_plane`] then gives a band's whole plane, computed once
     /// with [`widened_plane_separable`]. `None` when the grid exceeds `WIDE_GRID_MAX_PIXELS`.
-    pub fn with_grid(mode: ResampleMode, scale_x: f32, scale_y: f32, us: Vec<f32>, vs: Vec<f32>) -> Option<Self> {
-        if us.is_empty() || vs.is_empty() || us.len().saturating_mul(vs.len()) > WIDE_GRID_MAX_PIXELS {
+    pub fn with_grid(
+        mode: ResampleMode,
+        scale_x: f32,
+        scale_y: f32,
+        us: Vec<f32>,
+        vs: Vec<f32>,
+    ) -> Option<Self> {
+        if us.is_empty()
+            || vs.is_empty()
+            || us.len().saturating_mul(vs.len()) > WIDE_GRID_MAX_PIXELS
+        {
             return None;
         }
         let mut s = Self::new(mode, scale_x, scale_y);
-        s.grid = Some(std::cell::UnsafeCell::new(GridPlanes { us, vs, planes: Vec::new() }));
+        s.grid = Some(std::cell::UnsafeCell::new(GridPlanes {
+            us,
+            vs,
+            planes: Vec::new(),
+        }));
         Some(s)
     }
 
@@ -592,17 +642,24 @@ impl WidenedSampler {
         let key = (
             src.grid_id,
             src.nodata_override().map(f64::to_bits),
-            src.scale_offset_f64().map(|(s, o)| (s.to_bits(), o.to_bits())),
+            src.scale_offset_f64()
+                .map(|(s, o)| (s.to_bits(), o.to_bits())),
         );
         if let Some(p) = g.planes.iter().find(|p| p.key == key) {
             return Some(p.data.clone());
         }
-        if g.planes.len() >= WIDE_GRID_MAX_PLANES || (src.all_nodata() && src.blocks().iter().all(Option::is_none)) {
+        if g.planes.len() >= WIDE_GRID_MAX_PLANES
+            || (src.all_nodata() && src.blocks().iter().all(Option::is_none))
+        {
             return None;
         }
         let data: std::rc::Rc<[f32]> =
-            widened_plane_separable(&g.us, &g.vs, src, self.mode, self.scale_x, self.scale_y).into();
-        g.planes.push(GridPlane { key, data: data.clone() });
+            widened_plane_separable(&g.us, &g.vs, src, self.mode, self.scale_x, self.scale_y)
+                .into();
+        g.planes.push(GridPlane {
+            key,
+            data: data.clone(),
+        });
         Some(data)
     }
 
@@ -679,7 +736,9 @@ impl WidenedSampler {
                 let (sum, wsum) = match self.width {
                     4 => widened_accumulate_fixed_nan::<4>(sl, base, stride, &col.w[..4], wy),
                     8 => widened_accumulate_fixed_nan::<8>(sl, base, stride, &col.w[..8], wy),
-                    _ => widened_accumulate_fixed_nan::<WIDE_CACHE_TAPS>(sl, base, stride, &col.w, wy),
+                    _ => widened_accumulate_fixed_nan::<WIDE_CACHE_TAPS>(
+                        sl, base, stride, &col.w, wy,
+                    ),
                 };
                 (sum, wsum, 1.0, 1.0)
             }
@@ -687,7 +746,14 @@ impl WidenedSampler {
         };
         match widened_finish(self.mode, sum, wsum, wtot, in_wtot) {
             Some(val) => val,
-            None => sample_kernel_widened(src, u, v, self.scale_x, self.scale_y, ResampleMode::Bilinear),
+            None => sample_kernel_widened(
+                src,
+                u,
+                v,
+                self.scale_x,
+                self.scale_y,
+                ResampleMode::Bilinear,
+            ),
         }
     }
 }
@@ -762,10 +828,7 @@ impl WideScratch {
 
     #[cfg(test)]
     fn retained_bytes(&self) -> usize {
-        (self.seg.capacity()
-            + self.hs.capacity()
-            + self.hw.capacity()
-            + self.wrow.capacity())
+        (self.seg.capacity() + self.hs.capacity() + self.hw.capacity() + self.wrow.capacity())
             * std::mem::size_of::<f32>()
             + self.tags.capacity() * std::mem::size_of::<i32>()
             + (self.col_ok.capacity() + self.row_ok.capacity()) * std::mem::size_of::<bool>()
@@ -837,7 +900,12 @@ impl AxisTapTable {
             let n = n as usize;
             weights[k * stride..k * stride + n].copy_from_slice(&packed[k * bound..k * bound + n]);
         }
-        Self { start, count, stride, weights }
+        Self {
+            start,
+            count,
+            stride,
+            weights,
+        }
     }
 
     /// All `stride` weights of entry `k`, zero past its taps.
@@ -849,7 +917,10 @@ impl AxisTapTable {
     #[inline(always)]
     fn taps(&self, k: usize) -> (i32, &[f32]) {
         let n = self.count[k] as usize;
-        (self.start[k], &self.weights[k * self.stride..k * self.stride + n])
+        (
+            self.start[k],
+            &self.weights[k * self.stride..k * self.stride + n],
+        )
     }
 
     /// Inclusive range of source pixels touched by any entry, or `None` when no entry has taps.
@@ -958,8 +1029,8 @@ unsafe fn h_pass_fixed_avx2<const K: usize>(
 ) {
     use std::arch::x86_64::{
         __m128, __m256, _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_loadu_ps, _mm_movehl_ps,
-        _mm_mul_ps, _mm_shuffle_ps, _mm256_castps256_ps128, _mm256_extractf128_ps,
-        _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps,
+        _mm_mul_ps, _mm_shuffle_ps, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps,
+        _mm256_loadu_ps, _mm256_mul_ps,
     };
     #[inline(always)]
     unsafe fn hsum128(v: __m128) -> f32 {
@@ -1084,7 +1155,11 @@ fn h_pass_chunks4(
                     let mut v = ops::splat(0.0);
                     let mut k = 0;
                     while k < stride {
-                        v = ops::fma(ops::load(src_sl.as_ptr().add(k)), ops::load(tap_sl.as_ptr().add(k)), v);
+                        v = ops::fma(
+                            ops::load(src_sl.as_ptr().add(k)),
+                            ops::load(tap_sl.as_ptr().add(k)),
+                            v,
+                        );
                         k += ops::LANES;
                     }
                     *out = ops::hsum(v);
@@ -1289,7 +1364,11 @@ pub(super) fn widened_plane_separable_into_with_tables(
         return;
     };
     let clean = src.clean_interpolation();
-    let (gc0, gc1) = if clean { (c_lo.max(0), c_hi.min(src.ifd_w() - 1)) } else { (c_lo, c_hi) };
+    let (gc0, gc1) = if clean {
+        (c_lo.max(0), c_hi.min(src.ifd_w() - 1))
+    } else {
+        (c_lo, c_hi)
+    };
     let known_complete = clean
         && gc0 <= gc1
         && src.is_clean_inbounds(gc0, gc1, r_lo.max(0), r_hi.min(src.ifd_h() - 1));
@@ -1299,7 +1378,11 @@ pub(super) fn widened_plane_separable_into_with_tables(
     WIDE_SCRATCH.with(|cell| {
         let mut guard = WideScratchGuard(cell.borrow_mut());
         let sc = &mut *guard.0;
-        let seg_w = if gc0 <= gc1 { (gc1 - gc0 + 1) as usize } else { 0 };
+        let seg_w = if gc0 <= gc1 {
+            (gc1 - gc0 + 1) as usize
+        } else {
+            0
+        };
         let pad = cols.stride;
         let all_cols_ok = sc.prepare(us, vs, src, tbl, seg_w, clean || positive);
         for buf in [&mut sc.hs, &mut sc.hw] {
@@ -1310,7 +1393,15 @@ pub(super) fn widened_plane_separable_into_with_tables(
         if sc.wrow.len() < w {
             sc.wrow.resize(w, 0.0);
         }
-        let WideScratch { seg, hs, hw, tags, wrow, col_ok, row_ok } = sc;
+        let WideScratch {
+            seg,
+            hs,
+            hw,
+            tags,
+            wrow,
+            col_ok,
+            row_ok,
+        } = sc;
         let seg = &mut seg[..seg_w + pad];
         let wrow = &mut wrow[..w];
         for py in 0..h {
@@ -1329,19 +1420,36 @@ pub(super) fn widened_plane_separable_into_with_tables(
                     if clean {
                         // Zero-copy slice into the decoded F32 block when the full padded span
                         // lies inside one block; falls back to `read_row_segment` at tile seams.
-                        let row_slice: &[f32] = if let Some(direct) =
-                            src.row_segment_f32_ref(r, gc0, seg_w + pad)
-                        {
-                            direct
-                        } else {
-                            src.read_row_segment(r, gc0, &mut seg[..seg_w]);
-                            seg
-                        };
+                        let row_slice: &[f32] =
+                            if let Some(direct) = src.row_segment_f32_ref(r, gc0, seg_w + pad) {
+                                direct
+                            } else {
+                                src.read_row_segment(r, gc0, &mut seg[..seg_w]);
+                                seg
+                            };
                         match cols.stride {
-                            4 => h_pass_fixed::<4>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row),
-                            8 => h_pass_fixed::<8>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row),
-                            12 => h_pass_fixed::<12>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row),
-                            16 => h_pass_fixed::<16>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row),
+                            4 => {
+                                h_pass_fixed::<4>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row)
+                            }
+                            8 => {
+                                h_pass_fixed::<8>(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row)
+                            }
+                            12 => h_pass_fixed::<12>(
+                                row_slice,
+                                gc0,
+                                cols,
+                                col_ok,
+                                all_cols_ok,
+                                hs_row,
+                            ),
+                            16 => h_pass_fixed::<16>(
+                                row_slice,
+                                gc0,
+                                cols,
+                                col_ok,
+                                all_cols_ok,
+                                hs_row,
+                            ),
                             _ => h_pass_chunks4(row_slice, gc0, cols, col_ok, all_cols_ok, hs_row),
                         }
                     } else {
@@ -1394,23 +1502,30 @@ pub(super) fn widened_plane_separable_into_with_tables(
                 if !known_complete && row_out.iter().any(|v| v.is_nan()) {
                     for px in 0..w {
                         if row_out[px].is_nan() {
-                            row_out[px] = sample_kernel_widened(src, us[px], vs[py], scale_x, scale_y, mode);
+                            row_out[px] =
+                                sample_kernel_widened(src, us[px], vs[py], scale_x, scale_y, mode);
                         }
                     }
                 }
             } else {
                 for px in 0..w {
                     if !row_ok[py] || !col_ok[px] || seg_w == 0 {
-                        row_out[px] = sample_kernel_widened(src, us[px], vs[py], scale_x, scale_y, mode);
+                        row_out[px] =
+                            sample_kernel_widened(src, us[px], vs[py], scale_x, scale_y, mode);
                     } else if clean {
                         if row_out[px].is_nan() {
-                            row_out[px] = sample_kernel_widened(src, us[px], vs[py], scale_x, scale_y, mode);
+                            row_out[px] =
+                                sample_kernel_widened(src, us[px], vs[py], scale_x, scale_y, mode);
                         }
                     } else {
                         // Normalised weights: the valid weight is the share of the kernel on valid pixels.
                         let ws = wrow[px];
                         row_out[px] = if positive {
-                            if ws >= 0.5 { row_out[px] / ws } else { f32::NAN }
+                            if ws >= 0.5 {
+                                row_out[px] / ws
+                            } else {
+                                f32::NAN
+                            }
                         } else if ws >= 0.5 {
                             row_out[px] / ws
                         } else {
@@ -1435,15 +1550,16 @@ pub(super) fn widened_plane_separable_into_with_tables(
                 sub_vs.push(vs[py]);
             }
         }
-        let tent = widened_plane_separable(us, &sub_vs, src, ResampleMode::Bilinear, scale_x, scale_y);
+        let tent =
+            widened_plane_separable(us, &sub_vs, src, ResampleMode::Bilinear, scale_x, scale_y);
         for &i in &fallback {
             out[i] = tent[sub_of_row[i / w] as usize * w + i % w];
         }
     }
 }
 
-    /// Zero-copy slice of `len` contiguous `f32` pixels helper, dispatch horizontal pass for a
-    /// clean band row into `hs_row`.
+/// Zero-copy slice of `len` contiguous `f32` pixels helper, dispatch horizontal pass for a
+/// clean band row into `hs_row`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn h_pass_clean_dispatch(
@@ -1501,7 +1617,11 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
         return;
     };
     let (gc0, gc1) = (c_lo.max(0), c_hi.min(srcs[0].ifd_w() - 1));
-    let seg_w = if gc0 <= gc1 { (gc1 - gc0 + 1) as usize } else { 0 };
+    let seg_w = if gc0 <= gc1 {
+        (gc1 - gc0 + 1) as usize
+    } else {
+        0
+    };
     let (r0, r1) = (r_lo.max(0), r_hi.min(srcs[0].ifd_h() - 1));
     let known_complete = seg_w > 0
         && srcs[0].is_clean_inbounds(gc0, gc1, r0, r1)
@@ -1518,7 +1638,14 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
         if sc.hs.len() < 3 * band_ring {
             sc.hs.resize(3 * band_ring, 0.0);
         }
-        let WideScratch { seg, hs, tags, col_ok, row_ok, .. } = sc;
+        let WideScratch {
+            seg,
+            hs,
+            tags,
+            col_ok,
+            row_ok,
+            ..
+        } = sc;
         let seg = &mut seg[..seg_w + pad];
         let mut row_r = [0.0f32; N];
         let mut row_g = [0.0f32; N];
@@ -1551,23 +1678,39 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
                 }
                 v_pass_clean(&hs[0..band_ring], N, ring, st, wy, &mut row_r);
                 v_pass_clean(&hs[band_ring..2 * band_ring], N, ring, st, wy, &mut row_g);
-                v_pass_clean(&hs[2 * band_ring..3 * band_ring], N, ring, st, wy, &mut row_b);
+                v_pass_clean(
+                    &hs[2 * band_ring..3 * band_ring],
+                    N,
+                    ring,
+                    st,
+                    wy,
+                    &mut row_b,
+                );
             }
             if !(row_ok[py] && all_cols_ok && seg_w > 0 && known_complete) {
                 for px in 0..N {
                     if !row_ok[py] || !col_ok[px] || seg_w == 0 {
-                        row_r[px] = sample_kernel_widened(&srcs[0], u[px], v[py], scale_x, scale_y, mode);
-                        row_g[px] = sample_kernel_widened(&srcs[1], u[px], v[py], scale_x, scale_y, mode);
-                        row_b[px] = sample_kernel_widened(&srcs[2], u[px], v[py], scale_x, scale_y, mode);
+                        row_r[px] =
+                            sample_kernel_widened(&srcs[0], u[px], v[py], scale_x, scale_y, mode);
+                        row_g[px] =
+                            sample_kernel_widened(&srcs[1], u[px], v[py], scale_x, scale_y, mode);
+                        row_b[px] =
+                            sample_kernel_widened(&srcs[2], u[px], v[py], scale_x, scale_y, mode);
                     } else {
                         if row_r[px].is_nan() {
-                            row_r[px] = sample_kernel_widened(&srcs[0], u[px], v[py], scale_x, scale_y, mode);
+                            row_r[px] = sample_kernel_widened(
+                                &srcs[0], u[px], v[py], scale_x, scale_y, mode,
+                            );
                         }
                         if row_g[px].is_nan() {
-                            row_g[px] = sample_kernel_widened(&srcs[1], u[px], v[py], scale_x, scale_y, mode);
+                            row_g[px] = sample_kernel_widened(
+                                &srcs[1], u[px], v[py], scale_x, scale_y, mode,
+                            );
                         }
                         if row_b[px].is_nan() {
-                            row_b[px] = sample_kernel_widened(&srcs[2], u[px], v[py], scale_x, scale_y, mode);
+                            row_b[px] = sample_kernel_widened(
+                                &srcs[2], u[px], v[py], scale_x, scale_y, mode,
+                            );
                         }
                     }
                 }
@@ -1579,7 +1722,10 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
 
 /// `(scale_x, scale_y)` of `plan` when `mode` is a convolution kernel that widens on it.
 #[inline]
-pub fn plan_widened_scale<const N: usize>(plan: &CoordPlan<N>, mode: ResampleMode) -> Option<(f32, f32)> {
+pub fn plan_widened_scale<const N: usize>(
+    plan: &CoordPlan<N>,
+    mode: ResampleMode,
+) -> Option<(f32, f32)> {
     if mode.convolution_radius() == 0 {
         return None;
     }
@@ -1600,7 +1746,10 @@ pub(super) fn plan_separable_conv_scale<const N: usize>(
         return Some(s);
     }
     if matches!(plan, CoordPlan::Separable1D { .. })
-        && matches!(mode, ResampleMode::Lanczos | ResampleMode::CubicSpline | ResampleMode::Cubic)
+        && matches!(
+            mode,
+            ResampleMode::Lanczos | ResampleMode::CubicSpline | ResampleMode::Cubic
+        )
     {
         return Some(coord_plan_scale(plan));
     }
@@ -1609,4 +1758,3 @@ pub(super) fn plan_separable_conv_scale<const N: usize>(
 
 #[cfg(test)]
 mod widened_kernel_tests;
-

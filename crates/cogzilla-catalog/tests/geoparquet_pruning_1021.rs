@@ -22,10 +22,10 @@ use cogzilla_catalog::{
     parse_iso_datetime_bounds_ns, wgs84_bbox_to_3857,
 };
 use cogzilla_io::{ByteStore, Bytes, IoError, MemoryByteStore, RangeResponse};
-use mini_parquet::fixture::{
+use cogzilla_catalog::parquet_fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
-use mini_parquet::writer::{compress_page, wrap_data_page_v1};
+use cogzilla_catalog::parquet_fixture::writer::{compress_page, wrap_data_page_v1};
 use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
 // ---------------------------------------------------------------------------

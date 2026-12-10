@@ -24,7 +24,7 @@ fn regular_geo_wgs84(
     let y1 = origin_y + dy * (height as f64);
     ZarrGeo {
         crs: ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".to_string(),
         },
@@ -317,7 +317,7 @@ fn irregular_axis_max_uses_mapped_cell_edges() {
     });
     geo.bounds = [-0.5, -0.5, 2.05, 1.5];
     let built = build_zarr_rect_coords(&ZarrRectCoordsParams {
-        geo: &geo, dst_crs: &CrsModel::Geographic, dst_bounds: [-0.5, -0.5, 2.5, 1.5],
+        geo: &geo, dst_crs: &CrsModel::WGS84, dst_bounds: [-0.5, -0.5, 2.5, 1.5],
         out_w: 3, out_h: 2, halo: 0, poly_mask: None, resample: ResampleMode::Max,
     }).unwrap().unwrap();
     let mut vals = vec![0.0; 24];
@@ -336,7 +336,7 @@ fn build_zarr_rect_coords_estimates_1x1_fallback_scale_and_expands_window() {
 
     // Disjoint bounds return Ok(None).
     let disjoint = build_zarr_rect_coords(&ZarrRectCoordsParams {
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         dst_bounds: [100.0, 100.0, 110.0, 110.0],
         geo: &geo,
         out_w: 4,
@@ -350,7 +350,7 @@ fn build_zarr_rect_coords_estimates_1x1_fallback_scale_and_expands_window() {
 
     // 1x1 output over a 6x4 source sub-region triggers estimate_fallback_scale.
     let single = build_zarr_rect_coords(&ZarrRectCoordsParams {
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         dst_bounds: [5.0, 6.0, 11.0, 10.0],
         geo: &geo,
         out_w: 1,
@@ -452,7 +452,7 @@ fn window_layout_validates_dimensions_slices_halos_and_overflow() {
     // BuiltZarrRectCoords carries the checked WindowLayout matching grid_w/grid_h.
     let geo = regular_geo_wgs84(10, 5, 0.0, 5.0, 1.0, -1.0, false);
     let built = build_zarr_rect_coords(&ZarrRectCoordsParams {
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         dst_bounds: [1.0, 1.0, 5.0, 4.0],
         geo: &geo,
         out_w: 4,

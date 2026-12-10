@@ -202,7 +202,7 @@ pub(super) async fn render_temporal_mosaic_tile(
         let (treq, ct) = build_tile_request(
             Some(engine),
             &pq_fmt,
-            &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: 1, sample_type: SampleType::Float32 },
+            &TileRequestParams { tile: TileCoord::new(z, x, y), scale_opt: sc, ext_opt: ext, default_bands: 1, sample_type: SampleType::Float32 },
             false,
             None,
         )?;

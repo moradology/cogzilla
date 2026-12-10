@@ -653,7 +653,7 @@ async fn open_parquet_partition_handles_not_found_and_no_suffix_fallback() {
     let opened = open_parquet_partition(&no_suffix, "https://cdn.example/valid.parquet")
         .await
         .unwrap();
-    assert_eq!(opened.meta.num_rows, 1);
+    assert_eq!(opened.meta().num_rows(), 1);
     assert_eq!(
         opened.bounds_wgs84,
         SpatialBoundEvidence::KnownOuterBound([-10.0, -5.0, 10.0, 5.0])

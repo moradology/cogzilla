@@ -646,11 +646,17 @@ pub(crate) fn geobox_geotiff_epsg(geobox: &GeoBox) -> Result<u16, TilerError> {
     let epsg = geobox
         .validated_epsg()
         .map_err(|e| TilerError::BadRequest(format!("cannot encode GeoTIFF: {e}")))?;
-    epsg.ok_or_else(|| {
+    let epsg = epsg.ok_or_else(|| {
         TilerError::BadRequest(format!(
             "cannot encode GeoTIFF: GeoBox CRS {:?} has no known EPSG code for GeoKeys; \
              construct the GeoBox with an EPSG code (e.g. GeoBox::try_with_epsg or GeoBox::from_bbox_epsg)",
             geobox.crs
+        ))
+    })?;
+    // GeoKey values are 16-bit.
+    u16::try_from(epsg).map_err(|_| {
+        TilerError::BadRequest(format!(
+            "cannot encode GeoTIFF: EPSG:{epsg} does not fit a 16-bit GeoKey"
         ))
     })
 }
@@ -1023,7 +1029,7 @@ fn encode_raster_buffer_validated(
         | RenderStyle::ExprVm {
             rescale, colormap, ..
         } => {
-            let lut = colormap.lut().rgb;
+            let lut = colormap.lut().rgb();
             let (lo, hi) = *rescale;
             let inv = if (hi - lo).abs() > 1e-12 {
                 1.0 / (hi - lo)

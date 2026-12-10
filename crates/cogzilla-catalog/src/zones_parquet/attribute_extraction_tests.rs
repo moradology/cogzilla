@@ -4,7 +4,7 @@ use super::test_parquet_builder::{
 use super::*;
 use cogzilla_io::MemoryByteStore;
 use mini_parquet::CompressionCodec;
-use mini_parquet::writer::{
+use crate::parquet_fixture::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
     write_geoparquet,
 };

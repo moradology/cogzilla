@@ -1,8 +1,10 @@
 //! TMS zoom-level estimation (`CrsModel` / `RpcModel` extension traits) on top of `pure-proj`.
 
 use cogzilla_raster::Affine2D;
-use pure_proj::mercator::lonlat_deg_to_mercator;
-use pure_proj::{CrsModel, EdgeBoundsAcc, ORIGIN_SHIFT, RpcModel, walk_edge_bounds};
+use crate::edge_bounds::{EdgeBoundsAcc, walk_edge_bounds};
+use pure_proj::sensor::RpcModel;
+use pure_proj::tiles::{ORIGIN_SHIFT, lonlat_deg_to_mercator};
+use pure_proj::CrsModel;
 
 pub(crate) const CELL0_MERC: f64 = 156_543.033_928_040_97;
 pub(crate) const MAX_Z_MERC: u8 = 24;
@@ -146,7 +148,7 @@ crs: &CrsModel,
             ORIGIN_SHIFT,
             1e-6,
             1e-3,
-            matches!(crs, CrsModel::Epsg3857),
+            *crs == CrsModel::WEB_MERCATOR,
         ),
         ZoomTms::WorldCrs84 => (
             CELL0_CRS84,
@@ -278,7 +280,10 @@ crs: &CrsModel,
 }
 
 fn bounds_fallback_res(crs: &CrsModel, p: BoundsFallbackParams<'_>) -> f64 {
-    let [w, s, e, n] = crs.wgs84_bounds_affine(p.pixel_to_crs, p.width, p.height);
+    let [w, s, e, n] = crs
+        .wgs84_bounds_affine(p.pixel_to_crs, p.width, p.height)
+        .to_unwrapped_bounds()
+        .to_array();
     let (span_x, span_y, floor) = match p.tms {
         ZoomTms::WebMercator => {
             let (a0, b0) = lonlat_deg_to_mercator(w, s);
@@ -342,7 +347,10 @@ impl RpcZoomExt for RpcModel {
         )
         .unwrap_or_else(|| {
             let (rx_deg, ry_deg) = self.deg_per_px_at_height(height_m).unwrap_or_else(|| {
-                let [w, s, e, n] = self.wgs84_bounds(width, height, height_m);
+                let [w, s, e, n] = self
+                    .wgs84_bounds(width, height, height_m)
+                    .to_unwrapped_bounds()
+                    .to_array();
                 ((e - w) / wf, (n - s) / hf)
             });
             let lat_rad = self.coeffs().lat_off.clamp(-85.0, 85.0).to_radians();
@@ -358,7 +366,10 @@ impl RpcZoomExt for RpcModel {
     fn world_crs84_zoom_range(&self, width: u32, height: u32, height_m: f64) -> (u8, u8) {
         let wf = (width.max(1)) as f64;
         let hf = (height.max(1)) as f64;
-        let [w, s, e, n] = self.wgs84_bounds(width, height, height_m);
+        let [w, s, e, n] = self
+            .wgs84_bounds(width, height, height_m)
+            .to_unwrapped_bounds()
+            .to_array();
         let (rx_deg, ry_deg) = self
             .deg_per_px_at_height(height_m)
             .unwrap_or(((e - w) / wf, (n - s) / hf));

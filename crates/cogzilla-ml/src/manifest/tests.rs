@@ -1,4 +1,5 @@
 use super::*;
+use cogzilla_catalog::parquet_fixture::writer::{ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet};
 
 #[test]
 fn decode_manifest_rejects_invalid_epsg_width_or_height() {
@@ -23,7 +24,7 @@ fn decode_manifest_rejects_invalid_epsg_width_or_height() {
         geometry_types: vec!["Polygon".into()],
         bbox: Some(bb),
         bbox_column: Some("bbox".into()),
-        crs: None,
+        crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
     };
     let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
     let err = decode_manifest_geoparquet(&bytes).unwrap_err();
@@ -139,7 +140,7 @@ fn decode_manifest_geoparquet_rejects_bad_width_affine_and_missing_columns() {
         geometry_types: vec!["Polygon".into()],
         bbox: Some(bb),
         bbox_column: Some("bbox".into()),
-        crs: None,
+        crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
     };
 
     // Missing 'affine' column

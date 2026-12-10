@@ -276,7 +276,7 @@ fn gpu_eligibility_guards_modes_scales_bands_scenes_formula_and_expr() {
 
 #[test]
 fn styled_pixel_output_for_lut_routes_indexed_rgba_and_unsupported_formats() {
-    let viridis = &ColormapName::Viridis.lut().rgb;
+    let viridis = ColormapName::Viridis.lut().rgb();
     assert_eq!(
         styled_pixel_output_for_lut(OutputFormat::Png, true, false, viridis),
         Some(GpuPixelOutput::IndexedU8)
@@ -460,7 +460,7 @@ fn prepare_bbox_single_band_and_f32_guards_and_job_shape() {
     let u: Vec<f32> = (0..16).map(|i| 32.5 + i as f32).collect();
     let v: Vec<f32> = (0..12).map(|i| 32.5 + i as f32).collect();
     let u_5x: Vec<f32> = (0..8).map(|i| 32.5 + i as f32 * 5.0).collect();
-    let lut = &ColormapName::Viridis.lut().rgb;
+    let lut = ColormapName::Viridis.lut().rgb();
 
     // 1. Zero width / zero height -> None.
     let style_rgba = default_single_style(OutputFormat::RawRgba, ResampleMode::Bilinear);
@@ -680,7 +680,7 @@ fn try_render_bbox_unfilled_cells_and_prepare_bbox_job_variants() {
     let style_rgba = default_single_style(OutputFormat::RawRgba, ResampleMode::Nearest);
     let style_png = default_single_style(OutputFormat::Png, ResampleMode::Nearest);
     let rgb_style = default_rgb_style(OutputFormat::RawRgba, ResampleMode::Nearest);
-    let lut = &ColormapName::Viridis.lut().rgb;
+    let lut = ColormapName::Viridis.lut().rgb();
     let gray_lut: [[u8; 3]; 256] = std::array::from_fn(|i| [i as u8; 3]);
     let lupton = LuptonParams::default();
 
@@ -1031,7 +1031,7 @@ fn try_render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
 
     // 1. Styled RawRgba parity against CPU Viridis LUT + nodata alpha=0.
     let style = default_single_style(OutputFormat::RawRgba, ResampleMode::Nearest);
-    let lut = &ColormapName::Viridis.lut().rgb;
+    let lut = ColormapName::Viridis.lut().rgb();
     let rgba = gpu
         .try_render_bbox(
             coords,

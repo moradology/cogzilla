@@ -119,13 +119,13 @@ async fn select_ifd_for_bbox_computes_aspect_and_resolution() {
         &ctx,
         &cog,
         [10.0, 20.0, 26.0, 28.0],
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         false,
         8,
         4,
     )
     .unwrap();
-    assert_eq!(crs, CrsModel::Geographic);
+    assert_eq!(crs, CrsModel::WGS84);
     assert_eq!(ifd_idx, 0);
     assert!((dlx - 2.0).abs() < 1e-9);
     assert!((dly - 2.0).abs() < 1e-9);
@@ -137,7 +137,7 @@ async fn select_ifd_for_bbox_computes_aspect_and_resolution() {
         &ctx,
         &cog,
         [10.0, 20.0, 26.0, 28.0],
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         true,
         4,
         2,
@@ -230,7 +230,7 @@ async fn resolve_cog_grid_for_bbox_fetches_tiles_and_rejects_bad_bands() {
     let (ctx, cog) = setup_ramp_cog(8, 8, [0.0, 0.0, 8.0, 8.0]).await;
     let req = ResolveCogGridRequest {
         bbox: [0.0, 0.0, 8.0, 8.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         w: 4,
         h: 4,
         poly_mask: None,

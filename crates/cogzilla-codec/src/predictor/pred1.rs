@@ -1,8 +1,8 @@
 //! Predictor 1 (None / raw) integer, sub-byte, and floating-point reconstruction.
 
-use crate::ByteOrder;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use super::simd_ops::decode;
+use crate::ByteOrder;
 
 #[cfg(test)]
 use super::finalize_stats;
@@ -134,7 +134,8 @@ pub fn reconstruct_predictor1(
             }
             while i < pixels {
                 let off = i * 4;
-                let v_raw = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                let v_raw =
+                    f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
                 let (v, is_nd) = check_val(v_raw, finite_nodata);
                 dst[i] = v;
                 acc.record(v, is_nd);
@@ -526,9 +527,7 @@ pub fn reconstruct_f64_uncompressed(
 ) -> Result<Vec<DecodedBand>, CodecError> {
     let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 8)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
-    let mut slabs: Vec<Vec<f64>> = (0..bands_in_tile)
-        .map(|_| vec![0.0f64; pixels])
-        .collect();
+    let mut slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
     let mut stats = vec![BandStatAcc::<f64>::EMPTY; bands_in_tile];
 
     let (chunks, _) = raw.as_chunks::<8>();

@@ -6,7 +6,11 @@ use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::{CrsModel, TileCoord};
-use cogzilla_kernel::vector::{ContourGrid, DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT};
+use cogzilla_kernel::vector::mvt::DEFAULT_EXTENT as DEFAULT_MVT_EXTENT;
+use crate::vector_grid::ContourGrid;
+
+/// Default MVT clip buffer, in tile extent units (the `isoline` layer default).
+const DEFAULT_MVT_BUFFER: i32 = cogzilla_kernel::vector::mvt::DEFAULT_BUFFER as i32;
 use cogzilla_tms::TmsDef;
 
 use crate::block_store::CogBlockStore;
@@ -274,9 +278,10 @@ pub fn resolve_contour_wgs_and_dst_bbox(
     dst_epsg: u16,
 ) -> Result<([f64; 4], [f64; 4]), TilerError> {
     if let Some(raw_bbox) = raw_bbox {
+        let wgs84 = CrsModel::WGS84;
         let (in_crs, in_epsg) = match in_crs_pair {
             Some((c, e)) => (c, e),
-            None => (&CrsModel::Geographic, 4326),
+            None => (&wgs84, 4326),
         };
         let wgs = if in_epsg == 4326 {
             raw_bbox
@@ -289,7 +294,7 @@ pub fn resolve_contour_wgs_and_dst_bbox(
             reproject_wgs84_bounds(wgs, dst_crs)?
         } else {
             in_crs
-                .transform_bbox(dst_crs, raw_bbox)
+                .transformer_to(dst_crs).bounds(cogzilla_proj::Bounds::from_array(raw_bbox)).ok().map(cogzilla_proj::Bounds::to_array)
                 .ok_or_else(|| TilerError::BadRequest("bounds could not be projected to target CRS".into()))?
         };
         Ok((wgs, dst_b))

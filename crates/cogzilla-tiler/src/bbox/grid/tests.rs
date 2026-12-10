@@ -35,25 +35,28 @@ async fn open_mem_cog(uri: &str, w: u32, h: u32, bbox: [f64; 4], epsg: u16) -> A
 
 #[test]
 fn geo_keys_match_handles_standard_and_user_defined_codes() {
-    let epsg4326 = GeoKeys {
-        model_type: Some(2),
-        geographic_type: Some(4326),
-        ..GeoKeys::default()
+    let epsg4326 = {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(2);
+        gk.geographic_type = Some(4326);
+        gk
     };
-    let epsg3857 = GeoKeys {
-        model_type: Some(1),
-        projected_cs_type: Some(3857),
-        ..GeoKeys::default()
+    let epsg3857 = {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(1);
+        gk.projected_cs_type = Some(3857);
+        gk
     };
     assert!(geo_keys_match(&epsg4326, &epsg4326));
     assert!(geo_keys_match(&epsg3857, &epsg3857));
     assert!(!geo_keys_match(&epsg4326, &epsg3857));
 
     // User-defined projected CS (32767) requires full equality
-    let mut custom_a = GeoKeys {
-        model_type: Some(1),
-        projected_cs_type: Some(32767),
-        ..GeoKeys::default()
+    let mut custom_a = {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(1);
+        gk.projected_cs_type = Some(32767);
+        gk
     };
     let mut custom_b = custom_a.clone();
     assert!(geo_keys_match(&custom_a, &custom_b));

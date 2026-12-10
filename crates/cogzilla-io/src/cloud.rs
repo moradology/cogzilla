@@ -11,9 +11,9 @@ use parking_lot::Mutex;
 use sha2::Sha256;
 
 use crate::error::{IoError, IoMetrics};
+use crate::limiter::AimdLimiter;
 #[doc(hidden)]
 pub use crate::retry::read_response_capped;
-use crate::limiter::AimdLimiter;
 use crate::s3::{
     CREDENTIAL_FETCH_STAGES, CredentialError, attach_credential_diagnostic, fetch_credential_text,
 };
@@ -28,9 +28,9 @@ fn is_valid_gcs_bucket(bucket: &str) -> bool {
     (3..=63).contains(&bytes.len())
         && bytes[0].is_ascii_alphanumeric()
         && bytes[bytes.len() - 1].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
+        && bytes.iter().all(|&b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+        })
         && !bucket.contains("..")
 }
 
@@ -160,10 +160,7 @@ pub fn parse_azure_uri(uri: &str, account_override: Option<&str>) -> Option<Azur
     }
     // Fallback: az://account/container/blob
     let (container, blob) = tail.split_once('/')?;
-    if !is_valid_azure_account(first)
-        || !is_valid_azure_container(container)
-        || blob.is_empty()
-    {
+    if !is_valid_azure_account(first) || !is_valid_azure_container(container) || blob.is_empty() {
         return None;
     }
     Some(AzureTarget {
@@ -237,7 +234,10 @@ impl AzureConnectionString {
         }
         let acct = self.account_name.as_deref()?;
         let proto = self.protocol.as_deref().unwrap_or("https");
-        let suffix = self.endpoint_suffix.as_deref().unwrap_or("core.windows.net");
+        let suffix = self
+            .endpoint_suffix
+            .as_deref()
+            .unwrap_or("core.windows.net");
         if proto != "https" || !suffix.eq_ignore_ascii_case("core.windows.net") {
             Some(format!("{proto}://{acct}.blob.{suffix}"))
         } else {
@@ -314,7 +314,10 @@ fn read_gcs_service_account_file(path: &str) -> Result<GcsServiceAccount, Creden
         CredentialError::new(
             err.provider,
             err.stage,
-            format!("GOOGLE_APPLICATION_CREDENTIALS file {path} is {}", err.detail),
+            format!(
+                "GOOGLE_APPLICATION_CREDENTIALS file {path} is {}",
+                err.detail
+            ),
         )
     })
 }
@@ -383,9 +386,8 @@ pub async fn exchange_gcs_service_account_token(
             "failed to parse PKCS#8 private key or sign RS256 JWT",
         )
     })?;
-    let body = format!(
-        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={jwt}"
-    );
+    let body =
+        format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={jwt}");
     let text = fetch_credential_text(
         client
             .post(&sa.token_uri)
@@ -450,14 +452,21 @@ impl<T: Clone> SingleflightExpiringCache<T> {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_unavailable(&self, retry_after: Instant, last_error: Option<CredentialError>) {
+    pub(crate) fn set_unavailable(
+        &self,
+        retry_after: Instant,
+        last_error: Option<CredentialError>,
+    ) {
         *self.cached.lock() = Some(CachedExpiring::Unavailable {
             retry_after,
             last_error,
         });
     }
 
-    fn check_cached(&self, is_fresh: &impl Fn(&T) -> bool) -> Option<Result<T, Option<CredentialError>>> {
+    fn check_cached(
+        &self,
+        is_fresh: &impl Fn(&T) -> bool,
+    ) -> Option<Result<T, Option<CredentialError>>> {
         let lock = self.cached.lock();
         match lock.as_ref() {
             Some(CachedExpiring::Value(val)) if is_fresh(val) => Some(Ok(val.clone())),
@@ -513,9 +522,17 @@ impl<T: Clone> SingleflightExpiringCache<T> {
     }
 }
 
-fn token_with_ttl(provider: &'static str, token: String, ttl: u64) -> Result<(String, u64), CredentialError> {
+fn token_with_ttl(
+    provider: &'static str,
+    token: String,
+    ttl: u64,
+) -> Result<(String, u64), CredentialError> {
     if ttl == 0 {
-        return Err(CredentialError::new(provider, "expiration", "token has expired"));
+        return Err(CredentialError::new(
+            provider,
+            "expiration",
+            "token has expired",
+        ));
     }
     Ok((token, ttl))
 }
@@ -546,7 +563,9 @@ impl SingleflightTokenCache {
     }
 }
 
-async fn fetch_gcs_metadata_token(client: &reqwest::Client) -> Result<(String, u64), CredentialError> {
+async fn fetch_gcs_metadata_token(
+    client: &reqwest::Client,
+) -> Result<(String, u64), CredentialError> {
     let text = fetch_credential_text(
         client
             .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
@@ -780,10 +799,9 @@ impl AzureTokenCache {
                     )
                     .await
                     .map(Some)
-                } else if let (Ok(ep), Ok(sec)) = (
-                    std::env::var("MSI_ENDPOINT"),
-                    std::env::var("MSI_SECRET"),
-                ) && !ep.trim().is_empty()
+                } else if let (Ok(ep), Ok(sec)) =
+                    (std::env::var("MSI_ENDPOINT"), std::env::var("MSI_SECRET"))
+                    && !ep.trim().is_empty()
                     && !sec.trim().is_empty()
                 {
                     fetch_azure_token_with_params(
@@ -848,7 +866,10 @@ impl std::fmt::Debug for GcsConfig {
             .field("endpoint", &self.endpoint)
             .field("no_sign", &self.no_sign)
             .field("has_bearer_token", &self.bearer_token.is_some())
-            .field("has_hmac_creds", &(self.hmac_access_key.is_some() && self.hmac_secret_key.is_some()))
+            .field(
+                "has_hmac_creds",
+                &(self.hmac_access_key.is_some() && self.hmac_secret_key.is_some()),
+            )
             .field("user_project", &self.user_project)
             .field("max_retries", &self.max_retries)
             .finish_non_exhaustive()
@@ -1008,9 +1029,7 @@ fn map_size_probe(
 }
 
 fn normalize_gcs_hmac_endpoint(endpoint: &str, canonical_uri: &str) -> (String, String) {
-    let (scheme, after_scheme) = endpoint
-        .split_once("://")
-        .unwrap_or(("https", endpoint));
+    let (scheme, after_scheme) = endpoint.split_once("://").unwrap_or(("https", endpoint));
     let (raw_host, ep_path) = match after_scheme.find('/') {
         Some(i) => (&after_scheme[..i], after_scheme[i..].trim_end_matches('/')),
         None => (after_scheme, ""),
@@ -1139,8 +1158,7 @@ fn apply_gcs_auth_headers(
     if let Some(tok) = bearer {
         req = req.header("Authorization", format!("Bearer {tok}"));
     } else if let Some((ak, sk)) = hmac_pair {
-        let (norm_host, full_canonical) =
-            normalize_gcs_hmac_endpoint(&cfg.endpoint, canonical_uri);
+        let (norm_host, full_canonical) = normalize_gcs_hmac_endpoint(&cfg.endpoint, canonical_uri);
         for (k, v) in crate::s3::sign_s3_get_with_query(&crate::s3::S3SignRequest {
             access_key: ak,
             secret_key: sk,
@@ -1230,8 +1248,16 @@ pub async fn list_azure_prefix(
     limiter: &AimdLimiter,
 ) -> Result<Vec<String>, IoError> {
     let token_cache = AzureTokenCache::default();
-    list_azure_prefix_with_cache(client, target, cfg, &token_cache, max_keys, metrics, limiter)
-        .await
+    list_azure_prefix_with_cache(
+        client,
+        target,
+        cfg,
+        &token_cache,
+        max_keys,
+        metrics,
+        limiter,
+    )
+    .await
 }
 
 pub async fn list_azure_prefix_with_cache(
@@ -1376,7 +1402,11 @@ async fn execute_cloud_get<F>(
     sign: F,
 ) -> Result<crate::error::RangeResponse, IoError>
 where
-    F: Fn(reqwest::RequestBuilder, Option<&str>, Option<&str>) -> Result<reqwest::RequestBuilder, IoError>,
+    F: Fn(
+        reqwest::RequestBuilder,
+        Option<&str>,
+        Option<&str>,
+    ) -> Result<reqwest::RequestBuilder, IoError>,
 {
     let range_hdr = range_hdr_override
         .map(str::to_string)
@@ -1384,8 +1414,8 @@ where
     let strong_etag = validator
         .and_then(|v| v.etag.as_deref())
         .filter(|e| !e.trim_start().starts_with("W/"));
-    let shape_override = range_hdr_override
-        .map(|r| crate::range_classify::parse_range_header_shape(Some(r)));
+    let shape_override =
+        range_hdr_override.map(|r| crate::range_classify::parse_range_header_shape(Some(r)));
     crate::retry::execute_get_with_shape_and_retry(
         || {
             let mut req = client.get(url);
@@ -1705,7 +1735,12 @@ fn build_azure_blob_urls(cfg: &AzureConfig, target: &AzureTarget) -> (String, St
         .endpoint_override
         .clone()
         .unwrap_or_else(|| format!("https://{}.blob.core.windows.net", target.account));
-    let clean_url = format!("{}/{}/{}", base, target.container, encode_path(&target.blob));
+    let clean_url = format!(
+        "{}/{}/{}",
+        base,
+        target.container,
+        encode_path(&target.blob)
+    );
     let mut url = clean_url.clone();
     if !cfg.no_sign
         && let Some(sas) = &cfg.sas_token
@@ -1730,19 +1765,17 @@ fn apply_azure_blob_auth_headers(
         } else if let Some(key) = &cfg.access_key {
             let date_hdr = format_rfc1123_now();
             req = req.header("x-ms-date", &date_hdr);
-            let Some(auth) =
-                sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
-                    account: &target.account,
-                    container: &target.container,
-                    blob: &target.blob,
-                    range_hdr,
-                    if_modified_since,
-                    if_match,
-                    if_none_match,
-                    x_ms_date: &date_hdr,
-                    access_key_b64: key,
-                })
-            else {
+            let Some(auth) = sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
+                account: &target.account,
+                container: &target.container,
+                blob: &target.blob,
+                range_hdr,
+                if_modified_since,
+                if_match,
+                if_none_match,
+                x_ms_date: &date_hdr,
+                access_key_b64: key,
+            }) else {
                 return Err(IoError::InvalidUri(
                     "invalid base64 AZURE_STORAGE_ACCESS_KEY".to_string(),
                 ));

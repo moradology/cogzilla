@@ -22,7 +22,7 @@ pub fn point_expression(
     let numbers: Vec<Option<f64>> = values.iter().map(Value::as_f64).collect();
     let (results, described) =
         cogzilla_kernel::point_expr::apply(expression, &numbers, descriptions)
-            .map_err(TilerError::BadRequest)?;
+            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     let names = (1..=results.len()).map(|i| format!("b{i}")).collect();
     let values = results.into_iter().map(|v| v.map_or(Value::Null, |v| json!(v))).collect();
     Ok((values, names, described))

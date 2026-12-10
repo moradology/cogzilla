@@ -8,7 +8,7 @@ fn diagonal_resolution_keeps_dateline_and_full_world_spans() {
         let ifd = IfdMetaBuilder::new(width, 2).bbox(bbox).build();
         let cog =
             OpenedCog::from_index(1, "mem://dateline", CogIndexBuilder::from_ifd(ifd).epsg(4326).build());
-        let res = warped_resolution(&CrsModel::Geographic, &cog, false).unwrap();
+        let res = warped_resolution(&CrsModel::WGS84, &cog, false).unwrap();
         assert!((res - 1.).abs() < 1e-12);
         let size = PartSize::Query { width: None, height: None, max_size: None };
         assert_eq!(part_dims(size, bbox, res), (u64::from(width), 2));

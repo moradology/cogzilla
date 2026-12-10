@@ -228,7 +228,7 @@ fn posted_in_degrees_reprojects_3857_geojson_and_rejects_invalid_json() {
     assert!(coords[1].as_f64().unwrap().abs() < 1e-6);
 
     // ~ (10.0 deg E, 10.0 deg N) in EPSG:3857
-    let (mx, my) = cogzilla_proj::mercator::lonlat_deg_to_mercator(10.0, 10.0);
+    let (mx, my) = cogzilla_proj::lonlat_deg_to_mercator(10.0, 10.0);
     let feature = Bytes::from(
         json!({
             "type": "Feature",

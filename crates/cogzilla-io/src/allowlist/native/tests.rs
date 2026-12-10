@@ -18,11 +18,20 @@ fn matches_only_at_a_path_boundary() {
     assert!(matches_any_prefix(&p, "https://bucket.example.com/a.tif"));
     assert!(matches_any_prefix(&p, "https://bucket.example.com"));
     assert!(matches_any_prefix(&p, "s3://imagery/public/scene/B4.tif"));
-    assert!(!matches_any_prefix(&p, "https://bucket.example.com.evil.test/a.tif"));
-    assert!(!matches_any_prefix(&p, "https://bucket.example.com@evil.test/a.tif"));
+    assert!(!matches_any_prefix(
+        &p,
+        "https://bucket.example.com.evil.test/a.tif"
+    ));
+    assert!(!matches_any_prefix(
+        &p,
+        "https://bucket.example.com@evil.test/a.tif"
+    ));
     assert!(!matches_any_prefix(&p, "s3://imagery/private/a.tif"));
     assert!(!matches_any_prefix(&p, "/etc/passwd"));
-    assert!(!matches_any_prefix(&p, "http://169.254.169.254/latest/meta-data/"));
+    assert!(!matches_any_prefix(
+        &p,
+        "http://169.254.169.254/latest/meta-data/"
+    ));
 
     // Uppercase host or explicit default port (:443 / :80) in prefix matches canonicalized URLs
     // without relaxing path-boundary or lowercase-scheme checks.
@@ -31,14 +40,38 @@ fn matches_only_at_a_path_boundary() {
         "https://port.example.com:443/public/",
         "http://plain.example.com:80/data",
     ]);
-    assert!(matches_any_prefix(&p_norm, "https://Bucket.Example.com/a.tif"));
-    assert!(matches_any_prefix(&p_norm, "https://bucket.example.com/a.tif"));
-    assert!(matches_any_prefix(&p_norm, "https://port.example.com:443/public/a.tif"));
-    assert!(matches_any_prefix(&p_norm, "https://port.example.com/public/a.tif"));
-    assert!(matches_any_prefix(&p_norm, "http://plain.example.com:80/data/a.tif"));
-    assert!(!matches_any_prefix(&p_norm, "https://bucket.example.com.evil.test/a.tif"));
-    assert!(!matches_any_prefix(&p_norm, "http://plain.example.com/data2/a.tif"));
-    assert!(!matches_any_prefix(&p_norm, "HTTPS://bucket.example.com/a.tif"));
+    assert!(matches_any_prefix(
+        &p_norm,
+        "https://Bucket.Example.com/a.tif"
+    ));
+    assert!(matches_any_prefix(
+        &p_norm,
+        "https://bucket.example.com/a.tif"
+    ));
+    assert!(matches_any_prefix(
+        &p_norm,
+        "https://port.example.com:443/public/a.tif"
+    ));
+    assert!(matches_any_prefix(
+        &p_norm,
+        "https://port.example.com/public/a.tif"
+    ));
+    assert!(matches_any_prefix(
+        &p_norm,
+        "http://plain.example.com:80/data/a.tif"
+    ));
+    assert!(!matches_any_prefix(
+        &p_norm,
+        "https://bucket.example.com.evil.test/a.tif"
+    ));
+    assert!(!matches_any_prefix(
+        &p_norm,
+        "http://plain.example.com/data2/a.tif"
+    ));
+    assert!(!matches_any_prefix(
+        &p_norm,
+        "HTTPS://bucket.example.com/a.tif"
+    ));
 }
 
 #[test]
@@ -46,13 +79,34 @@ fn rejects_parent_directory_segments() {
     let p = list(&["/data/", "https://bucket.example.com/"]);
     assert!(matches_any_prefix(&p, "/data/dem.tif"));
     assert!(!matches_any_prefix(&p, "/data/../etc/passwd"));
-    assert!(!matches_any_prefix(&p, "https://bucket.example.com/a/../../b.tif"));
-    assert!(!matches_any_prefix(&p, "https://bucket.example.com/a/%2e%2e/b.tif"));
-    assert!(!matches_any_prefix(&p, "https://bucket.example.com/a/..%2fb.tif"));
-    assert!(!matches_any_prefix(&p, "https://bucket.example.com/a/%252e%252e/b.tif"));
-    assert!(!matches_any_prefix(&p, "https://bucket.example.com/public/..?x=1"));
-    assert!(!matches_any_prefix(&p, "https://bucket.example.com/public/..#frag"));
-    assert!(matches_any_prefix(&p, "https://bucket.example.com/a..b.tif"));
+    assert!(!matches_any_prefix(
+        &p,
+        "https://bucket.example.com/a/../../b.tif"
+    ));
+    assert!(!matches_any_prefix(
+        &p,
+        "https://bucket.example.com/a/%2e%2e/b.tif"
+    ));
+    assert!(!matches_any_prefix(
+        &p,
+        "https://bucket.example.com/a/..%2fb.tif"
+    ));
+    assert!(!matches_any_prefix(
+        &p,
+        "https://bucket.example.com/a/%252e%252e/b.tif"
+    ));
+    assert!(!matches_any_prefix(
+        &p,
+        "https://bucket.example.com/public/..?x=1"
+    ));
+    assert!(!matches_any_prefix(
+        &p,
+        "https://bucket.example.com/public/..#frag"
+    ));
+    assert!(matches_any_prefix(
+        &p,
+        "https://bucket.example.com/a..b.tif"
+    ));
     // Presigned S3 URLs (`%2F` in X-Amz-Credential) and Azure SAS URLs (`%2F` in base64 sig)
     // must be allowed while `%2F` in the path remains rejected.
     assert!(matches_any_prefix(
@@ -64,11 +118,27 @@ fn rejects_parent_directory_segments() {
         "https://bucket.example.com/scene.tif?sig=abc%2Fdef%2B123%3D"
     ));
     // Cloud object URIs treat `?`/`#` as literal key bytes, so `?/../..` must be rejected!
-    let cloud_p = list(&["gs://allowed/public/", "az://acct/public/", "s3://allowed/public/"]);
-    assert!(!matches_any_prefix(&cloud_p, "gs://allowed/public/?/../../../secret-bucket/key.tif"));
-    assert!(!matches_any_prefix(&cloud_p, "az://acct/public/?/../../../private/blob.tif"));
-    assert!(!matches_any_prefix(&cloud_p, "s3://allowed/public/#/../../secret/key.tif"));
-    assert!(matches_any_prefix(&cloud_p, "gs://allowed/public/scene.tif"));
+    let cloud_p = list(&[
+        "gs://allowed/public/",
+        "az://acct/public/",
+        "s3://allowed/public/",
+    ]);
+    assert!(!matches_any_prefix(
+        &cloud_p,
+        "gs://allowed/public/?/../../../secret-bucket/key.tif"
+    ));
+    assert!(!matches_any_prefix(
+        &cloud_p,
+        "az://acct/public/?/../../../private/blob.tif"
+    ));
+    assert!(!matches_any_prefix(
+        &cloud_p,
+        "s3://allowed/public/#/../../secret/key.tif"
+    ));
+    assert!(matches_any_prefix(
+        &cloud_p,
+        "gs://allowed/public/scene.tif"
+    ));
 
     // WHATWG URL parser strips ASCII `\t`/`\r`/`\n` before dot-segment resolution:
     // both raw control chars and percent-encoded `%09`/`%0a`/`%0d` must be rejected.
@@ -122,14 +192,20 @@ fn normalizes_file_uri_and_rejects_remote_file_hosts() {
     assert!(!matches_any_prefix(&p, "file:///allowed/dir2/a.tif"));
     assert!(!matches_any_prefix(&p, "file:///other/a.tif"));
     assert!(!matches_any_prefix(&p, "file:///allowed/dir/../etc/passwd"));
-    assert!(!matches_any_prefix(&p, "file://localhost/allowed/dir/../etc/passwd"));
+    assert!(!matches_any_prefix(
+        &p,
+        "file://localhost/allowed/dir/../etc/passwd"
+    ));
     assert!(!matches_any_prefix(&p, "file://evil/allowed/dir/a.tif"));
 
     // Configured `file://` prefix also matches bare local paths and `file://localhost`.
     let p_file = list(&["file:///allowed/dir/"]);
     assert!(matches_any_prefix(&p_file, "/allowed/dir/a.tif"));
     assert!(matches_any_prefix(&p_file, "file:///allowed/dir/a.tif"));
-    assert!(matches_any_prefix(&p_file, "file://localhost/allowed/dir/a.tif"));
+    assert!(matches_any_prefix(
+        &p_file,
+        "file://localhost/allowed/dir/a.tif"
+    ));
     assert!(!matches_any_prefix(&p_file, "/allowed/other/a.tif"));
 
     // `file://` URIs must never match remote HTTP or GDAL VSI prefixes (parser differential).
@@ -180,7 +256,11 @@ fn opt_in_symlink_resolution_blocks_escape() {
     // Opt-in (resolve_symlinks = true): regular file allowed, escaping symlink refused.
     assert!(matches_any_prefix_with_opts(&prefixes, &ok_str, true));
     assert!(!matches_any_prefix_with_opts(&prefixes, &link_str, true));
-    assert!(!matches_any_prefix_with_opts(&prefixes, &link_file_uri, true));
+    assert!(!matches_any_prefix_with_opts(
+        &prefixes,
+        &link_file_uri,
+        true
+    ));
 
     // Non-existent file under allowed prefix falls through to normal 404.
     let missing = allowed.join("missing.tif");
@@ -227,9 +307,18 @@ fn local_root_prefix_rejects_vsi_remote_ssrf_and_vsicurl_prefix_allows_redirect(
             &local_root,
             "/vsicurl/http://169.254.169.254/latest/meta-data/"
         ));
-        assert!(!matches_any_prefix(&local_root, "/vsis3/private-bucket/secret.tif"));
-        assert!(!matches_any_prefix(&local_root, "/vsigs/private-bucket/secret.tif"));
-        assert!(!matches_any_prefix(&local_root, "/vsiaz/private-container/secret.tif"));
+        assert!(!matches_any_prefix(
+            &local_root,
+            "/vsis3/private-bucket/secret.tif"
+        ));
+        assert!(!matches_any_prefix(
+            &local_root,
+            "/vsigs/private-bucket/secret.tif"
+        ));
+        assert!(!matches_any_prefix(
+            &local_root,
+            "/vsiaz/private-container/secret.tif"
+        ));
     }
 
     // Audit #66 #9: `/vsicurl/https://...` prefix must allow same-prefix HTTP redirects.
@@ -250,14 +339,8 @@ fn local_root_prefix_rejects_vsi_remote_ssrf_and_vsicurl_prefix_allows_redirect(
 
 #[test]
 fn distinct_url_allowlist_instances_enforce_independent_policies_without_env() {
-    let policy_a = UrlAllowlist::new(
-        vec!["https://tenant-a.example/data/".to_string()],
-        false,
-    );
-    let policy_b = UrlAllowlist::new(
-        vec!["s3://tenant-b-bucket/public/".to_string()],
-        true,
-    );
+    let policy_a = UrlAllowlist::new(vec!["https://tenant-a.example/data/".to_string()], false);
+    let policy_b = UrlAllowlist::new(vec!["s3://tenant-b-bucket/public/".to_string()], true);
     let open_policy = UrlAllowlist::allow_all();
 
     assert!(policy_a.is_enabled());
@@ -265,28 +348,48 @@ fn distinct_url_allowlist_instances_enforce_independent_policies_without_env() {
     assert!(!open_policy.is_enabled());
 
     // Policy A allows tenant-a HTTPS and rejects tenant-b S3.
-    assert!(policy_a.check_url("https://tenant-a.example/data/dem.tif").is_ok());
+    assert!(
+        policy_a
+            .check_url("https://tenant-a.example/data/dem.tif")
+            .is_ok()
+    );
     assert!(matches!(
         policy_a.check_url("s3://tenant-b-bucket/public/dem.tif"),
         Err(IoError::Forbidden(_))
     ));
 
     // Policy B allows tenant-b S3 and rejects tenant-a HTTPS.
-    assert!(policy_b.check_url("s3://tenant-b-bucket/public/dem.tif").is_ok());
+    assert!(
+        policy_b
+            .check_url("s3://tenant-b-bucket/public/dem.tif")
+            .is_ok()
+    );
     assert!(matches!(
         policy_b.check_url("https://tenant-a.example/data/dem.tif"),
         Err(IoError::Forbidden(_))
     ));
 
     // Open policy allows both.
-    assert!(open_policy.check_url("https://tenant-a.example/data/dem.tif").is_ok());
-    assert!(open_policy.check_url("s3://tenant-b-bucket/public/dem.tif").is_ok());
+    assert!(
+        open_policy
+            .check_url("https://tenant-a.example/data/dem.tif")
+            .is_ok()
+    );
+    assert!(
+        open_policy
+            .check_url("s3://tenant-b-bucket/public/dem.tif")
+            .is_ok()
+    );
 
     // Two CogStore instances with independent UrlAllowlists enforce their own policies.
     let store_a = crate::CogStore::new(1024 * 1024).with_allowlist(policy_a);
     let store_b = crate::CogStore::new(1024 * 1024).with_allowlist(policy_b);
 
-    assert!(store_a.open_source("https://tenant-a.example/data/dem.tif").is_ok());
+    assert!(
+        store_a
+            .open_source("https://tenant-a.example/data/dem.tif")
+            .is_ok()
+    );
     assert!(matches!(
         store_a.open_source("s3://tenant-b-bucket/public/dem.tif"),
         Err(IoError::Forbidden(_))
@@ -299,7 +402,10 @@ fn distinct_url_allowlist_instances_enforce_independent_policies_without_env() {
 
 #[test]
 fn strip_file_uri_and_remote_uri_classification() {
-    assert_eq!(strip_file_uri_prefix("file:///data/a.tif"), Ok(Some("/data/a.tif")));
+    assert_eq!(
+        strip_file_uri_prefix("file:///data/a.tif"),
+        Ok(Some("/data/a.tif"))
+    );
     assert_eq!(
         strip_file_uri_prefix("file://localhost/data/a.tif"),
         Ok(Some("/data/a.tif"))
@@ -339,7 +445,10 @@ fn strip_file_uri_and_remote_uri_classification() {
         "/vsiaz/cont/a.tif",
     ] {
         assert!(is_remote_uri(remote), "expected remote: {remote}");
-        assert!(!is_local_or_non_remote_uri(remote), "expected not local: {remote}");
+        assert!(
+            !is_local_or_non_remote_uri(remote),
+            "expected not local: {remote}"
+        );
     }
 
     for local in [
@@ -351,7 +460,10 @@ fn strip_file_uri_and_remote_uri_classification() {
         "",
     ] {
         assert!(!is_remote_uri(local), "expected not remote: {local}");
-        assert!(is_local_or_non_remote_uri(local), "expected local/non-remote: {local}");
+        assert!(
+            is_local_or_non_remote_uri(local),
+            "expected local/non-remote: {local}"
+        );
     }
 }
 
@@ -368,31 +480,39 @@ fn check_child_uri_blocks_remote_to_local_even_when_allow_all() {
         let err = open
             .check_child_uri_allowed("https://stac.example/item.json", child, "STAC item")
             .unwrap_err();
-        assert!(matches!(err, IoError::Forbidden(_)), "expected Forbidden for {child}");
+        assert!(
+            matches!(err, IoError::Forbidden(_)),
+            "expected Forbidden for {child}"
+        );
         assert!(err.to_string().contains("STAC item"));
     }
 
     // Local parent -> local child allowed when allow_all, enforced when allowlist active.
-    assert!(open
-        .check_child_uri_allowed("/data/item.json", "/data/asset.tif", "STAC item")
-        .is_ok());
+    assert!(
+        open.check_child_uri_allowed("/data/item.json", "/data/asset.tif", "STAC item")
+            .is_ok()
+    );
     let strict = UrlAllowlist::new(vec!["  /data/public/ ".into(), " ".into()], false)
         .with_resolve_symlinks(true);
     assert_eq!(strict.allowed_prefixes, vec!["/data/public/"]);
     assert!(strict.resolve_symlinks);
-    assert!(strict
-        .check_child_uri_allowed("/data/item.json", "/data/private/secret.tif", "STAC item")
-        .is_err());
+    assert!(
+        strict
+            .check_child_uri_allowed("/data/item.json", "/data/private/secret.tif", "STAC item")
+            .is_err()
+    );
 
     // Remote parent -> remote child enforces allowlist and redacts credentials in error.
     let remote_only = UrlAllowlist::new(vec!["https://allowed.example/".into()], false);
-    assert!(remote_only
-        .check_child_uri_allowed(
-            "https://allowed.example/item.json",
-            "https://allowed.example/cog.tif",
-            "STAC item"
-        )
-        .is_ok());
+    assert!(
+        remote_only
+            .check_child_uri_allowed(
+                "https://allowed.example/item.json",
+                "https://allowed.example/cog.tif",
+                "STAC item"
+            )
+            .is_ok()
+    );
     let err = remote_only
         .check_child_uri_allowed(
             "https://allowed.example/item.json",
@@ -402,7 +522,10 @@ fn check_child_uri_blocks_remote_to_local_even_when_allow_all() {
         .unwrap_err();
     let msg = err.to_string();
     assert!(!msg.contains("secret"), "error leaked password: {msg}");
-    assert!(!msg.contains("TOPSECRET"), "error leaked query token: {msg}");
+    assert!(
+        !msg.contains("TOPSECRET"),
+        "error leaked query token: {msg}"
+    );
 }
 
 #[test]
@@ -418,9 +541,15 @@ fn rejects_backslash_del_nul_and_triple_encoded_traversal() {
         "https://bucket.example.com/public/a%00b.tif",
         "/data/public/..\\secret.tif",
     ] {
-        assert!(!matches_any_prefix(&p, bad), "expected rejection for {bad:?}");
+        assert!(
+            !matches_any_prefix(&p, bad),
+            "expected rejection for {bad:?}"
+        );
     }
     // Malformed HTTP URL that passes prefix check is still rejected by Url::parse.
     let malformed_p = list(&["http://127.0.0.1:99999/"]);
-    assert!(!matches_any_prefix(&malformed_p, "http://127.0.0.1:99999/a.tif"));
+    assert!(!matches_any_prefix(
+        &malformed_p,
+        "http://127.0.0.1:99999/a.tif"
+    ));
 }

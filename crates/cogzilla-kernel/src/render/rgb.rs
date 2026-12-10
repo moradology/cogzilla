@@ -12,10 +12,11 @@ use crate::source::BandSource;
 
 use super::{
     AxisTapTable, OutputFormat, ResampleMode, RgbStyle, SCRATCH, SeparableTables, coord_plan_scale,
-    empty_tile_bytes, encode_rgba_or_rgb_tail, fast_floor_i32, nearest_block_index, nearest_index, fill_uv_row, for_each_pixel_in_row,
-    plan_separable_conv_scale, rescale_u8, safe_rescale_denom, sample_bilinear, sample_bilinear_outlined, sample_cubic,
-    sample_general_unwidened, sample_nearest, sample_val, widened_plane,
-    widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
+    empty_tile_bytes, encode_rgba_or_rgb_tail, fast_floor_i32, fill_uv_row, for_each_pixel_in_row,
+    nearest_block_index, nearest_index, plan_separable_conv_scale, rescale_u8, safe_rescale_denom,
+    sample_bilinear, sample_bilinear_outlined, sample_cubic, sample_general_unwidened,
+    sample_nearest, sample_val, widened_plane, widened_plane_separable_into_with_tables,
+    widened_rgb_separable_stream_clean,
 };
 
 thread_local! {
@@ -70,8 +71,8 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
                 // `row_rgb.len() >= N * 3`, and AVX2+FMA was checked on x86_64.
                 unsafe {
                     bilinear_rgb_single_block_row_simd::<N, T, F>(
-                        u_row, v_row, r_ptr, g_ptr, b_ptr, bc, br, stride, max_x, max_y, inv,
-                        mins, row_rgb, &to_f32,
+                        u_row, v_row, r_ptr, g_ptr, b_ptr, bc, br, stride, max_x, max_y, inv, mins,
+                        row_rgb, &to_f32,
                     )
                 }
             } else {
@@ -144,7 +145,11 @@ unsafe fn bilinear_rgb_single_block_row_simd<const N: usize, T: Copy, F: Fn(T) -
         let v_zero = ops::splat(0.0);
         let v_255 = ops::splat(255.0);
         let v_inv = [ops::splat(inv[0]), ops::splat(inv[1]), ops::splat(inv[2])];
-        let v_min = [ops::splat(mins[0]), ops::splat(mins[1]), ops::splat(mins[2])];
+        let v_min = [
+            ops::splat(mins[0]),
+            ops::splat(mins[1]),
+            ops::splat(mins[2]),
+        ];
 
         let mut out_r = [0i32; ops::LANES];
         let mut out_g = [0i32; ops::LANES];
@@ -244,7 +249,16 @@ fn match_single_block_rgb_interleaved<'a>(
         let stride = st * 3;
         let max_x = (st as i32 - 1).max(0);
         let max_y = ((rgb0.len() / stride) as i32 - 1).max(0);
-        Some((rgb0, SingleBlockGeom { bc, br, stride, max_x, max_y }))
+        Some((
+            rgb0,
+            SingleBlockGeom {
+                bc,
+                br,
+                stride,
+                max_x,
+                max_y,
+            },
+        ))
     } else {
         None
     }
@@ -264,7 +278,16 @@ fn match_single_block_rgb_planar<'a, T>(
         let min_len = r.len().min(g.len()).min(b.len());
         let max_x = (stride as i32 - 1).max(0);
         let max_y = ((min_len / stride) as i32 - 1).max(0);
-        Some(([r, g, b], SingleBlockGeom { bc, br, stride, max_x, max_y }))
+        Some((
+            [r, g, b],
+            SingleBlockGeom {
+                bc,
+                br,
+                stride,
+                max_x,
+                max_y,
+            },
+        ))
     } else {
         None
     }
@@ -357,9 +380,7 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
     }
 
     // Fast path 1a: single-block planar U8 across all 3 bands.
-    if let Some((planes, geom)) =
-        match_single_block_rgb_planar(srcs, BandSource::single_block_u8)
-    {
+    if let Some((planes, geom)) = match_single_block_rgb_planar(srcs, BandSource::single_block_u8) {
         if identity {
             let [r, g, b] = planes;
             let mut u_row = [0.0f32; N];
@@ -375,7 +396,15 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
                 row_rgb[d + 2] = b[o];
             }
         } else {
-            sample_planar_nearest_2d_rescaled(plan, py, (planes, geom), inv, mins, row_rgb, f32::from);
+            sample_planar_nearest_2d_rescaled(
+                plan,
+                py,
+                (planes, geom),
+                inv,
+                mins,
+                row_rgb,
+                f32::from,
+            );
         }
         return;
     }
@@ -485,7 +514,11 @@ unsafe fn bilinear_row_rgb_u8_separable_simd<const N: usize>(
         let v_255 = ops::splat(255.0);
         let v_half = ops::splat(0.5);
         let v_inv = [ops::splat(inv[0]), ops::splat(inv[1]), ops::splat(inv[2])];
-        let v_min = [ops::splat(mins[0]), ops::splat(mins[1]), ops::splat(mins[2])];
+        let v_min = [
+            ops::splat(mins[0]),
+            ops::splat(mins[1]),
+            ops::splat(mins[2]),
+        ];
 
         let mut out_r = [0i32; ops::LANES];
         let mut out_g = [0i32; ops::LANES];
@@ -583,164 +616,199 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
         srcs[0].single_block_rgb_u8(),
         srcs[1].single_block_rgb_u8(),
         srcs[2].single_block_rgb_u8(),
-    )
-        && std::ptr::eq(rgb0.as_ptr(), rgb1.as_ptr())
-            && std::ptr::eq(rgb0.as_ptr(), rgb2.as_ptr())
-            && srcs[0].same_grid_as(&srcs[1])
-            && srcs[0].same_grid_as(&srcs[2])
+    ) && std::ptr::eq(rgb0.as_ptr(), rgb1.as_ptr())
+        && std::ptr::eq(rgb0.as_ptr(), rgb2.as_ptr())
+        && srcs[0].same_grid_as(&srcs[1])
+        && srcs[0].same_grid_as(&srcs[2])
+    {
+        let bc_f = bc as f32;
+        let br_f = br as f32;
+        let ptr = rgb0.as_ptr();
+        let stride3 = st * 3;
+        let identity = mins == [0.0, 0.0, 0.0]
+            && (inv[0] - 1.0).abs() < 1e-6
+            && (inv[1] - 1.0).abs() < 1e-6
+            && (inv[2] - 1.0).abs() < 1e-6;
+        let max_x = (st as i32 - 2).max(0);
+        let max_y = ((rgb0.len() / stride3) as i32 - 2).max(0);
+        if let CoordPlan::Separable1D { u, v, .. } = plan
+            && row_rgb.len() >= N * 3
+            && rgb0.len() >= (max_y as usize + 2) * stride3
         {
-            let bc_f = bc as f32;
-            let br_f = br as f32;
-            let ptr = rgb0.as_ptr();
-            let stride3 = st * 3;
-            let identity = mins == [0.0, 0.0, 0.0]
-                && (inv[0] - 1.0).abs() < 1e-6
-                && (inv[1] - 1.0).abs() < 1e-6
-                && (inv[2] - 1.0).abs() < 1e-6;
-            let max_x = (st as i32 - 2).max(0);
-            let max_y = ((rgb0.len() / stride3) as i32 - 2).max(0);
-            if let CoordPlan::Separable1D { u, v, .. } = plan
-                && row_rgb.len() >= N * 3
-                && rgb0.len() >= (max_y as usize + 2) * stride3
+            let (y0_raw, fy) = fast_floor_i32(v[py] - br_f);
+            let y0 = y0_raw.clamp(0, max_y) as usize;
+            let r0_ptr = unsafe { ptr.add(y0 * stride3) };
+            let r1_ptr = unsafe { ptr.add((y0 + 1) * stride3) };
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "x86_64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            ))]
             {
-                let (y0_raw, fy) = fast_floor_i32(v[py] - br_f);
-                let y0 = y0_raw.clamp(0, max_y) as usize;
-                let r0_ptr = unsafe { ptr.add(y0 * stride3) };
-                let r1_ptr = unsafe { ptr.add((y0 + 1) * stride3) };
-                #[cfg(any(
-                    target_arch = "aarch64",
-                    target_arch = "x86_64",
-                    all(target_arch = "wasm32", target_feature = "simd128")
-                ))]
-                {
-                    #[cfg(target_arch = "x86_64")]
-                    let use_simd = std::is_x86_feature_detected!("avx2")
-                        && std::is_x86_feature_detected!("fma");
-                    #[cfg(not(target_arch = "x86_64"))]
-                    let use_simd = true;
-                    if use_simd {
-                        unsafe {
-                            bilinear_row_rgb_u8_separable_simd::<N>(
-                                u, bc_f, r0_ptr, r1_ptr, max_x, fy, inv, mins, identity, row_rgb,
-                            );
-                        }
-                        return;
-                    }
-                }
-                #[cfg(not(any(
-                    target_arch = "aarch64",
-                    all(target_arch = "wasm32", target_feature = "simd128")
-                )))]
-                {
-                    for px in 0..N {
-                        let (x0_raw, fx) = fast_floor_i32(u[px] - bc_f);
-                        let o = (x0_raw.clamp(0, max_x) as usize) * 3;
-                        let off = px * 3;
-                        unsafe {
-                            for ch in 0..3 {
-                                let v00 = *r0_ptr.add(o + ch) as f32;
-                                let v10 = *r0_ptr.add(o + 3 + ch) as f32;
-                                let v01 = *r1_ptr.add(o + ch) as f32;
-                                let v11 = *r1_ptr.add(o + 3 + ch) as f32;
-                                let top = v00 + (v10 - v00) * fx;
-                                let bot = v01 + (v11 - v01) * fx;
-                                let val = top + (bot - top) * fy;
-                                *row_rgb.get_unchecked_mut(off + ch) = if identity {
-                                    (val + 0.5) as u8
-                                } else {
-                                    rescale_u8(val, inv[ch], mins[ch])
-                                };
-                            }
-                        }
+                #[cfg(target_arch = "x86_64")]
+                let use_simd =
+                    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+                #[cfg(not(target_arch = "x86_64"))]
+                let use_simd = true;
+                if use_simd {
+                    unsafe {
+                        bilinear_row_rgb_u8_separable_simd::<N>(
+                            u, bc_f, r0_ptr, r1_ptr, max_x, fy, inv, mins, identity, row_rgb,
+                        );
                     }
                     return;
                 }
             }
-            let mut u_row = [0.0f32; N];
-            let mut v_row = [0.0f32; N];
-            fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            for px in 0..N {
-                let (x0_raw, fx) = fast_floor_i32(u_row[px] - bc_f);
-                let (y0_raw, fy) = fast_floor_i32(v_row[px] - br_f);
-                let x0 = x0_raw.clamp(0, max_x) as usize;
-                let y0 = y0_raw.clamp(0, max_y) as usize;
-                let p00 = y0 * stride3 + x0 * 3;
-                let p01 = p00 + stride3;
-                let w00 = (1.0 - fx) * (1.0 - fy);
-                let w10 = fx * (1.0 - fy);
-                let w01 = (1.0 - fx) * fy;
-                let w11 = fx * fy;
-                unsafe {
-                    let r = (*ptr.add(p00) as f32) * w00
-                        + (*ptr.add(p00 + 3) as f32) * w10
-                        + (*ptr.add(p01) as f32) * w01
-                        + (*ptr.add(p01 + 3) as f32) * w11;
-                    let g = (*ptr.add(p00 + 1) as f32) * w00
-                        + (*ptr.add(p00 + 4) as f32) * w10
-                        + (*ptr.add(p01 + 1) as f32) * w01
-                        + (*ptr.add(p01 + 4) as f32) * w11;
-                    let b = (*ptr.add(p00 + 2) as f32) * w00
-                        + (*ptr.add(p00 + 5) as f32) * w10
-                        + (*ptr.add(p01 + 2) as f32) * w01
-                        + (*ptr.add(p01 + 5) as f32) * w11;
+            #[cfg(not(any(
+                target_arch = "aarch64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )))]
+            {
+                for px in 0..N {
+                    let (x0_raw, fx) = fast_floor_i32(u[px] - bc_f);
+                    let o = (x0_raw.clamp(0, max_x) as usize) * 3;
                     let off = px * 3;
-                    if identity {
-                        *row_rgb.get_unchecked_mut(off) = (r + 0.5) as u8;
-                        *row_rgb.get_unchecked_mut(off + 1) = (g + 0.5) as u8;
-                        *row_rgb.get_unchecked_mut(off + 2) = (b + 0.5) as u8;
-                    } else {
-                        *row_rgb.get_unchecked_mut(off) = rescale_u8(r, inv[0], mins[0]);
-                        *row_rgb.get_unchecked_mut(off + 1) = rescale_u8(g, inv[1], mins[1]);
-                        *row_rgb.get_unchecked_mut(off + 2) = rescale_u8(b, inv[2], mins[2]);
+                    unsafe {
+                        for ch in 0..3 {
+                            let v00 = *r0_ptr.add(o + ch) as f32;
+                            let v10 = *r0_ptr.add(o + 3 + ch) as f32;
+                            let v01 = *r1_ptr.add(o + ch) as f32;
+                            let v11 = *r1_ptr.add(o + 3 + ch) as f32;
+                            let top = v00 + (v10 - v00) * fx;
+                            let bot = v01 + (v11 - v01) * fx;
+                            let val = top + (bot - top) * fy;
+                            *row_rgb.get_unchecked_mut(off + ch) = if identity {
+                                (val + 0.5) as u8
+                            } else {
+                                rescale_u8(val, inv[ch], mins[ch])
+                            };
+                        }
                     }
                 }
+                return;
             }
-            return;
         }
+        let mut u_row = [0.0f32; N];
+        let mut v_row = [0.0f32; N];
+        fill_uv_row(plan, py, &mut u_row, &mut v_row);
+        for px in 0..N {
+            let (x0_raw, fx) = fast_floor_i32(u_row[px] - bc_f);
+            let (y0_raw, fy) = fast_floor_i32(v_row[px] - br_f);
+            let x0 = x0_raw.clamp(0, max_x) as usize;
+            let y0 = y0_raw.clamp(0, max_y) as usize;
+            let p00 = y0 * stride3 + x0 * 3;
+            let p01 = p00 + stride3;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            unsafe {
+                let r = (*ptr.add(p00) as f32) * w00
+                    + (*ptr.add(p00 + 3) as f32) * w10
+                    + (*ptr.add(p01) as f32) * w01
+                    + (*ptr.add(p01 + 3) as f32) * w11;
+                let g = (*ptr.add(p00 + 1) as f32) * w00
+                    + (*ptr.add(p00 + 4) as f32) * w10
+                    + (*ptr.add(p01 + 1) as f32) * w01
+                    + (*ptr.add(p01 + 4) as f32) * w11;
+                let b = (*ptr.add(p00 + 2) as f32) * w00
+                    + (*ptr.add(p00 + 5) as f32) * w10
+                    + (*ptr.add(p01 + 2) as f32) * w01
+                    + (*ptr.add(p01 + 5) as f32) * w11;
+                let off = px * 3;
+                if identity {
+                    *row_rgb.get_unchecked_mut(off) = (r + 0.5) as u8;
+                    *row_rgb.get_unchecked_mut(off + 1) = (g + 0.5) as u8;
+                    *row_rgb.get_unchecked_mut(off + 2) = (b + 0.5) as u8;
+                } else {
+                    *row_rgb.get_unchecked_mut(off) = rescale_u8(r, inv[0], mins[0]);
+                    *row_rgb.get_unchecked_mut(off + 1) = rescale_u8(g, inv[1], mins[1]);
+                    *row_rgb.get_unchecked_mut(off + 2) = rescale_u8(b, inv[2], mins[2]);
+                }
+            }
+        }
+        return;
+    }
 
     // Fast path 1: all 3 bands live in a single clean block with matching native storage
     if let (Some((r, bc, br, st)), Some((g, _, _, _)), Some((b, _, _, _))) = (
         srcs[0].single_block_u8(),
         srcs[1].single_block_u8(),
         srcs[2].single_block_u8(),
-    )
-        && srcs[0].same_grid_as(&srcs[1]) && srcs[0].same_grid_as(&srcs[2]) {
-            let mut u_row = [0.0f32; N];
-            let mut v_row = [0.0f32; N];
-            fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            bilinear_rgb_single_block_row(
-                &u_row, &v_row, r, g, b, bc, br, st, inv, mins, row_rgb, |v| v as f32,
-            );
-            return;
-        }
+    ) && srcs[0].same_grid_as(&srcs[1])
+        && srcs[0].same_grid_as(&srcs[2])
+    {
+        let mut u_row = [0.0f32; N];
+        let mut v_row = [0.0f32; N];
+        fill_uv_row(plan, py, &mut u_row, &mut v_row);
+        bilinear_rgb_single_block_row(
+            &u_row,
+            &v_row,
+            r,
+            g,
+            b,
+            bc,
+            br,
+            st,
+            inv,
+            mins,
+            row_rgb,
+            |v| v as f32,
+        );
+        return;
+    }
     if let (Some((r, bc, br, st)), Some((g, _, _, _)), Some((b, _, _, _))) = (
         srcs[0].single_block_u16(),
         srcs[1].single_block_u16(),
         srcs[2].single_block_u16(),
-    )
-        && srcs[0].same_grid_as(&srcs[1]) && srcs[0].same_grid_as(&srcs[2]) {
-            let mut u_row = [0.0f32; N];
-            let mut v_row = [0.0f32; N];
-            fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            bilinear_rgb_single_block_row(
-                &u_row, &v_row, r, g, b, bc, br, st, inv, mins, row_rgb, |v| v as f32,
-            );
-            return;
-        }
+    ) && srcs[0].same_grid_as(&srcs[1])
+        && srcs[0].same_grid_as(&srcs[2])
+    {
+        let mut u_row = [0.0f32; N];
+        let mut v_row = [0.0f32; N];
+        fill_uv_row(plan, py, &mut u_row, &mut v_row);
+        bilinear_rgb_single_block_row(
+            &u_row,
+            &v_row,
+            r,
+            g,
+            b,
+            bc,
+            br,
+            st,
+            inv,
+            mins,
+            row_rgb,
+            |v| v as f32,
+        );
+        return;
+    }
     if let (Some((r, bc, br, st)), Some((g, _, _, _)), Some((b, _, _, _))) = (
         srcs[0].single_block_flat(),
         srcs[1].single_block_flat(),
         srcs[2].single_block_flat(),
-    )
-        && srcs[0].same_grid_as(&srcs[1]) && srcs[0].same_grid_as(&srcs[2]) {
-            let mut u_row = [0.0f32; N];
-            let mut v_row = [0.0f32; N];
-            fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            bilinear_rgb_single_block_row(
-                &u_row, &v_row, r, g, b, bc, br, st, inv, mins, row_rgb, |v| v,
-            );
-            return;
-        }
+    ) && srcs[0].same_grid_as(&srcs[1])
+        && srcs[0].same_grid_as(&srcs[2])
+    {
+        let mut u_row = [0.0f32; N];
+        let mut v_row = [0.0f32; N];
+        fill_uv_row(plan, py, &mut u_row, &mut v_row);
+        bilinear_rgb_single_block_row(
+            &u_row,
+            &v_row,
+            r,
+            g,
+            b,
+            bc,
+            br,
+            st,
+            inv,
+            mins,
+            row_rgb,
+            |v| v,
+        );
+        return;
+    }
 
     // Fast path 2: multi-block aligned grid — compute floor/frac + (bidx, p00, p01) ONCE per pixel
     if srcs[0].same_grid_as(&srcs[1]) && srcs[0].same_grid_as(&srcs[2]) {
@@ -826,39 +894,38 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
         for_each_pixel_in_row(plan, py, |px, u, v| {
             let (x0, fx) = fast_floor_i32(u);
             let (y0, fy) = fast_floor_i32(v);
-            let (r, g, b) = if let Some((bidx, p00, p01)) =
-                s0.interior_quad_loc(x0 as u32, y0 as u32)
-            {
-                unsafe {
-                    if let (Some(b0), Some(b1), Some(b2)) = (
-                        *s0.blocks().get_unchecked(bidx),
-                        *s1.blocks().get_unchecked(bidx),
-                        *s2.blocks().get_unchecked(bidx),
-                    ) && b1.width == b0.width
-                        && b1.height == b0.height
-                        && b2.width == b0.width
-                        && b2.height == b0.height
-                    {
-                        (
-                            s0.scale_interpolated(eval_band_at(b0, p00, p01, fx, fy)),
-                            s1.scale_interpolated(eval_band_at(b1, p00, p01, fx, fy)),
-                            s2.scale_interpolated(eval_band_at(b2, p00, p01, fx, fy)),
-                        )
-                    } else {
-                        (
-                            sample_bilinear_outlined::<true>(s0, u, v),
-                            sample_bilinear_outlined::<true>(s1, u, v),
-                            sample_bilinear_outlined::<true>(s2, u, v),
-                        )
+            let (r, g, b) =
+                if let Some((bidx, p00, p01)) = s0.interior_quad_loc(x0 as u32, y0 as u32) {
+                    unsafe {
+                        if let (Some(b0), Some(b1), Some(b2)) = (
+                            *s0.blocks().get_unchecked(bidx),
+                            *s1.blocks().get_unchecked(bidx),
+                            *s2.blocks().get_unchecked(bidx),
+                        ) && b1.width == b0.width
+                            && b1.height == b0.height
+                            && b2.width == b0.width
+                            && b2.height == b0.height
+                        {
+                            (
+                                s0.scale_interpolated(eval_band_at(b0, p00, p01, fx, fy)),
+                                s1.scale_interpolated(eval_band_at(b1, p00, p01, fx, fy)),
+                                s2.scale_interpolated(eval_band_at(b2, p00, p01, fx, fy)),
+                            )
+                        } else {
+                            (
+                                sample_bilinear_outlined::<true>(s0, u, v),
+                                sample_bilinear_outlined::<true>(s1, u, v),
+                                sample_bilinear_outlined::<true>(s2, u, v),
+                            )
+                        }
                     }
-                }
-            } else {
-                (
-                    sample_bilinear_outlined::<true>(s0, u, v),
-                    sample_bilinear_outlined::<true>(s1, u, v),
-                    sample_bilinear_outlined::<true>(s2, u, v),
-                )
-            };
+                } else {
+                    (
+                        sample_bilinear_outlined::<true>(s0, u, v),
+                        sample_bilinear_outlined::<true>(s1, u, v),
+                        sample_bilinear_outlined::<true>(s2, u, v),
+                    )
+                };
             let off = px * 3;
             row_rgb[off] = rescale_u8(r, inv[0], mins[0]);
             row_rgb[off + 1] = rescale_u8(g, inv[1], mins[1]);
@@ -904,7 +971,10 @@ pub(super) enum CleanRgbNearestPlan<'a, const N: usize> {
 }
 
 pub(super) enum PlanarRgbSlices<'a> {
-    U8 { planes: [&'a [u8]; 3], identity: bool },
+    U8 {
+        planes: [&'a [u8]; 3],
+        identity: bool,
+    },
     U16([&'a [u16]; 3]),
     F32([&'a [f32]; 3]),
 }
@@ -920,7 +990,14 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
         for px in 0..N {
             x_idx[px] = nearest_block_index(u[px], geom.bc, geom.max_x);
         }
-        Self::Planar { planes, v, br: geom.br, st: geom.stride, max_y: geom.max_y, x_idx }
+        Self::Planar {
+            planes,
+            v,
+            br: geom.br,
+            st: geom.stride,
+            max_y: geom.max_y,
+            x_idx,
+        }
     }
 
     pub(super) fn build(
@@ -940,16 +1017,28 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
                 x_off3[px] = nearest_block_index(u[px], g.bc, g.max_x) * 3;
             }
             return Self::InterleavedRgbU8 {
-                rgb, v, br: g.br, stride3: g.stride, max_y: g.max_y, x_off3, identity,
+                rgb,
+                v,
+                br: g.br,
+                stride3: g.stride,
+                max_y: g.max_y,
+                x_off3,
+                identity,
             };
         }
-        if let Some((planes, geom)) = match_single_block_rgb_planar(srcs, BandSource::single_block_u8) {
+        if let Some((planes, geom)) =
+            match_single_block_rgb_planar(srcs, BandSource::single_block_u8)
+        {
             return Self::build_planar(PlanarRgbSlices::U8 { planes, identity }, u, v, geom);
         }
-        if let Some((planes, geom)) = match_single_block_rgb_planar(srcs, BandSource::single_block_u16) {
+        if let Some((planes, geom)) =
+            match_single_block_rgb_planar(srcs, BandSource::single_block_u16)
+        {
             return Self::build_planar(PlanarRgbSlices::U16(planes), u, v, geom);
         }
-        if let Some((planes, geom)) = match_single_block_rgb_planar(srcs, BandSource::single_block_flat) {
+        if let Some((planes, geom)) =
+            match_single_block_rgb_planar(srcs, BandSource::single_block_flat)
+        {
             return Self::build_planar(PlanarRgbSlices::F32(planes), u, v, geom);
         }
         Self::Generic
@@ -996,11 +1085,21 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
                     }
                 }
             }
-            Self::Planar { planes, v, br, st, max_y, x_idx } => {
+            Self::Planar {
+                planes,
+                v,
+                br,
+                st,
+                max_y,
+                x_idx,
+            } => {
                 let y = nearest_block_index(v[py], *br, *max_y);
                 let y_off = y * *st;
                 match planes {
-                    PlanarRgbSlices::U8 { planes, identity: true } => {
+                    PlanarRgbSlices::U8 {
+                        planes,
+                        identity: true,
+                    } => {
                         let rr = &planes[0][y_off..];
                         let rg = &planes[1][y_off..];
                         let rb = &planes[2][y_off..];
@@ -1012,14 +1111,41 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
                             row_rgb[d + 2] = rb[x];
                         }
                     }
-                    PlanarRgbSlices::U8 { planes, identity: false } => {
-                        sample_planar_nearest_1d_rescaled(*planes, y_off, x_idx, inv, mins, row_rgb, f32::from);
+                    PlanarRgbSlices::U8 {
+                        planes,
+                        identity: false,
+                    } => {
+                        sample_planar_nearest_1d_rescaled(
+                            *planes,
+                            y_off,
+                            x_idx,
+                            inv,
+                            mins,
+                            row_rgb,
+                            f32::from,
+                        );
                     }
                     PlanarRgbSlices::U16(planes) => {
-                        sample_planar_nearest_1d_rescaled(*planes, y_off, x_idx, inv, mins, row_rgb, f32::from);
+                        sample_planar_nearest_1d_rescaled(
+                            *planes,
+                            y_off,
+                            x_idx,
+                            inv,
+                            mins,
+                            row_rgb,
+                            f32::from,
+                        );
                     }
                     PlanarRgbSlices::F32(planes) => {
-                        sample_planar_nearest_1d_rescaled(*planes, y_off, x_idx, inv, mins, row_rgb, |x| x);
+                        sample_planar_nearest_1d_rescaled(
+                            *planes,
+                            y_off,
+                            x_idx,
+                            inv,
+                            mins,
+                            row_rgb,
+                            |x| x,
+                        );
                     }
                 }
             }
@@ -1422,7 +1548,8 @@ pub(super) fn sample_bands_f64<const B: usize>(
     sy: f32,
     mode: ResampleMode,
 ) -> [f64; B] {
-    srcs.each_ref().map(|src| super::sample_f64_scaled(src, u.into(), v.into(), sx.into(), sy.into(), mode))
+    srcs.each_ref()
+        .map(|src| super::sample_f64_scaled(src, u.into(), v.into(), sx.into(), sy.into(), mode))
 }
 
 fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: bool>(
@@ -1445,7 +1572,8 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
     match style.format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
             encode_sampled_planes(plan, style.format, |_, _, u, v| {
-                srcs.each_ref().map(|src| sample_val::<BILINEAR, CLEAN>(src, u, v))
+                srcs.each_ref()
+                    .map(|src| sample_val::<BILINEAR, CLEAN>(src, u, v))
             })
         }
         OutputFormat::Png
@@ -1455,7 +1583,8 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
         | OutputFormat::Jpeg { .. }
         | OutputFormat::RawRgba => {
             if CLEAN {
-                let nearest_plan = (!BILINEAR).then(|| CleanRgbNearestPlan::build(plan, srcs, inv, mins));
+                let nearest_plan =
+                    (!BILINEAR).then(|| CleanRgbNearestPlan::build(plan, srcs, inv, mins));
                 encode_packed_rgb_rows::<N, false>(style.format, |py, row_rgb| {
                     if BILINEAR {
                         sample_rgb_bilinear_row_clean(plan, py, srcs, inv, mins, row_rgb);
@@ -1465,7 +1594,9 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
                 })
             } else {
                 encode_packed_rgb_rows::<N, true>(style.format, |py, row_rgba| {
-                    sample_rgb_row_nonclean::<N, BILINEAR>(plan, py, srcs, inv, mins, fill, row_rgba);
+                    sample_rgb_row_nonclean::<N, BILINEAR>(
+                        plan, py, srcs, inv, mins, fill, row_rgba,
+                    );
                 })
             }
         }
@@ -1498,8 +1629,12 @@ pub fn render_rgb_bands<const N: usize>(
         && srcs[2].is_clean_inbounds(c0, c1, r0, r1);
 
     match (style.resample, clean) {
-        (ResampleMode::Nearest, true) => render_rgb_specialized::<N, false, true>(plan, srcs, style),
-        (ResampleMode::Nearest, false) => render_rgb_specialized::<N, false, false>(plan, srcs, style),
+        (ResampleMode::Nearest, true) => {
+            render_rgb_specialized::<N, false, true>(plan, srcs, style)
+        }
+        (ResampleMode::Nearest, false) => {
+            render_rgb_specialized::<N, false, false>(plan, srcs, style)
+        }
         (mode, clean_flag)
             if plan_separable_conv_scale(plan, mode).is_some()
                 || (!clean_flag
@@ -1535,8 +1670,11 @@ pub fn render_rgb_bands<const N: usize>(
                     return SCRATCH.with(|cell| {
                         let mut guard = cell.borrow_mut();
                         let sc = &mut *guard;
-                        let mut sink =
-                            PackedRgbRowSink::<N, false>::new(style.format, &mut sc.img_buf, &mut sc.row_buf);
+                        let mut sink = PackedRgbRowSink::<N, false>::new(
+                            style.format,
+                            &mut sc.img_buf,
+                            &mut sc.row_buf,
+                        );
                         widened_rgb_separable_stream_clean(
                             u,
                             v,
@@ -1579,15 +1717,33 @@ pub fn render_rgb_bands<const N: usize>(
                         rows: &rows,
                     };
                     widened_plane_separable_into_with_tables(
-                        &u[..], &v[..], &srcs[0], tbl, &mut p0[..len],
+                        &u[..],
+                        &v[..],
+                        &srcs[0],
+                        tbl,
+                        &mut p0[..len],
                     );
                     widened_plane_separable_into_with_tables(
-                        &u[..], &v[..], &srcs[1], tbl, &mut p1[..len],
+                        &u[..],
+                        &v[..],
+                        &srcs[1],
+                        tbl,
+                        &mut p1[..len],
                     );
                     widened_plane_separable_into_with_tables(
-                        &u[..], &v[..], &srcs[2], tbl, &mut p2[..len],
+                        &u[..],
+                        &v[..],
+                        &srcs[2],
+                        tbl,
+                        &mut p2[..len],
                     );
-                    let out = render_rgb_planes::<N>(plan, [&p0[..len], &p1[..len], &p2[..len]], style, clean, fill);
+                    let out = render_rgb_planes::<N>(
+                        plan,
+                        [&p0[..len], &p1[..len], &p2[..len]],
+                        style,
+                        clean,
+                        fill,
+                    );
                     for p in planes.iter_mut() {
                         super::trim_tls_vec(p, super::MAX_TLS_F32_ELEMS);
                     }
@@ -1599,11 +1755,21 @@ pub fn render_rgb_bands<const N: usize>(
                     widened_plane(plan, &srcs[1], mode, sx, sy),
                     widened_plane(plan, &srcs[2], mode, sx, sy),
                 ];
-                render_rgb_planes::<N>(plan, [&planes[0], &planes[1], &planes[2]], style, clean, fill)
+                render_rgb_planes::<N>(
+                    plan,
+                    [&planes[0], &planes[1], &planes[2]],
+                    style,
+                    clean,
+                    fill,
+                )
             }
         }
-        (ResampleMode::Bilinear, true) => render_rgb_specialized::<N, true, true>(plan, srcs, style),
-        (ResampleMode::Bilinear, false) => render_rgb_specialized::<N, true, false>(plan, srcs, style),
+        (ResampleMode::Bilinear, true) => {
+            render_rgb_specialized::<N, true, true>(plan, srcs, style)
+        }
+        (ResampleMode::Bilinear, false) => {
+            render_rgb_specialized::<N, true, false>(plan, srcs, style)
+        }
         (mode, _) => {
             let (sx, sy) = coord_plan_scale(plan);
             render_rgb_cubic::<N>(plan, style, clean, fill, |b, u, v| {
@@ -1631,10 +1797,19 @@ impl<const N: usize> RgbRowSource<N> for PlanesRgbSource<'_> {
     }
 
     #[inline(always)]
-    fn for_each_row_pixel(&self, _plan: &CoordPlan<N>, py: usize, mut f: impl FnMut(usize, [f32; 3])) {
+    fn for_each_row_pixel(
+        &self,
+        _plan: &CoordPlan<N>,
+        py: usize,
+        mut f: impl FnMut(usize, [f32; 3]),
+    ) {
         let base = py * N;
         let [pr, pg, pb] = self.0;
-        let (rr, rg, rb) = (&pr[base..base + N], &pg[base..base + N], &pb[base..base + N]);
+        let (rr, rg, rb) = (
+            &pr[base..base + N],
+            &pg[base..base + N],
+            &pb[base..base + N],
+        );
         for px in 0..N {
             f(px, [rr[px], rg[px], rb[px]]);
         }
@@ -1650,9 +1825,17 @@ impl<const N: usize, F: Fn(usize, f32, f32) -> f32> RgbRowSource<N> for SamplerR
     }
 
     #[inline(always)]
-    fn for_each_row_pixel(&self, plan: &CoordPlan<N>, py: usize, mut f: impl FnMut(usize, [f32; 3])) {
+    fn for_each_row_pixel(
+        &self,
+        plan: &CoordPlan<N>,
+        py: usize,
+        mut f: impl FnMut(usize, [f32; 3]),
+    ) {
         for_each_pixel_in_row(plan, py, |px, u, v| {
-            f(px, [(self.0)(0, u, v), (self.0)(1, u, v), (self.0)(2, u, v)]);
+            f(
+                px,
+                [(self.0)(0, u, v), (self.0)(1, u, v), (self.0)(2, u, v)],
+            );
         });
     }
 }
@@ -1837,7 +2020,8 @@ pub fn render_lupton_rgb<const N: usize>(
         && srcs[1].is_clean_inbounds(c0, c1, r0, r1)
         && srcs[2].is_clean_inbounds(c0, c1, r0, r1);
     let (scale_x, scale_y) = coord_plan_scale(plan);
-    let widen = resample != ResampleMode::Nearest && super::plan_widened_scale(plan, resample).is_some();
+    let widen =
+        resample != ResampleMode::Nearest && super::plan_widened_scale(plan, resample).is_some();
     let wide = widen.then(|| {
         [
             super::WidenedSampler::new(resample, scale_x, scale_y),
@@ -1871,7 +2055,13 @@ pub fn render_lupton_rgb<const N: usize>(
                     [f64::NAN; 3]
                 } else {
                     lupton_rgb_f64(
-                        std::array::from_fn(|c| if rgb[c].is_finite() { rgb[c] } else { f64::from(fill[c]) }),
+                        std::array::from_fn(|c| {
+                            if rgb[c].is_finite() {
+                                rgb[c]
+                            } else {
+                                f64::from(fill[c])
+                            }
+                        }),
                         params,
                     )
                 }
@@ -1882,31 +2072,28 @@ pub fn render_lupton_rgb<const N: usize>(
         | OutputFormat::Avif { .. }
         | OutputFormat::Jxl { .. }
         | OutputFormat::Jpeg { .. }
-        | OutputFormat::RawRgba => {
-            encode_packed_rgb_rows::<N, true>(format, |py, row| {
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    let (r, g, b) = sample_rgb(u, v);
-                    let off = px * 4;
-                    if !r.is_finite() && !g.is_finite() && !b.is_finite() {
-                        row[off..off + 4].fill(0);
-                    } else {
-                        let [ru, gu, bu] = lupton_rgb_u8(
-                            if r.is_finite() { r } else { fill[0] },
-                            if g.is_finite() { g } else { fill[1] },
-                            if b.is_finite() { b } else { fill[2] },
-                            params,
-                        );
-                        row[off] = ru;
-                        row[off + 1] = gu;
-                        row[off + 2] = bu;
-                        row[off + 3] = 255;
-                    }
-                });
-            })
-        }
+        | OutputFormat::RawRgba => encode_packed_rgb_rows::<N, true>(format, |py, row| {
+            for_each_pixel_in_row(plan, py, |px, u, v| {
+                let (r, g, b) = sample_rgb(u, v);
+                let off = px * 4;
+                if !r.is_finite() && !g.is_finite() && !b.is_finite() {
+                    row[off..off + 4].fill(0);
+                } else {
+                    let [ru, gu, bu] = lupton_rgb_u8(
+                        if r.is_finite() { r } else { fill[0] },
+                        if g.is_finite() { g } else { fill[1] },
+                        if b.is_finite() { b } else { fill[2] },
+                        params,
+                    );
+                    row[off] = ru;
+                    row[off + 1] = gu;
+                    row[off + 2] = bu;
+                    row[off + 3] = 255;
+                }
+            });
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests;
-

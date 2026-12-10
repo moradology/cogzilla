@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
-    ByteOrder, Compression, PlanarConfig, Predictor, decode_tile,
-    decode_tile_rows_exact_unmasked,
+    ByteOrder, Compression, PlanarConfig, Predictor, decode_tile, decode_tile_rows_exact_unmasked,
 };
 
 struct BitWriter {
@@ -20,7 +19,11 @@ impl BitWriter {
     }
 
     fn write_bits(&mut self, n: usize, val: u64) {
-        let masked = if n == 64 { val } else { val & ((1u64 << n) - 1) };
+        let masked = if n == 64 {
+            val
+        } else {
+            val & ((1u64 << n) - 1)
+        };
         self.cur |= masked << self.bits;
         self.bits += n;
         while self.bits >= 8 {
@@ -442,8 +445,7 @@ fn jxl_handles_rgbn_vs_rgba_and_planar_and_error_classification() {
     let rgba_masked = decode_tile(&cs_rgba, &ifd_rgba, None).unwrap();
     assert!(rgba_masked.bands[0].data.get_f32(1).is_nan());
     assert_eq!(rgba_masked.bands[0].data.get_f32(0), 10.0);
-    let rgba_unmasked =
-        decode_tile_rows_exact_unmasked(&cs_rgba, &ifd_rgba, None, 2).unwrap();
+    let rgba_unmasked = decode_tile_rows_exact_unmasked(&cs_rgba, &ifd_rgba, None, 2).unwrap();
     assert_eq!(rgba_unmasked.bands[0].data.get_f32(1), 20.0);
 
     // Truncated/corrupt JXL -> CodecError::Jxl (maps to 502)

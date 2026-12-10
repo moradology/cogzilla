@@ -3,7 +3,7 @@ use cogzilla_tiler::{CrsModel, GeoBox};
 use super::*;
 
 fn sample_u8_raster() -> PyRasterArray {
-    let gbox = GeoBox::from_bbox([0.0, 0.0, 16.0, 16.0], CrsModel::Geographic, 16, 16).unwrap();
+    let gbox = GeoBox::from_bbox([0.0, 0.0, 16.0, 16.0], CrsModel::WGS84, 16, 16).unwrap();
     PyRasterArray::from_buffer(RasterBuffer::try_new(
         gbox,
         RasterStorage::ContiguousChw {

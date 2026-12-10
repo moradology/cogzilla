@@ -50,7 +50,7 @@ pub(in crate::http) async fn handle_cog_terrain_tile(
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
     let bands = scalar_band_request_for_contours(pq, &cogs, None)?;
     let req = TerrainTileRequest {
-        tile: TileCoord { z, x, y },
+        tile: TileCoord::new(z, x, y),
         grid_size: parse_terrain_grid_size(grid_size)?,
         max_error,
         bands: &bands,

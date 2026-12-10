@@ -89,7 +89,7 @@ pub(super) async fn render_non_mercator_tms_tile(
         let _index = normalized_index_as_band_math(&mut pq, ext_opt);
         let query = check_mosaic_query(&pq, pairs)?;
         let custom_lut = pq.custom_colormap_json.as_deref()
-            .map(|j| cogzilla_tiler::CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
+            .map(|j| cogzilla_tiler::plan::dims::parse_custom_colormap(j, !pq.rescale.is_empty(), cogzilla_tiler::plan::dims::colormap_json_kind(pq.colormap_type_linear, pq.colormap_space)))
             .transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e.to_string()))?
             .flatten();
         let has_expr = pq.expr_raw.is_some();
@@ -105,7 +105,7 @@ pub(super) async fn render_non_mercator_tms_tile(
         let scenes = collect_scenes(&items, &names)?;
         let dim = grown as usize;
         let params = CrsMosaicParams {
-            scenes: &scenes, bbox, dst_crs: &dst_crs, dst_epsg: tms_def.epsg, fixed_dims: Some((dim, dim)),
+            scenes: &scenes, bbox, dst_crs: &dst_crs, dst_epsg: u16::try_from(tms_def.epsg).unwrap_or(0), fixed_dims: Some((dim, dim)),
             size: PartSize::Exact(grown, grown), mask: None, asset_as_band: query.asset_as_band,
             resampling: query.resampling, reproject: query.reproject, selection: query.selection,
             quality_expr: query.quality_expr.as_deref(), nodata: pq.nodata, unscale: pq.unscale,
@@ -118,7 +118,7 @@ pub(super) async fn render_non_mercator_tms_tile(
             style: to_style_inputs(&pq), output_dtype, array_rule: ArrayRule::of(&pq), array_expr: pq.expr_raw.as_deref(),
         };
         let made = render_crs_bbox_mosaic(&ctx.engine.tiler, &params).await.map_err(|e| engine_error(&e))?;
-        Ok(placed(crate::http::responses::to_http_response(ctx.engine, Ok(made), ctx.if_none_match), bbox, tms_def.epsg))
+        Ok(placed(crate::http::responses::to_http_response(ctx.engine, Ok(made), ctx.if_none_match), bbox, u16::try_from(tms_def.epsg).unwrap_or(0)))
     }.await;
     match res { Ok(r) | Err(r) => r }
 }
@@ -232,7 +232,7 @@ pub(super) async fn tile(
         } else {
             engine.tile_cache.get_or_render(cache_key, render).await
         }.map_err(|e| engine_error(&e))?;
-        let (west, south, east, north) = tile_bounds_3857(tile);
+        let [west, south, east, north] = tile_bounds_3857(tile).to_array();
         Ok(placed(to_http_response_cached(engine, Ok(made), ctx.if_none_match), [west, south, east, north], 3857))
     }.await;
     match res { Ok(r) | Err(r) => r }

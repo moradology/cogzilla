@@ -1,26 +1,24 @@
 //! Zarr zonal statistics, analytical coverage rasterization, and GPU-accelerated
 //! weighted polygon statistics (`PreparedZarrZone`, `compute_zarr_mask_stats_bands_with_ctx`).
 //!
-//! Polygon statistics use [`crate::CoverageModel::ExactAreaFraction`].
+//! Polygon statistics use [`crate::CoverageModel::ExactAreaFraction`]. Coverage, ground areas,
+//! line lengths and the statistics themselves come from the exactcover engine (through
+//! `cogzilla-zonal`); this module only maps WGS84 geometry onto the Zarr grid.
 
-use cogzilla_zonal::PixelAreaModelCrsExt;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
+use cogzilla_raster::Affine2D;
 use cogzilla_rt::WorkingMemorySite;
 use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo,
     ZarrGrid, ZarrStore,
 };
 use cogzilla_zonal::{
-    COV_EPS, HistDtype, PIXEL_SET_EPS, PixelAreaModel, PlanarParts, PolygonMask, PreparedZonalGeom,
-    RingToPixelOpts, StatsOptions, WeightedStatsParams, ZonalGeomKind,
-    compute_typed_weighted_band_stats, compute_typed_weighted_f64_band_stats,
-    densify_ring_lonlat_to_pixel, densify_ring_lonlat_with, lon_period_px, lonlat_to_dataset_crs,
-    polygon_total_area_px, polygon_union_area_px, rasterize_exact_coverage, rasterize_lines_and_points_into,
-    rasterize_line_geodesic_lengths_m, rasterize_line_geodesic_lengths_m_with, ring_lon_shifts,
-    snap_near_int, wgs84_geographic_cell_area_m2, wgs84_lonlat_segment_length_m,
-    wgs84_radii_and_cos,
+    AreaWeights, COV_EPS, CellAreas, CellAreasView, Coverage, CoveredAreas, GeomKind, GridDesc,
+    GroundMapping, HistDtype, PIXEL_SET_EPS, PolygonMask, StatsOptions, Window, ZonalError,
+    ZonalGeom, ZonalGeomParts, ZonalWeights, ZoneGeometry, ec_grid, lonlat_to_dataset_crs,
+    project_mask_to_grid, ring_lon_shifts, snap_near_int, visit_densified_lonlat,
 };
 use serde_json::Value;
 
@@ -53,6 +51,114 @@ pub struct ZoneChunkSlot {
     pub in_set_count: usize,
 }
 
+/// Ground areas of a polygon zone's cells.
+#[derive(Debug, Clone)]
+pub enum ZarrZoneAreas {
+    /// Full-cell areas; a cell's covered area is `coverage * area`.
+    Cells(CellAreas),
+    /// Covered areas integrated exactly over each cell; `full_cells` is kept when every covered
+    /// area equals `coverage * full cell area` (GPU fast path).
+    Covered {
+        covered: CoveredAreas,
+        full_cells: Option<CellAreas>,
+    },
+}
+
+/// Geometry kind of a prepared Zarr zone with the physical weights it needs.
+#[derive(Debug, Clone)]
+pub enum ZarrZoneGeom {
+    Polygon {
+        areas: ZarrZoneAreas,
+        /// Polygon area in squared pixels including any part outside the grid.
+        total_area_px: Option<f64>,
+    },
+    Line {
+        line_len_m: Vec<f64>,
+    },
+    Point,
+}
+
+impl ZarrZoneGeom {
+    #[inline]
+    pub fn kind(&self) -> GeomKind {
+        match self {
+            Self::Polygon { .. } => GeomKind::Polygon,
+            Self::Line { .. } => GeomKind::Line,
+            Self::Point => GeomKind::Point,
+        }
+    }
+
+    #[inline]
+    pub fn total_poly_area_px(&self) -> Option<f64> {
+        match self {
+            Self::Polygon { total_area_px, .. } => *total_area_px,
+            _ => None,
+        }
+    }
+
+    /// Engine weights for [`cogzilla_zonal::weighted_stats`].
+    pub fn weights(&self) -> ZonalWeights<'_> {
+        match self {
+            Self::Polygon { areas, total_area_px } => ZonalWeights::Polygon {
+                areas: match areas {
+                    ZarrZoneAreas::Cells(cells) => AreaWeights::Cells(cells),
+                    ZarrZoneAreas::Covered { covered, .. } => AreaWeights::Covered(covered),
+                },
+                total_area_px: *total_area_px,
+            },
+            Self::Line { line_len_m } => ZonalWeights::Line { length_m: line_len_m },
+            Self::Point => ZonalWeights::Point,
+        }
+    }
+
+    /// Whether polygon weights are the same for every fully covered cell (area weighting then
+    /// reduces to coverage weighting).
+    fn constant_area(&self) -> bool {
+        matches!(self, Self::Polygon { areas: ZarrZoneAreas::Cells(c), .. } if c.is_constant())
+    }
+
+    /// Full-cell areas usable by the GPU reduction (covered area == coverage * cell area).
+    fn full_cell_areas(&self) -> Option<&CellAreas> {
+        match self {
+            Self::Polygon { areas: ZarrZoneAreas::Cells(c), .. } => Some(c),
+            Self::Polygon { areas: ZarrZoneAreas::Covered { full_cells, .. }, .. } => {
+                full_cells.as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    fn covered_area_at(&self, dx: usize, dy: usize, c: f64) -> f64 {
+        match self {
+            Self::Polygon { areas: ZarrZoneAreas::Cells(cells), .. } => c * cells.at(dx, dy),
+            Self::Polygon { areas: ZarrZoneAreas::Covered { covered, .. }, .. } => {
+                covered.at(dx, dy)
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn retained_bytes(&self) -> u64 {
+        let cells_bytes = |c: &CellAreas| -> u64 {
+            match c.view() {
+                CellAreasView::PerRow(rows) => (rows.len() as u64).saturating_mul(8),
+                CellAreasView::Lattice { values, .. } => (values.len() as u64).saturating_mul(8),
+                _ => 0,
+            }
+        };
+        match self {
+            Self::Polygon { areas: ZarrZoneAreas::Cells(c), .. } => cells_bytes(c),
+            Self::Polygon { areas: ZarrZoneAreas::Covered { covered, full_cells }, .. } => {
+                (covered.as_slice().len() as u64)
+                    .saturating_mul(8)
+                    .saturating_add(full_cells.as_ref().map_or(0, cells_bytes))
+            }
+            Self::Line { line_len_m } => (line_len_m.len() as u64).saturating_mul(8),
+            Self::Point => 0,
+        }
+    }
+}
+
 /// Pre-rasterized exact analytical coverage & physical geometry measures for a Zarr zonal query,
 /// shared between single-slice zonal stats and chunk-amortized zonal timeseries (#797).
 #[derive(Debug)]
@@ -61,8 +167,8 @@ pub struct PreparedZarrZone {
     pub r0: usize,
     pub win_w: usize,
     pub win_h: usize,
-    pub cov: Vec<f64>,
-    pub geom: PreparedZonalGeom,
+    pub coverage: Coverage,
+    pub geom: ZarrZoneGeom,
 }
 
 #[inline]
@@ -76,8 +182,15 @@ pub(super) fn outside_result(empty_if_outside: bool) -> Result<Option<PreparedZa
     }
 }
 
+#[inline]
+pub(super) fn zonal_err(e: ZonalError) -> ZarrError {
+    ZarrError::InvalidSelection { detail: e.to_string() }
+}
+
 type PixelPath = Vec<(f64, f64)>;
 
+/// Project the mask's lines (with uniform `360°` copies on geographic 1-D grids) and points into
+/// pixel space, reporting every projected vertex to `include_px`.
 pub(super) fn project_lines_and_points(
     mask: &PolygonMask,
     geo: &ZarrGeo,
@@ -85,10 +198,11 @@ pub(super) fn project_lines_and_points(
 ) -> (Vec<PixelPath>, PixelPath) {
     let mut px_lines = Vec::new();
     let mut px_points = Vec::new();
-    for line in &mask.lines {
-        let shifts = zarr_ring_lon_shifts(line, geo);
+    for line in mask.lines() {
+        let line: Vec<(f64, f64)> = line.iter().map(|&[x, y]| (x, y)).collect();
+        let shifts = zarr_ring_lon_shifts(&line, geo);
         for &shift in &shifts {
-            let densified = project_line_lonlat_to_pixel_for_zarr(line, geo, shift, line.len());
+            let densified = densify_ring_lonlat_to_pixel_for_zarr(&line, geo, shift, line.len());
             for &(c, r) in &densified {
                 include_px(c, r);
             }
@@ -97,7 +211,7 @@ pub(super) fn project_lines_and_points(
             }
         }
     }
-    for &(lon, lat) in &mask.points {
+    for &[lon, lat] in mask.points() {
         if let Some((c, r)) = geo.lonlat_to_pixel(lon, lat) {
             include_px(c, r);
             px_points.push((c, r));
@@ -105,6 +219,160 @@ pub(super) fn project_lines_and_points(
     }
 
     (px_lines, px_points)
+}
+
+/// Pixel `(col, row)` -> WGS84 `(lon, lat)` degrees for any [`ZarrGeo`] grid.
+pub(super) fn zarr_pixel_to_lonlat(geo: &ZarrGeo, px: f64, py: f64) -> (f64, f64) {
+    let (sx, sy) = geo.pixel_to_crs(px, py);
+    if !(sx.is_finite() && sy.is_finite()) {
+        return (f64::NAN, f64::NAN);
+    }
+    geo.crs.model.to_lonlat_deg(sx, sy)
+}
+
+/// An identity (pixel == grid coordinate) planar exactcover grid of the dataset's size.
+pub(super) fn zarr_pixel_grid(ifd_w: usize, ifd_h: usize) -> Result<cogzilla_zonal::Grid, ZarrError> {
+    let identity = Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 };
+    let (w, h) = (
+        u32::try_from(ifd_w).map_err(|_| ZarrError::InvalidSelection { detail: "Zarr grid too wide".into() })?,
+        u32::try_from(ifd_h).map_err(|_| ZarrError::InvalidSelection { detail: "Zarr grid too tall".into() })?,
+    );
+    ec_grid(&identity, w, h, false).map_err(zonal_err)
+}
+
+/// Copy of `mask` in WGS84 degrees with each polygon and line replicated at the uniform `360°`
+/// shifts that overlap a geographic 1-D grid's native longitude span, and points wrapped into it.
+/// With `first_copy_only`, only the first overlapping copy of each part is kept (for the
+/// polygon's total area).
+fn replicate_for_lon_span(
+    mask: &PolygonMask,
+    x_span: (f64, f64),
+    first_copy_only: bool,
+) -> Result<PolygonMask, ZonalError> {
+    let shift_ring = |ring: &[[f64; 2]], shift: f64| -> Vec<[f64; 2]> {
+        ring.iter().map(|&[x, y]| [x + shift, y]).collect()
+    };
+    let shifts_of = |ring: &[[f64; 2]]| -> Vec<f64> {
+        let pts: Vec<(f64, f64)> = ring.iter().map(|&[x, y]| (x, y)).collect();
+        let mut s = ring_lon_shifts(&pts, x_span);
+        if first_copy_only {
+            s.truncate(1);
+        }
+        s
+    };
+    let mut polygons = Vec::new();
+    for poly in mask.polygons() {
+        for shift in shifts_of(poly.first().map(Vec::as_slice).unwrap_or(&[])) {
+            polygons.push(poly.iter().map(|r| shift_ring(r, shift)).collect::<Vec<_>>());
+        }
+    }
+    let mut lines = Vec::new();
+    for line in mask.lines() {
+        for shift in shifts_of(line) {
+            lines.push(shift_ring(line, shift));
+        }
+    }
+    let (lo, hi) = if x_span.0 <= x_span.1 { x_span } else { (x_span.1, x_span.0) };
+    let points: Vec<[f64; 2]> = mask
+        .points()
+        .iter()
+        .map(|&[lon, lat]| {
+            let lon = if lon < lo && lon + 360.0 <= hi {
+                lon + 360.0
+            } else if lon > hi && lon - 360.0 >= lo {
+                lon - 360.0
+            } else {
+                lon
+            };
+            [lon, lat]
+        })
+        .collect();
+    let mut parts = Vec::new();
+    if !polygons.is_empty() {
+        parts.push(ZoneGeometry::MultiPolygon(polygons));
+    }
+    if !lines.is_empty() {
+        parts.push(ZoneGeometry::MultiLineString(lines));
+    }
+    if !points.is_empty() {
+        parts.push(ZoneGeometry::MultiPoint(points));
+    }
+    let geom = match parts.len() {
+        0 => return Ok(PolygonMask::empty()),
+        1 => parts.remove(0),
+        _ => ZoneGeometry::GeometryCollection(parts),
+    };
+    // Shifted longitudes may leave [-360, 360]; the identity transform skips that check.
+    Ok(PolygonMask::from_zone_geometry_with(&geom, |x, y| Some((x, y)))?.0)
+}
+
+/// Project `mask` onto the Zarr grid with the exactcover engine and prepare its coverage and
+/// weights. Returns `None` when the mask misses the grid.
+pub(super) fn prepare_engine_zone(
+    geo: &ZarrGeo,
+    mask: &PolygonMask,
+    ifd_w: usize,
+    ifd_h: usize,
+    reserve: impl FnOnce(Window) -> Result<(), ZarrError>,
+) -> Result<Option<(Window, ZonalGeomParts)>, ZarrError> {
+    let crs = &geo.crs.model;
+    let is_geo = crs.is_geographic();
+    if let ZarrGrid::Regular(aff) = &geo.grid {
+        let desc = GridDesc {
+            width: u32::try_from(ifd_w).unwrap_or(u32::MAX),
+            height: u32::try_from(ifd_h).unwrap_or(u32::MAX),
+            pixel_to_crs: *aff,
+            gcp_poly: None,
+        };
+        let projected = project_mask_to_grid(mask, crs, &desc, is_geo).map_err(zonal_err)?;
+        let Some(window) = projected.window() else {
+            return Ok(None);
+        };
+        reserve(window)?;
+        let geom = ZonalGeom::new(projected, GroundMapping::Crs(crs), Coverage::DEFAULT_MAX_CELLS)
+            .map_err(zonal_err)?;
+        return Ok(Some((window, geom.into_parts())));
+    }
+
+    // Rectilinear / curvilinear grids: identity pixel grid with a WGS84 -> pixel mapping.
+    let grid = zarr_pixel_grid(ifd_w, ifd_h)?;
+    let is_wgs84_geo = crs.is_wgs84_degrees();
+    let x_span = geo.native_x_span();
+    let to_pixel = |lon: f64, lat: f64| -> Option<(f64, f64)> {
+        let (sx, sy) = lonlat_to_dataset_crs(crs, is_geo, is_wgs84_geo, 0.0, lon, lat);
+        let (c, r) = if x_span.is_some() {
+            geo.crs_to_pixel_unwrapped(sx, sy)?
+        } else {
+            geo.crs_to_pixel(sx, sy)?
+        };
+        Some((snap_near_int(c), snap_near_int(r)))
+    };
+    let (projected, total_area_px) = match x_span {
+        Some(span) => {
+            let replicated = replicate_for_lon_span(mask, span, false).map_err(zonal_err)?;
+            let projected = replicated.project_with(&grid, to_pixel).map_err(zonal_err)?;
+            let total = if mask.polygons().is_empty() {
+                None
+            } else {
+                let first = replicate_for_lon_span(mask, span, true).map_err(zonal_err)?;
+                Some(first.project_with(&grid, to_pixel).map_err(zonal_err)?.area_px())
+            };
+            (projected, total)
+        }
+        None => (mask.project_with(&grid, to_pixel).map_err(zonal_err)?, None),
+    };
+    let Some(window) = projected.window() else {
+        return Ok(None);
+    };
+    reserve(window)?;
+    let ground = |px: f64, py: f64| zarr_pixel_to_lonlat(geo, px, py);
+    let geom = ZonalGeom::new(projected, GroundMapping::Mapped(&ground), Coverage::DEFAULT_MAX_CELLS)
+        .map_err(zonal_err)?;
+    let mut parts = geom.into_parts();
+    if total_area_px.is_some() {
+        parts.total_area_px = total_area_px;
+    }
+    Ok(Some((window, parts)))
 }
 
 impl PreparedZarrZone {
@@ -144,6 +412,36 @@ impl PreparedZarrZone {
         Ok(zone.map(|z| (z, work_lease)))
     }
 
+    /// Build a zone from the engine's prepared parts over `window`.
+    pub(super) fn from_parts(window: Window, parts: ZonalGeomParts) -> Result<Self, ZarrError> {
+        let geom = match parts.kind {
+            GeomKind::Polygon => ZarrZoneGeom::Polygon {
+                areas: match (parts.covered, parts.full_cells) {
+                    (Some(covered), full_cells) => ZarrZoneAreas::Covered { covered, full_cells },
+                    (None, Some(cells)) => ZarrZoneAreas::Cells(cells),
+                    (None, None) => {
+                        return Err(ZarrError::InvalidSelection {
+                            detail: "polygon zone without ground areas".into(),
+                        });
+                    }
+                },
+                total_area_px: parts.total_area_px,
+            },
+            GeomKind::Line => ZarrZoneGeom::Line {
+                line_len_m: parts.line_len_m.unwrap_or_default(),
+            },
+            _ => ZarrZoneGeom::Point,
+        };
+        Ok(Self {
+            c0: window.col0,
+            r0: window.row0,
+            win_w: window.width,
+            win_h: window.height,
+            coverage: parts.coverage,
+            geom,
+        })
+    }
+
     /// Like [`Self::prepare_with_working_mem`], but grows a caller-owned request-level `work_lease`
     /// above `base_retained_bytes` so multi-feature requests never self-contend into `Busy` (503)
     /// and cleanly report `TooLarge` (413) when the cumulative footprint exceeds the budget.
@@ -161,7 +459,7 @@ impl PreparedZarrZone {
         if mask.is_empty() {
             return Ok(None);
         }
-        if !mask.polygons.is_empty()
+        if !mask.polygons().is_empty()
             && let ZarrGrid::Curvilinear2D(curv) = &geo.grid
         {
             let result = crate::zarr::zonal_curvilinear::prepare_curvilinear_into_lease(
@@ -182,139 +480,53 @@ impl PreparedZarrZone {
         }
         let ifd_w = var_meta.shape[dims.x_axis] as usize;
         let ifd_h = var_meta.shape[dims.y_axis] as usize;
-
-        let mut px_polys: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
-        let mut min_c = f64::INFINITY;
-        let mut max_c = f64::NEG_INFINITY;
-        let mut min_r = f64::INFINITY;
-        let mut max_r = f64::NEG_INFINITY;
-        let mut win_max_c = f64::NEG_INFINITY;
-        let mut win_max_r = f64::NEG_INFINITY;
-        let mut include_pt = |c: f64, r: f64, pad_cell: bool| {
-            if c.is_finite() && r.is_finite() {
-                min_c = min_c.min(c);
-                max_c = max_c.max(c);
-                min_r = min_r.min(r);
-                max_r = max_r.max(r);
-                win_max_c = win_max_c.max(if pad_cell { c.floor() + 1.0 } else { c });
-                win_max_r = win_max_r.max(if pad_cell { r.floor() + 1.0 } else { r });
-            }
-        };
-        let lon_period = match &geo.grid {
-            ZarrGrid::Regular(aff) => lon_period_px(aff, geo.crs.model.is_geographic()),
-            _ => None,
-        };
-        let mut planar = PlanarParts::new(mask.polygons.len(), lon_period);
-        let mut parts_area_px = 0.0_f64;
-        let project = |poly: &Vec<Vec<(f64, f64)>>, shift: f64| -> Vec<Vec<(f64, f64)>> {
-            poly.iter()
-                .map(|ring| densify_ring_lonlat_to_pixel_for_zarr(ring, geo, shift, ring.len()))
-                .collect()
-        };
-        for poly in &mask.polygons {
-            let shifts = zarr_ring_lon_shifts(poly.first().map(Vec::as_slice).unwrap_or(&[]), geo);
-            let copies: Vec<_> = shifts.iter().map(|&shift| project(poly, shift)).collect();
-            for &(c, r) in copies.iter().flatten().flatten() {
-                include_pt(c, r, false);
-            }
-            if let Some(first) = copies.first() {
-                parts_area_px += polygon_total_area_px(std::slice::from_ref(first));
-            }
-            planar.add(&shifts, &copies, |shift| project(poly, shift));
-            px_polys.extend(copies);
-        }
-        let (px_lines, px_points) =
-            project_lines_and_points(mask, geo, |c, r| include_pt(c, r, true));
-
-        if !min_c.is_finite()
-            || max_c < 0.0
-            || max_r < 0.0
-            || min_c >= ifd_w as f64
-            || min_r >= ifd_h as f64
-        {
+        if ifd_w == 0 || ifd_h == 0 {
             return outside_result(empty_if_outside);
         }
-
-        let c0 = (min_c.floor().max(0.0) as usize).min(ifd_w.saturating_sub(1));
-        let r0 = (min_r.floor().max(0.0) as usize).min(ifd_h.saturating_sub(1));
-        let c1 = (win_max_c.ceil().max(0.0) as usize).min(ifd_w);
-        let r1 = (win_max_r.ceil().max(0.0) as usize).min(ifd_h);
-        let win_w = c1.saturating_sub(c0).max(1);
-        let win_h = r1.saturating_sub(r0).max(1);
-
-        if let Some(budget) = working_mem {
-            resize_lease_checked(
-                budget,
-                work_lease,
-                WorkingMemorySite::NativeZonal,
-                exact_coverage_burn_bytes(win_w, win_h)
-                    .and_then(|b| base_retained_bytes.checked_add(b)),
-            )?;
-        }
-
-        let mut cov = rasterize_exact_coverage(&px_polys, &[], &[], c0, r0, win_w, win_h);
-        let geom = if !px_polys.is_empty() {
-            let area_model = build_zarr_pixel_area_model(geo, c0, r0, win_w, win_h)
-                .for_polygon(&px_polys, &cov, [c0, r0], win_w,
-                    !px_lines.is_empty() || !px_points.is_empty(), |x, y| {
-                        let (sx, sy) = geo.pixel_to_crs(x, y);
-                        geo.crs.model.to_lonlat_deg(sx, sy)
-                    }).map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
-            let total_area_px = Some(polygon_union_area_px(
-                &planar.polys_px,
-                parts_area_px,
-                planar.lon_period_px,
-                planar.coverage_matches().then_some(&cov[..]),
-                c0,
-                r0,
-                win_w,
-                win_h,
-            ));
-            PreparedZonalGeom::Polygon {
-                area_model,
-                total_area_px,
+        let reserve = |w: Window| -> Result<(), ZarrError> {
+            if let Some(budget) = working_mem {
+                resize_lease_checked(
+                    budget,
+                    work_lease,
+                    WorkingMemorySite::NativeZonal,
+                    exact_coverage_burn_bytes(w.width, w.height)
+                        .and_then(|b| base_retained_bytes.checked_add(b)),
+                )?;
             }
-        } else if !px_lines.is_empty() {
-            let line_len_m = rasterize_zarr_line_lengths_m(&px_lines, geo, c0, r0, win_w, win_h)?;
-            PreparedZonalGeom::Line { line_len_m }
-        } else {
-            PreparedZonalGeom::Point
+            Ok(())
         };
-        rasterize_lines_and_points_into(
-            &px_lines, &px_points, !px_polys.is_empty(), c0, r0, win_w, win_h, &mut cov,
-        );
-        let zone = Self {
-            c0,
-            r0,
-            win_w,
-            win_h,
-            cov,
-            geom,
+        let prepared = prepare_engine_zone(geo, mask, ifd_w, ifd_h, reserve);
+        let Some((window, parts)) = (match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                work_lease.shrink_to(base_retained_bytes);
+                return Err(e);
+            }
+        }) else {
+            return outside_result(empty_if_outside);
         };
+        let zone = Self::from_parts(window, parts)?;
         work_lease.shrink_to(base_retained_bytes.saturating_add(zone.retained_bytes()));
         Ok(Some(zone))
     }
 
-    /// Retained heap bytes held by `self.cov` and any geometry area/length buffer.
+    /// Per-cell coverage over the zone window.
+    #[inline]
+    pub fn cov(&self) -> &[f64] {
+        self.coverage.as_slice()
+    }
+
+    /// The zone window on the dataset grid.
+    #[inline]
+    pub fn window(&self) -> Window {
+        self.coverage.window()
+    }
+
+    /// Retained heap bytes held by the coverage and any geometry area/length buffer.
     #[inline]
     pub fn retained_bytes(&self) -> u64 {
-        let cov_bytes = (self.cov.len() as u64).saturating_mul(8);
-        let geom_bytes = match &self.geom {
-            PreparedZonalGeom::Polygon { area_model, .. } => match area_model {
-                PixelAreaModel::Constant(_) => 0,
-                PixelAreaModel::PerRow(vals)
-                | PixelAreaModel::Covered { vals, .. }
-                | PixelAreaModel::PerCell { vals, .. }
-                | PixelAreaModel::Lattice { vals, .. } => (vals.len() as u64).saturating_mul(8),
-                PixelAreaModel::Separable {
-                    col_widths,
-                    row_factors,
-                } => (col_widths.len().saturating_add(row_factors.len()) as u64).saturating_mul(8),
-            },
-            PreparedZonalGeom::Line { line_len_m } => (line_len_m.len() as u64).saturating_mul(8),
-            PreparedZonalGeom::Point => 0,
-        };
-        cov_bytes.saturating_add(geom_bytes)
+        let cov_bytes = (self.cov().len() as u64).saturating_mul(8);
+        cov_bytes.saturating_add(self.geom.retained_bytes())
     }
 
     /// Estimated CPU weighted-stats scratch bytes (`values + weights` plus radix-sort ping-pong
@@ -322,18 +534,18 @@ impl PreparedZarrZone {
     /// area/length weighting allocates `(key, cov, weight)` triples, or `2 * 16 = 32` bytes/covered
     /// pixel otherwise).
     pub(crate) fn cpu_stats_scratch_bytes(&self, area_weighted: bool) -> Option<u64> {
-        let covered = self.cov.iter().filter(|&&c| c > COV_EPS).count();
+        let covered = self.cov().iter().filter(|&&c| c > COV_EPS).count();
         let weighted = area_weighted
             && match &self.geom {
-                PreparedZonalGeom::Polygon { area_model, .. } => !area_model.is_constant(),
-                PreparedZonalGeom::Line { .. } => true,
-                PreparedZonalGeom::Point => false,
+                ZarrZoneGeom::Polygon { .. } => !self.geom.constant_area(),
+                ZarrZoneGeom::Line { .. } => true,
+                ZarrZoneGeom::Point => false,
             };
         exact_cpu_reducer_scratch_bytes(covered, weighted)
     }
 
     #[inline]
-    pub fn geom_kind(&self) -> ZonalGeomKind {
+    pub fn geom_kind(&self) -> GeomKind {
         self.geom.kind()
     }
 
@@ -342,22 +554,27 @@ impl PreparedZarrZone {
         self.geom.total_poly_area_px()
     }
 
-    #[inline]
-    pub fn weighted_params<'a>(
-        &'a self,
+    /// Exact weighted zonal statistics JSON of `pixels` (row-major over [`Self::window`]).
+    pub fn stats_json<T: cogzilla_zonal::Sample>(
+        &self,
+        pixels: &[T],
         area_weighted: bool,
-        description: &'a str,
-        opts: &'a cogzilla_zonal::CoreStatsOptions,
-    ) -> WeightedStatsParams<'a> {
-        WeightedStatsParams {
-            cov: &self.cov,
-            win_w: self.win_w,
-            win_h: self.win_h,
-            geom: self.geom.as_weighted_geom(),
-            area_weighted,
+        description: &str,
+        opts: &StatsOptions,
+    ) -> Result<Value, ZarrError> {
+        let mut opts = opts.clone();
+        opts.area_weighted = area_weighted;
+        let core = opts.zonal_core();
+        let stats = cogzilla_zonal::weighted_stats(pixels, &self.coverage, self.geom.weights(), &core)
+            .map_err(zonal_err)?;
+        Ok(cogzilla_zonal::BandStats::from_engine(
+            stats,
             description,
-            opts,
-        }
+            cogzilla_zonal::StatsFlavor::Zonal,
+            &core,
+            opts.hist_dtype,
+        )
+        .to_json())
     }
 
     /// Group covered pixels (`cov > COV_EPS`) by `(tx, ty)` spatial chunk, pruning all
@@ -368,11 +585,10 @@ impl PreparedZarrZone {
         tile_h: usize,
         area_weighted: bool,
     ) -> Vec<ZoneChunkSlot> {
-        let use_area_w = matches!(
-            &self.geom,
-            PreparedZonalGeom::Polygon { area_model, .. }
-                if area_weighted && !area_model.is_constant()
-        );
+        let use_area_w = matches!(self.geom, ZarrZoneGeom::Polygon { .. })
+            && area_weighted
+            && !self.geom.constant_area();
+        let cov = self.cov();
         let mut by_chunk: BTreeMap<(u32, u32), Vec<ZoneChunkPixel>> = BTreeMap::new();
         for dy in 0..self.win_h {
             let gy = self.r0 + dy;
@@ -381,7 +597,7 @@ impl PreparedZarrZone {
             let row_off = dy * self.win_w;
             for dx in 0..self.win_w {
                 let idx = row_off + dx;
-                let c = self.cov[idx];
+                let c = cov[idx];
                 if c <= COV_EPS {
                     continue;
                 }
@@ -389,15 +605,15 @@ impl PreparedZarrZone {
                 let tx = (gx / tile_w) as u32;
                 let lx = gx % tile_w;
                 let (area_m2, length_m, weight) = match &self.geom {
-                    PreparedZonalGeom::Polygon { area_model, .. } => {
-                        let a = area_model.covered_area_at(dx, dy, c);
+                    ZarrZoneGeom::Polygon { .. } => {
+                        let a = self.geom.covered_area_at(dx, dy, c);
                         (a, 0.0, if use_area_w { a } else { c })
                     }
-                    PreparedZonalGeom::Line { line_len_m } => {
+                    ZarrZoneGeom::Line { line_len_m } => {
                         let lm = line_len_m[idx];
                         (0.0, lm, if area_weighted { lm } else { c })
                     }
-                    PreparedZonalGeom::Point => (0.0, 0.0, c),
+                    ZarrZoneGeom::Point => (0.0, 0.0, c),
                 };
                 let in_pixel_set = c > PIXEL_SET_EPS;
                 by_chunk
@@ -430,6 +646,7 @@ impl PreparedZarrZone {
             .collect()
     }
 }
+
 
 pub(crate) struct ZarrMaskStatsRequest<'a> {
     pub gpu_backend: Option<&'a GpuBackend>,
@@ -523,7 +740,7 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
         .and_then(|b| b.checked_add(zone.cpu_stats_scratch_bytes(area_weighted)?));
     let runs_cpu_upfront = is_wide_f64
         || gpu_backend.is_none()
-        || !matches!(zone.geom, PreparedZonalGeom::Polygon { .. });
+        || !matches!(zone.geom, ZarrZoneGeom::Polygon { .. });
     resize_lease_checked(
         &caches.working_mem,
         &mut zone_lease,
@@ -585,10 +802,7 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
             if f64_opts.hist_dtype.is_none() {
                 f64_opts.hist_dtype = Some(HistDtype::Float64);
             }
-            compute_typed_weighted_f64_band_stats(
-                &pixels,
-                &zone.weighted_params(area_weighted, var_name, &f64_opts.core()),
-            )
+            zone.stats_json(&pixels, area_weighted, var_name, &f64_opts)?
         } else {
             let pixels = sample_window_f32(&src, zone.c0, zone.r0, zone.win_w, zone.win_h);
             let gpu_hist_dtype = opts.hist_dtype.or_else(|| {
@@ -618,6 +832,7 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
     Ok(Value::Object(out))
 }
 
+
 #[allow(clippy::too_many_arguments)]
 fn compute_zonal_f32_band_stat(
     zone: &PreparedZarrZone,
@@ -630,30 +845,29 @@ fn compute_zonal_f32_band_stat(
     zone_lease: &mut cogzilla_rt::WorkingMemoryLease,
     with_cpu_bytes: Option<u64>,
 ) -> Result<Value, ZarrError> {
-    if let PreparedZonalGeom::Polygon {
-        area_model,
-        total_area_px,
-    } = &zone.geom
+    if let ZarrZoneGeom::Polygon { total_area_px, .. } = &zone.geom
         && let Some(gpu) = req.gpu_backend
     {
-        let mut opts_eff = cpu_opts.clone();
-        opts_eff.area_weighted = req.area_weighted;
-        opts_eff.hist_dtype = gpu_hist_dtype;
-        if let Some(mut vals) = try_gpu_weighted_polygon_bands(
-            gpu,
-            &[(band_name, pixels)],
-            &zone.cov,
-            zone.win_w,
-            zone.win_h,
-            area_model,
-            *total_area_px,
-            &opts_eff,
-        ) && vals.len() == 1
-        {
-            if let Some(st) = req.stats {
-                st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+        if let Some(area_model) = zone.geom.full_cell_areas() {
+            let mut opts_eff = cpu_opts.clone();
+            opts_eff.area_weighted = req.area_weighted;
+            opts_eff.hist_dtype = gpu_hist_dtype;
+            if let Some(mut vals) = try_gpu_weighted_polygon_bands(
+                gpu,
+                &[(band_name, pixels)],
+                zone.cov(),
+                zone.win_w,
+                zone.win_h,
+                area_model,
+                *total_area_px,
+                &opts_eff,
+            ) && vals.len() == 1
+            {
+                if let Some(st) = req.stats {
+                    st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(vals.remove(0));
             }
-            return Ok(vals.remove(0));
         }
         resize_lease_checked(
             working_mem,
@@ -662,10 +876,7 @@ fn compute_zonal_f32_band_stat(
             with_cpu_bytes,
         )?;
     }
-    Ok(compute_typed_weighted_band_stats(
-        pixels,
-        &zone.weighted_params(req.area_weighted, band_name, &cpu_opts.core()),
-    ))
+    zone.stats_json(pixels, req.area_weighted, band_name, cpu_opts)
 }
 
 #[inline]
@@ -673,357 +884,6 @@ pub(super) fn unwrap_quad_longitudes(pts: &mut [(f64, f64); 4]) {
     let ref_lon = pts[0].0;
     for pt in &mut pts[1..] {
         pt.0 = cogzilla_proj::unwrap_lon_near(pt.0, ref_lon);
-    }
-}
-
-/// Compute exact analytical coverage-weighted zonal statistics JSON `{ "b1": ... }` for a Zarr
-/// selection over `mask`, dispatching through `cogzilla_tiler::gpu::try_gpu_weighted_polygon_bands`
-/// Exact WGS84 ellipsoidal ground area (m²) of pixel `[col..col+1, row..row+1]` on any [`ZarrGeo`]
-/// by projecting the 4 pixel corners to `(lon, lat)` (with local antimeridian unwrapping) and
-/// integrating the planar `(lon_rad, lat_rad)` quad times the local WGS84 metric factor `R_M * R_N * cos(phi)`.
-fn wgs84_zarr_quad_area_m2(geo: &ZarrGeo, col: f64, row: f64) -> f64 {
-    let corners = [(col, row), (col + 1.0, row), (col + 1.0, row + 1.0), (col, row + 1.0)];
-    let mut pts = [(0.0_f64, 0.0_f64); 4];
-    for (i, &(c, r)) in corners.iter().enumerate() {
-        let (sx, sy) = geo.pixel_to_crs(c, r);
-        if !sx.is_finite() || !sy.is_finite() {
-            return 0.0;
-        }
-        let (lon, lat) = geo.crs.model.to_lonlat_deg(sx, sy);
-        if !lon.is_finite() || !lat.is_finite() {
-            return 0.0;
-        }
-        pts[i] = (lon, lat);
-    }
-    unwrap_quad_longitudes(&mut pts);
-    let mean_lat = 0.25 * (pts[0].1 + pts[1].1 + pts[2].1 + pts[3].1);
-    let area_rad2 = cogzilla_zonal::ring_signed_area(&pts).abs() * (std::f64::consts::PI / 180.0).powi(2);
-    let (rm, rn, cos_phi) = wgs84_radii_and_cos(mean_lat);
-    area_rad2 * rm * rn * cos_phi
-}
-
-fn build_zarr_per_cell(
-    geo: &ZarrGeo,
-    c0: usize,
-    r0: usize,
-    win_w: usize,
-    win_h: usize,
-) -> PixelAreaModel {
-    let mut vals = Vec::with_capacity(win_w * win_h);
-    let mut min_a = f64::INFINITY;
-    let mut max_a = 0.0_f64;
-    let mut sum_a = 0.0_f64;
-    let mut valid = 0usize;
-    for dy in 0..win_h {
-        let r = (r0 + dy) as f64;
-        for dx in 0..win_w {
-            let c = (c0 + dx) as f64;
-            let a = wgs84_zarr_quad_area_m2(geo, c, r);
-            if a > 0.0 {
-                min_a = min_a.min(a);
-                max_a = max_a.max(a);
-                sum_a += a;
-                valid += 1;
-            }
-            vals.push(a);
-        }
-    }
-    if valid == 0 {
-        return PixelAreaModel::Constant(0.0);
-    }
-    let mean_a = sum_a / (valid as f64);
-    if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
-        return PixelAreaModel::Constant(mean_a);
-    }
-    PixelAreaModel::PerCell { vals, win_w }
-}
-
-/// Collect interior parameter crossings `t ∈ (0, 1)` where a CRS segment `p0 -> p1`
-/// intersects any rectilinear cell edge in `col_bounds` or `row_bounds`.
-fn collect_rectilinear_edge_breaks(
-    rect: &cogzilla_zarr::RectilinearGrid,
-    p0_crs: (f64, f64),
-    p1_crs: (f64, f64),
-    col_bounds: (usize, usize),
-    row_bounds: (usize, usize),
-    t_breaks: &mut Vec<f64>,
-) {
-    let (sx0, sy0) = p0_crs;
-    let (sx1, sy1) = p1_crs;
-    let (col_lo, col_hi) = col_bounds;
-    let (row_lo, row_hi) = row_bounds;
-    t_breaks.clear();
-    t_breaks.push(0.0);
-    t_breaks.push(1.0);
-    let dx = sx1 - sx0;
-    let dy = sy1 - sy0;
-    if dx != 0.0 {
-        let p0 = rect.x.coord_to_pixel(sx0);
-        let p1 = rect.x.coord_to_pixel(sx1);
-        let lo_i = (p0.min(p1).ceil() as isize).max(col_lo as isize);
-        let hi_i = (p0.max(p1).floor() as isize).min(col_hi as isize);
-        if lo_i <= hi_i {
-            for c in (lo_i as usize)..=(hi_i as usize) {
-                let t = (rect.x.edge(c) - sx0) / dx;
-                if t > 0.0 && t < 1.0 {
-                    t_breaks.push(t);
-                }
-            }
-        }
-    }
-    if dy != 0.0 {
-        let q0 = rect.y.coord_to_pixel(sy0);
-        let q1 = rect.y.coord_to_pixel(sy1);
-        let lo_i = (q0.min(q1).ceil() as isize).max(row_lo as isize);
-        let hi_i = (q0.max(q1).floor() as isize).min(row_hi as isize);
-        if lo_i <= hi_i {
-            for r in (lo_i as usize)..=(hi_i as usize) {
-                let t = (rect.y.edge(r) - sy0) / dy;
-                if t > 0.0 && t < 1.0 {
-                    t_breaks.push(t);
-                }
-            }
-        }
-    }
-    t_breaks.sort_unstable_by(|a, b| a.total_cmp(b));
-}
-
-/// Project a WGS84 `(lon, lat)` polyline into native pixel coordinates for any [`ZarrGeo`] grid.
-///
-/// On `Rectilinear1D` grids with unevenly spaced axes, splits each CRS segment directly at every
-/// rectilinear cell-edge crossing before mapping to pixel space so pixel-space chords never cut
-/// across the wrong cells.
-fn project_line_lonlat_to_pixel_for_zarr(
-    line: &[(f64, f64)],
-    geo: &ZarrGeo,
-    lon_shift_deg: f64,
-    total_vertices_hint: usize,
-) -> Vec<(f64, f64)> {
-    let ZarrGrid::Rectilinear1D(rect) = &geo.grid else {
-        return densify_ring_lonlat_to_pixel_for_zarr(line, geo, lon_shift_deg, total_vertices_hint);
-    };
-    if line.len() < 2 {
-        return Vec::new();
-    }
-    let is_geo_dataset = geo.crs.model.is_geographic();
-    let is_wgs84_geo = geo.crs.model.is_wgs84_degrees();
-    let mut crs_pts: Vec<(f64, f64)> = Vec::with_capacity(line.len());
-    cogzilla_zonal::visit_densified_lonlat(line, true, total_vertices_hint, false, |lon, lat| {
-        crs_pts.push(lonlat_to_dataset_crs(
-            &geo.crs.model,
-            is_geo_dataset,
-            is_wgs84_geo,
-            lon_shift_deg,
-            lon,
-            lat,
-        ));
-    });
-
-    let nx = rect.x.centers.len();
-    let ny = rect.y.centers.len();
-    let map_crs = |sx: f64, sy: f64| -> (f64, f64) {
-        if !(sx.is_finite() && sy.is_finite()) {
-            return (f64::NAN, f64::NAN);
-        }
-        (
-            snap_near_int(rect.x.coord_to_pixel(sx)),
-            snap_near_int(rect.y.coord_to_pixel(sy)),
-        )
-    };
-    let mut out = Vec::with_capacity(crs_pts.len() * 2);
-    let mut t_breaks = Vec::with_capacity(64);
-    for seg in crs_pts.windows(2) {
-        let (sx0, sy0) = seg[0];
-        let (sx1, sy1) = seg[1];
-        if out.is_empty() {
-            out.push(map_crs(sx0, sy0));
-        }
-        if !(sx0.is_finite() && sy0.is_finite() && sx1.is_finite() && sy1.is_finite()) {
-            out.push(map_crs(sx1, sy1));
-            continue;
-        }
-        collect_rectilinear_edge_breaks(
-            rect,
-            (sx0, sy0),
-            (sx1, sy1),
-            (0, nx),
-            (0, ny),
-            &mut t_breaks,
-        );
-        let dx = sx1 - sx0;
-        let dy = sy1 - sy0;
-        let mut prev_t = 0.0_f64;
-        for &t in &t_breaks[1..] {
-            if t - prev_t <= 1e-15 && t < 1.0 {
-                continue;
-            }
-            out.push(map_crs(sx0 + t * dx, sy0 + t * dy));
-            prev_t = t;
-        }
-    }
-    out
-}
-
-/// Compute per-cell physical WGS84 geodesic line lengths (metres) over
-/// `[c0..c0+win_w) × [r0..r0+win_h)` for any [`ZarrGeo`] grid (`Regular`, `Rectilinear1D`,
-/// or `Curvilinear2D`).
-///
-/// On `Rectilinear1D` grids, clips each source segment directly against the rectilinear cell edges
-/// in dataset CRS rather than along straight pixel-space chords.
-pub fn rasterize_zarr_line_lengths_m(
-    lines_px: &[Vec<(f64, f64)>],
-    geo: &ZarrGeo,
-    c0: usize,
-    r0: usize,
-    win_w: usize,
-    win_h: usize,
-) -> Result<Vec<f64>, ZarrError> {
-    if let Some(aff) = geo.regular_affine() {
-        return rasterize_line_geodesic_lengths_m(lines_px, &geo.crs.model, aff, c0, r0, win_w, win_h)
-            .map_err(|e| ZarrError::InvalidSelection {
-                detail: e.to_string(),
-            });
-    }
-    if let ZarrGrid::Rectilinear1D(rect) = &geo.grid {
-        let mut len_m = vec![0.0_f64; win_w * win_h];
-        if win_w == 0 || win_h == 0 || lines_px.is_empty() {
-            return Ok(len_m);
-        }
-        let c0_i = c0 as i64;
-        let r0_i = r0 as i64;
-        let c1_i = c0_i + win_w as i64;
-        let r1_i = r0_i + win_h as i64;
-        let mut t_breaks: Vec<f64> = Vec::with_capacity(64);
-        for line in lines_px {
-            for seg in line.windows(2) {
-                let (px0, py0) = seg[0];
-                let (px1, py1) = seg[1];
-                if !(px0.is_finite() && py0.is_finite() && px1.is_finite() && py1.is_finite()) {
-                    continue;
-                }
-                let sx0 = rect.x.pixel_to_coord(px0);
-                let sy0 = rect.y.pixel_to_coord(py0);
-                let sx1 = rect.x.pixel_to_coord(px1);
-                let sy1 = rect.y.pixel_to_coord(py1);
-                if !(sx0.is_finite() && sy0.is_finite() && sx1.is_finite() && sy1.is_finite()) {
-                    return Err(ZarrError::InvalidSelection {
-                        detail: "non-finite cell-edge coordinate while measuring rectilinear line length"
-                            .into(),
-                    });
-                }
-                let dx = sx1 - sx0;
-                let dy = sy1 - sy0;
-                if dx == 0.0 && dy == 0.0 {
-                    continue;
-                }
-                collect_rectilinear_edge_breaks(
-                    rect,
-                    (sx0, sy0),
-                    (sx1, sy1),
-                    (c0, c0 + win_w),
-                    (r0, r0 + win_h),
-                    &mut t_breaks,
-                );
-                for k in 0..t_breaks.len() - 1 {
-                    let ta = t_breaks[k];
-                    let tb = t_breaks[k + 1];
-                    if tb - ta <= 1e-15 {
-                        continue;
-                    }
-                    let mid_t = 0.5 * (ta + tb);
-                    let mx = sx0 + mid_t * dx;
-                    let my = sy0 + mid_t * dy;
-                    let snap_cell = |v: f64| -> i64 {
-                        let r = v.round();
-                        if (v - r).abs() < 1e-12 {
-                            r as i64
-                        } else {
-                            v.floor() as i64
-                        }
-                    };
-                    let c = if px0 == px1 {
-                        snap_cell(px0)
-                    } else {
-                        snap_cell(rect.x.coord_to_pixel(mx))
-                    };
-                    let r = if py0 == py1 {
-                        snap_cell(py0)
-                    } else {
-                        snap_cell(rect.y.coord_to_pixel(my))
-                    };
-                    if c >= c0_i && c < c1_i && r >= r0_i && r < r1_i {
-                        let idx = (r - r0_i) as usize * win_w + (c - c0_i) as usize;
-                        let (lo0, la0) = geo.crs.model.to_lonlat_deg(sx0 + ta * dx, sy0 + ta * dy);
-                        let (lo1, la1) = geo.crs.model.to_lonlat_deg(sx0 + tb * dx, sy0 + tb * dy);
-                        let seg_m = wgs84_lonlat_segment_length_m(lo0, la0, lo1, la1).map_err(|e| {
-                            ZarrError::InvalidSelection {
-                                detail: e.to_string(),
-                            }
-                        })?;
-                        len_m[idx] += seg_m;
-                    }
-                }
-            }
-        }
-        return Ok(len_m);
-    }
-    rasterize_line_geodesic_lengths_m_with(lines_px, c0, r0, win_w, win_h, |px, py| {
-        let (sx, sy) = geo.pixel_to_crs(px, py);
-        if !(sx.is_finite() && sy.is_finite()) {
-            return (f64::NAN, f64::NAN);
-        }
-        geo.crs.model.to_lonlat_deg(sx, sy)
-    })
-    .map_err(|e| ZarrError::InvalidSelection {
-        detail: e.to_string(),
-    })
-}
-
-/// Build a [`PixelAreaModel`] for any [`ZarrGeo`] grid over `[c0..c0+win_w, r0..r0+win_h)`.
-pub fn build_zarr_pixel_area_model(
-    geo: &ZarrGeo,
-    c0: usize,
-    r0: usize,
-    win_w: usize,
-    win_h: usize,
-) -> PixelAreaModel {
-    if win_w == 0 || win_h == 0 {
-        return PixelAreaModel::Constant(0.0);
-    }
-    match &geo.grid {
-        ZarrGrid::Regular(aff) => PixelAreaModel::build(&geo.crs.model, aff, c0, r0, win_w, win_h),
-        ZarrGrid::Rectilinear1D(rect) => {
-            if geo.crs.model.is_geographic() {
-                let mut col_widths = Vec::with_capacity(win_w);
-                let mut min_w = f64::INFINITY;
-                let mut max_w = 0.0_f64;
-                for dx in 0..win_w {
-                    let w = (rect.x.edge(c0 + dx + 1) - rect.x.edge(c0 + dx)).abs();
-                    min_w = min_w.min(w);
-                    max_w = max_w.max(w);
-                    col_widths.push(w);
-                }
-                let mut row_factors = Vec::with_capacity(win_h);
-                let mut min_f = f64::INFINITY;
-                let mut max_f = 0.0_f64;
-                for dy in 0..win_h {
-                    let lat0 = rect.y.edge(r0 + dy);
-                    let lat1 = rect.y.edge(r0 + dy + 1);
-                    let f = wgs84_geographic_cell_area_m2(0.0, 1.0, lat0, lat1);
-                    min_f = min_f.min(f);
-                    max_f = max_f.max(f);
-                    row_factors.push(f);
-                }
-                let min_a = min_w * min_f;
-                let max_a = max_w * max_f;
-                if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
-                    return PixelAreaModel::Constant(0.5 * (min_a + max_a));
-                }
-                return PixelAreaModel::Separable { col_widths, row_factors };
-            }
-            build_zarr_per_cell(geo, c0, r0, win_w, win_h)
-        }
-        ZarrGrid::Curvilinear2D(_) => build_zarr_per_cell(geo, c0, r0, win_w, win_h),
     }
 }
 
@@ -1037,47 +897,36 @@ pub fn zarr_ring_lon_shifts(ring: &[(f64, f64)], geo: &ZarrGeo) -> Vec<f64> {
 }
 
 /// Densify and project a WGS84 `(lon, lat)` ring into native pixel coordinates for any
-/// [`ZarrGeo`] grid (`Regular`, `Rectilinear1D`, or `Curvilinear2D`).
+/// [`ZarrGeo`] grid (`Regular`, `Rectilinear1D`, or `Curvilinear2D`). Vertices that do not map
+/// become `(NaN, NaN)`; near-integer coordinates snap onto the grid line.
 pub fn densify_ring_lonlat_to_pixel_for_zarr(
     ring: &[(f64, f64)],
     geo: &ZarrGeo,
     lon_shift_deg: f64,
     total_vertices_hint: usize,
 ) -> Vec<(f64, f64)> {
-    let is_geo_dataset = geo.crs.model.is_geographic();
-    if let Some(aff) = geo.regular_affine()
-        && let Some(c2p) = aff.invert()
-    {
-        return densify_ring_lonlat_to_pixel(
-            ring,
-            &RingToPixelOpts {
-                crs: &geo.crs.model,
-                crs_to_pixel: &c2p,
-                gcp_poly: None,
-                is_geo_dataset,
-                densify_lonlat: !is_geo_dataset,
-                lon_shift_deg,
-                total_vertices_hint,
-            },
-        );
-    }
-    let is_wgs84_geo = geo.crs.model.is_wgs84_degrees();
+    let crs = &geo.crs.model;
+    let is_geo_dataset = crs.is_geographic();
+    let is_wgs84_geo = crs.is_wgs84_degrees();
+    let c2p = geo.regular_affine().and_then(|aff| aff.invert());
+    let densify = c2p.is_none() || !is_geo_dataset;
     let use_unwrapped = geo.native_x_span().is_some();
-    densify_ring_lonlat_with(ring, true, total_vertices_hint, |lon, lat| {
-        let (sx, sy) = lonlat_to_dataset_crs(
-            &geo.crs.model,
-            is_geo_dataset,
-            is_wgs84_geo,
-            lon_shift_deg,
-            lon,
-            lat,
-        );
-        if use_unwrapped {
-            geo.crs_to_pixel_unwrapped(sx, sy)
-        } else {
-            geo.crs_to_pixel(sx, sy)
-        }
-    })
+    let mut out = Vec::with_capacity(ring.len());
+    if ring.len() < 2 {
+        return out;
+    }
+    visit_densified_lonlat(ring, densify, total_vertices_hint, false, |lon, lat| {
+        let (sx, sy) =
+            lonlat_to_dataset_crs(crs, is_geo_dataset, is_wgs84_geo, lon_shift_deg, lon, lat);
+        let px = match &c2p {
+            Some(inv) => Some(inv.forward(sx, sy)),
+            None if use_unwrapped => geo.crs_to_pixel_unwrapped(sx, sy),
+            None => geo.crs_to_pixel(sx, sy),
+        };
+        let (c, r) = px.unwrap_or((f64::NAN, f64::NAN));
+        out.push((snap_near_int(c), snap_near_int(r)));
+    });
+    out
 }
 
 #[cfg(test)]

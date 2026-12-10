@@ -310,18 +310,18 @@ fn all_tms_matrix_bounds_out_of_range_coords_and_ogc_json() {
         let max_y = (m.matrix_height - 1) as u32;
         assert!(tms.tile_bounds(first_z, 0, 0, 0.0, 256).is_some());
         assert!(tms.tile_bounds(first_z, max_x, max_y, 0.0, 256).is_some());
-        assert!(tms.geobox(TileCoord { z: first_z, x: 0, y: 0 }).is_ok());
+        assert!(tms.geobox(TileCoord::new(first_z, 0, 0)).is_ok());
 
         // Out-of-range column, row, and zoom produce None / InvalidTileCoord
         assert_eq!(tms.tile_bounds(first_z, max_x + 1, 0, 0.0, 256), None);
         assert_eq!(tms.tile_bounds(first_z, 0, max_y + 1, 0.0, 256), None);
         assert_eq!(tms.tile_bounds(255, 0, 0, 0.0, 256), None);
         assert!(matches!(
-            tms.geobox(TileCoord { z: first_z, x: max_x + 1, y: 0 }),
+            tms.geobox(TileCoord::new(first_z, max_x + 1, 0)),
             Err(TmsError::InvalidTileCoord { z, x, y, .. }) if z == first_z && x == max_x + 1 && y == 0
         ));
         assert!(matches!(
-            tms.geobox(TileCoord { z: 255, x: 0, y: 0 }),
+            tms.geobox(TileCoord::new(255, 0, 0)),
             Err(TmsError::InvalidTileCoord { z: 255, .. })
         ));
     }
@@ -362,7 +362,7 @@ fn tile_bounds_buffer_tile_at_lonlat_and_zoom_range_for_cog() {
 
     assert_eq!(
         wm.tile_at_lonlat(-122.4194, 37.7749, 4),
-        Some(TileCoord { z: 4, x: 2, y: 6 })
+        Some(TileCoord::new(4, 2, 6))
     );
     assert_eq!(wm.tile_at_lonlat(0.0, 89.0, 4), None);
 

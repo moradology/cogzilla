@@ -161,6 +161,8 @@ pub(crate) fn cog_tilejson_spec<'a, S: CogBlockStore>(
         resolved
             .model
             .wgs84_bounds(full.width, full.height, resolved.base_height)
+            .to_unwrapped_bounds()
+            .to_array()
     } else {
         engine.cached_wgs84_bounds(cog)?
     };

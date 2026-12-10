@@ -65,7 +65,7 @@ pub enum MlError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("projection error: {0}")]
-    Proj(#[from] cogzilla_tiler::ProjError),
+    Proj(#[from] cogzilla_tiler::CrsError),
     #[error("TMS error: {0}")]
     Tms(#[from] cogzilla_tiler::TmsError),
     #[error("raster error: {0}")]

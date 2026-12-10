@@ -18,15 +18,14 @@
 use cogzilla_rt::{WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
 use cogzilla_zarr::{ArrangedDims, ArrayMeta, CurvilinearGrid2D, ZarrError, ZarrGeo};
 use cogzilla_zonal::{
-    COV_EPS, PolygonMask, PreparedZonalGeom, finite_points_bounds, lonlat_to_dataset_crs,
-    rasterize_lines_and_points_into, ring_signed_area, visit_densified_lonlat,
+    COV_EPS, CellAreas, Coverage, PolygonMask, Window, ZoneGeometry, finite_points_bounds,
+    lonlat_to_dataset_crs, ring_signed_area, visit_densified_lonlat,
 };
 
 use crate::work::resize_lease_checked;
 use crate::zarr::zonal::{
-    unwrap_quad_longitudes,
-    PreparedZarrZone, build_zarr_pixel_area_model, outside_result, project_lines_and_points,
-    rasterize_zarr_line_lengths_m,
+    PreparedZarrZone, ZarrZoneAreas, ZarrZoneGeom, outside_result, project_lines_and_points,
+    unwrap_quad_longitudes, zarr_pixel_grid, zarr_pixel_to_lonlat, zonal_err,
 };
 
 struct PreparedPolygon {
@@ -166,18 +165,37 @@ pub(crate) fn prepare_curvilinear_into_lease(
     )?;
     let has_effective_polygons = poly_cov_sum > COV_EPS;
 
-    if !px_lines.is_empty() || !px_points.is_empty() {
-        rasterize_lines_and_points_into(
-            &px_lines,
-            &px_points,
-            has_effective_polygons,
-            c0,
-            r0,
-            win_w,
-            win_h,
-            &mut cov,
-        );
-    }
+    let px_lp_projected = if !px_lines.is_empty() || !px_points.is_empty() {
+        let mut geoms = Vec::with_capacity(px_lines.len() + px_points.len());
+        for line in &px_lines {
+            geoms.push(ZoneGeometry::LineString(line.iter().map(|&(x, y)| [x, y]).collect()));
+        }
+        for &(x, y) in &px_points {
+            geoms.push(ZoneGeometry::Point([x, y]));
+        }
+        let (lp_mask, _) = PolygonMask::from_zone_geometry(&ZoneGeometry::GeometryCollection(geoms))
+            .map_err(zonal_err)?;
+        let grid = zarr_pixel_grid(ifd_w, ifd_h)?;
+        let proj = lp_mask.project(&grid).map_err(zonal_err)?;
+        if !has_effective_polygons {
+            let lp_cov = proj.coverage().map_err(zonal_err)?;
+            let lw = lp_cov.window();
+            for ly in 0..lw.height {
+                let gy = lw.row0 + ly;
+                if gy < r0 || gy >= r0 + win_h { continue; }
+                for lx in 0..lw.width {
+                    let gx = lw.col0 + lx;
+                    if gx < c0 || gx >= c0 + win_w { continue; }
+                    let v = lp_cov.at(lx, ly);
+                    let idx = (gy - r0) * win_w + (gx - c0);
+                    if v > cov[idx] { cov[idx] = v; }
+                }
+            }
+        }
+        Some(proj)
+    } else {
+        None
+    };
 
     // Find tight bounding box of cells with positive coverage; if none, feature is outside.
     let mut act_c0 = win_w;
@@ -216,26 +234,49 @@ pub(crate) fn prepare_curvilinear_into_lease(
             (c0 + act_c0, r0 + act_r0, tw, th, trimmed)
         };
 
+    let final_win = Window {
+        col0: final_c0,
+        row0: final_r0,
+        width: final_w,
+        height: final_h,
+    };
     let geom = if has_effective_polygons {
-        let area_model = build_zarr_pixel_area_model(geo, final_c0, final_r0, final_w, final_h);
-        PreparedZonalGeom::Polygon {
-            area_model,
+        let grid = zarr_pixel_grid(ifd_w, ifd_h)?;
+        let cells = CellAreas::from_mapping(&grid, final_win, |px, py| zarr_pixel_to_lonlat(geo, px, py));
+        ZarrZoneGeom::Polygon {
+            areas: ZarrZoneAreas::Cells(cells),
             total_area_px: Some(poly_cov_sum),
         }
     } else if !px_lines.is_empty() {
-        let line_len_m =
-            rasterize_zarr_line_lengths_m(&px_lines, geo, final_c0, final_r0, final_w, final_h)?;
-        PreparedZonalGeom::Line { line_len_m }
+        let mut line_len_m = vec![0.0_f64; final_w * final_h];
+        if let Some(proj) = px_lp_projected.as_ref()
+            && let Some(lw) = proj.window()
+        {
+            let raw = proj
+                .line_lengths_m_with(|px, py| zarr_pixel_to_lonlat(geo, px, py))
+                .map_err(zonal_err)?;
+            for ly in 0..lw.height {
+                let gy = lw.row0 + ly;
+                if gy < final_r0 || gy >= final_r0 + final_h { continue; }
+                for lx in 0..lw.width {
+                    let gx = lw.col0 + lx;
+                    if gx < final_c0 || gx >= final_c0 + final_w { continue; }
+                    line_len_m[(gy - final_r0) * final_w + (gx - final_c0)] = raw[ly * lw.width + lx];
+                }
+            }
+        }
+        ZarrZoneGeom::Line { line_len_m }
     } else {
-        PreparedZonalGeom::Point
+        ZarrZoneGeom::Point
     };
 
+    let coverage = Coverage::new(final_win, final_cov).map_err(zonal_err)?;
     let zone = PreparedZarrZone {
         c0: final_c0,
         r0: final_r0,
         win_w: final_w,
         win_h: final_h,
-        cov: final_cov,
+        coverage,
         geom,
     };
     work_lease.shrink_to(base_retained_bytes.saturating_add(zone.retained_bytes()));
@@ -244,8 +285,8 @@ pub(crate) fn prepare_curvilinear_into_lease(
 
 /// Estimate peak heap bytes needed to materialize densified polygon rings and lines for `mask`.
 fn estimate_mask_geometry_bytes(mask: &PolygonMask, is_wgs84_geo: bool) -> Option<u64> {
-    let mut bytes = checked_working_bytes(&[mask.polygons.len(), size_of::<PreparedPolygon>()])?;
-    for poly in &mask.polygons {
+    let mut bytes = checked_working_bytes(&[mask.polygons().len(), size_of::<PreparedPolygon>()])?;
+    for poly in mask.polygons() {
         bytes = bytes.checked_add(checked_working_bytes(&[
             poly.len(),
             size_of::<Vec<(f64, f64)>>(),
@@ -260,16 +301,16 @@ fn estimate_mask_geometry_bytes(mask: &PolygonMask, is_wgs84_geo: bool) -> Optio
         }
     }
     // Curvilinear grids have no native x span, so each line has a single projected copy.
-    for line in &mask.lines {
+    for line in mask.lines() {
         bytes = bytes.checked_add(checked_working_bytes(&[96, 16, line.len()])?)?;
     }
     bytes
         .checked_add(checked_working_bytes(&[
-            mask.lines.len(),
+            mask.lines().len(),
             4,
             size_of::<Vec<(f64, f64)>>(),
         ])?)?
-        .checked_add(checked_working_bytes(&[mask.points.len(), 4, 16])?)
+        .checked_add(checked_working_bytes(&[mask.points().len(), 4, 16])?)
 }
 
 /// Linear scratch bound. Each clipping half-plane retains at most n vertices plus
@@ -308,12 +349,13 @@ fn prepare_polygons(
 ) -> (Vec<PreparedPolygon>, bool) {
     let mut fallback = false;
     'frame: loop {
-        let mut out = Vec::with_capacity(mask.polygons.len());
+        let mut out = Vec::with_capacity(mask.polygons().len());
         let keep_wgs84 = fallback || geo.crs.model.is_wgs84_degrees();
-        for poly in &mask.polygons {
+        for poly in mask.polygons() {
             let mut rings = Vec::with_capacity(poly.len());
             for ring in poly {
-                let (vertices, failed) = project_ring_to_native_crs(ring, geo, keep_wgs84);
+                let ring_tuples: Vec<(f64, f64)> = ring.iter().map(|&[x, y]| (x, y)).collect();
+                let (vertices, failed) = project_ring_to_native_crs(&ring_tuples, geo, keep_wgs84);
                 if failed {
                     // Restart even if a hole was the first ring to cross the projection horizon.
                     fallback = true;

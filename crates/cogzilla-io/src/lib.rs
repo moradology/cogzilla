@@ -154,7 +154,11 @@ pub mod s3;
 pub mod store;
 pub mod sync_map;
 #[forbid(unsafe_code)]
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32"), any(test, feature = "test-util")))]
+#[cfg(all(
+    feature = "native-io",
+    not(target_arch = "wasm32"),
+    any(test, feature = "test-util")
+))]
 pub mod test_http;
 #[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -180,50 +184,44 @@ pub use backend::{
 /// Implementation details shared by workspace adapters.
 #[doc(hidden)]
 pub mod internal {
-    pub use crate::cache::InFlightGuard;
     pub use crate::backend::{coalesce_ranges, resolve_local_or_reject_scheme};
-    pub use crate::error::{parse_content_range_total_str, validate_content_range_headers};
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    pub use crate::error::{find_forbidden_source, io_error_from_reqwest};
+    pub use crate::cache::InFlightGuard;
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub use crate::cloud::read_response_capped;
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub use crate::error::{find_forbidden_source, io_error_from_reqwest};
+    pub use crate::error::{parse_content_range_total_str, validate_content_range_headers};
     pub use crate::store::{heavy_lane_permits, next_dataset_id};
 }
-pub use error::{UriFreshness, redact_urls_in_text};
-pub use range_classify::{
-    PinPolicy, ReadDecision, ReadShape, ReadSpec, ResponseHead, ValidatorHeaders, classify_read,
-    matches_revalidation,
-};
 pub use budget::{
-    ByteBudget, EntryBudget, EpochFlight, EpochGate, EvictTarget, FlightLockGuard, FlightLockRegistry, SampledCandidates,
-    SingleflightLruCache, StampedMapEvictTarget,
+    ByteBudget, EntryBudget, EpochFlight, EpochGate, EvictTarget, FlightLockGuard,
+    FlightLockRegistry, SampledCandidates, SingleflightLruCache, StampedMapEvictTarget,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use budget::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlightClaim};
-#[cfg(target_arch = "wasm32")]
-pub use byte_store::{FetchByteStore, WebResponseStreamReader};
 pub use byte_store::{
     ByteStore, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore, PinnedTailReader,
     ReadBudget, check_bytes_capped, slice_bytes_range, slice_bytes_suffix,
 };
+#[cfg(target_arch = "wasm32")]
+pub use byte_store::{FetchByteStore, WebResponseStreamReader};
 pub use cache::{
     BlockKey, BroadcastClaim, BroadcastFlight, FlightCell, FlightGuard, InFlightBlock,
-    LookupResult, RawBlockCache, SingleflightBlockCache, SingleflightNotified,
-    SingleflightNotify,
+    LookupResult, RawBlockCache, SingleflightBlockCache, SingleflightNotified, SingleflightNotify,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cloud::{
-    AzureConfig, AzureTarget, GcsConfig, GcsTokenCache,
-    parse_azure_uri, parse_gcs_uri,
+    AzureConfig, AzureTarget, GcsConfig, GcsTokenCache, parse_azure_uri, parse_gcs_uri,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use coalescer::{
-    BatchingBudget, current_batching_deadline, with_batching_budget,
-    DEFAULT_COALESCE_MS, DEFAULT_SERVER_COALESCE_MAX_MS, DEFAULT_SERVER_COALESCE_MS,
-    MAX_COALESCE_MAX_MS, MAX_COALESCE_MS, RANGE_COALESCE_MAX_MS_ENV, RANGE_COALESCE_MS_ENV,
+    BatchingBudget, DEFAULT_COALESCE_MS, DEFAULT_SERVER_COALESCE_MAX_MS,
+    DEFAULT_SERVER_COALESCE_MS, MAX_COALESCE_MAX_MS, MAX_COALESCE_MS, RANGE_COALESCE_MAX_MS_ENV,
+    RANGE_COALESCE_MS_ENV, current_batching_deadline, with_batching_budget,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use disk_cache::{DiskBlockCache, DiskCacheStats};
+pub use error::{UriFreshness, redact_urls_in_text};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use limiter::{
     AimdLimiter, AimdPermit, OriginLimiterPool, OriginPermitWaitSnapshot,
@@ -231,14 +229,21 @@ pub use limiter::{
     upstream_origin_key,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use s3::{AwsCredentials, CredentialError, DynamicCredsCache, S3Config, parse_s3_uri};
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use proj_grids::{GridRange, PROJ_CDN_BASE, ProjGridStore};
+pub use range_classify::{
+    PinPolicy, ReadDecision, ReadShape, ReadSpec, ResponseHead, ValidatorHeaders, classify_read,
+    matches_revalidation,
+};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use store::{CogSourceVersion, CogStore, CogStoreBuilder, InvalidatedSource, InvalidationDelta};
+pub use s3::{AwsCredentials, CredentialError, DynamicCredsCache, S3Config, parse_s3_uri};
 pub use store::{
-    CoarseBlockSample, ConditionalBytes, OpenedCog, fetch_cog_blocks_with_store,
-    ifd_has_alpha_or_mask, INITIAL_HEADER_FETCH_BYTES, open_cog_from_header, open_cog_with_store, pick_strided_coords,
+    CoarseBlockSample, ConditionalBytes, INITIAL_HEADER_FETCH_BYTES, OpenedCog,
+    fetch_cog_blocks_with_store, ifd_has_alpha_or_mask, open_cog_from_header, open_cog_with_store,
+    pick_strided_coords,
+};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use store::{
+    CogSourceVersion, CogStore, CogStoreBuilder, InvalidatedSource, InvalidationDelta,
 };
 pub use sync_map::SyncMap;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -255,7 +260,11 @@ pub mod cancellation;
 /// Return the active request probe or the inert standalone default.
 pub fn current_cancel_probe() -> cogzilla_rt::work::CancelProbe {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    { cancellation::current_probe() }
+    {
+        cancellation::current_probe()
+    }
     #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-    { Default::default() }
+    {
+        Default::default()
+    }
 }

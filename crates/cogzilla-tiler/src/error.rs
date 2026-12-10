@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 pub use cogzilla_io::ErrorKind;
 use cogzilla_io::IoError;
-use cogzilla_proj::ProjError;
+use cogzilla_proj::CrsError;
 use cogzilla_tms::TmsError;
 #[cfg(feature = "zarr")]
 use cogzilla_zarr::ZarrError;
@@ -15,7 +15,7 @@ pub enum TilerError {
     #[error("I/O error: {0}")]
     Io(IoError),
     #[error("projection error: {0}")]
-    Proj(#[from] ProjError),
+    Proj(#[from] CrsError),
     #[error("TMS / GeoBox error: {0}")]
     Tms(#[from] TmsError),
     #[cfg(feature = "zarr")]
@@ -56,6 +56,13 @@ impl From<IoError> for TilerError {
     }
 }
 
+/// An unsupported GeoTIFF CRS is a projection error.
+impl From<cogzilla_proj::GeoKeyError> for TilerError {
+    fn from(err: cogzilla_proj::GeoKeyError) -> Self {
+        Self::Proj(CrsError::from(err))
+    }
+}
+
 #[cfg(feature = "zarr")]
 impl From<ZarrError> for TilerError {
     fn from(err: ZarrError) -> Self {
@@ -69,12 +76,14 @@ impl From<ZarrError> for TilerError {
 #[cfg(any(feature = "zones", feature = "mosaic"))]
 impl From<cogzilla_catalog::CatalogError> for TilerError {
     fn from(err: cogzilla_catalog::CatalogError) -> Self {
+        #[cfg(feature = "parquet")]
+        if let cogzilla_catalog::CatalogError::Parquet(e) = &err
+            && let Some(w) = cogzilla_io::parquet_bridge::work_error(e)
+        {
+            return Self::Work(w);
+        }
         match err {
             cogzilla_catalog::CatalogError::Io(e) => e.into(),
-            #[cfg(feature = "parquet")]
-            cogzilla_catalog::CatalogError::Parquet(mini_parquet::ParquetError::Work(e)) => {
-                Self::Work(cogzilla_io::parquet_bridge::work_error(e))
-            }
             other => Self::Catalog(other),
         }
     }
@@ -170,7 +179,7 @@ impl TilerError {
             Self::Catalog(cogzilla_catalog::CatalogError::Io(io)) => io.is_fatal(),
             #[cfg(all(any(feature = "mosaic", feature = "zones"), feature = "parquet"))]
             Self::Catalog(cogzilla_catalog::CatalogError::Parquet(
-                mini_parquet::ParquetError::Work(_),
+                mini_parquet::ParquetError::Memory(_) | mini_parquet::ParquetError::Cancelled,
             )) => true,
             #[cfg(feature = "zarr")]
             Self::Zarr(
@@ -191,8 +200,8 @@ impl TilerError {
             Self::Shared(inner) => inner.is_work_busy(),
             #[cfg(all(any(feature = "mosaic", feature = "zones"), feature = "parquet"))]
             Self::Catalog(cogzilla_catalog::CatalogError::Parquet(
-                mini_parquet::ParquetError::Work(mini_parquet::work::WorkError::Busy { .. }),
-            )) => true,
+                mini_parquet::ParquetError::Memory(m),
+            )) if m.transient => true,
             #[cfg(feature = "zarr")]
             Self::Zarr(ZarrError::Work(cogzilla_rt::WorkError::Busy { .. })) => true,
             _ => false,

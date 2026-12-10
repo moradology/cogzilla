@@ -7,7 +7,7 @@
 
 use super::{Bands, BlockRef, GtgHeader, Window, bad};
 use crate::TilerError;
-use cogzilla_proj::GridLattice;
+use cogzilla_proj::grids::GridLattice;
 use cogzilla_tiff::PlanarConfig;
 use std::collections::HashMap;
 

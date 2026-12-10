@@ -99,7 +99,7 @@ pub(super) async fn shift_tile(
     epsg: u16,
     opts: ShiftOptions,
 ) -> Result<Bytes, TilerError> {
-    let crs = CrsModel::from_epsg(epsg)?;
+    let crs = CrsModel::from_epsg(u32::from(epsg))?;
     let (w, h) = (w as usize, h as usize);
     let points = pixel_lonlats(&crs, bbox, w, h);
     let Some(deltas) = engine.tiler.shift_grids().vertical_shift(elevation.heights, to, &points).await? else {

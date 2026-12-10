@@ -522,7 +522,7 @@ fn eval_zarr_plane_with_halo<'a>(
 
     let rgba_plane = |mut rgba: Vec<u8>| {
         if let Some(ref cf) = spec.color_formula {
-            cf.apply_buffer_in_place(&mut rgba, 4);
+            cf.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
         }
         ZarrEvaluatedPlane::Rgba(rgba)
     };
@@ -549,9 +549,9 @@ fn eval_zarr_plane_with_halo<'a>(
             let cmap = if opts.colormap_explicit {
                 opts.colormap
             } else {
-                ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
+                cogzilla_kernel::parse_catalog_name("terrain").unwrap_or(ColormapName::Viridis)
             };
-            let lut_rgb = &cmap.lut().rgb;
+            let lut_rgb = cmap.lut().rgb();
             let (dx_m, dy_m) = if alg.uses_horizon_lighting() {
                 let g = crate::algorithms::ResolvedDemGrid::from_bbox_epsg(
                     alg,
@@ -623,7 +623,7 @@ fn eval_zarr_plane_with_halo<'a>(
             plane: base_plane,
             default_rescale: opts.complex_mode.map_or(default_rescale, |cm| cm.default_rescale()),
             default_cmap: (opts.complex_mode == Some(ComplexMode::Phase)).then(|| {
-                ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis)
+                cogzilla_kernel::parse_catalog_name("twilight").unwrap_or(ColormapName::Viridis)
             }),
         },
     }

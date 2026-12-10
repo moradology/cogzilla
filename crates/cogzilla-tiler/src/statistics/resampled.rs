@@ -47,7 +47,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     } = *p;
     let full = cog.index.full_res();
     let read_bands: Vec<u16> = if let Some(exprs) = &opts.expressions {
-        let mut used: Vec<u16> = exprs.iter().flat_map(|(_, prog)| prog.used_bands.iter().copied()).collect();
+        let mut used: Vec<u16> = exprs.iter().flat_map(|(_, prog)| crate::ExprProgram::used_bands_of(prog)).collect();
         used.sort_unstable();
         used.dedup();
         used
@@ -57,7 +57,10 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     if read_bands.is_empty() {
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }
-    let bbox = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
+    let bbox = crs
+        .wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height)
+        .to_unwrapped_bounds()
+        .to_array();
     let request = RenderStyle::MultiBand { bands_1based: read_bands.clone() };
     let wide_source = full.sample_type.needs_f64();
     let sample_bytes = if wide_source { 8 } else { 4 };
@@ -137,18 +140,19 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
                 offset: 0.0,
                 nodata_override: None,
                 description: desc,
-                opts: &opts.core(),
+                opts: &opts,
                 dtype: Some(opts.hist_dtype.unwrap_or(dtype)),
             })
         };
         let floats = |values: Vec<f32>| {
-            BandStatsAcc::Floats(values.into_iter().filter(|v| v.is_finite()).collect())
+            BandStatsAcc::from_f32_values(values.into_iter().filter(|v| v.is_finite()).collect())
         };
         let mut out = serde_json::Map::new();
         if let Some(exprs) = &opts.expressions {
             let slot = |b: u16| read_bands.iter().position(|&r| r == b);
             for (i, (expr_str, prog)) in exprs.iter().enumerate() {
                 probe.check()?;
+                let prog = &crate::ExprProgram::from(prog.clone());
                 let width = prog.used_bands.iter().copied().max().unwrap_or(1) as usize;
                 let mut px = vec![f32::NAN; width];
                 let allow_nan = prog.contains_where();
@@ -172,7 +176,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
                 probe.check()?;
                 let name = format!("b{b}");
                 let vals = plane.chunks_exact(sample_bytes).map(|c| value(c, so)).filter(|v| v.is_finite());
-                let val = finish(BandStatsAcc::Floats64(vals.collect()), &name, band_dtype);
+                let val = finish(BandStatsAcc::from_f64_values(vals.collect()), &name, band_dtype);
                 out.insert(name, val);
             }
         } else {

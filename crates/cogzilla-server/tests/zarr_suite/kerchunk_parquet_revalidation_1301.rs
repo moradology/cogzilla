@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mini_parquet::CompressionCodec;
-use mini_parquet::writer::{
+use cogzilla_catalog::parquet_fixture::writer::{
     ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
 };
 use cogzilla_server::engine::TileEngine;

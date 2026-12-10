@@ -61,10 +61,11 @@ fn unsupported_crs_cog_metadata_outcomes_are_explicit() {
     let cog = synthetic_cog(
         9002,
         true,
-        GeoKeys {
-            model_type: Some(1),
-            projected_cs_type: Some(65000),
-            ..GeoKeys::default()
+        {
+            let mut gk = GeoKeys::default();
+            gk.model_type = Some(1);
+            gk.projected_cs_type = Some(65000);
+            gk
         },
     );
     let ortho = crate::ortho::OrthoOptions::default();

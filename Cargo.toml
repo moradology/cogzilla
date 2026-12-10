@@ -156,7 +156,7 @@ cogzilla-tms = { version = "0.15.0", path = "crates/cogzilla-tms" }
 cogzilla-kernel = { version = "0.15.0", path = "crates/cogzilla-kernel", default-features = false }
 cogzilla-gpu = { version = "0.15.0", path = "crates/cogzilla-gpu" }
 cogzilla-io = { version = "0.15.0", path = "crates/cogzilla-io", default-features = false }
-mini-parquet = { git = "ssh://git@github.com/moradology/mini-parquet.git", branch = "main", default-features = false }
+mini-parquet = { git = "ssh://git@github.com/moradology/mini-parquet.git", branch = "main", default-features = false, features = ["snappy", "gzip", "zstd", "geoparquet"] }
 cogzilla-zarr = { version = "0.15.0", path = "crates/cogzilla-zarr", default-features = false }
 cogzilla-zonal = { version = "0.15.0", path = "crates/cogzilla-zonal", default-features = false }
 cogzilla-pmtiles = { version = "0.15.0", path = "crates/cogzilla-pmtiles", default-features = false }

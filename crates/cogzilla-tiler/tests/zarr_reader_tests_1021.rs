@@ -13,7 +13,8 @@
 #![cfg(feature = "zarr")]
 
 use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat};
+use cogzilla_kernel::{ColormapName, OutputFormat};
+use cogzilla_tiler::ExprProgram;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 #[cfg(feature = "zonal")]
@@ -123,7 +124,7 @@ async fn zarr_v2_open_info_windowed_read_and_band_selection() {
     assert_eq!(info.bounds_wgs84, [0.0, 0.0, 4.0, 4.0]);
 
     // Full-extent read
-    let full_box = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4)
+    let full_box = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4)
         .expect("full geobox");
     let full_buf = reader
         .read(&full_box, &ReadOpts::default())
@@ -137,7 +138,7 @@ async fn zarr_v2_open_info_windowed_read_and_band_selection() {
     }
 
     // Spatial sub-windowing: top-right 2x2 quadrant ([2.0, 2.0, 4.0, 4.0]) -> rows 0..2, cols 2..4
-    let sub_box = GeoBox::from_bbox([2.0, 2.0, 4.0, 4.0], CrsModel::Geographic, 2, 2)
+    let sub_box = GeoBox::from_bbox([2.0, 2.0, 4.0, 4.0], CrsModel::WGS84, 2, 2)
         .expect("sub geobox");
     let sub_buf = reader
         .read(
@@ -199,7 +200,7 @@ async fn zarr_v3_open_info_read_point_and_statistics() {
     assert_eq!(info.sample_type, SampleType::Float32);
     assert_eq!(info.bounds_wgs84, [-120.5, 31.5, -116.5, 35.5]);
 
-    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 4, 4)
+    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 4, 4)
         .expect("v3 geobox");
     let buf = reader
         .read(&geobox, &ReadOpts::default())
@@ -245,7 +246,7 @@ async fn zarr_render_png_raw_f32_and_format_validation() {
         )
         .await
         .expect("open v2 zarr");
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4)
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4)
         .expect("geobox");
 
     // 1. Render PNG
@@ -435,7 +436,7 @@ async fn zarr_3d_temporal_and_coordinate_slicing() {
     let mem = MemoryByteStore::new();
     insert_v2_3d_temporal_store(&mem, "mem://v2_cube.zarr");
     let ctx = TilerContext::new(mem, 4 * 1024 * 1024);
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4)
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4)
         .expect("geobox");
 
     // 1. Coordinate slicing via ISO-8601 `sel` ("time=2024-01-03" -> t=2 -> value 30.0)
@@ -582,7 +583,7 @@ async fn zarr_error_handling_missing_store_invalid_variable_group_and_oob_read()
         )
         .await
         .expect("open valid store");
-    let oob_box = GeoBox::from_bbox([100.0, 50.0, 104.0, 54.0], CrsModel::Geographic, 4, 4)
+    let oob_box = GeoBox::from_bbox([100.0, 50.0, 104.0, 54.0], CrsModel::WGS84, 4, 4)
         .expect("oob geobox");
     let oob_buf = reader
         .read(&oob_box, &ReadOpts::default())
@@ -719,14 +720,14 @@ async fn zarr_render_tile_raster_honors_spec_expr_even_when_opts_flag_is_false()
     };
     let spec_plain = cogzilla_tiler::ZarrRenderSpec::default();
     let bounds = [0.0, 0.0, 4.0, 4.0];
-    let coord = cogzilla_proj::TileCoord { z: 0, x: 0, y: 0 };
+    let coord = cogzilla_proj::TileCoord::new(0, 0, 0);
 
     let plain_256 = reader
         .render_tile_raster(
             "WorldCRS84Quad",
             4326,
             coord,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             bounds,
             256,
             256,
@@ -743,7 +744,7 @@ async fn zarr_render_tile_raster_honors_spec_expr_even_when_opts_flag_is_false()
             "WorldCRS84Quad",
             4326,
             coord,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             bounds,
             256,
             256,
@@ -779,7 +780,7 @@ async fn zarr_render_raw_f32_terrain_rgb_dem_nan_and_oob_parity() {
         )
         .await
         .expect("open v2 store");
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4)
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4)
         .expect("geobox");
 
     // 1. TerrainRgb (Terrarium) + RawF32 -> 3 * 4 * 4 * 4 = 192 LE f32 bytes (not 48 u8 bytes).
@@ -861,7 +862,7 @@ async fn zarr_render_raw_f32_terrain_rgb_dem_nan_and_oob_parity() {
     );
 
     // 3. Disjoint GeoBox on RawF32 returns OutOfBounds (parity with PNG/GeoTIFF).
-    let oob_geobox = GeoBox::from_bbox([100.0, 10.0, 104.0, 14.0], CrsModel::Geographic, 4, 4)
+    let oob_geobox = GeoBox::from_bbox([100.0, 10.0, 104.0, 14.0], CrsModel::WGS84, 4, 4)
         .expect("oob geobox");
     let raw_plan = RenderPlan::new(
         RenderStyle::SingleBand {

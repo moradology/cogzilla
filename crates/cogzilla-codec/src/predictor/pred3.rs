@@ -496,7 +496,8 @@ where
                 let dst = &mut slab[y * w..(y + 1) * w];
                 let mut s = *stat;
                 for (x, out) in dst.iter_mut().enumerate() {
-                    let (v, is_nd) = check(from_planes(row, samples_per_row, x * bands_in_tile + b));
+                    let (v, is_nd) =
+                        check(from_planes(row, samples_per_row, x * bands_in_tile + b));
                     *out = v;
                     s.record(v, is_nd);
                 }
@@ -532,7 +533,14 @@ pub fn reconstruct_f16(
 ) -> Result<Vec<DecodedBand>, CodecError> {
     let is_fp = match predictor {
         crate::Predictor::None => {
-            return reconstruct_f16_uncompressed(raw, tile_w, tile_h, bands_in_tile, byte_order, nodata);
+            return reconstruct_f16_uncompressed(
+                raw,
+                tile_w,
+                tile_h,
+                bands_in_tile,
+                byte_order,
+                nodata,
+            );
         }
         crate::Predictor::FloatingPoint => true,
         crate::Predictor::HorizontalInt => false,
@@ -587,7 +595,14 @@ pub fn reconstruct_f64(
 ) -> Result<Vec<DecodedBand>, CodecError> {
     let is_fp = match predictor {
         crate::Predictor::None => {
-            return reconstruct_f64_uncompressed(raw, tile_w, tile_h, bands_in_tile, byte_order, nodata);
+            return reconstruct_f64_uncompressed(
+                raw,
+                tile_w,
+                tile_h,
+                bands_in_tile,
+                byte_order,
+                nodata,
+            );
         }
         crate::Predictor::FloatingPoint => true,
         crate::Predictor::HorizontalInt => false,
@@ -642,7 +657,12 @@ trait ComplexFloatSample: Copy {
     fn read_word(chunk: Self::Chunk, bo: ByteOrder, horizontal: bool) -> Self::Word;
     fn add_words(a: Self::Word, b: Self::Word) -> Self::Word;
     fn components(word: Self::Word) -> (Self, Self);
-    fn check(re: Self, im: Self, nodata: Option<Self>, stat: &mut BandStatAcc<Self>) -> (Self, Self);
+    fn check(
+        re: Self,
+        im: Self,
+        nodata: Option<Self>,
+        stat: &mut BandStatAcc<Self>,
+    ) -> (Self, Self);
     fn into_band_data(re: Self::Slab, im: Self::Slab) -> BandData;
     fn finalize_stat(stat: BandStatAcc<Self>) -> crate::slab::BlockStats;
 }
@@ -792,9 +812,7 @@ fn reconstruct_complex_float_typed<S: ComplexFloatSample>(
     let (buf_mut, active_len) = match predictor {
         crate::Predictor::FloatingPoint => {
             let b = raw_mut.ok_or_else(|| {
-                CodecError::Unsupported(
-                    "Predictor::FloatingPoint requires a mutable buffer".into(),
-                )
+                CodecError::Unsupported("Predictor::FloatingPoint requires a mutable buffer".into())
             })?;
             let len = b.len();
             (Some(b), len)
@@ -811,12 +829,10 @@ fn reconstruct_complex_float_typed<S: ComplexFloatSample>(
             expected: usize::MAX,
             got: active_len,
         })?;
-    let samples_per_row = w
-        .checked_mul(comp_stride)
-        .ok_or(CodecError::SizeMismatch {
-            expected: usize::MAX,
-            got: active_len,
-        })?;
+    let samples_per_row = w.checked_mul(comp_stride).ok_or(CodecError::SizeMismatch {
+        expected: usize::MAX,
+        got: active_len,
+    })?;
 
     let finite_nodata = S::nodata_from_f64(nodata_f64);
     let mut re_slabs: Vec<S::Slab> = (0..bands_in_tile).map(|_| S::new_slab(pixels)).collect();
@@ -964,9 +980,17 @@ fn encode_predictor3_le(
             "encode_predictor3: bands_in_tile must be >= 1".into(),
         ));
     }
+    let Some(width) = tiff_predictor::FloatWidth::from_bytes(bytes_per_sample) else {
+        return Err(CodecError::Unsupported(format!(
+            "encode_predictor3: unsupported float width {bytes_per_sample}"
+        )));
+    };
     validate_tile_buf(buf.len(), tile_w, tile_h, bands_in_tile, bytes_per_sample)?;
-    let layout = tiff_predictor::TileLayout::new(tile_w as usize, tile_h as usize, bands_in_tile);
-    tiff_predictor::predictor3::encode_in_place(buf, layout, bytes_per_sample)
+    let layout = tiff_predictor::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile)
+        .map_err(|e| CodecError::Unsupported(format!("encode_predictor3: {e}")))?;
+    // One scanline of scratch, reused across rows by the encoder.
+    let mut scratch = vec![0u8; tiff_predictor::predictor3::scratch_len(layout, width)];
+    tiff_predictor::predictor3::encode_chunky_in_place(buf, layout, width, &mut scratch)
         .map_err(|e| CodecError::Unsupported(format!("encode_predictor3: {e}")))
 }
 

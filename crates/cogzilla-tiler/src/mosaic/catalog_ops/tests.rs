@@ -1,5 +1,5 @@
 use super::*;
-use mini_parquet::fixture::{FixtureSchema, ParquetFixtureBuilder};
+use cogzilla_catalog::parquet_fixture::{FixtureSchema, ParquetFixtureBuilder};
 use mini_parquet::{PhysicalType, Repetition};
 
 #[cfg(feature = "parquet")]

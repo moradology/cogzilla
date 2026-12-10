@@ -84,7 +84,7 @@ fn terrain_tile(rt: &tokio::runtime::Runtime) {
     // WorldCRS84Quad z=9 tiles inside the DEM.
     for grid_size in [65u32, 257] {
         let req = TerrainTileRequest {
-            tile: TileCoord { z: 9, x: 532, y: 125 },
+            tile: TileCoord::new(9, 532, 125),
             grid_size,
             max_error: 1.0,
             bands: &bands,
@@ -102,13 +102,13 @@ fn terrain_tile(rt: &tokio::runtime::Runtime) {
 fn vector_fields() {
     // A 256² WebMercator tile around 65°N, 20°W.
     let bbox = [-2_504_688.5, 9_391_357.6, -1_878_516.4, 10_017_529.7];
-    let tile = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 256, 256).unwrap();
+    let tile = GeoBox::from_bbox(bbox, CrsModel::WEB_MERCATOR, 256, 256).unwrap();
     let cases: [(&str, VectorAlgorithm, CrsModel, UvFrame); 7] = [
-        ("wind_barbs", VectorAlgorithm::WindBarbs, CrsModel::Geographic, UvFrame::Auto),
-        ("quiver", VectorAlgorithm::Quiver, CrsModel::Geographic, UvFrame::Auto),
-        ("wind_png", VectorAlgorithm::WindPng, CrsModel::Geographic, UvFrame::Auto),
-        ("vorticity", VectorAlgorithm::Vorticity, CrsModel::Geographic, UvFrame::Auto),
-        ("shear_strain", VectorAlgorithm::ShearStrain, CrsModel::Geographic, UvFrame::Auto),
+        ("wind_barbs", VectorAlgorithm::WindBarbs, CrsModel::WGS84, UvFrame::Auto),
+        ("quiver", VectorAlgorithm::Quiver, CrsModel::WGS84, UvFrame::Auto),
+        ("wind_png", VectorAlgorithm::WindPng, CrsModel::WGS84, UvFrame::Auto),
+        ("vorticity", VectorAlgorithm::Vorticity, CrsModel::WGS84, UvFrame::Auto),
+        ("shear_strain", VectorAlgorithm::ShearStrain, CrsModel::WGS84, UvFrame::Auto),
         ("wind_barbs grid-relative EPSG:3413", VectorAlgorithm::WindBarbs, CrsModel::from_epsg(3413).unwrap(), UvFrame::Grid),
         ("wind_png grid-relative EPSG:3413", VectorAlgorithm::WindPng, CrsModel::from_epsg(3413).unwrap(), UvFrame::Grid),
     ];

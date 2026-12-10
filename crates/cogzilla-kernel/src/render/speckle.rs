@@ -186,8 +186,7 @@ fn sw_tri_stats(
         }
     }
     if y_b <= y1i {
-        let (bs, bq, bn) =
-            rect_stats(sat_sum, sat_sq, sat_cnt, stride, x0, y_b as usize, x1, y1);
+        let (bs, bq, bn) = rect_stats(sat_sum, sat_sq, sat_cnt, stride, x0, y_b as usize, x1, y1);
         s += bs;
         q += bq;
         n += bn;
@@ -226,8 +225,16 @@ fn nw_tri_stats(
     let mut n = 0u32;
 
     if y0i < y_a {
-        let (ts, tq, tn) =
-            rect_stats(sat_sum, sat_sq, sat_cnt, stride, x0, y0, x1, (y_a - 1) as usize);
+        let (ts, tq, tn) = rect_stats(
+            sat_sum,
+            sat_sq,
+            sat_cnt,
+            stride,
+            x0,
+            y0,
+            x1,
+            (y_a - 1) as usize,
+        );
         s += ts;
         q += tq;
         n += tn;
@@ -297,7 +304,11 @@ fn eval_refined_lee_pixel(z: f64, sx: usize, sy: usize, ctx: &RefinedLeeCtx<'_>)
     let max_yi = max_sy as isize;
 
     let (full_s, full_q, full_n) = rect_stats(sat_sum, sat_sq, sat_cnt, stride, x0, y0, x1, y1);
-    let fallback_mean = if full_n > 0 { full_s / (full_n as f64) } else { z - mu0 };
+    let fallback_mean = if full_n > 0 {
+        full_s / (full_n as f64)
+    } else {
+        z - mu0
+    };
 
     let mut m = [[fallback_mean; 3]; 3];
     for (ri, dr) in (-1isize..=1).enumerate() {
@@ -507,12 +518,9 @@ fn filter_sat_into<T: Copy>(
                     sc.diag_sw_sq[cur_row + col] = sc.diag_sw_sq[prev_row + col - 1] + row_q;
                     sc.diag_sw_cnt[cur_row + col] = sc.diag_sw_cnt[prev_row + col - 1] + row_c;
                     let nw_prev_col = (col + 1).min(pad_w);
-                    sc.diag_nw_sum[cur_row + col] =
-                        sc.diag_nw_sum[prev_row + nw_prev_col] + row_s;
-                    sc.diag_nw_sq[cur_row + col] =
-                        sc.diag_nw_sq[prev_row + nw_prev_col] + row_q;
-                    sc.diag_nw_cnt[cur_row + col] =
-                        sc.diag_nw_cnt[prev_row + nw_prev_col] + row_c;
+                    sc.diag_nw_sum[cur_row + col] = sc.diag_nw_sum[prev_row + nw_prev_col] + row_s;
+                    sc.diag_nw_sq[cur_row + col] = sc.diag_nw_sq[prev_row + nw_prev_col] + row_q;
+                    sc.diag_nw_cnt[cur_row + col] = sc.diag_nw_cnt[prev_row + nw_prev_col] + row_c;
                 }
             }
         }
@@ -667,7 +675,12 @@ pub fn speckle_filter_plane(
 
 /// Apply O(1)/px speckle filtering directly on an unpadded `w x h` plane (clamping window
 /// rectangles along raster borders).
-pub fn speckle_filter_unpadded(plane: &[f32], w: usize, h: usize, alg: SpeckleAlgorithm) -> Vec<f32> {
+pub fn speckle_filter_unpadded(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    alg: SpeckleAlgorithm,
+) -> Vec<f32> {
     let Some(nout) = w.checked_mul(h) else {
         return Vec::new();
     };
@@ -772,11 +785,21 @@ fn encode_rgb_planes<const N: usize>(
                     if r.is_nan() && g.is_nan() && b.is_nan() {
                         row_rgba[off..off + 4].fill(0);
                     } else {
-                        row_rgba[off] = if r.is_nan() { 0 } else { rescale_u8(r, inv[0], mins[0]) };
-                        row_rgba[off + 1] =
-                            if g.is_nan() { 0 } else { rescale_u8(g, inv[1], mins[1]) };
-                        row_rgba[off + 2] =
-                            if b.is_nan() { 0 } else { rescale_u8(b, inv[2], mins[2]) };
+                        row_rgba[off] = if r.is_nan() {
+                            0
+                        } else {
+                            rescale_u8(r, inv[0], mins[0])
+                        };
+                        row_rgba[off + 1] = if g.is_nan() {
+                            0
+                        } else {
+                            rescale_u8(g, inv[1], mins[1])
+                        };
+                        row_rgba[off + 2] = if b.is_nan() {
+                            0
+                        } else {
+                            rescale_u8(b, inv[2], mins[2])
+                        };
                         row_rgba[off + 3] = 255;
                     }
                 }
@@ -826,8 +849,16 @@ pub fn apply_speckle_post_planes(
             let mut g = Vec::with_capacity(npix);
             let mut b = Vec::with_capacity(npix);
             for (&vv, &vh) in planes[0].iter().zip(&planes[1]) {
-                let vv_db = if already_db { vv } else { fast_db_from_power(vv) };
-                let vh_db = if already_db { vh } else { fast_db_from_power(vh) };
+                let vv_db = if already_db {
+                    vv
+                } else {
+                    fast_db_from_power(vv)
+                };
+                let vh_db = if already_db {
+                    vh
+                } else {
+                    fast_db_from_power(vh)
+                };
                 r.push(vv_db);
                 g.push(vh_db);
                 b.push(vv_db - vh_db);
@@ -867,11 +898,12 @@ pub fn render_speckle_tile<const N: usize>(
     rgb_style: Option<&RgbStyle>,
 ) -> Bytes {
     if srcs.is_empty() || srcs.iter().all(|s| s.all_nodata()) {
-        let out_bands = if matches!(post, Some(SpectralExpr::SarRgb)) || (post.is_none() && srcs.len() >= 3) {
-            3
-        } else {
-            1
-        };
+        let out_bands =
+            if matches!(post, Some(SpectralExpr::SarRgb)) || (post.is_none() && srcs.len() >= 3) {
+                3
+            } else {
+                1
+            };
         return empty_tile_bytes(N as u32, single_style.format, out_bands);
     }
 
@@ -897,7 +929,12 @@ pub fn render_speckle_tile<const N: usize>(
     }
 
     let fmt = rgb_style.map_or(single_style.format, |s| s.format);
-    if outputs.len() >= 3 && !matches!(fmt, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64) {
+    if outputs.len() >= 3
+        && !matches!(
+            fmt,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+        )
+    {
         let fallback_style = RgbStyle {
             rescale_min: [single_style.rescale_min; 3],
             rescale_max: [single_style.rescale_max; 3],

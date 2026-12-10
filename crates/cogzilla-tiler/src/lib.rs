@@ -45,7 +45,7 @@
 //! | Open and render raster/terrain PMTiles archives | `pmtiles` *(requires `pmtiles`)* |
 //! | Query supported raster/DEM algorithms & params | [`algorithms`], [`algorithm_math`], [`ALGORITHMS`], [`AlgorithmId`], [`array_type`] |
 //! | CRS/bbox reprojection & tile intersection | [`geo`] |
-//! | Orthorectify RPC scenes & extract vectors | [`ortho`], [`OrthoOptions`], [`vector`], [`contours`], [`ContourExtractSpec`], [`march_isobands`], [`polygonize_grid`] |
+//! | Orthorectify RPC scenes & extract vectors | [`ortho`], [`OrthoOptions`], [`vector`], [`contours`], [`ContourExtractSpec`], [`ContourGrid`] |
 //!
 //! # Feature Flags
 //!
@@ -110,7 +110,7 @@
 //! let ctx = Arc::new(TilerContext::from_cog_store(store));
 //! let reader = CogReader::open(ctx, "https://example.com/scene.tif").await?;
 //! let info = reader.info();
-//! let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 256, 256).unwrap();
+//! let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 256, 256).unwrap();
 //! let buf = reader.read(&geobox, &ReadOpts::default()).await?;
 //! println!("read {} bands ({}x{})", buf.bands(), buf.width(), buf.height());
 //! let tile = reader.render(&geobox, &RenderPlan::default()).await?;
@@ -148,6 +148,10 @@ pub(crate) mod gpu_impl;
 pub(crate) mod gpu_zonal;
 pub(crate) mod options;
 pub(crate) mod reader;
+#[cfg(feature = "expr-vm")]
+mod expr_program;
+#[cfg(feature = "vector")]
+pub mod vector_grid;
 pub(crate) mod shims;
 pub(crate) mod work;
 #[cfg(feature = "zonal")]
@@ -237,7 +241,7 @@ pub use serde_json::Value as JsonValue;
 #[cfg(all(feature = "mosaic", feature = "parquet", feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_catalog::{
     GeoparquetCatalog, GeoparquetOptions, SceneExtent, decoded_column_to_row_values_with_dt,
-    is_geoparquet_catalog_uri, query_geoparquet_extents,
+    is_geoparquet_catalog_uri, is_geoparquet_path, query_geoparquet_extents,
 };
 #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_catalog::load_catalog_json_file;
@@ -289,15 +293,15 @@ pub use cogzilla_codec::{CodecError, compress_brotli, compress_gzip, decode_png_
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::{PixelSelectionError, Selected, Selection};
 #[cfg(feature = "expr-vm")]
-pub use cogzilla_kernel::point_expr::Program as PointExprProgram;
+pub use cogzilla_kernel::point_expr::NumexprProgram as PointExprProgram;
 pub use cogzilla_kernel::{
     empty_terrain_tile_bytes, empty_tile_bytes, encode_npy_typed_f64,
     wrap_raw_f32_as_npy_with_mask,
 };
 #[cfg(feature = "vector")]
-pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
+pub use crate::vector_grid::ContourGrid;
 pub use cogzilla_kernel::{
-    ColorFormula, Colormap2dName, ColormapName, ColormapSpace, CustomColormap, DemAlgorithm, LuptonParams,
+    ColorFormula, Colormap2dName, ColormapName, ColormapSpace, CustomColormap, CustomColormapLookup, DemAlgorithm, LuptonParams,
     render_legend_png, UvFrame, VectorAlgorithm, DEFAULT_WIND_PNG_RANGE, compute_kinematics,
     pack_wind_png_rgba, rotate_uv_grid_to_earth, rotate_uv_grid_to_earth_sin_cos,
     GlyphKind, GlyphStyle, GlyphVector, SpeedUnits, render_wind_glyphs, GLYPH_SPACING_RANGE,
@@ -307,9 +311,11 @@ pub use crate::shims::{ExprProgram, GeoTiffWriteOptions};
 
 /// Whether this build encodes JPEG-XL (`jxl-encode` feature on a non-`wasm32` target).
 pub const JXL_ENCODE_ENABLED: bool = cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32")));
-pub use cogzilla_proj::mercator::lonlat_deg_to_mercator;
-pub use cogzilla_proj::{mercator_to_lonlat_deg, normalize_geographic_lon, tile_bounds_3857};
-pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, VerticalDatum, WEB_MERCATOR_MAX_LAT};
+pub use cogzilla_proj::lonlat_deg_to_mercator;
+pub use cogzilla_proj::{Bounds, mercator_to_lonlat_deg, normalize_geographic_lon, tile_bounds_3857};
+pub use cogzilla_proj::{CrsModel, LonSpan, CrsError, TileCoord, WEB_MERCATOR_MAX_LAT};
+pub use cogzilla_raster::Crs;
+pub use crate::vertical::VerticalDatum;
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodeMask, DecodedTile, OpennessKind,
     PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,

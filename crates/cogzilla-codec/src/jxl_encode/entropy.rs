@@ -84,7 +84,11 @@ pub(super) fn encode_hybrid_uint(cfg: IntegerConfig, val: u32) -> (u32, u32, u32
     (token, rest_bits, nbits)
 }
 
-pub(super) fn write_integer_config(bw: &mut LsbBitWriter, cfg: IntegerConfig, log_alphabet_size: u32) {
+pub(super) fn write_integer_config(
+    bw: &mut LsbBitWriter,
+    cfg: IntegerConfig,
+    log_alphabet_size: u32,
+) {
     let split_bits = add_log2_ceil(log_alphabet_size);
     bw.write_bits(cfg.split_exponent, split_bits);
     if cfg.split_exponent != log_alphabet_size {
@@ -252,8 +256,15 @@ pub(super) fn encode_data_entropy_stream(
     };
 
     enum LzOp {
-        Lit { cluster: u8, val: u32 },
-        Copy { cluster: u8, len: u32, dist_sym: u32 },
+        Lit {
+            cluster: u8,
+            val: u32,
+        },
+        Copy {
+            cluster: u8,
+            len: u32,
+            dist_sym: u32,
+        },
     }
 
     let mut match_saved_items = 0usize;
@@ -320,8 +331,7 @@ pub(super) fn encode_data_entropy_stream(
         // Bounded strided sample (`<= 4096` items per cluster) to select per-cluster IntegerConfig
         // without allocating full-tile duplicate vectors.
         let stride = (seq.len() / 8192).max(1);
-        let mut sampled_vals: Vec<Vec<u32>> =
-            vec![Vec::with_capacity(2048); num_data_clusters];
+        let mut sampled_vals: Vec<Vec<u32>> = vec![Vec::with_capacity(2048); num_data_clusters];
         for &(c, v) in seq.iter().step_by(stride) {
             let bucket = &mut sampled_vals[c as usize];
             if bucket.len() < 4096 {
@@ -399,10 +409,7 @@ pub(super) fn encode_data_entropy_stream(
 
     // Write Lz77::Enabled header
     bw.write_bool(true);
-    bw.write_u32(
-        LZ77_MIN_SYMBOL,
-        [(224, 0), (512, 0), (4096, 0), (8, 15)],
-    );
+    bw.write_u32(LZ77_MIN_SYMBOL, [(224, 0), (512, 0), (4096, 0), (8, 15)]);
     bw.write_u32(LZ77_MIN_LENGTH, [(3, 0), (4, 0), (5, 2), (9, 8)]);
     write_integer_config(bw, lz_len_conf, 8);
 
@@ -481,13 +488,12 @@ pub(super) fn write_decoder_inner_and_tokens(
                 .enumerate()
                 .filter_map(|(s, &cnt)| (cnt > 0).then_some((cnt, s as u16)))
                 .collect();
-            let alpha_sz = if active_syms.is_empty()
-                || (active_syms.len() == 1 && active_syms[0].1 == 0)
-            {
-                1u32
-            } else {
-                u32::from(max_sym_per_cluster[c] as u16) + 1
-            };
+            let alpha_sz =
+                if active_syms.is_empty() || (active_syms.len() == 1 && active_syms[0].1 == 0) {
+                    1u32
+                } else {
+                    u32::from(max_sym_per_cluster[c] as u16) + 1
+                };
             alphabet_sizes[c] = alpha_sz;
             if alpha_sz == 1 {
                 bw.write_bool(false);
@@ -668,7 +674,11 @@ pub(super) fn write_decoder_inner_and_tokens(
     }
 }
 
-pub(super) fn normalize_ans_counts(counts: &[u32; 256], max_sym: usize, table_size: usize) -> Vec<u16> {
+pub(super) fn normalize_ans_counts(
+    counts: &[u32; 256],
+    max_sym: usize,
+    table_size: usize,
+) -> Vec<u16> {
     let mut dist = vec![0u16; table_size];
     let slice = &counts[..=max_sym];
     let total: u64 = slice.iter().map(|&c| u64::from(c)).sum();
@@ -865,7 +875,12 @@ pub(super) fn write_ans_histogram(bw: &mut LsbBitWriter, dist: &[u16], min_alpha
     let mut rle_skip = vec![false; alphabet_size];
     let mut idx = 0usize;
     while idx < alphabet_size {
-        if codes[idx] == 0 && idx > 0 && codes[idx - 1] == 0 && !rle_skip[idx - 1] && idx != omit_pos + 1 {
+        if codes[idx] == 0
+            && idx > 0
+            && codes[idx - 1] == 0
+            && !rle_skip[idx - 1]
+            && idx != omit_pos + 1
+        {
             let mut run = 0usize;
             while idx + run < alphabet_size && codes[idx + run] == 0 && idx + run != omit_pos {
                 run += 1;

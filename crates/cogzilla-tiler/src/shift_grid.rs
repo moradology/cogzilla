@@ -6,7 +6,8 @@
 //! [`cogzilla_io::ProjGridStore`]. With the network off nothing here issues a request.
 
 use crate::TilerError;
-use cogzilla_proj::{CrsModel, GeoKeys, GeoidGrid, ProjError, ShiftGrid};
+use cogzilla_proj::grids::{DatumCode, GeoidGrid, GridLattice, ShiftGrid};
+use cogzilla_proj::{CrsError, CrsModel, DatumBridge, GeoKeys, GridFallback};
 use cogzilla_tiff::{GridIfd, IfdMeta, PlanarConfig, SampleType};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -322,7 +323,7 @@ impl GtgHeader {
         want_geoid: bool,
         build: impl Fn(&GridIfd, Window, Bands, Vec<Vec<f64>>) -> Option<G>,
         cell: impl Fn(&G) -> f64,
-        nest: impl FnOnce(G, Vec<G>) -> G,
+        nest: impl FnOnce(G, Vec<G>) -> Result<G, TilerError>,
     ) -> Result<Option<G>, TilerError> {
         if !want_geoid {
             self.check_target_crs()?;
@@ -359,7 +360,21 @@ impl GtgHeader {
             .max_by(|a, b| cell(a.1).total_cmp(&cell(b.1)))
             .map_or(0, |(i, _)| i);
         let root_grid = built.swap_remove(root);
-        Ok(Some(nest(root_grid, built)))
+        Ok(Some(nest(root_grid, built)?))
+    }
+
+    /// The geodetic datum the grid shifts from, from the file's `source_crs_epsg_code`
+    /// metadata or its `GeographicTypeGeoKey` (PROJ GTG convention).
+    pub fn source_datum(&self) -> Option<DatumCode> {
+        let base = self.base();
+        let from_metadata = base
+            .gdal_metadata
+            .as_deref()
+            .and_then(|xml| dataset_item(xml, "source_crs_epsg_code"))
+            .and_then(|code| code.trim().parse::<u32>().ok());
+        from_metadata
+            .or_else(|| base.index.geo_keys.geographic_type.map(u32::from))
+            .and_then(DatumCode::of_crs_epsg)
     }
 
     /// Geometry `(west, north, step_lon, step_lat, width, height, pixel_is_point)` of a window.
@@ -380,29 +395,41 @@ impl GtgHeader {
     }
 
     /// Horizontal shift grid (with subgrids) over `bbox`, or the whole file when `None`.
-    pub fn horizontal(&self, bbox: Option<LonLatBox>, blocks: &Blocks<'_>) -> Result<Option<ShiftGrid>, TilerError> {
+    ///
+    /// `source_datum` is the datum the grid is registered for; when `None` it comes from the
+    /// file ([`Self::source_datum`]), and a file without one is refused.
+    pub fn horizontal(
+        &self,
+        bbox: Option<LonLatBox>,
+        blocks: &Blocks<'_>,
+        source_datum: Option<DatumCode>,
+    ) -> Result<Option<ShiftGrid>, TilerError> {
+        let datum = source_datum
+            .or_else(|| self.source_datum())
+            .ok_or_else(|| bad("cannot determine the grid's source datum (no source_crs_epsg_code or GeographicTypeGeoKey)"))?;
         self.assemble(
             bbox,
             blocks,
             false,
             |g, win, bands, mut planes| {
                 let (w, n, sx, sy, wd, ht, pip) = Self::geometry(g, win);
+                let lattice = GridLattice::new(w, n, sx, sy, wd, ht, pip)?;
                 match bands {
                     Bands::Angular { lat, lon, lat_k, lon_k } => {
                         let dlat = std::mem::take(&mut planes[lat]).into_iter().map(|v| v * lat_k).collect();
                         let dlon = std::mem::take(&mut planes[lon]).into_iter().map(|v| v * lon_k).collect();
-                        ShiftGrid::new(w, n, sx, sy, wd, ht, pip, dlon, dlat)
+                        ShiftGrid::new(lattice, datum, dlon, dlat).ok()
                     }
                     Bands::Metres { east, north } => {
                         let e = std::mem::take(&mut planes[east]);
                         let nn = std::mem::take(&mut planes[north]);
-                        ShiftGrid::from_metres(w, n, sx, sy, wd, ht, pip, e, nn)
+                        ShiftGrid::from_metres(lattice, datum, e, nn).ok()
                     }
                     Bands::Geoid { .. } => None,
                 }
             },
-            |g| g.step_lon_deg() * g.step_lat_deg(),
-            |root, subs| root.with_subgrids(subs),
+            |g| g.lattice().step_lon_deg() * g.lattice().step_lat_deg(),
+            |root, subs| root.with_subgrids(subs).map_err(bad),
         )
     }
 
@@ -416,10 +443,11 @@ impl GtgHeader {
             |g, win, bands, mut planes| {
                 let (w, n, sx, sy, wd, ht, pip) = Self::geometry(g, win);
                 let Bands::Geoid { band } = bands else { return None };
-                GeoidGrid::new(w, n, sx, sy, wd, ht, pip, std::mem::take(&mut planes[band])).map(|gg| (sx * sy, gg))
+                let lattice = GridLattice::new(w, n, sx, sy, wd, ht, pip)?;
+                GeoidGrid::new(lattice, std::mem::take(&mut planes[band])).ok().map(|gg| (sx * sy, gg))
             },
             |(cell, _)| *cell,
-            |(cell, root), subs| (cell, root.with_subgrids(subs.into_iter().map(|(_, g)| g))),
+            |(cell, root), subs| Ok((cell, root.with_subgrids(subs.into_iter().map(|(_, g)| g)))),
         )
         .map(|o| o.map(|(_, g)| g))
     }
@@ -489,10 +517,11 @@ fn decode_window(blocks: &Blocks<'_>, g: &GridIfd, win: Window) -> Result<Vec<Ve
 /// Bands are identified by their `GDAL_METADATA` `DESCRIPTION` (`latitude_offset` /
 /// `longitude_offset`, or `easting_offset` / `northing_offset` in metres), never by position.
 /// Angular offsets in arc-seconds (the default), degrees, or radians are normalised to
-/// east/north-positive degrees.
-pub fn load_gtg_horizontal_grid(bytes: &[u8]) -> Result<ShiftGrid, TilerError> {
+/// east/north-positive degrees. `source_datum` overrides the datum recorded in the file (see
+/// [`GtgHeader::horizontal`]).
+pub fn load_gtg_horizontal_grid(bytes: &[u8], source_datum: Option<DatumCode>) -> Result<ShiftGrid, TilerError> {
     let header = GtgHeader::parse_whole(bytes)?;
-    header.horizontal(None, &Blocks::Whole(bytes))?.ok_or_else(|| bad("no grids"))
+    header.horizontal(None, &Blocks::Whole(bytes), source_datum)?.ok_or_else(|| bad("no grids"))
 }
 
 /// Parse a whole in-memory vertical GTG file (`geoid_undulation`) into a [`GeoidGrid`].
@@ -543,7 +572,7 @@ pub fn default_grid_for(geographic_epsg: u16) -> Option<&'static str> {
 /// The geographic CRS of the geodetic datum of `code` (from its EPSG definition), for the
 /// datums that have a default grid. NAD83 codes never resolve to NAD27, CH1903+ never to CH1903.
 fn base_geographic(code: u16) -> Option<u16> {
-    match cogzilla_proj::geodetic_datum_epsg(code)? {
+    match DatumCode::of_crs_epsg(u32::from(code))?.epsg() {
         6267 => Some(4267),
         6277 => Some(4277),
         6149 => Some(4149),
@@ -737,7 +766,10 @@ impl ShiftGridRegistry {
                 Some(path) => {
                     let loaded = std::fs::read(&path)
                         .map_err(|e| e.to_string())
-                        .and_then(|b| load_gtg_horizontal_grid(&b).map_err(|e| e.to_string()));
+                        .and_then(|b| {
+                            load_gtg_horizontal_grid(&b, DatumCode::of_crs_epsg(u32::from(epsg)))
+                                .map_err(|e| e.to_string())
+                        });
                     match loaded {
                         Ok(grid) => reg.insert(epsg, Arc::new(grid)),
                         Err(e) => errors.push(format!("EPSG:{epsg} grid '{}': {e}", path.display())),
@@ -762,7 +794,11 @@ impl ShiftGridRegistry {
     /// The EPSG code (dataset geographic, projected, or model code, or the geographic CRS of
     /// their datum) a grid is registered for.
     fn grid_code(&self, model: &CrsModel, gk: &GeoKeys, has: impl Fn(u16) -> bool) -> Option<u16> {
-        let codes = [gk.geographic_type, gk.projected_cs_type, model.epsg()];
+        let codes = [
+            gk.geographic_type,
+            gk.projected_cs_type,
+            model.epsg().and_then(|c| u16::try_from(c).ok()),
+        ];
         codes
             .iter()
             .flatten()
@@ -792,10 +828,11 @@ impl ShiftGridRegistry {
         if cog.index.georef != cogzilla_tiff::Georef::Affine {
             return;
         }
-        let Ok(model) = CrsModel::from_geo_keys(gk) else { return };
+        let Ok(model) = gk.to_crs_model() else { return };
         let Some(code) = self.remote_code(&model, gk) else { return };
         let Some(network) = self.sources.network.as_ref() else { return };
-        let bbox = || dataset_lonlat_box(&cog.index, model.unshifted(), 0.25);
+        let own_datum = own_datum_model(&model);
+        let bbox = || dataset_lonlat_box(&cog.index, &own_datum, 0.25);
         self.prepare_window(network, cog.id, &self.remote[&code], bbox).await;
     }
 
@@ -872,7 +909,7 @@ impl ShiftGridRegistry {
         gk: &GeoKeys,
         cog_id: Option<u64>,
         footprint: Option<LonLatBox>,
-    ) -> Result<CrsModel, ProjError> {
+    ) -> Result<CrsModel, CrsError> {
         match cog_id {
             Some(id) => Ok(self.attach_prepared(model, gk, id, footprint)?.0),
             None => self.attach_with(model, gk, None, footprint),
@@ -888,7 +925,7 @@ impl ShiftGridRegistry {
         gk: &GeoKeys,
         cog_id: u64,
         footprint: Option<LonLatBox>,
-    ) -> Result<(CrsModel, Option<u64>), ProjError> {
+    ) -> Result<(CrsModel, Option<u64>), CrsError> {
         let generation = self.generation();
         if self.is_empty() {
             return Ok((model, Some(generation)));
@@ -905,17 +942,12 @@ impl ShiftGridRegistry {
         gk: &GeoKeys,
         fetched: Option<Arc<ShiftGrid>>,
         footprint: Option<LonLatBox>,
-    ) -> Result<CrsModel, ProjError> {
+    ) -> Result<CrsModel, CrsError> {
         if self.is_empty() {
             return Ok(model);
         }
         let local = self.grid_code(&model, gk, |c| self.grids.contains_key(&c)).and_then(|c| self.grids.get(&c).cloned());
-        let refuse = |reason: &str| ProjError::UnsupportedCrs {
-            reason: format!("{reason} and COGZILLA_PROJ_STRICT_GRIDS=true forbids the Helmert fallback"),
-            projected: gk.projected_cs_type,
-            geographic: gk.geographic_type,
-            coord_trans: gk.proj_coord_trans,
-        };
+        let refuse = |reason: &str| CrsError::Unsupported { reason: format!("{reason} and COGZILLA_PROJ_STRICT_GRIDS=true forbids the Helmert fallback") };
         match local.or(fetched) {
             Some(g) if self.sources.strict => {
                 if let Some([w, s, e, n]) = footprint {
@@ -930,10 +962,14 @@ impl ShiftGridRegistry {
                         return Err(refuse("the datum shift grid does not cover the whole dataset"));
                     }
                 }
-                Ok(model.with_strict_shift_grid(g))
+                model.with_shift_grid(g, GridFallback::Fail)
             }
-            Some(g) => Ok(model.with_shift_grid(g)),
-            None if self.sources.strict && matches!(model, CrsModel::DatumShifted { .. }) => {
+            Some(g) => {
+                // Keep any Helmert shift as the fallback outside the grid.
+                let outside = model.helmert().map_or(GridFallback::Identity, |h| GridFallback::Helmert(*h));
+                model.with_shift_grid(g, outside)
+            }
+            None if self.sources.strict && matches!(model.datum_bridge(), DatumBridge::Helmert(_)) => {
                 Err(refuse("no datum shift grid is available"))
             }
             None => Ok(model),
@@ -959,6 +995,11 @@ impl ShiftGridRegistry {
         #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         drop(removed);
     }
+}
+
+/// `model` without its datum bridge: lon/lat in the dataset's own datum.
+pub(crate) fn own_datum_model(model: &CrsModel) -> CrsModel {
+    CrsModel::new(model.projection().clone())
 }
 
 /// Lon/lat box (in the dataset's own datum, from `model`) of a dataset's footprint, widened by

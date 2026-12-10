@@ -29,7 +29,7 @@
         assert_eq!(pq.assets, vec!["red", "nir"]);
         assert_eq!(pq.bbox_param, Some([-122.5, 46.5, -121.5, 47.5]));
         assert_eq!(pq.categories, vec![1.0, 2.0]);
-        assert_eq!(pq.colormap, ColormapName::from_str_opt("viridis").unwrap());
+        assert_eq!(pq.colormap, "viridis".parse::<ColormapName>().unwrap());
         assert!(pq.custom_colormap_json.is_none()); // colormap_name wins over inline colormap JSON
         assert_eq!(pq.coord_crs_epsg, Some(3857));
         assert_eq!(pq.dst_crs.as_ref().map(|(_, e)| *e), Some(4326));

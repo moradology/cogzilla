@@ -640,7 +640,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
         {
             use cogzilla_proj::{TileCoord, tile_bounds_3857};
             use cogzilla_server::{InMemoryCatalog, SceneEntry};
-            let (tx0, ty0, tx1, ty1) = tile_bounds_3857(TileCoord { z: 12, x: 655, y: 1583 });
+            let [tx0, ty0, tx1, ty1] = tile_bounds_3857(TileCoord::new(12, 655, 1583)).to_array();
             let bbox = [tx0 - 500.0, ty0 - 500.0, tx1 + 500.0, ty1 + 500.0];
             let cat = InMemoryCatalog::new(vec![
                 SceneEntry { uri: merc_url.clone(), bbox_3857: bbox, priority: 100 },
@@ -803,7 +803,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
             assert_ne!(sr_plain, sr_lit, "cast_shadows/ambient_svf must alter shaded_relief output");
 
             // Adjacent WebMercatorQuad tile-boundary seam check for both TPI(r=16) and SVF(r=16)
-            let (lx0, ly0, lx1, ly1) = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord { z: 12, x: 655, y: 1583 });
+            let [lx0, ly0, lx1, ly1] = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord::new(12, 655, 1583)).to_array();
             let (mid_x, half_w) = (lx1, 0.5 * (lx1 - lx0));
             for (label, qs) in [("TPI(r=16)", "algorithm=tpi&radius=16"), ("SVF(r=16)", "algorithm=svf&radius=16&directions=8")] {
                 let l = srv.get_npy(&format!("/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={merc_url}&{qs}")).await.as_f32();
@@ -846,7 +846,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
 
             let mut pal = vec![[10u8, 20, 30, 255]; 300];
             pal[299] = [200, 150, 100, 255];
-            assert_eq!(cogzilla_kernel::CustomColormap::from_rgba_palette(&pal).lookup(299.0, 0.0, 1.0), [200, 150, 100, 255]);
+            assert_eq!(cogzilla_kernel::CustomColormapLookup::from_rgba_palette(&pal).color(299.0, 0.0, 1.0), [200, 150, 100, 255]);
 
             // Audit c69: antimeridian (w > e) and inverted (s > n) STAC Item bboxes on /stac/map
             let am_url = tmp.write_json("stac_am.json", &json!({"type":"Feature","stac_version":"1.0.0","id":"fiji-antimeridian","bbox":[177.0,-20.0,-178.0,-16.0],"geometry":null,"properties":{},"assets":{"b1":stac_asset(&sat_path)}})).to_string_lossy().to_string();
@@ -1188,11 +1188,11 @@ async fn s1_cylindrical_equal_area_exact_in_worldcrs84_and_worldmercator() {
         (6933u16, &g6933, -17_367_520.0, 7_314_540.0, 34_735_040.0 / w as f64),
         (3410u16, &g3410, -17_334_200.0, 7_344_784.0, 34_668_400.0 / w as f64),
     ] {
-        let crs = cogzilla_proj::CrsModel::from_epsg(epsg).unwrap();
+        let crs = cogzilla_proj::CrsModel::from_epsg(u32::from(epsg)).unwrap();
         let u = path.to_string_lossy();
         for (tms, dst_crs, tb) in [
-            ("WorldCRS84Quad", cogzilla_proj::CrsModel::Geographic, [-90.0, 0.0, -45.0, 45.0]),
-            ("WorldMercatorWGS84Quad", cogzilla_proj::CrsModel::WorldMercator, [0.0, 0.0, 10_018_754.171_394_622, 10_018_754.171_394_622]),
+            ("WorldCRS84Quad", cogzilla_proj::CrsModel::WGS84, [-90.0, 0.0, -45.0, 45.0]),
+            ("WorldMercatorWGS84Quad", cogzilla_proj::CrsModel::WORLD_MERCATOR, [0.0, 0.0, 10_018_754.171_394_622, 10_018_754.171_394_622]),
         ] {
             let vals = srv.get_npy(&format!("/cog/tiles/{tms}/2/2/1.npy?url={u}&bidx=1&resampling=nearest&reproject=nearest&return_mask=false")).await.as_f32();
             assert_eq!(vals.len(), 256 * 256);
@@ -1915,7 +1915,7 @@ async fn sweeps_34_to_37_kk1_ii1_jj1_hh1_self_contained() {
     let tmp = TempDir::new("sweeps34_37");
 
     // 1. Float32 EPSG:3857 GeoTIFF covering WebMercator tile 10/164/395 for KK1
-    let tile_b = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord { z: 10, x: 164, y: 395 });
+    let tile_b = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord::new(10, 164, 395));
     let f32_raw: Vec<u8> = (0..32 * 32u32).flat_map(|i| (100.0f32 + (i % 32) as f32).to_le_bytes()).collect();
     let f32_path = tmp.write("kk1_f32.tif", cogzilla_tiff::geotiff::encode_geotiff_f32(32, 32, &f32_raw, tile_b.into(), 3857, false));
     let f32_stac = tmp.write_json("kk1_stac.json", &stac_item("kk1-f32", [-122.4, 37.7, -122.0, 38.0], json!({"data":{"href":f32_path.to_string_lossy()}})));
@@ -2323,7 +2323,7 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
 #[tokio::test]
 async fn encoded_query_keys_and_grey_mosaic_tiles() {
     let tmp = TempDir::new("encoded_keys_grey");
-    let (tx0, ty0, tx1, ty1) = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord { z: 12, x: 653, y: 1583 });
+    let [tx0, ty0, tx1, ty1] = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord::new(12, 653, 1583)).to_array();
     let bbox = [tx0 - 500.0, ty0 - 500.0, tx1 + 500.0, ty1 + 500.0];
     let (b4_path, b3_path) = (tmp.path("synth_b4.tif"), tmp.path("synth_b3.tif"));
     let px4: Vec<u16> = (0..128 * 128).map(|i| 8000 + ((i % 128) * 100) as u16).collect();
@@ -3176,7 +3176,7 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
     let pan_cog = engine.store.open_uri(&pan_p.to_string_lossy()).await.unwrap();
     let pan_crs = engine.get_or_build_crs(&pan_cog).unwrap();
     let pan_full = pan_cog.index.full_res();
-    let wgs_bounds = pan_crs.wgs84_bounds(&pan_full.pixel_to_crs, None, pan_full.width, pan_full.height);
+    let wgs_bounds = pan_crs.wgs84_bounds(&pan_full.pixel_to_crs, None, pan_full.width, pan_full.height).to_unwrapped_bounds().to_array();
 
     let item_p = tmp.write_json(
         "item.json",
@@ -3441,7 +3441,7 @@ async fn cog_tiles_bbox_point_support_omerc_and_krovak_5514() {
     let data: Vec<f32> = (0..(w * h)).map(|i| (i as f32) + 1.0).collect();
 
     let make_proj = |epsg: u16, name: &str, lon: f64, lat: f64| {
-        let crs = cogzilla_proj::CrsModel::from_epsg(epsg).unwrap();
+        let crs = cogzilla_proj::CrsModel::from_epsg(u32::from(epsg)).unwrap();
         let (cx, cy) = crs.from_lonlat_deg(lon, lat);
         let p = tmp.path(name);
         write_synthetic_f32_projected_geotiff(&p, &ProjectedGrid { width: w, height: h, epsg, origin_x: cx - 32.0 * 500.0, origin_y: cy + 32.0 * 500.0, pixel_size: 500.0 }, &data);

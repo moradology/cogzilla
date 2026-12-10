@@ -3,15 +3,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
 use hmac::{Hmac, Mac};
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
 use crate::env_parse::{env_falsy, env_truthy};
 use crate::error::IoError;
-pub use crate::retry::{
-    is_retryable_status, is_retryable_transport_error, retry_backoff_duration,
-};
+pub use crate::retry::{is_retryable_status, is_retryable_transport_error, retry_backoff_duration};
 
 /// Structured diagnostic for a failed cloud credential or metadata token lookup.
 ///
@@ -105,7 +103,11 @@ pub struct AwsCredentials {
 impl AwsCredentials {
     fn ensure_valid(self, provider: &'static str) -> Result<Self, CredentialError> {
         if self.expires_at.is_some_and(|exp| exp <= Instant::now()) {
-            return Err(CredentialError::new(provider, "expiration", "credentials have expired"));
+            return Err(CredentialError::new(
+                provider,
+                "expiration",
+                "credentials have expired",
+            ));
         }
         Ok(self)
     }
@@ -248,7 +250,11 @@ impl S3Config {
     /// Backwards-compatible constructor returning `Some(S3Config)` only when static env credentials exist.
     pub fn from_env() -> Option<Self> {
         let cfg = Self::from_env_full();
-        if cfg.has_credentials() || cfg.endpoint_url.is_some() || cfg.requester_pays || cfg.no_sign_request {
+        if cfg.has_credentials()
+            || cfg.endpoint_url.is_some()
+            || cfg.requester_pays
+            || cfg.no_sign_request
+        {
             Some(cfg)
         } else {
             None
@@ -427,7 +433,10 @@ fn read_container_auth_token(
         CredentialError::new(
             "aws-ecs",
             "token_file",
-            format!("failed to read container authorization token file: {}", e.kind()),
+            format!(
+                "failed to read container authorization token file: {}",
+                e.kind()
+            ),
         )
     })?;
     let trimmed = raw.trim();
@@ -458,13 +467,15 @@ pub async fn fetch_ecs_credentials(
         "ECS metadata endpoint",
     )
     .await?;
-    parse_aws_json_credentials(&body).ok_or_else(|| {
-        CredentialError::new(
-            "aws-ecs",
-            "parse",
-            "malformed ECS JSON response (missing AccessKeyId or SecretAccessKey)",
-        )
-    })?.ensure_valid("aws-ecs")
+    parse_aws_json_credentials(&body)
+        .ok_or_else(|| {
+            CredentialError::new(
+                "aws-ecs",
+                "parse",
+                "malformed ECS JSON response (missing AccessKeyId or SecretAccessKey)",
+            )
+        })?
+        .ensure_valid("aws-ecs")
 }
 
 /// Resolve the AWS STS endpoint URL for `AssumeRoleWithWebIdentity`, honouring
@@ -480,9 +491,7 @@ fn sts_endpoint_url(
     let is_legacy = regional_endpoints
         .map(str::trim)
         .is_some_and(|s| s.eq_ignore_ascii_case("legacy"));
-    if !is_legacy
-        && let Some(r) = region.map(str::trim).filter(|s| !s.is_empty())
-    {
+    if !is_legacy && let Some(r) = region.map(str::trim).filter(|s| !s.is_empty()) {
         return format!("https://sts.{r}.amazonaws.com");
     }
     "https://sts.amazonaws.com".to_string()
@@ -653,7 +662,11 @@ async fn fetch_imds_v2_credentials(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            CredentialError::new("aws-imds", "imds_role_parse", "empty IAM role name from IMDSv2")
+            CredentialError::new(
+                "aws-imds",
+                "imds_role_parse",
+                "empty IAM role name from IMDSv2",
+            )
         })?;
 
     let body = fetch_credential_text(
@@ -668,13 +681,15 @@ async fn fetch_imds_v2_credentials(
         "IMDSv2 credentials endpoint",
     )
     .await?;
-    parse_aws_json_credentials(&body).ok_or_else(|| {
-        CredentialError::new(
-            "aws-imds",
-            "parse",
-            "malformed IMDSv2 JSON response (missing AccessKeyId or SecretAccessKey)",
-        )
-    })?.ensure_valid("aws-imds")
+    parse_aws_json_credentials(&body)
+        .ok_or_else(|| {
+            CredentialError::new(
+                "aws-imds",
+                "parse",
+                "malformed IMDSv2 JSON response (missing AccessKeyId or SecretAccessKey)",
+            )
+        })?
+        .ensure_valid("aws-imds")
 }
 
 /// Minimal dependency-free JSON parser for AWS ECS / IMDSv2 credential responses
@@ -764,7 +779,10 @@ impl std::fmt::Debug for BucketRegionCache {
 
 impl BucketRegionCache {
     pub fn new(cap: usize) -> Self {
-        Self { state: Mutex::default(), cap: cap.max(1) }
+        Self {
+            state: Mutex::default(),
+            cap: cap.max(1),
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -925,7 +943,11 @@ pub fn build_s3_endpoint(
         if cfg.force_path_style || bucket_needs_path_style {
             let bucket_key = format!("/{bucket}{encoded_key}");
             let canonical_uri = format!("{ep_path}{bucket_key}");
-            (format!("{scheme}://{host}{canonical_uri}"), host, canonical_uri)
+            (
+                format!("{scheme}://{host}{canonical_uri}"),
+                host,
+                canonical_uri,
+            )
         } else {
             let vhost = format!("{bucket}.{host}");
             let canonical_uri = format!("{ep_path}{encoded_key}");
@@ -940,7 +962,11 @@ pub fn build_s3_endpoint(
         // SigV4 host normalization under virtual-hosted addressing, so automatically use path-style.
         let host = format!("s3.{region}.amazonaws.com");
         let canonical_uri = format!("/{bucket}{encoded_key}");
-        (format!("https://{host}{canonical_uri}"), host, canonical_uri)
+        (
+            format!("https://{host}{canonical_uri}"),
+            host,
+            canonical_uri,
+        )
     } else {
         let host = format!("{bucket}.s3.{region}.amazonaws.com");
         (format!("https://{host}{encoded_key}"), host, encoded_key)
@@ -1067,7 +1093,10 @@ pub fn sign_s3_get_with_query(req: &S3SignRequest<'_>) -> Vec<(&'static str, Str
         sha256_hex(canonical_request.as_bytes())
     );
 
-    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
     let k_region = hmac_sha256(&k_date, region.as_bytes());
     let k_service = hmac_sha256(&k_region, b"s3");
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
@@ -1130,7 +1159,15 @@ pub(crate) async fn fetch_s3_range_with_meta(
     max_bytes: usize,
     validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes), validator).await
+    fetch_s3_inner(
+        ctx,
+        bucket,
+        key,
+        Some(range_header),
+        Some(max_bytes),
+        validator,
+    )
+    .await
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return the full [`crate::RangeResponse`]
@@ -1196,9 +1233,9 @@ async fn resolve_s3_dynamic_creds(
 fn s3_fetch_deadline(
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
 ) -> (Duration, tokio::time::Instant) {
-    let fetch_deadline = limiter
-        .map(|l| l.fetch_deadline())
-        .unwrap_or_else(|| Duration::from_secs(crate::limiter::DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS));
+    let fetch_deadline = limiter.map(|l| l.fetch_deadline()).unwrap_or_else(|| {
+        Duration::from_secs(crate::limiter::DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS)
+    });
     (fetch_deadline, tokio::time::Instant::now() + fetch_deadline)
 }
 
@@ -1312,7 +1349,8 @@ impl S3AttemptState {
                 m.remote_range_requests
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            let (base_url, host, canonical_uri) = build_s3_endpoint(bucket, key, &self.region, ctx.cfg);
+            let (base_url, host, canonical_uri) =
+                build_s3_endpoint(bucket, key, &self.region, ctx.cfg);
             let url = if canonical_query.is_empty() {
                 base_url
             } else {
@@ -1341,9 +1379,12 @@ impl S3AttemptState {
                     }
                 };
             let status = resp.status().as_u16();
-            if let Some(discovered) =
-                discover_s3_region_redirect(status, resp.headers(), &self.region, self.region_redirected)
-            {
+            if let Some(discovered) = discover_s3_region_redirect(
+                status,
+                resp.headers(),
+                &self.region,
+                self.region_redirected,
+            ) {
                 self.region = discovered;
                 self.region_redirected = true;
                 drop(permit);
@@ -1486,7 +1527,17 @@ async fn fetch_s3_inner(
     max_bytes: Option<usize>,
     validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
-    fetch_s3_query_inner(ctx, bucket, key, "", range_header, true, max_bytes, validator).await
+    fetch_s3_query_inner(
+        ctx,
+        bucket,
+        key,
+        "",
+        range_header,
+        true,
+        max_bytes,
+        validator,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1513,15 +1564,23 @@ async fn fetch_s3_query_inner(
             redacted_url,
             fallback_error,
         } = state
-            .send_once(ctx, bucket, key, canonical_query, range_header, sign_range, |mut req| {
-                if let Some(rng) = range_header {
-                    req = req.header("Range", rng);
-                }
-                if let Some(etag) = strong_etag {
-                    req = req.header("If-Match", etag);
-                }
-                req
-            })
+            .send_once(
+                ctx,
+                bucket,
+                key,
+                canonical_query,
+                range_header,
+                sign_range,
+                |mut req| {
+                    if let Some(rng) = range_header {
+                        req = req.header("Range", rng);
+                    }
+                    if let Some(etag) = strong_etag {
+                        req = req.header("If-Match", etag);
+                    }
+                    req
+                },
+            )
             .await?;
 
         let attempt_ctx = state.attempt_ctx(redacted_url, ctx.metrics);

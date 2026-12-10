@@ -203,7 +203,7 @@ fn geo_cache_evicts_cold_entries_and_preserves_hot_entries() {
     let mk_geo = || {
         Arc::new(ZarrGeo {
             crs: cogzilla_zarr::ZarrCrs {
-                model: cogzilla_proj::CrsModel::Geographic,
+                model: cogzilla_proj::CrsModel::WGS84,
                 epsg: Some(4326),
                 description: "EPSG:4326".into(),
             },
@@ -700,7 +700,7 @@ fn zarr_geo_cache_clear_blocks_stale_geo_and_multiscale_publish() {
 
     let dummy_geo = Arc::new(ZarrGeo {
         crs: cogzilla_zarr::ZarrCrs {
-            model: cogzilla_proj::CrsModel::Geographic,
+            model: cogzilla_proj::CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".into(),
         },

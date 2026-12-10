@@ -16,7 +16,7 @@ async fn leaf_fetch_failure_keeps_its_range_and_cause() {
     let leaves =
         ByteRange::from_offset_len(header.leaf_dirs_offset, header.leaf_dirs_bytes).unwrap();
     assert!(!leaves.is_empty());
-    let present = TileCoord { z: 5, x: 2, y: 3 };
+    let present = TileCoord::new(5, 2, 3);
     let failed_read = &Mutex::new(None);
     let error = header
         .find_tile_async(present, |range: ByteRange| async move {
@@ -44,7 +44,7 @@ async fn leaf_fetch_failure_keeps_its_range_and_cause() {
             .unwrap(),
         [2, 3, 99, 100]
     );
-    let missing = TileCoord { z: 5, x: 31, y: 31 };
+    let missing = TileCoord::new(5, 31, 31);
     assert!(
         header
             .find_tile_async(missing, |range: ByteRange| async move { fetch(file, range) })
@@ -61,9 +61,9 @@ async fn invalid_xyz_fails_before_fetching() {
     let fetch_calls = AtomicUsize::new(0);
 
     for bad in [
-        TileCoord { z: 5, x: 32, y: 0 },
-        TileCoord { z: 5, x: 0, y: 32 },
-        TileCoord { z: 32, x: 0, y: 0 },
+        TileCoord::new(5, 32, 0),
+        TileCoord::new(5, 0, 32),
+        TileCoord::new(32, 0, 0),
     ] {
         let err = header
             .find_tile_async(bad, |_range: ByteRange| {
@@ -84,7 +84,7 @@ async fn invalid_xyz_fails_before_fetching() {
 async fn malformed_and_truncated_directories_are_identifiable() {
     let archive = leaf_archive();
     let header = PmTilesHeader::parse(&archive).unwrap();
-    let present = TileCoord { z: 5, x: 2, y: 3 };
+    let present = TileCoord::new(5, 2, 3);
 
     // Truncated root directory read.
     let err = header
@@ -170,7 +170,7 @@ async fn leaf_depth_limit_rejects_cyclic_directories() {
 
     let fetch_calls = AtomicUsize::new(0);
     let err = header
-        .find_tile_async(TileCoord { z: 0, x: 0, y: 0 }, |_range: ByteRange| {
+        .find_tile_async(TileCoord::new(0, 0, 0), |_range: ByteRange| {
             fetch_calls.fetch_add(1, Ordering::SeqCst);
             let bytes = cyclic_dir.clone();
             async move { Ok::<Vec<u8>, Error>(bytes) }
@@ -190,7 +190,7 @@ async fn lookup_error_implements_display_and_std_error_source_and_decode_caps() 
     let archive = leaf_archive();
     let file = archive.as_slice();
     let header = PmTilesHeader::parse(file).unwrap();
-    let present = TileCoord { z: 5, x: 2, y: 3 };
+    let present = TileCoord::new(5, 2, 3);
 
     let err = header
         .find_tile_async(present, |_range: ByteRange| async {

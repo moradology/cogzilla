@@ -282,8 +282,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let [w, s, e, n] = wgs;
         let (s_min, n_max) = (s.min(n), s.max(n));
         let is_dateline_split = e > 180.0 || w > e || w < -180.0;
-        let mercator_rows = matches!(geobox.crs, CrsModel::Epsg3857);
-        let grid_crs_supported = matches!(geobox.crs, CrsModel::Epsg3857 | CrsModel::Geographic);
+        let mercator_rows = matches!(geobox.crs, CrsModel::WEB_MERCATOR);
+        let grid_crs_supported = matches!(geobox.crs, CrsModel::WEB_MERCATOR | CrsModel::WGS84);
         let grid = if allow_coverage_pruning
             && self.query.pixel_selection == Selection::First
             && grid_crs_supported

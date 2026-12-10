@@ -103,7 +103,7 @@ fn both_zoom_endpoints_use_multiplicative_distance() {
     let grid = TmsDef::by_id("WorldMercatorWGS84Quad").unwrap();
     let affine = Affine2D::from_gdal([0., 125., 0., 32000., 0., -125.]);
     let zoom =
-        |overviews| grid.zoom_range_for_cog(&CrsModel::WorldMercator, &affine, 256, 256, overviews);
+        |overviews| grid.zoom_range_for_cog(&CrsModel::WORLD_MERCATOR, &affine, 256, 256, overviews);
     assert_eq!(zoom(1.), (10, 10));
     assert_eq!(zoom(3.), (9, 10));
 }
@@ -112,7 +112,7 @@ fn both_zoom_endpoints_use_multiplicative_distance() {
 fn snapping_a_decimal_grid_keeps_aligned_edges() {
     let grid = GeoBox::from_bbox_resolution(
         [43. * 0.1, 0., 45. * 0.1, 1.],
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         0.1,
         1.,
         true,
@@ -124,7 +124,7 @@ fn snapping_a_decimal_grid_keeps_aligned_edges() {
 #[test]
 fn window_cannot_cancel_opposite_edge_errors() {
     let identity = Affine2D::from_gdal([0., 1., 0., 0., 0., 1.]);
-    let grid = |affine| GeoBox::new(CrsModel::Geographic, affine, 1 << 20, 1 << 20).unwrap();
+    let grid = |affine| GeoBox::new(CrsModel::WGS84, affine, 1 << 20, 1 << 20).unwrap();
     let drift = 2.0_f64.powi(-21);
     let child = grid(Affine2D {
         a: 1. + drift,

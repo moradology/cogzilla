@@ -460,7 +460,7 @@ fn encode_mosaic_planes_inner(
     }
 
     if apply_rgba_color_formula && let Some(cf) = plan.color_formula.as_ref() {
-        cf.apply_buffer_in_place(&mut rgba, 4);
+        cf.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
     }
 
     let (bytes, content_type) =

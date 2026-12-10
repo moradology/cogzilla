@@ -3,7 +3,7 @@ use crate::http::query::parse_query;
 
 #[test]
 fn vector_tile_plan_unifies_tile_size_aliases_with_raster() {
-    let coord = TileCoord { z: 8, x: 41, y: 90 };
+    let coord = TileCoord::new(8, 41, 90);
 
     // All four tile-size query aliases (`tilesize`, `tile_size`, `size`, `scale`) must be honored.
     for (qs, expected_ts) in [
@@ -126,7 +126,7 @@ async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
         &stac,
         &ScalarGridSpec {
             bbox,
-            crs: &CrsModel::Geographic,
+            crs: &CrsModel::WGS84,
             w,
             h,
             resample: ResampleMode::Nearest,
@@ -141,7 +141,7 @@ async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
     let spec = ContourExtractSpec::from_opts(Some(step), None, None).unwrap();
     let (gj_bytes, ct) = encode_pixel_center_contours(PixelCenterContourRequest {
         dst_bbox: bbox,
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         out_w: w,
         out_h: h,
         values,

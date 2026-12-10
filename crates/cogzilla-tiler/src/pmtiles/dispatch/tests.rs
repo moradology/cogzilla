@@ -1,6 +1,7 @@
 use super::*;
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats};
-use cogzilla_kernel::{BandSource, DemAlgorithm, ExprProgram, SpectralExpr};
+use cogzilla_kernel::{BandSource, DemAlgorithm, SpectralExpr};
+use crate::ExprProgram;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 

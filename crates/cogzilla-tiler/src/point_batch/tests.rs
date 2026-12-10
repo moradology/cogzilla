@@ -11,7 +11,7 @@ fn cubic_falls_back_only_for_missing_contributing_taps() {
 
 #[test]
 fn normalize_batch_coords_rejects_out_of_range_wgs84_with_explicit_epsg4326() {
-    let wgs84 = CrsModel::Geographic;
+    let wgs84 = CrsModel::WGS84;
     // Out-of-range latitude (lat=200) must be rejected with 400 BadRequest even when
     // coord_crs=EPSG:4326 is explicitly passed.
     for bad in [[0.0, 200.0], [0.0, -91.0], [400.0, 10.0], [-400.0, 10.0]] {
@@ -97,7 +97,7 @@ fn zarr_point_projection_rejects_out_of_bounds_axes() {
     };
     let geo = ZarrGeo {
         crs: ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".into(),
         },

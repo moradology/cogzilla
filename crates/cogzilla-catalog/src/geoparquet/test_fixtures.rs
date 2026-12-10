@@ -1,10 +1,10 @@
-use mini_parquet::fixture::{
+use crate::parquet_fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
 use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
 pub(super) fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
-    mini_parquet::writer::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
+    crate::parquet_fixture::writer::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
 }
 
 fn wrap_zstd_v1(num_values: usize, raw: &[u8]) -> (Vec<u8>, usize, usize) {
@@ -193,6 +193,16 @@ pub fn build_rich_stac_geoparquet(
     rg_rows: &[Vec<RichStacRow<'_>>],
     pad_between_rgs: bool,
 ) -> (Vec<u8>, Vec<(usize, usize)>) {
+    build_rich_stac_geoparquet_with_datetime_null_counts(rg_rows, pad_between_rgs, &[])
+}
+
+/// [`build_rich_stac_geoparquet`], overriding the `datetime` column's `null_count` statistic per
+/// row group (`dt_null_counts[i]`; missing entries default to `Some(0)`).
+pub fn build_rich_stac_geoparquet_with_datetime_null_counts(
+    rg_rows: &[Vec<RichStacRow<'_>>],
+    pad_between_rgs: bool,
+    dt_null_counts: &[Option<i64>],
+) -> (Vec<u8>, Vec<(usize, usize)>) {
     let mut fb = ParquetFixtureBuilder::new();
     let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 
@@ -258,7 +268,7 @@ pub fn build_rich_stac_geoparquet(
             dts.len(),
             dts.iter().min().map(|v| v.to_le_bytes().to_vec()),
             dts.iter().max().map(|v| v.to_le_bytes().to_vec()),
-            Some(0),
+            dt_null_counts.get(i).copied().unwrap_or(Some(0)),
         );
         push_f64(&mut fb, &mut cols, &["eo:cloud_cover"], &clouds);
         push_str(&mut fb, &mut cols, &["platform"], &plats);

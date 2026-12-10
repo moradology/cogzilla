@@ -12,11 +12,8 @@ use super::super::*;
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 use cogzilla_gpu::GpuPixelSelection;
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
-use cogzilla_kernel::{
-    ColorFormula, ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode, RgbStyle,
-    SingleBandStyle, SpeckleAlgorithm, render_dem_algorithm, render_speckle_tile,
-    render_terrain_tile,
-};
+use cogzilla_kernel::{ColorFormula, ColormapName, DemAlgorithm, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, render_dem_algorithm, render_speckle_tile, render_terrain_tile};
+use crate::ExprProgram;
 use cogzilla_proj::CoordPlan;
 
 // ---------------------------------------------------------------------------
@@ -313,7 +310,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
         let src = BandSource::new(w, h, w, h, 0, 0, 1, 1, &grid);
         let u: Vec<f32> = (0..w).map(|i| i as f32).collect();
         let v: Vec<f32> = (0..h).map(|i| i as f32).collect();
-        let accent = ColormapName::from_str_opt("accent").expect("accent colormap");
+        let accent = cogzilla_kernel::parse_catalog_name("accent").expect("accent colormap");
         let style = SingleBandStyle {
             rescale_min: 0.0,
             rescale_max: 7.0,
@@ -321,7 +318,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
             resample: ResampleMode::Nearest,
             format: OutputFormat::Png,
         };
-        let lut = style.colormap.lut().rgb;
+        let lut = *style.colormap.lut().rgb();
         assert!(
             lut_supports_indexed_u8(&lut),
             "pin1: Accent palette has identical entries 0/1 so lut_supports_indexed_u8 must be true"
@@ -388,11 +385,11 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                 },
             )
             .expect("pin2: GPU must dispatch viridis + Gamma RGB 2.0");
-        let viridis = ColormapName::Viridis.lut().rgb;
+        let viridis = *ColormapName::Viridis.lut().rgb();
         let mut cpu_rgba = vec![0u8; (w * h * 4) as usize];
         for i in 0..vals.len() {
             let b = (i % 256) as u8;
-            let (mapped, _, _) = cf.apply_rgb(b, b, b);
+            let [mapped, _, _] = cf.apply([b, b, b]);
             let [r, g, bl] = viridis[mapped as usize];
             cpu_rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, bl, 255]);
         }
@@ -488,7 +485,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                 resample: ResampleMode::Nearest,
                 format: OutputFormat::RawRgba,
             };
-            let lut = style.colormap.lut().rgb;
+            let lut = *style.colormap.lut().rgb();
             let gpu_rgba = gpu
                 .try_render_bbox_single_band_with_lut(
                     None,
@@ -600,7 +597,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
             .expect("pin6: GPU must dispatch RGB + Saturation 2");
         let mut cpu_rgba = vec![0u8; npix * 4];
         for i in 0..npix {
-            let (rr, gg, bb) = cf.apply_rgb(r_v[i] as u8, g_v[i] as u8, b_v[i] as u8);
+            let [rr, gg, bb] = cf.apply([r_v[i] as u8, g_v[i] as u8, b_v[i] as u8]);
             cpu_rgba[i * 4..i * 4 + 4].copy_from_slice(&[rr, gg, bb, 255]);
         }
         assert_rgba_parity(&gpu_rgba, &cpu_rgba, w as usize, h as usize, 3, "pin6 Saturation 2");
@@ -628,8 +625,8 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
         ResampleMode::Cubic,
         ResampleMode::Lanczos,
     ];
-    let accent_cm = ColormapName::from_str_opt("accent").expect("accent");
-    let tab10_cm = ColormapName::from_str_opt("tab10").expect("tab10");
+    let accent_cm = cogzilla_kernel::parse_catalog_name("accent").expect("accent");
+    let tab10_cm = cogzilla_kernel::parse_catalog_name("tab10").expect("tab10");
     let colormaps: &[ColormapName] = &[
         ColormapName::Viridis,
         ColormapName::Grayscale,
@@ -688,7 +685,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             resample,
             format: OutputFormat::RawRgba,
         };
-        let lut = colormap.lut().rgb;
+        let lut = *colormap.lut().rgb();
         let ctx = format!("seed={seed} pipe=colormap case={case} dim={dw}x{dh} rs={resample:?} cm={colormap:?} rm={return_mask}");
         let gpu_rgba = gpu
             .try_render_bbox_single_band_with_lut(
@@ -809,7 +806,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
                         b.clamp(0.0, 255.0) as u8,
                     );
                     if let Some(ref f) = cf {
-                        (rb, gb, bb) = f.apply_rgb(rb, gb, bb);
+                        [rb, gb, bb] = f.apply([rb, gb, bb]);
                     }
                     cpu_rgba[off..off + 4].copy_from_slice(&[rb, gb, bb, 255]);
                 }
@@ -951,7 +948,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
                     dem_params,
                     StyledOutput {
                         style: &style,
-                        rgb_lut: &style.colormap.lut().rgb,
+                        rgb_lut: style.colormap.lut().rgb(),
                         return_mask: true,
                     },
                 )

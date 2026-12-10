@@ -1,7 +1,6 @@
 //! ColorMap discovery JSON and swatch image rendering (`/colorMaps`, `/colorMaps/{id}`).
 
 use bytes::Bytes;
-use cogzilla_kernel::ColormapName;
 use cogzilla_kernel::png_fast::{encode_filtered_png, filter_sub_rgb_row};
 
 use crate::encode::encode_rgba_output;
@@ -13,12 +12,12 @@ pub const AVAILABLE_COLORMAPS: &[&str] = &[
 ];
 
 pub fn get_colormap_json(id: &str) -> Result<serde_json::Value, TilerError> {
-    let cm = ColormapName::from_str_opt(id)
+    let cm = cogzilla_kernel::parse_catalog_name(id)
         .ok_or_else(|| TilerError::unknown_colormap(id))?;
     let lut = cm.lut();
     let mut map = serde_json::Map::with_capacity(256);
     for i in 0..256 {
-        let [r, g, b, a] = lut.rgba_u32[i].to_le_bytes();
+        let [r, g, b, a] = lut.rgba_u32()[i].to_le_bytes();
         map.insert(i.to_string(), serde_json::json!([r, g, b, a]));
     }
     Ok(serde_json::Value::Object(map))
@@ -30,7 +29,7 @@ pub fn get_colormap_png(
     width: Option<u32>,
     height: Option<u32>,
 ) -> Result<Bytes, TilerError> {
-    let cm = ColormapName::from_str_opt(id)
+    let cm = cogzilla_kernel::parse_catalog_name(id)
         .ok_or_else(|| TilerError::unknown_colormap(id))?;
     let lut = cm.lut();
     let (def_w, def_h) = if vertical { (20u32, 256u32) } else { (256u32, 20u32) };
@@ -42,7 +41,7 @@ pub fn get_colormap_png(
     if vertical {
         let denom = (h.saturating_sub(1)).max(1);
         for y in 0..h {
-            let c = lut.rgb[((y * 255 + denom / 2) / denom).min(255)];
+            let c = lut.rgb()[((y * 255 + denom / 2) / denom).min(255)];
             for x in 0..w {
                 row[x * 3..x * 3 + 3].copy_from_slice(&c);
             }
@@ -51,7 +50,7 @@ pub fn get_colormap_png(
     } else {
         let denom = (w.saturating_sub(1)).max(1);
         for x in 0..w {
-            let c = lut.rgb[((x * 255 + denom / 2) / denom).min(255)];
+            let c = lut.rgb()[((x * 255 + denom / 2) / denom).min(255)];
             row[x * 3..x * 3 + 3].copy_from_slice(&c);
         }
         for y in 0..h {
@@ -71,7 +70,7 @@ pub fn get_colormap_image(
     if matches!(format, cogzilla_kernel::OutputFormat::Png) {
         return get_colormap_png(id, vertical, width, height);
     }
-    let cm = ColormapName::from_str_opt(id)
+    let cm = cogzilla_kernel::parse_catalog_name(id)
         .ok_or_else(|| TilerError::unknown_colormap(id))?;
     let lut = cm.lut();
     let (def_w, def_h) = if vertical { (20u32, 256u32) } else { (256u32, 20u32) };
@@ -86,7 +85,7 @@ pub fn get_colormap_image(
                 for x in 0..w {
                     let pos = if vertical { y } else { x };
                     let idx = ((pos * 255 + denom / 2) / denom).min(255);
-                    out.push(lut.rgba_u32[idx].to_le_bytes()[ch]);
+                    out.push(lut.rgba_u32()[idx].to_le_bytes()[ch]);
                 }
             }
         }
@@ -99,7 +98,7 @@ pub fn get_colormap_image(
             let pos = if vertical { y } else { x };
             let idx = ((pos * 255 + denom / 2) / denom).min(255);
             rgba[row_off + x * 4..row_off + x * 4 + 4]
-                .copy_from_slice(&lut.rgba_u32[idx].to_le_bytes());
+                .copy_from_slice(&lut.rgba_u32()[idx].to_le_bytes());
         }
     }
     Ok(encode_rgba_output(w, h, &rgba, format, false))

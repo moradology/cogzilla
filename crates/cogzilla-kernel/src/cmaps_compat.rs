@@ -1,28 +1,82 @@
-//! Re-exports of the external [`cmaps`] crate under the kernel's historical module paths
-//! (`colormap`, `colormap_catalog`, `color_formula`, `oklab`).
+//! The [`cmaps`] surface the kernel and its dependents use, under the kernel's historical
+//! module paths (`colormap`, `colormap_catalog`, `color_formula`, `oklab`).
 
 /// 1-D colormap names, LUTs, and custom (JSON) colormaps.
 pub mod colormap {
+    pub use crate::custom_colormap::{ColormapKeys, CustomColormapLookup};
     pub use cmaps::{
-        ColormapLut, ColormapName, ColormapSpace, CustomColormap, ParseColormapError,
-        build_nodata_plte, nodata_index,
+        ColormapError, ColormapErrorKind, ColormapLut, ColormapName, ColormapSpace, ColormapView,
+        CustomColormap, JsonKind, NodataPalette, Rescale,
     };
 }
 
-/// Built-in rio-tiler colormap catalog.
+/// The built-in rio-tiler colormap catalog (every [`ColormapName`] except the identity
+/// [`ColormapName::Grayscale`] ramp).
+///
+/// [`ColormapName`]: cmaps::ColormapName
+/// [`ColormapName::Grayscale`]: cmaps::ColormapName::Grayscale
 pub mod colormap_catalog {
-    pub use cmaps::{
-        COLORMAP_CATALOG_NAMES, catalog_lut, lookup_catalog_index, lookup_catalog_index_const,
-        try_catalog_lut,
+    use cmaps::ColormapName;
+
+    /// The 211 rio-tiler catalog colormaps, in name order.
+    pub const CATALOG: &[ColormapName] = ColormapName::ALL.split_at(1).1;
+
+    const CATALOG_LEN: usize = ColormapName::ALL.len() - 1;
+
+    /// Canonical names of [`CATALOG`], in the same order (what TiTiler's
+    /// `/colorMaps` lists).
+    pub const COLORMAP_CATALOG_NAMES: &[&str; CATALOG_LEN] = &{
+        let mut names = [""; CATALOG_LEN];
+        let mut i = 0;
+        while i < CATALOG_LEN {
+            names[i] = CATALOG[i].as_str();
+            i += 1;
+        }
+        names
     };
+
+    /// Parse a request's `colormap_name` the way TiTiler resolves it against the catalog:
+    /// case-insensitive, no surrounding whitespace, aliases `grey`/`grayscale` = `gray` and
+    /// `ndvi` = `rdylgn`. Never returns the identity [`ColormapName::Grayscale`].
+    pub fn parse_catalog_name(s: &str) -> Option<ColormapName> {
+        if s.trim().len() != s.len() {
+            return None;
+        }
+        match s.parse().ok()? {
+            ColormapName::Grayscale => Some(ColormapName::Gray),
+            name => Some(name),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn catalog_excludes_identity_grayscale_and_round_trips() {
+            assert_eq!(COLORMAP_CATALOG_NAMES.len(), 211);
+            assert!(!CATALOG.contains(&ColormapName::Grayscale));
+            for (&name, &cm) in COLORMAP_CATALOG_NAMES.iter().zip(CATALOG) {
+                assert_eq!(parse_catalog_name(name), Some(cm));
+                assert_eq!(cm.as_str(), name);
+            }
+            assert_eq!(parse_catalog_name("Grayscale"), Some(ColormapName::Gray));
+            assert_eq!(parse_catalog_name("GREY"), Some(ColormapName::Gray));
+            assert_eq!(parse_catalog_name("ndvi"), Some(ColormapName::Rdylgn));
+            assert_eq!(parse_catalog_name(" viridis"), None);
+            assert_eq!(parse_catalog_name("nope"), None);
+        }
+    }
 }
 
 /// `rio-color` style color formulas.
 pub mod color_formula {
-    pub use cmaps::{ColorFormula, ColorFormulaError, LutThenSaturation, RgbLutRefs};
+    pub use cmaps::{
+        ColorFormula, ColorFormulaError, ColorFormulaErrorKind, SinglePass, Transparent,
+    };
 }
 
 /// OKLab colour math.
 pub mod oklab {
-    pub use cmaps::oklab::*;
+    pub use cmaps::oklab::{LightnessPlan, lerp_oklab_rgba, oklab_to_srgb, srgb_to_oklab};
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile, PlanarConfig};
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_raster::{GeoKeys, SampleType};
 
 use super::*;
@@ -57,14 +57,7 @@ fn make_opened_cog(
 }
 
 fn dummy_poly_mask() -> PolygonMask {
-    PolygonMask {
-        polygons: Vec::new(),
-        lines: Vec::new(),
-        points: Vec::new(),
-        bbox: [0.0; 4],
-        raw_bbox: [0.0; 4],
-        coord_crs_projected: false,
-    }
+    PolygonMask::empty()
 }
 
 #[test]
@@ -478,7 +471,7 @@ fn alpha_exclusion_bidx_unscale_nodata_override_and_expressions() {
     // 3. Expression delegation: b1 + b2 -> [11, 22, 33, 44].
     let prog = ExprProgram::compile("b1 + b2").expect("compile expr");
     let opts_expr = StatsOptions {
-        expressions: Some(vec![("b1 + b2".to_string(), prog)]),
+        expressions: Some(vec![("b1 + b2".to_string(), prog.into_program())]),
         ..StatsOptions::default()
     };
     let json_expr = compute_statistics_cpu(
@@ -548,7 +541,7 @@ fn unscale_high_precision_f64_scale_offset_preserves_exact_f64_with_or_without_g
     });
     let opts = StatsOptions::default();
     let expr_opts = StatsOptions {
-        expressions: Some(vec![("b2".to_string(), ExprProgram::compile("b2").unwrap())]),
+        expressions: Some(vec![("b2".to_string(), ExprProgram::compile("b2").unwrap().into_program())]),
         ..StatsOptions::default()
     };
     let run = |opts: &StatsOptions, gpu| {

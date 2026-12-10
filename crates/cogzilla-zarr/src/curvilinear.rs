@@ -11,7 +11,7 @@
 //!   same `16×16` patch remain queryable.
 //! - Multi-hit / bowtie overlaps evaluate all intersecting leaf candidates deterministically.
 
-use cogzilla_proj::crs::walk_edge_bounds;
+use cogzilla_proj::edge_bounds::walk_edge_bounds;
 use cogzilla_proj::{CrsModel, normalize_geographic_lon, unwrap_lon_near};
 
 use crate::ZarrError;

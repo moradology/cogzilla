@@ -50,7 +50,7 @@ impl DelayedOrigin {
 /// Build an 8×8 tiled (2048×2048, 256×256 blocks) EPSG:3857 COG covering `base_tile`.
 /// At `base_tile.z + 3`, there are 64 distinct tiles (4 disjoint 16-tile viewports).
 fn build_8x8_tiled_3857_cog(base_tile: TileCoord) -> Bytes {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(base_tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(base_tile).to_array();
     let tile_dim = 256u32;
     let dim = tile_dim * 8;
     let blocks: Vec<Vec<u8>> = (0..64u8)
@@ -111,11 +111,7 @@ static VIEWPORT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 #[tokio::test]
 async fn cold_4vcpu_defaults_serve_16_tile_viewport_from_250ms_origin_with_zero_429s() {
     let _guard = VIEWPORT_TEST_LOCK.lock().await;
-    let base = TileCoord {
-        z: 10,
-        x: 512,
-        y: 512,
-    };
+    let base = TileCoord::new(10, 512, 512);
     let cog_bytes = build_8x8_tiled_3857_cog(base);
     // Keep origin delay > target_ms so upstream latency still exceeds the AIMD target,
     // while giving 2-vCPU debug CI runners headroom for local decode work.
@@ -158,11 +154,7 @@ async fn tight_16_limit_does_not_shrink_across_multiple_cold_viewports_from_250m
     // across 3 consecutive disjoint 16-tile uncached viewports (48 distinct tiles) against a
     // slow origin. Previously, viewport 1 shrunk limit 16 -> 13 and viewports 2..3
     // shed 3..5 tiles each with HTTP 429.
-    let base = TileCoord {
-        z: 10,
-        x: 512,
-        y: 512,
-    };
+    let base = TileCoord::new(10, 512, 512);
     let cog_bytes = build_8x8_tiled_3857_cog(base);
     let origin = DelayedOrigin::start(cog_bytes, Duration::from_millis(1200)).await;
 
@@ -199,11 +191,7 @@ async fn tight_16_limit_does_not_shrink_across_multiple_cold_viewports_from_250m
 #[tokio::test]
 async fn six_cold_viewports_at_once_are_not_shed_on_6_cores() {
     let _guard = VIEWPORT_TEST_LOCK.lock().await;
-    let base = TileCoord {
-        z: 10,
-        x: 512,
-        y: 512,
-    };
+    let base = TileCoord::new(10, 512, 512);
     let cog_bytes = build_8x8_tiled_3857_cog(base);
     let origin = DelayedOrigin::start(cog_bytes, Duration::from_millis(300)).await;
 

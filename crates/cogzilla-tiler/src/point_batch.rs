@@ -542,7 +542,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
             )
         } else {
             let (sx, sy) = crs.from_lonlat_deg(norm_lon, lat);
-            let sx = lon_domain.wrap_lon_into_domain(sx);
+            let sx = lon_domain.wrap(sx);
             ifd.crs_to_pixel_pt(sx, sy)
         };
         if collect_stencil_tiles_with(

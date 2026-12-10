@@ -31,11 +31,8 @@ use cogzilla_gpu::{
 use cogzilla_kernel::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_u8_row,
 };
-use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, CustomColormap, ExprProgram,
-    LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm,
-    SpectralExpr, encode_rgba_tile,
-};
+use cogzilla_kernel::{BandSource, ColorFormula, ColormapName, CustomColormapLookup, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr, encode_rgba_tile};
+use crate::ExprProgram;
 #[cfg(test)]
 use cogzilla_kernel::DemAlgorithm;
 
@@ -764,7 +761,7 @@ pub(super) struct GpuEligibility<'a> {
     pub(super) resample: Option<(ResampleMode, &'a BboxCoordSource<'a>, bool)>,
     pub(super) bands: Option<usize>,
     pub(super) color_formula: Option<&'a cogzilla_kernel::ColorFormula>,
-    pub(super) expr: Option<&'a cogzilla_kernel::ExprProgram>,
+    pub(super) expr: Option<&'a crate::ExprProgram>,
 }
 
 impl<'a> GpuEligibility<'a> {
@@ -806,14 +803,14 @@ impl<'a> GpuEligibility<'a> {
         }
 
         if let Some(cf) = self.color_formula {
-            let (lut_opt, saturation) = cf
-                .as_lut_then_saturation()
+            let sp = cf
+                .as_single_pass()
                 .ok_or(GpuEligibilityError::UnsupportedColorFormula)?;
             let rgb_lut =
-                lut_opt.map(|(r, g, b)| cogzilla_gpu::GpuColorFormula::pack_rgb_luts(r, g, b));
+                sp.luts.map(|[r, g, b]| cogzilla_gpu::GpuColorFormula::pack_rgb_luts(r, g, b));
             out.formula = Some(cogzilla_gpu::GpuColorFormula {
                 rgb_lut,
-                saturation,
+                saturation: sp.saturation,
             });
         }
 
@@ -894,7 +891,7 @@ impl<'a> GpuEligibility<'a> {
 
     #[inline]
     pub(super) fn expr(
-        prog: &'a cogzilla_kernel::ExprProgram,
+        prog: &'a crate::ExprProgram,
     ) -> Result<Vec<cogzilla_gpu::GpuInstr>, GpuEligibilityError> {
         Self {
             expr: Some(prog),
@@ -954,7 +951,7 @@ fn styled_pixel_output_for_lut(
 }
 
 fn build_plte_nodata(rgb: &[[u8; 3]; 256]) -> [u8; 768] {
-    cogzilla_kernel::colormap::build_nodata_plte(rgb).0
+    *cogzilla_kernel::colormap::NodataPalette::from_rgb(rgb).plte()
 }
 
 fn encode_indexed_u8_png(idx_bytes: &[u8], width: u32, height: u32, rgb: &[[u8; 3]; 256]) -> Bytes {
@@ -1887,46 +1884,37 @@ impl GpuBackend {
     }
 
     /// Resolve the effective 256-entry RGB LUT for any single-band, DEM, CustomExpr, or Spectral
-    /// GPU render, supporting opaque rescaled `CustomColormap` and zero-cost `ColorFormula`
+    /// GPU render, supporting opaque rescaled `CustomColormapLookup` and zero-cost `ColorFormula`
     /// folding (all `Gamma` / `Sigmoidal` / `Saturation` / `Brightness` / `Contrast` ops folded
     /// in ~1 µs on 256 LUT entries instead of millions of pixels).
     pub fn resolve_styled_rgb_lut(
         colormap: ColormapName,
-        custom_lut: Option<&CustomColormap>,
+        custom_lut: Option<&CustomColormapLookup>,
         color_formula: Option<&ColorFormula>,
     ) -> Option<[[u8; 3]; 256]> {
-        match custom_lut {
-            None => {
-                // Match TiTiler / rio-tiler CPU rule: apply `color_formula` to the rescaled
-                // grayscale byte `[i, i, i]` BEFORE looking up the built-in colormap.
-                let base = colormap.lut().rgb;
-                if let Some(cf) = color_formula {
-                    let mut out = [[0u8; 3]; 256];
-                    for (i, slot) in out.iter_mut().enumerate() {
-                        let (r, _, _) = cf.apply_rgb(i as u8, i as u8, i as u8);
-                        *slot = base[r as usize];
-                    }
-                    Some(out)
-                } else {
-                    Some(base)
-                }
-            }
-            Some(CustomColormap::Discrete {
-                lut,
-                extra,
-                direct_lookup: false,
-            }) if extra.is_empty() && lut.rgba_u32.iter().all(|&p| (p >> 24) == 255) => {
-                let mut rgb = lut.rgb;
-                if let Some(cf) = color_formula {
-                    for entry in &mut rgb {
-                        let (r, g, b) = cf.apply_rgb(entry[0], entry[1], entry[2]);
-                        *entry = [r, g, b];
-                    }
-                }
-                Some(rgb)
-            }
-            Some(_) => None,
+        let Some(custom) = custom_lut else {
+            // Match TiTiler / rio-tiler CPU rule: apply `color_formula` to the rescaled
+            // grayscale byte `[i, i, i]` BEFORE looking up the built-in colormap.
+            let base = *colormap.lut().rgb();
+            let Some(cf) = color_formula else { return Some(base) };
+            return Some(std::array::from_fn(|i| {
+                let [r, _, _] = cf.apply([i as u8; 3]);
+                base[usize::from(r)]
+            }));
+        };
+        // Only a rescaled, fully opaque 0..=255 discrete table folds into a GPU RGB LUT.
+        if custom.keys() != cogzilla_kernel::ColormapKeys::Rescaled {
+            return None;
         }
+        let lut = custom.map().as_byte_lut()?;
+        if !lut.rgba_u32().iter().all(|&p| (p >> 24) == 255) {
+            return None;
+        }
+        let mut rgb = *lut.rgb();
+        if let Some(cf) = color_formula {
+            cf.apply_rgb(&mut rgb);
+        }
+        Some(rgb)
     }
 
     /// Encode an RGBA8 image buffer, routing `.jpg` outputs through `GpuJpegEncoder`

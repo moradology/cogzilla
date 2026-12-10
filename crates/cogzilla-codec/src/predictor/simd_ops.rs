@@ -498,8 +498,7 @@ pub(crate) mod decode {
     #[target_feature(enable = "avx2")]
     #[inline]
     pub(crate) unsafe fn prefix_sum_u8_stride3_chunk(ptr: *mut u8, carry: &mut Carry3) {
-        let bcast_last3 =
-            _mm_setr_epi8(9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, -1, -1, -1, -1);
+        let bcast_last3 = _mm_setr_epi8(9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, -1, -1, -1, -1);
         let mut v = unsafe { _mm_loadu_si128(ptr as *const __m128i) };
         v = _mm_add_epi8(v, _mm_slli_si128::<3>(v));
         v = _mm_add_epi8(v, _mm_slli_si128::<6>(v));
@@ -854,16 +853,28 @@ pub(crate) mod decode {
         let t3 = _mm256_unpackhi_epi16(hi01, hi23);
 
         let f0 = unsafe {
-            f32_stats_update(_mm256_castsi256_ps(_mm256_permute2x128_si256::<0x20>(t0, t1)), st)
+            f32_stats_update(
+                _mm256_castsi256_ps(_mm256_permute2x128_si256::<0x20>(t0, t1)),
+                st,
+            )
         };
         let f1 = unsafe {
-            f32_stats_update(_mm256_castsi256_ps(_mm256_permute2x128_si256::<0x20>(t2, t3)), st)
+            f32_stats_update(
+                _mm256_castsi256_ps(_mm256_permute2x128_si256::<0x20>(t2, t3)),
+                st,
+            )
         };
         let f2 = unsafe {
-            f32_stats_update(_mm256_castsi256_ps(_mm256_permute2x128_si256::<0x31>(t0, t1)), st)
+            f32_stats_update(
+                _mm256_castsi256_ps(_mm256_permute2x128_si256::<0x31>(t0, t1)),
+                st,
+            )
         };
         let f3 = unsafe {
-            f32_stats_update(_mm256_castsi256_ps(_mm256_permute2x128_si256::<0x31>(t2, t3)), st)
+            f32_stats_update(
+                _mm256_castsi256_ps(_mm256_permute2x128_si256::<0x31>(t2, t3)),
+                st,
+            )
         };
 
         unsafe {
@@ -913,11 +924,7 @@ pub(crate) mod decode {
 
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn transpose_store_16(
-        bytes: [__m128i; 4],
-        dst_p: *mut f32,
-        st: &mut F32StatsState,
-    ) {
+    unsafe fn transpose_store_16(bytes: [__m128i; 4], dst_p: *mut f32, st: &mut F32StatsState) {
         let [b0, b1, b2, b3] = bytes;
         let lo01 = _mm_unpacklo_epi8(b0, b1);
         let hi01 = _mm_unpackhi_epi8(b0, b1);
@@ -930,10 +937,16 @@ pub(crate) mod decode {
         let f3 = _mm_castsi128_ps(_mm_unpackhi_epi16(hi01, hi23));
 
         let v0 = unsafe {
-            f32_stats_update(_mm256_insertf128_ps::<1>(_mm256_castps128_ps256(f0), f1), st)
+            f32_stats_update(
+                _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(f0), f1),
+                st,
+            )
         };
         let v1 = unsafe {
-            f32_stats_update(_mm256_insertf128_ps::<1>(_mm256_castps128_ps256(f2), f3), st)
+            f32_stats_update(
+                _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(f2), f3),
+                st,
+            )
         };
         unsafe {
             _mm256_storeu_ps(dst_p, v0);
@@ -1013,10 +1026,9 @@ pub(crate) mod decode {
             );
             v = u8x16_add(v, *carry);
             v128_store(ptr as *mut v128, v);
-            *carry =
-                i8x16_shuffle::<15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15>(
-                    v, v,
-                );
+            *carry = i8x16_shuffle::<15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15>(
+                v, v,
+            );
         }
     }
 
@@ -1311,10 +1323,9 @@ pub(crate) mod decode {
                 v = u8x16_add(v, *carry);
                 v128_store64_lane::<0>(v, ptr as *mut u64);
                 v128_store32_lane::<2>(v, ptr.add(8) as *mut u32);
-                *carry =
-                    i8x16_shuffle::<9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 16, 16, 16, 16>(
-                        v, st.zero,
-                    );
+                *carry = i8x16_shuffle::<9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 16, 16, 16, 16>(
+                    v, st.zero,
+                );
             }
             let chs = [
                 i8x16_shuffle::<0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9, 0, 3, 6, 9>(v, v),
@@ -1394,14 +1405,14 @@ pub(crate) mod decode {
 
             let lo01 =
                 i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(b0, b1);
-            let hi01 = i8x16_shuffle::<
-                8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31,
-            >(b0, b1);
+            let hi01 = i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(
+                b0, b1,
+            );
             let lo23 =
                 i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(b2, b3);
-            let hi23 = i8x16_shuffle::<
-                8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31,
-            >(b2, b3);
+            let hi23 = i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(
+                b2, b3,
+            );
 
             let f0 = f32_stats_update(u16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(lo01, lo23), st);
             let f1 = f32_stats_update(u16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(lo01, lo23), st);

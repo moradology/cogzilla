@@ -9,12 +9,7 @@ fn tms_error_kind_classifies_every_variant() {
     assert_eq!(
         TmsError::UnsupportedCrs {
             epsg: 9999,
-            source: ProjError::UnsupportedCrs {
-                reason: "unsupported".into(),
-                projected: Some(9999),
-                geographic: None,
-                coord_trans: None,
-            },
+            source: CrsError::Unsupported { reason: "unsupported".into() },
         }
         .kind(),
         ErrorKind::Unsupported
@@ -50,20 +45,12 @@ fn tms_error_kind_classifies_every_variant() {
         ErrorKind::InvalidInput
     );
     assert_eq!(
-        TmsError::Proj(ProjError::UnsupportedCrs {
-            reason: "polar".into(),
-            projected: Some(3031),
-            geographic: None,
-            coord_trans: None,
-        })
+        TmsError::Proj(CrsError::Unsupported { reason: "polar".into() })
         .kind(),
         ErrorKind::Unsupported
     );
     assert_eq!(
-        TmsError::Proj(ProjError::InvalidCrsString {
-            input: "EPSG:nope".into(),
-            reason: "not numeric".into(),
-        })
+        TmsError::Proj(CrsError::Invalid { input: "EPSG:nope".into(), reason: "not numeric".into() })
         .kind(),
         ErrorKind::InvalidInput
     );

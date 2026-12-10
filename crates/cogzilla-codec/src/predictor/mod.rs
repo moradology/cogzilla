@@ -18,9 +18,9 @@ pub use pred1::{
     reconstruct_f64_uncompressed, reconstruct_predictor1, reconstruct_subbyte, reconstruct_uint12,
 };
 pub use pred2::{
-    encode_predictor2_le, reconstruct_complex_int, reconstruct_i16, reconstruct_i8,
+    encode_predictor2_le, reconstruct_complex_int, reconstruct_i8, reconstruct_i16,
     reconstruct_int32, reconstruct_int64, reconstruct_int64_exact, reconstruct_predictor2,
-    reconstruct_u16, reconstruct_u8,
+    reconstruct_u8, reconstruct_u16,
 };
 pub(crate) use pred3::reconstruct_complex_float_impl;
 pub use pred3::{
@@ -28,8 +28,8 @@ pub use pred3::{
     reconstruct_f16, reconstruct_f64, reconstruct_predictor3,
 };
 
-use crate::{ByteOrder, CodecError};
 use crate::slab::BlockStats;
+use crate::{ByteOrder, CodecError};
 
 /// Tile dimensions and byte order shared across predictor reconstruction entry points.
 #[derive(Debug, Clone, Copy)]
@@ -81,16 +81,19 @@ pub(super) fn validate_tile_buf(
         expected: usize::MAX,
         got: raw_len,
     })?;
-    let samples_per_row = w.checked_mul(bands_in_tile).ok_or(CodecError::SizeMismatch {
-        expected: usize::MAX,
-        got: raw_len,
-    })?;
-    let row_bytes = samples_per_row
-        .checked_mul(bytes_per_sample)
+    let samples_per_row = w
+        .checked_mul(bands_in_tile)
         .ok_or(CodecError::SizeMismatch {
             expected: usize::MAX,
             got: raw_len,
         })?;
+    let row_bytes =
+        samples_per_row
+            .checked_mul(bytes_per_sample)
+            .ok_or(CodecError::SizeMismatch {
+                expected: usize::MAX,
+                got: raw_len,
+            })?;
     let expected_bytes = row_bytes.checked_mul(h).ok_or(CodecError::SizeMismatch {
         expected: usize::MAX,
         got: raw_len,

@@ -66,7 +66,10 @@ fn empty_stats_marks_all_pixels_masked() {
     assert_eq!(stats.majority, None);
     assert_eq!(stats.minority, None);
     assert_eq!(stats.unique_bins, 0);
-    assert_eq!(stats.percentiles, vec![(5.0, None), (50.0, None), (95.0, None)]);
+    assert_eq!(
+        stats.percentiles,
+        vec![(5.0, None), (50.0, None), (95.0, None)]
+    );
     assert!(stats.hist_counts.is_empty());
     assert!(stats.hist_edges.is_empty());
 }
@@ -321,7 +324,13 @@ fn decode_stats_readback_rounds_valid_percent_to_two_decimals() {
         valid_count: 1,
         ..Zeroable::zeroed()
     };
-    let s1 = decode_stats_readback(&pack_stats_readback(res_one, &[1], &[1], &[0.0]), 3, 1, None, &[]);
+    let s1 = decode_stats_readback(
+        &pack_stats_readback(res_one, &[1], &[1], &[0.0]),
+        3,
+        1,
+        None,
+        &[],
+    );
     assert_eq!(s1.valid_percent, 33.33);
     assert_eq!(s1.masked_pixels, 2);
 
@@ -330,7 +339,13 @@ fn decode_stats_readback_rounds_valid_percent_to_two_decimals() {
         sum: 2.0,
         ..res_one
     };
-    let s2 = decode_stats_readback(&pack_stats_readback(res_two, &[2], &[2], &[0.0]), 3, 1, None, &[]);
+    let s2 = decode_stats_readback(
+        &pack_stats_readback(res_two, &[2], &[2], &[0.0]),
+        3,
+        1,
+        None,
+        &[],
+    );
     assert_eq!(s2.valid_percent, 66.67);
     assert_eq!(s2.masked_pixels, 1);
 }
@@ -352,7 +367,9 @@ fn decode_stats_readback_saturates_masked_pixels_when_total_is_zero() {
 
 #[test]
 fn gpu_stats_reducer_matches_cpu_exact_and_percentiles() {
-    let Some(ctx) = crate::context::test_gpu_context("gpu_stats_reducer_matches_cpu_exact_and_percentiles") else {
+    let Some(ctx) =
+        crate::context::test_gpu_context("gpu_stats_reducer_matches_cpu_exact_and_percentiles")
+    else {
         return;
     };
     let mut reducer = GpuStatsReducer::new(&ctx);
@@ -408,7 +425,9 @@ fn gpu_stats_reducer_matches_cpu_exact_and_percentiles() {
 
 #[test]
 fn gpu_histogram_inner_bin_edge_ties_match_numpy() {
-    let Some(ctx) = crate::context::test_gpu_context("gpu_histogram_inner_bin_edge_ties_match_numpy") else {
+    let Some(ctx) =
+        crate::context::test_gpu_context("gpu_histogram_inner_bin_edge_ties_match_numpy")
+    else {
         return;
     };
     let mut reducer = GpuStatsReducer::new(&ctx);

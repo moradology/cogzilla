@@ -242,20 +242,20 @@ fn colorize_f32_plane_rgba_and_png_special_values_and_rescale_modes() {
     assert_eq!(&rgba[0..4], &[0, 0, 0, 0], "NaN must be transparent");
     assert_eq!(
         &rgba[4..8],
-        &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255],
+        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255],
         "-inf must clamp to LUT index 0"
     );
     assert_eq!(
         &rgba[8..12],
-        &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]
+        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
     );
     assert_eq!(
         &rgba[16..20],
-        &[lut.rgb[255][0], lut.rgb[255][1], lut.rgb[255][2], 255]
+        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255]
     );
     assert_eq!(
         &rgba[20..24],
-        &[lut.rgb[255][0], lut.rgb[255][1], lut.rgb[255][2], 255],
+        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255],
         "+inf must clamp to LUT index 255"
     );
 
@@ -266,15 +266,15 @@ fn colorize_f32_plane_rgba_and_png_special_values_and_rescale_modes() {
     assert_eq!(&zero_w[0..4], &[0, 0, 0, 0]);
     assert_eq!(
         &zero_w[8..12],
-        &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]
+        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
     );
     assert_eq!(
         &zero_w[12..16],
-        &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]
+        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
     );
     assert_eq!(
         &zero_w[16..20],
-        &[lut.rgb[255][0], lut.rgb[255][1], lut.rgb[255][2], 255]
+        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255]
     );
 
     // Inverted rescale [100, 0]: 0.0 -> 255, 100.0 -> 0, -inf -> 255, +inf -> 0.
@@ -283,19 +283,19 @@ fn colorize_f32_plane_rgba_and_png_special_values_and_rescale_modes() {
     assert_eq!(&inv[0..4], &[0, 0, 0, 0]);
     assert_eq!(
         &inv[4..8],
-        &[lut.rgb[255][0], lut.rgb[255][1], lut.rgb[255][2], 255]
+        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255]
     );
     assert_eq!(
         &inv[8..12],
-        &[lut.rgb[255][0], lut.rgb[255][1], lut.rgb[255][2], 255]
+        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255]
     );
     assert_eq!(
         &inv[16..20],
-        &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]
+        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
     );
     assert_eq!(
         &inv[20..24],
-        &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]
+        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
     );
 
     // PNG encoding succeeds with valid PNG signature and rejects dimension mismatch / bad cmap.
@@ -422,12 +422,16 @@ fn custom_colormap_parsing_normalization_and_style_rejection() {
     let discrete = parse_custom_colormap(Some(r#"{"1":[255,0,0,255]}"#), false)
         .unwrap()
         .expect("discrete custom_colormap");
-    assert!(matches!(discrete, CustomColormap::Discrete { direct_lookup: true, .. }));
+    // Raw key lookup ignores rescale bounds and matches only exact discrete class 1.
+    assert_eq!(discrete.color(1.0, 0.0, 1000.0), [255, 0, 0, 255]);
+    assert_eq!(discrete.color(2.0, 0.0, 1000.0), [0, 0, 0, 0]);
 
     let interval = parse_custom_colormap(Some(r#"[[[0,10],[0,255,0,255]]]"#), true)
         .unwrap()
         .expect("interval custom_colormap");
-    assert!(matches!(interval, CustomColormap::Intervals { direct_lookup: false, .. }));
+    // Rescaled lookup maps [0, 100] -> [0, 255]: 1.0 -> 2.55 in [0, 10), 5.0 -> 12.75 outside.
+    assert_eq!(interval.color(1.0, 0.0, 100.0), [0, 255, 0, 255]);
+    assert_eq!(interval.color(5.0, 0.0, 100.0), [0, 0, 0, 0]);
 
     assert!(parse_custom_colormap(None, false).unwrap().is_none());
     assert!(parse_custom_colormap(Some(""), false).unwrap().is_none());
@@ -653,10 +657,12 @@ fn compile_options_accepts_raw_json_object_and_array_custom_colormap() {
     let h_obj = engine.compile_render_options(obj_opts).unwrap();
     engine.with_tables(|t| {
         let entry = t.compiled_render_opts.get(&h_obj).unwrap();
-        assert!(matches!(
-            entry.custom_colormap,
-            Some(CustomColormap::Discrete { .. })
-        ));
+        let lut = entry
+            .custom_colormap
+            .as_ref()
+            .expect("discrete custom_colormap");
+        assert_eq!(lut.color(1.0, 0.0, 255.0), [255, 0, 0, 255]);
+        assert_eq!(lut.color(2.0, 0.0, 255.0), [0, 0, 0, 0]);
     });
 
     let arr_opts: RenderOptions = serde_json::from_str(
@@ -666,10 +672,12 @@ fn compile_options_accepts_raw_json_object_and_array_custom_colormap() {
     let h_arr = engine.compile_render_options(arr_opts).unwrap();
     engine.with_tables(|t| {
         let entry = t.compiled_render_opts.get(&h_arr).unwrap();
-        assert!(matches!(
-            entry.custom_colormap,
-            Some(CustomColormap::Intervals { .. })
-        ));
+        let lut = entry
+            .custom_colormap
+            .as_ref()
+            .expect("interval custom_colormap");
+        assert_eq!(lut.color(5.0, 0.0, 255.0), [0, 255, 0, 255]);
+        assert_eq!(lut.color(15.0, 0.0, 255.0), [0, 0, 0, 0]);
     });
 
     #[cfg(feature = "zarr")]
@@ -681,10 +689,12 @@ fn compile_options_accepts_raw_json_object_and_array_custom_colormap() {
         let zh = engine.compile_zarr_options(z_obj).unwrap();
         engine.with_tables(|t| {
             let entry = t.compiled_zarr_opts.get(&zh).unwrap();
-            assert!(matches!(
-                entry.custom_colormap,
-                Some(CustomColormap::Discrete { .. })
-            ));
+            let lut = entry
+                .custom_colormap
+                .as_ref()
+                .expect("zarr discrete custom_colormap");
+            assert_eq!(lut.color(10.0, 0.0, 255.0), [0, 128, 255, 255]);
+            assert_eq!(lut.color(11.0, 0.0, 255.0), [0, 0, 0, 0]);
         });
     }
 }

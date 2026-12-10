@@ -11,16 +11,29 @@ fn band_math_blocks_read_as_one_band() {
             width: 2,
             height: 2,
             data: BandData::F32(slab),
-            stats: BlockStats { all_nodata: false, no_nodata: false, min: 0.0, max: 0.0 },
+            stats: BlockStats {
+                all_nodata: false,
+                no_nodata: false,
+                min: 0.0,
+                max: 0.0,
+            },
         }
     };
-    let (a, b) = (block(&[1.0, 2.0, f32::NAN, 4.0]), block(&[10.0, 20.0, 30.0, 40.0]));
-    let prog = crate::expr_vm::ExprProgram::compile("b1*2+b2").unwrap();
+    let (a, b) = (
+        block(&[1.0, 2.0, f32::NAN, 4.0]),
+        block(&[10.0, 20.0, 30.0, 40.0]),
+    );
+    let prog = crate::expr_vm::Program::compile("b1*2+b2").unwrap();
     let (ar, br) = ([Some(&a), None], [Some(&b), None]);
-    let out = band_math_blocks(&prog, &[(&ar[..], None, None), (&br[..], None, Some((0.5, 1.0)))]);
+    let out = band_math_blocks(
+        &prog,
+        &[(&ar[..], None, None), (&br[..], None, Some((0.5, 1.0)))],
+    );
     // b2 is unscaled first; a pixel missing in b1 is missing; a block missing in both stays so.
     let first = out[0].as_ref().unwrap();
-    let BandData::F32(slab) = &first.data else { panic!("f32") };
+    let BandData::F32(slab) = &first.data else {
+        panic!("f32")
+    };
     let v = slab.as_slice();
     assert_eq!((v[0], v[1], v[3]), (8.0, 15.0, 29.0));
     assert!(v[2].is_nan());
@@ -28,16 +41,28 @@ fn band_math_blocks_read_as_one_band() {
     assert!(out[1].is_none());
     // A request nodata masks the input's matching pixels.
     let out = band_math_blocks(&prog, &[(&ar[..], Some(2.0), None), (&br[..], None, None)]);
-    let BandData::F32(slab) = &out[0].as_ref().unwrap().data else { panic!("f32") };
+    let BandData::F32(slab) = &out[0].as_ref().unwrap().data else {
+        panic!("f32")
+    };
     assert!(slab.as_slice()[1].is_nan());
     // Arithmetic with no value to give over bands that have one is a number, as numpy's
     // `nan_to_num` makes it (0/0 and the root of a negative are 0); a missing band is not.
     for expr in ["(b1-1)/(b1-1)", "sqrt(1-b1)+1"] {
-        let prog = crate::expr_vm::ExprProgram::compile(expr).unwrap();
+        let prog = crate::expr_vm::Program::compile(expr).unwrap();
         let out = band_math_blocks(&prog, &[(&ar[..], None, None)]);
-        let BandData::F32(slab) = &out[0].as_ref().unwrap().data else { panic!("f32") };
+        let BandData::F32(slab) = &out[0].as_ref().unwrap().data else {
+            panic!("f32")
+        };
         let v = slab.as_slice();
-        assert_eq!((v[0], v[1]), if expr.starts_with("sqrt") { (1.0, 0.0) } else { (0.0, 1.0) }, "{expr}");
+        assert_eq!(
+            (v[0], v[1]),
+            if expr.starts_with("sqrt") {
+                (1.0, 0.0)
+            } else {
+                (0.0, 1.0)
+            },
+            "{expr}"
+        );
         assert!(v[2].is_nan(), "{expr}");
     }
 }
@@ -45,7 +70,8 @@ fn band_math_blocks_read_as_one_band() {
 #[test]
 fn band_source_scale_offset_applies_consistently_and_disables_raw_fastpaths() {
     let mut slab = AlignedF32Slab::new_uninit(4);
-    slab.as_mut_slice().copy_from_slice(&[100.0, 200.0, f32::NAN, 400.0]);
+    slab.as_mut_slice()
+        .copy_from_slice(&[100.0, 200.0, f32::NAN, 400.0]);
     let band = DecodedBand {
         width: 2,
         height: 2,
@@ -123,31 +149,11 @@ fn single_block_fast_paths_reject_f32_inexact_base_coords() {
     };
     let blocks = [Some(&band)];
     // base_col = 263_173 * 255 = 67_109_115 > 2^24, not exactly representable in f32.
-    let src_inexact = BandSource::new(
-        70_000_000,
-        255,
-        255,
-        255,
-        263_173,
-        0,
-        1,
-        1,
-        &blocks,
-    );
+    let src_inexact = BandSource::new(70_000_000, 255, 255, 255, 263_173, 0, 1, 1, &blocks);
     assert!(src_inexact.single_block_flat().is_none());
 
     // Power-of-two aligned base_col (262_144 * 256 = 67_108_864 = 2^26) IS exact in f32.
-    let src_exact = BandSource::new(
-        70_000_000,
-        256,
-        256,
-        256,
-        262_144,
-        0,
-        1,
-        1,
-        &blocks,
-    );
+    let src_exact = BandSource::new(70_000_000, 256, 256, 256, 262_144, 0, 1, 1, &blocks);
     assert!(src_exact.single_block_flat().is_some());
 }
 
@@ -214,8 +220,8 @@ fn band_source_new_rejects_grid_overflow() {
 
 #[test]
 fn copy_band_data_rect_to_f32_guards_short_slices_and_overflow() {
-    use std::sync::Arc;
     use cogzilla_codec::BandData;
+    use std::sync::Arc;
 
     let u8_band = BandData::U8 {
         data: vec![1u8, 2, 3, 4].into_boxed_slice(),
@@ -224,16 +230,46 @@ fn copy_band_data_rect_to_f32_guards_short_slices_and_overflow() {
     let mut dst = vec![-1.0f32; 4];
 
     // Source too short for 4x4 copy
-    copy_band_data_rect_to_f32(&u8_band, 4, 0, 0, 4, 4, &mut dst, 4, 0, 0, None, None, false);
+    copy_band_data_rect_to_f32(
+        &u8_band, 4, 0, 0, 4, 4, &mut dst, 4, 0, 0, None, None, false,
+    );
     assert_eq!(dst, vec![-1.0; 4]);
 
     // Destination too short
     let mut small_dst = vec![-1.0f32; 2];
-    copy_band_data_rect_to_f32(&u8_band, 2, 0, 0, 2, 2, &mut small_dst, 2, 0, 0, None, None, false);
+    copy_band_data_rect_to_f32(
+        &u8_band,
+        2,
+        0,
+        0,
+        2,
+        2,
+        &mut small_dst,
+        2,
+        0,
+        0,
+        None,
+        None,
+        false,
+    );
     assert_eq!(small_dst, vec![-1.0; 2]);
 
     // Overflowing stride/offset
-    copy_band_data_rect_to_f32(&u8_band, usize::MAX, 0, 1, 2, 2, &mut dst, 2, 0, 0, None, None, false);
+    copy_band_data_rect_to_f32(
+        &u8_band,
+        usize::MAX,
+        0,
+        1,
+        2,
+        2,
+        &mut dst,
+        2,
+        0,
+        0,
+        None,
+        None,
+        false,
+    );
     assert_eq!(dst, vec![-1.0; 4]);
 
     // Invalid RGB channel >= 3
@@ -242,7 +278,9 @@ fn copy_band_data_rect_to_f32_guards_short_slices_and_overflow() {
         channel: 3,
         nodata: None,
     };
-    copy_band_data_rect_to_f32(&rgb_band, 2, 0, 0, 2, 2, &mut dst, 2, 0, 0, None, None, false);
+    copy_band_data_rect_to_f32(
+        &rgb_band, 2, 0, 0, 2, 2, &mut dst, 2, 0, 0, None, None, false,
+    );
     assert_eq!(dst, vec![-1.0; 4]);
 }
 
@@ -303,7 +341,10 @@ fn copy_band_data_rect_to_f64_preserves_wide_values_and_exact_nodata() {
         None,
         true,
     );
-    assert!(dst32[0].is_finite(), "16777217 must not be masked as nodata 16777216");
+    assert!(
+        dst32[0].is_finite(),
+        "16777217 must not be masked as nodata 16777216"
+    );
     assert!(dst32[1].is_nan(), "exact nodata 16777216 must be masked");
 }
 
@@ -398,8 +439,7 @@ fn band_source_try_new_accepts_valid_edge_blocks_with_tile_stride() {
     let mut full_slab = AlignedF32Slab::new_uninit((tile_w * tile_h) as usize);
     full_slab.as_mut_slice().fill(0.0);
     full_slab.as_mut_slice()[0] = 11.0;
-    full_slab.as_mut_slice()[(blk_h as usize - 1) * tile_w as usize + (blk_w as usize - 1)] =
-        99.0;
+    full_slab.as_mut_slice()[(blk_h as usize - 1) * tile_w as usize + (blk_w as usize - 1)] = 99.0;
     let full_band = DecodedBand {
         width: blk_w,
         height: blk_h,
@@ -543,8 +583,7 @@ fn scale_offset_preserves_f64_complex_precision_and_restores_no_nodata_1629() {
     let scale = 1.0_f64 + 2.0_f64.powi(-30);
     let offset = 0.25_f64;
     let blocks = [Some(&complex_block)];
-    let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks)
-        .with_scale_offset_f64(scale, offset);
+    let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks).with_scale_offset_f64(scale, offset);
     assert!(src.no_nodata());
     assert!(!src.is_unscaled_no_nodata());
     let (got_re, got_im) = src.sample_complex_f64_checked(0, 0);
@@ -566,7 +605,8 @@ fn scale_offset_preserves_f64_complex_precision_and_restores_no_nodata_1629() {
 fn read_row_segment_minimally_backed_partial_block_beyond_width_returns_nan() {
     // tile_w = 4, tile_h = 4, partial block 2x2 backed by exact minimum (2-1)*4 + 2 = 6 f32s.
     let mut slab = AlignedF32Slab::new_uninit(6);
-    slab.as_mut_slice().copy_from_slice(&[1.0, 2.0, 0.0, 0.0, 5.0, 6.0]);
+    slab.as_mut_slice()
+        .copy_from_slice(&[1.0, 2.0, 0.0, 0.0, 5.0, 6.0]);
     let blk = DecodedBand {
         width: 2,
         height: 2,
@@ -610,43 +650,68 @@ fn read_row_segment_minimally_backed_partial_block_beyond_width_returns_nan() {
 #[cfg(feature = "expr-vm")]
 #[test]
 fn band_math_blocks_chunk_boundaries_atan2_and_over_16_bands_fallback() {
-    use crate::expr_vm::ExprProgram;
+    use crate::expr_vm::{PointwiseProgram, Program};
 
-    let prog = ExprProgram::compile("arctan2(b2, b1)").unwrap();
+    let pointwise = PointwiseProgram::compile("arctan2(b2, b1)").unwrap();
+    let prog = Program::Pointwise(pointwise.clone());
     for len in [63u32, 64, 65, 130] {
         let mut s1 = AlignedF32Slab::new_uninit(len as usize);
         let mut s2 = AlignedF32Slab::new_uninit(len as usize);
         for i in 0..len as usize {
-            s1.as_mut_slice()[i] = if i % 17 == 0 { f32::NAN } else { (i as f32) * 0.5 - 10.0 };
-            s2.as_mut_slice()[i] = if i % 29 == 0 { f32::NAN } else { 15.0 - (i as f32) * 0.25 };
+            s1.as_mut_slice()[i] = if i % 17 == 0 {
+                f32::NAN
+            } else {
+                (i as f32) * 0.5 - 10.0
+            };
+            s2.as_mut_slice()[i] = if i % 29 == 0 {
+                f32::NAN
+            } else {
+                15.0 - (i as f32) * 0.25
+            };
         }
         let b1 = DecodedBand {
             width: len,
             height: 1,
             data: BandData::F32(s1),
-            stats: BlockStats { min: -10.0, max: 60.0, all_nodata: false, no_nodata: false },
+            stats: BlockStats {
+                min: -10.0,
+                max: 60.0,
+                all_nodata: false,
+                no_nodata: false,
+            },
         };
         let b2 = DecodedBand {
             width: len,
             height: 1,
             data: BandData::F32(s2),
-            stats: BlockStats { min: -20.0, max: 15.0, all_nodata: false, no_nodata: false },
+            stats: BlockStats {
+                min: -20.0,
+                max: 15.0,
+                all_nodata: false,
+                no_nodata: false,
+            },
         };
         let arr1 = [Some(&b1)];
         let arr2 = [Some(&b2)];
         let inputs = [(arr1.as_slice(), None, None), (arr2.as_slice(), None, None)];
         let res = band_math_blocks(&prog, &inputs);
         let out_band = res[0].as_ref().unwrap();
-        let BandData::F32(ref out_slab) = out_band.data else { panic!("expected F32") };
-        let BandData::F32(ref in1) = b1.data else { unreachable!() };
-        let BandData::F32(ref in2) = b2.data else { unreachable!() };
+        let BandData::F32(ref out_slab) = out_band.data else {
+            panic!("expected F32")
+        };
+        let BandData::F32(ref in1) = b1.data else {
+            unreachable!()
+        };
+        let BandData::F32(ref in2) = b2.data else {
+            unreachable!()
+        };
         for i in 0..len as usize {
             let (x, y) = (in1[i], in2[i]);
             let got = out_slab[i];
             if x.is_nan() || y.is_nan() {
                 assert!(got.is_nan(), "len={len} i={i}: expected NaN, got {got}");
             } else {
-                let want = band_math_nan_to_num(prog.eval(&[x, y]));
+                let want = band_math_nan_to_num(pointwise.eval(&[x, y]));
                 assert!(
                     (got - want).abs() <= 1e-6,
                     "len={len} i={i}: got {got}, want {want}"
@@ -655,8 +720,8 @@ fn band_math_blocks_chunk_boundaries_atan2_and_over_16_bands_fallback() {
         }
     }
 
-    // >16 input slots in `inputs` must fall back to scalar `prog.eval(&vals)` without truncating.
-    let prog_sum = ExprProgram::compile("b1 + b2").unwrap();
+    // More inputs than band slots fall back to scalar evaluation over the leading slots.
+    let prog_sum = Program::compile("b1 + b2").unwrap();
     let bands: Vec<DecodedBand> = (0..17)
         .map(|k| {
             let mut s = AlignedF32Slab::new_uninit(4);
@@ -678,6 +743,8 @@ fn band_math_blocks_chunk_boundaries_atan2_and_over_16_bands_fallback() {
     let many_inputs: Vec<BandMathBlockInput<'_>> =
         slots.iter().map(|s| (s.as_slice(), None, None)).collect();
     let many_out = band_math_blocks(&prog_sum, &many_inputs);
-    let BandData::F32(ref s) = many_out[0].as_ref().unwrap().data else { panic!("expected F32") };
+    let BandData::F32(ref s) = many_out[0].as_ref().unwrap().data else {
+        panic!("expected F32")
+    };
     assert_eq!(s.as_slice(), &[3.0, 3.0, 3.0, 3.0]);
 }

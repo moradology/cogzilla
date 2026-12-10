@@ -64,7 +64,7 @@ fn resolve_contour_bbox_dims(
 ) -> Result<([f64; 4], CrsModel, u32, u32), TilerError> {
     let ortho = pq.ortho_options();
     let ds_wgs = cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, primary_cog, &ortho)?;
-    let (dst_crs, dst_epsg) = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone()).unwrap_or((CrsModel::Geographic, 4326));
+    let (dst_crs, dst_epsg) = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone()).unwrap_or((CrsModel::WGS84, 4326));
     let max_dim = if pq.max_size_zero {
         4096
     } else if pq.keys.iter().any(|k| k == "max_size") {
@@ -159,7 +159,7 @@ fn plan_vector_tile_from_query(
         vector_resample(pq, mode), pq.keys.iter().any(|k| k == "buffer"), pq.buffer, fmt,
     )?;
     let tms_crs = tms_def.crs_model()?;
-    let dst_crs = pq.dst_crs.as_ref().map(|(c, _)| c.clone()).unwrap_or(CrsModel::Geographic);
+    let dst_crs = pq.dst_crs.as_ref().map(|(c, _)| c.clone()).unwrap_or(CrsModel::WGS84);
     Ok((plan, tms_crs, dst_crs))
 }
 

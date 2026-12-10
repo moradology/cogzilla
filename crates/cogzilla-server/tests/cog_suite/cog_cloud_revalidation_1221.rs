@@ -73,7 +73,7 @@ fn build_tiled_3857_cog(
     deflate: bool,
     tile_values: &[u8],
 ) -> Vec<u8> {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(base_tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(base_tile).to_array();
     let tiles_across = dim / tile_dim;
     let tiles_down = dim / tile_dim;
     let n_tiles = (tiles_across * tiles_down) as usize;
@@ -112,8 +112,8 @@ fn build_tiled_3857_cog(
 #[tokio::test]
 async fn s3_deflate_cog_overwrite_updates_seen_and_unseen_tiles_ttl0_and_mid_ttl() {
     let srv = MockHttpRangeServer::start().await;
-    let base = TileCoord { z: 10, x: 163, y: 395 };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(base);
+    let base = TileCoord::new(10, 163, 395);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(base).to_array();
     let (lon_left, lat_top) = mercator_to_wgs84(
         min_x + (max_x - min_x) * 0.125,
         max_y - (max_y - min_y) * 0.125,
@@ -252,7 +252,7 @@ async fn s3_deflate_cog_overwrite_updates_seen_and_unseen_tiles_ttl0_and_mid_ttl
 #[tokio::test]
 async fn s3_cog_overwrite_with_smaller_dimensions_updates_info_without_416_or_502() {
     let srv = MockHttpRangeServer::start().await;
-    let base = TileCoord { z: 10, x: 163, y: 395 };
+    let base = TileCoord::new(10, 163, 395);
 
     let big = build_tiled_3857_cog(base, 512, 256, true, &[10, 10, 10, 10]);
     let small = build_tiled_3857_cog(base, 256, 256, true, &[180]);
@@ -300,7 +300,7 @@ async fn s3_cog_overwrite_with_smaller_dimensions_updates_info_without_416_or_50
 #[tokio::test]
 async fn s3_uncompressed_cog_overwrite_same_offsets_never_mixes_old_and_new_blocks() {
     let srv = MockHttpRangeServer::start().await;
-    let base = TileCoord { z: 10, x: 163, y: 395 };
+    let base = TileCoord::new(10, 163, 395);
 
     // 4x4 grid of 256x256 uncompressed tiles (1024x1024 = 1 MiB pixel data).
     let v1 = build_tiled_3857_cog(base, 1024, 256, false, &[10; 16]);
@@ -354,8 +354,8 @@ async fn s3_cog_disk_cache_key_includes_validator_and_never_serves_stale_blocks(
     let srv = MockHttpRangeServer::start().await;
     let tmp = TempDir::new("s3_cog_disk_cache_1221");
     let dc_dir = tmp.path().join("disk_cache");
-    let base = TileCoord { z: 10, x: 163, y: 395 };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(base);
+    let base = TileCoord::new(10, 163, 395);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(base).to_array();
     let (lon, lat) = mercator_to_wgs84((min_x + max_x) * 0.5, (min_y + max_y) * 0.5);
 
     let v1 = build_tiled_3857_cog(base, 512, 256, false, &[11, 11, 11, 11]);

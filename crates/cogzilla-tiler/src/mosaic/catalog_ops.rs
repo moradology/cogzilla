@@ -12,7 +12,7 @@ use cogzilla_catalog::catalog::{
 use cogzilla_catalog::geoparquet::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri};
 use cogzilla_catalog::MosaicJsonCatalog;
 use cogzilla_io::{ByteStore, IoError};
-use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_proj::lonlat_deg_to_mercator;
 use cogzilla_catalog::coverage::SampleGrid;
 use serde_json::{Value, json};
 
@@ -692,9 +692,9 @@ pub fn resolve_mosaic_bbox_grid(
     height: Option<u32>,
 ) -> Result<(cogzilla_proj::CrsModel, u16, [f64; 4], u32, u32), TilerError> {
     let (dst_crs, dst_epsg) = resolved_dst_crs.unwrap_or(if coord_crs_3857 {
-        (cogzilla_proj::CrsModel::Epsg3857, 3857)
+        (cogzilla_proj::CrsModel::WEB_MERCATOR, 3857)
     } else {
-        (cogzilla_proj::CrsModel::Geographic, 4326)
+        (cogzilla_proj::CrsModel::WGS84, 4326)
     });
     let out_bbox = if coord_crs_epsg == Some(dst_epsg) {
         bbox
@@ -722,7 +722,7 @@ pub fn resolve_mosaic_feature_grid(
     height: Option<u32>,
 ) -> Result<(cogzilla_proj::CrsModel, u16, [f64; 4], u32, u32), TilerError> {
     let (dst_crs, dst_epsg) =
-        resolved_dst_crs.unwrap_or((cogzilla_proj::CrsModel::Geographic, 4326));
+        resolved_dst_crs.unwrap_or((cogzilla_proj::CrsModel::WGS84, 4326));
     let out_bbox = if coord_crs_epsg == Some(dst_epsg) {
         mask.raw_bbox
     } else if let Some(b) = mask.bbox_in_crs(&dst_crs) {
@@ -826,7 +826,7 @@ pub async fn query_mosaic_point_assets(
     lat: f64,
     params: &CatalogFilterParams,
 ) -> Result<Vec<String>, TilerError> {
-    let (mx, my) = cogzilla_proj::CrsModel::Epsg3857.from_lonlat_deg(lon, lat);
+    let (mx, my) = cogzilla_proj::CrsModel::WEB_MERCATOR.from_lonlat_deg(lon, lat);
     let mut list_params = params.clone();
     list_params.allow_coverage_pruning = false;
     let catalog = mosaic.as_catalog();

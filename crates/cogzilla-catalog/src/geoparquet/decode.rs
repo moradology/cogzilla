@@ -33,16 +33,16 @@ pub(super) fn detect_asset_schema(meta: &FileMetaData) -> Result<AssetSchema, Ca
             .or_else(|| meta.leaf_by_path(&["assets", "map", "value", "href"])),
     ) {
         return Ok(AssetSchema::Map {
-            key_leaf: kl.leaf_index,
-            href_leaf: hl.leaf_index,
+            key_leaf: kl.leaf_index(),
+            href_leaf: hl.leaf_index(),
         });
     }
 
     // 2) STRUCT<asset_name: STRUCT<href: STRING>> (discover ALL asset leaves at open time!)
     let mut struct_hrefs: Vec<(String, usize)> = Vec::new();
-    for leaf in &meta.leaves {
-        if leaf.path.len() == 3 && leaf.path[0] == "assets" && leaf.path[2] == "href" {
-            struct_hrefs.push((leaf.path[1].clone(), leaf.leaf_index));
+    for leaf in meta.leaves() {
+        if leaf.path().len() == 3 && leaf.path()[0] == "assets" && leaf.path()[2] == "href" {
+            struct_hrefs.push((leaf.path()[1].clone(), leaf.leaf_index()));
         }
     }
     if !struct_hrefs.is_empty() {
@@ -62,18 +62,18 @@ pub(super) fn detect_asset_schema(meta: &FileMetaData) -> Result<AssetSchema, Ca
 
     // 3) JSON string 'assets' column
     if let Some(jl) = meta.leaf_by_path(&["assets"])
-        && jl.physical_type == PhysicalType::ByteArray
+        && jl.physical_type() == PhysicalType::ByteArray
     {
-        return Ok(AssetSchema::JsonString(jl.leaf_index));
+        return Ok(AssetSchema::JsonString(jl.leaf_index()));
     }
 
     // 4) Direct 'href' / 'url' column
     if let Some(dl) = meta
         .leaf_by_path(&["href"])
         .or_else(|| meta.leaf_by_path(&["url"]))
-        && dl.physical_type == PhysicalType::ByteArray
+        && dl.physical_type() == PhysicalType::ByteArray
     {
-        return Ok(AssetSchema::DirectHref(dl.leaf_index));
+        return Ok(AssetSchema::DirectHref(dl.leaf_index()));
     }
 
     Err(CatalogError::BadRequest(
@@ -87,7 +87,7 @@ pub(super) fn decode_datetime_intervals_column(
     leaf: &mini_parquet::LeafColumn,
     n_rows: usize,
 ) -> Result<Vec<Option<(i128, i128)>>, mini_parquet::ParquetError> {
-    match dc.values {
+    match dc.values() {
         TypedValues::ByteArray(_) => {
             let strs = dc.into_flat_strings()?;
             Ok(strs
@@ -137,13 +137,18 @@ fn map_def_values<T>(
     leaf: &mini_parquet::LeafColumn,
     mut map: impl FnMut(&T) -> RowValue,
 ) -> Result<(), mini_parquet::ParquetError> {
+    let Some(defs) = dc.levels().def_levels() else {
+        out.extend(vals.iter().map(map));
+        return Ok(());
+    };
+    let max_def = dc.levels().max_def_level();
     let mut vi = 0usize;
-    for &d in &dc.def_levels {
-        if d == dc.max_def_level {
+    for &d in defs {
+        if d == max_def {
             let v = vals.get(vi).ok_or_else(|| {
-                mini_parquet::ParquetError::Format(format!(
+                corrupt(format!(
                     "corrupt Parquet column {:?}: fewer non-null values than definition levels",
-                    leaf.path.join(".")
+                    leaf.path().join(".")
                 ))
             })?;
             vi += 1;
@@ -155,9 +160,16 @@ fn map_def_values<T>(
     Ok(())
 }
 
+fn corrupt(msg: String) -> mini_parquet::ParquetError {
+    mini_parquet::ParquetError::Corrupt {
+        stage: mini_parquet::Stage::Encoding,
+        msg,
+    }
+}
+
 pub(super) fn is_datetime_string_leaf(leaf: &mini_parquet::LeafColumn) -> bool {
-    leaf.physical_type == PhysicalType::ByteArray
-        && leaf.path.last().is_some_and(|name| name == "datetime" || name == "timestamp")
+    leaf.physical_type() == PhysicalType::ByteArray
+        && leaf.path().last().is_some_and(|name| name == "datetime" || name == "timestamp")
 }
 
 /// Convert a decoded Parquet column into `n_rows` CQL2 [`RowValue`]s with bounds-checked
@@ -170,20 +182,22 @@ pub fn decoded_column_to_row_values_with_dt(
     parse_dt_strings: bool,
 ) -> Result<Vec<RowValue>, mini_parquet::ParquetError> {
     if leaf.is_decimal() {
-        return Err(mini_parquet::ParquetError::Unsupported(format!(
-            "CQL2 DECIMAL operand {:?}",
-            leaf.path.join(".")
-        )));
+        return Err(mini_parquet::ParquetError::Unsupported(
+            mini_parquet::Unsupported::Type(format!(
+                "CQL2 DECIMAL operand {:?}",
+                leaf.path().join(".")
+            )),
+        ));
     }
-    let cap = n_rows.max(dc.def_levels.len());
+    let cap = n_rows.max(dc.num_slots());
     let mut out = Vec::new();
     out.try_reserve_exact(cap).map_err(|_| {
-        mini_parquet::ParquetError::Format(format!(
+        corrupt(format!(
             "cannot allocate {cap} row values for column {:?}",
-            leaf.path.join(".")
+            leaf.path().join(".")
         ))
     })?;
-    match &dc.values {
+    match &dc.values() {
         TypedValues::Boolean(vals) => map_def_values(dc, vals, &mut out, leaf, |&b| RowValue::Bool(b))?,
         TypedValues::Int32(vals) => {
             let (is_date, is_unsigned) = (leaf.is_date(), leaf.is_unsigned_int());
@@ -223,6 +237,12 @@ pub fn decoded_column_to_row_values_with_dt(
                 }
             })?;
         }
+        _ => {
+            return Err(mini_parquet::ParquetError::Unsupported(mini_parquet::Unsupported::Type(format!(
+                "unsupported decoded value type for column {:?}",
+                leaf.path().join(".")
+            ))));
+        }
     }
     out.resize(out.len().max(n_rows), RowValue::Null);
     Ok(out)
@@ -249,7 +269,7 @@ pub(super) fn extract_row_assets(
                 return Ok(vec![BTreeMap::new(); n_rows]);
             };
             // A Parquet MAP key is required, so its definition level identifies an entry.
-            let entry_level = keys.max_def_level;
+            let entry_level = keys.levels().max_def_level();
             let keys_by_row = keys.into_row_grouped_strings_at(n_rows, entry_level)?;
             let hrefs_by_row = match cols.remove(href_leaf) {
                 Some(dc) => dc.into_row_grouped_strings_at(n_rows, entry_level)?,

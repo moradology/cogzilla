@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
 #[cfg(feature = "expr-vm")]
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_kernel::{
     ColormapName, DemAlgorithm, LuptonParams, OutputFormat, PansharpenParams,
     ResampleMode, SpeckleAlgorithm, SpectralExpr,
@@ -291,7 +291,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     // 1. RawF32
     let req_f32 = BboxRenderRequest {
         bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 4,
         height: 4,
@@ -311,7 +311,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &Default::default(),
         &cogs,
         &req_f32,
-        identity_resolved(4, 4, CrsModel::Geographic),
+        identity_resolved(4, 4, CrsModel::WGS84),
         None,
     )
     .await
@@ -333,7 +333,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &Default::default(),
         &cogs,
         &req_npy_no_mask,
-        identity_resolved(4, 4, CrsModel::Geographic),
+        identity_resolved(4, 4, CrsModel::WGS84),
         None,
     )
     .await
@@ -353,7 +353,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &Default::default(),
         &cogs,
         &req_npy_mask,
-        identity_resolved(4, 4, CrsModel::Geographic),
+        identity_resolved(4, 4, CrsModel::WGS84),
         None,
     )
     .await
@@ -375,7 +375,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &Default::default(),
         &cogs,
         &req_rgba,
-        identity_resolved(4, 4, CrsModel::Geographic),
+        identity_resolved(4, 4, CrsModel::WGS84),
         None,
     )
     .await
@@ -403,7 +403,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &Default::default(),
         &cogs,
         &bad_req,
-        identity_resolved(4, 4, CrsModel::Geographic),
+        identity_resolved(4, 4, CrsModel::WGS84),
         None,
     )
     .await;
@@ -430,7 +430,7 @@ async fn render_bbox_with_geom_zero_band_expr_skips_tile_fetch() {
     };
     let req = BboxRenderRequest {
         bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 4,
         height: 4,
@@ -450,7 +450,7 @@ async fn render_bbox_with_geom_zero_band_expr_skips_tile_fetch() {
         &Default::default(),
         &[cog],
         &req,
-        identity_resolved(4, 4, CrsModel::Geographic),
+        identity_resolved(4, 4, CrsModel::WGS84),
         None,
     )
     .await
@@ -494,7 +494,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
     };
     let req_f32 = BboxRenderRequest {
         bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 4,
         height: 4,
@@ -514,7 +514,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
         &Default::default(),
         &cogs,
         &req_f32,
-        identity_resolved(4, 4, CrsModel::Geographic),
+        identity_resolved(4, 4, CrsModel::WGS84),
         None,
     )
     .await
@@ -538,7 +538,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
         &Default::default(),
         &cogs,
         &req_rgba,
-        identity_resolved(4, 4, CrsModel::Geographic),
+        identity_resolved(4, 4, CrsModel::WGS84),
         None,
     )
     .await
@@ -579,7 +579,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
     // Native preview on EPSG:4326
     let req_np_4326 = BboxRenderRequest {
         bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: true,
         width: 4,
         height: 4,
@@ -599,7 +599,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         &Default::default(),
         &[cog_4326],
         &req_np_4326,
-        identity_resolved(4, 4, CrsModel::Geographic),
+        identity_resolved(4, 4, CrsModel::WGS84),
         None,
     )
     .await
@@ -612,7 +612,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
     // Native preview on EPSG:3857
     let req_np_3857 = BboxRenderRequest {
         bbox: [0.0, 0.0, 4000.0, 4000.0],
-        dst_crs: &CrsModel::Epsg3857,
+        dst_crs: &CrsModel::WEB_MERCATOR,
         native_preview: true,
         ..req_np_4326
     };
@@ -621,7 +621,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         &Default::default(),
         &[Arc::clone(&cog_3857)],
         &req_np_3857,
-        identity_resolved(4, 4, CrsModel::Epsg3857),
+        identity_resolved(4, 4, CrsModel::WEB_MERCATOR),
         None,
     )
     .await
@@ -641,7 +641,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         &Default::default(),
         &[cog_3857],
         &req_3857,
-        identity_resolved(4, 4, CrsModel::Epsg3857),
+        identity_resolved(4, 4, CrsModel::WEB_MERCATOR),
         None,
     )
     .await
@@ -723,7 +723,7 @@ async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_s
     // 1. East-facing geographic plane at 60°N -> ~26.565° (not 89.99°)
     let req_east = BboxRenderRequest {
         bbox: req_bbox,
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: out_w,
         height: out_h,
@@ -829,7 +829,7 @@ async fn geographic_dem_slope_and_hillshade_scale_degrees_to_meters_while_3857_s
     // 5. Web Mercator EPSG:3857 parity: Slope stays in raw projection meters (26.565°, not 45°)
     let req_3857 = BboxRenderRequest {
         bbox: [1_111_000.0, 8_397_000.0, 1_115_400.0, 8_401_400.0],
-        dst_crs: &CrsModel::Epsg3857,
+        dst_crs: &CrsModel::WEB_MERCATOR,
         native_preview: false,
         ..req_east
     };

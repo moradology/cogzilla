@@ -13,8 +13,14 @@ fn decibels_and_coherence_preserve_finite_amplitude_scales() {
         assert!((got - exp as f32 * 20.0 * 2.0_f32.log10()).abs() < 1e-4);
     }
     let patch = [2.0_f32.powi(-44); 9];
-    assert_eq!(eval_coherence_plane(&patch, &[0.0; 9], &patch, &[0.0; 9], 1, 1, 1), [1.0]);
-    assert_eq!(eval_coherence_plane(&patch, &[0.0; 9], &[0.0; 9], &[0.0; 9], 1, 1, 1), [0.0]);
+    assert_eq!(
+        eval_coherence_plane(&patch, &[0.0; 9], &patch, &[0.0; 9], 1, 1, 1),
+        [1.0]
+    );
+    assert_eq!(
+        eval_coherence_plane(&patch, &[0.0; 9], &[0.0; 9], &[0.0; 9], 1, 1, 1),
+        [0.0]
+    );
 }
 
 #[test]
@@ -54,15 +60,8 @@ fn phase_branch_cut_bilinear_and_cubic_interpolate_re_im_without_zero_wrap_spike
     for mode in [ResampleMode::Bilinear, ResampleMode::Cubic] {
         for step in 0..((w - 2) * 2) {
             let u = 0.5 + (step as f32) * 0.5;
-            let got_phase = sample_complex_general_scaled(
-                &src,
-                u,
-                1.5,
-                0.5,
-                0.5,
-                mode,
-                ComplexMode::Phase,
-            );
+            let got_phase =
+                sample_complex_general_scaled(&src, u, 1.5, 0.5, 0.5, mode, ComplexMode::Phase);
             let want_phase = true_phase(u);
             // Shortest angular distance on S^1:
             let diff = (got_phase - want_phase + PI).rem_euclid(2.0 * PI) - PI;
@@ -87,7 +86,9 @@ fn two_band_coherence_yields_one_for_identical_and_near_zero_for_uncorrelated() 
     let mut im2 = vec![0.0f32; pw * ph];
     let mut rng = 0x1234_5678_9abc_def0u64;
     let mut next_f = || -> f32 {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (((rng >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0) as f32
     };
     for i in 0..pw * ph {
@@ -102,7 +103,10 @@ fn two_band_coherence_yields_one_for_identical_and_near_zero_for_uncorrelated() 
 
     let coh_uncorr = eval_coherence_plane(&re1, &im1, &re2, &im2, w, h, halo);
     let mean_uncorr = coh_uncorr.iter().sum::<f32>() / (coh_uncorr.len() as f32);
-    assert!(mean_uncorr < 0.25, "expected low coherence for uncorrelated noise, got {mean_uncorr}");
+    assert!(
+        mean_uncorr < 0.25,
+        "expected low coherence for uncorrelated noise, got {mean_uncorr}"
+    );
 }
 
 #[test]
@@ -119,7 +123,12 @@ fn single_pixel_footprint_averages_to_the_pixel_and_sums_by_overlap_area() {
         data: BandData::ComplexF32 { re, im },
         width: w as u32,
         height: h as u32,
-        stats: BlockStats { all_nodata: false, no_nodata: false, min: 0.0, max: 16.0 },
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: false,
+            min: 0.0,
+            max: 16.0,
+        },
     };
     let ptrs = [Some(&blk)];
     let src = make_complex_src(&ptrs, w as u32, h as u32);

@@ -154,7 +154,7 @@ fn dem_defaults_match_cogzilla_tiler_algorithms_818() {
             }
         );
         assert_eq!(rescale, (0.0, 255.0));
-        assert_eq!(colormap, ColormapName::from_str_opt("gray").unwrap());
+        assert_eq!(colormap, "gray".parse::<ColormapName>().unwrap());
         assert_ne!(colormap, ColormapName::Grayscale);
     } else {
         panic!("expected Dem");
@@ -218,7 +218,7 @@ fn dem_defaults_match_cogzilla_tiler_algorithms_818() {
             }
         );
         assert_eq!(rescale, (0.0, 4000.0));
-        assert_eq!(colormap, ColormapName::from_str_opt("terrain").unwrap());
+        assert_eq!(colormap, "terrain".parse::<ColormapName>().unwrap());
     } else {
         panic!("expected Dem");
     }

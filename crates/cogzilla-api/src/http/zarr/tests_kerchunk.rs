@@ -207,12 +207,12 @@ async fn kerchunk_json_serves_info_tiles_point_with_fletcher32_and_range_coalesc
 
 #[tokio::test]
 async fn kerchunk_parquet_serves_info_preview_and_coalesces_single_rowgroup() {
-    use mini_parquet::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
+    use cogzilla_catalog::parquet_fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
     use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
     fn wrap_zstd(num_values: usize, raw: &[u8]) -> (Vec<u8>, usize, usize) {
         let comp = cogzilla_codec::compress_zstd(raw, 3).unwrap();
-        mini_parquet::writer::wrap_data_page_v1(raw.len(), &comp, num_values, Encoding::Plain)
+        cogzilla_catalog::parquet_fixture::wrap_data_page_v1(raw.len(), &comp, num_values, Encoding::Plain)
     }
     fn opt_bytes(vals: &[Option<&[u8]>]) -> (Vec<u8>, usize, usize) {
         let bits = vals.iter().enumerate().fold(0u8, |b, (i, v)| b | (u8::from(v.is_some()) << i));

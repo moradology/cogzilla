@@ -1,6 +1,7 @@
 use super::super::GeoparquetOptions;
 use super::super::test_fixtures::{
     RichStacRow, build_custom_stac_geoparquet, build_rich_stac_geoparquet,
+    build_rich_stac_geoparquet_with_datetime_null_counts,
 };
 use super::*;
 use crate::datetime::parse_rfc3339_to_utc_ns;
@@ -34,7 +35,7 @@ fn cache_key_with_id(id: i64) -> QueryCacheKey {
 fn empty_partition_source() -> PartitionSource {
     PartitionSource {
         uri: "mem://p.parquet".to_string(),
-        bbox_wgs84: mini_parquet::SpatialBoundEvidence::Unknown,
+        bbox_wgs84: mini_parquet::geoparquet::SpatialBoundEvidence::Unknown,
         datetime_ns: None,
         collections: None,
         properties_bounds: HashMap::new(),
@@ -137,7 +138,7 @@ fn partition_matches_prunes_by_bbox_datetime_collections_and_cql2() {
 
     // Bbox pruning (all 4 disjoint directions + touching edge)
     part.bbox_wgs84 =
-        mini_parquet::SpatialBoundEvidence::KnownOuterBound([10.0, 20.0, 30.0, 40.0]);
+        mini_parquet::geoparquet::SpatialBoundEvidence::KnownOuterBound([10.0, 20.0, 30.0, 40.0]);
     assert!(!partition_matches(&part, [31.0, 20.0, 40.0, 40.0], None, &[], None)); // east
     assert!(!partition_matches(&part, [0.0, 20.0, 9.0, 40.0], None, &[], None)); // west
     assert!(!partition_matches(&part, [10.0, 41.0, 30.0, 50.0], None, &[], None)); // north
@@ -251,8 +252,7 @@ async fn surviving_rgs_respects_fallback_datetime_null_guard_and_collection_and_
     let ts_may = parse_rfc3339_to_utc_ns("2025-05-10T12:00:00Z").unwrap().0 / 1_000_000;
     let ts_aug = parse_rfc3339_to_utc_ns("2025-08-10T12:00:00Z").unwrap().0 / 1_000_000;
 
-    let (pfile, _) = build_rich_stac_geoparquet(
-        &[
+    let rows = [
             vec![RichStacRow {
                 id: "r0",
                 collection: "alpha",
@@ -273,9 +273,8 @@ async fn surviving_rgs_respects_fallback_datetime_null_guard_and_collection_and_
                 red_href: "https://cdn.example/r1_red.tif",
                 nir_href: "https://cdn.example/r1_nir.tif",
             }],
-        ],
-        false,
-    );
+        ];
+    let (pfile, _) = build_rich_stac_geoparquet(&rows, false);
     let store = Arc::new(MemoryByteStore::new());
     store.insert("mem://rg/items.parquet", pfile);
     let cat = GeoparquetCatalog::open(
@@ -315,18 +314,26 @@ async fn surviving_rgs_respects_fallback_datetime_null_guard_and_collection_and_
 
     // Fallback datetime guard: if start_datetime_leaf is present AND datetime column has nulls
     // (null_count != Some(0)), RG must NOT be pruned by datetime stats.
-    let mut meta_with_nulls = (*opened.meta).clone();
+    let (pfile_nulls, _) = build_rich_stac_geoparquet_with_datetime_null_counts(&rows, false, &[Some(1)]);
+    store.insert("mem://rg/items_nulls.parquet", pfile_nulls);
+    let cat_nulls = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://rg/items_nulls.parquet",
+        GeoparquetOptions::default(),
+    )
+    .await
+    .unwrap();
+    let epoch_nulls = cat_nulls.current_epoch();
+    let opened_nulls = epoch_nulls.opened_partitions[0].get().unwrap().clone();
     let dl = opened.datetime_leaf.unwrap();
-    if let Some(st) = meta_with_nulls.row_groups[0].columns[dl]
-        .meta_data
-        .as_mut()
-        .and_then(|cm| cm.statistics.as_mut())
-    {
-        st.null_count = Some(1);
-    }
+    assert_eq!(opened_nulls.datetime_leaf, Some(dl));
+    assert_ne!(
+        opened_nulls.meta().row_groups()[0].columns()[dl].meta_data().and_then(|cm| cm.statistics()).and_then(|st| st.null_count()),
+        Some(0)
+    );
     let opened_with_fallback = OpenedPartition {
-        tail: opened.tail.clone(),
-        meta: Arc::new(meta_with_nulls),
+        tail: opened_nulls.tail.clone(),
+        file: opened_nulls.file.clone(),
         bbox_cols: opened.bbox_cols,
         rg_bounds: opened.rg_bounds.clone(),
         geometry_leaf: opened.geometry_leaf,

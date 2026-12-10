@@ -273,17 +273,32 @@ fn decompress_deflate_capped(
 ) -> Result<Vec<u8>, CodecError> {
     validate_deflate_header(src, wrapper)?;
     let on_err = |e| CodecError::Deflate(format!("flate2 {} error: {e}", wrapper.label()));
-    let on_limit = |got| CodecError::SizeMismatch { expected: max_bytes, got };
+    let on_limit = |got| CodecError::SizeMismatch {
+        expected: max_bytes,
+        got,
+    };
     match wrapper {
-        DeflateWrapper::Gzip => {
-            read_to_vec_capped(&mut flate2::read::GzDecoder::new(src), src.len(), max_bytes, on_err, on_limit)
-        }
-        DeflateWrapper::Zlib => {
-            read_to_vec_capped(&mut flate2::read::ZlibDecoder::new(src), src.len(), max_bytes, on_err, on_limit)
-        }
-        DeflateWrapper::Raw => {
-            read_to_vec_capped(&mut flate2::read::DeflateDecoder::new(src), src.len(), max_bytes, on_err, on_limit)
-        }
+        DeflateWrapper::Gzip => read_to_vec_capped(
+            &mut flate2::read::GzDecoder::new(src),
+            src.len(),
+            max_bytes,
+            on_err,
+            on_limit,
+        ),
+        DeflateWrapper::Zlib => read_to_vec_capped(
+            &mut flate2::read::ZlibDecoder::new(src),
+            src.len(),
+            max_bytes,
+            on_err,
+            on_limit,
+        ),
+        DeflateWrapper::Raw => read_to_vec_capped(
+            &mut flate2::read::DeflateDecoder::new(src),
+            src.len(),
+            max_bytes,
+            on_err,
+            on_limit,
+        ),
     }
 }
 
@@ -363,9 +378,9 @@ pub fn compress_zlib_into(src: &[u8], out: &mut Vec<u8>) -> Result<(), CodecErro
     };
     CODEC_STATE.with(|cell| {
         if let Ok(mut st) = cell.try_borrow_mut() {
-            let comp = st
-                .deflate_enc
-                .get_or_insert_with(|| libdeflater::Compressor::new(libdeflater::CompressionLvl::default()));
+            let comp = st.deflate_enc.get_or_insert_with(|| {
+                libdeflater::Compressor::new(libdeflater::CompressionLvl::default())
+            });
             run(comp)
         } else {
             let mut local = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
@@ -488,7 +503,10 @@ pub fn compress_brotli(input: &[u8]) -> Result<Vec<u8>, CodecError> {
 
 /// Decompress a Brotli-encoded buffer with an upper bound on decompressed size.
 #[cfg(feature = "brotli")]
-pub fn decompress_brotli_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
+pub fn decompress_brotli_limited(
+    input: &[u8],
+    max_out_bytes: usize,
+) -> Result<Vec<u8>, CodecError> {
     if max_out_bytes == 0 {
         return Err(CodecError::OutputLimitExceeded { limit: 0 });
     }
@@ -498,7 +516,9 @@ pub fn decompress_brotli_limited(input: &[u8], max_out_bytes: usize) -> Result<V
         input.len(),
         max_out_bytes,
         |e| CodecError::Brotli(format!("brotli decompress error: {e}")),
-        |_| CodecError::OutputLimitExceeded { limit: max_out_bytes },
+        |_| CodecError::OutputLimitExceeded {
+            limit: max_out_bytes,
+        },
     )
 }
 
@@ -693,7 +713,11 @@ impl ThreadCodecState {
                     }
                     code
                 }
-                #[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
+                #[cfg(not(all(
+                    feature = "zstd",
+                    feature = "c-codecs",
+                    not(target_arch = "wasm32")
+                )))]
                 {
                     zstd_into(compressed, dst)?
                 }
@@ -839,7 +863,9 @@ impl ThreadCodecState {
         let content_size =
             unsafe { zstd_sys::ZSTD_getFrameContentSize(src.as_ptr().cast(), src.len()) };
         let initial_cap = if content_size != zstd_sys::ZSTD_CONTENTSIZE_UNKNOWN as u64 {
-            let sz = usize::try_from(content_size).unwrap_or(max_out_bytes).min(max_out_bytes);
+            let sz = usize::try_from(content_size)
+                .unwrap_or(max_out_bytes)
+                .min(max_out_bytes);
             let ratio_cap = src
                 .len()
                 .saturating_mul(16)
@@ -1053,9 +1079,7 @@ pub fn inflate_into(
             DeflateWrapper::Zlib => state.deflate.zlib_decompress(src, dst),
             DeflateWrapper::Raw => state.deflate.deflate_decompress(src, dst),
         };
-        res.map_err(|e| {
-            CodecError::Deflate(format!("libdeflater {} error: {e}", wrapper.label()))
-        })
+        res.map_err(|e| CodecError::Deflate(format!("libdeflater {} error: {e}", wrapper.label())))
     })
 }
 
@@ -1177,7 +1201,9 @@ pub fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
         .map_err(|_| CodecError::ZstdHeader("corrupt zstd frame header"))?;
     let mut total = 0usize;
     while total < dst.len() {
-        let n = dec.read(&mut dst[total..]).map_err(|_| CodecError::Zstd(1))?;
+        let n = dec
+            .read(&mut dst[total..])
+            .map_err(|_| CodecError::Zstd(1))?;
         if n == 0 {
             return Ok(total);
         }
@@ -1346,12 +1372,22 @@ pub fn zstd_prefix_into(
             );
         }
         let _guard = ResetGuard(state.zstd_dctx);
-        let mut input = zstd_sys::ZSTD_inBuffer { src: src.as_ptr().cast(), size: src.len(), pos: 0 };
-        let mut output = zstd_sys::ZSTD_outBuffer { dst: dst.as_mut_ptr().cast(), size: dst.len(), pos: 0 };
+        let mut input = zstd_sys::ZSTD_inBuffer {
+            src: src.as_ptr().cast(),
+            size: src.len(),
+            pos: 0,
+        };
+        let mut output = zstd_sys::ZSTD_outBuffer {
+            dst: dst.as_mut_ptr().cast(),
+            size: dst.len(),
+            pos: 0,
+        };
         while output.pos < dst.len() {
             let (prev_in, prev_out) = (input.pos, output.pos);
             // SAFETY: `state.zstd_dctx`, `output.dst[..dst.len()]`, and `input.src[..src.len()]` are valid.
-            let rc = unsafe { zstd_sys::ZSTD_decompressStream(state.zstd_dctx, &mut output, &mut input) };
+            let rc = unsafe {
+                zstd_sys::ZSTD_decompressStream(state.zstd_dctx, &mut output, &mut input)
+            };
             // SAFETY: `ZSTD_isError` and `ZSTD_getErrorCode` inspect the return code only.
             if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 {
                 if unsafe { zstd_sys::ZSTD_getErrorCode(rc) }
@@ -1417,10 +1453,17 @@ pub fn zstd_prefix_into(
         // frames) while `!is_finished()`. Since `zstd_prefix_header_ready` already verified
         // `Content_Checksum_flag == 0`, feeding a 3-byte empty `Last_Block=1, Raw, Size=0`
         // header cleanly finalizes the decoder so `collect()` drains the decoded prefix.
-        debug_assert_eq!(src[4] & 0x04, 0, "synthetic last block requires no checksum");
+        debug_assert_eq!(
+            src[4] & 0x04,
+            0,
+            "synthetic last block requires no checksum"
+        );
         const EMPTY_LAST_RAW_BLOCK: [u8; 3] = [0x01, 0x00, 0x00];
         if dec
-            .decode_blocks(&EMPTY_LAST_RAW_BLOCK[..], BlockDecodingStrategy::UptoBlocks(1))
+            .decode_blocks(
+                &EMPTY_LAST_RAW_BLOCK[..],
+                BlockDecodingStrategy::UptoBlocks(1),
+            )
             .is_err()
         {
             return Ok(None);
@@ -1497,7 +1540,10 @@ pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u
         src.len(),
         max_out_bytes,
         |_| CodecError::Zstd(1),
-        |got| CodecError::SizeMismatch { expected: max_out_bytes, got },
+        |got| CodecError::SizeMismatch {
+            expected: max_out_bytes,
+            got,
+        },
     )
 }
 
@@ -1630,9 +1676,7 @@ fn decode_jpeg_into_slice(
             dst[out_len..expected].fill(0);
         }
     } else {
-        let pixels = dec
-            .decode()
-            .map_err(|e| CodecError::Jpeg(e.to_string()))?;
+        let pixels = dec.decode().map_err(|e| CodecError::Jpeg(e.to_string()))?;
         if pixels.len() < expected {
             return Err(CodecError::Jpeg(format!(
                 "decoded JPEG buffer too small: {} < {expected}",
@@ -1651,7 +1695,9 @@ pub fn decode_jpeg_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
 
     let (mut dec, opts, jw, jh) = open_jpeg_decoder(src, 16_384, 16_384)?;
     if jw == 0 || jh == 0 || jw > 16_384 || jh > 16_384 {
-        return Err(CodecError::Jpeg(format!("invalid JPEG dimensions {jw}x{jh}")));
+        return Err(CodecError::Jpeg(format!(
+            "invalid JPEG dimensions {jw}x{jh}"
+        )));
     }
     let in_cs = dec.get_input_colorspace().unwrap_or(ColorSpace::YCbCr);
     let (out_cs, channels): (ColorSpace, u8) = match in_cs.num_components() {
@@ -1690,8 +1736,11 @@ fn decode_jpeg_into_buf(
 ) -> Result<(), CodecError> {
     use zune_jpeg::zune_core::colorspace::ColorSpace;
 
-    let (mut dec, opts, jw, jh) =
-        open_jpeg_decoder(jpeg_bytes, tile_w.next_multiple_of(16), tile_h.next_multiple_of(16))?;
+    let (mut dec, opts, jw, jh) = open_jpeg_decoder(
+        jpeg_bytes,
+        tile_w.next_multiple_of(16),
+        tile_h.next_multiple_of(16),
+    )?;
     let out_cs = match (bands_in_tile, photometric) {
         (1, _) => ColorSpace::Luma,
         // Photometric=2 (RGB): match the stream's own input colorspace (RGB if an Adobe
@@ -1718,9 +1767,7 @@ fn decode_jpeg_into_buf(
         decode_jpeg_into_slice(&mut dec, raw_slice, true)?;
     } else {
         // MCU-padded or narrower JPEG stream: copy row-by-row so rows don't shear.
-        let pixels = dec
-            .decode()
-            .map_err(|e| CodecError::Jpeg(e.to_string()))?;
+        let pixels = dec.decode().map_err(|e| CodecError::Jpeg(e.to_string()))?;
         let src_stride = jw * bands_in_tile;
         let dst_stride = tile_w * bands_in_tile;
         let copy_bytes = jw.min(tile_w) * bands_in_tile;
@@ -1836,7 +1883,8 @@ fn decode_webp_into_buf(
     let dst_row_bytes = (tile_w as usize) * bands_in_tile;
     for y in 0..webp_h as usize {
         let src_row = &tmp[y * (webp_w as usize) * src_ch..(y + 1) * (webp_w as usize) * src_ch];
-        let dst_row = &mut raw_slice[y * dst_row_bytes..y * dst_row_bytes + (webp_w as usize) * bands_in_tile];
+        let dst_row = &mut raw_slice
+            [y * dst_row_bytes..y * dst_row_bytes + (webp_w as usize) * bands_in_tile];
         if src_ch == bands_in_tile {
             dst_row.copy_from_slice(src_row);
         } else if src_ch == 3 && bands_in_tile == 4 {
@@ -1876,9 +1924,7 @@ pub fn decode_webp_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     // SAFETY: `WebPBitstreamFeatures` is a C POD struct where all-zeroes is a valid initial state.
     let mut features: libwebp_sys::WebPBitstreamFeatures = unsafe { std::mem::zeroed() };
     // SAFETY: `src` is valid for `src.len()` readable bytes and `features` is a valid writable struct pointer.
-    let st = unsafe {
-        libwebp_sys::WebPGetFeatures(src.as_ptr(), src.len(), &mut features)
-    };
+    let st = unsafe { libwebp_sys::WebPGetFeatures(src.as_ptr(), src.len(), &mut features) };
     if st != libwebp_sys::VP8StatusCode::VP8_STATUS_OK
         || features.width <= 0
         || features.height <= 0
@@ -1910,8 +1956,8 @@ pub fn decode_webp_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
 ))]
 pub fn decode_webp_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
-    let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(src))
-        .map_err(|_| CodecError::Webp)?;
+    let mut dec =
+        image_webp::WebPDecoder::new(std::io::Cursor::new(src)).map_err(|_| CodecError::Webp)?;
     let (w, h) = dec.dimensions();
     if w == 0 || h == 0 || w > 16_384 || h > 16_384 {
         return Err(CodecError::Webp);
@@ -2138,12 +2184,7 @@ pub fn decode_tile_rows(
     nodata: Option<f32>,
     actual_rows: u32,
 ) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact(
-        compressed,
-        layout,
-        nodata.map(|v| v as f64),
-        actual_rows,
-    )
+    decode_tile_rows_exact(compressed, layout, nodata.map(|v| v as f64), actual_rows)
 }
 
 /// Nodata values carried into tile decoding, preserving exact 64-bit integer sentinels
@@ -2305,8 +2346,16 @@ fn decode_tile_rows_exact_impl(
         );
     let recon_nodata = if defer_color_nodata { None } else { nodata };
     let recon_nodata_f64 = if defer_color_nodata { None } else { nodata_f64 };
-    let recon_nodata_i64 = if defer_color_nodata { None } else { tile_nodata.i64 };
-    let recon_nodata_u64 = if defer_color_nodata { None } else { tile_nodata.u64 };
+    let recon_nodata_i64 = if defer_color_nodata {
+        None
+    } else {
+        tile_nodata.i64
+    };
+    let recon_nodata_u64 = if defer_color_nodata {
+        None
+    } else {
+        tile_nodata.u64
+    };
     let deferred_nodata = if defer_color_nodata { nodata_f64 } else { None };
 
     // Non-JPEG YCbCr (Photometric=6): only 1x1-subsampled 8-bit chunky >=3-band tiles with
@@ -2467,21 +2516,21 @@ fn decode_tile_rows_exact_impl(
                 if ifd.sample_type != SampleType::Uint8 {
                     return Err(CodecError::Webp);
                 }
-                decode_webp_into_buf(
-                    compressed,
-                    ifd.tile_width,
-                    tile_h,
-                    bands_in_tile,
-                    raw_slice,
-                )?;
+                decode_webp_into_buf(compressed, ifd.tile_width, tile_h, bands_in_tile, raw_slice)?;
             }
             #[cfg(feature = "lerc")]
             Compression::Lerc | Compression::LercDeflate | Compression::LercZstd => {
                 let unwrapped: Option<Vec<u8>> = match ifd.compression {
                     Compression::Lerc => None,
                     Compression::LercDeflate => {
-                        let max_cap = expected_bytes.saturating_mul(2).clamp(65_536, MAX_DECODED_TILE_BYTES);
-                        #[cfg(all(feature = "deflate", feature = "c-codecs", not(target_arch = "wasm32")))]
+                        let max_cap = expected_bytes
+                            .saturating_mul(2)
+                            .clamp(65_536, MAX_DECODED_TILE_BYTES);
+                        #[cfg(all(
+                            feature = "deflate",
+                            feature = "c-codecs",
+                            not(target_arch = "wasm32")
+                        ))]
                         let buf = {
                             let cap = compressed
                                 .len()
@@ -2503,14 +2552,22 @@ fn decode_tile_rows_exact_impl(
                                 )),
                             })?
                         };
-                        #[cfg(not(all(feature = "deflate", feature = "c-codecs", not(target_arch = "wasm32"))))]
+                        #[cfg(not(all(
+                            feature = "deflate",
+                            feature = "c-codecs",
+                            not(target_arch = "wasm32")
+                        )))]
                         let buf = inflate_to_vec(compressed, max_cap, DeflateWrapper::Zlib)
                             .or_else(|_| inflate_to_vec(compressed, max_cap, DeflateWrapper::Raw))
-                            .map_err(|e| CodecError::Lerc(format!("LERC_DEFLATE outer inflate failed: {e}")))?;
+                            .map_err(|e| {
+                                CodecError::Lerc(format!("LERC_DEFLATE outer inflate failed: {e}"))
+                            })?;
                         Some(buf)
                     }
                     Compression::LercZstd => {
-                        let max_cap = expected_bytes.saturating_mul(2).clamp(65_536, MAX_DECODED_TILE_BYTES);
+                        let max_cap = expected_bytes
+                            .saturating_mul(2)
+                            .clamp(65_536, MAX_DECODED_TILE_BYTES);
                         Some(st.decompress_zstd_limited_vec(compressed, max_cap)?)
                     }
                     _ => None,
@@ -2540,10 +2597,7 @@ fn decode_tile_rows_exact_impl(
                 if w == 0 || h == 0 || depth == 0 {
                     return Err(CodecError::Lerc("empty LERC block".into()));
                 }
-                if w > ifd.tile_width as usize
-                    || h > tile_h as usize
-                    || depth != bands_in_tile
-                {
+                if w > ifd.tile_width as usize || h > tile_h as usize || depth != bands_in_tile {
                     return Err(CodecError::Lerc(format!(
                         "LERC shape {}x{}x{} does not match tile {}x{}x{}",
                         w, h, depth, ifd.tile_width, tile_h, bands_in_tile
@@ -2569,7 +2623,11 @@ fn decode_tile_rows_exact_impl(
                             let masked =
                                 mask.is_some_and(|m| m.get(src_px).copied().unwrap_or(1) == 0);
                             for b in 0..depth {
-                                let val = if masked { nodata } else { v[src_px * depth + b] };
+                                let val = if masked {
+                                    nodata
+                                } else {
+                                    v[src_px * depth + b]
+                                };
                                 let di = (dst_px * depth + b) * N;
                                 raw[di..di + N].copy_from_slice(&to_le(val));
                             }
@@ -2586,22 +2644,64 @@ fn decode_tile_rows_exact_impl(
                         copy_lerc_samples(raw_slice, v, mask, dims, f64::NAN, f64::to_le_bytes);
                     }
                     (PixelData::U8(v), SampleType::Uint8) => {
-                        copy_lerc_samples(raw_slice, v, mask, dims, nodata.map_or(0, |n| n as u8), u8::to_le_bytes);
+                        copy_lerc_samples(
+                            raw_slice,
+                            v,
+                            mask,
+                            dims,
+                            nodata.map_or(0, |n| n as u8),
+                            u8::to_le_bytes,
+                        );
                     }
                     (PixelData::I8(v), SampleType::Int8) => {
-                        copy_lerc_samples(raw_slice, v, mask, dims, nodata.map_or(0, |n| n as i8), i8::to_le_bytes);
+                        copy_lerc_samples(
+                            raw_slice,
+                            v,
+                            mask,
+                            dims,
+                            nodata.map_or(0, |n| n as i8),
+                            i8::to_le_bytes,
+                        );
                     }
                     (PixelData::U16(v), SampleType::Uint16) => {
-                        copy_lerc_samples(raw_slice, v, mask, dims, nodata.map_or(0, |n| n as u16), u16::to_le_bytes);
+                        copy_lerc_samples(
+                            raw_slice,
+                            v,
+                            mask,
+                            dims,
+                            nodata.map_or(0, |n| n as u16),
+                            u16::to_le_bytes,
+                        );
                     }
                     (PixelData::I16(v), SampleType::Int16) => {
-                        copy_lerc_samples(raw_slice, v, mask, dims, nodata.map_or(0, |n| n as i16), i16::to_le_bytes);
+                        copy_lerc_samples(
+                            raw_slice,
+                            v,
+                            mask,
+                            dims,
+                            nodata.map_or(0, |n| n as i16),
+                            i16::to_le_bytes,
+                        );
                     }
                     (PixelData::U32(v), SampleType::Uint32) => {
-                        copy_lerc_samples(raw_slice, v, mask, dims, nodata.map_or(0, |n| n as u32), u32::to_le_bytes);
+                        copy_lerc_samples(
+                            raw_slice,
+                            v,
+                            mask,
+                            dims,
+                            nodata.map_or(0, |n| n as u32),
+                            u32::to_le_bytes,
+                        );
                     }
                     (PixelData::I32(v), SampleType::Int32) => {
-                        copy_lerc_samples(raw_slice, v, mask, dims, nodata.map_or(0, |n| n as i32), i32::to_le_bytes);
+                        copy_lerc_samples(
+                            raw_slice,
+                            v,
+                            mask,
+                            dims,
+                            nodata.map_or(0, |n| n as i32),
+                            i32::to_le_bytes,
+                        );
                     }
                     (other, st) => {
                         return Err(CodecError::Lerc(format!(
@@ -2748,7 +2848,11 @@ fn ycbcr_to_rgb_u8_inplace(raw: &mut [u8], bands_in_tile: usize, params: Option<
     let rw_cb = rat(p.reference_black_white[3]);
     let rb_cr = rat(p.reference_black_white[4]);
     let rw_cr = rat(p.reference_black_white[5]);
-    let scale_y = if rw_y != rb_y { 255.0 / (rw_y - rb_y) } else { 1.0 };
+    let scale_y = if rw_y != rb_y {
+        255.0 / (rw_y - rb_y)
+    } else {
+        1.0
+    };
     let scale_cb = if rw_cb != rb_cb {
         127.0 / (rw_cb - rb_cb)
     } else {
@@ -2815,8 +2919,18 @@ fn parse_lerc_header_dims(blob: &[u8]) -> Option<(usize, usize, usize)> {
             }
             (14usize, 18usize, Some(22usize))
         };
-        let h = u32::from_le_bytes([blob[h_off], blob[h_off + 1], blob[h_off + 2], blob[h_off + 3]]) as usize;
-        let w = u32::from_le_bytes([blob[w_off], blob[w_off + 1], blob[w_off + 2], blob[w_off + 3]]) as usize;
+        let h = u32::from_le_bytes([
+            blob[h_off],
+            blob[h_off + 1],
+            blob[h_off + 2],
+            blob[h_off + 3],
+        ]) as usize;
+        let w = u32::from_le_bytes([
+            blob[w_off],
+            blob[w_off + 1],
+            blob[w_off + 2],
+            blob[w_off + 3],
+        ]) as usize;
         let d = d_off
             .map(|o| u32::from_le_bytes([blob[o], blob[o + 1], blob[o + 2], blob[o + 3]]) as usize)
             .unwrap_or(1);
@@ -2882,7 +2996,11 @@ fn apply_rgba_alpha_if_present(
             *nodata = None;
             Some(opaque_stats(data.iter().copied(), |v| v as f32))
         }
-        BandData::RgbU8Channel { rgb, channel, nodata } if nodata.is_some() => {
+        BandData::RgbU8Channel {
+            rgb,
+            channel,
+            nodata,
+        } if nodata.is_some() => {
             *nodata = None;
             let ch = *channel as usize;
             Some(opaque_stats(
@@ -3080,7 +3198,13 @@ fn reconstruct_bands(
             recon_nodata,
         ),
         (SampleType::Float32, Predictor::FloatingPoint, RawTileBuf::Mut(r)) => {
-            predictor::reconstruct_predictor3(r, ifd.tile_width, tile_h, bands_in_tile, recon_nodata)
+            predictor::reconstruct_predictor3(
+                r,
+                ifd.tile_width,
+                tile_h,
+                bands_in_tile,
+                recon_nodata,
+            )
         }
         (SampleType::Float32, Predictor::FloatingPoint, RawTileBuf::Shared(_)) => {
             unreachable!("Predictor::FloatingPoint always uses scratch buffer")
@@ -3243,8 +3367,12 @@ fn mask_scan<T: Copy + PartialOrd>(
     for i in 0..n {
         if let Some(v) = step(i) {
             all_nd = false;
-            if v < mn { mn = v; }
-            if v > mx { mx = v; }
+            if v < mn {
+                mn = v;
+            }
+            if v > mx {
+                mx = v;
+            }
         } else {
             no_nd = false;
         }
@@ -3259,63 +3387,125 @@ fn mask_scan<T: Copy + PartialOrd>(
 
 /// Mask pixels in `b` where `is_masked(i, value)` returns `true` (setting them to `NaN`)
 /// and recompute `b.stats` in a single pass across all `BandData` storage variants.
-fn mask_band_where(b: &mut DecodedBand, limit: usize, mut is_masked: impl FnMut(usize, f64) -> bool) {
+fn mask_band_where(
+    b: &mut DecodedBand,
+    limit: usize,
+    mut is_masked: impl FnMut(usize, f64) -> bool,
+) {
     let clamp_f64 = |v: f64| (v as f32).clamp(f32::MIN, f32::MAX);
     b.stats = match &mut b.data {
-        BandData::ComplexF32 { re, im } => mask_scan(re.len().min(limit), f32::INFINITY, f32::NEG_INFINITY, |v| v, |i| {
-            let (r, im_v) = (re[i], im[i]);
-            if r.is_finite() && im_v.is_finite() {
-                let amp = r.hypot(im_v);
-                if !is_masked(i, f64::from(amp)) { return Some(amp); }
-            }
-            re[i] = f32::NAN;
-            im[i] = f32::NAN;
-            None
-        }),
-        BandData::ComplexF64 { re, im } => mask_scan(re.len().min(limit), f64::INFINITY, f64::NEG_INFINITY, clamp_f64, |i| {
-            let (r, im_v) = (re[i], im[i]);
-            if r.is_finite() && im_v.is_finite() {
-                let amp = r.hypot(im_v);
-                if !is_masked(i, amp) { return Some(amp); }
-            }
-            re[i] = f64::NAN;
-            im[i] = f64::NAN;
-            None
-        }),
-        BandData::I64 { data, nodata, valid } => {
+        BandData::ComplexF32 { re, im } => mask_scan(
+            re.len().min(limit),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            |v| v,
+            |i| {
+                let (r, im_v) = (re[i], im[i]);
+                if r.is_finite() && im_v.is_finite() {
+                    let amp = r.hypot(im_v);
+                    if !is_masked(i, f64::from(amp)) {
+                        return Some(amp);
+                    }
+                }
+                re[i] = f32::NAN;
+                im[i] = f32::NAN;
+                None
+            },
+        ),
+        BandData::ComplexF64 { re, im } => mask_scan(
+            re.len().min(limit),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            clamp_f64,
+            |i| {
+                let (r, im_v) = (re[i], im[i]);
+                if r.is_finite() && im_v.is_finite() {
+                    let amp = r.hypot(im_v);
+                    if !is_masked(i, amp) {
+                        return Some(amp);
+                    }
+                }
+                re[i] = f64::NAN;
+                im[i] = f64::NAN;
+                None
+            },
+        ),
+        BandData::I64 {
+            data,
+            nodata,
+            valid,
+        } => {
             let mask_buf = valid.get_or_insert_with(|| vec![1u8; data.len()].into_boxed_slice());
-            mask_scan(data.len().min(limit), i64::MAX, i64::MIN, |v| (v as f32).clamp(f32::MIN, f32::MAX), |i| {
-                let v = data[i];
-                if mask_buf[i] == 0 || *nodata == Some(v) || is_masked(i, v as f64) {
-                    mask_buf[i] = 0;
+            mask_scan(
+                data.len().min(limit),
+                i64::MAX,
+                i64::MIN,
+                |v| (v as f32).clamp(f32::MIN, f32::MAX),
+                |i| {
+                    let v = data[i];
+                    if mask_buf[i] == 0 || *nodata == Some(v) || is_masked(i, v as f64) {
+                        mask_buf[i] = 0;
+                        None
+                    } else {
+                        Some(v)
+                    }
+                },
+            )
+        }
+        BandData::U64 {
+            data,
+            nodata,
+            valid,
+        } => {
+            let mask_buf = valid.get_or_insert_with(|| vec![1u8; data.len()].into_boxed_slice());
+            mask_scan(
+                data.len().min(limit),
+                u64::MAX,
+                u64::MIN,
+                |v| (v as f32).clamp(f32::MIN, f32::MAX),
+                |i| {
+                    let v = data[i];
+                    if mask_buf[i] == 0 || *nodata == Some(v) || is_masked(i, v as f64) {
+                        mask_buf[i] = 0;
+                        None
+                    } else {
+                        Some(v)
+                    }
+                },
+            )
+        }
+        BandData::F64(slice) => mask_scan(
+            slice.len().min(limit),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            clamp_f64,
+            |i| {
+                let v = slice[i];
+                if v.is_nan() || is_masked(i, v) {
+                    slice[i] = f64::NAN;
                     None
                 } else {
                     Some(v)
                 }
-            })
-        }
-        BandData::U64 { data, nodata, valid } => {
-            let mask_buf = valid.get_or_insert_with(|| vec![1u8; data.len()].into_boxed_slice());
-            mask_scan(data.len().min(limit), u64::MAX, u64::MIN, |v| (v as f32).clamp(f32::MIN, f32::MAX), |i| {
-                let v = data[i];
-                if mask_buf[i] == 0 || *nodata == Some(v) || is_masked(i, v as f64) {
-                    mask_buf[i] = 0;
-                    None
-                } else {
-                    Some(v)
-                }
-            })
-        }
-        BandData::F64(slice) => mask_scan(slice.len().min(limit), f64::INFINITY, f64::NEG_INFINITY, clamp_f64, |i| {
-            let v = slice[i];
-            if v.is_nan() || is_masked(i, v) { slice[i] = f64::NAN; None } else { Some(v) }
-        }),
+            },
+        ),
         _ => {
             let slice = b.data.make_f32_mut();
-            mask_scan(slice.len().min(limit), f32::INFINITY, f32::NEG_INFINITY, |v| v, |i| {
-                let v = slice[i];
-                if v.is_nan() || is_masked(i, f64::from(v)) { slice[i] = f32::NAN; None } else { Some(v) }
-            })
+            mask_scan(
+                slice.len().min(limit),
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                |v| v,
+                |i| {
+                    let v = slice[i];
+                    if v.is_nan() || is_masked(i, f64::from(v)) {
+                        slice[i] = f32::NAN;
+                        None
+                    } else {
+                        Some(v)
+                    }
+                },
+            )
         }
     };
 }
@@ -3410,8 +3600,12 @@ pub fn decode_mask_tile_rows(
     } else {
         let mut out = vec![0u8; expected];
         CODEC_STATE.with(|cell| {
-            cell.borrow_mut()
-                .decompress_block_into(mask.compression, compressed, &mut out, h < mask.tile_height as usize)
+            cell.borrow_mut().decompress_block_into(
+                mask.compression,
+                compressed,
+                &mut out,
+                h < mask.tile_height as usize,
+            )
         })?;
         if mask.predictor == Predictor::HorizontalInt {
             for r in 0..h {

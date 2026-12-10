@@ -47,9 +47,17 @@ fn simd_and_specialized_unfilter_match_reference() {
         let mut base = vec![0u8; len];
         for i in 0..len {
             x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-            prev[i] = if i < 16 { [0, 1, 127, 128, 255][i % 5] } else { (x >> 24) as u8 };
+            prev[i] = if i < 16 {
+                [0, 1, 127, 128, 255][i % 5]
+            } else {
+                (x >> 24) as u8
+            };
             x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-            base[i] = if i < 16 { [0, 255, 128, 127, 1][i % 5] } else { (x >> 24) as u8 };
+            base[i] = if i < 16 {
+                [0, 255, 128, 127, 1][i % 5]
+            } else {
+                (x >> 24) as u8
+            };
         }
         for filter in 0..=4u8 {
             for p in [&[][..], &prev[..]] {
@@ -57,7 +65,12 @@ fn simd_and_specialized_unfilter_match_reference() {
                 let mut want = base.clone();
                 unfilter_scanline(filter, &mut got, p, bpp).unwrap();
                 ref_unfilter(filter, &mut want, p, bpp);
-                assert_eq!(got, want, "mismatch for filter={filter} bpp={bpp} has_prev={}", !p.is_empty());
+                assert_eq!(
+                    got,
+                    want,
+                    "mismatch for filter={filter} bpp={bpp} has_prev={}",
+                    !p.is_empty()
+                );
             }
         }
     }

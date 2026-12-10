@@ -48,8 +48,16 @@ fn batched_16_tiles_match_cpu_exact() {
         for tx in 0..4 {
             let u0 = tx as f32 * 240.0 + 16.0;
             let v0 = ty as f32 * 240.0 + 16.0;
-            u_vecs.push((0..tile_n).map(|i| u0 + i as f32 * 0.93).collect::<Vec<f32>>());
-            v_vecs.push((0..tile_n).map(|i| v0 + i as f32 * 0.93).collect::<Vec<f32>>());
+            u_vecs.push(
+                (0..tile_n)
+                    .map(|i| u0 + i as f32 * 0.93)
+                    .collect::<Vec<f32>>(),
+            );
+            v_vecs.push(
+                (0..tile_n)
+                    .map(|i| v0 + i as f32 * 0.93)
+                    .collect::<Vec<f32>>(),
+            );
         }
     }
     let slices: Vec<TileCoordSlice<'_>> = u_vecs
@@ -62,11 +70,11 @@ fn batched_16_tiles_match_cpu_exact() {
         .collect();
 
     let lut = ColormapName::Viridis.lut();
-    let lut_u32 = pack_rgb_lut(&lut.rgb);
+    let lut_u32 = pack_rgb_lut(lut.rgb());
     let rmin = 500.0f32;
     let rmax = 1500.0f32;
     let inv255 = 255.0 / (rmax - rmin);
-    let merged = lut.nodata_plte().1;
+    let nodata_palette = lut.nodata_palette();
 
     let batch_out = batcher
         .render_batch(
@@ -99,7 +107,7 @@ fn batched_16_tiles_match_cpu_exact() {
                     mask_err += 1;
                 } else {
                     let v = ((val - rmin) * inv255).clamp(0.0, 255.0) as u8;
-                    let c = i32::from(v + u8::from(v < merged));
+                    let c = i32::from(nodata_palette.index(v));
                     max_diff = max_diff.max((c - g as i32).abs());
                 }
             }
@@ -262,7 +270,7 @@ fn tile_coord_slice_preserves_borrowed_coords_on_copy() {
 
 #[test]
 fn batch_render_options_preserves_fields_on_copy() {
-    let lut = pack_rgb_lut(&ColormapName::Viridis.lut().rgb);
+    let lut = pack_rgb_lut(ColormapName::Viridis.lut().rgb());
     let opts = BatchRenderOptions {
         mode: GpuColormapMode::Nearest,
         rescale_min: -10.0,
@@ -306,8 +314,7 @@ fn render_batch_empty_tiles_returns_empty_vec() {
 
 #[test]
 fn render_batch_rejects_zero_tile_width() {
-    let Some(ctx) = crate::context::test_gpu_context("render_batch_rejects_zero_tile_width")
-    else {
+    let Some(ctx) = crate::context::test_gpu_context("render_batch_rejects_zero_tile_width") else {
         return;
     };
     let mut batcher = GpuTileBatcher::new(&ctx);
@@ -448,9 +455,9 @@ fn render_batch_indexed_u8_unpacks_non_multiple_of_4_width() {
 
 #[test]
 fn render_batch_rgba8_maps_lut_colors_with_nan_transparent() {
-    let Some(ctx) = crate::context::test_gpu_context(
-        "render_batch_rgba8_maps_lut_colors_with_nan_transparent",
-    ) else {
+    let Some(ctx) =
+        crate::context::test_gpu_context("render_batch_rgba8_maps_lut_colors_with_nan_transparent")
+    else {
         return;
     };
     let mut batcher = GpuTileBatcher::new(&ctx);
@@ -487,9 +494,9 @@ fn render_batch_rgba8_maps_lut_colors_with_nan_transparent() {
 
 #[test]
 fn render_batch_declines_widened_scale_above_max_limit() {
-    let Some(ctx) = crate::context::test_gpu_context(
-        "render_batch_declines_widened_scale_above_max_limit",
-    ) else {
+    let Some(ctx) =
+        crate::context::test_gpu_context("render_batch_declines_widened_scale_above_max_limit")
+    else {
         return;
     };
     let mut batcher = GpuTileBatcher::new(&ctx);

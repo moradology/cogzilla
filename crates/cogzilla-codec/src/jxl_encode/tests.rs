@@ -117,7 +117,11 @@ fn rgba8_drops_opaque_alpha_and_clears_rgb_under_zero_alpha() {
     for (i, px) in trans.chunks_exact(4).enumerate() {
         assert_eq!(a[i], px[3]);
         if px[3] == 0 {
-            assert_eq!((r[i], g[i], b[i]), (0, 0, 0), "RGB must be cleared on a == 0");
+            assert_eq!(
+                (r[i], g[i], b[i]),
+                (0, 0, 0),
+                "RGB must be cleared on a == 0"
+            );
         } else {
             assert_eq!((r[i], g[i], b[i]), (px[0], px[1], px[2]));
         }
@@ -167,7 +171,10 @@ fn near_lossless_rgba8_bounds_color_error_and_keeps_alpha_bit_exact() {
     let b = band_u8(&bands[2]);
     let a = band_u8(&bands[3]);
     for (i, px) in rgba.chunks_exact(4).enumerate() {
-        assert_eq!(a[i], px[3], "alpha must stay 100% lossless in near-lossless mode");
+        assert_eq!(
+            a[i], px[3],
+            "alpha must stay 100% lossless in near-lossless mode"
+        );
         if px[3] == 0 {
             assert_eq!(
                 (r[i], g[i], b[i]),
@@ -176,9 +183,24 @@ fn near_lossless_rgba8_bounds_color_error_and_keeps_alpha_bit_exact() {
             );
         } else {
             // q=75 -> q_step = 6 -> max quantization error <= 3
-            assert!(r[i].abs_diff(px[0]) <= 3, "r diff at {i}: {} vs {}", r[i], px[0]);
-            assert!(g[i].abs_diff(px[1]) <= 3, "g diff at {i}: {} vs {}", g[i], px[1]);
-            assert!(b[i].abs_diff(px[2]) <= 3, "b diff at {i}: {} vs {}", b[i], px[2]);
+            assert!(
+                r[i].abs_diff(px[0]) <= 3,
+                "r diff at {i}: {} vs {}",
+                r[i],
+                px[0]
+            );
+            assert!(
+                g[i].abs_diff(px[1]) <= 3,
+                "g diff at {i}: {} vs {}",
+                g[i],
+                px[1]
+            );
+            assert!(
+                b[i].abs_diff(px[2]) <= 3,
+                "b diff at {i}: {} vs {}",
+                b[i],
+                px[2]
+            );
         }
     }
 }
@@ -210,15 +232,10 @@ fn uint16_single_and_multiband_roundtrip_bit_exact_and_beat_deflate_zstd_by_30pc
         h,
         JxlBitDepth::Uint16,
         JxlEncodeOptions::lossless(),
-    ).unwrap();
-    let decoded = decode_jxl_tile(
-        &jxl,
-        &test_layout(w, h, 1, SampleType::Uint16),
-        h,
-        1,
-        None,
     )
     .unwrap();
+    let decoded =
+        decode_jxl_tile(&jxl, &test_layout(w, h, 1, SampleType::Uint16), h, 1, None).unwrap();
     assert_eq!(decoded[0].data.as_u16_slice(), Some(&dem_u16[..]));
 
     // Compare against BOTH raw DEFLATE/ZSTD AND TIFF Predictor-2 (horizontal delta) DEFLATE/ZSTD!
@@ -231,10 +248,18 @@ fn uint16_single_and_multiband_roundtrip_bit_exact_and_beat_deflate_zstd_by_30pc
             pred2_bytes.extend_from_slice(&row[x].wrapping_sub(row[x - 1]).to_le_bytes());
         }
     }
-    let deflate_raw = crate::CompressionCodec::Deflate.compress(&raw_bytes, 6).unwrap();
-    let zstd_raw = crate::CompressionCodec::Zstd.compress(&raw_bytes, 3).unwrap();
-    let deflate_p2 = crate::CompressionCodec::Deflate.compress(&pred2_bytes, 6).unwrap();
-    let zstd_p2 = crate::CompressionCodec::Zstd.compress(&pred2_bytes, 3).unwrap();
+    let deflate_raw = crate::CompressionCodec::Deflate
+        .compress(&raw_bytes, 6)
+        .unwrap();
+    let zstd_raw = crate::CompressionCodec::Zstd
+        .compress(&raw_bytes, 3)
+        .unwrap();
+    let deflate_p2 = crate::CompressionCodec::Deflate
+        .compress(&pred2_bytes, 6)
+        .unwrap();
+    let zstd_p2 = crate::CompressionCodec::Zstd
+        .compress(&pred2_bytes, 3)
+        .unwrap();
 
     let best_tiff_baseline = deflate_raw
         .len()
@@ -304,14 +329,14 @@ fn float32_special_values_and_realistic_dem_beat_deflate_zstd_by_30pct() {
         f32::NEG_INFINITY,
         f32::NAN,
     ];
-    let jxl_sp =
-        encode_jxl_planes(
-            JxlPlanes::F32(&[&specials]),
-            4,
-            4,
-            JxlBitDepth::Float32,
-            JxlEncodeOptions::lossless(),
-        ).unwrap();
+    let jxl_sp = encode_jxl_planes(
+        JxlPlanes::F32(&[&specials]),
+        4,
+        4,
+        JxlBitDepth::Float32,
+        JxlEncodeOptions::lossless(),
+    )
+    .unwrap();
     let dec_sp = decode_jxl_tile(
         &jxl_sp,
         &test_layout(4, 4, 1, SampleType::Float32),
@@ -363,15 +388,10 @@ fn float32_special_values_and_realistic_dem_beat_deflate_zstd_by_30pct() {
         h,
         JxlBitDepth::Float32,
         JxlEncodeOptions::lossless(),
-    ).unwrap();
-    let dec = decode_jxl_tile(
-        &jxl,
-        &test_layout(w, h, 1, SampleType::Float32),
-        h,
-        1,
-        None,
     )
     .unwrap();
+    let dec =
+        decode_jxl_tile(&jxl, &test_layout(w, h, 1, SampleType::Float32), h, 1, None).unwrap();
     let got = dec[0].data.as_f32_slice().unwrap();
     for i in 0..npix {
         if dem_f32[i].is_nan() {
@@ -403,10 +423,18 @@ fn float32_special_values_and_realistic_dem_beat_deflate_zstd_by_30pct() {
         }
     }
 
-    let def_raw = crate::CompressionCodec::Deflate.compress(&raw_bytes, 6).unwrap();
-    let zstd_raw = crate::CompressionCodec::Zstd.compress(&raw_bytes, 3).unwrap();
-    let def_p3 = crate::CompressionCodec::Deflate.compress(&pred3_bytes, 6).unwrap();
-    let zstd_p3 = crate::CompressionCodec::Zstd.compress(&pred3_bytes, 3).unwrap();
+    let def_raw = crate::CompressionCodec::Deflate
+        .compress(&raw_bytes, 6)
+        .unwrap();
+    let zstd_raw = crate::CompressionCodec::Zstd
+        .compress(&raw_bytes, 3)
+        .unwrap();
+    let def_p3 = crate::CompressionCodec::Deflate
+        .compress(&pred3_bytes, 6)
+        .unwrap();
+    let zstd_p3 = crate::CompressionCodec::Zstd
+        .compress(&pred3_bytes, 3)
+        .unwrap();
 
     let best_raw = def_raw.len().min(zstd_raw.len());
     let best_p3 = def_p3.len().min(zstd_p3.len());
@@ -447,22 +475,19 @@ fn float32_monotone_palette_crushes_quantized_lidar_dem() {
         h,
         JxlBitDepth::Float32,
         JxlEncodeOptions::lossless(),
-    ).unwrap();
-    let dec = decode_jxl_tile(
-        &jxl,
-        &test_layout(w, h, 1, SampleType::Float32),
-        h,
-        1,
-        None,
     )
     .unwrap();
+    let dec =
+        decode_jxl_tile(&jxl, &test_layout(w, h, 1, SampleType::Float32), h, 1, None).unwrap();
     let got = dec[0].data.as_f32_slice().unwrap();
     for (a, b) in dem.iter().zip(got.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
     }
 
     let raw_bytes: Vec<u8> = dem.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let zstd_raw = crate::CompressionCodec::Zstd.compress(&raw_bytes, 3).unwrap();
+    let zstd_raw = crate::CompressionCodec::Zstd
+        .compress(&raw_bytes, 3)
+        .unwrap();
     assert!(
         jxl.len() * 100 <= zstd_raw.len() * 50,
         "Monotone palette JXL ({} B) should be > 50% smaller than ZSTD ({} B)",
@@ -483,14 +508,8 @@ fn multi_group_and_degenerate_dimensions_roundtrip_bit_exact() {
             rgb.push(((i * 17 + 53) & 255) as u8);
         }
         let jxl = encode_jxl_rgb8(&rgb, w, h, None, true).expect("encode rgb");
-        let dec = decode_jxl_tile(
-            &jxl,
-            &test_layout(w, h, 3, SampleType::Uint8),
-            h,
-            3,
-            None,
-        )
-        .expect("decode rgb");
+        let dec = decode_jxl_tile(&jxl, &test_layout(w, h, 3, SampleType::Uint8), h, 3, None)
+            .expect("decode rgb");
         let r = band_u8(&dec[0]);
         let g = band_u8(&dec[1]);
         let b = band_u8(&dec[2]);
@@ -669,14 +688,14 @@ fn level10_isobmff_container_signaling_and_level5_bare_codestream() {
         f32::from_bits(0x7FC0_1234),
         -0.0f32,
     ];
-    let jxl_f32 =
-        encode_jxl_planes(
-            JxlPlanes::F32(&[&f32_vals]),
-            2,
-            2,
-            JxlBitDepth::Float32,
-            JxlEncodeOptions::lossless(),
-        ).unwrap();
+    let jxl_f32 = encode_jxl_planes(
+        JxlPlanes::F32(&[&f32_vals]),
+        2,
+        2,
+        JxlBitDepth::Float32,
+        JxlEncodeOptions::lossless(),
+    )
+    .unwrap();
     assert!(jxl_f32.starts_with(JXL_SIG_BOX));
     assert_eq!(&jxl_f32[16..20], b"ftyp");
     assert_eq!(&jxl_f32[36..41], &[b'j', b'x', b'l', b'l', 10]);
@@ -697,14 +716,14 @@ fn level10_isobmff_container_signaling_and_level5_bare_codestream() {
 
     // 3. 8-band `Uint16` (`num_extra = 5 > 4`) exceeds Level 5 -> also wrapped in Level 10 container.
     let bands8: Vec<&[u16]> = vec![&u16_4b; 8];
-    let jxl_u16_8b =
-        encode_jxl_planes(
-            JxlPlanes::U16(&bands8),
-            2,
-            2,
-            JxlBitDepth::Uint16,
-            JxlEncodeOptions::lossless(),
-        ).unwrap();
+    let jxl_u16_8b = encode_jxl_planes(
+        JxlPlanes::U16(&bands8),
+        2,
+        2,
+        JxlBitDepth::Uint16,
+        JxlEncodeOptions::lossless(),
+    )
+    .unwrap();
     assert!(jxl_u16_8b.starts_with(JXL_SIG_BOX));
     let dec_8b = decode_jxl_tile(
         &jxl_u16_8b,
@@ -794,5 +813,9 @@ fn empty_rgba8_encoder_uses_bounded_memory_across_single_and_multigroup_tiles() 
     // 16384x16384 (1 GiB raw RGBA) encodes in microseconds without allocating pixel buffers.
     let jxl_16k = encode_jxl_empty_rgba8(16_384, 16_384).unwrap();
     assert_eq!(&jxl_16k[..2], &[0xFF, 0x0A]);
-    assert!(jxl_16k.len() <= 4096, "16k empty tile was {} B", jxl_16k.len());
+    assert!(
+        jxl_16k.len() <= 4096,
+        "16k empty tile was {} B",
+        jxl_16k.len()
+    );
 }

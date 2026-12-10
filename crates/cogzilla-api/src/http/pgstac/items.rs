@@ -103,7 +103,7 @@ pub(in crate::http) fn item_placed(resp: Resp, sub: &[&str], raw_query: &str) ->
             let (Ok(z), Ok(x), Some((y, _, _))) = (z.parse::<u8>(), x.parse::<u32>(), crate::http::parsing::parse_y_scale_ext(y)) else { return resp };
             if z > 30 || u64::from(x.max(y)) >= 1u64 << z { return resp; }
             if asked("buffer").is_some_and(|b| b.parse::<f64>() != Ok(0.0)) { return respelled(resp); }
-            let (w, s, e, n) = tile_bounds_3857(TileCoord { z, x, y });
+            let [w, s, e, n] = tile_bounds_3857(TileCoord::new(z, x, y)).to_array();
             placed(resp, [w, s, e, n], 3857)
         }
         ["tiles", ..] => respelled(resp),
@@ -112,7 +112,7 @@ pub(in crate::http) fn item_placed(resp: Resp, sub: &[&str], raw_query: &str) ->
             let (coord_raw, dst_raw) = (asked("coord_crs"), asked("dst_crs"));
             let Some((bounds, drawn_epsg)) = resolve_item_bbox_placed(
                 bbox, coord_raw.as_deref(), dst_raw.as_deref(),
-                |s| crate::http::parse_coord_crs_with_epsg(s).ok(),
+                |s| crate::http::parse_coord_crs_with_epsg(s).ok().and_then(|(c, e)| Some((c, u16::try_from(e).ok()?))),
                 |b, c| crate::http::geo::bbox_to_wgs84(b, Some(c)).ok(),
                 |b, c| crate::http::geo::reproject_wgs84_bounds(b, c).ok(),
             ) else { return resp };
@@ -137,7 +137,7 @@ pub(in crate::http) fn item_drawn_placed(resp: Resp, sub: &[&str], drawn: Option
 }
 
 pub(in crate::http) fn check_item_band_math_names(expression: &str) -> Result<(), TilerError> {
-    Program::parse(expression, MAX_BANDS_PER_ITEM).map(|_| ()).map_err(TilerError::BadRequest)
+    Program::parse(expression, MAX_BANDS_PER_ITEM).map(|_| ()).map_err(|e| TilerError::BadRequest(e.to_string()))
 }
 
 pub(in crate::http) fn item_fixup(
@@ -246,7 +246,7 @@ pub(in crate::http) async fn item_route(
         && let Some((y, _, _)) = parse_y_scale_ext(ys)
         && let Ok(Some(tile)) = parse_zxy(zs, xs, y)
     {
-        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
         if !(min_x < m[2] && max_x > m[0] && max_y > m[1] && min_y < m[3]) {
             return Done(detail(StatusCode::NOT_FOUND, format!("Tile(x={}, y={}, z={}) is outside bounds", tile.x, tile.y, tile.z)));
         }

@@ -219,7 +219,7 @@ fn parse_lon_lat_pair_handles_valid_and_invalid_inputs() {
 
 #[test]
 fn bbox_reprojection_roundtrip_antimeridian_and_polar_cases() {
-    let geo = CrsModel::Geographic;
+    let geo = CrsModel::WGS84;
     let wm = CrsModel::from_epsg(3857).expect("EPSG:3857");
 
     // Identity shortcut for WGS84.
@@ -285,7 +285,7 @@ fn resolve_zarr_bbox_request_parses_wraps_reprojects_and_rejects_bad() {
 fn resolve_zarr_contours_and_feature_bounds() {
     let geo = ZarrGeo {
         crs: cogzilla_zarr::ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".into(),
         },

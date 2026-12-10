@@ -304,7 +304,12 @@ impl DiskBlockCache {
     /// present in the disk cache index, or increments `misses` and returns `None` immediately
     /// without touching the filesystem or Tokio's blocking pool.
     #[inline]
-    pub fn lookup_path(&self, uri: &str, ifd_idx: usize, tile_idx: u32) -> Option<([u8; 16], PathBuf)> {
+    pub fn lookup_path(
+        &self,
+        uri: &str,
+        ifd_idx: usize,
+        tile_idx: u32,
+    ) -> Option<([u8; 16], PathBuf)> {
         let key = Self::key_bytes(uri, ifd_idx, tile_idx);
         let Some(entry) = self.entries.get(&key) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
@@ -317,10 +322,15 @@ impl DiskBlockCache {
     /// Synchronous read + CRC32 verification for a pre-looked-up disk entry (call from
     /// `spawn_blocking` on async paths). Zero-copy slice into the read `Vec<u8>`.
     pub fn read_verified_sync(&self, key: [u8; 16], path: &Path) -> Option<Bytes> {
-        self.read_verified_with_gen(key, path).map(|(bytes, _)| bytes)
+        self.read_verified_with_gen(key, path)
+            .map(|(bytes, _)| bytes)
     }
 
-    pub(crate) fn read_verified_with_gen(&self, key: [u8; 16], path: &Path) -> Option<(Bytes, u32)> {
+    pub(crate) fn read_verified_with_gen(
+        &self,
+        key: [u8; 16],
+        path: &Path,
+    ) -> Option<(Bytes, u32)> {
         let (generation, file) = {
             let _guard = self.key_lock(&key);
             let Some(generation) = self.entries.get(&key).map(|entry| entry.generation) else {
@@ -332,7 +342,8 @@ impl DiskBlockCache {
         let verified = file.and_then(|mut file| {
             let mut raw = Vec::new();
             file.read_to_end(&mut raw)?;
-            if raw.len() < HEADER_LEN || raw[..4] != MAGIC
+            if raw.len() < HEADER_LEN
+                || raw[..4] != MAGIC
                 || raw[4..HEADER_LEN] != crc32fast::hash(&raw[HEADER_LEN..]).to_le_bytes()
             {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -377,11 +388,16 @@ impl DiskBlockCache {
     /// Async wrapper: checks the in-memory index synchronously first (zero blocking-pool hops on
     /// misses), and only dispatches to `spawn_blocking` when a cached file actually exists.
     pub async fn get(self: &Arc<Self>, uri: &str, ifd_idx: usize, tile_idx: u32) -> Option<Bytes> {
-        self.get_with_gen(uri, ifd_idx, tile_idx).await.map(|(bytes, _)| bytes)
+        self.get_with_gen(uri, ifd_idx, tile_idx)
+            .await
+            .map(|(bytes, _)| bytes)
     }
 
     pub(crate) async fn get_with_gen(
-        self: &Arc<Self>, uri: &str, ifd_idx: usize, tile_idx: u32,
+        self: &Arc<Self>,
+        uri: &str,
+        ifd_idx: usize,
+        tile_idx: u32,
     ) -> Option<(Bytes, u32)> {
         let (key, path) = self.lookup_path(uri, ifd_idx, tile_idx)?;
         let c = self.clone();
@@ -412,7 +428,11 @@ impl DiskBlockCache {
             return;
         }
         let epoch = self.clear_epoch.load(Ordering::Acquire);
-        if self.tx.try_send(WriterMsg::Write(WriteJob { key, data, epoch })).is_err() {
+        if self
+            .tx
+            .try_send(WriterMsg::Write(WriteJob { key, data, epoch }))
+            .is_err()
+        {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -447,10 +467,11 @@ impl DiskBlockCache {
         }
         let path = self.entry_path(key);
         if let Some(parent) = path.parent()
-            && fs::create_dir_all(parent).is_err() {
-                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
+            && fs::create_dir_all(parent).is_err()
+        {
+            self.write_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         // Exclusive creation: arm `TempFileGuard` ONLY *after* `create_new(true)` succeeds so an
         // `AlreadyExists` error can never unlink a pre-existing file (#1667).
         let (mut f, tmp_path) = {
@@ -462,7 +483,11 @@ impl DiskBlockCache {
                     std::process::id(),
                     self.instance_id
                 ));
-                match fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&cand)
+                {
                     Ok(file) => {
                         created = Some((file, cand));
                         break;
@@ -539,7 +564,11 @@ impl DiskBlockCache {
         }
     }
 
-    fn remove_matching(&self, key: [u8; 16], predicate: impl FnOnce(&DiskEntry) -> bool) -> Option<u64> {
+    fn remove_matching(
+        &self,
+        key: [u8; 16],
+        predicate: impl FnOnce(&DiskEntry) -> bool,
+    ) -> Option<u64> {
         let _guard = self.key_lock(&key);
         let (_, entry) = self.entries.remove_if(&key, |_, entry| predicate(entry))?;
         if let Err(err) = fs::remove_file(self.entry_path(key))
@@ -585,7 +614,9 @@ impl EvictTarget for DiskBlockCache {
     }
 
     fn remove_if_cold(&self, key: &[u8; 16], expected_stamp: u64) -> Option<u64> {
-        let bytes = self.remove_matching(*key, |e| e.last_used.load(Ordering::Relaxed) == expected_stamp)?;
+        let bytes = self.remove_matching(*key, |e| {
+            e.last_used.load(Ordering::Relaxed) == expected_stamp
+        })?;
         self.evictions.fetch_add(1, Ordering::Relaxed);
         Some(bytes)
     }

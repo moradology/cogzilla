@@ -35,14 +35,18 @@ fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String
 
 #[test]
 fn env_config_defaults_and_overrides() {
-    let default = zv::VirtualStoreConfig::default();
-    assert_eq!(virtual_store_config_from_lookup(&lookup(&[])), default);
+    let default = VirtualConfig::default();
+    assert_eq!(virtual_config_from_lookup(&lookup(&[])), default);
+    assert_eq!(
+        default.limits.max_kerchunk_manifest_bytes(),
+        MAX_KERCHUNK_MANIFEST_BYTES
+    );
 
-    let cfg = virtual_store_config_from_lookup(&lookup(&[
+    let cfg = virtual_config_from_lookup(&lookup(&[
         (MAX_MANIFEST_BYTES_ENV, " 4096 "),
         (ALLOWED_URL_PREFIXES_ENV, " https://a.example/ , ,s3://b "),
     ]));
-    assert_eq!(cfg.max_manifest_bytes, 4096);
+    assert_eq!(cfg.limits.max_manifest_bytes(), 4096);
     assert_eq!(
         cfg.allowed_url_prefixes.as_deref(),
         Some(&["https://a.example/".to_string(), "s3://b".to_string()][..])
@@ -52,30 +56,96 @@ fn env_config_defaults_and_overrides() {
 #[test]
 fn env_config_rejects_out_of_range_and_blank_values() {
     for bad in ["", "   ", "abc", "1023", "536870913", "-1"] {
-        let cfg = virtual_store_config_from_lookup(&lookup(&[
+        let cfg = virtual_config_from_lookup(&lookup(&[
             (MAX_MANIFEST_BYTES_ENV, bad),
             (ALLOWED_URL_PREFIXES_ENV, " , "),
         ]));
-        assert_eq!(cfg, zv::VirtualStoreConfig::default(), "{bad:?}");
+        assert_eq!(cfg, VirtualConfig::default(), "{bad:?}");
     }
-    let edge = virtual_store_config_from_lookup(&lookup(&[(MAX_MANIFEST_BYTES_ENV, "1024")]));
-    assert_eq!(edge.max_manifest_bytes, 1024);
+    let edge = virtual_config_from_lookup(&lookup(&[(MAX_MANIFEST_BYTES_ENV, "1024")]));
+    assert_eq!(edge.limits.max_manifest_bytes(), 1024);
+}
+
+#[test]
+fn endpoint_policy_mirrors_allowlist() {
+    let open = VirtualConfig::default().endpoint_policy();
+    assert!(open.authorize(Origin::Remote, "https://any.example/a.nc").is_ok());
+    assert!(open.authorize(Origin::Local, "/data/a.nc").is_ok());
+    // Remote stores never reach local targets.
+    assert!(open.authorize(Origin::Remote, "file:///etc/passwd").is_err());
+    assert!(open.authorize(Origin::Remote, "/etc/passwd").is_err());
+
+    let listed = virtual_config_from_lookup(&lookup(&[(
+        ALLOWED_URL_PREFIXES_ENV,
+        "https://a.example/,/data",
+    )]))
+    .endpoint_policy();
+    assert!(listed.authorize(Origin::Remote, "https://a.example/x.nc").is_ok());
+    assert!(listed.authorize(Origin::Remote, "https://b.example/x.nc").is_err());
+    assert!(listed.authorize(Origin::Local, "/data/x.nc").is_ok());
+    assert!(listed.authorize(Origin::Local, "/database/x.nc").is_err());
 }
 
 #[test]
 fn errors_round_trip_through_zarr_virtual() {
     // Natively mapped variants stay structured.
-    let err = ZarrError::from(to_virtual_error(ZarrError::Forbidden("file:///x".into())));
+    let err = ZarrError::from(to_virtual_error("k", ZarrError::Forbidden("file:///x".into())));
     assert!(matches!(err, ZarrError::Forbidden(ref u) if u == "file:///x"));
+    let err = ZarrError::from(to_virtual_error(
+        "k",
+        ZarrError::ChunkTooLarge {
+            chunk_key: "c".into(),
+            bytes: 10,
+            cap: 4,
+        },
+    ));
+    assert!(
+        matches!(err, ZarrError::ChunkTooLarge { ref chunk_key, bytes: 10, cap: 4 } if chunk_key == "c"),
+        "{err}"
+    );
     // Variants without a zarr-virtual equivalent come back intact (HTTP 403 stays a refusal).
-    let err = ZarrError::from(to_virtual_error(ZarrError::UpstreamRefused {
-        key: "k".into(),
-        status: 403,
-    }));
+    let err = ZarrError::from(to_virtual_error(
+        "k",
+        ZarrError::UpstreamRefused {
+            key: "k".into(),
+            status: 403,
+        },
+    ));
     assert!(matches!(err, ZarrError::UpstreamRefused { status: 403, .. }), "{err}");
     // Invalid Icechunk refs keep mapping to the 400-class selection error.
-    let err = IcechunkRef::from_parts(Some("a"), Some("b"), None).map_err(ZarrError::from);
+    let err = IcechunkRef::from_parts(Some("a"), Some("b"), None);
     assert!(matches!(err, Err(ZarrError::InvalidSelection { .. })));
+    let err = IcechunkRef::from_parts(None, Some("../x"), None);
+    assert!(matches!(err, Err(ZarrError::InvalidSelection { .. })));
+}
+
+#[test]
+fn crockford_and_native_slice_keys() {
+    assert_eq!(encode_crockford(&[]), "");
+    assert_eq!(encode_crockford(&[0xFF]), "ZW");
+    assert_eq!(
+        parse_native_slice("__icechunk_native__/128/16/chunks/ABC"),
+        Some((128, 16, "chunks/ABC"))
+    );
+    assert_eq!(parse_native_slice("chunks/ABC"), None);
+}
+
+#[test]
+fn kerchunk_relative_targets_resolve_against_manifest() {
+    use crate::kerchunk::resolve_target_uri;
+    assert_eq!(
+        resolve_target_uri("https://h.example/refs/m.json?sig=1", "./a.nc").unwrap(),
+        "https://h.example/refs/a.nc"
+    );
+    assert_eq!(
+        resolve_target_uri("/data/refs/m.json", "../g/a.nc").unwrap(),
+        "/data/g/a.nc"
+    );
+    assert_eq!(
+        resolve_target_uri("https://h.example/m.json", "s3://b/k").unwrap(),
+        "s3://b/k"
+    );
+    assert!(resolve_target_uri("https://h.example/m.json", "  ").is_err());
 }
 
 #[tokio::test]

@@ -64,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // 2. Read a small 8x8 window over the dataset bounds.
-    let window = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 8, 8)?;
+    let window = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 8, 8)?;
     let raster = reader.read(&window, &ReadOpts::default()).await?;
     println!(
         "window: {}x{} ({} band)",
@@ -74,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // 3. Render a PNG preview of the full extent with the Viridis colormap.
-    let preview_box = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 32, 32)?;
+    let preview_box = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 32, 32)?;
     let plan = RenderPlan::new(
         RenderStyle::SingleBand {
             band_1based: 1,

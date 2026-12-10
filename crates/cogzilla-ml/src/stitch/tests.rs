@@ -572,17 +572,11 @@ fn vector_coordinates_apply_nad27_shift_and_isobands_report_limit() {
     let [lon, lat] = polygons[0][0][0];
     assert!((lon + 100.00041762).abs() < 1e-8 && (lat - 40.00000948).abs() < 1e-8);
 
-    let grid = ContourGrid {
-        width: 2,
-        height: 2,
-        origin_x: 0.0,
-        origin_y: 1.0,
-        step_x: 1.0,
-        step_y: -1.0,
-        values: vec![0.0, 300.0, 0.0, 300.0],
-    };
+    let grid =
+        ContourGrid::from_pixel_classes([-0.5, -0.5, 1.5, 1.5], 2, 2, vec![0.0, 300.0, 0.0, 300.0])
+            .unwrap();
     let cfg = StitchConfig { isoband_increment: Some(1.0), ..Default::default() };
-    let err = extract_vector_features(&grid, &CrsModel::Geographic, &cfg).err().unwrap();
+    let err = extract_vector_features(&grid, &CrsModel::WGS84, &cfg).err().unwrap();
     assert!(err.to_string().contains("302 thresholds, limit is 256"));
 }
 
@@ -663,15 +657,13 @@ fn stitch_isobands_and_ignore_class_vector_outputs() {
 
 #[test]
 fn vectorize_isobands_rejects_f64_step_overflow() {
-    let grid = ContourGrid {
-        width: 2,
-        height: 2,
-        origin_x: -122.495,
-        origin_y: 37.795,
-        step_x: 0.01,
-        step_y: -0.01,
-        values: vec![1e308, 1e308, 1e308, 1e308],
-    };
+    let grid = ContourGrid::from_pixel_classes(
+        [-122.5, 37.78, -122.48, 37.8],
+        2,
+        2,
+        vec![1e308, 1e308, 1e308, 1e308],
+    )
+    .unwrap();
     let cfg = StitchConfig { isoband_increment: Some(0.5), ..Default::default() };
-    assert!(extract_vector_features(&grid, &CrsModel::Geographic, &cfg).is_err());
+    assert!(extract_vector_features(&grid, &CrsModel::WGS84, &cfg).is_err());
 }

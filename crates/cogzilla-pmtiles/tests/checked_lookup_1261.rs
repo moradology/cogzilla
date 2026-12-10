@@ -14,7 +14,7 @@ fn find_a_pmtiles_leaf_and_decode_the_bounded_tile() {
     assert!(header.leaf_dirs_bytes > 0);
     let fetch = |r: ByteRange| Ok(r.slice(&file).unwrap());
     let tile = header
-        .find_tile(TileCoord { z: 5, x: 2, y: 3 }, fetch)
+        .find_tile(TileCoord::new(5, 2, 3), fetch)
         .unwrap()
         .unwrap();
     let stored = fetch(tile.range()).unwrap();
@@ -22,12 +22,12 @@ fn find_a_pmtiles_leaf_and_decode_the_bounded_tile() {
     assert!(tile.decode_payload(stored, 3).is_err());
     assert!(
         header
-            .find_tile(TileCoord { z: 5, x: 31, y: 31 }, fetch)
+            .find_tile(TileCoord::new(5, 31, 31), fetch)
             .unwrap()
             .is_none()
     );
     assert!(matches!(
-        header.find_tile(TileCoord { z: 5, x: 32, y: 0 }, fetch),
+        header.find_tile(TileCoord::new(5, 32, 0), fetch),
         Err(PmTilesError::InvalidTileCoord(_))
     ));
 }
@@ -39,9 +39,9 @@ fn sync_lookup_rejects_invalid_xyz_before_fetching_and_bounds_leaf_depth() {
     let fetch_calls = AtomicUsize::new(0);
 
     for bad in [
-        TileCoord { z: 5, x: 32, y: 0 },
-        TileCoord { z: 5, x: 0, y: 32 },
-        TileCoord { z: 32, x: 0, y: 0 },
+        TileCoord::new(5, 32, 0),
+        TileCoord::new(5, 0, 32),
+        TileCoord::new(32, 0, 0),
     ] {
         let err = header
             .find_tile(bad, |_range: ByteRange| {
@@ -55,7 +55,7 @@ fn sync_lookup_rejects_invalid_xyz_before_fetching_and_bounds_leaf_depth() {
 
     // Truncated directory read returns InvalidDirectory.
     let err = header
-        .find_tile(TileCoord { z: 5, x: 2, y: 3 }, |_range: ByteRange| {
+        .find_tile(TileCoord::new(5, 2, 3), |_range: ByteRange| {
             Ok(&[0u8][..])
         })
         .unwrap_err();
@@ -114,7 +114,7 @@ fn sync_lookup_rejects_invalid_xyz_before_fetching_and_bounds_leaf_depth() {
 
     let cyclic_calls = AtomicUsize::new(0);
     let err = cyclic_header
-        .find_tile(TileCoord { z: 0, x: 0, y: 0 }, |_range: ByteRange| {
+        .find_tile(TileCoord::new(0, 0, 0), |_range: ByteRange| {
             cyclic_calls.fetch_add(1, Ordering::SeqCst);
             Ok(cyclic_dir.as_slice())
         })
@@ -129,7 +129,7 @@ fn sync_lookup_propagates_fetch_error_and_checks_uncompressed_payload_cap() {
     let header = PmTilesHeader::parse(&file).unwrap();
 
     let err = header
-        .find_tile(TileCoord { z: 5, x: 2, y: 3 }, |_range: ByteRange| {
+        .find_tile(TileCoord::new(5, 2, 3), |_range: ByteRange| {
             Err::<&[u8], PmTilesError>(PmTilesError::InvalidDirectory("boom".into()))
         })
         .unwrap_err();
@@ -137,7 +137,7 @@ fn sync_lookup_propagates_fetch_error_and_checks_uncompressed_payload_cap() {
 
     let fetch = |r: ByteRange| Ok(r.slice(&file).unwrap());
     let tile = header
-        .find_tile(TileCoord { z: 5, x: 2, y: 3 }, fetch)
+        .find_tile(TileCoord::new(5, 2, 3), fetch)
         .unwrap()
         .unwrap();
     assert_eq!(tile.compression(), Compression::Gzip);

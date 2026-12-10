@@ -172,7 +172,7 @@ fn finalize_prepared_render_style_to_render_plan_and_finalize_output() {
 fn build_tile_request_and_for_tms_validate_tms_format_and_max_tilesize() {
     let pq = parse_query(Some("format=webp"));
     let params = TileRequestParams {
-        tile: TileCoord { z: 1, x: 0, y: 0 },
+        tile: TileCoord::new(1, 0, 0),
         scale_opt: None,
         ext_opt: None,
         default_bands: 3,
@@ -409,7 +409,7 @@ async fn build_resolved_tile_request_for_tms_handles_scale_typed_arrays_and_erro
         &cogs,
         None,
         &TileRequestParams {
-            tile: TileCoord { z: 1, x: 0, y: 0 },
+            tile: TileCoord::new(1, 0, 0),
             scale_opt: Some(2),
             ext_opt: Some("png"),
             default_bands: 1,
@@ -431,7 +431,7 @@ async fn build_resolved_tile_request_for_tms_handles_scale_typed_arrays_and_erro
         &cogs,
         Some(&[1]),
         &TileRequestParams {
-            tile: TileCoord { z: 0, x: 0, y: 0 },
+            tile: TileCoord::new(0, 0, 0),
             scale_opt: None,
             ext_opt: Some("npy"),
             default_bands: 1,
@@ -452,7 +452,7 @@ async fn build_resolved_tile_request_for_tms_handles_scale_typed_arrays_and_erro
         &cogs,
         None,
         &TileRequestParams {
-            tile: TileCoord { z: 1, x: 0, y: 0 },
+            tile: TileCoord::new(1, 0, 0),
             scale_opt: None,
             ext_opt: Some("not_a_real_ext"),
             default_bands: 1,

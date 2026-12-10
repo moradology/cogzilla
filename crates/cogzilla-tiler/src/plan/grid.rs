@@ -197,7 +197,7 @@ impl<'a> ValidatedGrid<'a> {
     /// XYZ tile.
     pub(crate) fn webmercator_xyz(&self) -> Option<TileCoord> {
         let nu = self.north_up()?;
-        if !matches!(self.geobox.crs, CrsModel::Epsg3857) {
+        if !matches!(self.geobox.crs, CrsModel::WEB_MERCATOR) {
             return None;
         }
         if self.geobox.width != self.geobox.height
@@ -233,12 +233,8 @@ impl<'a> ValidatedGrid<'a> {
         {
             return None;
         }
-        let tc = TileCoord {
-            z,
-            x: x_round as u32,
-            y: y_round as u32,
-        };
-        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tc);
+        let tc = TileCoord::new(z, x_round as u32, y_round as u32);
+        let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tc).to_array();
         let gb = nu.bbox;
         let tol = span_x * 1e-4;
         if (gb[0] - min_x).abs() <= tol

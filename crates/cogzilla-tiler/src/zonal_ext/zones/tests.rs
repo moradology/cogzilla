@@ -22,12 +22,12 @@ fn intersect_dataset_and_query_bbox_handles_wgs84_projected_and_none() {
     );
 
     // Projected EPSG:3857 query bbox reprojects to WGS84 and intersects
-    let (x0, y0) = cogzilla_proj::mercator::lonlat_deg_to_mercator(-9.8, 40.1);
-    let (x1, y1) = cogzilla_proj::mercator::lonlat_deg_to_mercator(-9.2, 40.9);
+    let (x0, y0) = cogzilla_proj::lonlat_deg_to_mercator(-9.8, 40.1);
+    let (x1, y1) = cogzilla_proj::lonlat_deg_to_mercator(-9.2, 40.9);
     let SpatialFilter::Bounds(proj) = intersect_dataset_and_query_bbox(
         ds,
         Some([x0, y0, x1, y1]),
-        Some(&CrsModel::Epsg3857),
+        Some(&CrsModel::WEB_MERCATOR),
     )
     .unwrap() else {
         panic!("expected intersecting SpatialFilter::Bounds");

@@ -328,17 +328,17 @@ async fn asset_and_epoch_tile_intersection_checks() {
     let ortho = OrthoOptions::default();
 
     let hit_only_1 = StacTileCheck {
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         tile_bbox: [0.1, 0.1, 0.5, 0.5],
         ortho: &ortho,
     };
     let hit_both = StacTileCheck {
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         tile_bbox: [1.6, 0.1, 1.9, 0.9],
         ortho: &ortho,
     };
     let hit_none = StacTileCheck {
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         tile_bbox: [10.0, 10.0, 11.0, 11.0],
         ortho: &ortho,
     };
@@ -394,7 +394,7 @@ async fn eval_compiled_expr_stats_native_fast_and_general_paths() {
         None,
         compiled_fast,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         true,
         8,
         8,
@@ -420,7 +420,7 @@ async fn eval_compiled_expr_stats_native_fast_and_general_paths() {
         Some(&[1, 1]),
         compiled_gen,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         false,
         8,
         8,
@@ -624,7 +624,7 @@ async fn eval_post_expr_polygon_stats_native_empty_exact_and_explicit_dims() {
             slots: Some(&[1, 1]),
             mask: &mask,
             poly_bbox,
-            dst_crs: Some(&CrsModel::Geographic),
+            dst_crs: Some(&CrsModel::WGS84),
             coord_crs: None,
             max_size: 32,
             width: Some(8),

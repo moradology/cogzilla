@@ -7,7 +7,7 @@ use cogzilla_zarr::{ZarrCrs, ZarrGrid};
 fn sample_zarr_geo() -> ZarrGeo {
     ZarrGeo {
         crs: ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".into(),
         },

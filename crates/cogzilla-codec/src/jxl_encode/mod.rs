@@ -125,7 +125,11 @@ impl JxlEncodeOptions {
         if self.lossless || bit_depth != JxlBitDepth::Uint8 {
             return 1;
         }
-        let q = self.quality.filter(|v| v.is_finite()).unwrap_or(85.0).clamp(1.0, 100.0);
+        let q = self
+            .quality
+            .filter(|v| v.is_finite())
+            .unwrap_or(85.0)
+            .clamp(1.0, 100.0);
         if q >= 99.5 {
             1
         } else if q >= 75.0 {
@@ -223,14 +227,7 @@ pub fn encode_jxl_empty_rgba8(width: u32, height: u32) -> Result<Vec<u8>, CodecE
 
     let mut bw = LsbBitWriter::with_capacity(256);
     write_image_header(
-        &mut bw,
-        width,
-        height,
-        bit_depth,
-        true,
-        is_gray,
-        num_extra,
-        has_alpha,
+        &mut bw, width, height, bit_depth, true, is_gray, num_extra, has_alpha,
     );
     bw.zero_pad_to_byte();
     write_frame_header(&mut bw, num_extra);

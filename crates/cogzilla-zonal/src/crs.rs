@@ -1,21 +1,27 @@
 //! `CrsModel` adapters over the CRS-free `exactcover` engine.
 //!
-//! `exactcover` works in pixel / grid space and takes plain closures for coordinate mappings.
-//! This module binds those closures to [`CrsModel`] (and optional GCP warps) so callers can keep
-//! passing a CRS: legacy GeoJSON `"crs"` extraction, [`PolygonMask`] CRS constructors, pixel-area
-//! models, mask projection, cross-CRS vector burning, and exact-grid statistics.
+//! `exactcover` works on a [`Grid`] and takes plain closures for coordinate mappings. This module
+//! binds those closures to [`CrsModel`] (and optional GCP warps) so callers can keep passing a
+//! CRS: legacy GeoJSON `"crs"` extraction, [`PolygonMask`] CRS constructors, per-cell ground
+//! areas, mask projection, prepared zonal geometry ([`ZonalGeom`]), cross-CRS vector burning,
+//! and exact-grid statistics.
 
-use cogzilla_proj::CrsModel;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+
+use cogzilla_proj::{CrsModel, Projection};
 use cogzilla_raster::{Affine2D, GcpPoly};
 use exactcover::{
-    BurnGrid, BurnMode, BurnedLabels, ExactGridSpec, PixelAreaModel, PolygonMask,
-    ProjectedMaskWindow, ZoneFeature, ZoneGeometry,
+    AreaWeights, CellAreas, Coverage, CoveredAreas, GeomKind, Grid, GridKind, ProjectedMask,
+    Window, ZonalWeights, ZoneGeometry,
 };
 
-use crate::band_stats::StatsOptions;
+use crate::band_stats::{BandStats, StatsFlavor, StatsOptions};
 use crate::error::ZonalError;
+use crate::zone_types::ZoneFeature;
 
-pub use cogzilla_proj::parse_coord_crs_with_epsg;
+pub use exactcover::BurnMerge;
 
 /// Convert a Cogzilla [`Affine2D`] into the `exactcover` copy of the same six coefficients.
 #[inline]
@@ -23,10 +29,23 @@ pub fn ec_affine(a: &Affine2D) -> exactcover::Affine2D {
     exactcover::Affine2D { a: a.a, b: a.b, c: a.c, d: a.d, e: a.e, f: a.f }
 }
 
-/// Longitude period (in pixels) of a geographic grid; see [`exactcover::lon_period_px`].
+/// Longitude period (in pixels) of a geographic grid whose columns map linearly to longitude.
 #[inline]
 pub fn lon_period_px(pixel_to_crs: &Affine2D, is_geographic: bool) -> Option<f64> {
-    exactcover::lon_period_px(&ec_affine(pixel_to_crs), is_geographic)
+    let t = pixel_to_crs;
+    (is_geographic && t.b == 0.0 && t.d == 0.0 && t.a != 0.0).then(|| 360.0 / t.a.abs())
+}
+
+/// The engine [`Grid`] of a `width × height` raster with `pixel_to_crs`, geographic (antimeridian
+/// aware) when `geographic`.
+pub fn ec_grid(
+    pixel_to_crs: &Affine2D,
+    width: u32,
+    height: u32,
+    geographic: bool,
+) -> Result<Grid, ZonalError> {
+    let kind = if geographic { GridKind::Geographic } else { GridKind::Planar };
+    Grid::new(ec_affine(pixel_to_crs), width, height, kind)
 }
 
 /// Borrowed georeferencing view of a raster grid: size, affine, and optional GCP warp.
@@ -56,9 +75,9 @@ pub fn extract_geojson_crs(val: &serde_json::Value) -> Result<Option<CrsModel>, 
         return Ok(None);
     };
     let parse = |s: &str| {
-        parse_coord_crs_with_epsg(s)
+        CrsModel::from_user_str(s)
             .map(|(model, _)| Some(model))
-            .map_err(|e| ZonalError::BadRequest(format!("invalid GeoJSON crs: {e}")))
+            .map_err(|e| ZonalError::InvalidInput(format!("invalid GeoJSON crs: {e}")))
     };
     if let Some(s) = crs_obj.as_str() {
         return parse(s);
@@ -68,7 +87,7 @@ pub fn extract_geojson_crs(val: &serde_json::Value) -> Result<Option<CrsModel>, 
     let props = crs_obj.get("properties");
     if crs_type == "name" {
         let name = props.and_then(|p| p.get("name")).and_then(|v| v.as_str()).ok_or_else(|| {
-            ZonalError::BadRequest(
+            ZonalError::InvalidInput(
                 "invalid GeoJSON crs: type 'name' requires properties.name string".into(),
             )
         })?;
@@ -85,13 +104,13 @@ pub fn extract_geojson_crs(val: &serde_json::Value) -> Result<Option<CrsModel>, 
                 format!("EPSG:{s}")
             }
         } else {
-            return Err(ZonalError::BadRequest(
+            return Err(ZonalError::InvalidInput(
                 "invalid GeoJSON crs: type 'EPSG' requires properties.code".into(),
             ));
         };
         return parse(&raw);
     }
-    Err(ZonalError::BadRequest(
+    Err(ZonalError::InvalidInput(
         "unsupported GeoJSON crs member (expected type 'name' or 'EPSG'; specify coord_crs)"
             .to_string(),
     ))
@@ -116,6 +135,167 @@ pub fn lonlat_to_dataset_crs(
     } else {
         crs.from_lonlat_deg(lon + lon_shift_deg, lat)
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Polygon masks
+// ---------------------------------------------------------------------------------------------
+
+/// A zone geometry in WGS84 `(lon, lat)` degrees ([`exactcover::PolygonMask`], reachable through
+/// `Deref`), plus the bounds of the incoming coordinates in their source CRS.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PolygonMask {
+    inner: exactcover::PolygonMask,
+    /// `[min_lon, min_lat, max_lon, max_lat]` of the mask (zero for an empty mask).
+    pub bbox: [f64; 4],
+    /// Raw `[min_x, min_y, max_x, max_y]` of the incoming coordinates in their source system,
+    /// exact before the round trip through WGS84 (equals [`Self::bbox`] without a transform).
+    pub raw_bbox: [f64; 4],
+    /// `true` when the incoming coordinates were in a projected (non-geographic) CRS.
+    pub coord_crs_projected: bool,
+}
+
+impl std::ops::Deref for PolygonMask {
+    type Target = exactcover::PolygonMask;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+/// Running bounds of raw coordinates seen by a transform closure.
+struct RawBounds(Cell<[f64; 4]>);
+
+impl RawBounds {
+    fn new() -> Self {
+        Self(Cell::new([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY]))
+    }
+
+    fn see(&self, x: f64, y: f64) {
+        if x.is_finite() && y.is_finite() {
+            let b = self.0.get();
+            self.0.set([b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]);
+        }
+    }
+
+    fn get(&self) -> Option<[f64; 4]> {
+        let b = self.0.get();
+        b.iter().all(|v| v.is_finite()).then_some(b)
+    }
+}
+
+impl PolygonMask {
+    /// Empty mask (e.g. a Feature with `"geometry": null`), producing zero-count null statistics.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    fn wrap(inner: exactcover::PolygonMask, raw: Option<[f64; 4]>) -> (Self, [f64; 4]) {
+        let bbox = inner.bbox().unwrap_or([0.0; 4]);
+        let raw_bbox = raw.unwrap_or(bbox);
+        (Self { inner, bbox, raw_bbox, coord_crs_projected: false }, bbox)
+    }
+
+    /// The engine mask.
+    #[inline]
+    pub fn as_core(&self) -> &exactcover::PolygonMask {
+        &self.inner
+    }
+
+    /// Wrap an engine mask (coordinates in WGS84 degrees).
+    pub fn from_core(inner: exactcover::PolygonMask) -> Self {
+        Self::wrap(inner, None).0
+    }
+
+    /// Build a mask from polygons, polylines and points in WGS84 `(lon, lat)` degrees.
+    pub fn from_parts(
+        polygons: Vec<exactcover::Polygon>,
+        lines: Vec<exactcover::Ring>,
+        points: Vec<[f64; 2]>,
+    ) -> Result<Self, ZonalError> {
+        let mut parts = Vec::new();
+        if !polygons.is_empty() {
+            parts.push(ZoneGeometry::MultiPolygon(polygons));
+        }
+        if !lines.is_empty() {
+            parts.push(ZoneGeometry::MultiLineString(lines));
+        }
+        if !points.is_empty() {
+            parts.push(ZoneGeometry::MultiPoint(points));
+        }
+        let geom = match parts.len() {
+            0 => return Ok(Self::empty()),
+            1 => parts.remove(0),
+            _ => ZoneGeometry::GeometryCollection(parts),
+        };
+        Ok(Self::from_core(exactcover::PolygonMask::from_geometry(&geom)?))
+    }
+
+    /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` in WGS84 degrees. Returns
+    /// the mask and its bbox.
+    pub fn from_geojson(val: &serde_json::Value) -> Result<(Self, [f64; 4]), ZonalError> {
+        Ok(Self::wrap(exactcover::PolygonMask::from_geojson(val)?, None))
+    }
+
+    /// [`Self::from_geojson`] for coordinates mapped to WGS84 `(lon, lat)` by `to_lonlat`.
+    pub fn from_geojson_with(
+        val: &serde_json::Value,
+        to_lonlat: impl Fn(f64, f64) -> Option<(f64, f64)>,
+    ) -> Result<(Self, [f64; 4]), ZonalError> {
+        let raw = RawBounds::new();
+        let inner = exactcover::PolygonMask::from_geojson_with(val, |x, y| {
+            raw.see(x, y);
+            to_lonlat(x, y)
+        })?;
+        Ok(Self::wrap(inner, raw.get()))
+    }
+
+    /// Build a mask from a [`ZoneGeometry`] in WGS84 degrees.
+    pub fn from_zone_geometry(geom: &ZoneGeometry) -> Result<(Self, [f64; 4]), ZonalError> {
+        Ok(Self::wrap(exactcover::PolygonMask::from_geometry(geom)?, None))
+    }
+
+    /// [`Self::from_zone_geometry`] for coordinates mapped to WGS84 `(lon, lat)` by `to_lonlat`.
+    pub fn from_zone_geometry_with(
+        geom: &ZoneGeometry,
+        to_lonlat: impl Fn(f64, f64) -> Option<(f64, f64)>,
+    ) -> Result<(Self, [f64; 4]), ZonalError> {
+        let raw = RawBounds::new();
+        let inner = exactcover::PolygonMask::from_geometry_with(geom, |x, y| {
+            raw.see(x, y);
+            to_lonlat(x, y)
+        })?;
+        Ok(Self::wrap(inner, raw.get()))
+    }
+
+    /// The dominant geometry kind (polygon > line > point); `Point` for an empty mask.
+    pub fn geom_kind(&self) -> GeomKind {
+        self.inner.kind().unwrap_or(GeomKind::Point)
+    }
+
+    /// Rasterize onto a `w × h` north-up grid covering `bbox` (in the mask's coordinates) with
+    /// GDAL `ALL_TOUCHED=TRUE` semantics; antimeridian-aware when `geographic`.
+    pub fn rasterize_all_touched_bbox(
+        &self,
+        w: usize,
+        h: usize,
+        bbox: [f64; 4],
+        geographic: bool,
+    ) -> Vec<bool> {
+        let n = w.saturating_mul(h);
+        let kind = if geographic { GridKind::Geographic } else { GridKind::Planar };
+        let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else {
+            return vec![false; n];
+        };
+        Grid::from_bbox(bbox, wu, hu, kind)
+            .and_then(|grid| self.inner.rasterize_all_touched(&grid))
+            .unwrap_or_else(|_| vec![false; n])
+    }
+}
+
+/// The geometry kind of a mask (`Point` for an empty mask).
+pub fn geom_kind_for_mask(pm: &PolygonMask) -> GeomKind {
+    pm.geom_kind()
 }
 
 /// [`PolygonMask`] constructors and projections that take a [`CrsModel`].
@@ -176,9 +356,7 @@ impl PolygonMaskCrsExt for PolygonMask {
         let owned_geojson_crs = if coord_crs.is_none() { extract_geojson_crs(val)? } else { None };
         let effective = coord_crs.or(owned_geojson_crs.as_ref());
         let built = match effective {
-            Some(crs) => {
-                Self::from_geojson_with(val, |x, y| Some(crs.to_lonlat_deg(x, y)))
-            }
+            Some(crs) => Self::from_geojson_with(val, |x, y| Some(crs.to_lonlat_deg(x, y))),
             None => Self::from_geojson(val),
         };
         finish_crs_mask(built, effective)
@@ -209,12 +387,20 @@ impl PolygonMaskCrsExt for PolygonMask {
         dst_crs: &CrsModel,
     ) -> Vec<bool> {
         if dst_crs.is_wgs84_degrees() {
-            self.rasterize_all_touched(w, h, bbox, true)
-        } else {
-            self.rasterize_all_touched_with(w, h, bbox, dst_crs.is_geographic(), |lon, lat| {
-                Some(dst_crs.from_lonlat_deg(lon, lat))
-            })
+            return self.rasterize_all_touched_bbox(w, h, bbox, true);
         }
+        let n = w.saturating_mul(h);
+        let kind = if dst_crs.is_geographic() { GridKind::Geographic } else { GridKind::Planar };
+        let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h)) else {
+            return vec![false; n];
+        };
+        Grid::from_bbox(bbox, wu, hu, kind)
+            .and_then(|grid| {
+                self.inner.rasterize_all_touched_with(&grid, |lon, lat| {
+                    Some(dst_crs.from_lonlat_deg(lon, lat))
+                })
+            })
+            .unwrap_or_else(|_| vec![false; n])
     }
 
     fn rasterize_all_touched_bits_in_crs(
@@ -237,195 +423,463 @@ impl PolygonMaskCrsExt for PolygonMask {
     }
 }
 
-/// [`PixelAreaModel`] construction for a [`CrsModel`].
-pub trait PixelAreaModelCrsExt {
-    /// Pick the cheapest exact per-pixel WGS84 ellipsoidal area model for `crs` over the window
-    /// `[c0 .. c0 + win_w) × [r0 .. r0 + win_h)`: closed-form for axis-aligned geographic and Web
-    /// Mercator grids and for ellipsoidal equal-area projections, otherwise a Jacobian lattice.
-    fn build(
-        crs: &CrsModel,
-        p2c: &Affine2D,
-        c0: usize,
-        r0: usize,
-        win_w: usize,
-        win_h: usize,
-    ) -> PixelAreaModel;
+// ---------------------------------------------------------------------------------------------
+// Cell areas
+// ---------------------------------------------------------------------------------------------
+
+fn is_equal_area_projection(crs: &CrsModel) -> bool {
+    matches!(
+        crs.projection(),
+        Projection::Albers(_)
+            | Projection::Laea(_)
+            | Projection::CylindricalEqualArea(_)
+            | Projection::EqualEarth(_)
+            | Projection::Sinusoidal(_)
+    )
 }
 
-impl PixelAreaModelCrsExt for PixelAreaModel {
-    fn build(
-        crs: &CrsModel,
-        p2c: &Affine2D,
-        c0: usize,
-        r0: usize,
-        win_w: usize,
-        win_h: usize,
-    ) -> PixelAreaModel {
-        if win_w == 0 || win_h == 0 {
-            return PixelAreaModel::Constant(0.0);
+/// The cheapest exact WGS84 ground-area model for cells of `grid` (in `crs`) over `window`:
+/// closed-form for axis-aligned geographic and Web Mercator grids and for ellipsoidal equal-area
+/// projections, otherwise the Jacobian lattice of the CRS's inverse mapping.
+pub fn cell_areas_in_crs(crs: &CrsModel, grid: &Grid, window: Window) -> CellAreas {
+    let t = grid.affine();
+    if t.is_axis_aligned() {
+        if crs.is_geographic() {
+            return CellAreas::geographic(grid, window);
         }
-        let ec_p2c = ec_affine(p2c);
-        if p2c.is_axis_aligned() {
-            if crs.is_geographic() {
-                return PixelAreaModel::axis_aligned(&ec_p2c, c0, r0, win_w, win_h, |x| x, |y| y);
-            }
-            if crs.is_web_mercator() {
-                return PixelAreaModel::axis_aligned(
-                    &ec_p2c,
-                    c0,
-                    r0,
-                    win_w,
-                    win_h,
-                    |x| cogzilla_proj::mercator_to_lonlat_deg(x, 0.0).0,
-                    |y| cogzilla_proj::mercator_to_lonlat_deg(0.0, y).1,
-                );
-            }
+        if crs.is_web_mercator() {
+            return CellAreas::axis_aligned(
+                grid,
+                window,
+                |x| cogzilla_proj::mercator_to_lonlat_deg(x, 0.0).0,
+                |y| cogzilla_proj::mercator_to_lonlat_deg(0.0, y).1,
+            );
         }
-        // Every pixel of an ellipsoidal equal-area projection has the same ground area.
-        let equal_area_ellipsoidal = match crs {
-            CrsModel::Albers(p) => p.e2 > 0.0,
-            CrsModel::Laea(p) => p.e2 > 0.0,
-            CrsModel::CylindricalEqualArea(p) => p.e2 > 0.0,
-            CrsModel::EqualEarth(p) => p.e2 > 0.0,
-            CrsModel::Sinusoidal(p) => p.e2 > 0.0,
-            _ => false,
-        };
-        if equal_area_ellipsoidal {
-            return PixelAreaModel::equal_area(&ec_p2c, crs.linear_unit_metres());
+    }
+    let mapped = CellAreas::from_mapping(grid, window, |x, y| crs.to_lonlat_deg(x, y));
+    // Every cell of an ellipsoidal equal-area projection has the same ground area; a spherical
+    // one does not once measured on the ellipsoid, which the mapped lattice reveals.
+    if is_equal_area_projection(crs)
+        && mapped.is_constant()
+        && let Ok(constant) = CellAreas::equal_area(grid, crs.linear_unit().metres())
+    {
+        let (a, b) = (constant.at(0, 0), mapped.at(0, 0));
+        if (a - b).abs() <= 1e-6 * a.abs().max(b.abs()) {
+            return constant;
         }
-        PixelAreaModel::from_mapping(&ec_p2c, c0, r0, win_w, win_h, |x, y| crs.to_lonlat_deg(x, y))
+    }
+    mapped
+}
+
+/// Covered ground areas of a projected polygon mask: closed-form clipping for geographic and
+/// equal-area cells, otherwise measured through `to_lonlat` (grid coordinates to degrees).
+pub fn covered_areas_with(
+    projected: &ProjectedMask,
+    cells: &CellAreas,
+    to_lonlat: impl Fn(f64, f64) -> (f64, f64),
+) -> Result<CoveredAreas, ZonalError> {
+    match projected.integrate_area(cells) {
+        Ok(areas) => Ok(areas),
+        Err(ZonalError::InvalidInput(_)) => projected.integrate_area_with(cells, to_lonlat),
+        Err(e) => Err(e),
     }
 }
 
-/// Per-cell WGS84 geodesic segment lengths (metres) of `lines_px` on an affine grid in `crs`; see
-/// [`exactcover::rasterize_line_geodesic_lengths_m_with`].
-pub fn rasterize_line_geodesic_lengths_m(
-    lines_px: &[Vec<(f64, f64)>],
-    crs: &CrsModel,
-    p2c: &Affine2D,
-    c0: usize,
-    r0: usize,
-    win_w: usize,
-    win_h: usize,
-) -> Result<Vec<f64>, ZonalError> {
-    exactcover::rasterize_line_geodesic_lengths_m_with(lines_px, c0, r0, win_w, win_h, |px, py| {
-        let (sx, sy) = p2c.forward(px, py);
-        crs.to_lonlat_deg(sx, sy)
-    })
-}
+// ---------------------------------------------------------------------------------------------
+// Mask projection and prepared zonal geometry
+// ---------------------------------------------------------------------------------------------
 
-/// Project a [`PolygonMask`] (WGS84 lon/lat) onto `grid`'s pixel grid in `crs` and return the
-/// clamped `[c0, c1) × [r0, r1)` pixel window.
-///
-/// `densify_lonlat` and `total_verts` are accepted for source compatibility: `exactcover`
-/// subdivides every projected edge adaptively against a pixel-space chord-error tolerance.
+/// Project a [`PolygonMask`] (WGS84 lon/lat) onto `grid`'s pixel grid in `crs`. A GCP warp maps
+/// CRS coordinates straight to pixels through an identity pixel-space grid.
 pub fn project_mask_to_grid(
     pm: &PolygonMask,
     crs: &CrsModel,
     grid: &GridDesc<'_>,
     is_geo: bool,
-    _densify_lonlat: bool,
-    _total_verts: usize,
-) -> Result<ProjectedMaskWindow, ZonalError> {
+) -> Result<ProjectedMask, ZonalError> {
     match grid.gcp_poly {
         None => {
-            let ec_grid = exactcover::GridDesc {
-                width: grid.width,
-                height: grid.height,
-                pixel_to_crs: ec_affine(&grid.pixel_to_crs),
-            };
+            let ec = ec_grid(&grid.pixel_to_crs, grid.width, grid.height, is_geo)?;
             let is_wgs84_geo = crs.is_wgs84_degrees();
-            exactcover::project_mask_to_grid_with(pm, &ec_grid, is_geo, |lon, lat| {
-                Some(lonlat_to_dataset_crs(crs, is_geo, is_wgs84_geo, 0.0, lon, lat))
-            })
+            if is_geo && is_wgs84_geo {
+                pm.project(&ec)
+            } else {
+                pm.project_with(&ec, |lon, lat| {
+                    Some(lonlat_to_dataset_crs(crs, is_geo, is_wgs84_geo, 0.0, lon, lat))
+                })
+            }
         }
         Some(poly) => {
-            // A GCP warp maps CRS coordinates straight to pixels: project through an identity
-            // pixel-space grid.
-            let identity = exactcover::GridDesc {
-                width: grid.width,
-                height: grid.height,
-                pixel_to_crs: exactcover::Affine2D {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 0.0,
-                    e: 1.0,
-                    f: 0.0,
-                },
-            };
-            exactcover::project_mask_to_grid_with(pm, &identity, false, |lon, lat| {
+            let identity = Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 };
+            let ec = ec_grid(&identity, grid.width, grid.height, false)?;
+            pm.project_with(&ec, |lon, lat| {
                 let (sx, sy) = crs.from_lonlat_deg(lon, lat);
-                Some(cogzilla_proj::gcp_crs_to_pixel(poly, sx, sy))
+                Some(poly.crs_to_pixel(sx, sy))
             })
         }
     }
 }
 
-/// Densify a ring in WGS84 `(lon, lat)` into pixel space; see
-/// [`exactcover::densify_ring_lonlat_with`].
-#[derive(Debug, Clone, Copy)]
-pub struct RingToPixelOpts<'a> {
-    pub crs: &'a CrsModel,
-    pub crs_to_pixel: &'a Affine2D,
-    pub gcp_poly: Option<&'a GcpPoly>,
-    pub is_geo_dataset: bool,
-    pub densify_lonlat: bool,
-    pub lon_shift_deg: f64,
-    pub total_vertices_hint: usize,
-}
-
-/// Densify a ring in WGS84 `(lon, lat)` degrees before transforming into a non-geographic
-/// dataset CRS, so straight GeoJSON edges do not introduce boundary projection error.
-pub fn densify_ring_lonlat_to_pixel(
-    ring: &[(f64, f64)],
-    opts: &RingToPixelOpts<'_>,
-) -> Vec<(f64, f64)> {
-    let &RingToPixelOpts {
-        crs,
-        crs_to_pixel,
-        gcp_poly,
-        is_geo_dataset,
-        densify_lonlat,
-        lon_shift_deg,
-        total_vertices_hint,
-    } = opts;
-    let is_wgs84_geo = crs.is_wgs84_degrees();
-    exactcover::densify_ring_lonlat_with(ring, densify_lonlat, total_vertices_hint, |lon, lat| {
-        let (sx, sy) =
-            lonlat_to_dataset_crs(crs, is_geo_dataset, is_wgs84_geo, lon_shift_deg, lon, lat);
-        Some(if let Some(poly) = gcp_poly {
-            cogzilla_proj::gcp_crs_to_pixel(poly, sx, sy)
-        } else {
-            crs_to_pixel.forward(sx, sy)
-        })
+/// Whether every covered area equals `coverage * cell area` (relative `1e-12`).
+fn cells_match_covered(cells: &CellAreas, coverage: &Coverage, covered: &CoveredAreas) -> bool {
+    let w = coverage.window();
+    if covered.window() != w || w.width == 0 {
+        return false;
+    }
+    coverage.as_slice().iter().zip(covered.as_slice()).enumerate().all(|(i, (&c, &a))| {
+        let expect = c * cells.at(i % w.width, i / w.width);
+        (expect - a).abs() <= 1e-12 * expect.abs().max(a.abs())
     })
 }
 
-fn same_crs(a: &CrsModel, b: &CrsModel) -> bool {
-    std::ptr::eq(a, b)
-        || (std::mem::discriminant(a) == std::mem::discriminant(b)
-            && format!("{a:?}") == format!("{b:?}"))
+/// How the cells of a projected mask's grid map to the ground.
+#[derive(Clone, Copy)]
+pub enum GroundMapping<'a> {
+    /// Grid coordinates are in `crs` (geographic, Web Mercator, equal-area or any projection).
+    Crs(&'a CrsModel),
+    /// Grid coordinates are pixels of a GCP-warped raster in `crs`.
+    Gcp {
+        /// The raster's CRS.
+        crs: &'a CrsModel,
+        /// The GCP polynomial between pixels and CRS coordinates.
+        poly: &'a GcpPoly,
+    },
+    /// Grid coordinates map to `(lon, lat)` degrees through the closure.
+    Mapped(&'a dyn Fn(f64, f64) -> (f64, f64)),
 }
 
-fn burn_grid(target_crs: &CrsModel, affine: &Affine2D, width: u32, height: u32) -> BurnGrid {
-    BurnGrid {
-        affine: ec_affine(affine),
-        width,
-        height,
-        geographic: target_crs.is_geographic(),
+impl std::fmt::Debug for GroundMapping<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Crs(c) => f.debug_tuple("Crs").field(c).finish(),
+            Self::Gcp { crs, .. } => f.debug_struct("Gcp").field("crs", crs).finish_non_exhaustive(),
+            Self::Mapped(_) => f.write_str("Mapped(..)"),
+        }
     }
 }
 
-/// Source → target coordinate mapping (`source_crs → lon/lat → target_crs`).
-fn source_to_target<'a>(
-    source_crs: &'a CrsModel,
-    target_crs: &'a CrsModel,
-) -> impl Fn(f64, f64) -> Option<(f64, f64)> + 'a {
-    move |x, y| {
+impl GroundMapping<'_> {
+    #[allow(clippy::wrong_self_convention)]
+    fn to_lonlat(&self, x: f64, y: f64) -> (f64, f64) {
+        match self {
+            Self::Crs(crs) => crs.to_lonlat_deg(x, y),
+            Self::Gcp { crs, poly } => {
+                let (sx, sy) = poly.pixel_to_crs(x, y);
+                crs.to_lonlat_deg(sx, sy)
+            }
+            Self::Mapped(f) => f(x, y),
+        }
+    }
+}
+
+/// The owned parts of a [`ZonalGeom`] (see [`ZonalGeom::into_parts`]).
+#[derive(Debug, Clone)]
+pub struct ZonalGeomParts {
+    /// The zone's geometry kind.
+    pub kind: GeomKind,
+    /// Per-cell coverage over the zone window.
+    pub coverage: Coverage,
+    /// Covered ground areas (polygon zones).
+    pub covered: Option<CoveredAreas>,
+    /// Full-cell areas when covered areas are exactly `coverage * cell area`.
+    pub full_cells: Option<CellAreas>,
+    /// Per-cell geodesic line lengths in metres (line zones).
+    pub line_len_m: Option<Vec<f64>>,
+    /// Polygon area in squared pixels including any part outside the grid (polygon zones).
+    pub total_area_px: Option<f64>,
+}
+
+/// A zone prepared for exact zonal statistics on one grid window: the projected mask's coverage
+/// and the physical weights (covered ground areas, line lengths) its geometry kind needs.
+#[derive(Debug, Clone)]
+pub struct ZonalGeom {
+    projected: ProjectedMask,
+    coverage: Coverage,
+    covered: Option<CoveredAreas>,
+    /// Full-cell areas, kept when every covered area is exactly `coverage * cell area`.
+    full_cells: Option<CellAreas>,
+    line_len_m: Option<Vec<f64>>,
+    total_area_px: Option<f64>,
+}
+
+impl ZonalGeom {
+    /// Prepare `projected` (a mask projected with [`project_mask_to_grid`] or
+    /// [`exactcover::PolygonMask::project`]) using `ground` for areas and lengths. Fails when the
+    /// window exceeds `max_cells` cells.
+    pub fn new(
+        projected: ProjectedMask,
+        ground: GroundMapping<'_>,
+        max_cells: usize,
+    ) -> Result<Self, ZonalError> {
+        let coverage = projected.coverage_with_limit(max_cells)?;
+        let window = coverage.window();
+        let grid = *projected.grid();
+        let (covered, full_cells, line_len_m, total_area_px) = match projected.kind() {
+            Some(GeomKind::Polygon) => {
+                let cells = match ground {
+                    GroundMapping::Crs(crs) => cell_areas_in_crs(crs, &grid, window),
+                    other => CellAreas::from_mapping(&grid, window, |x, y| other.to_lonlat(x, y)),
+                };
+                let covered = covered_areas_with(&projected, &cells, |x, y| ground.to_lonlat(x, y))?;
+                let full_cells = cells_match_covered(&cells, &coverage, &covered).then_some(cells);
+                (Some(covered), full_cells, None, Some(projected.area_px()))
+            }
+            Some(GeomKind::Line) => {
+                let lengths = if matches!(ground, GroundMapping::Crs(c) if c.is_wgs84_degrees())
+                    && grid.is_geographic()
+                {
+                    projected.line_lengths_m()?
+                } else {
+                    projected.line_lengths_m_with(|x, y| ground.to_lonlat(x, y))?
+                };
+                (None, None, Some(lengths), None)
+            }
+            _ => (None, None, None, None),
+        };
+        Ok(Self { projected, coverage, covered, full_cells, line_len_m, total_area_px })
+    }
+
+    /// The projected mask.
+    #[inline]
+    pub fn projected(&self) -> &ProjectedMask {
+        &self.projected
+    }
+
+    /// Per-cell coverage over [`Self::window`].
+    #[inline]
+    pub fn coverage(&self) -> &Coverage {
+        &self.coverage
+    }
+
+    /// The grid window the zone touches.
+    #[inline]
+    pub fn window(&self) -> Window {
+        self.coverage.window()
+    }
+
+    /// The zone's geometry kind (`Point` for an empty mask).
+    #[inline]
+    pub fn kind(&self) -> GeomKind {
+        self.projected.kind().unwrap_or(GeomKind::Point)
+    }
+
+    /// Covered ground areas (polygon zones).
+    #[inline]
+    pub fn covered_areas(&self) -> Option<&CoveredAreas> {
+        self.covered.as_ref()
+    }
+
+    /// Full-cell ground areas of a polygon zone whose covered areas are exactly
+    /// `coverage * cell area` (no boundary cell needs clipping), e.g. for a GPU reduction that
+    /// weights coverage by per-row areas. `None` otherwise.
+    #[inline]
+    pub fn full_cell_areas(&self) -> Option<&CellAreas> {
+        self.full_cells.as_ref()
+    }
+
+    /// Per-cell geodesic line lengths in metres (line zones).
+    #[inline]
+    pub fn line_lengths_m(&self) -> Option<&[f64]> {
+        self.line_len_m.as_deref()
+    }
+
+    /// Polygon area in squared pixels, including any part outside the grid (polygon zones).
+    #[inline]
+    pub fn total_area_px(&self) -> Option<f64> {
+        self.total_area_px
+    }
+
+    /// Take the prepared parts apart (e.g. to keep the coverage and weights without the
+    /// projected geometry).
+    pub fn into_parts(self) -> ZonalGeomParts {
+        ZonalGeomParts {
+            kind: self.kind(),
+            coverage: self.coverage,
+            covered: self.covered,
+            full_cells: self.full_cells,
+            line_len_m: self.line_len_m,
+            total_area_px: self.total_area_px,
+        }
+    }
+
+    /// The engine weights for [`exactcover::weighted_stats`].
+    pub fn weights(&self) -> ZonalWeights<'_> {
+        match (&self.covered, &self.line_len_m) {
+            (Some(areas), _) => ZonalWeights::Polygon {
+                areas: AreaWeights::Covered(areas),
+                total_area_px: self.total_area_px,
+            },
+            (None, Some(len)) => ZonalWeights::Line { length_m: len },
+            (None, None) => ZonalWeights::Point,
+        }
+    }
+
+    /// Exact weighted statistics of `pixels` (row-major over [`Self::window`]).
+    pub fn stats<T: exactcover::Sample>(
+        &self,
+        pixels: &[T],
+        description: &str,
+        opts: &StatsOptions,
+    ) -> Result<BandStats, ZonalError> {
+        let core = opts.zonal_core();
+        let stats = exactcover::weighted_stats(pixels, &self.coverage, self.weights(), &core)?;
+        Ok(BandStats::from_engine(stats, description, StatsFlavor::Zonal, &core, opts.hist_dtype))
+    }
+
+    /// [`Self::stats`] as TiTiler JSON.
+    pub fn stats_json<T: exactcover::Sample>(
+        &self,
+        pixels: &[T],
+        description: &str,
+        opts: &StatsOptions,
+    ) -> Result<serde_json::Value, ZonalError> {
+        self.stats(pixels, description, opts).map(|s| s.to_json())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Burning
+// ---------------------------------------------------------------------------------------------
+
+/// Vector-to-raster label burning mode (Cogzilla's request shape; see
+/// [`exactcover::BurnMode`]).
+#[derive(Debug, Clone)]
+pub enum BurnMode<'a> {
+    /// Burn `fill_value` into pixels covered by any feature (binary mask), as `i32` labels.
+    Constant {
+        /// Value burned into covered pixels.
+        fill_value: i32,
+        /// Value of pixels no feature covers.
+        background: i32,
+        /// GDAL `ALL_TOUCHED=TRUE` pixel selection.
+        all_touched: bool,
+    },
+    /// Burn the integer class read from feature property `attribute`, as `i32` labels.
+    ClassId {
+        /// Feature property holding the class.
+        attribute: &'a str,
+        /// Optional map from string property values to class ids.
+        class_map: Option<&'a HashMap<String, i32>>,
+        /// Value of pixels no feature covers.
+        background: i32,
+        /// GDAL `ALL_TOUCHED=TRUE` pixel selection.
+        all_touched: bool,
+        /// Rule for pixels covered by several features.
+        merge: BurnMerge,
+    },
+    /// Burn 1-based sequential instance ids (`0` = background) as `u32` labels.
+    InstanceId {
+        /// GDAL `ALL_TOUCHED=TRUE` pixel selection.
+        all_touched: bool,
+        /// Rule for pixels covered by several features.
+        merge: BurnMerge,
+    },
+    /// Burn exact sub-pixel polygon coverage: one foreground plane when `attribute` is `None`,
+    /// otherwise `num_classes` planes indexed by the feature's `attribute` class.
+    ExactFractional {
+        /// Feature property holding the class index (`None`: single foreground plane).
+        attribute: Option<&'a str>,
+        /// Number of class planes (must be `>= 1` with an attribute; ignored otherwise).
+        num_classes: usize,
+        /// Optional map from string property values to class indices.
+        class_map: Option<&'a HashMap<String, usize>>,
+        /// Cap on the label tensor size (default [`DEFAULT_MAX_BURN_BYTES`]).
+        max_bytes: Option<usize>,
+    },
+}
+
+/// Default cap on a burned label tensor's size in bytes.
+pub const DEFAULT_MAX_BURN_BYTES: usize = exactcover::Burner::DEFAULT_MAX_BYTES;
+
+impl<'a> BurnMode<'a> {
+    fn engine(&self) -> Result<(exactcover::BurnMode<'a>, Option<usize>), ZonalError> {
+        Ok(match *self {
+            Self::Constant { fill_value, background, all_touched } => {
+                (exactcover::BurnMode::Constant { fill_value, background, all_touched }, None)
+            }
+            Self::ClassId { attribute, class_map, background, all_touched, merge } => (
+                exactcover::BurnMode::ClassId { attribute, class_map, background, all_touched, merge },
+                None,
+            ),
+            Self::InstanceId { all_touched, merge } => {
+                (exactcover::BurnMode::InstanceId { all_touched, merge }, None)
+            }
+            Self::ExactFractional { attribute, num_classes, class_map, max_bytes } => {
+                let mode = match attribute {
+                    None => exactcover::BurnMode::FractionalForeground,
+                    Some(attribute) => exactcover::BurnMode::FractionalClasses {
+                        attribute,
+                        num_classes: NonZeroUsize::new(num_classes).ok_or_else(|| {
+                            ZonalError::InvalidInput(
+                                "ExactFractional with attribute requires num_classes >= 1".into(),
+                            )
+                        })?,
+                        class_map,
+                    },
+                };
+                (mode, max_bytes)
+            }
+        })
+    }
+}
+
+/// Output tensor produced by [`burn_zones_to_grid`] and [`burn_zone_iter_to_grid`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum BurnedLabels {
+    /// Row-major `(H, W)` labels from `Constant` / `ClassId`.
+    I32 { data: Vec<i32>, width: u32, height: u32 },
+    /// Row-major `(H, W)` instance ids from `InstanceId`.
+    U32 { data: Vec<u32>, width: u32, height: u32 },
+    /// Plane-major `(K, H, W)` coverage in `[0, 1]` from `ExactFractional`.
+    FractionalF32 { data: Vec<f32>, classes: usize, width: u32, height: u32 },
+}
+
+impl From<exactcover::Labels> for BurnedLabels {
+    fn from(l: exactcover::Labels) -> Self {
+        let (width, height) = (l.width, l.height);
+        match l.data {
+            exactcover::LabelData::I32(data) => Self::I32 { data, width, height },
+            exactcover::LabelData::U32(data) => Self::U32 { data, width, height },
+            exactcover::LabelData::Fractions { data, classes } => {
+                Self::FractionalF32 { data, classes, width, height }
+            }
+            // `LabelData` is non-exhaustive; every current variant is handled above.
+            #[allow(unreachable_patterns)]
+            _ => Self::I32 { data: Vec::new(), width, height },
+        }
+    }
+}
+
+fn same_crs(a: &CrsModel, b: &CrsModel) -> bool {
+    std::ptr::eq(a, b) || a == b
+}
+
+fn burn_with(
+    target_crs: &CrsModel,
+    target_affine: Affine2D,
+    width: u32,
+    height: u32,
+    features: impl IntoIterator<Item = Result<ZoneFeature, ZonalError>>,
+    source_crs: &CrsModel,
+    mode: BurnMode<'_>,
+) -> Result<BurnedLabels, ZonalError> {
+    let grid = ec_grid(&target_affine, width, height, target_crs.is_geographic())?;
+    let (mode, max_bytes) = mode.engine()?;
+    let reproject = |x: f64, y: f64| {
         let (lon, lat) = source_crs.to_lonlat_deg(x, y);
         Some(target_crs.from_lonlat_deg(lon, lat))
+    };
+    let mut burner = exactcover::Burner::new(&grid, mode)?;
+    if let Some(n) = max_bytes {
+        burner = burner.max_bytes(n);
     }
+    if !same_crs(source_crs, target_crs) {
+        burner = burner.reproject(&reproject);
+    }
+    for feat in features {
+        burner.push(&feat?.into_core())?;
+    }
+    Ok(burner.finish()?.into())
 }
 
 /// Burn a slice of [`ZoneFeature`] geometries (in `source_crs`) onto a target raster grid
@@ -439,17 +893,15 @@ pub fn burn_zones_to_grid(
     source_crs: &CrsModel,
     mode: BurnMode<'_>,
 ) -> Result<BurnedLabels, ZonalError> {
-    let grid = burn_grid(target_crs, &target_affine, width, height);
-    if same_crs(source_crs, target_crs) {
-        exactcover::burn_zones_to_grid(&grid, features, mode)
-    } else {
-        exactcover::burn_zones_to_grid_with(
-            &grid,
-            features,
-            mode,
-            source_to_target(source_crs, target_crs),
-        )
-    }
+    burn_with(
+        target_crs,
+        target_affine,
+        width,
+        height,
+        features.iter().map(|f| Ok(f.clone())),
+        source_crs,
+        mode,
+    )
 }
 
 /// Streaming variant of [`burn_zones_to_grid`] accepting GeoParquet / FlatGeobuf feature
@@ -463,72 +915,63 @@ pub fn burn_zone_iter_to_grid(
     source_crs: &CrsModel,
     mode: BurnMode<'_>,
 ) -> Result<BurnedLabels, ZonalError> {
-    let grid = burn_grid(target_crs, &target_affine, width, height);
-    if same_crs(source_crs, target_crs) {
-        exactcover::burn_zone_iter_to_grid(&grid, features, mode)
-    } else {
-        exactcover::burn_zone_iter_to_grid_with(
-            &grid,
-            features,
-            mode,
-            source_to_target(source_crs, target_crs),
-        )
-    }
+    burn_with(target_crs, target_affine, width, height, features, source_crs, mode)
 }
 
-fn exact_grid_spec(
+// ---------------------------------------------------------------------------------------------
+// Exact-grid statistics
+// ---------------------------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn exact_grid_stats<T: exactcover::Sample>(
+    planes: &[(&str, &str, &[T])],
     grid_bbox: [f64; 4],
-    grid_crs: &CrsModel,
+    geographic: bool,
     win_w: usize,
     win_h: usize,
-) -> ExactGridSpec {
-    ExactGridSpec { bbox: grid_bbox, win_w, win_h, geographic: grid_crs.is_geographic() }
-}
-
-macro_rules! exact_grid_in_crs {
-    ($name:ident, $plain:ident, $with:ident, $t:ty) => {
-        /// Exact coverage-weighted & ellipsoidal-area-weighted zonal statistics over band planes
-        /// on a grid in `grid_crs` covering `grid_bbox`, preserving metric pixels for cross-UTM /
-        /// shifted-origin evaluation without degree distortion.
-        pub fn $name(
-            planes: &[(&str, &str, &[$t])],
-            grid_bbox: [f64; 4],
-            grid_crs: &CrsModel,
-            win_w: usize,
-            win_h: usize,
-            pm: &PolygonMask,
-            opts: &StatsOptions,
-        ) -> Result<serde_json::Value, ZonalError> {
-            let core = opts.core();
-            if grid_crs.is_wgs84_degrees() {
-                return exactcover::$plain(planes, grid_bbox, win_w, win_h, pm, &core);
-            }
-            exactcover::$with(
-                planes,
-                exact_grid_spec(grid_bbox, grid_crs, win_w, win_h),
-                pm,
-                &core,
-                |lon, lat| Some(grid_crs.from_lonlat_deg(lon, lat)),
-                |x, y| grid_crs.to_lonlat_deg(x, y),
-            )
+    pm: &PolygonMask,
+    opts: &StatsOptions,
+    grid_crs: Option<&CrsModel>,
+    empty_stats: impl Fn(&str, &StatsOptions) -> serde_json::Value,
+) -> Result<serde_json::Value, ZonalError> {
+    let kind = if geographic { GridKind::Geographic } else { GridKind::Planar };
+    let grid = match (u32::try_from(win_w), u32::try_from(win_h)) {
+        (Ok(w), Ok(h)) => Grid::from_bbox(grid_bbox, w, h, kind).ok(),
+        _ => None,
+    };
+    let mut out = serde_json::Map::new();
+    let Some(grid) = grid else {
+        for &(key, desc, _) in planes {
+            out.insert(key.to_string(), empty_stats(desc, opts));
+        }
+        return Ok(serde_json::Value::Object(out));
+    };
+    let core = opts.zonal_core();
+    let bands: Vec<exactcover::Band<'_, T>> =
+        planes.iter().map(|&(name, _, data)| exactcover::Band { name, data }).collect();
+    let stats = match grid_crs {
+        None => exactcover::zonal_stats(&grid, pm, &bands, &core, None)?,
+        Some(crs) => {
+            let to_grid = |lon: f64, lat: f64| Some(crs.from_lonlat_deg(lon, lat));
+            let to_lonlat = |x: f64, y: f64| crs.to_lonlat_deg(x, y);
+            let mapping =
+                exactcover::CrsMapping { lonlat_to_grid: &to_grid, grid_to_lonlat: &to_lonlat };
+            exactcover::zonal_stats(&grid, pm, &bands, &core, Some(mapping))?
         }
     };
+    for (&(key, desc, _), s) in planes.iter().zip(stats) {
+        out.insert(
+            key.to_string(),
+            BandStats::from_engine(s, desc, StatsFlavor::Zonal, &core, opts.hist_dtype).to_json(),
+        );
+    }
+    Ok(serde_json::Value::Object(out))
 }
 
-exact_grid_in_crs!(
-    compute_exact_grid_polygon_stats_in_crs,
-    compute_exact_grid_polygon_stats,
-    compute_exact_grid_polygon_stats_with,
-    f32
-);
-exact_grid_in_crs!(
-    compute_exact_grid_polygon_stats_in_crs_f64,
-    compute_exact_grid_polygon_stats_f64,
-    compute_exact_grid_polygon_stats_with_f64,
-    f64
-);
-
-/// [`exactcover::compute_exact_grid_polygon_stats`] taking Cogzilla [`StatsOptions`].
+/// Exact coverage-weighted & ellipsoidal-area-weighted zonal statistics over pre-rendered band
+/// planes on a WGS84 geographic grid covering `wgs_bbox`. Each `planes` entry is
+/// `(key, description, pixels)` with `pixels.len() == win_w * win_h`; the result is a JSON
+/// object keyed by `key`.
 pub fn compute_exact_grid_polygon_stats(
     planes: &[(&str, &str, &[f32])],
     wgs_bbox: [f64; 4],
@@ -537,7 +980,9 @@ pub fn compute_exact_grid_polygon_stats(
     pm: &PolygonMask,
     opts: &StatsOptions,
 ) -> Result<serde_json::Value, ZonalError> {
-    exactcover::compute_exact_grid_polygon_stats(planes, wgs_bbox, win_w, win_h, pm, &opts.core())
+    exact_grid_stats(planes, wgs_bbox, true, win_w, win_h, pm, opts, None, |d, o| {
+        crate::band_stats::compute_f32_band_stats(&[], d, o)
+    })
 }
 
 /// `f64` twin of [`compute_exact_grid_polygon_stats`].
@@ -549,14 +994,44 @@ pub fn compute_exact_grid_polygon_stats_f64(
     pm: &PolygonMask,
     opts: &StatsOptions,
 ) -> Result<serde_json::Value, ZonalError> {
-    exactcover::compute_exact_grid_polygon_stats_f64(
-        planes,
-        wgs_bbox,
-        win_w,
-        win_h,
-        pm,
-        &opts.core(),
-    )
+    exact_grid_stats(planes, wgs_bbox, true, win_w, win_h, pm, opts, None, |d, o| {
+        crate::band_stats::compute_f32_band_stats(&[], d, o)
+    })
+}
+
+/// [`compute_exact_grid_polygon_stats`] on a grid in `grid_crs` covering `grid_bbox`, preserving
+/// metric pixels for cross-UTM / shifted-origin evaluation without degree distortion.
+pub fn compute_exact_grid_polygon_stats_in_crs(
+    planes: &[(&str, &str, &[f32])],
+    grid_bbox: [f64; 4],
+    grid_crs: &CrsModel,
+    win_w: usize,
+    win_h: usize,
+    pm: &PolygonMask,
+    opts: &StatsOptions,
+) -> Result<serde_json::Value, ZonalError> {
+    let mapped = (!grid_crs.is_wgs84_degrees()).then_some(grid_crs);
+    let geographic = mapped.is_none_or(CrsModel::is_geographic);
+    exact_grid_stats(planes, grid_bbox, geographic, win_w, win_h, pm, opts, mapped, |d, o| {
+        crate::band_stats::compute_f32_band_stats(&[], d, o)
+    })
+}
+
+/// `f64` twin of [`compute_exact_grid_polygon_stats_in_crs`].
+pub fn compute_exact_grid_polygon_stats_in_crs_f64(
+    planes: &[(&str, &str, &[f64])],
+    grid_bbox: [f64; 4],
+    grid_crs: &CrsModel,
+    win_w: usize,
+    win_h: usize,
+    pm: &PolygonMask,
+    opts: &StatsOptions,
+) -> Result<serde_json::Value, ZonalError> {
+    let mapped = (!grid_crs.is_wgs84_degrees()).then_some(grid_crs);
+    let geographic = mapped.is_none_or(CrsModel::is_geographic);
+    exact_grid_stats(planes, grid_bbox, geographic, win_w, win_h, pm, opts, mapped, |d, o| {
+        crate::band_stats::compute_f32_band_stats(&[], d, o)
+    })
 }
 
 /// Serialize a [`ZoneGeometry`] directly to RFC 7946 GeoJSON (reprojected to WGS84 when
@@ -566,9 +1041,14 @@ pub fn zone_geometry_to_geojson(
     effective_crs: Option<&CrsModel>,
 ) -> serde_json::Value {
     match effective_crs {
-        Some(crs) => exactcover::zone_geometry_to_geojson_with(geom, |x, y| crs.to_lonlat_deg(x, y)),
-        None => exactcover::zone_geometry_to_geojson(geom),
+        Some(crs) => geom.to_geojson_with(|x, y| crs.to_lonlat_deg(x, y)),
+        None => geom.to_geojson(),
     }
+}
+
+/// A zone attribute value as JSON.
+pub fn zone_value_to_json(val: &exactcover::ZoneValue) -> serde_json::Value {
+    val.to_json()
 }
 
 #[cfg(test)]

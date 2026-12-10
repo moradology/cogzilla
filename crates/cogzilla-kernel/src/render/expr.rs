@@ -5,19 +5,19 @@ use cogzilla_proj::CoordPlan;
 
 use crate::bandmath::{SpectralExpr, fast_db_from_power};
 #[cfg(feature = "expr-vm")]
-use crate::expr_vm::ExprProgram;
+use crate::expr_vm::{PointwiseProgram, Program, RowScratch};
 use crate::source::BandSource;
 
+#[cfg(feature = "expr-vm")]
+use super::SCRATCH;
 #[cfg(not(target_arch = "wasm32"))]
 use super::sample_bilinear;
 use super::single_band::render_single_from_rows;
-#[cfg(feature = "expr-vm")]
-use super::SCRATCH;
 use super::{
     OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SingleBlockRef, WidenedSampler,
-    coord_plan_scale, empty_tile_bytes, for_each_pixel_in_row,
-    plan_separable_conv_scale, plan_widened_scale, rescale_u8, safe_rescale_denom,
-    sample_cubic, sample_general_unwidened, sample_nearest, widened_plane,
+    coord_plan_scale, empty_tile_bytes, for_each_pixel_in_row, plan_separable_conv_scale,
+    plan_widened_scale, rescale_u8, safe_rescale_denom, sample_cubic, sample_general_unwidened,
+    sample_nearest, widened_plane,
 };
 
 // ============================================================================
@@ -112,7 +112,10 @@ fn render_nband_eval<const N: usize, const B: usize>(
 
     match (style.resample, clean) {
         (
-            mode @ (ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos),
+            mode @ (ResampleMode::Bilinear
+            | ResampleMode::Cubic
+            | ResampleMode::CubicSpline
+            | ResampleMode::Lanczos),
             is_clean,
         ) if plan_separable_conv_scale(plan, mode).is_some() => {
             let (sx, sy) = coord_plan_scale(plan);
@@ -194,14 +197,21 @@ fn render_nband_eval<const N: usize, const B: usize>(
             _ => N,
         };
         let unchecked = clean
-            && matches!(style.resample, ResampleMode::Nearest | ResampleMode::Bilinear);
+            && matches!(
+                style.resample,
+                ResampleMode::Nearest | ResampleMode::Bilinear
+            );
         render_single_from_rows::<N, false>(style, |py, row| {
             for (src, band_row) in srcs.iter().zip(&mut band_rows) {
                 sample_band_row(plan, py, src, style.resample, clean, band_row);
             }
             for px in 0..sampled_cols {
                 let vals = std::array::from_fn(|i| band_rows[i][px]);
-                row[px] = if unchecked { eval(vals) } else { eval_checked(vals) };
+                row[px] = if unchecked {
+                    eval(vals)
+                } else {
+                    eval_checked(vals)
+                };
             }
         })
     }
@@ -209,16 +219,24 @@ fn render_nband_eval<const N: usize, const B: usize>(
     #[cfg(not(target_arch = "wasm32"))]
     match (style.resample, clean) {
         (ResampleMode::Bilinear, true) => render_eval_fn(plan, style, |u, v| {
-            eval(std::array::from_fn(|i| sample_bilinear::<true>(srcs[i], u, v)))
+            eval(std::array::from_fn(|i| {
+                sample_bilinear::<true>(srcs[i], u, v)
+            }))
         }),
         (ResampleMode::Bilinear, false) => render_eval_fn(plan, style, |u, v| {
-            eval_checked(std::array::from_fn(|i| sample_bilinear::<false>(srcs[i], u, v)))
+            eval_checked(std::array::from_fn(|i| {
+                sample_bilinear::<false>(srcs[i], u, v)
+            }))
         }),
         (ResampleMode::Nearest, true) => render_eval_fn(plan, style, |u, v| {
-            eval(std::array::from_fn(|i| sample_nearest::<true>(srcs[i], u, v)))
+            eval(std::array::from_fn(|i| {
+                sample_nearest::<true>(srcs[i], u, v)
+            }))
         }),
         (ResampleMode::Nearest, false) => render_eval_fn(plan, style, |u, v| {
-            eval_checked(std::array::from_fn(|i| sample_nearest::<false>(srcs[i], u, v)))
+            eval_checked(std::array::from_fn(|i| {
+                sample_nearest::<false>(srcs[i], u, v)
+            }))
         }),
         (ResampleMode::Cubic, _) => render_eval_fn(plan, style, |u, v| {
             eval_checked(std::array::from_fn(|i| sample_cubic(srcs[i], u, v)))
@@ -265,19 +283,40 @@ pub fn render_sar_rgb<const N: usize>(
     ];
     let mins = style.rescale_min;
     let (scale_x, scale_y) = coord_plan_scale(plan);
-    let widen = style.resample != ResampleMode::Nearest && plan_widened_scale(plan, style.resample).is_some();
-    let wide = widen.then(|| [
-        WidenedSampler::new(style.resample, scale_x, scale_y),
-        WidenedSampler::new(style.resample, scale_x, scale_y),
-    ]);
+    let widen = style.resample != ResampleMode::Nearest
+        && plan_widened_scale(plan, style.resample).is_some();
+    let wide = widen.then(|| {
+        [
+            WidenedSampler::new(style.resample, scale_x, scale_y),
+            WidenedSampler::new(style.resample, scale_x, scale_y),
+        ]
+    });
 
     let sample_pair = |u: f32, v: f32| -> (f32, f32, f32) {
         let (w0, w1) = match &wide {
             Some(w) => (Some(&w[0]), Some(&w[1])),
             None => (None, None),
         };
-        let vv = super::rgb::sample_band_with_widened(&srcs[0], u, v, style.resample, clean, w0, scale_x, scale_y);
-        let vh = super::rgb::sample_band_with_widened(&srcs[1], u, v, style.resample, clean, w1, scale_x, scale_y);
+        let vv = super::rgb::sample_band_with_widened(
+            &srcs[0],
+            u,
+            v,
+            style.resample,
+            clean,
+            w0,
+            scale_x,
+            scale_y,
+        );
+        let vh = super::rgb::sample_band_with_widened(
+            &srcs[1],
+            u,
+            v,
+            style.resample,
+            clean,
+            w1,
+            scale_x,
+            scale_y,
+        );
         let vv_db = fast_db_from_power(vv);
         let vh_db = fast_db_from_power(vh);
         (vv_db, vh_db, vv_db - vh_db)
@@ -287,8 +326,9 @@ pub fn render_sar_rgb<const N: usize>(
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
             super::rgb::encode_sampled_planes(plan, style.format, |_, _, u, v| {
                 if matches!(style.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
-                    let [vv, vh] = super::rgb::sample_bands_f64(srcs, u, v, scale_x, scale_y, style.resample)
-                        .map(|p| if p > 0.0 { 10.0 * p.log10() } else { f64::NAN });
+                    let [vv, vh] =
+                        super::rgb::sample_bands_f64(srcs, u, v, scale_x, scale_y, style.resample)
+                            .map(|p| if p > 0.0 { 10.0 * p.log10() } else { f64::NAN });
                     [vv, vh, vv - vh]
                 } else {
                     let (r, g, b) = sample_pair(u, v);
@@ -367,12 +407,9 @@ pub fn render_bandmath<const N: usize>(
     match expr.required_bands() {
         1 => render_bandmath1(plan, &srcs[0], expr, style),
         2 => render_nband_eval(plan, [&srcs[0], &srcs[1]], style, |[a, b]| expr.eval2(a, b)),
-        3 => render_nband_eval(
-            plan,
-            [&srcs[0], &srcs[1], &srcs[2]],
-            style,
-            |[a, b, c]| expr.eval3(a, b, c),
-        ),
+        3 => render_nband_eval(plan, [&srcs[0], &srcs[1], &srcs[2]], style, |[a, b, c]| {
+            expr.eval3(a, b, c)
+        }),
         4 => render_nband_eval(
             plan,
             [&srcs[0], &srcs[1], &srcs[2], &srcs[3]],
@@ -383,42 +420,60 @@ pub fn render_bandmath<const N: usize>(
     }
 }
 
-/// Evaluate an arbitrary compiled band-math bytecode program across any number of
-/// bands using the scanline-vectorized [`ExprProgram::eval_row`] engine (for point-wise
-/// expressions) or staged 2D halo plane evaluation (when `prog.halo_pixels() > 0`).
+/// Evaluate an arbitrary compiled band-math program across any number of bands using the
+/// scanline-vectorized [`PointwiseProgram::eval_row`] engine (for point-wise expressions) or
+/// staged 2D halo plane evaluation (for [`Program::Spatial`]). `srcs[i]` feeds band slot `i`
+/// (`prog.bands()[i]`); slots without a source read `NaN`.
 #[cfg(feature = "expr-vm")]
 pub fn render_expr_vm<const N: usize>(
     plan: &CoordPlan<N>,
     srcs: &[BandSource<'_>],
-    prog: &ExprProgram,
+    prog: &Program,
     style: &SingleBandStyle,
     ifd_dims: (u32, u32),
 ) -> Bytes {
-    if !srcs.is_empty()
-        && !prog.observes_nan()
-        && srcs.iter().any(|s| s.all_nodata())
-    {
+    if !srcs.is_empty() && prog.nan_strict() && srcs.iter().any(|s| s.all_nodata()) {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
-    let nb = srcs.len().min(16);
-    let halo = prog.halo_pixels();
-    if halo > 0 {
-        return render_expr_vm_halo::<N>(plan, &srcs[..nb], prog, style, ifd_dims, halo);
-    }
-    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let all_clean =
-        plan.all_in_bounds() && srcs[..nb].iter().all(|s| s.is_clean_inbounds(c0, c1, r0, r1));
+    let prog = match prog {
+        Program::Pointwise(p) => p,
+        Program::Spatial(_) => {
+            let nb = srcs.len().min(prog.bands().len());
+            return render_expr_vm_halo::<N>(plan, &srcs[..nb], prog, style, ifd_dims);
+        }
+    };
+    render_expr_vm_rows::<N>(plan, srcs, prog, style, ifd_dims)
+}
 
-    let single_bands: Vec<SingleBlockRef<'_>> =
-        if all_clean && matches!(style.resample, ResampleMode::Bilinear | ResampleMode::Nearest) {
-            srcs[..nb]
-                .iter()
-                .map(SingleBlockRef::from_source)
-                .collect::<Option<Vec<_>>>()
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+#[cfg(feature = "expr-vm")]
+fn render_expr_vm_rows<const N: usize>(
+    plan: &CoordPlan<N>,
+    srcs: &[BandSource<'_>],
+    prog: &PointwiseProgram,
+    style: &SingleBandStyle,
+    ifd_dims: (u32, u32),
+) -> Bytes {
+    let slots = prog.bands().len();
+    let nb = srcs.len().min(slots);
+    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
+    let all_clean = plan.all_in_bounds()
+        && srcs[..nb]
+            .iter()
+            .all(|s| s.is_clean_inbounds(c0, c1, r0, r1));
+
+    let single_bands: Vec<SingleBlockRef<'_>> = if all_clean
+        && matches!(
+            style.resample,
+            ResampleMode::Bilinear | ResampleMode::Nearest
+        ) {
+        srcs[..nb]
+            .iter()
+            .map(SingleBlockRef::from_source)
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let all_single = !single_bands.is_empty();
     let nearest_x_idxs: Vec<[usize; N]> = if all_single && style.resample == ResampleMode::Nearest {
         if let CoordPlan::Separable1D { u, .. } = plan {
@@ -444,7 +499,10 @@ pub fn render_expr_vm<const N: usize>(
     let sample_row = |py: usize, band_rows: &mut [[f32; N]]| {
         match (style.resample, all_clean) {
             (
-                ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos,
+                ResampleMode::Bilinear
+                | ResampleMode::Cubic
+                | ResampleMode::CubicSpline
+                | ResampleMode::Lanczos,
                 _,
             ) if !widened_planes.is_empty() => {
                 for b in 0..nb {
@@ -481,7 +539,7 @@ pub fn render_expr_vm<const N: usize>(
             _ => {}
         }
         #[cfg(target_arch = "wasm32")]
-        for (src, row) in srcs.iter().zip(band_rows) {
+        for (src, row) in srcs[..nb].iter().zip(band_rows) {
             sample_band_row(plan, py, src, style.resample, all_clean, row);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -533,11 +591,11 @@ pub fn render_expr_vm<const N: usize>(
         }
     };
 
-    let mut band_rows = vec![[0.0f32; N]; nb];
-    let mut expr_scratch: Vec<[f32; N]> = Vec::new();
+    let mut band_rows = vec![[f32::NAN; N]; slots];
+    let mut expr_scratch = RowScratch::<N>::new();
     render_single_from_rows::<N, false>(style, |py, out_row| {
         sample_row(py, &mut band_rows);
-        prog.eval_row_with_scratch::<N>(&band_rows, &mut expr_scratch, out_row);
+        prog.eval_row::<N>(&band_rows, &mut expr_scratch, out_row);
         if !plan.all_in_bounds() {
             for_each_pixel_in_row(plan, py, |px, u, v| {
                 if !BandSource::dims_contain_sample(ifd_dims.0 as i32, ifd_dims.1 as i32, u, v) {
@@ -552,11 +610,11 @@ pub fn render_expr_vm<const N: usize>(
 fn render_expr_vm_halo<const N: usize>(
     plan: &CoordPlan<N>,
     srcs: &[BandSource<'_>],
-    prog: &ExprProgram,
+    prog: &Program,
     style: &SingleBandStyle,
     ifd_dims: (u32, u32),
-    halo: usize,
 ) -> Bytes {
+    let halo = prog.halo();
     let nb = srcs.len();
     let pad = N + 2 * halo;
     let plane_len = pad * pad;
@@ -585,7 +643,13 @@ fn render_expr_vm_halo<const N: usize>(
     let plane_refs: Vec<&[f32]> = (0..nb)
         .map(|b| &halo_planes[b * plane_len..(b + 1) * plane_len])
         .collect();
-    prog.eval_plane_with_halo(&plane_refs, pad, pad, &mut out_plane[..out_len]);
+    if prog
+        .eval_plane(&plane_refs, pad, pad, &mut out_plane[..out_len])
+        .is_err()
+    {
+        // Fewer sources than band slots: every pixel is nodata.
+        out_plane[..out_len].fill(f32::NAN);
+    }
 
     if !plan.all_in_bounds() {
         for py in 0..N {
@@ -611,4 +675,3 @@ fn render_expr_vm_halo<const N: usize>(
 
 #[cfg(test)]
 mod tests;
-

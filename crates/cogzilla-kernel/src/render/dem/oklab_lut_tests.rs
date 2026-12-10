@@ -5,11 +5,7 @@ fn shaded_relief_fast_plan_matches_scalar_reference() {
     let mut lut = [[0u8; 3]; 256];
     for (i, rgb) in lut.iter_mut().enumerate() {
         // Mix saturated primaries, midtones, and dark/bright extremes.
-        *rgb = [
-            i as u8,
-            ((i * 3 + 70) & 0xff) as u8,
-            (255 - i) as u8,
-        ];
+        *rgb = [i as u8, ((i * 3 + 70) & 0xff) as u8, (255 - i) as u8];
     }
     let slopes: &[(f32, f32)] = &[
         (0.0, 0.0),

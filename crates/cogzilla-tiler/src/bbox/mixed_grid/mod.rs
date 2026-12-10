@@ -16,7 +16,7 @@ use bytes::Bytes;
 use cogzilla_io::{MaybeSend, MaybeSync, OpenedCog};
 use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, OutputFormat, ResampleMode,
+    ColorFormula, ColormapName, CustomColormapLookup, OutputFormat, ResampleMode,
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
@@ -228,7 +228,7 @@ pub(crate) fn collect_needed_bands(bands: &RenderStyle, max_b: u16) -> Result<Ve
 
 /// Compute native CRS and native bounding box for a COG's full-resolution IFD.
 pub(crate) fn cog_native_crs_and_bbox(cog: &OpenedCog) -> Result<(CrsModel, [f64; 4]), TilerError> {
-    let crs = CrsModel::from_geo_keys(&cog.index.geo_keys)?;
+    let crs = cog.index.geo_keys.to_crs_model()?;
     Ok((crs, crate::geo::cog_native_epsg_and_bounds(cog).1))
 }
 
@@ -508,7 +508,7 @@ pub(crate) struct MixedPlanesEncodeParams<'a> {
     pub w: usize,
     pub h: usize,
     pub format: OutputFormat,
-    pub custom_lut: Option<&'a CustomColormap>,
+    pub custom_lut: Option<&'a CustomColormapLookup>,
     pub color_formula: Option<&'a ColorFormula>,
     pub return_mask: bool,
 }
@@ -919,7 +919,7 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
 
     let sub_unscale = unscale
         && (bands.needs_source_unscale(format)
-            || custom_lut.is_some_and(CustomColormap::uses_direct_lookup));
+            || custom_lut.is_some_and(|l| l.keys() == cogzilla_kernel::ColormapKeys::Raw));
     let mut planes: Vec<(u16, Vec<f32>)> = Vec::with_capacity(needed.len());
     let slot_complex_mode = match bands {
         RenderStyle::Complex { mode, .. } => Some(*mode),

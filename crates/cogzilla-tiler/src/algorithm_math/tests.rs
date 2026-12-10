@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(feature = "expr-vm")]
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 
 #[cfg(feature = "expr-vm")]
 fn eval(expr: &str, values: &[f32]) -> f32 {
@@ -40,8 +40,8 @@ fn signed_unsigned_32_bit_casts_wrap_in_f64() {
         (SampleType::Uint32, "int32", 4294967295.0, -1.0),
     ] {
         let expr = integer_band("cast", 1, Some(src), Some(dst)).0;
-        let program = cogzilla_kernel::point_expr::Program::parse(&expr, 1).unwrap();
-        assert_eq!(program.eval(0, &[value]), expected);
+        let program = cogzilla_kernel::point_expr::NumexprProgram::parse(&expr, 1).unwrap();
+        assert_eq!(crate::shims::point_eval(&program, 0, &[value]), expected);
     }
 }
 
@@ -118,7 +118,7 @@ fn an_algorithm_works_over_band_math_results() {
     let long2 = long.replace("b1", "b2");
     let ndi = over_results("normalizedIndex", None, None, 127.0, &parts(&[&long, &long2])).unwrap().unwrap();
     let program = ExprProgram::compile_with_limit(&ndi.outputs[0].1, ndi.max_ops).unwrap();
-    assert!(program.ops.len() > ExprProgram::MAX_OPS);
+    assert!(program.ops().len() > ExprProgram::MAX_OPS);
     let many = vec!["b1"; 17];
     assert!(over_results("sum", None, None, 127.0, &parts(&many)).is_err());
     assert!(over_results("sum", None, None, 127.0, &parts(&many[..16])).unwrap().is_some());

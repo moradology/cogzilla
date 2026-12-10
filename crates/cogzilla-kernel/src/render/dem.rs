@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use cogzilla_proj::CoordPlan;
 
-use crate::colormap::{CustomColormap, nodata_index};
+use crate::colormap::CustomColormapLookup;
 use crate::png_fast::{
     encode_filtered_png_from_scratch, encode_indexed_png_from_scratch, filter_sub_rgb_row,
     filter_sub_rgba_row, filter_sub_u8_row, prepare_png_scratch,
@@ -21,10 +21,9 @@ use super::single_band::{
 };
 use super::{
     OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, WidenedSampler,
-    bilinear_row_flat_dispatch, build_plte_nodata, coord_plan_scale,
-    empty_tile_bytes, encode_rgba_tile, fast_floor_i32, fill_uv_row,
-    for_each_pixel_in_row, plan_widened_scale, rescale_u8, sample_cubic,
-    sample_general_unwidened, sample_kernel_widened, sample_nearest,
+    bilinear_row_flat_dispatch, build_plte_nodata, coord_plan_scale, empty_tile_bytes,
+    encode_rgba_tile, fast_floor_i32, fill_uv_row, for_each_pixel_in_row, plan_widened_scale,
+    rescale_u8, sample_cubic, sample_general_unwidened, sample_kernel_widened, sample_nearest,
 };
 
 pub use cogzilla_raster::dem::{CurvatureKind, DemAlgorithm, OpennessKind};
@@ -58,7 +57,17 @@ impl DemStencil3x3 {
         s: f32,
         se: f32,
     ) -> Self {
-        Self { nw, n, ne, w, c, e, sw, s, se }
+        Self {
+            nw,
+            n,
+            ne,
+            w,
+            c,
+            e,
+            sw,
+            s,
+            se,
+        }
     }
 
     /// Construct a 5-tap cross stencil (`nw = ne = sw = se = NAN`) for algorithms that
@@ -142,10 +151,14 @@ pub fn encode_contours_rgb(
     }
     let lo = minz as f64;
     let hi = maxz as f64;
-    let denom = if (hi - lo).abs() < 1e-12 { 1.0 } else { hi - lo };
+    let denom = if (hi - lo).abs() < 1e-12 {
+        1.0
+    } else {
+        hi - lo
+    };
     let idx = (((data - lo) / denom) * 254.0 + 1.0).clamp(1.0, 255.0) as u8;
     let lut = crate::colormap::ColormapName::Terrain.lut();
-    lut.rgb[idx as usize]
+    lut.rgb()[idx as usize]
 }
 
 #[inline(always)]
@@ -257,12 +270,16 @@ pub fn empty_terrain_tile_bytes(tile_size: u32, missing: [u8; 4], format: Output
         OutputFormat::RawF32 | OutputFormat::Npy => {
             let hdr = matches!(format, OutputFormat::Npy)
                 .then(|| crate::encode_npy_f32_header(3, tile_size, tile_size));
-            fill_planar_rgb_bytes(hdr.as_deref(), n * n, missing, |ch| f32::from(ch).to_le_bytes())
+            fill_planar_rgb_bytes(hdr.as_deref(), n * n, missing, |ch| {
+                f32::from(ch).to_le_bytes()
+            })
         }
         OutputFormat::RawF64 | OutputFormat::NpyF64 => {
             let hdr = matches!(format, OutputFormat::NpyF64)
                 .then(|| crate::encode_npy_header("<f8", &[3, n, n]));
-            fill_planar_rgb_bytes(hdr.as_deref(), n * n, missing, |ch| f64::from(ch).to_le_bytes())
+            fill_planar_rgb_bytes(hdr.as_deref(), n * n, missing, |ch| {
+                f64::from(ch).to_le_bytes()
+            })
         }
     }
 }
@@ -386,7 +403,10 @@ pub fn render_terrain_tile<const N: usize>(
     let sample_px = |u: f32, v: f32| -> f32 {
         match (resample, clean) {
             (
-                ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos,
+                ResampleMode::Bilinear
+                | ResampleMode::Cubic
+                | ResampleMode::CubicSpline
+                | ResampleMode::Lanczos,
                 _,
             ) if widen => wide.as_ref().map_or(f32::NAN, |w| w.sample(src, u, v)),
             (ResampleMode::Bilinear, true) => sample_bilinear::<true>(src, u, v),
@@ -461,8 +481,10 @@ pub fn render_terrain_tile<const N: usize>(
                     &mut sc.img_buf,
                     &mut sc.row_buf,
                     |py, row_rgb| {
-                        if let (CoordPlan::Separable1D { u, v, .. }, Some((slice, bc, br, stride))) =
-                            (plan, flat_dem)
+                        if let (
+                            CoordPlan::Separable1D { u, v, .. },
+                            Some((slice, bc, br, stride)),
+                        ) = (plan, flat_dem)
                         {
                             let (y0_raw, fy) = fast_floor_i32(v[py] - br as f32);
                             let max_y = ((slice.len() / stride) as i32 - 2).max(0);
@@ -517,12 +539,8 @@ pub fn render_terrain_tile<const N: usize>(
                 } else {
                     terrain_row!(py, |px, elev| {
                         let off = px * 4;
-                        row_rgba[off..off + 4].copy_from_slice(&terrain_sample_rgba(
-                            algorithm,
-                            elev,
-                            255,
-                            missing,
-                        ));
+                        row_rgba[off..off + 4]
+                            .copy_from_slice(&terrain_sample_rgba(algorithm, elev, 255, missing));
                     });
                 }
             })
@@ -594,33 +612,46 @@ pub(super) fn hillshade_dot_from_grad(
     (dot, sin_alt)
 }
 
-pub(super) use crate::oklab::oklab_plan_to_srgb;
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use crate::oklab::linear_to_srgb_ch_exact;
+use crate::oklab::LightnessPlan;
 
-/// Convert an sRGB triple into `[l_ok, dl, dm, ds]` where `dl/dm/ds` are the pre-multiplied
-/// OKLab `(a, b)` offsets for inverse LMS reconstruction (see [`oklab_plan_to_srgb`]).
+/// Relighting plan for an sRGB triple: its OKLab lightness plus the chroma needed to rebuild
+/// the colour at a new lightness ([`LightnessPlan::with_lightness`]).
 #[inline(always)]
-pub(super) fn srgb_to_oklab_plan(rgb: [u8; 3]) -> [f32; 4] {
+pub(super) fn srgb_to_oklab_plan(rgb: [u8; 3]) -> LightnessPlan {
+    LightnessPlan::new(rgb)
+}
+
+/// `[l_ok, dl, dm, ds]` for the wasm SIMD path: OKLab lightness and the pre-multiplied
+/// `(a, b)` LMS offsets, the same values [`LightnessPlan`] keeps privately.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::excessive_precision)]
+fn srgb_to_lms_plan(rgb: [u8; 3]) -> [f32; 4] {
     let [l, a, b] = crate::oklab::srgb_to_oklab(rgb);
-    let [dl, dm, ds] = crate::oklab::ab_to_lms_offsets(a, b);
-    [l, dl, dm, ds]
+    [
+        l,
+        0.3963377774 * a + 0.2158037573 * b,
+        -0.1055613458 * a - 0.0638541728 * b,
+        -0.0894841775 * a - 1.2914855480 * b,
+    ]
+}
+
+/// Exact linear -> sRGB byte encode (the slow path `cmaps` takes near rounding ties).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn linear_to_srgb_ch_exact(c: f32) -> u8 {
+    let s = 1.055 * c.powf(1.0 / 2.4) - 0.055;
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
 
 /// Perceptually modulate an sRGB triple's OKLab lightness `L` around flat-ground illumination
 /// `flat_dot = sin(alt)`, with smooth linear-sRGB radial gamut preservation.
 #[inline(always)]
-pub fn oklab_modulate_rgb(
-    rgb: [u8; 3],
-    dot: f32,
-    flat_dot: f32,
-    blend_intensity: f32,
-) -> [u8; 3] {
+pub fn oklab_modulate_rgb(rgb: [u8; 3], dot: f32, flat_dot: f32, blend_intensity: f32) -> [u8; 3] {
     let blend = blend_intensity.clamp(0.0, 1.0);
     if blend <= 0.0 {
         return rgb;
     }
-    let [l_ok, dl, dm, ds] = srgb_to_oklab_plan(rgb);
+    let plan = srgb_to_oklab_plan(rgb);
+    let l_ok = plan.lightness();
     let delta = dot - flat_dot;
     let rel = if delta >= 0.0 {
         delta / (1.0 - flat_dot).max(1e-4)
@@ -634,7 +665,7 @@ pub fn oklab_modulate_rgb(
         l_ok * (1.0 + rel * blend * 0.85)
     }
     .clamp(0.0, 1.0);
-    oklab_plan_to_srgb(l_new, dl, dm, ds)
+    plan.with_lightness(l_new)
 }
 
 /// Evaluate one fused hypsometric shaded-relief pixel from a 5-tap neighborhood and colormap.
@@ -648,7 +679,7 @@ pub struct ShadedReliefStyle<'a> {
     /// 256-entry RGB colormap lookup table.
     pub lut_rgb: &'a [[u8; 3]; 256],
     /// Optional custom discrete/continuous colormap override.
-    pub custom: Option<&'a CustomColormap>,
+    pub custom: Option<&'a CustomColormapLookup>,
     /// Shaded-relief DEM algorithm configuration.
     pub alg: DemAlgorithm,
 }
@@ -657,8 +688,11 @@ pub struct ShadedReliefStyle<'a> {
 /// constants so tile-wide `ShadedRelief` avoids 196k per-pixel `cbrt` + trig calls per 256×256 tile.
 #[allow(clippy::excessive_precision)]
 struct ShadedReliefFastPlan {
-    /// Per colormap index: `[l_ok, 0.3963377774*a + 0.2158037573*b, -0.1055613458*a - 0.0638541728*b, -0.0894841775*a - 1.2914855480*b]`.
-    oklab: [[f32; 4]; 256],
+    /// Per colormap index: the entry's OKLab relighting plan.
+    oklab: [LightnessPlan; 256],
+    /// Per colormap index: `[l_ok, dl, dm, ds]` for the wasm SIMD path.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    lms: [[f32; 4]; 256],
     z_factor: f32,
     sin_alt: f32,
     cos_alt: f32,
@@ -681,11 +715,15 @@ impl ShadedReliefFastPlan {
         multidirectional: bool,
     ) -> Self {
         let oklab = std::array::from_fn(|i| srgb_to_oklab_plan(lut_rgb[i]));
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let lms = std::array::from_fn(|i| srgb_to_lms_plan(lut_rgb[i]));
         let alt = altitude_deg.to_radians();
         let (sin_alt, cos_alt) = (alt.sin(), alt.cos());
         let az = azimuth_deg.to_radians();
         Self {
             oklab,
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            lms,
             z_factor,
             sin_alt,
             cos_alt,
@@ -718,14 +756,15 @@ impl ShadedReliefFastPlan {
         }
         .clamp(-1.0, 1.0);
 
-        let [l_ok, dl, dm, ds] = self.oklab[idx];
+        let plan = &self.oklab[idx];
+        let l_ok = plan.lightness();
         let l_new = if rel >= 0.0 {
             l_ok + (1.0 - l_ok) * rel * self.blend_pos
         } else {
             l_ok * (1.0 + rel * self.blend_neg)
         }
         .clamp(0.0, 1.0);
-        let [r, g, b] = oklab_plan_to_srgb(l_new, dl, dm, ds);
+        let [r, g, b] = plan.with_lightness(l_new);
         [r, g, b, 255]
     }
 
@@ -855,7 +894,10 @@ impl ShadedReliefFastPlan {
             let fin_c = f32x4_lt(f32x4_abs(vc), v_inf);
             let fin_e = f32x4_lt(f32x4_abs(ve), v_inf);
             let fin_s = f32x4_lt(f32x4_abs(vs), v_inf);
-            let all_fin = v128_and(v128_and(v128_and(fin_n, fin_w), v128_and(fin_c, fin_e)), fin_s);
+            let all_fin = v128_and(
+                v128_and(v128_and(fin_n, fin_w), v128_and(fin_c, fin_e)),
+                fin_s,
+            );
             if !i32x4_all_true(all_fin) {
                 for k in 0..4 {
                     let ck = c + k;
@@ -884,10 +926,10 @@ impl ShadedReliefFastPlan {
             let i2 = u32x4_extract_lane::<2>(idxs) as usize;
             let i3 = u32x4_extract_lane::<3>(idxs) as usize;
 
-            let e0 = self.oklab[i0];
-            let e1 = self.oklab[i1];
-            let e2 = self.oklab[i2];
-            let e3 = self.oklab[i3];
+            let e0 = self.lms[i0];
+            let e1 = self.lms[i1];
+            let e2 = self.lms[i2];
+            let e3 = self.lms[i3];
             let v_lok = f32x4(e0[0], e1[0], e2[0], e3[0]);
             let v_dl = f32x4(e0[1], e1[1], e2[1], e3[1]);
             let v_dm = f32x4(e0[2], e1[2], e2[2], e3[2]);
@@ -998,10 +1040,22 @@ impl ShadedReliefFastPlan {
             let gs = unsafe { Self::linear_to_srgb_4x_wasm(og) };
             let bs = unsafe { Self::linear_to_srgb_4x_wasm(ob) };
             let out = &mut dst_row[px * 4..px * 4 + 16];
-            out[0] = rs[0]; out[1] = gs[0]; out[2] = bs[0]; out[3] = 255;
-            out[4] = rs[1]; out[5] = gs[1]; out[6] = bs[1]; out[7] = 255;
-            out[8] = rs[2]; out[9] = gs[2]; out[10] = bs[2]; out[11] = 255;
-            out[12] = rs[3]; out[13] = gs[3]; out[14] = bs[3]; out[15] = 255;
+            out[0] = rs[0];
+            out[1] = gs[0];
+            out[2] = bs[0];
+            out[3] = 255;
+            out[4] = rs[1];
+            out[5] = gs[1];
+            out[6] = bs[1];
+            out[7] = 255;
+            out[8] = rs[2];
+            out[9] = gs[2];
+            out[10] = bs[2];
+            out[11] = 255;
+            out[12] = rs[3];
+            out[13] = gs[3];
+            out[14] = bs[3];
+            out[15] = 255;
             px += 4;
         }
         while px < px_end {
@@ -1050,7 +1104,7 @@ pub fn eval_shaded_relief_pixel(cross: [f32; 5], style: ShadedReliefStyle<'_>) -
         return [0, 0, 0, 0];
     };
     let [r, g, b, a] = if let Some(cmap) = custom {
-        cmap.lookup(z_c, min_val, inv_range)
+        cmap.color_scaled(z_c, min_val, inv_range)
     } else {
         let idx = rescale_u8(z_c, inv_range, min_val) as usize;
         let [cr, cg, cb] = lut_rgb[idx];
@@ -1061,8 +1115,14 @@ pub fn eval_shaded_relief_pixel(cross: [f32; 5], style: ShadedReliefStyle<'_>) -
     }
     let gx = dem_gradient(w, z_c, e);
     let gy = dem_gradient(n, z_c, s);
-    let (dot, flat_dot) =
-        hillshade_dot_from_grad(gx, gy, azimuth_deg, altitude_deg, z_factor, multidirectional);
+    let (dot, flat_dot) = hillshade_dot_from_grad(
+        gx,
+        gy,
+        azimuth_deg,
+        altitude_deg,
+        z_factor,
+        multidirectional,
+    );
     let [mr, mg, mb] = oklab_modulate_rgb([r, g, b], dot, flat_dot, blend_intensity);
     [mr, mg, mb, a]
 }
@@ -1078,7 +1138,17 @@ pub fn eval_dem_stencil(
     inv_dy: f32,
     alg: DemAlgorithm,
 ) -> f32 {
-    let DemStencil3x3 { nw, n, ne, w, c: z_c, e, sw, s, se } = stencil;
+    let DemStencil3x3 {
+        nw,
+        n,
+        ne,
+        w,
+        c: z_c,
+        e,
+        sw,
+        s,
+        se,
+    } = stencil;
     if !z_c.is_finite() {
         return f32::NAN;
     }
@@ -1094,7 +1164,8 @@ pub fn eval_dem_stencil(
             altitude_deg,
             z_factor,
         } => {
-            let (dot, _) = hillshade_dot_from_grad(gx, gy, azimuth_deg, altitude_deg, z_factor, false);
+            let (dot, _) =
+                hillshade_dot_from_grad(gx, gy, azimuth_deg, altitude_deg, z_factor, false);
             (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
         }
         DemAlgorithm::MultidirectionalHillshade {
@@ -1107,9 +1178,11 @@ pub fn eval_dem_stencil(
             ..
         } => {
             let (az, multi) = match alg {
-                DemAlgorithm::ShadedRelief { azimuth_deg, multidirectional, .. } => {
-                    (azimuth_deg, multidirectional)
-                }
+                DemAlgorithm::ShadedRelief {
+                    azimuth_deg,
+                    multidirectional,
+                    ..
+                } => (azimuth_deg, multidirectional),
                 _ => (0.0, true),
             };
             let (dot, _) = hillshade_dot_from_grad(gx, gy, az, altitude_deg, z_factor, multi);
@@ -1214,7 +1287,11 @@ pub fn eval_dem_stencil(
                 } else {
                     (sum_sq * (8.0 / cnt as f64)).sqrt()
                 };
-                let scale = if normalize { 0.5 * (inv_dx + inv_dy) as f64 } else { 1.0 };
+                let scale = if normalize {
+                    0.5 * (inv_dx + inv_dy) as f64
+                } else {
+                    1.0
+                };
                 (raw * scale) as f32
             }
         }
@@ -1394,7 +1471,11 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
             DemStencil3x3::cross(row0[c], row1[c - 1], row1[c], row1[c + 1], row2[c]),
             1.0,
             1.0,
-            DemAlgorithm::Hillshade { azimuth_deg, altitude_deg, z_factor },
+            DemAlgorithm::Hillshade {
+                azimuth_deg,
+                altitude_deg,
+                z_factor,
+            },
         );
         out_idx[px] = rescale_u8(val, inv_range, min_val);
     }
@@ -1408,7 +1489,10 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+#[cfg_attr(
+    target_arch = "x86_64",
+    target_feature(enable = "avx2", enable = "fma")
+)]
 unsafe fn eval_hillshade_row_clean_simd<const N: usize>(
     r0: *const f32,
     r1: *const f32,
@@ -1450,9 +1534,15 @@ unsafe fn eval_hillshade_row_clean_simd<const N: usize>(
             let len_sq = ops::fma(ny, ny, ops::fma(nx, nx, v_one));
             let num = ops::fma(ny, v_sn, ops::fma(nx, v_se, v_su));
             let dot = ops::div(num, ops::sqrt(len_sq));
-            let hs_raw = ops::min(ops::max(ops::fma(dot, v_half_255, v_half_255), v_zero), v_255);
+            let hs_raw = ops::min(
+                ops::max(ops::fma(dot, v_half_255, v_half_255), v_zero),
+                v_255,
+            );
             let hs = ops::hillshade_round(hs_raw);
-            let scaled = ops::min(ops::max(ops::mul(ops::sub(hs, v_min), v_inv_r), v_zero), v_255);
+            let scaled = ops::min(
+                ops::max(ops::mul(ops::sub(hs, v_min), v_inv_r), v_zero),
+                v_255,
+            );
             ops::store_u8_narrow(out_ptr.add(px), scaled);
             px += ops::LANES;
         }
@@ -1498,7 +1588,10 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
         }
         match (resample, clean) {
             (
-                ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos,
+                ResampleMode::Bilinear
+                | ResampleMode::Cubic
+                | ResampleMode::CubicSpline
+                | ResampleMode::Lanczos,
                 _,
             ) if widen => wide.as_ref().map_or(f32::NAN, |w| w.sample(src, u, v)),
             (ResampleMode::Bilinear, true) => sample_bilinear::<true>(src, u, v),
@@ -1522,7 +1615,10 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
             );
         }
         match resample {
-            ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos
+            ResampleMode::Bilinear
+            | ResampleMode::Cubic
+            | ResampleMode::CubicSpline
+            | ResampleMode::Lanczos
                 if widen =>
             {
                 sample_kernel_widened(src, u, v, scale_x, scale_y, resample)
@@ -1622,7 +1718,11 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
     let pad_uv = |u_a: &[f32; N], v_a: &[f32; N], col: usize| -> (f32, f32) {
         if col < halo {
             let kf = (halo - col) as f32;
-            let (du, dv) = if N >= 2 { (u_a[1] - u_a[0], v_a[1] - v_a[0]) } else { (0.0, 0.0) };
+            let (du, dv) = if N >= 2 {
+                (u_a[1] - u_a[0], v_a[1] - v_a[0])
+            } else {
+                (0.0, 0.0)
+            };
             (u_a[0] - kf * du, v_a[0] - kf * dv)
         } else if col < halo + N {
             (u_a[col - halo], v_a[col - halo])
@@ -1664,7 +1764,8 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
                 }
             } else {
                 for rx in 0..halo {
-                    if !elev[row_off + rx].is_finite() || !elev[row_off + halo + N + rx].is_finite() {
+                    if !elev[row_off + rx].is_finite() || !elev[row_off + halo + N + rx].is_finite()
+                    {
                         halo_clean = false;
                         break 'check;
                     }
@@ -1794,13 +1895,7 @@ pub fn eval_tpi_windowed(elev: &[f32], w: usize, h: usize, halo: usize) -> Vec<f
             if off > 0 {
                 let enter_ry = blk_start + k + (off - 1);
                 horiz_row(
-                    enter_ry,
-                    &mut cur_s,
-                    &mut cur_c,
-                    &mut h_ls,
-                    &mut h_lc,
-                    &mut h_rs,
-                    &mut h_rc,
+                    enter_ry, &mut cur_s, &mut cur_c, &mut h_ls, &mut h_lc, &mut h_rs, &mut h_rc,
                 );
                 for px in 0..w {
                     v_left_s[px] += cur_s[px];
@@ -1847,11 +1942,7 @@ pub struct DemPlaneGrid {
 /// Uses unchecked ring indexing when `grid.halo >= 1` and treats out-of-bounds neighbors as `NaN`
 /// when `grid.halo == 0` (automatically re-padding with `NaN` as needed for windowed TPI
 /// `radius > 1` while preserving up to `min(halo, radius)` existing border rings).
-pub fn eval_dem_scalar_plane(
-    padded: &[f32],
-    grid: DemPlaneGrid,
-    alg: DemAlgorithm,
-) -> Vec<f32> {
+pub fn eval_dem_scalar_plane(padded: &[f32], grid: DemPlaneGrid, alg: DemAlgorithm) -> Vec<f32> {
     let DemPlaneGrid {
         w,
         h,
@@ -1948,7 +2039,13 @@ fn eval_shaded_relief_into(
     halo_clean: bool,
     rgba: &mut [u8],
 ) -> bool {
-    let DemPlaneGrid { w, h, halo, dx_m, dy_m } = grid;
+    let DemPlaneGrid {
+        w,
+        h,
+        halo,
+        dx_m,
+        dy_m,
+    } = grid;
     let rw = w + 2 * halo;
     let rh = h + 2 * halo;
     let mut all_opaque = true;
@@ -1957,7 +2054,13 @@ fn eval_shaded_relief_into(
         let all_fin = halo_clean || padded.iter().all(|v| v.is_finite());
         let h_rgba = super::horizon::eval_shaded_relief_horizon_plane(
             padded,
-            super::horizon::HorizonPlaneGrid { w, h, halo, dx_m, dy_m },
+            super::horizon::HorizonPlaneGrid {
+                w,
+                h,
+                halo,
+                dx_m,
+                dy_m,
+            },
             style,
             all_fin,
         );
@@ -2071,16 +2174,38 @@ fn eval_shaded_relief_into(
                 let r1 = (row + halo) * rw;
                 let r2 = (row + halo + 1) * rw;
                 let c = col + halo;
-                [padded[r0 + c], padded[r1 + c - 1], padded[r1 + c], padded[r1 + c + 1], padded[r2 + c]]
+                [
+                    padded[r0 + c],
+                    padded[r1 + c - 1],
+                    padded[r1 + c],
+                    padded[r1 + c + 1],
+                    padded[r2 + c],
+                ]
             } else {
                 let rm = row.saturating_sub(1);
                 let rp = (row + 1).min(rh.saturating_sub(1));
                 let cm = col.saturating_sub(1);
                 let cp = (col + 1).min(rw.saturating_sub(1));
-                let n = if row > 0 { padded[rm * rw + col] } else { f32::NAN };
-                let s = if row + 1 < rh { padded[rp * rw + col] } else { f32::NAN };
-                let west = if col > 0 { padded[row * rw + cm] } else { f32::NAN };
-                let east = if col + 1 < rw { padded[row * rw + cp] } else { f32::NAN };
+                let n = if row > 0 {
+                    padded[rm * rw + col]
+                } else {
+                    f32::NAN
+                };
+                let s = if row + 1 < rh {
+                    padded[rp * rw + col]
+                } else {
+                    f32::NAN
+                };
+                let west = if col > 0 {
+                    padded[row * rw + cm]
+                } else {
+                    f32::NAN
+                };
+                let east = if col + 1 < rw {
+                    padded[row * rw + cp]
+                } else {
+                    f32::NAN
+                };
                 [n, west, padded[row * rw + col], east, s]
             };
             let px_rgba = eval_shaded_relief_pixel(stencil, style);
@@ -2232,7 +2357,7 @@ where
         row_buf.resize(N, 0);
     }
 
-    let (nodata_plte, merged) = build_plte_nodata(lut);
+    let pal = build_plte_nodata(lut);
     let mut has_nodata = false;
     for py in 0..N {
         let row_idx = &mut row_buf[..N];
@@ -2244,19 +2369,13 @@ where
             } else if is_opaque_dem {
                 row_idx[px] = rescale_u8(val, inv_range, min_val);
             } else {
-                row_idx[px] = nodata_index(rescale_u8(val, inv_range, min_val), merged);
+                row_idx[px] = pal.index(rescale_u8(val, inv_range, min_val));
             }
         }
         filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
     }
     if !has_nodata && is_opaque_dem {
-        encode_opaque_filtered_png_from_scratch(
-            N as u32,
-            N as u32,
-            style.colormap,
-            img_buf,
-            total,
-        )
+        encode_opaque_filtered_png_from_scratch(N as u32, N as u32, style.colormap, img_buf, total)
     } else if is_opaque_dem && has_nodata {
         encode_single_band_rows_with_scratch::<N, false>(style, img_buf, row_buf, |py, row_f32| {
             for px in 0..N {
@@ -2265,7 +2384,7 @@ where
         })
     } else {
         let trns = has_nodata.then_some(&[0u8][..]);
-        encode_indexed_png_from_scratch(N as u32, N as u32, nodata_plte, trns, img_buf, total)
+        encode_indexed_png_from_scratch(N as u32, N as u32, pal.plte(), trns, img_buf, total)
     }
 }
 
@@ -2280,7 +2399,11 @@ pub fn render_dem_algorithm<const N: usize>(
     style: &SingleBandStyle,
 ) -> Bytes {
     if src.all_nodata() {
-        let bands = if matches!(alg, DemAlgorithm::ShadedRelief { .. }) { 3 } else { 1 };
+        let bands = if matches!(alg, DemAlgorithm::ShadedRelief { .. }) {
+            3
+        } else {
+            1
+        };
         return empty_tile_bytes(N as u32, style.format, bands);
     }
     let alg = alg.resolve_for_pixel_size(pixel_size as f64);
@@ -2305,7 +2428,7 @@ pub fn render_dem_algorithm<const N: usize>(
             let sr_style = ShadedReliefStyle {
                 min_val,
                 inv_range,
-                lut_rgb: &lut.rgb,
+                lut_rgb: lut.rgb(),
                 custom: None,
                 alg,
             };
@@ -2317,7 +2440,10 @@ pub fn render_dem_algorithm<const N: usize>(
                 dy_m: pixel_size,
             };
             return match style.format {
-                OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
+                OutputFormat::RawF32
+                | OutputFormat::RawF64
+                | OutputFormat::Npy
+                | OutputFormat::NpyF64 => {
                     let horizon_rgba = alg.uses_horizon_lighting().then(|| {
                         super::horizon::eval_shaded_relief_horizon_plane(
                             elev,
@@ -2338,11 +2464,21 @@ pub fn render_dem_algorithm<const N: usize>(
                         } else {
                             let c = (py + halo) * pad + px + halo;
                             eval_shaded_relief_pixel(
-                                [elev[c - pad], elev[c - 1], elev[c], elev[c + 1], elev[c + pad]],
+                                [
+                                    elev[c - pad],
+                                    elev[c - 1],
+                                    elev[c],
+                                    elev[c + 1],
+                                    elev[c + pad],
+                                ],
                                 sr_style,
                             )
                         };
-                        if a == 0 { [f32::NAN; 3] } else { [r, g, b].map(f32::from) }
+                        if a == 0 {
+                            [f32::NAN; 3]
+                        } else {
+                            [r, g, b].map(f32::from)
+                        }
                     })
                 }
                 OutputFormat::Png => {
@@ -2376,7 +2512,13 @@ pub fn render_dem_algorithm<const N: usize>(
                                 &mut sc.img_buf[y * row_len..(y + 1) * row_len],
                             );
                         }
-                        encode_filtered_png_from_scratch(N as u32, N as u32, 2, &mut sc.img_buf, total)
+                        encode_filtered_png_from_scratch(
+                            N as u32,
+                            N as u32,
+                            2,
+                            &mut sc.img_buf,
+                            total,
+                        )
                     } else {
                         let row_len = N * 4 + 1;
                         if sc.row_buf.len() < N * 4 {
@@ -2440,7 +2582,11 @@ pub fn render_dem_algorithm<const N: usize>(
                     let r1 = (py + 1) * pad;
                     let r2 = (py + 2) * pad;
                     eval_hillshade_row_clean::<N>(
-                        [&elev[r0..r0 + pad], &elev[r1..r1 + pad], &elev[r2..r2 + pad]],
+                        [
+                            &elev[r0..r0 + pad],
+                            &elev[r1..r1 + pad],
+                            &elev[r2..r2 + pad],
+                        ],
                         params,
                         row_idx,
                     );
@@ -2535,14 +2681,8 @@ mod shaded_relief_simd_tests {
         let halo = 1usize;
 
         for multidirectional in [false, true] {
-            let fast = ShadedReliefFastPlan::build(
-                &lut_rgb,
-                315.0,
-                45.0,
-                2.0,
-                0.7,
-                multidirectional,
-            );
+            let fast =
+                ShadedReliefFastPlan::build(&lut_rgb, 315.0, 45.0, 2.0, 0.7, multidirectional);
             for w in [1usize, 3, 4, 5, 11, 16, 17] {
                 let h = 4usize;
                 let rw = w + 2 * halo;
@@ -2552,8 +2692,10 @@ mod shaded_relief_simd_tests {
                     for x in 0..rw {
                         let xf = x as f32;
                         let yf = y as f32;
-                        padded[y * rw + x] =
-                            300.0 + 180.0 * (xf * 0.45).sin() + 140.0 * (yf * 0.6).cos() + xf * 12.0;
+                        padded[y * rw + x] = 300.0
+                            + 180.0 * (xf * 0.45).sin()
+                            + 140.0 * (yf * 0.6).cos()
+                            + xf * 12.0;
                     }
                 }
                 // Also exercise NaN center and NaN neighbor edge handling.

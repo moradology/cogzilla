@@ -133,16 +133,23 @@ pub fn cog_wgs84_bounds_with_ortho<S: CogBlockStore>(
 ) -> Result<[f64; 4], TilerError> {
     if let Some(resolved) = resolve_cog_rpc(cog, opts)? {
         let full = cog.index.full_res();
-        return Ok(resolved.model.wgs84_bounds(full.width, full.height, resolved.base_height));
+        return Ok(resolved
+            .model
+            .wgs84_bounds(full.width, full.height, resolved.base_height)
+            .to_unwrapped_bounds()
+            .to_array());
     }
     let crs = engine.get_or_build_crs(cog)?;
     let full = cog.index.full_res();
-    Ok(crs.wgs84_bounds(
-        &full.pixel_to_crs,
-        full.gcp_poly.as_deref(),
-        full.width,
-        full.height,
-    ))
+    Ok(crs
+        .wgs84_bounds(
+            &full.pixel_to_crs,
+            full.gcp_poly.as_deref(),
+            full.width,
+            full.height,
+        )
+        .to_unwrapped_bounds()
+        .to_array())
 }
 
 /// Compute WebMercatorQuad `(minzoom, maxzoom)` for `cog`, honouring active RPC orthorectification.
@@ -222,7 +229,7 @@ impl std::fmt::Debug for PrefetchedDem {
 impl PrefetchedDem {
     fn empty() -> Self {
         Self {
-            crs: CrsModel::Geographic,
+            crs: CrsModel::WGS84,
             ifds: Arc::default(),
             ifd_idx: 0,
             tx0: 0,
@@ -233,7 +240,7 @@ impl PrefetchedDem {
             scale: 1.0,
             offset: 0.0,
             height_offset: 0.0,
-            lon_domain: LonDomain::NONE,
+            lon_domain: LonDomain::Unwrapped,
             subcell_relief: false,
         }
     }
@@ -278,7 +285,7 @@ impl ElevationSampler for PrefetchedDem {
             return None;
         }
         let (sx, sy) = self.crs.from_lonlat_deg(lon_deg, lat_deg);
-        let sx = self.lon_domain.wrap_lon_into_domain(sx);
+        let sx = self.lon_domain.wrap(sx);
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
@@ -369,7 +376,7 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
             for ix in 0..=4 {
                 let lon = w + (e - w) * (ix as f64 / 4.0);
                 let (sx, sy) = dem_crs.from_lonlat_deg(lon, lat);
-                let sx = full_lon_domain.wrap_lon_into_domain(sx);
+                let sx = full_lon_domain.wrap(sx);
                 if sx.is_finite() && sy.is_finite() {
                     let (col, row) = ifd.crs_to_pixel_pt(sx, sy);
                     if col.is_finite() && row.is_finite() {
@@ -533,15 +540,15 @@ pub fn wgs84_bounds_for_dst_bbox(dst_crs: &CrsModel, bbox: [f64; 4]) -> [f64; 4]
         return bbox;
     }
     dst_crs
-        .wgs84_bounds_of_bbox(bbox)
+        .transformer_to(&cogzilla_proj::CrsModel::WGS84).bounds(cogzilla_proj::Bounds::from_array(bbox)).ok().map(cogzilla_proj::Bounds::to_array)
         .unwrap_or([-180.0, -90.0, 180.0, 90.0])
 }
 
 /// Convert a `(x, y)` coordinate in `dst_crs` to WGS84 `(lon_deg, lat_deg)`.
 #[inline(always)]
 pub fn dst_xy_to_lonlat_deg(dst_crs: &CrsModel, x: f64, y: f64) -> (f64, f64) {
-    match dst_crs {
-        CrsModel::Geographic => {
+    match *dst_crs {
+        CrsModel::WGS84 => {
             let lon = if x > 180.0 {
                 x - 360.0
             } else if x < -180.0 {
@@ -551,8 +558,8 @@ pub fn dst_xy_to_lonlat_deg(dst_crs: &CrsModel, x: f64, y: f64) -> (f64, f64) {
             };
             (lon, y)
         }
-        CrsModel::Epsg3857 => cogzilla_proj::mercator_to_lonlat_deg(x, y),
-        other => other.to_lonlat_deg(x, y),
+        CrsModel::WEB_MERCATOR => cogzilla_proj::mercator_to_lonlat_deg(x, y),
+        _ => dst_crs.to_lonlat_deg(x, y),
     }
 }
 
@@ -572,7 +579,10 @@ pub fn tile_box_intersects_rpc(
 ) -> bool {
     // Terrain can shift the footprint beyond its fixed-height bounds.
     let Some(base_height) = base_height.into() else { return true };
-    let rb = model.wgs84_bounds(full_w, full_h, base_height);
+    let rb = model
+        .wgs84_bounds(full_w, full_h, base_height)
+        .to_unwrapped_bounds()
+        .to_array();
     let wb = wgs84_bounds_for_dst_bbox(dst_crs, tb);
     if !wgs84_boxes_intersect(rb, wb) {
         return false;

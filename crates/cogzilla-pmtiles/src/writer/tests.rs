@@ -159,7 +159,7 @@ fn unsorted_insertion_sorts_by_hilbert_and_populates_header_and_metadata() {
 
     for (z, x, y, expected) in &tiles {
         let desc = hdr
-            .find_tile(TileCoord { z: *z, x: *x, y: *y }, |r| {
+            .find_tile(TileCoord::new(*z, *x, *y), |r| {
                 Ok(&archive[r.start as usize..r.end as usize])
             })
             .unwrap()
@@ -185,7 +185,7 @@ fn small_max_root_bytes_clamps_and_splits_into_valid_leaf_directories() {
 
     for i in 0..32u32 {
         let desc = hdr
-            .find_tile(TileCoord { z: 5, x: i, y: i % 8 }, |r| {
+            .find_tile(TileCoord::new(5, i, i % 8), |r| {
                 Ok(&archive[r.start as usize..r.end as usize])
             })
             .unwrap()
@@ -246,7 +246,7 @@ fn stream_writer_matches_builder_byte_for_byte_with_dedup_and_leaf_dirs() {
         for (id, data) in &tiles {
             let (z, x, y) = crate::hilbert::tile_id_to_zxy(*id).unwrap();
             let t = hdr
-                .find_tile(TileCoord { z, x, y }, |r| Ok(&archive[r.start as usize..r.end as usize]))
+                .find_tile(TileCoord::new(z, x, y), |r| Ok(&archive[r.start as usize..r.end as usize]))
                 .unwrap()
                 .unwrap();
             assert_eq!(&archive[t.range().start as usize..t.range().end as usize], data);
@@ -322,7 +322,7 @@ fn stream_writer_dedup_verifies_bytes_on_hash_hit() {
     let read = |id: u64| {
         let (z, x, y) = crate::hilbert::tile_id_to_zxy(id).unwrap();
         let t = hdr
-            .find_tile(TileCoord { z, x, y }, |r| Ok(&archive[r.start as usize..r.end as usize]))
+            .find_tile(TileCoord::new(z, x, y), |r| Ok(&archive[r.start as usize..r.end as usize]))
             .unwrap()
             .unwrap();
         archive[t.range().start as usize..t.range().end as usize].to_vec()

@@ -34,9 +34,16 @@ impl Martini {
         if !heights.iter().any(|h| h.is_finite()) {
             return None;
         }
-        let heights: Vec<f32> = heights.iter().map(|&h| if h.is_finite() { h } else { 0.0 }).collect();
+        let heights: Vec<f32> = heights
+            .iter()
+            .map(|&h| if h.is_finite() { h } else { 0.0 })
+            .collect();
         let errors = error_pyramid(&heights, grid);
-        Some(Self { size: grid, heights, errors })
+        Some(Self {
+            size: grid,
+            heights,
+            errors,
+        })
     }
 
     /// Extract the adaptive mesh. Triangles are split while the hypotenuse-midpoint error
@@ -67,11 +74,20 @@ impl Martini {
                 vertex_of[g]
             };
             // Counter-clockwise with north up, i.e. clockwise in row-down grid space.
-            let cross = (bx as isize - ax as isize) * (cy as isize - ay as isize) - (by as isize - ay as isize) * (cx as isize - ax as isize);
-            let ((bx, by), (cx, cy)) = if cross > 0 { ((cx, cy), (bx, by)) } else { ((bx, by), (cx, cy)) };
+            let cross = (bx as isize - ax as isize) * (cy as isize - ay as isize)
+                - (by as isize - ay as isize) * (cx as isize - ax as isize);
+            let ((bx, by), (cx, cy)) = if cross > 0 {
+                ((cx, cy), (bx, by))
+            } else {
+                ((bx, by), (cx, cy))
+            };
             tris.push([id(ax, ay), id(bx, by), id(cx, cy)]);
         }
-        RtinMesh { verts, tris, vertex_of }
+        RtinMesh {
+            verts,
+            tris,
+            vertex_of,
+        }
     }
 }
 
@@ -108,10 +124,18 @@ fn error_pyramid(h: &[f32], grid: usize) -> Vec<f32> {
             let horizontal = y % s == 0;
             for x in (if horizontal { half } else { 0 }..=t).step_by(s) {
                 let m = y * grid + x;
-                let mut e = if horizontal { interp(m - half, m + half, m) } else { interp(m - vh, m + vh, m) };
+                let mut e = if horizontal {
+                    interp(m - half, m + half, m)
+                } else {
+                    interp(m - vh, m + vh, m)
+                };
                 if q > 0 {
                     // Children of the triangle on each side of the hypotenuse that lies in the tile.
-                    let (before, after) = if horizontal { (y >= half, y + half <= t) } else { (x >= half, x + half <= t) };
+                    let (before, after) = if horizontal {
+                        (y >= half, y + half <= t)
+                    } else {
+                        (x >= half, x + half <= t)
+                    };
                     let (across, along) = if horizontal { (vq, q) } else { (q, vq) };
                     if before {
                         e = e.max(err[m - across - along]).max(err[m - across + along]);
@@ -127,8 +151,16 @@ fn error_pyramid(h: &[f32], grid: usize) -> Vec<f32> {
         for (j, y) in (half..t).step_by(s).enumerate() {
             for (i, x) in (half..t).step_by(s).enumerate() {
                 let m = y * grid + x;
-                let e = if (i + j) % 2 == 0 { interp(m - vh - half, m + vh + half, m) } else { interp(m - vh + half, m + vh - half, m) };
-                err[m] = e.max(err[m - half]).max(err[m + half]).max(err[m - vh]).max(err[m + vh]);
+                let e = if (i + j) % 2 == 0 {
+                    interp(m - vh - half, m + vh + half, m)
+                } else {
+                    interp(m - vh + half, m + vh - half, m)
+                };
+                err[m] = e
+                    .max(err[m - half])
+                    .max(err[m + half])
+                    .max(err[m - vh])
+                    .max(err[m + vh]);
             }
         }
         s *= 2;
@@ -144,17 +176,32 @@ fn zigzag(v: i32) -> u16 {
 /// Mesh a corner-aligned `grid × grid` height lattice covering geographic `bounds`
 /// (`[west, south, east, north]` degrees, row 0 = north) and encode a Quantized-Mesh 1.0 tile
 /// (no extensions). Returns `None` when the grid is invalid or entirely nodata.
-pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max_error: f32) -> Option<Vec<u8>> {
+pub fn encode_quantized_mesh(
+    heights: &[f32],
+    grid: usize,
+    bounds: [f64; 4],
+    max_error: f32,
+) -> Option<Vec<u8>> {
     let martini = Martini::new(heights, grid)?;
     let [w, s, e, n] = bounds;
-    let min_depth = if (e - w).abs() >= WIDE_TILE_DEG || (n - s).abs() >= WIDE_TILE_DEG { WIDE_TILE_MIN_DEPTH } else { 0 };
-    let RtinMesh { verts, tris, vertex_of } = martini.mesh(max_error.max(0.0), min_depth);
+    let min_depth = if (e - w).abs() >= WIDE_TILE_DEG || (n - s).abs() >= WIDE_TILE_DEG {
+        WIDE_TILE_MIN_DEPTH
+    } else {
+        0
+    };
+    let RtinMesh {
+        verts,
+        tris,
+        vertex_of,
+    } = martini.mesh(max_error.max(0.0), min_depth);
     let h = &martini.heights;
     // Header range covers the whole sampled lattice, so simplified-away peaks still count.
     let (min_h, max_h) = heights
         .iter()
         .filter(|v| v.is_finite())
-        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
+            (lo.min(v), hi.max(v))
+        });
     let span = f64::from(max_h) - f64::from(min_h);
     let ell = Ellipsoid::WGS84;
     // Quantized u (v) and the longitude (latitude) trigonometry depend only on the column (row).
@@ -163,13 +210,19 @@ pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max
     let cols: Vec<(i32, (f64, f64))> = (0..grid)
         .map(|c| {
             let u = q_of(c) as i32;
-            (u, (w + (e - w) * f64::from(u) / QMAX).to_radians().sin_cos())
+            (
+                u,
+                (w + (e - w) * f64::from(u) / QMAX).to_radians().sin_cos(),
+            )
         })
         .collect();
     let rows: Vec<(i32, (f64, f64))> = (0..grid)
         .map(|r| {
             let v = (QMAX - q_of(r)) as i32;
-            (v, (s + (n - s) * f64::from(v) / QMAX).to_radians().sin_cos())
+            (
+                v,
+                (s + (n - s) * f64::from(v) / QMAX).to_radians().sin_cos(),
+            )
         })
         .collect();
     let (uvh, ecef): (Vec<[i32; 3]>, Vec<[f64; 3]>) = verts
@@ -178,21 +231,40 @@ pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max
             let g = g as usize;
             let ((u, lon), (v, lat)) = (cols[g % grid], rows[g / grid]);
             let height = f64::from(h[g]);
-            let hq = if span > 0.0 { ((height - f64::from(min_h)) / span * QMAX).round().clamp(0.0, QMAX) as i32 } else { 0 };
+            let hq = if span > 0.0 {
+                ((height - f64::from(min_h)) / span * QMAX)
+                    .round()
+                    .clamp(0.0, QMAX) as i32
+            } else {
+                0
+            };
             ([u, v, hq], ell.geodetic_sin_cos_to_ecef(lat, lon, height))
         })
         .unzip();
-    let center = ell.geodetic_to_ecef((w + e) * 0.5, (s + n) * 0.5, (f64::from(min_h) + f64::from(max_h)) * 0.5);
+    let center = ell.geodetic_to_ecef(
+        (w + e) * 0.5,
+        (s + n) * 0.5,
+        (f64::from(min_h) + f64::from(max_h)) * 0.5,
+    );
     let radius = ecef
         .iter()
-        .map(|p| ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)).sqrt())
+        .map(|p| {
+            ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2))
+                .sqrt()
+        })
         .fold(0.0, f64::max);
-    let occlusion = ell.horizon_occlusion_point(&ecef, center).unwrap_or_else(|| fallback_occlusion_point(&ell, center, radius));
+    let occlusion = ell
+        .horizon_occlusion_point(&ecef, center)
+        .unwrap_or_else(|| fallback_occlusion_point(&ell, center, radius));
 
     let nv = verts.len();
     let wide = nv > 65536;
-    let mut out = Vec::with_capacity(88 + 4 + nv * 6 + 8 + tris.len() * 3 * if wide { 4 } else { 2 } + 64);
-    let f64s = |out: &mut Vec<u8>, xs: &[f64]| xs.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+    let mut out =
+        Vec::with_capacity(88 + 4 + nv * 6 + 8 + tris.len() * 3 * if wide { 4 } else { 2 } + 64);
+    let f64s = |out: &mut Vec<u8>, xs: &[f64]| {
+        xs.iter()
+            .for_each(|x| out.extend_from_slice(&x.to_le_bytes()))
+    };
     f64s(&mut out, &center);
     out.extend_from_slice(&min_h.to_le_bytes());
     out.extend_from_slice(&max_h.to_le_bytes());
@@ -213,7 +285,11 @@ pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max
         out.push(0);
     }
     let put = |out: &mut Vec<u8>, i: u32| {
-        if wide { out.extend_from_slice(&i.to_le_bytes()) } else { out.extend_from_slice(&(i as u16).to_le_bytes()) }
+        if wide {
+            out.extend_from_slice(&i.to_le_bytes())
+        } else {
+            out.extend_from_slice(&(i as u16).to_le_bytes())
+        }
     };
     out.extend_from_slice(&(tris.len() as u32).to_le_bytes());
     let mut highest = 0u32;
@@ -227,8 +303,10 @@ pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max
     // Edges: west N→S, south W→E, east S→N, north E→W, walked along the lattice in that order.
     let (gi, last) = (grid as isize, grid * grid - 1);
     for (start, stride) in [(0, gi), (last + 1 - grid, 1), (last, -gi), (grid - 1, -1)] {
-        let ids: Vec<u32> =
-            (0..gi).map(|k| vertex_of[(start as isize + k * stride) as usize]).filter(|&i| i != u32::MAX).collect();
+        let ids: Vec<u32> = (0..gi)
+            .map(|k| vertex_of[(start as isize + k * stride) as usize])
+            .filter(|&i| i != u32::MAX)
+            .collect();
         out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
         ids.into_iter().for_each(|i| put(&mut out, i));
     }
@@ -243,12 +321,20 @@ pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max
 /// cull the tile everywhere). Instead return a point on the centre ray outside the bounding sphere
 /// in ellipsoid-scaled space, or the scaled centre itself when it is already not inside the ellipsoid.
 fn fallback_occlusion_point(ell: &Ellipsoid, center: [f64; 3], radius: f64) -> [f64; 3] {
-    let cs = [center[0] / ell.a, center[1] / ell.a, center[2] / ell.b()];
+    let cs = [
+        center[0] / ell.a(),
+        center[1] / ell.a(),
+        center[2] / ell.b(),
+    ];
     let len = (cs[0] * cs[0] + cs[1] * cs[1] + cs[2] * cs[2]).sqrt();
     if len >= 1.0 {
         return cs;
     }
-    let dir = if len > 0.0 && len.is_finite() { cs.map(|c| c / len) } else { [1.0, 0.0, 0.0] };
+    let dir = if len > 0.0 && len.is_finite() {
+        cs.map(|c| c / len)
+    } else {
+        [1.0, 0.0, 0.0]
+    };
     let r_scaled = radius / ell.b();
     dir.map(|d| d * (1.0 + r_scaled))
 }
@@ -299,7 +385,13 @@ pub(crate) fn decode_quantized_mesh(b: &[u8]) -> DecodedMesh {
     while !p.is_multiple_of(if wide { 4 } else { 2 }) {
         *p += 1;
     }
-    let idx = |p: &mut usize| if wide { u32::from_le_bytes(rd(b, p)) } else { u32::from(u16::from_le_bytes(rd(b, p))) };
+    let idx = |p: &mut usize| {
+        if wide {
+            u32::from_le_bytes(rd(b, p))
+        } else {
+            u32::from(u16::from_le_bytes(rd(b, p)))
+        }
+    };
     let nt = u32::from_le_bytes(rd(b, p)) as usize;
     let mut highest = 0u32;
     let mut tris = vec![[0u32; 3]; nt];
@@ -316,7 +408,14 @@ pub(crate) fn decode_quantized_mesh(b: &[u8]) -> DecodedMesh {
         *e = (0..n).map(|_| idx(p)).collect();
     }
     assert_eq!(*p, b.len(), "trailing bytes");
-    DecodedMesh { header, min_h, max_h, uvh, tris, edges }
+    DecodedMesh {
+        header,
+        min_h,
+        max_h,
+        uvh,
+        tris,
+        edges,
+    }
 }
 
 #[cfg(test)]
@@ -328,20 +427,40 @@ mod tests {
     fn check(bytes: &[u8], heights: &[f32], grid: usize, max_err: f32) -> DecodedMesh {
         let d = decode_quantized_mesh(bytes);
         assert!(d.header.iter().all(|v| v.is_finite()));
-        assert!(d.header[7..].iter().any(|&v| v != 0.0), "occlusion point present");
+        assert!(
+            d.header[7..].iter().any(|&v| v != 0.0),
+            "occlusion point present"
+        );
         let span = f64::from(d.max_h - d.min_h);
         let height = |v: &[u16; 3]| f64::from(d.min_h) + f64::from(v[2]) / QMAX * span;
         // CCW winding.
         for t in &d.tris {
             let [a, b, c] = t.map(|i| d.uvh[i as usize].map(i64::from));
-            assert!((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0, "CCW");
+            assert!(
+                (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > 0,
+                "CCW"
+            );
         }
         // Edges: correct side and ordering.
-        let side = [(0usize, 0u16, false), (1, 0, true), (0, 32767, true), (1, 32767, false)];
+        let side = [
+            (0usize, 0u16, false),
+            (1, 0, true),
+            (0, 32767, true),
+            (1, 32767, false),
+        ];
         for (e, (axis, val, asc)) in d.edges.iter().zip(side) {
             assert!(e.len() >= 2);
-            let other: Vec<u16> = e.iter().map(|&i| d.uvh[i as usize]).inspect(|v| assert_eq!(v[axis], val)).map(|v| v[1 - axis]).collect();
-            assert!(other.windows(2).all(|w| if asc { w[0] < w[1] } else { w[0] > w[1] }));
+            let other: Vec<u16> = e
+                .iter()
+                .map(|&i| d.uvh[i as usize])
+                .inspect(|v| assert_eq!(v[axis], val))
+                .map(|v| v[1 - axis])
+                .collect();
+            assert!(
+                other
+                    .windows(2)
+                    .all(|w| if asc { w[0] < w[1] } else { w[0] > w[1] })
+            );
         }
         // Every lattice point lies within max_error (+ quantisation) of the mesh surface.
         let m = (grid - 1) as f64;
@@ -357,7 +476,8 @@ mod tests {
                     let l1 = ((y2 - y3) * (u - x3) + (x3 - x2) * (v - y3)) / den;
                     let l2 = ((y3 - y1) * (u - x3) + (x1 - x3) * (v - y3)) / den;
                     let l3 = 1.0 - l1 - l2;
-                    (l1 >= -1e-9 && l2 >= -1e-9 && l3 >= -1e-9).then(|| l1 * height(&a) + l2 * height(&b) + l3 * height(&c))
+                    (l1 >= -1e-9 && l2 >= -1e-9 && l3 >= -1e-9)
+                        .then(|| l1 * height(&a) + l2 * height(&b) + l3 * height(&c))
                 });
                 let z = z.expect("lattice point covered");
                 let err = (z - f64::from(heights[row * grid + col])).abs();
@@ -368,7 +488,9 @@ mod tests {
     }
 
     fn grid_of(n: usize, f: impl Fn(f32, f32) -> f32) -> Vec<f32> {
-        (0..n * n).map(|i| f((i % n) as f32, (i / n) as f32)).collect()
+        (0..n * n)
+            .map(|i| f((i % n) as f32, (i / n) as f32))
+            .collect()
     }
 
     #[test]
@@ -388,14 +510,18 @@ mod tests {
 
     #[test]
     fn mountain_respects_max_error() {
-        let h = grid_of(65, |x, y| 2000.0 * (-((x - 30.0).powi(2) + (y - 36.0).powi(2)) / 200.0).exp());
+        let h = grid_of(65, |x, y| {
+            2000.0 * (-((x - 30.0).powi(2) + (y - 36.0).powi(2)) / 200.0).exp()
+        });
         let d = check(&encode_quantized_mesh(&h, 65, B, 1.0).unwrap(), &h, 65, 1.0);
         assert!(d.tris.len() > 2 && d.tris.len() < 64 * 64 * 2);
     }
 
     #[test]
     fn lossless_257_uses_u32_indices() {
-        let h = grid_of(257, |x, y| ((x * 12.9898 + y * 78.233).sin() * 43758.547).fract() * 50.0 + 1.0);
+        let h = grid_of(257, |x, y| {
+            ((x * 12.9898 + y * 78.233).sin() * 43758.547).fract() * 50.0 + 1.0
+        });
         let bytes = encode_quantized_mesh(&h, 257, B, 0.0).unwrap();
         let d = decode_quantized_mesh(&bytes);
         assert_eq!(d.uvh.len(), 257 * 257);
@@ -406,15 +532,33 @@ mod tests {
     #[test]
     fn flat_world_root_tile_is_subdivided() {
         let h = vec![0.0; 65 * 65];
-        let d = check(&encode_quantized_mesh(&h, 65, [-180.0, -90.0, 0.0, 90.0], 1.0).unwrap(), &h, 65, 1.0);
+        let d = check(
+            &encode_quantized_mesh(&h, 65, [-180.0, -90.0, 0.0, 90.0], 1.0).unwrap(),
+            &h,
+            65,
+            1.0,
+        );
         assert!(d.uvh.len() > 4);
         assert_eq!(d.tris.len(), 32);
         let ell = Ellipsoid::WGS84;
-        let p = |v: &[u16; 3]| ell.geodetic_to_ecef(-180.0 + 180.0 * f64::from(v[0]) / QMAX, -90.0 + 180.0 * f64::from(v[1]) / QMAX, 0.0);
+        let p = |v: &[u16; 3]| {
+            ell.geodetic_to_ecef(
+                -180.0 + 180.0 * f64::from(v[0]) / QMAX,
+                -90.0 + 180.0 * f64::from(v[1]) / QMAX,
+                0.0,
+            )
+        };
         let area = |t: &[u32; 3]| {
             let [a, b, c] = t.map(|i| p(&d.uvh[i as usize]));
-            let (u, v) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
-            let x = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let (u, v) = (
+                [0, 1, 2].map(|k| b[k] - a[k]),
+                [0, 1, 2].map(|k| c[k] - a[k]),
+            );
+            let x = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
             (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt() * 0.5
         };
         // Pole-row triangles may have a collapsed edge; the remaining triangles must not.
@@ -439,7 +583,11 @@ mod tests {
         let tile = grid - 1;
         let coords = |i: usize| {
             let mut id = i + 2;
-            let (mut a, mut b, mut c) = if id & 1 == 1 { ((0, 0), (tile, tile), (tile, 0)) } else { ((tile, tile), (0, 0), (0, tile)) };
+            let (mut a, mut b, mut c) = if id & 1 == 1 {
+                ((0, 0), (tile, tile), (tile, 0))
+            } else {
+                ((tile, tile), (0, 0), (0, tile))
+            };
             loop {
                 id >>= 1;
                 if id <= 1 {
@@ -454,9 +602,12 @@ mod tests {
         for i in (0..num_tri).rev() {
             let ((ax, ay), (bx, by), (cx, cy)) = coords(i);
             let mid = ((ay + by) >> 1) * grid + ((ax + bx) >> 1);
-            let mut e = errors[mid].max(((h[ay * grid + ax] + h[by * grid + bx]) * 0.5 - h[mid]).abs());
+            let mut e =
+                errors[mid].max(((h[ay * grid + ax] + h[by * grid + bx]) * 0.5 - h[mid]).abs());
             if i < num_tri - tile * tile {
-                e = e.max(errors[((ay + cy) >> 1) * grid + ((ax + cx) >> 1)]).max(errors[((by + cy) >> 1) * grid + ((bx + cx) >> 1)]);
+                e = e
+                    .max(errors[((ay + cy) >> 1) * grid + ((ax + cx) >> 1)])
+                    .max(errors[((by + cy) >> 1) * grid + ((bx + cx) >> 1)]);
             }
             errors[mid] = e;
         }
@@ -466,9 +617,18 @@ mod tests {
     #[test]
     fn lattice_error_pyramid_matches_per_triangle_walk() {
         for grid in [3, 5, 9, 17, 33, 65, 129, 257] {
-            let h = grid_of(grid, |x, y| ((x * 12.9898 + y * 78.233).sin() * 43758.547).fract() * 900.0 + 3.0 * x - y);
+            let h = grid_of(grid, |x, y| {
+                ((x * 12.9898 + y * 78.233).sin() * 43758.547).fract() * 900.0 + 3.0 * x - y
+            });
             let errors = Martini::new(&h, grid).unwrap().errors;
-            assert_eq!(errors.iter().map(|e| e.to_bits()).collect::<Vec<_>>(), reference_errors(&h, grid).iter().map(|e| e.to_bits()).collect::<Vec<_>>(), "grid {grid}");
+            assert_eq!(
+                errors.iter().map(|e| e.to_bits()).collect::<Vec<_>>(),
+                reference_errors(&h, grid)
+                    .iter()
+                    .map(|e| e.to_bits())
+                    .collect::<Vec<_>>(),
+                "grid {grid}"
+            );
         }
     }
 

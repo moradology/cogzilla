@@ -13,7 +13,7 @@ use crate::TmsError;
 ///   `[21°, 33°) -> 32635`, `[33°, 42°) -> 32637`.
 /// - Standard WGS84 UTM zones `1..=60` (`lon = +180°` clamped to zone `60`):
 ///   `32600 + zone` for `lat >= 0°` and `32700 + zone` for `lat < 0°`.
-pub fn auto_utm_epsg(lon: f64, lat: f64) -> Result<u16, TmsError> {
+pub fn auto_utm_epsg(lon: f64, lat: f64) -> Result<u32, TmsError> {
     if !lat.is_finite() || lat.abs() > 90.0 {
         return Err(TmsError::InvalidCoord { lon, lat });
     }
@@ -49,7 +49,7 @@ pub fn auto_utm_epsg(lon: f64, lat: f64) -> Result<u16, TmsError> {
         }
     }
 
-    let zone = ((lon_norm.floor() as i32 + 180) / 6 + 1).min(60) as u16;
+    let zone = ((lon_norm.floor() as i32 + 180) / 6 + 1).min(60) as u32;
     if lat >= 0.0 {
         Ok(32600 + zone)
     } else {

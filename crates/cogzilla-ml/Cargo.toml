@@ -28,7 +28,7 @@ gpu = ["cogzilla-tiler/gpu"]
 
 [dependencies]
 cogzilla-tiler = { workspace = true, features = ["native-io", "full-codecs", "zarr", "mosaic", "zones", "parquet", "zonal", "vector", "expr-vm", "writer"] }
-mini-parquet.workspace = true
+mini-parquet = { workspace = true, features = ["writer"] }
 cogzilla-tiff = { workspace = true, features = ["writer"] }
 bytes.workspace = true
 clap.workspace = true
@@ -39,6 +39,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+cogzilla-catalog = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

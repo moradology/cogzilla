@@ -160,8 +160,8 @@ fn project_bounds_to_crs_preserves_exact_native_bounds_and_avoids_wgs84_inflatio
     ];
 
     for &(native_epsg, native_bounds, other_epsg) in cases {
-        let native_crs = CrsModel::from_epsg(native_epsg).unwrap();
-        let wgs84_bounds = native_crs.wgs84_bounds_of_bbox(native_bounds).unwrap();
+        let native_crs = CrsModel::from_epsg(u32::from(native_epsg)).unwrap();
+        let wgs84_bounds = native_crs.transformer_to(&cogzilla_proj::CrsModel::WGS84).bounds(cogzilla_proj::Bounds::from_array(native_bounds)).ok().map(cogzilla_proj::Bounds::to_array).unwrap();
 
         // 1. Requesting the dataset's native CRS returns exact native bounds (0.0 excess).
         let exact = project_bounds_to_crs(
@@ -193,7 +193,7 @@ fn project_bounds_to_crs_preserves_exact_native_bounds_and_avoids_wgs84_inflatio
         assert_eq!(exact_no_epsg, native_bounds);
 
         // 3. Requesting another projected CRS transforms the native footprint directly.
-        let other_crs = CrsModel::from_epsg(other_epsg).unwrap();
+        let other_crs = CrsModel::from_epsg(u32::from(other_epsg)).unwrap();
         let direct = project_bounds_to_crs(
             wgs84_bounds,
             Some((&native_crs, Some(native_epsg), native_bounds)),
@@ -201,24 +201,24 @@ fn project_bounds_to_crs_preserves_exact_native_bounds_and_avoids_wgs84_inflatio
             other_epsg,
         )
         .unwrap();
-        let expected = native_crs.transform_bbox(&other_crs, native_bounds).unwrap();
+        let expected = native_crs.transformer_to(&other_crs).bounds(cogzilla_proj::Bounds::from_array(native_bounds)).ok().map(cogzilla_proj::Bounds::to_array).unwrap();
         assert_eq!(direct, expected, "EPSG:{native_epsg} -> EPSG:{other_epsg} must match direct transform_bbox");
 
         // WebMercator also transforms directly from native footprint.
         let merc = project_bounds_to_crs(
             wgs84_bounds,
             Some((&native_crs, Some(native_epsg), native_bounds)),
-            &CrsModel::Epsg3857,
+            &CrsModel::WEB_MERCATOR,
             3857,
         )
         .unwrap();
-        assert_eq!(merc, native_crs.transform_bbox(&CrsModel::Epsg3857, native_bounds).unwrap());
+        assert_eq!(merc, native_crs.transformer_to(&CrsModel::WEB_MERCATOR).bounds(cogzilla_proj::Bounds::from_array(native_bounds)).ok().map(cogzilla_proj::Bounds::to_array).unwrap());
 
         // 4. Requesting WGS84 (EPSG:4326) returns the WGS84 bounds cleanly.
         let as_wgs84 = project_bounds_to_crs(
             wgs84_bounds,
             Some((&native_crs, Some(native_epsg), native_bounds)),
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             4326,
         )
         .unwrap();

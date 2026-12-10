@@ -186,7 +186,8 @@ fn encode_png_libdeflate(
     let data_start = dst.len();
     dst.resize(data_start + bound, 0);
 
-    #[allow(clippy::expect_used)] // invariant: dst slice length equals compressor.zlib_compress_bound(filtered.len())
+    #[allow(clippy::expect_used)]
+    // invariant: dst slice length equals compressor.zlib_compress_bound(filtered.len())
     let written = compressor
         .zlib_compress(filtered, &mut dst[data_start..data_start + bound])
         .expect("invariant: libdeflate zlib_compress_bound guarantees sufficient space");
@@ -212,7 +213,13 @@ fn encode_png_direct_into(
     {
         PNG_TLS.with(|cell| {
             if let Ok(mut state) = cell.try_borrow_mut() {
-                encode_png_libdeflate(&mut state.compressor, header_len, filtered, out, write_headers);
+                encode_png_libdeflate(
+                    &mut state.compressor,
+                    header_len,
+                    filtered,
+                    out,
+                    write_headers,
+                );
             } else {
                 let mut fallback = Compressor::new(CompressionLvl::new(1).unwrap_or_default());
                 encode_png_libdeflate(&mut fallback, header_len, filtered, out, write_headers);
@@ -242,7 +249,10 @@ fn encode_png_direct_into(
         out.extend_from_slice(&crc.to_be_bytes());
         out.extend_from_slice(&PNG_IEND);
     }
-    #[cfg(not(any(all(feature = "c-codecs", not(target_arch = "wasm32")), target_arch = "wasm32")))]
+    #[cfg(not(any(
+        all(feature = "c-codecs", not(target_arch = "wasm32")),
+        target_arch = "wasm32"
+    )))]
     {
         use std::io::Write;
         let needed = header_len + 8 + filtered.len() + 64 + 4 + PNG_IEND.len();
@@ -310,7 +320,10 @@ fn encode_png_direct(
     {
         PNG_TLS.with(|cell| {
             let mut state = cell.borrow_mut();
-            let PngTlsState { compressor, scratch } = &mut *state;
+            let PngTlsState {
+                compressor,
+                scratch,
+            } = &mut *state;
             encode_png_libdeflate(compressor, header_len, filtered, scratch, write_headers);
             let bytes = Bytes::copy_from_slice(scratch);
             scratch.clear();
@@ -324,7 +337,10 @@ fn encode_png_direct(
     {
         encode_png_pooled(header_len, filtered, write_headers)
     }
-    #[cfg(not(any(all(feature = "c-codecs", not(target_arch = "wasm32")), target_arch = "wasm32")))]
+    #[cfg(not(any(
+        all(feature = "c-codecs", not(target_arch = "wasm32")),
+        target_arch = "wasm32"
+    )))]
     {
         let mut out = Vec::new();
         encode_png_direct_into(header_len, filtered, &mut out, write_headers);
@@ -594,16 +610,76 @@ fn filter_sub_row<const BPP: usize, const SHIFT: i32>(src: &[u8], dst_filtered: 
                 let cur = v128_load(src.as_ptr().add(i) as *const v128);
                 let left = match BPP {
                     1 => i8x16_shuffle::<
-                        15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+                        15,
+                        16,
+                        17,
+                        18,
+                        19,
+                        20,
+                        21,
+                        22,
+                        23,
+                        24,
+                        25,
+                        26,
+                        27,
+                        28,
+                        29,
+                        30,
                     >(prev, cur),
                     2 => i8x16_shuffle::<
-                        14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+                        14,
+                        15,
+                        16,
+                        17,
+                        18,
+                        19,
+                        20,
+                        21,
+                        22,
+                        23,
+                        24,
+                        25,
+                        26,
+                        27,
+                        28,
+                        29,
                     >(prev, cur),
                     3 => i8x16_shuffle::<
-                        13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+                        13,
+                        14,
+                        15,
+                        16,
+                        17,
+                        18,
+                        19,
+                        20,
+                        21,
+                        22,
+                        23,
+                        24,
+                        25,
+                        26,
+                        27,
+                        28,
                     >(prev, cur),
                     4 => i8x16_shuffle::<
-                        12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+                        12,
+                        13,
+                        14,
+                        15,
+                        16,
+                        17,
+                        18,
+                        19,
+                        20,
+                        21,
+                        22,
+                        23,
+                        24,
+                        25,
+                        26,
+                        27,
                     >(prev, cur),
                     _ => unreachable!(),
                 };
@@ -726,7 +802,13 @@ pub fn encode_filtered_png(width: u32, height: u32, color_type: u8, filtered: &[
 
 /// [`encode_filtered_png`] for samples of `bit_depth` bits: 8, or 16 with each sample
 /// big-endian as PNG has them. The scanlines are filtered already, a filter byte before each.
-pub fn encode_filtered_png_depth(width: u32, height: u32, color_type: u8, bit_depth: u8, filtered: &[u8]) -> Bytes {
+pub fn encode_filtered_png_depth(
+    width: u32,
+    height: u32,
+    color_type: u8,
+    bit_depth: u8,
+    filtered: &[u8],
+) -> Bytes {
     let ihdr = build_ihdr(width, height, bit_depth, color_type);
     encode_png_direct(PNG_SIG.len() + 25, filtered, |out| {
         write_chunk(out, *b"IHDR", &ihdr);
@@ -839,17 +921,34 @@ mod scratch_reuse_tests {
         let orig_cap = out.capacity();
 
         let rgba_filtered: Vec<u8> = (0usize..(256 * (1 + 256 * 4)))
-            .map(|i| if i % (1 + 256 * 4) == 0 { 1 } else { (i.wrapping_mul(37) & 0xFF) as u8 })
+            .map(|i| {
+                if i % (1 + 256 * 4) == 0 {
+                    1
+                } else {
+                    (i.wrapping_mul(37) & 0xFF) as u8
+                }
+            })
             .collect();
         encode_filtered_png_into(256, 256, 6, &rgba_filtered, &mut out);
-        assert_eq!(out.as_slice(), encode_filtered_png(256, 256, 6, &rgba_filtered).as_ref());
+        assert_eq!(
+            out.as_slice(),
+            encode_filtered_png(256, 256, 6, &rgba_filtered).as_ref()
+        );
         assert_eq!(out.as_ptr(), orig_ptr);
         assert_eq!(out.capacity(), orig_cap);
 
         let idx_filtered: Vec<u8> = (0usize..(256 * (1 + 256)))
-            .map(|i| if i % (1 + 256) == 0 { 1 } else { (i.wrapping_mul(19) & 0xFF) as u8 })
+            .map(|i| {
+                if i % (1 + 256) == 0 {
+                    1
+                } else {
+                    (i.wrapping_mul(19) & 0xFF) as u8
+                }
+            })
             .collect();
-        let plte: Vec<u8> = (0..256).flat_map(|i| [i as u8, (255 - i) as u8, (i / 2) as u8]).collect();
+        let plte: Vec<u8> = (0..256)
+            .flat_map(|i| [i as u8, (255 - i) as u8, (i / 2) as u8])
+            .collect();
         encode_indexed_png_into(256, 256, &plte, Some(&[0u8]), &idx_filtered, &mut out);
         assert_eq!(
             out.as_slice(),
@@ -859,7 +958,13 @@ mod scratch_reuse_tests {
         assert_eq!(out.capacity(), orig_cap);
 
         let gray16_filtered: Vec<u8> = (0..(32 * (1 + 32 * 2)))
-            .map(|i| if i % (1 + 32 * 2) == 0 { 0 } else { (i & 0xFF) as u8 })
+            .map(|i| {
+                if i % (1 + 32 * 2) == 0 {
+                    0
+                } else {
+                    (i & 0xFF) as u8
+                }
+            })
             .collect();
         encode_filtered_png_depth_into(32, 32, 0, 16, &gray16_filtered, &mut out);
         assert_eq!(
@@ -948,27 +1053,27 @@ mod scratch_reuse_tests {
             .collect();
         let trns = [0u8, 128u8, 255u8];
 
-        let build_ref = |header_len: usize,
-                         payload: &[u8],
-                         write_headers: &dyn Fn(&mut Vec<u8>)|
-         -> Vec<u8> {
-            let mut out = Vec::with_capacity(stored_png_exact_len(header_len, payload.len()));
-            out.extend_from_slice(&PNG_SIG);
-            write_headers(&mut out);
-            let idat_hdr = out.len();
-            out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
-            let data_start = out.len();
-            write_zlib_stored(&mut out, payload);
-            let written = out.len() - data_start;
-            out[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
-            let crc = crc32fast::hash(&out[idat_hdr + 4..data_start + written]);
-            out.extend_from_slice(&crc.to_be_bytes());
-            out.extend_from_slice(&PNG_IEND);
-            out
-        };
+        let build_ref =
+            |header_len: usize, payload: &[u8], write_headers: &dyn Fn(&mut Vec<u8>)| -> Vec<u8> {
+                let mut out = Vec::with_capacity(stored_png_exact_len(header_len, payload.len()));
+                out.extend_from_slice(&PNG_SIG);
+                write_headers(&mut out);
+                let idat_hdr = out.len();
+                out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
+                let data_start = out.len();
+                write_zlib_stored(&mut out, payload);
+                let written = out.len() - data_start;
+                out[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
+                let crc = crc32fast::hash(&out[idat_hdr + 4..data_start + written]);
+                out.extend_from_slice(&crc.to_be_bytes());
+                out.extend_from_slice(&PNG_IEND);
+                out
+            };
 
         // Boundary lengths across stored-block (65,535) and Adler-32 (5,552) chunk boundaries.
-        for &len in &[0usize, 1, 2, 5_552, 5_553, 65_534, 65_535, 65_536, 131_070, 131_071, 262_400] {
+        for &len in &[
+            0usize, 1, 2, 5_552, 5_553, 65_534, 65_535, 65_536, 131_070, 131_071, 262_400,
+        ] {
             let payload: Vec<u8> = (0..len)
                 .map(|i| ((i.wrapping_mul(97) ^ (i >> 7) ^ 0xA5) & 0xFF) as u8)
                 .collect();
@@ -996,7 +1101,8 @@ mod scratch_reuse_tests {
                 scratch.resize(len, 0);
             }
             scratch[..len].copy_from_slice(&payload);
-            let pooled_ptr_before = (len >= MIN_POOLED_PNG_CAP_BYTES && scratch.capacity() >= RGBA_TILE_PNG_CAP_BYTES)
+            let pooled_ptr_before = (len >= MIN_POOLED_PNG_CAP_BYTES
+                && scratch.capacity() >= RGBA_TILE_PNG_CAP_BYTES)
                 .then_some(scratch.as_ptr());
             let bytes = encode_png_stored_from_scratch(
                 &idx_ihdr,
@@ -1004,9 +1110,17 @@ mod scratch_reuse_tests {
                 &mut scratch,
                 len,
             );
-            assert_eq!(bytes.as_ref(), expected_idx.as_slice(), "PLTE+tRNS mismatch at len={len}");
+            assert_eq!(
+                bytes.as_ref(),
+                expected_idx.as_slice(),
+                "PLTE+tRNS mismatch at len={len}"
+            );
             if let Some(prev_ptr) = pooled_ptr_before {
-                assert_eq!(bytes.as_ptr(), prev_ptr, "must frame in-place without realloc at len={len}");
+                assert_eq!(
+                    bytes.as_ptr(),
+                    prev_ptr,
+                    "must frame in-place without realloc at len={len}"
+                );
             }
             drop(bytes);
         }
@@ -1058,19 +1172,35 @@ mod filter_sub_tests {
                 let mut avx = vec![0xDDu8; len];
                 // SAFETY: AVX2 availability verified above; `avx.len() == src.len()`.
                 unsafe { filter_sub_avx2::<1, 15>(&src, &mut avx) };
-                assert_eq!(&avx, &filter_sub_scalar::<1>(&src)[1..], "avx2 bpp=1 len={len}");
+                assert_eq!(
+                    &avx,
+                    &filter_sub_scalar::<1>(&src)[1..],
+                    "avx2 bpp=1 len={len}"
+                );
 
                 avx.fill(0xDD);
                 unsafe { filter_sub_avx2::<2, 14>(&src, &mut avx) };
-                assert_eq!(&avx, &filter_sub_scalar::<2>(&src)[1..], "avx2 bpp=2 len={len}");
+                assert_eq!(
+                    &avx,
+                    &filter_sub_scalar::<2>(&src)[1..],
+                    "avx2 bpp=2 len={len}"
+                );
 
                 avx.fill(0xDD);
                 unsafe { filter_sub_avx2::<3, 13>(&src, &mut avx) };
-                assert_eq!(&avx, &filter_sub_scalar::<3>(&src)[1..], "avx2 bpp=3 len={len}");
+                assert_eq!(
+                    &avx,
+                    &filter_sub_scalar::<3>(&src)[1..],
+                    "avx2 bpp=3 len={len}"
+                );
 
                 avx.fill(0xDD);
                 unsafe { filter_sub_avx2::<4, 12>(&src, &mut avx) };
-                assert_eq!(&avx, &filter_sub_scalar::<4>(&src)[1..], "avx2 bpp=4 len={len}");
+                assert_eq!(
+                    &avx,
+                    &filter_sub_scalar::<4>(&src)[1..],
+                    "avx2 bpp=4 len={len}"
+                );
             }
         }
     }

@@ -838,7 +838,7 @@ fn estimate_fallback_scale(
     let cx = 0.5 * (min_x + max_x);
     let cy = 0.5 * (min_y + max_y);
     let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
+        *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
     let project = |dx: f64, dy: f64| -> Option<(f64, f64)> {
         let (sx, sy) = if same_3857 || same_geo {
@@ -900,7 +900,7 @@ fn rectilinear_footprints(p: &ZarrRectCoordsParams<'_>, layout: WindowLayout) ->
     let x_edges = (0..=layout.sampled_w()).map(|i| {
         let x = edge(x0, dx, i);
         if same {
-            let x = if (rect.x.min_val..=rect.x.max_val).contains(&x) { x } else { lon_domain.wrap_lon_into_domain(x) };
+            let x = if (rect.x.min_val..=rect.x.max_val).contains(&x) { x } else { lon_domain.wrap(x) };
             rect.x.coord_to_pixel(x)
         } else {
             super::grid::map_separable_x_val(p.geo, p.dst_crs, x).unwrap_or(f64::NAN)

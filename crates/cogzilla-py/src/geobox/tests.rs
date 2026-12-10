@@ -53,22 +53,22 @@ fn parse_crs_valid_forms_and_rejects_invalid() {
     Python::initialize();
     Python::attach(|py| {
         let (m4326, e4326) = parse_crs_with_epsg("EPSG:4326").unwrap();
-        assert_eq!(m4326, CrsModel::Geographic);
+        assert_eq!(m4326, CrsModel::WGS84);
         assert_eq!(e4326, Some(4326));
 
         let (m3857, e3857) = parse_crs_with_epsg("  epsg:3857 ").unwrap();
-        assert_eq!(m3857, CrsModel::Epsg3857);
+        assert_eq!(m3857, CrsModel::WEB_MERCATOR);
         assert_eq!(e3857, Some(3857));
 
         let (m_num, e_num) = parse_crs_with_epsg("4326").unwrap();
-        assert_eq!(m_num, CrsModel::Geographic);
+        assert_eq!(m_num, CrsModel::WGS84);
         assert_eq!(e_num, Some(4326));
 
         let (m_utm, e_utm) = parse_crs_with_epsg("32632").unwrap();
         assert_eq!(e_utm, Some(32632));
-        assert_ne!(m_utm, CrsModel::Geographic);
+        assert_ne!(m_utm, CrsModel::WGS84);
 
-        assert_eq!(parse_crs("OGC:CRS84").unwrap(), CrsModel::Geographic);
+        assert_eq!(parse_crs("OGC:CRS84").unwrap(), CrsModel::WGS84);
 
         for bad in ["", "   ", "EPSG:notanumber", "UNKNOWN:4326", "9999"] {
             let err = parse_crs_with_epsg(bad).expect_err("invalid CRS must fail");

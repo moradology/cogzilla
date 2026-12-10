@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormapLookup, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::histogram::HistDtype;
@@ -146,9 +146,9 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     build_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
     resolve_scene_fmt: impl Fn(&OpenedCog, &RenderStyle, SampleType) -> OutputFormat,
     apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
-    resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
+    resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormapLookup>, TilerError>,
     resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
-    paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
+    paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormapLookup>) -> Result<Vec<u8>, TilerError>,
     wrap_output: impl Fn(Bytes, OutputFormat, bool) -> Bytes,
 ) -> Result<(Bytes, Vec<String>, Vec<String>), TilerError> {
     let probe = crate::work::current_cancel_probe();
@@ -167,7 +167,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let configured = tiler.working_mem_configured;
     let mut eff_fmt: Option<OutputFormat> = None;
     let mut first_bands: Option<RenderStyle> = None;
-    let mut first_lut: Option<CustomColormap> = None;
+    let mut first_lut: Option<CustomColormapLookup> = None;
     let mut first_acc: Option<FirstAccumulator> = None;
     let mut first_alpha_out: Option<Vec<f32>> = None;
     let mut first_used_continuous_alpha = false;
@@ -654,7 +654,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     }
     let scenes = &scenes[..scenes.len().min(64)];
     let method = opts.pixel_selection;
-    let dst_crs = CrsModel::Geographic;
+    let dst_crs = CrsModel::WGS84;
     let mut tracker = SceneErrorTracker::default();
 
     if let Some(mask) = poly_mask
@@ -750,18 +750,21 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 if eff_bbox[2] <= eff_bbox[0] || eff_bbox[3] <= eff_bbox[1] {
                     let (px_dx, px_dy) = if matches!(
                         tiler.get_or_build_crs(&cogs[0]),
-                        Ok(CrsModel::Geographic)
+                        Ok(CrsModel::WGS84)
                     ) && full.pixel_to_crs.a.abs() > 1e-12
                         && full.pixel_to_crs.e.abs() > 1e-12
                     {
                         (full.pixel_to_crs.a.abs(), full.pixel_to_crs.e.abs())
                     } else if let Ok(crs) = tiler.get_or_build_crs(&cogs[0]) {
-                        let b = crs.wgs84_bounds(
-                            &full.pixel_to_crs,
-                            full.gcp_poly.as_deref(),
-                            full.width,
-                            full.height,
-                        );
+                        let b = crs
+                            .wgs84_bounds(
+                                &full.pixel_to_crs,
+                                full.gcp_poly.as_deref(),
+                                full.width,
+                                full.height,
+                            )
+                            .to_unwrapped_bounds()
+                            .to_array();
                         (
                             ((b[2] - b[0]).abs() / full.width.max(1) as f64).max(1e-6),
                             ((b[3] - b[1]).abs() / full.height.max(1) as f64).max(1e-6),
@@ -785,7 +788,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 };
                 let (w, h) = if matches!(
                     tiler.get_or_build_crs(&cogs[0]),
-                    Ok(CrsModel::Geographic)
+                    Ok(CrsModel::WGS84)
                 ) && full.pixel_to_crs.b.abs() < 1e-12
                     && full.pixel_to_crs.d.abs() < 1e-12
                     && full.pixel_to_crs.a.abs() > 1e-12
@@ -1165,7 +1168,7 @@ fn build_empty_mosaic_stats_json(
     method: Selection,
     opts: &MosaicStatsOpts<'_>,
     stats_opts: &StatsOptions,
-    geom_kind: Option<cogzilla_zonal::ZonalGeomKind>,
+    geom_kind: Option<cogzilla_zonal::GeomKind>,
 ) -> Value {
     let out_nb = if method == Selection::Count {
         1

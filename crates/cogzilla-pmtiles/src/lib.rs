@@ -53,7 +53,7 @@
 //!
 //! // Checked range-callback lookup resolves root and leaf directories automatically.
 //! let tile = hdr
-//!     .find_tile(TileCoord { z: 0, x: 0, y: 0 }, |range| {
+//!     .find_tile(TileCoord::new(0, 0, 0), |range| {
 //!         Ok(&archive[range.start as usize..range.end as usize])
 //!     })?
 //!     .expect("tile (0, 0, 0) exists");

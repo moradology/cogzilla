@@ -5,10 +5,8 @@
 //! as the single authoritative DEM algorithm resolver (#848).
 
 use bytes::Bytes;
-use cogzilla_kernel::{
-    BandSource, ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode,
-    SingleBandStyle,
-};
+use cogzilla_kernel::{BandSource, ColormapName, DemAlgorithm, OutputFormat, ResampleMode, SingleBandStyle};
+use crate::ExprProgram;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{ComplexMode, SampleType};
 use cogzilla_zarr::{TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
@@ -103,7 +101,7 @@ pub fn try_build_zarr_render_plan(
             let colormap = if opts.colormap_explicit {
                 opts.colormap
             } else {
-                ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
+                cogzilla_kernel::parse_catalog_name("terrain").unwrap_or(ColormapName::Viridis)
             };
             RenderStyle::Dem {
                 band_1based: 1,
@@ -140,7 +138,7 @@ pub fn try_build_zarr_render_plan(
             let mode = opts.complex_mode.unwrap_or(ComplexMode::Amplitude);
             let rescale = opts.rescale.unwrap_or_else(|| mode.default_rescale());
             let colormap = if !opts.colormap_explicit && mode == ComplexMode::Phase {
-                ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis)
+                cogzilla_kernel::parse_catalog_name("twilight").unwrap_or(ColormapName::Viridis)
             } else {
                 opts.colormap
             };
@@ -557,7 +555,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
             let cmap = if opts.colormap_explicit {
                 opts.colormap
             } else {
-                ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
+                cogzilla_kernel::parse_catalog_name("terrain").unwrap_or(ColormapName::Viridis)
             };
             render_styled(
                 &GpuBboxBands::Dem {

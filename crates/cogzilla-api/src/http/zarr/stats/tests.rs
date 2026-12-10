@@ -10,7 +10,7 @@ fn parse_coord_crs_opt_handles_none_known_epsgs_and_unsupported() {
     assert!(parse_coord_crs_opt(None).unwrap().is_none());
     assert!(matches!(
         parse_coord_crs_opt(Some(4326)).unwrap(),
-        Some(CrsModel::Geographic)
+        Some(CrsModel::WGS84)
     ));
     assert!(parse_coord_crs_opt(Some(3857)).unwrap().is_some());
     assert!(parse_coord_crs_opt(Some(32610)).unwrap().is_some());

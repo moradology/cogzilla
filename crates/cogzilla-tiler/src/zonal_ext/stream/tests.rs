@@ -1,5 +1,5 @@
 use super::*;
-use mini_parquet::{GeoCrs, GeoCrsState};
+use mini_parquet::geoparquet::{GeoCrs, GeoCrsState};
 use serde_json::json;
 
 #[test]

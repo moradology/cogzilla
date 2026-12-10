@@ -67,7 +67,7 @@ fn product_rejects_illegal_style_format_pairs() {
             algorithm: cogzilla_raster::DemAlgorithm::Slope { z_factor: 1.0 },
             rescale: (0.0, 90.0),
             colormap: cogzilla_kernel::ColormapName::Terrain,
-            math: Some(cogzilla_kernel::ExprProgram::compile("5").unwrap()),
+            math: Some(crate::ExprProgram::compile("5").unwrap()),
         };
         let err = ValidatedProduct::classify(&const_dem, &TilerOutputFormat::Raster(OutputFormat::Png))
             .unwrap_err();

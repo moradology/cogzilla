@@ -26,12 +26,12 @@ pub fn parse_crs(raw: &str) -> PyResult<CrsModel> {
 }
 
 /// Parse a CRS string into `(CrsModel, epsg_code)` when an EPSG code can be extracted.
-fn parse_crs_with_epsg(raw: &str) -> PyResult<(CrsModel, Option<u16>)> {
+fn parse_crs_with_epsg(raw: &str) -> PyResult<(CrsModel, Option<u32>)> {
     let s = raw.trim();
     if let Ok((model, code)) = CrsModel::from_user_str(s) {
-        return Ok((model, Some(code)));
+        return Ok((model, code));
     }
-    if let Ok(code) = s.parse::<u16>() {
+    if let Ok(code) = s.parse::<u32>() {
         let model = CrsModel::from_epsg(code)
             .map_err(|e| BadRequestError::new_err(format!("unsupported CRS '{s}': {e}")))?;
         return Ok((model, Some(code)));
@@ -46,11 +46,14 @@ pub fn format_crs(crs: &CrsModel) -> String {
     if let Some(epsg) = crs.epsg() {
         return format!("EPSG:{epsg}");
     }
-    match crs {
-        CrsModel::Epsg3857 => "EPSG:3857".to_string(),
-        CrsModel::Geographic => "EPSG:4326".to_string(),
-        CrsModel::WorldMercator => "EPSG:3395".to_string(),
-        other => format!("{other:?}"),
+    if *crs == CrsModel::WEB_MERCATOR {
+        "EPSG:3857".to_string()
+    } else if *crs == CrsModel::WGS84 {
+        "EPSG:4326".to_string()
+    } else if *crs == CrsModel::WORLD_MERCATOR {
+        "EPSG:3395".to_string()
+    } else {
+        format!("{crs:?}")
     }
 }
 

@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 
-use mini_parquet::compact::{CompactType, CompactWriter};
-use mini_parquet::{
-    CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition,
-};
+use crate::parquet_fixture::thrift::{CompactType, CompactWriter};
+use crate::parquet_fixture::PARQUET_MAGIC;
+use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
 use cogzilla_zonal::zone_types::{ZoneGeometry, ZoneValue};
 
@@ -166,12 +165,13 @@ pub fn encode_wkb_opts(
                 ));
             }
         }
+        other => panic!("test WKB encoder does not support {other:?}"),
     }
     out
 }
 
 fn compress_payload(raw: &[u8], codec: CompressionCodec) -> Vec<u8> {
-    mini_parquet::writer::compress_page(raw, codec, 3)
+    crate::parquet_fixture::writer::compress_page(raw, codec, 3)
         .unwrap_or_else(|e| panic!("test fixture compress_page failed: {e}"))
 }
 
@@ -181,7 +181,7 @@ fn write_data_page_v1(
     encoding: Encoding,
     codec: CompressionCodec,
 ) -> (Vec<u8>, usize, usize) {
-    mini_parquet::writer::encode_data_page_v1(raw_values, num_values, encoding, codec)
+    crate::parquet_fixture::writer::encode_data_page_v1(raw_values, num_values, encoding, codec)
         .unwrap_or_else(|e| panic!("test fixture encode_data_page_v1 failed: {e}"))
 }
 
@@ -415,7 +415,7 @@ pub fn build_geoparquet(
     }
 
     // Build FileMetaData via ParquetFixtureBuilder
-    use mini_parquet::fixture::{
+    use crate::parquet_fixture::{
         FixtureChunk, FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder,
     };
     let mut builder = ParquetFixtureBuilder::from_prefix(file);

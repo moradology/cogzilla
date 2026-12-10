@@ -27,11 +27,12 @@ use cogzilla_ml::tensor::{
 use cogzilla_tiff::geotiff::{
     GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
 };
-use mini_parquet::writer::{
+use cogzilla_catalog::parquet_fixture::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
     write_geoparquet,
 };
-use mini_parquet::{FooterParse, parse_footer_from_tail, parse_geo_metadata};
+use mini_parquet::ParquetFile;
+use mini_parquet::geoparquet::parse_geo_metadata;
 use cogzilla_tiler::{
     CogReader, CrsModel, DatasetReader, MemoryByteStore, SampleType, SpeckleAlgorithm,
     TilerContext, ZarrCaches, get_algorithm_json,
@@ -138,7 +139,7 @@ fn build_synthetic_labels_geoparquet(origin_x: f64, origin_y: f64) -> Vec<u8> {
         geometry_types: vec!["Polygon".into()],
         bbox: Some(bb),
         bbox_column: Some("bbox".into()),
-        crs: None,
+        crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
     };
     write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap()
 }
@@ -238,14 +239,10 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
 
     // Verify GeoParquet v1.1 manifest via mini_parquet reader
     let manifest_bytes = std::fs::read(&manifest_path).unwrap();
-    let FooterParse::Complete(meta) =
-        parse_footer_from_tail(&manifest_bytes, manifest_bytes.len() as u64).unwrap()
-    else {
-        panic!("expected complete Parquet footer");
-    };
-    assert_eq!(meta.num_rows as usize, patches_run1.len());
-    let geo_meta = parse_geo_metadata(&meta).unwrap().unwrap();
-    assert_eq!(geo_meta.version.as_deref(), Some("1.1.0"));
+    let manifest_pq = ParquetFile::from_slice(&manifest_bytes).unwrap();
+    assert_eq!(manifest_pq.num_rows() as usize, patches_run1.len());
+    let geo_meta = parse_geo_metadata(manifest_pq.metadata()).unwrap().unwrap();
+    assert_eq!(geo_meta.version(), Some("1.1.0"));
 
     let reloaded_patches = load_manifest(&manifest_path).unwrap();
     assert_eq!(reloaded_patches.len(), patches_run1.len());
@@ -482,14 +479,10 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
     .unwrap();
     assert_eq!(pq_sum.features_emitted, 1);
     let vec_pq_bytes = std::fs::read(&vec_pq_path).unwrap();
-    let FooterParse::Complete(vec_meta) =
-        parse_footer_from_tail(&vec_pq_bytes, vec_pq_bytes.len() as u64).unwrap()
-    else {
-        panic!("expected complete GeoParquet footer");
-    };
-    assert_eq!(vec_meta.num_rows, 1);
+    let vec_pq = ParquetFile::from_slice(&vec_pq_bytes).unwrap();
+    assert_eq!(vec_pq.num_rows(), 1);
     assert_eq!(
-        parse_geo_metadata(&vec_meta).unwrap().unwrap().version.as_deref(),
+        parse_geo_metadata(vec_pq.metadata()).unwrap().unwrap().version(),
         Some("1.1.0")
     );
 

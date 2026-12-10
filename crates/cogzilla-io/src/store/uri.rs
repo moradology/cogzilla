@@ -71,7 +71,8 @@ impl ByteStore for CogStore {
         reqs: &[crate::backend::TileByteReq],
         max_concurrency: usize,
     ) -> Result<Vec<bytes::Bytes>, IoError> {
-        self.get_ranges_validated(uri, reqs, max_concurrency, None).await
+        self.get_ranges_validated(uri, reqs, max_concurrency, None)
+            .await
     }
 
     async fn get_ranges_validated(
@@ -84,8 +85,8 @@ impl ByteStore for CogStore {
         self.fetch_uri_ranges_with(uri, reqs, Some(max_concurrency), validator, |r| {
             (r.offset, u64::from(r.len))
         })
-            .await
-            .map_err(|e| range_error(e, uri))
+        .await
+        .map_err(|e| range_error(e, uri))
     }
 
     fn get_suffix(
@@ -107,8 +108,8 @@ impl ByteStore for CogStore {
     fn get_size(
         &self,
         uri: &str,
-    ) -> impl std::future::Future<Output = Result<Option<u64>, IoError>>
-    + crate::byte_store::MaybeSend {
+    ) -> impl std::future::Future<Output = Result<Option<u64>, IoError>> + crate::byte_store::MaybeSend
+    {
         let store = self.clone();
         let uri_owned = uri.to_string();
         async move {
@@ -132,8 +133,8 @@ impl ByteStore for CogStore {
         &self,
         uri: &str,
         max_bytes: usize,
-    ) -> impl std::future::Future<Output = Result<bytes::Bytes, IoError>>
-    + crate::byte_store::MaybeSend {
+    ) -> impl std::future::Future<Output = Result<bytes::Bytes, IoError>> + crate::byte_store::MaybeSend
+    {
         let store = self.clone();
         let uri_owned = uri.to_string();
         async move { store.fetch_uri_bytes(&uri_owned, max_bytes).await }
@@ -143,8 +144,8 @@ impl ByteStore for CogStore {
         &self,
         uri_prefix: &str,
         max_keys: usize,
-    ) -> impl std::future::Future<Output = Result<Vec<String>, IoError>>
-    + crate::byte_store::MaybeSend {
+    ) -> impl std::future::Future<Output = Result<Vec<String>, IoError>> + crate::byte_store::MaybeSend
+    {
         let store = self.clone();
         let prefix = uri_prefix.to_string();
         async move { store.list_uri_prefix(&prefix, max_keys).await }
@@ -266,8 +267,13 @@ impl CogStore {
             ) {
                 Ok(bypass) => {
                     let resp = source.fetch_range_with_meta(start, end, None).await?;
-                    let item = crate::backend::TileByteReq { slot: 0, offset: start, len: len as u32 };
-                    let bytes = crate::byte_store::slice_coalesced_span_item(uri, start, end, item, &resp)?;
+                    let item = crate::backend::TileByteReq {
+                        slot: 0,
+                        offset: start,
+                        len: len as u32,
+                    };
+                    let bytes =
+                        crate::byte_store::slice_coalesced_span_item(uri, start, end, item, &resp)?;
                     bypass.finish_ok();
                     return Ok(bytes);
                 }
@@ -589,27 +595,25 @@ impl CogStore {
             let fetch_deadline = limiter.fetch_deadline();
             let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
             let permit = limiter.acquire_until(overall_deadline).await?;
-            let resp = match tokio::time::timeout_at(
-                overall_deadline,
-                self.client.head(http_uri).send(),
-            )
-            .await
-            {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    if e.is_timeout() {
-                        permit.on_throttle();
+            let resp =
+                match tokio::time::timeout_at(overall_deadline, self.client.head(http_uri).send())
+                    .await
+                {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        if e.is_timeout() {
+                            permit.on_throttle();
+                        }
+                        return Err(crate::backend::io_error_from_reqwest(e));
                     }
-                    return Err(crate::backend::io_error_from_reqwest(e));
-                }
-                Err(_) => {
-                    permit.on_throttle();
-                    return Err(crate::retry::deadline_exceeded_error(
-                        fetch_deadline,
-                        &crate::backend::redact_http_url(http_uri),
-                    ));
-                }
-            };
+                    Err(_) => {
+                        permit.on_throttle();
+                        return Err(crate::retry::deadline_exceeded_error(
+                            fetch_deadline,
+                            &crate::backend::redact_http_url(http_uri),
+                        ));
+                    }
+                };
             let status = resp.status().as_u16();
             if status == 404 {
                 permit.on_success();
@@ -681,12 +685,10 @@ impl CogStore {
             } else {
                 uri_prefix.to_string()
             };
-            let source = self
-                .open_source_unchecked(&probe)
-                .map_err(|e| match e {
-                    IoError::InvalidUri(_) => IoError::InvalidUri(uri_prefix.to_string()),
-                    other => other,
-                })?;
+            let source = self.open_source_unchecked(&probe).map_err(|e| match e {
+                IoError::InvalidUri(_) => IoError::InvalidUri(uri_prefix.to_string()),
+                other => other,
+            })?;
             let (prefix, keys) = source
                 .list_cloud_prefix(
                     |k| {
@@ -702,7 +704,10 @@ impl CogStore {
             let mut rel: Vec<String> = keys
                 .into_iter()
                 .filter_map(|k| {
-                    let s = k.strip_prefix(&prefix).unwrap_or(&k).trim_start_matches('/');
+                    let s = k
+                        .strip_prefix(&prefix)
+                        .unwrap_or(&k)
+                        .trim_start_matches('/');
                     (!s.is_empty()).then(|| s.to_string())
                 })
                 .collect();

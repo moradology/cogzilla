@@ -105,7 +105,9 @@ fn describe_cog_dataset<S: CogBlockStore>(
     } else if let Some(resolved_rpc) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
         let bounds = resolved_rpc
             .model
-            .wgs84_bounds(full.width, full.height, resolved_rpc.base_height);
+            .wgs84_bounds(full.width, full.height, resolved_rpc.base_height)
+            .to_unwrapped_bounds()
+            .to_array();
         let (minzoom, maxzoom) = resolved_rpc.model.web_mercator_zoom_range(
             full.width,
             full.height,
@@ -128,6 +130,8 @@ fn describe_cog_dataset<S: CogBlockStore>(
                         full.width,
                         full.height,
                     )
+                    .to_unwrapped_bounds()
+                    .to_array()
                 });
                 let coarsest = cog.index.ifds.last().unwrap_or(full);
                 let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)

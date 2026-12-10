@@ -11,11 +11,16 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::Bytes;
-use mini_parquet::{
-    BboxCols, DecodedColumn, FileMetaData, GeoCrs, GeoCrsState, GeoParquetMeta,
-    GeoParquetSpatialIndex, LeafColumn, LogicalType, PARQUET_MAGIC, PhysicalType,
-    SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence, parse_footer_with_fetch,
+use mini_parquet::geoparquet::{
+    BboxCols, GeoCrs, GeoCrsState, GeoParquetMeta, GeoParquetSpatialIndex, SpatialBoundEvidence,
 };
+use mini_parquet::{
+    DecodedColumn, FileMetaData, LeafColumn, LogicalType, ParquetFile, PhysicalType, ReadError,
+    Reservation,
+};
+
+/// Parquet file magic (`PAR1`), at both ends of every file.
+const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::CogSource;
@@ -207,7 +212,7 @@ struct ProjectedPropCol {
 pub struct GeoparquetZoneSource<S: ByteStore = DefaultZoneStore> {
     store: S,
     tail: cogzilla_io::PinnedTailReader,
-    meta: FileMetaData,
+    file: ParquetFile,
     geo_meta: Option<GeoParquetMeta>,
     primary_col: String,
     geometry_leaf: usize,
@@ -270,7 +275,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         let tail = cogzilla_io::PinnedTailReader::open(
             &store,
             uri,
-            SPECULATIVE_FOOTER_BYTES,
+            ParquetFile::TAIL_HINT,
             12,
             prior_validator,
             Some(&mut budget),
@@ -312,51 +317,55 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         }
         let tail_clone = tail.tail.clone();
         let file_size = tail.file_size;
-        let meta = parse_footer_with_fetch(
-            &tail_clone,
-            file_size,
-            |offset, length| {
-                let store = &store;
-                let tail_ref = &mut tail;
-                let budget_ref = &mut budget;
-                async move { tail_ref.fetch_range(store, offset, length, Some(budget_ref)).await }
-            },
-            |e| IoError::InvalidZone(format!("invalid GeoParquet footer: {e}")),
-        )
-        .await?;
+        let file = ParquetFile::open_with(&tail_clone, file_size, |range| {
+            let store = &store;
+            let tail_ref = &mut tail;
+            let budget_ref = &mut budget;
+            async move {
+                tail_ref
+                    .fetch_range(store, range.start(), range.len(), Some(budget_ref))
+                    .await
+            }
+        })
+        .await
+        .map_err(|e| match e {
+            ReadError::Fetch(e) => e,
+            ReadError::Parquet(e) => IoError::InvalidZone(format!("invalid GeoParquet footer: {e}")),
+        })?;
+        let meta = file.metadata();
 
-        let spatial = GeoParquetSpatialIndex::from_meta(&meta)
+        let spatial = GeoParquetSpatialIndex::from_meta(meta)
             .map_err(|e| IoError::InvalidZone(e.to_string()))?;
-        let primary_col = &spatial.primary_col;
+        let primary_col = spatial.primary_column();
         if let Some(pm) = spatial.primary_meta()
-            && !pm.encoding.eq_ignore_ascii_case("WKB")
+            && !pm.encoding().eq_ignore_ascii_case("WKB")
         {
             return Err(IoError::Unsupported(format!(
                 "GeoParquet native geometry encoding '{}' on column '{primary_col}' is not implemented (only WKB is supported)",
-                pm.encoding
+                pm.encoding()
             )));
         }
 
-        let geom_leaf = match meta.leaf_by_path(&[primary_col.as_str()]) {
+        let geom_leaf = match meta.leaf_by_path(&[primary_col]) {
             Some(leaf) => {
-                if leaf.physical_type != PhysicalType::ByteArray {
+                if leaf.physical_type() != PhysicalType::ByteArray {
                     return Err(IoError::Unsupported(format!(
                         "GeoParquet geometry column '{primary_col}' has non-WKB physical type {:?}",
-                        leaf.physical_type
+                        leaf.physical_type()
                     )));
                 }
-                if leaf.max_rep_level > 0 {
+                if leaf.max_rep_level() > 0 {
                     return Err(IoError::Unsupported(format!(
                         "GeoParquet geometry column '{primary_col}' uses repeated/GeoArrow nested encoding"
                     )));
                 }
-                leaf.leaf_index
+                leaf.leaf_index()
             }
             None => {
                 let has_nested_geom = meta
-                    .leaves
+                    .leaves()
                     .iter()
-                    .any(|l| l.path.first().map(String::as_str) == Some(primary_col.as_str()));
+                    .any(|l| l.path().first().map(String::as_str) == Some(primary_col));
                 if has_nested_geom {
                     return Err(IoError::Unsupported(format!(
                         "GeoParquet native GeoArrow nested geometry column '{primary_col}' is not implemented (only WKB is supported)"
@@ -371,14 +380,14 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         Ok(Self {
             store,
             tail,
-            meta,
-            geo_meta: spatial.geo_meta,
-            primary_col: spatial.primary_col,
+            geo_meta: spatial.geo_meta().cloned(),
+            primary_col: spatial.primary_column().to_string(),
             geometry_leaf: geom_leaf,
-            bbox_cols: spatial.bbox_cols,
-            rg_bounds: spatial.rg_bounds,
-            file_bounds: spatial.file_bounds,
-            geo_crs_state: spatial.crs_state,
+            bbox_cols: spatial.bbox_cols(),
+            rg_bounds: spatial.row_group_bounds().to_vec(),
+            file_bounds: spatial.file_bounds(),
+            geo_crs_state: spatial.crs_state().cloned(),
+            file,
             max_zones_bytes: budget.max_bytes,
             metrics: ZoneReadMetrics {
                 bytes_read: budget.bytes_read,
@@ -416,7 +425,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
     }
 
     pub fn metadata(&self) -> &FileMetaData {
-        &self.meta
+        self.file.metadata()
     }
 
     pub fn metrics(&self) -> ZoneReadMetrics {
@@ -426,24 +435,24 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
     /// Flat scalar property column names available in this Parquet file (excluding the primary
     /// geometry column and nested `LIST`/`MAP`/`STRUCT` containers).
     pub fn flat_property_columns(&self) -> Vec<&str> {
-        self.meta
-            .leaves
+        self.metadata()
+            .leaves()
             .iter()
             .filter(|l| {
-                l.path.len() == 1
-                    && l.max_rep_level == 0
-                    && l.path[0] != self.primary_col
+                l.path().len() == 1
+                    && l.max_rep_level() == 0
+                    && l.path()[0] != self.primary_col
             })
-            .map(|l| l.path[0].as_str())
+            .map(|l| l.path()[0].as_str())
             .collect()
     }
 
     fn resolve_leaf_by_name(&self, name: &str) -> Option<&LeafColumn> {
-        self.meta.leaf_by_path(&[name]).or_else(|| {
-            self.meta
-                .leaves
+        self.metadata().leaf_by_path(&[name]).or_else(|| {
+            self.metadata()
+                .leaves()
                 .iter()
-                .find(|l| l.path.join(".") == name)
+                .find(|l| l.path().join(".") == name)
         })
     }
 
@@ -460,13 +469,13 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         let id_col_leaf = if let Some(field) = id_field {
             let Some(leaf) = self
                 .resolve_leaf_by_name(field)
-                .filter(|l| l.max_rep_level == 0 && l.path[0] != self.primary_col)
+                .filter(|l| l.max_rep_level() == 0 && l.path()[0] != self.primary_col)
             else {
                 return Err(IoError::InvalidZone(format!(
                     "id_field '{field}' does not exist in GeoParquet columns {avail:?}"
                 )));
             };
-            Some((field.to_string(), leaf.leaf_index))
+            Some((field.to_string(), leaf.leaf_index()))
         } else {
             None
         };
@@ -475,18 +484,18 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         let mut seen_leaves: Vec<usize> = Vec::new();
         match columns {
             None => {
-                for leaf in &self.meta.leaves {
-                    if leaf.path.len() == 1
-                        && leaf.max_rep_level == 0
-                        && leaf.path[0] != self.primary_col
+                for leaf in self.metadata().leaves() {
+                    if leaf.path().len() == 1
+                        && leaf.max_rep_level() == 0
+                        && leaf.path()[0] != self.primary_col
                     {
                         projected_props.push(ProjectedPropCol {
-                            name: leaf.path[0].clone(),
-                            leaf_index: leaf.leaf_index,
+                            name: leaf.path()[0].clone(),
+                            leaf_index: leaf.leaf_index(),
                             strict_utf8: false,
                             include_in_props: true,
                         });
-                        seen_leaves.push(leaf.leaf_index);
+                        seen_leaves.push(leaf.leaf_index());
                     }
                 }
                 if let Some((ref fname, li)) = id_col_leaf
@@ -511,14 +520,14 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
                             "column '{req}' does not exist in GeoParquet columns {avail:?}"
                         )));
                     };
-                    if !seen_leaves.contains(&leaf.leaf_index) {
+                    if !seen_leaves.contains(&leaf.leaf_index()) {
                         projected_props.push(ProjectedPropCol {
                             name: req.clone(),
-                            leaf_index: leaf.leaf_index,
+                            leaf_index: leaf.leaf_index(),
                             strict_utf8: true,
                             include_in_props: true,
                         });
-                        seen_leaves.push(leaf.leaf_index);
+                        seen_leaves.push(leaf.leaf_index());
                     }
                 }
                 if let Some((ref fname, li)) = id_col_leaf
@@ -559,9 +568,9 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
 
         let mut surviving_rgs = Vec::new();
         let probe = cogzilla_io::current_cancel_probe();
-        for (rg_idx, rg) in self.meta.row_groups.iter().enumerate() {
+        for (rg_idx, rg) in self.metadata().row_groups().iter().enumerate() {
             probe.check()?;
-            if rg.num_rows <= 0 {
+            if rg.num_rows() == 0 {
                 continue;
             }
             if let (Some(qb), Some(&ev)) = (query_bbox, self.rg_bounds.get(rg_idx))
@@ -662,7 +671,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         &mut self,
         rg_idx: usize,
         leaf_indices: &[usize],
-        leases: &mut Vec<mini_parquet::work::WorkingMemoryLease>,
+        reservations: &mut Vec<Reservation>,
     ) -> Result<HashMap<usize, DecodedColumn>, IoError> {
         let probe = cogzilla_io::current_cancel_probe();
         probe.check()?;
@@ -670,44 +679,39 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
             return Ok(HashMap::new());
         }
         let reader = &mut self.reader;
-        let (meta, tail, store) = (&reader.meta, &reader.tail, &reader.store);
-        let (max_bytes, metrics) = (reader.max_zones_bytes, &mut reader.metrics);
-        let (cols, lease) = mini_parquet::fetch_row_group_leaves_with_probe(
-            meta,
-            rg_idx,
-            tail.file_size,
-            leaf_indices,
-            cogzilla_io::parquet_bridge::working_memory(store.decode_working_memory()).as_ref(),
-            &cogzilla_io::parquet_bridge::cancel_probe(probe),
-            |ranges| async move {
-                let mut budget = cogzilla_io::ReadBudget {
-                    max_bytes,
-                    bytes_read: metrics.bytes_read,
-                    range_requests: metrics.range_requests,
-                };
-                let res = tail.read_ranges(store, &ranges, 4, Some(&mut budget)).await;
-                metrics.bytes_read = budget.bytes_read;
-                metrics.range_requests = budget.range_requests;
-                res
-            },
-            |stage, e| match (stage, e) {
-                (_, mini_parquet::ParquetError::Work(w)) => {
-                    IoError::Work(cogzilla_io::parquet_bridge::work_error(w))
-                }
-                (mini_parquet::RowGroupStage::Decode, other) => {
-                    IoError::InvalidZone(format!("GeoParquet decode error: {other}"))
-                }
-                (mini_parquet::RowGroupStage::Plan, e) => IoError::InvalidZone(e.to_string()),
-                (_, other) => IoError::InvalidZone(other.to_string()),
-            },
-        )
-        .await?;
-        leases.push(lease);
-        Ok(cols)
+        let (file, tail, store) = (&reader.file, &reader.tail, &reader.store);
+        let parquet_err = |e: mini_parquet::ParquetError| match cogzilla_io::parquet_bridge::work_error(&e) {
+            Some(w) => IoError::Work(w),
+            None => IoError::InvalidZone(format!("GeoParquet decode error: {e}")),
+        };
+        let pool = cogzilla_io::parquet_bridge::memory_pool(store.decode_working_memory());
+        let admitted = file
+            .plan(rg_idx, leaf_indices)
+            .map_err(|e| IoError::InvalidZone(e.to_string()))?
+            .admit(&*pool)
+            .map_err(parquet_err)?;
+        let ranges: Vec<(u64, u64)> = admitted.ranges().map(mini_parquet::ByteRange::to_offset_len).collect();
+        let mut budget = cogzilla_io::ReadBudget {
+            max_bytes: reader.max_zones_bytes,
+            bytes_read: reader.metrics.bytes_read,
+            range_requests: reader.metrics.range_requests,
+        };
+        let res = tail.read_ranges(store, &ranges, 4, Some(&mut budget)).await;
+        reader.metrics.bytes_read = budget.bytes_read;
+        reader.metrics.range_requests = budget.range_requests;
+        let chunks = res?;
+        let cancel = cogzilla_io::parquet_bridge::cancel_fn(probe);
+        let (cols, reservation) = admitted
+            .decode(&chunks, &mini_parquet::DecodeOptions::new().with_cancel(&cancel))
+            .map_err(parquet_err)?
+            .into_parts();
+        reservations.push(reservation);
+        Ok(cols.into_iter().collect())
     }
 
     async fn load_row_group(&mut self, rg_idx: usize) -> Result<VecDeque<ZoneFeature>, IoError> {
-        let n_rows = self.reader.meta.row_groups[rg_idx].num_rows.max(0) as usize;
+        let n_rows = usize::try_from(self.reader.metadata().row_groups()[rg_idx].num_rows())
+            .map_err(|_| IoError::InvalidZone(format!("GeoParquet row group {rg_idx} row count overflows usize")))?;
         if n_rows == 0 {
             return Ok(VecDeque::new());
         }
@@ -782,7 +786,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
 
         let wkbs = match col_map.remove(&self.reader.geometry_leaf) {
             Some(dc) => dc
-                .take_flat_bytes()
+                .into_flat_bytes()
                 .map_err(|e| IoError::InvalidZone(format!("GeoParquet WKB column error: {e}")))?,
             None => vec![None; n_rows],
         };
@@ -790,7 +794,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         let mut decoded_props: Vec<(&ProjectedPropCol, Vec<ZoneValue>)> =
             Vec::with_capacity(self.projected_props.len());
         for pc in &self.projected_props {
-            let leaf = &self.reader.meta.leaves[pc.leaf_index];
+            let leaf = &self.reader.metadata().leaves()[pc.leaf_index];
             let vals = match col_map.remove(&pc.leaf_index) {
                 Some(dc) => decode_prop_values(leaf, dc, n_rows, pc.strict_utf8)?,
                 None => vec![ZoneValue::Null; n_rows],
@@ -882,11 +886,11 @@ fn decode_prop_values(
     let map_err = |e: mini_parquet::ParquetError| {
         IoError::InvalidZone(format!(
             "GeoParquet column '{}' decode error: {e}",
-            leaf.path.join(".")
+            leaf.path().join(".")
         ))
     };
-    if leaf.max_rep_level > 0 {
-        return match leaf.physical_type {
+    if leaf.max_rep_level() > 0 {
+        return match leaf.physical_type() {
             PhysicalType::ByteArray => {
                 let rows = dc.into_row_grouped_strings(n_rows).map_err(map_err)?;
                 Ok(rows
@@ -898,7 +902,7 @@ fn decode_prop_values(
         };
     }
 
-    match leaf.physical_type {
+    match leaf.physical_type() {
         PhysicalType::Boolean => {
             let vals = dc.into_flat_bool().map_err(map_err)?;
             Ok(vals
@@ -908,7 +912,7 @@ fn decode_prop_values(
         }
         PhysicalType::Int32 | PhysicalType::Int64 => {
             let unsigned = leaf.is_unsigned_int();
-            let is_i32 = leaf.physical_type == PhysicalType::Int32;
+            let is_i32 = leaf.physical_type() == PhysicalType::Int32;
             let vals = dc.into_flat_i64().map_err(map_err)?;
             Ok(vals
                 .into_iter()
@@ -930,13 +934,13 @@ fn decode_prop_values(
         }
         PhysicalType::ByteArray => {
             let is_json =
-                leaf.converted_type == Some(19) || matches!(leaf.logical_type, Some(LogicalType::Json));
-            let is_str_typed = leaf.converted_type == Some(0)
+                leaf.converted_type() == Some(19) || matches!(leaf.logical_type(), Some(LogicalType::Json));
+            let is_str_typed = leaf.converted_type() == Some(0)
                 || matches!(
-                    leaf.logical_type,
+                    leaf.logical_type(),
                     Some(LogicalType::String | LogicalType::Enum)
                 );
-            let raw = dc.take_flat_bytes().map_err(map_err)?;
+            let raw = dc.into_flat_bytes().map_err(map_err)?;
             let mut out = Vec::with_capacity(raw.len());
             for item in raw {
                 match item {
@@ -964,9 +968,9 @@ fn decode_prop_values(
             Ok(out)
         }
         PhysicalType::FixedLenByteArray => {
-            let is_uuid = leaf.type_length == Some(16)
-                && (matches!(leaf.logical_type, Some(LogicalType::Uuid)) || strict_utf8);
-            let raw = dc.take_flat_bytes().map_err(map_err)?;
+            let is_uuid = leaf.type_length() == Some(16)
+                && (matches!(leaf.logical_type(), Some(LogicalType::Uuid)) || strict_utf8);
+            let raw = dc.into_flat_bytes().map_err(map_err)?;
             let mut out = Vec::with_capacity(raw.len());
             for item in raw {
                 match item {
@@ -987,7 +991,7 @@ fn decode_prop_values(
         }
         PhysicalType::Int96 => Err(IoError::Unsupported(format!(
             "Parquet INT96 column '{}' is not supported",
-            leaf.path.join(".")
+            leaf.path().join(".")
         ))),
     }
 }

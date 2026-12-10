@@ -113,7 +113,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             return Ok(None);
         }
         let crs = self.get_or_build_crs_arc(cog)?;
-        let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
+        let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&crs, req.tile, N as u32);
         let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
         let ifd = &cog.index.ifds[ifd_idx];
         if ifd.compression != Compression::Jpeg || ifd.gcp_poly.is_some() {
@@ -150,7 +150,7 @@ pub(super) fn aligned_passthrough_tile_coord<const N: usize>(
     nodata: Option<f32>,
     req: TileDispatch<'_>,
 ) -> Option<(u32, u32)> {
-    if !matches!(crs, CrsModel::Epsg3857) || req.unscale {
+    if *crs != CrsModel::WEB_MERCATOR || req.unscale {
         return None;
     }
     if ifd.is_stripped
@@ -189,7 +189,7 @@ pub(super) fn aligned_passthrough_tile_coord<const N: usize>(
         _ => return None,
     }
 
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(req.tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(req.tile).to_array();
     let (col0, row0) = ifd.crs_to_pixel.forward(min_x, max_y);
     let (col1, row1) = ifd.crs_to_pixel.forward(max_x, min_y);
     let nf = N as f64;

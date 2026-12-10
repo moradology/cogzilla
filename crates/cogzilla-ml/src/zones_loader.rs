@@ -37,9 +37,11 @@ pub(crate) fn wgs84_bbox_to_crs(crs: &CrsModel, bb: [f64; 4]) -> Result<[f64; 4]
     if crs.is_wgs84_degrees() {
         return Ok(bb);
     }
-    CrsModel::Geographic
-        .transform_bbox(crs, bb)
-        .ok_or_else(|| MlError::InvalidArgument(format!("cannot project WGS84 bounds {bb:?}")))
+    CrsModel::WGS84
+        .transformer_to(crs)
+        .bounds(cogzilla_tiler::Bounds::from_array(bb))
+        .map(cogzilla_tiler::Bounds::to_array)
+        .map_err(|_| MlError::InvalidArgument(format!("cannot project WGS84 bounds {bb:?}")))
 }
 
 async fn load_zones<S: ByteStore + Clone>(

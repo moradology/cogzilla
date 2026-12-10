@@ -88,7 +88,7 @@ fn from_geojson_in_crs_explicit_crs_overrides_embedded_crs() {
         "coordinates": [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]]
     });
     let (mask, bbox) =
-        PolygonMask::from_geojson_in_crs(&poly, Some(&cogzilla_proj::CrsModel::Geographic))
+        PolygonMask::from_geojson_in_crs(&poly, Some(&cogzilla_proj::CrsModel::WGS84))
             .unwrap();
     assert!(!mask.coord_crs_projected);
     assert_eq!(bbox, [0.0, 0.0, 10.0, 10.0]);
@@ -134,7 +134,7 @@ fn extract_geojson_crs_missing_name_property_returns_bad_request() {
         "crs": { "type": "name", "properties": {} }
     }))
     .unwrap_err();
-    assert!(matches!(err, ZonalError::BadRequest(ref m) if m.contains("properties.name")));
+    assert!(matches!(err, ZonalError::InvalidInput(ref m) if m.contains("properties.name")));
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn extract_geojson_crs_missing_epsg_code_returns_bad_request() {
         "crs": { "type": "EPSG", "properties": {} }
     }))
     .unwrap_err();
-    assert!(matches!(err, ZonalError::BadRequest(ref m) if m.contains("properties.code")));
+    assert!(matches!(err, ZonalError::InvalidInput(ref m) if m.contains("properties.code")));
 }
 
 #[test]
@@ -179,14 +179,14 @@ fn from_zone_geometry_non_finite_coord_returns_bad_request() {
     let err_nan =
         PolygonMask::from_zone_geometry_in_crs(&ZoneGeometry::Point([f64::NAN, 0.0]), None)
             .unwrap_err();
-    assert!(matches!(err_nan, ZonalError::BadRequest(ref m) if m.contains("finite")));
+    assert!(matches!(err_nan, ZonalError::InvalidInput(ref m) if m.contains("finite")));
 
     let err_inf = PolygonMask::from_zone_geometry_in_crs(
         &ZoneGeometry::Point([0.0, f64::INFINITY]),
         None,
     )
     .unwrap_err();
-    assert!(matches!(err_inf, ZonalError::BadRequest(ref m) if m.contains("finite")));
+    assert!(matches!(err_inf, ZonalError::InvalidInput(ref m) if m.contains("finite")));
 }
 
 #[test]
@@ -218,7 +218,7 @@ fn from_zone_geometry_out_of_bounds_wgs84_returns_bad_request() {
         None,
     )
     .unwrap_err();
-    assert!(matches!(err, ZonalError::BadRequest(ref m) if m.contains("WGS84")));
+    assert!(matches!(err, ZonalError::InvalidInput(ref m) if m.contains("WGS84")));
 }
 
 #[test]

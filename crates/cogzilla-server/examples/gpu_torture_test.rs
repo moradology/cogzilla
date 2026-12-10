@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_io::CogStore;
-use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
+use cogzilla_kernel::{ColormapName, DemAlgorithm, OutputFormat, ResampleMode};
+use cogzilla_tiler::ExprProgram;
 use cogzilla_proj::TileCoord;
 use cogzilla_server::engine::{RenderStyle, TileEngine, TileRequest};
 use cogzilla_server::stats::{PolygonMask, StatsOptions};
@@ -78,7 +79,7 @@ fn tile_xy_for_lonlat(z: u8, lon: f64, lat: f64) -> TileCoord {
     let y = ((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0 * n)
         .floor()
         .clamp(0.0, n - 1.0) as u32;
-    TileCoord { z, x, y }
+    TileCoord::new(z, x, y)
 }
 
 fn build_tile_pool() -> Vec<TileCoord> {
@@ -88,7 +89,7 @@ fn build_tile_pool() -> Vec<TileCoord> {
         let t1 = tile_xy_for_lonlat(z, -8.15, 35.15);
         for y in t0.y..=t1.y {
             for x in t0.x..=t1.x {
-                pool.push(TileCoord { z, x, y });
+                pool.push(TileCoord::new(z, x, y));
             }
         }
     }
@@ -518,8 +519,8 @@ async fn main() {
                 let opts = StatsOptions {
                     area_weighted: true,
                     expressions: Some(vec![
-                        ("(b1-b2)/(b1+b2)".into(), ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap()),
-                        ("(b2-b3)/(b2+b3)".into(), ExprProgram::compile("(b2-b3)/(b2+b3)").unwrap()),
+                        ("(b1-b2)/(b1+b2)".into(), ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap().into_program()),
+                        ("(b2-b3)/(b2+b3)".into(), ExprProgram::compile("(b2-b3)/(b2+b3)").unwrap().into_program()),
                     ]),
                     ..StatsOptions::default()
                 };

@@ -15,7 +15,7 @@ pub use self::temporal::TemporalWindow;
 use bytes::Bytes;
 use crate::shims::{ExprProgram, GeoTiffWriteOptions};
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, ComplexMode, CustomColormap, DemAlgorithm,
+    ColorFormula, ColormapName, ComplexMode, CustomColormapLookup, DemAlgorithm,
     LuptonParams, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_proj::{CrsModel, TileCoord};
@@ -745,7 +745,7 @@ pub struct RenderPlan {
     pub buffer_px: u32,
     /// Optional custom colormap overriding the named [`ColormapName`] in single-band styles
     /// (default: `None`).
-    pub custom_colormap: Option<CustomColormap>,
+    pub custom_colormap: Option<CustomColormapLookup>,
     /// Optional rio-color style post-processing formula (gamma, sigmoidal, saturation) applied to
     /// RGB output (default: `None`).
     pub color_formula: Option<ColorFormula>,
@@ -902,7 +902,7 @@ impl RenderPlan {
         self.buffer_px = buffer_px;
         self
     }
-    pub fn with_custom_colormap(mut self, colormap: CustomColormap) -> Self {
+    pub fn with_custom_colormap(mut self, colormap: CustomColormapLookup) -> Self {
         self.custom_colormap = Some(colormap);
         self
     }
@@ -988,7 +988,7 @@ impl Target {
                     let dim = |r: f64| ((max * r.min(1.0)).round() as u32).max(1);
                     (dim(bw / bw.max(bh)), dim(bh / bw.max(bh)))
                 };
-                Ok(GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, w, h)?)
+                Ok(GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, w, h)?)
             }
         }
     }

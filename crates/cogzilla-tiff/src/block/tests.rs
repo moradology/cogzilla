@@ -159,11 +159,7 @@ fn cog_index_block_decodes_classic_and_bigtiff_chunky_and_planar_with_nodata() {
 
 /// Build a minimal 2x1 Planar Gray+Alpha uncompressed TIFF (`gray=[7,7]`, `alpha=[255,0]`)
 /// with an optional internal 8-bit transparency mask IFD (`NewSubfileType = 4`).
-fn build_planar_gray_alpha_tiff(
-    gray: [u8; 2],
-    alpha: [u8; 2],
-    mask: Option<[u8; 2]>,
-) -> Vec<u8> {
+fn build_planar_gray_alpha_tiff(gray: [u8; 2], alpha: [u8; 2], mask: Option<[u8; 2]>) -> Vec<u8> {
     use crate::fixture::RawTiffBuilder;
     let mut b = RawTiffBuilder::new(2, 1)
         .new_subfile_type(0)
@@ -192,7 +188,10 @@ fn tiff_block_planar_gray_alpha_and_mask_ifd_precedence_1698() {
         .block(0, (0, 0), BandIndex::new(1).unwrap())
         .unwrap()
         .expect("gray block");
-    assert!(matches!(blk.validity_sidecar(), ValiditySidecar::PlanarAlpha(1)));
+    assert!(matches!(
+        blk.validity_sidecar(),
+        ValiditySidecar::PlanarAlpha(1)
+    ));
     assert_eq!(
         blk.mask_range(),
         None,
@@ -204,7 +203,10 @@ fn tiff_block_planar_gray_alpha_and_mask_ifd_precedence_1698() {
         "planar alpha sidecar exposes sidecar_range()"
     );
     let sample_bytes = blk.range().slice(&tiff_no_mask).unwrap();
-    assert!(matches!(blk.decode(sample_bytes, None), Err(CodecError::Unsupported(_))));
+    assert!(matches!(
+        blk.decode(sample_bytes, None),
+        Err(CodecError::Unsupported(_))
+    ));
     assert!(matches!(
         blk.decode_with_mask_pieces(sample_bytes, &[]),
         Err(CodecError::Unsupported(_))
@@ -212,11 +214,17 @@ fn tiff_block_planar_gray_alpha_and_mask_ifd_precedence_1698() {
     let dec = blk.decode_from_slice(&tiff_no_mask).unwrap();
     assert_eq!(
         dec.sample(0),
-        Some(Sample { value: SampleValue::U8(7), valid: true })
+        Some(Sample {
+            value: SampleValue::U8(7),
+            valid: true
+        })
     );
     assert_eq!(
         dec.sample(1),
-        Some(Sample { value: SampleValue::U8(7), valid: false })
+        Some(Sample {
+            value: SampleValue::U8(7),
+            valid: false
+        })
     );
 
     // Reading the alpha band itself must not mask itself or require a sidecar fetch.
@@ -228,11 +236,17 @@ fn tiff_block_planar_gray_alpha_and_mask_ifd_precedence_1698() {
     let alpha_dec = alpha_blk.decode_from_slice(&tiff_no_mask).unwrap();
     assert_eq!(
         alpha_dec.sample(0),
-        Some(Sample { value: SampleValue::U8(255), valid: true })
+        Some(Sample {
+            value: SampleValue::U8(255),
+            valid: true
+        })
     );
     assert_eq!(
         alpha_dec.sample(1),
-        Some(Sample { value: SampleValue::U8(0), valid: true })
+        Some(Sample {
+            value: SampleValue::U8(0),
+            valid: true
+        })
     );
 
     // 2. Planar Gray+Alpha WITH conflicting internal mask IFD:
@@ -249,12 +263,18 @@ fn tiff_block_planar_gray_alpha_and_mask_ifd_precedence_1698() {
     let dec_m = blk_m.decode_from_slice(&tiff_with_mask).unwrap();
     assert_eq!(
         dec_m.sample(0),
-        Some(Sample { value: SampleValue::U8(7), valid: false }),
+        Some(Sample {
+            value: SampleValue::U8(7),
+            valid: false
+        }),
         "mask=0 must invalidate even when alpha=255"
     );
     assert_eq!(
         dec_m.sample(1),
-        Some(Sample { value: SampleValue::U8(7), valid: true }),
+        Some(Sample {
+            value: SampleValue::U8(7),
+            valid: true
+        }),
         "mask=255 must keep pixel valid even when alpha=0"
     );
 }
@@ -323,12 +343,18 @@ fn tiff_block_decode_preserves_uint8_lerc_intrinsic_validity_1698() {
     let dec = blk.decode_from_slice(&tiff).expect("decode LERC block");
     assert_eq!(
         dec.sample(0),
-        Some(Sample { value: SampleValue::U8(0), valid: true }),
+        Some(Sample {
+            value: SampleValue::U8(0),
+            valid: true
+        }),
         "genuine 0 in UInt8 LERC tile must remain valid"
     );
     assert_eq!(
         dec.sample(1),
-        Some(Sample { value: SampleValue::U8(0), valid: false }),
+        Some(Sample {
+            value: SampleValue::U8(0),
+            valid: false
+        }),
         "LERC-masked pixel in UInt8 LERC tile must be invalid"
     );
 }
@@ -420,23 +446,39 @@ fn tiff_block_mismatched_mask_grid_65x49_with_sparse_quadrant_and_edge_tiles() {
                 .bps(1)
                 .photometric(4)
                 .tiled(mtw, mth)
-                .tiles_bytes(mask_tiles.into_iter().map(Option::unwrap_or_default).collect()),
+                .tiles_bytes(
+                    mask_tiles
+                        .into_iter()
+                        .map(Option::unwrap_or_default)
+                        .collect(),
+                ),
         )
         .build();
 
     let idx = parse_cog(&buf).expect("parse 65x49 mismatched-grid masked TIFF");
-    assert!(matches!(idx.ifds[0].validity_sidecar(true), ValiditySidecar::Mask(_)));
+    assert!(matches!(
+        idx.ifds[0].validity_sidecar(true),
+        ValiditySidecar::Mask(_)
+    ));
 
     // Verify single-arg decode() fails loud rather than silently dropping the mismatched mask.
     let blk00 = idx
         .block(0, (0, 0), BandIndex::new(1).unwrap())
         .unwrap()
         .expect("tile (0,0)");
-    assert!(blk00.decode(blk00.range().slice(&buf).unwrap(), None).is_err());
+    assert!(
+        blk00
+            .decode(blk00.range().slice(&buf).unwrap(), None)
+            .is_err()
+    );
     match blk00.mask_block_plan() {
         Some(MaskBlockPlan::Stitched { pieces, .. }) => {
             // 3 non-sparse 16x16 quadrants overlap tile (0,0); quadrant (1,0) is sparse and omitted.
-            assert_eq!(pieces.len(), 3, "expected 3 populated mask pieces for tile (0,0)");
+            assert_eq!(
+                pieces.len(),
+                3,
+                "expected 3 populated mask pieces for tile (0,0)"
+            );
         }
         other => panic!("expected Stitched plan for tile (0,0), got {other:?}"),
     }

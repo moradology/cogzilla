@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use cogzilla_proj::{CrsModel, LonDomain, normalize_geographic_lon};
+use cogzilla_proj::{LonDomain, normalize_geographic_lon};
 use cogzilla_raster::Affine2D;
 use serde_json::Value;
 
@@ -345,26 +345,26 @@ impl ZarrGeo {
             ZarrGrid::Regular(aff) => self.crs.model.lon_domain(aff, self.width),
             ZarrGrid::Rectilinear1D(rect) => {
                 if !self.crs.model.is_geographic()
-                    && !matches!(self.crs.model.unshifted(), CrsModel::RotatedPole(_))
+                    && !matches!(self.crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_))
                 {
-                    return LonDomain::NONE;
+                    return LonDomain::Unwrapped;
                 }
                 LonDomain::from_bounds(rect.x.min_val, rect.x.max_val, self.width)
             }
-            ZarrGrid::Curvilinear2D(_) => LonDomain::NONE,
+            ZarrGrid::Curvilinear2D(_) => LonDomain::Unwrapped,
         }
     }
 
     /// Returns `Some(min_lon)` when this is a Geographic 1-D grid in `0..360` longitude domain.
     #[inline]
     pub fn geographic_0_360_min_lon(&self) -> Option<f64> {
-        self.lon_domain().wrap_lo
+        self.lon_domain().wrap_below()
     }
 
     /// Returns `Some(max_lon)` when this is a Geographic 1-D grid in negative `[-360..0]` domain.
     #[inline]
     pub fn geographic_neg_180_max_lon(&self) -> Option<f64> {
-        self.lon_domain().wrap_hi
+        self.lon_domain().wrap_above()
     }
 
     /// Map native CRS `(sx, sy)` to fractional pixel coordinate `(col, row)`, wrapping `0..360` or
@@ -374,7 +374,7 @@ impl ZarrGeo {
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
-        let sx = self.lon_domain().wrap_lon_into_domain(sx);
+        let sx = self.lon_domain().wrap(sx);
         self.crs_to_pixel_unwrapped(sx, sy)
     }
 
@@ -391,7 +391,7 @@ impl ZarrGeo {
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
-        let sx = self.lon_domain().wrap_lon_into_domain(sx);
+        let sx = self.lon_domain().wrap(sx);
         match &self.grid {
             ZarrGrid::Curvilinear2D(curv) => curv.crs_to_pixel_with_cursor(sx, sy, cursor),
             _ => self.crs_to_pixel_unwrapped(sx, sy),
@@ -462,7 +462,7 @@ impl ZarrGeo {
                 .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
         }
         let domain = self.lon_domain();
-        self.cover_unwrapped(domain.wrap_lon_into_domain(min_x), min_y, domain.wrap_lon_into_domain(max_x), max_y)
+        self.cover_unwrapped(domain.wrap(min_x), min_y, domain.wrap(max_x), max_y)
     }
 
     /// Compute the checked half-open covering [`cogzilla_raster::PixelWindow`] for a bounding box
@@ -536,7 +536,7 @@ impl ZarrGeo {
             return [-180.0, self.bounds[1], 180.0, self.bounds[3]];
         }
         match &self.grid {
-            ZarrGrid::Regular(aff) => self.crs.model.wgs84_bounds(aff, None, self.width, self.height),
+            ZarrGrid::Regular(aff) => self.crs.model.wgs84_bounds(aff, None, self.width, self.height).to_unwrapped_bounds().to_array(),
             ZarrGrid::Rectilinear1D(_) if self.crs.model.is_wgs84_degrees() => self.bounds,
             ZarrGrid::Rectilinear1D(_) => self.sample_edge_wgs84_bounds(),
             ZarrGrid::Curvilinear2D(curv) => curv.wgs84_bounds(&self.crs.model),
@@ -895,10 +895,10 @@ fn try_resolve_spatial_convention_geo(
 
     let mut lon_0_360 = false;
     let mut lon_wrap_shift = 0u32;
-    if crs.model.is_geographic() || matches!(crs.model, cogzilla_proj::CrsModel::RotatedPole(_)) {
+    if crs.model.is_geographic() || matches!(crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_)) {
         let x_min = x_first.min(x_last);
         let x_max = x_first.max(x_last);
-        let max_allowed = if matches!(crs.model, cogzilla_proj::CrsModel::RotatedPole(_)) {
+        let max_allowed = if matches!(crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_)) {
             540.0
         } else {
             360.0 + a.abs()
@@ -926,7 +926,7 @@ fn try_resolve_spatial_convention_geo(
 
     let affine = Affine2D { a, b: 0.0, c: x_origin, d: 0.0, e, f: y_origin };
     let bounds = if lon_0_360 && lon_wrap_shift > 0 {
-        crs.model.wgs84_bounds(&affine, None, width, height)
+        crs.model.wgs84_bounds(&affine, None, width, height).to_unwrapped_bounds().to_array()
     } else {
         let (x0, y0) = affine.forward(0.0, 0.0);
         let (x1, y1) = affine.forward(w as f64, h as f64);
@@ -1033,10 +1033,10 @@ fn derive_1d_geo(crs: ZarrCrs, x: AxisCoordinates<'_>, y: AxisCoordinates<'_>) -
 
         let mut lon_0_360 = false;
         let mut lon_wrap_shift = 0u32;
-        if crs.model.is_geographic() || matches!(crs.model, cogzilla_proj::CrsModel::RotatedPole(_)) {
+        if crs.model.is_geographic() || matches!(crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_)) {
             let x_min = x_vals.first().copied().unwrap_or(0.0).min(x_vals.last().copied().unwrap_or(0.0));
             let x_max = x_vals.first().copied().unwrap_or(0.0).max(x_vals.last().copied().unwrap_or(0.0));
-            let max_allowed = if matches!(crs.model, cogzilla_proj::CrsModel::RotatedPole(_)) {
+            let max_allowed = if matches!(crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_)) {
                 540.0
             } else {
                 360.0 + dx.abs()
@@ -1065,7 +1065,7 @@ fn derive_1d_geo(crs: ZarrCrs, x: AxisCoordinates<'_>, y: AxisCoordinates<'_>) -
         };
 
         let bounds = if lon_0_360 && lon_wrap_shift > 0 {
-            crs.model.wgs84_bounds(&affine, None, x_vals.len() as u32, y_vals.len() as u32)
+            crs.model.wgs84_bounds(&affine, None, x_vals.len() as u32, y_vals.len() as u32).to_unwrapped_bounds().to_array()
         } else {
             let (x0, y0) = affine.forward(0.0, 0.0);
             let (x1, y1) = affine.forward(w, h);
@@ -1092,13 +1092,13 @@ fn derive_1d_geo(crs: ZarrCrs, x: AxisCoordinates<'_>, y: AxisCoordinates<'_>) -
     let y_axis = y.rectilinear()?;
     let mut lon_0_360 = false;
     let mut lon_wrap_shift = 0u32;
-    if crs.model.is_geographic() || matches!(crs.model, cogzilla_proj::CrsModel::RotatedPole(_)) {
+    if crs.model.is_geographic() || matches!(crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_)) {
         let x_min = x_axis.centers.first().copied().unwrap_or(0.0).min(x_axis.centers.last().copied().unwrap_or(0.0));
         let x_max = x_axis.centers.first().copied().unwrap_or(0.0).max(x_axis.centers.last().copied().unwrap_or(0.0));
         let end_step = (x_axis.centers[1] - x_axis.centers[0])
             .abs()
             .max((x_axis.centers[x_axis.centers.len() - 1] - x_axis.centers[x_axis.centers.len() - 2]).abs());
-        let max_allowed = if matches!(crs.model, cogzilla_proj::CrsModel::RotatedPole(_)) {
+        let max_allowed = if matches!(crs.model.projection(), cogzilla_proj::Projection::RotatedPole(_)) {
             540.0
         } else {
             360.0 + end_step

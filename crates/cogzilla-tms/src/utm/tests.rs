@@ -82,7 +82,7 @@ fn rejects_invalid_coordinates() {
 #[test]
 fn all_60_zones_and_exact_norway_svalbard_boundaries() {
     // Every standard UTM zone 1..=60 in both hemispheres
-    for zone in 1u16..=60 {
+    for zone in 1u32..=60 {
         let lon = (zone as f64) * 6.0 - 183.0;
         assert_eq!(auto_utm_epsg(lon, 10.0).unwrap(), 32600 + zone);
         assert_eq!(auto_utm_epsg(lon, -10.0).unwrap(), 32700 + zone);

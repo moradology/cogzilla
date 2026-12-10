@@ -169,8 +169,8 @@ fn encode_zarr_npy_writes_valid_header_and_rio_tiler_f32_mask() {
 fn multiscale_downsample_factor_handles_cross_crs_mercator_over_epsg4326() {
     let base_res = 1.0 / 128.0;
     let tms = require_tms("WebMercatorQuad").unwrap();
-    let f_z10 = multiscale_downsample_factor(&CrsModel::Epsg3857, tms.tile_bounds(10, 163, 396, 0.0, 256).unwrap(), 256, &CrsModel::Geographic, base_res);
-    let f_z5 = multiscale_downsample_factor(&CrsModel::Epsg3857, tms.tile_bounds(5, 5, 12, 0.0, 256).unwrap(), 256, &CrsModel::Geographic, base_res);
+    let f_z10 = multiscale_downsample_factor(&CrsModel::WEB_MERCATOR, tms.tile_bounds(10, 163, 396, 0.0, 256).unwrap(), 256, &CrsModel::WGS84, base_res);
+    let f_z5 = multiscale_downsample_factor(&CrsModel::WEB_MERCATOR, tms.tile_bounds(5, 5, 12, 0.0, 256).unwrap(), 256, &CrsModel::WGS84, base_res);
     assert!(f_z10 < 1.0, "expected z10 downsample < 1.0, got {f_z10}");
     assert!(f_z5 > 4.0 && f_z5 < 8.0, "expected z5 downsample in (4, 8), got {f_z5}");
 }
@@ -194,9 +194,9 @@ fn zarr_query_parses_dst_crs_and_shape_mask() {
 #[test]
 fn reproject_bbox_between_crs_handles_4326_to_3857_and_back() {
     let wgs = [-122.5, 37.5, -122.0, 38.0];
-    let m = reproject_bbox_between_crs(wgs, &CrsModel::Geographic, &CrsModel::Epsg3857).expect("4326 -> 3857");
+    let m = reproject_bbox_between_crs(wgs, &CrsModel::WGS84, &CrsModel::WEB_MERCATOR).expect("4326 -> 3857");
     assert!(m[0] < m[2] && m[1] < m[3] && (m[0] - (-13636637.0)).abs() < 2000.0);
-    let back = reproject_bbox_between_crs(m, &CrsModel::Epsg3857, &CrsModel::Geographic).expect("3857 -> 4326");
+    let back = reproject_bbox_between_crs(m, &CrsModel::WEB_MERCATOR, &CrsModel::WGS84).expect("3857 -> 4326");
     for i in 0..4 {
         assert!((back[i] - wgs[i]).abs() < 1e-4, "roundtrip mismatch at {i}: {} vs {}", back[i], wgs[i]);
     }

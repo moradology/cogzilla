@@ -25,7 +25,12 @@ impl Lut2d {
         let mut rgba = vec![[0u8; 4]; 256 * 256].into_boxed_slice();
         for (i, px) in rgba.iter_mut().enumerate() {
             let (tx, ty) = ((i % 256) as f32 / 255.0, (i / 256) as f32 / 255.0);
-            let w = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
+            let w = [
+                (1.0 - tx) * (1.0 - ty),
+                tx * (1.0 - ty),
+                (1.0 - tx) * ty,
+                tx * ty,
+            ];
             let mix = std::array::from_fn(|k| (0..4).map(|c| w[c] * lab[c][k]).sum());
             let [r, g, b] = oklab_to_srgb(mix);
             *px = [r, g, b, 255];
@@ -69,7 +74,12 @@ pub enum Colormap2dName {
 
 impl Colormap2dName {
     /// Every built-in, in listing order.
-    pub const ALL: [Self; 4] = [Self::JoshuaStevens, Self::TealMagenta, Self::BlueOrange, Self::PurpleGreen];
+    pub const ALL: [Self; 4] = [
+        Self::JoshuaStevens,
+        Self::TealMagenta,
+        Self::BlueOrange,
+        Self::PurpleGreen,
+    ];
 
     /// Canonical query spelling.
     pub fn as_str(self) -> &'static str {
@@ -84,10 +94,30 @@ impl Colormap2dName {
     /// Corner colours `[x0y0, x1y0, x0y1, x1y1]`.
     pub fn corners(self) -> [[u8; 3]; 4] {
         match self {
-            Self::JoshuaStevens => [[0xe8, 0xe8, 0xe8], [0xc8, 0x5a, 0x5a], [0x64, 0xac, 0xbe], [0x57, 0x42, 0x49]],
-            Self::TealMagenta => [[0xf3, 0xf3, 0xf3], [0xbe, 0x64, 0xac], [0x5a, 0xc8, 0xc8], [0x3b, 0x49, 0x94]],
-            Self::BlueOrange => [[0xe8, 0xe8, 0xe8], [0xe4, 0xa0, 0x3c], [0x4f, 0x8f, 0xc0], [0x3c, 0x3c, 0x46]],
-            Self::PurpleGreen => [[0xf3, 0xf3, 0xf3], [0x8c, 0x62, 0xaa], [0x4d, 0xaf, 0x4a], [0x2a, 0x3a, 0x3a]],
+            Self::JoshuaStevens => [
+                [0xe8, 0xe8, 0xe8],
+                [0xc8, 0x5a, 0x5a],
+                [0x64, 0xac, 0xbe],
+                [0x57, 0x42, 0x49],
+            ],
+            Self::TealMagenta => [
+                [0xf3, 0xf3, 0xf3],
+                [0xbe, 0x64, 0xac],
+                [0x5a, 0xc8, 0xc8],
+                [0x3b, 0x49, 0x94],
+            ],
+            Self::BlueOrange => [
+                [0xe8, 0xe8, 0xe8],
+                [0xe4, 0xa0, 0x3c],
+                [0x4f, 0x8f, 0xc0],
+                [0x3c, 0x3c, 0x46],
+            ],
+            Self::PurpleGreen => [
+                [0xf3, 0xf3, 0xf3],
+                [0x8c, 0x62, 0xaa],
+                [0x4d, 0xaf, 0x4a],
+                [0x2a, 0x3a, 0x3a],
+            ],
         }
     }
 
@@ -138,7 +168,10 @@ pub fn colorize_bivariate_rgba(
 ) {
     for ((px, &vx), &vy) in out_rgba.chunks_exact_mut(4).zip(x).zip(y) {
         let rgba = if vx.is_finite() && vy.is_finite() {
-            lut.at(rescale_byte(vx, rescale_x.0, rescale_x.1), rescale_byte(vy, rescale_y.0, rescale_y.1))
+            lut.at(
+                rescale_byte(vx, rescale_x.0, rescale_x.1),
+                rescale_byte(vy, rescale_y.0, rescale_y.1),
+            )
         } else {
             [0; 4]
         };

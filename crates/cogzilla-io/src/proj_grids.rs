@@ -54,9 +54,13 @@ impl ProjGridStore {
     /// mock servers). The base must end in `/` and carry no query, fragment, or userinfo.
     pub fn with_base(base: &str) -> Result<Self, IoError> {
         let ok_scheme = base.starts_with("https://") || base.starts_with("http://");
-        let host_len = base.split_once("://").map_or(0, |(_, rest)| rest.split('/').next().map_or(0, str::len));
+        let host_len = base
+            .split_once("://")
+            .map_or(0, |(_, rest)| rest.split('/').next().map_or(0, str::len));
         if !ok_scheme || !base.ends_with('/') || base.contains(['?', '#', '@']) || host_len == 0 {
-            return Err(IoError::InvalidUri(format!("invalid PROJ grid base URL '{base}'")));
+            return Err(IoError::InvalidUri(format!(
+                "invalid PROJ grid base URL '{base}'"
+            )));
         }
         let trusted = base.to_string();
         let policy = reqwest::redirect::Policy::custom(move |attempt| {
@@ -72,10 +76,18 @@ impl ProjGridStore {
             .redirect(policy)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
-            .user_agent(concat!("cogzilla/", env!("CARGO_PKG_VERSION"), " (proj-grids)"));
+            .user_agent(concat!(
+                "cogzilla/",
+                env!("CARGO_PKG_VERSION"),
+                " (proj-grids)"
+            ));
         let certs = crate::store::builder::load_custom_ca_certs_from_env();
         let client = crate::store::builder::apply_custom_ca_certs(builder, &certs).build()?;
-        Ok(Self { base: base.into(), client, requests: Arc::default() })
+        Ok(Self {
+            base: base.into(),
+            client,
+            requests: Arc::default(),
+        })
     }
 
     /// The trusted base URL.
@@ -92,9 +104,13 @@ impl ProjGridStore {
     pub fn url_for(&self, file: &str) -> Result<String, IoError> {
         let bare = !file.is_empty()
             && !file.starts_with('.')
-            && file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            && file
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
         if !bare {
-            return Err(IoError::InvalidUri(format!("invalid PROJ grid name '{file}'")));
+            return Err(IoError::InvalidUri(format!(
+                "invalid PROJ grid name '{file}'"
+            )));
         }
         Ok(format!("{}{file}", self.base))
     }
@@ -103,13 +119,19 @@ impl ProjGridStore {
     pub async fn get_range(&self, file: &str, offset: u64, len: u64) -> Result<GridRange, IoError> {
         let url = self.url_for(file)?;
         if len == 0 {
-            return Ok(GridRange { bytes: Bytes::new(), validator: None });
+            return Ok(GridRange {
+                bytes: Bytes::new(),
+                validator: None,
+            });
         }
         self.requests.fetch_add(1, Ordering::Relaxed);
         let mut resp = self
             .client
             .get(&url)
-            .header(reqwest::header::RANGE, format!("bytes={offset}-{}", offset + len - 1))
+            .header(
+                reqwest::header::RANGE,
+                format!("bytes={offset}-{}", offset + len - 1),
+            )
             .send()
             .await?;
         let status = resp.status().as_u16();
@@ -117,15 +139,25 @@ impl ProjGridStore {
         let skip = match status {
             206 => 0,
             200 => offset,
-            416 => return Ok(GridRange { bytes: Bytes::new(), validator: None }),
+            416 => {
+                return Ok(GridRange {
+                    bytes: Bytes::new(),
+                    validator: None,
+                });
+            }
             _ => return Err(IoError::HttpStatus { status, url }),
         };
         let header = |name: reqwest::header::HeaderName| {
-            resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
         };
-        let validator = header(reqwest::header::ETAG).or_else(|| header(reqwest::header::LAST_MODIFIED));
+        let validator =
+            header(reqwest::header::ETAG).or_else(|| header(reqwest::header::LAST_MODIFIED));
         // Read no more than the range (plus any skipped prefix of a `200`).
-        let want = usize::try_from(skip.saturating_add(len)).map_err(|_| IoError::InvalidUri(url.clone()))?;
+        let want = usize::try_from(skip.saturating_add(len))
+            .map_err(|_| IoError::InvalidUri(url.clone()))?;
         let mut buf = BytesMut::new();
         while buf.len() < want {
             match resp.chunk().await? {
@@ -135,7 +167,10 @@ impl ProjGridStore {
         }
         let bytes = buf.freeze();
         let start = usize::try_from(skip).unwrap_or(usize::MAX).min(bytes.len());
-        Ok(GridRange { bytes: bytes.slice(start..), validator })
+        Ok(GridRange {
+            bytes: bytes.slice(start..),
+            validator,
+        })
     }
 }
 

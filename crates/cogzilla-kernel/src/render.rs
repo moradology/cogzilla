@@ -3,18 +3,20 @@ use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_proj::{CoordPlan, GRID_DIM};
-pub use cogzilla_raster::coord_scale::{exact_coord_scale, grid_coord_scale, separable_coord_scale};
+pub use cogzilla_raster::coord_scale::{
+    exact_coord_scale, grid_coord_scale, separable_coord_scale,
+};
 
 use crate::colormap::{ColormapLut, ColormapName};
 use crate::jpeg_fast::{empty_black_jpeg, encode_jpeg_rgb, encode_jpeg_rgba};
 use crate::png_fast::{
-    empty_transparent_png, encode_filtered_png_from_scratch, filter_sub_ga_row,
-    filter_sub_rgb_row, filter_sub_rgba_row, filter_sub_u8_row, prepare_png_scratch,
+    empty_transparent_png, encode_filtered_png_from_scratch, filter_sub_ga_row, filter_sub_rgb_row,
+    filter_sub_rgba_row, filter_sub_u8_row, prepare_png_scratch,
 };
 
 #[inline]
 fn build_plte_opaque(lut: &ColormapLut) -> &[u8] {
-    lut.rgb.as_flattened()
+    lut.rgb().as_flattened()
 }
 
 /// Checked `(pw, ph, pw * ph)` for a `(w + 2*halo) x (h + 2*halo)` padded plane.
@@ -39,12 +41,12 @@ mod rgb;
 mod scalar_color;
 mod single_band;
 mod speckle;
-mod viewshed;
 mod stencil;
 mod support;
 mod vector_field;
-mod wind_glyph;
+mod viewshed;
 mod widened;
+mod wind_glyph;
 
 pub use stencil::{checked_bilinear, checked_cubic};
 pub use support::footprint_cells;
@@ -61,70 +63,75 @@ pub use self::complex::{
 
 pub use self::dem::{
     CurvatureKind, DemAlgorithm, DemPlaneGrid, DemStencil3x3, OpennessKind, ShadedReliefStyle,
-    dem_gradient, encode_contours_rgb, encode_terrain_pixel, encode_terrain_plane_rgba,
-    encode_terrain_rgb, encode_terrarium_rgb, eval_dem_scalar_plane, eval_dem_stencil,
-    eval_shaded_relief_pixel, eval_shaded_relief_plane, eval_shaded_relief_plane_rgba,
-    eval_tpi_windowed, oklab_modulate_rgb, render_dem_algorithm, empty_terrain_tile_bytes,
+    dem_gradient, empty_terrain_tile_bytes, encode_contours_rgb, encode_terrain_pixel,
+    encode_terrain_plane_rgba, encode_terrain_rgb, encode_terrarium_rgb, eval_dem_scalar_plane,
+    eval_dem_stencil, eval_shaded_relief_pixel, eval_shaded_relief_plane,
+    eval_shaded_relief_plane_rgba, eval_tpi_windowed, oklab_modulate_rgb, render_dem_algorithm,
     render_terrain_tile, safe_rescale_denom, terrain_missing_planes, terrain_missing_rgba,
     terrain_sample_f32, terrain_sample_rgba, write_terrain_plane_rgba,
 };
+#[cfg(feature = "expr-vm")]
+pub use self::expr::render_expr_vm;
+pub use self::expr::{
+    render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3, render_bandmath4,
+    render_sar_rgb,
+};
+use self::expr::{render_eval_fn, render_plane_single};
 pub use self::horizon::{
     HorizonModulateParams, HorizonPlaneGrid, eval_horizon_plane, eval_horizon_plane_with_clean,
     eval_shaded_relief_horizon_plane, oklab_modulate_rgb_horizon,
+};
+pub use self::npy::{
+    encode_npy_exact_i64, encode_npy_exact_u64, encode_npy_f32_header, encode_npy_header,
+    encode_npy_typed, encode_npy_typed_f64, encode_npy_typed_f64_with,
+    encode_npy_typed_f64_with_alpha, f32_npy_shape, is_valid_mask_sample, npy_descr,
+    retype_f32_npy, retype_f32_npy_with, retype_value_with_mask, wrap_raw_f32_as_npy,
+    wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
 };
 pub use self::pansharpen::{
     PansharpenMethod, PansharpenParams, lowpass_pan_box_into, pansharpen_hpm_strip,
     pansharpen_pixel, pansharpen_scanline,
 };
-pub use self::viewshed::{
-    VIEWSHED_NODATA, VIEWSHED_OCCLUDED, VIEWSHED_VISIBLE, ViewshedError, ViewshedParams,
-    compute_viewshed,
+pub use self::rgb::{
+    LuptonParams, lupton_rgb_f32, lupton_rgb_u8, render_lupton_rgb, render_rgb_bands,
 };
+pub use self::scalar_color::{
+    ScalarColorizer, colorize_f32_plane_rgba, formula_levels, rescale_byte,
+};
+pub use self::single_band::{render_single_band, sample_bands_into, sample_single_band_into};
 pub use self::speckle::{
     SpeckleAlgorithm, apply_speckle_post_planes, render_speckle_tile, speckle_filter_plane,
     speckle_filter_plane_f64_cropped, speckle_filter_plane_into, speckle_filter_unpadded,
 };
-pub use self::npy::{
-    encode_npy_exact_i64, encode_npy_exact_u64, encode_npy_f32_header, encode_npy_header,
-    encode_npy_typed, encode_npy_typed_f64, encode_npy_typed_f64_with, encode_npy_typed_f64_with_alpha,
-    f32_npy_shape, is_valid_mask_sample, npy_descr, retype_f32_npy, retype_f32_npy_with,
-    retype_value_with_mask, wrap_raw_f32_as_npy, wrap_raw_f32_as_npy_with_alpha_mask,
-    wrap_raw_f32_as_npy_with_mask,
+pub use self::vector_field::{
+    DEFAULT_WIND_PNG_RANGE, EARTH_RADIUS_M, UvFrame, VectorAlgorithm, compute_kinematics,
+    pack_wind_png_rgba, rotate_uv_grid_to_earth, rotate_uv_grid_to_earth_sin_cos,
+};
+pub use self::viewshed::{
+    VIEWSHED_NODATA, VIEWSHED_OCCLUDED, VIEWSHED_VISIBLE, ViewshedError, ViewshedParams,
+    compute_viewshed,
 };
 use self::widened::{
     AxisTapTable, SeparableTables, lanczos3_lut, plan_separable_conv_scale,
     widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
-};
-pub use self::rgb::{LuptonParams, lupton_rgb_f32, lupton_rgb_u8, render_lupton_rgb, render_rgb_bands};
-pub use self::scalar_color::{ScalarColorizer, colorize_f32_plane_rgba, formula_levels, rescale_byte};
-pub use self::single_band::{render_single_band, sample_bands_into, sample_single_band_into};
-pub use self::vector_field::{
-    DEFAULT_WIND_PNG_RANGE, EARTH_RADIUS_M, UvFrame, VectorAlgorithm, compute_kinematics, pack_wind_png_rgba,
-    rotate_uv_grid_to_earth, rotate_uv_grid_to_earth_sin_cos,
-};
-pub use self::wind_glyph::{
-    BarbShape, DEFAULT_GLYPH_LINE_WIDTH, DEFAULT_GLYPH_SPACING, DEFAULT_QUIVER_SCALE, GLYPH_SPACING_RANGE,
-    GlyphKind, GlyphStyle, GlyphVector, KNOTS_PER_MPS, MAX_BARB_KNOTS, MIN_GLYPH_HALO, SpeedUnits, barb_shape,
-    barb_staff_bearing_deg, quiver_bearing_deg, render_wind_glyphs,
 };
 pub use self::widened::{
     WidenedSampler, gdal_kernel_scale, kernel_widens, plan_widened_scale,
     sample_f64_kernel_widened, sample_kernel_widened, separable_axes, widened_kernel_radius,
     widened_plane, widened_plane_separable,
 };
-use self::expr::{render_eval_fn, render_plane_single};
-pub use self::expr::{
-    render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3, render_bandmath4,
-    render_sar_rgb,
+pub use self::wind_glyph::{
+    BarbShape, DEFAULT_GLYPH_LINE_WIDTH, DEFAULT_GLYPH_SPACING, DEFAULT_QUIVER_SCALE,
+    GLYPH_SPACING_RANGE, GlyphKind, GlyphStyle, GlyphVector, KNOTS_PER_MPS, MAX_BARB_KNOTS,
+    MIN_GLYPH_HALO, SpeedUnits, barb_shape, barb_staff_bearing_deg, quiver_bearing_deg,
+    render_wind_glyphs,
 };
-#[cfg(feature = "expr-vm")]
-pub use self::expr::render_expr_vm;
 
-/// A palette for a colour-mapped tile that may have empty pixels, and the colour-map entry
-/// that gives up its index (see `ColormapLut::nodata_plte`; `nodata_index` places a byte value).
+/// The palette for a colour-mapped tile that may have empty pixels
+/// ([`NodataPalette::index`](crate::colormap::NodataPalette::index) places a byte value).
 #[inline]
-fn build_plte_nodata(lut: &ColormapLut) -> (&[u8; 768], u8) {
-    lut.nodata_plte()
+fn build_plte_nodata(lut: &ColormapLut) -> &crate::colormap::NodataPalette {
+    lut.nodata_palette()
 }
 
 use crate::source::BandSource;
@@ -217,12 +224,19 @@ pub enum JxlIntent {
 pub enum OutputFormat {
     Png,
     /// `quality: None` = lossless WebP, `Some(q)` = lossy quality (e.g. `82.0`).
-    Webp { quality: Option<f32> },
+    Webp {
+        quality: Option<f32>,
+    },
     /// JPEG (lossy quality `1..=100`, default `85`).
-    Jpeg { quality: u8 },
+    Jpeg {
+        quality: u8,
+    },
     /// AVIF (AV1 still image; `quality` `1..=100`, default `65`; rav1e `speed` `1..=10`,
     /// default `8`). Encodes only with the `avif-encode` feature.
-    Avif { quality: u8, speed: u8 },
+    Avif {
+        quality: u8,
+        speed: u8,
+    },
     /// JPEG-XL (`image/jxl`; `lossless: true` or near-lossless `quality` `1.0..=100.0`).
     /// Encodes only with the `jxl-encode` feature on non-`wasm32` targets.
     Jxl {
@@ -298,7 +312,9 @@ impl std::str::FromStr for OutputFormat {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "png" => Ok(Self::Png),
-            "webp" => Ok(Self::Webp { quality: Some(82.0) }),
+            "webp" => Ok(Self::Webp {
+                quality: Some(82.0),
+            }),
             "jpeg" | "jpg" => Ok(Self::Jpeg { quality: 85 }),
             #[cfg(feature = "avif-encode")]
             "avif" => Ok(Self::Avif {
@@ -893,12 +909,7 @@ impl<'a> SingleBlockRef<'a> {
     }
 
     #[inline(always)]
-    fn sample_nearest_row_f32<const N: usize>(
-        &self,
-        x_idx: &[usize; N],
-        vy: f32,
-        out: &mut [f32],
-    ) {
+    fn sample_nearest_row_f32<const N: usize>(&self, x_idx: &[usize; N], vy: f32, out: &mut [f32]) {
         let max_y = (self.height() as i32 - 1).max(0);
         let y0 = nearest_block_index(vy, self.base_row(), max_y);
         match *self {
@@ -956,12 +967,20 @@ impl<'a> SingleBlockRef<'a> {
 /// baseline x86-64 SSE2 builds (where `f32::floor` emits a `floorf@PLT` call per pixel).
 #[inline(always)]
 fn fast_floor_i32(x: f32) -> (i32, f32) {
-    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32", target_feature = "sse4.1"))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "wasm32",
+        target_feature = "sse4.1"
+    ))]
     {
         let f = x.floor();
         (f as i32, x - f)
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32", target_feature = "sse4.1")))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "wasm32",
+        target_feature = "sse4.1"
+    )))]
     {
         let i = x as i32;
         let adj = i.saturating_sub((i as f32 > x) as i32);
@@ -981,7 +1000,8 @@ pub(crate) fn sample_bilinear_outlined<const CLEAN: bool>(
 
 #[inline(always)]
 fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
-    if CLEAN || (src.scale_offset().is_some() && src.clean_interpolation() && u >= 0.0 && v >= 0.0) {
+    if CLEAN || (src.scale_offset().is_some() && src.clean_interpolation() && u >= 0.0 && v >= 0.0)
+    {
         let (x, fx) = fast_floor_i32(u);
         let (y, fy) = fast_floor_i32(v);
         if CLEAN || (x < src.ifd_w().saturating_sub(1) && y < src.ifd_h().saturating_sub(1)) {
@@ -992,7 +1012,9 @@ fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f
             }
         }
     }
-    let Some(p) = stencil::BandStencil::for_band(src, u, v) else { return f32::NAN };
+    let Some(p) = stencil::BandStencil::for_band(src, u, v) else {
+        return f32::NAN;
+    };
     if (p.x as u32) < (src.ifd_w().saturating_sub(1).max(0) as u32)
         && (p.y as u32) < (src.ifd_h().saturating_sub(1).max(0) as u32)
         && src.nodata_override().is_none()
@@ -1070,7 +1092,9 @@ fn cubic_weights<T: ResampleFloat>(t: T) -> [T; 4] {
 
 #[inline(always)]
 pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
-    let Some(p) = stencil::BandStencil::for_band(src, u, v) else { return f32::NAN };
+    let Some(p) = stencil::BandStencil::for_band(src, u, v) else {
+        return f32::NAN;
+    };
 
     // Fast SIMD path: all 16 samples lie strictly inside one clean f32 block.
     if let Some((base_ptr, stride)) = src.interior_4x4_f32(p.x, p.y) {
@@ -1099,8 +1123,14 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
             let r2 = _mm_loadu_ps(base_ptr.add(stride * 2));
             let r3 = _mm_loadu_ps(base_ptr.add(stride * 3));
             let col = _mm_add_ps(
-                _mm_add_ps(_mm_mul_ps(r0, _mm_set1_ps(wy[0])), _mm_mul_ps(r1, _mm_set1_ps(wy[1]))),
-                _mm_add_ps(_mm_mul_ps(r2, _mm_set1_ps(wy[2])), _mm_mul_ps(r3, _mm_set1_ps(wy[3]))),
+                _mm_add_ps(
+                    _mm_mul_ps(r0, _mm_set1_ps(wy[0])),
+                    _mm_mul_ps(r1, _mm_set1_ps(wy[1])),
+                ),
+                _mm_add_ps(
+                    _mm_mul_ps(r2, _mm_set1_ps(wy[2])),
+                    _mm_mul_ps(r3, _mm_set1_ps(wy[3])),
+                ),
             );
             let prod = _mm_mul_ps(col, vwx);
             let shuf = _mm_movehl_ps(prod, prod);
@@ -1117,8 +1147,14 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
             let r2 = v128_load(base_ptr.add(stride * 2) as *const v128);
             let r3 = v128_load(base_ptr.add(stride * 3) as *const v128);
             let col = f32x4_add(
-                f32x4_add(f32x4_mul(r0, f32x4_splat(wy[0])), f32x4_mul(r1, f32x4_splat(wy[1]))),
-                f32x4_add(f32x4_mul(r2, f32x4_splat(wy[2])), f32x4_mul(r3, f32x4_splat(wy[3]))),
+                f32x4_add(
+                    f32x4_mul(r0, f32x4_splat(wy[0])),
+                    f32x4_mul(r1, f32x4_splat(wy[1])),
+                ),
+                f32x4_add(
+                    f32x4_mul(r2, f32x4_splat(wy[2])),
+                    f32x4_mul(r3, f32x4_splat(wy[3])),
+                ),
             );
             let prod = f32x4_mul(col, vwx);
             let s1 = f32x4_add(prod, u32x4_shuffle::<2, 3, 0, 1>(prod, prod));
@@ -1134,7 +1170,8 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
             let mut acc = 0.0f32;
             for j in 0..4 {
                 let rp = base_ptr.add(j * stride);
-                let row = *rp * wx[0] + *rp.add(1) * wx[1] + *rp.add(2) * wx[2] + *rp.add(3) * wx[3];
+                let row =
+                    *rp * wx[0] + *rp.add(1) * wx[1] + *rp.add(2) * wx[2] + *rp.add(3) * wx[3];
                 acc += row * wy[j];
             }
             return src.scale_interpolated(acc);
@@ -1228,7 +1265,14 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
         return T::NAN;
     }
     if mode.is_footprint() {
-        return sample_footprint_exact_impl::<T>(src, u.to_f64(), v.to_f64(), scale_x, scale_y, mode);
+        return sample_footprint_exact_impl::<T>(
+            src,
+            u.to_f64(),
+            v.to_f64(),
+            scale_x,
+            scale_y,
+            mode,
+        );
     }
     if !T::contains_sample(src, u, v) {
         return T::NAN;
@@ -1432,22 +1476,72 @@ impl ResampleFloat for f32 {
     const POINT_WEIGHT_EPS: Self = 1e-6;
     const SKIP_ZERO_LANCZOS_WEIGHT: bool = false;
 
-    #[inline(always)] fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self { src.sample_checked(ix, iy) }
-    #[inline(always)] fn contains_sample(src: &BandSource<'_>, u: Self, v: Self) -> bool { src.contains_sample(u, v) }
-    #[inline(always)] fn is_nan(self) -> bool { self.is_nan() }
-    #[inline(always)] fn abs(self) -> Self { self.abs() }
-    #[inline(always)] fn exp(self) -> Self { self.exp() }
-    #[inline(always)] fn to_f64(self) -> f64 { self as f64 }
-    #[inline(always)] fn from_f64(v: f64) -> Self { v as f32 }
-    #[inline(always)] fn floor_and_frac(self) -> (i32, Self) { fast_floor_i32(self) }
-    #[inline(always)] fn normalize_zero_bits(self) -> (u32, Self) { let n = if self == 0.0 { 0.0f32 } else { self }; (n.to_bits(), n) }
-    #[inline(always)] fn total_cmp(&self, other: &Self) -> std::cmp::Ordering { f32::total_cmp(self, other) }
-    #[inline(always)] fn lerp(lo: Self, hi: Self, frac: f64) -> Self { let f = frac as f32; lo * (1.0 - f) + hi * f }
-    #[inline(always)] fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { sample_nearest::<false>(src, u, v) }
-    #[inline(always)] fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { sample_bilinear_outlined::<false>(src, u, v) }
-    #[inline(always)] fn sample_cubic_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { sample_cubic(src, u, v) }
-    #[inline(always)] fn cubic_spline_weights(t: Self) -> [Self; 4] { cubic_spline_weights(t) }
-    #[inline(always)] fn lanczos3_weight(x: Self) -> Self { lanczos3_weight(x) }
+    #[inline(always)]
+    fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self {
+        src.sample_checked(ix, iy)
+    }
+    #[inline(always)]
+    fn contains_sample(src: &BandSource<'_>, u: Self, v: Self) -> bool {
+        src.contains_sample(u, v)
+    }
+    #[inline(always)]
+    fn is_nan(self) -> bool {
+        self.is_nan()
+    }
+    #[inline(always)]
+    fn abs(self) -> Self {
+        self.abs()
+    }
+    #[inline(always)]
+    fn exp(self) -> Self {
+        self.exp()
+    }
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v as f32
+    }
+    #[inline(always)]
+    fn floor_and_frac(self) -> (i32, Self) {
+        fast_floor_i32(self)
+    }
+    #[inline(always)]
+    fn normalize_zero_bits(self) -> (u32, Self) {
+        let n = if self == 0.0 { 0.0f32 } else { self };
+        (n.to_bits(), n)
+    }
+    #[inline(always)]
+    fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        f32::total_cmp(self, other)
+    }
+    #[inline(always)]
+    fn lerp(lo: Self, hi: Self, frac: f64) -> Self {
+        let f = frac as f32;
+        lo * (1.0 - f) + hi * f
+    }
+    #[inline(always)]
+    fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
+        sample_nearest::<false>(src, u, v)
+    }
+    #[inline(always)]
+    fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
+        sample_bilinear_outlined::<false>(src, u, v)
+    }
+    #[inline(always)]
+    fn sample_cubic_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
+        sample_cubic(src, u, v)
+    }
+    #[inline(always)]
+    fn cubic_spline_weights(t: Self) -> [Self; 4] {
+        cubic_spline_weights(t)
+    }
+    #[inline(always)]
+    fn lanczos3_weight(x: Self) -> Self {
+        lanczos3_weight(x)
+    }
     #[inline(always)]
     fn lanczos_fast_block(
         src: &BandSource<'_>,
@@ -1493,25 +1587,67 @@ impl ResampleFloat for f64 {
     const POINT_WEIGHT_EPS: Self = 1e-12;
     const SKIP_ZERO_LANCZOS_WEIGHT: bool = true;
 
-    #[inline(always)] fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self { src.sample_f64_checked(ix, iy) }
-    #[inline(always)] fn contains_sample(src: &BandSource<'_>, u: Self, v: Self) -> bool { src.contains_sample_f64(u, v) }
-    #[inline(always)] fn is_nan(self) -> bool { self.is_nan() }
-    #[inline(always)] fn abs(self) -> Self { self.abs() }
-    #[inline(always)] fn exp(self) -> Self { self.exp() }
-    #[inline(always)] fn to_f64(self) -> f64 { self }
-    #[inline(always)] fn from_f64(v: f64) -> Self { v }
-    #[inline(always)] fn floor_and_frac(self) -> (i32, Self) { let i = self.floor() as i32; (i, self - i as f64) }
-    #[inline(always)] fn normalize_zero_bits(self) -> (u64, Self) { let n = if self == 0.0 { 0.0f64 } else { self }; (n.to_bits(), n) }
-    #[inline(always)] fn total_cmp(&self, other: &Self) -> std::cmp::Ordering { f64::total_cmp(self, other) }
-    #[inline(always)] fn lerp(lo: Self, hi: Self, frac: f64) -> Self { lo * (1.0 - frac) + hi * frac }
-    #[inline(always)] fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { src.sample_f64_checked(nearest_index_f64(u), nearest_index_f64(v)) }
+    #[inline(always)]
+    fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self {
+        src.sample_f64_checked(ix, iy)
+    }
+    #[inline(always)]
+    fn contains_sample(src: &BandSource<'_>, u: Self, v: Self) -> bool {
+        src.contains_sample_f64(u, v)
+    }
+    #[inline(always)]
+    fn is_nan(self) -> bool {
+        self.is_nan()
+    }
+    #[inline(always)]
+    fn abs(self) -> Self {
+        self.abs()
+    }
+    #[inline(always)]
+    fn exp(self) -> Self {
+        self.exp()
+    }
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self
+    }
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn floor_and_frac(self) -> (i32, Self) {
+        let i = self.floor() as i32;
+        (i, self - i as f64)
+    }
+    #[inline(always)]
+    fn normalize_zero_bits(self) -> (u64, Self) {
+        let n = if self == 0.0 { 0.0f64 } else { self };
+        (n.to_bits(), n)
+    }
+    #[inline(always)]
+    fn total_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        f64::total_cmp(self, other)
+    }
+    #[inline(always)]
+    fn lerp(lo: Self, hi: Self, frac: f64) -> Self {
+        lo * (1.0 - frac) + hi * frac
+    }
+    #[inline(always)]
+    fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
+        src.sample_f64_checked(nearest_index_f64(u), nearest_index_f64(v))
+    }
     #[inline(always)]
     fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
-        checked_bilinear(u, v, (src.ifd_w().into(), src.ifd_h().into()), |x, y| src.sample_f64_checked(x as i32, y as i32))
+        checked_bilinear(u, v, (src.ifd_w().into(), src.ifd_h().into()), |x, y| {
+            src.sample_f64_checked(x as i32, y as i32)
+        })
     }
     #[inline(always)]
     fn sample_cubic_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
-        checked_cubic(u, v, (src.ifd_w().into(), src.ifd_h().into()), |x, y| src.sample_f64_checked(x as i32, y as i32))
+        checked_cubic(u, v, (src.ifd_w().into(), src.ifd_h().into()), |x, y| {
+            src.sample_f64_checked(x as i32, y as i32)
+        })
     }
     #[inline(always)]
     fn cubic_spline_weights(t: Self) -> [Self; 4] {
@@ -1537,7 +1673,13 @@ impl ResampleFloat for f64 {
         }
     }
     #[inline(always)]
-    fn lanczos_fast_block(_: &BandSource<'_>, _: i32, _: i32, _: &[Self; 6], _: &[Self; 6]) -> Option<Self> {
+    fn lanczos_fast_block(
+        _: &BandSource<'_>,
+        _: i32,
+        _: i32,
+        _: &[Self; 6],
+        _: &[Self; 6],
+    ) -> Option<Self> {
         None
     }
 }
@@ -1808,9 +1950,11 @@ fn for_each_pixel_in_row<const N: usize, F: FnMut(usize, f32, f32)>(
 
             for gx in 0..(GRID_DIM - 1) {
                 let u_l = grid_u[row0 + gx] + (grid_u[row1 + gx] - grid_u[row0 + gx]) * ty;
-                let u_r = grid_u[row0 + gx + 1] + (grid_u[row1 + gx + 1] - grid_u[row0 + gx + 1]) * ty;
+                let u_r =
+                    grid_u[row0 + gx + 1] + (grid_u[row1 + gx + 1] - grid_u[row0 + gx + 1]) * ty;
                 let v_l = grid_v[row0 + gx] + (grid_v[row1 + gx] - grid_v[row0 + gx]) * ty;
-                let v_r = grid_v[row0 + gx + 1] + (grid_v[row1 + gx + 1] - grid_v[row0 + gx + 1]) * ty;
+                let v_r =
+                    grid_v[row0 + gx + 1] + (grid_v[row1 + gx + 1] - grid_v[row0 + gx + 1]) * ty;
 
                 let du = u_r - u_l;
                 let dv = v_r - v_l;
@@ -1854,12 +1998,7 @@ pub fn sample_f64_scaled(
 /// Full-precision `f64` point/resampling sampler for wide dtypes (`Uint32`, `Int32`, `Uint64`,
 /// `Int64`, `Float64`) on numeric data-array outputs (`.npy` / raw `f64`).
 #[inline]
-pub fn sample_f64_general(
-    src: &BandSource<'_>,
-    u: f64,
-    v: f64,
-    mode: ResampleMode,
-) -> f64 {
+pub fn sample_f64_general(src: &BandSource<'_>, u: f64, v: f64, mode: ResampleMode) -> f64 {
     sample_general_unwidened_impl::<f64>(src, u, v, 1.0, 1.0, mode)
 }
 
@@ -1921,8 +2060,12 @@ pub fn empty_tile_bytes(tile_size: u32, format: OutputFormat, num_bands: usize) 
             static RGBA_256: OnceLock<Bytes> = OnceLock::new();
             static RGBA_512: OnceLock<Bytes> = OnceLock::new();
             match tile_size {
-                256 => RGBA_256.get_or_init(|| Bytes::from(vec![0u8; 256 * 256 * 4])).clone(),
-                512 => RGBA_512.get_or_init(|| Bytes::from(vec![0u8; 512 * 512 * 4])).clone(),
+                256 => RGBA_256
+                    .get_or_init(|| Bytes::from(vec![0u8; 256 * 256 * 4]))
+                    .clone(),
+                512 => RGBA_512
+                    .get_or_init(|| Bytes::from(vec![0u8; 512 * 512 * 4]))
+                    .clone(),
                 _ => Bytes::from(vec![0u8; (tile_size as usize) * (tile_size as usize) * 4]),
             }
         }
@@ -1956,9 +2099,9 @@ pub(super) fn encode_rgba_or_rgb_tail_wh(
             OutputFormat::Avif { quality, speed } => {
                 crate::avif::encode_avif_rgb(width, height, buf, quality, speed)
             }
-            OutputFormat::Jxl { quality, lossless, .. } => {
-                crate::jxl::encode_jxl_rgb(width, height, buf, quality, lossless)
-            }
+            OutputFormat::Jxl {
+                quality, lossless, ..
+            } => crate::jxl::encode_jxl_rgb(width, height, buf, quality, lossless),
             OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
             _ => unreachable!(),
         }
@@ -1969,9 +2112,9 @@ pub(super) fn encode_rgba_or_rgb_tail_wh(
             OutputFormat::Avif { quality, speed } => {
                 crate::avif::encode_avif_rgba(width, height, buf, quality, speed)
             }
-            OutputFormat::Jxl { quality, lossless, .. } => {
-                crate::jxl::encode_jxl_rgba(width, height, buf, quality, lossless)
-            }
+            OutputFormat::Jxl {
+                quality, lossless, ..
+            } => crate::jxl::encode_jxl_rgba(width, height, buf, quality, lossless),
             OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
             _ => unreachable!(),
         }
@@ -2011,10 +2154,7 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
                             row_buf[x * 3 + 1] = src[x * 4 + 1];
                             row_buf[x * 3 + 2] = src[x * 4 + 2];
                         }
-                        filter_sub_rgb_row(
-                            row_buf,
-                            &mut filtered[y * row_len..(y + 1) * row_len],
-                        );
+                        filter_sub_rgb_row(row_buf, &mut filtered[y * row_len..(y + 1) * row_len]);
                     }
                     encode_filtered_png_from_scratch(size, size, 2, filtered, total)
                 } else {
@@ -2044,12 +2184,14 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
         OutputFormat::Avif { quality, speed } => {
             crate::avif::encode_avif_rgba(size, size, rgba, quality, speed)
         }
-        OutputFormat::Jxl { quality, lossless, .. } => {
-            crate::jxl::encode_jxl_rgba(size, size, rgba, quality, lossless)
-        }
-        OutputFormat::RawRgba | OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            Bytes::copy_from_slice(rgba)
-        }
+        OutputFormat::Jxl {
+            quality, lossless, ..
+        } => crate::jxl::encode_jxl_rgba(size, size, rgba, quality, lossless),
+        OutputFormat::RawRgba
+        | OutputFormat::RawF32
+        | OutputFormat::RawF64
+        | OutputFormat::Npy
+        | OutputFormat::NpyF64 => Bytes::copy_from_slice(rgba),
     }
 }
 
@@ -2057,7 +2199,12 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
 /// `r == g == b`), written as TiTiler writes one band: a PNG of one channel (`L`) when every
 /// pixel is there and of two (`LA`) when not, and a JPEG of one component. Other formats are
 /// written as [`encode_rgba_tile`] writes them.
-pub fn encode_grey_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: OutputFormat) -> Bytes {
+pub fn encode_grey_rgba_tile(
+    rgba: &[u8],
+    size: u32,
+    all_opaque: bool,
+    format: OutputFormat,
+) -> Bytes {
     let n = size as usize;
     let luma = |p: &[u8]| if p[3] == 0 { 0 } else { p[0] };
     match format {
@@ -2111,9 +2258,9 @@ pub fn encode_grey_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: O
             let grey: Vec<u8> = rgba.chunks_exact(4).take(n * n).map(luma).collect();
             crate::jpeg_fast::encode_jpeg_gray(size, size, &grey, quality)
         }
-        OutputFormat::Jxl { quality, lossless, .. } => {
-            crate::jxl::encode_jxl_grey_rgba(size, size, rgba, all_opaque, quality, lossless)
-        }
+        OutputFormat::Jxl {
+            quality, lossless, ..
+        } => crate::jxl::encode_jxl_grey_rgba(size, size, rgba, all_opaque, quality, lossless),
         _ => encode_rgba_tile(rgba, size, all_opaque, format),
     }
 }
@@ -2139,9 +2286,11 @@ fn fill_uv_row<const N: usize>(
             let row1 = (gy + 1) * GRID_DIM;
             for gx in 0..(GRID_DIM - 1) {
                 let u_l = grid_u[row0 + gx] + (grid_u[row1 + gx] - grid_u[row0 + gx]) * ty;
-                let u_r = grid_u[row0 + gx + 1] + (grid_u[row1 + gx + 1] - grid_u[row0 + gx + 1]) * ty;
+                let u_r =
+                    grid_u[row0 + gx + 1] + (grid_u[row1 + gx + 1] - grid_u[row0 + gx + 1]) * ty;
                 let v_l = grid_v[row0 + gx] + (grid_v[row1 + gx] - grid_v[row0 + gx]) * ty;
-                let v_r = grid_v[row0 + gx + 1] + (grid_v[row1 + gx + 1] - grid_v[row0 + gx + 1]) * ty;
+                let v_r =
+                    grid_v[row0 + gx + 1] + (grid_v[row1 + gx + 1] - grid_v[row0 + gx + 1]) * ty;
                 let du = u_r - u_l;
                 let dv = v_r - v_l;
                 let base_x = gx * cell_px;

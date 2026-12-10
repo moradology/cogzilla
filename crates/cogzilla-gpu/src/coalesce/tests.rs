@@ -18,7 +18,9 @@ impl WorkerState {
 
 #[test]
 fn heterogeneous_concurrent_burst_coalesces_and_matches_serial() {
-    let Some(ctx) = crate::context::test_gpu_context("heterogeneous_concurrent_burst_coalesces_and_matches_serial") else {
+    let Some(ctx) = crate::context::test_gpu_context(
+        "heterogeneous_concurrent_burst_coalesces_and_matches_serial",
+    ) else {
         return;
     };
 
@@ -40,10 +42,14 @@ fn heterogeneous_concurrent_burst_coalesces_and_matches_serial() {
     let slab_b = make_slab(1.3);
 
     let n = 128usize;
-    let u: Vec<f32> = (0..n).map(|i| 8.0 + (i as f32 / n as f32) * 238.0).collect();
-    let v: Vec<f32> = (0..n).map(|i| 8.0 + (i as f32 / n as f32) * 238.0).collect();
+    let u: Vec<f32> = (0..n)
+        .map(|i| 8.0 + (i as f32 / n as f32) * 238.0)
+        .collect();
+    let v: Vec<f32> = (0..n)
+        .map(|i| 8.0 + (i as f32 / n as f32) * 238.0)
+        .collect();
     let lut = cogzilla_kernel::ColormapName::Viridis.lut();
-    let lut_u32 = pack_rgb_lut(&lut.rgb);
+    let lut_u32 = pack_rgb_lut(lut.rgb());
 
     let serial_coalescer = GpuCoalescer::new(&ctx, 1, 0);
     // Serial ground truth for 3 distinct job types
@@ -156,7 +162,10 @@ fn heterogeneous_concurrent_burst_coalesces_and_matches_serial() {
         match kind {
             0 => assert_eq!(out, ref_cm, "coalesced IndexedU8 must be bit-identical"),
             1 => assert_eq!(out, ref_f32, "coalesced RawF32 must be bit-identical"),
-            _ => assert_eq!(out, ref_dem, "coalesced DEM Hillshade must be bit-identical"),
+            _ => assert_eq!(
+                out, ref_dem,
+                "coalesced DEM Hillshade must be bit-identical"
+            ),
         }
     }
     let st = coalescer.stats();
@@ -169,7 +178,8 @@ fn heterogeneous_concurrent_burst_coalesces_and_matches_serial() {
 
 #[test]
 fn five_family_multiband_burst_matches_serial() {
-    let Some(ctx) = crate::context::test_gpu_context("five_family_multiband_burst_matches_serial") else {
+    let Some(ctx) = crate::context::test_gpu_context("five_family_multiband_burst_matches_serial")
+    else {
         return;
     };
 
@@ -402,8 +412,20 @@ fn dem_algorithm_gpu_modes_match_terrain_wgsl() {
         ),
         ("Slope", DemAlgorithm::Slope { z_factor: 1.0 }, Some(1)),
         ("Aspect", DemAlgorithm::Aspect, Some(2)),
-        ("Terrarium", DemAlgorithm::Terrarium { nodata_height: None }, Some(3)),
-        ("TerrainRgb", DemAlgorithm::TerrainRgb { nodata_height: None }, Some(4)),
+        (
+            "Terrarium",
+            DemAlgorithm::Terrarium {
+                nodata_height: None,
+            },
+            Some(3),
+        ),
+        (
+            "TerrainRgb",
+            DemAlgorithm::TerrainRgb {
+                nodata_height: None,
+            },
+            Some(4),
+        ),
         (
             "MultidirectionalHillshade",
             DemAlgorithm::MultidirectionalHillshade {
@@ -436,10 +458,38 @@ fn dem_algorithm_gpu_modes_match_terrain_wgsl() {
             Some(7),
         ),
         ("Tri", DemAlgorithm::Tri { normalize: false }, Some(8)),
-        ("Roughness", DemAlgorithm::Roughness { normalize: false }, Some(9)),
-        ("TpiR1", DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }, Some(10)),
-        ("TpiR4", DemAlgorithm::Tpi { radius: 4, radius_m: None, normalize: false }, Some(15)),
-        ("Svf", DemAlgorithm::Svf { radius: 32, directions: 8, z_factor: 1.0 }, Some(11)),
+        (
+            "Roughness",
+            DemAlgorithm::Roughness { normalize: false },
+            Some(9),
+        ),
+        (
+            "TpiR1",
+            DemAlgorithm::Tpi {
+                radius: 1,
+                radius_m: None,
+                normalize: false,
+            },
+            Some(10),
+        ),
+        (
+            "TpiR4",
+            DemAlgorithm::Tpi {
+                radius: 4,
+                radius_m: None,
+                normalize: false,
+            },
+            Some(15),
+        ),
+        (
+            "Svf",
+            DemAlgorithm::Svf {
+                radius: 32,
+                directions: 8,
+                z_factor: 1.0,
+            },
+            Some(11),
+        ),
         (
             "Openness",
             DemAlgorithm::Openness {
@@ -489,14 +539,15 @@ fn dem_algorithm_gpu_modes_match_terrain_wgsl() {
 
 #[test]
 fn unsupported_mode_returns_unsupported_distinct_from_invalid_dimensions() {
-    let Some(ctx) = crate::context::test_gpu_context("unsupported_mode_returns_unsupported_distinct_from_invalid_dimensions") else {
+    let Some(ctx) = crate::context::test_gpu_context(
+        "unsupported_mode_returns_unsupported_distinct_from_invalid_dimensions",
+    ) else {
         return;
     };
     let coalescer = GpuCoalescer::new(&ctx, 4, 200);
     let plane = vec![1.0f32; 16];
     let slab = Arc::new(
-        GpuMultiBandSlab::upload_bands(&ctx.device, &[&plane, &plane, &plane], 4, 4, 4)
-            .unwrap(),
+        GpuMultiBandSlab::upload_bands(&ctx.device, &[&plane, &plane, &plane], 4, 4, 4).unwrap(),
     );
     let plan = OwnedCoordPlan::Separable1D {
         u: vec![0.0, 1.0, 2.0, 3.0],
@@ -588,7 +639,11 @@ fn unsupported_mode_returns_unsupported_distinct_from_invalid_dimensions() {
                 slab: Arc::clone(&slab),
                 plan: plan4(),
                 mode: GpuColormapMode::Nearest,
-                alg: SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: false },
+                alg: SpeckleAlgorithm::Lee {
+                    window: 3,
+                    looks: 1.0,
+                    to_db: false,
+                },
                 post,
                 rescale_min: [0.0; 3],
                 rescale_max: [1.0; 3],
@@ -603,7 +658,9 @@ fn unsupported_mode_returns_unsupported_distinct_from_invalid_dimensions() {
 
 #[test]
 fn failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly() {
-    let Some(ctx) = crate::context::test_gpu_context("failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly") else {
+    let Some(ctx) = crate::context::test_gpu_context(
+        "failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly",
+    ) else {
         return;
     };
     let mut state = WorkerState::new(&ctx, 1);
@@ -677,7 +734,10 @@ fn failed_or_timed_out_map_drops_staging_buffer_so_frame_reuses_cleanly() {
     assert_eq!(state.drain_completed(true), 1);
     let bytes2 = rx2.recv().unwrap().unwrap();
     assert_eq!(bytes2.len(), 4 * 4 * 4);
-    assert!(ctx.is_healthy(), "reusing frame after timeout must stay healthy");
+    assert!(
+        ctx.is_healthy(),
+        "reusing frame after timeout must stay healthy"
+    );
 
     // Case 2: Simulate map_async callback returning Err(BufferAsyncError).
     let (req3, rx3) = mk_req(Arc::clone(&slab));
@@ -839,7 +899,10 @@ fn coalescer_shares_immutable_jpeg_and_stats_pipelines_with_standalone_executors
     let jpeg_enc = crate::jpeg::GpuJpegEncoder::with_pipeline(&ctx, Arc::clone(&jpeg_pipe));
     let stats_red = crate::stats::GpuStatsReducer::with_pipeline(&ctx, Arc::clone(&stats_pipe));
     assert!(Arc::ptr_eq(coalescer.jpeg_pipeline(), jpeg_enc.pipeline()));
-    assert!(Arc::ptr_eq(coalescer.stats_pipeline(), stats_red.pipeline()));
+    assert!(Arc::ptr_eq(
+        coalescer.stats_pipeline(),
+        stats_red.pipeline()
+    ));
 
     // Exercise fused PreparedOutput::JpegCoeffs and PreparedOutput::Stats readbacks.
     let data: Vec<f32> = (1..=256).map(|i| i as f32).collect();
@@ -856,7 +919,9 @@ fn coalescer_shares_immutable_jpeg_and_stats_pipelines_with_standalone_executors
         lut_u32: [0xFF80_4020; 256],
         output,
     };
-    let jpeg_out = coalescer.submit(mk_cm(CoalescedOutput::Rgba8).with_jpeg(85)).unwrap();
+    let jpeg_out = coalescer
+        .submit(mk_cm(CoalescedOutput::Rgba8).with_jpeg(85))
+        .unwrap();
     assert_eq!(jpeg_out.len(), 192 * 4);
     let stats_out = coalescer
         .submit(mk_cm(CoalescedOutput::RawF32).with_stats(None, 16, None))
@@ -876,8 +941,14 @@ fn owned_coord_plan_widened_scale_small_exact2d() {
         u: vec![5.0],
         v: vec![7.0],
     };
-    assert_eq!(plan_1x1.widened_scale(GpuColormapMode::Bilinear), Some((1.0, 1.0)));
-    assert_eq!(plan_1x1.widened_scale(GpuColormapMode::Lanczos3), Some((1.0, 1.0)));
+    assert_eq!(
+        plan_1x1.widened_scale(GpuColormapMode::Bilinear),
+        Some((1.0, 1.0))
+    );
+    assert_eq!(
+        plan_1x1.widened_scale(GpuColormapMode::Lanczos3),
+        Some((1.0, 1.0))
+    );
 
     // 2×2 Exact2D with 2.0x / 3.0x downsampling: mid_r = 0, mid_c = 0 -> no OOB panic.
     let plan_2x2 = OwnedCoordPlan::Exact2D {
@@ -886,9 +957,18 @@ fn owned_coord_plan_widened_scale_small_exact2d() {
         u: vec![0.0, 2.0, 0.0, 2.0],
         v: vec![0.0, 0.0, 3.0, 3.0],
     };
-    assert_eq!(plan_2x2.widened_scale(GpuColormapMode::Bilinear), Some((2.0, 3.0)));
-    assert_eq!(plan_2x2.widened_scale(GpuColormapMode::Cubic), Some((2.0, 3.0)));
-    assert_eq!(plan_2x2.widened_scale(GpuColormapMode::Nearest), Some((1.0, 1.0)));
+    assert_eq!(
+        plan_2x2.widened_scale(GpuColormapMode::Bilinear),
+        Some((2.0, 3.0))
+    );
+    assert_eq!(
+        plan_2x2.widened_scale(GpuColormapMode::Cubic),
+        Some((2.0, 3.0))
+    );
+    assert_eq!(
+        plan_2x2.widened_scale(GpuColormapMode::Nearest),
+        Some((1.0, 1.0))
+    );
 
     // 2×3 and 3×2 rectangular Exact2D plans must also stay strictly in bounds.
     let plan_2x3 = OwnedCoordPlan::Exact2D {
@@ -897,7 +977,10 @@ fn owned_coord_plan_widened_scale_small_exact2d() {
         u: vec![0.0, 1.5, 0.0, 1.5, 0.0, 1.5],
         v: vec![0.0, 0.0, 2.5, 2.5, 5.0, 5.0],
     };
-    assert_eq!(plan_2x3.widened_scale(GpuColormapMode::Lanczos3), Some((1.5, 2.5)));
+    assert_eq!(
+        plan_2x3.widened_scale(GpuColormapMode::Lanczos3),
+        Some((1.5, 2.5))
+    );
 
     let plan_3x2 = OwnedCoordPlan::Exact2D {
         dst_w: 3,
@@ -905,7 +988,10 @@ fn owned_coord_plan_widened_scale_small_exact2d() {
         u: vec![0.0, 4.0, 8.0, 0.0, 4.0, 8.0],
         v: vec![0.0, 0.0, 0.0, 2.0, 2.0, 2.0],
     };
-    assert_eq!(plan_3x2.widened_scale(GpuColormapMode::Cubic), Some((4.0, 2.0)));
+    assert_eq!(
+        plan_3x2.widened_scale(GpuColormapMode::Cubic),
+        Some((4.0, 2.0))
+    );
 
     // Exact2D plan with NaN at the centre coordinate must scan for a finite probe and still
     // recover the true 2.0x downsampling scale (as `cogzilla_raster::coord_scale::exact_coord_scale` does for the CPU).
@@ -940,7 +1026,10 @@ fn owned_coord_plan_widened_scale_declines_above_max_limit() {
         u: (0..8).map(|i| i as f32 * 4.04).collect(),
         v: (0..8).map(|i| i as f32 * 4.0).collect(),
     };
-    assert_eq!(plan_404.widened_scale(GpuColormapMode::Lanczos3), Some((4.0, 4.0)));
+    assert_eq!(
+        plan_404.widened_scale(GpuColormapMode::Lanczos3),
+        Some((4.0, 4.0))
+    );
 
     // Anything above 4.0 after snapping (on X, Y, or both) must return None so callers fall
     // back to CPU instead of silently clamping at 4.0 in WGSL.
@@ -953,7 +1042,11 @@ fn owned_coord_plan_widened_scale_declines_above_max_limit() {
         GpuColormapMode::Cubic,
         GpuColormapMode::Lanczos3,
     ] {
-        assert_eq!(plan_x_over.widened_scale(mode), None, "mode={mode:?} must decline >4x X");
+        assert_eq!(
+            plan_x_over.widened_scale(mode),
+            None,
+            "mode={mode:?} must decline >4x X"
+        );
     }
     assert_eq!(
         plan_x_over.widened_scale(GpuColormapMode::Nearest),
@@ -991,12 +1084,16 @@ fn owned_coord_plan_widened_scale_declines_above_max_limit() {
         grid_u,
         grid_v,
     };
-    assert_eq!(plan_grid_over.widened_scale(GpuColormapMode::Lanczos3), None);
+    assert_eq!(
+        plan_grid_over.widened_scale(GpuColormapMode::Lanczos3),
+        None
+    );
 }
 
 #[test]
 fn coalescer_declines_widened_scale_above_max_limit() {
-    let Some(ctx) = crate::context::test_gpu_context("coalescer_declines_widened_scale_above_max_limit")
+    let Some(ctx) =
+        crate::context::test_gpu_context("coalescer_declines_widened_scale_above_max_limit")
     else {
         return;
     };
@@ -1045,7 +1142,10 @@ fn coalescer_declines_widened_scale_above_max_limit() {
         lut_u32: lut,
         output: CoalescedOutput::Rgba8,
     });
-    assert!(nearest_ok.is_ok(), "Nearest at 8x must succeed: {nearest_ok:?}");
+    assert!(
+        nearest_ok.is_ok(),
+        "Nearest at 8x must succeed: {nearest_ok:?}"
+    );
 
     let boundary_ok = coalescer.submit(CoalescedJob::Colormap {
         slab,
@@ -1059,7 +1159,10 @@ fn coalescer_declines_widened_scale_above_max_limit() {
         lut_u32: lut,
         output: CoalescedOutput::Rgba8,
     });
-    assert!(boundary_ok.is_ok(), "Lanczos3 at 4.0x must succeed: {boundary_ok:?}");
+    assert!(
+        boundary_ok.is_ok(),
+        "Lanczos3 at 4.0x must succeed: {boundary_ok:?}"
+    );
 }
 
 #[test]
@@ -1067,9 +1170,7 @@ fn drain_completed_non_blocking_reaps_expired_stalled_frame_at_depth_2() {
     let Ok(ctx) = GpuContext::new(crate::GpuOptions::from_env()) else {
         return;
     };
-    let slab = Arc::new(
-        GpuSlab::upload(&ctx.device, &[1.0f32; 16], 4, 4, 4).expect("slab upload"),
-    );
+    let slab = Arc::new(GpuSlab::upload(&ctx.device, &[1.0f32; 16], 4, 4, 4).expect("slab upload"));
     let mut state = WorkerState::new(&ctx, 2);
     let (tx, rx) = mpsc::channel();
     let req = PendingRequest {
@@ -1113,7 +1214,10 @@ fn drain_completed_non_blocking_reaps_expired_stalled_frame_at_depth_2() {
         matches!(err, GpuError::BufferMap(_)),
         "expected BufferMap timeout on expired stalled frame, got {err:?}"
     );
-    assert!(matches!(state.frames[frame_idx].state, FrameState::Free(None)));
+    assert!(matches!(
+        state.frames[frame_idx].state,
+        FrameState::Free(None)
+    ));
     assert_eq!(
         state.telemetry.readback_failures[ReadbackFailureReason::Timeout.index()]
             .load(Ordering::Relaxed),
@@ -1131,9 +1235,7 @@ fn coalescer_drop_drains_in_flight_frames_without_hanging() {
     let Ok(ctx) = GpuContext::new(crate::GpuOptions::from_env()) else {
         return;
     };
-    let slab = Arc::new(
-        GpuSlab::upload(&ctx.device, &[0.5f32; 16], 4, 4, 4).expect("slab upload"),
-    );
+    let slab = Arc::new(GpuSlab::upload(&ctx.device, &[0.5f32; 16], 4, 4, 4).expect("slab upload"));
     let coalescer = GpuCoalescer::new(&ctx, 4, 0);
     let (tx, rx) = mpsc::channel();
     coalescer
@@ -1181,9 +1283,9 @@ fn coalescer_drop_drains_in_flight_frames_without_hanging() {
 /// actual slot reuse and zero leaked frames on a final sentinel job.
 #[test]
 fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
-    let Some(ctx) =
-        crate::context::test_gpu_context("coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse")
-    else {
+    let Some(ctx) = crate::context::test_gpu_context(
+        "coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse",
+    ) else {
         return;
     };
 
@@ -1211,7 +1313,7 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
     };
 
     let lut = cogzilla_kernel::ColormapName::Viridis.lut();
-    let lut_u32 = pack_rgb_lut(&lut.rgb);
+    let lut_u32 = pack_rgb_lut(lut.rgb());
     let make_job_idx8 = |slab: Arc<GpuSlab>, dim: usize| CoalescedJob::Colormap {
         slab,
         plan: OwnedCoordPlan::Separable1D {
@@ -1236,10 +1338,15 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
     let serial = GpuCoalescer::new(&ctx, 1, 0);
     let ref_a = serial.submit(make_job_f32(Arc::clone(&slab_a), 4)).unwrap();
     let ref_b = serial.submit(make_job_f32(Arc::clone(&slab_b), 4)).unwrap();
-    let ref_c = serial.submit(make_job_idx8(Arc::clone(&slab_c), 9)).unwrap();
+    let ref_c = serial
+        .submit(make_job_idx8(Arc::clone(&slab_c), 9))
+        .unwrap();
     let ref_e = serial.submit(make_job_f32(Arc::clone(&slab_e), 4)).unwrap();
     let ref_f = serial.submit(make_job_f32(Arc::clone(&slab_f), 4)).unwrap();
-    assert_ne!(ref_a, ref_b, "sibling same-family jobs must have distinct outputs");
+    assert_ne!(
+        ref_a, ref_b,
+        "sibling same-family jobs must have distinct outputs"
+    );
 
     let mut state = WorkerState::new(&ctx, 2);
     assert_eq!(state.free_frame_count(), 2);
@@ -1253,25 +1360,33 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
     let batch0 = vec![
         PendingRequest {
             job: make_job_f32(slab_a, 4).into(),
-            reply: Box::new(move |r| { let _ = tx_a.send(r); }),
+            reply: Box::new(move |r| {
+                let _ = tx_a.send(r);
+            }),
             cancelled: None,
             enqueued_at: Instant::now(),
         },
         PendingRequest {
             job: make_job_f32(slab_d, 4).into(),
-            reply: Box::new(move |r| { let _ = tx_d.send(r); }),
+            reply: Box::new(move |r| {
+                let _ = tx_d.send(r);
+            }),
             cancelled: Some(cancel_flag),
             enqueued_at: Instant::now(),
         },
         PendingRequest {
             job: make_job_idx8(slab_c, 9).into(),
-            reply: Box::new(move |r| { let _ = tx_c.send(r); }),
+            reply: Box::new(move |r| {
+                let _ = tx_c.send(r);
+            }),
             cancelled: None,
             enqueued_at: Instant::now(),
         },
         PendingRequest {
             job: make_job_f32(slab_b, 4).into(),
-            reply: Box::new(move |r| { let _ = tx_b.send(r); }),
+            reply: Box::new(move |r| {
+                let _ = tx_b.send(r);
+            }),
             cancelled: None,
             enqueued_at: Instant::now(),
         },
@@ -1282,11 +1397,22 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
 
     {
         let batch = state.frames[frame0].state.mapping_batch().unwrap();
-        assert_eq!(batch.prepared.len(), 3, "cancelled job D must not be encoded");
-        let mut byte_lens: Vec<usize> =
-            batch.prepared.iter().map(|j| j.output.staging_bytes()).collect();
+        assert_eq!(
+            batch.prepared.len(),
+            3,
+            "cancelled job D must not be encoded"
+        );
+        let mut byte_lens: Vec<usize> = batch
+            .prepared
+            .iter()
+            .map(|j| j.output.staging_bytes())
+            .collect();
         byte_lens.sort();
-        assert_eq!(byte_lens, vec![64, 64, 108], "non-uniform staging sizes (64B vs 108B)");
+        assert_eq!(
+            byte_lens,
+            vec![64, 64, 108],
+            "non-uniform staging sizes (64B vs 108B)"
+        );
     }
 
     // Pre-encode cancelled job D must fail immediately with Cancelled (never corrupting A/B/C).
@@ -1316,7 +1442,9 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
         frame1,
         vec![PendingRequest {
             job: make_job_f32(slab_e, 4).into(),
-            reply: Box::new(move |r| { let _ = tx_e.send(r); }),
+            reply: Box::new(move |r| {
+                let _ = tx_e.send(r);
+            }),
             cancelled: None,
             enqueued_at: Instant::now(),
         }],
@@ -1331,13 +1459,19 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(drained_f1, 1, "frame1 must drain out-of-order while frame0 is held");
+    assert_eq!(
+        drained_f1, 1,
+        "frame1 must drain out-of-order while frame0 is held"
+    );
     assert_eq!(
         rx_e.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
         ref_e,
         "Job E on frame1 must receive its exact unique bytes"
     );
-    assert!(matches!(state.frames[frame1].state, FrameState::Free(Some(_))));
+    assert!(matches!(
+        state.frames[frame1].state,
+        FrameState::Free(Some(_))
+    ));
 
     // Now restore frame0's real readiness/receiver and drain frame0.
     {
@@ -1376,7 +1510,9 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
         frame0,
         vec![PendingRequest {
             job: make_job_f32(slab_f, 4).into(),
-            reply: Box::new(move |r| { let _ = tx_f.send(r); }),
+            reply: Box::new(move |r| {
+                let _ = tx_f.send(r);
+            }),
             cancelled: None,
             enqueued_at: Instant::now(),
         }],
@@ -1388,13 +1524,24 @@ fn coalescer_unique_job_routing_cancel_out_of_order_and_slot_reuse() {
         "sentinel Job F on recycled slot must receive its exact bytes"
     );
     assert!(!state.has_in_flight());
-    assert_eq!(state.free_frame_count(), 2, "zero leaked ring frames after sentinel");
     assert_eq!(
-        state.telemetry.cancelled_before_submit.load(Ordering::Relaxed),
+        state.free_frame_count(),
+        2,
+        "zero leaked ring frames after sentinel"
+    );
+    assert_eq!(
+        state
+            .telemetry
+            .cancelled_before_submit
+            .load(Ordering::Relaxed),
         1
     );
     let batch_snap = state.telemetry.batch_size.snapshot();
-    assert_eq!(batch_snap.total_count(), 3, "three actual submits (sizes 3, 1, 1)");
+    assert_eq!(
+        batch_snap.total_count(),
+        3,
+        "three actual submits (sizes 3, 1, 1)"
+    );
     assert_eq!(batch_snap.sum, 5);
     assert_eq!(state.telemetry.queue_wait_us.snapshot().total_count(), 5);
     assert_eq!(state.telemetry.readback_us.snapshot().total_count(), 3);
@@ -1525,8 +1672,7 @@ fn coalescer_telemetry_tracks_grow_idle_shrink_peak_and_prep_failure() {
             assert!(rx_s.recv().unwrap().is_ok());
         }
         assert_eq!(
-            state.telemetry.staging_events[StagingEvent::Shrink.index()]
-                .load(Ordering::Relaxed),
+            state.telemetry.staging_events[StagingEvent::Shrink.index()].load(Ordering::Relaxed),
             1
         );
         assert_eq!(state.telemetry.staging_bytes.load(Ordering::Relaxed), 0);
@@ -1567,7 +1713,10 @@ fn coalescer_telemetry_records_queue_full_rejection() {
         .unwrap_err();
     assert!(matches!(err, GpuError::BufferMap(ref m) if m.contains("queue full")));
     let snap = coalescer.telemetry_snapshot();
-    assert_eq!(snap.rejections[CoalescerRejectionReason::QueueFull.index()], 1);
+    assert_eq!(
+        snap.rejections[CoalescerRejectionReason::QueueFull.index()],
+        1
+    );
     coalescer.pending_count.store(0, Ordering::Release);
 }
 
@@ -1632,9 +1781,7 @@ fn pending_permit_cas_never_overshoots_max_pending_under_concurrent_submitters()
             s.spawn(move || {
                 churn_barrier.wait();
                 for _ in 0..rounds {
-                    if let Some(permit) =
-                        PendingPermit::try_acquire(&pending_count, max_pending)
-                    {
+                    if let Some(permit) = PendingPermit::try_acquire(&pending_count, max_pending) {
                         let cur = pending_count.load(Ordering::Acquire);
                         max_observed.fetch_max(cur, Ordering::AcqRel);
                         assert!(
@@ -1673,21 +1820,22 @@ fn owned_coord_plan_grid2d_slice_rows_matches_full_grid_bilinear() {
     // Non-cell-aligned slice must return None.
     assert!(plan.slice_rows(0, 1).is_none());
     // Exact single-cell slice (`512 / 16 = 32` rows per cell) must match full-grid eval.
-    let eval_grid = |gu: &[f32; 289], gv: &[f32; 289], dw: usize, dh: usize, px: usize, py: usize| {
-        let gx_f = (px as f32) * 16.0 / (dw as f32);
-        let gy_f = (py as f32) * 16.0 / (dh as f32);
-        let gx = (gx_f as usize).min(15);
-        let gy = (gy_f as usize).min(15);
-        let tx = gx_f - gx as f32;
-        let ty = gy_f - gy as f32;
-        let r0 = gy * 17 + gx;
-        let r1 = (gy + 1) * 17 + gx;
-        let u_l = gu[r0] + (gu[r1] - gu[r0]) * ty;
-        let u_r = gu[r0 + 1] + (gu[r1 + 1] - gu[r0 + 1]) * ty;
-        let v_l = gv[r0] + (gv[r1] - gv[r0]) * ty;
-        let v_r = gv[r0 + 1] + (gv[r1 + 1] - gv[r0 + 1]) * ty;
-        (u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx)
-    };
+    let eval_grid =
+        |gu: &[f32; 289], gv: &[f32; 289], dw: usize, dh: usize, px: usize, py: usize| {
+            let gx_f = (px as f32) * 16.0 / (dw as f32);
+            let gy_f = (py as f32) * 16.0 / (dh as f32);
+            let gx = (gx_f as usize).min(15);
+            let gy = (gy_f as usize).min(15);
+            let tx = gx_f - gx as f32;
+            let ty = gy_f - gy as f32;
+            let r0 = gy * 17 + gx;
+            let r1 = (gy + 1) * 17 + gx;
+            let u_l = gu[r0] + (gu[r1] - gu[r0]) * ty;
+            let u_r = gu[r0 + 1] + (gu[r1 + 1] - gu[r0 + 1]) * ty;
+            let v_l = gv[r0] + (gv[r1] - gv[r0]) * ty;
+            let v_r = gv[r0 + 1] + (gv[r1 + 1] - gv[r0 + 1]) * ty;
+            (u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx)
+        };
     for cell in 0..16usize {
         let y0 = cell * 32;
         let y1 = y0 + 32;

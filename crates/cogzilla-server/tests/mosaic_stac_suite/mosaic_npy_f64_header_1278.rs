@@ -167,7 +167,7 @@ fn write_2band_wide_cog(path: &Path, cog: &WideCogSpec) {
         b2_valid,
         masked_rows,
     } = *cog;
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let st = match sample {
         GeoTiffSample::I32 => SampleType::Int32,
         GeoTiffSample::U32 => SampleType::Uint32,
@@ -189,7 +189,7 @@ fn write_2band_wide_cog(path: &Path, cog: &WideCogSpec) {
 #[tokio::test]
 async fn mosaic_npy_with_nodata_preserves_header_bands_and_f64_precision_for_wide_dtypes() {
     let dir = TempDir::new("mosaic_npy_f64_header_1278");
-    let tile = TileCoord { z: 9, x: 270, y: 173 };
+    let tile = TileCoord::new(9, 270, 173);
     let dim = 256u32;
     let masked_rows = 16u32;
     let masked_px_1x = (masked_rows * dim) as usize;
@@ -383,8 +383,8 @@ async fn mosaic_npy_with_nodata_preserves_header_bands_and_f64_precision_for_wid
 #[tokio::test]
 async fn mosaic_tile_precision_scan_and_renderer_admit_the_same_scenes() {
     let dir = TempDir::new("mosaic_tile_admission_1804");
-    let tile = TileCoord { z: 9, x: 270, y: 173 };
-    let (west, south, east, north) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(9, 270, 173);
+    let [west, south, east, north] = tile_bounds_3857(tile).to_array();
     let builder = GeoTiffBuilder::new(16, 16).epsg(3857).bounds([west, south, east, north]);
     let narrow = builder.clone().build_typed_f64_fn(SampleType::Uint8, 1, |_, _, _| 1.0);
     let wide = builder.build_typed_f64_fn(SampleType::Int32, 1, |_, _, _| 16_777_217.0);

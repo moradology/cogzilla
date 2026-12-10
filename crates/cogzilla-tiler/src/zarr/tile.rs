@@ -204,7 +204,7 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
                 eff.rescale_max = r1;
             }
             if !opts.colormap_explicit && cm == ComplexMode::Phase {
-                eff.colormap = ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis);
+                eff.colormap = cogzilla_kernel::parse_catalog_name("twilight").unwrap_or(ColormapName::Viridis);
             }
             render_complex_tile::<256>(p, s, &eff, cm)
         } else {
@@ -295,7 +295,7 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
         None => None,
     };
     let (lon, lat) = if let Some(epsg) = coord_crs {
-        let src_crs = CrsModel::from_epsg(epsg).map_err(|e| ZarrError::UnsupportedCrs {
+        let src_crs = CrsModel::from_epsg(u32::from(epsg)).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{epsg}"),
             detail: e.to_string(),
         })?;
@@ -601,7 +601,7 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
                             unscale && src.scale_offset().is_some(),
                         )
                     };
-                    gpu_band_stats_to_json(&gs, n_pix, &sel_var.name, &opts.core(), dtype, None)
+                    gpu_band_stats_to_json(&gs, n_pix, &sel_var.name, opts, dtype, None)
                 })
             } else {
                 None

@@ -21,7 +21,13 @@ unsafe extern "C" fn vec_webp_writer(
 /// `method = 0, quality = 0` for lossless — ~5.5× faster lossless encoding with zero fidelity loss)
 /// and a direct `Vec<u8> -> Bytes` writer that eliminates `WebPMemoryWriter` + `copy_from_slice`.
 #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
-fn encode_webp_impl(width: u32, height: u32, data: &[u8], has_alpha: bool, quality: Option<f32>) -> Bytes {
+fn encode_webp_impl(
+    width: u32,
+    height: u32,
+    data: &[u8],
+    has_alpha: bool,
+    quality: Option<f32>,
+) -> Bytes {
     let bpp: usize = if has_alpha { 4 } else { 3 };
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -81,7 +87,11 @@ fn encode_webp_impl(width: u32, height: u32, data: &[u8], has_alpha: bool, quali
             return Bytes::new();
         }
 
-        let mut out = Vec::with_capacity(if quality.is_none() { 32 * 1024 } else { 8 * 1024 });
+        let mut out = Vec::with_capacity(if quality.is_none() {
+            32 * 1024
+        } else {
+            8 * 1024
+        });
         pic.writer = Some(vec_webp_writer);
         pic.custom_ptr = (&mut out as *mut Vec<u8>) as *mut std::ffi::c_void;
 

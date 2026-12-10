@@ -1,6 +1,6 @@
 use super::*;
 use cogzilla_tiler::MemoryByteStore;
-use mini_parquet::writer::{
+use cogzilla_catalog::parquet_fixture::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
     encode_wkb_bbox_polygon, write_geoparquet,
 };
@@ -52,7 +52,7 @@ fn two_scene_catalog(bb_clear: [f64; 4], bb_cloudy: [f64; 4]) -> Vec<u8> {
         geometry_types: vec!["Polygon".into()],
         bbox: union_bbox([bb_clear, bb_cloudy].into_iter()).unwrap().map(catalog_envelope),
         bbox_column: Some("bbox".into()),
-        crs: None,
+        crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
     };
     write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap()
 }
@@ -411,7 +411,7 @@ async fn sample_patches_aoi_and_positive_fraction_filtering() {
 
 #[tokio::test]
 async fn read_catalog_scenes_recovers_null_bbox_row_from_wkb_geometry() {
-    use mini_parquet::writer::{
+    use cogzilla_catalog::parquet_fixture::writer::{
         ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
     };
 

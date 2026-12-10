@@ -1,7 +1,9 @@
 use super::*;
 
 fn lcg(state: &mut u64) -> f64 {
-    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     ((*state >> 11) as f64) / ((1u64 << 53) as f64)
 }
 
@@ -18,7 +20,11 @@ fn gamma_speckle(rng: &mut u64, looks: usize) -> f64 {
 
 #[test]
 fn lee_uses_local_moments_and_is_invariant_to_power_units() {
-    let alg = SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: false };
+    let alg = SpeckleAlgorithm::Lee {
+        window: 3,
+        looks: 1.0,
+        to_db: false,
+    };
     let row = [2.0_f32.powi(30), 0.0, 9.0, 0.0];
     assert_eq!(speckle_filter_unpadded(&row, 4, 1, alg)[2], 4.5);
     for s in [1.0, 2.0_f32.powi(-42)] {
@@ -63,8 +69,16 @@ fn lee_and_gamma_map_reduce_speckle_variance_and_preserve_step_edge() {
     let (mean_raw_r, var_raw_r) = var_of(&raw_right);
 
     for alg in [
-        SpeckleAlgorithm::Lee { window: 7, looks: 1.0, to_db: false },
-        SpeckleAlgorithm::GammaMap { window: 7, looks: 1.0, to_db: false },
+        SpeckleAlgorithm::Lee {
+            window: 7,
+            looks: 1.0,
+            to_db: false,
+        },
+        SpeckleAlgorithm::GammaMap {
+            window: 7,
+            looks: 1.0,
+            to_db: false,
+        },
     ] {
         let out = speckle_filter_plane(&noisy, w, h, alg);
         let mut filt_left = Vec::new();
@@ -80,14 +94,34 @@ fn lee_and_gamma_map_reduce_speckle_variance_and_preserve_step_edge() {
         let (m_l, v_l) = var_of(&filt_left);
         let (m_r, v_r) = var_of(&filt_right);
         // Homogeneous variance drops dramatically while mean stays unbiased and step edge contrast holds.
-        assert!((m_l - mean_raw_l).abs() < 0.01, "{:?}: left mean {m_l} vs {mean_raw_l}", alg);
-        assert!((m_r - mean_raw_r).abs() < 0.10, "{:?}: right mean {m_r} vs {mean_raw_r}", alg);
-        assert!(v_l < var_raw_l * 0.20, "{:?}: left var {v_l} vs raw {var_raw_l}", alg);
-        assert!(v_r < var_raw_r * 0.25, "{:?}: right var {v_r} vs raw {var_raw_r}", alg);
+        assert!(
+            (m_l - mean_raw_l).abs() < 0.01,
+            "{:?}: left mean {m_l} vs {mean_raw_l}",
+            alg
+        );
+        assert!(
+            (m_r - mean_raw_r).abs() < 0.10,
+            "{:?}: right mean {m_r} vs {mean_raw_r}",
+            alg
+        );
+        assert!(
+            v_l < var_raw_l * 0.20,
+            "{:?}: left var {v_l} vs raw {var_raw_l}",
+            alg
+        );
+        assert!(
+            v_r < var_raw_r * 0.25,
+            "{:?}: right var {v_r} vs raw {var_raw_r}",
+            alg
+        );
         // Edge transition across the coastline column mean stays crisp (far above a uniform blur).
         let step_l = (0..h).map(|y| out[y * w + (w / 2 - 2)] as f64).sum::<f64>() / h as f64;
         let step_r = (0..h).map(|y| out[y * w + (w / 2 + 1)] as f64).sum::<f64>() / h as f64;
-        assert!(step_r - step_l > 0.35, "{:?}: edge contrast eroded ({step_l} -> {step_r})", alg);
+        assert!(
+            step_r - step_l > 0.35,
+            "{:?}: edge contrast eroded ({step_l} -> {step_r})",
+            alg
+        );
     }
 }
 
@@ -108,7 +142,11 @@ fn shifted_sat_matches_naive_window_on_large_offset_and_negative_zero_nan() {
             _ => 10_000.0 + ((i % 7) as f32) * 0.25,
         };
     }
-    let alg = SpeckleAlgorithm::Lee { window: 5, looks: 2.0, to_db: false };
+    let alg = SpeckleAlgorithm::Lee {
+        window: 5,
+        looks: 2.0,
+        to_db: false,
+    };
     let got = speckle_filter_plane(&padded, w, h, alg);
     for py in 0..h {
         for px in 0..w {
@@ -187,8 +225,16 @@ fn brute_force_refined_lee_pixel(
             }
         }
     }
-    let fallback_mean = if full_cnt > 0 { full_sum / full_cnt as f64 } else { z };
-    let (sub_s, sub_k): (isize, isize) = if h >= 2 { (h.div_ceil(2) as isize, 1) } else { (1, 0) };
+    let fallback_mean = if full_cnt > 0 {
+        full_sum / full_cnt as f64
+    } else {
+        z
+    };
+    let (sub_s, sub_k): (isize, isize) = if h >= 2 {
+        (h.div_ceil(2) as isize, 1)
+    } else {
+        (1, 0)
+    };
     let mut m = [[fallback_mean; 3]; 3];
     for (ri, dr) in (-1isize..=1).enumerate() {
         for (ci, dc) in (-1isize..=1).enumerate() {
@@ -220,7 +266,12 @@ fn brute_force_refined_lee_pixel(
     let b2 = (m[2][0] + m[2][1] + m[2][2]) / 3.0;
     let a3 = (m[0][0] + m[0][1] + m[1][0]) / 3.0;
     let b3 = (m[1][2] + m[2][1] + m[2][2]) / 3.0;
-    let grads = [(b0 - a0).abs(), (b1 - a1).abs(), (b2 - a2).abs(), (b3 - a3).abs()];
+    let grads = [
+        (b0 - a0).abs(),
+        (b1 - a1).abs(),
+        (b2 - a2).abs(),
+        (b3 - a3).abs(),
+    ];
     let mut best_dir = 0usize;
     let mut best_g = grads[0];
     for (i, &g) in grads.iter().enumerate().skip(1) {
@@ -288,7 +339,11 @@ fn refined_lee_diagonal_sats_match_brute_force_across_windows_and_edges() {
     let w = 18usize;
     let h_img = 16usize;
     for window in [3u8, 5, 7, 11] {
-        let alg = SpeckleAlgorithm::RefinedLee { window, looks: 1.5, to_db: false };
+        let alg = SpeckleAlgorithm::RefinedLee {
+            window,
+            looks: 1.5,
+            to_db: false,
+        };
         let pad = alg.halo_pixels();
         let pw = w + 2 * pad;
         let ph = h_img + 2 * pad;
@@ -312,15 +367,8 @@ fn refined_lee_diagonal_sats_match_brute_force_across_windows_and_edges() {
         let got_padded = speckle_filter_plane(&plane, w, h_img, alg);
         for py in 0..h_img {
             for px in 0..w {
-                let want = brute_force_refined_lee_pixel(
-                    &plane,
-                    pw,
-                    ph,
-                    px + pad,
-                    py + pad,
-                    pad,
-                    1.5,
-                );
+                let want =
+                    brute_force_refined_lee_pixel(&plane, pw, ph, px + pad, py + pad, pad, 1.5);
                 let g = got_padded[py * w + px];
                 if want.is_nan() {
                     assert!(g.is_nan(), "w={window} ({px},{py}) expected NaN, got {g}");
@@ -383,13 +431,21 @@ fn refined_lee_preserves_step_and_diagonal_edges_and_point_target_vs_lee() {
         &noisy_diag,
         w,
         h,
-        SpeckleAlgorithm::Lee { window: 7, looks: 1.0, to_db: false },
+        SpeckleAlgorithm::Lee {
+            window: 7,
+            looks: 1.0,
+            to_db: false,
+        },
     );
     let rlee_diag = speckle_filter_plane(
         &noisy_diag,
         w,
         h,
-        SpeckleAlgorithm::RefinedLee { window: 7, looks: 1.0, to_db: false },
+        SpeckleAlgorithm::RefinedLee {
+            window: 7,
+            looks: 1.0,
+            to_db: false,
+        },
     );
 
     let profile_edge_mse = |out: &[f32]| -> f64 {
@@ -437,13 +493,21 @@ fn refined_lee_preserves_step_and_diagonal_edges_and_point_target_vs_lee() {
         &noisy_vert,
         w,
         h,
-        SpeckleAlgorithm::Lee { window: 7, looks: 4.0, to_db: false },
+        SpeckleAlgorithm::Lee {
+            window: 7,
+            looks: 4.0,
+            to_db: false,
+        },
     );
     let rlee_vert = speckle_filter_plane(
         &noisy_vert,
         w,
         h,
-        SpeckleAlgorithm::RefinedLee { window: 7, looks: 4.0, to_db: false },
+        SpeckleAlgorithm::RefinedLee {
+            window: 7,
+            looks: 4.0,
+            to_db: false,
+        },
     );
     let vert_edge_mse = |out: &[f32]| -> f64 {
         let mut sum = 0.0;
@@ -491,16 +555,28 @@ fn refined_lee_preserves_step_and_diagonal_edges_and_point_target_vs_lee() {
         &pt_plane,
         w,
         h,
-        SpeckleAlgorithm::RefinedLee { window: 7, looks: 1.0, to_db: false },
+        SpeckleAlgorithm::RefinedLee {
+            window: 7,
+            looks: 1.0,
+            to_db: false,
+        },
     );
     let center_out = pt_out[(cy - pad_h) * w + (cx - pad_h)];
-    assert!(center_out > 4.5, "1-px bright scatterer eroded to {center_out}");
+    assert!(
+        center_out > 4.5,
+        "1-px bright scatterer eroded to {center_out}"
+    );
 }
 
 #[test]
 fn apply_speckle_post_planes_evaluates_4band_bsi() {
     let out = apply_speckle_post_planes(
-        &[vec![0.4, f32::NAN], vec![0.3, 0.3], vec![0.2, 0.2], vec![0.1, 0.1]],
+        &[
+            vec![0.4, f32::NAN],
+            vec![0.3, 0.3],
+            vec![0.2, 0.2],
+            vec![0.1, 0.1],
+        ],
         SpectralExpr::Bsi,
         false,
     );

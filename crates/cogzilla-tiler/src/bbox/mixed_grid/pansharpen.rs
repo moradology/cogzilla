@@ -459,7 +459,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     }
 
     if let Some(cf) = color_formula {
-        cf.apply_buffer_in_place(&mut rgba, 4);
+        cf.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
     }
     Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
 }

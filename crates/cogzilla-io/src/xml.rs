@@ -253,7 +253,11 @@ fn parse_azure_listing(xml: &str) -> ParseResult<ListingPage> {
                     .transpose()?
                     .is_some_and(|value| value == "true");
                 let key = read_key(reader)?;
-                keys.push(if encoded { decode_key(&key, false)? } else { key });
+                keys.push(if encoded {
+                    decode_key(&key, false)?
+                } else {
+                    key
+                });
                 Ok(())
             })
         })

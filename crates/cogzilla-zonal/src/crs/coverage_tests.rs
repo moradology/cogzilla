@@ -1,6 +1,6 @@
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
-use exactcover::{PolygonMask, densify_ring_lonlat_with};
+use exactcover::Window;
 
 use super::super::*;
 
@@ -9,10 +9,12 @@ use super::super::*;
 fn rotated_ifd_longitude_wrap_reaches_bottom_row() {
     let ifd = test_ifd(2, 2, Affine2D::from_gdal([178.0, 0.1, 2.0, 2.0, 0.0, -1.0]));
     let pm = mask_from_geom("Point", serde_json::json!([-178.95, 0.5]));
-    let window = project_mask_to_grid(&pm, &CrsModel::Geographic, &ifd, true, false, 1).unwrap();
-    let (x, y) = window.pts_px[0];
-    assert!((x - 0.5).abs() < 1e-10 && (y - 1.5).abs() < 1e-10);
-    assert_eq!((window.c0, window.c1, window.r0, window.r1), (0, 2, 1, 2));
+    let projected = project_mask_to_grid(&pm, &CrsModel::WGS84, &ifd, true).unwrap();
+    assert_eq!(projected.window(), Some(Window::new(0, 1, 2, 1)));
+    // The point lands at pixel (0.5, 1.5): window cell (0, 0).
+    let cov = projected.coverage().unwrap();
+    assert_eq!(cov.at(0, 0), 1.0);
+    assert_eq!(cov.sum(), 1.0);
 }
 
 fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> GridDesc<'static> {
@@ -20,48 +22,8 @@ fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> GridDesc<'static> {
 }
 
 #[test]
-fn densify_ring_lonlat_with_matches_cog_grids() {
-    // 1. Projected Web Mercator grid (densify_lonlat = true)
-    let p2c_merc = Affine2D {
-        a: 1000.0,
-        b: 0.0,
-        c: 0.0,
-        d: 0.0,
-        e: -1000.0,
-        f: 6_000_000.0,
-    };
-    let c2p_merc = p2c_merc.invert().unwrap();
-    let ring_merc = [(0.5, 45.0), (1.0, 45.0), (1.0, 45.5), (0.5, 45.5), (0.5, 45.0)];
-    let cog_pts = densify_ring_lonlat_to_pixel(
-        &ring_merc,
-        &RingToPixelOpts {
-            crs: &CrsModel::Epsg3857,
-            crs_to_pixel: &c2p_merc,
-            gcp_poly: None,
-            is_geo_dataset: false,
-            densify_lonlat: true,
-            lon_shift_deg: 0.0,
-            total_vertices_hint: ring_merc.len(),
-        },
-    );
-    let closure_pts = densify_ring_lonlat_with(&ring_merc, true, ring_merc.len(), |lon, lat| {
-        let (sx, sy) = CrsModel::Epsg3857.from_lonlat_deg(lon, lat);
-        Some(c2p_merc.forward(sx, sy))
-    });
-    assert!(cog_pts.len() > ring_merc.len(), "projected ring should be densified");
-    assert_eq!(cog_pts, closure_pts);
-
-    // 2. Returning None from project_lonlat emits (NaN, NaN)
-    let out_none = densify_ring_lonlat_with(&[(0.0, 0.0), (1.0, 0.0)], false, 2, |lon, _| {
-        if lon > 0.5 { None } else { Some((1.0 + 1e-9, 2.0 - 1e-9)) }
-    });
-    assert_eq!(out_none[0], (1.0, 2.0));
-    assert!(out_none[1].0.is_nan() && out_none[1].1.is_nan());
-}
-
-#[test]
 fn rasterize_all_touched_empty_oob_hole_and_bitset_parity() {
-    let geo = CrsModel::Geographic;
+    let geo = CrsModel::WGS84;
     let bbox = [0.0, 0.0, 10.0, 10.0];
 
     // 1. Empty mask & zero dimensions
@@ -120,7 +82,7 @@ fn touched_cells(mask: &[bool], width: usize) -> Vec<(usize, usize)> {
 
 #[test]
 fn rasterize_all_touched_wraps_antimeridian_lines_and_points() {
-    let geo = CrsModel::Geographic;
+    let geo = CrsModel::WGS84;
     // [0, 360] geographic grid covering longitudes 200..260 (equivalent to -160..-100).
     let bbox_360 = [200.0, 20.0, 260.0, 50.0];
     let pt = mask_from_geom("Point", serde_json::json!([-120.0, 35.0]));

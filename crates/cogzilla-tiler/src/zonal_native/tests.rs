@@ -34,16 +34,18 @@ fn stitch_tiles_f64_and_stats_preserve_wide_precision_and_nodata_1157() {
         blocks_x: 1,
         blocks_y: 1,
     };
-    let geom = ExactGeomContext {
-        geom: PreparedZonalGeom::Polygon {
-            area_model: PixelAreaModel::Constant(1.0),
-            total_area_px: Some(6.0),
-        },
-        cov: vec![1.0; 6],
-        win_w: 3,
-        win_h: 2,
-        n_px: 6,
-    };
+    let full_ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(3, 2)
+        .sample_type(cogzilla_raster::SampleType::Float64)
+        .pixel_to_crs(Affine2D::from_gdal([0.0, 1.0, 0.0, 2.0, 0.0, -1.0]))
+        .offsets_and_counts(Vec::new(), Vec::new())
+        .build();
+    let full_json = serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [[[0.0, 0.0], [3.0, 0.0], [3.0, 2.0], [0.0, 2.0], [0.0, 0.0]]]
+    });
+    let (full_pm, _) = PolygonMask::from_geojson_in_crs(&full_json, None).unwrap();
+    let full_proj = project_mask_to_grid(&full_pm, &CrsModel::WGS84, &grid_desc(&full_ifd), true).unwrap();
+    let geom = ExactGeomContext::build(&full_proj, &CrsModel::WGS84, &full_ifd.pixel_to_crs, None).unwrap();
     let opts = StatsOptions {
         area_weighted: false,
         ..StatsOptions::default()
@@ -53,7 +55,7 @@ fn stitch_tiles_f64_and_stats_preserve_wide_precision_and_nodata_1157() {
     let u32_vals = [16_777_217.0, 16_777_216.0, 16_777_219.0, 0.0, 17.0, 2_147_483_651.0];
     let tiles = vec![Some(make_f64_tile(3, 2, &u32_vals))];
     let stitched = win.stitch_tiles_f64(&Default::default(), &tiles, StitchTileSpec { band_in_tile: 0, tile_w: 3, tile_h: 2, eff_nodata: Some(16_777_216.0), scale_off: None }).unwrap();
-    let stats = geom.stats_for_plane_f64(&stitched, "b1", &opts);
+    let stats = geom.stats_for_plane_f64(&stitched, "b1", &opts).unwrap();
     assert_eq!(stats["count"].as_f64(), Some(5.0));
     assert_eq!(stats["masked_pixels"].as_f64(), Some(1.0));
     assert_eq!(stats["min"].as_f64(), Some(0.0));
@@ -64,7 +66,7 @@ fn stitch_tiles_f64_and_stats_preserve_wide_precision_and_nodata_1157() {
     let i32_vals = [-100.0, 0.0, 16_777_217.0, 16_777_219.0, 42.0, 2_147_483_627.0];
     let tiles_i32 = vec![Some(make_f64_tile(3, 2, &i32_vals))];
     let stitched_i32 = win.stitch_tiles_f64(&Default::default(), &tiles_i32, StitchTileSpec { band_in_tile: 0, tile_w: 3, tile_h: 2, eff_nodata: None, scale_off: None }).unwrap();
-    let stats_i32 = geom.stats_for_plane_f64(&stitched_i32, "b1", &opts);
+    let stats_i32 = geom.stats_for_plane_f64(&stitched_i32, "b1", &opts).unwrap();
     assert_eq!(stats_i32["count"].as_f64(), Some(6.0));
     assert_eq!(stats_i32["masked_pixels"].as_f64(), Some(0.0));
     assert_eq!(stats_i32["min"].as_f64(), Some(-100.0));
@@ -82,7 +84,7 @@ fn stitch_tiles_f64_and_stats_preserve_wide_precision_and_nodata_1157() {
     ];
     let tiles_f64 = vec![Some(make_f64_tile(3, 2, &f64_vals))];
     let stitched_f64 = win.stitch_tiles_f64(&Default::default(), &tiles_f64, StitchTileSpec { band_in_tile: 0, tile_w: 3, tile_h: 2, eff_nodata: None, scale_off: None }).unwrap();
-    let stats_f64 = geom.stats_for_plane_f64(&stitched_f64, "b1", &opts);
+    let stats_f64 = geom.stats_for_plane_f64(&stitched_f64, "b1", &opts).unwrap();
     assert_eq!(stats_f64["count"].as_f64(), Some(6.0));
     assert_eq!(stats_f64["masked_pixels"].as_f64(), Some(0.0));
     assert_eq!(stats_f64["min"].as_f64(), Some(1_000_000.000_1));
@@ -99,14 +101,23 @@ fn gcp_full_cell_area_weights_follow_quadratic_longitude() {
         }
     }
     let fit = cogzilla_raster::fit_gcps(&ties, false).unwrap();
-    let grid = ProjectedMaskWindow {
-        polys_px: vec![vec![vec![(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0), (0.0, 0.0)]]],
-        planar: cogzilla_zonal::PlanarParts::new(1, None), poly_area_px: 2.0,
-        lines_px: vec![], pts_px: vec![], c0: 0, c1: 2, r0: 0, r1: 1, clipped_outside: false,
-    };
-    let ctx = ExactGeomContext::build(&grid, &CrsModel::Geographic, &fit.affine, Some(&fit.poly.unwrap())).unwrap();
-    assert_eq!(ctx.cov, [1.0, 1.0]);
-    let stats = ctx.stats_for_plane(&[0.0, 30.0], "b1", &StatsOptions::default());
+    let gcp_affine = *fit.affine();
+    let gcp_poly = fit.poly().expect("quadratic GCPs must produce a GcpPoly").clone();
+    let mut ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(2, 1)
+        .sample_type(cogzilla_raster::SampleType::Float32)
+        .pixel_to_crs(gcp_affine)
+        .offsets_and_counts(Vec::new(), Vec::new())
+        .build();
+    ifd.gcp_poly = Some(Box::new(gcp_poly));
+    let poly_json = serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [[[0.0, 0.0], [6.0, 0.0], [6.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
+    });
+    let (pm, _) = PolygonMask::from_geojson_in_crs(&poly_json, None).unwrap();
+    let grid = project_mask_to_grid(&pm, &CrsModel::WGS84, &grid_desc(&ifd), true).unwrap();
+    let ctx = ExactGeomContext::build(&grid, &CrsModel::WGS84, &ifd.pixel_to_crs, ifd.gcp_poly.as_deref()).unwrap();
+    assert_eq!(ctx.cov(), [1.0, 1.0]);
+    let stats = ctx.stats_for_plane(&[0.0, 30.0], "b1", &StatsOptions::default()).unwrap();
     assert!((stats["mean"].as_f64().unwrap() - 20.0).abs() < 1e-10);
 }
 
@@ -128,7 +139,8 @@ fn gcp_nonlinear_warp_line_measurement_uses_gcp_poly_not_affine() {
         }
     }
     let fit = cogzilla_raster::fit_gcps(&tiepoints, false).expect("fit nonlinear GCPs");
-    let gcp_poly = fit.poly.expect("quadratic GCPs must produce a GcpPoly");
+    let gcp_affine = *fit.affine();
+    let gcp_poly = fit.poly().expect("quadratic GCPs must produce a GcpPoly").clone();
 
     let crs = CrsModel::from_epsg(32610).unwrap();
     // Interior segment along row = 50 from col = 10 (x = 500_105) to col = 30 (x = 500_345):
@@ -143,12 +155,12 @@ fn gcp_nonlinear_warp_line_measurement_uses_gcp_poly_not_affine() {
 
     let mut ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(100, 100)
         .sample_type(cogzilla_raster::SampleType::Float32)
-        .pixel_to_crs(fit.affine)
+        .pixel_to_crs(gcp_affine)
         .offsets_and_counts(Vec::new(), Vec::new())
         .build();
     ifd.gcp_poly = Some(Box::new(gcp_poly));
 
-    let proj = project_mask_to_grid(&pm, &crs, &grid_desc(&ifd), false, true, pm.vertex_count()).unwrap();
+    let proj = project_mask_to_grid(&pm, &crs, &grid_desc(&ifd), false).unwrap();
     let geom_gcp = ExactGeomContext::build(&proj, &crs, &ifd.pixel_to_crs, ifd.gcp_poly.as_deref())
         .expect("build with GCP poly");
     let geom_aff = ExactGeomContext::build(&proj, &crs, &ifd.pixel_to_crs, None)
@@ -156,8 +168,8 @@ fn gcp_nonlinear_warp_line_measurement_uses_gcp_poly_not_affine() {
 
     let pixels = vec![1.0_f32; geom_gcp.n_px];
     let opts = StatsOptions::default();
-    let st_gcp = geom_gcp.stats_for_plane(&pixels, "b1", &opts);
-    let st_aff = geom_aff.stats_for_plane(&pixels, "b1", &opts);
+    let st_gcp = geom_gcp.stats_for_plane(&pixels, "b1", &opts).unwrap();
+    let st_aff = geom_aff.stats_for_plane(&pixels, "b1", &opts).unwrap();
 
     let len_gcp = st_gcp["length"].as_f64().unwrap();
     let len_aff = st_aff["length"].as_f64().unwrap();

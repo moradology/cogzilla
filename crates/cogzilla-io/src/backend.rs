@@ -16,8 +16,8 @@ use crate::cloud::{
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) use crate::error::io_error_from_reqwest;
 pub use crate::error::{
-    ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator,
-    redact_http_url, validate_content_range_headers,
+    ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator, redact_http_url,
+    validate_content_range_headers,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::limiter::AimdLimiter;
@@ -91,7 +91,9 @@ impl std::fmt::Debug for CogSource {
                 .field("bucket", bucket)
                 .field("key", key)
                 .finish_non_exhaustive(),
-            Self::RemoteHttp { url, max_retries, .. } => f
+            Self::RemoteHttp {
+                url, max_retries, ..
+            } => f
                 .debug_struct("CogSource::RemoteHttp")
                 .field("url", url)
                 .field("max_retries", max_retries)
@@ -398,7 +400,13 @@ impl CogSource {
         s3_cfg: Option<S3Config>,
         metrics: Arc<IoMetrics>,
     ) -> Result<Self, IoError> {
-        Self::open_remote_limited(uri, client, s3_cfg, metrics, Arc::new(AimdLimiter::from_env()))
+        Self::open_remote_limited(
+            uri,
+            client,
+            s3_cfg,
+            metrics,
+            Arc::new(AimdLimiter::from_env()),
+        )
     }
 
     pub fn open_remote_limited(
@@ -613,8 +621,10 @@ impl CogSource {
                     .await
                 }
                 CloudTarget::Gcs { ctx, bucket, key } => {
-                    crate::cloud::fetch_gcs_range_with_meta(&ctx, bucket, key, start, end, validator)
-                        .await
+                    crate::cloud::fetch_gcs_range_with_meta(
+                        &ctx, bucket, key, start, end, validator,
+                    )
+                    .await
                 }
                 CloudTarget::Azure { ctx, target } => {
                     crate::cloud::fetch_azure_range_with_meta(&ctx, target, start, end, validator)
@@ -730,7 +740,12 @@ impl CogSource {
                 let range_hdr = format!("bytes=-{suffix_bytes}");
                 let redacted = redact_http_url(url);
                 let res = crate::retry::execute_get_with_shape_and_retry(
-                    || Ok((client.get(url).header("Range", &range_hdr), redacted.clone())),
+                    || {
+                        Ok((
+                            client.get(url).header("Range", &range_hdr),
+                            redacted.clone(),
+                        ))
+                    },
                     crate::retry::FetchSpec {
                         range: None,
                         max_bytes: Some(suffix_bytes as usize),

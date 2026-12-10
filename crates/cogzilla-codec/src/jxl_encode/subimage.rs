@@ -126,7 +126,8 @@ pub(super) fn encode_subimage(
     let root = if has_palette {
         // Plane 0 is the sorted palette (1 x D or num_c x D): Predictor::West in cluster 0.
         // Plane 1 is the 2D index grid (W x H): WP or Gradient 3-bucket subtree in clusters 1..=3.
-        let use_wp_idx = prefers_self_correcting(&planes[1].samples, planes[1].width, planes[1].height);
+        let use_wp_idx =
+            prefers_self_correcting(&planes[1].samples, planes[1].width, planes[1].height);
         let idx_pred = if use_wp_idx {
             PredictorId::SelfCorrecting
         } else {
@@ -153,13 +154,12 @@ pub(super) fn encode_subimage(
                 });
             } else {
                 let tz = channel_trailing_zeros(&pl.samples);
-                let interior_pred = if tz == 0
-                    && prefers_self_correcting_f32(&pl.samples, pl.width, pl.height)
-                {
-                    PredictorId::SelfCorrecting
-                } else {
-                    PredictorId::Gradient
-                };
+                let interior_pred =
+                    if tz == 0 && prefers_self_correcting_f32(&pl.samples, pl.width, pl.height) {
+                        PredictorId::SelfCorrecting
+                    } else {
+                        PredictorId::Gradient
+                    };
                 ch_trees.push(build_float32_channel_subtree(1u32 << tz, interior_pred));
             }
         }
@@ -182,7 +182,11 @@ pub(super) fn encode_subimage(
 
             // Group channels into at most 2 cluster triads (`0..3` for luma/band0, `3..6` for
             // chroma/extra) so total clusters stay <= 7 (+1 LZ77 = 8 <= 3-bit simple cluster map).
-            let base_cluster = if planes.len() == 1 || i == 0 { 0u8 } else { 3u8 };
+            let base_cluster = if planes.len() == 1 || i == 0 {
+                0u8
+            } else {
+                3u8
+            };
 
             let tz = if bit_depth == JxlBitDepth::Float16 {
                 0

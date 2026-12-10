@@ -211,7 +211,7 @@ pub(super) struct PreparedRenderStyle {
     pub(super) jxl_kind: Option<crate::http::format::ScientificJxlKind>,
     pub(super) ct: &'static str,
     pub(super) auto_fmt: bool,
-    pub(super) custom_lut: Option<cogzilla_tiler::CustomColormap>,
+    pub(super) custom_lut: Option<cogzilla_tiler::CustomColormapLookup>,
     pub(super) cf: Option<cogzilla_tiler::ColorFormula>,
     pub(super) geotiff_nodata: Option<String>,
 }

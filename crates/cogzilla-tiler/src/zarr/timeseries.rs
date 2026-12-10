@@ -21,7 +21,7 @@ use cogzilla_zarr::{
 #[cfg(any(test, feature = "zonal"))]
 use crate::PolygonMask;
 #[cfg(feature = "zonal")]
-use cogzilla_zonal::{StatsOptions, StreamingZonalAcc, ZonalGeomKind};
+use cogzilla_zonal::{CellWeight, GeomKind, StatsOptions, StreamingZonalAcc, streaming_stats_json};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -99,7 +99,7 @@ pub fn slice_time_label(labels: &HashMap<usize, Value>, slice_idx: usize) -> Val
 #[cfg(feature = "zonal")]
 #[derive(Debug)]
 pub struct PreparedFeatureSlots {
-    pub geom_kind: ZonalGeomKind,
+    pub geom_kind: GeomKind,
     /// Total union polygon area in native pixels (from [`PreparedZarrZone`]) for
     /// polygon-relative `valid_percent` and `masked_pixels`, matching single-slice stats.
     pub total_poly_area_px: Option<f64>,
@@ -187,7 +187,7 @@ pub(crate) fn prepare_mask_slots_into_lease(
         });
     };
     let covered_pixels = zone
-        .cov
+        .cov()
         .iter()
         .filter(|&&c| c > cogzilla_zonal::COV_EPS)
         .count();
@@ -306,9 +306,9 @@ pub fn eval_zone_slice_stats(
     var_name: &str,
     acc: &mut StreamingZonalAcc,
 ) -> Value {
-    acc.reset();
+    *acc = StreamingZonalAcc::new(feat.geom_kind);
     if feat.is_empty {
-        return acc.finalize_json(feat.geom_kind, feat.total_poly_area_px, var_name);
+        return streaming_stats_json(&acc.finish(feat.total_poly_area_px), var_name);
     }
     for (slab_slot, slot) in &feat.slots {
         let Some(bytes) = slab.chunks[*slab_slot].as_deref() else {
@@ -317,10 +317,19 @@ pub fn eval_zone_slice_stats(
         };
         for px in &slot.pixels {
             let y = plan.decode_sample(bytes, lz, px.ly, px.lx);
-            acc.push_with_length(y, px.cov, px.weight, px.area_m2, px.length_m, px.in_pixel_set);
+            let _ = acc.push(
+                y,
+                CellWeight {
+                    cov: px.cov,
+                    weight: px.weight,
+                    area_m2: px.area_m2,
+                    length_m: px.length_m,
+                },
+                px.in_pixel_set,
+            );
         }
     }
-    acc.finalize_json(feat.geom_kind, feat.total_poly_area_px, var_name)
+    streaming_stats_json(&acc.finish(feat.total_poly_area_px), var_name)
 }
 
 /// Parameters for [`timeseries_at_points`].
@@ -524,17 +533,16 @@ pub async fn timeseries_over_zones(
     let n_slices = resolved.raw_slices.len();
     let mut times = Vec::with_capacity(n_slices);
     let mut out_zones: Vec<Vec<Value>> = vec![Vec::with_capacity(n_slices); zones.len()];
-    let mut acc = StreamingZonalAcc::new();
+    let mut acc = StreamingZonalAcc::new(GeomKind::Polygon);
     let _ = stats_opts;
 
     if prepared.active_chunks.is_empty() {
         for &(slice_idx, _) in &resolved.raw_slices {
             times.push(slice_time_label(&resolved.time_labels, slice_idx));
             for (zi, feat) in prepared.features_slots.iter().enumerate() {
-                acc.reset();
-                out_zones[zi].push(acc.finalize_json(
-                    feat.geom_kind,
-                    feat.total_poly_area_px,
+                acc = StreamingZonalAcc::new(feat.geom_kind);
+                out_zones[zi].push(streaming_stats_json(
+                    &acc.finish(feat.total_poly_area_px),
                     var_name,
                 ));
             }
@@ -656,7 +664,7 @@ impl PreparedPointTimeseries {
         mode: PointResample,
     ) -> Result<Self, TilerError> {
         let (lon, lat) = if let Some(epsg) = coord_crs {
-            let src_crs = CrsModel::from_epsg(epsg).map_err(|e| {
+            let src_crs = CrsModel::from_epsg(u32::from(epsg)).map_err(|e| {
                 TilerError::BadRequest(format!("unsupported coord_crs EPSG:{epsg}: {e}"))
             })?;
             src_crs.to_lonlat_deg(px, py)

@@ -138,9 +138,17 @@ pub struct BarbShape {
 
 /// The barb parts for `speed_kt` (capped at [`MAX_BARB_KNOTS`]) at `lat_deg`.
 pub fn barb_shape(speed_kt: f64, lat_deg: f64) -> BarbShape {
-    let speed_kt = if speed_kt.is_nan() { 0.0 } else { speed_kt.min(MAX_BARB_KNOTS) };
+    let speed_kt = if speed_kt.is_nan() {
+        0.0
+    } else {
+        speed_kt.min(MAX_BARB_KNOTS)
+    };
     let calm = speed_kt < 2.5;
-    let knots = if calm { 0 } else { ((speed_kt / 5.0).round() * 5.0) as u32 };
+    let knots = if calm {
+        0
+    } else {
+        ((speed_kt / 5.0).round() * 5.0) as u32
+    };
     BarbShape {
         calm,
         knots,
@@ -153,12 +161,18 @@ pub fn barb_shape(speed_kt: f64, lat_deg: f64) -> BarbShape {
 
 /// Compass bearing (degrees clockwise from north) a barb's staff points: where the wind comes from.
 pub fn barb_staff_bearing_deg(east: f32, north: f32) -> f64 {
-    f64::from(-east).atan2(f64::from(-north)).to_degrees().rem_euclid(360.0)
+    f64::from(-east)
+        .atan2(f64::from(-north))
+        .to_degrees()
+        .rem_euclid(360.0)
 }
 
 /// Compass bearing a quiver arrow points: where the wind goes.
 pub fn quiver_bearing_deg(east: f32, north: f32) -> f64 {
-    f64::from(east).atan2(f64::from(north)).to_degrees().rem_euclid(360.0)
+    f64::from(east)
+        .atan2(f64::from(north))
+        .to_degrees()
+        .rem_euclid(360.0)
 }
 
 type P = (f32, f32);
@@ -183,7 +197,11 @@ fn dot(a: P, b: P) -> f32 {
 fn seg_dist(p: P, a: P, b: P) -> f32 {
     let (pa, ba) = (sub(p, a), sub(b, a));
     let len2 = dot(ba, ba);
-    let t = if len2 > 0.0 { (dot(pa, ba) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    let t = if len2 > 0.0 {
+        (dot(pa, ba) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let d = (pa.0 - ba.0 * t, pa.1 - ba.1 * t);
     dot(d, d).sqrt()
 }
@@ -194,8 +212,14 @@ fn cross(a: P, b: P) -> f32 {
 
 /// Signed distance to a triangle, negative inside.
 fn tri_dist(p: P, a: P, b: P, c: P) -> f32 {
-    let edge = seg_dist(p, a, b).min(seg_dist(p, b, c)).min(seg_dist(p, c, a));
-    let (s1, s2, s3) = (cross(sub(b, a), sub(p, a)), cross(sub(c, b), sub(p, b)), cross(sub(a, c), sub(p, c)));
+    let edge = seg_dist(p, a, b)
+        .min(seg_dist(p, b, c))
+        .min(seg_dist(p, c, a));
+    let (s1, s2, s3) = (
+        cross(sub(b, a), sub(p, a)),
+        cross(sub(c, b), sub(p, b)),
+        cross(sub(a, c), sub(p, c)),
+    );
     let inside = (s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0) || (s1 <= 0.0 && s2 <= 0.0 && s3 <= 0.0);
     if inside { -edge } else { edge }
 }
@@ -215,11 +239,24 @@ impl Shape {
     /// signed distance below `0.5`; the extra pixel keeps rounding in the distance far away.
     fn bounds(&self) -> [f32; 4] {
         let (lo, hi, pad) = match *self {
-            Self::Segment(a, b, w) => ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)), w),
-            Self::Triangle(a, b, c) => ((a.0.min(b.0).min(c.0), a.1.min(b.1).min(c.1)), (a.0.max(b.0).max(c.0), a.1.max(b.1).max(c.1)), 0.0),
+            Self::Segment(a, b, w) => (
+                (a.0.min(b.0), a.1.min(b.1)),
+                (a.0.max(b.0), a.1.max(b.1)),
+                w,
+            ),
+            Self::Triangle(a, b, c) => (
+                (a.0.min(b.0).min(c.0), a.1.min(b.1).min(c.1)),
+                (a.0.max(b.0).max(c.0), a.1.max(b.1).max(c.1)),
+                0.0,
+            ),
             Self::Ring(r, w) => ((-r, -r), (r, r), w),
         };
-        [lo.0 - pad - 1.5, lo.1 - pad - 1.5, hi.0 + pad + 1.5, hi.1 + pad + 1.5]
+        [
+            lo.0 - pad - 1.5,
+            lo.1 - pad - 1.5,
+            hi.0 + pad + 1.5,
+            hi.1 + pad + 1.5,
+        ]
     }
 }
 
@@ -230,14 +267,21 @@ fn screen_wind(g: &GlyphVector) -> Option<(P, f32)> {
         return None;
     }
     // Earth → output grid is the inverse rotation of grid → earth.
-    let (gx, gy) = super::vector_field::rotate_uv_grid_to_earth(g.east, g.north, -g.screen_convergence_rad);
+    let (gx, gy) =
+        super::vector_field::rotate_uv_grid_to_earth(g.east, g.north, -g.screen_convergence_rad);
     let n = f64::from(gx).hypot(f64::from(gy));
-    let dir = if n > 0.0 { ((f64::from(gx) / n) as f32, (-f64::from(gy) / n) as f32) } else { (0.0, -1.0) };
+    let dir = if n > 0.0 {
+        ((f64::from(gx) / n) as f32, (-f64::from(gy) / n) as f32)
+    } else {
+        (0.0, -1.0)
+    };
     Some((dir, speed as f32))
 }
 
 fn barb_shapes(style: &GlyphStyle, g: &GlyphVector, out: &mut Vec<Shape>) {
-    let Some((toward, speed)) = screen_wind(g) else { return };
+    let Some((toward, speed)) = screen_wind(g) else {
+        return;
+    };
     let w = style.line_width / 2.0;
     let shape = barb_shape(style.units.to_knots(f64::from(speed)), g.lat_deg);
     let staff = style.staff_len();
@@ -247,7 +291,11 @@ fn barb_shapes(style: &GlyphStyle, g: &GlyphVector, out: &mut Vec<Shape>) {
     }
     let d = (-toward.0, -toward.1);
     // Right of the staff (looking out from the station) in the north, left in the south.
-    let side = if shape.southern { (d.1, -d.0) } else { (-d.1, d.0) };
+    let side = if shape.southern {
+        (d.1, -d.0)
+    } else {
+        (-d.1, d.0)
+    };
     let at = |s: f32| (d.0 * s, d.1 * s);
     out.push(Shape::Segment((0.0, 0.0), at(staff), w));
     let fl = style.feather_len();
@@ -259,12 +307,22 @@ fn barb_shapes(style: &GlyphStyle, g: &GlyphVector, out: &mut Vec<Shape>) {
     }
     let feather = |s: f32, len: f32| {
         let a = at(s);
-        (a, (a.0 + (side.0 * 0.94 + d.0 * 0.34) * len, a.1 + (side.1 * 0.94 + d.1 * 0.34) * len))
+        (
+            a,
+            (
+                a.0 + (side.0 * 0.94 + d.0 * 0.34) * len,
+                a.1 + (side.1 * 0.94 + d.1 * 0.34) * len,
+            ),
+        )
     };
     let mut pos = staff;
     for _ in 0..shape.pennants {
         let (a, b) = (at(pos), at(pos - pw));
-        out.push(Shape::Triangle(a, b, (a.0 + side.0 * fl, a.1 + side.1 * fl)));
+        out.push(Shape::Triangle(
+            a,
+            b,
+            (a.0 + side.0 * fl, a.1 + side.1 * fl),
+        ));
         pos -= pw;
     }
     if shape.pennants > 0 {
@@ -285,7 +343,9 @@ fn barb_shapes(style: &GlyphStyle, g: &GlyphVector, out: &mut Vec<Shape>) {
 }
 
 fn quiver_shapes(style: &GlyphStyle, g: &GlyphVector, out: &mut Vec<Shape>) {
-    let Some((d, speed)) = screen_wind(g) else { return };
+    let Some((d, speed)) = screen_wind(g) else {
+        return;
+    };
     let len = (speed / style.scale * style.spacing as f32).min(style.max_arrow_len());
     if len.is_nan() || len < 1.0 {
         return;
@@ -296,8 +356,16 @@ fn quiver_shapes(style: &GlyphStyle, g: &GlyphVector, out: &mut Vec<Shape>) {
     let half = head * 0.55;
     let base = (tip.0 - d.0 * head, tip.1 - d.1 * head);
     let perp = (-d.1, d.0);
-    out.push(Shape::Segment((-tip.0, -tip.1), (tip.0 - d.0 * head * 0.8, tip.1 - d.1 * head * 0.8), w));
-    out.push(Shape::Triangle(tip, (base.0 + perp.0 * half, base.1 + perp.1 * half), (base.0 - perp.0 * half, base.1 - perp.1 * half)));
+    out.push(Shape::Segment(
+        (-tip.0, -tip.1),
+        (tip.0 - d.0 * head * 0.8, tip.1 - d.1 * head * 0.8),
+        w,
+    ));
+    out.push(Shape::Triangle(
+        tip,
+        (base.0 + perp.0 * half, base.1 + perp.1 * half),
+        (base.0 - perp.0 * half, base.1 - perp.1 * half),
+    ));
 }
 
 /// Draw `style` glyphs onto transparent RGBA8 for a padded `width × height` grid, returning only
@@ -315,7 +383,10 @@ pub fn render_wind_glyphs(
     style: &GlyphStyle,
     mut sample: impl FnMut(usize, usize) -> Option<GlyphVector>,
 ) -> Vec<u8> {
-    let (ow, oh) = (width.saturating_sub(2 * halo), height.saturating_sub(2 * halo));
+    let (ow, oh) = (
+        width.saturating_sub(2 * halo),
+        height.saturating_sub(2 * halo),
+    );
     let mut alpha = vec![0f32; ow * oh];
     let spacing = i64::from(style.spacing.max(1));
     // Offset of the first node: `-o mod spacing`, without negating `o` (which overflows at i64::MIN).
@@ -341,7 +412,8 @@ pub fn render_wind_glyphs(
             for shape in &shapes {
                 let [x0, y0, x1, y1] = shape.bounds();
                 let span = |lo: f32, hi: f32, node: i64, len: usize| {
-                    (node - h + (lo.floor() as i64).max(-reach)).max(0)..(node - h + (hi.ceil() as i64).min(reach) + 1).min(len as i64)
+                    (node - h + (lo.floor() as i64).max(-reach)).max(0)
+                        ..(node - h + (hi.ceil() as i64).min(reach) + 1).min(len as i64)
                 };
                 let cols = span(x0, x1, nc, ow);
                 for y in span(y0, y1, nr, oh) {
@@ -371,11 +443,18 @@ mod tests {
 
     fn draw(style: &GlyphStyle, east: f32, north: f32, lat: f64) -> (usize, Vec<u8>) {
         let n = 2 * style.halo_px() + 1;
-        let g = GlyphVector { east, north, lat_deg: lat, screen_convergence_rad: 0.0 };
+        let g = GlyphVector {
+            east,
+            north,
+            lat_deg: lat,
+            screen_convergence_rad: 0.0,
+        };
         // One node, at the centre pixel.
         let c = n as i64 / 2;
         let spacing = i64::from(style.spacing);
-        let rgba = render_wind_glyphs(n, n, 0, (spacing - c, spacing - c), style, |x, y| (x as i64 == c && y as i64 == c).then_some(g));
+        let rgba = render_wind_glyphs(n, n, 0, (spacing - c, spacing - c), style, |x, y| {
+            (x as i64 == c && y as i64 == c).then_some(g)
+        });
         (n, rgba)
     }
 
@@ -400,11 +479,44 @@ mod tests {
     #[test]
     fn barb_rounding_follows_wmo_five_knot_steps() {
         assert!(barb_shape(2.4, 10.0).calm);
-        assert_eq!(barb_shape(2.6, 10.0), BarbShape { calm: false, knots: 5, pennants: 0, full: 0, half: 1, southern: false });
-        assert_eq!(barb_shape(7.5, 10.0), BarbShape { calm: false, knots: 10, pennants: 0, full: 1, half: 0, southern: false });
+        assert_eq!(
+            barb_shape(2.6, 10.0),
+            BarbShape {
+                calm: false,
+                knots: 5,
+                pennants: 0,
+                full: 0,
+                half: 1,
+                southern: false
+            }
+        );
+        assert_eq!(
+            barb_shape(7.5, 10.0),
+            BarbShape {
+                calm: false,
+                knots: 10,
+                pennants: 0,
+                full: 1,
+                half: 0,
+                southern: false
+            }
+        );
         let fifty = barb_shape(SpeedUnits::MetersPerSecond.to_knots(25.72), 10.0);
-        assert_eq!((fifty.knots, fifty.pennants, fifty.full, fifty.half), (50, 1, 0, 0));
-        assert_eq!(barb_shape(65.0, -5.0), BarbShape { calm: false, knots: 65, pennants: 1, full: 1, half: 1, southern: true });
+        assert_eq!(
+            (fifty.knots, fifty.pennants, fifty.full, fifty.half),
+            (50, 1, 0, 0)
+        );
+        assert_eq!(
+            barb_shape(65.0, -5.0),
+            BarbShape {
+                calm: false,
+                knots: 65,
+                pennants: 1,
+                full: 1,
+                half: 1,
+                southern: true
+            }
+        );
     }
 
     #[test]
@@ -443,7 +555,10 @@ mod tests {
     fn feathers_count_and_flip_sides_across_the_equator() {
         let style = GlyphStyle::new(GlyphKind::WindBarbs);
         // 7.5 kt (one full feather) and 2.6 kt (one half feather) westerlies, in knots.
-        let kt = GlyphStyle { units: SpeedUnits::Knots, ..style };
+        let kt = GlyphStyle {
+            units: SpeedUnits::Knots,
+            ..style
+        };
         for speed in [7.5f32, 2.6] {
             let (n, north) = draw(&kt, speed, 0.0, 30.0);
             let (_, south) = draw(&kt, speed, 0.0, -30.0);
@@ -454,14 +569,19 @@ mod tests {
             // Mirror images about the staff.
             for y in 0..n {
                 for x in 0..n {
-                    assert_eq!(north[(y * n + x) * 4 + 3], south[((n - 1 - y) * n + x) * 4 + 3]);
+                    assert_eq!(
+                        north[(y * n + x) * 4 + 3],
+                        south[((n - 1 - y) * n + x) * 4 + 3]
+                    );
                 }
             }
         }
         // A full feather reaches farther from the staff than a half feather.
         let reach = |speed: f32| {
             let (n, rgba) = draw(&kt, speed, 0.0, 30.0);
-            (0..n).filter(|y| (0..n).any(|x| rgba[(y * n + x) * 4 + 3] > 0)).count()
+            (0..n)
+                .filter(|y| (0..n).any(|x| rgba[(y * n + x) * 4 + 3] > 0))
+                .count()
         };
         assert!(reach(7.5) > reach(2.6));
     }
@@ -482,20 +602,32 @@ mod tests {
                 None
             });
             let want = ((40 - origin.rem_euclid(40)) % 40) as usize;
-            assert!(nodes.iter().all(|&(c, r)| c == want && r == want), "{origin}: {nodes:?}");
+            assert!(
+                nodes.iter().all(|&(c, r)| c == want && r == want),
+                "{origin}: {nodes:?}"
+            );
         }
     }
 
     #[test]
     fn per_shape_bounds_match_evaluating_every_shape_over_the_whole_reach() {
         for kind in [GlyphKind::WindBarbs, GlyphKind::Quiver] {
-            let style = GlyphStyle { spacing: 24, line_width: 2.5, ..GlyphStyle::new(kind) };
+            let style = GlyphStyle {
+                spacing: 24,
+                line_width: 2.5,
+                ..GlyphStyle::new(kind)
+            };
             let (n, halo) = (160usize, style.halo_px());
             let wind = |c: usize, r: usize| {
                 let k = (c * 7 + r * 13) as f32;
                 // Calm through 500 kt, all directions, both hemispheres.
                 let speed = [0.4, 3.0, 9.0, 27.0, 70.0, 300.0][(c + r) % 6];
-                Some(GlyphVector { east: speed * k.sin(), north: speed * k.cos(), lat_deg: if r.is_multiple_of(2) { 20.0 } else { -20.0 }, screen_convergence_rad: 0.1 })
+                Some(GlyphVector {
+                    east: speed * k.sin(),
+                    north: speed * k.cos(),
+                    lat_deg: if r.is_multiple_of(2) { 20.0 } else { -20.0 },
+                    screen_convergence_rad: 0.1,
+                })
             };
             let fast = render_wind_glyphs(n, n, halo, (5, -7), &style, wind);
             // The pre-bounds loop: every pixel within reach, max over all of the node's shapes.
@@ -506,12 +638,23 @@ mod tests {
                 for c in (19usize..n).step_by(24) {
                     shapes.clear();
                     match kind {
-                        GlyphKind::WindBarbs => barb_shapes(&style, &wind(c, r).unwrap(), &mut shapes),
-                        GlyphKind::Quiver => quiver_shapes(&style, &wind(c, r).unwrap(), &mut shapes),
+                        GlyphKind::WindBarbs => {
+                            barb_shapes(&style, &wind(c, r).unwrap(), &mut shapes)
+                        }
+                        GlyphKind::Quiver => {
+                            quiver_shapes(&style, &wind(c, r).unwrap(), &mut shapes)
+                        }
                     }
-                    for y in (r as i64 - reach - halo as i64).max(0)..(r as i64 + reach + 1 - halo as i64).min(ow as i64) {
-                        for x in (c as i64 - reach - halo as i64).max(0)..(c as i64 + reach + 1 - halo as i64).min(ow as i64) {
-                            let p = ((x + halo as i64 - c as i64) as f32, (y + halo as i64 - r as i64) as f32);
+                    for y in (r as i64 - reach - halo as i64).max(0)
+                        ..(r as i64 + reach + 1 - halo as i64).min(ow as i64)
+                    {
+                        for x in (c as i64 - reach - halo as i64).max(0)
+                            ..(c as i64 + reach + 1 - halo as i64).min(ow as i64)
+                        {
+                            let p = (
+                                (x + halo as i64 - c as i64) as f32,
+                                (y + halo as i64 - r as i64) as f32,
+                            );
                             let a = &mut alpha[y as usize * ow + x as usize];
                             *a = shapes.iter().map(|s| s.coverage(p)).fold(*a, f32::max);
                         }
@@ -519,8 +662,15 @@ mod tests {
                 }
             }
             let slow: Vec<u8> = alpha.iter().map(|a| (a * 255.0).round() as u8).collect();
-            assert!(slow.iter().filter(|&&a| a > 0).count() > 300, "{kind:?} draws");
-            assert_eq!(fast.iter().skip(3).step_by(4).copied().collect::<Vec<_>>(), slow, "{kind:?}");
+            assert!(
+                slow.iter().filter(|&&a| a > 0).count() > 300,
+                "{kind:?} draws"
+            );
+            assert_eq!(
+                fast.iter().skip(3).step_by(4).copied().collect::<Vec<_>>(),
+                slow,
+                "{kind:?}"
+            );
         }
     }
 
@@ -528,16 +678,29 @@ mod tests {
     fn glyphs_draw_the_same_pixels_from_any_grid_holding_their_node() {
         let style = GlyphStyle::new(GlyphKind::WindBarbs);
         let h = style.halo_px();
-        let wind = |gx: i64, gy: i64| GlyphVector { east: 12.0 + (gx % 7) as f32, north: -5.0 + (gy % 5) as f32, lat_deg: 20.0, screen_convergence_rad: 0.0 };
+        let wind = |gx: i64, gy: i64| GlyphVector {
+            east: 12.0 + (gx % 7) as f32,
+            north: -5.0 + (gy % 5) as f32,
+            lat_deg: 20.0,
+            screen_convergence_rad: 0.0,
+        };
         let render = |x0: i64, w: usize| {
             let origin = (x0 - h as i64, -(h as i64));
-            render_wind_glyphs(w + 2 * h, 64 + 2 * h, h, origin, &style, |c, r| Some(wind(origin.0 + c as i64, origin.1 + r as i64)))
+            render_wind_glyphs(w + 2 * h, 64 + 2 * h, h, origin, &style, |c, r| {
+                Some(wind(origin.0 + c as i64, origin.1 + r as i64))
+            })
         };
         let whole = render(0, 128);
         let (left, right) = (render(0, 64), render(64, 64));
         for y in 0..64 {
-            assert_eq!(&whole[y * 512..y * 512 + 256], &left[y * 256..(y + 1) * 256]);
-            assert_eq!(&whole[y * 512 + 256..(y + 1) * 512], &right[y * 256..(y + 1) * 256]);
+            assert_eq!(
+                &whole[y * 512..y * 512 + 256],
+                &left[y * 256..(y + 1) * 256]
+            );
+            assert_eq!(
+                &whole[y * 512 + 256..(y + 1) * 512],
+                &right[y * 256..(y + 1) * 256]
+            );
         }
     }
 }

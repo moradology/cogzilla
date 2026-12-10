@@ -364,13 +364,16 @@ async fn s3_listing_follows_continuation_tokens() {
     let keys = list_with(Provider::S3, srv.url(), "ABI-L1b-RadC/", 1000)
         .await
         .unwrap();
-    assert_eq!(keys, [
-        "ABI-L1b-RadC/2024/001/00/OR_ABI-L1b-RadC-M6C01_G16_s20240010001173_e20240010003546_c20240010004005.nc",
-        "ABI-L1b-RadC/2024/001/00/OR_ABI-L1b-RadC-M6C01_G16_s20240010006173_e20240010008546_c20240010008583.nc",
-        "z/3.nc",
-        "z/4.nc",
-        "z/5.nc",
-    ]);
+    assert_eq!(
+        keys,
+        [
+            "ABI-L1b-RadC/2024/001/00/OR_ABI-L1b-RadC-M6C01_G16_s20240010001173_e20240010003546_c20240010004005.nc",
+            "ABI-L1b-RadC/2024/001/00/OR_ABI-L1b-RadC-M6C01_G16_s20240010006173_e20240010008546_c20240010008583.nc",
+            "z/3.nc",
+            "z/4.nc",
+            "z/5.nc",
+        ]
+    );
     let targets = targets.lock().unwrap();
     assert_eq!(
         *targets,
@@ -390,8 +393,7 @@ async fn s3_listing_follows_continuation_tokens() {
 
 #[tokio::test]
 async fn listing_stops_at_max_keys_without_reading_further_pages() {
-    let (srv, targets) =
-        serve_pages(vec![s3_page(&["a", "b", "c"], Some("more"))]).await;
+    let (srv, targets) = serve_pages(vec![s3_page(&["a", "b", "c"], Some("more"))]).await;
     let keys = list_with(Provider::S3, srv.url(), "", 3).await.unwrap();
     assert_eq!(keys, ["a", "b", "c"]);
     assert_eq!(targets.lock().unwrap().len(), 1);
@@ -439,7 +441,9 @@ async fn store_listing_does_not_count_the_directory_marker() {
 /// page cap, not a short list.
 #[tokio::test]
 async fn listing_that_never_completes_is_an_error() {
-    let pages: Vec<String> = (0..260).map(|i| s3_page(&[], Some(&format!("p{i}")))).collect();
+    let pages: Vec<String> = (0..260)
+        .map(|i| s3_page(&[], Some(&format!("p{i}"))))
+        .collect();
     let (srv, targets) = serve_pages(pages).await;
     let result = list_with(Provider::S3, srv.url(), "", 1000).await;
     assert!(
@@ -497,9 +501,10 @@ async fn gcs_listing_follows_next_marker() {
 async fn azure_listing_follows_next_marker() {
     let last = "<EnumerationResults><Blobs><Blob><Name>z.parquet</Name></Blob></Blobs>\
         <NextMarker /></EnumerationResults>";
-    let (srv, targets) =
-        serve_pages(vec![fixture!("azure").to_string(), last.to_string()]).await;
-    let keys = list_with(Provider::Azure, srv.url(), "", 1000).await.unwrap();
+    let (srv, targets) = serve_pages(vec![fixture!("azure").to_string(), last.to_string()]).await;
+    let keys = list_with(Provider::Azure, srv.url(), "", 1000)
+        .await
+        .unwrap();
     assert_eq!(keys.len(), 3);
     assert_eq!(keys[2], "z.parquet");
     let targets = targets.lock().unwrap();
@@ -518,8 +523,20 @@ async fn azure_listing_follows_next_marker() {
 async fn illegal_character_references_in_names_are_recovered() {
     use Provider::{Azure, Gcs, S3};
     // Captured from MinIO: `<Key>control&#x1;.tif</Key>`.
-    assert_keys("MinIO", S3, fixture!("minio-control"), &["control\u{1}.tif"]).await;
-    assert_keys("MinIO page on the GCS path", Gcs, fixture!("minio-control"), &["control\u{1}.tif"]).await;
+    assert_keys(
+        "MinIO",
+        S3,
+        fixture!("minio-control"),
+        &["control\u{1}.tif"],
+    )
+    .await;
+    assert_keys(
+        "MinIO page on the GCS path",
+        Gcs,
+        fixture!("minio-control"),
+        &["control\u{1}.tif"],
+    )
+    .await;
     // Captured from AWS S3 without encoding-type: `<Prefix>a+b c%d*~eé&#x1;/f</Prefix>`.
     assert_keys("AWS prefix", S3, fixture!("s3-aws-prefix-control"), &[]).await;
     assert_keys(
@@ -581,7 +598,13 @@ async fn url_encoded_keys_round_trip() {
         &["cpg0000-jump-pilot/source_4/images/2020_11_04_CPJUMP1/images/BR00116991__2020-11-05T19_51_35-Measurement1/FFC_Profile/FFC_Profile_Measurement 1.xml"],
     )
     .await;
-    assert_keys("AWS encoded prefix", Provider::S3, fixture!("s3-aws-prefix-encoded"), &[]).await;
+    assert_keys(
+        "AWS encoded prefix",
+        Provider::S3,
+        fixture!("s3-aws-prefix-encoded"),
+        &[],
+    )
+    .await;
 }
 
 /// A store that URL-encodes the page as asked but leaves out `EncodingType` is recognised when

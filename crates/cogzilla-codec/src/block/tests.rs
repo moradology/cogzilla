@@ -111,11 +111,17 @@ fn decode_block_rejects_invalid_actual_rows_and_out_of_range_band() {
 
     assert!(matches!(
         decode_block(&bytes, &layout, &BlockDecodeOptions::new(0)),
-        Err(CodecError::SizeMismatch { expected: 2, got: 0 })
+        Err(CodecError::SizeMismatch {
+            expected: 2,
+            got: 0
+        })
     ));
     assert!(matches!(
         decode_block(&bytes, &layout, &BlockDecodeOptions::new(3)),
-        Err(CodecError::SizeMismatch { expected: 2, got: 3 })
+        Err(CodecError::SizeMismatch {
+            expected: 2,
+            got: 3
+        })
     ));
 
     let block = decode_block(&bytes, &layout, &BlockDecodeOptions::new(1)).unwrap();
@@ -203,8 +209,7 @@ fn decode_block_preserves_typed_nodata_across_integer_and_float_dtypes() {
         .into_iter()
         .flat_map(u64::to_le_bytes)
         .collect();
-    let opts_u64 =
-        BlockDecodeOptions::new(1).with_nodata(SampleValue::U64(9_007_199_254_740_993));
+    let opts_u64 = BlockDecodeOptions::new(1).with_nodata(SampleValue::U64(9_007_199_254_740_993));
     let block_u64 = decode_block(&bytes_u64, &layout_u64, &opts_u64).unwrap();
     let b_u64 = block_u64.band(BandIndex::new(1).unwrap()).unwrap();
     assert_eq!(
@@ -382,8 +387,7 @@ fn decode_block_covers_u32_i64_f16_f64_big_endian_and_nodata_semantics() {
         .into_iter()
         .flat_map(i64::to_le_bytes)
         .collect();
-    let opts_i64 =
-        BlockDecodeOptions::new(1).with_nodata(SampleValue::I64(-9_007_199_254_740_993));
+    let opts_i64 = BlockDecodeOptions::new(1).with_nodata(SampleValue::I64(-9_007_199_254_740_993));
     let b_i64 = decode_block(&bytes_i64, &layout_i64, &opts_i64).unwrap();
     let band_i64 = b_i64.band(BandIndex::new(1).unwrap()).unwrap();
     assert_eq!(
@@ -450,7 +454,10 @@ fn decode_block_covers_u32_i64_f16_f64_big_endian_and_nodata_semantics() {
     let mismatched = BlockDecodeOptions::new(1).with_nodata(SampleValue::U8(42));
     let b_mismatch = decode_block(&bytes_f64, &layout_f64, &mismatched).unwrap();
     assert_eq!(
-        b_mismatch.band(BandIndex::new(1).unwrap()).unwrap().is_valid(2),
+        b_mismatch
+            .band(BandIndex::new(1).unwrap())
+            .unwrap()
+            .is_valid(2),
         Some(true)
     );
     assert_eq!(mismatched.actual_rows(), 1);
@@ -490,14 +497,24 @@ fn decode_block_compressed_predictors_and_corrupt_payload_errors() {
     let raw_layout = make_layout(4, 2, SampleType::Uint16, 1);
     assert!(matches!(
         decode_block(&[0u8; 6], &raw_layout, &BlockDecodeOptions::new(2)),
-        Err(CodecError::SizeMismatch { expected: 16, got: 6 })
+        Err(CodecError::SizeMismatch {
+            expected: 16,
+            got: 6
+        })
     ));
 
     // Corrupt LZW payload returns Err.
     let mut lzw_layout = make_layout(4, 2, SampleType::Uint8, 1);
     lzw_layout.compression = Compression::Lzw;
     lzw_layout.is_stripped = false;
-    assert!(decode_block(&[0xFF, 0xFF, 0xFF], &lzw_layout, &BlockDecodeOptions::new(2)).is_err());
+    assert!(
+        decode_block(
+            &[0xFF, 0xFF, 0xFF],
+            &lzw_layout,
+            &BlockDecodeOptions::new(2)
+        )
+        .is_err()
+    );
 
     #[cfg(feature = "deflate")]
     {
@@ -509,13 +526,33 @@ fn decode_block_compressed_predictors_and_corrupt_payload_errors() {
         let vals = [1.5f32, -2.25, 0.0, 100.5, -9999.0, 42.125];
         let mut pred_buf: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         crate::predictor::encode_predictor3_f32(&mut pred_buf, 3, 2, 1).unwrap();
-        let compressed = crate::CompressionCodec::Deflate.compress(&pred_buf, 6).unwrap();
+        let compressed = crate::CompressionCodec::Deflate
+            .compress(&pred_buf, 6)
+            .unwrap();
         let opts = BlockDecodeOptions::new(2).with_nodata(SampleValue::F32(-9999.0));
         let dec = decode_block(&compressed, &f32_layout, &opts).unwrap();
         let b = dec.band(BandIndex::new(1).unwrap()).unwrap();
-        assert_eq!(b.sample(0), Some(Sample { value: SampleValue::F32(1.5), valid: true }));
-        assert_eq!(b.sample(4), Some(Sample { value: SampleValue::F32(-9999.0), valid: false }));
-        assert_eq!(b.sample(5), Some(Sample { value: SampleValue::F32(42.125), valid: true }));
+        assert_eq!(
+            b.sample(0),
+            Some(Sample {
+                value: SampleValue::F32(1.5),
+                valid: true
+            })
+        );
+        assert_eq!(
+            b.sample(4),
+            Some(Sample {
+                value: SampleValue::F32(-9999.0),
+                valid: false
+            })
+        );
+        assert_eq!(
+            b.sample(5),
+            Some(Sample {
+                value: SampleValue::F32(42.125),
+                valid: true
+            })
+        );
 
         // Truncated Deflate stream fails cleanly.
         let truncated = &compressed[..compressed.len() / 2];

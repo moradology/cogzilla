@@ -26,7 +26,7 @@ fn catalog_error_kind_classifies_every_variant() {
     // ParquetError variants
     #[cfg(feature = "parquet")]
     assert_eq!(
-        CatalogError::Parquet(ParquetError::Unsupported("v2".into())).kind(),
+        CatalogError::Parquet(ParquetError::Unsupported(mini_parquet::Unsupported::Encoding("v2".into()))).kind(),
         ErrorKind::Unsupported
     );
     #[cfg(feature = "parquet")]
@@ -39,17 +39,17 @@ fn catalog_error_kind_classifies_every_variant() {
     );
     #[cfg(feature = "parquet")]
     assert_eq!(
-        CatalogError::Parquet(ParquetError::Format("bad magic".into())).kind(),
+        CatalogError::Parquet(ParquetError::Corrupt { stage: mini_parquet::Stage::Footer, msg: "bad magic".into() }).kind(),
         ErrorKind::Corrupt
     );
     #[cfg(feature = "parquet")]
     assert_eq!(
-        CatalogError::Parquet(ParquetError::Thrift("truncated".into())).kind(),
+        CatalogError::Parquet(ParquetError::Corrupt { stage: mini_parquet::Stage::PageHeader, msg: "truncated".into() }).kind(),
         ErrorKind::Corrupt
     );
     #[cfg(feature = "parquet")]
     assert_eq!(
-        CatalogError::Parquet(ParquetError::Codec("bad page".into())).kind(),
+        CatalogError::Parquet(ParquetError::Corrupt { stage: mini_parquet::Stage::Codec, msg: "bad page".into() }).kind(),
         ErrorKind::Corrupt
     );
 

@@ -2,11 +2,11 @@
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use super::PhysicalBlockIndex;
+use super::blocks::synthetic_tile_for_ifd;
 #[cfg(doc)]
 use super::fetch_cog_blocks_with_store;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::backend::CogSource;
-use super::blocks::synthetic_tile_for_ifd;
 use crate::cache::{BlockKey, SingleflightBlockCache};
 use cogzilla_codec::DecodedTile;
 use cogzilla_tiff::CogIndex;
@@ -53,13 +53,24 @@ impl SourceFreshness {
     /// Independent copy of these validators (fresh atomics and lock) for a derived view.
     pub(super) fn snapshot(&self) -> Self {
         match self {
-            SourceFreshness::Local { path, len, mtime, inode } => SourceFreshness::Local {
+            SourceFreshness::Local {
+                path,
+                len,
+                mtime,
+                inode,
+            } => SourceFreshness::Local {
                 path: path.clone(),
                 len: *len,
                 mtime: *mtime,
                 inode: *inode,
             },
-            SourceFreshness::Remote { store_id, validator, opened_at, last_checked_ms, .. } => SourceFreshness::Remote {
+            SourceFreshness::Remote {
+                store_id,
+                validator,
+                opened_at,
+                last_checked_ms,
+                ..
+            } => SourceFreshness::Remote {
                 store_id: *store_id,
                 validator: validator.clone(),
                 opened_at: *opened_at,
@@ -87,7 +98,11 @@ pub struct CoarseBlockSample {
 
 impl CoarseBlockSample {
     /// Look up the decoded band for `(coord_pos, band_1based)`.
-    pub fn band_at(&self, coord_pos: usize, band_1based: u16) -> Option<&cogzilla_codec::DecodedBand> {
+    pub fn band_at(
+        &self,
+        coord_pos: usize,
+        band_1based: u16,
+    ) -> Option<&cogzilla_codec::DecodedBand> {
         let per_plane = self.tile_coords.len();
         if coord_pos >= per_plane || band_1based == 0 {
             return None;
@@ -105,7 +120,11 @@ impl CoarseBlockSample {
 }
 
 /// Choose at most `max_tiles` evenly spaced `(tx, ty)` coordinates across a `(tiles_across x tiles_down)` grid.
-pub fn pick_strided_coords(tiles_across: u32, tiles_down: u32, max_tiles: usize) -> Vec<(u32, u32)> {
+pub fn pick_strided_coords(
+    tiles_across: u32,
+    tiles_down: u32,
+    max_tiles: usize,
+) -> Vec<(u32, u32)> {
     if tiles_across == 0 || tiles_down == 0 || max_tiles == 0 {
         return Vec::new();
     }
@@ -124,7 +143,9 @@ pub fn pick_strided_coords(tiles_across: u32, tiles_down: u32, max_tiles: usize)
             return vec![len / 2];
         }
         let max_idx = (len - 1) as usize;
-        (0..count).map(|i| ((i * max_idx) / (count - 1)) as u32).collect()
+        (0..count)
+            .map(|i| ((i * max_idx) / (count - 1)) as u32)
+            .collect()
     };
     let ratio = (tiles_across as f64) / (tiles_down as f64);
     let mut ny = ((max_tiles as f64 / ratio).sqrt().round() as usize)
@@ -242,7 +263,10 @@ impl OpenedCog {
     }
 
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    pub(crate) fn physical_index_for_ifd(&self, ifd_idx: usize) -> Option<&Arc<PhysicalBlockIndex>> {
+    pub(crate) fn physical_index_for_ifd(
+        &self,
+        ifd_idx: usize,
+    ) -> Option<&Arc<PhysicalBlockIndex>> {
         let ifd = self.index.ifds.get(ifd_idx)?;
         let cell = self.physical_indices.get(ifd_idx)?;
         Some(cell.get_or_init(|| {
@@ -344,7 +368,11 @@ impl OpenedCog {
     pub fn disk_cache_uri(&self) -> Option<std::borrow::Cow<'_, str>> {
         match self.freshness.as_ref()? {
             SourceFreshness::Local { .. } => None,
-            SourceFreshness::Remote { store_id, validator, .. } => {
+            SourceFreshness::Remote {
+                store_id,
+                validator,
+                ..
+            } => {
                 match validator
                     .etag
                     .as_deref()

@@ -154,7 +154,8 @@ impl CogStore {
         ifd_idx: usize,
         tile_indices: &[Option<u32>],
     ) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
-        self.get_blocks_inner::<true>(cog, ifd_idx, tile_indices).await
+        self.get_blocks_inner::<true>(cog, ifd_idx, tile_indices)
+            .await
     }
 
     /// Like [`Self::get_blocks`], but skips internal 1-bit mask and `ExtraSamples` alpha zeroing
@@ -166,7 +167,8 @@ impl CogStore {
         ifd_idx: usize,
         tile_indices: &[Option<u32>],
     ) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
-        self.get_blocks_inner::<false>(cog, ifd_idx, tile_indices).await
+        self.get_blocks_inner::<false>(cog, ifd_idx, tile_indices)
+            .await
     }
 
     /// Sample at most `max_tiles` (clamped to `1..=64`) evenly distributed `(tx, ty)` blocks from
@@ -181,7 +183,8 @@ impl CogStore {
     ) -> Result<CoarseBlockSample, IoError> {
         let ifd_idx = cog.index.ifds.len().saturating_sub(1);
         let ifd = &cog.index.ifds[ifd_idx];
-        let tile_coords = pick_strided_coords(ifd.tiles_across, ifd.tiles_down, max_tiles.clamp(1, 64));
+        let tile_coords =
+            pick_strided_coords(ifd.tiles_across, ifd.tiles_down, max_tiles.clamp(1, 64));
         if tile_coords.is_empty() || bands_1based.is_empty() {
             return Ok(CoarseBlockSample {
                 ifd_idx,
@@ -195,9 +198,7 @@ impl CogStore {
         let planes: Vec<u16> = if planar {
             let mut p: Vec<u16> = bands_1based
                 .iter()
-                .filter_map(|&b| {
-                    (b >= 1 && b <= ifd.samples_per_pixel).then_some(b - 1)
-                })
+                .filter_map(|&b| (b >= 1 && b <= ifd.samples_per_pixel).then_some(b - 1))
                 .collect();
             p.sort_unstable();
             p.dedup();
@@ -244,9 +245,7 @@ impl CogStore {
         validate_block_request_caps(ifd, tile_indices.iter().flatten().copied())?;
 
         // Fast path: if local or already warm in cache, zero async overhead!
-        if APPLY_MASK
-            && let Some(fast) = self.try_get_blocks_sync(cog, ifd_idx, tile_indices)?
-        {
+        if APPLY_MASK && let Some(fast) = self.try_get_blocks_sync(cog, ifd_idx, tile_indices)? {
             return Ok(fast);
         }
 
@@ -259,13 +258,8 @@ impl CogStore {
 
         if !owned.is_empty() {
             let cog_source = self.resolve_cog_source(cog)?;
-            let ctx = BlockFetchContext::new::<APPLY_MASK>(
-                cog,
-                &cog_source,
-                ifd,
-                ifd_idx,
-                tile_indices,
-            );
+            let ctx =
+                BlockFetchContext::new::<APPLY_MASK>(cog, &cog_source, ifd, ifd_idx, tile_indices);
             if cog_source.is_local() {
                 self.fetch_local_owned_blocks::<APPLY_MASK>(&ctx, &mut owned, &mut results)
                     .await?;
@@ -625,67 +619,68 @@ impl CogStore {
             .clamp(1, 16);
         let mut disk_set = tokio::task::JoinSet::new();
         let mut iter = disk_candidates.into_iter();
-        let spawn_one = |disk_set: &mut tokio::task::JoinSet<_>,
-                         (item, key, path): (OwnedBlockSlot, [u8; 16], std::path::PathBuf)| {
-            let rows = ctx.block_rows(item.slot);
-            let tidx = ctx.tile_indices.get(item.slot).and_then(|o| *o);
-            let dc_c = dc.clone();
-            let m = meta.clone();
-            let sem = if ctx.heavy_block {
-                Some(self.heavy_cpu_sem.clone())
-            } else {
-                None
-            };
-            disk_set.spawn(async move {
-                let permit = match sem {
-                    Some(s) => match s.acquire_owned().await {
-                        Ok(p) => Some(p),
-                        Err(_) => {
-                            let err = Arc::new(IoError::Fs(std::io::Error::other(
-                                "heavy CPU semaphore closed",
-                            )));
-                            if let Some(guard) = item.guard {
-                                guard.fail(Arc::clone(&err));
-                            }
-                            return Err(Err(IoError::Shared(err)));
-                        }
-                    },
-                    None => None,
-                };
-                let count = item.count;
-                let decoded_opt = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    let (compressed, generation) = dc_c.read_verified_with_gen(key, &path)?;
-                    if compressed.len() == count as usize
-                        && let Ok(decoded) = decode_tile_rows_for_mode::<APPLY_MASK>(
-                            &compressed,
-                            &m,
-                            byte_order,
-                            nodata,
-                            tidx,
-                            rows,
-                        )
-                    {
-                        return Some(Arc::new(decoded));
-                    }
-                    // Stale length or undecodable payload: evict from disk cache
-                    // so the remote refetch can persist the fresh block.
-                    dc_c.invalidate_if_gen(key, generation);
+        let spawn_one =
+            |disk_set: &mut tokio::task::JoinSet<_>,
+             (item, key, path): (OwnedBlockSlot, [u8; 16], std::path::PathBuf)| {
+                let rows = ctx.block_rows(item.slot);
+                let tidx = ctx.tile_indices.get(item.slot).and_then(|o| *o);
+                let dc_c = dc.clone();
+                let m = meta.clone();
+                let sem = if ctx.heavy_block {
+                    Some(self.heavy_cpu_sem.clone())
+                } else {
                     None
-                })
-                .await
-                .ok()
-                .flatten();
-                if let Some(arc) = decoded_opt {
-                    if let Some(guard) = item.guard {
-                        guard.complete(arc.clone());
+                };
+                disk_set.spawn(async move {
+                    let permit = match sem {
+                        Some(s) => match s.acquire_owned().await {
+                            Ok(p) => Some(p),
+                            Err(_) => {
+                                let err = Arc::new(IoError::Fs(std::io::Error::other(
+                                    "heavy CPU semaphore closed",
+                                )));
+                                if let Some(guard) = item.guard {
+                                    guard.fail(Arc::clone(&err));
+                                }
+                                return Err(Err(IoError::Shared(err)));
+                            }
+                        },
+                        None => None,
+                    };
+                    let count = item.count;
+                    let decoded_opt = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let (compressed, generation) = dc_c.read_verified_with_gen(key, &path)?;
+                        if compressed.len() == count as usize
+                            && let Ok(decoded) = decode_tile_rows_for_mode::<APPLY_MASK>(
+                                &compressed,
+                                &m,
+                                byte_order,
+                                nodata,
+                                tidx,
+                                rows,
+                            )
+                        {
+                            return Some(Arc::new(decoded));
+                        }
+                        // Stale length or undecodable payload: evict from disk cache
+                        // so the remote refetch can persist the fresh block.
+                        dc_c.invalidate_if_gen(key, generation);
+                        None
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(arc) = decoded_opt {
+                        if let Some(guard) = item.guard {
+                            guard.complete(arc.clone());
+                        }
+                        return Ok::<_, Result<OwnedBlockSlot, IoError>>((item.slot, arc));
                     }
-                    return Ok::<_, Result<OwnedBlockSlot, IoError>>((item.slot, arc));
-                }
-                // Corrupt/evicted disk entry: fail-open and refetch from remote!
-                Err(Ok(item))
-            });
-        };
+                    // Corrupt/evicted disk entry: fail-open and refetch from remote!
+                    Err(Ok(item))
+                });
+            };
         for cand in iter.by_ref().take(max_disk_conc) {
             spawn_one(&mut disk_set, cand);
         }
@@ -752,10 +747,7 @@ impl CogStore {
                 .await;
         }
         let remote_val = ctx.cog.remote_validator().cloned();
-        let ranges: Vec<(u64, u32)> = owned
-            .iter()
-            .map(|item| (item.offset, item.count))
-            .collect();
+        let ranges: Vec<(u64, u32)> = owned.iter().map(|item| (item.offset, item.count)).collect();
         let gap_stash = if self.raw_cache.is_enabled() {
             ctx.cog.physical_index_for_ifd(ctx.ifd_idx).map(|phys_idx| {
                 crate::coalescer::GapStashTarget {
@@ -804,14 +796,18 @@ impl CogStore {
             let _upstream_wait = crate::upstream_wait::track_upstream_wait();
             pending_rx.next().await
         } {
-            let Some(item) = owned_slots[oi].take() else { continue };
+            let Some(item) = owned_slots[oi].take() else {
+                continue;
+            };
             let slice = match slice_res {
                 Ok(s) => s,
                 Err(shared) => {
                     if matches!(shared.root(), IoError::SourceChanged { .. }) {
                         self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
                     }
-                    if let Some(g) = item.guard { g.fail(shared.clone()); }
+                    if let Some(g) = item.guard {
+                        g.fail(shared.clone());
+                    }
                     fetch_err.get_or_insert(IoError::Shared(shared));
                     continue;
                 }
@@ -823,7 +819,12 @@ impl CogStore {
                 if decode_set.len() >= ctx.num_workers
                     && let Some(res) = decode_set.join_next().await
                 {
-                    record_decode_join(res, results, &mut fetch_err, "remote coalesced decode task failed");
+                    record_decode_join(
+                        res,
+                        results,
+                        &mut fetch_err,
+                        "remote coalesced decode task failed",
+                    );
                 }
                 self.spawn_remote_block_decode::<APPLY_MASK>(
                     ctx,
@@ -836,25 +837,41 @@ impl CogStore {
             } else {
                 let decode_res: Result<DecodedTile, IoError> = if ctx.heavy_block {
                     let (m, s_clone) = (clone_for_decode(ctx.ifd), slice.clone());
-                    run_heavy_cpu_with_sem(Arc::clone(&self.heavy_cpu_sem), "heavy remote decode task failed", move || {
-                        decode_tile_rows_for_mode::<APPLY_MASK>(&s_clone, &m, byte_order, nodata, tidx, rows)
-                    })
+                    run_heavy_cpu_with_sem(
+                        Arc::clone(&self.heavy_cpu_sem),
+                        "heavy remote decode task failed",
+                        move || {
+                            decode_tile_rows_for_mode::<APPLY_MASK>(
+                                &s_clone, &m, byte_order, nodata, tidx, rows,
+                            )
+                        },
+                    )
                     .await
                     .and_then(|r| r.map_err(IoError::from))
                 } else {
-                    decode_tile_rows_for_mode::<APPLY_MASK>(&slice, ctx.ifd, byte_order, nodata, tidx, rows).map_err(IoError::from)
+                    decode_tile_rows_for_mode::<APPLY_MASK>(
+                        &slice, ctx.ifd, byte_order, nodata, tidx, rows,
+                    )
+                    .map_err(IoError::from)
                 };
                 if let (Ok(decoded), Some(tidx)) = (&decode_res, tidx) {
                     self.cache_remote_compressed_block(ctx.cog, ctx.ifd_idx, tidx, slice, decoded);
                 }
                 match finish_block_guard(item.guard, decode_res) {
                     Ok(arc) => results[orig_slot] = Some(arc),
-                    Err(e) => { fetch_err.get_or_insert(e); }
+                    Err(e) => {
+                        fetch_err.get_or_insert(e);
+                    }
                 }
             }
         }
         while let Some(res) = decode_set.join_next().await {
-            record_decode_join(res, results, &mut fetch_err, "remote coalesced decode task failed");
+            record_decode_join(
+                res,
+                results,
+                &mut fetch_err,
+                "remote coalesced decode task failed",
+            );
         }
         fetch_err.map_or(Ok(()), Err)
     }
@@ -1260,7 +1277,8 @@ impl CogStore {
             };
             match span_res {
                 Ok((span, data)) => {
-                    if join_set.is_empty() && fetch_err.is_none()
+                    if join_set.is_empty()
+                        && fetch_err.is_none()
                         && let Some(b) = bypass.take()
                     {
                         b.finish_ok();
@@ -1375,13 +1393,17 @@ impl CogStore {
             let raw_for_cache = (disk_put.is_some() || raw_put.is_some()).then(|| slice.clone());
             let decode_res: Result<DecodedTile, IoError> = if let Some(sem) = sem {
                 run_heavy_cpu_with_sem(sem, "heavy remote decode task failed", move || {
-                    decode_tile_rows_for_mode::<APPLY_MASK>(&slice, &meta, byte_order, nodata, tidx, rows)
+                    decode_tile_rows_for_mode::<APPLY_MASK>(
+                        &slice, &meta, byte_order, nodata, tidx, rows,
+                    )
                 })
                 .await
                 .and_then(|r| r.map_err(IoError::from))
             } else {
-                decode_tile_rows_for_mode::<APPLY_MASK>(&slice, &meta, byte_order, nodata, tidx, rows)
-                    .map_err(IoError::from)
+                decode_tile_rows_for_mode::<APPLY_MASK>(
+                    &slice, &meta, byte_order, nodata, tidx, rows,
+                )
+                .map_err(IoError::from)
             };
             // Persist to L2 compressed RAM & tier-2 disk cache only AFTER decode succeeds
             // so corrupt upstream payloads never poison caches.
@@ -1559,13 +1581,14 @@ impl CogStore {
         let want = byte_len as usize;
         let dc_uri = cog.disk_cache_uri();
         if let (Some(dc), Some(dcu)) = (&self.disk_cache, &dc_uri)
-            && let Some((cached, generation)) = dc.get_with_gen(dcu, ifd_idx, tile_idx).await {
-                if cached.len() == want {
-                    return Ok(cached);
-                }
-                let key = DiskBlockCache::key_bytes(dcu, ifd_idx, tile_idx);
-                dc.invalidate_if_gen(key, generation);
+            && let Some((cached, generation)) = dc.get_with_gen(dcu, ifd_idx, tile_idx).await
+        {
+            if cached.len() == want {
+                return Ok(cached);
             }
+            let key = DiskBlockCache::key_bytes(dcu, ifd_idx, tile_idx);
+            dc.invalidate_if_gen(key, generation);
+        }
         let end = offset.checked_add(byte_len as u64).ok_or_else(|| {
             IoError::Tiff(TiffError::NeedMoreBytes {
                 required: u64::MAX,

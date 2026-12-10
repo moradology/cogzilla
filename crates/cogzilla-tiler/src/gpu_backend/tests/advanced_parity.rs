@@ -576,7 +576,7 @@ fn commit3_pansharpen_dual_coord_parity() {
                     let ru = ((cr - rmin[0]) * inv[0]).clamp(0.0, 255.0) as u8;
                     let gu = ((cg - rmin[1]) * inv[1]).clamp(0.0, 255.0) as u8;
                     let bu = ((cb - rmin[2]) * inv[2]).clamp(0.0, 255.0) as u8;
-                    let (rf, gf, bf) = cf.apply_rgb(ru, gu, bu);
+                    let [rf, gf, bf] = cf.apply([ru, gu, bu]);
                     [rf, gf, bf, 255]
                 };
                 let got = &gpu_rgba[i * 4..i * 4 + 4];
@@ -960,7 +960,7 @@ async fn run_horizon_dem_cpu_gpu_parity<const N: usize>(gpu: &GpuBackend, radius
     let style_terrain = SingleBandStyle {
         rescale_min: 0.0,
         rescale_max: 3000.0,
-        colormap: ColormapName::from_str_opt("terrain").unwrap(),
+        colormap: cogzilla_kernel::parse_catalog_name("terrain").unwrap(),
         resample: ResampleMode::Lanczos,
         format: OutputFormat::RawRgba,
     };

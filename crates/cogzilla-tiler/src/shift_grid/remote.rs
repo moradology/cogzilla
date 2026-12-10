@@ -14,7 +14,7 @@ use super::{Blocks, BlockRef, GtgHeader, LonLatBox, bad};
 use crate::TilerError;
 use bytes::Bytes;
 use cogzilla_io::{IoError, ProjGridStore};
-use cogzilla_proj::ShiftGrid;
+use cogzilla_proj::grids::ShiftGrid;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -319,7 +319,7 @@ impl RemoteGtg {
         loop {
             let (epoch, p) = self.header(file).await?;
             match self.fetch(file, epoch, &p, &p.header.blocks_for(Some(bbox))).await {
-                Ok(blocks) => return p.header.horizontal(Some(bbox), &Blocks::Fetched(&blocks)),
+                Ok(blocks) => return p.header.horizontal(Some(bbox), &Blocks::Fetched(&blocks), None),
                 // The file changed under the pinned header: retry once against the new one.
                 Err(e) if is_changed(&e) && !retried => retried = true,
                 Err(e) => return Err(e),

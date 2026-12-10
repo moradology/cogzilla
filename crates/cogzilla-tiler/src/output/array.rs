@@ -7,7 +7,7 @@ use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use crate::shims::GeoTiffWriteOptions;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, encode_npy_header, f32_npy_shape,
+    ColorFormula, ColormapName, CustomColormapLookup, encode_npy_header, f32_npy_shape,
 };
 use cogzilla_raster::SampleType;
 
@@ -181,7 +181,7 @@ fn remap_staged_own_exprs(
 pub fn shown_array_bytes(
     spec: &ShownPaintSpec<'_>,
     data: &[u8],
-    resolve_custom: impl FnOnce(&RenderStyle) -> Option<Option<CustomColormap>>,
+    resolve_custom: impl FnOnce(&RenderStyle) -> Option<Option<CustomColormapLookup>>,
 ) -> Option<Bytes> {
     let (shape, start) = f32_npy_shape(data)?;
     let [planes, height, width] = shape[..] else {

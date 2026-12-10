@@ -1,9 +1,9 @@
 use super::*;
 use cogzilla_io::MemoryByteStore;
-use mini_parquet::fixture::{
+use crate::parquet_fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
-use mini_parquet::writer::{
+use crate::parquet_fixture::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
     encode_wkb_bbox_polygon, encode_wkb_point, write_geoparquet,
 };
@@ -26,7 +26,7 @@ fn build_custom_zonal_geoparquet(
                       path: &[&str],
                       raw: &[u8],
                       min_max: Option<(Vec<u8>, Vec<u8>)>| {
-        let (pg, uncomp, comp) = mini_parquet::writer::wrap_data_page_v1(
+        let (pg, uncomp, comp) = crate::parquet_fixture::writer::wrap_data_page_v1(
             raw.len(),
             raw,
             1,
@@ -437,7 +437,7 @@ async fn zonal_revision_pinning_surfaces_source_changed_on_equal_size_and_moved_
     );
 
     assert_eq!(bytes_a.len(), bytes_b_equal.len());
-    assert!(bytes_a.len() > SPECULATIVE_FOOTER_BYTES as usize + 65536);
+    assert!(bytes_a.len() > mini_parquet::ParquetFile::TAIL_HINT as usize + 65536);
 
     let store = VersionedZoneStore::new();
 

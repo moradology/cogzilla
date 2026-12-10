@@ -27,9 +27,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use cogzilla_io::{ByteStore, Bytes};
 #[cfg(not(target_arch = "wasm32"))]
 use cogzilla_io::CogStore;
-pub use mini_parquet::is_geoparquet_path;
+pub use cogzilla_rt::uri::is_geoparquet_path;
 pub use decode::decoded_column_to_row_values_with_dt;
-use mini_parquet::{BboxCols, FileMetaData, SpatialBoundEvidence};
+use mini_parquet::{FileMetaData, ParquetFile};
+use mini_parquet::geoparquet::{BboxCols, SpatialBoundEvidence};
 #[cfg(not(target_arch = "wasm32"))]
 use cogzilla_proj::mercator_to_lonlat_deg;
 #[cfg(not(target_arch = "wasm32"))]
@@ -87,7 +88,7 @@ enum CatalogSourceKind {
 
 struct OpenedPartition {
     tail: cogzilla_io::PinnedTailReader,
-    meta: Arc<FileMetaData>,
+    file: ParquetFile,
     bbox_cols: Option<BboxCols>,
     spherical_edges: bool,
     rg_bounds: Vec<SpatialBoundEvidence>,
@@ -103,6 +104,11 @@ struct OpenedPartition {
 }
 
 impl OpenedPartition {
+    /// Parsed Parquet footer of this partition.
+    pub(super) fn meta(&self) -> &FileMetaData {
+        self.file.metadata()
+    }
+
     /// Read `ranges` (`(offset, len)`) pinned to this partition's revision via [`PinnedTailReader`].
     pub(super) async fn read_ranges<S: ByteStore>(
         &self,
@@ -169,7 +175,7 @@ impl CurrentCatalogMetadata {
         };
         Self {
             bounds_wgs84: part.bounds_wgs84.known_outer_bound(),
-            total_rows: part.meta.num_rows.max(0) as usize,
+            total_rows: usize::try_from(part.meta().num_rows()).unwrap_or(usize::MAX),
             known_assets,
         }
     }
@@ -227,7 +233,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         if is_geoparquet_path(&uri) {
             let opened = open_parquet_partition(io.as_ref(), &uri).await?;
             let bounds_wgs84 = opened.bounds_wgs84;
-            let total_rows = Some(opened.meta.num_rows.max(0) as usize);
+            let total_rows = Some(usize::try_from(opened.meta().num_rows()).unwrap_or(usize::MAX));
             let known_assets = match &opened.asset_schema {
                 AssetSchema::StructHrefs(list) => {
                     list.iter().map(|(n, _)| n.clone()).collect()

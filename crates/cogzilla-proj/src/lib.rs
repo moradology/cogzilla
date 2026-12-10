@@ -17,11 +17,14 @@
 //!
 //! | Operation | Where to find it |
 //! |---|---|
-//! | Resolve, validate, and transform CRSs / EPSG / WKT | [`CrsModel`], [`parse_coord_crs_with_epsg`], [`extract_epsg_from_wkt`], [`DeclaredCrsParams`] (all from `pure-proj`) |
+//! | Resolve EPSG codes, CRS strings, and WKT | [`CrsModel::from_epsg`], [`CrsModel::from_user_str`], [`CrsModel::from_wkt`], [`wkt::extract_epsg`], [`crs_model_from_crs`] |
+//! | Transform points and bounding boxes between CRSs | [`CrsModel::transformer_to`], [`Transformer`] |
+//! | Validate declared WKT / PROJJSON parameters | [`wkt::DeclaredCrs`] |
 //! | Build a tile/bbox reprojection coordinate plan | [`CoordPlan`], [`RpcPlanSpec`], [`fill_adaptive_grid`], [`AdaptiveGridConfig`] |
 //! | Estimate TiTiler-compatible min/max zoom | [`CrsZoomExt`], [`RpcZoomExt`] |
-//! | Classify a [`ProjError`] with the workspace [`ErrorKind`] | [`ProjErrorExt::error_kind`] |
-//! | Geodesics, RPC/GCP sensor models, Web Mercator tile math | re-exported from `pure-proj` |
+//! | Walk raster edges into a target-CRS bounding box | [`edge_bounds::EdgeBoundsAcc`], [`edge_bounds::walk_edge_bounds`] |
+//! | Classify a [`CrsError`] / [`TransformError`] with the workspace [`ErrorKind`] | [`ProjErrorExt::error_kind`] |
+//! | Geodesics, RPC/GCP sensor models, Web Mercator tile math, GeoKeys | [`geodesic`], [`sensor`], [`tiles`], [`geotiff`] (re-exported from `pure-proj`) |
 //!
 //! # Example
 //!
@@ -30,27 +33,46 @@
 //!
 //! let mercator = CrsModel::from_epsg(3857)?;
 //! assert!(mercator.is_web_mercator());
-//! let (x, y) = CrsModel::Geographic
-//!     .transform_point(&mercator, -122.4194, 37.7749)
-//!     .expect("valid WGS84 coordinate");
+//! let (x, y) = CrsModel::WGS84
+//!     .transformer_to(&mercator)
+//!     .point(-122.4194, 37.7749)?;
 //! let (lon, lat) = mercator.to_lonlat_deg(x, y);
 //! assert!((lon - (-122.4194)).abs() < 1e-6);
 //! assert!((lat - 37.7749).abs() < 1e-6);
-//! # Ok::<(), cogzilla_proj::ProjError>(())
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod crs_bridge;
+pub mod edge_bounds;
 pub(crate) mod plan;
 mod zoom;
 
-pub use pure_proj::*;
 pub use pure_proj::{
-    crs, datum, epsg, epsg_extended, epsg_extended_table, epsg_table, geodesic, mercator, rpc,
-    sensor, shift_grid,
+    Affine2D, Bounds, CrsError, CrsModel, DatumBridge, Ellipsoid, GeoBounds, GridFallback,
+    HelmertTransform, LinearUnit, LonDomain, LonSpan, Projection, TransformError, Transformer,
+    epsg_codes,
 };
-#[cfg(feature = "projjson")]
-pub use pure_proj::projjson;
+pub use pure_proj::{geodesic, geotiff, grids, projections, sensor, tiles, wkt};
+
+// Flat convenience re-exports of the items the workspace reaches for most often, so downstream
+// crates keep a single `cogzilla_proj::` vocabulary.
+pub use pure_proj::geodesic::{
+    LocalFrame, geodesic_direct, geodesic_inverse, normalize_geographic_lon, unwrap_lon_near,
+};
+pub use pure_proj::geotiff::{GeoKeyError, GeoKeys, is_geographic_epsg};
+pub use pure_proj::projections::*;
+pub use pure_proj::sensor::{ElevationSampler, GcpFit, GcpPoly, RpcCoeffs, RpcModel, fit_gcps};
+// Tile addresses are cogzilla's own (unvalidated, any TileMatrixSet); see `cogzilla_raster::TileCoord`.
+pub use cogzilla_raster::mercator::{
+    MAX_TILE_ZOOM, ORIGIN_SHIFT, TileCoord, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, XyzTile,
+    lonlat_deg_to_mercator, lonlat_deg_to_mercator_checked, mercator_cos_lat,
+    mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
+};
 
 pub use cogzilla_rt::ErrorKind;
+pub use crs_bridge::{
+    crs_model_from_crs, crs_of_model, project_from_3857_outlined, target_resolution_for_tile,
+};
 pub use plan::{
     AdaptiveCell, AdaptiveGridBounds, AdaptiveGridConfig, CoordPlan, GRID_DIM, RpcPlanSpec,
     checked_src_bounds, fill_adaptive_grid, fill_cell, grid2d_has_seam_or_curvature,
@@ -58,21 +80,34 @@ pub use plan::{
 };
 pub use zoom::{CrsZoomExt, RpcZoomExt};
 
-/// Bridge from `pure-proj`'s own [`pure_proj::ErrorKind`] to the workspace-wide
-/// [`cogzilla_rt::ErrorKind`].
+/// Classify `pure-proj` errors with the workspace-wide [`cogzilla_rt::ErrorKind`].
 pub trait ProjErrorExt {
     /// Classify this error with the workspace-wide [`ErrorKind`].
     fn error_kind(&self) -> ErrorKind;
 }
 
-impl ProjErrorExt for ProjError {
+impl ProjErrorExt for CrsError {
     fn error_kind(&self) -> ErrorKind {
-        match self.kind() {
-            pure_proj::ErrorKind::Unsupported => ErrorKind::Unsupported,
-            // `pure_proj::ErrorKind` is `#[non_exhaustive]`; unknown future variants are
-            // caller-input problems unless proven otherwise.
+        match self {
+            CrsError::UnsupportedEpsg { .. } | CrsError::Unsupported { .. } => {
+                ErrorKind::Unsupported
+            }
+            // `CrsError` is `#[non_exhaustive]`; unknown future variants are caller-input
+            // problems unless proven otherwise.
             _ => ErrorKind::InvalidInput,
         }
+    }
+}
+
+impl ProjErrorExt for TransformError {
+    fn error_kind(&self) -> ErrorKind {
+        ErrorKind::InvalidInput
+    }
+}
+
+impl ProjErrorExt for GeoKeyError {
+    fn error_kind(&self) -> ErrorKind {
+        ErrorKind::Unsupported
     }
 }
 

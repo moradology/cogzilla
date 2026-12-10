@@ -94,14 +94,14 @@ async fn geotiff_untaggable_crs_returns_error_instead_of_4326() {
     let reader = CogReader::open(ctx, "mem://sf.tif").await.unwrap();
 
     // Construct a custom Transverse Mercator GeoBox with no registered EPSG code.
-    let custom_tm = CrsModel::TransverseMercator(cogzilla_proj::TransverseMercator::new(
+    let custom_tm = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::TransverseMercator(cogzilla_proj::TransverseMercator::new(
         cogzilla_proj::Ellipsoid::WGS84,
         12.345,
         1.234,
         0.9997,
         123_456.0,
         654_321.0,
-    ));
+    )));
     let untagged = GeoBox::from_bbox(
         [-2_000_000.0, 1_500_000.0, -1_990_000.0, 1_510_000.0],
         custom_tm,
@@ -208,7 +208,7 @@ async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() 
     store.insert("mem://sf.tif", make_sf_wgs84_cog_bytes());
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let reader = CogReader::open(ctx, "mem://sf.tif").await.unwrap();
-    let geobox = GeoBox::from_bbox([-123.0, 37.0, -122.0, 38.0], CrsModel::Geographic, 8, 8)
+    let geobox = GeoBox::from_bbox([-123.0, 37.0, -122.0, 38.0], CrsModel::WGS84, 8, 8)
         .unwrap();
 
     let dem_plan = RenderPlan::new(
@@ -244,7 +244,7 @@ async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() 
     ];
     #[cfg(feature = "expr-vm")]
     bad_cases.push((
-        RenderStyle::ExprMulti { progs: vec![cogzilla_kernel::ExprProgram::compile("b1").unwrap()] },
+        RenderStyle::ExprMulti { progs: vec![crate::ExprProgram::compile("b1").unwrap()] },
         TilerOutputFormat::Auto,
     ));
     for (style, fmt) in bad_cases {
@@ -283,7 +283,7 @@ fn encode_raster_buffer_preserves_native_dtypes_and_rejects_unsupported() {
     use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
     use cogzilla_tiff::{Compression, Predictor};
 
-    let geobox = GeoBox::from_bbox([-123.0, 37.0, -122.0, 38.0], CrsModel::Geographic, 3, 2)
+    let geobox = GeoBox::from_bbox([-123.0, 37.0, -122.0, 38.0], CrsModel::WGS84, 3, 2)
         .unwrap();
     let plan = RenderPlan::new(
         RenderStyle::MultiBand {
@@ -362,7 +362,7 @@ fn encode_raster_buffer_preserves_rotated_sheared_affine() {
         e: -3.0,
         f: 20.0,
     };
-    let geobox = GeoBox::new(CrsModel::Epsg3857, affine, 3, 2).unwrap();
+    let geobox = GeoBox::new(CrsModel::WEB_MERCATOR, affine, 3, 2).unwrap();
     let buf = RasterBuffer::try_new(
         geobox,
         RasterStorage::ContiguousChw {
@@ -405,7 +405,7 @@ async fn raw_f64_and_npy_f64_preserve_f64_precision_through_cog_reader_and_encod
     store.insert("mem://precise_f64.tif", cog_bytes);
     let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
     let reader = CogReader::open(ctx, "mem://precise_f64.tif").await.unwrap();
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 2.0, 2.0], CrsModel::Geographic, 2, 2).unwrap();
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 2.0, 2.0], CrsModel::WGS84, 2, 2).unwrap();
 
     let raw_plan = RenderPlan::new(
         RenderStyle::SingleBand {

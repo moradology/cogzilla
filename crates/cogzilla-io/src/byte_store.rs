@@ -58,13 +58,10 @@ pub(crate) fn slice_coalesced_span_item(
     resp: &RangeResponse,
 ) -> Result<Bytes, IoError> {
     let bytes = &resp.bytes;
-    let rel_start =
-        usize::try_from(item.offset.saturating_sub(span_start)).unwrap_or(usize::MAX);
+    let rel_start = usize::try_from(item.offset.saturating_sub(span_start)).unwrap_or(usize::MAX);
     let expected_len = match resp.total_size {
-        Some(total) => {
-            usize::try_from(u64::from(item.len).min(total.saturating_sub(item.offset)))
-                .unwrap_or(usize::MAX)
-        }
+        Some(total) => usize::try_from(u64::from(item.len).min(total.saturating_sub(item.offset)))
+            .unwrap_or(usize::MAX),
         None => item.len as usize,
     };
     if expected_len == 0 {
@@ -293,10 +290,8 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
     ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend;
 
     /// Return total object byte size (`Ok(None)` on `404`), used for Parquet/PMTiles/zone fallback.
-    fn get_size(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend;
+    fn get_size(&self, uri: &str)
+    -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend;
 
     /// Coalesced multi-range fetch (`TileByteReq` batch -> `Vec<Bytes>` in input order).
     ///
@@ -459,7 +454,10 @@ async fn fetch_coalesced_ranges<S: ByteStore>(
         async move {
             let len = span.end.saturating_sub(span.start);
             let resp = match v.as_ref() {
-                Some(val) => s.get_range_validated(&u, span.start, len, Some(val)).await?,
+                Some(val) => {
+                    s.get_range_validated(&u, span.start, len, Some(val))
+                        .await?
+                }
                 None => s.get_range(&u, span.start, len).await?,
             };
             Ok::<_, IoError>((span, resp))
@@ -890,7 +888,11 @@ struct BrowserRangeFetch<'a> {
 
 #[cfg(target_arch = "wasm32")]
 enum BrowserRangeOutcome {
-    Partial { bytes: Bytes, hdrs: BrowserResponseHeaders, total: Option<u64> },
+    Partial {
+        bytes: Bytes,
+        hdrs: BrowserResponseHeaders,
+        total: Option<u64>,
+    },
     Full(RangeResponse),
     Unsatisfiable,
 }
@@ -943,7 +945,8 @@ fn known_size_response_matches(
 #[derive(Clone, Default)]
 pub struct FetchByteStore {
     local: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, Bytes>>>,
-    known_sizes: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, (u64, KnownObjectSize)>>>,
+    known_sizes:
+        std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<String, (u64, KnownObjectSize)>>>,
     size_epoch: std::rc::Rc<std::cell::Cell<u64>>,
     min_size_epoch: std::rc::Rc<std::cell::Cell<u64>>,
     telemetry: std::rc::Rc<std::cell::RefCell<FetchTelemetry>>,
@@ -1015,7 +1018,12 @@ impl WebResponseStreamReader {
         let release_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("releaseLock"))
             .ok()
             .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
-        Some(Self { reader, read_fn, cancel_fn, release_fn })
+        Some(Self {
+            reader,
+            read_fn,
+            cancel_fn,
+            release_fn,
+        })
     }
 
     /// Read the next non-null `Uint8Array` chunk, or `Ok(None)` on clean EOF.
@@ -1029,9 +1037,9 @@ impl WebResponseStreamReader {
                 .map_err(|_| {
                     IoError::Transport("ReadableStream.read() did not return Promise".into())
                 })?;
-            let chunk_obj = JsFuture::from(read_promise)
-                .await
-                .map_err(|e| IoError::Transport(format!("ReadableStream.read() rejected: {e:?}")))?;
+            let chunk_obj = JsFuture::from(read_promise).await.map_err(|e| {
+                IoError::Transport(format!("ReadableStream.read() rejected: {e:?}"))
+            })?;
             let done = js_sys::Reflect::get(&chunk_obj, &JsValue::from_str("done"))
                 .ok()
                 .and_then(|v| v.as_bool())
@@ -1289,9 +1297,7 @@ impl FetchByteStore {
 
         if let Some(reader) = WebResponseStreamReader::try_open(resp.as_ref()) {
             const MAX_INITIAL_STREAM_CAPACITY: u64 = 64 * 1024;
-            let initial_cap = content_length
-                .unwrap_or(0)
-                .min(MAX_INITIAL_STREAM_CAPACITY) as usize;
+            let initial_cap = content_length.unwrap_or(0).min(MAX_INITIAL_STREAM_CAPACITY) as usize;
             let mut out = Vec::with_capacity(initial_cap);
             let mut total_read: u64 = 0;
 
@@ -1402,27 +1408,53 @@ impl FetchByteStore {
         let range_hdr = format!("bytes={offset}-{end_incl}");
         let redacted_url = crate::backend::redact_http_url(&uri_owned);
         let p = BrowserRangeFetch {
-            uri: &uri_owned, redacted_url: &redacted_url, range_hdr: &range_hdr,
-            cap: ignored_range_200_cap(len), validator: val_owned.as_ref(), signal,
+            uri: &uri_owned,
+            redacted_url: &redacted_url,
+            range_hdr: &range_hdr,
+            cap: ignored_range_200_cap(len),
+            validator: val_owned.as_ref(),
+            signal,
         };
         let max_len = usize::try_from(len).unwrap_or(usize::MAX);
         match store
             .fetch_and_classify_range(
-                &p, req_epoch, BrowserRangeMode::Strict,
+                &p,
+                req_epoch,
+                BrowserRangeMode::Strict,
                 |_| crate::range_classify::ReadShape::From(offset),
-                |b| if b.len() > max_len { b.slice(..max_len) } else { b },
+                |b| {
+                    if b.len() > max_len {
+                        b.slice(..max_len)
+                    } else {
+                        b
+                    }
+                },
             )
             .await?
         {
             BrowserRangeOutcome::Partial { bytes, hdrs, total } => {
                 if let Some(total_size) = total {
-                    store.record_known_size_at(&uri_owned, req_epoch, total_size, hdrs.etag.as_deref(), hdrs.last_modified.as_deref());
+                    store.record_known_size_at(
+                        &uri_owned,
+                        req_epoch,
+                        total_size,
+                        hdrs.etag.as_deref(),
+                        hdrs.last_modified.as_deref(),
+                    );
                 }
-                Ok(RangeResponse { bytes, etag: hdrs.etag, last_modified: hdrs.last_modified, total_size: total })
+                Ok(RangeResponse {
+                    bytes,
+                    etag: hdrs.etag,
+                    last_modified: hdrs.last_modified,
+                    total_size: total,
+                })
             }
             BrowserRangeOutcome::Full(resp) => Ok(resp),
             BrowserRangeOutcome::Unsatisfiable => Ok(RangeResponse {
-                bytes: Bytes::new(), etag: None, last_modified: None, total_size: None,
+                bytes: Bytes::new(),
+                etag: None,
+                last_modified: None,
+                total_size: None,
             }),
         }
     }
@@ -1475,28 +1507,52 @@ impl FetchByteStore {
             let expected_len = usize::try_from(end_incl - start + 1).unwrap_or(usize::MAX);
             let range_hdr = format!("bytes={start}-{end_incl}");
             let p = BrowserRangeFetch {
-                uri: &uri_owned, redacted_url: &redacted_url, range_hdr: &range_hdr,
-                cap, validator: None, signal,
+                uri: &uri_owned,
+                redacted_url: &redacted_url,
+                range_hdr: &range_hdr,
+                cap,
+                validator: None,
+                signal,
             };
             match store
                 .fetch_and_classify_range(
-                    &p, req_epoch, BrowserRangeMode::SuffixFastPath,
-                    |status| if status == 200 { crate::range_classify::ReadShape::Suffix } else { crate::range_classify::ReadShape::From(start) },
+                    &p,
+                    req_epoch,
+                    BrowserRangeMode::SuffixFastPath,
+                    |status| {
+                        if status == 200 {
+                            crate::range_classify::ReadShape::Suffix
+                        } else {
+                            crate::range_classify::ReadShape::From(start)
+                        }
+                    },
                     slice_suffix,
                 )
                 .await?
             {
                 BrowserRangeOutcome::Partial { bytes, hdrs, total } => {
                     if known_size_response_matches(
-                        &known, expected_len, bytes.len(), total, hdrs.etag.as_deref(), hdrs.last_modified.as_deref(),
+                        &known,
+                        expected_len,
+                        bytes.len(),
+                        total,
+                        hdrs.etag.as_deref(),
+                        hdrs.last_modified.as_deref(),
                     ) {
                         store.record_known_size_at(
-                            &uri_owned, req_epoch, known.size,
+                            &uri_owned,
+                            req_epoch,
+                            known.size,
                             hdrs.etag.as_deref().or(known.etag.as_deref()),
-                            hdrs.last_modified.as_deref().or(known.last_modified.as_deref()),
+                            hdrs.last_modified
+                                .as_deref()
+                                .or(known.last_modified.as_deref()),
                         );
                         return Ok(Some(RangeResponse {
-                            bytes, etag: hdrs.etag, last_modified: hdrs.last_modified, total_size: Some(known.size),
+                            bytes,
+                            etag: hdrs.etag,
+                            last_modified: hdrs.last_modified,
+                            total_size: Some(known.size),
                         }));
                     }
                     // Object size or validator changed; drop stale cache entry and fall back.
@@ -1509,12 +1565,18 @@ impl FetchByteStore {
 
         let range_hdr = format!("bytes=-{suffix_len}");
         let p = BrowserRangeFetch {
-            uri: &uri_owned, redacted_url: &redacted_url, range_hdr: &range_hdr,
-            cap, validator: None, signal,
+            uri: &uri_owned,
+            redacted_url: &redacted_url,
+            range_hdr: &range_hdr,
+            cap,
+            validator: None,
+            signal,
         };
         match store
             .fetch_and_classify_range(
-                &p, req_epoch, BrowserRangeMode::SuffixFallback,
+                &p,
+                req_epoch,
+                BrowserRangeMode::SuffixFallback,
                 |_| crate::range_classify::ReadShape::Suffix,
                 slice_suffix,
             )
@@ -1522,10 +1584,21 @@ impl FetchByteStore {
         {
             BrowserRangeOutcome::Unsatisfiable => Ok(None),
             BrowserRangeOutcome::Partial { bytes, hdrs, total } => {
-                let Some(total_size) = total else { return Ok(None); };
-                store.record_known_size_at(&uri_owned, req_epoch, total_size, hdrs.etag.as_deref(), hdrs.last_modified.as_deref());
+                let Some(total_size) = total else {
+                    return Ok(None);
+                };
+                store.record_known_size_at(
+                    &uri_owned,
+                    req_epoch,
+                    total_size,
+                    hdrs.etag.as_deref(),
+                    hdrs.last_modified.as_deref(),
+                );
                 Ok(Some(RangeResponse {
-                    bytes, etag: hdrs.etag, last_modified: hdrs.last_modified, total_size: Some(total_size),
+                    bytes,
+                    etag: hdrs.etag,
+                    last_modified: hdrs.last_modified,
+                    total_size: Some(total_size),
                 }))
             }
             BrowserRangeOutcome::Full(resp) => Ok(Some(resp)),
@@ -1569,15 +1642,26 @@ impl FetchByteStore {
                     Ok(b) => b,
                     Err((transferred, _cl)) => {
                         self.telemetry.borrow_mut().bytes_read += transferred;
-                        return Err(IoError::RangeNotSupported { url: p.redacted_url.to_string() });
+                        return Err(IoError::RangeNotSupported {
+                            url: p.redacted_url.to_string(),
+                        });
                     }
                 };
                 let total_size = bytes.len() as u64;
-                self.record_known_size_at(p.uri, req_epoch, total_size, hdrs.etag.as_deref(), hdrs.last_modified.as_deref());
+                self.record_known_size_at(
+                    p.uri,
+                    req_epoch,
+                    total_size,
+                    hdrs.etag.as_deref(),
+                    hdrs.last_modified.as_deref(),
+                );
                 // Count ALL bytes transferred on the 200 OK response, not just the sliced subset (#1383).
                 self.telemetry.borrow_mut().bytes_read += total_size;
                 Ok(BrowserRangeOutcome::Full(RangeResponse {
-                    bytes: slice_full(bytes), etag: hdrs.etag, last_modified: hdrs.last_modified, total_size: Some(total_size),
+                    bytes: slice_full(bytes),
+                    etag: hdrs.etag,
+                    last_modified: hdrs.last_modified,
+                    total_size: Some(total_size),
                 }))
             }
             Ok(crate::range_classify::ReadDecision::Unsatisfiable) => {
@@ -1587,7 +1671,10 @@ impl FetchByteStore {
             }
             Ok(crate::range_classify::ReadDecision::Retryable) => {
                 Self::cancel_response_body(&resp);
-                Err(IoError::HttpStatus { status: hdrs.status, url: p.redacted_url.to_string() })
+                Err(IoError::HttpStatus {
+                    status: hdrs.status,
+                    url: p.redacted_url.to_string(),
+                })
             }
             Err(IoError::RangeNotSupported { .. })
                 if mode == BrowserRangeMode::SuffixFallback && hdrs.status == 206 =>
@@ -1596,7 +1683,10 @@ impl FetchByteStore {
                 Ok(BrowserRangeOutcome::Unsatisfiable)
             }
             Err(err) => {
-                if hdrs.status == 412 || hdrs.status == 416 || matches!(err, IoError::SourceChanged { .. }) {
+                if hdrs.status == 412
+                    || hdrs.status == 416
+                    || matches!(err, IoError::SourceChanged { .. })
+                {
                     self.invalidate_known_size(p.uri);
                 }
                 Self::cancel_response_body(&resp);
@@ -1769,7 +1859,11 @@ impl ReadBudget {
     /// Remaining byte allowance (`u64::MAX` when unbounded).
     #[must_use]
     pub const fn remaining(&self) -> u64 {
-        if self.max_bytes > 0 { self.max_bytes.saturating_sub(self.bytes_read) } else { u64::MAX }
+        if self.max_bytes > 0 {
+            self.max_bytes.saturating_sub(self.bytes_read)
+        } else {
+            u64::MAX
+        }
     }
 
     fn ensure_remaining(&self, min_bytes: u64) -> Result<(), IoError> {
@@ -1815,13 +1909,15 @@ pub struct PinnedTailReader {
 impl PinnedTailReader {
     /// Wrap an already-fetched complete file buffer with zero additional I/O.
     #[must_use]
-    pub fn from_full_bytes(
-        uri: String,
-        tail: Bytes,
-        validator: Option<RemoteValidator>,
-    ) -> Self {
+    pub fn from_full_bytes(uri: String, tail: Bytes, validator: Option<RemoteValidator>) -> Self {
         let file_size = tail.len() as u64;
-        Self { uri, file_size, tail, tail_start: 0, validator }
+        Self {
+            uri,
+            file_size,
+            tail,
+            tail_start: 0,
+            validator,
+        }
     }
 
     /// Discover file size and fetch up to `suffix_len` trailing bytes via a 1-RTT speculative
@@ -1838,7 +1934,9 @@ impl PinnedTailReader {
         if let Some(b) = budget.as_deref() {
             b.ensure_remaining(min_file_size)?;
         }
-        let eff_suffix = budget.as_deref().map_or(suffix_len, |b| suffix_len.min(b.remaining()));
+        let eff_suffix = budget
+            .as_deref()
+            .map_or(suffix_len, |b| suffix_len.min(b.remaining()));
         if let Some(rr) = store.get_suffix(uri, eff_suffix).await?
             && let Some(file_size) = rr.total_size
         {
@@ -1851,7 +1949,13 @@ impl PinnedTailReader {
                 b.record(rr.bytes.len() as u64)?;
             }
             let tail_start = file_size.saturating_sub(rr.bytes.len() as u64);
-            return Ok(Some(Self { uri: uri.to_string(), file_size, tail: rr.bytes, tail_start, validator }));
+            return Ok(Some(Self {
+                uri: uri.to_string(),
+                file_size,
+                tail: rr.bytes,
+                tail_start,
+                validator,
+            }));
         }
 
         const MAX_ATTEMPTS: usize = 3;
@@ -1863,12 +1967,18 @@ impl PinnedTailReader {
                 return Ok(None);
             };
             if file_size < min_file_size {
-                return Err(IoError::InvalidZone(format!("file too small ({file_size} bytes)")));
+                return Err(IoError::InvalidZone(format!(
+                    "file too small ({file_size} bytes)"
+                )));
             }
-            let cap = budget.as_deref().map_or(suffix_len, |b| suffix_len.min(b.remaining()));
+            let cap = budget
+                .as_deref()
+                .map_or(suffix_len, |b| suffix_len.min(b.remaining()));
             let len = file_size.min(cap);
             let tail_start = file_size.saturating_sub(len);
-            let rr = store.get_range_validated(uri, tail_start, len, validator.as_ref()).await?;
+            let rr = store
+                .get_range_validated(uri, tail_start, len, validator.as_ref())
+                .await?;
             if let Some(b) = budget.as_deref_mut() {
                 b.record(rr.bytes.len() as u64)?;
             }
@@ -1876,10 +1986,18 @@ impl PinnedTailReader {
                 if validator.is_none() {
                     validator = RemoteValidator::from_response(&rr);
                 }
-                return Ok(Some(Self { uri: uri.to_string(), file_size, tail: rr.bytes, tail_start, validator }));
+                return Ok(Some(Self {
+                    uri: uri.to_string(),
+                    file_size,
+                    tail: rr.bytes,
+                    tail_start,
+                    validator,
+                }));
             }
             if attempt + 1 >= MAX_ATTEMPTS {
-                return Err(IoError::SourceChanged { url: crate::redact_http_url(uri) });
+                return Err(IoError::SourceChanged {
+                    url: crate::redact_http_url(uri),
+                });
             }
         }
         unreachable!()
@@ -1888,7 +2006,10 @@ impl PinnedTailReader {
     fn slice_cached(&self, start: u64, len: u64) -> Option<Bytes> {
         let end = start.saturating_add(len);
         (start >= self.tail_start && end <= self.file_size).then(|| {
-            let (s, e) = ((start - self.tail_start) as usize, (end - self.tail_start) as usize);
+            let (s, e) = (
+                (start - self.tail_start) as usize,
+                (end - self.tail_start) as usize,
+            );
             (e <= self.tail.len()).then(|| self.tail.slice(s..e))
         })?
     }
@@ -1954,11 +2075,18 @@ impl PinnedTailReader {
             b.check_add(need_bytes)?;
         }
 
-        if uncached_ranges.iter().all(|&(_, len)| u32::try_from(len).is_ok()) {
+        if uncached_ranges
+            .iter()
+            .all(|&(_, len)| u32::try_from(len).is_ok())
+        {
             let reqs: Vec<TileByteReq> = uncached_ranges
                 .iter()
                 .enumerate()
-                .map(|(slot, &(offset, len))| TileByteReq { slot, offset, len: len as u32 })
+                .map(|(slot, &(offset, len))| TileByteReq {
+                    slot,
+                    offset,
+                    len: len as u32,
+                })
                 .collect();
             let fetched = store
                 .get_ranges_validated(&self.uri, &reqs, max_concurrency, self.validator.as_ref())

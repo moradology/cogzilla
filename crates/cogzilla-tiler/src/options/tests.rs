@@ -172,7 +172,7 @@ fn dem_and_expression_compose_instead_of_dropping_algorithm() {
                 }
             );
             assert_eq!(rescale, (0.0, 255.0));
-            assert_eq!(colormap, ColormapName::from_str_opt("gray").unwrap());
+            assert_eq!(colormap, cogzilla_kernel::parse_catalog_name("gray").unwrap());
             assert!(math.is_some(), "pre-DEM math expression must be preserved");
         }
         other => panic!("expected Dem with math, got {other:?}"),

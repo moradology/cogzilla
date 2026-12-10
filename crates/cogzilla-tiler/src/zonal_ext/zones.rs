@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_proj::CrsModel;
-use cogzilla_zonal::polygon::PolygonMask;
+use cogzilla_zonal::PolygonMask;
 use cogzilla_catalog::zones::{SpatialFilter, ZoneFeatureStream};
 use futures_util::stream::{self, Stream, StreamExt};
 

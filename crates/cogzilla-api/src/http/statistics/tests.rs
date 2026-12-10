@@ -106,7 +106,7 @@ async fn dispatch_geojson_stats_feature_collection_ndjson_and_error_propagation(
 
     let resp = dispatch_geojson_stats(
         &body,
-        Some(&CrsModel::Geographic),
+        Some(&CrsModel::WGS84),
         true,
         true,
         true,

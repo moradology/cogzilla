@@ -134,7 +134,11 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn with_shard_count(num_shards: usize, cap: usize) -> Self {
         debug_assert!(num_shards.is_power_of_two());
-        let per_shard = if cap == 0 { 0 } else { cap.div_ceil(num_shards) };
+        let per_shard = if cap == 0 {
+            0
+        } else {
+            cap.div_ceil(num_shards)
+        };
         let mut shards = Vec::with_capacity(num_shards);
         for _ in 0..num_shards {
             shards.push(Shard {

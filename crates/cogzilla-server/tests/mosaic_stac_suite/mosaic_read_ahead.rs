@@ -68,8 +68,8 @@ async fn slow_storage(body: Arc<Vec<u8>>, seen: Arc<Seen>) -> MockHttpServer {
 async fn mosaic_scenes_are_read_together_and_composited_in_order() {
     // Synthesize a tiled Web Mercator (EPSG:3857) COG whose extent reaches 14% into tile
     // (12, 652, 1580) (so that tile is never full) and wholly covers tile (12, 655, 1583).
-    let (ex0, _ey0, ex1, ey1) = tile_bounds_3857(TileCoord { z: 12, x: 652, y: 1580 });
-    let (_ix0, iy0, ix1, _iy1) = tile_bounds_3857(TileCoord { z: 12, x: 655, y: 1583 });
+    let [ex0, _ey0, ex1, ey1] = tile_bounds_3857(TileCoord::new(12, 652, 1580)).to_array();
+    let [_ix0, iy0, ix1, _iy1] = tile_bounds_3857(TileCoord::new(12, 655, 1583)).to_array();
     let bbox = [ex1 - 0.14 * (ex1 - ex0), iy0 - 1000.0, ix1 + 1000.0, ey1 + 1000.0];
     let mut tiles = Vec::with_capacity(16);
     for ty in 0..4u32 {
@@ -98,7 +98,7 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
     // The fixture covers 100 km in Web Mercator. At zoom 12 it reaches 14% of the way into
     // column 652, so that tile is never full; tile 655/1583 lies wholly inside it.
     let request = |x, y| TileRequest {
-        tile: TileCoord { z: 12, x, y },
+        tile: TileCoord::new(12, x, y),
         tile_size: 256,
         bands: RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 2500.0), colormap: ColormapName::Viridis },
         resample: ResampleMode::Nearest,

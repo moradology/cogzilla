@@ -69,7 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // 3. Read a typed GeoBox window
-    let window = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 16, 16)?;
+    let window = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 16, 16)?;
     let buf = reader.read(&window, &ReadOpts::default()).await?;
     println!("window: {}x{} ({} band)", buf.width(), buf.height(), buf.bands());
 

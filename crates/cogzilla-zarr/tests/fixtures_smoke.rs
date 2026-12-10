@@ -621,7 +621,7 @@ async fn crs_and_geo_resolve_correctly_across_all_fixtures() {
     let cf_geo = resolve_geo(&cf_store, &cf_g, cf_g.array("band").unwrap())
         .await
         .unwrap();
-    assert!(matches!(cf_geo.crs.model, CrsModel::TransverseMercator(_)));
+    assert!(matches!(cf_geo.crs.model.projection(), cogzilla_proj::Projection::TransverseMercator(_)));
     assert!((cf_geo.bounds[0] - 500_000.0).abs() < 1e-6);
     assert!((cf_geo.bounds[1] - 4_150_000.0).abs() < 1e-6);
     assert!((cf_geo.bounds[2] - 561_440.0).abs() < 1e-6);
@@ -635,7 +635,7 @@ async fn crs_and_geo_resolve_correctly_across_all_fixtures() {
         .await
         .unwrap();
     assert_eq!(wkt_geo.crs.epsg, Some(3857));
-    assert!(matches!(wkt_geo.crs.model, CrsModel::Epsg3857));
+    assert!(matches!(wkt_geo.crs.model, CrsModel::WEB_MERCATOR));
 
     // 3. No CRS -> defaults to EPSG:4326
     let none_store = FsStore::new(dir.join("crs_none.zarr"));
@@ -645,7 +645,7 @@ async fn crs_and_geo_resolve_correctly_across_all_fixtures() {
         .await
         .unwrap();
     assert_eq!(none_geo.crs.epsg, Some(4326));
-    assert!(matches!(none_geo.crs.model, CrsModel::Geographic));
+    assert!(matches!(none_geo.crs.model, CrsModel::WGS84));
     assert!((none_geo.bounds[0] - (-123.0)).abs() < 1e-9);
     assert!((none_geo.bounds[1] - 37.0).abs() < 1e-9);
     assert!((none_geo.bounds[2] - (-121.5)).abs() < 1e-9);

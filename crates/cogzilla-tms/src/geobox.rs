@@ -27,14 +27,14 @@ pub struct GeoBox {
     pub width: u32,
     pub height: u32,
     /// Optional EPSG code identifying [`Self::crs`] for lossless GeoTIFF GeoKey tagging.
-    pub epsg: Option<u16>,
+    pub epsg: Option<u32>,
 }
 
 /// Validate that `epsg` is compatible with `crs`.
 ///
 /// Rejects any EPSG code that resolves to a different [`CrsModel`], as well as any unknown EPSG
 /// code when `crs` already has a known canonical EPSG identity.
-fn validate_epsg_for_crs(crs: &CrsModel, epsg: u16) -> Result<(), TmsError> {
+fn validate_epsg_for_crs(crs: &CrsModel, epsg: u32) -> Result<(), TmsError> {
     match CrsModel::from_epsg(epsg) {
         Ok(expected) if expected == *crs => Ok(()),
         Ok(_) => Err(TmsError::CrsMismatch {
@@ -108,7 +108,7 @@ impl GeoBox {
     ///
     /// Returns [`TmsError::CrsMismatch`] if `epsg` resolves to a different CRS than [`Self::crs`]
     /// or conflicts with [`Self::crs`]'s known EPSG identity.
-    pub fn try_with_epsg(mut self, epsg: u16) -> Result<Self, TmsError> {
+    pub fn try_with_epsg(mut self, epsg: u32) -> Result<Self, TmsError> {
         validate_epsg_for_crs(&self.crs, epsg)?;
         self.epsg = Some(epsg);
         Ok(self)
@@ -118,7 +118,7 @@ impl GeoBox {
     /// tag is compatible with [`Self::crs`].
     ///
     /// Returns [`TmsError::CrsMismatch`] if [`Self::epsg`] conflicts with [`Self::crs`].
-    pub fn validated_epsg(&self) -> Result<Option<u16>, TmsError> {
+    pub fn validated_epsg(&self) -> Result<Option<u32>, TmsError> {
         if let Some(code) = self.epsg {
             validate_epsg_for_crs(&self.crs, code)?;
             Ok(Some(code))
@@ -129,7 +129,7 @@ impl GeoBox {
 
     /// Return the EPSG code of this `GeoBox` if explicitly set or known from [`Self::crs`].
     #[inline]
-    pub fn epsg(&self) -> Option<u16> {
+    pub fn epsg(&self) -> Option<u32> {
         self.epsg.or_else(|| self.crs.epsg())
     }
 
@@ -146,7 +146,7 @@ impl GeoBox {
     /// downstream GeoTIFF GeoKey tagging.
     pub fn from_bbox_epsg(
         bbox: [f64; 4],
-        epsg: u16,
+        epsg: u32,
         width: u32,
         height: u32,
     ) -> Result<Self, TmsError> {
@@ -457,6 +457,8 @@ impl GeoBox {
     pub fn bounds_wgs84(&self) -> [f64; 4] {
         self.crs
             .wgs84_bounds(&self.affine, None, self.width, self.height)
+            .to_unwrapped_bounds()
+            .to_array()
     }
 
     /// Return target CRS coordinates `(x, y)` of the center of pixel `(col, row)`.

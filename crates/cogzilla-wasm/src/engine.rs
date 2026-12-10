@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
-    CogReader, ColormapName, CustomColormap, DatasetReader, IoError, MultiCogReader,
+    CogReader, ColormapName, ColormapSpace, CustomColormapLookup, DatasetReader, IoError, MultiCogReader,
     OutputFormat, RenderPlan, RenderStyle, ResampleMode, TilerContext, TilerError,
     TilerOutputFormat,
 };
@@ -360,7 +360,7 @@ struct Compiled<T> {
     colormap: Option<ColormapName>,
     #[cfg(feature = "mosaic")]
     pixel_selection: Option<Selection>,
-    custom_colormap: Option<CustomColormap>,
+    custom_colormap: Option<CustomColormapLookup>,
     base_plans: std::sync::RwLock<Vec<((u16, usize), RenderPlan)>>,
 }
 
@@ -421,7 +421,7 @@ impl<'a, T> Call<'a, T> {
     fn resolve_custom_colormap(
         &self,
         raw: impl FnOnce(&'a T) -> (Option<&'a str>, bool),
-    ) -> Result<Option<Cow<'a, CustomColormap>>, WasmError> {
+    ) -> Result<Option<Cow<'a, CustomColormapLookup>>, WasmError> {
         match self {
             Self::Compiled(compiled) => Ok(compiled.custom_colormap.as_ref().map(Cow::Borrowed)),
             Self::Raw(opts) => {
@@ -435,7 +435,7 @@ impl<'a, T> Call<'a, T> {
 struct PreparsedRawRender {
     resample: ResampleMode,
     colormap: Option<ColormapName>,
-    custom_colormap: Option<CustomColormap>,
+    custom_colormap: Option<CustomColormapLookup>,
 }
 
 impl Call<'_, RenderOptions> {
@@ -524,7 +524,7 @@ impl Call<'_, RenderOptions> {
 struct ZarrStyle {
     colormap: ColormapName,
     resample: ResampleMode,
-    custom_colormap: Option<CustomColormap>,
+    custom_colormap: Option<CustomColormapLookup>,
 }
 
 #[cfg(feature = "zarr")]
@@ -944,19 +944,21 @@ fn supports_custom_colormap(style: &RenderStyle) -> bool {
 fn parse_custom_colormap(
     raw: Option<&str>,
     rescale_explicit: bool,
-) -> Result<Option<CustomColormap>, WasmError> {
+) -> Result<Option<CustomColormapLookup>, WasmError> {
     match non_empty_trimmed(raw) {
         None => Ok(None),
-        Some(trimmed) => CustomColormap::from_json_str(trimmed, rescale_explicit)
-            .map(Some)
-            .map_err(|e| WasmError::bad_request(e.to_string())),
+        Some(trimmed) => {
+            let kind = cogzilla_tiler::plan::dims::colormap_json_kind(false, ColormapSpace::Srgb);
+            cogzilla_tiler::plan::dims::parse_custom_colormap(trimmed, rescale_explicit, kind)
+                .map_err(|e| WasmError::bad_request(e.to_string()))
+        }
     }
 }
 
 /// Attach a parsed `custom_colormap` to `plan`, rejecting non-single-band styles.
 fn attach_custom_colormap(
     plan: &mut RenderPlan,
-    custom_colormap: Option<&CustomColormap>,
+    custom_colormap: Option<&CustomColormapLookup>,
 ) -> Result<(), WasmError> {
     if let Some(cmap) = custom_colormap {
         if !supports_custom_colormap(&plan.style) {
@@ -989,7 +991,7 @@ fn apply_embedded_palette_if_applicable(
         return;
     }
     if let Some(pal) = embedded_palette {
-        plan.custom_colormap = Some(CustomColormap::from_rgba_palette(pal));
+        plan.custom_colormap = Some(CustomColormapLookup::from_rgba_palette(pal));
         if non_empty_trimmed(opts.reproject.as_deref()).is_none() {
             plan.resample = ResampleMode::Nearest;
         }
@@ -2561,7 +2563,7 @@ impl WasmEngine {
         let (reader, bands) = self.open_dem(url, opts.bidx).await?;
         let ortho = OrthoOptions::default();
         let req = TerrainTileRequest {
-            tile: TileCoord { z, x, y },
+            tile: TileCoord::new(z, x, y),
             grid_size,
             max_error,
             bands: &bands,

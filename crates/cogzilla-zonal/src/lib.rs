@@ -6,11 +6,14 @@
 //! in pixel / grid space. This crate keeps only the Cogzilla-specific glue:
 //!
 //! - **CRS binding** ([`crs`]): [`CrsModel`](cogzilla_proj::CrsModel)-aware polygon masks
-//!   ([`PolygonMaskCrsExt`]), pixel-area models ([`PixelAreaModelCrsExt`]), mask projection
-//!   ([`project_mask_to_grid`], with optional GCP warps via [`GridDesc`]), cross-CRS burning
-//!   ([`burn_zones_to_grid`], [`burn_zone_iter_to_grid`]), exact-grid statistics in a CRS
+//!   ([`PolygonMask`], [`PolygonMaskCrsExt`]), per-cell ground areas ([`cell_areas_in_crs`]),
+//!   mask projection ([`project_mask_to_grid`], with optional GCP warps via [`GridDesc`]),
+//!   prepared zonal geometry ([`ZonalGeom`]), cross-CRS burning ([`burn_zones_to_grid`],
+//!   [`burn_zone_iter_to_grid`]), exact-grid statistics in a CRS
 //!   ([`compute_exact_grid_polygon_stats_in_crs`]), and legacy GeoJSON `"crs"` extraction
 //!   ([`extract_geojson_crs`]).
+//! - **TiTiler response shaping** ([`BandStats`], [`to_titiler_json`], [`percentile_key`],
+//!   [`format_category_key`], [`empty_band_stats_json`]) of the engine's typed results.
 //! - **Dataset statistics options** ([`StatsOptions`]): [`exactcover::StatsOptions`] plus band
 //!   selection, band-math expressions, preview size, and resampling; and bridges from the codec's
 //!   `BandData` / `SampleType` ([`band_data`], [`sample_type`]).
@@ -57,12 +60,12 @@
 //! ]]));
 //! let affine = Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: 2.0 };
 //! let burned = burn_zones_to_grid(
-//!     &CrsModel::Geographic,
+//!     &CrsModel::WGS84,
 //!     affine,
 //!     2,
 //!     2,
 //!     &[zone],
-//!     &CrsModel::Geographic,
+//!     &CrsModel::WGS84,
 //!     BurnMode::Constant { fill_value: 1, background: 0, all_touched: false },
 //! ).unwrap();
 //! assert_eq!(burned, BurnedLabels::I32 { data: vec![1, 1, 1, 1], width: 2, height: 2 });
@@ -75,40 +78,85 @@
 pub mod band_stats;
 pub mod crs;
 pub mod error;
+pub mod geom_util;
+pub mod segment;
 pub mod zone_types;
+pub use geom_util::{finite_points_bounds, ring_lon_shifts, ring_signed_area, visit_densified_lonlat};
+pub use segment::{SegmentBoundary, visit_segment_cells};
 
-pub use exactcover::{histogram, polygon, reducers};
+pub use exactcover::{histogram, wgs84};
 
 pub use self::band_stats::{
-    CoreStatsOptions,
-    BandHistogram, BandStats, BandStatsAcc, BandStatsFinalize, StatCount, StatScalar, StatsOptions,
-    TileStrideWindow, TileTransformParams, band_data, band_stats_acc_for, compute_f32_band_stats,
-    compute_f32_band_stats_typed, compute_f64_band_stats, compute_weighted_step_band_stats,
-    empty_band_stats_json, format_category_key, hist_dtype_for, percentile_key,
-    quantile_linear_type7, quantile_linear_type7_f32, quantile_rank, sample_type,
+    BandHistogram, BandStats, BandStatsAcc, BandStatsFinalize, CoreStatsOptions, StatCount,
+    StatScalar, StatsFlavor, StatsOptions, TileStrideWindow, TileTransformParams, band_data,
+    band_stats_acc_for, compute_f32_band_stats, compute_f32_band_stats_typed,
+    compute_f64_band_stats, compute_weighted_step_band_stats, empty_band_stats_json,
+    format_category_key, hist_dtype_for, percentile_key, quantile_linear_type7,
+    quantile_linear_type7_f32, quantile_rank, sample_type, streaming_stats_json, to_titiler_json,
 };
 pub use self::crs::{
-    GridDesc, PixelAreaModelCrsExt, PolygonMaskCrsExt, RingToPixelOpts, burn_zone_iter_to_grid,
-    burn_zones_to_grid, compute_exact_grid_polygon_stats, compute_exact_grid_polygon_stats_f64,
+    BurnMerge, BurnMode, BurnedLabels, DEFAULT_MAX_BURN_BYTES, GridDesc, GroundMapping,
+    PolygonMask, PolygonMaskCrsExt, ZonalGeom, ZonalGeomParts, burn_zone_iter_to_grid, burn_zones_to_grid,
+    cell_areas_in_crs, compute_exact_grid_polygon_stats, compute_exact_grid_polygon_stats_f64,
     compute_exact_grid_polygon_stats_in_crs, compute_exact_grid_polygon_stats_in_crs_f64,
-    densify_ring_lonlat_to_pixel, ec_affine, extract_geojson_crs, lon_period_px,
-    lonlat_to_dataset_crs, parse_coord_crs_with_epsg, project_mask_to_grid,
-    rasterize_line_geodesic_lengths_m, zone_geometry_to_geojson,
+    covered_areas_with, ec_affine, ec_grid, extract_geojson_crs, geom_kind_for_mask,
+    lon_period_px, lonlat_to_dataset_crs, project_mask_to_grid, zone_geometry_to_geojson,
+    zone_value_to_json,
 };
 pub use self::error::{ErrorKind, ZonalError, ZonalErrorExt};
 pub use self::zone_types::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
+pub use exactcover::histogram::{HistDtype, bin_edges, bin_of, unsorted_weighted_counts};
 pub use exactcover::{
-    AscendingBins, Binner, BurnMerge, BurnMode, BurnedLabels, COV_EPS, DEFAULT_MAX_BURN_BYTES,
-    HistDtype, MAX_POLYGON_VERTICES, PIXEL_SET_EPS, PixelAreaModel, PlanarParts, PolygonMask,
-    PreparedZonalGeom, ProjectedMaskWindow, SegmentBoundary, StreamingZonalAcc, WeightedGeom,
-    WeightedStatsParams, ZonalGeomKind, bin_edges, bin_of, compute_typed_weighted_band_stats,
-    compute_typed_weighted_f64_band_stats, compute_weighted_band_stats_with_params,
-    compute_weighted_f64_band_stats_with_params, densify_ring_lonlat_with, finite_points_bounds,
-    geom_kind_for_mask, insert_empty_geom_fields, polygon_total_area_px, polygon_union_area_px,
-    rasterize_exact_coverage, rasterize_line_geodesic_lengths_m_with,
-    rasterize_lines_and_points_into, ring_area_px, ring_lon_shifts, ring_signed_area, snap_near_int,
-    sort_f32_radix, sorted_bin_ranges, unsorted_counts, unsorted_weighted_counts,
-    visit_densified_lonlat, visit_segment_cells, weighted_valid_percent_and_masked,
-    wgs84_authalic_q, wgs84_geographic_cell_area_m2, wgs84_lonlat_segment_length_m,
-    wgs84_radii_and_cos, zone_value_to_json,
+    AreaWeights, CellAreas, CellAreasView, CellWeight, Coverage, CoveredAreas, GeomKind,
+    GeomMeasure, Grid, GridKind, Histogram, HistogramSpec, ProjectedMask, Sample, StreamingZonalAcc,
+    Weighting, Window, ZonalWeights, weighted_stats,
 };
+
+/// Coverage at or below this is treated as outside a zone.
+pub const COV_EPS: f64 = 1e-12;
+/// Minimum coverage for a cell to join a zone's pixel set (`valid_pixels`, `min`, `max`, ...).
+pub const PIXEL_SET_EPS: f64 = 1e-6;
+/// Maximum total vertices of one zone geometry.
+pub const MAX_POLYGON_VERTICES: usize = exactcover::PolygonMask::MAX_VERTICES;
+
+/// Snap `v` to the nearest integer when within `1e-6` of it.
+#[inline]
+pub fn snap_near_int(v: f64) -> f64 {
+    let r = v.round();
+    if (v - r).abs() < 1e-6 { r } else { v }
+}
+
+/// Snap near-integer coverage totals while preserving positive subpixel counts.
+#[inline]
+pub fn snap_count(c: f64) -> f64 {
+    if c < 0.5 { c } else { snap_near_int(c) }
+}
+
+/// Polygon-relative `(valid_percent, masked_pixels)` of a zone: coverage over the polygon's full
+/// pixel area when known (snapping float drift to `(100, 0)` when nothing was masked), else the
+/// valid share of touched pixels.
+pub fn weighted_valid_percent_and_masked(
+    count_cov: f64,
+    valid_pixels: usize,
+    masked_pixels: usize,
+    total_geom_area_px: Option<f64>,
+) -> (f64, f64) {
+    if let Some(poly_area) = total_geom_area_px
+        && poly_area > COV_EPS
+    {
+        let diff = (poly_area - count_cov).max(0.0);
+        if masked_pixels == 0 && diff <= 1e-6 * poly_area {
+            (100.0, 0.0)
+        } else {
+            (((count_cov / poly_area) * 100.0).clamp(0.0, 100.0), diff)
+        }
+    } else {
+        let total_touched = valid_pixels + masked_pixels;
+        let vp = if total_touched > 0 {
+            ((valid_pixels as f64 / total_touched as f64) * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+        (vp, masked_pixels as f64)
+    }
+}

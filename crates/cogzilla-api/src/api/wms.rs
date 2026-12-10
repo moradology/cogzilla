@@ -97,7 +97,7 @@ pub struct WmsNativeCrs {
 pub fn wms_layer_crs(native: Option<WmsNativeCrs>, version: WmsVersion) -> Vec<String> {
     let mut codes: Vec<u16> = vec![4326, 3857];
     codes.extend(native.map(|c| c.epsg));
-    codes.extend(cogzilla_tiler::ALL_TMS.iter().map(|tms| tms.epsg));
+    codes.extend(cogzilla_tiler::ALL_TMS.iter().filter_map(|tms| u16::try_from(tms.epsg).ok()));
     let mut offered = Vec::with_capacity(codes.len() + 1);
     if version == WmsVersion::V1_3_0 {
         offered.push("CRS:84".to_string());
@@ -117,7 +117,7 @@ pub fn wms_layer_crs(native: Option<WmsNativeCrs>, version: WmsVersion) -> Vec<S
 /// (ETRS89-LAEA, NZTM2000 and the Ross Sea grid are northing, easting); any other projected
 /// reference system is taken easting first.
 pub fn wms_projected_crs_is_northing_first(epsg: u16) -> bool {
-    epsg != 4326 && cogzilla_tiler::ALL_TMS.iter().any(|tms| tms.epsg == epsg && tms.invert_axis)
+    epsg != 4326 && cogzilla_tiler::ALL_TMS.iter().any(|tms| tms.epsg == u32::from(epsg) && tms.invert_axis)
 }
 
 /// Build the OGC WMS `GetCapabilities` document for a COG dataset: `WMS_Capabilities` for

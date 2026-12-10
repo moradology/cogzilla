@@ -1,6 +1,7 @@
 use super::*;
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
-use cogzilla_kernel::{BandSource, ExprProgram};
+use cogzilla_kernel::{BandSource};
+use crate::ExprProgram;
 use cogzilla_raster::DemAlgorithm;
 
 fn make_f32_band(w: u32, h: u32, vals: &[f32]) -> DecodedBand {
@@ -182,14 +183,13 @@ fn terrain_single_band_rgba_lut_custom_cmap_and_color_formula() {
     assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
 
     // Custom colormap + ColorFormula
-    let custom = CustomColormap::Intervals {
-        intervals: vec![
-            (0.0, 25.0, [10, 20, 30, 255]),
-            (25.0, 75.0, [100, 150, 200, 255]),
-            (75.0, 150.0, [240, 240, 240, 255]),
-        ],
-        direct_lookup: true,
-    };
+    let custom = CustomColormapLookup::from_json(
+        r#"[[[0,25],[10,20,30,255]],[[25,75],[100,150,200,255]],[[75,150],[240,240,240,255]]]"#,
+        cogzilla_kernel::colormap::JsonKind::Auto,
+        cogzilla_kernel::ColormapKeys::Raw,
+    )
+    .unwrap()
+    .unwrap();
     let rgba_custom = render_pmtiles_general_terrain(
         &src,
         &bands,
@@ -659,10 +659,13 @@ fn raster_rgb_single_multiband_alpha_and_error_paths() {
     assert!(rgb_npy.starts_with(b"\x93NUMPY"));
 
     // 3. Single band -> RawRgba with custom colormap, continuous alpha, and color formula
-    let custom = CustomColormap::Intervals {
-        intervals: vec![(0.0, 255.0, [100, 100, 100, 255])],
-        direct_lookup: true,
-    };
+    let custom = CustomColormapLookup::from_json(
+        r#"[[[0,255],[100,100,100,255]]]"#,
+        cogzilla_kernel::colormap::JsonKind::Auto,
+        cogzilla_kernel::ColormapKeys::Raw,
+    )
+    .unwrap()
+    .unwrap();
     let cf = ColorFormula::parse("Gamma RGB 2.0").expect("formula");
     let single_req = RenderStyle::SingleBand {
         band_1based: 1,

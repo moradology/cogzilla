@@ -5,19 +5,25 @@ pub use cogzilla_codec::ErrorKind;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum TiffError {
-    #[error("truncated or need more bytes: required offset {required} exceeds available {available}")]
+    #[error(
+        "truncated or need more bytes: required offset {required} exceeds available {available}"
+    )]
     NeedMoreBytes { required: u64, available: u64 },
     #[error("need byte range [{offset}..{end}) to parse TIFF metadata")]
     NeedRange { offset: u64, end: u64 },
     #[error("invalid TIFF header magic or byte order")]
     InvalidHeader,
-    #[error("unsupported sample format: cogzilla supports u1, u4, u8, i8, u12, u16, i16, u32, i32, u64, i64, f16, f32, f64, got format={format}, bits={bits}")]
+    #[error(
+        "unsupported sample format: cogzilla supports u1, u4, u8, i8, u12, u16, i16, u32, i32, u64, i64, f16, f32, f64, got format={format}, bits={bits}"
+    )]
     UnsupportedSampleFormat { format: u16, bits: u16 },
     #[error("unsupported compression code: {0}")]
     UnsupportedCompression(u16),
     #[error("unsupported predictor code: {0}")]
     UnsupportedPredictor(u16),
-    #[error("unsupported TIFF predictor {predictor} ({predictor_name}) for sample type {sample_type}")]
+    #[error(
+        "unsupported TIFF predictor {predictor} ({predictor_name}) for sample type {sample_type}"
+    )]
     UnsupportedPredictorForSampleType {
         predictor: u16,
         predictor_name: &'static str,
@@ -29,7 +35,9 @@ pub enum TiffError {
     NotTiled,
     #[error("missing georeferencing tags (ModelPixelScale/Tiepoint or ModelTransformation)")]
     MissingGeoTransform,
-    #[error("file is georeferenced by {0} ground control points (GCPs), which is not supported yet")]
+    #[error(
+        "file is georeferenced by {0} ground control points (GCPs), which is not supported yet"
+    )]
     UnsupportedGcpGeoreferencing(usize),
     #[error("corrupt TIFF structure: {0}")]
     Corrupt(&'static str),
@@ -147,7 +155,10 @@ impl MaskIfdMeta {
         }
         let ty = (mask_idx as u32) / self.tiles_across;
         let row_start = ty.saturating_mul(self.tile_height);
-        self.height.saturating_sub(row_start).min(self.tile_height).max(1)
+        self.height
+            .saturating_sub(row_start)
+            .min(self.tile_height)
+            .max(1)
     }
 
     /// Return `(offset, len)` for a populated mask tile, or `None` when out of bounds or sparse.
@@ -386,10 +397,14 @@ impl IfdMeta {
 pub enum Georef {
     Affine,
     /// Maximum pixel residual of the ground control point fit.
-    Gcp { residual_px: f64 },
+    Gcp {
+        residual_px: f64,
+    },
     RpcOnly,
     /// Whether RPC metadata was present but could not georeference the image.
-    None { rpc_unusable: bool },
+    None {
+        rpc_unusable: bool,
+    },
 }
 
 /// Complete parsed metadata index for a single Cloud Optimized GeoTIFF (COG).
@@ -477,7 +492,8 @@ impl CogIndex {
         if self.geo_keys.model_type == Some(1) {
             return None;
         }
-        if self.geo_keys.geographic_type == Some(4326) && self.geo_keys.vertical_type == Some(4979) {
+        if self.geo_keys.geographic_type == Some(4326) && self.geo_keys.vertical_type == Some(4979)
+        {
             return Some(4979);
         }
         self.geo_keys
@@ -499,7 +515,10 @@ impl CogIndex {
     /// non-default value.
     #[inline]
     pub fn band_scale_f64(&self, band: usize) -> f64 {
-        match (self.scales_f64.get(band).copied(), self.scales.get(band).copied()) {
+        match (
+            self.scales_f64.get(band).copied(),
+            self.scales.get(band).copied(),
+        ) {
             (Some(s64), Some(s32)) if s64 == 1.0 && s32 != 1.0 => f64::from(s32),
             (Some(s64), _) => s64,
             (None, Some(s32)) => f64::from(s32),
@@ -516,7 +535,10 @@ impl CogIndex {
     /// non-default value.
     #[inline]
     pub fn band_offset_f64(&self, band: usize) -> f64 {
-        match (self.offsets_f64.get(band).copied(), self.offsets.get(band).copied()) {
+        match (
+            self.offsets_f64.get(band).copied(),
+            self.offsets.get(band).copied(),
+        ) {
             (Some(o64), Some(o32)) if o64 == 0.0 && o32 != 0.0 => f64::from(o32),
             (Some(o64), _) => o64,
             (None, Some(o32)) => f64::from(o32),

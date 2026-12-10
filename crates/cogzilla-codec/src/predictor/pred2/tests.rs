@@ -110,8 +110,16 @@ fn scalar_u8_rgb3(
         finalize_stats(
             any_valid[b],
             any_nodata[b],
-            if any_valid[b] { min_u8[b] as f32 } else { f32::INFINITY },
-            if any_valid[b] { max_u8[b] as f32 } else { f32::NEG_INFINITY },
+            if any_valid[b] {
+                min_u8[b] as f32
+            } else {
+                f32::INFINITY
+            },
+            if any_valid[b] {
+                max_u8[b] as f32
+            } else {
+                f32::NEG_INFINITY
+            },
         )
     });
     (buf, stats)
@@ -146,9 +154,7 @@ fn simd_reconstruct_kernels_match_scalar_across_widths_and_nodata() {
             let (exp_dst, exp_stats) = scalar_pred2_f32_le(&raw, w as usize, h as usize, nd);
             let mut got_dst = vec![0.0f32; pixels];
             // SAFETY: Target SIMD verified above; buffer sizes match `w * h`.
-            let got_stats = unsafe {
-                reconstruct_predictor2_le_simd(&raw, w, h, &mut got_dst, nd)
-            };
+            let got_stats = unsafe { reconstruct_predictor2_le_simd(&raw, w, h, &mut got_dst, nd) };
             for p in 0..pixels {
                 if exp_dst[p].is_nan() {
                     assert!(got_dst[p].is_nan(), "f32 SIMD NaN w={w} nd={nd:?} p={p}");
@@ -203,7 +209,11 @@ fn simd_reconstruct_kernels_match_scalar_across_widths_and_nodata() {
         let mut orig = vec![0u8; w * h * 3];
         for p in 0..w * h {
             orig[p * 3] = 255;
-            orig[p * 3 + 1] = if p % 3 == 0 { 255 } else { ((p * 17) % 250) as u8 };
+            orig[p * 3 + 1] = if p % 3 == 0 {
+                255
+            } else {
+                ((p * 17) % 250) as u8
+            };
             orig[p * 3 + 2] = ((p * 29 + 5) % 250) as u8;
         }
         for horiz in [false, true] {
@@ -234,7 +244,11 @@ fn simd_reconstruct_kernels_match_scalar_across_widths_and_nodata() {
                         av[b],
                         an[b],
                         if av[b] { mn[b] as f32 } else { f32::INFINITY },
-                        if av[b] { mx[b] as f32 } else { f32::NEG_INFINITY },
+                        if av[b] {
+                            mx[b] as f32
+                        } else {
+                            f32::NEG_INFINITY
+                        },
                     );
                     assert_stats_eq(
                         got_st,
@@ -264,7 +278,11 @@ fn reconstruct_predictor2_handles_le_be_special_floats_nodata_and_all_nodata() {
             4 => -9999.0,
             _ => (p as f32) * 1.5 - 5.0,
         };
-        target[p * 3 + 2] = if p % 2 == 0 { f32::NAN } else { (p as f32) * 2.0 };
+        target[p * 3 + 2] = if p % 2 == 0 {
+            f32::NAN
+        } else {
+            (p as f32) * 2.0
+        };
     }
 
     let mut delta_u32: Vec<u32> = target.iter().map(|v| v.to_bits()).collect();
@@ -285,7 +303,11 @@ fn reconstruct_predictor2_handles_le_be_special_floats_nodata_and_all_nodata() {
 
         let bands = reconstruct_predictor2(&raw, w, h, 3, bo, Some(-9999.0)).unwrap();
         assert_eq!(bands.len(), 3);
-        assert_stats_eq(bands[0].stats, BlockStats::ALL_NODATA, "pred2 band 0 all_nodata");
+        assert_stats_eq(
+            bands[0].stats,
+            BlockStats::ALL_NODATA,
+            "pred2 band 0 all_nodata",
+        );
         assert!(bands[0].data.get_f32(0).is_nan());
 
         assert!(!bands[1].stats.all_nodata);
@@ -309,10 +331,15 @@ fn reconstruct_predictor2_handles_le_be_special_floats_nodata_and_all_nodata() {
         .collect();
     encode_predictor2_le(&mut all_nd, w, h, 1, 4).unwrap();
     let b_nd = reconstruct_predictor2(&all_nd, w, h, 1, ByteOrder::Little, Some(-9999.0)).unwrap();
-    assert_stats_eq(b_nd[0].stats, BlockStats::ALL_NODATA, "pred2 1-band all_nodata");
+    assert_stats_eq(
+        b_nd[0].stats,
+        BlockStats::ALL_NODATA,
+        "pred2 1-band all_nodata",
+    );
 
     // NaN nodata parameter is treated as "no finite nodata" (only NaN samples are nodata)
-    let b_nan_nd = reconstruct_predictor2(&all_nd, w, h, 1, ByteOrder::Little, Some(f32::NAN)).unwrap();
+    let b_nan_nd =
+        reconstruct_predictor2(&all_nd, w, h, 1, ByteOrder::Little, Some(f32::NAN)).unwrap();
     assert!(!b_nan_nd[0].stats.all_nodata);
     assert!(b_nan_nd[0].stats.no_nodata);
     assert_eq!(b_nan_nd[0].stats.min, -9999.0);
@@ -334,7 +361,11 @@ fn reconstruct_u8_and_u16_ignore_non_integer_or_out_of_range_nodata_and_compute_
     // u8 1-band all-nodata
     let all_zero = vec![0u8; 20];
     let b_all_nd = reconstruct_u8(&all_zero, 10, 2, 1, true, Some(0.0)).unwrap();
-    assert_stats_eq(b_all_nd[0].stats, BlockStats::ALL_NODATA, "u8 1-band all_nodata");
+    assert_stats_eq(
+        b_all_nd[0].stats,
+        BlockStats::ALL_NODATA,
+        "u8 1-band all_nodata",
+    );
 
     // u16: 1-band LE Predictor 1 fast path with nodata & all-nodata
     let vals_u16: [u16; 6] = [0, 500, 65535, 0, 1234, 42];
@@ -347,7 +378,10 @@ fn reconstruct_u8_and_u16_ignore_non_integer_or_out_of_range_nodata_and_compute_
 
     for bad_nd in [Some(-1.0f32), Some(65536.0), Some(12.25), Some(f32::NAN)] {
         let b16_bad = reconstruct_u16(&raw_u16, 3, 2, 1, ByteOrder::Little, false, bad_nd).unwrap();
-        assert!(matches!(b16_bad[0].data, BandData::U16 { nodata: None, .. }));
+        assert!(matches!(
+            b16_bad[0].data,
+            BandData::U16 { nodata: None, .. }
+        ));
         assert!(b16_bad[0].stats.no_nodata);
         assert_eq!(b16_bad[0].stats.min, 0.0);
         assert_eq!(b16_bad[0].stats.max, 65535.0);
@@ -372,7 +406,11 @@ fn reconstruct_u8_and_u16_ignore_non_integer_or_out_of_range_nodata_and_compute_
     assert!(b16_be[0].stats.no_nodata);
     assert_eq!(b16_be[0].stats.min, 5.0);
     assert_eq!(b16_be[0].stats.max, 65535.0);
-    assert_stats_eq(b16_be[1].stats, BlockStats::ALL_NODATA, "u16 BE band 1 all_nodata");
+    assert_stats_eq(
+        b16_be[1].stats,
+        BlockStats::ALL_NODATA,
+        "u16 BE band 1 all_nodata",
+    );
 }
 
 #[test]
@@ -396,7 +434,8 @@ fn reconstruct_i8_i16_int32_int64_wrapping_le_be_and_nodata() {
     let i16_vals: [i16; 4] = [32760, -32768, -100, 32767];
     let mut enc_i16: Vec<u8> = i16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     encode_predictor2_le(&mut enc_i16, 2, 2, 1, 2).unwrap();
-    let b_i16 = reconstruct_i16(&enc_i16, 2, 2, 1, ByteOrder::Little, true, Some(-32768.0)).unwrap();
+    let b_i16 =
+        reconstruct_i16(&enc_i16, 2, 2, 1, ByteOrder::Little, true, Some(-32768.0)).unwrap();
     assert_eq!(b_i16[0].data.get_f32(0), 32760.0);
     assert!(b_i16[0].data.get_f32(1).is_nan());
     assert_eq!(b_i16[0].data.get_f32(2), -100.0);
@@ -492,10 +531,10 @@ fn reconstruct_complex_int_cint16_and_cint32_nodata_and_amplitude_stats() {
 
     // CInt32: 2-band LE/BE horizontal diff with large 32-bit values
     let pairs_32: [(i32, i32); 4] = [
-        (300_000, 400_000),   // p0 b0 -> amp 500_000
-        (-999, 0),            // p0 b1 -> nodata
-        (-600_000, 800_000),  // p1 b0 -> amp 1_000_000
-        (-999, -999),         // p1 b1 -> nodata (b1 all nodata)
+        (300_000, 400_000),  // p0 b0 -> amp 500_000
+        (-999, 0),           // p0 b1 -> nodata
+        (-600_000, 800_000), // p1 b0 -> amp 1_000_000
+        (-999, -999),        // p1 b1 -> nodata (b1 all nodata)
     ];
     for bo in [ByteOrder::Little, ByteOrder::Big] {
         let mut raw = Vec::new();
@@ -523,7 +562,11 @@ fn reconstruct_complex_int_cint16_and_cint32_nodata_and_amplitude_stats() {
         assert!(bands[0].stats.no_nodata);
         assert_eq!(bands[0].stats.min, 500_000.0);
         assert_eq!(bands[0].stats.max, 1_000_000.0);
-        assert_stats_eq(bands[1].stats, BlockStats::ALL_NODATA, "cint32 band 1 all_nodata");
+        assert_stats_eq(
+            bands[1].stats,
+            BlockStats::ALL_NODATA,
+            "cint32 band 1 all_nodata",
+        );
     }
 }
 
@@ -548,7 +591,10 @@ fn encode_predictor2_le_zero_dims_and_error_paths() {
     ));
     assert!(matches!(
         encode_predictor2_le(&mut buf, 2, 2, 1, 2),
-        Err(CodecError::SizeMismatch { expected: 8, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 8,
+            got: 7
+        })
     ));
 
     let spec = ReconstructTileSpec {
@@ -559,19 +605,31 @@ fn encode_predictor2_le_zero_dims_and_error_paths() {
     };
     assert!(matches!(
         reconstruct_predictor2(&buf, 2, 2, 1, ByteOrder::Little, None),
-        Err(CodecError::SizeMismatch { expected: 16, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 16,
+            got: 7
+        })
     ));
     assert!(matches!(
         reconstruct_u16(&buf, 2, 2, 1, ByteOrder::Little, true, None),
-        Err(CodecError::SizeMismatch { expected: 8, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 8,
+            got: 7
+        })
     ));
     assert!(matches!(
         reconstruct_int64_exact(&buf, spec, true, true, None, None),
-        Err(CodecError::SizeMismatch { expected: 32, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 32,
+            got: 7
+        })
     ));
     assert!(matches!(
         reconstruct_complex_int(&buf, spec, false, true, None),
-        Err(CodecError::SizeMismatch { expected: 16, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 16,
+            got: 7
+        })
     ));
 }
 

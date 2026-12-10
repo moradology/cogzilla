@@ -22,8 +22,8 @@ fn spatial_index_prunes_100k_scenes_in_microseconds_and_preserves_priority() {
         });
     }
     // SF Bay tile z=12, x=655, y=1583
-    let target_tile = TileCoord { z: 12, x: 655, y: 1583 };
-    let (tx0, ty0, tx1, ty1) = tile_bounds_3857(target_tile);
+    let target_tile = TileCoord::new(12, 655, 1583);
+    let [tx0, ty0, tx1, ty1] = tile_bounds_3857(target_tile).to_array();
     entries.push(SceneEntry {
         uri: "s3://bucket/sf_low.tif".into(),
         bbox_3857: [tx0 - 1000.0, ty0 - 1000.0, tx1 + 1000.0, ty1 + 1000.0],
@@ -90,7 +90,7 @@ fn loads_stac_feature_collection_and_orders_by_datetime() {
 
 #[test]
 fn mosaicjson_quadkey_lookup_and_autodetect() {
-    let tile = TileCoord { z: 12, x: 655, y: 1583 };
+    let tile = TileCoord::new(12, 655, 1583);
     let qk = tile_to_quadkey(12, 655, 1583);
     assert_eq!(qk.len(), 12);
     let json = serde_json::json!({
@@ -108,23 +108,19 @@ fn mosaicjson_quadkey_lookup_and_autodetect() {
     let cat = load_catalog_json_str(&json).unwrap();
     assert_eq!(cat.len(), 1);
     // Exact z=12 match
-    let (x0, y0, x1, y1) = tile_bounds_3857(tile);
+    let [x0, y0, x1, y1] = tile_bounds_3857(tile).to_array();
     assert_eq!(
         cat.query_bbox_3857(x0, y0, x1, y1),
         vec!["/front.tif".to_string(), "/back.tif".to_string()]
     );
     // Child z=13 tile inside z=12 quadkey also hits!
-    let (cx0, cy0, cx1, cy1) = tile_bounds_3857(TileCoord {
-        z: 13,
-        x: 655 * 2,
-        y: 1583 * 2,
-    });
+    let [cx0, cy0, cx1, cy1] = tile_bounds_3857(TileCoord::new(13, 655 * 2, 1583 * 2)).to_array();
     assert_eq!(
         cat.query_bbox_3857(cx0, cy0, cx1, cy1),
         vec!["/front.tif".to_string(), "/back.tif".to_string()]
     );
     // Unrelated tile returns empty
-    let (ox0, oy0, ox1, oy1) = tile_bounds_3857(TileCoord { z: 12, x: 10, y: 10 });
+    let [ox0, oy0, ox1, oy1] = tile_bounds_3857(TileCoord::new(12, 10, 10)).to_array();
     assert!(cat.query_bbox_3857(ox0, oy0, ox1, oy1).is_empty());
 
     // Global z=0 MosaicJSON must still match degenerate point queries on +180° / -85.0511° edges

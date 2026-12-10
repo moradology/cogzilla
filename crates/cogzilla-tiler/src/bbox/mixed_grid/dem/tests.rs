@@ -5,7 +5,7 @@ use crate::bbox::mixed_grid::{
 use crate::ortho::OrthoOptions;
 use cogzilla_io::MemoryByteStore;
 #[cfg(feature = "expr-vm")]
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_raster::{CurvatureKind, OpennessKind, SampleType};
 use cogzilla_tiff::geotiff::{
@@ -94,7 +94,7 @@ async fn try_render_all_cog_dem_returns_none_for_non_dem_styles() {
     );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let cog = ctx.open_cog("mem://dem_flat.tif").await.unwrap();
-    let crs = CrsModel::Geographic;
+    let crs = CrsModel::WGS84;
     let ortho = OrthoOptions::default();
 
     let styles = [
@@ -140,7 +140,7 @@ async fn try_render_all_cog_dem_validates_band_bounds_and_empty_cogs() {
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let c1 = ctx.open_cog("mem://dem_b1.tif").await.unwrap();
     let c2 = ctx.open_cog("mem://dem_b2.tif").await.unwrap();
-    let crs = CrsModel::Geographic;
+    let crs = CrsModel::WGS84;
     let ortho = OrthoOptions::default();
 
     // Empty cogs with band 1 -> BadRequest
@@ -227,7 +227,7 @@ async fn try_render_all_cog_dem_single_band_remapping_formats_nodata_and_poly_ma
     let c_flat8 = ctx.open_cog("mem://dem_flat8.tif").await.unwrap();
     let c_ramp4 = ctx.open_cog("mem://dem_ramp4.tif").await.unwrap();
     let c_2band = ctx.open_cog("mem://dem_2band.tif").await.unwrap();
-    let crs = CrsModel::Geographic;
+    let crs = CrsModel::WGS84;
     let ortho = OrthoOptions::default();
 
     // 1. Mixed-grid stack [flat8 (8x8), ramp4 (4x4)]: selecting band_1based=2 renders ramp4 cleanly.
@@ -393,7 +393,7 @@ async fn try_render_all_cog_dem_band_math_single_asset_shared_grid_and_error_cas
     let c1 = ctx.open_cog("mem://math_c1.tif").await.unwrap();
     let c2 = ctx.open_cog("mem://math_c2.tif").await.unwrap();
     let c_coarse = ctx.open_cog("mem://math_coarse.tif").await.unwrap();
-    let crs = CrsModel::Geographic;
+    let crs = CrsModel::WGS84;
     let ortho = OrthoOptions::default();
 
     // Case A: All wanted slots point to the same Arc<OpenedCog> (multi-band asset)
@@ -738,7 +738,7 @@ fn eval_dem_planes_ground_meters_scaling_across_crs_models() {
             dem_halo: None,
             dem_poly_keep: None,
             eff_bbox: [0.0, -200.0, 400.0, 200.0],
-            eff_crs: &CrsModel::Epsg3857,
+            eff_crs: &CrsModel::WEB_MERCATOR,
             w,
             h,
             custom_lut: None,
@@ -762,7 +762,7 @@ fn eval_dem_planes_ground_meters_scaling_across_crs_models() {
             dem_halo: None,
             dem_poly_keep: None,
             eff_bbox: [0.0, 6_000_000.0, 400.0, 6_000_400.0],
-            eff_crs: &CrsModel::Epsg3857,
+            eff_crs: &CrsModel::WEB_MERCATOR,
             w,
             h,
             custom_lut: None,
@@ -784,7 +784,7 @@ fn eval_dem_planes_ground_meters_scaling_across_crs_models() {
             dem_halo: None,
             dem_poly_keep: None,
             eff_bbox: [0.0, -0.002, 0.004, 0.002],
-            eff_crs: &CrsModel::Geographic,
+            eff_crs: &CrsModel::WGS84,
             w,
             h,
             custom_lut: None,
@@ -798,7 +798,7 @@ fn eval_dem_planes_ground_meters_scaling_across_crs_models() {
             dem_halo: None,
             dem_poly_keep: None,
             eff_bbox: [0.0, 59.998, 0.004, 60.002],
-            eff_crs: &CrsModel::Geographic,
+            eff_crs: &CrsModel::WGS84,
             w,
             h,
             custom_lut: None,
@@ -830,11 +830,12 @@ fn eval_dem_planes_colorized_rgba_shaded_relief_contours_horizon_lighting_and_cu
     let mut keep = vec![true; w * h];
     keep[3] = false; // mask out pixel (0, 3)
 
-    let lut = CustomColormap::from_json_str_with_type(
+    let lut = CustomColormapLookup::from_json(
         r#"{"0":[255,0,0,255],"255":[0,0,255,255]}"#,
-        true,
-        true,
+        cogzilla_kernel::colormap::JsonKind::Linear(cogzilla_kernel::ColormapSpace::Srgb),
+        cogzilla_kernel::ColormapKeys::Rescaled,
     )
+    .unwrap()
     .unwrap();
 
     for multi in [false, true] {

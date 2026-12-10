@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use cogzilla_io::{ByteStore, OpenedCog};
-use cogzilla_kernel::{ResampleMode, expr_vm::ExprProgram};
+use cogzilla_kernel::ResampleMode;
+use crate::ExprProgram;
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::Value;
@@ -90,10 +91,10 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
         });
     }
     if multi_epoch && (!all_same_cog_grid || footprint_mode == EpochFootprintMode::Union) {
-        let (eval_crs, eval_epsg) = if nat_epsg.is_some() && !matches!(crs, CrsModel::Geographic) {
+        let (eval_crs, eval_epsg) = if nat_epsg.is_some() && !matches!(crs, CrsModel::WGS84) {
             (crs, nat_epsg.unwrap_or(4326))
         } else {
-            (CrsModel::Geographic, 4326)
+            (CrsModel::WGS84, 4326)
         };
         let eval_bbox = reproject_wgs84_bounds(bbox, &eval_crs)?;
         let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
@@ -131,7 +132,7 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
         Ok(StacPreviewPlan {
             render_bbox: bbox,
             out_bbox: bbox,
-            dst_crs: CrsModel::Geographic,
+            dst_crs: CrsModel::WGS84,
             out_epsg: 4326,
             native_preview: false,
             out_w,
@@ -155,7 +156,7 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
         Ok(StacPreviewPlan {
             render_bbox: bbox,
             out_bbox: nat_bbox,
-            dst_crs: CrsModel::Geographic,
+            dst_crs: CrsModel::WGS84,
             out_epsg: nat_epsg.unwrap_or(4326),
             native_preview: true,
             out_w,
@@ -199,7 +200,7 @@ pub fn check_stac_tile_bounds_native<S: CogBlockStore>(
     };
     let tile_crs_chk = tms_def
         .and_then(|d| d.crs_model().ok())
-        .unwrap_or(CrsModel::Epsg3857);
+        .unwrap_or(CrsModel::WEB_MERCATOR);
     if !check_epochs_intersect_tile_native(
         tiler,
         assets,

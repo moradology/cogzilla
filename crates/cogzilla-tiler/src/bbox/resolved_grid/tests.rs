@@ -346,7 +346,7 @@ fn band_source_refs_multi_cog_extracts_chunky_and_single_plane_and_slot_scale() 
 #[tokio::test]
 async fn resolve_empty_cogs_returns_none() {
     let ctx = TilerContext::new(MemoryByteStore::new(), 1024 * 1024);
-    let req = base_req([0.0, 0.0, 10.0, 10.0], &CrsModel::Geographic, 16, 16);
+    let req = base_req([0.0, 0.0, 10.0, 10.0], wgs84_ref(), 16, 16);
     let res = resolve_cog_grid_for_bbox(&ctx, &[], &[1], &req)
         .await
         .expect("empty cogs should return Ok(None)");
@@ -371,7 +371,7 @@ async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
     assert!(cog.index.ifds.len() >= 2, "expected overview IFDs");
 
     // 1. Full resolution request -> IFD 0, 4x4 grid of 16x16 tiles
-    let full_req = base_req([0.0, 0.0, 64.0, 64.0], &CrsModel::Geographic, 64, 64);
+    let full_req = base_req([0.0, 0.0, 64.0, 64.0], wgs84_ref(), 64, 64);
     let grid = resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &full_req)
         .await
         .expect("full res resolve")
@@ -395,7 +395,7 @@ async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
     assert_eq!(band_first_f32(refs[0].unwrap()), 100.0);
 
     // 2. Sub-bbox inside a single corner tile -> shrinks (tx0, ty0, grid_w, grid_h)
-    let sub_req = base_req([2.0, 50.0, 12.0, 62.0], &CrsModel::Geographic, 10, 12);
+    let sub_req = base_req([2.0, 50.0, 12.0, 62.0], wgs84_ref(), 10, 12);
     let sub_grid =
         resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &sub_req)
             .await
@@ -409,7 +409,7 @@ async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
     // 3. Coarse request -> selects an overview IFD (> 0)
     let coarse_req = ResolveCogGridRequest {
         bbox: [0.0, 0.0, 64.0, 64.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: wgs84_ref(),
         w: 16,
         h: 16,
         poly_mask: None,
@@ -425,7 +425,7 @@ async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
     assert!(ov_grid.ifd_width < 64 && ov_grid.ifd_height < 64);
 
     // 4. Non-square aspect ratio (wide and tall)
-    let wide_req = base_req([0.0, 0.0, 64.0, 64.0], &CrsModel::Geographic, 64, 16);
+    let wide_req = base_req([0.0, 0.0, 64.0, 64.0], wgs84_ref(), 64, 16);
     let wide_grid =
         resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &wide_req)
             .await
@@ -438,7 +438,7 @@ async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
         other => panic!("expected Separable coord_map, got {other:?}"),
     }
 
-    let tall_req = base_req([0.0, 0.0, 64.0, 64.0], &CrsModel::Geographic, 16, 64);
+    let tall_req = base_req([0.0, 0.0, 64.0, 64.0], wgs84_ref(), 16, 64);
     let tall_grid =
         resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &tall_req)
             .await
@@ -470,11 +470,11 @@ async fn resolve_reprojected_crs_and_polygon_mask() {
     let cog = ctx.open_cog("mem://reproj.tif").await.expect("open COG");
 
     // 1. EPSG:3857 destination CRS
-    let (mx0, my0) = CrsModel::Epsg3857.from_lonlat_deg(10.0, 10.0);
-    let (mx1, my1) = CrsModel::Epsg3857.from_lonlat_deg(25.0, 25.0);
+    let (mx0, my0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(10.0, 10.0);
+    let (mx1, my1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(25.0, 25.0);
     let req_3857 = ResolveCogGridRequest {
         bbox: [mx0, my0, mx1, my1],
-        dst_crs: &CrsModel::Epsg3857,
+        dst_crs: &CrsModel::WEB_MERCATOR,
         w: 16,
         h: 16,
         poly_mask: None,
@@ -511,7 +511,7 @@ async fn resolve_reprojected_crs_and_polygon_mask() {
     .expect("valid polygon");
     let req_poly = ResolveCogGridRequest {
         bbox: [0.0, 0.0, 64.0, 64.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: wgs84_ref(),
         w: 64,
         h: 64,
         poly_mask: Some(&poly),
@@ -550,7 +550,7 @@ async fn resolve_single_planar_cog_deduplicates_bands_and_fetches_planes() {
     let cog = ctx.open_cog("mem://planar3.tif").await.expect("open planar");
     let cog = with_scales_offsets(&cog, vec![2.0, 4.0], vec![100.0]);
 
-    let req = base_req([0.0, 0.0, 16.0, 16.0], &CrsModel::Geographic, 16, 16);
+    let req = base_req([0.0, 0.0, 16.0, 16.0], wgs84_ref(), 16, 16);
     let grid =
         resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[3, 1, 3], &req)
             .await
@@ -618,7 +618,7 @@ async fn resolve_multi_cog_aligned_chunky_and_planar_with_scales() {
         vec![0.0, 7.0],
     );
 
-    let req = base_req([0.0, 0.0, 16.0, 16.0], &CrsModel::Geographic, 16, 16);
+    let req = base_req([0.0, 0.0, 16.0, 16.0], wgs84_ref(), 16, 16);
     let grid = resolve_cog_grid_for_bbox(&ctx, &[cog_a.clone(), cog_b], &[2, 2], &req)
         .await
         .expect("multi-cog resolve")
@@ -668,7 +668,7 @@ async fn resolve_multi_cog_misaligned_returns_none() {
     let c_size = ctx.open_cog("mem://diff_size.tif").await.unwrap();
     let c_bbox = ctx.open_cog("mem://diff_bbox.tif").await.unwrap();
     let c_crs = ctx.open_cog("mem://diff_crs.tif").await.unwrap();
-    let req = base_req([0.0, 0.0, 16.0, 16.0], &CrsModel::Geographic, 16, 16);
+    let req = base_req([0.0, 0.0, 16.0, 16.0], wgs84_ref(), 16, 16);
 
     for other in [c_size, c_bbox, c_crs] {
         let res = resolve_cog_grid_for_bbox(&ctx, &[c_base.clone(), other], &[1, 1], &req)
@@ -705,7 +705,7 @@ async fn resolve_gpu_ifd_idx_sets_alpha_flag_only_when_not_returning_mask() {
     let c_alpha = ctx.open_cog("mem://alpha.tif").await.unwrap();
     let c_plain = ctx.open_cog("mem://plain.tif").await.unwrap();
 
-    let req_no_mask = base_req([0.0, 0.0, 16.0, 16.0], &CrsModel::Geographic, 16, 16);
+    let req_no_mask = base_req([0.0, 0.0, 16.0, 16.0], wgs84_ref(), 16, 16);
     let req_with_mask = ResolveCogGridRequest {
         return_mask: true,
         ..req_no_mask
@@ -753,7 +753,7 @@ async fn resolve_band_out_of_range_errors_for_single_and_multi_cog() {
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let cog_a = ctx.open_cog("mem://b2_a.tif").await.unwrap();
     let cog_b = ctx.open_cog("mem://b2_b.tif").await.unwrap();
-    let req = base_req([0.0, 0.0, 16.0, 16.0], &CrsModel::Geographic, 16, 16);
+    let req = base_req([0.0, 0.0, 16.0, 16.0], wgs84_ref(), 16, 16);
 
     // Single COG: band 0 and band 3 (dataset has 2 bands)
     for bad_band in [0u16, 3u16] {
@@ -807,7 +807,7 @@ async fn resolve_exceeding_max_blocks_per_request_errors_single_planar_and_multi
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let big_a = ctx.open_cog("mem://big_a.tif").await.unwrap();
     let big_b = ctx.open_cog("mem://big_b.tif").await.unwrap();
-    let req = base_req([0.0, 0.0, 384.0, 384.0], &CrsModel::Geographic, 384, 384);
+    let req = base_req([0.0, 0.0, 384.0, 384.0], wgs84_ref(), 384, 384);
 
     // Single chunky COG exceeding limit
     let err_single =
@@ -843,7 +843,7 @@ async fn resolve_exceeding_max_blocks_per_request_errors_single_planar_and_multi
     ifds[0].planar_config = cogzilla_tiff::PlanarConfig::Planar;
     idx.ifds = ifds.into();
     let planar_over = Arc::new(OpenedCog::from_index(999_001, "mem://planar_over.tif", idx));
-    let req_256 = base_req([0.0, 128.0, 256.0, 384.0], &CrsModel::Geographic, 256, 256);
+    let req_256 = base_req([0.0, 128.0, 256.0, 384.0], wgs84_ref(), 256, 256);
     let err_planar = resolve_cog_grid_for_bbox(
         &ctx,
         std::slice::from_ref(&planar_over),
@@ -856,4 +856,9 @@ async fn resolve_exceeding_max_blocks_per_request_errors_single_planar_and_multi
         TilerError::BadRequest(msg) => assert!(msg.contains("exceeding limit"), "{msg}"),
         other => panic!("expected BadRequest, got {other:?}"),
     }
+}
+
+fn wgs84_ref() -> &'static CrsModel {
+    static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
+    W.get_or_init(|| CrsModel::WGS84)
 }

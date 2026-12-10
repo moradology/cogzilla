@@ -44,7 +44,7 @@ pub(super) async fn handle_info(
     )
     .await?;
     if let Some((dst, epsg)) = q.common.bounds_crs.as_ref() {
-        let proj_bounds = if reader.asset.geo.crs.epsg == Some(*epsg) {
+        let proj_bounds = if reader.asset.geo.crs.epsg == Some(u32::from(*epsg)) {
             reader.asset.geo.bounds
         } else {
             crate::http::geo::reproject_wgs84_bounds(wgs84, dst)

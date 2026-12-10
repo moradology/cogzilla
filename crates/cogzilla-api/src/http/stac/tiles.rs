@@ -107,7 +107,7 @@ pub(super) async fn handle_tile(
         && let Some(vfmt) = cogzilla_tiler::vector::VectorTileFormat::from_ext(ext)
     {
         let cached = engine.tile_cache.get_or_render_with_policy(cache_key, cache_policy, || {
-            contours::handle_stac_vector_tile(engine, &pq, &plan.items, tms, TileCoord { z, x, y }, sc, vfmt)
+            contours::handle_stac_vector_tile(engine, &pq, &plan.items, tms, TileCoord::new(z, x, y), sc, vfmt)
         }).await;
         return to_http_response_cached(engine, cached, if_none_match);
     }
@@ -125,7 +125,7 @@ pub(super) async fn handle_tile(
             let all_cog = r.assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
             let (slot_bands, ortho, item_route) = (r.slot_bands, pq_stac.ortho_options(), route_mode.is_pgstac_item());
             let item_auto_format = item_route && FormatRequest::is_auto_request(ext, &pq_stac);
-            let (coord, first_cog) = (TileCoord { z, x, y }, r.assets[0].as_cog().map(|c| c.as_ref()));
+            let (coord, first_cog) = (TileCoord::new(z, x, y), r.assets[0].as_cog().map(|c| c.as_ref()));
             let db = default_band_count(&r.assets);
             let st = widest_sample_type(&r.assets);
             let vector_alg = pq_stac.algorithm.as_deref().and_then(cogzilla_tiler::vector_field_algorithm);
@@ -146,7 +146,7 @@ pub(super) async fn handle_tile(
                 ).await?;
                 let grid_cog = target_grid_cog(&cogs, &tr.style);
                 if !Arc::ptr_eq(grid_cog, &cogs[0]) {
-                    tr.resample = resolve_resample(Some(engine), &pq_stac, Some(grid_cog), cogzilla_tiler::lookup_tms(tms).map_or(3857, |d| d.epsg));
+                    tr.resample = resolve_resample(Some(engine), &pq_stac, Some(grid_cog), cogzilla_tiler::lookup_tms(tms).and_then(|d| u16::try_from(d.epsg).ok()).unwrap_or(3857));
                 }
                 (tr, ct, etag)
             } else {
@@ -212,7 +212,7 @@ pub(super) async fn handle_tile(
             }
             let geotiff_nodata = resolve_geotiff_nodata(&pq_stac, first_cog);
             let (out_bytes, out_ct) = rf.finalize(
-                data, out_dim, out_dim, out_bbox, tms_def.epsg,
+                data, out_dim, out_dim, out_bbox, u16::try_from(tms_def.epsg).unwrap_or(0),
                 pq_stac.jpeg_quality, pq_stac.return_mask, geotiff_nodata.as_deref(),
             )?;
             Ok((out_bytes, out_ct, auto_etag))

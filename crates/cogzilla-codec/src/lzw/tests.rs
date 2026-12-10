@@ -23,8 +23,7 @@ fn pack_lzw_codes(codes: &[(u16, u8)]) -> Vec<u8> {
 
 #[test]
 fn full_output_allows_control_codes_and_counts_a_dictionary_phrase() {
-    let stream =
-        |codes: &[u16]| pack_lzw_codes(&codes.iter().map(|&c| (c, 9)).collect::<Vec<_>>());
+    let stream = |codes: &[u16]| pack_lzw_codes(&codes.iter().map(|&c| (c, 9)).collect::<Vec<_>>());
     let mut dec = LzwDecoder::new();
     let mut out = [0; 1];
     assert_eq!(
@@ -110,7 +109,9 @@ fn lzw_12bit_batch_long_followed_by_short_never_overflows_or_underflows() {
     let mut probe = vec![0u8; emitted + 4096];
     let mut prefix_with_eoi = codes.clone();
     prefix_with_eoi.push((257, width));
-    let prefix_len = dec.decode(&pack_lzw_codes(&prefix_with_eoi), &mut probe).unwrap();
+    let prefix_len = dec
+        .decode(&pack_lzw_codes(&prefix_with_eoi), &mut probe)
+        .unwrap();
 
     // Append the 4-code 12-bit batch: [long_code (len 36), short_code (2), short_code (2), long_code (36)]
     // Case A: out_len = prefix_len + 40 -> `c0` leaves 4 bytes, `c1` (len 2) leaves 2 bytes,
@@ -429,7 +430,10 @@ fn lzw_12bit_batch_path_matches_single_code_reference() {
 
     let stream = pack_lzw_codes(&codes);
     let expected = reference_lzw_decode_single_code(&stream, 1 << 20).unwrap();
-    assert!(expected.len() > 8000, "expected substantial 12-bit decoded stream");
+    assert!(
+        expected.len() > 8000,
+        "expected substantial 12-bit decoded stream"
+    );
 
     let mut dec = LzwDecoder::new();
     // Exact buffer size
@@ -445,7 +449,16 @@ fn lzw_12bit_batch_path_matches_single_code_reference() {
     assert_eq!(&out_large[..got_large], expected.as_slice());
 
     // Truncated output sizes right across batch boundaries
-    for trunc in [1usize, 15, 16, 39, 40, 41, expected.len() / 2, expected.len() - 1] {
+    for trunc in [
+        1usize,
+        15,
+        16,
+        39,
+        40,
+        41,
+        expected.len() / 2,
+        expected.len() - 1,
+    ] {
         let mut out_trunc = vec![0xEFu8; trunc];
         let got_trunc = dec.decode(&stream, &mut out_trunc).unwrap();
         assert_eq!(got_trunc, trunc);
@@ -503,7 +516,9 @@ fn lzw_encoder_eoi_width_bump_at_bit_width_boundaries_and_12bit() {
     let mut long_12bit = Vec::with_capacity(4500);
     let mut s = 0x1234_5678_9ABC_DEF0u64;
     for _ in 0..4500 {
-        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         long_12bit.push((s >> 56) as u8);
     }
 
@@ -538,11 +553,8 @@ mod proptests {
             // Arbitrary byte payloads (short to medium, including 9->10 boundary)
             proptest::collection::vec(any::<u8>(), 0..=512),
             // Repetitive / structured payloads that build long dictionary chains
-            (
-                proptest::collection::vec(any::<u8>(), 1..=16),
-                1usize..=64,
-            )
-                .prop_map(|(pat, reps)| {
+            (proptest::collection::vec(any::<u8>(), 1..=16), 1usize..=64,).prop_map(
+                |(pat, reps)| {
                     let mut out = Vec::with_capacity(pat.len() * reps);
                     for i in 0..reps {
                         for &b in &pat {
@@ -550,7 +562,8 @@ mod proptests {
                         }
                     }
                     out
-                }),
+                }
+            ),
             // Seeded high-entropy 12-bit-reaching payloads (2100..=2600 bytes)
             (any::<u64>(), 2100usize..=2600).prop_map(|(seed, len)| {
                 let mut x = seed;

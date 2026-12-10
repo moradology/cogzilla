@@ -12,20 +12,19 @@
 //! 2. CF `grid_mapping` structured attributes (`grid_mapping_name` + projection parameters) mapped
 //!    directly onto `cogzilla_proj::CrsModel`, with the 2 m WGS84 datum/ellipsoid gate (or
 //!    explicit `towgs84` Helmert shift) and projected coordinate linear `units` honoured.
-//! 3. Default to `EPSG:4326` (`CrsModel::Geographic`) ONLY when the store declares no CRS at all
+//! 3. Default to `EPSG:4326` (`CrsModel::WGS84`) ONLY when the store declares no CRS at all
 //!    (and coordinates look geographic when resolved via [`crate::resolve_geo`]).
 //!    A CRS that is named/present but cannot be modelled returns `ZarrError::UnsupportedCrs`
 //!    rather than silently falling back to `EPSG:4326`.
 
 use std::collections::BTreeMap;
 
-use cogzilla_proj::projjson::{extract_epsg_from_projjson, extract_params_from_projjson};
+use cogzilla_proj::wkt::{
+    CfDatumDeclaration, DeclaredCrs, DeclaredKind, DeclaredProjection, ValidateOptions,
+    resolve_cf_datum,
+};
 use cogzilla_proj::{
-    CrsModel, DeclaredCrsParams, Ellipsoid, ProjectionMethod, ProjectionSpec, SweepAxis,
-    datum::{CfDatumDeclaration, resolve_cf_datum},
-    parse_linear_unit_metres, validate_crs_params_against_epsg,
-    validate_crs_params_against_model_with_ellipsoid, validate_wkt_against_epsg,
-    validate_wkt_against_model_with_ellipsoid,
+    CrsModel, DatumBridge, Ellipsoid, LinearUnit, Projection, ProjectionMethod, ProjectionSpec, SweepAxis,
 };
 use serde_json::Value;
 
@@ -36,7 +35,7 @@ use crate::{ArrayMeta, GroupView, ZarrError};
 pub struct ZarrCrs {
     pub model: CrsModel,
     /// EPSG code when known (`Some(4326)` for default geographic or explicit EPSG).
-    pub epsg: Option<u16>,
+    pub epsg: Option<u32>,
     /// Human-readable description (e.g. `"EPSG:3857"` or `"CF:transverse_mercator"`).
     pub description: String,
 }
@@ -125,12 +124,7 @@ pub(crate) fn resolve_crs_with_units_inner(
             let crs = crs_from_cf_grid_mapping(gm_proj, attrs, x_units, y_units)?;
             let cf_ellip = explicit_cf_ellipsoid_for_validation(&crs.model, attrs);
             for (wkt_attr, wkt) in res.authorityless_wkts {
-                validate_wkt_against_model_with_ellipsoid(
-                    wkt,
-                    &crs.description,
-                    &crs.model,
-                    cf_ellip,
-                )
+                validate_wkt_against_model_with_ellipsoid(wkt, &crs.model, cf_ellip)
                 .map_err(|detail| ZarrError::UnsupportedCrs {
                     crs: crs.description.clone(),
                     detail: format!(
@@ -140,13 +134,8 @@ pub(crate) fn resolve_crs_with_units_inner(
                 })?;
             }
             for (pj_attr, pj_val) in res.authorityless_projjsons {
-                let params = extract_params_from_projjson(&pj_val);
-                validate_crs_params_against_model_with_ellipsoid(
-                    &crs.description,
-                    &crs.model,
-                    cf_ellip,
-                    &params,
-                )
+                let params = declared_from_projjson(&pj_val);
+                validate_declared_against_model(&params, &crs.model, cf_ellip)
                 .map_err(|detail| ZarrError::UnsupportedCrs {
                     crs: crs.description.clone(),
                     detail: format!(
@@ -200,7 +189,7 @@ pub(crate) fn resolve_crs_with_units_inner(
     // 3. No CRS metadata declared anywhere -> default to EPSG:4326 (matching TiTiler).
     Ok((
         ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".into(),
         },
@@ -216,12 +205,18 @@ fn finalize_epsg_crs(
     gm_attrs: Option<&BTreeMap<String, Value>>,
 ) -> Result<(), ZarrError> {
     let explicit_linear_unit = if crs.model.is_geographic()
-        || matches!(crs.model.unshifted(), CrsModel::RotatedPole(_))
+        || matches!(crs.model.projection(), Projection::RotatedPole(_))
     {
         None
-    } else if let CrsModel::Geostationary(geos) = crs.model.unshifted() {
+    } else if let Projection::Geostationary(geos) = crs.model.projection() {
         let gm_units = gm_attrs.and_then(|a| a.get("units")).and_then(Value::as_str);
-        resolve_geostationary_linear_unit(&crs.description, geos.h, x_units, y_units, gm_units)?
+        resolve_geostationary_linear_unit(
+            &crs.description,
+            geos.height_m(),
+            x_units,
+            y_units,
+            gm_units,
+        )?
     } else {
         let gm_units = gm_attrs.and_then(|a| a.get("units")).and_then(Value::as_str);
         resolve_projected_linear_unit(&crs.description, x_units, y_units, gm_units)?
@@ -229,37 +224,37 @@ fn finalize_epsg_crs(
 
     if let Some((gm_proj, gm)) = cf_gm {
         let mut cf_params = extract_params_from_cf_attrs(gm_proj, gm, explicit_linear_unit);
-        if gm_proj == "geostationary" {
-            cf_params.sweep_axis = parse_cf_geostationary_sweep(gm, &crs.description)?;
+        if gm_proj == "geostationary"
+            && let DeclaredKind::Projected(proj) = &mut cf_params.kind
+        {
+            proj.sweep_axis = parse_cf_geostationary_sweep(gm, &crs.description)?;
         }
         if let Some(code) = crs.epsg {
-            validate_crs_params_against_epsg(code, &crs.model, &cf_params).map_err(|detail| {
+            validate_declared_against_epsg(&cf_params, code, &crs.model).map_err(|detail| {
                 ZarrError::UnsupportedCrs {
                     crs: format!("EPSG:{code}"),
                     detail: format!("CF grid_mapping parameters contradict EPSG:{code}: {detail}"),
                 }
             })?;
         } else {
-            validate_crs_params_against_model_with_ellipsoid(
-                &crs.description,
-                &crs.model,
-                None,
-                &cf_params,
-            )
-            .map_err(|detail| ZarrError::UnsupportedCrs {
-                crs: crs.description.clone(),
-                detail: format!(
-                    "CF grid_mapping parameters contradict {}: {detail}",
-                    crs.description
-                ),
+            validate_declared_against_model(&cf_params, &crs.model, None).map_err(|detail| {
+                ZarrError::UnsupportedCrs {
+                    crs: crs.description.clone(),
+                    detail: format!(
+                        "CF grid_mapping parameters contradict {}: {detail}",
+                        crs.description
+                    ),
+                }
             })?;
         }
     }
 
     if let Some(target_unit) = explicit_linear_unit {
-        let current_unit = crs.model.linear_unit_metres();
-        if (target_unit - current_unit).abs() / current_unit.max(target_unit) > 1e-6 {
-            crs.model = crs.model.clone().with_linear_unit(target_unit);
+        let current_unit = crs.model.linear_unit().metres();
+        if (target_unit - current_unit).abs() / current_unit.max(target_unit) > 1e-6
+            && let Some(unit) = LinearUnit::new(target_unit)
+        {
+            crs.model = crs.model.clone().with_linear_unit(unit);
         }
     }
     Ok(())
@@ -285,21 +280,22 @@ fn crs_from_cf_grid_mapping(
         || attrs.contains_key("earth_radius")
         || attrs.contains_key("inverse_flattening")
         || attrs.contains_key("semi_minor_axis");
-    let helmert = resolve_cf_datum(
-        ellip,
-        CfDatumDeclaration {
-            horizontal_datum_name: attrs.get("horizontal_datum_name").and_then(Value::as_str),
-            reference_ellipsoid_name: attrs
-                .get("reference_ellipsoid_name")
-                .and_then(Value::as_str),
-            has_numeric_ellipsoid,
-            towgs84: towgs84_vals.as_deref(),
-        },
-    )
-    .map_err(|detail| ZarrError::UnsupportedCrs {
-        crs: format!("CF:{name}"),
-        detail,
-    })?;
+    let mut declaration = CfDatumDeclaration::default();
+    declaration.horizontal_datum_name = attrs.get("horizontal_datum_name").and_then(Value::as_str);
+    declaration.reference_ellipsoid_name = attrs
+        .get("reference_ellipsoid_name")
+        .and_then(Value::as_str);
+    declaration.has_numeric_ellipsoid = has_numeric_ellipsoid;
+    declaration.towgs84 = towgs84_vals.as_deref();
+    let helmert = match resolve_cf_datum(ellip, declaration).map_err(|e| {
+        ZarrError::UnsupportedCrs {
+            crs: format!("CF:{name}"),
+            detail: e.to_string(),
+        }
+    })? {
+        DatumBridge::Helmert(h) => Some(h),
+        _ => None,
+    };
 
     let false_easting = attr_f64(attrs, "false_easting").unwrap_or(0.0);
     let false_northing = attr_f64(attrs, "false_northing").unwrap_or(0.0);
@@ -505,13 +501,16 @@ fn crs_from_cf_grid_mapping(
     let model = ProjectionSpec {
         method,
         ellipsoid: ellip,
-        metres_per_unit,
+        unit: LinearUnit::new(metres_per_unit).ok_or_else(|| ZarrError::UnsupportedCrs {
+            crs: format!("CF:{name}"),
+            detail: format!("invalid linear unit scale {metres_per_unit}"),
+        })?,
         false_easting,
         false_northing,
     }
     .build(helmert);
 
-    if name == "latitude_longitude" && matches!(model, CrsModel::Geographic) {
+    if name == "latitude_longitude" && matches!(model, CrsModel::WGS84) {
         return Ok(ZarrCrs {
             model,
             epsg: Some(4326),
@@ -526,7 +525,7 @@ fn crs_from_cf_grid_mapping(
     })
 }
 
-fn resolve_epsg(code: u16) -> Result<ZarrCrs, ZarrError> {
+fn resolve_epsg(code: u32) -> Result<ZarrCrs, ZarrError> {
     let model = CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
         crs: format!("EPSG:{code}"),
         detail: e.to_string(),
@@ -538,6 +537,7 @@ fn resolve_epsg(code: u16) -> Result<ZarrCrs, ZarrError> {
     })
 }
 
+#[allow(clippy::large_enum_variant)]
 enum WktOrProjJsonOutcome {
     Found(ZarrCrs),
     HardErr(ZarrError),
@@ -729,8 +729,8 @@ fn resolve_projected_linear_unit(
         let Some(raw) = u.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
-        parse_linear_unit_metres(raw)
-            .map(Some)
+        LinearUnit::from_name(raw)
+            .map(|u| Some(u.metres()))
             .ok_or_else(|| ZarrError::UnsupportedCrs {
                 crs: crs_label.to_string(),
                 detail: format!("unsupported projected coordinate linear units {raw:?}"),
@@ -769,7 +769,7 @@ fn resolve_geostationary_linear_unit(
         };
         match raw.to_ascii_lowercase().as_str() {
             "rad" | "radian" | "radians" => Ok(Some(height_m)),
-            _ => parse_linear_unit_metres(raw).map(Some).ok_or_else(|| {
+            _ => LinearUnit::from_name(raw).map(|u| Some(u.metres())).ok_or_else(|| {
                 ZarrError::UnsupportedCrs {
                     crs: crs_label.to_string(),
                     detail: format!("unsupported geostationary coordinate units {raw:?}"),
@@ -812,24 +812,25 @@ fn extract_params_from_cf_attrs(
     gm_proj: &str,
     attrs: &BTreeMap<String, Value>,
     explicit_linear_unit_m: Option<f64>,
-) -> DeclaredCrsParams {
-    let mut out = DeclaredCrsParams::default();
+) -> DeclaredCrs {
+    let mut out = DeclaredCrs::default();
+    let mut proj = DeclaredProjection::default();
+    let projected = gm_proj != "latitude_longitude" && gm_proj != "rotated_latitude_longitude";
     if gm_proj == "latitude_longitude" {
-        out.is_geographic = Some(true);
-    } else if gm_proj != "rotated_latitude_longitude" {
-        out.is_geographic = Some(false);
+        out.kind = DeclaredKind::Geographic;
+    } else if projected {
         let method_label = match gm_proj {
             "stereographic" => "oblique_stereographic",
             other => other,
         };
-        out.projection_method = Some(method_label.to_string());
+        proj.method = Some(method_label.to_string());
     }
 
-    out.datum_name = attrs
+    out.datum.name = attrs
         .get("horizontal_datum_name")
         .and_then(Value::as_str)
         .map(String::from);
-    out.ellipsoid_name = attrs
+    out.datum.ellipsoid_name = attrs
         .get("reference_ellipsoid_name")
         .and_then(Value::as_str)
         .map(String::from);
@@ -838,38 +839,43 @@ fn extract_params_from_cf_attrs(
     let earth_radius = attr_f64(attrs, "earth_radius").filter(|v| v.is_finite());
     if let Some(a) = semi_major.or(earth_radius) {
         if let Some(rf) = attr_f64(attrs, "inverse_flattening").filter(|v| v.is_finite()) {
-            out.ellipsoid = Some((a, rf));
+            out.datum.ellipsoid = Some((a, rf));
         } else if let Some(b) = attr_f64(attrs, "semi_minor_axis").filter(|v| v.is_finite()) {
             let rf = if (a - b).abs() < 1e-9 {
                 0.0
             } else {
                 a / (a - b)
             };
-            out.ellipsoid = Some((a, rf));
+            out.datum.ellipsoid = Some((a, rf));
         } else if semi_major.is_none() && earth_radius.is_some() {
-            out.ellipsoid = Some((a, 0.0));
+            out.datum.ellipsoid = Some((a, 0.0));
         }
     }
 
     let towgs = attr_f64_list(attrs, "towgs84");
     if towgs.len() >= 3 && towgs[..3].iter().all(|v| v.is_finite()) {
-        out.towgs84_xyz = Some((towgs[0], towgs[1], towgs[2]));
+        // Missing rotation / scale terms are zero (a 3-parameter shift).
+        let mut t = [0.0; 7];
+        for (dst, src) in t.iter_mut().zip(towgs.iter().take(7)) {
+            *dst = if src.is_finite() { *src } else { 0.0 };
+        }
+        out.datum.towgs84 = Some(t);
     }
 
-    out.prime_meridian_deg =
+    out.datum.prime_meridian_deg =
         attr_f64(attrs, "longitude_of_prime_meridian").filter(|v| v.is_finite());
 
-    if out.is_geographic == Some(false) {
-        out.lon0_deg = attr_f64(attrs, "longitude_of_central_meridian")
+    if projected {
+        proj.lon0_deg = attr_f64(attrs, "longitude_of_central_meridian")
             .or_else(|| attr_f64(attrs, "straight_vertical_longitude_from_pole"))
             .or_else(|| attr_f64(attrs, "longitude_of_projection_origin"))
             .or_else(|| attr_f64(attrs, "longitude_of_projection_center"))
             .or_else(|| attr_f64(attrs, "longitude_of_center"))
             .filter(|v| v.is_finite());
-        out.lat0_deg = attr_f64(attrs, "latitude_of_projection_origin")
+        proj.lat0_deg = attr_f64(attrs, "latitude_of_projection_origin")
             .or_else(|| attr_f64(attrs, "latitude_of_center"))
             .filter(|v| v.is_finite());
-        out.k0 = attr_f64(attrs, "scale_factor_at_central_meridian")
+        proj.k0 = attr_f64(attrs, "scale_factor_at_central_meridian")
             .or_else(|| attr_f64(attrs, "scale_factor_at_projection_origin"))
             .or_else(|| attr_f64(attrs, "scale_factor"))
             .filter(|v| v.is_finite());
@@ -877,26 +883,27 @@ fn extract_params_from_cf_attrs(
         if let Some(&p1) = parallels.first()
             && p1.is_finite()
         {
-            out.std_parallel_1_deg = Some(p1);
+            proj.std_parallel_1_deg = Some(p1);
         }
         if let Some(&p2) = parallels.get(1)
             && p2.is_finite()
         {
-            out.std_parallel_2_deg = Some(p2);
+            proj.std_parallel_2_deg = Some(p2);
         }
         if let Some(u) = explicit_linear_unit_m {
             if let Some(fe) = attr_f64(attrs, "false_easting").filter(|v| v.is_finite()) {
-                out.false_easting_m = Some(fe * u);
+                proj.false_easting_m = Some(fe * u);
             }
             if let Some(fn_) = attr_f64(attrs, "false_northing").filter(|v| v.is_finite()) {
-                out.false_northing_m = Some(fn_ * u);
+                proj.false_northing_m = Some(fn_ * u);
             }
         }
         if gm_proj == "geostationary" {
-            out.satellite_height_m =
+            proj.satellite_height_m =
                 attr_f64(attrs, "perspective_point_height").filter(|v| v.is_finite());
-            out.sweep_axis = parse_cf_geostationary_sweep(attrs, gm_proj).ok().flatten();
+            proj.sweep_axis = parse_cf_geostationary_sweep(attrs, gm_proj).ok().flatten();
         }
+        out.kind = DeclaredKind::Projected(proj);
     }
 
     out
@@ -936,15 +943,39 @@ fn parse_cf_geostationary_sweep(
     Ok(from_sweep.or(from_fixed))
 }
 
+/// Classify a `CrsModel::from_wkt` failure: syntax errors, parameter contradictions, and
+/// understood-but-unsupported CRSes are hard errors; anything else (typically WKT without an
+/// authority code that no other attribute can resolve) is soft.
+fn wkt_hard_error(attr: &str, wkt: &str, err: &cogzilla_proj::CrsError) -> Option<ZarrError> {
+    use cogzilla_proj::CrsError;
+    let detail = match err {
+        CrsError::Mismatch(_) | CrsError::WktLimitExceeded { .. } => format!("{attr}: {err}"),
+        CrsError::Unsupported { reason } => format!("{attr}: {reason}"),
+        CrsError::Invalid { reason, .. }
+            if reason.contains("contradict") || reason.contains("conflicting") =>
+        {
+            format!("{attr}: {reason}")
+        }
+        CrsError::Invalid { reason, .. } if DeclaredCrs::from_wkt(wkt).is_err() => {
+            format!("{attr}: invalid WKT syntax: {reason}")
+        }
+        _ => return None,
+    };
+    Some(ZarrError::UnsupportedCrs {
+        crs: crs_snippet(wkt),
+        detail,
+    })
+}
+
 fn crs_snippet(s: &str) -> String {
     s.chars().take(80).collect()
 }
 
-fn parse_epsg_code_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
+fn parse_epsg_code_value(attr: &str, val: &Value) -> Result<u32, ZarrError> {
     match val {
         Value::Number(n) => {
             if let Some(u) = n.as_u64()
-                && let Ok(code) = u16::try_from(u)
+                && let Ok(code) = u32::try_from(u)
                 && code > 0
             {
                 return Ok(code);
@@ -957,7 +988,7 @@ fn parse_epsg_code_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
         Value::String(s) => {
             let trimmed = s.trim();
             if let Some(code) = trimmed
-                .parse::<u16>()
+                .parse::<u32>()
                 .ok()
                 .filter(|&c| c > 0)
                 .or_else(|| parse_epsg_str(trimmed))
@@ -978,7 +1009,7 @@ fn parse_epsg_code_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
     }
 }
 
-fn parse_proj_code_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
+fn parse_proj_code_value(attr: &str, val: &Value) -> Result<u32, ZarrError> {
     match val {
         Value::String(s) => {
             if let Some(code) = parse_epsg_str(s) {
@@ -996,7 +1027,7 @@ fn parse_proj_code_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
     }
 }
 
-fn parse_crs_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
+fn parse_crs_attr_value(attr: &str, val: &Value) -> Result<u32, ZarrError> {
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
@@ -1005,29 +1036,17 @@ fn parse_crs_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
             }
             if !trimmed.is_empty() {
                 match CrsModel::from_wkt(trimmed) {
-                    Ok((model, code))
-                        if code != 0 && !matches!(model, CrsModel::Mollweide(_)) =>
+                    Ok((model, Some(code)))
+                        if !matches!(model.projection(), Projection::Mollweide(_)) =>
                     {
                         return Ok(code);
                     }
                     Ok(_) => {}
-                    Err(cogzilla_proj::ProjError::InvalidCrsString { reason, .. })
-                        if reason.contains("contradict")
-                            || reason.contains("conflicting")
-                            || reason.contains("invalid WKT syntax") =>
-                    {
-                        return Err(ZarrError::UnsupportedCrs {
-                            crs: crs_snippet(trimmed),
-                            detail: format!("{attr}: {reason}"),
-                        });
+                    Err(e) => {
+                        if let Some(err) = wkt_hard_error(attr, trimmed, &e) {
+                            return Err(err);
+                        }
                     }
-                    Err(cogzilla_proj::ProjError::UnsupportedCrs { reason, .. }) => {
-                        return Err(ZarrError::UnsupportedCrs {
-                            crs: crs_snippet(trimmed),
-                            detail: format!("{attr}: {reason}"),
-                        });
-                    }
-                    Err(_) => {}
                 }
             }
             Err(ZarrError::UnsupportedCrs {
@@ -1038,7 +1057,7 @@ fn parse_crs_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
             })
         }
         Value::Object(_) => {
-            let code = extract_epsg_from_projjson(val).ok_or_else(|| ZarrError::UnsupportedCrs {
+            let code = epsg_from_projjson(val).ok_or_else(|| ZarrError::UnsupportedCrs {
                 crs: attr.to_string(),
                 detail: format!(
                     "unsupported {attr} attribute: PROJJSON object has no recognized EPSG identifier"
@@ -1068,7 +1087,8 @@ fn parse_wkt_attr_outcome(attr: &str, val: &Value) -> WktOrProjJsonOutcome {
             }
             match CrsModel::from_wkt(trimmed) {
                 Ok((model, code)) => {
-                    if code != 0 && !matches!(model, CrsModel::Mollweide(_)) {
+                    let code = code.unwrap_or(0);
+                    if code != 0 && !matches!(model.projection(), Projection::Mollweide(_)) {
                         WktOrProjJsonOutcome::Found(ZarrCrs {
                             model,
                             epsg: Some(code),
@@ -1087,26 +1107,15 @@ fn parse_wkt_attr_outcome(attr: &str, val: &Value) -> WktOrProjJsonOutcome {
                         })
                     }
                 }
-                Err(cogzilla_proj::ProjError::InvalidCrsString { reason, .. })
-                    if reason.contains("contradict")
-                        || reason.contains("conflicting")
-                        || reason.contains("invalid WKT syntax") =>
-                {
-                    WktOrProjJsonOutcome::HardErr(ZarrError::UnsupportedCrs {
+                Err(e) => match wkt_hard_error(attr, trimmed, &e) {
+                    Some(err) => WktOrProjJsonOutcome::HardErr(err),
+                    None => WktOrProjJsonOutcome::SoftErr(ZarrError::UnsupportedCrs {
                         crs: crs_snippet(trimmed),
-                        detail: format!("{attr}: {reason}"),
-                    })
-                }
-                Err(cogzilla_proj::ProjError::UnsupportedCrs { reason, .. }) => {
-                    WktOrProjJsonOutcome::HardErr(ZarrError::UnsupportedCrs {
-                        crs: crs_snippet(trimmed),
-                        detail: format!("{attr}: {reason}"),
-                    })
-                }
-                Err(_) => WktOrProjJsonOutcome::SoftErr(ZarrError::UnsupportedCrs {
-                    crs: crs_snippet(trimmed),
-                    detail: format!("{attr} WKT CRS has no recognized trailing EPSG authority code"),
-                }),
+                        detail: format!(
+                            "{attr} WKT CRS has no recognized trailing EPSG authority code"
+                        ),
+                    }),
+                },
             }
         }
         _ => WktOrProjJsonOutcome::SoftErr(ZarrError::UnsupportedCrs {
@@ -1139,7 +1148,7 @@ fn parse_projjson_attr_outcome(attr: &str, val: &Value) -> WktOrProjJsonOutcome 
             });
         }
     };
-    let Some(code) = extract_epsg_from_projjson(obj_val) else {
+    let Some(code) = epsg_from_projjson(obj_val) else {
         return WktOrProjJsonOutcome::SoftErr(ZarrError::UnsupportedCrs {
             crs: attr.to_string(),
             detail: format!("{attr} PROJJSON has no recognized EPSG identifier"),
@@ -1154,12 +1163,12 @@ fn parse_projjson_attr_outcome(attr: &str, val: &Value) -> WktOrProjJsonOutcome 
     }
 }
 
-fn validate_projjson_against_epsg(attr: &str, val: &Value, code: u16) -> Result<(), ZarrError> {
+fn validate_projjson_against_epsg(attr: &str, val: &Value, code: u32) -> Result<(), ZarrError> {
     let Ok(model) = CrsModel::from_epsg(code) else {
         return Ok(());
     };
-    let params = extract_params_from_projjson(val);
-    validate_crs_params_against_epsg(code, &model, &params).map_err(|detail| {
+    let params = declared_from_projjson(val);
+    validate_declared_against_epsg(&params, code, &model).map_err(|detail| {
         ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{code}"),
             detail: format!("{attr}: PROJJSON parameters contradict EPSG:{code}: {detail}"),
@@ -1167,16 +1176,66 @@ fn validate_projjson_against_epsg(attr: &str, val: &Value, code: u16) -> Result<
     })
 }
 
-fn parse_epsg_str(s: &str) -> Option<u16> {
+fn parse_epsg_str(s: &str) -> Option<u32> {
     let trimmed = s.trim();
     if trimmed.len() < 5 || !trimmed.is_char_boundary(5) || !trimmed[..5].eq_ignore_ascii_case("epsg:") {
         return None;
     }
-    trimmed[5..].trim().parse::<u16>().ok().filter(|&c| c > 0)
+    trimmed[5..].trim().parse::<u32>().ok().filter(|&c| c > 0)
 }
 
 /// Re-export canonical WKT EPSG extraction from `cogzilla-proj`.
-pub use cogzilla_proj::extract_epsg_from_wkt;
+pub use cogzilla_proj::wkt::extract_epsg as extract_epsg_from_wkt;
+
+/// Declared parameters of a PROJJSON CRS (empty for a non-object value).
+fn declared_from_projjson(val: &Value) -> DeclaredCrs {
+    DeclaredCrs::from_projjson(val).unwrap_or_default()
+}
+
+/// Top-level EPSG identifier of a PROJJSON CRS.
+fn epsg_from_projjson(val: &Value) -> Option<u32> {
+    DeclaredCrs::from_projjson(val).ok().and_then(|d| d.epsg)
+}
+
+/// Check declared parameters against `EPSG:<code>` and its resolved model.
+fn validate_declared_against_epsg(
+    declared: &DeclaredCrs,
+    code: u32,
+    model: &CrsModel,
+) -> Result<(), String> {
+    declared
+        .validate_against_with(model, &ValidateOptions::new().with_epsg(code))
+        .map_err(|e| e.to_string())
+}
+
+/// Check declared parameters against a resolved model (optionally pinning the ellipsoid).
+fn validate_declared_against_model(
+    declared: &DeclaredCrs,
+    model: &CrsModel,
+    ellipsoid: Option<Ellipsoid>,
+) -> Result<(), String> {
+    let opts = match ellipsoid {
+        Some(e) => ValidateOptions::new().with_ellipsoid(e),
+        None => ValidateOptions::new(),
+    };
+    declared.validate_against_with(model, &opts).map_err(|e| e.to_string())
+}
+
+/// Parse a WKT1/WKT2 CRS and check its declared parameters against `EPSG:<code>`.
+fn validate_wkt_against_epsg(wkt: &str, code: u32, model: &CrsModel) -> Result<(), String> {
+    let declared = DeclaredCrs::from_wkt(wkt).map_err(|e| e.to_string())?;
+    validate_declared_against_epsg(&declared, code, model)
+}
+
+/// Parse a WKT1/WKT2 CRS and check its declared parameters against a resolved model.
+fn validate_wkt_against_model_with_ellipsoid(
+    wkt: &str,
+    model: &CrsModel,
+    ellipsoid: Option<Ellipsoid>,
+) -> Result<(), String> {
+    let declared = DeclaredCrs::from_wkt(wkt).map_err(|e| e.to_string())?;
+    validate_declared_against_model(&declared, model, ellipsoid)
+}
 
 fn parse_cf_ellipsoid(attrs: &BTreeMap<String, Value>) -> Ellipsoid {
     let semi_major = attr_f64(attrs, "semi_major_axis");
@@ -1205,7 +1264,7 @@ fn explicit_cf_ellipsoid_for_validation(
     model: &CrsModel,
     attrs: &BTreeMap<String, Value>,
 ) -> Option<Ellipsoid> {
-    if matches!(model.unshifted(), CrsModel::Epsg3857) {
+    if matches!(model.projection(), Projection::WebMercator) {
         return None;
     }
     if attrs.contains_key("semi_major_axis")

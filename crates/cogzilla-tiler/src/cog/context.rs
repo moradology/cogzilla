@@ -187,13 +187,13 @@ impl<S: CogBlockStore> TilerContext<S> {
             && let Some(b1) = req.style.direct_band_indices()
         {
             let kind = cog.index.full_res().sample_type;
-            let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(req.tile);
+            let [minx, miny, maxx, maxy] = cogzilla_proj::tile_bounds_3857(req.tile).to_array();
             let bytes = Box::pin(crate::exact_f64::render_exact_f64_array_with_ortho(
                 self,
                 cog,
                 &crate::exact_f64::ExactF64RenderRequest {
                     bbox: [minx, miny, maxx, maxy],
-                    dst_crs: &CrsModel::Epsg3857,
+                    dst_crs: &CrsModel::WEB_MERCATOR,
                     native_preview: false,
                     width: N as u32,
                     height: N as u32,
@@ -302,7 +302,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     ) -> Result<Option<(Arc<CrsModel>, usize, CoordPlan<N>)>, TilerError> {
         let crs = self.get_or_build_crs_arc(cog)?;
         if let Some(resolved_rpc) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
-            let (target_rx, target_ry) = CrsModel::Geographic.target_resolution_for_tile(tile, N as u32);
+            let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&CrsModel::WGS84, tile, N as u32);
             let ifd_idx =
                 crate::ortho::select_rpc_ifd(&cog.index, &resolved_rpc.model, target_rx, target_ry);
             let full = cog.index.full_res();
@@ -317,7 +317,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 ifd_h: ifd.height,
             };
             let plan = if let Some(ref dem_url) = ortho.dem_url {
-                let (mx0, my0, mx1, my1) = tile_bounds_3857(tile);
+                let [mx0, my0, mx1, my1] = tile_bounds_3857(tile).to_array();
                 let (w, s) = cogzilla_proj::mercator_to_lonlat_deg(mx0, my0);
                 let (e, n) = cogzilla_proj::mercator_to_lonlat_deg(mx1, my1);
                 let dem = crate::ortho::prefetch_dem_for_wgs84_bounds(
@@ -334,7 +334,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             };
             return Ok(plan.map(|p| (crs, ifd_idx, p)));
         }
-        let (target_rx, target_ry) = crs.target_resolution_for_tile(tile, N as u32);
+        let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
         let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
         let ifd = &cog.index.ifds[ifd_idx];
         let plan = CoordPlan::<N>::build(
@@ -375,7 +375,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             (ifd_idx, plan, alpha_idx)
         } else {
             let crs = self.get_or_build_crs_arc(cog)?;
-            let (target_rx, target_ry) = crs.target_resolution_for_tile(tile, N as u32);
+            let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
             let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
             let ifd = &cog.index.ifds[ifd_idx];
             let Some(alpha_idx) =
@@ -545,7 +545,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     ),
                     _ => continue,
                 };
-                let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, req.tile_size);
+                let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&crs, req.tile, req.tile_size);
                 let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
                 let ifd = &cog.index.ifds[ifd_idx];
                 if cogzilla_codec::alpha_channel_index(

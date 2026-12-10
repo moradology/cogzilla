@@ -4,10 +4,8 @@ use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
 use crate::stac::multi_asset::le_bytes_to_f32_vec;
 use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, LuptonParams,
-    OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
-};
+use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, LuptonParams, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr};
+use crate::ExprProgram;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::ComplexMode;
 #[cfg(feature = "zonal")]
@@ -176,7 +174,7 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
         rescale_min: [0.0; 3],
         rescale_max: [100.0; 3],
     };
-    let req = base_req(bounds, &CrsModel::Geographic, 4, 4, &rgb, &ortho);
+    let req = base_req(bounds, wgs84_ref(), 4, 4, &rgb, &ortho);
     let raw = render_multi_asset_bbox_with_ortho(&ctx, &cogs, &[2, 2, 1], &req)
         .await
         .unwrap();
@@ -242,7 +240,7 @@ async fn render_mixed_raster_dimension_clamping_poly_budget_and_validation_error
     };
 
     // 0x0 clamps to 1x1
-    let req_zero = base_req(bounds, &CrsModel::Geographic, 0, 0, &style, &ortho);
+    let req_zero = base_req(bounds, wgs84_ref(), 0, 0, &style, &ortho);
     let raw_1x1 = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req_zero, None)
         .await
         .unwrap();
@@ -336,7 +334,7 @@ async fn render_mixed_raster_all_cog_dem_and_exact_f64_fast_paths() {
         colormap: ColormapName::Grayscale,
         math: None,
     };
-    let req_dem = base_req(bounds, &CrsModel::Geographic, 6, 6, &dem_style, &ortho);
+    let req_dem = base_req(bounds, wgs84_ref(), 6, 6, &dem_style, &ortho);
     let slope_raw =
         render_mixed_raster_bbox_with_ortho(&ctx, &dem_assets, &req_dem, Some(&[2]))
             .await
@@ -377,7 +375,7 @@ async fn render_mixed_raster_all_cog_dem_and_exact_f64_fast_paths() {
     };
     let req_f64 = BboxRenderRequest {
         format: OutputFormat::RawF64,
-        ..base_req(bounds, &CrsModel::Geographic, 4, 4, &sb_style, &ortho)
+        ..base_req(bounds, wgs84_ref(), 4, 4, &sb_style, &ortho)
     };
     let raw_f64 = render_mixed_raster_bbox_with_ortho(&ctx, &f64_assets, &req_f64, None)
         .await
@@ -425,7 +423,7 @@ async fn render_mixed_raster_native_preview_target_grid_and_single_asset() {
     };
     let req = BboxRenderRequest {
         native_preview: true,
-        ..base_req([50.0, 50.0, 60.0, 60.0], &CrsModel::Geographic, 4, 4, &sb2, &ortho)
+        ..base_req([50.0, 50.0, 60.0, 60.0], wgs84_ref(), 4, 4, &sb2, &ortho)
     };
     let raw = render_mixed_raster_bbox_with_ortho(&ctx, &[a1.clone(), a2.clone()], &req, None)
         .await
@@ -503,7 +501,7 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
         format: OutputFormat::Png,
         nodata_override: Some(99.0),
         return_mask: true,
-        ..base_req(bounds, &CrsModel::Geographic, 4, 4, &sb_gray, &ortho)
+        ..base_req(bounds, wgs84_ref(), 4, 4, &sb_gray, &ortho)
     };
     let png_gray = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req_gray, None)
         .await
@@ -552,7 +550,7 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
     };
     let req_rgb = BboxRenderRequest {
         format: OutputFormat::Png,
-        ..base_req(bounds, &CrsModel::Geographic, 4, 4, &rgb, &ortho)
+        ..base_req(bounds, wgs84_ref(), 4, 4, &rgb, &ortho)
     };
     let png_plain = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req_rgb, None)
         .await
@@ -578,7 +576,7 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
     let ndvi_raw = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &base_req(bounds, &CrsModel::Geographic, 4, 4, &ndvi, &ortho),
+        &base_req(bounds, wgs84_ref(), 4, 4, &ndvi, &ortho),
         None,
     )
     .await
@@ -635,7 +633,7 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
     let mb_raw = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &base_req(bounds, &CrsModel::Geographic, 4, 4, &mb, &ortho),
+        &base_req(bounds, wgs84_ref(), 4, 4, &mb, &ortho),
         None,
     )
     .await
@@ -660,7 +658,7 @@ async fn render_mixed_raster_unscale_and_direct_lookup_custom_lut() {
         rescale: (0.0, 100.0),
         colormap: ColormapName::Grayscale,
     };
-    let req = base_req(bounds, &CrsModel::Geographic, 4, 4, &sb, &ortho);
+    let req = base_req(bounds, wgs84_ref(), 4, 4, &sb, &ortho);
 
     // unscale=false -> raw value 5.0
     let raw_no = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req, None).await.unwrap();
@@ -677,14 +675,16 @@ async fn render_mixed_raster_unscale_and_direct_lookup_custom_lut() {
     .unwrap();
     assert!(le_bytes_to_f32_vec(&raw_yes, 16).iter().all(|&v| (v - 20.0).abs() < 1e-4));
 
-    // Direct-lookup CustomColormap with unscale=true vs unscale=false produces distinct PNGs
+    // Direct-lookup CustomColormapLookup with unscale=true vs unscale=false produces distinct PNGs
     // (raw 5 -> red [255,0,0,255], unscaled 20 -> green [0,255,0,255])
-    let lut = CustomColormap::from_json_str(
+    let lut = CustomColormapLookup::from_json(
         r#"{"5": [255, 0, 0, 255], "20": [0, 255, 0, 255]}"#,
-        false,
+        cogzilla_kernel::colormap::JsonKind::Auto,
+        cogzilla_kernel::ColormapKeys::Raw,
     )
+    .unwrap()
     .unwrap();
-    assert!(lut.uses_direct_lookup());
+    assert_eq!(lut.keys(), cogzilla_kernel::ColormapKeys::Raw);
     let png_raw_lut = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
@@ -738,7 +738,7 @@ async fn render_mixed_raster_pansharpen_cog_path() {
         rescale_min: [0.0; 3],
         rescale_max: [100.0; 3],
     };
-    let req = base_req(bounds, &CrsModel::Geographic, 8, 8, &pan_style, &ortho);
+    let req = base_req(bounds, wgs84_ref(), 8, 8, &pan_style, &ortho);
     let png = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
@@ -777,7 +777,7 @@ async fn render_mixed_raster_speckle_halo_post_to_db_and_poly_mask() {
         rescale_max: [200.0; 3],
         colormap: ColormapName::Grayscale,
     };
-    let req = base_req([1.0, 1.0, 7.0, 7.0], &CrsModel::Geographic, 4, 4, &sp_lin, &ortho);
+    let req = base_req([1.0, 1.0, 7.0, 7.0], wgs84_ref(), 4, 4, &sp_lin, &ortho);
     let raw_lin = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req, None)
         .await
         .unwrap();
@@ -871,7 +871,7 @@ async fn render_mixed_raster_complex_and_complex_coherence_with_poly_mask() {
             rescale: (0.0, 30.0),
             colormap: ColormapName::Grayscale,
         };
-        let req = base_req(bounds, &CrsModel::Geographic, 4, 4, &style, &ortho);
+        let req = base_req(bounds, wgs84_ref(), 4, 4, &style, &ortho);
         let raw = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req, None)
             .await
             .unwrap();
@@ -891,7 +891,7 @@ async fn render_mixed_raster_complex_and_complex_coherence_with_poly_mask() {
         colormap: ColormapName::Viridis,
     };
     let req_coh =
-        base_req([1.0, 1.0, 7.0, 7.0], &CrsModel::Geographic, 4, 4, &coh_style, &ortho);
+        base_req([1.0, 1.0, 7.0, 7.0], wgs84_ref(), 4, 4, &coh_style, &ortho);
     let raw_coh = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req_coh, None)
         .await
         .unwrap();
@@ -956,7 +956,7 @@ async fn render_mixed_raster_expr_vm_rgb_multi_footprint_masks_and_focal_halo() 
     let raw_const = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &base_req(bbox, &CrsModel::Geographic, 6, 2, &vm_const, &ortho),
+        &base_req(bbox, wgs84_ref(), 6, 2, &vm_const, &ortho),
         None,
     )
     .await
@@ -976,7 +976,7 @@ async fn render_mixed_raster_expr_vm_rgb_multi_footprint_masks_and_focal_halo() 
     let raw_where = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &base_req(bbox, &CrsModel::Geographic, 6, 2, &vm_where, &ortho),
+        &base_req(bbox, wgs84_ref(), 6, 2, &vm_where, &ortho),
         None,
     )
     .await
@@ -1000,7 +1000,7 @@ async fn render_mixed_raster_expr_vm_rgb_multi_footprint_masks_and_focal_halo() 
     let raw_rgb = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &base_req(bbox, &CrsModel::Geographic, 6, 2, &expr_rgb, &ortho),
+        &base_req(bbox, wgs84_ref(), 6, 2, &expr_rgb, &ortho),
         None,
     )
     .await
@@ -1029,7 +1029,7 @@ async fn render_mixed_raster_expr_vm_rgb_multi_footprint_masks_and_focal_halo() 
         &assets,
         &BboxRenderRequest {
             poly_mask: Some(&pm),
-            ..base_req(inner_bbox, &CrsModel::Geographic, 4, 4, &vm_halo, &ortho)
+            ..base_req(inner_bbox, wgs84_ref(), 4, 4, &vm_halo, &ortho)
         },
         None,
     )
@@ -1051,7 +1051,7 @@ async fn render_mixed_raster_expr_vm_rgb_multi_footprint_masks_and_focal_halo() 
     let raw_rgb_halo = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &base_req(inner_bbox, &CrsModel::Geographic, 4, 4, &rgb_halo, &ortho),
+        &base_req(inner_bbox, wgs84_ref(), 4, 4, &rgb_halo, &ortho),
         None,
     )
     .await
@@ -1069,7 +1069,7 @@ async fn render_mixed_raster_expr_vm_rgb_multi_footprint_masks_and_focal_halo() 
     let raw_multi_halo = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &base_req(inner_bbox, &CrsModel::Geographic, 4, 4, &multi_halo, &ortho),
+        &base_req(inner_bbox, wgs84_ref(), 4, 4, &multi_halo, &ortho),
         None,
     )
     .await
@@ -1124,7 +1124,7 @@ async fn render_mixed_raster_zarr_dem_halo_native_preview_and_pansharpen_error()
         colormap: ColormapName::Grayscale,
         math: None,
     };
-    let req_dem = base_req(bounds, &CrsModel::Geographic, 4, 4, &dem_style, &ortho);
+    let req_dem = base_req(bounds, wgs84_ref(), 4, 4, &dem_style, &ortho);
     let raw_slope = render_mixed_raster_bbox_with_ortho(
         &ctx,
         std::slice::from_ref(&zarr_asset),
@@ -1163,7 +1163,7 @@ async fn render_mixed_raster_zarr_dem_halo_native_preview_and_pansharpen_error()
         std::slice::from_ref(&zarr_asset),
         &BboxRenderRequest {
             native_preview: true,
-            ..base_req([50.0, 50.0, 60.0, 60.0], &CrsModel::Geographic, 4, 4, &sb, &ortho)
+            ..base_req([50.0, 50.0, 60.0, 60.0], wgs84_ref(), 4, 4, &sb, &ortho)
         },
         None,
     )
@@ -1184,7 +1184,7 @@ async fn render_mixed_raster_zarr_dem_halo_native_preview_and_pansharpen_error()
     let err = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &[cog_asset, zarr_asset],
-        &base_req(bounds, &CrsModel::Geographic, 4, 4, &pan, &ortho),
+        &base_req(bounds, wgs84_ref(), 4, 4, &pan, &ortho),
         None,
     )
     .await
@@ -1193,4 +1193,9 @@ async fn render_mixed_raster_zarr_dem_halo_native_preview_and_pansharpen_error()
         matches!(&err, TilerError::BadRequest(msg) if msg.contains("pansharpen algorithm requires COG assets")),
         "expected pansharpen COG-only BadRequest, got {err:?}"
     );
+}
+
+fn wgs84_ref() -> &'static CrsModel {
+    static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
+    W.get_or_init(|| CrsModel::WGS84)
 }

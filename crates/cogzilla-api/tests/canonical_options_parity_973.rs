@@ -227,9 +227,11 @@ fn canonical_resample_mode_roundtrip_aliases_case_whitespace_and_rejections() {
 fn canonical_colormap_name_roundtrip_aliases_case_whitespace_and_rejections() {
     assert!(!COLORMAP_CATALOG_NAMES.is_empty());
 
-    // Every catalog entry round-trips identically through as_str(), Display, from_str_opt, and FromStr.
-    for (idx, &canonical) in COLORMAP_CATALOG_NAMES.iter().enumerate() {
-        let cm = ColormapName::Catalog(u16::try_from(idx).expect("catalog index fits u16"));
+    // Every catalog entry round-trips identically through FromStr, as_str(), and Display.
+    for &canonical in COLORMAP_CATALOG_NAMES {
+        let cm: ColormapName = canonical
+            .parse()
+            .unwrap_or_else(|e| panic!("canonical catalog parse '{canonical}': {e}"));
         assert_eq!(cm.as_str(), canonical);
         assert_eq!(cm.to_string(), canonical);
         assert_eq!(
@@ -237,20 +239,10 @@ fn canonical_colormap_name_roundtrip_aliases_case_whitespace_and_rejections() {
             Some(cm),
             "canonical catalog round-trip '{canonical}'"
         );
-        assert_eq!(
-            ColormapName::from_str_opt(canonical),
-            Some(cm),
-            "from_str_opt '{canonical}'"
-        );
     }
 
-    // Exhaustive variant guard for ColormapName.
-    for cm in [ColormapName::Grayscale, ColormapName::Viridis] {
-        match cm {
-            ColormapName::Grayscale => assert_eq!(cm.as_str(), "grayscale"),
-            ColormapName::Catalog(_) => assert_eq!(cm.as_str(), "viridis"),
-        }
-    }
+    assert_eq!(ColormapName::Grayscale.as_str(), "grayscale");
+    assert_eq!(ColormapName::Viridis.as_str(), "viridis");
 
     // Named constants + documented aliases.
     let gray_catalog = "gray".parse::<ColormapName>().expect("gray catalog entry");

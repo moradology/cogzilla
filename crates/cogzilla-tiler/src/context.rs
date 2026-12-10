@@ -1252,15 +1252,16 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
         let mut cache_as = Some(generation);
         let crs = Arc::new(if !cog.index.has_geo_transform() && cog.index.rpc.is_some() {
-            CrsModel::Geographic
+            CrsModel::WGS84
         } else {
             let gk = &cog.index.geo_keys;
-            let model = CrsModel::from_geo_keys(gk)?;
+            let model = gk.to_crs_model()?;
             if self.shift_grids.is_empty() {
                 model
             } else {
                 // A model built before its network grid arrived must not stick (#789).
-                let footprint = crate::shift_grid::dataset_lonlat_box(&cog.index, model.unshifted(), 0.0);
+                let own_datum = crate::shift_grid::own_datum_model(&model);
+                let footprint = crate::shift_grid::dataset_lonlat_box(&cog.index, &own_datum, 0.0);
                 let (model, generation) = self.shift_grids.attach_prepared(model, gk, cog.id, footprint)?;
                 cache_as = generation;
                 model
@@ -1288,6 +1289,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                 full.width,
                 full.height,
             )
+            .to_unwrapped_bounds()
+            .to_array()
         }))
     }
 }

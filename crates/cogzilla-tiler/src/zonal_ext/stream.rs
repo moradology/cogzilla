@@ -102,7 +102,7 @@ pub fn parse_crs_identifier(raw: &str) -> Result<CrsModel, TilerError> {
         return Ok(model);
     }
     if let Ok(code) = s.parse::<u16>() {
-        return CrsModel::from_epsg(code)
+        return CrsModel::from_epsg(u32::from(code))
             .map_err(|e| TilerError::BadRequest(format!("unsupported CRS '{s}': {e}")));
     }
     Err(TilerError::BadRequest(format!(
@@ -110,7 +110,7 @@ pub fn parse_crs_identifier(raw: &str) -> Result<CrsModel, TilerError> {
     )))
 }
 
-fn non_wgs84_epsg(code: u16, label: &str) -> Result<Option<CrsModel>, TilerError> {
+fn non_wgs84_epsg(code: u32, label: &str) -> Result<Option<CrsModel>, TilerError> {
     let model = CrsModel::from_epsg(code)
         .map_err(|e| TilerError::BadRequest(format!("unsupported {label} EPSG:{code}: {e}")))?;
     Ok((!model.is_wgs84_degrees()).then_some(model))
@@ -244,56 +244,60 @@ pub fn resolve_zone_crs_and_bbox(
 
 fn validate_geoparquet_projjson(
     raw: &serde_json::Value,
-    code: u16,
+    code: u32,
     model: &CrsModel,
 ) -> Result<(), TilerError> {
-    let params = cogzilla_proj::projjson::extract_params_from_projjson(raw);
-    cogzilla_proj::validate_crs_params_against_epsg(code, model, &params).map_err(|detail| {
-        TilerError::BadRequest(format!(
-            "GeoParquet PROJJSON parameters contradict EPSG:{code}: {detail} (specify coord_crs)"
-        ))
-    })
+    // Non-object PROJJSON declares no parameters, so there is nothing to contradict.
+    let Ok(declared) = cogzilla_proj::wkt::DeclaredCrs::from_projjson(raw) else {
+        return Ok(());
+    };
+    declared
+        .validate_against_with(model, &cogzilla_proj::wkt::ValidateOptions::new().with_epsg(code))
+        .map_err(|detail| {
+            TilerError::BadRequest(format!(
+                "GeoParquet PROJJSON parameters contradict EPSG:{code}: {detail} (specify coord_crs)"
+            ))
+        })
 }
 
 fn resolve_geoparquet_crs(
-    crs_state: &mini_parquet::GeoCrsState,
+    crs_state: &mini_parquet::geoparquet::GeoCrsState,
 ) -> Result<Option<CrsModel>, TilerError> {
     let geo_crs = match crs_state {
-        mini_parquet::GeoCrsState::DefaultCrs84 => return Ok(None),
-        mini_parquet::GeoCrsState::Unknown => {
+        mini_parquet::geoparquet::GeoCrsState::DefaultCrs84 => return Ok(None),
+        mini_parquet::geoparquet::GeoCrsState::Unknown => {
             return Err(TilerError::BadRequest(
                 "GeoParquet geometry column declares an unknown CRS (\"crs\": null); specify coord_crs"
                     .into(),
             ));
         }
-        mini_parquet::GeoCrsState::Declared(geo_crs) => geo_crs,
+        mini_parquet::geoparquet::GeoCrsState::Declared(geo_crs) => geo_crs,
     };
     if geo_crs
-        .authority
-        .as_deref()
+        .authority()
         .is_some_and(|a| a.eq_ignore_ascii_case("EPSG"))
-        && let Some(code) = geo_crs.code.and_then(|c| u16::try_from(c).ok())
+        && let Some(code) = geo_crs.code().and_then(|c| u16::try_from(c).ok()).map(u32::from)
         && let Ok(model) = CrsModel::from_epsg(code)
     {
-        validate_geoparquet_projjson(&geo_crs.raw, code, &model)?;
+        validate_geoparquet_projjson(geo_crs.raw(), code, &model)?;
     }
     if geo_crs.is_wgs84() {
         return Ok(None);
     }
     if geo_crs
-        .authority
-        .as_deref()
+        .authority()
         .is_some_and(|a| a.eq_ignore_ascii_case("EPSG"))
     {
-        return match geo_crs.code.and_then(|c| u16::try_from(c).ok()) {
-            Some(code) => non_wgs84_epsg(code, "GeoParquet CRS"),
+        return match geo_crs.code().and_then(|c| u16::try_from(c).ok()) {
+            Some(code) => non_wgs84_epsg(u32::from(code), "GeoParquet CRS"),
             None => Err(TilerError::BadRequest(format!(
                 "unsupported GeoParquet CRS {:?}:{:?} (specify coord_crs)",
-                geo_crs.authority, geo_crs.code
+                geo_crs.authority(),
+                geo_crs.code()
             ))),
         };
     }
-    if let Some(s) = geo_crs.raw.as_str() {
+    if let Some(s) = geo_crs.raw().as_str() {
         if let Ok(model) = parse_crs_identifier(s) {
             return Ok((!model.is_wgs84_degrees()).then_some(model));
         }
@@ -334,13 +338,17 @@ fn resolve_fgb_meta_crs(meta: &ZoneCrsMeta) -> Result<Option<CrsModel>, TilerErr
     if meta.code > 0 {
         return match u16::try_from(meta.code) {
             Ok(code) => {
-                let model = CrsModel::from_epsg(code).map_err(|e| {
+                let model = CrsModel::from_epsg(u32::from(code)).map_err(|e| {
                     TilerError::BadRequest(format!(
                         "unsupported FlatGeobuf CRS EPSG:{code}: {e} (specify coord_crs)"
                     ))
                 })?;
                 if let Some(wkt) = trimmed_wkt {
-                    cogzilla_proj::validate_wkt_against_epsg(wkt, code, &model).map_err(|detail| {
+                    let opts = cogzilla_proj::wkt::ValidateOptions::new().with_epsg(u32::from(code));
+                    cogzilla_proj::wkt::DeclaredCrs::from_wkt(wkt)
+                        .map_err(|e| e.to_string())
+                        .and_then(|d| d.validate_against_with(&model, &opts).map_err(|e| e.to_string()))
+                        .map_err(|detail| {
                         TilerError::BadRequest(format!(
                             "FlatGeobuf WKT parameters contradict EPSG:{code}: {detail} (specify coord_crs)"
                         ))
@@ -397,7 +405,7 @@ where
             effective_crs
         } else if let Some(srid) = zf.srid.filter(|&s| s > 0 && s != 4326) {
             if let std::collections::hash_map::Entry::Vacant(e) = srid_cache.entry(srid) {
-                let model = CrsModel::from_crs(&cogzilla_proj::Crs::Epsg(srid)).map_err(|err| {
+                let model = CrsModel::from_epsg(srid).map_err(|err| {
                     TilerError::BadRequest(format!(
                         "unsupported zone EWKB SRID {srid}: {err} (specify coord_crs)"
                     ))

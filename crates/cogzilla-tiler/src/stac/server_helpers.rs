@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cogzilla_kernel::expr_vm::ExprProgram;
+use crate::ExprProgram;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::StatsOptions;
 use serde_json::{Map, Value, json};

@@ -163,15 +163,15 @@ impl Cql2Filter {
     {
         let lookup = |prop: &str| -> Option<ColumnStatSummary> {
             let li = leaf_lookup(prop)?;
-            let leaf = meta.leaves.get(li)?;
-            let cm = rg.columns.get(li)?.meta_data.as_ref()?;
-            let st = cm.statistics.as_ref()?;
+            let leaf = meta.leaves().get(li)?;
+            let cm = rg.columns().get(li)?.meta_data()?;
+            let st = cm.statistics()?;
             let order = meta.column_order(li);
             Some(summary_from_parquet_stats(
                 leaf,
                 order,
                 st,
-                rg.num_rows,
+                rg.num_rows(),
             ))
         };
         self.prune_with(&lookup)
@@ -192,7 +192,7 @@ pub fn summary_from_parquet_stats(
     leaf: &LeafColumn,
     order: ColumnOrder,
     stats: &ColumnStats,
-    num_rows: i64,
+    num_rows: u64,
 ) -> ColumnStatSummary {
     let bound = if leaf.is_decimal() {
         None
@@ -205,7 +205,7 @@ pub fn summary_from_parquet_stats(
             PropertyBound::TimestampNs((lo as i128) * NS_PER_DAY, (hi as i128) * NS_PER_DAY)
         })
     } else {
-        match leaf.physical_type {
+        match leaf.physical_type() {
             PhysicalType::Int32 | PhysicalType::Int64 => stats
                 .min_max_i64(leaf, order)
                 .map(|(lo, hi)| PropertyBound::Int(lo, hi)),
@@ -223,8 +223,8 @@ pub fn summary_from_parquet_stats(
     };
     ColumnStatSummary {
         bound,
-        null_count: stats.null_count,
-        num_rows: Some(num_rows),
+        null_count: stats.null_count().map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+        num_rows: Some(i64::try_from(num_rows).unwrap_or(i64::MAX)),
     }
 }
 

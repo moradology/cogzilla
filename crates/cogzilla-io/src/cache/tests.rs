@@ -128,7 +128,10 @@ fn recently_read_blocks_survive_eviction() {
             (&[1, 4, 5, 6], &[7, 8])
         };
     for &i in evicted {
-        assert!(!contains(&cache, i), "cold block {i} should have been evicted");
+        assert!(
+            !contains(&cache, i),
+            "cold block {i} should have been evicted"
+        );
     }
     for &i in kept {
         assert!(contains(&cache, i), "block {i} should have been kept");
@@ -263,11 +266,15 @@ async fn evict_dataset_blocks_stale_in_flight_leader_publish_and_preserves_other
     let LookupResult::Owner(f_ds1) = cache.acquire(ds1_ready) else {
         panic!("expected Owner");
     };
-    cache.guard(ds1_ready, f_ds1).complete(block_with_value(1.0));
+    cache
+        .guard(ds1_ready, f_ds1)
+        .complete(block_with_value(1.0));
     let LookupResult::Owner(f_ds2) = cache.acquire(ds2_ready) else {
         panic!("expected Owner");
     };
-    cache.guard(ds2_ready, f_ds2).complete(block_with_value(2.0));
+    cache
+        .guard(ds2_ready, f_ds2)
+        .complete(block_with_value(2.0));
     assert_eq!(cache.current_bytes(), 2 * BLOCK_BYTES);
 
     // Start in-flight leaders in both datasets, plus a waiter on dataset 1.
@@ -371,7 +378,10 @@ fn singleflight_fail_broadcasts_error_while_drop_signals_cancellation() {
         url: "https://example.com/a.tif".into(),
     }));
     match flight.take_outcome() {
-        Some(Err(err)) => assert!(matches!(err.root(), IoError::HttpStatus { status: 503, .. })),
+        Some(Err(err)) => assert!(matches!(
+            err.root(),
+            IoError::HttpStatus { status: 503, .. }
+        )),
         _ => panic!("expected shared 503 error"),
     }
     assert!(cache.peek_state(&key(1)).is_none());
@@ -506,7 +516,10 @@ fn take_outcome_recheck_across_complete_fail_cancel_and_replacement_1662() {
     let LookupResult::Wait(w2) = cache.acquire(key(20)) else {
         panic!("expected Wait for w2");
     };
-    assert!(w2.take_outcome().is_none(), "new flight must not inherit f1 outcome");
+    assert!(
+        w2.take_outcome().is_none(),
+        "new flight must not inherit f1 outcome"
+    );
     guard2.complete(tile2.clone());
     match w2.take_outcome() {
         Some(Ok(got)) => assert!(Arc::ptr_eq(&got, &tile2)),
@@ -545,7 +558,11 @@ fn take_outcome_recheck_across_complete_fail_cancel_and_replacement_1662() {
         other => panic!("expected Ok(detached_tile), got {other:?}"),
     }
     assert!(live_flight.take_outcome().is_none());
-    assert_eq!(cache.current_bytes(), 0, "detached complete must not charge budget");
+    assert_eq!(
+        cache.current_bytes(),
+        0,
+        "detached complete must not charge budget"
+    );
     match cache.peek_state(&key(21)) {
         Some(Err(cur)) => assert!(Arc::ptr_eq(&cur, &live_flight)),
         other => panic!("expected live_flight still active, got {other:?}"),
@@ -573,7 +590,10 @@ fn take_outcome_recheck_across_complete_fail_cancel_and_replacement_1662() {
         url: "https://example.com/detached.tif".into(),
     }));
     match stale_err_waiter.take_outcome() {
-        Some(Err(err)) => assert!(matches!(err.root(), IoError::HttpStatus { status: 502, .. })),
+        Some(Err(err)) => assert!(matches!(
+            err.root(),
+            IoError::HttpStatus { status: 502, .. }
+        )),
         other => panic!("expected Err(502) on detached flight, got {other:?}"),
     }
     assert!(live_flight2.take_outcome().is_none());
@@ -588,7 +608,10 @@ fn take_outcome_recheck_across_complete_fail_cancel_and_replacement_1662() {
     }
     // Stale waiter still sees its own 502 error, not live_flight2's tile.
     match stale_err_waiter.take_outcome() {
-        Some(Err(err)) => assert!(matches!(err.root(), IoError::HttpStatus { status: 502, .. })),
+        Some(Err(err)) => assert!(matches!(
+            err.root(),
+            IoError::HttpStatus { status: 502, .. }
+        )),
         other => panic!("expected stale waiter to keep Err(502), got {other:?}"),
     }
 }
@@ -597,10 +620,16 @@ fn take_outcome_recheck_across_complete_fail_cancel_and_replacement_1662() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broadcast_flight_clear_detach_where_and_follower_cancel() {
     let flights: Arc<BroadcastFlight<u32, u32, &'static str>> = Arc::new(BroadcastFlight::new());
-    let BroadcastClaim::Owner(c1) = flights.claim(1, || None) else { panic!("expected Owner") };
+    let BroadcastClaim::Owner(c1) = flights.claim(1, || None) else {
+        panic!("expected Owner")
+    };
     let g1 = flights.guard(1, c1.clone());
-    let BroadcastClaim::Wait(w_cancel) = flights.claim(1, || None) else { panic!("expected Wait") };
-    let BroadcastClaim::Wait(w_keep) = flights.claim(1, || None) else { panic!("expected Wait") };
+    let BroadcastClaim::Wait(w_cancel) = flights.claim(1, || None) else {
+        panic!("expected Wait")
+    };
+    let BroadcastClaim::Wait(w_keep) = flights.claim(1, || None) else {
+        panic!("expected Wait")
+    };
 
     // Cancel one follower mid-wait while keeping a second follower parked.
     let cancelled = tokio::spawn({
@@ -622,16 +651,25 @@ async fn broadcast_flight_clear_detach_where_and_follower_cancel() {
     assert!(waiter.await.unwrap().is_none());
 
     // Replacement leader in the new epoch is unaffected when detached leader `g1` finishes.
-    let BroadcastClaim::Owner(c2) = flights.claim(1, || None) else { panic!("expected Owner") };
+    let BroadcastClaim::Owner(c2) = flights.claim(1, || None) else {
+        panic!("expected Owner")
+    };
     let g2 = flights.guard(1, c2.clone());
     let mut published_stale = false;
-    assert!(g1.finish(Ok(Arc::new(11)), |_| { published_stale = true; }).is_none());
+    assert!(
+        g1.finish(Ok(Arc::new(11)), |_| {
+            published_stale = true;
+        })
+        .is_none()
+    );
     assert!(!published_stale);
     assert!(matches!(c1.take_outcome(), Some(Ok(v)) if *v == 11));
     assert!(matches!(flights.peek(&1, || None), Some(Err(cur)) if Arc::ptr_eq(&cur, &c2)));
 
     // `detach_where` detaches only matching keys without bumping epoch.
-    let BroadcastClaim::Owner(c3) = flights.claim(2, || None) else { panic!("expected Owner") };
+    let BroadcastClaim::Owner(c3) = flights.claim(2, || None) else {
+        panic!("expected Owner")
+    };
     let g3 = flights.guard(2, c3);
     flights.detach_where(true, |k| *k == 1, || {});
     assert_eq!(flights.epoch(), 1);

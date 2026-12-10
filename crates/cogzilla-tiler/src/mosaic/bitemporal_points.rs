@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use cogzilla_catalog::catalog::SceneCatalog;
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::ResampleMode;
-use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_proj::lonlat_deg_to_mercator;
 use serde_json::{Value, json};
 
 use crate::block_store::CogBlockStore;

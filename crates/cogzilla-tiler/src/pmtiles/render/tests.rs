@@ -4,7 +4,8 @@ use std::sync::atomic::AtomicUsize;
 use crate::encode::encode_rgba_output;
 
 use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::{ColormapName, ExprProgram};
+use cogzilla_kernel::{ColormapName};
+use crate::ExprProgram;
 use cogzilla_pmtiles::{Compression, PmTilesBuilder, TileType};
 use cogzilla_raster::DemAlgorithm;
 
@@ -370,7 +371,7 @@ async fn render_decoded_terrain_fast_256_and_general_fallback_paths() {
     assert_eq!(fast_out.raw_bytes.len(), 256 * 256 * 4);
     let first_elev = f32::from_le_bytes(fast_out.raw_bytes[0..4].try_into().unwrap());
     assert!((first_elev - 500.0).abs() < 0.05, "got {first_elev}");
-    let (bx0, by0, bx1, by1) = tile_bounds_3857(TileCoord { z: 1, x: 0, y: 0 });
+    let [bx0, by0, bx1, by1] = tile_bounds_3857(TileCoord::new(1, 0, 0)).to_array();
     assert_eq!(fast_out.bbox_3857, [bx0, by0, bx1, by1]);
 
     // 2. General fallback terrain path (explicit tile_size = 32 + DEM with math expr)

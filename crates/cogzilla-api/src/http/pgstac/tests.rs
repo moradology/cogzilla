@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use cogzilla_tiler::SampleType;
 use cogzilla_tiler::ResampleMode;
-use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_proj::lonlat_deg_to_mercator;
 use cogzilla_proj::{CrsModel, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
 use cogzilla_tiler::RenderStyle;
 use crate::http::pgstac::collections::{WmtsSource, collection_search, wmts};
@@ -18,7 +18,12 @@ use crate::pgstac_http::query_params::request_expression;
 use crate::pgstac_http::search_meta::{encoded_query, quote_plus};
 use cogzilla_tiler::pgstac_ops::*;
 fn strs(v: &[&str]) -> Vec<String> { v.iter().map(|s| (*s).to_string()).collect() }
-fn utm(epsg: u16) -> CrsModel { CrsModel::from_geo_keys(&cogzilla_tiff::GeoKeys { model_type: Some(1), projected_cs_type: Some(epsg), ..Default::default() }).unwrap() }
+fn utm(epsg: u16) -> CrsModel { ({
+    let mut gk = cogzilla_tiff::GeoKeys::default();
+    gk.model_type = Some(1);
+    gk.projected_cs_type = Some(epsg);
+    gk
+}).to_crs_model().unwrap() }
 fn empty_resp(status: StatusCode) -> Resp { Response::builder().status(status).body(super::super::RespBody::empty()).unwrap() }
 fn hdr(resp: &Resp, name: &str) -> Option<String> { resp.headers().get(name).map(|v| v.to_str().unwrap().to_string()) }
 fn crs_uri(epsg: u16) -> String { format!("<http://www.opengis.net/def/crs/EPSG/0/{epsg}>") }
@@ -131,7 +136,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert!(parse_limits(&query_pairs("items_limit=many")).is_err() && parse_limits(&query_pairs("scan_limit=-1")).is_err());
 }
 #[test] fn tile_polygon_is_a_closed_wgs84_ring() {
-    let poly = tile_polygon(TileCoord { z: 1, x: 0, y: 0 });
+    let poly = tile_polygon(TileCoord::new(1, 0, 0));
     let ring = assert_closed_ring(&poly);
     assert!((ring[0][0].as_f64().unwrap() + 180.0).abs() < 1e-9);
     assert!((ring[1][1].as_f64().unwrap() - 85.0511287798066).abs() < 1e-6);
@@ -201,8 +206,8 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         (utm(32633), 10980.0, 10980.0, [499_980.0, 6_790_200.0, 609_780.0, 6_900_000.0], (7, 13)),
         (utm(32619), 7621.0, 7791.0, [300_000.0, 100_000.0, 528_630.0, 333_730.0], (7, 12)),
         (utm(32755), 10980.0, 10980.0, [300_000.0, 5_690_220.0, 409_800.0, 5_800_020.0], (8, 14)),
-        (CrsModel::Geographic, 3600.0, 1800.0, [-10.0, 30.0, 26.0, 48.0], (3, 7)),
-        (CrsModel::Epsg3857, 4096.0, 2048.0, [500_000.0, 5_300_000.0, 622_304.0, 5_361_152.0], (9, 12)),
+        (CrsModel::WGS84, 3600.0, 1800.0, [-10.0, 30.0, 26.0, 48.0], (3, 7)),
+        (CrsModel::WEB_MERCATOR, 4096.0, 2048.0, [500_000.0, 5_300_000.0, 622_304.0, 5_361_152.0], (9, 12)),
     ] {
         let e = grid_extent(&crs, ProjGrid { bounds: b, width: w, height: h });
         assert_eq!((e.minzoom, e.maxzoom), want);
@@ -326,8 +331,8 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     let viridis = Paint::of(&RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Viridis }).unwrap();
     let rgba = viridis.rgba(&Selected { bands: 1, values: vec![0.0, 255.0] }, 2);
     let vlut = ColormapName::Viridis.lut();
-    assert_eq!(rgba[..4], [vlut.rgb[0][0], vlut.rgb[0][1], vlut.rgb[0][2], 255]);
-    assert_eq!(rgba[4..7], vlut.rgb[255]);
+    assert_eq!(rgba[..4], [vlut.rgb()[0][0], vlut.rgb()[0][1], vlut.rgb()[0][2], 255]);
+    assert_eq!(rgba[4..7], vlut.rgb()[255]);
     let rgb = Paint::of(&RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0, 100.0, 10.0] }).unwrap();
     assert_eq!(rgb.rgba(&Selected { bands: 3, values: vec![255.0, nan, nan, 50.0, 50.0, nan, 5.0, nan, nan] }, 3), [255, 127, 127, 255, 0, 127, 0, 255, 0, 0, 0, 0]);
     assert_eq!(rgb.rgba(&Selected { bands: 1, values: vec![0.0, 255.0] }, 2), [0, 0, 0, 255, 255, 255, 255, 255]);
@@ -362,10 +367,10 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 #[test] fn band_math_is_held_to_what_a_tile_needs() {
     let bands = [vec![1.0f32; 4]];
     for (expr, msg) in [
-        (vec!["b1"; cogzilla_kernel::point_expr::MAX_RESULTS + 1].join(";"), "results"),
-        (format!("b1{}", "+b1".repeat(cogzilla_kernel::point_expr::MAX_EXPRESSION_BYTES / 3)), "longer"),
-        (format!("{}b1{}", "(".repeat(1000), ")".repeat(1000)), "nests"),
-        (format!("{}b1", "-".repeat(1000)), "nests"),
+        (vec!["b1"; cogzilla_kernel::point_expr::MAX_RESULTS + 1].join(";"), "result count"),
+        (format!("b1{}", "+b1".repeat(cogzilla_kernel::point_expr::MAX_EXPRESSION_BYTES / 3)), "expression length in bytes"),
+        (format!("{}b1{}", "(".repeat(1000), ")".repeat(1000)), "nesting depth"),
+        (format!("{}b1", "-".repeat(1000)), "nesting depth"),
     ] {
         assert!(band_math(&expr, &bands).unwrap_err().to_string().contains(msg), "{msg}");
     }
@@ -450,7 +455,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     let (v, bn, desc) = point_expression("(b2-b1)/(b2+b1);b1*2", &values, &names).unwrap();
     assert_eq!((v, bn, desc), (vec![json!(0.3847939640162507), json!(2120.0)], strs(&["b1", "b2"]), strs(&["(nir_b1-red_b1)/(nir_b1+red_b1)", "red_b1*2"])));
     assert_eq!(point_expression("b1+b2", &[Value::Null, json!(1.0)], &names).unwrap().0, [Value::Null]);
-    assert_eq!(point_expression("nir-red", &values, &names).unwrap_err().to_string(), "invalid request: Invalid band/asset name 'nir'");
+    assert!(point_expression("nir-red", &values, &names).unwrap_err().to_string().starts_with("invalid request: Invalid band/asset name 'nir'"));
     let body = json!({ "coordinates": [1.0, 2.0], "values": [1060.0, 2386.0], "band_names": ["red_b1", "nir_b1"], "band_descriptions": ["red_b1", "nir_b1"] });
     let fix = |q: &str| item_fixup(&["point", "1,2"], None, &query_pairs(q), Bytes::from(body.to_string()), "application/json");
     let doc: Value = serde_json::from_slice(&fix("assets=red&assets=nir&expression=b2-b1").unwrap().0).unwrap();
@@ -520,8 +525,8 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         (32601, (-177.0, 10.0)), (32631, (3.0, 50.0)), (32660, (177.0, 70.0)), (32733, (15.0, -30.0)), (32760, (177.0, -79.0)),
         (3031, (0.0, -80.0)), (3413, (-45.0, 75.0)), (3995, (0.0, 85.0)), (3035, (10.0, 52.0)), (3575, (10.0, 80.0)),
         (5070, (-96.0, 37.0)), (3338, (-154.0, 60.0)), (2154, (3.0, 46.5)), (3978, (-95.0, 60.0)), (2193, (173.0, -41.0)), (3006, (15.0, 62.0)),
-    ].into_iter().map(|(c, h)| (format!("EPSG:{c}"), CrsModel::from_epsg(c).unwrap(), h)).collect();
-    systems.push(("sinusoidal".into(), CrsModel::Sinusoidal(Sinusoidal::new(Ellipsoid::sphere(6_371_007.181), 0.0, 0.0, 0.0)), (20.0, 40.0)));
+    ].into_iter().map(|(c, h)| (format!("EPSG:{c}"), CrsModel::from_epsg(u32::from(c)).unwrap(), h)).collect();
+    systems.push(("sinusoidal".into(), cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::Sinusoidal(Sinusoidal::new(Ellipsoid::sphere(6_371_007.181), 0.0, 0.0, 0.0))), (20.0, 40.0)));
     let world = cogzilla_proj::ORIGIN_SHIFT;
     let cases: usize = std::env::var("HOSTILE_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
     let (mut pixels, mut worst_off) = (0u64, 0f64);
@@ -539,7 +544,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
             let hx = (((mx + world) / (2.0 * world) * f64::from(n)) as u32).min(n - 1);
             let hy = (((world - my) / (2.0 * world) * f64::from(n)) as u32).min(n - 1);
             let (x, y) = match view { 0..=2 => (hx, hy), 3 => ((hx + 1) % n, hy), 4 => (0, hy), 5 => (n - 1, hy), _ => (hx, if home.1 > 0.0 { 0 } else { n - 1 }) };
-            let (a, b, c, d) = tile_bounds_3857(TileCoord { z, x, y });
+            let [a, b, c, d] = tile_bounds_3857(TileCoord::new(z, x, y)).to_array();
             [a, b, c, d]
         } else {
             match view {
@@ -554,11 +559,11 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         let block = [grid_w, 512.min(grid_w), 100.min(grid_w)][pick(3)];
         let (dx, dy) = ((bounds[2] - bounds[0]) / grid_w as f64, (bounds[3] - bounds[1]) / grid_h as f64);
         let project = |a: f64, u: f64| {
-            if mercator && matches!(crs, CrsModel::Epsg3857) { return (a, u); }
+            if mercator && matches!(*crs, CrsModel::WEB_MERCATOR) { return (a, u); }
             let (lon, lat) = if mercator { mercator_to_lonlat_deg(a, u) } else { (a, u) };
             crs.from_lonlat_deg(lon, lat)
         };
-        let h = if mercator && matches!(crs, CrsModel::Epsg3857) { lonlat_deg_to_mercator(home.0, home.1) } else { crs.from_lonlat_deg(home.0, home.1) };
+        let h = if mercator && matches!(*crs, CrsModel::WEB_MERCATOR) { lonlat_deg_to_mercator(home.0, home.1) } else { crs.from_lonlat_deg(home.0, home.1) };
         let centre = if h.0.is_finite() && h.1.is_finite() { h } else { (0.0, 0.0) };
         let (p, q) = (project((bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0), project((bounds[0] + bounds[2]) / 2.0 + dx, (bounds[1] + bounds[3]) / 2.0));
         let step = (q.0 - p.0).hypot(q.1 - p.1);
@@ -982,16 +987,17 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 #[test] fn a_colour_formula_comes_before_the_colour_map() {
     let one = Selected { bands: 1, values: vec![64.0, f32::NAN] };
     let formula = cogzilla_tiler::ColorFormula::parse("gamma r 2").unwrap();
-    let mut level = [64u8, 64, 64, 255];
-    formula.apply_buffer_in_place(&mut level, 4);
+    let mut px = [[64u8, 64, 64, 255]];
+    formula.apply_rgba(&mut px, cogzilla_kernel::color_formula::Transparent::Skip);
+    let level = px[0];
     assert_ne!(level[0], 64);
     let got = paint_bands(&one, 2, &[(0.0, 255.0)], (0.0, 255.0), ColormapName::Viridis, None, Some(&formula)).unwrap();
-    assert_eq!((&got[..3], &got[3..]), (ColormapName::Viridis.lut().rgb[usize::from(level[0])].as_slice(), &[255, 0, 0, 0, 0][..]));
+    assert_eq!((&got[..3], &got[3..]), (ColormapName::Viridis.lut().rgb()[usize::from(level[0])].as_slice(), &[255, 0, 0, 0, 0][..]));
 }
 #[test] fn the_renderers_grey_takes_the_formula_and_then_the_map() {
     let formula = cogzilla_tiler::ColorFormula::parse("gamma r 2").unwrap();
     let level = formula_levels(&formula)[64];
-    let want_rgb = ColormapName::Viridis.lut().rgb[usize::from(level)];
+    let want_rgb = ColormapName::Viridis.lut().rgb()[usize::from(level)];
     let mut bands = RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Viridis };
     let after = MapAfterFormula::take(&formula, &mut bands).unwrap();
     assert!(matches!(bands, RenderStyle::SingleBand { colormap: ColormapName::Grayscale, .. }) && level != 64);
@@ -1025,8 +1031,8 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 }
 #[test] fn pgstac_spatial_expressions_reject_point_and_route_away_from_planes_preferred() {
     for op in ["focal_max(b1, 2)", "focal_min(b1, 2)", "focal_mean(b1, 2)", "focal_std(b1, 2)", "dx(b1)", "dy(b1)", "grad(b1)"] {
-        let err = cogzilla_kernel::point_expr::Program::parse(op, 2).expect_err("expected error");
-        assert!(err.contains(op.split('(').next().unwrap()), "{op}: {err}");
+        let err = cogzilla_kernel::point_expr::NumexprProgram::parse(op, 2).expect_err("expected error");
+        assert!(err.to_string().contains(op.split('(').next().unwrap()), "{op}: {err}");
     }
     let q_str = "assets=b04&assets=scl&expression=where(focal_max(in(b2,3,8,9),4),nan,b1)";
     let pq = crate::http::query::parse_query(Some(q_str));
@@ -1121,7 +1127,7 @@ fn pgstac_temporal_bbox_coord_crs_parity() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        resolve_dst_crs(&query_pairs("dst_crs=not-a-crs"), (CrsModel::Geographic, 4326))
+        resolve_dst_crs(&query_pairs("dst_crs=not-a-crs"), (CrsModel::WGS84, 4326))
             .unwrap_err()
             .status(),
         StatusCode::BAD_REQUEST

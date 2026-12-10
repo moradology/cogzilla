@@ -31,6 +31,7 @@ cogzilla-proj = { workspace = true, features = ["projjson"] }
 cogzilla-raster.workspace = true
 cogzilla-rt.workspace = true
 thiserror.workspace = true
+bytes.workspace = true
 base64.workspace = true
 crc32c = "0.6"
 half.workspace = true

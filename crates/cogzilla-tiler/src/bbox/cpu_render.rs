@@ -3,7 +3,7 @@
 use cogzilla_rt::work::{CancelProbe, WorkError};
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_kernel::{
-    BandSource, ColorFormula, CustomColormap, OutputFormat, fast_db_from_power,
+    BandSource, ColorFormula, CustomColormapLookup, OutputFormat, fast_db_from_power,
 };
 
 use crate::plan::RenderStyle;
@@ -29,7 +29,7 @@ fn paint_rgb_band_math(
     let h = sampler.h;
     let npix = w * h;
     let mut rows = vec![[0.0f32; RUN]; 16];
-    let mut scratch: Vec<[f32; RUN]> = Vec::new();
+    let mut scratch = crate::shims::RowScratch::<RUN>::new();
     let mut rgb = [[0.0f32; RUN]; 3];
     let mut u_run = [0.0f32; RUN];
     let mut v_run = [0.0f32; RUN];
@@ -167,7 +167,7 @@ fn paint_rgb_planes_strict(
 pub(super) fn render_cpu_raw_f32(
     sampler: &BboxSampler<'_>,
     bands: &RenderStyle,
-    custom_lut: Option<&CustomColormap>,
+    custom_lut: Option<&CustomColormapLookup>,
 ) -> Result<Bytes, WorkError> {
     let probe = &sampler.probe;
     let npix = sampler.w * sampler.h;
@@ -324,7 +324,7 @@ pub(super) fn render_cpu_rgba(
     bands: &RenderStyle,
     format: OutputFormat,
     return_mask: bool,
-    custom_lut: Option<&CustomColormap>,
+    custom_lut: Option<&CustomColormapLookup>,
     color_formula: Option<&ColorFormula>,
     continuous_alpha: Option<&[f32]>,
 ) -> Result<Bytes, WorkError> {
@@ -581,7 +581,7 @@ pub(super) fn render_cpu_rgba(
     if !formula_applied
         && let Some(cf) = color_formula
     {
-        cf.apply_buffer_in_place(&mut rgba, 4);
+        cf.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
         if let Some(fill) = bands.terrain_nodata_fill() {
             crate::encode::fill_clear_pixels(&mut rgba, fill);
         }

@@ -26,10 +26,9 @@ pub(super) fn wrap_jxl_level10_container(codestream: Vec<u8>) -> Vec<u8> {
     // 3. `jxll` level box (9 B, level = 10)
     // 4. `jxlc` codestream box (8 + N B, or 16 + N B for > 4 GiB extended box)
     const JXL_LEVEL10_PREFIX: [u8; 41] = [
-        0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
-        0x00, 0x00, 0x00, 0x14, b'f', b't', b'y', b'p', b'j', b'x', b'l', b' ', 0x00, 0x00, 0x00,
-        0x00, b'j', b'x', b'l', b' ',
-        0x00, 0x00, 0x00, 0x09, b'j', b'x', b'l', b'l', 10,
+        0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A, 0x00, 0x00, 0x00,
+        0x14, b'f', b't', b'y', b'p', b'j', b'x', b'l', b' ', 0x00, 0x00, 0x00, 0x00, b'j', b'x',
+        b'l', b' ', 0x00, 0x00, 0x00, 0x09, b'j', b'x', b'l', b'l', 10,
     ];
     let use_compact_box = codestream
         .len()
@@ -207,10 +206,7 @@ pub(super) enum SubimageTransform {
 pub(super) fn write_modular_header(bw: &mut LsbBitWriter, transforms: &[SubimageTransform]) {
     bw.write_bool(false); // use_global_tree = false
     bw.write_bool(true); // WpHeader: default_wp = true
-    bw.write_u32(
-        transforms.len() as u32,
-        [(0, 0), (1, 0), (2, 4), (18, 8)],
-    );
+    bw.write_u32(transforms.len() as u32, [(0, 0), (1, 0), (2, 4), (18, 8)]);
     for &tr in transforms {
         match tr {
             SubimageTransform::Rct { begin_c, rct_type } => {
@@ -222,10 +218,7 @@ pub(super) fn write_modular_header(bw: &mut LsbBitWriter, transforms: &[Subimage
                 bw.write_bits(1, 2); // TransformId::Palette = 1
                 bw.write_u32(0, [(0, 3), (8, 6), (72, 10), (1096, 13)]); // begin_c = 0
                 bw.write_u32(num_c, [(1, 0), (3, 0), (4, 0), (1, 13)]);
-                bw.write_u32(
-                    nb_colours,
-                    [(0, 8), (256, 10), (1280, 12), (5376, 16)],
-                );
+                bw.write_u32(nb_colours, [(0, 8), (256, 10), (1280, 12), (5376, 16)]);
                 bw.write_u32(0, [(0, 0), (1, 8), (257, 10), (1281, 16)]); // nb_deltas = 0
                 bw.write_bits(0, 4); // d_pred = Predictor::Zero
             }

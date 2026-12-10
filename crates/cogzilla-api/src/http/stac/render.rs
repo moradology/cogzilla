@@ -141,7 +141,7 @@ pub(super) async fn handle_map(
 ) -> Result<(Bytes, &'static str), TilerError> {
     let ortho = pq.ortho_options();
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
-    let (dst_crs, dst_epsg) = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone()).unwrap_or((cogzilla_tiler::CrsModel::Geographic, 4326));
+    let (dst_crs, dst_epsg) = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone()).unwrap_or((cogzilla_tiler::CrsModel::WGS84, 4326));
     let out_bbox = if let Some(raw_bbox) = pq.bbox_param {
         let raw_bbox = resolve_input_bbox(raw_bbox, pq.bbox_crs.as_ref().map(|(c, _)| c))?;
         let wb = bbox_to_wgs84(raw_bbox, pq.bbox_crs.as_ref().map(|(c, _)| c))?;
@@ -238,7 +238,7 @@ where
     let grid_asset = target_grid_asset(&r.assets, &style.style);
     let (dst_crs, out_bbox, out_epsg) = match resolve_bbox_dst_crs(&pq) {
         Some((c, e)) => (c.clone(), reproject_wgs84_bounds(bbox, &c)?, e),
-        None => (cogzilla_tiler::CrsModel::Geographic, bbox, 4326u16),
+        None => (cogzilla_tiler::CrsModel::WGS84, bbox, 4326u16),
     };
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| primary_query_dims_with_ortho(engine, grid_asset, &BboxDimsQuery { dst_crs: &dst_crs, wgs_bbox: bbox, dst_bbox: out_bbox, max_dim: effective_bbox_max_size(&pq), q_w: pq.width, q_h: pq.height, ortho: &ortho }));
     render_and_finalize(

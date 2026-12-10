@@ -298,7 +298,7 @@ async fn handle_cog_wms_inner(
                 let full = cogs[0].index.full_res();
                 let bounds = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
                 let native = wms_native_crs(&cogs[0]);
-                let xml = build_wms_capabilities(host, raw_query, bounds, native, version);
+                let xml = build_wms_capabilities(host, raw_query, bounds.to_unwrapped_bounds().to_array(), native, version);
                 return Ok(WmsOutcome::Payload(Bytes::from(xml), content_type));
             }
             Ok(WmsCall::Map { version, request, feature_info }) => (version, *request, feature_info),
@@ -738,7 +738,7 @@ fn parse_getmap_request_for(p: &GetMapParams<'_>, layer: &str) -> Result<GetMapR
     }
     // OGC WMS 1.3.0 specifies (lat, lon) axis order for geographic EPSG CRSes (unlike CRS:84 and WMS 1.1.1).
     // The same holds for a projected CRS whose first axis is northing (§6.7.4).
-    if p.is_wms_130 && ((dst_crs.is_geographic() && !is_crs84) || wms_projected_crs_is_northing_first(dst_epsg)) {
+    if p.is_wms_130 && ((dst_crs.is_geographic() && !is_crs84) || u16::try_from(dst_epsg).is_ok_and(wms_projected_crs_is_northing_first)) {
         bbox = [bbox[1], bbox[0], bbox[3], bbox[2]];
     }
     let bbox = resolve_input_bbox(bbox, Some(&dst_crs)).map_err(|e| WmsFault::uncoded(fault_text(&e)))?;
@@ -779,6 +779,7 @@ fn parse_getmap_request_for(p: &GetMapParams<'_>, layer: &str) -> Result<GetMapR
             WmsFault::uncoded(format!("invalid WMS BGCOLOR '{raw}' (expected 0xRRGGBB)"))
         })?,
     };
+    let dst_epsg = u16::try_from(dst_epsg).map_err(|_| WmsFault::coded("InvalidCRS", format!("unsupported WMS CRS '{crs_str}'")))?;
     Ok(GetMapRequest { bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h, fmt, ct, transparent, bgcolor, crs_name: crs_str.to_string() })
 }
 

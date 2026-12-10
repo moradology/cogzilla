@@ -2,8 +2,8 @@
 //! Auto-generated from `morecantile` so every matrix's `scaleDenominator`, `cellSize`,
 //! `pointOfOrigin`, `matrixWidth`, and `matrixHeight` matches TiTiler bit-for-bit.
 
-use cogzilla_proj::{CrsModel, CrsZoomExt};
-use cogzilla_proj::crs::EdgeBoundsAcc;
+use cogzilla_proj::{CrsModel, CrsZoomExt, Projection};
+use cogzilla_proj::edge_bounds::EdgeBoundsAcc;
 use cogzilla_raster::{Affine2D, LonSpan, TileCoord};
 
 use crate::{GeoBox, TmsError};
@@ -142,7 +142,7 @@ pub struct TmsDef {
     /// OGC CRS URI or URN.
     pub crs_uri: &'static str,
     /// EPSG code identifying the TileMatrixSet CRS.
-    pub epsg: u16,
+    pub epsg: u32,
     /// OGC axis labels in CRS definition order (used for OGC JSON serialization).
     pub ordered_axes: [&'static str; 2],
     /// Whether OGC JSON `pointOfOrigin` swaps `(origin_x, origin_y)` to `[origin_y, origin_x]`.
@@ -633,20 +633,24 @@ fn longitude_spans(w: f64, e: f64) -> [Option<(f64, f64)>; 2] {
 }
 
 fn latitude_limit(crs: &CrsModel) -> f64 {
-    match crs {
-        CrsModel::Epsg3857 => cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+    if *crs == CrsModel::WEB_MERCATOR {
+        cogzilla_proj::WEB_MERCATOR_MAX_LAT
+    } else if *crs == CrsModel::WORLD_MERCATOR {
         // Inverse ellipsoidal Mercator at northing pi * WGS84 semi-major axis.
-        CrsModel::WorldMercator => 85.084_059_050_110_45,
-        _ => 90.0,
+        85.084_059_050_110_45
+    } else {
+        90.0
     }
 }
 
 fn projected_bounds(crs: &CrsModel, [w, s, e, n]: [f64; 4], tile_span: f64) -> Option<[f64; 4]> {
     let corners = [(w, s), (e, s), (e, n), (w, n)];
     let mut acc = EdgeBoundsAcc::new(f64::INFINITY);
-    if let CrsModel::PolarStereographic(ps) = crs {
+    if let Projection::PolarStereographic(ps) = crs.projection()
+        && crs.datum_bridge().is_wgs84()
+    {
         // Parallels are circular arcs. Their x/y extrema are quarter turns from lon0.
-        let lon0 = ps.lon0.to_degrees();
+        let lon0 = ps.lon0_deg();
         let start = ((w - lon0) / 90.0).ceil() as i32;
         let end = ((e - lon0) / 90.0).floor() as i32;
         let meridians = (start..=end).map(|k| lon0 + 90.0 * f64::from(k));
@@ -665,7 +669,7 @@ fn projected_bounds(crs: &CrsModel, [w, s, e, n]: [f64; 4], tile_span: f64) -> O
         if !acc.all_ok {
             // At the opposite pole the outer radius is unbounded. Extend only
             // the sides facing away from the projection origin.
-            for (i, origin) in [ps.false_easting, ps.false_northing]
+            for (i, origin) in [ps.false_easting(), ps.false_northing()]
                 .into_iter()
                 .enumerate()
             {
@@ -682,10 +686,7 @@ fn projected_bounds(crs: &CrsModel, [w, s, e, n]: [f64; 4], tile_span: f64) -> O
     for (lon, lat) in corners {
         acc.push_point(Some(crs.from_lonlat_deg(lon, lat)));
     }
-    if !matches!(
-        crs,
-        CrsModel::Geographic | CrsModel::Epsg3857 | CrsModel::WorldMercator
-    ) {
+    if ![CrsModel::WGS84, CrsModel::WEB_MERCATOR, CrsModel::WORLD_MERCATOR].contains(crs) {
         // Refine until the projected midpoint deviates from its chord by at most
         // 1/256 of a tile. Pad by the measured deviation between samples.
         let (mut pad_x, mut pad_y) = (0.0_f64, 0.0_f64);
@@ -836,7 +837,7 @@ impl TmsDef {
         id: &'static str,
         title: &'static str,
         crs_uri: &'static str,
-        epsg: u16,
+        epsg: u32,
         ordered_axes: [&'static str; 2],
         invert_axis: bool,
         matrices: &'static [TileMatrixDef],
@@ -947,7 +948,7 @@ impl TmsDef {
     #[inline]
     pub fn tile_at_lonlat(&self, lon: f64, lat: f64, z: u8) -> Option<TileCoord> {
         let (x, y) = self.tile_at(lon, lat, z)?;
-        Some(TileCoord { z, x, y })
+        Some(TileCoord::new(z, x, y))
     }
 
     /// Construct the native-resolution [`GeoBox`] for `tile` in this TileMatrixSet.
@@ -955,7 +956,7 @@ impl TmsDef {
     /// Shorthand for `GeoBox::from_tms_tile(self, tile.z, tile.x, tile.y, None)`.
     #[inline]
     pub fn geobox(&self, tile: TileCoord) -> Result<GeoBox, TmsError> {
-        GeoBox::from_tms_tile(self, tile.z, tile.x, tile.y, None)
+        GeoBox::from_tms_tile(self, tile.z(), tile.x(), tile.y(), None)
     }
 
     /// Return an iterator over all `(x, y)` tiles at zoom `z` covering `wgs84_bounds`
@@ -1003,7 +1004,7 @@ impl TmsDef {
             if left > c1
                 && matches!(
                     crs,
-                    CrsModel::Geographic | CrsModel::Epsg3857 | CrsModel::WorldMercator
+                    CrsModel::WGS84 | CrsModel::WEB_MERCATOR | CrsModel::WORLD_MERCATOR
                 )
             {
                 second = Some((left.try_into().ok()?, right.try_into().ok()?));

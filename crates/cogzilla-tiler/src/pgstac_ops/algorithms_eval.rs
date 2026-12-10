@@ -1,6 +1,6 @@
 //! Evaluation of [`BandAlgorithm`] over `f64` raster planes.
 
-use cogzilla_kernel::{ColormapName, DemAlgorithm, PansharpenMethod, PansharpenParams};
+use cogzilla_kernel::{DemAlgorithm, PansharpenMethod, PansharpenParams};
 
 use crate::error::TilerError;
 
@@ -170,10 +170,10 @@ impl BandAlgorithm {
                         "Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into(),
                     ));
                 }
-                let lut = &ColormapName::from_str_opt("terrain")
+                let lut = &cogzilla_kernel::parse_catalog_name("terrain")
                     .ok_or_else(|| TilerError::BadRequest("no terrain colour map".into()))?
                     .lut()
-                    .rgb;
+                    .rgb();
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*minz as f32, *maxz as f32);
                 let alg = DemAlgorithm::ShadedRelief {
                     azimuth_deg: (*azimuth as f32 - 90.0).rem_euclid(360.0),
@@ -272,10 +272,10 @@ impl BandAlgorithm {
                         "invalid contour bounds: minz ({minz}) must be finite and < maxz ({maxz})"
                     )));
                 }
-                let lut = &ColormapName::from_str_opt("terrain")
+                let lut = &cogzilla_kernel::parse_catalog_name("terrain")
                     .ok_or_else(|| TilerError::BadRequest("no terrain colour map".into()))?
                     .lut()
-                    .rgb;
+                    .rgb();
                 let mut out: Vec<Vec<f64>> = (0..3).map(|_| Vec::with_capacity(len)).collect();
                 for v in &bands[0] {
                     let rgb = if v.is_nan() {

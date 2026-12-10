@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use cogzilla_io::{MemoryByteStore, OpenedCog};
-use cogzilla_kernel::{ExprProgram, ResampleMode};
+use cogzilla_kernel::{ResampleMode};
+use crate::ExprProgram;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample};
 use cogzilla_zonal::{HistDtype, StatsOptions};
@@ -130,7 +131,7 @@ async fn wide_preview_and_native_expression_preserve_low_bit() {
         .gdal_metadata(r#"<GDALMetadata><Item name="OFFSET" sample="0">-16777216</Item></GDALMetadata>"#)
         .build_raw_ifd(1, 64, 3, &raw.to_le_bytes());
     let (ctx, cog) = open_cog_bytes("mem://wide-expr", bytes).await;
-    let opts = StatsOptions { expressions: Some(vec![("b1".into(), ExprProgram::compile("b1").unwrap())]),
+    let opts = StatsOptions { expressions: Some(vec![("b1".into(), ExprProgram::compile("b1").unwrap().into_program())]),
         ..Default::default() };
     let stats = compute_statistics_with_options(&ctx, &cog, 0, None, true, Some(raw - 1.0), &opts).await.unwrap();
     assert_eq!(stats["b1"]["mean"].as_f64(), Some(1.0));
@@ -140,7 +141,7 @@ async fn wide_preview_and_native_expression_preserve_low_bit() {
 async fn resampled_where_keeps_selected_valid_branch() {
     let (ctx, cog) = open_f32_cog("mem://where", 2, 2, 2, &[7.0, -9999.0].repeat(4), Some("-9999"), &[0]).await;
     let expr = "where(b1>0,b1,b2)";
-    let opts = StatsOptions { expressions: Some(vec![(expr.into(), ExprProgram::compile(expr).unwrap())]),
+    let opts = StatsOptions { expressions: Some(vec![(expr.into(), ExprProgram::compile(expr).unwrap().into_program())]),
         resample: ResampleMode::Average, ..Default::default() };
     let stats = compute_statistics_with_options(&ctx, &cog, 1, None, false, None, &opts).await.unwrap();
     assert_eq!(stats["b1"]["mean"].as_f64(), Some(7.0));
@@ -559,8 +560,8 @@ async fn resampled_statistics_expressions_and_nan_propagation() {
     let opts = StatsOptions {
         resample: ResampleMode::Average,
         expressions: Some(vec![
-            ("b3 - b1".to_string(), p1),
-            ("b2 + b3 + b2".to_string(), p2),
+            ("b3 - b1".to_string(), p1.into_program()),
+            ("b2 + b3 + b2".to_string(), p2.into_program()),
         ]),
         ..StatsOptions::default()
     };
@@ -597,7 +598,7 @@ async fn resampled_statistics_expressions_and_nan_propagation() {
     let p_const = ExprProgram::compile("42").unwrap();
     let opts_const = StatsOptions {
         resample: ResampleMode::Average,
-        expressions: Some(vec![("42".to_string(), p_const)]),
+        expressions: Some(vec![("42".to_string(), p_const.into_program())]),
         ..StatsOptions::default()
     };
     let json_const = compute_resampled_statistics(
@@ -690,7 +691,7 @@ async fn resampled_statistics_unscale_raw_vs_scaled_and_expressions() {
     let prog = ExprProgram::compile("b1 + b2").unwrap();
     let opts_expr = StatsOptions {
         resample: ResampleMode::Average,
-        expressions: Some(vec![("b1 + b2".to_string(), prog)]),
+        expressions: Some(vec![("b1 + b2".to_string(), prog.into_program())]),
         ..StatsOptions::default()
     };
     let expr_json = compute_resampled_statistics(

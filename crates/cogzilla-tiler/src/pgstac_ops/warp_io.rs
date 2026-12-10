@@ -138,7 +138,7 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
             let lat = bounds[3] - (grid_row as f64 + 0.5) * dy;
             let exact = |i: usize| {
                 let across = bounds[0] + (i as f64 + 0.5) * dx;
-                if mercator && matches!(crs, CrsModel::Epsg3857) {
+                if mercator && matches!(crs, CrsModel::WEB_MERCATOR) {
                     return ifd.crs_to_pixel.forward(across, lat);
                 }
                 let (lon, lat) = if mercator { mercator_to_lonlat_deg(across, lat) } else { (across, lat) };
@@ -453,8 +453,9 @@ pub(crate) async fn resampled_planes_typed<T: PlaneFloat, S: CogBlockStore>(
             .resample(resample)
             .nodata(nodata)
             .unscale(unscale);
+        let web_mercator = cogzilla_proj::CrsModel::WEB_MERCATOR;
         let req = if mercator {
-            req.dst_crs(&cogzilla_proj::CrsModel::Epsg3857)
+            req.dst_crs(&web_mercator)
         } else {
             req.poly_mask(shape).return_mask(shape.is_some())
         };

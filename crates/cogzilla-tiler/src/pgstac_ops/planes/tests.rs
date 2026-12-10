@@ -75,7 +75,7 @@ fn default_look<'a>() -> Look<'a> {
 
 fn make_tile_request(z: u8, x: u32, y: u32, tile_size: u32, unscale: bool) -> TileRequest {
     TileRequest {
-        tile: TileCoord { z, x, y },
+        tile: TileCoord::new(z, x, y),
         tile_size,
         bands: RenderStyle::SingleBand {
             band_1based: 1,
@@ -246,8 +246,8 @@ async fn window_read_part_nearest_bilinear_oob_mask_and_max_values() {
 async fn window_read_tile_and_read_f64_precision() {
     let store = MemoryByteStore::new();
     let uri_3857 = "mem://pgstac_planes_tile_3857.tif";
-    let tile = TileCoord { z: 2, x: 1, y: 1 };
-    let (w, s, e, n) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(2, 1, 1);
+    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
     store.insert(
         uri_3857,
         make_typed_cog(1, 16, 16, [w, s, e, n], 3857, SampleType::Uint8, None, |_, _, _| 77.0),
@@ -651,8 +651,8 @@ async fn first_mosaic_small_tile_opens_two_ahead_and_ramps_on_partial_coverage()
     }
     impl CogBlockStore for CountingStore {}
 
-    let tile = TileCoord { z: 4, x: 5, y: 6 };
-    let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(tile);
+    let tile = TileCoord::new(4, 5, 6);
+    let [minx, miny, maxx, maxy] = cogzilla_proj::tile_bounds_3857(tile).to_array();
     let bbox_3857 = [minx, miny, maxx, maxy];
     let tile_size = 16u32;
 
@@ -932,8 +932,8 @@ async fn four_band_u16_png_folds_all_scenes_when_highest() {
 async fn issue_1983_pgstac_delayed_head_order_and_cancellation() {
     use crate::mosaic::loader::gated_store::{GateMode, GatedStore};
 
-    let tile = TileCoord { z: 4, x: 5, y: 6 };
-    let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(4, 5, 6);
+    let [minx, miny, maxx, maxy] = tile_bounds_3857(tile).to_array();
     let bbox = [minx, miny, maxx, maxy];
     let mem = MemoryByteStore::new();
     for (name, val) in [("s0", 11.0), ("s1", 22.0), ("s2", 33.0)] {
@@ -991,8 +991,8 @@ async fn issue_1983_pgstac_delayed_head_order_and_cancellation() {
 
 #[tokio::test]
 async fn planes_mosaic_last_asset_absent_as_respects_source_nodata_1902() {
-    let tile = TileCoord { z: 4, x: 5, y: 6 };
-    let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(4, 5, 6);
+    let [minx, miny, maxx, maxy] = tile_bounds_3857(tile).to_array();
     let bbox = [minx, miny, maxx, maxy];
     let scenes = vec![
         vec!["mem://p_a_data.tif".to_string(), "mem://p_a_qual.tif".to_string()],
@@ -1075,8 +1075,8 @@ async fn numeric_mosaic_keeps_a_wide_sample_after_scene_64() {
 async fn numeric_first_only_opens_scenes_needed_for_coverage() {
     use crate::mosaic::loader::gated_store::{GateMode, GatedStore};
 
-    let tile = TileCoord { z: 4, x: 5, y: 6 };
-    let (west, south, east, north) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(4, 5, 6);
+    let [west, south, east, north] = tile_bounds_3857(tile).to_array();
     let bbox = [west, south, east, north];
     let mem = MemoryByteStore::new();
     let full = "mem://first/full.tif";
@@ -1157,7 +1157,7 @@ async fn planes_tile_routes_scientific_jxl_for_u16_f32_and_rejects_wide_types() 
         ycbcr: None,
     };
 
-    let (west, south, east, north) = tile_bounds_3857(TileCoord { z: 0, x: 0, y: 0 });
+    let [west, south, east, north] = tile_bounds_3857(TileCoord::new(0, 0, 0)).to_array();
     let bbox = [west, south, east, north];
     let mem = MemoryByteStore::new();
     let uri_u16 = "mem://jxl_planes/u16_2b.tif";

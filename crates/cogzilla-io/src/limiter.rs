@@ -233,7 +233,8 @@ impl AimdLimiter {
         fetch_deadline: Duration,
         metrics: Arc<OriginPermitMetrics>,
     ) -> Self {
-        let mut limiter = Self::with_deadlines(min_limit, max_limit, permit_timeout, fetch_deadline);
+        let mut limiter =
+            Self::with_deadlines(min_limit, max_limit, permit_timeout, fetch_deadline);
         limiter.metrics = Some(metrics);
         limiter
     }
@@ -256,7 +257,8 @@ impl AimdLimiter {
             "COGZILLA_MAX_UPSTREAM_FETCHES",
             DEFAULT_UPSTREAM_MAX_FETCHES,
         );
-        let read_timeout = Duration::from_secs(parse_env_positive_u64("GDAL_HTTP_TIMEOUT").unwrap_or(30));
+        let read_timeout =
+            Duration::from_secs(parse_env_positive_u64("GDAL_HTTP_TIMEOUT").unwrap_or(30));
         Self::with_deadlines(
             DEFAULT_UPSTREAM_MIN_FETCHES.min(max_limit),
             max_limit,
@@ -549,8 +551,7 @@ impl std::fmt::Debug for OriginLimiterPool {
         let origins = st.entries.len();
         let in_flight: usize = st.entries.values().map(|e| e.limiter.in_flight()).sum();
         let throttles = st.evicted_throttles
-            + st
-                .entries
+            + st.entries
                 .values()
                 .map(|e| e.limiter.throttle_events())
                 .sum::<u64>();
@@ -723,8 +724,12 @@ impl OriginLimiterPool {
     /// Monotonic total throttle events across all tracked and previously evicted origins.
     pub fn throttle_events(&self) -> u64 {
         let st = self.state.lock();
-        st.evicted_throttles
-            .saturating_add(st.entries.values().map(|e| e.limiter.throttle_events()).sum())
+        st.evicted_throttles.saturating_add(
+            st.entries
+                .values()
+                .map(|e| e.limiter.throttle_events())
+                .sum(),
+        )
     }
 
     /// Number of origins currently tracked in the pool.

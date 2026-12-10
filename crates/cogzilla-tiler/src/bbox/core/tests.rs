@@ -1,7 +1,7 @@
 use super::*;
 use cogzilla_io::MemoryByteStore;
 #[cfg(feature = "expr-vm")]
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_kernel::{
     ColormapName, DemAlgorithm, LuptonParams, PansharpenParams, SpeckleAlgorithm,
     SpectralExpr,
@@ -500,7 +500,7 @@ async fn render_bbox_core_rejects_invalid_assets_bboxes_visual_multiband_and_het
     // 0 assets -> BadRequest
     let req = default_req(
         [0.0, 0.0, 8.0, 8.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         4,
         4,
         &style,
@@ -528,7 +528,7 @@ async fn render_bbox_core_rejects_invalid_assets_bboxes_visual_multiband_and_het
     ] {
         let bad_req = default_req(
             bad_bbox,
-            &CrsModel::Geographic,
+            wgs84_ref(),
             4,
             4,
             &style,
@@ -556,7 +556,7 @@ async fn render_bbox_core_rejects_invalid_assets_bboxes_visual_multiband_and_het
     ] {
         let visual_req = default_req(
             [0.0, 0.0, 8.0, 8.0],
-            &CrsModel::Geographic,
+            wgs84_ref(),
             4,
             4,
             &multi,
@@ -584,7 +584,7 @@ async fn render_bbox_core_rejects_invalid_assets_bboxes_visual_multiband_and_het
         };
         let em_req = default_req(
             [0.0, 0.0, 8.0, 8.0],
-            &CrsModel::Geographic,
+            wgs84_ref(),
             4,
             4,
             &expr_multi,
@@ -599,7 +599,7 @@ async fn render_bbox_core_rejects_invalid_assets_bboxes_visual_multiband_and_het
         // Non-visual format (RawF32) with ExprMulti succeeds
         let em_raw_req = default_req(
             [0.0, 0.0, 8.0, 8.0],
-            &CrsModel::Geographic,
+            wgs84_ref(),
             4,
             4,
             &expr_multi,
@@ -615,7 +615,7 @@ async fn render_bbox_core_rejects_invalid_assets_bboxes_visual_multiband_and_het
     // Out-of-bounds bbox -> NotFound
     let oob_req = default_req(
         [50.0, 50.0, 60.0, 60.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         4,
         4,
         &style,
@@ -663,7 +663,7 @@ async fn render_same_grid_bbox_enforces_working_mem_while_preleased_bypasses() {
     // 1024x1024 x 4 bands x f32 x 2 = 32 MiB > WORKING_MEM_RESERVE_THRESHOLD
     let req = default_req(
         [0.0, 0.0, 8.0, 8.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         1024,
         1024,
         &style,
@@ -713,7 +713,7 @@ async fn exact_f64_single_cog_preserves_precision_for_raw_f64_and_npy_f64() {
     // RawF64 preserves exact f64 values and turns nodata into NaN
     let req = default_req(
         [0.0, 0.0, 2.0, 2.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         2,
         2,
         &style,
@@ -763,7 +763,7 @@ async fn uint64_value_selecting_reads_and_stacks_preserve_low_bit() {
     let multi = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
     let ortho = OrthoOptions::default();
     let req =
-        default_req([0., 0., 1., 1.], &CrsModel::Geographic, 1, 1, &multi, OutputFormat::NpyF64, &ortho);
+        default_req([0., 0., 1., 1.], wgs84_ref(), 1, 1, &multi, OutputFormat::NpyF64, &ortho);
     let payload = |npy: Bytes| {
         assert!(npy_header_str(&npy).contains("<u8"));
         let start = 10 + u16::from_le_bytes([npy[8], npy[9]]) as usize;
@@ -809,7 +809,7 @@ async fn identity_unscale_preserves_uint32_in_raw_f64() {
     let style = single_style(1);
     let ortho = OrthoOptions::default();
     let mut req =
-        default_req([0., 0., 1., 1.], &CrsModel::Geographic, 1, 1, &style, OutputFormat::RawF64, &ortho);
+        default_req([0., 0., 1., 1.], wgs84_ref(), 1, 1, &style, OutputFormat::RawF64, &ortho);
     for unscale in [false, true] {
         req.unscale = unscale;
         let bytes = render_same_grid_bbox_with_ortho(&ctx, &cogs, &req).await.unwrap();
@@ -851,7 +851,7 @@ async fn averages_use_clipped_and_rotated_pixel_edges() {
         for format in [OutputFormat::RawF32, OutputFormat::RawF64] {
             let req = BboxRenderRequest {
                 resample: ResampleMode::Average,
-                ..default_req(bbox, &CrsModel::Geographic, width, 1, &style, format, &ortho)
+                ..default_req(bbox, wgs84_ref(), width, 1, &style, format, &ortho)
             };
             let bytes =
                 render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(cog), &req).await.unwrap();
@@ -880,7 +880,7 @@ async fn nearest_rounds_before_compacting_large_source_column() {
     let ortho = OrthoOptions::default();
     let req = default_req(
         [65536.499, 0., 65537.499, 1.],
-        &CrsModel::Epsg3857,
+        web_mercator_ref(),
         1,
         1,
         &style,
@@ -924,7 +924,7 @@ async fn rpc_samples_isolated_relief_and_pansharpen_uses_requested_height() {
     let pan = Arc::new(OpenedCog::from_index(7102, pan.uri.clone(), index));
     let style = single_style(1);
     let ortho = OrthoOptions { dem_url: Some("mem://dem".into()), ..Default::default() };
-    let req = default_req(bbox, &CrsModel::Geographic, 256, 256, &style, OutputFormat::RawF32, &ortho);
+    let req = default_req(bbox, wgs84_ref(), 256, 256, &style, OutputFormat::RawF32, &ortho);
     let heights = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&pan), &req).await.unwrap();
     assert_eq!(decode_f32s(&heights)[2 * 256 + 2], 3.);
     let sharpen = RenderStyle::Pansharpen {
@@ -1002,7 +1002,7 @@ async fn exact_f64_multi_cog_promotes_sample_types_and_encodes_raw_and_npy() {
     // RawF64 multi-COG concatenates both planes as little-endian f64
     let raw_req = default_req(
         [0.0, 0.0, 2.0, 2.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         2,
         2,
         &multi,
@@ -1086,7 +1086,7 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
         unscale: true,
         ..default_req(
             [0.0, 0.0, 4.0, 4.0],
-            &CrsModel::Geographic,
+            wgs84_ref(),
             4,
             4,
             &style,
@@ -1106,7 +1106,7 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
         color_formula: Some(&cf),
         ..default_req(
             [0.0, 0.0, 4.0, 4.0],
-            &CrsModel::Geographic,
+            wgs84_ref(),
             4,
             4,
             &style,
@@ -1129,7 +1129,7 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
         };
         let expr_req = default_req(
             [0.0, 0.0, 4.0, 4.0],
-            &CrsModel::Geographic,
+            wgs84_ref(),
             4,
             4,
             &expr,
@@ -1147,7 +1147,7 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
 
         let expr_raw_req = default_req(
             [0.0, 0.0, 4.0, 4.0],
-            &CrsModel::Geographic,
+            wgs84_ref(),
             4,
             4,
             &expr,
@@ -1208,7 +1208,7 @@ async fn render_bbox_reprojects_between_wgs84_and_epsg3857_and_supports_native_p
     // Geographic COG -> EPSG:3857 output
     let req_to_merc = default_req(
         [100_000.0, 100_000.0, 1_000_000.0, 1_000_000.0],
-        &CrsModel::Epsg3857,
+        web_mercator_ref(),
         4,
         4,
         &style,
@@ -1226,7 +1226,7 @@ async fn render_bbox_reprojects_between_wgs84_and_epsg3857_and_supports_native_p
     // EPSG:3857 COG -> Geographic output
     let req_to_geo = default_req(
         [1.0, 1.0, 9.0, 9.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         4,
         4,
         &style,
@@ -1246,7 +1246,7 @@ async fn render_bbox_reprojects_between_wgs84_and_epsg3857_and_supports_native_p
         native_preview: true,
         ..default_req(
             [0.0, 0.0, 0.0, 0.0],
-            &CrsModel::Geographic,
+            wgs84_ref(),
             5,
             5,
             &style,
@@ -1315,7 +1315,7 @@ async fn render_bbox_resampling_and_overview_ifd_selection() {
     // Nearest vs Bilinear on 2x2 upsampled to 4x4
     let req_nn = default_req(
         [0.0, 0.0, 2.0, 2.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         4,
         4,
         &style,
@@ -1348,7 +1348,7 @@ async fn render_bbox_resampling_and_overview_ifd_selection() {
     // Low-res render of 64x64 COG exercises overview IFD selection
     let req_ovr = default_req(
         [0.0, 0.0, 64.0, 64.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         4,
         4,
         &style,
@@ -1390,7 +1390,7 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
     // Embedded GDAL_NODATA masks pixel 0
     let req = default_req(
         [0.0, 0.0, 2.0, 2.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         2,
         2,
         &style,
@@ -1491,9 +1491,10 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
     .unwrap();
     assert!(npy.starts_with(b"\x93NUMPY"));
 
-    // ColorFormula + CustomColormap on PNG
+    // ColorFormula + CustomColormapLookup on PNG
     let cf = ColorFormula::parse("Gamma RGB 2.0").unwrap();
-    let lut = CustomColormap::from_json_str(r#"{"0":[0,0,0,255],"255":[255,0,0,255]}"#, false)
+    let lut = CustomColormapLookup::from_json(r#"{"0":[0,0,0,255],"255":[255,0,0,255]}"#, cogzilla_kernel::colormap::JsonKind::Auto, cogzilla_kernel::ColormapKeys::Raw)
+        .unwrap()
         .unwrap();
     let png_styled = render_same_grid_bbox_with_ortho(
         &ctx,
@@ -1545,7 +1546,7 @@ async fn render_bbox_polygon_mask_clips_pixels_and_enforces_work_budget() {
         poly_mask: Some(&poly_right),
         ..default_req(
             [0.0, 0.0, 8.0, 8.0],
-            &CrsModel::Geographic,
+            wgs84_ref(),
             8,
             8,
             &style,
@@ -1649,7 +1650,7 @@ async fn render_bbox_core_multi_cog_homogeneous_fused_stats_and_rpc00b() {
     };
     let req_ndvi = default_req(
         [0.0, 0.0, 8.0, 8.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         4,
         4,
         &ndvi,
@@ -1669,7 +1670,7 @@ async fn render_bbox_core_multi_cog_homogeneous_fused_stats_and_rpc00b() {
     let stats_opts = StatsOptions::default();
     let stats_req = default_req(
         [0.0, 0.0, 8.0, 8.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         4,
         4,
         &style,
@@ -1705,7 +1706,7 @@ async fn render_bbox_core_multi_cog_homogeneous_fused_stats_and_rpc00b() {
         std::slice::from_ref(&cog1),
         &default_req(
             [0.0, 0.0, 8.0, 8.0],
-            &CrsModel::Geographic,
+            wgs84_ref(),
             4,
             4,
             &style,
@@ -1725,7 +1726,7 @@ async fn render_bbox_core_multi_cog_homogeneous_fused_stats_and_rpc00b() {
             std::slice::from_ref(&rpc_cog),
             &default_req(
                 [1.0, 1.0, 7.0, 7.0],
-                &CrsModel::Geographic,
+                wgs84_ref(),
                 4,
                 4,
                 &style,
@@ -1757,4 +1758,14 @@ fn estimate_bbox_working_bytes(
         widen_to_f64,
         if return_mask { 1 } else { 0 },
     )
+}
+
+fn wgs84_ref() -> &'static CrsModel {
+    static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
+    W.get_or_init(|| CrsModel::WGS84)
+}
+
+fn web_mercator_ref() -> &'static CrsModel {
+    static M: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
+    M.get_or_init(|| CrsModel::WEB_MERCATOR)
 }

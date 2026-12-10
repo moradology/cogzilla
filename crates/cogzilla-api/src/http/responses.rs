@@ -152,7 +152,7 @@ pub(super) fn attach_tile_geo_headers_opts<B>(
         attach_geo_headers_formatted(
             resp,
             bbox,
-            Some(tms_def.epsg),
+            u16::try_from(tms_def.epsg).ok(),
             !opts.use_python_float && tms == "WorldCRS84Quad",
             opts.use_python_float,
         );

@@ -53,7 +53,7 @@ fn write_single_band_cog(
     hole_rows: u32,
     fill_val: f64,
 ) {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let st = match sample {
         GeoTiffSample::F64 => SampleType::Float64,
         GeoTiffSample::I32 => SampleType::Int32,
@@ -73,7 +73,7 @@ fn write_single_band_cog(
 #[tokio::test]
 async fn mosaic_f64_return_mask_false_is_bit_exact_with_return_mask_true() {
     let dir = TempDir::new("mosaic_return_mask_f64_1275");
-    let tile = TileCoord { z: 9, x: 270, y: 173 };
+    let tile = TileCoord::new(9, 270, 173);
     let dim = 256usize;
     let n_px = dim * dim;
     let hole_rows = 32u32;
@@ -200,7 +200,7 @@ async fn mosaic_f64_return_mask_false_is_bit_exact_with_return_mask_true() {
 #[tokio::test]
 async fn mosaic_int32_and_uint32_return_mask_false_is_bit_exact_with_return_mask_true() {
     let dir = TempDir::new("mosaic_return_mask_int32_uint32_1275");
-    let tile = TileCoord { z: 9, x: 270, y: 173 };
+    let tile = TileCoord::new(9, 270, 173);
     let dim = 256usize;
     let n_px = dim * dim;
     let hole_rows = 32u32;

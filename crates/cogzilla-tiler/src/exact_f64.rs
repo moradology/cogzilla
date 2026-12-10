@@ -383,7 +383,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     let w = width.clamp(1, 4096) as usize;
     let h = height.clamp(1, 4096) as usize;
     let crs = if native_preview && !cog.index.is_georeferenced() {
-        cogzilla_proj::CrsModel::Geographic
+        cogzilla_proj::CrsModel::WGS84
     } else {
         engine.get_or_build_crs(cog)?
     };
@@ -408,9 +408,9 @@ async fn sample_exact_into<S: CogBlockStore>(
     } else {
         let cx = 0.5 * (bbox[0] + bbox[2]);
         let cy = 0.5 * (bbox[1] + bbox[3]);
-        let (s0x, s0y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::NONE, cx, cy);
-        let (s1x, s1y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::NONE, cx + dlx, cy);
-        let (s2x, s2y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::NONE, cx, cy + dly);
+        let (s0x, s0y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx, cy);
+        let (s1x, s1y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx + dlx, cy);
+        let (s2x, s2y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::Unwrapped, cx, cy + dly);
         let rx = (s1x - s0x).hypot(s1y - s0y);
         let ry = (s2x - s0x).hypot(s2y - s0y);
         if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
@@ -544,7 +544,11 @@ async fn sample_exact_into<S: CogBlockStore>(
         let outside = if let Some(ref resolved) = rpc_ctx {
             ortho.dem_url.is_none()
                 && !crate::ortho::wgs84_boxes_intersect(
-                    resolved.model.wgs84_bounds(full.width, full.height, resolved.base_height),
+                    resolved
+                        .model
+                        .wgs84_bounds(full.width, full.height, resolved.base_height)
+                        .to_unwrapped_bounds()
+                        .to_array(),
                     crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox),
                 )
         } else {

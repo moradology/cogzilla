@@ -103,9 +103,8 @@ fn unfilter_sub4_sse2(row: &mut [u8]) {
     unsafe {
         let mut a = _mm_setzero_si128();
         for chunk in row.chunks_exact_mut(4) {
-            let cur = _mm_cvtsi32_si128(i32::from_ne_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3],
-            ]));
+            let cur =
+                _mm_cvtsi32_si128(i32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
             a = _mm_add_epi8(a, cur);
             chunk.copy_from_slice(&_mm_cvtsi128_si32(a).to_ne_bytes());
         }
@@ -389,7 +388,9 @@ fn unfilter_scanline(
             unfilter_paeth(row, prev, bpp);
             Ok(())
         }
-        other => Err(CodecError::Png(format!("unsupported PNG row filter {other}"))),
+        other => Err(CodecError::Png(format!(
+            "unsupported PNG row filter {other}"
+        ))),
     }
 }
 
@@ -420,11 +421,7 @@ fn validate_ihdr(data: &[u8]) -> Result<Ihdr, CodecError> {
     }
     let valid_combo = matches!(
         (color_type, bit_depth),
-        (0, 1 | 2 | 4 | 8 | 16)
-            | (2, 8 | 16)
-            | (3, 1 | 2 | 4 | 8)
-            | (4, 8 | 16)
-            | (6, 8 | 16)
+        (0, 1 | 2 | 4 | 8 | 16) | (2, 8 | 16) | (3, 1 | 2 | 4 | 8) | (4, 8 | 16) | (6, 8 | 16)
     );
     if !valid_combo {
         return Err(CodecError::Png(format!(
@@ -484,7 +481,9 @@ fn scale_subbyte_gray(val: u8, bit_depth: u8) -> u8 {
 
 fn next_chunk<'a>(chunks: &mut &'a [u8]) -> Result<(&'a [u8], &'a [u8]), CodecError> {
     let Some((len, rest)) = chunks.split_first_chunk::<4>() else {
-        return Err(CodecError::Png("truncated PNG stream (missing IEND)".into()));
+        return Err(CodecError::Png(
+            "truncated PNG stream (missing IEND)".into(),
+        ));
     };
     let len = u32::from_be_bytes(*len) as usize;
     let truncated = || CodecError::Png("truncated PNG chunk".into());
@@ -592,8 +591,14 @@ pub fn decode_png_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     } else {
         let mut sum = Some(0usize);
         for p in 0..7 {
-            let pw = ihdr.width.saturating_sub(ADAM7_X0[p]).div_ceil(ADAM7_XSTEP[p]);
-            let ph = ihdr.height.saturating_sub(ADAM7_Y0[p]).div_ceil(ADAM7_YSTEP[p]);
+            let pw = ihdr
+                .width
+                .saturating_sub(ADAM7_X0[p])
+                .div_ceil(ADAM7_XSTEP[p]);
+            let ph = ihdr
+                .height
+                .saturating_sub(ADAM7_Y0[p])
+                .div_ceil(ADAM7_YSTEP[p]);
             sum = sum.and_then(|acc| acc.checked_add(pass_filtered_bytes(pw, ph, bpp_bits)?));
         }
         sum
@@ -654,7 +659,11 @@ pub fn decode_png_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
                 if ch == 1 {
                     pixels[out_off] = g;
                 } else {
-                    let a = if trns_gray_key == Some(g as u16) { 0 } else { 255 };
+                    let a = if trns_gray_key == Some(g as u16) {
+                        0
+                    } else {
+                        255
+                    };
                     pixels[out_off..out_off + 4].copy_from_slice(&[g, g, g, a]);
                 }
             }

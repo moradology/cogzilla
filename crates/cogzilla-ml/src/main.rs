@@ -214,7 +214,7 @@ enum Commands {
         /// Optional explicit nodata fill value
         #[arg(long, allow_hyphen_values = true)]
         nodata: Option<f32>,
-        /// Optional isoband increment (uses march_isobands for vector output; aliases: `--increment`, `--interval`)
+        /// Optional isoband increment (uses isobands for vector output; aliases: `--increment`, `--interval`)
         #[arg(long, aliases = ["increment", "interval"])]
         isobands: Option<f32>,
         /// Optional discrete class ID to omit when polygonizing (e.g. 0)

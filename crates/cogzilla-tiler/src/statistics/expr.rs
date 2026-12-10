@@ -89,7 +89,7 @@ pub(super) struct ExprStatsParams<'a> {
     pub(super) tile_ys: &'a Option<Vec<Vec<usize>>>,
     pub(super) denom_pixels: usize,
     pub(super) opts: &'a StatsOptions,
-    pub(super) exprs: &'a [(String, cogzilla_kernel::ExprProgram)],
+    pub(super) exprs: &'a [(String, crate::ExprProgram)],
     pub(super) gpu: Option<&'a crate::gpu::GpuBackend>,
 }
 
@@ -197,7 +197,7 @@ pub(super) fn compute_expression_statistics_cpu(
                         &gs,
                         denom_pixels,
                         expr_str,
-                        &opts.core(),
+                        opts,
                         HistDtype::for_expression(
                             expr_str,
                             cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale),
@@ -371,7 +371,7 @@ pub(super) fn compute_expression_statistics_cpu(
             HistDtype::for_expression(expr_str, cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale))
         });
         let val = super::cpu::finalize_acc_with_optional_gpu(
-            BandStatsAcc::Floats(vals),
+            BandStatsAcc::from_f32_values(vals),
             gpu,
             dtype,
             &BandStatsFinalize {
@@ -381,7 +381,7 @@ pub(super) fn compute_expression_statistics_cpu(
                 offset: 0.0,
                 nodata_override: None,
                 description: expr_str,
-                opts: &opts.core(),
+                opts,
                 dtype: Some(dtype),
             },
         );

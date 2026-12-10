@@ -566,7 +566,7 @@ async fn ndjson_json_parity_empty_chunks_and_working_mem_lease() {
         };
         let big_geo = ZarrGeo {
             crs: cogzilla_zarr::ZarrCrs {
-                model: CrsModel::Geographic,
+                model: CrsModel::WGS84,
                 epsg: Some(4326),
                 description: "EPSG:4326".into(),
             },

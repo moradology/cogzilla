@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 #[cfg(all(test, feature = "expr-vm"))]
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_kernel::{
     OutputFormat, empty_tile_bytes,
 };
@@ -84,7 +84,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             && crate::output::select::supports_exact_f64_resample(req.resample)
             && let Some(b1) = req.style.direct_band_indices()
         {
-            let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(req.tile);
+            let [minx, miny, maxx, maxy] = cogzilla_proj::tile_bounds_3857(req.tile).to_array();
             let ts = req.tile_size as usize;
             let n_px = ts * ts;
             let mut vals = Vec::with_capacity(b1.len() * n_px);
@@ -101,7 +101,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     cog,
                     &crate::bbox::ExactF64RenderRequest {
                         bbox: [minx, miny, maxx, maxy],
-                        dst_crs: &cogzilla_proj::CrsModel::Epsg3857,
+                        dst_crs: &cogzilla_proj::CrsModel::WEB_MERCATOR,
                         native_preview: false,
                         width: req.tile_size,
                         height: req.tile_size,
@@ -201,7 +201,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         validate_multi_cog_grid(cogs, ifd_idx)?;
         let ifd = &primary.index.ifds[ifd_idx];
 
-        let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
+        let [bx0, _, bx1, _] = tile_bounds_3857(req.tile).to_array();
         let tile_pixel_size_m = (bx1 - bx0) / N as f64;
         let tile_range @ (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
             &plan,

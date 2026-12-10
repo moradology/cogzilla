@@ -152,6 +152,6 @@ pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
     composite_ops::compute_mosaic_scenes_statistics_with_fold(
         &engine.tiler, scenes, wgs_bbox, poly_mask, &opts, stats_opts,
         |db, st| build_style_for_output(pq, db, st, OutputFormat::RawF32, "application/octet-stream"),
-        |cog, eff_bbox, cap| resolve_bbox_query_dims_with_ortho(engine, cog, &BboxDimsQuery { dst_crs: &cogzilla_tiler::CrsModel::Geographic, wgs_bbox: eff_bbox, dst_bbox: eff_bbox, max_dim: cap, q_w: pq.width, q_h: pq.height, ortho: &cogzilla_tiler::ortho::OrthoOptions::default() }),
+        |cog, eff_bbox, cap| resolve_bbox_query_dims_with_ortho(engine, cog, &BboxDimsQuery { dst_crs: &cogzilla_tiler::CrsModel::WGS84, wgs_bbox: eff_bbox, dst_bbox: eff_bbox, max_dim: cap, q_w: pq.width, q_h: pq.height, ortho: &cogzilla_tiler::ortho::OrthoOptions::default() }),
     ).await
 }

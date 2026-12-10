@@ -13,40 +13,41 @@ fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
             Affine2D { a: 30.0, b: 0.0, c: 500_000.0, d: 0.0, e: -30.0, f: 4_250_000.0 },
             4096,
             4096,
-            TileCoord { z: 5, x: 5, y: 12 },
+            TileCoord::new(5, 5, 12),
         ),
         (
             32610,
             Affine2D { a: 30.0, b: 0.0, c: 500_000.0, d: 0.0, e: -30.0, f: 4_250_000.0 },
             4096,
             4096,
-            TileCoord { z: 8, x: 40, y: 98 },
+            TileCoord::new(8, 40, 98),
         ),
         (
             5070,
             Affine2D { a: 1000.0, b: 0.0, c: -2_000_000.0, d: 0.0, e: -1000.0, f: 3_000_000.0 },
             4000,
             3000,
-            TileCoord { z: 4, x: 3, y: 6 },
+            TileCoord::new(4, 3, 6),
         ),
         (
             3413,
             Affine2D { a: 1000.0, b: 0.0, c: -1_000_000.0, d: 0.0, e: -1000.0, f: 1_000_000.0 },
             2000,
             2000,
-            TileCoord { z: 3, x: 3, y: 1 },
+            TileCoord::new(3, 3, 1),
         ),
     ];
 
     for &(epsg, p2c, w, h, tile) in cases {
-        let gk = GeoKeys {
-            projected_cs_type: Some(epsg),
-            ..Default::default()
+        let gk = {
+            let mut gk = GeoKeys::default();
+            gk.projected_cs_type = Some(epsg);
+            gk
         };
-        let crs = CrsModel::from_geo_keys(&gk).unwrap();
+        let crs = gk.to_crs_model().unwrap();
         let c2p = p2c.invert().unwrap();
         let plan = CoordPlan::<256>::build(&crs, &c2p, None, w, h, tile)
-            .unwrap_or_else(|| panic!("expected non-empty plan for EPSG:{epsg} z={}", tile.z));
+            .unwrap_or_else(|| panic!("expected non-empty plan for EPSG:{epsg} z={}", tile.z()));
         let eval_plan_px = |px: usize, py: usize| -> (f32, f32) {
             match &plan {
                 CoordPlan::Exact2D { u, v, .. } => (u[py * 256 + px], v[py * 256 + px]),
@@ -70,7 +71,7 @@ fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
             }
         };
 
-        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
         let step_x = (max_x - min_x) / 256.0;
         let step_y = (max_y - min_y) / 256.0;
         let fw = w as f32;
@@ -82,7 +83,7 @@ fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
             let my = max_y - (py as f64 + 0.5) * step_y;
             for px in 0..256 {
                 let mx = min_x + (px as f64 + 0.5) * step_x;
-                let (sx, sy) = crs.from_3857(mx, my);
+                let (sx, sy) = crate::tiles::from_3857(&crs, mx, my);
                 if !sx.is_finite() || !sy.is_finite() {
                     continue;
                 }
@@ -94,7 +95,7 @@ fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
                     assert!(
                         au.is_finite() && av.is_finite(),
                         "EPSG:{epsg} z={} pixel ({px},{py}) missed in-bounds ({eu},{ev})",
-                        tile.z
+                        tile.z()
                     );
                     let err = (au - eu).abs().max((av - ev).abs());
                     max_err = max_err.max(err);
@@ -106,7 +107,7 @@ fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
         assert!(
             max_err <= 0.055,
             "EPSG:{epsg} z={} max projection error {max_err} px > 0.055 px",
-            tile.z
+            tile.z()
         );
     }
 }
@@ -118,13 +119,13 @@ fn keys(f: impl FnOnce(&mut GeoKeys)) -> GeoKeys {
 }
 
 /// North-up (or rotated and sheared) synthetic raster of `npx` x `npx` pixels over `extent_m`.
-
 fn grid2d_gate_raster(epsg: u16, ox: f64, oy: f64, extent_m: f64, npx: u32, rot_deg: f64) -> (CrsModel, Affine2D) {
-    let gk = GeoKeys {
-        projected_cs_type: Some(epsg),
-        ..Default::default()
+    let gk = {
+        let mut gk = GeoKeys::default();
+        gk.projected_cs_type = Some(epsg);
+        gk
     };
-    let crs = CrsModel::from_geo_keys(&gk).unwrap();
+    let crs = gk.to_crs_model().unwrap();
     let res = extent_m / npx as f64;
     let (s, c) = rot_deg.to_radians().sin_cos();
     let shear = if rot_deg != 0.0 { 0.2 } else { 0.0 };
@@ -133,7 +134,6 @@ fn grid2d_gate_raster(epsg: u16, ox: f64, oy: f64, extent_m: f64, npx: u32, rot_
 }
 
 /// Pixels of a `Grid2D` plan whose interpolated centre lies inside the raster sample extent.
-
 fn grid2d_pixels_in_raster(plan: &CoordPlan<256>, npx: u32) -> usize {
     let CoordPlan::Grid2D { grid_u, grid_v, .. } = plan else {
         panic!("expected Grid2D");
@@ -163,7 +163,7 @@ fn low_zoom_smooth_tiles_are_promoted_to_grid2d() {
     // A 16 px CONUS Albers raster: the two z2 tiles that hold it are smooth enough for the grid.
     let (crs, c2p) = grid2d_gate_raster(5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 16, 0.0);
     for (x, y) in [(0u32, 1u32), (1, 1)] {
-        let tile = TileCoord { z: 2, x, y };
+        let tile = TileCoord::new(2, x, y);
         let plan = CoordPlan::<256>::build(&crs, &c2p, None, 16, 16, tile).expect("tile holds the raster");
         assert!(matches!(plan, CoordPlan::Grid2D { .. }), "z2/{x}/{y} must use the 17x17 grid");
         assert!(grid2d_pixels_in_raster(&plan, 16) > 0);
@@ -176,14 +176,14 @@ fn grid2d_tile_with_no_pixel_in_the_raster_is_none() {
     // knots overlaps the raster but no output pixel centre lands inside it.
     let cases: &[(u16, f64, f64, f64, u32, f64, TileCoord)] = &[
         // curved low-zoom footprint south of the raster
-        (5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 16, 0.0, TileCoord { z: 2, x: 0, y: 2 }),
-        (5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 16, 0.0, TileCoord { z: 2, x: 1, y: 2 }),
-        (5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 16, 0.0, TileCoord { z: 2, x: 0, y: 3 }),
+        (5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 16, 0.0, TileCoord::new(2, 0, 2)),
+        (5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 16, 0.0, TileCoord::new(2, 1, 2)),
+        (5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 16, 0.0, TileCoord::new(2, 0, 3)),
         // the same above z8, where the grid was already in use before low-zoom promotion
-        (5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 4096, 0.0, TileCoord { z: 9, x: 72, y: 177 }),
+        (5070, -2_400_000.0, 3_200_000.0, 4_800_000.0, 4096, 0.0, TileCoord::new(9, 72, 177)),
         // rotated raster: one cell's own bounding box overlaps the raster corner, the cell does not
-        (32633, 200_000.0, 7_500_000.0, 600_000.0, 4096, 30.0, TileCoord { z: 7, x: 70, y: 35 }),
-        (3034, 2_000_000.0, 5_500_000.0, 4_000_000.0, 256, 30.0, TileCoord { z: 3, x: 2, y: 1 }),
+        (32633, 200_000.0, 7_500_000.0, 600_000.0, 4096, 30.0, TileCoord::new(7, 70, 35)),
+        (3034, 2_000_000.0, 5_500_000.0, 4_000_000.0, 256, 30.0, TileCoord::new(3, 2, 1)),
     ];
     for &(epsg, ox, oy, extent, npx, rot, tile) in cases {
         let (crs, c2p) = grid2d_gate_raster(epsg, ox, oy, extent, npx, rot);
@@ -191,7 +191,7 @@ fn grid2d_tile_with_no_pixel_in_the_raster_is_none() {
         assert!(
             plan.is_none(),
             "EPSG:{epsg} {npx}px rot={rot} {}/{}/{} has no pixel in the raster and must be None",
-            tile.z, tile.x, tile.y
+            tile.z(), tile.x(), tile.y()
         );
     }
 }
@@ -203,7 +203,7 @@ fn grid2d_plans_always_hold_a_pixel_inside_the_raster() {
     for z in 2u8..=5 {
         for y in 0..(1u32 << z) {
             for x in 0..(1u32 << z) {
-                let tile = TileCoord { z, x, y };
+                let tile = TileCoord::new(z, x, y);
                 if let Some(plan @ CoordPlan::Grid2D { .. }) = CoordPlan::<256>::build(&crs, &c2p, None, 16, 16, tile) {
                     grids += 1;
                     assert!(grid2d_pixels_in_raster(&plan, 16) > 0, "{z}/{x}/{y} is Grid2D with no pixel in the raster");
@@ -220,14 +220,14 @@ fn grid2d_raster_gate_leaves_source_bounds_pixel_exact() {
     // from the knot one pixel past its far edge: these tiles end within one output pixel of the
     // raster's last column/row and must stay `all_in_bounds`.
     let (crs, c2p) = grid2d_gate_raster(32610, 200_000.0, 5_000_000.0, 600_000.0, 4096, 30.0);
-    let plan = CoordPlan::<256>::build(&crs, &c2p, None, 4096, 4096, TileCoord { z: 13, x: 1290, y: 3037 }).unwrap();
+    let plan = CoordPlan::<256>::build(&crs, &c2p, None, 4096, 4096, TileCoord::new(13, 1290, 3037)).unwrap();
     assert!(matches!(plan, CoordPlan::Grid2D { .. }));
     assert_eq!(plan.src_pixel_bounds(), (0, 36, 2654, 2686));
     assert!(plan.all_in_bounds());
 
     // A tile straddling the raster edge keeps the full window of the pixels it holds.
     let (crs, c2p) = grid2d_gate_raster(32610, 200_000.0, 5_000_000.0, 600_000.0, 16, 0.0);
-    let plan = CoordPlan::<256>::build(&crs, &c2p, None, 16, 16, TileCoord { z: 9, x: 75, y: 192 }).unwrap();
+    let plan = CoordPlan::<256>::build(&crs, &c2p, None, 16, 16, TileCoord::new(9, 75, 192)).unwrap();
     assert_eq!(plan.src_pixel_bounds(), (0, 0, 11, 14));
     assert!(!plan.all_in_bounds());
 }
@@ -296,12 +296,12 @@ fn coord_plan_high_res_low_zoom_does_not_overflow_i32() {
     };
     let crs_to_pixel = pixel_to_crs.invert().unwrap();
     let plan = CoordPlan::<256>::build(
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         &crs_to_pixel,
         None,
         1024,
         1024,
-        TileCoord { z: 0, x: 0, y: 0 },
+        TileCoord::new(0, 0, 0),
     );
     assert!(plan.is_some(), "high-res COG at z=0 must not overflow i32 and drop tile");
 }
@@ -309,9 +309,9 @@ fn coord_plan_high_res_low_zoom_does_not_overflow_i32() {
 #[test]
 fn antimeridian_utm_bounds_and_zoom_range_are_accurate() {
     // UTM Zone 60N (EPSG:32660, central meridian 177°E) 10m raster spanning ~179.5°E to ~179.5°W
-    let crs = CrsModel::from_geo_keys(&keys(|k| {
+    let crs = (keys(|k| {
         k.projected_cs_type = Some(32660);
-    }))
+    })).to_crs_model()
     .unwrap();
     let (cx, cy) = crs.from_lonlat_deg(180.0, 0.0);
     let aff = Affine2D {
@@ -322,17 +322,17 @@ fn antimeridian_utm_bounds_and_zoom_range_are_accurate() {
         e: -10.0,
         f: cy + 50_000.0,
     };
-    let b = crs.wgs84_bounds(&aff, None, 10_000, 10_000);
-    assert_eq!(b[0], -180.0);
-    assert_eq!(b[2], 180.0);
+    let b = crs.wgs84_bounds(&aff, None, 10_000, 10_000).to_unwrapped_bounds();
+    assert_eq!(b.min_x, -180.0);
+    assert_eq!(b.max_x, 180.0);
     let (_minz, maxz) = crs.web_mercator_zoom_range(&aff, 10_000, 10_000, 16.0);
     assert!(maxz >= 13, "10m antimeridian raster should have maxzoom >= 13, got {maxz}");
 
     // Polar-centered Polar Stereographic (EPSG:3413) 100m raster at North Pole (lat=90°):
     // world_crs84_zoom_range must not collapse to 0 from the 1/cos(lat) longitude singularity.
-    let polar = CrsModel::from_geo_keys(&keys(|k| {
+    let polar = (keys(|k| {
         k.projected_cs_type = Some(3413);
-    }))
+    })).to_crs_model()
     .unwrap();
     let polar_aff = Affine2D {
         a: 100.0,
@@ -358,9 +358,9 @@ fn sentinel2_and_mercator_zoom_range_match_titiler() {
 
     // Nine ground-truth grids matching rio-tiler 9.4 (7 UTM, 1 geographic, 1 Web Mercator).
     let utm = |epsg: u16| {
-        CrsModel::from_geo_keys(&keys(|k| {
+        (keys(|k| {
             k.projected_cs_type = Some(epsg);
-        }))
+        })).to_crs_model()
         .unwrap()
     };
     let zooms = |crs: &CrsModel, width: u32, height: u32, bounds: [f64; 4]| {
@@ -394,9 +394,9 @@ fn sentinel2_and_mercator_zoom_range_match_titiler() {
         zooms(&utm(32755), 10_980, 10_980, [300_000.0, 5_690_220.0, 409_800.0, 5_800_020.0]),
         (8, 14)
     );
-    assert_eq!(zooms(&CrsModel::Geographic, 3_600, 1_800, [-10.0, 30.0, 26.0, 48.0]), (3, 7));
+    assert_eq!(zooms(&CrsModel::WGS84, 3_600, 1_800, [-10.0, 30.0, 26.0, 48.0]), (3, 7));
     assert_eq!(
-        zooms(&CrsModel::Epsg3857, 4_096, 2_048, [500_000.0, 5_300_000.0, 622_304.0, 5_361_152.0]),
+        zooms(&CrsModel::WEB_MERCATOR, 4_096, 2_048, [500_000.0, 5_300_000.0, 622_304.0, 5_361_152.0]),
         (9, 12)
     );
 }
@@ -413,17 +413,17 @@ fn geographic_0_360_wraps_western_hemisphere() {
         f: 90.0,
     };
     let c2p = p2c.invert().unwrap();
-    assert!(CrsModel::Geographic.is_geographic_0_360(&p2c, 360));
-    let wb = CrsModel::Geographic.wgs84_bounds(&p2c, None, 360, 180);
-    assert_eq!(wb, [-180.0, -90.0, 180.0, 90.0]);
+    assert!(CrsModel::WGS84.lon_domain(&p2c, 360).is_0_360());
+    let wb = CrsModel::WGS84.wgs84_bounds(&p2c, None, 360, 180);
+    assert_eq!(wb.to_unwrapped_bounds().to_array(), [-180.0, -90.0, 180.0, 90.0]);
     // Western Hemisphere WebMercator tile (z=2, x=0, y=1 covers lon -180..-90, lat 0..66.5)
     let plan = CoordPlan::<256>::build(
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         &c2p,
         None,
         360,
         180,
-        TileCoord { z: 2, x: 0, y: 1 },
+        TileCoord::new(2, 0, 1),
     )
     .expect("0..360 geographic grid should intersect Western Hemisphere tile");
     let (c0, c1, _, _) = plan.src_pixel_bounds();
@@ -432,7 +432,7 @@ fn geographic_0_360_wraps_western_hemisphere() {
     // Verify EPSG:3395 World Mercator forward/inverse round-trip accuracy (< 1e-9 deg)
     for (lon, lat) in [(10.0, 45.0), (-122.4194, 37.7749), (140.0, -35.0), (0.0, 0.0)] {
         let world = CrsModel::from_epsg(3395).unwrap();
-        let (mx, my) = CrsModel::Geographic.transform_point(&world, lon, lat).unwrap();
+        let (mx, my) = CrsModel::WGS84.transformer_to(&world).point(lon, lat).ok().unwrap();
         let (rlon, rlat) = world.to_lonlat_deg(mx, my);
         assert!(
             (rlon - lon).abs() < 1e-9 && (rlat - lat).abs() < 1e-9,
@@ -456,8 +456,8 @@ fn laea_antipode_tile_does_not_interpolate_ghost_pixels() {
     };
     let c2p = p2c.invert().unwrap();
     for tile in [
-        TileCoord { z: 9, x: 14, y: 342 },
-        TileCoord { z: 12, x: 113, y: 2743 },
+        TileCoord::new(9, 14, 342),
+        TileCoord::new(12, 113, 2743),
     ] {
         let plan = CoordPlan::<256>::build(&crs, &c2p, None, 4000, 4000, tile);
         assert!(
@@ -479,19 +479,22 @@ fn geographic_antimeridian_preserves_native_bounds_and_west_tile_wrapping() {
         f: 0.0,
     };
     assert_eq!(
-        CrsModel::Geographic.wgs84_bounds(&p2c_east, None, 1024, 1024),
+        CrsModel::WGS84
+            .wgs84_bounds(&p2c_east, None, 1024, 1024)
+            .to_unwrapped_bounds()
+            .to_array(),
         [170.0, -20.0, 190.0, 0.0]
     );
     // Still serves tiles west of antimeridian (z=4/0/8 covers lon -180..-157.5, lat -21.9..0)
     let c2p_east = p2c_east.invert().unwrap();
     assert!(
         CoordPlan::<256>::build(
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             &c2p_east,
             None,
             1024,
             1024,
-            TileCoord { z: 4, x: 0, y: 8 },
+            TileCoord::new(4, 0, 8),
         )
         .is_some(),
         "170..190 geographic COG must still render tiles west of the antimeridian"
@@ -506,10 +509,11 @@ fn geographic_antimeridian_preserves_native_bounds_and_west_tile_wrapping() {
         e: -20.0 / 1024.0,
         f: 0.0,
     };
-    assert_eq!(
-        CrsModel::Geographic.wgs84_bounds(&p2c_west, None, 1024, 1024),
-        [-190.0, -20.0, -170.0, 0.0]
-    );
+    // West-antimeridian footprints are normalized to an eastward arc from 170°E across ±180°.
+    let west = CrsModel::WGS84.wgs84_bounds(&p2c_west, None, 1024, 1024);
+    assert!(west.crosses_antimeridian());
+    assert_eq!((west.west(), west.east()), (170.0, -170.0));
+    assert_eq!((west.south, west.north), (-20.0, 0.0));
 }
 
 #[test]
@@ -525,7 +529,7 @@ fn polar_stereographic_zoom_range_and_tile_resolution() {
         f: 1_000_000.0,
     };
     assert_eq!(ps3031.web_mercator_zoom_range(&p2c_3031, 1024, 1024, 4.0), (2, 2));
-    let (rx_3031, ry_3031) = ps3031.target_resolution_for_tile(TileCoord { z: 1, x: 1, y: 1 }, 256);
+    let (rx_3031, ry_3031) = crate::target_resolution_for_tile(&ps3031, TileCoord::new(1, 1, 1), 256);
     // Tile 1/1/1 is much coarser than the 4x overview (7812.5m), so select_ifd must pick the 4x overview
     // rather than oversampling finer levels.
     assert!(
@@ -544,7 +548,7 @@ fn polar_stereographic_zoom_range_and_tile_resolution() {
         f: 2_500_000.0,
     };
     assert_eq!(ups.web_mercator_zoom_range(&p2c_ups, 1024, 1024, 4.0), (2, 2));
-    let (rx_ups, ry_ups) = ups.target_resolution_for_tile(TileCoord { z: 3, x: 6, y: 0 }, 256);
+    let (rx_ups, ry_ups) = crate::target_resolution_for_tile(&ups, TileCoord::new(3, 6, 0), 256);
     // UPS tile 3/6/0 (~2500 m/px at center) is coarser than 2x overview (1953.1m) and finer than 4x (3906.2m),
     // so select_ifd picks the 2x overview instead of oversampling full-res (976.6m).
     assert!(
@@ -610,7 +614,7 @@ fn ease_grid_6933_3410_and_equal_earth_8857_match_proj() {
     ];
 
     for &(code, pts) in cases {
-        let crs = CrsModel::from_epsg(code).unwrap_or_else(|e| panic!("EPSG:{code}: {e}"));
+        let crs = CrsModel::from_epsg(u32::from(code)).unwrap_or_else(|e| panic!("EPSG:{code}: {e}"));
         for &(lon, lat, ex, ey) in pts {
             let (gx, gy) = crs.from_lonlat_deg(lon, lat);
             assert!(
@@ -627,10 +631,11 @@ fn ease_grid_6933_3410_and_equal_earth_8857_match_proj() {
 
     // Edge case: |q| slightly above qp from rounding clamps cleanly to +-90 deg;
     // far beyond poles returns NaN.
-    let CrsModel::CylindricalEqualArea(cea) = CrsModel::from_epsg(6933).unwrap() else {
+    let crs_6933 = CrsModel::from_epsg(6933).unwrap();
+    let Projection::CylindricalEqualArea(cea) = crs_6933.projection() else {
         unreachable!()
     };
-    let y_pole = cea.a * cea.qp / (2.0 * cea.k0);
+    let y_pole = cea.forward_y(std::f64::consts::FRAC_PI_2);
     let (_, lat_clamp) = cea.inverse(0.0, y_pole * (1.0 + 1e-11));
     assert!((lat_clamp.to_degrees() - 90.0).abs() < 1e-6);
     let (nan_lon, nan_lat) = cea.inverse(0.0, y_pole * 1.01);
@@ -647,7 +652,7 @@ fn ease_grid_6933_3410_and_equal_earth_8857_match_proj() {
         f: 7_314_540.0,
     };
     let c2p = p2c.invert().unwrap();
-    let plan = CoordPlan::<256>::build(&crs6933, &c2p, None, 1024, 512, TileCoord { z: 2, x: 3, y: 1 })
+    let plan = CoordPlan::<256>::build(&crs6933, &c2p, None, 1024, 512, TileCoord::new(2, 3, 1))
         .expect("dateline tile should intersect global EASE-2");
     assert!(matches!(plan, CoordPlan::Separable1D { .. }));
 }
@@ -664,15 +669,15 @@ fn west_antimeridian_neg190_geographic_raster_wraps_eastern_hemisphere_tiles() {
         f: 0.0,
     };
     let c2p = p2c.invert().unwrap();
-    assert_eq!(CrsModel::Geographic.geographic_neg_180_max_lon(&p2c, 100), Some(-170.0));
+    assert_eq!(CrsModel::WGS84.lon_domain(&p2c, 100).wrap_above(), Some(-170.0));
     // WebMercator z=4, x=15, y=8 covers lon [+157.5, +180], lat [-21.94, 0] -> overlaps +170..+180 (-190..-180)
     let plan = CoordPlan::<256>::build(
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         &c2p,
         None,
         100,
         100,
-        TileCoord { z: 4, x: 15, y: 8 },
+        TileCoord::new(4, 15, 8),
     )
     .expect("z=4/15/8 (+157.5..+180) must intersect [-190, -170] geographic COG");
     assert!(matches!(plan, CoordPlan::Separable1D { .. }));
@@ -681,7 +686,7 @@ fn west_antimeridian_neg190_geographic_raster_wraps_eastern_hemisphere_tiles() {
 #[test]
 fn geostationary_full_disk_bounds_and_coord_plan_limb_behavior() {
     // GOES-16 ABI full disk in radians: [-0.151872..+0.151872] over 5424x5424
-    let mut goes = Geostationary::new(
+    let goes = Geostationary::new(
         Ellipsoid::GRS80,
         35_786_023.0,
         -75.0,
@@ -689,8 +694,9 @@ fn geostationary_full_disk_bounds_and_coord_plan_limb_behavior() {
         0.0,
         0.0,
     );
-    goes.unit = 35_786_023.0;
-    let crs = CrsModel::Geostationary(goes);
+    // Scan angles in radians: one CRS unit is `h` metres.
+    let crs = CrsModel::new(Projection::Geostationary(goes))
+        .with_linear_unit(LinearUnit::new(35_786_023.0).unwrap());
     let span = 0.151_872 * 2.0;
     let p2c = Affine2D {
         a: span / 5424.0,
@@ -701,19 +707,19 @@ fn geostationary_full_disk_bounds_and_coord_plan_limb_behavior() {
         f: 0.151_872,
     };
     let c2p = p2c.invert().unwrap();
-    let [w, s, e, n] = crs.wgs84_bounds(&p2c, None, 5424, 5424);
+    let [w, s, e, n] = crs.wgs84_bounds(&p2c, None, 5424, 5424).to_unwrapped_bounds().to_array();
     assert!(w < -150.0 && e > 0.0, "GOES-16 full-disk lon bounds clipped: [{w}, {e}]");
     assert!(s < -80.0 && n > 80.0, "GOES-16 full-disk lat bounds clipped: [{s}, {n}]");
 
     // Himawari-8 full disk (lon0=140.7E) crosses +-180 antimeridian
-    let hima = CrsModel::Geostationary(Geostationary::new(
+    let hima = CrsModel::new(Projection::Geostationary(Geostationary::new(
         Ellipsoid::WGS84,
         35_785_863.0,
         140.7,
         SweepAxis::Y,
         0.0,
         0.0,
-    ));
+    )));
     let h_span = 5_500_000.0 * 2.0;
     let h_p2c = Affine2D {
         a: h_span / 5500.0,
@@ -723,15 +729,15 @@ fn geostationary_full_disk_bounds_and_coord_plan_limb_behavior() {
         e: -h_span / 5500.0,
         f: 5_500_000.0,
     };
-    let [hw, hs, he, hn] = hima.wgs84_bounds(&h_p2c, None, 5500, 5500);
+    let [hw, hs, he, hn] = hima.wgs84_bounds(&h_p2c, None, 5500, 5500).to_unwrapped_bounds().to_array();
     assert_eq!((hw, he), (-180.0, 180.0));
     assert!(hs < -80.0 && hn > 80.0);
 
     // The equatorial limb is at 6.2995°E. Tile 265 starts at 6.328125°E, entirely in space.
-    let far_side = TileCoord { z: 9, x: 265, y: 255 };
+    let far_side = TileCoord::new(9, 265, 255);
     assert!(CoordPlan::<256>::build(&crs, &c2p, None, 5424, 5424, far_side).is_none());
     let limb_plan = CoordPlan::<256>::build(
-        &crs, &c2p, None, 5424, 5424, TileCoord { x: 264, ..far_side },
+        &crs, &c2p, None, 5424, 5424, TileCoord::new(far_side.z(), 264, far_side.y()),
     )
     .expect("limb-straddling tile must produce Exact2D plan");
     match limb_plan {
@@ -750,13 +756,13 @@ fn geostationary_full_disk_bounds_and_coord_plan_limb_behavior() {
         None,
         5424,
         5424,
-        TileCoord { z: 10, x: 280, y: 385 },
+        TileCoord::new(10, 280, 385),
     )
     .expect("CONUS interior tile must intersect GOES-16");
     assert!(matches!(conus_plan, CoordPlan::Grid2D { .. }));
 
     // Far-hemisphere tile (Tokyo ~139.7E, 35.7N: z=5, x=28, y=12) returns None cleanly
     assert!(
-        CoordPlan::<256>::build(&crs, &c2p, None, 5424, 5424, TileCoord { z: 5, x: 28, y: 12 }).is_none()
+        CoordPlan::<256>::build(&crs, &c2p, None, 5424, 5424, TileCoord::new(5, 28, 12)).is_none()
     );
 }

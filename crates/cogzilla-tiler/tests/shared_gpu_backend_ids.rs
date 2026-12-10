@@ -31,8 +31,8 @@ fn ctx_with(bytes: Vec<u8>) -> TilerContext<MemoryByteStore> {
 /// GPU slabs by dataset id.
 async fn render(ctx: TilerContext<MemoryByteStore>) -> Vec<u8> {
     let reader = CogReader::open(Arc::new(ctx), URI).await.unwrap();
-    let (x0, y0, x1, y1) = cogzilla_proj::tile_bounds_3857(TileCoord { z: 10, x: 484, y: 385 });
-    let geobox = GeoBox::from_bbox([x0, y0, x1, y1], CrsModel::Epsg3857, 2048, 2048).unwrap();
+    let [x0, y0, x1, y1] = cogzilla_proj::tile_bounds_3857(TileCoord::new(10, 484, 385)).to_array();
+    let geobox = GeoBox::from_bbox([x0, y0, x1, y1], CrsModel::WEB_MERCATOR, 2048, 2048).unwrap();
     let mut plan = RenderPlan::new(
         RenderStyle::SingleBand {
             band_1based: 1,

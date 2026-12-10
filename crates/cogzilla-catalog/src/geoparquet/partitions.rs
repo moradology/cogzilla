@@ -2,10 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cogzilla_io::{ByteStore, is_local_or_non_remote_uri};
-use mini_parquet::{
-    GeoCrsState, GeoParquetSpatialIndex, PhysicalType, SPECULATIVE_FOOTER_BYTES,
-    SpatialBoundEvidence, is_geoparquet_path, parse_footer_with_fetch,
-};
+use cogzilla_rt::uri::is_geoparquet_path;
+use mini_parquet::geoparquet::{GeoCrsState, GeoParquetSpatialIndex, SpatialBoundEvidence};
+use mini_parquet::{ParquetFile, PhysicalType, ReadError};
 use serde_json::Value;
 
 use crate::CatalogError;
@@ -111,7 +110,7 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
     let mut tail_reader = cogzilla_io::PinnedTailReader::open(
         io,
         uri,
-        SPECULATIVE_FOOTER_BYTES,
+        ParquetFile::TAIL_HINT,
         0,
         None,
         None,
@@ -121,21 +120,26 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
 
     let tail_clone = tail_reader.tail.clone();
     let file_size = tail_reader.file_size;
-    let meta = parse_footer_with_fetch(
-        &tail_clone,
-        file_size,
-        |offset, length| {
-            let reader = &mut tail_reader;
-            async move { reader.fetch_range(io, offset, length, None).await.map_err(CatalogError::from) }
-        },
-        |e| CatalogError::BadRequest(format!("invalid GeoParquet footer: {e}")),
-    )
-    .await?;
+    let file = ParquetFile::open_with(&tail_clone, file_size, |range| {
+        let reader = &mut tail_reader;
+        async move {
+            reader
+                .fetch_range(io, range.start(), range.len(), None)
+                .await
+                .map_err(CatalogError::from)
+        }
+    })
+    .await
+    .map_err(|e| match e {
+        ReadError::Fetch(e) => e,
+        ReadError::Parquet(e) => CatalogError::BadRequest(format!("invalid GeoParquet footer: {e}")),
+    })?;
+    let meta = file.metadata();
 
-    let spatial = GeoParquetSpatialIndex::from_meta(&meta)
+    let spatial = GeoParquetSpatialIndex::from_meta(meta)
         .map_err(|e| CatalogError::BadRequest(e.to_string()))?;
-    let geom_col_name = &spatial.primary_col;
-    if let Some(ref crs_state) = spatial.crs_state {
+    let geom_col_name = &spatial.primary_column().to_string();
+    if let Some(crs_state) = spatial.crs_state() {
         match crs_state {
             GeoCrsState::DefaultCrs84 => {}
             GeoCrsState::Unknown => {
@@ -151,15 +155,15 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
             GeoCrsState::Declared(_) => {}
         }
     }
-    let bbox_cols = spatial.bbox_cols;
+    let bbox_cols = spatial.bbox_cols();
     let geometry_leaf = meta
         .leaf_by_path(&[geom_col_name.as_str()])
-        .filter(|l| l.physical_type == PhysicalType::ByteArray)
-        .map(|l| l.leaf_index);
+        .filter(|l| l.physical_type() == PhysicalType::ByteArray)
+        .map(|l| l.leaf_index());
     let top_or_prop = |name: &str| {
         meta.leaf_by_path(&[name])
             .or_else(|| meta.leaf_by_path(&["properties", name]))
-            .map(|l| l.leaf_index)
+            .map(|l| l.leaf_index())
     };
     let datetime_leaf = top_or_prop("datetime");
     let start_datetime_leaf = top_or_prop("start_datetime");
@@ -167,29 +171,31 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
     let collection_leaf = top_or_prop("collection");
     let id_leaf = top_or_prop("id");
     let asset_schema = if require_assets {
-        detect_asset_schema(&meta)?
+        detect_asset_schema(meta)?
     } else {
-        detect_asset_schema(&meta).unwrap_or(super::AssetSchema::None)
+        detect_asset_schema(meta).unwrap_or(super::AssetSchema::None)
     };
-    let spherical_edges = spatial.primary_meta().is_some_and(|c| c.spherical_edges);
-    let rg_bounds = spatial.rg_bounds;
-    let bounds_wgs84 = spatial.file_bounds;
+    let spherical_edges = spatial
+        .primary_meta()
+        .is_some_and(|c| c.edges() == mini_parquet::geoparquet::Edges::Spherical);
+    let rg_bounds = spatial.row_group_bounds().to_vec();
+    let bounds_wgs84 = spatial.file_bounds();
     let mut prop_leaves = HashMap::new();
-    for leaf in &meta.leaves {
-        if leaf.path.len() == 1 {
-            prop_leaves.insert(leaf.path[0].clone(), leaf.leaf_index);
-            prop_leaves.insert(format!("properties.{}", leaf.path[0]), leaf.leaf_index);
-        } else if leaf.path.len() == 2 && leaf.path[0] == "properties" {
-            prop_leaves.insert(leaf.path[1].clone(), leaf.leaf_index);
-            prop_leaves.insert(format!("properties.{}", leaf.path[1]), leaf.leaf_index);
+    for leaf in meta.leaves() {
+        if leaf.path().len() == 1 {
+            prop_leaves.insert(leaf.path()[0].clone(), leaf.leaf_index());
+            prop_leaves.insert(format!("properties.{}", leaf.path()[0]), leaf.leaf_index());
+        } else if leaf.path().len() == 2 && leaf.path()[0] == "properties" {
+            prop_leaves.insert(leaf.path()[1].clone(), leaf.leaf_index());
+            prop_leaves.insert(format!("properties.{}", leaf.path()[1]), leaf.leaf_index());
         } else {
-            prop_leaves.insert(leaf.path.join("."), leaf.leaf_index);
+            prop_leaves.insert(leaf.path().join("."), leaf.leaf_index());
         }
     }
 
     Ok(Arc::new(OpenedPartition {
         tail: tail_reader,
-        meta: Arc::new(meta),
+        file,
         bbox_cols,
         spherical_edges,
         rg_bounds,

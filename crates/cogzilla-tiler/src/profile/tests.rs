@@ -48,7 +48,7 @@ fn native_cog_profile_caps_off_raster_candidate_cells() {
         e: -0.0001,
         f: 10.0,
     };
-    let crs = CrsModel::Geographic;
+    let crs = CrsModel::WGS84;
 
     // 1. Single off-raster segment spanning 100k X columns at lat = -1.0 (outside Y bounds).
     let long_off_raster = vec![(0.0, -1.0), (10.0, -1.0)];
@@ -106,7 +106,7 @@ fn native_zarr_rectilinear_profile_caps_off_raster_steps() {
     let bounds = [x_axis.min_val, y_axis.min_val, x_axis.max_val, y_axis.max_val];
     let geo = ZarrGeo {
         crs: cogzilla_zarr::ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".into(),
         },
@@ -156,7 +156,7 @@ fn four_by_one_grid() -> (CrsModel, Affine2D, [u8; 4]) {
         e: -1.0,
         f: 1.0,
     };
-    (CrsModel::Geographic, p2c, [10, 20, 30, 40])
+    (CrsModel::WGS84, p2c, [10, 20, 30, 40])
 }
 
 fn sample_nearest_4x1(p2c: &Affine2D, samples: &[u8; 4], pts: &[(f64, f64)]) -> Vec<u8> {
@@ -178,7 +178,7 @@ fn native_midpoint_tracks_ellipsoidal_distance_in_projected_cell() {
     let p = discretize_native_profile(
         &[vec![(0., 0.), (0., 80.)]],
         false,
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         &grid,
         1,
         1,
@@ -193,7 +193,7 @@ fn native_midpoint_tracks_ellipsoidal_distance_in_projected_cell() {
     let p = discretize_native_profile(
         &[vec![(0., 0.), (0., 80.)]],
         false,
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         &grid,
         1,
         4,
@@ -204,7 +204,7 @@ fn native_midpoint_tracks_ellipsoidal_distance_in_projected_cell() {
         .lonlat_pts
         .iter()
         .map(|&(lon, lat)| {
-            let (_, y) = CrsModel::Epsg3857.from_lonlat_deg(lon, lat);
+            let (_, y) = CrsModel::WEB_MERCATOR.from_lonlat_deg(lon, lat);
             ((grid.f - y) / -grid.e).floor() as i32
         })
         .collect();
@@ -218,7 +218,7 @@ fn native_periodic_grid_visits_both_sides_of_seam() {
         let p = discretize_native_profile(
             &[vec![(start, 0.), (end, 0.)]],
             false,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             &grid,
             360,
             1,

@@ -104,7 +104,7 @@ pub struct ModalitySpec {
     /// Optional Zarr variable name.
     #[serde(default)]
     pub variable: Option<String>,
-    /// Optional band-math / focal expression (`cogzilla_kernel::ExprProgram`).
+    /// Optional band-math / focal expression (`cogzilla_kernel::Program`).
     #[serde(default)]
     pub expression: Option<String>,
     /// Optional SAR speckle filter (`"lee"`, `"refined_lee"`, `"frost"`, `"gamma_map"`).

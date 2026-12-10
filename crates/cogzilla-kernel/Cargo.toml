@@ -37,7 +37,7 @@ expr-vm = []
 cogzilla-raster.workspace = true
 cogzilla-codec.workspace = true
 cogzilla-proj.workspace = true
-cmaps.workspace = true
+cmaps = { workspace = true, features = ["json"] }
 rastermath.workspace = true
 thiserror.workspace = true
 bytes.workspace = true

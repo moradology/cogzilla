@@ -50,7 +50,9 @@ pub(crate) fn nodata_merged(lut: &[u32; 256]) -> u32 {
         .min_by_key(|&i| {
             let a = lut[i - 1].to_le_bytes();
             let b = lut[i].to_le_bytes();
-            (0..3).map(|k| u32::from(a[k].abs_diff(b[k])).pow(2)).sum::<u32>()
+            (0..3)
+                .map(|k| u32::from(a[k].abs_diff(b[k])).pow(2))
+                .sum::<u32>()
         })
         .unwrap_or(1) as u32
 }

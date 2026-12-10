@@ -3,7 +3,11 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 use cogzilla_raster::Affine2D;
-use exactcover::{BurnMode, BurnedLabels, ZoneFeature, ZoneGeometry, ZoneValue};
+use exactcover::{ZoneGeometry, ZoneValue};
+
+use crate::zone_types::ZoneFeature;
+
+use super::super::{BurnMode, BurnedLabels};
 
 use super::super::{burn_zone_iter_to_grid, burn_zones_to_grid};
 use cogzilla_proj::CrsModel;
@@ -31,12 +35,9 @@ fn feat(geom: ZoneGeometry, props: Vec<(&str, ZoneValue)>) -> ZoneFeature {
     for (k, v) in props {
         properties.insert(k.to_string(), v);
     }
-    ZoneFeature {
-        id: None,
-        properties,
-        geometry: geom,
-        srid: None,
-    }
+    let mut f = ZoneFeature::new(geom);
+    f.properties = properties;
+    f
 }
 
 fn utm_grid(x0: f64, y_top: f64, res: f64) -> (CrsModel, Affine2D) {
@@ -54,7 +55,7 @@ fn utm_grid(x0: f64, y_top: f64, res: f64) -> (CrsModel, Affine2D) {
 
 #[test]
 fn burn_zone_iter_streaming_and_antimeridian() {
-    let geo = CrsModel::Geographic;
+    let geo = CrsModel::WGS84;
     // Grid spanning [178..182] x [-2..2] (crosses +180 antimeridian)
     let affine = Affine2D {
         a: 0.5,
@@ -105,8 +106,8 @@ fn burn_zone_iter_streaming_and_antimeridian() {
     );
 
     // Actual geographic antimeridian test: source in EPSG:3857 polygon at [-180..-178.5] lon
-    let p0 = CrsModel::Epsg3857.from_lonlat_deg(-179.9, -1.0);
-    let p1 = CrsModel::Epsg3857.from_lonlat_deg(-178.5, 1.0);
+    let p0 = CrsModel::WEB_MERCATOR.from_lonlat_deg(-179.9, -1.0);
+    let p1 = CrsModel::WEB_MERCATOR.from_lonlat_deg(-178.5, 1.0);
     let f_merc = feat(
         ZoneGeometry::Polygon(vec![rect(p0.0, p0.1, p1.0, p1.1)]),
         vec![("cls", ZoneValue::String("water".into()))],
@@ -117,7 +118,7 @@ fn burn_zone_iter_streaming_and_antimeridian() {
         8,
         8,
         vec![Ok(f_merc)],
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         BurnMode::ExactFractional {
             attribute: Some("cls"),
             num_classes: 2,
@@ -142,7 +143,7 @@ fn burn_zone_iter_streaming_and_antimeridian() {
 
 #[test]
 fn geographic_point_and_line_burn_on_the_next_longitude_turn() {
-    let geo = CrsModel::Geographic;
+    let geo = CrsModel::WGS84;
     let grid = Affine2D::from_gdal([180.0, 1.0, 0.0, 1.0, 0.0, -1.0]);
     for geom in [ZoneGeometry::Point([-179.5, 0.5]),
         ZoneGeometry::LineString(vec![[-179.75, 0.5], [-179.25, 0.5]])] {
@@ -300,7 +301,7 @@ fn cross_crs_geographic_to_utm_exact_fractional() {
             10,
             10,
             &[f],
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             BurnMode::ExactFractional {
                 attribute: None,
                 num_classes: 1,
@@ -321,7 +322,7 @@ fn cross_crs_geographic_to_utm_exact_fractional() {
 
 #[test]
 fn cross_crs_mercator_point_to_geographic_grid() {
-    let geo = CrsModel::Geographic;
+    let geo = CrsModel::WGS84;
     // 4x4 geographic grid spanning lon [0..4], lat [0..4] (1 deg pixels, north-up).
     let affine = Affine2D {
         a: 1.0,
@@ -332,7 +333,7 @@ fn cross_crs_mercator_point_to_geographic_grid() {
         f: 4.0,
     };
     // Point at lon=2.5, lat=1.5 => col=2, row=2 in geographic grid.
-    let (mx, my) = CrsModel::Epsg3857.from_lonlat_deg(2.5, 1.5);
+    let (mx, my) = CrsModel::WEB_MERCATOR.from_lonlat_deg(2.5, 1.5);
     let f = feat(ZoneGeometry::Point([mx, my]), vec![]);
     let data = unwrap_i32(
         burn_zones_to_grid(
@@ -341,7 +342,7 @@ fn cross_crs_mercator_point_to_geographic_grid() {
             4,
             4,
             &[f],
-            &CrsModel::Epsg3857,
+            &CrsModel::WEB_MERCATOR,
             BurnMode::Constant {
                 fill_value: 7,
                 background: 0,

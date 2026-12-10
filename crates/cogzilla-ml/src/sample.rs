@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cogzilla_tiler::cql2::{Cql2Filter, RowValue};
-use mini_parquet::is_geoparquet_path;
+use cogzilla_tiler::is_geoparquet_path;
 use cogzilla_tiler::{
     Affine2D, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel, DatasetReader,
     GeoBox, LonSpan, SceneExtent, TilerContext, auto_utm_epsg, burn_zones_to_grid, query_geoparquet_extents,
@@ -161,7 +161,7 @@ where
 
     // 3. Resolve target metric CRS (`auto-utm` or explicit `EPSG:XXXX`).
     let epsg = resolve_target_epsg(&cfg.crs, span.midpoint(), south.midpoint(north))?;
-    let target_crs = CrsModel::from_epsg(epsg)?;
+    let target_crs = CrsModel::from_epsg(u32::from(epsg))?;
 
     let label_data = if let Some(uri) = &cfg.labels {
         Some(load_wgs84_zones(store.clone(), uri, Some(catalog_envelope((span, south, north)))).await?)
@@ -186,7 +186,7 @@ where
                 f: ymax,
             };
             let gbox = GeoBox::new(target_crs.clone(), affine, cfg.patch_size, cfg.patch_size)?
-                .try_with_epsg(epsg)?;
+                .try_with_epsg(u32::from(epsg))?;
             let patch_wgs = gbox.bounds_wgs84();
 
             if let Some((features, crs)) = &aoi
@@ -293,7 +293,10 @@ pub fn stable_scene_hash(scene_id: &str) -> u64 {
 fn resolve_target_epsg(crs_spec: &str, lon: f64, lat: f64) -> Result<u16, MlError> {
     let trimmed = crs_spec.trim();
     if trimmed.eq_ignore_ascii_case("auto-utm") || trimmed.eq_ignore_ascii_case("utm") {
-        return Ok(auto_utm_epsg(lon, lat)?);
+        let code = auto_utm_epsg(lon, lat)?;
+        return u16::try_from(code).map_err(|_| {
+            MlError::InvalidArgument(format!("auto-utm EPSG:{code} does not fit in u16"))
+        });
     }
     let code_str = trimmed
         .strip_prefix("EPSG:")
@@ -402,8 +405,10 @@ fn bbox_to_wgs84(crs: &CrsModel, bb: [f64; 4]) -> Result<[f64; 4], MlError> {
     if crs.is_wgs84_degrees() {
         return Ok(bb);
     }
-    crs.wgs84_bounds_of_bbox(bb)
-        .ok_or_else(|| MlError::InvalidArgument(format!("cannot project bounds {bb:?} to WGS84")))
+    crs.transformer_to(&CrsModel::WGS84)
+        .bounds(cogzilla_tiler::Bounds::from_array(bb))
+        .map(cogzilla_tiler::Bounds::to_array)
+        .map_err(|_| MlError::InvalidArgument(format!("cannot project bounds {bb:?} to WGS84")))
 }
 
 #[cfg(test)]

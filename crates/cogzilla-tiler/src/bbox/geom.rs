@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
-use cogzilla_proj::CrsModel;
+use cogzilla_proj::{CrsModel, Projection};
 use crate::PolygonMask;
 
 use crate::block_store::CogBlockStore;
@@ -56,7 +56,7 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
     rpc: Option<&ResolvedCogRpc>,
 ) -> Result<(cogzilla_proj::CrsModel, usize, f64, f64, f64, f64), TilerError> {
     let crs = if native_preview && !primary.index.is_georeferenced() {
-        cogzilla_proj::CrsModel::Geographic
+        cogzilla_proj::CrsModel::WGS84
     } else {
         engine.get_or_build_crs(primary)?
     };
@@ -100,14 +100,14 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
         (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
     } else {
         let to_src_crs = |x: f64, y: f64| -> (f64, f64) {
-            match dst_crs {
-                cogzilla_proj::CrsModel::Epsg3857 => crs.from_3857(x, y),
-                cogzilla_proj::CrsModel::Geographic => {
+            match *dst_crs {
+                cogzilla_proj::CrsModel::WEB_MERCATOR => cogzilla_proj::tiles::from_3857(&crs, x, y),
+                cogzilla_proj::CrsModel::WGS84 => {
                     let lon = if x > 180.0 { x - 360.0 } else { x };
                     crs.from_lonlat_deg(lon, y)
                 }
-                other => {
-                    let (lon, lat) = other.to_lonlat_deg(x, y);
+                _ => {
+                    let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
                     if lon.is_finite() && lat.is_finite() {
                         crs.from_lonlat_deg(lon, lat)
                     } else {
@@ -141,7 +141,10 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
         let (mut target_rx, mut target_ry) = probe_res(cx, cy);
         if !target_rx.is_finite() || !target_ry.is_finite() {
             let full = primary.index.full_res();
-            let rb = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
+            let rb = crs
+                .wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height)
+                .to_unwrapped_bounds()
+                .to_array();
             let (mut rcx_raw, rcy_raw) =
                 dst_crs.from_lonlat_deg(0.5 * (rb[0] + rb[2]), 0.5 * (rb[1] + rb[3]));
             if dst_crs.is_geographic()
@@ -174,13 +177,14 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
 }
 
 fn is_separable_crs(crs: &CrsModel) -> bool {
-    matches!(
-        crs,
-        CrsModel::Geographic
-            | CrsModel::Epsg3857
-            | CrsModel::WorldMercator
-            | CrsModel::CylindricalEqualArea(_)
-    )
+    crs.datum_bridge().is_wgs84()
+        && matches!(
+            crs.projection(),
+            Projection::Geographic
+                | Projection::WebMercator
+                | Projection::WorldMercator
+                | Projection::CylindricalEqualArea(_)
+        )
 }
 
 pub(super) use crate::geo::{dst_to_src_crs, project_dst_to_ifd_uv};
@@ -321,8 +325,8 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         if is_separable_fast {
             let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
             let crs_to_pixel = ifd.crs_to_pixel;
-            let (origin_x, origin_y) = match dst_crs {
-                CrsModel::CylindricalEqualArea(cea) => (cea.false_easting, cea.false_northing),
+            let (origin_x, origin_y) = match dst_crs.projection() {
+                Projection::CylindricalEqualArea(cea) => (cea.false_easting(), cea.false_northing()),
                 _ => (0.0, 0.0),
             };
             let mut u_cols = vec![f32::NAN; w];
@@ -379,20 +383,22 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 (BboxCoordMap::Separable { u_cols, v_rows }, min_u, max_u, min_v, max_v)
             }
         } else {
-            let geos_near_limb = match crs.unshifted() {
-                CrsModel::Geostationary(p) => {
-                    let limb_cos = (p.a / p.big_h) + 0.08;
+            let geos_near_limb = match crs.projection() {
+                Projection::Geostationary(p) => {
+                    // sin(max limb angle) == a / (a + h)
+                    let limb_cos = p.max_limb_angle_rad().sin() + 0.08;
+                    let geos_lon0 = p.lon0_deg().to_radians();
                     let sample_near_limb = |x: f64, y: f64| -> bool {
-                        let (lon_deg, lat_deg) = match dst_crs {
-                            CrsModel::Epsg3857 => cogzilla_proj::mercator_to_lonlat_deg(x, y),
-                            CrsModel::Geographic => (x, y),
-                            other => other.to_lonlat_deg(x, y),
+                        let (lon_deg, lat_deg) = match *dst_crs {
+                            CrsModel::WEB_MERCATOR => cogzilla_proj::mercator_to_lonlat_deg(x, y),
+                            CrsModel::WGS84 => (x, y),
+                            _ => dst_crs.to_lonlat_deg(x, y),
                         };
                         if !lon_deg.is_finite() || !lat_deg.is_finite() {
                             return true;
                         }
                         let cos_psi =
-                            lat_deg.to_radians().cos() * (lon_deg.to_radians() - p.lon0).cos();
+                            lat_deg.to_radians().cos() * (lon_deg.to_radians() - geos_lon0).cos();
                         cos_psi < limb_cos
                     };
                     let cx = 0.5 * (bbox[0] + bbox[2]);
@@ -414,7 +420,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 && dem.is_none()
                 && resample != ResampleMode::Nearest
                 && !geos_near_limb
-                && !matches!(dst_crs.unshifted(), CrsModel::Geostationary(_))
+                && !matches!(dst_crs.projection(), Projection::Geostationary(_))
             {
                 let ifd_w_f = ifd.width as f32;
                 let ifd_h_f = ifd.height as f32;
@@ -799,7 +805,9 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         if let Some(ref resolved) = rpc_ctx {
             let rb = resolved
                 .model
-                .wgs84_bounds(full.width, full.height, resolved.base_height);
+                .wgs84_bounds(full.width, full.height, resolved.base_height)
+                .to_unwrapped_bounds()
+                .to_array();
             let wb = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
             if dem.is_none() && !crate::ortho::wgs84_boxes_intersect(rb, wb) {
                 return Err(TilerError::NotFound(format!(
@@ -808,12 +816,15 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 )));
             }
         } else if !crate::geo::tile_box_intersects_cog(crs, full, dst_crs, bbox) {
-            let rb = crs.wgs84_bounds(
-                &full.pixel_to_crs,
-                full.gcp_poly.as_deref(),
-                full.width,
-                full.height,
-            );
+            let rb = crs
+                .wgs84_bounds(
+                    &full.pixel_to_crs,
+                    full.gcp_poly.as_deref(),
+                    full.width,
+                    full.height,
+                )
+                .to_unwrapped_bounds()
+                .to_array();
             return Err(TilerError::NotFound(format!(
                 "request is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
                 rb[0], rb[1], rb[2], rb[3]

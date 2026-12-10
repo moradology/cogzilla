@@ -127,12 +127,16 @@ fn one_bit_mask_enforces_unpacked_byte_limit_and_recomputes_stats() {
         predictor: Predictor::None,
     };
     assert!(
-        matches!(decode_mask_tile(&[0u8], &huge_mask), Err(CodecError::SizeMismatch { .. })),
+        matches!(
+            decode_mask_tile(&[0u8], &huge_mask),
+            Err(CodecError::SizeMismatch { .. })
+        ),
         "32768x32768 1-bit mask unpacks to 1 GiB and must be rejected"
     );
 
     let mut slab = AlignedF32Slab::new_uninit(4);
-    slab.as_mut_slice().copy_from_slice(&[1.0, 10.0, 20.0, 999.0]);
+    slab.as_mut_slice()
+        .copy_from_slice(&[1.0, 10.0, 20.0, 999.0]);
     let mut tile = DecodedTile {
         bands: vec![DecodedBand {
             width: 2,
@@ -167,16 +171,37 @@ fn masked_64bit_stats_round_once_from_the_integer() {
         width: 2,
         height: 1,
         data,
-        stats: BlockStats { all_nodata: false, no_nodata: true, min: 0.0, max: 0.0 },
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: 0.0,
+            max: 0.0,
+        },
     };
-    let i64_band = || BandData::I64 { data: vec![i, 7].into(), nodata: None, valid: None };
-    let u64_band = || BandData::U64 { data: vec![u, 7].into(), nodata: None, valid: None };
-    let cases: [(&dyn Fn() -> BandData, u32); 2] = [(&i64_band, 0x5e80_0001), (&u64_band, 0x5f00_0001)];
-    let alpha = band(BandData::U8 { data: vec![255, 0].into(), nodata: None });
+    let i64_band = || BandData::I64 {
+        data: vec![i, 7].into(),
+        nodata: None,
+        valid: None,
+    };
+    let u64_band = || BandData::U64 {
+        data: vec![u, 7].into(),
+        nodata: None,
+        valid: None,
+    };
+    let cases: [(&dyn Fn() -> BandData, u32); 2] =
+        [(&i64_band, 0x5e80_0001), (&u64_band, 0x5f00_0001)];
+    let alpha = band(BandData::U8 {
+        data: vec![255, 0].into(),
+        nodata: None,
+    });
     for (data, bits) in cases {
-        let mut masked = DecodedTile { bands: vec![band(data())] };
+        let mut masked = DecodedTile {
+            bands: vec![band(data())],
+        };
         apply_mask_to_tile(&mut masked, &[255, 0]);
-        let mut alpha_masked = DecodedTile { bands: vec![band(data())] };
+        let mut alpha_masked = DecodedTile {
+            bands: vec![band(data())],
+        };
         apply_alpha_band_to_tile(&mut alpha_masked, &alpha);
         for tile in [masked, alpha_masked] {
             let stats = &tile.bands[0].stats;
@@ -334,7 +359,10 @@ fn compress_and_decompress_brotli_roundtrip_and_limit() {
     let payload = b"cogzilla brotli roundtrip test payload ".repeat(64);
     let br = compress_brotli(&payload).unwrap();
     assert!(br.len() < payload.len());
-    assert_eq!(decompress_brotli_limited(&br, payload.len()).unwrap(), payload);
+    assert_eq!(
+        decompress_brotli_limited(&br, payload.len()).unwrap(),
+        payload
+    );
     assert!(matches!(
         decompress_brotli_limited(&br, 16),
         Err(CodecError::OutputLimitExceeded { limit: 16 })
@@ -356,8 +384,14 @@ fn typed_codec_helpers_report_unsupported_when_feature_disabled() {
     let sample = b"cogzilla";
     #[cfg(not(feature = "deflate"))]
     {
-        assert!(matches!(compress_gzip(sample), Err(CodecError::Unsupported(_))));
-        assert!(matches!(compress_zlib(sample), Err(CodecError::Unsupported(_))));
+        assert!(matches!(
+            compress_gzip(sample),
+            Err(CodecError::Unsupported(_))
+        ));
+        assert!(matches!(
+            compress_zlib(sample),
+            Err(CodecError::Unsupported(_))
+        ));
         assert!(matches!(
             decompress_gzip_limited(sample, 64),
             Err(CodecError::Unsupported(_))
@@ -365,7 +399,10 @@ fn typed_codec_helpers_report_unsupported_when_feature_disabled() {
     }
     #[cfg(not(feature = "brotli"))]
     {
-        assert!(matches!(compress_brotli(sample), Err(CodecError::Unsupported(_))));
+        assert!(matches!(
+            compress_brotli(sample),
+            Err(CodecError::Unsupported(_))
+        ));
         assert!(matches!(
             decompress_brotli_limited(sample, 64),
             Err(CodecError::Unsupported(_))
@@ -373,7 +410,10 @@ fn typed_codec_helpers_report_unsupported_when_feature_disabled() {
     }
     #[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
     {
-        assert!(matches!(compress_zstd(sample, 3), Err(CodecError::Unsupported(_))));
+        assert!(matches!(
+            compress_zstd(sample, 3),
+            Err(CodecError::Unsupported(_))
+        ));
     }
     let _ = sample;
 }
@@ -426,7 +466,10 @@ fn inflate_into_zstd_into_and_scratch_reuse_roundtrip_and_bounds() {
         // Re-entrant with_codec_scratch falls back safely without panicking.
         with_codec_scratch(|inner| {
             let d = inner.resize_zeroed(payload.len());
-            assert_eq!(inflate_into(&zl, d, DeflateWrapper::Zlib).unwrap(), payload.len());
+            assert_eq!(
+                inflate_into(&zl, d, DeflateWrapper::Zlib).unwrap(),
+                payload.len()
+            );
             #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
             assert_eq!(zstd_into(&zs, d).unwrap(), payload.len());
         });
@@ -442,8 +485,14 @@ fn inflate_into_zstd_into_and_scratch_reuse_roundtrip_and_bounds() {
     });
 
     // Direct owned-vec helpers roundtrip and reject hostile headers before allocating.
-    assert_eq!(inflate_to_vec(&gz, payload.len(), DeflateWrapper::Gzip).unwrap(), payload);
-    assert_eq!(inflate_to_vec(&zl, payload.len(), DeflateWrapper::Zlib).unwrap(), payload);
+    assert_eq!(
+        inflate_to_vec(&gz, payload.len(), DeflateWrapper::Gzip).unwrap(),
+        payload
+    );
+    assert_eq!(
+        inflate_to_vec(&zl, payload.len(), DeflateWrapper::Zlib).unwrap(),
+        payload
+    );
     #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
     assert_eq!(zstd_to_vec(&zs, payload.len()).unwrap(), payload);
     assert!(matches!(
@@ -558,7 +607,10 @@ fn png_decoder_handles_all_row_filters_indexed_trns_and_rejects_corrupt_crc() {
 
     // Corrupt a byte inside the PNG and verify CRC check catches it cleanly.
     png_bytes[20] ^= 0xFF;
-    assert!(matches!(decode_png_image(&png_bytes), Err(CodecError::Png(_))));
+    assert!(matches!(
+        decode_png_image(&png_bytes),
+        Err(CodecError::Png(_))
+    ));
 
     // Indexed color_type=3 with PLTE + tRNS
     let plte = [10u8, 20, 30, 200, 100, 50];
@@ -569,7 +621,9 @@ fn png_decoder_handles_all_row_filters_indexed_trns_and_rejects_corrupt_crc() {
     assert_eq!(dec_idx.channels, 4);
     assert_eq!(
         dec_idx.pixels,
-        vec![10, 20, 30, 0, 200, 100, 50, 255, 200, 100, 50, 255, 10, 20, 30, 0]
+        vec![
+            10, 20, 30, 0, 200, 100, 50, 255, 200, 100, 50, 255, 10, 20, 30, 0
+        ]
     );
 }
 
@@ -585,7 +639,8 @@ fn decode_terrain_tile_roundtrips_terrarium_and_terrainrgb_with_nodata() {
     let b = ((v - v.floor()) * 256.0).floor() as u8;
     let filtered = [0u8, r, g, b, 255, 0, 0, 0, 0];
     let png = build_test_png(2, 1, 6, &filtered, None, None);
-    let (w, h, band) = decode_terrain_tile(&png, ImageFormatHint::Png, TerrainEncoding::Terrarium).unwrap();
+    let (w, h, band) =
+        decode_terrain_tile(&png, ImageFormatHint::Png, TerrainEncoding::Terrarium).unwrap();
     assert_eq!((w, h), (2, 1));
     assert!((band.data.get_f32(0) - elev).abs() < 1e-3);
     assert!(band.data.get_f32(1).is_nan());
@@ -616,7 +671,10 @@ fn decode_terrain_tile_roundtrips_terrarium_and_terrainrgb_with_nodata() {
 fn decompress_zstd_limited_roundtrip_and_bounds() {
     let payload = b"cogzilla pmtiles zstd directory payload ".repeat(32);
     let zs = compress_zstd(&payload, 3).unwrap();
-    assert_eq!(decompress_zstd_limited(&zs, payload.len()).unwrap(), payload);
+    assert_eq!(
+        decompress_zstd_limited(&zs, payload.len()).unwrap(),
+        payload
+    );
     assert!(decompress_zstd_limited(&zs, 16).is_err());
     assert!(decompress_zstd_limited(&zs, 0).is_err());
 }
@@ -667,7 +725,11 @@ fn terrain_encoding_parse_display_and_from_str() {
         (" MapBox\t", TerrainEncoding::TerrainRgb),
     ] {
         assert_eq!(TerrainEncoding::parse(raw), Some(expected), "raw={raw:?}");
-        assert_eq!(raw.parse::<TerrainEncoding>().unwrap(), expected, "raw={raw:?}");
+        assert_eq!(
+            raw.parse::<TerrainEncoding>().unwrap(),
+            expected,
+            "raw={raw:?}"
+        );
     }
 
     for bad in ["", "   ", "png", "dem", "terrain_rgb"] {
@@ -828,8 +890,8 @@ fn short_tile_and_strip_decodes_return_size_mismatch_1190() {
         .collect();
     let half_raw = &full_raw[..half_len];
 
-    let make_layout = |compression: Compression, predictor: Predictor, is_stripped: bool| {
-        BlockLayout {
+    let make_layout =
+        |compression: Compression, predictor: Predictor, is_stripped: bool| BlockLayout {
             tile_width: tile_w,
             tile_height: tile_h,
             samples_per_pixel: 1,
@@ -843,8 +905,7 @@ fn short_tile_and_strip_decodes_return_size_mismatch_1190() {
             jpeg_tables: None,
             is_stripped,
             ycbcr: None,
-        }
-    };
+        };
 
     // 1. LZW: halved TileByteCounts (truncated stream) and valid short stream (with EOI)
     // must both return SizeMismatch, for both Predictor::None and Predictor::HorizontalInt,
@@ -947,7 +1008,9 @@ fn short_tile_and_strip_decodes_return_size_mismatch_1190() {
     let rows_per_strip = 16u32;
     let actual_rows = 5u32;
     let partial_len = (strip_w * actual_rows) as usize;
-    let partial_raw: Vec<u8> = (0..partial_len).map(|i| ((i * 7) % 250 + 1) as u8).collect();
+    let partial_raw: Vec<u8> = (0..partial_len)
+        .map(|i| ((i * 7) % 250 + 1) as u8)
+        .collect();
     let make_strip_layout = |compression: Compression| BlockLayout {
         tile_width: strip_w,
         tile_height: rows_per_strip,
@@ -967,7 +1030,10 @@ fn short_tile_and_strip_decodes_return_size_mismatch_1190() {
     #[allow(unused_mut)] // Only the feature-gated pushes below need it.
     let mut strip_cases: Vec<(Compression, Vec<u8>)> = vec![
         (Compression::None, partial_raw.clone()),
-        (Compression::PackBits, encode_packbits_literals(&partial_raw)),
+        (
+            Compression::PackBits,
+            encode_packbits_literals(&partial_raw),
+        ),
         (Compression::Lzw, encode_tiff_lzw(&partial_raw)),
     ];
     #[cfg(feature = "deflate")]
@@ -1003,15 +1069,27 @@ fn short_tile_and_strip_decodes_return_size_mismatch_1190() {
     };
     assert!(matches!(
         decode_mask_tile(mask_half, &make_mask(Compression::None)),
-        Err(CodecError::SizeMismatch { expected: 256, got: 128 })
+        Err(CodecError::SizeMismatch {
+            expected: 256,
+            got: 128
+        })
     ));
     assert!(matches!(
         decode_mask_tile(&encode_tiff_lzw(mask_half), &make_mask(Compression::Lzw)),
-        Err(CodecError::SizeMismatch { expected: 256, got: 128 })
+        Err(CodecError::SizeMismatch {
+            expected: 256,
+            got: 128
+        })
     ));
     assert!(matches!(
-        decode_mask_tile(&encode_packbits_literals(mask_half), &make_mask(Compression::PackBits)),
-        Err(CodecError::SizeMismatch { expected: 256, got: 128 })
+        decode_mask_tile(
+            &encode_packbits_literals(mask_half),
+            &make_mask(Compression::PackBits)
+        ),
+        Err(CodecError::SizeMismatch {
+            expected: 256,
+            got: 128
+        })
     ));
     #[cfg(feature = "deflate")]
     assert!(matches!(
@@ -1019,7 +1097,10 @@ fn short_tile_and_strip_decodes_return_size_mismatch_1190() {
             &CompressionCodec::Deflate.compress(mask_half, 6).unwrap(),
             &make_mask(Compression::Deflate)
         ),
-        Err(CodecError::SizeMismatch { expected: 256, got: 128 })
+        Err(CodecError::SizeMismatch {
+            expected: 256,
+            got: 128
+        })
     ));
     #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
     assert!(matches!(
@@ -1027,7 +1108,10 @@ fn short_tile_and_strip_decodes_return_size_mismatch_1190() {
             &CompressionCodec::Zstd.compress(mask_half, 3).unwrap(),
             &make_mask(Compression::Zstd)
         ),
-        Err(CodecError::SizeMismatch { expected: 256, got: 128 })
+        Err(CodecError::SizeMismatch {
+            expected: 256,
+            got: 128
+        })
     ));
 }
 
@@ -1147,7 +1231,10 @@ fn codec_error_kind_classifies_every_variant() {
         (CodecError::Deflate("bad stream".into()), ErrorKind::Corrupt),
         (CodecError::Brotli("bad stream".into()), ErrorKind::Corrupt),
         (CodecError::Zstd(1), ErrorKind::Corrupt),
-        (CodecError::ZstdHeader("truncated frame"), ErrorKind::Corrupt),
+        (
+            CodecError::ZstdHeader("truncated frame"),
+            ErrorKind::Corrupt,
+        ),
         (CodecError::Lzw("invalid code"), ErrorKind::Corrupt),
         (CodecError::Jpeg("bad SOI".into()), ErrorKind::Corrupt),
         (CodecError::Png("bad CRC".into()), ErrorKind::Corrupt),
@@ -1365,7 +1452,9 @@ fn zstd_prefix_into_matches_full_decode_and_handles_fallbacks() {
 fn zstd_prefix_into_decodes_single_segment_prefix_on_all_backends() {
     // Build a valid RFC 8878 single-segment Zstd frame with FCS = 128 KiB and two 64 KiB Raw blocks.
     // Magic (4) + FHD (1: Single_Segment=1, FCS_Flag=2 -> 4-byte FCS, Checksum=0) + FCS (4) = 9 bytes.
-    let block0: Vec<u8> = (0usize..65_536).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
+    let block0: Vec<u8> = (0usize..65_536)
+        .map(|i| ((i * 13 + 7) & 0xFF) as u8)
+        .collect();
     let total_len: u32 = 131_072;
     let mut frame_prefix = Vec::with_capacity(9 + 3 + block0.len());
     frame_prefix.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);

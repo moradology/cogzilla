@@ -88,7 +88,7 @@ fn make_nodata_wgs84_cog_bytes(
 #[cfg(feature = "zonal")]
 #[tokio::test]
 async fn reader_parity_statistics_nodata_percentiles_and_render_styles() {
-    use cogzilla_kernel::{CustomColormap, DemAlgorithm, ResampleMode};
+    use cogzilla_kernel::{CustomColormapLookup, DemAlgorithm, ResampleMode};
     use cogzilla_zonal::StatCount;
 
     use crate::plan::{ContourExtractSpec, VectorExtractMode};
@@ -225,12 +225,12 @@ async fn reader_parity_statistics_nodata_percentiles_and_render_styles() {
     );
 
     // 4. Render parity with custom_colormap (must NOT fall back to greyscale!).
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 16, 16).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 16, 16).unwrap();
     let mut lut = [[0u8; 4]; 256];
     for (i, px) in lut.iter_mut().enumerate() {
         *px = [240, 10, (255 - i) as u8, 255];
     }
-    let custom_cmap = CustomColormap::from_rgba_palette(&lut);
+    let custom_cmap = CustomColormapLookup::from_rgba_palette(&lut);
     let mut cmap_plan = RenderPlan::new(
         RenderStyle::SingleBand {
             band_1based: 1,
@@ -500,7 +500,7 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
     // `render` agrees across methods when no scene draws (#2048): out-of-bounds is an empty
     // image, and a missing asset is an error even when tolerated.
     let wide = wgs84_bbox_to_3857([-10.0, 40.0, -7.0, 41.0]);
-    let outside = GeoBox::from_bbox([-8.0, 40.2, -7.8, 40.4], CrsModel::Geographic, 8, 8).unwrap();
+    let outside = GeoBox::from_bbox([-8.0, 40.2, -7.8, 40.4], CrsModel::WGS84, 8, 8).unwrap();
     let plan = RenderPlan {
         style: RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
         format: TilerOutputFormat::Raster(OutputFormat::Png),
@@ -548,7 +548,7 @@ async fn mosaic_reader_mixed_int_float_scene_order_does_not_truncate() {
     store.insert("mem://mixed/int.tif", u16_cog);
     store.insert("mem://mixed/float.tif", f32_cog);
     let ctx = Arc::new(TilerContext::new(store, 0));
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
 
     let int_first = Arc::new(InMemoryCatalog::new(vec![
         SceneEntry { uri: "mem://mixed/int.tif".into(), bbox_3857, priority: 2 },
@@ -608,7 +608,7 @@ async fn rectangular_two_band_mosaic_raw_f64_returns_exact_96_bytes_and_chw_valu
         priority: 1,
     }]));
     let mosaic = MosaicReader::new(ctx, catalog, MosaicQuery::default());
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 3, 2).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 3, 2).unwrap();
     let plan = RenderPlan::new(
         RenderStyle::MultiBand {
             bands_1based: vec![1, 2],
@@ -651,8 +651,8 @@ async fn per_scene_where_isnan_does_not_turn_scene_nodata_into_valid_value() {
         SceneEntry { uri: "mem://nan_expr/s1.tif".into(), bbox_3857, priority: 2 },
         SceneEntry { uri: "mem://nan_expr/s2.tif".into(), bbox_3857, priority: 1 },
     ]));
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
-    let prog = cogzilla_kernel::ExprProgram::compile("where(isnan(b1), 0, b1)").unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
+    let prog = crate::ExprProgram::compile("where(isnan(b1), 0, b1)").unwrap();
     let opts = ReadOpts {
         bands: BandSelection::Expr(prog),
         resample: cogzilla_kernel::ResampleMode::Nearest,
@@ -712,7 +712,7 @@ async fn per_scene_where_isnan_does_not_turn_scene_nodata_into_valid_value() {
         SceneEntry { uri: "mem://nan_expr2/s1.tif".into(), bbox_3857, priority: 2 },
         SceneEntry { uri: "mem://nan_expr2/s2.tif".into(), bbox_3857, priority: 1 },
     ]));
-    let prog2 = cogzilla_kernel::ExprProgram::compile("where(isnan(b1), b2, b1)").unwrap();
+    let prog2 = crate::ExprProgram::compile("where(isnan(b1), b2, b1)").unwrap();
     let opts2 = ReadOpts {
         bands: BandSelection::Expr(prog2),
         resample: cogzilla_kernel::ResampleMode::Nearest,
@@ -749,8 +749,8 @@ async fn quality_expr_scores_raw_scene_bands_when_expression_narrows_outputs() {
             ..Default::default()
         },
     );
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
-    let prog = cogzilla_kernel::ExprProgram::compile("b1").unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
+    let prog = crate::ExprProgram::compile("b1").unwrap();
     let opts = ReadOpts {
         bands: BandSelection::Expr(prog),
         resample: cogzilla_kernel::ResampleMode::Nearest,
@@ -772,7 +772,7 @@ async fn quality_expr_scores_raw_scene_bands_when_expression_narrows_outputs() {
             ..Default::default()
         },
     );
-    let inv_prog = cogzilla_kernel::ExprProgram::compile("100 - b1").unwrap();
+    let inv_prog = crate::ExprProgram::compile("100 - b1").unwrap();
     let inv_opts = ReadOpts {
         bands: BandSelection::Expr(inv_prog),
         resample: cogzilla_kernel::ResampleMode::Nearest,
@@ -805,8 +805,8 @@ async fn mean_of_square_expression_evaluates_per_scene_through_mosaic_reader_rea
         catalog,
         MosaicQuery { pixel_selection: Selection::Mean, ..Default::default() },
     );
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
-    let prog = cogzilla_kernel::ExprProgram::compile("b1 * b1").unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
+    let prog = crate::ExprProgram::compile("b1 * b1").unwrap();
     let opts = ReadOpts {
         bands: BandSelection::Expr(prog),
         resample: cogzilla_kernel::ResampleMode::Nearest,
@@ -835,13 +835,13 @@ async fn south_up_mean_mosaic_geotiff_preserves_affine_and_first_rejects_south_u
     }]));
     // South-up GeoBox (e > 0): row 0 is at y = 40.0 (south), row 7 at y = 41.0 (north).
     let south_up = GeoBox::new(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         cogzilla_raster::Affine2D::from_gdal([-10.0, 1.0 / 8.0, 0.0, 40.0, 0.0, 1.0 / 8.0]),
         8,
         8,
     )
     .unwrap();
-    let north_up = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+    let north_up = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
 
     let plan = RenderPlan::new(
         RenderStyle::SingleBand {
@@ -905,7 +905,7 @@ async fn mosaic_reader_quality_expr_mixed_mean_and_last_band_negative_nodata() {
 
     let bbox = [0.0, 0.0, 1.0, 1.0];
     let bbox_3857 = wgs84_bbox_to_3857(bbox);
-    let geobox = GeoBox::from_bbox(bbox, CrsModel::Geographic, 4, 4).unwrap();
+    let geobox = GeoBox::from_bbox(bbox, CrsModel::WGS84, 4, 4).unwrap();
 
     let make_cog = |bands: usize, kind: SampleType, nodata: Option<f64>, vals: &[f64]| -> Vec<u8> {
         let mut data = Vec::with_capacity(bands * 16);
@@ -1382,10 +1382,10 @@ async fn expr_multi_count_and_last_band_high_match_band_meta_count() {
         SceneEntry { uri: "mem://expr_meta_a.tif".into(), bbox_3857, priority: 1 },
         SceneEntry { uri: "mem://expr_meta_b.tif".into(), bbox_3857, priority: 2 },
     ]));
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
     let exprs = vec![
-        cogzilla_kernel::ExprProgram::compile("b1").unwrap(),
-        cogzilla_kernel::ExprProgram::compile("b2").unwrap(),
+        crate::ExprProgram::compile("b1").unwrap(),
+        crate::ExprProgram::compile("b2").unwrap(),
     ];
     let read_opts = ReadOpts {
         bands: BandSelection::ExprMulti(exprs),
@@ -1414,7 +1414,7 @@ async fn expr_multi_count_and_last_band_high_match_band_meta_count() {
 #[tokio::test]
 async fn integer_npy_mosaic_matches_cog_reader_2097() {
     let bbox = [0.0, 0.0, 5.0, 1.0];
-    let grid = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 5, 1).unwrap();
+    let grid = GeoBox::from_bbox(bbox, CrsModel::WEB_MERCATOR, 5, 1).unwrap();
     let base = 1_u64 << 53;
     for (sample, max, fourth) in [
         (GeoTiffSample::I64, i64::MAX as u64, (i64::MIN + 1) as u64),
@@ -1498,8 +1498,7 @@ async fn integer_npy_mosaic_matches_cog_reader_2097() {
 /// to the nearest) before the pixel selection, and casts the selection's result back.
 #[tokio::test]
 async fn resampled_uint8_two_scene_npy_f64_matches_cog_reader_2059() {
-    let (min_x, min_y, max_x, max_y) =
-        cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord { z: 4, x: 8, y: 5 });
+    let [min_x, min_y, max_x, max_y] = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord::new(4, 8, 5)).to_array();
     let bbox_3857 = [min_x, min_y, max_x, max_y];
     let store = MemoryByteStore::new();
     type Pixel = fn(u32, u32) -> u32;
@@ -1557,7 +1556,7 @@ async fn resampled_uint8_two_scene_npy_f64_matches_cog_reader_2059() {
     };
 
     // On the grid, bilinear lands a hair below whole numbers (18.999999999999996).
-    let geobox = GeoBox::from_bbox(bbox_3857, CrsModel::Epsg3857, 256, 256).unwrap();
+    let geobox = GeoBox::from_bbox(bbox_3857, CrsModel::WEB_MERCATOR, 256, 256).unwrap();
     let cog_reader = CogReader::open(Arc::clone(&ctx), "mem://r2059/u8.tif").await.unwrap();
     for selection in [Selection::First, Selection::Mean] {
         let mosaic = mosaic(selection, ["u8", "u8"]);
@@ -1575,7 +1574,7 @@ async fn resampled_uint8_two_scene_npy_f64_matches_cog_reader_2059() {
     // 19.6). Whole scenes of 19 and 20 average 19.5, cast back to 19 (not rounded to 20).
     let res = (max_x - min_x) / 256.0;
     let off_grid = [min_x + 64.3 * res, min_y + 64.0 * res, min_x + 128.3 * res, min_y + 128.0 * res];
-    let geobox = GeoBox::from_bbox(off_grid, CrsModel::Epsg3857, 64, 64).unwrap();
+    let geobox = GeoBox::from_bbox(off_grid, CrsModel::WEB_MERCATOR, 64, 64).unwrap();
     for (names, want) in [(["18_20", "20_22"], 20.0), (["19", "20"], 19.0)] {
         let mosaic = mosaic(Selection::Mean, names);
         for format in [OutputFormat::NpyF64, OutputFormat::Npy] {
@@ -1588,7 +1587,7 @@ async fn resampled_uint8_two_scene_npy_f64_matches_cog_reader_2059() {
 
 #[test]
 fn mosaic_terrain_color_formula_runs_before_nodata_height_fill() {
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 2.0, 1.0], CrsModel::Epsg3857, 2, 1).unwrap();
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 2.0, 1.0], CrsModel::WEB_MERCATOR, 2, 1).unwrap();
     let buf = RasterBuffer::try_new(
         geobox,
         RasterStorage::ContiguousChw {
@@ -1691,7 +1690,7 @@ async fn issue_1983_catalog_order_retry_tolerate_and_cancellation() {
     }
 
     let bounds = [0.0, 0.0, 1.0, 1.0];
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
     let make_cog = |top: f32, bot: f32| -> bytes::Bytes {
         GeoTiffBuilder::new(4, 4)
             .bounds(bounds)

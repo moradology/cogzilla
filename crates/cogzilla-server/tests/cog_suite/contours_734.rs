@@ -88,11 +88,11 @@ async fn adjacent_geojson_tiles_across_cog_and_zarr_share_exact_boundary_coordin
     let tmp = TempDir::new("734_tiles");
 
     // Two adjacent WebMercatorQuad zoom-8 tiles near Seattle/Mt Rainier: (8, 41, 90) and (8, 42, 90)
-    let b_left = tile_bounds_3857(TileCoord { z: 8, x: 41, y: 90 });
-    let b_right = tile_bounds_3857(TileCoord { z: 8, x: 42, y: 90 });
-    let (lon_min, lat_min) = mercator_to_lonlat_deg(b_left.0, b_left.1);
-    let (lon_seam, _) = mercator_to_lonlat_deg(b_left.2, b_left.1);
-    let (lon_max, lat_max) = mercator_to_lonlat_deg(b_right.2, b_right.3);
+    let b_left = tile_bounds_3857(TileCoord::new(8, 41, 90));
+    let b_right = tile_bounds_3857(TileCoord::new(8, 42, 90));
+    let (lon_min, lat_min) = mercator_to_lonlat_deg(b_left.min_x, b_left.min_y);
+    let (lon_seam, _) = mercator_to_lonlat_deg(b_left.max_x, b_left.min_y);
+    let (lon_max, lat_max) = mercator_to_lonlat_deg(b_right.max_x, b_right.max_y);
 
     // Sloped ramp across both tiles: z = 500 + 200 * (lon - lon_min) + 100 * (lat - lat_min)
     let slope_fn = |lon: f64, lat: f64| -> f32 {

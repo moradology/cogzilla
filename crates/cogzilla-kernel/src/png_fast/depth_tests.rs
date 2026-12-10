@@ -111,19 +111,24 @@ fn direct_png_encoding_is_byte_identical_to_two_buffer_reference() {
 #[cfg(feature = "deflate")]
 #[test]
 fn zlib_stored_roundtrips_all_block_boundaries() {
-    for &len in &[0usize, 1, 5_552, 65_534, 65_535, 65_536, 256 * (1 + 256 * 4)] {
+    for &len in &[
+        0usize,
+        1,
+        5_552,
+        65_534,
+        65_535,
+        65_536,
+        256 * (1 + 256 * 4),
+    ] {
         let src: Vec<u8> = (0..len)
             .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
             .collect();
         let mut z = Vec::new();
         write_zlib_stored(&mut z, &src);
         let mut decoded = vec![0u8; len];
-        let n = cogzilla_codec::inflate_into(
-            &z,
-            &mut decoded,
-            cogzilla_codec::DeflateWrapper::Zlib,
-        )
-        .expect("valid stored-block zlib stream");
+        let n =
+            cogzilla_codec::inflate_into(&z, &mut decoded, cogzilla_codec::DeflateWrapper::Zlib)
+                .expect("valid stored-block zlib stream");
         assert_eq!(n, len);
         assert_eq!(decoded, src);
     }

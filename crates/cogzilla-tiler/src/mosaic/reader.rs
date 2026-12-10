@@ -6,7 +6,8 @@ use cogzilla_catalog::{CatalogQuery, SceneCatalog, wgs84_bbox_to_3857};
 #[cfg(not(target_arch = "wasm32"))]
 use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_kernel::{ExprProgram, OutputFormat};
+use cogzilla_kernel::{OutputFormat};
+use crate::ExprProgram;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;

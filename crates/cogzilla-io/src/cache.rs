@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
 
-#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
-use std::future::Future;
-#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
-use std::pin::Pin;
+use std::borrow::Borrow;
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 use std::cell::RefCell;
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
+use std::future::Future;
+use std::hash::Hash;
+#[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
+use std::pin::Pin;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::Mutex;
-use std::borrow::Borrow;
-use std::hash::Hash;
-use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 #[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
 use std::task::{Context, Poll};
 
@@ -227,7 +227,10 @@ impl BlockKey {
     /// Key for the decoded tile before masking. Valid indices into the IFD slice
     /// fit in `isize`, so their complements are disjoint from all masked keys.
     pub(crate) fn unmasked(self) -> Self {
-        Self { ifd_idx: !self.ifd_idx, ..self }
+        Self {
+            ifd_idx: !self.ifd_idx,
+            ..self
+        }
     }
 }
 
@@ -262,9 +265,13 @@ impl<V, E> FlightCell<V, E> {
 
     fn with_outcome<R>(&self, f: impl FnOnce(&mut Option<Result<Arc<V>, Arc<E>>>) -> R) -> R {
         #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        { f(&mut self.outcome.borrow_mut()) }
+        {
+            f(&mut self.outcome.borrow_mut())
+        }
         #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-        { f(&mut self.outcome.lock().unwrap_or_else(|e| e.into_inner())) }
+        {
+            f(&mut self.outcome.lock().unwrap_or_else(|e| e.into_inner()))
+        }
     }
 
     pub fn notified(&self) -> SingleflightNotified<'_> {
@@ -312,7 +319,10 @@ impl<K, V, E> std::fmt::Debug for BroadcastFlight<K, V, E> {
 
 impl<K, V, E> BroadcastFlight<K, V, E> {
     pub fn new() -> Self {
-        Self { flights: RwLock::new(FlightMap::default()), clear_epoch: AtomicU64::new(0) }
+        Self {
+            flights: RwLock::new(FlightMap::default()),
+            clear_epoch: AtomicU64::new(0),
+        }
     }
 
     #[inline]
@@ -350,7 +360,12 @@ impl<K, V, E> BroadcastFlight<K, V, E> {
         self.detach_inner(wake, true, |_| true, clear_ready);
     }
 
-    pub fn detach_where(&self, wake: bool, pred: impl FnMut(&K) -> bool, update_ready: impl FnOnce()) {
+    pub fn detach_where(
+        &self,
+        wake: bool,
+        pred: impl FnMut(&K) -> bool,
+        update_ready: impl FnOnce(),
+    ) {
         self.detach_inner(wake, false, pred, update_ready);
     }
 
@@ -368,8 +383,12 @@ impl<K, V, E> BroadcastFlight<K, V, E> {
             }
             let mut detached = Vec::new();
             guard.retain(|k, c| {
-                if !pred(k) { return true; }
-                if wake { detached.push(Arc::clone(c)); }
+                if !pred(k) {
+                    return true;
+                }
+                if wake {
+                    detached.push(Arc::clone(c));
+                }
                 false
             });
             update_ready();
@@ -406,7 +425,9 @@ impl<K: Eq + Hash, V, E> BroadcastFlight<K, V, E> {
         K: Borrow<Q>,
     {
         let guard = self.flights.read().unwrap_or_else(|e| e.into_inner());
-        ready().map(Ok).or_else(|| guard.get(key).map(|c| Err(Arc::clone(c))))
+        ready()
+            .map(Ok)
+            .or_else(|| guard.get(key).map(|c| Err(Arc::clone(c))))
     }
 
     pub fn replace<Q: ?Sized + Eq + Hash, R>(
@@ -429,7 +450,12 @@ impl<K: Eq + Hash, V, E> BroadcastFlight<K, V, E> {
     }
 
     pub fn guard(self: &Arc<Self>, key: K, cell: Arc<FlightCell<V, E>>) -> FlightGuard<K, V, E> {
-        FlightGuard { registry: Arc::clone(self), key, cell, done: false }
+        FlightGuard {
+            registry: Arc::clone(self),
+            key,
+            cell,
+            done: false,
+        }
     }
 
     pub async fn wait<Q: ?Sized + Eq + Hash, G>(
@@ -474,7 +500,10 @@ pub struct FlightGuard<K: Eq + Hash, V, E> {
 
 impl<K: Eq + Hash + std::fmt::Debug, V, E> std::fmt::Debug for FlightGuard<K, V, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FlightGuard").field("key", &self.key).field("done", &self.done).finish_non_exhaustive()
+        f.debug_struct("FlightGuard")
+            .field("key", &self.key)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
     }
 }
 
@@ -490,10 +519,20 @@ impl<K: Eq + Hash, V, E> FlightGuard<K, V, E> {
         publish: impl FnOnce(&Arc<V>) -> R,
     ) -> Option<R> {
         let published = {
-            let mut guard = self.registry.flights.write().unwrap_or_else(|e| e.into_inner());
-            let is_active = guard.get(&self.key).is_some_and(|cur| Arc::ptr_eq(cur, &self.cell));
+            let mut guard = self
+                .registry
+                .flights
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let is_active = guard
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.cell));
             let published = match &res {
-                Ok(val) if is_active && self.registry.clear_epoch.load(Ordering::Acquire) == self.cell.start_epoch => {
+                Ok(val)
+                    if is_active
+                        && self.registry.clear_epoch.load(Ordering::Acquire)
+                            == self.cell.start_epoch =>
+                {
                     Some(publish(val))
                 }
                 _ => None,
@@ -514,8 +553,15 @@ impl<K: Eq + Hash, V, E> Drop for FlightGuard<K, V, E> {
     fn drop(&mut self) {
         if !self.done {
             {
-                let mut guard = self.registry.flights.write().unwrap_or_else(|e| e.into_inner());
-                if guard.get(&self.key).is_some_and(|cur| Arc::ptr_eq(cur, &self.cell)) {
+                let mut guard = self
+                    .registry
+                    .flights
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .get(&self.key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.cell))
+                {
                     guard.remove(&self.key);
                 }
             }
@@ -696,7 +742,10 @@ impl SingleflightBlockCache {
     /// Check current state of `key`: `Some(Ok(tile))` if ready, `Some(Err(current_flight))` if
     /// in-flight (returning the live owner's `InFlightBlock`), or `None` if removed/aborted.
     #[inline(always)]
-    pub fn peek_state(&self, key: &BlockKey) -> Option<Result<Arc<DecodedTile>, Arc<InFlightBlock>>> {
+    pub fn peek_state(
+        &self,
+        key: &BlockKey,
+    ) -> Option<Result<Arc<DecodedTile>, Arc<InFlightBlock>>> {
         self.flights.peek(key, || self.try_get_fast(key))
     }
 
@@ -884,10 +933,9 @@ impl std::fmt::Debug for InFlightGuard {
 impl InFlightGuard {
     pub fn complete(self, tile: Arc<DecodedTile>) {
         let key = *self.inner.key();
-        if let Some(now) = self
-            .inner
-            .finish(Ok(tile), |t| self.cache.put_ready_locked(key, Arc::clone(t)))
-        {
+        if let Some(now) = self.inner.finish(Ok(tile), |t| {
+            self.cache.put_ready_locked(key, Arc::clone(t))
+        }) {
             self.cache.maybe_evict(now);
         }
     }
@@ -1037,9 +1085,7 @@ impl RawBlockCache {
         });
     }
 
-    fn eviction_target(
-        &self,
-    ) -> crate::budget::StampedMapEvictTarget<'_, BlockKey, RawEntry> {
+    fn eviction_target(&self) -> crate::budget::StampedMapEvictTarget<'_, BlockKey, RawEntry> {
         crate::budget::StampedMapEvictTarget::byte_bounded(
             &self.map,
             |e| &e.last_used,

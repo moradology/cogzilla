@@ -9,8 +9,8 @@ use crate::geotiff::{
     write_geotiff_typed_f64_with_nodata_and_options, write_geotiff_with_options,
 };
 use crate::types::{
-    Affine2D, BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, Georef, IfdMeta, PlanarConfig,
-    Predictor,
+    Affine2D, BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, Georef, IfdMeta,
+    PlanarConfig, Predictor,
 };
 
 /// Fluent builder for synthetic GeoTIFF/COG byte buffers in unit and integration tests.
@@ -194,7 +194,11 @@ impl GeoTiffBuilder {
         for plane in planes {
             assert_eq!(plane.len(), n_px);
             for &v in plane {
-                values.push(if nd == Some(v) { f64::NAN } else { f64::from(v) });
+                values.push(if nd == Some(v) {
+                    f64::NAN
+                } else {
+                    f64::from(v)
+                });
             }
         }
         self.build_typed_f64(SampleType::Uint8, planes.len(), &values)
@@ -241,7 +245,9 @@ impl GeoTiffBuilder {
         layout: GeoTiffLayout,
         write_pixels: impl FnOnce(&mut BytesMut),
     ) -> Vec<u8> {
-        let nodata_str = self.nodata_str.or_else(|| self.nodata.map(|v| v.to_string()));
+        let nodata_str = self
+            .nodata_str
+            .or_else(|| self.nodata.map(|v| v.to_string()));
         let photometric = self.photometric.unwrap_or(if bands >= 3 {
             GeoTiffPhotometric::Rgb
         } else {
@@ -275,7 +281,9 @@ impl GeoTiffBuilder {
     ) -> Vec<u8> {
         use crate::tags::*;
 
-        let nodata_str = self.nodata_str.or_else(|| self.nodata.map(|v| v.to_string()));
+        let nodata_str = self
+            .nodata_str
+            .or_else(|| self.nodata.map(|v| v.to_string()));
         let n_entries: u16 = 14
             + u16::from(self.gdal_metadata.is_some())
             + u16::from(nodata_str.is_some())
@@ -352,7 +360,12 @@ impl GeoTiffBuilder {
             (TAG_STRIP_OFFSETS, TYPE_LONG, 1, data_off),
             (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, u32::from(bands)),
             (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, self.height),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, pixel_bytes.len() as u32),
+            (
+                TAG_STRIP_BYTE_COUNTS,
+                TYPE_LONG,
+                1,
+                pixel_bytes.len() as u32,
+            ),
             (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
             (TAG_SAMPLE_FORMAT, TYPE_SHORT, u32::from(bands), sf_val),
             (TAG_MODEL_PIXEL_SCALE, TYPE_DOUBLE, 3, scale_off),
@@ -361,7 +374,12 @@ impl GeoTiffBuilder {
         ];
         if !self.extra_samples.is_empty() {
             let es_val = pack_shorts(&self.extra_samples, &mut extra);
-            entries.push((TAG_EXTRA_SAMPLES, TYPE_SHORT, self.extra_samples.len() as u32, es_val));
+            entries.push((
+                TAG_EXTRA_SAMPLES,
+                TYPE_SHORT,
+                self.extra_samples.len() as u32,
+                es_val,
+            ));
         }
         if let Some(xml) = &self.gdal_metadata {
             let (cnt, val) = pack_ascii(xml, &mut extra);
@@ -443,29 +461,82 @@ impl IfdMetaBuilder {
         }
     }
 
-    #[must_use] pub fn tile_size(mut self, tw: u32, th: u32) -> Self { self.tile_width = tw; self.tile_height = th; self }
-    #[must_use] pub fn sample_type(mut self, st: SampleType) -> Self { self.sample_type = st; self }
-    #[must_use] pub fn bands(mut self, spp: u16) -> Self { self.samples_per_pixel = spp; self }
-    #[must_use] pub fn planar(mut self, pc: PlanarConfig) -> Self { self.planar_config = pc; self }
-    #[must_use] pub fn compression(mut self, c: Compression) -> Self { self.compression = c; self }
-    #[must_use] pub fn predictor(mut self, p: Predictor) -> Self { self.predictor = p; self }
-    #[must_use] pub fn photometric(mut self, p: u16) -> Self { self.photometric = Some(p); self }
-    #[must_use] pub fn extra_samples(mut self, es: Vec<u16>) -> Self { self.extra_samples = es; self }
-    #[must_use] pub fn stripped(mut self, is_stripped: bool) -> Self { self.is_stripped = is_stripped; self }
-    #[must_use] pub fn pixel_to_crs(mut self, affine: Affine2D) -> Self { self.pixel_to_crs = affine; self }
-    #[must_use] pub fn offsets_and_counts(mut self, offsets: Vec<u64>, counts: Vec<u32>) -> Self {
+    #[must_use]
+    pub fn tile_size(mut self, tw: u32, th: u32) -> Self {
+        self.tile_width = tw;
+        self.tile_height = th;
+        self
+    }
+    #[must_use]
+    pub fn sample_type(mut self, st: SampleType) -> Self {
+        self.sample_type = st;
+        self
+    }
+    #[must_use]
+    pub fn bands(mut self, spp: u16) -> Self {
+        self.samples_per_pixel = spp;
+        self
+    }
+    #[must_use]
+    pub fn planar(mut self, pc: PlanarConfig) -> Self {
+        self.planar_config = pc;
+        self
+    }
+    #[must_use]
+    pub fn compression(mut self, c: Compression) -> Self {
+        self.compression = c;
+        self
+    }
+    #[must_use]
+    pub fn predictor(mut self, p: Predictor) -> Self {
+        self.predictor = p;
+        self
+    }
+    #[must_use]
+    pub fn photometric(mut self, p: u16) -> Self {
+        self.photometric = Some(p);
+        self
+    }
+    #[must_use]
+    pub fn extra_samples(mut self, es: Vec<u16>) -> Self {
+        self.extra_samples = es;
+        self
+    }
+    #[must_use]
+    pub fn stripped(mut self, is_stripped: bool) -> Self {
+        self.is_stripped = is_stripped;
+        self
+    }
+    #[must_use]
+    pub fn pixel_to_crs(mut self, affine: Affine2D) -> Self {
+        self.pixel_to_crs = affine;
+        self
+    }
+    #[must_use]
+    pub fn offsets_and_counts(mut self, offsets: Vec<u64>, counts: Vec<u32>) -> Self {
         self.tile_offsets = Some(offsets);
         self.tile_byte_counts = Some(counts);
         self
     }
-    #[must_use] pub fn default_tile_byte_count(mut self, len: u32) -> Self { self.default_tile_byte_count = len; self }
+    #[must_use]
+    pub fn default_tile_byte_count(mut self, len: u32) -> Self {
+        self.default_tile_byte_count = len;
+        self
+    }
 
     /// Set `pixel_to_crs` from `[min_x, min_y, max_x, max_y]` (north-up, `e < 0`).
     #[must_use]
     pub fn bbox(mut self, bbox: [f64; 4]) -> Self {
         let rx = (bbox[2] - bbox[0]) / f64::from(self.width.max(1));
         let ry = (bbox[3] - bbox[1]) / f64::from(self.height.max(1));
-        self.pixel_to_crs = Affine2D { a: rx, b: 0.0, c: bbox[0], d: 0.0, e: -ry, f: bbox[3] };
+        self.pixel_to_crs = Affine2D {
+            a: rx,
+            b: 0.0,
+            c: bbox[0],
+            d: 0.0,
+            e: -ry,
+            f: bbox[3],
+        };
         self
     }
 
@@ -480,9 +551,9 @@ impl IfdMetaBuilder {
             PlanarConfig::Planar => usize::from(self.samples_per_pixel.max(1)),
         };
         let n_tiles = (tiles_across as usize) * (tiles_down as usize) * n_planes;
-        let photometric = self
-            .photometric
-            .unwrap_or(if self.samples_per_pixel >= 3 { 2 } else { 1 });
+        let photometric =
+            self.photometric
+                .unwrap_or(if self.samples_per_pixel >= 3 { 2 } else { 1 });
         let crs_to_pixel = self.pixel_to_crs.invert().unwrap_or(self.pixel_to_crs);
         let tile_offsets = self
             .tile_offsets
@@ -557,11 +628,7 @@ impl CogIndexBuilder {
     pub fn from_ifds(ifds: Vec<IfdMeta>) -> Self {
         Self {
             ifds,
-            geo_keys: GeoKeys {
-                model_type: Some(1),
-                projected_cs_type: Some(3857),
-                ..GeoKeys::default()
-            },
+            geo_keys: projected_geo_keys(3857),
             georef: Georef::Affine,
             nodata: None,
             scales: None,
@@ -573,33 +640,40 @@ impl CogIndexBuilder {
     #[must_use]
     pub fn epsg(mut self, epsg: u16) -> Self {
         self.geo_keys = if epsg == 4326 {
-            GeoKeys {
-                model_type: Some(2),
-                geographic_type: Some(4326),
-                ..GeoKeys::default()
-            }
+            let mut keys = GeoKeys::default();
+            keys.model_type = Some(2);
+            keys.geographic_type = Some(4326);
+            keys
         } else {
-            GeoKeys {
-                model_type: Some(1),
-                projected_cs_type: Some(epsg),
-                ..GeoKeys::default()
-            }
+            projected_geo_keys(epsg)
         };
         self
     }
 
-    #[must_use] pub fn geo_keys(mut self, geo_keys: GeoKeys) -> Self { self.geo_keys = geo_keys; self }
-    #[must_use] pub fn nodata(mut self, nodata: f64) -> Self { self.nodata = Some(nodata); self }
-    #[must_use] pub fn scales_offsets(mut self, scales: Vec<f32>, offsets: Vec<f32>) -> Self {
+    #[must_use]
+    pub fn geo_keys(mut self, geo_keys: GeoKeys) -> Self {
+        self.geo_keys = geo_keys;
+        self
+    }
+    #[must_use]
+    pub fn nodata(mut self, nodata: f64) -> Self {
+        self.nodata = Some(nodata);
+        self
+    }
+    #[must_use]
+    pub fn scales_offsets(mut self, scales: Vec<f32>, offsets: Vec<f32>) -> Self {
         self.scales = Some(scales);
         self.offsets = Some(offsets);
         self
     }
-    #[must_use] pub fn georeferenced(mut self, is_georeferenced: bool) -> Self {
+    #[must_use]
+    pub fn georeferenced(mut self, is_georeferenced: bool) -> Self {
         self.georef = if is_georeferenced {
             Georef::Affine
         } else {
-            Georef::None { rpc_unusable: false }
+            Georef::None {
+                rpc_unusable: false,
+            }
         };
         self
     }
@@ -711,20 +785,77 @@ impl RawTiffBuilder {
         }
     }
 
-    #[must_use] pub fn bands(mut self, n: u16) -> Self { self.bands = n; self }
-    #[must_use] pub fn bps(mut self, b: u16) -> Self { self.bps = b; self }
-    #[must_use] pub fn sample_format(mut self, sf: u16) -> Self { self.sample_format = Some(sf); self }
-    #[must_use] pub fn photometric(mut self, p: u16) -> Self { self.photometric = p; self }
-    #[must_use] pub fn compression(mut self, c: u16) -> Self { self.compression = c; self }
-    #[must_use] pub fn predictor(mut self, p: u16) -> Self { self.predictor = Some(p); self }
-    #[must_use] pub fn planar(mut self, p: u16) -> Self { self.planar = p; self }
-    #[must_use] pub fn extra_samples(mut self, e: u16) -> Self { self.extra_samples = Some(e); self }
-    #[must_use] pub fn nodata(mut self, s: impl Into<String>) -> Self { self.nodata = Some(s.into()); self }
-    #[must_use] pub fn gdal_metadata(mut self, s: impl Into<String>) -> Self { self.gdal_metadata = Some(s.into()); self }
-    #[must_use] pub fn colormap(mut self, cm: Vec<u16>) -> Self { self.photometric = 3; self.colormap = Some(cm); self }
-    #[must_use] pub fn tiled(mut self, tw: u32, th: u32) -> Self { self.tiled = Some((tw, th)); self }
-    #[must_use] pub fn rows_per_strip(mut self, rps: u32) -> Self { self.rows_per_strip = Some(rps); self }
-    #[must_use] pub fn new_subfile_type(mut self, ty: u32) -> Self { self.new_subfile_type = Some(ty); self }
+    #[must_use]
+    pub fn bands(mut self, n: u16) -> Self {
+        self.bands = n;
+        self
+    }
+    #[must_use]
+    pub fn bps(mut self, b: u16) -> Self {
+        self.bps = b;
+        self
+    }
+    #[must_use]
+    pub fn sample_format(mut self, sf: u16) -> Self {
+        self.sample_format = Some(sf);
+        self
+    }
+    #[must_use]
+    pub fn photometric(mut self, p: u16) -> Self {
+        self.photometric = p;
+        self
+    }
+    #[must_use]
+    pub fn compression(mut self, c: u16) -> Self {
+        self.compression = c;
+        self
+    }
+    #[must_use]
+    pub fn predictor(mut self, p: u16) -> Self {
+        self.predictor = Some(p);
+        self
+    }
+    #[must_use]
+    pub fn planar(mut self, p: u16) -> Self {
+        self.planar = p;
+        self
+    }
+    #[must_use]
+    pub fn extra_samples(mut self, e: u16) -> Self {
+        self.extra_samples = Some(e);
+        self
+    }
+    #[must_use]
+    pub fn nodata(mut self, s: impl Into<String>) -> Self {
+        self.nodata = Some(s.into());
+        self
+    }
+    #[must_use]
+    pub fn gdal_metadata(mut self, s: impl Into<String>) -> Self {
+        self.gdal_metadata = Some(s.into());
+        self
+    }
+    #[must_use]
+    pub fn colormap(mut self, cm: Vec<u16>) -> Self {
+        self.photometric = 3;
+        self.colormap = Some(cm);
+        self
+    }
+    #[must_use]
+    pub fn tiled(mut self, tw: u32, th: u32) -> Self {
+        self.tiled = Some((tw, th));
+        self
+    }
+    #[must_use]
+    pub fn rows_per_strip(mut self, rps: u32) -> Self {
+        self.rows_per_strip = Some(rps);
+        self
+    }
+    #[must_use]
+    pub fn new_subfile_type(mut self, ty: u32) -> Self {
+        self.new_subfile_type = Some(ty);
+        self
+    }
     /// Append a chained IFD page without altering its `NewSubfileType` tag.
     #[must_use]
     pub fn page(mut self, page: Self) -> Self {
@@ -739,8 +870,16 @@ impl RawTiffBuilder {
         }
         self.page(ovr)
     }
-    #[must_use] pub fn ifd_at_tail(mut self, min_pad: usize) -> Self { self.ifd_at_tail = Some(min_pad); self }
-    #[must_use] pub fn rpc(mut self, coeffs: Vec<f64>) -> Self { self.rpc = Some(coeffs); self }
+    #[must_use]
+    pub fn ifd_at_tail(mut self, min_pad: usize) -> Self {
+        self.ifd_at_tail = Some(min_pad);
+        self
+    }
+    #[must_use]
+    pub fn rpc(mut self, coeffs: Vec<f64>) -> Self {
+        self.rpc = Some(coeffs);
+        self
+    }
     /// Append an arbitrary raw TIFF tag `(tag_id, tiff_type, count, raw_le_bytes)`.
     #[must_use]
     pub fn extra_tag(mut self, tag: u16, ty: u16, count: u32, raw: Vec<u8>) -> Self {
@@ -784,7 +923,13 @@ impl RawTiffBuilder {
     }
 
     #[must_use]
-    pub fn geo_projected(mut self, epsg: u16, origin_x: f64, origin_y: f64, pixel_size: f64) -> Self {
+    pub fn geo_projected(
+        mut self,
+        epsg: u16,
+        origin_x: f64,
+        origin_y: f64,
+        pixel_size: f64,
+    ) -> Self {
         self.scale = Some([pixel_size, pixel_size, 0.0]);
         self.tiepoints = vec![0.0, 0.0, 0.0, origin_x, origin_y, 0.0];
         self.geokeys = vec![1, 1, 0, 2, 1024, 0, 1, 1, 3072, 0, 1, epsg];
@@ -799,22 +944,44 @@ impl RawTiffBuilder {
         self
     }
 
-    #[must_use] pub fn pixels_bytes(self, bytes: Vec<u8>) -> Self { self.tiles_bytes(vec![bytes]) }
-    #[must_use] pub fn pixels_u8(self, px: &[u8]) -> Self { self.pixels_bytes(px.to_vec()) }
-    #[must_use] pub fn pixels_u16(self, px: &[u16]) -> Self {
-        self.bps(16).pixels_bytes(px.iter().flat_map(|v| v.to_le_bytes()).collect())
+    #[must_use]
+    pub fn pixels_bytes(self, bytes: Vec<u8>) -> Self {
+        self.tiles_bytes(vec![bytes])
     }
-    #[must_use] pub fn pixels_i32(self, px: &[i32]) -> Self {
-        self.bps(32).sample_format(2).pixels_bytes(px.iter().flat_map(|v| v.to_le_bytes()).collect())
+    #[must_use]
+    pub fn pixels_u8(self, px: &[u8]) -> Self {
+        self.pixels_bytes(px.to_vec())
     }
-    #[must_use] pub fn pixels_f32(self, px: &[f32]) -> Self {
-        self.bps(32).sample_format(3).pixels_bytes(px.iter().flat_map(|v| v.to_le_bytes()).collect())
+    #[must_use]
+    pub fn pixels_u16(self, px: &[u16]) -> Self {
+        self.bps(16)
+            .pixels_bytes(px.iter().flat_map(|v| v.to_le_bytes()).collect())
     }
-    #[must_use] pub fn pixels_f64(self, px: &[f64]) -> Self {
-        self.bps(64).sample_format(3).pixels_bytes(px.iter().flat_map(|v| v.to_le_bytes()).collect())
+    #[must_use]
+    pub fn pixels_i32(self, px: &[i32]) -> Self {
+        self.bps(32)
+            .sample_format(2)
+            .pixels_bytes(px.iter().flat_map(|v| v.to_le_bytes()).collect())
     }
-    #[must_use] pub fn tiles_bytes(mut self, tiles: Vec<Vec<u8>>) -> Self { self.blocks = TilePayloads::Explicit(tiles); self }
-    #[must_use] pub fn repeated_tile(mut self, tile: Vec<u8>, count: usize) -> Self {
+    #[must_use]
+    pub fn pixels_f32(self, px: &[f32]) -> Self {
+        self.bps(32)
+            .sample_format(3)
+            .pixels_bytes(px.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+    #[must_use]
+    pub fn pixels_f64(self, px: &[f64]) -> Self {
+        self.bps(64)
+            .sample_format(3)
+            .pixels_bytes(px.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+    #[must_use]
+    pub fn tiles_bytes(mut self, tiles: Vec<Vec<u8>>) -> Self {
+        self.blocks = TilePayloads::Explicit(tiles);
+        self
+    }
+    #[must_use]
+    pub fn repeated_tile(mut self, tile: Vec<u8>, count: usize) -> Self {
         self.blocks = TilePayloads::Repeated(tile, count);
         self
     }
@@ -864,7 +1031,12 @@ impl RawTiffBuilder {
             tags.push((33550, 12, 3, f64_vec(&sc)));
         }
         if !self.tiepoints.is_empty() {
-            tags.push((33922, 12, self.tiepoints.len() as u32, f64_vec(&self.tiepoints)));
+            tags.push((
+                33922,
+                12,
+                self.tiepoints.len() as u32,
+                f64_vec(&self.tiepoints),
+            ));
         }
         if !self.geokeys.is_empty() {
             tags.push((34735, 3, self.geokeys.len() as u32, u16_vec(&self.geokeys)));
@@ -895,22 +1067,39 @@ impl RawTiffBuilder {
             TilePayloads::Repeated(tile, count) => (std::slice::from_ref(tile), *count),
         };
         let nblocks = (blocks.len() * repeats) as u32;
-        assert!(nblocks >= 1, "RawTiffBuilder requires at least one pixel block");
+        assert!(
+            nblocks >= 1,
+            "RawTiffBuilder requires at least one pixel block"
+        );
         let (off_tag, cnt_tag) = if let Some((tw, th)) = self.tiled {
             tags.push((322, 4, 1, u32_tag(tw)));
             tags.push((323, 4, 1, u32_tag(th)));
             (324u16, 325u16)
         } else {
-            tags.push((278, 4, 1, u32_tag(self.rows_per_strip.unwrap_or(self.height))));
+            tags.push((
+                278,
+                4,
+                1,
+                u32_tag(self.rows_per_strip.unwrap_or(self.height)),
+            ));
             (273u16, 279u16)
         };
         let table_size = nblocks as usize * 4;
         // Each LONG table occupies an out-of-line field when it has multiple entries.
         let ifd_size = 2 + (tags.len() + 2) * 12 + 4;
-        let metadata_end = buf.len() + ifd_size
-            + tags.iter().map(|t| t.3.len()).filter(|&n| n > 4).sum::<usize>()
+        let metadata_end = buf.len()
+            + ifd_size
+            + tags
+                .iter()
+                .map(|t| t.3.len())
+                .filter(|&n| n > 4)
+                .sum::<usize>()
             + if nblocks > 1 { 2 * table_size } else { 0 };
-        let mut offset = if self.ifd_at_tail.is_some() { buf.len() } else { metadata_end };
+        let mut offset = if self.ifd_at_tail.is_some() {
+            buf.len()
+        } else {
+            metadata_end
+        };
         let mut offsets = Vec::with_capacity(table_size);
         let mut counts = Vec::with_capacity(table_size);
         for block in blocks {
@@ -935,7 +1124,8 @@ impl RawTiffBuilder {
             buf.resize(buf.len().max(min_pad), 0);
         }
         let ifd_pos = buf.len();
-        buf[prev_ifd_ptr_pos..prev_ifd_ptr_pos + 4].copy_from_slice(&(ifd_pos as u32).to_le_bytes());
+        buf[prev_ifd_ptr_pos..prev_ifd_ptr_pos + 4]
+            .copy_from_slice(&(ifd_pos as u32).to_le_bytes());
         buf.resize(ifd_pos + ifd_size, 0);
         let mut ifd = Vec::with_capacity(ifd_size);
         ifd.extend_from_slice(&(tags.len() as u16).to_le_bytes());
@@ -973,4 +1163,12 @@ fn raw_epsg_geokeys(epsg: u16) -> [u16; 16] {
     } else {
         [1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, epsg]
     }
+}
+
+/// GeoKeys for a projected CRS with EPSG code `epsg` (`GeoKeys` is `#[non_exhaustive]`).
+fn projected_geo_keys(epsg: u16) -> GeoKeys {
+    let mut keys = GeoKeys::default();
+    keys.model_type = Some(1);
+    keys.projected_cs_type = Some(epsg);
+    keys
 }

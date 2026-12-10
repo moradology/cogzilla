@@ -13,7 +13,7 @@ pub(crate) static COMMON_EXPR_VM_WGSL: LazyLock<String> = LazyLock::new(|| {
     );
     template.replacen(
         PILOT_CASES_MARKER,
-        cogzilla_kernel::expr_ops::PILOT_WGSL_SWITCH_CASES.trim_end_matches('\n'),
+        cogzilla_kernel::expr_vm::wire::WGSL_SWITCH_CASES.trim_end_matches('\n'),
         1,
     )
 });

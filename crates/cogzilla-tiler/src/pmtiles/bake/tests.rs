@@ -8,7 +8,7 @@ use cogzilla_pmtiles::PmTilesHeader;
 fn bake_tiles_are_ascending_and_pruned_to_bounds() {
     let tiles: Vec<_> = bake_tiles([10.0, 10.0, 20.0, 20.0], 0, 6).collect();
     assert!(tiles.windows(2).all(|w| w[0].0 < w[1].0));
-    assert_eq!(&tiles[..2], &[(0, TileCoord { z: 0, x: 0, y: 0 }), (4, TileCoord { z: 1, x: 1, y: 0 })]);
+    assert_eq!(&tiles[..2], &[(0, TileCoord::new(0, 0, 0)), (4, TileCoord::new(1, 1, 0))]);
     // z6: lon 10..20 → x 33..=35, lat 20..10 → y 28..=30.
     assert_eq!(tiles.iter().filter(|t| t.1.z == 6).count(), 9);
 }
@@ -93,7 +93,7 @@ fn lazy_hilbert_walk_matches_sorted_enumeration() {
             };
             let mut zs: Vec<_> = (row(bounds[3])..=row(bounds[1]))
                 .flat_map(|y| (col(bounds[0])..=col(bounds[2])).map(move |x| (x, y)))
-                .map(|(x, y)| (zxy_to_tile_id(z, x, y).unwrap(), TileCoord { z, x, y }))
+                .map(|(x, y)| (zxy_to_tile_id(z, x, y).unwrap(), TileCoord::new(z, x, y)))
                 .collect();
             zs.sort_unstable_by_key(|t| (t.0, t.1.x, t.1.y));
             sorted.extend(zs);

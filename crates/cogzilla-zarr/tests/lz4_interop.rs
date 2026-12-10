@@ -1,4 +1,4 @@
-use blosc_decode::decompress_with_limit;
+use blosc_decode::{DecodeLimits, decompress_with};
 use cogzilla_zarr::codecs::decompress_lz4;
 
 const RAW: &[u8] = include_bytes!("fixtures/lz4_interop/raw.bin");
@@ -34,21 +34,21 @@ fn numcodecs_lz4_shuffled() {
 #[test]
 fn blosc_lz4_noshuffle() {
     let encoded = include_bytes!("fixtures/lz4_interop/blosc_lz4_noshuffle.bin");
-    let decoded = decompress_with_limit(encoded, RAW.len()).unwrap();
+    let decoded = decompress_with(encoded, DecodeLimits::new(RAW.len())).unwrap();
     assert_bytes_eq(&decoded, RAW);
 }
 
 #[test]
 fn blosc_lz4_shuffle() {
     let encoded = include_bytes!("fixtures/lz4_interop/blosc_lz4_shuffle.bin");
-    let decoded = decompress_with_limit(encoded, RAW.len()).unwrap();
+    let decoded = decompress_with(encoded, DecodeLimits::new(RAW.len())).unwrap();
     assert_bytes_eq(&decoded, RAW);
 }
 
 #[test]
 fn blosc_lz4hc_shuffle() {
     let encoded = include_bytes!("fixtures/lz4_interop/blosc_lz4hc_shuffle.bin");
-    let decoded = decompress_with_limit(encoded, RAW.len()).unwrap();
+    let decoded = decompress_with(encoded, DecodeLimits::new(RAW.len())).unwrap();
     assert_bytes_eq(&decoded, RAW);
 }
 

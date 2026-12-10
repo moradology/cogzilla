@@ -152,3 +152,146 @@ fn pixel_window_validates_half_open_bounds() {
         assert!(PixelWindow::new(0..2, 6..2).is_none());
     }
 }
+
+// Ported from pure-proj when Size / ValueRange / Crs moved into cogzilla-raster.
+
+#[test]
+fn size_operations_and_conversions() {
+    let s = Size::new(512, 256);
+    assert_eq!(s.pixel_count(), 131_072);
+    assert!(!s.is_empty());
+
+    let sq = Size::square(256);
+    assert_eq!(sq, Size::new(256, 256));
+    assert_eq!(sq.pixel_count(), 65_536);
+
+    assert!(Size::new(0, 256).is_empty());
+    assert!(Size::new(256, 0).is_empty());
+    assert_eq!(
+        Size::new(u32::MAX, u32::MAX).pixel_count(),
+        (u32::MAX as u64) * (u32::MAX as u64)
+    );
+
+    let tuple: (u32, u32) = s.into();
+    assert_eq!(tuple, (512, 256));
+    assert_eq!(Size::from(tuple), s);
+}
+
+#[test]
+fn value_range_operations_and_conversions() {
+    let r = ValueRange::new(0.0, 10_000.0);
+    assert!(r.is_valid());
+    assert!(ValueRange::new(5.0, 5.0).is_valid());
+    assert!(!ValueRange::new(10.0, 0.0).is_valid());
+    assert!(!ValueRange::new(f32::NAN, 1.0).is_valid());
+    assert!(!ValueRange::new(0.0, f32::INFINITY).is_valid());
+
+    let tuple: (f32, f32) = r.into();
+    assert_eq!(tuple, (0.0, 10_000.0));
+    assert_eq!(ValueRange::from(tuple), r);
+}
+
+#[test]
+fn crs_display_and_from_str_roundtrip() {
+    // Constants & EPSG
+    assert_eq!(Crs::WGS84, Crs::Epsg(4326));
+    assert_eq!(Crs::WEB_MERCATOR, Crs::Epsg(3857));
+    assert_eq!(Crs::WGS84.epsg(), Some(4326));
+    assert_eq!(Crs::WGS84.to_string(), "EPSG:4326");
+    assert_eq!(Crs::from_str("EPSG:4326").unwrap(), Crs::WGS84);
+    assert_eq!(Crs::from_str("epsg:32610").unwrap(), Crs::Epsg(32610));
+    assert_eq!(
+        Crs::from_str(&Crs::Epsg(32610).to_string()).unwrap(),
+        Crs::Epsg(32610)
+    );
+
+    // OGC:CRS84 and OGC URIs / URNs
+    assert_eq!(Crs::from_str("OGC:CRS84").unwrap(), Crs::WGS84);
+    assert_eq!(Crs::from_str("CRS:84").unwrap(), Crs::WGS84);
+    assert_eq!(Crs::from_str("CRS84").unwrap(), Crs::WGS84);
+    assert_eq!(
+        Crs::from_str("http://www.opengis.net/def/crs/OGC/1.3/CRS84").unwrap(),
+        Crs::WGS84
+    );
+    assert_eq!(
+        Crs::from_str("urn:ogc:def:crs:OGC:1.3:CRS84").unwrap(),
+        Crs::WGS84
+    );
+    assert_eq!(
+        Crs::from_str("http://www.opengis.net/def/crs/EPSG/0/32610").unwrap(),
+        Crs::Epsg(32610)
+    );
+    assert_eq!(
+        Crs::from_str("urn:ogc:def:crs:EPSG::3857").unwrap(),
+        Crs::WEB_MERCATOR
+    );
+    assert_eq!(Crs::from_str("ESRI:102100").unwrap(), Crs::WEB_MERCATOR);
+
+    // WKT round-trip
+    let wkt = r#"PROJCS["WGS 84 / Pseudo-Mercator",AUTHORITY["EPSG","3857"]]"#;
+    let parsed_wkt = Crs::from_str(wkt).unwrap();
+    assert_eq!(parsed_wkt, Crs::Wkt(wkt.to_string()));
+    assert_eq!(parsed_wkt.epsg(), None);
+    assert_eq!(parsed_wkt.to_string(), wkt);
+    assert_eq!(Crs::from_str(&parsed_wkt.to_string()).unwrap(), parsed_wkt);
+
+    // PROJ4 round-trip
+    let proj = "+proj=utm +zone=10 +datum=WGS84 +units=m +no_defs";
+    let parsed_proj = Crs::from_str(proj).unwrap();
+    assert_eq!(parsed_proj, Crs::Proj4(proj.to_string()));
+    assert_eq!(parsed_proj.epsg(), None);
+    assert_eq!(parsed_proj.to_string(), proj);
+    assert_eq!(
+        Crs::from_str(&parsed_proj.to_string()).unwrap(),
+        parsed_proj
+    );
+
+    // Invalid inputs
+    assert!(Crs::from_str("").is_err());
+    assert!(Crs::from_str("   ").is_err());
+    assert!(Crs::from_str("EPSG:0").is_err());
+    assert!(Crs::from_str("EPSG:abc").is_err());
+    assert!(Crs::from_str("not-a-crs").is_err());
+}
+
+#[test]
+fn crs_from_str_extended_formats_and_error_cases() {
+    // WKT2 and parenthesized WKT1, case-insensitive keywords
+    let wkt2 = r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984"]]"#;
+    assert_eq!(Crs::from_str(wkt2).unwrap(), Crs::Wkt(wkt2.to_string()));
+    let wkt_paren = r#"projcs("Custom")"#;
+    assert_eq!(
+        Crs::from_str(wkt_paren).unwrap(),
+        Crs::Wkt(wkt_paren.to_string())
+    );
+
+    // PROJ4 variants (including +init=epsg:4326 staying Proj4 and bare proj=/init=)
+    assert_eq!(
+        Crs::from_str("+init=epsg:4326").unwrap(),
+        Crs::Proj4("+init=epsg:4326".to_string())
+    );
+    assert_eq!(
+        Crs::from_str("proj=longlat +datum=WGS84").unwrap(),
+        Crs::Proj4("proj=longlat +datum=WGS84".to_string())
+    );
+    assert_eq!(
+        Crs::from_str("init=epsg:3857").unwrap(),
+        Crs::Proj4("init=epsg:3857".to_string())
+    );
+
+    // Legacy Esri alias, HTTPS URI, and whitespace around EPSG code
+    assert_eq!(Crs::from_str("ESRI:102113").unwrap(), Crs::WEB_MERCATOR);
+    assert_eq!(
+        Crs::from_str("https://www.opengis.net/def/crs/EPSG/0/4326").unwrap(),
+        Crs::WGS84
+    );
+    assert_eq!(Crs::from_str("  EPSG: 4326  ").unwrap(), Crs::WGS84);
+
+    // Malformed WKT / PROJ4 / EPSG rejected
+    assert!(Crs::from_str("PROJCS[\"unclosed\"").is_err());
+    assert!(Crs::from_str("UNKNOWN[1]").is_err());
+    assert!(Crs::from_str("+datum=WGS84").is_err());
+    assert!(Crs::from_str("EPSG:").is_err());
+    assert!(Crs::from_str("EPSG:-4326").is_err());
+    assert!(Crs::from_str("EPSG:99999999999999999").is_err());
+}

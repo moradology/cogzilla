@@ -112,7 +112,12 @@ impl GpuOptions {
     }
 
     fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Self {
-        let enabled = |key| get(key).as_deref().and_then(parse_bool_str).unwrap_or(false);
+        let enabled = |key| {
+            get(key)
+                .as_deref()
+                .and_then(parse_bool_str)
+                .unwrap_or(false)
+        };
         Self {
             adapter_index: get("COGZILLA_GPU_INDEX").and_then(|s| s.trim().parse().ok()),
             allow_software: enabled("COGZILLA_ALLOW_SOFTWARE_GPU"),
@@ -217,7 +222,9 @@ impl GpuContext {
 
     fn enumerate_hardware(instance: &wgpu::Instance, allow_software: bool) -> Vec<wgpu::Adapter> {
         let mut adapters: Vec<wgpu::Adapter> = instance
-            .enumerate_adapters(wgpu::Backends::METAL | wgpu::Backends::VULKAN | wgpu::Backends::DX12)
+            .enumerate_adapters(
+                wgpu::Backends::METAL | wgpu::Backends::VULKAN | wgpu::Backends::DX12,
+            )
             .into_iter()
             .filter(|a| {
                 let dt = a.get_info().device_type;

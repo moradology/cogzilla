@@ -14,9 +14,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::error::{
-    IoError, IoMetrics, RangeResponse, RemoteValidator, io_error_from_reqwest,
-};
+use crate::error::{IoError, IoMetrics, RangeResponse, RemoteValidator, io_error_from_reqwest};
 use crate::limiter::{AimdLimiter, AimdPermit};
 use crate::range_classify::{
     PinPolicy, ReadDecision, ReadShape, ReadSpec, ResponseHead, ValidatorHeaders, classify_read,
@@ -150,7 +148,11 @@ pub async fn read_response_capped(
         .map(|n| (n as usize).min(max_bytes).min(1024 * 1024))
         .unwrap_or(0);
     let mut out = bytes::BytesMut::with_capacity(init);
-    while let Some(chunk) = resp.chunk().await.map_err(|e| IoError::Http(e.without_url()))? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| IoError::Http(e.without_url()))?
+    {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(IoError::ResponseTooLarge {
                 limit: max_bytes,

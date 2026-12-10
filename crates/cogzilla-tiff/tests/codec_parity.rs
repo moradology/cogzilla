@@ -4,8 +4,7 @@ use cogzilla_codec::decode_tile;
 use cogzilla_tiff::parse_cog;
 
 fn fixtures_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../benches/fixtures")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures")
 }
 
 fn require_fixture(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
@@ -18,7 +17,9 @@ fn require_fixture(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
         Some("true" | "1" | "TRUE")
     );
     let allow_missing = matches!(
-        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES").ok().as_deref(),
+        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES")
+            .ok()
+            .as_deref(),
         Some("true" | "1" | "TRUE")
     );
     if is_ci && !allow_missing {
@@ -94,7 +95,12 @@ fn satellite_multiband_chunky_zstd_p3_and_coastal_sparse() {
     assert_eq!(ifd.samples_per_pixel, 3);
     // Center tile (1, 1) should have valid reflectance values in [0, 1] and no nodata
     let (off, len) = ifd.tile_byte_range(1, 1, 0).unwrap();
-    let decoded = decode_tile(&bytes[off as usize..off as usize + len as usize], &ifd.layout, cog.nodata).unwrap();
+    let decoded = decode_tile(
+        &bytes[off as usize..off as usize + len as usize],
+        &ifd.layout,
+        cog.nodata,
+    )
+    .unwrap();
     assert_eq!(decoded.bands.len(), 3);
     for b in 0..3 {
         assert!(!decoded.bands[b].stats.all_nodata);
@@ -112,6 +118,9 @@ fn satellite_multiband_chunky_zstd_p3_and_coastal_sparse() {
             coast_cog.nodata,
         )
         .unwrap();
-        assert!(dec.bands[0].stats.all_nodata, "western ocean tile must be all_nodata");
+        assert!(
+            dec.bands[0].stats.all_nodata,
+            "western ocean tile must be all_nodata"
+        );
     }
 }

@@ -444,11 +444,10 @@ dependencies = [
 [[package]]
 name = "blosc-decode"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/blosc-decode.git?branch=main#3689bcdee34c182ecc8594870b8317fd2c4fe636"
+source = "git+ssh://git@github.com/moradology/blosc-decode.git?branch=main#8e8d5aea41c804717f4749167e228aa103230524"
 dependencies = [
  "flate2",
- "ruzstd 0.8.3",
- "thiserror 2.0.21",
+ "ruzstd",
 ]
 
 [[package]]
@@ -654,7 +653,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cmaps"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#960e80767a5012384de749c40c2760173b927314"
+source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#120a668852abfd646ceca2fadad689b2fd56b2e1"
 dependencies = [
  "serde_json",
 ]
@@ -678,8 +677,9 @@ dependencies = [
 [[package]]
 name = "cog-header"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/cog-header.git?branch=main#1812e916b720566c1d21745d99c89ca72437cae7"
+source = "git+ssh://git@github.com/moradology/cog-header.git?branch=main#7036056f5aa9d3970f9de29938d548b6227c9462"
 dependencies = [
+ "libm",
  "thiserror 2.0.21",
 ]
 
@@ -787,7 +787,7 @@ dependencies = [
  "libdeflater",
  "libwebp-sys",
  "proptest",
- "ruzstd 0.9.1",
+ "ruzstd",
  "thiserror 2.0.21",
  "tiff-predictor",
  "zstd-sys",
@@ -889,6 +889,7 @@ version = "0.15.0"
 dependencies = [
  "bytes",
  "clap",
+ "cogzilla-catalog",
  "cogzilla-tiff",
  "cogzilla-tiler",
  "futures-util",
@@ -1045,6 +1046,7 @@ dependencies = [
  "futures-util",
  "half",
  "mini-parquet",
+ "rastermath",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
@@ -1088,6 +1090,7 @@ version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "blosc-decode",
+ "bytes",
  "cogzilla-codec",
  "cogzilla-kernel",
  "cogzilla-proj",
@@ -1456,7 +1459,7 @@ dependencies = [
 [[package]]
 name = "exactcover"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#a50a6ab37c24dba4b1ef5e754424c42bf4887e8a"
+source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#9b92308c96c6bf18b40b1a3118e4cc35008550ce"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -2176,7 +2179,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 [[package]]
 name = "isoline"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#d0d3c1cf4f56e9cee72d6b52fcd8482999a8a283"
+source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#f73bd2cd234479d805f4bde3e4d10c70fe775021"
 
 [[package]]
 name = "itertools"
@@ -2765,11 +2768,11 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 [[package]]
 name = "mini-parquet"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/mini-parquet.git?branch=main#29ce31d497545eb6e8cebbba45f998391f74d631"
+source = "git+ssh://git@github.com/moradology/mini-parquet.git?branch=main#ea72e7b305f7dc4eb889fd84b61cc63a74ca141c"
 dependencies = [
  "brotli",
  "flate2",
- "ruzstd 0.9.1",
+ "ruzstd",
  "serde_json",
  "snap",
  "thiserror 2.0.21",
@@ -3299,7 +3302,7 @@ dependencies = [
 [[package]]
 name = "pure-proj"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/pure-proj.git?branch=main#aea65653780b477cc7c50001bcb7c74ae7ae1fae"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?branch=main#af82b52e55a098e9af515e1ab1f2c83f4f64b316"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -3554,7 +3557,7 @@ checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
 [[package]]
 name = "rastermath"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/rastermath.git?branch=main#3c423665eb052086adef405b28ec9081496bde7a"
+source = "git+ssh://git@github.com/moradology/rastermath.git?branch=main#798c5c1d8f7f1620d85f1006227dddad96e1a017"
 
 [[package]]
 name = "rav1e"
@@ -3800,18 +3803,12 @@ dependencies = [
 
 [[package]]
 name = "ruzstd"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
-dependencies = [
- "twox-hash",
-]
-
-[[package]]
-name = "ruzstd"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "ryu"
@@ -4240,7 +4237,7 @@ dependencies = [
 [[package]]
 name = "tiff-predictor"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/tiff-predictor.git?branch=main#71b204b3261ae55ff97da9df5d17c17f67943b21"
+source = "git+ssh://git@github.com/moradology/tiff-predictor.git?branch=main#ae325c6d48b8234c1d19dae04e2558483a78dc83"
 
 [[package]]
 name = "time"
@@ -5313,13 +5310,13 @@ dependencies = [
 [[package]]
 name = "zarr-virtual"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/zarr-virtual.git?branch=main#d730b970a0ce45ddab07abee3ac6f574e4fec4e1"
+source = "git+ssh://git@github.com/moradology/zarr-virtual.git?branch=main#54368b900cc94226eefd8c2936f6fcc42916042c"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "futures-util",
- "ruzstd 0.8.3",
+ "ruzstd",
  "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]

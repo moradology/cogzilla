@@ -2,7 +2,7 @@ use super::*;
 
 use cogzilla_io::{MemoryByteStore, OpenedCog};
 #[cfg(feature = "expr-vm")]
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_kernel::{ColormapName, SpectralExpr};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, SampleType};
@@ -210,10 +210,11 @@ fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallb
     let ortho = OrthoOptions::default();
 
     // Geographic 1000x500 COG at 0.01 deg/px covering [0, 0, 10, 5]
-    let geo_keys = GeoKeys {
-        model_type: Some(2),
-        geographic_type: Some(4326),
-        ..GeoKeys::default()
+    let geo_keys = {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(2);
+        gk.geographic_type = Some(4326);
+        gk
     };
     let cog = make_synthetic_cog(
         1000,
@@ -235,7 +236,7 @@ fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallb
         resolve_bbox_query_dims_with_ortho(
             &tiler,
             &cog,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             bbox,
             bbox,
             512,
@@ -251,7 +252,7 @@ fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallb
         resolve_bbox_query_dims_with_ortho(
             &tiler,
             &cog,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             bbox,
             bbox,
             2048,
@@ -267,7 +268,7 @@ fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallb
         resolve_bbox_query_dims_with_ortho(
             &tiler,
             &cog,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             bbox,
             bbox,
             256,
@@ -284,7 +285,7 @@ fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallb
         resolve_bbox_query_dims_with_ortho(
             &tiler,
             &cog,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             tall_bbox,
             tall_bbox,
             250,
@@ -300,7 +301,7 @@ fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallb
         resolve_bbox_query_dims_with_ortho(
             &tiler,
             &cog,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             bbox,
             bbox,
             512,
@@ -314,7 +315,7 @@ fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallb
         resolve_bbox_query_dims_with_ortho(
             &tiler,
             &cog,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             bbox,
             bbox,
             512,
@@ -337,17 +338,18 @@ fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallb
             e: -1.0,
             f: 500.0,
         },
-        GeoKeys {
-            model_type: Some(1),
-            projected_cs_type: Some(65534), // unknown EPSG
-            ..GeoKeys::default()
+        {
+            let mut gk = GeoKeys::default();
+            gk.model_type = Some(1);
+            gk.projected_cs_type = Some(65534); // unknown EPSG
+            gk
         },
     );
     assert_eq!(
         resolve_bbox_query_dims_with_ortho(
             &tiler,
             &bad_crs_cog,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             bbox,
             bbox,
             200,
@@ -361,7 +363,7 @@ fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallb
         resolve_bbox_query_dims_with_ortho(
             &tiler,
             &bad_crs_cog,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             bbox,
             bbox,
             200,
@@ -403,10 +405,11 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
         256,
         256,
         aff,
-        GeoKeys {
-            model_type: Some(1),
-            projected_cs_type: Some(3857),
-            ..GeoKeys::default()
+        {
+            let mut gk = GeoKeys::default();
+            gk.model_type = Some(1);
+            gk.projected_cs_type = Some(3857);
+            gk
         },
     );
     assert_eq!(
@@ -435,10 +438,11 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
         256,
         256,
         aff,
-        GeoKeys {
-            model_type: Some(2),
-            geographic_type: Some(4326),
-            ..GeoKeys::default()
+        {
+            let mut gk = GeoKeys::default();
+            gk.model_type = Some(2);
+            gk.geographic_type = Some(4326);
+            gk
         },
     );
     assert_eq!(
@@ -467,11 +471,12 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
         256,
         256,
         aff,
-        GeoKeys {
-            model_type: Some(1),
-            geographic_type: Some(4326),
-            projected_cs_type: Some(32610),
-            ..GeoKeys::default()
+        {
+            let mut gk = GeoKeys::default();
+            gk.model_type = Some(1);
+            gk.geographic_type = Some(4326);
+            gk.projected_cs_type = Some(32610);
+            gk
         },
     );
     assert_eq!(
@@ -500,10 +505,11 @@ fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
         256,
         256,
         aff,
-        GeoKeys {
-            model_type: Some(1),
-            projected_cs_type: Some(32767),
-            ..GeoKeys::default()
+        {
+            let mut gk = GeoKeys::default();
+            gk.model_type = Some(1);
+            gk.projected_cs_type = Some(32767);
+            gk
         },
     );
     assert_eq!(
@@ -538,7 +544,7 @@ fn resolve_input_bbox_validates_normalizes_and_handles_antimeridian_and_projecte
 
     // Geographic antimeridian crossing adds 360 to maxx
     assert_eq!(
-        resolve_input_bbox([170.0, -10.0, -170.0, 10.0], Some(&CrsModel::Geographic)).unwrap(),
+        resolve_input_bbox([170.0, -10.0, -170.0, 10.0], Some(&CrsModel::WGS84)).unwrap(),
         [170.0, -10.0, 190.0, 10.0]
     );
 
@@ -559,12 +565,12 @@ fn resolve_input_bbox_validates_normalizes_and_handles_antimeridian_and_projecte
     assert_eq!(
         resolve_input_bbox(
             [500_000.0, 4_000_000.0, 501_000.0, 4_001_000.0],
-            Some(&CrsModel::Epsg3857),
+            Some(&CrsModel::WEB_MERCATOR),
         )
         .unwrap(),
         [500_000.0, 4_000_000.0, 501_000.0, 4_001_000.0]
     );
-    assert!(resolve_input_bbox([170.0, -10.0, -170.0, 10.0], Some(&CrsModel::Epsg3857)).is_err());
+    assert!(resolve_input_bbox([170.0, -10.0, -170.0, 10.0], Some(&CrsModel::WEB_MERCATOR)).is_err());
 }
 
 #[test]

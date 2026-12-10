@@ -111,7 +111,7 @@ pub(super) async fn handle_post_timeseries(
     let coord_crs_model = q
         .coord_crs
         .map(|code| {
-            CrsModel::from_epsg(code)
+            CrsModel::from_epsg(u32::from(code))
                 .map_err(|e| TilerError::BadRequest(format!("unsupported coord_crs EPSG:{code}: {e}")))
         })
         .transpose()?;

@@ -119,7 +119,7 @@ async fn multi_cog_reader_implements_dataset_reader() {
         ctx.open_cog("mem://b.tif").await.unwrap(),
     ];
     let reader = MultiCogReader::new(ctx, cogs);
-    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::WGS84, 8, 8).unwrap();
     exercise_dataset_reader(&reader, &geobox).await;
 }
 
@@ -157,11 +157,11 @@ fn make_single_band_cog_with(
 }
 
 fn test_tile() -> cogzilla_proj::TileCoord {
-    cogzilla_proj::TileCoord { z: 4, x: 7, y: 6 }
+    cogzilla_proj::TileCoord::new(4, 7, 6)
 }
 
 fn test_tile_bbox_3857() -> [f64; 4] {
-    let (minx, miny, maxx, maxy) = tile_bounds_3857(test_tile());
+    let [minx, miny, maxx, maxy] = tile_bounds_3857(test_tile()).to_array();
     [minx, miny, maxx, maxy]
 }
 
@@ -377,7 +377,7 @@ async fn empty_multi_cog_reader_rejects_read_render_point_and_statistics() {
     let store = MemoryByteStore::new();
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let empty = MultiCogReader::new(ctx, Vec::new());
-    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::WGS84, 8, 8).unwrap();
 
     let err = empty.read(&geobox, &ReadOpts::default()).await.unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("at least one COG")));
@@ -546,7 +546,7 @@ async fn render_multi_cog_tile_single_cog_delegates_and_outside_tile_short_circu
         .render_multi_cog_tile_style_with_ortho_and_path(
             &cogs,
             tile_dispatch(
-                cogzilla_proj::TileCoord { z: 4, x: 0, y: 0 },
+                cogzilla_proj::TileCoord::new(4, 0, 0),
                 256,
                 &style,
                 cogzilla_kernel::ResampleMode::Nearest,
@@ -814,7 +814,7 @@ async fn render_multi_cog_tile_single_rgb_sar_rgb_and_lupton_rgb() {
         let got = rgba_pixel(&viridis_rgba, 256, sx * 16 + 8, sy * 16 + 8);
         assert_rgb_close(
             got,
-            viridis_lut.rgb[idx],
+            viridis_lut.rgb()[idx],
             2,
             &format!("SingleBand Viridis at ({sx},{sy})"),
         );
@@ -986,7 +986,7 @@ async fn render_multi_cog_tile_spectral_and_expr_vm_math() {
         let got = rgba_pixel(&spec_rgba, 256, sx * 16 + 8, sy * 16 + 8);
         assert_rgb_close(
             got,
-            viridis_lut.rgb[idx],
+            viridis_lut.rgb()[idx],
             2,
             &format!("Spectral NormalizedDiff at ({sx},{sy})"),
         );
@@ -1487,7 +1487,7 @@ async fn read_supports_indices_single_expr_expr_multi_speckle_pansharpen_and_nod
         ctx.open_cog("mem://b3.tif").await.unwrap(),
         ctx.open_cog("mem://b4.tif").await.unwrap(),
     ];
-    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::WGS84, 8, 8).unwrap();
 
     // Single-COG reader with BandSelection::All hits SingleBand branch.
     let single_reader = MultiCogReader::new(Arc::clone(&ctx), vec![Arc::clone(&cogs[0])]);
@@ -1644,7 +1644,7 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     let (ctx, cogs) = make_3857_stack(&[10.0, 20.0, 30.0]).await;
     let reader = MultiCogReader::new(Arc::clone(&ctx), cogs);
     let bbox = test_tile_bbox_3857();
-    let small_box = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 16, 16).unwrap();
+    let small_box = GeoBox::from_bbox(bbox, CrsModel::WEB_MERCATOR, 16, 16).unwrap();
 
     // GeoTIFF output
     #[cfg(feature = "writer")]
@@ -1687,7 +1687,7 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     }
 
     // Exact 256x256 WebMercator XYZ tile GeoBox hits the XYZ fast path.
-    let xyz_box = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 256, 256).unwrap();
+    let xyz_box = GeoBox::from_bbox(bbox, CrsModel::WEB_MERCATOR, 256, 256).unwrap();
     let xyz_plan = RenderPlan::new(
         RenderStyle::Rgb {
             bands_1based: [1, 2, 3],
@@ -1739,7 +1739,7 @@ async fn render_vector_geojson_mvt_corner_lattice_math_and_format_errors() {
         ctx.open_cog("mem://const.tif").await.unwrap(),
     ];
     let reader = MultiCogReader::new(ctx, cogs);
-    let geobox = GeoBox::from_bbox(bbox, CrsModel::Geographic, 16, 16).unwrap();
+    let geobox = GeoBox::from_bbox(bbox, CrsModel::WGS84, 16, 16).unwrap();
 
     let spec = crate::plan::ContourExtractSpec {
         increment: 50.0,
@@ -1938,28 +1938,28 @@ async fn multi_cog_render_vector_allows_axis_aligned_and_rejects_rotated() {
     let reader = MultiCogReader::new(ctx, cogs);
 
     let north_up = GeoBox::new(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         cogzilla_raster::Affine2D { a: 0.25, b: 0.0, c: -10.0, d: 0.0, e: -0.25, f: 41.0 },
         4,
         4,
     )
     .unwrap();
     let south_up = GeoBox::new(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         cogzilla_raster::Affine2D { a: 0.25, b: 0.0, c: -10.0, d: 0.0, e: 0.25, f: 40.0 },
         4,
         4,
     )
     .unwrap();
     let x_flipped = GeoBox::new(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         cogzilla_raster::Affine2D { a: -0.25, b: 0.0, c: -9.0, d: 0.0, e: -0.25, f: 41.0 },
         4,
         4,
     )
     .unwrap();
     let rotated = GeoBox::new(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         cogzilla_raster::Affine2D { a: 0.0, b: 0.25, c: -10.0, d: -0.25, e: 0.0, f: 41.0 },
         4,
         4,
@@ -2029,11 +2029,11 @@ async fn multi_cog_south_up_and_rotated_geobox_parity_for_same_and_mixed_grids()
     let c8 = ctx.open_cog("mem://r8.tif").await.unwrap();
 
     let geobox_4x4 = |a, b, c, d, e, f| {
-        GeoBox::new(CrsModel::Geographic, Affine2D { a, b, c, d, e, f }, 4, 4).unwrap()
+        GeoBox::new(CrsModel::WGS84, Affine2D { a, b, c, d, e, f }, 4, 4).unwrap()
     };
     let south_up = geobox_4x4(1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
     let rotated = geobox_4x4(0.0, 1.0, 0.0, -1.0, 0.0, 4.0);
-    let nu_gb = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4, 4).unwrap();
+    let nu_gb = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
     let nearest = ReadOpts { resample: cogzilla_kernel::ResampleMode::Nearest, ..ReadOpts::default() };
 
     let assert_two_bands = |buf: &crate::RasterBuffer, exp_at: fn(usize, usize) -> f32, tag: &str| {
@@ -2082,7 +2082,7 @@ async fn multi_cog_south_up_and_rotated_geobox_parity_for_same_and_mixed_grids()
         }
 
         // >4096px GeoBox fails fast with BadRequest before I/O.
-        let huge = GeoBox::from_bbox(bounds, CrsModel::Geographic, 4097, 2).unwrap();
+        let huge = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4097, 2).unwrap();
         let err = reader.read(&huge, &ReadOpts::default()).await.unwrap_err();
         assert!(matches!(err, TilerError::BadRequest(_)), "{label}: got {err:?}");
     }
@@ -2098,14 +2098,14 @@ async fn dem_constant_expression_returns_bad_request_without_panicking() {
     let c1 = ctx.open_cog("mem://dem_c1.tif").await.unwrap();
     let c2 = ctx.open_cog("mem://dem_c2.tif").await.unwrap();
 
-    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 4, 4).unwrap();
+    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::WGS84, 4, 4).unwrap();
     let plan = RenderPlan::new(
         RenderStyle::Dem {
             band_1based: 1,
             algorithm: cogzilla_raster::DemAlgorithm::Slope { z_factor: 1.0 },
             rescale: (0.0, 90.0),
             colormap: cogzilla_kernel::ColormapName::Terrain,
-            math: Some(cogzilla_kernel::ExprProgram::compile("5").unwrap()),
+            math: Some(crate::ExprProgram::compile("5").unwrap()),
         },
         TilerOutputFormat::Raster(OutputFormat::Png),
     );

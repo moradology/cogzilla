@@ -14,10 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use mini_parquet::{
-    ParquetError, SPECULATIVE_FOOTER_BYTES, decode_admitted_row_group_with_probe, parse_footer_with_fetch,
-    plan_row_group_leaves,
-};
+use mini_parquet::{DecodeOptions, ParquetError, ParquetFile, ReadError};
 use rustc_hash::FxHashMap;
 #[cfg(target_arch = "wasm32")]
 use rustc_hash::FxHashSet;
@@ -63,9 +60,8 @@ struct VarGrid {
 #[derive(Clone)]
 struct CachedFooter {
     parq_key: String,
-    file_size: u64,
     validator: Option<String>,
-    meta: Arc<mini_parquet::FileMetaData>,
+    file: ParquetFile,
     rg_row_starts: Vec<u64>,
 }
 
@@ -332,7 +328,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             }
             let Some((tail, file_size, suffix_validator)) = self
                 .inner
-                .get_suffix_with_size_and_validator(cand, SPECULATIVE_FOOTER_BYTES)
+                .get_suffix_with_size_and_validator(cand, ParquetFile::TAIL_HINT)
                 .await?
             else {
                 let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
@@ -352,34 +348,33 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             // follow-up range reads do not send an unverified `If-Match` and `revalidate_refs()`
             // conservatively evicts it on revalidation.
             let range_validator_ref = suffix_validator.as_deref();
-            let meta = parse_footer_with_fetch(
-                &tail,
-                file_size,
-                |offset, length| async move {
-                    self.inner
-                        .get_range_validated(cand, offset, offset + length, range_validator_ref)
-                        .await?
-                        .ok_or_else(|| ZarrError::Io {
-                            key: cand.clone(),
-                            message: "Parquet file disappeared while reading extended footer".into(),
-                        })
-                },
-                |e| parquet_err(cand, e),
-            )
-            .await?;
+            let file = ParquetFile::open_with(&tail, file_size, |range| async move {
+                self.inner
+                    .get_range_validated(cand, range.start(), range.end(), range_validator_ref)
+                    .await?
+                    .ok_or_else(|| ZarrError::Io {
+                        key: cand.clone(),
+                        message: "Parquet file disappeared while reading extended footer".into(),
+                    })
+            })
+            .await
+            .map_err(|e| match e {
+                ReadError::Fetch(e) => e,
+                ReadError::Parquet(e) => parquet_err(cand, e),
+            })?;
 
-            let mut rg_row_starts = Vec::with_capacity(meta.row_groups.len());
+            let row_groups = file.metadata().row_groups();
+            let mut rg_row_starts = Vec::with_capacity(row_groups.len());
             let mut acc = 0u64;
-            for rg in &meta.row_groups {
+            for rg in row_groups {
                 rg_row_starts.push(acc);
-                acc = acc.saturating_add(rg.num_rows.max(0) as u64);
+                acc = acc.saturating_add(rg.num_rows());
             }
 
             let entry = Arc::new(CachedFooter {
                 parq_key: cand.clone(),
-                file_size,
                 validator: suffix_validator,
-                meta: Arc::new(meta),
+                file,
                 rg_row_starts,
             });
             {
@@ -413,43 +408,45 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             return Ok(hit);
         }
 
-        let rg = footer
-            .meta
-            .row_groups
+        let meta = footer.file.metadata();
+        let rg = meta
+            .row_groups()
             .get(rg_idx)
             .ok_or_else(|| ZarrError::Io {
                 key: footer.parq_key.clone(),
                 message: format!("row group {rg_idx} out of range"),
             })?;
-        let n_rows = rg.num_rows.max(0) as usize;
+        let n_rows = usize::try_from(rg.num_rows()).map_err(|_| ZarrError::Io {
+            key: footer.parq_key.clone(),
+            message: format!("row group {rg_idx} row count overflows usize"),
+        })?;
         if n_rows == 0 {
             return Ok(Arc::new(Vec::new()));
         }
 
-        let path_leaf = footer
-            .meta
+        let path_leaf = meta
             .leaf_by_path(&["path"])
-            .or_else(|| footer.meta.leaf_by_path(&["url"]))
-            .map(|l| l.leaf_index);
-        let offset_leaf = footer.meta.leaf_by_path(&["offset"]).map(|l| l.leaf_index);
-        let size_leaf = footer.meta.leaf_by_path(&["size"]).map(|l| l.leaf_index);
-        let raw_leaf = footer.meta.leaf_by_path(&["raw"]).map(|l| l.leaf_index);
+            .or_else(|| meta.leaf_by_path(&["url"]))
+            .map(|l| l.leaf_index());
+        let offset_leaf = meta.leaf_by_path(&["offset"]).map(|l| l.leaf_index());
+        let size_leaf = meta.leaf_by_path(&["size"]).map(|l| l.leaf_index());
+        let raw_leaf = meta.leaf_by_path(&["raw"]).map(|l| l.leaf_index());
 
         let leaf_indices: Vec<usize> = [path_leaf, offset_leaf, size_leaf, raw_leaf]
             .into_iter()
             .flatten()
             .collect();
-        let planned = plan_row_group_leaves(&footer.meta, rg_idx, footer.file_size, &leaf_indices)
-            .map_err(|er| parquet_err(&footer.parq_key, er))?;
         let probe = crate::work::current_cancel_probe();
         probe.check()?;
-        let mut lease = mini_parquet::reserve_row_group(
-            cogzilla_io::parquet_bridge::working_memory(self.working_mem.as_ref()).as_ref(),
-            &footer.meta.row_groups[rg_idx],
-            &planned,
-        )
-        .map_err(|err| parquet_err(&footer.parq_key, err))?;
-        let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
+        let pool = cogzilla_io::parquet_bridge::memory_pool(self.working_mem.as_ref());
+        let admitted = footer
+            .file
+            .plan(rg_idx, &leaf_indices)
+            .and_then(|plan| plan.admit(&*pool))
+            .map_err(|er| parquet_err(&footer.parq_key, er))?;
+        let planned_leaves: Vec<usize> = admitted.leaves().collect();
+        let ranges: Vec<(u64, u64)> =
+            admitted.ranges().map(mini_parquet::ByteRange::to_offset_len).collect();
         let fetched = if ranges.is_empty() {
             Vec::new()
         } else {
@@ -480,43 +477,45 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 Err(err) => return Err(err),
             }
         };
-        let raw_chunks: Vec<&[u8]> = planned
+        let raw_chunks: Vec<&[u8]> = planned_leaves
             .iter()
             .zip(fetched.iter())
-            .map(|(p, opt)| {
+            .map(|(&leaf, opt)| {
                 opt.as_deref().ok_or_else(|| ZarrError::Io {
                     key: footer.parq_key.clone(),
-                    message: format!("missing column chunk {:?}", footer.meta.leaves[p.leaf_index].path),
+                    message: format!("missing column chunk {:?}", meta.leaves()[leaf].path()),
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut decoded = decode_admitted_row_group_with_probe(&footer.meta, rg_idx, &planned, &raw_chunks, &mut lease, &cogzilla_io::parquet_bridge::cancel_probe(probe))
+        let cancel = cogzilla_io::parquet_bridge::cancel_fn(probe);
+        let mut decoded = admitted
+            .decode(&raw_chunks, &DecodeOptions::new().with_cancel(&cancel))
             .map_err(|er| parquet_err(&footer.parq_key, er))?;
 
-        let paths = match path_leaf.and_then(|li| decoded.remove(&li)) {
+        let paths = match path_leaf.and_then(|li| decoded.take(li)) {
             Some(dc) => Some(
                 dc.into_flat_strings()
                     .map_err(|e| parquet_err(&footer.parq_key, e))?,
             ),
             None => None,
         };
-        let offsets = match offset_leaf.and_then(|li| decoded.remove(&li)) {
+        let offsets = match offset_leaf.and_then(|li| decoded.take(li)) {
             Some(dc) => Some(
                 dc.into_flat_i64()
                     .map_err(|e| parquet_err(&footer.parq_key, e))?,
             ),
             None => None,
         };
-        let sizes = match size_leaf.and_then(|li| decoded.remove(&li)) {
+        let sizes = match size_leaf.and_then(|li| decoded.take(li)) {
             Some(dc) => Some(
                 dc.into_flat_i64()
                     .map_err(|e| parquet_err(&footer.parq_key, e))?,
             ),
             None => None,
         };
-        let raws = match raw_leaf.and_then(|li| decoded.remove(&li)) {
+        let raws = match raw_leaf.and_then(|li| decoded.take(li)) {
             Some(dc) => Some(
-                dc.take_flat_bytes()
+                dc.into_flat_bytes()
                     .map_err(|e| parquet_err(&footer.parq_key, e))?,
             ),
             None => None,
@@ -658,10 +657,11 @@ impl<S: ZarrStore> VirtualChunkResolver for ParquetRefStore<S> {
                     continue;
                 };
                 let total_rows: u64 = footer
-                    .meta
-                    .row_groups
+                    .file
+                    .metadata()
+                    .row_groups()
                     .iter()
-                    .map(|rg| rg.num_rows.max(0) as u64)
+                    .map(|rg| rg.num_rows())
                     .sum();
                 let mut by_rg: FxHashMap<usize, Vec<(usize, usize)>> = FxHashMap::default();
                 for (slot, row_in_file) in slots {
@@ -814,8 +814,8 @@ fn parse_chunk_coords(rel: &str, enc: &ChunkKeyEncoding, rank: usize) -> Option<
 }
 
 fn parquet_err(key: &str, err: ParquetError) -> ZarrError {
-    if let ParquetError::Work(w) = err {
-        return ZarrError::Work(cogzilla_io::parquet_bridge::work_error(w));
+    if let Some(w) = cogzilla_io::parquet_bridge::work_error(&err) {
+        return ZarrError::Work(w);
     }
     ZarrError::Io {
         key: key.to_string(),

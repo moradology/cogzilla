@@ -564,7 +564,7 @@ mod compat {
     ) -> Result<(Bytes, &'static str), TilerError> {
         let EncodePictureOptions { formula, asked, two_band, jpeg_quality, return_mask, grey } = opts;
         if let Some(formula) = formula {
-            formula.apply_buffer_in_place(&mut rgba, 4);
+            formula.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
             if grey {
                 rgba.chunks_exact_mut(4).for_each(|p| (p[1], p[2]) = (p[0], p[0]));
             }

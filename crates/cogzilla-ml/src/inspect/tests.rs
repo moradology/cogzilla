@@ -1,6 +1,6 @@
 use super::*;
 use cogzilla_tiler::MemoryByteStore;
-use mini_parquet::writer::{
+use cogzilla_catalog::parquet_fixture::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
     encode_wkb_bbox_polygon, write_geoparquet,
 };
@@ -55,7 +55,7 @@ async fn inspect_parquet_temporal_span_compares_i64_numerically() {
         geometry_types: vec!["Polygon".into()],
         bbox: Some(bb),
         bbox_column: Some("bbox".into()),
-        crs: None,
+        crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
     };
     let opts = ParquetWriterOptions {
         row_group_size: 1,

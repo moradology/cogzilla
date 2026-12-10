@@ -61,7 +61,7 @@ fn empty_default_bands_respects_assets_colormap_and_clamp() {
 
 #[test]
 fn handle_empty_mosaic_tile_errors_when_not_empty_as_200_and_encodes_png_geotiff_and_terrain() {
-    let tile = TileCoord { z: 0, x: 0, y: 0 };
+    let tile = TileCoord::new(0, 0, 0);
     let tile_wgs = [-180.0, -85.05112878, 180.0, 85.05112878];
     let bbox = [-20_037_508.34, -20_037_508.34, 20_037_508.34, 20_037_508.34];
     let pq = parse_query(None);
@@ -90,7 +90,7 @@ fn handle_empty_mosaic_tile_errors_when_not_empty_as_200_and_encodes_png_geotiff
         .expect("valid bounded MosaicJSON"),
     ));
     let oob_spec = EmptyMosaicTileSpec {
-        tile: TileCoord { z: 2, x: 0, y: 0 },
+        tile: TileCoord::new(2, 0, 0),
         tile_wgs: [-180.0, 66.5, -90.0, 85.05],
         ..err_spec
     };

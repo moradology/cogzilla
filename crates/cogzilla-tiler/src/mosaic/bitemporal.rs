@@ -6,7 +6,7 @@ use std::sync::Arc;
 use cogzilla_catalog::catalog::{SceneCatalog, wgs84_bbox_to_3857};
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::expr_vm::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_catalog::coverage::SampleGrid;
@@ -465,13 +465,13 @@ pub(crate) fn eval_temporal_window_point(
         }
     }
     let (rewritten, _, _) = rewrite_temporal_window_expr(expr_raw, &window_bands, asset_names)?;
-    let prog = cogzilla_kernel::point_expr::Program::parse(&rewritten, stacked_row.len())
-        .map_err(TilerError::BadRequest)?;
+    let prog = cogzilla_kernel::point_expr::NumexprProgram::parse(&rewritten, stacked_row.len())
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     let orig_parts: Vec<String> = expression_parts(expr_raw).map(str::to_string).collect();
-    let mut out_vals = Vec::with_capacity(prog.len());
-    let mut band_names = Vec::with_capacity(prog.len());
-    for p in 0..prog.len() {
-        let val = prog.eval(p, &stacked_row);
+    let mut out_vals = Vec::with_capacity(prog.outputs().len());
+    let mut band_names = Vec::with_capacity(prog.outputs().len());
+    for p in 0..prog.outputs().len() {
+        let val = crate::shims::point_eval(&prog, p, &stacked_row);
         out_vals.push(if val.is_finite() { Value::from(val) } else { Value::Null });
         band_names.push(format!("b{}", p + 1));
     }
@@ -781,7 +781,7 @@ async fn composite_temporal_for_bbox<S: CogBlockStore>(
         windows,
         &window_urls,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         out_w,
         out_h,
         None,
@@ -920,7 +920,7 @@ pub fn compute_temporal_feature_stats(
     Ok(cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs(
         &plane_refs,
         wgs_b,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         out_w as usize,
         out_h as usize,
         mask,
@@ -996,7 +996,7 @@ pub async fn prepare_temporal_tile_plan(
         let wgs = crate::geo::bbox_to_wgs84(buf_bbox, Some(&dst_crs))?;
         (wgs84_bbox_to_3857(wgs), Some(wgs))
     };
-    let grid = if matches!(dst_crs, CrsModel::Epsg3857 | CrsModel::Geographic) {
+    let grid = if matches!(dst_crs, CrsModel::WEB_MERCATOR | CrsModel::WGS84) {
         SampleGrid::for_image(out_dim, out_dim, tms_def.epsg == 3857)
     } else {
         None
@@ -1009,7 +1009,7 @@ pub async fn prepare_temporal_tile_plan(
     Ok(TemporalTilePlan {
         buf_bbox,
         dst_crs,
-        dst_epsg: tms_def.epsg,
+        dst_epsg: u16::try_from(tms_def.epsg).unwrap_or(0),
         out_dim,
         window_urls,
         all_urls,

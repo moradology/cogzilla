@@ -1,8 +1,9 @@
 use super::*;
+use cogzilla_proj::CrsModel;
 
 fn geo_crs() -> ZarrCrs {
     ZarrCrs {
-        model: cogzilla_proj::CrsModel::Geographic,
+        model: cogzilla_proj::CrsModel::WGS84,
         epsg: Some(4326),
         description: "EPSG:4326".into(),
     }
@@ -23,7 +24,7 @@ fn global_bbox_edges_seams_and_descending_bounds() {
 fn accumulated_f64_axis_drift_requires_rectilinear_lookup() {
     let mut xs = vec![0., 1.];
     xs.extend((1..=32768).map(|i| 1.0 + f64::from(i) * (1.0 + 2f64.powi(-14))));
-    let crs = ZarrCrs { model: CrsModel::Epsg3857, epsg: Some(3857), description: "EPSG:3857".into() };
+    let crs = ZarrCrs { model: CrsModel::WEB_MERCATOR, epsg: Some(3857), description: "EPSG:3857".into() };
     let geo = derive_regular_geo(crs, "x".into(), &xs, "y".into(), &[0., 1.]).unwrap();
     assert!(!geo.is_regular());
     assert_eq!(geo.pixel_to_crs(32769.5, 0.5).0, 32771.);
@@ -165,7 +166,7 @@ fn lon_0_360_normalizes_global_and_regional() {
 
     // RotatedPole CORDEX/ICON-EU with rlon in [331.75..398.25] wraps cleanly to [-28.25..38.25]
     let rot_crs = ZarrCrs {
-        model: CrsModel::RotatedPole(cogzilla_proj::RotatedPole::new(39.25, -162.0, 0.0)),
+        model: cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::RotatedPole(cogzilla_proj::RotatedPole::new(39.25, -162.0, 0.0))),
         epsg: None,
         description: "CF:rotated_latitude_longitude".into(),
     };

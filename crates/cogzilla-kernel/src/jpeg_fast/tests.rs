@@ -1,6 +1,9 @@
 use super::*;
 
-#[cfg(any(all(feature = "mozjpeg", not(target_arch = "wasm32")), feature = "jpeg-encode"))]
+#[cfg(any(
+    all(feature = "mozjpeg", not(target_arch = "wasm32")),
+    feature = "jpeg-encode"
+))]
 #[test]
 fn mozjpeg_encodes_valid_rgb_gray_rgba_and_empty_black() {
     let mut rgb = vec![0u8; 64 * 64 * 3];
@@ -40,7 +43,10 @@ fn jpeg_encoders_reject_oversized_zero_and_short_buffers_without_panicking() {
     assert!(empty_black_jpeg(70_000).is_empty());
 }
 
-#[cfg(any(all(feature = "mozjpeg", not(target_arch = "wasm32")), feature = "jpeg-encode"))]
+#[cfg(any(
+    all(feature = "mozjpeg", not(target_arch = "wasm32")),
+    feature = "jpeg-encode"
+))]
 #[test]
 fn try_encode_jpeg_returns_typed_errors_instead_of_empty_bytes() {
     // Zero and oversized dimensions return CodecError::Jpeg

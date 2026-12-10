@@ -11,11 +11,11 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::expr::GpuInstr;
+use crate::stats::{CDF_BINS, MAX_WG};
 use crate::wgpu_util::{
     BufSpec, IdleShrinkTracker, ShrinkableBuffer, create_bind_group_buffers, create_buf,
     create_compute_pipeline, create_uniform_buf,
 };
-use crate::stats::{CDF_BINS, MAX_WG};
 
 const MAX_RETAINED_ELEMS: usize = 512 * 512;
 const MAX_RETAINED_RAW_BANDS_ELEMS: usize = 512 * 512 * 4;
@@ -25,23 +25,46 @@ const MAX_RETAINED_SLOTS: usize = 4;
 const STORAGE_DST: wgpu::BufferUsages =
     wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST);
 const SRC_SPEC: BufSpec = BufSpec {
-    label: "wstats-src", elem_bytes: 4, min_bytes: 4, usage: STORAGE_DST, max_retained: MAX_RETAINED_ELEMS,
+    label: "wstats-src",
+    elem_bytes: 4,
+    min_bytes: 4,
+    usage: STORAGE_DST,
+    max_retained: MAX_RETAINED_ELEMS,
 };
 const COV_SPEC: BufSpec = BufSpec {
-    label: "wstats-cov", elem_bytes: 4, min_bytes: 4, usage: STORAGE_DST, max_retained: MAX_RETAINED_ELEMS,
+    label: "wstats-cov",
+    elem_bytes: 4,
+    min_bytes: 4,
+    usage: STORAGE_DST,
+    max_retained: MAX_RETAINED_ELEMS,
 };
 const ROW_AREA_SPEC: BufSpec = BufSpec {
-    label: "wstats-row-areas", elem_bytes: 4, min_bytes: 4, usage: STORAGE_DST, max_retained: MAX_RETAINED_ELEMS,
+    label: "wstats-row-areas",
+    elem_bytes: 4,
+    min_bytes: 4,
+    usage: STORAGE_DST,
+    max_retained: MAX_RETAINED_ELEMS,
 };
 const RAW_BANDS_SPEC: BufSpec = BufSpec {
-    label: "wstats-raw-bands", elem_bytes: 4, min_bytes: 256, usage: STORAGE_DST, max_retained: MAX_RETAINED_RAW_BANDS_ELEMS,
+    label: "wstats-raw-bands",
+    elem_bytes: 4,
+    min_bytes: 256,
+    usage: STORAGE_DST,
+    max_retained: MAX_RETAINED_RAW_BANDS_ELEMS,
 };
 const INSTRS_SPEC: BufSpec = BufSpec {
-    label: "wstats-expr-instrs", elem_bytes: std::mem::size_of::<GpuInstr>(), min_bytes: 64, usage: STORAGE_DST, max_retained: MAX_RETAINED_INSTRS,
+    label: "wstats-expr-instrs",
+    elem_bytes: std::mem::size_of::<GpuInstr>(),
+    min_bytes: 64,
+    usage: STORAGE_DST,
+    max_retained: MAX_RETAINED_INSTRS,
 };
 const STAGING_SPEC: BufSpec = BufSpec {
-    label: "wstats-staging", elem_bytes: READBACK_BYTES as usize, min_bytes: READBACK_BYTES as usize,
-    usage: wgpu::BufferUsages::MAP_READ.union(wgpu::BufferUsages::COPY_DST), max_retained: MAX_RETAINED_SLOTS,
+    label: "wstats-staging",
+    elem_bytes: READBACK_BYTES as usize,
+    min_bytes: READBACK_BYTES as usize,
+    usage: wgpu::BufferUsages::MAP_READ.union(wgpu::BufferUsages::COPY_DST),
+    max_retained: MAX_RETAINED_SLOTS,
 };
 
 /// Shared coverage mask, per-row area weights, and histogram/percentile options for
@@ -169,12 +192,18 @@ impl WeightedBandSlot {
             src_buf: ShrinkableBuffer::new(SRC_SPEC.alloc(device, init_cap), init_cap),
             expr_params_buf: create_uniform_buf::<WeightedExprParams>(device, "wstats-expr-params"),
             partials_buf: create_buf(
-                device, "wstats-partials",
+                device,
+                "wstats-partials",
                 (MAX_WG as u64) * (std::mem::size_of::<WeightedPartial>() as u64),
                 wgpu::BufferUsages::STORAGE,
             ),
             resolved_buf: create_buf(device, "wstats-resolved", RESOLVED_BYTES, storage_src),
-            hist_buf: create_buf(device, "wstats-hist", HIST_BYTES, storage_src | wgpu::BufferUsages::COPY_DST),
+            hist_buf: create_buf(
+                device,
+                "wstats-hist",
+                HIST_BYTES,
+                storage_src | wgpu::BufferUsages::COPY_DST,
+            ),
             var_buf: create_buf(device, "wstats-var", VAR_BYTES, storage_src),
         }
     }
@@ -376,11 +405,8 @@ impl GpuWeightedStatsReducer {
             max_elems,
         })?;
         for (bi, &band) in bands.iter().enumerate() {
-            self.queue.write_buffer(
-                self.slots[bi].src_buf.get(),
-                0,
-                bytemuck::cast_slice(band),
-            );
+            self.queue
+                .write_buffer(self.slots[bi].src_buf.get(), 0, bytemuck::cast_slice(band));
         }
         self.execute_weighted_slots(ExecuteWeightedSlotsParams {
             n_slots: n_bands,
@@ -425,10 +451,25 @@ impl GpuWeightedStatsReducer {
         }
         STAGING_SPEC.grow_exact(&self.device, &mut self.staging_buf, n_slots)?;
         for slot in self.slots.iter_mut().take(n_slots) {
-            SRC_SPEC.grow_pow2(&self.device, &mut slot.src_buf, len.max(1024), Some(max_elems))?;
+            SRC_SPEC.grow_pow2(
+                &self.device,
+                &mut slot.src_buf,
+                len.max(1024),
+                Some(max_elems),
+            )?;
         }
-        COV_SPEC.grow_pow2(&self.device, &mut self.cov_buf, len.max(1024), Some(max_elems))?;
-        ROW_AREA_SPEC.grow_pow2(&self.device, &mut self.row_area_buf, row_areas.len().max(1024), Some(max_elems))?;
+        COV_SPEC.grow_pow2(
+            &self.device,
+            &mut self.cov_buf,
+            len.max(1024),
+            Some(max_elems),
+        )?;
+        ROW_AREA_SPEC.grow_pow2(
+            &self.device,
+            &mut self.row_area_buf,
+            row_areas.len().max(1024),
+            Some(max_elems),
+        )?;
 
         self.queue
             .write_buffer(self.cov_buf.get(), 0, bytemuck::cast_slice(covs));
@@ -560,31 +601,31 @@ impl GpuWeightedStatsReducer {
         let _sub_idx = self.queue.submit(Some(enc.finish()));
         let total_readback = per_band_bytes * (n_slots as u64);
         let stride_bytes = per_band_bytes as usize;
-        let res = self.poller.readback_staging(
-            self.staging_buf.get_mut(),
-            total_readback,
-            |mapped| {
-                let mut results = Vec::with_capacity(n_slots);
-                for bi in 0..n_slots {
-                    let off = bi * stride_bytes;
-                    let raw = &mapped[off..off + stride_bytes];
-                    let flag = RESOLVED_BYTES as usize + 4 * CDF_BINS * std::mem::size_of::<u32>();
-                    if raw[flag..flag + 4] != [0; 4] {
-                        return Err(GpuError::Unsupported(
-                            "weighted sample grouping exceeded the GPU table probe limit".into(),
+        let res =
+            self.poller
+                .readback_staging(self.staging_buf.get_mut(), total_readback, |mapped| {
+                    let mut results = Vec::with_capacity(n_slots);
+                    for bi in 0..n_slots {
+                        let off = bi * stride_bytes;
+                        let raw = &mapped[off..off + stride_bytes];
+                        let flag =
+                            RESOLVED_BYTES as usize + 4 * CDF_BINS * std::mem::size_of::<u32>();
+                        if raw[flag..flag + 4] != [0; 4] {
+                            return Err(GpuError::Unsupported(
+                                "weighted sample grouping exceeded the GPU table probe limit"
+                                    .into(),
+                            ));
+                        }
+                        results.push(decode_weighted_readback(
+                            raw,
+                            num_wg as usize,
+                            n_bins,
+                            hist_range,
+                            percentiles,
                         ));
                     }
-                    results.push(decode_weighted_readback(
-                        raw,
-                        num_wg as usize,
-                        n_bins,
-                        hist_range,
-                        percentiles,
-                    ));
-                }
-                Ok(results)
-            },
-        );
+                    Ok(results)
+                });
         let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
         if res.is_ok() {
             self.maybe_shrink_oversized(used_oversized);
@@ -599,7 +640,10 @@ impl GpuWeightedStatsReducer {
             || self.instrs_buf.capacity() > MAX_RETAINED_INSTRS
             || self.staging_buf.capacity() > MAX_RETAINED_SLOTS
             || self.slots.len() > MAX_RETAINED_SLOTS
-            || self.slots.iter().any(|s| s.src_buf.capacity() > MAX_RETAINED_ELEMS);
+            || self
+                .slots
+                .iter()
+                .any(|s| s.src_buf.capacity() > MAX_RETAINED_ELEMS);
         if !self
             .shrink_tracker
             .record_completion(is_oversized, used_oversized)
@@ -708,7 +752,12 @@ impl GpuWeightedStatsReducer {
             self.used_oversized_this_job = true;
         }
         RAW_BANDS_SPEC.grow_exact(&self.device, &mut self.raw_bands_buf, total_raw_elems)?;
-        INSTRS_SPEC.grow_pow2(&self.device, &mut self.instrs_buf, total_instrs.max(64), None)?;
+        INSTRS_SPEC.grow_pow2(
+            &self.device,
+            &mut self.instrs_buf,
+            total_instrs.max(64),
+            None,
+        )?;
 
         // Upload shared raw bands + packed instructions ONCE!
         let band_bytes = (len * 4) as u64;

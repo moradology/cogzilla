@@ -30,7 +30,7 @@ struct TerrainJobSpec {
 
 fn terrain_lut(alg: DemAlgorithm) -> [u32; 256] {
     if alg.is_contours() {
-        pack_rgb_lut(&ColormapName::Terrain.lut().rgb)
+        pack_rgb_lut(ColormapName::Terrain.lut().rgb())
     } else {
         [0u32; 256]
     }

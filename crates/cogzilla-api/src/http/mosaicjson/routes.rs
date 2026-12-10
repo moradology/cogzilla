@@ -230,7 +230,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         let pq = eff_pq.as_ref();
         let first_cog = open_first_mosaic_cog(engine, &pq.urls).await?;
         let (db, st) = (data_band_count(first_cog.index.full_res()), first_cog.index.full_res().sample_type);
-        let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&first_cog))?;
+        let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile: TileCoord::new(z, x, y), scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&first_cog))?;
         validate_mosaic_tile_params(pq, treq.tile_size)?;
         let auto_fmt = crate::http::format::FormatRequest::is_auto_request(ext, pq);
         let scenes: Vec<_> = pq.urls.iter().map(|href| vec![href.clone()]).collect();

@@ -28,9 +28,9 @@ fn only_filter_matches_expected_sections() {
 
 #[tokio::test]
 async fn reader_route_passthrough_is_byte_identical_and_non_generic() {
-    let tile = TileCoord { z: 12, x: 655, y: 1583 };
+    let tile = TileCoord::new(12, 655, 1583);
     let payload = b"\xFF\xD8\xFF\xE0\x00\x10JFIF_COGMARK_PASSTHROUGH\xFF\xD9";
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let tile_px = 256u32;
     let res_x = (max_x - min_x) / f64::from(tile_px);
     let res_y = (max_y - min_y) / f64::from(tile_px);
@@ -88,10 +88,11 @@ async fn reader_route_passthrough_is_byte_identical_and_non_generic() {
         rpc: None,
         main_ifd_offset: 8,
         ifd_offsets: vec![8],
-        geo_keys: GeoKeys {
-            model_type: Some(1),
-            projected_cs_type: Some(3857),
-            ..GeoKeys::default()
+        geo_keys: {
+            let mut gk = GeoKeys::default();
+            gk.model_type = Some(1);
+            gk.projected_cs_type = Some(3857);
+            gk
         },
         nodata: None,
         nodata_f64: None,

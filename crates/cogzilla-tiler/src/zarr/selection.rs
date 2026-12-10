@@ -3,10 +3,8 @@
 use std::collections::HashMap;
 
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
-use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, ResampleMode,
-    SpeckleAlgorithm,
-};
+use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, ResampleMode, SpeckleAlgorithm};
+use crate::ExprProgram;
 use cogzilla_raster::{ComplexMode, SampleType};
 use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, CfTimeUnits, CoordValues, GroupView, MAX_THEIL_SEN_SLICES,
@@ -133,7 +131,7 @@ impl ZarrAlg {
 pub struct ZarrRenderSpec {
     pub expr: Option<ExprProgram>,
     pub alg: Option<ZarrAlg>,
-    pub custom_cmap: Option<CustomColormap>,
+    pub custom_cmap: Option<CustomColormapLookup>,
     pub color_formula: Option<ColorFormula>,
 }
 

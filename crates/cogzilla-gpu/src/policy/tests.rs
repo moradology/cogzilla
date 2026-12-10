@@ -28,7 +28,10 @@ fn policy_routes_tiny_cubic_to_cpu_and_lanczos_or_large_crops_to_gpu() {
         in_flight: 0,
     });
     assert!(!d_small_lanczos.use_gpu);
-    assert_eq!(d_small_lanczos.reason, DispatchReason::CpuFasterOrBelowMargin);
+    assert_eq!(
+        d_small_lanczos.reason,
+        DispatchReason::CpuFasterOrBelowMargin
+    );
 
     // 256x256 warm DEM Horn Lanczos3 -> still routes to GPU (non-separable stencil)
     let d_small_dem = policy.decide(&DispatchRequest {
@@ -251,23 +254,78 @@ fn policy_covers_all_gpu_ops_and_transfer_costs() {
         GpuOp::Rgb(GpuColormapMode::Cubic),
         GpuOp::Rgb(GpuColormapMode::Lanczos3),
         GpuOp::SarRgb(GpuColormapMode::Cubic),
-        GpuOp::Dem { alg: GpuDemAlg::Hillshade, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::MultidirectionalHillshade, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::ShadedRelief { horizon_lighting: false }, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::ShadedRelief { horizon_lighting: true }, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::Slope, mode: GpuColormapMode::Lanczos3 },
-        GpuOp::Dem { alg: GpuDemAlg::Aspect, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::Curvature, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::Tri, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::Roughness, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::Tpi { wide_radius: false }, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::Tpi { wide_radius: true }, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::Svf, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::Openness, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::Shadows, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::Contours, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::Terrarium, mode: GpuColormapMode::Cubic },
-        GpuOp::Dem { alg: GpuDemAlg::TerrainRgb, mode: GpuColormapMode::Lanczos3 },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Hillshade,
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::MultidirectionalHillshade,
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::ShadedRelief {
+                horizon_lighting: false,
+            },
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::ShadedRelief {
+                horizon_lighting: true,
+            },
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Slope,
+            mode: GpuColormapMode::Lanczos3,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Aspect,
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Curvature,
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Tri,
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Roughness,
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Tpi { wide_radius: false },
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Tpi { wide_radius: true },
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Svf,
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Openness,
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Shadows,
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Contours,
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::Terrarium,
+            mode: GpuColormapMode::Cubic,
+        },
+        GpuOp::Dem {
+            alg: GpuDemAlg::TerrainRgb,
+            mode: GpuColormapMode::Lanczos3,
+        },
         GpuOp::SpeckleWindowed,
         GpuOp::Pansharpen,
         GpuOp::TemporalWelford,
@@ -329,7 +387,10 @@ fn policy_deterministic_cutoffs_for_stats_weighted_stats_and_jpeg() {
             assert!(!below.use_gpu, "{op:?} unified={unified}");
             assert_eq!(below.reason, DispatchReason::BelowSizeThreshold);
 
-            let at = policy.decide(&DispatchRequest { dst_pixels: min_px, ..base });
+            let at = policy.decide(&DispatchRequest {
+                dst_pixels: min_px,
+                ..base
+            });
             assert!(at.use_gpu, "{op:?} unified={unified}");
             assert_eq!(at.reason, DispatchReason::SizeThresholdMet);
         }

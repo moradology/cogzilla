@@ -139,7 +139,10 @@ fn simd_unshuffle_stride1_and_stride3_match_scalar_across_widths_and_nodata() {
             }
             for i in 0..w {
                 if exp_dst[i].is_nan() {
-                    assert!(got_dst[i].is_nan(), "stride1 SIMD NaN w={w} nd={nd:?} i={i}");
+                    assert!(
+                        got_dst[i].is_nan(),
+                        "stride1 SIMD NaN w={w} nd={nd:?} i={i}"
+                    );
                 } else {
                     assert_eq!(
                         got_dst[i].to_bits(),
@@ -198,7 +201,10 @@ fn simd_unshuffle_stride1_and_stride3_match_scalar_across_widths_and_nodata() {
             for b in 0..3 {
                 for x in 0..w {
                     if exp_dst[b][x].is_nan() {
-                        assert!(got_dsts[b][x].is_nan(), "stride3 SIMD NaN w={w} b={b} x={x}");
+                        assert!(
+                            got_dsts[b][x].is_nan(),
+                            "stride3 SIMD NaN w={w} b={b} x={x}"
+                        );
                     } else {
                         assert_eq!(
                             got_dsts[b][x].to_bits(),
@@ -262,7 +268,11 @@ fn encode_and_reconstruct_predictor3_f32_heap_row_specials_and_all_nodata() {
         .collect();
     encode_predictor3_f32(&mut all_nd, 17, 2, 1).unwrap();
     let b_nd = reconstruct_predictor3(&mut all_nd, 17, 2, 1, Some(-9999.0)).unwrap();
-    assert_stats_eq(b_nd[0].stats, BlockStats::ALL_NODATA, "pred3 f32 all_nodata");
+    assert_stats_eq(
+        b_nd[0].stats,
+        BlockStats::ALL_NODATA,
+        "pred3 f32 all_nodata",
+    );
 }
 
 #[test]
@@ -301,7 +311,11 @@ fn reconstruct_f64_all_predictors_le_be_clamped_stats_and_all_nodata() {
     assert_eq!(dec_p3[0].stats.min, f32::MIN);
     assert_eq!(dec_p3[0].stats.max, f32::MAX);
     assert!(!dec_p3[0].stats.no_nodata);
-    assert_stats_eq(dec_p3[1].stats, BlockStats::ALL_NODATA, "f64 p3 band 1 all_nodata");
+    assert_stats_eq(
+        dec_p3[1].stats,
+        BlockStats::ALL_NODATA,
+        "f64 p3 band 1 all_nodata",
+    );
 
     // 2. Predictor::None and Predictor::HorizontalInt across LE & BE
     for bo in [ByteOrder::Little, ByteOrder::Big] {
@@ -312,10 +326,15 @@ fn reconstruct_f64_all_predictors_le_be_clamped_stats_and_all_nodata() {
                 ByteOrder::Big => v.to_be_bytes(),
             })
             .collect();
-        let dec_p1 = reconstruct_f64(&mut raw_p1, w, h, 2, bo, Predictor::None, Some(-9999.0)).unwrap();
+        let dec_p1 =
+            reconstruct_f64(&mut raw_p1, w, h, 2, bo, Predictor::None, Some(-9999.0)).unwrap();
         assert_eq!(dec_p1[0].data.get_f64(0), 1e300);
         assert_eq!(dec_p1[0].data.get_f64(5), 42.125);
-        assert_stats_eq(dec_p1[1].stats, BlockStats::ALL_NODATA, "f64 p1 band 1 all_nodata");
+        assert_stats_eq(
+            dec_p1[1].stats,
+            BlockStats::ALL_NODATA,
+            "f64 p1 band 1 all_nodata",
+        );
 
         let mut raw_p2 = Vec::with_capacity(interleaved.len() * 8);
         for y in 0..h as usize {
@@ -345,7 +364,11 @@ fn reconstruct_f64_all_predictors_le_be_clamped_stats_and_all_nodata() {
         assert_eq!(dec_p2[0].data.get_f64(0), 1e300);
         assert_eq!(dec_p2[0].data.get_f64(2).to_bits(), (-0.0f64).to_bits());
         assert!(dec_p2[0].data.get_f64(3).is_nan());
-        assert_stats_eq(dec_p2[1].stats, BlockStats::ALL_NODATA, "f64 p2 band 1 all_nodata");
+        assert_stats_eq(
+            dec_p2[1].stats,
+            BlockStats::ALL_NODATA,
+            "f64 p2 band 1 all_nodata",
+        );
     }
 }
 
@@ -448,15 +471,9 @@ fn reconstruct_complex_float_cfloat32_and_cfloat64_all_predictors_nodata_and_sta
             bands_in_tile: 1,
             byte_order: bo,
         };
-        let b_none = reconstruct_complex_float(
-            &raw_none,
-            None,
-            spec,
-            false,
-            Predictor::None,
-            Some(-999.0),
-        )
-        .unwrap();
+        let b_none =
+            reconstruct_complex_float(&raw_none, None, spec, false, Predictor::None, Some(-999.0))
+                .unwrap();
         assert_eq!(b_none[0].data.get_complex_f32(0), (3.0, 4.0));
         assert!(b_none[0].data.get_complex_f32(1).0.is_nan());
         assert_eq!(b_none[0].data.get_complex_f32(2), (-999.0, 2.0));
@@ -497,10 +514,10 @@ fn reconstruct_complex_float_cfloat32_and_cfloat64_all_predictors_nodata_and_sta
 
     // CFloat64: Predictor::None, Predictor::HorizontalInt (LE & BE), and Predictor::FloatingPoint
     let cf64_pairs: [(f64, f64); 4] = [
-        (6.0, 8.0),           // amp 10.0
-        (-999.0, -999.0),     // nodata
-        (0.0, f64::NAN),      // nodata
-        (-12.0, 5.0),         // amp 13.0
+        (6.0, 8.0),       // amp 10.0
+        (-999.0, -999.0), // nodata
+        (0.0, f64::NAN),  // nodata
+        (-12.0, 5.0),     // amp 13.0
     ];
     for bo in [ByteOrder::Little, ByteOrder::Big] {
         let spec = ReconstructTileSpec {
@@ -516,15 +533,9 @@ fn reconstruct_complex_float_cfloat32_and_cfloat64_all_predictors_nodata_and_sta
                 ByteOrder::Big => [r.to_be_bytes(), i.to_be_bytes()].concat(),
             })
             .collect();
-        let b_none = reconstruct_complex_float(
-            &raw_none,
-            None,
-            spec,
-            true,
-            Predictor::None,
-            Some(-999.0),
-        )
-        .unwrap();
+        let b_none =
+            reconstruct_complex_float(&raw_none, None, spec, true, Predictor::None, Some(-999.0))
+                .unwrap();
         assert_eq!(b_none[0].data.get_complex_f64(0), (6.0, 8.0));
         assert!(b_none[0].data.get_complex_f64(1).0.is_nan());
         assert!(b_none[0].data.get_complex_f64(2).0.is_nan());
@@ -607,28 +618,62 @@ fn encode_and_reconstruct_predictor3_zero_dims_and_error_paths() {
     ));
     assert!(matches!(
         encode_predictor3_f32(&mut short, 2, 2, 1),
-        Err(CodecError::SizeMismatch { expected: 16, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 16,
+            got: 7
+        })
     ));
     assert!(matches!(
         encode_predictor3_f64(&mut short, 2, 2, 1),
-        Err(CodecError::SizeMismatch { expected: 32, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 32,
+            got: 7
+        })
     ));
     assert!(matches!(
         encode_predictor3_f16(&mut short, 2, 2, 1),
-        Err(CodecError::SizeMismatch { expected: 8, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 8,
+            got: 7
+        })
     ));
 
     assert!(matches!(
         reconstruct_predictor3(&mut short, 2, 2, 1, None),
-        Err(CodecError::SizeMismatch { expected: 16, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 16,
+            got: 7
+        })
     ));
     assert!(matches!(
-        reconstruct_f16(&mut short, 2, 2, 1, ByteOrder::Little, Predictor::FloatingPoint, None),
-        Err(CodecError::SizeMismatch { expected: 8, got: 7 })
+        reconstruct_f16(
+            &mut short,
+            2,
+            2,
+            1,
+            ByteOrder::Little,
+            Predictor::FloatingPoint,
+            None
+        ),
+        Err(CodecError::SizeMismatch {
+            expected: 8,
+            got: 7
+        })
     ));
     assert!(matches!(
-        reconstruct_f64(&mut short, 2, 2, 1, ByteOrder::Little, Predictor::FloatingPoint, None),
-        Err(CodecError::SizeMismatch { expected: 32, got: 7 })
+        reconstruct_f64(
+            &mut short,
+            2,
+            2,
+            1,
+            ByteOrder::Little,
+            Predictor::FloatingPoint,
+            None
+        ),
+        Err(CodecError::SizeMismatch {
+            expected: 32,
+            got: 7
+        })
     ));
 
     let spec = ReconstructTileSpec {

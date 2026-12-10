@@ -77,11 +77,11 @@ impl<S: CogBlockStore> CogReader<S> {
             plan, OutputFormat::RawRgba, geobox.width, nodata.is_some(), false,
         ).can_use_fast_path() && let Some(tile) = grid.webmercator_xyz() {
             if let Some(rpc) = rpc {
-                let (rx, ry) = CrsModel::Geographic.target_resolution_for_tile(tile, geobox.width);
+                let (rx, ry) = cogzilla_proj::target_resolution_for_tile(&CrsModel::WGS84, tile, geobox.width);
                 return Ok(crate::ortho::select_rpc_ifd(&cog.index, &rpc.model, rx, ry));
             }
             let crs = self.ctx.get_or_build_crs_arc(&cog)?;
-            let (rx, ry) = crs.target_resolution_for_tile(tile, geobox.width);
+            let (rx, ry) = cogzilla_proj::target_resolution_for_tile(&crs, tile, geobox.width);
             return Ok(cog.index.select_ifd(rx, ry));
         }
         let bbox = crate::geo::normalize_render_bbox(grid.envelope(), &geobox.crs)?;
@@ -137,8 +137,10 @@ impl<S: CogBlockStore> CogReader<S> {
                 (
                     resolved
                         .model
-                        .wgs84_bounds(full.width, full.height, resolved.base_height),
-                    CrsModel::Geographic,
+                        .wgs84_bounds(full.width, full.height, resolved.base_height)
+                        .to_unwrapped_bounds()
+                        .to_array(),
+                    CrsModel::WGS84,
                 )
             } else {
                 let crs = self.ctx.get_or_build_crs(&self.cog)?;

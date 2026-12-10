@@ -10,12 +10,25 @@ pub use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 pub struct GeoTiffWriteOptions;
 
 #[cfg(feature = "expr-vm")]
-pub use cogzilla_kernel::ExprProgram;
+pub use crate::expr_program::ExprProgram;
 #[cfg(feature = "expr-vm")]
 #[allow(unreachable_pub)]
 pub use cogzilla_kernel::expr_vm::Op as ExprOp;
 #[cfg(feature = "expr-vm")]
-pub(crate) use cogzilla_kernel::point_expr::Program as PointProgram;
+pub(crate) use cogzilla_kernel::point_expr::NumexprProgram as PointProgram;
+
+/// Evaluate output `part` of a point expression; `NaN` when `part` is out of range.
+#[cfg(feature = "expr-vm")]
+#[inline]
+pub(crate) fn point_eval(prog: &PointProgram, part: usize, bands: &[f64]) -> f64 {
+    prog.outputs().nth(part).map_or(f64::NAN, |o| o.eval(bands))
+}
+
+/// Each point-expression output's source with `bN` replaced by its band description.
+#[cfg(feature = "expr-vm")]
+pub(crate) fn point_describe(prog: &PointProgram, band_descriptions: &[String]) -> Vec<String> {
+    cogzilla_kernel::point_expr::describe(prog, band_descriptions)
+}
 #[cfg(feature = "expr-vm")]
 pub(crate) use cogzilla_kernel::{band_math_blocks, render_expr_vm};
 
@@ -36,7 +49,23 @@ impl ExprProgram {
         Err("band-math expressions require the `expr-vm` feature".into())
     }
 
+    pub fn used_bands_of(program: &cogzilla_kernel::Program) -> Vec<u16> {
+        program.bands().iter().map(|b| b.number()).collect()
+    }
+
+    pub fn wrap_all(_exprs: &[(String, cogzilla_kernel::Program)]) -> Vec<(String, Self)> {
+        Vec::new()
+    }
+
+    pub fn unwrap_all(_exprs: Vec<(String, Self)>) -> Vec<(String, cogzilla_kernel::Program)> {
+        Vec::new()
+    }
+
     pub fn compile_with_limit(_expr: &str, _max_ops: usize) -> Result<Self, String> {
+        Err("band-math expressions require the `expr-vm` feature".into())
+    }
+
+    pub fn from_pointwise_ops(_ops: Vec<ExprOp>, _used_bands: Vec<u16>) -> Result<Self, String> {
         Err("band-math expressions require the `expr-vm` feature".into())
     }
 
@@ -81,7 +110,7 @@ impl ExprProgram {
     pub fn eval_row_with_scratch<const N: usize>(
         &self,
         _bands: &[[f32; N]],
-        _scratch: &mut Vec<[f32; N]>,
+        _scratch: &mut RowScratch<N>,
         out: &mut [f32; N],
     ) {
         out.fill(f32::NAN);
@@ -97,6 +126,21 @@ impl ExprProgram {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExprOp {}
 
+/// Placeholder row-evaluation scratch used without the `expr-vm` feature.
+#[cfg(not(feature = "expr-vm"))]
+#[derive(Debug, Clone, Default)]
+pub struct RowScratch<const N: usize>;
+
+#[cfg(not(feature = "expr-vm"))]
+impl<const N: usize> RowScratch<N> {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "expr-vm")]
+pub(crate) use cogzilla_kernel::expr_vm::RowScratch;
+
 #[cfg(not(feature = "expr-vm"))]
 #[derive(Debug, Clone)]
 pub(crate) struct PointProgram;
@@ -108,28 +152,26 @@ impl PointProgram {
         Err("point expressions require the `expr-vm` feature".into())
     }
 
-    pub(crate) fn len(&self) -> usize {
-        0
+    pub(crate) fn outputs(&self) -> std::iter::Empty<()> {
+        std::iter::empty()
     }
+}
 
-    pub(crate) fn is_empty(&self) -> bool {
-        true
-    }
+#[cfg(not(feature = "expr-vm"))]
+pub(crate) fn point_eval(_prog: &PointProgram, _part: usize, _bands: &[f64]) -> f64 {
+    f64::NAN
+}
 
-    pub(crate) fn eval(&self, _part: usize, _bands: &[f64]) -> f64 {
-        f64::NAN
-    }
-
-    pub(crate) fn describe(&self, _band_descriptions: &[String]) -> Vec<String> {
-        Vec::new()
-    }
+#[cfg(not(feature = "expr-vm"))]
+pub(crate) fn point_describe(_prog: &PointProgram, _band_descriptions: &[String]) -> Vec<String> {
+    Vec::new()
 }
 
 #[inline]
 pub(crate) fn expr_has_where(prog: &ExprProgram) -> bool {
     #[cfg(feature = "expr-vm")]
     {
-        prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where)
+        prog.ops().contains(&cogzilla_kernel::expr_vm::Op::Where)
     }
     #[cfg(not(feature = "expr-vm"))]
     {

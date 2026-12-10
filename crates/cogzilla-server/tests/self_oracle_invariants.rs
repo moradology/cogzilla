@@ -1029,8 +1029,8 @@ fn invariant_2_cross_route_equivalence() {
     run_with_stack(|| async {
     let tmp = TempDir::new("1739_inv2_routes");
     let engine = test_engine();
-    let tile = TileCoord { z: 10, x: 164, y: 396 };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(10, 164, 396);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bbox_3857 = [min_x, min_y, max_x, max_y];
 
     let w = 16usize;
@@ -1168,8 +1168,8 @@ fn invariant_3_mosaic_scene_order_commutativity_and_dtype_widening() {
     run_with_stack(|| async {
     let tmp = TempDir::new("1739_inv3_commute");
     let engine = test_engine();
-    let tile = TileCoord { z: 10, x: 164, y: 396 };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(10, 164, 396);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bbox = [min_x, min_y, max_x, max_y];
 
     // 2x2 grid covering the tile exactly:
@@ -1437,8 +1437,8 @@ fn invariant_5_single_scene_rgba_alpha_preservation() {
     run_with_stack(|| async {
     let tmp = TempDir::new("1739_inv5_rgba");
     let engine = test_engine();
-    let tile = TileCoord { z: 10, x: 164, y: 396 };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(10, 164, 396);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bbox = [min_x, min_y, max_x, max_y];
     let hidden_rgb = [17u8, 200u8, 42u8];
     let w = 8u32;

@@ -85,7 +85,11 @@ fn layout(width: u32, height: u32, compression: Compression) -> BlockLayout {
 fn lerc2_deflate_and_zstd_decode_values_and_nodata_1179() {
     for (name, compression, blob) in [
         ("LERC", Compression::Lerc, LERC2_4X4_F32),
-        ("LERC_DEFLATE", Compression::LercDeflate, LERC_DEFLATE_4X4_F32),
+        (
+            "LERC_DEFLATE",
+            Compression::LercDeflate,
+            LERC_DEFLATE_4X4_F32,
+        ),
         ("LERC_ZSTD", Compression::LercZstd, LERC_ZSTD_4X4_F32),
     ] {
         let tile = decode_tile(blob, &layout(4, 4, compression), Some(-9999.0))

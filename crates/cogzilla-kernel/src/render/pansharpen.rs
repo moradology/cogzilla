@@ -52,7 +52,11 @@ pub fn pansharpen_pixel(
             let pseudo_pan = w0 * r + w1 * g + w2 * b + w3 * nir_val;
             let delta = pan - pseudo_pan;
             if r >= 0.0 && g >= 0.0 && b >= 0.0 && pan >= 0.0 {
-                [(r + delta).max(0.0), (g + delta).max(0.0), (b + delta).max(0.0)]
+                [
+                    (r + delta).max(0.0),
+                    (g + delta).max(0.0),
+                    (b + delta).max(0.0),
+                ]
             } else {
                 [r + delta, g + delta, b + delta]
             }
@@ -145,13 +149,21 @@ pub fn lowpass_pan_box_into(
             vs += h_sum[idx];
             vc += h_cnt[idx];
         }
-        out_lp[x] = if vc > 0 { (vs / f64::from(vc)) as f32 } else { f32::NAN };
+        out_lp[x] = if vc > 0 {
+            (vs / f64::from(vc)) as f32
+        } else {
+            f32::NAN
+        };
         for y in 1..sh {
             let out_idx = (y - 1) * w + x;
             let in_idx = (y + win_w - 1) * w + x;
             vs += h_sum[in_idx] - h_sum[out_idx];
             vc = vc + h_cnt[in_idx] - h_cnt[out_idx];
-            out_lp[y * w + x] = if vc > 0 { (vs / f64::from(vc)) as f32 } else { f32::NAN };
+            out_lp[y * w + x] = if vc > 0 {
+                (vs / f64::from(vc)) as f32
+            } else {
+                f32::NAN
+            };
         }
     }
 }
@@ -219,8 +231,7 @@ pub fn pansharpen_hpm_strip(
             let bv = b[i];
             let pv = pan_padded[pan_row + x];
             let nir_ok = nir_slice.is_none_or(|n| n[i].is_finite());
-            if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() || !pv.is_finite() || !nir_ok
-            {
+            if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() || !pv.is_finite() || !nir_ok {
                 out_r[i] = f32::NAN;
                 out_g[i] = f32::NAN;
                 out_b[i] = f32::NAN;
@@ -262,7 +273,8 @@ pub fn pansharpen_scanline(
         .min(out_b.len());
     for i in 0..n {
         let nir_value = nir.and_then(|row| row.get(i)).copied();
-        [out_r[i], out_g[i], out_b[i]] = pansharpen_pixel(r[i], g[i], b[i], nir_value, pan[i], params);
+        [out_r[i], out_g[i], out_b[i]] =
+            pansharpen_pixel(r[i], g[i], b[i], nir_value, pan[i], params);
     }
 }
 
