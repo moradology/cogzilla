@@ -21,8 +21,8 @@ use cogzilla_raster::Affine2D;
 use crate::PolygonMask;
 
 use crate::bbox::core::{
-    BboxRenderRequest, check_general_affine_render, render_same_grid_bbox_preleased,
-    render_same_grid_bbox_with_ortho_and_affine, reserve_multi_asset_planes_working_mem,
+    BboxRenderRequest, check_general_affine_render, render_same_grid_bbox_to_slab_preleased,
+    render_same_grid_bbox_to_slab_with_ortho_and_affine, reserve_multi_asset_planes_working_mem,
 };
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
@@ -31,7 +31,9 @@ use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
 
 use self::dem::{DemPlaneParams, eval_dem_planes, try_render_all_cog_dem};
-use self::encode::{EvaluatedPlanes, VisualEncodeParams, encode_raw_or_npy, encode_visual_rgba};
+use self::encode::{
+    EvaluatedPlanes, VisualEncodeParams, encode_f32_slab, encode_raw_or_npy, encode_visual_rgba,
+};
 use self::pansharpen::{PansharpenStripParams, render_pansharpen_strips};
 
 /// Choose which asset index supplies the target native grid (the panchromatic band for
@@ -361,14 +363,27 @@ pub(crate) async fn sample_cog_slot_plane_inner<S: CogBlockStore>(
         unscale: p.sub_unscale,
         ortho: p.ortho,
     };
-    let raw = if reserve_working_mem {
-        Box::pin(render_same_grid_bbox_with_ortho_and_affine(ctx, &single_cog, &req, dst_affine))
-            .await?
-            .0
+    let slab = if reserve_working_mem {
+        Box::pin(render_same_grid_bbox_to_slab_with_ortho_and_affine(
+            ctx, &single_cog, &req, dst_affine,
+        ))
+        .await?
+        .0
     } else {
-        Box::pin(render_same_grid_bbox_preleased(ctx, &single_cog, &req, dst_affine)).await?
+        Box::pin(render_same_grid_bbox_to_slab_preleased(
+            ctx, &single_cog, &req, dst_affine,
+        ))
+        .await?
     };
-    Ok(le_bytes_to_f32_vec(&raw, p.w * p.h))
+    let expected = p.w * p.h;
+    let src = slab.as_slice();
+    if src.len() >= expected {
+        Ok(src[..expected].to_vec())
+    } else {
+        let mut vals = vec![f32::NAN; expected];
+        vals[..src.len()].copy_from_slice(src);
+        Ok(vals)
+    }
 }
 
 impl AssetSlotSource for Arc<OpenedCog> {
@@ -397,7 +412,7 @@ impl AssetSlotSource for Arc<OpenedCog> {
     ) -> Result<Vec<bool>, TilerError> {
         check_slot_dims(p.w, p.h, "mixed-grid slot footprint")?;
         let single_cog = [Arc::clone(self)];
-        let raw = Box::pin(render_same_grid_bbox_preleased(
+        let slab = Box::pin(render_same_grid_bbox_to_slab_preleased(
             ctx,
             &single_cog,
             &BboxRenderRequest {
@@ -420,10 +435,11 @@ impl AssetSlotSource for Arc<OpenedCog> {
             p.dst_affine,
         ))
         .await?;
-        Ok(raw
-            .chunks_exact(4)
+        Ok(slab
+            .as_slice()
+            .iter()
             .take(p.w * p.h)
-            .map(|c| !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
+            .map(|v| !v.is_nan())
             .collect())
     }
 }
@@ -512,13 +528,33 @@ pub(crate) struct MixedPlanesEncodeParams<'a> {
 }
 
 /// Evaluate derived planes (DEM, terrain math, speckle, halo expressions) and encode into the
+enum MixedGridOutput {
+    Bytes(Bytes),
+    F32Slab(cogzilla_codec::AlignedF32Slab),
+}
+
+/// Evaluate derived planes (DEM, terrain math, speckle, custom-expression halos) and encode the
 /// requested output format (`RawF32`, `Npy`, or RGBA image).
+#[cfg(test)]
 pub(crate) fn evaluate_and_encode_mixed_planes<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     planes: &[(u16, Vec<f32>)],
     bands: &RenderStyle,
     p: &MixedPlanesEncodeParams<'_>,
 ) -> Result<Bytes, TilerError> {
+    match evaluate_mixed_planes_inner(ctx, planes, bands, p, false)? {
+        MixedGridOutput::Bytes(b) => Ok(b),
+        MixedGridOutput::F32Slab(_) => unreachable!("want_slab is false"),
+    }
+}
+
+fn evaluate_mixed_planes_inner<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    planes: &[(u16, Vec<f32>)],
+    bands: &RenderStyle,
+    p: &MixedPlanesEncodeParams<'_>,
+    want_slab: bool,
+) -> Result<MixedGridOutput, TilerError> {
     let MixedPlanesEncodeParams {
         dem_halo,
         halo_poly_keep,
@@ -650,14 +686,21 @@ pub(crate) fn evaluate_and_encode_mixed_planes<S: CogBlockStore>(
         expr_multi_masks,
     };
 
+    if want_slab {
+        let (slab, _) = encode_f32_slab(ctx, bands, &ev, w, h, return_mask)?;
+        return Ok(MixedGridOutput::F32Slab(slab));
+    }
+
     if matches!(
         format,
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
     ) {
-        return encode_raw_or_npy(ctx, bands, &ev, w, h, format, return_mask);
+        return Ok(MixedGridOutput::Bytes(encode_raw_or_npy(
+            ctx, bands, &ev, w, h, format, return_mask,
+        )?));
     }
 
-    encode_visual_rgba(
+    Ok(MixedGridOutput::Bytes(encode_visual_rgba(
         ctx,
         bands,
         &ev,
@@ -669,7 +712,7 @@ pub(crate) fn evaluate_and_encode_mixed_planes<S: CogBlockStore>(
             color_formula,
             return_mask,
         },
-    )
+    )?))
 }
 
 /// Exact `f64` data path for unstyled `.npy` / `.tif` requests (`NpyF64` / `RawF64`) over
@@ -799,6 +842,43 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
     asset_bands: Option<&[u16]>,
     dst_affine: Option<Affine2D>,
 ) -> Result<Bytes, TilerError> {
+    match render_asset_slots_bbox_inner(ctx, slots, req, asset_bands, dst_affine, false).await? {
+        MixedGridOutput::Bytes(b) => Ok(b),
+        MixedGridOutput::F32Slab(_) => unreachable!("want_slab is false"),
+    }
+}
+
+/// Direct-to-[`cogzilla_codec::AlignedF32Slab`] variant of
+/// [`render_asset_slots_bbox_with_ortho_and_affine`] for `MultiCogReader::read()`.
+pub(crate) async fn render_asset_slots_bbox_to_slab_with_ortho_and_affine<
+    S: CogBlockStore,
+    A: AssetSlotSource,
+>(
+    ctx: &TilerContext<S>,
+    slots: &[A],
+    req: &BboxRenderRequest<'_>,
+    asset_bands: Option<&[u16]>,
+    dst_affine: Option<Affine2D>,
+) -> Result<cogzilla_codec::AlignedF32Slab, TilerError> {
+    let raw_req = BboxRenderRequest {
+        format: OutputFormat::RawF32,
+        ..*req
+    };
+    match render_asset_slots_bbox_inner(ctx, slots, &raw_req, asset_bands, dst_affine, true).await?
+    {
+        MixedGridOutput::F32Slab(slab) => Ok(slab),
+        MixedGridOutput::Bytes(_) => unreachable!("want_slab is true"),
+    }
+}
+
+async fn render_asset_slots_bbox_inner<S: CogBlockStore, A: AssetSlotSource>(
+    ctx: &TilerContext<S>,
+    slots: &[A],
+    req: &BboxRenderRequest<'_>,
+    asset_bands: Option<&[u16]>,
+    dst_affine: Option<Affine2D>,
+    want_slab: bool,
+) -> Result<MixedGridOutput, TilerError> {
     let BboxRenderRequest {
         bbox,
         dst_crs,
@@ -857,15 +937,22 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
         && let Some(cogs) = collect_all_cogs(slots)
         && let Some(bytes) = try_render_all_cog_dem(ctx, &cogs, req, asset_bands).await?
     {
-        return Ok(bytes);
+        return if want_slab {
+            Ok(MixedGridOutput::F32Slab(
+                crate::cog_reader::raw_f32_bytes_to_slab(&bytes, bands.output_bands(), w * h)?,
+            ))
+        } else {
+            Ok(MixedGridOutput::Bytes(bytes))
+        };
     }
 
-    if slot_affine.is_none()
+    if !want_slab
+        && slot_affine.is_none()
         && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
         && let Some(cogs) = collect_all_cogs(slots)
         && let Some(bytes) = try_render_exact_f64_multi_cog_bbox(ctx, &cogs, req, asset_bands).await?
     {
-        return Ok(bytes);
+        return Ok(MixedGridOutput::Bytes(bytes));
     }
 
     let grid_idx = target_grid_asset_index(slots.len(), bands);
@@ -887,7 +974,7 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
         let Some(cogs) = collect_all_cogs(slots) else {
             return Err(TilerError::BadRequest("pansharpen algorithm requires COG assets".into()));
         };
-        return render_pansharpen_strips(
+        let bytes = render_pansharpen_strips(
             ctx,
             &cogs,
             &PansharpenStripParams {
@@ -912,7 +999,14 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
                 unscale,
             },
         )
-        .await;
+        .await?;
+        return if want_slab {
+            Ok(MixedGridOutput::F32Slab(
+                crate::cog_reader::raw_f32_bytes_to_slab(&bytes, bands.output_bands(), w * h)?,
+            ))
+        } else {
+            Ok(MixedGridOutput::Bytes(bytes))
+        };
     }
 
     let sub_unscale = unscale
@@ -1130,7 +1224,7 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
         }
     }
 
-    evaluate_and_encode_mixed_planes(
+    evaluate_mixed_planes_inner(
         ctx,
         &planes,
         bands,
@@ -1151,6 +1245,7 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
             color_formula,
             return_mask,
         },
+        want_slab,
     )
 }
 

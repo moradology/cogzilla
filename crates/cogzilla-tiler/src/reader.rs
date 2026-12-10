@@ -917,7 +917,7 @@ fn encode_raster_buffer_validated(
             let mut vals = Vec::with_capacity(total_samples);
             for b in 0..c {
                 let p = buf
-                    .band_to_f64(b)
+                    .band_as_f64(b)
                     .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
                 if p.len() != n {
                     return Err(TilerError::BadRequest(format!(
@@ -960,13 +960,13 @@ fn encode_raster_buffer_validated(
         | ValidatedProduct::Visual(_) => {}
     }
 
-    let planes: Vec<Vec<f32>> = (0..c)
+    let planes: Vec<std::borrow::Cow<'_, [f32]>> = (0..c)
         .map(|b| {
-            buf.band_to_f32(b)
+            buf.band_as_f32(b)
                 .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))
         })
         .collect::<Result<_, _>>()?;
-    let plane_refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+    let plane_refs: Vec<&[f32]> = planes.iter().map(std::borrow::Cow::as_ref).collect();
 
     if let ValidatedProduct::Numeric(fmt) = product {
         let bytes = match fmt {

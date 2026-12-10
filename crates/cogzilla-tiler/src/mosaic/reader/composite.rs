@@ -200,16 +200,21 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 }
                 return Ok((slab, nb, st, rule, source_nodata));
             }
-            let alpha = buf.mask.to_alpha_vec(n);
+            let alpha = buf.mask.as_alpha_slice();
             let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(nb * n);
             let dst = slab.as_mut_slice();
             for b in 0..nb {
-                let p = buf.band_to_f32(b).unwrap_or_else(|| vec![f32::NAN; n]);
                 let out = &mut dst[b * n..(b + 1) * n];
-                out.copy_from_slice(&p);
-                for (v, &a) in out.iter_mut().zip(alpha.iter()) {
-                    if a == 0 {
-                        *v = f32::NAN;
+                if let Some(p) = buf.band_as_f32(b) {
+                    out.copy_from_slice(&p);
+                } else {
+                    out.fill(f32::NAN);
+                }
+                if let Some(alpha) = alpha {
+                    for (v, &a) in out.iter_mut().zip(alpha.iter()) {
+                        if a == 0 {
+                            *v = f32::NAN;
+                        }
                     }
                 }
             }
@@ -252,17 +257,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let dst = slab.as_mut_slice();
         for (b, (buf, _, _)) in bufs.into_iter().enumerate() {
             let out = &mut dst[b * n..(b + 1) * n];
-            let alpha = (!matches!(buf.mask, RasterMask::AllValid)).then(|| buf.mask.to_alpha_vec(n));
-            if let RasterStorage::ContiguousChw {
-                data: RasterPlanes::F32(ref src),
-                ..
-            } = buf.storage
-                && src.len() >= n
+            let alpha = buf.mask.as_alpha_slice();
+            if let Some(p) = buf.band_as_f32(0)
+                && p.len() >= n
             {
-                out.copy_from_slice(&src.as_slice()[..n]);
+                out.copy_from_slice(&p[..n]);
             } else {
-                let p = buf.band_to_f32(0).unwrap_or_else(|| vec![f32::NAN; n]);
-                out.copy_from_slice(&p);
+                out.fill(f32::NAN);
             }
             if let Some(alpha) = alpha {
                 for (v, &a) in out.iter_mut().zip(alpha.iter()) {

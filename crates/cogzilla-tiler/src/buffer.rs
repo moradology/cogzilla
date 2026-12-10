@@ -1,5 +1,7 @@
 //! Contiguous `(C, H, W)` typed raster cube (`RasterBuffer`) aligned to a [`GeoBox`].
 
+use std::borrow::Cow;
+
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_raster::SampleType;
@@ -302,11 +304,131 @@ impl RasterPlanes {
         }
     }
 
+    pub fn as_f64_slice(&self) -> Option<&[f64]> {
+        match self {
+            Self::F64(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
     pub fn as_u8_slice(&self) -> Option<&[u8]> {
         match self {
             Self::Bool(v) | Self::U8(v) => Some(v.as_slice()),
             _ => None,
         }
+    }
+
+    pub fn as_i8_slice(&self) -> Option<&[i8]> {
+        match self {
+            Self::I8(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_u16_slice(&self) -> Option<&[u16]> {
+        match self {
+            Self::U16(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i16_slice(&self) -> Option<&[i16]> {
+        match self {
+            Self::I16(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_u32_slice(&self) -> Option<&[u32]> {
+        match self {
+            Self::U32(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32_slice(&self) -> Option<&[i32]> {
+        match self {
+            Self::I32(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64_slice(&self) -> Option<&[u64]> {
+        match self {
+            Self::U64(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64_slice(&self) -> Option<&[i64]> {
+        match self {
+            Self::I64(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_f16_slice(&self) -> Option<&[half::f16]> {
+        match self {
+            Self::F16(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_complex_f32_slice(&self) -> Option<&[[f32; 2]]> {
+        match self {
+            Self::ComplexF32(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_complex_f64_slice(&self) -> Option<&[[f64; 2]]> {
+        match self {
+            Self::ComplexF64(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Zero-copy borrowed typed view of band `band` across all stored sample types.
+    pub fn band_slice(&self, band: usize, pixels: usize) -> Option<BandSlice<'_>> {
+        let start = band.checked_mul(pixels)?;
+        let end = start.checked_add(pixels)?;
+        if end > self.len() {
+            return None;
+        }
+        Some(match self {
+            Self::Bool(v) => BandSlice::Bool(&v[start..end]),
+            Self::U8(v) => BandSlice::U8(&v[start..end]),
+            Self::I8(v) => BandSlice::I8(&v[start..end]),
+            Self::U16(v) => BandSlice::U16(&v[start..end]),
+            Self::I16(v) => BandSlice::I16(&v[start..end]),
+            Self::U32(v) => BandSlice::U32(&v[start..end]),
+            Self::I32(v) => BandSlice::I32(&v[start..end]),
+            Self::U64(v) => BandSlice::U64(&v[start..end]),
+            Self::I64(v) => BandSlice::I64(&v[start..end]),
+            Self::F16(v) => BandSlice::F16(&v[start..end]),
+            Self::F32(s) => BandSlice::F32(&s.as_slice()[start..end]),
+            Self::F64(v) => BandSlice::F64(&v[start..end]),
+            Self::ComplexF32(v) => BandSlice::ComplexF32(&v[start..end]),
+            Self::ComplexF64(v) => BandSlice::ComplexF64(&v[start..end]),
+        })
+    }
+
+    /// Zero-copy `Cow::Borrowed` view of band `band` when storage is `F32`, or an owned converted
+    /// `Vec<f32>` otherwise.
+    pub fn band_as_f32(&self, band: usize, pixels: usize) -> Option<Cow<'_, [f32]>> {
+        if let Some(slice) = self.band_f32_slice(band, pixels) {
+            return Some(Cow::Borrowed(slice));
+        }
+        self.band_to_f32(band, pixels).map(Cow::Owned)
+    }
+
+    /// Zero-copy `Cow::Borrowed` view of band `band` when storage is `F64`, or an owned converted
+    /// `Vec<f64>` otherwise.
+    pub fn band_as_f64(&self, band: usize, pixels: usize) -> Option<Cow<'_, [f64]>> {
+        if let Some(slice) = self.band_f64_slice(band, pixels) {
+            return Some(Cow::Borrowed(slice));
+        }
+        self.band_to_f64(band, pixels).map(Cow::Owned)
     }
 
     /// Copy a single band's slice `[band * pixels .. (band + 1) * pixels]` as `Vec<f32>`.
@@ -383,6 +505,36 @@ impl RasterPlanes {
         let start = band.checked_mul(pixels)?;
         let end = start.checked_add(pixels)?;
         s.as_slice().get(start..end)
+    }
+
+    /// Zero-copy `&[f64]` view of band `band` when the underlying storage is `F64`.
+    pub fn band_f64_slice(&self, band: usize, pixels: usize) -> Option<&[f64]> {
+        let Self::F64(v) = self else {
+            return None;
+        };
+        let start = band.checked_mul(pixels)?;
+        let end = start.checked_add(pixels)?;
+        v.get(start..end)
+    }
+
+    /// Zero-copy `&[u8]` view of band `band` when the underlying storage is `U8` or `Bool`.
+    pub fn band_u8_slice(&self, band: usize, pixels: usize) -> Option<&[u8]> {
+        let (Self::U8(v) | Self::Bool(v)) = self else {
+            return None;
+        };
+        let start = band.checked_mul(pixels)?;
+        let end = start.checked_add(pixels)?;
+        v.get(start..end)
+    }
+
+    /// Zero-copy `&[u16]` view of band `band` when the underlying storage is `U16`.
+    pub fn band_u16_slice(&self, band: usize, pixels: usize) -> Option<&[u16]> {
+        let Self::U16(v) = self else {
+            return None;
+        };
+        let start = band.checked_mul(pixels)?;
+        let end = start.checked_add(pixels)?;
+        v.get(start..end)
     }
 
     /// Append up to `count` samples as little-endian bytes into `out` (`Bool` normalized to `0`/`1`).
@@ -484,6 +636,72 @@ impl std::fmt::Debug for RasterPlanes {
     }
 }
 
+/// Zero-copy borrowed typed view of a single band `(H * W)` from a [`RasterBuffer`].
+#[derive(Debug, Clone, Copy)]
+pub enum BandSlice<'a> {
+    Bool(&'a [u8]),
+    U8(&'a [u8]),
+    I8(&'a [i8]),
+    U16(&'a [u16]),
+    I16(&'a [i16]),
+    U32(&'a [u32]),
+    I32(&'a [i32]),
+    U64(&'a [u64]),
+    I64(&'a [i64]),
+    F16(&'a [half::f16]),
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+    ComplexF32(&'a [[f32; 2]]),
+    ComplexF64(&'a [[f64; 2]]),
+    ComplexF32Planar { re: &'a [f32], im: &'a [f32] },
+    ComplexF64Planar { re: &'a [f64], im: &'a [f64] },
+}
+
+impl<'a> BandSlice<'a> {
+    pub fn sample_type(&self) -> SampleType {
+        match self {
+            Self::Bool(_) => SampleType::Bool,
+            Self::U8(_) => SampleType::Uint8,
+            Self::I8(_) => SampleType::Int8,
+            Self::U16(_) => SampleType::Uint16,
+            Self::I16(_) => SampleType::Int16,
+            Self::U32(_) => SampleType::Uint32,
+            Self::I32(_) => SampleType::Int32,
+            Self::U64(_) => SampleType::Uint64,
+            Self::I64(_) => SampleType::Int64,
+            Self::F16(_) => SampleType::Float16,
+            Self::F32(_) => SampleType::Float32,
+            Self::F64(_) => SampleType::Float64,
+            Self::ComplexF32(_) | Self::ComplexF32Planar { .. } => SampleType::CFloat32,
+            Self::ComplexF64(_) | Self::ComplexF64Planar { .. } => SampleType::CFloat64,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Bool(s) | Self::U8(s) => s.len(),
+            Self::I8(s) => s.len(),
+            Self::U16(s) => s.len(),
+            Self::I16(s) => s.len(),
+            Self::U32(s) => s.len(),
+            Self::I32(s) => s.len(),
+            Self::U64(s) => s.len(),
+            Self::I64(s) => s.len(),
+            Self::F16(s) => s.len(),
+            Self::F32(s) => s.len(),
+            Self::F64(s) => s.len(),
+            Self::ComplexF32(s) => s.len(),
+            Self::ComplexF64(s) => s.len(),
+            Self::ComplexF32Planar { re, .. } => re.len(),
+            Self::ComplexF64Planar { re, .. } => re.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Per-band `(H, W)` buffer used when bands have heterogeneous dtypes or Complex SAR (`re`, `im`) pairs (#829).
 pub enum BandBuffer {
     Scalar(RasterPlanes),
@@ -516,6 +734,37 @@ impl std::fmt::Debug for BandBuffer {
 }
 
 impl BandBuffer {
+    /// Zero-copy borrowed typed view of this band's samples.
+    pub fn band_slice(&self, pixels: usize) -> Option<BandSlice<'_>> {
+        match self {
+            Self::Scalar(p) => p.band_slice(0, pixels),
+            Self::ComplexF32 { re, im } => Some(BandSlice::ComplexF32Planar {
+                re: re.as_slice().get(..pixels)?,
+                im: im.as_slice().get(..pixels)?,
+            }),
+            Self::ComplexF64 { re, im } => Some(BandSlice::ComplexF64Planar {
+                re: re.get(..pixels)?,
+                im: im.get(..pixels)?,
+            }),
+        }
+    }
+
+    /// Zero-copy `Cow::Borrowed` view when backed by `F32`, or owned `f32` magnitudes otherwise.
+    pub fn as_f32_magnitude(&self) -> Cow<'_, [f32]> {
+        match self {
+            Self::Scalar(RasterPlanes::F32(s)) => Cow::Borrowed(s.as_slice()),
+            _ => Cow::Owned(self.to_f32_magnitude()),
+        }
+    }
+
+    /// Zero-copy `Cow::Borrowed` view when backed by `F64`, or owned `f64` magnitudes otherwise.
+    pub fn as_f64_magnitude(&self) -> Cow<'_, [f64]> {
+        match self {
+            Self::Scalar(RasterPlanes::F64(v)) => Cow::Borrowed(v.as_slice()),
+            _ => Cow::Owned(self.to_f64_magnitude()),
+        }
+    }
+
     pub fn to_f32_magnitude(&self) -> Vec<f32> {
         match self {
             Self::Scalar(p) => p.band_to_f32(0, p.len()).unwrap_or_default(),
@@ -583,6 +832,23 @@ impl RasterStorage {
         }
     }
 
+    pub fn contiguous_f64(&self) -> Option<&[f64]> {
+        match self {
+            Self::ContiguousChw {
+                data: RasterPlanes::F64(v),
+                ..
+            } => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn band_slice(&self, band: usize, pixels: usize) -> Option<BandSlice<'_>> {
+        match self {
+            Self::ContiguousChw { data, .. } => data.band_slice(band, pixels),
+            Self::Heterogeneous(v) => v.get(band)?.band_slice(pixels),
+        }
+    }
+
     pub fn band_f32_slice(&self, band: usize, pixels: usize) -> Option<&[f32]> {
         match self {
             Self::ContiguousChw { data, .. } => data.band_f32_slice(band, pixels),
@@ -590,6 +856,62 @@ impl RasterStorage {
                 BandBuffer::Scalar(p) => p.band_f32_slice(0, pixels),
                 _ => None,
             },
+        }
+    }
+
+    pub fn band_f64_slice(&self, band: usize, pixels: usize) -> Option<&[f64]> {
+        match self {
+            Self::ContiguousChw { data, .. } => data.band_f64_slice(band, pixels),
+            Self::Heterogeneous(v) => match v.get(band)? {
+                BandBuffer::Scalar(p) => p.band_f64_slice(0, pixels),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn band_u8_slice(&self, band: usize, pixels: usize) -> Option<&[u8]> {
+        match self {
+            Self::ContiguousChw { data, .. } => data.band_u8_slice(band, pixels),
+            Self::Heterogeneous(v) => match v.get(band)? {
+                BandBuffer::Scalar(p) => p.band_u8_slice(0, pixels),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn band_u16_slice(&self, band: usize, pixels: usize) -> Option<&[u16]> {
+        match self {
+            Self::ContiguousChw { data, .. } => data.band_u16_slice(band, pixels),
+            Self::Heterogeneous(v) => match v.get(band)? {
+                BandBuffer::Scalar(p) => p.band_u16_slice(0, pixels),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn band_as_f32(&self, band: usize, pixels: usize) -> Option<Cow<'_, [f32]>> {
+        match self {
+            Self::ContiguousChw { data, .. } => data.band_as_f32(band, pixels),
+            Self::Heterogeneous(v) => {
+                let buf = v.get(band)?;
+                if let BandBuffer::Scalar(p) = buf {
+                    return p.band_as_f32(0, pixels);
+                }
+                Some(buf.as_f32_magnitude())
+            }
+        }
+    }
+
+    pub fn band_as_f64(&self, band: usize, pixels: usize) -> Option<Cow<'_, [f64]>> {
+        match self {
+            Self::ContiguousChw { data, .. } => data.band_as_f64(band, pixels),
+            Self::Heterogeneous(v) => {
+                let buf = v.get(band)?;
+                if let BandBuffer::Scalar(p) = buf {
+                    return p.band_as_f64(0, pixels);
+                }
+                Some(buf.as_f64_magnitude())
+            }
         }
     }
 
@@ -810,8 +1132,51 @@ impl RasterBuffer {
         self.storage.is_contiguous_chw()
     }
 
+    /// Zero-copy view of all `(C, H, W)` samples when backed by contiguous `F32` storage.
+    pub fn contiguous_f32(&self) -> Option<&[f32]> {
+        self.storage.contiguous_f32()
+    }
+
+    /// Zero-copy view of all `(C, H, W)` samples when backed by contiguous `F64` storage.
+    pub fn contiguous_f64(&self) -> Option<&[f64]> {
+        self.storage.contiguous_f64()
+    }
+
+    /// Zero-copy borrowed typed view of band `band` across all stored dtypes.
+    pub fn band_slice(&self, band: usize) -> Option<BandSlice<'_>> {
+        self.storage.band_slice(band, self.pixels())
+    }
+
+    /// Zero-copy `&[f32]` view of band `band` when backed by `F32`.
     pub fn band_f32_slice(&self, band: usize) -> Option<&[f32]> {
         self.storage.band_f32_slice(band, self.pixels())
+    }
+
+    /// Zero-copy `&[f64]` view of band `band` when backed by `F64`.
+    pub fn band_f64_slice(&self, band: usize) -> Option<&[f64]> {
+        self.storage.band_f64_slice(band, self.pixels())
+    }
+
+    /// Zero-copy `&[u8]` view of band `band` when backed by `U8` or `Bool`.
+    pub fn band_u8_slice(&self, band: usize) -> Option<&[u8]> {
+        self.storage.band_u8_slice(band, self.pixels())
+    }
+
+    /// Zero-copy `&[u16]` view of band `band` when backed by `U16`.
+    pub fn band_u16_slice(&self, band: usize) -> Option<&[u16]> {
+        self.storage.band_u16_slice(band, self.pixels())
+    }
+
+    /// Zero-copy `Cow::Borrowed` view of band `band` when backed by `F32`, or an owned converted
+    /// `Vec<f32>` otherwise.
+    pub fn band_as_f32(&self, band: usize) -> Option<Cow<'_, [f32]>> {
+        self.storage.band_as_f32(band, self.pixels())
+    }
+
+    /// Zero-copy `Cow::Borrowed` view of band `band` when backed by `F64`, or an owned converted
+    /// `Vec<f64>` otherwise.
+    pub fn band_as_f64(&self, band: usize) -> Option<Cow<'_, [f64]>> {
+        self.storage.band_as_f64(band, self.pixels())
     }
 
     pub fn band_to_f32(&self, band: usize) -> Option<Vec<f32>> {

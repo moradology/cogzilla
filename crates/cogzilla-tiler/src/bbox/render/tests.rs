@@ -312,6 +312,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &cogs,
         &req_f32,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -334,6 +335,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &cogs,
         &req_npy_no_mask,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -354,6 +356,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &cogs,
         &req_npy_mask,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -376,6 +379,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &cogs,
         &req_rgba,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -404,6 +408,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &cogs,
         &bad_req,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await;
@@ -451,6 +456,7 @@ async fn render_bbox_with_geom_zero_band_expr_skips_tile_fetch() {
         &[cog],
         &req,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -515,6 +521,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
         &cogs,
         &req_f32,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -539,6 +546,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
         &cogs,
         &req_rgba,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -600,6 +608,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         &[cog_4326],
         &req_np_4326,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -622,6 +631,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         &[Arc::clone(&cog_3857)],
         &req_np_3857,
         identity_resolved(4, 4, CrsModel::Epsg3857),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -642,6 +652,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         &[cog_3857],
         &req_3857,
         identity_resolved(4, 4, CrsModel::Epsg3857),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
