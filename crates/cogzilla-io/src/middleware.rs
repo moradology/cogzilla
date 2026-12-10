@@ -29,7 +29,6 @@ use crate::limiter::OriginLimiterPool;
 
 mod allowlist;
 mod cache;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 mod coalesce;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 mod disk_cache;
@@ -38,7 +37,6 @@ mod limiter;
 
 pub use allowlist::AllowlistStore;
 pub use cache::CachedStore;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use coalesce::{CoalesceConfig, CoalescedStore};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use disk_cache::DiskCachedStore;
@@ -91,8 +89,8 @@ pub trait ByteStoreExt: ByteStore + Sized {
         LimitedStore::new(self, pool)
     }
 
-    /// Add cross-request and multi-range coalescing in front of `self`.
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    /// Add range coalescing in front of `self` (cross-request + multi-range on native,
+    /// intra-request multi-range on `wasm32` / `--no-default-features`).
     fn with_coalescing(self, config: CoalesceConfig) -> CoalescedStore<Self> {
         CoalescedStore::new(self, config)
     }
@@ -154,6 +152,29 @@ mod portable_tests {
         let r2 = poll_ready(store.get_range("https://ok.example/a.bin", 4, 8))
             .expect("second allowed read");
         assert_eq!(r2.bytes.as_ptr(), r1.bytes.as_ptr());
+        assert_eq!(mem.requests(), 1);
+
+        // Portable CoalescedStore merges adjacent get_ranges into 1 inner fetch even without native-io.
+        mem.reset_counters();
+        let coalesced = mem
+            .clone()
+            .with_coalescing(CoalesceConfig::immediate().with_gap_threshold(16));
+        let reqs = [
+            crate::TileByteReq {
+                slot: 0,
+                offset: 0,
+                len: 4,
+            },
+            crate::TileByteReq {
+                slot: 1,
+                offset: 8,
+                len: 4,
+            },
+        ];
+        let batch = poll_ready(coalesced.get_ranges("https://ok.example/a.bin", &reqs, 4))
+            .expect("portable coalesced get_ranges");
+        assert_eq!(&batch[0][..], b"0123");
+        assert_eq!(&batch[1][..], b"89ab");
         assert_eq!(mem.requests(), 1);
     }
 }

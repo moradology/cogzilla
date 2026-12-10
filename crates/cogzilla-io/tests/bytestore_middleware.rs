@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cogzilla_io::{
-    BatchingBudget, ByteStore, ByteStoreExt, CoalesceConfig, DiskBlockCache, IoError, MaybeSend,
-    MemoryByteStore, OriginLimiterPool, RangeResponse, RemoteValidator, TileByteReq, UrlAllowlist,
-    with_batching_budget,
+    BatchingBudget, ByteStore, ByteStoreExt, CoalesceConfig, ConditionalBytes, DiskBlockCache,
+    IoError, MaybeSend, MemoryByteStore, OriginLimiterPool, RangeResponse, RemoteValidator,
+    TileByteReq, UpstreamWaitTracker, UrlAllowlist, scope_upstream_wait, with_batching_budget,
 };
 use tokio::sync::{Notify, oneshot};
 
@@ -851,4 +851,384 @@ async fn disk_cached_store_persists_across_reopen_and_refreshes_validators() {
         .expect("v2 disk hit");
     assert_eq!(r_v2_hit.bytes.as_ref(), &v2_data[128..384]);
     assert_eq!(mem.requests(), 1);
+}
+
+// ============================================================================
+// 6. Round 2 invariants: unified cache budget + object singleflight,
+//    LimitedStore head_validator/is_unchanged gating, CoalescedStore u64::MAX
+//    overflow safety, adaptive sparse/low-RTT bypass, and UpstreamWaitTracker.
+// ============================================================================
+
+#[derive(Clone)]
+struct ObjectBarrierStore {
+    inner: MemoryByteStore,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    object_calls: Arc<AtomicUsize>,
+    cond_calls: Arc<AtomicUsize>,
+}
+
+impl ByteStore for ObjectBarrierStore {
+    fn get_range(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        self.inner.get_range(uri, offset, len)
+    }
+
+    fn get_suffix(
+        &self,
+        uri: &str,
+        suffix_len: u64,
+    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
+        self.inner.get_suffix(uri, suffix_len)
+    }
+
+    fn get_size(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
+        self.inner.get_size(uri)
+    }
+
+    fn get_bytes_capped(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        let this = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            this.object_calls.fetch_add(1, Ordering::SeqCst);
+            this.entered.notify_waiters();
+            this.release.notified().await;
+            this.inner.get_bytes_capped(&uri_owned, max_bytes).await
+        }
+    }
+
+    fn get_object_conditional(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+        _validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<ConditionalBytes, IoError>> + MaybeSend {
+        let this = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            this.cond_calls.fetch_add(1, Ordering::SeqCst);
+            this.entered.notify_waiters();
+            this.release.notified().await;
+            let bytes = this.inner.get_bytes_capped(&uri_owned, max_bytes).await?;
+            Ok(ConditionalBytes::Modified {
+                bytes,
+                validator: Some(RemoteValidator {
+                    etag: Some("\"zmeta-v1\"".into()),
+                    last_modified: None,
+                }),
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_store_unified_budget_and_singleflight_objects() {
+    // Part A: unified budget never exceeds max_bytes across mixed range + object entries.
+    let mem = MemoryByteStore::new();
+    for i in 0..20 {
+        mem.insert(format!("mem://budget/obj-{i}.json"), sample_bytes(512));
+    }
+    let max_bytes = 4096u64;
+    let store = mem.clone().with_cache(max_bytes);
+    for i in 0..20 {
+        let u = format!("mem://budget/obj-{i}.json");
+        let _ = store.get_range(&u, 0, 256).await.expect("range");
+        let _ = store.get_bytes_capped(&u, 1024).await.expect("object");
+    }
+    assert!(
+        store.current_bytes() <= max_bytes,
+        "unified cache usage {} exceeded max_bytes {}",
+        store.current_bytes(),
+        max_bytes
+    );
+
+    // Part B: singleflight dedup on get_bytes_capped (e.g., cold Zarr `.zmetadata`).
+    let meta_mem = MemoryByteStore::new();
+    meta_mem.insert("mem://zarr/.zmetadata", Bytes::from_static(b"{\"zarr_format\":2}"));
+    meta_mem.insert("mem://zarr/zarr.json", Bytes::from_static(b"{\"zarr_format\":3}"));
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let object_calls = Arc::new(AtomicUsize::new(0));
+    let cond_calls = Arc::new(AtomicUsize::new(0));
+    let barrier = ObjectBarrierStore {
+        inner: meta_mem,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        object_calls: Arc::clone(&object_calls),
+        cond_calls: Arc::clone(&cond_calls),
+    };
+    let sf_store = barrier.with_cache(1024 * 1024);
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let s = sf_store.clone();
+        handles.push(tokio::spawn(async move {
+            s.get_bytes_capped("mem://zarr/.zmetadata", 1024).await
+        }));
+    }
+    entered.notified().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    release.notify_waiters();
+    for h in handles {
+        assert_eq!(h.await.expect("join").expect("ok").as_ref(), b"{\"zarr_format\":2}");
+    }
+    assert_eq!(
+        object_calls.load(Ordering::SeqCst),
+        1,
+        "8 concurrent cold get_bytes_capped calls must collapse into 1 inner fetch"
+    );
+
+    // Part C: singleflight dedup on unconditional get_object_conditional.
+    let mut cond_handles = Vec::new();
+    for _ in 0..8 {
+        let s = sf_store.clone();
+        cond_handles.push(tokio::spawn(async move {
+            s.get_object_conditional("mem://zarr/zarr.json", 1024, None)
+                .await
+        }));
+    }
+    entered.notified().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    release.notify_waiters();
+    for h in cond_handles {
+        match h.await.expect("join").expect("ok") {
+            ConditionalBytes::Modified { bytes, validator } => {
+                assert_eq!(bytes.as_ref(), b"{\"zarr_format\":3}");
+                assert_eq!(
+                    validator.and_then(|v| v.etag),
+                    Some("\"zmeta-v1\"".into())
+                );
+            }
+            ConditionalBytes::NotModified => panic!("expected Modified"),
+        }
+    }
+    assert_eq!(
+        cond_calls.load(Ordering::SeqCst),
+        1,
+        "8 concurrent unconditional get_object_conditional calls must collapse into 1 inner fetch"
+    );
+}
+
+#[derive(Clone)]
+struct HeadSpyStore {
+    inner: MemoryByteStore,
+    delay: Duration,
+    in_flight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+}
+
+impl ByteStore for HeadSpyStore {
+    fn get_range(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        self.inner.get_range(uri, offset, len)
+    }
+
+    fn get_suffix(
+        &self,
+        uri: &str,
+        suffix_len: u64,
+    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
+        self.inner.get_suffix(uri, suffix_len)
+    }
+
+    fn get_size(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
+        self.inner.get_size(uri)
+    }
+
+    fn get_bytes_capped(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        self.inner.get_bytes_capped(uri, max_bytes)
+    }
+
+    fn head_validator(&self, _uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
+        let this = self.clone();
+        async move {
+            let cur = this.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            this.peak.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(this.delay).await;
+            this.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Some("\"v1\"".into())
+        }
+    }
+
+    fn is_unchanged(
+        &self,
+        _uri: &str,
+        _validator: &RemoteValidator,
+    ) -> impl Future<Output = bool> + MaybeSend {
+        let this = self.clone();
+        async move {
+            let cur = this.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            this.peak.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(this.delay).await;
+            this.in_flight.fetch_sub(1, Ordering::SeqCst);
+            true
+        }
+    }
+}
+
+#[tokio::test]
+async fn limited_store_gates_head_validator_and_is_unchanged() {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let spy = HeadSpyStore {
+        inner: MemoryByteStore::new(),
+        delay: Duration::from_millis(12),
+        in_flight: Arc::clone(&in_flight),
+        peak: Arc::clone(&peak),
+    };
+    let store = spy.with_limiter(OriginLimiterPool::new(1, 2));
+    let uri = "https://head-gate.example/scene.tif";
+    let val = RemoteValidator {
+        etag: Some("\"v1\"".into()),
+        last_modified: None,
+    };
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let s = store.clone();
+        let v = val.clone();
+        handles.push(tokio::spawn(async move {
+            if i % 2 == 0 {
+                assert_eq!(s.head_validator(uri).await.as_deref(), Some("\"v1\""));
+            } else {
+                assert!(s.is_unchanged(uri, &v).await);
+            }
+        }));
+    }
+    for h in handles {
+        h.await.expect("join");
+    }
+    assert!(
+        peak.load(Ordering::SeqCst) <= 2,
+        "head_validator/is_unchanged peak concurrency {} exceeded limit 2",
+        peak.load(Ordering::SeqCst)
+    );
+    assert_eq!(store.pool().in_flight(), 0);
+}
+
+#[tokio::test]
+async fn coalesced_store_near_u64_max_does_not_wrap_or_panic() {
+    let mem = MemoryByteStore::new();
+    let uri = "mem://overflow/obj.bin";
+    mem.insert(uri, sample_bytes(64));
+    let store = mem.with_coalescing(CoalesceConfig::fixed(Duration::from_millis(5)));
+
+    let resp = store
+        .get_range(uri, u64::MAX - 8, 32)
+        .await
+        .expect("near-u64::MAX past-EOF range must clamp cleanly without panic");
+    assert!(resp.bytes.is_empty());
+
+    let batch = store
+        .get_ranges(
+            uri,
+            &[
+                TileByteReq {
+                    slot: 0,
+                    offset: u64::MAX - 8,
+                    len: 32,
+                },
+                TileByteReq {
+                    slot: 1,
+                    offset: u64::MAX - 2,
+                    len: 16,
+                },
+            ],
+            4,
+        )
+        .await
+        .expect("near-u64::MAX get_ranges must not wrap or panic");
+    assert_eq!(batch.len(), 2);
+    assert!(batch[0].is_empty() && batch[1].is_empty());
+}
+
+#[tokio::test]
+async fn coalesced_store_adaptive_bypasses_sparse_and_low_rtt_origins() {
+    let mem = MemoryByteStore::new();
+    let uri = "https://fast-vpc.example/scene.tif";
+    mem.insert(uri, sample_bytes(4096));
+
+    // Large 80ms adaptive window: first solo call warms EWMA RTT (< 6ms) and solo_streak;
+    // after >= 20ms idle gap, subsequent solo call MUST bypass at 0ms wait (<< 80ms)!
+    let store = mem.with_coalescing(CoalesceConfig::adaptive(
+        Duration::from_millis(80),
+        Duration::from_millis(120),
+    ));
+
+    let _ = store.get_range(uri, 0, 64).await.expect("warm origin");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let t0 = std::time::Instant::now();
+    let r = store
+        .get_range(uri, 64, 64)
+        .await
+        .expect("sparse low-RTT bypass read");
+    assert_eq!(r.bytes.len(), 64);
+    assert!(
+        t0.elapsed() < Duration::from_millis(30),
+        "adaptive sparse/low-RTT origin took {:?}, expected 0ms bypass (<< 80ms window)",
+        t0.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn coalesced_and_limited_stores_track_upstream_wait() {
+    let mem = MemoryByteStore::new();
+    let uri = "https://wait-track.example/scene.tif";
+    mem.insert(uri, sample_bytes(1024));
+
+    let delayed = ControlledStore {
+        inner: mem,
+        delay: Duration::from_millis(20),
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        peak_in_flight: Arc::new(AtomicUsize::new(0)),
+        fail_429_prefix: None,
+    };
+
+    // 1. LimitedStore charges wait time to UpstreamWaitTracker.
+    let limited = delayed.clone().with_limiter(OriginLimiterPool::new(1, 4));
+    let tracker_lim = Arc::new(UpstreamWaitTracker::new());
+    scope_upstream_wait(Arc::clone(&tracker_lim), limited.get_range(uri, 0, 64))
+        .await
+        .expect("limited read");
+    assert!(
+        tracker_lim.elapsed() >= Duration::from_millis(15),
+        "LimitedStore must charge upstream wait, recorded {:?}",
+        tracker_lim.elapsed()
+    );
+
+    // 2. CoalescedStore charges coalesced receiver wait time to UpstreamWaitTracker.
+    let coalesced = delayed.with_coalescing(CoalesceConfig::fixed(Duration::from_millis(5)));
+    let tracker_coal = Arc::new(UpstreamWaitTracker::new());
+    scope_upstream_wait(Arc::clone(&tracker_coal), coalesced.get_range(uri, 0, 64))
+        .await
+        .expect("coalesced read");
+    assert!(
+        tracker_coal.elapsed() >= Duration::from_millis(15),
+        "CoalescedStore must charge upstream wait, recorded {:?}",
+        tracker_coal.elapsed()
+    );
 }

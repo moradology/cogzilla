@@ -16,6 +16,8 @@ use crate::limiter::{AimdPermit, OriginLimiterPool, upstream_origin_key};
 /// - Multiplicatively backs off (`× 0.7`) on `429 Too Many Requests` and timeouts, and recovers
 ///   additively (`+0.25`) on clean responses. Non-throttle errors (`404`, `403`, `SourceChanged`,
 ///   etc.) leave the concurrency window unchanged.
+/// - Gates all upstream operations including `head_validator` and `is_unchanged`, and charges
+///   permit-wait + upstream I/O time to [`crate::UpstreamWaitTracker`].
 /// - 100% cancel-safe: dropping an in-flight future releases its permit or prunes its queued
 ///   waiter immediately.
 #[derive(Debug, Clone)]
@@ -86,6 +88,7 @@ impl<S> LimitedStore<S> {
     where
         Fut: Future<Output = Result<T, IoError>>,
     {
+        let _upstream_wait = crate::upstream_wait::track_upstream_wait();
         let origin = Self::origin_key(uri);
         let limiter = self.pool.for_origin(&origin);
         let permit = limiter.acquire_timeout(limiter.permit_timeout()).await?;
@@ -106,6 +109,34 @@ impl<S> LimitedStore<S> {
                     crate::error::redact_http_url(uri),
                     deadline.as_secs_f64()
                 )))
+            }
+        }
+    }
+
+    async fn run_limited_infallible<T, Fut>(
+        &self,
+        uri: &str,
+        default_on_timeout: T,
+        f: impl FnOnce() -> Fut,
+    ) -> T
+    where
+        Fut: Future<Output = T>,
+    {
+        let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+        let origin = Self::origin_key(uri);
+        let limiter = self.pool.for_origin(&origin);
+        let Ok(permit) = limiter.acquire_timeout(limiter.permit_timeout()).await else {
+            return default_on_timeout;
+        };
+        let deadline = limiter.fetch_deadline();
+        match tokio::time::timeout(deadline, f()).await {
+            Ok(val) => {
+                permit.on_success();
+                val
+            }
+            Err(_) => {
+                permit.on_throttle();
+                default_on_timeout
             }
         }
     }
@@ -275,7 +306,13 @@ impl<S: ByteStore> ByteStore for LimitedStore<S> {
     }
 
     fn head_validator(&self, uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
-        self.inner.head_validator(uri)
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            store
+                .run_limited_infallible(&uri_owned, None, || store.inner.head_validator(&uri_owned))
+                .await
+        }
     }
 
     fn get_object_conditional(
@@ -303,7 +340,16 @@ impl<S: ByteStore> ByteStore for LimitedStore<S> {
         uri: &str,
         validator: &RemoteValidator,
     ) -> impl Future<Output = bool> + MaybeSend {
-        self.inner.is_unchanged(uri, validator)
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        let val_owned = validator.clone();
+        async move {
+            store
+                .run_limited_infallible(&uri_owned, false, || {
+                    store.inner.is_unchanged(&uri_owned, &val_owned)
+                })
+                .await
+        }
     }
 
     fn remote_cache_ttl(&self) -> std::time::Duration {

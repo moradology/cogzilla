@@ -16,7 +16,9 @@ use cogzilla_io::{
     OriginLimiterPool, RangeResponse, UrlAllowlist,
 };
 use cogzilla_proj::CrsModel;
-use cogzilla_tiler::{CogReader, DatasetReader, PointOpts, ReadOpts, TilerContext};
+use cogzilla_tiler::{
+    ByteStoreBlockAdapter, CogReader, DatasetReader, PointOpts, ReadOpts, TilerContext,
+};
 use cogzilla_tms::GeoBox;
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -184,5 +186,139 @@ async fn cog_reader_runs_over_composed_custom_bytestore_without_cogblockstore_im
         custom.requests(),
         reqs_after_first,
         "warm CachedStore must serve repeated open+read with 0 additional inner requests"
+    );
+}
+
+#[tokio::test]
+async fn cog_reader_runs_over_bare_custom_bytestore_via_block_adapter() {
+    let bounds = [-10.0, 40.0, -9.0, 41.0];
+    let cog_bytes = cogzilla_tiff::fixture::GeoTiffBuilder::new(32, 32)
+        .bounds(bounds)
+        .build_f32_const(&[42.0]);
+
+    let custom = CustomUserStore::new();
+    let uri = "custom://bare/const.tif";
+    custom.insert(uri, cog_bytes);
+
+    let ctx = Arc::new(TilerContext::new(
+        ByteStoreBlockAdapter::new(custom),
+        4 * 1024 * 1024,
+    ));
+    let reader = CogReader::open(Arc::clone(&ctx), uri)
+        .await
+        .expect("CogReader::open over ByteStoreBlockAdapter");
+    let info = reader.info();
+    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 8, 8).expect("geobox");
+    let raster = reader
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .expect("read");
+    let plane = raster.band_to_f32(0).expect("band 0");
+    assert!(plane.iter().all(|&v| (v - 42.0).abs() < 1e-4));
+}
+
+#[cfg(feature = "zarr")]
+#[tokio::test]
+async fn zarr_reader_runs_over_composed_custom_bytestore() {
+    use cogzilla_tiler::ZarrOpenOpts;
+
+    let custom = CustomUserStore::new();
+    let prefix = "custom://zarr-bucket/climate.zarr";
+    let arr = serde_json::json!({
+        "chunks": [4, 4],
+        "compressor": null,
+        "dtype": "<f4",
+        "fill_value": null,
+        "filters": null,
+        "order": "C",
+        "shape": [4, 4],
+        "zarr_format": 2
+    });
+    let coord = serde_json::json!({
+        "chunks": [4],
+        "compressor": null,
+        "dtype": "<f8",
+        "fill_value": null,
+        "filters": null,
+        "order": "C",
+        "shape": [4],
+        "zarr_format": 2
+    });
+    let zmetadata = serde_json::json!({
+        "zarr_consolidated_format": 1,
+        "metadata": {
+            ".zgroup": { "zarr_format": 2 },
+            ".zattrs": {},
+            "var/.zarray": arr,
+            "var/.zattrs": { "_ARRAY_DIMENSIONS": ["lat", "lon"] },
+            "lat/.zarray": coord,
+            "lat/.zattrs": { "_ARRAY_DIMENSIONS": ["lat"] },
+            "lon/.zarray": coord,
+            "lon/.zattrs": { "_ARRAY_DIMENSIONS": ["lon"] }
+        }
+    });
+    custom.insert(
+        format!("{prefix}/.zmetadata"),
+        zmetadata.to_string().into_bytes(),
+    );
+    let values: [f32; 16] = std::array::from_fn(|i| 10.0 + (i as f32) * 2.0);
+    let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    custom.insert(format!("{prefix}/var/0.0"), data);
+    let lats: Vec<u8> = [40.875f64, 40.625, 40.375, 40.125]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    custom.insert(format!("{prefix}/lat/0"), lats);
+    let lons: Vec<u8> = [-9.875f64, -9.625, -9.375, -9.125]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    custom.insert(format!("{prefix}/lon/0"), lons);
+
+    let stacked = custom
+        .clone()
+        .with_limiter(OriginLimiterPool::new(2, 8))
+        .with_coalescing(CoalesceConfig::default())
+        .with_cache(16 * 1024 * 1024)
+        .with_allowlist(UrlAllowlist::new(
+            vec!["custom://zarr-bucket/".into()],
+            false,
+        ));
+
+    let ctx = Arc::new(TilerContext::new(stacked, 4 * 1024 * 1024));
+    let reader = ctx
+        .open_zarr(prefix, Some("var"), None, &ZarrOpenOpts::default())
+        .await
+        .expect("open_zarr over composed custom ByteStore");
+    let info = reader.info();
+    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 4, 4).expect("geobox");
+    let raster = reader
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .expect("ZarrReader::read");
+    let plane = raster.band_to_f32(0).expect("band 0");
+    assert_eq!(plane.len(), 16);
+    assert!(plane.iter().all(|v| v.is_finite() && *v >= 10.0));
+
+    let reqs_after_cold = custom.requests();
+    assert!(reqs_after_cold > 0);
+
+    // Re-opening & re-reading via a fresh TilerContext sharing the stacked middleware hits CachedStore!
+    let fresh_ctx = Arc::new(TilerContext::new(ctx.store.clone(), 4 * 1024 * 1024));
+    let reader2 = fresh_ctx
+        .open_zarr(prefix, Some("var"), None, &ZarrOpenOpts::default())
+        .await
+        .expect("second open_zarr");
+    let raster2 = reader2
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .expect("second ZarrReader::read");
+    assert_eq!(raster2.band_to_f32(0).expect("band 0"), plane);
+    // `.zmetadata`, `lat/0`, `lon/0`, and `var/0.0` all hit CachedStore; only the uncached
+    // negative Zarr v3 `zarr.json` 404 probe reaches the inner store on a fresh TilerContext.
+    assert!(
+        custom.requests() <= reqs_after_cold + 1,
+        "warm CachedStore should serve all existing Zarr metadata & chunks from cache (cold={reqs_after_cold}, after_warm={})",
+        custom.requests()
     );
 }

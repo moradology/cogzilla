@@ -206,9 +206,9 @@ pub use byte_store::{
     ByteStore, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore, PinnedTailReader,
     ReadBudget, check_bytes_capped, slice_bytes_range, slice_bytes_suffix,
 };
-pub use middleware::{AllowlistStore, ByteStoreExt, CachedStore};
+pub use middleware::{AllowlistStore, ByteStoreExt, CachedStore, CoalesceConfig, CoalescedStore};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use middleware::{CoalesceConfig, CoalescedStore, DiskCachedStore, LimitedStore};
+pub use middleware::{DiskCachedStore, LimitedStore};
 pub use cache::{
     BlockKey, BroadcastClaim, BroadcastFlight, FlightCell, FlightGuard, InFlightBlock,
     LookupResult, RawBlockCache, SingleflightBlockCache, SingleflightNotified,

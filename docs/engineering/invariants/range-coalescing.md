@@ -11,6 +11,7 @@ paths:
   - crates/cogzilla-io/src/backend.rs
   - crates/cogzilla-io/src/coalescer
   - crates/cogzilla-io/src/coalescer.rs
+  - crates/cogzilla-io/src/middleware/coalesce.rs
   - crates/cogzilla-io/src/retry.rs
   - crates/cogzilla-io/src/store/block_fetch.rs
   - crates/cogzilla-io/src/store/uri.rs
@@ -42,6 +43,14 @@ enforced_by:
   - crates/cogzilla-io/src/coalescer/tests.rs::adaptive_window_extends_on_near_deadline_arrival_and_caps_at_max_window
   - crates/cogzilla-io/src/coalescer/tests.rs::uri_coalescer_tracks_upstream_wait_on_delayed_get
   - crates/cogzilla-io/src/store/tests.rs::byte_store_validated_ranges_use_configured_gap_and_span
+  - crates/cogzilla-io/tests/bytestore_middleware.rs::coalesced_store_merges_concurrent_ranges_zero_copy
+  - crates/cogzilla-io/tests/bytestore_middleware.rs::coalesced_store_isolates_distinct_validators
+  - crates/cogzilla-io/tests/bytestore_middleware.rs::coalesced_store_enforces_eof_and_truncation_invariants
+  - crates/cogzilla-io/tests/bytestore_middleware.rs::coalesced_store_cancellation_aborts_only_when_last_waiter_drops
+  - crates/cogzilla-io/tests/bytestore_middleware.rs::coalesced_store_respects_batching_budget_already_batched
+  - crates/cogzilla-io/tests/bytestore_middleware.rs::coalesced_store_near_u64_max_does_not_wrap_or_panic
+  - crates/cogzilla-io/tests/bytestore_middleware.rs::coalesced_store_adaptive_bypasses_sparse_and_low_rtt_origins
+  - crates/cogzilla-io/tests/bytestore_middleware.rs::coalesced_and_limited_stores_track_upstream_wait
   - crates/cogzilla-wasm/src/coalescer/tests.rs::coalescing_near_u64_max_does_not_wrap_or_panic_1665
   - examples/wasm-demo/test_shared_fetch_pool.mjs
   - benches/wasm/test_fetch_pool_adversarial.mjs
