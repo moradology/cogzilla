@@ -1226,7 +1226,12 @@ impl<S: ByteStore> DatasetReader for ZarrReader<S> {
         let this = self.clone();
         let geobox = geobox.clone();
         let plan = plan.clone();
-        async move { this.render_impl(&geobox, &plan).await }
+        async move {
+            if plan.custom_algorithm.is_some() {
+                return crate::reader::render_via_read(&this, &geobox, &plan).await;
+            }
+            this.render_impl(&geobox, &plan).await
+        }
     }
 
     fn point(

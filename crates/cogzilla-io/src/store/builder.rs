@@ -171,7 +171,6 @@ const DEFAULT_BUILDER_CACHE_MB: usize = 256;
 /// - `disk_cache`: disabled (`None`)
 /// - `allowlist`: loaded by [`crate::UrlAllowlist::from_env`]
 /// - `range_coalescing`: enabled (`true`)
-#[derive(Debug, Clone)]
 pub struct CogStoreBuilder {
     cache_bytes: usize,
     raw_cache_bytes: Option<usize>,
@@ -181,6 +180,42 @@ pub struct CogStoreBuilder {
     custom_ca_pems: Vec<Vec<u8>>,
     upstream_limiter: Option<Arc<OriginLimiterPool>>,
     working_mem: Option<Arc<cogzilla_rt::WorkingMemoryBudget>>,
+    scheme_stores: Vec<(String, Arc<dyn crate::erased::ErasedByteStore>)>,
+}
+
+impl std::fmt::Debug for CogStoreBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CogStoreBuilder")
+            .field("cache_bytes", &self.cache_bytes)
+            .field("raw_cache_bytes", &self.raw_cache_bytes)
+            .field("disk_cache", &self.disk_cache.is_some())
+            .field("allowlist", &self.allowlist)
+            .field("range_coalescing", &self.range_coalescing)
+            .field("custom_ca_pems", &self.custom_ca_pems.len())
+            .field("upstream_limiter", &self.upstream_limiter.is_some())
+            .field("working_mem", &self.working_mem.is_some())
+            .field(
+                "scheme_stores",
+                &self.scheme_stores.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl Clone for CogStoreBuilder {
+    fn clone(&self) -> Self {
+        Self {
+            cache_bytes: self.cache_bytes,
+            raw_cache_bytes: self.raw_cache_bytes,
+            disk_cache: self.disk_cache.clone(),
+            allowlist: self.allowlist.clone(),
+            range_coalescing: self.range_coalescing,
+            custom_ca_pems: self.custom_ca_pems.clone(),
+            upstream_limiter: self.upstream_limiter.clone(),
+            working_mem: self.working_mem.clone(),
+            scheme_stores: self.scheme_stores.clone(),
+        }
+    }
 }
 
 impl Default for CogStoreBuilder {
@@ -201,6 +236,7 @@ impl CogStoreBuilder {
             custom_ca_pems: Vec::new(),
             upstream_limiter: None,
             working_mem: None,
+            scheme_stores: Vec::new(),
         }
     }
 
@@ -256,6 +292,30 @@ impl CogStoreBuilder {
         self
     }
 
+    /// Register a custom [`crate::ByteStore`] for a URI scheme (e.g. `"mem"` or `"mycorp"`).
+    ///
+    /// URIs matching `<scheme>://...` are routed through `store` while inheriting this
+    /// `CogStore`'s allowlist, singleflight L1 decoded/raw block cache, coalescer, and disk cache.
+    /// Invalid scheme names are rejected with [`IoError::InvalidUri`].
+    pub fn register_scheme_store<S: crate::byte_store::ByteStore>(
+        self,
+        scheme: &str,
+        store: S,
+    ) -> Result<Self, IoError> {
+        self.register_erased_scheme_store(scheme, Arc::new(store))
+    }
+
+    /// Register an already-erased [`crate::ErasedByteStore`] for a URI scheme.
+    pub fn register_erased_scheme_store(
+        mut self,
+        scheme: &str,
+        store: Arc<dyn crate::erased::ErasedByteStore>,
+    ) -> Result<Self, IoError> {
+        let normalized = super::registry::normalize_custom_scheme(scheme)?;
+        self.scheme_stores.push((normalized, store));
+        Ok(self)
+    }
+
     /// Construct the [`CogStore`] with the configured options.
     pub fn build(self) -> CogStore {
         let mut store = if let Some(pool) = self.upstream_limiter {
@@ -286,6 +346,9 @@ impl CogStoreBuilder {
                     eprintln!("cogzilla-io: warning: custom_ca_pem ignored: {e}");
                 }
             }
+        }
+        for (scheme, scheme_store) in self.scheme_stores {
+            store.inner.scheme_stores.insert(scheme, scheme_store);
         }
         store
     }
@@ -442,6 +505,7 @@ impl CogStore {
                 dynamic_creds: Arc::new(crate::s3::DynamicCredsCache::default()),
                 gcs_token_cache: Arc::new(crate::cloud::GcsTokenCache::default()),
                 azure_token_cache: Arc::new(crate::cloud::AzureTokenCache::default()),
+                scheme_stores: DashMap::with_hasher(ahash::RandomState::new()),
             }),
             cache,
             raw_cache,

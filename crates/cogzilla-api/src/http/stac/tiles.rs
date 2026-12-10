@@ -183,6 +183,7 @@ pub(super) async fn handle_tile(
                 return_mask: pq_stac.return_mask || item_auto_format,
                 buffer_px,
                 custom_colormap: custom_lut,
+                custom_algorithm: pq_stac.custom_algorithm_invocation(),
                 color_formula: cf,
                 ortho,
             };

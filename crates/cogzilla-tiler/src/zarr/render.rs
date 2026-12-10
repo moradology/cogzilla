@@ -167,6 +167,7 @@ pub fn try_build_zarr_render_plan(
         return_mask: opts.return_mask,
         buffer_px: 0,
         custom_colormap: spec.custom_cmap.clone(),
+        custom_algorithm: None,
         color_formula: spec.color_formula.clone(),
         ortho: Default::default(),
     })

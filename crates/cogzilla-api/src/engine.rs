@@ -508,6 +508,9 @@ pub struct TileEngine {
     pub store: Arc<CogStore>,
     scenes: DashMap<String, Vec<Arc<OpenedCog>>, ahash::RandomState>,
     catalogs: DashMap<String, CatalogEntry, ahash::RandomState>,
+    custom_colormaps: DashMap<String, cogzilla_tiler::CustomColormap, ahash::RandomState>,
+    custom_algorithms: DashMap<String, Arc<dyn cogzilla_tiler::CustomAlgorithm>, ahash::RandomState>,
+    custom_datasets: DashMap<String, cogzilla_tiler::DynDatasetReader, ahash::RandomState>,
     catalog_generation: AtomicU64,
     json_catalog_cache_epoch: AtomicU64,
     dynamic_catalog_total_bytes: AtomicU64,
@@ -544,6 +547,9 @@ impl std::fmt::Debug for TileEngine {
         f.debug_struct("TileEngine")
             .field("scenes", &self.scenes.len())
             .field("catalogs", &self.catalogs.len())
+            .field("custom_colormaps", &self.custom_colormaps.len())
+            .field("custom_algorithms", &self.custom_algorithms.len())
+            .field("custom_datasets", &self.custom_datasets.len())
             .field("startup_mosaics", &startup_mosaics)
             .field("registered_mosaic_bytes", &self.registered_mosaic_bytes())
             .field("max_registered_mosaic_bytes", &self.max_registered_mosaic_bytes)
@@ -587,6 +593,216 @@ impl TileEngine {
         )
     }
 
+    /// Register a custom [`cogzilla_tiler::ByteStore`] for a URI scheme (e.g. `"mem"` or `"mycorp"`).
+    ///
+    /// URIs matching `<scheme>://...` are served transparently across COG, Zarr, STAC, Mosaic, and
+    /// PMTiles routes while inheriting this engine's allowlist, singleflight block cache, coalescer,
+    /// and disk cache.
+    pub fn register_scheme_store<S: cogzilla_tiler::ByteStore>(
+        &self,
+        scheme: &str,
+        store: S,
+    ) -> Result<(), cogzilla_tiler::IoError> {
+        self.store.register_scheme_store(scheme, store)
+    }
+
+    /// Builder-style variant of [`Self::register_scheme_store`].
+    pub fn with_scheme_store<S: cogzilla_tiler::ByteStore>(
+        self,
+        scheme: &str,
+        store: S,
+    ) -> Result<Self, cogzilla_tiler::IoError> {
+        self.store.register_scheme_store(scheme, store)?;
+        Ok(self)
+    }
+
+    /// Register a custom named 256-entry RGBA LUT colormap (accessible via `?colormap_name=<name>`
+    /// and `/colorMaps/{name}`).
+    ///
+    /// Accepts `[[u8; 4]; 256]`, `&[[u8; 4]; 256]`, or `Arc<[[u8; 4]; 256]>`.
+    pub fn register_colormap(
+        &self,
+        name: impl Into<String>,
+        lut: impl std::borrow::Borrow<[[u8; 4]; 256]>,
+    ) {
+        let cmap = cogzilla_tiler::CustomColormap::from_rgba_lut(lut.borrow());
+        self.register_custom_colormap(name, cmap);
+    }
+
+    /// Register any [`cogzilla_tiler::CustomColormap`] (discrete, linear, or interval) under `name`.
+    pub fn register_custom_colormap(
+        &self,
+        name: impl Into<String>,
+        colormap: cogzilla_tiler::CustomColormap,
+    ) {
+        let key = name.into().trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.custom_colormaps.insert(key, colormap);
+        }
+    }
+
+    /// Builder-style variant of [`Self::register_colormap`].
+    pub fn with_colormap(
+        self,
+        name: impl Into<String>,
+        lut: impl std::borrow::Borrow<[[u8; 4]; 256]>,
+    ) -> Self {
+        self.register_colormap(name, lut);
+        self
+    }
+
+    /// Builder-style variant of [`Self::register_custom_colormap`].
+    pub fn with_custom_colormap(
+        self,
+        name: impl Into<String>,
+        colormap: cogzilla_tiler::CustomColormap,
+    ) -> Self {
+        self.register_custom_colormap(name, colormap);
+        self
+    }
+
+    /// Look up a registered custom colormap by name (case-insensitive).
+    pub fn custom_colormap(&self, name: &str) -> Option<cogzilla_tiler::CustomColormap> {
+        if self.custom_colormaps.is_empty() {
+            return None;
+        }
+        let key = name.trim().to_ascii_lowercase();
+        self.custom_colormaps.get(&key).map(|r| r.value().clone())
+    }
+
+    /// Sorted list of registered custom colormap names.
+    pub fn custom_colormap_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .custom_colormaps
+            .iter()
+            .map(|r| r.key().clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Register a pluggable CPU pixel [`cogzilla_tiler::CustomAlgorithm`] under `name`
+    /// (accessible via `?algorithm=<name>` and `/algorithms/{name}`).
+    pub fn register_algorithm<A: cogzilla_tiler::CustomAlgorithm>(
+        &self,
+        name: impl Into<String>,
+        algorithm: A,
+    ) {
+        self.register_algorithm_arc(name, Arc::new(algorithm));
+    }
+
+    /// Register a shared `Arc<dyn CustomAlgorithm>` under `name`.
+    pub fn register_algorithm_arc(
+        &self,
+        name: impl Into<String>,
+        algorithm: Arc<dyn cogzilla_tiler::CustomAlgorithm>,
+    ) {
+        let key = name.into().trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.custom_algorithms.insert(key, algorithm);
+        }
+    }
+
+    /// Builder-style variant of [`Self::register_algorithm`].
+    pub fn with_algorithm<A: cogzilla_tiler::CustomAlgorithm>(
+        self,
+        name: impl Into<String>,
+        algorithm: A,
+    ) -> Self {
+        self.register_algorithm(name, algorithm);
+        self
+    }
+
+    /// Look up a registered custom algorithm by name (case-insensitive).
+    pub fn custom_algorithm(
+        &self,
+        name: &str,
+    ) -> Option<Arc<dyn cogzilla_tiler::CustomAlgorithm>> {
+        if self.custom_algorithms.is_empty() {
+            return None;
+        }
+        let key = name.trim().to_ascii_lowercase();
+        self.custom_algorithms.get(&key).map(|r| Arc::clone(r.value()))
+    }
+
+    /// Sorted list of registered custom algorithm names.
+    pub fn custom_algorithm_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .custom_algorithms
+            .iter()
+            .map(|r| r.key().clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Register a custom [`cogzilla_tiler::DatasetReader`] under `name`, exposing it via
+    /// `/datasets/{name}/{info,bounds,tilejson.json,tiles/...,preview,bbox/...,point/...,statistics}`
+    /// and `/tiles/{name}/{z}/{x}/{y}.{ext}`.
+    pub fn register_dataset<R: cogzilla_tiler::DatasetReader + 'static>(
+        &self,
+        name: impl Into<String>,
+        reader: R,
+    ) {
+        self.register_erased_dataset(name, Arc::new(reader));
+    }
+
+    /// Register an already-erased [`cogzilla_tiler::DynDatasetReader`] under `name`.
+    pub fn register_erased_dataset(
+        &self,
+        name: impl Into<String>,
+        reader: cogzilla_tiler::DynDatasetReader,
+    ) {
+        let key = name.into();
+        if !key.is_empty() {
+            self.custom_datasets.insert(key, reader);
+        }
+    }
+
+    /// Builder-style variant of [`Self::register_dataset`].
+    pub fn with_dataset<R: cogzilla_tiler::DatasetReader + 'static>(
+        self,
+        name: impl Into<String>,
+        reader: R,
+    ) -> Self {
+        self.register_dataset(name, reader);
+        self
+    }
+
+    /// Look up a registered custom dataset reader by name.
+    pub fn custom_dataset(&self, name: &str) -> Option<cogzilla_tiler::DynDatasetReader> {
+        if self.custom_datasets.is_empty() {
+            return None;
+        }
+        self.custom_datasets.get(name).map(|r| Arc::clone(r.value()))
+    }
+
+    /// Sorted list of registered custom dataset names.
+    pub fn custom_dataset_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .custom_datasets
+            .iter()
+            .map(|r| r.key().clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Look up a named dataset as a unified [`cogzilla_tiler::DynDatasetReader`], checking
+    /// custom registered datasets first and then registered local COGs.
+    pub fn dataset(&self, name: &str) -> Option<cogzilla_tiler::DynDatasetReader> {
+        if let Some(custom) = self.custom_dataset(name) {
+            return Some(custom);
+        }
+        if let Ok(Some(cog)) = self.store.get_registered_fresh(name) {
+            return Some(Arc::new(cogzilla_tiler::CogReader::from_opened(
+                Arc::clone(&self.tiler),
+                cog,
+            )));
+        }
+        None
+    }
+
     fn with_tiler(
         store: Arc<CogStore>,
         tiler: TilerContext<CogStore>,
@@ -606,6 +822,9 @@ impl TileEngine {
             store,
             scenes: DashMap::with_hasher(ahash::RandomState::new()),
             catalogs: DashMap::with_hasher(ahash::RandomState::new()),
+            custom_colormaps: DashMap::with_hasher(ahash::RandomState::new()),
+            custom_algorithms: DashMap::with_hasher(ahash::RandomState::new()),
+            custom_datasets: DashMap::with_hasher(ahash::RandomState::new()),
             catalog_generation: AtomicU64::new(0),
             json_catalog_cache_epoch: AtomicU64::new(0),
             dynamic_catalog_total_bytes: AtomicU64::new(0),

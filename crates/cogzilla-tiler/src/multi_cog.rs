@@ -438,11 +438,15 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
         plan: &crate::plan::RenderPlan,
     ) -> impl std::future::Future<Output = Result<crate::plan::EncodedOutput, TilerError>>
     + cogzilla_io::MaybeSend {
+        let this = self.clone();
         let ctx = Arc::clone(&self.ctx);
         let cogs = self.cogs.clone();
         let geobox = geobox.clone();
         let plan = plan.clone();
         async move {
+            if plan.custom_algorithm.is_some() {
+                return crate::reader::render_via_read(&this, &geobox, &plan).await;
+            }
             let (out, _) = crate::cog_reader::render_cog_slice_with_receipt(
                 &ctx,
                 &cogs,

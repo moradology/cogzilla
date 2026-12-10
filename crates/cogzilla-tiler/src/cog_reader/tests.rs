@@ -67,6 +67,7 @@ async fn nodata_matching_file_stays_on_xyz_fast_path_and_matches_none() {
         return_mask: true,
         buffer_px: 0,
         custom_colormap: None,
+        custom_algorithm: None,
         color_formula: None,
         ortho: OrthoOptions::default(),
     };
@@ -243,6 +244,7 @@ async fn auto_format_zero_decode_jpeg_passthrough_matches_explicit_jpeg_and_guar
         return_mask: true,
         buffer_px: 0,
         custom_colormap: None,
+        custom_algorithm: None,
         color_formula: None,
         ortho: OrthoOptions::default(),
     };

@@ -131,6 +131,7 @@ async fn render_rgba_tile(
         return_mask: true,
         buffer_px: 0,
         custom_colormap: resolve_custom_lut(&pq, &cogs[0], &treq.style)?,
+        custom_algorithm: pq.custom_algorithm_invocation(),
         color_formula: pq.parse_color_formula()?,
         ortho,
     };

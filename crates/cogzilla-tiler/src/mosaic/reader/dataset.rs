@@ -38,6 +38,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         let geobox = geobox.clone();
         let plan = plan.clone();
         async move {
+            if plan.custom_algorithm.is_some() {
+                return crate::reader::render_via_read(self, &geobox, &plan).await;
+            }
             use crate::output::product::ValidatedProduct;
 
             let (product, target_geobox) =

@@ -47,7 +47,11 @@ pub(super) fn parse_tile_path<'a>(z: &str, x: &str, y: &'a str) -> Option<Parsed
 pub(super) fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), core_parsing::QueryParseError> {
     let view = core_parsing::ValidateQueryInput {
         errors: &pq.errors,
-        algorithm: pq.algorithm.as_deref(),
+        algorithm: if pq.registered_algorithm.is_some() {
+            None
+        } else {
+            pq.algorithm.as_deref()
+        },
         keys: &pq.keys,
         minzoom: pq.minzoom,
         maxzoom: pq.maxzoom,

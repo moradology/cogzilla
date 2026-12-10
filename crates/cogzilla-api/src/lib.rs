@@ -97,8 +97,9 @@ pub use aimd::{AimdLimiter, AimdPermit, AimdSnapshot, WorkloadClass};
 pub use config::{CliOverrides, Config, ConfigSource, ConfigWarning};
 
 pub use cogzilla_tiler::{
-    CatalogLookup, CatalogQuery, CatalogScene, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog,
-    SceneEntry, SceneUris,
+    CatalogLookup, CatalogQuery, CatalogScene, CustomAlgorithm, CustomAlgorithmInvocation,
+    CustomColormap, Dataset, DatasetReader, DynByteStore, DynDatasetReader, ErasedByteStore,
+    ErasedDatasetReader, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry, SceneUris,
     load_catalog_json_file, load_catalog_json_str, tile_to_quadkey, wgs84_bbox_to_3857,
 };
 pub use engine::{

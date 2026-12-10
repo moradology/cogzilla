@@ -442,7 +442,7 @@ pub(super) async fn handle_get_contours(
             mvt_extent: 4096, mvt_buffer: 0, corner_lattice: false,
         },
         format: plan_fmt, resample, unscale: q.common.unscale, nodata_override: q.common.nodata,
-        return_mask: q.common.return_mask, buffer_px: 0, custom_colormap: None, color_formula: None,
+        return_mask: q.common.return_mask, buffer_px: 0, custom_colormap: None, custom_algorithm: None, color_formula: None,
         ortho: Default::default(),
     };
     let out = reader.render_vector_in_crs(&geobox, &plan, &geobox.crs).await?;

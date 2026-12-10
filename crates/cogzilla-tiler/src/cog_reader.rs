@@ -1057,6 +1057,9 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let geobox = geobox.clone();
         let plan = plan.clone();
         async move {
+            if plan.custom_algorithm.is_some() {
+                return crate::reader::render_via_read(&reader, &geobox, &plan).await;
+            }
             let (out, _receipt) = reader.render_with_receipt(&geobox, &plan).await?;
             Ok(out)
         }

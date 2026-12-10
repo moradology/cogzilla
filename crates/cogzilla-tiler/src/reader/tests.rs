@@ -34,6 +34,7 @@ fn geotiff_single_band_plan() -> RenderPlan {
         return_mask: false,
         buffer_px: 0,
         custom_colormap: None,
+        custom_algorithm: None,
         color_formula: None,
         ortho: OrthoOptions::default(),
     }

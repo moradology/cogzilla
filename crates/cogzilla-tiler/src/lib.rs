@@ -167,6 +167,7 @@ pub mod bbox;
 pub mod cog;
 #[cfg(feature = "vector")]
 pub mod contours;
+pub mod custom;
 pub mod dispatch;
 pub mod encode;
 pub mod geo;
@@ -405,6 +406,11 @@ pub use crate::plan::{
     EncodedOutput, MAX_CONTOUR_LEVELS, PointOpts, PointResult, ReadOpts, RenderPath, RenderPlan,
     RenderStyle, Target, TilerOutputFormat, VectorExtractMode,
 };
+pub use crate::custom::{
+    CustomAlgorithm, CustomAlgorithmInvocation, DynDatasetReader, ErasedDatasetReader,
+    TilerBoxFuture,
+};
+pub use cogzilla_io::{DynByteStore, ErasedByteStore};
 pub use crate::reader::{Dataset, DatasetReader, DatasetStore, encode_raster_buffer, render_via_read};
 #[cfg(feature = "zonal")]
 pub use crate::plan::{DatasetStatistics, DatasetStatsOpts};
