@@ -393,6 +393,10 @@ impl<S: ByteStore> ByteStore for DiskCachedStore<S> {
         self.inner.is_local_fs()
     }
 
+    fn handles_custom_uri(&self, uri: &str) -> bool {
+        self.inner.handles_custom_uri(uri)
+    }
+
     fn store_id(&self) -> u64 {
         self.store_id
     }

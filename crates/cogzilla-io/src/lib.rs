@@ -130,6 +130,8 @@ pub mod disk_cache;
 #[forbid(unsafe_code)]
 pub mod env_parse;
 #[forbid(unsafe_code)]
+pub mod erased;
+#[forbid(unsafe_code)]
 pub mod error;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
@@ -206,6 +208,7 @@ pub use byte_store::{
     ByteStore, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore, PinnedTailReader,
     ReadBudget, check_bytes_capped, slice_bytes_range, slice_bytes_suffix,
 };
+pub use erased::{DynByteStore, ErasedByteStore, IoBoxFuture};
 pub use middleware::{AllowlistStore, ByteStoreExt, CachedStore, CoalesceConfig, CoalescedStore};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use middleware::{DiskCachedStore, LimitedStore};

@@ -119,6 +119,10 @@ pub enum Dataset<S: DatasetStore> {
     Stac(Arc<crate::StacReader<S>>),
     #[cfg(feature = "mosaic")]
     Mosaic(Arc<crate::MosaicReader<S, dyn crate::SceneCatalog>>),
+    /// User-defined [`DatasetReader`] erased behind [`crate::ErasedDatasetReader`].
+    ///
+    /// Built-in variants above retain static enum dispatch; dynamic dispatch applies only here.
+    Custom(crate::custom::DynDatasetReader),
 }
 
 impl<S: DatasetStore> Clone for Dataset<S> {
@@ -132,6 +136,7 @@ impl<S: DatasetStore> Clone for Dataset<S> {
             Self::Stac(r) => Self::Stac(Arc::clone(r)),
             #[cfg(feature = "mosaic")]
             Self::Mosaic(r) => Self::Mosaic(Arc::clone(r)),
+            Self::Custom(r) => Self::Custom(Arc::clone(r)),
         }
     }
 }
@@ -147,6 +152,7 @@ impl<S: DatasetStore> std::fmt::Debug for Dataset<S> {
             Self::Stac(_) => "Stac",
             #[cfg(feature = "mosaic")]
             Self::Mosaic(_) => "Mosaic",
+            Self::Custom(_) => "Custom",
         };
         f.debug_tuple("Dataset").field(&format_args!("{kind}")).finish()
     }
@@ -163,16 +169,28 @@ macro_rules! dispatch_dataset {
             Dataset::Stac($r) => $body,
             #[cfg(feature = "mosaic")]
             Dataset::Mosaic($r) => $body,
+            Dataset::Custom($r) => $body,
         }
     };
 }
 
 impl<S: DatasetStore> Dataset<S> {
+    /// Wrap any user-defined [`DatasetReader`] in [`Dataset::Custom`].
+    pub fn custom<R: DatasetReader + 'static>(reader: R) -> Self {
+        Self::Custom(Arc::new(reader))
+    }
+
+    /// Wrap an already-erased [`crate::DynDatasetReader`] in [`Dataset::Custom`].
+    pub fn from_erased(reader: crate::custom::DynDatasetReader) -> Self {
+        Self::Custom(reader)
+    }
+
     /// Band count without computing full [`DatasetInfo`] (bounds, zoom range, descriptions) on
     /// hot render paths.
     pub fn band_count(&self) -> u16 {
         match self {
             Self::Cog(r) => r.cog.index.full_res().samples_per_pixel,
+            Self::Custom(r) => r.band_count(),
             other => other.info().band_count,
         }
     }
@@ -413,6 +431,20 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
             )));
         }
     };
+    let halo = plan
+        .custom_algorithm
+        .as_ref()
+        .map_or(0, |inv| inv.algorithm.halo_pixels());
+    let read_geobox = if halo > 0 {
+        let halo_u32 = u32::try_from(halo).map_err(|_| {
+            TilerError::BadRequest(format!("custom algorithm halo_pixels {halo} exceeds u32::MAX"))
+        })?;
+        let padded = ValidatedGrid::try_new(&target_geobox)?.padded_geobox(halo_u32)?;
+        ValidatedGrid::try_new(&padded)?;
+        padded
+    } else {
+        target_geobox
+    };
     let read_opts = ReadOpts {
         bands,
         resample: plan.resample,
@@ -421,8 +453,13 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
         return_mask: plan.return_mask,
         ortho: plan.ortho.clone(),
     };
-    let buf = reader.read(&target_geobox, &read_opts).await?;
-    encode_raster_buffer_validated(&buf, plan, product)
+    let buf = reader.read(&read_geobox, &read_opts).await?;
+    if let Some(inv) = &plan.custom_algorithm {
+        let transformed = inv.algorithm.execute(&buf, inv.params.as_deref())?;
+        encode_raster_buffer_validated(&transformed, plan, product)
+    } else {
+        encode_raster_buffer_validated(&buf, plan, product)
+    }
 }
 
 /// Maximum single-axis dimension supported by the bbox GeoTIFF renderers.
@@ -991,6 +1028,59 @@ fn encode_raster_buffer_validated(
 
     let alpha = buf.mask.to_alpha_vec(n);
     let mut rgba = vec![0u8; n * 4];
+    let has_custom_alg = plan.custom_algorithm.is_some();
+    let render_single_band = |plane: &[f32],
+                              rescale: (f32, f32),
+                              colormap: ColormapName,
+                              rgba: &mut [u8]| {
+        let (lo, hi) = rescale;
+        if let Some(ref cmap) = plan.custom_colormap {
+            for i in 0..n {
+                let v = plane[i];
+                if !v.is_finite() || alpha[i] == 0 {
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let c = cmap.lookup_range(v, lo, hi);
+                    rgba[i * 4] = c[0];
+                    rgba[i * 4 + 1] = c[1];
+                    rgba[i * 4 + 2] = c[2];
+                    rgba[i * 4 + 3] = ((u16::from(c[3]) * u16::from(alpha[i]) + 127) / 255) as u8;
+                }
+            }
+        } else {
+            let lut = colormap.lut().rgb;
+            let inv = if (hi - lo).abs() > 1e-12 {
+                1.0 / (hi - lo)
+            } else {
+                0.0
+            };
+            for i in 0..n {
+                let idx =
+                    (((plane[i] - lo) * inv).clamp(0.0, 1.0) * 255.0).round() as usize;
+                let rgb = lut[idx.min(255)];
+                rgba[i * 4] = rgb[0];
+                rgba[i * 4 + 1] = rgb[1];
+                rgba[i * 4 + 2] = rgb[2];
+                rgba[i * 4 + 3] = alpha[i];
+            }
+        }
+    };
+    let render_rgb = |rescale_min: [f32; 3], rescale_max: [f32; 3], rgba: &mut [u8]| {
+        for i in 0..n {
+            for k in 0..3 {
+                let v = plane_refs[k][i];
+                let lo = rescale_min[k];
+                let hi = rescale_max[k];
+                let t = if (hi - lo).abs() > 1e-12 {
+                    ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                rgba[i * 4 + k] = (t * 255.0).round() as u8;
+            }
+            rgba[i * 4 + 3] = alpha[i];
+        }
+    };
     match &plan.style {
         RenderStyle::Rgb {
             rescale_min,
@@ -1002,20 +1092,24 @@ fn encode_raster_buffer_validated(
             rescale_max,
             ..
         } if plane_refs.len() >= 3 => {
-            for i in 0..n {
-                for k in 0..3 {
-                    let v = plane_refs[k][i];
-                    let lo = rescale_min[k];
-                    let hi = rescale_max[k];
-                    let t = if (hi - lo).abs() > 1e-12 {
-                        ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    rgba[i * 4 + k] = (t * 255.0).round() as u8;
-                }
-                rgba[i * 4 + 3] = alpha[i];
-            }
+            render_rgb(*rescale_min, *rescale_max, &mut rgba);
+        }
+        RenderStyle::Rgb {
+            rescale_min,
+            rescale_max,
+            ..
+        }
+        | RenderStyle::ExprRgb {
+            rescale_min,
+            rescale_max,
+            ..
+        } if has_custom_alg && plane_refs.len() == 1 => {
+            render_single_band(
+                plane_refs[0],
+                (rescale_min[0], rescale_max[0]),
+                ColormapName::Grayscale,
+                &mut rgba,
+            );
         }
         RenderStyle::SingleBand {
             rescale, colormap, ..
@@ -1023,21 +1117,10 @@ fn encode_raster_buffer_validated(
         | RenderStyle::ExprVm {
             rescale, colormap, ..
         } => {
-            let lut = colormap.lut().rgb;
-            let (lo, hi) = *rescale;
-            let inv = if (hi - lo).abs() > 1e-12 {
-                1.0 / (hi - lo)
+            if has_custom_alg && plane_refs.len() >= 3 && plan.custom_colormap.is_none() {
+                render_rgb([rescale.0; 3], [rescale.1; 3], &mut rgba);
             } else {
-                0.0
-            };
-            for i in 0..n {
-                let idx =
-                    (((plane_refs[0][i] - lo) * inv).clamp(0.0, 1.0) * 255.0).round() as usize;
-                let rgb = lut[idx.min(255)];
-                rgba[i * 4] = rgb[0];
-                rgba[i * 4 + 1] = rgb[1];
-                rgba[i * 4 + 2] = rgb[2];
-                rgba[i * 4 + 3] = alpha[i];
+                render_single_band(plane_refs[0], *rescale, *colormap, &mut rgba);
             }
         }
         other => {
@@ -1046,6 +1129,9 @@ fn encode_raster_buffer_validated(
                 other.variant_name()
             )));
         }
+    }
+    if let Some(ref formula) = plan.color_formula {
+        formula.apply_buffer_in_place(&mut rgba, 4);
     }
     let fmt = match product {
         ValidatedProduct::AutoVisual if plan.return_mask && alpha.iter().any(|&a| a < 255) => {

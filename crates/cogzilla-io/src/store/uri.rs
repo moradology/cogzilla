@@ -194,6 +194,10 @@ impl ByteStore for CogStore {
         true
     }
 
+    fn handles_custom_uri(&self, uri: &str) -> bool {
+        self.custom_scheme_store(uri).is_some()
+    }
+
     fn store_id(&self) -> u64 {
         self.inner.store_id
     }
@@ -536,6 +540,9 @@ impl CogStore {
         if self.allowlist.check_url(uri).is_err() {
             return None;
         }
+        if let Some(store) = self.custom_scheme_store(uri) {
+            return store.head_validator(uri).await;
+        }
         let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
         if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
             let resp = {
@@ -583,6 +590,9 @@ impl CogStore {
     /// `metadata` for local files), or `Ok(None)` on `404`.
     pub async fn fetch_uri_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
         self.allowlist.check_url(uri)?;
+        if let Some(store) = self.custom_scheme_store(uri) {
+            return store.get_size(uri).await;
+        }
         let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
         if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
             let limiter = self.limiter_for_uri(http_uri);
@@ -665,6 +675,9 @@ impl CogStore {
     ) -> Result<Vec<String>, IoError> {
         self.allowlist.check_url(uri_prefix)?;
         let capped = max_keys.clamp(1, crate::xml::MAX_LIST_KEYS);
+        if let Some(store) = self.custom_scheme_store(uri_prefix) {
+            return store.list_prefix(uri_prefix, capped).await;
+        }
         if crate::backend::parse_http_uri(uri_prefix)?.is_some() {
             return Err(IoError::Unsupported(
                 "prefix listing is unavailable on plain HTTP(S) origins (use s3://, gs://, az://, local filesystem, or specify an explicit snapshot or tag)".into(),

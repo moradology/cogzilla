@@ -88,7 +88,9 @@ pub(in crate::http) async fn render_cogs_with_plan(
     } else {
         MultiCogReader::new(Arc::clone(&engine.tiler), cogs.to_vec()).render(geobox, plan).await?
     };
-    debug_assert_ne!(out.path, RenderPath::Generic);
+    if plan.custom_algorithm.is_none() {
+        debug_assert_ne!(out.path, RenderPath::Generic);
+    }
     Ok(out.bytes)
 }
 
@@ -472,6 +474,7 @@ async fn render_cog_raster_tile(
         return_mask: pq.return_mask,
         buffer_px,
         custom_colormap: custom_lut,
+        custom_algorithm: pq.custom_algorithm_invocation(),
         color_formula: cf,
         ortho,
     };
@@ -487,6 +490,8 @@ async fn render_cog_raster_tile(
     }
     if rf.is_auto()
         && cogs.len() == 1
+        && plan.custom_algorithm.is_none()
+        && plan.custom_colormap.is_none()
         && let Some(out) = cog_reader(engine, &cogs[0])
             .try_auto_jpeg_passthrough(&geobox, &plan)
             .await?
@@ -500,7 +505,7 @@ async fn render_cog_raster_tile(
         && let [cog] = &cogs[..]
         // A variable-width matrix can assign several x coordinates to the same footprint.
         && tms_def.matrix(z).is_some_and(|m| m.variable_matrix_widths.is_empty())
-        && pq.buffer == 0.0 && vertical.is_none() && plan.ortho.dem_url.is_none()
+        && pq.buffer == 0.0 && vertical.is_none() && plan.ortho.dem_url.is_none() && plan.custom_algorithm.is_none()
         && matches!(rf.render_fmt(), OutputFormat::Png | OutputFormat::Jpeg { .. } | OutputFormat::Webp { .. })
         && cogzilla_tiler::metatile::is_metatile_eligible(&plan.style, engine.tiler.accelerated().is_some(), {
             let affine = cog.index.full_res().pixel_to_crs;
@@ -788,10 +793,16 @@ async fn handle_cog_preview(
         });
         let (nat_epsg, nat_bbox) = cog_native_epsg_and_bounds(grid_cog);
         let north_up = full.pixel_to_crs.is_axis_aligned() && full.pixel_to_crs.a > 0.0 && full.pixel_to_crs.e < 0.0;
-        if !is_georef {
-            if r.render.ct == GEOTIFF_CONTENT_TYPE {
-                return Err(TilerError::BadRequest("GeoTIFF output requires a georeferenced dataset; use .png, .jpg, .webp, or .npy".into()));
-            }
+        if !is_georef && r.render.ct == GEOTIFF_CONTENT_TYPE {
+            return Err(TilerError::BadRequest("GeoTIFF output requires a georeferenced dataset; use .png, .jpg, .webp, or .npy".into()));
+        }
+        if pq.registered_algorithm.is_some()
+            || (is_georef && ((r.render.ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active)) || (rpc_active && r.ortho.is_explicitly_requested())))
+        {
+            let rs = if is_georef { resolve_resample(Some(engine), pq, Some(grid_cog), 4326) } else { pq.resample };
+            let d = r.render_bbox(engine, pq, BboxRenderTarget { bbox, crs: cogzilla_tiler::CrsModel::Geographic, w: out_w, h: out_h }, rs).await?;
+            (d, bbox, out_w, out_h, 4326)
+        } else if !is_georef {
             let d = cogzilla_tiler::bbox::render_bbox_with_request(
                 &engine.tiler,
                 &r.cogs,
@@ -803,10 +814,6 @@ async fn handle_cog_preview(
                     .return_mask(pq.return_mask)
                     .unscale(pq.unscale),
             ).await?;
-            (d, bbox, out_w, out_h, 4326)
-        } else if (r.render.ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active)) || (rpc_active && r.ortho.is_explicitly_requested()) {
-            let rs = resolve_resample(Some(engine), pq, Some(grid_cog), 4326);
-            let d = r.render_bbox(engine, pq, BboxRenderTarget { bbox, crs: cogzilla_tiler::CrsModel::Geographic, w: out_w, h: out_h }, rs).await?;
             (d, bbox, out_w, out_h, 4326)
         } else if r.render.ct == GEOTIFF_CONTENT_TYPE && !north_up {
             let crs = crs_opt.ok_or_else(|| {

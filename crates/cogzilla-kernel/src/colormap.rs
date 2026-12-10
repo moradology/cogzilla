@@ -119,6 +119,42 @@ impl CustomColormap {
         }
     }
 
+    /// Build a continuous 256-entry RGBA LUT colormap (like built-in [`ColormapName`] ramps).
+    ///
+    /// Uses rescaled `[min, max] -> 0..=255` lookup (`direct_lookup: false`).
+    pub fn from_rgba_lut(entries: &[[u8; 4]; 256]) -> Self {
+        let mut rgba_u32 = [0u32; 256];
+        let mut rgb = [[0u8; 3]; 256];
+        for (idx, &[r, g, b, a]) in entries.iter().enumerate() {
+            rgb[idx] = [r, g, b];
+            rgba_u32[idx] = u32::from_le_bytes([r, g, b, a]);
+        }
+        Self::Discrete {
+            lut: Box::new(ColormapLut::new(rgba_u32, rgb)),
+            extra: HashMap::new(),
+            direct_lookup: false,
+        }
+    }
+
+    /// Sample this colormap across `0..=255` into a 256-entry `[r, g, b, a]` lookup table
+    /// (useful for `/colorMaps/{id}` JSON and legend rendering).
+    pub fn to_rgba_lut(&self) -> [[u8; 4]; 256] {
+        let mut out = [[0u8; 4]; 256];
+        match self {
+            Self::Discrete { lut, .. } => {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    *dst = lut.rgba_u32[i].to_le_bytes();
+                }
+            }
+            Self::Linear { .. } | Self::Intervals { .. } => {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    *dst = self.lookup_range(i as f32, 0.0, 255.0);
+                }
+            }
+        }
+        out
+    }
+
     /// Parse a TiTiler custom JSON colormap (object for discrete classes, array for intervals),
     /// returning `Err` on empty `{}` / `[]`. Use [`Self::parse_opt`] for TiTiler HTTP parity
     /// where empty `{}` / `[]` means "no colormap".

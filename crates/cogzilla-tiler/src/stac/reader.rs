@@ -431,6 +431,9 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
             plan.nodata_override = self.default_nodata;
         }
         async move {
+            if plan.custom_algorithm.is_some() {
+                return render_via_read(self, &geobox, &plan).await;
+            }
             use crate::output::product::ValidatedProduct;
 
             let product = ValidatedProduct::classify(&plan.style, &plan.format)?;

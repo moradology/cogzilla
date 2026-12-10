@@ -817,3 +817,211 @@ async fn cog_zarr_wave2_metadata_failures() {
         "{unavailable:?}"
     );
 }
+
+/// Synthetic user-defined [`DatasetReader`] verifying [`cogzilla_tiler::Dataset::Custom`].
+struct SyntheticCustomReader {
+    bounds: [f64; 4],
+    value: f32,
+}
+
+impl DatasetReader for SyntheticCustomReader {
+    fn info(&self) -> cogzilla_tiler::DatasetInfo {
+        cogzilla_tiler::DatasetInfo {
+            bounds_wgs84: self.bounds,
+            minzoom: 0,
+            maxzoom: 12,
+            width: 32,
+            height: 32,
+            band_count: 1,
+            sample_type: cogzilla_tiler::SampleType::Float32,
+            nodata: None,
+            band_descriptions: vec!["synthetic".into()],
+            crs: Some(CrsModel::Geographic),
+            native_affine: None,
+        }
+    }
+
+    fn try_info(&self) -> Result<cogzilla_tiler::DatasetInfo, TilerError> {
+        Ok(self.info())
+    }
+
+    async fn read(
+        &self,
+        geobox: &GeoBox,
+        _opts: &ReadOpts,
+    ) -> Result<cogzilla_tiler::RasterBuffer, TilerError> {
+        let n = (geobox.width as usize) * (geobox.height as usize);
+        cogzilla_tiler::RasterBuffer::try_new(
+            geobox.clone(),
+            cogzilla_tiler::RasterStorage::ContiguousChw {
+                bands: 1,
+                data: cogzilla_tiler::RasterPlanes::from_f32_planes(&[&vec![self.value; n]]),
+            },
+            cogzilla_tiler::RasterMask::AllValid,
+            vec![cogzilla_tiler::BandMeta {
+                name: "synthetic".into(),
+                source_sample_type: cogzilla_tiler::SampleType::Float32,
+                ..Default::default()
+            }],
+        )
+    }
+
+    async fn render(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> Result<cogzilla_tiler::EncodedOutput, TilerError> {
+        cogzilla_tiler::render_via_read(self, geobox, plan).await
+    }
+
+    async fn point(
+        &self,
+        lon: f64,
+        lat: f64,
+        _opts: &PointOpts,
+    ) -> Result<cogzilla_tiler::PointResult, TilerError> {
+        let [min_x, min_y, max_x, max_y] = self.bounds;
+        if lon < min_x || lon > max_x || lat < min_y || lat > max_y {
+            return Err(TilerError::Empty);
+        }
+        Ok(cogzilla_tiler::PointResult {
+            coordinates: [lon, lat],
+            values: vec![Some(f64::from(self.value))],
+            band_names: vec!["synthetic".into()],
+        })
+    }
+
+    #[cfg(feature = "zonal")]
+    async fn statistics(
+        &self,
+        opts: &DatasetStatsOpts,
+    ) -> Result<cogzilla_tiler::DatasetStatistics, TilerError> {
+        let geobox = GeoBox::from_bbox(self.bounds, CrsModel::Geographic, 8, 8)?;
+        let buf = self.read(&geobox, &ReadOpts::default()).await?;
+        let plane = buf.band_to_f32(0).unwrap();
+        let stats = cogzilla_zonal::compute_f32_band_stats_typed(&plane, "synthetic", &opts.stats);
+        let mut bands = std::collections::BTreeMap::new();
+        bands.insert("b1".to_string(), stats);
+        Ok(cogzilla_tiler::DatasetStatistics { bands })
+    }
+
+    fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
+        None
+    }
+}
+
+struct ScaleBiasAlgorithm;
+
+impl cogzilla_tiler::CustomAlgorithm for ScaleBiasAlgorithm {
+    fn name(&self) -> &str {
+        "scale_bias"
+    }
+
+    fn execute(
+        &self,
+        input: &cogzilla_tiler::RasterBuffer,
+        params: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<cogzilla_tiler::RasterBuffer, TilerError> {
+        let gain = params
+            .and_then(|m| m.get("gain"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(2.0) as f32;
+        let bias = params
+            .and_then(|m| m.get("bias"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(5.0) as f32;
+        let src = input
+            .band_as_f32(0)
+            .ok_or_else(|| TilerError::BadRequest("missing band 0".into()))?;
+        let out: Vec<f32> = src.iter().map(|&v| v * gain + bias).collect();
+        cogzilla_tiler::RasterBuffer::try_new(
+            input.geobox().clone(),
+            cogzilla_tiler::RasterStorage::ContiguousChw {
+                bands: 1,
+                data: cogzilla_tiler::RasterPlanes::from_f32_planes(&[&out]),
+            },
+            input.mask().clone(),
+            input.band_meta().to_vec(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn custom_dataset_reader_conformance_and_hooks() {
+    // 1. Dataset::Custom passes the full DatasetReader conformance contract.
+    let dataset: cogzilla_tiler::Dataset<MemoryByteStore> =
+        cogzilla_tiler::Dataset::custom(SyntheticCustomReader {
+            bounds: BOUNDS,
+            value: 25.0,
+        });
+    assert_eq!(dataset.band_count(), 1);
+    assert_dataset_reader_conformance(&dataset, "Dataset::Custom").await;
+
+    // 2. CustomAlgorithm + custom RGBA LUT work on both Dataset::Custom and built-in CogReader,
+    //    while built-in CogReader keeps its non-Generic fast path when no custom algorithm is set.
+    let mut lut = [[0u8; 4]; 256];
+    for (i, entry) in lut.iter_mut().enumerate() {
+        *entry = [i as u8, 255 - i as u8, 128, 255];
+    }
+    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::Geographic, 8, 8).unwrap();
+
+    let mut params = serde_json::Map::new();
+    params.insert("gain".into(), serde_json::json!(2.0));
+    params.insert("bias".into(), serde_json::json!(10.0));
+    let inv = cogzilla_tiler::CustomAlgorithmInvocation::with_params(
+        Arc::new(ScaleBiasAlgorithm),
+        Some(Arc::new(params)),
+    );
+
+    let custom_plan = RenderPlan::single_band(1)
+        .with_rescale(0.0, 100.0)
+        .with_custom_colormap_lut(&lut)
+        .with_custom_algorithm_invocation(inv.clone())
+        .with_format(TilerOutputFormat::Raster(OutputFormat::RawF32));
+    let out_custom = dataset.render(&geobox, &custom_plan).await.unwrap();
+    let sample = f32::from_le_bytes(out_custom.bytes[0..4].try_into().unwrap());
+    assert!((sample - 60.0).abs() < 1e-4, "expected 25*2+10=60, got {sample}");
+
+    // Verify on built-in CogReader: fast path without custom_algorithm, custom hook with it.
+    let store = MemoryByteStore::new();
+    let tiff = cogzilla_tiff::fixture::GeoTiffBuilder::new(16, 16)
+        .bounds(BOUNDS)
+        .build_f32_const(&[25.0]);
+    store.insert("mem://fast.tif", tiff);
+    let ctx = Arc::new(TilerContext::new(store, 4 << 20));
+    let cog = CogReader::open(ctx, "mem://fast.tif").await.unwrap();
+
+    let fast_out = cog
+        .render(
+            &geobox,
+            &RenderPlan::single_band(1).with_rescale(0.0, 100.0).png(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        fast_out.path,
+        cogzilla_tiler::RenderPath::Generic,
+        "built-in CogReader must preserve static fast path when custom_algorithm is None"
+    );
+
+    let hooked_out = cog.render(&geobox, &custom_plan).await.unwrap();
+    let cog_sample = f32::from_le_bytes(hooked_out.bytes[0..4].try_into().unwrap());
+    assert!(
+        (cog_sample - 60.0).abs() < 1e-4,
+        "expected 25*2+10=60 from CogReader + CustomAlgorithm, got {cog_sample}"
+    );
+
+    let png_out = cog
+        .render(
+            &geobox,
+            &RenderPlan::single_band(1)
+                .with_rescale(0.0, 100.0)
+                .with_custom_colormap_lut(&lut)
+                .with_custom_algorithm_invocation(inv)
+                .with_format(TilerOutputFormat::Raster(OutputFormat::RawRgba)),
+        )
+        .await
+        .unwrap();
+    // 60.0 on [0, 100] -> index 153 -> lut[153] = [153, 102, 128, 255]
+    assert_eq!(&png_out.bytes[0..4], &[153, 102, 128, 255]);
+}

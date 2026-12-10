@@ -171,7 +171,6 @@ const DEFAULT_BUILDER_CACHE_MB: usize = 256;
 /// - `disk_cache`: disabled (`None`)
 /// - `allowlist`: loaded by [`crate::UrlAllowlist::from_env`]
 /// - `range_coalescing`: enabled (`true`)
-#[derive(Debug, Clone)]
 pub struct CogStoreBuilder {
     cache_bytes: usize,
     raw_cache_bytes: Option<usize>,
@@ -181,6 +180,45 @@ pub struct CogStoreBuilder {
     custom_ca_pems: Vec<Vec<u8>>,
     upstream_limiter: Option<Arc<OriginLimiterPool>>,
     working_mem: Option<Arc<cogzilla_rt::WorkingMemoryBudget>>,
+    scheme_stores: Vec<(String, Arc<dyn crate::erased::ErasedByteStore>)>,
+    fallback_store: Option<Arc<dyn crate::erased::ErasedByteStore>>,
+}
+
+impl std::fmt::Debug for CogStoreBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CogStoreBuilder")
+            .field("cache_bytes", &self.cache_bytes)
+            .field("raw_cache_bytes", &self.raw_cache_bytes)
+            .field("disk_cache", &self.disk_cache.is_some())
+            .field("allowlist", &self.allowlist)
+            .field("range_coalescing", &self.range_coalescing)
+            .field("custom_ca_pems", &self.custom_ca_pems.len())
+            .field("upstream_limiter", &self.upstream_limiter.is_some())
+            .field("working_mem", &self.working_mem.is_some())
+            .field(
+                "scheme_stores",
+                &self.scheme_stores.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(),
+            )
+            .field("fallback_store", &self.fallback_store.is_some())
+            .finish()
+    }
+}
+
+impl Clone for CogStoreBuilder {
+    fn clone(&self) -> Self {
+        Self {
+            cache_bytes: self.cache_bytes,
+            raw_cache_bytes: self.raw_cache_bytes,
+            disk_cache: self.disk_cache.clone(),
+            allowlist: self.allowlist.clone(),
+            range_coalescing: self.range_coalescing,
+            custom_ca_pems: self.custom_ca_pems.clone(),
+            upstream_limiter: self.upstream_limiter.clone(),
+            working_mem: self.working_mem.clone(),
+            scheme_stores: self.scheme_stores.clone(),
+            fallback_store: self.fallback_store.clone(),
+        }
+    }
 }
 
 impl Default for CogStoreBuilder {
@@ -201,6 +239,8 @@ impl CogStoreBuilder {
             custom_ca_pems: Vec::new(),
             upstream_limiter: None,
             working_mem: None,
+            scheme_stores: Vec::new(),
+            fallback_store: None,
         }
     }
 
@@ -256,6 +296,38 @@ impl CogStoreBuilder {
         self
     }
 
+    /// Register a custom [`crate::ByteStore`] for a URI scheme (e.g. `"mem"` or `"mycorp"`).
+    ///
+    /// URIs matching `<scheme>://...` are routed through `store` while inheriting this
+    /// `CogStore`'s allowlist, singleflight L1 decoded/raw block cache, coalescer, and disk cache.
+    /// Invalid scheme names are rejected with [`IoError::InvalidUri`].
+    pub fn register_scheme_store<S: crate::byte_store::ByteStore>(
+        self,
+        scheme: &str,
+        store: S,
+    ) -> Result<Self, IoError> {
+        self.register_erased_scheme_store(scheme, Arc::new(store))
+    }
+
+    /// Register an already-erased [`crate::ErasedByteStore`] for a URI scheme.
+    pub fn register_erased_scheme_store(
+        mut self,
+        scheme: &str,
+        store: Arc<dyn crate::erased::ErasedByteStore>,
+    ) -> Result<Self, IoError> {
+        let normalized = super::registry::normalize_custom_scheme(scheme)?;
+        self.scheme_stores.push((normalized, store));
+        Ok(self)
+    }
+
+    /// Route all URIs not matched by a registered scheme store through `store` while still
+    /// enforcing this [`CogStore`]'s [`crate::UrlAllowlist`], L1 decoded/raw block caches,
+    /// coalescer, and optional disk cache.
+    pub fn fallback_store<S: crate::byte_store::ByteStore>(mut self, store: S) -> Self {
+        self.fallback_store = Some(Arc::new(store));
+        self
+    }
+
     /// Construct the [`CogStore`] with the configured options.
     pub fn build(self) -> CogStore {
         let mut store = if let Some(pool) = self.upstream_limiter {
@@ -287,6 +359,14 @@ impl CogStoreBuilder {
                 }
             }
         }
+        if let Some(fb) = self.fallback_store
+            && let Some(inner) = Arc::get_mut(&mut store.inner)
+        {
+            inner.fallback_store = Some(fb);
+        }
+        for (scheme, scheme_store) in self.scheme_stores {
+            store.inner.scheme_stores.insert(scheme, scheme_store);
+        }
         store
     }
 }
@@ -295,6 +375,18 @@ impl CogStore {
     /// Return a [`CogStoreBuilder`] for configuring a store with named options.
     pub fn builder() -> CogStoreBuilder {
         CogStoreBuilder::new()
+    }
+
+    /// Convenience one-liner wrapping any [`crate::ByteStore`] (e.g. [`crate::MemoryByteStore`]
+    /// or a `#2721` middleware stack) as this store's catch-all backend with `cache_max_bytes`
+    /// of L1 decoded block cache while preserving [`crate::UrlAllowlist::from_env`].
+    pub fn from_byte_store<S: crate::byte_store::ByteStore>(
+        store: S,
+        cache_max_bytes: usize,
+    ) -> Self {
+        let mut builder = CogStoreBuilder::new().fallback_store(store);
+        builder.cache_bytes = cache_max_bytes;
+        builder.build()
     }
 }
 
@@ -442,6 +534,8 @@ impl CogStore {
                 dynamic_creds: Arc::new(crate::s3::DynamicCredsCache::default()),
                 gcs_token_cache: Arc::new(crate::cloud::GcsTokenCache::default()),
                 azure_token_cache: Arc::new(crate::cloud::AzureTokenCache::default()),
+                scheme_stores: DashMap::with_hasher(ahash::RandomState::new()),
+                fallback_store: None,
             }),
             cache,
             raw_cache,

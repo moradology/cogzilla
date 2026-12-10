@@ -1239,6 +1239,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         has_buffer: opts.buffer > 0.0,
         has_nodata_override: opts.nodata.is_some(),
         has_custom_colormap: opts.look.has_custom_colormap(),
+        has_custom_algorithm: false,
         has_color_formula: opts.look.color_formula.is_some(),
         return_mask: opts.return_mask,
         mosaic_mode: true,

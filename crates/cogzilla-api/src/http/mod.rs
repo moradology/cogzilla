@@ -17,6 +17,7 @@ mod band_request;
 mod cog;
 mod contours;
 mod coverages;
+mod custom_dataset;
 pub mod dataset;
 mod dispatch;
 mod format;
