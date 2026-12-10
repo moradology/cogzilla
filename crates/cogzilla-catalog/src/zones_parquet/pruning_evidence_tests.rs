@@ -4,7 +4,7 @@ use crate::parquet_fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
 use crate::parquet_fixture::writer::{
-    GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
     encode_wkb_bbox_polygon, encode_wkb_point, write_geoparquet,
 };
 use mini_parquet::{CompressionCodec, Encoding, Repetition};
@@ -184,12 +184,9 @@ async fn zonal_null_bbox_row_with_valid_wkb_is_not_pruned_1697() {
             ]),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        geometry_types: vec!["Point".into()],
-        bbox: None,
-        bbox_column: None,
-        ..GeoParquetV11Spec::default()
-    };
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Point"])
+        .without_bbox_column();
     let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
     let store = MemoryByteStore::new();
     store.insert("mem://zonal_null_bbox.parquet", bytes);
@@ -398,11 +395,9 @@ fn build_two_rg_large_zonal_geoparquet(
         bbox_rg0[2].max(bbox_rg1[2]),
         bbox_rg0[3].max(bbox_rg1[3]),
     ];
-    let geo = GeoParquetV11Spec {
-        geometry_types: vec!["Point".into()],
-        bbox: Some(file_bbox),
-        ..GeoParquetV11Spec::default()
-    };
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Point"])
+        .with_bbox(file_bbox);
     let opts = ParquetWriterOptions {
         compression: mini_parquet::CompressionCodec::Uncompressed,
         row_group_size: 1,

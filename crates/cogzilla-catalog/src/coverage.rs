@@ -137,7 +137,7 @@ pub(crate) fn walk_catalog_wkb(
         current_polygon: None,
         spherical_edges,
     };
-    let consumed = walk_wkb(wkb, true, &mut visitor)?;
+    let consumed = walk_wkb(wkb, mini_parquet::wkb::WkbValidation::AllowTrailingBytes, &mut visitor)?;
     if consumed != wkb.len() {
         return Err(WkbDecodeError::Malformed(format!(
             "trailing garbage in WKB geometry payload ({} unexpected byte(s))",

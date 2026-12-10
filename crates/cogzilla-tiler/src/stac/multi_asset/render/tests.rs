@@ -679,7 +679,7 @@ async fn render_mixed_raster_unscale_and_direct_lookup_custom_lut() {
     // (raw 5 -> red [255,0,0,255], unscaled 20 -> green [0,255,0,255])
     let lut = CustomColormapLookup::from_json(
         r#"{"5": [255, 0, 0, 255], "20": [0, 255, 0, 255]}"#,
-        cogzilla_kernel::colormap::JsonKind::Auto,
+        cogzilla_kernel::colormap::JsonKind::Discrete,
         cogzilla_kernel::ColormapKeys::Raw,
     )
     .unwrap()

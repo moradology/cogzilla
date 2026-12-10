@@ -17,7 +17,7 @@ use cogzilla_tiff::geotiff::{
     GeoTiffWriteOptions, try_write_geotiff_tiled_with_options,
 };
 use mini_parquet::writer::{
-    Column, ColumnData, GeoParquetV11Spec, Values, WriterOptions, encode_wkb_multipolygon,
+    Column, ColumnData, GeoParquetSpec, Values, WriterOptions, encode_wkb_multipolygon,
     encode_wkb_polygon, write_geoparquet,
 };
 use cogzilla_tiler::vector_grid::polygon_rings;
@@ -1173,14 +1173,12 @@ fn write_vector_features(
                 Column::new("bbox", ColumnData::Bbox(bboxes)),
                 Column::new("geometry", ColumnData::Binary(Values::Required(geoms))),
             ];
-            let geo = GeoParquetV11Spec {
-                primary_column: "geometry".into(),
-                geometry_types: vec!["Polygon".into(), "MultiPolygon".into()],
-                bbox: (!features.is_empty()).then_some(global_bb),
-                bbox_column: Some("bbox".into()),
-                ..GeoParquetV11Spec::default()
-    };
-            let bytes = write_geoparquet(&cols, &geo, WriterOptions::default())?;
+            let mut geo =
+                GeoParquetSpec::default().with_geometry_types(["Polygon", "MultiPolygon"]);
+            if !features.is_empty() {
+                geo = geo.with_bbox(global_bb);
+            }
+            let bytes = write_geoparquet(&cols, &geo, &WriterOptions::default())?;
             write_atomic(out_path, &bytes)
         }
         StitchOutputFormat::GeoJsonSeq => {

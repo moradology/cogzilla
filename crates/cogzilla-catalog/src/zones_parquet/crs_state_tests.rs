@@ -3,7 +3,7 @@ async fn zone_source_preserves_default_unknown_and_declared_geoparquet_crs_state
     use cogzilla_io::{IoError, MemoryByteStore};
     use mini_parquet::geoparquet::GeoCrsState;
     use crate::parquet_fixture::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
         write_geoparquet_with_raw_crs,
     };
     use crate::zones::{ZoneCrsInfo, ZoneSource};
@@ -13,11 +13,9 @@ async fn zone_source_preserves_default_unknown_and_declared_geoparquet_crs_state
             "geometry",
             WriteColumnData::Binary(vec![Some(encode_wkb_point(1.0, 2.0))]),
         )];
-        let geo = GeoParquetV11Spec {
-            geometry_types: vec!["Point".into()],
-            bbox_column: None,
-            ..GeoParquetV11Spec::default()
-    };
+        let geo = GeoParquetSpec::default()
+            .with_geometry_types(["Point"])
+            .without_bbox_column();
         write_geoparquet_with_raw_crs(&cols, &geo, crs, ParquetWriterOptions::default()).unwrap()
     };
 

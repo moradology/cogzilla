@@ -19,14 +19,9 @@ fn decode_manifest_rejects_invalid_epsg_width_or_height() {
             WriteColumnData::Binary(vec![Some(encode_wkb_bbox_polygon(bb))]),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        primary_column: "geometry".into(),
-        geometry_types: vec!["Polygon".into()],
-        bbox: Some(bb),
-        bbox_column: Some("bbox".into()),
-        crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
-        ..Default::default()
-    };
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Polygon"])
+        .with_bbox(bb);
     let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
     let err = decode_manifest_geoparquet(&bytes).unwrap_err();
     assert!(
@@ -136,14 +131,9 @@ fn load_manifest_jsonl_and_validator_reject_invalid_rows() {
 #[test]
 fn decode_manifest_geoparquet_rejects_bad_width_affine_and_missing_columns() {
     let bb = [-122.5, 37.7, -122.4, 37.8];
-    let geo = GeoParquetV11Spec {
-        primary_column: "geometry".into(),
-        geometry_types: vec!["Polygon".into()],
-        bbox: Some(bb),
-        bbox_column: Some("bbox".into()),
-        crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
-        ..Default::default()
-    };
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Polygon"])
+        .with_bbox(bb);
 
     // Missing 'affine' column
     let missing_affine = vec![

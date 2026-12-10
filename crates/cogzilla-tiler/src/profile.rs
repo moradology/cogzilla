@@ -654,6 +654,7 @@ pub fn estimate_ground_m_per_px(crs: &CrsModel, p2c: &Affine2D, width: u32, heig
         p2c.forward(cx + 1.0, cy),
         p2c.forward(cx, cy + 1.0),
     )
+    .unwrap_or(0.0)
 }
 
 /// Choose the coarsest COG overview IFD whose ground resolution stays `<= ds_m` (without aliasing).

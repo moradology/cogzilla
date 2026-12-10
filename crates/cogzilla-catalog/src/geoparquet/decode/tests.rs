@@ -123,7 +123,7 @@ fn make_meta(leaves: Vec<LeafColumn>) -> FileMetaData {
                 index: l.leaf_index(),
                 path: l.path().to_vec(),
                 pt: l.physical_type(),
-                logical: l.logical_type(),
+                logical: l.logical_type().cloned(),
                 converted: l.converted_type(),
             })
             .collect(),

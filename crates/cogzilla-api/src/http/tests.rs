@@ -104,11 +104,11 @@ fn a_pixel_selection_keeps_the_colour_maps_a_raster_or_a_request_brings() {
     let rgba = paint_selected_from_pq(values.clone(), 5, &grey, &pq, Some(&own)).unwrap();
     assert_eq!((&rgba[..8], &rgba[8..]), (&[10, 20, 30, 255, 40, 50, 60, 128][..], &[0u8; 12][..]));
 
-    let classes = CustomColormapLookup::from_json(r##"{"1": [1, 2, 3, 200], "300": "#ff0000"}"##, cogzilla_kernel::colormap::JsonKind::Auto, ColormapKeys::Raw).unwrap().unwrap();
+    let classes = CustomColormapLookup::from_json(r##"{"1": [1, 2, 3, 200], "300": "#ff0000"}"##, cogzilla_kernel::colormap::JsonKind::Discrete, ColormapKeys::Raw).unwrap().unwrap();
     let rgba = paint_selected_from_pq(values.clone(), 5, &grey, &pq, Some(&classes)).unwrap();
     assert_eq!((&rgba[..4], &rgba[4..16], &rgba[16..]), (&[1, 2, 3, 200][..], &[0u8; 12][..], &[255, 0, 0, 255][..]));
 
-    let spans = CustomColormapLookup::from_json("[[[0, 5], [9, 9, 9, 255]], [[5, 10], [7, 7, 7, 255]]]", cogzilla_kernel::colormap::JsonKind::Auto, ColormapKeys::Raw).unwrap().unwrap();
+    let spans = CustomColormapLookup::from_json("[[[0, 5], [9, 9, 9, 255]], [[5, 10], [7, 7, 7, 255]]]", cogzilla_kernel::colormap::JsonKind::Discrete, ColormapKeys::Raw).unwrap().unwrap();
     let rgba = paint_selected_from_pq(values, 5, &grey, &pq, Some(&spans)).unwrap();
     assert_eq!((&rgba[..12], &rgba[12..]), (&[9, 9, 9, 255, 9, 9, 9, 255, 7, 7, 7, 255][..], &[0u8; 8][..]));
 
@@ -195,7 +195,7 @@ fn a_pixel_selection_takes_a_colour_formula_before_the_colour_map() {
     let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
     assert_eq!(paint_selected_from_pq(selected(3, &[64.0, 0.0, 255.0]), 1, &rgb, &pq, None).unwrap(), [levels[64], 0, 255, 255]);
 
-    let classes = CustomColormapLookup::from_json(r#"{"64": [1, 2, 3, 255]}"#, cogzilla_kernel::colormap::JsonKind::Auto, ColormapKeys::Raw).unwrap().unwrap();
+    let classes = CustomColormapLookup::from_json(r#"{"64": [1, 2, 3, 255]}"#, cogzilla_kernel::colormap::JsonKind::Discrete, ColormapKeys::Raw).unwrap().unwrap();
     let rgba = paint_selected_from_pq(selected(1, &[64.0]), 1, &single((0.0, 255.0), ColormapName::Grayscale), &pq, Some(&classes)).unwrap();
     let mut px = [[1u8, 2, 3, 255]];
     formula.apply_rgba(&mut px, cogzilla_kernel::color_formula::Transparent::Skip);
@@ -369,7 +369,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert_eq!(default_rescale_for_dtype(T::Int16, true), (-32768.0, 32767.0));
     assert_eq!(aspect_preserving_dims([0.0, 0.0, 2.0, 1.0], 512), (512, 256));
     assert_eq!(aspect_preserving_dims([0.0, 0.0, 1.0, 4.0], 512), (128, 512));
-    let hex_lut = CustomColormap::from_json(r##"{"0":"#112233","255":"#ff000080"}"##, cogzilla_kernel::colormap::JsonKind::Auto).unwrap();
+    let hex_lut = CustomColormap::from_json(r##"{"0":"#112233","255":"#ff000080"}"##, cogzilla_kernel::colormap::JsonKind::Discrete).unwrap();
     assert_eq!((hex_lut.color_at(0.0), hex_lut.color_at(255.0)), ([0x11, 0x22, 0x33, 0xff], [0xff, 0x00, 0x00, 0x80]));
 
     let pq_nd = parse_query(Some("nodata=nan&rescale=[0,%201000]&algorithm_params=%7B%22z_exaggeration%22:2.5%7D"));

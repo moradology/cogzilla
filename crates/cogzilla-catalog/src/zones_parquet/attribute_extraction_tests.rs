@@ -5,7 +5,7 @@ use super::*;
 use cogzilla_io::MemoryByteStore;
 use mini_parquet::CompressionCodec;
 use crate::parquet_fixture::writer::{
-    GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
+    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
     write_geoparquet,
 };
 
@@ -160,11 +160,9 @@ async fn extracts_null_values_in_optional_columns() {
             ]),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        geometry_types: vec!["Point".into()],
-        bbox_column: None,
-        ..GeoParquetV11Spec::default()
-    };
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Point"])
+        .without_bbox_column();
     let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
     let store = MemoryByteStore::new();
     store.insert("mem://nulls.parquet", bytes);

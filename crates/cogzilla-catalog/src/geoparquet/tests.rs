@@ -2021,7 +2021,7 @@ async fn unknown_rg_stats_and_unknown_partition_bounds_never_false_prune_1697() 
 #[tokio::test]
 async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697() {
     use crate::parquet_fixture::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
     };
 
     let cols = [
@@ -2048,12 +2048,9 @@ async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697()
             ]),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        geometry_types: vec!["Polygon".into()],
-        bbox: None,
-        bbox_column: None,
-        ..GeoParquetV11Spec::default()
-    };
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Polygon"])
+        .without_bbox_column();
     let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
@@ -2084,7 +2081,7 @@ async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697()
 #[tokio::test]
 async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_error_1697() {
     use crate::parquet_fixture::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
     };
 
     let wkb_point = encode_wkb_point_le(-100.0, -20.0);
@@ -2118,12 +2115,7 @@ async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_er
             ]),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        geometry_types: vec![],
-        bbox: None,
-        bbox_column: None,
-        ..GeoParquetV11Spec::default()
-    };
+    let geo = GeoParquetSpec::default().without_bbox_column();
     let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
@@ -2223,7 +2215,7 @@ async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_er
 #[tokio::test]
 async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_null_bbox_sibling() {
     use crate::parquet_fixture::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
     };
 
     // Underlying Parquet file: row 0 has distant bbox [100..110, 10..20], row 1 has NULL bbox +
@@ -2255,11 +2247,7 @@ async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_n
             ]),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        bbox: None,
-        bbox_column: None,
-        ..GeoParquetV11Spec::default()
-    };
+    let geo = GeoParquetSpec::default().without_bbox_column();
     let pq_bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
 
     let tmp_root = std::env::temp_dir().join(format!(
@@ -2549,7 +2537,7 @@ async fn parquet_nan_bbox_row_beside_distant_finite_bbox_is_not_pruned() {
 #[tokio::test]
 async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_errors() {
     use crate::parquet_fixture::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
     };
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
@@ -2589,7 +2577,7 @@ async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_er
     ];
     let bytes_trunc = write_geoparquet(
         &cols_trunc,
-        &GeoParquetV11Spec::default(),
+        &GeoParquetSpec::default(),
         ParquetWriterOptions::default(),
     )
     .unwrap();
@@ -2645,7 +2633,7 @@ async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_er
     ];
     let bytes_trailing = write_geoparquet(
         &cols_trailing,
-        &GeoParquetV11Spec::default(),
+        &GeoParquetSpec::default(),
         ParquetWriterOptions::default(),
     )
     .unwrap();
@@ -2809,7 +2797,7 @@ impl ByteStore for VersionedMemoryByteStore {
 
 fn build_large_geoparquet_outside_tail(bbox: [f64; 4], tag: &str, pad_byte: u8) -> Vec<u8> {
     use crate::parquet_fixture::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
     };
 
     // Place a 96 KiB uncompressed payload column AFTER row 0's bbox/href/id columns so the
@@ -2823,10 +2811,7 @@ fn build_large_geoparquet_outside_tail(bbox: [f64; 4], tag: &str, pad_byte: u8) 
         WriteColumn::required("href", WriteColumnData::Utf8(vec![Some(href)])),
         WriteColumn::required("pad", WriteColumnData::Binary(vec![Some(pad)])),
     ];
-    let geo = GeoParquetV11Spec {
-        bbox: Some(bbox),
-        ..GeoParquetV11Spec::default()
-    };
+    let geo = GeoParquetSpec::default().with_bbox(bbox);
     let opts = ParquetWriterOptions {
         compression: CompressionCodec::Uncompressed,
         ..ParquetWriterOptions::default()

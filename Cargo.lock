@@ -444,11 +444,7 @@ dependencies = [
 [[package]]
 name = "blosc-decode"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/blosc-decode.git?branch=main#8e8d5aea41c804717f4749167e228aa103230524"
-dependencies = [
- "flate2",
- "ruzstd",
-]
+source = "git+ssh://git@github.com/moradology/blosc-decode.git?branch=main#ed091e0d3b25cbf4836931fe7829f7f42241c543"
 
 [[package]]
 name = "borsh"
@@ -653,7 +649,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cmaps"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#120a668852abfd646ceca2fadad689b2fd56b2e1"
+source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#a9779107f43a6e1884898002982a0b74c2253941"
 dependencies = [
  "serde_json",
 ]
@@ -677,7 +673,7 @@ dependencies = [
 [[package]]
 name = "cog-header"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/cog-header.git?branch=main#7036056f5aa9d3970f9de29938d548b6227c9462"
+source = "git+ssh://git@github.com/moradology/cog-header.git?branch=main#b5743253cf56a12edd180dbdd6e5c81462c471e0"
 dependencies = [
  "libm",
  "thiserror 2.0.21",
@@ -1459,7 +1455,7 @@ dependencies = [
 [[package]]
 name = "exactcover"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#9b92308c96c6bf18b40b1a3118e4cc35008550ce"
+source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#b4f703f770ee791b72d5d798e41a141528b16a00"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -2179,7 +2175,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 [[package]]
 name = "isoline"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#f73bd2cd234479d805f4bde3e4d10c70fe775021"
+source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#b063093ef30fd3eb77bf70a5297244f7fdb19122"
 
 [[package]]
 name = "itertools"
@@ -2768,7 +2764,7 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 [[package]]
 name = "mini-parquet"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/mini-parquet.git?branch=main#0828802d7bf770fbba65e7b6e9331c9759d59260"
+source = "git+ssh://git@github.com/moradology/mini-parquet.git?branch=main#ce3c8c127ae5a6f1ed1345b7b39f412e8dc6f199"
 dependencies = [
  "brotli",
  "flate2",
@@ -3303,7 +3299,7 @@ dependencies = [
 [[package]]
 name = "pure-proj"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/pure-proj.git?branch=main#af82b52e55a098e9af515e1ab1f2c83f4f64b316"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?branch=main#5b1aa55a521536fe06de69b18cecf81cc82ae37c"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -3558,7 +3554,7 @@ checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
 [[package]]
 name = "rastermath"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/rastermath.git?branch=main#798c5c1d8f7f1620d85f1006227dddad96e1a017"
+source = "git+ssh://git@github.com/moradology/rastermath.git?branch=main#00fbd9cf3ec54e68f10347ff8bd82e6205cce5b4"
 
 [[package]]
 name = "rav1e"
@@ -3807,9 +3803,6 @@ name = "ruzstd"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
-dependencies = [
- "twox-hash",
-]
 
 [[package]]
 name = "ryu"
@@ -4238,7 +4231,7 @@ dependencies = [
 [[package]]
 name = "tiff-predictor"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/tiff-predictor.git?branch=main#ae325c6d48b8234c1d19dae04e2558483a78dc83"
+source = "git+ssh://git@github.com/moradology/tiff-predictor.git?branch=main#77cd3be95d62e16553bb48dc5ed7ccf0bd06d2b3"
 
 [[package]]
 name = "time"
@@ -5311,7 +5304,7 @@ dependencies = [
 [[package]]
 name = "zarr-virtual"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/zarr-virtual.git?branch=main#54368b900cc94226eefd8c2936f6fcc42916042c"
+source = "git+ssh://git@github.com/moradology/zarr-virtual.git?branch=main#1ab846bc27dae603be6b9ad8024643f46e3f4969"
 dependencies = [
  "base64 0.22.1",
  "bytes",

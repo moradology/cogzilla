@@ -5,7 +5,7 @@ use super::*;
 use cogzilla_io::MemoryByteStore;
 use mini_parquet::CompressionCodec;
 use crate::parquet_fixture::writer::{
-    GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
+    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
     write_geoparquet,
 };
 
@@ -93,21 +93,17 @@ async fn geoparquet_extracts_declared_epsg_crs() {
         "geometry",
         WriteColumnData::Binary(vec![Some(encode_wkb_point(500_000.0, 4_500_000.0))]),
     )];
-    let geo = GeoParquetV11Spec {
-        geometry_types: vec!["Point".into()],
-        bbox_column: None,
-        crs: mini_parquet::geoparquet::GeoCrsState::Declared(
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Point"])
+        .without_bbox_column()
+        .with_crs(mini_parquet::geoparquet::GeoCrsState::Declared(
             mini_parquet::geoparquet::GeoCrs::from_json(&serde_json::json!({
                 "type": "ProjectedCRS",
                 "name": "WGS 84 / UTM zone 33N",
-                "id": { "authority": "EPSG", "code": 32633
-        ..Default::default()
-    }
+                "id": { "authority": "EPSG", "code": 32633 }
             }))
             .unwrap(),
-        ),
-        ..GeoParquetV11Spec::default()
-    };
+        ));
     let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
     let store = MemoryByteStore::new();
     store.insert("mem://epsg32633.parquet", bytes);

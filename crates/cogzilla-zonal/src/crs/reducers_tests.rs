@@ -162,7 +162,7 @@ fn q1_q2_q3_zero_cov_categorical_and_point_line_semantics() {
         |x, y| Some((x, y)),
     )
     .unwrap();
-    let projected = pm.project(&grid).unwrap();
+    let projected = pm.project(&grid);
     let zone = ZonalGeom::new(projected, GroundMapping::Crs(&utm), Coverage::DEFAULT_MAX_CELLS)
         .unwrap();
     let w = zone.window();

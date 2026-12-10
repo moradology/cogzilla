@@ -782,7 +782,7 @@ impl CurvilinearGrid2D {
             }
         };
         let [p00, p10, p01, _] = self.view().corners(ix, iy);
-        crs.ground_resolution_m(p00.into(), p10.into(), p01.into())
+        crs.ground_resolution_m(p00.into(), p10.into(), p01.into()).unwrap_or(0.0)
     }
 }
 

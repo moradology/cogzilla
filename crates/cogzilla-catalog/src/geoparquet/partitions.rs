@@ -976,7 +976,7 @@ pub(super) fn union_partition_bounds(parts: &[PartitionSource]) -> SpatialBoundE
         } else {
             p.bbox_wgs84
         };
-        acc = acc.merge(ev);
+        acc = acc.merge_geographic(ev);
     }
     acc
 }

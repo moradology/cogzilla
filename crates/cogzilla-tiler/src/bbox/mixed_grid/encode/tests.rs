@@ -383,7 +383,7 @@ fn encode_visual_rgba_single_custom_lut_color_formula_dem_and_terrain() {
     // CustomColormapLookup + ColorFormula (post-render branch)
     let lut = CustomColormapLookup::from_json(
         r#"{"0":[10,20,30,255],"255":[200,100,50,255]}"#,
-        cogzilla_kernel::colormap::JsonKind::Auto,
+        cogzilla_kernel::colormap::JsonKind::Discrete,
         cogzilla_kernel::ColormapKeys::Rescaled,
     )
     .unwrap()

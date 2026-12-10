@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use mini_parquet::writer::{
-    Column, ColumnData, GeoParquetV11Spec, Values, WriterOptions, encode_wkb_bbox_polygon,
+    Column, ColumnData, GeoParquetSpec, Values, WriterOptions, encode_wkb_bbox_polygon,
     write_geoparquet,
 };
 use mini_parquet::{DecodeOptions, ParquetFile, Unbounded};
@@ -156,15 +156,12 @@ pub fn encode_manifest_geoparquet(patches: &[ManifestPatch]) -> Result<Vec<u8>, 
         Column::new("timestamp", ColumnData::Utf8(Values::Optional(timestamps))),
     ];
 
-    let geo = GeoParquetV11Spec {
-        primary_column: "geometry".into(),
-        geometry_types: vec!["Polygon".into()],
-        bbox: (!patches.is_empty()).then_some(global_bbox),
-        bbox_column: Some("bbox".into()),
-        ..GeoParquetV11Spec::default()
-    };
+    let mut geo = GeoParquetSpec::default().with_geometry_types(["Polygon"]);
+    if !patches.is_empty() {
+        geo = geo.with_bbox(global_bbox);
+    }
 
-    write_geoparquet(&cols, &geo, WriterOptions::default()).map_err(MlError::Parquet)
+    write_geoparquet(&cols, &geo, &WriterOptions::default()).map_err(MlError::Parquet)
 }
 
 /// Read a manifest from `.parquet` (GeoParquet v1.1) or `.jsonl`.

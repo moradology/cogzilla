@@ -82,7 +82,7 @@ pub fn resolve_cog_rpc(
     let Some(ref rpc_coeffs) = cog.index.rpc else {
         return Ok(None);
     };
-    let Some(model) = RpcModel::new((**rpc_coeffs).clone()) else {
+    let Ok(model) = RpcModel::new((**rpc_coeffs).clone()) else {
         return Err(TilerError::BadRequest(
             "dataset RPC coefficients are degenerate or singular".into(),
         ));

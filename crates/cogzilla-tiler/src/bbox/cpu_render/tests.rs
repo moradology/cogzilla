@@ -468,7 +468,7 @@ fn render_cpu_rgba_single_band_custom_lut_color_formula_and_continuous_alpha() {
     // 4. CustomColormapLookup + ColorFormula (post-render path since cf_single_lut is None)
     let custom_lut = CustomColormapLookup::from_json(
         r#"{"0":[10,20,30,255],"255":[200,100,50,255]}"#,
-        cogzilla_kernel::colormap::JsonKind::Auto,
+        cogzilla_kernel::colormap::JsonKind::Discrete,
         cogzilla_kernel::ColormapKeys::Rescaled,
     )
     .unwrap()

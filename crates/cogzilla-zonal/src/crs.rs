@@ -502,20 +502,20 @@ pub fn project_mask_to_grid(
             let ec = ec_grid(&grid.pixel_to_crs, grid.width, grid.height, is_geo)?;
             let is_wgs84_geo = crs.is_wgs84_degrees();
             if is_geo && is_wgs84_geo {
-                pm.project(&ec)
+                Ok(pm.project(&ec))
             } else {
-                pm.project_with(&ec, |lon, lat| {
+                Ok(pm.project_with(&ec, |lon, lat| {
                     Some(lonlat_to_dataset_crs(crs, is_geo, is_wgs84_geo, 0.0, lon, lat))
-                })
+                }))
             }
         }
         Some(poly) => {
             let identity = Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 };
             let ec = ec_grid(&identity, grid.width, grid.height, false)?;
-            pm.project_with(&ec, |lon, lat| {
+            Ok(pm.project_with(&ec, |lon, lat| {
                 let (sx, sy) = crs.from_lonlat_deg(lon, lat);
                 Some(poly.crs_to_pixel(sx, sy))
-            })
+            }))
         }
     }
 }
@@ -874,12 +874,17 @@ fn burn_with(
         burner = burner.max_bytes(n);
     }
     if !same_crs(source_crs, target_crs) {
-        burner = burner.reproject(&reproject);
+        let mut burner = burner.reproject(reproject);
+        for feat in features {
+            burner.push(&feat?.into_core())?;
+        }
+        Ok(burner.finish()?.into())
+    } else {
+        for feat in features {
+            burner.push(&feat?.into_core())?;
+        }
+        Ok(burner.finish()?.into())
     }
-    for feat in features {
-        burner.push(&feat?.into_core())?;
-    }
-    Ok(burner.finish()?.into())
 }
 
 /// Burn a slice of [`ZoneFeature`] geometries (in `source_crs`) onto a target raster grid
@@ -947,8 +952,7 @@ fn exact_grid_stats<T: exactcover::Sample>(
         return Ok(serde_json::Value::Object(out));
     };
     let core = opts.zonal_core();
-    let bands: Vec<exactcover::Band<'_, T>> =
-        planes.iter().map(|&(name, _, data)| exactcover::Band { name, data }).collect();
+    let bands: Vec<&[T]> = planes.iter().map(|&(_, _, data)| data).collect();
     let stats = match grid_crs {
         None => exactcover::zonal_stats(&grid, pm, &bands, &core, None)?,
         Some(crs) => {

@@ -284,7 +284,7 @@ pub fn colormap_json_kind(linear: bool, space: cogzilla_kernel::ColormapSpace) -
     if linear {
         cogzilla_kernel::colormap::JsonKind::Linear(space)
     } else {
-        cogzilla_kernel::colormap::JsonKind::Auto
+        cogzilla_kernel::colormap::JsonKind::Discrete
     }
 }
 

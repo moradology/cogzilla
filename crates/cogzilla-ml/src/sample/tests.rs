@@ -1,7 +1,7 @@
 use super::*;
 use cogzilla_tiler::MemoryByteStore;
 use cogzilla_catalog::parquet_fixture::writer::{
-    GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
     encode_wkb_bbox_polygon, write_geoparquet,
 };
 
@@ -47,14 +47,10 @@ fn two_scene_catalog(bb_clear: [f64; 4], bb_cloudy: [f64; 4]) -> Vec<u8> {
             ]),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        primary_column: "geometry".into(),
-        geometry_types: vec!["Polygon".into()],
-        bbox: union_bbox([bb_clear, bb_cloudy].into_iter()).unwrap().map(catalog_envelope),
-        bbox_column: Some("bbox".into()),
-        crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
-        ..Default::default()
-    };
+    let mut geo = GeoParquetSpec::default().with_geometry_types(["Polygon"]);
+    if let Some(bb) = union_bbox([bb_clear, bb_cloudy].into_iter()).unwrap().map(catalog_envelope) {
+        geo = geo.with_bbox(bb);
+    }
     write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap()
 }
 

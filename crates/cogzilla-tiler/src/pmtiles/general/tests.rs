@@ -185,7 +185,7 @@ fn terrain_single_band_rgba_lut_custom_cmap_and_color_formula() {
     // Custom colormap + ColorFormula
     let custom = CustomColormapLookup::from_json(
         r#"[[[0,25],[10,20,30,255]],[[25,75],[100,150,200,255]],[[75,150],[240,240,240,255]]]"#,
-        cogzilla_kernel::colormap::JsonKind::Auto,
+        cogzilla_kernel::colormap::JsonKind::Discrete,
         cogzilla_kernel::ColormapKeys::Raw,
     )
     .unwrap()
@@ -661,7 +661,7 @@ fn raster_rgb_single_multiband_alpha_and_error_paths() {
     // 3. Single band -> RawRgba with custom colormap, continuous alpha, and color formula
     let custom = CustomColormapLookup::from_json(
         r#"[[[0,255],[100,100,100,255]]]"#,
-        cogzilla_kernel::colormap::JsonKind::Auto,
+        cogzilla_kernel::colormap::JsonKind::Discrete,
         cogzilla_kernel::ColormapKeys::Raw,
     )
     .unwrap()

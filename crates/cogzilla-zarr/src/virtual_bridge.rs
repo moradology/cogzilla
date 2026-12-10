@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use zarr_virtual as zv;
-use zv::{ErrorKind, GetOptions, GetRange, GetResult, Origin, Store as _, StoreFuture};
+use zv::{ErrorKind, GetOptions, GetRange, GetResult, Origin, Store as _};
 
 use crate::store::{BoxFuture, ChunkLocation, VirtualChunkResolver, ZarrStore};
 use crate::virtual_store::ChunkTarget;
@@ -382,82 +382,72 @@ where
     P: std::ops::Deref + zv::MaybeSend + zv::MaybeSync,
     P::Target: ZarrStore,
 {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
-        Box::pin(async move {
-            let res = self
-                .read(key, opts)
-                .await
-                .map_err(|e| to_virtual_error(key, e))?;
-            if let Some(r) = &res {
-                check_max_bytes(key, &r.bytes, opts.max_bytes)?;
-            }
-            Ok(res)
-        })
+    async fn get(&self, key: &str, opts: GetOptions<'_>) -> Result<Option<GetResult>, zv::Error> {
+        let res = self
+            .read(key, opts)
+            .await
+            .map_err(|e| to_virtual_error(key, e))?;
+        if let Some(r) = &res {
+            check_max_bytes(key, &r.bytes, opts.max_bytes)?;
+        }
+        Ok(res)
     }
 
     fn origin(&self) -> Origin {
         origin_of(self.0.is_remote_store())
     }
 
-    fn get_ranges<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [zv::ByteRange],
-        opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
-        Box::pin(async move {
-            let pairs: Vec<(u64, u64)> = ranges.iter().map(|r| (r.offset(), r.len())).collect();
-            let parts = self
-                .0
-                .get_ranges_for_key_validated(key, &pairs, opts.if_match)
-                .await
-                .map_err(|e| to_virtual_error(key, e))?;
-            Ok(all_present(parts))
-        })
+    async fn get_ranges(
+        &self,
+        key: &str,
+        ranges: &[zv::ByteRange],
+        opts: GetOptions<'_>,
+    ) -> Result<Option<Vec<Bytes>>, zv::Error> {
+        let pairs: Vec<(u64, u64)> = ranges.iter().map(|r| (r.offset(), r.len())).collect();
+        let parts = self
+            .0
+            .get_ranges_for_key_validated(key, &pairs, opts.if_match)
+            .await
+            .map_err(|e| to_virtual_error(key, e))?;
+        Ok(all_present(parts))
     }
 
-    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
-        Box::pin(async move {
-            self.0
-                .list_dir(prefix)
-                .await
-                .map_err(|e| to_virtual_error(prefix, e))
-        })
+    async fn list_dir(&self, prefix: &str) -> Result<Option<Vec<String>>, zv::Error> {
+        self.0
+            .list_dir(prefix)
+            .await
+            .map_err(|e| to_virtual_error(prefix, e))
     }
 
-    fn get_external<'a>(
-        &'a self,
-        uri: &'a zv::AuthorizedUri,
-        opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<GetResult>> {
-        Box::pin(async move {
-            let key = uri.as_str();
-            let res = self
-                .read_external(key, opts)
-                .await
-                .map_err(|e| to_virtual_error(key, e))?;
-            if let Some(r) = &res {
-                check_max_bytes(key, &r.bytes, opts.max_bytes)?;
-            }
-            Ok(res)
-        })
+    async fn get_external(
+        &self,
+        uri: &zv::AuthorizedUri,
+        opts: GetOptions<'_>,
+    ) -> Result<Option<GetResult>, zv::Error> {
+        let key = uri.as_str();
+        let res = self
+            .read_external(key, opts)
+            .await
+            .map_err(|e| to_virtual_error(key, e))?;
+        if let Some(r) = &res {
+            check_max_bytes(key, &r.bytes, opts.max_bytes)?;
+        }
+        Ok(res)
     }
 
-    fn get_external_ranges<'a>(
-        &'a self,
-        uri: &'a zv::AuthorizedUri,
-        ranges: &'a [zv::ByteRange],
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
-        Box::pin(async move {
-            let key = uri.as_str();
-            let pairs: Vec<(u64, u64)> = ranges.iter().map(|r| (r.offset(), r.len())).collect();
-            let parts = self
-                .0
-                .get_external_ranges(key, &pairs)
-                .await
-                .map_err(|e| to_virtual_error(key, e))?;
-            Ok(all_present(parts))
-        })
+    async fn get_external_ranges(
+        &self,
+        uri: &zv::AuthorizedUri,
+        ranges: &[zv::ByteRange],
+    ) -> Result<Option<Vec<Bytes>>, zv::Error> {
+        let key = uri.as_str();
+        let pairs: Vec<(u64, u64)> = ranges.iter().map(|r| (r.offset(), r.len())).collect();
+        let parts = self
+            .0
+            .get_external_ranges(key, &pairs)
+            .await
+            .map_err(|e| to_virtual_error(key, e))?;
+        Ok(all_present(parts))
     }
 }
 
@@ -474,41 +464,39 @@ where
     P: std::ops::Deref + zv::MaybeSend + zv::MaybeSync,
     P::Target: ZarrStore,
 {
-    fn get<'a>(&'a self, key: &'a str, opts: GetOptions<'a>) -> StoreFuture<'a, Option<GetResult>> {
-        self.0.get(key, opts)
+    async fn get(&self, key: &str, opts: GetOptions<'_>) -> Result<Option<GetResult>, zv::Error> {
+        self.0.get(key, opts).await
     }
 
     fn origin(&self) -> Origin {
         self.0.origin()
     }
 
-    fn get_ranges<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [zv::ByteRange],
-        opts: GetOptions<'a>,
-    ) -> StoreFuture<'a, Option<Vec<Bytes>>> {
-        self.0.get_ranges(key, ranges, opts)
+    async fn get_ranges(
+        &self,
+        key: &str,
+        ranges: &[zv::ByteRange],
+        opts: GetOptions<'_>,
+    ) -> Result<Option<Vec<Bytes>>, zv::Error> {
+        self.0.get_ranges(key, ranges, opts).await
     }
 
-    fn list_dir<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Option<Vec<String>>> {
-        Box::pin(async move {
-            let dir = format!("{}/", prefix.trim_end_matches('/'));
-            let listed = self
-                .0
-                .0
-                .list_prefix_objects(&dir, MAX_REF_LISTING)
-                .await
-                .map_err(|e| to_virtual_error(prefix, e))?;
-            Ok(listed.map(|names| {
-                let children: std::collections::BTreeSet<String> = names
-                    .iter()
-                    .filter_map(|n| n.split('/').next().filter(|c| !c.is_empty()))
-                    .map(str::to_string)
-                    .collect();
-                children.into_iter().collect()
-            }))
-        })
+    async fn list_dir(&self, prefix: &str) -> Result<Option<Vec<String>>, zv::Error> {
+        let dir = format!("{}/", prefix.trim_end_matches('/'));
+        let listed = self
+            .0
+            .0
+            .list_prefix_objects(&dir, MAX_REF_LISTING)
+            .await
+            .map_err(|e| to_virtual_error(prefix, e))?;
+        Ok(listed.map(|names| {
+            let children: std::collections::BTreeSet<String> = names
+                .iter()
+                .filter_map(|n| n.split('/').next().filter(|c| !c.is_empty()))
+                .map(str::to_string)
+                .collect();
+            children.into_iter().collect()
+        }))
     }
 }
 
@@ -518,8 +506,8 @@ where
 
 fn from_virtual_location(loc: zv::ChunkLocation) -> Option<ChunkLocation> {
     Some(match loc {
-        zv::ChunkLocation::Inline(b) => ChunkLocation::Inline(b.to_vec()),
-        zv::ChunkLocation::Store { key, range: None } => ChunkLocation::StoreKey(key),
+        zv::ChunkLocation::Inline(b) => ChunkLocation::Inline(Vec::from(b)),
+        zv::ChunkLocation::Store { key, range: None } => ChunkLocation::StoreKey(key.to_string()),
         zv::ChunkLocation::Store {
             key,
             range: Some(r),
@@ -543,13 +531,13 @@ fn from_virtual_location(loc: zv::ChunkLocation) -> Option<ChunkLocation> {
 
 fn chunk_target(loc: zv::ChunkLocation) -> Option<ChunkTarget> {
     Some(match loc {
-        zv::ChunkLocation::Inline(b) => ChunkTarget::Inline(b.to_vec()),
-        zv::ChunkLocation::Store { key, range: None } => ChunkTarget::StoreKey(key),
+        zv::ChunkLocation::Inline(b) => ChunkTarget::Inline(Vec::from(b)),
+        zv::ChunkLocation::Store { key, range: None } => ChunkTarget::StoreKey(key.to_string()),
         zv::ChunkLocation::Store {
             key,
             range: Some(r),
         } => ChunkTarget::StoreByteRange {
-            key,
+            key: key.to_string(),
             offset: r.offset(),
             length: r.len(),
         },
@@ -687,9 +675,10 @@ where
         keys: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<Option<ChunkLocation>>, ZarrError>> {
         Box::pin(async move {
+            let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
             Ok(self
                 .zv
-                .resolve_many(keys)
+                .resolve_many(&key_refs)
                 .await?
                 .into_iter()
                 .map(|loc| loc.and_then(from_virtual_location))

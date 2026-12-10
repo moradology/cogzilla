@@ -1017,7 +1017,7 @@ fn paint_selected_renders_gray_rgb_rescales_custom_lut_and_formula() {
     // Custom colormap lookup on 1-band Gray.
     let custom = CustomColormapLookup::from_json(
         r#"{"0":[10,20,30,255],"10":[40,50,60,255]}"#,
-        cogzilla_kernel::colormap::JsonKind::Auto,
+        cogzilla_kernel::colormap::JsonKind::Discrete,
         cogzilla_kernel::ColormapKeys::Raw,
     )
     .unwrap()

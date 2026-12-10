@@ -413,7 +413,7 @@ impl GtgHeader {
             false,
             |g, win, bands, mut planes| {
                 let (w, n, sx, sy, wd, ht, pip) = Self::geometry(g, win);
-                let lattice = GridLattice::new(w, n, sx, sy, wd, ht, pip)?;
+                let lattice = GridLattice::new(w, n, sx, sy, wd, ht, pip).ok()?;
                 match bands {
                     Bands::Angular { lat, lon, lat_k, lon_k } => {
                         let dlat = std::mem::take(&mut planes[lat]).into_iter().map(|v| v * lat_k).collect();
@@ -443,7 +443,7 @@ impl GtgHeader {
             |g, win, bands, mut planes| {
                 let (w, n, sx, sy, wd, ht, pip) = Self::geometry(g, win);
                 let Bands::Geoid { band } = bands else { return None };
-                let lattice = GridLattice::new(w, n, sx, sy, wd, ht, pip)?;
+                let lattice = GridLattice::new(w, n, sx, sy, wd, ht, pip).ok()?;
                 GeoidGrid::new(lattice, std::mem::take(&mut planes[band])).ok().map(|gg| (sx * sy, gg))
             },
             |(cell, _)| *cell,

@@ -527,7 +527,7 @@ impl ZarrGeo {
             self.pixel_to_crs(cx, cy),
             self.pixel_to_crs(cx + 1.0, cy),
             self.pixel_to_crs(cx, cy + 1.0),
-        )
+        ).unwrap_or(0.0)
     }
 
     /// Outer WGS84 geographic bounding box `[min_lon, min_lat, max_lon, max_lat]`.

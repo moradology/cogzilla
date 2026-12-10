@@ -28,7 +28,7 @@ use cogzilla_tiff::geotiff::{
     GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
 };
 use cogzilla_catalog::parquet_fixture::writer::{
-    GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
+    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
     write_geoparquet,
 };
 use mini_parquet::ParquetFile;
@@ -134,14 +134,9 @@ fn build_synthetic_labels_geoparquet(origin_x: f64, origin_y: f64) -> Vec<u8> {
         WriteColumn::required("bbox", WriteColumnData::BboxStruct(vec![bb])),
         WriteColumn::required("geometry", WriteColumnData::Binary(vec![Some(wkb)])),
     ];
-    let geo = GeoParquetV11Spec {
-        primary_column: "geometry".into(),
-        geometry_types: vec!["Polygon".into()],
-        bbox: Some(bb),
-        bbox_column: Some("bbox".into()),
-        crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
-            ..Default::default()
-    };
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Polygon"])
+        .with_bbox(bb);
     write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap()
 }
 

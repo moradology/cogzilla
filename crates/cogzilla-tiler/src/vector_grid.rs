@@ -129,7 +129,7 @@ impl ContourGrid {
     /// [`DEFAULT_MAX_CONTOUR_VERTICES`].
     pub fn contours(&self, levels: &[f64], max_vertices: usize) -> Result<Vec<Contour>, String> {
         self.node_grid()?
-            .contours(levels, limits(max_vertices))
+            .contours_with_limits(levels, limits(max_vertices))
             .map_err(|e| e.to_string())
     }
 
@@ -137,7 +137,7 @@ impl ContourGrid {
     /// uses [`DEFAULT_MAX_CONTOUR_VERTICES`].
     pub fn isobands(&self, breaks: &[f64], max_vertices: usize) -> Result<Vec<Isoband>, String> {
         self.node_grid()?
-            .isobands(breaks, limits(max_vertices))
+            .isobands_with_limits(breaks, limits(max_vertices))
             .map_err(|e| e.to_string())
     }
 
@@ -156,7 +156,7 @@ impl ContourGrid {
         };
         CellGrid::new(bbox, self.width, self.height, self.values.as_slice())
             .map_err(|e| e.to_string())?
-            .polygonize(limits(max_vertices))
+            .polygonize_with_limits(limits(max_vertices))
             .map_err(|e| e.to_string())
     }
 

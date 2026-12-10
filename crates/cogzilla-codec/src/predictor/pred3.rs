@@ -990,7 +990,7 @@ fn encode_predictor3_le(
         .map_err(|e| CodecError::Unsupported(format!("encode_predictor3: {e}")))?;
     // One scanline of scratch, reused across rows by the encoder.
     let mut scratch = vec![0u8; tiff_predictor::predictor3::scratch_len(layout, width)];
-    tiff_predictor::predictor3::encode_chunky_in_place(buf, layout, width, &mut scratch)
+    tiff_predictor::predictor3::encode_chunky_in_place(buf, layout, width, tiff_predictor::ByteOrder::Little, &mut scratch)
         .map_err(|e| CodecError::Unsupported(format!("encode_predictor3: {e}")))
 }
 

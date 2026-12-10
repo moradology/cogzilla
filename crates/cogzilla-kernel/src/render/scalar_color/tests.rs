@@ -3,7 +3,7 @@ use crate::colormap::{ColormapKeys, ColormapSpace, CustomColormap, JsonKind};
 
 /// Parse a TiTiler JSON colormap (`{}` / `[]` excluded).
 fn json_cmap(json: &str, keys: ColormapKeys) -> CustomColormapLookup {
-    CustomColormapLookup::from_json(json, JsonKind::Auto, keys)
+    CustomColormapLookup::from_json(json, JsonKind::Discrete, keys)
         .expect("valid colormap JSON")
         .expect("non-empty colormap")
 }

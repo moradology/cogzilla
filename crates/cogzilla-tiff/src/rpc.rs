@@ -35,7 +35,9 @@ pub fn rpc_nominal_deg_per_px(rpc: &RpcCoeffs) -> Option<(f64, f64)> {
 
 /// Parse the 92-double `RPCCoefficientTag` (TIFF Tag 50844) layout.
 pub fn parse_rpc_tag_50844(vals: &[f64], pixel_is_area: bool) -> Option<RpcCoeffs> {
-    cog_header::rpc::parse_rpc_tag_50844(vals, pixel_is_area).map(rpc_coeffs)
+    cog_header::rpc::parse_rpc_tag_50844(vals, pixel_is_area)
+        .ok()
+        .map(|r| rpc_coeffs(r.into_coeffs()))
 }
 
 /// Parse GDAL `RPC`-domain `GDAL_METADATA` items (`LINE_OFF`, `SAMP_NUM_COEFF`, ...).
@@ -43,10 +45,14 @@ pub fn parse_rpc_gdal_metadata_items(
     items: &[(&str, &str)],
     pixel_is_area: bool,
 ) -> Option<RpcCoeffs> {
-    cog_header::rpc::parse_rpc_gdal_metadata_items(items, pixel_is_area).map(rpc_coeffs)
+    cog_header::rpc::parse_rpc_gdal_metadata_items(items.iter().copied(), pixel_is_area)
+        .ok()
+        .map(|r| rpc_coeffs(r.into_coeffs()))
 }
 
 /// Parse an `.RPB` sidecar (RPC00B or RPC00A) into [`RpcCoeffs`].
 pub fn parse_rpc_rpb(text: &str) -> Option<RpcCoeffs> {
-    cog_header::rpc::parse_rpc_rpb(text).map(rpc_coeffs)
+    cog_header::rpc::parse_rpc_rpb(text)
+        .ok()
+        .map(|r| rpc_coeffs(r.into_coeffs()))
 }

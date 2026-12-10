@@ -28,7 +28,6 @@ const IDENTITY: cr::Affine2D = cr::Affine2D {
 pub(crate) fn sample_type(v: ch::SampleType) -> Result<cr::SampleType, TiffError> {
     use ch::SampleType as S;
     Ok(match v {
-        S::Bool => cr::SampleType::Bool,
         S::Uint1 => cr::SampleType::Uint1,
         S::Uint4 => cr::SampleType::Uint4,
         S::Uint8 => cr::SampleType::Uint8,
@@ -378,7 +377,7 @@ pub(crate) fn cog_index(
     {
         let pixel_is_point = v.geo_keys().raster_type == Some(2);
         tiepoints()
-            .and_then(|tp| cr::fit_gcps(&tp, pixel_is_point))
+            .and_then(|tp| cr::fit_gcps(&tp, pixel_is_point).ok())
             .and_then(|fit| fit.poly().cloned())
     } else {
         None
@@ -442,10 +441,10 @@ pub(crate) fn tiff_error(v: ch::TiffError) -> TiffError {
             required,
             available,
         },
-        E::InvalidHeader => TiffError::InvalidHeader,
+        E::InvalidHeader { .. } => TiffError::InvalidHeader,
         E::Corrupt { what, .. } => TiffError::Corrupt(what),
-        E::LimitExceeded { limit } => TiffError::Corrupt(limit),
-        E::InvalidRpc => TiffError::Corrupt("invalid RPC00B coefficients"),
+        E::LimitExceeded { limit, .. } => TiffError::Corrupt(limit),
+        E::InvalidRpc { .. } => TiffError::Corrupt("invalid RPC00B coefficients"),
         E::TileOutOfRange {
             tx,
             ty,
@@ -475,7 +474,7 @@ pub(crate) fn tiff_error(v: ch::TiffError) -> TiffError {
                 predictor_name: predictor(p).map_or("unknown", cc::Predictor::name),
                 sample_type: sample_type(st).map_or("unknown", cc::sample_type_label),
             },
-            U::YCbCr => TiffError::UnsupportedPhotometric {
+            U::YCbCr { .. } => TiffError::UnsupportedPhotometric {
                 code: 6,
                 name: photometric_name(6),
             },

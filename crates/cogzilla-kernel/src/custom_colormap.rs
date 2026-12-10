@@ -178,15 +178,17 @@ mod tests {
     fn from_json_treats_empty_documents_as_no_colormap() {
         for empty in ["{}", "[]"] {
             assert!(
-                CustomColormapLookup::from_json(empty, JsonKind::Auto, ColormapKeys::Raw)
+                CustomColormapLookup::from_json(empty, JsonKind::Discrete, ColormapKeys::Raw)
                     .unwrap()
                     .is_none()
             );
         }
-        assert!(CustomColormapLookup::from_json("{", JsonKind::Auto, ColormapKeys::Raw).is_err());
+        assert!(
+            CustomColormapLookup::from_json("{", JsonKind::Discrete, ColormapKeys::Raw).is_err()
+        );
         let lookup = CustomColormapLookup::from_json(
             r##"{"3": "#f00"}"##,
-            JsonKind::Auto,
+            JsonKind::Discrete,
             ColormapKeys::Raw,
         )
         .unwrap()

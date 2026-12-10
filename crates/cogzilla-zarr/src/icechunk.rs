@@ -137,7 +137,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 ///
 /// Reading `"<array>/zarr.json"` returns the array's Zarr v3 metadata and `"<array>/c/<i>/<j>"`
 /// resolves a chunk through the snapshot's manifests (inline, native, or virtual).
-pub type IcechunkStore = Bridged<zv::IcechunkStore, dyn ZarrStore>;
+pub type IcechunkStore = Bridged<zv::IcechunkStore<ZvBacking<Arc<dyn ZarrStore>>>, dyn ZarrStore>;
 
 /// Probe whether `store` looks like an Icechunk repository (zero false positives on plain Zarr).
 pub async fn looks_like_icechunk(store: &dyn ZarrStore, explicit_ref: &IcechunkRef) -> bool {
@@ -209,7 +209,7 @@ impl IcechunkStore {
             detail: format!("invalid Icechunk snapshot id: {}", e.message()),
         })?;
         let config = virtual_config();
-        let zv_backing: Arc<dyn zv::Store> = Arc::new(ZvBacking(Arc::clone(&backing)));
+        let zv_backing = ZvBacking(Arc::clone(&backing));
         let inner = zv::IcechunkStore::builder(zv_backing)
             .version(zv::IcechunkRef::Snapshot(id))
             .config_yaml(match config_yaml {
@@ -261,7 +261,7 @@ impl IcechunkStore {
 }
 
 /// Build `cogzilla-zarr`'s typed hierarchy from the snapshot's v3 `zarr.json` documents.
-async fn rich_hierarchy(inner: &zv::IcechunkStore) -> Result<ZarrHierarchy, ZarrError> {
+async fn rich_hierarchy<S: zv::Store>(inner: &zv::IcechunkStore<S>) -> Result<ZarrHierarchy, ZarrError> {
     use zv::Store as _;
     let mut nodes = BTreeMap::new();
     for (path, node) in inner.hierarchy().nodes() {

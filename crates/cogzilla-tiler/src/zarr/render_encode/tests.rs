@@ -677,7 +677,7 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
     let custom_spec = ZarrRenderSpec {
         custom_cmap: CustomColormapLookup::from_json(
             r#"{"0":[0,0,0,255],"255":[255,0,0,255]}"#,
-            cogzilla_kernel::colormap::JsonKind::Auto,
+            cogzilla_kernel::colormap::JsonKind::Discrete,
             cogzilla_kernel::ColormapKeys::Rescaled,
         )
         .unwrap(),

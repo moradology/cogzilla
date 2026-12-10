@@ -103,8 +103,8 @@ pub(super) fn decode_datetime_intervals_column(
                 .into_iter()
                 .map(|v| {
                     v.map(|n| {
-                        if let Some((unit, _)) = unit_opt {
-                            let ns = scale_ts_to_ns(n, unit);
+                        if let Some(tu) = unit_opt {
+                            let ns = scale_ts_to_ns(n, tu.unit);
                             (ns, ns)
                         } else if is_date {
                             let start = (n as i128) * NS_PER_DAY;
@@ -207,8 +207,8 @@ pub fn decoded_column_to_row_values_with_dt(
         TypedValues::Int64(vals) => {
             let ts_unit = leaf.timestamp_unit();
             map_def_iter(dc, vals.iter(), &mut out, leaf, |&v| {
-                if let Some((unit, _)) = ts_unit {
-                    RowValue::TimestampNs(scale_ts_to_ns(v, unit))
+                if let Some(tu) = ts_unit {
+                    RowValue::TimestampNs(scale_ts_to_ns(v, tu.unit))
                 } else if leaf.is_unsigned_int() {
                     RowValue::Uint(v as u64)
                 } else {

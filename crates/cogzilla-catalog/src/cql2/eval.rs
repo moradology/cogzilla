@@ -196,10 +196,10 @@ pub fn summary_from_parquet_stats(
 ) -> ColumnStatSummary {
     let bound = if leaf.is_decimal() {
         None
-    } else if let Some((unit, _utc)) = leaf.timestamp_unit() {
+    } else if let Some(tu) = leaf.timestamp_unit() {
         stats
             .min_max_i64(leaf, order)
-            .map(|(lo, hi)| PropertyBound::TimestampNs(scale_ts_to_ns(lo, unit), scale_ts_to_ns(hi, unit)))
+            .map(|(lo, hi)| PropertyBound::TimestampNs(scale_ts_to_ns(lo, tu.unit), scale_ts_to_ns(hi, tu.unit)))
     } else if leaf.is_date() {
         stats.min_max_i64(leaf, order).map(|(lo, hi)| {
             PropertyBound::TimestampNs((lo as i128) * NS_PER_DAY, (hi as i128) * NS_PER_DAY)

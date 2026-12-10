@@ -1493,7 +1493,7 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
 
     // ColorFormula + CustomColormapLookup on PNG
     let cf = ColorFormula::parse("Gamma RGB 2.0").unwrap();
-    let lut = CustomColormapLookup::from_json(r#"{"0":[0,0,0,255],"255":[255,0,0,255]}"#, cogzilla_kernel::colormap::JsonKind::Auto, cogzilla_kernel::ColormapKeys::Raw)
+    let lut = CustomColormapLookup::from_json(r#"{"0":[0,0,0,255],"255":[255,0,0,255]}"#, cogzilla_kernel::colormap::JsonKind::Discrete, cogzilla_kernel::ColormapKeys::Raw)
         .unwrap()
         .unwrap();
     let png_styled = render_same_grid_bbox_with_ortho(

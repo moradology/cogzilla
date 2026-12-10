@@ -48,7 +48,7 @@ impl GtgHeader {
             let ifd = &g.index.ifds[0];
             let full = Window { x0: 0, x1: ifd.width as usize, y0: 0, y1: ifd.height as usize, w: ifd.width as usize };
             let (w, n, sx, sy, wd, ht, pip) = Self::geometry(g, full);
-            lattices.push(GridLattice::new(w, n, sx, sy, wd, ht, pip).ok_or_else(|| bad("grid must be at least 2×2"))?);
+            lattices.push(GridLattice::new(w, n, sx, sy, wd, ht, pip).map_err(|_| bad("grid must be at least 2×2"))?);
             grids.push(Some(GridInfo {
                 band,
                 scale: g.index.scales_f64.get(band).copied().unwrap_or(1.0),

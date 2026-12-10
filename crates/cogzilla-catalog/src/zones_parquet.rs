@@ -11,8 +11,10 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::Bytes;
+#[cfg(test)]
+use mini_parquet::geoparquet::SpatialBoundEvidence;
 use mini_parquet::geoparquet::{
-    BboxCols, GeoCrs, GeoCrsState, GeoParquetMeta, GeoParquetSpatialIndex, SpatialBoundEvidence,
+    GeoCrs, GeoCrsState, GeoParquetMeta, GeoParquetSpatialIndex,
 };
 use mini_parquet::{
     DecodedColumn, FileMetaData, LeafColumn, LogicalType, ParquetFile, PhysicalType, ReadError,
@@ -31,7 +33,7 @@ use cogzilla_zonal::zone_types::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, Zon
 const LEAF_BATCH_TARGET_FEATURES: usize = 64;
 
 use cogzilla_raster::bboxes_intersect;
-use mini_parquet::wkb::{WkbCoordIter, WkbDecodeError, WkbKind, WkbVisitor, walk_wkb};
+use mini_parquet::wkb::{WkbCoordIter, WkbDecodeError, WkbKind, WkbValidation, WkbVisitor, walk_wkb};
 
 // ============================================================================
 // Pure-Rust, bounds-checked ISO WKB / EWKB -> ZoneGeometry decoder
@@ -192,7 +194,7 @@ impl WkbVisitor for ZoneWkbVisitor {
 /// Decode an ISO WKB / EWKB byte slice into a 2D [`ZoneGeometry`] and optional EWKB SRID.
 pub fn wkb_to_zone_geometry(wkb: &[u8]) -> Result<(ZoneGeometry, Option<u32>), IoError> {
     let mut visitor = ZoneWkbVisitor::default();
-    walk_wkb(wkb, false, &mut visitor).map_err(|e| IoError::InvalidZone(e.to_string()))?;
+    walk_wkb(wkb, WkbValidation::Lenient, &mut visitor).map_err(|e| IoError::InvalidZone(e.to_string()))?;
     Ok((visitor.result.unwrap_or(ZoneGeometry::Null), visitor.top_srid))
 }
 
@@ -213,13 +215,8 @@ pub struct GeoparquetZoneSource<S: ByteStore = DefaultZoneStore> {
     store: S,
     tail: cogzilla_io::PinnedTailReader,
     file: ParquetFile,
-    geo_meta: Option<GeoParquetMeta>,
-    primary_col: String,
+    spatial: GeoParquetSpatialIndex,
     geometry_leaf: usize,
-    bbox_cols: Option<BboxCols>,
-    rg_bounds: Vec<SpatialBoundEvidence>,
-    file_bounds: SpatialBoundEvidence,
-    geo_crs_state: Option<GeoCrsState>,
     max_zones_bytes: u64,
     metrics: ZoneReadMetrics,
 }
@@ -229,7 +226,7 @@ impl<S: ByteStore> std::fmt::Debug for GeoparquetZoneSource<S> {
         f.debug_struct("GeoparquetZoneSource")
             .field("uri", &self.tail.uri)
             .field("file_size", &self.tail.file_size)
-            .field("primary_col", &self.primary_col)
+            .field("primary_col", &self.spatial.primary_column())
             .field("metrics", &self.metrics)
             .finish_non_exhaustive()
     }
@@ -380,13 +377,8 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         Ok(Self {
             store,
             tail,
-            geo_meta: spatial.geo_meta().cloned(),
-            primary_col: spatial.primary_column().to_string(),
+            spatial,
             geometry_leaf: geom_leaf,
-            bbox_cols: spatial.bbox_cols(),
-            rg_bounds: spatial.row_group_bounds().to_vec(),
-            file_bounds: spatial.file_bounds(),
-            geo_crs_state: spatial.crs_state().cloned(),
             file,
             max_zones_bytes: budget.max_bytes,
             metrics: ZoneReadMetrics {
@@ -397,13 +389,13 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
     }
 
     pub fn geo_metadata(&self) -> Option<&GeoParquetMeta> {
-        self.geo_meta.as_ref()
+        self.spatial.geo_meta()
     }
 
     /// Return the GeoParquet 1.1 CRS state (`DefaultCrs84`, `Unknown`, or `Declared`), if `"geo"`
     /// metadata was present for the primary geometry column.
     pub fn geo_crs_state(&self) -> Option<&GeoCrsState> {
-        self.geo_crs_state.as_ref()
+        self.spatial.crs_state()
     }
 
     /// Return the declared [`GeoCrs`], if explicitly present and non-null.
@@ -411,17 +403,17 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
     /// Prefer [`Self::geo_crs_state`] to distinguish omitted `"crs"` ([`GeoCrsState::DefaultCrs84`])
     /// from explicit `"crs": null` ([`GeoCrsState::Unknown`]).
     pub fn geo_crs(&self) -> Option<&GeoCrs> {
-        self.geo_crs_state.as_ref().and_then(GeoCrsState::declared)
+        self.spatial.crs_state().and_then(GeoCrsState::declared)
     }
 
     pub fn file_bbox(&self) -> Option<[f64; 4]> {
-        self.file_bounds.known_outer_bound()
+        self.spatial.file_bounds().known_outer_bound()
     }
 
     /// Return the explicit file-level [`SpatialBoundEvidence`] used for spatial pruning.
     #[cfg(test)]
     pub(crate) fn file_bounds_evidence(&self) -> SpatialBoundEvidence {
-        self.file_bounds
+        self.spatial.file_bounds()
     }
 
     pub fn metadata(&self) -> &FileMetaData {
@@ -441,7 +433,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             .filter(|l| {
                 l.path().len() == 1
                     && l.max_rep_level() == 0
-                    && l.path()[0] != self.primary_col
+                    && l.path()[0] != self.spatial.primary_column()
             })
             .map(|l| l.path()[0].as_str())
             .collect()
@@ -469,7 +461,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         let id_col_leaf = if let Some(field) = id_field {
             let Some(leaf) = self
                 .resolve_leaf_by_name(field)
-                .filter(|l| l.max_rep_level() == 0 && l.path()[0] != self.primary_col)
+                .filter(|l| l.max_rep_level() == 0 && l.path()[0] != self.spatial.primary_column())
             else {
                 return Err(IoError::InvalidZone(format!(
                     "id_field '{field}' does not exist in GeoParquet columns {avail:?}"
@@ -487,7 +479,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
                 for leaf in self.metadata().leaves() {
                     if leaf.path().len() == 1
                         && leaf.max_rep_level() == 0
-                        && leaf.path()[0] != self.primary_col
+                        && leaf.path()[0] != self.spatial.primary_column()
                     {
                         projected_props.push(ProjectedPropCol {
                             name: leaf.path()[0].clone(),
@@ -512,7 +504,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             }
             Some(wanted) => {
                 for req in wanted {
-                    if req == &self.primary_col {
+                    if req == self.spatial.primary_column() {
                         continue;
                     }
                     let Some(leaf) = self.resolve_leaf_by_name(req) else {
@@ -548,7 +540,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             crate::zones::SpatialFilter::Empty => (None, true),
             crate::zones::SpatialFilter::Unrestricted => (None, false),
             crate::zones::SpatialFilter::Bounds(qb) => {
-                (Some(qb), self.file_bounds.can_prune_for_query(qb))
+                (Some(qb), self.spatial.can_prune_file(qb))
             }
         };
         if prune_all {
@@ -573,8 +565,8 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             if rg.num_rows() == 0 {
                 continue;
             }
-            if let (Some(qb), Some(&ev)) = (query_bbox, self.rg_bounds.get(rg_idx))
-                && ev.can_prune_for_query(qb)
+            if let Some(qb) = query_bbox
+                && self.spatial.can_prune_row_group(rg_idx, qb)
             {
                 continue;
             }
@@ -720,7 +712,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         // first so RowGroups with 0 intersecting rows skip geometry + attributes completely.
         let mut leases = Vec::new();
         let surviving_rows: Option<Vec<(usize, bool)>> = if let (Some(qb), Some(bb)) =
-            (self.query_bbox, self.reader.bbox_cols)
+            (self.query_bbox, self.reader.spatial.bbox_cols())
         {
             let mut cols = self
                 .read_and_decode_leaves(rg_idx, &[bb.xmin, bb.ymin, bb.xmax, bb.ymax], &mut leases)
@@ -819,7 +811,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
                 // non-WGS84 embedded EWKB SRID may use projected units (e.g. EPSG:3857/900913
                 // metres) rather than an assumed-WGS84 degree `query_bbox`; defer spatial
                 // filtering until the caller resolves CRS/units.
-                let defer_for_unknown_srid = self.reader.geo_crs_state.is_none()
+                let defer_for_unknown_srid = self.reader.spatial.crs_state().is_none()
                     && srid.is_some_and(|s| s > 0 && s != 4326);
                 if !defer_for_unknown_srid {
                     let keep = match geometry.bbox() {

@@ -350,16 +350,16 @@ pub(super) fn prepare_engine_zone(
     let (projected, total_area_px) = match x_span {
         Some(span) => {
             let replicated = replicate_for_lon_span(mask, span, false).map_err(zonal_err)?;
-            let projected = replicated.project_with(&grid, to_pixel).map_err(zonal_err)?;
+            let projected = replicated.project_with(&grid, to_pixel);
             let total = if mask.polygons().is_empty() {
                 None
             } else {
                 let first = replicate_for_lon_span(mask, span, true).map_err(zonal_err)?;
-                Some(first.project_with(&grid, to_pixel).map_err(zonal_err)?.area_px())
+                Some(first.project_with(&grid, to_pixel).area_px())
             };
             (projected, total)
         }
-        None => (mask.project_with(&grid, to_pixel).map_err(zonal_err)?, None),
+        None => (mask.project_with(&grid, to_pixel), None),
     };
     let Some(window) = projected.window() else {
         return Ok(None);

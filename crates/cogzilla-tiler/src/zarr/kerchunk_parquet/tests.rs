@@ -45,7 +45,7 @@ fn build_two_rg_parquet(rows: &[(&str, i64, i64, Option<&[u8]>)]) -> Vec<u8> {
     ];
     let opts = WriterOptions::default()
         .with_compression(CompressionCodec::Zstd)
-        .with_row_group_size(std::num::NonZeroUsize::new(2).unwrap());
+        .with_row_group_size(2);
     write_parquet(&cols, &opts).unwrap()
 }
 

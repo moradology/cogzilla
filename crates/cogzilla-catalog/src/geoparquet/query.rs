@@ -241,7 +241,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
     for (rg_idx, rg) in part.meta().row_groups().iter().enumerate() {
         cogzilla_io::parquet_bridge::check_cancelled(&probe)?;
         if let Some(qb) = query_bbox
-            && part.rg_bounds[rg_idx].can_prune_for_query(qb)
+            && part.rg_bounds[rg_idx].can_prune_geographic(qb)
         {
             continue;
         }
@@ -326,10 +326,10 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
         let dts = match dt_leaf
             .and_then(|li| cols.remove(&li).map(|dc| (dc, part.meta().leaves()[li].timestamp_unit())))
         {
-            Some((dc, Some((unit, true)))) => dc
+            Some((dc, Some(tu))) if tu.is_adjusted_to_utc => dc
                 .into_flat_i64()?
                 .into_iter()
-                .map(|v| v.and_then(|n| format_utc_ns_rfc3339(scale_ts_to_ns(n, unit))))
+                .map(|v| v.and_then(|n| format_utc_ns_rfc3339(scale_ts_to_ns(n, tu.unit))))
                 .collect(),
             Some((dc, _)) => dc.into_flat_strings().unwrap_or_else(|_| vec![None; n_rows]),
             None => vec![None; n_rows],
@@ -352,7 +352,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
                 continue;
             };
             if let Some(qb) = query_bbox
-                && SpatialBoundEvidence::KnownOuterBound(bb).can_prune_for_query(qb)
+                && SpatialBoundEvidence::KnownOuterBound(bb).can_prune_geographic(qb)
             {
                 continue;
             }
@@ -673,7 +673,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
     ) -> Result<bool, CatalogError> {
         let probe = cogzilla_io::current_cancel_probe();
         for (part_idx, part) in parts {
-            if part.bounds_wgs84.can_prune_for_query(params.wgs84_bbox) {
+            if part.bounds_wgs84.can_prune_geographic(params.wgs84_bbox) {
                 continue;
             }
             let rg_indices = surviving_rgs_in_partition(
@@ -928,7 +928,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             };
             let mut decoded_wkb_polys: Option<Vec<Polygon>> = None;
             let effective_bbox = if let Some(bb) = row_bbox {
-                if SpatialBoundEvidence::KnownOuterBound(bb).can_prune_for_query(wgs84_bbox) {
+                if SpatialBoundEvidence::KnownOuterBound(bb).can_prune_geographic(wgs84_bbox) {
                     continue;
                 }
                 Some(bb)
@@ -938,7 +938,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                         let Some(eb) = decoded.envelope else {
                             continue;
                         };
-                        if SpatialBoundEvidence::KnownOuterBound(eb).can_prune_for_query(wgs84_bbox) {
+                        if SpatialBoundEvidence::KnownOuterBound(eb).can_prune_geographic(wgs84_bbox) {
                             continue;
                         }
                         decoded_wkb_polys = Some(decoded.polygons);
@@ -953,6 +953,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     Err(WkbDecodeError::Malformed(reason) | WkbDecodeError::NonFinite(reason)) => {
                         return Err(wkb_err(&reason));
                     }
+                    Err(other) => return Err(wkb_err(&other.to_string())),
                 }
             } else {
                 None
@@ -983,6 +984,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                         None
                     }
                     Err(WkbDecodeError::Malformed(reason)) => return Err(wkb_err(&reason)),
+                    Err(other) => return Err(wkb_err(&other.to_string())),
                 }
             } else if part.spherical_edges {
                 None
@@ -1057,7 +1059,7 @@ fn partition_matches(
     collections: &[String],
     cql_filter: Option<&Cql2Filter>,
 ) -> bool {
-    if part.bbox_wgs84.can_prune_for_query(wgs84_bbox) {
+    if part.bbox_wgs84.can_prune_geographic(wgs84_bbox) {
         return false;
     }
     if let (Some(q_dt), Some(p_dt)) = (dt_range, part.datetime_ns)
@@ -1117,7 +1119,7 @@ pub(super) fn surviving_rgs_in_partition(
         .enumerate()
         .filter_map(|(idx, rg)| {
             if let Some(&ev) = part.rg_bounds.get(idx)
-                && ev.can_prune_for_query(wgs84_bbox)
+                && ev.can_prune_geographic(wgs84_bbox)
             {
                 return None;
             }

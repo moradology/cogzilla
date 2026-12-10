@@ -57,7 +57,7 @@ impl MosaicColormap {
         let kind = if linear {
             cogzilla_kernel::colormap::JsonKind::Linear(cogzilla_kernel::ColormapSpace::Srgb)
         } else {
-            cogzilla_kernel::colormap::JsonKind::Auto
+            cogzilla_kernel::colormap::JsonKind::Discrete
         };
         let map = match CustomColormap::from_json(json, kind) {
             Ok(map) => map,

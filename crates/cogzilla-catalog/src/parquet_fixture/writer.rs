@@ -12,7 +12,7 @@ use mini_parquet::{CompressionCodec, Encoding, ParquetError};
 
 pub use super::pages::wrap_data_page_v1;
 pub use mini_parquet::writer::{
-    GeoParquetV11Spec, encode_wkb_bbox_polygon, encode_wkb_multipolygon, encode_wkb_point,
+    GeoParquetSpec, encode_wkb_bbox_polygon, encode_wkb_multipolygon, encode_wkb_point,
     encode_wkb_polygon,
 };
 
@@ -42,7 +42,7 @@ impl Default for ParquetWriterOptions {
 
 impl ParquetWriterOptions {
     fn to_writer_options(&self) -> WriterOptions {
-        let rows = std::num::NonZeroUsize::new(self.row_group_size).unwrap_or(std::num::NonZeroUsize::MIN);
+        let rows = self.row_group_size.max(1);
         let mut opts = WriterOptions::default().with_compression(self.compression).with_row_group_size(rows);
         for (k, v) in &self.key_value_metadata {
             opts = opts.with_key_value(k.clone(), v.clone());
@@ -140,10 +140,10 @@ pub fn write_parquet(columns: &[WriteColumn], options: &ParquetWriterOptions) ->
 /// Write an in-memory GeoParquet v1.1 file with `"geo"` metadata from `geo`.
 pub fn write_geoparquet(
     columns: &[WriteColumn],
-    geo: &GeoParquetV11Spec,
+    geo: &GeoParquetSpec,
     options: ParquetWriterOptions,
 ) -> Result<Vec<u8>, ParquetError> {
-    mini_parquet::writer::write_geoparquet(&to_columns(columns)?, geo, options.to_writer_options())
+    mini_parquet::writer::write_geoparquet(&to_columns(columns)?, geo, &options.to_writer_options())
 }
 
 /// Compress a raw page payload with `codec` (Uncompressed, Gzip and Zstd only).
@@ -173,15 +173,18 @@ pub fn encode_data_page_v1(
 
 /// [`write_geoparquet`] with the primary column's `"crs"` written verbatim: `None` omits it
 /// (default `OGC:CRS84`), `Some(Value::Null)` writes an explicit unknown CRS, and any other value
-/// is inserted as-is — including invalid declarations that [`GeoParquetV11Spec::crs`] cannot
+/// is inserted as-is — including invalid declarations that [`GeoParquetSpec::crs`] cannot
 /// express.
 pub fn write_geoparquet_with_raw_crs(
     columns: &[WriteColumn],
-    geo: &GeoParquetV11Spec,
+    geo: &GeoParquetSpec,
     crs: Option<serde_json::Value>,
     mut options: ParquetWriterOptions,
 ) -> Result<Vec<u8>, ParquetError> {
-    let mut json: serde_json::Value = serde_json::from_str(&geo.to_json_string())
+    let raw_json = geo.to_json_string().ok_or_else(|| {
+        ParquetError::InvalidInput("write_geoparquet_with_raw_crs requires v1.1 geo metadata".into())
+    })?;
+    let mut json: serde_json::Value = serde_json::from_str(&raw_json)
         .map_err(|e| ParquetError::InvalidInput(format!("geo metadata JSON: {e}")))?;
     if let Some(col) = json
         .get_mut("columns")

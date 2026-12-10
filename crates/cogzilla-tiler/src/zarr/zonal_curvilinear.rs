@@ -176,7 +176,7 @@ pub(crate) fn prepare_curvilinear_into_lease(
         let (lp_mask, _) = PolygonMask::from_zone_geometry(&ZoneGeometry::GeometryCollection(geoms))
             .map_err(zonal_err)?;
         let grid = zarr_pixel_grid(ifd_w, ifd_h)?;
-        let proj = lp_mask.project(&grid).map_err(zonal_err)?;
+        let proj = lp_mask.project(&grid);
         if !has_effective_polygons {
             let lp_cov = proj.coverage().map_err(zonal_err)?;
             let lw = lp_cov.window();
