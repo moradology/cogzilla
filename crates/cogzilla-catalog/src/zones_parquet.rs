@@ -26,7 +26,7 @@ use cogzilla_zonal::zone_types::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, Zon
 const LEAF_BATCH_TARGET_FEATURES: usize = 64;
 
 use cogzilla_raster::bboxes_intersect;
-use cogzilla_raster::wkb::{WkbCoordIter, WkbDecodeError, WkbKind, WkbVisitor, walk_wkb};
+use cogzilla_parquet::wkb::{WkbCoordIter, WkbDecodeError, WkbKind, WkbVisitor, walk_wkb};
 
 // ============================================================================
 // Pure-Rust, bounds-checked ISO WKB / EWKB -> ZoneGeometry decoder

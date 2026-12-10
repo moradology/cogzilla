@@ -1,6 +1,10 @@
 //! Pure-Rust, zero-`unsafe`, bounds-checked ISO WKB / EWKB streaming decoder and LE encoders.
 
 use std::fmt;
+mod encode;
+mod summary;
+pub use encode::*;
+pub use summary::*;
 
 /// Maximum nesting depth for recursive WKB collections (`Multi*` / `GeometryCollection`).
 pub const MAX_WKB_DEPTH: u8 = 8;
@@ -8,16 +12,28 @@ pub const MAX_WKB_DEPTH: u8 = 8;
 /// Simple-feature ISO WKB geometry kinds (`1..=7`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WkbKind {
-    Point,
-    LineString,
-    Polygon,
-    MultiPoint,
-    MultiLineString,
-    MultiPolygon,
-    GeometryCollection,
+    /// ISO Point geometry.
+    Point = 1,
+    /// ISO LineString geometry.
+    LineString = 2,
+    /// ISO Polygon geometry.
+    Polygon = 3,
+    /// ISO MultiPoint geometry.
+    MultiPoint = 4,
+    /// ISO MultiLineString geometry.
+    MultiLineString = 5,
+    /// ISO MultiPolygon geometry.
+    MultiPolygon = 6,
+    /// ISO GeometryCollection geometry.
+    GeometryCollection = 7,
 }
 
 impl WkbKind {
+    /// Canonical ISO code including the dimensional band.
+    pub fn iso_type_code(self, dims: WkbDims) -> u32 {
+        self as u32 + 1000 * dims as u32
+    }
+
     fn from_code(code: u32) -> Option<Self> {
         match code {
             1 => Some(Self::Point),
@@ -64,33 +80,146 @@ impl fmt::Display for WkbDecodeError {
 
 impl std::error::Error for WkbDecodeError {}
 
-/// Bounds-checked iterator over 2D `[x, y]` coordinates in a validated WKB vertex slice.
+/// Coordinate layout in wire order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WkbDims {
+    /// Two planar ordinates.
+    Xy,
+    /// XY plus elevation.
+    Xyz,
+    /// XY plus measure.
+    Xym,
+    /// XY plus elevation and measure.
+    Xyzm,
+}
+
+impl WkbDims {
+    fn has_z(self) -> bool {
+        matches!(self, Self::Xyz | Self::Xyzm)
+    }
+    fn has_m(self) -> bool {
+        matches!(self, Self::Xym | Self::Xyzm)
+    }
+    fn stride(self) -> usize {
+        8 * (2 + usize::from(self.has_z()) + usize::from(self.has_m()))
+    }
+}
+
+/// A coordinate with optional elevation and measure.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct WkbCoord {
+    /// X ordinate.
+    pub x: f64,
+    /// Y ordinate.
+    pub y: f64,
+    /// Elevation.
+    pub z: Option<f64>,
+    /// Measure.
+    pub m: Option<f64>,
+}
+
+impl WkbCoord {
+    fn finite(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.z.is_none_or(f64::is_finite)
+            && self.m.is_none_or(f64::is_finite)
+    }
+}
+
+/// Borrowed iterator over validated vertices. Iteration yields XY pairs.
 #[derive(Debug, Clone)]
 pub struct WkbCoordIter<'a> {
     bytes: &'a [u8],
-    stride: usize,
+    dims: WkbDims,
     little: bool,
+}
+
+impl<'a> WkbCoordIter<'a> {
+    /// Layout of each vertex.
+    pub fn dims(&self) -> WkbDims {
+        self.dims
+    }
+    /// Whether ordinates are little endian.
+    pub fn is_little_endian(&self) -> bool {
+        self.little
+    }
+    /// Unconsumed tightly packed coordinate bytes.
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+    #[inline]
+    fn next_words(&mut self) -> Option<&'a [[u8; 8]]> {
+        let (chunk, rest) = self.bytes.split_at_checked(self.dims.stride())?;
+        self.bytes = rest;
+        Some(chunk.as_chunks::<8>().0)
+    }
+
+    /// Advance by one vertex and return every ordinate.
+    #[inline]
+    pub fn next_coord(&mut self) -> Option<WkbCoord> {
+        let words = self.next_words()?;
+        let read = |i: usize| read_ordinate(words[i], self.little);
+        Some(WkbCoord {
+            x: read(0),
+            y: read(1),
+            z: self.dims.has_z().then(|| read(2)),
+            m: self.dims.has_m().then(|| read(words.len() - 1)),
+        })
+    }
+
+    fn validate(&self) -> Result<(), WkbDecodeError> {
+        // Every ordinate has the same wire representation, including Z and M.
+        // Reduce blocks so LLVM can check multiple words together and a
+        // bad ordinate near the start of a long line still fails promptly.
+        let finite = |little| {
+            self.bytes.as_chunks::<8>().0.chunks(256).all(|block| {
+                block.iter().fold(true, |ok, &word| {
+                    ok & read_ordinate(word, little).is_finite()
+                })
+            })
+        };
+        let all_finite = if self.little {
+            finite(true)
+        } else {
+            finite(false)
+        };
+        if all_finite {
+            Ok(())
+        } else {
+            Err(non_finite())
+        }
+    }
+}
+
+#[inline]
+fn read_ordinate(word: [u8; 8], little: bool) -> f64 {
+    if little {
+        f64::from_le_bytes(word)
+    } else {
+        f64::from_be_bytes(word)
+    }
+}
+
+#[cold]
+fn non_finite() -> WkbDecodeError {
+    WkbDecodeError::NonFinite("non-finite WKB coordinate".into())
 }
 
 impl Iterator for WkbCoordIter<'_> {
     type Item = [f64; 2];
-
     #[inline]
-    fn next(&mut self) -> Option<[f64; 2]> {
-        let (chunk, rest) = self.bytes.split_at_checked(self.stride)?;
-        self.bytes = rest;
-        let xb: [u8; 8] = chunk.get(0..8)?.try_into().ok()?;
-        let yb: [u8; 8] = chunk.get(8..16)?.try_into().ok()?;
-        Some(if self.little {
-            [f64::from_le_bytes(xb), f64::from_le_bytes(yb)]
-        } else {
-            [f64::from_be_bytes(xb), f64::from_be_bytes(yb)]
-        })
+    fn next(&mut self) -> Option<Self::Item> {
+        let words = self.next_words()?;
+        Some([
+            read_ordinate(words[0], self.little),
+            read_ordinate(words[1], self.little),
+        ])
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.bytes.len() / self.stride;
+        let n = self.bytes.len() / self.dims.stride();
         (n, Some(n))
     }
 }
@@ -99,24 +228,48 @@ impl ExactSizeIterator for WkbCoordIter<'_> {}
 
 /// Streaming callback interface for [`walk_wkb`].
 pub trait WkbVisitor {
+    /// Called for every geometry, including children, before its body.
+    fn on_geometry_header(
+        &mut self,
+        _kind: WkbKind,
+        _dims: WkbDims,
+        _iso_code: u32,
+    ) -> Result<(), WkbDecodeError> {
+        Ok(())
+    }
+    /// Called for a point with all NaN ordinates.
+    fn on_empty_point(&mut self, _dims: WkbDims) -> Result<(), WkbDecodeError> {
+        Ok(())
+    }
+    /// Receives every ordinate of a finite point. Defaults to the XY callback.
+    fn on_point_coord(&mut self, coord: WkbCoord) -> Result<(), WkbDecodeError> {
+        self.on_point([coord.x, coord.y])
+    }
+    /// Receives an explicit EWKB spatial reference identifier.
     fn on_srid(&mut self, _srid: u32) -> Result<(), WkbDecodeError> {
         Ok(())
     }
+    /// Receives the XY ordinates of a finite point.
     fn on_point(&mut self, _xy: [f64; 2]) -> Result<(), WkbDecodeError> {
         Ok(())
     }
+    /// Visits a line string.
     fn on_linestring(&mut self, _coords: WkbCoordIter<'_>) -> Result<(), WkbDecodeError> {
         Ok(())
     }
+    /// Starts a polygon with the given ring count.
     fn begin_polygon(&mut self, _num_rings: usize) -> Result<(), WkbDecodeError> {
         Ok(())
     }
+    /// Visits a polygon ring in wire order.
     fn on_ring(&mut self, _coords: WkbCoordIter<'_>) -> Result<(), WkbDecodeError> {
         Ok(())
     }
+    /// Finishes a polygon.
     fn end_polygon(&mut self) -> Result<(), WkbDecodeError> {
         Ok(())
     }
+    /// Starts a multi-geometry or geometry collection.
     fn begin_collection(
         &mut self,
         _kind: WkbKind,
@@ -124,6 +277,7 @@ pub trait WkbVisitor {
     ) -> Result<(), WkbDecodeError> {
         Ok(())
     }
+    /// Finishes a multi-geometry or geometry collection.
     fn end_collection(&mut self, _kind: WkbKind) -> Result<(), WkbDecodeError> {
         Ok(())
     }
@@ -133,13 +287,37 @@ pub trait WkbVisitor {
 ///
 /// When `enforce_child_kind` is `true`, children of `MultiPoint`, `MultiLineString`, and
 /// `MultiPolygon` must carry the matching WKB type tag. Returns the number of bytes consumed.
+#[inline]
 pub fn walk_wkb(
     wkb: &[u8],
     enforce_child_kind: bool,
     visitor: &mut impl WkbVisitor,
 ) -> Result<usize, WkbDecodeError> {
     if wkb.is_empty() {
-        return Err(WkbDecodeError::Malformed("empty WKB geometry buffer".into()));
+        return Err(WkbDecodeError::Malformed(
+            "empty WKB geometry buffer".into(),
+        ));
+    }
+    // An unflagged XY point has a fixed header and body. Handle complete
+    // points here without setting up the recursive collection cursor.
+    if let Some((point, _)) = wkb.split_first_chunk::<21>() {
+        let little = match point[..5] {
+            [1, 1, 0, 0, 0] => Some(true),
+            [0, 0, 0, 0, 1] => Some(false),
+            _ => None,
+        };
+        if let Some(little) = little {
+            visitor.on_geometry_header(WkbKind::Point, WkbDims::Xy, 1)?;
+            let words = point[5..].as_chunks::<8>().0;
+            let coord = WkbCoord {
+                x: read_ordinate(words[0], little),
+                y: read_ordinate(words[1], little),
+                z: None,
+                m: None,
+            };
+            visit_point(visitor, coord, WkbDims::Xy)?;
+            return Ok(21);
+        }
     }
     let mut cursor = WkbCursor {
         bytes: wkb,
@@ -148,6 +326,25 @@ pub fn walk_wkb(
     };
     cursor.walk_geometry(visitor, None, 0)?;
     Ok(cursor.at)
+}
+
+#[inline]
+fn visit_point(
+    visitor: &mut impl WkbVisitor,
+    coord: WkbCoord,
+    dims: WkbDims,
+) -> Result<(), WkbDecodeError> {
+    if coord.finite() {
+        visitor.on_point_coord(coord)
+    } else if coord.x.is_nan()
+        && coord.y.is_nan()
+        && coord.z.is_none_or(f64::is_nan)
+        && coord.m.is_none_or(f64::is_nan)
+    {
+        visitor.on_empty_point(dims)
+    } else {
+        Err(non_finite())
+    }
 }
 
 struct WkbCursor<'a> {
@@ -182,19 +379,23 @@ impl<'a> WkbCursor<'a> {
             .take(4)?
             .try_into()
             .map_err(|_| WkbDecodeError::Malformed("truncated WKB geometry payload".into()))?;
-        Ok(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+        Ok(if little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
     }
 
     fn take_coords(
         &mut self,
         count: usize,
-        point_bytes: usize,
+        dims: WkbDims,
         little: bool,
         overflow_msg: &'static str,
         trunc_msg: &'static str,
     ) -> Result<WkbCoordIter<'a>, WkbDecodeError> {
         let need = count
-            .checked_mul(point_bytes)
+            .checked_mul(dims.stride())
             .ok_or_else(|| WkbDecodeError::Malformed(overflow_msg.into()))?;
         if need > self.remaining() {
             return Err(WkbDecodeError::Malformed(trunc_msg.into()));
@@ -202,7 +403,7 @@ impl<'a> WkbCursor<'a> {
         let bytes = self.take(need)?;
         Ok(WkbCoordIter {
             bytes,
-            stride: point_bytes,
+            dims,
             little,
         })
     }
@@ -233,16 +434,22 @@ impl<'a> WkbCursor<'a> {
             code & 0x4000_0000 != 0,
             code & 0x2000_0000 != 0,
         );
-        let plain = code & 0x0FFF_FFFF;
-        let (kind_code, iso_dims) = match plain / 1000 {
-            0 => (plain, 0),
-            1 | 2 => (plain % 1000, 1),
-            3 => (plain % 1000, 2),
-            _ => {
-                return Err(WkbDecodeError::Malformed(format!(
-                    "unsupported WKB geometry type code {code}"
-                )));
-            }
+        let plain = code & 0x1fff_ffff;
+        let band = plain / 1000;
+        if band > 3 {
+            return Err(WkbDecodeError::Malformed(format!(
+                "invalid WKB type or flags {code:#x}"
+            )));
+        }
+        let kind_code = plain % 1000;
+        let dims = match (
+            has_z || matches!(band, 1 | 3),
+            has_m || matches!(band, 2 | 3),
+        ) {
+            (false, false) => WkbDims::Xy,
+            (true, false) => WkbDims::Xyz,
+            (false, true) => WkbDims::Xym,
+            (true, true) => WkbDims::Xyzm,
         };
         if let Some(expected) = expected_kind
             && kind_code != expected
@@ -251,7 +458,6 @@ impl<'a> WkbCursor<'a> {
                 "unexpected child WKB geometry type {kind_code}, expected {expected}"
             )));
         }
-        let point_bytes = (2 + iso_dims + usize::from(has_z) + usize::from(has_m)) * 8;
         if has_srid {
             let srid = self.u32(little)?;
             visitor.on_srid(srid)?;
@@ -259,7 +465,9 @@ impl<'a> WkbCursor<'a> {
         let kind = match WkbKind::from_code(kind_code) {
             Some(k) => k,
             None if kind_code == 0 => {
-                return Err(WkbDecodeError::Malformed("invalid WKB geometry type 0".into()));
+                return Err(WkbDecodeError::Malformed(
+                    "invalid WKB geometry type 0".into(),
+                ));
             }
             None => {
                 return Err(WkbDecodeError::UnsupportedType(format!(
@@ -267,29 +475,31 @@ impl<'a> WkbCursor<'a> {
                 )));
             }
         };
+        visitor.on_geometry_header(kind, dims, kind.iso_type_code(dims))?;
         match kind {
             WkbKind::Point => {
                 let mut iter = self.take_coords(
                     1,
-                    point_bytes,
+                    dims,
                     little,
                     "WKB Point offset overflow",
                     "truncated WKB geometry payload",
                 )?;
-                let xy = iter.next().ok_or_else(|| {
+                let coord = iter.next_coord().ok_or_else(|| {
                     WkbDecodeError::Malformed("truncated WKB geometry payload".into())
                 })?;
-                visitor.on_point(xy)
+                visit_point(visitor, coord, dims)
             }
             WkbKind::LineString => {
                 let n = self.u32(little)? as usize;
                 let coords = self.take_coords(
                     n,
-                    point_bytes,
+                    dims,
                     little,
                     "WKB LineString vertex count overflow",
                     "truncated WKB LineString: vertex count exceeds payload",
                 )?;
+                coords.validate()?;
                 visitor.on_linestring(coords)
             }
             WkbKind::Polygon => {
@@ -307,11 +517,12 @@ impl<'a> WkbCursor<'a> {
                     let n = self.u32(little)? as usize;
                     let coords = self.take_coords(
                         n,
-                        point_bytes,
+                        dims,
                         little,
                         "WKB Polygon ring vertex count overflow",
                         "truncated WKB Polygon ring: vertex count exceeds payload",
                     )?;
+                    coords.validate()?;
                     visitor.on_ring(coords)?;
                 }
                 visitor.end_polygon()
@@ -326,7 +537,10 @@ impl<'a> WkbCursor<'a> {
                         "truncated WKB collection: child count exceeds payload".into(),
                     ));
                 }
-                let child_expected = self.enforce_child_kind.then(|| kind.expected_child_code()).flatten();
+                let child_expected = self
+                    .enforce_child_kind
+                    .then(|| kind.expected_child_code())
+                    .flatten();
                 visitor.begin_collection(kind, n)?;
                 for _ in 0..n {
                     self.walk_geometry(visitor, child_expected, depth + 1)?;
@@ -335,64 +549,6 @@ impl<'a> WkbCursor<'a> {
             }
         }
     }
-}
-
-/// Encode an ISO little-endian WKB `Point` (`wkbType = 1`).
-pub fn encode_wkb_point(x: f64, y: f64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(21);
-    out.push(1u8);
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.extend_from_slice(&x.to_le_bytes());
-    out.extend_from_slice(&y.to_le_bytes());
-    out
-}
-
-/// Encode an ISO little-endian WKB `Polygon` (`wkbType = 3`) from `[exterior, hole1, ...]`.
-/// Rings with at least 2 points are automatically closed if `first != last`.
-pub fn encode_wkb_polygon(rings: &[Vec<[f64; 2]>]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push(1u8);
-    out.extend_from_slice(&3u32.to_le_bytes());
-    out.extend_from_slice(&(rings.len() as u32).to_le_bytes());
-    for ring in rings {
-        let needs_close = ring.len() >= 2 && ring.first() != ring.last();
-        let n_pts = ring.len() + usize::from(needs_close);
-        out.extend_from_slice(&(n_pts as u32).to_le_bytes());
-        for pt in ring {
-            out.extend_from_slice(&pt[0].to_le_bytes());
-            out.extend_from_slice(&pt[1].to_le_bytes());
-        }
-        if needs_close {
-            let first = ring[0];
-            out.extend_from_slice(&first[0].to_le_bytes());
-            out.extend_from_slice(&first[1].to_le_bytes());
-        }
-    }
-    out
-}
-
-/// Encode an ISO little-endian WKB `MultiPolygon` (`wkbType = 6`).
-pub fn encode_wkb_multipolygon(polygons: &[Vec<Vec<[f64; 2]>>]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push(1u8);
-    out.extend_from_slice(&6u32.to_le_bytes());
-    out.extend_from_slice(&(polygons.len() as u32).to_le_bytes());
-    for poly in polygons {
-        out.extend_from_slice(&encode_wkb_polygon(poly));
-    }
-    out
-}
-
-/// Encode an axis-aligned `[xmin, ymin, xmax, ymax]` bounding box as a CCW WKB `Polygon`.
-pub fn encode_wkb_bbox_polygon(bbox: [f64; 4]) -> Vec<u8> {
-    let [xmin, ymin, xmax, ymax] = bbox;
-    encode_wkb_polygon(&[vec![
-        [xmin, ymin],
-        [xmax, ymin],
-        [xmax, ymax],
-        [xmin, ymax],
-        [xmin, ymin],
-    ]])
 }
 
 #[cfg(test)]

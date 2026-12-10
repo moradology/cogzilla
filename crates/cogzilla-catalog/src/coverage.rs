@@ -34,6 +34,7 @@ impl SampleGrid {
 }
 
 /// Result of decoding an ISO WKB / EWKB geometry's envelope and polygons in one checked pass.
+#[cfg(feature = "parquet")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedWkb {
     /// 2D `[xmin, ymin, xmax, ymax]` envelope, or `None` for a valid empty geometry.
@@ -42,10 +43,13 @@ pub struct DecodedWkb {
     pub polygons: Vec<Polygon>,
 }
 
-pub use cogzilla_raster::wkb::WkbDecodeError;
+#[cfg(feature = "parquet")]
+pub use cogzilla_parquet::wkb::WkbDecodeError;
 
-use cogzilla_raster::wkb::{WkbCoordIter, WkbVisitor, walk_wkb};
+#[cfg(feature = "parquet")]
+use cogzilla_parquet::wkb::{WkbCoordIter, WkbVisitor, walk_wkb};
 
+#[cfg(feature = "parquet")]
 #[inline]
 fn extend_envelope(env: &mut Option<[f64; 4]>, [x, y]: [f64; 2]) -> Result<(), WkbDecodeError> {
     if !x.is_finite() || !y.is_finite() {
@@ -60,6 +64,7 @@ fn extend_envelope(env: &mut Option<[f64; 4]>, [x, y]: [f64; 2]) -> Result<(), W
     Ok(())
 }
 
+#[cfg(feature = "parquet")]
 struct CatalogWkbVisitor<'a> {
     env: Option<[f64; 4]>,
     polygons: Option<&'a mut Vec<Polygon>>,
@@ -67,6 +72,7 @@ struct CatalogWkbVisitor<'a> {
     spherical_edges: bool,
 }
 
+#[cfg(feature = "parquet")]
 impl WkbVisitor for CatalogWkbVisitor<'_> {
     #[inline]
     fn on_point(&mut self, xy: [f64; 2]) -> Result<(), WkbDecodeError> {
@@ -119,6 +125,7 @@ impl WkbVisitor for CatalogWkbVisitor<'_> {
     }
 }
 
+#[cfg(feature = "parquet")]
 pub(crate) fn walk_catalog_wkb(
     wkb: &[u8],
     polygons: Option<&mut Vec<Polygon>>,
@@ -142,10 +149,12 @@ pub(crate) fn walk_catalog_wkb(
 
 /// Decode both the 2D `[xmin, ymin, xmax, ymax]` envelope and any polygons of an ISO WKB / EWKB
 /// geometry in a single checked pass, returning a structured [`WkbDecodeError`].
+#[cfg(feature = "parquet")]
 pub fn decode_wkb_structured(wkb: &[u8]) -> Result<DecodedWkb, WkbDecodeError> {
     decode_wkb_with_edges(wkb, false)
 }
 
+#[cfg(feature = "parquet")]
 pub(crate) fn decode_wkb_with_edges(wkb: &[u8], spherical: bool) -> Result<DecodedWkb, WkbDecodeError> {
     let mut polygons = Vec::new();
     let envelope = walk_catalog_wkb(wkb, (!spherical).then_some(&mut polygons), spherical)?;
@@ -157,12 +166,14 @@ pub(crate) fn decode_wkb_with_edges(wkb: &[u8], spherical: bool) -> Result<Decod
 ///
 /// Rejects empty buffers, truncated payloads, non-finite coordinates, unsupported geometry types,
 /// mismatched collection children, excessive nesting depth, and trailing bytes after the geometry.
+#[cfg(feature = "parquet")]
 pub fn decode_wkb_checked(wkb: &[u8]) -> Result<DecodedWkb, String> {
     decode_wkb_structured(wkb).map_err(|e| e.to_string())
 }
 
 /// The polygons of a WKB geometry (ISO or EWKB). Points and lines have none. `None` for
 /// bytes this does not read: a curve, a surface, a truncated value, or trailing garbage.
+#[cfg(feature = "parquet")]
 pub fn polygons_from_wkb(wkb: &[u8]) -> Option<Vec<Polygon>> {
     decode_wkb_structured(wkb).ok().map(|d| d.polygons)
 }
@@ -175,8 +186,11 @@ pub fn polygons_from_wkb(wkb: &[u8]) -> Option<Vec<Polygon>> {
 /// - `Ok(Some([xmin, ymin, xmax, ymax]))` for a valid non-empty geometry with finite coordinates.
 /// - `Ok(None)` for a valid empty geometry (e.g., `POINT EMPTY`, `LINESTRING EMPTY`, empty collection).
 /// - `Err(reason)` for malformed, truncated, unsupported, or trailing-garbage WKB payloads.
+#[cfg(feature = "parquet")]
 pub fn wkb_envelope(wkb: &[u8]) -> Result<Option<[f64; 4]>, String> {
-    walk_catalog_wkb(wkb, None, false).map_err(|e| e.to_string())
+    cogzilla_parquet::wkb::wkb_summary(wkb)
+        .map(|s| s.bounds.map(|b| [b.xmin, b.ymin, b.xmax, b.ymax]))
+        .map_err(|e| e.to_string())
 }
 
 /// The samples of a request and which of them a footprint has covered so far.
