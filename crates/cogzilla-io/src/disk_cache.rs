@@ -212,6 +212,24 @@ impl DiskBlockCache {
         out
     }
 
+    /// Compute a deterministic 128-bit disk cache key for an arbitrary byte range `(uri, offset, len)`.
+    ///
+    /// Uses a domain-separated prefix so generic `ByteStore` range entries never collide with
+    /// indexed COG block entries `(uri, ifd_idx, tile_idx)`.
+    #[inline]
+    pub fn range_key_bytes(uri: &str, offset: u64, len: u64) -> [u8; 16] {
+        let mut h = Sha256::new();
+        h.update(b"range\0");
+        h.update(uri.as_bytes());
+        h.update(b"\0");
+        h.update(offset.to_le_bytes());
+        h.update(len.to_le_bytes());
+        let digest = h.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest[..16]);
+        out
+    }
+
     pub fn key_hex(uri: &str, ifd_idx: usize, tile_idx: u32) -> String {
         hex::encode(Self::key_bytes(uri, ifd_idx, tile_idx))
     }
@@ -393,6 +411,30 @@ impl DiskBlockCache {
             .map(|(bytes, _)| bytes)
     }
 
+    /// Async lookup by precomputed 128-bit key (e.g. [`Self::range_key_bytes`]).
+    /// Checks the in-memory index synchronously first so misses avoid blocking-pool hops.
+    pub async fn get_by_key(self: &Arc<Self>, key: [u8; 16]) -> Option<Bytes> {
+        let path = self.lookup_path_by_key(key)?;
+        let c = self.clone();
+        tokio::task::spawn_blocking(move || c.read_verified_sync(key, &path))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    fn lookup_path_by_key(&self, key: [u8; 16]) -> Option<PathBuf> {
+        let entry = match self.entries.get(&key) {
+            Some(e) => e,
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
+        self.budget.touch_hit(&entry.last_used);
+        drop(entry);
+        Some(self.entry_path(key))
+    }
+
     pub(crate) async fn get_with_gen(
         self: &Arc<Self>,
         uri: &str,
@@ -418,12 +460,17 @@ impl DiskBlockCache {
     /// Queue a non-blocking background write of raw compressed block bytes.
     /// Never blocks or fails the caller; drops and increments `write_errors` if queue is full.
     pub fn put_async(&self, uri: &str, ifd_idx: usize, tile_idx: u32, data: Bytes) {
+        self.put_async_by_key(Self::key_bytes(uri, ifd_idx, tile_idx), data);
+    }
+
+    /// Queue a non-blocking background write keyed by a precomputed 128-bit key
+    /// (e.g. [`Self::range_key_bytes`]).
+    pub fn put_async_by_key(&self, key: [u8; 16], data: Bytes) {
         if (data.len() + HEADER_LEN) as u64 > self.budget.max_bytes()
             || data.len() + HEADER_LEN > u32::MAX as usize
         {
             return;
         }
-        let key = Self::key_bytes(uri, ifd_idx, tile_idx);
         if self.entries.contains_key(&key) {
             return;
         }

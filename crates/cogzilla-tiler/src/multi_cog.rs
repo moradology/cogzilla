@@ -383,7 +383,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 |indices| meta_builder.build_band_meta(indices),
             )?;
 
-            let (raw, _) = crate::bbox::render_bbox_style_with_ortho_and_affine(
+            let (slab, _) = crate::bbox::render_bbox_to_slab_with_ortho_and_affine(
                 &ctx,
                 &cogs,
                 &crate::bbox::BboxRenderRequest {
@@ -407,12 +407,19 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             )
             .await?;
 
-            let (slab, mask) = crate::cog_reader::raw_f32_bytes_to_contiguous_slab(
-                &raw,
+            let expected_vals = out_bands.saturating_mul(pixels);
+            if slab.len() != expected_vals {
+                return Err(TilerError::BadRequest(format!(
+                    "f32 slab length mismatch: expected {expected_vals} samples ({out_bands}x{pixels}), got {}",
+                    slab.len()
+                )));
+            }
+            let mask = crate::cog_reader::derive_slab_finite_mask(
+                slab.as_slice(),
                 out_bands,
                 pixels,
                 opts.return_mask,
-            )?;
+            );
             Ok(crate::buffer::RasterBuffer {
                 geobox,
                 storage: crate::buffer::RasterStorage::ContiguousChw {
@@ -431,11 +438,15 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
         plan: &crate::plan::RenderPlan,
     ) -> impl std::future::Future<Output = Result<crate::plan::EncodedOutput, TilerError>>
     + cogzilla_io::MaybeSend {
+        let this = self.clone();
         let ctx = Arc::clone(&self.ctx);
         let cogs = self.cogs.clone();
         let geobox = geobox.clone();
         let plan = plan.clone();
         async move {
+            if plan.custom_algorithm.is_some() {
+                return crate::reader::render_via_read(&this, &geobox, &plan).await;
+            }
             let (out, _) = crate::cog_reader::render_cog_slice_with_receipt(
                 &ctx,
                 &cogs,

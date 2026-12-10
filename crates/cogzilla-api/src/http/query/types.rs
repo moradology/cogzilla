@@ -131,6 +131,9 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) algorithm_params_unread: Option<String>,
     pub(in crate::http) colormap_explicit: bool,
     pub(in crate::http) colormap_name_set: bool,
+    pub(in crate::http) custom_colormap_name: Option<String>,
+    pub(in crate::http) registered_colormap: Option<cogzilla_tiler::CustomColormapLookup>,
+    pub(in crate::http) registered_algorithm: Option<std::sync::Arc<dyn cogzilla_tiler::CustomAlgorithm>>,
     pub(in crate::http) colormap_type_linear: bool,
     /// `colormap_2d=`: built-in 2D colormap for two-channel visual output.
     pub(in crate::http) colormap_2d: Option<cogzilla_tiler::Colormap2dName>,
@@ -180,6 +183,19 @@ pub(crate) struct EpochWindow {
 }
 
 impl ParsedQuery {
+    /// Build a [`cogzilla_tiler::CustomAlgorithmInvocation`] when a custom algorithm was
+    /// resolved from [`crate::TileEngine`].
+    pub(in crate::http) fn custom_algorithm_invocation(
+        &self,
+    ) -> Option<cogzilla_tiler::CustomAlgorithmInvocation> {
+        self.registered_algorithm.as_ref().map(|alg| {
+            cogzilla_tiler::CustomAlgorithmInvocation::with_params(
+                std::sync::Arc::clone(alg),
+                self.algorithm_params.clone().map(std::sync::Arc::new),
+            )
+        })
+    }
+
     #[inline]
     pub(in crate::http) fn has_explicit_tile_size(&self) -> bool {
         self.keys

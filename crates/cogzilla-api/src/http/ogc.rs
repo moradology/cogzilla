@@ -105,7 +105,7 @@ fn maybe_upgrade_multiband_default(
             has_algorithm: pq.algorithm.is_some(),
             has_rescale: !pq.rescale.is_empty(),
             colormap_explicit: pq.colormap_explicit,
-            has_custom_colormap: pq.custom_colormap_json.is_some(),
+            has_custom_colormap: pq.custom_colormap_json.is_some() || pq.registered_colormap.is_some(),
             has_color_formula: pq.color_formula.is_some(),
         },
         default_bands,
@@ -282,6 +282,7 @@ impl PreparedRenderStyle {
             return_mask: pq.return_mask,
             buffer_px: 0,
             custom_colormap: self.custom_lut.clone(),
+            custom_algorithm: pq.custom_algorithm_invocation(),
             color_formula: self.cf.clone(),
             ortho,
         }
@@ -382,7 +383,7 @@ pub(super) fn build_style_for_output(
             has_algorithm: pq.algorithm.is_some(),
             has_rescale: !pq.rescale.is_empty(),
             colormap_explicit: pq.colormap_explicit,
-            has_custom_colormap: pq.custom_colormap_json.is_some(),
+            has_custom_colormap: pq.custom_colormap_json.is_some() || pq.registered_colormap.is_some(),
             has_color_formula: pq.color_formula.is_some(),
         },
         &core_tile::AlgorithmBandHints {

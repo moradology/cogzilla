@@ -125,7 +125,7 @@ impl<S: ByteStore> ByteStoreZarrAdapter<S> {
         if cogzilla_io::check_uri_allowed(trimmed).is_err() {
             return Err(ZarrError::Forbidden(cogzilla_io::redact_http_url(trimmed)));
         }
-        if is_remote_zarr_uri(trimmed) {
+        if is_remote_zarr_uri(trimmed) || store.handles_custom_uri(trimmed) {
             return Ok(Self::ByteStore {
                 base_uri: trimmed.trim_end_matches('/').to_string(),
                 store,

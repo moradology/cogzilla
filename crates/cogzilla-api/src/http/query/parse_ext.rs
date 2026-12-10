@@ -143,11 +143,21 @@ pub(super) fn parse_extended_param(
         "colormap_name" => {
             let dec = percent_decode(v);
             match dialect.parse_colormap_name(&dec) {
-                Some(cm) => { pq.colormap = cm; pq.colormap_explicit = true; pq.colormap_name_set = true; }
+                Some(cm) => {
+                    pq.colormap = cm;
+                    pq.colormap_explicit = true;
+                    pq.colormap_name_set = true;
+                    pq.custom_colormap_name = None;
+                }
                 // Strict-only rejections (e.g. uppercase) are enforced by route-local strict
                 // validators so last-value-wins and non-rendering routes (point/info) stay exact.
                 None if dec.trim().parse::<ColormapName>().is_err() => {
-                    bad("unknown colormap (see /colorMaps)");
+                    pq.custom_colormap_name = Some(dec.trim().to_string());
+                    pq_errors.push(QueryParseError::with_kind(
+                        "colormap_name",
+                        QueryErrorKind::UnknownColormapName,
+                        format!("invalid {k}={dec}: unknown colormap (see /colorMaps)"),
+                    ));
                 }
                 None => {}
             }

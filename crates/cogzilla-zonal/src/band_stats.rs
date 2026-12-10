@@ -903,6 +903,88 @@ impl BandStatsAcc {
         Self { state: AccState::Floats64(values) }
     }
 
+    /// Stream a `u8` slice (with optional alpha mask) directly into a 256-bin histogram accumulator.
+    pub fn from_u8_slice(slice: &[u8], alpha: Option<&[u8]>) -> Self {
+        let mut acc = Self::for_sample_type(exactcover::SampleType::Uint8, slice.len());
+        let n = alpha.map_or(slice.len(), |a| slice.len().min(a.len()));
+        if n > 0 {
+            let data = exactcover::BandData::U8 {
+                data: std::borrow::Cow::Borrowed(&slice[..n]),
+                nodata: None,
+            };
+            let identity = TileTransformParams {
+                unscale: false,
+                scale: 1.0,
+                offset: 0.0,
+                nodata_override: None,
+            };
+            let _ = match alpha {
+                None => acc.push_tile_unmasked(&data, n, n, 1, identity),
+                Some(a) => acc.push_tile_masked(&data, n, n, 1, &a[..n], identity),
+            };
+        }
+        acc
+    }
+
+    /// Stream a boolean byte slice (`0` -> `0`, non-zero -> `1`, with optional alpha mask)
+    /// directly into a 256-bin histogram accumulator without heap allocation.
+    pub fn from_bool_slice(slice: &[u8], alpha: Option<&[u8]>) -> Self {
+        let mut acc = Self::for_sample_type(exactcover::SampleType::Uint8, slice.len());
+        let n = alpha.map_or(slice.len(), |a| slice.len().min(a.len()));
+        if n > 0 {
+            let identity = TileTransformParams {
+                unscale: false,
+                scale: 1.0,
+                offset: 0.0,
+                nodata_override: None,
+            };
+            let mut buf = [0u8; 4096];
+            let mut offset = 0;
+            while offset < n {
+                let len = (n - offset).min(buf.len());
+                for (dst, &src) in buf[..len].iter_mut().zip(&slice[offset..offset + len]) {
+                    *dst = u8::from(src != 0);
+                }
+                let data = exactcover::BandData::U8 {
+                    data: std::borrow::Cow::Borrowed(&buf[..len]),
+                    nodata: None,
+                };
+                let _ = match alpha {
+                    None => acc.push_tile_unmasked(&data, len, len, 1, identity),
+                    Some(a) => {
+                        acc.push_tile_masked(&data, len, len, 1, &a[offset..offset + len], identity)
+                    }
+                };
+                offset += len;
+            }
+        }
+        acc
+    }
+
+    /// Stream a `u16` slice (with optional alpha mask) directly into a 65,536-bin histogram
+    /// accumulator.
+    pub fn from_u16_slice(slice: &[u16], alpha: Option<&[u8]>) -> Self {
+        let mut acc = Self::for_sample_type(exactcover::SampleType::Uint16, slice.len());
+        let n = alpha.map_or(slice.len(), |a| slice.len().min(a.len()));
+        if n > 0 {
+            let data = exactcover::BandData::U16 {
+                data: std::borrow::Cow::Borrowed(&slice[..n]),
+                nodata: None,
+            };
+            let identity = TileTransformParams {
+                unscale: false,
+                scale: 1.0,
+                offset: 0.0,
+                nodata_override: None,
+            };
+            let _ = match alpha {
+                None => acc.push_tile_unmasked(&data, n, n, 1, identity),
+                Some(a) => acc.push_tile_masked(&data, n, n, 1, &a[..n], identity),
+            };
+        }
+        acc
+    }
+
     /// The collected `f32` values, when this accumulator holds them directly.
     pub fn f32_values(&self) -> Option<&[f32]> {
         match &self.state {

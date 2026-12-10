@@ -94,20 +94,15 @@ impl UrlAllowlist {
     /// Reject `uri` with [`IoError::Forbidden`] when this allowlist is enabled and `uri`
     /// falls outside `self.allowed_prefixes`.
     pub fn check_url(&self, uri: &str) -> Result<(), IoError> {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        if !self.allowed_prefixes.is_empty()
+            && !matches_any_prefix_with_opts(
+                &self.allowed_prefixes,
+                uri,
+                self.resolve_symlinks,
+            )
         {
-            if !self.allowed_prefixes.is_empty()
-                && !native::matches_any_prefix_with_opts(
-                    &self.allowed_prefixes,
-                    uri,
-                    self.resolve_symlinks,
-                )
-            {
-                return Err(IoError::Forbidden(crate::error::redact_http_url(uri)));
-            }
+            return Err(IoError::Forbidden(crate::error::redact_http_url(uri)));
         }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        let _ = uri;
         Ok(())
     }
 
@@ -198,236 +193,236 @@ pub fn allowlist_enabled() -> bool {
     false
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-mod native {
-    use super::*;
+fn is_vsi_uri(uri: &str) -> bool {
+    uri.starts_with("/vsicurl/")
+        || uri.starts_with("/vsis3/")
+        || uri.starts_with("/vsigs/")
+        || uri.starts_with("/vsiaz/")
+}
 
-    fn global_allowlist() -> &'static UrlAllowlist {
-        static GLOBAL: OnceLock<UrlAllowlist> = OnceLock::new();
-        GLOBAL.get_or_init(UrlAllowlist::from_env)
+fn is_local_candidate(uri: &str) -> bool {
+    !uri.contains("://") && !is_vsi_uri(uri)
+}
+
+/// True when `uri` falls under one of `prefixes`.
+///
+/// A prefix only matches at a path boundary, so `https://bucket.example.com`
+/// allows `https://bucket.example.com/a.tif` but not
+/// `https://bucket.example.com.evil.test/a.tif`. Locations containing raw or
+/// percent-encoded `..` segments (e.g. `%2e%2e`, `..%2f`, `%252e%252e`) or
+/// encoded path separators (`%2f`, `%5c`) never match, since they can climb
+/// out of an allowed prefix on downstream HTTP servers/proxies.
+pub fn matches_any_prefix(prefixes: &[String], uri: &str) -> bool {
+    matches_any_prefix_with_opts(prefixes, uri, false)
+}
+
+/// Same as [`matches_any_prefix`], with opt-in symlink canonicalization for local paths.
+fn matches_any_prefix_with_opts(
+    prefixes: &[String],
+    uri: &str,
+    resolve_symlinks: bool,
+) -> bool {
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    let _ = resolve_symlinks;
+
+    // Reject ASCII control characters (including `\t`, `\r`, `\n`), which WHATWG URL parsers
+    // (`url` / `reqwest`) silently strip before dot-segment resolution, enabling `.%09./` bypasses.
+    if uri.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return false;
     }
 
-    fn is_vsi_uri(uri: &str) -> bool {
-        uri.starts_with("/vsicurl/")
-            || uri.starts_with("/vsis3/")
-            || uri.starts_with("/vsigs/")
-            || uri.starts_with("/vsiaz/")
-    }
+    // Normalize `file:///path` and `file://localhost/path` to `/path` (Z1); reject remote
+    // `file://otherhost/...` URIs.
+    let (is_file_uri, normalized_uri) = match strip_file_uri_prefix(uri) {
+        Ok(Some(local)) => (true, local),
+        Ok(None) => (false, uri),
+        Err(NonLocalFileUriError) => return false,
+    };
 
-    fn is_local_candidate(uri: &str) -> bool {
-        !uri.contains("://") && !is_vsi_uri(uri)
-    }
-
-    /// True when `uri` falls under one of `prefixes`.
-    ///
-    /// A prefix only matches at a path boundary, so `https://bucket.example.com`
-    /// allows `https://bucket.example.com/a.tif` but not
-    /// `https://bucket.example.com.evil.test/a.tif`. Locations containing raw or
-    /// percent-encoded `..` segments (e.g. `%2e%2e`, `..%2f`, `%252e%252e`) or
-    /// encoded path separators (`%2f`, `%5c`) never match, since they can climb
-    /// out of an allowed prefix on downstream HTTP servers/proxies.
-    pub fn matches_any_prefix(prefixes: &[String], uri: &str) -> bool {
-        matches_any_prefix_with_opts(prefixes, uri, false)
-    }
-
-    /// Same as [`matches_any_prefix`], with opt-in symlink canonicalization for local paths.
-    pub(super) fn matches_any_prefix_with_opts(
-        prefixes: &[String],
-        uri: &str,
-        resolve_symlinks: bool,
-    ) -> bool {
-        // Reject ASCII control characters (including `\t`, `\r`, `\n`), which WHATWG URL parsers
-        // (`url` / `reqwest`) silently strip before dot-segment resolution, enabling `.%09./` bypasses.
-        if uri.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-            return false;
-        }
-
-        // Normalize `file:///path` and `file://localhost/path` to `/path` (Z1); reject remote
-        // `file://otherhost/...` URIs.
-        let (is_file_uri, normalized_uri) = match strip_file_uri_prefix(uri) {
-            Ok(Some(local)) => (true, local),
-            Ok(None) => (false, uri),
-            Err(NonLocalFileUriError) => return false,
-        };
-
-        // Unwrap GDAL `/vsicurl/http(s)://...` only for non-`file://` URIs so `file:///vsicurl/...`
-        // is never treated as HTTP by the allowlist while opened as a local path by the backend.
-        let (is_vsicurl, effective_uri) = if !is_file_uri {
-            if let Some(rest) = normalized_uri.strip_prefix("/vsicurl/") {
-                if !(rest.starts_with("http://") || rest.starts_with("https://")) {
-                    return false;
-                }
-                (true, rest)
-            } else {
-                (false, normalized_uri)
+    // Unwrap GDAL `/vsicurl/http(s)://...` only for non-`file://` URIs so `file:///vsicurl/...`
+    // is never treated as HTTP by the allowlist while opened as a local path by the backend.
+    let (is_vsicurl, effective_uri) = if !is_file_uri {
+        if let Some(rest) = normalized_uri.strip_prefix("/vsicurl/") {
+            if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+                return false;
             }
+            (true, rest)
         } else {
             (false, normalized_uri)
-        };
-
-        // For HTTP(S) URLs, inspect only the path component (before `?query` / `#fragment`) so valid
-        // AWS SigV4 presigned URLs (`%2F` in `X-Amz-Credential`) and Azure SAS URLs (`%2F` in base64
-        // `sig=`) are allowed. For cloud object URIs (`s3://`, `gs://`, `az://`, `abfs(s)://`, `/vsi*`)
-        // and local paths, `?` and `#` are literal path/key bytes — inspect the entire URI so
-        // `gs://allowed/public/?/../../../secret/key.tif` cannot bypass traversal checks.
-        let is_http = effective_uri.starts_with("http://") || effective_uri.starts_with("https://");
-        let inspect = if is_http {
-            effective_uri
-                .split(['?', '#'])
-                .next()
-                .unwrap_or(effective_uri)
-        } else {
-            effective_uri
-        };
-        if cogzilla_rt::text::has_encoded_traversal_or_control(inspect, false) {
-            return false;
         }
+    } else {
+        (false, normalized_uri)
+    };
 
-        let matches_boundary = |candidate: &str, local_only: bool| -> bool {
-            let cand_vsi = is_vsi_uri(candidate);
-            let cand_http = !cand_vsi
-                && (candidate.starts_with("http://") || candidate.starts_with("https://"));
+    // For HTTP(S) URLs, inspect only the path component (before `?query` / `#fragment`) so valid
+    // AWS SigV4 presigned URLs (`%2F` in `X-Amz-Credential`) and Azure SAS URLs (`%2F` in base64
+    // `sig=`) are allowed. For cloud object URIs (`s3://`, `gs://`, `az://`, `abfs(s)://`, `/vsi*`)
+    // and local paths, `?` and `#` are literal path/key bytes — inspect the entire URI so
+    // `gs://allowed/public/?/../../../secret/key.tif` cannot bypass traversal checks.
+    let is_http = effective_uri.starts_with("http://") || effective_uri.starts_with("https://");
+    let inspect = if is_http {
+        effective_uri.split(['?', '#']).next().unwrap_or(effective_uri)
+    } else {
+        effective_uri
+    };
+    if cogzilla_rt::text::has_encoded_traversal_or_control(inspect, false) {
+        return false;
+    }
+
+    let matches_boundary = |candidate: &str, local_only: bool| -> bool {
+        let cand_vsi = is_vsi_uri(candidate);
+        let cand_http =
+            !cand_vsi && (candidate.starts_with("http://") || candidate.starts_with("https://"));
+        prefixes.iter().any(|raw_p| {
+            let p = match strip_file_uri_prefix(raw_p.as_str()) {
+                Ok(Some(local_p)) => local_p,
+                _ => raw_p.as_str(),
+            };
+            if local_only && !is_local_candidate(p) {
+                return false;
+            }
+            // A local filesystem prefix (e.g. `/` or `file:///`) must never match GDAL VSI
+            // remote URIs (`/vsicurl/...`, `/vsis3/...`, `/vsigs/...`, `/vsiaz/...`).
+            if cand_vsi && is_local_candidate(p) {
+                return false;
+            }
+            let p = if cand_http {
+                p.strip_prefix("/vsicurl/").unwrap_or(p)
+            } else {
+                p
+            };
+            let matches_prefix = |pfx: &str| match candidate.strip_prefix(pfx) {
+                Some(rest) => rest.is_empty() || pfx.ends_with('/') || rest.starts_with('/'),
+                None => false,
+            };
+            if matches_prefix(p) {
+                return true;
+            }
+            // Canonicalize HTTP(S) prefixes (lowercasing host and stripping default ports
+            // `:80`/`:443`) so prefixes like `https://Bucket.Example.com:443/` still match
+            // WHATWG-normalized URLs without relaxing path-boundary or scheme checks.
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            if cand_http && (p.starts_with("http://") || p.starts_with("https://"))
+                && let Ok(parsed_p) = reqwest::Url::parse(p) {
+                    return matches_prefix(parsed_p.as_str());
+                }
+            false
+        })
+    };
+
+    let matched = if is_file_uri {
+        matches_boundary(normalized_uri, true)
+    } else {
+        matches_boundary(uri, false) || (is_vsicurl && matches_boundary(effective_uri, false))
+    };
+    if !matched {
+        return false;
+    }
+
+    // Opt-in symlink hardening (Z3): canonicalize local paths (and, when the leaf does not exist,
+    // the deepest existing ancestor) so symlinks inside an allowed directory pointing outside it
+    // are refused with 403 without leaking existence of files under an escaping symlinked parent.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    if resolve_symlinks && (is_file_uri || is_local_candidate(effective_uri)) {
+        let canon_matches_local_prefix = |canon_str: &str| -> bool {
             prefixes.iter().any(|raw_p| {
                 let p = match strip_file_uri_prefix(raw_p.as_str()) {
                     Ok(Some(local_p)) => local_p,
                     _ => raw_p.as_str(),
                 };
-                if local_only && !is_local_candidate(p) {
+                if !is_local_candidate(p) {
                     return false;
                 }
-                // A local filesystem prefix (e.g. `/` or `file:///`) must never match GDAL VSI
-                // remote URIs (`/vsicurl/...`, `/vsis3/...`, `/vsigs/...`, `/vsiaz/...`).
-                if cand_vsi && is_local_candidate(p) {
-                    return false;
-                }
-                let p = if cand_http {
-                    p.strip_prefix("/vsicurl/").unwrap_or(p)
-                } else {
-                    p
-                };
-                let matches_prefix = |pfx: &str| match candidate.strip_prefix(pfx) {
-                    Some(rest) => rest.is_empty() || pfx.ends_with('/') || rest.starts_with('/'),
+                let cp = std::fs::canonicalize(p)
+                    .map(|pb| pb.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| p.to_string());
+                match canon_str.strip_prefix(cp.as_str()) {
+                    Some(rest) => rest.is_empty() || cp.ends_with('/') || rest.starts_with('/'),
                     None => false,
-                };
-                if matches_prefix(p) {
-                    return true;
                 }
-                // Canonicalize HTTP(S) prefixes (lowercasing host and stripping default ports
-                // `:80`/`:443`) so prefixes like `https://Bucket.Example.com:443/` still match
-                // WHATWG-normalized URLs without relaxing path-boundary or scheme checks.
-                if cand_http
-                    && (p.starts_with("http://") || p.starts_with("https://"))
-                    && let Ok(parsed_p) = reqwest::Url::parse(p)
-                {
-                    return matches_prefix(parsed_p.as_str());
-                }
-                false
             })
         };
-
-        let matched = if is_file_uri {
-            matches_boundary(normalized_uri, true)
-        } else {
-            matches_boundary(uri, false) || (is_vsicurl && matches_boundary(effective_uri, false))
-        };
-        if !matched {
-            return false;
-        }
-
-        // Opt-in symlink hardening (Z3): canonicalize local paths (and, when the leaf does not exist,
-        // the deepest existing ancestor) so symlinks inside an allowed directory pointing outside it
-        // are refused with 403 without leaking existence of files under an escaping symlinked parent.
-        if resolve_symlinks && (is_file_uri || is_local_candidate(effective_uri)) {
-            let canon_matches_local_prefix = |canon_str: &str| -> bool {
-                prefixes.iter().any(|raw_p| {
-                    let p = match strip_file_uri_prefix(raw_p.as_str()) {
-                        Ok(Some(local_p)) => local_p,
-                        _ => raw_p.as_str(),
-                    };
-                    if !is_local_candidate(p) {
-                        return false;
-                    }
-                    let cp = std::fs::canonicalize(p)
-                        .map(|pb| pb.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| p.to_string());
-                    match canon_str.strip_prefix(cp.as_str()) {
-                        Some(rest) => rest.is_empty() || cp.ends_with('/') || rest.starts_with('/'),
-                        None => false,
-                    }
-                })
-            };
-            match std::fs::canonicalize(effective_uri) {
-                Ok(canon) => {
-                    if !canon_matches_local_prefix(&canon.to_string_lossy()) {
-                        return false;
-                    }
+        match std::fs::canonicalize(effective_uri) {
+            Ok(canon) => {
+                if !canon_matches_local_prefix(&canon.to_string_lossy()) {
+                    return false;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // Reject dangling symlinks outright (target could be outside the allowlist).
-                    if let Ok(meta) = std::fs::symlink_metadata(effective_uri)
-                        && meta.file_type().is_symlink()
-                    {
-                        return false;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Reject dangling symlinks outright (target could be outside the allowlist).
+                if let Ok(meta) = std::fs::symlink_metadata(effective_uri)
+                    && meta.file_type().is_symlink()
+                {
+                    return false;
+                }
+                // Walk up to the deepest existing ancestor and verify it stays inside an allowed
+                // local prefix (prevents `/allowed/link/missing` -> 404 vs `/allowed/link/exist` -> 403).
+                let mut cur_path = std::path::Path::new(effective_uri);
+                while let Some(parent) = cur_path.parent() {
+                    if parent.as_os_str().is_empty() {
+                        break;
                     }
-                    // Walk up to the deepest existing ancestor and verify it stays inside an allowed
-                    // local prefix (prevents `/allowed/link/missing` -> 404 vs `/allowed/link/exist` -> 403).
-                    let mut cur_path = std::path::Path::new(effective_uri);
-                    while let Some(parent) = cur_path.parent() {
-                        if parent.as_os_str().is_empty() {
+                    match std::fs::canonicalize(parent) {
+                        Ok(canon_parent) => {
+                            if !canon_matches_local_prefix(&canon_parent.to_string_lossy()) {
+                                return false;
+                            }
                             break;
                         }
-                        match std::fs::canonicalize(parent) {
-                            Ok(canon_parent) => {
-                                if !canon_matches_local_prefix(&canon_parent.to_string_lossy()) {
-                                    return false;
-                                }
-                                break;
-                            }
-                            Err(pe) if pe.kind() == std::io::ErrorKind::NotFound => {
-                                cur_path = parent;
-                            }
-                            Err(_) => return false,
+                        Err(pe) if pe.kind() == std::io::ErrorKind::NotFound => {
+                            cur_path = parent;
                         }
+                        Err(_) => return false,
                     }
                 }
-                Err(_) => return false,
             }
+            Err(_) => return false,
         }
+    }
 
-        // For HTTP(S) URLs, also canonicalize with `reqwest::Url::parse` (the exact parser used by
-        // outbound requests) so WHATWG normalization cannot escape the allowed prefix.
-        if is_http {
-            let Ok(parsed) = reqwest::Url::parse(effective_uri) else {
-                return false;
-            };
-            if parsed.path().split('/').any(|seg| seg == "..") {
-                return false;
-            }
-            let parsed_ok = matches_boundary(parsed.as_str(), false)
-                || (is_vsicurl
-                    && matches_boundary(&format!("/vsicurl/{}", parsed.as_str()), false));
-            if !parsed_ok {
-                return false;
-            }
+    // For HTTP(S) URLs, also canonicalize with `reqwest::Url::parse` (the exact parser used by
+    // outbound requests) so WHATWG normalization cannot escape the allowed prefix.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    if is_http {
+        let Ok(parsed) = reqwest::Url::parse(effective_uri) else {
+            return false;
+        };
+        if parsed.path().split('/').any(|seg| seg == "..") {
+            return false;
         }
-
-        true
+        let parsed_ok = matches_boundary(parsed.as_str(), false)
+            || (is_vsicurl && matches_boundary(&format!("/vsicurl/{}", parsed.as_str()), false));
+        if !parsed_ok {
+            return false;
+        }
     }
 
-    /// Reject `uri` with [`IoError::Forbidden`] when an allowlist is configured
-    /// and the location is outside it.
-    pub fn check_uri_allowed(uri: &str) -> Result<(), IoError> {
-        global_allowlist().check_url(uri)
-    }
-
-    /// Whether an allowlist is in force.
-    pub fn allowlist_enabled() -> bool {
-        global_allowlist().is_enabled()
-    }
-
-    #[cfg(test)]
-    mod tests;
+    true
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use native::{allowlist_enabled, check_uri_allowed, matches_any_prefix};
+mod native {
+    use super::*;
+
+fn global_allowlist() -> &'static UrlAllowlist {
+    static GLOBAL: OnceLock<UrlAllowlist> = OnceLock::new();
+    GLOBAL.get_or_init(UrlAllowlist::from_env)
+}
+
+/// Reject `uri` with [`IoError::Forbidden`] when an allowlist is configured
+/// and the location is outside it.
+pub fn check_uri_allowed(uri: &str) -> Result<(), IoError> {
+    global_allowlist().check_url(uri)
+}
+
+/// Whether an allowlist is in force.
+pub fn allowlist_enabled() -> bool {
+    global_allowlist().is_enabled()
+}
+
+#[cfg(test)]
+mod tests;
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use native::{allowlist_enabled, check_uri_allowed};

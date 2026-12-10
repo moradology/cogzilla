@@ -67,6 +67,7 @@ async fn nodata_matching_file_stays_on_xyz_fast_path_and_matches_none() {
         return_mask: true,
         buffer_px: 0,
         custom_colormap: None,
+        custom_algorithm: None,
         color_formula: None,
         ortho: OrthoOptions::default(),
     };
@@ -243,6 +244,7 @@ async fn auto_format_zero_decode_jpeg_passthrough_matches_explicit_jpeg_and_guar
         return_mask: true,
         buffer_px: 0,
         custom_colormap: None,
+        custom_algorithm: None,
         color_formula: None,
         ortho: OrthoOptions::default(),
     };
@@ -1236,4 +1238,534 @@ async fn read_xyz_bands_to_slab_enforces_working_mem_budget_before_fetch_or_empt
     );
     assert_eq!(ctx.stats.tiles_served.load(Ordering::Relaxed), 0);
     assert_eq!(budget.snapshot().live_bytes, 0);
+}
+
+#[tokio::test]
+async fn direct_to_slab_cog_reader_and_multi_cog_reader_bit_exact_parity() {
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+
+    let store = MemoryByteStore::new();
+    // 3-band COG with nodata value -9999.0 at a few pixels.
+    store.insert(
+        "mem://parity_rgb.tif",
+        GeoTiffBuilder::new(64, 64)
+            .bounds([0.0, 0.0, 10.0, 10.0])
+            .nodata(Some(-9999.0))
+            .build_f32_fn(3, |b, x, y| {
+                if x < 4 && y < 4 {
+                    -9999.0
+                } else {
+                    (b as f32 + 1.0) * 100.0 + x as f32 * 0.5 + y as f32 * 0.25
+                }
+            }),
+    );
+    // Two single-band COGs: same grid + shifted/different-resolution mixed grid.
+    store.insert(
+        "mem://parity_b1.tif",
+        GeoTiffBuilder::new(64, 64)
+            .bounds([0.0, 0.0, 10.0, 10.0])
+            .build_f32_fn(1, |_, x, y| 10.0 + x as f32 + y as f32 * 0.5),
+    );
+    store.insert(
+        "mem://parity_b2_same.tif",
+        GeoTiffBuilder::new(64, 64)
+            .bounds([0.0, 0.0, 10.0, 10.0])
+            .build_f32_fn(1, |_, x, y| 50.0 + x as f32 * 0.25 + y as f32),
+    );
+    store.insert(
+        "mem://parity_b2_mixed.tif",
+        GeoTiffBuilder::new(32, 32)
+            .bounds([0.0, 0.0, 10.0, 10.0])
+            .build_f32_fn(1, |_, x, y| 200.0 + x as f32 * 2.0 + y as f32),
+    );
+
+    let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+    let rgb_reader = CogReader::open(Arc::clone(&ctx), "mem://parity_rgb.tif")
+        .await
+        .unwrap();
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 10.0, 10.0], CrsModel::WGS84, 32, 32).unwrap();
+
+    // 1. CogReader::read (non-WebMercator bbox, nodata_override, return_mask true/false)
+    for (nodata_override, return_mask) in [(None, true), (None, false), (Some(100.0), true)] {
+        let opts = ReadOpts {
+            bands: crate::BandSelection::Indices(vec![1, 2, 3]),
+            resample: ResampleMode::Bilinear,
+            nodata_override,
+            return_mask,
+            ..ReadOpts::default()
+        };
+        let buf = rgb_reader.read(&geobox, &opts).await.unwrap();
+        let cog_nd = ctx.store.with_nodata(&rgb_reader.cog, nodata_override);
+        let eff_nd = normalize_nodata_override(&cog_nd, nodata_override);
+        let style = RenderStyle::Rgb {
+            bands_1based: [1, 2, 3],
+            rescale_min: [0.0; 3],
+            rescale_max: [1.0; 3],
+        };
+        let (raw, _) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
+            &ctx,
+            std::slice::from_ref(&cog_nd),
+            &crate::bbox::BboxRenderRequest {
+                bbox: geobox.bounds(),
+                dst_crs: &geobox.crs,
+                native_preview: false,
+                width: geobox.width,
+                height: geobox.height,
+                poly_mask: None,
+                style: &style,
+                resample: ResampleMode::Bilinear,
+                format: OutputFormat::RawF32,
+                nodata_override: eff_nd,
+                custom_lut: None,
+                color_formula: None,
+                return_mask,
+                unscale: false,
+                ortho: &OrthoOptions::default(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let (ref_slab, ref_mask) =
+            raw_f32_bytes_to_contiguous_slab(&raw, 3, 32 * 32, return_mask).unwrap();
+        let got_slice = buf.contiguous_f32().unwrap();
+        assert_eq!(got_slice.len(), ref_slab.len());
+        for (a, b) in got_slice.iter().zip(ref_slab.as_slice().iter()) {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "CogReader::read direct-to-slab mismatch (nodata={nodata_override:?}, mask={return_mask})"
+            );
+        }
+        assert_eq!(buf.mask(), &ref_mask);
+    }
+
+    // 2. MultiCogReader::read (same-grid AND mixed-grid)
+    let c1 = ctx.open_cog("mem://parity_b1.tif").await.unwrap();
+    let c2_same = ctx.open_cog("mem://parity_b2_same.tif").await.unwrap();
+    let c2_mixed = ctx.open_cog("mem://parity_b2_mixed.tif").await.unwrap();
+    for (label, cogs) in [
+        ("same_grid", vec![Arc::clone(&c1), c2_same]),
+        ("mixed_grid", vec![c1, c2_mixed]),
+    ] {
+        let multi = crate::MultiCogReader::new(Arc::clone(&ctx), cogs.clone());
+        let opts = ReadOpts {
+            bands: crate::BandSelection::Indices(vec![1, 2]),
+            resample: ResampleMode::Bilinear,
+            return_mask: true,
+            ..ReadOpts::default()
+        };
+        let buf = multi.read(&geobox, &opts).await.unwrap();
+        let style = RenderStyle::MultiBand {
+            bands_1based: vec![1, 2],
+        };
+        let (raw, _) = crate::bbox::render_bbox_style_with_ortho_and_affine(
+            &ctx,
+            &cogs,
+            &crate::bbox::BboxRenderRequest {
+                bbox: geobox.bounds(),
+                dst_crs: &geobox.crs,
+                native_preview: false,
+                width: geobox.width,
+                height: geobox.height,
+                poly_mask: None,
+                style: &style,
+                resample: ResampleMode::Bilinear,
+                format: OutputFormat::RawF32,
+                nodata_override: None,
+                custom_lut: None,
+                color_formula: None,
+                return_mask: true,
+                unscale: false,
+                ortho: &OrthoOptions::default(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let (ref_slab, ref_mask) =
+            raw_f32_bytes_to_contiguous_slab(&raw, 2, 32 * 32, true).unwrap();
+        let got_slice = buf.contiguous_f32().unwrap();
+        assert_eq!(got_slice.len(), ref_slab.len(), "{label}");
+        for (a, b) in got_slice.iter().zip(ref_slab.as_slice().iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "MultiCogReader::read {label} mismatch");
+        }
+        assert_eq!(buf.mask(), &ref_mask, "{label} mask mismatch");
+    }
+}
+
+#[cfg(all(feature = "stac", feature = "zonal"))]
+#[test]
+fn raster_buffer_to_statistics_streaming_matches_reference_across_dtypes_and_masks() {
+    let opts = cogzilla_zonal::StatsOptions::default();
+
+    // 1. F32 with AllValid and AlphaU8 masks
+    let gb = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 2).unwrap();
+    let vals = [1.0_f32, 2.0, f32::NAN, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let mut slab = AlignedF32Slab::new_uninit(8);
+    slab.as_mut_slice().copy_from_slice(&vals);
+    let buf_all_valid = RasterBuffer::try_new(
+        gb.clone(),
+        RasterStorage::ContiguousChw {
+            bands: 1,
+            data: RasterPlanes::F32(slab),
+        },
+        RasterMask::AllValid,
+        vec![],
+    )
+    .unwrap();
+    let got_av = raster_buffer_to_statistics(&buf_all_valid, &opts);
+    let ref_av = cogzilla_zonal::compute_f32_band_stats_typed(&vals, "b1", &opts);
+    assert_eq!(got_av.bands["b1"].to_json(), ref_av.to_json());
+
+    let mut slab2 = AlignedF32Slab::new_uninit(8);
+    slab2.as_mut_slice().copy_from_slice(&vals);
+    let alpha = vec![255, 0, 255, 255, 0, 255, 255, 255];
+    let buf_masked = RasterBuffer::try_new(
+        gb.clone(),
+        RasterStorage::ContiguousChw {
+            bands: 1,
+            data: RasterPlanes::F32(slab2),
+        },
+        RasterMask::AlphaU8(alpha.clone()),
+        vec![],
+    )
+    .unwrap();
+    let masked_vals: Vec<f32> = vals
+        .iter()
+        .zip(alpha.iter())
+        .map(|(&v, &a)| if a != 0 { v } else { f32::NAN })
+        .collect();
+    let got_m = raster_buffer_to_statistics(&buf_masked, &opts);
+    let ref_m = cogzilla_zonal::compute_f32_band_stats_typed(&masked_vals, "b1", &opts);
+    assert_eq!(got_m.bands["b1"].to_json(), ref_m.to_json());
+
+    // 2. U8 (HistU8 zero-heap-alloc path) matches reference stats
+    let u8_vals = vec![10u8, 20, 30, 40, 50, 60, 70, 80];
+    let buf_u8 = RasterBuffer::try_new(
+        gb.clone(),
+        RasterStorage::ContiguousChw {
+            bands: 1,
+            data: RasterPlanes::U8(u8_vals.clone()),
+        },
+        RasterMask::AlphaU8(alpha.clone()),
+        vec![],
+    )
+    .unwrap();
+    let u8_ref_vals: Vec<f32> = u8_vals
+        .iter()
+        .zip(alpha.iter())
+        .map(|(&v, &a)| if a != 0 { f32::from(v) } else { f32::NAN })
+        .collect();
+    let got_u8 = raster_buffer_to_statistics(&buf_u8, &opts);
+    let ref_u8 = cogzilla_zonal::compute_f32_band_stats_typed(&u8_ref_vals, "b1", &opts);
+    let got_u8_j = got_u8.bands["b1"].to_json();
+    let ref_u8_j = ref_u8.to_json();
+    assert_eq!(got_u8_j["count"], ref_u8_j["count"]);
+    assert_eq!(got_u8_j["mean"], ref_u8_j["mean"]);
+    assert_eq!(got_u8_j["valid_pixels"], ref_u8_j["valid_pixels"]);
+    assert_eq!(got_u8_j["masked_pixels"], ref_u8_j["masked_pixels"]);
+
+    // 3. F64 preserves 64-bit precision without f32 truncation
+    let precise = 1_000_000_000.0_f64 + 0.125;
+    let f64_vals = vec![precise, precise + 1.0, precise + 2.0, precise + 3.0, f64::NAN, precise + 4.0, precise + 5.0, precise + 6.0];
+    let buf_f64 = RasterBuffer::try_new(
+        gb,
+        RasterStorage::ContiguousChw {
+            bands: 1,
+            data: RasterPlanes::F64(f64_vals.clone()),
+        },
+        RasterMask::AllValid,
+        vec![],
+    )
+    .unwrap();
+    let got_f64 = raster_buffer_to_statistics(&buf_f64, &opts);
+    let ref_f64 = cogzilla_zonal::compute_f64_band_stats(&f64_vals, "b1", &opts);
+    assert_eq!(got_f64.bands["b1"].to_json(), ref_f64);
+}
+
+#[cfg(all(feature = "stac", feature = "zonal"))]
+#[ignore = "reproducible release-mode benchmark for issue #2720"]
+#[tokio::test]
+async fn bench_issue_2720_direct_slab_and_stats() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://bench_rgb.tif",
+        GeoTiffBuilder::new(512, 512)
+            .bounds([0.0, 0.0, 10.0, 10.0])
+            .build_f32_fn(3, |b, x, y| (b as f32 + 1.0) * 100.0 + (x as f32) * 0.25 + (y as f32) * 0.125),
+    );
+    store.insert(
+        "mem://bench_b1.tif",
+        GeoTiffBuilder::new(512, 512)
+            .bounds([0.0, 0.0, 10.0, 10.0])
+            .build_f32_fn(1, |_, x, y| 10.0 + (x as f32) * 0.25 + (y as f32) * 0.125),
+    );
+    store.insert(
+        "mem://bench_b2_same.tif",
+        GeoTiffBuilder::new(512, 512)
+            .bounds([0.0, 0.0, 10.0, 10.0])
+            .build_f32_fn(1, |_, x, y| 50.0 + (x as f32) * 0.125 + (y as f32) * 0.25),
+    );
+    store.insert(
+        "mem://bench_b3_same.tif",
+        GeoTiffBuilder::new(512, 512)
+            .bounds([0.0, 0.0, 10.0, 10.0])
+            .build_f32_fn(1, |_, x, y| 90.0 + (x as f32) * 0.0625 + (y as f32) * 0.0625),
+    );
+    store.insert(
+        "mem://bench_b2_mixed.tif",
+        GeoTiffBuilder::new(256, 256)
+            .bounds([0.0, 0.0, 10.0, 10.0])
+            .build_f32_fn(1, |_, x, y| 50.0 + (x as f32) * 0.25 + (y as f32) * 0.5),
+    );
+    store.insert(
+        "mem://bench_b3_mixed.tif",
+        GeoTiffBuilder::new(256, 256)
+            .bounds([0.0, 0.0, 10.0, 10.0])
+            .build_f32_fn(1, |_, x, y| 90.0 + (x as f32) * 0.125 + (y as f32) * 0.125),
+    );
+
+    let ctx = Arc::new(TilerContext::new(store, 64 * 1024 * 1024));
+    let rgb_reader = CogReader::open(Arc::clone(&ctx), "mem://bench_rgb.tif").await.unwrap();
+    let c1 = ctx.open_cog("mem://bench_b1.tif").await.unwrap();
+    let c2_same = ctx.open_cog("mem://bench_b2_same.tif").await.unwrap();
+    let c3_same = ctx.open_cog("mem://bench_b3_same.tif").await.unwrap();
+    let c2_mixed = ctx.open_cog("mem://bench_b2_mixed.tif").await.unwrap();
+    let c3_mixed = ctx.open_cog("mem://bench_b3_mixed.tif").await.unwrap();
+
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 10.0, 10.0], CrsModel::WGS84, 512, 512).unwrap();
+    let opts = ReadOpts {
+        bands: crate::BandSelection::Indices(vec![1, 2, 3]),
+        resample: ResampleMode::Bilinear,
+        return_mask: true,
+        ..ReadOpts::default()
+    };
+    let style_rgb = RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0; 3],
+        rescale_max: [1.0; 3],
+    };
+    let style_multi = RenderStyle::MultiBand {
+        bands_1based: vec![1, 2, 3],
+    };
+    let ortho = OrthoOptions::default();
+
+    // Warm block cache
+    let f32_buf = rgb_reader.read(&geobox, &opts).await.unwrap();
+    let same_cogs = vec![Arc::clone(&c1), c2_same, c3_same];
+    let mixed_cogs = vec![c1, c2_mixed, c3_mixed];
+    let multi_same = crate::MultiCogReader::new(Arc::clone(&ctx), same_cogs.clone());
+    let multi_mixed = crate::MultiCogReader::new(Arc::clone(&ctx), mixed_cogs.clone());
+    let _ = multi_same.read(&geobox, &opts).await.unwrap();
+    let _ = multi_mixed.read(&geobox, &opts).await.unwrap();
+
+    let iters = 30usize;
+    let npix = 512 * 512;
+
+    // 1. CogReader::read (512x512 3-band bbox)
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        black_box(rgb_reader.read(&geobox, &opts).await.unwrap());
+    }
+    let cog_new_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let (raw, _) = crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
+            &ctx,
+            std::slice::from_ref(&rgb_reader.cog),
+            &crate::bbox::BboxRenderRequest {
+                bbox: geobox.bounds(),
+                dst_crs: &geobox.crs,
+                native_preview: false,
+                width: 512,
+                height: 512,
+                poly_mask: None,
+                style: &style_rgb,
+                resample: ResampleMode::Bilinear,
+                format: OutputFormat::RawF32,
+                nodata_override: None,
+                custom_lut: None,
+                color_formula: None,
+                return_mask: true,
+                unscale: false,
+                ortho: &ortho,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        black_box(raw_f32_bytes_to_contiguous_slab(&raw, 3, npix, true).unwrap());
+    }
+    let cog_old_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    // 2. MultiCogReader::read same-grid (512x512 3-band)
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        black_box(multi_same.read(&geobox, &opts).await.unwrap());
+    }
+    let msame_new_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let (raw, _) = crate::bbox::render_bbox_style_with_ortho_and_affine(
+            &ctx,
+            &same_cogs,
+            &crate::bbox::BboxRenderRequest {
+                bbox: geobox.bounds(),
+                dst_crs: &geobox.crs,
+                native_preview: false,
+                width: 512,
+                height: 512,
+                poly_mask: None,
+                style: &style_multi,
+                resample: ResampleMode::Bilinear,
+                format: OutputFormat::RawF32,
+                nodata_override: None,
+                custom_lut: None,
+                color_formula: None,
+                return_mask: true,
+                unscale: false,
+                ortho: &ortho,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        black_box(raw_f32_bytes_to_contiguous_slab(&raw, 3, npix, true).unwrap());
+    }
+    let msame_old_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    // 3. MultiCogReader::read mixed-grid (512x512 3-band)
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        black_box(multi_mixed.read(&geobox, &opts).await.unwrap());
+    }
+    let mmix_new_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let (raw, _) = crate::bbox::render_bbox_style_with_ortho_and_affine(
+            &ctx,
+            &mixed_cogs,
+            &crate::bbox::BboxRenderRequest {
+                bbox: geobox.bounds(),
+                dst_crs: &geobox.crs,
+                native_preview: false,
+                width: 512,
+                height: 512,
+                poly_mask: None,
+                style: &style_multi,
+                resample: ResampleMode::Bilinear,
+                format: OutputFormat::RawF32,
+                nodata_override: None,
+                custom_lut: None,
+                color_formula: None,
+                return_mask: true,
+                unscale: false,
+                ortho: &ortho,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        black_box(raw_f32_bytes_to_contiguous_slab(&raw, 3, npix, true).unwrap());
+    }
+    let mmix_old_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    // 4. raster_buffer_to_statistics (512x512 3-band F32 AllValid & U8 AllValid)
+    let sopts = cogzilla_zonal::StatsOptions::default();
+    let baseline_stats = |buf: &RasterBuffer| -> DatasetStatistics {
+        let n = buf.pixels();
+        let alpha = buf.mask.to_alpha_vec(n);
+        let mut stats = DatasetStatistics::new();
+        for b in 0..buf.bands() {
+            let pixels: Vec<f32> = buf
+                .band_to_f32(b)
+                .unwrap_or_else(|| vec![f32::NAN; n])
+                .into_iter()
+                .zip(alpha.iter())
+                .map(|(v, &a)| if a != 0 && v.is_finite() { v } else { f32::NAN })
+                .collect();
+            let name = format!("b{}", b + 1);
+            let jv = cogzilla_zonal::compute_f32_band_stats(&pixels, &name, &sopts);
+            stats.bands.insert(name, json_to_band_stats(&jv));
+        }
+        stats
+    };
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        black_box(raster_buffer_to_statistics(&f32_buf, &sopts));
+    }
+    let stats_f32_new_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        black_box(baseline_stats(&f32_buf));
+    }
+    let stats_f32_old_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    let u8_buf = RasterBuffer::try_new(
+        geobox.clone(),
+        RasterStorage::ContiguousChw {
+            bands: 3,
+            data: RasterPlanes::U8((0..(3 * npix)).map(|i| (i % 256) as u8).collect()),
+        },
+        RasterMask::AllValid,
+        vec![],
+    )
+    .unwrap();
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        black_box(raster_buffer_to_statistics(&u8_buf, &sopts));
+    }
+    let stats_u8_new_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        black_box(baseline_stats(&u8_buf));
+    }
+    let stats_u8_old_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+    // 5. band_as_f32 (zero-copy Cow::Borrowed) vs band_to_f32 (allocating Vec<f32>)
+    let band_iters = 500usize;
+    let t0 = Instant::now();
+    for _ in 0..band_iters {
+        for b in 0..3 {
+            black_box(f32_buf.band_as_f32(b).unwrap().as_ptr());
+        }
+    }
+    let band_as_ns = t0.elapsed().as_secs_f64() * 1e9 / (band_iters * 3) as f64;
+
+    let t0 = Instant::now();
+    for _ in 0..band_iters {
+        for b in 0..3 {
+            black_box(f32_buf.band_to_f32(b).unwrap().as_ptr());
+        }
+    }
+    let band_to_ns = t0.elapsed().as_secs_f64() * 1e9 / (band_iters * 3) as f64;
+
+    eprintln!(
+        "\n=== Issue #2720 Release Benchmark (512x512, 3 bands, {iters} iters) ===\n\
+         CogReader::read (bbox)      : old={cog_old_us:8.1} us | new={cog_new_us:8.1} us | speedup={:.2}x\n\
+         MultiCogReader::read (same) : old={msame_old_us:8.1} us | new={msame_new_us:8.1} us | speedup={:.2}x\n\
+         MultiCogReader::read (mixed): old={mmix_old_us:8.1} us | new={mmix_new_us:8.1} us | speedup={:.2}x\n\
+         stats (F32 AllValid)        : old={stats_f32_old_us:8.1} us | new={stats_f32_new_us:8.1} us | speedup={:.2}x\n\
+         stats (U8  AllValid)        : old={stats_u8_old_us:8.1} us | new={stats_u8_new_us:8.1} us | speedup={:.2}x\n\
+         band_as_f32 vs band_to_f32  : old={band_to_ns:8.1} ns | new={band_as_ns:8.1} ns | speedup={:.1}x\n",
+        cog_old_us / cog_new_us,
+        msame_old_us / msame_new_us,
+        mmix_old_us / mmix_new_us,
+        stats_f32_old_us / stats_f32_new_us,
+        stats_u8_old_us / stats_u8_new_us,
+        band_to_ns / band_as_ns.max(0.1),
+    );
 }

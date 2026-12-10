@@ -143,6 +143,11 @@ fn origin_fingerprint(source: &CogSource) -> u64 {
             )
                 .hash(&mut h);
         }
+        CogSource::Custom { store, uri } => {
+            let scheme = uri.split_once("://").map_or("", |(s, _)| s);
+            let ptr = Arc::as_ptr(store) as *const () as usize;
+            (5u8, store.store_id(), ptr, scheme).hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -269,6 +274,7 @@ enum ObjectKey {
     S3(Option<String>, String, String),
     Gcs(String, String, String),
     Azure(Option<String>, String, String, String),
+    Custom(u64, usize, String),
 }
 
 impl From<&CogSource> for ObjectKey {
@@ -291,6 +297,10 @@ impl From<&CogSource> for ObjectKey {
                 target.container.clone(),
                 target.blob.clone(),
             ),
+            CogSource::Custom { uri, store } => {
+                let ptr = Arc::as_ptr(store) as *const () as usize;
+                Self::Custom(store.store_id(), ptr, uri.clone())
+            }
         }
     }
 }
@@ -998,6 +1008,7 @@ fn source_display_uri(source: &CogSource) -> Cow<'_, str> {
         CogSource::RemoteAzure { target, .. } => {
             Cow::Owned(format!("az://{}/{}", target.container, target.blob))
         }
+        CogSource::Custom { uri, .. } => Cow::Borrowed(uri.as_str()),
     }
 }
 

@@ -76,6 +76,12 @@ pub enum CogSource {
         metrics: Arc<IoMetrics>,
         limiter: Arc<AimdLimiter>,
     },
+    /// User-registered custom [`crate::ByteStore`] backend bound to a URI scheme
+    /// (via `CogStoreBuilder::register_scheme_store` or `CogStore::register_scheme_store`).
+    Custom {
+        uri: String,
+        store: Arc<dyn crate::erased::ErasedByteStore>,
+    },
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -107,6 +113,11 @@ impl std::fmt::Debug for CogSource {
                 .debug_struct("CogSource::RemoteAzure")
                 .field("target", target)
                 .finish_non_exhaustive(),
+            Self::Custom { uri, store } => f
+                .debug_struct("CogSource::Custom")
+                .field("uri", &redact_http_url(uri))
+                .field("store_id", &store.store_id())
+                .finish(),
         }
     }
 }
@@ -676,7 +687,7 @@ impl CogSource {
                 },
                 target,
             }),
-            Self::LocalFile { .. } | Self::RemoteHttp { .. } => None,
+            Self::LocalFile { .. } | Self::RemoteHttp { .. } | Self::Custom { .. } => None,
         }
     }
 
@@ -771,6 +782,10 @@ impl CogSource {
                 )
                 .await
             }
+            Self::Custom { uri, store } => {
+                let len = end.saturating_sub(start);
+                store.get_range_validated(uri, start, len, validator).await
+            }
             _ => unreachable!("cloud variants handled above"),
         }
     }
@@ -862,6 +877,7 @@ impl CogSource {
                 .await;
                 normalize_suffix_response(res, suffix_bytes)
             }
+            Self::Custom { uri, store } => store.get_suffix(uri, suffix_bytes).await,
             _ => unreachable!("cloud variants handled above"),
         }
     }
@@ -907,6 +923,7 @@ impl CogSource {
                     .await
                     .map(|rr| rr.total_size),
             ),
+            Self::Custom { uri, store } => store.get_size(uri).await,
             _ => unreachable!("cloud variants handled above"),
         }
     }
@@ -957,6 +974,7 @@ impl CogSource {
                 )
                 .await
             }
+            Self::Custom { uri, store } => Ok(store.is_unchanged(uri, validator).await),
             _ => unreachable!("cloud variants handled above"),
         }
     }
@@ -1035,6 +1053,7 @@ impl CogSource {
                 }
                 Ok(Bytes::from(buf))
             }
+            Self::Custom { uri, store } => store.get_bytes_capped(uri, max_bytes).await,
             _ => unreachable!("cloud variants handled above"),
         }
     }
@@ -1106,6 +1125,9 @@ impl CogSource {
                 bytes: self.fetch_object_capped(max_bytes).await?,
                 validator: None,
             }),
+            Self::Custom { uri, store } => {
+                store.get_object_conditional(uri, max_bytes, validator).await
+            }
             _ => unreachable!("cloud variants handled above"),
         }
     }
@@ -1203,7 +1225,8 @@ impl CogSource {
             Self::RemoteS3 { .. }
             | Self::RemoteHttp { .. }
             | Self::RemoteGcs { .. }
-            | Self::RemoteAzure { .. } => Ok(false),
+            | Self::RemoteAzure { .. }
+            | Self::Custom { .. } => Ok(false),
         }
     }
 
@@ -1270,7 +1293,8 @@ impl CogSource {
             Self::RemoteS3 { .. }
             | Self::RemoteHttp { .. }
             | Self::RemoteGcs { .. }
-            | Self::RemoteAzure { .. } => Ok(None),
+            | Self::RemoteAzure { .. }
+            | Self::Custom { .. } => Ok(None),
         }
     }
 }

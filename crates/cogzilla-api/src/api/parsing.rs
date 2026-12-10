@@ -232,6 +232,9 @@ pub enum QueryErrorKind {
     InvalidValue,
     /// `colormap=` was provided with an empty value (ignored by pgSTAC routes).
     EmptyColormap,
+    /// `colormap_name=` did not match any built-in colormap (may still match a custom
+    /// colormap registered on `TileEngine`).
+    UnknownColormapName,
     /// `assets=...|bidx=...` had invalid band indices (handled separately by pgSTAC routes).
     InvalidAssetBidx,
     /// `pixel_selection` was given an unknown selection method.
@@ -340,7 +343,7 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     let family = segs.first().copied().unwrap_or("");
     if !matches!(
         family,
-        "cog" | "stac" | "mosaicjson" | "mosaic" | "tiles" | "colorMaps" | "zarr" | "pmtiles"
+        "cog" | "stac" | "mosaicjson" | "mosaic" | "tiles" | "colorMaps" | "zarr" | "pmtiles" | "datasets"
     ) {
         return Ok(());
     }
@@ -362,8 +365,9 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
 
     if family != "tiles" && family != "colorMaps" {
         let last = segs.last().copied().unwrap_or("");
+        let min_tms_segs = if family == "datasets" { 4 } else { 3 };
         let tms = if matches!(last, "tilejson.json" | "map.html" | "WMTSCapabilities.xml")
-            && segs.len() >= 3
+            && segs.len() >= min_tms_segs
         {
             Some(segs[segs.len() - 2])
         } else {

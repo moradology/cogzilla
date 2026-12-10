@@ -326,7 +326,8 @@ pub fn own_error(e: &QueryParseError) -> bool {
         }
         QueryErrorKind::UnsupportedAlgorithm
         | QueryErrorKind::UnsupportedTms
-        | QueryErrorKind::InvalidRange => false,
+        | QueryErrorKind::InvalidRange
+        | QueryErrorKind::UnknownColormapName => false,
     }
 }
 

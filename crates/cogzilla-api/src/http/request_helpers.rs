@@ -72,6 +72,9 @@ pub(super) fn resolve_custom_lut_opt(
     cog: Option<&cogzilla_tiler::OpenedCog>,
     bands: &RenderStyle,
 ) -> Result<Option<CustomColormapLookup>, TilerError> {
+    if let Some(ref registered) = pq.registered_colormap {
+        return Ok(Some(registered.clone().with_space(pq.colormap_space)));
+    }
     let kind = cogzilla_tiler::plan::dims::colormap_json_kind(pq.colormap_type_linear, pq.colormap_space);
     cogzilla_tiler::plan::dims::resolve_custom_lut(
         pq.custom_colormap_json.as_deref(), !pq.rescale.is_empty(), kind, pq.colormap_explicit, cog, bands,
@@ -92,7 +95,7 @@ pub(super) fn has_embedded_palette(
     bands: &RenderStyle,
 ) -> bool {
     cogzilla_tiler::plan::dims::has_embedded_palette(
-        pq.custom_colormap_json.is_some(), pq.colormap_explicit, !pq.rescale.is_empty(), cog, bands,
+        pq.custom_colormap_json.is_some() || pq.registered_colormap.is_some(), pq.colormap_explicit, !pq.rescale.is_empty(), cog, bands,
     )
 }
 

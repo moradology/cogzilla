@@ -234,9 +234,13 @@ pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpe
             detail: err.message.clone(),
         });
     }
-    build_zarr_render_spec(ZarrRenderSpecParams {
+    let mut spec = build_zarr_render_spec(ZarrRenderSpecParams {
         buffer: c.buffer,
-        algorithm: c.algorithm.as_deref(),
+        algorithm: if c.registered_algorithm.is_some() {
+            None
+        } else {
+            c.algorithm.as_deref()
+        },
         complex_mode: c.complex_mode,
         expression: c.expr_raw.as_deref(),
         custom_colormap_json: c.custom_colormap_json.as_deref(),
@@ -260,7 +264,11 @@ pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpe
         speckle_window: c.speckle_window,
         speckle_looks: c.speckle_looks,
         speckle_to_db: c.speckle_to_db,
-    })
+    })?;
+    if let Some(ref registered) = c.registered_colormap {
+        spec.custom_cmap = Some(registered.clone().with_space(c.colormap_space));
+    }
+    Ok(spec)
 }
 
 pub(super) fn zarr_contour_spec(

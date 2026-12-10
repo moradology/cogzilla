@@ -409,6 +409,12 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
         false
     }
 
+    /// Whether this store handles `uri` through a registered custom scheme or fallback backend
+    /// (rather than local filesystem paths).
+    fn handles_custom_uri(&self, _uri: &str) -> bool {
+        false
+    }
+
     /// Process-unique identifier for cache isolation (preserved across `Clone`).
     ///
     /// Downstream caches (such as PMTiles archive/tile caches) key entries by `store_id()` so
@@ -578,6 +584,10 @@ impl<T: ByteStore> ByteStore for Arc<T> {
 
     fn is_local_fs(&self) -> bool {
         (**self).is_local_fs()
+    }
+
+    fn handles_custom_uri(&self, uri: &str) -> bool {
+        (**self).handles_custom_uri(uri)
     }
 
     fn store_id(&self) -> u64 {

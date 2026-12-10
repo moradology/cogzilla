@@ -292,12 +292,14 @@ pub async fn open_pmtiles<S: CogBlockStore>(
             CogSource::RemoteHttp { .. }
             | CogSource::RemoteS3 { .. }
             | CogSource::RemoteGcs { .. }
-            | CogSource::RemoteAzure { .. } => {
+            | CogSource::RemoteAzure { .. }
+            | CogSource::Custom { .. } => {
                 let scheme_tag = match source {
                     CogSource::RemoteHttp { .. } => "http",
                     CogSource::RemoteS3 { .. } => "s3",
                     CogSource::RemoteGcs { .. } => "gcs",
                     CogSource::RemoteAzure { .. } => "azure",
+                    CogSource::Custom { .. } => "custom",
                     CogSource::LocalFile { .. } => unreachable!(),
                 };
                 open_speculative_pmtiles(

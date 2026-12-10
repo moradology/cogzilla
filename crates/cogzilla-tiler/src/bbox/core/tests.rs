@@ -1681,6 +1681,7 @@ async fn render_bbox_core_multi_cog_homogeneous_fused_stats_and_rpc00b() {
         &ctx,
         std::slice::from_ref(&cog1),
         stats_req,
+        BboxOutputTarget::Encoded,
         Some((&stats_opts, "b1")),
     )
     .await
@@ -1693,6 +1694,10 @@ async fn render_bbox_core_multi_cog_homogeneous_fused_stats_and_rpc00b() {
             let vals = decode_f32s(&raw);
             assert_eq!(vals.len(), 16);
             assert!(vals.iter().all(|v| (*v - 10.0).abs() < 1e-5));
+        }
+        BboxRenderOutput::F32Slab(slab, _) => {
+            assert_eq!(slab.len(), 16);
+            assert!(slab.as_slice().iter().all(|v| (*v - 10.0).abs() < 1e-5));
         }
     }
 

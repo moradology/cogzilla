@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cogzilla_io::{ByteStore, CogSource, CogStore, IoError, MemoryByteStore, TileByteReq};
+use cogzilla_io::{
+    ByteStore, ByteStoreExt, CoalesceConfig, CogSource, CogStore, DiskBlockCache, IoError,
+    MemoryByteStore, OriginLimiterPool, TileByteReq, UrlAllowlist,
+};
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -513,4 +516,61 @@ async fn bytestore_backend_discrepancies_are_documented() {
             actual: Some(actual),
         } if *limit == payload.len() - 1 && *actual == payload.len() as u64
     ));
+}
+
+#[tokio::test]
+async fn bytestore_conformance_middleware_layers_and_full_stack() {
+    let payload = sample_payload(4096);
+    let existing = "mem://conformance-mw/object.bin";
+    let missing = "mem://conformance-mw/does-not-exist.bin";
+
+    let mem = MemoryByteStore::new();
+    mem.insert(existing, payload.clone());
+
+    let allowlist = UrlAllowlist::new(vec!["mem://conformance-mw/".into()], false);
+
+    // Individual layers
+    let allowlisted = mem.clone().with_allowlist(allowlist.clone());
+    assert_ne!(allowlisted.store_id(), 0);
+    run_bytestore_conformance(&allowlisted, existing, missing, &payload).await;
+
+    let cached = mem.clone().with_cache(1024 * 1024);
+    assert_ne!(cached.store_id(), 0);
+    run_bytestore_conformance(&cached, existing, missing, &payload).await;
+
+    let limited = mem.clone().with_limiter(OriginLimiterPool::new(2, 8));
+    assert_ne!(limited.store_id(), 0);
+    run_bytestore_conformance(&limited, existing, missing, &payload).await;
+
+    let coalesced_imm = mem.clone().with_coalescing(CoalesceConfig::immediate());
+    assert_ne!(coalesced_imm.store_id(), 0);
+    run_bytestore_conformance(&coalesced_imm, existing, missing, &payload).await;
+
+    let coalesced_win = mem
+        .clone()
+        .with_coalescing(CoalesceConfig::fixed(std::time::Duration::from_millis(2)));
+    assert_ne!(coalesced_win.store_id(), 0);
+    run_bytestore_conformance(&coalesced_win, existing, missing, &payload).await;
+
+    let disk_dir = TempDir::new("disk_mw_1021");
+    let disk_cache = DiskBlockCache::open(disk_dir.path(), 4 * 1024 * 1024).expect("open disk cache");
+    let disk_cached = mem.clone().with_disk_cache(Arc::clone(&disk_cache));
+    assert_ne!(disk_cached.store_id(), 0);
+    run_bytestore_conformance(&disk_cached, existing, missing, &payload).await;
+    disk_cached.flush();
+    // Run a second pass over the warm disk cache to verify disk-hit metadata/total_size parity.
+    run_bytestore_conformance(&disk_cached, existing, missing, &payload).await;
+
+    // Full composed stack: Allowlist -> Cached -> DiskCached -> Coalesced -> Limited -> MemoryByteStore
+    let full_disk_dir = TempDir::new("full_mw_1021");
+    let full_disk_cache =
+        DiskBlockCache::open(full_disk_dir.path(), 4 * 1024 * 1024).expect("open disk cache");
+    let full_stack = mem
+        .with_limiter(OriginLimiterPool::new(2, 8))
+        .with_coalescing(CoalesceConfig::fixed(std::time::Duration::from_millis(2)))
+        .with_disk_cache(full_disk_cache)
+        .with_cache(1024 * 1024)
+        .with_allowlist(allowlist);
+    assert_ne!(full_stack.store_id(), 0);
+    run_bytestore_conformance(&full_stack, existing, missing, &payload).await;
 }

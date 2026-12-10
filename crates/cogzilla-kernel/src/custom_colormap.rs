@@ -5,7 +5,10 @@
 //! `rescale=` switches classified rasters from raw class lookup to rescaled lookup), so it lives
 //! here, next to the map.
 
-use cmaps::{ColormapError, ColormapErrorKind, ColormapView, CustomColormap, JsonKind, Rescale};
+use cmaps::{
+    ColormapError, ColormapErrorKind, ColormapSpace, ColormapView, CustomColormap, JsonKind,
+    Rescale,
+};
 
 /// How pixel values are turned into [`CustomColormap`] keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,6 +58,51 @@ impl CustomColormapLookup {
             CustomColormap::from_rgba_palette(entries),
             ColormapKeys::Raw,
         )
+    }
+
+    /// Build a continuous 256-entry RGBA LUT colormap (like built-in [`cmaps::ColormapName`] ramps).
+    ///
+    /// Uses rescaled `[min, max] -> 0..=255` lookup ([`ColormapKeys::Rescaled`]).
+    pub fn from_rgba_lut(entries: &[[u8; 4]; 256]) -> Self {
+        Self::new(
+            CustomColormap::from_rgba_palette(entries),
+            ColormapKeys::Rescaled,
+        )
+    }
+
+    /// Sample this colormap across `0..=255` into a 256-entry `[r, g, b, a]` lookup table
+    /// (useful for `/colorMaps/{id}` JSON and legend rendering).
+    pub fn to_rgba_lut(&self) -> [[u8; 4]; 256] {
+        let mut out = [[0u8; 4]; 256];
+        match self.map.view() {
+            ColormapView::Discrete { dense, .. } => {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    *dst = dense.rgba(i as u8);
+                }
+            }
+            _ => {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    *dst = self.color(i as f32, 0.0, 255.0);
+                }
+            }
+        }
+        out
+    }
+
+    /// Return a copy of this colormap using `space` for linear ramp interpolation.
+    ///
+    /// Discrete and interval colormaps are returned unchanged.
+    pub fn with_space(self, space: ColormapSpace) -> Self {
+        match self.map.view() {
+            ColormapView::Linear { stops, space: cur } if cur != space => {
+                if let Ok(rebuilt) = CustomColormap::linear(stops.iter().copied(), space) {
+                    Self::new(rebuilt, self.keys)
+                } else {
+                    self
+                }
+            }
+            _ => self,
+        }
     }
 
     /// Parse a TiTiler custom JSON colormap (`kind` decides what an object is). Empty `{}` /
@@ -186,5 +234,32 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(lookup.color(3.0, 0.0, 1.0), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn rgba_lut_round_trips_and_rescales() {
+        let mut entries = [[0u8; 4]; 256];
+        for (i, dst) in entries.iter_mut().enumerate() {
+            *dst = [i as u8, 255 - i as u8, 64, 255];
+        }
+        let lookup = CustomColormapLookup::from_rgba_lut(&entries);
+        assert_eq!(lookup.keys(), ColormapKeys::Rescaled);
+        assert_eq!(lookup.to_rgba_lut(), entries);
+        // Rescaled lookup: 50.0 in [0, 100] -> index 127
+        assert_eq!(lookup.color(50.0, 0.0, 100.0), entries[127]);
+
+        // Linear ramp to_rgba_lut + with_space
+        let lin = CustomColormapLookup::new(ramp(), ColormapKeys::Rescaled);
+        let lin_lut = lin.to_rgba_lut();
+        assert_eq!(lin_lut[0], [0, 0, 0, 255]);
+        assert_eq!(lin_lut[255], [255, 255, 255, 255]);
+        let oklab = lin.with_space(ColormapSpace::Oklab);
+        assert!(matches!(
+            oklab.map().view(),
+            ColormapView::Linear {
+                space: ColormapSpace::Oklab,
+                ..
+            }
+        ));
     }
 }

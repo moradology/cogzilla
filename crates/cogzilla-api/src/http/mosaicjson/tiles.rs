@@ -293,6 +293,8 @@ pub(super) async fn render_mosaic_endpoint_tile(
                         && first_on_one_grid
                         && (!first_has_colormap || pq.colormap_explicit)
                         && pq.custom_colormap_json.is_none()
+                        && pq.registered_colormap.is_none()
+                        && pq.registered_algorithm.is_none()
                         && pq.buffer == 0.0
                     {
                         let reader = mosaic_reader(engine, &mosaic, pq);
@@ -305,6 +307,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                             return_mask: pq.return_mask,
                             buffer_px: 0,
                             custom_colormap: None,
+                            custom_algorithm: None,
                             color_formula: pq.parse_color_formula()?,
                             ortho: pq.ortho_options(),
                         };

@@ -130,6 +130,8 @@ pub mod disk_cache;
 #[forbid(unsafe_code)]
 pub mod env_parse;
 #[forbid(unsafe_code)]
+pub mod erased;
+#[forbid(unsafe_code)]
 pub mod error;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
@@ -139,6 +141,8 @@ pub mod fork_safe;
 pub mod limiter;
 #[cfg(feature = "parquet")]
 pub mod parquet_bridge;
+#[forbid(unsafe_code)]
+pub mod middleware;
 #[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod proj_grids;
@@ -205,6 +209,10 @@ pub use byte_store::{
 };
 #[cfg(target_arch = "wasm32")]
 pub use byte_store::{FetchByteStore, WebResponseStreamReader};
+pub use erased::{DynByteStore, ErasedByteStore, IoBoxFuture};
+pub use middleware::{AllowlistStore, ByteStoreExt, CachedStore, CoalesceConfig, CoalescedStore};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use middleware::{DiskCachedStore, LimitedStore};
 pub use cache::{
     BlockKey, BroadcastClaim, BroadcastFlight, FlightCell, FlightGuard, InFlightBlock,
     LookupResult, RawBlockCache, SingleflightBlockCache, SingleflightNotified, SingleflightNotify,
