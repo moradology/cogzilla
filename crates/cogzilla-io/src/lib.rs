@@ -138,6 +138,8 @@ pub mod fork_safe;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod limiter;
 #[forbid(unsafe_code)]
+pub mod middleware;
+#[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod proj_grids;
 #[forbid(unsafe_code)]
@@ -204,6 +206,9 @@ pub use byte_store::{
     ByteStore, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore, PinnedTailReader,
     ReadBudget, check_bytes_capped, slice_bytes_range, slice_bytes_suffix,
 };
+pub use middleware::{AllowlistStore, ByteStoreExt, CachedStore, CoalesceConfig, CoalescedStore};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use middleware::{DiskCachedStore, LimitedStore};
 pub use cache::{
     BlockKey, BroadcastClaim, BroadcastFlight, FlightCell, FlightGuard, InFlightBlock,
     LookupResult, RawBlockCache, SingleflightBlockCache, SingleflightNotified,

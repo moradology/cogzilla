@@ -92,5 +92,9 @@ required-features = ["test-util"]
 name = "xml_responses"
 required-features = ["test-util"]
 
+[[example]]
+name = "bytestore_middleware_bench"
+required-features = ["native-io"]
+
 [lints]
 workspace = true

@@ -356,7 +356,7 @@ pub use crate::algorithms::{
     resolve_dem_spec,
 };
 pub use crate::auto_rescale::AutoRescaleCache;
-pub use crate::block_store::CogBlockStore;
+pub use crate::block_store::{ByteStoreBlockAdapter, CogBlockStore};
 pub use crate::buffer::{
     BandBuffer, BandMeta, BandSlice, RasterBuffer, RasterMask, RasterPlanes, RasterStorage,
 };

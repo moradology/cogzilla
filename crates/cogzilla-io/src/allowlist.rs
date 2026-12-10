@@ -94,20 +94,15 @@ impl UrlAllowlist {
     /// Reject `uri` with [`IoError::Forbidden`] when this allowlist is enabled and `uri`
     /// falls outside `self.allowed_prefixes`.
     pub fn check_url(&self, uri: &str) -> Result<(), IoError> {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        if !self.allowed_prefixes.is_empty()
+            && !matches_any_prefix_with_opts(
+                &self.allowed_prefixes,
+                uri,
+                self.resolve_symlinks,
+            )
         {
-            if !self.allowed_prefixes.is_empty()
-                && !native::matches_any_prefix_with_opts(
-                    &self.allowed_prefixes,
-                    uri,
-                    self.resolve_symlinks,
-                )
-            {
-                return Err(IoError::Forbidden(crate::error::redact_http_url(uri)));
-            }
+            return Err(IoError::Forbidden(crate::error::redact_http_url(uri)));
         }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        let _ = uri;
         Ok(())
     }
 
@@ -198,15 +193,6 @@ pub fn allowlist_enabled() -> bool {
     false
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-mod native {
-    use super::*;
-
-fn global_allowlist() -> &'static UrlAllowlist {
-    static GLOBAL: OnceLock<UrlAllowlist> = OnceLock::new();
-    GLOBAL.get_or_init(UrlAllowlist::from_env)
-}
-
 fn is_vsi_uri(uri: &str) -> bool {
     uri.starts_with("/vsicurl/")
         || uri.starts_with("/vsis3/")
@@ -231,11 +217,14 @@ pub fn matches_any_prefix(prefixes: &[String], uri: &str) -> bool {
 }
 
 /// Same as [`matches_any_prefix`], with opt-in symlink canonicalization for local paths.
-pub(super) fn matches_any_prefix_with_opts(
+fn matches_any_prefix_with_opts(
     prefixes: &[String],
     uri: &str,
     resolve_symlinks: bool,
 ) -> bool {
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    let _ = resolve_symlinks;
+
     // Reject ASCII control characters (including `\t`, `\r`, `\n`), which WHATWG URL parsers
     // (`url` / `reqwest`) silently strip before dot-segment resolution, enabling `.%09./` bypasses.
     if uri.bytes().any(|b| b <= 0x1f || b == 0x7f) {
@@ -312,6 +301,7 @@ pub(super) fn matches_any_prefix_with_opts(
             // Canonicalize HTTP(S) prefixes (lowercasing host and stripping default ports
             // `:80`/`:443`) so prefixes like `https://Bucket.Example.com:443/` still match
             // WHATWG-normalized URLs without relaxing path-boundary or scheme checks.
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             if cand_http && (p.starts_with("http://") || p.starts_with("https://"))
                 && let Ok(parsed_p) = reqwest::Url::parse(p) {
                     return matches_prefix(parsed_p.as_str());
@@ -332,6 +322,7 @@ pub(super) fn matches_any_prefix_with_opts(
     // Opt-in symlink hardening (Z3): canonicalize local paths (and, when the leaf does not exist,
     // the deepest existing ancestor) so symlinks inside an allowed directory pointing outside it
     // are refused with 403 without leaking existence of files under an escaping symlinked parent.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     if resolve_symlinks && (is_file_uri || is_local_candidate(effective_uri)) {
         let canon_matches_local_prefix = |canon_str: &str| -> bool {
             prefixes.iter().any(|raw_p| {
@@ -391,6 +382,7 @@ pub(super) fn matches_any_prefix_with_opts(
 
     // For HTTP(S) URLs, also canonicalize with `reqwest::Url::parse` (the exact parser used by
     // outbound requests) so WHATWG normalization cannot escape the allowed prefix.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     if is_http {
         let Ok(parsed) = reqwest::Url::parse(effective_uri) else {
             return false;
@@ -406,6 +398,15 @@ pub(super) fn matches_any_prefix_with_opts(
     }
 
     true
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+mod native {
+    use super::*;
+
+fn global_allowlist() -> &'static UrlAllowlist {
+    static GLOBAL: OnceLock<UrlAllowlist> = OnceLock::new();
+    GLOBAL.get_or_init(UrlAllowlist::from_env)
 }
 
 /// Reject `uri` with [`IoError::Forbidden`] when an allowlist is configured
@@ -424,4 +425,4 @@ mod tests;
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use native::{allowlist_enabled, check_uri_allowed, matches_any_prefix};
+pub use native::{allowlist_enabled, check_uri_allowed};
