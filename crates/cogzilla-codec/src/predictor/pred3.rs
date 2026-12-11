@@ -7,8 +7,8 @@ use super::pred1::{
     f16_to_f32, quantize_f16_nodata, reconstruct_f16_uncompressed, reconstruct_f64_uncompressed,
 };
 use super::{
-    BandStatAcc, check_complex_f32, check_complex_f64, check_val, check_val_f64,
-    deltiff_prefix_sum_row, map_deltiff_err, normalize_f32_slice_stats, validate_tile_buf,
+    BandStatAcc, F32StatsToken, check_complex_f32, check_complex_f64, check_val, check_val_f64,
+    deltiff_prefix_sum_row, map_deltiff_err, validate_tile_buf,
 };
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
@@ -43,6 +43,7 @@ pub fn reconstruct_predictor3(
     if pixels > 0 {
         let row_layout = deltiff::Layout::new(w, 1, bands_in_tile).map_err(map_deltiff_err)?;
         let codec = deltiff::predictor3::RowCodec::new(row_layout);
+        let stats_tok = F32StatsToken::detect();
         if bands_in_tile == 1 {
             let slab = &mut slabs[0];
             let acc = &mut stats[0];
@@ -52,7 +53,7 @@ pub fn reconstruct_predictor3(
                 codec
                     .decode_row_to_planar_in_place(row, dst)
                     .map_err(map_deltiff_err)?;
-                normalize_f32_slice_stats(dst, finite_nodata, acc);
+                stats_tok.normalize_row(dst, finite_nodata, acc);
             }
         } else {
             let mut row_planar = vec![0.0f32; w * bands_in_tile];
@@ -64,7 +65,7 @@ pub fn reconstruct_predictor3(
                 for b in 0..bands_in_tile {
                     let dst = &mut slabs[b][y * w..(y + 1) * w];
                     dst.copy_from_slice(&row_planar[b * w..(b + 1) * w]);
-                    normalize_f32_slice_stats(dst, finite_nodata, &mut stats[b]);
+                    stats_tok.normalize_row(dst, finite_nodata, &mut stats[b]);
                 }
             }
         }

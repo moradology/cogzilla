@@ -451,29 +451,47 @@ unsafe fn normalize_f32_slice_neon(
     }
 }
 
-/// Normalize nodata/non-finite `f32` values in-place and accumulate `BlockStats` using SIMD.
-pub(super) fn normalize_f32_slice_stats(
-    dst: &mut [f32],
-    finite_nodata: Option<f32>,
-    acc: &mut BandStatAcc<f32>,
-) {
+/// Hoisted CPU-feature token for SIMD `f32` nodata-normalization + stats accumulation.
+#[derive(Clone, Copy)]
+pub(super) struct F32StatsToken {
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 availability verified above.
-        unsafe { normalize_f32_slice_avx2(dst, finite_nodata, acc) };
-        return;
+    avx2: bool,
+}
+
+impl F32StatsToken {
+    #[inline]
+    pub(super) fn detect() -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            avx2: std::is_x86_feature_detected!("avx2"),
+        }
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on aarch64.
-        unsafe { normalize_f32_slice_neon(dst, finite_nodata, acc) };
-        return;
-    }
-    #[allow(unreachable_code)]
-    for slot in dst.iter_mut() {
-        let (v, is_nd) = check_val(*slot, finite_nodata);
-        *slot = v;
-        acc.record(v, is_nd);
+
+    #[inline(always)]
+    pub(super) fn normalize_row(
+        self,
+        dst: &mut [f32],
+        finite_nodata: Option<f32>,
+        acc: &mut BandStatAcc<f32>,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 {
+            // SAFETY: AVX2 availability verified once in `detect()`.
+            unsafe { normalize_f32_slice_avx2(dst, finite_nodata, acc) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is mandatory on aarch64.
+            unsafe { normalize_f32_slice_neon(dst, finite_nodata, acc) };
+            return;
+        }
+        #[allow(unreachable_code)]
+        for slot in dst.iter_mut() {
+            let (v, is_nd) = check_val(*slot, finite_nodata);
+            *slot = v;
+            acc.record(v, is_nd);
+        }
     }
 }
 

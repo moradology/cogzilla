@@ -1,6 +1,6 @@
 //! Predictor 2 (horizontal differencing) decoders, integer reconstructors, and forward encoders.
 
-use super::{deltiff_p2_decode_in_place, normalize_f32_slice_stats};
+use super::{F32StatsToken, deltiff_p2_decode_in_place, map_deltiff_err};
 use crate::ByteOrder;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -34,25 +34,27 @@ pub fn reconstruct_predictor2(
         let mut slab = AlignedF32Slab::new_uninit(pixels);
         let mut acc = BandStatAcc::<f32>::EMPTY;
         if pixels > 0 {
-            let nbytes = pixels * 4;
-            // SAFETY: `AlignedF32Slab` owns `pixels` writable `f32` elements (`nbytes` bytes),
-            // and we initialize all bytes from `raw[..nbytes]` before reading as `f32`.
-            let slab_bytes = unsafe {
-                std::slice::from_raw_parts_mut(
-                    slab.as_mut_slice().as_mut_ptr().cast::<u8>(),
-                    nbytes,
-                )
-            };
-            slab_bytes.copy_from_slice(&raw[..nbytes]);
-            deltiff_p2_decode_in_place(
-                slab_bytes,
-                tile_w,
-                tile_h,
-                1,
+            let row_bytes = w * 4;
+            let row_layout = deltiff::Layout::new(w, 1, 1).map_err(map_deltiff_err)?;
+            let codec = deltiff::predictor2::RowCodec::new(
+                row_layout,
                 deltiff::SampleWidth::Four,
-                false,
-            )?;
-            normalize_f32_slice_stats(slab.as_mut_slice(), finite_nodata, &mut acc);
+                deltiff::ByteOrder::Little,
+            );
+            let stats_tok = F32StatsToken::detect();
+            for y in 0..h {
+                let dst_row = &mut slab[y * w..(y + 1) * w];
+                // SAFETY: `dst_row` owns `w` writable `f32` elements (`row_bytes` bytes),
+                // fully initialized from `raw` before being read as `f32`.
+                let dst_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(dst_row.as_mut_ptr().cast::<u8>(), row_bytes)
+                };
+                dst_bytes.copy_from_slice(&raw[y * row_bytes..(y + 1) * row_bytes]);
+                codec
+                    .decode_row_in_place(dst_bytes)
+                    .map_err(map_deltiff_err)?;
+                stats_tok.normalize_row(dst_row, finite_nodata, &mut acc);
+            }
         }
         return Ok(vec![DecodedBand {
             data: BandData::F32(slab),
@@ -135,41 +137,45 @@ pub fn reconstruct_u16(
         let mut min_u = u16::MAX;
         let mut max_u = u16::MIN;
         if pixels > 0 {
-            let nbytes = pixels * 2;
-            // SAFETY: `data` owns `pixels` initialized `u16` elements (`nbytes` bytes).
-            let data_bytes =
-                unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), nbytes) };
-            data_bytes.copy_from_slice(&raw[..nbytes]);
-            deltiff_p2_decode_in_place(
-                data_bytes,
-                tile_w,
-                tile_h,
-                1,
+            let row_layout = deltiff::Layout::new(w, 1, 1).map_err(map_deltiff_err)?;
+            let codec = deltiff::predictor2::RowCodec::new(
+                row_layout,
                 deltiff::SampleWidth::Two,
-                false,
-            )?;
-            if let Some(nd) = nd_u16 {
-                for &v in data.iter() {
-                    if v == nd {
-                        any_nodata = true;
-                    } else {
-                        any_valid = true;
+                deltiff::ByteOrder::Little,
+            );
+            for y in 0..h {
+                let dst_row = &mut data[y * w..(y + 1) * w];
+                // SAFETY: `dst_row` owns `w` initialized `u16` elements (`row_bytes` bytes).
+                let dst_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(dst_row.as_mut_ptr().cast::<u8>(), row_bytes)
+                };
+                dst_bytes.copy_from_slice(&raw[y * row_bytes..(y + 1) * row_bytes]);
+                codec
+                    .decode_row_in_place(dst_bytes)
+                    .map_err(map_deltiff_err)?;
+                if let Some(nd) = nd_u16 {
+                    for &v in dst_row.iter() {
+                        if v == nd {
+                            any_nodata = true;
+                        } else {
+                            any_valid = true;
+                            if v < min_u {
+                                min_u = v;
+                            }
+                            if v > max_u {
+                                max_u = v;
+                            }
+                        }
+                    }
+                } else {
+                    any_valid = true;
+                    for &v in dst_row.iter() {
                         if v < min_u {
                             min_u = v;
                         }
                         if v > max_u {
                             max_u = v;
                         }
-                    }
-                }
-            } else {
-                any_valid = true;
-                for &v in data.iter() {
-                    if v < min_u {
-                        min_u = v;
-                    }
-                    if v > max_u {
-                        max_u = v;
                     }
                 }
             }
