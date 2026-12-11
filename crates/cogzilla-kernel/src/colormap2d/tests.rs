@@ -1,6 +1,7 @@
 use super::*;
 use crate::colormap::{ColormapKeys, ColormapSpace, CustomColormapLookup, JsonKind};
 use crate::oklab::lerp_oklab_rgba;
+use crate::oklab::{oklab_to_srgb, srgb_to_oklab};
 
 #[test]
 fn oklab_matches_ottosson_reference_triples() {

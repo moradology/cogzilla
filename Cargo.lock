@@ -654,7 +654,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cmaps"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#a9779107f43a6e1884898002982a0b74c2253941"
+source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#cafce6fc9eac27f91ee983ad03a3fb6ae73a2239"
 dependencies = [
  "serde_json",
 ]
