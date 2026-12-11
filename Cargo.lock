@@ -1323,7 +1323,7 @@ dependencies = [
 [[package]]
 name = "deltiff"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/deltiff.git?branch=main#35728c02dd69b469cdde7d5ac70700c3c247cab6"
+source = "git+ssh://git@github.com/moradology/deltiff.git?branch=main#545b9e3afb1ae3e304df5457c778ce399a12300f"
 
 [[package]]
 name = "der"

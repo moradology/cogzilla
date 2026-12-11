@@ -1,6 +1,6 @@
 //! Predictor 2 (horizontal differencing) decoders, integer reconstructors, and forward encoders.
 
-use super::{F32StatsToken, deltiff_p2_decode_in_place, map_deltiff_err};
+use super::{deltiff_p2_decode_in_place, finalize_deltiff_stats, map_deltiff_err};
 use crate::ByteOrder;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -29,38 +29,22 @@ pub fn reconstruct_predictor2(
     let w = tile_w as usize;
     let h = tile_h as usize;
 
-    #[cfg(target_endian = "little")]
     if bands_in_tile == 1 && byte_order == ByteOrder::Little {
         let mut slab = AlignedF32Slab::new_uninit(pixels);
-        let mut acc = BandStatAcc::<f32>::EMPTY;
-        if pixels > 0 {
-            let row_bytes = w * 4;
-            let row_layout = deltiff::Layout::new(w, 1, 1).map_err(map_deltiff_err)?;
-            let codec = deltiff::predictor2::RowCodec::new(
-                row_layout,
-                deltiff::SampleWidth::Four,
-                deltiff::ByteOrder::Little,
-            );
-            let stats_tok = F32StatsToken::detect();
-            for y in 0..h {
-                let dst_row = &mut slab[y * w..(y + 1) * w];
-                // SAFETY: `dst_row` owns `w` writable `f32` elements (`row_bytes` bytes),
-                // fully initialized from `raw` before being read as `f32`.
-                let dst_bytes = unsafe {
-                    std::slice::from_raw_parts_mut(dst_row.as_mut_ptr().cast::<u8>(), row_bytes)
-                };
-                dst_bytes.copy_from_slice(&raw[y * row_bytes..(y + 1) * row_bytes]);
-                codec
-                    .decode_row_in_place(dst_bytes)
-                    .map_err(map_deltiff_err)?;
-                stats_tok.normalize_row(dst_row, finite_nodata, &mut acc);
-            }
-        }
+        let layout = deltiff::Layout::new(w, h, 1).map_err(map_deltiff_err)?;
+        let stats = deltiff::stats::decode_f32_predictor2_with_stats(
+            raw,
+            layout,
+            deltiff::ByteOrder::Little,
+            finite_nodata,
+            slab.as_mut_slice(),
+        )
+        .map_err(map_deltiff_err)?;
         return Ok(vec![DecodedBand {
             data: BandData::F32(slab),
             width: tile_w,
             height: tile_h,
-            stats: acc.finalize(),
+            stats: finalize_deltiff_stats(stats),
         }]);
     }
 

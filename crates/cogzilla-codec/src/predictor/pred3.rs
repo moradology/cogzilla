@@ -7,8 +7,8 @@ use super::pred1::{
     f16_to_f32, quantize_f16_nodata, reconstruct_f16_uncompressed, reconstruct_f64_uncompressed,
 };
 use super::{
-    BandStatAcc, F32StatsToken, check_complex_f32, check_complex_f64, check_val, check_val_f64,
-    deltiff_prefix_sum_row, map_deltiff_err, validate_tile_buf,
+    BandStatAcc, check_complex_f32, check_complex_f64, check_val, check_val_f64,
+    deltiff_prefix_sum_row, finalize_deltiff_stats, map_deltiff_err, validate_tile_buf,
 };
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
@@ -30,55 +30,36 @@ pub fn reconstruct_predictor3(
     bands_in_tile: usize,
     nodata: Option<f32>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let (pixels, _, row_bytes) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 4)?;
+    let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 4)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
-    let w = tile_w as usize;
-    let h = tile_h as usize;
 
     let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
         .map(|_| AlignedF32Slab::new_uninit(pixels))
         .collect();
-    let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
+    let mut stats = vec![deltiff::F32Stats::EMPTY; bands_in_tile];
 
     if pixels > 0 {
-        let row_layout = deltiff::Layout::new(w, 1, bands_in_tile).map_err(map_deltiff_err)?;
-        let codec = deltiff::predictor3::RowCodec::new(row_layout);
-        let stats_tok = F32StatsToken::detect();
-        if bands_in_tile == 1 {
-            let slab = &mut slabs[0];
-            let acc = &mut stats[0];
-            for y in 0..h {
-                let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
-                let dst = &mut slab[y * w..(y + 1) * w];
-                codec
-                    .decode_row_to_planar_in_place(row, dst)
-                    .map_err(map_deltiff_err)?;
-                stats_tok.normalize_row(dst, finite_nodata, acc);
-            }
-        } else {
-            let mut row_planar = vec![0.0f32; w * bands_in_tile];
-            for y in 0..h {
-                let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
-                codec
-                    .decode_row_to_planar_in_place(row, &mut row_planar)
-                    .map_err(map_deltiff_err)?;
-                for b in 0..bands_in_tile {
-                    let dst = &mut slabs[b][y * w..(y + 1) * w];
-                    dst.copy_from_slice(&row_planar[b * w..(b + 1) * w]);
-                    stats_tok.normalize_row(dst, finite_nodata, &mut stats[b]);
-                }
-            }
-        }
+        let layout = deltiff::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile)
+            .map_err(map_deltiff_err)?;
+        let mut dst_slices: Vec<&mut [f32]> = slabs.iter_mut().map(|s| s.as_mut_slice()).collect();
+        deltiff::stats::decode_f32_predictor3_to_planar_with_stats(
+            raw,
+            layout,
+            finite_nodata,
+            &mut dst_slices,
+            &mut stats,
+        )
+        .map_err(map_deltiff_err)?;
     }
 
     Ok(slabs
         .into_iter()
         .zip(stats)
-        .map(|(data, acc)| DecodedBand {
+        .map(|(data, s)| DecodedBand {
             data: BandData::F32(data),
             width: tile_w,
             height: tile_h,
-            stats: acc.finalize(),
+            stats: finalize_deltiff_stats(s),
         })
         .collect())
 }
