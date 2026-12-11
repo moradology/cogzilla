@@ -297,7 +297,7 @@ fn stats_pixel_selection_datetime_zarr_and_tiff_params() {
         ("filter-lang", "CQL2-JSON"),
         ("scan_limit", "500"),
         ("tiff_compression", "zstd"),
-        ("tiff_predictor", "fp"),
+        ("deltiff", "fp"),
         ("tiff_tile_size", "512"),
     ]);
     assert!(errs.is_empty(), "unexpected errors: {errs:?}");
@@ -326,7 +326,7 @@ fn stats_pixel_selection_datetime_zarr_and_tiff_params() {
     assert_eq!(pq.filter_lang.as_deref(), Some("cql2-json"));
     assert_eq!(pq.scan_limit, Some(500));
     assert_eq!(pq.tiff_compression, Compression::Zstd);
-    assert_eq!(pq.tiff_predictor, Some(Predictor::FloatingPoint));
+    assert_eq!(pq.deltiff, Some(Predictor::FloatingPoint));
     assert_eq!(pq.tiff_tile_size, Some(512));
     assert!(pq.tiff_tiled);
 
@@ -334,13 +334,13 @@ fn stats_pixel_selection_datetime_zarr_and_tiff_params() {
         ("histogram_bins", "0,10,20"),
         ("colormap_type", "discrete"),
         ("tiff_compression", "zlib"),
-        ("tiff_predictor", "auto"),
+        ("deltiff", "auto"),
     ]);
     assert!(errs_edges.is_empty());
     assert_eq!(pq_edges.histogram_bins, Some(HistogramBinsSpec::Edges(vec![0.0, 10.0, 20.0])));
     assert!(!pq_edges.colormap_type_linear);
     assert_eq!(pq_edges.tiff_compression, Compression::Deflate);
-    assert_eq!(pq_edges.tiff_predictor, None);
+    assert_eq!(pq_edges.deltiff, None);
 
     let (_, errs_bad) = run_ext(&[
         ("p", "101"),
@@ -358,7 +358,7 @@ fn stats_pixel_selection_datetime_zarr_and_tiff_params() {
         ("filter_lang", "sql"),
         ("scan_limit", "0"),
         ("tiff_compression", "lz4"),
-        ("tiff_predictor", "9"),
+        ("deltiff", "9"),
         ("tiff_tile_size", "24"),
     ]);
     assert_eq!(errs_bad.len(), 17);

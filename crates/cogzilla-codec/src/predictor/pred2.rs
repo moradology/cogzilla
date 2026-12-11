@@ -1355,7 +1355,7 @@ pub fn reconstruct_u8(
 }
 
 // ============================================================================
-// Forward Predictor 2 encoder (delegated to `tiff-predictor`)
+// Forward Predictor 2 encoder (delegated to `deltiff`)
 // ============================================================================
 
 /// Apply TIFF Predictor 2 (horizontal sample-width wrapping differencing, little-endian)
@@ -1371,24 +1371,24 @@ pub fn encode_predictor2_le(
     bytes_per_sample: usize,
 ) -> Result<(), CodecError> {
     let buf_len = buf.len();
-    let map_err = |e: tiff_predictor::Error| match e {
-        tiff_predictor::Error::BufferTooSmall { needed, got, .. } => {
+    let map_err = |e: deltiff::Error| match e {
+        deltiff::Error::BufferTooSmall { needed, got, .. } => {
             CodecError::SizeMismatch { expected: needed, got }
         }
-        tiff_predictor::Error::LayoutOverflow => CodecError::SizeMismatch {
+        deltiff::Error::LayoutOverflow => CodecError::SizeMismatch {
             expected: usize::MAX,
             got: buf_len,
         },
         other => CodecError::Unsupported(format!("encode_predictor2_le: {other}")),
     };
-    let width = tiff_predictor::SampleWidth::try_from(bytes_per_sample).map_err(map_err)?;
+    let width = deltiff::SampleWidth::try_from(bytes_per_sample).map_err(map_err)?;
     let layout =
-        tiff_predictor::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile).map_err(map_err)?;
-    tiff_predictor::predictor2::encode_in_place(
+        deltiff::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile).map_err(map_err)?;
+    deltiff::predictor2::encode_in_place(
         buf,
         layout,
         width,
-        tiff_predictor::ByteOrder::Little,
+        deltiff::ByteOrder::Little,
     )
     .map_err(map_err)
 }

@@ -965,7 +965,7 @@ pub(crate) fn reconstruct_complex_float_impl(
 }
 
 // ============================================================================
-// Forward Predictor 3 encoders (delegated to `tiff-predictor`)
+// Forward Predictor 3 encoders (delegated to `deltiff`)
 // ============================================================================
 
 const MAX_RETAINED_PRED3_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -983,31 +983,31 @@ fn encode_predictor3_le(
     bands_in_tile: usize,
 ) -> Result<(), CodecError> {
     let buf_len = buf.len();
-    let map_err = |e: tiff_predictor::Error| match e {
-        tiff_predictor::Error::BufferTooSmall { needed, got, .. } => {
+    let map_err = |e: deltiff::Error| match e {
+        deltiff::Error::BufferTooSmall { needed, got, .. } => {
             CodecError::SizeMismatch { expected: needed, got }
         }
-        tiff_predictor::Error::LayoutOverflow => CodecError::SizeMismatch {
+        deltiff::Error::LayoutOverflow => CodecError::SizeMismatch {
             expected: usize::MAX,
             got: buf_len,
         },
         other => CodecError::Unsupported(format!("encode_predictor3: {other}")),
     };
-    let width = tiff_predictor::FloatWidth::try_from(bytes_per_sample).map_err(map_err)?;
+    let width = deltiff::FloatWidth::try_from(bytes_per_sample).map_err(map_err)?;
     let layout =
-        tiff_predictor::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile).map_err(map_err)?;
-    let needed_scratch = tiff_predictor::predictor3::scratch_len(layout, width);
+        deltiff::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile).map_err(map_err)?;
+    let needed_scratch = deltiff::predictor3::scratch_len(layout, width);
     // Reuse a bounded thread-local scanline scratch buffer instead of allocating per tile.
     PRED3_ENCODE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         if scratch.len() < needed_scratch {
             scratch.resize(needed_scratch, 0);
         }
-        let res = tiff_predictor::predictor3::encode_chunky_in_place(
+        let res = deltiff::predictor3::encode_chunky_in_place(
             buf,
             layout,
             width,
-            tiff_predictor::ByteOrder::Little,
+            deltiff::ByteOrder::Little,
             &mut scratch[..needed_scratch],
         );
         if scratch.capacity() > MAX_RETAINED_PRED3_SCRATCH_BYTES {

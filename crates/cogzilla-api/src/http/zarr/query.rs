@@ -224,7 +224,7 @@ pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpe
     if let Some(err) = c.errors.iter().find(|e| {
         e.is_invalid_param_in(&[
             "tiff_compression",
-            "tiff_predictor",
+            "deltiff",
             "tiff_tile_size",
             "tiff_tiled",
             "tiff_overviews",

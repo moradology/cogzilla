@@ -150,7 +150,7 @@ async fn cog_stac_mosaicjson_preserve_default_and_support_compressed_tiled_overv
     assert_eq!(vals_comp[0], -100.0);
 
     // 3. ZSTD + explicit Predictor 1 + styled RGBA on /stac/tiles.
-    let r = get_hdrs(&engine, &format!("/stac/tiles/WebMercatorQuad/10/163/395.tif?url={u_stac}&assets=band1&rescale=-100,400&tiff_compression=zstd&tiff_predictor=1&tiff_tiled=true&tiff_tile_size=64"), &[("accept-encoding", "br")]).await;
+    let r = get_hdrs(&engine, &format!("/stac/tiles/WebMercatorQuad/10/163/395.tif?url={u_stac}&assets=band1&rescale=-100,400&tiff_compression=zstd&deltiff=1&tiff_tiled=true&tiff_tile_size=64"), &[("accept-encoding", "br")]).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.header("content-encoding").is_none());
     assert_ifd_tags_strictly_ascending(&r.body);
@@ -181,7 +181,7 @@ async fn cog_stac_mosaicjson_preserve_default_and_support_compressed_tiled_overv
     for bad in [
         format!("/cog/preview/32x32.tif?url={u_i16}&tiff_compression=lzw"),
         format!("/cog/preview/32x32.tif?url={u_i16}&tiff_tile_size=100"),
-        format!("/cog/preview/32x32.tif?url={u_i16}&tiff_predictor=9"),
+        format!("/cog/preview/32x32.tif?url={u_i16}&deltiff=9"),
         format!("/stac/preview/32x32.tif?url={u_stac}&assets=band1&tiff_tiled=maybe"),
         format!("/mosaicjson/bbox/-122.4,37.6,-122.1,37.9/32x32.tif?url={u_mj}&tiff_overviews=nope"),
     ] {

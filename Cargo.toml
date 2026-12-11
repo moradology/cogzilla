@@ -138,7 +138,7 @@ isoline = { git = "ssh://git@github.com/moradology/isoline.git", branch = "main"
 cmaps = { git = "ssh://git@github.com/moradology/cmaps.git", branch = "main" }
 zarr-virtual = { git = "ssh://git@github.com/moradology/zarr-virtual.git", branch = "main" }
 cog-header = { git = "ssh://git@github.com/moradology/cog-header.git", branch = "main" }
-tiff-predictor = { git = "ssh://git@github.com/moradology/tiff-predictor.git", branch = "main" }
+deltiff = { git = "ssh://git@github.com/moradology/deltiff.git", branch = "main" }
 pure-proj = { git = "ssh://git@github.com/moradology/pure-proj.git", branch = "main" }
 exactcover = { git = "ssh://git@github.com/moradology/exactcover.git", branch = "main" }
 rastermath = { git = "ssh://git@github.com/moradology/rastermath.git", branch = "main" }
@@ -245,7 +245,7 @@ opt-level = 3
 opt-level = 3
 [profile.wasm-release.package.rastermath]
 opt-level = 3
-[profile.wasm-release.package.tiff-predictor]
+[profile.wasm-release.package.deltiff]
 opt-level = 3
 [profile.wasm-release.package.zlib-rs]
 opt-level = 3

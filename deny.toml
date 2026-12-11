@@ -48,5 +48,5 @@ allow-git = [
     "ssh://git@github.com/moradology/exactcover.git",
     "ssh://git@github.com/moradology/zarr-virtual.git",
     "ssh://git@github.com/moradology/cog-header.git",
-    "ssh://git@github.com/moradology/tiff-predictor.git",
+    "ssh://git@github.com/moradology/deltiff.git",
 ]

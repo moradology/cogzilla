@@ -779,6 +779,7 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
  "crc32fast",
+ "deltiff",
  "flate2",
  "image-webp",
  "jxl-oxide",
@@ -790,7 +791,6 @@ dependencies = [
  "proptest",
  "ruzstd",
  "thiserror 2.0.21",
- "tiff-predictor",
  "zstd-sys",
  "zune-jpeg",
 ]
@@ -1317,6 +1317,11 @@ checksum = "2657f61fb1dd8bf37a8d51093cc7cee4e77125b22f7753f49b289f831bec2bae"
 dependencies = [
  "tokio",
 ]
+
+[[package]]
+name = "deltiff"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/deltiff.git?branch=main#35728c02dd69b469cdde7d5ac70700c3c247cab6"
 
 [[package]]
 name = "der"
@@ -4306,11 +4311,6 @@ dependencies = [
  "integer-encoding",
  "ordered-float 2.10.1",
 ]
-
-[[package]]
-name = "tiff-predictor"
-version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/tiff-predictor.git?branch=main#77cd3be95d62e16553bb48dc5ed7ccf0bd06d2b3"
 
 [[package]]
 name = "time"

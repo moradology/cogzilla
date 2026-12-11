@@ -17,7 +17,7 @@ use common::{GeoTiffBuilder, TempDir, get, test_engine};
 use hyper::StatusCode;
 
 /// Patch TIFF tag 317 (`Predictor`) in-place in a classic little-endian TIFF's first IFD.
-fn patch_tiff_predictor(bytes: &mut [u8], new_predictor: u16) {
+fn patch_deltiff(bytes: &mut [u8], new_predictor: u16) {
     assert_eq!(&bytes[0..2], b"II", "expected little-endian classic TIFF");
     let ifd_off = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
     let count = u16::from_le_bytes(bytes[ifd_off..ifd_off + 2].try_into().unwrap()) as usize;
@@ -60,7 +60,7 @@ async fn predictor_3_on_integer_cogs_is_rejected_on_open() {
     for (name, bps, sf, tile_len, expected_type) in cases {
         let raw = vec![42u8; tile_len];
         let mut tiff = build_deflate_cog(bps, sf, 1, &raw);
-        patch_tiff_predictor(&mut tiff, 3);
+        patch_deltiff(&mut tiff, 3);
         let path = tmp.join(name);
         std::fs::write(&path, &tiff).unwrap();
         let url = path.to_string_lossy();
@@ -102,7 +102,7 @@ async fn predictor_2_on_subbyte_and_12bit_cogs_is_rejected_on_open() {
     for (name, bps, tile_len, expected_type, expected_bits) in cases {
         let raw = vec![0x55u8; tile_len];
         let mut tiff = build_deflate_cog(bps, 1, 1, &raw);
-        patch_tiff_predictor(&mut tiff, 2);
+        patch_deltiff(&mut tiff, 2);
         let path = tmp.join(name);
         std::fs::write(&path, &tiff).unwrap();
         let url = path.to_string_lossy();
