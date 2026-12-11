@@ -150,7 +150,7 @@ fn is_fgb_uri(uri: &str) -> bool {
 }
 
 fn is_geoparquet_uri(uri: &str) -> bool {
-    { cogzilla_rt::uri::is_geoparquet_path(uri) }
+    cogzilla_rt::uri::is_geoparquet_path(uri)
 }
 
 use cogzilla_raster::bboxes_intersect;

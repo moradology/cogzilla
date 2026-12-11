@@ -113,20 +113,18 @@ impl GeoParquetSpec {
         if let Some(bb) = self.bbox {
             col_obj.insert("bbox".into(), json!(bb));
         }
-        if has_bbox_col {
-            if let Some(ref bname) = self.covering_bbox_column {
-                col_obj.insert(
-                    "covering".into(),
-                    json!({
-                        "bbox": {
-                            "xmin": [bname, "xmin"],
-                            "ymin": [bname, "ymin"],
-                            "xmax": [bname, "xmax"],
-                            "ymax": [bname, "ymax"],
-                        }
-                    }),
-                );
-            }
+        if has_bbox_col && let Some(ref bname) = self.covering_bbox_column {
+            col_obj.insert(
+                "covering".into(),
+                json!({
+                    "bbox": {
+                        "xmin": [bname, "xmin"],
+                        "ymin": [bname, "ymin"],
+                        "xmax": [bname, "xmax"],
+                        "ymax": [bname, "ymax"],
+                    }
+                }),
+            );
         }
         let mut columns = serde_json::Map::new();
         columns.insert(

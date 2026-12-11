@@ -64,6 +64,16 @@ Before claiming a TiTiler, GDAL, or Zarr behavior difference is intentional, che
 - Real-world COG/Zarr corpus fuzzer & semantic shrinker: [benches/corpus_fuzzer.py](../../../benches/corpus_fuzzer.py) (workflow: [.github/workflows/corpus-fuzzer.yml](../../../.github/workflows/corpus-fuzzer.yml))
 - Oracle helper unit tests: `python3 -m unittest benches/test_oracle_lib.py benches/test_corpus_fuzzer.py -v`
 
+### Parquet and GeoParquet
+
+Use a checkout of Parqour at the revision in Cogzilla’s `Cargo.lock`. The [Parquet oracle](../../../benches/parquet_reference_oracle.py) runs its v2 dump example with `--locked` and compares catalog queries against DuckDB. Generate the external checkout’s lockfile once if absent.
+
+```sh
+export PARQOUR_DIR="${PARQOUR_DIR:-$PWD/../parqour}"
+test -f "$PARQOUR_DIR/Cargo.lock" || cargo generate-lockfile --manifest-path "$PARQOUR_DIR/Cargo.toml"
+uv run --with numpy --with pyarrow --with duckdb python benches/parquet_reference_oracle.py
+```
+
 ### Real-world COG/Zarr corpus fuzzer
 
 `benches/corpus_fuzzer.py` fingerprints local or public STAC COG/Zarr datasets by their structural feature signatures, greedily selects the most diverse subset, runs differential checks (including optional `--check-cpu-vs-gpu`), and shrinks any failure into a self-contained 64x64 GeoTIFF or 2-chunk Zarr fixture with `.regression.json` metadata:

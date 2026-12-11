@@ -1,7 +1,7 @@
-//! Row-oriented test builders on top of [`parqour::writer`].
+//! Row-oriented test builders on top of [`super::raw_writer`].
 //!
 //! Test fixtures across the workspace describe columns as `Vec<Option<T>>` plus a nullability
-//! flag. `parqour` 0.1 splits that into [`Values::Required`] / [`Values::Optional`]; this
+//! flag. The fixture writer splits that into [`Values::Required`] / [`Values::Optional`]; this
 //! module keeps the fixture-friendly shape and converts at write time, rejecting nulls in
 //! required columns just like the writer does.
 
@@ -196,6 +196,7 @@ pub fn compress_page(
     match codec {
         CompressionCodec::Uncompressed => Ok(raw.to_vec()),
         CompressionCodec::Gzip => cogzilla_codec::compress_gzip(raw).map_err(codec_err),
+        CompressionCodec::Brotli => cogzilla_codec::compress_brotli(raw).map_err(codec_err),
         CompressionCodec::Zstd => cogzilla_codec::compress_zstd(raw, zstd_level).map_err(codec_err),
         CompressionCodec::Snappy => Ok(encode_snappy_literals(raw)),
         other => Err(ParquetError::InvalidInput(format!(

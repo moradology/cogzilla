@@ -1,6 +1,5 @@
 //! Predictor 1 (None / raw) integer, sub-byte, and floating-point reconstruction.
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use crate::ByteOrder;
 
 #[cfg(test)]
@@ -12,10 +11,6 @@ use super::{
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
 
-/// SIMD 32-float unrolled Predictor 1 little-endian `f32` copy + nodata/stats on x86_64 AVX2.
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")` and ensure `raw.len() >= dst.len() * 4`.
 /// Reconstruct Predictor 1 (None) into planar `DecodedBand`s with nodata normalization + `BlockStats`.
 pub fn reconstruct_predictor1(
     raw: &[u8],

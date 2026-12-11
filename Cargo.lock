@@ -444,12 +444,7 @@ dependencies = [
 [[package]]
 name = "blosc-decode"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/blosc-decode.git?branch=main#460dde7d769838e5a63a98c408e4df9d6aec20ed"
-
-[[package]]
-name = "blosc-decode"
-version = "0.1.0"
-source = "git+https://github.com/moradology/blosc-decode?rev=e7fcff1#e7fcff18cef7910c0172785dc01c26b19ccc0786"
+source = "git+https://github.com/moradology/blosc-decode?rev=86eef47a172ae6d7da7d82faed42d5bdc1a47566#86eef47a172ae6d7da7d82faed42d5bdc1a47566"
 
 [[package]]
 name = "borsh"
@@ -654,7 +649,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cmaps"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#cafce6fc9eac27f91ee983ad03a3fb6ae73a2239"
+source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#e4df83fcc7b0c216f60c65b87b96cf3842fe32c3"
 dependencies = [
  "serde_json",
 ]
@@ -758,6 +753,7 @@ version = "0.15.0"
 dependencies = [
  "ahash",
  "bytes",
+ "cogzilla-catalog",
  "cogzilla-codec",
  "cogzilla-io",
  "cogzilla-proj",
@@ -1094,7 +1090,7 @@ name = "cogzilla-zarr"
 version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
- "blosc-decode 0.1.0 (git+ssh://git@github.com/moradology/blosc-decode.git?branch=main)",
+ "blosc-decode",
  "bytes",
  "cogzilla-codec",
  "cogzilla-kernel",
@@ -2446,7 +2442,7 @@ dependencies = [
 [[package]]
 name = "jxlite"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/jxlite.git?branch=main#27ad3027cbe85321782716ba4070aac330460008"
+source = "git+ssh://git@github.com/moradology/jxlite.git?branch=main#d1f6551f37ea22654e95da3f82441d448e3827c1"
 
 [[package]]
 name = "khronos-egl"
@@ -3128,9 +3124,9 @@ dependencies = [
 [[package]]
 name = "parqour"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/parqour.git?branch=main#0c521446a398937cb8d761037946a99abf699de0"
+source = "git+ssh://git@github.com/moradology/parqour.git?branch=main#a8a0b27d57cab1fff2011f3c031d5f057c3b03ad"
 dependencies = [
- "blosc-decode 0.1.0 (git+https://github.com/moradology/blosc-decode?rev=e7fcff1)",
+ "blosc-decode",
  "brotli",
  "serde_json",
  "snap",
@@ -3235,7 +3231,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "pnjet"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/pnjet.git?branch=main#acbcc386bdc80d9f1c16c53cdcce7049459c94ba"
+source = "git+ssh://git@github.com/moradology/pnjet.git?branch=main#a7527f0683b663ba0ca4e64384ec31b50a4bbda4"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -4256,7 +4252,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4334,7 +4330,7 @@ dependencies = [
 [[package]]
 name = "tifflzw"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/tifflzw.git?branch=main#003d7094c21742eb30d6ea42be1a37798b08c37f"
+source = "git+ssh://git@github.com/moradology/tifflzw.git?branch=main#9334cad7b26ea698bcf0cfb1a850315f5b1ff2b9"
 
 [[package]]
 name = "time"

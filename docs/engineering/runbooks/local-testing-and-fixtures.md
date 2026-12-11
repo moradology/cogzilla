@@ -46,6 +46,13 @@ cargo clippy -p cogzilla-lambda --all-targets --locked -- -D warnings -A clippy:
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
+Run these checks separately to exercise the pure Rust JPEG backend and catalog Brotli pages without features supplied by other workspace members.
+
+```sh
+cargo check -p cogzilla-kernel --no-default-features --features jpeg-encode --locked
+cargo test -p cogzilla-catalog --lib --locked parquet_fixture::catalog_reads_brotli_pages
+```
+
 Pull requests also compile the test targets under each reduced feature set (`feature-matrix` job in [.github/workflows/ci.yml](../../../.github/workflows/ci.yml); `main` runs them). A test that needs an optional feature must be gated on it. The largest set:
 
 ```bash

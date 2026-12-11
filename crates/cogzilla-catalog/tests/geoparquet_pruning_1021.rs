@@ -414,8 +414,8 @@ fn build_nullable_multi_rg_geoparquet(
         FixtureSchema::leaf("ymin", PhysicalType::Double, Repetition::Required),
         FixtureSchema::leaf("xmax", PhysicalType::Double, Repetition::Required),
         FixtureSchema::leaf("ymax", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::leaf("id", PhysicalType::ByteArray, Repetition::Required),
-        FixtureSchema::leaf("collection", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::utf8_leaf("id", Repetition::Required),
+        FixtureSchema::utf8_leaf("collection", Repetition::Required),
         FixtureSchema::Leaf {
             name: "datetime".into(),
             pt: PhysicalType::Int64,
@@ -423,12 +423,12 @@ fn build_nullable_multi_rg_geoparquet(
             timestamp_millis: true,
         },
         FixtureSchema::leaf("eo:cloud_cover", PhysicalType::Double, Repetition::Optional),
-        FixtureSchema::leaf("platform", PhysicalType::ByteArray, Repetition::Optional),
+        FixtureSchema::utf8_leaf("platform", Repetition::Optional),
         FixtureSchema::group("assets", Repetition::Required, 2),
         FixtureSchema::group("red", Repetition::Required, 1),
-        FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::utf8_leaf("href", Repetition::Required),
         FixtureSchema::group("nir", Repetition::Required, 1),
-        FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::utf8_leaf("href", Repetition::Required),
     ]);
     fb.add_kv(
         "geo",

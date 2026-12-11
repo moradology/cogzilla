@@ -7,7 +7,7 @@
 //! geometry/geography annotations with per-row-group spatial statistics).
 //!
 //! ```
-//! use parqour::writer::{Column, WriterOptions, write_parquet};
+//! use cogzilla_catalog::parquet_fixture::raw_writer::{Column, WriterOptions, write_parquet};
 //! use parqour::{CompressionCodec, DecodeOptions, ParquetFile};
 //!
 //! let cols = [
@@ -39,7 +39,7 @@ const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 #[derive(Debug, Clone)]
 pub struct WriterOptions {
     /// Page compression codec (defaults to [`CompressionCodec::Snappy`]). A codec whose Cargo
-    /// feature is disabled fails with [`crate::Unsupported::FeatureDisabled`]. `Zstd` always
+    /// feature is disabled fails with a compression error. `Zstd` always
     /// uses the pure-Rust encoder's fastest level. Hadoop LZO and legacy LZ4 are read-only.
     pub compression: CompressionCodec,
     /// Maximum rows per row group (defaults to 65 536; must be > 0).
@@ -391,9 +391,9 @@ pub struct GeoParquetSpec {
     /// CRS: [`GeoCrsState::DefaultCrs84`] omits `"crs"`, [`GeoCrsState::Unknown`] writes
     /// `"crs": null`, and [`GeoCrsState::Declared`] writes the declaration.
     ///
-    /// [`GeoCrsState::DefaultCrs84`]: crate::geoparquet::GeoCrsState::DefaultCrs84
-    /// [`GeoCrsState::Unknown`]: crate::geoparquet::GeoCrsState::Unknown
-    /// [`GeoCrsState::Declared`]: crate::geoparquet::GeoCrsState::Declared
+    /// [`GeoCrsState::DefaultCrs84`]: parqour::geoparquet::GeoCrsState::DefaultCrs84
+    /// [`GeoCrsState::Unknown`]: parqour::geoparquet::GeoCrsState::Unknown
+    /// [`GeoCrsState::Declared`]: parqour::geoparquet::GeoCrsState::Declared
     pub crs: parqour::geoparquet::GeoCrsState,
 }
 impl Default for GeoParquetSpec {

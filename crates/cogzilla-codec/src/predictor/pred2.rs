@@ -3,7 +3,6 @@
 use super::{deltiff_p2_decode_in_place, finalize_deltiff_stats, map_deltiff_err};
 use crate::ByteOrder;
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use super::{
     BandStatAcc, check_complex_f32, check_complex_f64, check_val, check_val_f64, finalize_stats,
     validate_tile_buf,

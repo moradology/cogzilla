@@ -24,7 +24,7 @@ test-fixtures = ["parquet"]
 zones = ["dep:cogzilla-zonal", "parquet"]
 test-util = ["parquet"]
 c-codecs = ["cogzilla-codec/c-codecs"]
-brotli = ["cogzilla-codec/brotli"]
+brotli = ["cogzilla-codec/brotli", "parqour?/brotli"]
 native-io = [
     "cogzilla-io/native-io",
     "dep:ahash",
@@ -53,6 +53,8 @@ tokio = { workspace = true, optional = true }
 tokio = { version = "1", features = ["sync"], optional = true }
 
 [dev-dependencies]
+# Integration tests link the library without cfg(test).
+cogzilla-catalog = { path = ".", default-features = false, features = ["test-fixtures"] }
 parqour = { workspace = true }
 tokio.workspace = true
 
@@ -62,3 +64,7 @@ cogzilla-codec = { workspace = true, features = ["c-codecs"] }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "geoparquet_oracle_query"
+required-features = ["native-io", "parquet"]
