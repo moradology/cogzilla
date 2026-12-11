@@ -234,8 +234,27 @@ codegen-units = 16
 
 [profile.wasm-release]
 inherits = "release"
-opt-level = 3
+# Optimize WASM orchestration, async state machines, and metadata parsers for size,
+# while keeping `opt-level = 3` on hot pixel/SIMD128/codec crates below.
+opt-level = "s"
 strip = false
+
+[profile.wasm-release.package.cogzilla-kernel]
+opt-level = 3
+[profile.wasm-release.package.cogzilla-codec]
+opt-level = 3
+[profile.wasm-release.package.rastermath]
+opt-level = 3
+[profile.wasm-release.package.tiff-predictor]
+opt-level = 3
+[profile.wasm-release.package.zlib-rs]
+opt-level = 3
+[profile.wasm-release.package.zune-jpeg]
+opt-level = 3
+[profile.wasm-release.package.image-webp]
+opt-level = 3
+[profile.wasm-release.package.ruzstd]
+opt-level = 3
 
 [profile.bench]
 opt-level = 3

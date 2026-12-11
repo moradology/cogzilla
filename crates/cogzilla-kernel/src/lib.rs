@@ -103,21 +103,21 @@
 //! ```
 //! # #[cfg(feature = "vector")]
 //! # {
-//! use cogzilla_kernel::vector::{CellGrid, Limits, NodeGrid};
+//! use cogzilla_kernel::vector::{CellGrid, NodeGrid};
 //!
 //! // Simple 3x3 elevation ramp from 0.0 to 2.0 across [0, 3] x [0, 3].
 //! let elev = NodeGrid::pixel_centers(
 //!     [0.0, 0.0, 3.0, 3.0],
 //!     3,
 //!     3,
-//!     vec![0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0],
+//!     &[0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0],
 //! )?;
-//! let contours = elev.contours(&[0.5, 1.5], Limits::default())?;
+//! let contours = elev.contours(&[0.5, 1.5])?;
 //! assert_eq!(contours.len(), 2);
 //! assert!(contours.iter().all(|c| !c.lines.is_empty()));
 //!
-//! let classes = CellGrid::new([0.0, 0.0, 2.0, 2.0], 2, 2, vec![1.0, 1.0, 2.0, 2.0])?;
-//! let polys = classes.polygonize(Limits::default())?;
+//! let classes = CellGrid::new([0.0, 0.0, 2.0, 2.0], 2, 2, &[1.0, 1.0, 2.0, 2.0])?;
+//! let polys = classes.polygonize()?;
 //! assert_eq!(polys.len(), 2);
 //! assert_eq!(polys[0].class, 1);
 //! assert_eq!(polys[1].class, 2);
