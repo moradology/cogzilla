@@ -444,7 +444,7 @@ dependencies = [
 [[package]]
 name = "blosc-decode"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/blosc-decode.git?branch=main#ed091e0d3b25cbf4836931fe7829f7f42241c543"
+source = "git+ssh://git@github.com/moradology/blosc-decode.git?branch=main#460dde7d769838e5a63a98c408e4df9d6aec20ed"
 
 [[package]]
 name = "blosc-decode"
@@ -764,6 +764,7 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
  "cogzilla-zonal",
+ "exactcover",
  "futures-util",
  "parqour",
  "serde_json",
@@ -1468,7 +1469,7 @@ dependencies = [
 [[package]]
 name = "exactcover"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#b4f703f770ee791b72d5d798e41a141528b16a00"
+source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#a066965049bedced5fed91deb8c01135bd2296bb"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -2194,7 +2195,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 [[package]]
 name = "isoline"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#b063093ef30fd3eb77bf70a5297244f7fdb19122"
+source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#f9ad5742735e3fe956bd3e34ca928a70d0afdeb2"
 
 [[package]]
 name = "itertools"

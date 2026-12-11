@@ -38,6 +38,7 @@ cogzilla-proj.workspace = true
 cogzilla-codec = { workspace = true, features = ["deflate", "zstd"] }
 parqour = { workspace = true, optional = true }
 cogzilla-zonal = { workspace = true, optional = true }
+exactcover = { workspace = true, default-features = false }
 bytes.workspace = true
 cogzilla-io.workspace = true
 serde_json.workspace = true

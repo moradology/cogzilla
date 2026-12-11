@@ -5,14 +5,39 @@ fn square(x0: f64, y0: f64, x1: f64, y1: f64) -> Polygon {
 }
 
 fn grid(side: u32) -> SampleGrid {
-    SampleGrid { cols: side, rows: side, mercator_rows: false }
+    SampleGrid {
+        cols: side,
+        rows: side,
+        mercator_rows: false,
+    }
 }
 
 #[test]
 fn grid_for_image_puts_a_sample_on_each_pixel_centre() {
-    assert_eq!(SampleGrid::for_image(256, 256, true), Some(SampleGrid { cols: 1280, rows: 1280, mercator_rows: true }));
-    assert_eq!(SampleGrid::for_image(1024, 512, false), Some(SampleGrid { cols: 3072, rows: 1536, mercator_rows: false }));
-    assert_eq!(SampleGrid::for_image(4096, 10, false), Some(SampleGrid { cols: 4096, rows: 10, mercator_rows: false }));
+    assert_eq!(
+        SampleGrid::for_image(256, 256, true),
+        Some(SampleGrid {
+            cols: 1280,
+            rows: 1280,
+            mercator_rows: true
+        })
+    );
+    assert_eq!(
+        SampleGrid::for_image(1024, 512, false),
+        Some(SampleGrid {
+            cols: 3072,
+            rows: 1536,
+            mercator_rows: false
+        })
+    );
+    assert_eq!(
+        SampleGrid::for_image(4096, 10, false),
+        Some(SampleGrid {
+            cols: 4096,
+            rows: 10,
+            mercator_rows: false
+        })
+    );
     assert_eq!(SampleGrid::for_image(4097, 10, false), None);
     assert_eq!(SampleGrid::for_image(0, 10, false), None);
 }
@@ -46,18 +71,37 @@ fn a_row_of_samples_on_a_shared_edge_belongs_to_one_side() {
     assert_eq!(cover.add(&[square(0.0, 5.0, 10.0, 15.0)]), 6);
     assert!(cover.is_full());
     let mut cover = Coverage::new(&[square(0.0, 0.0, 10.0, 10.0)], grid(3)).unwrap();
-    assert_eq!(cover.add(&[square(-5.0, 0.0, 5.0, 10.0)]) + cover.add(&[square(5.0, 0.0, 15.0, 10.0)]), 9);
+    assert_eq!(
+        cover.add(&[square(-5.0, 0.0, 5.0, 10.0)]) + cover.add(&[square(5.0, 0.0, 15.0, 10.0)]),
+        9
+    );
     assert!(cover.is_full());
 }
 
 #[test]
 fn a_ring_through_the_corners_is_not_always_the_box() {
-    let bounds = [0.0, 0.0, 10.0, 10.0];
-    assert!(is_box(&[square(0.0, 0.0, 10.0, 10.0)], bounds));
-    let folded: Polygon = vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 0.0]]];
-    assert!(!is_box(&[folded], bounds));
-    let bow_tie: Polygon = vec![vec![[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0], [0.0, 0.0]]];
-    assert!(!is_box(&[bow_tie], bounds));
+    assert_eq!(
+        Coverage::new(&[square(0.0, 0.0, 10.0, 10.0)], grid(10))
+            .unwrap()
+            .remaining(),
+        100
+    );
+    let folded: Polygon = vec![vec![
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 10.0],
+        [10.0, 0.0],
+        [0.0, 0.0],
+    ]];
+    assert!(Coverage::new(&[folded], grid(10)).is_none());
+    let bow_tie: Polygon = vec![vec![
+        [0.0, 0.0],
+        [10.0, 10.0],
+        [10.0, 0.0],
+        [0.0, 10.0],
+        [0.0, 0.0],
+    ]];
+    assert!(Coverage::new(&[bow_tie], grid(10)).unwrap().remaining() < 100);
 }
 
 #[test]
@@ -73,7 +117,10 @@ fn holes_and_multipolygons() {
     let mut ring_with_hole = square(0.0, 0.0, 10.0, 10.0);
     ring_with_hole.push(square(2.0, 2.0, 8.0, 8.0).remove(0));
     assert_eq!(cover.add(&[ring_with_hole]), 100 - 36);
-    assert_eq!(cover.add(&[square(2.0, 2.0, 6.0, 8.0), square(4.0, 2.0, 8.0, 8.0)]), 36);
+    assert_eq!(
+        cover.add(&[square(2.0, 2.0, 6.0, 8.0), square(4.0, 2.0, 8.0, 8.0)]),
+        36
+    );
     assert!(cover.is_full());
 }
 
@@ -81,7 +128,7 @@ fn holes_and_multipolygons() {
 fn a_request_that_is_not_a_box_counts_only_its_own_samples() {
     let triangle: Polygon = vec![vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [0.0, 0.0]]];
     let mut cover = Coverage::new(&[triangle], grid(10)).unwrap();
-    let wanted = cover.remaining;
+    let wanted = cover.remaining();
     assert!((40..=55).contains(&wanted), "{wanted}");
     let other: Polygon = vec![vec![[10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [10.0, 0.0]]];
     assert_eq!(cover.add(&[other]), 0);
@@ -93,17 +140,43 @@ fn a_request_that_is_not_a_box_counts_only_its_own_samples() {
 fn areas_with_no_sample_are_refused() {
     assert!(Coverage::new(&[], grid(10)).is_none());
     assert!(Coverage::new(&[vec![vec![[0.0, 0.0], [10.0, 0.0], [0.0, 0.0]]]], grid(10)).is_none());
-    let thin: Polygon = vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 1.0], [1.0, 1.0], [1.0, 10.0], [0.0, 10.0], [0.0, 0.0]]];
+    let thin: Polygon = vec![vec![
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 1.0],
+        [1.0, 1.0],
+        [1.0, 10.0],
+        [0.0, 10.0],
+        [0.0, 0.0],
+    ]];
     assert!(Coverage::new(std::slice::from_ref(&thin), grid(4)).is_none());
     assert!(Coverage::new(&[thin], grid(8)).is_some());
-    assert!(Coverage::new(&[square(0.0, 0.0, 1.0, 1.0)], SampleGrid { cols: 5000, rows: 10, mercator_rows: false }).is_none());
+    assert!(
+        Coverage::new(
+            &[square(0.0, 0.0, 1.0, 1.0)],
+            SampleGrid {
+                cols: 5000,
+                rows: 10,
+                mercator_rows: false
+            }
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn mercator_rows_follow_the_tile_not_the_latitude() {
     let area = [square(0.0, 0.0, 10.0, 80.0)];
     let mut linear = Coverage::new(&area, grid(100)).unwrap();
-    let mut mercator = Coverage::new(&area, SampleGrid { cols: 100, rows: 100, mercator_rows: true }).unwrap();
+    let mut mercator = Coverage::new(
+        &area,
+        SampleGrid {
+            cols: 100,
+            rows: 100,
+            mercator_rows: true,
+        },
+    )
+    .unwrap();
     let top_half = [square(0.0, 40.0, 10.0, 80.0)];
     assert_eq!(linear.add(&top_half), 5000);
     let gained = mercator.add(&top_half);
@@ -112,7 +185,15 @@ fn mercator_rows_follow_the_tile_not_the_latitude() {
 
 #[test]
 fn wide_rows_cross_word_boundaries() {
-    let mut cover = Coverage::new(&[square(0.0, 0.0, 200.0, 2.0)], SampleGrid { cols: 200, rows: 2, mercator_rows: false }).unwrap();
+    let mut cover = Coverage::new(
+        &[square(0.0, 0.0, 200.0, 2.0)],
+        SampleGrid {
+            cols: 200,
+            rows: 2,
+            mercator_rows: false,
+        },
+    )
+    .unwrap();
     assert_eq!(cover.add(&[square(10.0, 0.0, 190.0, 2.0)]), 360);
     assert_eq!(cover.add(&[square(63.0, 0.0, 65.0, 2.0)]), 0);
     assert_eq!(cover.add(&[square(0.0, 0.0, 200.0, 1.0)]), 20);
@@ -139,10 +220,22 @@ fn wkb_polygon(code: u32, extra: usize, rings: &[&[[f64; 2]]]) -> Vec<u8> {
 fn wkb_polygons_in_every_dimension() {
     let ring: &[[f64; 2]] = &[[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]];
     let expect = vec![vec![ring.to_vec()]];
-    assert_eq!(polygons_from_wkb(&wkb_polygon(3, 0, &[ring])), Some(expect.clone()));
-    assert_eq!(polygons_from_wkb(&wkb_polygon(1003, 1, &[ring])), Some(expect.clone()));
-    assert_eq!(polygons_from_wkb(&wkb_polygon(3003, 2, &[ring])), Some(expect.clone()));
-    assert_eq!(polygons_from_wkb(&wkb_polygon(0x8000_0003, 1, &[ring])), Some(expect.clone()));
+    assert_eq!(
+        polygons_from_wkb(&wkb_polygon(3, 0, &[ring])),
+        Some(expect.clone())
+    );
+    assert_eq!(
+        polygons_from_wkb(&wkb_polygon(1003, 1, &[ring])),
+        Some(expect.clone())
+    );
+    assert_eq!(
+        polygons_from_wkb(&wkb_polygon(3003, 2, &[ring])),
+        Some(expect.clone())
+    );
+    assert_eq!(
+        polygons_from_wkb(&wkb_polygon(0x8000_0003, 1, &[ring])),
+        Some(expect.clone())
+    );
     let mut multi = vec![0u8];
     multi.extend(6u32.to_be_bytes());
     multi.extend(2u32.to_be_bytes());
@@ -192,8 +285,28 @@ fn partial_vs_full_coverage_remaining_and_disjoint_footprints() {
 #[test]
 fn split_edge_inverted_winding_empty_and_non_finite_footprints() {
     // Zero-sized grids and non-finite request bounds are refused.
-    assert!(Coverage::new(&[square(0.0, 0.0, 10.0, 10.0)], SampleGrid { cols: 0, rows: 10, mercator_rows: false }).is_none());
-    assert!(Coverage::new(&[square(0.0, 0.0, 10.0, 10.0)], SampleGrid { cols: 10, rows: 0, mercator_rows: false }).is_none());
+    assert!(
+        Coverage::new(
+            &[square(0.0, 0.0, 10.0, 10.0)],
+            SampleGrid {
+                cols: 0,
+                rows: 10,
+                mercator_rows: false
+            }
+        )
+        .is_none()
+    );
+    assert!(
+        Coverage::new(
+            &[square(0.0, 0.0, 10.0, 10.0)],
+            SampleGrid {
+                cols: 10,
+                rows: 0,
+                mercator_rows: false
+            }
+        )
+        .is_none()
+    );
     assert!(Coverage::new(&[square(f64::NAN, 0.0, 10.0, 10.0)], grid(10)).is_none());
     assert!(Coverage::new(&[square(0.0, 0.0, f64::INFINITY, 10.0)], grid(10)).is_none());
     assert_eq!(SampleGrid::for_image(10, 0, false), None);
@@ -207,16 +320,33 @@ fn split_edge_inverted_winding_empty_and_non_finite_footprints() {
     assert_eq!(cover_rev.add(&[square(f64::NAN, 0.0, 5.0, 5.0)]), 0);
     assert_eq!(cover_rev.remaining(), 100);
 
-    let reversed_half: Polygon = vec![vec![[0.0, 0.0], [5.0, 0.0], [5.0, 10.0], [0.0, 10.0], [0.0, 0.0]]];
+    let reversed_half: Polygon = vec![vec![
+        [0.0, 0.0],
+        [5.0, 0.0],
+        [5.0, 10.0],
+        [0.0, 10.0],
+        [0.0, 0.0],
+    ]];
     assert_eq!(cover_rev.add(&[reversed_half]), 50);
     // Adding the standard-winding equivalent must add 0 new samples (exact same sample set).
     assert_eq!(cover_rev.add(&[square(0.0, 0.0, 5.0, 10.0)]), 0);
     assert_eq!(cover_rev.remaining(), 50);
 
     // Split multipolygon covering both edges of a global box ([-180..-170] and [170..180]).
-    let mut global = Coverage::new(&[square(-180.0, -10.0, 180.0, 10.0)], SampleGrid { cols: 36, rows: 2, mercator_rows: false }).unwrap();
+    let mut global = Coverage::new(
+        &[square(-180.0, -10.0, 180.0, 10.0)],
+        SampleGrid {
+            cols: 36,
+            rows: 2,
+            mercator_rows: false,
+        },
+    )
+    .unwrap();
     assert_eq!(global.remaining(), 72);
-    let gained = global.add(&[square(-180.0, -10.0, -170.0, 10.0), square(170.0, -10.0, 180.0, 10.0)]);
+    let gained = global.add(&[
+        square(-180.0, -10.0, -170.0, 10.0),
+        square(170.0, -10.0, 180.0, 10.0),
+    ]);
     assert_eq!(gained, 4);
     assert_eq!(global.remaining(), 68);
 }
@@ -275,7 +405,8 @@ fn antimeridian_split_footprint_covers_both_hemispheres_not_prime_meridian() {
     assert!(!partial_west.is_full());
 
     // A tile at 0° longitude (prime meridian) must NOT falsely intersect the footprint.
-    let mut prime_meridian_tile = Coverage::new(&[square(-10.0, -10.0, 10.0, 10.0)], grid(10)).unwrap();
+    let mut prime_meridian_tile =
+        Coverage::new(&[square(-10.0, -10.0, 10.0, 10.0)], grid(10)).unwrap();
     assert_eq!(prime_meridian_tile.add(&footprint), 0);
     assert_eq!(prime_meridian_tile.remaining(), 100);
     assert!(!prime_meridian_tile.is_full());
@@ -323,13 +454,20 @@ fn antimeridian_unwrapped_footprint_covers_170_to_190_not_prime_meridian() {
 fn antimeridian_split_footprint_on_global_grid_leaves_prime_meridian_open() {
     let mut global = Coverage::new(
         &[square(-180.0, -10.0, 180.0, 10.0)],
-        SampleGrid { cols: 36, rows: 2, mercator_rows: false },
+        SampleGrid {
+            cols: 36,
+            rows: 2,
+            mercator_rows: false,
+        },
     )
     .unwrap();
     assert_eq!(global.remaining(), 72);
 
     // Antimeridian footprint covers only the 10° bands adjacent to ±180° (2 cols * 2 rows = 4).
-    let antimeridian = [square(-180.0, -10.0, -170.0, 10.0), square(170.0, -10.0, 180.0, 10.0)];
+    let antimeridian = [
+        square(-180.0, -10.0, -170.0, 10.0),
+        square(170.0, -10.0, 180.0, 10.0),
+    ];
     assert_eq!(global.add(&antimeridian), 4);
     assert_eq!(global.remaining(), 68);
 
@@ -352,7 +490,11 @@ fn antimeridian_split_request_area_and_mercator_rows() {
     ];
     let mut cover = Coverage::new(
         &antimeridian_area,
-        SampleGrid { cols: 36, rows: 2, mercator_rows: false },
+        SampleGrid {
+            cols: 36,
+            rows: 2,
+            mercator_rows: false,
+        },
     )
     .unwrap();
     assert_eq!(cover.remaining(), 4);
@@ -373,7 +515,11 @@ fn antimeridian_split_request_area_and_mercator_rows() {
     // Web Mercator row spacing across the antimeridian covers both hemispheres and leaves 0° open.
     let mut mercator_global = Coverage::new(
         &[square(-180.0, 0.0, 180.0, 70.0)],
-        SampleGrid { cols: 36, rows: 10, mercator_rows: true },
+        SampleGrid {
+            cols: 36,
+            rows: 10,
+            mercator_rows: true,
+        },
     )
     .unwrap();
     assert_eq!(mercator_global.remaining(), 360);
@@ -394,7 +540,10 @@ fn wkb_ewkb_srid_geometry_collection_and_error_cases() {
     let expect = vec![vec![ring.to_vec()]];
 
     // ISO M (2003) polygon
-    assert_eq!(polygons_from_wkb(&wkb_polygon(2003, 1, &[ring])), Some(expect.clone()));
+    assert_eq!(
+        polygons_from_wkb(&wkb_polygon(2003, 1, &[ring])),
+        Some(expect.clone())
+    );
 
     // EWKB Polygon with SRID (0x2000_0003)
     let mut ewkb_srid = vec![1u8];
@@ -475,7 +624,10 @@ fn wkb_envelope_decodes_all_types_dims_srid_empty_and_rejects_malformed() {
     };
 
     // Point
-    assert_eq!(wkb_envelope(&make_pt(10.5, -20.25)), Ok(Some([10.5, -20.25, 10.5, -20.25])));
+    assert_eq!(
+        wkb_envelope(&make_pt(10.5, -20.25)),
+        Ok(Some([10.5, -20.25, 10.5, -20.25]))
+    );
 
     // Point Z (ISO 1001) + Point EWKB ZM + SRID (0xE000_0001)
     let mut pt_z = vec![1u8];
