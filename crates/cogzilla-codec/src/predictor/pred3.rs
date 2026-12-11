@@ -7,212 +7,15 @@ use super::pred1::{
     f16_to_f32, quantize_f16_nodata, reconstruct_f16_uncompressed, reconstruct_f64_uncompressed,
 };
 use super::{
-    BandStatAcc, check_complex_f32, check_complex_f64, check_val, check_val_f64, finalize_stats,
-    prefix_sum_scalar, validate_tile_buf,
+    BandStatAcc, check_complex_f32, check_complex_f64, check_val, check_val_f64,
+    deltiff_prefix_sum_row, map_deltiff_err, validate_tile_buf,
 };
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "x86_64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
-use super::{prefix_sum_stride1_simd, prefix_sum_stride3_simd};
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
 
 // ============================================================================
 // ARM64 NEON Unshuffle Kernels
 // ============================================================================
-
-/// Transpose 4×16 byte planes `(b0=LSB .. b3=MSB)` into 16 `f32` values, normalize nodata,
-/// accumulate min/max/valid/nodata masks, and store to `dst_f32`.
-///
-/// # Safety
-/// Must be called on an `aarch64` target (NEON is mandatory). Caller must ensure `dst_f32`
-/// points to at least 16 writable `f32` elements.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "x86_64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
-#[derive(Debug)]
-struct BandF32Stats<'a> {
-    any_valid: &'a mut bool,
-    any_nodata: &'a mut bool,
-    min_val: &'a mut f32,
-    max_val: &'a mut f32,
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[derive(Debug)]
-struct Rgb3F32Stats<'a> {
-    any_valid: &'a mut [bool; 3],
-    any_nodata: &'a mut [bool; 3],
-    min_val: &'a mut [f32; 3],
-    max_val: &'a mut [f32; 3],
-}
-
-/// Portable SIMD 1-band Predictor-3 byte-unshuffle across NEON (16-wide), AVX2 (32-wide),
-/// and WASM `simd128` (16-wide).
-///
-/// # Safety
-/// On `x86_64`, caller must verify `is_x86_feature_detected!("avx2")`. Caller must ensure
-/// `p0..p3` each have length `>= dst.len()`.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "x86_64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
-#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
-unsafe fn unshuffle_row_stride1_simd(
-    planes: [&[u8]; 4],
-    dst: &mut [f32],
-    finite_nodata: Option<f32>,
-    stats: BandF32Stats<'_>,
-) {
-    use super::simd_ops::decode;
-    let [p0, p1, p2, p3] = planes;
-    let BandF32Stats {
-        any_valid,
-        any_nodata,
-        min_val,
-        max_val,
-    } = stats;
-    let n = dst.len();
-    let mut i = 0usize;
-
-    // SAFETY: Caller guarantees target SIMD availability.
-    let mut st = unsafe { decode::f32_stats_init(finite_nodata) };
-
-    while i + decode::P3_STRIDE1_LANES <= n {
-        // SAFETY: `i + P3_STRIDE1_LANES <= n == dst.len()` and caller guarantees `p0..p3`
-        // each have `>= n` bytes.
-        unsafe {
-            decode::p3_unshuffle_stride1_chunk(
-                [
-                    p0.as_ptr().add(i),
-                    p1.as_ptr().add(i),
-                    p2.as_ptr().add(i),
-                    p3.as_ptr().add(i),
-                ],
-                dst.as_mut_ptr().add(i),
-                &mut st,
-            );
-        }
-        i += decode::P3_STRIDE1_LANES;
-    }
-
-    // SAFETY: Caller guarantees target SIMD availability.
-    unsafe { decode::f32_stats_reduce(&st, any_valid, any_nodata, min_val, max_val) };
-
-    while i < n {
-        let raw = f32::from_le_bytes([p3[i], p2[i], p1[i], p0[i]]);
-        let (v, is_nd) = check_val(raw, finite_nodata);
-        dst[i] = v;
-        if is_nd {
-            *any_nodata = true;
-        } else {
-            *any_valid = true;
-            if v < *min_val {
-                *min_val = v;
-            }
-            if v > *max_val {
-                *max_val = v;
-            }
-        }
-        i += 1;
-    }
-}
-
-/// Portable SIMD 3-band chunky Predictor-3 byte-unshuffle + planar deinterleave (16 RGB pixels /
-/// 48 floats / 192 bytes per iteration) across NEON (`vld3q_u8`) and AVX2 (`pshufb`).
-///
-/// # Safety
-/// On `x86_64`, caller must verify `is_x86_feature_detected!("avx2")`. Caller must ensure
-/// `p0..p3` each have `>= dst0.len() * 3` bytes and `dst1.len() >= dst0.len()`,
-/// `dst2.len() >= dst0.len()`.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
-#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
-unsafe fn unshuffle_row_stride3_simd(
-    planes: [&[u8]; 4],
-    dst: [&mut [f32]; 3],
-    finite_nodata: Option<f32>,
-    stats: &mut Rgb3F32Stats<'_>,
-) {
-    use super::simd_ops::decode;
-    let [p0, p1, p2, p3] = planes;
-    let [dst0, dst1, dst2] = dst;
-    let Rgb3F32Stats {
-        any_valid,
-        any_nodata,
-        min_val,
-        max_val,
-    } = stats;
-    let w = dst0.len();
-    let mut x = 0usize;
-
-    // SAFETY: Caller guarantees target SIMD availability.
-    let mut states = unsafe { [decode::f32_stats_init(finite_nodata); 3] };
-
-    while x + 16 <= w {
-        let byte_off = x * 3;
-        // SAFETY: `x + 16 <= w` guarantees `byte_off + 48 <= w * 3 <= p*.len()` and 16 writable
-        // `f32`s at `dst{0,1,2}.as_mut_ptr().add(x)`.
-        unsafe {
-            decode::p3_unshuffle_stride3_16(
-                [
-                    p0.as_ptr().add(byte_off),
-                    p1.as_ptr().add(byte_off),
-                    p2.as_ptr().add(byte_off),
-                    p3.as_ptr().add(byte_off),
-                ],
-                [
-                    dst0.as_mut_ptr().add(x),
-                    dst1.as_mut_ptr().add(x),
-                    dst2.as_mut_ptr().add(x),
-                ],
-                &mut states,
-            );
-        }
-        x += 16;
-    }
-
-    for b in 0..3 {
-        // SAFETY: Caller guarantees target SIMD availability.
-        unsafe {
-            decode::f32_stats_reduce(
-                &states[b],
-                &mut any_valid[b],
-                &mut any_nodata[b],
-                &mut min_val[b],
-                &mut max_val[b],
-            );
-        }
-    }
-
-    while x < w {
-        let base = x * 3;
-        for (b, dst) in [(0, &mut *dst0), (1, &mut *dst1), (2, &mut *dst2)] {
-            let idx = base + b;
-            let raw = f32::from_le_bytes([p3[idx], p2[idx], p1[idx], p0[idx]]);
-            let (v, is_nd) = check_val(raw, finite_nodata);
-            dst[x] = v;
-            if is_nd {
-                any_nodata[b] = true;
-            } else {
-                any_valid[b] = true;
-                if v < min_val[b] {
-                    min_val[b] = v;
-                }
-                if v > max_val[b] {
-                    max_val[b] = v;
-                }
-            }
-        }
-        x += 1;
-    }
-}
 
 // ============================================================================
 // Public Predictor 3 & Floating-Point Reconstructors
@@ -227,237 +30,59 @@ pub fn reconstruct_predictor3(
     bands_in_tile: usize,
     nodata: Option<f32>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let (pixels, samples_per_row, row_bytes) =
-        validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 4)?;
+    let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 4)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
-    let w = tile_w as usize;
-    let h = tile_h as usize;
 
+    let mut bands = Vec::with_capacity(bands_in_tile);
     if bands_in_tile == 1 {
         let mut slab = AlignedF32Slab::new_uninit(pixels);
-        let mut acc = BandStatAcc::<f32>::EMPTY;
-
-        #[cfg(target_arch = "x86_64")]
-        let use_simd = std::is_x86_feature_detected!("avx2");
-        #[cfg(any(
-            target_arch = "aarch64",
-            all(target_arch = "wasm32", target_feature = "simd128")
-        ))]
-        let use_simd = true;
-
-        for y in 0..h {
-            let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
-            #[cfg(any(
-                target_arch = "aarch64",
-                target_arch = "x86_64",
-                all(target_arch = "wasm32", target_feature = "simd128")
-            ))]
-            if use_simd {
-                // SAFETY: Target SIMD (+AVX2 on x86_64) verified above; `prefix_sum_stride1_simd`
-                // bounds all accesses to `row.len()`.
-                unsafe { prefix_sum_stride1_simd(row) };
-            } else {
-                prefix_sum_scalar(row, 1);
-            }
-            #[cfg(not(any(
-                target_arch = "aarch64",
-                target_arch = "x86_64",
-                all(target_arch = "wasm32", target_feature = "simd128")
-            )))]
-            prefix_sum_scalar(row, 1);
-
-            let p0 = &row[0..w];
-            let p1 = &row[w..2 * w];
-            let p2 = &row[2 * w..3 * w];
-            let p3 = &row[3 * w..4 * w];
-            let dst_row = &mut slab[y * w..(y + 1) * w];
-
-            #[cfg(any(
-                target_arch = "aarch64",
-                target_arch = "x86_64",
-                all(target_arch = "wasm32", target_feature = "simd128")
-            ))]
-            if use_simd {
-                // SAFETY: Target SIMD (+AVX2 on x86_64) verified above; `p0..p3` and `dst_row` all have length `w`.
-                unsafe {
-                    unshuffle_row_stride1_simd(
-                        [p0, p1, p2, p3],
-                        dst_row,
-                        finite_nodata,
-                        BandF32Stats {
-                            any_valid: &mut acc.any_valid,
-                            any_nodata: &mut acc.any_nodata,
-                            min_val: &mut acc.min,
-                            max_val: &mut acc.max,
-                        },
-                    );
-                }
-                continue;
-            }
-            for x in 0..w {
-                let v_raw = f32::from_le_bytes([p3[x], p2[x], p1[x], p0[x]]);
-                let (v, is_nd) = check_val(v_raw, finite_nodata);
-                dst_row[x] = v;
-                acc.record(v, is_nd);
-            }
+        if pixels > 0 {
+            let layout = deltiff::Layout::new(tile_w as usize, tile_h as usize, 1)
+                .map_err(map_deltiff_err)?;
+            deltiff::predictor3::decode_to_planar_in_place(raw, layout, slab.as_mut_slice())
+                .map_err(map_deltiff_err)?;
         }
-
-        Ok(vec![DecodedBand {
+        let mut acc = BandStatAcc::<f32>::EMPTY;
+        for slot in slab.as_mut_slice().iter_mut() {
+            let (v, is_nd) = check_val(*slot, finite_nodata);
+            *slot = v;
+            acc.record(v, is_nd);
+        }
+        bands.push(DecodedBand {
             data: BandData::F32(slab),
             width: tile_w,
             height: tile_h,
             stats: acc.finalize(),
-        }])
-    } else if bands_in_tile == 3 {
-        // Dedicated 3-band chunky satellite RGB fast path!
-        let mut s0 = AlignedF32Slab::new_uninit(pixels);
-        let mut s1 = AlignedF32Slab::new_uninit(pixels);
-        let mut s2 = AlignedF32Slab::new_uninit(pixels);
-        let mut any_valid = [false; 3];
-        let mut any_nodata = [false; 3];
-        let mut min_val = [f32::INFINITY; 3];
-        let mut max_val = [f32::NEG_INFINITY; 3];
-
-        #[cfg(target_arch = "x86_64")]
-        let use_simd = std::is_x86_feature_detected!("avx2");
-        #[cfg(any(
-            target_arch = "aarch64",
-            all(target_arch = "wasm32", target_feature = "simd128")
-        ))]
-        let use_simd = true;
-
-        for y in 0..h {
-            let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
-            #[cfg(any(
-                target_arch = "aarch64",
-                target_arch = "x86_64",
-                all(target_arch = "wasm32", target_feature = "simd128")
-            ))]
-            if use_simd {
-                // SAFETY: Target SIMD (+AVX2 on x86_64) verified above; `prefix_sum_stride3_simd`
-                // bounds all accesses to `row.len()`.
-                unsafe { prefix_sum_stride3_simd(row) };
-            } else {
-                prefix_sum_scalar(row, 3);
-            }
-            #[cfg(not(any(
-                target_arch = "aarch64",
-                target_arch = "x86_64",
-                all(target_arch = "wasm32", target_feature = "simd128")
-            )))]
-            prefix_sum_scalar(row, 3);
-
-            let p0 = &row[0..samples_per_row];
-            let p1 = &row[samples_per_row..2 * samples_per_row];
-            let p2 = &row[2 * samples_per_row..3 * samples_per_row];
-            let p3 = &row[3 * samples_per_row..4 * samples_per_row];
-            let row_off = y * w;
-
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            if use_simd {
-                // SAFETY: Target SIMD (+AVX2 on x86_64) verified above; `p0..p3` each have
-                // `samples_per_row == w * 3` bytes and each destination row slice has length `w`.
-                unsafe {
-                    let mut stats = Rgb3F32Stats {
-                        any_valid: &mut any_valid,
-                        any_nodata: &mut any_nodata,
-                        min_val: &mut min_val,
-                        max_val: &mut max_val,
-                    };
-                    unshuffle_row_stride3_simd(
-                        [p0, p1, p2, p3],
-                        [
-                            &mut s0[row_off..row_off + w],
-                            &mut s1[row_off..row_off + w],
-                            &mut s2[row_off..row_off + w],
-                        ],
-                        finite_nodata,
-                        &mut stats,
-                    );
-                }
-                continue;
-            }
-            for x in 0..w {
-                let base = x * 3;
-                for (b, slab) in [(0, &mut s0), (1, &mut s1), (2, &mut s2)] {
-                    let idx = base + b;
-                    let v_raw = f32::from_le_bytes([p3[idx], p2[idx], p1[idx], p0[idx]]);
-                    let (v, is_nd) = check_val(v_raw, finite_nodata);
-                    slab[row_off + x] = v;
-                    if is_nd {
-                        any_nodata[b] = true;
-                    } else {
-                        any_valid[b] = true;
-                        if v < min_val[b] {
-                            min_val[b] = v;
-                        }
-                        if v > max_val[b] {
-                            max_val[b] = v;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(vec![
-            DecodedBand {
-                data: BandData::F32(s0),
-                width: tile_w,
-                height: tile_h,
-                stats: finalize_stats(any_valid[0], any_nodata[0], min_val[0], max_val[0]),
-            },
-            DecodedBand {
-                data: BandData::F32(s1),
-                width: tile_w,
-                height: tile_h,
-                stats: finalize_stats(any_valid[1], any_nodata[1], min_val[1], max_val[1]),
-            },
-            DecodedBand {
-                data: BandData::F32(s2),
-                width: tile_w,
-                height: tile_h,
-                stats: finalize_stats(any_valid[2], any_nodata[2], min_val[2], max_val[2]),
-            },
-        ])
+        });
     } else {
-        let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
-            .map(|_| AlignedF32Slab::new_uninit(pixels))
-            .collect();
-        let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
-
-        for y in 0..h {
-            let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
-            prefix_sum_scalar(row, bands_in_tile);
-
-            let p0 = &row[0..samples_per_row];
-            let p1 = &row[samples_per_row..2 * samples_per_row];
-            let p2 = &row[2 * samples_per_row..3 * samples_per_row];
-            let p3 = &row[3 * samples_per_row..4 * samples_per_row];
-            let row_off = y * w;
-
-            for x in 0..w {
-                let base = x * bands_in_tile;
-                for b in 0..bands_in_tile {
-                    let idx = base + b;
-                    let v_raw = f32::from_le_bytes([p3[idx], p2[idx], p1[idx], p0[idx]]);
-                    let (v, is_nd) = check_val(v_raw, finite_nodata);
-                    slabs[b][row_off + x] = v;
-                    stats[b].record(v, is_nd);
-                }
-            }
+        let mut planar = vec![0.0f32; pixels * bands_in_tile];
+        if pixels > 0 {
+            let layout = deltiff::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile)
+                .map_err(map_deltiff_err)?;
+            deltiff::predictor3::decode_to_planar_in_place(raw, layout, &mut planar)
+                .map_err(map_deltiff_err)?;
         }
-
-        Ok(slabs
-            .into_iter()
-            .enumerate()
-            .map(|(b, data)| DecodedBand {
-                data: BandData::F32(data),
+        for b in 0..bands_in_tile {
+            let mut slab = AlignedF32Slab::new_uninit(pixels);
+            let mut acc = BandStatAcc::<f32>::EMPTY;
+            for (dst, &src) in slab
+                .as_mut_slice()
+                .iter_mut()
+                .zip(&planar[b * pixels..(b + 1) * pixels])
+            {
+                let (v, is_nd) = check_val(src, finite_nodata);
+                *dst = v;
+                acc.record(v, is_nd);
+            }
+            bands.push(DecodedBand {
+                data: BandData::F32(slab),
                 width: tile_w,
                 height: tile_h,
-                stats: stats[b].finalize(),
-            })
-            .collect())
+                stats: acc.finalize(),
+            });
+        }
     }
+    Ok(bands)
 }
 
 /// Reconstruct IEEE 754 `float16` (Predictor 1, Predictor 2, or 2-plane Predictor 3) -> `BandData::F32`.
@@ -489,7 +114,7 @@ where
     if is_floating_point {
         for y in 0..h {
             let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
-            prefix_sum_scalar(row, bands_in_tile);
+            deltiff_prefix_sum_row(row, bands_in_tile);
             let row = &*row;
             // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
             for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
@@ -857,7 +482,7 @@ fn reconstruct_complex_float_typed<S: ComplexFloatSample>(
             };
             for y in 0..h {
                 let row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
-                prefix_sum_scalar(row, comp_stride);
+                deltiff_prefix_sum_row(row, comp_stride);
                 let row = &*row;
                 // Byte planes sliced once per row (unused trailing planes stay empty).
                 let planes: [&[u8]; 8] = std::array::from_fn(|k| {
@@ -984,9 +609,10 @@ fn encode_predictor3_le(
 ) -> Result<(), CodecError> {
     let buf_len = buf.len();
     let map_err = |e: deltiff::Error| match e {
-        deltiff::Error::BufferTooSmall { needed, got, .. } => {
-            CodecError::SizeMismatch { expected: needed, got }
-        }
+        deltiff::Error::BufferTooSmall { needed, got, .. } => CodecError::SizeMismatch {
+            expected: needed,
+            got,
+        },
         deltiff::Error::LayoutOverflow => CodecError::SizeMismatch {
             expected: usize::MAX,
             got: buf_len,

@@ -1,6 +1,13 @@
 use crate::ByteOrder;
 
 use super::*;
+
+fn prefix_sum_scalar(row: &mut [u8], stride: usize) {
+    for i in stride..row.len() {
+        row[i] = row[i].wrapping_add(row[i - stride]);
+    }
+}
+
 use crate::CodecError;
 use crate::slab::BandData;
 
@@ -92,7 +99,7 @@ fn prefix_sum_stride3_neon_matches_scalar() {
         let mut b = input;
         prefix_sum_scalar(&mut a, 3);
         // SAFETY: NEON is mandatory on `aarch64`; `prefix_sum_stride3_simd` bounds all accesses to `b.len()`.
-        unsafe { prefix_sum_stride3_simd(&mut b) };
+        deltiff_prefix_sum_row(&mut b, 3);
         assert_eq!(a, b, "mismatch for len={len}");
     }
 }
@@ -111,7 +118,7 @@ fn prefix_sum_stride3_avx2_matches_scalar() {
         let mut b = input;
         prefix_sum_scalar(&mut a, 3);
         // SAFETY: AVX2 availability verified above; `prefix_sum_stride3_simd` bounds all accesses to `b.len()`.
-        unsafe { prefix_sum_stride3_simd(&mut b) };
+        deltiff_prefix_sum_row(&mut b, 3);
         assert_eq!(a, b, "mismatch for len={len}");
     }
 }
@@ -1027,7 +1034,7 @@ fn prefix_sum_stride1_neon_matches_scalar() {
         let mut b = input;
         prefix_sum_scalar(&mut a, 1);
         // SAFETY: NEON is mandatory on `aarch64`; `prefix_sum_stride1_simd` bounds all accesses to `b.len()`.
-        unsafe { prefix_sum_stride1_simd(&mut b) };
+        deltiff_prefix_sum_row(&mut b, 1);
         assert_eq!(a, b, "prefix_sum_stride1_neon mismatch for len={len}");
     }
 }
@@ -1048,7 +1055,7 @@ fn prefix_sum_stride1_avx2_matches_scalar() {
         let mut b = input;
         prefix_sum_scalar(&mut a, 1);
         // SAFETY: AVX2 availability verified above; `prefix_sum_stride1_simd` bounds all accesses to `b.len()`.
-        unsafe { prefix_sum_stride1_simd(&mut b) };
+        deltiff_prefix_sum_row(&mut b, 1);
         assert_eq!(a, b, "prefix_sum_stride1_avx2 mismatch for len={len}");
     }
 }
