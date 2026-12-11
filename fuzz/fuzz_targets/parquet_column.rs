@@ -5,7 +5,7 @@
 //! wrapped into a minimal single-column Parquet file and decoded through [`ParquetFile`].
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use mini_parquet::*;
+use parqour::*;
 
 #[derive(Arbitrary, Debug)]
 struct In<'a> {

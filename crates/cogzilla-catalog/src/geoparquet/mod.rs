@@ -7,7 +7,7 @@
 //! - Pure-Rust Apache Iceberg JSON `metadata.json` snapshot tables (no `apache-avro` dep)
 //!
 //! Prunes non-matching partitions and RowGroups using `bbox`, `datetime`, `collections`,
-//! and CQL2 predicates (`Cql2Filter`) via `mini_parquet::ColumnStats` +
+//! and CQL2 predicates (`Cql2Filter`) via `parqour::ColumnStats` +
 //! `ColumnOrder::TypeDefinedOrder`, projects only needed columns, extracts multi-asset
 //! [`CatalogScene`]s, enforces `cogzilla_io::check_uri_allowed` + remote-local SSRF guards
 //! on every manifest/partition/asset URI, and stops scanning once pixel [`crate::coverage::Coverage`] is full.
@@ -24,22 +24,24 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
-use cogzilla_io::{ByteStore, Bytes};
-#[cfg(not(target_arch = "wasm32"))]
-use cogzilla_io::CogStore;
-pub use cogzilla_rt::uri::is_geoparquet_path;
-pub use decode::decoded_column_to_row_values_with_dt;
-use mini_parquet::{FileMetaData, ParquetFile};
-use mini_parquet::geoparquet::{BboxCols, SpatialBoundEvidence};
-#[cfg(not(target_arch = "wasm32"))]
-use cogzilla_proj::mercator_to_lonlat_deg;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::coverage::SampleGrid;
+#[cfg(not(target_arch = "wasm32"))]
+use cogzilla_io::CogStore;
+use cogzilla_io::{ByteStore, Bytes};
+#[cfg(not(target_arch = "wasm32"))]
+use cogzilla_proj::mercator_to_lonlat_deg;
+pub use cogzilla_rt::uri::is_geoparquet_path;
+pub use decode::decoded_column_to_row_values_with_dt;
+use parqour::geoparquet::{BboxCols, SpatialBoundEvidence};
+use parqour::{FileMetaData, ParquetFile};
 use serde_json::Value;
 
 use crate::CatalogError;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::catalog::{CatalogFuture, CatalogQuery, CatalogScene, SceneCatalog, next_cache_generation};
+use crate::catalog::{
+    CatalogFuture, CatalogQuery, CatalogScene, SceneCatalog, next_cache_generation,
+};
 use crate::cql2::ColumnStatSummary;
 
 use decode::AssetSchema;
@@ -48,8 +50,8 @@ use partitions::{
     parse_hive_partition_metadata, parse_iceberg_metadata, parse_json_manifest, resolve_child_uri,
     sum_partition_rows, union_partition_bounds, uri_is_remote,
 };
-pub use query::{SceneExtent, query_geoparquet_extents};
 use query::{BoundedQueryCache, surviving_rgs_in_partition};
+pub use query::{SceneExtent, query_geoparquet_extents};
 
 const DEFAULT_SCAN_LIMIT: usize = 200;
 const MAX_SCAN_LIMIT: usize = 2000;
@@ -116,7 +118,10 @@ impl OpenedPartition {
         ranges: &[(u64, u64)],
         max_concurrency: usize,
     ) -> Result<Vec<Bytes>, CatalogError> {
-        Ok(self.tail.read_ranges(io, ranges, max_concurrency, None).await?)
+        Ok(self
+            .tail
+            .read_ranges(io, ranges, max_concurrency, None)
+            .await?)
     }
 }
 
@@ -235,9 +240,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             let bounds_wgs84 = opened.bounds_wgs84;
             let total_rows = Some(usize::try_from(opened.meta().num_rows()).unwrap_or(usize::MAX));
             let known_assets = match &opened.asset_schema {
-                AssetSchema::StructHrefs(list) => {
-                    list.iter().map(|(n, _)| n.clone()).collect()
-                }
+                AssetSchema::StructHrefs(list) => list.iter().map(|(n, _)| n.clone()).collect(),
                 _ => Vec::new(),
             };
             let part = PartitionSource {

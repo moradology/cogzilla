@@ -8,7 +8,9 @@ use cogzilla_io::MemoryByteStore;
 fn is_geoparquet_catalog_uri_classifies_supported_and_unsupported_uris() {
     // Direct parquet / geoparquet paths (case-insensitive, with query/fragment/whitespace)
     assert!(is_geoparquet_catalog_uri("s3://bucket/items.parquet"));
-    assert!(is_geoparquet_catalog_uri("https://example.com/items.geoparquet?sig=abc#frag"));
+    assert!(is_geoparquet_catalog_uri(
+        "https://example.com/items.geoparquet?sig=abc#frag"
+    ));
     assert!(is_geoparquet_catalog_uri("  /data/ITEMS.PARQUET  "));
 
     // Hive directory prefixes (trailing slash)
@@ -18,8 +20,12 @@ fn is_geoparquet_catalog_uri_classifies_supported_and_unsupported_uris() {
 
     // Iceberg metadata.json
     assert!(is_geoparquet_catalog_uri("metadata.json"));
-    assert!(is_geoparquet_catalog_uri("s3://bucket/table/metadata/metadata.json"));
-    assert!(is_geoparquet_catalog_uri("https://example.com/iceberg/METADATA.JSON?v=2#top"));
+    assert!(is_geoparquet_catalog_uri(
+        "s3://bucket/table/metadata/metadata.json"
+    ));
+    assert!(is_geoparquet_catalog_uri(
+        "https://example.com/iceberg/METADATA.JSON?v=2#top"
+    ));
 
     // Unsupported / non-geoparquet URIs
     assert!(!is_geoparquet_catalog_uri(""));
@@ -162,10 +168,8 @@ async fn open_rejects_invalid_and_unrecognized_manifest_json() {
 
 #[tokio::test]
 async fn info_json_and_metadata_for_manifest_hive_and_iceberg_backends() {
-    let (pfile, _) = build_custom_stac_geoparquet(&[(
-        [-2.0, -2.0, 2.0, 2.0],
-        "https://cdn.example/tile.tif",
-    )]);
+    let (pfile, _) =
+        build_custom_stac_geoparquet(&[([-2.0, -2.0, 2.0, 2.0], "https://cdn.example/tile.tif")]);
     let store = Arc::new(MemoryByteStore::new());
     store.insert("mem://cat/p0.parquet", pfile.clone());
     store.insert("mem://cat/p1.parquet", pfile.clone());
@@ -178,7 +182,10 @@ async fn info_json_and_metadata_for_manifest_hive_and_iceberg_backends() {
             { "href": "p1.parquet", "bbox": [5.0, 0.0, 20.0, 15.0], "num_rows": 7 }
         ]
     });
-    store.insert("mem://cat/manifest.json", serde_json::to_vec(&manifest).unwrap());
+    store.insert(
+        "mem://cat/manifest.json",
+        serde_json::to_vec(&manifest).unwrap(),
+    );
 
     let m_cat = GeoparquetCatalog::open(
         Arc::clone(&store),
@@ -192,7 +199,9 @@ async fn info_json_and_metadata_for_manifest_hive_and_iceberg_backends() {
     assert_eq!(m_cat.bounds_wgs84(), Some([-10.0, -5.0, 20.0, 15.0]));
     assert!(m_cat.asset_names().is_empty());
     assert!(
-        m_cat.surviving_row_group_indices([-5.0, -5.0, 5.0, 5.0]).is_empty(),
+        m_cat
+            .surviving_row_group_indices([-5.0, -5.0, 5.0, 5.0])
+            .is_empty(),
         "lazy unopened manifest partition has no opened row groups yet"
     );
     let m_info = m_cat.info_json();
@@ -358,8 +367,14 @@ async fn scene_catalog_3857_async_methods_convert_bbox_and_handle_open_datetime_
 #[tokio::test]
 async fn query_scenes_3857_async_honors_wgs84_bbox_for_polar_scenes_1884() {
     let (pfile, _) = build_custom_stac_geoparquet(&[
-        ([-20.0, 86.0, 20.0, 88.0], "https://cdn.example/north_polar.tif"),
-        ([-20.0, -88.0, 20.0, -86.0], "https://cdn.example/south_polar.tif"),
+        (
+            [-20.0, 86.0, 20.0, 88.0],
+            "https://cdn.example/north_polar.tif",
+        ),
+        (
+            [-20.0, -88.0, 20.0, -86.0],
+            "https://cdn.example/south_polar.tif",
+        ),
         ([-10.0, 40.0, 10.0, 45.0], "https://cdn.example/mid_lat.tif"),
     ]);
     let store = Arc::new(MemoryByteStore::new());

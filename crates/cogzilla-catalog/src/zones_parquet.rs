@@ -12,11 +12,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
 #[cfg(test)]
-use mini_parquet::geoparquet::SpatialBoundEvidence;
-use mini_parquet::geoparquet::{
-    GeoCrs, GeoCrsState, GeoParquetMeta, GeoParquetSpatialIndex,
-};
-use mini_parquet::{
+use parqour::geoparquet::SpatialBoundEvidence;
+use parqour::geoparquet::{GeoCrs, GeoCrsState, GeoParquetMeta, GeoParquetSpatialIndex};
+use parqour::{
     DecodedColumn, DecodedRowGroup, FileMetaData, LeafColumn, LogicalType, ParquetFile,
     PhysicalType, ReadError,
 };
@@ -24,16 +22,16 @@ use mini_parquet::{
 /// Parquet file magic (`PAR1`), at both ends of every file.
 const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 
+use crate::zones::DefaultZoneStore;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::CogSource;
 use cogzilla_io::{ByteStore, IoError, RemoteValidator};
-use crate::zones::DefaultZoneStore;
 use cogzilla_zonal::zone_types::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
 
 const LEAF_BATCH_TARGET_FEATURES: usize = 64;
 
 use cogzilla_raster::bboxes_intersect;
-use mini_parquet::wkb::{WkbCoordIter, WkbDecodeError, WkbKind, WkbValidation, WkbVisitor, walk_wkb};
+use parqour::wkb::{WkbCoordIter, WkbDecodeError, WkbKind, WkbValidation, WkbVisitor, walk_wkb};
 
 // ============================================================================
 // Pure-Rust, bounds-checked ISO WKB / EWKB -> ZoneGeometry decoder
@@ -154,7 +152,9 @@ impl WkbVisitor for ZoneWkbVisitor {
         num_children: usize,
     ) -> Result<(), WkbDecodeError> {
         let frame = match kind {
-            WkbKind::MultiPoint => ZoneCollectionFrame::MultiPoint(Vec::with_capacity(num_children)),
+            WkbKind::MultiPoint => {
+                ZoneCollectionFrame::MultiPoint(Vec::with_capacity(num_children))
+            }
             WkbKind::MultiLineString => {
                 ZoneCollectionFrame::MultiLineString(Vec::with_capacity(num_children))
             }
@@ -175,7 +175,9 @@ impl WkbVisitor for ZoneWkbVisitor {
             return Ok(());
         };
         let geom = match frame {
-            ZoneCollectionFrame::MultiPoint(pts) if !pts.is_empty() => ZoneGeometry::MultiPoint(pts),
+            ZoneCollectionFrame::MultiPoint(pts) if !pts.is_empty() => {
+                ZoneGeometry::MultiPoint(pts)
+            }
             ZoneCollectionFrame::MultiLineString(lines) if !lines.is_empty() => {
                 ZoneGeometry::MultiLineString(lines)
             }
@@ -194,8 +196,12 @@ impl WkbVisitor for ZoneWkbVisitor {
 /// Decode an ISO WKB / EWKB byte slice into a 2D [`ZoneGeometry`] and optional EWKB SRID.
 pub fn wkb_to_zone_geometry(wkb: &[u8]) -> Result<(ZoneGeometry, Option<u32>), IoError> {
     let mut visitor = ZoneWkbVisitor::default();
-    walk_wkb(wkb, WkbValidation::Lenient, &mut visitor).map_err(|e| IoError::InvalidZone(e.to_string()))?;
-    Ok((visitor.result.unwrap_or(ZoneGeometry::Null), visitor.top_srid))
+    walk_wkb(wkb, WkbValidation::Lenient, &mut visitor)
+        .map_err(|e| IoError::InvalidZone(e.to_string()))?;
+    Ok((
+        visitor.result.unwrap_or(ZoneGeometry::Null),
+        visitor.top_srid,
+    ))
 }
 
 // ============================================================================
@@ -236,11 +242,7 @@ impl<S: ByteStore> std::fmt::Debug for GeoparquetZoneSource<S> {
 impl GeoparquetZoneSource<CogSource> {
     /// Open and validate a GeoParquet zone source via a 1-RTT speculative suffix read
     /// (falling back to `fetch_size` + `fetch_range_with_meta` when suffix ranges are unavailable).
-    pub async fn open(
-        source: CogSource,
-        uri: &str,
-        max_zones_bytes: u64,
-    ) -> Result<Self, IoError> {
+    pub async fn open(source: CogSource, uri: &str, max_zones_bytes: u64) -> Result<Self, IoError> {
         Self::open_with_store(source, uri, max_zones_bytes).await
     }
 }
@@ -327,7 +329,9 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         .await
         .map_err(|e| match e {
             ReadError::Fetch(e) => e,
-            ReadError::Parquet(e) => IoError::InvalidZone(format!("invalid GeoParquet footer: {e}")),
+            ReadError::Parquet(e) => {
+                IoError::InvalidZone(format!("invalid GeoParquet footer: {e}"))
+            }
         })?;
         let meta = file.metadata();
 
@@ -671,17 +675,21 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         }
         let reader = &mut self.reader;
         let (file, tail, store) = (&reader.file, &reader.tail, &reader.store);
-        let parquet_err = |e: mini_parquet::ParquetError| match cogzilla_io::parquet_bridge::work_error(&e) {
-            Some(w) => IoError::Work(w),
-            None => IoError::InvalidZone(format!("GeoParquet decode error: {e}")),
-        };
+        let parquet_err =
+            |e: parqour::ParquetError| match cogzilla_io::parquet_bridge::work_error(&e) {
+                Some(w) => IoError::Work(w),
+                None => IoError::InvalidZone(format!("GeoParquet decode error: {e}")),
+            };
         let pool = cogzilla_io::parquet_bridge::memory_pool(store.decode_working_memory());
         let admitted = file
             .plan(rg_idx, leaf_indices)
             .map_err(|e| IoError::InvalidZone(e.to_string()))?
             .admit(&pool)
             .map_err(parquet_err)?;
-        let ranges: Vec<(u64, u64)> = admitted.ranges().map(mini_parquet::ByteRange::to_offset_len).collect();
+        let ranges: Vec<(u64, u64)> = admitted
+            .ranges()
+            .map(parqour::ByteRange::to_offset_len)
+            .collect();
         let mut budget = cogzilla_io::ReadBudget {
             max_bytes: reader.max_zones_bytes,
             bytes_read: reader.metrics.bytes_read,
@@ -693,74 +701,82 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         let chunks = res?;
         let cancel = cogzilla_io::parquet_bridge::cancel_fn(probe);
         let decoded = admitted
-            .decode(&chunks, &mini_parquet::DecodeOptions::new().with_cancel(&cancel))
+            .decode(&chunks, &parqour::DecodeOptions::new().with_cancel(&cancel))
             .map_err(parquet_err)?;
         Ok(Some(decoded))
     }
 
     async fn load_row_group(&mut self, rg_idx: usize) -> Result<VecDeque<ZoneFeature>, IoError> {
         let n_rows = usize::try_from(self.reader.metadata().row_groups()[rg_idx].num_rows())
-            .map_err(|_| IoError::InvalidZone(format!("GeoParquet row group {rg_idx} row count overflows usize")))?;
+            .map_err(|_| {
+                IoError::InvalidZone(format!(
+                    "GeoParquet row group {rg_idx} row count overflows usize"
+                ))
+            })?;
         if n_rows == 0 {
             return Ok(VecDeque::new());
         }
 
         // Phase 1: when query_bbox and bbox columns exist, read only the 4 scalar bbox columns
         // first so RowGroups with 0 intersecting rows skip geometry + attributes completely.
-        let surviving_rows: Option<Vec<(usize, bool)>> = if let (Some(qb), Some(bb)) =
-            (self.query_bbox, self.reader.spatial.bbox_cols())
-        {
-            let mut cols = self
-                .read_and_decode_leaves(rg_idx, &[bb.xmin, bb.ymin, bb.xmax, bb.ymax])
-                .await?;
-            let decode_f64 = |li: usize, rg: &mut Option<DecodedRowGroup>| -> Result<Option<Vec<Option<f64>>>, IoError> {
-                match rg.as_mut().and_then(|g| g.take(li)) {
-                    Some(dc) => dc
-                        .into_flat_f64()
-                        .map(Some)
-                        .map_err(|e| IoError::InvalidZone(format!("GeoParquet bbox decode error: {e}"))),
-                    None => Ok(None),
-                }
-            };
-            let xmins = decode_f64(bb.xmin, &mut cols)?;
-            let ymins = decode_f64(bb.ymin, &mut cols)?;
-            let xmaxs = decode_f64(bb.xmax, &mut cols)?;
-            let ymaxs = decode_f64(bb.ymax, &mut cols)?;
-
-            if let (Some(xmins), Some(ymins), Some(xmaxs), Some(ymaxs)) =
-                (xmins, ymins, xmaxs, ymaxs)
-            {
-                let mut keep = Vec::new();
-                for r in 0..n_rows {
-                    match (
-                        xmins.get(r).copied().flatten(),
-                        ymins.get(r).copied().flatten(),
-                        xmaxs.get(r).copied().flatten(),
-                        ymaxs.get(r).copied().flatten(),
-                    ) {
-                        (Some(x0), Some(y0), Some(x1), Some(y1))
-                            if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()
-                                && x0 <= x1 && y0 <= y1 =>
-                        {
-                            if bboxes_intersect(qb, [x0, y0, x1, y1]) {
-                                keep.push((r, false));
-                            }
-                        }
-                        _ => keep.push((r, true)),
+        let surviving_rows: Option<Vec<(usize, bool)>> =
+            if let (Some(qb), Some(bb)) = (self.query_bbox, self.reader.spatial.bbox_cols()) {
+                let mut cols = self
+                    .read_and_decode_leaves(rg_idx, &[bb.xmin, bb.ymin, bb.xmax, bb.ymax])
+                    .await?;
+                let decode_f64 = |li: usize,
+                                  rg: &mut Option<DecodedRowGroup>|
+                 -> Result<Option<Vec<Option<f64>>>, IoError> {
+                    match rg.as_mut().and_then(|g| g.take(li)) {
+                        Some(dc) => dc.into_flat_f64().map(Some).map_err(|e| {
+                            IoError::InvalidZone(format!("GeoParquet bbox decode error: {e}"))
+                        }),
+                        None => Ok(None),
                     }
+                };
+                let xmins = decode_f64(bb.xmin, &mut cols)?;
+                let ymins = decode_f64(bb.ymin, &mut cols)?;
+                let xmaxs = decode_f64(bb.xmax, &mut cols)?;
+                let ymaxs = decode_f64(bb.ymax, &mut cols)?;
+
+                if let (Some(xmins), Some(ymins), Some(xmaxs), Some(ymaxs)) =
+                    (xmins, ymins, xmaxs, ymaxs)
+                {
+                    let mut keep = Vec::new();
+                    for r in 0..n_rows {
+                        match (
+                            xmins.get(r).copied().flatten(),
+                            ymins.get(r).copied().flatten(),
+                            xmaxs.get(r).copied().flatten(),
+                            ymaxs.get(r).copied().flatten(),
+                        ) {
+                            (Some(x0), Some(y0), Some(x1), Some(y1))
+                                if x0.is_finite()
+                                    && y0.is_finite()
+                                    && x1.is_finite()
+                                    && y1.is_finite()
+                                    && x0 <= x1
+                                    && y0 <= y1 =>
+                            {
+                                if bboxes_intersect(qb, [x0, y0, x1, y1]) {
+                                    keep.push((r, false));
+                                }
+                            }
+                            _ => keep.push((r, true)),
+                        }
+                    }
+                    if keep.is_empty() {
+                        return Ok(VecDeque::new());
+                    }
+                    Some(keep)
+                } else {
+                    // One or more bbox columns absent in this row group: skip pre-filter without
+                    // allocating `n_rows` null placeholders (#1688).
+                    None
                 }
-                if keep.is_empty() {
-                    return Ok(VecDeque::new());
-                }
-                Some(keep)
             } else {
-                // One or more bbox columns absent in this row group: skip pre-filter without
-                // allocating `n_rows` null placeholders (#1688).
                 None
-            }
-        } else {
-            None
-        };
+            };
 
         // Phase 2: fetch geometry + projected property leaves (only for surviving RowGroups).
         let mut phase2_leaves = Vec::with_capacity(1 + self.projected_props.len());
@@ -768,11 +784,11 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         for pc in &self.projected_props {
             phase2_leaves.push(pc.leaf_index);
         }
-        let mut col_map = self
-            .read_and_decode_leaves(rg_idx, &phase2_leaves)
-            .await?;
+        let mut col_map = self.read_and_decode_leaves(rg_idx, &phase2_leaves).await?;
 
-        let geom_col = col_map.as_mut().and_then(|g| g.take(self.reader.geometry_leaf));
+        let geom_col = col_map
+            .as_mut()
+            .and_then(|g| g.take(self.reader.geometry_leaf));
         let wkbs: Vec<Option<&[u8]>> = match geom_col.as_ref() {
             Some(dc) => dc
                 .iter_flat_bytes()
@@ -822,7 +838,8 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
                 }
             }
 
-            if self.max_features > 0 && self.yielded.saturating_add(rows.len()) >= self.max_features {
+            if self.max_features > 0 && self.yielded.saturating_add(rows.len()) >= self.max_features
+            {
                 return Err(IoError::InvalidZone(format!(
                     "matching zones exceed max_features limit ({})",
                     self.max_features
@@ -862,8 +879,22 @@ fn encode_json_str_array(items: &[Option<String>]) -> String {
 fn format_uuid_bytes(b: &[u8]) -> String {
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
-        b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -873,7 +904,7 @@ fn decode_prop_values(
     n_rows: usize,
     strict_utf8: bool,
 ) -> Result<Vec<ZoneValue>, IoError> {
-    let map_err = |e: mini_parquet::ParquetError| {
+    let map_err = |e: parqour::ParquetError| {
         IoError::InvalidZone(format!(
             "GeoParquet column '{}' decode error: {e}",
             leaf.path().join(".")
@@ -907,9 +938,11 @@ fn decode_prop_values(
             Ok(vals
                 .into_iter()
                 .map(|o| match o {
-                    Some(v) if unsigned => {
-                        ZoneValue::UInt(if is_i32 { u64::from((v as i32) as u32) } else { v as u64 })
-                    }
+                    Some(v) if unsigned => ZoneValue::UInt(if is_i32 {
+                        u64::from((v as i32) as u32)
+                    } else {
+                        v as u64
+                    }),
                     Some(v) => ZoneValue::Int(v),
                     None => ZoneValue::Null,
                 })
@@ -923,8 +956,8 @@ fn decode_prop_values(
                 .collect())
         }
         PhysicalType::ByteArray => {
-            let is_json =
-                leaf.converted_type() == Some(19) || matches!(leaf.logical_type(), Some(LogicalType::Json));
+            let is_json = leaf.converted_type() == Some(19)
+                || matches!(leaf.logical_type(), Some(LogicalType::Json));
             let is_str_typed = leaf.converted_type() == Some(0)
                 || matches!(
                     leaf.logical_type(),

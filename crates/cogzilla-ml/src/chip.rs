@@ -18,9 +18,9 @@ use cogzilla_tiler::{
     BurnMerge, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel,
     DatasetReader, GeoBox, GeoparquetCatalog, GeoparquetOptions, InMemoryCatalog, MosaicQuery,
     MosaicReader, RasterBuffer, RasterMask, ReadOpts, RenderOptions, SampleType, SceneCatalog,
-    SceneEntry, SpeckleAlgorithm, StacReader, TilerContext, ZarrCaches,
-    ZarrOpenOpts, ZarrReader, burn_zones_to_grid, is_geoparquet_catalog_uri, load_catalog_json_str,
-    parse_speckle_algorithm, wgs84_bbox_to_3857,
+    SceneEntry, SpeckleAlgorithm, StacReader, TilerContext, ZarrCaches, ZarrOpenOpts, ZarrReader,
+    burn_zones_to_grid, is_geoparquet_catalog_uri, load_catalog_json_str, parse_speckle_algorithm,
+    wgs84_bbox_to_3857,
 };
 use futures_util::future::try_join_all;
 use futures_util::stream::{self, StreamExt};
@@ -29,12 +29,12 @@ use serde_json::json;
 
 use crate::MlError;
 use crate::manifest::{ManifestPatch, TempFileGuard, write_atomic};
+use crate::morton::{SplitMix64, belongs_to_shard, parse_shard_spec};
+use crate::recipe::{DatasetRecipe, LabelSpec, ModalityKind, ModalitySpec};
 use crate::tensor::{
     SafeTensorDtype, TarWriter, TensorEntry, encode_safetensors, f32_slice_to_le_bytes,
     i32_slice_to_le_bytes, parse_tar_entries, u32_slice_to_le_bytes,
 };
-use crate::morton::{SplitMix64, belongs_to_shard, parse_shard_spec};
-use crate::recipe::{DatasetRecipe, LabelSpec, ModalityKind, ModalitySpec};
 use crate::zones_loader::load_zone_features;
 
 /// Sidecar filename written to `out_dir` to detect changed inputs on `--resume`.
@@ -196,7 +196,8 @@ pub async fn preload_labels<S: ByteStore + Clone>(
     Ok(Some(Arc::new((feats, crs, spec.clone()))))
 }
 
-type MosaicCatalogCache = std::sync::Mutex<std::collections::HashMap<String, Arc<dyn SceneCatalog>>>;
+type MosaicCatalogCache =
+    std::sync::Mutex<std::collections::HashMap<String, Arc<dyn SceneCatalog>>>;
 
 /// Evaluate all modalities (concurrently) + optional burned labels for a single [`ManifestPatch`].
 /// Returns `Ok(None)` when valid-pixel fraction falls below `min_valid`.
@@ -211,7 +212,16 @@ pub async fn evaluate_patch<S>(
 where
     S: CogBlockStore + ByteStore + Clone + 'static,
 {
-    evaluate_patch_inner(ctx, zarr_caches, None, patch, recipe, loaded_labels, min_valid).await
+    evaluate_patch_inner(
+        ctx,
+        zarr_caches,
+        None,
+        patch,
+        recipe,
+        loaded_labels,
+        min_valid,
+    )
+    .await
 }
 
 async fn evaluate_patch_inner<S>(
@@ -325,7 +335,9 @@ where
                 &zopts,
             )
             .await?;
-            reader.read(gbox, &build_modality_read_opts(spec, true, false)?).await?
+            reader
+                .read(gbox, &build_modality_read_opts(spec, true, false)?)
+                .await?
         }
         ModalityKind::Stac => {
             if spec
@@ -355,7 +367,9 @@ where
                 spec.nodata,
             )
             .await?;
-            reader.read(gbox, &build_modality_read_opts(spec, false, false)?).await?
+            reader
+                .read(gbox, &build_modality_read_opts(spec, false, false)?)
+                .await?
         }
         ModalityKind::Mosaic => {
             let catalog =
@@ -365,11 +379,15 @@ where
                 ..MosaicQuery::default()
             };
             let reader = MosaicReader::new(ctx, catalog, query);
-            reader.read(gbox, &build_modality_read_opts(spec, true, true)?).await?
+            reader
+                .read(gbox, &build_modality_read_opts(spec, true, true)?)
+                .await?
         }
         ModalityKind::Cog => {
             let reader = CogReader::open(ctx, &spec.uri).await?;
-            reader.read(gbox, &build_modality_read_opts(spec, true, true)?).await?
+            reader
+                .read(gbox, &build_modality_read_opts(spec, true, true)?)
+                .await?
         }
     };
     raster_buffer_to_evaluated(&spec.name, &buf)
@@ -454,7 +472,10 @@ pub fn parse_speckle_algo(s: &str) -> Result<SpeckleAlgorithm, MlError> {
         .map_err(|e| MlError::InvalidArgument(e.to_string()))
 }
 
-fn raster_buffer_to_evaluated(name: &str, buf: &RasterBuffer) -> Result<EvaluatedModality, MlError> {
+fn raster_buffer_to_evaluated(
+    name: &str,
+    buf: &RasterBuffer,
+) -> Result<EvaluatedModality, MlError> {
     let w = buf.geobox().width as usize;
     let h = buf.geobox().height as usize;
     let pixels = w * h;
@@ -594,17 +615,30 @@ pub fn encode_label_safetensors(
     meta.insert("crs".into(), format!("EPSG:{}", patch.epsg));
     meta.insert("affine".into(), serde_json::to_string(&patch.affine)?);
     let (dtype, shape, bytes): (SafeTensorDtype, Vec<usize>, Vec<u8>) = match lbl {
-        BurnedLabels::I32 { data, width, height } => (
+        BurnedLabels::I32 {
+            data,
+            width,
+            height,
+        } => (
             SafeTensorDtype::I32,
             vec![*height as usize, *width as usize],
             i32_slice_to_le_bytes(data),
         ),
-        BurnedLabels::U32 { data, width, height } => (
+        BurnedLabels::U32 {
+            data,
+            width,
+            height,
+        } => (
             SafeTensorDtype::U32,
             vec![*height as usize, *width as usize],
             u32_slice_to_le_bytes(data),
         ),
-        BurnedLabels::FractionalF32 { data, classes, width, height } => (
+        BurnedLabels::FractionalF32 {
+            data,
+            classes,
+            width,
+            height,
+        } => (
             SafeTensorDtype::F32,
             vec![*classes, *height as usize, *width as usize],
             f32_slice_to_le_bytes(data),
@@ -840,7 +874,10 @@ fn prepare_resume_state(
             ));
         }
         if existing.seed != current.seed {
-            diffs.push(format!("seed changed ({} -> {})", existing.seed, current.seed));
+            diffs.push(format!(
+                "seed changed ({} -> {})",
+                existing.seed, current.seed
+            ));
         }
         if existing.shuffle != current.shuffle {
             diffs.push(format!(
@@ -868,7 +905,12 @@ fn prepare_resume_state(
             diffs.join(", "),
             RESUME_FINGERPRINT_FILE
         )));
-    } else if !cfg.resume && std::fs::read_dir(&cfg.out_dir)?.next().transpose()?.is_some() {
+    } else if !cfg.resume
+        && std::fs::read_dir(&cfg.out_dir)?
+            .next()
+            .transpose()?
+            .is_some()
+    {
         ResumeState::Replacing.write(fp_path)?;
         return Ok(Some(current));
     } else {
@@ -1227,13 +1269,20 @@ fn encode_modality_geotiff(
         || m.channels == 0
         || pixels.checked_mul(m.channels) != Some(m.data_f32.len())
     {
-        return Err(MlError::InvalidArgument(format!("invalid modality shape for {:?}", m.name)));
+        return Err(MlError::InvalidArgument(format!(
+            "invalid modality shape for {:?}",
+            m.name
+        )));
     }
     let mask = m.nodata.is_none() && m.valid_mask.contains(&0);
     let nodata = m.nodata.map(|v| f64::from(v as f32).to_string());
     // A chunky uncompressed TIFF lets the internal-mask encoder read directly
     // from a single strip, with the final plane supplying pixel validity.
-    let options = if mask { Default::default() } else { chip_tiff_options() };
+    let options = if mask {
+        Default::default()
+    } else {
+        chip_tiff_options()
+    };
     let encoded = encode_chip_geotiff(
         patch,
         GeoTiffSample::F32,
@@ -1277,23 +1326,56 @@ fn encode_label_geotiff(
     lbl: &BurnedLabels,
 ) -> Result<bytes::Bytes, MlError> {
     let (sample, bands, width, height, raw_bytes) = match lbl {
-        BurnedLabels::I32 { data, width, height } => {
-            (GeoTiffSample::I32, 1, *width, *height, i32_slice_to_le_bytes(data))
-        }
-        BurnedLabels::U32 { data, width, height } => {
-            (GeoTiffSample::U32, 1, *width, *height, u32_slice_to_le_bytes(data))
-        }
-        BurnedLabels::FractionalF32 { data, classes, width, height } => {
-            (GeoTiffSample::F32, *classes, *width, *height, f32_slice_to_le_bytes(data))
-        }
+        BurnedLabels::I32 {
+            data,
+            width,
+            height,
+        } => (
+            GeoTiffSample::I32,
+            1,
+            *width,
+            *height,
+            i32_slice_to_le_bytes(data),
+        ),
+        BurnedLabels::U32 {
+            data,
+            width,
+            height,
+        } => (
+            GeoTiffSample::U32,
+            1,
+            *width,
+            *height,
+            u32_slice_to_le_bytes(data),
+        ),
+        BurnedLabels::FractionalF32 {
+            data,
+            classes,
+            width,
+            height,
+        } => (
+            GeoTiffSample::F32,
+            *classes,
+            *width,
+            *height,
+            f32_slice_to_le_bytes(data),
+        ),
     };
 
     if (width, height) != (patch.width, patch.height) {
-        return Err(MlError::InvalidArgument("label dimensions differ from patch".into()));
+        return Err(MlError::InvalidArgument(
+            "label dimensions differ from patch".into(),
+        ));
     }
-    encode_chip_geotiff(patch, sample, bands, None, GeoTiffLayout::Planar, chip_tiff_options(), |dst| {
-        dst.extend_from_slice(&raw_bytes)
-    })
+    encode_chip_geotiff(
+        patch,
+        sample,
+        bands,
+        None,
+        GeoTiffLayout::Planar,
+        chip_tiff_options(),
+        |dst| dst.extend_from_slice(&raw_bytes),
+    )
 }
 
 fn chip_tiff_options() -> GeoTiffWriteOptions {
@@ -1313,8 +1395,9 @@ fn encode_chip_geotiff(
     options: GeoTiffWriteOptions,
     write_pixels: impl FnOnce(&mut bytes::BytesMut),
 ) -> Result<bytes::Bytes, MlError> {
-    let bands = u16::try_from(bands)
-        .map_err(|_| MlError::InvalidArgument(format!("band count {bands} exceeds GeoTIFF u16 limit")))?;
+    let bands = u16::try_from(bands).map_err(|_| {
+        MlError::InvalidArgument(format!("band count {bands} exceeds GeoTIFF u16 limit"))
+    })?;
     let spec = GeoTiffSpec {
         width: patch.width,
         height: patch.height,
@@ -1347,7 +1430,10 @@ fn write_dir_patch(out_dir: &Path, ep: &EvaluatedPatch, format: ChipFormat) -> R
         ChipFormat::WebDatasetTar => unreachable!(),
     };
     if let Some(primary) = ep.modalities.first() {
-        write_atomic(&out_dir.join(format!("{pid}.{ext}")), &encode_mod(&ep.patch, primary)?)?;
+        write_atomic(
+            &out_dir.join(format!("{pid}.{ext}")),
+            &encode_mod(&ep.patch, primary)?,
+        )?;
     }
     for extra in ep.modalities.iter().skip(1) {
         validate_filename_component("modality name", &extra.name)?;
@@ -1357,7 +1443,10 @@ fn write_dir_patch(out_dir: &Path, ep: &EvaluatedPatch, format: ChipFormat) -> R
         )?;
     }
     if let Some(ref lbl) = ep.label {
-        write_atomic(&out_dir.join(format!("{pid}.mask.{ext}")), &encode_lbl(&ep.patch, lbl)?)?;
+        write_atomic(
+            &out_dir.join(format!("{pid}.mask.{ext}")),
+            &encode_lbl(&ep.patch, lbl)?,
+        )?;
     }
     let meta = patch_sidecar_json(ep)?;
     write_atomic(&out_dir.join(format!("{pid}.json")), &meta)?;

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use cogzilla_io::{ByteStore, is_local_or_non_remote_uri};
 use cogzilla_rt::uri::is_geoparquet_path;
-use mini_parquet::geoparquet::{GeoCrsState, GeoParquetSpatialIndex, SpatialBoundEvidence};
-use mini_parquet::{ParquetFile, PhysicalType, ReadError};
+use parqour::geoparquet::{GeoCrsState, GeoParquetSpatialIndex, SpatialBoundEvidence};
+use parqour::{ParquetFile, PhysicalType, ReadError};
 use serde_json::Value;
 
 use crate::CatalogError;
@@ -17,7 +17,10 @@ use crate::datetime::{
 use super::decode::{detect_asset_schema, parse_bbox4_ordered};
 use super::{CatalogSourceKind, MAX_MANIFEST_BYTES, OpenedPartition, PartitionSource};
 
-pub(super) fn collect_local_hive_keys(uri: &str, max_keys: usize) -> Result<Vec<String>, CatalogError> {
+pub(super) fn collect_local_hive_keys(
+    uri: &str,
+    max_keys: usize,
+) -> Result<Vec<String>, CatalogError> {
     cogzilla_io::check_uri_allowed(uri)?;
     let local = uri.strip_prefix("file://").unwrap_or(uri);
     let root = std::path::Path::new(local);
@@ -55,7 +58,10 @@ pub(super) fn collect_local_hive_keys(uri: &str, max_keys: usize) -> Result<Vec<
     Ok(out)
 }
 
-pub(super) fn check_child_uri_allowed(parent_is_remote: bool, child_uri: &str) -> Result<(), CatalogError> {
+pub(super) fn check_child_uri_allowed(
+    parent_is_remote: bool,
+    child_uri: &str,
+) -> Result<(), CatalogError> {
     if parent_is_remote && is_local_or_non_remote_uri(child_uri) {
         return Err(CatalogError::Io(cogzilla_io::IoError::Forbidden(format!(
             "remote GeoParquet catalog forbidden from referencing local href {child_uri:?}"
@@ -85,7 +91,9 @@ pub(super) fn resolve_child_uri(base_uri: &str, child: &str) -> String {
     let dir = if base_uri.ends_with('/') || base_path.is_dir() {
         base_path
     } else {
-        base_path.parent().unwrap_or_else(|| std::path::Path::new(""))
+        base_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""))
     };
     if dir.as_os_str().is_empty() {
         rel.to_string()
@@ -107,16 +115,12 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
     require_assets: bool,
 ) -> Result<Arc<OpenedPartition>, CatalogError> {
     cogzilla_io::check_uri_allowed(uri)?;
-    let mut tail_reader = cogzilla_io::PinnedTailReader::open(
-        io,
-        uri,
-        ParquetFile::TAIL_HINT,
-        0,
-        None,
-        None,
-    )
-    .await?
-    .ok_or_else(|| CatalogError::NotFound(format!("GeoParquet catalog not found at {uri:?}")))?;
+    let mut tail_reader =
+        cogzilla_io::PinnedTailReader::open(io, uri, ParquetFile::TAIL_HINT, 0, None, None)
+            .await?
+            .ok_or_else(|| {
+                CatalogError::NotFound(format!("GeoParquet catalog not found at {uri:?}"))
+            })?;
 
     let tail_clone = tail_reader.tail.clone();
     let file_size = tail_reader.file_size;
@@ -132,7 +136,9 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
     .await
     .map_err(|e| match e {
         ReadError::Fetch(e) => e,
-        ReadError::Parquet(e) => CatalogError::BadRequest(format!("invalid GeoParquet footer: {e}")),
+        ReadError::Parquet(e) => {
+            CatalogError::BadRequest(format!("invalid GeoParquet footer: {e}"))
+        }
     })?;
     let meta = file.metadata();
 
@@ -177,7 +183,7 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
     };
     let spherical_edges = spatial
         .primary_meta()
-        .is_some_and(|c| c.edges() != mini_parquet::geoparquet::Edges::Planar);
+        .is_some_and(|c| c.edges() != parqour::geoparquet::Edges::Planar);
     let rg_bounds = spatial.row_group_bounds().to_vec();
     let bounds_wgs84 = spatial.file_bounds();
     let mut prop_leaves = HashMap::new();
@@ -342,7 +348,11 @@ pub(super) fn parse_hive_partition_metadata(rel_path: &str) -> HivePartitionMeta
     (dt_ns, collections, props)
 }
 
-fn parse_property_bound_value(prop: &str, v: &Value, num_rows: Option<i64>) -> Option<ColumnStatSummary> {
+fn parse_property_bound_value(
+    prop: &str,
+    v: &Value,
+    num_rows: Option<i64>,
+) -> Option<ColumnStatSummary> {
     if let Some(obj) = v.as_object() {
         if let Some(vals) = obj.get("values").and_then(Value::as_array) {
             let strs: Vec<String> = vals
@@ -547,14 +557,20 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
 
     let mut id_to_name: HashMap<i64, String> = HashMap::new();
     let mut id_to_type: HashMap<i64, String> = HashMap::new();
-    let fields = schema_obj.and_then(|s| s.get("fields")).and_then(Value::as_array);
+    let fields = schema_obj
+        .and_then(|s| s.get("fields"))
+        .and_then(Value::as_array);
     if let Some(fields) = fields {
         collect_iceberg_fields(fields, "", &mut id_to_name, &mut id_to_type);
     }
 
-    let no_datetime_fallback = fields.is_some() && !id_to_name.values().any(|name| {
-        matches!(name.strip_prefix("properties.").unwrap_or(name), "start_datetime" | "end_datetime")
-    });
+    let no_datetime_fallback = fields.is_some()
+        && !id_to_name.values().any(|name| {
+            matches!(
+                name.strip_prefix("properties.").unwrap_or(name),
+                "start_datetime" | "end_datetime"
+            )
+        });
 
     // Partition spec fields
     let def_spec_id = val.get("default-spec-id").and_then(Value::as_i64);
@@ -577,7 +593,10 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
                 .filter_map(|f| {
                     let name = f.get("name")?.as_str()?;
                     let src_id = f.get("source-id")?.as_i64()?;
-                    let transform = f.get("transform").and_then(Value::as_str).unwrap_or("identity");
+                    let transform = f
+                        .get("transform")
+                        .and_then(Value::as_str)
+                        .unwrap_or("identity");
                     Some((name, src_id, transform))
                 })
                 .collect()
@@ -618,14 +637,8 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
     {
         data_entries.extend(inline_files.iter().cloned());
     } else if let Some(manifests) = snap.get("manifests").and_then(Value::as_array) {
-        collect_iceberg_manifest_entries(
-            io,
-            metadata_uri,
-            is_remote,
-            manifests,
-            &mut data_entries,
-        )
-        .await?;
+        collect_iceberg_manifest_entries(io, metadata_uri, is_remote, manifests, &mut data_entries)
+            .await?;
     } else if let Some(ml_path) = snap.get("manifest-list").and_then(Value::as_str) {
         let ml_uri = resolve_child_uri(&table_loc, ml_path);
         check_child_uri_allowed(is_remote, &ml_uri)?;
@@ -642,7 +655,9 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
         }
         let ml_bytes = io.get_bytes_capped(&ml_uri, MAX_MANIFEST_BYTES).await?;
         let ml_val: Value = serde_json::from_slice(&ml_bytes).map_err(|e| {
-            CatalogError::BadRequest(format!("invalid Iceberg manifest-list JSON {ml_uri:?}: {e}"))
+            CatalogError::BadRequest(format!(
+                "invalid Iceberg manifest-list JSON {ml_uri:?}: {e}"
+            ))
         })?;
         let manifests = if let Some(arr) = ml_val.as_array() {
             arr.as_slice()
@@ -743,16 +758,11 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
                 } else {
                     (key.clone(), None)
                 };
-                let nc = null_counts
-                    .and_then(|m| m.get(key))
-                    .and_then(Value::as_i64);
+                let nc = null_counts.and_then(|m| m.get(key)).and_then(Value::as_i64);
                 let nan_ok = if matches!(ftype, Some("int" | "long")) {
                     true
                 } else {
-                    nan_counts
-                        .and_then(|m| m.get(key))
-                        .and_then(Value::as_i64)
-                        == Some(0)
+                    nan_counts.and_then(|m| m.get(key)).and_then(Value::as_i64) == Some(0)
                 };
                 let bbox_component_proven_clean = nc == Some(0) && nan_ok;
                 if let Some(sum) =
@@ -786,7 +796,12 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
         } else if let Some(b) = df.get("bbox").and_then(parse_bbox4_ordered) {
             SpatialBoundEvidence::KnownOuterBound(b)
         } else if !bbox_has_nulls
-            && let [Some((x0, max_west)), Some((y0, _)), Some((min_east, x1)), Some((_, y1))] = bbox_ranges
+            && let [
+                Some((x0, max_west)),
+                Some((y0, _)),
+                Some((min_east, x1)),
+                Some((_, y1)),
+            ] = bbox_ranges
             && max_west <= min_east
             && y0 <= y1
         {
@@ -846,7 +861,11 @@ async fn collect_iceberg_manifest_entries<S: ByteStore>(
     out_entries: &mut Vec<Value>,
 ) -> Result<(), CatalogError> {
     for m in manifests {
-        if let Some(entries) = m.get("entries").or_else(|| m.get("data_files")).and_then(Value::as_array) {
+        if let Some(entries) = m
+            .get("entries")
+            .or_else(|| m.get("data_files"))
+            .and_then(Value::as_array)
+        {
             out_entries.extend(entries.iter().cloned());
             continue;
         }
@@ -899,7 +918,11 @@ fn apply_iceberg_partition_kv(
 ) {
     let spec_match = ctx.spec_fields.iter().find(|(n, _, _)| *n == key);
     if let Some((_, src_id, transform)) = spec_match {
-        let src_name = ctx.id_to_name.get(src_id).map(String::as_str).unwrap_or(key);
+        let src_name = ctx
+            .id_to_name
+            .get(src_id)
+            .map(String::as_str)
+            .unwrap_or(key);
         if matches!(*transform, "year" | "month" | "day")
             && matches!(src_name, "datetime" | "properties.datetime")
             && let Some(n) = val.as_i64()

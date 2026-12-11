@@ -1,9 +1,9 @@
 use super::*;
-use cogzilla_tiler::MemoryByteStore;
 use cogzilla_catalog::parquet_fixture::writer::{
-    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
-    encode_wkb_bbox_polygon, write_geoparquet,
+    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
+    write_geoparquet,
 };
+use cogzilla_tiler::MemoryByteStore;
 
 #[test]
 fn format_inspect_human_reads_zarr_time_steps_from_nested_info() {
@@ -105,11 +105,11 @@ fn is_zarr_uri_detects_all_zarr_conventions() {
 
 #[tokio::test]
 async fn inspect_temp_geotiff_on_disk_reports_exact_metadata_and_cleans_up() {
-    use cogzilla_tiler::CogStore;
     use cogzilla_tiff::geotiff::{
         BigTiffMode, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
         GeoTiffWriteOptions, write_geotiff_tiled_with_options,
     };
+    use cogzilla_tiler::CogStore;
 
     struct TempFileGuard(std::path::PathBuf);
     impl Drop for TempFileGuard {
@@ -175,7 +175,10 @@ async fn inspect_temp_geotiff_on_disk_reports_exact_metadata_and_cleans_up() {
     let human = format_inspect_human(&val);
     assert!(human.contains("Kind:    cog"), "got:\n{human}");
     assert!(human.contains("CRS:     EPSG:32610"), "got:\n{human}");
-    assert!(human.contains("Shape:   2 x 16 x 16 (float32)"), "got:\n{human}");
+    assert!(
+        human.contains("Shape:   2 x 16 x 16 (float32)"),
+        "got:\n{human}"
+    );
 }
 
 #[tokio::test]

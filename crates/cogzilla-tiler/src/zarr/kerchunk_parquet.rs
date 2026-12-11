@@ -1,7 +1,7 @@
 //! Pure-Rust VirtualiZarr / Kerchunk Parquet reference store reader (`#713`).
 //!
 //! Opens partitioned Kerchunk Parquet stores (`.zmetadata` with optional `"record_size"` +
-//! `<var>/refs.<N>.parq` or `refs.<N>.parq`) via `mini-parquet`, resolving chunks lazily:
+//! `<var>/refs.<N>.parq` or `refs.<N>.parq`) via `parqour`, resolving chunks lazily:
 //! - Opening reads only `.zmetadata` (0 Parquet files fetched up front).
 //! - Resolving a chunk maps its C-order grid coordinate to `(file_idx, row_in_file)`, reads the
 //!   Parquet footer in 1 suffix Range GET (cached), binary-searches the single containing RowGroup,
@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use mini_parquet::{DecodeOptions, ParquetError, ParquetFile, ReadError};
+use parqour::{DecodeOptions, ParquetError, ParquetFile, ReadError};
 use rustc_hash::FxHashMap;
 #[cfg(target_arch = "wasm32")]
 use rustc_hash::FxHashSet;
@@ -30,7 +30,9 @@ type ParquetStrSet = FxHashSet<String>;
 type ParquetStrSet = HashSet<String>;
 use serde_json::Value;
 
-use cogzilla_zarr::hierarchy::{BoxFuture, MaybeSend, MaybeSync, ZarrHierarchy, ZarrNode, ZarrStore};
+use cogzilla_zarr::hierarchy::{
+    BoxFuture, MaybeSend, MaybeSync, ZarrHierarchy, ZarrNode, ZarrStore,
+};
 use cogzilla_zarr::kerchunk::resolve_target_uri;
 use cogzilla_zarr::virtual_store::{ChunkLocation, ChunkTarget, VirtualChunkResolver};
 use cogzilla_zarr::{ChunkKeyEncoding, ZarrError};
@@ -171,9 +173,8 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             .get("metadata")
             .and_then(Value::as_object)
             .ok_or(ZarrError::MissingField { field: "metadata" })?;
-        let hierarchy = ZarrHierarchy::from_v2_meta_entries(
-            meta_map.iter().map(|(k, v)| (k.as_str(), v)),
-        )?;
+        let hierarchy =
+            ZarrHierarchy::from_v2_meta_entries(meta_map.iter().map(|(k, v)| (k.as_str(), v)))?;
 
         let mut vars = Vec::new();
         for (path, node) in &hierarchy.nodes {
@@ -206,9 +207,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             footers: Mutex::new(BoundedCache::new(MAX_CACHED_FOOTERS)),
             row_groups: Mutex::new(BoundedCache::new(MAX_CACHED_ROW_GROUPS)),
             key_validator: None,
-            generation: AtomicU64::new(
-                PARQUET_REFS_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed),
-            ),
+            generation: AtomicU64::new(PARQUET_REFS_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed)),
             publish_lock: RwLock::new(()),
         })
     }
@@ -306,7 +305,8 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             } else {
                 continue;
             };
-            if let Some(coords) = parse_chunk_coords(rel, &grid.key_encoding, grid.chunk_counts.len())
+            if let Some(coords) =
+                parse_chunk_coords(rel, &grid.key_encoding, grid.chunk_counts.len())
             {
                 return Some((prefix.as_str(), grid, coords));
             }
@@ -320,7 +320,12 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         pinned_gen: u64,
     ) -> Result<Option<Arc<CachedFooter>>, ZarrError> {
         for cand in candidates {
-            if let Some(entry) = self.footers.lock().unwrap_or_else(|e| e.into_inner()).get(cand) {
+            if let Some(entry) = self
+                .footers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(cand)
+            {
                 if entry.is_some() {
                     return Ok(entry);
                 }
@@ -409,13 +414,10 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         }
 
         let meta = footer.file.metadata();
-        let rg = meta
-            .row_groups()
-            .get(rg_idx)
-            .ok_or_else(|| ZarrError::Io {
-                key: footer.parq_key.clone(),
-                message: format!("row group {rg_idx} out of range"),
-            })?;
+        let rg = meta.row_groups().get(rg_idx).ok_or_else(|| ZarrError::Io {
+            key: footer.parq_key.clone(),
+            message: format!("row group {rg_idx} out of range"),
+        })?;
         let n_rows = usize::try_from(rg.num_rows()).map_err(|_| ZarrError::Io {
             key: footer.parq_key.clone(),
             message: format!("row group {rg_idx} row count overflows usize"),
@@ -445,8 +447,10 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             .and_then(|plan| plan.admit(&pool))
             .map_err(|er| parquet_err(&footer.parq_key, er))?;
         let planned_leaves: Vec<usize> = admitted.leaves().collect();
-        let ranges: Vec<(u64, u64)> =
-            admitted.ranges().map(mini_parquet::ByteRange::to_offset_len).collect();
+        let ranges: Vec<(u64, u64)> = admitted
+            .ranges()
+            .map(parqour::ByteRange::to_offset_len)
+            .collect();
         let fetched = if ranges.is_empty() {
             Vec::new()
         } else {
@@ -539,8 +543,16 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 },
                 None => None,
             };
-            let off = offsets.as_deref().and_then(|v| v.get(i)).and_then(|o| *o).unwrap_or(0);
-            let sz = sizes.as_deref().and_then(|v| v.get(i)).and_then(|o| *o).unwrap_or(0);
+            let off = offsets
+                .as_deref()
+                .and_then(|v| v.get(i))
+                .and_then(|o| *o)
+                .unwrap_or(0);
+            let sz = sizes
+                .as_deref()
+                .and_then(|v| v.get(i))
+                .and_then(|o| *o)
+                .unwrap_or(0);
             let r_opt = raw_iter.as_mut().and_then(Iterator::next).flatten();
 
             if off < 0 || sz < 0 {
@@ -770,8 +782,7 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
             clear_epoch: token.clear_epoch,
             refs_generation: None,
         };
-        self.inner
-            .put_decoded_chunk_at(&scoped, inner_token, entry);
+        self.inner.put_decoded_chunk_at(&scoped, inner_token, entry);
     }
 
     cogzilla_zarr::impl_store_forwarding!(inner; resolved_key, listing, external_io);

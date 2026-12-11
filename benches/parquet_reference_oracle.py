@@ -2,7 +2,7 @@
 """Independent Parquet & GeoParquet reference oracle for Cogzilla (#1021).
 
 Validates:
-1. `mini-parquet` schema, native values, wide 64-bit integers (> 2^53),
+1. `parqour` schema, native values, wide 64-bit integers (> 2^53),
    null validity, encodings, and compression codecs against PyArrow-generated
    Parquet files (and optionally an Apache `parquet-testing` corpus checkout).
 2. `cogzilla-catalog`'s `GeoparquetCatalog` pruning, null-predicate safety,
@@ -81,7 +81,7 @@ def canonicalize_value(value: Any, *, float_tol: float = 0.0) -> Any:
     if isinstance(value, (bytes, bytearray)):
         return {"__bytes_hex__": bytes(value).hex()}
     if isinstance(value, dt.datetime):
-        # Parquet timestamps decode as raw INT64 in mini-parquet; represent
+        # Parquet timestamps decode as raw INT64 in parqour; represent
         # microsecond/millisecond integer epochs according to caller conversion.
         return int(round(value.timestamp() * 1_000_000))
     if isinstance(value, dict):
@@ -119,7 +119,7 @@ def compare_parquet_dumps(
     *,
     float_tol: float = 0.0,
 ) -> list[str]:
-    """Compare reference (PyArrow) dump against `mini-parquet` dump.
+    """Compare reference (PyArrow) dump against `parqour` dump.
 
     Returns a list of human-readable mismatch descriptions (empty = exact parity).
     """
@@ -149,9 +149,9 @@ def compare_parquet_dumps(
     missing = sorted(set(exp_cols) - set(act_cols))
     extra = sorted(set(act_cols) - set(exp_cols))
     if missing:
-        errors.append(f"missing columns in mini-parquet: {missing}")
+        errors.append(f"missing columns in parqour: {missing}")
     if extra:
-        errors.append(f"unexpected extra columns in mini-parquet: {extra}")
+        errors.append(f"unexpected extra columns in parqour: {extra}")
 
     for name in sorted(set(exp_cols) & set(act_cols)):
         ec = exp_cols[name]
@@ -315,7 +315,7 @@ def default_geoparquet_queries() -> list[dict[str, Any]]:
     """Query matrix exercising bbox, datetime, null-predicate pruning, CQL2, and ordering.
 
     Note on spatial pruning vs PyArrow statistics: PyArrow does not emit Thrift
-    `Statistics.nan_count` for float64 `bbox` columns, so `mini-parquet`
+    `Statistics.nan_count` for float64 `bbox` columns, so `parqour`
     conservatively withholds spatial RG pruning per PARQUET-2249 (preventing false
     drops of rows with NaN bbox components), while still pruning RG 0 via INT64
     `datetime` statistics and pruning RG 0 + RG 2 via `null_count == 0` on `IS NULL`.
@@ -728,7 +728,7 @@ def dump_with_pyarrow(parquet_path: Path) -> dict[str, Any]:
                 {
                     "name": path,
                     "physical_type": col_schema.physical_type,
-                    "reason": "INT96 is unsupported by mini-parquet",
+                    "reason": "INT96 is unsupported by parqour",
                 }
             )
             continue
@@ -742,7 +742,7 @@ def dump_with_pyarrow(parquet_path: Path) -> dict[str, Any]:
             arr = table[path].combine_chunks()
 
         # Convert Arrow timestamp/date values to raw physical int64/int32 so they
-        # match mini-parquet's raw physical integer representation.
+        # match parqour's raw physical integer representation.
         if pa.types.is_timestamp(arr.type):
             arr = arr.cast(pa.int64())
         elif pa.types.is_date32(arr.type):
@@ -772,13 +772,13 @@ def dump_with_pyarrow(parquet_path: Path) -> dict[str, Any]:
 
 
 def run_rust_parquet_dump(parquet_paths: list[Path]) -> list[dict[str, Any]]:
-    """Invoke `mini-parquet`'s `parquet_oracle_dump` example on one or more files.
+    """Invoke `parqour`'s `parquet_oracle_dump` example on one or more files.
 
-    The example ships with the external `mini-parquet` repo, so it is run from a checkout of it
-    (`MINI_PARQUET_DIR`, default: a sibling `../mini-parquet` directory).
+    The example ships with the external `parqour` repo, so it is run from a checkout of it
+    (`PARQOUR_DIR`, default: a sibling `../parqour` directory).
     """
-    mini_parquet_dir = Path(
-        os.environ.get("MINI_PARQUET_DIR", REPO_ROOT.parent / "mini-parquet")
+    parqour_dir = Path(
+        os.environ.get("PARQOUR_DIR", REPO_ROOT.parent / "parqour")
     )
     cmd = [
         "cargo",
@@ -792,7 +792,7 @@ def run_rust_parquet_dump(parquet_paths: list[Path]) -> list[dict[str, Any]]:
     ]
     proc = subprocess.run(
         cmd,
-        cwd=mini_parquet_dir,
+        cwd=parqour_dir,
         capture_output=True,
         text=True,
         check=True,
@@ -872,7 +872,7 @@ def run_oracle(parquet_testing_dir: Path | None = None) -> dict[str, Any]:
         "geoparquet_queries_checked": [],
     }
 
-    with tempfile.TemporaryDirectory(prefix="mini_parquet_oracle_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="parqour_oracle_") as tmp:
         tmp_dir = Path(tmp)
 
         # 1. PyArrow-generated Parquet fixtures

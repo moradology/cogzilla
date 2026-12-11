@@ -96,6 +96,8 @@ pub mod tile_cache;
 pub use aimd::{AimdLimiter, AimdPermit, AimdSnapshot, WorkloadClass};
 pub use config::{CliOverrides, Config, ConfigSource, ConfigWarning};
 
+pub use cogzilla_tiler::TilerError;
+pub use cogzilla_tiler::pmtiles::bake::BakeSummary;
 pub use cogzilla_tiler::{
     CatalogLookup, CatalogQuery, CatalogScene, CustomAlgorithm, CustomAlgorithmInvocation,
     CustomColormap, CustomColormapLookup, Dataset, DatasetReader, DynByteStore, DynDatasetReader,
@@ -103,11 +105,7 @@ pub use cogzilla_tiler::{
     SceneEntry, SceneUris, load_catalog_json_file, load_catalog_json_str, tile_to_quadkey,
     wgs84_bbox_to_3857,
 };
-pub use engine::{
-    EngineBootConfig, EngineStats, RenderStyle, TileEngine, TileRequest,
-};
-pub use cogzilla_tiler::TilerError;
-pub use cogzilla_tiler::pmtiles::bake::BakeSummary;
+pub use engine::{EngineBootConfig, EngineStats, RenderStyle, TileEngine, TileRequest};
 pub use http::{BakeRequest, bake_cog_pmtiles, handle_bytes_request, handle_request};
 pub use service::{Api, ApiBody};
 pub use tile_cache::{CachedTile, TileCache, is_binary_content_type};
@@ -184,7 +182,9 @@ pub async fn boot_engine(
         Ok(true) => tracing::info!("pgSTAC database configured; serving /searches"),
         Ok(false) => {}
         Err(e) if strict => return Err(e),
-        Err(e) => tracing::warn!(error = %e, "invalid pgSTAC database settings; /searches disabled"),
+        Err(e) => {
+            tracing::warn!(error = %e, "invalid pgSTAC database settings; /searches disabled")
+        }
     }
 
     let mosaics = if mosaic_overrides.is_empty() {
@@ -211,7 +211,11 @@ pub async fn boot_engine(
             {
                 Ok(cat) => {
                     let scenes = cat.len();
-                    tracing::info!(mosaic = name, scenes, "registered STAC-GeoParquet mosaic catalog");
+                    tracing::info!(
+                        mosaic = name,
+                        scenes,
+                        "registered STAC-GeoParquet mosaic catalog"
+                    );
                 }
                 Err(e) if strict => {
                     return Err(BootError::GeoparquetCatalog {

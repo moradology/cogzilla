@@ -13,9 +13,9 @@ use std::sync::Arc;
 use cogzilla_catalog::parquet_fixture::fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
-use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
 use common::{MockHttpRangeServer, get, get_ok_json, post_json};
 use hyper::StatusCode;
+use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 use serde_json::{Value, json};
 
 fn run_on_large_stack<F>(f: F)
@@ -36,7 +36,12 @@ where
 }
 
 fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
-    cogzilla_catalog::parquet_fixture::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
+    cogzilla_catalog::parquet_fixture::wrap_data_page_v1(
+        raw.len(),
+        comp,
+        num_values,
+        Encoding::Plain,
+    )
 }
 
 fn req_f64_page(vals: &[f64]) -> (Vec<u8>, usize, usize) {
@@ -96,10 +101,28 @@ fn build_cql2_test_geoparquet(rows: &[Cql2TestRow<'_>]) -> Vec<u8> {
     let mut fb = ParquetFixtureBuilder::new();
     let rg_start = fb.len();
     let n = rows.len();
-    let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) =
-        (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-    let (mut ids, mut dts, mut starts, mut ends, mut clouds, mut plats, mut titles, mut assets_jsons) = (
+    let mut overall_bbox = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
+    let (
+        mut ids,
+        mut dts,
+        mut starts,
+        mut ends,
+        mut clouds,
+        mut plats,
+        mut titles,
+        mut assets_jsons,
+    ) = (
         Vec::with_capacity(n),
         Vec::with_capacity(n),
         Vec::with_capacity(n),
@@ -157,21 +180,80 @@ fn build_cql2_test_geoparquet(rows: &[Cql2TestRow<'_>]) -> Vec<u8> {
             null_count: Some(null_count),
         });
     };
-    let push_f64 = |fb: &mut ParquetFixtureBuilder, cols: &mut Vec<FixtureChunk>, path: &[&str], vals: &[f64]| {
-        let mn = vals.iter().copied().fold(f64::INFINITY, f64::min).to_le_bytes().to_vec();
-        let mx = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max).to_le_bytes().to_vec();
-        push(fb, cols, PhysicalType::Double, path, req_f64_page(vals), vals.len(), Some(mn), Some(mx), 0);
+    let push_f64 = |fb: &mut ParquetFixtureBuilder,
+                    cols: &mut Vec<FixtureChunk>,
+                    path: &[&str],
+                    vals: &[f64]| {
+        let mn = vals
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min)
+            .to_le_bytes()
+            .to_vec();
+        let mx = vals
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max)
+            .to_le_bytes()
+            .to_vec();
+        push(
+            fb,
+            cols,
+            PhysicalType::Double,
+            path,
+            req_f64_page(vals),
+            vals.len(),
+            Some(mn),
+            Some(mx),
+            0,
+        );
     };
-    let push_str = |fb: &mut ParquetFixtureBuilder, cols: &mut Vec<FixtureChunk>, path: &[&str], vals: &[&str]| {
+    let push_str = |fb: &mut ParquetFixtureBuilder,
+                    cols: &mut Vec<FixtureChunk>,
+                    path: &[&str],
+                    vals: &[&str]| {
         let mn = (*vals.iter().min().unwrap()).as_bytes().to_vec();
         let mx = (*vals.iter().max().unwrap()).as_bytes().to_vec();
-        push(fb, cols, PhysicalType::ByteArray, path, req_str_page(vals), vals.len(), Some(mn), Some(mx), 0);
+        push(
+            fb,
+            cols,
+            PhysicalType::ByteArray,
+            path,
+            req_str_page(vals),
+            vals.len(),
+            Some(mn),
+            Some(mx),
+            0,
+        );
     };
-    let push_opt_str = |fb: &mut ParquetFixtureBuilder, cols: &mut Vec<FixtureChunk>, path: &[&str], vals: &[Option<&str>]| {
+    let push_opt_str = |fb: &mut ParquetFixtureBuilder,
+                        cols: &mut Vec<FixtureChunk>,
+                        path: &[&str],
+                        vals: &[Option<&str>]| {
         let nc = vals.iter().filter(|v| v.is_none()).count() as i64;
-        let mn = vals.iter().flatten().copied().min().map(|s| s.as_bytes().to_vec());
-        let mx = vals.iter().flatten().copied().max().map(|s| s.as_bytes().to_vec());
-        push(fb, cols, PhysicalType::ByteArray, path, nullable_str_page(vals), vals.len(), mn, mx, nc);
+        let mn = vals
+            .iter()
+            .flatten()
+            .copied()
+            .min()
+            .map(|s| s.as_bytes().to_vec());
+        let mx = vals
+            .iter()
+            .flatten()
+            .copied()
+            .max()
+            .map(|s| s.as_bytes().to_vec());
+        push(
+            fb,
+            cols,
+            PhysicalType::ByteArray,
+            path,
+            nullable_str_page(vals),
+            vals.len(),
+            mn,
+            mx,
+            nc,
+        );
     };
 
     push_f64(&mut fb, &mut cols, &["bbox", "xmin"], &xmins);
@@ -197,8 +279,16 @@ fn build_cql2_test_geoparquet(rows: &[Cql2TestRow<'_>]) -> Vec<u8> {
         FixtureSchema::leaf("ymax", PhysicalType::Double, Repetition::Required),
         FixtureSchema::leaf("id", PhysicalType::ByteArray, Repetition::Required),
         FixtureSchema::leaf("datetime", PhysicalType::ByteArray, Repetition::Optional),
-        FixtureSchema::leaf("start_datetime", PhysicalType::ByteArray, Repetition::Optional),
-        FixtureSchema::leaf("end_datetime", PhysicalType::ByteArray, Repetition::Optional),
+        FixtureSchema::leaf(
+            "start_datetime",
+            PhysicalType::ByteArray,
+            Repetition::Optional,
+        ),
+        FixtureSchema::leaf(
+            "end_datetime",
+            PhysicalType::ByteArray,
+            Repetition::Optional,
+        ),
         FixtureSchema::leaf("eo:cloud_cover", PhysicalType::Double, Repetition::Required),
         FixtureSchema::leaf("platform", PhysicalType::ByteArray, Repetition::Required),
         FixtureSchema::leaf("title", PhysicalType::ByteArray, Repetition::Required),
@@ -341,7 +431,9 @@ async fn geoparquet_cql2_ops_and_semantics_1186_1187_impl() {
     ];
 
     let pfile = build_cql2_test_geoparquet(&rows);
-    let cat_url = srv.put("/cql2_1186_1187.parquet", pfile, "\"gp-cql2\"").await;
+    let cat_url = srv
+        .put("/cql2_1186_1187.parquet", pfile, "\"gp-cql2\"")
+        .await;
 
     let engine = Arc::new(cogzilla_server::TileEngine::new(8 * 1024 * 1024));
     let (st, reg) = Box::pin(post_json(
@@ -373,7 +465,11 @@ async fn geoparquet_cql2_ops_and_semantics_1186_1187_impl() {
         ),
     ] {
         let body = Box::pin(get_ok_json(&engine, &query_uri(expr, lang))).await;
-        assert_eq!(extract_matched_ids(&body), vec!["i1", "i2"], "control {lang}");
+        assert_eq!(
+            extract_matched_ids(&body),
+            vec!["i1", "i2"],
+            "control {lang}"
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -428,8 +524,7 @@ async fn geoparquet_cql2_ops_and_semantics_1186_1187_impl() {
     // -------------------------------------------------------------------------
     // Issue #1186: camelCase temporal operators match identically in JSON & text
     // -------------------------------------------------------------------------
-    let metby_text =
-        "T_METBY(datetime, INTERVAL('2024-05-01T00:00:00Z', '2024-06-01T00:00:00Z'))";
+    let metby_text = "T_METBY(datetime, INTERVAL('2024-05-01T00:00:00Z', '2024-06-01T00:00:00Z'))";
     let metby_json = r#"{"op":"t_metBy","args":[{"property":"datetime"},{"interval":["2024-05-01T00:00:00Z","2024-06-01T00:00:00Z"]}]}"#;
     let body_text = Box::pin(get_ok_json(&engine, &query_uri(metby_text, "cql2-text"))).await;
     let body_json = Box::pin(get_ok_json(&engine, &query_uri(metby_json, "cql2-json"))).await;
@@ -461,18 +556,30 @@ async fn geoparquet_cql2_ops_and_semantics_1186_1187_impl() {
     // -------------------------------------------------------------------------
     let after_body = Box::pin(get_ok_json(
         &engine,
-        &query_uri("T_AFTER(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))", "cql2-text"),
+        &query_uri(
+            "T_AFTER(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))",
+            "cql2-text",
+        ),
     ))
     .await;
-    assert_eq!(extract_matched_ids(&after_body), vec!["i2", "i3", "i5", "i6"]);
+    assert_eq!(
+        extract_matched_ids(&after_body),
+        vec!["i2", "i3", "i5", "i6"]
+    );
 
     for (expr, lang) in [
-        ("NOT T_AFTER(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))", "cql2-text"),
+        (
+            "NOT T_AFTER(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))",
+            "cql2-text",
+        ),
         (
             r#"{"op":"not","args":[{"op":"t_after","args":[{"property":"datetime"},{"timestamp":"2024-07-01T00:00:00Z"}]}]}"#,
             "cql2-json",
         ),
-        ("NOT datetime > TIMESTAMP('2024-07-01T00:00:00Z')", "cql2-text"),
+        (
+            "NOT datetime > TIMESTAMP('2024-07-01T00:00:00Z')",
+            "cql2-text",
+        ),
     ] {
         let body = Box::pin(get_ok_json(&engine, &query_uri(expr, lang))).await;
         assert_eq!(
@@ -484,7 +591,10 @@ async fn geoparquet_cql2_ops_and_semantics_1186_1187_impl() {
 
     let not_before_body = Box::pin(get_ok_json(
         &engine,
-        &query_uri("NOT T_BEFORE(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))", "cql2-text"),
+        &query_uri(
+            "NOT T_BEFORE(datetime, TIMESTAMP('2024-07-01T00:00:00Z'))",
+            "cql2-text",
+        ),
     ))
     .await;
     assert_eq!(
@@ -498,7 +608,10 @@ async fn geoparquet_cql2_ops_and_semantics_1186_1187_impl() {
     // -------------------------------------------------------------------------
     for (expr, lang) in [
         ("title LIKE '100%'", "cql2-text"),
-        (r#"{"op":"like","args":[{"property":"title"},"100%"]}"#, "cql2-json"),
+        (
+            r#"{"op":"like","args":[{"property":"title"},"100%"]}"#,
+            "cql2-json",
+        ),
     ] {
         let body = Box::pin(get_ok_json(&engine, &query_uri(expr, lang))).await;
         assert_eq!(
@@ -510,7 +623,10 @@ async fn geoparquet_cql2_ops_and_semantics_1186_1187_impl() {
 
     for (expr, lang) in [
         (r"title LIKE '100\% %'", "cql2-text"),
-        (r#"{"op":"like","args":[{"property":"title"},"100\\% %"]}"#, "cql2-json"),
+        (
+            r#"{"op":"like","args":[{"property":"title"},"100\\% %"]}"#,
+            "cql2-json",
+        ),
     ] {
         let body = Box::pin(get_ok_json(&engine, &query_uri(expr, lang))).await;
         assert_eq!(
@@ -535,11 +651,7 @@ async fn geoparquet_cql2_ops_and_semantics_1186_1187_impl() {
             "cql2-json",
             vec!["i5", "i6"],
         ),
-        (
-            "ACCENTI(title) = ACCENTI('Cafe')",
-            "cql2-text",
-            vec!["i3"],
-        ),
+        ("ACCENTI(title) = ACCENTI('Cafe')", "cql2-text", vec!["i3"]),
         (
             "CASEI(title) = CASEI('cafe')",
             "cql2-text",

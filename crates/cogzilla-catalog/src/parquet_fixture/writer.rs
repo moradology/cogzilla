@@ -1,19 +1,19 @@
-//! Row-oriented test builders on top of [`mini_parquet::writer`].
+//! Row-oriented test builders on top of [`parqour::writer`].
 //!
 //! Test fixtures across the workspace describe columns as `Vec<Option<T>>` plus a nullability
-//! flag. `mini_parquet` 0.1 splits that into [`Values::Required`] / [`Values::Optional`]; this
+//! flag. `parqour` 0.1 splits that into [`Values::Required`] / [`Values::Optional`]; this
 //! module keeps the fixture-friendly shape and converts at write time, rejecting nulls in
 //! required columns just like the writer does.
 
 use std::collections::BTreeMap;
 
-use mini_parquet::writer::{Column, ColumnData, Values, WriterOptions};
-use mini_parquet::{CompressionCodec, Encoding, ParquetError};
+use super::raw_writer::{Column, ColumnData, Values, WriterOptions};
+use parqour::{CompressionCodec, Encoding, ParquetError};
 
 pub use super::pages::wrap_data_page_v1;
-pub use mini_parquet::writer::{
-    GeoParquetSpec, encode_wkb_bbox_polygon, encode_wkb_multipolygon, encode_wkb_point,
-    encode_wkb_polygon,
+pub use super::raw_writer::GeoParquetSpec;
+pub use parqour::wkb::{
+    encode_wkb_bbox_polygon, encode_wkb_multipolygon, encode_wkb_point, encode_wkb_polygon,
 };
 
 /// Options for [`write_parquet`] / [`write_geoparquet`].
@@ -21,7 +21,7 @@ pub use mini_parquet::writer::{
 pub struct ParquetWriterOptions {
     /// Page compression codec.
     pub compression: CompressionCodec,
-    /// Ignored: `mini_parquet` always uses its fastest Zstandard level.
+    /// Ignored: `parqour` always uses its fastest Zstandard level.
     pub zstd_level: i32,
     /// Maximum rows per row group; `0` is treated as `1`.
     pub row_group_size: usize,
@@ -43,7 +43,9 @@ impl Default for ParquetWriterOptions {
 impl ParquetWriterOptions {
     fn to_writer_options(&self) -> WriterOptions {
         let rows = self.row_group_size.max(1);
-        let mut opts = WriterOptions::default().with_compression(self.compression).with_row_group_size(rows);
+        let mut opts = WriterOptions::default()
+            .with_compression(self.compression)
+            .with_row_group_size(rows);
         for (k, v) in &self.key_value_metadata {
             opts = opts.with_key_value(k.clone(), v.clone());
         }
@@ -94,21 +96,37 @@ pub struct WriteColumn {
 
 impl WriteColumn {
     pub fn required(name: impl Into<String>, data: WriteColumnData) -> Self {
-        Self { name: name.into(), data, nullable: false }
+        Self {
+            name: name.into(),
+            data,
+            nullable: false,
+        }
     }
 
     pub fn optional(name: impl Into<String>, data: WriteColumnData) -> Self {
-        Self { name: name.into(), data, nullable: true }
+        Self {
+            name: name.into(),
+            data,
+            nullable: true,
+        }
     }
 
     fn to_column(&self) -> Result<Column, ParquetError> {
-        fn values<T: Clone>(name: &str, v: &[Option<T>], nullable: bool) -> Result<Values<T>, ParquetError> {
+        fn values<T: Clone>(
+            name: &str,
+            v: &[Option<T>],
+            nullable: bool,
+        ) -> Result<Values<T>, ParquetError> {
             if nullable {
                 return Ok(Values::Optional(v.to_vec()));
             }
             v.iter()
                 .map(|x| {
-                    x.clone().ok_or_else(|| ParquetError::InvalidInput(format!("REQUIRED column {name:?} contains a null")))
+                    x.clone().ok_or_else(|| {
+                        ParquetError::InvalidInput(format!(
+                            "REQUIRED column {name:?} contains a null"
+                        ))
+                    })
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map(Values::Required)
@@ -133,8 +151,11 @@ fn to_columns(columns: &[WriteColumn]) -> Result<Vec<Column>, ParquetError> {
 }
 
 /// Write an in-memory Parquet file.
-pub fn write_parquet(columns: &[WriteColumn], options: &ParquetWriterOptions) -> Result<Vec<u8>, ParquetError> {
-    mini_parquet::writer::write_parquet(&to_columns(columns)?, &options.to_writer_options())
+pub fn write_parquet(
+    columns: &[WriteColumn],
+    options: &ParquetWriterOptions,
+) -> Result<Vec<u8>, ParquetError> {
+    super::raw_writer::write_parquet(&to_columns(columns)?, &options.to_writer_options())
 }
 
 /// Write an in-memory GeoParquet v1.1 file with `"geo"` metadata from `geo`.
@@ -143,7 +164,7 @@ pub fn write_geoparquet(
     geo: &GeoParquetSpec,
     options: ParquetWriterOptions,
 ) -> Result<Vec<u8>, ParquetError> {
-    mini_parquet::writer::write_geoparquet(&to_columns(columns)?, geo, &options.to_writer_options())
+    super::raw_writer::write_geoparquet(&to_columns(columns)?, geo, &options.to_writer_options())
 }
 
 /// Write an in-memory Parquet file attaching `geo.to_json_string()` verbatim under `"geo"`,
@@ -157,19 +178,29 @@ pub fn write_geoparquet_raw_meta(
     let raw_json = geo.to_json_string().ok_or_else(|| {
         ParquetError::InvalidInput("write_geoparquet_raw_meta requires v1.1 geo metadata".into())
     })?;
-    options.key_value_metadata.insert("geo".to_string(), raw_json);
+    options
+        .key_value_metadata
+        .insert("geo".to_string(), raw_json);
     write_parquet(columns, &options)
 }
 
 /// Compress a raw page payload with `codec` (Uncompressed, Gzip and Zstd only).
-pub fn compress_page(raw: &[u8], codec: CompressionCodec, zstd_level: i32) -> Result<Vec<u8>, ParquetError> {
-    let codec_err = |e: cogzilla_codec::CodecError| ParquetError::InvalidInput(format!("fixture compression failed: {e}"));
+pub fn compress_page(
+    raw: &[u8],
+    codec: CompressionCodec,
+    zstd_level: i32,
+) -> Result<Vec<u8>, ParquetError> {
+    let codec_err = |e: cogzilla_codec::CodecError| {
+        ParquetError::InvalidInput(format!("fixture compression failed: {e}"))
+    };
     match codec {
         CompressionCodec::Uncompressed => Ok(raw.to_vec()),
         CompressionCodec::Gzip => cogzilla_codec::compress_gzip(raw).map_err(codec_err),
         CompressionCodec::Zstd => cogzilla_codec::compress_zstd(raw, zstd_level).map_err(codec_err),
         CompressionCodec::Snappy => Ok(encode_snappy_literals(raw)),
-        other => Err(ParquetError::InvalidInput(format!("fixture compress_page does not support {other:?}"))),
+        other => Err(ParquetError::InvalidInput(format!(
+            "fixture compress_page does not support {other:?}"
+        ))),
     }
 }
 
@@ -183,7 +214,12 @@ pub fn encode_data_page_v1(
     codec: CompressionCodec,
 ) -> Result<(Vec<u8>, usize, usize), ParquetError> {
     let comp = compress_page(raw_values, codec, 3)?;
-    Ok(wrap_data_page_v1(raw_values.len(), &comp, num_values, encoding))
+    Ok(wrap_data_page_v1(
+        raw_values.len(),
+        &comp,
+        num_values,
+        encoding,
+    ))
 }
 
 /// [`write_geoparquet`] with the primary column's `"crs"` written verbatim: `None` omits it
@@ -197,7 +233,9 @@ pub fn write_geoparquet_with_raw_crs(
     mut options: ParquetWriterOptions,
 ) -> Result<Vec<u8>, ParquetError> {
     let raw_json = geo.to_json_string().ok_or_else(|| {
-        ParquetError::InvalidInput("write_geoparquet_with_raw_crs requires v1.1 geo metadata".into())
+        ParquetError::InvalidInput(
+            "write_geoparquet_with_raw_crs requires v1.1 geo metadata".into(),
+        )
     })?;
     let mut json: serde_json::Value = serde_json::from_str(&raw_json)
         .map_err(|e| ParquetError::InvalidInput(format!("geo metadata JSON: {e}")))?;
@@ -215,7 +253,9 @@ pub fn write_geoparquet_with_raw_crs(
             }
         }
     }
-    options.key_value_metadata.insert("geo".to_string(), json.to_string());
+    options
+        .key_value_metadata
+        .insert("geo".to_string(), json.to_string());
     write_parquet(columns, &options)
 }
 

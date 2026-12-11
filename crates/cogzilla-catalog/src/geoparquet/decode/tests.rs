@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::parquet_fixture::{FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder};
-use mini_parquet::{LeafColumn, Levels, LogicalType, Repetition, TimeUnit};
+use parqour::{LeafColumn, Levels, LogicalType, Repetition, TimeUnit};
 use serde_json::json;
 
 /// Leaf descriptor used to synthesize a Parquet footer (leaf metadata is footer-derived).
@@ -41,7 +41,11 @@ fn flatten_nodes(nodes: Vec<SchemaNode>, out: &mut Vec<FixtureSchema>) {
     for node in nodes {
         match node {
             SchemaNode::Group(name, children) => {
-                out.push(FixtureSchema::group(name, Repetition::Required, children.len() as i32));
+                out.push(FixtureSchema::group(
+                    name,
+                    Repetition::Required,
+                    children.len() as i32,
+                ));
                 flatten_nodes(children, out);
             }
             SchemaNode::Leaf(leaf) => out.push(leaf),
@@ -52,12 +56,24 @@ fn flatten_nodes(nodes: Vec<SchemaNode>, out: &mut Vec<FixtureSchema>) {
 fn fixture_logical(lt: Option<LogicalType>) -> FixtureLogicalType {
     match lt {
         None => FixtureLogicalType::None,
-        Some(LogicalType::Integer { bit_width, is_signed }) => FixtureLogicalType::Integer { bit_width: bit_width as u8, is_signed },
+        Some(LogicalType::Integer {
+            bit_width,
+            is_signed,
+        }) => FixtureLogicalType::Integer {
+            bit_width: bit_width as u8,
+            is_signed,
+        },
         Some(LogicalType::Date) => FixtureLogicalType::Date,
-        Some(LogicalType::Timestamp { is_adjusted_to_utc, unit }) => {
-            FixtureLogicalType::Timestamp { is_adjusted_to_utc, unit }
+        Some(LogicalType::Timestamp {
+            is_adjusted_to_utc,
+            unit,
+        }) => FixtureLogicalType::Timestamp {
+            is_adjusted_to_utc,
+            unit,
+        },
+        Some(LogicalType::Decimal { precision, scale }) => {
+            FixtureLogicalType::Decimal { precision, scale }
         }
-        Some(LogicalType::Decimal { precision, scale }) => FixtureLogicalType::Decimal { precision, scale },
         Some(other) => panic!("unsupported fixture logical type {other:?}"),
     }
 }
@@ -74,7 +90,11 @@ fn build_meta(mut specs: Vec<LeafSpec>) -> FileMetaData {
             insert_node(
                 &mut nodes,
                 &[format!("_pad{pad}")],
-                FixtureSchema::leaf(format!("_pad{pad}"), PhysicalType::ByteArray, Repetition::Optional),
+                FixtureSchema::leaf(
+                    format!("_pad{pad}"),
+                    PhysicalType::ByteArray,
+                    Repetition::Optional,
+                ),
             );
         }
         let name = spec.path.last().cloned().unwrap_or_default();
@@ -89,12 +109,18 @@ fn build_meta(mut specs: Vec<LeafSpec>) -> FileMetaData {
         insert_node(&mut nodes, &spec.path, leaf);
         next = spec.index + 1;
     }
-    let mut schema = vec![FixtureSchema::group("schema", Repetition::Required, nodes.len() as i32)];
+    let mut schema = vec![FixtureSchema::group(
+        "schema",
+        Repetition::Required,
+        nodes.len() as i32,
+    )];
     flatten_nodes(nodes, &mut schema);
     let mut b = ParquetFixtureBuilder::new();
     b.set_schema(schema);
     let (bytes, _) = b.finish();
-    mini_parquet::ParquetFile::from_slice(&bytes).unwrap().into_metadata()
+    parqour::ParquetFile::from_slice(&bytes)
+        .unwrap()
+        .into_metadata()
 }
 
 fn make_leaf(
@@ -137,11 +163,20 @@ fn optional(values: TypedValues, def: Vec<u16>) -> DecodedColumn {
 }
 
 fn repeated(values: TypedValues, max_def: u16, def: Vec<u16>, rep: Vec<u16>) -> DecodedColumn {
-    DecodedColumn::new(values, Levels::Repeated { max_def, max_rep: 1, def, rep }).unwrap()
+    DecodedColumn::new(
+        values,
+        Levels::Repeated {
+            max_def,
+            max_rep: 1,
+            def,
+            rep,
+        },
+    )
+    .unwrap()
 }
 
 fn byte_array_values<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(vals: I) -> TypedValues {
-    TypedValues::ByteArray(mini_parquet::ByteArrayBuffer::from_slices(vals).unwrap())
+    TypedValues::ByteArray(parqour::ByteArrayBuffer::from_slices(vals).unwrap())
 }
 
 fn flat_strings(vals: Vec<Option<&str>>) -> DecodedColumn {
@@ -184,7 +219,13 @@ fn parse_bbox4_ordered_validates_shape_and_ordering() {
 fn detect_asset_schema_covers_all_variants_and_precedence() {
     // 1a) Standard MAP<STRING, STRUCT<href>> via key_value
     let meta_kv = make_meta(vec![
-        make_leaf(0, &["assets", "key_value", "key"], PhysicalType::ByteArray, None, None),
+        make_leaf(
+            0,
+            &["assets", "key_value", "key"],
+            PhysicalType::ByteArray,
+            None,
+            None,
+        ),
         make_leaf(
             1,
             &["assets", "key_value", "value", "href"],
@@ -207,7 +248,13 @@ fn detect_asset_schema_covers_all_variants_and_precedence() {
 
     // 1b) Alternate MAP path via assets.map.{key, value.href}
     let meta_map = make_meta(vec![
-        make_leaf(3, &["assets", "map", "key"], PhysicalType::ByteArray, None, None),
+        make_leaf(
+            3,
+            &["assets", "map", "key"],
+            PhysicalType::ByteArray,
+            None,
+            None,
+        ),
         make_leaf(
             4,
             &["assets", "map", "value", "href"],
@@ -230,11 +277,41 @@ fn detect_asset_schema_covers_all_variants_and_precedence() {
     // 2) STRUCT<asset: STRUCT<href>> ordered with DEFAULT_ASSET_PRIORITY first,
     // ignoring non-href sibling leaves and deeper paths.
     let meta_struct = make_meta(vec![
-        make_leaf(0, &["assets", "custom_b", "href"], PhysicalType::ByteArray, None, None),
-        make_leaf(1, &["assets", "visual", "type"], PhysicalType::ByteArray, None, None),
-        make_leaf(2, &["assets", "data", "href"], PhysicalType::ByteArray, None, None),
-        make_leaf(3, &["assets", "visual", "href"], PhysicalType::ByteArray, None, None),
-        make_leaf(4, &["assets", "custom_a", "href"], PhysicalType::ByteArray, None, None),
+        make_leaf(
+            0,
+            &["assets", "custom_b", "href"],
+            PhysicalType::ByteArray,
+            None,
+            None,
+        ),
+        make_leaf(
+            1,
+            &["assets", "visual", "type"],
+            PhysicalType::ByteArray,
+            None,
+            None,
+        ),
+        make_leaf(
+            2,
+            &["assets", "data", "href"],
+            PhysicalType::ByteArray,
+            None,
+            None,
+        ),
+        make_leaf(
+            3,
+            &["assets", "visual", "href"],
+            PhysicalType::ByteArray,
+            None,
+            None,
+        ),
+        make_leaf(
+            4,
+            &["assets", "custom_a", "href"],
+            PhysicalType::ByteArray,
+            None,
+            None,
+        ),
         make_leaf(
             5,
             &["assets", "nested", "extra", "href"],
@@ -372,11 +449,7 @@ fn decode_datetime_intervals_column_ints_dates_and_heuristics() {
     let out_date = decode_datetime_intervals_column(dc_date, &date_leaf, 3).unwrap();
     assert_eq!(
         out_date,
-        vec![
-            Some((0, NS_PER_DAY - 1)),
-            Some((-NS_PER_DAY, -1)),
-            None,
-        ]
+        vec![Some((0, NS_PER_DAY - 1)), Some((-NS_PER_DAY, -1)), None,]
     );
 
     // Untagged legacy Int64 heuristic: >= 1e16 -> ns, >= 1e13 -> us, else ms
@@ -385,7 +458,11 @@ fn decode_datetime_intervals_column_ints_dates_and_heuristics() {
     let us_val: i64 = 1_700_000_000_000_000;
     let ms_val: i64 = 1_700_000_000_000;
     let neg_ms_val: i64 = -1_000;
-    let dc_heur = DecodedColumn::new(TypedValues::Int64(vec![ns_val, us_val, ms_val, neg_ms_val]), Levels::Required).unwrap();
+    let dc_heur = DecodedColumn::new(
+        TypedValues::Int64(vec![ns_val, us_val, ms_val, neg_ms_val]),
+        Levels::Required,
+    )
+    .unwrap();
     let out_heur = decode_datetime_intervals_column(dc_heur, &untagged_leaf, 4).unwrap();
     assert_eq!(
         out_heur,
@@ -393,13 +470,17 @@ fn decode_datetime_intervals_column_ints_dates_and_heuristics() {
             Some((ns_val as i128, ns_val as i128)),
             Some(((us_val as i128) * 1_000, (us_val as i128) * 1_000)),
             Some(((ms_val as i128) * 1_000_000, (ms_val as i128) * 1_000_000)),
-            Some(((neg_ms_val as i128) * 1_000_000, (neg_ms_val as i128) * 1_000_000)),
+            Some((
+                (neg_ms_val as i128) * 1_000_000,
+                (neg_ms_val as i128) * 1_000_000
+            )),
         ]
     );
 
     // Unsupported physical type yields vec![None; n_rows]
     let bool_leaf = make_leaf(3, &["flag"], PhysicalType::Boolean, None, None);
-    let dc_bool = DecodedColumn::new(TypedValues::Boolean(vec![true, false]), Levels::Required).unwrap();
+    let dc_bool =
+        DecodedColumn::new(TypedValues::Boolean(vec![true, false]), Levels::Required).unwrap();
     assert_eq!(
         decode_datetime_intervals_column(dc_bool, &bool_leaf, 2).unwrap(),
         vec![None, None]
@@ -434,7 +515,13 @@ fn decoded_column_to_row_values_covers_all_types_nulls_and_padding() {
         }),
         None,
     );
-    let i32_date = make_leaf(3, &["d"], PhysicalType::Int32, Some(LogicalType::Date), None);
+    let i32_date = make_leaf(
+        3,
+        &["d"],
+        PhysicalType::Int32,
+        Some(LogicalType::Date),
+        None,
+    );
     let dc_i32 = optional(TypedValues::Int32(vec![-1, 10]), vec![1, 0, 1]);
     assert_eq!(
         decoded_column_to_row_values(&dc_i32, &i32_signed, 3).unwrap(),
@@ -461,28 +548,37 @@ fn decoded_column_to_row_values_covers_all_types_nulls_and_padding() {
         0,
         &["v"],
         PhysicalType::Int32,
-        Some(LogicalType::Decimal { precision: 4, scale: 2 }),
+        Some(LogicalType::Decimal {
+            precision: 4,
+            scale: 2,
+        }),
         None,
     );
-    let raw =
-        optional(TypedValues::Int32(vec![125]), vec![1]);
+    let raw = optional(TypedValues::Int32(vec![125]), vec![1]);
     let err = decoded_column_to_row_values(&raw, &decimal, 1).unwrap_err();
     assert!(matches!(
         err,
-        mini_parquet::ParquetError::Unsupported(mini_parquet::Unsupported::Type(msg)) if msg.contains("DECIMAL")
+        parqour::ParquetError::Unsupported(parqour::Unsupported::Type(msg)) if msg.contains("DECIMAL")
     ));
 
     let unsigned = make_leaf(
         0,
         &["v"],
         PhysicalType::Int64,
-        Some(LogicalType::Integer { bit_width: 64, is_signed: false }),
+        Some(LogicalType::Integer {
+            bit_width: 64,
+            is_signed: false,
+        }),
         None,
     );
     let raw = optional(TypedValues::Int64(vec![-1]), vec![1]);
     let vals = decoded_column_to_row_values(&raw, &unsigned, 1).unwrap();
     assert_eq!(vals, [RowValue::Uint(u64::MAX)]);
-    assert!(!crate::cql2::Cql2Filter::parse("v < 0", None).unwrap().eval_row(&|_| Some(vals[0].clone())));
+    assert!(
+        !crate::cql2::Cql2Filter::parse("v < 0", None)
+            .unwrap()
+            .eval_row(&|_| Some(vals[0].clone()))
+    );
 
     // Int64: plain int vs timestamp (converted_type = 9 -> Millis)
     let i64_plain = make_leaf(4, &["x"], PhysicalType::Int64, None, None);
@@ -514,7 +610,10 @@ fn decoded_column_to_row_values_covers_all_types_nulls_and_padding() {
 
     // ByteArray: valid UTF-8, invalid UTF-8 falls back to empty string, null -> Null
     let s_leaf = make_leaf(8, &["s"], PhysicalType::ByteArray, None, None);
-    let dc_s = optional(byte_array_values([b"hello".as_slice(), &[0xff, 0xfe]]), vec![1, 1, 0]);
+    let dc_s = optional(
+        byte_array_values([b"hello".as_slice(), &[0xff, 0xfe]]),
+        vec![1, 1, 0],
+    );
     assert_eq!(
         decoded_column_to_row_values(&dc_s, &s_leaf, 3).unwrap(),
         vec![
@@ -533,27 +632,46 @@ fn null_map_value_preserves_the_following_href_key() {
         vec![2, 2],
         vec![0, 1],
     );
-    let hrefs = repeated(byte_array_values([b"nir.tif".as_slice()]), 4, vec![2, 4], vec![0, 1]);
+    let hrefs = repeated(
+        byte_array_values([b"nir.tif".as_slice()]),
+        4,
+        vec![2, 4],
+        vec![0, 1],
+    );
     let mut cols = HashMap::from([(0, keys), (1, hrefs)]);
-    let rows =
-        extract_row_assets(&AssetSchema::Map { key_leaf: 0, href_leaf: 1 }, &[], &mut cols, 1, &[])
-            .unwrap();
+    let rows = extract_row_assets(
+        &AssetSchema::Map {
+            key_leaf: 0,
+            href_leaf: 1,
+        },
+        &[],
+        &mut cols,
+        1,
+        &[],
+    )
+    .unwrap();
     assert_eq!(rows, [BTreeMap::from([("nir".into(), "nir.tif".into())])]);
 }
 
 #[test]
 fn extract_row_assets_map_struct_json_and_direct_href() {
     // 1) Map schema with 3 rows: row 0 has 2 assets (one empty href skipped), row 1 empty, row 2 has 1 asset
-    let key_col = repeated(byte_array_values([
-            b"visual".as_slice(),
-            b"empty".as_slice(),
-            b"nir".as_slice(),
-        ]), 2, vec![2, 2, 0, 2], vec![0, 1, 0, 0]);
-    let href_col = repeated(byte_array_values([
+    let key_col = repeated(
+        byte_array_values([b"visual".as_slice(), b"empty".as_slice(), b"nir".as_slice()]),
+        2,
+        vec![2, 2, 0, 2],
+        vec![0, 1, 0, 0],
+    );
+    let href_col = repeated(
+        byte_array_values([
             b"s3://b/v.tif".as_slice(),
             b"".as_slice(),
             b"s3://b/n.tif".as_slice(),
-        ]), 3, vec![3, 3, 0, 3], vec![0, 1, 0, 0]);
+        ]),
+        3,
+        vec![3, 3, 0, 3],
+        vec![0, 1, 0, 0],
+    );
     let mut map_cols = HashMap::from([(0usize, key_col), (1usize, href_col)]);
     let map_assets = extract_row_assets(
         &AssetSchema::Map {
@@ -605,13 +723,14 @@ fn extract_row_assets_map_struct_json_and_direct_href() {
     );
 
     // 3a) JsonString schema with wanted=[] extracts all valid non-empty hrefs
-    let row0_json = r#"{"visual":{"href":"s3://b/v.tif"},"extra":{"href":"s3://b/e.tif"},"blank":{"href":""}}"#;
+    let row0_json =
+        r#"{"visual":{"href":"s3://b/v.tif"},"extra":{"href":"s3://b/e.tif"},"blank":{"href":""}}"#;
     let mut json_cols = HashMap::from([(
         20usize,
         flat_strings(vec![Some(row0_json), Some("not-json"), Some("[1,2]"), None]),
     )]);
-    let json_all = extract_row_assets(&AssetSchema::JsonString(20), &[], &mut json_cols, 4, &[])
-        .unwrap();
+    let json_all =
+        extract_row_assets(&AssetSchema::JsonString(20), &[], &mut json_cols, 4, &[]).unwrap();
     assert_eq!(
         json_all[0],
         BTreeMap::from([
@@ -644,8 +763,7 @@ fn extract_row_assets_map_struct_json_and_direct_href() {
         flat_strings(vec![Some("s3://b/scene.tif"), Some(""), None]),
     )]);
     let direct_default =
-        extract_row_assets(&AssetSchema::DirectHref(30), &[], &mut direct_cols, 3, &[])
-            .unwrap();
+        extract_row_assets(&AssetSchema::DirectHref(30), &[], &mut direct_cols, 3, &[]).unwrap();
     assert_eq!(
         direct_default[0],
         BTreeMap::from([("data".into(), "s3://b/scene.tif".into())])

@@ -2,12 +2,12 @@ use super::test_parquet_builder::{
     GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
 };
 use super::*;
-use cogzilla_io::MemoryByteStore;
-use mini_parquet::CompressionCodec;
 use crate::parquet_fixture::writer::{
     GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
     write_geoparquet,
 };
+use cogzilla_io::MemoryByteStore;
+use parqour::CompressionCodec;
 
 #[tokio::test]
 async fn streaming_splits_more_than_64_features_into_bounded_batches() {
@@ -30,15 +30,21 @@ async fn streaming_splits_more_than_64_features_into_bounded_batches() {
         use_dict_v2_for_geom: false,
         pad_between_row_groups: 0,
     };
-    let (bytes, _) =
-        build_geoparquet(&[rows], &[("id", TestColKind::Int64 { signed: true })], &cfg);
+    let (bytes, _) = build_geoparquet(
+        &[rows],
+        &[("id", TestColKind::Int64 { signed: true })],
+        &cfg,
+    );
     let store = MemoryByteStore::new();
     store.insert("mem://many.parquet", bytes);
 
     let src = GeoparquetZoneSource::open_with_store(store, "mem://many.parquet", 0)
         .await
         .unwrap();
-    let mut stream = src.prepare_query(None, Some("id"), None, 200).await.unwrap();
+    let mut stream = src
+        .prepare_query(None, Some("id"), None, 200)
+        .await
+        .unwrap();
     let first = stream.next_batch().await.unwrap().unwrap();
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     {
@@ -46,7 +52,10 @@ async fn streaming_splits_more_than_64_features_into_bounded_batches() {
         let probe = trigger.probe();
         drop(trigger);
         let result = cogzilla_io::cancellation::worker(probe, stream.next_batch()).await;
-        assert!(matches!(result, Err(IoError::Work(cogzilla_rt::WorkError::Cancelled))));
+        assert!(matches!(
+            result,
+            Err(IoError::Work(cogzilla_rt::WorkError::Cancelled))
+        ));
     }
     let mut batch_lens = vec![first.len()];
     while let Some(batch) = stream.next_batch().await.unwrap() {

@@ -1,9 +1,9 @@
 use super::*;
-use cogzilla_tiler::MemoryByteStore;
 use cogzilla_catalog::parquet_fixture::writer::{
-    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
-    encode_wkb_bbox_polygon, write_geoparquet,
+    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
+    write_geoparquet,
 };
+use cogzilla_tiler::MemoryByteStore;
 
 #[test]
 fn stable_scene_hash_is_deterministic_fnv1a() {
@@ -15,7 +15,10 @@ fn stable_scene_hash_is_deterministic_fnv1a() {
 }
 
 fn build_test_catalog_geoparquet() -> Vec<u8> {
-    two_scene_catalog([-122.50, 37.70, -122.49, 37.71], [-122.48, 37.70, -122.47, 37.71])
+    two_scene_catalog(
+        [-122.50, 37.70, -122.49, 37.71],
+        [-122.48, 37.70, -122.47, 37.71],
+    )
 }
 
 fn two_scene_catalog(bb_clear: [f64; 4], bb_cloudy: [f64; 4]) -> Vec<u8> {
@@ -38,7 +41,10 @@ fn two_scene_catalog(bb_clear: [f64; 4], bb_cloudy: [f64; 4]) -> Vec<u8> {
                 Some("2024-06-02T00:00:00Z".into()),
             ]),
         ),
-        WriteColumn::required("bbox", WriteColumnData::BboxStruct(vec![bb_clear, bb_cloudy])),
+        WriteColumn::required(
+            "bbox",
+            WriteColumnData::BboxStruct(vec![bb_clear, bb_cloudy]),
+        ),
         WriteColumn::required(
             "geometry",
             WriteColumnData::Binary(vec![
@@ -48,7 +54,10 @@ fn two_scene_catalog(bb_clear: [f64; 4], bb_cloudy: [f64; 4]) -> Vec<u8> {
         ),
     ];
     let mut geo = GeoParquetSpec::default().with_geometry_types(["Polygon"]);
-    if let Some(bb) = union_bbox([bb_clear, bb_cloudy].into_iter()).unwrap().map(catalog_envelope) {
+    if let Some(bb) = union_bbox([bb_clear, bb_cloudy].into_iter())
+        .unwrap()
+        .map(catalog_envelope)
+    {
         geo = geo.with_bbox(bb);
     }
     write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap()
@@ -93,23 +102,49 @@ fn pixel_config() -> SampleConfig {
 #[tokio::test]
 async fn dateline_cells_and_proportional_scene_cap() {
     let store = MemoryByteStore::new();
-    let cfg = SampleConfig { bbox: Some([179.0, 0.0, -179.0, 1.0]), ..pixel_config() };
+    let cfg = SampleConfig {
+        bbox: Some([179.0, 0.0, -179.0, 1.0]),
+        ..pixel_config()
+    };
     store.insert(
         &cfg.catalog,
         two_scene_catalog([-180.0, -90.0, 180.0, 90.0], [-179.8, 0.2, -179.2, 0.8]),
     );
-    let patches = sample_patches_with_store(store.clone(), &cfg).await.unwrap();
+    let patches = sample_patches_with_store(store.clone(), &cfg)
+        .await
+        .unwrap();
     assert_eq!(patches.len(), 2);
-    let east = patches.iter().find(|p| p.bbox == [179.0, 0.0, 180.0, 1.0]).unwrap();
-    let west = patches.iter().find(|p| p.bbox == [-180.0, 0.0, -179.0, 1.0]).unwrap();
+    let east = patches
+        .iter()
+        .find(|p| p.bbox == [179.0, 0.0, 180.0, 1.0])
+        .unwrap();
+    let west = patches
+        .iter()
+        .find(|p| p.bbox == [-180.0, 0.0, -179.0, 1.0])
+        .unwrap();
     assert_eq!(east.scene_ids.len(), 1);
     assert_eq!(west.scene_ids.len(), 2);
 
-    let unwrapped = SampleConfig { bbox: Some([179.0, 0.0, 181.0, 1.0]), ..cfg.clone() };
-    assert_eq!(sample_patches_with_store(store.clone(), &unwrapped).await.unwrap(), patches);
+    let unwrapped = SampleConfig {
+        bbox: Some([179.0, 0.0, 181.0, 1.0]),
+        ..cfg.clone()
+    };
+    assert_eq!(
+        sample_patches_with_store(store.clone(), &unwrapped)
+            .await
+            .unwrap(),
+        patches
+    );
 
-    store.insert(&cfg.catalog, two_scene_catalog([0.1, 0.1, 1.9, 0.9], [2.1, 0.1, 3.9, 0.9]));
-    let cfg = SampleConfig { max_patches: Some(2), seed: 2, ..pixel_config() };
+    store.insert(
+        &cfg.catalog,
+        two_scene_catalog([0.1, 0.1, 1.9, 0.9], [2.1, 0.1, 3.9, 0.9]),
+    );
+    let cfg = SampleConfig {
+        max_patches: Some(2),
+        seed: 2,
+        ..pixel_config()
+    };
     let patches = sample_patches_with_store(store, &cfg).await.unwrap();
     assert_eq!(patches.len(), 2);
     assert_ne!(patches[0].scene_ids, patches[1].scene_ids);
@@ -118,19 +153,39 @@ async fn dateline_cells_and_proportional_scene_cap() {
 #[tokio::test]
 async fn one_pixel_sampling_respects_empty_holed_aois_and_projected_labels() {
     let store = MemoryByteStore::new();
-    let mut cfg = SampleConfig { bbox: Some([1.0, 1.0, 2.0, 2.0]), ..pixel_config() };
-    store.insert(&cfg.catalog, two_scene_catalog([0.0, 0.0, 5.0, 5.0], [8.0, 8.0, 9.0, 9.0]));
+    let mut cfg = SampleConfig {
+        bbox: Some([1.0, 1.0, 2.0, 2.0]),
+        ..pixel_config()
+    };
+    store.insert(
+        &cfg.catalog,
+        two_scene_catalog([0.0, 0.0, 5.0, 5.0], [8.0, 8.0, 9.0, 9.0]),
+    );
     let labels = "mem://labels.geojson";
     store.insert(labels, br#"{"type":"Polygon","crs":{"type":"name","properties":{"name":"EPSG:3857"}},
             "coordinates":[[[100000,100000],[230000,100000],[230000,230000],[100000,230000],[100000,100000]]]}"#.to_vec());
     cfg.labels = Some(labels.into());
     cfg.min_positive_fraction = Some(1.0);
-    assert_eq!(sample_patches_with_store(store.clone(), &cfg).await.unwrap().len(), 1);
+    assert_eq!(
+        sample_patches_with_store(store.clone(), &cfg)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     let aoi = "mem://aoi.geojson";
     cfg.aoi = Some(aoi.into());
-    store.insert(aoi, br#"{"type":"FeatureCollection","features":[]}"#.to_vec());
-    assert!(sample_patches_with_store(store.clone(), &cfg).await.unwrap().is_empty());
+    store.insert(
+        aoi,
+        br#"{"type":"FeatureCollection","features":[]}"#.to_vec(),
+    );
+    assert!(
+        sample_patches_with_store(store.clone(), &cfg)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     cfg.labels = None;
     cfg.bbox = Some([2.0, 2.0, 3.0, 3.0]);
     store.insert(
@@ -175,7 +230,10 @@ async fn filter_actually_filters_catalog_scenes_and_rejects_unknown_property() {
     let filtered = sample_patches_with_store(store.clone(), &filtered_cfg)
         .await
         .unwrap();
-    assert!(!filtered.is_empty(), "filtered catalog must keep scene-clear");
+    assert!(
+        !filtered.is_empty(),
+        "filtered catalog must keep scene-clear"
+    );
     for p in &filtered {
         assert!(
             p.scene_ids.iter().all(|s| s == "scene-clear"),
@@ -188,7 +246,9 @@ async fn filter_actually_filters_catalog_scenes_and_rejects_unknown_property() {
         filter: Some("nonexistent_prop = 'foo'".into()),
         ..base_cfg
     };
-    let err = sample_patches_with_store(store, &bad_cfg).await.unwrap_err();
+    let err = sample_patches_with_store(store, &bad_cfg)
+        .await
+        .unwrap_err();
     assert!(
         err.to_string().contains("nonexistent_prop"),
         "expected clear error for unknown property, got: {err}"
@@ -197,7 +257,10 @@ async fn filter_actually_filters_catalog_scenes_and_rejects_unknown_property() {
 
 #[test]
 fn resolve_target_epsg_handles_auto_utm_explicit_and_errors() {
-    assert_eq!(resolve_target_epsg("auto-utm", -122.4, 37.8).unwrap(), 32610);
+    assert_eq!(
+        resolve_target_epsg("auto-utm", -122.4, 37.8).unwrap(),
+        32610
+    );
     assert_eq!(resolve_target_epsg("UTM", 151.2, -33.9).unwrap(), 32756);
     assert_eq!(resolve_target_epsg("EPSG:32610", 0.0, 0.0).unwrap(), 32610);
     assert_eq!(resolve_target_epsg("epsg:4326", 0.0, 0.0).unwrap(), 4326);
@@ -253,17 +316,21 @@ async fn sample_patches_rejects_invalid_config_parameters() {
             ..Default::default()
         },
     ] {
-        assert!(sample_patches_with_store(store.clone(), &bad).await.is_err());
+        assert!(
+            sample_patches_with_store(store.clone(), &bad)
+                .await
+                .is_err()
+        );
     }
 }
 
 #[tokio::test]
 async fn sample_patches_generates_snapped_overlapping_morton_ordered_windows() {
     use crate::tensor::f32_slice_to_le_bytes;
-    use cogzilla_tiler::SampleType;
     use cogzilla_tiff::geotiff::{
         GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
     };
+    use cogzilla_tiler::SampleType;
 
     // Tiny 32x32 1-band F32 GeoTIFF in EPSG:32610 @ 10m resolution (320m x 320m).
     let vals = vec![1.0f32; 32 * 32];
@@ -302,8 +369,14 @@ async fn sample_patches_generates_snapped_overlapping_morton_ordered_windows() {
         crs: "EPSG:32610".into(),
         ..Default::default()
     };
-    let patches = sample_patches_with_store(store.clone(), &cfg).await.unwrap();
-    assert!(patches.len() >= 4, "expected overlapping windows, got {}", patches.len());
+    let patches = sample_patches_with_store(store.clone(), &cfg)
+        .await
+        .unwrap();
+    assert!(
+        patches.len() >= 4,
+        "expected overlapping windows, got {}",
+        patches.len()
+    );
 
     // Verify snapping, dimensions, sequential patch IDs, and strictly non-decreasing Morton keys.
     let mut prev_key = None;
@@ -330,8 +403,12 @@ async fn sample_patches_generates_snapped_overlapping_morton_ordered_windows() {
         seed: 99,
         ..cfg.clone()
     };
-    let sub_a = sample_patches_with_store(store.clone(), &sub_cfg).await.unwrap();
-    let sub_b = sample_patches_with_store(store.clone(), &sub_cfg).await.unwrap();
+    let sub_a = sample_patches_with_store(store.clone(), &sub_cfg)
+        .await
+        .unwrap();
+    let sub_b = sample_patches_with_store(store.clone(), &sub_cfg)
+        .await
+        .unwrap();
     assert_eq!(sub_a.len(), 3);
     assert_eq!(sub_a, sub_b);
 
@@ -340,7 +417,11 @@ async fn sample_patches_generates_snapped_overlapping_morton_ordered_windows() {
         filter: Some("cloud_cover < 10".into()),
         ..cfg
     };
-    assert!(sample_patches_with_store(store, &bad_filter_cfg).await.is_err());
+    assert!(
+        sample_patches_with_store(store, &bad_filter_cfg)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -379,7 +460,9 @@ async fn sample_patches_aoi_and_positive_fraction_filtering() {
         crs: "EPSG:32610".into(),
         ..Default::default()
     };
-    let patches = sample_patches_with_store(store.clone(), &cfg).await.unwrap();
+    let patches = sample_patches_with_store(store.clone(), &cfg)
+        .await
+        .unwrap();
     assert!(!patches.is_empty());
     for p in &patches {
         assert!(p.scene_ids.iter().all(|s| s == "scene-clear"));
@@ -492,9 +575,10 @@ async fn read_catalog_scenes_recovers_null_bbox_row_from_wkb_geometry() {
     store.insert("mem://partly_null.parquet", pq_bytes);
 
     let query_bbox = [-122.50, 37.70, -122.49, 37.71];
-    let scenes = query_geoparquet_extents(&store, "mem://partly_null.parquet", Some(query_bbox), None)
-        .await
-        .unwrap();
+    let scenes =
+        query_geoparquet_extents(&store, "mem://partly_null.parquet", Some(query_bbox), None)
+            .await
+            .unwrap();
     assert_eq!(scenes.len(), 1);
     assert_eq!(scenes[0].id, "scene-null-bbox-matching-wkb");
     assert_eq!(scenes[0].bbox, query_bbox);
@@ -511,7 +595,9 @@ async fn read_catalog_scenes_recovers_null_bbox_row_from_wkb_geometry() {
     };
     let patches = sample_patches_with_store(store, &cfg).await.unwrap();
     assert!(!patches.is_empty());
-    assert!(patches
-        .iter()
-        .all(|p| p.scene_ids == vec!["scene-null-bbox-matching-wkb".to_string()]));
+    assert!(
+        patches
+            .iter()
+            .all(|p| p.scene_ids == vec!["scene-null-bbox-matching-wkb".to_string()])
+    );
 }

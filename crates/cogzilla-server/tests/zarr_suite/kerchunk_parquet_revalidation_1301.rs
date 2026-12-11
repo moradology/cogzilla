@@ -8,13 +8,13 @@ use crate::common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mini_parquet::CompressionCodec;
 use cogzilla_catalog::parquet_fixture::writer::{
     ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
 };
 use cogzilla_server::engine::TileEngine;
 use common::{MockHttpRangeServer, TempDir, decode_png_rgba, get, get_ok_json};
 use hyper::StatusCode;
+use parqour::CompressionCodec;
 use serde_json::json;
 
 fn f64_le(vals: &[f64]) -> Vec<u8> {
@@ -183,7 +183,8 @@ async fn local_kerchunk_parquet_revalidates_replaced_refs_without_touching_zmeta
 
     let url = store_dir.to_str().unwrap();
     let pt_uri = format!("/zarr/point/0.0,0.0?url={url}&variable=v");
-    let tile_uri = format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable=v&rescale=0,250");
+    let tile_uri =
+        format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable=v&rescale=0,250");
     let tile_unseen_uri =
         format!("/zarr/tiles/WebMercatorQuad/1/0/0.png?url={url}&variable=v&rescale=0,250");
 
@@ -235,7 +236,9 @@ async fn http_kerchunk_parquet_revalidates_replaced_refs_after_ttl_without_touch
 
     let (zmeta_bytes, lat_parq, lon_parq, chunk_10, chunk_200) = build_kerchunk_parquet_fixture();
     let data_10_url = srv.put("/data_10.bin", chunk_10.clone(), "\"d10\"").await;
-    let data_200_url = srv.put("/data_200.bin", chunk_200.clone(), "\"d200\"").await;
+    let data_200_url = srv
+        .put("/data_200.bin", chunk_200.clone(), "\"d200\"")
+        .await;
 
     srv.put("/store.parq/.zmetadata", zmeta_bytes.clone(), "\"meta-v1\"")
         .await;

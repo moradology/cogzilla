@@ -50,7 +50,7 @@ cogzilla-catalog = { workspace = true, default-features = true, features = ["tes
 cogzilla-codec = { workspace = true, default-features = true }
 cogzilla-io = { workspace = true, default-features = true, features = ["test-util"] }
 cogzilla-kernel = { workspace = true, default-features = true }
-mini-parquet = { workspace = true, default-features = true }
+parqour = { workspace = true, default-features = true }
 cogzilla-pgstac.workspace = true
 cogzilla-pmtiles = { workspace = true, default-features = true }
 cogzilla-proj.workspace = true

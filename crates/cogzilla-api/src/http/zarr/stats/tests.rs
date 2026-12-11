@@ -32,10 +32,15 @@ async fn handlers_reject_unsupported_algorithms_and_invalid_inputs_early() {
 
     // handle_statistics rejects invalid expression syntax before opening store.
     let q_expr = parse_zarr_q("url=file:///nonexistent.zarr&expression=b1+");
-    assert!(handle_statistics(&engine, &Method::GET, &q_expr, None, Bytes::new()).await.is_err());
+    assert!(
+        handle_statistics(&engine, &Method::GET, &q_expr, None, Bytes::new())
+            .await
+            .is_err()
+    );
 
     // handle_statistics rejects zones_url combined with a non-empty POST body.
-    let q_zones = parse_zarr_q("url=file:///nonexistent.zarr&zones_url=https://example.invalid/z.parquet");
+    let q_zones =
+        parse_zarr_q("url=file:///nonexistent.zarr&zones_url=https://example.invalid/z.parquet");
     let err_zones = handle_statistics(
         &engine,
         &Method::POST,
@@ -48,22 +53,49 @@ async fn handlers_reject_unsupported_algorithms_and_invalid_inputs_early() {
     assert!(matches!(err_zones, TilerError::BadRequest(_)));
 
     // handle_post_points rejects algorithm=...
-    let err_pts = handle_post_points(&engine, &q_alg, Bytes::new()).await.unwrap_err();
-    assert!(matches!(err_pts, TilerError::BadRequest(ref msg) if msg.contains("POST /zarr/points")));
+    let err_pts = handle_post_points(&engine, &q_alg, Bytes::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_pts, TilerError::BadRequest(ref msg) if msg.contains("POST /zarr/points"))
+    );
 
     // handle_post_profile rejects algorithm=...
-    let err_prof = handle_post_profile(&engine, &q_alg, Bytes::new()).await.unwrap_err();
-    assert!(matches!(err_prof, TilerError::BadRequest(ref msg) if msg.contains("POST /zarr/profile")));
+    let err_prof = handle_post_profile(&engine, &q_alg, Bytes::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_prof, TilerError::BadRequest(ref msg) if msg.contains("POST /zarr/profile"))
+    );
 
     // handle_post_feature rejects multiple bidx, invalid JSON, and unsupported coord_crs.
     let q_multi = parse_zarr_q("url=file:///nonexistent.zarr&bidx=1&bidx=2");
-    let err_multi = handle_post_feature(&engine, &q_multi, None, Some("png"), Bytes::from_static(b"{}"))
-        .await
-        .unwrap_err();
-    assert!(matches!(err_multi, TilerError::Zarr(ZarrError::InvalidSelection { .. })));
+    let err_multi = handle_post_feature(
+        &engine,
+        &q_multi,
+        None,
+        Some("png"),
+        Bytes::from_static(b"{}"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err_multi,
+        TilerError::Zarr(ZarrError::InvalidSelection { .. })
+    ));
 
     let q_plain = parse_zarr_q("url=file:///nonexistent.zarr");
-    assert!(handle_post_feature(&engine, &q_plain, None, Some("png"), Bytes::from_static(b"not-json")).await.is_err());
+    assert!(
+        handle_post_feature(
+            &engine,
+            &q_plain,
+            None,
+            Some("png"),
+            Bytes::from_static(b"not-json")
+        )
+        .await
+        .is_err()
+    );
 
     let q_bad_crs = parse_zarr_q("url=file:///nonexistent.zarr&coord_crs=epsg:9999");
     let poly = Bytes::from(
@@ -76,7 +108,10 @@ async fn handlers_reject_unsupported_algorithms_and_invalid_inputs_early() {
     let err_crs = handle_post_feature(&engine, &q_bad_crs, None, Some("png"), poly)
         .await
         .unwrap_err();
-    assert!(matches!(err_crs, TilerError::Zarr(ZarrError::UnsupportedCrs { .. })));
+    assert!(matches!(
+        err_crs,
+        TilerError::Zarr(ZarrError::UnsupportedCrs { .. })
+    ));
 }
 
 #[tokio::test]
@@ -100,9 +135,15 @@ async fn handle_statistics_supports_get_feature_feature_collection_ndjson_and_re
     assert_eq!(band_stats["count"].as_u64().unwrap(), 16);
 
     // 2. POST invalid JSON returns BadRequest.
-    let err_json = handle_statistics(&engine, &Method::POST, &q, None, Bytes::from_static(b"{bad"))
-        .await
-        .unwrap_err();
+    let err_json = handle_statistics(
+        &engine,
+        &Method::POST,
+        &q,
+        None,
+        Bytes::from_static(b"{bad"),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err_json, TilerError::BadRequest(ref msg) if msg.contains("invalid GeoJSON")));
 
     // 3. POST single GeoJSON Feature.
@@ -122,8 +163,7 @@ async fn handle_statistics_supports_get_feature_feature_collection_ndjson_and_re
         .unwrap();
     assert_eq!(resp_feat.status(), StatusCode::OK);
     let feat_doc: Value =
-        serde_json::from_slice(&resp_feat.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&resp_feat.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(feat_doc["type"], "Feature");
     assert!(feat_doc["properties"]["statistics"].is_object());
 
@@ -164,7 +204,10 @@ async fn handle_statistics_supports_get_feature_feature_collection_ndjson_and_re
     .unwrap();
     assert_eq!(resp_fc.status(), StatusCode::OK);
     let ndjson_bytes = resp_fc.into_body().collect().await.unwrap().to_bytes();
-    let lines: Vec<&str> = std::str::from_utf8(&ndjson_bytes).unwrap().lines().collect();
+    let lines: Vec<&str> = std::str::from_utf8(&ndjson_bytes)
+        .unwrap()
+        .lines()
+        .collect();
     assert_eq!(lines.len(), 2);
     for line in lines {
         let item: Value = serde_json::from_str(line).unwrap();
@@ -195,8 +238,7 @@ async fn handle_post_points_profile_and_feature_work_and_reject_temporal_reducer
     let resp_pts = handle_post_points(&engine, &q, pts_body).await.unwrap();
     assert_eq!(resp_pts.status(), StatusCode::OK);
     let pts_doc: Value =
-        serde_json::from_slice(&resp_pts.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&resp_pts.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let values = pts_doc["values"].as_array().unwrap();
     assert_eq!(values.len(), 2);
     assert!((values[0][0].as_f64().unwrap() - 10.0).abs() < 1e-4);
@@ -211,11 +253,12 @@ async fn handle_post_points_profile_and_feature_work_and_reject_temporal_reducer
         .to_string(),
     );
     let raw_q = format!("url={url}&variable=band&samples=4");
-    let resp_prof = handle_post_profile(&engine, &parse_zarr_q(&raw_q), line_body).await.unwrap();
+    let resp_prof = handle_post_profile(&engine, &parse_zarr_q(&raw_q), line_body)
+        .await
+        .unwrap();
     assert_eq!(resp_prof.status(), StatusCode::OK);
     let prof_doc: Value =
-        serde_json::from_slice(&resp_prof.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&resp_prof.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(prof_doc["distances_m"].as_array().unwrap().len(), 4);
 
     // 3. POST /zarr/feature returns PNG with CORS + geo headers.
@@ -232,7 +275,13 @@ async fn handle_post_points_profile_and_feature_work_and_reject_temporal_reducer
         .unwrap();
     assert_eq!(resp_feat.status(), StatusCode::OK);
     assert_eq!(resp_feat.headers().get(CONTENT_TYPE).unwrap(), "image/png");
-    assert_eq!(resp_feat.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
+    assert_eq!(
+        resp_feat
+            .headers()
+            .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap(),
+        "*"
+    );
     assert!(resp_feat.headers().contains_key("content-bbox"));
     let png_bytes = resp_feat.into_body().collect().await.unwrap().to_bytes();
     assert!(png_bytes.starts_with(b"\x89PNG"));
@@ -244,9 +293,17 @@ async fn handle_post_points_profile_and_feature_work_and_reject_temporal_reducer
     let err_pts_t = handle_post_points(&engine, &q_temp, Bytes::from_static(b"{}"))
         .await
         .unwrap_err();
-    assert!(err_pts_t.to_string().contains("temporal reducers are not supported"));
+    assert!(
+        err_pts_t
+            .to_string()
+            .contains("temporal reducers are not supported")
+    );
     let err_prof_t = handle_post_profile(&engine, &q_temp, Bytes::from_static(b"{}"))
         .await
         .unwrap_err();
-    assert!(err_prof_t.to_string().contains("temporal reducers are not supported"));
+    assert!(
+        err_prof_t
+            .to_string()
+            .contains("temporal reducers are not supported")
+    );
 }

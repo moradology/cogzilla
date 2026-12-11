@@ -1,17 +1,17 @@
-//! Adapters between `cogzilla-rt` request primitives and the external `mini-parquet` crate.
+//! Adapters between `cogzilla-rt` request primitives and the external `parqour` crate.
 //!
-//! `mini-parquet` is workspace-independent and carries its own memory-pool, cancellation and
+//! `parqour` is workspace-independent and carries its own memory-pool, cancellation and
 //! error-kind vocabulary. These helpers let the shared process-wide `cogzilla_rt` budget and the
 //! per-request cancel flag drive parquet decoding, and map parquet failures back into
 //! `cogzilla-rt` terms.
 
 use std::sync::Arc;
 
-use mini_parquet::{MemoryError, MemoryPool, MemoryReservation, ParquetError};
+use parqour::{MemoryError, MemoryPool, MemoryReservation, ParquetError};
 
-/// Map a `mini-parquet` memory admission failure onto the equivalent `cogzilla-rt` error.
+/// Map a `parqour` memory admission failure onto the equivalent `cogzilla-rt` error.
 ///
-/// `mini-parquet` does not report the free headroom of a transient denial, so
+/// `parqour` does not report the free headroom of a transient denial, so
 /// [`cogzilla_rt::WorkError::Busy::available`] is `0`.
 pub fn memory_error(err: MemoryError) -> cogzilla_rt::WorkError {
     if err.transient {
@@ -38,7 +38,7 @@ pub fn work_error(err: &ParquetError) -> Option<cogzilla_rt::WorkError> {
     }
 }
 
-/// Map a `cogzilla-rt` admission failure onto a `mini-parquet` [`MemoryError`].
+/// Map a `cogzilla-rt` admission failure onto a `parqour` [`MemoryError`].
 fn to_memory_error(err: cogzilla_rt::WorkError, needed: u64) -> MemoryError {
     match err {
         cogzilla_rt::WorkError::TooLarge { needed, limit } => MemoryError::too_large(needed, limit),
@@ -53,25 +53,25 @@ pub fn check_cancelled(probe: &cogzilla_rt::work::CancelProbe) -> Result<(), Par
     probe.check().map_err(|_| ParquetError::Cancelled)
 }
 
-/// Classify a [`mini_parquet::ErrorKind`] as the shared [`cogzilla_rt::ErrorKind`].
-pub fn error_kind(kind: mini_parquet::ErrorKind) -> cogzilla_rt::ErrorKind {
+/// Classify a [`parqour::ErrorKind`] as the shared [`cogzilla_rt::ErrorKind`].
+pub fn error_kind(kind: parqour::ErrorKind) -> cogzilla_rt::ErrorKind {
     use cogzilla_rt::ErrorKind as K;
     match kind {
-        mini_parquet::ErrorKind::Cancelled => K::Cancelled,
-        mini_parquet::ErrorKind::NotFound => K::NotFound,
-        mini_parquet::ErrorKind::InvalidInput => K::InvalidInput,
-        mini_parquet::ErrorKind::Unsupported => K::Unsupported,
+        parqour::ErrorKind::Cancelled => K::Cancelled,
+        parqour::ErrorKind::NotFound => K::NotFound,
+        parqour::ErrorKind::InvalidInput => K::InvalidInput,
+        parqour::ErrorKind::Unsupported => K::Unsupported,
         // Transient admission denials surface as `cogzilla_rt::WorkError::Busy` via
         // [`work_error`]; as a bare kind they are a (retryable) limit.
-        mini_parquet::ErrorKind::LimitExceeded | mini_parquet::ErrorKind::Busy => K::LimitExceeded,
-        mini_parquet::ErrorKind::Corrupt => K::Corrupt,
-        // `mini_parquet::ErrorKind` is `#[non_exhaustive]`.
+        parqour::ErrorKind::LimitExceeded | parqour::ErrorKind::Busy => K::LimitExceeded,
+        parqour::ErrorKind::Corrupt => K::Corrupt,
+        // `parqour::ErrorKind` is `#[non_exhaustive]`.
         _ => K::Internal,
     }
 }
 
-/// A request's cancel probe as the `mini-parquet` cancel callback
-/// ([`mini_parquet::DecodeOptions::cancel`]): returns `true` once the request is cancelled.
+/// A request's cancel probe as the `parqour` cancel callback
+/// ([`parqour::DecodeOptions::cancel`]): returns `true` once the request is cancelled.
 pub fn cancel_fn(probe: cogzilla_rt::work::CancelProbe) -> impl Fn() -> bool + Send + Sync {
     move || probe.check().is_err()
 }
@@ -89,13 +89,13 @@ impl MemoryPool for BridgeMemoryPool {
     fn try_reserve(&self, bytes: u64) -> Result<Box<dyn MemoryReservation>, MemoryError> {
         match self {
             Self::Bounded(pool) => pool.try_reserve(bytes),
-            Self::Unbounded => mini_parquet::Unbounded.try_reserve(bytes),
+            Self::Unbounded => parqour::Unbounded.try_reserve(bytes),
         }
     }
 }
 
-/// The memory pool `mini-parquet` admits decode memory against: the shared `cogzilla-rt`
-/// budget, or [`mini_parquet::Unbounded`] when no budget is configured.
+/// The memory pool `parqour` admits decode memory against: the shared `cogzilla-rt`
+/// budget, or [`parqour::Unbounded`] when no budget is configured.
 pub fn memory_pool(budget: Option<&Arc<cogzilla_rt::WorkingMemoryBudget>>) -> BridgeMemoryPool {
     match budget {
         Some(b) => BridgeMemoryPool::Bounded(RtMemoryPool(Arc::clone(b))),
@@ -103,7 +103,7 @@ pub fn memory_pool(budget: Option<&Arc<cogzilla_rt::WorkingMemoryBudget>>) -> Br
     }
 }
 
-/// A shared `cogzilla-rt` working-memory budget as a `mini-parquet` [`MemoryPool`].
+/// A shared `cogzilla-rt` working-memory budget as a `parqour` [`MemoryPool`].
 #[derive(Debug, Clone)]
 pub struct RtMemoryPool(pub Arc<cogzilla_rt::WorkingMemoryBudget>);
 

@@ -4,15 +4,15 @@
 use std::sync::Arc;
 
 use cogzilla_tiler::is_geoparquet_path;
-use mini_parquet::geoparquet::{
-    SpatialBoundEvidence, aggregate_spatial_bounds, extract_rg_bbox_evidence, find_bbox_cols,
-    parse_geo_metadata,
-};
-use mini_parquet::{ParquetFile, ReadError};
 use cogzilla_tiler::{
     ByteStore, CogBlockStore, CogReader, DatasetReader, PinnedTailReader, TilerContext,
     ZarrAssetOpenOpts, ZarrCaches, build_zarr_asset_info_value, open_zarr_asset,
 };
+use parqour::geoparquet::{
+    SpatialBoundEvidence, aggregate_spatial_bounds, extract_rg_bbox_evidence, find_bbox_cols,
+    parse_geo_metadata,
+};
+use parqour::{ParquetFile, ReadError};
 use serde_json::{Value, json};
 
 use crate::MlError;
@@ -210,10 +210,9 @@ async fn inspect_stac_item<S: ByteStore>(store: &S, uri: &str) -> Result<Value, 
 }
 
 async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, MlError> {
-    let mut tail_reader =
-        PinnedTailReader::open(store, uri, ParquetFile::TAIL_HINT, 0, None, None)
-            .await?
-            .ok_or_else(|| MlError::InvalidArgument(format!("unable to determine size of {uri:?}")))?;
+    let mut tail_reader = PinnedTailReader::open(store, uri, ParquetFile::TAIL_HINT, 0, None, None)
+        .await?
+        .ok_or_else(|| MlError::InvalidArgument(format!("unable to determine size of {uri:?}")))?;
     let total_size = tail_reader.file_size;
     let tail_clone = tail_reader.tail.clone();
     let file = ParquetFile::open_with(&tail_clone, total_size, |range| {
@@ -343,8 +342,14 @@ pub fn format_inspect_human(val: &Value) -> String {
                 .and_then(|c| c.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            let comp = val.get("compression").and_then(Value::as_str).unwrap_or("?");
-            let ovr = val.get("overview_count").and_then(Value::as_u64).unwrap_or(0);
+            let comp = val
+                .get("compression")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let ovr = val
+                .get("overview_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             out.push_str(&format!(
                 "CRS:     {crs}\nShape:   {b} x {h} x {w} ({dt})\nCodec:   {comp}\nOverviews: {ovr}\n"
             ));
@@ -368,11 +373,7 @@ pub fn format_inspect_human(val: &Value) -> String {
             let t = val
                 .get("time_steps")
                 .and_then(Value::as_u64)
-                .unwrap_or_else(|| {
-                    val.get("info")
-                        .map(extract_zarr_time_steps)
-                        .unwrap_or(0)
-                });
+                .unwrap_or_else(|| val.get("info").map(extract_zarr_time_steps).unwrap_or(0));
             out.push_str(&format!("Grid:    {w} x {h} (time_steps={t})\n"));
         }
         _ => {

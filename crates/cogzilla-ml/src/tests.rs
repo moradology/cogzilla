@@ -19,7 +19,10 @@ fn help_lists_all_advertised_subcommands() {
     assert_eq!(err.kind(), ErrorKind::DisplayHelp);
     let help = err.to_string();
     for sub in ["inspect", "sample", "chip", "pipe", "stats", "stitch"] {
-        assert!(help.contains(sub), "expected subcommand '{sub}' in:\n{help}");
+        assert!(
+            help.contains(sub),
+            "expected subcommand '{sub}' in:\n{help}"
+        );
     }
 }
 
@@ -48,15 +51,42 @@ fn parse_bbox_arg_valid_and_invalid() {
 
 #[test]
 fn infer_stitch_format_maps_all_extensions() {
-    assert_eq!(infer_stitch_format(std::path::Path::new("a.parquet")), StitchOutputFormat::GeoParquet);
-    assert_eq!(infer_stitch_format(std::path::Path::new("a.GEOPARQUET")), StitchOutputFormat::GeoParquet);
-    assert_eq!(infer_stitch_format(std::path::Path::new("a.parq")), StitchOutputFormat::GeoParquet);
-    assert_eq!(infer_stitch_format(std::path::Path::new("a.geojsonl")), StitchOutputFormat::GeoJsonSeq);
-    assert_eq!(infer_stitch_format(std::path::Path::new("a.ndjson")), StitchOutputFormat::GeoJsonSeq);
-    assert_eq!(infer_stitch_format(std::path::Path::new("a.geojson")), StitchOutputFormat::GeoJson);
-    assert_eq!(infer_stitch_format(std::path::Path::new("a.json")), StitchOutputFormat::GeoJson);
-    assert_eq!(infer_stitch_format(std::path::Path::new("a.tif")), StitchOutputFormat::Cog);
-    assert_eq!(infer_stitch_format(std::path::Path::new("no_ext")), StitchOutputFormat::Cog);
+    assert_eq!(
+        infer_stitch_format(std::path::Path::new("a.parquet")),
+        StitchOutputFormat::GeoParquet
+    );
+    assert_eq!(
+        infer_stitch_format(std::path::Path::new("a.GEOPARQUET")),
+        StitchOutputFormat::GeoParquet
+    );
+    assert_eq!(
+        infer_stitch_format(std::path::Path::new("a.parq")),
+        StitchOutputFormat::GeoParquet
+    );
+    assert_eq!(
+        infer_stitch_format(std::path::Path::new("a.geojsonl")),
+        StitchOutputFormat::GeoJsonSeq
+    );
+    assert_eq!(
+        infer_stitch_format(std::path::Path::new("a.ndjson")),
+        StitchOutputFormat::GeoJsonSeq
+    );
+    assert_eq!(
+        infer_stitch_format(std::path::Path::new("a.geojson")),
+        StitchOutputFormat::GeoJson
+    );
+    assert_eq!(
+        infer_stitch_format(std::path::Path::new("a.json")),
+        StitchOutputFormat::GeoJson
+    );
+    assert_eq!(
+        infer_stitch_format(std::path::Path::new("a.tif")),
+        StitchOutputFormat::Cog
+    );
+    assert_eq!(
+        infer_stitch_format(std::path::Path::new("no_ext")),
+        StitchOutputFormat::Cog
+    );
 }
 
 #[test]
@@ -236,7 +266,13 @@ fn ml_cli_canonical_option_names_table_parity_973() {
             "m.parquet",
         ])
         .unwrap();
-        assert!(matches!(s.command, Commands::Sample { patch_size: 128, .. }));
+        assert!(matches!(
+            s.command,
+            Commands::Sample {
+                patch_size: 128,
+                ..
+            }
+        ));
     }
     for flag in ["--increment", "--interval", "--isobands"] {
         let st = Cli::try_parse_from([

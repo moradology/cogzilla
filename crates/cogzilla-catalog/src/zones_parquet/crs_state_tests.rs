@@ -1,12 +1,12 @@
 #[tokio::test]
 async fn zone_source_preserves_default_unknown_and_declared_geoparquet_crs_states() {
-    use cogzilla_io::{IoError, MemoryByteStore};
-    use mini_parquet::geoparquet::GeoCrsState;
     use crate::parquet_fixture::writer::{
         GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
         write_geoparquet_with_raw_crs,
     };
     use crate::zones::{ZoneCrsInfo, ZoneSource};
+    use cogzilla_io::{IoError, MemoryByteStore};
+    use parqour::geoparquet::GeoCrsState;
 
     let make_file = |crs: Option<serde_json::Value>| {
         let cols = [WriteColumn::required(

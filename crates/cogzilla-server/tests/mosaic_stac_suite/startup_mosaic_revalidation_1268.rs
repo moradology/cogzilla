@@ -98,8 +98,16 @@ async fn startup_local_json_catalog_revalidates_impl() {
     let root = temp_test_dir("json");
     let cog_1000 = root.join("scene_1000.tif");
     let cog_3000 = root.join("scene_3000.tif");
-    std::fs::write(&cog_1000, mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 1000.0)).unwrap();
-    std::fs::write(&cog_3000, mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 3000.0)).unwrap();
+    std::fs::write(
+        &cog_1000,
+        mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 1000.0),
+    )
+    .unwrap();
+    std::fs::write(
+        &cog_3000,
+        mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 3000.0),
+    )
+    .unwrap();
 
     let json_path = root.join("sm_doc.json");
     let v1_doc = json!([
@@ -118,7 +126,10 @@ async fn startup_local_json_catalog_revalidates_impl() {
 
     // 1. Before replacement: read point and tile twice (second tile hits 64 MiB TileCache).
     let p1 = Box::pin(get_ok_json(&engine, point_uri)).await;
-    assert!((first_point_value(&p1) - 1000.0).abs() < 1e-3, "expected 1000, got {p1}");
+    assert!(
+        (first_point_value(&p1) - 1000.0).abs() < 1e-3,
+        "expected 1000, got {p1}"
+    );
 
     let t1 = Box::pin(get(&engine, tile_uri)).await;
     assert_eq!(t1.status, StatusCode::OK);
@@ -181,14 +192,20 @@ async fn startup_local_geoparquet_catalog_revalidates_impl() {
     let root = temp_test_dir("parquet");
     let cog_1000 = root.join("scene_1000.tif");
     let cog_3000 = root.join("scene_3000.tif");
-    std::fs::write(&cog_1000, mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 1000.0)).unwrap();
-    std::fs::write(&cog_3000, mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 3000.0)).unwrap();
+    std::fs::write(
+        &cog_1000,
+        mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 1000.0),
+    )
+    .unwrap();
+    std::fs::write(
+        &cog_3000,
+        mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 3000.0),
+    )
+    .unwrap();
 
     let parquet_path = root.join("sp_doc.parquet");
-    let (p_v1, _) = build_custom_stac_geoparquet(&[(
-        [0.0, 0.0, 45.0, 45.0],
-        cog_1000.to_str().unwrap(),
-    )]);
+    let (p_v1, _) =
+        build_custom_stac_geoparquet(&[([0.0, 0.0, 45.0, 45.0], cog_1000.to_str().unwrap())]);
     std::fs::write(&parquet_path, p_v1).unwrap();
 
     let spec = format!("sp_doc={}", parquet_path.display());
@@ -201,7 +218,10 @@ async fn startup_local_geoparquet_catalog_revalidates_impl() {
 
     // 1. Before replacement: read point and tile twice (warming 64 MiB TileCache).
     let p1 = Box::pin(get_ok_json(&engine, point_uri)).await;
-    assert!((first_point_value(&p1) - 1000.0).abs() < 1e-3, "expected 1000, got {p1}");
+    assert!(
+        (first_point_value(&p1) - 1000.0).abs() < 1e-3,
+        "expected 1000, got {p1}"
+    );
 
     let t1 = Box::pin(get(&engine, tile_uri)).await;
     assert_eq!(t1.status, StatusCode::OK);
@@ -213,10 +233,8 @@ async fn startup_local_geoparquet_catalog_revalidates_impl() {
     assert!((center_f32_pixel(&t1_cached.body) - 1000.0).abs() < 1e-3);
 
     // 2. Atomically replace sp_doc.parquet via rename to point at scene_3000.tif.
-    let (p_v2, _) = build_custom_stac_geoparquet(&[(
-        [0.0, 0.0, 45.0, 45.0],
-        cog_3000.to_str().unwrap(),
-    )]);
+    let (p_v2, _) =
+        build_custom_stac_geoparquet(&[([0.0, 0.0, 45.0, 45.0], cog_3000.to_str().unwrap())]);
     let tmp_path = root.join("sp_doc.parquet.tmp");
     std::fs::write(&tmp_path, p_v2).unwrap();
     std::fs::rename(&tmp_path, &parquet_path).unwrap();
@@ -323,7 +341,8 @@ async fn startup_remote_http_json_catalog_revalidates_impl() {
     );
 
     // 3. Update remote /catalog.json with a new ETag and wait past TTL -> must serve 3000.
-    srv.put("/catalog.json", v2_doc.into_bytes(), "\"cat-v2\"").await;
+    srv.put("/catalog.json", v2_doc.into_bytes(), "\"cat-v2\"")
+        .await;
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     let p2 = Box::pin(get_ok_json(&engine, point_uri)).await;
@@ -341,7 +360,8 @@ async fn startup_remote_http_json_catalog_revalidates_impl() {
     assert_eq!(srv.stats.count_path_hits("/catalog.json"), 3);
 
     // 4. POST /admin/clear-cache forces immediate reload without waiting for remote_cache_ttl.
-    srv.put("/catalog.json", v1_doc.into_bytes(), "\"cat-v3\"").await;
+    srv.put("/catalog.json", v1_doc.into_bytes(), "\"cat-v3\"")
+        .await;
     let clear = Box::pin(send(&engine, "POST", "/admin/clear-cache", &[], None)).await;
     assert_eq!(clear.status, StatusCode::OK);
 

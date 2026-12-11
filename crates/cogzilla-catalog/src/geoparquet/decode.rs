@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use mini_parquet::{DecodedColumn, FileMetaData, PhysicalType, TypedValues};
+use parqour::{DecodedColumn, FileMetaData, PhysicalType, TypedValues};
 use serde_json::Value;
 
 use crate::CatalogError;
@@ -10,10 +10,7 @@ use crate::datetime::{DatetimeRange, NS_PER_DAY};
 
 #[derive(Debug, Clone)]
 pub(super) enum AssetSchema {
-    Map {
-        key_leaf: usize,
-        href_leaf: usize,
-    },
+    Map { key_leaf: usize, href_leaf: usize },
     StructHrefs(Vec<(String, usize)>),
     JsonString(usize),
     DirectHref(usize),
@@ -84,9 +81,9 @@ pub(super) fn detect_asset_schema(meta: &FileMetaData) -> Result<AssetSchema, Ca
 
 pub(super) fn decode_datetime_intervals_column(
     dc: DecodedColumn,
-    leaf: &mini_parquet::LeafColumn,
+    leaf: &parqour::LeafColumn,
     n_rows: usize,
-) -> Result<Vec<Option<(i128, i128)>>, mini_parquet::ParquetError> {
+) -> Result<Vec<Option<(i128, i128)>>, parqour::ParquetError> {
     match dc.values() {
         TypedValues::ByteArray(_) => dc
             .iter_flat_str()?
@@ -137,9 +134,9 @@ fn map_def_iter<T>(
     dc: &DecodedColumn,
     mut vals: impl Iterator<Item = T>,
     out: &mut Vec<RowValue>,
-    leaf: &mini_parquet::LeafColumn,
+    leaf: &parqour::LeafColumn,
     mut map: impl FnMut(T) -> RowValue,
-) -> Result<(), mini_parquet::ParquetError> {
+) -> Result<(), parqour::ParquetError> {
     let Some(defs) = dc.levels().def_levels() else {
         out.extend(vals.map(map));
         return Ok(());
@@ -161,16 +158,19 @@ fn map_def_iter<T>(
     Ok(())
 }
 
-fn corrupt(msg: String) -> mini_parquet::ParquetError {
-    mini_parquet::ParquetError::Corrupt {
-        stage: mini_parquet::Stage::Encoding,
+fn corrupt(msg: String) -> parqour::ParquetError {
+    parqour::ParquetError::Corrupt {
+        stage: parqour::Stage::Encoding,
         msg,
     }
 }
 
-pub(super) fn is_datetime_string_leaf(leaf: &mini_parquet::LeafColumn) -> bool {
+pub(super) fn is_datetime_string_leaf(leaf: &parqour::LeafColumn) -> bool {
     leaf.physical_type() == PhysicalType::ByteArray
-        && leaf.path().last().is_some_and(|name| name == "datetime" || name == "timestamp")
+        && leaf
+            .path()
+            .last()
+            .is_some_and(|name| name == "datetime" || name == "timestamp")
 }
 
 /// Convert a decoded Parquet column into `n_rows` CQL2 [`RowValue`]s with bounds-checked
@@ -178,16 +178,13 @@ pub(super) fn is_datetime_string_leaf(leaf: &mini_parquet::LeafColumn) -> bool {
 /// named `datetime` or `timestamp` are parsed as RFC 3339 [`RowValue::TimestampNs`].
 pub fn decoded_column_to_row_values_with_dt(
     dc: &DecodedColumn,
-    leaf: &mini_parquet::LeafColumn,
+    leaf: &parqour::LeafColumn,
     n_rows: usize,
     parse_dt_strings: bool,
-) -> Result<Vec<RowValue>, mini_parquet::ParquetError> {
+) -> Result<Vec<RowValue>, parqour::ParquetError> {
     if leaf.is_decimal() {
-        return Err(mini_parquet::ParquetError::Unsupported(
-            mini_parquet::Unsupported::Type(format!(
-                "CQL2 DECIMAL operand {:?}",
-                leaf.path().join(".")
-            )),
+        return Err(parqour::ParquetError::Unsupported(
+            parqour::Unsupported::Type(format!("CQL2 DECIMAL operand {:?}", leaf.path().join("."))),
         ));
     }
     let cap = n_rows.max(dc.num_slots());
@@ -199,12 +196,22 @@ pub fn decoded_column_to_row_values_with_dt(
         ))
     })?;
     match &dc.values() {
-        TypedValues::Boolean(vals) => map_def_iter(dc, vals.iter(), &mut out, leaf, |&b| RowValue::Bool(b))?,
+        TypedValues::Boolean(vals) => {
+            map_def_iter(dc, vals.iter(), &mut out, leaf, |&b| RowValue::Bool(b))?
+        }
         TypedValues::Int32(vals) => {
             let (is_date, is_unsigned) = (leaf.is_date(), leaf.is_unsigned_int());
             map_def_iter(dc, vals.iter(), &mut out, leaf, |&raw| {
-                let v = if is_unsigned { i64::from(raw as u32) } else { i64::from(raw) };
-                if is_date { RowValue::TimestampNs(i128::from(v) * NS_PER_DAY) } else { RowValue::Int(v) }
+                let v = if is_unsigned {
+                    i64::from(raw as u32)
+                } else {
+                    i64::from(raw)
+                };
+                if is_date {
+                    RowValue::TimestampNs(i128::from(v) * NS_PER_DAY)
+                } else {
+                    RowValue::Int(v)
+                }
             })?;
         }
         TypedValues::Int64(vals) => {
@@ -219,19 +226,23 @@ pub fn decoded_column_to_row_values_with_dt(
                 }
             })?;
         }
-        TypedValues::Float(vals) => map_def_iter(dc, vals.iter(), &mut out, leaf, |&v| RowValue::Float(f64::from(v)))?,
-        TypedValues::Double(vals) => map_def_iter(dc, vals.iter(), &mut out, leaf, |&v| RowValue::Float(v))?,
+        TypedValues::Float(vals) => map_def_iter(dc, vals.iter(), &mut out, leaf, |&v| {
+            RowValue::Float(f64::from(v))
+        })?,
+        TypedValues::Double(vals) => {
+            map_def_iter(dc, vals.iter(), &mut out, leaf, |&v| RowValue::Float(v))?
+        }
         TypedValues::ByteArray(vals) => {
             let is_dt_col = parse_dt_strings && is_datetime_string_leaf(leaf);
             map_def_iter(dc, vals.iter(), &mut out, leaf, |raw| {
                 let s = if parse_dt_strings {
                     String::from_utf8_lossy(raw).into_owned()
                 } else {
-                    std::str::from_utf8(raw).map(str::to_string).unwrap_or_default()
+                    std::str::from_utf8(raw)
+                        .map(str::to_string)
+                        .unwrap_or_default()
                 };
-                if is_dt_col
-                    && let Some((ns, _)) = crate::datetime::parse_rfc3339_to_utc_ns(&s)
-                {
+                if is_dt_col && let Some((ns, _)) = crate::datetime::parse_rfc3339_to_utc_ns(&s) {
                     RowValue::TimestampNs(ns)
                 } else {
                     RowValue::Str(s)
@@ -239,10 +250,12 @@ pub fn decoded_column_to_row_values_with_dt(
             })?;
         }
         _ => {
-            return Err(mini_parquet::ParquetError::Unsupported(mini_parquet::Unsupported::Type(format!(
-                "unsupported decoded value type for column {:?}",
-                leaf.path().join(".")
-            ))));
+            return Err(parqour::ParquetError::Unsupported(
+                parqour::Unsupported::Type(format!(
+                    "unsupported decoded value type for column {:?}",
+                    leaf.path().join(".")
+                )),
+            ));
         }
     }
     out.resize(out.len().max(n_rows), RowValue::Null);
@@ -251,9 +264,9 @@ pub fn decoded_column_to_row_values_with_dt(
 
 pub(super) fn decoded_column_to_row_values(
     dc: &DecodedColumn,
-    leaf: &mini_parquet::LeafColumn,
+    leaf: &parqour::LeafColumn,
     n_rows: usize,
-) -> Result<Vec<RowValue>, mini_parquet::ParquetError> {
+) -> Result<Vec<RowValue>, parqour::ParquetError> {
     decoded_column_to_row_values_with_dt(dc, leaf, n_rows, false)
 }
 
@@ -261,7 +274,7 @@ pub(super) trait TakeColumn {
     fn take_col(&mut self, leaf: usize) -> Option<DecodedColumn>;
 }
 
-impl TakeColumn for mini_parquet::DecodedRowGroup {
+impl TakeColumn for parqour::DecodedRowGroup {
     #[inline]
     fn take_col(&mut self, leaf: usize) -> Option<DecodedColumn> {
         self.take(leaf)
@@ -284,7 +297,10 @@ pub(super) fn extract_row_assets(
     wanted: &[String],
 ) -> Result<Vec<BTreeMap<String, String>>, CatalogError> {
     match schema {
-        AssetSchema::Map { key_leaf, href_leaf } => {
+        AssetSchema::Map {
+            key_leaf,
+            href_leaf,
+        } => {
             let Some(keys) = cols.take_col(*key_leaf) else {
                 return Ok(vec![BTreeMap::new(); n_rows]);
             };

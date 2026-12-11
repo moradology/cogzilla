@@ -25,7 +25,7 @@ jpeg = ["cogzilla-codec/jpeg"]
 webp = ["cogzilla-codec/webp"]
 full-codecs = ["cogzilla-codec/all-pure", "deflate", "zstd", "jpeg", "webp"]
 test-util = ["native-io"]
-parquet = ["dep:mini-parquet"]
+parquet = ["dep:parqour"]
 native-io = [
     "dep:tokio",
     "dep:reqwest",
@@ -50,7 +50,7 @@ cogzilla-rt.workspace = true
 cogzilla-tiff.workspace = true
 cogzilla-codec.workspace = true
 thiserror.workspace = true
-mini-parquet = { workspace = true, optional = true }
+parqour = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util.workspace = true
 rustc-hash.workspace = true

@@ -447,6 +447,11 @@ version = "0.1.0"
 source = "git+ssh://git@github.com/moradology/blosc-decode.git?branch=main#ed091e0d3b25cbf4836931fe7829f7f42241c543"
 
 [[package]]
+name = "blosc-decode"
+version = "0.1.0"
+source = "git+https://github.com/moradology/blosc-decode?rev=e7fcff1#e7fcff18cef7910c0172785dc01c26b19ccc0786"
+
+[[package]]
 name = "borsh"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -736,7 +741,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "libdeflater",
- "mini-parquet",
+ "parqour",
  "serde",
  "serde_json",
  "tempfile",
@@ -760,7 +765,7 @@ dependencies = [
  "cogzilla-rt",
  "cogzilla-zonal",
  "futures-util",
- "mini-parquet",
+ "parqour",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -826,8 +831,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "js-sys",
- "mini-parquet",
  "parking_lot",
+ "parqour",
  "quick-xml",
  "reqwest",
  "ring",
@@ -889,7 +894,8 @@ dependencies = [
  "cogzilla-tiff",
  "cogzilla-tiler",
  "futures-util",
- "mini-parquet",
+ "parqour",
+ "parquet",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -997,7 +1003,7 @@ dependencies = [
  "insta",
  "libdeflater",
  "mimalloc",
- "mini-parquet",
+ "parqour",
  "reqwest",
  "serde_json",
  "tokio",
@@ -1041,7 +1047,7 @@ dependencies = [
  "dashmap",
  "futures-util",
  "half",
- "mini-parquet",
+ "parqour",
  "rastermath",
  "rustc-hash 2.1.3",
  "serde",
@@ -1085,7 +1091,7 @@ name = "cogzilla-zarr"
 version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
- "blosc-decode",
+ "blosc-decode 0.1.0 (git+ssh://git@github.com/moradology/blosc-decode.git?branch=main)",
  "bytes",
  "cogzilla-codec",
  "cogzilla-kernel",
@@ -2150,6 +2156,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "integer-encoding"
+version = "3.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bb03732005da905c88227371639bf1ad885cc712789c011c31c5fb3ab3ccf02"
+
+[[package]]
 name = "interpolate_name"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2762,20 +2774,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
-name = "mini-parquet"
-version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/mini-parquet.git?branch=main#ce3c8c127ae5a6f1ed1345b7b39f412e8dc6f199"
-dependencies = [
- "brotli",
- "flate2",
- "lz4_flex",
- "ruzstd",
- "serde_json",
- "snap",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "minicov"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2914,6 +2912,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "num"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
+dependencies = [
+ "num-complex",
+ "num-integer",
+ "num-iter",
+ "num-rational",
+ "num-traits",
+]
+
+[[package]]
 name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2965,6 +2976,16 @@ version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
 dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "num-iter"
+version = "0.1.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
+dependencies = [
+ "num-integer",
  "num-traits",
 ]
 
@@ -3052,6 +3073,15 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "ordered-float"
+version = "2.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "ordered-float"
 version = "4.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7bb71e1b3fa6ca1c61f383464aaf2bb0e2f8e772a1f01d486832464de363b951"
@@ -3080,6 +3110,38 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "parqour"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/parqour.git?branch=main#0c521446a398937cb8d761037946a99abf699de0"
+dependencies = [
+ "blosc-decode 0.1.0 (git+https://github.com/moradology/blosc-decode?rev=e7fcff1)",
+ "brotli",
+ "serde_json",
+ "snap",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "parquet"
+version = "55.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b17da4150748086bd43352bc77372efa9b6e3dbd06a04831d2a98c041c225cfa"
+dependencies = [
+ "ahash",
+ "bytes",
+ "chrono",
+ "half",
+ "hashbrown 0.15.5",
+ "num",
+ "num-bigint 0.4.8",
+ "paste",
+ "seq-macro",
+ "thrift",
+ "twox-hash",
+ "zstd",
 ]
 
 [[package]]
@@ -3832,6 +3894,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
+name = "seq-macro"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
+
+[[package]]
 name = "serde"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4226,6 +4294,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "thrift"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e54bc85fc7faa8bc175c4bab5b92ba8d9a3ce893d0e9f42cc455c8ab16a9e09"
+dependencies = [
+ "byteorder",
+ "integer-encoding",
+ "ordered-float 2.10.1",
 ]
 
 [[package]]
@@ -5028,7 +5107,7 @@ dependencies = [
  "ndk-sys",
  "objc",
  "once_cell",
- "ordered-float",
+ "ordered-float 4.6.0",
  "parking_lot",
  "profiling",
  "range-alloc",
@@ -5420,10 +5499,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
-name = "zstd-sys"
-version = "2.1.3+zstd.1.5.7"
+name = "zstd"
+version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f729a06d0257428fd9d997ac8db7e1407bd0262ab016b085b36bc52957c0052d"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

@@ -139,10 +139,10 @@ pub mod fork_safe;
 #[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod limiter;
-#[cfg(feature = "parquet")]
-pub mod parquet_bridge;
 #[forbid(unsafe_code)]
 pub mod middleware;
+#[cfg(feature = "parquet")]
+pub mod parquet_bridge;
 #[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod proj_grids;
@@ -209,10 +209,6 @@ pub use byte_store::{
 };
 #[cfg(target_arch = "wasm32")]
 pub use byte_store::{FetchByteStore, WebResponseStreamReader};
-pub use erased::{DynByteStore, ErasedByteStore, IoBoxFuture};
-pub use middleware::{AllowlistStore, ByteStoreExt, CachedStore, CoalesceConfig, CoalescedStore};
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use middleware::{DiskCachedStore, LimitedStore};
 pub use cache::{
     BlockKey, BroadcastClaim, BroadcastFlight, FlightCell, FlightGuard, InFlightBlock,
     LookupResult, RawBlockCache, SingleflightBlockCache, SingleflightNotified, SingleflightNotify,
@@ -229,6 +225,7 @@ pub use coalescer::{
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use disk_cache::{DiskBlockCache, DiskCacheStats};
+pub use erased::{DynByteStore, ErasedByteStore, IoBoxFuture};
 pub use error::{UriFreshness, redact_urls_in_text};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use limiter::{
@@ -236,6 +233,9 @@ pub use limiter::{
     UPSTREAM_PERMIT_WAIT_US_BOUNDS, UpstreamPermitTimeoutPhase, UpstreamPermitWaitOutcome,
     upstream_origin_key,
 };
+pub use middleware::{AllowlistStore, ByteStoreExt, CachedStore, CoalesceConfig, CoalescedStore};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use middleware::{DiskCachedStore, LimitedStore};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use proj_grids::{GridRange, PROJ_CDN_BASE, ProjGridStore};
 pub use range_classify::{

@@ -20,7 +20,12 @@ fn mk_constant_f32_tif(bbox: [f64; 4], w: u32, h: u32, val: f32) -> Vec<u8> {
 }
 
 fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
-    assert_eq!(bytes.len() % 4, 0, "expected f32 buffer, got {} bytes", bytes.len());
+    assert_eq!(
+        bytes.len() % 4,
+        0,
+        "expected f32 buffer, got {} bytes",
+        bytes.len()
+    );
     bytes
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -70,7 +75,11 @@ async fn geoparquet_pixel_selection_matches_feature_collection_1188_impl() {
     for (i, &val) in scene_vals.iter().enumerate() {
         let path = format!("/scene{i}.tif");
         let url = srv
-            .put(&path, mk_constant_f32_tif(scene_bbox, 64, 64, val), "\"v1\"")
+            .put(
+                &path,
+                mk_constant_f32_tif(scene_bbox, 64, 64, val),
+                "\"v1\"",
+            )
             .await;
         urls.push(url);
     }
@@ -164,7 +173,11 @@ async fn geoparquet_pixel_selection_matches_feature_collection_1188_impl() {
 
         let gp_vals = decode_f32_le(&r_gp.body);
         let fc_vals = decode_f32_le(&r_fc.body);
-        assert_eq!(gp_vals.len(), fc_vals.len(), "tile pixel count mismatch for {ps}");
+        assert_eq!(
+            gp_vals.len(),
+            fc_vals.len(),
+            "tile pixel count mismatch for {ps}"
+        );
         assert_all_finite_approx(&gp_vals, expected, 1e-3, &format!("gp tile {ps}"));
         assert_all_finite_approx(&fc_vals, expected, 1e-3, &format!("fc tile {ps}"));
 
@@ -235,7 +248,12 @@ async fn geoparquet_pixel_selection_matches_feature_collection_1188_impl() {
         },
         "properties": {}
     });
-    for &(ps, expected) in &[("first", 5.0), ("count", 6.0), ("highest", 9.0), ("mean", expected_mean)] {
+    for &(ps, expected) in &[
+        ("first", 5.0),
+        ("count", 6.0),
+        ("highest", 9.0),
+        ("mean", expected_mean),
+    ] {
         let r_gp = Box::pin(post_json_raw(
             &engine,
             &format!("/mosaic/gp_overlap/feature/16x16.f32?return_mask=false&pixel_selection={ps}"),
@@ -243,7 +261,12 @@ async fn geoparquet_pixel_selection_matches_feature_collection_1188_impl() {
         ))
         .await;
         assert_eq!(r_gp.status, StatusCode::OK, "gp feature {ps}");
-        assert_all_finite_approx(&decode_f32_le(&r_gp.body), expected, 1e-3, &format!("gp feature {ps}"));
+        assert_all_finite_approx(
+            &decode_f32_le(&r_gp.body),
+            expected,
+            1e-3,
+            &format!("gp feature {ps}"),
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -268,7 +291,9 @@ async fn geoparquet_pixel_selection_matches_feature_collection_1188_impl() {
         "/mosaic/gp_overlap/statistics?pixel_selection=mean&max_size=32",
     ))
     .await;
-    assert!((gp_stats_mean["b1"]["mean"].as_f64().unwrap() - f64::from(expected_mean)).abs() < 1e-3);
+    assert!(
+        (gp_stats_mean["b1"]["mean"].as_f64().unwrap() - f64::from(expected_mean)).abs() < 1e-3
+    );
 
     // -------------------------------------------------------------------------
     // 5. /mosaic/{name}/point and /assets return all 6 intersecting scenes.

@@ -147,8 +147,9 @@ impl TilerError {
             Self::Empty => ErrorKind::OutOfBounds,
             Self::Work(w) => match w {
                 cogzilla_rt::WorkError::Cancelled => ErrorKind::Cancelled,
-                cogzilla_rt::WorkError::TooLarge { .. }
-                | cogzilla_rt::WorkError::Busy { .. } => ErrorKind::LimitExceeded,
+                cogzilla_rt::WorkError::TooLarge { .. } | cogzilla_rt::WorkError::Busy { .. } => {
+                    ErrorKind::LimitExceeded
+                }
             },
         }
     }
@@ -179,13 +180,11 @@ impl TilerError {
             Self::Catalog(cogzilla_catalog::CatalogError::Io(io)) => io.is_fatal(),
             #[cfg(all(any(feature = "mosaic", feature = "zones"), feature = "parquet"))]
             Self::Catalog(cogzilla_catalog::CatalogError::Parquet(
-                mini_parquet::ParquetError::Memory(_) | mini_parquet::ParquetError::Cancelled,
+                parqour::ParquetError::Memory(_) | parqour::ParquetError::Cancelled,
             )) => true,
             #[cfg(feature = "zarr")]
             Self::Zarr(
-                ZarrError::Forbidden(_)
-                | ZarrError::UpstreamRefused { .. }
-                | ZarrError::Work(_),
+                ZarrError::Forbidden(_) | ZarrError::UpstreamRefused { .. } | ZarrError::Work(_),
             ) => true,
             Self::Work(_) => true,
             Self::Shared(inner) => inner.is_fatal(),
@@ -200,7 +199,7 @@ impl TilerError {
             Self::Shared(inner) => inner.is_work_busy(),
             #[cfg(all(any(feature = "mosaic", feature = "zones"), feature = "parquet"))]
             Self::Catalog(cogzilla_catalog::CatalogError::Parquet(
-                mini_parquet::ParquetError::Memory(m),
+                parqour::ParquetError::Memory(m),
             )) if m.transient => true,
             #[cfg(feature = "zarr")]
             Self::Zarr(ZarrError::Work(cogzilla_rt::WorkError::Busy { .. })) => true,

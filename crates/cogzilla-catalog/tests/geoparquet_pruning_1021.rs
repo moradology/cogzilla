@@ -13,20 +13,24 @@
 //!   explicit rejection of unsupported CQL2 ops (`#1187`)
 //! - Coverage-pruning opt-in and bidirectional query-cache isolation (`#1188`).
 
-#![cfg(all(feature = "parquet", feature = "native-io", not(target_arch = "wasm32")))]
+#![cfg(all(
+    feature = "parquet",
+    feature = "native-io",
+    not(target_arch = "wasm32")
+))]
 
 use std::sync::{Arc, Mutex};
 
+use cogzilla_catalog::parquet_fixture::writer::{compress_page, wrap_data_page_v1};
+use cogzilla_catalog::parquet_fixture::{
+    FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
+};
 use cogzilla_catalog::{
     CatalogError, CatalogQuery, GeoparquetCatalog, GeoparquetOptions, SampleGrid, SceneCatalog,
     parse_iso_datetime_bounds_ns, wgs84_bbox_to_3857,
 };
 use cogzilla_io::{ByteStore, Bytes, IoError, MemoryByteStore, RangeResponse};
-use cogzilla_catalog::parquet_fixture::{
-    FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
-};
-use cogzilla_catalog::parquet_fixture::writer::{compress_page, wrap_data_page_v1};
-use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
 // ---------------------------------------------------------------------------
 // Recording ByteStore wrapper around MemoryByteStore
@@ -69,12 +73,7 @@ impl RecordingByteStore {
 }
 
 impl ByteStore for RecordingByteStore {
-    async fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> Result<RangeResponse, IoError> {
+    async fn get_range(&self, uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
         self.ranges.lock().unwrap().push((offset, len));
         self.inner.get_range(uri, offset, len).await
     }
@@ -215,7 +214,12 @@ fn build_nullable_multi_rg_geoparquet(
     rg_rows: &[Vec<NullableStacRow<'_>>],
 ) -> (Vec<u8>, Vec<(usize, usize)>) {
     let mut fb = ParquetFixtureBuilder::new();
-    let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut overall_bbox = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
 
     let push = |fb: &mut ParquetFixtureBuilder,
                 cols: &mut Vec<FixtureChunk>,
@@ -248,8 +252,12 @@ fn build_nullable_multi_rg_geoparquet(
         }
         let rg_start = fb.len();
         let n = rows.len();
-        let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) =
-            (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
         let (mut ids, mut colls, mut dts, mut clouds, mut plats, mut reds, mut nirs) = (
             Vec::with_capacity(n),
             Vec::with_capacity(n),
@@ -278,15 +286,51 @@ fn build_nullable_multi_rg_geoparquet(
         }
 
         let mut cols = Vec::new();
-        let push_req_f64 = |fb: &mut ParquetFixtureBuilder, cols: &mut Vec<FixtureChunk>, path: &[&str], vals: &[f64]| {
-            let mn = vals.iter().copied().fold(f64::INFINITY, f64::min).to_le_bytes().to_vec();
-            let mx = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max).to_le_bytes().to_vec();
-            push(fb, cols, PhysicalType::Double, path, req_f64_page(vals), vals.len(), Some(mn), Some(mx), 0);
+        let push_req_f64 = |fb: &mut ParquetFixtureBuilder,
+                            cols: &mut Vec<FixtureChunk>,
+                            path: &[&str],
+                            vals: &[f64]| {
+            let mn = vals
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min)
+                .to_le_bytes()
+                .to_vec();
+            let mx = vals
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max)
+                .to_le_bytes()
+                .to_vec();
+            push(
+                fb,
+                cols,
+                PhysicalType::Double,
+                path,
+                req_f64_page(vals),
+                vals.len(),
+                Some(mn),
+                Some(mx),
+                0,
+            );
         };
-        let push_req_str = |fb: &mut ParquetFixtureBuilder, cols: &mut Vec<FixtureChunk>, path: &[&str], vals: &[&str]| {
+        let push_req_str = |fb: &mut ParquetFixtureBuilder,
+                            cols: &mut Vec<FixtureChunk>,
+                            path: &[&str],
+                            vals: &[&str]| {
             let mn = (*vals.iter().min().unwrap()).as_bytes().to_vec();
             let mx = (*vals.iter().max().unwrap()).as_bytes().to_vec();
-            push(fb, cols, PhysicalType::ByteArray, path, req_str_page(vals), vals.len(), Some(mn), Some(mx), 0);
+            push(
+                fb,
+                cols,
+                PhysicalType::ByteArray,
+                path,
+                req_str_page(vals),
+                vals.len(),
+                Some(mn),
+                Some(mx),
+                0,
+            );
         };
 
         push_req_f64(&mut fb, &mut cols, &["bbox", "xmin"], &xmins);
@@ -302,8 +346,16 @@ fn build_nullable_multi_rg_geoparquet(
             &["datetime"],
             opt_i64_page(&dts),
             dts.len(),
-            dts.iter().flatten().copied().min().map(|v| v.to_le_bytes().to_vec()),
-            dts.iter().flatten().copied().max().map(|v| v.to_le_bytes().to_vec()),
+            dts.iter()
+                .flatten()
+                .copied()
+                .min()
+                .map(|v| v.to_le_bytes().to_vec()),
+            dts.iter()
+                .flatten()
+                .copied()
+                .max()
+                .map(|v| v.to_le_bytes().to_vec()),
             dts.iter().filter(|v| v.is_none()).count() as i64,
         );
         push(
@@ -313,8 +365,18 @@ fn build_nullable_multi_rg_geoparquet(
             &["eo:cloud_cover"],
             opt_f64_page(&clouds),
             clouds.len(),
-            clouds.iter().flatten().copied().reduce(f64::min).map(|v| v.to_le_bytes().to_vec()),
-            clouds.iter().flatten().copied().reduce(f64::max).map(|v| v.to_le_bytes().to_vec()),
+            clouds
+                .iter()
+                .flatten()
+                .copied()
+                .reduce(f64::min)
+                .map(|v| v.to_le_bytes().to_vec()),
+            clouds
+                .iter()
+                .flatten()
+                .copied()
+                .reduce(f64::max)
+                .map(|v| v.to_le_bytes().to_vec()),
             clouds.iter().filter(|v| v.is_none()).count() as i64,
         );
         push(
@@ -324,8 +386,18 @@ fn build_nullable_multi_rg_geoparquet(
             &["platform"],
             opt_str_page(&plats),
             plats.len(),
-            plats.iter().flatten().copied().min().map(|s| s.as_bytes().to_vec()),
-            plats.iter().flatten().copied().max().map(|s| s.as_bytes().to_vec()),
+            plats
+                .iter()
+                .flatten()
+                .copied()
+                .min()
+                .map(|s| s.as_bytes().to_vec()),
+            plats
+                .iter()
+                .flatten()
+                .copied()
+                .max()
+                .map(|s| s.as_bytes().to_vec()),
             plats.iter().filter(|v| v.is_none()).count() as i64,
         );
         push_req_str(&mut fb, &mut cols, &["assets", "red", "href"], &reds);
@@ -482,7 +554,10 @@ fn canonical_three_rg_fixture() -> (Vec<u8>, Vec<(usize, usize)>) {
 async fn open_fixture_catalog(
     bytes: Vec<u8>,
     sort_by_datetime: bool,
-) -> (Arc<RecordingByteStore>, Arc<GeoparquetCatalog<RecordingByteStore>>) {
+) -> (
+    Arc<RecordingByteStore>,
+    Arc<GeoparquetCatalog<RecordingByteStore>>,
+) {
     let store = Arc::new(RecordingByteStore::new());
     let uri = "https://cdn.example/1021/pruning_3rg.parquet";
     store.insert(uri, bytes);
@@ -750,7 +825,10 @@ async fn datetime_pruning_skips_earlier_rg0_and_excludes_null_datetime_in_rg1() 
         !store.touched_span(spans[0]),
         "RG 0 (2023) must be pruned by datetime statistics even when spatially overlapping"
     );
-    assert!(store.touched_span(spans[2]), "RG 2 (Aug-Nov 2024) must be scanned");
+    assert!(
+        store.touched_span(spans[2]),
+        "RG 2 (Aug-Nov 2024) must be scanned"
+    );
     assert_eq!(
         scene_ids(&scenes),
         vec!["rg2_match_newest", "rg2_match_exact_cloud", "rg2_match_mid"]
@@ -771,7 +849,10 @@ async fn scan_limit_reaches_last_row_group_when_sorted_and_stops_early_when_unso
         allow_coverage_pruning: false,
         ..Default::default()
     };
-    let top2 = catalog.query_scenes_3857_async(&q_sorted_top2).await.unwrap();
+    let top2 = catalog
+        .query_scenes_3857_async(&q_sorted_top2)
+        .await
+        .unwrap();
     assert_eq!(
         scene_ids(&top2),
         vec!["rg2_match_newest", "rg2_match_exact_cloud"]
@@ -789,7 +870,10 @@ async fn scan_limit_reaches_last_row_group_when_sorted_and_stops_early_when_unso
         .query_scenes_3857_async(&q_unsorted_lim2)
         .await
         .unwrap();
-    assert_eq!(scene_ids(&first2), vec!["rg1_null_cloud", "rg1_null_datetime"]);
+    assert_eq!(
+        scene_ids(&first2),
+        vec!["rg1_null_cloud", "rg1_null_datetime"]
+    );
 
     // Combined CQL2 filter + scan_limit = 1 + sort_by_datetime = true.
     let q_filtered_top1 = CatalogQuery {
@@ -884,8 +968,14 @@ async fn cql2_unsupported_ops_rejected_and_collection_and_like_semantics_1187() 
         ..Default::default()
     };
     let coll_scenes = catalog.query_scenes_3857_async(&q_coll).await.unwrap();
-    assert!(!store.touched_span(spans[0]), "RG 0 pruned by bbox/collection");
-    assert!(!store.touched_span(spans[2]), "RG 2 pruned by collection stats");
+    assert!(
+        !store.touched_span(spans[0]),
+        "RG 0 pruned by bbox/collection"
+    );
+    assert!(
+        !store.touched_span(spans[2]),
+        "RG 2 pruned by collection stats"
+    );
     assert_eq!(scene_ids(&coll_scenes), vec!["rg1_high_cloud"]);
 
     // Single-char wildcard `_` in LIKE matches sentinel-2a and sentinel-2b, never NULL.

@@ -28,8 +28,14 @@ impl SampleGrid {
         if width == 0 || height == 0 {
             return None;
         }
-        let factor = [5u32, 3, 1].into_iter().find(|f| side.saturating_mul(*f) <= Self::MAX_SIDE)?;
-        Some(Self { cols: width * factor, rows: height * factor, mercator_rows })
+        let factor = [5u32, 3, 1]
+            .into_iter()
+            .find(|f| side.saturating_mul(*f) <= Self::MAX_SIDE)?;
+        Some(Self {
+            cols: width * factor,
+            rows: height * factor,
+            mercator_rows,
+        })
     }
 }
 
@@ -44,10 +50,10 @@ pub struct DecodedWkb {
 }
 
 #[cfg(feature = "parquet")]
-pub use mini_parquet::wkb::WkbDecodeError;
+pub use parqour::wkb::WkbDecodeError;
 
 #[cfg(feature = "parquet")]
-use mini_parquet::wkb::{WkbCoordIter, WkbVisitor, walk_wkb};
+use parqour::wkb::{WkbCoordIter, WkbVisitor, walk_wkb};
 
 #[cfg(feature = "parquet")]
 #[inline]
@@ -104,7 +110,10 @@ impl WkbVisitor for CatalogWkbVisitor<'_> {
         if self.spherical_edges {
             return self.on_linestring(coords);
         }
-        let mut ring = self.current_polygon.as_ref().map(|_| Ring::with_capacity(coords.len()));
+        let mut ring = self
+            .current_polygon
+            .as_ref()
+            .map(|_| Ring::with_capacity(coords.len()));
         for xy in coords {
             extend_envelope(&mut self.env, xy)?;
             if let Some(r) = ring.as_mut() {
@@ -137,7 +146,11 @@ pub(crate) fn walk_catalog_wkb(
         current_polygon: None,
         spherical_edges,
     };
-    let consumed = walk_wkb(wkb, mini_parquet::wkb::WkbValidation::AllowTrailingBytes, &mut visitor)?;
+    let consumed = walk_wkb(
+        wkb,
+        parqour::wkb::WkbValidation::AllowTrailingBytes,
+        &mut visitor,
+    )?;
     if consumed != wkb.len() {
         return Err(WkbDecodeError::Malformed(format!(
             "trailing garbage in WKB geometry payload ({} unexpected byte(s))",
@@ -155,7 +168,10 @@ pub fn decode_wkb_structured(wkb: &[u8]) -> Result<DecodedWkb, WkbDecodeError> {
 }
 
 #[cfg(feature = "parquet")]
-pub(crate) fn decode_wkb_with_edges(wkb: &[u8], spherical: bool) -> Result<DecodedWkb, WkbDecodeError> {
+pub(crate) fn decode_wkb_with_edges(
+    wkb: &[u8],
+    spherical: bool,
+) -> Result<DecodedWkb, WkbDecodeError> {
     let mut polygons = Vec::new();
     let envelope = walk_catalog_wkb(wkb, (!spherical).then_some(&mut polygons), spherical)?;
     Ok(DecodedWkb { envelope, polygons })
@@ -188,7 +204,7 @@ pub fn polygons_from_wkb(wkb: &[u8]) -> Option<Vec<Polygon>> {
 /// - `Err(reason)` for malformed, truncated, unsupported, or trailing-garbage WKB payloads.
 #[cfg(feature = "parquet")]
 pub fn wkb_envelope(wkb: &[u8]) -> Result<Option<[f64; 4]>, String> {
-    mini_parquet::wkb::wkb_summary(wkb)
+    parqour::wkb::wkb_summary(wkb)
         .map(|s| s.bounds.map(|b| [b.xmin, b.ymin, b.xmax, b.ymax]))
         .map_err(|e| e.to_string())
 }
@@ -214,19 +230,30 @@ impl Coverage {
     /// `None` when the area holds no sample: it is empty, or thinner than the grid.
     pub fn new(area: &[Polygon], grid: SampleGrid) -> Option<Self> {
         let points = || area.iter().flatten().flatten();
-        let fold = |f: fn(f64, f64) -> f64, pick: fn(&[f64; 2]) -> f64, start: f64| points().map(pick).fold(start, f);
+        let fold = |f: fn(f64, f64) -> f64, pick: fn(&[f64; 2]) -> f64, start: f64| {
+            points().map(pick).fold(start, f)
+        };
         let west = fold(f64::min, |p| p[0], f64::INFINITY);
         let east = fold(f64::max, |p| p[0], f64::NEG_INFINITY);
         let south = fold(f64::min, |p| p[1], f64::INFINITY);
         let north = fold(f64::max, |p| p[1], f64::NEG_INFINITY);
         let (cols, rows) = (grid.cols as usize, grid.rows as usize);
-        let sized = cols > 0 && rows > 0 && grid.cols <= SampleGrid::MAX_SIDE && grid.rows <= SampleGrid::MAX_SIDE;
+        let sized = cols > 0
+            && rows > 0
+            && grid.cols <= SampleGrid::MAX_SIDE
+            && grid.rows <= SampleGrid::MAX_SIDE;
         // An empty area leaves the bounds infinite, and the comparisons false.
-        let bounded = east > west && north > south && [west, east, south, north].iter().all(|v| v.is_finite());
+        let bounded = east > west
+            && north > south
+            && [west, east, south, north].iter().all(|v| v.is_finite());
         if !(sized && bounded) {
             return None;
         }
-        let mercator_y = |lat: f64| (std::f64::consts::FRAC_PI_4 + lat.to_radians() / 2.0).tan().ln();
+        let mercator_y = |lat: f64| {
+            (std::f64::consts::FRAC_PI_4 + lat.to_radians() / 2.0)
+                .tan()
+                .ln()
+        };
         let (top, bottom) = (mercator_y(north), mercator_y(south));
         let row_lat: Vec<f64> = if grid.mercator_rows && top.is_finite() && bottom.is_finite() {
             (0..rows)
@@ -236,7 +263,9 @@ impl Coverage {
                 })
                 .collect()
         } else {
-            (0..rows).map(|r| north - (r as f64 + 0.5) * (north - south) / rows as f64).collect()
+            (0..rows)
+                .map(|r| north - (r as f64 + 0.5) * (north - south) / rows as f64)
+                .collect()
         };
         let words_per_row = cols.div_ceil(64);
         let mut this = Self {
@@ -304,7 +333,11 @@ impl Coverage {
             }
             let first = self.row_lat.partition_point(|lat| *lat >= top);
             let end = self.row_lat.partition_point(|lat| *lat >= bottom);
-            let column = |x: f64| ((x - self.west) / self.dx - 0.5).ceil().clamp(0.0, self.cols as f64) as usize;
+            let column = |x: f64| {
+                ((x - self.west) / self.dx - 0.5)
+                    .ceil()
+                    .clamp(0.0, self.cols as f64) as usize
+            };
             let (from, to) = (column(left), column(right));
             if from >= to {
                 continue;
@@ -312,7 +345,11 @@ impl Coverage {
             let words = from / 64..(to - 1) / 64 + 1;
             for row in first..end.min(rows) {
                 let base = row * self.words_per_row;
-                if only_open && self.open[base + words.start..base + words.end].iter().all(|w| *w == 0) {
+                if only_open
+                    && self.open[base + words.start..base + words.end]
+                        .iter()
+                        .all(|w| *w == 0)
+                {
                     continue;
                 }
                 let lat = self.row_lat[row];
@@ -320,7 +357,8 @@ impl Coverage {
                 for ring in polygon {
                     for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
                         if (a[1] <= lat) != (b[1] <= lat) {
-                            self.crossings.push(a[0] + (lat - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
+                            self.crossings
+                                .push(a[0] + (lat - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
                         }
                     }
                 }
@@ -365,11 +403,15 @@ fn set_bits(row: &mut [u64], from: usize, to: usize) {
 /// One ring that is the box itself: four corners, sides along the axes.
 fn is_box(area: &[Polygon], [west, south, east, north]: [f64; 4]) -> bool {
     let [polygon] = area else { return false };
-    let [ring] = polygon.as_slice() else { return false };
+    let [ring] = polygon.as_slice() else {
+        return false;
+    };
     let closed = ring.len() == 5 && ring.first() == ring.last();
     let corners = if closed { &ring[..4] } else { ring.as_slice() };
     corners.len() == 4
-        && corners.iter().all(|p| (p[0] == west || p[0] == east) && (p[1] == south || p[1] == north))
+        && corners
+            .iter()
+            .all(|p| (p[0] == west || p[0] == east) && (p[1] == south || p[1] == north))
         && (0..4).all(|i| (0..i).all(|j| corners[i] != corners[j]))
         && (0..4).all(|i| {
             let (a, b) = (corners[i], corners[(i + 1) % 4]);

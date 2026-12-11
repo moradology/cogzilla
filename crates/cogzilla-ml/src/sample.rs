@@ -9,7 +9,8 @@ use cogzilla_tiler::cql2::{Cql2Filter, RowValue};
 use cogzilla_tiler::is_geoparquet_path;
 use cogzilla_tiler::{
     Affine2D, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel, DatasetReader,
-    GeoBox, LonSpan, SceneExtent, TilerContext, auto_utm_epsg, burn_zones_to_grid, query_geoparquet_extents,
+    GeoBox, LonSpan, SceneExtent, TilerContext, auto_utm_epsg, burn_zones_to_grid,
+    query_geoparquet_extents,
 };
 
 use crate::MlError;
@@ -100,14 +101,19 @@ where
     let explicit = cfg.bbox.map(canonical_bbox).transpose()?;
     let mut aoi_union = explicit;
     let aoi = if let Some(uri) = &cfg.aoi {
-        let (features, crs) = load_wgs84_zones(store.clone(), uri, explicit.map(catalog_envelope)).await?;
+        let (features, crs) =
+            load_wgs84_zones(store.clone(), uri, explicit.map(catalog_envelope)).await?;
         let mut indexed = Vec::new();
         for feature in features {
             if let Some(bb) = feature.geometry.bbox() {
                 indexed.push((bbox_to_wgs84(&crs, bb)?, feature));
             }
         }
-        aoi_union = union_bbox(cfg.bbox.into_iter().chain(indexed.iter().map(|(bb, _)| *bb)))?;
+        aoi_union = union_bbox(
+            cfg.bbox
+                .into_iter()
+                .chain(indexed.iter().map(|(bb, _)| *bb)),
+        )?;
         Some((indexed, crs))
     } else {
         None
@@ -115,8 +121,13 @@ where
 
     // 2. Discover scenes from GeoParquet catalog or single COG URI.
     let scenes = if is_geoparquet_path(&cfg.catalog) {
-        query_geoparquet_extents(&store, &cfg.catalog, aoi_union.map(catalog_envelope), parsed_cql2.as_ref())
-            .await?
+        query_geoparquet_extents(
+            &store,
+            &cfg.catalog,
+            aoi_union.map(catalog_envelope),
+            parsed_cql2.as_ref(),
+        )
+        .await?
     } else {
         let ctx = Arc::new(TilerContext::new(store.clone(), 16 * 1024 * 1024));
         let reader = CogReader::open(ctx, &cfg.catalog).await?;
@@ -146,7 +157,11 @@ where
         }
     };
 
-    if scenes.is_empty() || aoi.as_ref().is_some_and(|(features, _)| features.is_empty()) {
+    if scenes.is_empty()
+        || aoi
+            .as_ref()
+            .is_some_and(|(features, _)| features.is_empty())
+    {
         if let Some(ref out_path) = cfg.out {
             write_manifest(out_path, &[])?;
         }
@@ -164,7 +179,14 @@ where
     let target_crs = CrsModel::from_epsg(u32::from(epsg))?;
 
     let label_data = if let Some(uri) = &cfg.labels {
-        Some(load_wgs84_zones(store.clone(), uri, Some(catalog_envelope((span, south, north)))).await?)
+        Some(
+            load_wgs84_zones(
+                store.clone(),
+                uri,
+                Some(catalog_envelope((span, south, north))),
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -211,7 +233,9 @@ where
             }
 
             // Optional positive-fraction gate via `burn_zones_to_grid`.
-            if let (Some((lbl_feats, lbl_crs)), Some(min_pos)) = (&label_data, cfg.min_positive_fraction) {
+            if let (Some((lbl_feats, lbl_crs)), Some(min_pos)) =
+                (&label_data, cfg.min_positive_fraction)
+            {
                 let burned = burn_zones_to_grid(
                     &gbox.crs,
                     gbox.affine,
@@ -314,7 +338,9 @@ fn canonical_bbox(bb: [f64; 4]) -> Result<(LonSpan, f64, f64), MlError> {
         .ok_or_else(|| MlError::InvalidArgument(format!("non-finite WGS84 bounds {bb:?}")))
 }
 
-fn union_bbox(boxes: impl Iterator<Item = [f64; 4]>) -> Result<Option<(LonSpan, f64, f64)>, MlError> {
+fn union_bbox(
+    boxes: impl Iterator<Item = [f64; 4]>,
+) -> Result<Option<(LonSpan, f64, f64)>, MlError> {
     let (mut south, mut north) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut spans = Vec::new();
     for bb in boxes {
@@ -329,7 +355,9 @@ fn union_bbox(boxes: impl Iterator<Item = [f64; 4]>) -> Result<Option<(LonSpan, 
 // A linear index needs one ordinary envelope even when the sampling grid is split.
 fn catalog_envelope((span, s, n): (LonSpan, f64, f64)) -> [f64; 4] {
     let mut parts = span.parts();
-    let (w, e) = parts.next().expect("a longitude span has at least one part");
+    let (w, e) = parts
+        .next()
+        .expect("a longitude span has at least one part");
     [w, s, parts.next().map_or(e, |p| p.1), n]
 }
 
@@ -338,7 +366,11 @@ fn snapped_origins(bb: [f64; 4], cfg: &SampleConfig) -> impl Iterator<Item = (i6
     let left = (bb[0] / res).floor() as i64;
     let top = (bb[3] / res).ceil() as i64;
     let offsets = |span: i64| {
-        let end = if span <= i64::from(cfg.patch_size) { 1 } else { span };
+        let end = if span <= i64::from(cfg.patch_size) {
+            1
+        } else {
+            span
+        };
         (0..end).step_by(cfg.stride as usize)
     };
     let cols = offsets((bb[2] / res).ceil() as i64 - left);
@@ -363,7 +395,11 @@ fn intersects_aoi(
                 1,
                 std::slice::from_ref(feature),
                 crs,
-                BurnMode::Constant { fill_value: 1, background: 0, all_touched: true },
+                BurnMode::Constant {
+                    fill_value: 1,
+                    background: 0,
+                    all_touched: true,
+                },
             )?;
             if matches!(burned, BurnedLabels::I32 { data, .. } if data[0] == 1) {
                 return Ok(true);
@@ -379,7 +415,10 @@ fn stratified_sample(candidates: Vec<Candidate>, cap: usize, seed: u64) -> Vec<C
     let total = candidates.len() as u128;
     let mut strata = BTreeMap::<_, Vec<_>>::new();
     for candidate in candidates {
-        strata.entry(candidate.1.scene_ids[0].clone()).or_default().push(candidate);
+        strata
+            .entry(candidate.1.scene_ids[0].clone())
+            .or_default()
+            .push(candidate);
     }
     // Largest remainders apportion exactly cap slots, even for small strata.
     let mut groups: Vec<_> = strata

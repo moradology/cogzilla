@@ -2,12 +2,12 @@ use super::test_parquet_builder::{
     GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
 };
 use super::*;
-use cogzilla_io::MemoryByteStore;
-use mini_parquet::CompressionCodec;
 use crate::parquet_fixture::writer::{
     GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
     write_geoparquet,
 };
+use cogzilla_io::MemoryByteStore;
+use parqour::CompressionCodec;
 
 fn point_row(x: f64, y: f64) -> RowSpec {
     RowSpec {
@@ -41,10 +41,9 @@ async fn geoparquet_parses_custom_primary_column_name() {
     let store = MemoryByteStore::new();
     store.insert("mem://custom_primary.parquet", bytes);
 
-    let src =
-        GeoparquetZoneSource::open_with_store(store, "mem://custom_primary.parquet", 0)
-            .await
-            .unwrap();
+    let src = GeoparquetZoneSource::open_with_store(store, "mem://custom_primary.parquet", 0)
+        .await
+        .unwrap();
     assert_eq!(src.geo_metadata().unwrap().primary_column(), "geom");
     let mut stream = src.prepare_query(None, None, None, 10).await.unwrap();
     let batch = stream.next_batch().await.unwrap().unwrap();
@@ -96,8 +95,8 @@ async fn geoparquet_extracts_declared_epsg_crs() {
     let geo = GeoParquetSpec::default()
         .with_geometry_types(["Point"])
         .without_bbox_column()
-        .with_crs(mini_parquet::geoparquet::GeoCrsState::Declared(
-            mini_parquet::geoparquet::GeoCrs::from_json(&serde_json::json!({
+        .with_crs(parqour::geoparquet::GeoCrsState::Declared(
+            parqour::geoparquet::GeoCrs::from_json(&serde_json::json!({
                 "type": "ProjectedCRS",
                 "name": "WGS 84 / UTM zone 33N",
                 "id": { "authority": "EPSG", "code": 32633 }

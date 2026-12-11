@@ -1,6 +1,6 @@
 //! Minimal Thrift Parquet fixture builder for hand-crafted (including hostile) files.
 
-use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
 use super::thrift::{CompactType, CompactWriter};
 
@@ -10,15 +10,21 @@ const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixtureLogicalType {
     None,
-    Integer { bit_width: u8, is_signed: bool },
+    Integer {
+        bit_width: u8,
+        is_signed: bool,
+    },
     Json,
     Uuid,
     Date,
     Timestamp {
         is_adjusted_to_utc: bool,
-        unit: mini_parquet::TimeUnit,
+        unit: parqour::TimeUnit,
     },
-    Decimal { precision: i32, scale: i32 },
+    Decimal {
+        precision: i32,
+        scale: i32,
+    },
 }
 
 /// Schema element descriptor for [`ParquetFixtureBuilder`].
@@ -393,8 +399,8 @@ impl ParquetFixtureBuilder {
                             fmd.write_field_hdr(&mut ts, 2, CompactType::Struct);
                             let mut u = 0i16;
                             let unit_field = match unit {
-                                mini_parquet::TimeUnit::Millis => 1,
-                                mini_parquet::TimeUnit::Micros => 2,
+                                parqour::TimeUnit::Millis => 1,
+                                parqour::TimeUnit::Micros => 2,
                                 _ => 3,
                             };
                             fmd.write_field_hdr(&mut u, unit_field, CompactType::Struct);

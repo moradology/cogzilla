@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
-use cogzilla_tiler::env_truthy;
-use cogzilla_tiler::{ByteBudget, CogStore, EvictTarget, OpenedCog};
 use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::TilerContext;
+use cogzilla_tiler::env_truthy;
+use cogzilla_tiler::{ByteBudget, CogStore, EvictTarget, OpenedCog};
 use dashmap::DashMap;
 
 pub use cogzilla_tiler::cog::{
@@ -18,13 +18,12 @@ pub use cogzilla_tiler::cog::{
 };
 pub use cogzilla_tiler::{RenderStyle, asset_fetch_error, tolerate_asset_failure};
 
-use cogzilla_tiler::{MosaicJsonCatalog, SceneCatalog};
 use crate::tile_cache::TileCache;
 use cogzilla_tiler::TilerError;
+use cogzilla_tiler::{MosaicJsonCatalog, SceneCatalog};
 
 /// The most scenes of a mosaic that are read at once.
 pub const MOSAIC_SCENES_AHEAD: usize = cogzilla_tiler::MOSAIC_SCENES_AHEAD;
-
 
 /// Shared startup configuration for `cogzilla-server` and `cogzilla-lambda`.
 /// `Default` is an all-empty configuration for struct-update syntax
@@ -227,7 +226,9 @@ impl<V> EvictTarget for BoundedDocCache<V> {
 
     fn remove_if_cold(&self, key: &String, expected_stamp: u64) -> Option<u64> {
         self.entries
-            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
+            .remove_if(key, |_, v| {
+                v.last_used.load(Ordering::Relaxed) == expected_stamp
+            })
             .map(|(_, v)| v.bytes)
     }
 
@@ -297,7 +298,11 @@ impl JsonCatalogCacheEntry {
                 validator: remote_validator,
             },
         };
-        Self { catalog, validator, cache_epoch }
+        Self {
+            catalog,
+            validator,
+            cache_epoch,
+        }
     }
 }
 
@@ -319,16 +324,13 @@ fn parse_json_catalog_bytes(
 ) -> Result<Arc<dyn SceneCatalog>, cogzilla_tiler::CatalogError> {
     let decoded_buf: Vec<u8>;
     let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        decoded_buf =
-            cogzilla_tiler::decompress_gzip_limited(bytes, MAX_NAMED_JSON_CATALOG_BYTES)?;
+        decoded_buf = cogzilla_tiler::decompress_gzip_limited(bytes, MAX_NAMED_JSON_CATALOG_BYTES)?;
         &decoded_buf
     } else {
         bytes
     };
     let raw = std::str::from_utf8(json_bytes).map_err(|e| {
-        cogzilla_tiler::CatalogError::InvalidJson(format!(
-            "catalog {uri} is not valid UTF-8: {e}"
-        ))
+        cogzilla_tiler::CatalogError::InvalidJson(format!("catalog {uri} is not valid UTF-8: {e}"))
     })?;
     cogzilla_tiler::load_catalog_json_str_for_uri(raw, uri)
 }
@@ -447,9 +449,7 @@ impl HttpTelemetry {
     fn new() -> Self {
         Self {
             handler: std::array::from_fn(|_| {
-                std::array::from_fn(|_| {
-                    cogzilla_tiler::telemetry::AtomicHistogram::new()
-                })
+                std::array::from_fn(|_| cogzilla_tiler::telemetry::AtomicHistogram::new())
             }),
             probe: cogzilla_tiler::telemetry::AtomicHistogram::new(),
             compression_denials: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -509,7 +509,8 @@ pub struct TileEngine {
     scenes: DashMap<String, Vec<Arc<OpenedCog>>, ahash::RandomState>,
     catalogs: DashMap<String, CatalogEntry, ahash::RandomState>,
     custom_colormaps: DashMap<String, cogzilla_tiler::CustomColormapLookup, ahash::RandomState>,
-    custom_algorithms: DashMap<String, Arc<dyn cogzilla_tiler::CustomAlgorithm>, ahash::RandomState>,
+    custom_algorithms:
+        DashMap<String, Arc<dyn cogzilla_tiler::CustomAlgorithm>, ahash::RandomState>,
     custom_datasets: DashMap<String, cogzilla_tiler::DynDatasetReader, ahash::RandomState>,
     catalog_generation: AtomicU64,
     json_catalog_cache_epoch: AtomicU64,
@@ -552,11 +553,23 @@ impl std::fmt::Debug for TileEngine {
             .field("custom_datasets", &self.custom_datasets.len())
             .field("startup_mosaics", &startup_mosaics)
             .field("registered_mosaic_bytes", &self.registered_mosaic_bytes())
-            .field("max_registered_mosaic_bytes", &self.max_registered_mosaic_bytes)
-            .field("allow_overwrite_startup_mosaics", &self.allow_overwrite_startup_mosaics)
-            .field("allow_public_search_register", &self.allow_public_search_register)
+            .field(
+                "max_registered_mosaic_bytes",
+                &self.max_registered_mosaic_bytes,
+            )
+            .field(
+                "allow_overwrite_startup_mosaics",
+                &self.allow_overwrite_startup_mosaics,
+            )
+            .field(
+                "allow_public_search_register",
+                &self.allow_public_search_register,
+            )
             .field("max_search_register_bytes", &self.max_search_register_bytes)
-            .field("admin_token", &self.admin_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "admin_token",
+                &self.admin_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("tile_cache", &self.tile_cache)
             .field("aimd", &self.aimd)
             .field("gpu_enabled", &self.gpu.is_some())
@@ -575,7 +588,9 @@ impl TileEngine {
 
     /// Test engine whose tiler uses `grids` for datum and geoid grids (#789).
     #[cfg(test)]
-    pub(crate) fn with_shift_grids_for_test(grids: Arc<cogzilla_tiler::shift_grid::ShiftGridRegistry>) -> Self {
+    pub(crate) fn with_shift_grids_for_test(
+        grids: Arc<cogzilla_tiler::shift_grid::ShiftGridRegistry>,
+    ) -> Self {
         let store = Arc::new(CogStore::new(1 << 20));
         let tiler = TilerContext::from_cog_store((*store).clone()).with_shift_grids(grids);
         Self::with_tiler(store, tiler, 1 << 20)
@@ -747,15 +762,14 @@ impl TileEngine {
     }
 
     /// Look up a registered custom algorithm by name (case-insensitive).
-    pub fn custom_algorithm(
-        &self,
-        name: &str,
-    ) -> Option<Arc<dyn cogzilla_tiler::CustomAlgorithm>> {
+    pub fn custom_algorithm(&self, name: &str) -> Option<Arc<dyn cogzilla_tiler::CustomAlgorithm>> {
         if self.custom_algorithms.is_empty() {
             return None;
         }
         let key = name.trim().to_ascii_lowercase();
-        self.custom_algorithms.get(&key).map(|r| Arc::clone(r.value()))
+        self.custom_algorithms
+            .get(&key)
+            .map(|r| Arc::clone(r.value()))
     }
 
     /// Sorted list of registered custom algorithm names.
@@ -818,7 +832,9 @@ impl TileEngine {
         if self.custom_datasets.is_empty() {
             return None;
         }
-        self.custom_datasets.get(name).map(|r| Arc::clone(r.value()))
+        self.custom_datasets
+            .get(name)
+            .map(|r| Arc::clone(r.value()))
     }
 
     /// Sorted list of registered custom dataset names.
@@ -890,9 +906,11 @@ impl TileEngine {
             geoparquet_cache: cogzilla_tiler::BoundedGeoparquetCache::default(),
             metatiles: match env_u64_positive("COGZILLA_DYNAMIC_METATILE_MS", 0) {
                 0 => None,
-                ms => Some(Arc::new(cogzilla_tiler::metatile::DynamicMetatileScheduler::new(
-                    std::time::Duration::from_millis(ms.min(100)),
-                ))),
+                ms => Some(Arc::new(
+                    cogzilla_tiler::metatile::DynamicMetatileScheduler::new(
+                        std::time::Duration::from_millis(ms.min(100)),
+                    ),
+                )),
             },
             tile_cache: Arc::new(TileCache::new(tile_cache_max_bytes)),
             auto_rescale_cache,
@@ -1072,9 +1090,7 @@ impl TileEngine {
             cfg.zarr_cache_mb,
             cfg.pmtiles_cache_mb,
         );
-        let working_mem = Arc::new(cogzilla_tiler::WorkingMemoryBudget::new(
-            working_mem_bytes,
-        ));
+        let working_mem = Arc::new(cogzilla_tiler::WorkingMemoryBudget::new(working_mem_bytes));
         if working_mem.is_unlimited() {
             tracing::info!("transient working-memory budget disabled (unlimited)");
         } else {
@@ -1198,7 +1214,11 @@ impl TileEngine {
                 let uri_refs: Vec<&str> = sources.iter().map(|s| s.uri.as_str()).collect();
                 self.tile_cache.evict_uris(&uri_refs);
                 self.auto_rescale_cache.evict_uris(&uri_refs);
-                let source_ids: Vec<u64> = sources.iter().map(|s| s.source_id).filter(|id| *id != 0).collect();
+                let source_ids: Vec<u64> = sources
+                    .iter()
+                    .map(|s| s.source_id)
+                    .filter(|id| *id != 0)
+                    .collect();
                 self.auto_rescale_cache.evict_sources(&source_ids);
                 for src in &sources {
                     self.tiler.evict_cog_uri(&src.uri, src.dataset_id);
@@ -1280,15 +1300,14 @@ impl TileEngine {
             .fetch_uri_bytes_conditional(&uri, MAX_NAMED_JSON_CATALOG_BYTES, None)
             .await?;
         let (bytes, remote_validator) = match fetched {
-            cogzilla_tiler::ConditionalBytes::Modified { bytes, validator } => {
-                (bytes, validator)
-            }
+            cogzilla_tiler::ConditionalBytes::Modified { bytes, validator } => (bytes, validator),
             cogzilla_tiler::ConditionalBytes::NotModified => {
                 unreachable!("unconditional fetch cannot return 304 Not Modified")
             }
         };
         let cat = parse_json_catalog_bytes(&bytes, &uri)?;
-        let entry = JsonCatalogCacheEntry::new(Arc::clone(&cat), pre_stamp, remote_validator, cache_epoch);
+        let entry =
+            JsonCatalogCacheEntry::new(Arc::clone(&cat), pre_stamp, remote_validator, cache_epoch);
         self.register_startup_catalog_inner(
             name.into(),
             Arc::clone(&cat),
@@ -1361,7 +1380,13 @@ impl TileEngine {
         catalog: Arc<dyn SceneCatalog>,
         approx_bytes: u64,
     ) -> Result<bool, RegisterCatalogError> {
-        self.register_dynamic_catalog_with_dtype(name, catalog, approx_bytes, Some((url, opts)), None)
+        self.register_dynamic_catalog_with_dtype(
+            name,
+            catalog,
+            approx_bytes,
+            Some((url, opts)),
+            None,
+        )
     }
 
     pub(crate) fn register_dynamic_catalog_with_dtype(
@@ -1369,10 +1394,7 @@ impl TileEngine {
         name: String,
         catalog: Arc<dyn SceneCatalog>,
         approx_bytes: u64,
-        geoparquet_source: Option<(
-            String,
-            cogzilla_tiler::GeoparquetOptions,
-        )>,
+        geoparquet_source: Option<(String, cogzilla_tiler::GeoparquetOptions)>,
         output_dtype: Option<cogzilla_tiler::SampleType>,
     ) -> Result<bool, RegisterCatalogError> {
         let displaced = {
@@ -1380,7 +1402,10 @@ impl TileEngine {
                 .catalog_registry_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let existing = self.catalogs.get(&name).map(|e| (e.is_startup, e.dynamic_bytes));
+            let existing = self
+                .catalogs
+                .get(&name)
+                .map(|e| (e.is_startup, e.dynamic_bytes));
             if existing.is_some_and(|(is_startup, _)| is_startup)
                 && !self.allow_overwrite_startup_mosaics
             {
@@ -1412,8 +1437,8 @@ impl TileEngine {
                 });
             }
             let is_startup = existing.is_some_and(|(s, _)| s);
-            let source = geoparquet_source
-                .map(|(url, opts)| NamedCatalogSource::Geoparquet { url, opts });
+            let source =
+                geoparquet_source.map(|(url, opts)| NamedCatalogSource::Geoparquet { url, opts });
             let generation = self.next_catalog_generation();
             let prev = self.catalogs.insert(
                 name,
@@ -1476,17 +1501,25 @@ impl TileEngine {
         &self,
         name: &str,
     ) -> Result<Option<Arc<dyn SceneCatalog>>, TilerError> {
-        Ok(self.resolve_catalog_with_dtype(name).await?.map(|(catalog, _)| catalog))
+        Ok(self
+            .resolve_catalog_with_dtype(name)
+            .await?
+            .map(|(catalog, _)| catalog))
     }
 
     pub(crate) async fn resolve_catalog_with_dtype(
         &self,
         name: &str,
-    ) -> Result<Option<(Arc<dyn SceneCatalog>, Option<cogzilla_tiler::SampleType>)>, TilerError> {
-        let entry = self
-            .catalogs
-            .get(name)
-            .map(|e| (Arc::clone(&e.catalog), e.source.clone(), e.generation, e.output_dtype));
+    ) -> Result<Option<(Arc<dyn SceneCatalog>, Option<cogzilla_tiler::SampleType>)>, TilerError>
+    {
+        let entry = self.catalogs.get(name).map(|e| {
+            (
+                Arc::clone(&e.catalog),
+                e.source.clone(),
+                e.generation,
+                e.output_dtype,
+            )
+        });
         let Some((catalog, source, generation, output_dtype)) = entry else {
             return Ok(None);
         };
@@ -1506,7 +1539,8 @@ impl TileEngine {
                 cat
             }
             Some(NamedCatalogSource::Json { uri, cached }) => {
-                self.resolve_json_catalog_cached(name, &uri, &cached, generation).await?
+                self.resolve_json_catalog_cached(name, &uri, &cached, generation)
+                    .await?
             }
             None => catalog,
         };
@@ -1578,7 +1612,12 @@ impl TileEngine {
             }
             cogzilla_tiler::ConditionalBytes::Modified { bytes, validator } => {
                 let new_cat = parse_json_catalog_bytes(&bytes, uri)?;
-                *guard = JsonCatalogCacheEntry::new(Arc::clone(&new_cat), pre_stamp, validator, cur_epoch);
+                *guard = JsonCatalogCacheEntry::new(
+                    Arc::clone(&new_cat),
+                    pre_stamp,
+                    validator,
+                    cur_epoch,
+                );
                 self.publish_refreshed_catalog(name, expected_generation, &new_cat);
                 Ok(new_cat)
             }
@@ -1636,7 +1675,8 @@ impl TileEngine {
         // Hold the scene entry across publication so freshness checks see one registration.
         let mut scene = self.scenes.entry(name_str).or_default();
         for (i, cog) in cogs.iter().enumerate() {
-            self.store.register_opened_local(format!("{}__band{i}", scene.key()), cog);
+            self.store
+                .register_opened_local(format!("{}__band{i}", scene.key()), cog);
         }
         *scene = cogs.clone();
         Ok(cogs)
@@ -1683,19 +1723,29 @@ mod tests;
 
 /// Datum and geoid grid sources from boot config (#789). The network store exists only when
 /// `proj_network` is on, so with it off no grid request can be made.
-fn load_proj_grids(cfg: &EngineBootConfig) -> (cogzilla_tiler::shift_grid::ShiftGridRegistry, Vec<String>) {
+fn load_proj_grids(
+    cfg: &EngineBootConfig,
+) -> (cogzilla_tiler::shift_grid::ShiftGridRegistry, Vec<String>) {
     use cogzilla_tiler::shift_grid::{GridSources, ProjGridStore, RemoteGtg, ShiftGridRegistry};
     let mut errors = Vec::new();
     let network = if cfg.proj_network {
         let store = match cfg.proj_network_url.as_deref() {
-            Some(url) => ProjGridStore::with_base(url).map_err(|e| errors.push(e.to_string())).ok(),
-            None => ProjGridStore::cdn().map_err(|e| errors.push(e.to_string())).ok(),
+            Some(url) => ProjGridStore::with_base(url)
+                .map_err(|e| errors.push(e.to_string()))
+                .ok(),
+            None => ProjGridStore::cdn()
+                .map_err(|e| errors.push(e.to_string()))
+                .ok(),
         };
         store.map(|s| Arc::new(RemoteGtg::new(s)))
     } else {
         None
     };
-    let sources = GridSources { proj_data: cfg.proj_data_dir.clone(), network, strict: cfg.proj_strict_grids };
+    let sources = GridSources {
+        proj_data: cfg.proj_data_dir.clone(),
+        network,
+        strict: cfg.proj_strict_grids,
+    };
     let (reg, more) = ShiftGridRegistry::load_with(sources, &cfg.datum_grids);
     errors.extend(more);
     (reg, errors)

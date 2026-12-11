@@ -3,12 +3,12 @@
 
 use std::path::Path;
 
-use mini_parquet::writer::{
-    Column, ColumnData, GeoParquetSpec, Values, WriterOptions, encode_wkb_bbox_polygon,
-    write_geoparquet,
+use crate::geoparquet_writer::{
+    Column, ColumnData, GeoParquetSpec, Values, WriterOptions, write_geoparquet,
 };
-use mini_parquet::{DecodeOptions, ParquetFile, Unbounded};
 use cogzilla_tiler::{Affine2D, CrsModel, GeoBox};
+use parqour::wkb::encode_wkb_bbox_polygon;
+use parqour::{DecodeOptions, ParquetFile, Unbounded};
 use serde::{Deserialize, Serialize};
 
 use crate::MlError;
@@ -35,8 +35,9 @@ pub struct ManifestPatch {
 impl ManifestPatch {
     /// Reconstruct the validated [`GeoBox`] for this patch.
     pub fn to_geobox(&self) -> Result<GeoBox, MlError> {
-        let crs = CrsModel::from_epsg(u32::from(self.epsg))
-            .map_err(|e| MlError::InvalidArgument(format!("unsupported EPSG:{}: {e}", self.epsg)))?;
+        let crs = CrsModel::from_epsg(u32::from(self.epsg)).map_err(|e| {
+            MlError::InvalidArgument(format!("unsupported EPSG:{}: {e}", self.epsg))
+        })?;
         let affine = Affine2D {
             a: self.affine[0],
             b: self.affine[1],
@@ -113,7 +114,12 @@ pub fn encode_manifest_geoparquet(patches: &[ManifestPatch]) -> Result<Vec<u8>, 
     let mut scene_ids = Vec::with_capacity(patches.len());
     let mut timestamps = Vec::with_capacity(patches.len());
 
-    let mut global_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut global_bbox = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
 
     for p in patches {
         let w = i32::try_from(p.width).map_err(|_| {
@@ -161,7 +167,7 @@ pub fn encode_manifest_geoparquet(patches: &[ManifestPatch]) -> Result<Vec<u8>, 
         geo = geo.with_bbox(global_bbox);
     }
 
-    write_geoparquet(&cols, &geo, &WriterOptions::default()).map_err(MlError::Parquet)
+    write_geoparquet(&cols, &geo, &WriterOptions::default())
 }
 
 /// Read a manifest from `.parquet` (GeoParquet v1.1) or `.jsonl`.
@@ -179,7 +185,10 @@ pub fn load_manifest(path: &Path) -> Result<Vec<ManifestPatch>, MlError> {
                 continue;
             }
             let p: ManifestPatch = serde_json::from_str(trimmed).map_err(|e| {
-                MlError::InvalidArgument(format!("invalid JSONL manifest line {}: {e}", line_no + 1))
+                MlError::InvalidArgument(format!(
+                    "invalid JSONL manifest line {}: {e}",
+                    line_no + 1
+                ))
             })?;
             validate_manifest_patch(&p, line_no)?;
             patches.push(p);
@@ -278,9 +287,16 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
 
     let mut want_leaves = vec![leaf_pid, leaf_epsg, leaf_affine, leaf_w, leaf_h];
     want_leaves.extend(
-        [leaf_xmin, leaf_ymin, leaf_xmax, leaf_ymax, leaf_scenes, leaf_ts]
-            .into_iter()
-            .flatten(),
+        [
+            leaf_xmin,
+            leaf_ymin,
+            leaf_xmax,
+            leaf_ymax,
+            leaf_scenes,
+            leaf_ts,
+        ]
+        .into_iter()
+        .flatten(),
     );
 
     for (rg_idx, rg) in meta.row_groups().iter().enumerate() {
@@ -407,17 +423,35 @@ pub(crate) struct TempFileGuard<'a> {
 
 impl<'a> TempFileGuard<'a> {
     // Bind the guard before the file so the file closes before cleanup on error.
-    pub(crate) fn sibling(target: &'a Path, suffix: &str) -> std::io::Result<(Self, std::fs::File)> {
+    pub(crate) fn sibling(
+        target: &'a Path,
+        suffix: &str,
+    ) -> std::io::Result<(Self, std::fs::File)> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let mut retries = 8;
         loop {
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("part");
-            let path = target.with_extension(format!("{ext}.{suffix}.{}.{seq}", std::process::id()));
+            let ext = target
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("part");
+            let path =
+                target.with_extension(format!("{ext}.{suffix}.{}.{seq}", std::process::id()));
             match std::fs::File::create_new(&path) {
-                Ok(file) => return Ok((Self { path, target, committed: false }, file)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => retries -= 1,
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            path,
+                            target,
+                            committed: false,
+                        },
+                        file,
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => {
+                    retries -= 1
+                }
                 Err(e) => return Err(e),
             }
         }

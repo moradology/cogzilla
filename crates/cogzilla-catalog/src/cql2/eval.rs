@@ -4,13 +4,15 @@
 use std::collections::BTreeSet;
 
 #[cfg(feature = "parquet")]
-use mini_parquet::{ColumnOrder, ColumnStats, FileMetaData, LeafColumn, PhysicalType, RowGroupMetaData, TimeUnit};
+use parqour::{
+    ColumnOrder, ColumnStats, FileMetaData, LeafColumn, PhysicalType, RowGroupMetaData, TimeUnit,
+};
 use serde_json::Value;
 
-use crate::CatalogError;
-use crate::datetime::{DatetimeRange, NS_PER_DAY};
-pub use crate::datetime::parse_rfc3339_to_utc_ns;
 use super::text as cql2_text;
+use crate::CatalogError;
+pub use crate::datetime::parse_rfc3339_to_utc_ns;
+use crate::datetime::{DatetimeRange, NS_PER_DAY};
 
 /// Three-valued Kleene logic used for conservative interval pruning and SQL/CQL2 row evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,12 +169,7 @@ impl Cql2Filter {
             let cm = rg.columns().get(li)?.meta_data()?;
             let st = cm.statistics()?;
             let order = meta.column_order(li);
-            Some(summary_from_parquet_stats(
-                leaf,
-                order,
-                st,
-                rg.num_rows(),
-            ))
+            Some(summary_from_parquet_stats(leaf, order, st, rg.num_rows()))
         };
         self.prune_with(&lookup)
     }
@@ -197,9 +194,9 @@ pub fn summary_from_parquet_stats(
     let bound = if leaf.is_decimal() {
         None
     } else if let Some(tu) = leaf.timestamp_unit() {
-        stats
-            .min_max_i64(leaf, order)
-            .map(|(lo, hi)| PropertyBound::TimestampNs(scale_ts_to_ns(lo, tu.unit), scale_ts_to_ns(hi, tu.unit)))
+        stats.min_max_i64(leaf, order).map(|(lo, hi)| {
+            PropertyBound::TimestampNs(scale_ts_to_ns(lo, tu.unit), scale_ts_to_ns(hi, tu.unit))
+        })
     } else if leaf.is_date() {
         stats.min_max_i64(leaf, order).map(|(lo, hi)| {
             PropertyBound::TimestampNs((lo as i128) * NS_PER_DAY, (hi as i128) * NS_PER_DAY)
@@ -215,15 +212,17 @@ pub fn summary_from_parquet_stats(
             PhysicalType::Boolean => stats
                 .min_max_bool(leaf, order)
                 .map(|(lo, hi)| PropertyBound::Bool(lo, hi)),
-            PhysicalType::ByteArray => stats.min_max_str(leaf, order).map(|(lo, hi)| {
-                PropertyBound::StrRange(lo.to_string(), hi.to_string())
-            }),
+            PhysicalType::ByteArray => stats
+                .min_max_str(leaf, order)
+                .map(|(lo, hi)| PropertyBound::StrRange(lo.to_string(), hi.to_string())),
             _ => None,
         }
     };
     ColumnStatSummary {
         bound,
-        null_count: stats.null_count().map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+        null_count: stats
+            .null_count()
+            .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
         num_rows: Some(i64::try_from(num_rows).unwrap_or(i64::MAX)),
     }
 }
@@ -551,7 +550,11 @@ where
             acc
         }
         "t_after" | "t_before" | "t_during" | "t_intersects" | "t_equals" | "t_contains"
-        | "t_disjoint" if args.len() == 2 => eval_temporal_bounds(op, &args[0], &args[1], lookup),
+        | "t_disjoint"
+            if args.len() == 2 =>
+        {
+            eval_temporal_bounds(op, &args[0], &args[1], lookup)
+        }
         _ => TriBool::Unknown,
     })
 }
@@ -606,8 +609,7 @@ where
             interval_cmp_f64(op, bmin, bmax, *c, no_nulls)
         }
         (PropertyBound::Float(bmin, bmax), Literal::Int(c)) => {
-            let (Some(min_vs_c), Some(max_vs_c)) =
-                (cmp_f64_i128(bmin, *c), cmp_f64_i128(bmax, *c))
+            let (Some(min_vs_c), Some(max_vs_c)) = (cmp_f64_i128(bmin, *c), cmp_f64_i128(bmax, *c))
             else {
                 return TriBool::Unknown;
             };
@@ -617,9 +619,10 @@ where
             interval_cmp_ord(op, i128::from(bmin), i128::from(bmax), *c, no_nulls)
         }
         (PropertyBound::Int(bmin, bmax), Literal::Float(c)) => {
-            let (Some(min_vs_c), Some(max_vs_c)) =
-                (cmp_i128_f64(i128::from(bmin), *c), cmp_i128_f64(i128::from(bmax), *c))
-            else {
+            let (Some(min_vs_c), Some(max_vs_c)) = (
+                cmp_i128_f64(i128::from(bmin), *c),
+                cmp_i128_f64(i128::from(bmax), *c),
+            ) else {
                 return TriBool::Unknown;
             };
             interval_cmp_asym(op, min_vs_c, max_vs_c, bmin == bmax, no_nulls)
@@ -722,7 +725,8 @@ fn cmp_finite_f64(a: f64, b: f64) -> Option<std::cmp::Ordering> {
 }
 
 fn interval_cmp_f64(op: &str, bmin: f64, bmax: f64, c: f64, no_nulls: bool) -> TriBool {
-    let (Some(min_vs_c), Some(max_vs_c)) = (cmp_finite_f64(bmin, c), cmp_finite_f64(bmax, c)) else {
+    let (Some(min_vs_c), Some(max_vs_c)) = (cmp_finite_f64(bmin, c), cmp_finite_f64(bmax, c))
+    else {
         return TriBool::Unknown;
     };
     interval_cmp_asym(op, min_vs_c, max_vs_c, bmin == bmax, no_nulls)
@@ -867,7 +871,10 @@ where
             Some(_) => TriBool::False,
         },
         "=" | "<>" | "<" | "<=" | ">" | ">=" if args.len() == 2 => {
-            let (Some(lv), Some(rv)) = (eval_expr_row(&args[0], lookup), eval_expr_row(&args[1], lookup)) else {
+            let (Some(lv), Some(rv)) = (
+                eval_expr_row(&args[0], lookup),
+                eval_expr_row(&args[1], lookup),
+            ) else {
                 return TriBool::Unknown;
             };
             if matches!(lv, EvalValue::Null) || matches!(rv, EvalValue::Null) {
@@ -934,7 +941,11 @@ where
                 ps = ps.to_lowercase();
             }
             let matched = like_match(&ls, &ps);
-            if matched { TriBool::True } else { TriBool::False }
+            if matched {
+                TriBool::True
+            } else {
+                TriBool::False
+            }
         }
         "t_after" | "t_before" | "t_during" | "t_intersects" | "t_equals" | "t_contains"
         | "t_disjoint" | "t_overlaps" | "t_meets" | "t_metBy" | "t_starts" | "t_startedBy"
@@ -1128,8 +1139,14 @@ where
         At(i128),
         Future,
     }
-    let (a0, a1) = (a0.map_or(Endpoint::Past, Endpoint::At), a1.map_or(Endpoint::Future, Endpoint::At));
-    let (b0, b1) = (b0.map_or(Endpoint::Past, Endpoint::At), b1.map_or(Endpoint::Future, Endpoint::At));
+    let (a0, a1) = (
+        a0.map_or(Endpoint::Past, Endpoint::At),
+        a1.map_or(Endpoint::Future, Endpoint::At),
+    );
+    let (b0, b1) = (
+        b0.map_or(Endpoint::Past, Endpoint::At),
+        b1.map_or(Endpoint::Future, Endpoint::At),
+    );
     let matched = match op {
         "t_after" => a0 > b1,
         "t_before" => a1 < b0,
@@ -1148,7 +1165,11 @@ where
         "t_overlappedBy" => b0 < a0 && a0 < b1 && b1 < a1,
         _ => return TriBool::Unknown,
     };
-    if matched { TriBool::True } else { TriBool::False }
+    if matched {
+        TriBool::True
+    } else {
+        TriBool::False
+    }
 }
 
 /// Strip diacritical marks while preserving letter case (for OGC CQL2 `ACCENTI`).
@@ -1270,14 +1291,22 @@ fn strip_latin_diacritic(c: char) -> char {
         'Ȟ' => 'H',
         'ȟ' => 'h',
         // Latin Extended Additional (Vietnamese & common European)
-        'Ạ' | 'Ả' | 'Ấ' | 'Ầ' | 'Ẩ' | 'Ẫ' | 'Ậ' | 'Ắ' | 'Ằ' | 'Ẳ' | 'Ẵ' | 'Ặ' => 'A',
-        'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => 'a',
+        'Ạ' | 'Ả' | 'Ấ' | 'Ầ' | 'Ẩ' | 'Ẫ' | 'Ậ' | 'Ắ' | 'Ằ' | 'Ẳ' | 'Ẵ' | 'Ặ' => {
+            'A'
+        }
+        'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => {
+            'a'
+        }
         'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => 'E',
         'ẹ' | 'ẻ' | 'ẽ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => 'e',
         'Ỉ' | 'Ị' => 'I',
         'ỉ' | 'ị' => 'i',
-        'Ọ' | 'Ỏ' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' => 'O',
-        'ọ' | 'ỏ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => 'o',
+        'Ọ' | 'Ỏ' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' => {
+            'O'
+        }
+        'ọ' | 'ỏ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => {
+            'o'
+        }
         'Ụ' | 'Ủ' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => 'U',
         'ụ' | 'ủ' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => 'u',
         'Ỳ' | 'Ỵ' | 'Ỷ' | 'Ỹ' => 'Y',

@@ -35,7 +35,7 @@ fn cache_key_with_id(id: i64) -> QueryCacheKey {
 fn empty_partition_source() -> PartitionSource {
     PartitionSource {
         uri: "mem://p.parquet".to_string(),
-        bbox_wgs84: mini_parquet::geoparquet::SpatialBoundEvidence::Unknown,
+        bbox_wgs84: parqour::geoparquet::SpatialBoundEvidence::Unknown,
         datetime_ns: None,
         collections: None,
         properties_bounds: HashMap::new(),
@@ -125,7 +125,9 @@ fn bounded_query_cache_handles_hit_miss_update_and_fifo_eviction() {
         "second-oldest key should remain"
     );
     assert!(
-        cache.get(&cache_key_with_id(QUERY_CACHE_CAP as i64)).is_some(),
+        cache
+            .get(&cache_key_with_id(QUERY_CACHE_CAP as i64))
+            .is_some(),
         "newest key should be present"
     );
 }
@@ -134,16 +136,52 @@ fn bounded_query_cache_handles_hit_miss_update_and_fifo_eviction() {
 fn partition_matches_prunes_by_bbox_datetime_collections_and_cql2() {
     let mut part = empty_partition_source();
     // No metadata -> cannot prune
-    assert!(partition_matches(&part, [0.0, 0.0, 10.0, 10.0], None, &[], None));
+    assert!(partition_matches(
+        &part,
+        [0.0, 0.0, 10.0, 10.0],
+        None,
+        &[],
+        None
+    ));
 
     // Bbox pruning (all 4 disjoint directions + touching edge)
     part.bbox_wgs84 =
-        mini_parquet::geoparquet::SpatialBoundEvidence::KnownOuterBound([10.0, 20.0, 30.0, 40.0]);
-    assert!(!partition_matches(&part, [31.0, 20.0, 40.0, 40.0], None, &[], None)); // east
-    assert!(!partition_matches(&part, [0.0, 20.0, 9.0, 40.0], None, &[], None)); // west
-    assert!(!partition_matches(&part, [10.0, 41.0, 30.0, 50.0], None, &[], None)); // north
-    assert!(!partition_matches(&part, [10.0, 0.0, 30.0, 19.0], None, &[], None)); // south
-    assert!(partition_matches(&part, [30.0, 40.0, 35.0, 45.0], None, &[], None)); // touching corner
+        parqour::geoparquet::SpatialBoundEvidence::KnownOuterBound([10.0, 20.0, 30.0, 40.0]);
+    assert!(!partition_matches(
+        &part,
+        [31.0, 20.0, 40.0, 40.0],
+        None,
+        &[],
+        None
+    )); // east
+    assert!(!partition_matches(
+        &part,
+        [0.0, 20.0, 9.0, 40.0],
+        None,
+        &[],
+        None
+    )); // west
+    assert!(!partition_matches(
+        &part,
+        [10.0, 41.0, 30.0, 50.0],
+        None,
+        &[],
+        None
+    )); // north
+    assert!(!partition_matches(
+        &part,
+        [10.0, 0.0, 30.0, 19.0],
+        None,
+        &[],
+        None
+    )); // south
+    assert!(partition_matches(
+        &part,
+        [30.0, 40.0, 35.0, 45.0],
+        None,
+        &[],
+        None
+    )); // touching corner
 
     // Datetime pruning
     let (t1, _) = parse_rfc3339_to_utc_ns("2025-05-01T00:00:00Z").unwrap();
@@ -151,8 +189,20 @@ fn partition_matches_prunes_by_bbox_datetime_collections_and_cql2() {
     part.datetime_ns = Some((t1, t2));
     let june = DatetimeRange::parse("2025-06-01T00:00:00Z/2025-06-30T23:59:59Z").unwrap();
     let may = DatetimeRange::parse("2025-05-15T00:00:00Z/2025-05-16T00:00:00Z").unwrap();
-    assert!(!partition_matches(&part, [10.0, 20.0, 30.0, 40.0], Some(june), &[], None));
-    assert!(partition_matches(&part, [10.0, 20.0, 30.0, 40.0], Some(may), &[], None));
+    assert!(!partition_matches(
+        &part,
+        [10.0, 20.0, 30.0, 40.0],
+        Some(june),
+        &[],
+        None
+    ));
+    assert!(partition_matches(
+        &part,
+        [10.0, 20.0, 30.0, 40.0],
+        Some(may),
+        &[],
+        None
+    ));
 
     // Collection pruning
     part.collections = Some(vec!["s2-l2a".into(), "landsat".into()]);
@@ -182,8 +232,7 @@ fn partition_matches_prunes_by_bbox_datetime_collections_and_cql2() {
         },
     );
     let f_cloud_miss = Cql2Filter::parse("eo:cloud_cover < 20", None).unwrap();
-    let f_cloud_prefixed_miss =
-        Cql2Filter::parse("properties.eo:cloud_cover < 20", None).unwrap();
+    let f_cloud_prefixed_miss = Cql2Filter::parse("properties.eo:cloud_cover < 20", None).unwrap();
     let f_cloud_hit = Cql2Filter::parse("eo:cloud_cover <= 50", None).unwrap();
     assert!(!partition_matches(
         &part,
@@ -253,27 +302,27 @@ async fn surviving_rgs_respects_fallback_datetime_null_guard_and_collection_and_
     let ts_aug = parse_rfc3339_to_utc_ns("2025-08-10T12:00:00Z").unwrap().0 / 1_000_000;
 
     let rows = [
-            vec![RichStacRow {
-                id: "r0",
-                collection: "alpha",
-                bbox: [-10.0, -10.0, 0.0, 0.0],
-                datetime_ms: ts_may as i64,
-                cloud_cover: 10.0,
-                platform: "p1",
-                red_href: "https://cdn.example/r0_red.tif",
-                nir_href: "https://cdn.example/r0_nir.tif",
-            }],
-            vec![RichStacRow {
-                id: "r1",
-                collection: "zeta",
-                bbox: [10.0, 10.0, 20.0, 20.0],
-                datetime_ms: ts_aug as i64,
-                cloud_cover: 75.0,
-                platform: "p2",
-                red_href: "https://cdn.example/r1_red.tif",
-                nir_href: "https://cdn.example/r1_nir.tif",
-            }],
-        ];
+        vec![RichStacRow {
+            id: "r0",
+            collection: "alpha",
+            bbox: [-10.0, -10.0, 0.0, 0.0],
+            datetime_ms: ts_may as i64,
+            cloud_cover: 10.0,
+            platform: "p1",
+            red_href: "https://cdn.example/r0_red.tif",
+            nir_href: "https://cdn.example/r0_nir.tif",
+        }],
+        vec![RichStacRow {
+            id: "r1",
+            collection: "zeta",
+            bbox: [10.0, 10.0, 20.0, 20.0],
+            datetime_ms: ts_aug as i64,
+            cloud_cover: 75.0,
+            platform: "p2",
+            red_href: "https://cdn.example/r1_red.tif",
+            nir_href: "https://cdn.example/r1_nir.tif",
+        }],
+    ];
     let (pfile, _) = build_rich_stac_geoparquet(&rows, false);
     let store = Arc::new(MemoryByteStore::new());
     store.insert("mem://rg/items.parquet", pfile);
@@ -290,31 +339,56 @@ async fn surviving_rgs_respects_fallback_datetime_null_guard_and_collection_and_
 
     // Collection stat pruning
     assert_eq!(
-        surviving_rgs_in_partition(opened, [-20.0, -20.0, 30.0, 30.0], None, &["alpha".into()], None),
+        surviving_rgs_in_partition(
+            opened,
+            [-20.0, -20.0, 30.0, 30.0],
+            None,
+            &["alpha".into()],
+            None
+        ),
         vec![0]
     );
     assert_eq!(
-        surviving_rgs_in_partition(opened, [-20.0, -20.0, 30.0, 30.0], None, &["middle".into()], None),
+        surviving_rgs_in_partition(
+            opened,
+            [-20.0, -20.0, 30.0, 30.0],
+            None,
+            &["middle".into()],
+            None
+        ),
         Vec::<usize>::new()
     );
 
     // Datetime pruning when datetime has no nulls
     let aug_range = DatetimeRange::parse("2025-08-01T00:00:00Z/2025-08-31T23:59:59Z").unwrap();
     assert_eq!(
-        surviving_rgs_in_partition(opened, [-20.0, -20.0, 30.0, 30.0], Some(aug_range), &[], None),
+        surviving_rgs_in_partition(
+            opened,
+            [-20.0, -20.0, 30.0, 30.0],
+            Some(aug_range),
+            &[],
+            None
+        ),
         vec![1]
     );
 
     // CQL2 row-group pruning
     let low_cloud = Cql2Filter::parse("eo:cloud_cover <= 20", None).unwrap();
     assert_eq!(
-        surviving_rgs_in_partition(opened, [-20.0, -20.0, 30.0, 30.0], None, &[], Some(&low_cloud)),
+        surviving_rgs_in_partition(
+            opened,
+            [-20.0, -20.0, 30.0, 30.0],
+            None,
+            &[],
+            Some(&low_cloud)
+        ),
         vec![0]
     );
 
     // Fallback datetime guard: if start_datetime_leaf is present AND datetime column has nulls
     // (null_count != Some(0)), RG must NOT be pruned by datetime stats.
-    let (pfile_nulls, _) = build_rich_stac_geoparquet_with_datetime_null_counts(&rows, false, &[Some(1)]);
+    let (pfile_nulls, _) =
+        build_rich_stac_geoparquet_with_datetime_null_counts(&rows, false, &[Some(1)]);
     store.insert("mem://rg/items_nulls.parquet", pfile_nulls);
     let cat_nulls = GeoparquetCatalog::open(
         Arc::clone(&store),
@@ -328,7 +402,10 @@ async fn surviving_rgs_respects_fallback_datetime_null_guard_and_collection_and_
     let dl = opened.datetime_leaf.unwrap();
     assert_eq!(opened_nulls.datetime_leaf, Some(dl));
     assert_ne!(
-        opened_nulls.meta().row_groups()[0].columns()[dl].meta_data().and_then(|cm| cm.statistics()).and_then(|st| st.null_count()),
+        opened_nulls.meta().row_groups()[0].columns()[dl]
+            .meta_data()
+            .and_then(|cm| cm.statistics())
+            .and_then(|st| st.null_count()),
         Some(0)
     );
     let opened_with_fallback = OpenedPartition {
@@ -389,9 +466,9 @@ async fn query_rejects_degenerate_bboxes_without_io_and_handles_missing_asset_er
     let reqs_after_open = store.requests();
 
     for bad_bbox in [
-        [5.0, -5.0, -5.0, 5.0],            // west > east
-        [-5.0, 5.0, 5.0, -5.0],            // south > north
-        [f64::NAN, -1.0, 1.0, 1.0],        // NaN
+        [5.0, -5.0, -5.0, 5.0],     // west > east
+        [-5.0, 5.0, 5.0, -5.0],     // south > north
+        [f64::NAN, -1.0, 1.0, 1.0], // NaN
         [f64::NEG_INFINITY, -1.0, 1.0, 1.0],
         [-1.0, -1.0, f64::INFINITY, 1.0],
     ] {
@@ -554,7 +631,11 @@ async fn scan_limit_and_sort_by_datetime_and_cache_invalidation_work_across_path
         .await
         .unwrap();
     assert_eq!(cached.len(), 2);
-    assert_eq!(store.requests(), reqs_before_hit, "cache hit should do 0 I/O");
+    assert_eq!(
+        store.requests(),
+        reqs_before_hit,
+        "cache hit should do 0 I/O"
+    );
 
     cat.invalidate();
     let after_inv = cat
@@ -595,7 +676,10 @@ async fn open_partitions_bounded_preserves_order_above_concurrency_limit() {
         }));
     }
     let manifest = serde_json::json!({ "partitions": part_entries });
-    store.insert("mem://many/manifest.json", serde_json::to_vec(&manifest).unwrap());
+    store.insert(
+        "mem://many/manifest.json",
+        serde_json::to_vec(&manifest).unwrap(),
+    );
 
     let cat = GeoparquetCatalog::open(
         Arc::clone(&store),

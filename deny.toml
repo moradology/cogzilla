@@ -43,7 +43,7 @@ allow-git = [
     "ssh://git@github.com/moradology/cmaps.git",
     "ssh://git@github.com/moradology/rastermath.git",
     "ssh://git@github.com/moradology/blosc-decode.git",
-    "ssh://git@github.com/moradology/mini-parquet.git",
+    "ssh://git@github.com/moradology/parqour.git",
     "ssh://git@github.com/moradology/pure-proj.git",
     "ssh://git@github.com/moradology/exactcover.git",
     "ssh://git@github.com/moradology/zarr-virtual.git",

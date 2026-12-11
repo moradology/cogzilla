@@ -70,11 +70,17 @@ async fn geoparquet_first_valid_impl() {
         .put("/quad_a.tif", mk_quadrant_cog(bbox, 16, 16, true), "\"a1\"")
         .await;
     let url_b = srv
-        .put("/quad_b.tif", mk_quadrant_cog(bbox, 16, 16, false), "\"b1\"")
+        .put(
+            "/quad_b.tif",
+            mk_quadrant_cog(bbox, 16, 16, false),
+            "\"b1\"",
+        )
         .await;
 
-    let (gp_ab_bytes, _) = build_custom_stac_geoparquet(&[(bbox, url_a.as_str()), (bbox, url_b.as_str())]);
-    let (gp_ba_bytes, _) = build_custom_stac_geoparquet(&[(bbox, url_b.as_str()), (bbox, url_a.as_str())]);
+    let (gp_ab_bytes, _) =
+        build_custom_stac_geoparquet(&[(bbox, url_a.as_str()), (bbox, url_b.as_str())]);
+    let (gp_ba_bytes, _) =
+        build_custom_stac_geoparquet(&[(bbox, url_b.as_str()), (bbox, url_a.as_str())]);
     let (gp_a_bytes, _) = build_custom_stac_geoparquet(&[(bbox, url_a.as_str())]);
 
     let gp_ab_url = srv.put("/gp_ab.parquet", gp_ab_bytes, "\"gp-ab\"").await;
@@ -155,9 +161,15 @@ async fn geoparquet_first_valid_impl() {
                     "gp_quad_ba value mismatch at ({r},{c})"
                 );
                 if a_valid && b_valid {
-                    assert_ne!(ab_data[idx], ba_data[idx], "both-valid cell ({r},{c}) must swap");
+                    assert_ne!(
+                        ab_data[idx], ba_data[idx],
+                        "both-valid cell ({r},{c}) must swap"
+                    );
                 } else {
-                    assert_eq!(ab_data[idx], ba_data[idx], "single-valid cell ({r},{c}) must stay invariant");
+                    assert_eq!(
+                        ab_data[idx], ba_data[idx],
+                        "single-valid cell ({r},{c}) must stay invariant"
+                    );
                 }
             }
 
@@ -176,16 +188,26 @@ async fn geoparquet_first_valid_impl() {
     // 2) Also verify the WebMercator XYZ /tiles path (where SampleGrid has mercator_rows=true).
     let tile_bbox = [-2.0, -2.0, 48.0, 44.0];
     let t_url_a = srv
-        .put("/tile_quad_a.tif", mk_quadrant_cog(tile_bbox, 64, 64, true), "\"ta1\"")
+        .put(
+            "/tile_quad_a.tif",
+            mk_quadrant_cog(tile_bbox, 64, 64, true),
+            "\"ta1\"",
+        )
         .await;
     let t_url_b = srv
-        .put("/tile_quad_b.tif", mk_quadrant_cog(tile_bbox, 64, 64, false), "\"tb1\"")
+        .put(
+            "/tile_quad_b.tif",
+            mk_quadrant_cog(tile_bbox, 64, 64, false),
+            "\"tb1\"",
+        )
         .await;
     let (gp_tile_bytes, _) = build_custom_stac_geoparquet(&[
         (tile_bbox, t_url_a.as_str()),
         (tile_bbox, t_url_b.as_str()),
     ]);
-    let gp_tile_url = srv.put("/gp_tile_ab.parquet", gp_tile_bytes, "\"gpt-1\"").await;
+    let gp_tile_url = srv
+        .put("/gp_tile_ab.parquet", gp_tile_bytes, "\"gpt-1\"")
+        .await;
 
     let (st, _) = Box::pin(post_json(
         &engine,
@@ -263,10 +285,18 @@ async fn geoparquet_first_valid_impl() {
             .build()
     };
     let u3_a = srv
-        .put("/three_a.tif", mk_quadrant_cog(left_bbox, 64, 64, true), "\"3a\"")
+        .put(
+            "/three_a.tif",
+            mk_quadrant_cog(left_bbox, 64, 64, true),
+            "\"3a\"",
+        )
         .await;
-    let u3_b = srv.put("/three_b.tif", mk_const(left_bbox, 20.0), "\"3b\"").await;
-    let u3_c = srv.put("/three_c.tif", mk_const(full_bbox, 30.0), "\"3c\"").await;
+    let u3_b = srv
+        .put("/three_b.tif", mk_const(left_bbox, 20.0), "\"3b\"")
+        .await;
+    let u3_c = srv
+        .put("/three_c.tif", mk_const(full_bbox, 30.0), "\"3c\"")
+        .await;
     let (gp_3_bytes, _) = build_custom_stac_geoparquet(&[
         (left_bbox, u3_a.as_str()),
         (left_bbox, u3_b.as_str()),
@@ -292,7 +322,10 @@ async fn geoparquet_first_valid_impl() {
     .await;
     assert_eq!(r_three.status, StatusCode::OK);
     let (d3, m3) = decode_npy_f32_2band(&r_three.body, 256, 256);
-    assert!(m3.iter().all(|&m| m > 0.0), "3-scene tile must be 100% valid");
+    assert!(
+        m3.iter().all(|&m| m > 0.0),
+        "3-scene tile must be 100% valid"
+    );
     let count_20 = d3.iter().filter(|&&v| v == 20.0).count();
     let count_30 = d3.iter().filter(|&&v| v == 30.0).count();
     assert!(

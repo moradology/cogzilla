@@ -1,5 +1,7 @@
 use super::*;
-use cogzilla_catalog::parquet_fixture::writer::{ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet};
+use cogzilla_catalog::parquet_fixture::writer::{
+    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+};
 
 #[test]
 fn decode_manifest_rejects_invalid_epsg_width_or_height() {
@@ -49,7 +51,10 @@ fn manifest_patch_to_geobox_and_native_bounds() {
     let gb = p.to_geobox().unwrap();
     assert_eq!(gb.width, 32);
     assert_eq!(gb.height, 16);
-    assert_eq!(p.native_bounds(), [500_000.0, 4_199_840.0, 500_320.0, 4_200_000.0]);
+    assert_eq!(
+        p.native_bounds(),
+        [500_000.0, 4_199_840.0, 500_320.0, 4_200_000.0]
+    );
 
     // Rotated affine still produces valid min/max native bounds across all 4 corners.
     let mut rot = p.clone();
@@ -108,24 +113,44 @@ fn load_manifest_jsonl_and_validator_reject_invalid_rows() {
     // Empty patch_id
     let mut p = sample_patch("", None);
     std::fs::write(&path, format!("{}\n", serde_json::to_string(&p).unwrap())).unwrap();
-    assert!(load_manifest(&path).unwrap_err().to_string().contains("patch_id"));
+    assert!(
+        load_manifest(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("patch_id")
+    );
 
     // Zero width
     p = sample_patch("p0", None);
     p.width = 0;
     std::fs::write(&path, format!("{}\n", serde_json::to_string(&p).unwrap())).unwrap();
-    assert!(load_manifest(&path).unwrap_err().to_string().contains("width/height"));
+    assert!(
+        load_manifest(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("width/height")
+    );
 
     let _ = std::fs::remove_file(&path);
 
     // Non-finite affine and bbox directly via validate_manifest_patch.
     let mut bad_aff = sample_patch("p1", None);
     bad_aff.affine[0] = f64::NAN;
-    assert!(validate_manifest_patch(&bad_aff, 0).unwrap_err().to_string().contains("affine"));
+    assert!(
+        validate_manifest_patch(&bad_aff, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("affine")
+    );
 
     let mut bad_bb = sample_patch("p2", None);
     bad_bb.bbox[3] = f64::INFINITY;
-    assert!(validate_manifest_patch(&bad_bb, 0).unwrap_err().to_string().contains("bbox"));
+    assert!(
+        validate_manifest_patch(&bad_bb, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("bbox")
+    );
 }
 
 #[test]
@@ -148,7 +173,12 @@ fn decode_manifest_geoparquet_rejects_bad_width_affine_and_missing_columns() {
         ),
     ];
     let bytes = write_geoparquet(&missing_affine, &geo, ParquetWriterOptions::default()).unwrap();
-    assert!(decode_manifest_geoparquet(&bytes).unwrap_err().to_string().contains("affine"));
+    assert!(
+        decode_manifest_geoparquet(&bytes)
+            .unwrap_err()
+            .to_string()
+            .contains("affine")
+    );
 
     // Zero height
     let zero_h = vec![
@@ -167,7 +197,12 @@ fn decode_manifest_geoparquet_rejects_bad_width_affine_and_missing_columns() {
         ),
     ];
     let bytes = write_geoparquet(&zero_h, &geo, ParquetWriterOptions::default()).unwrap();
-    assert!(decode_manifest_geoparquet(&bytes).unwrap_err().to_string().contains("height"));
+    assert!(
+        decode_manifest_geoparquet(&bytes)
+            .unwrap_err()
+            .to_string()
+            .contains("height")
+    );
 
     // Corrupt non-parquet bytes
     assert!(decode_manifest_geoparquet(b"not a parquet file").is_err());
@@ -280,10 +315,7 @@ fn write_atomic_failure_preserves_existing_target_and_cleans_up_temp() {
         struct RestorePerms(std::path::PathBuf);
         impl Drop for RestorePerms {
             fn drop(&mut self) {
-                let _ = std::fs::set_permissions(
-                    &self.0,
-                    std::fs::Permissions::from_mode(0o755),
-                );
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
             }
         }
 

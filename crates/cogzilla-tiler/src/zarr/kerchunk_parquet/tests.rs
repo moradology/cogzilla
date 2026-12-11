@@ -1,12 +1,12 @@
 use super::*;
-use std::collections::HashMap;
-use mini_parquet::CompressionCodec;
-use mini_parquet::writer::{
+use cogzilla_catalog::parquet_fixture::raw_writer::{
     Column, ColumnData, Values, WriterOptions, write_parquet,
 };
 use cogzilla_zarr::codecs::hdf5_fletcher32;
 use cogzilla_zarr::hierarchy::MemoryStore;
 use cogzilla_zarr::reader::read_chunk_window;
+use parqour::CompressionCodec;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn run_async<F: std::future::Future>(fut: F) -> F::Output {
@@ -135,9 +135,9 @@ fn parquet_ref_store_reads_single_row_group_lazily_and_decodes_virtual_chunks() 
 
     let parq_bytes = build_two_rg_parquet(&[
         ("https://cdn.example/granule.nc", 0, c0.len() as i64, None),
-        ("", 0, 0, None), // sparse missing chunk c1
+        ("", 0, 0, None),             // sparse missing chunk c1
         ("", 0, 0, Some(&c2_inline)), // inline chunk c2 (row group 1!)
-        ("./extra.bin", 0, 0, None), // WholeObject relative URI c3 (row group 1!)
+        ("./extra.bin", 0, 0, None),  // WholeObject relative URI c3 (row group 1!)
     ]);
 
     let zmeta = serde_json::json!({
@@ -248,10 +248,7 @@ impl MutableCountingStore {
     }
 
     fn put(&self, key: &str, bytes: Vec<u8>, validator: Option<&str>) {
-        self.objects
-            .lock()
-            .unwrap()
-            .insert(key.to_string(), bytes);
+        self.objects.lock().unwrap().insert(key.to_string(), bytes);
         let mut vals = self.validators.lock().unwrap();
         match validator {
             Some(v) => {
@@ -319,10 +316,8 @@ impl ZarrStore for SharedMutableStore {
         &'a self,
         key: &'a str,
         suffix_bytes: u64,
-    ) -> BoxFuture<
-        'a,
-        Result<Option<cogzilla_zarr::store::SuffixWithSizeAndValidator>, ZarrError>,
-    > {
+    ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::store::SuffixWithSizeAndValidator>, ZarrError>>
+    {
         let k = key.trim_start_matches('/').to_string();
         Box::pin(async move {
             self.0.suffix_calls.fetch_add(1, Ordering::Relaxed);
@@ -392,20 +387,29 @@ impl ZarrStore for SharedMutableStore {
 
 #[test]
 fn parquet_ref_store_revalidates_changed_refs_and_drops_footer_and_row_groups() {
-    let mk_chunk = |val: f32| -> Vec<u8> {
-        [val; 4].iter().flat_map(|v| v.to_le_bytes()).collect()
-    };
+    let mk_chunk =
+        |val: f32| -> Vec<u8> { [val; 4].iter().flat_map(|v| v.to_le_bytes()).collect() };
     let chunk_10 = mk_chunk(10.0);
     let chunk_200 = mk_chunk(200.0);
 
     let parq_v1 = build_two_rg_parquet(&[
-        ("https://cdn.example/data_10.bin", 0, chunk_10.len() as i64, None),
+        (
+            "https://cdn.example/data_10.bin",
+            0,
+            chunk_10.len() as i64,
+            None,
+        ),
         ("", 0, 0, None),
         ("", 0, 0, None),
         ("", 0, 0, None),
     ]);
     let parq_v2 = build_two_rg_parquet(&[
-        ("https://cdn.example/data_200.bin", 0, chunk_200.len() as i64, None),
+        (
+            "https://cdn.example/data_200.bin",
+            0,
+            chunk_200.len() as i64,
+            None,
+        ),
         ("", 0, 0, None),
         ("", 0, 0, None),
         ("", 0, 0, None),
@@ -480,8 +484,7 @@ fn parquet_ref_store_revalidates_changed_refs_and_drops_footer_and_row_groups() 
 }
 
 #[tokio::test]
-async fn parquet_ref_store_generation_advance_between_lookup_and_insert_does_not_poison_next_gen()
-{
+async fn parquet_ref_store_generation_advance_between_lookup_and_insert_does_not_poison_next_gen() {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -626,7 +629,10 @@ async fn parquet_ref_store_generation_advance_between_lookup_and_insert_does_not
     // 1. Capture gen-0 token before lookup; start gen-0 resolution which pauses inside row-group load.
     let tok0 = pstore.decoded_chunk_token();
     let gen0 = pstore.refs_generation();
-    assert_eq!(tok0.refs_generation, Some(cogzilla_zarr::RefsGeneration(gen0)));
+    assert_eq!(
+        tok0.refs_generation,
+        Some(cogzilla_zarr::RefsGeneration(gen0))
+    );
     assert!(pstore.get_decoded_chunk_at("v/0.0", tok0).is_none());
 
     let p_task = Arc::clone(&pstore);
@@ -639,12 +645,17 @@ async fn parquet_ref_store_generation_advance_between_lookup_and_insert_does_not
     let gen1 = pstore.refs_generation();
     assert!(gen1 > gen0);
     let tok1 = pstore.decoded_chunk_token();
-    assert_eq!(tok1.refs_generation, Some(cogzilla_zarr::RefsGeneration(gen1)));
+    assert_eq!(
+        tok1.refs_generation,
+        Some(cogzilla_zarr::RefsGeneration(gen1))
+    );
 
     // 3. Release paused gen-0 row-group load and attempt stale gen-0 decoded-chunk insert.
     release.notify_one();
     let loc_v1 = resolve_v1.await.unwrap().expect("gen-0 location");
-    assert!(matches!(loc_v1, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/c1.bin"));
+    assert!(
+        matches!(loc_v1, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/c1.bin")
+    );
     pstore.put_decoded_chunk_at(
         "v/0.0",
         tok0,
@@ -659,7 +670,11 @@ async fn parquet_ref_store_generation_advance_between_lookup_and_insert_does_not
     );
     assert!(pstore.get_decoded_chunk("v/0.0").is_none());
 
-    let loc_v2 = pstore.resolve_chunk("v/0.0").await.unwrap().expect("gen-1 location");
+    let loc_v2 = pstore
+        .resolve_chunk("v/0.0")
+        .await
+        .unwrap()
+        .expect("gen-1 location");
     assert!(
         matches!(loc_v2, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/c2.bin"),
         "gen-1 resolve must see c2.bin, not stale gen-0 row group: {loc_v2:?}"
@@ -774,11 +789,18 @@ async fn parquet_ref_store_detects_replacement_between_footer_and_row_group_io_1
         .resolve_chunk("v/0.0")
         .await
         .expect_err("replacement between footer and row-group I/O must return SourceChanged");
-    assert!(matches!(err, ZarrError::SourceChanged { .. }), "got {err:?}");
+    assert!(
+        matches!(err, ZarrError::SourceChanged { .. }),
+        "got {err:?}"
+    );
     assert!(pstore.refs_generation() > gen0);
 
     // Next resolve re-reads v2 footer + v2 row-group cleanly.
-    let loc_v2 = pstore.resolve_chunk("v/0.0").await.unwrap().expect("v2 loc");
+    let loc_v2 = pstore
+        .resolve_chunk("v/0.0")
+        .await
+        .unwrap()
+        .expect("v2 loc");
     assert!(
         matches!(loc_v2, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/c2.bin"),
         "expected v2 target after SourceChanged eviction, got {loc_v2:?}"
@@ -910,7 +932,11 @@ async fn parquet_ref_store_handles_head_only_validator_when_range_206_omits_etag
     .with_key_validator(kv);
 
     // Initial resolve succeeds without sending a HEAD-only validator on 206 range reads.
-    let loc_v1 = pstore.resolve_chunk("v/0.0").await.unwrap().expect("v1 loc");
+    let loc_v1 = pstore
+        .resolve_chunk("v/0.0")
+        .await
+        .unwrap()
+        .expect("v1 loc");
     assert!(
         matches!(loc_v1, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/h1.bin"),
         "expected v1 target, got {loc_v1:?}"
@@ -924,7 +950,11 @@ async fn parquet_ref_store_handles_head_only_validator_when_range_206_omits_etag
 
     // Replace partition + HEAD validator -> next resolve fetches v2 cleanly.
     *backing.state.lock().unwrap() = ("e:\"v2\"".to_string(), parq_v2);
-    let loc_v2 = pstore.resolve_chunk("v/0.0").await.unwrap().expect("v2 loc");
+    let loc_v2 = pstore
+        .resolve_chunk("v/0.0")
+        .await
+        .unwrap()
+        .expect("v2 loc");
     assert!(
         matches!(loc_v2, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/h2.bin"),
         "expected v2 target after revalidation, got {loc_v2:?}"
@@ -969,12 +999,8 @@ async fn parquet_ref_store_preserves_reference_holes_without_exposing_physical_d
     // Plant real backing chunk at `v/1.0` (flat index 4 -> partition 1 missing -> fallback).
     mem.insert("v/1.0", b"missing-partition-fallback".to_vec());
 
-    let pstore = ParquetRefStore::from_zmetadata_bytes(
-        mem,
-        "/tmp/fake.parq",
-        &zmeta_bytes,
-    )
-    .unwrap();
+    let pstore =
+        ParquetRefStore::from_zmetadata_bytes(mem, "/tmp/fake.parq", &zmeta_bytes).unwrap();
 
     // Row 0 -> inline payload.
     assert_eq!(
@@ -1022,12 +1048,9 @@ async fn parquet_ref_store_clear_during_decode_cannot_refill_cleared_cache_1986(
         Arc::clone(&caches),
     )
     .unwrap();
-    let pstore = ParquetRefStore::from_zmetadata_bytes(
-        adapter,
-        "https://example.test/parq",
-        &zmeta_bytes,
-    )
-    .unwrap();
+    let pstore =
+        ParquetRefStore::from_zmetadata_bytes(adapter, "https://example.test/parq", &zmeta_bytes)
+            .unwrap();
 
     // Capture token before clear; clear decoded cache with unchanged refs_generation.
     let pre_clear_tok = pstore.decoded_chunk_token();

@@ -1,8 +1,8 @@
 //! Hand-crafted Parquet file builders for tests across workspace crates.
 //!
-//! `mini-parquet` 0.1 no longer ships its fixture builder, so cogzilla keeps its own copy (from
-//! `mini-parquet`'s `src/test_support`) for tests that need byte-exact or hostile files the
-//! `mini_parquet::writer` API cannot express.
+//! `parqour` 0.1 no longer ships its fixture builder, so cogzilla keeps its own copy (from
+//! `parqour`'s `src/test_support`) for tests that need byte-exact or hostile files the
+//! `parqour::writer` API cannot express.
 #![allow(
     dead_code,
     unreachable_pub,
@@ -14,6 +14,7 @@
 
 pub mod fixture;
 pub mod pages;
+pub mod raw_writer;
 pub mod thrift;
 pub mod writer;
 

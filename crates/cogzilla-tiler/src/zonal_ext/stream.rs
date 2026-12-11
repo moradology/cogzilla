@@ -9,20 +9,17 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-use cogzilla_io::{ByteStore, MaybeSend, MaybeSync};
-use cogzilla_proj::CrsModel;
 use cogzilla_catalog::zones::{
     SpatialFilter, ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneSource,
 };
-use cogzilla_zonal::{
-    PolygonMask, StatsOptions, zone_geometry_to_geojson,
-    zone_value_to_json,
-};
+use cogzilla_io::{ByteStore, MaybeSend, MaybeSync};
+use cogzilla_proj::CrsModel;
+use cogzilla_zonal::{PolygonMask, StatsOptions, zone_geometry_to_geojson, zone_value_to_json};
 
+use super::dataset::compute_dataset_polygon_stats_with_mode;
 use crate::error::TilerError;
 use crate::plan::ReadOpts;
 use crate::reader::DatasetReader;
-use super::dataset::compute_dataset_polygon_stats_with_mode;
 
 /// One evaluated zone record with its identifier, attributes, optional geometry, and computed
 /// per-band statistics JSON.
@@ -43,9 +40,16 @@ impl ZoneStatsRecord {
         if !self.id.is_null() {
             obj.insert("id".into(), self.id);
         }
-        let geom = if return_geometry { self.geometry.unwrap_or(serde_json::Value::Null) } else { serde_json::Value::Null };
+        let geom = if return_geometry {
+            self.geometry.unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        };
         obj.insert("geometry".into(), geom);
-        obj.insert("properties".into(), serde_json::Value::Object(self.properties));
+        obj.insert(
+            "properties".into(),
+            serde_json::Value::Object(self.properties),
+        );
         serde_json::Value::Object(obj)
     }
 
@@ -56,9 +60,15 @@ impl ZoneStatsRecord {
             line.insert("id".into(), self.id.clone());
         }
         if return_geometry {
-            line.insert("geometry".into(), self.geometry.clone().unwrap_or(serde_json::Value::Null));
+            line.insert(
+                "geometry".into(),
+                self.geometry.clone().unwrap_or(serde_json::Value::Null),
+            );
         }
-        line.insert("properties".into(), serde_json::Value::Object(self.properties.clone()));
+        line.insert(
+            "properties".into(),
+            serde_json::Value::Object(self.properties.clone()),
+        );
         line.insert("statistics".into(), self.statistics.clone());
         if let Ok(s) = serde_json::to_string(&serde_json::Value::Object(line)) {
             out.push_str(&s);
@@ -133,8 +143,8 @@ pub fn intersect_wgs84_bounds(
         (None, None) => return SpatialFilter::Unrestricted,
     };
     let is_wrapped = |b: [f64; 4]| b[0] < -180.0 || b[2] > 180.0 || b[2] < b[0];
-    let wrapped = dataset_wgs84_bounds.is_some_and(is_wrapped)
-        || query_wgs84_bounds.is_some_and(is_wrapped);
+    let wrapped =
+        dataset_wgs84_bounds.is_some_and(is_wrapped) || query_wgs84_bounds.is_some_and(is_wrapped);
     if !bounds.iter().all(|v| v.is_finite()) {
         SpatialFilter::Unrestricted
     } else if bounds[3] < bounds[1] {
@@ -261,22 +271,25 @@ fn validate_geoparquet_projjson(
 }
 
 fn resolve_geoparquet_crs(
-    crs_state: &mini_parquet::geoparquet::GeoCrsState,
+    crs_state: &parqour::geoparquet::GeoCrsState,
 ) -> Result<Option<CrsModel>, TilerError> {
     let geo_crs = match crs_state {
-        mini_parquet::geoparquet::GeoCrsState::DefaultCrs84 => return Ok(None),
-        mini_parquet::geoparquet::GeoCrsState::Unknown => {
+        parqour::geoparquet::GeoCrsState::DefaultCrs84 => return Ok(None),
+        parqour::geoparquet::GeoCrsState::Unknown => {
             return Err(TilerError::BadRequest(
                 "GeoParquet geometry column declares an unknown CRS (\"crs\": null); specify coord_crs"
                     .into(),
             ));
         }
-        mini_parquet::geoparquet::GeoCrsState::Declared(geo_crs) => geo_crs,
+        parqour::geoparquet::GeoCrsState::Declared(geo_crs) => geo_crs,
     };
     if geo_crs
         .authority()
         .is_some_and(|a| a.eq_ignore_ascii_case("EPSG"))
-        && let Some(code) = geo_crs.code().and_then(|c| u16::try_from(c).ok()).map(u32::from)
+        && let Some(code) = geo_crs
+            .code()
+            .and_then(|c| u16::try_from(c).ok())
+            .map(u32::from)
         && let Ok(model) = CrsModel::from_epsg(code)
     {
         validate_geoparquet_projjson(geo_crs.raw(), code, &model)?;
@@ -311,8 +324,7 @@ fn resolve_geoparquet_crs(
         }
     }
     Err(TilerError::BadRequest(
-        "GeoParquet contains CRS without a recognized EPSG code; specify coord_crs"
-            .into(),
+        "GeoParquet contains CRS without a recognized EPSG code; specify coord_crs".into(),
     ))
 }
 
@@ -344,7 +356,8 @@ fn resolve_fgb_meta_crs(meta: &ZoneCrsMeta) -> Result<Option<CrsModel>, TilerErr
                     ))
                 })?;
                 if let Some(wkt) = trimmed_wkt {
-                    let opts = cogzilla_proj::wkt::ValidateOptions::new().with_epsg(u32::from(code));
+                    let opts =
+                        cogzilla_proj::wkt::ValidateOptions::new().with_epsg(u32::from(code));
                     cogzilla_proj::wkt::DeclaredCrs::from_wkt(wkt)
                         .map_err(|e| e.to_string())
                         .and_then(|d| d.validate_against_with(&model, &opts).map_err(|e| e.to_string()))
@@ -373,9 +386,7 @@ fn resolve_fgb_meta_crs(meta: &ZoneCrsMeta) -> Result<Option<CrsModel>, TilerErr
     }
     if let Some(wkt) = trimmed_wkt {
         let (model, _) = CrsModel::from_wkt(wkt).map_err(|e| {
-            TilerError::BadRequest(format!(
-                "FlatGeobuf WKT CRS error: {e}; specify coord_crs"
-            ))
+            TilerError::BadRequest(format!("FlatGeobuf WKT CRS error: {e}; specify coord_crs"))
         })?;
         return Ok((!model.is_wgs84_degrees()).then_some(model));
     }
@@ -393,9 +404,8 @@ pub async fn process_zone_batch<F, Fut>(
 ) -> Result<(Vec<ZoneStatsRecord>, Vec<String>), TilerError>
 where
     F: Fn(Arc<PolygonMask>, [f64; 4]) -> Fut + MaybeSend + MaybeSync + 'static,
-    Fut: Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>>
-        + MaybeSend
-        + 'static,
+    Fut:
+        Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>> + MaybeSend + 'static,
 {
     let n = batch.len();
     let mut prepped = Vec::with_capacity(n);
@@ -417,8 +427,8 @@ where
             None
         };
         let geom_crs = srid_crs.filter(|crs| !crs.is_wgs84_degrees());
-        let (mask, bbox) = PolygonMask::from_zone_geometry_in_crs(&zf.geometry, geom_crs)
-            .map_err(|e| {
+        let (mask, bbox) =
+            PolygonMask::from_zone_geometry_in_crs(&zf.geometry, geom_crs).map_err(|e| {
                 if cogzilla_zonal::ZonalErrorExt::error_kind(&e) == crate::ErrorKind::InvalidInput {
                     TilerError::BadRequest(format!("zone feature[{idx}]: {e}"))
                 } else {
@@ -442,7 +452,10 @@ where
         prepped.push((Arc::new(mask), bbox, id_val, props_obj, geom_json));
     }
 
-    let tasks: Vec<_> = prepped.iter().map(|(m, b, _, _, _)| (m.clone(), *b)).collect();
+    let tasks: Vec<_> = prepped
+        .iter()
+        .map(|(m, b, _, _, _)| (m.clone(), *b))
+        .collect();
     let compute = Arc::clone(compute);
     let results = crate::work::run_batch_with_busy_fallback(
         n,
@@ -509,9 +522,8 @@ pub(super) async fn next_processed_batch<S, F, Fut>(
 where
     S: ByteStore,
     F: Fn(Arc<PolygonMask>, [f64; 4]) -> Fut + MaybeSend + MaybeSync + 'static,
-    Fut: Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>>
-        + MaybeSend
-        + 'static,
+    Fut:
+        Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>> + MaybeSend + 'static,
 {
     while let Some(batch) = stream.next_batch().await? {
         if !batch.is_empty() {
@@ -533,9 +545,8 @@ pub(super) async fn collect_zone_stats_from_stream<S, F, Fut>(
 where
     S: ByteStore,
     F: Fn(Arc<PolygonMask>, [f64; 4]) -> Fut + MaybeSend + MaybeSync + 'static,
-    Fut: Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>>
-        + MaybeSend
-        + 'static,
+    Fut:
+        Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>> + MaybeSend + 'static,
 {
     let mut records = Vec::new();
     let mut x_assets = Vec::new();
@@ -561,9 +572,8 @@ pub async fn collect_zone_stats<S, F, Fut>(
 where
     S: ByteStore,
     F: Fn(Arc<PolygonMask>, [f64; 4]) -> Fut + MaybeSend + MaybeSync + 'static,
-    Fut: Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>>
-        + MaybeSend
-        + 'static,
+    Fut:
+        Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>> + MaybeSend + 'static,
 {
     let (mut stream, effective_crs) = open_zone_stream(store, zones_url, opts).await?;
     let compute = Arc::new(compute);
@@ -589,7 +599,14 @@ pub async fn compute_dataset_zone_stats<S: ByteStore, R: DatasetReader + 'static
     stream_opts: &ZoneStreamOptions,
 ) -> Result<Vec<ZoneStatsRecord>, TilerError> {
     compute_dataset_zone_stats_with_mode(
-        store, reader, zones_url, max_size, read_opts, stats_opts, stream_opts, true,
+        store,
+        reader,
+        zones_url,
+        max_size,
+        read_opts,
+        stats_opts,
+        stream_opts,
+        true,
     )
     .await
 }
@@ -609,11 +626,20 @@ pub async fn compute_dataset_zone_stats_with_mode<S: ByteStore, R: DatasetReader
 ) -> Result<Vec<ZoneStatsRecord>, TilerError> {
     let (read_opts, stats_opts) = (Arc::new(read_opts), Arc::new(stats_opts));
     let (records, _) = collect_zone_stats(store, zones_url, stream_opts, move |pm, bbox| {
-        let (reader, read_opts, stats_opts) =
-            (Arc::clone(&reader), Arc::clone(&read_opts), Arc::clone(&stats_opts));
+        let (reader, read_opts, stats_opts) = (
+            Arc::clone(&reader),
+            Arc::clone(&read_opts),
+            Arc::clone(&stats_opts),
+        );
         async move {
             let stats = compute_dataset_polygon_stats_with_mode(
-                reader.as_ref(), &pm, bbox, max_size, &read_opts, &stats_opts, exact,
+                reader.as_ref(),
+                &pm,
+                bbox,
+                max_size,
+                &read_opts,
+                &stats_opts,
+                exact,
             )
             .await?;
             Ok((stats, Vec::new()))

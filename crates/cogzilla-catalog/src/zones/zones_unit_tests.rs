@@ -4,8 +4,10 @@ use serde_json::json;
 
 fn make_single_table_fb(slots: &[(usize, &[u8])]) -> Vec<u8> {
     let num_slots = slots.iter().map(|(s, _)| *s + 1).max().unwrap_or(0);
-    let fields: Vec<(usize, FbField<'_>)> =
-        slots.iter().map(|&(s, b)| (s, FbField::Inline(b))).collect();
+    let fields: Vec<(usize, FbField<'_>)> = slots
+        .iter()
+        .map(|&(s, b)| (s, FbField::Inline(b)))
+        .collect();
     let mut fb = FbBuilder::new();
     let root = fb.push_table(num_slots, &fields);
     fb.finish(root)
@@ -99,8 +101,16 @@ fn geojson_feature_collection_integer_id_yields_int() {
 fn geojson_feature_null_or_missing_properties_yields_empty_map() {
     let f_null = json!({"type": "Feature", "properties": null, "geometry": null});
     let f_missing = json!({"type": "Feature", "geometry": null});
-    assert!(geojson_value_to_zone_features(&f_null).unwrap()[0].properties.is_empty());
-    assert!(geojson_value_to_zone_features(&f_missing).unwrap()[0].properties.is_empty());
+    assert!(
+        geojson_value_to_zone_features(&f_null).unwrap()[0]
+            .properties
+            .is_empty()
+    );
+    assert!(
+        geojson_value_to_zone_features(&f_missing).unwrap()[0]
+            .properties
+            .is_empty()
+    );
 }
 
 #[test]
@@ -135,7 +145,11 @@ fn geojson_value_rejects_non_array_features_field() {
 #[test]
 fn geojson_str_empty_or_whitespace_returns_empty_vec() {
     assert!(geojson_str_to_zone_features("", None).unwrap().is_empty());
-    assert!(geojson_str_to_zone_features("   \n\t  \n", None).unwrap().is_empty());
+    assert!(
+        geojson_str_to_zone_features("   \n\t  \n", None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -288,7 +302,10 @@ fn geojson_geometry_malformed_containers_preserve_lenient_shapes() {
 #[test]
 fn json_to_zone_value_serializes_nested_object_to_string() {
     let obj = json!({"a": 1});
-    assert_eq!(json_to_zone_value(&obj), ZoneValue::String("{\"a\":1}".into()));
+    assert_eq!(
+        json_to_zone_value(&obj),
+        ZoneValue::String("{\"a\":1}".into())
+    );
 }
 
 // ------------------------------------------------------------------------
@@ -306,7 +323,9 @@ fn is_fgb_uri_matches_case_insensitive_with_query_and_fragment() {
 #[test]
 fn is_geoparquet_uri_matches_supported_extensions() {
     assert!(is_geoparquet_uri("s3://bucket/zones.parquet"));
-    assert!(is_geoparquet_uri("https://example.com/zones.GEOPARQUET?sig=1"));
+    assert!(is_geoparquet_uri(
+        "https://example.com/zones.GEOPARQUET?sig=1"
+    ));
     assert!(is_geoparquet_uri("/tmp/zones.parq"));
     assert!(!is_geoparquet_uri("/tmp/zones.fgb"));
 }
@@ -500,7 +519,10 @@ fn parse_properties_decodes_bool_zero_and_nonzero() {
 
 #[test]
 fn parse_properties_decodes_float_and_double() {
-    let cols = [col("f32", ColumnType::Float), col("f64", ColumnType::Double)];
+    let cols = [
+        col("f32", ColumnType::Float),
+        col("f64", ColumnType::Double),
+    ];
     let mut raw = Vec::new();
     raw.extend_from_slice(&0u16.to_le_bytes());
     raw.extend_from_slice(&1.5f32.to_le_bytes());
@@ -531,13 +553,22 @@ fn parse_properties_decodes_string_datetime_and_json() {
 
     let props = parse_properties(&raw, &cols).unwrap();
     assert_eq!(props.get("name"), Some(&ZoneValue::String("north".into())));
-    assert_eq!(props.get("ts"), Some(&ZoneValue::String("2026-01-01".into())));
-    assert_eq!(props.get("meta"), Some(&ZoneValue::Json("{\"k\":1}".into())));
+    assert_eq!(
+        props.get("ts"),
+        Some(&ZoneValue::String("2026-01-01".into()))
+    );
+    assert_eq!(
+        props.get("meta"),
+        Some(&ZoneValue::Json("{\"k\":1}".into()))
+    );
 }
 
 #[test]
 fn parse_properties_decodes_binary_as_null_and_advances_cursor() {
-    let cols = [col("blob", ColumnType::Binary), col("after", ColumnType::Int)];
+    let cols = [
+        col("blob", ColumnType::Binary),
+        col("after", ColumnType::Int),
+    ];
     let mut raw = Vec::new();
     raw.extend_from_slice(&0u16.to_le_bytes());
     raw.extend_from_slice(&3u32.to_le_bytes());
@@ -617,7 +648,10 @@ fn parse_properties_rejects_truncated_binary_payload() {
 
 #[test]
 fn split_xy_pairs_ignores_trailing_odd_coordinate() {
-    assert_eq!(split_xy_pairs(&[1.0, 2.0, 3.0, 4.0, 5.0]), vec![[1.0, 2.0], [3.0, 4.0]]);
+    assert_eq!(
+        split_xy_pairs(&[1.0, 2.0, 3.0, 4.0, 5.0]),
+        vec![[1.0, 2.0], [3.0, 4.0]]
+    );
 }
 
 #[test]
@@ -719,12 +753,18 @@ fn parse_geometry_decodes_multipolygon_from_parts() {
     let xy0 = fb.push_f64_vec(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
     let p0 = fb.push_table(
         8,
-        &[(1, FbField::Offset(xy0)), (6, FbField::U8(GeometryType::Polygon as u8))],
+        &[
+            (1, FbField::Offset(xy0)),
+            (6, FbField::U8(GeometryType::Polygon as u8)),
+        ],
     );
     let xy1 = fb.push_f64_vec(&[2.0, 2.0, 3.0, 2.0, 3.0, 3.0, 2.0, 2.0]);
     let p1 = fb.push_table(
         8,
-        &[(1, FbField::Offset(xy1)), (6, FbField::U8(GeometryType::Polygon as u8))],
+        &[
+            (1, FbField::Offset(xy1)),
+            (6, FbField::U8(GeometryType::Polygon as u8)),
+        ],
     );
     let parts_vec = fb.push_offset_vec(&[p0, p1]);
     let root = fb.push_table(
@@ -752,7 +792,10 @@ fn parse_geometry_rejects_non_polygon_part_inside_multipolygon() {
     let xy = fb.push_f64_vec(&[1.0, 2.0]);
     let pt = fb.push_table(
         8,
-        &[(1, FbField::Offset(xy)), (6, FbField::U8(GeometryType::Point as u8))],
+        &[
+            (1, FbField::Offset(xy)),
+            (6, FbField::U8(GeometryType::Point as u8)),
+        ],
     );
     let parts_vec = fb.push_offset_vec(&[pt]);
     let root = fb.push_table(
@@ -914,12 +957,18 @@ fn parse_feature_bytes_per_feature_columns_override_header_columns() {
     let col_name = fb.push_str("local_id");
     let c0 = fb.push_table(
         2,
-        &[(0, FbField::Offset(col_name)), (1, FbField::U8(ColumnType::Int as u8))],
+        &[
+            (0, FbField::Offset(col_name)),
+            (1, FbField::U8(ColumnType::Int as u8)),
+        ],
     );
     let cols_vec = fb.push_offset_vec(&[c0]);
     let root = fb.push_table(
         3,
-        &[(1, FbField::Offset(props_vec)), (2, FbField::Offset(cols_vec))],
+        &[
+            (1, FbField::Offset(props_vec)),
+            (2, FbField::Offset(cols_vec)),
+        ],
     );
     let feat_bytes = fb.finish(root);
 

@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use cogzilla_catalog::{
     CatalogQuery, GeoparquetCatalog, GeoparquetOptions, SceneCatalog, wgs84_bbox_to_3857,
 };
-use cogzilla_io::{ByteStore, Bytes, IoError, MemoryByteStore, RangeResponse, RemoteValidator, TileByteReq};
-use mini_parquet::ParquetFile;
+use cogzilla_io::{
+    ByteStore, Bytes, IoError, MemoryByteStore, RangeResponse, RemoteValidator, TileByteReq,
+};
+use parqour::ParquetFile;
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -46,20 +48,12 @@ impl RecordingByteStore {
     }
 
     fn recorded_ranges(&self) -> Vec<(u64, u64)> {
-        self.ranges
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.ranges.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
 impl ByteStore for RecordingByteStore {
-    async fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> Result<RangeResponse, IoError> {
+    async fn get_range(&self, uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
         self.record_range(offset, len);
         self.inner.get_range(uri, offset, len).await
     }

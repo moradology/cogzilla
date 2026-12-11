@@ -4,8 +4,8 @@
 //!
 //! Input: raw bytes, tried as a complete file slice and as the tail of a larger file.
 use libfuzzer_sys::fuzz_target;
-use mini_parquet::geoparquet::GeoParquetSpatialIndex;
-use mini_parquet::*;
+use parqour::geoparquet::GeoParquetSpatialIndex;
+use parqour::*;
 
 fn poke(file: &ParquetFile) {
     let meta = file.metadata();

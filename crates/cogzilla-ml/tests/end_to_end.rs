@@ -9,6 +9,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use cogzilla_catalog::parquet_fixture::writer::{
+    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
+    write_geoparquet,
+};
 use cogzilla_ml::chip::{
     ChipConfig, ChipFormat, INCOMPLETE_SHARD_SUFFIX, RESUME_FINGERPRINT_FILE, evaluate_patch,
     parse_speckle_algo, run_chip_with_store, run_pipe_with_store,
@@ -24,19 +28,13 @@ use cogzilla_ml::stitch::{
 use cogzilla_ml::tensor::{
     SafeTensorDtype, decode_safetensors, f32_slice_to_le_bytes, parse_tar_entries,
 };
-use cogzilla_tiff::geotiff::{
-    GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
-use cogzilla_catalog::parquet_fixture::writer::{
-    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
-    write_geoparquet,
-};
-use mini_parquet::ParquetFile;
-use mini_parquet::geoparquet::parse_geo_metadata;
+use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_tiler::{
     CogReader, CrsModel, DatasetReader, MemoryByteStore, SampleType, SpeckleAlgorithm,
     TilerContext, ZarrCaches, get_algorithm_json,
 };
+use parqour::ParquetFile;
+use parqour::geoparquet::parse_geo_metadata;
 
 /// Build a synthetic 2-band F32 tiled COG in EPSG:32610 (San Francisco UTM 10N, 64x64 @ 10m).
 fn build_synthetic_utm_cog(width: u32, height: u32, origin_x: f64, origin_y: f64) -> Vec<u8> {
@@ -127,7 +125,12 @@ fn build_synthetic_labels_geoparquet(origin_x: f64, origin_y: f64) -> Vec<u8> {
     let crs = CrsModel::from_epsg(32610).unwrap();
     let (lon0, lat0) = crs.to_lonlat_deg(origin_x + 80.0, origin_y - 560.0);
     let (lon1, lat1) = crs.to_lonlat_deg(origin_x + 560.0, origin_y - 80.0);
-    let bb = [lon0.min(lon1), lat0.min(lat1), lon0.max(lon1), lat0.max(lat1)];
+    let bb = [
+        lon0.min(lon1),
+        lat0.min(lat1),
+        lon0.max(lon1),
+        lat0.max(lat1),
+    ];
     let wkb = encode_wkb_bbox_polygon(bb);
     let cols = vec![
         WriteColumn::required("class_id", WriteColumnData::Int32(vec![Some(1)])),
@@ -141,10 +144,7 @@ fn build_synthetic_labels_geoparquet(origin_x: f64, origin_y: f64) -> Vec<u8> {
 }
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla_ml_test_{name}_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("cogzilla_ml_test_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -175,9 +175,10 @@ async fn inspect_cog_geoparquet_and_stac_item() {
     store.insert("mem://labels.parquet", pq_bytes);
     store.insert("mem://item.json", stac_bytes);
 
-    let cog_info = inspect_uri_with_store(store.clone(), "mem://scene.tif", &InspectOptions::default())
-        .await
-        .unwrap();
+    let cog_info =
+        inspect_uri_with_store(store.clone(), "mem://scene.tif", &InspectOptions::default())
+            .await
+            .unwrap();
     assert_eq!(cog_info["kind"], "cog");
     assert_eq!(cog_info["width"], 64);
     assert_eq!(cog_info["height"], 64);
@@ -186,20 +187,22 @@ async fn inspect_cog_geoparquet_and_stac_item() {
     assert_eq!(cog_info["crs"]["epsg"], 32610);
     assert_eq!(cog_info["is_cog_tiled"], true);
 
-    let pq_info =
-        inspect_uri_with_store(store.clone(), "mem://labels.parquet", &InspectOptions::default())
-            .await
-            .unwrap();
+    let pq_info = inspect_uri_with_store(
+        store.clone(),
+        "mem://labels.parquet",
+        &InspectOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(pq_info["kind"], "geoparquet");
     assert_eq!(pq_info["num_rows"], 1);
     assert_eq!(pq_info["row_group_count"], 1);
     assert_eq!(pq_info["geo"]["version"], "1.1.0");
     assert!(pq_info["spatial_bounds"].is_array());
 
-    let stac_info =
-        inspect_uri_with_store(store, "mem://item.json", &InspectOptions::default())
-            .await
-            .unwrap();
+    let stac_info = inspect_uri_with_store(store, "mem://item.json", &InspectOptions::default())
+        .await
+        .unwrap();
     assert_eq!(stac_info["kind"], "stac_item");
     assert_eq!(stac_info["id"], "S2A_TEST_ITEM");
 }
@@ -211,9 +214,18 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
     let origin_y = 4_180_000.0;
 
     let store = MemoryByteStore::new();
-    store.insert("mem://rgb.tif", build_synthetic_utm_cog(64, 64, origin_x, origin_y));
-    store.insert("mem://dem.tif", build_synthetic_dem_cog(64, 64, origin_x, origin_y));
-    store.insert("mem://buildings.parquet", build_synthetic_labels_geoparquet(origin_x, origin_y));
+    store.insert(
+        "mem://rgb.tif",
+        build_synthetic_utm_cog(64, 64, origin_x, origin_y),
+    );
+    store.insert(
+        "mem://dem.tif",
+        build_synthetic_dem_cog(64, 64, origin_x, origin_y),
+    );
+    store.insert(
+        "mem://buildings.parquet",
+        build_synthetic_labels_geoparquet(origin_x, origin_y),
+    );
 
     // 1. SAMPLE (determinism + GeoParquet v1.1 manifest round-trip)
     let manifest_path = work.join("manifest.parquet");
@@ -227,13 +239,20 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
         out: Some(manifest_path.clone()),
         ..Default::default()
     };
-    let patches_run1 = sample_patches_with_store(store.clone(), &sample_cfg).await.unwrap();
-    let patches_run2 = sample_patches_with_store(store.clone(), &sample_cfg).await.unwrap();
+    let patches_run1 = sample_patches_with_store(store.clone(), &sample_cfg)
+        .await
+        .unwrap();
+    let patches_run2 = sample_patches_with_store(store.clone(), &sample_cfg)
+        .await
+        .unwrap();
     assert!(!patches_run1.is_empty());
-    assert_eq!(patches_run1, patches_run2, "--seed 42 sampling must be deterministic");
+    assert_eq!(
+        patches_run1, patches_run2,
+        "--seed 42 sampling must be deterministic"
+    );
     assert_eq!(patches_run1[0].epsg, 32610);
 
-    // Verify GeoParquet v1.1 manifest via mini_parquet reader
+    // Verify GeoParquet v1.1 manifest via parqour reader
     let manifest_bytes = std::fs::read(&manifest_path).unwrap();
     let manifest_pq = ParquetFile::from_slice(&manifest_bytes).unwrap();
     assert_eq!(manifest_pq.num_rows() as usize, patches_run1.len());
@@ -297,7 +316,10 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tar"))
         .collect();
     tar_files.sort();
-    assert!(!tar_files.is_empty(), "expected at least one written .tar shard");
+    assert!(
+        !tar_files.is_empty(),
+        "expected at least one written .tar shard"
+    );
     let shard0 = std::fs::read(&tar_files[0]).unwrap();
     assert!(shard0.len() >= 1024);
     assert!(shard0[shard0.len() - 1024..].iter().all(|&b| b == 0));
@@ -307,7 +329,11 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
         .find(|(n, _)| n.ends_with(".image.safetensors"))
         .expect("image safetensors entry");
     let hdr_len = u64::from_le_bytes(img_entry.1[0..8].try_into().unwrap()) as usize;
-    assert_eq!((8 + hdr_len) % 64, 0, "SafeTensors payload must be 64-byte aligned");
+    assert_eq!(
+        (8 + hdr_len) % 64,
+        0,
+        "SafeTensors payload must be 64-byte aligned"
+    );
     let dec_img = decode_safetensors(&img_entry.1).unwrap();
     assert_eq!(dec_img.tensors["data"].0, SafeTensorDtype::F32);
     assert_eq!(dec_img.tensors["data"].1, vec![2, 32, 32]);
@@ -389,7 +415,10 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
         .iter()
         .filter_map(|(n, _)| n.strip_suffix(".json").map(str::to_string))
         .collect();
-    assert!(ids0.is_disjoint(&ids1), "shards 0/2 and 1/2 must be disjoint");
+    assert!(
+        ids0.is_disjoint(&ids1),
+        "shards 0/2 and 1/2 must be disjoint"
+    );
     assert_eq!(ids0.len() + ids1.len(), reloaded_patches.len());
 
     // 5. STATS: verify Welford mean/std on constant band 2 (42.0) and label class weights
@@ -438,7 +467,10 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
 
     // Re-open stitched COG via CogReader to verify valid tiled COG output!
     let stitched_store = MemoryByteStore::new();
-    stitched_store.insert("mem://stitched.tif", std::fs::read(&stitched_cog_path).unwrap());
+    stitched_store.insert(
+        "mem://stitched.tif",
+        std::fs::read(&stitched_cog_path).unwrap(),
+    );
     let ctx = Arc::new(TilerContext::new(stitched_store, 16 * 1024 * 1024));
     let reader = CogReader::open(ctx, "mem://stitched.tif").await.unwrap();
     let info = reader.info();
@@ -455,7 +487,13 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
         height: 16,
         channels: 1,
         data: (0..256)
-            .map(|i| if (i % 16) >= 4 && (i % 16) < 12 && (i / 16) >= 4 && (i / 16) < 12 { 1.0 } else { 0.0 })
+            .map(|i| {
+                if (i % 16) >= 4 && (i % 16) < 12 && (i / 16) >= 4 && (i / 16) < 12 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
             .collect(),
         exact_i64: None,
         valid_mask: None,
@@ -478,7 +516,10 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
     let vec_pq = ParquetFile::from_slice(&vec_pq_bytes).unwrap();
     assert_eq!(vec_pq.num_rows(), 1);
     assert_eq!(
-        parse_geo_metadata(vec_pq.metadata()).unwrap().unwrap().version(),
+        parse_geo_metadata(vec_pq.metadata())
+            .unwrap()
+            .unwrap()
+            .version(),
         Some("1.1.0")
     );
 
@@ -614,14 +655,23 @@ async fn mosaic_recipe_composites_multiple_scenes_via_mosaic_reader() {
     let full_bounds = [-10.0, 40.0, -9.0, 41.0];
 
     let store = MemoryByteStore::new();
-    store.insert("mem://m/left.tif", build_const_geo_cog(left_bounds, 8, 8, 10.0));
-    store.insert("mem://m/right.tif", build_const_geo_cog(right_bounds, 8, 8, 30.0));
+    store.insert(
+        "mem://m/left.tif",
+        build_const_geo_cog(left_bounds, 8, 8, 10.0),
+    );
+    store.insert(
+        "mem://m/right.tif",
+        build_const_geo_cog(right_bounds, 8, 8, 30.0),
+    );
 
     let catalog_json = serde_json::json!([
         { "url": "mem://m/left.tif", "bbox": left_bounds },
         { "url": "mem://m/right.tif", "bbox": right_bounds }
     ]);
-    store.insert("mem://m/catalog.json", catalog_json.to_string().into_bytes());
+    store.insert(
+        "mem://m/catalog.json",
+        catalog_json.to_string().into_bytes(),
+    );
 
     let patch = ManifestPatch {
         patch_id: "mosaic_patch_0".into(),
@@ -676,16 +726,28 @@ async fn mosaic_recipe_composites_multiple_scenes_via_mosaic_reader() {
 
     for m in &ep.modalities {
         assert_eq!(m.channels, 1);
-        assert!(m.valid_mask.iter().all(|&v| v == 1), "{} should have 100% valid pixels", m.name);
+        assert!(
+            m.valid_mask.iter().all(|&v| v == 1),
+            "{} should have 100% valid pixels",
+            m.name
+        );
         // Left half (col 0..4) comes from left.tif (10.0), right half (col 4..8) from right.tif (30.0).
         for row in 0..8usize {
             for col in 0..4usize {
                 let v = m.data_f32[row * 8 + col];
-                assert!((v - 10.0).abs() < 1e-4, "{} left pixel ({row},{col}) = {v}", m.name);
+                assert!(
+                    (v - 10.0).abs() < 1e-4,
+                    "{} left pixel ({row},{col}) = {v}",
+                    m.name
+                );
             }
             for col in 4..8usize {
                 let v = m.data_f32[row * 8 + col];
-                assert!((v - 30.0).abs() < 1e-4, "{} right pixel ({row},{col}) = {v}", m.name);
+                assert!(
+                    (v - 30.0).abs() < 1e-4,
+                    "{} right pixel ({row},{col}) = {v}",
+                    m.name
+                );
             }
         }
     }
@@ -709,11 +771,35 @@ fn speckle_defaults_match_tiler_algorithm_registry() {
 
         let parsed = parse_speckle_algo(input).unwrap();
         match (canonical, parsed) {
-            ("lee", SpeckleAlgorithm::Lee { window, looks, to_db })
-            | ("refined_lee", SpeckleAlgorithm::RefinedLee { window, looks, to_db })
-            | ("gamma_map", SpeckleAlgorithm::GammaMap { window, looks, to_db }) => {
+            (
+                "lee",
+                SpeckleAlgorithm::Lee {
+                    window,
+                    looks,
+                    to_db,
+                },
+            )
+            | (
+                "refined_lee",
+                SpeckleAlgorithm::RefinedLee {
+                    window,
+                    looks,
+                    to_db,
+                },
+            )
+            | (
+                "gamma_map",
+                SpeckleAlgorithm::GammaMap {
+                    window,
+                    looks,
+                    to_db,
+                },
+            ) => {
                 assert_eq!(window, expected_window, "window mismatch for {input}");
-                assert!((looks - expected_looks).abs() < 1e-6, "looks mismatch for {input}");
+                assert!(
+                    (looks - expected_looks).abs() < 1e-6,
+                    "looks mismatch for {input}"
+                );
                 assert_eq!(to_db, expected_to_db, "to_db mismatch for {input}");
             }
             other => panic!("unexpected algorithm variant for {input}: {other:?}"),
@@ -801,8 +887,14 @@ async fn patch_error_includes_patch_id_and_modality_and_continue_on_error_record
     .await
     .unwrap_err()
     .to_string();
-    assert!(err.contains("patch_bad_02"), "error should contain patch_id: {err}");
-    assert!(err.contains("optical_stac"), "error should contain modality name: {err}");
+    assert!(
+        err.contains("patch_bad_02"),
+        "error should contain patch_id: {err}"
+    );
+    assert!(
+        err.contains("optical_stac"),
+        "error should contain modality name: {err}"
+    );
 
     // With continue_on_error = true, good_patch is emitted and bad_patch is recorded.
     let continue_cfg = ChipConfig {
@@ -899,7 +991,10 @@ async fn resume_detects_changed_recipe_or_shard_size_and_allows_legacy_dir_witho
         .await
         .unwrap_err()
         .to_string();
-    assert!(err_recipe.contains("recipe changed"), "expected recipe mismatch error: {err_recipe}");
+    assert!(
+        err_recipe.contains("recipe changed"),
+        "expected recipe mismatch error: {err_recipe}"
+    );
 
     // Changing shard_size must error on --resume.
     let changed_shard_cfg = ChipConfig {
@@ -951,8 +1046,14 @@ async fn geotiff_dir_writes_all_modalities_and_labels_and_rejects_traversal_patc
     let origin_x = 551_000.0;
     let origin_y = 4_182_000.0;
     let store = MemoryByteStore::new();
-    store.insert("mem://s2.tif", build_synthetic_utm_cog(32, 32, origin_x, origin_y));
-    store.insert("mem://dem.tif", build_synthetic_dem_cog(32, 32, origin_x, origin_y));
+    store.insert(
+        "mem://s2.tif",
+        build_synthetic_utm_cog(32, 32, origin_x, origin_y),
+    );
+    store.insert(
+        "mem://dem.tif",
+        build_synthetic_dem_cog(32, 32, origin_x, origin_y),
+    );
     store.insert(
         "mem://labels.parquet",
         build_synthetic_labels_geoparquet(origin_x, origin_y),
@@ -1022,10 +1123,22 @@ async fn geotiff_dir_writes_all_modalities_and_labels_and_rejects_traversal_patc
         .await
         .unwrap();
     assert_eq!(summary.patches_emitted, 1);
-    assert!(work.join("patch_000000.tif").exists(), "missing primary tif");
-    assert!(work.join("patch_000000.dem.tif").exists(), "missing extra modality tif");
-    assert!(work.join("patch_000000.mask.tif").exists(), "missing label mask tif");
-    assert!(work.join("patch_000000.json").exists(), "missing sidecar json");
+    assert!(
+        work.join("patch_000000.tif").exists(),
+        "missing primary tif"
+    );
+    assert!(
+        work.join("patch_000000.dem.tif").exists(),
+        "missing extra modality tif"
+    );
+    assert!(
+        work.join("patch_000000.mask.tif").exists(),
+        "missing label mask tif"
+    );
+    assert!(
+        work.join("patch_000000.json").exists(),
+        "missing sidecar json"
+    );
 
     // Verify traversal patch_id is rejected before touching disk.
     let mut bad_patch = patch;

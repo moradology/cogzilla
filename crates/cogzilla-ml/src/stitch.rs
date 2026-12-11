@@ -12,16 +12,16 @@ use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 
+use crate::geoparquet_writer::{
+    Column, ColumnData, GeoParquetSpec, Values, WriterOptions, write_geoparquet,
+};
 use cogzilla_tiff::geotiff::{
     BigTiffMode, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
     GeoTiffWriteOptions, try_write_geotiff_tiled_with_options,
 };
-use mini_parquet::writer::{
-    Column, ColumnData, GeoParquetSpec, Values, WriterOptions, encode_wkb_multipolygon,
-    encode_wkb_polygon, write_geoparquet,
-};
 use cogzilla_tiler::vector_grid::polygon_rings;
 use cogzilla_tiler::{ContourGrid, CrsModel};
+use parqour::wkb::{encode_wkb_multipolygon, encode_wkb_polygon};
 use serde_json::{Value, json};
 
 use crate::MlError;
@@ -159,7 +159,12 @@ pub fn load_stitch_patches(
                 .and_then(|s| s.to_str())
                 .unwrap_or("patch")
                 .to_string();
-            patches.push(decode_patch_safetensors(&pid, &raw, sidecar.as_ref(), tensor_name)?);
+            patches.push(decode_patch_safetensors(
+                &pid,
+                &raw,
+                sidecar.as_ref(),
+                tensor_name,
+            )?);
         } else {
             return Err(MlError::InvalidArgument(format!(
                 "unsupported stitch input file {}",
@@ -182,16 +187,18 @@ pub fn load_stitch_patches(
             let raw = std::fs::read(&path)?;
             load_patches_from_tar_bytes(&raw, tensor_name, modality_filter, &mut patches)?;
         } else if ext.eq_ignore_ascii_case("safetensors") {
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("patch");
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("patch");
             let Some(base_id) = filter_patch_stem(stem, modality_filter) else {
                 continue;
             };
             let sidecar = load_optional_sidecar(&input.join(format!("{base_id}.json")));
             let raw = std::fs::read(&path)?;
-            patches.push(decode_patch_safetensors(base_id, &raw, sidecar.as_ref(), tensor_name)?);
+            patches.push(decode_patch_safetensors(
+                base_id,
+                &raw,
+                sidecar.as_ref(),
+                tensor_name,
+            )?);
         }
     }
 
@@ -240,7 +247,12 @@ fn load_patches_from_tar_bytes(
 
     for (base, _full_name, data) in tensors {
         let sidecar = jsons.get(&base);
-        out.push(decode_patch_safetensors(&base, &data, sidecar, tensor_name)?);
+        out.push(decode_patch_safetensors(
+            &base,
+            &data,
+            sidecar,
+            tensor_name,
+        )?);
     }
     Ok(())
 }
@@ -372,7 +384,9 @@ fn decode_bytes_to_f32(dtype: SafeTensorDtype, bytes: &[u8]) -> Result<Vec<f32>,
     Ok(match dtype {
         SafeTensorDtype::F32 => decode_chunks(bytes, f32::from_le_bytes),
         SafeTensorDtype::F64 => decode_chunks(bytes, |c| f64::from_le_bytes(c) as f32),
-        SafeTensorDtype::U8 | SafeTensorDtype::Bool => bytes.iter().map(|&b| f32::from(b)).collect(),
+        SafeTensorDtype::U8 | SafeTensorDtype::Bool => {
+            bytes.iter().map(|&b| f32::from(b)).collect()
+        }
         SafeTensorDtype::I8 => bytes.iter().map(|&b| f32::from(b as i8)).collect(),
         SafeTensorDtype::U16 => decode_chunks(bytes, |c| f32::from(u16::from_le_bytes(c))),
         SafeTensorDtype::I16 => decode_chunks(bytes, |c| f32::from(i16::from_le_bytes(c))),
@@ -396,7 +410,9 @@ fn decode_bytes_to_i64(
     validate_tensor_bytes(dtype, bytes)?;
     Ok(Some(match dtype {
         SafeTensorDtype::F32 | SafeTensorDtype::F64 | SafeTensorDtype::F16 => return Ok(None),
-        SafeTensorDtype::U8 | SafeTensorDtype::Bool => bytes.iter().map(|&b| i64::from(b)).collect(),
+        SafeTensorDtype::U8 | SafeTensorDtype::Bool => {
+            bytes.iter().map(|&b| i64::from(b)).collect()
+        }
         SafeTensorDtype::I8 => bytes.iter().map(|&b| i64::from(b as i8)).collect(),
         SafeTensorDtype::U16 => decode_chunks(bytes, |c| i64::from(u16::from_le_bytes(c))),
         SafeTensorDtype::I16 => decode_chunks(bytes, |c| i64::from(i16::from_le_bytes(c))),
@@ -555,9 +571,18 @@ fn compute_mosaic_layout(patches: &[StitchPatch]) -> Result<MosaicLayout, MlErro
         let far_y = dy + f64::from(p.height) * ((-p.affine[4] - res_y) / res_y);
         let skew_x = f64::from(p.height) * p.affine[1] / res_x;
         let skew_y = -f64::from(p.width) * p.affine[3] / res_y;
-        if [dx, dy, far_x, far_y, dx + skew_x, dy + skew_y, far_x + skew_x, far_y + skew_y]
-            .iter()
-            .any(|v| !v.is_finite() || v.abs() > GRID_SUBPIXEL_TOLERANCE)
+        if [
+            dx,
+            dy,
+            far_x,
+            far_y,
+            dx + skew_x,
+            dy + skew_y,
+            far_x + skew_x,
+            far_y + skew_y,
+        ]
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > GRID_SUBPIXEL_TOLERANCE)
         {
             return Err(MlError::InvalidArgument(format!(
                 "patch {:?} has subpixel grid offset relative to {:?}: near ({dx}, {dy}), far ({far_x}, {far_y}) reference pixels",
@@ -779,19 +804,26 @@ fn blend_center_crop_band0_f64(
     patches: &[StitchPatch],
     layout: &MosaicLayout,
 ) -> Result<Vec<f64>, MlError> {
-    let selected = center_crop_strip(patches, layout, 0..layout.height as usize, 1, Ok(f64::NAN), |patch, i| {
-        if let Some(ids) = &patch.exact_i64 {
-            let id = ids[i];
-            Some(if (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&id) {
-                Ok(id as f64)
+    let selected = center_crop_strip(
+        patches,
+        layout,
+        0..layout.height as usize,
+        1,
+        Ok(f64::NAN),
+        |patch, i| {
+            if let Some(ids) = &patch.exact_i64 {
+                let id = ids[i];
+                Some(if (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&id) {
+                    Ok(id as f64)
+                } else {
+                    Err((patch.patch_id.as_str(), id))
+                })
             } else {
-                Err((patch.patch_id.as_str(), id))
-            })
-        } else {
-            let v = patch.data[i];
-            v.is_finite().then_some(Ok(f64::from(v)))
-        }
-    });
+                let v = patch.data[i];
+                v.is_finite().then_some(Ok(f64::from(v)))
+            }
+        },
+    );
     selected.into_iter().collect::<Result<_, _>>().map_err(|(patch_id, id)| {
         MlError::InvalidArgument(format!(
             "patch {patch_id:?} class ID {id} exceeds the exact integer range of f64 for polygonization"
@@ -830,10 +862,17 @@ pub fn stitch_to_f32_grid(
 }
 
 /// Choose an exact signed output type. Reserve an unused fill when none is supplied.
-fn integer_cog_type(patches: &[StitchPatch], nodata: Option<f32>) -> Result<(GeoTiffSample, i64), MlError> {
+fn integer_cog_type(
+    patches: &[StitchPatch],
+    nodata: Option<f32>,
+) -> Result<(GeoTiffSample, i64), MlError> {
     let mut min = i64::MAX;
     let mut max = i64::MIN;
-    for &id in patches.iter().filter_map(|p| p.exact_i64.as_ref()).flatten() {
+    for &id in patches
+        .iter()
+        .filter_map(|p| p.exact_i64.as_ref())
+        .flatten()
+    {
         min = min.min(id);
         max = max.max(id);
     }
@@ -847,7 +886,9 @@ fn integer_cog_type(patches: &[StitchPatch], nodata: Option<f32>) -> Result<(Geo
             v as i64
         }
         Some(_) => {
-            return Err(MlError::InvalidArgument("integer COG requires integer nodata in i64 range".into()));
+            return Err(MlError::InvalidArgument(
+                "integer COG requires integer nodata in i64 range".into(),
+            ));
         }
         None if fits_i32 && min > i64::from(i32::MIN) => i64::from(i32::MIN),
         None if fits_i32 && max < i64::from(i32::MAX) => i64::from(i32::MAX),
@@ -859,8 +900,11 @@ fn integer_cog_type(patches: &[StitchPatch], nodata: Option<f32>) -> Result<(Geo
             ));
         }
     };
-    let sample =
-        if fits_i32 && i32::try_from(fill).is_ok() { GeoTiffSample::I32 } else { GeoTiffSample::I64 };
+    let sample = if fits_i32 && i32::try_from(fill).is_ok() {
+        GeoTiffSample::I32
+    } else {
+        GeoTiffSample::I64
+    };
     Ok((sample, fill))
 }
 
@@ -924,61 +968,65 @@ pub fn stitch_patches(
             let mut cached_strip_h: usize = 0;
             let mut hann_wx: Vec<f64> = Vec::new();
 
-            let cog_bytes = try_write_geotiff_tiled_with_options(&spec, opts, |tx, ty, band, dst| {
-                if cached_ty != Some(ty) {
-                    let row_start = (ty * ts) as usize;
-                    let strip_h = (ts as usize).min((layout.height as usize).saturating_sub(row_start));
-                    cached_strip = if let Some((_, fill)) = integer {
-                        let ids = center_crop_strip(
-                            patches,
-                            &layout,
-                            row_start..row_start + strip_h,
-                            layout.channels,
-                            fill,
-                            |patch, i| patch.exact_i64.as_ref().map(|ids| ids[i]),
-                        );
-                        if sample == GeoTiffSample::I32 {
-                            ids.into_iter().flat_map(|v| (v as i32).to_le_bytes()).collect()
+            let cog_bytes =
+                try_write_geotiff_tiled_with_options(&spec, opts, |tx, ty, band, dst| {
+                    if cached_ty != Some(ty) {
+                        let row_start = (ty * ts) as usize;
+                        let strip_h =
+                            (ts as usize).min((layout.height as usize).saturating_sub(row_start));
+                        cached_strip = if let Some((_, fill)) = integer {
+                            let ids = center_crop_strip(
+                                patches,
+                                &layout,
+                                row_start..row_start + strip_h,
+                                layout.channels,
+                                fill,
+                                |patch, i| patch.exact_i64.as_ref().map(|ids| ids[i]),
+                            );
+                            if sample == GeoTiffSample::I32 {
+                                ids.into_iter()
+                                    .flat_map(|v| (v as i32).to_le_bytes())
+                                    .collect()
+                            } else {
+                                ids.into_iter().flat_map(i64::to_le_bytes).collect()
+                            }
                         } else {
-                            ids.into_iter().flat_map(i64::to_le_bytes).collect()
-                        }
-                    } else {
-                        blend_strip(
-                            patches,
-                            &layout,
-                            row_start,
-                            strip_h,
-                            cfg.blend,
-                            nodata_fill,
-                            &mut hann_wx,
-                        )
-                        .into_iter()
-                        .flat_map(f32::to_le_bytes)
-                        .collect()
-                    };
-                    cached_strip_h = strip_h;
-                    cached_ty = Some(ty);
-                }
-                let strip_pixels = cached_strip_h * (layout.width as usize);
-                let col_start = (tx * ts) as usize;
-                let tile_w = ts as usize;
-                let valid_w = tile_w.min((layout.width as usize).saturating_sub(col_start));
-                let valid_h = cached_strip_h;
-                let band_base = (band as usize) * strip_pixels;
+                            blend_strip(
+                                patches,
+                                &layout,
+                                row_start,
+                                strip_h,
+                                cfg.blend,
+                                nodata_fill,
+                                &mut hann_wx,
+                            )
+                            .into_iter()
+                            .flat_map(f32::to_le_bytes)
+                            .collect()
+                        };
+                        cached_strip_h = strip_h;
+                        cached_ty = Some(ty);
+                    }
+                    let strip_pixels = cached_strip_h * (layout.width as usize);
+                    let col_start = (tx * ts) as usize;
+                    let tile_w = ts as usize;
+                    let valid_w = tile_w.min((layout.width as usize).saturating_sub(col_start));
+                    let valid_h = cached_strip_h;
+                    let band_base = (band as usize) * strip_pixels;
 
-                // Pre-fill padded tile area with nodata_fill
-                let size = sample.byte_width();
-                for chunk in dst.chunks_exact_mut(size) {
-                    chunk.copy_from_slice(&pad[..size]);
-                }
-                for ly in 0..valid_h {
-                    let src = (band_base + ly * layout.width as usize + col_start) * size;
-                    let dst_row = ly * tile_w * size;
-                    dst[dst_row..dst_row + valid_w * size]
-                        .copy_from_slice(&cached_strip[src..src + valid_w * size]);
-                }
-            })
-            .map_err(|e| MlError::Raster(format!("failed to encode stitched COG: {e}")))?;
+                    // Pre-fill padded tile area with nodata_fill
+                    let size = sample.byte_width();
+                    for chunk in dst.chunks_exact_mut(size) {
+                        chunk.copy_from_slice(&pad[..size]);
+                    }
+                    for ly in 0..valid_h {
+                        let src = (band_base + ly * layout.width as usize + col_start) * size;
+                        let dst_row = ly * tile_w * size;
+                        dst[dst_row..dst_row + valid_w * size]
+                            .copy_from_slice(&cached_strip[src..src + valid_w * size]);
+                    }
+                })
+                .map_err(|e| MlError::Raster(format!("failed to encode stitched COG: {e}")))?;
 
             write_atomic(&cfg.out, &cog_bytes)?;
             0
@@ -1055,7 +1103,9 @@ fn extract_vector_features(
     let mut out = Vec::new();
     if let Some(inc) = cfg.isoband_increment {
         if !inc.is_finite() || inc <= 0.0 {
-            return Err(MlError::InvalidArgument("isoband increment must be finite and positive".into()));
+            return Err(MlError::InvalidArgument(
+                "isoband increment must be finite and positive".into(),
+            ));
         }
         let Some((vmin, vmax)) = grid.finite_min_max() else {
             return Ok(out);
@@ -1065,7 +1115,9 @@ fn extract_vector_features(
         let first = (vmin / step).floor();
         let last = (vmax / step).floor();
         if !first.is_finite() || !last.is_finite() {
-            return Err(MlError::InvalidArgument("isoband increment is below grid value precision".into()));
+            return Err(MlError::InvalidArgument(
+                "isoband increment is below grid value precision".into(),
+            ));
         }
         let count = last - first + 2.0;
         if !count.is_finite() || count > MAX_LEVELS as f64 {
@@ -1073,9 +1125,13 @@ fn extract_vector_features(
                 "isobands require {count} thresholds, limit is {MAX_LEVELS}"
             )));
         }
-        let levels: Vec<_> = (0..count as usize).map(|i| (first + i as f64) * step).collect();
+        let levels: Vec<_> = (0..count as usize)
+            .map(|i| (first + i as f64) * step)
+            .collect();
         if levels.iter().any(|v| !v.is_finite()) || levels.windows(2).any(|p| p[0] >= p[1]) {
-            return Err(MlError::InvalidArgument("isoband increment is below grid value precision".into()));
+            return Err(MlError::InvalidArgument(
+                "isoband increment is below grid value precision".into(),
+            ));
         }
         let bands = grid.isobands(&levels, 0).map_err(MlError::Raster)?;
         for (idx, band) in bands.into_iter().enumerate() {
@@ -1132,8 +1188,11 @@ fn reproject_polygons(
         for ring in poly {
             let mut out_ring = Vec::with_capacity(ring.len());
             for &[x, y] in ring {
-                let (lon, lat) =
-                    if src_crs.is_wgs84_degrees() { (x, y) } else { src_crs.to_lonlat_deg(x, y) };
+                let (lon, lat) = if src_crs.is_wgs84_degrees() {
+                    (x, y)
+                } else {
+                    src_crs.to_lonlat_deg(x, y)
+                };
                 xmin = xmin.min(lon);
                 ymin = ymin.min(lat);
                 xmax = xmax.max(lon);
@@ -1158,7 +1217,12 @@ fn write_vector_features(
             let mut class_ids = Vec::with_capacity(features.len());
             let mut bboxes = Vec::with_capacity(features.len());
             let mut geoms = Vec::with_capacity(features.len());
-            let mut global_bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            let mut global_bb = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
 
             for f in features {
                 class_ids.push(f.class_id);
