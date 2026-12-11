@@ -1249,7 +1249,7 @@ fn write_vector_features(
             if !features.is_empty() {
                 geo = geo.with_bbox(global_bb);
             }
-            let bytes = write_geoparquet(&cols, &geo, &WriterOptions::default())?;
+            let bytes = write_geoparquet(&cols, &geo, &WriterOptions)?;
             write_atomic(out_path, &bytes)
         }
         StitchOutputFormat::GeoJsonSeq => {

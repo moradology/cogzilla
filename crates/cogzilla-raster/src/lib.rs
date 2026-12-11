@@ -5,7 +5,7 @@
 
 //! Shared raster vocabulary across all cogzilla crates (`SampleType`, `Affine2D`, and `DemAlgorithm`).
 //!
-//! Kept format-agnostic with zero dependencies so TIFF, Zarr, kernel, codec, projection,
+//! Re-exports spatial types from `pure-proj` so TIFF, Zarr, kernel, codec, projection,
 //! IO, GPU, and server crates share one definition of pixel sample types, 2D geotransforms,
 //! and DEM algorithm descriptors.
 //!

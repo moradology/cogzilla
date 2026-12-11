@@ -134,24 +134,24 @@ needless_range_loop = "allow"
 
 [workspace.dependencies]
 # Extracted external crates (moradology/*).
-isoline = { git = "ssh://git@github.com/moradology/isoline.git", branch = "main" }
-cmaps = { git = "ssh://git@github.com/moradology/cmaps.git", branch = "main" }
-zarr-virtual = { git = "ssh://git@github.com/moradology/zarr-virtual.git", branch = "main" }
-cog-header = { git = "ssh://git@github.com/moradology/cog-header.git", branch = "main" }
-deltiff = { git = "ssh://git@github.com/moradology/deltiff.git", branch = "main" }
-tifflzw = { git = "ssh://git@github.com/moradology/tifflzw.git", branch = "main" }
-jxlite = { git = "ssh://git@github.com/moradology/jxlite.git", branch = "main" }
-pnjet = { git = "ssh://git@github.com/moradology/pnjet.git", branch = "main", default-features = false }
-pure-proj = { git = "ssh://git@github.com/moradology/pure-proj.git", branch = "main" }
-exactcover = { git = "ssh://git@github.com/moradology/exactcover.git", branch = "main" }
-rastermath = { git = "ssh://git@github.com/moradology/rastermath.git", branch = "main" }
+isoline = { version = "0.1", git = "ssh://git@github.com/moradology/isoline.git", branch = "main" }
+cmaps = { version = "0.1", git = "ssh://git@github.com/moradology/cmaps.git", branch = "main" }
+zarr-virtual = { version = "0.1", git = "ssh://git@github.com/moradology/zarr-virtual.git", branch = "main" }
+cog-header = { version = "0.1", git = "ssh://git@github.com/moradology/cog-header.git", branch = "main" }
+deltiff = { version = "0.1", git = "ssh://git@github.com/moradology/deltiff.git", branch = "main" }
+tifflzw = { version = "0.1", git = "ssh://git@github.com/moradology/tifflzw.git", branch = "main" }
+jxlite = { version = "0.1", git = "ssh://git@github.com/moradology/jxlite.git", branch = "main" }
+pnjet = { version = "0.1", git = "ssh://git@github.com/moradology/pnjet.git", rev = "9db62d7a263d292eccbcf6705304c0b60c76ea4d", default-features = false }
+pure-proj = { version = "0.1", git = "ssh://git@github.com/moradology/pure-proj.git", branch = "main" }
+exactcover = { version = "0.1", git = "ssh://git@github.com/moradology/exactcover.git", branch = "main" }
+rastermath = { version = "0.1", git = "ssh://git@github.com/moradology/rastermath.git", branch = "main" }
 # Internal publishable workspace crates (lockstep version with [workspace.package]).
 # Crates with default features set `default-features = false` here so members can
 # opt into minimal/WASM feature sets cleanly under Rust 1.88 workspace inheritance
 # (members wanting defaults pass `default-features = true`).
 cogzilla-rt = { version = "0.15.0", path = "crates/cogzilla-rt" }
 cogzilla-raster = { version = "0.15.0", path = "crates/cogzilla-raster" }
-blosc-decode = { git = "ssh://git@github.com/moradology/blosc-decode.git", branch = "main" }
+blosc-decode = { version = "0.1", git = "https://github.com/moradology/blosc-decode", rev = "86eef47a172ae6d7da7d82faed42d5bdc1a47566" }
 cogzilla-codec = { version = "0.15.0", path = "crates/cogzilla-codec", default-features = false }
 cogzilla-proj = { version = "0.15.0", path = "crates/cogzilla-proj" }
 cogzilla-tiff = { version = "0.15.0", path = "crates/cogzilla-tiff", default-features = false }
@@ -159,7 +159,7 @@ cogzilla-tms = { version = "0.15.0", path = "crates/cogzilla-tms" }
 cogzilla-kernel = { version = "0.15.0", path = "crates/cogzilla-kernel", default-features = false }
 cogzilla-gpu = { version = "0.15.0", path = "crates/cogzilla-gpu" }
 cogzilla-io = { version = "0.15.0", path = "crates/cogzilla-io", default-features = false }
-parqour = { git = "ssh://git@github.com/moradology/parqour.git", branch = "main", default-features = false, features = ["snappy", "gzip", "zstd", "geoparquet"] }
+parqour = { version = "0.1", git = "ssh://git@github.com/moradology/parqour.git", rev = "d439ae3c41e7ece1a5b314eab0f7ae1497a9fa00", default-features = false, features = ["snappy", "gzip", "zstd", "geoparquet"] }
 cogzilla-zarr = { version = "0.15.0", path = "crates/cogzilla-zarr", default-features = false }
 cogzilla-zonal = { version = "0.15.0", path = "crates/cogzilla-zonal", default-features = false }
 cogzilla-pmtiles = { version = "0.15.0", path = "crates/cogzilla-pmtiles", default-features = false }

@@ -149,7 +149,7 @@ dependencies = [
 [[package]]
 name = "blosc-decode"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/blosc-decode.git?branch=main#d8d7efcd8ee831fe4166fb3f62ab844ce6ba9dfa"
+source = "git+https://github.com/moradology/blosc-decode?rev=86eef47a172ae6d7da7d82faed42d5bdc1a47566#86eef47a172ae6d7da7d82faed42d5bdc1a47566"
 
 [[package]]
 name = "brotli"
@@ -250,7 +250,7 @@ dependencies = [
 [[package]]
 name = "cmaps"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#a9779107f43a6e1884898002982a0b74c2253941"
+source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#cafce6fc9eac27f91ee983ad03a3fb6ae73a2239"
 dependencies = [
  "serde_json",
 ]
@@ -294,8 +294,9 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
  "cogzilla-zonal",
+ "exactcover",
  "futures-util",
- "mini-parquet",
+ "parqour",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -309,17 +310,20 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
  "crc32fast",
+ "deltiff",
  "flate2",
  "image-webp",
  "jxl-oxide",
  "jxl-render",
+ "jxlite",
  "lerc-core",
  "lerc-reader",
  "libdeflater",
  "libwebp-sys",
+ "pnjet",
  "ruzstd",
  "thiserror 2.0.21",
- "tiff-predictor",
+ "tifflzw",
  "zstd-sys",
  "zune-jpeg",
 ]
@@ -338,7 +342,7 @@ dependencies = [
  "cogzilla-zarr",
  "hyper",
  "libfuzzer-sys",
- "mini-parquet",
+ "parqour",
  "serde_json",
  "tokio",
 ]
@@ -361,8 +365,8 @@ dependencies = [
  "hex",
  "hmac",
  "js-sys",
- "mini-parquet",
  "parking_lot",
+ "parqour",
  "quick-xml",
  "reqwest",
  "ring",
@@ -386,14 +390,13 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-proj",
  "cogzilla-raster",
- "crc32fast",
  "flate2",
  "image-webp",
  "isoline",
  "jpeg-encoder",
- "libdeflater",
  "libwebp-sys",
  "mozjpeg",
+ "pnjet",
  "rastermath",
  "ravif",
  "serde_json",
@@ -464,7 +467,7 @@ dependencies = [
  "dashmap",
  "futures-util",
  "half",
- "mini-parquet",
+ "parqour",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -593,6 +596,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "deltiff"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/deltiff.git?branch=main#545b9e3afb1ae3e304df5457c778ce399a12300f"
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -688,7 +696,7 @@ dependencies = [
 [[package]]
 name = "exactcover"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#b4f703f770ee791b72d5d798e41a141528b16a00"
+source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#a066965049bedced5fed91deb8c01135bd2296bb"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -1133,7 +1141,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "isoline"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#b063093ef30fd3eb77bf70a5297244f7fdb19122"
+source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#f9ad5742735e3fe956bd3e34ca928a70d0afdeb2"
 
 [[package]]
 name = "itertools"
@@ -1354,6 +1362,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "jxlite"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/jxlite.git?branch=main#27ad3027cbe85321782716ba4070aac330460008"
+
+[[package]]
 name = "lerc-core"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1474,19 +1487,6 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
-
-[[package]]
-name = "mini-parquet"
-version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/mini-parquet.git?branch=main#ce3c8c127ae5a6f1ed1345b7b39f412e8dc6f199"
-dependencies = [
- "brotli",
- "flate2",
- "ruzstd",
- "serde_json",
- "snap",
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "mio"
@@ -1641,6 +1641,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "parqour"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/parqour.git?rev=d439ae3c41e7ece1a5b314eab0f7ae1497a9fa00#d439ae3c41e7ece1a5b314eab0f7ae1497a9fa00"
+dependencies = [
+ "blosc-decode",
+ "brotli",
+ "serde_json",
+ "snap",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1675,6 +1687,17 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "pnjet"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/pnjet.git?rev=9db62d7a263d292eccbcf6705304c0b60c76ea4d#9db62d7a263d292eccbcf6705304c0b60c76ea4d"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "flate2",
+ "libdeflater",
+]
 
 [[package]]
 name = "potential_utf"
@@ -2332,9 +2355,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiff-predictor"
+name = "tifflzw"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/tiff-predictor.git?branch=main#77cd3be95d62e16553bb48dc5ed7ccf0bd06d2b3"
+source = "git+ssh://git@github.com/moradology/tifflzw.git?branch=main#003d7094c21742eb30d6ea42be1a37798b08c37f"
 
 [[package]]
 name = "time"

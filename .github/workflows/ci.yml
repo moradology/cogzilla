@@ -368,11 +368,14 @@ jobs:
           # $TEST_CMD is left unquoted so that "check --tests" splits into two arguments.
           cargo $TEST_CMD -p cogzilla-codec --no-default-features --locked
           cargo $TEST_CMD -p cogzilla-kernel --no-default-features --locked
+          # Isolate these builds so the tiler cannot supply missing dependency features.
+          cargo check -p cogzilla-kernel --no-default-features --features jpeg-encode --locked
+          cargo test -p cogzilla-catalog --lib --locked parquet_fixture::catalog_reads_brotli_pages
           cargo check -p cogzilla-tiler --no-default-features --locked
           cargo $TEST_CMD -p cogzilla-tiler --no-default-features --features full-codecs,expr-vm,vector,writer --locked
           cargo check -p cogzilla-tiler --no-default-features --features pmtiles --locked
           cargo check -p cogzilla-tiler --no-default-features --features native-io --locked
-          if cargo tree -p cogzilla-tiler --no-default-features --features native-io --locked | grep -E "cogzilla-(zarr|pmtiles|catalog|parquet)"; then
+          if cargo tree -p cogzilla-tiler --edges normal --no-default-features --features native-io --locked | grep -E "cogzilla-(zarr|pmtiles|catalog)|parqour "; then
             echo "ERROR: COG-only cogzilla-tiler unexpectedly pulled in format crates" >&2
             exit 1
           fi

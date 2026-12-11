@@ -167,7 +167,7 @@ pub fn encode_manifest_geoparquet(patches: &[ManifestPatch]) -> Result<Vec<u8>, 
         geo = geo.with_bbox(global_bbox);
     }
 
-    write_geoparquet(&cols, &geo, &WriterOptions::default())
+    write_geoparquet(&cols, &geo, &WriterOptions)
 }
 
 /// Read a manifest from `.parquet` (GeoParquet v1.1) or `.jsonl`.

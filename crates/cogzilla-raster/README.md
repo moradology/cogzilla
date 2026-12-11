@@ -2,7 +2,7 @@
 
 Format-agnostic raster vocabulary shared across all [Cogzilla](https://github.com/moradology/cogzilla) crates.
 
-`cogzilla-raster` has zero runtime dependencies so TIFF, Zarr, codec, projection, kernel, I/O, GPU, and server crates share one canonical definition of pixel sample types, 2D geotransforms, bounding boxes, SIMD-aligned decoded band slabs, and algorithm descriptors.
+`cogzilla-raster` re-exports spatial primitives from `pure-proj` so TIFF, Zarr, codec, projection, kernel, I/O, GPU, and server crates share one canonical definition of pixel sample types, 2D geotransforms, bounding boxes, SIMD-aligned decoded band slabs, and algorithm descriptors.
 
 ## Main Public Entry Points
 
@@ -57,7 +57,7 @@ assert!(!band.sample(1).expect("index 1 in bounds").valid);
 
 ## Features & Toolchain Requirements
 
-- **No Cargo features**: pure Rust with zero external dependencies.
+- The optional `geojson` feature enables `serde_json`. Spatial types come from `pure-proj` in every configuration.
 - **No native C toolchain required**: works out of the box on native targets and `wasm32-unknown-unknown`.
 
 ## Pre-1.0 Compatibility

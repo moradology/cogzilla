@@ -20,7 +20,7 @@ cargo add cogzilla-catalog
 For a pure-Rust or `wasm32-unknown-unknown` build without native Tokio I/O or C codecs:
 
 ```sh
-cargo add cogzilla-catalog --no-default-features --features brotli
+cargo add cogzilla-catalog --no-default-features --features parquet,brotli
 ```
 
 Requires Rust **1.88+**.
@@ -46,11 +46,11 @@ assert_eq!(grid.rows, 256 * 5);
 
 ## Features & Toolchain Requirements
 
-- `default` = `["native-io", "c-codecs", "brotli", "parquet"]`
+- `default` = `["native-io", "c-codecs", "brotli", "parquet", "zones"]`
 - `native-io` — enables `cogzilla-io/native-io`, `tokio`, and `ahash`.
 - `parquet` — enables Parquet row-group pruning and the native `GeoparquetCatalog` backend.
 - `c-codecs` — enables C-accelerated Deflate/Zstd codecs via `cogzilla-codec/c-codecs` (**requires a C compiler** on non-WASM targets).
-- `brotli` — enables Brotli decompression for GeoParquet pages.
+- `brotli` — enables Brotli in the codec layer and in Parqour when `parquet` is enabled.
 - `test-fixtures` — exposes helper fixtures for integration tests.
 - Disable `native-io` and `c-codecs` for a pure-Rust / `wasm32` build.
 
