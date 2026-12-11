@@ -728,7 +728,7 @@ def dump_with_pyarrow(parquet_path: Path) -> dict[str, Any]:
                 {
                     "name": path,
                     "physical_type": col_schema.physical_type,
-                    "reason": "INT96 is unsupported by parqour",
+                    "reason": "INT96 is excluded from the flat comparison",
                 }
             )
             continue
@@ -780,25 +780,91 @@ def run_rust_parquet_dump(parquet_paths: list[Path]) -> list[dict[str, Any]]:
     parqour_dir = Path(
         os.environ.get("PARQOUR_DIR", REPO_ROOT.parent / "parqour")
     )
-    cmd = [
-        "cargo",
-        "run",
-        "--quiet",
-        "--locked",
-        "--example",
-        "parquet_oracle_dump",
-        "--",
-        *[str(p) for p in parquet_paths],
-    ]
-    proc = subprocess.run(
-        cmd,
-        cwd=parqour_dir,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    parsed = json.loads(proc.stdout)
-    return parsed if isinstance(parsed, list) else [parsed]
+    # v2 omits file names. Run one input per invocation to preserve path identity.
+    dumps = []
+    for path in parquet_paths:
+        proc = subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--locked",
+                "--example",
+                "parquet_oracle_dump",
+                "--",
+                "--mode",
+                "v2",
+                str(path.resolve()),
+            ],
+            cwd=parqour_dir,
+            stdout=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+        dumps.append(flatten_parqour_dump(path, json.loads(proc.stdout)))
+    return dumps
+
+
+def _physical_value(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    if "bytes_hex" in value:
+        return bytes.fromhex(value["bytes_hex"])
+    for key, fmt, size in (("f32_bits", "<f", 4), ("f64_bits", "<d", 8)):
+        if key in value:
+            return struct.unpack(fmt, value[key].to_bytes(size, "little"))[0]
+    raise ValueError(f"unexpected Parqour physical value {value!r}")
+
+
+def flatten_parqour_dump(path: Path, dump: dict[str, Any]) -> dict[str, Any]:
+    """Reconstruct flat nullable columns from Parqour v2 dense row-group leaves."""
+    if dump.get("schema_version") != 2 or dump.get("ok") is False:
+        raise ValueError(f"{path}: {dump.get('error', 'expected a v2 dump')}")
+    groups = dump["row_groups"]
+    if (
+        len(groups) != dump["num_row_groups"]
+        or sum(g["num_rows"] for g in groups) != dump["num_rows"]
+    ):
+        raise ValueError(f"{path}: inconsistent row group counts")
+    for i, group in enumerate(groups):
+        if group["rg_index"] != i or len(group["leaves"]) != len(dump["leaves"]):
+            raise ValueError(f"{path}: inconsistent row group {i}")
+    columns, skipped = [], []
+    for index, leaf in enumerate(dump["leaves"]):
+        if leaf["max_rep_level"]:
+            continue
+        name = ".".join(leaf["path"])
+        physical = leaf["physical_type"]
+        if physical == "INT96":
+            skipped.append({"name": name, "physical_type": physical})
+            continue
+        values = []
+        for group in groups:
+            data = group["leaves"][index]
+            if data["path"] != leaf["path"] or data["leaf_index"] != index:
+                raise ValueError(f"{path}: unexpected leaf for {name}")
+            if not data["ok"]:
+                raise ValueError(f"{path}: {name}: {data['error']}")
+            levels, dense = data["def_levels"], data["values"]
+            present = leaf["max_def_level"]
+            if (
+                len(levels) != group["num_rows"]
+                or any(d < 0 or d > present for d in levels)
+                or levels.count(present) != len(dense)
+            ):
+                raise ValueError(f"{path}: inconsistent definition levels for {name}")
+            items = iter(dense)
+            values.extend(
+                _physical_value(next(items)) if d == present else None for d in levels
+            )
+        columns.append({"name": name, "physical_type": physical, "values": values})
+    return {
+        "path": str(path),
+        "num_rows": dump["num_rows"],
+        "num_row_groups": len(groups),
+        "columns": columns,
+        "skipped_columns": skipped,
+    }
 
 
 def run_rust_geoparquet_queries(
