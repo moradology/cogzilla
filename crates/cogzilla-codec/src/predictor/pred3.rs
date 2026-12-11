@@ -8,7 +8,7 @@ use super::pred1::{
 };
 use super::{
     BandStatAcc, check_complex_f32, check_complex_f64, check_val, check_val_f64,
-    deltiff_prefix_sum_row, map_deltiff_err, validate_tile_buf,
+    deltiff_prefix_sum_row, map_deltiff_err, normalize_f32_slice_stats, validate_tile_buf,
 };
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
@@ -30,59 +30,56 @@ pub fn reconstruct_predictor3(
     bands_in_tile: usize,
     nodata: Option<f32>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 4)?;
+    let (pixels, _, row_bytes) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 4)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
+    let w = tile_w as usize;
+    let h = tile_h as usize;
 
-    let mut bands = Vec::with_capacity(bands_in_tile);
-    if bands_in_tile == 1 {
-        let mut slab = AlignedF32Slab::new_uninit(pixels);
-        if pixels > 0 {
-            let layout = deltiff::Layout::new(tile_w as usize, tile_h as usize, 1)
-                .map_err(map_deltiff_err)?;
-            deltiff::predictor3::decode_to_planar_in_place(raw, layout, slab.as_mut_slice())
-                .map_err(map_deltiff_err)?;
+    let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
+        .map(|_| AlignedF32Slab::new_uninit(pixels))
+        .collect();
+    let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
+
+    if pixels > 0 {
+        let row_layout = deltiff::Layout::new(w, 1, bands_in_tile).map_err(map_deltiff_err)?;
+        let codec = deltiff::predictor3::RowCodec::new(row_layout);
+        if bands_in_tile == 1 {
+            let slab = &mut slabs[0];
+            let acc = &mut stats[0];
+            for y in 0..h {
+                let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
+                let dst = &mut slab[y * w..(y + 1) * w];
+                codec
+                    .decode_row_to_planar_in_place(row, dst)
+                    .map_err(map_deltiff_err)?;
+                normalize_f32_slice_stats(dst, finite_nodata, acc);
+            }
+        } else {
+            let mut row_planar = vec![0.0f32; w * bands_in_tile];
+            for y in 0..h {
+                let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
+                codec
+                    .decode_row_to_planar_in_place(row, &mut row_planar)
+                    .map_err(map_deltiff_err)?;
+                for b in 0..bands_in_tile {
+                    let dst = &mut slabs[b][y * w..(y + 1) * w];
+                    dst.copy_from_slice(&row_planar[b * w..(b + 1) * w]);
+                    normalize_f32_slice_stats(dst, finite_nodata, &mut stats[b]);
+                }
+            }
         }
-        let mut acc = BandStatAcc::<f32>::EMPTY;
-        for slot in slab.as_mut_slice().iter_mut() {
-            let (v, is_nd) = check_val(*slot, finite_nodata);
-            *slot = v;
-            acc.record(v, is_nd);
-        }
-        bands.push(DecodedBand {
-            data: BandData::F32(slab),
+    }
+
+    Ok(slabs
+        .into_iter()
+        .zip(stats)
+        .map(|(data, acc)| DecodedBand {
+            data: BandData::F32(data),
             width: tile_w,
             height: tile_h,
             stats: acc.finalize(),
-        });
-    } else {
-        let mut planar = vec![0.0f32; pixels * bands_in_tile];
-        if pixels > 0 {
-            let layout = deltiff::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile)
-                .map_err(map_deltiff_err)?;
-            deltiff::predictor3::decode_to_planar_in_place(raw, layout, &mut planar)
-                .map_err(map_deltiff_err)?;
-        }
-        for b in 0..bands_in_tile {
-            let mut slab = AlignedF32Slab::new_uninit(pixels);
-            let mut acc = BandStatAcc::<f32>::EMPTY;
-            for (dst, &src) in slab
-                .as_mut_slice()
-                .iter_mut()
-                .zip(&planar[b * pixels..(b + 1) * pixels])
-            {
-                let (v, is_nd) = check_val(src, finite_nodata);
-                *dst = v;
-                acc.record(v, is_nd);
-            }
-            bands.push(DecodedBand {
-                data: BandData::F32(slab),
-                width: tile_w,
-                height: tile_h,
-                stats: acc.finalize(),
-            });
-        }
-    }
-    Ok(bands)
+        })
+        .collect())
 }
 
 /// Reconstruct IEEE 754 `float16` (Predictor 1, Predictor 2, or 2-plane Predictor 3) -> `BandData::F32`.

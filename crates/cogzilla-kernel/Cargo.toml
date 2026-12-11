@@ -17,7 +17,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode", "avif-encode", "jxl-encode", "vector", "expr-vm"]
-c-codecs = ["cogzilla-codec/c-codecs", "dep:libdeflater", "dep:libwebp-sys"]
+c-codecs = ["cogzilla-codec/c-codecs", "pnjet/c-codecs", "dep:libwebp-sys"]
 mozjpeg = ["dep:mozjpeg"]
 jpeg-encode = ["dep:jpeg-encoder"]
 webp-encode = ["dep:image-webp"]
@@ -42,7 +42,6 @@ cmaps = { workspace = true, features = ["json"] }
 rastermath.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
-crc32fast.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
 isoline = { workspace = true, optional = true }
@@ -50,7 +49,6 @@ image-webp = { workspace = true, optional = true }
 jpeg-encoder = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-libdeflater = { workspace = true, optional = true }
 libwebp-sys = { workspace = true, optional = true }
 ravif = { workspace = true, optional = true }
 mozjpeg = { workspace = true, optional = true }

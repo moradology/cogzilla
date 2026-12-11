@@ -343,5 +343,139 @@ pub(super) fn deltiff_prefix_sum_row(row: &mut [u8], stride: usize) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn normalize_f32_slice_avx2(
+    dst: &mut [f32],
+    finite_nodata: Option<f32>,
+    acc: &mut BandStatAcc<f32>,
+) {
+    use simd_ops::decode;
+    use std::arch::x86_64::{_mm256_loadu_ps, _mm256_storeu_ps};
+    let mut st = unsafe { decode::f32_stats_init(finite_nodata) };
+    let ptr = dst.as_mut_ptr();
+    let len = dst.len();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len` bounds all four 8-lane unaligned loads/stores.
+        unsafe {
+            let p = ptr.add(i);
+            let f0 = decode::f32_stats_update(_mm256_loadu_ps(p), &mut st);
+            let f1 = decode::f32_stats_update(_mm256_loadu_ps(p.add(8)), &mut st);
+            let f2 = decode::f32_stats_update(_mm256_loadu_ps(p.add(16)), &mut st);
+            let f3 = decode::f32_stats_update(_mm256_loadu_ps(p.add(24)), &mut st);
+            _mm256_storeu_ps(p, f0);
+            _mm256_storeu_ps(p.add(8), f1);
+            _mm256_storeu_ps(p.add(16), f2);
+            _mm256_storeu_ps(p.add(24), f3);
+        }
+        i += 32;
+    }
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len` bounds the 8-lane unaligned load/store.
+        unsafe {
+            let p = ptr.add(i);
+            let f0 = decode::f32_stats_update(_mm256_loadu_ps(p), &mut st);
+            _mm256_storeu_ps(p, f0);
+        }
+        i += 8;
+    }
+    // SAFETY: AVX2 enabled by target_feature.
+    unsafe {
+        decode::f32_stats_reduce(
+            &st,
+            &mut acc.any_valid,
+            &mut acc.any_nodata,
+            &mut acc.min,
+            &mut acc.max,
+        );
+    }
+    for slot in &mut dst[i..] {
+        let (v, is_nd) = check_val(*slot, finite_nodata);
+        *slot = v;
+        acc.record(v, is_nd);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn normalize_f32_slice_neon(
+    dst: &mut [f32],
+    finite_nodata: Option<f32>,
+    acc: &mut BandStatAcc<f32>,
+) {
+    use simd_ops::decode;
+    use std::arch::aarch64::{vld1q_f32, vst1q_f32};
+    let mut st = unsafe { decode::f32_stats_init(finite_nodata) };
+    let ptr = dst.as_mut_ptr();
+    let len = dst.len();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len` bounds all four 4-lane loads/stores.
+        unsafe {
+            let p = ptr.add(i);
+            let f0 = decode::f32_stats_update(vld1q_f32(p), &mut st);
+            let f1 = decode::f32_stats_update(vld1q_f32(p.add(4)), &mut st);
+            let f2 = decode::f32_stats_update(vld1q_f32(p.add(8)), &mut st);
+            let f3 = decode::f32_stats_update(vld1q_f32(p.add(12)), &mut st);
+            vst1q_f32(p, f0);
+            vst1q_f32(p.add(4), f1);
+            vst1q_f32(p.add(8), f2);
+            vst1q_f32(p.add(12), f3);
+        }
+        i += 16;
+    }
+    while i + 4 <= len {
+        // SAFETY: `i + 4 <= len` bounds the 4-lane load/store.
+        unsafe {
+            let p = ptr.add(i);
+            let f0 = decode::f32_stats_update(vld1q_f32(p), &mut st);
+            vst1q_f32(p, f0);
+        }
+        i += 4;
+    }
+    // SAFETY: NEON is mandatory on aarch64.
+    unsafe {
+        decode::f32_stats_reduce(
+            &st,
+            &mut acc.any_valid,
+            &mut acc.any_nodata,
+            &mut acc.min,
+            &mut acc.max,
+        );
+    }
+    for slot in &mut dst[i..] {
+        let (v, is_nd) = check_val(*slot, finite_nodata);
+        *slot = v;
+        acc.record(v, is_nd);
+    }
+}
+
+/// Normalize nodata/non-finite `f32` values in-place and accumulate `BlockStats` using SIMD.
+pub(super) fn normalize_f32_slice_stats(
+    dst: &mut [f32],
+    finite_nodata: Option<f32>,
+    acc: &mut BandStatAcc<f32>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability verified above.
+        unsafe { normalize_f32_slice_avx2(dst, finite_nodata, acc) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { normalize_f32_slice_neon(dst, finite_nodata, acc) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for slot in dst.iter_mut() {
+        let (v, is_nd) = check_val(*slot, finite_nodata);
+        *slot = v;
+        acc.record(v, is_nd);
+    }
+}
+
 #[cfg(test)]
 mod unit_tests;

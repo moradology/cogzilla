@@ -1,6 +1,6 @@
 //! Predictor 2 (horizontal differencing) decoders, integer reconstructors, and forward encoders.
 
-use super::deltiff_p2_decode_in_place;
+use super::{deltiff_p2_decode_in_place, normalize_f32_slice_stats};
 use crate::ByteOrder;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -28,6 +28,39 @@ pub fn reconstruct_predictor2(
     let finite_nodata = nodata.filter(|v| !v.is_nan());
     let w = tile_w as usize;
     let h = tile_h as usize;
+
+    #[cfg(target_endian = "little")]
+    if bands_in_tile == 1 && byte_order == ByteOrder::Little {
+        let mut slab = AlignedF32Slab::new_uninit(pixels);
+        let mut acc = BandStatAcc::<f32>::EMPTY;
+        if pixels > 0 {
+            let nbytes = pixels * 4;
+            // SAFETY: `AlignedF32Slab` owns `pixels` writable `f32` elements (`nbytes` bytes),
+            // and we initialize all bytes from `raw[..nbytes]` before reading as `f32`.
+            let slab_bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    slab.as_mut_slice().as_mut_ptr().cast::<u8>(),
+                    nbytes,
+                )
+            };
+            slab_bytes.copy_from_slice(&raw[..nbytes]);
+            deltiff_p2_decode_in_place(
+                slab_bytes,
+                tile_w,
+                tile_h,
+                1,
+                deltiff::SampleWidth::Four,
+                false,
+            )?;
+            normalize_f32_slice_stats(slab.as_mut_slice(), finite_nodata, &mut acc);
+        }
+        return Ok(vec![DecodedBand {
+            data: BandData::F32(slab),
+            width: tile_w,
+            height: tile_h,
+            stats: acc.finalize(),
+        }]);
+    }
 
     let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
         .map(|_| AlignedF32Slab::new_uninit(pixels))
@@ -93,6 +126,77 @@ pub fn reconstruct_u16(
 
     // Fast path: single-band little-endian u16 + Predictor 2 (Landsat Collection 2 & Sentinel-2!)
     let _ = (w, h, row_bytes);
+
+    #[cfg(target_endian = "little")]
+    if bands_in_tile == 1 && byte_order == ByteOrder::Little && horizontal_diff {
+        let mut data = vec![0u16; pixels].into_boxed_slice();
+        let mut any_valid = false;
+        let mut any_nodata = false;
+        let mut min_u = u16::MAX;
+        let mut max_u = u16::MIN;
+        if pixels > 0 {
+            let nbytes = pixels * 2;
+            // SAFETY: `data` owns `pixels` initialized `u16` elements (`nbytes` bytes).
+            let data_bytes =
+                unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), nbytes) };
+            data_bytes.copy_from_slice(&raw[..nbytes]);
+            deltiff_p2_decode_in_place(
+                data_bytes,
+                tile_w,
+                tile_h,
+                1,
+                deltiff::SampleWidth::Two,
+                false,
+            )?;
+            if let Some(nd) = nd_u16 {
+                for &v in data.iter() {
+                    if v == nd {
+                        any_nodata = true;
+                    } else {
+                        any_valid = true;
+                        if v < min_u {
+                            min_u = v;
+                        }
+                        if v > max_u {
+                            max_u = v;
+                        }
+                    }
+                }
+            } else {
+                any_valid = true;
+                for &v in data.iter() {
+                    if v < min_u {
+                        min_u = v;
+                    }
+                    if v > max_u {
+                        max_u = v;
+                    }
+                }
+            }
+        }
+        return Ok(vec![DecodedBand {
+            data: BandData::U16 {
+                data,
+                nodata: nd_u16,
+            },
+            width: tile_w,
+            height: tile_h,
+            stats: finalize_stats(
+                any_valid,
+                any_nodata,
+                if any_valid {
+                    min_u as f32
+                } else {
+                    f32::INFINITY
+                },
+                if any_valid {
+                    max_u as f32
+                } else {
+                    f32::NEG_INFINITY
+                },
+            ),
+        }]);
+    }
 
     // Fast path: 1-band Little-Endian Predictor 1 (`!horizontal_diff`) with integer min/max.
     if bands_in_tile == 1 && !horizontal_diff && matches!(byte_order, ByteOrder::Little) {

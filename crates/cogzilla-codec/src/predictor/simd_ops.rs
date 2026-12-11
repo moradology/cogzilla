@@ -12,46 +12,43 @@ pub(super) mod decode {
     pub(crate) struct F32StatsState {
         v_min: float32x4_t,
         v_max: float32x4_t,
-        v_has_valid: uint32x4_t,
-        v_has_nodata: uint32x4_t,
+        v_any_valid: uint32x4_t,
+        v_any_nodata: uint32x4_t,
         v_nd: float32x4_t,
-        has_nd: bool,
         v_nan: float32x4_t,
-        v_inf: float32x4_t,
-        v_neg_inf: float32x4_t,
+        has_finite_nd: bool,
     }
 
     #[inline(always)]
     pub(crate) unsafe fn f32_stats_init(finite_nodata: Option<f32>) -> F32StatsState {
-        F32StatsState {
-            v_min: vdupq_n_f32(f32::INFINITY),
-            v_max: vdupq_n_f32(f32::NEG_INFINITY),
-            v_has_valid: vdupq_n_u32(0),
-            v_has_nodata: vdupq_n_u32(0),
-            v_nd: vdupq_n_f32(finite_nodata.unwrap_or(0.0)),
-            has_nd: finite_nodata.is_some(),
-            v_nan: vdupq_n_f32(f32::NAN),
-            v_inf: vdupq_n_f32(f32::INFINITY),
-            v_neg_inf: vdupq_n_f32(f32::NEG_INFINITY),
+        unsafe {
+            F32StatsState {
+                v_min: vdupq_n_f32(f32::INFINITY),
+                v_max: vdupq_n_f32(f32::NEG_INFINITY),
+                v_any_valid: vdupq_n_u32(0),
+                v_any_nodata: vdupq_n_u32(0),
+                v_nd: vdupq_n_f32(finite_nodata.unwrap_or(0.0)),
+                v_nan: vdupq_n_f32(f32::NAN),
+                has_finite_nd: finite_nodata.is_some(),
+            }
         }
     }
 
     #[inline(always)]
     pub(crate) unsafe fn f32_stats_update(fv: float32x4_t, st: &mut F32StatsState) -> float32x4_t {
-        let is_finite = vcgtq_f32(st.v_inf, vabsq_f32(fv));
-        let is_nd = if st.has_nd {
-            vmvnq_u32(vbicq_u32(is_finite, vceqq_f32(fv, st.v_nd)))
-        } else {
-            vmvnq_u32(is_finite)
-        };
-        let is_valid = vmvnq_u32(is_nd);
-        let norm = fv;
-        let out = vbslq_f32(is_nd, st.v_nan, norm);
-        st.v_has_valid = vorrq_u32(st.v_has_valid, is_valid);
-        st.v_has_nodata = vorrq_u32(st.v_has_nodata, is_nd);
-        st.v_min = vminq_f32(st.v_min, vbslq_f32(is_valid, norm, st.v_inf));
-        st.v_max = vmaxq_f32(st.v_max, vbslq_f32(is_valid, norm, st.v_neg_inf));
-        out
+        unsafe {
+            let not_nan = vceqq_f32(fv, fv);
+            let valid = if st.has_finite_nd {
+                vbicq_u32(not_nan, vceqq_f32(fv, st.v_nd))
+            } else {
+                not_nan
+            };
+            st.v_any_valid = vorrq_u32(st.v_any_valid, valid);
+            st.v_any_nodata = vorrq_u32(st.v_any_nodata, vmvnq_u32(valid));
+            st.v_min = vminnmq_f32(st.v_min, vbslq_f32(valid, fv, st.v_min));
+            st.v_max = vmaxnmq_f32(st.v_max, vbslq_f32(valid, fv, st.v_max));
+            vbslq_f32(valid, fv, st.v_nan)
+        }
     }
 
     #[inline(always)]
@@ -62,19 +59,21 @@ pub(super) mod decode {
         min_val: &mut f32,
         max_val: &mut f32,
     ) {
-        if vmaxvq_u32(st.v_has_valid) != 0 {
-            *any_valid = true;
-            let m = vminvq_f32(st.v_min);
-            if m < *min_val {
-                *min_val = m;
+        unsafe {
+            if vmaxvq_u32(st.v_any_valid) != 0 {
+                *any_valid = true;
+                let mn = vminnmvq_f32(st.v_min);
+                let mx = vmaxnmvq_f32(st.v_max);
+                if mn < *min_val {
+                    *min_val = mn;
+                }
+                if mx > *max_val {
+                    *max_val = mx;
+                }
             }
-            let x = vmaxvq_f32(st.v_max);
-            if x > *max_val {
-                *max_val = x;
+            if vmaxvq_u32(st.v_any_nodata) != 0 {
+                *any_nodata = true;
             }
-        }
-        if vmaxvq_u32(st.v_has_nodata) != 0 {
-            *any_nodata = true;
         }
     }
 }
@@ -88,52 +87,47 @@ pub(super) mod decode {
     pub(crate) struct F32StatsState {
         v_min: __m256,
         v_max: __m256,
-        v_has_valid: __m256,
-        v_has_nodata: __m256,
+        v_any_valid: __m256,
+        v_any_nodata: __m256,
         v_nd: __m256,
-        has_nd: bool,
         v_nan: __m256,
-        v_inf: __m256,
-        v_neg_inf: __m256,
-        v_abs_mask: __m256,
+        all_ones: __m256,
+        has_finite_nd: bool,
     }
 
     #[target_feature(enable = "avx2")]
+    #[inline]
     pub(crate) unsafe fn f32_stats_init(finite_nodata: Option<f32>) -> F32StatsState {
         F32StatsState {
             v_min: _mm256_set1_ps(f32::INFINITY),
             v_max: _mm256_set1_ps(f32::NEG_INFINITY),
-            v_has_valid: _mm256_setzero_ps(),
-            v_has_nodata: _mm256_setzero_ps(),
+            v_any_valid: _mm256_setzero_ps(),
+            v_any_nodata: _mm256_setzero_ps(),
             v_nd: _mm256_set1_ps(finite_nodata.unwrap_or(0.0)),
-            has_nd: finite_nodata.is_some(),
             v_nan: _mm256_set1_ps(f32::NAN),
-            v_inf: _mm256_set1_ps(f32::INFINITY),
-            v_neg_inf: _mm256_set1_ps(f32::NEG_INFINITY),
-            v_abs_mask: _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF)),
+            all_ones: _mm256_castsi256_ps(_mm256_set1_epi32(-1)),
+            has_finite_nd: finite_nodata.is_some(),
         }
     }
 
     #[target_feature(enable = "avx2")]
+    #[inline]
     pub(crate) unsafe fn f32_stats_update(fv: __m256, st: &mut F32StatsState) -> __m256 {
-        let is_finite = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(fv, st.v_abs_mask), st.v_inf);
-        let is_valid = if st.has_nd {
-            let ne_nd = _mm256_cmp_ps::<_CMP_NEQ_UQ>(fv, st.v_nd);
-            _mm256_and_ps(is_finite, ne_nd)
+        let not_nan = _mm256_cmp_ps::<_CMP_ORD_Q>(fv, fv);
+        let valid = if st.has_finite_nd {
+            _mm256_andnot_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(fv, st.v_nd), not_nan)
         } else {
-            is_finite
+            not_nan
         };
-        let is_nd = _mm256_xor_ps(is_valid, _mm256_castsi256_ps(_mm256_set1_epi32(-1)));
-        let norm = fv;
-        let out = _mm256_blendv_ps(st.v_nan, norm, is_valid);
-        st.v_has_valid = _mm256_or_ps(st.v_has_valid, is_valid);
-        st.v_has_nodata = _mm256_or_ps(st.v_has_nodata, is_nd);
-        st.v_min = _mm256_min_ps(st.v_min, _mm256_blendv_ps(st.v_inf, norm, is_valid));
-        st.v_max = _mm256_max_ps(st.v_max, _mm256_blendv_ps(st.v_neg_inf, norm, is_valid));
-        out
+        st.v_any_valid = _mm256_or_ps(st.v_any_valid, valid);
+        st.v_any_nodata = _mm256_or_ps(st.v_any_nodata, _mm256_andnot_ps(valid, st.all_ones));
+        st.v_min = _mm256_min_ps(st.v_min, _mm256_blendv_ps(st.v_min, fv, valid));
+        st.v_max = _mm256_max_ps(st.v_max, _mm256_blendv_ps(st.v_max, fv, valid));
+        _mm256_blendv_ps(st.v_nan, fv, valid)
     }
 
     #[target_feature(enable = "avx2")]
+    #[inline]
     pub(crate) unsafe fn f32_stats_reduce(
         st: &F32StatsState,
         any_valid: &mut bool,
@@ -141,22 +135,24 @@ pub(super) mod decode {
         min_val: &mut f32,
         max_val: &mut f32,
     ) {
-        if _mm256_movemask_ps(st.v_has_valid) != 0 {
+        if _mm256_movemask_ps(st.v_any_valid) != 0 {
             *any_valid = true;
-            let mut mins = [0.0f32; 8];
-            let mut maxs = [0.0f32; 8];
-            _mm256_storeu_ps(mins.as_mut_ptr(), st.v_min);
-            _mm256_storeu_ps(maxs.as_mut_ptr(), st.v_max);
+            let mut mn_arr = [0.0f32; 8];
+            let mut mx_arr = [0.0f32; 8];
+            unsafe {
+                _mm256_storeu_ps(mn_arr.as_mut_ptr(), st.v_min);
+                _mm256_storeu_ps(mx_arr.as_mut_ptr(), st.v_max);
+            }
             for k in 0..8 {
-                if mins[k] < *min_val {
-                    *min_val = mins[k];
+                if mn_arr[k] < *min_val {
+                    *min_val = mn_arr[k];
                 }
-                if maxs[k] > *max_val {
-                    *max_val = maxs[k];
+                if mx_arr[k] > *max_val {
+                    *max_val = mx_arr[k];
                 }
             }
         }
-        if _mm256_movemask_ps(st.v_has_nodata) != 0 {
+        if _mm256_movemask_ps(st.v_any_nodata) != 0 {
             *any_nodata = true;
         }
     }
@@ -171,13 +167,11 @@ pub(super) mod decode {
     pub(crate) struct F32StatsState {
         v_min: v128,
         v_max: v128,
-        v_has_valid: v128,
-        v_has_nodata: v128,
+        v_any_valid: v128,
+        v_any_nodata: v128,
         v_nd: v128,
-        has_nd: bool,
         v_nan: v128,
-        v_inf: v128,
-        v_neg_inf: v128,
+        has_finite_nd: bool,
     }
 
     #[inline(always)]
@@ -185,32 +179,28 @@ pub(super) mod decode {
         F32StatsState {
             v_min: f32x4_splat(f32::INFINITY),
             v_max: f32x4_splat(f32::NEG_INFINITY),
-            v_has_valid: u32x4_splat(0),
-            v_has_nodata: u32x4_splat(0),
+            v_any_valid: u32x4_splat(0),
+            v_any_nodata: u32x4_splat(0),
             v_nd: f32x4_splat(finite_nodata.unwrap_or(0.0)),
-            has_nd: finite_nodata.is_some(),
             v_nan: f32x4_splat(f32::NAN),
-            v_inf: f32x4_splat(f32::INFINITY),
-            v_neg_inf: f32x4_splat(f32::NEG_INFINITY),
+            has_finite_nd: finite_nodata.is_some(),
         }
     }
 
     #[inline(always)]
-    pub(crate) unsafe fn f32_stats_update(fv: v128, st: &mut F32StatsState) -> v128 {
-        let is_finite = f32x4_lt(f32x4_abs(fv), st.v_inf);
-        let is_valid = if st.has_nd {
-            v128_and(is_finite, f32x4_ne(fv, st.v_nd))
+    unsafe fn f32_stats_update(fv: v128, st: &mut F32StatsState) -> v128 {
+        let not_nan = f32x4_eq(fv, fv);
+        let valid = if st.has_finite_nd {
+            v128_andnot(not_nan, f32x4_eq(fv, st.v_nd))
         } else {
-            is_finite
+            not_nan
         };
-        let is_nd = v128_not(is_valid);
-        let norm = fv;
-        let out = v128_bitselect(norm, st.v_nan, is_valid);
-        st.v_has_valid = v128_or(st.v_has_valid, is_valid);
-        st.v_has_nodata = v128_or(st.v_has_nodata, is_nd);
-        st.v_min = f32x4_min(st.v_min, v128_bitselect(norm, st.v_inf, is_valid));
-        st.v_max = f32x4_max(st.v_max, v128_bitselect(norm, st.v_neg_inf, is_valid));
-        out
+        st.v_any_valid = v128_or(st.v_any_valid, valid);
+        st.v_any_nodata = v128_or(st.v_any_nodata, v128_not(valid));
+        let fv = v128_bitselect(fv, st.v_nan, valid);
+        st.v_min = f32x4_pmin(st.v_min, fv);
+        st.v_max = f32x4_pmax(st.v_max, fv);
+        fv
     }
 
     #[inline(always)]
@@ -221,30 +211,24 @@ pub(super) mod decode {
         min_val: &mut f32,
         max_val: &mut f32,
     ) {
-        if u32x4_bitmask(st.v_has_valid) != 0 {
+        if v128_any_true(st.v_any_valid) {
             *any_valid = true;
-            for m in [
-                f32x4_extract_lane::<0>(st.v_min),
-                f32x4_extract_lane::<1>(st.v_min),
-                f32x4_extract_lane::<2>(st.v_min),
-                f32x4_extract_lane::<3>(st.v_min),
-            ] {
-                if m < *min_val {
-                    *min_val = m;
-                }
+            let mn = f32x4_extract_lane::<0>(st.v_min)
+                .min(f32x4_extract_lane::<1>(st.v_min))
+                .min(f32x4_extract_lane::<2>(st.v_min))
+                .min(f32x4_extract_lane::<3>(st.v_min));
+            let mx = f32x4_extract_lane::<0>(st.v_max)
+                .max(f32x4_extract_lane::<1>(st.v_max))
+                .max(f32x4_extract_lane::<2>(st.v_max))
+                .max(f32x4_extract_lane::<3>(st.v_max));
+            if mn < *min_val {
+                *min_val = mn;
             }
-            for x in [
-                f32x4_extract_lane::<0>(st.v_max),
-                f32x4_extract_lane::<1>(st.v_max),
-                f32x4_extract_lane::<2>(st.v_max),
-                f32x4_extract_lane::<3>(st.v_max),
-            ] {
-                if x > *max_val {
-                    *max_val = x;
-                }
+            if mx > *max_val {
+                *max_val = mx;
             }
         }
-        if u32x4_bitmask(st.v_has_nodata) != 0 {
+        if v128_any_true(st.v_any_nodata) {
             *any_nodata = true;
         }
     }
