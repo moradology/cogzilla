@@ -784,13 +784,16 @@ dependencies = [
  "image-webp",
  "jxl-oxide",
  "jxl-render",
+ "jxlite",
  "lerc-core",
  "lerc-reader",
  "libdeflater",
  "libwebp-sys",
+ "pnjet",
  "proptest",
  "ruzstd",
  "thiserror 2.0.21",
+ "tifflzw",
  "zstd-sys",
  "zune-jpeg",
 ]
@@ -864,6 +867,7 @@ dependencies = [
  "libdeflater",
  "libwebp-sys",
  "mozjpeg",
+ "pnjet",
  "rastermath",
  "ravif",
  "serde_json",
@@ -2441,6 +2445,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "jxlite"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/jxlite.git?branch=main#27ad3027cbe85321782716ba4070aac330460008"
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3223,6 +3232,17 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "pnjet"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/pnjet.git?branch=main#acbcc386bdc80d9f1c16c53cdcce7049459c94ba"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "flate2",
+ "libdeflater",
+]
 
 [[package]]
 name = "pollster"
@@ -4311,6 +4331,11 @@ dependencies = [
  "integer-encoding",
  "ordered-float 2.10.1",
 ]
+
+[[package]]
+name = "tifflzw"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/tifflzw.git?branch=main#003d7094c21742eb30d6ea42be1a37798b08c37f"
 
 [[package]]
 name = "time"

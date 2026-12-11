@@ -49,4 +49,7 @@ allow-git = [
     "ssh://git@github.com/moradology/zarr-virtual.git",
     "ssh://git@github.com/moradology/cog-header.git",
     "ssh://git@github.com/moradology/deltiff.git",
+    "ssh://git@github.com/moradology/tifflzw.git",
+    "ssh://git@github.com/moradology/jxlite.git",
+    "ssh://git@github.com/moradology/pnjet.git",
 ]

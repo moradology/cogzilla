@@ -139,6 +139,9 @@ cmaps = { git = "ssh://git@github.com/moradology/cmaps.git", branch = "main" }
 zarr-virtual = { git = "ssh://git@github.com/moradology/zarr-virtual.git", branch = "main" }
 cog-header = { git = "ssh://git@github.com/moradology/cog-header.git", branch = "main" }
 deltiff = { git = "ssh://git@github.com/moradology/deltiff.git", branch = "main" }
+tifflzw = { git = "ssh://git@github.com/moradology/tifflzw.git", branch = "main" }
+jxlite = { git = "ssh://git@github.com/moradology/jxlite.git", branch = "main" }
+pnjet = { git = "ssh://git@github.com/moradology/pnjet.git", branch = "main", default-features = false }
 pure-proj = { git = "ssh://git@github.com/moradology/pure-proj.git", branch = "main" }
 exactcover = { git = "ssh://git@github.com/moradology/exactcover.git", branch = "main" }
 rastermath = { git = "ssh://git@github.com/moradology/rastermath.git", branch = "main" }
