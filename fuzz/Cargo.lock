@@ -250,7 +250,7 @@ dependencies = [
 [[package]]
 name = "cmaps"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#cafce6fc9eac27f91ee983ad03a3fb6ae73a2239"
+source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#e4df83fcc7b0c216f60c65b87b96cf3842fe32c3"
 dependencies = [
  "serde_json",
 ]
@@ -1364,7 +1364,7 @@ dependencies = [
 [[package]]
 name = "jxlite"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/jxlite.git?branch=main#27ad3027cbe85321782716ba4070aac330460008"
+source = "git+ssh://git@github.com/moradology/jxlite.git?branch=main#d1f6551f37ea22654e95da3f82441d448e3827c1"
 
 [[package]]
 name = "lerc-core"
@@ -1643,7 +1643,7 @@ dependencies = [
 [[package]]
 name = "parqour"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/parqour.git?rev=d439ae3c41e7ece1a5b314eab0f7ae1497a9fa00#d439ae3c41e7ece1a5b314eab0f7ae1497a9fa00"
+source = "git+ssh://git@github.com/moradology/parqour.git?branch=main#a8a0b27d57cab1fff2011f3c031d5f057c3b03ad"
 dependencies = [
  "blosc-decode",
  "brotli",
@@ -1691,7 +1691,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "pnjet"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/pnjet.git?rev=9db62d7a263d292eccbcf6705304c0b60c76ea4d#9db62d7a263d292eccbcf6705304c0b60c76ea4d"
+source = "git+ssh://git@github.com/moradology/pnjet.git?branch=main#a7527f0683b663ba0ca4e64384ec31b50a4bbda4"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -2357,7 +2357,7 @@ dependencies = [
 [[package]]
 name = "tifflzw"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/tifflzw.git?branch=main#003d7094c21742eb30d6ea42be1a37798b08c37f"
+source = "git+ssh://git@github.com/moradology/tifflzw.git?branch=main#9334cad7b26ea698bcf0cfb1a850315f5b1ff2b9"
 
 [[package]]
 name = "time"
