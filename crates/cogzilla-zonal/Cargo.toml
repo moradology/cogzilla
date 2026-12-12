@@ -20,7 +20,9 @@ cogzilla-raster.workspace = true
 cogzilla-rt.workspace = true
 cogzilla-proj.workspace = true
 cogzilla-kernel = { workspace = true, features = ["expr-vm"] }
-exactcover = { workspace = true, default-features = true }
+# Explicit features mirror `exactcover`'s `default` set because cargo-chef
+# strips `default-features = true` when preparing `recipe.json` (#2742).
+exactcover = { workspace = true, default-features = true, features = ["geojson", "parallel"] }
 serde_json.workspace = true
 
 [lints]
