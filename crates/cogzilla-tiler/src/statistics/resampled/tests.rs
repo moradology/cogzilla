@@ -99,8 +99,8 @@ fn build_scaled_u16_geotiff(
     let mut xml = String::from("<GDALMetadata>");
     for (i, &(scale, offset)) in scales_offsets.iter().enumerate() {
         xml.push_str(&format!(
-            "<Item name=\"SCALE\" sample=\"{i}\">{scale}</Item>\
-                 <Item name=\"OFFSET\" sample=\"{i}\">{offset}</Item>"
+            "<Item name=\"SCALE\" role=\"scale\" sample=\"{i}\">{scale}</Item>\
+                 <Item name=\"OFFSET\" role=\"offset\" sample=\"{i}\">{offset}</Item>"
         ));
     }
     xml.push_str("</GDALMetadata>");
@@ -128,7 +128,7 @@ async fn wide_preview_and_native_expression_preserve_low_bit() {
     assert_eq!(stats["b1"]["count"], 1);
 
     let bytes = GeoTiffBuilder::new(1, 1)
-        .gdal_metadata(r#"<GDALMetadata><Item name="OFFSET" sample="0">-16777216</Item></GDALMetadata>"#)
+        .gdal_metadata(r#"<GDALMetadata><Item name="OFFSET" role="offset" sample="0">-16777216</Item></GDALMetadata>"#)
         .build_raw_ifd(1, 64, 3, &raw.to_le_bytes());
     let (ctx, cog) = open_cog_bytes("mem://wide-expr", bytes).await;
     let opts = StatsOptions { expressions: Some(vec![("b1".into(), ExprProgram::compile("b1").unwrap().into_program())]),

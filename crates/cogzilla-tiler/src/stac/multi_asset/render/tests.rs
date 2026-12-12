@@ -646,7 +646,7 @@ async fn render_mixed_raster_styles_colormaps_nodata_alpha_formula_and_formats()
 #[tokio::test]
 async fn render_mixed_raster_unscale_and_direct_lookup_custom_lut() {
     let bounds = [0.0, 0.0, 4.0, 4.0];
-    let xml = r#"<GDALMetadata><Item name="SCALE" sample="0">2.0</Item><Item name="OFFSET" sample="0">10.0</Item></GDALMetadata>"#;
+    let xml = r#"<GDALMetadata><Item name="SCALE" role="scale" sample="0">2.0</Item><Item name="OFFSET" role="offset" sample="0">10.0</Item></GDALMetadata>"#;
     let store = MemoryByteStore::new();
     store.insert("mem://scaled.tif", make_f64_cog_bytes(4, 4, bounds, 5.0, Some(xml)));
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
