@@ -616,6 +616,8 @@ jobs:
           tags: cogzilla:ci
           build-args: |
             CARGO_PROFILE=ci-release
+          secrets: |
+            private_crates_token=${{ secrets.PRIVATE_CRATES_TOKEN }}
           cache-from: type=gha,scope=ci-docker
           cache-to: type=gha,mode=max,scope=ci-docker
       - run: docker run --rm cogzilla:ci --help

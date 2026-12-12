@@ -16,6 +16,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   # Override target-cpu=native from .cargo/config.toml: release binaries must
   # run on any CPU of the target architecture. AVX2/FMA paths are still picked
   # at runtime on x86_64.
@@ -70,6 +71,9 @@ jobs:
             cross: true
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -169,6 +173,8 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             GIT_SHA=${{ github.sha }}
+          secrets: |
+            private_crates_token=${{ secrets.PRIVATE_CRATES_TOKEN }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - name: Export digest

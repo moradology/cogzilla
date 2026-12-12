@@ -7,7 +7,25 @@ WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libvulkan1 nasm python3 \
     && rm -rf /var/lib/apt/lists/* \
-    && cargo install cargo-chef --locked --version 0.1.78
+    && cargo install cargo-chef --locked --version 0.1.78 \
+    && printf '%s\n' \
+        '#!/bin/sh' \
+        'set -eu' \
+        'if [ -f /run/secrets/private_crates_token ]; then' \
+        '    token="$(tr -d '\''\r\n'\'' < /run/secrets/private_crates_token)"' \
+        '    if [ -n "$token" ]; then' \
+        '        target="https://x-access-token:${token}@github.com/moradology/"' \
+        '        export CARGO_NET_GIT_FETCH_WITH_CLI=true' \
+        '        export GIT_CONFIG_COUNT=2' \
+        '        export GIT_CONFIG_KEY_0="url.${target}.insteadOf"' \
+        '        export GIT_CONFIG_VALUE_0="ssh://git@github.com/moradology/"' \
+        '        export GIT_CONFIG_KEY_1="url.${target}.insteadOf"' \
+        '        export GIT_CONFIG_VALUE_1="https://github.com/moradology/"' \
+        '    fi' \
+        'fi' \
+        'exec "$@"' \
+        > /usr/local/bin/with-private-crates \
+    && chmod +x /usr/local/bin/with-private-crates
 
 FROM chef AS planner
 COPY . .
@@ -26,16 +44,18 @@ ARG CARGO_PROFILE="release"
 COPY --from=planner /src/recipe.json recipe.json
 # Build and cache third-party dependencies in an exportable Docker layer so
 # source edits do not recompile the dependency graph.
-RUN cargo chef cook --profile "${CARGO_PROFILE}" --locked --package cogzilla-server --recipe-path recipe.json
+RUN --mount=type=secret,id=private_crates_token \
+    with-private-crates cargo chef cook --profile "${CARGO_PROFILE}" --locked --package cogzilla-server --recipe-path recipe.json
 
 COPY . .
-RUN cargo build --profile "${CARGO_PROFILE}" --locked -p cogzilla-server \
+RUN --mount=type=secret,id=private_crates_token \
+    with-private-crates cargo build --profile "${CARGO_PROFILE}" --locked -p cogzilla-server \
     && mkdir -p /out-bin /out-lib /out-doc \
     && cp "/src/target/${CARGO_PROFILE}/cogzilla-server" /out-bin/cogzilla-server \
     && cp -a /usr/lib/*-linux-gnu/libvulkan.so.1* /out-lib/ \
     && cp LICENSE NOTICE /out-doc/ \
     && cp /usr/share/doc/libvulkan1/copyright /out-doc/libvulkan1.copyright \
-    && python3 scripts/generate_third_party_licenses.py \
+    && with-private-crates python3 scripts/generate_third_party_licenses.py \
         --package cogzilla-server \
         --output /out-doc/THIRD-PARTY-LICENSES.txt
 
