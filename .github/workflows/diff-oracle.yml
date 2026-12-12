@@ -26,6 +26,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   RUSTFLAGS: ""
 
 jobs:
@@ -39,6 +40,9 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1

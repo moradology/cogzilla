@@ -58,6 +58,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   # Empty on schedule (no inputs): `generic` build.
   RUSTFLAGS: ${{ inputs.target_cpu == 'native' && '-C target-cpu=native' || '' }}
   COGZILLA_GPU_POLICY: never
@@ -98,6 +99,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
