@@ -978,12 +978,12 @@ impl<'a> BandSource<'a> {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;
             let stride = self.tile_w as usize;
-            if blk.width < 2 || blk.height < 2 || stride < 2 {
+            if blk.width < 2 || blk.height < 2 || stride < 2 || stride > i32::MAX as usize {
                 return None;
             }
             let min_elems = (blk.height as usize).checked_mul(stride)?;
             let slice = blk.data.as_f32_slice()?;
-            if slice.len() < min_elems {
+            if slice.len() < min_elems || (slice.len() / stride) > i32::MAX as usize {
                 return None;
             }
             Some((slice, base_col, base_row, stride))
@@ -999,12 +999,13 @@ impl<'a> BandSource<'a> {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;
             let stride = self.tile_w as usize;
-            if blk.width < 2 || blk.height < 2 || stride < 2 {
+            if blk.width < 2 || blk.height < 2 || stride < 2 || stride > i32::MAX as usize {
                 return None;
             }
             let min_elems = (blk.height as usize).checked_mul(stride)?;
             if let cogzilla_codec::BandData::U16 { data, .. } = &blk.data
                 && data.len() >= min_elems
+                && (data.len() / stride) <= i32::MAX as usize
             {
                 return Some((data.as_ref(), base_col, base_row, stride));
             }
@@ -1019,12 +1020,13 @@ impl<'a> BandSource<'a> {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;
             let stride = self.tile_w as usize;
-            if blk.width < 2 || blk.height < 2 || stride < 2 {
+            if blk.width < 2 || blk.height < 2 || stride < 2 || stride > i32::MAX as usize {
                 return None;
             }
             let min_elems = (blk.height as usize).checked_mul(stride)?;
             if let cogzilla_codec::BandData::U8 { data, .. } = &blk.data
                 && data.len() >= min_elems
+                && (data.len() / stride) <= i32::MAX as usize
             {
                 return Some((data.as_ref(), base_col, base_row, stride));
             }
@@ -1040,13 +1042,15 @@ impl<'a> BandSource<'a> {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;
             let stride = self.tile_w as usize;
-            if blk.width < 2 || blk.height < 2 || stride < 2 {
+            if blk.width < 2 || blk.height < 2 || stride < 2 || stride > i32::MAX as usize {
                 return None;
             }
-            let min_bytes = (blk.height as usize).checked_mul(stride)?.checked_mul(3)?;
+            let stride3 = stride.checked_mul(3)?;
+            let min_bytes = (blk.height as usize).checked_mul(stride3)?;
             if let cogzilla_codec::BandData::RgbU8Channel { rgb, channel, .. } = &blk.data
                 && *channel < 3
                 && rgb.len() >= min_bytes
+                && (rgb.len() / stride3) <= i32::MAX as usize
             {
                 return Some((rgb.as_ref(), *channel, base_col, base_row, stride));
             }

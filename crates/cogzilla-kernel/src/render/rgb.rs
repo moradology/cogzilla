@@ -48,7 +48,11 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
 {
     let min_len = r_slice.len().min(g_slice.len()).min(b_slice.len());
     assert!(
-        stride >= 2 && min_len >= 2 * stride && row_rgb.len() >= N * 3,
+        stride >= 2
+            && stride <= i32::MAX as usize
+            && min_len >= 2 * stride
+            && (min_len / stride) <= i32::MAX as usize
+            && row_rgb.len() >= N * 3,
         "bilinear_rgb_single_block_row precondition violated (stride={stride}, min_len={min_len}, row_rgb_len={})",
         row_rgb.len()
     );

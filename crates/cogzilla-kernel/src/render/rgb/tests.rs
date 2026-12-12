@@ -155,3 +155,106 @@ fn fused_nonclean_rgb_matches_scalar_reference_nearest_and_bilinear() {
         assert_eq!(got_bi, ref_bi, "bilinear mismatch on row {py}");
     }
 }
+
+#[test]
+fn sample_rgb_bilinear_row_clean_renders_two_row_partial_edge_block_via_fallback() {
+    use cogzilla_codec::{BandData, BlockStats, DecodedBand};
+    let tile_w = 8u32;
+    let tile_h = 8u32;
+    let width = 4u32;
+    let height = 2u32;
+    let elems = ((height - 1) * tile_w + width) as usize;
+    let mut rgb = vec![0u8; elems * 3];
+    for px in 0..elems {
+        rgb[px * 3] = 10;
+        rgb[px * 3 + 1] = 20;
+        rgb[px * 3 + 2] = 30;
+    }
+    let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(rgb);
+    let clean_stats = BlockStats {
+        min: 10.0,
+        max: 30.0,
+        all_nodata: false,
+        no_nodata: true,
+    };
+    let b0 = DecodedBand {
+        width,
+        height,
+        data: BandData::RgbU8Channel {
+            rgb: shared.clone(),
+            channel: 0,
+            nodata: None,
+        },
+        stats: clean_stats,
+    };
+    let b1 = DecodedBand {
+        width,
+        height,
+        data: BandData::RgbU8Channel {
+            rgb: shared.clone(),
+            channel: 1,
+            nodata: None,
+        },
+        stats: clean_stats,
+    };
+    let b2 = DecodedBand {
+        width,
+        height,
+        data: BandData::RgbU8Channel {
+            rgb: shared,
+            channel: 2,
+            nodata: None,
+        },
+        stats: clean_stats,
+    };
+    let s0 = [Some(&b0)];
+    let s1 = [Some(&b1)];
+    let s2 = [Some(&b2)];
+    let srcs = [
+        BandSource::try_new(width, height, tile_w, tile_h, 0, 0, 1, 1, &s0).unwrap(),
+        BandSource::try_new(width, height, tile_w, tile_h, 0, 0, 1, 1, &s1).unwrap(),
+        BandSource::try_new(width, height, tile_w, tile_h, 0, 0, 1, 1, &s2).unwrap(),
+    ];
+    let plan = CoordPlan::Separable1D {
+        u: Box::new([0.25, 1.25, 2.25, 2.75]),
+        v: Box::new([0.5, 0.5, 0.5, 0.5]),
+        src_min_col: 0,
+        src_max_col: 3,
+        src_min_row: 0,
+        src_max_row: 1,
+        all_in_bounds: true,
+    };
+    let mut out = [0u8; 4 * 3];
+    sample_rgb_bilinear_row_clean::<4>(
+        &plan,
+        0,
+        &srcs,
+        [1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0],
+        &mut out,
+    );
+    assert_eq!(out, [10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30]);
+}
+
+#[test]
+#[should_panic(expected = "bilinear_rgb_single_block_row precondition violated")]
+fn bilinear_rgb_single_block_row_panics_on_short_output() {
+    let u = [0.5f32; 4];
+    let v = [0.5f32; 4];
+    let plane = [10u8; 16];
+    let mut short_out = [0u8; 4 * 3 - 1];
+    bilinear_rgb_single_block_row::<4, _, _>(
+        &u,
+        &v,
+        &plane,
+        &plane,
+        &plane,
+        0,
+        0,
+        4,
+        [1.0; 3],
+        [0.0; 3],
+        &mut short_out,
+        |x| x as f32,
+    );
+}
