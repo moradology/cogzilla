@@ -1293,7 +1293,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 CrsModel::WGS84
             } else {
                 let gk = &cog.index.geo_keys;
-                let model = gk.to_crs_model()?;
+                let model = CrsModel::from_geokeys(gk)?;
                 if self.shift_grids.is_empty() {
                     model
                 } else {

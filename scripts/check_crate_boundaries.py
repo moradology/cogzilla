@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Enforce workspace crate dependency boundaries and architectural ratchets (issue #1013).
 
-Zero external dependencies (Python 3 standard library + `cargo metadata`).
+Zero external dependencies (Python 3 standard library + Cargo).
 
 Checks performed against `scripts/crate_boundaries.json`:
 1. Allowed workspace dependency edges:
@@ -430,6 +430,26 @@ def check_ratchet(
     return True
 
 
+def check_projection_boundary() -> bool:
+    """Include transitive and target-specific dependencies, excluding dev tools."""
+    tree = subprocess.check_output(
+        [
+            "cargo", "tree", "--locked", "--target", "all", "--all-features",
+            "--edges", "normal", "--prefix", "none",
+            "-p", "cogzilla-raster", "-p", "cogzilla-codec", "-p", "cogzilla-tiff",
+        ],
+        cwd=REPO_ROOT,
+        text=True,
+    )
+    if any(line.startswith("pure-proj ") for line in tree.splitlines()):
+        sys.stderr.write(
+            "error: raster, codec and TIFF must stay independent of pure-proj. "
+            "Use pure-proj-core or pure-proj-sensor for spatial vocabulary.\n"
+        )
+        return False
+    return True
+
+
 def main() -> int:
     if not CONFIG_PATH.exists():
         sys.stderr.write(f"error: missing config file {CONFIG_PATH}\n")
@@ -443,7 +463,7 @@ def main() -> int:
     crates_dir = REPO_ROOT / "crates"
     excluded_paths = find_cfg_test_module_paths(crates_dir)
 
-    ok = True
+    ok = check_projection_boundary()
     notes: list[str] = []
 
     edges_ok, edge_notes = check_allowed_edges(meta, allowed_edges)

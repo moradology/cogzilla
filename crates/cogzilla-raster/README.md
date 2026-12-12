@@ -2,7 +2,11 @@
 
 Format-agnostic raster vocabulary shared across all [Cogzilla](https://github.com/moradology/cogzilla) crates.
 
-`cogzilla-raster` re-exports spatial primitives from `pure-proj` so TIFF, Zarr, codec, projection, kernel, I/O, GPU, and server crates share one canonical definition of pixel sample types, 2D geotransforms, bounding boxes, SIMD-aligned decoded band slabs, and algorithm descriptors.
+`cogzilla-raster` re-exports spatial primitives from `pure-proj-core` and `pure-proj-sensor` so TIFF, Zarr, codec, projection, kernel, I/O, GPU, and server crates share one canonical definition of pixel sample types, 2D geotransforms, bounding boxes, SIMD-aligned decoded band slabs, and algorithm descriptors.
+
+Resolve `GeoKeys` through `cogzilla_proj::CrsModel::from_geokeys`. Projection
+errors including `GeoKeyError` live in `cogzilla-proj`. Raster's `fit_gcps`
+returns the sensor library's static error message on invalid input.
 
 ## Main Public Entry Points
 
@@ -10,7 +14,7 @@ Format-agnostic raster vocabulary shared across all [Cogzilla](https://github.co
 - **Spatial & range vocabulary**: `Bounds`, `Size`, `PixelWindow`, `ValueRange`, `ByteRange`, `BandIndex`, `Crs`, `bboxes_intersect`.
 - **Aligned raster slabs & checked samples**: `BandData` (`sample`), `BandValidity`, `Sample`, `SampleValue`, `AlignedF32Slab`, `DecodedBand`, `DecodedTile`, `BlockStats`.
 - **Web Mercator (`EPSG:3857`)**: `TileCoord`, `tile_bounds_3857`, `tile_ground_dxy_3857`, `lonlat_deg_to_mercator`, `lonlat_deg_to_mercator_checked`, `mercator_to_lonlat_deg`.
-- **Georeferencing**: `GeoKeys`, `GcpPoly`, `GcpFit`, `fit_gcps`, `RpcCoeffs`, `is_geographic_epsg`, `WGS84_LIKE_GCS`.
+- **Georeferencing**: `GeoKeys`, `GcpPoly`, `GcpFit`, `fit_gcps`, `RpcCoeffs`, `is_geographic_epsg`.
 - **Algorithm descriptors**: `DemAlgorithm`, `CurvatureKind`, `OpennessKind`, `ComplexMode`, `SpeckleAlgorithm`, `PansharpenMethod`, `PansharpenParams`, `TemporalOp`.
 - **Numeric utilities**: `is_valid_mask_sample`, `retype_value_with_mask`, `exact_i64_from_f64`, `exact_u64_from_f64`, `f32_npy_shape`.
 
@@ -57,7 +61,7 @@ assert!(!band.sample(1).expect("index 1 in bounds").valid);
 
 ## Features & Toolchain Requirements
 
-- The optional `geojson` feature enables `serde_json`. Spatial types come from `pure-proj` in every configuration.
+- The optional `geojson` feature enables `serde_json`. Spatial types come from `pure-proj-core` and `pure-proj-sensor` in every configuration.
 - **No native C toolchain required**: works out of the box on native targets and `wasm32-unknown-unknown`.
 
 ## Pre-1.0 Compatibility

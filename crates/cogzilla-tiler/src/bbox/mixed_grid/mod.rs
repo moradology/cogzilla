@@ -231,7 +231,7 @@ pub(crate) fn collect_needed_bands(bands: &RenderStyle, max_b: u16) -> Result<Ve
 
 /// Compute native CRS and native bounding box for a COG's full-resolution IFD.
 pub(crate) fn cog_native_crs_and_bbox(cog: &OpenedCog) -> Result<(CrsModel, [f64; 4]), TilerError> {
-    let crs = cog.index.geo_keys.to_crs_model()?;
+    let crs = CrsModel::from_geokeys(&cog.index.geo_keys)?;
     Ok((crs, crate::geo::cog_native_epsg_and_bounds(cog).1))
 }
 

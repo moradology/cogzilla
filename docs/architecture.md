@@ -41,7 +41,7 @@ flowchart TD
 
 ### Layer 0 — Foundation vocabulary & primitives
 - **`crates/cogzilla-rt`**: Zero-dependency runtime primitives (`ErrorKind`, `WorkingMemoryBudget`, `WorkingMemoryLease`, `WorkError`, `MaybeSend`, `MaybeSync`, `BoxFuture`, telemetry histograms, URI/text/fs helpers) shared across the workspace.
-- **`crates/cogzilla-raster`**: Format-agnostic raster vocabulary built on `pure-proj` (`SampleType`, `Affine2D`, `Bounds`, `Size`, `Crs`, `GeoKeys`, `GcpPoly`, `RpcCoeffs`, `DemAlgorithm`, `slab` pixel buffers, and `mercator`/`TileCoord`) shared across every crate in the workspace.
+- **`crates/cogzilla-raster`**: Format-agnostic raster vocabulary built on `pure-proj-core` and `pure-proj-sensor` (`SampleType`, `Affine2D`, `Bounds`, `Size`, `Crs`, `GeoKeys`, `GcpPoly`, `RpcCoeffs`, `DemAlgorithm`, `slab` pixel buffers, and `mercator`/`TileCoord`) shared across every crate in the workspace.
 
 ### Layer 1 — IO-free formats, codecs & projections
 - **`crates/cogzilla-codec`**: Raster block decompression and image encoding codecs with granular per-format features (`deflate`, `zstd`, `brotli`, `jpeg`, `webp`, `jxl`, `lerc`, grouped as `all-pure` for pure-Rust/`wasm32` builds plus optional native `c-codecs`), NEON/AVX2 predictors 1/2/3, and per-block nodata statistics. Uses `deltiff` for predictor kernels, `tifflzw` for LZW, `pnjet` for PNG and optional `jxlite` for JPEG XL encoding.
@@ -127,7 +127,7 @@ Under mixed map traffic (thousands of `256²`/`512²` interactive tiles per seco
 
 ## Regenerating the EPSG tables
 
-[pure-proj](https://github.com/moradology/pure-proj) owns the generator, the core and extended Rust tables, and their PROJ reference CSVs. Update the pinned pyproj environment there and follow its Oracle workflow. Review the printed `SHIFTED_GCS` list against `pure-proj/src/geotiff.rs` before updating the dependency.
+[pure-proj](https://github.com/moradology/pure-proj) owns the generator, the core and extended Rust tables, and their PROJ reference CSVs. Update the pinned pyproj environment there and follow its Oracle workflow. Review the printed `SHIFTED_GCS` list against `pure-proj/core/src/geotiff.rs` before updating the dependency.
 
 The [EPSG check](../.github/workflows/epsg-table-check.yml) runs the locked dependency's table tests and Cogzilla projection tests weekly, on manual dispatch and on PRs labeled `check-epsg-table`. For end-to-end checks use [the projection oracle](engineering/runbooks/benchmarks-and-oracles.md).
 

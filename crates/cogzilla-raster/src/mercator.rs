@@ -1,15 +1,15 @@
 //! Web Mercator (EPSG:3857) tile and coordinate math.
 //!
-//! Coordinate math is re-exported from the external `pure-proj` crate. [`TileCoord`] is
+//! Coordinate math is re-exported from the external `pure-proj-core` crate. [`TileCoord`] is
 //! cogzilla's own tile address: it names a tile in *any* OGC TileMatrixSet (for example
 //! `WGS1984Quad` is `2^(z+1)` tiles wide), so unlike [`XyzTile`] it is not validated against the
 //! square `2^z x 2^z` Web Mercator grid. Convert with [`TileCoord::to_xyz`] where the
 //! Web Mercator grid applies.
 
-use pure_proj::Bounds;
+use pure_proj_core::Bounds;
 
-pub use pure_proj::tiles::TileCoord as XyzTile;
-pub use pure_proj::tiles::{
+pub use pure_proj_core::tiles::TileCoord as XyzTile;
+pub use pure_proj_core::tiles::{
     MAX_TILE_ZOOM, ORIGIN_SHIFT, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, lonlat_deg_to_mercator,
     lonlat_deg_to_mercator_checked, mercator_cos_lat, mercator_to_lonlat_deg,
     mercator_to_lonlat_rad,
@@ -87,7 +87,7 @@ impl From<XyzTile> for TileCoord {
 #[inline(always)]
 pub fn tile_bounds_3857(tile: TileCoord) -> Bounds {
     if let Some(xyz) = tile.to_xyz() {
-        return pure_proj::tiles::tile_bounds_3857(xyz);
+        return pure_proj_core::tiles::tile_bounds_3857(xyz);
     }
     let n = f64::from(2u8).powi(i32::from(tile.z));
     let span = (2.0 * ORIGIN_SHIFT) / n;
@@ -97,9 +97,9 @@ pub fn tile_bounds_3857(tile: TileCoord) -> Bounds {
 }
 
 /// Physical ground pixel spacing `(dx_m, dy_m)` in metres for an `n x n` `EPSG:3857` tile
-/// (see [`pure_proj::tiles::tile_ground_dxy_3857`]); out-of-grid addresses use the nearest
+/// (see [`pure_proj_core::tiles::tile_ground_dxy_3857`]); out-of-grid addresses use the nearest
 /// valid tile.
 #[inline]
 pub fn tile_ground_dxy_3857(tile: TileCoord, n: u32) -> (f64, f64) {
-    pure_proj::tiles::tile_ground_dxy_3857(tile.clamped_xyz(), n)
+    pure_proj_core::tiles::tile_ground_dxy_3857(tile.clamped_xyz(), n)
 }

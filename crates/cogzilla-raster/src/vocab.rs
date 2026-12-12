@@ -1,6 +1,6 @@
 //! Canonical plain-data geospatial vocabulary types shared across cogzilla crates.
 //!
-//! Re-exports [`Bounds`] and [`LonSpan`] from `pure-proj` and defines [`Size`], [`ValueRange`],
+//! Re-exports [`Bounds`] and [`LonSpan`] from `pure-proj-core` and defines [`Size`], [`ValueRange`],
 //! [`Crs`], [`ParseEnumError`], [`PixelWindow`], [`ByteRange`], and [`BandIndex`].
 
 use std::fmt;
@@ -8,9 +8,9 @@ use std::num::NonZeroU16;
 use std::ops::Range;
 use std::str::FromStr;
 
-// Geometry vocabulary lives in the external `pure-proj` crate; re-exported here so every
+// Geometry vocabulary lives in the external `pure-proj-core` crate; re-exported here so every
 // workspace crate shares one nominal type.
-pub use pure_proj::{Bounds, LonSpan};
+pub use pure_proj_core::{Bounds, LonSpan};
 
 /// Error returned when parsing a [`Crs`] from a string fails.
 #[derive(Debug, Clone, PartialEq, Eq)]

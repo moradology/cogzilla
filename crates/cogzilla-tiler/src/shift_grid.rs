@@ -828,7 +828,7 @@ impl ShiftGridRegistry {
         if cog.index.georef != cogzilla_tiff::Georef::Affine {
             return;
         }
-        let Ok(model) = gk.to_crs_model() else { return };
+        let Ok(model) = CrsModel::from_geokeys(gk) else { return };
         let Some(code) = self.remote_code(&model, gk) else { return };
         let Some(network) = self.sources.network.as_ref() else { return };
         let own_datum = own_datum_model(&model);

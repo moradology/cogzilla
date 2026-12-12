@@ -1,7 +1,7 @@
 //! Conversions from the external `cog-header` crate's parsed index to the `cogzilla-raster` /
 //! `cogzilla-codec` vocabulary used throughout cogzilla.
 //!
-//! `cog-header` is codec-free and dependency-free: it carries its own copies of the small TIFF
+//! `cog-header` is codec-free: it carries its own copies of the small TIFF
 //! vocabulary (`SampleType`, `Compression`, `Predictor`, ...), exposes metadata through
 //! accessors, and leaves codec/photometric support decisions to the caller. This module reads
 //! those accessors into cogzilla's flat [`CogIndex`] / [`IfdMeta`] model and applies cogzilla's
@@ -158,55 +158,6 @@ pub(crate) fn affine(v: ch::Affine2D) -> cr::Affine2D {
         e: v.e,
         f: v.f,
     }
-}
-
-pub(crate) fn geo_keys(v: &ch::GeoKeys) -> cr::GeoKeys {
-    // Both types are `#[non_exhaustive]`: start from the default and copy every known key.
-    let mut g = cr::GeoKeys::default();
-    macro_rules! copy {
-        ($($f:ident),* $(,)?) => { $( g.$f = v.$f.clone(); )* };
-    }
-    copy!(
-        model_type,
-        raster_type,
-        geographic_type,
-        vertical_type,
-        vertical_units,
-        projected_cs_type,
-        projection_code,
-        proj_coord_trans,
-        proj_linear_units,
-        semi_major_axis,
-        semi_minor_axis,
-        inv_flattening,
-        std_parallel_1,
-        std_parallel_2,
-        nat_origin_long,
-        nat_origin_lat,
-        false_easting,
-        false_northing,
-        center_long,
-        center_lat,
-        scale_at_nat_origin,
-        geodetic_datum,
-        prime_meridian,
-        prime_meridian_long,
-        geog_angular_units,
-        ellipsoid,
-        false_origin_long,
-        false_origin_lat,
-        false_origin_easting,
-        false_origin_northing,
-        center_easting,
-        center_northing,
-        scale_at_center,
-        azimuth_angle,
-        straight_vert_pole_long,
-        rectified_grid_angle,
-        gt_citation,
-        pcs_citation,
-    );
-    g
 }
 
 pub(crate) fn rpc_coeffs(v: ch::RpcCoeffs) -> cr::RpcCoeffs {
@@ -448,7 +399,7 @@ pub(crate) fn cog_index(v: ch::CogIndex) -> Result<CogIndex, TiffError> {
         band_metadata,
         band_descriptions,
         color_map: parts.color_map.map(Vec::from),
-        geo_keys: geo_keys(&parts.geo_keys),
+        geo_keys: parts.geo_keys,
         ifds,
     })
 }
