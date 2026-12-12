@@ -6,17 +6,16 @@ Writes a small tiled GeoTIFF in each CRS below (band 1 = column, band 2 = row),
 asks a running cogzilla-server for the pixel at lon/lat positions that PROJ says
 fall on known pixel centres, and reports how far off the answer is in metres.
 
-Each CRS must end up in one of two states: answered correctly, or cleanly
-refused with a 4xx client error (excluding 404). A wrong answer served with a
-200, a misplaced raster (404), or any 5xx server error is a failure.
+The supported cases must return all sampled pixels. EPSG:9311 may return an
+explicit unsupported-CRS error until the engine supports it. A missing fixture,
+server error, misplaced raster or unexpected refusal fails the comparison.
 
-Requires a release build: cargo build --release -p cogzilla-server
-
-    python benches/projection_oracle.py [--keep DIR]
+    python benches/projection_oracle.py [--cogzilla-bin PATH] [--keep DIR]
 """
 
 from __future__ import annotations
 
+import argparse
 import math
 import os
 import subprocess
@@ -133,6 +132,8 @@ def classify_case_result(
     misses: int,
     px_m: float,
     msg: str,
+    *,
+    crs_def: str,
 ) -> tuple[str, bool, str]:
     """Classify a single CRS probe as (tag, failed, detail)."""
     if status == 404:
@@ -141,7 +142,9 @@ def classify_case_result(
     if status is None or status >= 500:
         return "ERROR", True, f"{status} {msg}".strip()
     if status != 200:
-        return "REFUSED", False, f"{status} {msg}".strip()
+        if crs_def == "EPSG:9311" and status == 400 and "unsupported CRS in GeoTIFF" in msg:
+            return "REFUSED", False, f"{status} {msg}"
+        return "WRONG", True, f"unexpected response {status} {msg}"
     if misses or worst > 0.5:
         detail = f"up to {worst * px_m:,.0f} m off" if worst > 0.5 else ""
         if misses:
@@ -151,21 +154,24 @@ def classify_case_result(
 
 
 def main() -> int:
-    keep = None
-    if "--keep" in sys.argv:
-        keep = Path(sys.argv[sys.argv.index("--keep") + 1])
-        keep.mkdir(parents=True, exist_ok=True)
-    port = (
-        int(sys.argv[sys.argv.index("--port") + 1])
-        if "--port" in sys.argv
-        else (int(os.environ["COGZILLA_PORT"]) if os.environ.get("COGZILLA_PORT") else pick_free_port())
-    )
-    tmp = keep or Path(tempfile.mkdtemp(prefix="cogzilla-proj-"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--keep", type=Path)
+    parser.add_argument("--port", type=int, default=os.environ.get("COGZILLA_PORT"))
+    parser.add_argument("--cogzilla-bin", type=Path, default=BIN)
+    args = parser.parse_args()
+    port = args.port or pick_free_port()
+    if args.keep:
+        args.keep.mkdir(parents=True, exist_ok=True)
+        return run(args.cogzilla_bin, port, args.keep)
+    with tempfile.TemporaryDirectory(prefix="cogzilla-proj-") as tmp:
+        return run(args.cogzilla_bin, port, Path(tmp))
 
+
+def run(binary: Path, port: int, tmp: Path) -> int:
     env = dict(os.environ)
     env.pop("COGZILLA_ALLOWED_URL_PREFIXES", None)
     srv = subprocess.Popen(
-        [str(BIN), "--bind", f"127.0.0.1:{port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env
+        [str(binary), "--bind", f"127.0.0.1:{port}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env
     )
     base = f"http://127.0.0.1:{port}"
     client = httpx.Client(timeout=30)
@@ -178,11 +184,7 @@ def main() -> int:
         wait_ready(f"{base}/healthz", timeout_s=5.0, client=client, proc=srv)
         for i, (label, crs_def, lon, lat, res) in enumerate(CASES):
             path = tmp / f"case_{i:02d}.tif"
-            try:
-                crs = write_case(path, crs_def, lon, lat, res)
-            except Exception as e:  # noqa: BLE001
-                print(f"{label:44s} {'SKIP':9s} could not write: {e}")
-                continue
+            crs = write_case(path, crs_def, lon, lat, res)
             with rasterio.open(path) as src:
                 tr = src.transform
                 metres_per_unit = src.crs.linear_units_factor[1] if src.crs.is_projected else 111_320.0
@@ -193,10 +195,13 @@ def main() -> int:
             lons, lats = transform(crs, "EPSG:4326", xs, ys)
 
             status, worst, misses, msg = None, 0.0, 0, ""
-            for c, r, lo, la in zip(pc, pr, lons, lats):
+            for point, (c, r, lo, la) in enumerate(zip(pc, pr, lons, lats)):
                 resp = client.get(f"{base}/cog/point/{lo!r},{la!r}", params={"url": str(path)})
                 status = resp.status_code
                 if status != 200:
+                    # A later refusal must never hide an earlier answer.
+                    if status == 400 and point > 0:
+                        raise AssertionError(f"{label}: inconsistent CRS acceptance")
                     msg = resp.text[:110]
                     break
                 vals = resp.json().get("values") or [None, None]
@@ -205,7 +210,7 @@ def main() -> int:
                     continue
                 worst = max(worst, math.hypot(vals[0] - c, vals[1] - r))
             px_m = res * metres_per_unit
-            tag, failed, detail = classify_case_result(status, worst, misses, px_m, msg)
+            tag, failed, detail = classify_case_result(status, worst, misses, px_m, msg, crs_def=crs_def)
             if failed:
                 if tag == "ERROR":
                     server_errors += 1
@@ -213,7 +218,9 @@ def main() -> int:
                     wrong += 1
             print(f"{label:44s} {tag:9s} {detail}")
     finally:
+        client.close()
         srv.terminate()
+        srv.wait(timeout=10)
     print(f"\n{wrong} CRS(s) answered incorrectly, {server_errors} returned 5xx.")
     return 1 if (wrong or server_errors) else 0
 

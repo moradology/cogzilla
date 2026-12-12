@@ -6,6 +6,7 @@ paths:
   - benches/COGMARK.md
   - benches/titiler_diff_oracle.py
   - benches/zarr_parity_oracle.py
+  - benches/projection_oracle.py
   - benches/corpus_fuzzer.py
   - .github/workflows/corpus-fuzzer.yml
   - scripts/build-wasm.sh
@@ -62,6 +63,7 @@ Before claiming a TiTiler, GDAL, or Zarr behavior difference is intentional, che
 - Zarr parity: [benches/zarr_parity_oracle.py](../../../benches/zarr_parity_oracle.py)
 - GDAL / resampler / projection oracles: [benches/gdal_oracle.py](../../../benches/gdal_oracle.py), [benches/gdal_resampler_oracle.py](../../../benches/gdal_resampler_oracle.py), [benches/projection_oracle.py](../../../benches/projection_oracle.py)
 - Real-world COG/Zarr corpus fuzzer & semantic shrinker: [benches/corpus_fuzzer.py](../../../benches/corpus_fuzzer.py) (workflow: [.github/workflows/corpus-fuzzer.yml](../../../.github/workflows/corpus-fuzzer.yml))
+- The workspace test job reuses its debug server to check GeoTIFF point samples against PROJ. Run `uv run --no-project --python 3.12 --with rasterio==1.5.2 --with numpy==2.5.5 --with httpx==0.28.1 benches/projection_oracle.py --cogzilla-bin target/debug/cogzilla-server` after building the server. Only EPSG 9311 may explicitly refuse an unsupported CRS.
 - Oracle helper unit tests: `python3 -m unittest benches/test_oracle_lib.py benches/test_corpus_fuzzer.py -v`
 
 ### Parquet and GeoParquet
