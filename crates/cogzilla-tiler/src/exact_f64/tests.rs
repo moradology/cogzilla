@@ -613,8 +613,8 @@ async fn parsed_tiff_f64_scale_precision_preserved_in_exact_f64_and_pgstac_warp_
 
     let xml = format!(
         "<GDALMetadata>\
-             <Item name=\"SCALE\" sample=\"0\">{scale_f64:.17}</Item>\
-             <Item name=\"OFFSET\" sample=\"0\">{offset_f64:.17}</Item>\
+             <Item name=\"SCALE\" role=\"scale\" sample=\"0\">{scale_f64:.17}</Item>\
+             <Item name=\"OFFSET\" role=\"offset\" sample=\"0\">{offset_f64:.17}</Item>\
              </GDALMetadata>"
     );
     let raw_bytes: Vec<u8> = vec![raw_val; 4 * 4]
