@@ -1353,7 +1353,7 @@ fn invariant_4_unscale_affine_law() {
     // Expected unscaled: [invalid, valid 0.0, valid -2.0, valid -12.0]
     // Specifically tests that valid unscaled 0.0 is NOT confused with raw nodata 0!
     let p_neg = tmp.join("unscale_neg.tif");
-    let gdal_meta_neg = r#"<GDALMetadata><Item name="SCALE" role="scale" sample="0">-2</Item><Item name="OFFSET" sample="0">8</Item></GDALMetadata>"#;
+    let gdal_meta_neg = r#"<GDALMetadata><Item name="SCALE" role="scale" sample="0">-2</Item><Item name="OFFSET" role="offset" sample="0">8</Item></GDALMetadata>"#;
     GeoTiffBuilder::new(w as u32, h as u32)
         .bps(16).sample_format(1).nodata("0").gdal_metadata(gdal_meta_neg)
         .geo_4326_bbox(bbox)
@@ -1362,7 +1362,7 @@ fn invariant_4_unscale_affine_law() {
 
     // Case B: signed Int16 with scale=0.01, offset=-500.0, nodata=-9999
     let p_i16 = tmp.join("unscale_i16.tif");
-    let gdal_meta_i16 = r#"<GDALMetadata><Item name="SCALE" role="scale" sample="0">0.01</Item><Item name="OFFSET" sample="0">-500</Item></GDALMetadata>"#;
+    let gdal_meta_i16 = r#"<GDALMetadata><Item name="SCALE" role="scale" sample="0">0.01</Item><Item name="OFFSET" role="offset" sample="0">-500</Item></GDALMetadata>"#;
     let i16_bytes: Vec<u8> = [-9999i16, 0, 30000, 12345]
         .iter()
         .flat_map(|v| v.to_le_bytes())
