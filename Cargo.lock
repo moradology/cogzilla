@@ -678,7 +678,7 @@ dependencies = [
 [[package]]
 name = "cog-header"
 version = "0.2.0"
-source = "git+ssh://git@github.com/moradology/cog-header.git?rev=8f69656e75aa4e7bfb0df50900926213ad812f1d#8f69656e75aa4e7bfb0df50900926213ad812f1d"
+source = "git+ssh://git@github.com/moradology/cog-header.git?rev=cef9f25c6d38660847d1d38fcd9869a3dad8456b#cef9f25c6d38660847d1d38fcd9869a3dad8456b"
 dependencies = [
  "libm",
  "pure-proj-core",
@@ -1473,7 +1473,7 @@ dependencies = [
 [[package]]
 name = "exactcover"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/exactcover.git?rev=f9b12626d4794706c76d9ab1bbbe311dba28a4d1#f9b12626d4794706c76d9ab1bbbe311dba28a4d1"
+source = "git+ssh://git@github.com/moradology/exactcover.git?rev=2391e0fa70136102bc7b7d3856064e51436aa7a3#2391e0fa70136102bc7b7d3856064e51436aa7a3"
 dependencies = [
  "isoline",
  "pure-proj",
@@ -3352,7 +3352,7 @@ dependencies = [
 [[package]]
 name = "pure-proj"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/pure-proj.git?rev=ce459e9d194556507a2ba901a48713b94e7aef4a#ce459e9d194556507a2ba901a48713b94e7aef4a"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?rev=635134fea599241382cda512db0f0da07c91bf15#635134fea599241382cda512db0f0da07c91bf15"
 dependencies = [
  "pure-proj-core",
  "pure-proj-sensor",
@@ -3363,7 +3363,7 @@ dependencies = [
 [[package]]
 name = "pure-proj-core"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/pure-proj.git?rev=ce459e9d194556507a2ba901a48713b94e7aef4a#ce459e9d194556507a2ba901a48713b94e7aef4a"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?rev=635134fea599241382cda512db0f0da07c91bf15#635134fea599241382cda512db0f0da07c91bf15"
 dependencies = [
  "libm",
 ]
@@ -3371,7 +3371,7 @@ dependencies = [
 [[package]]
 name = "pure-proj-sensor"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/pure-proj.git?rev=ce459e9d194556507a2ba901a48713b94e7aef4a#ce459e9d194556507a2ba901a48713b94e7aef4a"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?rev=635134fea599241382cda512db0f0da07c91bf15#635134fea599241382cda512db0f0da07c91bf15"
 dependencies = [
  "libm",
  "pure-proj-core",
