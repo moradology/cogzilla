@@ -176,7 +176,6 @@ jobs:
           path: benches/fixtures
           key: fixtures-r1.5.2-n2.5.5-z3.4.2-nc0.17.1-${{ hashFiles('benches/generate_fixtures.py', 'benches/generate_landsat_sar_fixtures.py', 'benches/generate_zarr_fixtures.py') }}
       - uses: astral-sh/setup-uv@v5
-        if: steps.fixtures.outputs.cache-hit != 'true'
       - name: Generate fixtures
         if: steps.fixtures.outputs.cache-hit != 'true'
         run: |
@@ -191,6 +190,10 @@ jobs:
         env:
           COGZILLA_TEST_DATABASE_URL: postgresql://username:password@127.0.0.1:5432/postgis
           RUST_MIN_STACK: "8388608"
+      - name: Compare GeoTIFF point samples against PROJ
+        run: |
+          uv run --no-project --python 3.12 --with rasterio==1.5.2 --with numpy==2.5.5 --with httpx==0.28.1 \
+            benches/projection_oracle.py --cogzilla-bin target/debug/cogzilla-server
       - name: Run workspace doctests
         run: cargo test --workspace --doc --locked
         env:

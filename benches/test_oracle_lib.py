@@ -577,19 +577,27 @@ class OracleLibTests(unittest.TestCase):
     @unittest.skipIf(poracle is None, "projection_oracle dependencies not installed")
     def test_projection_oracle_5xx_is_failure_not_refused(self):
         for code in (500, 502, 503, None):
-            tag, failed, _ = poracle.classify_case_result(code, 0.0, 0, 10.0, "internal error")
+            tag, failed, _ = poracle.classify_case_result(code, 0.0, 0, 10.0, "internal error", crs_def="EPSG:3857")
             self.assertEqual(tag, "ERROR")
             self.assertTrue(failed)
 
-        tag_404, failed_404, _ = poracle.classify_case_result(404, 0.0, 0, 10.0, "outside bounds")
+        tag_404, failed_404, _ = poracle.classify_case_result(404, 0.0, 0, 10.0, "outside bounds", crs_def="EPSG:3857")
         self.assertEqual(tag_404, "WRONG")
         self.assertTrue(failed_404)
 
-        tag_422, failed_422, _ = poracle.classify_case_result(422, 0.0, 0, 10.0, "unsupported CRS")
-        self.assertEqual(tag_422, "REFUSED")
-        self.assertFalse(failed_422)
+        tag_422, failed_422, _ = poracle.classify_case_result(422, 0.0, 0, 10.0, "unsupported CRS", crs_def="EPSG:3857")
+        self.assertEqual(tag_422, "WRONG")
+        self.assertTrue(failed_422)
 
-        tag_ok, failed_ok, _ = poracle.classify_case_result(200, 0.1, 0, 10.0, "")
+        for crs, msg, expected in [
+            ("EPSG:3857", "unsupported CRS in GeoTIFF", True),
+            ("EPSG:9311", "unsupported CRS in GeoTIFF", False),
+            ("EPSG:9311", "invalid band", True),
+        ]:
+            _, failed, _ = poracle.classify_case_result(400, 0.0, 0, 10.0, msg, crs_def=crs)
+            self.assertEqual(failed, expected)
+
+        tag_ok, failed_ok, _ = poracle.classify_case_result(200, 0.1, 0, 10.0, "", crs_def="EPSG:3857")
         self.assertEqual(tag_ok, "ok")
         self.assertFalse(failed_ok)
 

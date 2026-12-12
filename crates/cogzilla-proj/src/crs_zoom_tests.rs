@@ -44,7 +44,7 @@ fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
             gk.projected_cs_type = Some(epsg);
             gk
         };
-        let crs = gk.to_crs_model().unwrap();
+        let crs = CrsModel::from_geokeys(&gk).unwrap();
         let c2p = p2c.invert().unwrap();
         let plan = CoordPlan::<256>::build(&crs, &c2p, None, w, h, tile)
             .unwrap_or_else(|| panic!("expected non-empty plan for EPSG:{epsg} z={}", tile.z()));
@@ -125,7 +125,7 @@ fn grid2d_gate_raster(epsg: u16, ox: f64, oy: f64, extent_m: f64, npx: u32, rot_
         gk.projected_cs_type = Some(epsg);
         gk
     };
-    let crs = gk.to_crs_model().unwrap();
+    let crs = CrsModel::from_geokeys(&gk).unwrap();
     let res = extent_m / npx as f64;
     let (s, c) = rot_deg.to_radians().sin_cos();
     let shear = if rot_deg != 0.0 { 0.2 } else { 0.0 };
@@ -309,9 +309,9 @@ fn coord_plan_high_res_low_zoom_does_not_overflow_i32() {
 #[test]
 fn antimeridian_utm_bounds_and_zoom_range_are_accurate() {
     // UTM Zone 60N (EPSG:32660, central meridian 177°E) 10m raster spanning ~179.5°E to ~179.5°W
-    let crs = (keys(|k| {
+    let crs = CrsModel::from_geokeys(&keys(|k| {
         k.projected_cs_type = Some(32660);
-    })).to_crs_model()
+    }))
     .unwrap();
     let (cx, cy) = crs.from_lonlat_deg(180.0, 0.0);
     let aff = Affine2D {
@@ -330,9 +330,9 @@ fn antimeridian_utm_bounds_and_zoom_range_are_accurate() {
 
     // Polar-centered Polar Stereographic (EPSG:3413) 100m raster at North Pole (lat=90°):
     // world_crs84_zoom_range must not collapse to 0 from the 1/cos(lat) longitude singularity.
-    let polar = (keys(|k| {
+    let polar = CrsModel::from_geokeys(&keys(|k| {
         k.projected_cs_type = Some(3413);
-    })).to_crs_model()
+    }))
     .unwrap();
     let polar_aff = Affine2D {
         a: 100.0,
@@ -358,9 +358,9 @@ fn sentinel2_and_mercator_zoom_range_match_titiler() {
 
     // Nine ground-truth grids matching rio-tiler 9.4 (7 UTM, 1 geographic, 1 Web Mercator).
     let utm = |epsg: u16| {
-        (keys(|k| {
+        CrsModel::from_geokeys(&keys(|k| {
             k.projected_cs_type = Some(epsg);
-        })).to_crs_model()
+        }))
         .unwrap()
     };
     let zooms = |crs: &CrsModel, width: u32, height: u32, bounds: [f64; 4]| {

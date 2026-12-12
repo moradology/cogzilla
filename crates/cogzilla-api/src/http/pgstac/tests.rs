@@ -18,12 +18,12 @@ use crate::pgstac_http::query_params::request_expression;
 use crate::pgstac_http::search_meta::{encoded_query, quote_plus};
 use cogzilla_tiler::pgstac_ops::*;
 fn strs(v: &[&str]) -> Vec<String> { v.iter().map(|s| (*s).to_string()).collect() }
-fn utm(epsg: u16) -> CrsModel { ({
+fn utm(epsg: u16) -> CrsModel {
     let mut gk = cogzilla_tiff::GeoKeys::default();
     gk.model_type = Some(1);
     gk.projected_cs_type = Some(epsg);
-    gk
-}).to_crs_model().unwrap() }
+    CrsModel::from_geokeys(&gk).unwrap()
+}
 fn empty_resp(status: StatusCode) -> Resp { Response::builder().status(status).body(super::super::RespBody::empty()).unwrap() }
 fn hdr(resp: &Resp, name: &str) -> Option<String> { resp.headers().get(name).map(|v| v.to_str().unwrap().to_string()) }
 fn crs_uri(epsg: u16) -> String { format!("<http://www.opengis.net/def/crs/EPSG/0/{epsg}>") }

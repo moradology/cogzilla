@@ -189,7 +189,7 @@ pub fn resolve_resample<S: CogBlockStore>(
     let crs_res = if let Some(t) = tiler {
         t.get_or_build_crs(cog).ok()
     } else {
-        gk.to_crs_model().ok()
+        cogzilla_proj::CrsModel::from_geokeys(gk).ok()
     };
     let same_crs = match crs_res {
         Some(cogzilla_proj::CrsModel::WEB_MERCATOR) => target_epsg == 3857,

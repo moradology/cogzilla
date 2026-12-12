@@ -34,6 +34,15 @@ Cogzilla enforces its workspace layering in CI rather than by convention. Never 
 2. If you intentionally introduce a new cross-crate edge, update [scripts/crate_boundaries.json](../../../scripts/crate_boundaries.json) in the same PR with justification—do not bypass the check.
 3. If you remove a ratcheted edge, tighten the ratchet in [scripts/crate_boundaries.json](../../../scripts/crate_boundaries.json) in the same PR.
 
+## Projection dependencies
+
+Raster, codec and TIFF share geometry through `pure-proj-core` and
+`pure-proj-sensor`. Resolve GeoKeys with `CrsModel::from_geokeys` in the
+projection layer. The boundary check uses the locked Cargo tree across all
+targets and features to catch direct and transitive normal dependencies on
+the full `pure-proj` engine. This requires access to the private dependencies
+on the first run.
+
 ## Verify
 
 ```bash

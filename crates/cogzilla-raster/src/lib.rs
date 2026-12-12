@@ -5,7 +5,7 @@
 
 //! Shared raster vocabulary across all cogzilla crates (`SampleType`, `Affine2D`, and `DemAlgorithm`).
 //!
-//! Re-exports spatial types from `pure-proj` so TIFF, Zarr, kernel, codec, projection,
+//! Re-exports spatial types from `pure-proj-core` so TIFF, Zarr, kernel, codec, projection,
 //! IO, GPU, and server crates share one definition of pixel sample types, 2D geotransforms,
 //! and DEM algorithm descriptors.
 //!
@@ -79,7 +79,7 @@ pub mod speckle;
 pub mod temporal;
 pub mod vocab;
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
-pub use georef::{GcpFit, GcpPoly, GeoKeyError, GeoKeys, RpcCoeffs, fit_gcps, is_geographic_epsg};
+pub use georef::{GcpFit, GcpPoly, GeoKeys, RpcCoeffs, fit_gcps, is_geographic_epsg};
 pub use mercator::{
     MAX_TILE_ZOOM, ORIGIN_SHIFT, XyzTile, TileCoord, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, lonlat_deg_to_mercator,
     lonlat_deg_to_mercator_checked, mercator_cos_lat, mercator_to_lonlat_deg,
@@ -670,7 +670,7 @@ impl std::str::FromStr for ComplexMode {
     }
 }
 
-pub use pure_proj::Affine2D;
+pub use pure_proj_core::Affine2D;
 
 /// Default sub-pixel tolerance for [`Affine2D::matches_grid`] / [`Affine2D::same_basis`].
 pub const DEFAULT_SUBPIXEL_TOLERANCE: f64 = Affine2D::DEFAULT_SUBPIXEL_TOLERANCE;
