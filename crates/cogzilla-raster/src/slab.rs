@@ -866,7 +866,10 @@ impl BandData {
     /// For complex bands, returns scalar amplitude `re.hypot(im)`.
     ///
     /// # Safety
-    /// `idx` must be `< self.len()`.
+    /// - `idx` must be `< self.len()`.
+    /// - For `I64`/`U64` with `valid: Some(m)`, `m.len()` must be `>= data.len()`.
+    /// - For `ComplexF32`/`ComplexF64`, `im.len()` must be `>= re.len()`.
+    /// - For `RgbU8Channel`, `channel` must be `< 3`.
     #[inline(always)]
     pub unsafe fn get_f32_unchecked(&self, idx: usize) -> f32 {
         match self {
@@ -1046,7 +1049,10 @@ impl BandData {
     /// For complex bands, returns scalar amplitude `re.hypot(im)`.
     ///
     /// # Safety
-    /// `idx` must be `< self.len()`.
+    /// - `idx` must be `< self.len()`.
+    /// - For `I64`/`U64` with `valid: Some(m)`, `m.len()` must be `>= data.len()`.
+    /// - For `ComplexF32`/`ComplexF64`, `im.len()` must be `>= re.len()`.
+    /// - For `RgbU8Channel`, `channel` must be `< 3`.
     #[inline(always)]
     pub unsafe fn get_f64_unchecked(&self, idx: usize) -> f64 {
         match self {
@@ -1115,7 +1121,8 @@ impl BandData {
     /// Unchecked exact `i64` read for `BandData::I64` (`None` if nodata/masked or not `I64`).
     ///
     /// # Safety
-    /// `idx` must be `< self.len()`.
+    /// - `idx` must be `< self.len()`.
+    /// - For `I64` with `valid: Some(m)`, `m.len()` must be `>= data.len()`.
     #[inline(always)]
     pub unsafe fn get_i64_unchecked(&self, idx: usize) -> Option<i64> {
         match self {
@@ -1130,7 +1137,8 @@ impl BandData {
     /// Unchecked exact `u64` read for `BandData::U64` (`None` if nodata/masked or not `U64`).
     ///
     /// # Safety
-    /// `idx` must be `< self.len()`.
+    /// - `idx` must be `< self.len()`.
+    /// - For `U64` with `valid: Some(m)`, `m.len()` must be `>= data.len()`.
     #[inline(always)]
     pub unsafe fn get_u64_unchecked(&self, idx: usize) -> Option<u64> {
         match self {
@@ -1144,8 +1152,51 @@ impl BandData {
 
     /// Materialize this band into a mutable `AlignedF32Slab` (in-place if already `F32`,
     /// promoting `U8`/`U16` when arbitrary per-pixel `NaN` masking is needed).
+    ///
+    /// # Panics
+    /// Panics if paired public fields are inconsistent (`valid.len() < data.len()`,
+    /// `im.len() < re.len()`, or `RgbU8Channel { channel >= 3 }`).
     pub fn make_f32_mut(&mut self) -> &mut [f32] {
         if !matches!(self, Self::F32(_)) {
+            match self {
+                Self::I64 {
+                    data,
+                    valid: Some(m),
+                    ..
+                } => assert!(
+                    m.len() >= data.len(),
+                    "BandData::I64 validity mask length {} < data length {}",
+                    m.len(),
+                    data.len()
+                ),
+                Self::U64 {
+                    data,
+                    valid: Some(m),
+                    ..
+                } => assert!(
+                    m.len() >= data.len(),
+                    "BandData::U64 validity mask length {} < data length {}",
+                    m.len(),
+                    data.len()
+                ),
+                Self::ComplexF32 { re, im } => assert!(
+                    im.len() >= re.len(),
+                    "BandData::ComplexF32 im length {} < re length {}",
+                    im.len(),
+                    re.len()
+                ),
+                Self::ComplexF64 { re, im } => assert!(
+                    im.len() >= re.len(),
+                    "BandData::ComplexF64 im length {} < re length {}",
+                    im.len(),
+                    re.len()
+                ),
+                Self::RgbU8Channel { channel, .. } => assert!(
+                    *channel < 3,
+                    "BandData::RgbU8Channel channel {channel} out of range 0..3"
+                ),
+                _ => {}
+            }
             let n = self.len();
             let mut slab = AlignedF32Slab::new_uninit(n);
             let dst = slab.as_mut_slice();
@@ -1154,7 +1205,8 @@ impl BandData {
                 Self::U16 { data, nodata } => promote_to_f32(data, *nodata, dst),
                 _ => {
                     for (i, d) in dst.iter_mut().enumerate() {
-                        // SAFETY: `dst.len() == n == self.len()`, so `i < self.len()`.
+                        // SAFETY: `dst.len() == n == self.len()`, so `i < self.len()`, and the
+                        // paired-field invariants (`valid`, `im`, `channel < 3`) were asserted above.
                         *d = unsafe { self.get_f32_unchecked(i) };
                     }
                 }
