@@ -155,7 +155,7 @@ fn temporal_windows_validates_named_and_repeatable_forms() {
 fn geotiff_write_options_and_ortho_options_map_fields() {
     let mut pq = empty_query();
     pq.tiff_compression = Compression::Deflate;
-    pq.deltiff = Some(Predictor::HorizontalInt);
+    pq.tiff_predictor = Some(Predictor::HorizontalInt);
     pq.tiff_tiled = false;
     pq.tiff_tile_size = None;
     pq.tiff_overviews = false;

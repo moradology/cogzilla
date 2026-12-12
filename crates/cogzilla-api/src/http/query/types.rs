@@ -168,7 +168,7 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) pixel_selection_d: Option<Selection>,
     pub(in crate::http) datetimes: Vec<String>,
     pub(crate) tiff_compression: cogzilla_tiler::Compression,
-    pub(crate) deltiff: Option<cogzilla_tiler::Predictor>,
+    pub(crate) tiff_predictor: Option<cogzilla_tiler::Predictor>,
     pub(crate) tiff_tiled: bool,
     pub(crate) tiff_tile_size: Option<u32>,
     pub(crate) tiff_overviews: bool,
@@ -281,7 +281,7 @@ impl ParsedQuery {
     pub(crate) fn geotiff_write_options(&self) -> cogzilla_tiler::geotiff::GeoTiffWriteOptions {
         cogzilla_tiler::geotiff::GeoTiffWriteOptions {
             compression: self.tiff_compression,
-            predictor: self.deltiff,
+            predictor: self.tiff_predictor,
             tile_size: self.tiff_tile_size.or_else(|| self.tiff_tiled.then_some(256)),
             overviews: self.tiff_overviews,
             ..cogzilla_tiler::geotiff::GeoTiffWriteOptions::default()

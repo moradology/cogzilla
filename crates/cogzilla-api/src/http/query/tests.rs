@@ -237,7 +237,7 @@
         let def = parse_query(Some("url=a.tif"));
         assert!(def.errors.is_empty() && def.geotiff_write_options() == GeoTiffWriteOptions::default() && def.geotiff_write_options().is_uncompressed_strip());
 
-        let zstd = parse_query(Some("tiff_compression=ZSTD&deltiff=floating_point&tiff_tiled=true&tiff_tile_size=512&tiff_overviews=true"));
+        let zstd = parse_query(Some("tiff_compression=ZSTD&tiff_predictor=floating_point&tiff_tiled=true&tiff_tile_size=512&tiff_overviews=true"));
         assert!(zstd.errors.is_empty(), "{:?}", zstd.errors);
         let o = zstd.geotiff_write_options();
         assert_eq!((o.compression, o.predictor, o.tile_size, o.overviews), (Compression::Zstd, Some(Predictor::FloatingPoint), Some(512), true));
@@ -246,12 +246,12 @@
         assert!(tiled.errors.is_empty());
         assert_eq!((tiled.geotiff_write_options().compression, tiled.geotiff_write_options().tile_size), (Compression::Deflate, Some(256)));
 
-        let zlib = parse_query(Some("tiff_compression=zlib&deltiff=2"));
+        let zlib = parse_query(Some("tiff_compression=zlib&tiff_predictor=2"));
         assert!(zlib.errors.is_empty());
         assert_eq!((zlib.geotiff_write_options().compression, zlib.geotiff_write_options().predictor), (Compression::Deflate, Some(Predictor::HorizontalInt)));
 
         for bad_qs in [
-            "tiff_compression=lzw", "deltiff=9", "tiff_tiled=maybe",
+            "tiff_compression=lzw", "tiff_predictor=9", "tiff_tiled=maybe",
             "tiff_tile_size=100", "tiff_tile_size=8", "tiff_tile_size=8192", "tiff_overviews=nope",
         ] {
             let bad = parse_query(Some(bad_qs));

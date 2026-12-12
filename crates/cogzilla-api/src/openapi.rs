@@ -194,7 +194,7 @@ fn common_band_render_params() -> Vec<Value> {
                 "GeoTIFF compression codec (none, deflate, zlib, zstd)",
             ),
             P::Str(
-                "deltiff",
+                "tiff_predictor",
                 "TIFF differencing predictor (auto, 1/none, 2/horizontal, 3/floating_point)",
             ),
             P::Bool(
