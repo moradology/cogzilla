@@ -23,9 +23,10 @@ try:
 except ModuleNotFoundError:  # Python < 3.11 (e.g. macOS CLT Python 3.9)
     tomllib = None
 
-ALLOWED_KINDS = frozenset({"invariant", "runbook"})
+ALLOWED_KINDS = frozenset({"index", "crate", "invariant", "runbook"})
 ALLOWED_KEYS = frozenset({"title", "kind", "paths", "enforced_by", "crates"})
 DIR_KIND_MAP = {
+    "crates": "crate",
     "invariants": "invariant",
     "runbooks": "runbook",
 }
@@ -482,6 +483,8 @@ def lookup_pages_for_paths(
         ):
             seen.add(page.rel_path)
             matched.append(page)
+    kind_priority = {"invariant": 0, "crate": 1, "runbook": 2, "index": 3}
+    matched.sort(key=lambda p: (kind_priority.get(p.kind, 99), p.rel_path))
     return matched
 
 
@@ -525,8 +528,10 @@ def main(argv: list[str] | None = None) -> int:
         by_kind: dict[str, list[WikiPage]] = {}
         for page in pages:
             by_kind.setdefault(page.kind or "unknown", []).append(page)
-        for kind in sorted(by_kind):
-            print(f"## {kind}s")
+        kind_order = {"index": 0, "crate": 1, "invariant": 2, "runbook": 3}
+        for kind in sorted(by_kind, key=lambda k: (kind_order.get(k, 99), k)):
+            heading = "index" if kind == "index" else f"{kind}s"
+            print(f"## {heading}")
             for page in by_kind[kind]:
                 print(f"- [{page.title}]({page.rel_path})")
         return 0

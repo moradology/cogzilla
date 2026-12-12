@@ -6,7 +6,8 @@ crates:
   - cogzilla-server
   - cogzilla-catalog
 paths:
-  - crates/cogzilla-tiler/src
+  - crates/cogzilla-tiler/src/mosaic
+  - crates/cogzilla-tiler/src/stac
   - crates/cogzilla-server/tests/http_suite/titiler_api/mosaic_selection.rs
 enforced_by:
   - crates/cogzilla-server/tests/http_suite/titiler_api/mosaic_selection.rs::mosaic_selection_preserves_exact_scores_across_output_formats

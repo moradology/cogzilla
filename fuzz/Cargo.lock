@@ -696,8 +696,10 @@ dependencies = [
 [[package]]
 name = "exactcover"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#a066965049bedced5fed91deb8c01135bd2296bb"
+source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#f7380a7b4d7ca5a123794b8599e42343044514cb"
 dependencies = [
+ "isoline",
+ "pure-proj",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -1141,7 +1143,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "isoline"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#f9ad5742735e3fe956bd3e34ca928a70d0afdeb2"
+source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#4bf565b245401cccae12ecaa34d759d853b5b70a"
 
 [[package]]
 name = "itertools"
@@ -1754,7 +1756,7 @@ dependencies = [
 [[package]]
 name = "pure-proj"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/pure-proj.git?branch=main#5b1aa55a521536fe06de69b18cecf81cc82ae37c"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?branch=main#086bcd477b215164af78d3470fd7ba1afc90fe6f"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
