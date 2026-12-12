@@ -141,9 +141,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         self
     }
 
-    async fn read_scene_planes(
+    async fn read_scene_planes<U: AsRef<str>>(
         ctx: &Arc<TilerContext<S>>,
-        hrefs: &[String],
+        hrefs: &[U],
         geobox: &GeoBox,
         base_opts: &ReadOpts,
     ) -> Result<(cogzilla_raster::AlignedF32Slab, usize, SampleType, DtypeRule, Option<f64>), TilerError>
@@ -153,9 +153,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let n = w * h;
 
         if hrefs.len() == 1 {
-            let reader = CogReader::open(Arc::clone(ctx), &hrefs[0])
+            let only_href = hrefs[0].as_ref();
+            let reader = CogReader::open(Arc::clone(ctx), only_href)
                 .await
-                .map_err(|e| open_error(&hrefs[0], e))?;
+                .map_err(|e| open_error(only_href, e))?;
             let info = reader.info();
             let st = info.sample_type;
             let rule = DtypeRule::of(st);
@@ -179,7 +180,14 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     unreachable!();
                 };
                 if !matches!(mask, RasterMask::AllValid) {
-                    let alpha = mask.to_alpha_vec(n);
+                    let owned_alpha;
+                    let alpha: &[u8] = match &mask {
+                        RasterMask::AlphaU8(a) if a.len() == n => a.as_slice(),
+                        _ => {
+                            owned_alpha = mask.to_alpha_vec(n);
+                            owned_alpha.as_slice()
+                        }
+                    };
                     let dst = slab.as_mut_slice();
                     for b in 0..nb {
                         let plane = &mut dst[b * n..(b + 1) * n];
@@ -192,16 +200,21 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 }
                 return Ok((slab, nb, st, rule, source_nodata));
             }
-            let alpha = buf.mask.to_alpha_vec(n);
+            let alpha = buf.mask.as_alpha_slice();
             let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(nb * n);
             let dst = slab.as_mut_slice();
             for b in 0..nb {
-                let p = buf.band_to_f32(b).unwrap_or_else(|| vec![f32::NAN; n]);
                 let out = &mut dst[b * n..(b + 1) * n];
-                out.copy_from_slice(&p);
-                for (v, &a) in out.iter_mut().zip(alpha.iter()) {
-                    if a == 0 {
-                        *v = f32::NAN;
+                if let Some(p) = buf.band_as_f32(b) {
+                    out.copy_from_slice(&p);
+                } else {
+                    out.fill(f32::NAN);
+                }
+                if let Some(alpha) = alpha {
+                    for (v, &a) in out.iter_mut().zip(alpha.iter()) {
+                        if a == 0 {
+                            *v = f32::NAN;
+                        }
                     }
                 }
             }
@@ -216,6 +229,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let futs = hrefs.iter().map(|uri| {
             let ctx = Arc::clone(ctx);
             let opts = single_opts.clone();
+            let uri = uri.as_ref();
             async move {
                 let reader = CogReader::open(ctx, uri).await.map_err(|e| open_error(uri, e))?;
                 let info = reader.info();
@@ -243,17 +257,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let dst = slab.as_mut_slice();
         for (b, (buf, _, _)) in bufs.into_iter().enumerate() {
             let out = &mut dst[b * n..(b + 1) * n];
-            let alpha = (!matches!(buf.mask, RasterMask::AllValid)).then(|| buf.mask.to_alpha_vec(n));
-            if let RasterStorage::ContiguousChw {
-                data: RasterPlanes::F32(ref src),
-                ..
-            } = buf.storage
-                && src.len() >= n
+            let alpha = buf.mask.as_alpha_slice();
+            if let Some(p) = buf.band_as_f32(0)
+                && p.len() >= n
             {
-                out.copy_from_slice(&src.as_slice()[..n]);
+                out.copy_from_slice(&p[..n]);
             } else {
-                let p = buf.band_to_f32(0).unwrap_or_else(|| vec![f32::NAN; n]);
-                out.copy_from_slice(&p);
+                out.fill(f32::NAN);
             }
             if let Some(alpha) = alpha {
                 for (v, &a) in out.iter_mut().zip(alpha.iter()) {
@@ -270,7 +280,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         &self,
         geobox: &GeoBox,
         allow_coverage_pruning: bool,
-    ) -> Result<(Vec<Vec<String>>, bool), TilerError> {
+    ) -> Result<(Vec<SceneUris>, bool), TilerError> {
         let wgs = geobox.bounds_wgs84();
         let [w, s, e, n] = wgs;
         let (s_min, n_max) = (s.min(n), s.max(n));
@@ -304,7 +314,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             sort_by_datetime: self.query.sort_by_datetime,
             allow_coverage_pruning: used_coverage_pruning,
         };
-        let scenes = if is_dateline_split {
+        let mut hrefs = if is_dateline_split {
             let (w1, e2) = if e > 180.0 || w > e {
                 let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
                 (w.clamp(-180.0, 180.0), e_wrapped.clamp(-180.0, 180.0))
@@ -314,12 +324,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let q1 = make_query([w1, s_min, 180.0, n_max]);
             let mut out = self
                 .catalog
-                .query_scenes_3857_async(&q1)
+                .lookup_scene_uris_3857(&q1)
                 .await?;
             let q2 = make_query([-180.0, s_min, e2, n_max]);
             for sc in self
                 .catalog
-                .query_scenes_3857_async(&q2)
+                .lookup_scene_uris_3857(&q2)
                 .await?
             {
                 if !out.contains(&sc) {
@@ -330,28 +340,24 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         } else {
             let cq = make_query([w.min(e), s_min, w.max(e), n_max]);
             self.catalog
-                .query_scenes_3857_async(&cq)
+                .lookup_scene_uris_3857(&cq)
                 .await?
         };
 
-        let hrefs = scenes
-            .iter()
-            .filter_map(|s| s.resolve_hrefs(&self.query.assets, true))
-            .take(self.query.max_scenes.max(1))
-            .collect();
+        hrefs.truncate(self.query.max_scenes.max(1));
         Ok((hrefs, used_coverage_pruning))
     }
 
     pub(super) async fn unpruned_remainder(
         &self,
         geobox: &GeoBox,
-        tried: Vec<Vec<String>>,
-    ) -> Result<Vec<Vec<String>>, TilerError> {
+        tried: Vec<SceneUris>,
+    ) -> Result<Vec<SceneUris>, TilerError> {
         let remaining = self.query.max_scenes.max(1).saturating_sub(tried.len());
         if tried.is_empty() || remaining == 0 {
             return Ok(Vec::new());
         }
-        let seen: std::collections::HashSet<Vec<String>> = tried.into_iter().collect();
+        let seen: std::collections::HashSet<SceneUris> = tried.into_iter().collect();
         let (unpruned, _) = self.catalog_scene_hrefs(geobox, false).await?;
         Ok(unpruned
             .into_iter()
@@ -365,6 +371,30 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         geobox: &GeoBox,
         opts: &ReadOpts,
     ) -> Result<(RasterBuffer, usize, bool), TilerError> {
+        let (planes, scenes_evaluated, gpu_used) =
+            self.composite_geobox_planes(geobox, opts).await?;
+        let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(planes.values.len());
+        slab.as_mut_slice().copy_from_slice(&planes.values);
+        Ok((
+            RasterBuffer {
+                geobox: geobox.clone(),
+                storage: RasterStorage::ContiguousChw {
+                    bands: planes.bands,
+                    data: RasterPlanes::F32(slab),
+                },
+                mask: planes.mask,
+                band_meta: planes.band_meta,
+            },
+            scenes_evaluated,
+            gpu_used,
+        ))
+    }
+
+    pub(super) async fn composite_geobox_planes(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> Result<(super::encoding::CompositedPlanes, usize, bool), TilerError> {
         let probe = crate::work::current_cancel_probe();
         let w = geobox.width as usize;
         let h = geobox.height as usize;
@@ -409,52 +439,36 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         };
         let tolerate = self.query.tolerate_asset_failure;
         let mut tracker = SceneErrorTracker::default();
-        let mut batch_size =
-            initial_mosaic_ahead(method, !is_bulk && method != Selection::First, MOSAIC_SCENES_AHEAD);
+        let max_ahead = MOSAIC_SCENES_AHEAD;
+        let mut ahead =
+            initial_mosaic_ahead(method, !is_bulk && method != Selection::First, max_ahead);
         let scene_read_opts_ref = &scene_read_opts;
         loop {
             {
-                let pass_hrefs: &[Vec<String>] = &scene_hrefs;
+                let pass_hrefs: &[SceneUris] = &scene_hrefs;
                 let mut idx = 0usize;
-                let batches = std::iter::from_fn(|| {
-                    if idx >= pass_hrefs.len() {
-                        return None;
-                    }
-                    let end = (idx + batch_size).min(pass_hrefs.len());
-                    let slice = &pass_hrefs[idx..end];
-                    idx = end;
-                    batch_size = ramp_mosaic_ahead(batch_size, MOSAIC_SCENES_AHEAD);
+                let scenes = std::iter::from_fn(|| {
+                    let hrefs = pass_hrefs.get(idx)?.as_slice();
+                    idx += 1;
+                    let ctx = Arc::clone(&self.ctx);
+                    let opts = scene_read_opts_ref.clone();
                     Some(async move {
-                        let futs = slice.iter().map(|hrefs| {
-                            let ctx = Arc::clone(&self.ctx);
-                            let opts = scene_read_opts_ref.clone();
-                            async move {
-                                // Fail the batch early only on errors the tracker would return anyway.
-                                match Self::read_scene_planes(&ctx, hrefs, geobox, &opts).await {
-                                    Err(e)
-                                        if !matches!(e, TilerError::NotFound(_))
-                                            && !(tolerate && is_skippable_scene_error(&e)) =>
-                                    {
-                                        Err(e)
-                                    }
-                                    res => Ok(res),
-                                }
-                            }
-                        });
-                        let batch_results =
-                            TilerContext::<S>::scope_bulk_export(try_join_all(futs)).await?;
-                        Ok::<_, TilerError>((slice, batch_results))
+                        let res =
+                            TilerContext::<S>::scope_bulk_export(Self::read_scene_planes(
+                                &ctx, hrefs, geobox, &opts,
+                            ))
+                            .await;
+                        (hrefs, res)
                     })
                 });
-                let mut reading = OrderedLoads::new(batches);
+                let mut reading = OrderedLoads::new(scenes);
                 while !fold_step.as_ref().is_some_and(FoldStep::is_done) {
                     probe.check()?;
-                    let Some(batch) = reading.next(1).await else {
+                    let Some((hrefs, res)) = reading.next(ahead).await else {
                         break;
                     };
-                    let (slice, batch_results) = batch?;
-                    for (hrefs, res) in slice.iter().zip(batch_results) {
-                        probe.check()?;
+                    ahead = ramp_mosaic_ahead(ahead, max_ahead);
+                    {
                         let Some(item) = tracker.observe_render(res, hrefs, tolerate)? else {
                             continue;
                         };
@@ -585,7 +599,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                 integer,
                             )
                         } else {
-                            open.push_scene(flat_slice.iter().copied(), scene_rule, integer)
+                            open.push_f32_scene_slice(flat_slice, scene_rule, integer)
                         };
                         let done = step.is_done();
                         fold_step = Some(step);
@@ -666,15 +680,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         };
 
         let mask = build_finite_alpha_mask(n_px, bands, |b, i| flat_values[b * n_px + i]);
-        let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(flat_values.len());
-        slab.as_mut_slice().copy_from_slice(&flat_values);
         Ok((
-            RasterBuffer {
-                geobox: geobox.clone(),
-                storage: RasterStorage::ContiguousChw {
-                    bands,
-                    data: RasterPlanes::F32(slab),
-                },
+            super::encoding::CompositedPlanes {
+                bands,
+                values: flat_values,
                 mask,
                 band_meta: metas,
             },

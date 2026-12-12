@@ -87,3 +87,77 @@ impl<T: Send + Sync> ForkSafeStatic<T> {
 
 #[cfg(all(test, unix, feature = "native-io"))]
 mod tests;
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn get_or_init_reinitializes_when_owning_pid_changes() {
+        static CELL: ForkSafeStatic<usize> = ForkSafeStatic::new();
+        static INIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        let first: &'static usize = CELL.get_or_init(|| INIT_CALLS.fetch_add(1, Ordering::SeqCst) + 1);
+        let first_again: &'static usize =
+            CELL.get_or_init(|| INIT_CALLS.fetch_add(1, Ordering::SeqCst) + 1);
+        assert_eq!(*first, 1);
+        assert!(std::ptr::eq(first, first_again));
+        assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 1);
+
+        // Simulate a post-fork child process observing a stale parent PID in `active`.
+        let prev_ptr = CELL.active.load(Ordering::Acquire);
+        assert!(!prev_ptr.is_null());
+        // SAFETY: Test owns `CELL` exclusively at this point; mutating `pid` simulates
+        // inheriting a pre-fork `PidEntry` created under a different PID.
+        unsafe {
+            (*prev_ptr).pid = current_pid().wrapping_add(1);
+        }
+
+        let second: &'static usize =
+            CELL.get_or_init(|| INIT_CALLS.fetch_add(1, Ordering::SeqCst) + 1);
+        let second_again: &'static usize =
+            CELL.get_or_init(|| INIT_CALLS.fetch_add(1, Ordering::SeqCst) + 1);
+        assert_eq!(*second, 2);
+        assert!(!std::ptr::eq(first, second));
+        assert!(std::ptr::eq(second, second_again));
+        assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn get_or_init_is_race_safe_across_threads() {
+        use std::sync::{Arc, Barrier};
+
+        static CELL: ForkSafeStatic<u64> = ForkSafeStatic::new();
+        static INIT_ENTERED: AtomicUsize = AtomicUsize::new(0);
+        const THREADS: usize = 4;
+
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|i| {
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let v = CELL.get_or_init(|| {
+                        INIT_ENTERED.fetch_add(1, Ordering::SeqCst);
+                        // Hold all racing threads inside `init` until every thread has entered,
+                        // guaranteeing multiple threads race on `compare_exchange` and exercise
+                        // the loser drop path.
+                        b.wait();
+                        100 + i as u64
+                    });
+                    (v as *const u64 as usize, *v)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            INIT_ENTERED.load(Ordering::SeqCst),
+            THREADS,
+            "all threads must have entered the racing initializer concurrently"
+        );
+        let first = results[0];
+        for r in &results[1..] {
+            assert_eq!(*r, first, "all threads must observe the same published &'static value");
+        }
+    }
+}

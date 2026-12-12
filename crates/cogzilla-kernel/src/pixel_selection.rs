@@ -349,6 +349,7 @@ enum State<T> {
     /// together with the validated scalar quality-score program and the number of
     /// input bands `program` indexes (normally `bands`, or raw scene bands when an
     /// expression transforms the output planes before folding).
+    #[cfg(feature = "expr-vm")]
     Scored { kept: Vec<T>, scores: Vec<f64>, program: crate::point_expr::Program, score_bands: usize },
     /// `mean` and `stdev`: the sum, the sum of squared distances from the mean and how many
     /// values went into them.
@@ -370,6 +371,120 @@ impl Fold<f32> {
             scene.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])),
             integer,
         );
+    }
+
+    /// Take one contiguous `f32` scene slice (`bands * pixels`, band-major, `NaN` = nodata),
+    /// fast-pathing `First` / `Lowest` / `Highest` with first-scene `copy_from_slice` and
+    /// 4-wide `wasm32` `simd128` branchless selection, and borrowing `scene` without an
+    /// intermediate `Vec<f32>` allocation on `Scored`.
+    pub fn add_f32_slice(&mut self, scene: &[f32], integer: bool) {
+        if self.method.by_last_band() {
+            self.add_last_band(scene.iter().copied(), integer, self.absent, None);
+            return;
+        }
+        match &mut self.state {
+            State::Kept(kept) => {
+                let first_scene = self.scenes == 0;
+                self.scenes += 1;
+                self.integer &= integer;
+                let n = kept.len().min(scene.len());
+                let kept = &mut kept[..n];
+                let scene = &scene[..n];
+                if first_scene {
+                    kept.copy_from_slice(scene);
+                    return;
+                }
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                {
+                    #[inline(always)]
+                    fn fold_kept_simd128<const MODE: u8>(kept: &mut [f32], scene: &[f32]) -> usize {
+                        use core::arch::wasm32::*;
+                        let n = kept.len();
+                        let k_ptr = kept.as_mut_ptr();
+                        let s_ptr = scene.as_ptr();
+                        let mut i = 0usize;
+                        while i + 4 <= n {
+                            // SAFETY: `i + 4 <= n == kept.len() == scene.len()`.
+                            unsafe {
+                                let k = v128_load(k_ptr.add(i) as *const v128);
+                                let s = v128_load(s_ptr.add(i) as *const v128);
+                                let take_s = match MODE {
+                                    1 => v128_or(f32x4_ne(k, k), f32x4_lt(s, k)),
+                                    2 => v128_or(f32x4_ne(k, k), f32x4_gt(s, k)),
+                                    _ => f32x4_ne(k, k),
+                                };
+                                v128_store(k_ptr.add(i) as *mut v128, v128_bitselect(s, k, take_s));
+                            }
+                            i += 4;
+                        }
+                        i
+                    }
+                    let i = match self.method {
+                        Selection::Lowest => fold_kept_simd128::<1>(kept, scene),
+                        Selection::Highest => fold_kept_simd128::<2>(kept, scene),
+                        _ => fold_kept_simd128::<0>(kept, scene),
+                    };
+                    for (k, &v) in kept[i..].iter_mut().zip(&scene[i..]) {
+                        let beyond = match self.method {
+                            Selection::Highest => v > *k,
+                            Selection::Lowest => v < *k,
+                            _ => false,
+                        };
+                        if k.is_nan() || (!v.is_nan() && beyond) {
+                            *k = v;
+                        }
+                    }
+                    return;
+                }
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                {
+                    match self.method {
+                        Selection::Lowest => {
+                            for (k, &v) in kept.iter_mut().zip(scene) {
+                                if k.is_nan() || v < *k {
+                                    *k = v;
+                                }
+                            }
+                        }
+                        Selection::Highest => {
+                            for (k, &v) in kept.iter_mut().zip(scene) {
+                                if k.is_nan() || v > *k {
+                                    *k = v;
+                                }
+                            }
+                        }
+                        _ => {
+                            for (k, &v) in kept.iter_mut().zip(scene) {
+                                if k.is_nan() {
+                                    *k = v;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "expr-vm")]
+            State::Scored { kept, scores, program, score_bands } => {
+                self.scenes += 1;
+                self.integer &= integer;
+                if scene.len() < kept.len() || *score_bands != self.bands {
+                    return;
+                }
+                let scene = &scene[..kept.len()];
+                Self::score_and_keep(
+                    self.method != Selection::QualityLow,
+                    self.pixels,
+                    self.bands,
+                    *score_bands,
+                    scene,
+                    scene,
+                    kept,
+                    scores,
+                    program,
+                );
+            }
+            _ => self.add(scene.iter().copied(), integer),
+        }
     }
 }
 
@@ -403,24 +518,35 @@ impl<T: Sample> Fold<T> {
         let len = bands * pixels;
         let state = match method {
             Selection::QualityHigh | Selection::QualityLow => {
-                let Some(expr_str) = quality_expr else {
+                #[cfg(feature = "expr-vm")]
+                {
+                    let Some(expr_str) = quality_expr else {
+                        return Err(PixelSelectionError(format!(
+                            "pixel_selection={} requires ?quality_expr=...",
+                            method.name()
+                        )));
+                    };
+                    let program = crate::point_expr::Program::parse(expr_str, score_bands)
+                        .map_err(PixelSelectionError)?;
+                    if program.len() != 1 {
+                        return Err(PixelSelectionError(
+                            "quality_expr must evaluate to a single scalar expression".into(),
+                        ));
+                    }
+                    State::Scored {
+                        kept: vec![T::NAN; len],
+                        scores: vec![f64::NAN; pixels],
+                        program,
+                        score_bands,
+                    }
+                }
+                #[cfg(not(feature = "expr-vm"))]
+                {
+                    let _ = (score_bands, len);
                     return Err(PixelSelectionError(format!(
-                        "pixel_selection={} requires ?quality_expr=...",
+                        "pixel_selection={} requires the `expr-vm` feature",
                         method.name()
                     )));
-                };
-                let program = crate::point_expr::Program::parse(expr_str, score_bands)
-                    .map_err(PixelSelectionError)?;
-                if program.len() != 1 {
-                    return Err(PixelSelectionError(
-                        "quality_expr must evaluate to a single scalar expression".into(),
-                    ));
-                }
-                State::Scored {
-                    kept: vec![T::NAN; len],
-                    scores: vec![f64::NAN; pixels],
-                    program,
-                    score_bands,
                 }
             }
             _ => {
@@ -486,6 +612,7 @@ impl<T: Sample> Fold<T> {
     /// How many raw input bands `quality_expr` expects per scene (`bands` for non-scored folds).
     pub fn score_bands(&self) -> usize {
         match &self.state {
+            #[cfg(feature = "expr-vm")]
             State::Scored { score_bands, .. } => *score_bands,
             _ => self.bands,
         }
@@ -646,6 +773,7 @@ impl<T: Sample> Fold<T> {
                     }
                 }
             }
+            #[cfg(feature = "expr-vm")]
             State::Scored { kept, scores, program, score_bands } => {
                 let high = self.method != Selection::QualityLow;
                 let pixels = self.pixels;
@@ -716,7 +844,10 @@ impl<T: Sample> Fold<T> {
         score_scene: &[T],
         integer: bool,
     ) {
+        #[cfg(not(feature = "expr-vm"))]
+        let _ = score_scene;
         match &mut self.state {
+            #[cfg(feature = "expr-vm")]
             State::Scored { kept, scores, program, score_bands } => {
                 self.scenes += 1;
                 self.integer &= integer;
@@ -753,7 +884,10 @@ impl<T: Sample> Fold<T> {
         score_planes: &[P],
         integer: bool,
     ) {
+        #[cfg(not(feature = "expr-vm"))]
+        let _ = score_planes;
         match &mut self.state {
+            #[cfg(feature = "expr-vm")]
             State::Scored { kept, scores, program, score_bands } => {
                 self.scenes += 1;
                 self.integer &= integer;
@@ -783,6 +917,7 @@ impl<T: Sample> Fold<T> {
         }
     }
 
+    #[cfg(feature = "expr-vm")]
     #[allow(clippy::too_many_arguments)]
     fn score_and_keep(
         high: bool,
@@ -808,6 +943,7 @@ impl<T: Sample> Fold<T> {
         );
     }
 
+    #[cfg(feature = "expr-vm")]
     #[allow(clippy::too_many_arguments)]
     fn score_and_keep_with(
         high: bool,
@@ -911,6 +1047,7 @@ impl<T: Sample> Fold<T> {
                 kept.truncate(len - self.pixels);
                 return Some(Selected { bands: self.bands - 1, values: kept });
             }
+            #[cfg(feature = "expr-vm")]
             State::Scored { kept, .. } => kept,
             State::Moments { sum, squares, count, .. } => {
                 let mut values = vec![T::NAN; len];

@@ -60,7 +60,7 @@ fn bench_cpu_tile(
 }
 
 fn main() {
-    let ctx = GpuContext::new_default().expect("failed to initialize GPU context");
+    let ctx = GpuContext::new(cogzilla_gpu::GpuOptions::from_env()).expect("failed to initialize GPU context");
     let policy = DispatchPolicy::calibrate(&ctx);
     println!(
         "Selected GPU [{}]: {} ({:?}, floor={:.1} us, up={:.2} GB/s, down={:.2} GB/s)\n",

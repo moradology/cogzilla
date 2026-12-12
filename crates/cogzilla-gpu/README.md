@@ -6,7 +6,7 @@ Provides hardware-accelerated raster resampling, fused colormap/band-math/DEM/SA
 
 ## Main Public Entry Points
 
-- `GpuContext`, `GpuOptions`, `GpuAdapterInfo` — shared `wgpu` device/queue lifecycle (`GpuContext::new`, honoring `COGZILLA_GPU_INDEX`).
+- `GpuContext`, `GpuOptions`, `GpuAdapterInfo` — shared `wgpu` device/queue lifecycle (`GpuContext::new` takes explicit options, and `GpuOptions::from_env()` loads CLI settings).
 - `GpuCoalescer`, `GpuTileBatcher` — heterogeneous command-buffer micro-batcher and 3D homogeneous tile batcher.
 - `DispatchPolicy`, `PolicyOverride`, `DispatchRequest` — startup-calibrated CPU-vs-GPU dispatch cost model (`COGZILLA_GPU_POLICY=auto|always|never`).
 - Modules: `coalesce`, `batch`, `resample`, `colormap`, `expr`, `mosaic`, `stats`, `weighted_stats`, `temporal`, `cache`, `jpeg`.

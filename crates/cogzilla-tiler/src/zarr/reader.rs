@@ -55,7 +55,7 @@ use super::render::{
     ZarrRenderSpec, ZarrSelectionParams, configure_band_source, render_zarr_coords_with_ctx,
     render_zarr_rect_scalar_with_ctx,
 };
-use super::selection::resolve_zarr_selection_with_pins;
+use super::selection::{ZarrCoordCacheCtx, resolve_zarr_selection_with_pins_cached};
 use super::store_adapter::{ByteStoreZarrAdapter, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_with_ref;
 use super::tile::{
@@ -120,7 +120,7 @@ impl<S: ByteStore> ZarrReader<S> {
     ) -> Result<Arc<Self>, ZarrError> {
         let ZarrReaderInitParams {
             adapter,
-            mut hierarchy,
+            hierarchy,
             revision,
             caches,
             gpu,
@@ -130,14 +130,16 @@ impl<S: ByteStore> ZarrReader<S> {
             group,
             opts,
         } = params;
-        if hierarchy.is_unlistable()
-            && let Some(var_name) = variable.map(str::trim).filter(|s| !s.is_empty())
-        {
-            let mut probed = (*hierarchy).clone();
-            if probed.probe_variable(&adapter, group, var_name).await? {
-                hierarchy = Arc::new(probed);
-            }
-        }
+        let hierarchy = caches
+            .ensure_variable_probed_cached(
+                (!uri.is_empty()).then_some(uri),
+                &revision,
+                &adapter,
+                hierarchy,
+                group,
+                variable,
+            )
+            .await?;
         let grp = hierarchy.group(group)?;
 
         let effective_var = match variable {
@@ -163,43 +165,51 @@ impl<S: ByteStore> ZarrReader<S> {
         };
 
         let sel_var = select_variable(&hierarchy, group, effective_var.as_deref())?;
-        let geo = caches
-            .resolve_geo_cached(&ZarrGeoResolveParams {
-                url: Some(uri),
-                revision: &revision,
-                store: &adapter,
-                group: &grp,
-                group_path: group,
-                variable: &sel_var.name,
-                meta: sel_var.meta,
-            })
-            .await?;
-
-        let selection = if opts.temporal_op.is_some()
-            || opts.require_pinned
-            || !opts.sel.is_empty()
-            || !opts.pinned_indices.is_empty()
-            || opts.bidx_0based.is_some()
-        {
-            resolve_zarr_selection_with_pins(
-                &ZarrSelectionParams {
-                    store: &adapter,
-                    hierarchy: &hierarchy,
-                    group: &grp,
-                    sel_var: &sel_var,
-                    sel_params: &opts.sel,
-                    bidx_0based: opts.bidx_0based,
-                    decode_times: opts.decode_times,
-                    temporal_op: opts.temporal_op.as_deref(),
-                    trend_unit: opts.trend_unit.as_deref(),
-                    threshold_explicit: opts.threshold_explicit,
-                },
-                &opts.pinned_indices,
-            )
-            .await?
-        } else {
-            ZarrBandSelection::Single(Vec::new())
+        let geo_params = ZarrGeoResolveParams {
+            url: Some(uri),
+            revision: &revision,
+            store: &adapter,
+            group: &grp,
+            group_path: group,
+            variable: &sel_var.name,
+            meta: sel_var.meta,
         };
+        let geo_fut = caches.resolve_geo_cached(&geo_params);
+        let cache_ctx = ZarrCoordCacheCtx {
+            caches,
+            url: (!uri.is_empty()).then_some(uri),
+            revision: &revision,
+        };
+        let sel_fut = async {
+            if opts.temporal_op.is_some()
+                || opts.require_pinned
+                || !opts.sel.is_empty()
+                || !opts.pinned_indices.is_empty()
+                || opts.bidx_0based.is_some()
+            {
+                resolve_zarr_selection_with_pins_cached(
+                    &ZarrSelectionParams {
+                        store: &adapter,
+                        hierarchy: &hierarchy,
+                        group: &grp,
+                        sel_var: &sel_var,
+                        sel_params: &opts.sel,
+                        bidx_0based: opts.bidx_0based,
+                        decode_times: opts.decode_times,
+                        temporal_op: opts.temporal_op.as_deref(),
+                        trend_unit: opts.trend_unit.as_deref(),
+                        threshold_explicit: opts.threshold_explicit,
+                    },
+                    &opts.pinned_indices,
+                    Some(cache_ctx),
+                )
+                .await
+            } else {
+                Ok(ZarrBandSelection::Single(Vec::new()))
+            }
+        };
+        let (geo, selection) =
+            futures_util::future::try_join(Box::pin(geo_fut), Box::pin(sel_fut)).await?;
 
         let pinned = match &selection {
             ZarrBandSelection::Single(p) => p.clone(),
@@ -600,6 +610,15 @@ impl<S: ByteStore> ZarrReader<S> {
     ) -> Result<EncodedOutput, TilerError> {
         let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
         ValidatedGrid::try_new(&target_geobox)?.require_north_up("ZarrReader::render")?;
+        #[cfg(not(feature = "vector"))]
+        {
+            let _ = (target_geobox, geojson_crs);
+            return Err(TilerError::BadRequest(
+                "vector/contour extraction requires the `vector` feature".into(),
+            ));
+        }
+        #[cfg(feature = "vector")]
+        {
         let Some(vector) = crate::vector::extract_vector_spec(plan) else {
             return Err(TilerError::BadRequest(
                 "render_vector_in_crs requires RenderStyle::Vector".into(),
@@ -635,6 +654,7 @@ impl<S: ByteStore> ZarrReader<S> {
             &sample_geobox,
             geojson_crs,
         )
+        }
     }
 
     /// Render a [`RenderStyle::Vector`] plan, encoding GeoJSON coordinates in `geojson_crs`
@@ -1206,7 +1226,12 @@ impl<S: ByteStore> DatasetReader for ZarrReader<S> {
         let this = self.clone();
         let geobox = geobox.clone();
         let plan = plan.clone();
-        async move { this.render_impl(&geobox, &plan).await }
+        async move {
+            if plan.custom_algorithm.is_some() {
+                return crate::reader::render_via_read(&this, &geobox, &plan).await;
+            }
+            this.render_impl(&geobox, &plan).await
+        }
     }
 
     fn point(

@@ -547,7 +547,10 @@ pub struct TilerContext<S: CogBlockStore> {
     pub block_cache: Arc<SingleflightBlockCache>,
     pub raw_block_cache: Arc<RawBlockCache>,
     cog_cache: BoundedLruMap<String, Arc<OpenedCog>>,
-    crs_cache: BoundedLruMap<u64, Arc<CrsModel>>,
+    /// CRS models per dataset id, with the grid generation they were built under.
+    crs_cache: BoundedLruMap<u64, (u64, Arc<CrsModel>)>,
+    /// Horizontal datum shift grids attached to COG CRS models by source EPSG (#789).
+    shift_grids: Arc<crate::shift_grid::ShiftGridRegistry>,
     pub auto_rescale_cache: Arc<crate::auto_rescale::AutoRescaleCache>,
     #[cfg(feature = "zarr")]
     pub zarr_caches: Arc<crate::zarr::ZarrCaches>,
@@ -560,7 +563,7 @@ pub struct TilerContext<S: CogBlockStore> {
     pub catalog_caches: Arc<CatalogCaches>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     cpu_render_sem: Arc<tokio::sync::Semaphore>,
-    /// Bounded bulk-compute lane (sized via [`cogzilla_io::heavy_lane_permits`]) so heavy
+    /// Bounded bulk-compute lane (sized via [`cogzilla_io::internal::heavy_lane_permits`]) so heavy
     /// analytics/zonal/bbox tasks (`run_heavy_cpu`) can never saturate all cores, head-of-line
     /// block interactive tile renders (`run_cpu_render`), or starve Tokio async worker threads.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -697,6 +700,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             raw_block_cache,
             cog_cache: BoundedLruMap::new(MAX_COG_CACHE_ENTRIES),
             crs_cache: BoundedLruMap::new(MAX_CRS_CACHE_ENTRIES),
+            shift_grids: Arc::default(),
             auto_rescale_cache: Arc::new(crate::auto_rescale::AutoRescaleCache::new()),
             #[cfg(feature = "zarr")]
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
@@ -711,7 +715,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             cpu_render_sem: Arc::new(tokio::sync::Semaphore::new(default_cpu_render_permits())),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             heavy_lane_sem: Arc::new(tokio::sync::Semaphore::new(
-                cogzilla_io::heavy_lane_permits(default_cpu_render_permits()),
+                cogzilla_io::internal::heavy_lane_permits(default_cpu_render_permits()),
             )),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             bulk_export_sem: default_bulk_export_permits()
@@ -743,6 +747,50 @@ impl<S: CogBlockStore> TilerContext<S> {
         ctx
     }
 
+    /// Replace the Zarr and PMTiles byte caches with ones sized to the given total budgets
+    /// (`0` disables that cache). Call before sharing the context; keeps the working-memory budget.
+    #[allow(unused_variables, unused_mut)]
+    pub fn with_zarr_pmtiles_cache_bytes(mut self, zarr_bytes: u64, pmtiles_bytes: u64) -> Self {
+        #[cfg(feature = "zarr")]
+        {
+            #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+            let caches = crate::zarr::ZarrCaches::with_total_budget(zarr_bytes)
+                .with_working_mem(Arc::clone(&self.working_mem));
+            self.zarr_caches = Arc::new(caches);
+        }
+        #[cfg(feature = "pmtiles")]
+        {
+            let state = crate::pmtiles::PmTilesState::with_total_budget(pmtiles_bytes);
+            *state.working_mem.write().unwrap_or_else(|e| e.into_inner()) =
+                Arc::clone(&self.working_mem);
+            self.pmtiles = Arc::new(state);
+        }
+        self
+    }
+
+    /// Use `grids` to bridge matching COG source datums to WGS84 (#789). Call before sharing.
+    pub fn with_shift_grids(mut self, grids: Arc<crate::shift_grid::ShiftGridRegistry>) -> Self {
+        self.shift_grids = grids;
+        self
+    }
+
+    /// Fetch the network datum grid window `cog` needs before its CRS is built (#789). A no-op
+    /// unless `COGZILLA_PROJ_NETWORK` configured a grid store; every path that opens a COG
+    /// without [`Self::open_cog`] must call it.
+    pub async fn prepare_grids(&self, cog: &OpenedCog) {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        if !self.shift_grids.is_empty() {
+            self.shift_grids.prepare(cog).await;
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        let _ = cog;
+    }
+
+    /// Datum shift and geoid grids (#789).
+    pub fn shift_grids(&self) -> &Arc<crate::shift_grid::ShiftGridRegistry> {
+        &self.shift_grids
+    }
+
     /// Attach a shared transient [`cogzilla_rt::WorkingMemoryBudget`] to this context (#1746).
     pub fn with_working_mem(
         mut self,
@@ -772,7 +820,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         let total = permits.max(1);
         self.cpu_render_sem = Arc::new(tokio::sync::Semaphore::new(total));
         self.heavy_lane_sem = Arc::new(tokio::sync::Semaphore::new(
-            cogzilla_io::heavy_lane_permits(total),
+            cogzilla_io::internal::heavy_lane_permits(total),
         ));
         self
     }
@@ -828,8 +876,16 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 
     pub(crate) async fn open_cog_io(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
+        let cog = self.open_cog_io_uncached_grids(uri).await?;
+        // Fetch the datum grid window this dataset needs before its CRS is built (#789);
+        // a no-op unless `COGZILLA_PROJ_NETWORK` configured a grid store.
+        self.prepare_grids(&cog).await;
+        Ok(cog)
+    }
+
+    async fn open_cog_io_uncached_grids(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
         if self.store.caches_opened_cogs() {
-            let id = cogzilla_io::next_dataset_id();
+            let id = cogzilla_io::internal::next_dataset_id();
             return self.store.open_cog(uri, id).await;
         }
         let mut stale = false;
@@ -849,7 +905,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 break;
             }
         }
-        let id = cogzilla_io::next_dataset_id();
+        let id = cogzilla_io::internal::next_dataset_id();
         let opened = if stale {
             self.store.reopen_stale_cog(uri, id).await?
         } else {
@@ -951,6 +1007,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 
     fn evict_cog_data(&self, id: u64) {
+        self.shift_grids.forget(id);
         self.block_cache.evict_dataset(id);
         self.raw_block_cache.evict_dataset(id);
         self.crs_cache.remove(&id);
@@ -1096,7 +1153,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 
     /// Run a heavy synchronous CPU computation on the bounded bulk-compute lane (sized via
-    /// [`cogzilla_io::heavy_lane_permits`], gated by the unified `cpu_render_sem`), offloading via
+    /// [`cogzilla_io::internal::heavy_lane_permits`], gated by the unified `cpu_render_sem`), offloading via
     /// `block_in_place` on native multi-threaded Tokio runtimes and running inline on `wasm32`.
     pub async fn run_heavy_cpu<R>(&self, f: impl FnOnce() -> R) -> R {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -1186,15 +1243,32 @@ impl<S: CogBlockStore> TilerContext<S> {
             };
             return Err(TilerError::BadRequest(msg.into()));
         }
-        if let Some(c) = self.crs_cache.get(&cog.id) {
+        // A grid-file change makes models built from the old file stale.
+        let generation = self.shift_grids.generation();
+        if let Some((g, c)) = self.crs_cache.get(&cog.id)
+            && g == generation
+        {
             return Ok(c);
         }
+        let mut cache_as = Some(generation);
         let crs = Arc::new(if !cog.index.has_geo_transform() && cog.index.rpc.is_some() {
             CrsModel::Geographic
         } else {
-            CrsModel::from_geo_keys(&cog.index.geo_keys)?
+            let gk = &cog.index.geo_keys;
+            let model = CrsModel::from_geo_keys(gk)?;
+            if self.shift_grids.is_empty() {
+                model
+            } else {
+                // A model built before its network grid arrived must not stick (#789).
+                let footprint = crate::shift_grid::dataset_lonlat_box(&cog.index, model.unshifted(), 0.0);
+                let (model, generation) = self.shift_grids.attach_prepared(model, gk, cog.id, footprint)?;
+                cache_as = generation;
+                model
+            }
         });
-        self.crs_cache.insert(cog.id, Arc::clone(&crs));
+        if let Some(g) = cache_as {
+            self.crs_cache.insert(cog.id, (g, Arc::clone(&crs)));
+        }
         Ok(crs)
     }
 

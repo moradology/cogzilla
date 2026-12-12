@@ -12,7 +12,7 @@ use crate::http::band_request::{BboxDimsQuery, aspect_preserving_dims};
 use crate::http::format::{default_band_count, widest_sample_type};
 use crate::http::geo::{bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bounds};
 use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, effective_bbox_max_size, finalize_prepared_render_style};
-use crate::http::parsing::{parse_bbox4, parse_ext_format, resolve_input_bbox, resolve_query_dims};
+use crate::http::parsing::{parse_bbox4, parse_pq_ext_format, resolve_input_bbox, resolve_query_dims};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::read_feature_polygon_mask;
 use super::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
@@ -38,7 +38,7 @@ async fn prepare_render_style(
     engine: &TileEngine, pq: &mut ParsedQuery, assets: &[StacRasterAsset], slot_bands: Option<&[u16]>, ext: &str, auto_fmt: bool,
 ) -> Result<PreparedRenderStyle, TilerError> {
     let db = default_band_count(assets);
-    let (raw_fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+    let (raw_fmt, ct) = parse_pq_ext_format(ext, pq)?;
     let st = widest_sample_type(assets);
     let style = build_resolved_style_for_assets(engine, pq, assets, &OutputStyleSpec { slot_bands, default_bands: db, sample_type: st, fmt: raw_fmt, ct }).await?;
     let first_cog = target_grid_asset(assets, &style).as_cog().map(|c| c.as_ref());
@@ -120,7 +120,7 @@ async fn render_and_finalize(
         )
         .await?
     };
-    Ok(style.finalize_output(
+    style.finalize_output(
         pq,
         data,
         FinalizeOutputSpec {
@@ -132,7 +132,7 @@ async fn render_and_finalize(
             set_geo_meta: true,
         },
         geo_meta,
-    ))
+    )
 }
 
 pub(super) async fn handle_map(
@@ -170,7 +170,7 @@ pub(super) async fn handle_preview(
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), TilerError> {
     let StacRenderCtx { engine, stac_source, route_mode, stac_has_typed_retype } = *ctx;
-    let (ortho, auto_fmt) = (pq.ortho_options(), explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none());
+    let (ortho, auto_fmt) = (pq.ortho_options(), explicit_dims.is_none() && crate::http::format::FormatRequest::is_auto_request(ext_opt, &pq));
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
     let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png").to_string();
     let style = prepare_render_style(engine, &mut pq, &r.assets, r.slot_bands.as_deref(), &ext, auto_fmt).await?;
@@ -201,7 +201,7 @@ pub(super) async fn handle_bbox(
     let StacRenderCtx { engine, stac_source, route_mode, stac_has_typed_retype } = *ctx;
     let Some((raw_bbox, bbox_ext)) = parse_bbox4(bbox_seg) else { return Err(TilerError::BadRequest("invalid bbox".into())); };
     let (ortho, bbox, (explicit_dims, ext_opt)) = (pq.ortho_options(), resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, parse_dims_and_ext(dims_ext_opt, bbox_ext)?);
-    let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
+    let auto_fmt = explicit_dims.is_none() && crate::http::format::FormatRequest::is_auto_request(ext_opt, &pq);
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
     let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
     check_epochs_intersect_wgs84(engine, &r.items, &r.assets, &r.slot_epochs, &r.referenced_epochs, r.footprint_mode, wgs_bbox)?;
@@ -229,7 +229,7 @@ where
 {
     let StacRenderCtx { engine, stac_source, route_mode, stac_has_typed_retype } = *ctx;
     let (ortho, (explicit_dims, ext_opt)) = (pq.ortho_options(), parse_dims_and_ext(dims_ext_opt, feat_ext_opt)?);
-    let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
+    let auto_fmt = explicit_dims.is_none() && crate::http::format::FormatRequest::is_auto_request(ext_opt, &pq);
     let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
     check_epochs_intersect_wgs84(engine, &r.items, &r.assets, &r.slot_epochs, &r.referenced_epochs, r.footprint_mode, bbox)?;

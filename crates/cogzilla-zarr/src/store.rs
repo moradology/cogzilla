@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use cogzilla_raster::ByteRange;
 use futures_util::stream::{self, StreamExt};
 
 use crate::ZarrError;
@@ -44,6 +45,48 @@ impl ValidatedChunkEntry {
     pub fn byte_len(&self) -> u64 {
         (self.payload.len() as u64)
             .saturating_add(self.validator.as_ref().map_or(0, |v| v.len() as u64))
+    }
+}
+
+/// Terminal outcome of an in-flight decoded chunk singleflight shared across concurrent callers.
+#[derive(Debug, Clone)]
+pub enum DecodedFlightResult {
+    /// Chunk (or extracted 2-D plane) was fetched and decoded successfully.
+    Ready(Arc<ValidatedChunkEntry>),
+    /// Chunk is an unwritten hole (absent from store or shard sentinel), carrying the observed
+    /// shard validator (when sharded) so followers reconcile revision transitions (#1703).
+    Missing { validator: Option<String> },
+    /// Leader fetch or decode failed; waiters should retry independently.
+    Failed,
+}
+
+/// Leader handle for an active decoded-chunk singleflight slot.
+///
+/// Calling [`Self::finish`] publishes `Ready` entries into the decoded cache (if the cache epoch
+/// has not advanced) and wakes all waiting followers. Dropping without calling `finish` detaches
+/// the flight and wakes followers with `None` so they re-claim cleanly.
+pub trait DecodedChunkFlightLeader: MaybeSend + MaybeSync {
+    fn finish(self: Box<Self>, result: DecodedFlightResult);
+}
+
+/// Classification of one key returned by [`ZarrStore::claim_decoded_chunks_at`].
+pub enum DecodedChunkClaim<'a> {
+    /// Already present in the decoded-chunk cache.
+    Hit(Arc<ValidatedChunkEntry>),
+    /// Caller is elected leader responsible for fetching, decoding, and finishing this key.
+    Owner(Box<dyn DecodedChunkFlightLeader + 'a>),
+    /// Another concurrent caller is fetching/decoding this key; await the future for its outcome
+    /// (`None` if the leader was cancelled before publishing).
+    Follower(BoxFuture<'static, Option<DecodedFlightResult>>),
+}
+
+impl std::fmt::Debug for DecodedChunkClaim<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hit(entry) => f.debug_tuple("Hit").field(&entry.payload.len()).finish(),
+            Self::Owner(_) => f.write_str("Owner(..)"),
+            Self::Follower(_) => f.write_str("Follower(..)"),
+        }
     }
 }
 
@@ -203,7 +246,11 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         self.get(key)
     }
 
-    /// Fetch byte range `[start..end)` of `key`. Default falls back to `get(key)` and slices.
+    /// Fetch half-open byte range `[start..end)` of `key`. Default falls back to `get(key)` and slices.
+    ///
+    /// Note: takes half-open `[start, end)` bounds (unlike `cogzilla_io::ByteStore::get_range`,
+    /// which takes `(offset, len)`). Prefer [`Self::get_byte_range`] with [`ByteRange`] to avoid
+    /// mixing up the two conventions.
     fn get_range<'a>(
         &'a self,
         key: &'a str,
@@ -224,6 +271,18 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
             }
             Ok(Some(all[s..e].to_vec()))
         })
+    }
+
+    /// Fetch a typed half-open [`ByteRange`] (`[range.start, range.end)`) of `key`.
+    ///
+    /// Zero-overhead default helper around [`Self::get_range`] that eliminates ambiguity between
+    /// half-open `[start, end)` bounds and `(offset, len)` pairs.
+    fn get_byte_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: ByteRange,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.get_range(key, range.start, range.end)
     }
 
     /// Fetch byte range `[start..end)` of `key`, optionally returning an object revision
@@ -247,6 +306,16 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         _validator: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         self.get_range(key, start, end)
+    }
+
+    /// Validator-aware typed [`ByteRange`] fetch, delegating to [`Self::get_range_validated`].
+    fn get_byte_range_validated<'a>(
+        &'a self,
+        key: &'a str,
+        range: ByteRange,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.get_range_validated(key, range.start, range.end, validator)
     }
 
     /// Return the byte length of `key`, or `Ok(None)` if missing.
@@ -437,6 +506,20 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     /// [`Self::put_decoded_chunk_at`].
     fn put_decoded_chunk(&self, key: &str, entry: Arc<ValidatedChunkEntry>) {
         self.put_decoded_chunk_at(key, self.decoded_chunk_token(), entry);
+    }
+
+    /// Atomically classify `keys` against the decoded-chunk cache and active in-flight decodes
+    /// pinned to `token` so overlapping concurrent requests fetch and decode each chunk once.
+    ///
+    /// Returns `None` when the store does not support decoded-chunk singleflight (or when
+    /// `token` is stale), in which case callers fall back to [`Self::get_decoded_chunk_at`] /
+    /// [`Self::put_decoded_chunk_at`].
+    fn claim_decoded_chunks_at<'a>(
+        &'a self,
+        _keys: &[String],
+        _token: DecodedChunkToken,
+    ) -> Option<Vec<DecodedChunkClaim<'a>>> {
+        None
     }
 
     /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.

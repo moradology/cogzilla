@@ -37,7 +37,10 @@ fn defaults_and_zarr_cache_control_fallback() {
     assert!(!cfg.trust_proxy_headers);
     assert_eq!(cfg.public_url, None);
     assert!(!cfg.disable_html_ui);
-    assert_eq!(cfg.effective_entries().len(), 23);
+    assert_eq!(cfg.range_coalesce_ms, DEFAULT_RANGE_COALESCE_MS);
+    assert_eq!(cfg.range_coalesce_max_ms, DEFAULT_RANGE_COALESCE_MAX_MS);
+    assert!(!cfg.proj_network && !cfg.proj_strict_grids && cfg.proj_network_url.is_none());
+    assert_eq!(cfg.effective_entries().len(), 33);
 }
 
 #[test]
@@ -303,6 +306,8 @@ fn cli_overrides_precedence_sources_and_disk_cache_warning() {
     let effective = env_cfg.with_cli_overrides(&CliOverrides {
         cache_mb: Some(1024),
         tile_cache_mb: None,
+        zarr_cache_mb: None,
+        pmtiles_cache_mb: None,
         disk_cache_mb: Some(256),
         disk_cache_dir: None,
         mosaics: vec!["c=/c.json".into()],
@@ -414,34 +419,161 @@ fn disable_html_ui_parsing_and_override() {
 }
 
 #[test]
+fn accept_negotiation_env_defaults_off() {
+    let (def, _) = lookup(&[]);
+    assert!(!def.accept_negotiation && !def.engine_boot_config().accept_negotiation);
+    let (on, w) = lookup(&[(ACCEPT_NEGOTIATION_ENV, "true")]);
+    assert!(w.is_empty() && on.engine_boot_config().accept_negotiation);
+    let entry = on.effective_entries_with_sources().into_iter().find(|(k, _, _)| *k == ACCEPT_NEGOTIATION_ENV).unwrap();
+    assert_eq!((entry.1.as_str(), entry.2), ("true", ConfigSource::Env));
+}
+
+#[test]
 fn working_memory_budget_env_and_auto_sizing_tiers_1755() {
     let mib = 1024 * 1024;
-    // 512 MiB Lambda with 64 MiB cache -> (512 - 192)/2 = 160 MiB (>= 128 MiB floor).
+    // 512 MiB Lambda with 64 MiB cache + 224 MiB Zarr/PMTiles + 32 MiB reserve:
+    // (512 - 320)/2 = 96 MiB, raised to the 128 MiB floor.
     assert_eq!(
-        compute_auto_working_mem_bytes(Some(512 * mib), 64, 0),
-        160 * mib
+        compute_auto_working_mem_bytes(Some(512 * mib), 64, 0, 144, 80),
+        128 * mib
     );
-    // 4 GiB container with 256 MiB cache -> (4096 - 384)/2 = 1856 MiB.
+    // 4 GiB container with 256 MiB cache -> (4096 - 512)/2 = 1792 MiB.
     assert_eq!(
-        compute_auto_working_mem_bytes(Some(4096 * mib), 256, 0),
-        1856 * mib
+        compute_auto_working_mem_bytes(Some(4096 * mib), 256, 0, 144, 80),
+        1792 * mib
+    );
+    // Disabling the Zarr/PMTiles caches returns their 224 MiB to the working-memory headroom.
+    assert_eq!(
+        compute_auto_working_mem_bytes(Some(4096 * mib), 256, 0, 0, 0),
+        1904 * mib
+    );
+    // Larger custom budgets shrink it.
+    assert_eq!(
+        compute_auto_working_mem_bytes(Some(4096 * mib), 256, 0, 512, 256),
+        1520 * mib
     );
     // 128 GiB host clamps to 16 GiB ceiling.
     assert_eq!(
-        compute_auto_working_mem_bytes(Some(128 * 1024 * mib), 256, 0),
+        compute_auto_working_mem_bytes(Some(128 * 1024 * mib), 256, 0, 144, 80),
         16 * 1024 * mib
     );
     // Unknown RAM falls back to 2 GiB.
     assert_eq!(
-        compute_auto_working_mem_bytes(None, 256, 0),
+        compute_auto_working_mem_bytes(None, 256, 0, 144, 80),
         2048 * mib
     );
     // Explicit override & 0 (unlimited).
-    assert_eq!(resolve_working_mem_bytes(Some(2048), 256, 0), 2048 * mib);
-    assert_eq!(resolve_working_mem_bytes(Some(0), 256, 0), u64::MAX);
+    assert_eq!(resolve_working_mem_bytes(Some(2048), 256, 0, 144, 80), 2048 * mib);
+    assert_eq!(resolve_working_mem_bytes(Some(0), 256, 0, 144, 80), u64::MAX);
 
     let (cfg, warnings) = lookup(&[(MAX_WORKING_MEM_MB_ENV, "2048")]);
     assert!(warnings.is_empty());
     assert_eq!(cfg.max_working_mem_mb, Some(2048));
     assert_eq!(cfg.engine_boot_config().max_working_mem_mb, Some(2048));
+}
+
+#[test]
+fn range_coalesce_defaults_disable_and_clamping() {
+    let (def, w0) = lookup(&[]);
+    assert!(w0.is_empty());
+    assert_eq!(def.range_coalesce_ms, 3);
+    assert_eq!(def.range_coalesce_max_ms, 10);
+    assert_eq!(def.engine_boot_config().range_coalesce_ms, 3);
+    assert_eq!(def.engine_boot_config().range_coalesce_max_ms, 10);
+
+    // Explicit 0 disables cleanly.
+    let (off, w1) = lookup(&[(RANGE_COALESCE_MS_ENV, "0")]);
+    assert!(w1.is_empty());
+    assert_eq!(off.range_coalesce_ms, 0);
+    assert_eq!(off.range_coalesce_max_ms, 0);
+
+    // Max window clamps to [window, 50]; base window clamps to <= 25.
+    let (clamped, w2) = lookup(&[
+        (RANGE_COALESCE_MS_ENV, "99"),
+        (RANGE_COALESCE_MAX_MS_ENV, "5"),
+    ]);
+    assert!(w2.is_empty());
+    assert_eq!(clamped.range_coalesce_ms, 25);
+    assert_eq!(clamped.range_coalesce_max_ms, 25);
+
+    let (bad, w3) = lookup(&[(RANGE_COALESCE_MS_ENV, "nope")]);
+    assert_eq!(w3.len(), 1);
+    assert_eq!(w3[0].var, RANGE_COALESCE_MS_ENV);
+    assert_eq!(bad.range_coalesce_ms, 3);
+}
+
+#[test]
+fn zarr_and_pmtiles_cache_budgets_env_and_flag_1022() {
+    let (cfg, warnings) = lookup(&[]);
+    assert!(warnings.is_empty());
+    assert_eq!((cfg.zarr_cache_mb, cfg.pmtiles_cache_mb), (144, 80));
+
+    let (cfg, warnings) = lookup(&[(ZARR_CACHE_MB_ENV, "0"), (PMTILES_CACHE_MB_ENV, "32")]);
+    assert!(warnings.is_empty());
+    assert_eq!((cfg.zarr_cache_mb, cfg.pmtiles_cache_mb), (0, 32));
+    let boot = cfg.engine_boot_config();
+    assert_eq!((boot.zarr_cache_mb, boot.pmtiles_cache_mb), (0, 32));
+
+    let cfg = cfg.with_cli_overrides(&CliOverrides {
+        zarr_cache_mb: Some(288),
+        ..CliOverrides::default()
+    });
+    assert_eq!((cfg.zarr_cache_mb, cfg.pmtiles_cache_mb), (288, 32));
+    let entries = cfg.effective_entries_with_sources();
+    let find = |k| entries.iter().find(|e| e.0 == k).unwrap();
+    assert_eq!((find(ZARR_CACHE_MB_ENV).1.as_str(), find(ZARR_CACHE_MB_ENV).2), ("288", ConfigSource::Flag));
+    assert_eq!(find(PMTILES_CACHE_MB_ENV).2, ConfigSource::Env);
+}
+
+#[test]
+fn zarr_and_pmtiles_budgets_reach_tiler_context_1022() {
+    let mib = 1024 * 1024u64;
+    let (cfg, _) = lookup(&[
+        (CACHE_MB_ENV, "0"),
+        (ZARR_CACHE_MB_ENV, "72"),
+        (PMTILES_CACHE_MB_ENV, "40"),
+    ]);
+    let engine = crate::TileEngine::boot(cfg.engine_boot_config());
+    assert_eq!(engine.tiler.zarr_caches.remote_chunks.max_bytes(), 32 * mib);
+    assert_eq!(engine.tiler.zarr_caches.decoded_chunks.max_bytes(), 32 * mib);
+    assert_eq!(engine.tiler.zarr_caches.shard_indexes.max_bytes(), 8 * mib);
+    assert_eq!(engine.tiler.pmtiles.leaf_dir_cache.max_bytes(), 8 * mib);
+    assert_eq!(engine.tiler.pmtiles.decoded_tile_cache.max_bytes(), 32 * mib);
+
+    let (cfg, _) = lookup(&[
+        (CACHE_MB_ENV, "0"),
+        (ZARR_CACHE_MB_ENV, "0"),
+        (PMTILES_CACHE_MB_ENV, "0"),
+    ]);
+    let engine = crate::TileEngine::boot(cfg.engine_boot_config());
+    assert_eq!(engine.tiler.zarr_caches.remote_chunks.max_bytes(), 0);
+    assert_eq!(engine.tiler.zarr_caches.decoded_chunks.max_bytes(), 0);
+    assert_eq!(engine.tiler.zarr_caches.shard_indexes.max_bytes(), 0);
+    assert_eq!(engine.tiler.pmtiles.leaf_dir_cache.max_bytes(), 0);
+    assert_eq!(engine.tiler.pmtiles.decoded_tile_cache.max_bytes(), 0);
+}
+
+#[test]
+fn proj_data_and_datum_grids() {
+    let (cfg, warnings) = lookup(&[]);
+    assert!(warnings.is_empty());
+    assert_eq!((cfg.proj_data_dir, cfg.datum_grids), (None, Vec::new()));
+
+    let (cfg, warnings) = lookup(&[
+        (PROJ_DATA_ENV, " /opt/proj "),
+        (DATUM_GRIDS_ENV, "4267=us_noaa_conus.tif, EPSG:4283 = au_icsm_GDA94_GDA2020_conformal.tif,"),
+    ]);
+    assert!(warnings.is_empty());
+    assert_eq!(cfg.proj_data_dir, Some(PathBuf::from("/opt/proj")));
+    assert_eq!(
+        cfg.datum_grids,
+        vec![(4267, "us_noaa_conus.tif".into()), (4283, "au_icsm_GDA94_GDA2020_conformal.tif".into())]
+    );
+    assert_eq!(cfg.engine_boot_config().datum_grids, cfg.datum_grids);
+
+    for bad in ["4267", "abc=x.tif", "4267="] {
+        let (cfg, warnings) = lookup(&[(DATUM_GRIDS_ENV, bad)]);
+        assert!(cfg.datum_grids.is_empty());
+        assert_eq!(warnings[0].var, DATUM_GRIDS_ENV, "{bad}");
+    }
 }

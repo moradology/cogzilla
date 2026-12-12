@@ -70,12 +70,22 @@ fn boot_cfg_64mb() -> cogzilla_api::EngineBootConfig {
     cogzilla_api::EngineBootConfig {
         cache_mb: 16,
         tile_cache_mb: 64,
+        zarr_cache_mb: 144,
+        pmtiles_cache_mb: 80,
         disk_cache_mb: 0,
         disk_cache_dir: None,
         max_working_mem_mb: None,
         trust_proxy_headers: false,
         public_url: None,
         disable_html_ui: false,
+        accept_negotiation: false,
+        range_coalesce_ms: 0,
+        range_coalesce_max_ms: 0,
+        proj_data_dir: None,
+        datum_grids: Vec::new(),
+        proj_network: false,
+        proj_network_url: None,
+        proj_strict_grids: false,
     }
 }
 

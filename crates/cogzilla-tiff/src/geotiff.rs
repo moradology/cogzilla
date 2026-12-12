@@ -2284,6 +2284,91 @@ fn decode_mask_ifd_pixels(tif: &[u8], mask_ifd: &crate::MaskIfdMeta) -> Option<V
     Some(out)
 }
 
+/// Apply the final encoding to a staging TIFF without converting its samples.
+pub fn reencode_staged_geotiff_if_needed(data: Bytes, options: GeoTiffWriteOptions) -> Bytes {
+    if (options.is_uncompressed_strip() && (!options.overviews || options.tile_size.is_none()))
+        || !(data.starts_with(b"II*\0") || data.starts_with(b"II+\0"))
+    {
+        return data;
+    }
+    encode_staged_strips(&data, options).unwrap_or(data)
+}
+
+fn encode_staged_strips(tif: &[u8], options: GeoTiffWriteOptions) -> Option<Bytes> {
+    let index = crate::parse_cog(tif).ok()?;
+    let ifd = index.full_res();
+    if !ifd.is_stripped || ifd.compression != Compression::None {
+        return None;
+    }
+    let sample = geotiff_sample(ifd.sample_type);
+    let planar = ifd.planar_config == crate::PlanarConfig::Planar;
+    let planes = if planar { usize::from(ifd.samples_per_pixel) } else { 1 };
+    if ifd.tile_offsets.len() != planes || ifd.tile_byte_counts.len() != planes {
+        return None;
+    }
+    let strip_len = (ifd.width as usize).checked_mul(ifd.height as usize)?
+        .checked_mul(usize::from(ifd.samples_per_pixel) / planes)?
+        .checked_mul(sample.byte_width())?;
+    let mut strips = Vec::with_capacity(planes);
+    for (&offset, &count) in ifd.tile_offsets.iter().zip(&ifd.tile_byte_counts) {
+        let start = usize::try_from(offset).ok()?;
+        if usize::try_from(count).ok()? != strip_len {
+            return None;
+        }
+        strips.push(tif.get(start..start.checked_add(strip_len)?)?);
+    }
+    let nodata = crate::parser::read_nodata_tag(tif, &index).ok()?;
+    let spec = GeoTiffSpec {
+        width: ifd.width,
+        height: ifd.height,
+        bands: ifd.samples_per_pixel,
+        sample,
+        sample_format_tag: true,
+        layout: if planar { GeoTiffLayout::Planar } else { GeoTiffLayout::Chunky },
+        photometric: match ifd.photometric {
+            1 => GeoTiffPhotometric::MinIsBlack,
+            2 => GeoTiffPhotometric::Rgb,
+            _ => return None,
+        },
+        extra_samples: &ifd.extra_samples,
+        nodata: nodata.as_deref(),
+        bbox: [0.0; 4],
+        epsg: index.epsg().or(index.geo_keys.projected_cs_type).or(index.geo_keys.geographic_type).unwrap_or(4326),
+    };
+    let t = ifd.pixel_to_crs;
+    let mask = match ifd.mask_ifd.as_deref() {
+        Some(m) => Some(decode_mask_ifd_pixels(tif, m)?),
+        None => None,
+    };
+    let overview_validity = (options.overviews && options.tile_size.is_some() && mask.is_none())
+        .then(|| match sample {
+            GeoTiffSample::F32 => Some(
+                strips.iter().flat_map(|s| s.as_chunks::<4>().0)
+                    .map(|&b| u8::from(!f32::from_le_bytes(b).is_nan()))
+                    .collect(),
+            ),
+            GeoTiffSample::F64 => Some(
+                strips.iter().flat_map(|s| s.as_chunks::<8>().0)
+                    .map(|&b| u8::from(!f64::from_le_bytes(b).is_nan()))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .flatten();
+    try_write_geotiff_placed_with_options_and_mask(
+        &spec,
+        GeoTiffPlacement::from_affine([t.a, t.b, t.c, t.d, t.e, t.f]),
+        downgrade_unsupported_compression(options),
+        overview_validity,
+        mask,
+        |out| {
+            for strip in strips {
+                out.extend_from_slice(strip);
+            }
+        },
+    ).ok()
+}
+
 /// [`retype_f32_geotiff_with`] supporting Classic/BigTIFF, stripped/tiled, and
 /// uncompressed/DEFLATE/ZSTD + Predictor 1/2/3 source GeoTIFFs, emitting with `options`.
 pub fn retype_f32_geotiff_with_options(

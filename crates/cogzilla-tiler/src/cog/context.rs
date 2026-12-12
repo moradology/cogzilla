@@ -5,8 +5,9 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
+use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    BandSource, ColormapName, ExprProgram, OutputFormat, ResampleMode, SingleBandStyle,
+    BandSource, ColormapName, OutputFormat, ResampleMode, SingleBandStyle,
     render_single_band,
 };
 use cogzilla_proj::{CoordPlan, CrsModel, RpcPlanSpec, tile_bounds_3857};
@@ -65,7 +66,7 @@ impl TerrainBlocks {
             .zip(&refs)
             .map(|(&b, r)| (&r[..], None, unscale.then(|| band_scale_offset(cog, b))))
             .collect();
-        block_in_place_if_multithread(true, || cogzilla_kernel::band_math_blocks(prog, &inputs))
+        block_in_place_if_multithread(true, || crate::shims::band_math_blocks(prog, &inputs))
     }
 }
 
@@ -251,7 +252,11 @@ impl<S: CogBlockStore> TilerContext<S> {
         if has_alpha_channel
             && matches!(
                 req.format,
-                OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::RawRgba
+                OutputFormat::Png
+                    | OutputFormat::Webp { .. }
+                    | OutputFormat::Avif { .. }
+                    | OutputFormat::Jxl { .. }
+                    | OutputFormat::RawRgba
             )
         {
             let alpha_sample = Box::pin(
@@ -531,6 +536,13 @@ impl<S: CogBlockStore> TilerContext<S> {
                     OutputFormat::RawRgba => (1, None),
                     OutputFormat::Webp { quality } => (2, quality.map(f32::to_bits)),
                     OutputFormat::Jpeg { quality } => (3, Some(u32::from(quality))),
+                    OutputFormat::Avif { quality, speed } => {
+                        (4, Some((u32::from(quality) << 8) | u32::from(speed)))
+                    }
+                    OutputFormat::Jxl { quality, lossless, .. } => (
+                        if lossless { 5 } else { 6 },
+                        quality.map(f32::to_bits),
+                    ),
                     _ => continue,
                 };
                 let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, req.tile_size);

@@ -3,8 +3,9 @@
 use std::cell::Cell;
 
 use bytes::Bytes;
+use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
+    BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm,
     OutputFormat, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
 };
 

@@ -24,7 +24,7 @@ pub(crate) const DEFAULT_MAX_OPEN_URIS: usize = 1024;
 /// standalone opens, from the same counter every other opener uses.
 #[inline]
 pub(crate) fn next_block_store_cog_id() -> u64 {
-    cogzilla_io::next_dataset_id()
+    cogzilla_io::internal::next_dataset_id()
 }
 
 /// Generic fallback helper for fetching COG blocks over any [`ByteStore`].
@@ -222,7 +222,7 @@ pub trait CogBlockStore: ByteStore {
         async move {
             let key = BlockKey {
                 dataset_id: cog_id,
-                ifd_idx: ifd_idx as u16,
+                ifd_idx,
                 tile_idx,
             };
             if let Some(hit) = raw_cache.get(&key) {
@@ -495,7 +495,158 @@ impl<T: CogBlockStore> CogBlockStore for Arc<T> {
     }
 }
 
+/// Zero-cost adapter that lets any bare custom [`ByteStore`] (without implementing
+/// [`CogBlockStore`] or wrapping in middleware) plug directly into [`crate::TilerContext`] and
+/// [`crate::CogReader`].
+#[derive(Debug, Clone)]
+pub struct ByteStoreBlockAdapter<S>(pub S);
+
+impl<S> ByteStoreBlockAdapter<S> {
+    /// Wrap a custom [`ByteStore`] so it implements [`CogBlockStore`].
+    #[inline]
+    pub fn new(store: S) -> Self {
+        Self(store)
+    }
+
+    /// Borrow the wrapped inner store.
+    #[inline]
+    pub fn inner(&self) -> &S {
+        &self.0
+    }
+
+    /// Unwrap and return the inner store.
+    #[inline]
+    pub fn into_inner(self) -> S {
+        self.0
+    }
+}
+
+impl<S: ByteStore> ByteStore for ByteStoreBlockAdapter<S> {
+    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
+        self.0.decode_working_memory()
+    }
+
+    fn get_range(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<cogzilla_io::RangeResponse, IoError>> + MaybeSend {
+        self.0.get_range(uri, offset, len)
+    }
+
+    fn get_range_validated(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+        validator: Option<&cogzilla_io::RemoteValidator>,
+    ) -> impl Future<Output = Result<cogzilla_io::RangeResponse, IoError>> + MaybeSend {
+        self.0.get_range_validated(uri, offset, len, validator)
+    }
+
+    fn get_suffix(
+        &self,
+        uri: &str,
+        suffix_len: u64,
+    ) -> impl Future<Output = Result<Option<cogzilla_io::RangeResponse>, IoError>> + MaybeSend {
+        self.0.get_suffix(uri, suffix_len)
+    }
+
+    fn get_size(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
+        self.0.get_size(uri)
+    }
+
+    fn get_ranges(
+        &self,
+        uri: &str,
+        reqs: &[cogzilla_io::TileByteReq],
+        max_concurrency: usize,
+    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
+        self.0.get_ranges(uri, reqs, max_concurrency)
+    }
+
+    fn get_ranges_validated(
+        &self,
+        uri: &str,
+        reqs: &[cogzilla_io::TileByteReq],
+        max_concurrency: usize,
+        validator: Option<&cogzilla_io::RemoteValidator>,
+    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
+        self.0
+            .get_ranges_validated(uri, reqs, max_concurrency, validator)
+    }
+
+    fn get_bytes_capped(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        self.0.get_bytes_capped(uri, max_bytes)
+    }
+
+    fn list_prefix(
+        &self,
+        uri_prefix: &str,
+        max_keys: usize,
+    ) -> impl Future<Output = Result<Vec<String>, IoError>> + MaybeSend {
+        self.0.list_prefix(uri_prefix, max_keys)
+    }
+
+    fn head_validator(&self, uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
+        self.0.head_validator(uri)
+    }
+
+    fn get_object_conditional(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+        validator: Option<&cogzilla_io::RemoteValidator>,
+    ) -> impl Future<Output = Result<cogzilla_io::ConditionalBytes, IoError>> + MaybeSend {
+        self.0.get_object_conditional(uri, max_bytes, validator)
+    }
+
+    fn is_unchanged(
+        &self,
+        uri: &str,
+        validator: &cogzilla_io::RemoteValidator,
+    ) -> impl Future<Output = bool> + MaybeSend {
+        self.0.is_unchanged(uri, validator)
+    }
+
+    fn remote_cache_ttl(&self) -> std::time::Duration {
+        self.0.remote_cache_ttl()
+    }
+
+    fn max_open_uris(&self) -> usize {
+        self.0.max_open_uris()
+    }
+
+    fn is_local_fs(&self) -> bool {
+        self.0.is_local_fs()
+    }
+
+    fn store_id(&self) -> u64 {
+        self.0.store_id()
+    }
+}
+
+impl<S: ByteStore> CogBlockStore for ByteStoreBlockAdapter<S> {}
+
 impl CogBlockStore for MemoryByteStore {}
+
+impl<S: ByteStore> CogBlockStore for cogzilla_io::AllowlistStore<S> {}
+impl<S: ByteStore> CogBlockStore for cogzilla_io::CachedStore<S> {}
+impl<S: ByteStore> CogBlockStore for cogzilla_io::CoalescedStore<S> {}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<S: ByteStore> CogBlockStore for cogzilla_io::LimitedStore<S> {}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<S: ByteStore> CogBlockStore for cogzilla_io::DiskCachedStore<S> {}
 
 #[cfg(target_arch = "wasm32")]
 impl CogBlockStore for cogzilla_io::FetchByteStore {}
@@ -616,14 +767,14 @@ impl CogBlockStore for cogzilla_io::CogStore {
                 .body(body_owned)
                 .send()
                 .await
-                .map_err(cogzilla_io::io_error_from_reqwest)?;
+                .map_err(cogzilla_io::internal::io_error_from_reqwest)?;
             if !resp.status().is_success() {
                 return Err(IoError::HttpStatus {
                     status: resp.status().as_u16(),
                     url: url_owned,
                 });
             }
-            cogzilla_io::read_response_capped(resp, max_bytes).await
+            cogzilla_io::internal::read_response_capped(resp, max_bytes).await
         }
     }
 

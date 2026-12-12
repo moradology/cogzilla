@@ -8,6 +8,7 @@ enum P<'a> {
     Path(&'a str, &'a str, &'a str),
     Str(&'a str, &'a str),
     ReqStr(&'a str, &'a str),
+    ReqNum(&'a str, &'a str),
     Int(&'a str, &'a str),
     Num(&'a str, &'a str),
     Bool(&'a str, &'a str),
@@ -22,6 +23,7 @@ impl P<'_> {
             P::ReqStr(n, d) => (n, "query", true, d, json!({ "type": "string" })),
             P::Int(n, d) => (n, "query", false, d, json!({ "type": "integer" })),
             P::Num(n, d) => (n, "query", false, d, json!({ "type": "number" })),
+            P::ReqNum(n, d) => (n, "query", true, d, json!({ "type": "number" })),
             P::Bool(n, d) => (n, "query", false, d, json!({ "type": "boolean" })),
             P::Arr(n, ty, d) => (n, "query", false, d, json!({ "type": "array", "items": { "type": ty } })),
         };
@@ -79,6 +81,10 @@ const TMS_DESC: &str = "TileMatrixSet identifier";
 const PMTILES_TMS_DESC: &str = "TileMatrixSet identifier (WebMercatorQuad)";
 const F_JSON_HTML: P<'static> = P::Str("f", "Response format (json or html)");
 
+/// `variables=`: only `/zarr` tiles and bbox read a `(U, V)` pair.
+const ZARR_VARIABLES: P<'static> =
+    P::Arr("variables", "string", "Two (U, V) variable names, repeated or comma-separated, for the vector-field algorithms on /zarr tiles and bbox");
+
 fn zarr_extra_params() -> Vec<Value> {
     ps(&[
         P::Str("variable", "Zarr array variable name"),
@@ -119,8 +125,9 @@ fn common_band_render_params() -> Vec<Value> {
         P::Str("colormap_name", "Named rio-tiler colormap"),
         P::Str("colormap", "JSON-encoded custom discrete or interval colormap"),
         P::Str("colormap_type", "Colormap type (explicit or linear)"),
+        P::Str("colormap_space", "Interpolation space for linear colormaps (srgb or oklab)"),
         P::Bool("return_mask", ""),
-        P::Str("algorithm", "Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...)"),
+        P::Str("algorithm", "Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...; /cog, /stac, /zarr tiles and /zarr/bbox only: divergence, vorticity, shear_strain, wind_png, wind_barbs, quiver)"),
         P::Str("algorithm_params", "JSON-encoded algorithm parameters"),
         P::Str("complex_mode", "Complex SAR projection (amplitude, intensity, db, phase, real, imag, coherence)"),
         P::Str("tiff_compression", "GeoTIFF compression codec (none, deflate, zlib, zstd)"),
@@ -167,7 +174,7 @@ fn tms_tilejson_params() -> Vec<Value> {
     ps(&[
         P::Int("minzoom", "Override minimum zoom level"),
         P::Int("maxzoom", "Override maximum zoom level"),
-        P::Str("tile_format", "Tile output format (png, jpg, webp, tif, npy, mvt, pbf, geojson)"),
+        P::Str("tile_format", "Tile output format (png, jpg, webp, avif, jxl, tif, npy, mvt, pbf, geojson)"),
         P::Int("tile_scale", "Tile scale factor (1..4)"),
         P::Int("tilesize", "Tile pixel dimension"),
         P::Num("buffer", "Tile buffer in pixels"),
@@ -180,7 +187,7 @@ fn wmts_params() -> Vec<Value> {
         P::Int("minzoom", "Override minimum zoom level"),
         P::Int("maxzoom", "Override maximum zoom level"),
         P::Arr("zooms", "string", "Per-TMS zoom overrides"),
-        P::Str("tile_format", "Tile image format (png, jpg, webp, tif)"),
+        P::Str("tile_format", "Tile image format (png, jpg, webp, avif, jxl, tif)"),
         P::Int("tile_scale", "Tile scale factor (1..4)"),
         P::Num("buffer", "Tile buffer in pixels"),
         P::Int("padding", "Accepted (0..=64) for TiTiler compatibility (no-op; ignored)"),
@@ -255,6 +262,32 @@ fn add_tilejson_map_wmts(
     get(paths, format!("{prefix}/map.html"), tag, format!("{tag} interactive map viewer (WebMercatorQuad)"), tj_q.to_vec(), "text/html");
     get(paths, format!("{prefix}/WMTSCapabilities.xml"), tag, format!("{tag} OGC WMTS Capabilities ({wmts_root_suffix})"), wmts_q.to_vec(), "application/xml");
     get(paths, format!("{prefix}/{{tileMatrixSetId}}/WMTSCapabilities.xml"), tag, format!("{tag} OGC WMTS Capabilities"), concat(&[&tms_p, wmts_q]), "application/xml");
+}
+
+/// The WMS protocol parameters every `{prefix}/wms` route takes.
+fn wms_params() -> Vec<Value> {
+    ps(&[
+            P::ReqStr("REQUEST", "WMS request type (GetCapabilities, GetMap or GetFeatureInfo)"),
+            P::Str("SERVICE", "WMS; required by GetCapabilities"),
+            P::Str("VERSION", "WMS version (1.3.0 or 1.1.1); required by GetMap and GetFeatureInfo"),
+            P::Str("LAYERS", "Layers for GetMap (required): the one layer, named in the capabilities"),
+            P::Str("STYLES", "Styles for GetMap (required); empty for the default style, the only one"),
+            P::Str("CRS", "CRS for a 1.3.0 GetMap (required): one the layer lists, which are CRS:84, EPSG:4326, EPSG:3857, the dataset's own (COG) and those of the TileMatrixSets; EPSG:4326, EPSG:3035, EPSG:5482 and EPSG:2193 take BBOX northing or latitude first"),
+            P::Str("SRS", "SRS for a 1.1.1 GetMap (required): one the layer lists, which are EPSG:4326, EPSG:3857, the dataset's own and those of the TileMatrixSets"),
+            P::Str("BBOX", "Bounding box for GetMap (required): minx,miny,maxx,maxy in the axis order of the CRS; where it lies outside the layer the map is blank"),
+            P::Int("WIDTH", "Output image width for GetMap (required; 1..4096)"),
+            P::Int("HEIGHT", "Output image height for GetMap (required; 1..4096)"),
+            P::Str("FORMAT", "Output format for GetMap (required: image/png, image/jpeg, image/webp, image/avif, image/jxl, image/tiff); for a 1.3.0 GetCapabilities, text/xml or application/xml"),
+            P::Str("TRANSPARENT", "TRUE or FALSE (default FALSE): whether pixels without data are transparent, in the formats that can be"),
+            P::Str("BGCOLOR", "Background of an opaque map as 0xRRGGBB (default 0xFFFFFF)"),
+            P::Str("QUERY_LAYERS", "Layers for GetFeatureInfo (required): the one layer"),
+            P::Str("INFO_FORMAT", "Format of a GetFeatureInfo answer: text/html, text/plain, application/json or application/geo+json (required in 1.3.0)"),
+            P::Int("I", "Pixel column of a 1.3.0 GetFeatureInfo (required; 0..WIDTH-1)"),
+            P::Int("J", "Pixel row of a 1.3.0 GetFeatureInfo (required; 0..HEIGHT-1)"),
+            P::Int("X", "Pixel column of a 1.1.1 GetFeatureInfo (required; 0..WIDTH-1)"),
+            P::Int("Y", "Pixel row of a 1.1.1 GetFeatureInfo (required; 0..HEIGHT-1)"),
+            P::Int("FEATURE_COUNT", "Accepted for GetFeatureInfo; the layer has one value set per point"),
+    ])
 }
 
 #[derive(Clone, Copy)]
@@ -333,6 +366,17 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     let mut tile_q = concat(&[&extra_render, &ps(&[
         P::Int("tilesize", "Tile pixel dimension"), P::Num("buffer", "Tile buffer in pixels"), P::Int("padding", "Accepted (0..=64) for TiTiler compatibility (no-op; ignored)"),
     ])]);
+    // Only the COG tile routes paint two channels through a 2D colormap.
+    if prefix == "/cog" {
+        tile_q.push(P::Str("colormap_2d", "Built-in 2D colormap for two-channel images (see /colorMaps2d)").to_json());
+        tile_q.push(P::Str("vertical_datum", "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal; in its vertical units and band scale): one url, one elevation band (bidx on multi-band files), no expression; terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only. GEOID18 converts only NAD83(2011)/NAVD88 heights").to_json());
+    }
+    if prefix == "/zarr" {
+        tile_q.push(ZARR_VARIABLES.to_json());
+    }
+    if matches!(prefix, "/cog" | "/stac" | "/zarr") {
+        tile_q.push(P::Str("uv_frame", "Frame of (U, V) for the vector-field algorithms divergence, vorticity, shear_strain, wind_png, wind_barbs, quiver: auto (grid on projected CRSes), earth, or grid").to_json());
+    }
     if caps.mosaic {
         tile_q.push(P::Str("output_dtype", "Fixed sample dtype for numeric NPY or GeoTIFF tiles, for example float64. Defaults to the mosaic declaration or per-tile inference.").to_json());
     }
@@ -344,8 +388,8 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
             verb_label: &format!("Render {tag}"),
             path_base: &tile_xyz_path(Some(TMS_DESC)),
             query: &tile_q,
-            fmt_override_desc: "Output image format override (png, jpg, webp, tif, npy)",
-            fmt_path_desc: "Output image format (png, jpg, webp, tif, npy)",
+            fmt_override_desc: "Output image format override (png, jpg, webp, avif, jxl, tif, npy, auto)",
+            fmt_path_desc: "Output image format (png, jpg, webp, avif, jxl, tif, npy)",
         },
     );
 
@@ -353,34 +397,38 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     let tj_q = concat(&[&extra_render, &tms_tilejson_params()]);
     let wmts_q = concat(&[&extra_render, &wmts_params()]);
     add_tilejson_map_wmts(paths, prefix, tag, TMS_DESC, "all TMS", &tj_q, &wmts_q);
+    let wms_summary = format!("{tag} OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)");
+    let mut wms_q = concat(&[&extra_render, &wms_params()]);
+    if prefix == "/zarr" {
+        wms_q.extend(ps(&[
+            P::Str("TIME", "One value of the time dimension, as sel=time=<value> (an interval is an InvalidDimensionValue report)"),
+            P::Str("ELEVATION", "One value of the vertical dimension, as sel=<elevation_dim>=<value>"),
+            P::Str("time_dim", "Dimension TIME selects (default time)"),
+            P::Str("elevation_dim", "Dimension ELEVATION selects (default elevation)"),
+        ]));
+    }
+    get(paths, format!("{prefix}/wms"), tag, wms_summary, wms_q, "image/png");
+    if matches!(prefix, "/cog" | "/zarr") {
+        let mut cov_q = concat(&[&extra_render, &ps(&[
+            P::Str("subset", "OGC API - Coverages subset: x(min:max),y(min:max) (or Lon/Lat) in CRS84 or subset-crs; on Zarr, another axis such as time(\"2024-01-01\") selects one slice"),
+            P::Str("bbox", "Bounding box minx,miny,maxx,maxy (CRS84 or bbox-crs)"),
+            P::Str("subset-crs", "CRS of subset coordinates (default CRS84)"),
+            P::Str("bbox-crs", "CRS of bbox coordinates (default CRS84)"),
+            P::Str("f", "Output format: tif (default), png or npy; else from Accept"),
+        ])]);
+        cov_q.retain(|p| p["name"] != "format");
+        get(paths, format!("{prefix}/coverage"), tag, format!("{tag} OGC API - Coverages 2-D coverage (GeoTIFF, PNG or NPY)"), cov_q, "image/tiff");
+    }
     if prefix == "/cog" {
-        get(paths, "/cog/wms", tag, "COG OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)", concat(&[&extra_render, &ps(&[
-            P::ReqStr("REQUEST", "WMS request type (GetCapabilities, GetMap or GetFeatureInfo)"),
-            P::Str("SERVICE", "WMS; required by GetCapabilities"),
-            P::Str("VERSION", "WMS version (1.3.0 or 1.1.1); required by GetMap and GetFeatureInfo"),
-            P::Str("LAYERS", "Layers for GetMap (required): cog"),
-            P::Str("STYLES", "Styles for GetMap (required); empty for the default style, the only one"),
-            P::Str("CRS", "CRS for a 1.3.0 GetMap (required): one the layer lists, which are CRS:84, EPSG:4326, EPSG:3857, the dataset's own and those of the TileMatrixSets; EPSG:4326, EPSG:3035, EPSG:5482 and EPSG:2193 take BBOX northing or latitude first"),
-            P::Str("SRS", "SRS for a 1.1.1 GetMap (required): one the layer lists, which are EPSG:4326, EPSG:3857, the dataset's own and those of the TileMatrixSets"),
-            P::Str("BBOX", "Bounding box for GetMap (required): minx,miny,maxx,maxy in the axis order of the CRS; where it lies outside the layer the map is blank"),
-            P::Int("WIDTH", "Output image width for GetMap (required; 1..4096)"),
-            P::Int("HEIGHT", "Output image height for GetMap (required; 1..4096)"),
-            P::Str("FORMAT", "Output format for GetMap (required: image/png, image/jpeg, image/webp, image/tiff); for a 1.3.0 GetCapabilities, text/xml or application/xml"),
-            P::Str("TRANSPARENT", "TRUE or FALSE (default FALSE): whether pixels without data are transparent, in the formats that can be"),
-            P::Str("BGCOLOR", "Background of an opaque map as 0xRRGGBB (default 0xFFFFFF)"),
-            P::Str("QUERY_LAYERS", "Layers for GetFeatureInfo (required): cog"),
-            P::Str("INFO_FORMAT", "Format of a GetFeatureInfo answer: text/html (required in 1.3.0)"),
-            P::Int("I", "Pixel column of a 1.3.0 GetFeatureInfo (required; 0..WIDTH-1)"),
-            P::Int("J", "Pixel row of a 1.3.0 GetFeatureInfo (required; 0..HEIGHT-1)"),
-            P::Int("X", "Pixel column of a 1.1.1 GetFeatureInfo (required; 0..WIDTH-1)"),
-            P::Int("Y", "Pixel row of a 1.1.1 GetFeatureInfo (required; 0..HEIGHT-1)"),
-            P::Int("FEATURE_COUNT", "Accepted for GetFeatureInfo; the layer has one value set per point"),
-        ])]), "image/png");
+        let url_only = ps(&[P::ReqStr("url", url_desc)]);
+        get(paths, "/cog/coverage/domainset", tag, "COG OGC API - Coverages domain set (CRS84 grid)", url_only.clone(), "application/json");
+        get(paths, "/cog/coverage/rangetype", tag, "COG OGC API - Coverages range type (one field per band)", url_only, "application/json");
     }
 
     // Point
+    let point_vd = if prefix == "/cog" { ps(&[P::Str("vertical_datum", "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal; in its vertical units and band scale): one url, one elevation band (bidx on multi-band files), no expression; terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only. GEOID18 converts only NAD83(2011)/NAVD88 heights")]) } else { Vec::new() };
     get(paths, format!("{prefix}/point/{{lon}},{{lat}}"), tag, format!("Sample {tag} pixel values at point"),
-        concat(&[&ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]), &extra, &declared(ps(&[
+        concat(&[&ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]), &extra, &point_vd, &declared(ps(&[
             P::Arr("bidx", "integer", "1-based band indexes"), P::Str("expression", "Band math expression"),
             P::Str("nodata", "Override nodata value"), P::Bool("unscale", "Apply dataset scale/offset"),
             P::Str("resampling", ""), P::Str("reproject", "Warp resampling method"),
@@ -392,7 +440,11 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
         P::Str("dst_crs", "Output image CRS"), P::Int("max_size", "Maximum output dimension"),
         P::Int("width", "Explicit output width"), P::Int("height", "Explicit output height"),
     ]);
-    let bbox_q = concat(&[&extra_render, &[P::Str("coord_crs", "CRS of bbox coordinates (default EPSG:4326)").to_json()], &crop_dims]);
+    let mut bbox_q = concat(&[&extra_render, &[P::Str("coord_crs", "CRS of bbox coordinates (default EPSG:4326)").to_json()], &crop_dims]);
+    if prefix == "/zarr" {
+        bbox_q.push(ZARR_VARIABLES.to_json());
+        bbox_q.push(P::Str("uv_frame", "Frame of (U, V) for the vector-field algorithms: auto (grid on projected CRSes), earth, or grid").to_json());
+    }
     let bp_xy = bbox_path();
     let fmt_img = [P::Path("format", "string", "Output image format").to_json()];
     get(paths, format!("{prefix}/bbox/{{minx}},{{miny}},{{maxx}},{{maxy}}.{{format}}"), tag, format!("Render {tag} bounding-box crop"),
@@ -476,7 +528,7 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
                 P::Str("bbox", "Bounding box minx,miny,maxx,maxy"), P::Str("bbox-crs", "CRS of bbox parameter"),
                 P::Str("crs", "Output map CRS"), P::Int("width", "Output image width in pixels"),
                 P::Int("height", "Output image height in pixels"), P::Int("max_size", "Maximum output dimension"),
-                P::Str("f", "Output image format (png, jpeg, webp, tif, npy)"),
+                P::Str("f", "Output image format (png, jpeg, webp, avif, jxl, tif, npy)"),
             ])]), "image/png");
         }
 
@@ -529,8 +581,8 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
                 verb_label: "Serve or dynamically render PMTiles",
                 path_base: &tile_xyz_path(tms_desc),
                 query: &tile_q,
-                fmt_override_desc: "Output tile format override (png, jpg, webp, tif, npy, mvt, pbf)",
-                fmt_path_desc: "Output tile format (png, jpg, webp, tif, npy, mvt, pbf)",
+                fmt_override_desc: "Output tile format override (png, jpg, webp, avif, jxl, tif, npy, mvt, pbf)",
+                fmt_path_desc: "Output tile format (png, jpg, webp, avif, jxl, tif, npy, mvt, pbf)",
             },
         );
     }
@@ -716,6 +768,12 @@ pub(crate) fn pgstac_paths() -> Value {
                 names.push("dst_crs"); names.extend(LAYER); names.extend(selection); size(&mut names); names.extend(RENDER);
                 (assets, content_type) = (Some(true), "image/png");
             }
+            "wms" => {
+                names.extend(source(true)); names.extend(LAYER); names.extend(selection); names.extend(RENDER);
+                params.extend(wms_params());
+                params.extend(ps(&[P::Str("TIME", "Item datetime instant or interval, as datetime=")]));
+                (assets, content_type) = (Some(true), "image/png");
+            }
             other => panic!("pgSTAC route {path} ({other}) has no documented parameters"),
         }
         match assets {
@@ -767,6 +825,7 @@ pub fn build_openapi_spec() -> Value {
         ("/docs", "Meta", "Swagger UI documentation", false, "text/html"),
         ("/algorithms", "Algorithms", "List available raster algorithms", true, "application/json"),
         ("/colorMaps", "ColorMaps", "List all 211 rio-tiler colormaps", true, "application/json"),
+        ("/colorMaps2d", "ColorMaps", "List built-in 2D (bivariate) colormaps", false, "application/json"),
         ("/tileMatrixSets", "OGC Tiles", "List supported OGC TileMatrixSets", true, "application/json"),
     ] {
         get(&mut paths, path, tag, summary, if has_f { ps(&[F_JSON_HTML]) } else { vec![] }, ct);
@@ -774,10 +833,13 @@ pub fn build_openapi_spec() -> Value {
     get(&mut paths, "/algorithms/{algorithmId}", "Algorithms", "Get algorithm metadata and parameters",
         ps(&[P::Path("algorithmId", "string", "Algorithm identifier"), F_JSON_HTML]), "application/json");
     get(&mut paths, "/colorMaps/{colorMapId}", "ColorMaps", "Get colormap RGBA LUT or colorbar image", ps(&[
-        P::Path("colorMapId", "string", "Colormap identifier"), P::Str("f", "Response format (json, png, jpg, webp)"),
+        P::Path("colorMapId", "string", "Colormap identifier"), P::Str("f", "Response format (json, png, jpg, webp, avif, jxl)"),
         P::Str("format", "Alias for f"), P::Str("orientation", "Colorbar orientation (horizontal or vertical)"),
         P::Int("width", "Colorbar width"), P::Int("height", "Colorbar height"),
     ]), "application/json");
+    get(&mut paths, "/colorMaps2d/{colorMap2dId}.png", "ColorMaps", "2D colormap legend image (x rightward, y upward)", ps(&[
+        P::Path("colorMap2dId", "string", "2D colormap identifier"), P::Int("width", "Legend size in pixels (square, default 256)"),
+    ]), "image/png");
     get(&mut paths, "/tileMatrixSets/{tileMatrixSetId}", "OGC Tiles", "Get OGC TileMatrixSet 2.0 definition",
         ps(&[P::Path("tileMatrixSetId", "string", TMS_DESC), F_JSON_HTML]), "application/json");
 
@@ -787,6 +849,35 @@ pub fn build_openapi_spec() -> Value {
         FamilyCaps { assets: false, mosaic: false, viewer: true, ogc_maps: true, requires_url: true, catalog_filters: false });
     get(&mut paths, "/cog/validate", cog_tag, "Validate COG structure and layout",
         ps(&[P::ReqStr("url", "Dataset URL"), P::Bool("strict", "Treat warnings as validation errors")]), "application/json");
+    get(&mut paths, "/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.terrain", cog_tag,
+        "Cesium Quantized-Mesh 1.0 terrain tile (Martini RTIN; WorldCRS84Quad only; 204 when all nodata)", ps(&[
+        P::Path("tileMatrixSetId", "string", "TileMatrixSet (WorldCRS84Quad)"), P::Path("z", "integer", "Zoom"),
+        P::Path("x", "integer", "Column"), P::Path("y", "integer", "Row"), P::ReqStr("url", "Dataset URL"),
+        P::Str("scheme", "Row addressing: xyz (default, north origin) or tms (south origin)"),
+        P::Num("mesh_error", "Maximum mesh error in metres (default 1.0; 0 = full lattice)"),
+        P::Int("grid_size", "Elevation lattice size per side: 17, 33, 65 (default), 129 or 257"),
+        P::Arr("bidx", "integer", "Elevation band"), P::Str("expression", "Scalar elevation expression"),
+        P::Num("nodata", "Nodata override"), P::Bool("unscale", "Apply band scale/offset"),
+    ]), "application/vnd.quantized-mesh");
+    paths["/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.terrain"]["get"]["responses"]["204"] = json!({ "description": "No Content (tile outside the data or all nodata)" });
+    get(&mut paths, "/cog/layer.json", cog_tag, "Cesium quantized-mesh terrain layer.json", ps(&[
+        P::ReqStr("url", "Dataset URL"), P::Int("maxzoom", "Override maximum zoom"),
+    ]), "application/json");
+    let viewshed_q = [
+        P::ReqStr("url", "DEM dataset URL"), P::ReqNum("lon", "Observer longitude in degrees"),
+        P::ReqNum("lat", "Observer latitude in degrees"),
+        P::Num("radius", "Viewshed radius in metres, at most 200000 (required; alias max_distance)"),
+        P::Num("max_distance", "Alias for radius"), P::Num("observer_height", "Eye height above ground in metres (default 1.7)"),
+        P::Num("target_height", "Target height above ground in metres (default 0)"),
+        P::Num("refraction", "Atmospheric refraction coefficient (default 0.13)"),
+        P::Int("width", "Output width, 2..=1024 (default 256)"), P::Int("height", "Output height, 2..=1024 (default 256)"),
+    ];
+    let viewshed_desc = "Geodesic R2 viewshed around an observer on an observer-centred LAEA grid: PNG mask (visible green), uint8 npy (0 occluded, 1 visible, 255 nodata), or EPSG:4326 GeoTIFF";
+    get(&mut paths, "/cog/viewshed", cog_tag, viewshed_desc, ps(&viewshed_q), "image/png");
+    get(&mut paths, "/cog/viewshed.{format}", cog_tag, viewshed_desc,
+        concat(&[&ps(&[P::Path("format", "string", "Output format (png, npy, tif)")]), &ps(&viewshed_q)]), "image/png");
+    paths["/cog/viewshed.{format}"]["get"]["responses"]["200"]["content"] =
+        json!({ "image/png": {}, "application/x-binary": {}, "image/tiff": {} });
     get(&mut paths, "/cog/stac", cog_tag, "Generate STAC 1.1.0 Item for COG", ps(&[
         P::ReqStr("url", "Dataset URL"), P::Str("id", "STAC Item ID"), P::Str("collection", "STAC Collection ID"),
         P::Str("collection_url", "STAC Collection link URL"), P::Str("datetime", "RFC3339 datetime"),

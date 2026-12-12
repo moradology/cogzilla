@@ -1064,7 +1064,7 @@ fn coalescer_declines_widened_scale_above_max_limit() {
 
 #[test]
 fn drain_completed_non_blocking_reaps_expired_stalled_frame_at_depth_2() {
-    let Ok(ctx) = GpuContext::new_default() else {
+    let Ok(ctx) = GpuContext::new(crate::GpuOptions::from_env()) else {
         return;
     };
     let slab = Arc::new(
@@ -1128,7 +1128,7 @@ fn drain_completed_non_blocking_reaps_expired_stalled_frame_at_depth_2() {
 
 #[test]
 fn coalescer_drop_drains_in_flight_frames_without_hanging() {
-    let Ok(ctx) = GpuContext::new_default() else {
+    let Ok(ctx) = GpuContext::new(crate::GpuOptions::from_env()) else {
         return;
     };
     let slab = Arc::new(

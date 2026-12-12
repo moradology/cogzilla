@@ -30,7 +30,7 @@ To tear it down:
 Download the prebuilt arm64 zip from the [releases page](https://github.com/moradology/cogzilla/releases/latest) and deploy with [template.yaml](template.yaml):
 
 ```bash
-VERSION=0.14.0
+VERSION=0.15.0
 mkdir -p dist
 curl -fL "https://github.com/moradology/cogzilla/releases/download/v${VERSION}/cogzilla-lambda-v${VERSION}-aarch64-unknown-linux-gnu.zip" \
   -o dist/cogzilla-lambda-aarch64.zip
@@ -51,9 +51,9 @@ Reference it directly from your own Terraform repo:
 
 ```hcl
 module "cogzilla" {
-  source = "github.com/moradology/cogzilla//deploy/lambda/terraform?ref=v0.14.0"
+  source = "github.com/moradology/cogzilla//deploy/lambda/terraform?ref=v0.15.0"
 
-  cogzilla_version     = "v0.14.0"
+  cogzilla_version     = "v0.15.0"
   s3_bucket_arns       = ["arn:aws:s3:::my-cogs-bucket"]
   allowed_url_prefixes = ["s3://my-cogs-bucket/"]
   enable_cloudfront    = true # optional CDN in front of the Function URL
@@ -75,7 +75,7 @@ terraform apply \
   -var='enable_cloudfront=true'
 ```
 
-The module downloads the matching `cogzilla-lambda-v0.14.0-aarch64-unknown-linux-gnu.zip` automatically (or pass `zip_path = "/path/to/bootstrap.zip"` to use a local build). Tear down with `terraform destroy`.
+The module downloads the matching `cogzilla-lambda-v0.15.0-aarch64-unknown-linux-gnu.zip` automatically (or pass `zip_path = "/path/to/bootstrap.zip"` to use a local build). Tear down with `terraform destroy`.
 
 When `enable_cloudfront = true`, the distribution attaches:
 - A `viewer-request` CloudFront Function ([cloudfront_forwarded_headers.js](terraform/cloudfront_forwarded_headers.js)) and origin request policy that copy the viewer `Host` into `X-Forwarded-Host` and forward `X-Forwarded-Host` + `X-Forwarded-Proto` to Lambda without overriding the origin `Host` header, so TileJSON and OGC links point back to CloudFront (or any custom CNAME alias) instead of the raw Lambda Function URL.
@@ -88,6 +88,8 @@ When `enable_cloudfront = true`, the distribution attaches:
 | `COGZILLA_CACHE_MB` | `256` | In-memory decoded block cache (tier 1, RAM). Persists across warm invocations. |
 | `COGZILLA_DISK_CACHE_MB` | `0` | Optional compressed-block cache in `/tmp` (tier 2). Set to `256` for warm-start reuse. |
 | `COGZILLA_TILE_CACHE_MB` | `0` | Optional encoded-tile LRU micro-cache in RAM (`0` = singleflight dedup only). |
+| `COGZILLA_ZARR_CACHE_MB` | `144` | Total Zarr byte-cache budget in MiB (`0` disables; set to `0` on COG-only Lambdas to reclaim headroom). |
+| `COGZILLA_PMTILES_CACHE_MB` | `80` | Total PMTiles byte-cache budget in MiB (`0` disables; set to `0` on COG-only Lambdas to reclaim headroom). |
 | `COGZILLA_ALLOWED_URL_PREFIXES` | *(open)* | Comma-separated URL prefixes (`s3://bucket/,https://...`). **Set this on public endpoints.** |
 | `COGZILLA_CACHE_CONTROL_MAX_AGE` | `3600` | `Cache-Control: public, max-age=<N>` header for CloudFront/CDN caching. |
 | `COGZILLA_MOSAIC` | | Optional `name=/path/to/catalog.json` pre-loaded at cold start. |

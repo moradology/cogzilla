@@ -582,6 +582,85 @@ fn cog_store_builder_configures_caches_allowlist_and_coalescing() {
 }
 
 #[tokio::test]
+async fn byte_store_validated_ranges_use_configured_gap_and_span() {
+    use crate::byte_store::ByteStore;
+    use crate::test_http::{MockHttpServer, MockResponse};
+
+    let server = MockHttpServer::spawn(|req| {
+        assert_eq!(req.header("if-match"), Some("\"v1\""));
+        MockResponse::range_bytes(&req, b"0123456789").header("ETag", "\"v1\"")
+    })
+    .await;
+    let mut store = CogStore::new(1024);
+    store.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(Duration::ZERO, 1, 4));
+    let reqs = [7, 4, 2, 0].map(|offset| TileByteReq { slot: 0, offset, len: 1 });
+    let validator = crate::RemoteValidator { etag: Some("\"v1\"".into()), last_modified: None };
+    let bytes = store.get_ranges_validated(&server.url(), &reqs, 4, Some(&validator)).await.unwrap();
+    assert_eq!(bytes.concat(), b"7420");
+    // The span cap splits at offset 4 and the gap threshold splits at offset 7.
+    assert_eq!(server.hits(), 3);
+}
+
+#[tokio::test]
+async fn byte_store_batch_read_uses_pinned_open_local_source_after_atomic_replace() {
+    use crate::byte_store::ByteStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "cogzilla-io-pinned-batch-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pinned.tif");
+    let replacement = dir.join("pinned.tif.new");
+    let original = build_sparse_tiled_tiff(16, 8, 1);
+    std::fs::write(&path, &original).unwrap();
+
+    let store = CogStore::new(1024 * 1024);
+    let uri = path.to_string_lossy().to_string();
+    let _cog = store.open_uri(&uri).await.unwrap();
+
+    std::fs::write(&replacement, b"REPLACED_LOCAL_FILE_BYTES").unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+
+    let scalar = store.get_range_validated(&uri, 0, 16, None).await.unwrap().bytes;
+    let batch = store
+        .get_ranges_validated(&uri, &[TileByteReq { slot: 0, offset: 0, len: 16 }], 1, None)
+        .await
+        .unwrap();
+    assert_eq!(scalar.as_ref(), &original[..16]);
+    assert_eq!(batch[0].as_ref(), scalar.as_ref());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn byte_store_coalesced_singleton_range_tracks_upstream_wait() {
+    use crate::byte_store::ByteStore;
+    use crate::test_http::{MockHttpServer, MockResponse};
+    use crate::upstream_wait::{UpstreamWaitTracker, scope_upstream_wait};
+
+    let server = MockHttpServer::spawn_async(|req| async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        MockResponse::range_bytes(&req, b"0123456789")
+    })
+    .await;
+    let store = CogStore::new(1024).with_range_coalesce_window(Duration::from_millis(5));
+    let tracker = Arc::new(UpstreamWaitTracker::new());
+    let reqs = [TileByteReq { slot: 0, offset: 2, len: 4 }];
+    let bytes = scope_upstream_wait(
+        Arc::clone(&tracker),
+        store.get_ranges_validated(&server.url(), &reqs, 1, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bytes[0].as_ref(), b"2345");
+    assert!(
+        tracker.elapsed() >= Duration::from_millis(25),
+        "expected coalesced singleton range to record upstream wait, got {:?}",
+        tracker.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn byte_range_conversions_with_memory_byte_store_and_cog_store() {
     use crate::ByteRange;
     use crate::byte_store::{ByteStore, MemoryByteStore};
@@ -592,17 +671,32 @@ async fn byte_range_conversions_with_memory_byte_store_and_cog_store() {
     let r_empty = ByteRange::from_start_end(12, 12).unwrap();
     let r3 = ByteRange::from_start_end(30, 36).unwrap();
 
-    // 1. MemoryByteStore (offset, len) via ByteRange::to_offset_len
+    // 1. MemoryByteStore (offset, len) via ByteRange::to_offset_len and ByteStore::get_byte_range*
     let mem = MemoryByteStore::new();
     mem.insert("mem://blob.bin", payload.as_slice());
     for range in [r1, r2, r_empty, r3] {
         let (offset, len) = range.to_offset_len();
         let resp = mem.get_range("mem://blob.bin", offset, len).await.unwrap();
-        assert_eq!(
-            &resp.bytes[..],
-            &payload[range.start as usize..range.end as usize]
-        );
+        let typed = mem.get_byte_range("mem://blob.bin", range).await.unwrap();
+        let validated = mem
+            .get_byte_range_validated("mem://blob.bin", range, None)
+            .await
+            .unwrap();
+        let expected = &payload[range.start as usize..range.end as usize];
+        assert_eq!(&resp.bytes[..], expected);
+        assert_eq!(&typed.bytes[..], expected);
+        assert_eq!(&validated.bytes[..], expected);
     }
+    // Reversed ByteRange (constructed via pub fields) is rejected consistently with ZarrStore
+    let reversed = ByteRange { start: 8, end: 4 };
+    assert!(matches!(
+        mem.get_byte_range("mem://blob.bin", reversed).await,
+        Err(IoError::InvalidUri(ref msg)) if msg.contains("reversed")
+    ));
+    assert!(matches!(
+        mem.get_byte_range_validated("mem://blob.bin", reversed, None).await,
+        Err(IoError::InvalidUri(ref msg)) if msg.contains("reversed")
+    ));
 
     // 2. CogStore fetch_uri_byte_range & fetch_uri_byte_ranges on a local file
     let tmp_path = std::env::temp_dir().join(format!(
@@ -644,6 +738,24 @@ fn build_non_sparse_tiled_u8_tiff(tile_dim: u32) -> Vec<u8> {
         .tiled(tile_dim, tile_dim)
         .pixels_bytes((0..tile_bytes).map(|i| (i % 251) as u8).collect())
         .build()
+}
+
+#[tokio::test]
+async fn blocks_for_window_decodes_only_intersecting_tiles_in_order() {
+    let bytes = cogzilla_tiff::fixture::RawTiffBuilder::new(32, 32)
+        .tiled(16, 16)
+        .tiles_bytes((1..=4).map(|n| vec![n; 256]).collect())
+        .build();
+    let path = std::env::temp_dir().join(format!("cogzilla-window-{}.tif", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let store = CogStore::builder().build();
+    let cog = store.open_uri(path.to_str().unwrap()).await.unwrap();
+    let window = crate::PixelWindow::new(16..100, 15..17).unwrap();
+    let blocks = store.blocks_for_window(&cog, 0, window.clone()).await.unwrap();
+    let values: Vec<_> = blocks.iter().map(|b| b.as_ref().unwrap().bands[0].data.get_f32(0)).collect();
+    assert_eq!(values, [2.0, 4.0]);
+    assert!(store.blocks_for_window(&cog, 1, window).await.unwrap().is_empty());
+    std::fs::remove_file(path).unwrap();
 }
 
 fn sample_valid_rpc(lat_off: f64) -> cogzilla_tiff::RpcCoeffs {
@@ -2290,6 +2402,29 @@ async fn gcs_limiter_for_uri_matches_fetch_uri_bytes_origin_key_1631() {
 }
 
 #[tokio::test]
+async fn coalescer_sparse_uri_bypass_rejects_mid_file_truncation() {
+    use crate::test_http::{MockHttpServer, MockResponse};
+
+    let srv = MockHttpServer::spawn(|req| {
+        let (start, end) = req.range_span(1000).unwrap();
+        let end = end.min(149);
+        MockResponse::partial(vec![0; end - start + 1], start, end, 1000)
+    })
+    .await;
+    let mut store = CogStore::new(1024 * 1024);
+    store.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new_adaptive(
+        Duration::from_millis(3), Duration::from_millis(10), 0, 1024,
+    ));
+    let url = format!("http://{}/sparse", srv.addr());
+    assert_eq!(store.fetch_uri_range(&url, 0, 1).await.unwrap().len(), 1);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    // Batched errors are wrapped in Shared. A direct Transport error proves bypass ran.
+    let err = store.fetch_uri_range(&url, 100, 200).await.unwrap_err();
+    assert!(matches!(err, IoError::Transport(ref msg) if msg.contains("expected 100 bytes")
+        && msg.contains("returned 50 bytes")), "{err:?}");
+}
+
+#[tokio::test]
 async fn fetch_uri_ranges_rejects_u64_overflow_without_upstream_request_1665() {
     use crate::test_http::{MockHttpServer, MockResponse};
 
@@ -2387,4 +2522,74 @@ fn open_publication_checks_only_its_uri_and_full_flushes() {
     assert!(!store.uri_invalidated_since(epoch, "b"));
     store.clear_open_uris();
     assert!(store.uri_invalidated_since(epoch, "b"));
+}
+
+#[tokio::test]
+async fn concurrent_multi_range_uri_reads_preserve_order_empty_ranges_and_eof() {
+    use crate::test_http::{MockHttpServer, MockResponse};
+    let server = MockHttpServer::spawn(|req| {
+        assert_eq!(req.header("if-match"), Some("\"v1\""));
+        MockResponse::range_bytes(&req, b"0123456789").header("ETag", "\"v1\"")
+    })
+    .await;
+    let store = CogStore::new(1024).with_range_coalesce_window(Duration::from_millis(8));
+    let uri = server.url();
+    let validator = crate::RemoteValidator {
+        etag: Some("\"v1\"".into()),
+        last_modified: None,
+    };
+    let (a, b) = tokio::join!(
+        store.fetch_uri_ranges_validated(&uri, &[(8, 8), (4, 0), (1, 2)], Some(&validator)),
+        store.fetch_uri_ranges_validated(&uri, &[(5, 2), (0, 1)], Some(&validator)),
+    );
+    assert_eq!(
+        a.unwrap().iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        [b"89".as_slice(), b"", b"12"]
+    );
+    assert_eq!(b.unwrap().concat(), b"560");
+    assert_eq!(server.hits(), 1);
+}
+
+#[tokio::test]
+async fn coalesces_remote_masked_tiles_across_block_requests() {
+    use crate::test_http::{MockHttpServer, MockResponse};
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+    // Primary blocks larger than the speculative header force remote block misses.
+    let data = RawTiffBuilder::new(1024, 512)
+        .tiled(512, 512)
+        .tiles_bytes(vec![vec![7; 512 * 512], vec![8; 512 * 512]])
+        .page(
+            RawTiffBuilder::new(1024, 512)
+                .new_subfile_type(4)
+                .photometric(4)
+                .tiled(512, 512)
+                .tiles_bytes(vec![vec![0; 512 * 512], vec![255; 512 * 512]]),
+        )
+        .build();
+    let server = MockHttpServer::spawn(move |req| MockResponse::range_bytes(&req, &data)).await;
+    let store = CogStore::new(8 << 20).with_range_coalesce_window(Duration::from_millis(10));
+    let cog = store.open_uri(&server.url()).await.unwrap();
+    assert!(cog.index.ifds[0].mask_ifd.is_some());
+    let before = server.hits();
+    let (left, right) = tokio::join!(
+        store.get_blocks(&cog, 0, &[Some(0)]),
+        store.get_blocks(&cog, 0, &[Some(1)]),
+    );
+    assert!(
+        left.unwrap()[0].as_ref().unwrap().bands[0]
+            .data
+            .get_f32(0)
+            .is_nan()
+    );
+    assert_eq!(
+        right.unwrap()[0].as_ref().unwrap().bands[0].data.get_f32(0),
+        8.
+    );
+    assert_eq!(server.hits() - before, 1);
+}
+
+impl CogStore {
+    pub(crate) fn coalescer_for_test(&self) -> &crate::coalescer::RemoteRangeCoalescer {
+        &self.range_coalescer
+    }
 }

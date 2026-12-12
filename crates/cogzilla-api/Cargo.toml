@@ -16,7 +16,9 @@ targets = ["x86_64-unknown-linux-gnu"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["gpu", "pgstac"]
+default = ["gpu", "pgstac", "avif-encode", "jxl-encode"]
+avif-encode = ["cogzilla-tiler/avif-encode"]
+jxl-encode = ["cogzilla-tiler/jxl-encode"]
 gpu = ["cogzilla-tiler/gpu"]
 pgstac = ["dep:cogzilla-pgstac"]
 tower = ["dep:tower-service"]
@@ -38,6 +40,9 @@ tracing.workspace = true
 futures-util.workspace = true
 
 [dev-dependencies]
+axum = { version = "0.8", default-features = false }
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 cogzilla-catalog = { workspace = true, features = ["test-fixtures"] }
 cogzilla-io = { workspace = true, features = ["test-util"] }
 cogzilla-kernel.workspace = true

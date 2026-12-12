@@ -276,3 +276,14 @@ async fn handle_pgstac_temporal_mosaic_rejects_algorithm_offline() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert!(resp_body_string(resp).await.contains("algorithm is not supported"));
 }
+
+#[test]
+fn temporal_tile_cache_key_salts_negotiated_format() {
+    use crate::http::accept::Negotiation;
+    let rest = ["tiles", "WebMercatorQuad", "1", "2", "3"];
+    let key = |n: Negotiation| temporal_tile_cache_key("abc", &rest, "q=1", &n, "sig");
+    assert_eq!(key(Negotiation::Off), "pgstac_twin:abc:tiles/WebMercatorQuad/1/2/3?q=1|[sig]");
+    assert_eq!(key(Negotiation::Off), key(Negotiation::NoMatch { explicit_auto: false }));
+    assert_ne!(key(Negotiation::Chosen { fmt: "webp" }), key(Negotiation::Chosen { fmt: "png" }));
+    assert_ne!(key(Negotiation::Chosen { fmt: "png" }), key(Negotiation::Off));
+}

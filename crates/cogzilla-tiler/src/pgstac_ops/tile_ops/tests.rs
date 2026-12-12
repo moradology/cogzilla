@@ -66,6 +66,9 @@ fn base_params<'a>(
             format_param: None,
             webp_quality: None,
             jpeg_quality: 85,
+            jxl_quality: None,
+            quality_lossless: false,
+            accept_negotiated: false,
             pixel_selection: Selection::First,
             has_explicit_tile_size: false,
             tile_size: 256,
@@ -75,6 +78,8 @@ fn base_params<'a>(
             has_asset_exprs: false,
             has_color_formula: false,
             return_mask: true,
+            colormap_2d: None,
+            vector_field: false,
         },
     }
 }

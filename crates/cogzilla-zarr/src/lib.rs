@@ -169,10 +169,11 @@ pub use codecs::{
     hdf5_fletcher32,
 };
 pub use icechunk::{IcechunkRef, IcechunkStore};
+pub use cogzilla_raster::ByteRange;
 pub use store::{
-    BoxFuture, ChunkLocation, DecodedChunkToken, MaybeSend, MaybeSync, RefsGeneration,
-    ShardIndexTail, ValidatedChunkEntry, VirtualChunkResolver, ZarrStore,
-    is_local_or_non_remote_uri,
+    BoxFuture, ChunkLocation, DecodedChunkClaim, DecodedChunkFlightLeader, DecodedChunkToken,
+    DecodedFlightResult, MaybeSend, MaybeSync, RefsGeneration, ShardIndexTail,
+    ValidatedChunkEntry, VirtualChunkResolver, ZarrStore, is_local_or_non_remote_uri,
 };
 pub use virtual_store::{VirtualZarrStore, fetch_chunk_payloads};
 pub use crs::{ZarrCrs, resolve_crs, resolve_crs_with_units};
@@ -207,7 +208,7 @@ pub use sel::{
 };
 pub use select::{
     ArrangedDims, NonSpatialAxis, SelectedVariable, arrange_dims, select_variable,
-    select_variables, valid_min_max,
+    select_variables, check_vector_pair, valid_min_max,
 };
 pub use sharding::{IndexLocation, ShardIndex, ShardIndexCache, ShardingConfig};
 pub use temporal::{

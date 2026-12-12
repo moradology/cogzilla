@@ -769,3 +769,110 @@ fn py_byte_store_memory_with_nodata_overrides_nodata() {
         );
     });
 }
+
+/// Shared empty-object (0-byte) conformance harness exercised against both
+/// [`PyByteStore::Memory`] and [`PyByteStore::Native`].
+async fn run_py_bytestore_empty_object_conformance(store: &PyByteStore, empty_uri: &str) {
+    assert_eq!(
+        store
+            .get_size(empty_uri)
+            .await
+            .expect("get_size(empty) should succeed"),
+        Some(0),
+        "empty object get_size() must be Some(0)"
+    );
+
+    let zero = store
+        .get_range(empty_uri, 0, 0)
+        .await
+        .expect("get_range(empty, 0, 0) should succeed");
+    assert!(zero.bytes.is_empty());
+
+    let short = store
+        .get_range(empty_uri, 0, 64)
+        .await
+        .expect("get_range(empty, 0, 64) should return short empty read");
+    assert!(short.bytes.is_empty());
+
+    let past = store
+        .get_range(empty_uri, 16, 32)
+        .await
+        .expect("get_range(empty, 16, 32) past EOF should return empty");
+    assert!(past.bytes.is_empty());
+
+    let batch = store
+        .get_ranges(
+            empty_uri,
+            &[
+                TileByteReq {
+                    slot: 0,
+                    offset: 0,
+                    len: 0,
+                },
+                TileByteReq {
+                    slot: 1,
+                    offset: 0,
+                    len: 32,
+                },
+                TileByteReq {
+                    slot: 2,
+                    offset: 8,
+                    len: 16,
+                },
+            ],
+            2,
+        )
+        .await
+        .expect("get_ranges(empty) should succeed");
+    assert_eq!(batch.len(), 3);
+    assert!(batch.iter().all(|b| b.is_empty()));
+
+    let suf0 = store
+        .get_suffix(empty_uri, 0)
+        .await
+        .expect("get_suffix(empty, 0) should succeed");
+    if let Some(suf0) = suf0 {
+        assert!(suf0.bytes.is_empty());
+        assert_eq!(suf0.total_size, Some(0));
+    }
+
+    let suf16 = store
+        .get_suffix(empty_uri, 16)
+        .await
+        .expect("get_suffix(empty, 16) should succeed")
+        .expect("both MemoryByteStore and local CogStore return Some for get_suffix(empty, 16)");
+    assert!(suf16.bytes.is_empty());
+    assert_eq!(suf16.total_size, Some(0));
+
+    let capped0 = store
+        .get_bytes_capped(empty_uri, 0)
+        .await
+        .expect("get_bytes_capped(empty, 0) should succeed");
+    assert!(capped0.is_empty());
+
+    let capped16 = store
+        .get_bytes_capped(empty_uri, 16)
+        .await
+        .expect("get_bytes_capped(empty, 16) should succeed");
+    assert!(capped16.is_empty());
+}
+
+#[test]
+fn py_byte_store_empty_object_conformance() {
+    let tmp = TempDir::new("empty_object_1021");
+    let empty_path = tmp.path().join("empty.bin");
+    std::fs::write(&empty_path, []).expect("write empty file");
+
+    let mem_uri = "memory://conformance-1021/empty.bin";
+    let py_mem = PyByteStore::from_memory_bytes(mem_uri, Bytes::new());
+    let py_native = PyByteStore::native(Arc::new(CogStore::builder().cache_mb(4).build()));
+
+    let path_str = empty_path.to_str().expect("utf8 path").to_string();
+    let file_uri = format!("file://{path_str}");
+
+    block_on(async move {
+        run_py_bytestore_empty_object_conformance(&py_mem, mem_uri).await;
+        run_py_bytestore_empty_object_conformance(&py_native, &path_str).await;
+        run_py_bytestore_empty_object_conformance(&py_native, &file_uri).await;
+    });
+}

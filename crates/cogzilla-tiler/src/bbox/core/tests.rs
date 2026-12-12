@@ -1,7 +1,9 @@
 use super::*;
 use cogzilla_io::MemoryByteStore;
+#[cfg(feature = "expr-vm")]
+use cogzilla_kernel::ExprProgram;
 use cogzilla_kernel::{
-    ColormapName, DemAlgorithm, ExprProgram, LuptonParams, PansharpenParams, SpeckleAlgorithm,
+    ColormapName, DemAlgorithm, LuptonParams, PansharpenParams, SpeckleAlgorithm,
     SpectralExpr,
 };
 use cogzilla_proj::{CrsModel, RpcCoeffs};
@@ -223,6 +225,7 @@ fn estimate_bbox_counts_real_output_bands_and_exact_f64_width_1759() {
     assert_eq!(f64_est, 80 * 1024 * 1024);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn render_style_output_bands_covers_all_variants_and_empty_floors() {
     let p = ExprProgram::compile("b1").unwrap();
@@ -570,41 +573,44 @@ async fn render_bbox_core_rejects_invalid_assets_bboxes_visual_multiband_and_het
         );
     }
 
-    // Visual format with ExprMulti -> BadRequest
-    let expr_multi = RenderStyle::ExprMulti {
-        progs: vec![
-            ExprProgram::compile("b1").unwrap(),
-            ExprProgram::compile("b1 * 2").unwrap(),
-        ],
-    };
-    let em_req = default_req(
-        [0.0, 0.0, 8.0, 8.0],
-        &CrsModel::Geographic,
-        4,
-        4,
-        &expr_multi,
-        OutputFormat::Png,
-        &ortho,
-    );
-    let err = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog_a), &em_req)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
+    #[cfg(feature = "expr-vm")]
+    {
+        // Visual format with ExprMulti -> BadRequest
+        let expr_multi = RenderStyle::ExprMulti {
+            progs: vec![
+                ExprProgram::compile("b1").unwrap(),
+                ExprProgram::compile("b1 * 2").unwrap(),
+            ],
+        };
+        let em_req = default_req(
+            [0.0, 0.0, 8.0, 8.0],
+            &CrsModel::Geographic,
+            4,
+            4,
+            &expr_multi,
+            OutputFormat::Png,
+            &ortho,
+        );
+        let err = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog_a), &em_req)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
 
-    // Non-visual format (RawF32) with ExprMulti succeeds
-    let em_raw_req = default_req(
-        [0.0, 0.0, 8.0, 8.0],
-        &CrsModel::Geographic,
-        4,
-        4,
-        &expr_multi,
-        OutputFormat::RawF32,
-        &ortho,
-    );
-    let raw = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog_a), &em_raw_req)
-        .await
-        .unwrap();
-    assert_eq!(raw.len(), 2 * 4 * 4 * 4);
+        // Non-visual format (RawF32) with ExprMulti succeeds
+        let em_raw_req = default_req(
+            [0.0, 0.0, 8.0, 8.0],
+            &CrsModel::Geographic,
+            4,
+            4,
+            &expr_multi,
+            OutputFormat::RawF32,
+            &ortho,
+        );
+        let raw = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog_a), &em_raw_req)
+            .await
+            .unwrap();
+        assert_eq!(raw.len(), 2 * 4 * 4 * 4);
+    }
 
     // Out-of-bounds bbox -> NotFound
     let oob_req = default_req(
@@ -1114,44 +1120,49 @@ async fn raw_f64_unscale_and_styled_f32_fallbacks() {
     assert_eq!(decode_f64(&raw_cf), expected_vals);
 
     // ExprVm style (`b1 + 1`) bypasses exact_f64, computes in f32, and widens to <f8 NpyF64 and 8B RawF64
-    let expr = RenderStyle::ExprVm {
-        prog: ExprProgram::compile("b1 + 1").unwrap(),
-        rescale: (0.0, 255.0),
-        colormap: ColormapName::Grayscale,
-    };
-    let expr_req = default_req(
-        [0.0, 0.0, 4.0, 4.0],
-        &CrsModel::Geographic,
-        4,
-        4,
-        &expr,
-        OutputFormat::NpyF64,
-        &ortho,
-    );
-    let npy = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &expr_req)
-        .await
-        .unwrap();
-    let header = npy_header_str(&npy);
-    assert!(
-        header.contains("<f8"),
-        "NpyF64 fallback should widen to <f8, got: {header}"
-    );
-
-    let expr_raw_req = default_req(
-        [0.0, 0.0, 4.0, 4.0],
-        &CrsModel::Geographic,
-        4,
-        4,
-        &expr,
-        OutputFormat::RawF64,
-        &ortho,
-    );
-    let raw_expr =
-        render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &expr_raw_req)
+    #[cfg(feature = "expr-vm")]
+    {
+        let expr = RenderStyle::ExprVm {
+            prog: ExprProgram::compile("b1 + 1").unwrap(),
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        };
+        let expr_req = default_req(
+            [0.0, 0.0, 4.0, 4.0],
+            &CrsModel::Geographic,
+            4,
+            4,
+            &expr,
+            OutputFormat::NpyF64,
+            &ortho,
+        );
+        let npy = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &expr_req)
             .await
             .unwrap();
-    let expected_plus_one: Vec<f64> = expected_vals.iter().map(|v| v + 1.0).collect();
-    assert_eq!(decode_f64(&raw_expr), expected_plus_one);
+        let header = npy_header_str(&npy);
+        assert!(
+            header.contains("<f8"),
+            "NpyF64 fallback should widen to <f8, got: {header}"
+        );
+
+        let expr_raw_req = default_req(
+            [0.0, 0.0, 4.0, 4.0],
+            &CrsModel::Geographic,
+            4,
+            4,
+            &expr,
+            OutputFormat::RawF64,
+            &ortho,
+        );
+        let raw_expr =
+            render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&cog), &expr_raw_req)
+                .await
+                .unwrap();
+        let expected_plus_one: Vec<f64> = expected_vals.iter().map(|v| v + 1.0).collect();
+        assert_eq!(decode_f64(&raw_expr), expected_plus_one);
+    }
+    #[cfg(not(feature = "expr-vm"))]
+    let _ = (&cog, &expected_vals);
 }
 
 #[tokio::test]
@@ -1669,6 +1680,7 @@ async fn render_bbox_core_multi_cog_homogeneous_fused_stats_and_rpc00b() {
         &ctx,
         std::slice::from_ref(&cog1),
         stats_req,
+        BboxOutputTarget::Encoded,
         Some((&stats_opts, "b1")),
     )
     .await
@@ -1681,6 +1693,10 @@ async fn render_bbox_core_multi_cog_homogeneous_fused_stats_and_rpc00b() {
             let vals = decode_f32s(&raw);
             assert_eq!(vals.len(), 16);
             assert!(vals.iter().all(|v| (*v - 10.0).abs() < 1e-5));
+        }
+        BboxRenderOutput::F32Slab(slab, _) => {
+            assert_eq!(slab.len(), 16);
+            assert!(slab.as_slice().iter().all(|v| (*v - 10.0).abs() < 1e-5));
         }
     }
 

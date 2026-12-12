@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
+#[cfg(feature = "expr-vm")]
+use cogzilla_kernel::ExprProgram;
 use cogzilla_kernel::{
-    ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat, PansharpenParams,
+    ColormapName, DemAlgorithm, LuptonParams, OutputFormat, PansharpenParams,
     ResampleMode, SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_proj::CrsModel;
@@ -74,6 +76,7 @@ fn bytes_to_f32s(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
     // Non-planar returns empty vec when valid.
@@ -309,6 +312,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &cogs,
         &req_f32,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -331,6 +335,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &cogs,
         &req_npy_no_mask,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -351,6 +356,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &cogs,
         &req_npy_mask,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -373,6 +379,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &cogs,
         &req_rgba,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -401,12 +408,14 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
         &cogs,
         &bad_req,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await;
     assert!(matches!(err, Err(TilerError::BadRequest(_))));
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn render_bbox_with_geom_zero_band_expr_skips_tile_fetch() {
     let store = MemoryByteStore::new();
@@ -447,6 +456,7 @@ async fn render_bbox_with_geom_zero_band_expr_skips_tile_fetch() {
         &[cog],
         &req,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -511,6 +521,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
         &cogs,
         &req_f32,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -535,6 +546,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
         &cogs,
         &req_rgba,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -596,6 +608,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         &[cog_4326],
         &req_np_4326,
         identity_resolved(4, 4, CrsModel::Geographic),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -618,6 +631,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         &[Arc::clone(&cog_3857)],
         &req_np_3857,
         identity_resolved(4, 4, CrsModel::Epsg3857),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await
@@ -638,6 +652,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
         &[cog_3857],
         &req_3857,
         identity_resolved(4, 4, CrsModel::Epsg3857),
+        BboxOutputTarget::Encoded,
         None,
     )
     .await

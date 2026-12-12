@@ -103,11 +103,15 @@ fn render_f32_array_png_nan_transparency_same_size_and_resized() {
     // Grayscale PNG with NaN -> transparent pixel at index 1, opaque elsewhere.
     let gray_style = SingleBandStyle::default().resample(ResampleMode::Nearest);
     let gray_png = render_f32_array(&values, 3, 2, &gray_style).unwrap();
-    let (w, h, rgba) = cogzilla_codec::decode_png_rgba(&gray_png).unwrap();
-    assert_eq!((w, h), (3, 2));
-    assert_eq!(rgba[3], 255, "valid pixel (0,0) must be opaque");
-    assert_eq!(rgba[7], 0, "NaN pixel (1,0) must be transparent");
-    assert_eq!(rgba[11], 255, "valid pixel (2,0) must be opaque");
+    assert!(gray_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    #[cfg(feature = "deflate")]
+    {
+        let (w, h, rgba) = cogzilla_codec::decode_png_rgba(&gray_png).unwrap();
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(rgba[3], 255, "valid pixel (0,0) must be opaque");
+        assert_eq!(rgba[7], 0, "NaN pixel (1,0) must be transparent");
+        assert_eq!(rgba[11], 255, "valid pixel (2,0) must be opaque");
+    }
 
     // Same-size render_f32_array_to_size matches render_f32_array identically.
     let same_png = render_f32_array_to_size(&values, 3, 2, 3, 2, &gray_style).unwrap();
@@ -118,19 +122,27 @@ fn render_f32_array_png_nan_transparency_same_size_and_resized() {
         .colormap(ColormapName::Viridis)
         .resample(ResampleMode::Nearest);
     let cmap_png = render_f32_array(&values, 3, 2, &cmap_style).unwrap();
-    let (cw, ch, crgba) = cogzilla_codec::decode_png_rgba(&cmap_png).unwrap();
-    assert_eq!((cw, ch), (3, 2));
-    assert_eq!(crgba[3], 255);
-    assert_eq!(crgba[7], 0);
-    assert_eq!(crgba[11], 255);
+    assert!(cmap_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    #[cfg(feature = "deflate")]
+    {
+        let (cw, ch, crgba) = cogzilla_codec::decode_png_rgba(&cmap_png).unwrap();
+        assert_eq!((cw, ch), (3, 2));
+        assert_eq!(crgba[3], 255);
+        assert_eq!(crgba[7], 0);
+        assert_eq!(crgba[11], 255);
+    }
 
     // Resized rectangular plane (3x2 -> 6x4) with nearest preserves NaN transparency in the middle top block.
     let resized_png = render_f32_array_to_size(&values, 3, 2, 6, 4, &cmap_style).unwrap();
-    let (rw, rh, rrgba) = cogzilla_codec::decode_png_rgba(&resized_png).unwrap();
-    assert_eq!((rw, rh), (6, 4));
-    assert_eq!(rrgba[3], 255, "top-left valid block must be opaque");
-    assert_eq!(rrgba[2 * 4 + 3], 0, "top-middle NaN block must be transparent");
-    assert_eq!(rrgba[4 * 4 + 3], 255, "top-right valid block must be opaque");
+    assert!(resized_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    #[cfg(feature = "deflate")]
+    {
+        let (rw, rh, rrgba) = cogzilla_codec::decode_png_rgba(&resized_png).unwrap();
+        assert_eq!((rw, rh), (6, 4));
+        assert_eq!(rrgba[3], 255, "top-left valid block must be opaque");
+        assert_eq!(rrgba[2 * 4 + 3], 0, "top-middle NaN block must be transparent");
+        assert_eq!(rrgba[4 * 4 + 3], 255, "top-right valid block must be opaque");
+    }
 
     // RawRgba also marks NaN transparent.
     let raw_rgba = render_f32_array(

@@ -5,7 +5,9 @@ use std::cell::RefCell;
 use bytes::Bytes;
 use cogzilla_proj::CoordPlan;
 
-use crate::png_fast::{encode_filtered_png, filter_sub_rgb_row, filter_sub_rgba_row};
+use crate::png_fast::{
+    encode_filtered_png_from_scratch, filter_sub_rgb_row, filter_sub_rgba_row, prepare_png_scratch,
+};
 use crate::source::BandSource;
 
 use super::{
@@ -1283,9 +1285,7 @@ impl<'a, const N: usize, const RGBA: bool> PackedRgbRowSink<'a, N, RGBA> {
         let (stride, total) = if matches!(format, OutputFormat::Png) {
             let stride = 1 + N * Self::BPP;
             let total = N * stride;
-            if img_buf.len() < total {
-                img_buf.resize(total, 0);
-            }
+            prepare_png_scratch(img_buf, total);
             if row_buf.len() < N * Self::BPP {
                 row_buf.resize(N * Self::BPP, 0);
             }
@@ -1326,7 +1326,13 @@ impl<'a, const N: usize, const RGBA: bool> PackedRgbRowSink<'a, N, RGBA> {
     #[inline(always)]
     pub(super) fn finish(self) -> Bytes {
         if matches!(self.format, OutputFormat::Png) {
-            encode_filtered_png(N as u32, N as u32, Self::PNG_COLOR, &self.img_buf[..self.total])
+            encode_filtered_png_from_scratch(
+                N as u32,
+                N as u32,
+                Self::PNG_COLOR,
+                self.img_buf,
+                self.total,
+            )
         } else {
             encode_rgba_or_rgb_tail(N as u32, &self.img_buf[..self.total], !RGBA, self.format)
         }
@@ -1442,7 +1448,12 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
                 srcs.each_ref().map(|src| sample_val::<BILINEAR, CLEAN>(src, u, v))
             })
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             if CLEAN {
                 let nearest_plan = (!BILINEAR).then(|| CleanRgbNearestPlan::build(plan, srcs, inv, mins));
                 encode_packed_rgb_rows::<N, false>(style.format, |py, row_rgb| {
@@ -1508,7 +1519,11 @@ pub fn render_rgb_bands<const N: usize>(
                 if clean
                     && matches!(
                         style.format,
-                        OutputFormat::Jpeg { .. } | OutputFormat::Webp { .. } | OutputFormat::Png
+                        OutputFormat::Jpeg { .. }
+                            | OutputFormat::Webp { .. }
+                            | OutputFormat::Avif { .. }
+                            | OutputFormat::Jxl { .. }
+                            | OutputFormat::Png
                     )
                 {
                     let inv = [
@@ -1661,7 +1676,12 @@ fn render_rgb_from_source<const N: usize>(
                 source.sample_pixel(px, py, u, v)
             })
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             if clean && !matches!(style.format, OutputFormat::RawRgba) {
                 encode_packed_rgb_rows::<N, false>(style.format, |py, row| {
                     source.for_each_row_pixel(plan, py, |px, [r, g, b]| {
@@ -1857,7 +1877,12 @@ pub fn render_lupton_rgb<const N: usize>(
                 }
             })
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             encode_packed_rgb_rows::<N, true>(format, |py, row| {
                 for_each_pixel_in_row(plan, py, |px, u, v| {
                     let (r, g, b) = sample_rgb(u, v);

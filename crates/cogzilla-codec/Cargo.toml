@@ -16,8 +16,9 @@ features = ["all-pure"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["all-pure", "c-codecs"]
+default = ["all-pure", "c-codecs", "jxl-encode"]
 all-pure = ["deflate", "zstd", "brotli", "jpeg", "webp", "jxl", "lerc"]
+jxl-encode = []
 c-codecs = ["dep:libdeflater", "dep:zstd-sys", "dep:libwebp-sys"]
 deflate = ["dep:flate2"]
 zstd = ["dep:ruzstd"]
@@ -46,6 +47,9 @@ image-webp = { workspace = true, optional = true }
 libdeflater = { workspace = true, optional = true }
 zstd-sys = { workspace = true, optional = true }
 libwebp-sys = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

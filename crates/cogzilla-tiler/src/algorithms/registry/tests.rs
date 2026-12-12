@@ -46,6 +46,12 @@ const ALL_ALGORITHM_IDS: &[AlgorithmId] = &[
     AlgorithmId::RefinedLee,
     AlgorithmId::LuptonRgb,
     AlgorithmId::Pansharpen,
+    AlgorithmId::Divergence,
+    AlgorithmId::Vorticity,
+    AlgorithmId::ShearStrain,
+    AlgorithmId::WindPng,
+    AlgorithmId::WindBarbs,
+    AlgorithmId::Quiver,
 ];
 
 fn assert_exhaustive_id_match(id: AlgorithmId) {
@@ -84,7 +90,13 @@ fn assert_exhaustive_id_match(id: AlgorithmId) {
         | AlgorithmId::GammaMap
         | AlgorithmId::RefinedLee
         | AlgorithmId::LuptonRgb
-        | AlgorithmId::Pansharpen => {}
+        | AlgorithmId::Pansharpen
+        | AlgorithmId::Divergence
+        | AlgorithmId::Vorticity
+        | AlgorithmId::ShearStrain
+        | AlgorithmId::WindPng
+        | AlgorithmId::WindBarbs
+        | AlgorithmId::Quiver => {}
     }
 }
 
@@ -257,9 +269,10 @@ fn metadata_schema_descriptions_and_io_contracts_for_all_algorithms() {
             AlgorithmId::TerrainRgb,
             AlgorithmId::Contours,
             AlgorithmId::LuptonRgb,
+            AlgorithmId::WindPng,
         ]
     );
-    assert_eq!(visual_only_ids, vec![AlgorithmId::ShadedRelief]);
+    assert_eq!(visual_only_ids, vec![AlgorithmId::ShadedRelief, AlgorithmId::WindBarbs, AlgorithmId::Quiver]);
     assert_eq!(speckle_ids, vec![AlgorithmId::Lee, AlgorithmId::GammaMap, AlgorithmId::RefinedLee]);
 }
 
@@ -511,11 +524,13 @@ fn algorithm_kind_classification_and_key_entries() {
     assert_eq!(count_kind(AlgorithmKind::Windowed), 3);
     assert_eq!(count_kind(AlgorithmKind::BandMath), 15);
     assert_eq!(count_kind(AlgorithmKind::Vector), 2);
+    assert_eq!(count_kind(AlgorithmKind::VectorField), 6);
     assert_eq!(
         count_kind(AlgorithmKind::Dem)
             + count_kind(AlgorithmKind::Windowed)
             + count_kind(AlgorithmKind::BandMath)
-            + count_kind(AlgorithmKind::Vector),
+            + count_kind(AlgorithmKind::Vector)
+            + count_kind(AlgorithmKind::VectorField),
         ALGORITHMS.len()
     );
 

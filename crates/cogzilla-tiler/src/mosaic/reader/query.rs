@@ -25,17 +25,23 @@ pub(super) fn build_finite_alpha_mask(
     bands: usize,
     sample_at: impl Fn(usize, usize) -> f32,
 ) -> RasterMask {
-    let mut alpha = vec![255u8; n_px];
-    let mut all_valid = true;
-    if bands > 0 {
-        for (i, a) in alpha.iter_mut().enumerate() {
-            if (0..bands).all(|b| !sample_at(b, i).is_finite()) {
-                *a = 0;
-                all_valid = false;
+    if bands == 0 {
+        return RasterMask::AllValid;
+    }
+    for i in 0..n_px {
+        if (0..bands).all(|b| !sample_at(b, i).is_finite()) {
+            let mut alpha = vec![255u8; n_px];
+            alpha[i] = 0;
+            for (rem, a) in alpha[(i + 1)..].iter_mut().enumerate() {
+                let px = i + 1 + rem;
+                if (0..bands).all(|b| !sample_at(b, px).is_finite()) {
+                    *a = 0;
+                }
             }
+            return RasterMask::AlphaU8(alpha);
         }
     }
-    if all_valid { RasterMask::AllValid } else { RasterMask::AlphaU8(alpha) }
+    RasterMask::AllValid
 }
 
 pub(super) fn mosaic_dataset_info(

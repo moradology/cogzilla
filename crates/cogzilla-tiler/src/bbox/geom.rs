@@ -42,7 +42,7 @@ pub fn select_ifd_for_bbox<S: CogBlockStore>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
+pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
     engine: &TilerContext<S>,
     primary: &OpenedCog,
     bbox: [f64; 4],

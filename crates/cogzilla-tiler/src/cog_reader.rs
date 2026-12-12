@@ -31,7 +31,7 @@ use crate::reader::DatasetReader;
 use crate::{plan::{DatasetStatistics, DatasetStatsOpts}, reader::json_to_band_stats};
 #[cfg(feature = "zonal")]
 use crate::statistics::compute_statistics_with_options_and_ortho;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "vector", not(target_arch = "wasm32")))]
 use crate::vector::sample_cog_scalar_grid_with_ortho;
 
 /// Cheaply cloneable COG dataset reader backed by any [`CogBlockStore`] (`CogStore`,
@@ -61,6 +61,35 @@ impl<S: CogBlockStore> CogReader<S> {
     /// Wrap an already-opened [`OpenedCog`] in a [`CogReader`].
     pub fn from_opened(ctx: Arc<TilerContext<S>>, cog: Arc<OpenedCog>) -> Self {
         Self { ctx, cog }
+    }
+
+    /// Overview used by a raw RGBA render, including the WebMercator XYZ fast path.
+    pub fn rgba_overview(&self, geobox: &GeoBox, plan: &RenderPlan) -> Result<usize, TilerError> {
+        if self.cog.index.ifds.len() == 1 {
+            return Ok(0);
+        }
+        let (_, geobox) = crate::reader::prepare_render_target(geobox, plan)?;
+        let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
+        let cog = self.ctx.store.with_nodata(&self.cog, plan.nodata_override);
+        let nodata = normalize_nodata_override(&cog, plan.nodata_override);
+        let rpc = crate::ortho::resolve_cog_rpc(&cog, &plan.ortho)?;
+        if crate::plan::XyzFastPathCheck::from_plan(
+            plan, OutputFormat::RawRgba, geobox.width, nodata.is_some(), false,
+        ).can_use_fast_path() && let Some(tile) = grid.webmercator_xyz() {
+            if let Some(rpc) = rpc {
+                let (rx, ry) = CrsModel::Geographic.target_resolution_for_tile(tile, geobox.width);
+                return Ok(crate::ortho::select_rpc_ifd(&cog.index, &rpc.model, rx, ry));
+            }
+            let crs = self.ctx.get_or_build_crs_arc(&cog)?;
+            let (rx, ry) = crs.target_resolution_for_tile(tile, geobox.width);
+            return Ok(cog.index.select_ifd(rx, ry));
+        }
+        let bbox = crate::geo::normalize_render_bbox(grid.envelope(), &geobox.crs)?;
+        let (_, ifd, ..) = crate::bbox::select_ifd_for_bbox_with_affine(
+            &self.ctx, &cog, bbox, grid.general_affine(), &geobox.crs, false,
+            geobox.width as usize, geobox.height as usize, rpc.as_ref(),
+        )?;
+        Ok(ifd)
     }
 
     /// Render `plan` over `geobox` and return both the [`EncodedOutput`] and the full
@@ -250,14 +279,42 @@ pub(crate) fn match_webmercator_xyz_tile(geobox: &GeoBox) -> Option<TileCoord> {
 }
 
 
-/// Convert raw little-endian `f32` bytes (`C * H * W * 4`) into a single contiguous `AlignedF32Slab`
-/// and derive the validity mask (`AlphaU8` when any pixel is NaN across bands, else `AllValid`).
-pub(crate) fn raw_f32_bytes_to_contiguous_slab(
-    raw: &[u8],
+/// Derive a [`RasterMask`] from a contiguous CHW `f32` slab (`AlphaU8` allocated lazily only when
+/// at least one pixel is non-finite across all bands; `AllValid` allocates zero bytes).
+pub(crate) fn derive_slab_finite_mask(
+    slab: &[f32],
     bands: usize,
     pixels: usize,
     return_mask: bool,
-) -> Result<(AlignedF32Slab, RasterMask), TilerError> {
+) -> RasterMask {
+    if !return_mask || bands == 0 {
+        return RasterMask::AllValid;
+    }
+    let pixel_valid = |px: usize| -> bool {
+        (0..bands).any(|b| slab[b * pixels + px].is_finite())
+    };
+    for px in 0..pixels {
+        if !pixel_valid(px) {
+            let mut alpha = vec![255u8; pixels];
+            alpha[px] = 0;
+            for (rem, a) in alpha[(px + 1)..].iter_mut().enumerate() {
+                if !pixel_valid(px + 1 + rem) {
+                    *a = 0;
+                }
+            }
+            return RasterMask::AlphaU8(alpha);
+        }
+    }
+    RasterMask::AllValid
+}
+
+/// Convert raw little-endian `f32` bytes (`C * H * W * 4`) into a single contiguous
+/// [`AlignedF32Slab`].
+pub(crate) fn raw_f32_bytes_to_slab(
+    raw: &[u8],
+    bands: usize,
+    pixels: usize,
+) -> Result<AlignedF32Slab, TilerError> {
     let expected_vals = bands.saturating_mul(pixels);
     let expected_bytes = expected_vals.saturating_mul(4);
     if raw.len() != expected_bytes {
@@ -267,66 +324,202 @@ pub(crate) fn raw_f32_bytes_to_contiguous_slab(
         )));
     }
     let mut slab = AlignedF32Slab::new_uninit(expected_vals);
-    let dst = slab.as_mut_slice();
-    for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
-        *out = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    #[cfg(target_endian = "little")]
+    {
+        cogzilla_raster::slab::pod_slice_as_bytes_mut(slab.as_mut_slice()).copy_from_slice(raw);
     }
-    let mask = if !return_mask {
-        RasterMask::AllValid
-    } else {
-        let mut alpha = vec![255u8; pixels];
-        let mut any_invalid = false;
-        for px in 0..pixels {
-            let mut valid = false;
-            for b in 0..bands {
-                if dst[b * pixels + px].is_finite() {
-                    valid = true;
-                    break;
-                }
-            }
-            if !valid {
-                alpha[px] = 0;
-                any_invalid = true;
-            }
+    #[cfg(target_endian = "big")]
+    {
+        for (out, chunk) in slab.as_mut_slice().iter_mut().zip(raw.chunks_exact(4)) {
+            *out = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
-        if any_invalid {
-            RasterMask::AlphaU8(alpha)
-        } else {
-            RasterMask::AllValid
-        }
-    };
+    }
+    Ok(slab)
+}
+
+/// Convert raw little-endian `f32` bytes (`C * H * W * 4`) into a single contiguous `AlignedF32Slab`
+/// and derive the validity mask (`AlphaU8` when any pixel is NaN across bands, else `AllValid`).
+#[cfg(test)]
+pub(crate) fn raw_f32_bytes_to_contiguous_slab(
+    raw: &[u8],
+    bands: usize,
+    pixels: usize,
+    return_mask: bool,
+) -> Result<(AlignedF32Slab, RasterMask), TilerError> {
+    let slab = raw_f32_bytes_to_slab(raw, bands, pixels)?;
+    let mask = derive_slab_finite_mask(slab.as_slice(), bands, pixels, return_mask);
     Ok((slab, mask))
 }
 
-/// Compute per-band [`DatasetStatistics`] from a [`RasterBuffer`], passing all `H * W` pixels
-/// (with masked/invalid pixels encoded as `f32::NAN`) to `compute_f32_band_stats` so
-/// `valid_percent`, `masked_pixels`, `valid_pixels`, and `percentiles` are all accurate.
+/// Stream a single borrowed [`crate::buffer::BandSlice`] with an optional alpha mask directly into
+/// a [`cogzilla_zonal::BandStatsAcc`] without allocating intermediate `to_alpha_vec`, `band_to_f32`,
+/// or masked `Vec<f32>` buffers.
+#[cfg(all(feature = "stac", feature = "zonal"))]
+fn band_slice_to_stats_acc(
+    slice: crate::buffer::BandSlice<'_>,
+    alpha: Option<&[u8]>,
+) -> cogzilla_zonal::BandStatsAcc {
+    use crate::buffer::BandSlice;
+    use cogzilla_zonal::BandStatsAcc;
+
+    macro_rules! collect_f32 {
+        ($len:expr, $iter:expr) => {{
+            let iter = $iter;
+            let mut valid = Vec::with_capacity($len);
+            match alpha {
+                None => {
+                    for v in iter {
+                        if v.is_finite() {
+                            valid.push(v);
+                        }
+                    }
+                }
+                Some(a) => {
+                    for (v, &m) in iter.zip(a.iter()) {
+                        if m != 0 && v.is_finite() {
+                            valid.push(v);
+                        }
+                    }
+                }
+            }
+            BandStatsAcc::Floats(valid)
+        }};
+    }
+
+    macro_rules! collect_f64 {
+        ($len:expr, $iter:expr) => {{
+            let iter = $iter;
+            let mut valid = Vec::with_capacity($len);
+            match alpha {
+                None => {
+                    for v in iter {
+                        if v.is_finite() {
+                            valid.push(v);
+                        }
+                    }
+                }
+                Some(a) => {
+                    for (v, &m) in iter.zip(a.iter()) {
+                        if m != 0 && v.is_finite() {
+                            valid.push(v);
+                        }
+                    }
+                }
+            }
+            BandStatsAcc::Floats64(valid)
+        }};
+    }
+
+    match slice {
+        BandSlice::F32(s) => collect_f32!(s.len(), s.iter().copied()),
+        BandSlice::F64(s) => collect_f64!(s.len(), s.iter().copied()),
+        BandSlice::Bool(s) => {
+            let mut hist = [0u64; 256];
+            match alpha {
+                None => {
+                    for &v in s {
+                        hist[usize::from(v != 0)] += 1;
+                    }
+                }
+                Some(a) => {
+                    for (&v, &m) in s.iter().zip(a.iter()) {
+                        if m != 0 {
+                            hist[usize::from(v != 0)] += 1;
+                        }
+                    }
+                }
+            }
+            BandStatsAcc::HistU8(hist)
+        }
+        BandSlice::U8(s) => {
+            let mut hist = [0u64; 256];
+            match alpha {
+                None => {
+                    for &v in s {
+                        hist[usize::from(v)] += 1;
+                    }
+                }
+                Some(a) => {
+                    for (&v, &m) in s.iter().zip(a.iter()) {
+                        if m != 0 {
+                            hist[usize::from(v)] += 1;
+                        }
+                    }
+                }
+            }
+            BandStatsAcc::HistU8(hist)
+        }
+        BandSlice::U16(s) if s.len() >= 4096 => {
+            let mut hist = vec![0u64; 65_536];
+            match alpha {
+                None => {
+                    for &v in s {
+                        hist[usize::from(v)] += 1;
+                    }
+                }
+                Some(a) => {
+                    for (&v, &m) in s.iter().zip(a.iter()) {
+                        if m != 0 {
+                            hist[usize::from(v)] += 1;
+                        }
+                    }
+                }
+            }
+            BandStatsAcc::HistU16(hist)
+        }
+        BandSlice::U16(s) => collect_f32!(s.len(), s.iter().map(|&v| f32::from(v))),
+        BandSlice::I8(s) => collect_f32!(s.len(), s.iter().map(|&v| f32::from(v))),
+        BandSlice::I16(s) => collect_f32!(s.len(), s.iter().map(|&v| f32::from(v))),
+        BandSlice::F16(s) => collect_f32!(s.len(), s.iter().map(|&v| v.to_f32())),
+        BandSlice::U32(s) => collect_f64!(s.len(), s.iter().map(|&v| f64::from(v))),
+        BandSlice::I32(s) => collect_f64!(s.len(), s.iter().map(|&v| f64::from(v))),
+        BandSlice::U64(s) => collect_f64!(s.len(), s.iter().map(|&v| v as f64)),
+        BandSlice::I64(s) => collect_f64!(s.len(), s.iter().map(|&v| v as f64)),
+        BandSlice::ComplexF32(s) => collect_f32!(s.len(), s.iter().map(|&[r, i]| r.hypot(i))),
+        BandSlice::ComplexF64(s) => collect_f64!(s.len(), s.iter().map(|&[r, i]| r.hypot(i))),
+        BandSlice::ComplexF32Planar { re, im } => {
+            collect_f32!(re.len(), re.iter().zip(im.iter()).map(|(&r, &i)| r.hypot(i)))
+        }
+        BandSlice::ComplexF64Planar { re, im } => {
+            collect_f64!(re.len(), re.iter().zip(im.iter()).map(|(&r, &i)| r.hypot(i)))
+        }
+    }
+}
+
+/// Compute per-band [`DatasetStatistics`] from a [`RasterBuffer`] by streaming each borrowed band
+/// slice directly into [`cogzilla_zonal::BandStatsAcc`] (zero `to_alpha_vec`, zero `band_to_f32`,
+/// zero masked pixel copy, and zero JSON round-trip).
 #[cfg(all(feature = "stac", feature = "zonal"))]
 pub(crate) fn raster_buffer_to_statistics(
     buf: &RasterBuffer,
     opts: &cogzilla_zonal::StatsOptions,
 ) -> DatasetStatistics {
     let n = buf.pixels();
-    let alpha = buf.mask.to_alpha_vec(n);
+    let alpha = buf.mask.as_alpha_slice();
     let mut stats = DatasetStatistics::new();
     for b in 0..buf.bands() {
-        let pixels: Vec<f32> = buf
-            .band_to_f32(b)
-            .unwrap_or_else(|| vec![f32::NAN; n])
-            .into_iter()
-            .zip(alpha.iter())
-            .map(|(v, &a)| if a != 0 && v.is_finite() { v } else { f32::NAN })
-            .collect();
+        let acc = match buf.band_slice(b) {
+            Some(slice) => band_slice_to_stats_acc(slice, alpha),
+            None => cogzilla_zonal::BandStatsAcc::Floats(Vec::new()),
+        };
+        let fallback_key = format!("b{}", b + 1);
         let name = buf
             .band_meta
             .get(b)
-            .map(|m| m.name.clone())
+            .map(|m| m.name.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("b{}", b + 1));
-        let jv = cogzilla_zonal::compute_f32_band_stats(&pixels, &name, opts);
-        stats
-            .bands
-            .insert(format!("b{}", b + 1), json_to_band_stats(&jv));
+            .unwrap_or(&fallback_key);
+        let band_stats = acc.finalize_typed(&cogzilla_zonal::BandStatsFinalize {
+            denom_pixels: n,
+            unscale: false,
+            scale: 1.0,
+            offset: 0.0,
+            nodata_override: None,
+            description: name,
+            opts,
+            dtype: opts.hist_dtype,
+        });
+        stats.bands.insert(fallback_key, band_stats);
     }
     stats
 }
@@ -563,6 +756,15 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
     plan: &RenderPlan,
     nodata_override: Option<f64>,
 ) -> Result<EncodedOutput, TilerError> {
+    #[cfg(not(feature = "vector"))]
+    {
+        let _ = (ctx, cogs, geobox, tile_bbox, plan, nodata_override);
+        Err(TilerError::BadRequest(
+            "vector/contour extraction requires the `vector` feature".into(),
+        ))
+    }
+    #[cfg(feature = "vector")]
+    {
     let Some(vector) = crate::vector::extract_vector_spec(plan) else {
         unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
     };
@@ -596,6 +798,7 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
     )
     .await?;
     vector.encode(grid_vals, geobox, tile_bbox, &sample_geobox, None)
+    }
 }
 
 impl<S: CogBlockStore> DatasetReader for CogReader<S> {
@@ -678,8 +881,8 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Grayscale,
                 };
-                let ((raw_re, _), (raw_im, _)) = futures_util::future::try_join(
-                    crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
+                let ((slab_re, _), (slab_im, _)) = futures_util::future::try_join(
+                    crate::bbox::core::render_same_grid_bbox_to_slab_with_ortho_and_affine(
                         &ctx,
                         std::slice::from_ref(&cog),
                         &crate::bbox::BboxRenderRequest {
@@ -701,7 +904,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                         },
                         dst_affine,
                     ),
-                    crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
+                    crate::bbox::core::render_same_grid_bbox_to_slab_with_ortho_and_affine(
                         &ctx,
                         std::slice::from_ref(&cog),
                         &crate::bbox::BboxRenderRequest {
@@ -725,34 +928,27 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     ),
                 )
                 .await?;
-                let expected_bytes = pixels.saturating_mul(4);
-                if raw_re.len() != expected_bytes || raw_im.len() != expected_bytes {
+                let re_slice = slab_re.as_slice();
+                let im_slice = slab_im.as_slice();
+                if re_slice.len() != pixels || im_slice.len() != pixels {
                     return Err(TilerError::BadRequest(format!(
-                        "complex component byte length mismatch: expected {expected_bytes}, got re={} im={}",
-                        raw_re.len(),
-                        raw_im.len()
+                        "complex component sample length mismatch: expected {pixels}, got re={} im={}",
+                        re_slice.len(),
+                        im_slice.len()
                     )));
                 }
                 let mut pairs = Vec::with_capacity(pixels);
-                let mut alpha = vec![255u8; pixels];
-                let mut any_invalid = false;
-                for (i, (rc, ic)) in raw_re
-                    .chunks_exact(4)
-                    .zip(raw_im.chunks_exact(4))
-                    .enumerate()
-                {
-                    let re = f32::from_le_bytes([rc[0], rc[1], rc[2], rc[3]]);
-                    let im = f32::from_le_bytes([ic[0], ic[1], ic[2], ic[3]]);
+                let mut alpha: Option<Vec<u8>> = None;
+                for (i, (&re, &im)) in re_slice.iter().zip(im_slice.iter()).enumerate() {
                     if opts.return_mask && (!re.is_finite() || !im.is_finite()) {
-                        alpha[i] = 0;
-                        any_invalid = true;
+                        let a = alpha.get_or_insert_with(|| vec![255u8; pixels]);
+                        a[i] = 0;
                     }
                     pairs.push([re, im]);
                 }
-                let mask = if any_invalid {
-                    RasterMask::AlphaU8(alpha)
-                } else {
-                    RasterMask::AllValid
+                let mask = match alpha {
+                    Some(a) => RasterMask::AlphaU8(a),
+                    None => RasterMask::AllValid,
                 };
                 return RasterBuffer::try_new(
                     geobox,
@@ -771,24 +967,43 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 |indices| band_meta_builder.build_band_meta(indices),
             )?;
 
-            let raw = if matches!(style, RenderStyle::SingleBand { .. })
+            let has_extra_alpha = cogzilla_codec::alpha_channel_index(
+                full.samples_per_pixel as usize,
+                &full.extra_samples,
+            )
+            .is_some();
+            if let Some(bands_1based) = style.direct_band_indices()
+                && opts.return_mask
+                && !has_extra_alpha
                 && nodata_f32.is_none()
                 && opts.ortho == OrthoOptions::default()
                 && let Some(tile) = grid.webmercator_xyz()
-            {
-                let dispatch = TileDispatch {
-                    tile,
-                    tile_size: w,
-                    style: &style,
-                    resample: opts.resample,
-                    format: OutputFormat::RawF32,
-                    unscale: opts.unscale,
-                };
-                ctx.render_tile_style_with_ortho_and_path(&cog, dispatch, &opts.ortho)
+                && let Some((slab, _lease)) = ctx
+                    .read_xyz_bands_to_slab(
+                        &cog,
+                        tile,
+                        w,
+                        bands_1based,
+                        opts.resample,
+                        opts.unscale,
+                    )
                     .await?
-                    .0
-            } else {
-                crate::bbox::core::render_same_grid_bbox_with_ortho_and_affine(
+            {
+                let mask =
+                    derive_slab_finite_mask(slab.as_slice(), out_bands, pixels, opts.return_mask);
+                return Ok(RasterBuffer {
+                    geobox,
+                    storage: RasterStorage::ContiguousChw {
+                        bands: out_bands,
+                        data: RasterPlanes::F32(slab),
+                    },
+                    mask,
+                    band_meta,
+                });
+            }
+
+            let (slab, _) =
+                crate::bbox::core::render_same_grid_bbox_to_slab_with_ortho_and_affine(
                     &ctx,
                     std::slice::from_ref(&cog),
                     &crate::bbox::BboxRenderRequest {
@@ -810,12 +1025,17 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     },
                     dst_affine,
                 )
-                .await?
-                .0
-            };
+                .await?;
 
-            let (slab, mask) =
-                raw_f32_bytes_to_contiguous_slab(&raw, out_bands, pixels, opts.return_mask)?;
+            let expected_vals = out_bands.saturating_mul(pixels);
+            if slab.len() != expected_vals {
+                return Err(TilerError::BadRequest(format!(
+                    "f32 slab length mismatch: expected {expected_vals} samples ({out_bands}x{pixels}), got {}",
+                    slab.len()
+                )));
+            }
+            let mask =
+                derive_slab_finite_mask(slab.as_slice(), out_bands, pixels, opts.return_mask);
             Ok(RasterBuffer {
                 geobox,
                 storage: RasterStorage::ContiguousChw {
@@ -837,6 +1057,9 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let geobox = geobox.clone();
         let plan = plan.clone();
         async move {
+            if plan.custom_algorithm.is_some() {
+                return crate::reader::render_via_read(&reader, &geobox, &plan).await;
+            }
             let (out, _receipt) = reader.render_with_receipt(&geobox, &plan).await?;
             Ok(out)
         }

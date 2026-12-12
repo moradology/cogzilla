@@ -1,23 +1,38 @@
+#![warn(missing_docs)]
+
+//! GPU configuration, adapter selection and device lifecycle.
+
 use std::sync::{Arc, Mutex, OnceLock};
 
-use cogzilla_raster::env_parse::env_truthy;
+use cogzilla_raster::env_parse::parse_bool_str;
 use thiserror::Error;
 
+/// Adapter, device, or compute failure.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum GpuError {
+    /// No eligible adapter matched the requested index.
     #[error("no suitable hardware GPU adapter found (index={requested_index:?})")]
-    NoAdapter { requested_index: Option<usize> },
+    NoAdapter {
+        /// Requested position in the ranked adapter list.
+        requested_index: Option<usize>,
+    },
+    /// The driver declined device creation.
     #[error("failed to request GPU device: {0}")]
     RequestDevice(#[from] wgpu::RequestDeviceError),
+    /// A GPU buffer could not be mapped.
     #[error("GPU buffer map failed: {0}")]
     BufferMap(String),
+    /// Input dimensions are invalid for this dispatch.
     #[error("invalid dimensions: {0}")]
     InvalidDimensions(String),
+    /// The requested operation is unsupported.
     #[error("unsupported GPU mode: {0}")]
     Unsupported(String),
+    /// The context has recorded a device loss or other fatal error.
     #[error("GPU device lost or unhealthy: {0}")]
     DeviceLost(String),
+    /// The device reported an error.
     #[error("GPU device error: {0}")]
     DeviceError(String),
 }
@@ -68,25 +83,62 @@ impl GpuHealth {
 /// GPU parity tests call this so that CI jobs expecting a Vulkan/Lavapipe or hardware GPU fail
 /// loudly instead of silently returning early when adapter initialization fails.
 pub fn gpu_required_by_env() -> bool {
-    env_truthy("COGZILLA_REQUIRE_GPU")
+    GpuOptions::from_env().require_gpu
 }
 
+/// Adapter selection, dispatch policy and scheduling for one GPU context.
 #[derive(Debug, Clone, Default)]
 pub struct GpuOptions {
-    /// Explicit 0-based hardware adapter index (overrides `COGZILLA_GPU_INDEX`).
+    /// Explicit 0-based hardware adapter index.
     pub adapter_index: Option<usize>,
     /// Allow software fallback adapters (e.g. llvmpipe/lavapipe) if no hardware GPU is found.
-    /// Also enabled when `COGZILLA_ALLOW_SOFTWARE_GPU` is truthy (`1`, `true`, `yes`, `on`).
     pub allow_software: bool,
+    /// Report adapter initialization failures in callers that normally skip GPU work.
+    pub require_gpu: bool,
+    /// Override the calibrated CPU/GPU dispatch decision.
+    pub policy: crate::PolicyOverride,
+    /// Override the coalescer constructor's burst window in microseconds.
+    pub coalesce_us: Option<u64>,
+    /// In-flight submission slots, clamped to 1 through 4. Defaults to 2 on unified memory, 3 elsewhere.
+    pub ring_depth: Option<usize>,
+    /// Pending job limit, with a floor of one full batch. Defaults to 4096.
+    pub max_queued: Option<usize>,
 }
 
+impl GpuOptions {
+    /// Read adapter, dispatch and queue settings from the process environment.
+    pub fn from_env() -> Self {
+        Self::from_lookup(&|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Self {
+        let enabled = |key| get(key).as_deref().and_then(parse_bool_str).unwrap_or(false);
+        Self {
+            adapter_index: get("COGZILLA_GPU_INDEX").and_then(|s| s.trim().parse().ok()),
+            allow_software: enabled("COGZILLA_ALLOW_SOFTWARE_GPU"),
+            require_gpu: enabled("COGZILLA_REQUIRE_GPU"),
+            policy: crate::PolicyOverride::from_lookup(get),
+            coalesce_us: get("COGZILLA_GPU_COALESCE_US").and_then(|s| s.parse().ok()),
+            ring_depth: get("COGZILLA_GPU_RING_DEPTH").and_then(|s| s.parse().ok()),
+            max_queued: get("COGZILLA_GPU_MAX_QUEUED").and_then(|s| s.parse().ok()),
+        }
+    }
+}
+
+/// Driver-reported properties of an eligible adapter.
 #[derive(Debug, Clone)]
 pub struct GpuAdapterInfo {
+    /// Zero-based position in the ranked adapter list.
     pub index: usize,
+    /// Device name reported by the driver.
     pub name: String,
+    /// Graphics API used for compute submissions.
     pub backend: wgpu::Backend,
+    /// Hardware class or software rasterizer classification.
     pub device_type: wgpu::DeviceType,
+    /// Driver name.
     pub driver: String,
+    /// Additional driver version and implementation information.
     pub driver_info: String,
     /// True on Apple Silicon / integrated GPUs where CPU and GPU share physical memory.
     pub unified_memory: bool,
@@ -116,8 +168,12 @@ impl GpuAdapterInfo {
 
 /// Shared `wgpu` device, queue, and adapter metadata.
 pub struct GpuContext {
+    pub(crate) options: GpuOptions,
+    /// Device used to create compute resources.
     pub device: Arc<wgpu::Device>,
+    /// Queue used to submit work to this device.
     pub queue: Arc<wgpu::Queue>,
+    /// Properties of the selected adapter.
     pub info: GpuAdapterInfo,
     health: Arc<GpuHealth>,
     poller: Arc<crate::wgpu_util::GpuCompletionPoller>,
@@ -179,16 +235,10 @@ impl GpuContext {
         adapters
     }
 
-    /// Initialize a `GpuContext` using `options` (or `COGZILLA_GPU_INDEX` env var if set).
+    /// Initialize a `GpuContext` using the supplied options.
     pub fn new(options: GpuOptions) -> Result<Self, GpuError> {
-        let requested_index = options.adapter_index.or_else(|| {
-            std::env::var("COGZILLA_GPU_INDEX")
-                .ok()
-                .and_then(|s| s.trim().parse::<usize>().ok())
-        });
-
-        let allow_software = options.allow_software || env_truthy("COGZILLA_ALLOW_SOFTWARE_GPU");
-        let chosen_idx = requested_index.unwrap_or(0);
+        let chosen_idx = options.adapter_index.unwrap_or(0);
+        let allow_software = options.allow_software;
 
         let (device, queue, info) = {
             let _init_guard = GPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -248,6 +298,7 @@ impl GpuContext {
         )?;
 
         Ok(Self {
+            options,
             device,
             queue: Arc::new(queue),
             info,
@@ -262,7 +313,7 @@ impl GpuContext {
         Arc::clone(&self.poller)
     }
 
-    /// Convenience constructor using default options (`COGZILLA_GPU_INDEX` if set, else adapter 0).
+    /// Convenience constructor using library defaults.
     pub fn new_default() -> Result<Self, GpuError> {
         Self::new(GpuOptions::default())
     }

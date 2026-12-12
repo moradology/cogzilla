@@ -23,6 +23,10 @@ pub const AIMD_MAX_LIMIT_ENV: &str = "COGZILLA_AIMD_MAX_LIMIT";
 pub const MAX_TILESIZE_ENV: &str = "COGZILLA_MAX_TILESIZE";
 pub const CACHE_MB_ENV: &str = "COGZILLA_CACHE_MB";
 pub const TILE_CACHE_MB_ENV: &str = "COGZILLA_TILE_CACHE_MB";
+/// Total Zarr byte-cache budget in MiB (shard index + raw + decoded chunks; `0` disables).
+pub const ZARR_CACHE_MB_ENV: &str = "COGZILLA_ZARR_CACHE_MB";
+/// Total PMTiles byte-cache budget in MiB (leaf directories + decoded tiles; `0` disables).
+pub const PMTILES_CACHE_MB_ENV: &str = "COGZILLA_PMTILES_CACHE_MB";
 pub const DISK_CACHE_MB_ENV: &str = "COGZILLA_DISK_CACHE_MB";
 pub const DISK_CACHE_DIR_ENV: &str = "COGZILLA_DISK_CACHE_DIR";
 /// Process-wide transient working-memory budget in MiB (`0` = unlimited; unset = auto-sized from
@@ -55,17 +59,49 @@ pub const PUBLIC_URL_ENV: &str = "COGZILLA_PUBLIC_URL";
 /// `*/viewer`, and `f=html` representations), returning `404 Not Found` while keeping
 /// `/openapi.json`, `/healthz`, and all raster/API endpoints active (default `false`).
 pub const DISABLE_HTML_UI_ENV: &str = "COGZILLA_DISABLE_HTML_UI";
+/// Negotiate the image format of extensionless tile requests from the `Accept` header
+/// (`image/avif` > `image/jxl` > `image/webp` > PNG, only when explicitly accepted; default `false`).
+pub const ACCEPT_NEGOTIATION_ENV: &str = "COGZILLA_ACCEPT_NEGOTIATION";
+/// Directory that relative [`DATUM_GRIDS_ENV`] files resolve against (#789).
+pub const PROJ_DATA_ENV: &str = "COGZILLA_PROJ_DATA";
+/// Comma-separated `EPSG=file` PROJ GeoTIFF horizontal shift grids, e.g.
+/// `4267=us_noaa_conus.tif,4283=au_icsm_GDA94_GDA2020_conformal.tif` (#789).
+pub const DATUM_GRIDS_ENV: &str = "COGZILLA_DATUM_GRIDS";
+/// Range-read PROJ grids missing from `COGZILLA_PROJ_DATA` from `cdn.proj.org` (default
+/// `false`: no outbound grid requests at all) (#789).
+pub const PROJ_NETWORK_ENV: &str = "COGZILLA_PROJ_NETWORK";
+/// Override the trusted PROJ grid base URL (e.g. a local mirror); only used when
+/// [`PROJ_NETWORK_ENV`] is on, and independent of `COGZILLA_ALLOWED_URL_PREFIXES` (#789).
+pub const PROJ_NETWORK_URL_ENV: &str = "COGZILLA_PROJ_NETWORK_URL";
+/// Refuse Helmert fallbacks (`400`) when a datum's shift grid is unavailable (default `false`) (#789).
+pub const PROJ_STRICT_GRIDS_ENV: &str = "COGZILLA_PROJ_STRICT_GRIDS";
+/// Base cross-request remote range coalescing idle window in milliseconds (`0` disables; server
+/// default `3`, clamped to `0..=25`).
+pub const RANGE_COALESCE_MS_ENV: &str = cogzilla_tiler::RANGE_COALESCE_MS_ENV;
+/// Maximum adaptive cross-request remote range coalescing hold window in milliseconds (server
+/// default `10`, clamped to `range_coalesce_ms..=50`; `0` when coalescing is disabled).
+pub const RANGE_COALESCE_MAX_MS_ENV: &str = cogzilla_tiler::RANGE_COALESCE_MAX_MS_ENV;
 
 /// Default decoded block cache size in MiB (tier 1, RAM).
 pub const DEFAULT_CACHE_MB: usize = 256;
 /// Default encoded-tile micro-cache size in MiB (`0` = singleflight dedup only).
 pub const DEFAULT_TILE_CACHE_MB: usize = 0;
+/// Default Zarr byte-cache budget in MiB (16 shard index + 64 raw + 64 decoded chunks).
+pub const DEFAULT_ZARR_CACHE_MB: usize = 144;
+/// Default PMTiles byte-cache budget in MiB (16 leaf directories + 64 decoded tiles).
+pub const DEFAULT_PMTILES_CACHE_MB: usize = 80;
 /// Default compressed-block disk cache size in MiB (`0` = tier-2 disk cache disabled).
 pub const DEFAULT_DISK_CACHE_MB: u64 = 0;
 /// Default for [`TRUST_PROXY_HEADERS_ENV`] (`false` — safe by default).
 pub const DEFAULT_TRUST_PROXY_HEADERS: bool = false;
 /// Default for [`DISABLE_HTML_UI_ENV`] (`false`).
 pub const DEFAULT_DISABLE_HTML_UI: bool = false;
+/// Default for [`ACCEPT_NEGOTIATION_ENV`] (`false`).
+pub const DEFAULT_ACCEPT_NEGOTIATION: bool = false;
+/// Default server-side adaptive range coalescing idle window in milliseconds (`3 ms`).
+pub const DEFAULT_RANGE_COALESCE_MS: u64 = cogzilla_tiler::DEFAULT_SERVER_COALESCE_MS;
+/// Default server-side adaptive range coalescing maximum hold window in milliseconds (`10 ms`).
+pub const DEFAULT_RANGE_COALESCE_MAX_MS: u64 = cogzilla_tiler::DEFAULT_SERVER_COALESCE_MAX_MS;
 
 /// Default `Cache-Control: public, max-age=<N>` seconds on raster & pgSTAC responses.
 pub const DEFAULT_CACHE_CONTROL_MAX_AGE_SECS: u64 = 3600;
@@ -137,6 +173,8 @@ impl fmt::Display for ConfigSource {
 pub struct CliOverrides {
     pub cache_mb: Option<usize>,
     pub tile_cache_mb: Option<usize>,
+    pub zarr_cache_mb: Option<usize>,
+    pub pmtiles_cache_mb: Option<usize>,
     pub disk_cache_mb: Option<u64>,
     pub disk_cache_dir: Option<std::path::PathBuf>,
     pub mosaics: Vec<String>,
@@ -162,6 +200,8 @@ struct ConfigSources {
     max_tilesize: ConfigSource,
     cache_mb: ConfigSource,
     tile_cache_mb: ConfigSource,
+    zarr_cache_mb: ConfigSource,
+    pmtiles_cache_mb: ConfigSource,
     disk_cache_mb: ConfigSource,
     disk_cache_dir: ConfigSource,
     max_working_mem_mb: ConfigSource,
@@ -170,6 +210,14 @@ struct ConfigSources {
     trust_proxy_headers: ConfigSource,
     public_url: ConfigSource,
     disable_html_ui: ConfigSource,
+    accept_negotiation: ConfigSource,
+    range_coalesce_ms: ConfigSource,
+    range_coalesce_max_ms: ConfigSource,
+    proj_data_dir: ConfigSource,
+    datum_grids: ConfigSource,
+    proj_network: ConfigSource,
+    proj_network_url: ConfigSource,
+    proj_strict_grids: ConfigSource,
 }
 
 /// Effective server configuration, parsed once at startup.
@@ -190,6 +238,10 @@ pub struct Config {
     pub max_tilesize: u32,
     pub cache_mb: usize,
     pub tile_cache_mb: usize,
+    /// Total Zarr byte-cache budget in MiB (from `COGZILLA_ZARR_CACHE_MB`, `0` disables).
+    pub zarr_cache_mb: usize,
+    /// Total PMTiles byte-cache budget in MiB (from `COGZILLA_PMTILES_CACHE_MB`, `0` disables).
+    pub pmtiles_cache_mb: usize,
     pub disk_cache_mb: u64,
     pub disk_cache_dir: Option<std::path::PathBuf>,
     /// Optional explicit working-memory budget in MiB (`Some(0)` = unlimited, `None` = auto-sized).
@@ -206,6 +258,23 @@ pub struct Config {
     /// Whether HTML UI pages (`/`, `/docs`, `*/map.html`, `*/viewer`, etc.) are disabled
     /// (from `COGZILLA_DISABLE_HTML_UI`, default `false`).
     pub disable_html_ui: bool,
+    /// Whether extensionless tile requests negotiate AVIF/WebP from `Accept`
+    /// (from `COGZILLA_ACCEPT_NEGOTIATION`, default `false`).
+    pub accept_negotiation: bool,
+    /// Base cross-request remote range coalescing idle window in ms (`0` disables; server default `3`).
+    pub range_coalesce_ms: u64,
+    /// Maximum adaptive cross-request remote range coalescing hold window in ms (server default `10`).
+    pub range_coalesce_max_ms: u64,
+    /// Directory for relative datum grid files (from `COGZILLA_PROJ_DATA`).
+    pub proj_data_dir: Option<std::path::PathBuf>,
+    /// `(source EPSG, grid file)` horizontal shift grids (from `COGZILLA_DATUM_GRIDS`).
+    pub datum_grids: Vec<(u16, String)>,
+    /// Range-read missing grids from the PROJ CDN (from `COGZILLA_PROJ_NETWORK`).
+    pub proj_network: bool,
+    /// Trusted grid base URL override (from `COGZILLA_PROJ_NETWORK_URL`).
+    pub proj_network_url: Option<String>,
+    /// No Helmert fallback without a grid (from `COGZILLA_PROJ_STRICT_GRIDS`).
+    pub proj_strict_grids: bool,
     cache_control: HeaderValue,
     zarr_cache_control: HeaderValue,
     sources: ConfigSources,
@@ -229,6 +298,8 @@ impl fmt::Debug for Config {
             .field("max_tilesize", &self.max_tilesize)
             .field("cache_mb", &self.cache_mb)
             .field("tile_cache_mb", &self.tile_cache_mb)
+            .field("zarr_cache_mb", &self.zarr_cache_mb)
+            .field("pmtiles_cache_mb", &self.pmtiles_cache_mb)
             .field("disk_cache_mb", &self.disk_cache_mb)
             .field("disk_cache_dir", &self.disk_cache_dir)
             .field("max_working_mem_mb", &self.max_working_mem_mb)
@@ -237,6 +308,14 @@ impl fmt::Debug for Config {
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("public_url", &self.public_url)
             .field("disable_html_ui", &self.disable_html_ui)
+            .field("accept_negotiation", &self.accept_negotiation)
+            .field("range_coalesce_ms", &self.range_coalesce_ms)
+            .field("range_coalesce_max_ms", &self.range_coalesce_max_ms)
+            .field("proj_data_dir", &self.proj_data_dir)
+            .field("datum_grids", &self.datum_grids)
+            .field("proj_network", &self.proj_network)
+            .field("proj_network_url", &self.proj_network_url)
+            .field("proj_strict_grids", &self.proj_strict_grids)
             .field("cache_control", &self.cache_control)
             .field("zarr_cache_control", &self.zarr_cache_control)
             .field("sources", &self.sources)
@@ -386,6 +465,22 @@ impl<'a> EnvReader<'a> {
     }
 }
 
+/// Parse `COGZILLA_DATUM_GRIDS` (`EPSG=file[,EPSG=file...]`).
+fn parse_datum_grids(raw: &str) -> Result<Vec<(u16, String)>, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|entry| {
+            let (code, file) = entry.split_once('=').ok_or_else(|| format!("expected EPSG=file, got '{entry}'; ignoring all grids"))?;
+            let code = code.trim().trim_start_matches("EPSG:").parse::<u16>().ok().filter(|c| *c != 0);
+            match (code, file.trim()) {
+                (Some(c), f) if !f.is_empty() => Ok((c, f.to_string())),
+                _ => Err(format!("invalid entry '{entry}'; ignoring all grids")),
+            }
+        })
+        .collect()
+}
+
 fn apply_override<T>(dst: &mut T, src: &mut ConfigSource, val: Option<T>) {
     if let Some(v) = val {
         *dst = v;
@@ -466,8 +561,15 @@ impl Config {
         };
         let cache_mb = r.uint(CACHE_MB_ENV, DEFAULT_CACHE_MB, &mut sources.cache_mb);
         let tile_cache_mb = r.uint(TILE_CACHE_MB_ENV, DEFAULT_TILE_CACHE_MB, &mut sources.tile_cache_mb);
+        let zarr_cache_mb = r.uint(ZARR_CACHE_MB_ENV, DEFAULT_ZARR_CACHE_MB, &mut sources.zarr_cache_mb);
+        let pmtiles_cache_mb = r.uint(PMTILES_CACHE_MB_ENV, DEFAULT_PMTILES_CACHE_MB, &mut sources.pmtiles_cache_mb);
         let disk_cache_mb = r.uint(DISK_CACHE_MB_ENV, DEFAULT_DISK_CACHE_MB, &mut sources.disk_cache_mb);
         let disk_cache_dir = r.nonempty(DISK_CACHE_DIR_ENV, &mut sources.disk_cache_dir).map(std::path::PathBuf::from);
+        let proj_data_dir = r.nonempty(PROJ_DATA_ENV, &mut sources.proj_data_dir).map(std::path::PathBuf::from);
+        let datum_grids = r.parse(DATUM_GRIDS_ENV, Vec::new(), &mut sources.datum_grids, parse_datum_grids);
+        let proj_network = r.bool_enabled(PROJ_NETWORK_ENV, false, &mut sources.proj_network);
+        let proj_network_url = r.nonempty(PROJ_NETWORK_URL_ENV, &mut sources.proj_network_url);
+        let proj_strict_grids = r.bool_enabled(PROJ_STRICT_GRIDS_ENV, false, &mut sources.proj_strict_grids);
         let max_working_mem_mb = r.opt_usize(
             MAX_WORKING_MEM_MB_ENV,
             "expected non-negative integer MiB (using auto-sized default)",
@@ -487,6 +589,20 @@ impl Config {
                 .map_err(|reason| format!("{reason}; ignoring {PUBLIC_URL_ENV}"))
         });
         let disable_html_ui = r.bool_enabled(DISABLE_HTML_UI_ENV, DEFAULT_DISABLE_HTML_UI, &mut sources.disable_html_ui);
+        let accept_negotiation = r.bool_enabled(ACCEPT_NEGOTIATION_ENV, DEFAULT_ACCEPT_NEGOTIATION, &mut sources.accept_negotiation);
+        let range_coalesce_ms = r
+            .uint(RANGE_COALESCE_MS_ENV, DEFAULT_RANGE_COALESCE_MS, &mut sources.range_coalesce_ms)
+            .min(cogzilla_tiler::MAX_COALESCE_MS);
+        let raw_coalesce_max_ms = r.uint(
+            RANGE_COALESCE_MAX_MS_ENV,
+            DEFAULT_RANGE_COALESCE_MAX_MS,
+            &mut sources.range_coalesce_max_ms,
+        );
+        let range_coalesce_max_ms = if range_coalesce_ms == 0 {
+            0
+        } else {
+            raw_coalesce_max_ms.clamp(range_coalesce_ms, cogzilla_tiler::MAX_COALESCE_MAX_MS)
+        };
 
         let cfg = Self {
             cache_control_max_age_secs,
@@ -504,6 +620,8 @@ impl Config {
             max_tilesize,
             cache_mb,
             tile_cache_mb,
+            zarr_cache_mb,
+            pmtiles_cache_mb,
             disk_cache_mb,
             disk_cache_dir,
             max_working_mem_mb,
@@ -512,6 +630,14 @@ impl Config {
             trust_proxy_headers,
             public_url,
             disable_html_ui,
+            accept_negotiation,
+            range_coalesce_ms,
+            range_coalesce_max_ms,
+            proj_data_dir,
+            datum_grids,
+            proj_network,
+            proj_network_url,
+            proj_strict_grids,
             cache_control: format_cache_control(cache_control_max_age_secs),
             zarr_cache_control: format_cache_control(zarr_cache_control_max_age_secs),
             sources,
@@ -525,6 +651,8 @@ impl Config {
         let mut cfg = self.clone();
         apply_override(&mut cfg.cache_mb, &mut cfg.sources.cache_mb, overrides.cache_mb);
         apply_override(&mut cfg.tile_cache_mb, &mut cfg.sources.tile_cache_mb, overrides.tile_cache_mb);
+        apply_override(&mut cfg.zarr_cache_mb, &mut cfg.sources.zarr_cache_mb, overrides.zarr_cache_mb);
+        apply_override(&mut cfg.pmtiles_cache_mb, &mut cfg.sources.pmtiles_cache_mb, overrides.pmtiles_cache_mb);
         apply_override(&mut cfg.disk_cache_mb, &mut cfg.sources.disk_cache_mb, overrides.disk_cache_mb);
         apply_override(&mut cfg.disk_cache_dir, &mut cfg.sources.disk_cache_dir, overrides.disk_cache_dir.clone().map(Some));
         apply_override(&mut cfg.mosaics, &mut cfg.sources.mosaics, (!overrides.mosaics.is_empty()).then(|| overrides.mosaics.clone()));
@@ -577,12 +705,22 @@ impl Config {
         crate::EngineBootConfig {
             cache_mb: self.cache_mb,
             tile_cache_mb: self.tile_cache_mb,
+            zarr_cache_mb: self.zarr_cache_mb,
+            pmtiles_cache_mb: self.pmtiles_cache_mb,
             disk_cache_mb: self.disk_cache_mb,
             disk_cache_dir: self.disk_cache_dir.clone(),
             max_working_mem_mb: self.max_working_mem_mb,
             trust_proxy_headers: self.trust_proxy_headers,
             public_url: self.public_url.clone(),
             disable_html_ui: self.disable_html_ui,
+            accept_negotiation: self.accept_negotiation,
+            range_coalesce_ms: self.range_coalesce_ms,
+            range_coalesce_max_ms: self.range_coalesce_max_ms,
+            proj_data_dir: self.proj_data_dir.clone(),
+            datum_grids: self.datum_grids.clone(),
+            proj_network: self.proj_network,
+            proj_network_url: self.proj_network_url.clone(),
+            proj_strict_grids: self.proj_strict_grids,
         }
     }
 
@@ -599,7 +737,7 @@ impl Config {
     pub fn effective_entries_with_sources(&self) -> Vec<(&'static str, String, ConfigSource)> {
         let s = &self.sources;
         let auto_working_mem = || {
-            let auto_mb = resolve_working_mem_bytes(None, self.cache_mb, self.tile_cache_mb) / (1024 * 1024);
+            let auto_mb = resolve_working_mem_bytes(None, self.cache_mb, self.tile_cache_mb, self.zarr_cache_mb, self.pmtiles_cache_mb) / (1024 * 1024);
             format!("auto ({auto_mb} MiB)")
         };
         vec![
@@ -618,6 +756,8 @@ impl Config {
             (MAX_TILESIZE_ENV, self.max_tilesize.to_string(), s.max_tilesize),
             (CACHE_MB_ENV, self.cache_mb.to_string(), s.cache_mb),
             (TILE_CACHE_MB_ENV, self.tile_cache_mb.to_string(), s.tile_cache_mb),
+            (ZARR_CACHE_MB_ENV, self.zarr_cache_mb.to_string(), s.zarr_cache_mb),
+            (PMTILES_CACHE_MB_ENV, self.pmtiles_cache_mb.to_string(), s.pmtiles_cache_mb),
             (DISK_CACHE_MB_ENV, self.disk_cache_mb.to_string(), s.disk_cache_mb),
             (DISK_CACHE_DIR_ENV, self.disk_cache_dir.as_ref().map_or_else(|| "none".into(), |p| p.display().to_string()), s.disk_cache_dir),
             (MAX_WORKING_MEM_MB_ENV, self.max_working_mem_mb.map_or_else(auto_working_mem, |mb| mb.to_string()), s.max_working_mem_mb),
@@ -626,6 +766,14 @@ impl Config {
             (TRUST_PROXY_HEADERS_ENV, self.trust_proxy_headers.to_string(), s.trust_proxy_headers),
             (PUBLIC_URL_ENV, self.public_url.clone().unwrap_or_else(|| "none".into()), s.public_url),
             (DISABLE_HTML_UI_ENV, self.disable_html_ui.to_string(), s.disable_html_ui),
+            (ACCEPT_NEGOTIATION_ENV, self.accept_negotiation.to_string(), s.accept_negotiation),
+            (RANGE_COALESCE_MS_ENV, self.range_coalesce_ms.to_string(), s.range_coalesce_ms),
+            (RANGE_COALESCE_MAX_MS_ENV, self.range_coalesce_max_ms.to_string(), s.range_coalesce_max_ms),
+            (PROJ_DATA_ENV, self.proj_data_dir.as_ref().map_or_else(|| "none".into(), |p| p.display().to_string()), s.proj_data_dir),
+            (DATUM_GRIDS_ENV, if self.datum_grids.is_empty() { "none".into() } else { self.datum_grids.iter().map(|(c, f)| format!("{c}={f}")).collect::<Vec<_>>().join(",") }, s.datum_grids),
+            (PROJ_NETWORK_ENV, self.proj_network.to_string(), s.proj_network),
+            (PROJ_NETWORK_URL_ENV, self.proj_network_url.clone().unwrap_or_else(|| "none".into()), s.proj_network_url),
+            (PROJ_STRICT_GRIDS_ENV, self.proj_strict_grids.to_string(), s.proj_strict_grids),
         ]
     }
 }
@@ -639,23 +787,29 @@ const MAX_AUTO_WORKING_MEM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MIN_AUTO_WORKING_MEM_BYTES: u64 = 64 * 1024 * 1024;
 /// Nominal floor on `>= 1 GiB` hosts (`256 MiB`).
 const NORMAL_FLOOR_WORKING_MEM_BYTES: u64 = 256 * 1024 * 1024;
-/// Overhead allowance for auxiliary resident caches (raw block cache, Zarr/PMTiles/metadata).
-const AUX_RESIDENT_CACHE_RESERVE_MB: u64 = 128;
 
 /// Compute the auto-sized working-memory budget from an optional effective RAM reading (bytes)
-/// and configured resident cache sizes (`cache_mb`, `tile_cache_mb`).
+/// and configured resident cache sizes (`cache_mb`, `tile_cache_mb`, `zarr_cache_mb`,
+/// `pmtiles_cache_mb`), plus [`crate::engine::DEFAULT_MOSAICJSON_CACHE_BYTES`].
+///
+/// Tier 1.5 `RawBlockCache` (`cache_mb / 2`) is deliberately uncounted here; it shares the
+/// remaining half of `headroom` alongside OS and allocator overhead.
 pub fn compute_auto_working_mem_bytes(
     effective_ram_bytes: Option<u64>,
     cache_mb: usize,
     tile_cache_mb: usize,
+    zarr_cache_mb: usize,
+    pmtiles_cache_mb: usize,
 ) -> u64 {
     let Some(ram) = effective_ram_bytes.filter(|&r| r > 0) else {
         return DEFAULT_FALLBACK_WORKING_MEM_BYTES;
     };
     let resident_reserve = (cache_mb as u64)
         .saturating_add(tile_cache_mb as u64)
-        .saturating_add(AUX_RESIDENT_CACHE_RESERVE_MB)
-        .saturating_mul(1024 * 1024);
+        .saturating_add(zarr_cache_mb as u64)
+        .saturating_add(pmtiles_cache_mb as u64)
+        .saturating_mul(1024 * 1024)
+        .saturating_add(crate::engine::DEFAULT_MOSAICJSON_CACHE_BYTES);
     let headroom = ram.saturating_sub(resident_reserve);
     // Cap the floor by available headroom so a tight container with a large cache never over-commits.
     let floor = (ram / 4)
@@ -778,11 +932,19 @@ pub fn resolve_working_mem_bytes(
     max_working_mem_mb: Option<usize>,
     cache_mb: usize,
     tile_cache_mb: usize,
+    zarr_cache_mb: usize,
+    pmtiles_cache_mb: usize,
 ) -> u64 {
     match max_working_mem_mb {
         Some(0) => u64::MAX,
         Some(mb) => (mb as u64).saturating_mul(1024 * 1024),
-        None => compute_auto_working_mem_bytes(detect_effective_ram_bytes(), cache_mb, tile_cache_mb),
+        None => compute_auto_working_mem_bytes(
+            detect_effective_ram_bytes(),
+            cache_mb,
+            tile_cache_mb,
+            zarr_cache_mb,
+            pmtiles_cache_mb,
+        ),
     }
 }
 

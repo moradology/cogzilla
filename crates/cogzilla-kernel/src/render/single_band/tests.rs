@@ -1185,3 +1185,320 @@ fn render_single_specialized_non_separable_falls_back_to_generic() {
         render_single_generic::<8, true, false>(&plan, &src, &style)
     );
 }
+
+#[test]
+fn sample_single_band_into_matches_raw_f32_and_exact_integer_grid_bilinear() {
+    // 1. Multi-block exact integer-grid (`fx == 0.0, fy == 0.0`) bilinear across F32, U16, U8,
+    //    and RgbU8Channel — both interior `all_in_bounds = true` (`CLEAN = true`, crossing the
+    //    block seam `x = 7..8`) and boundary-touching `all_in_bounds = false` (`x = 15`).
+    let plan_clean_exact = sep_plan::<16>(
+        |i| (i.min(14)) as f32,
+        |i| ((i / 2).min(6)) as f32,
+        (0, 14, 0, 6),
+        true,
+    );
+    let plan_edge_exact = sep_plan::<16>(
+        |i| i as f32,
+        |i| (i / 2) as f32,
+        (0, 15, 0, 7),
+        false,
+    );
+    let b_rgb0 = rgb_ch_band(8, 8, 1, None, |c, r| [c as u8, (r * 8 + c) as u8 * 3, r as u8]);
+    let b_rgb1 = rgb_ch_band(8, 8, 1, None, |c, r| [c as u8, ((r * 8 + c) as u8).wrapping_mul(5), r as u8]);
+    let b_rgb_nd1 = rgb_ch_band(8, 8, 1, Some(15), |c, r| [0, ((r * 8 + c) as u8).wrapping_mul(5), 0]);
+    let b_f32_0 = f32_band(8, 8, true, |c, r| (r * 8 + c) as f32 * 1.5);
+    let b_f32_1 = f32_band(8, 8, true, |c, r| (r * 8 + c + 64) as f32 * 1.5);
+    let b_u16_0 = u16_band(8, 8, None, |c, r| (r * 8 + c) as u16 * 7);
+    let b_u16_1 = u16_band(8, 8, None, |c, r| (r * 8 + c + 64) as u16 * 7);
+
+    let bilinear_style = SingleBandStyle::default()
+        .resample(ResampleMode::Bilinear)
+        .format(OutputFormat::RawF32);
+    for (label, blocks, sc) in [
+        ("rgb_clean", [Some(&b_rgb0), Some(&b_rgb1)], None),
+        ("rgb_scaled", [Some(&b_rgb0), Some(&b_rgb1)], Some((0.5f32, 3.0f32))),
+        ("rgb_nodata", [Some(&b_rgb0), Some(&b_rgb_nd1)], None),
+        ("f32_clean", [Some(&b_f32_0), Some(&b_f32_1)], None),
+        ("u16_clean", [Some(&b_u16_0), Some(&b_u16_1)], Some((0.25, -1.0))),
+    ] {
+        let mut src = BandSource::new(16, 8, 8, 8, 0, 0, 2, 1, &blocks);
+        if let Some((s, o)) = sc {
+            src = src.with_scale_offset(s, o);
+        }
+        for (plan_name, plan) in [("clean", &plan_clean_exact), ("edge", &plan_edge_exact)] {
+            let mut out = [0.0f32; 16 * 16];
+            sample_single_band_into::<16>(plan, &src, ResampleMode::Bilinear, &mut out);
+            let want_pub = bytes_to_f32s(&render_single_band(plan, &src, &bilinear_style));
+            let want_gen = bytes_to_f32s(&render_single_generic::<16, false, false>(
+                plan,
+                &src,
+                &bilinear_style,
+            ));
+            let tag = format!("{label}_{plan_name}");
+            assert_f32_slice_close(&out, &want_pub, 0.0, &tag);
+            assert_f32_slice_close(&out, &want_gen, 1e-6, &tag);
+        }
+    }
+
+    // 2. General resample modes (Nearest, Bilinear, Cubic, Lanczos) + Exact2D plan parity.
+    let blk = f32_band(16, 16, false, |c, r| {
+        if c == 7 && r == 6 {
+            f32::NAN
+        } else {
+            (r * 16 + c) as f32 * 0.75 - 3.0
+        }
+    });
+    let single_blocks = [Some(&blk)];
+    let src = BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, &single_blocks);
+    let plan_frac = sep_plan::<8>(
+        |i| 1.2 + i as f32 * 1.4,
+        |i| 1.3 + i as f32 * 1.35,
+        (0, 14, 0, 14),
+        true,
+    );
+    for mode in [
+        ResampleMode::Nearest,
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::Lanczos,
+    ] {
+        let mut out = [0.0f32; 64];
+        sample_single_band_into::<8>(&plan_frac, &src, mode, &mut out);
+        let style = SingleBandStyle::default()
+            .resample(mode)
+            .format(OutputFormat::RawF32);
+        let want = bytes_to_f32s(&render_single_band(&plan_frac, &src, &style));
+        assert_f32_slice_close(&out, &want, 1e-6, &format!("sample_into_{mode:?}"));
+    }
+
+    // 3. Fused 3-band `sample_bands_into` parity on multi-block fractional-coord `RgbU8Channel`.
+    let plan_rgb_frac = sep_plan::<16>(
+        |i| 0.35 + (i as f32) * 0.91,
+        |i| 0.25 + (i as f32) * 0.41,
+        (0, 14, 0, 6),
+        true,
+    );
+    let b_r0 = rgb_ch_band(8, 8, 0, None, |c, r| [(r * 8 + c) as u8 * 3, (c * 17) as u8, (r * 23) as u8]);
+    let b_r1 = rgb_ch_band(8, 8, 0, None, |c, r| [((r * 8 + c) as u8).wrapping_mul(5), (c * 19) as u8, (r * 29) as u8]);
+    let BandData::RgbU8Channel { rgb: ref shared0, .. } = b_r0.data else { unreachable!() };
+    let BandData::RgbU8Channel { rgb: ref shared1, .. } = b_r1.data else { unreachable!() };
+    let mk_ch = |rgb: &Arc<[u8]>, ch: u8| DecodedBand {
+        width: 8,
+        height: 8,
+        data: BandData::RgbU8Channel {
+            rgb: Arc::clone(rgb),
+            channel: ch,
+            nodata: None,
+        },
+        stats: clean_stats(0.0, 255.0),
+    };
+    let (b_g0, b_b0) = (mk_ch(shared0, 1), mk_ch(shared0, 2));
+    let (b_g1, b_b1) = (mk_ch(shared1, 1), mk_ch(shared1, 2));
+    let blks_r = [Some(&b_r0), Some(&b_r1)];
+    let blks_g = [Some(&b_g0), Some(&b_g1)];
+    let blks_b = [Some(&b_b0), Some(&b_b1)];
+    let srcs_rgb = [
+        BandSource::new(16, 8, 8, 8, 0, 0, 2, 1, &blks_r),
+        BandSource::new(16, 8, 8, 8, 0, 0, 2, 1, &blks_g),
+        BandSource::new(16, 8, 8, 8, 0, 0, 2, 1, &blks_b),
+    ];
+    let mut fused_rgb = [0.0f32; 3 * 16 * 16];
+    sample_bands_into::<16>(&plan_rgb_frac, &srcs_rgb, ResampleMode::Bilinear, &mut fused_rgb);
+    for (ch, src_ch) in srcs_rgb.iter().enumerate() {
+        let mut single = [0.0f32; 16 * 16];
+        sample_single_band_into::<16>(&plan_rgb_frac, src_ch, ResampleMode::Bilinear, &mut single);
+        for i in 0..256 {
+            assert_eq!(
+                fused_rgb[ch * 256 + i].to_bits(),
+                single[i].to_bits(),
+                "sample_bands_into_rgb_ch{ch}[{i}] must be bit-identical to sample_single_band_into"
+            );
+        }
+    }
+
+    // 4. Signed-zero canonicalization (`-0.0 -> +0.0`) on exact integer grid (`fx == fy == 0.0`)
+    //    and half-integer rounding boundary (`[[6, 42], [9, 5]]` at `fx = fy = 0.1f32` -> `9.5`).
+    let b_neg_zero = f32_band(8, 8, true, |c, r| if c == 0 && r == 0 { -0.0 } else { 1.0 });
+    let blks_nz = [Some(&b_neg_zero)];
+    let src_nz = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &blks_nz);
+    let plan_nz = sep_plan::<4>(|i| i as f32, |i| i as f32, (0, 3, 0, 3), true);
+    let mut out_nz = [0.0f32; 16];
+    sample_single_band_into::<4>(&plan_nz, &src_nz, ResampleMode::Bilinear, &mut out_nz);
+    assert_eq!(out_nz[0].to_bits(), 0.0f32.to_bits());
+
+    let b_half = rgb_ch_band(4, 4, 0, None, |c, r| match (c, r) {
+        (0, 0) => [6, 6, 6],
+        (1, 0) => [42, 42, 42],
+        (0, 1) => [9, 9, 9],
+        (1, 1) => [5, 5, 5],
+        _ => [0, 0, 0],
+    });
+    let BandData::RgbU8Channel { rgb: ref rgb_half, .. } = b_half.data else { unreachable!() };
+    let b_half_g = mk_ch_wh(rgb_half, 4, 4, 1);
+    let b_half_b = mk_ch_wh(rgb_half, 4, 4, 2);
+    let (hr, hg, hb) = ([Some(&b_half)], [Some(&b_half_g)], [Some(&b_half_b)]);
+    let srcs_half = [
+        BandSource::new(4, 4, 4, 4, 0, 0, 1, 1, &hr),
+        BandSource::new(4, 4, 4, 4, 0, 0, 1, 1, &hg),
+        BandSource::new(4, 4, 4, 4, 0, 0, 1, 1, &hb),
+    ];
+    let plan_half = sep_plan::<2>(|_| 0.1f32, |_| 0.1f32, (0, 1, 0, 1), true);
+    let mut out_half = [0.0f32; 12];
+    sample_bands_into::<2>(&plan_half, &srcs_half, ResampleMode::Bilinear, &mut out_half);
+    assert_eq!(out_half[0], 9.5f32);
+
+    // 5. Non-square tile grids (`2x1` with `gy >= grid_h` and `1x2` with `gy = 1`) must never
+    //    index out of bounds and must match `sample_single_band_into` bit-for-bit.
+    //    2x1 sub-grid inside a 16x16 IFD (only row gy=0 fetched; v reaches y=9 -> ty=1, gy=1 >= grid_h=1).
+    let srcs_2x1 = [
+        BandSource::new(16, 16, 8, 8, 0, 0, 2, 1, &blks_r),
+        BandSource::new(16, 16, 8, 8, 0, 0, 2, 1, &blks_g),
+        BandSource::new(16, 16, 8, 8, 0, 0, 2, 1, &blks_b),
+    ];
+    let plan_2x1_oob_y = sep_plan::<8>(
+        |i| 0.5 + (i as f32) * 1.8,
+        |i| 1.25 + (i as f32) * 1.5,
+        (0, 14, 1, 12),
+        false,
+    );
+    let mut out_2x1 = [0.0f32; 3 * 64];
+    sample_bands_into::<8>(&plan_2x1_oob_y, &srcs_2x1, ResampleMode::Bilinear, &mut out_2x1);
+    for (ch, src_ch) in srcs_2x1.iter().enumerate() {
+        let mut want = [0.0f32; 64];
+        sample_single_band_into::<8>(&plan_2x1_oob_y, src_ch, ResampleMode::Bilinear, &mut want);
+        for i in 0..64 {
+            assert_eq!(out_2x1[ch * 64 + i].to_bits(), want[i].to_bits(), "2x1 ch={ch} i={i}");
+        }
+    }
+
+    //    1x2 grid (`grid_w = 1, grid_h = 2`, `8x16` IFD): row `gy = 1` (`y in 8..15`) must take
+    //    the fast interior block path and match `sample_single_band_into` bit-for-bit.
+    let srcs_1x2 = [
+        BandSource::new(8, 16, 8, 8, 0, 0, 1, 2, &blks_r),
+        BandSource::new(8, 16, 8, 8, 0, 0, 1, 2, &blks_g),
+        BandSource::new(8, 16, 8, 8, 0, 0, 1, 2, &blks_b),
+    ];
+    let plan_1x2 = sep_plan::<8>(
+        |i| 0.25 + (i as f32) * 0.85,
+        |i| 0.5 + (i as f32) * 1.9,
+        (0, 6, 0, 14),
+        true,
+    );
+    let mut out_1x2 = [0.0f32; 3 * 64];
+    sample_bands_into::<8>(&plan_1x2, &srcs_1x2, ResampleMode::Bilinear, &mut out_1x2);
+    for (ch, src_ch) in srcs_1x2.iter().enumerate() {
+        let mut want = [0.0f32; 64];
+        sample_single_band_into::<8>(&plan_1x2, src_ch, ResampleMode::Bilinear, &mut want);
+        for i in 0..64 {
+            assert_eq!(out_1x2[ch * 64 + i].to_bits(), want[i].to_bits(), "1x2 ch={ch} i={i}");
+        }
+    }
+}
+
+fn mk_ch_wh(rgb: &Arc<[u8]>, width: u32, height: u32, channel: u8) -> DecodedBand {
+    DecodedBand {
+        width,
+        height,
+        data: BandData::RgbU8Channel {
+            rgb: Arc::clone(rgb),
+            channel,
+            nodata: None,
+        },
+        stats: clean_stats(0.0, 255.0),
+    }
+}
+
+#[test]
+fn bilinear_preserves_negative_zero_bits_and_handles_i32_max_saturated_coords() {
+    // 1. Multi-block (`2x2`) all-`-0.0f32` grid sampled at exact integer coordinates (`fx = fy = 0.0`)
+    //    must preserve `-0.0` sign bit identically to `blend_clean_quad` / `sample_bilinear_outlined`.
+    let neg_zero_band = f32_band(8, 8, true, |_, _| -0.0f32);
+    let blks_2x2 = [
+        Some(&neg_zero_band),
+        Some(&neg_zero_band),
+        Some(&neg_zero_band),
+        Some(&neg_zero_band),
+    ];
+    let src_2x2 = BandSource::new(16, 16, 8, 8, 0, 0, 2, 2, &blks_2x2);
+    let exact_int_plan =
+        sep_plan::<4>(|i| (6 + i) as f32, |i| (6 + i) as f32, (6, 9, 6, 9), true);
+    let mut out = [0.0f32; 16];
+    sample_single_band_into::<4>(&exact_int_plan, &src_2x2, ResampleMode::Bilinear, &mut out);
+    for (idx, &val) in out.iter().enumerate() {
+        let u = (6 + (idx % 4)) as f32;
+        let v = (6 + (idx / 4)) as f32;
+        let want = sample_bilinear_outlined::<true>(&src_2x2, u, v);
+        assert_eq!(val.to_bits(), want.to_bits(), "expected -0.0 bit-identity at idx={idx}");
+        assert_eq!(val.to_bits(), (-0.0f32).to_bits(), "expected -0.0 at idx={idx}");
+    }
+
+    let blks = [Some(&neg_zero_band)];
+    let src = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &blks);
+
+    // 2. Finite extreme out-of-bounds coordinates (`2^31`, `-2^31`) that saturate `as i32` to
+    //    `i32::MAX` / `i32::MIN` must not overflow `x0 + 1` / `y0 + 1` in debug builds.
+    let extreme_plan = sep_plan::<4>(
+        |i| if i % 2 == 0 { 2_147_483_648.0f32 } else { -2_147_483_648.0f32 },
+        |i| if i < 2 { 2_147_483_648.0f32 } else { 1.5f32 },
+        (0, 7, 0, 7),
+        false,
+    );
+    sample_single_band_into::<4>(&extreme_plan, &src, ResampleMode::Bilinear, &mut out);
+    assert!(out.iter().all(|v| v.is_nan()));
+
+    let rgb: Arc<[u8]> = Arc::from(vec![42u8; 8 * 8 * 3]);
+    let b0 = mk_ch_wh(&rgb, 8, 8, 0);
+    let b1 = mk_ch_wh(&rgb, 8, 8, 1);
+    let b2 = mk_ch_wh(&rgb, 8, 8, 2);
+    let r0 = [Some(&b0)];
+    let r1 = [Some(&b1)];
+    let r2 = [Some(&b2)];
+    let rgb_srcs = [
+        BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r0),
+        BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r1),
+        BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r2),
+    ];
+    let mut rgb_out = [0.0f32; 3 * 16];
+    sample_bands_into::<4>(&extreme_plan, &rgb_srcs, ResampleMode::Bilinear, &mut rgb_out);
+    assert!(rgb_out.iter().all(|v| v.is_nan()));
+
+    // 3. Mixed per-band cleanliness (band 0 clean `-0.0f32`, band 1 clean finite ramp, band 2 dirty
+    //    with NaN) must preserve per-band cleanliness (`-0.0` sign bits and `f64` clean lerp
+    //    rounding on clean bands 0..1) bit-for-bit identically to `sample_single_band_into`.
+    let clean_ramp = f32_band(8, 8, true, |x, y| (x as f32) * 0.37 + (y as f32) * 1.13 + 0.1);
+    let dirty_nan = f32_band(8, 8, false, |x, y| {
+        if (x + y) % 3 == 0 { f32::NAN } else { (x + y) as f32 }
+    });
+    let r_b0 = [Some(&neg_zero_band)];
+    let r_b1 = [Some(&clean_ramp)];
+    let r_b2 = [Some(&dirty_nan)];
+    let mixed_srcs = [
+        BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r_b0),
+        BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r_b1),
+        BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r_b2),
+    ];
+    for plan in [
+        exact_int_plan,
+        sep_plan::<4>(|i| 0.3 + (i as f32) * 1.4, |i| 0.7 + (i as f32) * 1.2, (0, 6, 0, 6), true),
+    ] {
+        // Re-clamp `exact_int_plan` coordinates inside `8x8` for the `1x1` grid test.
+        let p = if plan.src_pixel_bounds().1 >= 8 {
+            sep_plan::<4>(|i| i as f32, |i| i as f32, (0, 3, 0, 3), true)
+        } else {
+            plan
+        };
+        let mut got_mixed = [0.0f32; 3 * 16];
+        sample_bands_into::<4>(&p, &mixed_srcs, ResampleMode::Bilinear, &mut got_mixed);
+        for (ch, src_ch) in mixed_srcs.iter().enumerate() {
+            let mut want_ch = [0.0f32; 16];
+            sample_single_band_into::<4>(&p, src_ch, ResampleMode::Bilinear, &mut want_ch);
+            for i in 0..16 {
+                assert_eq!(
+                    got_mixed[ch * 16 + i].to_bits(),
+                    want_ch[i].to_bits(),
+                    "mixed cleanliness mismatch ch={ch} i={i}"
+                );
+            }
+        }
+    }
+}

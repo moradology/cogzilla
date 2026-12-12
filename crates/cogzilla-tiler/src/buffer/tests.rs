@@ -7,6 +7,10 @@ fn slab(vals: &[f32]) -> AlignedF32Slab {
     s
 }
 
+fn sample_geobox(w: u32, h: u32) -> GeoBox {
+    GeoBox::from_bbox([0.0, 0.0, f64::from(w), f64::from(h)], CrsModel::Geographic, w, h).unwrap()
+}
+
 #[test]
 fn raster_planes_sample_type_len_empty_and_slice_views() {
     let cases: Vec<(RasterPlanes, SampleType, usize, bool, bool)> = vec![
@@ -321,4 +325,189 @@ fn band_to_f64_preserves_f64_precision_bit_exact() {
     let got = planes.band_to_f64(0, 2).unwrap();
     assert_eq!(got[0].to_bits(), precise.to_bits());
     assert_eq!(got[1].to_bits(), (-precise).to_bits());
+}
+
+#[test]
+fn band_as_f32_and_band_as_f64_zero_copy_borrowed_pointer_identity_and_owned_conversion() {
+    use std::borrow::Cow;
+
+    // Contiguous F32 -> band_as_f32 is Cow::Borrowed pointing directly into the slab;
+    // band_as_f64 is Cow::Owned matching band_to_f64.
+    let f32_buf = RasterBuffer::try_new(
+        sample_geobox(2, 2),
+        RasterStorage::ContiguousChw {
+            bands: 2,
+            data: RasterPlanes::F32(slab(&[1.0, 2.0, 3.0, 4.0, 5.5, 6.5, 7.5, 8.5])),
+        },
+        RasterMask::AllValid,
+        vec![],
+    )
+    .unwrap();
+    let b0_raw = f32_buf.band_f32_slice(0).unwrap();
+    let b1_raw = f32_buf.band_f32_slice(1).unwrap();
+    let c0 = f32_buf.band_as_f32(0).unwrap();
+    let c1 = f32_buf.band_as_f32(1).unwrap();
+    assert!(matches!(c0, Cow::Borrowed(_)));
+    assert!(matches!(c1, Cow::Borrowed(_)));
+    assert!(std::ptr::eq(c0.as_ptr(), b0_raw.as_ptr()));
+    assert!(std::ptr::eq(c1.as_ptr(), b1_raw.as_ptr()));
+    assert!(std::ptr::eq(
+        f32_buf.contiguous_f32().unwrap().as_ptr(),
+        b0_raw.as_ptr()
+    ));
+    assert!(f32_buf.contiguous_f64().is_none());
+    let f64_conv = f32_buf.band_as_f64(1).unwrap();
+    assert!(matches!(f64_conv, Cow::Owned(_)));
+    assert_eq!(&*f64_conv, &[5.5_f64, 6.5, 7.5, 8.5]);
+    assert!(f32_buf.band_as_f32(2).is_none());
+
+    // Contiguous F64 -> band_as_f64 is Cow::Borrowed with bit-exact pointer identity;
+    // band_as_f32 is Cow::Owned.
+    let precise = 1.0_f64 + 2.0_f64.powi(-40);
+    let f64_buf = RasterBuffer::try_new(
+        sample_geobox(2, 1),
+        RasterStorage::ContiguousChw {
+            bands: 2,
+            data: RasterPlanes::F64(vec![precise, -precise, 10.25, 20.5]),
+        },
+        RasterMask::AllValid,
+        vec![],
+    )
+    .unwrap();
+    let f64_raw = f64_buf.band_f64_slice(0).unwrap();
+    let f64_cow = f64_buf.band_as_f64(0).unwrap();
+    assert!(matches!(f64_cow, Cow::Borrowed(_)));
+    assert!(std::ptr::eq(f64_cow.as_ptr(), f64_raw.as_ptr()));
+    assert!(std::ptr::eq(
+        f64_buf.contiguous_f64().unwrap().as_ptr(),
+        f64_raw.as_ptr()
+    ));
+    let f32_conv = f64_buf.band_as_f32(1).unwrap();
+    assert!(matches!(f32_conv, Cow::Owned(_)));
+    assert_eq!(&*f32_conv, &[10.25_f32, 20.5]);
+
+    // Heterogeneous storage: F32 band borrows, F64 band borrows for f64, U8/Complex own.
+    let hetero = RasterBuffer::try_new(
+        sample_geobox(2, 1),
+        RasterStorage::Heterogeneous(vec![
+            BandBuffer::Scalar(RasterPlanes::F32(slab(&[10.0, 20.0]))),
+            BandBuffer::Scalar(RasterPlanes::F64(vec![precise, 42.0])),
+            BandBuffer::Scalar(RasterPlanes::U8(vec![3, 4])),
+            BandBuffer::ComplexF32 {
+                re: slab(&[3.0, 0.0]),
+                im: slab(&[4.0, 5.0]),
+            },
+        ]),
+        RasterMask::AllValid,
+        vec![],
+    )
+    .unwrap();
+    let h0 = hetero.band_as_f32(0).unwrap();
+    assert!(matches!(h0, Cow::Borrowed(_)));
+    assert!(std::ptr::eq(
+        h0.as_ptr(),
+        hetero.band_f32_slice(0).unwrap().as_ptr()
+    ));
+    let h1 = hetero.band_as_f64(1).unwrap();
+    assert!(matches!(h1, Cow::Borrowed(_)));
+    assert!(std::ptr::eq(
+        h1.as_ptr(),
+        hetero.band_f64_slice(1).unwrap().as_ptr()
+    ));
+    assert!(matches!(hetero.band_as_f32(2).unwrap(), Cow::Owned(_)));
+    assert_eq!(&*hetero.band_as_f32(2).unwrap(), &[3.0, 4.0]);
+    assert!(matches!(hetero.band_as_f32(3).unwrap(), Cow::Owned(_)));
+    assert_eq!(&*hetero.band_as_f32(3).unwrap(), &[5.0, 5.0]);
+    assert!(hetero.band_as_f32(4).is_none());
+}
+
+#[test]
+fn band_slice_and_typed_slice_views_cover_all_dtypes_and_bounds() {
+    let cases: Vec<(RasterPlanes, SampleType)> = vec![
+        (RasterPlanes::Bool(vec![0, 1]), SampleType::Bool),
+        (RasterPlanes::U8(vec![7, 8]), SampleType::Uint8),
+        (RasterPlanes::I8(vec![-1, 2]), SampleType::Int8),
+        (RasterPlanes::U16(vec![300, 400]), SampleType::Uint16),
+        (RasterPlanes::I16(vec![-300, 400]), SampleType::Int16),
+        (RasterPlanes::U32(vec![10, 20]), SampleType::Uint32),
+        (RasterPlanes::I32(vec![-10, 20]), SampleType::Int32),
+        (RasterPlanes::U64(vec![100, 200]), SampleType::Uint64),
+        (RasterPlanes::I64(vec![-100, 200]), SampleType::Int64),
+        (
+            RasterPlanes::F16(vec![half::f16::from_f32(1.0), half::f16::from_f32(2.0)]),
+            SampleType::Float16,
+        ),
+        (RasterPlanes::F32(slab(&[1.5, 2.5])), SampleType::Float32),
+        (RasterPlanes::F64(vec![1.25, 2.75]), SampleType::Float64),
+        (
+            RasterPlanes::ComplexF32(vec![[3.0, 4.0], [5.0, 12.0]]),
+            SampleType::CFloat32,
+        ),
+        (
+            RasterPlanes::ComplexF64(vec![[6.0, 8.0], [8.0, 15.0]]),
+            SampleType::CFloat64,
+        ),
+    ];
+    for (planes, expected_st) in cases {
+        let slice = planes.band_slice(0, 2).unwrap();
+        assert_eq!(slice.sample_type(), expected_st);
+        assert_eq!(slice.len(), 2);
+        assert!(!slice.is_empty());
+        assert!(planes.band_slice(1, 2).is_none());
+        assert!(planes.band_slice(usize::MAX, 2).is_none());
+    }
+
+    // Typed slice convenience methods on RasterBuffer.
+    let u8_buf = RasterBuffer::try_new(
+        sample_geobox(2, 1),
+        RasterStorage::ContiguousChw {
+            bands: 1,
+            data: RasterPlanes::U8(vec![11, 22]),
+        },
+        RasterMask::AllValid,
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(u8_buf.band_u8_slice(0), Some(&[11u8, 22][..]));
+    assert!(u8_buf.band_u16_slice(0).is_none());
+
+    let u16_buf = RasterBuffer::try_new(
+        sample_geobox(2, 1),
+        RasterStorage::ContiguousChw {
+            bands: 1,
+            data: RasterPlanes::U16(vec![1000, 2000]),
+        },
+        RasterMask::AllValid,
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(u16_buf.band_u16_slice(0), Some(&[1000u16, 2000][..]));
+    assert!(u16_buf.band_u8_slice(0).is_none());
+
+    // Planar Complex SAR variants in Heterogeneous storage.
+    let sar = RasterBuffer::try_new(
+        sample_geobox(2, 1),
+        RasterStorage::Heterogeneous(vec![
+            BandBuffer::ComplexF32 {
+                re: slab(&[1.0, 2.0]),
+                im: slab(&[3.0, 4.0]),
+            },
+            BandBuffer::ComplexF64 {
+                re: vec![5.0, 6.0],
+                im: vec![7.0, 8.0],
+            },
+        ]),
+        RasterMask::AllValid,
+        vec![],
+    )
+    .unwrap();
+    assert!(matches!(
+        sar.band_slice(0),
+        Some(BandSlice::ComplexF32Planar { re: &[1.0, 2.0], im: &[3.0, 4.0] })
+    ));
+    assert!(matches!(
+        sar.band_slice(1),
+        Some(BandSlice::ComplexF64Planar { re: &[5.0, 6.0], im: &[7.0, 8.0] })
+    ));
+    assert!(sar.band_slice(2).is_none());
 }

@@ -923,14 +923,17 @@ fn cql2_temporal_operators_eval_and_pruning() {
     assert!(f_after.eval_row(&|_| Some(RowValue::Str("2024-06-01T03:00:00+02:00".into()))));
     assert!(!f_after.eval_row(&|_| Some(RowValue::Str("2024-06-01T01:00:00+02:00".into()))));
 
-    // Open-ended intervals in T_DURING (use interior instants to stay agnostic to boundary inclusivity)
+    // Open-ended intervals in T_DURING: closed/inclusive at the finite endpoint
+    // (exact boundary inclusivity is pinned in `cql2_temporal_boundary_semantics_and_allen_duality`).
     let f_open_lo = Cql2Filter::parse("T_DURING(dt, INTERVAL('..', '2024-06-30'))", None).unwrap();
     assert!(f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_may))));
     assert!(f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_jun15))));
+    assert!(f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_jun30))));
     assert!(!f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
 
     let f_open_hi = Cql2Filter::parse("T_DURING(dt, INTERVAL('2024-06-01', '..'))", None).unwrap();
     assert!(!f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_may))));
+    assert!(f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1))));
     assert!(f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jun15))));
     assert!(f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
 

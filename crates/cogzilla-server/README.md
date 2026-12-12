@@ -6,7 +6,7 @@ Ships a ready-to-run TiTiler-compatible server binary using `mimalloc` and `hype
 
 ## Main Entry Points
 
-- **Binary**: `cogzilla-server` (`--bind`, `--cache-mb`, `--tile-cache-mb`, `--disk-cache-dir`, `--disk-cache-mb`, `--dataset`, `--scene`, `--mosaic`, `--public-url`, `--trust-proxy-headers`, `--disable-html-ui`, `--print-config`).
+- **Binary**: `cogzilla-server` (`--bind`, `--cache-mb`, `--tile-cache-mb`, `--zarr-cache-mb`, `--pmtiles-cache-mb`, `--disk-cache-dir`, `--disk-cache-mb`, `--dataset`, `--scene`, `--mosaic`, `--public-url`, `--trust-proxy-headers`, `--disable-html-ui`, `--print-config`).
 - **Library**: `serve`, `serve_listener`, `serve_listener_with_shutdown`, plus re-exports of `TileEngine`, `Config`, `CliOverrides`, `boot_engine`, and `handle_request` from `cogzilla-api`.
 
 ## Installation

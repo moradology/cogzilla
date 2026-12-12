@@ -11,7 +11,8 @@ use bytes::Bytes;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::CogSource;
-use cogzilla_io::{ByteStore, IoError, RemoteValidator, TileByteReq, coalesce_ranges};
+use cogzilla_io::{ByteStore, IoError, RemoteValidator, TileByteReq};
+use cogzilla_io::internal::coalesce_ranges;
 pub use cogzilla_zonal::zone_types::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
 use crate::zones_parquet::{GeoparquetFeatureStream, GeoparquetZoneSource};
 

@@ -439,6 +439,7 @@ fn render_sar_rgb_outputs_db_planes_rgba_and_png() {
     assert!(nd_out.iter().all(|v| v.is_nan()));
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn render_expr_vm_pointwise_matches_bandmath_and_handles_where_and_oob() {
     const N: usize = 8;
@@ -519,6 +520,7 @@ fn render_expr_vm_pointwise_matches_bandmath_and_handles_where_and_oob() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn render_expr_vm_halo_evaluates_focal_and_sobel_and_masks_oob() {
     const N: usize = 8;

@@ -96,6 +96,23 @@ impl Backend {
         self.coalescer.range_cache().borrow().max_bytes()
     }
 
+    pub(super) fn compressed_range_cache_stats(&self) -> CompressedRangeCacheStats {
+        let rc = self.coalescer.range_cache().borrow();
+        CompressedRangeCacheStats {
+            used_bytes: rc.used_bytes(),
+            max_bytes: rc.max_bytes(),
+            hits: rc.hits(),
+        }
+    }
+
+    pub(super) fn set_fetch(&self, fetch_fn: Option<js_sys::Function>) {
+        self.inner.set_fetch(fetch_fn);
+    }
+
+    pub(super) fn custom_fetch(&self) -> Option<js_sys::Function> {
+        self.inner.custom_fetch()
+    }
+
     pub(super) fn set_compressed_range_cache_bytes(&self, max_bytes: usize) {
         self.coalescer
             .range_cache()
@@ -143,9 +160,7 @@ async fn read_blob_slice(
         .await
         .map_err(|err| IoError::Transport(format!("Blob.arrayBuffer() failed: {err:?}")))?;
     let u8arr = js_sys::Uint8Array::new(&buf);
-    let mut vec = vec![0u8; u8arr.length() as usize];
-    u8arr.copy_to(&mut vec);
-    Ok(Bytes::from(vec))
+    Ok(Bytes::from(u8arr.to_vec()))
 }
 
 impl WasmByteStore {
@@ -262,24 +277,27 @@ impl WasmByteStore {
             let key_w = key.clone();
             let entry_ref: Rc<RefCell<Option<FlightSlot<T>>>> = Rc::new(RefCell::new(None));
             let entry_ref_w = Rc::clone(&entry_ref);
-            let p = future_to_promise(async move {
-                let stored = fetch(sig).await.inspect(|val| {
-                    let n = remote_bytes(val);
-                    if n > 0 {
-                        telemetry.write(|t| t.remote_bytes_fetched += n);
+            // Type-erase so all `singleflight` instantiations share one `future_to_promise`.
+            let flight: std::pin::Pin<Box<dyn Future<Output = Result<JsValue, JsValue>>>> =
+                Box::pin(async move {
+                    let stored = fetch(sig).await.inspect(|val| {
+                        let n = remote_bytes(val);
+                        if n > 0 {
+                            telemetry.write(|t| t.remote_bytes_fetched += n);
+                        }
+                    });
+                    let me = entry_ref_w.borrow_mut().take();
+                    if let Some(me) = me {
+                        *me.state.borrow_mut() = FlightState::Settled(stored);
+                        let mut guard = in_flight.borrow_mut();
+                        let map = map_of(&mut guard);
+                        if map.get(&key_w).is_some_and(|cur| Rc::ptr_eq(cur, &me)) {
+                            map.remove(&key_w);
+                        }
                     }
+                    Ok(JsValue::UNDEFINED)
                 });
-                let me = entry_ref_w.borrow_mut().take();
-                if let Some(me) = me {
-                    *me.state.borrow_mut() = FlightState::Settled(stored);
-                    let mut guard = in_flight.borrow_mut();
-                    let map = map_of(&mut guard);
-                    if map.get(&key_w).is_some_and(|cur| Rc::ptr_eq(cur, &me)) {
-                        map.remove(&key_w);
-                    }
-                }
-                Ok(JsValue::UNDEFINED)
-            });
+            let p = future_to_promise(flight);
             let created = Rc::new(FlightEntry {
                 promise: p,
                 state: RefCell::new(FlightState::Pending {

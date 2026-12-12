@@ -409,11 +409,12 @@ where
         };
         let geom_crs = srid_crs.filter(|crs| !crs.is_wgs84_degrees());
         let (mask, bbox) = PolygonMask::from_zone_geometry_in_crs(&zf.geometry, geom_crs)
-            .map_err(|e| match TilerError::from(e) {
-                TilerError::BadRequest(msg) => {
-                    TilerError::BadRequest(format!("zone feature[{idx}]: {msg}"))
+            .map_err(|e| {
+                if e.kind() == crate::ErrorKind::InvalidInput {
+                    TilerError::BadRequest(format!("zone feature[{idx}]: {e}"))
+                } else {
+                    e.into()
                 }
-                other => other,
             })?;
         let geom_json = if return_geometry {
             Some(zone_geometry_to_geojson(&zf.geometry, geom_crs))

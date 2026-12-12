@@ -12,20 +12,30 @@ categories = ["science::geo", "multimedia::images", "algorithms"]
 
 [package.metadata.docs.rs]
 no-default-features = true
-features = ["full-codecs"]
+features = ["full-codecs", "vector", "expr-vm"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode"]
+default = ["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode", "avif-encode", "jxl-encode", "vector", "expr-vm"]
 c-codecs = ["cogzilla-codec/c-codecs", "dep:libdeflater", "dep:libwebp-sys"]
 mozjpeg = ["dep:mozjpeg"]
 jpeg-encode = ["dep:jpeg-encoder"]
 webp-encode = ["dep:image-webp"]
-full-codecs = ["cogzilla-codec/all-pure", "jpeg-encode", "webp-encode"]
+# Pure-Rust AV1 still-image encoder (rav1e, no asm/threads); never enabled for wasm/lambda.
+avif-encode = ["dep:ravif"]
+# Pure-Rust Modular JPEG-XL encoder; never enabled for wasm.
+jxl-encode = ["cogzilla-codec/jxl-encode"]
+deflate = ["cogzilla-codec/deflate"]
+zstd = ["cogzilla-codec/zstd"]
+jpeg = ["cogzilla-codec/jpeg"]
+webp = ["cogzilla-codec/webp"]
+full-codecs = ["cogzilla-codec/all-pure", "deflate", "zstd", "jpeg", "webp", "jpeg-encode", "webp-encode"]
+vector = []
+expr-vm = []
 
 [dependencies]
 cogzilla-raster.workspace = true
-cogzilla-codec = { workspace = true, features = ["deflate", "zstd", "jpeg", "webp"] }
+cogzilla-codec.workspace = true
 cogzilla-proj.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
@@ -38,6 +48,7 @@ jpeg-encoder = { workspace = true, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libdeflater = { workspace = true, optional = true }
 libwebp-sys = { workspace = true, optional = true }
+ravif = { workspace = true, optional = true }
 mozjpeg = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -48,3 +59,11 @@ wasm-bindgen-test = "0.3"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "expr_refactor"
+required-features = ["expr-vm"]
+
+[[test]]
+name = "mvt_topology_oracle"
+required-features = ["vector"]

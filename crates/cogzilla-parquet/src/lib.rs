@@ -64,6 +64,7 @@ pub mod file;
 pub mod fixture;
 pub mod geoparquet;
 pub mod metadata;
+pub mod wkb;
 pub mod writer;
 
 pub use cogzilla_raster::ByteRange;

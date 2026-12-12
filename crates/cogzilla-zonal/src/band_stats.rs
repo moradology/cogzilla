@@ -1,3 +1,5 @@
+#![warn(missing_docs)]
+
 //! Per-band statistics accumulators, histogram builders, and TiTiler `BandStats` serialization.
 
 use cogzilla_kernel::ResampleMode;
@@ -8,9 +10,13 @@ use crate::histogram::{AscendingBins, HistDtype, bin_of, sorted_bin_ranges};
 /// Value scaling and nodata-override parameters for accumulating tile pixels into [`BandStatsAcc`].
 #[derive(Debug, Clone, Copy)]
 pub struct TileTransformParams {
+    /// Apply scale and offset to stored sample values.
     pub unscale: bool,
+    /// Multiplicative scale factor.
     pub scale: f64,
+    /// Additive offset after scaling.
     pub offset: f64,
+    /// Stored sample value to exclude.
     pub nodata_override: Option<f64>,
 }
 
@@ -28,11 +34,17 @@ impl Default for TileTransformParams {
 /// Strided sub-window of a decoded tile for [`BandStatsAcc::push_tile_strided_with`].
 #[derive(Debug, Clone, Copy)]
 pub struct TileStrideWindow {
+    /// Number of samples per row in the decoded tile.
     pub tile_width: usize,
+    /// Exclusive local column bound.
     pub x_max: usize,
+    /// Exclusive local row bound.
     pub y_max: usize,
+    /// First sampled column within the tile.
     pub lx0: usize,
+    /// First sampled row within the tile.
     pub ly0: usize,
+    /// Spacing between successive samples along each axis.
     pub step: usize,
 }
 
@@ -251,9 +263,13 @@ fn validate_tile_rect(
 /// bands (zero sort, zero per-pixel enum dispatch) and O(N) radix sort for `F32` bands.
 #[allow(clippy::large_enum_variant)] // Inline 2 KiB U8 histogram avoids a heap alloc per band
 pub enum BandStatsAcc {
+    /// Frequency table for unsigned 8-bit samples.
     HistU8([u64; 256]),
+    /// Frequency table for unsigned 16-bit samples.
     HistU16(Vec<u64>),
+    /// Collected single-precision samples.
     Floats(Vec<f32>),
+    /// Collected double-precision samples.
     Floats64(Vec<f64>),
 }
 
@@ -278,6 +294,7 @@ impl std::fmt::Debug for BandStatsAcc {
 }
 
 impl BandStatsAcc {
+    /// Choose an accumulator that preserves the sample precision.
     pub fn for_sample_type(st: cogzilla_raster::SampleType, capacity_hint: usize) -> Self {
         match st {
             cogzilla_raster::SampleType::Uint1
@@ -551,6 +568,7 @@ impl BandStatsAcc {
         Ok(())
     }
 
+    /// Accumulate the Cartesian product of local column and row indices.
     pub fn push_tile_coords(
         &mut self,
         data: &cogzilla_raster::BandData,
@@ -580,20 +598,33 @@ impl BandStatsAcc {
     }
 }
 
-/// Optional statistics customization matching TiTiler's `/statistics` query parameters.
+/// Statistics and raster sampling options. For an in-memory band, start with
+/// [`StatsOptions::default`] and set only the desired percentiles or histogram options.
 #[derive(Debug, Clone)]
 pub struct StatsOptions {
+    /// Requested percentiles on the `0.0..=100.0` percentage scale (default `[2.0, 98.0]`).
     pub percentiles: Vec<f64>,
+    /// Number of equal-width numeric bins (default 10, clamped to 1 through 1000).
     pub histogram_bins: usize,
+    /// Explicit numeric bin edges, overriding the bin count and range.
     pub histogram_edges: Option<Vec<f64>>,
+    /// Lower and upper limits for equal-width bins. Defaults to the observed range.
     pub histogram_range: Option<(f64, f64)>,
+    /// Count occurrences of individual values instead of grouping them into numeric bins.
     pub categorical: bool,
+    /// Values to include in a categorical histogram, in output order.
     pub categories: Option<Vec<f64>>,
+    /// One-based band indices for dataset reads.
     pub bidx: Option<Vec<u16>>,
+    /// Named expressions to evaluate on dataset bands before computing statistics.
     pub expressions: Option<Vec<(String, cogzilla_kernel::ExprProgram)>>,
+    /// Requested sampling width in pixels for dataset reads.
     pub width: Option<u32>,
+    /// Requested sampling height in pixels for dataset reads.
     pub height: Option<u32>,
+    /// Whether the caller supplied a maximum preview size for dataset sampling.
     pub max_size_explicit: bool,
+    /// Weight zonal statistics by covered area.
     pub area_weighted: bool,
     /// The type numpy builds the histogram's bin edges in, for paths that only see `f32` values;
     /// `None` infers it from the values (see [`HistDtype::infer`]).
@@ -673,8 +704,8 @@ fn finalize_dense_acc(
     denom_pixels: usize,
     description: &str,
     opts: &StatsOptions,
-) -> serde_json::Value {
-    acc.finalize(&BandStatsFinalize {
+) -> BandStats {
+    acc.finalize_typed(&BandStatsFinalize {
         denom_pixels,
         unscale: false,
         scale: 1.0,
@@ -692,6 +723,21 @@ pub fn compute_f32_band_stats(
     description: &str,
     opts: &StatsOptions,
 ) -> serde_json::Value {
+    compute_f32_band_stats_typed(pixels, description, opts).to_json()
+}
+
+/// Summarize one dense band, counting all non-finite samples as masked.
+///
+/// ```
+/// use cogzilla_zonal::{compute_f32_band_stats_typed, StatsOptions};
+/// let stats = compute_f32_band_stats_typed(&[1.0, f32::NAN, 3.0], "red", &StatsOptions::default());
+/// assert_eq!(stats.mean, Some(2.0));
+/// ```
+pub fn compute_f32_band_stats_typed(
+    pixels: &[f32],
+    description: &str,
+    opts: &StatsOptions,
+) -> BandStats {
     let valid: Vec<f32> = pixels.iter().copied().filter(|v| v.is_finite()).collect();
     finalize_dense_acc(BandStatsAcc::Floats(valid), pixels.len(), description, opts)
 }
@@ -704,13 +750,15 @@ pub fn compute_f64_band_stats(
     opts: &StatsOptions,
 ) -> serde_json::Value {
     let valid: Vec<f64> = pixels.iter().copied().filter(|v| v.is_finite()).collect();
-    finalize_dense_acc(BandStatsAcc::Floats64(valid), pixels.len(), description, opts)
+    finalize_dense_acc(BandStatsAcc::Floats64(valid), pixels.len(), description, opts).to_json()
 }
 
 /// Scalar band-statistic value preserving native `f32` vs `f64` JSON formatting.
 #[derive(Debug, Clone, Copy)]
 pub enum StatScalar {
+    /// Single-precision sample.
     F32(f32),
+    /// Double-precision sample.
     F64(f64),
 }
 
@@ -738,7 +786,9 @@ impl StatScalar {
 /// Count or pixel-total field: exact integer on regular raster stats, coverage float on zonal stats.
 #[derive(Debug, Clone, Copy)]
 pub enum StatCount {
+    /// Exact count of pixels or distinct values.
     Int(usize),
+    /// Fractional count for coverage-weighted statistics.
     Float(f64),
 }
 
@@ -754,8 +804,11 @@ impl StatCount {
 /// Band histogram payload for [`BandStats`].
 #[derive(Debug, Clone)]
 pub enum BandHistogram {
+    /// Integer bin counts and their numeric edges.
     NumericInt(Vec<u64>, Vec<f64>),
+    /// Coverage-weighted bin totals and their numeric edges.
     NumericFloat(Vec<f64>, Vec<f64>),
+    /// Category counts and labels in their serialized representation.
     Categorical(serde_json::Value),
     /// The requested numeric bins cannot be represented at the selected precision.
     Error(String),
@@ -789,31 +842,57 @@ impl BandHistogram {
 /// and serialised through a single [`BandStats::to_json`] implementation.
 #[derive(Debug, Clone)]
 pub struct BandStats {
+    /// Smallest valid sample.
     pub min: Option<StatScalar>,
+    /// Largest valid sample.
     pub max: Option<StatScalar>,
+    /// Mean of valid samples.
     pub mean: Option<f64>,
+    /// Valid sample count or summed coverage weight.
     pub count: StatCount,
+    /// Sum of valid sample values, weighted for zonal statistics.
     pub sum: f64,
+    /// Population standard deviation.
     pub std: Option<f64>,
+    /// Median valid value.
     pub median: Option<StatScalar>,
+    /// Most frequent valid value.
     pub majority: Option<StatScalar>,
+    /// Least frequent observed value.
     pub minority: Option<StatScalar>,
+    /// Number of distinct valid values.
     pub unique: StatCount,
+    /// Percentage of valid pixels on the `0.0..=100.0` scale (TiTiler `valid_percent` wire field).
+    /// Use [`Self::valid_fraction`] for the normalized `[0.0, 1.0]` fraction.
     pub valid_percent: f64,
+    /// Masked pixel count or equivalent coverage.
     pub masked_pixels: StatCount,
+    /// Valid pixel count or equivalent coverage.
     pub valid_pixels: StatCount,
+    /// Requested percentages paired with their quantiles.
     pub percentiles: Vec<(f64, Option<StatScalar>)>,
+    /// Histogram counts and bin edges or category labels.
     pub histogram: BandHistogram,
+    /// Per-category counts when categorical output is enabled.
     pub categories: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Per-category covered areas when available.
     pub category_areas: Option<serde_json::Map<String, serde_json::Value>>,
     /// `None` omits the key (non-zonal); `Some(None)` emits `"area": null` (Point/Line);
     /// `Some(Some(m2))` emits `"area": m2` (Polygon).
     pub area: Option<Option<f64>>,
+    /// Length of a sampled line in meters, when available.
     pub length: Option<f64>,
+    /// Band description supplied by the caller.
     pub description: Option<String>,
 }
 
 impl BandStats {
+    /// Fraction of valid pixels normalized to `[0.0, 1.0]` (`valid_percent / 100.0`, clamped).
+    #[inline]
+    pub fn valid_fraction(&self) -> f64 {
+        (self.valid_percent / 100.0).clamp(0.0, 1.0)
+    }
+
     /// Construct an empty (all-masked / zero-valid-pixel) band statistics struct.
     pub fn empty(
         masked_pixels: StatCount,
@@ -902,28 +981,38 @@ impl BandStats {
 /// Parameters for [`BandStatsAcc::finalize`].
 #[derive(Debug)]
 pub struct BandStatsFinalize<'a> {
+    /// Total sampled pixels, including masked pixels, for the validity percentage.
     pub denom_pixels: usize,
+    /// Apply scale and offset to stored histogram values.
     pub unscale: bool,
+    /// Multiplicative scale factor for stored values.
     pub scale: f64,
+    /// Additive offset after scaling.
     pub offset: f64,
+    /// Stored histogram value to exclude.
     pub nodata_override: Option<f64>,
+    /// Description included with the band results.
     pub description: &'a str,
+    /// Percentile, histogram and category options.
     pub opts: &'a StatsOptions,
+    /// Precision used to compute numeric bin edges.
     pub dtype: Option<HistDtype>,
 }
 
-/// The rank rio-tiler takes a quantile `q` (0 to 1) at among `n` sorted values: with every
-/// pixel's weight 1, `numpy.searchsorted(cumsum, q * n)` is the first value whose count reaches
-/// `q * n`, so an even count's median is the lower of its two middle values.
+/// Zero-based rank of a quantile fraction (0 to 1 inclusive) among `n` sorted values.
+/// With unit pixel weights, rio-tiler selects the first value whose cumulative count
+/// reaches `quantile_fraction * n`. An even count's median is the lower middle value.
 ///
 /// See [`quantile_linear_type7`] for the full table of quantile rules used across the workspace.
-pub fn quantile_rank(n: usize, q: f64) -> usize {
-    let target = q * n as f64;
+pub fn quantile_rank(n: usize, quantile_fraction: f64) -> usize {
+    let target = quantile_fraction * n as f64;
     (target.ceil() as usize).saturating_sub(1).min(n.saturating_sub(1))
 }
 
 /// Linear-interpolated quantile (NumPy default / Hyndman-Fan type 7) on a sorted non-empty
 /// slice of finite values, with probability `p` clamped to `[0.0, 1.0]`.
+///
+/// For 0–100 percentage inputs, use [`cogzilla_raster::quantile_linear_type7_percent`].
 ///
 /// # Quantile rules across the workspace
 ///
@@ -1099,6 +1188,7 @@ pub fn compute_weighted_step_band_stats(
     stats
 }
 
+/// Format a requested percentile as a statistics object key.
 pub fn percentile_key(p: f64) -> String {
     if p.fract() == 0.0 {
         format!("percentile_{}", p as i64)
@@ -1107,6 +1197,7 @@ pub fn percentile_key(p: f64) -> String {
     }
 }
 
+/// Format a numeric category as a statistics object key.
 pub fn format_category_key(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
@@ -1122,6 +1213,7 @@ fn matches_category_filter(v: f64, filter: &Option<Vec<f64>>) -> bool {
     }
 }
 
+/// Serialize an empty band with the requested percentile and histogram layout.
 pub fn empty_band_stats_json(
     masked_px: usize,
     description: &str,
@@ -1149,7 +1241,7 @@ struct HistFinalizeParams<'a> {
 }
 
 impl BandStatsAcc {
-    fn finalize_hist_with_opts(hist: &[u64], params: HistFinalizeParams<'_>) -> serde_json::Value {
+    fn finalize_hist_with_opts(hist: &[u64], params: HistFinalizeParams<'_>) -> BandStats {
         let HistFinalizeParams {
             denom_pixels,
             unscale,
@@ -1167,7 +1259,7 @@ impl BandStatsAcc {
             0.0
         };
         if valid_px == 0 {
-            return empty_band_stats_json(masked_px, description, opts, dtype);
+            return BandStats::empty(StatCount::Int(masked_px), Some(description.to_owned()), opts, dtype);
         }
         let reverse = unscale && scale < 0.0;
         let to_val = |k: usize| -> f64 {
@@ -1317,7 +1409,6 @@ impl BandStatsAcc {
             length: None,
             description: Some(description.to_string()),
         }
-        .to_json()
     }
 
     fn finalize_sorted<T>(
@@ -1327,7 +1418,7 @@ impl BandStatsAcc {
         opts: &StatsOptions,
         dtype: HistDtype,
         sort_vals: impl FnOnce(&mut [T]),
-    ) -> serde_json::Value
+    ) -> BandStats
     where
         T: Copy + PartialEq + Into<f64> + Into<StatScalar>,
         f64: From<T>,
@@ -1340,7 +1431,7 @@ impl BandStatsAcc {
             0.0
         };
         if valid_px == 0 {
-            return empty_band_stats_json(masked_px, description, opts, dtype);
+            return BandStats::empty(StatCount::Int(masked_px), Some(description.to_owned()), opts, dtype);
         }
         sort_vals(&mut vals);
         let min = vals[0];
@@ -1531,7 +1622,6 @@ impl BandStatsAcc {
             length: None,
             description: Some(description.to_string()),
         }
-        .to_json()
     }
 
     /// The band's statistics. `dtype` is the type numpy would build the histogram's edges in;
@@ -1540,6 +1630,11 @@ impl BandStatsAcc {
     // Runs once per band: keep it out of the caller that holds the per-tile accumulation loops.
     #[inline(never)]
     pub fn finalize(self, params: &BandStatsFinalize<'_>) -> serde_json::Value {
+        self.finalize_typed(params).to_json()
+    }
+
+    /// Finish accumulation and return the statistics for this band.
+    pub fn finalize_typed(self, params: &BandStatsFinalize<'_>) -> BandStats {
         let BandStatsFinalize {
             denom_pixels,
             unscale,

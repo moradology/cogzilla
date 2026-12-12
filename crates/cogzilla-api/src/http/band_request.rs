@@ -20,7 +20,11 @@ pub(super) fn to_style_inputs(pq: &ParsedQuery) -> core_style::StyleInputs<'_> {
         bidx: &pq.bidx,
         expr_raw: pq.expr_raw.as_deref(),
         expr_op_budget: pq.expr_op_budget,
-        algorithm: pq.algorithm.as_deref(),
+        algorithm: if pq.registered_algorithm.is_some() {
+            None
+        } else {
+            pq.algorithm.as_deref()
+        },
         algorithm_params: pq.algorithm_params.as_ref(),
         cast_dtype: pq.cast_dtype.as_deref(),
         threshold: pq.threshold,
@@ -31,7 +35,7 @@ pub(super) fn to_style_inputs(pq: &ParsedQuery) -> core_style::StyleInputs<'_> {
         colormap: pq.colormap,
         colormap_explicit: pq.colormap_explicit,
         colormap_name_set: pq.colormap_name_set,
-        has_custom_colormap: pq.custom_colormap_json.is_some(),
+        has_custom_colormap: pq.custom_colormap_json.is_some() || pq.registered_colormap.is_some(),
         rescale_vals: pq.numeric_rescale_pairs().map_err(std::borrow::Cow::Borrowed),
         has_any_rescale: !pq.rescale.is_empty(),
         dem_params: cogzilla_tiler::algorithms::DemParams {

@@ -66,6 +66,12 @@ pub enum AlgorithmId {
     RefinedLee,
     LuptonRgb,
     Pansharpen,
+    Divergence,
+    Vorticity,
+    ShearStrain,
+    WindPng,
+    WindBarbs,
+    Quiver,
 }
 
 impl AlgorithmId {
@@ -75,6 +81,20 @@ impl AlgorithmId {
             .iter()
             .find(|def| def.id == self)
             .map_or("", |def| def.name)
+    }
+
+    /// The two-band `(U, V)` kernel behind a vector-field algorithm.
+    pub const fn vector_algorithm(self) -> Option<cogzilla_kernel::VectorAlgorithm> {
+        use cogzilla_kernel::VectorAlgorithm as V;
+        match self {
+            Self::Divergence => Some(V::Divergence),
+            Self::Vorticity => Some(V::Vorticity),
+            Self::ShearStrain => Some(V::ShearStrain),
+            Self::WindPng => Some(V::WindPng),
+            Self::WindBarbs => Some(V::WindBarbs),
+            Self::Quiver => Some(V::Quiver),
+            _ => None,
+        }
     }
 
     /// Convert a speckle [`AlgorithmId`] (`Lee`, `GammaMap`, `RefinedLee`) into [`cogzilla_raster::SpeckleAlgorithm`].
@@ -114,13 +134,15 @@ impl std::str::FromStr for AlgorithmId {
 }
 
 /// Dispatch family for an algorithm: neighbourhood/terrain DEM kernel, spatial windowed
-/// filter (e.g. SAR speckle), per-pixel band math, or vector extraction.
+/// filter (e.g. SAR speckle), per-pixel band math, vector extraction, or two-band `(U, V)`
+/// vector-field kinematics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlgorithmKind {
     Dem,
     Windowed,
     BandMath,
     Vector,
+    VectorField,
 }
 
 /// How an algorithm parameter is typed for pydantic-lax validation and `/algorithms/{id}` JSON schema.
@@ -329,9 +351,9 @@ impl AlgorithmDef {
         matches!(self.out_bands, Some(3)) && matches!(self.out_dtype, OutputDtype::Fixed(SampleType::Uint8))
     }
 
-    /// True for visual cartographic RGB composites whose outputs are not quantitative inputs for `/statistics`.
+    /// True for visual cartographic RGB composites and glyph overlays whose outputs are not quantitative inputs for `/statistics`.
     pub const fn is_visual_only(&self) -> bool {
-        matches!(self.id, AlgorithmId::ShadedRelief)
+        matches!(self.id, AlgorithmId::ShadedRelief | AlgorithmId::WindBarbs | AlgorithmId::Quiver)
     }
 
     /// True for terrain/DEM algorithms that do not support `rescale=auto` / percentile rescaling.
@@ -410,6 +432,11 @@ fn default_to_json(d: ParamDefault) -> Value {
         ParamDefault::Str(s) => Value::String(s.into()),
         ParamDefault::Null => Value::Null,
     }
+}
+
+/// The vector-field kernel `name` selects, if it is one.
+pub fn vector_field_algorithm(name: &str) -> Option<cogzilla_kernel::VectorAlgorithm> {
+    lookup_algorithm(name).and_then(|def| def.id.vector_algorithm())
 }
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).

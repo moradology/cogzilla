@@ -73,20 +73,18 @@ from oracle_lib import (
     compare_geotiffs,
     compare_images,
     compare_npy,
+    ensure_dtype_fixtures,
     first_json_diff,
     geometry_stats_checks,
     lonlat_to_tile,
+    pick_distinct_ports,
+    pick_free_port,
     read_with_validity_band,
     require_nonzero_cases,
     same_place,
+    verify_gpu_dispatches,
     wait_ready,
 )
-
-
-def pick_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def q(path: Path) -> str:
@@ -3147,7 +3145,7 @@ def start_cogzilla(bin_path: Path, port: int, cpu_only: bool) -> subprocess.Pope
     env.setdefault("COGZILLA_TRUST_PROXY_HEADERS", "true")
     if cpu_only:
         env["COGZILLA_GPU_POLICY"] = "never"
-    else:
+    elif env.get("COGZILLA_GPU_POLICY", "").lower() == "never":
         env.pop("COGZILLA_GPU_POLICY", None)
     return subprocess.Popen(
         [str(bin_path), "--bind", f"127.0.0.1:{port}", "--cache-mb", "256"],
@@ -10736,6 +10734,7 @@ def main() -> int:
                 tiled=True, blockxsize=256, blockysize=256,
             ) as dst:
                 dst.write(g360_data, 1)
+        ensure_dtype_fixtures(DTYPES)
         s = build_synthetic_fixtures(tmp_dir / "synth")
         tt_app = tmp_dir / "_tt_app.py"
         tt_app.write_text(
@@ -10762,8 +10761,11 @@ def main() -> int:
             "app.include_router(AlgorithmFactory().router)\n"
         )
 
-        port_cw = pick_free_port()
-        port_tt = pick_free_port()
+        if args.check_cpu_vs_gpu:
+            port_cw, port_tt, port_gpu = pick_distinct_ports(3)
+        else:
+            port_cw, port_tt = pick_distinct_ports(2)
+            port_gpu = None
         procs: list[subprocess.Popen] = []
 
         try:
@@ -10773,9 +10775,8 @@ def main() -> int:
             cw_proc = start_cogzilla(bin_path, port_cw, cpu_only=primary_cpu_only)
             procs.append(cw_proc)
 
-            port_gpu = None
-            if args.check_cpu_vs_gpu:
-                port_gpu = pick_free_port()
+            gpu_proc: subprocess.Popen | None = None
+            if port_gpu is not None:
                 gpu_proc = start_cogzilla(bin_path, port_gpu, cpu_only=False)
                 procs.append(gpu_proc)
 
@@ -10791,10 +10792,10 @@ def main() -> int:
             )
             procs.append(tt_proc)
 
-            wait_ready(f"http://127.0.0.1:{port_cw}/healthz")
-            wait_ready(f"http://127.0.0.1:{port_tt}/openapi.json")
+            wait_ready(f"http://127.0.0.1:{port_cw}/healthz", proc=cw_proc)
+            wait_ready(f"http://127.0.0.1:{port_tt}/openapi.json", proc=tt_proc)
             if port_gpu is not None:
-                wait_ready(f"http://127.0.0.1:{port_gpu}/healthz")
+                wait_ready(f"http://127.0.0.1:{port_gpu}/healthz", proc=gpu_proc)
             for p in procs:
                 assert p.poll() is None, "child server exited early"
 
@@ -13297,6 +13298,12 @@ def main() -> int:
                     print(f"{'PASS' if ok_w else 'FAIL'} | {lb_wmts:54s} | {det_w}")
 
             total_checks = len(cases) + w7_ran + w8_ran + w14_ran + w15_ran + w17_ran + w26_ran + w28_ran + w29_ran + w30_ran + w110_ran + w111_ran + w112_ran + w113_ran + w18_extra
+
+            if args.check_cpu_vs_gpu and gpu_base is not None:
+                gpu_disp_ok, gpu_disp_msg = verify_gpu_dispatches(gpu_base)
+                print(f"\n[{'PASS' if gpu_disp_ok else 'FAIL'}] GPU dispatch check: {gpu_disp_msg}")
+                if not gpu_disp_ok:
+                    gpu_diffs.append({"label": "GPU-vs-CPU dispatch verification", "detail": gpu_disp_msg})
 
             if gpu_diffs:
                 print("\nCPU-vs-GPU differences:")

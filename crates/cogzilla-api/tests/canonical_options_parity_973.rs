@@ -293,6 +293,10 @@ fn canonical_output_format_and_tiler_output_format_roundtrip_and_rejections() {
         OutputFormat::Png,
         OutputFormat::Webp { quality: Some(82.0) },
         OutputFormat::Jpeg { quality: 85 },
+        #[cfg(feature = "avif-encode")]
+        OutputFormat::Avif { quality: 65, speed: 8 },
+        #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+        OutputFormat::jxl(None, true),
         OutputFormat::RawF32,
         OutputFormat::RawF64,
         OutputFormat::Npy,
@@ -305,6 +309,8 @@ fn canonical_output_format_and_tiler_output_format_roundtrip_and_rejections() {
             OutputFormat::Png => "png",
             OutputFormat::Webp { .. } => "webp",
             OutputFormat::Jpeg { .. } => "jpeg",
+            OutputFormat::Avif { .. } => "avif",
+            OutputFormat::Jxl { .. } => "jxl",
             OutputFormat::RawF32 => "raw_f32",
             OutputFormat::RawF64 => "raw_f64",
             OutputFormat::Npy => "npy",
@@ -923,5 +929,120 @@ async fn http_pixel_selection_accepts_all_canonical_names_and_aliases_and_reject
         );
         let (status, _) = get_status_and_ct(&api, &uri).await;
         assert_client_error(status, &format!("pixel_selection={invalid}"));
+    }
+}
+
+// ============================================================================
+// 3. Per-surface canonical option-name parity table (#973)
+// ============================================================================
+
+#[tokio::test]
+async fn http_canonical_option_names_table_parity_973() {
+    use cogzilla_tiler::CANONICAL_OPTION_NAMES;
+    use std::collections::HashSet;
+
+    assert!(
+        !CANONICAL_OPTION_NAMES.is_empty(),
+        "CANONICAL_OPTION_NAMES must not be empty"
+    );
+    let mut seen_concepts = HashSet::new();
+    let mut seen_canonicals = HashSet::new();
+    for spec in CANONICAL_OPTION_NAMES {
+        assert!(
+            seen_concepts.insert(spec.concept),
+            "duplicate concept '{}' in CANONICAL_OPTION_NAMES",
+            spec.concept
+        );
+        assert!(
+            seen_canonicals.insert(spec.canonical),
+            "duplicate canonical name '{}' in CANONICAL_OPTION_NAMES",
+            spec.canonical
+        );
+    }
+
+    let fixture = TempGeoTiff::create_uint8_wgs84();
+    let url = fixture.url();
+    let api = test_api_with_mosaic(&url);
+
+    for spec in CANONICAL_OPTION_NAMES {
+        match spec.concept {
+            "bands" => {
+                assert_eq!(spec.canonical, "bidx");
+                for key in [spec.canonical, "indexes"] {
+                    let uri = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}=1");
+                    let (status, _) = get_status_and_ct(&api, &uri).await;
+                    assert_eq!(status, StatusCode::OK, "HTTP bands key '{key}' failed");
+                }
+            }
+            "resampling" => {
+                assert_eq!(spec.canonical, "resampling");
+                for key in [spec.canonical, "resample"] {
+                    let uri = format!(
+                        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}=bilinear"
+                    );
+                    let (status, _) = get_status_and_ct(&api, &uri).await;
+                    assert_eq!(status, StatusCode::OK, "HTTP resampling key '{key}' failed");
+                }
+                // HTTP distinguishes read/overview `resampling` from warp-stage `reproject`,
+                // so both may be supplied together with different values without conflict.
+                let combined_uri = format!(
+                    "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{}=bilinear&reproject=cubic",
+                    spec.canonical
+                );
+                let (status, _) = get_status_and_ct(&api, &combined_uri).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "HTTP should accept distinct resampling and reproject values together"
+                );
+            }
+            "colormap" => {
+                assert_eq!(spec.canonical, "colormap_name");
+                for key in [spec.canonical, "colormap"] {
+                    let uri = format!(
+                        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}=viridis"
+                    );
+                    let (status, _) = get_status_and_ct(&api, &uri).await;
+                    assert_eq!(status, StatusCode::OK, "HTTP colormap key '{key}' failed");
+                }
+            }
+            "rescale" => {
+                assert_eq!(spec.canonical, "rescale");
+                let uri = format!(
+                    "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{}=0,255",
+                    spec.canonical
+                );
+                let (status, _) = get_status_and_ct(&api, &uri).await;
+                assert_eq!(status, StatusCode::OK, "HTTP rescale key failed");
+            }
+            "nodata" => {
+                assert_eq!(spec.canonical, "nodata");
+                let uri = format!(
+                    "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{}=0",
+                    spec.canonical
+                );
+                let (status, _) = get_status_and_ct(&api, &uri).await;
+                assert_eq!(status, StatusCode::OK, "HTTP nodata key failed");
+            }
+            "return_mask" => {
+                assert_eq!(spec.canonical, "return_mask");
+                let uri = format!(
+                    "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{}=false",
+                    spec.canonical
+                );
+                let (status, _) = get_status_and_ct(&api, &uri).await;
+                assert_eq!(status, StatusCode::OK, "HTTP return_mask key failed");
+            }
+            "scan_limit" => {
+                assert_eq!(spec.canonical, "scan_limit");
+                let uri = format!(
+                    "/mosaic/parity/tiles/WebMercatorQuad/0/0/0.png?{}=10",
+                    spec.canonical
+                );
+                let (status, _) = get_status_and_ct(&api, &uri).await;
+                assert_eq!(status, StatusCode::OK, "HTTP scan_limit key failed");
+            }
+            other => panic!("unhandled concept '{other}' in HTTP parity test"),
+        }
     }
 }

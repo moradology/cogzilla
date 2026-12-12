@@ -71,8 +71,10 @@ fn new_parsed_query() -> ParsedQuery {
         height: None, orientation_vertical: false, pixel_selection: Selection::First,
         quality_expr: None, use_epsg: false, percentiles: vec![], histogram_bins: None,
         histogram_range: None, categorical: false, categories: vec![],
-        area_weighted: true, webp_quality: None, jpeg_quality: 85, expr_raw: None, nodata: None, nodata_i64: None, nodata_u64: None,
-        unscale: false, strict: false, return_mask: super::spec::DEFAULT_RETURN_MASK, return_geometry: true, zones_url: None,
+        area_weighted: true, webp_quality: None, jpeg_quality: 85,
+        jxl_quality: None, quality_lossless: false, negotiation: crate::http::accept::Negotiation::Off,
+        expr_raw: None, nodata: None, nodata_i64: None, nodata_u64: None,
+        unscale: false, vertical_datum: None, strict: false, return_mask: super::spec::DEFAULT_RETURN_MASK, return_geometry: true, zones_url: None,
         id_field: None, columns: None, shape_mask: true, buffer: 0.0, alg_buffer: None,
         coord_crs_3857: false, coord_crs: None, coord_crs_epsg: None, dst_crs: None,
         bounds_crs: None, bbox_crs: None, bbox_param: None, format_param: None, output_dtype: None, minzoom: None,
@@ -93,7 +95,10 @@ fn new_parsed_query() -> ParsedQuery {
         complex_mode: None, complex_mode_error: None, contour_increment_f64: None,
         contour_minz_f64: None, contour_maxz_f64: None, cast_dtype: None, algorithm_params: None,
         algorithm_error: None, algorithm_params_unread: None, colormap_explicit: false,
-        colormap_name_set: false, colormap_type_linear: false, max_size_zero: false,
+        colormap_name_set: false, custom_colormap_name: None, registered_colormap: None,
+        registered_algorithm: None, colormap_type_linear: false, colormap_2d: None,
+        colormap_space: cogzilla_tiler::ColormapSpace::Srgb,
+        uv_frame: cogzilla_tiler::UvFrame::Auto, vector_field_route: false, max_size_zero: false,
         zarr_variable: None, zarr_group: None, zarr_sel: vec![], zarr_decode_times: true,
         rpc_override: None, rpc_height: None, dem_url: None, rpc_height_offset: 0.0,
         datetime: None, collections: vec![], filter: None, filter_lang: None, scan_limit: None,
@@ -113,17 +118,19 @@ fn apply_algorithm_params_obj(
     bad: &mut impl FnMut(&str),
 ) {
     let number = |key: &str| algorithm_params::number(&obj, key).filter(|x| x.is_finite());
-    let int_in = |key: &str, lo: f64, hi: f64| {
-        number(key).filter(|x| x.fract() == 0.0 && (lo..=hi).contains(x))
-    };
+    let int_in = |key, lo, hi| algorithm_params::int_in(&obj, key, lo, hi);
     if let Some(a) = number("azimuth") {
         pq.azimuth = (a as f32 - 90.0).rem_euclid(360.0);
         pq.azimuth_param = Some((a as f32).rem_euclid(360.0));
     }
-    if let Some(a) = number("angle_altitude").or_else(|| number("altitude")).or_else(|| number("angle")) {
+    let altitude_key = match pq.algorithm.as_deref().and_then(cogzilla_tiler::algorithms::lookup_algorithm) {
+        Some(def) if def.params.iter().any(|p| p.name == "altitude") => "altitude",
+        _ => "angle_altitude",
+    };
+    if let Some(a) = number(altitude_key) {
         pq.altitude = Some((a as f32).clamp(-90.0, 90.0));
     }
-    if let Some(z) = number("z_exaggeration").or_else(|| number("z_factor")).or_else(|| number("zfactor")) {
+    if let Some(z) = number("z_exaggeration") {
         pq.z_factor = (z as f32).max(1e-6);
     }
     if let Some(t) = number("threshold") { pq.threshold = t as f32; }
@@ -151,10 +158,10 @@ fn apply_algorithm_params_obj(
     }
     if let Some(b) = number("blend_intensity") { pq.blend_intensity = (b as f32).clamp(0.0, 1.0); }
     if let Some(m) = algorithm_params::boolean(&obj, "multidirectional") { pq.multidirectional = m; }
-    if let Some(w) = int_in("window", 3.0, 15.0).filter(|w| (*w as i64) % 2 != 0) {
-        pq.speckle_window = w as u8;
+    if let Some(w) = int_in("window", 3, 15).filter(|w| *w % 2 != 0) {
+        pq.speckle_window = w;
     }
-    if let Some(l) = number("looks").or_else(|| number("enl")).filter(|l| (0.25..=256.0).contains(l)) {
+    if let Some(l) = number("looks").filter(|l| (0.25..=256.0).contains(l)) {
         pq.speckle_looks = l as f32;
     }
     if let Some(db) = algorithm_params::boolean(&obj, "to_db") { pq.speckle_to_db = db; }
@@ -162,16 +169,16 @@ fn apply_algorithm_params_obj(
         if let Some(kind) = cogzilla_tiler::CurvatureKind::from_str_opt(k) { pq.curvature_kind = kind; }
         if let Some(okind) = cogzilla_tiler::OpennessKind::from_str_opt(k) { pq.openness_kind = okind; }
     }
-    if let Some(r) = int_in("radius", 1.0, 64.0) { pq.radius = Some(r as u8); }
-    if let Some(rm) = number("radius_m").filter(|rm| (1.0..=100_000.0).contains(rm)) {
-        pq.tpi_radius_m = Some(rm as f32);
+    if let Some(r) = int_in("radius", 1, 64) { pq.radius = Some(r); }
+    if let Some(rm) = algorithm_params::radius_m(&obj) {
+        pq.tpi_radius_m = Some(rm);
     }
     if let Some(norm) = algorithm_params::boolean(&obj, "normalize") { pq.dem_normalize = norm; }
-    if let Some(d) = int_in("directions", 4.0, 32.0) { pq.directions = d as u8; }
+    if let Some(d) = int_in("directions", 4, 32) { pq.directions = d; }
     if let Some(p) = number("penumbra_deg").filter(|p| (0.0..=10.0).contains(p)) { pq.penumbra_deg = p as f32; }
     if let Some(cs) = algorithm_params::boolean(&obj, "cast_shadows") { pq.cast_shadows = cs; }
     if let Some(amb) = number("ambient_svf").filter(|a| (0.0..=1.0).contains(a)) { pq.ambient_svf = amb as f32; }
-    if let Some(sr) = int_in("shadow_radius", 8.0, 64.0) { pq.shadow_radius = sr as u8; }
+    if let Some(sr) = int_in("shadow_radius", 8, 64) { pq.shadow_radius = sr; }
     if let Some(h) = number("nodata_height").filter(|h| (-99_999.0..=99_999.0).contains(h)) {
         pq.nodata_height = Some(h as f32);
     }
@@ -255,8 +262,15 @@ fn parse_parts<'a>(
             parse_single_part(&key, value, pq, &mut errors, opts, None);
         }
     }
+    // Alias precedence follows the final algorithm even when its name follows its params.
+    let final_algorithm = pending.iter().rev().find_map(|(key, value)| {
+        if key == "algorithm" { *value } else { None }
+    });
     for (i, (key, value)) in pending.into_iter().enumerate() {
         let final_params = (Some(i) == last_algorithm_params).then_some(&mut outcome);
+        if final_params.is_some() && let Some(name) = final_algorithm {
+            pq.algorithm = Some(percent_decode(name).to_ascii_lowercase());
+        }
         parse_single_part(&key, value, pq, &mut errors, opts, final_params);
     }
     std::mem::take(&mut opts.colormap).apply(pq);

@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn stable_spectral_indices_in_presets_and_bytecode() {
     let unit = 2.0_f32.powi(126);
@@ -72,6 +73,7 @@ fn spectral_expr_aliases_case_insensitive_and_rescale() {
     assert!(SpectralExpr::from_str_opt("unknown_preset_name").is_none());
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn spectral_expr_to_ops_matches_eval() {
     use crate::expr_vm::ExprProgram;
@@ -141,6 +143,7 @@ fn eval_slice_short_input_returns_nan_without_panicking() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn spectral_expr_signed_boundary_and_nan_mask_parity() {
     use crate::expr_vm::{DIV_EPSILON, ExprProgram};

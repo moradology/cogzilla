@@ -15,6 +15,7 @@ fn make_matrix(rows: Vec<Vec<f64>>, n_bands: usize, in_bounds: usize) -> Sampled
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn apply_batch_expression_evaluates_arithmetic_spectral_presets_and_nodata() {
     let mat = make_matrix(vec![vec![0.8, 0.2], vec![f64::NAN, 0.5]], 2, 2);

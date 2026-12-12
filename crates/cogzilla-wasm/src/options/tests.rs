@@ -247,6 +247,7 @@ fn metadata_and_stats_serde_round_trip() {
             dtype: "float32".into(),
             time_steps: 24,
             selected_time_idx: 23,
+            selection: std::collections::BTreeMap::new(),
         };
         let zarr_json = serde_json::to_string(&zarr).unwrap();
         assert_eq!(serde_json::from_str::<ZarrMetadata>(&zarr_json).unwrap(), zarr);
@@ -411,14 +412,25 @@ fn split_zarr_sel_shorthands_separates_latest_first_and_explicit_entries() {
         "time=nearest::2026-01-01".to_string(),
         "ensemble=LATEST".to_string(),
         "level=first".to_string(),
+        "member=index::3".to_string(),
+        "step=index:0".to_string(),
+        "tag=exact::latest".to_string(),
         "bare_token".to_string(),
     ];
     let parsed = split_zarr_sel_shorthands(&input);
     assert_eq!(parsed.latest_dims, vec!["init_time", "ensemble"]);
     assert_eq!(parsed.first_dims, vec!["lead_time", "level"]);
     assert_eq!(
+        parsed.index_pins,
+        vec![("member".to_string(), 3), ("step".to_string(), 0)]
+    );
+    assert_eq!(
         parsed.explicit_sel,
-        vec!["time=nearest::2026-01-01", "bare_token"]
+        vec![
+            "time=nearest::2026-01-01",
+            "tag=exact::latest",
+            "bare_token"
+        ]
     );
 }
 
@@ -870,6 +882,153 @@ fn nodata_accepts_numbers_special_float_strings_and_null_and_rejects_invalid() {
         assert!(
             serde_json::from_str::<ZarrRenderOptions>(bad_json).is_err(),
             "expected error for Zarr {bad_json}"
+        );
+    }
+}
+
+#[test]
+fn wasm_canonical_option_names_table_parity_973() {
+    use cogzilla_tiler::CANONICAL_OPTION_NAMES;
+
+    for spec in CANONICAL_OPTION_NAMES {
+        match spec.concept {
+            "bands" => {
+                assert_eq!(spec.canonical, "bidx");
+                // Canonical `bidx` (scalar + array) and deprecated alias `bands`.
+                let single: RenderOptions =
+                    serde_json::from_str(&format!(r#"{{"{}":2}}"#, spec.canonical)).unwrap();
+                assert_eq!(single.bidx, Some(BandIndexInput::Single(2)));
+                let multi: RenderOptions =
+                    serde_json::from_str(&format!(r#"{{"{}":[4,3,2]}}"#, spec.canonical)).unwrap();
+                assert_eq!(multi.bidx, Some(BandIndexInput::Multiple(vec![4, 3, 2])));
+                let legacy: RenderOptions = serde_json::from_str(r#"{"bands":[4,3,2]}"#).unwrap();
+                assert_eq!(legacy.bidx, Some(BandIndexInput::Multiple(vec![4, 3, 2])));
+            }
+            "resampling" => {
+                assert_eq!(spec.canonical, "resampling");
+                for key in [spec.canonical, "reproject", "resample"] {
+                    let opts: RenderOptions =
+                        serde_json::from_str(&format!(r#"{{"{key}":"cubic"}}"#)).unwrap();
+                    assert_eq!(opts.reproject.as_deref(), Some("cubic"), "COG key {key}");
+                    #[cfg(feature = "zarr")]
+                    {
+                        let zopts: ZarrRenderOptions = serde_json::from_str(&format!(
+                            r#"{{"variable":"t2m","{key}":"cubic"}}"#
+                        ))
+                        .unwrap();
+                        assert_eq!(zopts.reproject.as_deref(), Some("cubic"), "Zarr key {key}");
+                    }
+                }
+            }
+            "colormap" => {
+                assert_eq!(spec.canonical, "colormap_name");
+                for key in [spec.canonical, "colormap"] {
+                    let opts: RenderOptions =
+                        serde_json::from_str(&format!(r#"{{"{key}":"viridis"}}"#)).unwrap();
+                    assert_eq!(opts.colormap_name.as_deref(), Some("viridis"), "COG key {key}");
+                    #[cfg(feature = "zarr")]
+                    {
+                        let zopts: ZarrRenderOptions = serde_json::from_str(&format!(
+                            r#"{{"variable":"t2m","{key}":"viridis"}}"#
+                        ))
+                        .unwrap();
+                        assert_eq!(
+                            zopts.colormap_name.as_deref(),
+                            Some("viridis"),
+                            "Zarr key {key}"
+                        );
+                    }
+                }
+            }
+            "rescale" => {
+                assert_eq!(spec.canonical, "rescale");
+                let opts: RenderOptions =
+                    serde_json::from_str(&format!(r#"{{"{}":[0.0,255.0]}}"#, spec.canonical))
+                        .unwrap();
+                assert_eq!(opts.rescale, Some([0.0, 255.0]));
+                #[cfg(feature = "zarr")]
+                {
+                    let zopts: ZarrRenderOptions = serde_json::from_str(&format!(
+                        r#"{{"variable":"t2m","{}":[0.0,255.0]}}"#,
+                        spec.canonical
+                    ))
+                    .unwrap();
+                    assert_eq!(zopts.rescale, Some([0.0, 255.0]));
+                }
+            }
+            "nodata" => {
+                assert_eq!(spec.canonical, "nodata");
+                let opts: RenderOptions =
+                    serde_json::from_str(&format!(r#"{{"{}":-9999}}"#, spec.canonical)).unwrap();
+                assert_eq!(opts.nodata, Some(-9999.0));
+                #[cfg(feature = "zarr")]
+                {
+                    let zopts: ZarrRenderOptions = serde_json::from_str(&format!(
+                        r#"{{"variable":"t2m","{}":-9999}}"#,
+                        spec.canonical
+                    ))
+                    .unwrap();
+                    assert_eq!(zopts.nodata, Some(-9999.0));
+                }
+            }
+            "return_mask" => {
+                assert_eq!(spec.canonical, "return_mask");
+                #[cfg(feature = "export-cog")]
+                for key in [spec.canonical, "include_mask"] {
+                    let req: crate::export::CogExportRequest = serde_json::from_str(&format!(
+                        r#"{{"bounds":[0,0,1,1],"width":16,"height":16,"{key}":false}}"#
+                    ))
+                    .unwrap();
+                    assert_eq!(req.include_mask, Some(false), "export key {key}");
+                }
+            }
+            "scan_limit" => {
+                // Single-tile WASM surface has no catalog scan_limit concept.
+            }
+            other => panic!("unhandled concept '{other}' in WASM parity test"),
+        }
+    }
+}
+
+#[cfg(feature = "vector")]
+#[test]
+fn terrain_options_decode_strictly_and_preserve_band_for_validation() {
+    let opts: TerrainTileOptions =
+        serde_json::from_str(r#"{"grid_size":129,"mesh_error":4,"bidx":0}"#).unwrap();
+    assert_eq!(
+        (opts.grid_size, opts.mesh_error, opts.bidx),
+        (Some(129), Some(4.0), Some(0))
+    );
+    assert!(
+        serde_json::from_str::<TerrainTileOptions>(r#"{"typo":4}"#)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown field")
+    );
+}
+
+#[cfg(feature = "vector")]
+#[test]
+fn viewshed_options_decode_aliases_and_require_observer() {
+    for key in ["radius", "radius_m", "max_distance"] {
+        let opts: ViewshedOptions = serde_json::from_value(serde_json::json!({
+            "lon":-121.76, "lat":46.85, key:18000, "bidx":0
+        }))
+        .unwrap();
+        assert_eq!((opts.radius, opts.bidx), (18000.0, Some(0)));
+    }
+    for (json, message) in [
+        (r#"{"lat":0,"radius":100}"#, "missing field `lon`"),
+        (
+            r#"{"lon":0,"lat":0,"radius":100,"typo":1}"#,
+            "unknown field",
+        ),
+    ] {
+        assert!(
+            serde_json::from_str::<ViewshedOptions>(json)
+                .unwrap_err()
+                .to_string()
+                .contains(message)
         );
     }
 }

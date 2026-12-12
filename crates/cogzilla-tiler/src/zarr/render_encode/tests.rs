@@ -111,6 +111,7 @@ fn zarr_exact_int64_dtype_covers_all_guards() {
             custom_cmap: Some(cogzilla_kernel::CustomColormap::Linear {
                 stops: vec![(0.0, [0, 0, 0, 255])],
                 direct_lookup: false,
+                oklab: None,
             }),
             ..ZarrRenderSpec::default()
         },
@@ -293,6 +294,7 @@ fn zarr_wide_f64_dtype_and_encode_zarr_f64_plane_handle_wide_cf_unscale_and_form
             custom_cmap: Some(cogzilla_kernel::CustomColormap::Linear {
                 stops: vec![(0.0, [0, 0, 0, 255])],
                 direct_lookup: false,
+                oklab: None,
             }),
             ..ZarrRenderSpec::default()
         },
@@ -570,7 +572,7 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
     };
     let npy_ceil = encode_zarr_plane_typed(
         &plane, 2, 2, bounds, 4326, &opts, &spec_ceil, OutputFormat::Npy, SampleType::Float32, false,
-    );
+    ).unwrap();
     let (_, body) = parse_npy(&npy_ceil);
     let vals: Vec<f32> = body
         .chunks_exact(4)
@@ -589,7 +591,7 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
     };
     let npy_floor = encode_zarr_plane_typed(
         &plane, 2, 2, bounds, 4326, &opts, &spec_floor, OutputFormat::Npy, SampleType::Float32, false,
-    );
+    ).unwrap();
     let (_, body) = parse_npy(&npy_floor);
     let vals: Vec<f32> = body
         .chunks_exact(4)
@@ -608,7 +610,7 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
     };
     let npy_bit = encode_zarr_plane_typed(
         &plane, 2, 2, bounds, 4326, &opts, &spec_bitonal, OutputFormat::Npy, SampleType::Float32, false,
-    );
+    ).unwrap();
     let (_, body) = parse_npy(&npy_bit);
     let vals: Vec<f32> = body
         .chunks_exact(4)
@@ -627,7 +629,7 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
     };
     let npy_expr = encode_zarr_plane_typed(
         &plane, 2, 2, bounds, 4326, &opts, &spec_expr, OutputFormat::Npy, SampleType::Float32, false,
-    );
+    ).unwrap();
     let (_, body) = parse_npy(&npy_expr);
     let vals: Vec<f32> = body
         .chunks_exact(4)
@@ -648,7 +650,7 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
     };
     let npy_grey = encode_zarr_plane_typed(
         &plane, 2, 2, bounds, 4326, &grey_opts, &ZarrRenderSpec::default(), OutputFormat::Npy, SampleType::Float32, false,
-    );
+    ).unwrap();
     let (hdr_g, body_g) = parse_npy(&npy_grey);
     assert!(hdr_g.contains("'|u1'") && hdr_g.contains("(2, 2, 2)"), "hdr={hdr_g}");
     assert_eq!(body_g.len(), 8);
@@ -665,7 +667,7 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
     };
     let npy_rgb = encode_zarr_plane_typed(
         &plane, 2, 2, bounds, 4326, &viridis_opts, &ZarrRenderSpec::default(), OutputFormat::Npy, SampleType::Float32, false,
-    );
+    ).unwrap();
     let (hdr_rgb, body_rgb) = parse_npy(&npy_rgb);
     assert!(hdr_rgb.contains("'|u1'") && hdr_rgb.contains("(3, 2, 2)"), "hdr={hdr_rgb}");
     assert_eq!(body_rgb.len(), 12);
@@ -681,12 +683,12 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
     };
     let png = encode_zarr_plane_typed(
         &plane, 2, 2, bounds, 4326, &viridis_opts, &custom_spec, OutputFormat::Png, SampleType::Float32, false,
-    );
+    ).unwrap();
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     let rgba_tif = encode_zarr_plane_typed(
         &plane, 2, 2, bounds, 4326, &viridis_opts, &ZarrRenderSpec::default(), OutputFormat::RawF32, SampleType::Float32, false,
-    );
+    ).unwrap();
     assert!(rgba_tif.len() > 8 && &rgba_tif[..2] == b"II");
 
     // ComplexMode::Phase default colormap & rescale -> valid PNG
@@ -696,7 +698,7 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
     };
     let phase_png = encode_zarr_plane_typed(
         &[-3.0, 0.0, 1.5, 3.0], 2, 2, bounds, 4326, &phase_opts, &ZarrRenderSpec::default(), OutputFormat::Png, SampleType::CFloat32, false,
-    );
+    ).unwrap();
     assert!(phase_png.starts_with(b"\x89PNG\r\n\x1a\n"));
 }
 
@@ -722,7 +724,7 @@ fn encode_zarr_plane_with_halo_typed_handles_dem_shaded_relief_terrain_and_speck
     };
     let npy_slope = encode_zarr_plane_with_halo_typed(
         &elev_4x4, 4, 4, 0, bounds, 32610, &opts, &spec_slope, OutputFormat::Npy, SampleType::Float32, false,
-    );
+    ).unwrap();
     let (h_s, b_s) = parse_npy(&npy_slope);
     assert!(h_s.contains("(1, 4, 4)"), "h_s={h_s}");
     assert_eq!(b_s.len(), 16 * 4);
@@ -742,7 +744,7 @@ fn encode_zarr_plane_with_halo_typed_handles_dem_shaded_relief_terrain_and_speck
     };
     let npy_tpi = encode_zarr_plane_with_halo_typed(
         &elev_4x4, 4, 4, 0, bounds, 32610, &opts, &spec_tpi, OutputFormat::Npy, SampleType::Float32, false,
-    );
+    ).unwrap();
     let (_, b_tpi) = parse_npy(&npy_tpi);
     assert_eq!(b_tpi.len(), 16 * 4);
 
@@ -766,7 +768,7 @@ fn encode_zarr_plane_with_halo_typed_handles_dem_shaded_relief_terrain_and_speck
     };
     let sr_png = encode_zarr_plane_with_halo_typed(
         &elev_4x4, 4, 4, 0, bounds, 32610, &opts, &spec_sr, OutputFormat::Png, SampleType::Float32, false,
-    );
+    ).unwrap();
     assert!(sr_png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     // TerrainRgb with nodata pixel -> PNG
@@ -780,7 +782,7 @@ fn encode_zarr_plane_with_halo_typed_handles_dem_shaded_relief_terrain_and_speck
     };
     let terrain_png = encode_zarr_plane_typed(
         &elev_with_nan, 4, 4, bounds, 32610, &opts, &spec_terrain, OutputFormat::Png, SampleType::Float32, false,
-    );
+    ).unwrap();
     assert!(terrain_png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     // Speckle (Lee) standalone and paired with expr (exercises with_to_db(false) branch)
@@ -796,7 +798,7 @@ fn encode_zarr_plane_with_halo_typed_handles_dem_shaded_relief_terrain_and_speck
     };
     let speckle_png = encode_zarr_plane_typed(
         &sar_plane, 4, 4, bounds, 32610, &opts, &spec_speckle, OutputFormat::Png, SampleType::Float32, false,
-    );
+    ).unwrap();
     assert!(speckle_png.starts_with(b"\x89PNG\r\n\x1a\n"));
 }
 

@@ -19,6 +19,7 @@ use cogzilla_raster::{ComplexMode, SampleType};
 use cogzilla_zarr::{ArrayMeta, ZarrWindowBlocks};
 
 use crate::encode::encode_rgba_output;
+use crate::output::select::{JxlStyling, ScientificJxlKind, is_unstyled, scientific_jxl_kind};
 
 use super::grid_coords::{CorePlane, PaddedPlane, WindowLayout, ZarrExactInt64Plane};
 use super::selection::{
@@ -436,7 +437,7 @@ pub fn encode_zarr_plane_typed(
     fmt: OutputFormat,
     src_dtype: SampleType,
     is_temporal: bool,
-) -> Bytes {
+) -> Result<Bytes, cogzilla_zarr::ZarrError> {
     encode_zarr_plane_with_halo_typed(
         plane,
         out_w,
@@ -653,6 +654,107 @@ pub fn encode_zarr_plane_raw_f32(
     }
 }
 
+/// Visual styling of a Zarr render that keeps `.jxl` off the scientific path.
+pub fn zarr_jxl_styling(opts: &ZarrRenderOpts, spec: &ZarrRenderSpec) -> JxlStyling {
+    JxlStyling {
+        has_rescale: opts.rescale.is_some(),
+        has_colormap: opts.colormap_explicit || spec.custom_cmap.is_some(),
+        has_color_formula: spec.color_formula.is_some(),
+        ..JxlStyling::default()
+    }
+}
+
+/// Return the lossless scientific JPEG-XL representation for an unstyled scientific `.jxl` Zarr
+/// render, `None` when it is served as visual 8-bit JXL, or an error for raw sample types wider
+/// than `float32` (rather than silently narrowing them).
+pub fn zarr_scientific_jxl_kind(
+    src_dtype: SampleType,
+    opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+    is_temporal: bool,
+) -> Result<Option<ScientificJxlKind>, cogzilla_zarr::ZarrError> {
+    if !is_unstyled(fmt, crate::encode::raster_content_type(fmt), zarr_jxl_styling(opts, spec)) {
+        return Ok(None);
+    }
+    match &spec.alg {
+        Some(
+            ZarrAlg::ShadedRelief { .. }
+            | ZarrAlg::TerrainRgb(_)
+            | ZarrAlg::Bitonal { .. }
+            | ZarrAlg::Vector(_),
+        ) => return Ok(None),
+        Some(ZarrAlg::DemStencil {
+            alg:
+                cogzilla_kernel::DemAlgorithm::Hillshade { .. }
+                | cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { .. }
+                | cogzilla_kernel::DemAlgorithm::Contours { .. },
+            ..
+        }) => return Ok(None),
+        _ => {}
+    }
+    if is_temporal
+        || opts.unscale
+        || opts.complex_mode.is_some()
+        || spec.expr.is_some()
+        || spec.alg.is_some()
+    {
+        return Ok(Some(ScientificJxlKind::Float32));
+    }
+    scientific_jxl_kind(src_dtype).map_err(|e| cogzilla_zarr::ZarrError::InvalidSelection {
+        detail: e.to_string(),
+    })
+}
+
+#[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+fn encode_zarr_scientific_jxl(
+    final_plane: &[f32],
+    out_w: u32,
+    out_h: u32,
+    opts: &ZarrRenderOpts,
+    jxl_kind: ScientificJxlKind,
+) -> Result<Bytes, cogzilla_zarr::ZarrError> {
+    use cogzilla_codec::jxl_encode::{JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes};
+
+    let encoded = if jxl_kind == ScientificJxlKind::Uint16 {
+        use crate::output::scientific_jxl::{IntegerDepth, encode_integer_planes};
+        encode_integer_planes(
+            &[final_plane],
+            (out_w, out_h),
+            IntegerDepth::U16,
+            None,
+            opts.return_mask,
+            opts.nodata,
+        )
+    } else {
+        encode_jxl_planes(
+            JxlPlanes::F32(&[final_plane]),
+            out_w,
+            out_h,
+            JxlBitDepth::Float32,
+            JxlEncodeOptions::lossless(),
+        )
+    };
+    encoded
+        .map(Bytes::from)
+        .map_err(|e| cogzilla_zarr::ZarrError::InvalidSelection {
+            detail: format!("JPEG-XL encode failed: {e}"),
+        })
+}
+
+#[cfg(not(all(feature = "jxl-encode", not(target_arch = "wasm32"))))]
+fn encode_zarr_scientific_jxl(
+    _: &[f32],
+    _: u32,
+    _: u32,
+    _: &ZarrRenderOpts,
+    _: ScientificJxlKind,
+) -> Result<Bytes, cogzilla_zarr::ZarrError> {
+    Err(cogzilla_zarr::ZarrError::InvalidSelection {
+        detail: "JPEG-XL encoding is not enabled in this build".into(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_zarr_plane_with_halo_typed(
     plane: &[f32],
@@ -666,14 +768,14 @@ pub fn encode_zarr_plane_with_halo_typed(
     fmt: OutputFormat,
     src_dtype: SampleType,
     is_temporal: bool,
-) -> Bytes {
+) -> Result<Bytes, cogzilla_zarr::ZarrError> {
     let w = out_w as usize;
     let h = out_h as usize;
     let (final_plane, default_rescale, default_cmap) = match eval_zarr_plane_with_halo(
         plane, out_w, out_h, halo, dst_bounds, dst_epsg, opts, spec,
     ) {
         ZarrEvaluatedPlane::Rgba(rgba) => {
-            return encode_rgba_for_format(&rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt);
+            return Ok(encode_rgba_for_format(&rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt));
         }
         ZarrEvaluatedPlane::Scalar {
             plane,
@@ -687,9 +789,13 @@ pub fn encode_zarr_plane_with_halo_typed(
         || opts.colormap_explicit
         || spec.custom_cmap.is_some()
         || spec.color_formula.is_some();
+    if let Some(jxl_kind) = zarr_scientific_jxl_kind(src_dtype, opts, spec, fmt, is_temporal)? {
+        return encode_zarr_scientific_jxl(final_plane, out_w, out_h, opts, jxl_kind);
+    }
+
     let styled_tif = fmt == OutputFormat::RawF32 && is_styled;
     let styled_npy = fmt == OutputFormat::Npy && is_styled;
-    match fmt {
+    Ok(match fmt {
         OutputFormat::Npy if !styled_npy => {
             encode_zarr_npy(final_plane, out_w, out_h, opts.return_mask)
         }
@@ -725,11 +831,11 @@ pub fn encode_zarr_plane_with_halo_typed(
                         out.push(if px[3] > 0 { 255 } else { 0 });
                     }
                 }
-                return Bytes::from(out);
+                return Ok(Bytes::from(out));
             }
             encode_rgba_for_format(&rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt)
         }
-    }
+    })
 }
 
 #[cfg(test)]

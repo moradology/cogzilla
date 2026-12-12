@@ -197,7 +197,7 @@ pub fn edge_points(b: [f64; 4]) -> Vec<(f64, f64)> {
 }
 
 /// The pgSTAC routes: path, method and summary.
-pub const OPENAPI_ROUTES: [(&str, &str, &str); 63] = [
+pub const OPENAPI_ROUTES: [(&str, &str, &str); 65] = [
     ("/searches/list", "get", "List registered pgSTAC searches"),
     ("/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}", "get", "Render pgSTAC search mosaic tile, format from the pixels"),
     ("/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}", "get", "Image of a pgSTAC search mosaic over a bounding box, at a size"),
@@ -261,6 +261,8 @@ pub const OPENAPI_ROUTES: [(&str, &str, &str); 63] = [
     ("/collections/{collection_id}/tiles/{tileMatrixSetId}", "get", "pgSTAC collection tileset description"),
     ("/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}/assets", "get", "Items intersecting a bounding box"),
     ("/collections/{collection_id}/point/{lon},{lat}/assets", "get", "Items covering a point"),
+    ("/searches/{search_id}/wms", "get", "pgSTAC search OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)"),
+    ("/collections/{collection_id}/wms", "get", "pgSTAC collection OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)"),
 ];
 
 /// The parameters the shared parser checks that FastAPI validates on titiler-pgstac's routes.

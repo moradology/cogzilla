@@ -11,7 +11,7 @@ use crate::http::Resp;
 use crate::http::array_type::ArrayRule;
 use crate::http::band_request::to_style_inputs;
 use crate::http::ogc::tile_inputs;
-use crate::http::parsing::parse_ext_format;
+use crate::http::parsing::parse_pq_ext_format;
 use crate::http::pgstac::{Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items, placed, placed_as, source_identity};
 use crate::http::pgstac::part::{PartImageSpec, part_image_of};
 use crate::http::pgstac::search::{collect_scenes, tile_polygon, tms_tile_polygon};
@@ -96,7 +96,7 @@ pub(super) async fn render_non_mercator_tms_tile(
         let names = renderer_assets(&mut pq, &query)?;
         let explicit = ext_opt.map(str::to_string).or_else(|| pq.format_param.clone());
         let tiff = matches!(explicit.as_deref(), Some("tif" | "tiff"));
-        let format = explicit.as_deref().map(|e| parse_ext_format(e, pq.webp_quality, pq.jpeg_quality)).transpose().map_err(|e| engine_error(&e))?;
+        let format = explicit.as_deref().map(|e| parse_pq_ext_format(e, &pq)).transpose().map_err(|e| engine_error(&e))?;
         if matches!(format, Some((OutputFormat::RawF32, _))) {
             return Err(detail(StatusCode::BAD_REQUEST, "bare arrays are not written on non-WebMercator pgSTAC tiles; ask for `.npy` or `.tif`"));
         }

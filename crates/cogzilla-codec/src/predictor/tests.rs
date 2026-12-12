@@ -1754,3 +1754,124 @@ fn predictor3_roundtrips_f32_and_f64_special_values_and_single_pixel_edges() {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn predictor2_u8_roundtrip_and_scalar_parity(
+            w in 1u32..=65,
+            h in 1u32..=4,
+            bands in 1usize..=4,
+            seed in any::<u64>(),
+        ) {
+            let pixels = (w * h) as usize;
+            let raw: Vec<u8> = (0..pixels * bands)
+                .map(|i| {
+                    let x = seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    ((x ^ (x >> 32)) & 0xFF) as u8
+                })
+                .collect();
+
+            let mut encoded = raw.clone();
+            encode_predictor2_le(&mut encoded, w, h, bands, 1).unwrap();
+
+            // Scalar horizontal prefix-sum reference on encoded bytes.
+            let mut scalar = encoded.clone();
+            let row_bytes = (w as usize) * bands;
+            for y in 0..h as usize {
+                prefix_sum_scalar(&mut scalar[y * row_bytes..(y + 1) * row_bytes], bands);
+            }
+            prop_assert_eq!(&scalar, &raw);
+
+            let decoded = reconstruct_u8(&encoded, w, h, bands, true, None).unwrap();
+            prop_assert_eq!(decoded.len(), bands);
+            for b in 0..bands {
+                for p in 0..pixels {
+                    prop_assert_eq!(decoded[b].data.get_f32(p) as u8, raw[p * bands + b]);
+                }
+            }
+        }
+
+        #[test]
+        fn predictor2_u16_roundtrip_and_scalar_parity(
+            w in 1u32..=65,
+            h in 1u32..=4,
+            bands in 1usize..=4,
+            seed in any::<u64>(),
+        ) {
+            let pixels = (w * h) as usize;
+            let vals: Vec<u16> = (0..pixels * bands)
+                .map(|i| {
+                    let x = seed.wrapping_add((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                    ((x ^ (x >> 31)) & 0xFFFF) as u16
+                })
+                .collect();
+            let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut encoded = raw.clone();
+            encode_predictor2_le(&mut encoded, w, h, bands, 2).unwrap();
+
+            let decoded =
+                reconstruct_u16(&encoded, w, h, bands, ByteOrder::Little, true, None).unwrap();
+            prop_assert_eq!(decoded.len(), bands);
+            for b in 0..bands {
+                for p in 0..pixels {
+                    prop_assert_eq!(decoded[b].data.get_f32(p) as u16, vals[p * bands + b]);
+                }
+            }
+        }
+
+        #[test]
+        fn predictor3_f32_roundtrip_and_scalar_parity(
+            w in 1u32..=65,
+            h in 1u32..=4,
+            bands in 1usize..=4,
+            seed in any::<u64>(),
+        ) {
+            let pixels = (w * h) as usize;
+            let vals: Vec<f32> = (0..pixels * bands)
+                .map(|i| {
+                    let x = seed.wrapping_add((i as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+                    let bits = ((x ^ (x >> 29)) as u32) & 0x7F7F_FFFF; // finite positive/zero
+                    let signed = if (x & 1) == 0 { bits } else { bits | 0x8000_0000 };
+                    f32::from_bits(signed)
+                })
+                .collect();
+            let mut encoded: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            encode_predictor3_f32(&mut encoded, w, h, bands).unwrap();
+
+            // Scalar reference unshuffle after prefix sum on encoded bytes.
+            let mut scalar_enc = encoded.clone();
+            let row_bytes = (w as usize) * bands * 4;
+            let samples_per_row = (w as usize) * bands;
+            let mut scalar_vals = Vec::with_capacity(pixels * bands);
+            for y in 0..h as usize {
+                let row = &mut scalar_enc[y * row_bytes..(y + 1) * row_bytes];
+                prefix_sum_scalar(row, bands);
+                for s in 0..samples_per_row {
+                    let b0 = row[s];
+                    let b1 = row[samples_per_row + s];
+                    let b2 = row[2 * samples_per_row + s];
+                    let b3 = row[3 * samples_per_row + s];
+                    scalar_vals.push(f32::from_be_bytes([b0, b1, b2, b3]));
+                }
+            }
+            for (got, want) in scalar_vals.iter().zip(vals.iter()) {
+                prop_assert_eq!(got.to_bits(), want.to_bits());
+            }
+
+            let decoded = reconstruct_predictor3(&mut encoded, w, h, bands, None).unwrap();
+            prop_assert_eq!(decoded.len(), bands);
+            for b in 0..bands {
+                for p in 0..pixels {
+                    let want = vals[p * bands + b];
+                    let got = decoded[b].data.get_f32(p);
+                    prop_assert_eq!(got.to_bits(), want.to_bits());
+                }
+            }
+        }
+    }
+}

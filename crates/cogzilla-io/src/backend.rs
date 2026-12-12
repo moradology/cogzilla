@@ -14,9 +14,9 @@ use crate::cloud::{
     parse_gcs_uri,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use crate::error::io_error_from_reqwest;
+pub(crate) use crate::error::io_error_from_reqwest;
 pub use crate::error::{
-    ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator, parse_content_range_total_str,
+    ErrorKind, IoError, IoMetrics, RangeResponse, RemoteValidator,
     redact_http_url, validate_content_range_headers,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -76,6 +76,12 @@ pub enum CogSource {
         metrics: Arc<IoMetrics>,
         limiter: Arc<AimdLimiter>,
     },
+    /// User-registered custom [`crate::ByteStore`] backend bound to a URI scheme
+    /// (via `CogStoreBuilder::register_scheme_store` or `CogStore::register_scheme_store`).
+    Custom {
+        uri: String,
+        store: Arc<dyn crate::erased::ErasedByteStore>,
+    },
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -105,12 +111,18 @@ impl std::fmt::Debug for CogSource {
                 .debug_struct("CogSource::RemoteAzure")
                 .field("target", target)
                 .finish_non_exhaustive(),
+            Self::Custom { uri, store } => f
+                .debug_struct("CogSource::Custom")
+                .field("uri", &redact_http_url(uri))
+                .field("store_id", &store.store_id())
+                .finish(),
         }
     }
 }
 
 /// Strip `file://` / `file://localhost` for local paths, or reject any unrecognized `<scheme>://`
 /// URI with [`IoError::InvalidUri`] naming the unsupported scheme and the supported ones.
+#[doc(hidden)]
 pub fn resolve_local_or_reject_scheme(uri: &str) -> Result<&str, IoError> {
     match crate::allowlist::strip_file_uri_prefix(uri) {
         Ok(Some(local)) => return Ok(local),
@@ -160,6 +172,7 @@ pub struct CoalescedSpan {
 
 /// Coalesce nearby byte ranges separated by `<= gap_threshold` bytes (up to `max_span_bytes`)
 /// to minimize HTTP/S3 round trips.
+#[doc(hidden)]
 pub fn coalesce_ranges(
     mut reqs: Vec<TileByteReq>,
     gap_threshold: u64,
@@ -224,6 +237,108 @@ fn pread_up_to(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Res
         }
     }
     Ok(total)
+}
+
+/// Maximum byte capacity retained per thread by [`CogSource::with_local_exact`].
+///
+/// Blocks up to this size reuse the thread's scratch buffer with zero heap allocations and zero
+/// redundant zero-fills once warmed to the high-water mark. Larger blocks use a transient buffer
+/// that is dropped immediately after the callback returns so a single huge strip/tile cannot pin
+/// megabytes per worker thread indefinitely.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) const LOCAL_SCRATCH_MAX_RETAINED_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+thread_local! {
+    static LOCAL_READ_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// RAII guard borrowing the thread-local local-read scratch buffer (or a transient buffer when
+/// `len > max_retained`).
+///
+/// Uses `Cell::take` / `Cell::set` so there is no `RefCell` borrow flag, no closure duplication,
+/// and nested/re-entrant calls automatically get a fresh transient buffer without panicking.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct LocalScratch {
+    buf: Vec<u8>,
+    len: usize,
+    retain: bool,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl LocalScratch {
+    #[inline]
+    fn acquire(len: usize, max_retained: usize) -> Self {
+        if len == 0 {
+            return Self {
+                buf: Vec::new(),
+                len: 0,
+                retain: false,
+            };
+        }
+        if len > max_retained {
+            return Self {
+                buf: vec![0u8; len],
+                len,
+                retain: false,
+            };
+        }
+        let mut buf = LOCAL_READ_SCRATCH.try_with(std::cell::Cell::take).unwrap_or_default();
+        let cur_len = buf.len();
+        if cur_len < len {
+            if buf.capacity() < len {
+                let target_cap = len
+                    .checked_next_power_of_two()
+                    .unwrap_or(max_retained)
+                    .min(max_retained);
+                buf.reserve_exact(target_cap.saturating_sub(cur_len));
+            }
+            buf.resize(len, 0);
+        }
+        Self {
+            buf,
+            len,
+            retain: true,
+        }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl Drop for LocalScratch {
+    #[inline]
+    fn drop(&mut self) {
+        if self.retain {
+            let buf = std::mem::take(&mut self.buf);
+            let _ = LOCAL_READ_SCRATCH.try_with(|cell| {
+                let existing = cell.take();
+                if existing.capacity() > buf.capacity() {
+                    cell.set(existing);
+                } else {
+                    cell.set(buf);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) fn local_scratch_snapshot() -> (usize, usize, usize) {
+    LOCAL_READ_SCRATCH.with(|cell| {
+        let buf = cell.take();
+        let snap = (buf.len(), buf.capacity(), buf.as_ptr() as usize);
+        cell.set(buf);
+        snap
+    })
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -564,7 +679,7 @@ impl CogSource {
                 },
                 target,
             }),
-            Self::LocalFile { .. } | Self::RemoteHttp { .. } => None,
+            Self::LocalFile { .. } | Self::RemoteHttp { .. } | Self::Custom { .. } => None,
         }
     }
 
@@ -576,6 +691,16 @@ impl CogSource {
         start: u64,
         end: u64,
         validator: Option<&RemoteValidator>,
+    ) -> Result<RangeResponse, IoError> {
+        self.fetch_range_observed(start, end, validator, None).await
+    }
+
+    pub(crate) async fn fetch_range_observed(
+        &self,
+        start: u64,
+        end: u64,
+        validator: Option<&RemoteValidator>,
+        flight: Option<&dyn crate::retry::PartialBody>,
     ) -> Result<RangeResponse, IoError> {
         if start >= end {
             return Ok(RangeResponse {
@@ -626,7 +751,7 @@ impl CogSource {
                     .and_then(|v| v.etag.as_deref())
                     .filter(|e| !e.trim_start().starts_with("W/"));
                 let redacted = redact_http_url(url);
-                crate::retry::execute_get_with_retry(
+                crate::retry::execute_get_with_shape_and_retry(
                     || {
                         let mut req = client.get(url).header("Range", &range_hdr);
                         if let Some(etag) = strong_etag {
@@ -640,10 +765,16 @@ impl CogSource {
                         validator,
                         max_retries: *max_retries,
                     },
+                    None,
+                    flight,
                     limiter,
                     metrics,
                 )
                 .await
+            }
+            Self::Custom { uri, store } => {
+                let len = end.saturating_sub(start);
+                store.get_range_validated(uri, start, len, validator).await
             }
             _ => unreachable!("cloud variants handled above"),
         }
@@ -724,12 +855,14 @@ impl CogSource {
                         max_retries: *max_retries,
                     },
                     Some(crate::range_classify::ReadShape::Suffix),
+                    None,
                     limiter,
                     metrics,
                 )
                 .await;
                 normalize_suffix_response(res, suffix_bytes)
             }
+            Self::Custom { uri, store } => store.get_suffix(uri, suffix_bytes).await,
             _ => unreachable!("cloud variants handled above"),
         }
     }
@@ -775,6 +908,7 @@ impl CogSource {
                     .await
                     .map(|rr| rr.total_size),
             ),
+            Self::Custom { uri, store } => store.get_size(uri).await,
             _ => unreachable!("cloud variants handled above"),
         }
     }
@@ -825,6 +959,7 @@ impl CogSource {
                 )
                 .await
             }
+            Self::Custom { uri, store } => Ok(store.is_unchanged(uri, validator).await),
             _ => unreachable!("cloud variants handled above"),
         }
     }
@@ -903,6 +1038,7 @@ impl CogSource {
                 }
                 Ok(Bytes::from(buf))
             }
+            Self::Custom { uri, store } => store.get_bytes_capped(uri, max_bytes).await,
             _ => unreachable!("cloud variants handled above"),
         }
     }
@@ -974,6 +1110,9 @@ impl CogSource {
                 bytes: self.fetch_object_capped(max_bytes).await?,
                 validator: None,
             }),
+            Self::Custom { uri, store } => {
+                store.get_object_conditional(uri, max_bytes, validator).await
+            }
             _ => unreachable!("cloud variants handled above"),
         }
     }
@@ -1047,27 +1186,77 @@ impl CogSource {
         matches!(self, Self::LocalFile { .. })
     }
 
-    /// Read exactly `len` bytes at `offset` from a local file via `pread` (`seek_read` on
-    /// Windows). Returns `Ok(None)` for remote sources and `Err(IoError::Tiff(NeedMoreBytes))`
-    /// if the file was truncated before `offset + len` (never raising `SIGBUS`).
-    pub fn read_local_exact(&self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, IoError> {
+    /// Read exactly `buf.len()` bytes at `offset` from a local file into `buf` via `pread`
+    /// (`seek_read` on Windows), avoiding any heap allocation.
+    ///
+    /// Returns `Ok(true)` on a local file once `buf` has been completely filled, `Ok(false)` for
+    /// remote sources (leaving `buf` untouched), and `Err(IoError::Tiff(NeedMoreBytes))` if EOF
+    /// is reached before `buf.len()` bytes are read (never raising `SIGBUS`).
+    pub fn read_local_exact_into(&self, offset: u64, buf: &mut [u8]) -> Result<bool, IoError> {
         match self {
             Self::LocalFile { file, .. } => {
-                let mut buf = vec![0u8; len as usize];
-                let got = pread_up_to(file, &mut buf, offset)?;
-                if got < len as usize {
+                if buf.is_empty() {
+                    return Ok(true);
+                }
+                let got = pread_up_to(file, buf, offset)?;
+                if got < buf.len() {
                     return Err(IoError::Tiff(cogzilla_tiff::TiffError::NeedMoreBytes {
-                        required: offset.saturating_add(len as u64),
+                        required: offset.saturating_add(buf.len() as u64),
                         available: offset.saturating_add(got as u64),
                     }));
                 }
-                Ok(Some(buf))
+                Ok(true)
             }
             Self::RemoteS3 { .. }
             | Self::RemoteHttp { .. }
             | Self::RemoteGcs { .. }
-            | Self::RemoteAzure { .. } => Ok(None),
+            | Self::RemoteAzure { .. }
+            | Self::Custom { .. } => Ok(false),
         }
+    }
+
+    /// Read exactly `len` bytes at `offset` from a local file into a bounded, reusable
+    /// thread-local scratch buffer via `pread` (`seek_read` on Windows) and pass the initialized
+    /// slice to `f`.
+    ///
+    /// Once the thread's scratch reaches the working block size (up to 2 MiB), steady-state reads
+    /// perform zero heap allocations and zero redundant zero-fills before `pread`. Larger blocks
+    /// use a transient buffer that is dropped immediately after `f` returns so one huge block
+    /// cannot pin memory per thread.
+    ///
+    /// Returns `Ok(None)` for remote sources (without invoking `f`) and
+    /// `Err(E::from(IoError::Tiff(NeedMoreBytes)))` if the file was truncated before
+    /// `offset + len` (never raising `SIGBUS`).
+    #[inline]
+    pub fn with_local_exact<T, E>(
+        &self,
+        offset: u64,
+        len: u32,
+        f: impl FnOnce(&[u8]) -> Result<T, E>,
+    ) -> Result<Option<T>, E>
+    where
+        E: From<IoError>,
+    {
+        if !self.is_local() {
+            return Ok(None);
+        }
+        let mut scratch = LocalScratch::acquire(len as usize, LOCAL_SCRATCH_MAX_RETAINED_BYTES);
+        let _ = self
+            .read_local_exact_into(offset, scratch.as_mut_slice())
+            .map_err(E::from)?;
+        f(scratch.as_slice()).map(Some)
+    }
+
+    /// Read exactly `len` bytes at `offset` from a local file via `pread` (`seek_read` on
+    /// Windows). Returns `Ok(None)` for remote sources and `Err(IoError::Tiff(NeedMoreBytes))`
+    /// if the file was truncated before `offset + len` (never raising `SIGBUS`).
+    pub fn read_local_exact(&self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, IoError> {
+        if !self.is_local() {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; len as usize];
+        let _ = self.read_local_exact_into(offset, &mut buf)?;
+        Ok(Some(buf))
     }
 
     /// Read up to `max_len` bytes starting at `offset` from a local file via `pread`.
@@ -1089,7 +1278,8 @@ impl CogSource {
             Self::RemoteS3 { .. }
             | Self::RemoteHttp { .. }
             | Self::RemoteGcs { .. }
-            | Self::RemoteAzure { .. } => Ok(None),
+            | Self::RemoteAzure { .. }
+            | Self::Custom { .. } => Ok(None),
         }
     }
 }

@@ -111,6 +111,7 @@ fn route_needs_host_and_prefix(segs: &[&str]) -> bool {
         ] => false,
         ["cog" | "stac" | "mosaicjson" | "mosaic" | "zarr", first, ..]
             if *first == "preview"
+                || first.starts_with("viewshed")
                 || first.starts_with("preview.")
                 || *first == "feature"
                 || first.starts_with("feature.") =>
@@ -118,7 +119,7 @@ fn route_needs_host_and_prefix(segs: &[&str]) -> bool {
             false
         }
         ["tiles", _, _, _, _] => false,
-        ["colorMaps" | "tileMatrixSets" | "algorithms", _, ..] => false,
+        ["colorMaps" | "colorMaps2d" | "tileMatrixSets" | "algorithms", _, ..] => false,
         _ => true,
     }
 }
@@ -219,6 +220,9 @@ const CONFORMANCE_JSON: &str = concat!(
     r#""http://www.opengis.net/spec/ogcapi-maps-1/1.0/conf/png","#,
     r#""http://www.opengis.net/spec/ogcapi-maps-1/1.0/conf/jpeg","#,
     r#""http://www.opengis.net/spec/ogcapi-maps-1/1.0/conf/tiff","#,
+    r#""http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/subsetting","#,
+    r#""http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/geotiff","#,
+    r#""http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/png","#,
     r#""http://www.opengis.net/spec/tms/2.0/conf/tilematrixset","#,
     r#""http://www.opengis.net/spec/tms/2.0/conf/json-tilematrixset","#,
     r#""http://www.opengis.net/spec/tms/2.0/conf/tilematrixsetlimits"]}"#
@@ -254,6 +258,7 @@ fn render_landing_response(
         plain_resp(StatusCode::OK, Bytes::from(landing.to_string()), "application/json")
     } else {
         let html = include_str!("../landing.html")
+            .replace("/* TERRAIN_LAYER_MODULE */", include_str!("../terrain-layer.mjs"))
             .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
             .replace("{{BASE_PATH}}", forwarded_prefix)
             .replace("{{BASE_PATH_JS}}", &js_str_literal(forwarded_prefix))
@@ -293,6 +298,20 @@ async fn handle_registered_tile(
         Ok(None) => match engine.store.get_registered_fresh(ds) {
             Ok(Some(cog)) => vec![cog],
             Ok(None) => {
+                if let Some(custom) = engine.custom_dataset(ds) {
+                    let parsed = super::parsing::parse_tile_path(segs[2], segs[3], segs[4]);
+                    return super::custom_dataset::handle_registered_dataset_tile_cached(
+                        engine,
+                        &custom,
+                        "WebMercatorQuad",
+                        parsed,
+                        pq,
+                        path,
+                        raw_query,
+                        if_none_match,
+                    )
+                    .await;
+                }
                 return to_http_response(engine, Err(TilerError::NotFound(ds.to_string())), if_none_match);
             }
             Err(e) => {
@@ -435,33 +454,171 @@ async fn handle_control_plane(
 
 fn handle_catalog_route<B>(req_ctx: RequestCtx<'_>, segs: &[&str], pq: &ParsedQuery, req: &Request<B>) -> Resp {
     let res = match segs {
-        ["colorMaps"] => Ok((Bytes::from(list_colormaps_json(req_ctx.host).to_string()), "application/json")),
+        ["colorMaps"] => {
+            let mut doc = list_colormaps_json(req_ctx.host);
+            let custom_names = req_ctx.engine.custom_colormap_names();
+            if !custom_names.is_empty()
+                && let Some(arr) = doc.get_mut("colormaps").and_then(serde_json::Value::as_array_mut)
+            {
+                let origin = crate::api::normalize_http_origin(req_ctx.host);
+                for name in custom_names {
+                    let already = arr.iter().any(|e| e.get("id").and_then(|v| v.as_str()) == Some(name.as_str()));
+                    if !already {
+                        arr.push(serde_json::json!({
+                            "id": name,
+                            "links": [{
+                                "href": format!("{origin}/colorMaps/{name}"),
+                                "rel": "item",
+                                "type": "application/json",
+                                "title": format!("Definition of {name} ColorMap"),
+                            }],
+                        }));
+                    }
+                }
+            }
+            Ok((Bytes::from(doc.to_string()), "application/json"))
+        }
         ["colorMaps", id] => {
             let fmt = pq.format_param.as_deref().or_else(|| {
                 req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok()).and_then(html::negotiate_colormap_accept)
             });
             match fmt {
                 None | Some("json" | "html") => {
-                    get_colormap_json(id).map(|v| (Bytes::from(v.to_string()), "application/json"))
+                    match get_colormap_json(id) {
+                        Ok(v) => Ok((Bytes::from(v.to_string()), "application/json")),
+                        Err(_) if req_ctx.engine.custom_colormap(id).is_some() => {
+                            let Some(cmap) = req_ctx.engine.custom_colormap(id) else {
+                                unreachable!()
+                            };
+                            let lut = cmap.to_rgba_lut();
+                            let mut map = serde_json::Map::with_capacity(256);
+                            for (i, [r, g, b, a]) in lut.iter().enumerate() {
+                                map.insert(i.to_string(), serde_json::json!([r, g, b, a]));
+                            }
+                            Ok((Bytes::from(serde_json::Value::Object(map).to_string()), "application/json"))
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 Some(f) => match f {
                     "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
                     "png" => Ok((OutputFormat::Png, "image/png")),
                     "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: pq.jpeg_quality }, "image/jpeg")),
-                    "webp" => Ok((OutputFormat::Webp { quality: pq.webp_quality }, "image/webp")),
+                    "webp" => Ok((
+                        OutputFormat::Webp {
+                            quality: if pq.quality_lossless { None } else { pq.webp_quality },
+                        },
+                        "image/webp",
+                    )),
+                    #[cfg(feature = "avif-encode")]
+                    "avif" => Ok((
+                        OutputFormat::Avif {
+                            quality: 65,
+                            speed: 8,
+                        },
+                        "image/avif",
+                    )),
+                    "jxl" if cogzilla_tiler::JXL_ENCODE_ENABLED => {
+                        let eff_q = if pq.quality_lossless { None } else { pq.jxl_quality };
+                        Ok((
+                            OutputFormat::jxl(eff_q, pq.quality_lossless || eff_q.is_none()),
+                            "image/jxl",
+                        ))
+                    }
                     other => Err(TilerError::BadRequest(format!(
-                        "unsupported colormap format '{other}' (use json, html, npy, png, jpg, or webp)"
+                        "unsupported colormap format '{other}' (use json, html, npy, png, jpg, webp, avif, or jxl)"
                     ))),
                 }
                 .and_then(|(of, ct)| {
-                    get_colormap_image(id, of, pq.orientation_vertical, pq.width, pq.height).map(|b| (b, ct))
+                    match get_colormap_image(id, of, pq.orientation_vertical, pq.width, pq.height) {
+                        Ok(b) => Ok((b, ct)),
+                        Err(_) if req_ctx.engine.custom_colormap(id).is_some() => {
+                            let Some(cmap) = req_ctx.engine.custom_colormap(id) else {
+                                unreachable!()
+                            };
+                            let lut = cmap.to_rgba_lut();
+                            let (def_w, def_h) = if pq.orientation_vertical { (16, 256) } else { (256, 16) };
+                            let (w, h) = (
+                                pq.width.unwrap_or(def_w).clamp(1, 4096) as usize,
+                                pq.height.unwrap_or(def_h).clamp(1, 4096) as usize,
+                            );
+                            let mut rgba = vec![0u8; w * h * 4];
+                            for y in 0..h {
+                                for x in 0..w {
+                                    let idx = if pq.orientation_vertical {
+                                        ((h - 1 - y) * 255) / h.max(1).saturating_sub(1).max(1)
+                                    } else {
+                                        (x * 255) / w.max(1).saturating_sub(1).max(1)
+                                    };
+                                    let off = (y * w + x) * 4;
+                                    rgba[off..off + 4].copy_from_slice(&lut[idx.min(255)]);
+                                }
+                            }
+                            Ok((cogzilla_tiler::encode_rgba_output(w, h, &rgba, of, true), ct))
+                        }
+                        Err(e) => Err(e),
+                    }
                 }),
             }
         }
+        ["colorMaps2d"] => Ok((Bytes::from(crate::api::list_colormaps_2d_json(req_ctx.host).to_string()), "application/json")),
+        ["colorMaps2d", id] => id
+            .strip_suffix(".png")
+            .unwrap_or(id)
+            .parse::<cogzilla_tiler::Colormap2dName>()
+            .map_err(|e| TilerError::NotFound(e.to_string()))
+            .and_then(|name| {
+                cogzilla_tiler::render_legend_png(name.lut(), pq.width.unwrap_or(256)).map_err(TilerError::BadRequest)
+            })
+            .map(|png| (png, "image/png")),
         ["tileMatrixSets"] => Ok((Bytes::from(list_tms_json(req_ctx.host).to_string()), "application/json")),
         ["tileMatrixSets", id] => get_tms_json(id).map(|v| (Bytes::from(v.to_string()), "application/json")),
-        ["algorithms"] => Ok((Bytes::from(list_algorithms_json(req_ctx.host).to_string()), "application/json")),
-        ["algorithms", id] => get_algorithm_json(id).map(|v| (Bytes::from(v.to_string()), "application/json")),
+        ["algorithms"] => {
+            let mut doc = list_algorithms_json(req_ctx.host);
+            let custom_names = req_ctx.engine.custom_algorithm_names();
+            if !custom_names.is_empty()
+                && let Some(arr) = doc.get_mut("algorithms").and_then(serde_json::Value::as_array_mut)
+            {
+                let origin = crate::api::normalize_http_origin(req_ctx.host);
+                for name in custom_names {
+                    let already = arr.iter().any(|e| e.get("id").and_then(|v| v.as_str()) == Some(name.as_str()));
+                    if !already {
+                        let title = req_ctx
+                            .engine
+                            .custom_algorithm(&name)
+                            .and_then(|a| a.description().map(str::to_string))
+                            .unwrap_or_else(|| name.clone());
+                        arr.push(serde_json::json!({
+                            "id": name,
+                            "title": title,
+                            "links": [{
+                                "href": format!("{origin}/algorithms/{name}"),
+                                "rel": "self",
+                                "type": "application/json",
+                            }],
+                        }));
+                    }
+                }
+            }
+            Ok((Bytes::from(doc.to_string()), "application/json"))
+        }
+        ["algorithms", id] => match get_algorithm_json(id) {
+            Ok(v) => Ok((Bytes::from(v.to_string()), "application/json")),
+            Err(_) if req_ctx.engine.custom_algorithm(id).is_some() => {
+                let Some(alg) = req_ctx.engine.custom_algorithm(id) else {
+                    unreachable!()
+                };
+                let doc = serde_json::json!({
+                    "id": alg.name(),
+                    "title": alg.description().unwrap_or_else(|| alg.name()),
+                    "inputs": { "nbands": alg.input_nbands() },
+                    "outputs": { "nbands": alg.output_nbands(), "dtype": "float32" },
+                    "parameters": {},
+                });
+                Ok((Bytes::from(doc.to_string()), "application/json"))
+            }
+            Err(e) => Err(e),
+        },
         _ => Err(TilerError::NotFound(req_ctx.path.to_string())),
     };
     to_http_response(req_ctx.engine, res, req_ctx.if_none_match)
@@ -557,6 +714,10 @@ where
     }
 }
 
+pub(super) fn is_viewshed_route(segs: &[&str]) -> bool {
+    matches!(segs, ["cog", v] if *v == "viewshed" || v.starts_with("viewshed."))
+}
+
 fn validate_request_query(
     segs: &[&str],
     pq: &ParsedQuery,
@@ -650,7 +811,7 @@ fn method_not_allowed_or_not_found(path: &str, segs: &[&str]) -> Resp {
         path,
         "/" | "/index.html" | "/healthz" | "/readyz" | "/metrics" | "/conformance" | "/conformance/"
             | "/openapi.json" | "/api" | "/docs" | "/api.html"
-    ) || matches!(segs.first().copied(), Some("algorithms" | "colorMaps" | "tileMatrixSets" | "mosaicjson" | "mosaic"))
+    ) || matches!(segs.first().copied(), Some("algorithms" | "colorMaps" | "colorMaps2d" | "tileMatrixSets" | "mosaicjson" | "mosaic"))
     {
         let norm = normalize_mosaic_segs(segs);
         let allow = if matches!(norm.as_ref(), ["mosaic", "register"] | ["mosaicjson" | "mosaic", "validate" | "feature" | "points" | "profile", ..]) {
@@ -705,7 +866,7 @@ where
         (Some("tiles"), _) if method == Method::GET && segs.len() == 5 => {
             Box::pin(handle_registered_tile(req_ctx.engine, req_ctx.path, req_ctx.raw_query, segs, &pq, req_ctx.if_none_match)).await
         }
-        (Some("colorMaps" | "tileMatrixSets" | "algorithms"), _) if method == Method::GET => {
+        (Some("colorMaps" | "colorMaps2d" | "tileMatrixSets" | "algorithms"), _) if method == Method::GET => {
             handle_catalog_route(req_ctx, segs, &pq, &req)
         }
         (Some("stac"), _) => {
@@ -720,7 +881,42 @@ where
         (Some("cog"), _) => {
             Box::pin(cog::handle(req_ctx, method, &segs[1..], pq, req)).await
         }
+        (Some("datasets"), _) => {
+            Box::pin(super::custom_dataset::handle(req_ctx, method, &segs[1..], pq)).await
+        }
         _ => method_not_allowed_or_not_found(req_ctx.path, segs),
+    }
+}
+
+/// Resolve any custom colormaps (`?colormap_name=...`) and custom pixel algorithms
+/// (`?algorithm=...`) registered on `engine` before query validation runs.
+fn resolve_engine_extensions(engine: &TileEngine, pq: &mut ParsedQuery) {
+    if let Some(ref name) = pq.custom_colormap_name
+        && let Some(cmap) = engine.custom_colormap(name)
+    {
+        pq.registered_colormap = Some(cmap);
+        pq.colormap_explicit = true;
+        pq.colormap_name_set = true;
+        pq.custom_colormap_json = None;
+        pq.errors
+            .retain(|e| e.kind != crate::api::parsing::QueryErrorKind::UnknownColormapName);
+    }
+
+    if let Some(ref alg_name) = pq.algorithm
+        && cogzilla_tiler::algorithms::lookup_algorithm(alg_name).is_none()
+        && let Some(alg) = engine.custom_algorithm(alg_name)
+    {
+        if pq.rescale.is_empty()
+            && let Some((lo, hi)) = alg.default_rescale()
+        {
+            pq.rescale.push(crate::http::query::RescaleSpec::Numeric(lo, hi));
+        }
+        if pq.algorithm_params_unread.is_none()
+            && pq.algorithm_error.as_deref() != Some("algorithm_params should be a JSON object")
+        {
+            pq.algorithm_error = None;
+        }
+        pq.registered_algorithm = Some(alg);
     }
 }
 
@@ -770,6 +966,20 @@ where
         Some((h, p)) => (h.as_str(), p.as_str()),
         None => ("", ""),
     };
+    if method == Method::GET {
+        let accept = req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok());
+        let routed = if let Some(layer) = super::wms::route_wms_layer(&segs) {
+            Some(Box::pin(super::wms::handle_route_wms(engine, host, path, raw_query_orig, layer)).await)
+        } else if let ["cog" | "zarr", "coverage", rest @ ..] = segs.as_slice() {
+            Some(Box::pin(super::coverages::handle_coverage(engine, segs[0], rest, raw_query_orig, accept)).await)
+        } else {
+            None
+        };
+        if let Some(mut resp) = routed {
+            append_host_vary(resp.headers_mut(), engine);
+            return Ok(resp);
+        }
+    }
     #[cfg(feature = "pgstac")]
     let query::FamilyRequestParams {
         common: mut pq,
@@ -780,7 +990,7 @@ where
     } = query::parse_family_request(path, segs.first().copied(), raw_query_orig);
     #[cfg(not(feature = "pgstac"))]
     let query::FamilyRequestParams {
-        common: pq,
+        common: mut pq,
         family: req_family,
         dialect: req_dialect,
     } = query::parse_family_request(path, segs.first().copied(), raw_query_orig);
@@ -788,59 +998,86 @@ where
     let raw_query: &str = normalized_query.as_deref().unwrap_or(raw_query_orig);
     #[cfg(not(feature = "pgstac"))]
     let raw_query: &str = raw_query_orig;
-    let req_ctx = RequestCtx {
-        engine, path, raw_query,
-        #[cfg(feature = "pgstac")]
-        query_pairs: &req_pairs,
-        host,
-        forwarded_prefix, if_none_match,
-    };
-
-    #[cfg(feature = "pgstac")]
-    let item_preview_holder: Option<String>;
-    #[cfg(feature = "pgstac")]
-    let item_prefix: String;
-    #[cfg(feature = "pgstac")]
-    let (req, segs, pgstac_item, pgstac_item_extent, route_mode) =
-        match resolve_pgstac_item_route(req_ctx, &method, &segs, &mut pq, req).await {
-            PgStacItemOutcome::Done(mut resp) => {
-                if host_and_prefix.is_some() {
-                    append_host_vary(resp.headers_mut(), engine);
-                }
-                return Ok(resp);
-            }
-            PgStacItemOutcome::Continue(req) => (
-                req,
-                segs,
-                None,
-                None,
-                stac::StacRouteMode::Stac,
-            ),
-            PgStacItemOutcome::RewriteToStac { req, item, extent, stac_prefix: prefix, item_preview } => {
-                item_preview_holder = item_preview;
-                let mut as_stac = vec!["stac"];
-                match &item_preview_holder {
-                    Some(preview) => as_stac.push(preview.as_str()),
-                    None => as_stac.extend_from_slice(&segs[4..]),
-                }
-                item_prefix = prefix;
-                (req, as_stac, Some(item), extent, stac::StacRouteMode::PgstacItem(&item_prefix))
-            }
-        };
-    #[cfg(not(feature = "pgstac"))]
-    let (pgstac_item, route_mode) = (None::<Arc<StacItem>>, stac::StacRouteMode::Stac);
-
-    if let Some(resp) = validate_request_query(&segs, &pq, req_dialect, pgstac_item.is_some()) {
-        return Ok(resp);
+    resolve_engine_extensions(engine, &mut pq);
+    // Opt-in `Accept` negotiation (`COGZILLA_ACCEPT_NEGOTIATION=true` on extensionless tiles, or
+    // explicit `?format=auto` on negotiable raster routes): picks AVIF / JXL / WebP only when
+    // explicitly accepted; the cache key (built from `path`) is salted with the winner.
+    let explicit_auto = pq.format_param.as_deref() == Some("auto")
+        && crate::http::accept::is_negotiable_auto_path(&segs);
+    if explicit_auto {
+        pq.format_param = None;
     }
+    let negotiable = explicit_auto
+        || (engine.accept_negotiation()
+            && pq.format_param.is_none()
+            && crate::http::accept::is_negotiable_tile_path(&segs));
+    let accept = negotiable.then(|| crate::http::accept::joined_accept(req.headers())).flatten();
+    let negotiation =
+        crate::http::accept::Negotiation::resolve(negotiable, explicit_auto, accept.as_deref());
+    if let Some(fmt) = negotiation.chosen_format() {
+        pq.format_param = Some(fmt.to_string());
+    }
+    pq.negotiation = negotiation;
+    let salted_path = crate::http::accept::TileVariantKey::new(path, &negotiation, None).salted_path();
+    let path: &str = &salted_path;
+    if is_viewshed_route(&segs) {
+        // `/cog/viewshed` reads `radius` as metres, not as the 1..=64 algorithm pixel radius.
+        pq.errors.retain(|e| e.param.as_deref() != Some("radius"));
+    }
+    let mut resp = 'resp: {
+        let req_ctx = RequestCtx {
+            engine, path, raw_query,
+            #[cfg(feature = "pgstac")]
+            query_pairs: &req_pairs,
+            host,
+            forwarded_prefix, if_none_match,
+        };
 
-    let stac_ctx = stac::StacContext {
-        route_mode,
-        pgstac_item,
         #[cfg(feature = "pgstac")]
-        pgstac_item_extent,
+        let item_preview_holder: Option<String>;
+        #[cfg(feature = "pgstac")]
+        let item_prefix: String;
+        #[cfg(feature = "pgstac")]
+        let (req, segs, pgstac_item, pgstac_item_extent, route_mode) =
+            match resolve_pgstac_item_route(req_ctx, &method, &segs, &mut pq, req).await {
+                PgStacItemOutcome::Done(resp) => break 'resp resp,
+                PgStacItemOutcome::Continue(req) => (
+                    req,
+                    segs,
+                    None,
+                    None,
+                    stac::StacRouteMode::Stac,
+                ),
+                PgStacItemOutcome::RewriteToStac { req, item, extent, stac_prefix: prefix, item_preview } => {
+                    item_preview_holder = item_preview;
+                    let mut as_stac = vec!["stac"];
+                    match &item_preview_holder {
+                        Some(preview) => as_stac.push(preview.as_str()),
+                        None => as_stac.extend_from_slice(&segs[4..]),
+                    }
+                    item_prefix = prefix;
+                    (req, as_stac, Some(item), extent, stac::StacRouteMode::PgstacItem(&item_prefix))
+                }
+            };
+        #[cfg(not(feature = "pgstac"))]
+        let (pgstac_item, route_mode) = (None::<Arc<StacItem>>, stac::StacRouteMode::Stac);
+
+        if let Some(resp) = validate_request_query(&segs, &pq, req_dialect, pgstac_item.is_some()) {
+            break 'resp resp;
+        }
+
+        let stac_ctx = stac::StacContext {
+            route_mode,
+            pgstac_item,
+            #[cfg(feature = "pgstac")]
+            pgstac_item_extent,
+        };
+        dispatch_family_route(req_ctx, method, &segs, pq, req_family, stac_ctx, req).await
     };
-    let mut resp = dispatch_family_route(req_ctx, method, &segs, pq, req_family, stac_ctx, req).await;
+    // The one exit for every negotiable response (200, 304, errors, early returns).
+    if let Some(v) = negotiation.vary() {
+        resp.headers_mut().append(hyper::header::VARY, HeaderValue::from_static(v));
+    }
     if host_and_prefix.is_some() {
         append_host_vary(resp.headers_mut(), engine);
     }

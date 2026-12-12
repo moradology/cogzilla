@@ -1,4 +1,5 @@
 use super::*;
+use crate::build_render_plan;
 
 #[cfg(feature = "zarr")]
 #[test]
@@ -688,6 +689,50 @@ fn compile_options_accepts_raw_json_object_and_array_custom_colormap() {
     }
 }
 
+#[test]
+fn compiled_handles_preparse_resample_colormap_and_pixel_selection() {
+    let engine = WasmEngine::default();
+
+    let opts: RenderOptions = serde_json::from_str(
+        r#"{"reproject":"lanczos","colormap_name":"inferno","pixel_selection":"medoid"}"#,
+    )
+    .unwrap();
+    let h = engine.compile_render_options(opts).unwrap();
+    engine.with_tables(|t| {
+        let entry = t.compiled_render_opts.get(&h).unwrap();
+        assert_eq!(entry.resample, ResampleMode::Lanczos);
+        assert_eq!(entry.colormap, Some(ColormapName::Inferno));
+        #[cfg(feature = "mosaic")]
+        assert_eq!(entry.pixel_selection, Some(Selection::Medoid));
+    });
+
+    // Omitted colormap stays None so automatic RGB selection is preserved.
+    let h_default = engine.compile_render_options(RenderOptions::default()).unwrap();
+    engine.with_tables(|t| {
+        let entry = t.compiled_render_opts.get(&h_default).unwrap();
+        assert_eq!(entry.colormap, None);
+    });
+
+    // Invalid colormap fails fast at compile time even for multi-band RGB options.
+    let bad_rgb: RenderOptions =
+        serde_json::from_str(r#"{"bidx":[1,2,3],"colormap_name":"not_a_colormap"}"#).unwrap();
+    assert!(engine.compile_render_options(bad_rgb).is_err());
+
+    #[cfg(feature = "zarr")]
+    {
+        let z_opts: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","reproject":"cubic","colormap_name":"plasma"}"#,
+        )
+        .unwrap();
+        let zh = engine.compile_zarr_options(z_opts).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_zarr_opts.get(&zh).unwrap();
+            assert_eq!(entry.resample, ResampleMode::Cubic);
+            assert_eq!(entry.colormap, Some(ColormapName::Plasma));
+        });
+    }
+}
+
 #[cfg(feature = "zarr")]
 #[test]
 fn zarr_unscale_transforms_default_rescale_including_negative_scale() {
@@ -830,4 +875,96 @@ async fn unexposed_cog_validator_preserves_warm_blocks_until_size_changes() {
     assert_eq!(after.remote_bytes_fetched, before.remote_bytes_fetched + 3);
     store.insert_remote(url, remote_cog_fixture(512, 187));
     assert_eq!(engine.open_cog(url).await.unwrap().width, 512);
+}
+
+#[tokio::test]
+async fn register_local_cog_overwrite_evicts_superseded_opened_cog_and_blocks() {
+    let store = WasmByteStore::new();
+    let engine = WasmEngine::new(store);
+    let url = "local://overwrite.tif";
+    let opts = RenderOptions {
+        rescale: Some([0., 255.]),
+        ..Default::default()
+    };
+
+    engine.register_local_cog(url.to_string(), remote_cog_fixture(1024, 17));
+    assert_eq!(engine.open_cog(url).await.unwrap().width, 1024);
+    assert_eq!(&engine.render_tile_rgba(url, 0, 0, 0, &opts).await.unwrap()[..4], &[17, 17, 17, 255]);
+    let first_stats = engine.cache_stats();
+    assert_eq!(first_stats.opened_cogs, 1);
+
+    for v in [42u8, 99, 187] {
+        engine.register_local_cog(url.to_string(), remote_cog_fixture(512, v));
+        assert_eq!(engine.open_cog(url).await.unwrap().width, 512);
+        assert_eq!(
+            &engine.render_tile_rgba(url, 0, 0, 0, &opts).await.unwrap()[..4],
+            &[v, v, v, 255]
+        );
+        let stats = engine.cache_stats();
+        assert_eq!(
+            stats.opened_cogs, 1,
+            "re-registering local COG must evict superseded #gen=N OpenedCog entries"
+        );
+        assert!(
+            stats.cached_blocks <= first_stats.cached_blocks,
+            "re-registering local COG must not accumulate zombie decoded blocks ({} > {})",
+            stats.cached_blocks,
+            first_stats.cached_blocks
+        );
+    }
+}
+
+#[tokio::test]
+async fn batch_render_revalidates_warm_no_store_cog_once_and_caches_compiled_base_plans() {
+    use crate::batch::BatchTileFormat;
+
+    let url = "https://example.test/batch_no_store_1323.tif";
+    let store = WasmByteStore::new();
+    store.set_remote_headers(url, "no-store", true);
+    store.insert_remote(url, remote_cog_fixture(512, 42));
+
+    let engine = WasmEngine::new(store);
+    let handle = engine
+        .compile_render_options(RenderOptions {
+            rescale: Some([0.0, 255.0]),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut coords = Vec::with_capacity(16);
+    for y in 0..4_u32 {
+        for x in 0..4_u32 {
+            coords.push([2, x, y]);
+        }
+    }
+
+    let warm = engine
+        .render_tiles_batch_with_handle(url, &coords, handle, BatchTileFormat::Rgba)
+        .await
+        .unwrap();
+    assert_eq!(warm.ok_count(), 16);
+
+    // Confirm base_plans memoized `(band_count=1, asset_count=1)` on the compiled handle.
+    engine.with_tables(|t| {
+        let entry = t.compiled_render_opts.get(&handle).unwrap();
+        let plans = entry.base_plans.read().unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].0, (1, 1));
+    });
+
+    // Warm repeat of 16 tiles on a `no-store` COG opens CogReader ONCE -> 1-byte probe total!
+    let before = engine.cache_stats();
+    let repeat = engine
+        .render_tiles_batch_with_handle(url, &coords, handle, BatchTileFormat::Rgba)
+        .await
+        .unwrap();
+    let after = engine.cache_stats();
+    assert_eq!(repeat.ok_count(), 16);
+    assert_eq!(
+        after.remote_bytes_fetched - before.remote_bytes_fetched,
+        1,
+        "16-tile warm no-store batch must issue 1 revalidation byte probe, not 16"
+    );
+    assert_eq!(after.cache_misses, before.cache_misses);
+    assert_eq!(after.tiles_rendered - before.tiles_rendered, 16);
 }

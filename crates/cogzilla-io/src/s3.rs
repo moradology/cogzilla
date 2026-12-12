@@ -586,7 +586,7 @@ pub async fn fetch_web_identity_credentials_from(
             format!("STS returned HTTP {}", resp.status().as_u16()),
         ));
     }
-    let body = crate::read_response_capped(resp, crate::xml::RESPONSE_CAP)
+    let body = crate::cloud::read_response_capped(resp, crate::xml::RESPONSE_CAP)
         .await
         .map_err(|e| CredentialError::new("aws-sts", "body", e.to_string()))?;
     std::str::from_utf8(&body)
@@ -1532,6 +1532,7 @@ async fn fetch_s3_query_inner(
             validator,
             max_bytes.map(|cap| cap as u64),
             max_bytes,
+            None,
             attempt_ctx,
         )
         .await

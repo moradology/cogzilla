@@ -60,6 +60,7 @@ fn single_band_and_rgb_defaults() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn expression_presets_multi_expr_and_sar_rgb() {
     // Spectral preset NDVI uses preset default rescale (-1, 1) and Grayscale default colormap.
@@ -142,6 +143,7 @@ fn expression_presets_multi_expr_and_sar_rgb() {
     ));
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn dem_and_expression_compose_instead_of_dropping_algorithm() {
     let plan = RenderOptions {
@@ -356,6 +358,7 @@ fn quality_and_color_formula_propagate() {
     assert!(plan.color_formula.is_some());
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn into_read_opts_matches_render_options() {
     let opts = RenderOptions {
@@ -388,6 +391,7 @@ fn into_read_opts_matches_render_options() {
     ));
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn into_read_opts_algorithm_precedence_and_unsupported_ops() {
     // DEM algorithm alone -> NotImplemented (cannot be represented in ReadOpts).

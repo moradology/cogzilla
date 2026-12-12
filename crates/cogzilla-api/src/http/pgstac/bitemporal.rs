@@ -28,7 +28,7 @@ use crate::http::array_resolve::attach_x_assets;
 use crate::http::band_request::{apply_unscale_cogs, aspect_preserving_dims};
 use crate::http::mosaic_bitemporal::{TemporalOutputSpec, encode_temporal_selected_output};
 use crate::http::ogc::{TileRequestParams, build_tile_request};
-use crate::http::parsing::{parse_ext_format, parse_y_scale_ext, reads_whole_numbers, resolve_query_dims};
+use crate::http::parsing::{parse_pq_ext_format, parse_y_scale_ext, reads_whole_numbers, resolve_query_dims};
 use crate::http::query::ParsedQuery;
 use crate::http::responses::to_http_response_cached;
 use crate::stats::{PolygonMask, extract_geojson_crs};
@@ -226,6 +226,15 @@ async fn handle_temporal_point(
     Ok(resp)
 }
 
+/// Temporal tile cache key; salted with the `Accept`-negotiated format so variants never collide.
+fn temporal_tile_cache_key(
+    base: &str, rest: &[&str], raw_query: &str, negotiation: &crate::http::accept::Negotiation, sig: &str,
+) -> String {
+    let path = format!("pgstac_twin:{base}:{}", rest.join("/"));
+    let key = crate::http::accept::TileVariantKey::new(&path, negotiation, None).cache_key(raw_query);
+    format!("{key}|[{sig}]")
+}
+
 struct PgTemporalTileReq<'a> {
     base: &'a str,
     rest: &'a [&'a str],
@@ -259,8 +268,8 @@ async fn handle_temporal_tile(
     let sig_entries: Vec<_> = rw.plans.iter().zip(&per_win)
         .map(|(p, items)| (p.range.normalized_key(), p.selection.name().into_owned(), items.iter().map(item_name).collect()))
         .collect();
-    let cache_key = format!("pgstac_twin:{base}:{}?{}|[{}]", rest.join("/"), ctx.raw_query, temporal_window_cache_sig(&sig_entries));
-    let auto_fmt = ext.is_empty() && pq.format_param.is_none();
+    let cache_key = temporal_tile_cache_key(base, rest, ctx.raw_query, &pq.negotiation, &temporal_window_cache_sig(&sig_entries));
+    let auto_fmt = crate::http::format::FormatRequest::is_auto_request((!ext.is_empty()).then_some(ext), &pq);
     let dim = (side as f32 + 2.0 * pq.buffer).round() as u32;
     let (pq_c, engine) = (pq.clone(), Arc::clone(ctx.engine));
 
@@ -330,7 +339,7 @@ async fn handle_temporal_part(
     )? else { return Ok(no_content()); };
     let geom = bbox_polygon(wgs_bbox);
     let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-    let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality).map_err(|e| engine_error(&e))?;
+    let (fmt, ct) = parse_pq_ext_format(ext, &pq).map_err(|e| engine_error(&e))?;
     let rw = resolve_pg_windows(pg, rec, &pq, pairs).await?;
     let per_win = query_window_items(pg, &rw, &geom, rw.query.limits, part_grid(size, wgs_bbox), rw.query.lookup).await?;
     let first_cog = per_win.iter().find_map(|items| items.first()).and_then(|it| asset_hrefs(it, rw.asset_names.iter().map(String::as_str)).ok()).and_then(|hs| hs.into_iter().next());

@@ -58,11 +58,16 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) area_weighted: bool,
     pub(in crate::http) webp_quality: Option<f32>,
     pub(in crate::http) jpeg_quality: u8,
+    pub(in crate::http) jxl_quality: Option<f32>,
+    pub(in crate::http) quality_lossless: bool,
+    pub(in crate::http) negotiation: crate::http::accept::Negotiation,
     pub(crate) expr_raw: Option<String>,
     pub(crate) nodata: Option<f64>,
     pub(crate) nodata_i64: Option<i64>,
     pub(crate) nodata_u64: Option<u64>,
     pub(crate) unscale: bool,
+    /// `?vertical_datum=`: heights of DEM outputs referred to this datum (#789).
+    pub(crate) vertical_datum: Option<cogzilla_tiler::VerticalDatum>,
     pub(in crate::http) strict: bool,
     pub(in crate::http) return_mask: bool,
     pub(in crate::http) return_geometry: bool,
@@ -126,7 +131,18 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) algorithm_params_unread: Option<String>,
     pub(in crate::http) colormap_explicit: bool,
     pub(in crate::http) colormap_name_set: bool,
+    pub(in crate::http) custom_colormap_name: Option<String>,
+    pub(in crate::http) registered_colormap: Option<cogzilla_tiler::CustomColormap>,
+    pub(in crate::http) registered_algorithm: Option<std::sync::Arc<dyn cogzilla_tiler::CustomAlgorithm>>,
     pub(in crate::http) colormap_type_linear: bool,
+    /// `colormap_2d=`: built-in 2D colormap for two-channel visual output.
+    pub(in crate::http) colormap_2d: Option<cogzilla_tiler::Colormap2dName>,
+    /// `colormap_space=`: colour space for `colormap_type=linear` ramps.
+    pub(in crate::http) colormap_space: cogzilla_tiler::ColormapSpace,
+    /// `uv_frame=`: frame of a vector-field algorithm's `(U, V)` components.
+    pub(in crate::http) uv_frame: cogzilla_tiler::UvFrame,
+    /// Set by `/cog/tiles`, the only route that renders vector-field algorithms.
+    pub(in crate::http) vector_field_route: bool,
     pub(in crate::http) max_size_zero: bool,
     pub(in crate::http) zarr_variable: Option<String>,
     pub(in crate::http) zarr_group: Option<String>,
@@ -167,6 +183,19 @@ pub(crate) struct EpochWindow {
 }
 
 impl ParsedQuery {
+    /// Build a [`cogzilla_tiler::CustomAlgorithmInvocation`] when a custom algorithm was
+    /// resolved from [`crate::TileEngine`].
+    pub(in crate::http) fn custom_algorithm_invocation(
+        &self,
+    ) -> Option<cogzilla_tiler::CustomAlgorithmInvocation> {
+        self.registered_algorithm.as_ref().map(|alg| {
+            cogzilla_tiler::CustomAlgorithmInvocation::with_params(
+                std::sync::Arc::clone(alg),
+                self.algorithm_params.clone().map(std::sync::Arc::new),
+            )
+        })
+    }
+
     #[inline]
     pub(in crate::http) fn has_explicit_tile_size(&self) -> bool {
         self.keys
@@ -319,8 +348,13 @@ pub(in crate::http) fn parse_bool(v: &str) -> Option<bool> {
 pub(in crate::http) fn decode_format_alias(raw: &str) -> String {
     let fmt = percent_decode(raw).trim().to_ascii_lowercase();
     match fmt.as_str() {
-        "geotiff" => "tif".to_string(),
+        "geotiff" | "image/tiff" | "image/geotiff" => "tif".to_string(),
         "raw_f32" => "f32".to_string(),
+        "image/png" => "png".to_string(),
+        "image/jpeg" | "image/jpg" => "jpg".to_string(),
+        "image/webp" => "webp".to_string(),
+        "image/avif" => "avif".to_string(),
+        "image/jxl" => "jxl".to_string(),
         _ => fmt,
     }
 }

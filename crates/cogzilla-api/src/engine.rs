@@ -27,10 +27,17 @@ pub const MOSAIC_SCENES_AHEAD: usize = cogzilla_tiler::MOSAIC_SCENES_AHEAD;
 
 
 /// Shared startup configuration for `cogzilla-server` and `cogzilla-lambda`.
-#[derive(Debug, Clone)]
+/// `Default` is an all-empty configuration for struct-update syntax
+/// (`EngineBootConfig { proj_network: true, ..Default::default() }`); servers should start from
+/// `Config::engine_boot_config`.
+#[derive(Debug, Clone, Default)]
 pub struct EngineBootConfig {
     pub cache_mb: usize,
     pub tile_cache_mb: usize,
+    /// Total Zarr byte-cache budget in MiB (`0` disables Zarr chunk/shard-index caching).
+    pub zarr_cache_mb: usize,
+    /// Total PMTiles byte-cache budget in MiB (`0` disables leaf-dir/decoded-tile caching).
+    pub pmtiles_cache_mb: usize,
     pub disk_cache_mb: u64,
     pub disk_cache_dir: Option<std::path::PathBuf>,
     /// Optional explicit transient working-memory budget in MiB (`Some(0)` = unlimited,
@@ -44,6 +51,22 @@ pub struct EngineBootConfig {
     /// Whether to disable all HTML UI pages (`/`, `/docs`, `*/map.html`, `*/viewer`, etc.),
     /// returning `404 Not Found` while keeping JSON/API/raster routes active (default `false`).
     pub disable_html_ui: bool,
+    /// Whether extensionless tile requests negotiate AVIF/WebP from `Accept` (default `false`).
+    pub accept_negotiation: bool,
+    /// Base cross-request remote range coalescing idle window in ms (`0` disables; server default `3`).
+    pub range_coalesce_ms: u64,
+    /// Maximum adaptive cross-request remote range coalescing hold window in ms (server default `10`).
+    pub range_coalesce_max_ms: u64,
+    /// Directory that relative `datum_grids` files resolve against.
+    pub proj_data_dir: Option<std::path::PathBuf>,
+    /// `(source EPSG, file)` PROJ GeoTIFF horizontal shift grids loaded at boot (#789).
+    pub datum_grids: Vec<(u16, String)>,
+    /// Range-read grids missing locally from the PROJ CDN; `false` makes no grid requests (#789).
+    pub proj_network: bool,
+    /// Trusted grid base URL replacing `https://cdn.proj.org/` (mirrors, tests).
+    pub proj_network_url: Option<String>,
+    /// Refuse Helmert fallbacks when a datum's grid is unavailable.
+    pub proj_strict_grids: bool,
 }
 
 /// Default byte budget for the per-engine MosaicJSON document cache (32 MiB).
@@ -485,6 +508,9 @@ pub struct TileEngine {
     pub store: Arc<CogStore>,
     scenes: DashMap<String, Vec<Arc<OpenedCog>>, ahash::RandomState>,
     catalogs: DashMap<String, CatalogEntry, ahash::RandomState>,
+    custom_colormaps: DashMap<String, cogzilla_tiler::CustomColormap, ahash::RandomState>,
+    custom_algorithms: DashMap<String, Arc<dyn cogzilla_tiler::CustomAlgorithm>, ahash::RandomState>,
+    custom_datasets: DashMap<String, cogzilla_tiler::DynDatasetReader, ahash::RandomState>,
     catalog_generation: AtomicU64,
     json_catalog_cache_epoch: AtomicU64,
     dynamic_catalog_total_bytes: AtomicU64,
@@ -498,6 +524,7 @@ pub struct TileEngine {
     pub mosaicjson_cache: Arc<BoundedDocCache<MosaicJsonCacheEntry>>,
     pub geoparquet_cache: cogzilla_tiler::BoundedGeoparquetCache,
     pub tile_cache: Arc<TileCache>,
+    pub(crate) metatiles: Option<Arc<cogzilla_tiler::metatile::DynamicMetatileScheduler>>,
     pub auto_rescale_cache: Arc<cogzilla_tiler::AutoRescaleCache>,
     tile_cache_epoch: AtomicU64,
     tile_cache_sync_lock: std::sync::Mutex<()>,
@@ -511,6 +538,7 @@ pub struct TileEngine {
     trust_proxy_headers: bool,
     public_url: Option<String>,
     disable_html_ui: bool,
+    accept_negotiation: bool,
 }
 
 impl std::fmt::Debug for TileEngine {
@@ -519,6 +547,9 @@ impl std::fmt::Debug for TileEngine {
         f.debug_struct("TileEngine")
             .field("scenes", &self.scenes.len())
             .field("catalogs", &self.catalogs.len())
+            .field("custom_colormaps", &self.custom_colormaps.len())
+            .field("custom_algorithms", &self.custom_algorithms.len())
+            .field("custom_datasets", &self.custom_datasets.len())
             .field("startup_mosaics", &startup_mosaics)
             .field("registered_mosaic_bytes", &self.registered_mosaic_bytes())
             .field("max_registered_mosaic_bytes", &self.max_registered_mosaic_bytes)
@@ -532,6 +563,7 @@ impl std::fmt::Debug for TileEngine {
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("public_url", &self.public_url)
             .field("disable_html_ui", &self.disable_html_ui)
+            .field("accept_negotiation", &self.accept_negotiation)
             .finish_non_exhaustive()
     }
 }
@@ -541,12 +573,286 @@ impl TileEngine {
         Self::with_store(Arc::new(CogStore::new(cache_max_bytes)))
     }
 
+    /// Test engine whose tiler uses `grids` for datum and geoid grids (#789).
+    #[cfg(test)]
+    pub(crate) fn with_shift_grids_for_test(grids: Arc<cogzilla_tiler::shift_grid::ShiftGridRegistry>) -> Self {
+        let store = Arc::new(CogStore::new(1 << 20));
+        let tiler = TilerContext::from_cog_store((*store).clone()).with_shift_grids(grids);
+        Self::with_tiler(store, tiler, 1 << 20)
+    }
+
     pub fn with_store(store: Arc<CogStore>) -> Self {
         Self::with_store_and_tile_cache(store, 0)
     }
 
     pub fn with_store_and_tile_cache(store: Arc<CogStore>, tile_cache_max_bytes: usize) -> Self {
-        let tiler = Arc::new(TilerContext::from_cog_store((*store).clone()));
+        Self::with_tiler(
+            store.clone(),
+            TilerContext::from_cog_store((*store).clone()),
+            tile_cache_max_bytes,
+        )
+    }
+
+    /// Convenience one-liner mounting any [`cogzilla_tiler::ByteStore`] (e.g. `MemoryByteStore`
+    /// or a `#2721` middleware-wrapped store) as this engine's storage backend while preserving
+    /// `UrlAllowlist::from_env()` and L1 block caching.
+    pub fn with_byte_store<S: cogzilla_tiler::ByteStore>(store: S, cache_max_bytes: usize) -> Self {
+        Self::with_store(Arc::new(CogStore::from_byte_store(store, cache_max_bytes)))
+    }
+
+    /// Register a custom [`cogzilla_tiler::ByteStore`] for a URI scheme (e.g. `"mem"` or `"mycorp"`).
+    ///
+    /// URIs matching `<scheme>://...` are served transparently across COG, Zarr, STAC, Mosaic, and
+    /// PMTiles routes while inheriting this engine's allowlist, singleflight block cache, coalescer,
+    /// and disk cache. Clears rendered tiles so re-binding a scheme never serves stale tiles.
+    pub fn register_scheme_store<S: cogzilla_tiler::ByteStore>(
+        &self,
+        scheme: &str,
+        store: S,
+    ) -> Result<(), cogzilla_tiler::IoError> {
+        self.store.register_scheme_store(scheme, store)?;
+        self.tile_cache.clear();
+        Ok(())
+    }
+
+    /// Builder-style variant of [`Self::register_scheme_store`].
+    pub fn with_scheme_store<S: cogzilla_tiler::ByteStore>(
+        self,
+        scheme: &str,
+        store: S,
+    ) -> Result<Self, cogzilla_tiler::IoError> {
+        self.register_scheme_store(scheme, store)?;
+        Ok(self)
+    }
+
+    /// Register a custom named 256-entry RGBA LUT colormap (accessible via `?colormap_name=<name>`
+    /// and `/colorMaps/{name}`).
+    ///
+    /// Accepts `[[u8; 4]; 256]`, `&[[u8; 4]; 256]`, or `Arc<[[u8; 4]; 256]>`.
+    pub fn register_colormap(
+        &self,
+        name: impl Into<String>,
+        lut: impl std::borrow::Borrow<[[u8; 4]; 256]>,
+    ) {
+        let cmap = cogzilla_tiler::CustomColormap::from_rgba_lut(lut.borrow());
+        self.register_custom_colormap(name, cmap);
+    }
+
+    /// Register any [`cogzilla_tiler::CustomColormap`] (discrete, linear, or interval) under `name`.
+    /// Clears rendered tile cache so hot-swapped colormaps take effect immediately.
+    pub fn register_custom_colormap(
+        &self,
+        name: impl Into<String>,
+        colormap: cogzilla_tiler::CustomColormap,
+    ) {
+        let key = name.into().trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.custom_colormaps.insert(key, colormap);
+            self.tile_cache.clear();
+        }
+    }
+
+    /// Remove a previously registered custom colormap, clearing cached tiles if present.
+    pub fn unregister_colormap(&self, name: &str) -> bool {
+        let key = name.trim().to_ascii_lowercase();
+        let removed = self.custom_colormaps.remove(&key).is_some();
+        if removed {
+            self.tile_cache.clear();
+        }
+        removed
+    }
+
+    /// Builder-style variant of [`Self::register_colormap`].
+    pub fn with_colormap(
+        self,
+        name: impl Into<String>,
+        lut: impl std::borrow::Borrow<[[u8; 4]; 256]>,
+    ) -> Self {
+        self.register_colormap(name, lut);
+        self
+    }
+
+    /// Builder-style variant of [`Self::register_custom_colormap`].
+    pub fn with_custom_colormap(
+        self,
+        name: impl Into<String>,
+        colormap: cogzilla_tiler::CustomColormap,
+    ) -> Self {
+        self.register_custom_colormap(name, colormap);
+        self
+    }
+
+    /// Look up a registered custom colormap by name (case-insensitive).
+    pub fn custom_colormap(&self, name: &str) -> Option<cogzilla_tiler::CustomColormap> {
+        if self.custom_colormaps.is_empty() {
+            return None;
+        }
+        let key = name.trim().to_ascii_lowercase();
+        self.custom_colormaps.get(&key).map(|r| r.value().clone())
+    }
+
+    /// Sorted list of registered custom colormap names.
+    pub fn custom_colormap_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .custom_colormaps
+            .iter()
+            .map(|r| r.key().clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Register a pluggable CPU pixel [`cogzilla_tiler::CustomAlgorithm`] under `name`
+    /// (accessible via `?algorithm=<name>` and `/algorithms/{name}`).
+    pub fn register_algorithm<A: cogzilla_tiler::CustomAlgorithm>(
+        &self,
+        name: impl Into<String>,
+        algorithm: A,
+    ) {
+        self.register_algorithm_arc(name, Arc::new(algorithm));
+    }
+
+    /// Register a shared `Arc<dyn CustomAlgorithm>` under `name`.
+    /// Clears rendered tile cache so hot-swapped algorithms take effect immediately.
+    pub fn register_algorithm_arc(
+        &self,
+        name: impl Into<String>,
+        algorithm: Arc<dyn cogzilla_tiler::CustomAlgorithm>,
+    ) {
+        let key = name.into().trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.custom_algorithms.insert(key, algorithm);
+            self.tile_cache.clear();
+        }
+    }
+
+    /// Remove a previously registered custom algorithm, clearing cached tiles if present.
+    pub fn unregister_algorithm(&self, name: &str) -> bool {
+        let key = name.trim().to_ascii_lowercase();
+        let removed = self.custom_algorithms.remove(&key).is_some();
+        if removed {
+            self.tile_cache.clear();
+        }
+        removed
+    }
+
+    /// Builder-style variant of [`Self::register_algorithm`].
+    pub fn with_algorithm<A: cogzilla_tiler::CustomAlgorithm>(
+        self,
+        name: impl Into<String>,
+        algorithm: A,
+    ) -> Self {
+        self.register_algorithm(name, algorithm);
+        self
+    }
+
+    /// Look up a registered custom algorithm by name (case-insensitive).
+    pub fn custom_algorithm(
+        &self,
+        name: &str,
+    ) -> Option<Arc<dyn cogzilla_tiler::CustomAlgorithm>> {
+        if self.custom_algorithms.is_empty() {
+            return None;
+        }
+        let key = name.trim().to_ascii_lowercase();
+        self.custom_algorithms.get(&key).map(|r| Arc::clone(r.value()))
+    }
+
+    /// Sorted list of registered custom algorithm names.
+    pub fn custom_algorithm_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .custom_algorithms
+            .iter()
+            .map(|r| r.key().clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Register a custom [`cogzilla_tiler::DatasetReader`] under `name`, exposing it via
+    /// `/datasets/{name}/{info,bounds,tilejson.json,tiles/...,preview,bbox/...,point/...,statistics}`
+    /// and `/tiles/{name}/{z}/{x}/{y}.{ext}`.
+    pub fn register_dataset<R: cogzilla_tiler::DatasetReader + 'static>(
+        &self,
+        name: impl Into<String>,
+        reader: R,
+    ) {
+        self.register_erased_dataset(name, Arc::new(reader));
+    }
+
+    /// Register an already-erased [`cogzilla_tiler::DynDatasetReader`] under `name`.
+    /// Clears rendered tile cache so hot-swapped datasets take effect immediately.
+    pub fn register_erased_dataset(
+        &self,
+        name: impl Into<String>,
+        reader: cogzilla_tiler::DynDatasetReader,
+    ) {
+        let key = name.into();
+        if !key.is_empty() {
+            self.custom_datasets.insert(key, reader);
+            self.tile_cache.clear();
+        }
+    }
+
+    /// Remove a previously registered custom dataset reader, clearing cached tiles if present.
+    pub fn unregister_dataset(&self, name: &str) -> bool {
+        let removed = self.custom_datasets.remove(name).is_some();
+        if removed {
+            self.tile_cache.clear();
+        }
+        removed
+    }
+
+    /// Builder-style variant of [`Self::register_dataset`].
+    pub fn with_dataset<R: cogzilla_tiler::DatasetReader + 'static>(
+        self,
+        name: impl Into<String>,
+        reader: R,
+    ) -> Self {
+        self.register_dataset(name, reader);
+        self
+    }
+
+    /// Look up a registered custom dataset reader by name.
+    pub fn custom_dataset(&self, name: &str) -> Option<cogzilla_tiler::DynDatasetReader> {
+        if self.custom_datasets.is_empty() {
+            return None;
+        }
+        self.custom_datasets.get(name).map(|r| Arc::clone(r.value()))
+    }
+
+    /// Sorted list of registered custom dataset names.
+    pub fn custom_dataset_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .custom_datasets
+            .iter()
+            .map(|r| r.key().clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Look up a named dataset as a unified [`cogzilla_tiler::DynDatasetReader`], checking
+    /// custom registered datasets first and then registered local COGs.
+    pub fn dataset(&self, name: &str) -> Option<cogzilla_tiler::DynDatasetReader> {
+        if let Some(custom) = self.custom_dataset(name) {
+            return Some(custom);
+        }
+        if let Ok(Some(cog)) = self.store.get_registered_fresh(name) {
+            return Some(Arc::new(cogzilla_tiler::CogReader::from_opened(
+                Arc::clone(&self.tiler),
+                cog,
+            )));
+        }
+        None
+    }
+
+    fn with_tiler(
+        store: Arc<CogStore>,
+        tiler: TilerContext<CogStore>,
+        tile_cache_max_bytes: usize,
+    ) -> Self {
+        let tiler = Arc::new(tiler);
         let gpu = tiler.gpu.clone();
         // Size admission for the GPU while its init is still running in the background. Pending
         // is read first: once it reads false, the slot's value is final.
@@ -560,6 +866,9 @@ impl TileEngine {
             store,
             scenes: DashMap::with_hasher(ahash::RandomState::new()),
             catalogs: DashMap::with_hasher(ahash::RandomState::new()),
+            custom_colormaps: DashMap::with_hasher(ahash::RandomState::new()),
+            custom_algorithms: DashMap::with_hasher(ahash::RandomState::new()),
+            custom_datasets: DashMap::with_hasher(ahash::RandomState::new()),
             catalog_generation: AtomicU64::new(0),
             json_catalog_cache_epoch: AtomicU64::new(0),
             dynamic_catalog_total_bytes: AtomicU64::new(0),
@@ -579,6 +888,12 @@ impl TileEngine {
             stac_cache: cogzilla_tiler::stac::BoundedStacCache::default(),
             mosaicjson_cache,
             geoparquet_cache: cogzilla_tiler::BoundedGeoparquetCache::default(),
+            metatiles: match env_u64_positive("COGZILLA_DYNAMIC_METATILE_MS", 0) {
+                0 => None,
+                ms => Some(Arc::new(cogzilla_tiler::metatile::DynamicMetatileScheduler::new(
+                    std::time::Duration::from_millis(ms.min(100)),
+                ))),
+            },
             tile_cache: Arc::new(TileCache::new(tile_cache_max_bytes)),
             auto_rescale_cache,
             tile_cache_epoch: AtomicU64::new(0),
@@ -592,6 +907,7 @@ impl TileEngine {
             trust_proxy_headers: false,
             public_url: None,
             disable_html_ui: false,
+            accept_negotiation: false,
         }
     }
 
@@ -718,6 +1034,18 @@ impl TileEngine {
         self.disable_html_ui
     }
 
+    /// Configure `Accept`-header format negotiation for extensionless tile routes (default `false`).
+    pub fn with_accept_negotiation(mut self, enabled: bool) -> Self {
+        self.accept_negotiation = enabled;
+        self
+    }
+
+    /// Whether extensionless tile routes negotiate AVIF/WebP from `Accept`.
+    #[inline]
+    pub fn accept_negotiation(&self) -> bool {
+        self.accept_negotiation
+    }
+
     /// Returns the active GPU backend when the `gpu` feature is enabled and hardware initialized,
     /// or `None` on CPU-only builds / hosts without a usable GPU.
     #[inline]
@@ -741,6 +1069,8 @@ impl TileEngine {
             cfg.max_working_mem_mb,
             cfg.cache_mb,
             cfg.tile_cache_mb,
+            cfg.zarr_cache_mb,
+            cfg.pmtiles_cache_mb,
         );
         let working_mem = Arc::new(cogzilla_tiler::WorkingMemoryBudget::new(
             working_mem_bytes,
@@ -753,8 +1083,13 @@ impl TileEngine {
                 "configured transient working-memory budget"
             );
         }
+        let (shift_grids, grid_errors) = load_proj_grids(&cfg);
         let mut store = CogStore::new(cfg.cache_mb.saturating_mul(1024 * 1024))
-            .with_working_mem(working_mem);
+            .with_working_mem(working_mem)
+            .with_adaptive_range_coalescing(
+                std::time::Duration::from_millis(cfg.range_coalesce_ms),
+                std::time::Duration::from_millis(cfg.range_coalesce_max_ms),
+            );
         if cfg.disk_cache_mb > 0 {
             let dir = cfg
                 .disk_cache_dir
@@ -780,14 +1115,24 @@ impl TileEngine {
                 }
             }
         }
+        for error in &grid_errors {
+            tracing::warn!(%error, "skipping datum shift grid");
+        }
         Arc::new(
-            Self::with_store_and_tile_cache(
-                Arc::new(store),
+            Self::with_tiler(
+                Arc::new(store.clone()),
+                TilerContext::from_cog_store(store)
+                    .with_zarr_pmtiles_cache_bytes(
+                        (cfg.zarr_cache_mb as u64).saturating_mul(1024 * 1024),
+                        (cfg.pmtiles_cache_mb as u64).saturating_mul(1024 * 1024),
+                    )
+                    .with_shift_grids(Arc::new(shift_grids)),
                 cfg.tile_cache_mb.saturating_mul(1024 * 1024),
             )
             .with_trust_proxy_headers(cfg.trust_proxy_headers)
             .with_public_url(cfg.public_url)
-            .with_disable_html_ui(cfg.disable_html_ui),
+            .with_disable_html_ui(cfg.disable_html_ui)
+            .with_accept_negotiation(cfg.accept_negotiation),
         )
     }
 
@@ -1335,3 +1680,23 @@ impl TileEngine {
 
 #[cfg(test)]
 mod tests;
+
+/// Datum and geoid grid sources from boot config (#789). The network store exists only when
+/// `proj_network` is on, so with it off no grid request can be made.
+fn load_proj_grids(cfg: &EngineBootConfig) -> (cogzilla_tiler::shift_grid::ShiftGridRegistry, Vec<String>) {
+    use cogzilla_tiler::shift_grid::{GridSources, ProjGridStore, RemoteGtg, ShiftGridRegistry};
+    let mut errors = Vec::new();
+    let network = if cfg.proj_network {
+        let store = match cfg.proj_network_url.as_deref() {
+            Some(url) => ProjGridStore::with_base(url).map_err(|e| errors.push(e.to_string())).ok(),
+            None => ProjGridStore::cdn().map_err(|e| errors.push(e.to_string())).ok(),
+        };
+        store.map(|s| Arc::new(RemoteGtg::new(s)))
+    } else {
+        None
+    };
+    let sources = GridSources { proj_data: cfg.proj_data_dir.clone(), network, strict: cfg.proj_strict_grids };
+    let (reg, more) = ShiftGridRegistry::load_with(sources, &cfg.datum_grids);
+    errors.extend(more);
+    (reg, errors)
+}

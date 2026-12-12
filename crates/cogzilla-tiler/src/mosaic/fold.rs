@@ -230,6 +230,10 @@ impl<T: Sample> OpenFold<T> {
     /// Push one scene's band-major samples, uncollapsed [`DtypeRule`] bitset, and integer-source
     /// flag into the fold, consuming `self` and transitioning to [`FoldStep::Done`] as soon as
     /// the reduction reaches completion.
+    #[cfg_attr(
+        any(target_arch = "wasm32", not(all(feature = "native-io", feature = "zonal"))),
+        allow(dead_code)
+    )]
     pub(crate) fn push_scene(
         mut self,
         samples: impl Iterator<Item = T>,
@@ -244,6 +248,26 @@ impl<T: Sample> OpenFold<T> {
             FoldStep::Continue(self)
         }
     }
+}
+
+impl OpenFold<f32> {
+    pub(crate) fn push_f32_scene_slice(
+        mut self,
+        samples: &[f32],
+        scene_rule: DtypeRule,
+        integer: bool,
+    ) -> FoldStep<f32> {
+        self.dtype_rule = self.dtype_rule.merge(scene_rule);
+        self.fold.add_f32_slice(samples, integer);
+        if self.fold.is_done() {
+            FoldStep::Done(self.close())
+        } else {
+            FoldStep::Continue(self)
+        }
+    }
+}
+
+impl<T: Sample> OpenFold<T> {
 
     pub(crate) fn push_last_band_scene(
         mut self,
@@ -778,22 +802,24 @@ impl SceneErrorTracker {
         self.rendered_any || self.saw_oob
     }
 
-    pub(crate) fn record_open_error(
+    pub(crate) fn record_open_error<U: AsRef<str>>(
         &mut self,
-        scene: &[String],
+        scene: &[U],
         err: TilerError,
         tolerate_failure: bool,
         redact_urls: bool,
     ) -> Result<(), TilerError> {
         let err = match (err, scene.first()) {
-            (TilerError::Io(io), Some(uri)) => asset_fetch_error(uri, io),
+            (TilerError::Io(io), Some(uri)) => asset_fetch_error(uri.as_ref(), io),
             (other, _) => other,
         };
         if tolerate_failure && is_skippable_scene_error(&err) {
             if redact_urls {
-                self.failed_assets.extend(scene.iter().map(|u| cogzilla_io::redact_http_url(u)));
+                self.failed_assets
+                    .extend(scene.iter().map(|u| cogzilla_io::redact_http_url(u.as_ref())));
             } else {
-                self.failed_assets.extend(scene.iter().cloned());
+                self.failed_assets
+                    .extend(scene.iter().map(|u| u.as_ref().to_owned()));
             }
             self.last_err = Some(err);
             Ok(())
@@ -805,7 +831,7 @@ impl SceneErrorTracker {
     pub(crate) fn observe_render<T>(
         &mut self,
         res: Result<T, TilerError>,
-        scene: &[String],
+        scene: &[impl AsRef<str>],
         tolerate_failure: bool,
     ) -> Result<Option<T>, TilerError> {
         match res {
@@ -813,17 +839,29 @@ impl SceneErrorTracker {
                 self.rendered_any = true;
                 Ok(Some(bytes))
             }
-            Err(TilerError::NotFound(_)) => {
-                self.saw_oob = true;
+            Err(e) => {
+                self.record_render_error(e, scene, tolerate_failure)?;
                 Ok(None)
             }
-            Err(e) if tolerate_failure && is_skippable_scene_error(&e) => {
-                self.failed_assets.extend(scene.iter().cloned());
-                self.last_err = Some(e);
-                Ok(None)
-            }
-            Err(e) => Err(e),
         }
+    }
+
+    pub(crate) fn record_render_error<U: AsRef<str>>(
+        &mut self,
+        err: TilerError,
+        scene: &[U],
+        tolerate_failure: bool,
+    ) -> Result<(), TilerError> {
+        match err {
+            TilerError::NotFound(_) => self.saw_oob = true,
+            e if tolerate_failure && is_skippable_scene_error(&e) => {
+                self.failed_assets
+                    .extend(scene.iter().map(|u| u.as_ref().to_owned()));
+                self.last_err = Some(e);
+            }
+            e => return Err(e),
+        }
+        Ok(())
     }
 
     #[inline]
@@ -837,16 +875,21 @@ impl SceneErrorTracker {
         self.failed_assets.extend(other.failed_assets);
     }
 
-    pub(crate) fn finish_temporal_window(
-        self,
-        window_idx: usize,
-        failed_assets: &mut Vec<String>,
-    ) -> Result<(), TilerError> {
+    pub(crate) fn check_temporal_window(&mut self) -> Result<(), TilerError> {
         if !self.rendered_any
-            && let Some(err) = self.last_err
+            && let Some(err) = self.last_err.take()
         {
             return Err(err);
         }
+        Ok(())
+    }
+
+    pub(crate) fn finish_temporal_window(
+        mut self,
+        window_idx: usize,
+        failed_assets: &mut Vec<String>,
+    ) -> Result<(), TilerError> {
+        self.check_temporal_window()?;
         failed_assets.extend(
             self.failed_assets
                 .into_iter()
@@ -1198,7 +1241,6 @@ pub(crate) fn promote_by_last_band_style(
 /// Resolve the `absent` nodata sentinel for a scene from an explicit override or a COG header.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn scene_absent_f64(nodata_override: Option<f64>, cog: &OpenedCog) -> f64 {
     nodata_override
         .or(cog.index.nodata_f64)
@@ -1206,9 +1248,25 @@ pub(crate) fn scene_absent_f64(nodata_override: Option<f64>, cog: &OpenedCog) ->
         .unwrap_or(0.0)
 }
 
+/// Dtype imposed by a selection before the route's source-dtype fallback.
+#[cfg_attr(
+    any(target_arch = "wasm32", not(all(feature = "native-io", feature = "zonal"))),
+    allow(dead_code)
+)]
+pub(crate) fn selection_sample_type(method: Selection) -> Option<SampleType> {
+    match method {
+        Selection::Count => Some(SampleType::Uint8),
+        s if s.is_dispersion() => Some(SampleType::Float64),
+        _ => None,
+    }
+}
+
 /// Resolve the typed `.npy` [`SampleType`] for `f64` mosaic outputs.
+#[cfg_attr(
+    any(target_arch = "wasm32", not(all(feature = "native-io", feature = "zonal"))),
+    allow(dead_code)
+)]
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn resolve_f64_npy_sample_type(
     method: Selection,
     scene_count: usize,
@@ -1216,17 +1274,13 @@ pub(crate) fn resolve_f64_npy_sample_type(
     widest: Option<SampleType>,
 ) -> SampleType {
     match method {
-        Selection::Count => {
-            if scene_count <= 255 {
-                SampleType::Uint8
-            } else {
-                SampleType::Uint16
-            }
-        }
-        Selection::Stdev => SampleType::Float64,
+        Selection::Count if scene_count > 255 => SampleType::Uint16,
         Selection::Iqr => SampleType::Float32,
-        _ if force_float64 => SampleType::Float64,
-        _ => widest.unwrap_or(SampleType::Float64),
+        _ => selection_sample_type(method).unwrap_or(if force_float64 {
+            SampleType::Float64
+        } else {
+            widest.unwrap_or(SampleType::Float64)
+        }),
     }
 }
 

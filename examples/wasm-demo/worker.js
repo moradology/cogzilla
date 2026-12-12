@@ -7,10 +7,8 @@ let proxyFetchInstalled = false;
 let nextFetchId = 1;
 const pendingFetches = new Map();
 
-function installSharedFetchProxy() {
-  if (proxyFetchInstalled) return;
-  proxyFetchInstalled = true;
-  globalThis.fetch = async (input, init = {}) => {
+function createSharedFetchTransport() {
+  return async (input, init = {}) => {
     const isReq = typeof Request !== 'undefined' && input instanceof Request;
     const url = isReq ? input.url : String(input);
     const method = (init.method || (isReq ? input.method : 'GET') || 'GET').toUpperCase();
@@ -29,6 +27,9 @@ function installSharedFetchProxy() {
     });
     const rawCache = init.cache !== undefined ? init.cache : (isReq ? input.cache : undefined);
     const cache = rawCache && rawCache !== 'default' ? rawCache : undefined;
+    const credentials =
+      init.credentials !== undefined ? init.credentials : (isReq ? input.credentials : undefined);
+    const mode = init.mode !== undefined ? init.mode : (isReq ? input.mode : undefined);
     const fetchId = nextFetchId++;
     return new Promise((resolve, reject) => {
       const onAbort = () => {
@@ -55,9 +56,22 @@ function installSharedFetchProxy() {
         method,
         headers: hdrObj,
         ...(cache ? { cache } : {}),
+        ...(credentials ? { credentials } : {}),
+        ...(mode ? { mode } : {}),
       });
     });
   };
+}
+
+function installSharedFetchProxy(wasmMod) {
+  if (proxyFetchInstalled) return;
+  proxyFetchInstalled = true;
+  const proxyFetch = createSharedFetchTransport();
+  if (wasmMod && typeof wasmMod.set_fetch === 'function') {
+    wasmMod.set_fetch(proxyFetch);
+  } else {
+    globalThis.fetch = proxyFetch;
+  }
 }
 
 async function ensureInit(
@@ -68,9 +82,6 @@ async function ensureInit(
   compressedRangeCacheBytes,
   zarrLatestTtlMs,
 ) {
-  if (useSharedFetch) {
-    installSharedFetchProxy();
-  }
   if (!mod) {
     mod = await import(jsUrl || './pkg/cogzilla_wasm.js');
   }
@@ -79,6 +90,9 @@ async function ensureInit(
       ? await mod.default({ module_or_path: module })
       : await mod.default();
     wasmMemory = exports?.memory || null;
+    if (useSharedFetch) {
+      installSharedFetchProxy(mod);
+    }
     if (blockCacheBytes > 0 && typeof mod.set_block_cache_bytes === 'function') {
       mod.set_block_cache_bytes(blockCacheBytes);
     }
@@ -301,6 +315,28 @@ self.onmessage = async (event) => {
         self.postMessage({ id, ok: true, result: buf }, [buf]);
         return;
       }
+      case 'render_terrain_tile': {
+        const u8 = await mod.render_terrain_tile(
+          msg.url,
+          msg.z,
+          msg.x,
+          msg.y,
+          msg.optsJson || '{}',
+        );
+        const buf = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+          ? u8.buffer
+          : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+        self.postMessage({ id, ok: true, result: buf }, [buf]);
+        return;
+      }
+      case 'compute_viewshed_cog': {
+        const u8 = await mod.compute_viewshed_cog(msg.url, msg.optsJson || '{}');
+        const buf = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+          ? u8.buffer
+          : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+        self.postMessage({ id, ok: true, result: buf }, [buf]);
+        return;
+      }
       case 'cache_stats': {
         const s = mod.cache_stats();
         try {
@@ -312,6 +348,9 @@ self.onmessage = async (event) => {
               cache_hits: s.cache_hits,
               cache_misses: s.cache_misses,
               remote_bytes_fetched: s.remote_bytes_fetched,
+              compressed_cache_bytes: s.compressed_cache_bytes ?? 0,
+              compressed_cache_cap: s.compressed_cache_cap ?? 0,
+              compressed_cache_hits: s.compressed_cache_hits ?? 0,
               memory_bytes: wasmMemory ? wasmMemory.buffer.byteLength : 0,
             },
           });

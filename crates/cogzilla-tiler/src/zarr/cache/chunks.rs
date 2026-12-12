@@ -91,6 +91,11 @@ impl std::fmt::Debug for ZarrRemoteChunkCache {
 }
 
 impl ZarrRemoteChunkCache {
+    /// Effective byte budget of the raw compressed-chunk cache.
+    pub fn max_bytes(&self) -> u64 {
+        self.inner.max_bytes()
+    }
+
     pub fn new(max_bytes: u64) -> Self {
         Self::with_size_cache_capacity(max_bytes, MAX_ZARR_SIZE_CACHE_ENTRIES as u64)
     }
@@ -273,11 +278,35 @@ impl ZarrRemoteChunkCache {
     }
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct OwnedDecodedFlight<'a> {
+    owner: StripedFlightOwner<'a, cogzilla_zarr::DecodedFlightResult>,
+    cache: &'a ZarrDecodedChunkCache,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl cogzilla_zarr::DecodedChunkFlightLeader for OwnedDecodedFlight<'_> {
+    fn finish(self: Box<Self>, result: cogzilla_zarr::DecodedFlightResult) {
+        if let cogzilla_zarr::DecodedFlightResult::Ready(ref entry) = result {
+            self.owner.put_if_current(
+                &self.cache.inner,
+                Arc::clone(self.owner.key()),
+                Arc::clone(entry),
+                entry.byte_len(),
+            );
+        }
+        self.owner.finish(result);
+    }
+}
+
 /// Dedicated bounded LRU cache for already-decoded native-endian N-D Zarr chunks (2D/3D/4D/5D/N-D,
-/// both sharded inner chunks and unsharded chunks). Prevents repeated gzip/zstd/blosc
-/// decompression when distinct `?sel=` slices or overlapping tiles read from the same N-D chunk.
+/// both sharded inner chunks and unsharded chunks) with cross-tile striped batch singleflight.
+/// Prevents repeated fetches and gzip/zstd/blosc decompression when distinct `?sel=` slices or
+/// overlapping tiles read from the same N-D chunk.
 pub struct ZarrDecodedChunkCache {
     inner: SingleflightLruCache<Arc<cogzilla_zarr::ValidatedChunkEntry>>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    decoded_flights: StripedFlights<cogzilla_zarr::DecodedFlightResult>,
 }
 
 impl std::fmt::Debug for ZarrDecodedChunkCache {
@@ -293,6 +322,8 @@ impl ZarrDecodedChunkCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             inner: SingleflightLruCache::with_max_entry_bytes(max_bytes, 16 * 1024 * 1024),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            decoded_flights: StripedFlights::new(),
         }
     }
 
@@ -306,9 +337,12 @@ impl ZarrDecodedChunkCache {
     }
 
     /// Resize the decoded-chunk cache budget in place, evicting excess `Ready` entries while
-    /// preserving in-flight singleflight locks.
+    /// preserving in-flight singleflight locks (detaching flights when disabled with `0`).
     pub fn set_max_bytes(&self, max_bytes: u64) {
         self.inner.set_max_bytes(max_bytes);
+        if max_bytes == 0 {
+            self.clear();
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<Arc<cogzilla_zarr::ValidatedChunkEntry>> {
@@ -334,7 +368,60 @@ impl ZarrDecodedChunkCache {
         self.inner.put_if_epoch(key, entry, len, expected_epoch);
     }
 
+    /// Atomically classify a batch of decoded-chunk cache keys for `group` as cache hits,
+    /// followers of an in-flight fetch+decode, or newly owned misses.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) fn claim_many<'a>(
+        &'a self,
+        group: &str,
+        keys: &[Arc<str>],
+        expected_epoch: u64,
+    ) -> Option<Vec<cogzilla_zarr::DecodedChunkClaim<'a>>> {
+        if !self.is_enabled() || self.inner.clear_epoch() != expected_epoch {
+            return None;
+        }
+        let mut stale = false;
+        let claims = self.decoded_flights.claim_many(
+            group,
+            keys,
+            || {
+                let cur = self.inner.clear_epoch();
+                if cur != expected_epoch {
+                    stale = true;
+                }
+                cur
+            },
+            |k| self.get(k),
+            |claim| match claim {
+                FlightClaim::Hit(entry) => cogzilla_zarr::DecodedChunkClaim::Hit(entry),
+                FlightClaim::Owner(owner) => cogzilla_zarr::DecodedChunkClaim::Owner(Box::new(
+                    OwnedDecodedFlight { owner, cache: self },
+                )),
+                FlightClaim::Follower(mut rx) => {
+                    cogzilla_zarr::DecodedChunkClaim::Follower(Box::pin(async move {
+                        loop {
+                            if let Some(res) = rx.borrow().clone() {
+                                return Some(res);
+                            }
+                            if rx.changed().await.is_err() {
+                                return rx.borrow().clone();
+                            }
+                        }
+                    }))
+                }
+            },
+        );
+        if stale {
+            drop(claims);
+            return None;
+        }
+        Some(claims)
+    }
+
     pub fn clear(&self) {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        self.inner.clear_with(|| self.decoded_flights.clear_all());
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         self.inner.clear();
     }
 

@@ -52,13 +52,13 @@ import mercantile
 import psutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oracle_lib import measure_images, wait_ready
+from oracle_lib import measure_images, pick_distinct_ports, wait_ready
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "benches" / "results" / "s3"
 COGZILLA_BIN = ROOT / "target" / "release" / "cogzilla-server"
 
-PORTS = {"cogzilla": 18811, "titiler": 18812}
+PORTS: dict[str, int] = {}
 
 S2 = "s3://sentinel-cogs/sentinel-s2-l2a-cogs/13/T/EE/2024/9/S2A_13TEE_20240929_0_L2A"
 S2_ITEM = (
@@ -213,7 +213,7 @@ class Server:
         )
         url = f"http://127.0.0.1:{PORTS[self.name]}/healthz"
         t0 = time.time()
-        wait_ready(url, timeout_s=60.0, poll_s=0.2, req_timeout_s=1.0)
+        wait_ready(url, timeout_s=60.0, poll_s=0.2, req_timeout_s=1.0, proc=self.proc)
         if self.name == "titiler":
             # every worker must be up before we call the fleet "ready"
             while len(self.procs()) < self.titiler_workers + 1 and time.time() - t0 < 60:
@@ -612,8 +612,17 @@ def main():
     ap.add_argument("--duration", type=float, default=8.0, help="seconds per hot load step")
     ap.add_argument("--titiler-workers", type=int, default=os.cpu_count())
     ap.add_argument("--cache-mb", type=int, default=512, help="cogzilla --cache-mb")
+    ap.add_argument("--port-cw", type=int, default=None, help="cogzilla port (default: COGZILLA_PORT env or free port)")
+    ap.add_argument("--port-tt", type=int, default=None, help="TiTiler port (default: TITILER_PORT env or free port)")
     ap.add_argument("--run-id", default=time.strftime("%Y%m%d-%H%M%S"))
     args = ap.parse_args()
+    cw_override = args.port_cw if args.port_cw is not None else (
+        int(os.environ["COGZILLA_PORT"]) if os.environ.get("COGZILLA_PORT") else None
+    )
+    tt_override = args.port_tt if args.port_tt is not None else (
+        int(os.environ["TITILER_PORT"]) if os.environ.get("TITILER_PORT") else None
+    )
+    PORTS["cogzilla"], PORTS["titiler"] = pick_distinct_ports(2, overrides=(cw_override, tt_override))
     args.workloads = [w for w in args.workloads.split(",") if w]
     args.servers = [x for x in args.servers.split(",") if x]
     args.concurrency = [int(c) for c in args.concurrency.split(",")]

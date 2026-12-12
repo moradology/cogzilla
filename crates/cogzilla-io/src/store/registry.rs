@@ -37,6 +37,31 @@ fn canon_f64_bits(v: f64) -> u64 {
     }
 }
 
+/// Normalize and validate a custom URI scheme (e.g. `"mem"` or `"mycorp://"` -> `"mycorp"`).
+///
+/// Rejects empty, malformed RFC 3986 schemes, and `"file"` (to prevent shadowing local path
+/// handling).
+pub(super) fn normalize_custom_scheme(raw: &str) -> Result<String, IoError> {
+    let trimmed = raw.trim().strip_suffix("://").unwrap_or(raw.trim());
+    let lower = trimmed.to_ascii_lowercase();
+    let valid = !lower.is_empty()
+        && lower.as_bytes()[0].is_ascii_alphabetic()
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    if !valid {
+        return Err(IoError::InvalidUri(format!(
+            "invalid custom URI scheme '{raw}' (must match RFC 3986 scheme syntax [a-z][a-z0-9+.-]*)"
+        )));
+    }
+    if lower == "file" {
+        return Err(IoError::InvalidUri(
+            "cannot override built-in 'file' URI scheme with a custom ByteStore".into(),
+        ));
+    }
+    Ok(lower)
+}
+
 /// Exact collision-free cache key for [`CogStore::with_rpc`] views.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct RpcViewKey {
@@ -162,6 +187,13 @@ pub(super) struct CogStoreInner {
     pub(super) dynamic_creds: Arc<crate::s3::DynamicCredsCache>,
     pub(super) gcs_token_cache: Arc<crate::cloud::GcsTokenCache>,
     pub(super) azure_token_cache: Arc<crate::cloud::AzureTokenCache>,
+    /// Custom URI scheme stores (lowercased scheme name without `://`) registered via
+    /// [`crate::CogStoreBuilder::register_scheme_store`] or [`CogStore::register_scheme_store`].
+    pub(super) scheme_stores: DashMap<String, Arc<dyn crate::erased::ErasedByteStore>, ahash::RandomState>,
+    /// Optional catch-all fallback [`crate::ByteStore`] for any URI whose scheme is not
+    /// explicitly matched in `scheme_stores` (configured via [`crate::CogStoreBuilder::fallback_store`]
+    /// or [`CogStore::from_byte_store`]). Still subject to `CogStore::allowlist`.
+    pub(super) fallback_store: Option<Arc<dyn crate::erased::ErasedByteStore>>,
 }
 
 impl crate::budget::EvictTarget for CogStore {
@@ -224,7 +256,7 @@ pub struct CogStore {
     #[cfg(test)]
     pub(super) gcs_cfg: Option<crate::cloud::GcsConfig>,
     pub metrics: Arc<IoMetrics>,
-    /// Bounded TTL for remote source cache revalidation (`COGZILLA_CACHE_TTL_SECS`, default 5s).
+    /// Bounded TTL for remote source cache revalidation (default 5s).
     pub remote_cache_ttl: Duration,
     /// Monotonic counter incremented whenever any cached source is invalidated or deleted,
     /// allowing downstream caches (e.g. rendered tile cache) to flush stale entries in O(1).
@@ -833,7 +865,64 @@ impl CogStore {
         }
     }
 
+    pub(super) fn custom_scheme_store(
+        &self,
+        uri: &str,
+    ) -> Option<Arc<dyn crate::erased::ErasedByteStore>> {
+        if !self.inner.scheme_stores.is_empty()
+            && let Some((raw_scheme, _)) = uri.split_once("://")
+            && !raw_scheme.is_empty()
+        {
+            let found = if raw_scheme.bytes().all(|b| !b.is_ascii_uppercase()) {
+                self.inner
+                    .scheme_stores
+                    .get(raw_scheme)
+                    .map(|r| Arc::clone(r.value()))
+            } else {
+                let lower = raw_scheme.to_ascii_lowercase();
+                self.inner
+                    .scheme_stores
+                    .get(&lower)
+                    .map(|r| Arc::clone(r.value()))
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        self.inner.fallback_store.as_ref().map(Arc::clone)
+    }
+
+    /// Register a custom [`crate::ByteStore`] for a URI scheme (e.g. `"mem"` or `"mycorp"`).
+    ///
+    /// URIs matching `<scheme>://...` are routed through `store` while still enforcing this
+    /// `CogStore`'s [`crate::UrlAllowlist`], singleflight L1 decoded/raw block caches, range
+    /// coalescing, and optional disk cache.
+    pub fn register_scheme_store<S: crate::byte_store::ByteStore>(
+        &self,
+        scheme: &str,
+        store: S,
+    ) -> Result<(), IoError> {
+        self.register_erased_scheme_store(scheme, Arc::new(store))
+    }
+
+    /// Register an already-erased [`crate::ErasedByteStore`] for a URI scheme.
+    pub fn register_erased_scheme_store(
+        &self,
+        scheme: &str,
+        store: Arc<dyn crate::erased::ErasedByteStore>,
+    ) -> Result<(), IoError> {
+        let normalized = normalize_custom_scheme(scheme)?;
+        self.inner.scheme_stores.insert(normalized, store);
+        Ok(())
+    }
+
     pub(super) fn open_source_unchecked(&self, uri: &str) -> Result<CogSource, IoError> {
+        if let Some(store) = self.custom_scheme_store(uri) {
+            return Ok(CogSource::Custom {
+                uri: uri.to_string(),
+                store,
+            });
+        }
         CogSource::open_remote_with_configs(
             uri,
             if is_cloud_scheme(uri) {
@@ -995,7 +1084,8 @@ impl CogStore {
                     CogSource::RemoteS3 { .. }
                     | CogSource::RemoteHttp { .. }
                     | CogSource::RemoteGcs { .. }
-                    | CogSource::RemoteAzure { .. } => {
+                    | CogSource::RemoteAzure { .. }
+                    | CogSource::Custom { .. } => {
                         // Speculative 128 KiB single-RTT header read for COGs; if any IFD or tag
                         // array lies further in the file (e.g. non-COG GeoTIFFs with trailing IFDs),
                         // jump directly to its offset with a bounded range request instead of

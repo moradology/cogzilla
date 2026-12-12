@@ -3,8 +3,10 @@ use std::sync::atomic::Ordering;
 
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 use cogzilla_io::MemoryByteStore;
+#[cfg(feature = "expr-vm")]
+use cogzilla_kernel::ExprProgram;
 use cogzilla_kernel::{
-    ColormapName, ComplexMode, DemAlgorithm, ExprProgram, OutputFormat, PansharpenParams,
+    ColormapName, ComplexMode, DemAlgorithm, OutputFormat, PansharpenParams,
     ResampleMode, SpectralExpr,
 };
 use cogzilla_proj::{TileCoord, tile_bounds_3857, tile_ground_dxy_3857};
@@ -310,6 +312,7 @@ async fn fetch_tile_bands_validates_band_bounds_and_error_messages() {
     assert_eq!(fetched.b0, vec![1, 0, 1]);
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn render_tile_sized_out_of_bounds_and_bbox_only_style_errors() {
     let bytes = make_const_bands_cog(16, 16, [0.0, 0.0, 20.0, 20.0], &[10.0, 20.0, 30.0]);
@@ -398,6 +401,7 @@ async fn render_tile_sized_out_of_bounds_and_bbox_only_style_errors() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
     let bytes = make_const_bands_cog(16, 16, [-20.0, -20.0, 25.0, 25.0], &[10.0, 30.0, 50.0]);
@@ -565,6 +569,7 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
     );
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn render_tile_sized_dem_terrain_nodata_and_complex_validation() {
     let bytes = make_const_bands_cog(16, 16, [-20.0, -20.0, 25.0, 25.0], &[100.0]);

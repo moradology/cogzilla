@@ -8,8 +8,10 @@ import unittest
 from typing import Any
 
 from scripts.crates_release import (
+    PublishReport,
     RateLimitError,
     ReleaseError,
+    _parse_packages_arg,
     check_crates_io_version,
     check_sparse_index_version,
     classify_registry_states,
@@ -63,6 +65,7 @@ def _metadata(
     excluded: list[str],
     *,
     waves: dict[str, list[str]] | None = None,
+    default_wave: str | None = None,
 ) -> dict[str, Any]:
     publish_meta: dict[str, Any] = {
         "allowlist": allowlist,
@@ -70,6 +73,8 @@ def _metadata(
     }
     if waves is not None:
         publish_meta["waves"] = waves
+    if default_wave is not None:
+        publish_meta["default_wave"] = default_wave
     return {
         "workspace_members": [p["id"] for p in packages],
         "packages": packages,
@@ -245,6 +250,45 @@ class ValidateAndPlanTest(unittest.TestCase):
         )
         self.assertEqual(plan2.ordered_crates, ("a", "c"))
 
+    def test_default_wave_applied_and_overridden(self) -> None:
+        pkgs = [_pkg("a"), _pkg("b", deps=[_dep("a")]), _pkg("c", deps=[_dep("b")])]
+        meta = _metadata(
+            pkgs,
+            allowlist=["a", "b", "c"],
+            excluded=[],
+            waves={"core": ["a", "b"]},
+            default_wave="core",
+        )
+        self.assertEqual(validate_and_plan(meta, "0.14.0").ordered_crates, ("a", "b"))
+        self.assertEqual(
+            validate_and_plan(meta, "0.14.0", selected_packages=["c"]).ordered_crates,
+            ("c",),
+        )
+
+    def test_rejects_empty_or_whitespace_packages(self) -> None:
+        meta = _metadata([_pkg("a")], allowlist=["a"], excluded=[])
+        for bad in ("", " , ", ","):
+            with self.subTest(raw=bad):
+                with self.assertRaisesRegex(ReleaseError, "at least one crate name"):
+                    _parse_packages_arg(bad)
+        with self.assertRaisesRegex(ReleaseError, "at least one crate name"):
+            validate_and_plan(meta, "0.14.0", selected_packages=["   "])
+
+    def test_rejects_wave_missing_internal_dependency(self) -> None:
+        pkgs = [_pkg("a"), _pkg("b", deps=[_dep("a")])]
+        meta = _metadata(
+            pkgs,
+            allowlist=["a", "b"],
+            excluded=[],
+            waves={"incomplete": ["b"]},
+        )
+        with self.assertRaisesRegex(ReleaseError, r"missing internal dependencies: b -> a"):
+            validate_and_plan(meta, "0.14.0", wave="incomplete")
+
+    def test_summary_omits_resume_command_when_no_pending(self) -> None:
+        report = PublishReport(tag="v0.14.0", version="0.14.0", error="late error")
+        self.assertNotIn("Resume command:", report.format_summary())
+
 
 class RegistryAndResumablePublishTest(unittest.TestCase):
     def test_check_crates_io_version_responses(self) -> None:
@@ -399,7 +443,7 @@ class RegistryAndResumablePublishTest(unittest.TestCase):
         self.assertEqual(report.retry_after, 120.0)
         summary = report.format_summary()
         self.assertIn("Resume command:", summary)
-        self.assertIn("--tag v0.14.0", summary)
+        self.assertIn("--tag v0.14.0 --packages b,c", summary)
 
 
 class RunVerifyTest(unittest.TestCase):

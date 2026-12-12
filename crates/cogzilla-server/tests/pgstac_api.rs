@@ -150,16 +150,18 @@ async fn openapi_lists_every_pgstac_operation() {
         ("/searches/{search_id}/feature/{width}x{height}.{format}", "post"),
         ("/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}", "get"),
         ("/collections/{collection_id}/items/{item_id}/preview/{width}x{height}.{format}", "get"),
+        ("/collections/{collection_id}/wms", "get"),
+        ("/searches/{search_id}/wms", "get"),
     ] {
         assert!(paths[path][method]["summary"].is_string(), "{method} {path}");
     }
-    // titiler-pgstac 3.2 has 63 operations under these two prefixes.
+    // titiler-pgstac 3.2 has 63 operations under these two prefixes, plus cogzilla's 2 /wms routes.
     let listed: usize = paths
         .iter()
         .filter(|(p, _)| p.starts_with("/searches") || p.starts_with("/collections"))
         .map(|(_, m)| m.as_object().map_or(0, |o| o.len()))
         .sum();
-    assert_eq!(listed, 63);
+    assert_eq!(listed, 65);
 }
 
 #[tokio::test]
@@ -1075,7 +1077,15 @@ async fn pgstac_routes_accept_exactly_what_openapi_advertises() {
         if !(path.starts_with("/searches/") || path.starts_with("/collections/")) || fill(path).contains('{') {
             continue;
         }
-        let base = format!("{}?assets=visual", fill(path));
+        let base = if path.ends_with("/wms") {
+            let layer = if path.starts_with("/collections/") { cid } else { sid.as_str() };
+            format!(
+                "{}?assets=visual&REQUEST=GetMap&VERSION=1.3.0&LAYERS={layer}&STYLES=&CRS=CRS:84&BBOX=6.5,44.5,7.5,45.5&WIDTH=64&HEIGHT=64&FORMAT=image/png",
+                fill(path)
+            )
+        } else {
+            format!("{}?assets=visual", fill(path))
+        };
         let http = &http;
         let status = |query: String| {
             let uri = format!("{base}{query}");

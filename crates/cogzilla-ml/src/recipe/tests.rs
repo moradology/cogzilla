@@ -343,3 +343,68 @@ sar_filter = "lee"
         "expected InvalidArgument mentioning sar_filter, got {err:?}"
     );
 }
+
+#[test]
+fn ml_recipe_canonical_option_names_table_parity_973() {
+    use cogzilla_tiler::CANONICAL_OPTION_NAMES;
+
+    for spec in CANONICAL_OPTION_NAMES {
+        match spec.concept {
+            "bands" => {
+                assert_eq!(spec.canonical, "bidx");
+                for key in [spec.canonical, "bands"] {
+                    let toml = format!(
+                        "version = 1\n[[modalities]]\nname = \"img\"\nuri = \"a.tif\"\n{key} = [3, 2, 1]\n"
+                    );
+                    let rec = parse_simple_toml_recipe(&toml).unwrap();
+                    assert_eq!(rec.modalities[0].bands, vec![3, 2, 1], "TOML key {key}");
+
+                    let json = format!(
+                        r#"{{"version":1,"modalities":[{{"name":"img","uri":"a.tif","{key}":[3,2,1]}}]}}"#
+                    );
+                    let jrec: DatasetRecipe = serde_json::from_str(&json).unwrap();
+                    validate_recipe(&jrec).unwrap();
+                    assert_eq!(jrec.modalities[0].bands, vec![3, 2, 1], "JSON key {key}");
+                }
+            }
+            "resampling" => {
+                assert_eq!(spec.canonical, "resampling");
+                for key in [spec.canonical, "resample", "reproject"] {
+                    let toml = format!(
+                        "version = 1\n[[modalities]]\nname = \"img\"\nuri = \"a.tif\"\n{key} = \"cubic\"\n"
+                    );
+                    let rec = parse_simple_toml_recipe(&toml).unwrap();
+                    assert_eq!(rec.modalities[0].resample, "cubic", "TOML key {key}");
+
+                    let json = format!(
+                        r#"{{"version":1,"modalities":[{{"name":"img","uri":"a.tif","{key}":"cubic"}}]}}"#
+                    );
+                    let jrec: DatasetRecipe = serde_json::from_str(&json).unwrap();
+                    validate_recipe(&jrec).unwrap();
+                    assert_eq!(jrec.modalities[0].resample, "cubic", "JSON key {key}");
+                }
+            }
+            "nodata" => {
+                assert_eq!(spec.canonical, "nodata");
+                let toml = format!(
+                    "version = 1\n[[modalities]]\nname = \"img\"\nuri = \"a.tif\"\n{} = -9999.5\n",
+                    spec.canonical
+                );
+                let rec = parse_simple_toml_recipe(&toml).unwrap();
+                assert_eq!(rec.modalities[0].nodata, Some(-9999.5));
+
+                let json = format!(
+                    r#"{{"version":1,"modalities":[{{"name":"img","uri":"a.tif","{}":-9999.5}}]}}"#,
+                    spec.canonical
+                );
+                let jrec: DatasetRecipe = serde_json::from_str(&json).unwrap();
+                validate_recipe(&jrec).unwrap();
+                assert_eq!(jrec.modalities[0].nodata, Some(-9999.5));
+            }
+            "colormap" | "rescale" | "return_mask" | "scan_limit" => {
+                // Not raster-modality recipe fields (`scan_limit` is checked on CLI flags).
+            }
+            other => panic!("unhandled concept '{other}' in ML recipe parity test"),
+        }
+    }
+}

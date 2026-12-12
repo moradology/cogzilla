@@ -148,7 +148,7 @@ class WorkerClient {
   }
 
   async _handleProxyFetch(msg) {
-    const { fetchId, url, method, headers, cache } = msg;
+    const { fetchId, url, method, headers, cache, credentials, mode } = msg;
     const safeCache = sanitizeCacheMode(cache);
     const ac = new AbortController();
     this.fetchControllers.set(fetchId, ac);
@@ -157,6 +157,8 @@ class WorkerClient {
         method,
         headers,
         ...(safeCache && safeCache !== 'default' ? { cache: safeCache } : {}),
+        ...(credentials ? { credentials } : {}),
+        ...(mode ? { mode } : {}),
         signal: ac.signal,
       });
       const body = await resp.arrayBuffer();
@@ -245,7 +247,11 @@ export const DEFAULT_ADAPTIVE_IO = Object.freeze({
   streaming: true,
   targetParallelSpans: 4,
   minParallelSpanBytes: 256 * 1024,
-  bodyStallMs: 1200,
+  balanceSpans: true,
+  minSplitSpanBytes: 3500 * 1024,
+  headerFastPath: true,
+  hedgeMs: 1000,
+  bodyStallMs: 700,
   bodyMinBytesPerSec: 150 * 1024,
   bodyRelativeRatio: 0.35,
   motionInitialMs: 0,
@@ -660,6 +666,41 @@ export class CogzillaWorkerPool {
 
   async openZarr(url, variable = '', selJson = '[]') {
     return this._firstReadyClient().call({ op: 'open_zarr', url, variable, selJson });
+  }
+
+  /**
+   * Ready, non-draining worker with the fewest requests in flight; ties go to the tile's spatial
+   * affinity worker (then the next ones round-robin) so neighbouring tiles share block caches.
+   */
+  _leastLoadedClient(url, z, x, y) {
+    const n = this.clients.length;
+    const start = pickWorkerIndex(url, z, x, y, n);
+    let best = null;
+    for (let k = 0; k < n; k++) {
+      const c = this.clients[(start + k) % n];
+      if (c.ready && !c.draining && (!best || c.inFlightCount < best.inFlightCount)) best = c;
+    }
+    if (!best) throw new Error('No ready workers available');
+    return best;
+  }
+
+  async renderTerrainTile(url, z, x, y, opts = {}) {
+    return this._leastLoadedClient(url, z, x, y).call({
+      op: 'render_terrain_tile',
+      url,
+      z,
+      x,
+      y,
+      optsJson: typeof opts === 'string' ? opts : JSON.stringify(opts),
+    });
+  }
+
+  async computeViewshed(url, opts = {}) {
+    return this._firstReadyClient().call({
+      op: 'compute_viewshed_cog',
+      url,
+      optsJson: typeof opts === 'string' ? opts : JSON.stringify(opts),
+    });
   }
 
   async registerLocalCog(vurl, bytes) {
@@ -1583,6 +1624,9 @@ export class CogzillaWorkerPool {
         acc.cache_hits += s.cache_hits || 0;
         acc.cache_misses += s.cache_misses || 0;
         acc.remote_bytes_fetched += s.remote_bytes_fetched || 0;
+        acc.compressed_cache_bytes += s.compressed_cache_bytes || 0;
+        acc.compressed_cache_cap += s.compressed_cache_cap || 0;
+        acc.compressed_cache_hits += s.compressed_cache_hits || 0;
         acc.memory_bytes += s.memory_bytes || 0;
         return acc;
       },
@@ -1591,6 +1635,9 @@ export class CogzillaWorkerPool {
         cache_hits: 0,
         cache_misses: 0,
         remote_bytes_fetched: 0,
+        compressed_cache_bytes: 0,
+        compressed_cache_cap: 0,
+        compressed_cache_hits: 0,
         memory_bytes: 0,
       },
     );
@@ -1602,6 +1649,9 @@ export class CogzillaWorkerPool {
         cache_hits: workers.cache_hits,
         cache_misses: workers.cache_misses,
         remote_bytes_fetched: workers.remote_bytes_fetched,
+        compressed_cache_bytes: workers.compressed_cache_bytes,
+        compressed_cache_cap: workers.compressed_cache_cap,
+        compressed_cache_hits: workers.compressed_cache_hits,
         memory_bytes: workers.memory_bytes,
         worker_cache_hits: workers.cache_hits,
         worker_cache_misses: workers.cache_misses,
@@ -1617,6 +1667,9 @@ export class CogzillaWorkerPool {
       cache_hits: workers.cache_hits + brokerHits,
       cache_misses: Math.max(0, workers.cache_misses - brokerHits),
       remote_bytes_fetched: Math.max(0, workers.remote_bytes_fetched - brokerBytesSaved),
+      compressed_cache_bytes: workers.compressed_cache_bytes,
+      compressed_cache_cap: workers.compressed_cache_cap,
+      compressed_cache_hits: workers.compressed_cache_hits,
       memory_bytes: workers.memory_bytes,
       worker_cache_hits: workers.cache_hits,
       worker_cache_misses: workers.cache_misses,
@@ -1680,6 +1733,14 @@ export async function createCogzillaEngine(opts = {}) {
   return {
     size: 1,
     openCog: (url) => mod.open_cog(url),
+    async renderTerrainTile(url, z, x, y, opts = {}) {
+      const bytes = await mod.render_terrain_tile(url, z, x, y, typeof opts === 'string' ? opts : JSON.stringify(opts));
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    },
+    async computeViewshed(url, opts = {}) {
+      const bytes = await mod.compute_viewshed_cog(url, typeof opts === 'string' ? opts : JSON.stringify(opts));
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    },
     openZarr: (url, variable = '', selJson = '[]') => mod.open_zarr(url, variable, selJson),
     setZarrLatestTtlMs: async (ms) => {
       const normalized = validateZarrLatestTtlMs(ms);
@@ -1781,6 +1842,9 @@ export async function createCogzillaEngine(opts = {}) {
           cache_hits: s.cache_hits,
           cache_misses: s.cache_misses,
           remote_bytes_fetched: s.remote_bytes_fetched,
+          compressed_cache_bytes: s.compressed_cache_bytes ?? 0,
+          compressed_cache_cap: s.compressed_cache_cap ?? 0,
+          compressed_cache_hits: s.compressed_cache_hits ?? 0,
           memory_bytes: 0,
           worker_cache_hits: s.cache_hits,
           worker_cache_misses: s.cache_misses,

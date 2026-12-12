@@ -326,7 +326,8 @@ pub fn own_error(e: &QueryParseError) -> bool {
         }
         QueryErrorKind::UnsupportedAlgorithm
         | QueryErrorKind::UnsupportedTms
-        | QueryErrorKind::InvalidRange => false,
+        | QueryErrorKind::InvalidRange
+        | QueryErrorKind::UnknownColormapName => false,
     }
 }
 
@@ -396,7 +397,10 @@ pub fn extract_posted_geometries(as_posted: Option<&[u8]>) -> Vec<Value> {
 
 /// Check if an image format extension is known to titiler-pgstac routes.
 pub fn is_known_format(ext: &str) -> bool {
-    matches!(ext, "png" | "npy" | "tif" | "tiff" | "jpeg" | "jpg" | "jp2" | "webp" | "pngraw" | "bin" | "raw" | "f32")
+    matches!(
+        ext,
+        "png" | "npy" | "tif" | "tiff" | "jpeg" | "jpg" | "jp2" | "webp" | "avif" | "pngraw" | "bin" | "raw" | "f32"
+    ) || (ext == "jxl" && cogzilla_tiler::JXL_ENCODE_ENABLED)
 }
 
 /// Validate `tilesize`, `padding`, and `buffer` query parameters (> 0, whole for tilesize/padding).

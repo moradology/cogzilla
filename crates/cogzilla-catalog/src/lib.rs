@@ -121,15 +121,14 @@ impl CatalogError {
 }
 
 pub use catalog::{
-    CatalogFuture, CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog, MosaicJsonCatalog,
-    SceneCatalog, SceneEntry, epoch_int_to_ns, load_catalog_json_file, load_catalog_json_str,
-    load_catalog_json_str_for_uri, parse_iso_datetime_bounds_ns, tile_to_quadkey,
-    wgs84_bbox_to_3857,
+    CatalogFuture, CatalogLookup, CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog,
+    MosaicJsonCatalog, SceneCatalog, SceneEntry, SceneUris, epoch_int_to_ns,
+    load_catalog_json_file, load_catalog_json_str, load_catalog_json_str_for_uri,
+    parse_iso_datetime_bounds_ns, tile_to_quadkey, wgs84_bbox_to_3857,
 };
-pub use coverage::{
-    Coverage, DecodedWkb, Polygon, Ring, SampleGrid, decode_wkb_checked, polygons_from_wkb,
-    wkb_envelope,
-};
+pub use coverage::{Coverage, Polygon, Ring, SampleGrid};
+#[cfg(feature = "parquet")]
+pub use coverage::{DecodedWkb, decode_wkb_checked, polygons_from_wkb, wkb_envelope};
 #[cfg(any(all(feature = "parquet", feature = "native-io", not(target_arch = "wasm32")), all(feature = "browser-parquet", target_arch = "wasm32")))]
 pub use geoparquet::{
     GeoparquetCatalog, GeoparquetOptions, SceneExtent, decoded_column_to_row_values_with_dt,

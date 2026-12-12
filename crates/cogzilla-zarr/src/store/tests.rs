@@ -295,3 +295,26 @@ async fn virtual_resolver_default_batch_preserves_order_and_propagates_errors() 
         Err(ZarrError::Io { ref key, .. }) if key == "k_err"
     ));
 }
+
+#[tokio::test]
+async fn zarr_store_get_byte_range_matches_get_range() {
+    let mut store = MinimalStore::local();
+    store.insert("chunk/0", b"0123456789abcdef".to_vec());
+
+    let r = ByteRange::from_offset_len(4, 6).unwrap();
+    assert_eq!(
+        store.get_byte_range("chunk/0", r).await.unwrap(),
+        Some(b"456789".to_vec())
+    );
+    assert_eq!(
+        store
+            .get_byte_range_validated("chunk/0", r, None)
+            .await
+            .unwrap(),
+        Some(b"456789".to_vec())
+    );
+    assert_eq!(
+        store.get_byte_range("missing", r).await.unwrap(),
+        None
+    );
+}

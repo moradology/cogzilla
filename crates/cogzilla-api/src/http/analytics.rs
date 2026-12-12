@@ -309,12 +309,13 @@ pub(super) async fn handle_mosaic_catalog_profile(
                 if lon_min.is_finite() && lat_min.is_finite() {
                     q.wgs84_bbox = Some([lon_min, lat_min, lon_max, lat_max]);
                 }
-                catalog.query_scenes_3857_async(&q).await?.into_iter()
+                catalog.lookup_scenes_3857(&q).await?.into_iter()
                     .find_map(|s| s.resolve_hrefs(&pq.assets, allow_flat_fallback))
                     .and_then(|v| v.into_iter().next())
             } else { None }
             .ok_or_else(|| TilerError::NotFound("profile transect is completely outside mosaic bounds".into()))?;
             let cog = engine.store.open_uri(&first_url).await.map_err(|e| crate::engine::asset_fetch_error(&first_url, e))?;
+            engine.tiler.prepare_grids(&cog).await;
             discretize_cog_profile(&engine.tiler, &cog, &norm_parts, is_multi, &ProfileSampling::NativeGrid)?
         }
         ref sampling => discretize_non_native(&norm_parts, is_multi, sampling)?,

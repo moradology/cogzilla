@@ -13,6 +13,17 @@ fn key(i: u32) -> BlockKey {
 }
 
 #[test]
+fn masked_and_unmasked_keys_keep_the_full_ifd_index() {
+    let base = key(0);
+    let mut keys = std::collections::HashSet::new();
+    for ifd_idx in [0, 1 << 15, 1 << 16, (1 << 16) + 1] {
+        let masked = BlockKey { ifd_idx, ..base };
+        assert!(keys.insert(masked));
+        assert!(keys.insert(masked.unmasked()));
+    }
+}
+
+#[test]
 fn raw_block_cache_caches_compressed_and_skips_incompressible() {
     let rc = RawBlockCache::new(1024);
     let k_comp = key(1);

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cogzilla_codec::{BandData, DecodedBand, ImageFormatHint};
 use cogzilla_io::IoError;
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 pub use cogzilla_pmtiles::{
     Compression, DirEntry, ErrorKind, PmTilesError, PmTilesHeader, PmTilesMetadata,
     TerrainEncoding, TileType,
@@ -15,14 +15,20 @@ use serde_json::{Value, json};
 
 use crate::error::TilerError;
 
+/// Maximum byte length of an individual tile payload.
 pub const MAX_PMTILES_TILE_BYTES: usize = 32 * 1024 * 1024;
+/// Default memory budget for cached leaf directories.
 pub const MAX_LEAF_DIR_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+/// Default memory budget for decoded tiles.
 pub const MAX_DECODED_TILE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod bake;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod cache;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod dispatch;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod general;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod io;
@@ -35,6 +41,7 @@ pub use self::cache::{
     PmTilesDecodedTileCache, PmTilesFreshness, PmTilesLeafDirCache,
     is_cached_archive_fresh,
 };
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use self::general::{
     PmTilesGeneralLayout, PmTilesGeneralOpts, PmTilesGeneralOutput, PmTilesRasterGrid,
     render_pmtiles_general_raster, render_pmtiles_general_terrain,
@@ -58,32 +65,47 @@ pub use self::render::{PmTilesRenderParams, PmTilesRenderedTile, render_pmtiles_
 // Telemetry & Metrics Snapshots
 // ============================================================================
 
+/// Counters for archive reads, cache hits and decoding.
 #[derive(Debug, Default)]
 pub struct PmTilesMetrics {
+    /// Archives opened.
     pub archives_opened: AtomicU64,
+    /// Leaf directories fetched.
     pub leaf_dir_fetches: AtomicU64,
+    /// Tile payloads fetched.
     pub tiles_fetched: AtomicU64,
+    /// Tiles served from their encoded payload.
     pub passthrough_hits: AtomicU64,
+    /// Tile coordinates absent from the archive.
     pub tile_holes: AtomicU64,
+    /// Number of decoded bytes.
     pub bytes_decoded: AtomicU64,
 }
 
 /// Point-in-time snapshot of [`PmTilesMetrics`] counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PmTilesMetricsSnapshot {
+    /// Archives opened.
     pub archives_opened: u64,
+    /// Leaf directories fetched.
     pub leaf_dir_fetches: u64,
+    /// Tile payloads fetched.
     pub tiles_fetched: u64,
+    /// Tiles served from their encoded payload.
     pub passthrough_hits: u64,
+    /// Tile coordinates absent from the archive.
     pub tile_holes: u64,
+    /// Number of decoded bytes.
     pub bytes_decoded: u64,
 }
 
 impl PmTilesMetrics {
+    /// Create zeroed counters.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Read the current value of each counter.
     pub fn snapshot(&self) -> PmTilesMetricsSnapshot {
         PmTilesMetricsSnapshot {
             archives_opened: self.archives_opened.load(Ordering::Relaxed),
@@ -99,14 +121,23 @@ impl PmTilesMetrics {
 /// Point-in-time snapshot of [`PmTilesState`] telemetry counters and cache occupancy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PmTilesStats {
+    /// Archives opened.
     pub archives_opened: u64,
+    /// Leaf directories fetched.
     pub leaf_dir_fetches: u64,
+    /// Tile payloads fetched.
     pub tiles_fetched: u64,
+    /// Tiles served from their encoded payload.
     pub passthrough_hits: u64,
+    /// Tile coordinates absent from the archive.
     pub tile_holes: u64,
+    /// Number of decoded bytes.
     pub bytes_decoded: u64,
+    /// Number of cached open archives.
     pub archive_cache_entries: usize,
+    /// Bytes occupied by cached leaf directories.
     pub leaf_dir_cache_bytes: u64,
+    /// Bytes occupied by cached decoded tiles.
     pub decoded_tile_cache_bytes: u64,
 }
 
@@ -134,6 +165,15 @@ impl Default for PmTilesState {
 
 impl PmTilesState {
     pub fn new() -> Self {
+        Self::with_total_budget(MAX_LEAF_DIR_CACHE_BYTES + MAX_DECODED_TILE_CACHE_BYTES)
+    }
+
+    /// Construct from one total byte budget, split 1/5 leaf directories and 4/5 decoded tiles.
+    /// 80 MiB gives 16 + 64 MiB; `0` disables both caches.
+    #[cfg_attr(not(all(feature = "native-io", not(target_arch = "wasm32"))), allow(unused_variables))]
+    pub fn with_total_budget(total_bytes: u64) -> Self {
+        let leaf_dir_bytes = total_bytes / 5;
+        let decoded_tile_bytes = total_bytes - leaf_dir_bytes;
         Self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             archive_cache: PmTilesArchiveCache::new(),
@@ -141,9 +181,9 @@ impl PmTilesState {
                 cogzilla_rt::WorkingMemoryBudget::unlimited(),
             )),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            leaf_dir_cache: PmTilesLeafDirCache::new(MAX_LEAF_DIR_CACHE_BYTES),
+            leaf_dir_cache: PmTilesLeafDirCache::new(leaf_dir_bytes),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            decoded_tile_cache: PmTilesDecodedTileCache::new(MAX_DECODED_TILE_CACHE_BYTES),
+            decoded_tile_cache: PmTilesDecodedTileCache::new(decoded_tile_bytes),
             metrics: PmTilesMetrics::new(),
         }
     }

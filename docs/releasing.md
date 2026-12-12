@@ -4,12 +4,12 @@
 
 ## How the release workflows fit together
 
-Pushing a semver tag like `v0.14.0` triggers two independent, serialized GitHub Actions workflows:
+A semver tag identifies the source commit for two independently serialized GitHub Actions workflows.
 
 | Workflow | Concurrency group | What it publishes |
 | :--- | :--- | :--- |
-| [`.github/workflows/release.yml`](../.github/workflows/release.yml) | `release` | Cross-platform `cogzilla-server` tarballs, `cogzilla-lambda` zips, `SHA256SUMS`, the GitHub Release, and multi-arch `ghcr.io/moradology/cogzilla` container images (floating tags managed by [`scripts/release_docker_tags.py`](../scripts/release_docker_tags.py)). |
-| [`.github/workflows/publish-crates.yml`](../.github/workflows/publish-crates.yml) | `crates-io-release` | All allowlisted Rust crates in `[workspace.metadata.publish]`, verified credential-free first and then published to crates.io in dependency order via OIDC Trusted Publishing. |
+| [`.github/workflows/release.yml`](../.github/workflows/release.yml) | `release` | On tag push, cross-platform `cogzilla-server` tarballs, `cogzilla-lambda` zips, `SHA256SUMS`, the GitHub Release, and multi-arch `ghcr.io/moradology/cogzilla` container images (floating tags managed by [`scripts/release_docker_tags.py`](../scripts/release_docker_tags.py)). |
+| [`.github/workflows/publish-crates.yml`](../.github/workflows/publish-crates.yml) | `crates-io-release` | On manual dispatch, the explicitly selected wave or packages. The workflow checks the tagged SHA against main CI, verifies the packages, then publishes from that same SHA via OIDC when `dry_run=false`. |
 
 Keeping crates.io publishing in its own workflow and concurrency group means:
 
@@ -22,6 +22,8 @@ Keeping crates.io publishing in its own workflow and concurrency group means:
 The release scope is declared explicitly in root [`Cargo.toml`](../Cargo.toml) under `[workspace.metadata.publish]`:
 
 - `allowlist`: the 20 publishable workspace crates (from leaf crates `cogzilla-lz4`, `cogzilla-rt`, and `cogzilla-raster` up to `cogzilla-server`).
+- `default_wave = "standalone"` / `waves.standalone`: the 11 standalone libraries, also the default for local `scripts/crates_release.py` commands without `--wave` or `--packages`.
+- `waves.tiler-api` adds the seven tiler and HTTP libraries. `waves.cli` adds `cogzilla-server` and `cogzilla-ml`. Each wave includes all earlier crates so that optional and target-specific dependencies can be checked together. Already-live versions are skipped during upload.
 - `excluded`: non-crates.io workspace members (`cogzilla-lambda`, `cogzilla-py`, `cogzilla-wasm`, `cogmark`), each required to set `publish = false`.
 
 [`scripts/crates_release.py`](../scripts/crates_release.py) derives the exact topological publish order directly from `cargo metadata --no-deps --format-version 1`, covering **all** internal registry dependencies: normal, build, optional, target-specific (`cfg(...)`), and versioned dev-dependencies. It fails fast if:
@@ -36,7 +38,7 @@ The release scope is declared explicitly in root [`Cargo.toml`](../Cargo.toml) u
 `publish-crates.yml` authenticates using [crates.io Trusted Publishing](https://crates.io/docs/trusted-publishing) via `rust-lang/crates-io-auth-action@v1` — no long-lived `CARGO_REGISTRY_TOKEN` secret is stored in GitHub. The `id-token: write` permission is scoped strictly to the `publish` job (never the `verify` job), and the action automatically revokes the short-lived token when the job finishes.
 
 1. In GitHub, create a repository environment named **`crates-io`** (Settings → Environments → New environment). Optionally add required reviewers or deployment branch/tag rules (`v*`).
-2. On [crates.io](https://crates.io), configure a Trusted Publisher for each allowlisted crate with these exact values:
+2. On [crates.io](https://crates.io), configure a Trusted Publisher for each released crate with these exact values:
 
 | Field | Exact value |
 | :--- | :--- |
@@ -46,18 +48,22 @@ The release scope is declared explicitly in root [`Cargo.toml`](../Cargo.toml) u
 | **Workflow filename** | `publish-crates.yml` |
 | **Environment** | `crates-io` |
 
-> [!NOTE]
-> Brand-new crates on crates.io are subject to stricter burst rate limits than version updates to existing crates. If an initial publish hits HTTP 429, wait for the cooldown window and resume from the exact same tag (see [Partial-release recovery](#partial-release-recovery)).
+### Bootstrap a new crate
+
+1. Check out the release tag in a clean checkout. Dispatch the credential-free verification below for that tag and wave and wait for success. Confirm the pending crate names and intended owners.
+2. Create a short-lived crates.io API token under the maintainer account with the `publish-new` scope. Limit it to the intended names where supported. Supply it locally through `CARGO_REGISTRY_TOKEN` using your secret manager.
+3. First publish any already-registered lower-wave dependencies at the new version (for example, dispatch `wave=standalone` at `v0.15.1` via OIDC so `cogzilla-kernel` etc. satisfy `^0.15.1`). Then, from the verified checkout, run `python3 scripts/crates_release.py publish --tag v0.15.1 --wave tiler-api --packages <new-crates>`, substituting the tag and comma-separated names verified above. New crate registrations allow a burst of five followed by one every ten minutes. On HTTP 429, wait until the registry's retry time and rerun the same selection from the same tag. The helper checks the registry and skips accepted versions.
+4. Configure the Trusted Publisher above for each new crate, verify the owners, revoke the bootstrap token on crates.io and unset `CARGO_REGISTRY_TOKEN`. Subsequent updates use the OIDC workflow.
 
 ## Release procedure
 
 ### 1. Bump versions and verify coherence
 
-Update `[workspace.package].version` and all internal crate version entries under `[workspace.dependencies]` in root [`Cargo.toml`](../Cargo.toml) to the new version (for example `0.15.0`), refresh `Cargo.lock`, and validate the workspace:
+Update `[workspace.package].version` and all internal crate version entries under `[workspace.dependencies]` in root [`Cargo.toml`](../Cargo.toml) to the new version (for example `0.15.1`), refresh `Cargo.lock`, and validate the workspace:
 
 ```bash
 cargo metadata --format-version 1 > /dev/null
-python3 scripts/crates_release.py check --tag v0.15.0
+python3 scripts/crates_release.py check --tag v0.15.1 --wave standalone
 ```
 
 `check` validates the allowlist, `publish` flags, tag/version/dependency agreement, and prints the derived topological layers.
@@ -66,16 +72,16 @@ python3 scripts/crates_release.py check --tag v0.15.0
 
 ```bash
 # Full multi-package packaging + compile verification (uses Cargo >= 1.90):
-python3 scripts/crates_release.py verify --tag v0.15.0
+python3 scripts/crates_release.py verify --tag v0.15.1 --wave standalone
 
 # Fast tarball-only check (works offline and on older Cargo versions):
-python3 scripts/crates_release.py verify --tag v0.15.0 --mode package
+python3 scripts/crates_release.py verify --tag v0.15.1 --wave standalone --mode package
 ```
 
 You can also inspect crates.io registry state without uploading anything:
 
 ```bash
-python3 scripts/crates_release.py publish --tag v0.15.0 --dry-run
+python3 scripts/crates_release.py publish --tag v0.15.1 --wave standalone --dry-run
 ```
 
 ### 3. Tag and push
@@ -84,11 +90,11 @@ Once the version-bump PR is merged to `main` and CI is green:
 
 ```bash
 git checkout main && git pull --ff-only
-git tag -a v0.15.0 -m "Release v0.15.0"
-git push origin v0.15.0
+git tag -a v0.15.1 -m "Release v0.15.1"
+git push origin v0.15.1
 ```
 
-Pushing the tag automatically triggers both `release.yml` (binaries, container image, GitHub Release) and `publish-crates.yml` (`verify` → `publish`).
+Pushing the tag starts the binary and container release. Dispatch crates.io verification or publishing separately.
 
 ### 4. Run or dry-run manually in GitHub Actions
 
@@ -96,17 +102,19 @@ You can trigger `publish-crates.yml` on any existing release tag via `workflow_d
 
 ```bash
 # Credential-free verification in CI (no upload, no OIDC token):
-gh workflow run publish-crates.yml -f tag=v0.15.0 -f dry_run=true
+gh workflow run publish-crates.yml --ref v0.15.1 -f tag=v0.15.1 -f wave=tiler-api -f dry_run=true
 
 # Publish (or resume) from an existing tag:
-gh workflow run publish-crates.yml -f tag=v0.15.0 -f dry_run=false
+gh workflow run publish-crates.yml --ref v0.15.1 -f tag=v0.15.1 -f wave=tiler-api -f dry_run=false
 ```
 
-Optional `wave` (matching `[workspace.metadata.publish.waves.<name>]`), `packages` (comma-separated allowlisted crate names), `semver_baseline_rev`, or `semver_baseline_version` inputs can be supplied to verify or promote a subset of crates in topological order and control the `cargo-semver-checks` baseline.
+The workflow reads wave definitions from the tagged manifest. For older tags such as the original `v0.15.0`, supply the intended crate names with `-f packages=...`.
+
+Supply a `wave` (a key under `[workspace.metadata.publish.waves]`) or `packages` (comma-separated allowlisted crate names). To narrow a wave, supply both. The optional `semver_baseline_rev` and `semver_baseline_version` inputs select the compatibility baseline.
 
 ## Semver compatibility checks (`cargo-semver-checks`)
 
-The `verify` job in [`.github/workflows/publish-crates.yml`](../.github/workflows/publish-crates.yml) runs [`scripts/check_semver.py`](../scripts/check_semver.py) using a pinned [`cargo-semver-checks`](https://github.com/obi1kenobi/cargo-semver-checks) release (`cargo-semver-checks@0.51.0`, compatible with Rust `>= 1.93` rustdoc) installed via `taiki-e/install-action@v2`. The pinned version in `scripts/check_semver.py` (`PINNED_CARGO_SEMVER_CHECKS_VERSION`) is checked by [`scripts/test_check_semver.py`](../scripts/test_check_semver.py) so the script and workflow stay in sync.
+The `verify` job in [`.github/workflows/publish-crates.yml`](../.github/workflows/publish-crates.yml) runs [`scripts/check_semver.py`](../scripts/check_semver.py) using a pinned [`cargo-semver-checks`](https://github.com/obi1kenobi/cargo-semver-checks) release (`cargo-semver-checks@0.51.0`, supports rustdoc JSON format 61 emitted by the pinned Rust 1.100.1 toolchain) installed via `taiki-e/install-action@v2`. The pinned version in `scripts/check_semver.py` (`PINNED_CARGO_SEMVER_CHECKS_VERSION`) is checked by [`scripts/test_check_semver.py`](../scripts/test_check_semver.py) so the script and workflow stay in sync.
 
 ### Checked crates and feature matrix
 
@@ -123,7 +131,7 @@ The `verify` job in [`.github/workflows/publish-crates.yml`](../.github/workflow
 
 ### Baseline pinning and transition to crates.io
 
-1. **Before the first crates.io publish** (initial baseline): `scripts/check_semver.py` defaults to `--baseline-rev <DEFAULT_BASELINE_REV>`, a pinned Git commit SHA recording the agreed public surface for `cogzilla-tiler` and `cogzilla-api` (currently `21e81b8e415e74827135243e810b7e3ad7794dcb`). The `verify` job checks out with `fetch-depth: 0` so Git revision baselines resolve reliably.
+1. **Before the first crates.io publish** (initial baseline): `scripts/check_semver.py` defaults to `--baseline-rev <DEFAULT_BASELINE_REV>`, a pinned Git commit SHA recording the agreed public surface for `cogzilla-tiler` and `cogzilla-api` (currently `384516b383b387ceb858fa89c36f7fef7d2f1c0d`). The `verify` job checks out with `fetch-depth: 0` so Git revision baselines resolve reliably.
 2. **After `cogzilla-tiler` and `cogzilla-api` are published to crates.io**: compare against the latest published registry version using `--baseline-version <X.Y.Z>` (or `semver_baseline_version` in `workflow_dispatch`), and update the default baseline when cutting a new minor/major release line.
 
 ### Running locally and in GitHub Actions
@@ -142,10 +150,10 @@ python3 scripts/check_semver.py --baseline-rev v0.14.0
 python3 scripts/check_semver.py --baseline-version 0.14.0
 
 # Verify in GitHub Actions with an explicit crates.io baseline version (dry run):
-gh workflow run publish-crates.yml -f tag=v0.15.0 -f dry_run=true -f semver_baseline_version=0.14.0
+gh workflow run publish-crates.yml -f tag=v0.15.1 -f wave=tiler-api -f dry_run=true -f semver_baseline_version=0.14.0
 ```
 
-To confirm breaking-change detection locally before a release, temporarily remove or change a `pub` item in `crates/cogzilla-tiler/src/lib.rs` or `crates/cogzilla-api/src/lib.rs` and run `python3 scripts/check_semver.py --baseline-rev HEAD`; `cargo-semver-checks` should report the violation and exit non-zero.
+The verification job also compares two versions of a small library with the pinned tool. Removing a public function must fail a patch-release check and report the `function_missing` lint.
 
 ## Partial-release recovery
 
@@ -155,14 +163,14 @@ To confirm breaking-change detection locally before a release, temporarily remov
 2. **Sparse-index visibility wait**: After uploading a crate that has pending downstream dependents, it polls the crates.io sparse index (`https://index.crates.io/...`) until the new version is visible before invoking `cargo publish` on dependents.
 3. **Clear interruption / rate-limit reporting**: If a publish is interrupted or hits HTTP 429, the script exits non-zero and prints the exact lists of `Skipped (already live)`, `Published (this run)`, `Failed`, and `Pending (remaining)` crates along with the resume command.
 
-To resume a partially published release in GitHub Actions, re-run the workflow against the same tag:
+To resume a partially published release in GitHub Actions, re-run the workflow against the same tag and original wave or package selection:
 
 ```bash
-gh workflow run publish-crates.yml -f tag=v0.15.0 -f dry_run=false
+gh workflow run publish-crates.yml -f tag=v0.15.1 -f wave=tiler-api -f dry_run=false
 ```
 
 To resume locally with a crates.io token:
 
 ```bash
-CARGO_REGISTRY_TOKEN=<token> python3 scripts/crates_release.py publish --tag v0.15.0
+python3 scripts/crates_release.py publish --tag v0.15.1 --wave tiler-api
 ```

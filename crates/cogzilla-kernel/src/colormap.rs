@@ -88,6 +88,9 @@ pub enum CustomColormap {
         /// Sorted `(stop_value, [r, g, b, a])` control points.
         stops: Vec<(f32, [u8; 4])>,
         direct_lookup: bool,
+        /// Each stop's OKLab coordinates (same order as `stops`), converted once by
+        /// [`CustomColormap::with_space`] for [`ColormapSpace::Oklab`]; `None` lerps in sRGB.
+        oklab: Option<Box<[[f32; 3]]>>,
     },
     Intervals {
         intervals: Vec<(f32, f32, [u8; 4])>,
@@ -114,6 +117,42 @@ impl CustomColormap {
             extra,
             direct_lookup: true,
         }
+    }
+
+    /// Build a continuous 256-entry RGBA LUT colormap (like built-in [`ColormapName`] ramps).
+    ///
+    /// Uses rescaled `[min, max] -> 0..=255` lookup (`direct_lookup: false`).
+    pub fn from_rgba_lut(entries: &[[u8; 4]; 256]) -> Self {
+        let mut rgba_u32 = [0u32; 256];
+        let mut rgb = [[0u8; 3]; 256];
+        for (idx, &[r, g, b, a]) in entries.iter().enumerate() {
+            rgb[idx] = [r, g, b];
+            rgba_u32[idx] = u32::from_le_bytes([r, g, b, a]);
+        }
+        Self::Discrete {
+            lut: Box::new(ColormapLut::new(rgba_u32, rgb)),
+            extra: HashMap::new(),
+            direct_lookup: false,
+        }
+    }
+
+    /// Sample this colormap across `0..=255` into a 256-entry `[r, g, b, a]` lookup table
+    /// (useful for `/colorMaps/{id}` JSON and legend rendering).
+    pub fn to_rgba_lut(&self) -> [[u8; 4]; 256] {
+        let mut out = [[0u8; 4]; 256];
+        match self {
+            Self::Discrete { lut, .. } => {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    *dst = lut.rgba_u32[i].to_le_bytes();
+                }
+            }
+            Self::Linear { .. } | Self::Intervals { .. } => {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    *dst = self.lookup_range(i as f32, 0.0, 255.0);
+                }
+            }
+        }
+        out
     }
 
     /// Parse a TiTiler custom JSON colormap (object for discrete classes, array for intervals),
@@ -147,6 +186,15 @@ impl CustomColormap {
     ) -> Result<Option<Self>, String> {
         let val: serde_json::Value =
             serde_json::from_str(json_str).map_err(|e| format!("invalid colormap JSON: {e}"))?;
+        Self::from_json_value(&val, rescale_explicit, linear)
+    }
+
+    /// Build a custom colormap from decoded JSON, treating empty maps as absent.
+    pub fn from_json_value(
+        val: &serde_json::Value,
+        rescale_explicit: bool,
+        linear: bool,
+    ) -> Result<Option<Self>, String> {
         if let Some(obj) = val.as_object() {
             if obj.is_empty() {
                 return Ok(None);
@@ -179,6 +227,7 @@ impl CustomColormap {
                 return Ok(Some(Self::Linear {
                     stops,
                     direct_lookup: !rescale_explicit,
+                    oklab: None,
                 }));
             }
             let mut rgba_u32 = [0u32; 256];
@@ -258,6 +307,18 @@ impl CustomColormap {
         }
     }
 
+    /// Interpolate a linear ramp in `space`. For [`ColormapSpace::Oklab`] each stop is converted
+    /// to OKLab once here, so rendering only lerps between the two enclosing stops per pixel.
+    pub fn with_space(self, space: ColormapSpace) -> Self {
+        match self {
+            Self::Linear { stops, direct_lookup, .. } if space == ColormapSpace::Oklab && stops.len() >= 2 => {
+                let lab = stops.iter().map(|&(_, [r, g, b, _])| crate::oklab::srgb_to_oklab([r, g, b])).collect();
+                Self::Linear { stops, direct_lookup, oklab: Some(lab) }
+            }
+            other => other,
+        }
+    }
+
     /// True when this colormap indexes raw (unrescaled) pixel values directly.
     #[inline(always)]
     pub fn uses_direct_lookup(&self) -> bool {
@@ -308,7 +369,7 @@ impl CustomColormap {
                     extra.get(&key).copied().unwrap_or([0; 4])
                 }
             }
-            Self::Linear { stops, .. } => {
+            Self::Linear { stops, oklab, .. } => {
                 let x = x as f32;
                 if stops.is_empty() {
                     return [0, 0, 0, 0];
@@ -331,6 +392,12 @@ impl CustomColormap {
                     return c1;
                 }
                 let t = ((x - k0) / span).clamp(0.0, 1.0);
+                if let Some(lab) = oklab {
+                    let (p, q) = (lab[hi_idx - 1], lab[hi_idx]);
+                    let [r, g, b] = crate::oklab::oklab_to_srgb(std::array::from_fn(|k| p[k] + t * (q[k] - p[k])));
+                    let a = (f32::from(c0[3]) + t * (f32::from(c1[3]) - f32::from(c0[3]))).round().clamp(0.0, 255.0) as u8;
+                    return [r, g, b, a];
+                }
                 let lerp = |a: u8, b: u8| -> u8 {
                     (a as f32 + t * (b as f32 - a as f32))
                         .round()
@@ -351,6 +418,39 @@ impl CustomColormap {
                 }
                 [0, 0, 0, 0]
             }
+        }
+    }
+}
+
+/// Colour space in which `colormap_type=linear` ramps (and 2D colormaps) are interpolated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ColormapSpace {
+    /// Per-channel sRGB lerp (TiTiler default).
+    #[default]
+    Srgb,
+    /// Perceptual OKLab interpolation with gamut clipping.
+    Oklab,
+}
+
+impl std::fmt::Display for ColormapSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Srgb => "srgb",
+            Self::Oklab => "oklab",
+        })
+    }
+}
+
+impl std::str::FromStr for ColormapSpace {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "srgb" => Ok(Self::Srgb),
+            "oklab" => Ok(Self::Oklab),
+            other => Err(cogzilla_raster::ParseEnumError(format!(
+                "unknown colormap_space '{other}' (expected srgb or oklab)"
+            ))),
         }
     }
 }

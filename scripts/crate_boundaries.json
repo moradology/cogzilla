@@ -9,8 +9,10 @@
   "allowed_edges": {
     "cogmark": [
       "cogzilla-codec",
+      "cogzilla-gpu",
       "cogzilla-io",
       "cogzilla-kernel",
+      "cogzilla-pgstac",
       "cogzilla-proj",
       "cogzilla-raster",
       "cogzilla-server",

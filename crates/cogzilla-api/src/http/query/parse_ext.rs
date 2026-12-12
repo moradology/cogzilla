@@ -143,11 +143,21 @@ pub(super) fn parse_extended_param(
         "colormap_name" => {
             let dec = percent_decode(v);
             match dialect.parse_colormap_name(&dec) {
-                Some(cm) => { pq.colormap = cm; pq.colormap_explicit = true; pq.colormap_name_set = true; }
+                Some(cm) => {
+                    pq.colormap = cm;
+                    pq.colormap_explicit = true;
+                    pq.colormap_name_set = true;
+                    pq.custom_colormap_name = None;
+                }
                 // Strict-only rejections (e.g. uppercase) are enforced by route-local strict
                 // validators so last-value-wins and non-rendering routes (point/info) stay exact.
                 None if ColormapName::from_str_opt(dec.trim()).is_none() => {
-                    bad("unknown colormap (see /colorMaps)");
+                    pq.custom_colormap_name = Some(dec.trim().to_string());
+                    pq_errors.push(QueryParseError::with_kind(
+                        "colormap_name",
+                        QueryErrorKind::UnknownColormapName,
+                        format!("invalid {k}={dec}: unknown colormap (see /colorMaps)"),
+                    ));
                 }
                 None => {}
             }
@@ -170,6 +180,10 @@ pub(super) fn parse_extended_param(
             }
         }
         "unscale" => set_bool(&mut pq.unscale, v, &mut bad),
+        "vertical_datum" => match cogzilla_tiler::VerticalDatum::parse(&percent_decode(v)) {
+            Some(d) => pq.vertical_datum = Some(d),
+            None => bad("expected one of egm2008, egm96, geoid18, ellipsoid"),
+        },
         "strict" => set_bool(&mut pq.strict, v, &mut bad),
         "return_mask" => set_bool(&mut pq.return_mask, v, &mut bad),
         "return_geometry" => set_bool(&mut pq.return_geometry, v, &mut bad),
@@ -266,13 +280,27 @@ pub(super) fn parse_extended_param(
             }
             None => bad("expected a number"),
         },
-        "quality" if v != "lossless" => match v.parse::<f32>() {
-            Ok(qual) if qual.is_finite() => {
-                pq.webp_quality = Some(qual.clamp(1.0, 100.0));
-                pq.jpeg_quality = qual.round().clamp(1.0, 100.0) as u8;
+        "quality" => {
+            let dec = percent_decode(v);
+            let trimmed = dec.trim();
+            if trimmed.eq_ignore_ascii_case("lossless") {
+                pq.quality_lossless = true;
+                pq.webp_quality = None;
+                pq.jxl_quality = None;
+            } else {
+                match trimmed.parse::<f32>() {
+                    Ok(qual) if qual.is_finite() => {
+                        let q = qual.clamp(1.0, 100.0);
+                        let q_u8 = q.round().clamp(1.0, 100.0) as u8;
+                        pq.quality_lossless = false;
+                        pq.webp_quality = Some(q);
+                        pq.jxl_quality = Some(q);
+                        pq.jpeg_quality = q_u8;
+                    }
+                    _ => bad("expected a finite quality in 1..=100 or 'lossless'"),
+                }
             }
-            _ => bad("expected a finite quality in 1..=100 or 'lossless'"),
-        },
+        }
         "expr" | "expression" | "index" => {
             let lower = v.to_ascii_lowercase();
             let plus_is_space = EXPR_PLUS_MARKERS.iter().any(|m| lower.contains(m));
@@ -301,7 +329,7 @@ pub(super) fn parse_extended_param(
             {
                 pq.tile_format = Some(fmt);
             } else {
-                bad("unsupported tile_format (use png, webp, jpg, f32, npy, mvt, pbf, or geojson)");
+                bad("unsupported tile_format (use png, webp, jpg, avif, jxl, f32, npy, mvt, pbf, or geojson)");
             }
         }
         "orientation" => match v.to_ascii_lowercase().as_str() {
@@ -390,6 +418,18 @@ pub(super) fn parse_extended_param(
             "linear" => pq.colormap_type_linear = true,
             "explicit" | "discrete" | "" => pq.colormap_type_linear = false,
             _ => bad("expected colormap_type=explicit or linear"),
+        },
+        "colormap_2d" => match percent_decode(v).parse() {
+            Ok(name) => pq.colormap_2d = Some(name),
+            Err(e) => bad(&format!("{e} (see /colorMaps2d)")),
+        },
+        "colormap_space" => match percent_decode(v).parse() {
+            Ok(space) => pq.colormap_space = space,
+            Err(e) => bad(&e.to_string()),
+        },
+        "uv_frame" => match percent_decode(v).parse() {
+            Ok(frame) => pq.uv_frame = frame,
+            Err(e) => bad(&e),
         },
         "group" => pq.zarr_group = Some(percent_decode(v)),
         "sel" => push_sel_spec(&mut pq.zarr_sel, &percent_decode(v)),

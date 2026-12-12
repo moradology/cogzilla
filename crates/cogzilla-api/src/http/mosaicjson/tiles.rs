@@ -12,8 +12,8 @@ use cogzilla_tiler::SampleType;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;
-use crate::http::array_resolve::{ArrayAsked, array_asked, finalize_image_output_with_nodata, mosaic_array_in_its_type};
-use crate::http::format::wrap_geotiff_fmt;
+use crate::http::array_resolve::{ArrayAsked, array_asked, mosaic_array_in_its_type, try_finalize_image_output_with_nodata};
+use crate::http::format::{ScientificJxlKind, try_wrap_geotiff_fmt, try_wrap_geotiff_fmt_with_nodata, wants_scientific_jxl};
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_composite::{
     MosaicCompositeTarget, compute_mosaic_empty_polygon_stats,
@@ -94,7 +94,7 @@ fn handle_empty_mosaic_tile(
         let npy = cogzilla_tiler::encode_npy_typed_f64(
             &vec![f64::NAN; bands * dim * dim], bands, dim, dim, kind, pq.nodata, pq.return_mask,
         );
-        return Ok((wrap_geotiff_fmt(npy, ct, OutputFormat::NpyF64, out_dim, out_dim, bbox, epsg, pq.return_mask, pq.geotiff_write_options()), ct));
+        return Ok((try_wrap_geotiff_fmt(npy, ct, OutputFormat::NpyF64, out_dim, out_dim, bbox, epsg, pq.return_mask, pq.geotiff_write_options())?, ct));
     }
     if auto_fmt {
         let raw = if let Some(fill) = bands.terrain_nodata_fill() {
@@ -109,7 +109,27 @@ fn handle_empty_mosaic_tile(
     } else {
         empty_mosaic_tile_bytes(fmt, out_dim, default_raw_band_count(bands, pq.pixel_selection), pq.return_mask)
     };
-    Ok((wrap_geotiff_fmt(b, ct, fmt, out_dim, out_dim, bbox, epsg, pq.return_mask, pq.geotiff_write_options()), ct))
+    let empty_jxl_kind = (ct == "image/jxl" && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32))
+        .then_some(match fmt {
+            OutputFormat::Npy => ScientificJxlKind::Uint16,
+            _ => ScientificJxlKind::Float32,
+        });
+    Ok((
+        try_wrap_geotiff_fmt_with_nodata(
+            b,
+            ct,
+            fmt,
+            empty_jxl_kind,
+            out_dim,
+            out_dim,
+            bbox,
+            epsg,
+            pq.return_mask,
+            None,
+            pq.geotiff_write_options(),
+        )?,
+        ct,
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -156,7 +176,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
         );
     }
 
-    let (tile, auto_fmt) = (TileCoord { z, x, y }, ext.is_none() && pq.format_param.is_none());
+    let (tile, auto_fmt) = (TileCoord { z, x, y }, crate::http::format::FormatRequest::is_auto_request(ext, pq));
     let output_dtype = match crate::http::mosaic_render::resolve_output_dtype(pq, ext, default_dtype) {
         Ok(dtype) => dtype,
         Err(e) => return to_http_response(engine, Err(e), if_none_match),
@@ -273,6 +293,8 @@ pub(super) async fn render_mosaic_endpoint_tile(
                         && first_on_one_grid
                         && (!first_has_colormap || pq.colormap_explicit)
                         && pq.custom_colormap_json.is_none()
+                        && pq.registered_colormap.is_none()
+                        && pq.registered_algorithm.is_none()
                         && pq.buffer == 0.0
                     {
                         let reader = mosaic_reader(engine, &mosaic, pq);
@@ -285,6 +307,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                             return_mask: pq.return_mask,
                             buffer_px: 0,
                             custom_colormap: None,
+                            custom_algorithm: None,
                             color_formula: pq.parse_color_formula()?,
                             ortho: pq.ortho_options(),
                         };
@@ -337,13 +360,26 @@ pub(super) async fn render_mosaic_endpoint_tile(
                     }
                     break (b, failed);
                 };
-                Ok(finalize_mosaic_tile_output(
+                let eff_st = headers
+                    .as_ref()
+                    .and_then(|h| h.sample_types().resolve())
+                    .unwrap_or(st);
+                let jxl_kind = wants_scientific_jxl(
+                    fmt,
+                    ct,
+                    pq,
+                    first_cogs.first().map(Arc::as_ref),
+                    &treq.style,
+                    eff_st,
+                )?;
+                finalize_mosaic_tile_output(
                     engine,
                     pq,
                     b,
                     MosaicTileFinalizeSpec {
                         ct,
                         fmt,
+                        jxl_kind,
                         auto_fmt,
                         out_dim,
                         buf_bbox,
@@ -354,7 +390,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                         headers: headers.as_ref(),
                     },
                 )
-                .await)
+                .await
             }
         }
     })).await;
@@ -367,6 +403,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
 pub(super) struct MosaicTileFinalizeSpec<'a, I> {
     pub ct: &'static str,
     pub fmt: OutputFormat,
+    pub jxl_kind: Option<ScientificJxlKind>,
     pub auto_fmt: bool,
     pub out_dim: u32,
     pub buf_bbox: [f64; 4],
@@ -382,7 +419,7 @@ pub(super) async fn finalize_mosaic_tile_output<I: Iterator<Item = String>>(
     pq: &ParsedQuery,
     raw: Bytes,
     spec: MosaicTileFinalizeSpec<'_, I>,
-) -> (Bytes, &'static str, TileHeaders) {
+) -> Result<(Bytes, &'static str, TileHeaders), TilerError> {
     let mut extra_headers = TileHeaders::new();
     extra_headers.push_failed_assets(spec.failed);
     let ok_assets: Vec<String> = spec
@@ -391,10 +428,11 @@ pub(super) async fn finalize_mosaic_tile_output<I: Iterator<Item = String>>(
         .collect();
     extra_headers.push_assets(&ok_assets);
     let geotiff_nodata = crate::http::ogc::resolve_geotiff_nodata(pq, spec.first_cog);
-    let (data, out_ct) = finalize_image_output_with_nodata(
+    let (data, out_ct) = try_finalize_image_output_with_nodata(
         raw,
         spec.ct,
         spec.fmt,
+        spec.jxl_kind,
         spec.auto_fmt,
         spec.out_dim,
         spec.out_dim,
@@ -404,7 +442,7 @@ pub(super) async fn finalize_mosaic_tile_output<I: Iterator<Item = String>>(
         pq.return_mask,
         geotiff_nodata.as_deref(),
         pq.geotiff_write_options(),
-    );
+    )?;
     let out = mosaic_array_in_its_type(
         engine,
         spec.asked_array,
@@ -414,7 +452,7 @@ pub(super) async fn finalize_mosaic_tile_output<I: Iterator<Item = String>>(
         spec.headers,
     )
     .await;
-    (out, out_ct, extra_headers)
+    Ok((out, out_ct, extra_headers))
 }
 
 pub(super) async fn handle_mosaic_statistics<B>(

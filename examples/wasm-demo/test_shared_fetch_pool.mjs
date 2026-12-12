@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import {
   MAX_RANGE_FALLBACK_200_BYTES,
@@ -1825,4 +1826,926 @@ test('Stage 9 resume-hedging rejects mismatched ETag and skips validatorless res
   assert.equal(got[0], 0x11);
   assert.equal(got[512], 0x11, 'must never splice mismatched-ETag bytes');
   assert.equal(pool.stats().hedgeWins, 0);
+});
+
+test('Wave-packer splits staircase-overlapping spans into disjoint wire GETs with zero duplicate bytes and intact streaming reassembly', async () => {
+  const totalBytes = 5 * 1024 * 1024;
+  const backing = new Uint8Array(totalBytes);
+  for (let i = 0; i < totalBytes; i += 4096) {
+    backing[i] = (i >>> 12) & 0xff;
+    backing[i + 1] = ((i >>> 12) * 31) & 0xff;
+  }
+
+  const seenRanges = [];
+  let wireBytes = 0;
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (_url, init) => {
+      const r = parseExplicitRange(init.headers.get('range'));
+      seenRanges.push(r);
+      const slice = backing.subarray(r.start, r.end + 1);
+      wireBytes += slice.byteLength;
+      return new Response(slice, {
+        status: 206,
+        headers: {
+          'content-range': `bytes ${r.start}-${r.end}/${totalBytes}`,
+          'content-length': String(slice.byteLength),
+          etag: '"wp-v1"',
+        },
+      });
+    },
+  });
+  pool.setAdaptiveCoalesce({
+    initialMs: 3,
+    extendMs: 2,
+    maxDeadlineMs: 10,
+    maxGapBytes: 32 * 1024,
+    maxSpanBytes: 4 * 1024 * 1024,
+    targetParallelSpans: 6,
+    balanceSpans: true,
+    minSplitSpanBytes: 1536 * 1024,
+    streaming: true,
+  });
+
+  // Staircase of 5 overlapping 1.6 MiB ranges spanning 4.8 MiB (> 4 MiB maxSpanBytes)
+  const K800 = 800 * 1024;
+  const reqs = [
+    [0, 2 * K800 - 1],
+    [1 * K800, 3 * K800 - 1],
+    [2 * K800, 4 * K800 - 1],
+    [3 * K800, 5 * K800 - 1],
+    [4 * K800, 6 * K800 - 1],
+  ];
+  const resps = await Promise.all(
+    reqs.map(([s, e]) =>
+      pool.fetch('https://cdn.example/staircase.tif', { headers: { Range: `bytes=${s}-${e}` } }),
+    ),
+  );
+
+  // Wire ranges must be strictly disjoint and total wire bytes == exact union size (4800 KiB)
+  seenRanges.sort((a, b) => a.start - b.start);
+  assert.ok(seenRanges.length >= 2 && seenRanges.length <= 6, `expected 2..6 balanced spans, got ${seenRanges.length}`);
+  for (let i = 1; i < seenRanges.length; i++) {
+    assert.ok(seenRanges[i].start > seenRanges[i - 1].end, 'split wire spans must be strictly disjoint');
+  }
+  assert.equal(wireBytes, 6 * K800, 'zero duplicate bytes over the wire');
+
+  // Every consumer (including straddling consumers) must receive exact bytes
+  for (let i = 0; i < reqs.length; i++) {
+    const [s, e] = reqs[i];
+    const buf = new Uint8Array(await resps[i].arrayBuffer());
+    assert.equal(buf.byteLength, e - s + 1);
+    assert.equal(buf[0], backing[s]);
+    assert.equal(buf[buf.byteLength - 4096], backing[s + buf.byteLength - 4096]);
+  }
+});
+
+test('Wave-packer preserves ref-counted AbortController hygiene across split wire spans', async () => {
+  const abortedRanges = [];
+  const resolvers = [];
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: (_url, init) => {
+      const r = parseExplicitRange(init.headers.get('range'));
+      return new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => {
+          abortedRanges.push(r);
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+        resolvers.push(() => {
+          const len = r.end - r.start + 1;
+          resolve(
+            new Response(new Uint8Array(len), {
+              status: 206,
+              headers: { 'content-range': `bytes ${r.start}-${r.end}/8388608`, 'content-length': String(len), etag: '"a1"' },
+            }),
+          );
+        });
+      });
+    },
+  });
+  pool.setAdaptiveCoalesce({
+    initialMs: 2,
+    extendMs: 1,
+    maxDeadlineMs: 8,
+    maxSpanBytes: 4 * 1024 * 1024,
+    targetParallelSpans: 2,
+    balanceSpans: true,
+    minSplitSpanBytes: 1024 * 1024,
+    streaming: true,
+  });
+
+  const MB = 1024 * 1024;
+  const acLeft = new AbortController();
+  const acStraddle = new AbortController();
+  // 0..1M (left only) + 0.5M..2.5M (straddles midpoint) -> splits into 2 wire spans
+  const pLeft = pool.fetch('https://cdn.example/abort-split.tif', {
+    headers: { Range: `bytes=0-${MB - 1}` },
+    signal: acLeft.signal,
+  });
+  const pStraddle = pool.fetch('https://cdn.example/abort-split.tif', {
+    headers: { Range: `bytes=${0.5 * MB}-${2.5 * MB - 1}` },
+    signal: acStraddle.signal,
+  });
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(resolvers.length, 2, 'must dispatch 2 split wire spans');
+
+  // Aborting only pLeft must preserve both wire spans (pStraddle still needs both!)
+  acLeft.abort();
+  await assert.rejects(pLeft, { name: 'AbortError' });
+  assert.equal(abortedRanges.length, 0, 'aborting one consumer must not abort shared split spans');
+
+  // Aborting the final live consumer (pStraddle) must abort BOTH wire spans
+  acStraddle.abort();
+  await assert.rejects(pStraddle, { name: 'AbortError' });
+  assert.equal(abortedRanges.length, 2, 'aborting final consumer must abort every split wire span');
+});
+
+test('Wave-packer falls back to single coherent fetch when split sub-spans return mismatched ETags', async () => {
+  const MB = 1024 * 1024;
+  let calls = 0;
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (_url, init) => {
+      calls += 1;
+      const r = parseExplicitRange(init.headers.get('range'));
+      const len = r.end - r.start + 1;
+      // First split span returns v1, second returns v2, fallback single fetch returns v2
+      const etag = calls === 1 ? '"v1"' : '"v2"';
+      const fill = calls === 1 ? 0x11 : 0x22;
+      return new Response(new Uint8Array(len).fill(fill), {
+        status: 206,
+        headers: { 'content-range': `bytes ${r.start}-${r.end}/${4 * MB}`, 'content-length': String(len), etag },
+      });
+    },
+  });
+  pool.setAdaptiveCoalesce({
+    initialMs: 2,
+    extendMs: 1,
+    maxDeadlineMs: 8,
+    maxSpanBytes: 4 * 1024 * 1024,
+    targetParallelSpans: 2,
+    balanceSpans: true,
+    minSplitSpanBytes: 1024 * 1024,
+    streaming: true,
+  });
+
+  const resp = await pool.fetch('https://cdn.example/etag-split.tif', {
+    headers: { Range: `bytes=0-${2 * MB - 1}` },
+  });
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  assert.equal(resp.headers.get('etag'), '"v2"');
+  assert.equal(buf[0], 0x22);
+  assert.equal(buf[buf.byteLength - 1], 0x22);
+  assert.equal(calls, 3, '2 mismatched split spans + 1 coherent fallback fetch');
+});
+
+test('Wave-packer cold header fast-path dispatches on microtask and orders warm-socket dispatch cleanly', async () => {
+  const dispatchOrder = [];
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (url, init) => {
+      const r = parseExplicitRange(init.headers.get('range'));
+      const len = r.end - r.start + 1;
+      dispatchOrder.push({ url, start: r.start, end: r.end, len });
+      return new Response(new Uint8Array(len), {
+        status: 206,
+        headers: { 'content-range': `bytes ${r.start}-${r.end}/16777216`, 'content-length': String(len) },
+      });
+    },
+  });
+  pool.setAdaptiveCoalesce({
+    initialMs: 30,
+    extendMs: 2,
+    maxDeadlineMs: 40,
+    maxGapBytes: 32 * 1024,
+    maxSpanBytes: 4 * 1024 * 1024,
+    targetParallelSpans: 5,
+    balanceSpans: true,
+    minSplitSpanBytes: 2400 * 1024,
+    headerFastPath: true,
+    streaming: true,
+  });
+
+  // 1. Cold header probe (start === 0) must dispatch immediately via microtask (before setTimeout(0))
+  const hdrPromise = pool.fetch('https://s3.example/B08.tif', { headers: { Range: 'bytes=0-131071' } });
+  let enteredBeforeTimer = false;
+  await new Promise((r) => setTimeout(() => {
+    enteredBeforeTimer = dispatchOrder.length > 0;
+    r();
+  }, 0));
+  await hdrPromise;
+  assert.equal(enteredBeforeTimer, true, 'cold header fast-path must enter baseFetch before setTimeout(0)');
+
+  // 2. Symmetric disjoint spans dispatch earliest-arriving (center-viewport) span first
+  dispatchOrder.length = 0;
+  pool.setAdaptiveCoalesce({
+    initialMs: 4,
+    extendMs: 1,
+    maxDeadlineMs: 10,
+    maxGapBytes: 32 * 1024,
+    maxSpanBytes: 4 * 1024 * 1024,
+    targetParallelSpans: 5,
+    balanceSpans: true,
+    minSplitSpanBytes: 2400 * 1024,
+    headerFastPath: true,
+    streaming: true,
+  });
+  const MB = 1024 * 1024;
+  await Promise.all([
+    pool.fetch('https://s3.example/rgb.tif', { headers: { Range: `bytes=${4 * MB}-${5 * MB - 1}` } }),
+    pool.fetch('https://s3.example/rgb.tif', { headers: { Range: `bytes=${1 * MB}-${2 * MB - 1}` } }),
+  ]);
+  assert.deepEqual(
+    dispatchOrder.map((d) => d.start / MB),
+    [4, 1],
+    'symmetric spans must dispatch earliest-arriving center span first',
+  );
+
+  // 3. Even when later span is larger, strict center-first (minSeq) keeps center tiles on the warm socket
+  dispatchOrder.length = 0;
+  await Promise.all([
+    pool.fetch('https://s3.example/dem.tif', { headers: { Range: `bytes=${1 * MB}-${2 * MB - 1}` } }),
+    pool.fetch('https://s3.example/dem.tif', { headers: { Range: `bytes=${6 * MB}-${8 * MB - 1}` } }),
+  ]);
+  assert.deepEqual(
+    dispatchOrder.map((d) => d.len / MB),
+    [1, 2],
+    'strict center-first must preserve earliest-arriving center span on warm keep-alive socket',
+  );
+});
+
+test('W1 review fixes: split truncation rejects, EOF 416 assembles prefix, validatorless reloads, and sibling aborts', async () => {
+  // 1. Short left part in a split range must reject (never return zero-filled hole)
+  for (const totalStr of ['8', '*']) {
+    const pool = new SharedFetchPool({
+      preflightGate: false,
+      baseFetch: async (_url, init) => {
+        const [, s, e] = /^bytes=(\d+)-(\d+)$/.exec(init.headers.get('range'));
+        const start = Number(s);
+        const end = Number(e);
+        if (start === 0) {
+          // Mid-file truncation: only 2 of 4 bytes returned
+          return new Response(new Uint8Array([1, 1]), {
+            status: 206,
+            headers: { 'content-range': `bytes 0-1/${totalStr}`, 'content-length': '2', etag: '"v1"' },
+          });
+        }
+        const len = end - start + 1;
+        return new Response(new Uint8Array(len).fill(2), {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${totalStr}`, 'content-length': String(len), etag: '"v1"' },
+        });
+      },
+    });
+    pool.setAdaptiveCoalesce({
+      initialMs: 2, extendMs: 1, maxDeadlineMs: 8, maxGapBytes: 4, maxSpanBytes: 8,
+      targetParallelSpans: 2, balanceSpans: true, minSplitSpanBytes: 6, headerFastPath: false, streaming: true,
+    });
+    await assert.rejects(
+      pool.fetch('https://s3.example/trunc.tif', { headers: { Range: 'bytes=0-7' } }),
+      /Truncated split range/,
+      `short left part (total=${totalStr}) must reject`,
+    );
+  }
+
+  // 2. Valid EOF read on a split range (0-7 on a 3-byte file -> 206 0-2/3 + 416 */3) in both orders
+  for (const delayLeftMs of [0, 15]) {
+    const pool = new SharedFetchPool({
+      preflightGate: false,
+      baseFetch: async (_url, init) => {
+        const [, s] = /^bytes=(\d+)-(\d+)$/.exec(init.headers.get('range'));
+        if (Number(s) === 0) {
+          if (delayLeftMs > 0) await new Promise((r) => setTimeout(r, delayLeftMs));
+          return new Response(new Uint8Array([10, 20, 30]), {
+            status: 206,
+            headers: { 'content-range': 'bytes 0-2/3', 'content-length': '3', etag: '"eof"' },
+          });
+        }
+        return new Response(null, { status: 416, headers: { 'content-range': 'bytes */3' } });
+      },
+    });
+    pool.setAdaptiveCoalesce({
+      initialMs: 2, extendMs: 1, maxDeadlineMs: 8, maxGapBytes: 4, maxSpanBytes: 8,
+      targetParallelSpans: 2, balanceSpans: true, minSplitSpanBytes: 6, headerFastPath: false, streaming: true,
+    });
+    const resp = await pool.fetch('https://s3.example/eof.tif', { headers: { Range: 'bytes=0-7' } });
+    assert.equal(resp.status, 206);
+    assert.deepEqual(Array.from(new Uint8Array(await resp.arrayBuffer())), [10, 20, 30]);
+  }
+
+  // 3. Validatorless split parts fall back to a plain single GET (not cache:'reload'), abort sibling, and disable future splits
+  let siblingAborted = false;
+  const vlessCalls = [];
+  const vlessPool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (_url, init) => {
+      const r = init.headers.get('range');
+      vlessCalls.push({ r, cache: init.cache });
+      if (r === 'bytes=0-7') {
+        return new Response(new Uint8Array([9, 9, 9, 9, 9, 9, 9, 9]), {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-7/16', 'content-length': '8' },
+        });
+      }
+      if (r === 'bytes=8-15') {
+        return new Response(new Uint8Array([8, 8, 8, 8, 8, 8, 8, 8]), {
+          status: 206,
+          headers: { 'content-range': 'bytes 8-15/16', 'content-length': '8' },
+        });
+      }
+      if (r === 'bytes=0-3') {
+        return new Response(new Uint8Array([1, 1, 1, 1]), {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-3/16', 'content-length': '4' }, // no strong ETag
+        });
+      }
+      return new Promise((_res, rej) => {
+        init.signal?.addEventListener('abort', () => {
+          siblingAborted = true;
+          rej(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        });
+      });
+    },
+  });
+  vlessPool.setAdaptiveCoalesce({
+    initialMs: 2, extendMs: 1, maxDeadlineMs: 8, maxGapBytes: 4, maxSpanBytes: 8,
+    targetParallelSpans: 2, balanceSpans: true, minSplitSpanBytes: 6, headerFastPath: false, streaming: true,
+  });
+  const vResp = await vlessPool.fetch('https://s3.example/noval.tif', { headers: { Range: 'bytes=0-7' } });
+  const fbCall = vlessCalls.find((c) => c.r === 'bytes=0-7');
+  assert.ok(fbCall && fbCall.cache !== 'reload', 'missing strong ETag must fall back to plain GET without cache:reload');
+  assert.equal(siblingAborted, true, 'sibling wire GET must be aborted on validatorless fallback');
+  assert.deepEqual(Array.from(new Uint8Array(await vResp.arrayBuffer())), [9, 9, 9, 9, 9, 9, 9, 9]);
+  // Subsequent request on the same URL must not be split
+  vlessCalls.length = 0;
+  const vResp2 = await vlessPool.fetch('https://s3.example/noval.tif', { headers: { Range: 'bytes=8-15' } });
+  assert.deepEqual(vlessCalls.map((c) => c.r), ['bytes=8-15'], 'remembered no-strong-ETag URL must not split');
+  assert.deepEqual(Array.from(new Uint8Array(await vResp2.arrayBuffer())), [8, 8, 8, 8, 8, 8, 8, 8]);
+});
+
+test('W1 review fixes: suffix hedge rejects wrong Content-Range start, header hedge keeps post-header abort, motion+headerFastPath flushes once, oversized lone range not split', async () => {
+  // 1. Suffix resume-hedge returning wrong Content-Range start (bytes 0-...) must be rejected
+  const payload = new Uint8Array(1024);
+  for (let i = 0; i < 1024; i++) payload[i] = (i * 7 + 3) & 0xff;
+  let callNum = 0;
+  const hedgePool = new SharedFetchPool({
+    preflightGate: false,
+    bodyStallMs: 30,
+    bodyMinBytesPerSec: 1024 * 1024,
+    baseFetch: async (_url, init) => {
+      callNum += 1;
+      if (callNum === 1) {
+        let sent = 0;
+        const stream = new ReadableStream({
+          async pull(ctrl) {
+            if (sent === 0) {
+              ctrl.enqueue(payload.slice(0, 512));
+              sent = 512;
+            } else {
+              await new Promise((r) => setTimeout(r, 80));
+              ctrl.enqueue(payload.slice(512, 1024));
+              ctrl.close();
+            }
+          },
+        });
+        return new Response(stream, {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-1023/4096', 'content-length': '1024', etag: '"v1"' },
+        });
+      }
+      // Buggy origin returns bytes starting at 0 instead of 512!
+      return new Response(new Uint8Array(512).fill(0xee), {
+        status: 206,
+        headers: { 'content-range': 'bytes 0-511/4096', 'content-length': '512', etag: '"v1"' },
+      });
+    },
+  });
+  const hResp = await hedgePool.fetch('https://s3.example/badhedge.tif', { headers: { Range: 'bytes=0-1023' } });
+  assert.deepEqual(new Uint8Array(await hResp.arrayBuffer()), payload, 'wrong-start hedge must not corrupt primary');
+
+  // 2. Header hedge preserves parent abort signal after winning headers arrive
+  let winnerAborted = false;
+  const acPool = new SharedFetchPool({
+    preflightGate: false,
+    hedgeMs: 200,
+    baseFetch: async (_url, init) => {
+      init.signal?.addEventListener('abort', () => { winnerAborted = true; });
+      const stream = new ReadableStream({ pull() { return new Promise(() => {}); } });
+      return new Response(stream, {
+        status: 206,
+        headers: { 'content-range': 'bytes 0-1023/4096' }, // chunked, no content-length
+      });
+    },
+  });
+  const callerAc = new AbortController();
+  const p = acPool.fetch('https://s3.example/chunked.tif', {
+    headers: { Range: 'bytes=0-1023' },
+    signal: callerAc.signal,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  callerAc.abort();
+  await assert.rejects(p, /Abort/);
+  assert.equal(winnerAborted, true, 'winning header-hedged transport must receive post-header abort');
+
+  // 3. setMotionActive(true->false) before headerFastPath microtask flushes only once
+  let motionOriginCalls = 0;
+  const mPool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async () => {
+      motionOriginCalls += 1;
+      return new Response(new Uint8Array(16), {
+        status: 206,
+        headers: { 'content-range': 'bytes 0-15/64', 'content-length': '16', etag: '"m1"' },
+      });
+    },
+  });
+  mPool.setAdaptiveCoalesce({
+    initialMs: 10, extendMs: 5, maxDeadlineMs: 30, motionInitialMs: 50, motionMaxDeadlineMs: 100,
+    headerFastPath: true, streaming: true,
+  });
+  const mp = mPool.fetch('https://s3.example/motion.tif', { headers: { Range: 'bytes=0-15' } });
+  mPool.setMotionActive(true);
+  mPool.setMotionActive(false);
+  await mp;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(motionOriginCalls, 1, 'headerFastPath + motion end must flush only once');
+
+  // 4. Lone oversized individual range (> maxSpanBytes) is not split recursively
+  const bigRanges = [];
+  const bigPool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (_url, init) => {
+      bigRanges.push(init.headers.get('range'));
+      return new Response(new Uint8Array(32), {
+        status: 200,
+        headers: { 'content-length': '32' },
+      });
+    },
+  });
+  bigPool.setAdaptiveCoalesce({
+    initialMs: 2, extendMs: 1, maxDeadlineMs: 8, maxSpanBytes: 1024,
+    targetParallelSpans: 4, balanceSpans: true, minSplitSpanBytes: 512, headerFastPath: false, streaming: true,
+  });
+  const bigResp = await bigPool.fetch('https://s3.example/huge.tif', { headers: { Range: 'bytes=0-999999999' } });
+  assert.equal(bigResp.status, 200);
+  assert.deepEqual(bigRanges, ['bytes=0-999999999'], 'oversized lone range must not be split');
+});
+
+test('PR #2662 review fixes: weak ETag fallback, 503 hedge, all-416 split, oversized overlap, mismatch reload, per-origin hedge budget', async () => {
+  // 1. Weak ETag (W/"a") on both split parts must NOT splice into a 206; falls back to single GET
+  const weakRanges = [];
+  const weakPool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (_url, init) => {
+      const r = init.headers.get('range');
+      weakRanges.push(r);
+      if (r === 'bytes=0-7') {
+        return new Response(new Uint8Array(8).fill(0x77), {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-7/16', 'content-length': '8', etag: 'W/"a"' },
+        });
+      }
+      const { start, end } = parseExplicitRange(r);
+      return new Response(new Uint8Array(end - start + 1).fill(start === 0 ? 0x11 : 0x22), {
+        status: 206,
+        headers: { 'content-range': `bytes ${start}-${end}/16`, 'content-length': String(end - start + 1), etag: 'W/"a"' },
+      });
+    },
+  });
+  weakPool.setAdaptiveCoalesce({
+    initialMs: 2, extendMs: 1, maxDeadlineMs: 8, maxGapBytes: 4, maxSpanBytes: 8,
+    targetParallelSpans: 2, balanceSpans: true, minSplitSpanBytes: 6, headerFastPath: false, streaming: true,
+  });
+  const weakResp = await weakPool.fetch('https://s3.example/weak.tif', { headers: { Range: 'bytes=0-7' } });
+  assert.ok(weakRanges.includes('bytes=0-7'), 'weak ETag split must fall back to single GET');
+  assert.deepEqual(Array.from(new Uint8Array(await weakResp.arrayBuffer())), Array(8).fill(0x77));
+
+  // 2. Fast 503 hedge racing slower 206 primary keeps primary alive and returns 206
+  let hedgeCall = 0;
+  let primaryAborted = false;
+  const errHedgePool = new SharedFetchPool({
+    preflightGate: false,
+    hedgeMs: 15,
+    baseFetch: async (_url, init) => {
+      hedgeCall += 1;
+      if (hedgeCall === 1) {
+        init.signal?.addEventListener('abort', () => { primaryAborted = true; });
+        await new Promise((r) => setTimeout(r, 50));
+        return new Response(new Uint8Array([4, 5, 6, 7]), {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-3/8', 'content-length': '4', etag: '"ok"' },
+        });
+      }
+      return new Response('busy', { status: 503 });
+    },
+  });
+  const ehResp = await errHedgePool.fetch('https://s3.example/slow.tif', { headers: { Range: 'bytes=0-3' } });
+  assert.equal(ehResp.status, 206, 'fast 503 hedge must not override live 206 primary');
+  assert.equal(primaryAborted, false, '503 hedge must not abort primary');
+  assert.equal(errHedgePool.stats().hedgeWins, 0, '503 hedge must not count as a hedge win');
+  assert.deepEqual(Array.from(new Uint8Array(await ehResp.arrayBuffer())), [4, 5, 6, 7]);
+
+  // 3. All-416 split (bytes=8-15 on a 3-byte object) returns 416 with Content-Range: bytes */3
+  const eof416Pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async () => new Response(null, { status: 416, headers: { 'content-range': 'bytes */3' } }),
+  });
+  eof416Pool.setAdaptiveCoalesce({
+    initialMs: 2, extendMs: 1, maxDeadlineMs: 8, maxGapBytes: 4, maxSpanBytes: 8,
+    targetParallelSpans: 2, balanceSpans: true, minSplitSpanBytes: 6, headerFastPath: false, streaming: true,
+  });
+  const r416 = await eof416Pool.fetch('https://s3.example/tiny.tif', { headers: { Range: 'bytes=8-15' } });
+  assert.equal(r416.status, 416);
+  assert.equal(r416.headers.get('content-range'), 'bytes */3');
+
+  // 4. Oversized request (> maxSpanBytes) overlapping a normal tile stays on single-fetch path
+  const ovRanges = [];
+  const ovPool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (_url, init) => {
+      const r = init.headers.get('range');
+      ovRanges.push(r);
+      if (r === 'bytes=500-999999') {
+        return new Response(new Uint8Array(16), { status: 200, headers: { 'content-length': '16' } });
+      }
+      const { start, end } = parseExplicitRange(r);
+      return new Response(new Uint8Array(end - start + 1).fill(0x33), {
+        status: 206,
+        headers: { 'content-range': `bytes ${start}-${end}/1000000`, 'content-length': String(end - start + 1), etag: '"ov"' },
+      });
+    },
+  });
+  ovPool.setAdaptiveCoalesce({
+    initialMs: 3, extendMs: 1, maxDeadlineMs: 10, maxGapBytes: 16, maxSpanBytes: 1024,
+    targetParallelSpans: 4, balanceSpans: true, minSplitSpanBytes: 512, headerFastPath: false, streaming: true,
+  });
+  const [ovSmall, ovBig] = await Promise.all([
+    ovPool.fetch('https://s3.example/ov.tif', { headers: { Range: 'bytes=100-600' } }),
+    ovPool.fetch('https://s3.example/ov.tif', { headers: { Range: 'bytes=500-999999' } }),
+  ]);
+  assert.equal(ovSmall.status, 206);
+  assert.equal(ovBig.status, 200);
+  assert.deepEqual(ovRanges.sort(), ['bytes=100-600', 'bytes=500-999999'], 'oversized overlapping item must stay isolated');
+
+  // 5. Actual strong ETag mismatch uses cache:'reload' and invalidates cached URL
+  const mmCaches = [];
+  let mmPart = 0;
+  const mmPool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (_url, init) => {
+      mmCaches.push({ r: init.headers.get('range'), cache: init.cache });
+      const { start, end } = parseExplicitRange(init.headers.get('range'));
+      const len = end - start + 1;
+      if (init.cache === 'reload') {
+        return new Response(new Uint8Array(len).fill(0xbb), {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/32`, 'content-length': String(len), etag: '"v2"' },
+        });
+      }
+      mmPart += 1;
+      const etag = mmPart === 1 ? '"v1"' : '"v2"';
+      return new Response(new Uint8Array(len).fill(mmPart === 1 ? 0xaa : 0xbb), {
+        status: 206,
+        headers: { 'content-range': `bytes ${start}-${end}/32`, 'content-length': String(len), etag },
+      });
+    },
+  });
+  // Seed cache with v1 so we can verify invalidation on mismatch
+  await mmPool.fetch('https://s3.example/mm.tif', { headers: { Range: 'bytes=16-19' } });
+  mmPart = 0;
+  mmCaches.length = 0;
+  mmPool.setAdaptiveCoalesce({
+    initialMs: 2, extendMs: 1, maxDeadlineMs: 8, maxGapBytes: 4, maxSpanBytes: 8,
+    targetParallelSpans: 2, balanceSpans: true, minSplitSpanBytes: 6, headerFastPath: false, streaming: true,
+  });
+  const mmResp = await mmPool.fetch('https://s3.example/mm.tif', { headers: { Range: 'bytes=0-7' } });
+  assert.equal(mmResp.headers.get('etag'), '"v2"');
+  assert.ok(mmCaches.some((c) => c.r === 'bytes=0-7' && c.cache === 'reload'), 'mismatch must use cache:reload');
+  assert.ok(mmPool.stats().versionInvalidations >= 1, 'mismatch must invalidate cached URL entries');
+
+  // 6. Per-origin hedge budget: 6 active flights on origin A do NOT block hedging on origin B
+  let originBCalls = 0;
+  const releaseOriginA = [];
+  const twoOriginPool = new SharedFetchPool({
+    preflightGate: false,
+    hedgeMs: 15,
+    baseFetch: async (url, init) => {
+      if (url.startsWith('https://a.example/')) {
+        return new Promise((res) => {
+          releaseOriginA.push(() =>
+            res(new Response(new Uint8Array(4), {
+              status: 206,
+              headers: { 'content-range': 'bytes 0-3/8', 'content-length': '4' },
+            })),
+          );
+        });
+      }
+      originBCalls += 1;
+      if (originBCalls === 1) {
+        return new Promise((_res, rej) => {
+          init.signal?.addEventListener('abort', () =>
+            rej(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+          );
+        });
+      }
+      return new Response(new Uint8Array([7, 7, 7, 7]), {
+        status: 206,
+        headers: { 'content-range': 'bytes 0-3/8', 'content-length': '4' },
+      });
+    },
+  });
+  const aPromises = Array.from({ length: 6 }, (_, i) =>
+    twoOriginPool.fetch(`https://a.example/f${i}.tif`, { headers: { Range: 'bytes=0-3' } }),
+  );
+  const bResp = await twoOriginPool.fetch('https://b.example/tile.tif', { headers: { Range: 'bytes=0-3' } });
+  assert.equal(bResp.status, 206);
+  assert.equal(originBCalls, 2, 'origin B hedge must fire even when origin A has 6 active flights');
+  assert.equal(twoOriginPool.stats().hedgeWins, 1);
+  for (const fn of releaseOriginA) fn();
+  await Promise.all(aPromises);
+});
+
+test('in-flight cache:reload singleflights concurrent callers but never coalesces across invalidation', async () => {
+  const url = 'https://zarr.example/store/zarr.json';
+  let calls = 0;
+  let releaseFirst;
+  const firstEntered = new Promise((r) => { releaseFirst = r; });
+  let resolveFirstFetch;
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async () => {
+      calls += 1;
+      if (calls === 1) {
+        releaseFirst();
+        return new Promise((res) => {
+          resolveFirstFetch = () =>
+            res(new Response('{"v":1}', { status: 200, headers: { 'content-type': 'application/json', etag: '"v1"' } }));
+        });
+      }
+      return new Response('{"v":2}', { status: 200, headers: { 'content-type': 'application/json', etag: '"v2"' } });
+    },
+  });
+
+  // Two concurrent reload requests share a single origin GET.
+  const p1 = pool.fetch(url, { cache: 'reload' });
+  await firstEntered;
+  const p2 = pool.fetch(url, { cache: 'reload' });
+  assert.equal(calls, 1, 'concurrent identical cache:reload must singleflight');
+
+  // Explicit invalidation while reload is in flight must prevent a new reload from joining it.
+  pool.invalidateUrl(url);
+  const p3 = pool.fetch(url, { cache: 'reload' });
+  assert.equal(calls, 2, 'post-invalidation cache:reload must dispatch a fresh origin GET');
+
+  resolveFirstFetch();
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.equal(await r1.text(), '{"v":1}');
+  assert.equal(await r2.text(), '{"v":1}');
+  assert.equal(await r3.text(), '{"v":2}');
+});
+
+test('credentials, mode, and authorization headers isolate concurrent GETs, cached bytes, and adaptive groups', async () => {
+  const url = 'https://cdn.example/private/data';
+  const contexts = [
+    { credentials: 'include', mode: 'cors' },
+    { credentials: 'omit', mode: 'cors' },
+    { credentials: 'include', mode: 'same-origin' },
+    { credentials: 'same-origin', mode: 'cors' },
+    { auth: 'Bearer A', proxy: 'Basic P' },
+    { auth: 'Bearer B', proxy: 'Basic P' },
+    { auth: 'Bearer A', proxy: 'Basic Q' },
+  ];
+  for (const adaptive of [false, true]) {
+    let calls = 0;
+    const pool = new SharedFetchPool({
+      baseFetch: async (_, { credentials, mode, headers }) => {
+        calls++;
+        const id = contexts.findIndex(ctx => (ctx.credentials ?? 'same-origin') === credentials &&
+          (ctx.mode ?? 'cors') === mode && (ctx.auth ?? null) === headers.get('authorization') &&
+          (ctx.proxy ?? null) === headers.get('proxy-authorization'));
+        assert.ok(id >= 0);
+        const { start, end } = parseExplicitRange(headers.get('range'));
+        return new Response(new Uint8Array(end - start + 1).fill(id), {
+          status: 206,
+          headers: { 'Content-Range': `bytes ${start}-${end}/100`, ETag: `"${id}"` },
+        });
+      },
+    });
+    if (adaptive) pool.setAdaptiveCoalesce({ initialMs: 2, extendMs: 1, maxDeadlineMs: 4 });
+    const fetchBytes = async (context, range) => {
+      const { auth, proxy, ...init } = context;
+      const headers = { Range: range };
+      if (auth) headers.Authorization = auth;
+      if (proxy) headers['Proxy-Authorization'] = proxy;
+      const response = await pool.fetch(url, { ...init, headers });
+      return [...new Uint8Array(await response.arrayBuffer())];
+    };
+    const results = await Promise.all(contexts.map(ctx => fetchBytes(ctx, 'bytes=0-3')));
+    assert.deepEqual(results, contexts.map((_, i) => Array(4).fill(i)));
+    for (const [i, ctx] of contexts.entries()) {
+      assert.deepEqual(await fetchBytes(ctx, 'bytes=1-1'), [i]);
+    }
+    assert.deepEqual(await fetchBytes({}, 'bytes=1-1'), [3]);
+    assert.deepEqual(await fetchBytes({ auth: ' Bearer A ', proxy: 'Basic P' }, 'bytes=1-1'), [4]);
+    assert.equal(calls, contexts.length);
+    assert.equal(pool.invalidateUrl(url), contexts.length);
+    await Promise.all(contexts.map(ctx => fetchBytes(ctx, 'bytes=1-1')));
+    assert.equal(calls, 2 * contexts.length);
+    assert.equal(pool.invalidatePrefix('https://cdn.example/private'), contexts.length);
+  }
+});
+
+test('known suffix joins a covering flight and caches its own returned extent after a resize', async () => {
+  const url = 'https://cdn.example/tail';
+  let size = 16;
+  const calls = [];
+  let release;
+  const pause = new Promise(resolve => { release = resolve; });
+  const pool = new SharedFetchPool({
+    baseFetch: async (_, { headers }) => {
+      const range = headers.get('range');
+      calls.push(range);
+      if (range === 'bytes=8-15') await pause;
+      const { start, end } = range === 'bytes=-6'
+        ? { start: size - 6, end: size - 1 }
+        : parseExplicitRange(range);
+      return new Response(Uint8Array.from({ length: end - start + 1 }, (_, i) => start + i), {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${start}-${end}/${size}`, ETag: `"${size}"` },
+      });
+    },
+  });
+  const get = range => pool.fetch(url, { headers: { Range: range } });
+  const bytes = async range => [...new Uint8Array(await (await get(range)).arrayBuffer())];
+  await get('bytes=0-0');
+  const wide = get('bytes=8-15');
+  const joined = get('bytes=-4');
+  release();
+  await wide;
+  assert.deepEqual([...new Uint8Array(await (await joined).arrayBuffer())], [12, 13, 14, 15]);
+  assert.equal(pool.stats().inFlightSubrangeHits, 1);
+  assert.deepEqual(await bytes('bytes=-3'), [13, 14, 15]);
+
+  size = 24;
+  await get('bytes=16-16'); // Observe a new validator and total.
+  assert.deepEqual(await bytes('bytes=-6'), [18, 19, 20, 21, 22, 23]);
+  assert.deepEqual(await bytes('bytes=18-23'), [18, 19, 20, 21, 22, 23]);
+  assert.deepEqual(await bytes('bytes=-3'), [21, 22, 23]);
+  assert.deepEqual(calls, ['bytes=0-0', 'bytes=8-15', 'bytes=16-16', 'bytes=-6']);
+});
+
+test('full-body size resolves suffixes longer than the representation', async () => {
+  let calls = 0;
+  const pool = new SharedFetchPool({ baseFetch: async () => {
+    calls++;
+    return new Response('abcd');
+  } });
+  const url = 'https://cdn.example/full';
+  await pool.fetch(url);
+  const response = await pool.fetch(url, { headers: { Range: 'bytes=-100' } });
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get('content-range'), 'bytes 0-3/4');
+  assert.equal(await response.text(), 'abcd');
+  assert.equal(calls, 1);
+});
+
+test('sorted span lookup finds an earlier enclosing span through nested spans and expiry', async () => {
+  let calls = 0;
+  let now = 0;
+  const pool = new SharedFetchPool({
+    now: () => now,
+    baseFetch: async (_, { headers }) => {
+      calls++;
+      const { start, end } = parseExplicitRange(headers.get('range'));
+      return new Response(Uint8Array.from({ length: end - start + 1 }, (_, i) => (start + i) % 251), {
+        status: 206,
+        headers: {
+          'Content-Range': `bytes ${start}-${end}/512`,
+          'Cache-Control': start === 0 ? 'max-age=1' : 'max-age=60',
+        },
+      });
+    },
+  });
+  const get = (start, end) => pool.fetch('https://cdn.example/nested', {
+    headers: { Range: `bytes=${start}-${end}` },
+  });
+  for (let start = 64; start >= 0; start--) await get(start, 500 - start);
+  assert.equal(calls, 65);
+  const bytes = async (start, end) => [...new Uint8Array(await (await get(start, end)).arrayBuffer())];
+  assert.deepEqual(await bytes(100, 499), Array.from({ length: 400 }, (_, i) => (100 + i) % 251));
+  now = 1000;
+  assert.deepEqual(await bytes(498, 499), [247, 248]);
+  assert.equal(calls, 65);
+  assert.deepEqual(await bytes(499, 500), [248, 249]);
+  assert.equal(calls, 66);
+});
+
+test('suffix with a hidden Content-Range caches an explicit span only for the known version', async () => {
+  const url = 'https://cdn.example/hidden-range';
+  let calls = 0;
+  let etag = '"A"';
+  const pool = new SharedFetchPool({
+    baseFetch: async (_, { headers }) => {
+      calls++;
+      if (headers.get('range') === 'bytes=0-0') {
+        return new Response('a', {
+          status: 206, headers: { ETag: etag, 'Content-Range': 'bytes 0-0/8' },
+        });
+      }
+      const body = headers.get('range') === 'bytes=-4' ? 'efgh' : 'gh';
+      return new Response(body, { status: 206, headers: { ETag: etag } });
+    },
+  });
+  const get = range => pool.fetch(url, { headers: { Range: range } });
+  await get('bytes=0-0');
+  await get('bytes=-2');
+  assert.equal(await (await get('bytes=6-7')).text(), 'gh');
+  assert.equal(calls, 2);
+  etag = '"B"';
+  const changed = await get('bytes=-4');
+  assert.equal(changed.headers.get('content-range'), null);
+  await get('bytes=6-7');
+  assert.equal(calls, 4);
+});
+
+test('standalone demo ships the package pool byte for byte', async () => {
+  const contents = await Promise.all([
+    './shared-fetch-pool.js',
+    '../../packages/cogzilla-wasm/src/shared-fetch-pool.js',
+  ].map(path => readFile(new URL(path, import.meta.url))));
+  assert.deepEqual(contents[0], contents[1]);
+});
+
+test('validatorless suffix with hidden Content-Range cannot establish a cached extent', async () => {
+  const url = 'https://cdn.example/validatorless';
+  const calls = [];
+  const pool = new SharedFetchPool({ baseFetch: async (_, { headers }) => {
+    const range = headers.get('range');
+    calls.push(range);
+    if (range === 'bytes=0-0') {
+      return new Response('a', { status: 206, headers: { 'Content-Range': 'bytes 0-0/8' } });
+    }
+    return new Response(range === 'bytes=-2' ? 'ij' : 'gh', { status: 206 });
+  } });
+  const get = range => pool.fetch(url, { headers: { Range: range } });
+  await get('bytes=0-0');
+  const tail = await get('bytes=-2');
+  assert.equal(tail.headers.get('content-range'), null);
+  assert.equal(await tail.text(), 'ij');
+  assert.equal(await (await get('bytes=6-7')).text(), 'gh');
+  assert.deepEqual(calls, ['bytes=0-0', 'bytes=-2', 'bytes=6-7']);
+});
+
+test('no-cors forwards URL and Request inputs and returns the original status-zero response', async () => {
+  const url = 'https://cdn.example/opaque';
+  const request = new Request(url, { mode: 'no-cors' });
+  const init = { mode: 'no-cors' };
+  const opaque = Response.error();
+  const calls = [];
+  const pool = new SharedFetchPool({ baseFetch: (input, options) => {
+    calls.push([input, options]);
+    return opaque;
+  } });
+  const responses = await Promise.all([pool.fetch(url, init), pool.fetch(request)]);
+  for (const response of responses) assert.equal(response, opaque);
+  assert.deepEqual(calls, [[url, init], [request, {}]]);
+});
+
+test('disabled caches skip metadata and oversized responses retain at most 1024 buckets', async () => {
+  const baseFetch = () => new Response('ab', { headers: { ETag: '"A"' } });
+  const url = 'https://cdn.example/meta/';
+  for (const [budget, count] of [[0, 1], [1, 1025]]) {
+    const pool = new SharedFetchPool({ baseFetch, maxCacheBytes: budget });
+    for (let i = 0; i < count; i++) await pool.fetch(url + i);
+    for (const map of [pool._totalSize, pool._urlVersion]) {
+      assert.equal(map.size, count - 1);
+      assert.equal(map.has(url + 0), false);
+      if (budget) assert.ok(map.has(url + 1) && map.has(url + 1024));
+    }
+  }
+});
+
+test('suffix falling back to origin after a covering flight sees a resize records no hit', async () => {
+  const url = 'https://cdn.example/resized';
+  const calls = [];
+  const pool = new SharedFetchPool({ baseFetch: async (_, { headers }) => {
+    const range = headers.get('range');
+    calls.push(range);
+    const [extent, body] = {
+      'bytes=0-0': ['0-0/4', 'a'],
+      'bytes=1-3': ['1-3/6', 'bcd'],
+      'bytes=-2': ['4-5/6', 'ef'],
+    }[range];
+    return new Response(body, { status: 206, headers: { 'Content-Range': 'bytes ' + extent } });
+  } });
+  const get = range => pool.fetch(url, { headers: { Range: range } });
+  await get('bytes=0-0');
+  const [, suffix] = await Promise.all([get('bytes=1-3'), get('bytes=-2')]);
+  assert.equal(await suffix.text(), 'ef');
+  assert.equal(pool.stats().inFlightSubrangeHits, 0);
+  assert.deepEqual(calls, ['bytes=0-0', 'bytes=1-3', 'bytes=-2']);
 });

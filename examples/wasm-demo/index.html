@@ -175,6 +175,42 @@
   #stac-panel .stac-toggle input { width: auto; margin: 0; }
   #stac-scenes li b { color: var(--accent); margin-right: 4px; }
   #status { margin-top: 6px; font-size: 11.5px; color: #f0a35e; min-height: 16px; flex: none; }
+  #viewshed-btn, #qmesh-btn {
+    background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 9px; font: inherit; font-size: 11.5px; cursor: pointer;
+  }
+  #viewshed-btn[aria-pressed="true"], #qmesh-btn[aria-pressed="true"] {
+    border-color: var(--accent); color: var(--accent); background: rgba(95, 208, 138, 0.12);
+  }
+  #viewshed-bar {
+    position: absolute; left: 12px; bottom: 12px; z-index: 14;
+    background: rgba(20, 23, 28, 0.92); backdrop-filter: blur(8px);
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px;
+    font-size: 11.5px; color: var(--muted); display: flex; flex-wrap: wrap;
+    align-items: center; gap: 10px; max-width: 580px;
+  }
+  #viewshed-bar[hidden] { display: none; }
+  #viewshed-bar b { color: var(--accent); font-weight: 600; }
+  #viewshed-bar label { display: inline-flex; align-items: center; gap: 5px; color: var(--fg); font-variant-numeric: tabular-nums; }
+  #viewshed-bar input[type="range"] { width: 78px; accent-color: var(--accent); }
+  #qmesh-hud {
+    position: absolute; bottom: 26px; left: 12px; right: 12px;
+    width: fit-content; max-width: calc(100% - 24px); z-index: 7;
+  }
+  #qmesh-hud[hidden] { display: none; }
+  #qmesh-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 8px 14px; background: rgba(20, 23, 28, 0.95);
+    border: 1px solid var(--line); border-radius: 8px; font-size: 12px; color: var(--muted);
+  }
+  #qmesh-bar b { color: var(--fg); font-size: 13px; }
+  #qmesh-bar label { display: inline-flex; align-items: center; gap: 5px; color: var(--fg); font-variant-numeric: tabular-nums; }
+  #qmesh-bar input[type="range"] { width: 84px; accent-color: var(--accent); }
+  #qmesh-bar select {
+    background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 4px; padding: 3px 8px; font-size: 12px; cursor: pointer;
+  }
+  #qmesh-stats { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--accent); font-size: 11.5px; }
   @media (max-width: 780px) {
     body { flex-direction: column-reverse; overflow: hidden; }
     #mapwrap { flex: none; width: 100%; height: 48dvh; min-height: 240px; }
@@ -275,7 +311,26 @@
     <div><b id="s-hit">–</b><span>cache hit</span></div>
     <div><b id="s-bytes">0 B</b><span>fetched</span></div>
     <button id="compare-btn" type="button" aria-pressed="false">Split Compare</button>
+    <button id="viewshed-btn" type="button" aria-pressed="false">Viewshed</button>
+    <button id="qmesh-btn" type="button" aria-pressed="false">3D Mesh (.terrain)</button>
     <button id="export-btn" type="button" aria-pressed="false">Export COG</button>
+  </div>
+  <div id="viewshed-bar" hidden>
+    <b>WASM Geodesic Viewshed</b>
+    <label>Radius <input id="vs-radius" type="range" min="2" max="40" step="1" value="18" /><span id="vs-radius-val">18 km</span></label>
+    <label>Obs <input id="vs-obs" type="range" min="2" max="200" step="2" value="16" /><span id="vs-obs-val">16 m</span></label>
+    <label>Target <input id="vs-tgt" type="range" min="0" max="100" step="5" value="0" /><span id="vs-tgt-val">0 m</span></label>
+    <span id="vs-status">Click DEM to place observer</span>
+  </div>
+  <div id="qmesh-hud" hidden>
+    <div id="qmesh-bar">
+      <b>WASM Quantized-Mesh 1.0 (.terrain)</b>
+      <label>Error <input id="qm-error" type="range" min="0" max="60" step="1" value="4" /><span id="qm-error-val">4 m</span></label>
+      <label>Grid <select id="qm-grid"><option value="33">33²</option><option value="65">65²</option><option value="129" selected>129²</option><option value="257">257²</option></select></label>
+      <label>Exag <input id="qm-exag" type="range" min="0.5" max="3.0" step="0.1" value="1.5" /><span id="qm-exag-val">1.5×</span></label>
+      <label><input id="qm-wire" type="checkbox" checked /> Wireframe</label>
+      <span id="qmesh-stats">Rendering .terrain in WASM…</span>
+    </div>
   </div>
   <div id="export-bar" aria-label="Export Cloud Optimized GeoTIFF">
     <div class="ex-row">
@@ -312,6 +367,7 @@
 </div>
 
 <script type="module">
+import { createTerrainLayer, inverseViewshedProjection } from './terrain-layer.mjs';
 import { createCogzillaEngine } from './worker-pool.js';
 import {
   COMPOSITING_MODES,
@@ -334,6 +390,7 @@ const S1_SEA_BASE   = 'https://sentinel-s1-rtc-indigo.s3.us-west-2.amazonaws.com
 const S1_SEA_VV     = S1_SEA_BASE + '/Gamma0_VV.tif';
 const S1_SEA_VH     = S1_SEA_BASE + '/Gamma0_VH.tif';
 const GFS_ZARR      = 'https://data.dynamical.org/noaa/gfs/forecast/latest.zarr';
+const AEF_ZARR      = 'https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/tge-labs/aef-mosaic';
 
 const PUGET_MOSAIC_URLS = [
   S2_SEA_CLOUDY + '/TCI.tif',
@@ -349,11 +406,12 @@ const US_GFS  = { center: [-95, 38], zoom: 4.2 };
 
 const CATS = [
   { id: 'all', label: 'All' },
-  { id: 'zarr', label: 'Zarr v3' },
+  { id: 'zarr', label: 'Zarr' },
   { id: 'terrain', label: 'Terrain' },
   { id: 'optical', label: 'Optical' },
   { id: 'sar', label: 'SAR' },
   { id: 'mosaic', label: 'Mosaics' },
+  { id: 'stac', label: 'STAC' },
 ];
 
 const DEMOS = [
@@ -363,10 +421,6 @@ const DEMOS = [
     name: 'Live NOAA GFS 2m Temperature', desc: 'Sharded Zarr v3 (Blosc-Zstd) direct from dynamical.org',
     url: GFS_ZARR, variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'],
     opts: { variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
-    compareBaseline: {
-      label: 'Precipitable Water', kind: 'zarr', url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'],
-      opts: { variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
-    },
     view: US_GFS, tags: 'zarr v3 noaa gfs temperature weather live sharded',
   },
   {
@@ -374,10 +428,6 @@ const DEMOS = [
     name: 'Live NOAA GFS Precipitable Water', desc: 'Total column water vapour (kg/m²), sharded Zarr v3',
     url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'],
     opts: { variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
-    compareBaseline: {
-      label: '2m Temperature (°C)', kind: 'zarr', url: GFS_ZARR, variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'],
-      opts: { variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
-    },
     view: { center: [-90, 32], zoom: 4.2 }, tags: 'zarr v3 noaa gfs moisture pwat weather',
   },
   {
@@ -385,10 +435,6 @@ const DEMOS = [
     name: 'Live NOAA GFS 2m Relative Humidity', desc: 'Surface relative humidity (0–100%), sharded Zarr v3',
     url: GFS_ZARR, variable: 'relative_humidity_2m', sel: ['init_time=latest', 'lead_time=first'],
     opts: { variable: 'relative_humidity_2m', sel: ['init_time=latest', 'lead_time=first'], rescale: [0, 100], colormap_name: 'gnbu', reproject: 'bilinear' },
-    compareBaseline: {
-      label: '2m Temperature (°C)', kind: 'zarr', url: GFS_ZARR, variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'],
-      opts: { variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
-    },
     view: US_GFS, tags: 'zarr v3 noaa gfs humidity weather',
   },
   {
@@ -396,11 +442,42 @@ const DEMOS = [
     name: 'Live NOAA GFS Sea-Level Pressure', desc: 'Mean sea-level pressure (980–1,040 hPa), sharded Zarr v3',
     url: GFS_ZARR, variable: 'pressure_reduced_to_mean_sea_level', sel: ['init_time=latest', 'lead_time=first'],
     opts: { variable: 'pressure_reduced_to_mean_sea_level', sel: ['init_time=latest', 'lead_time=first'], rescale: [98000, 104000], colormap_name: 'coolwarm', reproject: 'bilinear' },
-    compareBaseline: {
-      label: 'Precipitable Water', kind: 'zarr', url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'],
-      opts: { variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
-    },
     view: { center: [-95, 40], zoom: 4.2 }, tags: 'zarr v3 noaa gfs pressure mslp weather',
+  },
+  {
+    id: 'zarr-aef-a00', cat: 'zarr', kind: 'zarr', badge: 'Zarr v3',
+    name: 'AlphaEarth Foundations (AEF Band A00)', desc: 'Sharded Zarr v3 (64-band Zstd) with GeoZarr spatial:transform & prefix I/O',
+    url: AEF_ZARR, variable: 'embeddings', sel: ['time=2024', 'band=A00'],
+    opts: { variable: 'embeddings', sel: ['time=2024', 'band=A00'], rescale: [-127, 127], colormap_name: 'viridis', reproject: 'bilinear' },
+    view: { center: [-104.38, 40.15], zoom: 12 }, tags: 'zarr v3 aef alphaearth embeddings sharded zstd geozarr',
+  },
+  {
+    id: 'zarr-gfs-wind-barbs', cat: 'zarr', kind: 'zarr', badge: 'Vector',
+    name: 'NOAA GFS 10m Wind Barbs (WMO)', desc: '2-variable (U, V) WMO wind barbs on seamless global lattice in WASM',
+    url: GFS_ZARR, variable: 'wind_u_10m', sel: ['init_time=latest', 'lead_time=first'],
+    opts: { variables: ['wind_u_10m', 'wind_v_10m'], sel: ['init_time=latest', 'lead_time=first'], algorithm: 'wind_barbs', units: 'kt', spacing: 48, reproject: 'bilinear' },
+    view: US_GFS, tags: 'zarr v3 noaa gfs vector wind barbs wmo uv weather',
+  },
+  {
+    id: 'zarr-gfs-quiver', cat: 'zarr', kind: 'zarr', badge: 'Vector',
+    name: 'NOAA GFS 10m Quiver Arrows', desc: '2-variable (U, V) scaled vector arrows rendered in WASM',
+    url: GFS_ZARR, variable: 'wind_u_10m', sel: ['init_time=latest', 'lead_time=first'],
+    opts: { variables: ['wind_u_10m', 'wind_v_10m'], sel: ['init_time=latest', 'lead_time=first'], algorithm: 'quiver', spacing: 40, scale: 2.2, reproject: 'bilinear' },
+    view: US_GFS, tags: 'zarr v3 noaa gfs vector wind quiver arrows uv weather',
+  },
+  {
+    id: 'zarr-gfs-vorticity', cat: 'zarr', kind: 'zarr', badge: 'Vector',
+    name: 'NOAA GFS 10m Wind Vorticity', desc: 'Relative vorticity (∂v/∂x − ∂u/∂y) from 2-variable (U, V) Zarr in WASM',
+    url: GFS_ZARR, variable: 'wind_u_10m', sel: ['init_time=latest', 'lead_time=first'],
+    opts: { variables: ['wind_u_10m', 'wind_v_10m'], sel: ['init_time=latest', 'lead_time=first'], algorithm: 'vorticity', rescale: [-1e-4, 1e-4], colormap_name: 'rdbu_r', reproject: 'bilinear' },
+    view: US_GFS, tags: 'zarr v3 noaa gfs vector wind vorticity kinematics uv weather',
+  },
+  {
+    id: 'zarr-gfs-divergence', cat: 'zarr', kind: 'zarr', badge: 'Vector',
+    name: 'NOAA GFS 10m Wind Divergence', desc: 'Horizontal divergence (∂u/∂x + ∂v/∂y) from 2-variable (U, V) Zarr in WASM',
+    url: GFS_ZARR, variable: 'wind_u_10m', sel: ['init_time=latest', 'lead_time=first'],
+    opts: { variables: ['wind_u_10m', 'wind_v_10m'], sel: ['init_time=latest', 'lead_time=first'], algorithm: 'divergence', rescale: [-1e-4, 1e-4], colormap_name: 'rdbu_r', reproject: 'bilinear' },
+    view: US_GFS, tags: 'zarr v3 noaa gfs vector wind divergence kinematics uv weather',
   },
 
   // --- Terrain / DEM ---
@@ -423,6 +500,27 @@ const DEMOS = [
     url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' },
     terrain: true, view: { ...RAINIER, zoom: 11.5, pitch: 62, bearing: 20 },
     tags: 'dem 3d terrarium mesh rainier terrain',
+  },
+  {
+    id: 'qmesh-rainier', cat: 'terrain', badge: 'Mesh',
+    name: 'Mt. Rainier Quantized-Mesh 1.0 (.terrain)', desc: 'Adaptive Martini RTIN 3D mesh rendered 100% in WASM + WebGL',
+    url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' },
+    mesh: true,
+    view: RAINIER, tags: 'dem 3d quantized-mesh terrain rtin martini cesium wireframe rainier',
+  },
+  {
+    id: 'qmesh-canyon', cat: 'terrain', badge: 'Mesh',
+    name: 'Grand Canyon Quantized-Mesh 1.0 (.terrain)', desc: 'Adaptive Martini RTIN 3D mesh over Colorado River gorge in WASM',
+    url: DEM_CANYON, opts: { algorithm: 'hillshade', reproject: 'cubic' },
+    mesh: true,
+    view: CANYON, tags: 'dem 3d quantized-mesh terrain rtin martini cesium wireframe canyon',
+  },
+  {
+    id: 'viewshed-rainier', cat: 'terrain', badge: 'LOS',
+    name: 'Mt. Rainier Geodesic Viewshed', desc: 'R2 geodesic line-of-sight visibility in WASM — click anywhere to move observer',
+    url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' },
+    startViewshed: [-121.7603, 46.8523],
+    view: RAINIER, tags: 'dem viewshed geodesic los visibility rainier terrain',
   },
   {
     id: 'slope', cat: 'terrain', badge: 'DEM',
@@ -567,7 +665,7 @@ const DEMOS = [
     view: PUGET, tags: 'mosaic medoid spectral multi-scene sentinel-2 puget',
   },
   {
-    id: 'stac-mosaic', cat: 'mosaic', badge: 'STAC', kind: 'stac',
+    id: 'stac-mosaic', cat: 'stac', badge: 'STAC', kind: 'stac',
     name: 'STAC Catalog Mosaic',
     desc: 'Discover dated scenes from any public STAC API and composite COGs in WASM (first vs p25)',
     tags: 'stac earth search sentinel-2 catalog mosaic first p25 percentile dynamic search',
@@ -690,19 +788,26 @@ async function attachRasterLayer(targetMap, spec, meta, isCurrent = null) {
     type: 'raster',
     source: 'cog',
     paint: { 'raster-opacity': spec.kind === 'zarr' ? 0.78 : 1.0 },
-  });
+  }, targetMap.getLayer('viewshed-img-layer') ? 'viewshed-img-layer' : undefined);
   return true;
 }
 
+let compareGen = 0;
+
 async function setCompare(on) {
+  const gen = ++compareGen;
   compareOn = Boolean(on && activeDemo && activeDemo.compareBaseline);
   $('compare-btn').setAttribute('aria-pressed', String(compareOn));
   $('map-compare').classList.toggle('active', compareOn);
   $('divider').classList.toggle('active', compareOn);
   $('cmp-left').classList.toggle('active', compareOn);
   $('cmp-right').classList.toggle('active', compareOn);
-  if (!compareOn) return;
+  if (!compareOn) {
+    if (compareMap) clearRasterLayer(compareMap);
+    return;
+  }
   const cm = ensureCompareMap();
+  clearRasterLayer(cm);
   const base = activeDemo.compareBaseline;
   $('cmp-left').textContent = base.label || 'Baseline';
   $('cmp-right').textContent = activeDemo.name;
@@ -712,8 +817,13 @@ async function setCompare(on) {
     center: map.getCenter(), zoom: map.getZoom(),
     bearing: map.getBearing(), pitch: map.getPitch(),
   });
+  const isCurrentCompare = () => gen === compareGen && compareOn;
   const baseMeta = await openLayerSpec(base);
-  const attach = () => { void attachRasterLayer(cm, base, baseMeta); };
+  if (!isCurrentCompare()) return;
+  const attach = () => {
+    if (!isCurrentCompare()) return;
+    void attachRasterLayer(cm, base, baseMeta, isCurrentCompare);
+  };
   if (cm.isStyleLoaded()) attach();
   else cm.once('load', attach);
 }
@@ -724,15 +834,20 @@ $('compare-btn').addEventListener('click', () => setCompare(!compareOn));
 const divider = $('divider');
 let dragging = false;
 divider.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
   dragging = true;
-  divider.setPointerCapture(e.pointerId);
+  try { divider.setPointerCapture(e.pointerId); } catch {}
 });
 divider.addEventListener('pointermove', (e) => {
   if (!dragging) return;
+  e.preventDefault();
   const rect = $('mapwrap').getBoundingClientRect();
-  applySplit(((e.clientX - rect.left) / rect.width) * 100);
+  if (rect.width > 0) applySplit(((e.clientX - rect.left) / rect.width) * 100);
 });
-divider.addEventListener('pointerup', () => { dragging = false; });
+const stopDrag = () => { dragging = false; };
+divider.addEventListener('pointerup', stopDrag);
+divider.addEventListener('pointercancel', stopDrag);
+divider.addEventListener('lostpointercapture', stopDrag);
 
 function clearRasterLayer(targetMap) {
   if (targetMap.getLayer('cog')) targetMap.removeLayer('cog');
@@ -1162,10 +1277,12 @@ async function showDemo(d) {
   const myDemoGen = ++demoSelectionGen;
   const isCurrentDemo = () => myDemoGen === demoSelectionGen;
   activeDemo = d;
+  if (meshLayer) closeQmesh();
+  if (!d.startViewshed) setViewshedMode(false);
   document.querySelectorAll('.demo').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.id === d.id)));
   const cmpBtn = $('compare-btn');
   cmpBtn.classList.toggle('visible', Boolean(d.compareBaseline));
-  if (compareOn && !d.compareBaseline) await setCompare(false);
+  if (compareOn) await setCompare(false);
   if (!isCurrentDemo()) return;
   const canExport = d.kind !== 'zarr';
   $('export-btn').classList.toggle('visible', canExport);
@@ -1227,7 +1344,17 @@ async function showDemo(d) {
     if (compareOn && d.compareBaseline) {
       await setCompare(true);
     }
+    if (!isCurrentDemo()) return;
+    if (d.startViewshed) {
+      setViewshedMode(true);
+      void runWasmViewshed(d.startViewshed[0], d.startViewshed[1], d.url);
+    }
+    if (d.mesh) {
+      openQmesh(d.url, d.view.center);
+    }
   } catch (err) {
+    if (!isCurrentDemo()) return;
+    setViewshedMode(false);
     status('Error: ' + String(err));
   }
 }
@@ -1467,6 +1594,148 @@ window.__cogzillaExport = {
     await showDemo(d);
   },
 };
+
+// --- WASM Geodesic Viewshed ---
+let viewshedMode = false;
+let viewshedObserver = null;
+let viewshedDemUrl = null;
+let viewshedBlobUrl = null;
+let viewshedReqId = 0;
+
+function clearViewshedOverlay() {
+  for (const id of ['viewshed-obs-pt', 'viewshed-ring-line', 'viewshed-img-layer']) {
+    if (map.getLayer(id)) map.removeLayer(id);
+  }
+  for (const id of ['viewshed-obs', 'viewshed-ring', 'viewshed-img']) {
+    if (map.getSource(id)) map.removeSource(id);
+  }
+  if (viewshedBlobUrl) { URL.revokeObjectURL(viewshedBlobUrl); viewshedBlobUrl = null; }
+}
+
+function setViewshedMode(on) {
+  if (on && meshLayer) closeQmesh();
+  viewshedMode = Boolean(on);
+  $('viewshed-btn').setAttribute('aria-pressed', String(viewshedMode));
+  $('viewshed-bar').hidden = !viewshedMode;
+  if (!viewshedMode) {
+    viewshedReqId++;
+    clearViewshedOverlay();
+    viewshedDemUrl = null;
+    viewshedObserver = null;
+  }
+}
+
+function viewshedImageCoords(lon, lat, radiusM) {
+  const inverse = inverseViewshedProjection(lon, lat);
+  return [[-1, 1], [1, 1], [1, -1], [-1, -1]].map(([x, y]) => inverse(x * radiusM, y * radiusM));
+}
+
+function circleGeoJson(lon, lat, radiusM, steps = 64) {
+  const inverse = inverseViewshedProjection(lon, lat);
+  const ring = Array.from({ length: steps + 1 }, (_, i) => {
+    const angle = 2 * Math.PI * i / steps;
+    return inverse(radiusM * Math.cos(angle), radiusM * Math.sin(angle));
+  });
+  return { type: 'Feature', geometry: { type: 'LineString', coordinates: ring } };
+}
+
+async function runWasmViewshed(lon, lat, demOverride) {
+  const demUrl = demOverride || (activeDemo && activeDemo.cat === 'terrain' && activeDemo.url) || viewshedDemUrl || DEM_RAINIER;
+  viewshedObserver = [lon, lat];
+  viewshedDemUrl = demUrl;
+  const radiusM = Number($('vs-radius').value) * 1000;
+  const obsH = Number($('vs-obs').value);
+  const tgtH = Number($('vs-tgt').value);
+  const reqId = ++viewshedReqId;
+  $('vs-status').textContent = 'Computing geodesic viewshed in WASM…';
+  const t0 = performance.now();
+  try {
+    const buf = await engine.computeViewshed(demUrl, {
+      lon, lat, radius: radiusM, observer_height: obsH, target_height: tgtH, width: 512, height: 512,
+    });
+    if (reqId !== viewshedReqId || !viewshedMode) return;
+    const dt = (performance.now() - t0).toFixed(0);
+    const coords = viewshedImageCoords(lon, lat, radiusM);
+    clearViewshedOverlay();
+    viewshedBlobUrl = URL.createObjectURL(new Blob([buf], { type: 'image/png' }));
+    map.addSource('viewshed-img', { type: 'image', url: viewshedBlobUrl, coordinates: coords });
+    map.addLayer({ id: 'viewshed-img-layer', type: 'raster', source: 'viewshed-img', paint: { 'raster-opacity': 0.85, 'raster-fade-duration': 0 } });
+    map.addSource('viewshed-ring', { type: 'geojson', data: circleGeoJson(lon, lat, radiusM) });
+    map.addLayer({ id: 'viewshed-ring-line', type: 'line', source: 'viewshed-ring', paint: { 'line-color': '#5fd08a', 'line-width': 1.5, 'line-dasharray': [3, 3], 'line-opacity': 0.8 } });
+    map.addSource('viewshed-obs', { type: 'geojson', data: { type: 'Feature', geometry: { type: 'Point', coordinates: [lon, lat] } } });
+    map.addLayer({ id: 'viewshed-obs-pt', type: 'circle', source: 'viewshed-obs', paint: { 'circle-radius': 6, 'circle-color': '#f0a35e', 'circle-stroke-color': '#14171c', 'circle-stroke-width': 2 } });
+    $('vs-status').textContent = `(${lon.toFixed(4)}, ${lat.toFixed(4)}) · ${(radiusM / 1000).toFixed(0)} km · ${dt} ms (WASM)`;
+  } catch (err) {
+    if (reqId === viewshedReqId) {
+      clearViewshedOverlay();
+      $('vs-status').textContent = 'Viewshed error: ' + (err?.message || err);
+    }
+  }
+}
+
+map.on('click', (ev) => {
+  if (!viewshedMode) return;
+  const { lng, lat } = ev.lngLat.wrap();
+  void runWasmViewshed(lng, lat);
+});
+$('viewshed-btn').addEventListener('click', () => {
+  setViewshedMode(!viewshedMode);
+  if (viewshedMode && !viewshedObserver) {
+    if (!(activeDemo?.cat === 'terrain' && activeDemo.url)) map.jumpTo({ ...RAINIER, pitch: 0, bearing: 0, center: [-121.7603, 46.8523] });
+    const c = map.getCenter().wrap();
+    void runWasmViewshed(c.lng, c.lat);
+  }
+});
+for (const [id, lbl, suffix] of [['vs-radius', 'vs-radius-val', ' km'], ['vs-obs', 'vs-obs-val', ' m'], ['vs-tgt', 'vs-tgt-val', ' m']]) {
+  $(id).addEventListener('input', () => { $(lbl).textContent = $(id).value + suffix; });
+  $(id).addEventListener('change', () => { if (viewshedMode && viewshedObserver) void runWasmViewshed(viewshedObserver[0], viewshedObserver[1]); });
+}
+
+let meshLayer = null;
+let previousTerrain = null;
+
+function fetchMeshTile(demUrl, { z, x, y }, opts) {
+  return engine.renderTerrainTile(demUrl, z, x, y, opts);
+}
+
+function closeQmesh() {
+  if (map.getLayer('qmesh-3d')) map.removeLayer('qmesh-3d');
+  meshLayer = null;
+  if (previousTerrain && map.getSource(previousTerrain.source)) map.setTerrain(previousTerrain);
+  previousTerrain = null;
+  $('qmesh-hud').hidden = true;
+  $('qmesh-btn').setAttribute('aria-pressed', 'false');
+}
+
+function openQmesh(demUrl, center) {
+  closeQmesh();
+  setViewshedMode(false);
+  previousTerrain = map.getTerrain();
+  if (previousTerrain) map.setTerrain(null);
+  map.jumpTo({ center, pitch: 58, bearing: 20, zoom: 10.5 });
+  meshLayer = createTerrainLayer(map, demUrl, fetchMeshTile);
+  $('qmesh-hud').hidden = false;
+  $('qmesh-btn').setAttribute('aria-pressed', 'true');
+  try {
+    map.addLayer(meshLayer);
+  } catch (err) {
+    closeQmesh();
+    status('Mesh layer failed: ' + err.message);
+  }
+}
+
+$('qmesh-btn').addEventListener('click', () => {
+  if (meshLayer) return closeQmesh();
+  const dem = activeDemo?.cat === 'terrain' && activeDemo.url;
+  openQmesh(dem || DEM_RAINIER, dem ? map.getCenter().wrap() : RAINIER.center);
+});
+$('qm-error').addEventListener('input', () => { $('qm-error-val').textContent = $('qm-error').value + ' m'; });
+for (const id of ['qm-grid', 'qm-error']) $(id).addEventListener('change', () => meshLayer?.refresh());
+$('qm-exag').addEventListener('input', () => {
+  $('qm-exag-val').textContent = Number($('qm-exag').value).toFixed(1) + '×';
+  map.triggerRepaint();
+});
+$('qm-wire').addEventListener('change', () => map.triggerRepaint());
 
 map.once('load', () => {
   const requested = urlParams.get('demo');

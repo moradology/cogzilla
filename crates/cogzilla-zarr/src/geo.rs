@@ -424,8 +424,11 @@ impl ZarrGeo {
         self.crs_to_pixel(sx, sy)
     }
 
-    /// Compute covering pixel rectangle `[x0, y0, x1, y1]` (clamped to `[0..width, 0..height]`)
-    /// for a bounding box in this grid's native CRS.
+    /// Compute half-open covering pixel rectangle `[x0, y0, x1, y1]` (`[x0..x1) × [y0..y1)`,
+    /// clamped to `[0..width, 0..height]`) for a bounding box in this grid's native CRS.
+    ///
+    /// Prefer [`Self::covering_pixel_window_for_crs_bbox`] for a typed
+    /// [`cogzilla_raster::PixelWindow`].
     pub fn covering_pixel_bounds_for_crs_bbox(
         &self,
         min_x: f64,
@@ -460,6 +463,20 @@ impl ZarrGeo {
         }
         let domain = self.lon_domain();
         self.cover_unwrapped(domain.wrap_lon_into_domain(min_x), min_y, domain.wrap_lon_into_domain(max_x), max_y)
+    }
+
+    /// Compute the checked half-open covering [`cogzilla_raster::PixelWindow`] for a bounding box
+    /// in this grid's native CRS.
+    #[inline]
+    pub fn covering_pixel_window_for_crs_bbox(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Option<cogzilla_raster::PixelWindow> {
+        self.covering_pixel_bounds_for_crs_bbox(min_x, min_y, max_x, max_y)
+            .and_then(cogzilla_raster::PixelWindow::from_xy_bounds)
     }
 
     fn cover_unwrapped(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Option<[u32; 4]> {
@@ -594,8 +611,13 @@ pub async fn resolve_geo_with_caps(
     caps: &ZarrCaps,
 ) -> Result<ZarrGeo, ZarrError> {
     let dims = arrange_dims(meta)?;
-    let initial_crs = resolve_crs(group, meta)?;
     let (h, w) = (meta.shape[dims.y_axis] as usize, meta.shape[dims.x_axis] as usize);
+
+    if let Some(geo) = try_resolve_spatial_convention_geo(group, meta, &dims, h, w)? {
+        return Ok(geo);
+    }
+
+    let initial_crs = resolve_crs(group, meta)?;
 
     let (y_name, x_name) = discover_xy_coord_names(group, &dims, meta, &initial_crs, h, w)?;
     let x_units = group
@@ -615,10 +637,11 @@ pub async fn resolve_geo_with_caps(
     })?;
 
     if y_meta.rank() == 1 && x_meta.rank() == 1 {
-        let y_vals =
-            read_coord_1d_with_caps(store, &group.child_prefix(&y_name), y_meta, caps).await?;
-        let x_vals =
-            read_coord_1d_with_caps(store, &group.child_prefix(&x_name), x_meta, caps).await?;
+        let (y_vals, x_vals) = futures_util::future::try_join(
+            read_coord_1d_with_caps(store, &group.child_prefix(&y_name), y_meta, caps),
+            read_coord_1d_with_caps(store, &group.child_prefix(&x_name), x_meta, caps),
+        )
+        .await?;
 
         if y_vals.len() != h {
             return Err(ZarrError::IrregularGrid {
@@ -719,6 +742,208 @@ pub async fn resolve_geo_with_caps(
             x_meta.rank()
         ),
     })
+}
+
+/// Derive a regular affine [`ZarrGeo`] directly from GeoZarr `spatial:` convention attributes
+/// (`spatial:transform`, `spatial:transform_type`, `spatial:dimensions`, `spatial:shape`,
+/// `spatial:registration`) without downloading 1-D coordinate arrays.
+fn try_resolve_spatial_convention_geo(
+    group: &GroupView<'_>,
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    h: usize,
+    w: usize,
+) -> Result<Option<ZarrGeo>, ZarrError> {
+    use serde_json::Value;
+
+    if w == 0 || h == 0 {
+        return Ok(None);
+    }
+    let (Ok(width), Ok(height)) = (u32::try_from(w), u32::try_from(h)) else {
+        return Ok(None);
+    };
+    let (attrs, from_group) = if meta.attributes.contains_key("spatial:transform") {
+        (&meta.attributes, false)
+    } else if group.attributes().contains_key("spatial:transform") {
+        (group.attributes(), true)
+    } else {
+        return Ok(None);
+    };
+    // If the transform came from the enclosing group, do not mix it with a variable-level CRS
+    // override (which may use different units) or apply it to an array without a matching shape.
+    if from_group {
+        const VAR_CRS_KEYS: &[&str] = &[
+            "grid_mapping",
+            "proj:code",
+            "proj:wkt2",
+            "proj:projjson",
+            "spatial:crs",
+            "crs",
+        ];
+        if VAR_CRS_KEYS.iter().any(|k| meta.attributes.contains_key(*k))
+            || !attrs.contains_key("spatial:shape")
+        {
+            return Ok(None);
+        }
+    }
+    // If the variable explicitly declares `coordinates` pointing to a 2-D auxiliary grid,
+    // defer to coordinate-array discovery rather than assuming an axis-aligned affine grid.
+    if let Some(coords_attr) = meta.attributes.get("coordinates").and_then(Value::as_str) {
+        for name in coords_attr.split_whitespace() {
+            if let Some(cm) = group.array(name)
+                && cm.rank() >= 2
+            {
+                return Ok(None);
+            }
+        }
+    }
+    if let Some(tt_val) = attrs.get("spatial:transform_type") {
+        let Some(tt) = tt_val.as_str() else {
+            return Ok(None);
+        };
+        if tt != "affine" {
+            return Ok(None);
+        }
+    }
+    let Some(t_arr) = attrs.get("spatial:transform").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if t_arr.len() != 6 {
+        return Ok(None);
+    }
+    let Some([a, b, c, d, e, f]) = t_arr
+        .iter()
+        .map(Value::as_f64)
+        .collect::<Option<Vec<f64>>>()
+        .and_then(|v| <[f64; 6]>::try_from(v).ok())
+    else {
+        return Ok(None);
+    };
+    if !(a.is_finite() && b == 0.0 && c.is_finite() && d == 0.0 && e.is_finite() && f.is_finite())
+        || a == 0.0
+        || e == 0.0
+    {
+        return Ok(None);
+    }
+    if let Some(sh_val) = attrs.get("spatial:shape") {
+        let Some(sh) = sh_val.as_array() else {
+            return Ok(None);
+        };
+        if sh.len() != 2
+            || sh[0].as_u64() != Some(h as u64)
+            || sh[1].as_u64() != Some(w as u64)
+        {
+            return Ok(None);
+        }
+    }
+    let (y_name, x_name) = if let Some(sd_val) = attrs.get("spatial:dimensions") {
+        let Some(sd) = sd_val.as_array() else {
+            return Ok(None);
+        };
+        if sd.len() != 2 {
+            return Ok(None);
+        }
+        let (Some(sy), Some(sx)) = (sd[0].as_str(), sd[1].as_str()) else {
+            return Ok(None);
+        };
+        if dims.y_name.as_deref().is_some_and(|n| n != sy)
+            || dims.x_name.as_deref().is_some_and(|n| n != sx)
+        {
+            return Ok(None);
+        }
+        (sy.to_string(), sx.to_string())
+    } else {
+        (
+            dims.y_name.clone().unwrap_or_else(|| "y".to_string()),
+            dims.x_name.clone().unwrap_or_else(|| "x".to_string()),
+        )
+    };
+    for (coord_name, expected_len) in [(&x_name, w as u64), (&y_name, h as u64)] {
+        if let Some(cm) = group.array(coord_name)
+            && (cm.rank() != 1
+                || cm.shape.first().copied() != Some(expected_len)
+                || cm.attributes.contains_key("bounds"))
+        {
+            return Ok(None);
+        }
+    }
+    let (mut x_origin, y_origin) = match attrs.get("spatial:registration") {
+        None => (c, f),
+        Some(v) => match v.as_str() {
+            Some("pixel") => (c, f),
+            Some("node") => (c - 0.5 * a, f - 0.5 * e),
+            _ => return Ok(None),
+        },
+    };
+    let x_units = group
+        .array(&x_name)
+        .and_then(|arr| arr.attributes.get("units"))
+        .and_then(Value::as_str);
+    let y_units = group
+        .array(&y_name)
+        .and_then(|arr| arr.attributes.get("units"))
+        .and_then(Value::as_str);
+    let (crs, crs_defaulted) = resolve_crs_with_units_inner(group, meta, x_units, y_units)?;
+
+    let x_first = x_origin + 0.5 * a;
+    let x_last = x_origin + (w as f64 - 0.5) * a;
+    let y_first = y_origin + 0.5 * e;
+    let y_last = y_origin + (h as f64 - 0.5) * e;
+    if crs_defaulted {
+        validate_defaulted_geographic_coords(&[x_first, x_last], &[y_first, y_last])?;
+    }
+
+    let mut lon_0_360 = false;
+    let mut lon_wrap_shift = 0u32;
+    if crs.model.is_geographic() || matches!(crs.model, cogzilla_proj::CrsModel::RotatedPole(_)) {
+        let x_min = x_first.min(x_last);
+        let x_max = x_first.max(x_last);
+        let max_allowed = if matches!(crs.model, cogzilla_proj::CrsModel::RotatedPole(_)) {
+            540.0
+        } else {
+            360.0 + a.abs()
+        };
+        if x_min >= -1e-6 && x_max > 180.0 && x_max <= max_allowed {
+            lon_0_360 = true;
+            if x_min >= 180.0 - 1e-6 {
+                if let Some(norm_first) = normalize_geographic_lon(x_first) {
+                    x_origin = norm_first - 0.5 * a;
+                }
+            } else if a > 0.0 {
+                let mut split = ((180.0 - x_first) / a).ceil().max(0.0) as u32;
+                while split > 0 && x_first + (split - 1) as f64 * a >= 180.0 {
+                    split -= 1;
+                }
+                while split < width && x_first + split as f64 * a < 180.0 {
+                    split += 1;
+                }
+                if split < width {
+                    lon_wrap_shift = split;
+                }
+            }
+        }
+    }
+
+    let affine = Affine2D { a, b: 0.0, c: x_origin, d: 0.0, e, f: y_origin };
+    let bounds = if lon_0_360 && lon_wrap_shift > 0 {
+        crs.model.wgs84_bounds(&affine, None, width, height)
+    } else {
+        let (x0, y0) = affine.forward(0.0, 0.0);
+        let (x1, y1) = affine.forward(w as f64, h as f64);
+        [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+    };
+
+    Ok(Some(ZarrGeo {
+        crs,
+        grid: ZarrGrid::Regular(affine),
+        width,
+        height,
+        bounds,
+        x_dim: x_name,
+        y_dim: y_name,
+        lon_0_360,
+        lon_wrap_shift,
+    }))
 }
 
 /// Reject the implicit `EPSG:4326` default when the store declares no CRS metadata and the
@@ -1125,7 +1350,7 @@ pub async fn read_coord_1d_values_with_caps(
     });
     let decode_meta = inner_meta.as_ref().unwrap_or(meta);
     let index_cache = crate::ShardIndexCache::new();
-    let mut revisions = std::collections::HashMap::new();
+    let mut revisions = rustc_hash::FxHashMap::default();
     for (batch, keys) in keys.chunks(batch_size).enumerate() {
         let start = batch * batch_size;
         let payloads = if let Some(cfg) = &sharding {

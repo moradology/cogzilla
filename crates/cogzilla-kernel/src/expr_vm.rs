@@ -123,9 +123,8 @@ pub const fn gpu_supports_call(call: ResolvedCall) -> bool {
     }
 }
 
-/// Near-zero denominator guard shared by `expr_vm`, `bandmath`, and `common_expr_vm.wgsl`.
-/// Tile rendering maps `|denom| < DIV_EPSILON` to `NaN` (transparent/nodata pixel).
-pub const DIV_EPSILON: f32 = 1e-12;
+pub use crate::math_fast::{DIV_EPSILON, fast_db_from_power};
+pub(crate) use crate::math_fast::{fast_atan_f32, fast_atan2_f32};
 
 macro_rules! pilot_scalar_arm_body {
     (Unary, $vm_scalar:path, $stack:ident, $sp:ident) => {{
@@ -165,7 +164,13 @@ macro_rules! dispatch_vm_scalar {
 
 // Keep scalar raster expressions on the same opcodes and nodata rules at both precisions.
 mod scalar32 {
-    use super::{CmpOp, DIV_EPSILON, MAX_EXPR_BANDS, MAX_VM_STACK, Op, fast_db_from_power as db_from_power};
+    use super::{
+        CmpOp, DIV_EPSILON, MAX_EXPR_BANDS, MAX_VM_STACK, Op,
+        fast_acos_f32 as eval_arccos_scalar, fast_asin_f32 as eval_arcsin_scalar,
+        fast_atan_f32 as eval_arctan_scalar, fast_cosh_f32 as eval_cosh_scalar,
+        fast_db_from_power as db_from_power, fast_sinh_f32 as eval_sinh_scalar,
+        fast_tan_f32 as eval_tan_scalar, fast_tanh_f32 as eval_tanh_scalar,
+    };
     type Scalar = f32;
     include!("expr_vm/scalar.rs");
 }
@@ -177,50 +182,40 @@ mod scalar64 {
     fn db_from_power(x: f64) -> f64 {
         if x > 0.0 { 10.0 * x.log10() } else { f64::NAN }
     }
+    fn eval_tan_scalar(x: f64) -> f64 {
+        x.tan()
+    }
+    fn eval_arcsin_scalar(x: f64) -> f64 {
+        if (-1.0..=1.0).contains(&x) { x.asin() } else { f64::NAN }
+    }
+    fn eval_arccos_scalar(x: f64) -> f64 {
+        if (-1.0..=1.0).contains(&x) { x.acos() } else { f64::NAN }
+    }
+    fn eval_arctan_scalar(x: f64) -> f64 {
+        x.atan()
+    }
+    fn eval_sinh_scalar(x: f64) -> f64 {
+        x.sinh()
+    }
+    fn eval_cosh_scalar(x: f64) -> f64 {
+        x.cosh()
+    }
+    fn eval_tanh_scalar(x: f64) -> f64 {
+        x.tanh()
+    }
     include!("expr_vm/scalar.rs");
 }
 
 pub(crate) use scalar64::{maximum, minimum};
 
 use scalar32::{
-    eval_arccos_scalar as eval_arccos_f32, eval_arcsin_scalar as eval_arcsin_f32, eval_bit,
-    eval_bit_not_int, eval_bitand_scalar as eval_bitand_f32, eval_bitor_scalar as eval_bitor_f32,
-    eval_bitxor_scalar as eval_bitxor_f32, eval_log1p_scalar as eval_log1p_f32, eval_ops_scalar,
-    eval_pow as eval_pow_f32, eval_shl, eval_shr, eval_sqrt_scalar as eval_sqrt_f32,
-    mod_pow2_finish,
+    eval_bit, eval_bit_not_int, eval_bitand_scalar as eval_bitand_f32,
+    eval_bitor_scalar as eval_bitor_f32, eval_bitxor_scalar as eval_bitxor_f32,
+    eval_log1p_scalar as eval_log1p_f32, eval_ops_scalar, eval_pow as eval_pow_f32, eval_shl,
+    eval_shr, eval_sqrt_scalar as eval_sqrt_f32, mod_pow2_finish,
 };
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 use scalar32::{eval_ln_scalar as eval_ln_f32, eval_log10_scalar as eval_log10_f32};
-pub(crate) use scalar32::tile_div;
-
-/// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
-/// Accurate to `< 0.004 dB` across the entire positive `f32` range (far tighter than 8-bit PNG quantization)
-/// and ~5x faster than `libm::log10f`, fully inlineable and branch-minimal.
-#[inline(always)]
-pub fn fast_db_from_power(power: f32) -> f32 {
-    if power <= 0.0 || power.is_nan() {
-        return f32::NAN;
-    }
-    if !power.is_finite() {
-        return f32::INFINITY;
-    }
-    let (norm_power, exp_adjust) = if power < f32::MIN_POSITIVE {
-        // Subnormal: scale by 2^24 so bit extraction sees a normalized mantissa.
-        (power * 16_777_216.0, -24.0_f32)
-    } else {
-        (power, 0.0_f32)
-    };
-    let bits = norm_power.to_bits();
-    let exp = ((bits >> 23) as i32 - 127) as f32 + exp_adjust;
-    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000); // m in [1.0, 2.0)
-    // Degree-4 minimax polynomial for log2(m) on [1, 2) via t = m - 1 in [0, 1)
-    let t = m - 1.0;
-    // 1.442_695 is a fitted polynomial coefficient, not LOG2_E.
-    #[allow(clippy::approx_constant)]
-    let log2_m = (((-0.081_615_807 * t + 0.345_287_06) * t - 0.706_980_2) * t + 1.442_695) * t;
-    // 10 * log10(2) = 3.010299956639812
-    3.010_3 * (exp + log2_m)
-}
 
 /// 4-wide `wasm32` `simd128` vectorization of [`fast_db_from_power`] (bit-identical to scalar).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -394,67 +389,6 @@ fn eval_exp_row_wasm(s: &mut [f32]) {
         s[i] = s[i].exp();
         i += 1;
     }
-}
-
-/// Minimax odd polynomial for `atan(z)` on `z ∈ [0, 1]` (Abramowitz & Stegun 4.4.49,
-/// `|err| <= 2e-8` rad across `[0, 1]`, branchless & auto-vectorizable).
-#[inline(always)]
-fn fast_atan_unit_f32(z: f32) -> f32 {
-    let z2 = z * z;
-    let p = 0.002_866_225_7_f32;
-    let p = p * z2 - 0.016_165_737_f32;
-    let p = p * z2 + 0.042_909_614_f32;
-    let p = p * z2 - 0.075_289_64_f32;
-    let p = p * z2 + 0.106_562_64_f32;
-    let p = p * z2 - 0.142_089_f32;
-    let p = p * z2 + 0.199_935_5_f32;
-    let p = p * z2 - 0.333_331_46_f32;
-    let p = p * z2 + 1.0_f32;
-    z * p
-}
-
-/// Fast, branchless `atan(x)` accurate to `< 2e-7` rad across all finite `f32`, with exact
-/// IEEE-754 handling of `NaN` and `±inf` (#1324).
-#[inline(always)]
-pub(crate) fn fast_atan_f32(x: f32) -> f32 {
-    if !x.is_finite() {
-        return x.atan();
-    }
-    let ax = x.abs();
-    let r = if ax <= 1.0 {
-        fast_atan_unit_f32(ax)
-    } else {
-        core::f32::consts::FRAC_PI_2 - fast_atan_unit_f32(1.0 / ax)
-    };
-    r.copysign(x)
-}
-
-/// Fast, branchless `atan2(y, x)` accurate to `< 2e-7` rad across all finite `(y, x)`, with exact
-/// IEEE-754 handling of `NaN`, `±inf`, and `(±0, ±0)` (#1324).
-#[inline(always)]
-pub(crate) fn fast_atan2_f32(y: f32, x: f32) -> f32 {
-    if !x.is_finite() || !y.is_finite() {
-        return y.atan2(x);
-    }
-    let ax = x.abs();
-    let ay = y.abs();
-    let max_v = ax.max(ay);
-    if max_v == 0.0 {
-        return if x.is_sign_negative() {
-            core::f32::consts::PI.copysign(y)
-        } else {
-            y
-        };
-    }
-    let z = ax.min(ay) / max_v;
-    let mut r = fast_atan_unit_f32(z);
-    if ay > ax {
-        r = core::f32::consts::FRAC_PI_2 - r;
-    }
-    if x < 0.0 {
-        r = core::f32::consts::PI - r;
-    }
-    r.copysign(y)
 }
 
 /// 4-wide `wasm32` `simd128` vectorized `sin(x)` / `cos(x)` via Cody-Waite `pi/2` range reduction
@@ -685,6 +619,608 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     }
     while i < len {
         lhs[i] = eval_pow_f32(lhs[i], rhs[i]);
+        i += 1;
+    }
+}
+
+/// Fast scalar `exp(x)` for `f32` via Cody-Waite `ln(2)` range reduction and degree-6 Taylor
+/// polynomial (`<= 2 ULP` across normal outputs; exact `0.0` / `+inf` / `NaN` handling, #1324).
+#[inline(always)]
+fn fast_exp_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    if x > 88.722_84 {
+        return f32::INFINITY;
+    }
+    if x < -103.972_08 {
+        return 0.0;
+    }
+    let kf = (x * core::f32::consts::LOG2_E).round_ties_even();
+    // Cody-Waite split of ln(2): LN2_HI + LN2_LO = ln(2) to 40+ bits.
+    let r = (x - kf * 0.693_145_75_f32) - kf * 1.428_606_8e-6_f32;
+    let p = (((((1.0 / 720.0) * r + (1.0 / 120.0)) * r + (1.0 / 24.0)) * r + (1.0 / 6.0)) * r
+        + 0.5)
+        * r
+        + 1.0;
+    let p = p * r + 1.0;
+    let ki = kf as i32;
+    if ki > 127 {
+        // ki == 128 (x in [88.376, 88.723]): split 2^128 = 2^127 * 2.0.
+        let pow2_127 = f32::from_bits(254u32 << 23);
+        (p * pow2_127) * 2.0
+    } else if ki < -126 {
+        // Subnormal result: split 2^ki = 2^(ki + 64) * 2^-64.
+        let pow2_hi = f32::from_bits(((ki + 191) as u32) << 23);
+        let pow2_lo = f32::from_bits(63u32 << 23);
+        (p * pow2_hi) * pow2_lo
+    } else {
+        let pow2k = f32::from_bits(((ki + 127) as u32) << 23);
+        p * pow2k
+    }
+}
+
+/// Fast scalar `tan(x)` for `f32` via 3-part Cody-Waite `pi/2` range reduction and minimax
+/// `sin(r)` / `cos(r)` polynomials on `[-pi/4, pi/4]` (`|x| <= 6400`; `NaN` for non-finite,
+/// `x.tan()` fallback for huge finite angles, #1324).
+#[inline(always)]
+pub(crate) fn fast_tan_f32(x: f32) -> f32 {
+    if !x.is_finite() {
+        return f32::NAN;
+    }
+    if x == 0.0 {
+        return x;
+    }
+    if x.abs() > 6_400.0_f32 {
+        return x.tan();
+    }
+    let kf = (x * core::f32::consts::FRAC_2_PI).round_ties_even();
+    let pio2_hi = f32::from_bits(0x3fc9_0000);
+    let pio2_mid = f32::from_bits(0x39fd_a000);
+    let pio2_lo = f32::from_bits(0x33a2_2168);
+    let mut r = ((x - kf * pio2_hi) - kf * pio2_mid) - kf * pio2_lo;
+    // Near poles or non-zero multiples of pi/2, f32 Cody-Waite reduction loses relative
+    // precision when |r| is tiny; refine with a 2-part exact-product f64 split of pi/2 (~90 bits).
+    if kf != 0.0_f32 && r.abs() < 1e-4_f32 {
+        let kf64 = f64::from(kf);
+        // 37-bit mantissa (16 trailing zero bits) => `kf64 * pio2_64_hi` is exact for |kf| <= 4096.
+        let pio2_64_hi = f64::from_bits(0x3ff9_21fb_5444_0000);
+        let pio2_64_lo = 2.563_344_144_979_565_5e-12_f64;
+        r = ((f64::from(x) - kf64 * pio2_64_hi) - kf64 * pio2_64_lo) as f32;
+    }
+    let r2 = r * r;
+
+    let sp = (-1.983_933_5e-4_f32 * r2 + 8.333_319_e-3_f32) * r2 - 1.666_666_6e-1_f32;
+    let sin_r = r + r * (r2 * sp);
+
+    let cp = ((2.443_315_7e-5_f32 * r2 - 1.388_731_6e-3_f32) * r2 + 4.166_664_6e-2_f32) * r2
+        - 0.5_f32;
+    let cos_r = 1.0_f32 + r2 * cp;
+
+    let q = kf as i32;
+    if (q & 1) != 0 {
+        -cos_r / sin_r
+    } else {
+        sin_r / cos_r
+    }
+}
+
+/// Cephes degree-4 minimax polynomial `P(z)` for `(asin(sqrt(z)) - sqrt(z)) / (z * sqrt(z))`
+/// on `z ∈ [0, 0.25]` (`|err| <= 2e-8` rad).
+#[inline(always)]
+fn fast_asin_poly_f32(z: f32) -> f32 {
+    let p = 4.216_32e-2_f32;
+    let p = p * z + 2.418_131e-2_f32;
+    let p = p * z + 4.547_002_6e-2_f32;
+    let p = p * z + 7.495_300_3e-2_f32;
+    p * z + 1.666_675_2e-1_f32
+}
+
+/// Fast scalar `asin(x)` for `f32` using half-angle reduction at `|x| = 0.5` and Cephes minimax
+/// polynomial (`< 5e-7` rad across `[-1, 1]`; `NaN` for `|x| > 1` or `NaN`, #1324).
+#[inline(always)]
+pub(crate) fn fast_asin_f32(x: f32) -> f32 {
+    let a = x.abs();
+    if a.is_nan() || a > 1.0_f32 {
+        return f32::NAN;
+    }
+    let r = if a <= 0.5_f32 {
+        let z = a * a;
+        a + a * z * fast_asin_poly_f32(z)
+    } else {
+        let z = 0.5_f32 * (1.0_f32 - a);
+        let s = z.sqrt();
+        let y = s + s * z * fast_asin_poly_f32(z);
+        core::f32::consts::FRAC_PI_2 - 2.0_f32 * y
+    };
+    r.copysign(x)
+}
+
+/// Fast scalar `acos(x)` for `f32` using half-angle reduction at `|x| = 0.5` and Cephes minimax
+/// polynomial (`< 5e-7` rad across `[-1, 1]`, cancellation-free near `x = 1.0`; `NaN` for
+/// `|x| > 1` or `NaN`, #1324).
+#[inline(always)]
+pub(crate) fn fast_acos_f32(x: f32) -> f32 {
+    let a = x.abs();
+    if a.is_nan() || a > 1.0_f32 {
+        return f32::NAN;
+    }
+    if a <= 0.5_f32 {
+        let z = a * a;
+        let y = a + a * z * fast_asin_poly_f32(z);
+        core::f32::consts::FRAC_PI_2 - y.copysign(x)
+    } else {
+        let z = 0.5_f32 * (1.0_f32 - a);
+        let s = z.sqrt();
+        let y = 2.0_f32 * (s + s * z * fast_asin_poly_f32(z));
+        if x < 0.0_f32 {
+            core::f32::consts::PI - y
+        } else {
+            y
+        }
+    }
+}
+
+/// Fast scalar `sinh(x)` for `f32`: odd Taylor polynomial on `|x| < 1`, `0.5 * (e^|x| - e^-|x|)`
+/// via `fast_exp_f32` on `[1, 88]`, and half-argument squaring on `(88, 90]` so finite outputs up
+/// to `~89.416` do not overflow prematurely (`±inf` beyond, `NaN` propagated, #1324).
+#[inline(always)]
+pub(crate) fn fast_sinh_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    let a = x.abs();
+    let r = if a < 1.0_f32 {
+        let x2 = a * a;
+        let p = (((1.0 / 362_880.0_f32) * x2 + (1.0 / 5_040.0_f32)) * x2 + (1.0 / 120.0_f32)) * x2
+            + (1.0 / 6.0_f32);
+        a + a * (x2 * p)
+    } else if a <= 88.0_f32 {
+        let e = fast_exp_f32(a);
+        0.5_f32 * (e - e.recip())
+    } else if a <= 90.0_f32 {
+        let t = fast_exp_f32(0.5_f32 * a);
+        (0.5_f32 * t) * t
+    } else {
+        f32::INFINITY
+    };
+    r.copysign(x)
+}
+
+/// Fast scalar `cosh(x)` for `f32`: `0.5 * (e^|x| + e^-|x|)` via `fast_exp_f32` on `|x| <= 88`,
+/// half-argument squaring on `(88, 90]`, `+inf` beyond, `NaN` propagated (#1324).
+#[inline(always)]
+pub(crate) fn fast_cosh_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    let a = x.abs();
+    if a <= 88.0_f32 {
+        let e = fast_exp_f32(a);
+        0.5_f32 * (e + e.recip())
+    } else if a <= 90.0_f32 {
+        let t = fast_exp_f32(0.5_f32 * a);
+        (0.5_f32 * t) * t
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// Fast scalar `tanh(x)` for `f32`: Padé [5/4] rational on `|x| < 0.5` (`< 1e-10` error, zero
+/// cancellation), `1 - 2 / (e^(2|x|) + 1)` on `[0.5, 9.02)` (monotonic up to saturation), and
+/// exact `±1.0` for `|x| >= 9.02` (including `±inf`; `NaN` propagated, #1324).
+#[inline(always)]
+pub(crate) fn fast_tanh_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    let a = x.abs();
+    let r = if a < 0.5_f32 {
+        let u = a * a;
+        let num = (u + 105.0_f32) * u + 945.0_f32;
+        let den = (15.0_f32 * u + 420.0_f32) * u + 945.0_f32;
+        a * (num / den)
+    } else if a < 9.02_f32 {
+        let e2 = fast_exp_f32(2.0_f32 * a);
+        1.0_f32 - 2.0_f32 / (e2 + 1.0_f32)
+    } else {
+        1.0_f32
+    };
+    r.copysign(x)
+}
+
+/// Internal 4-wide `wasm32` `simd128` `exp(x)` for finite lanes in the normal-output range
+/// (`x ∈ [-87.3, 88.0]`, so `round(x * log2(e)) ∈ [-126, 127]` and `2^k` is a normal `f32`).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn fast_exp_f32x4(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let v_one = f32x4_splat(1.0);
+    let v_log2_e = f32x4_splat(core::f32::consts::LOG2_E);
+    let v_ln2_hi = f32x4_splat(0.693_145_75);
+    let v_ln2_lo = f32x4_splat(1.428_606_8e-6);
+    let v_bias = i32x4_splat(127);
+    let c2 = f32x4_splat(0.5);
+    let c3 = f32x4_splat(1.0 / 6.0);
+    let c4 = f32x4_splat(1.0 / 24.0);
+    let c5 = f32x4_splat(1.0 / 120.0);
+    let c6 = f32x4_splat(1.0 / 720.0);
+
+    let kf = f32x4_nearest(f32x4_mul(x, v_log2_e));
+    let r = f32x4_sub(f32x4_sub(x, f32x4_mul(kf, v_ln2_hi)), f32x4_mul(kf, v_ln2_lo));
+    let p = f32x4_add(f32x4_mul(c6, r), c5);
+    let p = f32x4_add(f32x4_mul(p, r), c4);
+    let p = f32x4_add(f32x4_mul(p, r), c3);
+    let p = f32x4_add(f32x4_mul(p, r), c2);
+    let p = f32x4_add(f32x4_mul(p, r), v_one);
+    let p = f32x4_add(f32x4_mul(p, r), v_one);
+    let ki = i32x4_trunc_sat_f32x4(kf);
+    let pow2k = i32x4_shl(i32x4_add(ki, v_bias), 23);
+    f32x4_mul(p, pow2k)
+}
+
+/// 4-wide `wasm32` `simd128` vectorized `tan(x)` via Cody-Waite `pi/2` range reduction and
+/// minimax `sin(r)` / `cos(r)` on `[-pi/4, pi/4]` (scalar `fast_tan_f32` fallback for non-finite
+/// or `|x| > 6400`, #1324).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn eval_tan_row_wasm(s: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let v_two_over_pi = f32x4_splat(core::f32::consts::FRAC_2_PI);
+    let v_pio2_hi = f32x4_splat(f32::from_bits(0x3fc9_0000));
+    let v_pio2_mid = f32x4_splat(f32::from_bits(0x39fd_a000));
+    let v_pio2_lo = f32x4_splat(f32::from_bits(0x33a2_2168));
+    let v_max_x = f32x4_splat(6_400.0_f32);
+    let v_pole_eps = f32x4_splat(1e-4_f32);
+    let v_zero = f32x4_splat(0.0);
+    let v_one = f32x4_splat(1.0);
+    let v_i1 = i32x4_splat(1);
+    let v_i0 = i32x4_splat(0);
+    let s3 = f32x4_splat(-1.666_666_6e-1_f32);
+    let s5 = f32x4_splat(8.333_319_e-3_f32);
+    let s7 = f32x4_splat(-1.983_933_5e-4_f32);
+    let c2 = f32x4_splat(-0.5_f32);
+    let c4 = f32x4_splat(4.166_664_6e-2_f32);
+    let c6 = f32x4_splat(-1.388_731_6e-3_f32);
+    let c8 = f32x4_splat(2.443_315_7e-5_f32);
+
+    let len = s.len();
+    let ptr = s.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let x = v128_load(ptr.add(i) as *const v128);
+            let bad = v128_or(f32x4_ne(x, x), f32x4_gt(f32x4_abs(x), v_max_x));
+            if v128_any_true(bad) {
+                for v in &mut s[i..i + 4] {
+                    *v = fast_tan_f32(*v);
+                }
+                i += 4;
+                continue;
+            }
+            let kf = f32x4_nearest(f32x4_mul(x, v_two_over_pi));
+            let r = f32x4_sub(x, f32x4_mul(kf, v_pio2_hi));
+            let r = f32x4_sub(r, f32x4_mul(kf, v_pio2_mid));
+            let r = f32x4_sub(r, f32x4_mul(kf, v_pio2_lo));
+            let near_axis = v128_and(f32x4_ne(kf, v_zero), f32x4_lt(f32x4_abs(r), v_pole_eps));
+            if v128_any_true(near_axis) {
+                for v in &mut s[i..i + 4] {
+                    *v = fast_tan_f32(*v);
+                }
+                i += 4;
+                continue;
+            }
+            let r2 = f32x4_mul(r, r);
+
+            let sp = f32x4_add(f32x4_mul(s7, r2), s5);
+            let sp = f32x4_add(f32x4_mul(sp, r2), s3);
+            let sin_r = f32x4_add(r, f32x4_mul(r, f32x4_mul(r2, sp)));
+
+            let cp = f32x4_add(f32x4_mul(c8, r2), c6);
+            let cp = f32x4_add(f32x4_mul(cp, r2), c4);
+            let cp = f32x4_add(f32x4_mul(cp, r2), c2);
+            let cos_r = f32x4_add(v_one, f32x4_mul(r2, cp));
+
+            let q = i32x4_trunc_sat_f32x4(kf);
+            let odd = i32x4_ne(v128_and(q, v_i1), v_i0);
+            let num = v128_bitselect(f32x4_neg(cos_r), sin_r, odd);
+            let den = v128_bitselect(sin_r, cos_r, odd);
+            let res = v128_bitselect(x, f32x4_div(num, den), f32x4_eq(x, v_zero));
+            v128_store(ptr.add(i) as *mut v128, res);
+        }
+        i += 4;
+    }
+    while i < len {
+        s[i] = fast_tan_f32(s[i]);
+        i += 1;
+    }
+}
+
+/// 4-wide `wasm32` `simd128` vectorized `asin(x)` (branchless, domain-safe, #1324).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn eval_asin_row_wasm(s: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let v_half = f32x4_splat(0.5);
+    let v_one = f32x4_splat(1.0);
+    let v_two = f32x4_splat(2.0);
+    let v_pio2 = f32x4_splat(core::f32::consts::FRAC_PI_2);
+    let v_nan = f32x4_splat(f32::NAN);
+    let v_sign_bit = i32x4_splat(i32::MIN);
+    let p4 = f32x4_splat(4.216_32e-2_f32);
+    let p3 = f32x4_splat(2.418_131e-2_f32);
+    let p2 = f32x4_splat(4.547_002_6e-2_f32);
+    let p1 = f32x4_splat(7.495_300_3e-2_f32);
+    let p0 = f32x4_splat(1.666_675_2e-1_f32);
+
+    let len = s.len();
+    let ptr = s.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let x = v128_load(ptr.add(i) as *const v128);
+            let a = f32x4_abs(x);
+            let valid = f32x4_le(a, v_one);
+            let hi = f32x4_gt(a, v_half);
+            let z_lo = f32x4_mul(a, a);
+            let z_hi = f32x4_mul(v_half, f32x4_sub(v_one, a));
+            let z = v128_bitselect(z_hi, z_lo, hi);
+            let s_val = v128_bitselect(f32x4_sqrt(z_hi), a, hi);
+            let p = f32x4_add(f32x4_mul(p4, z), p3);
+            let p = f32x4_add(f32x4_mul(p, z), p2);
+            let p = f32x4_add(f32x4_mul(p, z), p1);
+            let p = f32x4_add(f32x4_mul(p, z), p0);
+            let y = f32x4_add(s_val, f32x4_mul(f32x4_mul(s_val, z), p));
+            let r_hi = f32x4_sub(v_pio2, f32x4_mul(v_two, y));
+            let r = v128_bitselect(r_hi, y, hi);
+            let signed = v128_or(r, v128_and(x, v_sign_bit));
+            let res = v128_bitselect(signed, v_nan, valid);
+            v128_store(ptr.add(i) as *mut v128, res);
+        }
+        i += 4;
+    }
+    while i < len {
+        s[i] = fast_asin_f32(s[i]);
+        i += 1;
+    }
+}
+
+/// 4-wide `wasm32` `simd128` vectorized `acos(x)` (branchless, domain-safe, #1324).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn eval_acos_row_wasm(s: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let v_zero = f32x4_splat(0.0);
+    let v_half = f32x4_splat(0.5);
+    let v_one = f32x4_splat(1.0);
+    let v_two = f32x4_splat(2.0);
+    let v_pi = f32x4_splat(core::f32::consts::PI);
+    let v_pio2 = f32x4_splat(core::f32::consts::FRAC_PI_2);
+    let v_nan = f32x4_splat(f32::NAN);
+    let v_sign_bit = i32x4_splat(i32::MIN);
+    let p4 = f32x4_splat(4.216_32e-2_f32);
+    let p3 = f32x4_splat(2.418_131e-2_f32);
+    let p2 = f32x4_splat(4.547_002_6e-2_f32);
+    let p1 = f32x4_splat(7.495_300_3e-2_f32);
+    let p0 = f32x4_splat(1.666_675_2e-1_f32);
+
+    let len = s.len();
+    let ptr = s.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let x = v128_load(ptr.add(i) as *const v128);
+            let a = f32x4_abs(x);
+            let valid = f32x4_le(a, v_one);
+            let hi = f32x4_gt(a, v_half);
+            let z_lo = f32x4_mul(a, a);
+            let z_hi = f32x4_mul(v_half, f32x4_sub(v_one, a));
+            let z = v128_bitselect(z_hi, z_lo, hi);
+            let s_val = v128_bitselect(f32x4_sqrt(z_hi), a, hi);
+            let p = f32x4_add(f32x4_mul(p4, z), p3);
+            let p = f32x4_add(f32x4_mul(p, z), p2);
+            let p = f32x4_add(f32x4_mul(p, z), p1);
+            let p = f32x4_add(f32x4_mul(p, z), p0);
+            let y = f32x4_add(s_val, f32x4_mul(f32x4_mul(s_val, z), p));
+
+            let r_lo = f32x4_sub(v_pio2, v128_or(y, v128_and(x, v_sign_bit)));
+            let y2 = f32x4_mul(v_two, y);
+            let r_hi = v128_bitselect(f32x4_sub(v_pi, y2), y2, f32x4_lt(x, v_zero));
+            let r = v128_bitselect(r_hi, r_lo, hi);
+            let res = v128_bitselect(r, v_nan, valid);
+            v128_store(ptr.add(i) as *mut v128, res);
+        }
+        i += 4;
+    }
+    while i < len {
+        s[i] = fast_acos_f32(s[i]);
+        i += 1;
+    }
+}
+
+/// 4-wide `wasm32` `simd128` vectorized `atan(x)` using A&S 4.4.49 minimax polynomial on `[0, 1]`
+/// (branchless; handles `±0.0`, `±inf`, and `NaN` in SIMD, #1324).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn eval_atan_row_wasm(s: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let v_one = f32x4_splat(1.0);
+    let v_pio2 = f32x4_splat(core::f32::consts::FRAC_PI_2);
+    let v_sign_bit = i32x4_splat(i32::MIN);
+    let a17 = f32x4_splat(0.002_866_225_7_f32);
+    let a15 = f32x4_splat(-0.016_165_737_f32);
+    let a13 = f32x4_splat(0.042_909_614_f32);
+    let a11 = f32x4_splat(-0.075_289_64_f32);
+    let a9 = f32x4_splat(0.106_562_64_f32);
+    let a7 = f32x4_splat(-0.142_089_f32);
+    let a5 = f32x4_splat(0.199_935_5_f32);
+    let a3 = f32x4_splat(-0.333_331_46_f32);
+
+    let len = s.len();
+    let ptr = s.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let x = v128_load(ptr.add(i) as *const v128);
+            let ax = f32x4_abs(x);
+            let gt1 = f32x4_gt(ax, v_one);
+            let z = v128_bitselect(f32x4_div(v_one, ax), ax, gt1);
+            let z2 = f32x4_mul(z, z);
+            let p = f32x4_add(f32x4_mul(a17, z2), a15);
+            let p = f32x4_add(f32x4_mul(p, z2), a13);
+            let p = f32x4_add(f32x4_mul(p, z2), a11);
+            let p = f32x4_add(f32x4_mul(p, z2), a9);
+            let p = f32x4_add(f32x4_mul(p, z2), a7);
+            let p = f32x4_add(f32x4_mul(p, z2), a5);
+            let p = f32x4_add(f32x4_mul(p, z2), a3);
+            let p = f32x4_add(f32x4_mul(p, z2), v_one);
+            let r = f32x4_mul(z, p);
+            let r = v128_bitselect(f32x4_sub(v_pio2, r), r, gt1);
+            let res = v128_or(r, v128_and(x, v_sign_bit));
+            v128_store(ptr.add(i) as *mut v128, res);
+        }
+        i += 4;
+    }
+    while i < len {
+        s[i] = fast_atan_f32(s[i]);
+        i += 1;
+    }
+}
+
+/// 4-wide `wasm32` `simd128` vectorized `sinh(x)` (scalar `fast_sinh_f32` fallback for `|x| > 88`
+/// or `NaN`, #1324).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn eval_sinh_row_wasm(s: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let v_half = f32x4_splat(0.5);
+    let v_one = f32x4_splat(1.0);
+    let v_max_x = f32x4_splat(88.0);
+    let v_sign_bit = i32x4_splat(i32::MIN);
+    let c3 = f32x4_splat(1.0 / 6.0_f32);
+    let c5 = f32x4_splat(1.0 / 120.0_f32);
+    let c7 = f32x4_splat(1.0 / 5_040.0_f32);
+    let c9 = f32x4_splat(1.0 / 362_880.0_f32);
+
+    let len = s.len();
+    let ptr = s.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let x = v128_load(ptr.add(i) as *const v128);
+            let a = f32x4_abs(x);
+            let bad = v128_or(f32x4_ne(x, x), f32x4_gt(a, v_max_x));
+            if v128_any_true(bad) {
+                for v in &mut s[i..i + 4] {
+                    *v = fast_sinh_f32(*v);
+                }
+                i += 4;
+                continue;
+            }
+            let x2 = f32x4_mul(a, a);
+            let p = f32x4_add(f32x4_mul(c9, x2), c7);
+            let p = f32x4_add(f32x4_mul(p, x2), c5);
+            let p = f32x4_add(f32x4_mul(p, x2), c3);
+            let r_small = f32x4_add(a, f32x4_mul(a, f32x4_mul(x2, p)));
+
+            let e = fast_exp_f32x4(a);
+            let r_large = f32x4_mul(v_half, f32x4_sub(e, f32x4_div(v_one, e)));
+            let r = v128_bitselect(r_small, r_large, f32x4_lt(a, v_one));
+            let res = v128_or(r, v128_and(x, v_sign_bit));
+            v128_store(ptr.add(i) as *mut v128, res);
+        }
+        i += 4;
+    }
+    while i < len {
+        s[i] = fast_sinh_f32(s[i]);
+        i += 1;
+    }
+}
+
+/// 4-wide `wasm32` `simd128` vectorized `cosh(x)` (scalar `fast_cosh_f32` fallback for `|x| > 88`
+/// or `NaN`, #1324).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn eval_cosh_row_wasm(s: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let v_half = f32x4_splat(0.5);
+    let v_one = f32x4_splat(1.0);
+    let v_max_x = f32x4_splat(88.0);
+
+    let len = s.len();
+    let ptr = s.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let x = v128_load(ptr.add(i) as *const v128);
+            let a = f32x4_abs(x);
+            let bad = v128_or(f32x4_ne(x, x), f32x4_gt(a, v_max_x));
+            if v128_any_true(bad) {
+                for v in &mut s[i..i + 4] {
+                    *v = fast_cosh_f32(*v);
+                }
+                i += 4;
+                continue;
+            }
+            let e = fast_exp_f32x4(a);
+            let res = f32x4_mul(v_half, f32x4_add(e, f32x4_div(v_one, e)));
+            v128_store(ptr.add(i) as *mut v128, res);
+        }
+        i += 4;
+    }
+    while i < len {
+        s[i] = fast_cosh_f32(s[i]);
+        i += 1;
+    }
+}
+
+/// 4-wide `wasm32` `simd128` vectorized `tanh(x)` (100% branchless; Padé [5/4] for `|x| < 0.5`,
+/// `1 - 2 / (e^(2|x|) + 1)` on `[0.5, 9.02)`, exact `±1.0` beyond, `NaN` propagated, #1324).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn eval_tanh_row_wasm(s: &mut [f32]) {
+    use core::arch::wasm32::*;
+    let v_half = f32x4_splat(0.5);
+    let v_one = f32x4_splat(1.0);
+    let v_two = f32x4_splat(2.0);
+    let v_sat = f32x4_splat(9.02);
+    let v_nan = f32x4_splat(f32::NAN);
+    let v_sign_bit = i32x4_splat(i32::MIN);
+    let v_15 = f32x4_splat(15.0);
+    let v_105 = f32x4_splat(105.0);
+    let v_420 = f32x4_splat(420.0);
+    let v_945 = f32x4_splat(945.0);
+
+    let len = s.len();
+    let ptr = s.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let x = v128_load(ptr.add(i) as *const v128);
+            let a = f32x4_abs(x);
+            let is_nan = f32x4_ne(x, x);
+            let is_sat = f32x4_ge(a, v_sat);
+            let is_small = f32x4_lt(a, v_half);
+
+            let u = f32x4_mul(a, a);
+            let num = f32x4_add(f32x4_mul(f32x4_add(u, v_105), u), v_945);
+            let den = f32x4_add(f32x4_mul(f32x4_add(f32x4_mul(v_15, u), v_420), u), v_945);
+            let r_small = f32x4_mul(a, f32x4_div(num, den));
+
+            let a_clamped = f32x4_pmin(a, v_sat);
+            let e2 = fast_exp_f32x4(f32x4_mul(v_two, a_clamped));
+            let r_mid = f32x4_sub(v_one, f32x4_div(v_two, f32x4_add(e2, v_one)));
+
+            let r = v128_bitselect(r_small, r_mid, is_small);
+            let r = v128_bitselect(v_one, r, is_sat);
+            let signed = v128_or(r, v128_and(x, v_sign_bit));
+            let res = v128_bitselect(v_nan, signed, is_nan);
+            v128_store(ptr.add(i) as *mut v128, res);
+        }
+        i += 4;
+    }
+    while i < len {
+        s[i] = fast_tanh_f32(s[i]);
         i += 1;
     }
 }
@@ -1650,12 +2186,16 @@ fn eval_ops_rect(
 }
 
 #[inline(always)]
-fn row_source_band<'a, const N: usize>(src: &'a RowSource<'_, N>, slot: u8) -> Option<&'a [f32]> {
+fn row_source_band<'a, const N: usize>(
+    src: &'a RowSource<'_, N>,
+    slot: u8,
+) -> Option<&'a [f32; N]> {
     match src {
-        RowSource::Array(band_rows) => band_rows.get(slot as usize).map(|r| r.as_slice()),
+        RowSource::Array(band_rows) => band_rows.get(slot as usize),
         RowSource::Slices { bands, x_off, .. } => bands
             .get(slot as usize)
-            .and_then(|r| r.get(*x_off..*x_off + N)),
+            .and_then(|r| r.get(*x_off..))
+            .and_then(|r| r.first_chunk::<N>()),
     }
 }
 
@@ -1877,21 +2417,10 @@ fn eval_ops_row_with_slice<const N: usize>(
                 sp += 1;
             }
             Op::LoadBand(slot) => {
-                match &src {
-                    RowSource::Array(band_rows) => {
-                        if let Some(row) = band_rows.get(slot as usize) {
-                            stack[sp] = *row;
-                        } else {
-                            stack[sp].fill(f32::NAN);
-                        }
-                    }
-                    RowSource::Slices { bands, x_off, .. } => {
-                        if let Some(row) = bands.get(slot as usize) {
-                            stack[sp].copy_from_slice(&row[*x_off..*x_off + N]);
-                        } else {
-                            stack[sp].fill(f32::NAN);
-                        }
-                    }
+                if let Some(row) = row_source_band(&src, slot) {
+                    stack[sp] = *row;
+                } else {
+                    stack[sp].fill(f32::NAN);
                 }
                 sp += 1;
             }
@@ -1899,10 +2428,12 @@ fn eval_ops_row_with_slice<const N: usize>(
                 match &src {
                     RowSource::Array(_) => stack[sp].fill(f32::NAN),
                     RowSource::Slices { stages, x_off, .. } => {
-                        if let Some(row) = stages.get(stage_idx as usize)
-                            && row.len() >= *x_off + N
+                        if let Some(row) = stages
+                            .get(stage_idx as usize)
+                            .and_then(|r| r.get(*x_off..))
+                            .and_then(|r| r.first_chunk::<N>())
                         {
-                            stack[sp].copy_from_slice(&row[*x_off..*x_off + N]);
+                            stack[sp] = *row;
                         } else {
                             stack[sp].fill(f32::NAN);
                         }

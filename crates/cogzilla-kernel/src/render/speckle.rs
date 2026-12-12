@@ -756,7 +756,12 @@ fn encode_rgb_planes<const N: usize>(
             }
             out.freeze()
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             super::rgb::encode_packed_rgb_rows::<N, true>(style.format, |py, row_rgba| {
                 let off0 = py * N;
                 for px in 0..N {

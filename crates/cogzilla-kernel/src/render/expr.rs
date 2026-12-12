@@ -4,14 +4,17 @@ use bytes::Bytes;
 use cogzilla_proj::CoordPlan;
 
 use crate::bandmath::{SpectralExpr, fast_db_from_power};
+#[cfg(feature = "expr-vm")]
 use crate::expr_vm::ExprProgram;
 use crate::source::BandSource;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::sample_bilinear;
 use super::single_band::render_single_from_rows;
+#[cfg(feature = "expr-vm")]
+use super::SCRATCH;
 use super::{
-    OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle, SingleBlockRef, WidenedSampler,
+    OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SingleBlockRef, WidenedSampler,
     coord_plan_scale, empty_tile_bytes, for_each_pixel_in_row,
     plan_separable_conv_scale, plan_widened_scale, rescale_u8, safe_rescale_denom,
     sample_cubic, sample_general_unwidened, sample_nearest, widened_plane,
@@ -293,7 +296,12 @@ pub fn render_sar_rgb<const N: usize>(
                 }
             })
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             super::rgb::encode_packed_rgb_rows::<N, true>(style.format, |py, row_rgba| {
                 for_each_pixel_in_row(plan, py, |px, u, v| {
                     let (r, g, b) = sample_pair(u, v);
@@ -378,6 +386,7 @@ pub fn render_bandmath<const N: usize>(
 /// Evaluate an arbitrary compiled band-math bytecode program across any number of
 /// bands using the scanline-vectorized [`ExprProgram::eval_row`] engine (for point-wise
 /// expressions) or staged 2D halo plane evaluation (when `prog.halo_pixels() > 0`).
+#[cfg(feature = "expr-vm")]
 pub fn render_expr_vm<const N: usize>(
     plan: &CoordPlan<N>,
     srcs: &[BandSource<'_>],
@@ -539,6 +548,7 @@ pub fn render_expr_vm<const N: usize>(
     })
 }
 
+#[cfg(feature = "expr-vm")]
 fn render_expr_vm_halo<const N: usize>(
     plan: &CoordPlan<N>,
     srcs: &[BandSource<'_>],

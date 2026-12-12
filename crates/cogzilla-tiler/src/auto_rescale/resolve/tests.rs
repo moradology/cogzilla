@@ -392,6 +392,7 @@ fn build_auto_channels_spectral_presets() {
     assert_eq!(ch[0].needed_stack_bands(), vec![4, 3]);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn build_auto_channels_custom_expressions_and_error_paths() {
     // Single custom expression -> fallback (-1.0, 1.0), is_three = false
@@ -444,6 +445,7 @@ fn build_auto_channels_custom_expressions_and_error_paths() {
     assert!(build_auto_channels(&q, 1, SampleType::Uint8).is_ok());
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn build_auto_channels_algorithms_and_dem_rejection() {
     // DEM algorithms must be rejected
@@ -535,6 +537,7 @@ fn build_auto_channels_algorithms_and_dem_rejection() {
     assert!(matches!(ch[0], AutoChannel::Band { stack_band_1based: 1, .. }));
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn build_auto_channels_composes_algorithm_over_expression() {
     let mut q = default_query();

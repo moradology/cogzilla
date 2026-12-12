@@ -10,7 +10,7 @@
 //! - a pixel is transparent where no band of it has a value, and a band without one
 //!   among bands that have is 0 (`rescale_image` and `ImageData._mask`).
 
-use cogzilla_kernel::{ColorFormula, ColormapName, LuptonParams};
+use cogzilla_kernel::{ColorFormula, Colormap2dName, ColormapName, LuptonParams};
 pub use cogzilla_kernel::{formula_levels, rescale_byte};
 
 use cogzilla_kernel::pixel_selection::Selected;
@@ -26,6 +26,9 @@ pub enum Paint {
     Rgb { min: [f32; 3], max: [f32; 3] },
     /// Three-band Lupton asinh RGB stretch.
     Lupton(LuptonParams),
+    /// Two-band `(x, y)` lookup in a 2D colormap, each axis rescaled on its own; a pixel is
+    /// transparent where either band has no value.
+    Bivariate { min: [f32; 2], max: [f32; 2], colormap: Colormap2dName },
 }
 
 impl Paint {
@@ -104,6 +107,14 @@ impl Paint {
         const NOTHING: [u8; 4] = [0; 4];
         const OPAQUE: u32 = u32::from_le_bytes([0, 0, 0, 255]);
         let painted: Vec<[u8; 4]> = match (self, selected.bands) {
+            (Self::Bivariate { min, max, colormap }, 2) => {
+                let (x, y) = selected.values.split_at(pixels);
+                let mut out = vec![0u8; pixels * 4];
+                cogzilla_kernel::colorize_bivariate_rgba(
+                    x, y, (min[0], max[0]), (min[1], max[1]), colormap.lut(), &mut out,
+                );
+                return out;
+            }
             (Self::Rgb { min, max }, 3) => {
                 let (red, rest) = selected.values.split_at(pixels);
                 let (green, blue) = rest.split_at(pixels);
@@ -143,6 +154,7 @@ impl Paint {
                 // One band: the request's colour map, or grey for the count of an RGB request.
                 let (min, max, colormap) = match self {
                     Self::Gray { min, max, colormap } => (*min, *max, *colormap),
+                    Self::Bivariate { min, max, .. } => (min[0], max[0], ColormapName::Grayscale),
                     Self::Rgb { min, max } => (min[0], max[0], ColormapName::Grayscale),
                     Self::Lupton(_) => (0.0, 255.0, ColormapName::Grayscale),
                 };
@@ -174,6 +186,37 @@ impl Paint {
         out.resize(pixels * 4, 0);
         out
     }
+}
+
+/// Paint a rendered 2-band `.npy` with its validity mask plane (`return_mask=true`, so
+/// `[x, y, mask]` band-major `f32`) through `paint`, as `pixels` RGBA8 pixels.
+pub fn paint_masked_npy(npy: &[u8], pixels: usize, paint: &Paint) -> Result<Vec<u8>, crate::TilerError> {
+    let values = masked_npy_planes(npy, pixels)?;
+    Ok(paint.rgba(&Selected { bands: 2, values }, pixels))
+}
+
+/// The two `pixels`-long channels of a 2-band masked `.npy`, `NaN` where the mask is unset.
+pub fn masked_npy_planes(npy: &[u8], pixels: usize) -> Result<Vec<f32>, crate::TilerError> {
+    let bad = || crate::TilerError::NotImplemented("2-band render did not produce a masked .npy".into());
+    let data_at = match npy.get(6) {
+        Some(1) => 10 + usize::from(u16::from_le_bytes(npy.get(8..10).ok_or_else(bad)?.try_into().map_err(|_| bad())?)),
+        Some(_) => 12 + u32::from_le_bytes(npy.get(8..12).ok_or_else(bad)?.try_into().map_err(|_| bad())?) as usize,
+        None => return Err(bad()),
+    };
+    // Exactly `(3, pixels)` f32s: two channels plus the mask, so a size mismatch cannot shift planes.
+    if npy.len() != data_at + pixels * 12 {
+        return Err(bad());
+    }
+    let floats: Vec<f32> = npy[data_at..]
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let (values, mask) = floats.split_at(pixels * 2);
+    Ok(values
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| if mask[i % pixels] == 0.0 { f32::NAN } else { v })
+        .collect())
 }
 
 /// Paint a composited [`Selected`] raster into an RGBA byte buffer using `bands`, optional

@@ -76,6 +76,35 @@ const SHADED_RELIEF_PARAMS: &[ParamDef] = &[
         .desc("Solar angular diameter in degrees for soft shadow penumbra (0 = hard, 0.53 = solar disk)."),
 ];
 
+const P_GLYPH_UNITS: ParamDef =
+    ParamDef::new("units", "Units", ParamKind::StringEnum(&["m/s", "kt"]), ParamDefault::Str("m/s"), 0.0, 0.0)
+        .desc("Units of the (U, V) components: m/s (converted at 1.943844 kt per m/s) or kt.");
+const P_GLYPH_SPACING: ParamDef = ParamDef::int(
+    "spacing",
+    "Spacing",
+    cogzilla_kernel::DEFAULT_GLYPH_SPACING as i64,
+    cogzilla_kernel::GLYPH_SPACING_RANGE.0 as f64,
+    cogzilla_kernel::GLYPH_SPACING_RANGE.1 as f64,
+)
+.desc("Pixel spacing of the global glyph lattice, anchored to the TileMatrixSet's pixel grid so tiles join seamlessly.");
+const P_GLYPH_UV_FRAME: ParamDef =
+    ParamDef::new("uv_frame", "UV Frame", ParamKind::StringEnum(&["auto", "earth", "grid"]), ParamDefault::Str("auto"), 0.0, 0.0)
+        .desc("Frame of (U, V): auto (grid on projected CRSes), earth, or grid. Overrides the uv_frame query parameter.");
+const P_GLYPH_LINE_WIDTH: ParamDef =
+    ParamDef::float("line_width", "Line Width", cogzilla_kernel::DEFAULT_GLYPH_LINE_WIDTH as f64, 0.5, 6.0)
+        .desc("Stroke width in output pixels.");
+
+const WIND_BARBS_PARAMS: &[ParamDef] = &[P_GLYPH_UNITS, P_GLYPH_SPACING, P_GLYPH_UV_FRAME, P_GLYPH_LINE_WIDTH];
+
+const QUIVER_PARAMS: &[ParamDef] = &[
+    P_GLYPH_UNITS,
+    P_GLYPH_SPACING,
+    P_GLYPH_UV_FRAME,
+    P_GLYPH_LINE_WIDTH,
+    ParamDef::float("scale", "Scale", cogzilla_kernel::DEFAULT_QUIVER_SCALE as f64, 0.1, 1000.0)
+        .desc("Speed, in units, drawn one lattice spacing long (arrows are capped at 0.95 spacing)."),
+];
+
 const SLOPE_ASPECT_PARAMS: &[ParamDef] = &[P_BUFFER_EDGE, P_Z];
 
 const CURVATURE_KINDS: &[&str] = &["mean", "profile", "planform", "tangential", "gaussian"];
@@ -245,6 +274,18 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         .aliases(&["topographic_openness"]).pydantic("Openness").bands(Some(1), Some(1)).range(0.0, 180.0).params(OPENNESS_PARAMS),
     AlgorithmDef::new(Id::Shadows, "shadows", "Solar Cast Shadows", "Calculate ray-marched solar terrain cast shadows and self-shadowing in [0, 1] (0=umbra, 1=sunlit).", Kind::Dem, Out::Fixed(St::Float32))
         .aliases(&["cast_shadows"]).pydantic("Shadows").bands(Some(1), Some(1)).range(0.0, 1.0).params(SHADOWS_PARAMS),
+    AlgorithmDef::new(Id::Divergence, "divergence", "Divergence", "Horizontal divergence (s^-1) of a 2-band (U, V) vector field, with spherical metric terms (uv_frame=auto|earth|grid).", Kind::VectorField, Out::Fixed(St::Float32))
+        .bands(Some(2), Some(1)),
+    AlgorithmDef::new(Id::Vorticity, "vorticity", "Vorticity", "Relative vorticity (s^-1) of a 2-band (U, V) vector field, with spherical metric terms (uv_frame=auto|earth|grid).", Kind::VectorField, Out::Fixed(St::Float32))
+        .bands(Some(2), Some(1)),
+    AlgorithmDef::new(Id::ShearStrain, "shear_strain", "Shear Strain", "Total deformation sqrt(stretching^2 + shearing^2) (s^-1) of a 2-band (U, V) vector field.", Kind::VectorField, Out::Fixed(St::Float32))
+        .bands(Some(2), Some(1)).min(0.0),
+    AlgorithmDef::new(Id::WindPng, "wind_png", "Wind PNG", "Pack earth-relative (U, V) into PNG red/green over rescale= ranges (default -50,50), blue 0, alpha 0 where missing.", Kind::VectorField, Out::Fixed(St::Uint8))
+        .bands(Some(2), Some(3)).range(0.0, 255.0),
+    AlgorithmDef::new(Id::WindBarbs, "wind_barbs", "Wind Barbs", "WMO wind barbs (pennant 50 kt, feather 10 kt, half feather 5 kt, circle below 2.5 kt; flipped in the Southern Hemisphere) of a 2-band (U, V) field on a seamless global pixel lattice, as anti-aliased RGBA.", Kind::VectorField, Out::Fixed(St::Uint8))
+        .pydantic("WindBarbs").bands(Some(2), Some(4)).range(0.0, 255.0).params(WIND_BARBS_PARAMS),
+    AlgorithmDef::new(Id::Quiver, "quiver", "Quiver", "Arrows downstream, scaled by speed, of a 2-band (U, V) field on a seamless global pixel lattice, as anti-aliased RGBA.", Kind::VectorField, Out::Fixed(St::Uint8))
+        .pydantic("Quiver").bands(Some(2), Some(4)).range(0.0, 255.0).params(QUIVER_PARAMS),
 ];
 
 /// Canonical list of advertised algorithm names, derived from [`ALGORITHMS`].
@@ -256,6 +297,8 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[20].name, ALGORITHMS[21].name, ALGORITHMS[22].name, ALGORITHMS[23].name, ALGORITHMS[24].name,
     ALGORITHMS[25].name, ALGORITHMS[26].name, ALGORITHMS[27].name, ALGORITHMS[28].name, ALGORITHMS[29].name,
     ALGORITHMS[30].name, ALGORITHMS[31].name, ALGORITHMS[32].name, ALGORITHMS[33].name, ALGORITHMS[34].name,
+    ALGORITHMS[35].name, ALGORITHMS[36].name, ALGORITHMS[37].name, ALGORITHMS[38].name, ALGORITHMS[39].name,
+    ALGORITHMS[40].name,
 ];
 
 #[cfg(test)]

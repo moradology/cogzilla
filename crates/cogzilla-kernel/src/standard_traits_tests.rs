@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "expr-vm")]
 use crate::expr_ast::ParseOptions;
 use crate::pixel_selection::Selection;
 
@@ -81,6 +82,8 @@ fn named_enums_display_and_from_str_roundtrip() {
         OutputFormat::Png,
         OutputFormat::Webp { quality: Some(82.0) },
         OutputFormat::Jpeg { quality: 85 },
+        #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+        OutputFormat::jxl(None, true),
         OutputFormat::RawF32,
         OutputFormat::RawF64,
         OutputFormat::Npy,
@@ -130,6 +133,7 @@ fn debug_and_default_on_kernel_handles() {
     assert!(src_dbg.contains("BandSource"));
     assert!(src_dbg.contains("ifd_w: 256"));
 
+    #[cfg(feature = "expr-vm")]
     assert_eq!(ParseOptions::default(), ParseOptions::expr_vm());
 
     let sb = SingleBandStyle::default()

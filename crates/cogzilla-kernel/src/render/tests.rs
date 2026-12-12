@@ -577,9 +577,8 @@ fn single_block_u16_u8_and_rgb_separable_fast_paths_match_scalar() {
     let CoordPlan::Separable1D { ref u, ref v, .. } = plan else { unreachable!() };
 
     let u16_a = u16_band(tw, th, |i| ((i * 29 + 17) % 3500) as u16);
-    let u16_b = u16_band(tw, th, |i| ((i * 13 + 211) % 3500) as u16);
     let u8_a = u8_band(tw, th, |i| ((i * 7 + 5) & 0xFF) as u8);
-    let (s_u16_a, s_u16_b, s_u8_a) = ([Some(&u16_a)], [Some(&u16_b)], [Some(&u8_a)]);
+    let (s_u16_a, s_u8_a) = ([Some(&u16_a)], [Some(&u8_a)]);
     let (bs_u16_a, bs_u8_a) = (single_src(&s_u16_a), single_src(&s_u8_a));
 
     for (label, bs) in [("U16", &bs_u16_a), ("U8", &bs_u8_a)] {
@@ -597,18 +596,23 @@ fn single_block_u16_u8_and_rgb_separable_fast_paths_match_scalar() {
     }
 
     // 2. render_expr_vm on U16 pair (Nearest + Bilinear).
-    let prog = crate::expr_vm::ExprProgram::compile("(b1 - b2) / (b1 + b2 + 1.0)").unwrap();
-    let pair = [single_src(&s_u16_a), single_src(&s_u16_b)];
-    for resample in [ResampleMode::Nearest, ResampleMode::Bilinear] {
-        let got = render_expr_vm(&plan, &pair, &prog, &raw_f32_style(-1.0, 1.0, ColormapName::Viridis, resample), (tw, th));
-        for py in 0..256 {
-            for px in 0..256 {
-                let sample = |src: &BandSource<'_>| match resample {
-                    ResampleMode::Bilinear => sample_bilinear::<true>(src, u[px], v[py]),
-                    _ => sample_nearest::<true>(src, u[px], v[py]),
-                };
-                let (v1, v2) = (sample(&pair[0]), sample(&pair[1]));
-                assert!((read_f32::<256>(&got, 0, py, px) - (v1 - v2) / (v1 + v2 + 1.0)).abs() <= 1e-4);
+    #[cfg(feature = "expr-vm")]
+    {
+        let u16_b = u16_band(tw, th, |i| ((i * 13 + 211) % 3500) as u16);
+        let s_u16_b = [Some(&u16_b)];
+        let prog = crate::expr_vm::ExprProgram::compile("(b1 - b2) / (b1 + b2 + 1.0)").unwrap();
+        let pair = [single_src(&s_u16_a), single_src(&s_u16_b)];
+        for resample in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+            let got = render_expr_vm(&plan, &pair, &prog, &raw_f32_style(-1.0, 1.0, ColormapName::Viridis, resample), (tw, th));
+            for py in 0..256 {
+                for px in 0..256 {
+                    let sample = |src: &BandSource<'_>| match resample {
+                        ResampleMode::Bilinear => sample_bilinear::<true>(src, u[px], v[py]),
+                        _ => sample_nearest::<true>(src, u[px], v[py]),
+                    };
+                    let (v1, v2) = (sample(&pair[0]), sample(&pair[1]));
+                    assert!((read_f32::<256>(&got, 0, py, px) - (v1 - v2) / (v1 + v2 + 1.0)).abs() <= 1e-4);
+                }
             }
         }
     }
@@ -637,6 +641,7 @@ fn single_block_u16_u8_and_rgb_separable_fast_paths_match_scalar() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn render_expr_vm_masks_oob_pixels_for_constant_and_where_expressions() {
     let plan = CoordPlan::<16>::Separable1D {
@@ -658,6 +663,7 @@ fn render_expr_vm_masks_oob_pixels_for_constant_and_where_expressions() {
     assert_eq!(read_f32::<16>(&out_where, 0, 0, 8), 5.0);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn expr_focal_adjacent_tiles_have_zero_boundary_seam() {
     let band = f32_band(128, 128, -2.0, 3.0, |c, r| ((c as f64 * 0.17).sin() * (r as f64 * 0.13).cos() + 0.5 + 0.01 * c as f64) as f32);
@@ -2166,8 +2172,8 @@ fn scaled_point_interpolation_matches_checked_taps() {
             for yi in -2..=30 {
                 for xi in -2..=30 {
                     let (u, v) = (xi as f32 * 0.25, yi as f32 * 0.25);
-                    let p = stencil::PointStencil::for_band(&src, u, v).unwrap();
-                    let read = |x, y| src.sample_checked(x as i32, y as i32);
+                    let p = stencil::BandStencil::for_band(&src, u, v).unwrap();
+                    let read = |x, y| src.sample_checked(x, y);
                     for (got, expected) in [
                         (sample_bilinear::<false>(&src, u, v), p.bilinear(read)),
                         (sample_cubic(&src, u, v), p.cubic(read)),

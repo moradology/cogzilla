@@ -3,20 +3,32 @@
 use cogzilla_tiler::OutputFormat;
 
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::output::select::parse_ext_format;
+use cogzilla_tiler::output::select::parse_ext_format_with_quality;
 use super::parsing::query_key;
 
 /// Strip WMS protocol parameters (case-insensitively) from a query string so `OnlineResource`
 /// in `GetCapabilities` retains only dataset/rendering parameters (e.g. `url`, `bidx`, `rescale`)
 /// and ends with `?` or `&` per OGC WMS 1.3.0 §6.3.3.
 pub fn wms_online_resource(host: &str, raw_query: &str) -> String {
+    wms_online_resource_at(host, "/cog/wms", raw_query)
+}
+
+/// [`wms_online_resource`] for the WMS endpoint at `path` (e.g. `/mosaic/{name}/wms`).
+pub fn wms_online_resource_at(host: &str, path: &str, raw_query: &str) -> String {
+    let base_url = format!("{}{path}", super::normalize_http_origin(host));
+    let kept = wms_dataset_query(raw_query);
+    if kept.is_empty() { format!("{base_url}?") } else { format!("{base_url}?{kept}&") }
+}
+
+/// The pairs of `raw_query` that are not WMS protocol parameters, joined with `&`: the dataset
+/// and rendering parameters (e.g. `url`, `bidx`, `rescale`).
+pub fn wms_dataset_query(raw_query: &str) -> String {
     const WMS_STRIP: &[&str] = &[
         "service", "request", "version", "wmtver", "layers", "styles", "crs", "srs", "bbox",
         "width", "height", "format", "transparent", "bgcolor", "exceptions", "time", "elevation",
         "query_layers", "info_format", "feature_count", "i", "j", "x", "y",
         "updatesequence", "minzoom", "maxzoom", "tile_format", "tile_scale", "use_epsg", "zooms",
     ];
-    let base_url = format!("{}/cog/wms", super::normalize_http_origin(host));
     let kept: Vec<&str> = raw_query
         .split('&')
         .filter(|pair| !pair.is_empty())
@@ -26,11 +38,7 @@ pub fn wms_online_resource(host: &str, raw_query: &str) -> String {
             !WMS_STRIP.contains(&kl.as_str())
         })
         .collect();
-    if kept.is_empty() {
-        format!("{base_url}?")
-    } else {
-        format!("{base_url}?{}&", kept.join("&"))
-    }
+    kept.join("&")
 }
 
 /// The WMS versions `GetCapabilities` can answer in.
@@ -122,18 +130,54 @@ pub fn build_wms_capabilities(
     native: Option<WmsNativeCrs>,
     version: WmsVersion,
 ) -> String {
+    let layer = WmsLayer { path: "/cog/wms", name: WMS_COG_LAYER, title: "Cloud Optimized GeoTIFF", service: "COG" };
+    build_wms_layer_capabilities(&layer, host, raw_query, bounds, native, version)
+}
+
+/// Where a WMS service is and what its one layer is called.
+#[derive(Debug, Clone, Copy)]
+pub struct WmsLayer<'a> {
+    /// Request path of the WMS endpoint, e.g. `/stac/wms`.
+    pub path: &'a str,
+    pub name: &'a str,
+    pub title: &'a str,
+    /// The route family, as the service title names it (`COG`, `STAC`, ...).
+    pub service: &'a str,
+}
+
+/// [`build_wms_capabilities`] for the service and layer `layer`.
+pub fn build_wms_layer_capabilities(
+    layer: &WmsLayer<'_>,
+    host: &str,
+    raw_query: &str,
+    bounds: [f64; 4],
+    native: Option<WmsNativeCrs>,
+    version: WmsVersion,
+) -> String {
+    let (layer_name, service) = (cogzilla_tiler::metadata::xml_escape(layer.name), layer.service);
+    let layer_title = cogzilla_tiler::metadata::xml_escape(layer.title);
     let bounds = if bounds.iter().all(|v| v.is_finite()) {
         bounds
     } else {
         [-180.0, -90.0, 180.0, 90.0]
     };
-    let online_href = wms_online_resource(host, raw_query);
+    let online_href = wms_online_resource_at(host, layer.path, raw_query);
     let href_esc = cogzilla_tiler::metadata::xml_escape(&online_href);
     let [w, s, e, n] = bounds;
     let [mw, ms, me, mn] = cogzilla_tiler::wgs84_bbox_to_3857(bounds);
     let native = native.filter(|c| c.epsg != 4326 && c.epsg != 3857);
     let info_formats: String =
         WMS_INFO_FORMATS.iter().map(|format| format!("        <Format>{format}</Format>\n")).collect();
+    let avif_fmt = if cfg!(feature = "avif-encode") {
+        "        <Format>image/avif</Format>\n"
+    } else {
+        ""
+    };
+    let jxl_fmt = if cogzilla_tiler::JXL_ENCODE_ENABLED {
+        "        <Format>image/jxl</Format>\n"
+    } else {
+        ""
+    };
     let element = if version == WmsVersion::V1_1_1 { "SRS" } else { "CRS" };
     let crs_lines: String = wms_layer_crs(native, version)
         .iter()
@@ -153,7 +197,7 @@ pub fn build_wms_capabilities(
 <WMT_MS_Capabilities version="1.1.1">
   <Service>
     <Name>OGC:WMS</Name>
-    <Title>cogzilla COG WMS</Title>
+    <Title>cogzilla {service} WMS</Title>
     <OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="{href_esc}"/>
   </Service>
   <Capability>
@@ -166,7 +210,7 @@ pub fn build_wms_capabilities(
         <Format>image/png</Format>
         <Format>image/jpeg</Format>
         <Format>image/webp</Format>
-        <Format>image/tiff</Format>
+{avif_fmt}{jxl_fmt}        <Format>image/tiff</Format>
         <DCPType><HTTP><Get><OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="{href_esc}"/></Get></HTTP></DCPType>
       </GetMap>
       <GetFeatureInfo>
@@ -177,8 +221,8 @@ pub fn build_wms_capabilities(
       <Format>application/vnd.ogc.se_xml</Format>
     </Exception>
     <Layer queryable="1">
-      <Name>{WMS_COG_LAYER}</Name>
-      <Title>Cloud Optimized GeoTIFF</Title>
+      <Name>{layer_name}</Name>
+      <Title>{layer_title}</Title>
 {crs_lines}      <LatLonBoundingBox minx="{w}" miny="{s}" maxx="{e}" maxy="{n}"/>
       <BoundingBox SRS="EPSG:4326" minx="{w}" miny="{s}" maxx="{e}" maxy="{n}"/>
       <BoundingBox SRS="EPSG:3857" minx="{mw}" miny="{ms}" maxx="{me}" maxy="{mn}"/>
@@ -200,7 +244,7 @@ pub fn build_wms_capabilities(
 <WMS_Capabilities version="1.3.0" xmlns="http://www.opengis.net/wms" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.opengis.net/wms http://schemas.opengis.net/wms/1.3.0/capabilities_1_3_0.xsd">
   <Service>
     <Name>WMS</Name>
-    <Title>cogzilla COG WMS</Title>
+    <Title>cogzilla {service} WMS</Title>
     <OnlineResource xlink:type="simple" xlink:href="{href_esc}"/>
     <MaxWidth>4096</MaxWidth>
     <MaxHeight>4096</MaxHeight>
@@ -216,7 +260,7 @@ pub fn build_wms_capabilities(
         <Format>image/png</Format>
         <Format>image/jpeg</Format>
         <Format>image/webp</Format>
-        <Format>image/tiff</Format>
+{avif_fmt}{jxl_fmt}        <Format>image/tiff</Format>
         <DCPType><HTTP><Get><OnlineResource xlink:type="simple" xlink:href="{href_esc}"/></Get></HTTP></DCPType>
       </GetMap>
       <GetFeatureInfo>
@@ -227,8 +271,8 @@ pub fn build_wms_capabilities(
       <Format>XML</Format>
     </Exception>
     <Layer queryable="1">
-      <Name>{WMS_COG_LAYER}</Name>
-      <Title>Cloud Optimized GeoTIFF</Title>
+      <Name>{layer_name}</Name>
+      <Title>{layer_title}</Title>
 {crs_lines}      <EX_GeographicBoundingBox>
         <westBoundLongitude>{w}</westBoundLongitude>
         <eastBoundLongitude>{e}</eastBoundLongitude>
@@ -245,8 +289,9 @@ pub fn build_wms_capabilities(
 }
 
 /// The formats `GetFeatureInfo` answers in, as `<GetFeatureInfo><Format>` lists them: the one
-/// TiTiler's WMS advertises.
-pub const WMS_INFO_FORMATS: &[&str] = &["text/html"];
+/// TiTiler's WMS advertises first (the default of a 1.1.1 request), then plain text and
+/// GeoJSON.
+pub const WMS_INFO_FORMATS: &[&str] = &["text/html", "text/plain", "application/json", "application/geo+json"];
 
 /// The single layer name advertised by `GET /cog/wms` `GetCapabilities`.
 pub const WMS_COG_LAYER: &str = "cog";
@@ -257,17 +302,17 @@ pub const WMS_COG_LAYER: &str = "cog";
 /// valid layer names; any missing, empty, or unknown name (including inside a comma-separated
 /// list) returns an error message suitable for a `LayerNotDefined` service exception.
 pub fn validate_wms_layers(raw: Option<&str>) -> Result<(), String> {
+    validate_wms_layer_names(raw, WMS_COG_LAYER)
+}
+
+/// [`validate_wms_layers`] for a service whose one layer is named `layer`.
+pub fn validate_wms_layer_names(raw: Option<&str>, layer: &str) -> Result<(), String> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err(format!(
-            "WMS GetMap requires LAYERS (available layer: {WMS_COG_LAYER})"
-        ));
+        return Err(format!("WMS GetMap requires LAYERS (available layer: {layer})"));
     };
-    for layer in raw.split(',') {
-        let name = layer.trim();
-        if name != WMS_COG_LAYER {
-            return Err(format!(
-                "unknown WMS layer '{name}' (available layer: {WMS_COG_LAYER})"
-            ));
+    for name in raw.split(',').map(str::trim) {
+        if name != layer {
+            return Err(format!("unknown WMS layer '{name}' (available layer: {layer})"));
         }
     }
     Ok(())
@@ -311,19 +356,32 @@ pub fn parse_wms_format(
     webp_quality: Option<f32>,
     jpeg_quality: u8,
 ) -> Result<(OutputFormat, &'static str), TilerError> {
+    parse_wms_format_with_quality(raw, webp_quality, jpeg_quality, None, false)
+}
+
+pub fn parse_wms_format_with_quality(
+    raw: Option<&str>,
+    webp_quality: Option<f32>,
+    jpeg_quality: u8,
+    jxl_quality: Option<f32>,
+    quality_lossless: bool,
+) -> Result<(OutputFormat, &'static str), TilerError> {
     let norm = raw.map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase());
     let ext = match norm.as_deref() {
         None | Some("") | Some("image/png") | Some("png") => "png",
         Some("image/jpeg") | Some("image/jpg") | Some("jpeg") | Some("jpg") => "jpg",
         Some("image/webp") | Some("webp") => "webp",
+        #[cfg(feature = "avif-encode")]
+        Some("image/avif") | Some("avif") => "avif",
+        Some("image/jxl") | Some("jxl") if cogzilla_tiler::JXL_ENCODE_ENABLED => "jxl",
         Some("image/tiff") | Some("image/geotiff") | Some("tif") | Some("tiff") => "tif",
         Some(other) => {
             return Err(TilerError::BadRequest(format!(
-                "unsupported WMS FORMAT '{other}' (use image/png, image/jpeg, image/webp, or image/tiff)"
+                "unsupported WMS FORMAT '{other}' (use image/png, image/jpeg, image/webp, image/avif, image/jxl, or image/tiff)"
             )));
         }
     };
-    parse_ext_format(ext, webp_quality, jpeg_quality)
+    parse_ext_format_with_quality(ext, webp_quality, jpeg_quality, jxl_quality, quality_lossless)
 }
 
 #[cfg(test)]

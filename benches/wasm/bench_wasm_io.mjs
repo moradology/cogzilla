@@ -93,6 +93,7 @@ export async function createCountingOrigin({
   rttMs = 25,
   ignoreRange = false,
   exposeContentRange = true,
+  cacheControl = null,
 } = {}) {
   const stats = {
     get: 0,
@@ -146,6 +147,9 @@ export async function createCountingOrigin({
     };
     if (exposeContentRange) {
       corsHeaders['Access-Control-Expose-Headers'] = 'Content-Range, Content-Length, ETag, Accept-Ranges';
+    }
+    if (cacheControl) {
+      corsHeaders['Cache-Control'] = cacheControl;
     }
 
     if (method === 'OPTIONS') {

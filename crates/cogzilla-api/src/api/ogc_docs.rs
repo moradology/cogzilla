@@ -95,6 +95,8 @@ pub fn wmts_media_type(tile_format: &str) -> &'static str {
     match tile_format.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "avif" => "image/avif",
+        "jxl" => "image/jxl",
         "tif" | "tiff" => "image/tiff; application=geotiff",
         "npy" => "application/x-binary",
         "f32" | "bin" | "raw" => "application/octet-stream",

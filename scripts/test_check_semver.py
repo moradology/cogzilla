@@ -272,6 +272,30 @@ class RunSemverChecksTest(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertIn("No semver-checked crates selected; skipping.", buf2.getvalue())
 
+    def test_standalone_wave_is_semver_noop_while_tiler_and_api_still_checked(self) -> None:
+        standalone = (
+            "cogzilla-lz4,cogzilla-raster,cogzilla-rt,cogzilla-codec,cogzilla-proj,"
+            "cogzilla-kernel,cogzilla-parquet,cogzilla-pmtiles,cogzilla-tiff,"
+            "cogzilla-tms,cogzilla-zarr"
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = main(["--filter-packages", standalone, "--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn("No semver-checked crates selected; skipping.", buf.getvalue())
+
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = main(["--filter-packages", f"{standalone},cogzilla-tiler", "--dry-run"])
+        self.assertEqual(rc2, 0)
+        self.assertIn("Dry run complete: 3 semver check command(s) planned.", buf2.getvalue())
+
+        buf3 = io.StringIO()
+        with contextlib.redirect_stdout(buf3):
+            rc3 = main(["--filter-packages", f"{standalone},cogzilla-api", "--dry-run"])
+        self.assertEqual(rc3, 0)
+        self.assertIn("Dry run complete: 3 semver check command(s) planned.", buf3.getvalue())
+
     def test_workflow_pins_matching_cargo_semver_checks_version(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "publish-crates.yml").read_text(
             encoding="utf-8"

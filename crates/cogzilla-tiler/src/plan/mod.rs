@@ -13,9 +13,9 @@ pub mod tile;
 pub use self::temporal::TemporalWindow;
 
 use bytes::Bytes;
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+use crate::shims::{ExprProgram, GeoTiffWriteOptions};
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, ComplexMode, CustomColormap, DemAlgorithm, ExprProgram,
+    ColorFormula, ColormapName, ComplexMode, CustomColormap, DemAlgorithm,
     LuptonParams, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_proj::{CrsModel, TileCoord};
@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ortho::OrthoOptions;
 
-pub use crate::vector::MAX_CONTOUR_LEVELS;
+pub use crate::shims::MAX_CONTOUR_LEVELS;
 
 /// Band or derived-band selection for [`crate::DatasetReader::read`].
 #[derive(Debug, Clone, Default)]
@@ -212,7 +212,7 @@ impl ContourExtractSpec {
         maxz: Option<f64>,
     ) -> Result<Self, TilerError> {
         let spec = Self {
-            increment: increment.unwrap_or(crate::vector::DEFAULT_CONTOUR_INCREMENT),
+            increment: increment.unwrap_or(crate::shims::DEFAULT_CONTOUR_INCREMENT),
             minz,
             maxz,
             max_levels: MAX_CONTOUR_LEVELS,
@@ -569,6 +569,7 @@ pub(crate) struct XyzFastPathCheck<'a> {
     pub(crate) has_buffer: bool,
     pub(crate) has_nodata_override: bool,
     pub(crate) has_custom_colormap: bool,
+    pub(crate) has_custom_algorithm: bool,
     pub(crate) has_color_formula: bool,
     pub(crate) return_mask: bool,
     /// `true` for mosaic routes (which support RGB-family `color_formula` RGBA
@@ -595,6 +596,7 @@ impl<'a> XyzFastPathCheck<'a> {
             has_buffer: plan.buffer_px != 0,
             has_nodata_override,
             has_custom_colormap: plan.custom_colormap.is_some(),
+            has_custom_algorithm: plan.custom_algorithm.is_some(),
             has_color_formula: plan.color_formula.is_some(),
             return_mask: plan.return_mask,
             mosaic_mode,
@@ -608,6 +610,7 @@ impl<'a> XyzFastPathCheck<'a> {
             || self.has_buffer
             || self.has_nodata_override
             || self.has_custom_colormap
+            || self.has_custom_algorithm
             || !self.return_mask
             || matches!(self.style, RenderStyle::Vector { .. })
         {
@@ -746,6 +749,11 @@ pub struct RenderPlan {
     /// Optional custom colormap overriding the named [`ColormapName`] in single-band styles
     /// (default: `None`).
     pub custom_colormap: Option<CustomColormap>,
+    /// Optional pluggable CPU pixel algorithm applied to the read [`crate::RasterBuffer`]
+    /// before visual/numeric encoding (default: `None`).
+    ///
+    /// When `None`, built-in readers stay on their static passthrough / GPU / fused CPU fast paths.
+    pub custom_algorithm: Option<crate::custom::CustomAlgorithmInvocation>,
     /// Optional rio-color style post-processing formula (gamma, sigmoidal, saturation) applied to
     /// RGB output (default: `None`).
     pub color_formula: Option<ColorFormula>,
@@ -776,6 +784,7 @@ impl RenderPlan {
             return_mask: true,
             buffer_px: 0,
             custom_colormap: None,
+            custom_algorithm: None,
             color_formula: None,
             ortho: OrthoOptions::default(),
         }
@@ -896,6 +905,39 @@ impl RenderPlan {
     }
     pub fn with_return_mask(mut self, return_mask: bool) -> Self {
         self.return_mask = return_mask;
+        self
+    }
+
+    /// Override the named colormap with a 256-entry `[r, g, b, a]` lookup table.
+    pub fn with_custom_colormap_lut(mut self, lut: &[[u8; 4]; 256]) -> Self {
+        self.custom_colormap = Some(CustomColormap::from_rgba_lut(lut));
+        self
+    }
+
+    /// Attach a pluggable CPU [`crate::CustomAlgorithm`] to transform the read [`crate::RasterBuffer`]
+    /// before encoding.
+    pub fn with_custom_algorithm<A: crate::custom::CustomAlgorithm>(mut self, algorithm: A) -> Self {
+        self.custom_algorithm = Some(crate::custom::CustomAlgorithmInvocation::new(
+            std::sync::Arc::new(algorithm),
+        ));
+        self
+    }
+
+    /// Attach a shared `Arc<dyn CustomAlgorithm>` to this plan.
+    pub fn with_custom_algorithm_arc(
+        mut self,
+        algorithm: std::sync::Arc<dyn crate::custom::CustomAlgorithm>,
+    ) -> Self {
+        self.custom_algorithm = Some(crate::custom::CustomAlgorithmInvocation::new(algorithm));
+        self
+    }
+
+    /// Attach a [`crate::CustomAlgorithmInvocation`] (algorithm + optional JSON parameters).
+    pub fn with_custom_algorithm_invocation(
+        mut self,
+        invocation: crate::custom::CustomAlgorithmInvocation,
+    ) -> Self {
+        self.custom_algorithm = Some(invocation);
         self
     }
     pub fn with_buffer_px(mut self, buffer_px: u32) -> Self {

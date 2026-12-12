@@ -17,6 +17,8 @@ fn valid_getmap_130<'a>() -> GetMapParams<'a> {
         bgcolor: None,
         webp_quality: None,
         jpeg_quality: 85,
+        jxl_quality: None,
+        quality_lossless: false,
     }
 }
 

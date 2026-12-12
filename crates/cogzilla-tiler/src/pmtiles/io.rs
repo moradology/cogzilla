@@ -202,7 +202,7 @@ pub async fn open_pmtiles<S: CogBlockStore>(
         };
         match &source {
             CogSource::LocalFile { .. } => {
-                let local_path = cogzilla_io::resolve_local_or_reject_scheme(url)?;
+                let local_path = cogzilla_io::internal::resolve_local_or_reject_scheme(url)?;
                 let meta = source.local_metadata()?.ok_or_else(|| {
                     IoError::Fs(std::io::Error::other("missing local file descriptor"))
                 })?;
@@ -292,12 +292,14 @@ pub async fn open_pmtiles<S: CogBlockStore>(
             CogSource::RemoteHttp { .. }
             | CogSource::RemoteS3 { .. }
             | CogSource::RemoteGcs { .. }
-            | CogSource::RemoteAzure { .. } => {
+            | CogSource::RemoteAzure { .. }
+            | CogSource::Custom { .. } => {
                 let scheme_tag = match source {
                     CogSource::RemoteHttp { .. } => "http",
                     CogSource::RemoteS3 { .. } => "s3",
                     CogSource::RemoteGcs { .. } => "gcs",
                     CogSource::RemoteAzure { .. } => "azure",
+                    CogSource::Custom { .. } => "custom",
                     CogSource::LocalFile { .. } => unreachable!(),
                 };
                 open_speculative_pmtiles(

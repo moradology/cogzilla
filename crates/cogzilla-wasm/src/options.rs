@@ -172,7 +172,9 @@ pub struct RenderOptions {
     pub rescale_rgb: Option<[[f32; 2]; 3]>,
     /// Resampling filter (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`, `average`,
     /// `mode`, `gauss`, `rms`, `min`, `max`, `med`, `q1`, `q3`, `sum`, plus canonical aliases).
-    #[serde(alias = "resample")]
+    /// Canonical JSON key is `resampling`; legacy spellings `reproject` and `resample` are
+    /// accepted as backwards-compatible aliases (#973).
+    #[serde(rename = "resampling", alias = "reproject", alias = "resample")]
     pub reproject: Option<String>,
     /// 1-based band index (`2`) or list (`[4, 3, 2]`) for band selection (defaults to 1 or RGB).
     #[serde(alias = "bands")]
@@ -203,7 +205,7 @@ pub struct RenderOptions {
     pub radius: Option<u8>,
     #[serde(alias = "tpi_radius_m")]
     pub radius_m: Option<f32>,
-    #[serde(alias = "contour_increment")]
+    #[serde(alias = "contour_increment", alias = "increment")]
     pub interval: Option<f32>,
     pub contour_thickness: Option<u32>,
     pub contour_minz: Option<f32>,
@@ -241,6 +243,12 @@ pub struct WasmCacheStats {
     pub cache_misses: u64,
     pub remote_bytes_fetched: u64,
     pub tiles_rendered: u64,
+    #[serde(default)]
+    pub compressed_cache_bytes: usize,
+    #[serde(default)]
+    pub compressed_cache_cap: usize,
+    #[serde(default)]
+    pub compressed_cache_hits: u64,
 }
 
 #[cfg(feature = "zarr")]
@@ -260,7 +268,9 @@ pub struct ZarrRenderOptions {
     pub rescale: Option<[f32; 2]>,
     /// Resampling filter (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`, `average`,
     /// `mode`, `gauss`, `rms`, `min`, `max`, `med`, `q1`, `q3`, `sum`, plus canonical aliases).
-    #[serde(alias = "resample")]
+    /// Canonical JSON key is `resampling`; legacy spellings `reproject` and `resample` are
+    /// accepted as backwards-compatible aliases (#973).
+    #[serde(rename = "resampling", alias = "reproject", alias = "resample")]
     pub reproject: Option<String>,
     /// Optional TileMatrixSet identifier (defaults to `WebMercatorQuad`).
     pub tms: Option<String>,
@@ -273,6 +283,88 @@ pub struct ZarrRenderOptions {
     /// Optional TiTiler-style custom JSON colormap (JSON string, discrete object, or interval array).
     #[serde(deserialize_with = "deserialize_opt_custom_colormap")]
     pub custom_colormap: Option<String>,
+    /// Two `(U, V)` variable names for vector-field algorithms (`wind_barbs`, `quiver`,
+    /// `divergence`, `vorticity`, `shear_strain`, `wind_png`).
+    pub variables: Vec<String>,
+    /// Optional vector-field algorithm name (`wind_barbs`, `quiver`, `divergence`, `vorticity`,
+    /// `shear_strain`, `wind_png`).
+    pub algorithm: Option<String>,
+    /// `(U, V)` reference frame (`auto`, `earth`, or `grid`).
+    pub uv_frame: Option<String>,
+    /// Wind speed units for `wind_barbs` (`m/s`, `kt`, `km/h`, `mph`).
+    pub units: Option<String>,
+    /// Glyph lattice spacing in pixels (`wind_barbs`, `quiver`).
+    pub spacing: Option<u32>,
+    /// Glyph stroke width in pixels (`wind_barbs`, `quiver`).
+    pub line_width: Option<f32>,
+    /// Arrow length scale in pixels per unit speed (`quiver`).
+    pub scale: Option<f32>,
+}
+
+/// Options for Cesium Quantized-Mesh 1.0 (`.terrain`) tile rendering.
+#[cfg(feature = "vector")]
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerrainTileOptions {
+    /// Tile row addressing (`xyz` or `tms`; defaults to `xyz`).
+    pub scheme: Option<String>,
+    /// Elevation lattice size per side (`17`, `33`, `65`, `129`, or `257`; defaults to `65`).
+    pub grid_size: Option<u32>,
+    /// Martini RTIN max geometric error in metres (`0` = full lattice; defaults to `1.0`).
+    pub mesh_error: Option<f32>,
+    /// 1-based elevation band index (defaults to `1`).
+    pub bidx: Option<u16>,
+    /// Optional nodata override value.
+    #[serde(deserialize_with = "deserialize_opt_nodata")]
+    pub nodata: Option<f64>,
+    /// Apply TIFF `GDAL_SCALE` / `GDAL_OFFSET` unscaling.
+    pub unscale: bool,
+}
+
+/// Options for observer-centred R2 geodesic viewshed computation over a DEM COG.
+#[cfg(feature = "vector")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewshedOptions {
+    /// Observer longitude in WGS84 degrees.
+    pub lon: f64,
+    /// Observer latitude in WGS84 degrees.
+    pub lat: f64,
+    /// Maximum sightline radius in metres (`(0, 200_000]`).
+    #[serde(alias = "radius_m", alias = "max_distance")]
+    pub radius: f64,
+    /// Output width in pixels (`2..=1024`; defaults to `256`).
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Output height in pixels (`2..=1024`; defaults to `256`).
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// Observer height above ground in metres (defaults to `1.7`).
+    #[serde(default)]
+    pub observer_height: Option<f64>,
+    /// Target height above ground in metres (defaults to `0.0`).
+    #[serde(default)]
+    pub target_height: Option<f64>,
+    /// Atmospheric refraction coefficient `k` (defaults to `0.13`).
+    #[serde(default)]
+    pub refraction: Option<f64>,
+    /// 1-based elevation band index (defaults to `1`).
+    #[serde(default)]
+    pub bidx: Option<u16>,
+    /// Optional nodata override value.
+    #[serde(default, deserialize_with = "deserialize_opt_nodata")]
+    pub nodata: Option<f64>,
+    /// Apply TIFF `GDAL_SCALE` / `GDAL_OFFSET` unscaling.
+    #[serde(default)]
+    pub unscale: bool,
+}
+
+/// Resolved selection for one non-spatial Zarr dimension (`#1337`).
+#[cfg(feature = "zarr")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedDimSelection {
+    pub index: u64,
+    pub label: String,
 }
 
 #[cfg(feature = "zarr")]
@@ -288,6 +380,8 @@ pub struct ZarrMetadata {
     pub dtype: String,
     pub time_steps: u64,
     pub selected_time_idx: u64,
+    #[serde(default)]
+    pub selection: std::collections::BTreeMap<String, ResolvedDimSelection>,
 }
 
 /// Parse a resampling mode string via the canonical [`ResampleMode`] `FromStr` implementation
@@ -301,15 +395,25 @@ pub fn parse_resample(s: Option<&str>) -> Result<ResampleMode, String> {
     }
 }
 
+/// Parse an optional colormap name via the canonical [`ColormapName`] `FromStr` implementation.
+///
+/// Returns `Ok(None)` when omitted or blank, and an error on unrecognized colormap names.
+pub(crate) fn parse_opt_colormap(s: Option<&str>) -> Result<Option<ColormapName>, String> {
+    match s.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<ColormapName>()
+            .map(Some)
+            .map_err(|e| e.to_string()),
+    }
+}
+
 /// Parse a colormap name via the canonical [`ColormapName`] `FromStr` implementation,
 /// with an explicit fallback when omitted or blank.
 ///
 /// Returns an error on unrecognized colormap names instead of silently falling back.
 pub fn parse_colormap(s: Option<&str>, fallback: ColormapName) -> Result<ColormapName, String> {
-    match s.map(str::trim).filter(|raw| !raw.is_empty()) {
-        None => Ok(fallback),
-        Some(raw) => raw.parse::<ColormapName>().map_err(|e| e.to_string()),
-    }
+    Ok(parse_opt_colormap(s)?.unwrap_or(fallback))
 }
 
 #[cfg(feature = "mosaic")]
@@ -398,6 +502,28 @@ pub fn build_dem_params(opts: &RenderOptions) -> DemParams {
     p
 }
 
+/// Resolve a [`cogzilla_tiler::TmsDef`] by identifier (defaulting to `WebMercatorQuad` when
+/// omitted or blank).
+pub fn resolve_tms_def(tms_id: Option<&str>) -> Result<&'static cogzilla_tiler::TmsDef, String> {
+    let id = tms_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("WebMercatorQuad");
+    lookup_tms(id).ok_or_else(|| format!("unknown TileMatrixSet '{id}'"))
+}
+
+/// Resolve a [`GeoBox`] for tile `(z, x, y)` against a pre-resolved [`cogzilla_tiler::TmsDef`].
+pub fn resolve_tile_geobox_with_tms(
+    tms: &cogzilla_tiler::TmsDef,
+    z: u8,
+    x: u32,
+    y: u32,
+    tile_size: u32,
+) -> Result<GeoBox, String> {
+    GeoBox::from_tms_tile(tms, z, x, y, Some(tile_size))
+        .map_err(|e| format!("invalid tile ({z}/{x}/{y}) for TMS '{}': {e}", tms.id))
+}
+
 /// Resolve a [`GeoBox`] for tile `(z, x, y)` in the requested TileMatrixSet (defaulting to
 /// `WebMercatorQuad`).
 pub fn resolve_tile_geobox(
@@ -407,13 +533,8 @@ pub fn resolve_tile_geobox(
     y: u32,
     tile_size: u32,
 ) -> Result<GeoBox, String> {
-    let id = tms_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("WebMercatorQuad");
-    let tms = lookup_tms(id).ok_or_else(|| format!("unknown TileMatrixSet '{id}'"))?;
-    GeoBox::from_tms_tile(tms, z, x, y, Some(tile_size))
-        .map_err(|e| format!("invalid tile ({z}/{x}/{y}) for TMS '{id}': {e}"))
+    let tms = resolve_tms_def(tms_id)?;
+    resolve_tile_geobox_with_tms(tms, z, x, y, tile_size)
 }
 
 /// Maximum number of bands accepted in `bidx`/`bands` (matches server/tiler limit).
@@ -423,7 +544,16 @@ pub(crate) fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
+#[cfg(test)]
 fn to_tiler_options(opts: &RenderOptions) -> Result<TilerRenderOptions, String> {
+    to_tiler_options_inner(opts, true, true)
+}
+
+fn to_tiler_options_inner(
+    opts: &RenderOptions,
+    include_resample: bool,
+    include_colormap: bool,
+) -> Result<TilerRenderOptions, String> {
     if let Some(raw) = non_empty_trimmed(opts.curvature_kind.as_deref()) {
         raw.parse::<CurvatureKind>().map_err(|e| e.to_string())?;
     }
@@ -457,12 +587,16 @@ fn to_tiler_options(opts: &RenderOptions) -> Result<TilerRenderOptions, String> 
         rescale_rgb: opts
             .rescale_rgb
             .map(|[r, g, b]| [(r[0], r[1]), (g[0], g[1]), (b[0], b[1])]),
-        colormap: non_empty_trimmed(opts.colormap_name.as_deref()).map(str::to_string),
+        colormap: include_colormap
+            .then(|| non_empty_trimmed(opts.colormap_name.as_deref()).map(str::to_string))
+            .flatten(),
         color_formula: non_empty_trimmed(opts.color_formula.as_deref()).map(str::to_string),
         nodata: opts.nodata,
         unscale: opts.unscale,
-        resample: non_empty_trimmed(opts.reproject.as_deref()).map(str::to_string),
-        format: Some("png".to_string()),
+        resample: include_resample
+            .then(|| non_empty_trimmed(opts.reproject.as_deref()).map(str::to_string))
+            .flatten(),
+        format: None,
         ..Default::default()
     })
 }
@@ -478,7 +612,7 @@ pub fn resolve_render_style(
     } else {
         band_count
     };
-    to_tiler_options(opts)?
+    to_tiler_options_inner(opts, true, true)?
         .resolve_style(|| total_bands)
         .map_err(|e| e.to_string())
 }
@@ -494,18 +628,39 @@ pub fn build_render_plan(
     } else {
         band_count
     };
-    to_tiler_options(opts)?
+    to_tiler_options_inner(opts, true, true)?
         .into_render_plan(|| total_bands)
         .map_err(|e| e.to_string())
 }
 
-/// Inspect `sel` entries for `dim=latest` and `dim=first` shorthands, separating them from
-/// standard `cogzilla_zarr::parse_sel_params` selectors.
+/// Build a PNG [`RenderPlan`] using pre-parsed [`ResampleMode`] and optional explicit
+/// [`ColormapName`] so per-tile renders on compiled handles skip repeated string allocation and
+/// parsing.
+pub(crate) fn build_render_plan_with_parsed(
+    opts: &RenderOptions,
+    band_count: u16,
+    multi_cog_count: usize,
+    resample: ResampleMode,
+    explicit_colormap: Option<ColormapName>,
+) -> Result<RenderPlan, String> {
+    let total_bands = if multi_cog_count > 1 {
+        multi_cog_count as u16
+    } else {
+        band_count
+    };
+    to_tiler_options_inner(opts, false, false)?
+        .into_render_plan_with_parsed(|| total_bands, explicit_colormap, resample)
+        .map_err(|e| e.to_string())
+}
+
+/// Inspect `sel` entries for `dim=latest`, `dim=first`, and `dim=index::N` (or `dim=index:N`)
+/// shorthands, separating them from standard `cogzilla_zarr::parse_sel_params` selectors.
 #[cfg(feature = "zarr")]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ParsedWasmZarrSel {
     pub latest_dims: Vec<String>,
     pub first_dims: Vec<String>,
+    pub index_pins: Vec<(String, u64)>,
     pub explicit_sel: Vec<String>,
 }
 
@@ -514,13 +669,22 @@ pub fn split_zarr_sel_shorthands(sel: &[String]) -> ParsedWasmZarrSel {
     let mut out = ParsedWasmZarrSel::default();
     for entry in sel {
         if let Some((dim, val)) = entry.split_once('=') {
+            let dim_trimmed = dim.trim();
             let v = val.trim();
             if v.eq_ignore_ascii_case("latest") {
-                out.latest_dims.push(dim.trim().to_string());
+                out.latest_dims.push(dim_trimmed.to_string());
                 continue;
             }
             if v.eq_ignore_ascii_case("first") {
-                out.first_dims.push(dim.trim().to_string());
+                out.first_dims.push(dim_trimmed.to_string());
+                continue;
+            }
+            if let Some(rest) = v
+                .strip_prefix("index::")
+                .or_else(|| v.strip_prefix("index:"))
+                && let Ok(idx) = rest.trim().parse::<u64>()
+            {
+                out.index_pins.push((dim_trimmed.to_string(), idx));
                 continue;
             }
         }

@@ -9,7 +9,6 @@ use std::cell::RefCell;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::Mutex;
 use std::borrow::Borrow;
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +17,10 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use cogzilla_codec::DecodedTile;
+#[cfg(target_arch = "wasm32")]
+use rustc_hash::FxHashMap as FlightMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap as FlightMap;
 
 use crate::backend::IoError;
 use crate::budget::{ByteBudget, EvictTarget, SampledCandidates, StampedMapEvictTarget};
@@ -215,8 +218,17 @@ pub type SingleflightNotified<'a> = PortableNotified<'a>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockKey {
     pub dataset_id: u64,
-    pub ifd_idx: u16,
+    pub ifd_idx: usize,
     pub tile_idx: u32,
+}
+
+#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
+impl BlockKey {
+    /// Key for the decoded tile before masking. Valid indices into the IFD slice
+    /// fit in `isize`, so their complements are disjoint from all masked keys.
+    pub(crate) fn unmasked(self) -> Self {
+        Self { ifd_idx: !self.ifd_idx, ..self }
+    }
 }
 
 /// Shared singleflight slot carrying a leader's terminal `Ok(Arc<V>)` or `Err(Arc<E>)` to parked
@@ -279,7 +291,7 @@ pub enum BroadcastClaim<V, E> {
 /// Broadcast-on-error singleflight registry with one authoritative `clear_epoch` and canonical
 /// lock order (`flights` lock -> caller ready map -> `cell.outcome`; notifications after unlock).
 pub struct BroadcastFlight<K, V, E> {
-    flights: RwLock<HashMap<K, Arc<FlightCell<V, E>>>>,
+    flights: RwLock<FlightMap<K, Arc<FlightCell<V, E>>>>,
     clear_epoch: AtomicU64,
 }
 
@@ -300,7 +312,7 @@ impl<K, V, E> std::fmt::Debug for BroadcastFlight<K, V, E> {
 
 impl<K, V, E> BroadcastFlight<K, V, E> {
     pub fn new() -> Self {
-        Self { flights: RwLock::new(HashMap::new()), clear_epoch: AtomicU64::new(0) }
+        Self { flights: RwLock::new(FlightMap::default()), clear_epoch: AtomicU64::new(0) }
     }
 
     #[inline]
@@ -855,6 +867,7 @@ impl EvictTarget for SingleflightBlockCache {
 
 /// RAII guard guaranteeing an `InFlight` singleflight slot is always completed or aborted,
 /// even if the owning HTTP request future is cancelled/dropped mid-S3 fetch.
+#[doc(hidden)]
 pub struct InFlightGuard {
     cache: Arc<SingleflightBlockCache>,
     inner: FlightGuard<ViewBlock, DecodedTile, IoError>,

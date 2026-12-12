@@ -15,6 +15,8 @@
 //! - `StacReader` & `StacMultiEpochReader` *(requires `stac`)* — STAC items with mixed COG/Zarr assets & band math
 //! - `MosaicReader` & `MosaicDiffReader` *(requires `mosaic`)* — catalog-backed streaming scene mosaics
 //!
+//! Offline example: [`read_and_render_cog`](https://github.com/moradology/cogzilla/blob/main/crates/cogzilla-tiler/examples/read_and_render_cog.rs).
+//!
 //! # Where to Find Common Operations
 //!
 //! | Operation | Where to find it |
@@ -121,6 +123,7 @@
 //! `stac_reader`, and `mosaic_reader`).
 
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"] // Native reader futures exceed the default layout-query depth.
 #![warn(missing_debug_implementations)]
 #![warn(unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
@@ -145,6 +148,7 @@ pub(crate) mod gpu_impl;
 pub(crate) mod gpu_zonal;
 pub(crate) mod options;
 pub(crate) mod reader;
+pub(crate) mod shims;
 pub(crate) mod work;
 #[cfg(feature = "zonal")]
 pub(crate) mod zonal_native;
@@ -161,11 +165,17 @@ pub mod band_stats;
 pub use band_stats::CoverageModel;
 pub mod bbox;
 pub mod cog;
+#[cfg(feature = "vector")]
 pub mod contours;
+pub mod custom;
 pub mod dispatch;
 pub mod encode;
 pub mod geo;
+pub mod shift_grid;
+pub mod vertical;
 pub mod metadata;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod metatile;
 #[cfg(feature = "mosaic")]
 pub mod mosaic;
 pub mod multi_cog;
@@ -181,6 +191,9 @@ pub mod stac;
 #[cfg(feature = "zonal")]
 pub mod statistics;
 pub mod style;
+#[cfg(feature = "vector")]
+pub mod terrain;
+#[cfg(feature = "vector")]
 pub mod vector;
 #[cfg(feature = "zarr")]
 pub mod zarr;
@@ -231,11 +244,14 @@ pub use cogzilla_catalog::{
 pub use cogzilla_catalog::load_catalog_json_file;
 #[cfg(all(feature = "browser-parquet", target_arch = "wasm32"))]
 pub use cogzilla_catalog::GeoparquetCatalog;
+#[cfg(all(feature = "mosaic", feature = "parquet"))]
+pub use cogzilla_catalog::wkb_envelope;
 #[cfg(feature = "mosaic")]
 pub use cogzilla_catalog::{
-    CatalogError, CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog, MosaicJsonCatalog,
-    SampleGrid, SceneCatalog, SceneEntry, cql2, load_catalog_json_str,
-    load_catalog_json_str_for_uri, tile_to_quadkey, wgs84_bbox_to_3857, wkb_envelope,
+    CatalogError, CatalogLookup, CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog,
+    MosaicJsonCatalog, SampleGrid, SceneCatalog, SceneEntry, SceneUris, cql2,
+    load_catalog_json_str,
+    load_catalog_json_str_for_uri, tile_to_quadkey, wgs84_bbox_to_3857,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::{CogStore, DiskBlockCache};
@@ -246,10 +262,15 @@ pub use cogzilla_io::env_parse::{env_truthy, parse_bool_str};
 pub use cogzilla_io::store::{RANGE_GAP_KB_ENV, range_gap_threshold_bytes_from_lookup};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::{
+    DEFAULT_SERVER_COALESCE_MAX_MS, DEFAULT_SERVER_COALESCE_MS, MAX_COALESCE_MAX_MS,
+    MAX_COALESCE_MS, RANGE_COALESCE_MAX_MS_ENV, RANGE_COALESCE_MS_ENV,
+};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_io::{
     CogSourceVersion, EvictTarget, InvalidationDelta, SampledCandidates, SyncMap,
     UPSTREAM_PERMIT_WAIT_US_BOUNDS, UpstreamPermitTimeoutPhase, UpstreamPermitWaitOutcome,
     UpstreamWaitObserver, UpstreamWaitTracker, UriFreshness, check_uri_allowed,
-    current_upstream_wait_tracker, find_forbidden_source, is_remote_uri,
+    current_upstream_wait_tracker, is_remote_uri,
     maybe_scope_upstream_wait, scope_upstream_wait, strip_file_uri_prefix, track_upstream_wait,
 };
 pub use cogzilla_io::{PinnedTailReader, ReadBudget};
@@ -259,35 +280,50 @@ pub use cogzilla_io::{
     ByteBudget, ByteStore, CoarseBlockSample, CoalescedSpan, ConditionalBytes, IoError, MaybeSend,
     MemoryByteStore, OpenedCog,
     PinPolicy, RangeResponse, RawBlockCache, ReadDecision, ReadShape, ReadSpec, RemoteValidator,
-    SingleflightBlockCache, TileByteReq, check_bytes_capped, classify_read, coalesce_ranges,
+    SingleflightBlockCache, TileByteReq, check_bytes_capped, classify_read,
     INITIAL_HEADER_FETCH_BYTES, open_cog_from_header, open_cog_with_store,
-    parse_content_range_total_str, redact_http_url, redact_urls_in_text, slice_bytes_range, slice_bytes_suffix,
-    validate_content_range_headers,
+    redact_http_url, redact_urls_in_text, slice_bytes_range, slice_bytes_suffix,
 };
-pub use cogzilla_codec::{CodecError, compress_brotli, compress_gzip, decompress_gzip_limited};
+#[doc(hidden)]
+pub use cogzilla_io::internal::{coalesce_ranges, parse_content_range_total_str, validate_content_range_headers};
+#[doc(hidden)]
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_io::internal::find_forbidden_source;
+pub use cogzilla_codec::{CodecError, compress_brotli, compress_gzip, decode_png_rgba, decompress_gzip_limited};
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::{PixelSelectionError, Selected, Selection};
+#[cfg(feature = "expr-vm")]
 pub use cogzilla_kernel::point_expr::Program as PointExprProgram;
 pub use cogzilla_kernel::{
     empty_terrain_tile_bytes, empty_tile_bytes, encode_npy_typed_f64,
     wrap_raw_f32_as_npy_with_mask,
 };
+#[cfg(feature = "vector")]
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, LuptonParams,
-    OutputFormat, PansharpenParams, ResampleMode, SpectralExpr,
+    ColorFormula, Colormap2dName, ColormapName, ColormapSpace, CustomColormap, DemAlgorithm, LuptonParams,
+    render_legend_png, UvFrame, VectorAlgorithm, DEFAULT_WIND_PNG_RANGE, compute_kinematics,
+    pack_wind_png_rgba, rotate_uv_grid_to_earth, rotate_uv_grid_to_earth_sin_cos,
+    GlyphKind, GlyphStyle, GlyphVector, SpeedUnits, render_wind_glyphs, GLYPH_SPACING_RANGE,
+    JxlIntent, OutputFormat, PansharpenParams, ResampleMode, SpectralExpr,
 };
+pub use crate::shims::{ExprProgram, GeoTiffWriteOptions};
+
+/// Whether this build encodes JPEG-XL (`jxl-encode` feature on a non-`wasm32` target).
+pub const JXL_ENCODE_ENABLED: bool = cfg!(all(feature = "jxl-encode", not(target_arch = "wasm32")));
 pub use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 pub use cogzilla_proj::{mercator_to_lonlat_deg, normalize_geographic_lon, tile_bounds_3857};
-pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
+pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, VerticalDatum, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodeMask, DecodedTile, OpennessKind,
     PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
-    datetime, hash,
+    datetime, ffi_abi, hash,
 };
 pub use cogzilla_rt::work::CancelTrigger;
 pub use cogzilla_rt::{WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, telemetry, text};
-pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, TiffError, geotiff};
+pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, TiffError};
+#[cfg(feature = "writer")]
+pub use cogzilla_tiff::geotiff;
 pub use cogzilla_tms::{
     ALL_TMS, GeoBox, TileMatrixDef, TmsDef, TmsError, auto_utm_epsg, get_tms_def_json, lookup_tms,
     lookup_tms_or_err,
@@ -299,7 +335,7 @@ pub use cogzilla_zarr::{
     ArrayMeta, ArrangedDims, CfTimeUnits, CoordValues, GroupView, IcechunkRef, OpenMode, SelectedVariable,
     ShardIndexTail, TemporalParams, TemporalSlice, VirtualChunkResolver, ZarrCaps, ZarrError,
     ZarrErrorKind, ZarrGeo, ZarrHierarchy, ZarrNode, ZarrStore, parse_sel_params,
-    read_coord_1d_values, resolve_sel_indices_values, select_variable,
+    read_coord_1d_values, resolve_sel_indices_values, select_variable, check_vector_pair,
     ZARR_MAX_CHUNKS_PER_REQUEST_ENV, ZARR_MAX_COORD_BYTES_ENV, ZARR_MAX_DECODED_WINDOW_BYTES_ENV,
     ZARR_MAX_TIMESERIES_CHUNKS_ENV,
 };
@@ -317,13 +353,13 @@ pub use cogzilla_zonal::{
 pub use crate::algorithms::{
     ALGORITHMS, AlgorithmDef, AlgorithmId, AlgorithmKind, DemDefaults, DemParams, OutputDtype,
     ParamDef, ParamDefault, ParamKind, SUPPORTED_ALGORITHMS, dem_defaults, get_algorithm_json,
-    is_supported_algorithm, lookup_algorithm, resolve_dem_algorithm,
+    is_supported_algorithm, lookup_algorithm, resolve_dem_algorithm, vector_field_algorithm,
     resolve_dem_spec,
 };
 pub use crate::auto_rescale::AutoRescaleCache;
-pub use crate::block_store::CogBlockStore;
+pub use crate::block_store::{ByteStoreBlockAdapter, CogBlockStore};
 pub use crate::buffer::{
-    BandBuffer, BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage,
+    BandBuffer, BandMeta, BandSlice, RasterBuffer, RasterMask, RasterPlanes, RasterStorage,
 };
 pub use crate::cog::TileRequest;
 pub use crate::cog_reader::CogReader;
@@ -357,10 +393,11 @@ pub use crate::mosaic::{
 };
 pub use crate::multi_cog::{MultiCogReader, cogs_share_base_grid, validate_multi_cog_grid};
 pub use crate::options::{
-    DEFAULT_COLORMAP, DEFAULT_EXPR_RESCALE, DEFAULT_JPEG_QUALITY, DEFAULT_RESAMPLE_MODE,
-    DEFAULT_RGB_RESCALE, DEFAULT_SAR_RGB_RESCALE, DEFAULT_SINGLE_BAND_RESCALE,
-    DEFAULT_WEBP_QUALITY, RenderOptions, parse_colormap, parse_output_format,
-    parse_output_format_with_quality, parse_resample_mode, parse_speckle_algorithm,
+    CANONICAL_OPTION_NAMES, CanonicalOptionSpec, DEFAULT_COLORMAP, DEFAULT_EXPR_RESCALE,
+    DEFAULT_JPEG_QUALITY, DEFAULT_RESAMPLE_MODE, DEFAULT_RGB_RESCALE, DEFAULT_SAR_RGB_RESCALE,
+    DEFAULT_SINGLE_BAND_RESCALE, DEFAULT_WEBP_QUALITY, RenderOptions, parse_colormap,
+    parse_output_format, parse_output_format_with_quality, parse_resample_mode,
+    parse_speckle_algorithm,
 };
 pub use crate::bbox::BboxRenderRequest;
 pub use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
@@ -369,6 +406,11 @@ pub use crate::plan::{
     EncodedOutput, MAX_CONTOUR_LEVELS, PointOpts, PointResult, ReadOpts, RenderPath, RenderPlan,
     RenderStyle, Target, TilerOutputFormat, VectorExtractMode,
 };
+pub use crate::custom::{
+    CustomAlgorithm, CustomAlgorithmInvocation, DynDatasetReader, ErasedDatasetReader,
+    TilerBoxFuture,
+};
+pub use cogzilla_io::{DynByteStore, ErasedByteStore};
 pub use crate::reader::{Dataset, DatasetReader, DatasetStore, encode_raster_buffer, render_via_read};
 #[cfg(feature = "zonal")]
 pub use crate::plan::{DatasetStatistics, DatasetStatsOpts};
@@ -405,3 +447,5 @@ pub use crate::zonal_ext::{
     ZoneStatsRecord, ZoneStreamOptions, compute_dataset_zone_stats,
     compute_dataset_zone_stats_with_mode, open_zone_stream, parse_crs_identifier,
 };
+
+pub mod vector_field;

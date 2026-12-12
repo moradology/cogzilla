@@ -45,8 +45,8 @@ use super::grid_plan::{
 use super::render::ZarrBandSelection;
 use super::render::{
     ZarrNonSpatialSliceParams, effective_zarr_nodata,
-    resolve_non_spatial_slices_parts,
 };
+use super::selection::{ZarrCoordCacheCtx, resolve_non_spatial_slices_with_pins_cached};
 use super::store_adapter::{ByteStoreZarrAdapter, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_url;
 #[cfg(feature = "zonal")]
@@ -288,21 +288,20 @@ pub async fn open_zarr_asset<S: ByteStore>(
         cube_vars_hint,
         require_pinned,
     } = *opts;
-    let (adapter, mut hierarchy, revision) = open_store_and_hierarchy_url(store, caches, href)
+    let (adapter, hierarchy, revision) = open_store_and_hierarchy_url(store, caches, href)
         .await
         .map_err(zarr_err_to_tiler_err)?;
-    if hierarchy.is_unlistable()
-        && let Some(var_name) = variable_hint.map(str::trim).filter(|s| !s.is_empty())
-    {
-        let mut probed = (*hierarchy).clone();
-        if probed
-            .probe_variable(&adapter, group_hint, var_name)
-            .await
-            .map_err(zarr_err_to_tiler_err)?
-        {
-            hierarchy = Arc::new(probed);
-        }
-    }
+    let hierarchy = caches
+        .ensure_variable_probed_cached(
+            (!href.is_empty()).then_some(href),
+            &revision,
+            &adapter,
+            hierarchy,
+            group_hint,
+            variable_hint,
+        )
+        .await
+        .map_err(zarr_err_to_tiler_err)?;
     let group = hierarchy
         .group(group_hint)
         .map_err(zarr_err_to_tiler_err)?;
@@ -331,36 +330,47 @@ pub async fn open_zarr_asset<S: ByteStore>(
 
     let sel_var = select_variable(&hierarchy, group_hint, effective_var.as_deref())
         .map_err(zarr_err_to_tiler_err)?;
-    let geo = caches
-        .resolve_geo_cached(&super::cache::ZarrGeoResolveParams {
-            url: Some(href),
-            revision: &revision,
-            store: &adapter,
-            group: &group,
-            group_path: group_hint,
-            variable: &sel_var.name,
-            meta: sel_var.meta,
-        })
-        .await
-        .map_err(zarr_err_to_tiler_err)?;
-
-    let pinned = if require_pinned {
-        resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
-            store: &adapter,
-            hierarchy: &hierarchy,
-            group: &group,
-            var_name: &sel_var.name,
-            rank: sel_var.meta.rank(),
-            dims: &sel_var.dims,
-            sel_params: sel,
-            bidx_0based,
-            decode_times,
-        })
-        .await
-        .map_err(zarr_err_to_tiler_err)?
-    } else {
-        Vec::new()
+    let geo_params = super::cache::ZarrGeoResolveParams {
+        url: Some(href),
+        revision: &revision,
+        store: &adapter,
+        group: &group,
+        group_path: group_hint,
+        variable: &sel_var.name,
+        meta: sel_var.meta,
     };
+    let geo_fut = caches.resolve_geo_cached(&geo_params);
+    let cache_ctx = ZarrCoordCacheCtx {
+        caches,
+        url: (!href.is_empty()).then_some(href),
+        revision: &revision,
+    };
+    let pinned_fut = async {
+        if require_pinned {
+            resolve_non_spatial_slices_with_pins_cached(
+                &ZarrNonSpatialSliceParams {
+                    store: &adapter,
+                    hierarchy: &hierarchy,
+                    group: &group,
+                    var_name: &sel_var.name,
+                    rank: sel_var.meta.rank(),
+                    dims: &sel_var.dims,
+                    sel_params: sel,
+                    bidx_0based,
+                    decode_times,
+                },
+                &[],
+                Some(cache_ctx),
+            )
+            .await
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    let (geo, pinned) =
+        futures_util::future::try_join(Box::pin(geo_fut), Box::pin(pinned_fut))
+            .await
+            .map_err(zarr_err_to_tiler_err)?;
 
     let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use cogzilla_tiler::output::array as tiler_ar;
 pub(super) type ArrayAsked = tiler_ar::ArrayAsked<ParsedQuery>;
 pub(super) use cogzilla_tiler::output::finalize::{
-    finalize_image_output, finalize_image_output_with_nodata,
+    try_finalize_image_output, try_finalize_image_output_with_nodata,
 };
 pub(super) fn array_asked(pq: &ParsedQuery, last: Option<&&str>) -> Option<ArrayAsked> {
     let folded;
@@ -48,23 +48,31 @@ async fn resolve_shown(engine: &TileEngine, asked: ArrayAsked, cogs: &[Arc<cogzi
 fn apply_asked<A: StacAssetLike>(asked: ArrayAsked, assets: &[A], expr: Option<&str>, data: Bytes) -> Bytes { tiler_ar::apply_array_asked(Some(asked), assets, expr, data, ParsedQuery::geotiff_write_options, shown_array) }
 pub(super) async fn cog_array_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, source: CogSource<'_>, data: Bytes) -> Bytes {
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else { return data; };
-    let Ok(cogs) = source.open(engine, asked.shown_nodata(|pq| pq.nodata), None, None).await else { return data; };
+    let Ok(cogs) = source.open(engine, asked.shown_nodata(|pq| pq.nodata), None, None).await else { return asked.fallback(data, ParsedQuery::geotiff_write_options); };
     apply_asked(resolve_shown(engine, asked, &cogs, None).await, &cogs, None, data)
 }
 pub(super) async fn stac_items_array_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, items: &[Arc<crate::stac::StacItem>], data: Bytes) -> Bytes {
-    let Some(asked) = asked.filter(|_| !items.is_empty() && may_be_f32_array(&data)) else { return data; };
+    let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else { return data; };
     let (pq_ref, expr, nodata) = asked.expr_and_nodata(|pq| pq.expr_raw.clone(), |pq| pq.nodata);
     let open_opts = pq_ref.stac_zarr_open_opts(nodata, true);
-    let (asked, assets, rw, sb, names_opt) = if items.len() == 1 {
-        let Ok(names) = crate::stac::select_stac_asset_names(&items[0], &pq_ref.assets, expr.as_deref()) else { return data; };
-        let Ok((names, res, rw)) = crate::stac::resolve_stac_assets_poly(engine, &items[0], &pq_ref.assets, &super::stac::helpers::stac_zarr_slot_opts(pq_ref, &names), expr.as_deref(), &open_opts).await else { return data; };
-        (asked.remap_staged_if_needed(&names), res.into_raster_assets(), rw, None, Some(names))
-    } else {
-        let Ok(plan) = crate::stac::plan_multi_epoch_stac(items, &pq_ref.asset_entries, &pq_ref.asset_bidx_by_name, expr.as_deref(), &pq_ref.bidx) else { return data; };
-        let Ok(res) = crate::stac::open_multi_epoch_assets(engine, items, &plan, &open_opts).await else { return data; };
-        let Ok((exp, sb, rw, _)) = crate::stac::finalize_multi_epoch_expr(items, &plan, res.as_polymorphic(), expr.as_deref(), pq_ref.asset_as_band) else { return data; };
-        (asked, exp, rw, sb, None)
+    let resolved = match items {
+        [] => None,
+        [item] => match crate::stac::select_stac_asset_names(item, &pq_ref.assets, expr.as_deref()) {
+            Ok(names) => crate::stac::resolve_stac_assets_poly(engine, item, &pq_ref.assets, &super::stac::helpers::stac_zarr_slot_opts(pq_ref, &names), expr.as_deref(), &open_opts)
+                .await.ok().map(|(names, res, rw)| (res.into_raster_assets(), rw, None, Some(names))),
+            Err(_) => None,
+        },
+        _ => match crate::stac::plan_multi_epoch_stac(items, &pq_ref.asset_entries, &pq_ref.asset_bidx_by_name, expr.as_deref(), &pq_ref.bidx) {
+            Ok(plan) => match crate::stac::open_multi_epoch_assets(engine, items, &plan, &open_opts).await {
+                Ok(res) => crate::stac::finalize_multi_epoch_expr(items, &plan, res.as_polymorphic(), expr.as_deref(), pq_ref.asset_as_band)
+                    .ok().map(|(exp, sb, rw, _)| (exp, rw, sb, None)),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        },
     };
+    let Some((assets, rw, sb, names_opt)) = resolved else { return asked.fallback(data, ParsedQuery::geotiff_write_options); };
+    let asked = match names_opt.as_deref() { Some(names) => asked.remap_staged_if_needed(names), None => asked };
     let asked = match asked {
         ArrayAsked::Shown(mut pq) if pq.has_percentile_rescale() && assets.iter().all(|a| a.as_cog().is_some()) => {
             let cogs: Vec<_> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
@@ -104,10 +112,24 @@ pub(super) async fn cog_tile_in_its_type(
 ) -> Result<(Bytes, &'static str, Option<String>), TilerError> {
     tiler_ar::tile_in_its_type(rendered, |data| cog_array_in_its_type(engine, asked, source, data)).await
 }
-pub(super) async fn stac_tile_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, source: StacSource, rendered: impl std::future::Future<Output = Result<(Bytes, &'static str, Option<String>), TilerError>>) -> Result<(Bytes, &'static str, Option<String>), TilerError> { tiler_ar::tile_in_its_type(rendered, |d| async move { if asked.is_none() || !may_be_f32_array(&d) { return d; } match source.load_epochs(engine).await { Ok(items) => stac_items_array_in_its_type(engine, asked, &items, d).await, Err(_) => d } }).await }
+pub(super) async fn stac_source_array_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, source: &StacSource, data: Bytes) -> Bytes {
+    let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else { return data; };
+    match source.load_epochs(engine).await {
+        Ok(items) => stac_items_array_in_its_type(engine, Some(asked), &items, data).await,
+        Err(_) => asked.fallback(data, ParsedQuery::geotiff_write_options),
+    }
+}
+pub(super) async fn stac_tile_in_its_type(
+    engine: &TileEngine, asked: Option<ArrayAsked>, source: StacSource,
+    rendered: impl std::future::Future<Output = Result<(Bytes, &'static str, Option<String>), TilerError>>,
+) -> Result<(Bytes, &'static str, Option<String>), TilerError> {
+    tiler_ar::tile_in_its_type(rendered, |data| async move { stac_source_array_in_its_type(engine, asked, &source, data).await }).await
+}
 pub(super) fn geotiff_stage_options(pq: &ParsedQuery, fmt: OutputFormat, ct: &str, will_retype: bool) -> GeoTiffWriteOptions { cogzilla_tiler::output::finalize::geotiff_stage_options(pq.geotiff_write_options(), fmt, ct, will_retype) }
 pub(super) fn attach_x_assets<B>(resp: &mut Response<B>, assets: &[String]) { attach_redacted(resp, "x-assets", assets); }
 #[cfg(test)]
 pub(super) fn attach_x_failed_assets<B>(resp: &mut Response<B>, failed: &[String]) { attach_redacted(resp, "x-failed-assets", failed); }
 fn attach_redacted<B>(resp: &mut Response<B>, name: &'static str, items: &[String]) { if resp.status().is_success() && let Some(j) = crate::api::format_redacted_asset_header(items) && let Ok(hv) = hyper::header::HeaderValue::from_str(&j) { resp.headers_mut().insert(name, hv); } }
 
+#[cfg(test)]
+mod tests;

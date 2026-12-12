@@ -374,6 +374,7 @@ fn sample_mode_covers_nonfinite_nearest_bilinear_partial_nan_cubic_widened_and_c
     assert!((sampler_c.sample(&src_c, 0.0, 0.0) - 5.0).abs() < 1e-5);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn dem_dxy_and_dem_math_refs_cache_and_scale_correctly() {
     let cmap = BboxCoordMap::Separable {
@@ -501,6 +502,7 @@ fn sample_continuous_alpha_detects_binary_vs_intermediate_alpha() {
     assert!((alpha_sep[1] - 127.5).abs() < 1e-3);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn eval_expr_spectral_dem_complex_speckle_and_pansharpen_planes() {
     // 8x8 tilted elevation ramp z(x,y) = 10*x + 20*y (large enough that halo=2 around [3,4] stays inbounds)
@@ -954,4 +956,106 @@ fn nearest_grid_bit_identical_across_dtypes_seams_missing_blocks_scale_override_
     let r_m = s_m.band_refs(1);
     let src_m = s_m.make_src(&r_m);
     assert!(s_m.plane_of(&src_m).is_none());
+}
+
+#[test]
+fn widened_separable_matches_general_bbox_read_for_bilinear_and_cubic() {
+    // 16x16 smooth + steep surface with an interior NaN pixel so nodata-weight renorm is tested.
+    let (sw, sh) = (16usize, 16usize);
+    let mut vals = Vec::with_capacity(sw * sh);
+    for y in 0..sh {
+        for x in 0..sw {
+            let v = (x as f32) * 3.25 + (y as f32) * 7.5 + ((x * y) as f32 * 0.25).sin() * 20.0;
+            vals.push(v);
+        }
+    }
+    vals[7 * sw + 8] = f32::NAN;
+    let tile = Arc::new(DecodedTile {
+        bands: vec![make_f32_band(sw as u32, sh as u32, &vals)],
+    });
+    let tiles = vec![vec![Some(tile)]];
+
+    let u_cols = vec![1.25f32, 3.7, 6.4, 8.1, 11.3, 13.8];
+    let v_rows = vec![1.5f32, 4.2, 7.1, 10.6, 13.4];
+    let (ow, oh) = (u_cols.len(), v_rows.len());
+    let sep_cmap = BboxCoordMap::Separable {
+        u_cols: u_cols.clone(),
+        v_rows: v_rows.clone(),
+    };
+    let mut u_map = Vec::with_capacity(ow * oh);
+    let mut v_map = Vec::with_capacity(ow * oh);
+    for &v in &v_rows {
+        for &u in &u_cols {
+            u_map.push(u);
+            v_map.push(v);
+        }
+    }
+    let exact_cmap = BboxCoordMap::Exact2D { u_map, v_map };
+
+    for mode in [ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::Lanczos] {
+        for (widen, sx, sy) in [(false, 1.0f32, 1.0f32), (true, 2.5f32, 2.25f32)] {
+            let mut p_sep = default_params(ow, oh, sw as u32, sh as u32, &sep_cmap, &tiles);
+            p_sep.resample = mode;
+            p_sep.widen_kernel = widen;
+            p_sep.footprint_sx = sx;
+            p_sep.footprint_sy = sy;
+            let s_sep = BboxSampler::new(p_sep);
+            let r_sep = s_sep.band_refs(1);
+            let src_sep = s_sep.make_src(&r_sep);
+
+            let mut p_gen = default_params(ow, oh, sw as u32, sh as u32, &exact_cmap, &tiles);
+            p_gen.resample = mode;
+            p_gen.widen_kernel = widen;
+            p_gen.footprint_sx = sx;
+            p_gen.footprint_sy = sy;
+            let s_gen = BboxSampler::new(p_gen);
+            let r_gen = s_gen.band_refs(1);
+            let src_gen = s_gen.make_src(&r_gen);
+
+            let plane = s_sep.plane_of(&src_sep);
+            if widen || mode != ResampleMode::Cubic {
+                assert!(
+                    plane.is_some(),
+                    "separable {mode:?} widen={widen} should produce cached plane"
+                );
+            }
+            assert!(
+                s_gen.plane_of(&src_gen).is_none(),
+                "general Exact2D path must not use separable plane cache"
+            );
+
+            for (py, &v) in v_rows.iter().enumerate() {
+                for (px, &u) in u_cols.iter().enumerate() {
+                    let idx = py * ow + px;
+                    let expected = s_gen.sample(&src_gen, u, v);
+                    let got_sample = s_sep.sample(&src_sep, u, v);
+                    if expected.is_nan() {
+                        assert!(
+                            got_sample.is_nan(),
+                            "NaN mismatch (sample) mode={mode:?} widen={widen} ({px},{py})"
+                        );
+                    } else {
+                        assert!(
+                            (got_sample - expected).abs() < 1e-4,
+                            "sample mismatch mode={mode:?} widen={widen} ({px},{py}): sep={got_sample} gen={expected}"
+                        );
+                    }
+                    if let Some(ref p) = plane {
+                        let got_plane = p[idx];
+                        if expected.is_nan() {
+                            assert!(
+                                got_plane.is_nan(),
+                                "NaN mismatch (plane) mode={mode:?} widen={widen} ({px},{py})"
+                            );
+                        } else {
+                            assert!(
+                                (got_plane - expected).abs() < 1e-4,
+                                "plane mismatch mode={mode:?} widen={widen} ({px},{py}): plane={got_plane} gen={expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

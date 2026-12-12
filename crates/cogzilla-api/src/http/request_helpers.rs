@@ -71,9 +71,13 @@ pub(super) fn resolve_custom_lut_opt(
     cog: Option<&cogzilla_tiler::OpenedCog>,
     bands: &RenderStyle,
 ) -> Result<Option<CustomColormap>, TilerError> {
+    if let Some(ref registered) = pq.registered_colormap {
+        return Ok(Some(registered.clone().with_space(pq.colormap_space)));
+    }
     cogzilla_tiler::plan::dims::resolve_custom_lut(
         pq.custom_colormap_json.as_deref(), !pq.rescale.is_empty(), pq.colormap_type_linear, pq.colormap_explicit, cog, bands,
     )
+    .map(|c| c.map(|c| c.with_space(pq.colormap_space)))
 }
 
 pub(super) fn resolve_custom_lut(
@@ -90,7 +94,7 @@ pub(super) fn has_embedded_palette(
     bands: &RenderStyle,
 ) -> bool {
     cogzilla_tiler::plan::dims::has_embedded_palette(
-        pq.custom_colormap_json.is_some(), pq.colormap_explicit, !pq.rescale.is_empty(), cog, bands,
+        pq.custom_colormap_json.is_some() || pq.registered_colormap.is_some(), pq.colormap_explicit, !pq.rescale.is_empty(), cog, bands,
     )
 }
 
@@ -592,7 +596,10 @@ pub(super) async fn open_first_mosaic_cog(
     let mut last_err: Option<TilerError> = None;
     for u in urls.iter().take(16) {
         match engine.store.open_uri(u).await {
-            Ok(c) => return Ok(c),
+            Ok(c) => {
+                prepare_grids(engine, std::slice::from_ref(&c)).await;
+                return Ok(c);
+            }
             Err(e) if e.is_fatal() => return Err(TilerError::Io(e)),
             Err(e) => last_err = Some(crate::engine::asset_fetch_error(u, e)),
         }
@@ -612,8 +619,12 @@ impl CogSource<'_> {
     ) -> Result<Vec<Arc<cogzilla_tiler::OpenedCog>>, TilerError> {
         match self {
             Self::Urls(urls) => open_query_urls_exact(engine, urls, nodata, nodata_i64, nodata_u64).await,
-            Self::Registered(scene) => Ok(scene.iter()
-                .map(|cog| engine.store.with_nodata_exact(cog, nodata, nodata_i64, nodata_u64)).collect()),
+            Self::Registered(scene) => {
+                let cogs: Vec<_> = scene.iter()
+                    .map(|cog| engine.store.with_nodata_exact(cog, nodata, nodata_i64, nodata_u64)).collect();
+                prepare_grids(engine, &cogs).await;
+                Ok(cogs)
+            }
         }
     }
 }
@@ -641,7 +652,9 @@ pub(super) async fn open_query_urls_exact(
     }
     if urls.len() == 1 {
         let cog = engine.store.open_uri(&urls[0]).await?;
-        return Ok(vec![engine.store.with_nodata_exact(&cog, nodata, nodata_i64, nodata_u64)]);
+        let cogs = vec![engine.store.with_nodata_exact(&cog, nodata, nodata_i64, nodata_u64)];
+        prepare_grids(engine, &cogs).await;
+        return Ok(cogs);
     }
     let mut js = tokio::task::JoinSet::new();
     let tracker = cogzilla_tiler::current_upstream_wait_tracker();
@@ -661,7 +674,7 @@ pub(super) async fn open_query_urls_exact(
         })??;
         slots[idx] = Some(cog);
     }
-    slots
+    let cogs = slots
         .into_iter()
         .map(|s| {
             let cog = s.ok_or_else(|| {
@@ -669,7 +682,17 @@ pub(super) async fn open_query_urls_exact(
             })?;
             Ok(engine.store.with_nodata_exact(&cog, nodata, nodata_i64, nodata_u64))
         })
-        .collect()
+        .collect::<Result<Vec<_>, TilerError>>()?;
+    prepare_grids(engine, &cogs).await;
+    Ok(cogs)
+}
+
+/// Fetch the network datum grid windows `cogs` need before their CRS is built (#789): the
+/// HTTP routes open COGs through the store directly, bypassing `TilerContext::open_cog`.
+pub(super) async fn prepare_grids(engine: &TileEngine, cogs: &[Arc<cogzilla_tiler::OpenedCog>]) {
+    for cog in cogs {
+        engine.tiler.prepare_grids(cog).await;
+    }
 }
 
 /// Validate freshness of cached source URIs plus any optional `?dem_url=` before a

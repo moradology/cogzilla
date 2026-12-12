@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const DEFAULT_MAX_OPEN_URIS: usize = 4096;
-/// Default remote cache revalidation TTL in seconds (`COGZILLA_CACHE_TTL_SECS`).
+/// Default remote cache revalidation TTL in seconds.
 const DEFAULT_REMOTE_CACHE_TTL_SECS: u64 = 5;
 
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
@@ -81,7 +81,7 @@ pub(super) fn load_custom_ca_certs_from_paths(
     (certs, warnings)
 }
 
-fn load_custom_ca_certs_from_env() -> Vec<reqwest::Certificate> {
+pub(crate) fn load_custom_ca_certs_from_env() -> Vec<reqwest::Certificate> {
     let paths = custom_ca_bundle_paths_from(|var| std::env::var(var).ok());
     let (certs, warnings) = load_custom_ca_certs_from_paths(&paths);
     for warning in warnings {
@@ -90,7 +90,7 @@ fn load_custom_ca_certs_from_env() -> Vec<reqwest::Certificate> {
     certs
 }
 
-pub(super) fn apply_custom_ca_certs(
+pub(crate) fn apply_custom_ca_certs(
     mut builder: reqwest::ClientBuilder,
     certs: &[reqwest::Certificate],
 ) -> reqwest::ClientBuilder {
@@ -102,7 +102,7 @@ pub(super) fn apply_custom_ca_certs(
 
 /// Build default outbound HTTP headers from standard GDAL environment variables:
 /// `GDAL_HTTP_BEARER`, `GDAL_HTTP_USERPWD`, `GDAL_HTTP_HEADERS`, and `GDAL_HTTP_HEADER_FILE`.
-/// Only attached when `COGZILLA_ALLOWED_URL_PREFIXES` is explicitly set so credentials can
+/// Only attached when an explicit prefix allowlist is configured so credentials can
 /// never be exfiltrated to arbitrary attacker-controlled origins via SSRF.
 fn build_gdal_http_headers(allowlist: &crate::allowlist::UrlAllowlist) -> reqwest::header::HeaderMap {
     use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
@@ -169,9 +169,8 @@ const DEFAULT_BUILDER_CACHE_MB: usize = 256;
 /// - `cache_mb`: `256` MiB decoded L1 block cache
 /// - `raw_cache_mb`: half of `cache_mb` (compressed L1 raw-block cache)
 /// - `disk_cache`: disabled (`None`)
-/// - `allowlist`: inherited from `COGZILLA_ALLOWED_URL_PREFIXES`
+/// - `allowlist`: loaded by [`crate::UrlAllowlist::from_env`]
 /// - `range_coalescing`: enabled (`true`)
-#[derive(Debug, Clone)]
 pub struct CogStoreBuilder {
     cache_bytes: usize,
     raw_cache_bytes: Option<usize>,
@@ -181,6 +180,45 @@ pub struct CogStoreBuilder {
     custom_ca_pems: Vec<Vec<u8>>,
     upstream_limiter: Option<Arc<OriginLimiterPool>>,
     working_mem: Option<Arc<cogzilla_rt::WorkingMemoryBudget>>,
+    scheme_stores: Vec<(String, Arc<dyn crate::erased::ErasedByteStore>)>,
+    fallback_store: Option<Arc<dyn crate::erased::ErasedByteStore>>,
+}
+
+impl std::fmt::Debug for CogStoreBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CogStoreBuilder")
+            .field("cache_bytes", &self.cache_bytes)
+            .field("raw_cache_bytes", &self.raw_cache_bytes)
+            .field("disk_cache", &self.disk_cache.is_some())
+            .field("allowlist", &self.allowlist)
+            .field("range_coalescing", &self.range_coalescing)
+            .field("custom_ca_pems", &self.custom_ca_pems.len())
+            .field("upstream_limiter", &self.upstream_limiter.is_some())
+            .field("working_mem", &self.working_mem.is_some())
+            .field(
+                "scheme_stores",
+                &self.scheme_stores.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(),
+            )
+            .field("fallback_store", &self.fallback_store.is_some())
+            .finish()
+    }
+}
+
+impl Clone for CogStoreBuilder {
+    fn clone(&self) -> Self {
+        Self {
+            cache_bytes: self.cache_bytes,
+            raw_cache_bytes: self.raw_cache_bytes,
+            disk_cache: self.disk_cache.clone(),
+            allowlist: self.allowlist.clone(),
+            range_coalescing: self.range_coalescing,
+            custom_ca_pems: self.custom_ca_pems.clone(),
+            upstream_limiter: self.upstream_limiter.clone(),
+            working_mem: self.working_mem.clone(),
+            scheme_stores: self.scheme_stores.clone(),
+            fallback_store: self.fallback_store.clone(),
+        }
+    }
 }
 
 impl Default for CogStoreBuilder {
@@ -201,6 +239,8 @@ impl CogStoreBuilder {
             custom_ca_pems: Vec::new(),
             upstream_limiter: None,
             working_mem: None,
+            scheme_stores: Vec::new(),
+            fallback_store: None,
         }
     }
 
@@ -256,6 +296,38 @@ impl CogStoreBuilder {
         self
     }
 
+    /// Register a custom [`crate::ByteStore`] for a URI scheme (e.g. `"mem"` or `"mycorp"`).
+    ///
+    /// URIs matching `<scheme>://...` are routed through `store` while inheriting this
+    /// `CogStore`'s allowlist, singleflight L1 decoded/raw block cache, coalescer, and disk cache.
+    /// Invalid scheme names are rejected with [`IoError::InvalidUri`].
+    pub fn register_scheme_store<S: crate::byte_store::ByteStore>(
+        self,
+        scheme: &str,
+        store: S,
+    ) -> Result<Self, IoError> {
+        self.register_erased_scheme_store(scheme, Arc::new(store))
+    }
+
+    /// Register an already-erased [`crate::ErasedByteStore`] for a URI scheme.
+    pub fn register_erased_scheme_store(
+        mut self,
+        scheme: &str,
+        store: Arc<dyn crate::erased::ErasedByteStore>,
+    ) -> Result<Self, IoError> {
+        let normalized = super::registry::normalize_custom_scheme(scheme)?;
+        self.scheme_stores.push((normalized, store));
+        Ok(self)
+    }
+
+    /// Route all URIs not matched by a registered scheme store through `store` while still
+    /// enforcing this [`CogStore`]'s [`crate::UrlAllowlist`], L1 decoded/raw block caches,
+    /// coalescer, and optional disk cache.
+    pub fn fallback_store<S: crate::byte_store::ByteStore>(mut self, store: S) -> Self {
+        self.fallback_store = Some(Arc::new(store));
+        self
+    }
+
     /// Construct the [`CogStore`] with the configured options.
     pub fn build(self) -> CogStore {
         let mut store = if let Some(pool) = self.upstream_limiter {
@@ -287,6 +359,14 @@ impl CogStoreBuilder {
                 }
             }
         }
+        if let Some(fb) = self.fallback_store
+            && let Some(inner) = Arc::get_mut(&mut store.inner)
+        {
+            inner.fallback_store = Some(fb);
+        }
+        for (scheme, scheme_store) in self.scheme_stores {
+            store.inner.scheme_stores.insert(scheme, scheme_store);
+        }
         store
     }
 }
@@ -295,6 +375,18 @@ impl CogStore {
     /// Return a [`CogStoreBuilder`] for configuring a store with named options.
     pub fn builder() -> CogStoreBuilder {
         CogStoreBuilder::new()
+    }
+
+    /// Convenience one-liner wrapping any [`crate::ByteStore`] (e.g. [`crate::MemoryByteStore`]
+    /// or a `#2721` middleware stack) as this store's catch-all backend with `cache_max_bytes`
+    /// of L1 decoded block cache while preserving [`crate::UrlAllowlist::from_env`].
+    pub fn from_byte_store<S: crate::byte_store::ByteStore>(
+        store: S,
+        cache_max_bytes: usize,
+    ) -> Self {
+        let mut builder = CogStoreBuilder::new().fallback_store(store);
+        builder.cache_bytes = cache_max_bytes;
+        builder.build()
     }
 }
 
@@ -373,12 +465,12 @@ impl CogStore {
         &self.inner.azure_token_cache
     }
 
-    /// Configured maximum number of cached open URIs (`COGZILLA_MAX_OPEN_URIS`, default 4096).
+    /// Configured maximum number of cached open URIs (default 4096).
     pub fn max_open_uris(&self) -> usize {
         self.inner.uri_budget.limit() as usize
     }
 
-    /// Configured remote cache revalidation TTL (`COGZILLA_CACHE_TTL_SECS`, default 5s).
+    /// Configured remote cache revalidation TTL (default 5s).
     pub fn remote_cache_ttl(&self) -> Duration {
         self.remote_cache_ttl
     }
@@ -429,6 +521,7 @@ impl CogStore {
             _ => Duration::from_secs(DEFAULT_REMOTE_CACHE_TTL_SECS),
         };
         let (cache, raw_cache) = SingleflightBlockCache::linked_pair(cache_max_bytes);
+        let invalidation_epoch = Arc::new(AtomicU64::new(0));
         Self {
             inner: Arc::new(CogStoreInner {
                 store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
@@ -441,14 +534,19 @@ impl CogStore {
                 dynamic_creds: Arc::new(crate::s3::DynamicCredsCache::default()),
                 gcs_token_cache: Arc::new(crate::cloud::GcsTokenCache::default()),
                 azure_token_cache: Arc::new(crate::cloud::AzureTokenCache::default()),
+                scheme_stores: DashMap::with_hasher(ahash::RandomState::new()),
+                fallback_store: None,
             }),
             cache,
             raw_cache,
             disk_cache: None,
-            range_coalescer: Arc::new(crate::coalescer::RemoteRangeCoalescer::from_env(
-                range_gap_threshold_bytes(),
-                MAX_COALESCED_SPAN,
-            )),
+            range_coalescer: Arc::new(
+                crate::coalescer::RemoteRangeCoalescer::from_env(
+                    range_gap_threshold_bytes(),
+                    MAX_COALESCED_SPAN,
+                )
+                .with_invalidation_epoch(invalidation_epoch.clone()),
+            ),
             upstream_limiter,
             heavy_cpu_sem: Arc::new(tokio::sync::Semaphore::new(heavy_permits)),
             working_mem: Arc::new(cogzilla_rt::WorkingMemoryBudget::unlimited()),
@@ -464,7 +562,7 @@ impl CogStore {
             gcs_cfg: None,
             metrics: Arc::new(IoMetrics::default()),
             remote_cache_ttl,
-            invalidation_epoch: Arc::new(AtomicU64::new(0)),
+            invalidation_epoch,
             invalidation_log: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         }
     }
@@ -566,22 +664,38 @@ impl CogStore {
 
     /// Disable cross-request remote range coalescing (useful in tests that assert exact per-block
     /// upstream request counts against `AimdLimiter`).
-    pub fn without_range_coalescing(mut self) -> Self {
-        self.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
-            Duration::ZERO,
-            range_gap_threshold_bytes(),
-            MAX_COALESCED_SPAN,
-        ));
+    pub fn without_range_coalescing(self) -> Self {
+        self.with_adaptive_range_coalescing(Duration::ZERO, Duration::ZERO)
+    }
+
+    /// Configure adaptive cross-request remote range coalescing (`Duration::ZERO` disables cleanly).
+    pub fn with_adaptive_range_coalescing(
+        mut self,
+        window: Duration,
+        max_window: Duration,
+    ) -> Self {
+        self.range_coalescer = Arc::new(
+            crate::coalescer::RemoteRangeCoalescer::new_adaptive(
+                window,
+                max_window,
+                range_gap_threshold_bytes(),
+                MAX_COALESCED_SPAN,
+            )
+            .with_invalidation_epoch(self.invalidation_epoch.clone()),
+        );
         self
     }
 
     #[cfg(test)]
     pub(crate) fn with_range_coalesce_window(mut self, window: Duration) -> Self {
-        self.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
-            window,
-            range_gap_threshold_bytes(),
-            MAX_COALESCED_SPAN,
-        ));
+        self.range_coalescer = Arc::new(
+            crate::coalescer::RemoteRangeCoalescer::new(
+                window,
+                range_gap_threshold_bytes(),
+                MAX_COALESCED_SPAN,
+            )
+            .with_invalidation_epoch(self.invalidation_epoch.clone()),
+        );
         self
     }
 

@@ -58,8 +58,8 @@ enum Commands {
         /// Optional CQL2 filter expression
         #[arg(long)]
         filter: Option<String>,
-        /// Patch width/height in pixels
-        #[arg(long, default_value_t = 256)]
+        /// Patch width/height in pixels (canonical alias: `--tile-size`)
+        #[arg(long, default_value_t = 256, alias = "tile-size")]
         patch_size: u32,
         /// Target pixel resolution in CRS units (meters for UTM)
         #[arg(long, default_value_t = 10.0)]
@@ -76,8 +76,8 @@ enum Commands {
         /// Minimum positive label fraction in [0.0, 1.0]
         #[arg(long)]
         min_positive_fraction: Option<f64>,
-        /// Optional cap on emitted patches
-        #[arg(long)]
+        /// Optional cap on emitted patches (canonical alias: `--scan-limit`)
+        #[arg(long, alias = "scan-limit")]
         max_patches: Option<usize>,
         /// Deterministic SplitMix64 PRNG seed
         #[arg(long, default_value_t = 42)]
@@ -178,8 +178,8 @@ enum Commands {
         /// Optional vector labels URI
         #[arg(long)]
         labels: Option<String>,
-        /// Optional maximum number of patches to sample
-        #[arg(long)]
+        /// Optional maximum number of patches to sample (canonical alias: `--scan-limit`)
+        #[arg(long, alias = "scan-limit")]
         max_patches: Option<usize>,
         /// Deterministic PRNG seed
         #[arg(long, default_value_t = 42)]
@@ -212,10 +212,10 @@ enum Commands {
         #[arg(long, default_value_t = 256)]
         tile_size: u32,
         /// Optional explicit nodata fill value
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         nodata: Option<f32>,
-        /// Optional isoband increment (uses march_isobands for vector output)
-        #[arg(long)]
+        /// Optional isoband increment (uses march_isobands for vector output; aliases: `--increment`, `--interval`)
+        #[arg(long, aliases = ["increment", "interval"])]
         isobands: Option<f32>,
         /// Optional discrete class ID to omit when polygonizing (e.g. 0)
         #[arg(long)]

@@ -7,9 +7,12 @@ use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
+#[cfg(feature = "writer")]
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+#[cfg(feature = "expr-vm")]
+use cogzilla_kernel::ExprProgram;
 use cogzilla_kernel::{
-    ColormapName, DemAlgorithm, ExprProgram, OpennessKind, OutputFormat, ResampleMode,
+    ColormapName, DemAlgorithm, OpennessKind, OutputFormat, ResampleMode,
     SpeckleAlgorithm,
 };
 use cogzilla_proj::CrsModel;
@@ -91,6 +94,7 @@ fn raster_planes_zero_copy_f16_and_complex_contracts() {
     assert!((c64_planes.band_to_f32(0, 16).unwrap()[0] - 13.0).abs() < 1e-5);
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn cog_reader_focal_expr_halo_read() {
     let store = MemoryByteStore::new();
@@ -114,7 +118,7 @@ async fn cog_reader_focal_expr_halo_read() {
     assert!(slice.iter().all(|v| v.is_finite()));
 }
 
-#[cfg(feature = "zonal")]
+#[cfg(all(feature = "zonal", feature = "writer"))]
 #[tokio::test]
 async fn cog_reader_render_formats_dem_sar_vector_point_and_typed_stats() {
     let store = MemoryByteStore::new();

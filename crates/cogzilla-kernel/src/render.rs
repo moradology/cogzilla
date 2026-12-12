@@ -8,8 +8,8 @@ pub use cogzilla_raster::coord_scale::{exact_coord_scale, grid_coord_scale, sepa
 use crate::colormap::{ColormapLut, ColormapName};
 use crate::jpeg_fast::{empty_black_jpeg, encode_jpeg_rgb, encode_jpeg_rgba};
 use crate::png_fast::{
-    empty_transparent_png, encode_filtered_png, filter_sub_ga_row,
-    filter_sub_rgb_row, filter_sub_rgba_row, filter_sub_u8_row,
+    empty_transparent_png, encode_filtered_png_from_scratch, filter_sub_ga_row,
+    filter_sub_rgb_row, filter_sub_rgba_row, filter_sub_u8_row, prepare_png_scratch,
 };
 
 #[inline]
@@ -39,8 +39,11 @@ mod rgb;
 mod scalar_color;
 mod single_band;
 mod speckle;
+mod viewshed;
 mod stencil;
 mod support;
+mod vector_field;
+mod wind_glyph;
 mod widened;
 
 pub use stencil::{checked_bilinear, checked_cubic};
@@ -73,6 +76,10 @@ pub use self::pansharpen::{
     PansharpenMethod, PansharpenParams, lowpass_pan_box_into, pansharpen_hpm_strip,
     pansharpen_pixel, pansharpen_scanline,
 };
+pub use self::viewshed::{
+    VIEWSHED_NODATA, VIEWSHED_OCCLUDED, VIEWSHED_VISIBLE, ViewshedError, ViewshedParams,
+    compute_viewshed,
+};
 pub use self::speckle::{
     SpeckleAlgorithm, apply_speckle_post_planes, render_speckle_tile, speckle_filter_plane,
     speckle_filter_plane_f64_cropped, speckle_filter_plane_into, speckle_filter_unpadded,
@@ -90,7 +97,16 @@ use self::widened::{
 };
 pub use self::rgb::{LuptonParams, lupton_rgb_f32, lupton_rgb_u8, render_lupton_rgb, render_rgb_bands};
 pub use self::scalar_color::{ScalarColorizer, colorize_f32_plane_rgba, formula_levels, rescale_byte};
-pub use self::single_band::render_single_band;
+pub use self::single_band::{render_single_band, sample_bands_into, sample_single_band_into};
+pub use self::vector_field::{
+    DEFAULT_WIND_PNG_RANGE, EARTH_RADIUS_M, UvFrame, VectorAlgorithm, compute_kinematics, pack_wind_png_rgba,
+    rotate_uv_grid_to_earth, rotate_uv_grid_to_earth_sin_cos,
+};
+pub use self::wind_glyph::{
+    BarbShape, DEFAULT_GLYPH_LINE_WIDTH, DEFAULT_GLYPH_SPACING, DEFAULT_QUIVER_SCALE, GLYPH_SPACING_RANGE,
+    GlyphKind, GlyphStyle, GlyphVector, KNOTS_PER_MPS, MAX_BARB_KNOTS, MIN_GLYPH_HALO, SpeedUnits, barb_shape,
+    barb_staff_bearing_deg, quiver_bearing_deg, render_wind_glyphs,
+};
 pub use self::widened::{
     WidenedSampler, gdal_kernel_scale, kernel_widens, plan_widened_scale,
     sample_f64_kernel_widened, sample_kernel_widened, separable_axes, widened_kernel_radius,
@@ -99,8 +115,10 @@ pub use self::widened::{
 use self::expr::{render_eval_fn, render_plane_single};
 pub use self::expr::{
     render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3, render_bandmath4,
-    render_expr_vm, render_sar_rgb,
+    render_sar_rgb,
 };
+#[cfg(feature = "expr-vm")]
+pub use self::expr::render_expr_vm;
 
 /// A palette for a colour-mapped tile that may have empty pixels, and the colour-map entry
 /// that gives up its index (see `ColormapLut::nodata_plte`; `nodata_index` places a byte value).
@@ -186,6 +204,15 @@ impl std::str::FromStr for ResampleMode {
     }
 }
 
+/// What a `.jxl` request may become, decided once when the format is parsed or negotiated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JxlIntent {
+    /// Explicit lossless `.jxl`: unstyled non-`uint8` data is served as bit-exact scientific JXL.
+    Scientific,
+    /// `Accept`-negotiated or lossy `quality=`: always 8-bit visual RGB(A).
+    Visual,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OutputFormat {
     Png,
@@ -193,6 +220,16 @@ pub enum OutputFormat {
     Webp { quality: Option<f32> },
     /// JPEG (lossy quality `1..=100`, default `85`).
     Jpeg { quality: u8 },
+    /// AVIF (AV1 still image; `quality` `1..=100`, default `65`; rav1e `speed` `1..=10`,
+    /// default `8`). Encodes only with the `avif-encode` feature.
+    Avif { quality: u8, speed: u8 },
+    /// JPEG-XL (`image/jxl`; `lossless: true` or near-lossless `quality` `1.0..=100.0`).
+    /// Encodes only with the `jxl-encode` feature on non-`wasm32` targets.
+    Jxl {
+        quality: Option<f32>,
+        lossless: bool,
+        intent: JxlIntent,
+    },
     RawF32,
     /// Raw CHW little-endian `f64` array (`8` bytes/sample), used for unstyled wide-dtype GeoTIFFs.
     RawF64,
@@ -205,11 +242,41 @@ pub enum OutputFormat {
 }
 
 impl OutputFormat {
+    /// JPEG-XL output; lossless requests ask for scientific output, lossy ones stay visual.
+    pub const fn jxl(quality: Option<f32>, lossless: bool) -> Self {
+        Self::Jxl {
+            quality,
+            lossless,
+            intent: if lossless {
+                JxlIntent::Scientific
+            } else {
+                JxlIntent::Visual
+            },
+        }
+    }
+
+    /// Restrict a JPEG-XL format to visual output (used for `Accept`-negotiated responses).
+    #[must_use]
+    pub const fn visual_jxl(self) -> Self {
+        match self {
+            Self::Jxl {
+                quality, lossless, ..
+            } => Self::Jxl {
+                quality,
+                lossless,
+                intent: JxlIntent::Visual,
+            },
+            other => other,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Png => "png",
             Self::Webp { .. } => "webp",
             Self::Jpeg { .. } => "jpeg",
+            Self::Avif { .. } => "avif",
+            Self::Jxl { .. } => "jxl",
             Self::RawF32 => "raw_f32",
             Self::RawF64 => "raw_f64",
             Self::Npy => "npy",
@@ -233,13 +300,20 @@ impl std::str::FromStr for OutputFormat {
             "png" => Ok(Self::Png),
             "webp" => Ok(Self::Webp { quality: Some(82.0) }),
             "jpeg" | "jpg" => Ok(Self::Jpeg { quality: 85 }),
+            #[cfg(feature = "avif-encode")]
+            "avif" => Ok(Self::Avif {
+                quality: crate::avif::DEFAULT_AVIF_QUALITY,
+                speed: crate::avif::DEFAULT_AVIF_SPEED,
+            }),
+            #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+            "jxl" => Ok(Self::jxl(None, true)),
             "raw_f32" => Ok(Self::RawF32),
             "raw_f64" => Ok(Self::RawF64),
             "npy" => Ok(Self::Npy),
             "npy_f64" => Ok(Self::NpyF64),
             "raw_rgba" => Ok(Self::RawRgba),
             _ => Err(cogzilla_raster::ParseEnumError(format!(
-                "unknown output format '{s}' (expected one of: png, webp, jpeg, raw_f32, raw_f64, npy, npy_f64, raw_rgba)"
+                "unknown output format '{s}' (expected one of: png, webp, jpeg, avif, jxl, raw_f32, raw_f64, npy, npy_f64, raw_rgba)"
             ))),
         }
     }
@@ -918,15 +992,17 @@ fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f
             }
         }
     }
-    let Some(p) = stencil::PointStencil::for_band(src, u, v) else { return f32::NAN };
-    if p.x >= 0 && p.y >= 0 && p.x + 1 < i64::from(src.ifd_w()) && p.y + 1 < i64::from(src.ifd_h())
-        && src.nodata_override().is_none() && src.scale_offset().is_none()
+    let Some(p) = stencil::BandStencil::for_band(src, u, v) else { return f32::NAN };
+    if (p.x as u32) < (src.ifd_w().saturating_sub(1).max(0) as u32)
+        && (p.y as u32) < (src.ifd_h().saturating_sub(1).max(0) as u32)
+        && src.nodata_override().is_none()
+        && src.scale_offset().is_none()
     {
         let (a, b, c, d) = src.sample_quad_inbounds(p.x as u32, p.y as u32);
         let quad = [[a, b], [c, d]];
         p.bilinear(|x, y| quad[(y - p.y) as usize][(x - p.x) as usize])
     } else {
-        p.bilinear(|x, y| src.sample_checked(x as i32, y as i32))
+        p.bilinear(|x, y| src.sample_checked(x, y))
     }
 }
 
@@ -956,7 +1032,12 @@ pub use cogzilla_raster::nearest_index_f64;
 
 #[inline(always)]
 fn nearest_block_index(x: f32, origin: u32, max: i32) -> usize {
-    (nearest_index(x) as i64 - i64::from(origin)).clamp(0, i64::from(max)) as usize
+    let idx = nearest_index(x);
+    if idx <= 0 {
+        0
+    } else {
+        (idx as u32).saturating_sub(origin).min(max.max(0) as u32) as usize
+    }
 }
 
 #[inline(always)]
@@ -989,10 +1070,10 @@ fn cubic_weights<T: ResampleFloat>(t: T) -> [T; 4] {
 
 #[inline(always)]
 pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
-    let Some(p) = stencil::PointStencil::for_band(src, u, v) else { return f32::NAN };
+    let Some(p) = stencil::BandStencil::for_band(src, u, v) else { return f32::NAN };
 
     // Fast SIMD path: all 16 samples lie strictly inside one clean f32 block.
-    if let Some((base_ptr, stride)) = src.interior_4x4_f32(p.x as i32, p.y as i32) {
+    if let Some((base_ptr, stride)) = src.interior_4x4_f32(p.x, p.y) {
         let (wx, wy) = p.cubic_weights();
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -1065,8 +1146,8 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 #[cfg_attr(not(target_arch = "wasm32"), inline)]
-fn sample_cubic_checked(src: &BandSource<'_>, p: stencil::PointStencil<f32>) -> f32 {
-    p.cubic(|x, y| src.sample_checked(x as i32, y as i32))
+fn sample_cubic_checked(src: &BandSource<'_>, p: stencil::BandStencil) -> f32 {
+    p.cubic(|x, y| src.sample_checked(x, y))
 }
 
 #[inline(always)]
@@ -1788,6 +1869,8 @@ pub fn empty_tile_bytes(tile_size: u32, format: OutputFormat, num_bands: usize) 
         OutputFormat::Png => empty_transparent_png(tile_size),
         OutputFormat::Webp { .. } => empty_transparent_webp(tile_size),
         OutputFormat::Jpeg { .. } => empty_black_jpeg(tile_size),
+        OutputFormat::Avif { .. } => crate::avif::empty_transparent_avif(tile_size),
+        OutputFormat::Jxl { .. } => crate::jxl::empty_transparent_jxl(tile_size),
         OutputFormat::RawF64 => {
             let count = (tile_size as usize) * (tile_size as usize) * num_bands;
             let mut buf = BytesMut::with_capacity(count * 8);
@@ -1870,6 +1953,12 @@ pub(super) fn encode_rgba_or_rgb_tail_wh(
         match format {
             OutputFormat::Jpeg { quality } => encode_jpeg_rgb(width, height, buf, quality),
             OutputFormat::Webp { quality } => encode_webp_rgb(width, height, buf, quality),
+            OutputFormat::Avif { quality, speed } => {
+                crate::avif::encode_avif_rgb(width, height, buf, quality, speed)
+            }
+            OutputFormat::Jxl { quality, lossless, .. } => {
+                crate::jxl::encode_jxl_rgb(width, height, buf, quality, lossless)
+            }
             OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
             _ => unreachable!(),
         }
@@ -1877,6 +1966,12 @@ pub(super) fn encode_rgba_or_rgb_tail_wh(
         match format {
             OutputFormat::Jpeg { quality } => encode_jpeg_rgba(width, height, buf, quality),
             OutputFormat::Webp { quality } => encode_webp_rgba(width, height, buf, quality),
+            OutputFormat::Avif { quality, speed } => {
+                crate::avif::encode_avif_rgba(width, height, buf, quality, speed)
+            }
+            OutputFormat::Jxl { quality, lossless, .. } => {
+                crate::jxl::encode_jxl_rgba(width, height, buf, quality, lossless)
+            }
             OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
             _ => unreachable!(),
         }
@@ -1904,9 +1999,7 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
                 if all_opaque {
                     let row_len = n * 3 + 1;
                     let total = n * row_len;
-                    if filtered.len() < total {
-                        filtered.resize(total, 0);
-                    }
+                    prepare_png_scratch(filtered, total);
                     if rgb_row.len() < n * 3 {
                         rgb_row.resize(n * 3, 0);
                     }
@@ -1923,18 +2016,16 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
                             &mut filtered[y * row_len..(y + 1) * row_len],
                         );
                     }
-                    encode_filtered_png(size, size, 2, &filtered[..total])
+                    encode_filtered_png_from_scratch(size, size, 2, filtered, total)
                 } else {
                     let row_len = n * 4 + 1;
                     let total = n * row_len;
-                    if filtered.len() < total {
-                        filtered.resize(total, 0);
-                    }
+                    prepare_png_scratch(filtered, total);
                     for y in 0..n {
                         let src = &rgba[y * n * 4..(y + 1) * n * 4];
                         filter_sub_rgba_row(src, &mut filtered[y * row_len..(y + 1) * row_len]);
                     }
-                    encode_filtered_png(size, size, 6, &filtered[..total])
+                    encode_filtered_png_from_scratch(size, size, 6, filtered, total)
                 }
             };
             SCRATCH.with(|cell| {
@@ -1950,6 +2041,12 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
         }
         OutputFormat::Webp { quality } => encode_webp_rgba(size, size, rgba, quality),
         OutputFormat::Jpeg { quality } => encode_jpeg_rgba(size, size, rgba, quality),
+        OutputFormat::Avif { quality, speed } => {
+            crate::avif::encode_avif_rgba(size, size, rgba, quality, speed)
+        }
+        OutputFormat::Jxl { quality, lossless, .. } => {
+            crate::jxl::encode_jxl_rgba(size, size, rgba, quality, lossless)
+        }
         OutputFormat::RawRgba | OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
             Bytes::copy_from_slice(rgba)
         }
@@ -1967,29 +2064,55 @@ pub fn encode_grey_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: O
         OutputFormat::Png => {
             let channels = if all_opaque { 1 } else { 2 };
             let row_len = n * channels + 1;
-            let mut filtered = vec![0u8; n * row_len];
-            let mut row = vec![0u8; n * channels];
-            for y in 0..n {
-                let src = &rgba[y * n * 4..(y + 1) * n * 4];
-                let dst = &mut filtered[y * row_len..(y + 1) * row_len];
-                if all_opaque {
-                    for (p, v) in src.chunks_exact(4).zip(row.iter_mut()) {
-                        *v = p[0];
-                    }
-                    filter_sub_u8_row(&row, dst);
-                } else {
-                    for (p, v) in src.chunks_exact(4).zip(row.chunks_exact_mut(2)) {
-                        v[0] = luma(p);
-                        v[1] = p[3];
-                    }
-                    filter_sub_ga_row(&row, dst);
+            let total = n * row_len;
+            let row_need = n * channels;
+            let encode_with = |filtered: &mut Vec<u8>, row: &mut Vec<u8>| -> Bytes {
+                prepare_png_scratch(filtered, total);
+                if row.len() < row_need {
+                    row.resize(row_need, 0);
                 }
-            }
-            encode_filtered_png(size, size, if all_opaque { 0 } else { 4 }, &filtered)
+                let row_buf = &mut row[..row_need];
+                for y in 0..n {
+                    let src = &rgba[y * n * 4..(y + 1) * n * 4];
+                    let dst = &mut filtered[y * row_len..(y + 1) * row_len];
+                    if all_opaque {
+                        for (p, v) in src.chunks_exact(4).zip(row_buf.iter_mut()) {
+                            *v = p[0];
+                        }
+                        filter_sub_u8_row(row_buf, dst);
+                    } else {
+                        for (p, v) in src.chunks_exact(4).zip(row_buf.chunks_exact_mut(2)) {
+                            v[0] = luma(p);
+                            v[1] = p[3];
+                        }
+                        filter_sub_ga_row(row_buf, dst);
+                    }
+                }
+                encode_filtered_png_from_scratch(
+                    size,
+                    size,
+                    if all_opaque { 0 } else { 4 },
+                    filtered,
+                    total,
+                )
+            };
+            SCRATCH.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    let sc = &mut *guard;
+                    encode_with(&mut sc.img_buf, &mut sc.row_buf)
+                } else {
+                    let mut filtered = Vec::new();
+                    let mut row = Vec::new();
+                    encode_with(&mut filtered, &mut row)
+                }
+            })
         }
         OutputFormat::Jpeg { quality } => {
             let grey: Vec<u8> = rgba.chunks_exact(4).take(n * n).map(luma).collect();
             crate::jpeg_fast::encode_jpeg_gray(size, size, &grey, quality)
+        }
+        OutputFormat::Jxl { quality, lossless, .. } => {
+            crate::jxl::encode_jxl_grey_rgba(size, size, rgba, all_opaque, quality, lossless)
         }
         _ => encode_rgba_tile(rgba, size, all_opaque, format),
     }

@@ -182,16 +182,6 @@ pub(super) fn eval_log1p_scalar(x: Scalar) -> Scalar {
 }
 
 #[inline(always)]
-pub(super) fn eval_arcsin_scalar(x: Scalar) -> Scalar {
-    if (-1.0..=1.0).contains(&x) { x.asin() } else { Scalar::NAN }
-}
-
-#[inline(always)]
-pub(super) fn eval_arccos_scalar(x: Scalar) -> Scalar {
-    if (-1.0..=1.0).contains(&x) { x.acos() } else { Scalar::NAN }
-}
-
-#[inline(always)]
 pub(super) fn eval_bitand_scalar(a: Scalar, b: Scalar) -> Scalar {
     eval_bit_binary(a, b, |x, y| x & y, |x, y| x & y)
 }

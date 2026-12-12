@@ -3,7 +3,7 @@
 //! Rejects incompatible style/format pairs upfront before any I/O or decoding.
 
 use cogzilla_kernel::OutputFormat;
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+use crate::shims::GeoTiffWriteOptions;
 
 use crate::error::TilerError;
 use crate::plan::{RenderStyle, TilerOutputFormat};

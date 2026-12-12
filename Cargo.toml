@@ -28,13 +28,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/moradology/cogzilla"
 
 [workspace.metadata.publish]
+default_wave = "standalone"
 # Explicit crates.io publish allowlist in topological dependency order
 # (covering both normal and versioned dev-dependencies; issues #1173 / #1175).
 # Members excluded from crates.io set `publish = false` in their Cargo.toml.
@@ -75,6 +76,65 @@ excluded = [
     "cogmark",
 ]
 
+[workspace.metadata.publish.waves]
+standalone = [
+    "cogzilla-lz4",
+    "cogzilla-raster",
+    "cogzilla-rt",
+    "cogzilla-codec",
+    "cogzilla-proj",
+    "cogzilla-kernel",
+    "cogzilla-parquet",
+    "cogzilla-pmtiles",
+    "cogzilla-tiff",
+    "cogzilla-tms",
+    "cogzilla-zarr",
+]
+
+# Later waves include their registry dependencies. The publisher skips live versions.
+tiler-api = [
+    "cogzilla-lz4",
+    "cogzilla-rt",
+    "cogzilla-raster",
+    "cogzilla-codec",
+    "cogzilla-proj",
+    "cogzilla-kernel",
+    "cogzilla-parquet",
+    "cogzilla-pmtiles",
+    "cogzilla-tiff",
+    "cogzilla-tms",
+    "cogzilla-gpu",
+    "cogzilla-io",
+    "cogzilla-zarr",
+    "cogzilla-zonal",
+    "cogzilla-catalog",
+    "cogzilla-pgstac",
+    "cogzilla-tiler",
+    "cogzilla-api",
+]
+cli = [
+    "cogzilla-lz4",
+    "cogzilla-rt",
+    "cogzilla-raster",
+    "cogzilla-codec",
+    "cogzilla-proj",
+    "cogzilla-kernel",
+    "cogzilla-parquet",
+    "cogzilla-pmtiles",
+    "cogzilla-tiff",
+    "cogzilla-tms",
+    "cogzilla-gpu",
+    "cogzilla-io",
+    "cogzilla-zarr",
+    "cogzilla-zonal",
+    "cogzilla-catalog",
+    "cogzilla-pgstac",
+    "cogzilla-tiler",
+    "cogzilla-api",
+    "cogzilla-ml",
+    "cogzilla-server",
+]
+
 [workspace.lints.clippy]
 # `too_many_arguments` and `type_complexity` are enforced workspace-wide;
 # targeted `#[allow]` attributes remain on SIMD/pixel kernels, FFI entrypoints,
@@ -87,25 +147,25 @@ needless_range_loop = "allow"
 # Crates with default features set `default-features = false` here so members can
 # opt into minimal/WASM feature sets cleanly under Rust 1.88 workspace inheritance
 # (members wanting defaults pass `default-features = true`).
-cogzilla-rt = { version = "0.14.0", path = "crates/cogzilla-rt" }
-cogzilla-raster = { version = "0.14.0", path = "crates/cogzilla-raster" }
-cogzilla-lz4 = { version = "0.14.0", path = "crates/cogzilla-lz4" }
-cogzilla-codec = { version = "0.14.0", path = "crates/cogzilla-codec", default-features = false }
-cogzilla-proj = { version = "0.14.0", path = "crates/cogzilla-proj" }
-cogzilla-tiff = { version = "0.14.0", path = "crates/cogzilla-tiff", default-features = false }
-cogzilla-tms = { version = "0.14.0", path = "crates/cogzilla-tms" }
-cogzilla-kernel = { version = "0.14.0", path = "crates/cogzilla-kernel", default-features = false }
-cogzilla-gpu = { version = "0.14.0", path = "crates/cogzilla-gpu" }
-cogzilla-io = { version = "0.14.0", path = "crates/cogzilla-io", default-features = false }
-cogzilla-parquet = { version = "0.14.0", path = "crates/cogzilla-parquet", default-features = false }
-cogzilla-zarr = { version = "0.14.0", path = "crates/cogzilla-zarr", default-features = false }
-cogzilla-zonal = { version = "0.14.0", path = "crates/cogzilla-zonal", default-features = false }
-cogzilla-pmtiles = { version = "0.14.0", path = "crates/cogzilla-pmtiles", default-features = false }
-cogzilla-catalog = { version = "0.14.0", path = "crates/cogzilla-catalog", default-features = false }
-cogzilla-pgstac = { version = "0.14.0", path = "crates/cogzilla-pgstac" }
-cogzilla-tiler = { version = "0.14.0", path = "crates/cogzilla-tiler", default-features = false }
-cogzilla-api = { version = "0.14.0", path = "crates/cogzilla-api", default-features = false }
-cogzilla-server = { version = "0.14.0", path = "crates/cogzilla-server" }
+cogzilla-rt = { version = "0.15.0", path = "crates/cogzilla-rt" }
+cogzilla-raster = { version = "0.15.0", path = "crates/cogzilla-raster" }
+cogzilla-lz4 = { version = "0.15.0", path = "crates/cogzilla-lz4" }
+cogzilla-codec = { version = "0.15.0", path = "crates/cogzilla-codec", default-features = false }
+cogzilla-proj = { version = "0.15.0", path = "crates/cogzilla-proj" }
+cogzilla-tiff = { version = "0.15.0", path = "crates/cogzilla-tiff", default-features = false }
+cogzilla-tms = { version = "0.15.0", path = "crates/cogzilla-tms" }
+cogzilla-kernel = { version = "0.15.0", path = "crates/cogzilla-kernel", default-features = false }
+cogzilla-gpu = { version = "0.15.0", path = "crates/cogzilla-gpu" }
+cogzilla-io = { version = "0.15.0", path = "crates/cogzilla-io", default-features = false }
+cogzilla-parquet = { version = "0.15.0", path = "crates/cogzilla-parquet", default-features = false }
+cogzilla-zarr = { version = "0.15.0", path = "crates/cogzilla-zarr", default-features = false }
+cogzilla-zonal = { version = "0.15.0", path = "crates/cogzilla-zonal", default-features = false }
+cogzilla-pmtiles = { version = "0.15.0", path = "crates/cogzilla-pmtiles", default-features = false }
+cogzilla-catalog = { version = "0.15.0", path = "crates/cogzilla-catalog", default-features = false }
+cogzilla-pgstac = { version = "0.15.0", path = "crates/cogzilla-pgstac" }
+cogzilla-tiler = { version = "0.15.0", path = "crates/cogzilla-tiler", default-features = false }
+cogzilla-api = { version = "0.15.0", path = "crates/cogzilla-api", default-features = false }
+cogzilla-server = { version = "0.15.0", path = "crates/cogzilla-server" }
 
 # External dependencies
 thiserror = "2"
@@ -155,10 +215,12 @@ webpki-roots = "1"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 image-webp = "0.2"
+ravif = { version = "0.11", default-features = false }
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Blob", "Window", "WorkerGlobalScope", "Headers", "Request", "RequestCache", "RequestInit", "RequestMode", "Response"] }
+proptest = "1"
 
 [profile.release]
 opt-level = 3

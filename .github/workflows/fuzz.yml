@@ -22,7 +22,7 @@ on:
       target:
         description: Fuzz target
         type: choice
-        options: [parquet_footer, parquet_column, zarr_chunk, strings, tiff_block, http_file, expr_row, expr_engines, predictor]
+        options: [parquet_footer, parquet_column, zarr_chunk, strings, tiff_block, http_file, expr_row, expr_engines, predictor, ffi_arrow_dlpack, jxl_encode]
         default: tiff_block
       seconds:
         description: Seconds to fuzz
@@ -58,16 +58,20 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
+      - name: Install libjxl-tools for differential JXL seed verification
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjxl-tools
       - name: Build
         working-directory: fuzz
         run: cargo fuzz build -O --target x86_64-unknown-linux-gnu
       - name: Replay seeds
         working-directory: fuzz
         run: |
-          for target in parquet_footer parquet_column zarr_chunk strings tiff_block expr_row expr_engines predictor; do
+          for target in parquet_footer parquet_column zarr_chunk strings tiff_block expr_row expr_engines predictor ffi_arrow_dlpack; do
             cargo fuzz run -O --target x86_64-unknown-linux-gnu "$target" "seeds/$target" -- \
               -runs=0 -rss_limit_mb=2048 -malloc_limit_mb=1024 -timeout=20
           done
+          COGZILLA_FUZZ_DJXL=1 cargo fuzz run -O --target x86_64-unknown-linux-gnu jxl_encode seeds/jxl_encode -- \
+            -runs=0 -rss_limit_mb=2048 -malloc_limit_mb=1024 -timeout=20
 
   fuzz:
     name: Fuzz ${{ inputs.target }}

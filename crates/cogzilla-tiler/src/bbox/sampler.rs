@@ -1,12 +1,13 @@
 //! Shared CPU band-sampling and spatial-stencil evaluators for bbox/preview renders.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 use cogzilla_codec::{DecodedBand, DecodedTile};
+use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    BandSource, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, PansharpenMethod,
+    BandSource, ColormapName, CustomColormap, DemAlgorithm, PansharpenMethod,
     PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr, WidenedSampler,
 };
 
@@ -98,7 +99,7 @@ impl NearestGrid {
         enum RowSeen {
             Empty,
             Ascending { last_y: i32, first_out_row: usize },
-            Indexed(HashMap<i32, usize>),
+            Indexed(FxHashMap<i32, usize>),
         }
         let mut row_ops = Vec::with_capacity(h);
         let mut seen = RowSeen::Empty;
@@ -111,7 +112,7 @@ impl NearestGrid {
             if let RowSeen::Ascending { last_y, .. } = seen
                 && yi < last_y
             {
-                let mut map = HashMap::with_capacity(h);
+                let mut map = FxHashMap::with_capacity_and_hasher(h, Default::default());
                 for (prev_py, &op) in row_ops.iter().enumerate() {
                     if let NearestRowOp::Gather(prev_yi) = op {
                         map.insert(prev_yi, prev_py);
@@ -497,7 +498,7 @@ impl<'a> BboxSampler<'a> {
                     )
                 })
                 .collect();
-            cogzilla_kernel::band_math_blocks(prog, &inputs)
+            crate::shims::band_math_blocks(prog, &inputs)
         });
         Some(blocks.iter().map(Option::as_ref).collect())
     }

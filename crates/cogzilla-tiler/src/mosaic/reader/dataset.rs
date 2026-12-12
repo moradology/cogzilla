@@ -38,6 +38,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         let geobox = geobox.clone();
         let plan = plan.clone();
         async move {
+            if plan.custom_algorithm.is_some() {
+                return crate::reader::render_via_read(self, &geobox, &plan).await;
+            }
             use crate::output::product::ValidatedProduct;
 
             let (product, target_geobox) =
@@ -152,8 +155,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 return_mask: true,
                 ortho: plan.ortho.clone(),
             };
-            let (buf, _, gpu_used) = self.composite_geobox(&target_geobox, &read_opts).await?;
-            let mut out = encode_mosaic_composited_buffer(&buf, &plan, product)?;
+            let (composited, _, gpu_used) = self
+                .composite_geobox_planes(&target_geobox, &read_opts)
+                .await?;
+            let mut out = encode_mosaic_composited_planes(
+                &target_geobox,
+                &composited,
+                &plan,
+                product,
+            )?;
             if gpu_used {
                 out.path = RenderPath::Gpu;
             }

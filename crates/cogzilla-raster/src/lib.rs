@@ -64,6 +64,8 @@ pub mod coord_scale;
 pub mod datetime;
 pub mod dem;
 pub mod env_parse;
+#[allow(unsafe_code)]
+pub mod ffi_abi;
 pub mod flatbuffers;
 #[cfg(feature = "geojson")]
 pub mod geojson;
@@ -76,7 +78,6 @@ pub mod slab;
 pub mod speckle;
 pub mod temporal;
 pub mod vocab;
-pub mod wkb;
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
 pub use georef::{
     GcpFit, GcpPoly, GeoKeys, RpcCoeffs, WGS84_LIKE_GCS, fit_gcps, is_geographic_epsg,
@@ -257,7 +258,10 @@ pub fn f32_npy_shape(npy: &[u8]) -> Option<(Vec<usize>, usize)> {
     Some((hdr.shape, hdr.data_offset))
 }
 
-/// Interpolate a type-7 quantile on a sorted non-empty slice.
+/// Interpolate a type-7 quantile (`numpy.quantile` / Hyndman-Fan type 7) on a sorted non-empty
+/// slice for probability `p` in `[0.0, 1.0]` (clamped).
+///
+/// For callers holding a percentage in `[0.0, 100.0]`, use [`quantile_linear_type7_percent`].
 #[inline]
 pub fn quantile_linear_type7<T: Copy + Into<f64>>(sorted: &[T], p: f64) -> f64 {
     let n = sorted.len();
@@ -285,6 +289,19 @@ pub fn quantile_linear_type7<T: Copy + Into<f64>>(sorted: &[T], p: f64) -> f64 {
     } else {
         a + frac * (b - a)
     }
+}
+
+/// Interpolate a type-7 percentile (Hyndman-Fan type 7, linear interpolation matching
+/// `numpy.percentile` / `numpy.nanpercentile` on pre-filtered input) for percentage `p_pct`
+/// in `[0.0, 100.0]` (clamped).
+///
+/// Precondition: `sorted` must be non-empty, sorted in ascending order, and contain only finite
+/// values (unlike `numpy.nanpercentile`, this helper does not filter `NaN`s itself).
+///
+/// Explicit 0–100 companion to [`quantile_linear_type7`] (which takes probability `p` in `[0.0, 1.0]`).
+#[inline]
+pub fn quantile_linear_type7_percent<T: Copy + Into<f64>>(sorted: &[T], p_pct: f64) -> f64 {
+    quantile_linear_type7(sorted, p_pct / 100.0)
 }
 
 /// True when two axis-aligned 2D bounding boxes `[min_x, min_y, max_x, max_y]` intersect (inclusive).

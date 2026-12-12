@@ -5,8 +5,9 @@
 //! resampling modes, and output formats resolve through a single source of truth so front ends
 //! cannot drift.
 
+use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, ExprProgram, OutputFormat, ResampleMode, SpeckleAlgorithm,
+    ColorFormula, ColormapName, OutputFormat, ResampleMode, SpeckleAlgorithm,
     SpectralExpr,
 };
 
@@ -35,6 +36,63 @@ pub const DEFAULT_RESAMPLE_MODE: ResampleMode = ResampleMode::Bilinear;
 pub const DEFAULT_JPEG_QUALITY: u8 = 85;
 /// Canonical default WebP encoding quality.
 pub const DEFAULT_WEBP_QUALITY: f32 = 85.0;
+
+/// Canonical cross-surface option-name specification (#973).
+///
+/// Defines the single canonical option spelling for each cross-surface concept so HTTP
+/// (`cogzilla-api`), WASM (`cogzilla-wasm`), ML (`cogzilla-ml`), and Python (`cogzilla-py`)
+/// stay aligned and assert parity against one shared table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanonicalOptionSpec {
+    /// Semantic concept identifier (e.g. `"bands"`, `"resampling"`, `"colormap"`).
+    pub concept: &'static str,
+    /// Single canonical option name accepted on every surface where the concept exists.
+    pub canonical: &'static str,
+    /// Documented backwards-compatible / deprecated aliases accepted on one or more surfaces.
+    pub deprecated_aliases: &'static [&'static str],
+}
+
+/// Authoritative concept -> canonical option-name table shared across HTTP, WASM, ML, and Python (#973).
+pub const CANONICAL_OPTION_NAMES: &[CanonicalOptionSpec] = &[
+    CanonicalOptionSpec {
+        concept: "bands",
+        canonical: "bidx",
+        deprecated_aliases: &["bands", "indexes"],
+    },
+    // Note: HTTP treats `reproject` as a separate warp-stage parameter distinct from overview/read
+    // `resampling` (both may be supplied together with different values), whereas single-stage
+    // surfaces (WASM, ML) also accept `reproject` as a legacy alias for `resampling`.
+    CanonicalOptionSpec {
+        concept: "resampling",
+        canonical: "resampling",
+        deprecated_aliases: &["resample"],
+    },
+    CanonicalOptionSpec {
+        concept: "colormap",
+        canonical: "colormap_name",
+        deprecated_aliases: &["colormap"],
+    },
+    CanonicalOptionSpec {
+        concept: "rescale",
+        canonical: "rescale",
+        deprecated_aliases: &[],
+    },
+    CanonicalOptionSpec {
+        concept: "nodata",
+        canonical: "nodata",
+        deprecated_aliases: &[],
+    },
+    CanonicalOptionSpec {
+        concept: "return_mask",
+        canonical: "return_mask",
+        deprecated_aliases: &["include_mask"],
+    },
+    CanonicalOptionSpec {
+        concept: "scan_limit",
+        canonical: "scan_limit",
+        deprecated_aliases: &["limit", "max_scenes", "max_patches"],
+    },
+];
 
 /// Parse a resampling mode name (ASCII case-insensitive) into [`ResampleMode`].
 ///
@@ -74,6 +132,12 @@ pub fn parse_output_format_with_quality(
         "webp" => Ok(TilerOutputFormat::Raster(OutputFormat::Webp {
             quality: Some(webp_quality.unwrap_or(DEFAULT_WEBP_QUALITY)),
         })),
+        #[cfg(feature = "avif-encode")]
+        "avif" => Ok(TilerOutputFormat::Raster(OutputFormat::Avif {
+            quality: jpeg_quality.unwrap_or(cogzilla_kernel::avif::DEFAULT_AVIF_QUALITY),
+            speed: cogzilla_kernel::avif::DEFAULT_AVIF_SPEED,
+        })),
+        "jxl" if crate::JXL_ENCODE_ENABLED => Ok(TilerOutputFormat::Raster(OutputFormat::jxl(webp_quality, webp_quality.is_none()))),
         "npy" => Ok(TilerOutputFormat::Raster(OutputFormat::Npy)),
         "tif" | "tiff" | "geotiff" => Ok(TilerOutputFormat::GeoTiff(Default::default())),
         "mvt" => Ok(TilerOutputFormat::Mvt),
@@ -294,6 +358,16 @@ impl RenderOptions {
             .filter(|s| !s.is_empty())
             .map(parse_colormap)
             .transpose()?;
+        self.resolve_style_with_colormap(band_count, explicit_colormap)
+    }
+
+    /// Resolve a [`RenderStyle`] using a pre-parsed optional explicit [`ColormapName`],
+    /// skipping string parsing of `self.colormap`.
+    pub fn resolve_style_with_colormap(
+        &self,
+        band_count: impl FnOnce() -> u16,
+        explicit_colormap: Option<ColormapName>,
+    ) -> Result<RenderStyle, TilerError> {
 
         match self.bind_op(OpTarget::Render)? {
             BoundOp::Algorithm(def) => {
@@ -441,16 +515,13 @@ impl RenderOptions {
         &self,
         band_count: impl FnOnce() -> u16,
     ) -> Result<RenderPlan, TilerError> {
-        let style = self.resolve_style(band_count)?;
-        let format = match self
-            .format
+        let explicit_colormap = self
+            .colormap
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            Some(fmt) => parse_output_format_with_quality(fmt, self.jpeg_quality, self.webp_quality)?,
-            None => TilerOutputFormat::Raster(OutputFormat::Png),
-        };
+            .map(parse_colormap)
+            .transpose()?;
         let resample = match self
             .resample
             .as_deref()
@@ -459,6 +530,27 @@ impl RenderOptions {
         {
             Some(r) => parse_resample_mode(r)?,
             None => DEFAULT_RESAMPLE_MODE,
+        };
+        self.into_render_plan_with_parsed(band_count, explicit_colormap, resample)
+    }
+
+    /// Build a [`RenderPlan`] using pre-parsed `explicit_colormap` and `resample`, skipping
+    /// repeated string parsing of `self.colormap` and `self.resample`.
+    pub fn into_render_plan_with_parsed(
+        &self,
+        band_count: impl FnOnce() -> u16,
+        explicit_colormap: Option<ColormapName>,
+        resample: ResampleMode,
+    ) -> Result<RenderPlan, TilerError> {
+        let style = self.resolve_style_with_colormap(band_count, explicit_colormap)?;
+        let format = match self
+            .format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(fmt) => parse_output_format_with_quality(fmt, self.jpeg_quality, self.webp_quality)?,
+            None => TilerOutputFormat::Raster(OutputFormat::Png),
         };
         let color_formula = self
             .color_formula

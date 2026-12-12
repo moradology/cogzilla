@@ -17,6 +17,7 @@ type StatsOptions = std::convert::Infallible;
 pub use self::coord_map::BboxCoordMap;
 pub use self::core::BboxRenderRequest;
 pub use self::geom::select_ifd_for_bbox;
+pub(crate) use self::geom::select_ifd_for_bbox_with_affine;
 pub use crate::exact_f64::{ExactF64RenderRequest, render_exact_f64_array_with_ortho};
 pub use self::grid::{
     affines_match, cogs_share_base_grid, geo_keys_match, validate_multi_cog_grid,
@@ -43,7 +44,7 @@ use crate::plan::RenderStyle;
 #[cfg(feature = "zonal")]
 use self::core::render_bbox_core_with_ortho;
 #[cfg(feature = "zonal")]
-use self::render::BboxRenderOutput;
+use self::render::{BboxOutputTarget, BboxRenderOutput};
 
 /// Zero-overhead borrowed parameter bundle for 1-pass fused bbox/preview statistics.
 #[cfg(feature = "zonal")]
@@ -86,24 +87,22 @@ async fn render_bbox_stats_core<S: CogBlockStore>(
         engine,
         cogs,
         *req,
+        BboxOutputTarget::F32Slab,
         Some((stats_opts, description)),
     ))
     .await?
     {
         BboxRenderOutput::Stats(val) => Ok(val),
-        BboxRenderOutput::Bytes(raw, _) => {
-            let pixels: Vec<f32> = raw
-                .chunks_exact(4)
-                .take(n_px)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
+        BboxRenderOutput::F32Slab(slab, _) => {
+            let pixels = &slab.as_slice()[..n_px.min(slab.len())];
             Ok(compute_f32_band_stats_with_context(
                 engine,
-                &pixels,
+                pixels,
                 description,
                 stats_opts,
             ))
         }
+        BboxRenderOutput::Bytes(..) => unreachable!("output_target is F32Slab"),
     }
 }
 
@@ -201,6 +200,30 @@ pub(crate) async fn render_bbox_style_with_ortho_and_affine<S: CogBlockStore>(
         ));
     }
     self::core::render_same_grid_bbox_with_ortho_and_affine(engine, cogs, req, dst_affine).await
+}
+
+/// Direct-to-[`cogzilla_codec::AlignedF32Slab`] variant of
+/// [`render_bbox_style_with_ortho_and_affine`] for `CogReader::read()` and `MultiCogReader::read()`.
+pub(crate) async fn render_bbox_to_slab_with_ortho_and_affine<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    req: &BboxRenderRequest<'_>,
+    dst_affine: Option<cogzilla_raster::Affine2D>,
+) -> Result<(cogzilla_codec::AlignedF32Slab, crate::dispatch::ExecutionReceipt), TilerError> {
+    if cogs.len() > 1 && !self::grid::cogs_share_base_grid(cogs) {
+        let slab = Box::pin(
+            self::mixed_grid::render_asset_slots_bbox_to_slab_with_ortho_and_affine(
+                engine, cogs, req, None, dst_affine,
+            ),
+        )
+        .await?;
+        return Ok((
+            slab,
+            crate::dispatch::ExecutionReceipt::from_render_path(crate::plan::RenderPath::FusedCpu),
+        ));
+    }
+    self::core::render_same_grid_bbox_to_slab_with_ortho_and_affine(engine, cogs, req, dst_affine)
+        .await
 }
 
 pub(crate) async fn render_bbox_with_request_and_path<S: CogBlockStore>(

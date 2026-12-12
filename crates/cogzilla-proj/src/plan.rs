@@ -1319,6 +1319,12 @@ impl<const N: usize> CoordPlan<N> {
         }
     }
 
+    /// Inclusive source pixel coordinate bounds `(min_col, max_col, min_row, max_row)` covered
+    /// by this plan's resampling footprint.
+    ///
+    /// Note: coordinates are inclusive and unclamped (may be negative or exceed the source raster
+    /// dimensions before clamping). Prefer [`Self::src_pixel_window`] when a clamped half-open
+    /// [`cogzilla_raster::PixelWindow`] is needed.
     #[inline(always)]
     pub fn src_pixel_bounds(&self) -> (i32, i32, i32, i32) {
         match self {
@@ -1344,6 +1350,28 @@ impl<const N: usize> CoordPlan<N> {
                 ..
             } => (*src_min_col, *src_max_col, *src_min_row, *src_max_row),
         }
+    }
+
+    /// Clamped half-open [`cogzilla_raster::PixelWindow`] (`[col_start..col_end) × [row_start..row_end)`)
+    /// covering the intersection of [`Self::src_pixel_bounds`] with a source raster of dimensions
+    /// `width × height`.
+    ///
+    /// Returns `None` when the footprint does not intersect `[0..width) × [0..height)` or either
+    /// dimension is zero.
+    #[inline]
+    pub fn src_pixel_window(&self, width: u32, height: u32) -> Option<cogzilla_raster::PixelWindow> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let (c0, c1, r0, r1) = self.src_pixel_bounds();
+        if c1 < 0 || r1 < 0 || c0 > c1 || r0 > r1 {
+            return None;
+        }
+        let col_start = u32::try_from(c0.max(0)).ok()?;
+        let row_start = u32::try_from(r0.max(0)).ok()?;
+        let col_end = u32::try_from(c1).ok()?.saturating_add(1).min(width);
+        let row_end = u32::try_from(r1).ok()?.saturating_add(1).min(height);
+        cogzilla_raster::PixelWindow::new(col_start..col_end, row_start..row_end)
     }
 
     /// Inclusive internal COG tile coordinate range `(tx_min..=tx_max, ty_min..=ty_max)`.

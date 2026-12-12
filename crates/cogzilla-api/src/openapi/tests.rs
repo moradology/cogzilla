@@ -32,7 +32,7 @@ fn fill_path_params(path: &str) -> String {
         ("{scale}", "1"), ("{format}", "png"), ("{lon}", "0"), ("{lat}", "0"),
         ("{minx}", "0"), ("{miny}", "0"), ("{maxx}", "1"), ("{maxy}", "1"),
         ("{width}", "64"), ("{height}", "64"), ("{algorithmId}", "hillshade"),
-        ("{colorMapId}", "viridis"), ("{render_id}", "default"), ("{name}", "x"),
+        ("{colorMapId}", "viridis"), ("{colorMap2dId}", "joshua_stevens"), ("{render_id}", "default"), ("{name}", "x"),
     ] {
         out = out.replace(pat, val);
     }
@@ -345,5 +345,33 @@ fn pgstac_paths_have_matching_path_params_and_valid_methods() {
                 .collect();
             assert_eq!(declared, template_vars, "{method} {path}: pgSTAC path params mismatch");
         }
+    }
+}
+
+#[test]
+fn openapi_viewshed_requires_observer_and_lists_formats() {
+    let spec = build_openapi_spec();
+    for path in ["/cog/viewshed", "/cog/viewshed.{format}"] {
+        let params = spec["paths"][path]["get"]["parameters"].as_array().unwrap();
+        for name in ["url", "lon", "lat"] {
+            assert!(params.iter().any(|p| p["name"] == name && p["required"] == true), "{path} {name}");
+        }
+    }
+    let content = spec["paths"]["/cog/viewshed.{format}"]["get"]["responses"]["200"]["content"].as_object().unwrap();
+    let mut types: Vec<_> = content.keys().map(String::as_str).collect();
+    types.sort_unstable();
+    assert_eq!(types, ["application/x-binary", "image/png", "image/tiff"]);
+}
+
+#[test]
+fn colormap_2d_is_documented_only_on_cog_tile_routes() {
+    let spec = build_openapi_spec();
+    let has = |path: &str| {
+        spec["paths"][path]["get"]["parameters"].as_array().is_some_and(|ps| ps.iter().any(|p| p["name"] == "colormap_2d"))
+    };
+    assert!(has("/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}"));
+    for path in ["/cog/preview", "/cog/bbox/{minx},{miny},{maxx},{maxy}.{format}", "/stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}"] {
+        assert!(spec["paths"].get(path).is_some(), "{path} missing");
+        assert!(!has(path), "{path} advertises colormap_2d");
     }
 }

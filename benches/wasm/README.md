@@ -89,3 +89,16 @@ Baseline (`main`, Node 24.15.0 / V8 13.6, `rtt=25ms`, `cross_origin=true`):
 | Sharded Zarr v3 | `pan_+1x` | 62.3 ms | 112.0 ms | 4 | 0 | 228.4 KiB | — |
 | Sharded Zarr v3 | `pan_return` | 92.2 ms | 92.2 ms | 0 | 0 | 0 B | — |
 | Sharded Zarr v3 | `rapid_pan_zoom` | — | p95 107.2 ms | 36 (6 / 30) | **4** | 1.77 MiB | 1.79 MiB |
+
+## 4. Zero-Copy Tile Views & Batched Viewport Benchmark (`bench_wasm_1323.mjs`)
+
+Benchmarks Issue [#1323](https://github.com/moradology/cogzilla/issues/1323) across 16-tile (4×4), 32-tile (8×4), and 64-tile (8×8) viewports against 2048×2048 tiled EPSG:3857 GeoTIFFs (64 distinct 256×256 internal compressed tiles), comparing owned per-tile exports (`render_tile_rgba_with_handle_cancelable` / `render_tile_with_handle_cancelable`), zero-copy linear-memory views (`WasmTileView`), and batched viewport rendering (`WasmTileBatch` via `render_tiles_batch_with_handle`, both zero-gather-copy per-slot `tile_view(i)` and contiguous arena `payload_view()`), plus `Cache-Control: no-store` HTTP range revalidation:
+
+```bash
+node benches/wasm/bench_wasm_1323.mjs \
+  --pkg /tmp/cogzilla-wasm-bench-pkg \
+  --json /tmp/wasm_bench_1323.json
+
+# Run WASM zero-copy, memory.grow() detachment, .free() safety, and batch cancellation tests:
+node --test benches/wasm/test_*.mjs
+```

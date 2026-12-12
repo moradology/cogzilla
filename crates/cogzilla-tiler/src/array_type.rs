@@ -573,12 +573,34 @@ pub trait RoundSample: Copy {
     fn round_within(self, lo: f64, hi: f64) -> Self;
 }
 
+/// IEEE-754 `round_ties_away` (`f32::round`) implemented via hardware `f32::trunc` (`f32.trunc` /
+/// `f32x4.trunc` on `wasm32`) so per-pixel mosaic `SceneRounding` auto-vectorizes without calling
+/// scalar software `roundf` (`compiler_builtins`) on targets lacking a native `round_ties_away`
+/// instruction. Bit-identical to `f32::round` for all IEEE-754 `f32` values (including `±0.0`,
+/// `±0.5f32.next_down()`, `|x| >= 2^23`, `±INFINITY`, and `NaN`).
+#[inline(always)]
+pub(crate) fn round_ties_away_f32(x: f32) -> f32 {
+    if x.abs() < 8_388_608.0 {
+        let t = x.trunc();
+        let frac = x - t;
+        if frac >= 0.5 {
+            t + 1.0
+        } else if frac <= -0.5 {
+            t - 1.0
+        } else {
+            t
+        }
+    } else {
+        x
+    }
+}
+
 // Compares rather than `clamp`, whose bounds check stays in a per-pixel loop and keeps it
 // from holding its state in registers; a NaN fails both and stays NaN.
 impl RoundSample for f32 {
     #[inline(always)]
     fn round_within(self, lo: f64, hi: f64) -> f32 {
-        let (lo, hi, v) = (lo as f32, hi as f32, self.round());
+        let (lo, hi, v) = (lo as f32, hi as f32, round_ties_away_f32(self));
         if v < lo { lo } else if v > hi { hi } else { v }
     }
 }

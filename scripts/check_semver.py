@@ -46,7 +46,7 @@ PINNED_CARGO_SEMVER_CHECKS_VERSION = "0.51.0"
 
 # Initial pre-crates.io baseline with the agreed public surface for
 # `cogzilla-tiler` and `cogzilla-api` (PR #1471 + PR #1474, Part of #1197).
-DEFAULT_BASELINE_REV = "21e81b8e415e74827135243e810b7e3ad7794dcb"
+DEFAULT_BASELINE_REV = "384516b383b387ceb858fa89c36f7fef7d2f1c0d"
 
 VALID_RELEASE_TYPES: tuple[str, ...] = ("major", "minor", "patch")
 

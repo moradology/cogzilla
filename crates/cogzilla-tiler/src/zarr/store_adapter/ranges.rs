@@ -140,8 +140,8 @@ async fn store_get_ranges_validated<S: ByteStore>(
 
     // Deduplicate exact non-empty (start, len) ranges while preserving caller output slots.
     let mut unique_ranges: Vec<(u64, u64, Arc<str>, Vec<usize>)> = Vec::with_capacity(ranges.len());
-    let mut range_to_unique: std::collections::HashMap<(u64, u64), usize> =
-        std::collections::HashMap::with_capacity(ranges.len());
+    let mut range_to_unique: rustc_hash::FxHashMap<(u64, u64), usize> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(ranges.len(), Default::default());
     for (idx, &(start, len)) in ranges.iter().enumerate() {
         if len == 0 {
             out[idx] = Some(Vec::new());

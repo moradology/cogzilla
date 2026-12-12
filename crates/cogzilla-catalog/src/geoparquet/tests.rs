@@ -1875,7 +1875,7 @@ fn build_rich_stac_geoparquet_handles_empty_row_group() {
     assert!(bytes.ends_with(PARQUET_MAGIC));
 }
 
-use cogzilla_raster::wkb::{
+use cogzilla_parquet::wkb::{
     encode_wkb_bbox_polygon as encode_wkb_rect_polygon_le, encode_wkb_point as encode_wkb_point_le,
 };
 

@@ -3,6 +3,7 @@
 //! for the cogzilla API (behind the `http` feature).
 
 pub mod exprgen;
+pub mod jxl_fuzz;
 
 pub struct W {
     pub be: bool,

@@ -1021,8 +1021,10 @@ impl TmsDef {
         ))
     }
 
-    /// Compute `(min_col, max_col, min_row, max_row)` tile index limits for `wgs84_bounds`
-    /// `[min_lon, min_lat, max_lon, max_lat]` at a given tile matrix, clamped to the matrix grid.
+    /// Compute inclusive `(min_col, max_col, min_row, max_row)` tile index limits for
+    /// `wgs84_bounds` `[min_lon, min_lat, max_lon, max_lat]` at a given tile matrix, clamped to
+    /// the matrix grid. These limits enclose all covered tiles, including any gap at the
+    /// antimeridian. Use [`Self::tiles_covering_wgs84`] to iterate the covered tiles.
     pub fn tile_limits_for_wgs84_bounds(
         &self,
         m: &TileMatrixDef,

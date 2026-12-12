@@ -4,10 +4,11 @@
 //! parsed indices across neighbouring chunks), verifies optional `crc32c`, and fetches only the
 //! exact inner-chunk byte ranges through [`ZarrStore::get_range`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 
 use futures_util::stream::{self, StreamExt};
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
@@ -318,7 +319,7 @@ const DEFAULT_MAX_SHARD_INDICES: usize = 256;
 
 #[derive(Debug)]
 pub(crate) struct BoundedFifoCache<V> {
-    map: HashMap<String, V>,
+    map: FxHashMap<String, V>,
     order: VecDeque<String>,
     cap: usize,
 }
@@ -326,7 +327,7 @@ pub(crate) struct BoundedFifoCache<V> {
 impl<V> BoundedFifoCache<V> {
     pub(crate) fn new(cap: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: FxHashMap::default(),
             order: VecDeque::new(),
             cap: cap.max(1),
         }
@@ -574,8 +575,8 @@ pub(crate) struct ShardFetchMeta {
 
 /// Verify that separate raw batches never publish different versions of one shard.
 pub(crate) fn check_batch_revisions(
-    revisions: &mut HashMap<String, Option<String>>,
-    observed: &HashMap<String, ShardFetchMeta>,
+    revisions: &mut FxHashMap<String, Option<String>>,
+    observed: &FxHashMap<String, ShardFetchMeta>,
 ) -> Result<(), ZarrError> {
     for (key, revision) in observed {
         if let Some(prior) = revisions.insert(key.clone(), revision.validator.clone())
@@ -617,6 +618,15 @@ pub(crate) async fn fetch_sharded_raw_batch(
     Ok(out)
 }
 
+/// Raw inner-chunk payload returned by [`fetch_sharded_raw_batch_with_meta_and_prefix`].
+pub(crate) struct ShardedRawChunk {
+    pub(crate) raw: Vec<u8>,
+    pub(crate) key: String,
+    /// When `Some(full_len)`, `raw` is a bounded prefix of an inner chunk whose full on-disk
+    /// compressed length is `full_len`. When `None`, `raw` is the full inner chunk.
+    pub(crate) full_compressed_len: Option<u64>,
+}
+
 /// Like [`fetch_sharded_raw_batch`], also returning per-shard revision metadata (`validator` and
 /// whether a `SourceChanged` retry occurred) so callers can keep warm decoded-chunk hits
 /// consistent with cold sibling fetches from the same shard.
@@ -628,13 +638,44 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
     index_cache: &ShardIndexCache,
     inner_indices: &[Vec<u64>],
     max_concurrency: usize,
-) -> Result<(Vec<Option<(Vec<u8>, String)>>, HashMap<String, ShardFetchMeta>), ZarrError> {
+) -> Result<(Vec<Option<(Vec<u8>, String)>>, FxHashMap<String, ShardFetchMeta>), ZarrError> {
+    let (chunks, meta_map) = fetch_sharded_raw_batch_with_meta_and_prefix(
+        store,
+        array_prefix,
+        meta,
+        cfg,
+        index_cache,
+        inner_indices,
+        max_concurrency,
+        None,
+    )
+    .await?;
+    let out = chunks
+        .into_iter()
+        .map(|opt| opt.map(|c| (c.raw, c.key)))
+        .collect();
+    Ok((out, meta_map))
+}
+
+/// Like [`fetch_sharded_raw_batch_with_meta`], optionally narrowing each remote inner-chunk range
+/// fetch to `max_prefix_bytes` when that saves at least half the inner chunk's compressed bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_sharded_raw_batch_with_meta_and_prefix(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    cfg: &ShardingConfig,
+    index_cache: &ShardIndexCache,
+    inner_indices: &[Vec<u64>],
+    max_concurrency: usize,
+    max_prefix_bytes: Option<u64>,
+) -> Result<(Vec<Option<ShardedRawChunk>>, FxHashMap<String, ShardFetchMeta>), ZarrError> {
     if inner_indices.is_empty() {
-        return Ok((Vec::new(), HashMap::new()));
+        return Ok((Vec::new(), FxHashMap::default()));
     }
 
     let prefix = array_prefix.trim_matches('/');
-    let mut shard_pos: HashMap<String, usize> = HashMap::new();
+    let mut shard_pos: FxHashMap<String, usize> = FxHashMap::default();
     // Per shard: list of (flat_idx, local_idx, caller_slots)
     struct ShardItem {
         flat: usize,
@@ -644,7 +685,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
     struct ShardGroup {
         shard_key: String,
         items: Vec<ShardItem>,
-        flat_to_item: HashMap<usize, usize>,
+        flat_to_item: FxHashMap<usize, usize>,
     }
     let mut groups: Vec<ShardGroup> = Vec::new();
 
@@ -706,7 +747,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                 groups.push(ShardGroup {
                     shard_key,
                     items: Vec::new(),
-                    flat_to_item: HashMap::new(),
+                    flat_to_item: FxHashMap::default(),
                 });
                 i
             }
@@ -735,7 +776,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
             acc.checked_mul(d)
         })
         .unwrap_or(u64::MAX);
-    type DeliveredInnerChunk = (Vec<usize>, Vec<u8>, String);
+    type DeliveredInnerChunk = (Vec<usize>, Vec<u8>, String, Option<u64>);
     type ShardBatchOutcome = (String, ShardFetchMeta, Vec<DeliveredInnerChunk>);
     let shard_results: Vec<Result<ShardBatchOutcome, ZarrError>> =
         stream::iter(groups)
@@ -819,9 +860,10 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                     };
                     let shard_validator = shard_index.validator.clone();
 
+                    type ActiveRange = (Vec<usize>, Vec<u64>, u64, Option<u64>);
                     let mut delivered = Vec::with_capacity(group.items.len());
                     let mut ranges: Vec<(u64, u64)> = Vec::new();
-                    let mut active: Vec<(Vec<usize>, Vec<u64>, u64)> = Vec::new();
+                    let mut active: Vec<ActiveRange> = Vec::new();
                     for item in &group.items {
                         let Some((offset, nbytes)) =
                             shard_index.entries.get(item.flat).copied().flatten()
@@ -857,12 +899,27 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                                 item.slots.clone(),
                                 tail.raw[rel_s..rel_e].to_vec(),
                                 format!("{}#{:?}", group.shard_key, item.local_idx),
+                                None,
                             ));
                             continue;
                         }
 
-                        ranges.push((offset, nbytes));
-                        active.push((item.slots.clone(), item.local_idx.clone(), nbytes));
+                        // Sub-chunk prefix fetch: when a 2-D PlaneSlicePlan only needs a leading
+                        // prefix and narrowing saves at least half of a >=256 KiB inner chunk,
+                        // fetch only [offset..offset+cap) instead of the entire multi-band chunk.
+                        const MIN_PREFIX_SAVINGS_CHUNK_BYTES: u64 = 256 * 1024;
+                        let (fetch_len, full_len) = match max_prefix_bytes {
+                            Some(cap)
+                                if cap > 0
+                                    && nbytes >= MIN_PREFIX_SAVINGS_CHUNK_BYTES
+                                    && cap < nbytes / 2 =>
+                            {
+                                (cap, Some(nbytes))
+                            }
+                            _ => (nbytes, None),
+                        };
+                        ranges.push((offset, fetch_len));
+                        active.push((item.slots.clone(), item.local_idx.clone(), fetch_len, full_len));
                     }
 
                     if ranges.is_empty() {
@@ -911,7 +968,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                         });
                     }
 
-                    for ((slots, local_idx, expected_len), raw_opt) in
+                    for ((slots, local_idx, expected_len, full_len), raw_opt) in
                         active.into_iter().zip(fetched)
                     {
                         // A payload promised by a valid shard index that disappears is an error
@@ -934,6 +991,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                             slots,
                             raw_inner,
                             format!("{}#{:?}", group.shard_key, local_idx),
+                            full_len,
                         ));
                     }
                     return Ok((
@@ -946,21 +1004,30 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                     ));
                 }
             })
-            .buffer_unordered((concurrency / 4).max(1))
+            .buffer_unordered(concurrency)
             .collect()
             .await;
 
-    let mut out: Vec<Option<(Vec<u8>, String)>> = vec![None; inner_indices.len()];
-    let mut shard_meta: HashMap<String, ShardFetchMeta> = HashMap::with_capacity(shard_results.len());
+    let mut out: Vec<Option<ShardedRawChunk>> = (0..inner_indices.len()).map(|_| None).collect();
+    let mut shard_meta: FxHashMap<String, ShardFetchMeta> =
+        FxHashMap::with_capacity_and_hasher(shard_results.len(), Default::default());
     for res in shard_results {
         let (shard_key, smeta, items) = res?;
         shard_meta.insert(shard_key, smeta);
-        for (slots, raw_inner, label) in items {
+        for (slots, raw_inner, label, full_len) in items {
             if let Some((last, rest)) = slots.split_last() {
                 for &s in rest {
-                    out[s] = Some((raw_inner.clone(), label.clone()));
+                    out[s] = Some(ShardedRawChunk {
+                        raw: raw_inner.clone(),
+                        key: label.clone(),
+                        full_compressed_len: full_len,
+                    });
                 }
-                out[*last] = Some((raw_inner, label));
+                out[*last] = Some(ShardedRawChunk {
+                    raw: raw_inner,
+                    key: label,
+                    full_compressed_len: full_len,
+                });
             }
         }
     }

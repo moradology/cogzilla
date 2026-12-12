@@ -4,8 +4,10 @@
 
 use std::sync::atomic::Ordering;
 
-use bytes::{BufMut, Bytes, BytesMut};
-use cogzilla_kernel::{ColorFormula, CustomColormap, ExprProgram, OutputFormat};
+use bytes::Bytes;
+use cogzilla_codec::AlignedF32Slab;
+use crate::shims::ExprProgram;
+use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -44,28 +46,19 @@ impl<'a> EvaluatedPlanes<'a> {
     }
 }
 
-#[inline]
-fn put_f32_slice(out: &mut BytesMut, vals: &[f32]) {
-    for &v in vals {
-        out.put_slice(&v.to_le_bytes());
-    }
-}
-
-fn put_rgb_f32_iter(out: &mut BytesMut, npix: usize, mut f: impl FnMut(usize) -> [f32; 3]) {
-    let mut g_p = Vec::with_capacity(npix * 4);
-    let mut b_p = Vec::with_capacity(npix * 4);
+fn write_rgb_f32_iter(dst: &mut [f32], npix: usize, mut f: impl FnMut(usize) -> [f32; 3]) {
+    let (r_dst, rest) = dst.split_at_mut(npix);
+    let (g_dst, b_dst) = rest.split_at_mut(npix);
     for i in 0..npix {
         let [r, g, b] = f(i);
-        out.put_slice(&r.to_le_bytes());
-        g_p.extend_from_slice(&g.to_le_bytes());
-        b_p.extend_from_slice(&b.to_le_bytes());
+        r_dst[i] = r;
+        g_dst[i] = g;
+        b_dst[i] = b;
     }
-    out.put_slice(&g_p);
-    out.put_slice(&b_p);
 }
 
-fn put_expr_plane_bytes(
-    out: &mut BytesMut,
+fn write_expr_plane(
+    dst: &mut [f32],
     ev: &EvaluatedPlanes<'_>,
     prog: &ExprProgram,
     mask: Option<&[bool]>,
@@ -74,75 +67,81 @@ fn put_expr_plane_bytes(
     let p_refs: Vec<&[f32]> = prog.used_bands.iter().map(|&b| ev.get_plane(b)).collect();
     let mut vals = [0.0f32; 16];
     let k = p_refs.len().min(16);
-    for i in 0..npix {
+    for (i, out_v) in dst[..npix].iter_mut().enumerate() {
         if mask.is_some_and(|m| !m[i]) {
-            out.put_slice(&f32::NAN.to_le_bytes());
+            *out_v = f32::NAN;
             continue;
         }
         for j in 0..k {
             vals[j] = p_refs[j][i];
         }
-        out.put_slice(&prog.eval(&vals[..k]).to_le_bytes());
+        *out_v = prog.eval(&vals[..k]);
     }
 }
 
-/// Encode `OutputFormat::RawF32` or `OutputFormat::Npy` (using `wrap_raw_f32_as_npy_with_mask`
-/// to preserve the TiTiler mask plane when `return_mask` is true).
-pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
+/// Evaluate `bands` from pre-sampled mixed-grid planes directly into a contiguous `(C, H, W)`
+/// [`AlignedF32Slab`], returning `(slab, output_bands)`.
+pub(super) fn encode_f32_slab<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     bands: &RenderStyle,
     ev: &EvaluatedPlanes<'_>,
     w: usize,
     h: usize,
-    format: OutputFormat,
     return_mask: bool,
-) -> Result<Bytes, TilerError> {
+) -> Result<(AlignedF32Slab, usize), TilerError> {
     let npix = w * h;
-    let mut out = BytesMut::with_capacity(npix * 4);
-    let nb: usize = match bands {
+    match bands {
         RenderStyle::SingleBand { band_1based, .. } | RenderStyle::Complex { band_1based, .. } => {
-            put_f32_slice(&mut out, ev.get_plane(*band_1based));
-            1
+            let mut slab = AlignedF32Slab::new_uninit(npix);
+            slab.as_mut_slice().copy_from_slice(&ev.get_plane(*band_1based)[..npix]);
+            Ok((slab, 1))
         }
         RenderStyle::Dem { band_1based, .. } => match ev.dem {
             DemOutput::ShadedRgba(srgba) => {
-                put_rgb_f32_iter(&mut out, npix, |i| {
+                let mut slab = AlignedF32Slab::new_uninit(3 * npix);
+                write_rgb_f32_iter(slab.as_mut_slice(), npix, |i| {
                     if srgba[i * 4 + 3] == 0 {
                         [f32::NAN; 3]
                     } else {
                         [f32::from(srgba[i * 4]), f32::from(srgba[i * 4 + 1]), f32::from(srgba[i * 4 + 2])]
                     }
                 });
-                3
+                Ok((slab, 3))
             }
             DemOutput::Scalar(_) | DemOutput::None => {
                 let p = match ev.dem {
                     DemOutput::Scalar(derived) => derived.as_slice(),
                     _ => ev.get_plane(*band_1based),
                 };
-                put_f32_slice(&mut out, p);
-                1
+                let mut slab = AlignedF32Slab::new_uninit(npix);
+                slab.as_mut_slice().copy_from_slice(&p[..npix]);
+                Ok((slab, 1))
             }
         },
         RenderStyle::Terrain { band_1based, algorithm, .. } => {
             let p = ev.terrain_plane(*band_1based);
             let missing = cogzilla_kernel::terrain_missing_planes(*algorithm);
-            put_rgb_f32_iter(&mut out, npix, |i| {
+            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
+            write_rgb_f32_iter(slab.as_mut_slice(), npix, |i| {
                 cogzilla_kernel::terrain_sample_f32(*algorithm, p[i], 255, missing)
             });
-            3
+            Ok((slab, 3))
         }
         RenderStyle::Rgb { bands_1based, .. } => {
-            for &b in bands_1based {
-                put_f32_slice(&mut out, ev.get_plane(b));
+            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
+            let dst = slab.as_mut_slice();
+            for (c, &b) in bands_1based.iter().enumerate() {
+                dst[c * npix..(c + 1) * npix].copy_from_slice(&ev.get_plane(b)[..npix]);
             }
-            3
+            Ok((slab, 3))
         }
         RenderStyle::Spectral { bands_1based, expr, .. } => {
             let nb = expr.required_bands();
             let planes: Vec<&[f32]> = bands_1based[..nb].iter().map(|&b| ev.get_plane(b)).collect();
+            let mut slab = AlignedF32Slab::new_uninit(npix);
+            let dst = slab.as_mut_slice();
             let mut vals = [0.0f32; 4];
-            for i in 0..npix {
+            for (i, out_v) in dst.iter_mut().enumerate() {
                 let mut nan = false;
                 for j in 0..nb {
                     let v = planes[j][i];
@@ -152,10 +151,9 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
                     }
                     vals[j] = v;
                 }
-                let out_v = if nan { f32::NAN } else { expr.eval_slice(&vals[..nb]) };
-                out.put_slice(&out_v.to_le_bytes());
+                *out_v = if nan { f32::NAN } else { expr.eval_slice(&vals[..nb]) };
             }
-            1
+            Ok((slab, 1))
         }
         RenderStyle::LuptonRgb { bands_1based, params } => {
             let (p0, p1, p2) = (
@@ -175,9 +173,10 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
                 })
             {
                 ctx.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                return wrap_raw_or_npy(raw, 3, w, h, format, return_mask);
+                return Ok((crate::cog_reader::raw_f32_bytes_to_slab(&raw, 3, npix)?, 3));
             }
-            put_rgb_f32_iter(&mut out, npix, |i| {
+            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
+            write_rgb_f32_iter(slab.as_mut_slice(), npix, |i| {
                 let (r, g, b) = (p0[i], p1[i], p2[i]);
                 if !r.is_finite() && !g.is_finite() && !b.is_finite() {
                     [f32::NAN; 3]
@@ -190,72 +189,114 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
                     )
                 }
             });
-            3
+            Ok((slab, 3))
         }
         RenderStyle::SarRgb { bands_1based, .. } => {
             let (p0, p1) = (ev.get_plane(bands_1based[0]), ev.get_plane(bands_1based[1]));
-            put_rgb_f32_iter(&mut out, npix, |i| {
+            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
+            write_rgb_f32_iter(slab.as_mut_slice(), npix, |i| {
                 let vv = cogzilla_kernel::fast_db_from_power(p0[i]);
                 let vh = cogzilla_kernel::fast_db_from_power(p1[i]);
                 [vv, vh, vv - vh]
             });
-            3
+            Ok((slab, 3))
         }
         RenderStyle::ExprVm { prog, .. } => {
+            let mut slab = AlignedF32Slab::new_uninit(npix);
             if let Some(outs) = ev.custom_expr_halo_outs {
-                put_f32_slice(&mut out, &outs[0][..npix]);
+                slab.as_mut_slice().copy_from_slice(&outs[0][..npix]);
             } else {
-                put_expr_plane_bytes(&mut out, ev, prog, ev.expr_valid_mask, npix);
+                write_expr_plane(slab.as_mut_slice(), ev, prog, ev.expr_valid_mask, npix);
             }
-            1
+            Ok((slab, 1))
         }
         RenderStyle::ExprRgb { progs, .. } => {
+            let mut slab = AlignedF32Slab::new_uninit(3 * npix);
+            let dst = slab.as_mut_slice();
             if let Some(outs) = ev.custom_expr_halo_outs {
-                for ch_plane in outs {
-                    put_f32_slice(&mut out, &ch_plane[..npix]);
+                for (c, ch_plane) in outs.iter().enumerate() {
+                    dst[c * npix..(c + 1) * npix].copy_from_slice(&ch_plane[..npix]);
                 }
             } else {
                 for (c_idx, prog) in progs.iter().enumerate() {
-                    put_expr_plane_bytes(&mut out, ev, prog, ev.expr_rgb_masks[c_idx].as_deref(), npix);
+                    write_expr_plane(
+                        &mut dst[c_idx * npix..(c_idx + 1) * npix],
+                        ev,
+                        prog,
+                        ev.expr_rgb_masks[c_idx].as_deref(),
+                        npix,
+                    );
                 }
             }
-            3
+            Ok((slab, 3))
         }
         RenderStyle::ExprMulti { progs } => {
             if let Some(outs) = ev.custom_expr_halo_outs {
-                for p_plane in outs {
-                    put_f32_slice(&mut out, &p_plane[..npix]);
+                let mut slab = AlignedF32Slab::new_uninit(outs.len() * npix);
+                let dst = slab.as_mut_slice();
+                for (c, p_plane) in outs.iter().enumerate() {
+                    dst[c * npix..(c + 1) * npix].copy_from_slice(&p_plane[..npix]);
                 }
-                outs.len().max(1)
+                Ok((slab, outs.len().max(1)))
             } else {
+                let mut slab = AlignedF32Slab::new_uninit(progs.len() * npix);
+                let dst = slab.as_mut_slice();
                 for (p_idx, prog) in progs.iter().enumerate() {
                     let mask = ev.expr_multi_masks.get(p_idx).and_then(|m| m.as_deref());
-                    put_expr_plane_bytes(&mut out, ev, prog, mask, npix);
+                    write_expr_plane(
+                        &mut dst[p_idx * npix..(p_idx + 1) * npix],
+                        ev,
+                        prog,
+                        mask,
+                        npix,
+                    );
                 }
-                progs.len().max(1)
+                Ok((slab, progs.len().max(1)))
             }
         }
         RenderStyle::MultiBand { bands_1based } => {
-            for &b1 in bands_1based {
-                put_f32_slice(&mut out, ev.get_plane(b1));
+            let mut slab = AlignedF32Slab::new_uninit(bands_1based.len() * npix);
+            let dst = slab.as_mut_slice();
+            for (c, &b1) in bands_1based.iter().enumerate() {
+                dst[c * npix..(c + 1) * npix].copy_from_slice(&ev.get_plane(b1)[..npix]);
             }
-            bands_1based.len().max(1)
+            Ok((slab, bands_1based.len().max(1)))
         }
         RenderStyle::Speckle { .. } => {
             let outs = ev.speckle_outputs.unwrap_or(&[]);
-            for plane in outs {
-                put_f32_slice(&mut out, &plane[..npix]);
+            let mut slab = AlignedF32Slab::new_uninit(outs.len() * npix);
+            let dst = slab.as_mut_slice();
+            for (c, plane) in outs.iter().enumerate() {
+                dst[c * npix..(c + 1) * npix].copy_from_slice(&plane[..npix]);
             }
-            outs.len().max(1)
+            Ok((slab, outs.len().max(1)))
         }
         RenderStyle::ComplexCoherence { .. } => {
             let p = ev.speckle_outputs.and_then(|s| s.first()).map(|p| &p[..npix]).unwrap_or(&[]);
-            put_f32_slice(&mut out, p);
-            1
+            let mut slab = AlignedF32Slab::new_uninit(p.len());
+            slab.as_mut_slice().copy_from_slice(p);
+            Ok((slab, 1))
         }
-        RenderStyle::Pansharpen { .. } | RenderStyle::Vector { .. } => unreachable!("handled by render_pansharpen_strips / vector pipeline"),
-    };
-    wrap_raw_or_npy(out.freeze(), nb, w, h, format, return_mask)
+        RenderStyle::Pansharpen { .. } | RenderStyle::Vector { .. } => {
+            unreachable!("handled by render_pansharpen_strips / vector pipeline")
+        }
+    }
+}
+
+/// Encode `OutputFormat::RawF32` or `OutputFormat::Npy` (using `wrap_raw_f32_as_npy_with_mask`
+/// to preserve the TiTiler mask plane when `return_mask` is true).
+pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    bands: &RenderStyle,
+    ev: &EvaluatedPlanes<'_>,
+    w: usize,
+    h: usize,
+    format: OutputFormat,
+    return_mask: bool,
+) -> Result<Bytes, TilerError> {
+    let (slab, nb) = encode_f32_slab(ctx, bands, ev, w, h, return_mask)?;
+    let raw = crate::bbox::cpu_render::f32_slab_to_le_bytes(&slab);
+    wrap_raw_or_npy(raw, nb, w, h, format, return_mask)
 }
 
 fn paint_rgb_planes(

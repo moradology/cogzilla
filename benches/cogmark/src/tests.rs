@@ -128,3 +128,14 @@ async fn reader_route_passthrough_is_byte_identical_and_non_generic() {
     assert_eq!(out.path, RenderPath::Passthrough);
     assert_eq!(out.bytes.as_ref(), payload);
 }
+
+#[test]
+fn selection_intersects_repeated_groups_ids_counters_and_budget() {
+    let args = Args::try_parse_from(["cogmark", "--group", "cache", "--group", "zarr", "--deterministic-only"]).unwrap();
+    assert!(args.should_run("BM-15") && args.should_run("BM-19"));
+    assert!(!args.should_run("BM-14") && !args.should_run("BM-18"));
+    let args = Args::try_parse_from(["cogmark", "--group", "all", "--only", "BM-17"]).unwrap();
+    assert!(args.should_run("BM-17") && !args.should_run("BM-15"));
+    let args = Args::try_parse_from(["cogmark", "--max-seconds", "0"]).unwrap();
+    assert!(!args.should_run("BM-01") && !args.should_run("BM-21"));
+}

@@ -6,6 +6,7 @@ use hyper::Response;
 
 use crate::engine::TileEngine;
 
+mod accept;
 mod algorithm_params;
 mod analytics;
 mod array_resolve;
@@ -15,6 +16,8 @@ mod asset_query_pins;
 mod band_request;
 mod cog;
 mod contours;
+mod coverages;
+mod custom_dataset;
 pub mod dataset;
 mod dispatch;
 mod format;
@@ -37,6 +40,9 @@ mod responses;
 mod router;
 mod stac;
 mod statistics;
+mod vertical;
+mod viewshed;
+mod vector_field;
 mod wms;
 pub(crate) mod zarr;
 #[cfg(test)]
@@ -204,6 +210,7 @@ pub(super) struct RequestCtx<'a> {
     pub(super) if_none_match: Option<&'a str>,
 }
 
+pub use self::cog::bake::{BakeRequest, bake_cog_pmtiles};
 pub use self::router::{handle_bytes_request, handle_request};
 pub(crate) use self::band_request::to_auto_channel_query;
 pub(crate) use self::geo::parse_coord_crs_with_epsg;

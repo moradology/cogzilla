@@ -5,7 +5,10 @@ use bytes::Bytes;
 use cogzilla_proj::CoordPlan;
 
 use crate::colormap::{CustomColormap, nodata_index};
-use crate::png_fast::{encode_indexed_png, filter_sub_u8_row};
+use crate::png_fast::{
+    encode_filtered_png_from_scratch, encode_indexed_png_from_scratch, filter_sub_rgb_row,
+    filter_sub_rgba_row, filter_sub_u8_row, prepare_png_scratch,
+};
 use crate::source::BandSource;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -13,7 +16,8 @@ use super::sample_bilinear;
 #[cfg(target_arch = "wasm32")]
 use super::sample_bilinear_outlined as sample_bilinear;
 use super::single_band::{
-    encode_opaque_filtered_png, encode_opaque_u8_index_rows, encode_single_band_rows_with_scratch,
+    encode_opaque_filtered_png_from_scratch, encode_opaque_u8_index_rows,
+    encode_single_band_rows_with_scratch,
 };
 use super::{
     OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, WidenedSampler,
@@ -246,6 +250,8 @@ pub fn empty_terrain_tile_bytes(tile_size: u32, missing: [u8; 4], format: Output
     match format {
         OutputFormat::Png
         | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
         | OutputFormat::Jpeg { .. }
         | OutputFormat::RawRgba => missing_terrain_tile(n, missing, format),
         OutputFormat::RawF32 | OutputFormat::Npy => {
@@ -428,7 +434,13 @@ pub fn render_terrain_tile<const N: usize>(
                 });
             })
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } if clean => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+            if clean =>
+        {
             SCRATCH.with(|cell| {
                 let mut guard = cell.borrow_mut();
                 let sc = &mut *guard;
@@ -486,7 +498,12 @@ pub fn render_terrain_tile<const N: usize>(
                 )
             })
         }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => {
             super::rgb::encode_packed_rgb_rows::<N, true>(format, |py, row_rgba| {
                 if clean {
                     terrain_row!(py, |px, elev| {
@@ -577,144 +594,11 @@ pub(super) fn hillshade_dot_from_grad(
     (dot, sin_alt)
 }
 
-use std::sync::OnceLock;
-
-/// Exact 256-entry sRGB byte -> linear `f32` lookup table (1 KiB, lazily initialized once).
-#[inline(always)]
-pub(super) fn srgb_to_linear_lut() -> &'static [f32; 256] {
-    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
-    LUT.get_or_init(|| {
-        let mut t = [0.0f32; 256];
-        for (i, slot) in t.iter_mut().enumerate() {
-            let c = (i as f32) * (1.0 / 255.0);
-            *slot = if c <= 0.04045 {
-                c * (1.0 / 12.92)
-            } else {
-                ((c + 0.055) * (1.0 / 1.055)).powf(2.4)
-            };
-        }
-        t
-    })
-}
-
-/// Exact gather-free linear `[0, 1]` -> sRGB `u8` encoder.
-///
-/// Uses the exact linear toe for `c <= 0.0031308`. Above the toe, evaluates a degree-5 Chebyshev
-/// polynomial in `t = c.sqrt().sqrt()` (`c^(1/4)`) approximating `255 * (1.055 * t^(5/3) - 0.055)`
-/// with max error `< 0.00235` byte across all 70.4M nonlinear `f32` inputs in `[0.0031308, 1.0]`.
-/// When `a = P(t) + 0.5` is more than `1/256` away from an integer boundary (~99.2% of floats),
-/// truncation is guaranteed 0-LSB identical to the exact `powf(1/2.4)` encoder; otherwise falls
-/// back to the exact `powf` formula.
-#[cold]
-#[inline(never)]
-fn linear_to_srgb_ch_exact(c: f32) -> u8 {
-    let s = 1.055 * c.powf(1.0 / 2.4) - 0.055;
-    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
-}
-
-#[inline(always)]
-#[allow(clippy::excessive_precision)]
-pub(super) fn linear_to_srgb_ch(c: f32) -> u8 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.0031308 {
-        return (c * (12.92 * 255.0) + 0.5).clamp(0.0, 255.0) as u8;
-    }
-    let t = c.sqrt().sqrt();
-    let p = ((((-16.134_857_177_7 * t + 69.987_907_409_7) * t - 142.735_229_492_2) * t
-        + 317.617_462_158_2)
-        * t
-        + 41.968_143_463_1)
-        * t
-        - 15.704_491_615_3;
-    let a = p + 0.5;
-    if (a - a.round()).abs() > (1.0 / 256.0) {
-        a.clamp(0.0, 255.0) as u8
-    } else {
-        linear_to_srgb_ch_exact(c)
-    }
-}
-
-/// Fast cube root for `x` in `[0, 1]` (OKLab LMS domain) using IEEE-754 bit-level initial guess +
-/// 2 Halley iterations (<= 4 ULPs vs `powf(1/3)` across all 256^3 sRGB triples, zero `libm::powf`).
-#[inline(always)]
-pub(super) fn fast_cbrt_nonneg_f32(x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    let mut y = f32::from_bits(x.to_bits() / 3 + 0x2a51_7d47);
-    let y3 = y * y * y;
-    y *= (y3 + 2.0 * x) / (2.0 * y3 + x);
-    let y3 = y * y * y;
-    y * ((y3 + 2.0 * x) / (2.0 * y3 + x))
-}
-
-/// Convert an sRGB triple into `[l_ok, dl, dm, ds]` where `dl/dm/ds` are the pre-multiplied
-/// OKLab `(a, b)` offsets for inverse LMS reconstruction.
-#[inline(always)]
-#[allow(clippy::excessive_precision)]
-pub(super) fn srgb_to_oklab_plan(rgb: [u8; 3]) -> [f32; 4] {
-    let s2l = srgb_to_linear_lut();
-    let lr = s2l[usize::from(rgb[0])];
-    let lg = s2l[usize::from(rgb[1])];
-    let lb = s2l[usize::from(rgb[2])];
-
-    let l_ = fast_cbrt_nonneg_f32(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
-    let m_ = fast_cbrt_nonneg_f32(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
-    let s_ = fast_cbrt_nonneg_f32(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
-
-    let l_ok = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
-    let a_ok = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
-    let b_ok = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
-    [
-        l_ok,
-        0.3963377774 * a_ok + 0.2158037573 * b_ok,
-        -0.1055613458 * a_ok - 0.0638541728 * b_ok,
-        -0.0894841775 * a_ok - 1.2914855480 * b_ok,
-    ]
-}
-
-/// Reconstruct sRGB from a modulated OKLab lightness `l_new` and pre-multiplied `(dl, dm, ds)`
-/// chroma offsets, with smooth radial linear-sRGB gamut preservation.
-#[inline(always)]
-#[allow(clippy::excessive_precision)]
-pub(super) fn oklab_plan_to_srgb(l_new: f32, dl: f32, dm: f32, ds: f32) -> [u8; 3] {
-    let l_p = l_new + dl;
-    let m_p = l_new + dm;
-    let s_p = l_new + ds;
-
-    let l3 = l_p * l_p * l_p;
-    let m3 = m_p * m_p * m_p;
-    let s3 = s_p * s_p * s_p;
-
-    let mut or = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
-    let mut og = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
-    let mut ob = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
-
-    // Radial linear-sRGB gamut clip toward neutral gray at the target lightness L'.
-    // Only min(r,g,b) can tighten the lower face (< 0) and only max(r,g,b) can tighten (> 1).
-    let g_gray = (l_new * l_new * l_new).clamp(0.0, 1.0);
-    let mut t = 1.0f32;
-    let c_min = or.min(og).min(ob);
-    if c_min < 0.0 {
-        t = t.min(g_gray / (g_gray - c_min).max(1e-6));
-    }
-    let c_max = or.max(og).max(ob);
-    if c_max > 1.0 {
-        t = t.min((1.0 - g_gray) / (c_max - g_gray).max(1e-6));
-    }
-    if t < 1.0 {
-        let t = t.max(0.0);
-        or = g_gray + t * (or - g_gray);
-        og = g_gray + t * (og - g_gray);
-        ob = g_gray + t * (ob - g_gray);
-    }
-
-    [
-        linear_to_srgb_ch(or),
-        linear_to_srgb_ch(og),
-        linear_to_srgb_ch(ob),
-    ]
-}
+pub(super) use crate::oklab::{oklab_plan_to_srgb, srgb_to_oklab_plan};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::oklab::linear_to_srgb_ch_exact;
+#[cfg(test)]
+use crate::oklab::{fast_cbrt_nonneg_f32, linear_to_srgb_ch, srgb_to_linear_lut};
 
 /// Perceptually modulate an sRGB triple's OKLab lightness `L` around flat-ground illumination
 /// `flat_dot = sin(alt)`, with smooth linear-sRGB radial gamut preservation.
@@ -1228,7 +1112,7 @@ pub fn eval_dem_stencil(
             let dz_dx = gx * inv_dx;
             let dz_dy = gy * inv_dy;
             let grad = (dz_dx * dz_dx + dz_dy * dz_dy).sqrt() * z_factor;
-            crate::expr_vm::fast_atan_f32(grad).to_degrees()
+            crate::math_fast::fast_atan_f32(grad).to_degrees()
         }
         DemAlgorithm::Aspect => {
             let dz_dx = gx * inv_dx;
@@ -1237,7 +1121,7 @@ pub fn eval_dem_stencil(
                 return f32::NAN;
             }
             // Downhill vector in (East, North) is (-dz_dx, +dz_dy)
-            let bearing = crate::expr_vm::fast_atan2_f32(-dz_dx, dz_dy).to_degrees();
+            let bearing = crate::math_fast::fast_atan2_f32(-dz_dx, dz_dy).to_degrees();
             bearing.rem_euclid(360.0)
         }
         DemAlgorithm::Curvature { kind, z_factor } => {
@@ -2336,9 +2220,7 @@ where
     let lut = style.colormap.lut();
     let stride = 1 + N;
     let total = N * stride;
-    if img_buf.len() < total {
-        img_buf.resize(total, 0);
-    }
+    prepare_png_scratch(img_buf, total);
     if row_buf.len() < N {
         row_buf.resize(N, 0);
     }
@@ -2361,7 +2243,13 @@ where
         filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
     }
     if !has_nodata && is_opaque_dem {
-        encode_opaque_filtered_png(N as u32, N as u32, style.colormap, &img_buf[..total])
+        encode_opaque_filtered_png_from_scratch(
+            N as u32,
+            N as u32,
+            style.colormap,
+            img_buf,
+            total,
+        )
     } else if is_opaque_dem && has_nodata {
         encode_single_band_rows_with_scratch::<N, false>(style, img_buf, row_buf, |py, row_f32| {
             for px in 0..N {
@@ -2370,7 +2258,7 @@ where
         })
     } else {
         let trns = has_nodata.then_some(&[0u8][..]);
-        encode_indexed_png(N as u32, N as u32, nodata_plte, trns, &img_buf[..total])
+        encode_indexed_png_from_scratch(N as u32, N as u32, nodata_plte, trns, img_buf, total)
     }
 }
 
@@ -2449,6 +2337,61 @@ pub fn render_dem_algorithm<const N: usize>(
                         };
                         if a == 0 { [f32::NAN; 3] } else { [r, g, b].map(f32::from) }
                     })
+                }
+                OutputFormat::Png => {
+                    let filtered_rgba_total = N * (N * 4 + 1);
+                    prepare_png_scratch(&mut sc.img_buf, filtered_rgba_total);
+                    let sr_opaque = eval_shaded_relief_into(
+                        elev,
+                        grid,
+                        sr_style,
+                        halo_clean,
+                        &mut sc.img_buf[..N * N * 4],
+                    );
+                    let all_opaque = clean && sr_opaque;
+                    if all_opaque {
+                        let row_len = N * 3 + 1;
+                        let total = N * row_len;
+                        if sc.row_buf.len() < N * 3 {
+                            sc.row_buf.resize(N * 3, 0);
+                        }
+                        let row_buf = &mut sc.row_buf[..N * 3];
+                        for y in 0..N {
+                            let src_off = y * N * 4;
+                            for x in 0..N {
+                                row_buf[x * 3] = sc.img_buf[src_off + x * 4];
+                                row_buf[x * 3 + 1] = sc.img_buf[src_off + x * 4 + 1];
+                                row_buf[x * 3 + 2] = sc.img_buf[src_off + x * 4 + 2];
+                            }
+                            // Safe forward in-place: `(y + 1) * (3*N + 1) <= (y + 1) * 4*N` for `N >= 1`.
+                            filter_sub_rgb_row(
+                                row_buf,
+                                &mut sc.img_buf[y * row_len..(y + 1) * row_len],
+                            );
+                        }
+                        encode_filtered_png_from_scratch(N as u32, N as u32, 2, &mut sc.img_buf, total)
+                    } else {
+                        let row_len = N * 4 + 1;
+                        if sc.row_buf.len() < N * 4 {
+                            sc.row_buf.resize(N * 4, 0);
+                        }
+                        let row_buf = &mut sc.row_buf[..N * 4];
+                        for y in (0..N).rev() {
+                            row_buf.copy_from_slice(&sc.img_buf[y * N * 4..(y + 1) * N * 4]);
+                            // Safe reverse in-place: `y * (4*N + 1) >= y * 4*N`.
+                            filter_sub_rgba_row(
+                                row_buf,
+                                &mut sc.img_buf[y * row_len..(y + 1) * row_len],
+                            );
+                        }
+                        encode_filtered_png_from_scratch(
+                            N as u32,
+                            N as u32,
+                            6,
+                            &mut sc.img_buf,
+                            filtered_rgba_total,
+                        )
+                    }
                 }
                 _ => {
                     let total = N * N * 4;
@@ -2567,3 +2510,116 @@ mod oklab_lut_tests;
 
 #[cfg(test)]
 mod dem_plane_tests;
+
+#[cfg(test)]
+mod shaded_relief_simd_tests {
+    use super::*;
+
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    fn shaded_relief_wasm_simd128_matches_scalar() {
+        let mut lut_rgb = [[0u8; 3]; 256];
+        for (i, rgb) in lut_rgb.iter_mut().enumerate() {
+            let v = i as u8;
+            *rgb = [v, v.wrapping_mul(3), 255u8.wrapping_sub(v)];
+        }
+        let min_val = 0.0f32;
+        let inv_range = 255.0 / 1000.0;
+        let halo = 1usize;
+
+        for multidirectional in [false, true] {
+            let fast = ShadedReliefFastPlan::build(
+                &lut_rgb,
+                315.0,
+                45.0,
+                2.0,
+                0.7,
+                multidirectional,
+            );
+            for w in [1usize, 3, 4, 5, 11, 16, 17] {
+                let h = 4usize;
+                let rw = w + 2 * halo;
+                let rh = h + 2 * halo;
+                let mut padded = vec![0.0f32; rw * rh];
+                for y in 0..rh {
+                    for x in 0..rw {
+                        let xf = x as f32;
+                        let yf = y as f32;
+                        padded[y * rw + x] =
+                            300.0 + 180.0 * (xf * 0.45).sin() + 140.0 * (yf * 0.6).cos() + xf * 12.0;
+                    }
+                }
+                // Also exercise NaN center and NaN neighbor edge handling.
+                if w >= 5 {
+                    padded[(halo + 1) * rw + halo + 2] = f32::NAN;
+                    padded[(halo + 2) * rw + halo + 4] = f32::NAN;
+                }
+
+                let mut scalar_rgba = vec![0u8; w * h * 4];
+                let mut scalar_all_opaque = true;
+                for py in 0..h {
+                    let r0 = (py + halo - 1) * rw;
+                    let r1 = (py + halo) * rw;
+                    let r2 = (py + halo + 1) * rw;
+                    let row_off = py * w * 4;
+                    for px in 0..w {
+                        let c = px + halo;
+                        let z_c = padded[r1 + c];
+                        let dst = &mut scalar_rgba[row_off + px * 4..row_off + px * 4 + 4];
+                        if z_c.is_finite() {
+                            let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                            let gx = dem_gradient(padded[r1 + c - 1], z_c, padded[r1 + c + 1]);
+                            let gy = dem_gradient(padded[r0 + c], z_c, padded[r2 + c]);
+                            dst.copy_from_slice(&fast.eval_pixel(idx, gx, gy));
+                        } else {
+                            scalar_all_opaque = false;
+                            dst.copy_from_slice(&[0, 0, 0, 0]);
+                        }
+                    }
+                }
+
+                let mut got_rgba = vec![0u8; w * h * 4];
+                let got_all_opaque = eval_shaded_relief_into(
+                    &padded,
+                    DemPlaneGrid {
+                        w,
+                        h,
+                        halo,
+                        dx_m: 1.0,
+                        dy_m: 1.0,
+                    },
+                    ShadedReliefStyle {
+                        lut_rgb: &lut_rgb,
+                        min_val,
+                        inv_range,
+                        custom: None,
+                        alg: DemAlgorithm::ShadedRelief {
+                            azimuth_deg: 315.0,
+                            altitude_deg: 45.0,
+                            z_factor: 2.0,
+                            blend_intensity: 0.7,
+                            multidirectional,
+                            cast_shadows: false,
+                            ambient_svf: 0.0,
+                            shadow_radius: 0,
+                            penumbra_deg: 0.0,
+                        },
+                    },
+                    false,
+                    &mut got_rgba,
+                );
+                assert_eq!(
+                    got_all_opaque, scalar_all_opaque,
+                    "opacity flag mismatch multidir={multidirectional} w={w}"
+                );
+                for (i, (&g, &s)) in got_rgba.iter().zip(scalar_rgba.iter()).enumerate() {
+                    let diff = g.abs_diff(s);
+                    assert!(
+                        diff <= 1,
+                        "pixel byte {i} mismatch multidir={multidirectional} w={w}: got={g}, scalar={s}"
+                    );
+                }
+            }
+        }
+    }
+}

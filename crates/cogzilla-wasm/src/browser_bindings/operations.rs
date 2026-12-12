@@ -30,6 +30,7 @@ pub(super) async fn zarr_op(
             y,
             options,
             rgba,
+            as_view,
         } => {
             let bytes = match options {
                 ZarrOptions::Handle(h) if rgba => {
@@ -52,7 +53,27 @@ pub(super) async fn zarr_op(
                 }
             }
             .map_err(to_js_error)?;
-            Ok(js_sys::Uint8Array::from(bytes.as_ref()).into())
+            if as_view {
+                let view = if rgba {
+                    WasmTileView::new_rgba(bytes)
+                } else {
+                    WasmTileView::new_png(bytes)
+                };
+                Ok(JsValue::from(view))
+            } else {
+                Ok(js_sys::Uint8Array::from(bytes.as_ref()).into())
+            }
+        }
+        ZarrOp::Batch {
+            parsed_inputs,
+            handle,
+        } => {
+            let (coords, format) = parsed_inputs.map_err(to_js_error)?;
+            let batch = eng
+                .render_zarr_tiles_batch_with_handle(&url, &coords, handle, format)
+                .await
+                .map_err(to_js_error)?;
+            Ok(JsValue::from(batch))
         }
     }
 }
@@ -155,4 +176,33 @@ pub(super) async fn parquet_op(
         hrefs.truncate(limit as usize);
     }
     serialize_to_js(&hrefs)
+}
+
+#[cfg(feature = "vector")]
+pub(super) async fn vector_op(
+    eng: Rc<WasmEngine>,
+    url: String,
+    op: VectorOp,
+    options_json: String,
+) -> Result<js_sys::Uint8Array, JsValue> {
+    let bytes = match op {
+        VectorOp::Terrain { z, x, y } => {
+            let opts = if options_json.trim().is_empty() {
+                Default::default()
+            } else {
+                serde_json::from_str(&options_json).map_err(invalid)?
+            };
+            eng.render_terrain_tile(&url, z, x, y, &opts)
+                .await
+                .map_err(to_js_error)?
+                .unwrap_or_default()
+        }
+        VectorOp::Viewshed => {
+            let opts = serde_json::from_str(&options_json).map_err(invalid)?;
+            eng.compute_viewshed_cog(&url, &opts)
+                .await
+                .map_err(to_js_error)?
+        }
+    };
+    Ok(js_sys::Uint8Array::from(bytes.as_ref()))
 }

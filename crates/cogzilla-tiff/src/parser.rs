@@ -468,6 +468,7 @@ fn parse_geo_keys(
             3095 => gk.straight_vert_pole_long = get_double(),
             3096 => gk.rectified_grid_angle = get_double(),
             4096 if tiff_tag_loc == 0 => gk.vertical_type = Some(val_or_offset),
+            4099 if tiff_tag_loc == 0 => gk.vertical_units = Some(val_or_offset),
             _ => {}
         }
     }
@@ -550,6 +551,15 @@ pub fn parse_cog(bytes: &[u8]) -> Result<CogIndex, TiffError> {
         });
     }
     parse_cog_with_backing(Backing::Contiguous(bytes))
+}
+
+/// Read the original GDAL_NODATA text when rewriting a TIFF without changing dtype.
+#[cfg(feature = "writer")]
+pub(crate) fn read_nodata_tag(bytes: &[u8], index: &CogIndex) -> Result<Option<String>, TiffError> {
+    let reader = Reader { backing: Backing::Contiguous(bytes), bo: index.byte_order };
+    let (entries, _) = parse_ifd_entries(&reader, index.main_ifd_offset, index.is_bigtiff)?;
+    entries.iter().find(|entry| entry.tag == TAG_GDAL_NODATA)
+        .map(|entry| entry.read_ascii(&reader)).transpose()
 }
 
 /// Parse a TIFF/BigTIFF from a set of sparse `(file_offset, bytes)` chunks (e.g. non-COG remote
@@ -1909,6 +1919,8 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
         SparseParseResult::NeedsRanges(_) => unreachable!("collect_missing=false never returns NeedsRanges"),
     }
 }
+
+pub mod gtg;
 
 #[cfg(test)]
 mod tests;

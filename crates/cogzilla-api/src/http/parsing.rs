@@ -7,7 +7,24 @@ use crate::http::query::ParsedQuery;
 pub(crate) use core_parsing::query_key;
 #[cfg(any(feature = "pgstac", test))]
 pub(super) use cogzilla_tiler::plan::dims::reads_whole_numbers;
-pub(super) use cogzilla_tiler::output::select::parse_ext_format;
+pub(super) use cogzilla_tiler::output::select::{
+    parse_ext_format, parse_ext_format_with_quality,
+};
+
+pub(super) fn parse_pq_ext_format(
+    ext: &str,
+    pq: &ParsedQuery,
+) -> Result<(cogzilla_tiler::OutputFormat, &'static str), cogzilla_tiler::TilerError> {
+    let (fmt, ct) = parse_ext_format_with_quality(
+        ext,
+        pq.webp_quality,
+        pq.jpeg_quality,
+        pq.jxl_quality,
+        pq.quality_lossless,
+    )?;
+    // An `Accept`-negotiated `.jxl` is always a visual image.
+    Ok((if pq.negotiation.is_chosen() { fmt.visual_jxl() } else { fmt }, ct))
+}
 pub(super) use cogzilla_tiler::plan::dims::{
     resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range,
 };
@@ -30,7 +47,11 @@ pub(super) fn parse_tile_path<'a>(z: &str, x: &str, y: &'a str) -> Option<Parsed
 pub(super) fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), core_parsing::QueryParseError> {
     let view = core_parsing::ValidateQueryInput {
         errors: &pq.errors,
-        algorithm: pq.algorithm.as_deref(),
+        algorithm: if pq.registered_algorithm.is_some() {
+            None
+        } else {
+            pq.algorithm.as_deref()
+        },
         keys: &pq.keys,
         minzoom: pq.minzoom,
         maxzoom: pq.maxzoom,

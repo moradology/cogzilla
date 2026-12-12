@@ -204,12 +204,38 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
     }
 
     /// Fetch exact byte slice `[offset .. offset + len)` from `uri`.
+    ///
+    /// Prefer [`ByteStore::get_byte_range`] with [`crate::ByteRange`] to avoid mixing up
+    /// `(offset, len)` with half-open `[start, end)` bounds.
     fn get_range(
         &self,
         uri: &str,
         offset: u64,
         len: u64,
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend;
+
+    /// Fetch a typed half-open [`crate::ByteRange`] (`[range.start, range.end)`) from `uri`.
+    ///
+    /// Rejects reversed ranges (`range.start > range.end`) with [`IoError::InvalidUri`]
+    /// (consistent with `ZarrStore::get_range`), while preserving valid empty ranges
+    /// (`range.start == range.end`). Converts valid ranges via [`crate::ByteRange::to_offset_len`],
+    /// preventing `(offset, len)` vs `[start, end)` mistakes.
+    fn get_byte_range(
+        &self,
+        uri: &str,
+        range: crate::ByteRange,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        async move {
+            if range.start > range.end {
+                return Err(IoError::InvalidUri(format!(
+                    "invalid reversed byte range {}..{} for {uri}",
+                    range.start, range.end
+                )));
+            }
+            let (offset, len) = range.to_offset_len();
+            self.get_range(uri, offset, len).await
+        }
+    }
 
     /// Optional validator-aware range fetch (response `ETag` / `Last-Modified` check; native
     /// backends may also send `If-Match`, while browser `fetch()` relies on response-header
@@ -232,6 +258,27 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
                 v.check_response(&uri_owned, &resp)?;
             }
             Ok(resp)
+        }
+    }
+
+    /// Validator-aware typed [`crate::ByteRange`] fetch, rejecting reversed ranges
+    /// (`range.start > range.end`) with [`IoError::InvalidUri`] and delegating valid ranges to
+    /// [`ByteStore::get_range_validated`] via [`crate::ByteRange::to_offset_len`].
+    fn get_byte_range_validated(
+        &self,
+        uri: &str,
+        range: crate::ByteRange,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        async move {
+            if range.start > range.end {
+                return Err(IoError::InvalidUri(format!(
+                    "invalid reversed byte range {}..{} for {uri}",
+                    range.start, range.end
+                )));
+            }
+            let (offset, len) = range.to_offset_len();
+            self.get_range_validated(uri, offset, len, validator).await
         }
     }
 
@@ -364,6 +411,12 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
 
     /// Whether non-remote URIs should resolve against the local OS filesystem.
     fn is_local_fs(&self) -> bool {
+        false
+    }
+
+    /// Whether this store handles `uri` through a registered custom scheme or fallback backend
+    /// (rather than local filesystem paths).
+    fn handles_custom_uri(&self, _uri: &str) -> bool {
         false
     }
 
@@ -533,6 +586,10 @@ impl<T: ByteStore> ByteStore for Arc<T> {
 
     fn is_local_fs(&self) -> bool {
         (**self).is_local_fs()
+    }
+
+    fn handles_custom_uri(&self, uri: &str) -> bool {
+        (**self).handles_custom_uri(uri)
     }
 
     fn store_id(&self) -> u64 {
@@ -902,6 +959,7 @@ pub struct FetchByteStore {
     telemetry: std::rc::Rc<std::cell::RefCell<FetchTelemetry>>,
     capture_cache_control: Option<std::rc::Rc<std::cell::RefCell<Option<String>>>>,
     cache_reload: bool,
+    custom_fetch: std::rc::Rc<std::cell::RefCell<Option<js_sys::Function>>>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1121,30 +1179,53 @@ impl FetchByteStore {
         t.bytes_read = 0;
     }
 
-    async fn fetch_request(req: &web_sys::Request) -> Result<web_sys::Response, IoError> {
+    /// Install or clear an injectable JS `fetch(input, init?) -> Promise<Response>` transport
+    /// (`#1494`). Passing `None` restores the default `Window`/`WorkerGlobalScope`/`globalThis.fetch`.
+    pub fn set_fetch(&self, fetch_fn: Option<js_sys::Function>) {
+        *self.custom_fetch.borrow_mut() = fetch_fn;
+    }
+
+    /// Return the currently installed custom JS fetch transport, if any.
+    pub fn custom_fetch(&self) -> Option<js_sys::Function> {
+        self.custom_fetch.borrow().clone()
+    }
+
+    async fn fetch_request(&self, req: &web_sys::Request) -> Result<web_sys::Response, IoError> {
         use wasm_bindgen::JsCast;
         use wasm_bindgen_futures::JsFuture;
 
-        let global = js_sys::global();
-        let promise = if let Some(win) = global.dyn_ref::<web_sys::Window>() {
-            win.fetch_with_request(req)
-        } else if let Some(worker) = global.dyn_ref::<web_sys::WorkerGlobalScope>() {
-            worker.fetch_with_request(req)
-        } else if let Ok(fetch_fn) =
-            js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("fetch"))
-                .and_then(|v| v.dyn_into::<js_sys::Function>())
-        {
+        let promise = if let Some(fetch_fn) = self.custom_fetch() {
             fetch_fn
-                .call1(&global, req.as_ref())
-                .map_err(|e| IoError::Transport(format!("globalThis.fetch() threw: {e:?}")))?
+                .call1(&wasm_bindgen::JsValue::UNDEFINED, req.as_ref())
+                .map_err(|e| IoError::Transport(format!("custom fetch() threw: {e:?}")))?
                 .dyn_into::<js_sys::Promise>()
                 .map_err(|_| {
-                    IoError::Transport("globalThis.fetch() did not return a Promise".to_string())
+                    IoError::Transport("custom fetch() did not return a Promise".to_string())
                 })?
         } else {
-            return Err(IoError::Transport(
-                "neither Window, WorkerGlobalScope, nor globalThis.fetch available".to_string(),
-            ));
+            let global = js_sys::global();
+            if let Some(win) = global.dyn_ref::<web_sys::Window>() {
+                win.fetch_with_request(req)
+            } else if let Some(worker) = global.dyn_ref::<web_sys::WorkerGlobalScope>() {
+                worker.fetch_with_request(req)
+            } else if let Ok(fetch_fn) =
+                js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from_str("fetch"))
+                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+            {
+                fetch_fn
+                    .call1(&global, req.as_ref())
+                    .map_err(|e| IoError::Transport(format!("globalThis.fetch() threw: {e:?}")))?
+                    .dyn_into::<js_sys::Promise>()
+                    .map_err(|_| {
+                        IoError::Transport(
+                            "globalThis.fetch() did not return a Promise".to_string(),
+                        )
+                    })?
+            } else {
+                return Err(IoError::Transport(
+                    "neither Window, WorkerGlobalScope, nor globalThis.fetch available".to_string(),
+                ));
+            }
         };
         let resp_val = JsFuture::from(promise)
             .await
@@ -1164,9 +1245,7 @@ impl FetchByteStore {
             .await
             .map_err(|e| IoError::Transport(format!("Response.arrayBuffer() rejected: {e:?}")))?;
         let u8arr = js_sys::Uint8Array::new(&buf);
-        let mut vec = vec![0u8; u8arr.length() as usize];
-        u8arr.copy_to(&mut vec);
-        Ok(Bytes::from(vec))
+        Ok(Bytes::from(u8arr.to_vec()))
     }
 
     /// Cancel an unconsumed `Response.body` `ReadableStream` without blocking (CSP-safe: avoids
@@ -1205,12 +1284,13 @@ impl FetchByteStore {
         resp: &web_sys::Response,
         max_bytes: usize,
     ) -> Result<Result<Bytes, (u64, Option<u64>)>, IoError> {
-        if let Some(cl) = resp
+        let content_length = resp
             .headers()
             .get("content-length")
             .ok()
             .flatten()
-            .and_then(|s| s.trim().parse::<u64>().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if let Some(cl) = content_length
             && cl > max_bytes as u64
         {
             Self::cancel_response_body(resp);
@@ -1218,7 +1298,11 @@ impl FetchByteStore {
         }
 
         if let Some(reader) = WebResponseStreamReader::try_open(resp.as_ref()) {
-            let mut out = Vec::new();
+            const MAX_INITIAL_STREAM_CAPACITY: u64 = 64 * 1024;
+            let initial_cap = content_length
+                .unwrap_or(0)
+                .min(MAX_INITIAL_STREAM_CAPACITY) as usize;
+            let mut out = Vec::with_capacity(initial_cap);
             let mut total_read: u64 = 0;
 
             while let Some(u8arr) = reader.next_chunk().await? {
@@ -1468,7 +1552,7 @@ impl FetchByteStore {
     ) -> Result<BrowserRangeOutcome, IoError> {
         self.telemetry.borrow_mut().requests += 1;
         let req = self.build_request_with_signal(p.uri, "GET", Some(p.range_hdr), p.signal)?;
-        let resp = Self::fetch_request(&req).await?;
+        let resp = self.fetch_request(&req).await?;
         if let Some(header) = &self.capture_cache_control {
             header.replace(resp.headers().get("cache-control").ok().flatten());
         }
@@ -1546,7 +1630,7 @@ impl FetchByteStore {
         store.telemetry.borrow_mut().requests += 1;
         let req_epoch = store.next_size_epoch();
         let req = store.build_request_with_signal(&uri_owned, "HEAD", None, signal)?;
-        let resp = Self::fetch_request(&req).await?;
+        let resp = self.fetch_request(&req).await?;
         let status = resp.status();
         if status == 404 {
             return Ok(None);
@@ -1594,7 +1678,7 @@ impl FetchByteStore {
         }
         store.telemetry.borrow_mut().requests += 1;
         let req = store.build_request_with_signal(&uri_owned, "GET", None, signal)?;
-        let resp = Self::fetch_request(&req).await?;
+        let resp = self.fetch_request(&req).await?;
         let status = resp.status();
         if !(200..300).contains(&status) {
             return Err(IoError::HttpStatus {
