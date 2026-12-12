@@ -18,7 +18,10 @@ struct MockFile {
 enum MockBackend {
     Single(MockFile),
     Routes(Arc<RwLock<HashMap<String, MockFile>>>),
-    Dir { root: PathBuf, strip_run_prefix: bool },
+    Dir {
+        root: PathBuf,
+        strip_run_prefix: bool,
+    },
 }
 
 /// Recorded HTTP request entry: `(method, path, optional_byte_range)`.
@@ -66,19 +69,36 @@ impl RangeMockStats {
             .lock()
             .unwrap()
             .iter()
-            .map(|&(s, e_inc)| ((e_inc as u64 + 1).min(span.1)).saturating_sub((s as u64).max(span.0)))
+            .map(|&(s, e_inc)| {
+                ((e_inc as u64 + 1).min(span.1)).saturating_sub((s as u64).max(span.0))
+            })
             .sum()
     }
 
     pub fn count_path_hits(&self, path: &str) -> u64 {
-        self.request_log.lock().unwrap().iter().filter(|(_, p, _)| p == path).count() as u64
+        self.request_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, _)| p == path)
+            .count() as u64
     }
 
     pub fn count_path_contains(&self, substr: &str) -> usize {
-        self.request_log.lock().unwrap().iter().filter(|(_, p, _)| p.contains(substr)).count()
+        self.request_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, _)| p.contains(substr))
+            .count()
     }
 
-    pub fn count_range_overlaps(&self, path: &str, span: (usize, usize), max_start: Option<usize>) -> u64 {
+    pub fn count_range_overlaps(
+        &self,
+        path: &str,
+        span: (usize, usize),
+        max_start: Option<usize>,
+    ) -> u64 {
         self.request_log
             .lock()
             .unwrap()
@@ -109,19 +129,42 @@ impl MockHttpRangeServer {
     pub async fn start() -> Self {
         let files = Arc::new(RwLock::new(HashMap::new()));
         let (server, stats) = spawn_server(MockBackend::Routes(Arc::clone(&files))).await;
-        Self { base_url: server.url(), stats, files: Some(files), server }
+        Self {
+            base_url: server.url(),
+            stats,
+            files: Some(files),
+            server,
+        }
     }
 
     /// Start a directory-backed HTTP server (optionally stripping a leading `run_*/` prefix).
     pub async fn start_dir(root: PathBuf, strip_run_prefix: bool) -> Self {
-        let (server, stats) = spawn_server(MockBackend::Dir { root, strip_run_prefix }).await;
-        Self { base_url: server.url(), stats, files: None, server }
+        let (server, stats) = spawn_server(MockBackend::Dir {
+            root,
+            strip_run_prefix,
+        })
+        .await;
+        Self {
+            base_url: server.url(),
+            stats,
+            files: None,
+            server,
+        }
     }
 
     /// Insert or replace a file served at `path` (e.g. `"/catalog.parquet"`).
     pub async fn put(&self, path: &str, data: Vec<u8>, etag: &str) -> String {
-        let files = self.files.as_ref().expect("put() requires a Routes-backed MockHttpRangeServer");
-        files.write().await.insert(path.into(), MockFile { data, etag: etag.into() });
+        let files = self
+            .files
+            .as_ref()
+            .expect("put() requires a Routes-backed MockHttpRangeServer");
+        files.write().await.insert(
+            path.into(),
+            MockFile {
+                data,
+                etag: etag.into(),
+            },
+        );
         format!("{}{path}", self.base_url)
     }
 
@@ -132,8 +175,15 @@ impl MockHttpRangeServer {
 }
 
 /// Spawn a local HTTP/1.1 byte-range mock server serving `data` under any path.
-pub async fn spawn_range_server(data: Vec<u8>, etag: &'static str) -> (String, Arc<RangeMockStats>) {
-    let (server, stats) = spawn_server(MockBackend::Single(MockFile { data, etag: etag.into() })).await;
+pub async fn spawn_range_server(
+    data: Vec<u8>,
+    etag: &'static str,
+) -> (String, Arc<RangeMockStats>) {
+    let (server, stats) = spawn_server(MockBackend::Single(MockFile {
+        data,
+        etag: etag.into(),
+    }))
+    .await;
     let base_url = server.url();
     std::mem::forget(server);
     (base_url, stats)
@@ -181,7 +231,10 @@ async fn handle_mock_request(
     let entry = match backend {
         MockBackend::Single(f) => Some(f.clone()),
         MockBackend::Routes(map) => map.read().await.get(&req.path).cloned(),
-        MockBackend::Dir { root, strip_run_prefix } => {
+        MockBackend::Dir {
+            root,
+            strip_run_prefix,
+        } => {
             let trimmed = req.path.trim_start_matches('/');
             let rel = if *strip_run_prefix {
                 match trimmed.split_once('/') {
@@ -191,14 +244,19 @@ async fn handle_mock_request(
             } else {
                 trimmed
             };
-            std::fs::read(root.join(rel))
-                .ok()
-                .map(|data| MockFile { data, etag: "\"dir\"".into() })
+            std::fs::read(root.join(rel)).ok().map(|data| MockFile {
+                data,
+                etag: "\"dir\"".into(),
+            })
         }
     };
 
     let log_req = |rng: Option<(u64, u64)>| {
-        stats.request_log.lock().unwrap().push((req.method.clone(), req.path.clone(), rng));
+        stats
+            .request_log
+            .lock()
+            .unwrap()
+            .push((req.method.clone(), req.path.clone(), rng));
     };
 
     let Some(entry) = entry else {
@@ -207,16 +265,30 @@ async fn handle_mock_request(
     };
 
     let with_etag = |resp: MockResponse| {
-        if entry.etag.is_empty() { resp } else { resp.header("etag", &entry.etag) }
+        if entry.etag.is_empty() {
+            resp
+        } else {
+            resp.header("etag", &entry.etag)
+        }
     };
 
     let has_etag = !entry.etag.is_empty();
     let total = entry.data.len();
-    if is_get && has_etag && req.header("if-match").is_some_and(|v| v.trim() != "*" && v.trim() != entry.etag) {
+    if is_get
+        && has_etag
+        && req
+            .header("if-match")
+            .is_some_and(|v| v.trim() != "*" && v.trim() != entry.etag)
+    {
         log_req(None);
         return with_etag(MockResponse::status(412, []));
     }
-    if is_get && has_etag && req.header("if-none-match").is_some_and(|v| v.trim() == entry.etag) {
+    if is_get
+        && has_etag
+        && req
+            .header("if-none-match")
+            .is_some_and(|v| v.trim() == entry.etag)
+    {
         log_req(None);
         return with_etag(MockResponse::status(304, []));
     }
@@ -229,20 +301,32 @@ async fn handle_mock_request(
         );
     }
 
-    let mismatch = req.header("if-range").is_some_and(|ir| ir.trim() != entry.etag);
+    let mismatch = req
+        .header("if-range")
+        .is_some_and(|ir| ir.trim() != entry.etag);
     if let Some((start, end_inc)) = req.range_span(total)
         && !mismatch
     {
-        stats.ranges_requested.lock().unwrap().push((start, end_inc));
+        stats
+            .ranges_requested
+            .lock()
+            .unwrap()
+            .push((start, end_inc));
         log_req(Some((start as u64, end_inc as u64)));
         let slice = &entry.data[start..=end_inc];
-        stats.bytes_sent.fetch_add(slice.len() as u64, Ordering::SeqCst);
-        return with_etag(MockResponse::partial(slice, start, end_inc, total).header("accept-ranges", "bytes"));
+        stats
+            .bytes_sent
+            .fetch_add(slice.len() as u64, Ordering::SeqCst);
+        return with_etag(
+            MockResponse::partial(slice, start, end_inc, total).header("accept-ranges", "bytes"),
+        );
     }
 
     log_req(None);
     if req.header("range").is_some() && !mismatch && total > 0 {
-        return with_etag(MockResponse::status(416, []).header("content-range", format!("bytes */{total}")));
+        return with_etag(
+            MockResponse::status(416, []).header("content-range", format!("bytes */{total}")),
+        );
     }
 
     stats.bytes_sent.fetch_add(total as u64, Ordering::SeqCst);

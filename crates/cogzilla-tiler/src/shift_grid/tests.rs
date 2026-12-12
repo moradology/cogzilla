@@ -1,9 +1,15 @@
-use super::{GridSources, ShiftGridRegistry, load_gtg_horizontal_grid};
+use super::{GridSources, ShiftGridRegistry};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use super::{GtgHeader, RemoteGtg};
 use crate::TilerError;
 use crate::geo::reproject_wgs84_bounds;
+use cogzilla_proj::grids::{DatumCode, ShiftGrid};
 use cogzilla_proj::{CrsModel, GeoKeys};
+
+/// Test fixtures are NAD27 → WGS84 grids, the datum the registry registers them under.
+fn load_gtg_horizontal_grid(bytes: &[u8]) -> Result<ShiftGrid, TilerError> {
+    super::load_gtg_horizontal_grid(bytes, Some(DatumCode::NAD27))
+}
 use cogzilla_tiff::fixture::RawTiffBuilder;
 use std::sync::Arc;
 
@@ -70,8 +76,9 @@ fn assert_shift(got: (f64, f64), want: (f64, f64)) {
 #[test]
 fn loads_bands_by_description_not_position() {
     let area = load_gtg_horizontal_grid(&gtg(1, ARCSEC, LAT_LON, false)).unwrap();
-    assert!(!area.pixel_is_point());
-    assert_eq!((area.west_deg(), area.north_deg(), area.width(), area.height()), (-100.0, 40.0, 4, 3));
+    let al = area.lattice();
+    assert!(!al.pixel_is_point());
+    assert_eq!((al.west_deg(), al.north_deg(), al.width(), al.height()), (-100.0, 40.0, 4, 3));
     // Centre of pixel (col 1, row 2): lat +72", lon -216".
     let (lon, lat) = (-100.0 + 1.5 * 0.25, 40.0 - 2.5 * 0.25);
     assert_shift(area.sample(lon, lat).unwrap(), (-216.0 / 3600.0, 72.0 / 3600.0));
@@ -79,7 +86,7 @@ fn loads_bands_by_description_not_position() {
 
     // PixelIsPoint: the tiepoint is pixel (0, 0)'s centre.
     let point = load_gtg_horizontal_grid(&gtg(2, ARCSEC, LAT_LON, false)).unwrap();
-    assert!(point.pixel_is_point());
+    assert!(point.lattice().pixel_is_point());
     assert_shift(point.sample(-100.0, 40.0).unwrap(), (-72.0 / 3600.0, 36.0 / 3600.0));
 
     let deg = load_gtg_horizontal_grid(&gtg(1, ["degrees", "arc-seconds"], LAT_LON, false)).unwrap();
@@ -139,11 +146,19 @@ fn registry_attaches_by_epsg_and_keeps_tm_pole_clamp() {
     reg.insert(32631, grid);
 
     let nad27 = CrsModel::from_epsg(4267).unwrap();
-    let gk = GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() };
+    let gk = {
+        let mut gk = GeoKeys::default();
+        gk.geographic_type = Some(4267);
+        gk
+    };
     assert!(reg.attach(nad27.clone(), &gk).shift_grid().is_some());
     assert!(reg.attach(nad27.clone(), &GeoKeys::default()).shift_grid().is_some());
-    let wgs = GeoKeys { geographic_type: Some(4326), ..GeoKeys::default() };
-    assert!(reg.attach(CrsModel::Geographic, &wgs).shift_grid().is_none());
+    let wgs = {
+        let mut gk = GeoKeys::default();
+        gk.geographic_type = Some(4326);
+        gk
+    };
+    assert!(reg.attach(CrsModel::WGS84, &wgs).shift_grid().is_none());
 
     let utm = CrsModel::from_epsg(32631).unwrap();
     let utm_g = reg.attach(utm.clone(), &GeoKeys::default());
@@ -216,14 +231,14 @@ pub(super) mod multi_grid {
         new
     }
 
-    pub(crate) fn check_analytic(g: &cogzilla_proj::ShiftGrid) {
+    pub(crate) fn check_analytic(g: &cogzilla_proj::grids::ShiftGrid) {
         // Parent only: linear offsets, so bilinear sampling is exact.
         let p = (-98.1, 41.8);
         let want = (p.0 + parent_arcsec(1, p.0, p.1) / 3600.0, p.1 + parent_arcsec(0, p.0, p.1) / 3600.0);
         assert!(metres(g.forward(p.0, p.1).unwrap(), want) < 1e-4);
         // Child node: metre offsets converted on GRS80.
         let c = (-97.5, 42.5);
-        let (dlon, dlat) = cogzilla_proj::metres_to_degrees(c.1, child_metres(0, c.0, c.1), child_metres(1, c.0, c.1));
+        let (dlon, dlat) = cogzilla_proj::grids::metres_to_degrees(c.1, child_metres(0, c.0, c.1), child_metres(1, c.0, c.1));
         assert!(metres(g.forward(c.0, c.1).unwrap(), (c.0 + dlon, c.1 + dlat)) < 1e-4);
         // Fixed-point inverse to 1e-12 rad in both grids.
         for q in [p, c, (-97.77, 42.21)] {
@@ -248,27 +263,43 @@ pub(super) mod multi_grid {
         let (reg, errs) = ShiftGridRegistry::load(Some(&dir), &[]);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(errs.is_empty(), "{errs:?}");
-        let gk = GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() };
+        let gk = {
+            let mut gk = GeoKeys::default();
+            gk.geographic_type = Some(4267);
+            gk
+        };
         let m = reg.attach_for(CrsModel::from_epsg(4267).unwrap(), &gk, None, None).unwrap();
         check_analytic(m.shift_grid().unwrap());
         // A NAD27 UTM zone finds the NAD27 grid too.
-        let utm = GeoKeys { projected_cs_type: Some(26715), ..GeoKeys::default() };
+        let utm = {
+            let mut gk = GeoKeys::default();
+            gk.projected_cs_type = Some(26715);
+            gk
+        };
         assert!(reg.attach_for(CrsModel::from_epsg(26715).unwrap(), &utm, None, None).unwrap().shift_grid().is_some());
     }
 
     #[test]
     fn strict_mode_refuses_helmert_fallback() {
-        let gk = GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() };
+        let gk = {
+            let mut gk = GeoKeys::default();
+            gk.geographic_type = Some(4267);
+            gk
+        };
         let nad27 = CrsModel::from_epsg(4267).unwrap();
         let lax = ShiftGridRegistry::default();
         assert_eq!(lax.attach_for(nad27.clone(), &gk, None, None).unwrap(), nad27);
         let (strict, _) = ShiftGridRegistry::load_with(GridSources { strict: true, ..GridSources::default() }, &[]);
         let err = strict.attach_for(nad27, &gk, None, None).unwrap_err();
-        assert!(matches!(err, cogzilla_proj::ProjError::UnsupportedCrs { .. }));
+        assert!(matches!(err, cogzilla_proj::CrsError::UnsupportedEpsg { .. } | cogzilla_proj::CrsError::Unsupported { .. }));
         assert_eq!(crate::TilerError::from(err).kind(), cogzilla_proj::ErrorKind::Unsupported);
         // Datums with no Helmert approximation are unaffected.
-        let wgs = GeoKeys { geographic_type: Some(4326), ..GeoKeys::default() };
-        assert!(strict.attach_for(CrsModel::Geographic, &wgs, None, None).is_ok());
+        let wgs = {
+            let mut gk = GeoKeys::default();
+            gk.geographic_type = Some(4326);
+            gk
+        };
+        assert!(strict.attach_for(CrsModel::WGS84, &wgs, None, None).is_ok());
     }
 
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -346,10 +377,14 @@ pub(super) mod multi_grid {
         let _unused = ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap();
         let (reg, errs) = ShiftGridRegistry::load_with(GridSources::default(), &[(4267, "us_noaa_conus.tif".into())]);
         assert!(errs[0].contains("not found"), "{errs:?}");
-        let gk = GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() };
+        let gk = {
+            let mut gk = GeoKeys::default();
+            gk.geographic_type = Some(4267);
+            gk
+        };
         let m = reg.attach_for(CrsModel::from_epsg(4267).unwrap(), &gk, Some(1), None).unwrap();
         assert!(m.shift_grid().is_none());
-        assert!(reg.geoid_undulations(cogzilla_proj::VerticalDatum::Egm2008, &[(0.5, 0.5)]).await.is_err());
+        assert!(reg.geoid_undulations(crate::VerticalDatum::Egm2008, &[(0.5, 0.5)]).await.is_err());
         assert!(seen.lock().unwrap().is_empty());
     }
 }
@@ -379,19 +414,31 @@ mod review_fixes {
     fn datum_comes_from_the_epsg_definition() {
         let (reg, _) = proj_data_with_conus();
         // NAD83 / New York Long Island: never a NAD27 grid.
-        let ny = GeoKeys { projected_cs_type: Some(32118), ..GeoKeys::default() };
+        let ny = {
+            let mut gk = GeoKeys::default();
+            gk.projected_cs_type = Some(32118);
+            gk
+        };
         if let Ok(m) = CrsModel::from_epsg(32118) {
             assert!(reg.attach_for(m, &ny, None, None).unwrap().shift_grid().is_none());
         }
         // NAD27 / UTM 23N is NAD27.
-        let z23 = GeoKeys { projected_cs_type: Some(26723), ..GeoKeys::default() };
+        let z23 = {
+            let mut gk = GeoKeys::default();
+            gk.projected_cs_type = Some(26723);
+            gk
+        };
         assert!(reg.attach_for(CrsModel::from_epsg(26723).unwrap(), &z23, None, None).unwrap().shift_grid().is_some());
     }
 
     #[test]
     fn strict_mode_needs_full_coverage_and_has_no_fallback() {
         let (lax, strict) = proj_data_with_conus();
-        let gk = GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() };
+        let gk = {
+            let mut gk = GeoKeys::default();
+            gk.geographic_type = Some(4267);
+            gk
+        };
         let nad27 = CrsModel::from_epsg(4267).unwrap();
         let inside = Some([-97.9, 42.1, -97.4, 42.6]);
         let outside = Some([-120.0, 42.1, -97.4, 42.6]);
@@ -554,7 +601,11 @@ mod review_fixes {
         }
 
         fn nad27() -> (CrsModel, GeoKeys) {
-            (CrsModel::from_epsg(4267).unwrap(), GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() })
+            (CrsModel::from_epsg(4267).unwrap(), {
+                let mut gk = GeoKeys::default();
+                gk.geographic_type = Some(4267);
+                gk
+            })
         }
 
         /// `(dlon, dlat)` of the grid attached for dataset `id`, and whether it may be cached.

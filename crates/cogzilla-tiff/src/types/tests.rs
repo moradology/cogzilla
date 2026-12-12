@@ -17,6 +17,15 @@ fn sample_ifd(
         .build()
 }
 
+/// GeoKeys with the given model / projected / geographic codes (`GeoKeys` is `#[non_exhaustive]`).
+fn gk(model: Option<u16>, pcs: Option<u16>, gcs: Option<u16>) -> GeoKeys {
+    let mut keys = GeoKeys::default();
+    keys.model_type = model;
+    keys.projected_cs_type = pcs;
+    keys.geographic_type = gcs;
+    keys
+}
+
 fn index_with_geo_keys(geo_keys: GeoKeys) -> CogIndex {
     crate::fixture::CogIndexBuilder::from_ifds(Vec::new())
         .geo_keys(geo_keys)
@@ -25,52 +34,27 @@ fn index_with_geo_keys(geo_keys: GeoKeys) -> CogIndex {
 
 #[test]
 fn cog_index_epsg_standard_and_user_defined() {
-    let utm = index_with_geo_keys(GeoKeys {
-        model_type: Some(1),
-        projected_cs_type: Some(32610),
-        ..Default::default()
-    });
+    let utm = index_with_geo_keys(gk(Some(1), Some(32610), None));
     assert_eq!(utm.epsg(), Some(32610));
 
-    let wgs84 = index_with_geo_keys(GeoKeys {
-        model_type: Some(2),
-        geographic_type: Some(4326),
-        ..Default::default()
-    });
+    let wgs84 = index_with_geo_keys(gk(Some(2), None, Some(4326)));
     assert_eq!(wgs84.epsg(), Some(4326));
 
     // User-defined projected CRS (32767) with base geographic datum (4326) must return None,
     // NOT Some(32767) and NOT Some(4326).
-    let custom_proj = index_with_geo_keys(GeoKeys {
-        model_type: Some(1),
-        projected_cs_type: Some(32767),
-        geographic_type: Some(4326),
-        ..Default::default()
-    });
+    let custom_proj = index_with_geo_keys(gk(Some(1), Some(32767), Some(4326)));
     assert_eq!(custom_proj.epsg(), None);
 
     // User-defined geographic CRS (32767) must return None.
-    let custom_geog = index_with_geo_keys(GeoKeys {
-        model_type: Some(2),
-        geographic_type: Some(32767),
-        ..Default::default()
-    });
+    let custom_geog = index_with_geo_keys(gk(Some(2), None, Some(32767)));
     assert_eq!(custom_geog.epsg(), None);
 
     // Projected model with omitted projected_cs_type must not fall back to base geographic_type.
-    let omitted_pcs = index_with_geo_keys(GeoKeys {
-        model_type: Some(1),
-        projected_cs_type: None,
-        geographic_type: Some(4326),
-        ..Default::default()
-    });
+    let omitted_pcs = index_with_geo_keys(gk(Some(1), None, Some(4326)));
     assert_eq!(omitted_pcs.epsg(), None);
 
     // Zero / empty GeoKeys return None.
-    let zero_pcs = index_with_geo_keys(GeoKeys {
-        projected_cs_type: Some(0),
-        ..Default::default()
-    });
+    let zero_pcs = index_with_geo_keys(gk(None, Some(0), None));
     assert_eq!(zero_pcs.epsg(), None);
     assert_eq!(index_with_geo_keys(GeoKeys::default()).epsg(), None);
 }
@@ -86,24 +70,45 @@ fn ifd_tile_distinguishes_data_sparse_and_out_of_range() {
     );
     assert_eq!(
         chunky.tile(0, 0, 0).unwrap(),
-        TileLocation::Data { offset: 100, len: 128 }
+        TileLocation::Data {
+            offset: 100,
+            len: 128
+        }
     );
     assert_eq!(
         chunky.tile(0, 0, 2).unwrap(),
-        TileLocation::Data { offset: 100, len: 128 }
+        TileLocation::Data {
+            offset: 100,
+            len: 128
+        }
     );
     assert_eq!(chunky.tile(1, 0, 0).unwrap(), TileLocation::Sparse);
     assert!(matches!(
         chunky.tile(2, 0, 0),
-        Err(TiffError::TileOutOfRange { tx: 2, ty: 0, band: 0, .. })
+        Err(TiffError::TileOutOfRange {
+            tx: 2,
+            ty: 0,
+            band: 0,
+            ..
+        })
     ));
     assert!(matches!(
         chunky.tile(0, 2, 0),
-        Err(TiffError::TileOutOfRange { tx: 0, ty: 2, band: 0, .. })
+        Err(TiffError::TileOutOfRange {
+            tx: 0,
+            ty: 2,
+            band: 0,
+            ..
+        })
     ));
     assert!(matches!(
         chunky.tile(0, 0, 3),
-        Err(TiffError::TileOutOfRange { tx: 0, ty: 0, band: 3, .. })
+        Err(TiffError::TileOutOfRange {
+            tx: 0,
+            ty: 0,
+            band: 3,
+            ..
+        })
     ));
 
     // 2x2 tile grid, Planar 2-band: band 1 tile (0, 0) is sparse, band 1 tile (1, 1) has data.
@@ -115,16 +120,26 @@ fn ifd_tile_distinguishes_data_sparse_and_out_of_range() {
     );
     assert_eq!(
         planar.tile(1, 0, 0).unwrap(),
-        TileLocation::Data { offset: 20, len: 22 }
+        TileLocation::Data {
+            offset: 20,
+            len: 22
+        }
     );
     assert_eq!(planar.tile(0, 0, 1).unwrap(), TileLocation::Sparse);
     assert_eq!(
         planar.tile(1, 1, 1).unwrap(),
-        TileLocation::Data { offset: 80, len: 88 }
+        TileLocation::Data {
+            offset: 80,
+            len: 88
+        }
     );
     assert!(matches!(
         planar.tile(0, 0, 2),
-        Err(TiffError::TileOutOfRange { band: 2, bands: 2, .. })
+        Err(TiffError::TileOutOfRange {
+            band: 2,
+            bands: 2,
+            ..
+        })
     ));
 }
 
@@ -147,7 +162,10 @@ fn tiff_error_kind_classifies_every_variant() {
         ),
         (TiffError::InvalidHeader, ErrorKind::Corrupt),
         (
-            TiffError::UnsupportedSampleFormat { format: 9, bits: 32 },
+            TiffError::UnsupportedSampleFormat {
+                format: 9,
+                bits: 32,
+            },
             ErrorKind::Unsupported,
         ),
         (
@@ -195,9 +213,7 @@ fn tiff_error_kind_classifies_every_variant() {
             ErrorKind::Unsupported,
         ),
         (
-            TiffError::Codec(cogzilla_codec::CodecError::OutputLimitExceeded {
-                limit: 4096,
-            }),
+            TiffError::Codec(cogzilla_codec::CodecError::OutputLimitExceeded { limit: 4096 }),
             ErrorKind::LimitExceeded,
         ),
         (

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
-use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_kernel::{ColorFormula, CustomColormapLookup, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
@@ -60,7 +60,7 @@ pub struct CrsMosaicParams<'a> {
     pub nodata: Option<f64>,
     pub unscale: bool,
     pub colormap_explicit: bool,
-    pub custom_lut: Option<&'a CustomColormap>,
+    pub custom_lut: Option<&'a CustomColormapLookup>,
     pub color_formula: Option<&'a str>,
     pub has_rescale: bool,
     pub want_array: bool,
@@ -136,7 +136,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         .color_formula
         .map(ColorFormula::parse)
         .transpose()
-        .map_err(TilerError::BadRequest)?;
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     let (mut width, mut height) = p.fixed_dims.unwrap_or((0, 0));
     let mut acc = MosaicAcc::Unstarted;
     let mut fold_lease = tiler.working_mem.try_acquire(0)?;
@@ -213,8 +213,8 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         }
         let gk = &cogs[0].index.geo_keys;
         let same_crs = match p.dst_epsg {
-            4326 => matches!(crs, Some(CrsModel::Geographic)),
-            3857 => matches!(crs, Some(CrsModel::Epsg3857)),
+            4326 => matches!(crs, Some(CrsModel::WGS84)),
+            3857 => matches!(crs, Some(CrsModel::WEB_MERCATOR)),
             epsg => gk.projected_cs_type == Some(epsg) || gk.geographic_type == Some(epsg),
         };
         let resample = if same_crs { p.resampling } else { p.reproject };
@@ -425,7 +425,7 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
         (Some(map_after), _) => map_after.colour(&mut canvas),
         (None, Some(formula)) => {
             let grey = is_grey(&canvas);
-            formula.apply_buffer_in_place(&mut canvas, 4);
+            formula.apply_rgba(canvas.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
             if grey {
                 canvas.chunks_exact_mut(4).for_each(|px| (px[1], px[2]) = (px[0], px[0]));
             }

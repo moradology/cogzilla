@@ -49,7 +49,7 @@ async fn zarr_open_opts_sel_applies_without_default_pinned() {
         "sel=['time=300'] must pin axis 0 to index 2 even when require_pinned is false"
     );
 
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4).unwrap();
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4).unwrap();
     let buf = reader.read(&geobox, &ReadOpts::default()).await.unwrap();
     let vals = buf.band_f32_slice(0).unwrap();
     assert!(
@@ -109,7 +109,7 @@ async fn zarr_open_opts_custom_caps_honoured_on_opened_asset() {
     let plane_err = super::super::asset::sample_zarr_plane(
         &reader.asset,
         [0.0, 0.0, 4.0, 4.0],
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -163,7 +163,7 @@ async fn zarr_metadata_explicitly_rejects_unsupported_crs_and_missing_bounds() {
     .await
     .expect("valid zarr open");
     let valid_info = valid_reader.try_info().expect("valid zarr try_info");
-    assert_eq!(valid_info.crs, Some(CrsModel::Geographic));
+    assert_eq!(valid_info.crs, Some(CrsModel::WGS84));
     assert_eq!(valid_info.bounds_wgs84, [0.0, 0.0, 4.0, 4.0]);
 
     // 2. Zarr store with unsupported CRS (unmodellable CF grid_mapping) -> explicit error
@@ -323,9 +323,9 @@ async fn zarr_speckle_seam_continuity_across_read_and_render_raw_f32() {
     render_plan.resample = ResampleMode::Nearest;
 
     // Adjacent 4x3 cores (x=1..5, x=5..9, y=1..4) and their 8x3 union (x=1..9, y=1..4).
-    let left_gb = GeoBox::from_bbox([1.0, 1.0, 5.0, 4.0], CrsModel::Geographic, 4, 3).unwrap();
-    let right_gb = GeoBox::from_bbox([5.0, 1.0, 9.0, 4.0], CrsModel::Geographic, 4, 3).unwrap();
-    let union_gb = GeoBox::from_bbox([1.0, 1.0, 9.0, 4.0], CrsModel::Geographic, 8, 3).unwrap();
+    let left_gb = GeoBox::from_bbox([1.0, 1.0, 5.0, 4.0], CrsModel::WGS84, 4, 3).unwrap();
+    let right_gb = GeoBox::from_bbox([5.0, 1.0, 9.0, 4.0], CrsModel::WGS84, 4, 3).unwrap();
+    let union_gb = GeoBox::from_bbox([1.0, 1.0, 9.0, 4.0], CrsModel::WGS84, 8, 3).unwrap();
 
     let left_read = reader
         .read(&left_gb, &read_opts)
@@ -454,7 +454,7 @@ async fn zarr_speckle_seam_continuity_across_read_and_render_raw_f32() {
 
 #[tokio::test]
 async fn zarr_read_rejects_unsupported_band_selections_with_zero_chunk_reads() {
-    use cogzilla_kernel::ExprProgram;
+    use crate::ExprProgram;
 
     let mem = MemoryByteStore::new();
     insert_3d_time_store(&mem, "mem://reject_bands.zarr");
@@ -476,9 +476,9 @@ async fn zarr_read_rejects_unsupported_band_selections_with_zero_chunk_reads() {
     .expect("open zarr");
 
     let intersecting =
-        GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4).unwrap();
+        GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4).unwrap();
     let disjoint =
-        GeoBox::from_bbox([100.0, 100.0, 104.0, 104.0], CrsModel::Geographic, 4, 4).unwrap();
+        GeoBox::from_bbox([100.0, 100.0, 104.0, 104.0], CrsModel::WGS84, 4, 4).unwrap();
 
     let unsupported_selections = [
         BandSelection::ExprMulti(vec![ExprProgram::compile("b1").unwrap()]),
@@ -535,10 +535,10 @@ async fn zarr_vector_geojson_projected_crs_and_corner_lattice_edge_stitching() {
     .await
     .unwrap();
 
-    let proj = |lon, lat| CrsModel::Geographic.transform_point(&CrsModel::Epsg3857, lon, lat).unwrap();
+    let proj = |lon, lat| CrsModel::WGS84.transformer_to(&CrsModel::WEB_MERCATOR).point(lon, lat).ok().unwrap();
     let ((x0, y0), (xm, _), (x1, y1)) = (proj(1.0, 1.0), proj(5.0, 1.0), proj(9.0, 4.0));
-    let left_gb = GeoBox::from_bbox([x0, y0, xm, y1], CrsModel::Epsg3857, 16, 16).unwrap();
-    let right_gb = GeoBox::from_bbox([xm, y0, x1, y1], CrsModel::Epsg3857, 16, 16).unwrap();
+    let left_gb = GeoBox::from_bbox([x0, y0, xm, y1], CrsModel::WEB_MERCATOR, 16, 16).unwrap();
+    let right_gb = GeoBox::from_bbox([xm, y0, x1, y1], CrsModel::WEB_MERCATOR, 16, 16).unwrap();
 
     let mut plan = RenderPlan::new(
         RenderStyle::Vector {

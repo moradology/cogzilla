@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use cogzilla_codec::{DecodedBand, DecodedTile};
 #[cfg(feature = "expr-vm")]
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, LuptonParams,
+    ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, LuptonParams,
     OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
     fast_db_from_power,
 };
@@ -465,11 +465,13 @@ fn render_cpu_rgba_single_band_custom_lut_color_formula_and_continuous_alpha() {
     ).unwrap();
     assert_ne!(cf_raw[4], raw[4], "gamma 2 should shift midtone");
 
-    // 4. CustomColormap + ColorFormula (post-render path since cf_single_lut is None)
-    let custom_lut = CustomColormap::from_json_str(
+    // 4. CustomColormapLookup + ColorFormula (post-render path since cf_single_lut is None)
+    let custom_lut = CustomColormapLookup::from_json(
         r#"{"0":[10,20,30,255],"255":[200,100,50,255]}"#,
-        true,
+        cogzilla_kernel::colormap::JsonKind::Discrete,
+        cogzilla_kernel::ColormapKeys::Rescaled,
     )
+    .unwrap()
     .unwrap();
     let lut_raw = render_cpu_rgba(
         &sampler,

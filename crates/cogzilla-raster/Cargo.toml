@@ -14,6 +14,7 @@ categories = ["science::geo", "data-structures"]
 geojson = ["dep:serde_json"]
 
 [dependencies]
+pure-proj.workspace = true
 serde_json = { workspace = true, optional = true }
 
 [lints]

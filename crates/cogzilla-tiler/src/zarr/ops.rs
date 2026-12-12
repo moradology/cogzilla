@@ -2,9 +2,11 @@
 //! render-spec validation, CRS/bbox resolution, tile/contours/point/profile orchestration,
 //! and telemetry formatting.
 
+#[allow(unused_imports)]
+use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
-use cogzilla_kernel::{ColorFormula, CustomColormap};
+use cogzilla_kernel::ColorFormula;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::ComplexMode;
 use cogzilla_zarr::{
@@ -93,7 +95,12 @@ pub fn build_zarr_render_spec(p: ZarrRenderSpecParams<'_>) -> Result<ZarrRenderS
         });
     }
     let custom_cmap = match p.custom_colormap_json {
-        Some(j) => CustomColormap::parse_opt(j, p.has_rescale, p.colormap_type_linear).map_err(
+        Some(j) => crate::plan::dims::parse_custom_colormap(
+            j,
+            p.has_rescale,
+            crate::plan::dims::colormap_json_kind(p.colormap_type_linear, cogzilla_kernel::ColormapSpace::Srgb),
+        )
+        .map_err(
             |e| ZarrError::InvalidSelection {
                 detail: format!("invalid colormap JSON: {e}"),
             },
@@ -145,7 +152,7 @@ pub fn validate_point_query_spec(spec: &ZarrRenderSpec) -> Result<(), ZarrError>
 pub fn compile_zarr_pointwise_expressions(
     raw_expr: &str,
     available_bands: usize,
-) -> Result<Vec<(String, cogzilla_kernel::ExprProgram)>, ZarrError> {
+) -> Result<Vec<(String, crate::ExprProgram)>, ZarrError> {
     let parts: Vec<&str> = crate::algorithm_math::expression_parts(raw_expr).collect();
     if parts.is_empty() {
         return Err(ZarrError::InvalidSelection {
@@ -161,7 +168,7 @@ pub fn compile_zarr_pointwise_expressions(
     for part in parts {
         let prog = crate::algorithm_math::compile_expr_or_preset(
             part,
-            cogzilla_kernel::ExprProgram::MAX_OPS,
+            crate::ExprProgram::MAX_OPS,
             &[],
         )
         .map_err(|e| ZarrError::InvalidSelection {
@@ -196,7 +203,7 @@ pub fn zarr_expression_max_band(raw_expr: &str) -> u16 {
     for part in crate::algorithm_math::expression_parts(raw_expr) {
         if let Ok(prog) = crate::algorithm_math::compile_expr_or_preset(
             part,
-            cogzilla_kernel::ExprProgram::MAX_OPS,
+            crate::ExprProgram::MAX_OPS,
             &[],
         ) {
             for &b in &prog.used_bands {
@@ -207,9 +214,9 @@ pub fn zarr_expression_max_band(raw_expr: &str) -> u16 {
     max_b
 }
 
-/// Evaluate a pointwise [`cogzilla_kernel::ExprProgram`] over one or more `f32` band planes.
+/// Evaluate a pointwise [`crate::ExprProgram`] over one or more `f32` band planes.
 pub fn eval_zarr_expr_plane(
-    prog: &cogzilla_kernel::ExprProgram,
+    prog: &crate::ExprProgram,
     band_planes: &[Vec<f32>],
     len: usize,
 ) -> Vec<f32> {
@@ -309,7 +316,7 @@ pub fn resolve_zarr_bbox_request(
     }
     let (minx, miny, mut maxx, maxy) = (parts[0], parts[1], parts[2], parts[3]);
     let coord_epsg = coord_crs_epsg.unwrap_or(4326);
-    let coord_crs = CrsModel::from_epsg(coord_epsg).map_err(|e| ZarrError::UnsupportedCrs {
+    let coord_crs = CrsModel::from_epsg(u32::from(coord_epsg)).map_err(|e| ZarrError::UnsupportedCrs {
         crs: format!("EPSG:{coord_epsg}"),
         detail: e.to_string(),
     })?;
@@ -325,7 +332,7 @@ pub fn resolve_zarr_bbox_request(
     let dst_crs = if dst_epsg == coord_epsg {
         coord_crs.clone()
     } else {
-        CrsModel::from_epsg(dst_epsg).map_err(|e| ZarrError::UnsupportedCrs {
+        CrsModel::from_epsg(u32::from(dst_epsg)).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{dst_epsg}"),
             detail: e.to_string(),
         })?
@@ -347,7 +354,7 @@ pub fn resolve_zarr_contours_bounds(
     dst_crs_epsg: Option<u16>,
 ) -> Result<(CrsModel, u16, [f64; 4]), ZarrError> {
     let dst_epsg = dst_crs_epsg.unwrap_or(4326);
-    let dst_crs = CrsModel::from_epsg(dst_epsg).map_err(|e| ZarrError::UnsupportedCrs {
+    let dst_crs = CrsModel::from_epsg(u32::from(dst_epsg)).map_err(|e| ZarrError::UnsupportedCrs {
         crs: format!("EPSG:{dst_epsg}"),
         detail: e.to_string(),
     })?;
@@ -356,13 +363,13 @@ pub fn resolve_zarr_contours_bounds(
             Some((c, e)) => (c.clone(), *e),
             None => match coord_crs_epsg {
                 Some(code) => (
-                    CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
+                    CrsModel::from_epsg(u32::from(code)).map_err(|e| ZarrError::UnsupportedCrs {
                         crs: format!("EPSG:{code}"),
                         detail: e.to_string(),
                     })?,
                     code,
                 ),
-                None => (CrsModel::Geographic, 4326),
+                None => (CrsModel::WGS84, 4326),
             },
         };
         if !raw_bbox.iter().all(|v| v.is_finite()) || raw_bbox[1] >= raw_bbox[3] {
@@ -383,7 +390,7 @@ pub fn resolve_zarr_contours_bounds(
         } else {
             reproject_bbox_between_crs(raw_bbox, &in_crs, &dst_crs)?
         }
-    } else if dst_epsg == geo.crs.epsg.unwrap_or(4326)
+    } else if u32::from(dst_epsg) == geo.crs.epsg.unwrap_or(4326)
         && ((dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees())
             || (dst_crs.is_web_mercator() && geo.crs.model.is_web_mercator()))
     {
@@ -403,7 +410,7 @@ pub fn resolve_zarr_feature_bounds(
     dst_crs_epsg: Option<u16>,
 ) -> Result<(CrsModel, u16, [f64; 4]), ZarrError> {
     let dst_epsg = dst_crs_epsg.or(coord_crs_epsg).unwrap_or(4326);
-    let dst_crs = CrsModel::from_epsg(dst_epsg).map_err(|e| ZarrError::UnsupportedCrs {
+    let dst_crs = CrsModel::from_epsg(u32::from(dst_epsg)).map_err(|e| ZarrError::UnsupportedCrs {
         crs: format!("EPSG:{dst_epsg}"),
         detail: e.to_string(),
     })?;
@@ -419,22 +426,26 @@ pub fn resolve_zarr_feature_bounds(
     Ok((dst_crs, dst_epsg, dst_bounds))
 }
 
+/// Evaluate an optional single-band expression on a scalar `f32` plane in place, returning `Vec<f32>`.
+pub fn eval_scalar_plane_expr_f32(mut plane: Vec<f32>, spec: &ZarrRenderSpec) -> Vec<f32> {
+    if let Some(prog) = spec.expr.as_ref() {
+        for v in &mut plane {
+            *v = if v.is_finite() {
+                prog.eval(&[*v])
+            } else {
+                f32::NAN
+            };
+        }
+    }
+    plane
+}
+
 /// Evaluate an optional single-band expression on a scalar `f32` plane, returning `Vec<f64>`.
 pub fn eval_scalar_plane_expr_f64(plane: Vec<f32>, spec: &ZarrRenderSpec) -> Vec<f64> {
-    if let Some(prog) = spec.expr.as_ref() {
-        plane
-            .into_iter()
-            .map(|v| {
-                if v.is_finite() {
-                    prog.eval(&[v]) as f64
-                } else {
-                    f64::NAN
-                }
-            })
-            .collect()
-    } else {
-        plane.into_iter().map(f64::from).collect()
-    }
+    eval_scalar_plane_expr_f32(plane, spec)
+        .into_iter()
+        .map(f64::from)
+        .collect()
 }
 
 /// Resolved multiscale Zarr variable target for `POST /zarr/profile`.

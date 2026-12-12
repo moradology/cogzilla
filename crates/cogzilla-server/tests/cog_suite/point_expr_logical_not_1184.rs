@@ -15,7 +15,7 @@ use hyper::StatusCode;
 use serde_json::{Value, json};
 
 fn lonlat_to_utm(epsg: u16, lon: f64, lat: f64) -> (f64, f64) {
-    CrsModel::from_epsg(epsg).unwrap().from_lonlat_deg(lon, lat)
+    CrsModel::from_epsg(u32::from(epsg)).unwrap().from_lonlat_deg(lon, lat)
 }
 
 #[tokio::test]
@@ -41,25 +41,31 @@ async fn bitemporal_mosaic_point_and_tile_logical_not_over_predicates() {
         &vec![5.0f32; n_px],
     );
 
-    let wgs_main = utm.wgs84_bounds(
-        &cogzilla_raster::Affine2D { a: 150.0, b: 0.0, c: ox, d: 0.0, e: -150.0, f: oy },
-        None,
-        64,
-        64,
-    );
-    let wgs_t1_only = utm.wgs84_bounds(
-        &cogzilla_raster::Affine2D {
-            a: 150.0,
-            b: 0.0,
-            c: ox_t1_only,
-            d: 0.0,
-            e: -150.0,
-            f: oy_t1_only,
-        },
-        None,
-        64,
-        64,
-    );
+    let wgs_main = utm
+        .wgs84_bounds(
+            &cogzilla_raster::Affine2D { a: 150.0, b: 0.0, c: ox, d: 0.0, e: -150.0, f: oy },
+            None,
+            64,
+            64,
+        )
+        .to_unwrapped_bounds()
+        .to_array();
+    let wgs_t1_only = utm
+        .wgs84_bounds(
+            &cogzilla_raster::Affine2D {
+                a: 150.0,
+                b: 0.0,
+                c: ox_t1_only,
+                d: 0.0,
+                e: -150.0,
+                f: oy_t1_only,
+            },
+            None,
+            64,
+            64,
+        )
+        .to_unwrapped_bounds()
+        .to_array();
 
     let fc_path = p.join("catalog.json");
     let fc_json = json!({

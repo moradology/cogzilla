@@ -45,7 +45,11 @@ fn decode_jxl_float_sample(raw: i32, bits_per_sample: u32, exp_bits: u32) -> f32
     }
     let sign_shift = bits_per_sample.saturating_sub(1);
     let mant_bits = bits_per_sample.saturating_sub(exp_bits + 1);
-    let mant_mask = if mant_bits >= 32 { u32::MAX } else { (1u32 << mant_bits) - 1 };
+    let mant_mask = if mant_bits >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << mant_bits) - 1
+    };
     let exp_mask = (1u32 << exp_bits) - 1;
     let sign = (raw_u >> sign_shift) & 1;
     let exp = (raw_u >> mant_bits) & exp_mask;
@@ -381,8 +385,8 @@ fn extract_band(
                                     (s >> shift).clamp(0, 255) as u8
                                 }
                                 BitDepth::FloatSample { .. } => {
-                                    (grid_sample_f32(buf, x, y, bd) * 255.0 + 0.5)
-                                        .clamp(0.0, 255.0) as u8
+                                    (grid_sample_f32(buf, x, y, bd) * 255.0 + 0.5).clamp(0.0, 255.0)
+                                        as u8
                                 }
                             }
                         }
@@ -414,10 +418,7 @@ fn extract_band(
                 u16::MAX
             };
             let nd_u16 = nodata.and_then(|nd| {
-                (nd.is_finite()
-                    && nd >= 0.0
-                    && nd <= max_u16 as f32
-                    && nd.fract() == 0.0)
+                (nd.is_finite() && nd >= 0.0 && nd <= max_u16 as f32 && nd.fract() == 0.0)
                     .then_some(nd as u16)
             });
             let mut data = vec![0u16; pixels];
@@ -442,7 +443,8 @@ fn extract_band(
                                 }
                                 BitDepth::FloatSample { .. } => {
                                     (grid_sample_f32(buf, x, y, bd) * scale_f + 0.5)
-                                        .clamp(0.0, scale_f) as u16
+                                        .clamp(0.0, scale_f)
+                                        as u16
                                 }
                             }
                         }

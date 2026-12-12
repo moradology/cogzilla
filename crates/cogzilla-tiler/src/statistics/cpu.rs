@@ -102,7 +102,7 @@ pub(super) fn finalize_acc_with_optional_gpu(
     gpu_dtype: HistDtype,
     finalize: &BandStatsFinalize<'_>,
 ) -> serde_json::Value {
-    if let BandStatsAcc::Floats(ref vals) = acc
+    if let Some(vals) = acc.f32_values()
         && !finalize.opts.categorical
         && finalize.opts.histogram_edges.is_none()
         && let Some(gpu_ref) = gpu
@@ -156,7 +156,7 @@ impl StatsTileSampler<'_> {
             let xs = &xs_all[tx as usize];
             let ys = &ys_all[ty as usize];
             if !xs.is_empty() && !ys.is_empty() {
-                let _ = acc.push_tile_coords(&band.data, tw, xs, ys, transform);
+                let _ = acc.push_tile_coords(&cogzilla_zonal::band_data(&band.data), tw, xs, ys, transform);
             }
         } else if self.step > 1 {
             let x0_tile = (tx * self.ifd.tile_width) as usize;
@@ -174,7 +174,7 @@ impl StatsTileSampler<'_> {
                 None => None,
             };
             let _ = acc.push_tile_strided_with(
-                &band.data,
+                &cogzilla_zonal::band_data(&band.data),
                 TileStrideWindow {
                     tile_width: tw,
                     x_max,
@@ -188,10 +188,10 @@ impl StatsTileSampler<'_> {
             );
         } else if let Some(masks) = self.tile_masks {
             if let Some(ref mask_bits) = masks[ti] {
-                let _ = acc.push_tile_masked(&band.data, tw, x_max, y_max, mask_bits, transform);
+                let _ = acc.push_tile_masked(&cogzilla_zonal::band_data(&band.data), tw, x_max, y_max, mask_bits, transform);
             }
         } else {
-            let _ = acc.push_tile_unmasked(&band.data, tw, x_max, y_max, transform);
+            let _ = acc.push_tile_unmasked(&cogzilla_zonal::band_data(&band.data), tw, x_max, y_max, transform);
         }
     }
 }
@@ -269,6 +269,7 @@ pub(super) fn compute_statistics_checked(
     if let Some(ref exprs) = opts.expressions
         && !exprs.is_empty()
     {
+        let exprs = &crate::ExprProgram::wrap_all(exprs);
         return Ok(compute_expression_statistics_cpu(
             &ExprStatsParams {
                 cog,
@@ -366,7 +367,7 @@ pub(super) fn compute_statistics_checked(
                         )
                         .and_then(crate::gpu::GpuBboxResult::into_stats)?;
                     let bname = format!("b{}", b + 1);
-                    let dtype = HistDtype::for_sample_type(ifd.sample_type, unscale);
+                    let dtype = cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale);
                     Some((bname.clone(), gpu_band_stats_to_json(&gs, total_pixels, &bname, opts, dtype, None)?))
                 }) {
                     return Ok(gpu_val);
@@ -378,9 +379,9 @@ pub(super) fn compute_statistics_checked(
     let mut per_band: Vec<BandStatsAcc> = (0..count)
         .map(|b| {
             if unscale && band_unscale_needs_f64(cog, b) {
-                BandStatsAcc::Floats64(Vec::with_capacity(denom_pixels))
+                BandStatsAcc::f64_with_capacity(denom_pixels)
             } else {
-                BandStatsAcc::for_sample_type(ifd.sample_type, denom_pixels)
+                cogzilla_zonal::band_stats_acc_for(ifd.sample_type, denom_pixels)
             }
         })
         .collect();
@@ -444,7 +445,7 @@ pub(super) fn compute_statistics_checked(
         let val = finalize_acc_with_optional_gpu(
             acc,
             gpu,
-            HistDtype::for_sample_type(ifd.sample_type, unscale),
+            cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale),
             &BandStatsFinalize {
                 denom_pixels,
                 unscale,

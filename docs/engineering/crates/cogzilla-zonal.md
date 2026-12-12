@@ -9,23 +9,15 @@ paths:
 
 # `cogzilla-zonal`
 
-Owns exact analytical zonal statistics (exactextract-style scanline coverage), band and tile statistics, histograms, streaming vector zone sources (FlatGeobuf and GeoParquet), and GeoBox vector label burning. It does not read raster tiles (that lives in `cogzilla-tiff` and `cogzilla-io`), and it does not own HTTP or endpoint shaping (see `cogzilla-tiler`).
+[exactcover](https://github.com/moradology/exactcover) owns rasterization, coverage and reducers. This crate connects them to Cogzilla grids, CRS transforms and band data.
 
 ## Module map
 
-- `src/band_stats.rs` — `BandStats`, accumulators, quantiles, tile stride windows; tests in `src/band_stats/`
-- `src/reducers.rs` — exact grid-polygon and weighted reducers, `StreamingZonalAcc`; tests in `src/reducers/tests.rs`
-- `src/coverage.rs` — polygon-to-pixel coverage, geodesic length and area helpers
-- `src/polygon.rs` — `PolygonMask`, GeoJSON zone output; tests in `src/polygon/tests.rs`
-- `src/polygon_area.rs` — polygon area computation (crate-private)
-- `src/histogram.rs` — bin builders and binners; tests in `src/histogram/tests.rs`
-- `src/burn.rs` — `burn_zones_to_grid` GeoBox label burning; tests in `src/burn/tests.rs`
-- `src/zones.rs` — `ZoneSource`, `FgbZoneSource`, `DefaultZoneStore`, feature streams; tests in `src/zones/`
-- `src/zones_parquet.rs` — `GeoparquetZoneSource` and WKB parsing (`parquet` feature); tests in `src/zones_parquet/`
-- `src/zone_types.rs` — shared zone value and geometry types
-- `src/crs.rs` — EPSG coordinate-reference parsing
-- `src/error.rs` — `ZonalError` and `ErrorKind`; tests in `src/error/tests.rs`
-- `tests/` — integration suites (`zonal_exact_coverage_oracle.rs`, `zonal_math.rs`)
+- `src/lib.rs` exports coverage and histogram functions.
+- `src/crs.rs` handles CRS-aware operations.
+- `src/band_stats.rs` adapts band statistics.
+- `src/zone_types.rs` exposes zone geometry and values.
+- `src/segment.rs` handles segment operations.
 
 ## Key types and entrypoints
 

@@ -9,7 +9,7 @@ use cogzilla_catalog::catalog::{CatalogQuery, SceneCatalog};
 #[cfg(feature = "mosaic")]
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
 #[cfg(any(feature = "stac", feature = "mosaic"))]
-use cogzilla_kernel::point_expr::Program as PointProgram;
+use cogzilla_kernel::point_expr::NumexprProgram as PointProgram;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 #[cfg(feature = "zarr")]
@@ -232,10 +232,10 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
             )?;
         }
         if !mode.is_single_asset() && let Some(own_expr) = own.as_deref() {
-            let prog = PointProgram::parse(own_expr, nb).map_err(TilerError::BadRequest)?;
+            let prog = PointProgram::parse(own_expr, nb).map_err(|e| TilerError::BadRequest(e.to_string()))?;
             for (r_i, row) in mat.rows.iter().enumerate() {
-                for part in 0..prog.len() {
-                    stack_rows[r_i].push(prog.eval(part, row));
+                for part in 0..prog.outputs().len() {
+                    stack_rows[r_i].push(crate::shims::point_eval(&prog, part, row));
                 }
             }
             for part_str in expression_parts(own_expr) {
@@ -341,7 +341,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         {
             (raw_3857[idx][0], raw_3857[idx][1])
         } else {
-            cogzilla_proj::mercator::lonlat_deg_to_mercator(lon, lat)
+            cogzilla_proj::lonlat_deg_to_mercator(lon, lat)
         };
         let mut q = build_query([mx, my, mx, my]);
         q.wgs84_bbox = Some([lon, lat, lon, lat]);
@@ -494,16 +494,16 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
 
     let expr_prog = if let Some(expr) = opts.expr_raw {
         let expanded = super::parse::expand_batch_spectral_presets(expr, raw_nb)?;
-        let prog = cogzilla_kernel::point_expr::Program::parse(&expanded, raw_nb)
-            .map_err(TilerError::BadRequest)?;
-        let out_len = prog.len();
-        band_descriptions = prog.describe(&band_descriptions);
+        let prog = cogzilla_kernel::point_expr::NumexprProgram::parse(&expanded, raw_nb)
+            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+        let out_len = prog.outputs().len();
+        band_descriptions = crate::shims::point_describe(&prog, &band_descriptions);
         band_names = (1..=out_len).map(|i| format!("b{i}")).collect();
         Some(prog)
     } else {
         None
     };
-    let fold_nb = expr_prog.as_ref().map_or(raw_nb, cogzilla_kernel::point_expr::Program::len);
+    let fold_nb = expr_prog.as_ref().map_or(raw_nb, |p| p.outputs().len());
     if opts.pixel_selection.by_last_band() && fold_nb < 2 {
         return Err(TilerError::BadRequest(
             "lastbandlow/lastbandhigh pixel_selection requires at least 2 bands".into(),
@@ -573,8 +573,8 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                     continue;
                 }
                 expr_row.clear();
-                for part in 0..prog.len() {
-                    expr_row.push(prog.eval(part, row));
+                for part in 0..prog.outputs().len() {
+                    expr_row.push(crate::shims::point_eval(prog, part, row));
                 }
                 fold.add(expr_row.iter().copied(), false);
             } else {

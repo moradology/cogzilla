@@ -93,8 +93,8 @@ fn with_dim(p: &mut WebMercatorTileParams<'_>, dim: u32) {
 
 #[tokio::test]
 async fn planes_branch_renders_png_npy_jpg_odd_size_and_rejects_unsupported() {
-    let tile = TileCoord { z: 2, x: 1, y: 1 };
-    let (w, s, e, n) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(2, 1, 1);
+    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
     let store = MemoryByteStore::new();
     let uri = "mem://tile_ops_planes_3857.tif";
     store.insert(
@@ -171,8 +171,8 @@ async fn planes_branch_renders_png_npy_jpg_odd_size_and_rejects_unsupported() {
 
 #[tokio::test]
 async fn mosaic_branch_validation_errors() {
-    let tile = TileCoord { z: 2, x: 1, y: 1 };
-    let (w, s, e, n) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(2, 1, 1);
+    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
     let store = MemoryByteStore::new();
     let uri_3b = "mem://tile_ops_val_3b.tif";
     let uri_1b = "mem://tile_ops_val_1b.tif";
@@ -235,8 +235,8 @@ async fn mosaic_branch_validation_errors() {
 
 #[tokio::test]
 async fn mosaic_branch_renders_png_geotiff_and_npy_paths() {
-    let tile = TileCoord { z: 2, x: 1, y: 1 };
-    let (w, s, e, n) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(2, 1, 1);
+    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
     let store = MemoryByteStore::new();
     let uri_u16 = "mem://tile_ops_mosaic_u16.tif";
     store.insert(
@@ -299,9 +299,9 @@ async fn mosaic_branch_renders_png_geotiff_and_npy_paths() {
 async fn first_npy_tile_reads_only_until_it_is_covered() {
     use crate::mosaic::loader::gated_store::{GateMode, GatedStore};
 
-    let tile = TileCoord { z: 2, x: 1, y: 1 };
+    let tile = TileCoord::new(2, 1, 1);
     let dim = 256;
-    let (w, s, e, n) = tile_bounds_3857(tile);
+    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
     let bbox = [w, s, e, n];
     let mem = MemoryByteStore::new();
     let full = "mem://first/full.tif";
@@ -363,8 +363,8 @@ async fn first_npy_tile_reads_only_until_it_is_covered() {
 /// #2059: each resampled integer scene rounds as read before the pixel selection.
 #[tokio::test]
 async fn mosaic_branch_rounds_resampled_uint8_scenes_2059() {
-    let tile = TileCoord { z: 2, x: 1, y: 1 };
-    let (w, s, e, _) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(2, 1, 1);
+    let [w, s, e, _] = tile_bounds_3857(tile).to_array();
     let res = (e - w) / 256.0;
     // 0.3 of a pixel off the tile's grid: columns of 18 and 20 read as 18.6 and 19.4.
     let bbox = [w - 4.3 * res, s - 4.0 * res, w + 259.7 * res, s + 260.0 * res];
@@ -402,8 +402,8 @@ async fn mosaic_branch_rounds_resampled_uint8_scenes_2059() {
 
 #[tokio::test]
 async fn mosaic_branch_selection_and_exact_formula() {
-    let tile = TileCoord { z: 2, x: 1, y: 1 };
-    let (w, s, e, n) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(2, 1, 1);
+    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
     let store = MemoryByteStore::new();
     let uri_a = "mem://tile_ops_sel_a.tif";
     let uri_b = "mem://tile_ops_sel_b.tif";

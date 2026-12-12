@@ -244,7 +244,7 @@ pub async fn resolve_temporal_part_dims<S: CogBlockStore>(
     if let Some(u) = first_cog
         && let Ok(cog) = tiler.open_cog(u).await
     {
-        let crs = tiler.get_or_build_crs(&cog).unwrap_or(CrsModel::Geographic);
+        let crs = tiler.get_or_build_crs(&cog).unwrap_or(CrsModel::WGS84);
         let res = super::warp_math::warped_resolution_crs(&crs, &cog, dst_crs).unwrap_or(1.0);
         let (w, h) = super::warp_math::part_dims(size, out_bbox, res);
         return (w.clamp(1, 4096) as u32, h.clamp(1, 4096) as u32);
@@ -280,11 +280,11 @@ pub fn resolve_temporal_tile_geom(
         if z > 30 || (x as u64) >= (1u64 << z) || (y as u64) >= (1u64 << z) {
             return Ok(None);
         }
-        let coord = cogzilla_proj::TileCoord { z: z as u8, x, y };
+        let coord = cogzilla_proj::TileCoord::new(z as u8, x, y);
         let buf_bbox = if buffer > 0.0 {
             buffered_3857(coord.z, coord.x, coord.y, buffer, side)
         } else {
-            let (w, s, e, n) = cogzilla_proj::tile_bounds_3857(coord);
+            let [w, s, e, n] = cogzilla_proj::tile_bounds_3857(coord).to_array();
             [w, s, e, n]
         };
         Ok(Some(TemporalTileGeom {
@@ -293,7 +293,7 @@ pub fn resolve_temporal_tile_geom(
             y: coord.y,
             geom: super::tms_ops::tile_polygon_wgs84(coord),
             buf_bbox,
-            dst_crs: CrsModel::Epsg3857,
+            dst_crs: CrsModel::WEB_MERCATOR,
         }))
     } else {
         let Some((matrix, x, y)) = super::tms_ops::parse_tms_tile_addr(tms_def, zs, xs, y).map_err(Ok)? else {

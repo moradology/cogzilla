@@ -77,24 +77,21 @@ fn wait_map_rx_classified_distinguishes_all_outcomes() {
     // Map error
     let (tx, rx) = mpsc::channel();
     tx.send(Err(wgpu::BufferAsyncError)).unwrap();
-    let err =
-        GpuCompletionPoller::wait_map_rx_classified(&rx, Duration::from_millis(50), &health)
-            .expect_err("map error must fail");
+    let err = GpuCompletionPoller::wait_map_rx_classified(&rx, Duration::from_millis(50), &health)
+        .expect_err("map error must fail");
     assert!(matches!(err, MapWaitError::Map(_)), "got {err:?}");
 
     // Callback dropped
     let (tx, rx) = mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
     drop(tx);
-    let err =
-        GpuCompletionPoller::wait_map_rx_classified(&rx, Duration::from_millis(50), &health)
-            .expect_err("dropped callback must fail");
+    let err = GpuCompletionPoller::wait_map_rx_classified(&rx, Duration::from_millis(50), &health)
+        .expect_err("dropped callback must fail");
     assert!(matches!(err, MapWaitError::CallbackDropped), "got {err:?}");
 
     // Timeout
     let (_tx, rx) = mpsc::channel();
-    let err =
-        GpuCompletionPoller::wait_map_rx_classified(&rx, Duration::from_millis(20), &health)
-            .expect_err("pending channel must time out");
+    let err = GpuCompletionPoller::wait_map_rx_classified(&rx, Duration::from_millis(20), &health)
+        .expect_err("pending channel must time out");
     assert!(matches!(err, MapWaitError::Timeout(_)), "got {err:?}");
 
     // Device lost
@@ -102,12 +99,9 @@ fn wait_map_rx_classified_distinguishes_all_outcomes() {
     lost_health.mark_unhealthy("simulated lost");
     let (tx, rx) = mpsc::channel();
     tx.send(Ok(())).unwrap();
-    let err = GpuCompletionPoller::wait_map_rx_classified(
-        &rx,
-        Duration::from_millis(50),
-        &lost_health,
-    )
-    .expect_err("unhealthy device must fail even with ready callback");
+    let err =
+        GpuCompletionPoller::wait_map_rx_classified(&rx, Duration::from_millis(50), &lost_health)
+            .expect_err("unhealthy device must fail even with ready callback");
     assert!(matches!(err, MapWaitError::DeviceLost(_)), "got {err:?}");
 }
 
@@ -138,9 +132,9 @@ fn staging_buffer_with_bytes(ctx: &crate::context::GpuContext, data: &[u8]) -> w
 
 #[test]
 fn readback_staging_unmaps_buffer_on_callback_panic_1666() {
-    let Some(ctx) = crate::context::test_gpu_context(
-        "readback_staging_unmaps_buffer_on_callback_panic_1666",
-    ) else {
+    let Some(ctx) =
+        crate::context::test_gpu_context("readback_staging_unmaps_buffer_on_callback_panic_1666")
+    else {
         return;
     };
     let poller = ctx.poller();
@@ -153,7 +147,10 @@ fn readback_staging_unmaps_buffer_on_callback_panic_1666() {
             panic!("intentional readback callback panic (#1666)");
         });
     }));
-    assert!(panicked.is_err(), "callback panic must unwind out of readback_staging");
+    assert!(
+        panicked.is_err(),
+        "callback panic must unwind out of readback_staging"
+    );
 
     // If UnmapGuard failed to drop BufferView first and unmap `staging_buf` during unwind,
     // this immediate re-map on the same buffer would fail or poison the device.

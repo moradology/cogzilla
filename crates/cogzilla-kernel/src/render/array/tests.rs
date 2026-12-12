@@ -43,7 +43,10 @@ fn render_f32_array_non_square_png_jpeg_webp_and_raw() {
     }
 
     // JPEG
-    #[cfg(any(all(feature = "mozjpeg", not(target_arch = "wasm32")), feature = "jpeg-encode"))]
+    #[cfg(any(
+        all(feature = "mozjpeg", not(target_arch = "wasm32")),
+        feature = "jpeg-encode"
+    ))]
     {
         let jpeg = render_f32_array(
             &data,
@@ -60,7 +63,10 @@ fn render_f32_array_non_square_png_jpeg_webp_and_raw() {
     }
 
     // WebP
-    #[cfg(any(all(feature = "c-codecs", not(target_arch = "wasm32")), feature = "webp-encode"))]
+    #[cfg(any(
+        all(feature = "c-codecs", not(target_arch = "wasm32")),
+        feature = "webp-encode"
+    ))]
     {
         let webp = render_f32_array(
             &data,
@@ -68,7 +74,9 @@ fn render_f32_array_non_square_png_jpeg_webp_and_raw() {
             h,
             &SingleBandStyle::default()
                 .rescale(0.0, 510.0)
-                .format(OutputFormat::Webp { quality: Some(80.0) }),
+                .format(OutputFormat::Webp {
+                    quality: Some(80.0),
+                }),
         )
         .unwrap();
         assert!(webp.len() > 12);

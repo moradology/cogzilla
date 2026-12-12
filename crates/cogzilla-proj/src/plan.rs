@@ -1,10 +1,11 @@
 //! Precomputed tile coordinate plans (`CoordPlan`) mapping output XYZ/TMS pixels to source IFD space.
 
-use cogzilla_raster::Affine2D;
+use crate::Affine2D;
 
-use crate::crs::CrsModel;
-use crate::mercator::{TileCoord, mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857};
-use crate::rpc::{ElevationSampler, RpcModel};
+use crate::sensor::{ElevationSampler, RpcModel};
+use crate::{TileCoord, mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857};
+use crate::tiles::from_3857;
+use crate::{CrsModel, Projection};
 
 /// Configuration for adaptive quadtree coordinate-grid filling ([`fill_cell`] / [`fill_adaptive_grid`]).
 #[derive(Debug, Clone, Copy)]
@@ -819,18 +820,18 @@ impl<const N: usize> CoordPlan<N> {
         let Some(poly) = gcp_poly else {
             return Self::build_affine(crs, crs_to_pixel, ifd_w, ifd_h, tile);
         };
-        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
         let step_x = (max_x - min_x) / (N as f64);
         let step_y = (max_y - min_y) / (N as f64);
         let domain = crs.lon_domain_from_crs_to_pixel(crs_to_pixel, ifd_w);
         Self::build_exact_2d(ifd_w, ifd_h, |px, py| {
             let my = max_y - (py as f64 + 0.5) * step_y;
             let mx = min_x + (px as f64 + 0.5) * step_x;
-            let (sx, sy) = crs.project_from_3857_outlined(mx, my);
+            let (sx, sy) = from_3857(crs, mx, my);
             if !sx.is_finite() || !sy.is_finite() {
                 return (f32::NAN, f32::NAN);
             }
-            let (col, row) = poly.crs_to_pixel(domain.wrap_lon_into_domain(sx), sy);
+            let (col, row) = poly.crs_to_pixel(domain.wrap(sx), sy);
             ((col - 0.5) as f32, (row - 0.5) as f32)
         })
     }
@@ -843,61 +844,64 @@ impl<const N: usize> CoordPlan<N> {
         ifd_h: u32,
         tile: TileCoord,
     ) -> Option<Self> {
-        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
         let step_x = (max_x - min_x) / (N as f64);
         let step_y = (max_y - min_y) / (N as f64);
 
-        let branch_lon0: Option<f64> = match crs.unshifted() {
-            CrsModel::Sinusoidal(p) => Some(p.lon0),
-            CrsModel::EqualEarth(p) => Some(p.lon0),
-            CrsModel::Mollweide(p) => Some(p.lon0),
-            CrsModel::Albers(p) => Some(p.lon0),
-            CrsModel::LambertConformalConic(p) => Some(p.lon0),
-            CrsModel::CylindricalEqualArea(p) => Some(p.lon0),
-            CrsModel::Equirectangular(p) => Some(p.lon0),
-            CrsModel::Mercator(p) => Some(p.lon0),
-            CrsModel::Geostationary(p) => Some(p.lon0),
+        let branch_lon0: Option<f64> = match crs.projection() {
+            Projection::Sinusoidal(p) => Some(p.lon0_deg()),
+            Projection::EqualEarth(p) => Some(p.lon0_deg()),
+            Projection::Mollweide(p) => Some(p.lon0_deg()),
+            Projection::Albers(p) => Some(p.lon0_deg()),
+            Projection::LambertConformalConic(p) => Some(p.lon0_deg()),
+            Projection::CylindricalEqualArea(p) => Some(p.lon0_deg()),
+            Projection::Equirectangular(p) => Some(p.lon0_deg()),
+            Projection::Mercator(p) => Some(p.lon0_deg()),
+            Projection::Geostationary(p) => Some(p.lon0_deg()),
             _ => None,
-        };
+        }
+        .map(f64::to_radians);
         let straddles_branch_cut = branch_lon0.is_some_and(|lon0| {
             let (lon_w, _) = mercator_to_lonlat_rad(min_x + 0.5 * step_x, max_y);
             let (lon_e, _) = mercator_to_lonlat_rad(max_x - 0.5 * step_x, max_y);
             wrap_rad_pi(lon_w - lon0) > 0.0 && wrap_rad_pi(lon_e - lon0) < 0.0
         });
 
+        // The separable fast path assumes no datum shift between WGS84 and the source CRS.
         if crs_to_pixel.is_axis_aligned()
             && !straddles_branch_cut
+            && crs.datum_bridge().is_wgs84()
             && matches!(
-                crs,
-                CrsModel::Epsg3857
-                    | CrsModel::WorldMercator
-                    | CrsModel::Geographic
-                    | CrsModel::CylindricalEqualArea(_)
-                    | CrsModel::Equirectangular(_)
-                    | CrsModel::Mercator(_)
+                crs.projection(),
+                Projection::WebMercator
+                    | Projection::WorldMercator
+                    | Projection::Geographic
+                    | Projection::CylindricalEqualArea(_)
+                    | Projection::Equirectangular(_)
+                    | Projection::Mercator(_)
             )
         {
             let mx_at = |px: usize| min_x + (px as f64 + 0.5) * step_x;
             let my_at = |py: usize| max_y - (py as f64 + 0.5) * step_y;
-            let (u, min_u, max_u, v, min_v, max_v) = match crs {
-                CrsModel::Epsg3857 => {
+            let (u, min_u, max_u, v, min_v, max_v) = match crs.projection() {
+                Projection::WebMercator => {
                     let (u, lo_u, hi_u) = fill_axis::<N>(mx_at, crs_to_pixel.a, crs_to_pixel.c);
                     let (v, lo_v, hi_v) = fill_axis::<N>(my_at, crs_to_pixel.e, crs_to_pixel.f);
                     (u, lo_u, hi_u, v, lo_v, hi_v)
                 }
-                CrsModel::WorldMercator => {
+                Projection::WorldMercator => {
                     let (u, lo_u, hi_u) = fill_axis::<N>(mx_at, crs_to_pixel.a, crs_to_pixel.c);
                     let (v, lo_v, hi_v) = fill_axis::<N>(
-                        |py| crs.from_3857(0.0, my_at(py)).1,
+                        |py| from_3857(crs, 0.0, my_at(py)).1,
                         crs_to_pixel.e,
                         crs_to_pixel.f,
                     );
                     (u, lo_u, hi_u, v, lo_v, hi_v)
                 }
-                CrsModel::Geographic => {
+                Projection::Geographic => {
                     let lon_domain = crs.lon_domain_from_crs_to_pixel(crs_to_pixel, ifd_w);
                     let (u, lo_u, hi_u) = fill_axis::<N>(
-                        |px| lon_domain.wrap_lon_into_domain(mercator_to_lonlat_deg(mx_at(px), 0.0).0),
+                        |px| lon_domain.wrap(mercator_to_lonlat_deg(mx_at(px), 0.0).0),
                         crs_to_pixel.a,
                         crs_to_pixel.c,
                     );
@@ -908,7 +912,7 @@ impl<const N: usize> CoordPlan<N> {
                     );
                     (u, lo_u, hi_u, v, lo_v, hi_v)
                 }
-                CrsModel::CylindricalEqualArea(cea) => {
+                Projection::CylindricalEqualArea(cea) => {
                     let (u, lo_u, hi_u) = fill_axis::<N>(
                         |px| cea.forward_x(mercator_to_lonlat_rad(mx_at(px), 0.0).0),
                         crs_to_pixel.a,
@@ -921,7 +925,7 @@ impl<const N: usize> CoordPlan<N> {
                     );
                     (u, lo_u, hi_u, v, lo_v, hi_v)
                 }
-                CrsModel::Equirectangular(eqc) => {
+                Projection::Equirectangular(eqc) => {
                     let (u, lo_u, hi_u) = fill_axis::<N>(
                         |px| eqc.forward_x(mercator_to_lonlat_rad(mx_at(px), 0.0).0),
                         crs_to_pixel.a,
@@ -934,7 +938,7 @@ impl<const N: usize> CoordPlan<N> {
                     );
                     (u, lo_u, hi_u, v, lo_v, hi_v)
                 }
-                CrsModel::Mercator(merc) => {
+                Projection::Mercator(merc) => {
                     let (u, lo_u, hi_u) = fill_axis::<N>(
                         |px| merc.forward_x(mercator_to_lonlat_rad(mx_at(px), 0.0).0),
                         crs_to_pixel.a,
@@ -974,29 +978,39 @@ impl<const N: usize> CoordPlan<N> {
             // the raster); if any control point hits a projection domain boundary, fall through
             // to adaptive `Exact2D` so boundary 16x16 blocks are never dropped or smeared.
             let tile_center = || mercator_to_lonlat_rad(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
-            let near_singularity = match crs.unshifted() {
-                CrsModel::Laea(p) if p.pole == 0 => {
-                    let (lon_c, lat_c) = tile_center();
-                    let cos_dist = p.lat0.sin() * lat_c.sin()
-                        + p.lat0.cos() * lat_c.cos() * (lon_c - p.lon0).cos();
-                    1.0 + cos_dist < 0.02
+            // Projection centres come from inverting the false origin (the projection structs
+            // keep their internal radians private).
+            let near_singularity = match crs.projection() {
+                Projection::Laea(p) => {
+                    let (lon0, lat0) = p.inverse(p.false_easting(), p.false_northing());
+                    // Polar aspects have no interior antipodal singularity.
+                    let polar = (lat0.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9;
+                    !polar && {
+                        let (lon_c, lat_c) = tile_center();
+                        let cos_dist =
+                            lat0.sin() * lat_c.sin() + lat0.cos() * lat_c.cos() * (lon_c - lon0).cos();
+                        1.0 + cos_dist < 0.02
+                    }
                 }
-                CrsModel::ObliqueStereographic(p) => {
+                Projection::ObliqueStereographic(p) => {
+                    let (lon0, lat0) = p.inverse(p.false_easting(), p.false_northing());
                     let (lon_c, lat_c) = tile_center();
-                    let cos_dist = p.sin_chi0 * lat_c.sin()
-                        + p.cos_chi0 * lat_c.cos() * (lon_c - p.lon0).cos();
+                    let cos_dist =
+                        lat0.sin() * lat_c.sin() + lat0.cos() * lat_c.cos() * (lon_c - lon0).cos();
                     1.0 + cos_dist < 0.05
                 }
-                CrsModel::SwissObliqueMercator(p) => {
+                Projection::SwissObliqueMercator(p) => {
+                    let (lon0, lat0) = p.inverse(p.false_easting(), p.false_northing());
                     let (lon_c, lat_c) = tile_center();
-                    let sin_br = p.cos_b0 * lat_c.sin()
-                        - p.sin_b0 * lat_c.cos() * (lon_c - p.lon0).cos();
+                    let sin_br =
+                        lat0.cos() * lat_c.sin() - lat0.sin() * lat_c.cos() * (lon_c - lon0).cos();
                     sin_br.abs() > 0.98
                 }
-                CrsModel::Geostationary(p) => {
+                Projection::Geostationary(p) => {
                     let (lon_c, lat_c) = tile_center();
-                    let cos_psi = lat_c.cos() * (lon_c - p.lon0).cos();
-                    cos_psi < (p.a / p.big_h) + 0.08
+                    let cos_psi = lat_c.cos() * (lon_c - p.lon0_deg().to_radians()).cos();
+                    // `sin(max_limb_angle)` is `a / H`.
+                    cos_psi < p.max_limb_angle_rad().sin() + 0.08
                 }
                 _ => false,
             };
@@ -1004,8 +1018,8 @@ impl<const N: usize> CoordPlan<N> {
             let eval_px_uv = |px_f: f64, py_f: f64| -> (f32, f32) {
                 let mx = min_x + (px_f + 0.5) * step_x;
                 let my = max_y - (py_f + 0.5) * step_y;
-                let (sx, sy) = crs.project_from_3857_outlined(mx, my);
-                let sx = lon_domain.wrap_lon_into_domain(sx);
+                let (sx, sy) = from_3857(crs, mx, my);
+                let sx = lon_domain.wrap(sx);
                 if !sx.is_finite() || !sy.is_finite() {
                     return (f32::NAN, f32::NAN);
                 }
@@ -1016,8 +1030,8 @@ impl<const N: usize> CoordPlan<N> {
             // starting at `z >= 2` (not only `z > 8`), verifying `<= 0.05 px` midpoint accuracy
             // for `z <= 8` (after `grid2d_has_seam_or_curvature`) so low-zoom smooth tiles avoid
             // 512 KiB–2 MiB `Exact2D` allocations and GPU uploads while curved tiles fall back cleanly.
-            let try_grid_2d = tile.z >= 2
-                && ((tile.x as u64) + 1 < (1u64 << tile.z.min(30)))
+            let try_grid_2d = tile.z() >= 2
+                && ((tile.x() as u64) + 1 < (1u64 << tile.z().min(30)))
                 && !straddles_branch_cut
                 && !near_singularity;
             if try_grid_2d {
@@ -1028,7 +1042,7 @@ impl<const N: usize> CoordPlan<N> {
                 {
                     all_finite = false;
                 }
-                if all_finite && matches!(crs.unshifted(), CrsModel::RotatedPole(_)) {
+                if all_finite && matches!(crs.projection(), Projection::RotatedPole(_)) {
                     // Reject Grid2D if adjacent control knots jump across the rotated ±180° antimeridian.
                     let max_step_px = (180.0 * crs_to_pixel.a.hypot(crs_to_pixel.b)).max(1.0) as f32;
                     'rot_check: for gy in 0..GRID_DIM {
@@ -1053,7 +1067,7 @@ impl<const N: usize> CoordPlan<N> {
                 // For low-zoom tiles (`z <= 8`), verify that bilinear interpolation across EVERY
                 // in-bounds 16x16 cell stays within `0.05` source pixels. Seam/branch-cut jumps
                 // across all 4 corners are already rejected by `grid2d_has_seam_or_curvature` above.
-                if all_finite && tile.z <= 8 {
+                if all_finite && tile.z() <= 8 {
                     let fw = ifd_w as f32;
                     let fh = ifd_h as f32;
                     'low_z_check: for gy_i in 0..(GRID_DIM - 1) {
@@ -1115,8 +1129,12 @@ impl<const N: usize> CoordPlan<N> {
             // Low-zoom projected tile (z=0..8) or z>=9 tile straddling a projection boundary:
             // adaptive error-bounded quadtree subdivision.
             let project_px = |px: usize, py: usize| eval_px_uv(px as f64, py as f64);
-            let geos_limb_guard = match crs.unshifted() {
-                CrsModel::Geostationary(p) => Some((p.lon0, (p.b / p.big_h) - 0.02)),
+            let geos_limb_guard = match crs.projection() {
+                // `sin(min_limb_angle)` is `b / H`.
+                Projection::Geostationary(p) => Some((
+                    p.lon0_deg().to_radians(),
+                    p.min_limb_angle_rad().sin() - 0.02,
+                )),
                 _ => None,
             };
             let cell_outside_geos = |x0: usize, y0: usize, x1: usize, y1: usize| -> bool {
@@ -1170,7 +1188,7 @@ impl<const N: usize> CoordPlan<N> {
             ifd_w,
             ifd_h,
         } = spec;
-        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
         let step_x = (max_x - min_x) / (N as f64);
         let step_y = (max_y - min_y) / (N as f64);
 

@@ -279,11 +279,7 @@ pub(crate) struct OutputPair {
 
 impl OutputPair {
     /// Create an initial `(output, staging)` pair directly on `device` (startup allocation).
-    pub(crate) fn new_unchecked(
-        device: &wgpu::Device,
-        words: usize,
-        labels: (&str, &str),
-    ) -> Self {
+    pub(crate) fn new_unchecked(device: &wgpu::Device, words: usize, labels: (&str, &str)) -> Self {
         let (out_desc, staging_desc) = output_pair_descriptors(words, labels);
         Self {
             output: device.create_buffer(&out_desc),
@@ -566,7 +562,12 @@ impl PendingMapGuard {
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         if self
             .phase
-            .compare_exchange(Self::IDLE, Self::ACTIVE, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                Self::IDLE,
+                Self::ACTIVE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok()
         {
             st.pending = st.pending.saturating_add(1);
@@ -832,11 +833,7 @@ impl Drop for GpuCompletionPoller {
             st.shutdown = true;
             cv.notify_all();
         }
-        if let Some(handle) = self
-            .worker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
             && handle.thread().id() != std::thread::current().id()
         {
             let _ = handle.join();
@@ -846,7 +843,12 @@ impl Drop for GpuCompletionPoller {
 
 /// Unpack 4-byte-padded `IndexedU8` GPU output rows into tightly packed `dst_w * dst_h` bytes
 /// (single-copy `to_vec()` when `dst_w % 4 == 0`).
-pub(crate) fn unpack_indexed_u8(raw: &[u8], dst_w: usize, dst_h: usize, words_per_row: usize) -> Vec<u8> {
+pub(crate) fn unpack_indexed_u8(
+    raw: &[u8],
+    dst_w: usize,
+    dst_h: usize,
+    words_per_row: usize,
+) -> Vec<u8> {
     if dst_w.is_multiple_of(4) {
         raw[..dst_w * dst_h].to_vec()
     } else {

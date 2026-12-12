@@ -14,7 +14,7 @@ use common::{GeoTiffBuilder, MockHttpRangeServer, get, parse_u8_npy_band0};
 use hyper::StatusCode;
 
 fn build_tiled_3857_cog(base_tile: TileCoord, dim: u32, tile_dim: u32, val: u8) -> Vec<u8> {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(base_tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(base_tile).to_array();
     let n_tiles = ((dim / tile_dim) * (dim / tile_dim)) as usize;
     let tile_px = (tile_dim * tile_dim) as usize;
     let blocks = vec![vec![val; tile_px]; n_tiles];
@@ -35,7 +35,7 @@ fn build_tiled_3857_cog(base_tile: TileCoord, dim: u32, tile_dim: u32, val: u8) 
 #[tokio::test]
 async fn validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_block_cache_1224() {
     let srv = MockHttpRangeServer::start().await;
-    let base = TileCoord { z: 10, x: 163, y: 395 };
+    let base = TileCoord::new(10, 163, 395);
 
     // 2x2 grid of 256x256 uncompressed tiles (256 KiB total decoded blocks per COG).
     let cog_a = build_tiled_3857_cog(base, 512, 256, 42);
@@ -160,7 +160,7 @@ async fn validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_blo
 #[tokio::test]
 async fn scoped_invalidation_drops_auto_rescale_sketches_of_the_source() {
     let srv = MockHttpRangeServer::start().await;
-    let base = TileCoord { z: 10, x: 163, y: 395 };
+    let base = TileCoord::new(10, 163, 395);
     // Empty etag => validator-less HTTP source.
     let url_a = srv.put("/a.tif", build_tiled_3857_cog(base, 512, 256, 42), "").await;
     let mut store = CogStore::builder().cache_mb(32).build();
@@ -206,7 +206,7 @@ async fn scoped_invalidation_drops_auto_rescale_sketches_of_the_source() {
 #[tokio::test]
 async fn overwritten_source_evicts_tile_requested_with_escaped_key() {
     let srv = MockHttpRangeServer::start().await;
-    let base = TileCoord { z: 10, x: 163, y: 395 };
+    let base = TileCoord::new(10, 163, 395);
     let url_b = srv.put("/b.tif", build_tiled_3857_cog(base, 512, 256, 111), "\"b-v1\"").await;
 
     let mut store = CogStore::builder().cache_mb(32).build();

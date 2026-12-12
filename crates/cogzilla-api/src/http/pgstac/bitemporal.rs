@@ -1,5 +1,6 @@
 //! Dual/multi-window temporal mosaic composite differencing (#800).
 
+use cogzilla_tiler::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -276,22 +277,22 @@ async fn handle_temporal_tile(
     let cached = engine.tile_cache.get_or_render(cache_key, || async {
         let mut pq_fmt = pq_c.clone();
         pq_fmt.expr_raw = None;
-        let (treq, ct) = build_tile_request(Some(&engine), &pq_fmt, &TileRequestParams { tile: TileCoord { z: tg.z, x: tg.x, y: tg.y }, scale_opt: scale, ext_opt: (!ext.is_empty()).then_some(ext), default_bands: 1, sample_type: SampleType::Float32 }, false, None)?;
-        let comp = composite_pg_windows_raster(&engine, &pq_c, &rw, &per_win, &PgWindowRasterGrid { bbox: tg.buf_bbox, dst_crs: &tg.dst_crs, dst_epsg: tms_def.epsg, out_w: dim, out_h: dim, poly_mask: None }).await?;
+        let (treq, ct) = build_tile_request(Some(&engine), &pq_fmt, &TileRequestParams { tile: TileCoord::new(tg.z, tg.x, tg.y), scale_opt: scale, ext_opt: (!ext.is_empty()).then_some(ext), default_bands: 1, sample_type: SampleType::Float32 }, false, None)?;
+        let comp = composite_pg_windows_raster(&engine, &pq_c, &rw, &per_win, &PgWindowRasterGrid { bbox: tg.buf_bbox, dst_crs: &tg.dst_crs, dst_epsg: u16::try_from(tms_def.epsg).unwrap_or(0), out_w: dim, out_h: dim, poly_mask: None }).await?;
         let mut extra_headers = TileHeaders::new();
         extra_headers.push_assets(&comp.used_assets);
         extra_headers.push_failed_assets(&comp.failed_assets);
         let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { treq.format };
-        let (bytes, out_ct) = encode_temporal_selected_output(comp.selected, &TemporalOutputSpec { out_w: dim, out_h: dim, bbox: tg.buf_bbox, epsg: tms_def.epsg, fmt, ct, auto_fmt }, &pq_c)?;
+        let (bytes, out_ct) = encode_temporal_selected_output(comp.selected, &TemporalOutputSpec { out_w: dim, out_h: dim, bbox: tg.buf_bbox, epsg: u16::try_from(tms_def.epsg).unwrap_or(0), fmt, ct, auto_fmt }, &pq_c)?;
         Ok((bytes, out_ct, extra_headers))
     }).await;
 
     let resp = to_http_response_cached(ctx.engine, cached, ctx.if_none_match);
     let (bounds, epsg) = if tms_def.id == "WebMercatorQuad" {
-        let (w, s, e, n) = tile_bounds_3857(TileCoord { z: tg.z, x: tg.x, y: tg.y });
+        let [w, s, e, n] = tile_bounds_3857(TileCoord::new(tg.z, tg.x, tg.y)).to_array();
         ([w, s, e, n], 3857)
     } else {
-        (tg.buf_bbox, tms_def.epsg)
+        (tg.buf_bbox, u16::try_from(tms_def.epsg).unwrap_or(0))
     };
     Ok(placed(resp, bounds, epsg))
 }
@@ -329,7 +330,7 @@ async fn handle_temporal_part(
     if let Some(r) = format_error(ext_opt).or_else(|| render_query_error(pairs)) { return Err(r); }
     pq.errors.retain(|e| !own_size_error(e));
     let (given_crs, given_epsg) = if is_feature {
-        (CrsModel::Geographic, 4326)
+        (CrsModel::WGS84, 4326)
     } else {
         resolve_coord_crs(&pq, pairs)?
     };
@@ -386,7 +387,7 @@ async fn handle_temporal_stats(
         let (out_w, out_h) = resolve_query_dims(dw, dh, pq.width, pq.height);
         let comp = composite_pg_windows_raster(
             ctx.engine, &pq, &rw, &per_win,
-            &PgWindowRasterGrid { bbox: wgs_b, dst_crs: &CrsModel::Geographic, dst_epsg: 4326, out_w, out_h, poly_mask: None },
+            &PgWindowRasterGrid { bbox: wgs_b, dst_crs: &CrsModel::WGS84, dst_epsg: 4326, out_w, out_h, poly_mask: None },
         ).await.map_err(|e| engine_error(&e))?;
         let stats = compute_temporal_feature_stats(&comp.selected, &comp.expr_descs, out_w, out_h, wgs_b, &mask, &stats_opts)
             .map_err(|e| engine_error(&e))?;

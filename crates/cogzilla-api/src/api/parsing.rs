@@ -617,7 +617,7 @@ pub fn apply_tilejson_overrides(
 /// native bounds when available so that:
 /// - requesting the dataset's own CRS returns the exact native bounds unchanged,
 /// - requesting another projected CRS transforms the native footprint directly via
-///   [`cogzilla_tiler::CrsModel::transform_bbox`] instead of round-tripping through a
+///   [`cogzilla_tiler::CrsModel::transformer_to`] instead of round-tripping through a
 ///   WGS84 bounding box.
 ///
 /// Falls back to [`cogzilla_tiler::geo::reproject_wgs84_bounds`] when native CRS/bounds are not
@@ -638,7 +638,7 @@ pub fn project_bounds_to_crs(
                 return Ok(wgs84_bounds);
             }
             return native_crs
-                .transform_bbox(dst_crs, native_bounds)
+                .transformer_to(dst_crs).bounds(cogzilla_tiler::Bounds::from_array(native_bounds)).ok().map(cogzilla_tiler::Bounds::to_array)
                 .filter(|b| b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3])
                 .ok_or_else(|| {
                     TilerError::BadRequest(

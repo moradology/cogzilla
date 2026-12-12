@@ -93,7 +93,7 @@ pub(super) async fn part_image_of(
 
         let engine = ctx.engine;
         let made: (Bytes, &'static str) = async {
-            let formula = pq.color_formula.as_deref().map(cogzilla_tiler::ColorFormula::parse).transpose().map_err(TilerError::BadRequest)?;
+            let formula = pq.color_formula.as_deref().map(cogzilla_tiler::ColorFormula::parse).transpose().map_err(|e| TilerError::BadRequest(e.to_string()))?;
             let (first, alpha) = open_first_scene_cogs(&engine.tiler, &scenes[0], pq.nodata).await?;
             if mercator && alpha && !planes_needed && mask.is_some() {
                 return Err(TilerError::BadRequest("dst_crs 'epsg:3857' is not supported for a posted shape over a raster with an alpha band, or of two bands or more than three asked for whole".into()));
@@ -127,11 +127,22 @@ pub(super) async fn part_image_of(
                     output_dtype.unwrap_or_else(|| job.array_kind(widest, math))
                 }).await;
             }
+            let custom_lut = pq
+                .custom_colormap_json
+                .as_deref()
+                .map(|j| cogzilla_tiler::plan::dims::parse_custom_colormap(
+                    j,
+                    !pq.rescale.is_empty(),
+                    cogzilla_tiler::plan::dims::colormap_json_kind(pq.colormap_type_linear, pq.colormap_space),
+                ))
+                .transpose()
+                .map_err(|e| TilerError::BadRequest(e.to_string()))?
+                .flatten();
             let params = CrsMosaicParams {
                 scenes: &scenes, bbox, dst_crs: &drawn_crs, dst_epsg: drawn_epsg, fixed_dims: None, size, mask,
                 asset_as_band: query.asset_as_band, resampling: query.resampling, reproject: query.reproject,
                 selection: query.selection, quality_expr: query.quality_expr.as_deref(), nodata: pq.nodata,
-                unscale: pq.unscale, colormap_explicit: pq.colormap_explicit, custom_lut: custom.as_ref().map(|c| &c.map),
+                unscale: pq.unscale, colormap_explicit: pq.colormap_explicit, custom_lut: custom_lut.as_ref(),
                 color_formula: pq.color_formula.as_deref(), has_rescale: !pq.rescale.is_empty(),
                 want_array: array, tiff, has_expr: expression.is_some(), has_algorithm: pq.algorithm.is_some(), format,
                 explicit_jpg: explicit.as_deref() == Some("jpg"), jpeg_quality: pq.jpeg_quality,

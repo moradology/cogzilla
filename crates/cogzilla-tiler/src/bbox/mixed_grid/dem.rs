@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::CustomColormap;
+use cogzilla_kernel::CustomColormapLookup;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::DemAlgorithm;
 
@@ -129,7 +129,7 @@ pub(super) struct DemPlaneParams<'a> {
     pub eff_crs: &'a CrsModel,
     pub w: usize,
     pub h: usize,
-    pub custom_lut: Option<&'a CustomColormap>,
+    pub custom_lut: Option<&'a CustomColormapLookup>,
 }
 
 /// Output of evaluating a DEM algorithm over halo-padded planes.
@@ -202,7 +202,7 @@ pub(super) fn eval_dem_planes<'a>(
     };
     if resolved.is_colorized_rgba() {
         let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
-        let lut_rgb = &colormap.lut().rgb;
+        let lut_rgb = &colormap.lut().rgb();
         let sr_style = cogzilla_kernel::ShadedReliefStyle {
             min_val: rescale.0,
             inv_range: inv,

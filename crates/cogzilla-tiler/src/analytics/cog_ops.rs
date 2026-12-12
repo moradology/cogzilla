@@ -306,7 +306,7 @@ pub fn resolve_cog_map_crs_and_bboxes<S: CogBlockStore>(
 ) -> Result<ResolvedCogMapBboxes, TilerError> {
     let (dst_crs, dst_epsg, used_native_crs) = match explicit_crs {
         Some((c, e)) => (c, Some(e), native_epsg == Some(e)),
-        None if is_geotiff && native_epsg.is_none() => (CrsModel::Geographic, Some(4326), false),
+        None if is_geotiff && native_epsg.is_none() => (CrsModel::WGS84, Some(4326), false),
         None => (native_crs, native_epsg, true),
     };
     let (wgs_bbox, out_bbox) = if let Some(raw_bbox) = resolved_raw_bbox {

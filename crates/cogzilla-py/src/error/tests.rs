@@ -353,7 +353,7 @@ fn zarr_error_all_variants_mapping() {
 
 #[test]
 fn tiler_error_kind_aligns_with_python_exception_mapping() {
-    use cogzilla_tiler::{ErrorKind, ProjError};
+    use cogzilla_tiler::{ErrorKind, CrsError};
 
     Python::initialize();
     Python::attach(|py| {
@@ -386,21 +386,13 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
             ),
             (
                 "Proj::InvalidCrsString",
-                TilerError::Proj(ProjError::InvalidCrsString {
-                    input: "EPSG:abc".into(),
-                    reason: "bad".into(),
-                }),
+                TilerError::Proj(CrsError::Invalid { input: "EPSG:abc".into(), reason: "bad".into() }),
                 ErrorKind::InvalidInput,
                 is_bad_req,
             ),
             (
                 "Proj::UnsupportedCrs",
-                TilerError::Proj(ProjError::UnsupportedCrs {
-                    reason: "unsupported".into(),
-                    projected: Some(9999),
-                    geographic: None,
-                    coord_trans: None,
-                }),
+                TilerError::Proj(CrsError::Unsupported { reason: "unsupported".into() }),
                 ErrorKind::Unsupported,
                 is_bad_req,
             ),

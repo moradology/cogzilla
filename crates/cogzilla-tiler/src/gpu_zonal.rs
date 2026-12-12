@@ -4,8 +4,8 @@
 //! can both invoke GPU weighted polygon reductions cleanly in parallel.
 
 use cogzilla_zonal::{
-    BandHistogram, BandStats, COV_EPS, HistDtype, PIXEL_SET_EPS, PixelAreaModel, StatCount,
-    StatScalar, StatsOptions, bin_of, unsorted_weighted_counts,
+    BandHistogram, BandStats, COV_EPS, CellAreas, CellAreasView, HistDtype, PIXEL_SET_EPS,
+    StatCount, StatScalar, StatsOptions, bin_of, unsorted_weighted_counts,
     weighted_valid_percent_and_masked,
 };
 
@@ -21,15 +21,15 @@ struct GpuZonalWeights {
 fn prepare_gpu_zonal_weights(
     cov: &[f64],
     win_h: usize,
-    area_model: &PixelAreaModel,
+    area_model: &CellAreas,
     opts: &StatsOptions,
 ) -> Option<GpuZonalWeights> {
-    let (row_areas, area_scale): (Vec<f32>, f64) = match area_model {
-        PixelAreaModel::Constant(a) => {
-            let scale = if *a > 0.0 { *a } else { 1.0 };
-            (vec![(*a / scale) as f32; win_h], scale)
+    let (row_areas, area_scale): (Vec<f32>, f64) = match area_model.view() {
+        CellAreasView::Constant(a) => {
+            let scale = if a > 0.0 { a } else { 1.0 };
+            (vec![(a / scale) as f32; win_h], scale)
         }
-        PixelAreaModel::PerRow(rows) => {
+        CellAreasView::PerRow(rows) => {
             if rows.len() != win_h {
                 return None;
             }
@@ -37,10 +37,7 @@ fn prepare_gpu_zonal_weights(
             let scale = if max_a > 0.0 { max_a } else { 1.0 };
             (rows.iter().map(|&a| (a / scale) as f32).collect(), scale)
         }
-        PixelAreaModel::Lattice { .. }
-        | PixelAreaModel::Separable { .. }
-        | PixelAreaModel::Covered { .. }
-        | PixelAreaModel::PerCell { .. } => return None,
+        _ => return None,
     };
     #[cfg(not(target_arch = "wasm32"))]
     let cov_f32: Vec<f32> = if cov.len() >= 256 * 256 {
@@ -115,7 +112,7 @@ fn weighted_gpu_stats_to_json(
         };
         BandHistogram::NumericFloat(counts, edges)
     });
-    let count_out = cogzilla_zonal::reducers::snap_count(gs.count_cov);
+    let count_out = cogzilla_zonal::snap_count(gs.count_cov);
     let (valid_percent, masked_pixels) = weighted_valid_percent_and_masked(
         gs.count_cov,
         gs.valid_pixels,
@@ -159,7 +156,7 @@ pub fn try_gpu_weighted_polygon_bands(
     cov: &[f64],
     win_w: usize,
     win_h: usize,
-    area_model: &PixelAreaModel,
+    area_model: &CellAreas,
     total_poly_area_px: Option<f64>,
     opts: &StatsOptions,
 ) -> Option<Vec<serde_json::Value>> {
@@ -216,8 +213,9 @@ pub struct GpuWeightedExprParams<'a> {
     pub win_w: usize,
     /// Window height in pixels.
     pub win_h: usize,
-    /// Ellipsoidal pixel area model.
-    pub area_model: &'a PixelAreaModel,
+    /// Full-cell ground areas (constant or per row; see
+    /// [`cogzilla_zonal::ZonalGeom::full_cell_areas`]).
+    pub area_model: &'a CellAreas,
     /// Total polygon area in pixels (when known).
     pub total_poly_area_px: Option<f64>,
     /// Statistics options.
@@ -230,7 +228,7 @@ pub struct GpuWeightedExprParams<'a> {
 pub fn try_gpu_weighted_polygon_exprs(
     gpu: &GpuBackend,
     band_bufs: &[(u16, Vec<f32>)],
-    exprs: &[(String, cogzilla_kernel::ExprProgram)],
+    exprs: &[(String, crate::ExprProgram)],
     params: &GpuWeightedExprParams<'_>,
 ) -> Option<Vec<serde_json::Value>> {
     let GpuWeightedExprParams {
@@ -254,7 +252,7 @@ pub fn try_gpu_weighted_polygon_exprs(
     let band_ids: Vec<u16> = band_bufs.iter().map(|(k, _)| *k).collect();
     let weights = prepare_gpu_zonal_weights(cov, win_h, area_model, opts)?;
     let raw_slices: Vec<&[f32]> = band_bufs.iter().map(|(_, b)| b.as_slice()).collect();
-    let progs: Vec<&cogzilla_kernel::ExprProgram> = exprs.iter().map(|(_, prog)| prog).collect();
+    let progs: Vec<&crate::ExprProgram> = exprs.iter().map(|(_, prog)| prog).collect();
     let cfg = crate::gpu_types::WeightedZonalConfig {
         covs: &weights.cov_f32,
         win_w,

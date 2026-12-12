@@ -1,20 +1,28 @@
 //! Reads `write_geotiff` output back, both with a minimal IFD walker (tag order, counts,
 //! offsets inside the file) and with `cogzilla_tiff::parse_cog`.
 
+use crate::{PlanarConfig, parse_cog};
 use bytes::BufMut;
 use cogzilla_raster::SampleType;
-use crate::{PlanarConfig, parse_cog};
 
 #[test]
 fn f32_overview_negative_zeros_average_to_positive_zero() {
     use super::{Downsample2xParams, GeoTiffSample, OverviewNodata, downsample_2x_raw};
 
     let source = (-0.0f32).to_le_bytes().repeat(4);
-    let (raw, _) = downsample_2x_raw(&source, None, Downsample2xParams {
-        src_w: 2, src_h: 2, bands: 1,
-        sample: GeoTiffSample::F32, planar: false, alpha_band: None,
-        nodata: OverviewNodata::None,
-    });
+    let (raw, _) = downsample_2x_raw(
+        &source,
+        None,
+        Downsample2xParams {
+            src_w: 2,
+            src_h: 2,
+            bands: 1,
+            sample: GeoTiffSample::F32,
+            planar: false,
+            alpha_band: None,
+            nodata: OverviewNodata::None,
+        },
+    );
     assert_eq!(raw, 0.0f32.to_le_bytes());
 }
 
@@ -77,7 +85,11 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
 
 /// Walk the single IFD, checking the header and that tags strictly ascend.
 fn read_ifd(file: &[u8]) -> Ifd<'_> {
-    assert_eq!(&file[..4], b"II\x2a\x00", "little-endian Classic TIFF magic");
+    assert_eq!(
+        &file[..4],
+        b"II\x2a\x00",
+        "little-endian Classic TIFF magic"
+    );
     let at = u32_at(file, 4) as usize;
     assert_eq!(at, 8);
     let n = u16_at(file, at) as usize;
@@ -92,7 +104,10 @@ fn read_ifd(file: &[u8]) -> Ifd<'_> {
             }
         })
         .collect();
-    assert!(entries.windows(2).all(|w| w[0].tag < w[1].tag), "tags strictly ascending");
+    assert!(
+        entries.windows(2).all(|w| w[0].tag < w[1].tag),
+        "tags strictly ascending"
+    );
     let end = at + 2 + 12 * n + 4;
     assert_eq!(u32_at(file, end - 4), 0, "no second IFD");
     Ifd { file, entries, end }
@@ -104,7 +119,10 @@ impl Ifd<'_> {
     }
 
     fn entry(&self, tag: u16) -> &Entry {
-        self.entries.iter().find(|e| e.tag == tag).unwrap_or_else(|| panic!("tag {tag} missing"))
+        self.entries
+            .iter()
+            .find(|e| e.tag == tag)
+            .unwrap_or_else(|| panic!("tag {tag} missing"))
     }
 
     fn has(&self, tag: u16) -> bool {
@@ -123,7 +141,11 @@ impl Ifd<'_> {
         (size > 4).then(|| {
             let at = u32::from_le_bytes(e.value) as usize;
             assert_eq!(at % 2, 0, "tag {} value on a word boundary", e.tag);
-            assert!(at >= self.end && at + size <= self.file.len(), "tag {} value in file", e.tag);
+            assert!(
+                at >= self.end && at + size <= self.file.len(),
+                "tag {} value in file",
+                e.tag
+            );
             at..at + size
         })
     }
@@ -141,11 +163,17 @@ impl Ifd<'_> {
     }
 
     fn shorts(&self, tag: u16) -> Vec<u16> {
-        self.payload(tag, 3).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+        self.payload(tag, 3)
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
     }
 
     fn longs(&self, tag: u16) -> Vec<u32> {
-        self.payload(tag, 4).chunks_exact(4).map(|c| u32_at(c, 0)).collect()
+        self.payload(tag, 4)
+            .chunks_exact(4)
+            .map(|c| u32_at(c, 0))
+            .collect()
     }
 
     fn doubles(&self, tag: u16) -> Vec<f64> {
@@ -173,7 +201,9 @@ fn sample_type(sample: GeoTiffSample) -> SampleType {
 
 /// Distinct bytes per position so a misplaced strip cannot go unnoticed.
 fn pixels(spec: &GeoTiffSpec<'_>) -> Vec<u8> {
-    (0..spec.pixel_bytes()).map(|i| (i * 31 + 7) as u8).collect()
+    (0..spec.pixel_bytes())
+        .map(|i| (i * 31 + 7) as u8)
+        .collect()
 }
 
 /// Write `spec` + `data` and check everything that must hold for any spec. Returns the file.
@@ -245,11 +275,20 @@ fn write_and_check(spec: &GeoTiffSpec<'_>, data: &[u8]) -> Bytes {
     let dx = (spec.bbox[2] - spec.bbox[0]) / f64::from(spec.width);
     let dy = (spec.bbox[3] - spec.bbox[1]) / f64::from(spec.height);
     assert_eq!(ifd.doubles(33550), [dx, dy, 0.0]);
-    assert_eq!(ifd.doubles(33922), [0.0, 0.0, 0.0, spec.bbox[0], spec.bbox[3], 0.0]);
-    let (model, key) = if spec.epsg == 4326 { (2, 2048) } else { (1, 3072) };
+    assert_eq!(
+        ifd.doubles(33922),
+        [0.0, 0.0, 0.0, spec.bbox[0], spec.bbox[3], 0.0]
+    );
+    let (model, key) = if spec.epsg == 4326 {
+        (2, 2048)
+    } else {
+        (1, 3072)
+    };
     assert_eq!(
         ifd.shorts(34735),
-        [1, 1, 0, 3, 1024, 0, 1, model, 1025, 0, 1, 1, key, 0, 1, spec.epsg]
+        [
+            1, 1, 0, 3, 1024, 0, 1, model, 1025, 0, 1, 1, key, 0, 1, spec.epsg
+        ]
     );
     if let Some(nodata) = spec.nodata {
         let mut want = nodata.as_bytes().to_vec();
@@ -267,10 +306,17 @@ fn write_and_check(spec: &GeoTiffSpec<'_>, data: &[u8]) -> Bytes {
     assert_eq!(full.sample_type, sample_type(spec.sample));
     assert_eq!(
         full.planar_config,
-        if planar { PlanarConfig::Planar } else { PlanarConfig::Chunky }
+        if planar {
+            PlanarConfig::Planar
+        } else {
+            PlanarConfig::Chunky
+        }
     );
     assert!(full.is_stripped);
-    assert_eq!((full.tile_width, full.tile_height), (spec.width, spec.height));
+    assert_eq!(
+        (full.tile_width, full.tile_height),
+        (spec.width, spec.height)
+    );
     assert_eq!(full.photometric, spec.photometric as u16);
     assert_eq!(full.extra_samples, spec.extra_samples);
     for band in 0..n_strips {
@@ -348,7 +394,10 @@ fn planar_rgb_uint8_with_mask_band() {
     assert_eq!(ifd.longs(279), [15, 15, 15, 15]);
     // Each strip is one whole band of the band-major input.
     for (band, &off) in offsets.iter().enumerate() {
-        assert_eq!(&file[off as usize..off as usize + 15], &data[band * 15..(band + 1) * 15]);
+        assert_eq!(
+            &file[off as usize..off as usize + 15],
+            &data[band * 15..(band + 1) * 15]
+        );
     }
 }
 
@@ -377,7 +426,12 @@ fn planar_float64() {
     assert_eq!(ifd.longs(279), [5 * 3 * 8]);
 
     // Five data bands and a mask: every SHORT array is out of line.
-    let six = planar(GeoTiffSample::F64, 6, GeoTiffPhotometric::MinIsBlack, &[0, 0, 0, 0, 2]);
+    let six = planar(
+        GeoTiffSample::F64,
+        6,
+        GeoTiffPhotometric::MinIsBlack,
+        &[0, 0, 0, 0, 2],
+    );
     let file = write_and_check(&six, &pixels(&six));
     let ifd = read_ifd(&file);
     for tag in [258, 338, 339, 273, 279] {
@@ -411,7 +465,10 @@ fn non_uint8_three_band_geotiffs_use_minisblack_matching_gdal() {
     assert_eq!(ifd_f64.photometric, 1);
     assert_eq!(ifd_f64.samples_per_pixel, 3);
     assert_eq!(ifd_f64.extra_samples, vec![0, 0]);
-    assert!(ifd_f64.mask_ifd.is_some(), "Float64 with mask must emit internal mask IFD");
+    assert!(
+        ifd_f64.mask_ifd.is_some(),
+        "Float64 with mask must emit internal mask IFD"
+    );
     // 3-band Uint16 retyped from f32 with mask -> MinIsBlack (1), ExtraSamples=[0, 0, 2]
     let u16_tif = retype_f32_geotiff(&f32_tif, T::Uint16, true).unwrap();
     let ifd = read_ifd(&u16_tif);
@@ -471,7 +528,12 @@ fn nodata_text_inline_and_out_of_line() {
             let spec = GeoTiffSpec {
                 nodata: Some(nodata),
                 layout,
-                ..planar(GeoTiffSample::F32, 3, GeoTiffPhotometric::MinIsBlack, &[0, 0])
+                ..planar(
+                    GeoTiffSample::F32,
+                    3,
+                    GeoTiffPhotometric::MinIsBlack,
+                    &[0, 0],
+                )
             };
             let file = write_and_check(&spec, &pixels(&spec));
             let ifd = read_ifd(&file);
@@ -509,22 +571,31 @@ fn geographic_antimeridian_bbox_is_unwrapped() {
     // The same numbers in a projected CRS are not a wrap: |max_x - min_x|.
     let projected = GeoTiffSpec { epsg: 3857, ..spec };
     let file = write_geotiff(&projected, |buf| buf.put_slice(&pixels(&projected)));
-    assert_eq!(read_ifd(&file).doubles(33550), [340.0 / 5.0, 20.0 / 3.0, 0.0]);
+    assert_eq!(
+        read_ifd(&file).doubles(33550),
+        [340.0 / 5.0, 20.0 / 3.0, 0.0]
+    );
 }
 
 #[test]
 fn wgs84_3d_antimeridian_scale_and_geokeys() {
     let spec = GeoTiffSpec {
-        width: 20, height: 10, epsg: 4979, bbox: [170.0, -5.0, -170.0, 5.0],
+        width: 20,
+        height: 10,
+        epsg: 4979,
+        bbox: [170.0, -5.0, -170.0, 5.0],
         ..planar(GeoTiffSample::F32, 1, GeoTiffPhotometric::MinIsBlack, &[])
     };
     let file = write_geotiff(&spec, |buf| buf.put_slice(&pixels(&spec)));
     let ifd = read_ifd(&file);
     assert_eq!(ifd.doubles(33550), [1.0, 1.0, 0.0]);
     assert_eq!(ifd.doubles(33922), [0.0, 0.0, 0.0, 170.0, 5.0, 0.0]);
-    assert_eq!(ifd.shorts(34735), [
-        1, 1, 1, 4, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326, 4096, 0, 1, 4979,
-    ]);
+    assert_eq!(
+        ifd.shorts(34735),
+        [
+            1, 1, 1, 4, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326, 4096, 0, 1, 4979,
+        ]
+    );
     assert_eq!(parse_cog(&file).unwrap().epsg(), Some(4979));
     let retyped = super::retype_f32_geotiff(&file, SampleType::Uint16, false).unwrap();
     assert_eq!(read_ifd(&retyped).shorts(34735), ifd.shorts(34735));
@@ -554,6 +625,12 @@ fn extended_shifted_geographic_fiji_antimeridian_geokeys_and_scale() {
         .iter()
         .map(|k| (k[0], k[3]))
         .collect();
-    assert!(pairs.contains(&(1024, 2)), "expected GTModelTypeGeoKey=2 (Geographic), got {pairs:?}");
-    assert!(pairs.contains(&(2048, 4720)), "expected GeographicTypeGeoKey=4720, got {pairs:?}");
+    assert!(
+        pairs.contains(&(1024, 2)),
+        "expected GTModelTypeGeoKey=2 (Geographic), got {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&(2048, 4720)),
+        "expected GeographicTypeGeoKey=4720, got {pairs:?}"
+    );
 }

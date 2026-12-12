@@ -57,7 +57,8 @@ fn sep_plan<const N: usize>(
     let max_u = u.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let min_v = v.iter().copied().fold(f32::INFINITY, f32::min);
     let max_v = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let all_in_bounds = min_u >= 0.0 && max_u < ifd_w as f32 && min_v >= 0.0 && max_v < ifd_h as f32;
+    let all_in_bounds =
+        min_u >= 0.0 && max_u < ifd_w as f32 && min_v >= 0.0 && max_v < ifd_h as f32;
     CoordPlan::Separable1D {
         u,
         v,
@@ -127,15 +128,23 @@ fn render_plane_single_selects_opaque_vs_transparent_png_and_preserves_raw_f32()
     let mut dirty_plane = clean_plane.clone();
     dirty_plane[13] = f32::NAN;
 
-    let png_style = SingleBandStyle::default().rescale(0.0, 63.0).format(OutputFormat::Png);
+    let png_style = SingleBandStyle::default()
+        .rescale(0.0, 63.0)
+        .format(OutputFormat::Png);
     let clean_png = render_plane_single::<N>(&clean_plane, &png_style);
     let dirty_png = render_plane_single::<N>(&dirty_plane, &png_style);
 
     // PNG signature + IHDR color type at byte offset 25 (0 = Greyscale opaque, 4 = Greyscale+Alpha).
     assert_eq!(&clean_png[..8], b"\x89PNG\r\n\x1a\n");
     assert_eq!(&dirty_png[..8], b"\x89PNG\r\n\x1a\n");
-    assert_eq!(clean_png[25], 0, "clean grayscale PNG should be opaque L (color type 0)");
-    assert_eq!(dirty_png[25], 4, "NaN grayscale PNG should be LA (color type 4)");
+    assert_eq!(
+        clean_png[25], 0,
+        "clean grayscale PNG should be opaque L (color type 0)"
+    );
+    assert_eq!(
+        dirty_png[25], 4,
+        "NaN grayscale PNG should be LA (color type 4)"
+    );
 
     let raw_bytes = render_plane_single::<N>(&dirty_plane, &raw_f32_style(ResampleMode::Nearest));
     let raw_vals = decode_f32_plane(&raw_bytes);
@@ -171,7 +180,12 @@ fn render_bandmath_all_arities_and_nodata_short_circuit() {
     let style = raw_f32_style(ResampleMode::Nearest);
 
     // 1-band (Db)
-    let db_out = decode_f32_plane(&render_bandmath(&plan, &srcs[..1], SpectralExpr::Db, &style));
+    let db_out = decode_f32_plane(&render_bandmath(
+        &plan,
+        &srcs[..1],
+        SpectralExpr::Db,
+        &style,
+    ));
     let db_direct = decode_f32_plane(&render_bandmath1(&plan, &srcs[0], SpectralExpr::Db, &style));
     assert_eq!(db_out, db_direct);
     for py in 0..N {
@@ -208,10 +222,19 @@ fn render_bandmath_all_arities_and_nodata_short_circuit() {
     }
 
     // 3-band (Evi)
-    let evi_out = decode_f32_plane(&render_bandmath(&plan, &srcs[..3], SpectralExpr::Evi, &style));
+    let evi_out = decode_f32_plane(&render_bandmath(
+        &plan,
+        &srcs[..3],
+        SpectralExpr::Evi,
+        &style,
+    ));
     let evi_direct = decode_f32_plane(&render_bandmath3(
         &plan,
-        &[single_src(&s0_blk), single_src(&s1_blk), single_src(&s2_blk)],
+        &[
+            single_src(&s0_blk),
+            single_src(&s1_blk),
+            single_src(&s2_blk),
+        ],
         SpectralExpr::Evi,
         &style,
     ));
@@ -226,7 +249,12 @@ fn render_bandmath_all_arities_and_nodata_short_circuit() {
     }
 
     // 4-band (Bsi)
-    let bsi_out = decode_f32_plane(&render_bandmath(&plan, &srcs[..4], SpectralExpr::Bsi, &style));
+    let bsi_out = decode_f32_plane(&render_bandmath(
+        &plan,
+        &srcs[..4],
+        SpectralExpr::Bsi,
+        &style,
+    ));
     let bsi_direct = decode_f32_plane(&render_bandmath4(&plan, &srcs, SpectralExpr::Bsi, &style));
     assert_eq!(bsi_out, bsi_direct);
     for py in 0..N {
@@ -235,9 +263,7 @@ fn render_bandmath_all_arities_and_nodata_short_circuit() {
             let v1 = 0.1 + 0.01 * (px + 1) as f32 + 0.02 * (py + 2) as f32;
             let v2 = 0.05 + 0.005 * (px + 1 + py + 2) as f32;
             let v3 = 0.15 + 0.01 * (py + 2) as f32;
-            assert!(
-                (bsi_out[py * N + px] - SpectralExpr::Bsi.eval4(v0, v1, v2, v3)).abs() < 1e-5
-            );
+            assert!((bsi_out[py * N + px] - SpectralExpr::Bsi.eval4(v0, v1, v2, v3)).abs() < 1e-5);
         }
     }
 
@@ -285,7 +311,11 @@ fn render_bandmath2_simd_separable_matches_scalar_exact2d_and_propagates_nan() {
             SpectralExpr::NormalizedDiff,
             &style,
         ));
-        let tol = if mode == ResampleMode::Nearest { 0.0 } else { 1e-5 };
+        let tol = if mode == ResampleMode::Nearest {
+            0.0
+        } else {
+            1e-5
+        };
         for i in 0..N * N {
             assert!(
                 (out_sep[i] - out_exact[i]).abs() <= tol,
@@ -360,7 +390,11 @@ fn render_sar_rgb_outputs_db_planes_rgba_and_png() {
         resample: ResampleMode::Nearest,
         format: OutputFormat::RawF32,
     };
-    let raw = render_sar_rgb(&plan, &[single_src(&vv_blk), single_src(&vh_blk)], &raw_style);
+    let raw = render_sar_rgb(
+        &plan,
+        &[single_src(&vv_blk), single_src(&vh_blk)],
+        &raw_style,
+    );
     let vals = decode_f32_plane(&raw);
     assert_eq!(vals.len(), 3 * N * N);
 
@@ -386,7 +420,10 @@ fn render_sar_rgb_outputs_db_planes_rgba_and_png() {
     let npy = render_sar_rgb(
         &plan,
         &[single_src(&vv_blk), single_src(&vh_blk)],
-        &RgbStyle { format: OutputFormat::NpyF64, ..raw_style },
+        &RgbStyle {
+            format: OutputFormat::NpyF64,
+            ..raw_style
+        },
     );
     let header = super::super::encode_npy_header("<f8", &[3, N, N]);
     assert!(npy.starts_with(&header));
@@ -401,7 +438,11 @@ fn render_sar_rgb_outputs_db_planes_rgba_and_png() {
         format: OutputFormat::RawRgba,
         ..raw_style
     };
-    let rgba = render_sar_rgb(&plan, &[single_src(&vv_blk), single_src(&vh_blk)], &rgba_style);
+    let rgba = render_sar_rgb(
+        &plan,
+        &[single_src(&vv_blk), single_src(&vh_blk)],
+        &rgba_style,
+    );
     assert_eq!(rgba.len(), N * N * 4);
     let bad_off = (N + 1) * 4;
     assert_eq!(&rgba[bad_off..bad_off + 4], &[0, 0, 0, 0]);
@@ -412,7 +453,11 @@ fn render_sar_rgb_outputs_db_planes_rgba_and_png() {
         format: OutputFormat::Png,
         ..raw_style
     };
-    let png = render_sar_rgb(&plan, &[single_src(&vv_blk), single_src(&vh_blk)], &png_style);
+    let png = render_sar_rgb(
+        &plan,
+        &[single_src(&vv_blk), single_src(&vh_blk)],
+        &png_style,
+    );
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     assert_eq!(png[25], 6);
 
@@ -450,9 +495,13 @@ fn render_expr_vm_pointwise_matches_bandmath_and_handles_where_and_oob() {
 
     let sep = sep_plan::<N>((1.25, 1.0), (2.75, 1.0), 32, 32);
     let exact = exact_plan_from_sep(&sep);
-    let prog = ExprProgram::compile("(b1 - b2) / (b1 + b2)").expect("valid ndvi expr");
+    let prog = Program::compile("(b1 - b2) / (b1 + b2)").expect("valid ndvi expr");
 
-    for mode in [ResampleMode::Nearest, ResampleMode::Bilinear, ResampleMode::Cubic] {
+    for mode in [
+        ResampleMode::Nearest,
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+    ] {
         let style = raw_f32_style(mode);
         let vm_sep = decode_f32_plane(&render_expr_vm(
             &sep,
@@ -475,8 +524,14 @@ fn render_expr_vm_pointwise_matches_bandmath_and_handles_where_and_oob() {
             &style,
         ));
         for i in 0..N * N {
-            assert!((vm_sep[i] - bm[i]).abs() < 1e-5, "{mode:?} vm vs bandmath idx {i}");
-            assert!((vm_sep[i] - vm_exact[i]).abs() < 1e-5, "{mode:?} sep vs exact idx {i}");
+            assert!(
+                (vm_sep[i] - bm[i]).abs() < 1e-5,
+                "{mode:?} vm vs bandmath idx {i}"
+            );
+            assert!(
+                (vm_sep[i] - vm_exact[i]).abs() < 1e-5,
+                "{mode:?} sep vs exact idx {i}"
+            );
         }
     }
 
@@ -484,34 +539,53 @@ fn render_expr_vm_pointwise_matches_bandmath_and_handles_where_and_oob() {
     let nd_src = all_nodata_src(32, 32, &empty_blk);
     let style = raw_f32_style(ResampleMode::Nearest);
 
-    let no_where = ExprProgram::compile("b1 + 1.0").expect("valid expr");
-    let nd_out = decode_f32_plane(&render_expr_vm(&sep, &[nd_src], &no_where, &style, (32, 32)));
+    let no_where = Program::compile("b1 + 1.0").expect("valid expr");
+    let nd_out = decode_f32_plane(&render_expr_vm(
+        &sep,
+        &[nd_src],
+        &no_where,
+        &style,
+        (32, 32),
+    ));
     assert!(nd_out.iter().all(|v| v.is_nan()));
 
-    let with_where = ExprProgram::compile("where(isnan(b1), 42.0, b1)").expect("valid where");
+    let with_where = Program::compile("where(isnan(b1), 42.0, b1)").expect("valid where");
     let nd_src2 = all_nodata_src(32, 32, &empty_blk);
-    let where_out =
-        decode_f32_plane(&render_expr_vm(&sep, &[nd_src2], &with_where, &style, (32, 32)));
+    let where_out = decode_f32_plane(&render_expr_vm(
+        &sep,
+        &[nd_src2],
+        &with_where,
+        &style,
+        (32, 32),
+    ));
     assert!(where_out.iter().all(|&v| v == 42.0));
 
     // Partially out-of-bounds plan: u spans -2.0..=5.0, v spans 0.5..=7.5 on 32x32 IFD.
     // Columns px=0 (u=-2.0) and px=1 (u=-1.0) are out of bounds and must be masked to NaN.
     let oob_plan = sep_plan::<N>((-2.0, 1.0), (0.5, 1.0), 32, 32);
-    let const_prog = ExprProgram::compile("7.5").expect("valid const");
-    let const_out =
-        decode_f32_plane(&render_expr_vm(&oob_plan, &[], &const_prog, &style, (32, 32)));
+    let const_prog = Program::compile("7.5").expect("valid const");
+    let const_out = decode_f32_plane(&render_expr_vm(
+        &oob_plan,
+        &[],
+        &const_prog,
+        &style,
+        (32, 32),
+    ));
     for py in 0..N {
         for px in 0..N {
             let v = const_out[py * N + px];
             if px < 2 {
-                assert!(v.is_nan(), "zero-band OOB pixel ({px},{py}) must be NaN, got {v}");
+                assert!(
+                    v.is_nan(),
+                    "zero-band OOB pixel ({px},{py}) must be NaN, got {v}"
+                );
             } else {
                 assert_eq!(v, 7.5, "zero-band in-bounds pixel ({px},{py})");
             }
         }
     }
 
-    let isnan = ExprProgram::compile("isnan(b1)").unwrap();
+    let isnan = Program::compile("isnan(b1)").unwrap();
     let src = all_nodata_src(32, 32, &empty_blk);
     let values = decode_f32_plane(&render_expr_vm(&oob_plan, &[src], &isnan, &style, (32, 32)));
     for row in values.chunks_exact(N) {
@@ -531,8 +605,8 @@ fn render_expr_vm_halo_evaluates_focal_and_sobel_and_masks_oob() {
     let style = raw_f32_style(ResampleMode::Nearest);
 
     // focal_mean of a linear ramp is exact at every interior pixel.
-    let mean_prog = ExprProgram::compile("focal_mean(b1, 1)").expect("valid focal_mean");
-    assert_eq!(mean_prog.halo_pixels(), 1);
+    let mean_prog = Program::compile("focal_mean(b1, 1)").expect("valid focal_mean");
+    assert_eq!(mean_prog.halo(), 1);
     let mean_out = decode_f32_plane(&render_expr_vm(
         &plan,
         &[single_src(&ramp_blk)],
@@ -552,8 +626,8 @@ fn render_expr_vm_halo_evaluates_focal_and_sobel_and_masks_oob() {
     }
 
     // Sobel dx and dy of 2*c + 3*r must be exact 2.0 and 3.0.
-    let dx_prog = ExprProgram::compile("dx(b1)").expect("valid dx");
-    let dy_prog = ExprProgram::compile("dy(b1)").expect("valid dy");
+    let dx_prog = Program::compile("dx(b1)").expect("valid dx");
+    let dy_prog = Program::compile("dy(b1)").expect("valid dy");
     let dx_out = decode_f32_plane(&render_expr_vm(
         &plan,
         &[single_src(&ramp_blk)],
@@ -573,9 +647,8 @@ fn render_expr_vm_halo_evaluates_focal_and_sobel_and_masks_oob() {
 
     // Halo expression with where() and partially OOB plan masks OOB pixels to NaN.
     let oob_plan = sep_plan::<N>((-2.0, 1.0), (2.0, 1.0), 32, 32);
-    let halo_where =
-        ExprProgram::compile("where(isnan(focal_max(b1, 1)), 99.0, focal_max(b1, 1))")
-            .expect("valid halo where");
+    let halo_where = Program::compile("where(isnan(focal_max(b1, 1)), 99.0, focal_max(b1, 1))")
+        .expect("valid halo where");
     let oob_out = decode_f32_plane(&render_expr_vm(
         &oob_plan,
         &[single_src(&ramp_blk)],
@@ -588,9 +661,15 @@ fn render_expr_vm_halo_evaluates_focal_and_sobel_and_masks_oob() {
             let v = oob_out[py * N + px];
             if px < 2 {
                 // u = -2.0 (px=0) and u = -1.0 (px=1) are outside [-0.5, 31.5].
-                assert!(v.is_nan(), "halo OOB pixel ({px},{py}) must be NaN, got {v}");
+                assert!(
+                    v.is_nan(),
+                    "halo OOB pixel ({px},{py}) must be NaN, got {v}"
+                );
             } else {
-                assert!(v.is_finite(), "halo in-bounds pixel ({px},{py}) should be finite");
+                assert!(
+                    v.is_finite(),
+                    "halo in-bounds pixel ({px},{py}) should be finite"
+                );
             }
         }
     }

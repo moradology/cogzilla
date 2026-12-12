@@ -1,7 +1,8 @@
+use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use cogzilla_io::{MemoryByteStore, OpenedCog};
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_zonal::StatsOptions;
@@ -273,7 +274,7 @@ async fn statistics_rejects_out_of_range_bidx_and_expression_bands() {
 
     let prog = ExprProgram::compile("b1 + b2").unwrap();
     let opts_expr = StatsOptions {
-        expressions: Some(vec![("b1 + b2".to_string(), prog)]),
+        expressions: Some(vec![("b1 + b2".to_string(), prog.into_program())]),
         ..StatsOptions::default()
     };
     let err =

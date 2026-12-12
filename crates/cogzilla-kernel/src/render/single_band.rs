@@ -6,7 +6,7 @@ use bytes::Bytes;
 use cogzilla_codec::BandData;
 use cogzilla_proj::CoordPlan;
 
-use crate::colormap::{ColormapLut, nodata_index};
+use crate::colormap::ColormapLut;
 use crate::png_fast::{
     encode_filtered_png_from_scratch, encode_indexed_png_from_scratch, filter_sub_ga_row,
     filter_sub_u8_row, prepare_png_scratch,
@@ -16,10 +16,10 @@ use crate::source::BandSource;
 use super::{
     AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SeparableTables, SingleBandStyle,
     SingleBlockRef, build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
-    encode_rgba_or_rgb_tail_wh, fast_floor_i32, nearest_block_index, nearest_index, for_each_pixel_in_row, plan_separable_conv_scale,
-    render_eval_fn, render_plane_single, rescale_u8, safe_rescale_denom, sample_bilinear_outlined,
-    sample_cubic, sample_general_unwidened, sample_val, widened_plane,
-    widened_plane_separable_into_with_tables,
+    encode_rgba_or_rgb_tail_wh, fast_floor_i32, for_each_pixel_in_row, nearest_block_index,
+    nearest_index, plan_separable_conv_scale, render_eval_fn, render_plane_single, rescale_u8,
+    safe_rescale_denom, sample_bilinear_outlined, sample_cubic, sample_general_unwidened,
+    sample_val, widened_plane, widened_plane_separable_into_with_tables,
 };
 
 thread_local! {
@@ -674,11 +674,17 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
             for i in 0..dst.len() {
                 let x3 = (lx[i] as usize) * 3 + ch;
                 let v00 = apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x3) }), nd_ov, sc_off);
-                let v10 =
-                    apply_nd_scale(to_f32(unsafe { *row0.get_unchecked(x3 + 3) }), nd_ov, sc_off);
+                let v10 = apply_nd_scale(
+                    to_f32(unsafe { *row0.get_unchecked(x3 + 3) }),
+                    nd_ov,
+                    sc_off,
+                );
                 let v01 = apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x3) }), nd_ov, sc_off);
-                let v11 =
-                    apply_nd_scale(to_f32(unsafe { *row1.get_unchecked(x3 + 3) }), nd_ov, sc_off);
+                let v11 = apply_nd_scale(
+                    to_f32(unsafe { *row1.get_unchecked(x3 + 3) }),
+                    nd_ov,
+                    sc_off,
+                );
                 dst[i] = blend_quad::<CLEAN>(v00, v10, v01, v11, fx[i], fy);
             }
         }
@@ -774,9 +780,9 @@ pub(super) fn encode_opaque_u8_index_rows_wh(
                 total,
             )
         }
-        OutputFormat::Jxl { quality, lossless, .. }
-            if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) =>
-        {
+        OutputFormat::Jxl {
+            quality, lossless, ..
+        } if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) => {
             let total = width * height;
             if img_buf.len() < total {
                 img_buf.resize(total, 0);
@@ -811,8 +817,7 @@ pub(super) fn encode_opaque_u8_index_rows_wh(
                 fill_u8_row(py, row_idx);
                 let row_off = py * width * 3;
                 for px in 0..width {
-                    // SAFETY: `row_idx[px]` is a `u8` and `lut.rgb` has length 256.
-                    let rgb = unsafe { *lut.rgb.get_unchecked(row_idx[px] as usize) };
+                    let rgb = lut.rgb()[usize::from(row_idx[px])];
                     let off = row_off + px * 3;
                     buf[off] = rgb[0];
                     buf[off + 1] = rgb[1];
@@ -902,7 +907,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                 if row_buf.len() < width {
                     row_buf.resize(width, 0);
                 }
-                let (plte, merged) = build_plte_nodata(lut);
+                let pal = build_plte_nodata(lut);
                 for py in 0..height {
                     sample_row(py, row_f32);
                     let row_idx = &mut row_buf[..width];
@@ -911,7 +916,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                         row_idx[px] = if val.is_nan() {
                             0
                         } else {
-                            nodata_index(rescale_u8(val, inv_range, min_val), merged)
+                            pal.index(rescale_u8(val, inv_range, min_val))
                         };
                     }
                     filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
@@ -919,7 +924,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                 encode_indexed_png_from_scratch(
                     width as u32,
                     height as u32,
-                    plte,
+                    pal.plte(),
                     Some(&[0u8]),
                     img_buf,
                     total,
@@ -944,15 +949,15 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                     let px_u32 = if val.is_nan() {
                         0
                     } else {
-                        let idx = rescale_u8(val, inv_range, min_val) as usize;
-                        // SAFETY: `rescale_u8` returns `u8` and `lut.rgba_u32` has length 256.
-                        unsafe { *lut.rgba_u32.get_unchecked(idx) }
+                        lut.rgba_u32()[usize::from(rescale_u8(val, inv_range, min_val))]
                     };
                     let off = row_off + px * 4;
                     buf[off..off + 4].copy_from_slice(&px_u32.to_le_bytes());
                 }
             }
-            if let OutputFormat::Jxl { quality, lossless, .. } = style.format
+            if let OutputFormat::Jxl {
+                quality, lossless, ..
+            } = style.format
                 && matches!(style.colormap, crate::colormap::ColormapName::Grayscale)
             {
                 return crate::jxl::encode_jxl_grey_rgba(
@@ -1085,7 +1090,9 @@ fn finish_single_rows<const N: usize, const CLEAN: bool>(
     sample_row: impl FnMut(usize, &mut [f32; N]),
 ) -> Option<Bytes> {
     match sink {
-        SingleBandSink::Bytes(style) => Some(render_single_from_rows::<N, CLEAN>(style, sample_row)),
+        SingleBandSink::Bytes(style) => {
+            Some(render_single_from_rows::<N, CLEAN>(style, sample_row))
+        }
         SingleBandSink::Slice(dst) => {
             write_single_rows_into::<N>(dst, sample_row);
             None
@@ -1152,9 +1159,8 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
                         return Some(SCRATCH.with(|cell| {
                             let mut guard = cell.borrow_mut();
                             let sc = &mut *guard;
-                            let y_row = |py: usize| -> usize {
-                                nearest_block_index(v[py], br, max_y)
-                            };
+                            let y_row =
+                                |py: usize| -> usize { nearest_block_index(v[py], br, max_y) };
                             match blk {
                                 SingleBlockRef::F32(flat, _, _, row_stride) => {
                                     encode_opaque_u8_index_rows::<N>(
@@ -1164,11 +1170,8 @@ fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CL
                                         |py, row_idx| {
                                             let row = &flat[y_row(py) * row_stride..];
                                             for px in 0..N {
-                                                row_idx[px] = rescale_u8(
-                                                    row[x_idx[px]],
-                                                    inv_range,
-                                                    min_val,
-                                                );
+                                                row_idx[px] =
+                                                    rescale_u8(row[x_idx[px]], inv_range, min_val);
                                             }
                                         },
                                     )
@@ -1391,7 +1394,9 @@ pub fn sample_bands_into<const N: usize>(
         && srcs[0].ifd_w() == srcs[2].ifd_w()
         && srcs[0].ifd_h() == srcs[1].ifd_h()
         && srcs[0].ifd_h() == srcs[2].ifd_h()
-        && srcs.iter().all(|s| s.nodata_override().is_none() && s.scale_offset().is_none())
+        && srcs
+            .iter()
+            .all(|s| s.nodata_override().is_none() && s.scale_offset().is_none())
     {
         if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
             dst[..needed].fill(f32::NAN);
@@ -1607,8 +1612,12 @@ pub fn render_single_band<const N: usize>(
     let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
 
     match (style.resample, clean) {
-        (ResampleMode::Nearest, true) => render_single_specialized::<N, false, true>(plan, src, style),
-        (ResampleMode::Nearest, false) => render_single_specialized::<N, false, false>(plan, src, style),
+        (ResampleMode::Nearest, true) => {
+            render_single_specialized::<N, false, true>(plan, src, style)
+        }
+        (ResampleMode::Nearest, false) => {
+            render_single_specialized::<N, false, false>(plan, src, style)
+        }
         (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
             let (sx, sy) = coord_plan_scale(plan);
             if let CoordPlan::Separable1D { u, v, .. } = plan {
@@ -1641,12 +1650,18 @@ pub fn render_single_band<const N: usize>(
                 render_plane_single::<N>(&widened_plane(plan, src, mode, sx, sy), style)
             }
         }
-        (ResampleMode::Bilinear, true) => render_single_specialized::<N, true, true>(plan, src, style),
-        (ResampleMode::Bilinear, false) => render_single_specialized::<N, true, false>(plan, src, style),
+        (ResampleMode::Bilinear, true) => {
+            render_single_specialized::<N, true, true>(plan, src, style)
+        }
+        (ResampleMode::Bilinear, false) => {
+            render_single_specialized::<N, true, false>(plan, src, style)
+        }
         (ResampleMode::Cubic, _) => render_eval_fn(plan, style, |u, v| sample_cubic(src, u, v)),
         (other, _) => {
             let (sx, sy) = coord_plan_scale(plan);
-            render_eval_fn(plan, style, |u, v| sample_general_unwidened(src, u, v, sx, sy, other))
+            render_eval_fn(plan, style, |u, v| {
+                sample_general_unwidened(src, u, v, sx, sy, other)
+            })
         }
     }
 }

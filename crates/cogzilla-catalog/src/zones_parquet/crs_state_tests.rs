@@ -1,25 +1,22 @@
 #[tokio::test]
 async fn zone_source_preserves_default_unknown_and_declared_geoparquet_crs_states() {
-    use cogzilla_io::{IoError, MemoryByteStore};
-    use cogzilla_parquet::GeoCrsState;
-    use cogzilla_parquet::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
-        write_geoparquet,
+    use crate::parquet_fixture::writer::{
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
+        write_geoparquet_with_raw_crs,
     };
     use crate::zones::{ZoneCrsInfo, ZoneSource};
+    use cogzilla_io::{IoError, MemoryByteStore};
+    use parqour::geoparquet::GeoCrsState;
 
     let make_file = |crs: Option<serde_json::Value>| {
         let cols = [WriteColumn::required(
             "geometry",
             WriteColumnData::Binary(vec![Some(encode_wkb_point(1.0, 2.0))]),
         )];
-        let geo = GeoParquetV11Spec {
-            geometry_types: vec!["Point".into()],
-            bbox_column: None,
-            crs,
-            ..GeoParquetV11Spec::default()
-        };
-        write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap()
+        let geo = GeoParquetSpec::default()
+            .with_geometry_types(["Point"])
+            .without_bbox_column();
+        write_geoparquet_with_raw_crs(&cols, &geo, crs, ParquetWriterOptions::default()).unwrap()
     };
 
     let store = MemoryByteStore::new();
@@ -79,7 +76,7 @@ async fn zone_source_preserves_default_unknown_and_declared_geoparquet_crs_state
     assert!(matches!(
         src_utm.crs_info(),
         Some(ZoneCrsInfo::GeoParquet(GeoCrsState::Declared(ref crs)))
-            if !crs.is_wgs84() && crs.code == Some(32610)
+            if !crs.is_wgs84() && crs.code() == Some(32610)
     ));
 
     let err_invalid = ZoneSource::open_with_store(store, "mem://invalid.parquet", 0)

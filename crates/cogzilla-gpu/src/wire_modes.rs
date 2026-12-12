@@ -30,7 +30,9 @@ fn slice_between<'a>(wgsl: &'a str, start_marker: &str, end_marker: &str) -> &'a
         .1;
     after_start
         .split_once(end_marker)
-        .unwrap_or_else(|| panic!("missing end marker `{end_marker}` after `{start_marker}` in WGSL"))
+        .unwrap_or_else(|| {
+            panic!("missing end marker `{end_marker}` after `{start_marker}` in WGSL")
+        })
         .0
 }
 
@@ -74,7 +76,10 @@ fn speckle_algorithm_gpu_modes_match_speckle_wgsl() {
             to_db: false,
         },
     ];
-    let rust_modes: BTreeSet<u32> = all.into_iter().filter_map(SpeckleAlgorithm::gpu_mode).collect();
+    let rust_modes: BTreeSet<u32> = all
+        .into_iter()
+        .filter_map(SpeckleAlgorithm::gpu_mode)
+        .collect();
     assert_wire_modes(
         include_str!("shaders/speckle.wgsl"),
         "params.alg_mode == ",
@@ -134,7 +139,13 @@ fn dem_algorithm_gpu_submodes_match_terrain_wgsl() {
     let wgsl = include_str!("shaders/terrain.wgsl");
     let mut all_submodes = BTreeSet::new();
     for kind in CurvatureKind::ALL {
-        all_submodes.insert(DemAlgorithm::Curvature { kind, z_factor: 1.0 }.gpu_submode());
+        all_submodes.insert(
+            DemAlgorithm::Curvature {
+                kind,
+                z_factor: 1.0,
+            }
+            .gpu_submode(),
+        );
     }
     for kind in OpennessKind::ALL {
         all_submodes.insert(
@@ -185,7 +196,10 @@ fn dem_algorithm_gpu_submodes_match_terrain_wgsl() {
     );
 
     let rough_norm = BTreeSet::from([DemAlgorithm::Roughness { normalize: true }.gpu_submode()]);
-    assert_eq!(DemAlgorithm::Roughness { normalize: false }.gpu_submode(), 0);
+    assert_eq!(
+        DemAlgorithm::Roughness { normalize: false }.gpu_submode(),
+        0
+    );
     assert_wire_modes(
         slice_between(wgsl, "params.alg_mode == 9u", "params.alg_mode == 10u"),
         "params.alg_submode == ",

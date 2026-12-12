@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Fold, Sample, Selected, Selection};
-use cogzilla_kernel::point_expr::Program;
+use cogzilla_kernel::point_expr::NumexprProgram as Program;
 use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, tile_bounds_3857};
 use cogzilla_raster::SampleType;
@@ -48,6 +48,7 @@ pub type BurnMaskFn = fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result
 
 /// What a mosaic of planes is read over.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Window {
     Tile(TileRequest),
     Part {
@@ -161,9 +162,9 @@ impl Window {
         let (bbox, mercator, width, height, size, mask, burn_mask, unscale) = match self {
             Window::Tile(request) => {
                 let crs = tiler.get_or_build_crs(&cog)?;
-                let resample = if matches!(crs, CrsModel::Epsg3857) { resampling } else { reproject };
+                let resample = if matches!(crs, CrsModel::WEB_MERCATOR) { resampling } else { reproject };
                 let wanted = wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
-                let (w, s, e, n) = tile_bounds_3857(request.tile);
+                let [w, s, e, n] = tile_bounds_3857(request.tile).to_array();
                 let side = request.tile_size as usize;
                 let Some(res) = warped_resolution(&crs, &cog, true).filter(|_| resample == ResampleMode::Nearest) else {
                     if T::USE_RASTER_PLANES_FAST_PATH
@@ -249,11 +250,11 @@ impl Window {
             )));
         }
         let resample = match tiler.get_or_build_crs(&cog)? {
-            CrsModel::Geographic if !mercator => resampling,
-            CrsModel::Epsg3857 if mercator => resampling,
+            CrsModel::WGS84 if !mercator => resampling,
+            CrsModel::WEB_MERCATOR if mercator => resampling,
             _ => reproject,
         };
-        let lines_or_points = mask.as_ref().is_some_and(|(m, _)| !m.lines.is_empty() || !m.points.is_empty());
+        let lines_or_points = mask.as_ref().is_some_and(|(m, _)| !m.lines().is_empty() || !m.points().is_empty());
         if resample == ResampleMode::Nearest || mercator || lines_or_points {
             let out = (width as usize, height as usize);
             let mut planes: Vec<Vec<T>> = if resample != ResampleMode::Nearest {
@@ -686,7 +687,7 @@ impl PlanesTile {
         resolve_kind: impl Fn(SampleType, bool) -> SampleType,
     ) -> Result<(Bytes, &'static str), TilerError> {
         for expression in self.assets.iter().filter_map(|a| a.expression.as_deref()) {
-            if Program::parse(expression, usize::from(u16::MAX)).is_ok_and(|p| !p.plain()) {
+            if Program::parse(expression, usize::from(u16::MAX)).is_ok_and(|p| !p.arithmetic_only()) {
                 return Err(TilerError::BadRequest(format!(
                     "expression '{expression}' is read on points and statistics; pictures and arrays take arithmetic and the functions of one argument"
                 )));
@@ -834,7 +835,7 @@ impl PlanesTile {
         if let Some((OutputFormat::Npy, content_type)) = look.asked {
             let mut rgba = rgba;
             if let Some(formula) = formula {
-                formula.apply_buffer_in_place(&mut rgba, 4);
+                formula.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
             }
             let shown = if grey { 1 } else { 3 };
             let mut values = Vec::with_capacity(shown * pixels);

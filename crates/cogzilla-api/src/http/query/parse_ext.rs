@@ -40,7 +40,7 @@ pub(super) fn checked_scale_tilesize(sc: u32, max_ts: u32) -> Result<u32, ScaleT
 
 fn set_crs(dst: &mut Option<(cogzilla_tiler::CrsModel, u16)>, v: &str, bad: &mut impl FnMut(&str)) {
     match parse_coord_crs_with_epsg(&percent_decode(v)) {
-        Ok(pair) => *dst = Some(pair),
+        Ok((crs, epsg)) => if let Ok(e) = u16::try_from(epsg) { *dst = Some((crs, e)); } else { bad("unsupported EPSG code"); }
         Err(msg) => bad(&msg),
     }
 }
@@ -125,7 +125,7 @@ pub(super) fn parse_extended_param(
                     Ok(serde_json::Value::Array(a)) if a.is_empty() => ColormapChoice::Default,
                     _ => ColormapChoice::Custom(dec),
                 };
-            } else if let Some(cm) = ColormapName::from_str_opt(trimmed) {
+            } else if let Ok(cm) = trimmed.parse::<ColormapName>() {
                 *colormap = ColormapChoice::Named(cm);
             } else if dec.is_empty() {
                 pq_errors.push(QueryParseError::with_kind(
@@ -151,7 +151,7 @@ pub(super) fn parse_extended_param(
                 }
                 // Strict-only rejections (e.g. uppercase) are enforced by route-local strict
                 // validators so last-value-wins and non-rendering routes (point/info) stay exact.
-                None if ColormapName::from_str_opt(dec.trim()).is_none() => {
+                None if dec.trim().parse::<ColormapName>().is_err() => {
                     pq.custom_colormap_name = Some(dec.trim().to_string());
                     pq_errors.push(QueryParseError::with_kind(
                         "colormap_name",
@@ -221,9 +221,9 @@ pub(super) fn parse_extended_param(
         },
         "coord_crs" => match parse_coord_crs_with_epsg(&percent_decode(v)) {
             Ok((crs, epsg)) => {
-                pq.coord_crs_3857 = matches!(crs, cogzilla_tiler::CrsModel::Epsg3857);
+                pq.coord_crs_3857 = matches!(crs, cogzilla_tiler::CrsModel::WEB_MERCATOR);
                 pq.coord_crs = Some(crs);
-                pq.coord_crs_epsg = Some(epsg);
+                pq.coord_crs_epsg = u16::try_from(epsg).ok();
             }
             Err(msg) => bad(&msg),
         },

@@ -21,6 +21,7 @@ env:
   # RUSTFLAGS overrides it, so cached artifacts stay valid across the mixed
   # CPUs in the hosted runner pool.
   RUSTFLAGS: ""
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
   changes:
@@ -158,6 +159,9 @@ jobs:
           --health-retries 30
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -202,6 +206,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -260,6 +267,9 @@ jobs:
           --health-retries 30
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -279,6 +289,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -342,6 +355,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -358,14 +374,13 @@ jobs:
           # $TEST_CMD is left unquoted so that "check --tests" splits into two arguments.
           cargo $TEST_CMD -p cogzilla-codec --no-default-features --locked
           cargo $TEST_CMD -p cogzilla-kernel --no-default-features --locked
+          # Isolate these builds so the tiler cannot supply missing dependency features.
+          python3 scripts/check_breakout.py
+          cargo test -p cogzilla-catalog --lib --locked parquet_fixture::catalog_reads_brotli_pages
           cargo check -p cogzilla-tiler --no-default-features --locked
           cargo $TEST_CMD -p cogzilla-tiler --no-default-features --features full-codecs,expr-vm,vector,writer --locked
           cargo check -p cogzilla-tiler --no-default-features --features pmtiles --locked
           cargo check -p cogzilla-tiler --no-default-features --features native-io --locked
-          if cargo tree -p cogzilla-tiler --no-default-features --features native-io --locked | grep -E "cogzilla-(zarr|pmtiles|catalog|parquet)"; then
-            echo "ERROR: COG-only cogzilla-tiler unexpectedly pulled in format crates" >&2
-            exit 1
-          fi
           # Run cogzilla-zarr pure-Rust tests (skipping the 6 test-setup helpers that call zstd compress,
           # which requires `c-codecs`), plus full check of cogzilla-zarr and cogzilla-io without default features.
           skips=(
@@ -393,6 +408,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -410,6 +428,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -441,7 +462,7 @@ jobs:
   msrv:
     name: MSRV (Rust 1.88)
     needs: changes
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -449,21 +470,27 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.88.0"
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        if: github.event_name != 'pull_request'
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: rustc --version | grep -q "^rustc 1\.88\.0 "
+      - name: Parse all manifests with Cargo 1.88 without fetching private dependencies
+        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
       - uses: Swatinem/rust-cache@v2
+        if: github.event_name != 'pull_request'
         with:
           key: msrv-1.88
       - name: Check publishable crates on Rust 1.88 (default features)
+        if: github.event_name != 'pull_request'
         run: |
           cargo check --locked \
-            -p cogzilla-lz4 \
             -p cogzilla-rt \
             -p cogzilla-raster \
             -p cogzilla-codec \
             -p cogzilla-proj \
             -p cogzilla-kernel \
-            -p cogzilla-parquet \
             -p cogzilla-pmtiles \
             -p cogzilla-tiff \
             -p cogzilla-tms \
@@ -478,6 +505,7 @@ jobs:
             -p cogzilla-ml \
             -p cogzilla-server
       - name: Check minimal / pure-Rust and optional feature sets on Rust 1.88
+        if: github.event_name != 'pull_request'
         run: |
           cargo check --locked -p cogzilla-codec --no-default-features
           cargo check --locked -p cogzilla-kernel --no-default-features
@@ -500,6 +528,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -522,10 +553,12 @@ jobs:
           cargo check -p cogzilla-tiler --no-default-features --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-tiler --no-default-features --features pmtiles --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked
+          cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked --no-default-features --features deflate
       - name: Check portable scalar wasm32 build (no simd128)
         run: |
           RUSTFLAGS="" cargo check -p cogzilla-codec -p cogzilla-kernel --no-default-features --target wasm32-unknown-unknown --locked
           RUSTFLAGS="" cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked
+          RUSTFLAGS="" cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked --no-default-features --features deflate
       - name: Test cogzilla-kernel horizon, shaded-relief, and expr pilot wasm32 under Node
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
@@ -558,6 +591,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories licenses bans sources
@@ -592,6 +628,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-private-crates
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1

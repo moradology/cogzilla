@@ -11,7 +11,7 @@
 //!   same `16×16` patch remain queryable.
 //! - Multi-hit / bowtie overlaps evaluate all intersecting leaf candidates deterministically.
 
-use cogzilla_proj::crs::walk_edge_bounds;
+use cogzilla_proj::edge_bounds::walk_edge_bounds;
 use cogzilla_proj::{CrsModel, normalize_geographic_lon, unwrap_lon_near};
 
 use crate::ZarrError;
@@ -782,7 +782,7 @@ impl CurvilinearGrid2D {
             }
         };
         let [p00, p10, p01, _] = self.view().corners(ix, iy);
-        crs.ground_resolution_m(p00.into(), p10.into(), p01.into())
+        crs.ground_resolution_m(p00.into(), p10.into(), p01.into()).unwrap_or(0.0)
     }
 }
 

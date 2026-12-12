@@ -14,7 +14,7 @@ use crate::context::TilerContext;
 /// How a polygon contributes weight to each raster pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverageModel {
-    /// Analytical polygon-pixel area fraction from [`cogzilla_zonal::rasterize_exact_coverage`].
+    /// Analytical polygon-pixel area fraction from [`cogzilla_zonal::ZonalGeom`] coverage.
     ExactAreaFraction,
     /// A touched pixel contributes one, as in `PolygonMask::rasterize_all_touched_bits`.
     AllTouchedBinary,
@@ -115,7 +115,7 @@ fn gpu_band_stats_to_json_impl(
     // band has exact order and frequency statistics without the original values.
     if gs.min != gs.max {
         let values = values?;
-        let acc = BandStatsAcc::Floats(values.iter().copied().filter(|v| v.is_finite()).collect());
+        let acc = BandStatsAcc::from_f32_values(values.iter().copied().filter(|v| v.is_finite()).collect());
         return Some(acc.finalize(&BandStatsFinalize {
             denom_pixels, description, opts, dtype: Some(dtype),
             unscale: false, scale: 1.0, offset: 0.0, nodata_override: None,

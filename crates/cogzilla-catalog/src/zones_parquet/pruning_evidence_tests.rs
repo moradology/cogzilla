@@ -1,13 +1,15 @@
+use std::collections::HashMap;
+
 use super::*;
-use cogzilla_io::MemoryByteStore;
-use cogzilla_parquet::fixture::{
+use crate::parquet_fixture::writer::{
+    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
+    encode_wkb_point, write_geoparquet,
+};
+use crate::parquet_fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
-use cogzilla_parquet::writer::{
-    GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
-    encode_wkb_bbox_polygon, encode_wkb_point, write_geoparquet,
-};
-use cogzilla_parquet::{CompressionCodec, Encoding, Repetition};
+use cogzilla_io::MemoryByteStore;
+use parqour::{CompressionCodec, Encoding, Repetition};
 
 fn encode_wkb_rect(bb: [f64; 4]) -> Vec<u8> {
     encode_wkb_bbox_polygon(bb)
@@ -26,12 +28,8 @@ fn build_custom_zonal_geoparquet(
                       path: &[&str],
                       raw: &[u8],
                       min_max: Option<(Vec<u8>, Vec<u8>)>| {
-        let (pg, uncomp, comp) = cogzilla_parquet::writer::wrap_data_page_v1(
-            raw.len(),
-            raw,
-            1,
-            Encoding::Plain,
-        );
+        let (pg, uncomp, comp) =
+            crate::parquet_fixture::writer::wrap_data_page_v1(raw.len(), raw, 1, Encoding::Plain);
         let offset = fb.write_page_bytes(&pg);
         let (min_value, max_value) = match min_max {
             Some((mn, mx)) => (Some(mn), Some(mx)),
@@ -58,7 +56,14 @@ fn build_custom_zonal_geoparquet(
         let mut graw = Vec::with_capacity(4 + wkb.len());
         graw.extend_from_slice(&(wkb.len() as u32).to_le_bytes());
         graw.extend_from_slice(&wkb);
-        push_plain(&mut fb, &mut chunks, PhysicalType::ByteArray, &["geometry"], &graw, None);
+        push_plain(
+            &mut fb,
+            &mut chunks,
+            PhysicalType::ByteArray,
+            &["geometry"],
+            &graw,
+            None,
+        );
         for (name, v) in [
             ("xmin", bbox_val[0]),
             ("ymin", bbox_val[1]),
@@ -67,12 +72,26 @@ fn build_custom_zonal_geoparquet(
         ] {
             let raw = v.to_le_bytes();
             let mm = emit_stats.then(|| (raw.to_vec(), raw.to_vec()));
-            push_plain(&mut fb, &mut chunks, PhysicalType::Double, &["bbox", name], &raw, mm);
+            push_plain(
+                &mut fb,
+                &mut chunks,
+                PhysicalType::Double,
+                &["bbox", name],
+                &raw,
+                mm,
+            );
         }
         let mut iraw = Vec::with_capacity(4 + id.len());
         iraw.extend_from_slice(&(id.len() as u32).to_le_bytes());
         iraw.extend_from_slice(id.as_bytes());
-        push_plain(&mut fb, &mut chunks, PhysicalType::ByteArray, &["id"], &iraw, None);
+        push_plain(
+            &mut fb,
+            &mut chunks,
+            PhysicalType::ByteArray,
+            &["id"],
+            &iraw,
+            None,
+        );
         fb.push_row_group(rg_start, 1, 128, chunks);
     }
     fb.set_schema(vec![
@@ -117,7 +136,12 @@ async fn drain_ids(mut stream: GeoparquetFeatureStream<MemoryByteStore>) -> Vec<
 async fn zonal_unknown_rg_stats_agrees_with_unpruned_scan_1697() {
     let bytes = build_custom_zonal_geoparquet(
         &[
-            ([100.0, 10.0, 110.0, 20.0], [100.0, 10.0, 110.0, 20.0], "far", true),
+            (
+                [100.0, 10.0, 110.0, 20.0],
+                [100.0, 10.0, 110.0, 20.0],
+                "far",
+                true,
+            ),
             ([-1.0, -1.0, 1.0, 1.0], [-1.0, -1.0, 1.0, 1.0], "hit", false),
         ],
         false,
@@ -125,13 +149,10 @@ async fn zonal_unknown_rg_stats_agrees_with_unpruned_scan_1697() {
     let store = MemoryByteStore::new();
     store.insert("mem://zonal_partial.parquet", bytes);
 
-    let src = GeoparquetZoneSource::open_with_store(
-        store.clone(),
-        "mem://zonal_partial.parquet",
-        0,
-    )
-    .await
-    .unwrap();
+    let src =
+        GeoparquetZoneSource::open_with_store(store.clone(), "mem://zonal_partial.parquet", 0)
+            .await
+            .unwrap();
     assert_eq!(src.file_bbox(), None);
     assert_eq!(src.file_bounds_evidence(), SpatialBoundEvidence::Unknown);
 
@@ -143,13 +164,9 @@ async fn zonal_unknown_rg_stats_agrees_with_unpruned_scan_1697() {
     .await;
     assert_eq!(pruned_ids, vec!["hit".to_string()]);
 
-    let src_all = GeoparquetZoneSource::open_with_store(
-        store,
-        "mem://zonal_partial.parquet",
-        0,
-    )
-    .await
-    .unwrap();
+    let src_all = GeoparquetZoneSource::open_with_store(store, "mem://zonal_partial.parquet", 0)
+        .await
+        .unwrap();
     let all_ids = drain_ids(
         src_all
             .prepare_query(None, Some("id"), None, 100)
@@ -171,10 +188,22 @@ async fn zonal_null_bbox_row_with_valid_wkb_is_not_pruned_1697() {
                 Some("inverted_hit".into()),
             ]),
         ),
-        WriteColumn::optional("xmin", WriteColumnData::Float64(vec![Some(100.0), None, Some(50.0)])),
-        WriteColumn::optional("ymin", WriteColumnData::Float64(vec![Some(10.0), None, Some(0.0)])),
-        WriteColumn::optional("xmax", WriteColumnData::Float64(vec![Some(110.0), None, Some(-50.0)])),
-        WriteColumn::optional("ymax", WriteColumnData::Float64(vec![Some(20.0), None, Some(0.0)])),
+        WriteColumn::optional(
+            "xmin",
+            WriteColumnData::Float64(vec![Some(100.0), None, Some(50.0)]),
+        ),
+        WriteColumn::optional(
+            "ymin",
+            WriteColumnData::Float64(vec![Some(10.0), None, Some(0.0)]),
+        ),
+        WriteColumn::optional(
+            "xmax",
+            WriteColumnData::Float64(vec![Some(110.0), None, Some(-50.0)]),
+        ),
+        WriteColumn::optional(
+            "ymax",
+            WriteColumnData::Float64(vec![Some(20.0), None, Some(0.0)]),
+        ),
         WriteColumn::required(
             "geometry",
             WriteColumnData::Binary(vec![
@@ -184,13 +213,15 @@ async fn zonal_null_bbox_row_with_valid_wkb_is_not_pruned_1697() {
             ]),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        geometry_types: vec!["Point".into()],
-        bbox: None,
-        bbox_column: None,
-        ..GeoParquetV11Spec::default()
-    };
-    let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Point"])
+        .without_bbox_column();
+    let bytes = crate::parquet_fixture::writer::write_geoparquet_raw_meta(
+        &cols,
+        &geo,
+        ParquetWriterOptions::default(),
+    )
+    .unwrap();
     let store = MemoryByteStore::new();
     store.insert("mem://zonal_null_bbox.parquet", bytes);
 
@@ -212,16 +243,20 @@ async fn zonal_respects_undefined_column_order_for_bbox_stats_1697() {
     // Bbox stats claim [100, 10, 110, 20] (outside query), but FileMetaData.column_orders
     // marks every column as ColumnOrder::Undefined, so the stats MUST NOT be trusted to prune.
     let bytes = build_custom_zonal_geoparquet(
-        &[([100.0, 10.0, 110.0, 20.0], [100.0, 10.0, 110.0, 20.0], "r0", true)],
+        &[(
+            [100.0, 10.0, 110.0, 20.0],
+            [100.0, 10.0, 110.0, 20.0],
+            "r0",
+            true,
+        )],
         true,
     );
     let store = MemoryByteStore::new();
     store.insert("mem://zonal_undef_order.parquet", bytes);
 
-    let src =
-        GeoparquetZoneSource::open_with_store(store, "mem://zonal_undef_order.parquet", 0)
-            .await
-            .unwrap();
+    let src = GeoparquetZoneSource::open_with_store(store, "mem://zonal_undef_order.parquet", 0)
+        .await
+        .unwrap();
     assert_eq!(src.file_bbox(), None);
     assert_eq!(src.file_bounds_evidence(), SpatialBoundEvidence::Unknown);
     let stream = src
@@ -271,11 +306,17 @@ impl ByteStore for VersionedZoneStore {
                 });
             };
             let total = data.len() as u64;
-            let s = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
+            let s = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(data.len());
             let e = usize::try_from(offset.saturating_add(len))
                 .unwrap_or(usize::MAX)
                 .min(data.len());
-            let slice = if s < e { data.slice(s..e) } else { Bytes::new() };
+            let slice = if s < e {
+                data.slice(s..e)
+            } else {
+                Bytes::new()
+            };
             Ok(cogzilla_io::RangeResponse {
                 bytes: slice,
                 etag: Some(etag.clone()),
@@ -398,13 +439,11 @@ fn build_two_rg_large_zonal_geoparquet(
         bbox_rg0[2].max(bbox_rg1[2]),
         bbox_rg0[3].max(bbox_rg1[3]),
     ];
-    let geo = GeoParquetV11Spec {
-        geometry_types: vec!["Point".into()],
-        bbox: Some(file_bbox),
-        ..GeoParquetV11Spec::default()
-    };
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Point"])
+        .with_bbox(file_bbox);
     let opts = ParquetWriterOptions {
-        compression: cogzilla_parquet::CompressionCodec::Uncompressed,
+        compression: parqour::CompressionCodec::Uncompressed,
         row_group_size: 1,
         ..ParquetWriterOptions::default()
     };
@@ -437,7 +476,7 @@ async fn zonal_revision_pinning_surfaces_source_changed_on_equal_size_and_moved_
     );
 
     assert_eq!(bytes_a.len(), bytes_b_equal.len());
-    assert!(bytes_a.len() > SPECULATIVE_FOOTER_BYTES as usize + 65536);
+    assert!(bytes_a.len() > parqour::ParquetFile::TAIL_HINT as usize + 65536);
 
     let store = VersionedZoneStore::new();
 
@@ -451,7 +490,11 @@ async fn zonal_revision_pinning_surfaces_source_changed_on_equal_size_and_moved_
         .prepare_query(Some([0.0, 0.0, 10.0, 10.0]), Some("id"), None, 100)
         .await
         .unwrap();
-    let batch0 = stream.next_batch().await.unwrap().expect("RG 0 yields batch");
+    let batch0 = stream
+        .next_batch()
+        .await
+        .unwrap()
+        .expect("RG 0 yields batch");
     assert_eq!(batch0.len(), 1);
     assert_eq!(batch0[0].id, Some(ZoneValue::String("rev-a-0".into())));
 
@@ -604,7 +647,12 @@ async fn plain_parquet_defers_bbox_filter_for_embedded_ewkb_projected_srid_1706(
 
         // Passing a WGS84 degree query_bbox must NOT discard the projected EWKB row.
         let mut stream = src
-            .prepare_query(Some([8.9, 17.6, 9.2, 17.9]), None, Some(&["cls".into()]), 100)
+            .prepare_query(
+                Some([8.9, 17.6, 9.2, 17.9]),
+                None,
+                Some(&["cls".into()]),
+                100,
+            )
             .await
             .unwrap();
         let batch = stream
@@ -617,13 +665,9 @@ async fn plain_parquet_defers_bbox_filter_for_embedded_ewkb_projected_srid_1706(
         assert_eq!(batch[0].properties.get("cls"), Some(&ZoneValue::Int(7)));
 
         // A provably empty spatial filter must yield no rows (after column validation).
-        let src_empty = GeoparquetZoneSource::open_with_store(
-            store,
-            "mem://plain_ewkb.parquet",
-            0,
-        )
-        .await
-        .unwrap();
+        let src_empty = GeoparquetZoneSource::open_with_store(store, "mem://plain_ewkb.parquet", 0)
+            .await
+            .unwrap();
         let mut empty_stream = src_empty
             .prepare_query(
                 crate::zones::SpatialFilter::Empty,

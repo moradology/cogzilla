@@ -4,22 +4,14 @@ kind: invariant
 crates:
   - cogzilla-proj
 paths:
-  - crates/cogzilla-proj/src/parse.rs
-  - crates/cogzilla-proj/src/parse/tests.rs
+  - crates/cogzilla-proj/src/lib.rs
 enforced_by:
-  - crates/cogzilla-proj/src/parse/tests.rs::wkt_ending_with_unit_9001_never_returns_9001
-  - crates/cogzilla-proj/src/parse/tests.rs::wkt_non_ascii_utf8_never_panics_and_resolves_epsg
-  - crates/cogzilla-proj/src/parse/tests.rs::wkt_refuses_contradicting_datum_ellipsoid_and_projection_issue_1267
-  - crates/cogzilla-proj/src/parse/tests.rs::wkt_single_pass_rejects_malformed_syntax_and_trailing_garbage_issue_1700
-  - crates/cogzilla-proj/src/parse/tests.rs::proj4_refuses_unsupported_datums_ellipsoids_shifts_and_pm
-  - crates/cogzilla-proj/src/parse/tests.rs::proj4_init_overrides_and_unknown_params_issue_1700
-  - crates/cogzilla-proj/src/parse/tests.rs::proj4_rejects_conflicting_repeated_params_and_accepts_identical_issue_1964
-  - crates/cogzilla-proj/src/parse/tests.rs::epsg_4979_consistent_across_from_epsg_wkt2_and_proj_init
+  - unenforced
 ---
 
 # WKT and PROJ4 CRS parsing validation and rejection invariants
 
-User-supplied CRS strings (HTTP `crs=`, GeoTIFF WKT, Zarr/GeoParquet metadata) are parsed in [crates/cogzilla-proj/src/parse.rs](../../../crates/cogzilla-proj/src/parse.rs). Accepting an ambiguous or partially-understood CRS silently misplaces every pixel, so unsupported or contradictory definitions must fail loudly.
+User-supplied CRS strings (HTTP `crs=`, GeoTIFF WKT, Zarr/GeoParquet metadata) are parsed in [pure-proj/src/parse.rs](https://github.com/moradology/pure-proj/blob/main/src/parse.rs). Accepting an ambiguous or partially-understood CRS silently misplaces every pixel, so unsupported or contradictory definitions must fail loudly.
 
 ## Invariants
 
@@ -33,6 +25,9 @@ User-supplied CRS strings (HTTP `crs=`, GeoTIFF WKT, Zarr/GeoParquet metadata) a
 
 ## Verify
 
+The [upstream tests](https://github.com/moradology/pure-proj/tree/main/src/parse) run in the library repository.
+
 ```bash
-RUST_MIN_STACK=8388608 cargo test -p cogzilla-proj --locked --lib parse::tests
+# In the pure-proj checkout at the revision in Cogzilla Cargo.lock
+RUST_MIN_STACK=16777216 cargo test --lib parse
 ```

@@ -89,8 +89,8 @@ fn resolve_temporal_tile_geom_web_mercator_validation_and_buffer() {
     .expect("valid tile");
     assert!(!called.load(Ordering::SeqCst));
     assert_eq!((geom.z, geom.x, geom.y), (2, 1, 1));
-    assert!(matches!(geom.dst_crs, CrsModel::Epsg3857));
-    let (w, s, e, n) = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord { z: 2, x: 1, y: 1 });
+    assert!(matches!(geom.dst_crs, CrsModel::WEB_MERCATOR));
+    let [w, s, e, n] = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord::new(2, 1, 1)).to_array();
     assert_eq!(geom.buf_bbox, [w, s, e, n]);
     assert_eq!(geom.geom["type"], "Polygon");
 
@@ -116,7 +116,7 @@ fn resolve_temporal_tile_geom_non_web_mercator_tms() {
     .unwrap()
     .expect("valid WorldCRS84Quad tile");
     assert_eq!((geom.z, geom.x, geom.y), (0, 0, 0));
-    assert!(matches!(geom.dst_crs, CrsModel::Geographic));
+    assert!(matches!(geom.dst_crs, CrsModel::WGS84));
     assert_eq!(geom.geom["type"], "Polygon");
     assert!(geom.buf_bbox[2] > geom.buf_bbox[0]);
     assert!(geom.buf_bbox[3] > geom.buf_bbox[1]);
@@ -152,7 +152,7 @@ async fn resolve_temporal_part_dims_uses_cog_or_fallback() {
         None,
         PartSize::Query { max_size: Some(64), width: None, height: None },
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         || (12, 34),
     )
     .await;
@@ -164,7 +164,7 @@ async fn resolve_temporal_part_dims_uses_cog_or_fallback() {
         Some("mem://bitemp_part_dims_missing.tif"),
         PartSize::Query { max_size: Some(64), width: None, height: None },
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         || (56, 78),
     )
     .await;
@@ -176,7 +176,7 @@ async fn resolve_temporal_part_dims_uses_cog_or_fallback() {
         Some(uri),
         PartSize::Query { max_size: None, width: Some(5000), height: Some(20) },
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         || (1, 1),
     )
     .await;
@@ -188,7 +188,7 @@ async fn resolve_temporal_part_dims_uses_cog_or_fallback() {
         Some(uri),
         PartSize::Query { max_size: Some(16), width: None, height: None },
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         || (99, 99),
     )
     .await;
@@ -229,7 +229,7 @@ async fn composite_windows_raster_validation_and_empty_errors() {
             nodata: None,
             unscale: false,
             bbox,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: &CrsModel::WGS84,
             dst_epsg: 4326,
             out_w: 4,
             out_h: 4,
@@ -262,7 +262,7 @@ async fn composite_windows_raster_validation_and_empty_errors() {
             nodata: None,
             unscale: false,
             bbox,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: &CrsModel::WGS84,
             dst_epsg: 4326,
             out_w: 4,
             out_h: 4,
@@ -291,7 +291,7 @@ async fn composite_windows_raster_validation_and_empty_errors() {
             nodata: None,
             unscale: false,
             bbox,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: &CrsModel::WGS84,
             dst_epsg: 4326,
             out_w: 4,
             out_h: 4,
@@ -324,7 +324,7 @@ async fn composite_windows_raster_validation_and_empty_errors() {
             nodata: None,
             unscale: false,
             bbox,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: &CrsModel::WGS84,
             dst_epsg: 4326,
             out_w: 4,
             out_h: 4,
@@ -404,7 +404,7 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
             nodata: None,
             unscale: false,
             bbox,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: &CrsModel::WGS84,
             dst_epsg: 4326,
             out_w: 4,
             out_h: 4,
@@ -445,7 +445,7 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
         nodata: None,
         unscale: false,
         bbox,
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         dst_epsg: 4326,
         out_w: 2,
         out_h: 2,

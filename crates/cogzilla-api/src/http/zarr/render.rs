@@ -13,7 +13,7 @@ use cogzilla_tiler::ColormapName;
 use cogzilla_tiler::ComplexMode;
 use cogzilla_tiler::zarr::{
     ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, compile_zarr_pointwise_expressions,
-    compute_contour_grid_dims, eval_scalar_plane_expr_f64, parse_lon_lat_pair,
+    compute_contour_grid_dims, eval_scalar_plane_expr_f32, parse_lon_lat_pair,
     resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
 };
 #[cfg(test)]
@@ -312,7 +312,7 @@ pub(super) async fn handle_tile(
         engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         let etag_key = format!("zarr:vector:{path}?{raw_query}#{token}");
         let mut resp = zarr_binary_ok(body, ct, None, Some(&etag_key), if_none_match);
-        crate::http::responses::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), tms_id == "WorldCRS84Quad");
+        crate::http::responses::attach_geo_headers(&mut resp, tile_bounds, u16::try_from(tms.epsg).ok(), tms_id == "WorldCRS84Quad");
         return Ok(resp);
     }
 
@@ -351,7 +351,7 @@ pub(super) async fn handle_tile(
         )
         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
         let out_epsg = q.dst_crs.unwrap_or(4326);
-        let out_crs = CrsModel::from_epsg(out_epsg).map_err(|e| ZarrError::UnsupportedCrs {
+        let out_crs = CrsModel::from_epsg(u32::from(out_epsg)).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{out_epsg}"),
             detail: e.to_string(),
         })?;
@@ -363,7 +363,7 @@ pub(super) async fn handle_tile(
             ResampleMode::Bilinear
         };
         let plan = super::super::contours::build_vector_tile_plan(
-            tms, tms_id, TileCoord { z, x, y }, tile_size, q.common.algorithm.as_deref(), spec,
+            tms, tms_id, TileCoord::new(z, x, y), tile_size, q.common.algorithm.as_deref(), spec,
             mode_rs, q.buffer_explicit(), q.common.buffer, vfmt,
         )
         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
@@ -382,7 +382,7 @@ pub(super) async fn handle_tile(
                         Some(plan.resample),
                     )
                     .await?;
-                let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
+                let vals = eval_scalar_plane_expr_f32(plane, &render_spec);
                 super::super::contours::encode_vector_tile_bytes(&plan, vals, &dst_crs, &out_crs, vfmt)
             })
             .await;
@@ -408,15 +408,15 @@ pub(super) async fn handle_tile(
                     .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
                 reader.render(&geobox, &plan).await?.bytes
             } else if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
-                reader.render_raw_f32(&dst_crs, tile_bounds, tms.epsg, out_dim, out_dim, None, &opts, render_spec).await?
+                reader.render_raw_f32(&dst_crs, tile_bounds, u16::try_from(tms.epsg).unwrap_or(0), out_dim, out_dim, None, &opts, render_spec).await?
             } else {
-                let out = if tile_size != 256 && let Some(plan) = try_zarr_plan(&reader, &opts, &render_spec, fmt, tms.epsg) {
+                let out = if tile_size != 256 && let Some(plan) = try_zarr_plan(&reader, &opts, &render_spec, fmt, u16::try_from(tms.epsg).unwrap_or(0)) {
                     let geobox = GeoBox::from_bbox(tile_bounds, dst_crs.clone(), out_dim, out_dim)
                         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
                     reader.render(&geobox, &plan).await?
                 } else {
                     reader.render_tile_raster(
-                        tms_id, tms.epsg, TileCoord { z, x, y }, &dst_crs, tile_bounds,
+                        tms_id, u16::try_from(tms.epsg).unwrap_or(0), TileCoord::new(z, x, y), &dst_crs, tile_bounds,
                         tile_size, out_dim, q.common.buffer, &opts, &render_spec, fmt, content_type,
                     ).await?
                 };
@@ -433,7 +433,7 @@ pub(super) async fn handle_tile(
         cached.etag = Some(crate::tile_cache::compute_tile_etag(Some(&rev_key), &cached.bytes));
     }
     let mut resp = zarr_binary_ok(cached.bytes, cached.content_type, cached.etag, None, if_none_match);
-    crate::http::responses::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), tms_id == "WorldCRS84Quad");
+    crate::http::responses::attach_geo_headers(&mut resp, tile_bounds, u16::try_from(tms.epsg).ok(), tms_id == "WorldCRS84Quad");
     Ok(resp)
 }
 
@@ -609,7 +609,7 @@ async fn handle_rect_common(
                 .unwrap_or_else(|| if crs.model.is_geographic() { 4326 } else { 0 });
             (
                 crs.model.clone(),
-                dst_epsg,
+                u16::try_from(dst_epsg).unwrap_or(0),
                 reader.asset.geo.bounds,
                 wh,
             )

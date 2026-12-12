@@ -242,8 +242,8 @@ async fn cog_reader_vs_http_info_point_statistics_f32_with_nodata() {
 #[tokio::test]
 async fn cog_reader_vs_http_multiband_rgb_epsg3857_parity() {
     let dir = TempDir::new("parity_957_rgb");
-    let tile = TileCoord { z: 8, x: 41, y: 99 };
-    let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(8, 41, 99);
+    let [minx, miny, maxx, maxy] = tile_bounds_3857(tile).to_array();
     let cog_path = dir.join("rgb_3857.tif");
     write_rgb_3857_cog(&cog_path, [minx, miny, maxx, maxy]);
     let url = cog_path.to_string_lossy().into_owned();

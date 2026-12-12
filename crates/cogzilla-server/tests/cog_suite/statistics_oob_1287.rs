@@ -37,13 +37,21 @@ fn three_polygon_fc() -> Value {
 }
 
 fn assert_empty_band(band: &Value, ctx: &str) {
-    assert_eq!(band["count"].as_f64(), Some(0.0), "{ctx}: count must be 0: {band}");
+    assert_eq!(
+        band["count"].as_f64(),
+        Some(0.0),
+        "{ctx}: count must be 0: {band}"
+    );
     assert_eq!(
         band["valid_percent"].as_f64(),
         Some(0.0),
         "{ctx}: valid_percent must be 0.0: {band}"
     );
-    assert_eq!(band["valid_pixels"].as_f64(), Some(0.0), "{ctx}: valid_pixels must be 0: {band}");
+    assert_eq!(
+        band["valid_pixels"].as_f64(),
+        Some(0.0),
+        "{ctx}: valid_pixels must be 0: {band}"
+    );
     assert!(band["min"].is_null(), "{ctx}: min must be null: {band}");
     assert!(band["max"].is_null(), "{ctx}: max must be null: {band}");
     assert!(band["mean"].is_null(), "{ctx}: mean must be null: {band}");
@@ -55,7 +63,10 @@ fn assert_fc_and_single_parity(
     expected_bands: &[&str],
     route: &str,
 ) {
-    assert_eq!(fc_body["type"], "FeatureCollection", "{route}: expected FeatureCollection");
+    assert_eq!(
+        fc_body["type"], "FeatureCollection",
+        "{route}: expected FeatureCollection"
+    );
     let feats = fc_body["features"].as_array().expect("features array");
     assert_eq!(feats.len(), 3, "{route}: expected 3 features");
 
@@ -66,15 +77,24 @@ fn assert_fc_and_single_parity(
         let c2 = feats[2]["properties"]["statistics"][band]["count"]
             .as_f64()
             .unwrap_or(0.0);
-        assert!(c0 > 0.0, "{route}: feature 0 {band} count should be > 0, got {c0}");
-        assert!(c2 > 0.0, "{route}: feature 2 {band} count should be > 0, got {c2}");
+        assert!(
+            c0 > 0.0,
+            "{route}: feature 0 {band} count should be > 0, got {c0}"
+        );
+        assert!(
+            c2 > 0.0,
+            "{route}: feature 2 {band} count should be > 0, got {c2}"
+        );
         assert_empty_band(
             &feats[1]["properties"]["statistics"][band],
             &format!("{route} fc[1].{band}"),
         );
     }
 
-    assert_eq!(single_body["type"], "Feature", "{route}: single outside must return Feature");
+    assert_eq!(
+        single_body["type"], "Feature",
+        "{route}: single outside must return Feature"
+    );
     let single_stats = &single_body["properties"]["statistics"];
     let fc_outside_stats = &feats[1]["properties"]["statistics"];
     assert_eq!(
@@ -167,7 +187,11 @@ async fn statistics_oob_polygon_returns_empty_stats_across_all_route_families() 
     // GeoParquet catalog served over MockHttpRangeServer.
     let srv = MockHttpRangeServer::start().await;
     let http_cog_url = srv
-        .put("/scene.tif", mk_rgb_cog([0.0, 0.0, 1.0, 1.0], 64, 64), "\"e1\"")
+        .put(
+            "/scene.tif",
+            mk_rgb_cog([0.0, 0.0, 1.0, 1.0], 64, 64),
+            "\"e1\"",
+        )
         .await;
     let (gp_bytes, _) = build_custom_stac_geoparquet(&[([0.0, 0.0, 1.0, 1.0], &http_cog_url)]);
     let gp_url = srv.put("/catalog.parquet", gp_bytes, "\"e1\"").await;
@@ -206,14 +230,22 @@ async fn statistics_oob_polygon_returns_empty_stats_across_all_route_families() 
     // 1. /cog/statistics
     let (st_fc, fc_resp) = post_json(&engine, &format!("/cog/statistics?url={cog_url}"), &fc).await;
     assert_eq!(st_fc, StatusCode::OK, "cog fc: {fc_resp}");
-    let (st_s, s_resp) =
-        post_json(&engine, &format!("/cog/statistics?url={cog_url}"), &single_outside).await;
+    let (st_s, s_resp) = post_json(
+        &engine,
+        &format!("/cog/statistics?url={cog_url}"),
+        &single_outside,
+    )
+    .await;
     assert_eq!(st_s, StatusCode::OK, "cog single: {s_resp}");
     assert_fc_and_single_parity(&fc_resp, &s_resp, &["b1", "b2", "b3"], "/cog/statistics");
 
     // 2. /stac/statistics
-    let (st_fc, fc_resp) =
-        post_json(&engine, &format!("/stac/statistics?url={stac_url}&assets=data"), &fc).await;
+    let (st_fc, fc_resp) = post_json(
+        &engine,
+        &format!("/stac/statistics?url={stac_url}&assets=data"),
+        &fc,
+    )
+    .await;
     assert_eq!(st_fc, StatusCode::OK, "stac fc: {fc_resp}");
     let (st_s, s_resp) = post_json(
         &engine,
@@ -228,8 +260,12 @@ async fn statistics_oob_polygon_returns_empty_stats_across_all_route_families() 
     let (st_fc, fc_resp) =
         post_json(&engine, &format!("/zarr/statistics?url={zarr_url}"), &fc).await;
     assert_eq!(st_fc, StatusCode::OK, "zarr fc: {fc_resp}");
-    let (st_s, s_resp) =
-        post_json(&engine, &format!("/zarr/statistics?url={zarr_url}"), &single_outside).await;
+    let (st_s, s_resp) = post_json(
+        &engine,
+        &format!("/zarr/statistics?url={zarr_url}"),
+        &single_outside,
+    )
+    .await;
     assert_eq!(st_s, StatusCode::OK, "zarr single: {s_resp}");
     assert_fc_and_single_parity(&fc_resp, &s_resp, &["b1"], "/zarr/statistics");
 
@@ -241,7 +277,11 @@ async fn statistics_oob_polygon_returns_empty_stats_across_all_route_families() 
         &single_outside,
     )
     .await;
-    assert_eq!(st_feat, StatusCode::NOT_FOUND, "zarr feature oob: {feat_resp}");
+    assert_eq!(
+        st_feat,
+        StatusCode::NOT_FOUND,
+        "zarr feature oob: {feat_resp}"
+    );
     let detail = feat_resp["detail"].as_str().unwrap_or("");
     assert!(
         detail.contains("does not intersect Zarr dataset bounds"),
@@ -253,8 +293,12 @@ async fn statistics_oob_polygon_returns_empty_stats_across_all_route_families() 
     );
 
     // 4. /mosaicjson/statistics (MosaicJSON)
-    let (st_fc, fc_resp) =
-        post_json(&engine, &format!("/mosaicjson/statistics?url={mj_url}"), &fc).await;
+    let (st_fc, fc_resp) = post_json(
+        &engine,
+        &format!("/mosaicjson/statistics?url={mj_url}"),
+        &fc,
+    )
+    .await;
     assert_eq!(st_fc, StatusCode::OK, "mosaicjson fc: {fc_resp}");
     let (st_s, s_resp) = post_json(
         &engine,
@@ -277,11 +321,14 @@ async fn statistics_oob_polygon_returns_empty_stats_across_all_route_families() 
         &single_outside,
     )
     .await;
-    assert_eq!(st_bad, StatusCode::BAD_REQUEST, "mosaicjson bad bidx: {bad_resp}");
+    assert_eq!(
+        st_bad,
+        StatusCode::BAD_REQUEST,
+        "mosaicjson bad bidx: {bad_resp}"
+    );
 
     // 5. /mosaic/{name}/statistics (registered JSON catalog)
-    let (st_fc, fc_resp) =
-        post_json(&engine, "/mosaic/json_cat_1287/statistics", &fc).await;
+    let (st_fc, fc_resp) = post_json(&engine, "/mosaic/json_cat_1287/statistics", &fc).await;
     assert_eq!(st_fc, StatusCode::OK, "mosaic json cat fc: {fc_resp}");
     let (st_s, s_resp) =
         post_json(&engine, "/mosaic/json_cat_1287/statistics", &single_outside).await;
@@ -294,8 +341,7 @@ async fn statistics_oob_polygon_returns_empty_stats_across_all_route_families() 
     );
 
     // 6. /mosaic/{name}/statistics (registered GeoParquet catalog)
-    let (st_fc, fc_resp) =
-        post_json(&engine, "/mosaic/gp_cat_1287/statistics", &fc).await;
+    let (st_fc, fc_resp) = post_json(&engine, "/mosaic/gp_cat_1287/statistics", &fc).await;
     assert_eq!(st_fc, StatusCode::OK, "mosaic gp cat fc: {fc_resp}");
     let (st_s, s_resp) =
         post_json(&engine, "/mosaic/gp_cat_1287/statistics", &single_outside).await;

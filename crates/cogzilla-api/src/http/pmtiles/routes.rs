@@ -1,6 +1,6 @@
 
 use bytes::Bytes;
-use cogzilla_tiler::{CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_tiler::{OutputFormat, ResampleMode};
 use cogzilla_tiler::pmtiles::{TerrainEncoding, TileType};
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesPointValues, PmTilesRenderParams, PmTilesState, ext_matches_tile_type, fetch_passthrough_tile, is_source_changed, open_pmtiles, render_pmtiles_decoded, sample_pmtiles_point, tile_type_image_hint};
@@ -432,9 +432,9 @@ async fn handle_tile(
     let custom_cmap = pq
         .custom_colormap_json
         .as_deref()
-        .map(|j| CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
+        .map(|j| cogzilla_tiler::plan::dims::parse_custom_colormap(j, !pq.rescale.is_empty(), cogzilla_tiler::plan::dims::colormap_json_kind(pq.colormap_type_linear, pq.colormap_space)))
         .transpose()
-        .map_err(TilerError::BadRequest)?
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?
         .flatten();
 
     for attempt in 0..2 {

@@ -91,7 +91,10 @@ impl GtgGridSpec {
     }
 
     fn tiles(&self) -> (u32, u32) {
-        (self.width.div_ceil(self.tile), self.height.div_ceil(self.tile))
+        (
+            self.width.div_ceil(self.tile),
+            self.height.div_ceil(self.tile),
+        )
     }
 
     fn xml(&self) -> String {
@@ -100,7 +103,9 @@ impl GtgGridSpec {
             s += &format!("<Item name=\"{k}\">{v}</Item>");
         }
         for (b, (desc, unit, _)) in self.bands.iter().enumerate() {
-            s += &format!("<Item name=\"DESCRIPTION\" sample=\"{b}\" role=\"description\">{desc}</Item>");
+            s += &format!(
+                "<Item name=\"DESCRIPTION\" sample=\"{b}\" role=\"description\">{desc}</Item>"
+            );
             s += &format!("<Item name=\"UNITTYPE\" sample=\"{b}\" role=\"unittype\">{unit}</Item>");
         }
         s + "</GDALMetadata>\0"
@@ -151,7 +156,11 @@ fn f64s(v: &[f64]) -> Vec<u8> {
 pub fn build_gtg(grids: &[GtgGridSpec]) -> Vec<u8> {
     // Pre-order flatten: (spec, parent index, is top-level).
     let mut flat: Vec<(&GtgGridSpec, Option<usize>)> = Vec::new();
-    fn walk<'a>(g: &'a GtgGridSpec, parent: Option<usize>, flat: &mut Vec<(&'a GtgGridSpec, Option<usize>)>) {
+    fn walk<'a>(
+        g: &'a GtgGridSpec,
+        parent: Option<usize>,
+        flat: &mut Vec<(&'a GtgGridSpec, Option<usize>)>,
+    ) {
         let me = flat.len();
         flat.push((g, parent));
         for c in &g.children {
@@ -190,13 +199,24 @@ pub fn build_gtg(grids: &[GtgGridSpec]) -> Vec<u8> {
         tags.push((33550, 12, 3, f64s(&[g.res_lon, g.res_lat, 0.0])));
         tags.push((33922, 12, 6, f64s(&[0.0, 0.0, 0.0, g.west, g.north, 0.0])));
         let raster = if g.pixel_is_point { 2 } else { 1 };
-        tags.push((34735, 3, 16, u16s(&[1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, raster, 2048, 0, 1, g.epsg])));
+        tags.push((
+            34735,
+            3,
+            16,
+            u16s(&[
+                1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, raster, 2048, 0, 1, g.epsg,
+            ]),
+        ));
         let xml = g.xml();
         tags.push((42112, 2, xml.len() as u32, xml.into_bytes()));
         tags
     };
     let ifd_size = |tags: &[Tag]| -> usize {
-        let out_of_line: usize = tags.iter().filter(|t| t.3.len() > 4).map(|t| t.3.len().next_multiple_of(2)).sum();
+        let out_of_line: usize = tags
+            .iter()
+            .filter(|t| t.3.len() > 4)
+            .map(|t| t.3.len().next_multiple_of(2))
+            .sum();
         2 + 12 * tags.len() + 4 + out_of_line
     };
 
@@ -229,12 +249,16 @@ pub fn build_gtg(grids: &[GtgGridSpec]) -> Vec<u8> {
     buf.extend_from_slice(&42u16.to_le_bytes());
     buf.extend_from_slice(&8u32.to_le_bytes());
     for (i, (g, parent)) in flat.iter().enumerate() {
-        let subs: Vec<u32> =
-            (0..flat.len()).filter(|&j| flat[j].1 == Some(i)).map(|j| ifd_offsets[j]).collect();
+        let subs: Vec<u32> = (0..flat.len())
+            .filter(|&j| flat[j].1 == Some(i))
+            .map(|j| ifd_offsets[j])
+            .collect();
         let tags = tags_for(g, &tile_offsets[i], &subs);
         // Next top-level sibling (only top-level IFDs are chained).
         let next = if parent.is_none() {
-            (i + 1..flat.len()).find(|&j| flat[j].1.is_none()).map_or(0, |j| ifd_offsets[j])
+            (i + 1..flat.len())
+                .find(|&j| flat[j].1.is_none())
+                .map_or(0, |j| ifd_offsets[j])
         } else {
             0
         };

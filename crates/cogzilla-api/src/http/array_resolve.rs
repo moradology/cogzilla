@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use cogzilla_tiler::{CustomColormap, OutputFormat};
+use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
@@ -33,7 +33,7 @@ pub(super) fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_tiler::Opene
     };
     tiler_ar::shown_array_bytes(&spec, data, |req| match first {
         Some(f) => resolve_custom_lut(pq, f, req).ok(),
-        None => pq.custom_colormap_json.as_deref().map(|j| CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear)).transpose().ok().map(Option::flatten),
+        None => pq.custom_colormap_json.as_deref().map(|j| cogzilla_tiler::plan::dims::parse_custom_colormap(j, !pq.rescale.is_empty(), cogzilla_tiler::plan::dims::colormap_json_kind(pq.colormap_type_linear, pq.colormap_space))).transpose().ok().map(Option::flatten),
     })
 }
 

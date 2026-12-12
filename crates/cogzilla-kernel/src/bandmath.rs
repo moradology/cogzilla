@@ -1,4 +1,15 @@
+use crate::math_fast::DIV_EPSILON;
 pub use crate::math_fast::fast_db_from_power;
+
+/// Tile-rendering division policy: `|d| < DIV_EPSILON` maps to `NaN` (transparent/nodata).
+#[inline(always)]
+pub(crate) fn tile_div_f32(n: f32, d: f32) -> f32 {
+    if d.abs() < DIV_EPSILON {
+        f32::NAN
+    } else {
+        n / d
+    }
+}
 
 /// Fused satellite spectral & SAR band-math expressions evaluated directly in registers
 /// during tile resampling (zero intermediate `f32` tile buffer).
@@ -138,7 +149,7 @@ impl SpectralExpr {
 
     #[inline(always)]
     pub fn eval2(self, a: f32, b: f32) -> f32 {
-        use crate::math_fast::tile_div_f32 as tile_div;
+        use crate::bandmath::tile_div_f32 as tile_div;
         match self {
             Self::NormalizedDiff => {
                 let (a, b) = if a.abs().max(b.abs()) > f32::MAX * 0.5 {
@@ -169,14 +180,14 @@ impl SpectralExpr {
 
     #[inline(always)]
     pub fn eval3(self, nir: f32, red: f32, blue: f32) -> f32 {
-        crate::math_fast::tile_div_f32(2.5 * (nir - red), nir + 6.0 * red - 7.5 * blue + 1.0)
+        tile_div_f32(2.5 * (nir - red), nir + 6.0 * red - 7.5 * blue + 1.0)
     }
 
     #[inline(always)]
     pub fn eval4(self, swir: f32, red: f32, nir: f32, blue: f32) -> f32 {
         let sr = swir + red;
         let nb = nir + blue;
-        crate::math_fast::tile_div_f32(sr - nb, sr + nb)
+        tile_div_f32(sr - nb, sr + nb)
     }
 
     /// Canonical `expr_vm::Op` bytecode sequence for built-in single-output spectral indices.
@@ -190,25 +201,61 @@ impl SpectralExpr {
             Self::Db => &[LoadBand(0), Db],
             Self::NormalizedDiff => {
                 static OPS: LazyLock<Option<Vec<crate::expr_vm::Op>>> = LazyLock::new(|| {
-                    preset_ops("where(max(abs(b1),abs(b2)) > 1.7014117e38, \
-                        (0.5*b1-0.5*b2)/(0.5*b1+0.5*b2), (b1-b2)/(b1+b2))")
+                    preset_ops(
+                        "where(max(abs(b1),abs(b2)) > 1.7014117e38, \
+                        (0.5*b1-0.5*b2)/(0.5*b1+0.5*b2), (b1-b2)/(b1+b2))",
+                    )
                 });
                 OPS.as_deref()?
             }
             Self::Savi => &[
-                PushConst(1.5), LoadBand(0), LoadBand(1), Sub, Mul,
-                LoadBand(0), LoadBand(1), Add, PushConst(0.5), Add, Div,
+                PushConst(1.5),
+                LoadBand(0),
+                LoadBand(1),
+                Sub,
+                Mul,
+                LoadBand(0),
+                LoadBand(1),
+                Add,
+                PushConst(0.5),
+                Add,
+                Div,
             ],
             Self::Ratio => &[LoadBand(0), LoadBand(1), Div],
             Self::Diff => &[LoadBand(0), LoadBand(1), Sub],
             Self::Evi => &[
-                PushConst(2.5), LoadBand(0), LoadBand(1), Sub, Mul,
-                LoadBand(0), PushConst(6.0), LoadBand(1), Mul, Add,
-                PushConst(7.5), LoadBand(2), Mul, Sub, PushConst(1.0), Add, Div,
+                PushConst(2.5),
+                LoadBand(0),
+                LoadBand(1),
+                Sub,
+                Mul,
+                LoadBand(0),
+                PushConst(6.0),
+                LoadBand(1),
+                Mul,
+                Add,
+                PushConst(7.5),
+                LoadBand(2),
+                Mul,
+                Sub,
+                PushConst(1.0),
+                Add,
+                Div,
             ],
             Self::Evi2 => &[
-                PushConst(2.5), LoadBand(0), LoadBand(1), Sub, Mul,
-                LoadBand(0), PushConst(2.4), LoadBand(1), Mul, Add, PushConst(1.0), Add, Div,
+                PushConst(2.5),
+                LoadBand(0),
+                LoadBand(1),
+                Sub,
+                Mul,
+                LoadBand(0),
+                PushConst(2.4),
+                LoadBand(1),
+                Mul,
+                Add,
+                PushConst(1.0),
+                Add,
+                Div,
             ],
             Self::Msavi => {
                 static OPS: LazyLock<Option<Vec<crate::expr_vm::Op>>> = LazyLock::new(|| {
@@ -219,16 +266,37 @@ impl SpectralExpr {
                     let denom = format!("({root}+(0.5*b1+0.25))");
                     let large = "abs(b1-b2) > 1.7014117e38";
                     let diff = format!("where({large},0.5*b1-0.5*b2,b1-b2)");
-                    preset_ops(&format!("where(b1 > -0.5, {diff}/({denom}*where({large},0.5,1)), (b1+0.5)-{root}*2)"))
+                    preset_ops(&format!(
+                        "where(b1 > -0.5, {diff}/({denom}*where({large},0.5,1)), (b1+0.5)-{root}*2)"
+                    ))
                 });
                 OPS.as_deref()?
             }
             Self::Rvi => &[
-                PushConst(4.0), LoadBand(1), Mul, LoadBand(0), LoadBand(1), Add, Div,
+                PushConst(4.0),
+                LoadBand(1),
+                Mul,
+                LoadBand(0),
+                LoadBand(1),
+                Add,
+                Div,
             ],
             Self::Bsi => &[
-                LoadBand(0), LoadBand(1), Add, LoadBand(2), LoadBand(3), Add, Sub,
-                LoadBand(0), LoadBand(1), Add, LoadBand(2), LoadBand(3), Add, Add, Div,
+                LoadBand(0),
+                LoadBand(1),
+                Add,
+                LoadBand(2),
+                LoadBand(3),
+                Add,
+                Sub,
+                LoadBand(0),
+                LoadBand(1),
+                Add,
+                LoadBand(2),
+                LoadBand(3),
+                Add,
+                Add,
+                Div,
             ],
             Self::SarRgb => return None,
         })
@@ -237,7 +305,9 @@ impl SpectralExpr {
 
 #[cfg(feature = "expr-vm")]
 fn preset_ops(expr: &str) -> Option<Vec<crate::expr_vm::Op>> {
-    crate::expr_vm::ExprProgram::compile(expr).ok().map(|program| program.ops)
+    crate::expr_vm::PointwiseProgram::compile(expr)
+        .ok()
+        .map(|program| program.ops().to_vec())
 }
 
 #[cfg(test)]

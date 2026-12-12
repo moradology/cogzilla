@@ -5,12 +5,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
-    ByteStore, CatalogError, CatalogQuery, CogReader, ColormapName, DEFAULT_WEBP_QUALITY,
-    Dataset, DatasetInfo, DatasetReader, DatasetStatsOpts, GeoBox,
-    GeoparquetCatalog, GeoparquetOptions, MosaicJsonCatalog, MosaicQuery, MosaicReader,
-    OrthoOptions, OutputFormat, PointOpts, ReadOpts, RenderOptions,
-    RenderPlan, ResampleMode, SceneCatalog, Selection, StacItem, StacReader, StatsOptions,
-    TilerContext, TilerError, TilerOutputFormat, ZarrOpenOpts, ZarrReader,
+    ByteStore, CatalogError, CatalogQuery, CogReader, ColormapName, DEFAULT_WEBP_QUALITY, Dataset,
+    DatasetInfo, DatasetReader, DatasetStatsOpts, GeoBox, GeoparquetCatalog, GeoparquetOptions,
+    MosaicJsonCatalog, MosaicQuery, MosaicReader, OrthoOptions, OutputFormat, PointOpts, ReadOpts,
+    RenderOptions, RenderPlan, ResampleMode, SceneCatalog, Selection, StacItem, StacReader,
+    StatsOptions, TilerContext, TilerError, TilerOutputFormat, ZarrOpenOpts, ZarrReader,
     is_geoparquet_catalog_uri, load_catalog_json_str, lookup_tms, stac_item_from_json,
     wgs84_bbox_to_3857,
 };
@@ -372,7 +371,9 @@ async fn open_reader_from_source(
     match source {
         ReaderSource::CogUri { uri } => {
             let tiler = ctx.tiler().map_err(ReopenError::Context)?;
-            let reader = CogReader::open(tiler, uri).await.map_err(ReopenError::Tiler)?;
+            let reader = CogReader::open(tiler, uri)
+                .await
+                .map_err(ReopenError::Tiler)?;
             Ok(AnyReader::Cog(Arc::new(reader)))
         }
         ReaderSource::CogMemory { bytes } => {
@@ -425,16 +426,12 @@ async fn open_reader_from_source(
             nodata,
         } => {
             let tiler = ctx.tiler().map_err(ReopenError::Context)?;
-            let reader = StacReader::open(
-                tiler,
-                uri,
-                assets,
-                expression.as_deref(),
-                *nodata,
-            )
-            .await
-            .map_err(ReopenError::Tiler)?;
-            Ok(AnyReader::Stac(Arc::new(reader.with_default_nodata(*nodata))))
+            let reader = StacReader::open(tiler, uri, assets, expression.as_deref(), *nodata)
+                .await
+                .map_err(ReopenError::Tiler)?;
+            Ok(AnyReader::Stac(Arc::new(
+                reader.with_default_nodata(*nodata),
+            )))
         }
         ReaderSource::StacItem {
             item,
@@ -452,7 +449,9 @@ async fn open_reader_from_source(
             )
             .await
             .map_err(ReopenError::Tiler)?;
-            Ok(AnyReader::Stac(Arc::new(reader.with_default_nodata(*nodata))))
+            Ok(AnyReader::Stac(Arc::new(
+                reader.with_default_nodata(*nodata),
+            )))
         }
         ReaderSource::Mosaic { catalog, query } => {
             let tiler = ctx.tiler().map_err(ReopenError::Context)?;
@@ -501,12 +500,13 @@ impl PyDatasetReader {
         if let Some(reader) = cell.get() {
             return Ok(reader.clone());
         }
-        self.ctx.run_gil_free(
-            py,
-            cell.get_or_try_init(|| open_reader_from_source(&self.ctx, &self.source)),
-            reopen_err,
-        )
-        .cloned()
+        self.ctx
+            .run_gil_free(
+                py,
+                cell.get_or_try_init(|| open_reader_from_source(&self.ctx, &self.source)),
+                reopen_err,
+            )
+            .cloned()
     }
 
     /// Snapshot the currently stored [`AnyReader`] without I/O (used for `__repr__`).
@@ -534,9 +534,11 @@ impl PyDatasetReader {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let reader = self.current_reader(py)?;
         let plan = build_render_plan(|| reader.band_count(), params)?;
-        let out = self
-            .ctx
-            .run_gil_free(py, async move { reader.render(&gbox, &plan).await }, tiler_err)?;
+        let out = self.ctx.run_gil_free(
+            py,
+            async move { reader.render(&gbox, &plan).await },
+            tiler_err,
+        )?;
         Ok(PyBytes::new(py, &out.bytes))
     }
 }
@@ -586,9 +588,11 @@ impl PyDatasetReader {
         )?;
         let reader = self.current_reader(py)?;
         let gbox = geobox.inner.clone();
-        let buf = self
-            .ctx
-            .run_gil_free(py, async move { reader.read(&gbox, &opts).await }, tiler_err)?;
+        let buf = self.ctx.run_gil_free(
+            py,
+            async move { reader.read(&gbox, &opts).await },
+            tiler_err,
+        )?;
         Ok(PyRasterArray::from_buffer(buf))
     }
 
@@ -638,9 +642,11 @@ impl PyDatasetReader {
             ortho_dem,
         )?;
         let reader = self.current_reader(py)?;
-        let buf = self
-            .ctx
-            .run_gil_free(py, async move { reader.read(&gbox, &opts).await }, tiler_err)?;
+        let buf = self.ctx.run_gil_free(
+            py,
+            async move { reader.read(&gbox, &opts).await },
+            tiler_err,
+        )?;
         Ok(PyRasterArray::from_buffer(buf))
     }
 
@@ -830,9 +836,11 @@ impl PyDatasetReader {
             ortho: build_ortho_opts(ortho_dem),
         };
         let reader = self.current_reader(py)?;
-        let res = self
-            .ctx
-            .run_gil_free(py, async move { reader.point(lon, lat, &opts).await }, tiler_err)?;
+        let res = self.ctx.run_gil_free(
+            py,
+            async move { reader.point(lon, lat, &opts).await },
+            tiler_err,
+        )?;
         let d = PyDict::new(py);
         d.set_item("coordinates", res.coordinates.to_vec())?;
         d.set_item("values", res.values)?;
@@ -892,9 +900,9 @@ impl PyDatasetReader {
             ortho: build_ortho_opts(ortho_dem),
         };
         let reader = self.current_reader(py)?;
-        let res = self
-            .ctx
-            .run_gil_free(py, async move { reader.statistics(&opts).await }, tiler_err)?;
+        let res =
+            self.ctx
+                .run_gil_free(py, async move { reader.statistics(&opts).await }, tiler_err)?;
         json_to_py(py, &res.to_json())
     }
 
@@ -1015,7 +1023,8 @@ impl PyCatalog {
             CatalogBackend::InMemory(cat) => return Ok(Arc::clone(cat)),
             CatalogBackend::Geoparquet(state) => state,
         };
-        state.cell()
+        state
+            .cell()
             .get_or_try_init(|| async {
                 let store = self.ctx.cog_store().map_err(ReopenError::Context)?;
                 let cat: Arc<dyn SceneCatalog> =
@@ -1037,7 +1046,8 @@ impl PyCatalog {
                 }
             }
         }
-        self.ctx.run_gil_free(py, self.current_catalog_async(), reopen_err)
+        self.ctx
+            .run_gil_free(py, self.current_catalog_async(), reopen_err)
     }
 }
 
@@ -1284,7 +1294,10 @@ pub fn open_cog(
             bytes: py_buffer_to_bytes(url_or_bytes)?,
         }
     };
-    Py::new(py, PyClassInitializer::from(open_base_reader(py, ctx, source)?).add_subclass(PyCogReader))
+    Py::new(
+        py,
+        PyClassInitializer::from(open_base_reader(py, ctx, source)?).add_subclass(PyCogReader),
+    )
 }
 
 /// Open a Zarr v2/v3, Kerchunk, or Icechunk dataset.
@@ -1304,7 +1317,10 @@ pub fn open_zarr(
         group,
         sel: sel.unwrap_or_default(),
     };
-    Py::new(py, PyClassInitializer::from(open_base_reader(py, ctx, source)?).add_subclass(PyZarrReader))
+    Py::new(
+        py,
+        PyClassInitializer::from(open_base_reader(py, ctx, source)?).add_subclass(PyZarrReader),
+    )
 }
 
 /// Open a STAC Item from a URL/path or Python `dict`.
@@ -1335,17 +1351,16 @@ pub fn open_stac(
             nodata,
         }
     };
-    Py::new(py, PyClassInitializer::from(open_base_reader(py, ctx, source)?).add_subclass(PyStacReader))
+    Py::new(
+        py,
+        PyClassInitializer::from(open_base_reader(py, ctx, source)?).add_subclass(PyStacReader),
+    )
 }
 
 /// Open a spatial scene catalog (STAC-GeoParquet, MosaicJSON, or JSON scene list).
 #[pyfunction]
 #[pyo3(signature = (url, ctx=None))]
-pub fn open_catalog(
-    py: Python<'_>,
-    url: String,
-    ctx: Option<&PyContext>,
-) -> PyResult<PyCatalog> {
+pub fn open_catalog(py: Python<'_>, url: String, ctx: Option<&PyContext>) -> PyResult<PyCatalog> {
     let context = resolve_context(ctx)?;
     let (cog_store, tiler) = context.current_tiler().map_err(CogzillaError::new_err)?;
     let uri_clone = url.clone();

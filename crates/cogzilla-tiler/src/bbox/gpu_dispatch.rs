@@ -5,7 +5,7 @@ use std::cell::Cell;
 use bytes::Bytes;
 use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm,
+    BandSource, ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm,
     OutputFormat, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
 };
 
@@ -30,7 +30,7 @@ pub(super) struct GpuBboxDispatcher<'a> {
     pub decode_mask: DecodeMask,
     pub format: OutputFormat,
     pub return_mask: bool,
-    pub custom_lut: Option<&'a CustomColormap>,
+    pub custom_lut: Option<&'a CustomColormapLookup>,
     pub color_formula: Option<&'a ColorFormula>,
     pub attempted: Cell<bool>,
 }

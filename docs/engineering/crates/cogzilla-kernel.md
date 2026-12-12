@@ -16,12 +16,9 @@ Owns CPU raster rendering: band-source sampling and resampling, band-math expres
 - `src/source.rs` — `BandSource`: decoded blocks, nodata, and scale and offset
 - `src/render.rs`, `src/render/` — tile renderers: `single_band.rs`, `rgb.rs`, `expr.rs`, `array.rs`, `horizon.rs`, `speckle.rs`, `pansharpen.rs`, `complex.rs`, `npy.rs`, `scalar_color.rs`, `stencil.rs`, `support.rs`, `widened.rs`
 - `src/bandmath.rs` — built-in spectral indices (`SpectralExpr`)
-- `src/expr_ast.rs`, `src/expr_ops.rs`, `src/expr_vm.rs` (+ `expr_vm/scalar.rs`) — band-math AST, ops, and VM
-- `src/expr_focal.rs` — focal (spatial) expression stages
-- `src/point_expr.rs` — point-wise expression evaluation
-- `src/colormap.rs`, `src/colormap_catalog.rs` — colormap LUTs and catalog
-- `src/color_formula.rs` — rio-color formulas
-- `src/vector/` — `contours.rs`, `isobands.rs`, `polygonize.rs`, `mvt.rs`
+- `src/rastermath_compat.rs` and `src/point_expr.rs` adapt rastermath expressions.
+- `src/cmaps_compat.rs` exposes cmaps palettes and color formulas.
+- `src/vector/mod.rs` integrates isoline contours, isobands and vector tiles.
 - `src/png_fast.rs`, `src/jpeg_fast.rs`, `src/webp_fast.rs` — direct encoders
 - `src/pixel_selection.rs` — mosaic pixel selection
 - `src/simd_f32.rs` — SIMD f32 helpers

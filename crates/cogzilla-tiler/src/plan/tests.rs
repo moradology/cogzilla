@@ -162,7 +162,7 @@ fn tiler_option_defaults_and_debug() {
 #[test]
 fn target_resolves_to_geobox_and_plan_builder_sets_style() {
     let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
-    let coord = TileCoord { z: 2, x: 1, y: 1 };
+    let coord = TileCoord::new(2, 1, 1);
     let tile = Target::tile(tms, coord, 512).geobox(|| unreachable!()).unwrap();
     assert_eq!(tile, GeoBox::from_tms_tile(tms, 2, 1, 1, Some(512)).unwrap());
 
@@ -213,7 +213,7 @@ fn multi_band_defaults_to_npy_and_with_colormap_clears_custom() {
     let plan = RenderPlan::multi_band(vec![1, 2]);
     assert_eq!(plan.format.as_str(), "npy");
 
-    let lut = CustomColormap::from_rgba_palette(&[[0, 0, 0, 255]; 4]);
+    let lut = CustomColormapLookup::from_rgba_palette(&[[0, 0, 0, 255]; 4]);
     let plan = RenderPlan::single_band(1).with_custom_colormap(lut).with_colormap(ColormapName::Viridis);
     assert!(plan.custom_colormap.is_none());
 }

@@ -1,7 +1,7 @@
 use super::*;
 use cogzilla_catalog::{InMemoryCatalog, SceneEntry};
 use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 
 use serde_json::json;
 
@@ -125,7 +125,7 @@ fn simple_paint_fn(
     sel: Selected,
     total_px: usize,
     _bands: &RenderStyle,
-    _lut: Option<&CustomColormap>,
+    _lut: Option<&CustomColormapLookup>,
 ) -> Result<Vec<u8>, TilerError> {
     let mut rgba = vec![0u8; total_px * 4];
     for i in 0..total_px {
@@ -190,7 +190,7 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
         &tiler,
         &[],
         [0.0, 0.0, 1.0, 1.0],
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -214,7 +214,7 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
         &tiler,
         &missing,
         [0.0, 0.0, 1.0, 1.0],
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -249,7 +249,7 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
         (Selection::First, OutputFormat::RawRgba),
     ] {
         let (out, used, failed) = render_mosaic_scenes_bbox_composite(
-            &tiler_oob, &oob_scenes, [50.0, 50.0, 52.0, 52.0], &CrsModel::Geographic,
+            &tiler_oob, &oob_scenes, [50.0, 50.0, 52.0, 52.0], &CrsModel::WGS84,
             2, 2, None, &default_bbox_opts(sel), fmt, "application/octet-stream",
             |_, _| Ok(single_band_style()), |_, _, _| fmt, |_, _| {}, |_, _| Ok(None),
             |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
@@ -261,7 +261,7 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
         // A fetch failure is not hidden by another scene missing the bbox.
         let with_missing = vec![vec![oob_uri.to_string()], vec!["mem://gone.tif".to_string()]];
         let err = render_mosaic_scenes_bbox_composite(
-            &tiler_oob, &with_missing, [50.0, 50.0, 52.0, 52.0], &CrsModel::Geographic,
+            &tiler_oob, &with_missing, [50.0, 50.0, 52.0, 52.0], &CrsModel::WGS84,
             2, 2, None, &default_bbox_opts(sel), fmt, "application/octet-stream",
             |_, _| Ok(single_band_style()), |_, _, _| fmt, |_, _| {}, |_, _| Ok(None),
             |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
@@ -296,7 +296,7 @@ async fn bbox_composite_rejects_multiband_and_exprmulti_for_visual_output() {
         &tiler,
         &scenes,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -327,7 +327,7 @@ async fn bbox_composite_rejects_multiband_and_exprmulti_for_visual_output() {
         &tiler,
         &scenes,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -378,7 +378,7 @@ async fn bbox_composite_single_scene_first_fast_path_and_wrap_output() {
         &tiler,
         &scenes,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -451,7 +451,7 @@ async fn bbox_composite_multi_scene_rgba_first_fills_holes_skips_failed_and_earl
         &tiler,
         &scenes,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         2,
         None,
@@ -523,7 +523,7 @@ async fn bbox_composite_multi_scene_f64_first_and_npy_f64() {
         &tiler,
         &scenes,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         2,
         None,
@@ -559,7 +559,7 @@ async fn bbox_composite_multi_scene_f64_first_and_npy_f64() {
         &tiler,
         &scenes,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         2,
         None,
@@ -606,7 +606,7 @@ async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -649,7 +649,7 @@ async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         Some(&bottom_mask),
@@ -687,7 +687,7 @@ async fn bbox_composite_multi_scene_f64_mean_and_count_with_poly_mask() {
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         Some(&bottom_mask),
@@ -734,7 +734,7 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -774,7 +774,7 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -800,7 +800,7 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         Some(&bottom_mask),
@@ -835,7 +835,7 @@ async fn bbox_composite_f32_fold_mean_count_poly_mask_npy_and_visual_paint() {
         &tiler,
         &scenes,
         full_bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -891,7 +891,7 @@ async fn bbox_composite_by_last_band_auto_promotes_and_selects_highest() {
         &tiler,
         &scenes,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         2,
         None,
@@ -1252,8 +1252,8 @@ async fn compute_stats_with_fold_f64_precision_and_grid_polygon_mask() {
     .await
     .unwrap();
     let mean_poly = v_poly["b1"]["mean"].as_f64().unwrap();
-    let a_row2 = cogzilla_zonal::wgs84_geographic_cell_area_m2(0.0, 0.5, 0.5, 1.0);
-    let a_row3 = cogzilla_zonal::wgs84_geographic_cell_area_m2(0.0, 0.5, 0.0, 0.5);
+    let a_row2 = cogzilla_zonal::wgs84::geographic_cell_area_m2([0.0, 0.5], [0.5, 1.0]);
+    let a_row3 = cogzilla_zonal::wgs84::geographic_cell_area_m2([0.0, 0.0], [0.5, 0.5]);
     let expected_weighted = base + (a_row2 * 20.75 + a_row3 * 30.75) / (a_row2 + a_row3);
     assert!(
         (mean_poly - expected_weighted).abs() < 1e-6,
@@ -1542,7 +1542,7 @@ async fn composite_bbox_and_stats_parity_quality_expr_mixed_dtype_and_last_asset
     ) -> bytes::Bytes {
         let ct = if matches!(fmt, OutputFormat::NpyF64) { "application/x-npy" } else { "application/octet-stream" };
         render_mosaic_scenes_bbox_composite(
-            tiler, scenes, bbox, &CrsModel::Geographic, 4, 4, None, opts, fmt, ct,
+            tiler, scenes, bbox, &CrsModel::WGS84, 4, 4, None, opts, fmt, ct,
             |_, _| Ok(style.clone()), |_, _, _| fmt, |_, _| {}, |_, _| Ok(None),
             |_| ResampleMode::Nearest, simple_paint_fn, |b, _, _| b,
         )
@@ -1663,7 +1663,7 @@ async fn configured_first_mosaic_admits_scene_and_aborts_on_budget_denial() {
             &tiler,
             &scenes,
             bbox,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             side,
             side,
             None,
@@ -1753,7 +1753,7 @@ async fn cancelled_mosaic_fold_releases_admitted_scene() {
             &tiler,
             &scenes,
             bbox,
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             2,
             2,
             None,

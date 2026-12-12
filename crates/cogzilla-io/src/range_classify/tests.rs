@@ -39,7 +39,10 @@ fn retryable_statuses_return_retryable() {
             content_range: None,
             validators: ValidatorHeaders::default(),
         };
-        assert_eq!(classify_read(&spec, &head).unwrap(), ReadDecision::Retryable);
+        assert_eq!(
+            classify_read(&spec, &head).unwrap(),
+            ReadDecision::Retryable
+        );
     }
 }
 
@@ -574,10 +577,7 @@ fn matches_revalidation_matrix() {
             last_modified: Some("Tue, 02 Jan 2024 00:00:00 GMT"),
         }
     ));
-    assert!(!matches_revalidation(
-        &lm_only,
-        ValidatorHeaders::default()
-    ));
+    assert!(!matches_revalidation(&lm_only, ValidatorHeaders::default()));
     // Empty pin never matches.
     assert!(!matches_revalidation(
         &empty,

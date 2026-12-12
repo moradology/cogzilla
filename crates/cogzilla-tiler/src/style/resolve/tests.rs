@@ -6,12 +6,12 @@ fn expr_cache_returns_identical_program_and_respects_budget() {
     let expr = "(b1 - b2) / (b1 + b2)";
     let first = compile_expr_cached(expr, ExprProgram::MAX_OPS).unwrap();
     let second = compile_expr_cached(expr, ExprProgram::MAX_OPS).unwrap();
-    assert_eq!(first.ops, second.ops);
+    assert_eq!(first.ops(), second.ops());
     assert_eq!(first.used_bands, second.used_bands);
-    assert_eq!(first.max_depth, second.max_depth);
+    assert_eq!(first, second);
 
     let high_budget = compile_expr_cached(expr, ExprProgram::MAX_OPS * 2).unwrap();
-    assert_eq!(first.ops, high_budget.ops);
+    assert_eq!(first.ops(), high_budget.ops());
 
     assert!(compile_expr_cached("((b1 +", ExprProgram::MAX_OPS).is_err());
 }
@@ -226,7 +226,7 @@ async fn direct_band_fast_path_is_bit_identical_to_expr_vm() {
     let cog = Arc::new(OpenedCog::from_index(1, "mem://trivial_expr.tif", index));
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let bbox = [0.0, 0.0, 80.0, 80.0];
-    let crs = CrsModel::Epsg3857;
+    let crs = CrsModel::WEB_MERCATOR;
 
     let ortho = OrthoOptions::default();
 

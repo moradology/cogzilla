@@ -2,6 +2,7 @@
 //! (`DatasetReader`) for tile, bbox, preview, map, point, and bounds queries, delegating
 //! COG analytics, STAC-item assembly, and DEM stats to `cogzilla-tiler`.
 
+use cogzilla_tiler::PolygonMaskCrsExt;
 use cogzilla_tiler::TileCoord;
 use crate::http::{analytics, contours, viewshed};
 use bytes::Bytes;
@@ -379,7 +380,7 @@ pub(super) async fn handle_cog_tile(
         && let Some(vfmt) = cogzilla_tiler::vector::VectorTileFormat::from_ext(ext)
     {
         let cached = engine.tile_cache.get_or_render(cache_key, || {
-            Box::pin(contours::handle_cog_vector_tile(engine, pq, tms, TileCoord { z, x, y }, sc, vfmt, source))
+            Box::pin(contours::handle_cog_vector_tile(engine, pq, tms, TileCoord::new(z, x, y), sc, vfmt, source))
         }).await;
         return to_http_response_cached(engine, cached, if_none_match);
     }
@@ -413,7 +414,7 @@ async fn render_cog_raster_tile(
     pq.vector_field_route = true;
     let (treq, ct, auto_etag) = build_resolved_tile_request_for_tms(
         engine, &mut pq, &cogs, None,
-        &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st },
+        &TileRequestParams { tile: TileCoord::new(z, x, y), scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st },
         tms, true,
     ).await?;
     // Check before `.tif` is rewritten into an RGBA render below.
@@ -438,7 +439,7 @@ async fn render_cog_raster_tile(
     if matches!(source, CogSource::Urls(_)) {
         let mut any_intersects = false;
         for c in &cogs {
-            if tile_intersects_cog_with_ortho(engine, c, tms, TileCoord { z, x, y }, pq.buffer, treq.tile_size, &ortho)? {
+            if tile_intersects_cog_with_ortho(engine, c, tms, TileCoord::new(z, x, y), pq.buffer, treq.tile_size, &ortho)? {
                 any_intersects = true;
                 break;
             }
@@ -583,12 +584,12 @@ async fn render_cog_raster_tile(
                 mask_plane: pq.return_mask,
                 terrain_nodata: pq.nodata_height.map(f64::from),
             };
-            crate::http::vertical::shift_tile(engine, elevation, datum, kind, data, (out_dim, out_dim), out_bbox, tms_def.epsg, opts).await?
+            crate::http::vertical::shift_tile(engine, elevation, datum, kind, data, (out_dim, out_dim), out_bbox, u16::try_from(tms_def.epsg).unwrap_or(0), opts).await?
         }
         None => data,
     };
     let (out_bytes, out_ct) = rf.finalize(
-        data, out_dim, out_dim, out_bbox, tms_def.epsg, pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(),
+        data, out_dim, out_dim, out_bbox, u16::try_from(tms_def.epsg).unwrap_or(0), pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(),
     )?;
     Ok((out_bytes, out_ct, auto_etag))
 }
@@ -800,7 +801,7 @@ async fn handle_cog_preview(
             || (is_georef && ((r.render.ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active)) || (rpc_active && r.ortho.is_explicitly_requested())))
         {
             let rs = if is_georef { resolve_resample(Some(engine), pq, Some(grid_cog), 4326) } else { pq.resample };
-            let d = r.render_bbox(engine, pq, BboxRenderTarget { bbox, crs: cogzilla_tiler::CrsModel::Geographic, w: out_w, h: out_h }, rs).await?;
+            let d = r.render_bbox(engine, pq, BboxRenderTarget { bbox, crs: cogzilla_tiler::CrsModel::WGS84, w: out_w, h: out_h }, rs).await?;
             (d, bbox, out_w, out_h, 4326)
         } else if !is_georef {
             let d = cogzilla_tiler::bbox::render_bbox_with_request(
@@ -887,7 +888,7 @@ where
             else { reproject_wgs84_bounds(bbox, &dst_crs)? };
         (dst_crs, dst_bbox, dst_epsg)
     } else {
-        (cogzilla_tiler::CrsModel::Geographic, bbox, 4326u16)
+        (cogzilla_tiler::CrsModel::WGS84, bbox, 4326u16)
     };
     let resample = resolve_resample(Some(engine), pq, Some(grid_cog), out_epsg);
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {

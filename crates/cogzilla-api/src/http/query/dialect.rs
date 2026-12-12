@@ -43,11 +43,11 @@ impl QueryDialect {
     /// Parse a `colormap_name` value according to this dialect.
     pub(crate) fn parse_colormap_name(self, decoded: &str) -> Option<ColormapName> {
         match self {
-            Self::StandardCogzilla => ColormapName::from_str_opt(decoded.trim()),
+            Self::StandardCogzilla => decoded.trim().parse::<ColormapName>().ok(),
             #[cfg(any(feature = "pgstac", test))]
             Self::StrictTiTilerPgStac => {
                 (!decoded.chars().any(char::is_uppercase))
-                    .then(|| ColormapName::from_str_opt(decoded))
+                    .then(|| decoded.parse::<ColormapName>().ok())
                     .flatten()
             }
         }

@@ -94,12 +94,18 @@ fn on_refs_revalidated_rotates_geo_cache_iff_refs_generation_moves() {
         1,
     );
     let geo0 = Arc::clone(entry.geo_cache());
-    assert!(!entry.on_refs_revalidated(&reval), "unchanged generation must not rotate");
+    assert!(
+        !entry.on_refs_revalidated(&reval),
+        "unchanged generation must not rotate"
+    );
     assert!(Arc::ptr_eq(entry.geo_cache(), &geo0));
 
     let other: Arc<dyn ParquetRefsRevalidator> =
         Arc::new(FakeRevalidator(std::sync::atomic::AtomicU64::new(9)));
-    assert!(!entry.on_refs_revalidated(&other), "foreign revalidator must be ignored");
+    assert!(
+        !entry.on_refs_revalidated(&other),
+        "foreign revalidator must be ignored"
+    );
     assert!(Arc::ptr_eq(entry.geo_cache(), &geo0));
 
     fake.0.store(2, Ordering::Relaxed);
@@ -112,7 +118,10 @@ fn on_refs_revalidated_rotates_geo_cache_iff_refs_generation_moves() {
         }
     );
     assert!(!Arc::ptr_eq(entry.geo_cache(), &geo0));
-    assert!(!entry.on_ttl_expiry(), "TTL renewal never moves a Parquet revision");
+    assert!(
+        !entry.on_ttl_expiry(),
+        "TTL renewal never moves a Parquet revision"
+    );
 }
 
 #[test]
@@ -156,7 +165,10 @@ fn hierarchy_cache_evicts_coldest_entry_instead_of_clearing_all() {
     assert!(cache.get_if("store_d", |_| Some(())).is_some());
 
     cache.insert_and_evict("store_e".into(), mk(cache.next_stamp()), 0);
-    assert!(cache.is_empty(), "a zero store limit drains all retained entries");
+    assert!(
+        cache.is_empty(),
+        "a zero store limit drains all retained entries"
+    );
 
     cache.clear();
     assert_eq!(cache.len(), 0);
@@ -203,7 +215,7 @@ fn geo_cache_evicts_cold_entries_and_preserves_hot_entries() {
     let mk_geo = || {
         Arc::new(ZarrGeo {
             crs: cogzilla_zarr::ZarrCrs {
-                model: cogzilla_proj::CrsModel::Geographic,
+                model: cogzilla_proj::CrsModel::WGS84,
                 epsg: Some(4326),
                 description: "EPSG:4326".into(),
             },
@@ -325,20 +337,29 @@ fn decoded_chunk_cache_evicts_cold_entries_and_clear_resets_accounting() {
     assert!(cache.get("c_a").is_some());
     cache.put(
         Arc::from("c_e"),
-        Arc::new(ValidatedChunkEntry::new(vec![4u8; 56], Some("etag-123".into()))),
+        Arc::new(ValidatedChunkEntry::new(
+            vec![4u8; 56],
+            Some("etag-123".into()),
+        )),
     );
     assert_eq!(cache.current_bytes(), 256);
     assert!(cache.get("c_b").is_none());
     assert!(cache.get("c_a").is_some());
     assert_eq!(
-        cache.get("c_e").as_deref().and_then(|e| e.validator.as_deref()),
+        cache
+            .get("c_e")
+            .as_deref()
+            .and_then(|e| e.validator.as_deref()),
         Some("etag-123")
     );
 
     // Entries larger than the per-entry cap (16 MiB) are skipped without evicting warm items.
     cache.put(
         Arc::from("huge"),
-        Arc::new(ValidatedChunkEntry::unvalidated(vec![0u8; 16 * 1024 * 1024 + 1])),
+        Arc::new(ValidatedChunkEntry::unvalidated(vec![
+            0u8;
+            16 * 1024 * 1024 + 1
+        ])),
     );
     assert!(cache.get("huge").is_none());
     assert!(cache.get("c_a").is_some());
@@ -460,9 +481,19 @@ fn hierarchy_cache_pre_clear_insert_if_epoch_cannot_overwrite_v2_1663() {
     assert_ne!(epoch_v1, epoch_v2);
 
     // v2 publishes in the new epoch.
-    assert!(hc.insert_if_epoch(epoch_v2, "https://example.com/a.zarr".into(), mk_entry("v2"), 16));
+    assert!(hc.insert_if_epoch(
+        epoch_v2,
+        "https://example.com/a.zarr".into(),
+        mk_entry("v2"),
+        16
+    ));
     // Late v1 attempts to publish with its stale epoch -> rejected, v2 preserved.
-    assert!(!hc.insert_if_epoch(epoch_v1, "https://example.com/a.zarr".into(), mk_entry("v1"), 16));
+    assert!(!hc.insert_if_epoch(
+        epoch_v1,
+        "https://example.com/a.zarr".into(),
+        mk_entry("v1"),
+        16
+    ));
     let got = hc
         .get_if("https://example.com/a.zarr", |e| Some(e.revision()))
         .unwrap();
@@ -480,7 +511,10 @@ fn range_cache_detached_leader_finish_ok_cannot_overwrite_post_clear_entry() {
     let mut claims_1 = cache.claim_many(uri, std::slice::from_ref(&key));
     let leader_1 = match claims_1.pop().unwrap() {
         RangeClaim::Owner(owner) => owner,
-        other => panic!("expected Owner for leader 1, got {}", matches!(other, RangeClaim::Hit(_))),
+        other => panic!(
+            "expected Owner for leader 1, got {}",
+            matches!(other, RangeClaim::Hit(_))
+        ),
     };
 
     // Cache is cleared while leader 1 is still in flight.
@@ -686,9 +720,18 @@ fn source_revision_encoding_and_icechunk_geo_cache_isolation_1986() {
         test_cached_store(empty_v3_hierarchy(), ice_cfg1.clone(), 1),
         8,
     );
-    assert!(hc.geo_cache_for("https://example.com/repo", &ice_cfg1).is_some());
-    assert!(hc.geo_cache_for("https://example.com/repo", &ice_cfg2).is_none());
-    assert!(hc.geo_cache_for("https://example.com/repo", &ice_none).is_none());
+    assert!(
+        hc.geo_cache_for("https://example.com/repo", &ice_cfg1)
+            .is_some()
+    );
+    assert!(
+        hc.geo_cache_for("https://example.com/repo", &ice_cfg2)
+            .is_none()
+    );
+    assert!(
+        hc.geo_cache_for("https://example.com/repo", &ice_none)
+            .is_none()
+    );
 }
 
 #[test]
@@ -700,7 +743,7 @@ fn zarr_geo_cache_clear_blocks_stale_geo_and_multiscale_publish() {
 
     let dummy_geo = Arc::new(ZarrGeo {
         crs: cogzilla_zarr::ZarrCrs {
-            model: cogzilla_proj::CrsModel::Geographic,
+            model: cogzilla_proj::CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".into(),
         },
@@ -732,18 +775,25 @@ async fn decoded_chunk_cache_claim_many_coalesces_and_respects_clear() {
     let key: Arc<str> = Arc::from("https://example.com/a.zarr/c/0/0#p:2,3;0=0,1=0");
 
     // 1. First caller owns the flight; second caller joins as follower.
-    let mut c1 = cache.claim_many("grp", std::slice::from_ref(&key), epoch).unwrap();
+    let mut c1 = cache
+        .claim_many("grp", std::slice::from_ref(&key), epoch)
+        .unwrap();
     let owner = match c1.pop().unwrap() {
         DecodedChunkClaim::Owner(leader) => leader,
         _ => panic!("expected Owner for first caller"),
     };
-    let mut c2 = cache.claim_many("grp", std::slice::from_ref(&key), epoch).unwrap();
+    let mut c2 = cache
+        .claim_many("grp", std::slice::from_ref(&key), epoch)
+        .unwrap();
     let follower_fut = match c2.pop().unwrap() {
         DecodedChunkClaim::Follower(fut) => fut,
         _ => panic!("expected Follower for concurrent caller"),
     };
 
-    let entry = Arc::new(ValidatedChunkEntry::new(vec![7u8; 64], Some("etag-1".into())));
+    let entry = Arc::new(ValidatedChunkEntry::new(
+        vec![7u8; 64],
+        Some("etag-1".into()),
+    ));
     owner.finish(DecodedFlightResult::Ready(Arc::clone(&entry)));
 
     match follower_fut.await {
@@ -755,7 +805,9 @@ async fn decoded_chunk_cache_claim_many_coalesces_and_respects_clear() {
     }
 
     // 2. Subsequent caller gets an immediate cache hit.
-    let mut c3 = cache.claim_many("grp", std::slice::from_ref(&key), epoch).unwrap();
+    let mut c3 = cache
+        .claim_many("grp", std::slice::from_ref(&key), epoch)
+        .unwrap();
     match c3.pop().unwrap() {
         DecodedChunkClaim::Hit(got) => assert_eq!(got.payload, entry.payload),
         _ => panic!("expected Hit after leader publication"),
@@ -764,8 +816,14 @@ async fn decoded_chunk_cache_claim_many_coalesces_and_respects_clear() {
     // 3. Stale leader detached by `clear()` cannot overwrite post-clear entry.
     cache.clear();
     let epoch2 = cache.clear_epoch();
-    assert!(cache.claim_many("grp", std::slice::from_ref(&key), epoch).is_none());
-    let mut c_old = cache.claim_many("grp", std::slice::from_ref(&key), epoch2).unwrap();
+    assert!(
+        cache
+            .claim_many("grp", std::slice::from_ref(&key), epoch)
+            .is_none()
+    );
+    let mut c_old = cache
+        .claim_many("grp", std::slice::from_ref(&key), epoch2)
+        .unwrap();
     let old_owner = match c_old.pop().unwrap() {
         DecodedChunkClaim::Owner(leader) => leader,
         _ => panic!("expected Owner after clear"),

@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 use cogzilla_io::MemoryByteStore;
 #[cfg(feature = "expr-vm")]
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_kernel::{
     ColormapName, ComplexMode, DemAlgorithm, OutputFormat, PansharpenParams,
     ResampleMode, SpectralExpr,
@@ -84,9 +84,9 @@ fn make_decoded_band(val: f32) -> DecodedBand {
 #[test]
 fn resolve_dem_algorithm_and_pixel_size_distinguishes_ground_vs_mercator() {
     // High-latitude tile (~66°N) where cos(lat) shrinks ground spacing significantly.
-    let tile = TileCoord { z: 4, x: 8, y: 2 };
+    let tile = TileCoord::new(4, 8, 2);
     let tile_size = 256u32;
-    let (bx0, _, bx1, _) = tile_bounds_3857(tile);
+    let [bx0, _, bx1, _] = tile_bounds_3857(tile).to_array();
     let tile_px_m = (bx1 - bx0) / tile_size as f64;
     let expected_ground = tile_ground_dxy_3857(tile, tile_size).0 as f32;
     assert!(
@@ -330,7 +330,7 @@ async fn render_tile_sized_out_of_bounds_and_bbox_only_style_errors() {
         .render_tile_sized_with_ortho::<64>(
             &cog,
             TileDispatch {
-                tile: TileCoord { z: 4, x: 0, y: 0 },
+                tile: TileCoord::new(4, 0, 0),
                 tile_size: 64,
                 style: &style,
                 resample: ResampleMode::Nearest,
@@ -383,7 +383,7 @@ async fn render_tile_sized_out_of_bounds_and_bbox_only_style_errors() {
             .render_tile_sized_with_ortho::<64>(
                 &cog,
                 TileDispatch {
-                    tile: TileCoord { z: 4, x: 8, y: 7 },
+                    tile: TileCoord::new(4, 8, 7),
                     tile_size: 64,
                     style: bad_style,
                     resample: ResampleMode::Nearest,
@@ -408,7 +408,7 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
     let (ctx, cog) = open_mem_cog("mem://multi_style.tif", bytes).await;
     let ortho = OrthoOptions::default();
     // z=4, x=8, y=7 covers [0..22.5°, 0..~21.9°], completely inside [-20..25°, -20..25°]
-    let tile = TileCoord { z: 4, x: 8, y: 7 };
+    let tile = TileCoord::new(4, 8, 7);
     let center_idx = 32 * 64 + 32;
 
     // 1. SingleBand (band 2 = 30.0)
@@ -575,7 +575,7 @@ async fn render_tile_sized_dem_terrain_nodata_and_complex_validation() {
     let bytes = make_const_bands_cog(16, 16, [-20.0, -20.0, 25.0, 25.0], &[100.0]);
     let (ctx, cog) = open_mem_cog("mem://flat_dem.tif", bytes).await;
     let ortho = OrthoOptions::default();
-    let tile = TileCoord { z: 4, x: 8, y: 7 };
+    let tile = TileCoord::new(4, 8, 7);
     let center_idx = 32 * 64 + 32;
 
     // Flat DEM slope -> 0.0 degrees

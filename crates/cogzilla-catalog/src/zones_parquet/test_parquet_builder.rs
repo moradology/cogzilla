@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 
-use cogzilla_parquet::compact::{CompactType, CompactWriter};
-use cogzilla_parquet::{
-    CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition,
-};
+use crate::parquet_fixture::PARQUET_MAGIC;
+use crate::parquet_fixture::thrift::{CompactType, CompactWriter};
+use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
 use cogzilla_zonal::zone_types::{ZoneGeometry, ZoneValue};
 
@@ -156,22 +155,16 @@ pub fn encode_wkb_opts(
             write_hdr(&mut out, 7, srid);
             push_u32(&mut out, parts.len() as u32);
             for part in parts {
-                out.extend_from_slice(&encode_wkb_opts(
-                    part,
-                    little,
-                    has_z,
-                    has_m,
-                    None,
-                    iso_z_m,
-                ));
+                out.extend_from_slice(&encode_wkb_opts(part, little, has_z, has_m, None, iso_z_m));
             }
         }
+        other => panic!("test WKB encoder does not support {other:?}"),
     }
     out
 }
 
 fn compress_payload(raw: &[u8], codec: CompressionCodec) -> Vec<u8> {
-    cogzilla_parquet::writer::compress_page(raw, codec, 3)
+    crate::parquet_fixture::writer::compress_page(raw, codec, 3)
         .unwrap_or_else(|e| panic!("test fixture compress_page failed: {e}"))
 }
 
@@ -181,7 +174,7 @@ fn write_data_page_v1(
     encoding: Encoding,
     codec: CompressionCodec,
 ) -> (Vec<u8>, usize, usize) {
-    cogzilla_parquet::writer::encode_data_page_v1(raw_values, num_values, encoding, codec)
+    crate::parquet_fixture::writer::encode_data_page_v1(raw_values, num_values, encoding, codec)
         .unwrap_or_else(|e| panic!("test fixture encode_data_page_v1 failed: {e}"))
 }
 
@@ -204,7 +197,7 @@ fn write_data_page_v2_uncompressed_rle_dict_bytes(
     dhdr.write_field_hdr(&mut l, 7, CompactType::Struct);
     let mut dl = 0i16;
     dhdr.write_i32_field(&mut dl, 1, strings.len() as i32);
-    dhdr.write_i32_field(&mut dl, 2, Encoding::Plain as i32);
+    dhdr.write_i32_field(&mut dl, 2, i32::from(Encoding::Plain));
     dhdr.write_stop();
     dhdr.write_stop();
     let mut out = dhdr.buf;
@@ -237,7 +230,7 @@ fn write_data_page_v2_uncompressed_rle_dict_bytes(
     ph.write_i32_field(&mut v2, 1, strings.len() as i32); // num_values
     ph.write_i32_field(&mut v2, 2, 0); // num_nulls
     ph.write_i32_field(&mut v2, 3, strings.len() as i32); // num_rows
-    ph.write_i32_field(&mut v2, 4, Encoding::RleDictionary as i32);
+    ph.write_i32_field(&mut v2, 4, i32::from(Encoding::RleDictionary));
     ph.write_i32_field(&mut v2, 5, 0); // def_levels_byte_len
     ph.write_i32_field(&mut v2, 6, 0); // rep_levels_byte_len
     ph.write_bool_field(&mut v2, 7, true); // is_compressed
@@ -295,7 +288,14 @@ pub fn build_geoparquet(
                 write_data_page_v2_uncompressed_rle_dict_bytes(&refs, cfg.codec);
             file.extend_from_slice(&bytes);
             let data_off = dict_off + dict_len as i64;
-            col_chunks.push((data_off, comp as i64, Some(dict_off), uncomp as i64, n as i64, None));
+            col_chunks.push((
+                data_off,
+                comp as i64,
+                Some(dict_off),
+                uncomp as i64,
+                n as i64,
+                None,
+            ));
         } else {
             let mut raw = Vec::new();
             for r in rows {
@@ -303,8 +303,7 @@ pub fn build_geoparquet(
                 raw.extend_from_slice(&r.wkb);
             }
             let off = file.len() as i64;
-            let (bytes, uncomp, comp) =
-                write_data_page_v1(&raw, n, Encoding::Plain, cfg.codec);
+            let (bytes, uncomp, comp) = write_data_page_v1(&raw, n, Encoding::Plain, cfg.codec);
             file.extend_from_slice(&bytes);
             col_chunks.push((off, comp as i64, None, uncomp as i64, n as i64, None));
         }
@@ -322,8 +321,7 @@ pub fn build_geoparquet(
                     raw.extend_from_slice(&v.to_le_bytes());
                 }
                 let off = file.len() as i64;
-                let (bytes, uncomp, comp) =
-                    write_data_page_v1(&raw, n, Encoding::Plain, cfg.codec);
+                let (bytes, uncomp, comp) = write_data_page_v1(&raw, n, Encoding::Plain, cfg.codec);
                 file.extend_from_slice(&bytes);
                 let stats = if n > 0 {
                     Some((min_v.to_le_bytes().to_vec(), max_v.to_le_bytes().to_vec()))
@@ -403,8 +401,7 @@ pub fn build_geoparquet(
                 }
             }
             let off = file.len() as i64;
-            let (bytes, uncomp, comp) =
-                write_data_page_v1(&raw, n, Encoding::Plain, cfg.codec);
+            let (bytes, uncomp, comp) = write_data_page_v1(&raw, n, Encoding::Plain, cfg.codec);
             file.extend_from_slice(&bytes);
             col_chunks.push((off, comp as i64, None, uncomp as i64, n as i64, None));
         }
@@ -415,8 +412,8 @@ pub fn build_geoparquet(
     }
 
     // Build FileMetaData via ParquetFixtureBuilder
-    use cogzilla_parquet::fixture::{
-        FixtureChunk, FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder,
+    use crate::parquet_fixture::{
+        FixtureChunk, FixtureColumnOrders, FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder,
     };
     let mut builder = ParquetFixtureBuilder::from_prefix(file);
     let root_children = (1 + usize::from(cfg.include_bbox_cols) + prop_cols.len()) as i32;
@@ -546,5 +543,6 @@ pub fn build_geoparquet(
     if let Some(ref geo) = cfg.geo_json {
         builder.add_kv("geo", geo);
     }
+    builder.set_column_orders(FixtureColumnOrders::TypeDefined(leaf_specs.len()));
     (builder.finish().0, rg_spans)
 }

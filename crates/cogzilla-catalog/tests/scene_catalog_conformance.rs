@@ -174,11 +174,9 @@ async fn assert_scene_catalog_conformance<C: SceneCatalog + ?Sized>(
             spec.supports_sync_query,
             "{name}: lookup_scenes_3857.is_ready() mismatch"
         );
-        let scenes_inside = lookup_scenes
-            .await
-            .unwrap_or_else(|e| {
-                panic!("{name}: lookup_scenes_3857 inside round {round} failed: {e}")
-            });
+        let scenes_inside = lookup_scenes.await.unwrap_or_else(|e| {
+            panic!("{name}: lookup_scenes_3857 inside round {round} failed: {e}")
+        });
         let scene_hrefs: Vec<String> = scenes_inside
             .iter()
             .filter_map(|s| s.primary_href().map(str::to_string))
@@ -194,11 +192,9 @@ async fn assert_scene_catalog_conformance<C: SceneCatalog + ?Sized>(
             spec.supports_sync_query,
             "{name}: lookup_scene_uris_3857.is_ready() mismatch"
         );
-        let uri_groups = lookup_uris
-            .await
-            .unwrap_or_else(|e| {
-                panic!("{name}: lookup_scene_uris_3857 inside round {round} failed: {e}")
-            });
+        let uri_groups = lookup_uris.await.unwrap_or_else(|e| {
+            panic!("{name}: lookup_scene_uris_3857 inside round {round} failed: {e}")
+        });
         let resolved_firsts: Vec<String> = uri_groups
             .iter()
             .filter_map(|g| g.first_str().map(str::to_owned))
@@ -536,11 +532,7 @@ async fn in_memory_catalog_conformance() {
 
 #[tokio::test]
 async fn mosaic_json_catalog_conformance() {
-    let target_tile = TileCoord {
-        z: 12,
-        x: 655,
-        y: 1583,
-    };
+    let target_tile = TileCoord::new(12, 655, 1583);
     let qk = tile_to_quadkey(target_tile.z, target_tile.x, target_tile.y);
     let json = serde_json::json!({
         "mosaicjson": "0.0.3",
@@ -557,12 +549,8 @@ async fn mosaic_json_catalog_conformance() {
     .to_string();
     let catalog = MosaicJsonCatalog::from_json_str(&json).expect("valid MosaicJSON");
 
-    let (ix0, iy0, ix1, iy1) = tile_bounds_3857(target_tile);
-    let (ox0, oy0, ox1, oy1) = tile_bounds_3857(TileCoord {
-        z: 12,
-        x: 10,
-        y: 10,
-    });
+    let [ix0, iy0, ix1, iy1] = tile_bounds_3857(target_tile).to_array();
+    let [ox0, oy0, ox1, oy1] = tile_bounds_3857(TileCoord::new(12, 10, 10)).to_array();
 
     let spec = ConformanceSpec {
         backend: "MosaicJsonCatalog",
@@ -605,7 +593,7 @@ struct SharedScene {
 }
 
 fn tile_bbox_3857(tc: TileCoord) -> [f64; 4] {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tc);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tc).to_array();
     [min_x, min_y, max_x, max_y]
 }
 
@@ -630,9 +618,9 @@ fn shrink_bbox(b: [f64; 4], frac: f64) -> [f64; 4] {
 
 /// Tile A (West region: 3 overlapping scenes at distinct datetimes) and Tile B (East region: 1 scene),
 /// plus a disjoint probe tile C.
-const TILE_WEST: TileCoord = TileCoord { z: 6, x: 10, y: 24 };
-const TILE_EAST: TileCoord = TileCoord { z: 6, x: 35, y: 22 };
-const TILE_DISJOINT: TileCoord = TileCoord { z: 6, x: 50, y: 45 };
+const TILE_WEST: TileCoord = TileCoord::new(6, 10, 24);
+const TILE_EAST: TileCoord = TileCoord::new(6, 35, 22);
+const TILE_DISJOINT: TileCoord = TileCoord::new(6, 50, 45);
 
 fn shared_scenes() -> [SharedScene; 4] {
     let west_wgs84 = epsg3857_to_wgs84_bbox(tile_bbox_3857(TILE_WEST));
@@ -871,17 +859,21 @@ async fn scene_catalog_cross_backend_in_memory_and_mosaic_agreement() {
     );
 }
 
-#[cfg(all(feature = "parquet", feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "parquet",
+    feature = "native-io",
+    not(target_arch = "wasm32")
+))]
 mod geoparquet_conformance {
     use super::*;
     use std::sync::Arc;
 
-    use cogzilla_catalog::{GeoparquetCatalog, GeoparquetOptions, parse_iso_datetime_bounds_ns};
-    use cogzilla_io::MemoryByteStore;
-    use cogzilla_parquet::fixture::{
+    use cogzilla_catalog::parquet_fixture::{
         FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
     };
-    use cogzilla_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+    use cogzilla_catalog::{GeoparquetCatalog, GeoparquetOptions, parse_iso_datetime_bounds_ns};
+    use cogzilla_io::MemoryByteStore;
+    use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
     struct StacRow<'a> {
         id: &'a str,
@@ -895,7 +887,12 @@ mod geoparquet_conformance {
     }
 
     fn uncompressed_page(num_values: usize, raw: &[u8]) -> (Vec<u8>, usize, usize) {
-        cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), raw, num_values, Encoding::Plain)
+        cogzilla_catalog::parquet_fixture::writer::wrap_data_page_v1(
+            raw.len(),
+            raw,
+            num_values,
+            Encoding::Plain,
+        )
     }
 
     fn f64_page(vals: &[f64]) -> (Vec<u8>, usize, usize) {
@@ -922,7 +919,12 @@ mod geoparquet_conformance {
     /// `STRUCT<red, nir>` assets.
     fn build_stac_geoparquet_bytes(rg_rows: &[Vec<StacRow<'_>>]) -> Vec<u8> {
         let mut fb = ParquetFixtureBuilder::new();
-        let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut overall_bbox = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
 
         let push = |fb: &mut ParquetFixtureBuilder,
                     cols: &mut Vec<FixtureChunk>,
@@ -951,8 +953,12 @@ mod geoparquet_conformance {
         for rows in rg_rows {
             let rg_start = fb.len();
             let n = rows.len();
-            let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) =
-                (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+            let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) = (
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+            );
             let (mut ids, mut colls, mut dts, mut clouds, mut plats, mut reds, mut nirs) = (
                 Vec::with_capacity(n),
                 Vec::with_capacity(n),
@@ -980,15 +986,49 @@ mod geoparquet_conformance {
                 nirs.push(r.nir_href);
             }
             let mut cols = Vec::new();
-            let push_f64 = |fb: &mut ParquetFixtureBuilder, cols: &mut Vec<FixtureChunk>, path: &[&str], vals: &[f64]| {
-                let mn = vals.iter().copied().fold(f64::INFINITY, f64::min).to_le_bytes().to_vec();
-                let mx = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max).to_le_bytes().to_vec();
-                push(fb, cols, PhysicalType::Double, path, f64_page(vals), vals.len(), mn, mx);
+            let push_f64 = |fb: &mut ParquetFixtureBuilder,
+                            cols: &mut Vec<FixtureChunk>,
+                            path: &[&str],
+                            vals: &[f64]| {
+                let mn = vals
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min)
+                    .to_le_bytes()
+                    .to_vec();
+                let mx = vals
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    .to_le_bytes()
+                    .to_vec();
+                push(
+                    fb,
+                    cols,
+                    PhysicalType::Double,
+                    path,
+                    f64_page(vals),
+                    vals.len(),
+                    mn,
+                    mx,
+                );
             };
-            let push_str = |fb: &mut ParquetFixtureBuilder, cols: &mut Vec<FixtureChunk>, path: &[&str], vals: &[&str]| {
+            let push_str = |fb: &mut ParquetFixtureBuilder,
+                            cols: &mut Vec<FixtureChunk>,
+                            path: &[&str],
+                            vals: &[&str]| {
                 let mn = (*vals.iter().min().unwrap()).as_bytes().to_vec();
                 let mx = (*vals.iter().max().unwrap()).as_bytes().to_vec();
-                push(fb, cols, PhysicalType::ByteArray, path, str_page(vals), vals.len(), mn, mx);
+                push(
+                    fb,
+                    cols,
+                    PhysicalType::ByteArray,
+                    path,
+                    str_page(vals),
+                    vals.len(),
+                    mn,
+                    mx,
+                );
             };
             push_f64(&mut fb, &mut cols, &["bbox", "xmin"], &xmins);
             push_f64(&mut fb, &mut cols, &["bbox", "ymin"], &ymins);

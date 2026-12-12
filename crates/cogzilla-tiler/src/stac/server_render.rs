@@ -39,9 +39,9 @@ pub fn select_bbox_target(
         };
         Ok((c, b, e))
     } else if coord_crs_3857 {
-        Ok((CrsModel::Epsg3857, bbox, 3857u16))
+        Ok((CrsModel::WEB_MERCATOR, bbox, 3857u16))
     } else {
-        Ok((CrsModel::Geographic, wgs_bbox, 4326u16))
+        Ok((CrsModel::WGS84, wgs_bbox, 4326u16))
     }
 }
 
@@ -78,10 +78,10 @@ pub fn select_multi_epoch_stats_grid(
 ) -> Result<(CrsModel, [f64; 4], u32, u32), TilerError> {
     let eval_crs = if let Some(dst) = dst_crs {
         dst.clone()
-    } else if prim_epsg.is_some() && !matches!(prim_crs, CrsModel::Geographic) {
+    } else if prim_epsg.is_some() && !matches!(prim_crs, CrsModel::WGS84) {
         prim_crs
     } else {
-        CrsModel::Geographic
+        CrsModel::WGS84
     };
     let eval_bbox = reproject_wgs84_bounds(eval_wgs, &eval_crs)?;
     let (def_w, def_h) = crate::stac::server_helpers::aspect_preserving_dims(eval_bbox, max_size);

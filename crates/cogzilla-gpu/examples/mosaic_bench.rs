@@ -75,7 +75,11 @@ fn cpu_composite_indexed(
                             m2 += d * (v - mean);
                         }
                     }
-                    if c > 0 { (m2 / c as f32).max(0.0).sqrt() } else { f32::NAN }
+                    if c > 0 {
+                        (m2 / c as f32).max(0.0).sqrt()
+                    } else {
+                        f32::NAN
+                    }
                 }
                 _ => f32::NAN,
             };
@@ -92,7 +96,8 @@ fn cpu_composite_indexed(
 }
 
 fn main() {
-    let ctx = GpuContext::new(cogzilla_gpu::GpuOptions::from_env()).expect("failed to initialize GPU context");
+    let ctx = GpuContext::new(cogzilla_gpu::GpuOptions::from_env())
+        .expect("failed to initialize GPU context");
     let policy = DispatchPolicy::calibrate(&ctx);
     println!(
         "Selected GPU [{}]: {} ({:?}, floor={:.1} us, up={:.2} GB/s, down={:.2} GB/s)\n",
@@ -106,7 +111,7 @@ fn main() {
 
     let mut comp = GpuMosaicCompositor::new(&ctx);
     let lut = ColormapName::Viridis.lut();
-    let lut_u32 = pack_rgb_lut(&lut.rgb);
+    let lut_u32 = pack_rgb_lut(lut.rgb());
 
     println!("| Method | Scenes | Output | CPU (us) | GPU Warm IdxU8 (us) | Speedup |");
     println!("| :--- | ---: | :--- | ---: | ---: | ---: |");
@@ -133,7 +138,13 @@ fn main() {
                 ("Median", GpuPixelSelection::Median),
                 ("Stdev", GpuPixelSelection::Stdev),
             ] {
-                let iters = if n <= 512 { 7 } else if n <= 1024 { 5 } else { 3 };
+                let iters = if n <= 512 {
+                    7
+                } else if n <= 1024 {
+                    5
+                } else {
+                    3
+                };
                 let cpu_us = cpu_composite_indexed(&planes, method, 100.0, 1200.0, iters);
 
                 // Warmup

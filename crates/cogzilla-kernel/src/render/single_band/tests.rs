@@ -298,7 +298,10 @@ struct DecodedPng {
 }
 
 fn decode_png(bytes: &[u8]) -> DecodedPng {
-    assert!(bytes.len() > 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n", "bad PNG signature");
+    assert!(
+        bytes.len() > 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
+        "bad PNG signature"
+    );
     let mut pos = 8usize;
     let mut width = 0u32;
     let mut height = 0u32;
@@ -334,7 +337,9 @@ fn decode_png(bytes: &[u8]) -> DecodedPng {
         other => panic!("unexpected PNG color_type {other}"),
     };
     let mut raw = Vec::new();
-    ZlibDecoder::new(idat.as_slice()).read_to_end(&mut raw).unwrap();
+    ZlibDecoder::new(idat.as_slice())
+        .read_to_end(&mut raw)
+        .unwrap();
     let row_bytes = (width as usize) * bpp;
     assert_eq!(raw.len(), (height as usize) * (1 + row_bytes));
     let mut pixels = Vec::with_capacity((height as usize) * row_bytes);
@@ -370,7 +375,15 @@ fn extend_f32_slice_le_preserves_exact_le_bits_and_appends() {
     extend_f32_slice_le(&mut out, &[]);
     assert_eq!(out, vec![0xAA, 0xBB]);
 
-    let vals = [0.0f32, -0.0, 1.5, -42.25, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let vals = [
+        0.0f32,
+        -0.0,
+        1.5,
+        -42.25,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
     extend_f32_slice_le(&mut out, &vals);
     assert_eq!(&out[..2], &[0xAA, 0xBB]);
     let payload = &out[2..];
@@ -383,7 +396,9 @@ fn extend_f32_slice_le_preserves_exact_le_bits_and_appends() {
 #[test]
 fn div_mod_matches_for_pow2_and_non_pow2_tiles() {
     for tile_dim in [1u32, 3, 7, 8, 13, 16, 256, 300] {
-        let shift = tile_dim.is_power_of_two().then(|| tile_dim.trailing_zeros());
+        let shift = tile_dim
+            .is_power_of_two()
+            .then(|| tile_dim.trailing_zeros());
         let mask = tile_dim.wrapping_sub(1);
         for coord in [0u32, 1, tile_dim - 1, tile_dim, tile_dim + 1, 999, 65535] {
             assert_eq!(
@@ -434,7 +449,10 @@ fn blend_quad_clean_and_dirty_nodata_weight_threshold() {
     // 1 NaN tap with small weight (w11 = 0.25 * 0.25 = 0.0625 -> wsum = 0.9375 >= 0.5)
     let got = blend_quad::<false>(10.0, 20.0, 30.0, f32::NAN, 0.25, 0.25);
     let expected = (10.0 * 0.5625 + 20.0 * 0.1875 + 30.0 * 0.1875) / 0.9375;
-    assert!((got - expected).abs() < 1e-5, "got={got}, expected={expected}");
+    assert!(
+        (got - expected).abs() < 1e-5,
+        "got={got}, expected={expected}"
+    );
 
     // 1 NaN tap with dominant weight (w00 = 0.75 * 0.75 = 0.5625 -> wsum = 0.4375 < 0.5) => NaN
     assert!(blend_quad::<false>(f32::NAN, 20.0, 30.0, 40.0, 0.25, 0.25).is_nan());
@@ -462,22 +480,54 @@ fn separable_nearest_plan_multiblock_sparse_partial_oob_and_non_pow2() {
     // U spans: OOB negative, pre-tx0 (x=5), b00 (x=10..19), b10/b11 valid (x=20..25),
     // b11 beyond blk.width (x=26 -> OOB ifd_w), and NaN.
     let u_vals: [f32; 16] = [
-        -2.0, 5.0, 10.0, 14.2, 19.0, 20.0, 22.4, 25.0, 26.0, 28.0, f32::NAN, 11.0, 15.0,
-        21.0, 24.0, 35.0,
+        -2.0,
+        5.0,
+        10.0,
+        14.2,
+        19.0,
+        20.0,
+        22.4,
+        25.0,
+        26.0,
+        28.0,
+        f32::NAN,
+        11.0,
+        15.0,
+        21.0,
+        24.0,
+        35.0,
     ];
     // V spans: OOB negative, pre-ty0 (y=15), b00 (y=20..29), b01/b11 valid (y=30..36),
     // beyond blk.height / ifd_h (y=37..39), and NaN.
     let v_vals: [f32; 16] = [
-        -1.0, 15.0, 20.0, 25.0, 29.0, 30.0, 33.0, 36.0, 37.0, 39.0, f32::NAN, 21.0, 28.0,
-        31.0, 35.0, 50.0,
+        -1.0,
+        15.0,
+        20.0,
+        25.0,
+        29.0,
+        30.0,
+        33.0,
+        36.0,
+        37.0,
+        39.0,
+        f32::NAN,
+        21.0,
+        28.0,
+        31.0,
+        35.0,
+        50.0,
     ];
     let plan = sep_plan::<16>(|i| u_vals[i], |i| v_vals[i], (-2, 35, -1, 50), false);
     let style = SingleBandStyle::default()
         .resample(ResampleMode::Nearest)
         .format(OutputFormat::RawF32);
 
-    let spec = bytes_to_f32s(&render_single_specialized::<16, false, false>(&plan, &src, &style));
-    let oracle = bytes_to_f32s(&render_single_generic::<16, false, false>(&plan, &src, &style));
+    let spec = bytes_to_f32s(&render_single_specialized::<16, false, false>(
+        &plan, &src, &style,
+    ));
+    let oracle = bytes_to_f32s(&render_single_generic::<16, false, false>(
+        &plan, &src, &style,
+    ));
     assert_f32_slice_close(&spec, &oracle, 0.0, "nearest_multiblock_partial_oob");
 
     // Spot-check specific cells:
@@ -493,10 +543,12 @@ fn separable_nearest_plan_multiblock_sparse_partial_oob_and_non_pow2() {
 
     // Also test ifd_w larger than partial block width so `run.max_lx >= blk.width` fallback runs.
     let src_wide = BandSource::new(30, 40, 10, 10, 1, 2, 2, 2, &blocks);
-    let spec_w =
-        bytes_to_f32s(&render_single_specialized::<16, false, false>(&plan, &src_wide, &style));
-    let gen_w =
-        bytes_to_f32s(&render_single_generic::<16, false, false>(&plan, &src_wide, &style));
+    let spec_w = bytes_to_f32s(&render_single_specialized::<16, false, false>(
+        &plan, &src_wide, &style,
+    ));
+    let gen_w = bytes_to_f32s(&render_single_generic::<16, false, false>(
+        &plan, &src_wide, &style,
+    ));
     assert_f32_slice_close(&spec_w, &gen_w, 0.0, "nearest_partial_block_lx_fallback");
     // (px=8, py=5) => u=26 (lx=6 >= b11.width=6), v=30 (ly=0 < b11.height=7) => NaN
     assert!(spec_w[5 * 16 + 8].is_nan());
@@ -517,44 +569,108 @@ fn separable_nearest_all_band_data_variants_and_nd_scale_match_generic() {
         .resample(ResampleMode::Nearest)
         .format(OutputFormat::RawF32);
 
-    let b_f32_0 = f32_band(8, 8, false, |c, r| if c == 3 && r == 2 { f32::NAN } else { (r * 8 + c) as f32 });
+    let b_f32_0 = f32_band(8, 8, false, |c, r| {
+        if c == 3 && r == 2 {
+            f32::NAN
+        } else {
+            (r * 8 + c) as f32
+        }
+    });
     let b_f32_1 = f32_band(8, 8, false, |c, r| (r * 8 + c + 64) as f32);
 
     let b_u16_0 = u16_band(8, 8, None, |c, r| (r * 8 + c) as u16 * 10);
-    let b_u16_1 = u16_band(8, 8, Some(100), |c, r| if c == 1 { 100 } else { (r * 8 + c) as u16 * 10 });
+    let b_u16_1 = u16_band(8, 8, Some(100), |c, r| {
+        if c == 1 { 100 } else { (r * 8 + c) as u16 * 10 }
+    });
 
     let b_u8_0 = u8_band(8, 8, None, |c, r| (r * 8 + c) as u8 * 2);
-    let b_u8_1 = u8_band(8, 8, Some(255), |c, r| if r == 4 { 255 } else { (r * 8 + c) as u8 * 2 });
+    let b_u8_1 = u8_band(8, 8, Some(255), |c, r| {
+        if r == 4 { 255 } else { (r * 8 + c) as u8 * 2 }
+    });
 
-    let b_f64_0 = f64_band(8, 8, false, |c, r| if c == 2 { 12345.5 } else { (r * 8 + c) as f64 * 1.5 });
+    let b_f64_0 = f64_band(8, 8, false, |c, r| {
+        if c == 2 {
+            12345.5
+        } else {
+            (r * 8 + c) as f64 * 1.5
+        }
+    });
     let b_f64_1 = f64_band(8, 8, false, |c, r| (r * 8 + c) as f64 * 2.5);
 
     let mut valid_mask = vec![1u8; 64];
     valid_mask[9] = 0;
-    let b_i64_0 = i64_band(8, 8, Some(-5), Some(valid_mask.into_boxed_slice()), |c, r| {
-        if c == 4 { -5 } else { (r * 8 + c) as i64 - 20 }
-    });
+    let b_i64_0 = i64_band(
+        8,
+        8,
+        Some(-5),
+        Some(valid_mask.into_boxed_slice()),
+        |c, r| {
+            if c == 4 { -5 } else { (r * 8 + c) as i64 - 20 }
+        },
+    );
     let b_i64_1 = i64_band(8, 8, None, None, |c, r| (r * 8 + c) as i64 * 3);
 
     let b_u64_0 = u64_band(8, 8, Some(0), |c, r| (r * 8 + c) as u64);
     let b_u64_1 = u64_band(8, 8, None, |c, r| (r * 8 + c + 100) as u64);
 
-    let b_rgb_0 = rgb_ch_band(8, 8, 1, None, |c, r| [c as u8 * 10, (r * 8 + c) as u8 * 3, r as u8 * 20]);
+    let b_rgb_0 = rgb_ch_band(8, 8, 1, None, |c, r| {
+        [c as u8 * 10, (r * 8 + c) as u8 * 3, r as u8 * 20]
+    });
     let b_rgb_1 = rgb_ch_band(8, 8, 2, Some(200), |c, r| {
         [0, 0, if c == 5 { 200 } else { (r * 8 + c) as u8 * 2 }]
     });
 
     let cases: Vec<MultiBlockCase<'_>> = vec![
         ("f32_plain", [Some(&b_f32_0), Some(&b_f32_1)], None, None),
-        ("f32_nd_only", [Some(&b_f32_0), Some(&b_f32_1)], Some(10.0), None),
-        ("f32_scale_only", [Some(&b_f32_0), Some(&b_f32_1)], None, Some((0.5, 12.0))),
-        ("f32_nd_and_scale", [Some(&b_f32_0), Some(&b_f32_1)], Some(10.0), Some((2.0, -3.0))),
-        ("u16_mixed_nd", [Some(&b_u16_0), Some(&b_u16_1)], Some(20.0), Some((0.1, 1.0))),
-        ("u8_mixed_nd", [Some(&b_u8_0), Some(&b_u8_1)], Some(4.0), Some((1.5, -2.0))),
-        ("f64_nd_scale", [Some(&b_f64_0), Some(&b_f64_1)], Some(12345.5), Some((0.25, 5.0))),
-        ("i64_nd_valid", [Some(&b_i64_0), Some(&b_i64_1)], None, Some((1.0, 50.0))),
+        (
+            "f32_nd_only",
+            [Some(&b_f32_0), Some(&b_f32_1)],
+            Some(10.0),
+            None,
+        ),
+        (
+            "f32_scale_only",
+            [Some(&b_f32_0), Some(&b_f32_1)],
+            None,
+            Some((0.5, 12.0)),
+        ),
+        (
+            "f32_nd_and_scale",
+            [Some(&b_f32_0), Some(&b_f32_1)],
+            Some(10.0),
+            Some((2.0, -3.0)),
+        ),
+        (
+            "u16_mixed_nd",
+            [Some(&b_u16_0), Some(&b_u16_1)],
+            Some(20.0),
+            Some((0.1, 1.0)),
+        ),
+        (
+            "u8_mixed_nd",
+            [Some(&b_u8_0), Some(&b_u8_1)],
+            Some(4.0),
+            Some((1.5, -2.0)),
+        ),
+        (
+            "f64_nd_scale",
+            [Some(&b_f64_0), Some(&b_f64_1)],
+            Some(12345.5),
+            Some((0.25, 5.0)),
+        ),
+        (
+            "i64_nd_valid",
+            [Some(&b_i64_0), Some(&b_i64_1)],
+            None,
+            Some((1.0, 50.0)),
+        ),
         ("u64_nd", [Some(&b_u64_0), Some(&b_u64_1)], Some(5.0), None),
-        ("rgb_ch_mixed", [Some(&b_rgb_0), Some(&b_rgb_1)], Some(12.0), Some((0.5, 0.5))),
+        (
+            "rgb_ch_mixed",
+            [Some(&b_rgb_0), Some(&b_rgb_1)],
+            Some(12.0),
+            Some((0.5, 0.5)),
+        ),
     ];
 
     for (name, blocks, nd_ov, sc_off) in cases {
@@ -562,8 +678,12 @@ fn separable_nearest_all_band_data_variants_and_nd_scale_match_generic() {
         if let Some((sc, off)) = sc_off {
             src = src.with_scale_offset(sc, off);
         }
-        let spec = bytes_to_f32s(&render_single_specialized::<16, false, false>(&plan, &src, &style));
-        let oracle = bytes_to_f32s(&render_single_generic::<16, false, false>(&plan, &src, &style));
+        let spec = bytes_to_f32s(&render_single_specialized::<16, false, false>(
+            &plan, &src, &style,
+        ));
+        let oracle = bytes_to_f32s(&render_single_generic::<16, false, false>(
+            &plan, &src, &style,
+        ));
         assert_f32_slice_close(&spec, &oracle, 1e-6, name);
     }
 }
@@ -582,23 +702,60 @@ fn separable_bilinear_plan_multiblock_seams_sparse_partial_and_oob() {
     // Include OOB, interior of b00, horizontal seam x=19.4 (lx=9, lx+1==tile_w),
     // interior of partial b10/b11, right edge x=25.2, and NaN.
     let u_vals: [f32; 16] = [
-        -1.0, 9.7, 10.25, 13.5, 18.75, 19.4, 20.25, 22.5, 24.5, 25.2, 26.5, f32::NAN, 11.1,
-        15.9, 21.3, 23.7,
+        -1.0,
+        9.7,
+        10.25,
+        13.5,
+        18.75,
+        19.4,
+        20.25,
+        22.5,
+        24.5,
+        25.2,
+        26.5,
+        f32::NAN,
+        11.1,
+        15.9,
+        21.3,
+        23.7,
     ];
     // Include OOB, interior of row 0, vertical seam y=19.6 (ly=9, ly+1==tile_h),
     // interior of partial row 1, bottom edge y=26.3, and NaN.
     let v_vals: [f32; 16] = [
-        -1.0, 9.8, 10.25, 14.5, 18.75, 19.6, 20.25, 22.5, 25.2, 26.3, 27.5, f32::NAN, 12.2,
-        17.4, 21.8, 24.1,
+        -1.0,
+        9.8,
+        10.25,
+        14.5,
+        18.75,
+        19.6,
+        20.25,
+        22.5,
+        25.2,
+        26.3,
+        27.5,
+        f32::NAN,
+        12.2,
+        17.4,
+        21.8,
+        24.1,
     ];
     let plan = sep_plan::<16>(|i| u_vals[i], |i| v_vals[i], (-1, 27, -1, 28), false);
     let style = SingleBandStyle::default()
         .resample(ResampleMode::Bilinear)
         .format(OutputFormat::RawF32);
 
-    let spec = bytes_to_f32s(&render_single_specialized::<16, true, false>(&plan, &src, &style));
-    let oracle = bytes_to_f32s(&render_single_generic::<16, true, false>(&plan, &src, &style));
-    assert_f32_slice_close(&spec, &oracle, 1e-4, "bilinear_multiblock_seams_partial_oob");
+    let spec = bytes_to_f32s(&render_single_specialized::<16, true, false>(
+        &plan, &src, &style,
+    ));
+    let oracle = bytes_to_f32s(&render_single_generic::<16, true, false>(
+        &plan, &src, &style,
+    ));
+    assert_f32_slice_close(
+        &spec,
+        &oracle,
+        1e-4,
+        "bilinear_multiblock_seams_partial_oob",
+    );
 
     // Sparse block b01 interior (u=13.5, v=22.5) must be NaN
     assert!(spec[7 * 16 + 3].is_nan());
@@ -619,19 +776,31 @@ fn separable_bilinear_all_band_data_variants_and_nd_scale_match_generic() {
         .resample(ResampleMode::Bilinear)
         .format(OutputFormat::RawF32);
 
-    let b_f32_0 = f32_band(8, 8, false, |c, r| if c == 4 && r == 3 { f32::NAN } else { (r * 8 + c) as f32 * 1.25 });
+    let b_f32_0 = f32_band(8, 8, false, |c, r| {
+        if c == 4 && r == 3 {
+            f32::NAN
+        } else {
+            (r * 8 + c) as f32 * 1.25
+        }
+    });
     let b_f32_1 = f32_band(8, 8, false, |c, r| (r * 8 + c + 64) as f32 * 1.25);
 
     let b_u16_0 = u16_band(8, 8, None, |c, r| (r * 8 + c) as u16 * 15);
-    let b_u16_1 = u16_band(8, 8, Some(150), |c, r| if c == 2 { 150 } else { (r * 8 + c) as u16 * 15 });
+    let b_u16_1 = u16_band(8, 8, Some(150), |c, r| {
+        if c == 2 { 150 } else { (r * 8 + c) as u16 * 15 }
+    });
 
     let b_u8_0 = u8_band(8, 8, None, |c, r| (r * 8 + c) as u8 * 3);
-    let b_u8_1 = u8_band(8, 8, Some(255), |c, r| if r == 2 { 255 } else { (r * 8 + c) as u8 * 3 });
+    let b_u8_1 = u8_band(8, 8, Some(255), |c, r| {
+        if r == 2 { 255 } else { (r * 8 + c) as u8 * 3 }
+    });
 
     let b_f64_0 = f64_band(8, 8, false, |c, r| (r * 8 + c) as f64 * 0.75);
     let b_f64_1 = f64_band(8, 8, false, |c, r| (r * 8 + c + 64) as f64 * 0.75);
 
-    let b_i64_0 = i64_band(8, 8, Some(-10), None, |c, r| if c == 1 { -10 } else { (r * 8 + c) as i64 - 15 });
+    let b_i64_0 = i64_band(8, 8, Some(-10), None, |c, r| {
+        if c == 1 { -10 } else { (r * 8 + c) as i64 - 15 }
+    });
     let b_i64_1 = i64_band(8, 8, None, None, |c, r| (r * 8 + c) as i64 * 2);
 
     let b_u64_0 = u64_band(8, 8, Some(0), |c, r| (r * 8 + c) as u64);
@@ -644,15 +813,40 @@ fn separable_bilinear_all_band_data_variants_and_nd_scale_match_generic() {
 
     let cases: Vec<MultiBlockCase<'_>> = vec![
         ("f32_plain", [Some(&b_f32_0), Some(&b_f32_1)], None, None),
-        ("f32_nd_scale", [Some(&b_f32_0), Some(&b_f32_1)], Some(12.5), Some((0.5, 4.0))),
+        (
+            "f32_nd_scale",
+            [Some(&b_f32_0), Some(&b_f32_1)],
+            Some(12.5),
+            Some((0.5, 4.0)),
+        ),
         ("u16_plain", [Some(&b_u16_0), Some(&b_u16_1)], None, None),
-        ("u16_nd_scale", [Some(&b_u16_0), Some(&b_u16_1)], Some(30.0), Some((0.2, -1.0))),
+        (
+            "u16_nd_scale",
+            [Some(&b_u16_0), Some(&b_u16_1)],
+            Some(30.0),
+            Some((0.2, -1.0)),
+        ),
         ("u8_plain", [Some(&b_u8_0), Some(&b_u8_1)], None, None),
-        ("u8_nd_scale", [Some(&b_u8_0), Some(&b_u8_1)], Some(6.0), Some((2.0, 1.0))),
+        (
+            "u8_nd_scale",
+            [Some(&b_u8_0), Some(&b_u8_1)],
+            Some(6.0),
+            Some((2.0, 1.0)),
+        ),
         ("f64_plain", [Some(&b_f64_0), Some(&b_f64_1)], None, None),
-        ("i64_scale", [Some(&b_i64_0), Some(&b_i64_1)], None, Some((1.5, 10.0))),
+        (
+            "i64_scale",
+            [Some(&b_i64_0), Some(&b_i64_1)],
+            None,
+            Some((1.5, 10.0)),
+        ),
         ("u64_nd", [Some(&b_u64_0), Some(&b_u64_1)], Some(3.0), None),
-        ("rgb_ch_nd_scale", [Some(&b_rgb_0), Some(&b_rgb_1)], Some(8.0), Some((0.5, 2.0))),
+        (
+            "rgb_ch_nd_scale",
+            [Some(&b_rgb_0), Some(&b_rgb_1)],
+            Some(8.0),
+            Some((0.5, 2.0)),
+        ),
     ];
 
     for (name, blocks, nd_ov, sc_off) in cases {
@@ -660,8 +854,12 @@ fn separable_bilinear_all_band_data_variants_and_nd_scale_match_generic() {
         if let Some((sc, off)) = sc_off {
             src = src.with_scale_offset(sc, off);
         }
-        let spec = bytes_to_f32s(&render_single_specialized::<16, true, false>(&plan, &src, &style));
-        let oracle = bytes_to_f32s(&render_single_generic::<16, true, false>(&plan, &src, &style));
+        let spec = bytes_to_f32s(&render_single_specialized::<16, true, false>(
+            &plan, &src, &style,
+        ));
+        let oracle = bytes_to_f32s(&render_single_generic::<16, true, false>(
+            &plan, &src, &style,
+        ));
         assert_f32_slice_close(&spec, &oracle, 1e-4, name);
     }
 }
@@ -748,12 +946,20 @@ fn simd_bilinear_single_block_matches_scalar_generic_across_dtypes_and_non_mult4
             .rescale(min, max)
             .resample(ResampleMode::Bilinear)
             .format(OutputFormat::RawF32);
-        let spec_13 = bytes_to_f32s(&render_single_specialized::<13, true, true>(&plan_13, &src, &style_f32));
-        let gen_13 = bytes_to_f32s(&render_single_generic::<13, true, true>(&plan_13, &src, &style_f32));
+        let spec_13 = bytes_to_f32s(&render_single_specialized::<13, true, true>(
+            &plan_13, &src, &style_f32,
+        ));
+        let gen_13 = bytes_to_f32s(&render_single_generic::<13, true, true>(
+            &plan_13, &src, &style_f32,
+        ));
         assert_f32_slice_close(&spec_13, &gen_13, 1e-4, &format!("simd_bilinear_13_{name}"));
 
-        let spec_32 = bytes_to_f32s(&render_single_specialized::<32, true, true>(&plan_32, &src, &style_f32));
-        let gen_32 = bytes_to_f32s(&render_single_generic::<32, true, true>(&plan_32, &src, &style_f32));
+        let spec_32 = bytes_to_f32s(&render_single_specialized::<32, true, true>(
+            &plan_32, &src, &style_f32,
+        ));
+        let gen_32 = bytes_to_f32s(&render_single_generic::<32, true, true>(
+            &plan_32, &src, &style_f32,
+        ));
         assert_f32_slice_close(&spec_32, &gen_32, 1e-4, &format!("simd_bilinear_32_{name}"));
 
         // Visual RawRgba parity within <= 1 u8 ULP (FMA rounding at half-integer boundaries)
@@ -795,7 +1001,10 @@ fn encode_single_band_rows_with_scratch_png_modes_and_palette_transparency() {
         },
     );
     let png = decode_png(&bytes);
-    assert_eq!((png.width, png.height, png.bit_depth, png.color_type), (4, 4, 8, 0));
+    assert_eq!(
+        (png.width, png.height, png.bit_depth, png.color_type),
+        (4, 4, 8, 0)
+    );
     assert!(png.plte.is_none() && png.trns.is_none());
     let expected_gray: Vec<u8> = (0..16).map(|i| (i * 16) as u8).collect();
     assert_eq!(png.pixels, expected_gray);
@@ -852,14 +1061,18 @@ fn encode_single_band_rows_with_scratch_png_modes_and_palette_transparency() {
         &mut row_buf,
         |py, row| {
             for px in 0..4 {
-                row[px] = if px == 0 { f32::NAN } else { (py * 60 + px * 10) as f32 };
+                row[px] = if px == 0 {
+                    f32::NAN
+                } else {
+                    (py * 60 + px * 10) as f32
+                };
             }
         },
     );
     let png_vir_nd = decode_png(&bytes_vir_nd);
     assert_eq!(png_vir_nd.color_type, 3);
     assert_eq!(png_vir_nd.trns.as_deref(), Some(&[0u8][..]));
-    let (_, merged) = build_plte_nodata(ColormapName::Viridis.lut());
+    let pal = build_plte_nodata(ColormapName::Viridis.lut());
     for py in 0..4 {
         for px in 0..4 {
             let got = png_vir_nd.pixels[py * 4 + px];
@@ -867,7 +1080,7 @@ fn encode_single_band_rows_with_scratch_png_modes_and_palette_transparency() {
                 assert_eq!(got, 0);
             } else {
                 let v = (py * 60 + px * 10) as u8;
-                assert_eq!(got, nodata_index(v, merged));
+                assert_eq!(got, pal.index(v));
             }
         }
     }
@@ -898,9 +1111,18 @@ fn encode_single_band_rows_with_scratch_raw_rgba_rescale_edges_and_raw_formats()
         },
     );
     let lut = ColormapName::Viridis.lut();
-    assert_eq!(&rgba_clean[0..4], &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]);
-    assert_eq!(&rgba_clean[4..8], &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]);
-    assert_eq!(&rgba_clean[12..16], &[lut.rgb[255][0], lut.rgb[255][1], lut.rgb[255][2], 255]);
+    assert_eq!(
+        &rgba_clean[0..4],
+        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
+    );
+    assert_eq!(
+        &rgba_clean[4..8],
+        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
+    );
+    assert_eq!(
+        &rgba_clean[12..16],
+        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255]
+    );
 
     // Reversed rescale (min > max) + CLEAN=false NaN -> [0,0,0,0]
     let style_rev = SingleBandStyle::default()
@@ -1001,11 +1223,21 @@ fn encode_single_band_rows_with_scratch_raw_rgba_rescale_edges_and_raw_formats()
             &mut row_buf,
             |py, row| {
                 for px in 0..8 {
-                    row[px] = if px == 0 { f32::NAN } else { (py * 8 + px) as f32 * 4.0 };
+                    row[px] = if px == 0 {
+                        f32::NAN
+                    } else {
+                        (py * 8 + px) as f32 * 4.0
+                    };
                 }
             },
         );
-        assert!(j.len() > 4 && j[0] == 0xFF && j[1] == 0xD8 && j[j.len() - 2] == 0xFF && j[j.len() - 1] == 0xD9);
+        assert!(
+            j.len() > 4
+                && j[0] == 0xFF
+                && j[1] == 0xD8
+                && j[j.len() - 2] == 0xFF
+                && j[j.len() - 1] == 0xD9
+        );
     }
 }
 
@@ -1022,7 +1254,11 @@ fn render_single_band_all_nodata_returns_empty_tile() {
     assert!(src.all_nodata());
 
     let plan = sep_plan::<8>(|i| i as f32, |i| i as f32, (0, 7, 0, 7), true);
-    for fmt in [OutputFormat::RawF32, OutputFormat::RawRgba, OutputFormat::Png] {
+    for fmt in [
+        OutputFormat::RawF32,
+        OutputFormat::RawRgba,
+        OutputFormat::Png,
+    ] {
         let style = SingleBandStyle::default().format(fmt);
         let got = render_single_band(&plan, &src, &style);
         let want = empty_tile_bytes(8, fmt, 1);
@@ -1060,14 +1296,19 @@ fn render_single_band_complex_dispatches_to_amplitude() {
     let vals = bytes_to_f32s(&render_single_band(&plan, &src, &style));
     for (i, &v) in vals.iter().enumerate() {
         let expected = if i % 2 == 0 { 5.0 } else { 13.0 };
-        assert!((v - expected).abs() < 1e-5, "complex amplitude[{i}]: got {v}, want {expected}");
+        assert!(
+            (v - expected).abs() < 1e-5,
+            "complex amplitude[{i}]: got {v}, want {expected}"
+        );
     }
 }
 
 #[test]
 fn render_single_band_widened_separable_and_non_separable_downsampling() {
     // 32x32 linear gradient downsampled 4x to 8x8 triggers plan_separable_conv_scale -> Some.
-    let blk = f32_band(32, 32, true, |c, r| (c as f32) * 2.0 + (r as f32) * 3.0 + 10.0);
+    let blk = f32_band(32, 32, true, |c, r| {
+        (c as f32) * 2.0 + (r as f32) * 3.0 + 10.0
+    });
     let blocks = [Some(&blk)];
     let src = BandSource::new(32, 32, 32, 32, 0, 0, 1, 1, &blocks);
 
@@ -1076,7 +1317,11 @@ fn render_single_band_widened_separable_and_non_separable_downsampling() {
     let plan_sep = sep_plan::<8>(u_fn, v_fn, (0, 31, 0, 31), true);
     let plan_exact = exact_plan::<8>(|px, py| (u_fn(px), v_fn(py)), (0, 31, 0, 31), true);
 
-    for mode in [ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::Lanczos] {
+    for mode in [
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::Lanczos,
+    ] {
         assert!(
             plan_separable_conv_scale(&plan_sep, mode).is_some(),
             "expected widened path for {mode:?}"
@@ -1099,13 +1344,11 @@ fn render_single_band_widened_separable_and_non_separable_downsampling() {
 #[test]
 fn render_single_band_unwidened_cubic_and_footprint_resample_modes() {
     // 8x8 source arranged in 2x2 tiles of [10, 20; 30, 40]
-    let blk = f32_band(8, 8, true, |c, r| {
-        match (c % 2, r % 2) {
-            (0, 0) => 10.0,
-            (1, 0) => 20.0,
-            (0, 1) => 30.0,
-            _ => 40.0,
-        }
+    let blk = f32_band(8, 8, true, |c, r| match (c % 2, r % 2) {
+        (0, 0) => 10.0,
+        (1, 0) => 20.0,
+        (0, 1) => 30.0,
+        _ => 40.0,
     });
     let blocks = [Some(&blk)];
     let src = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &blocks);
@@ -1124,7 +1367,10 @@ fn render_single_band_unwidened_cubic_and_footprint_resample_modes() {
         (ResampleMode::Max, 40.0),
         (ResampleMode::Sum, 100.0),
         (ResampleMode::Med, 25.0),
-        (ResampleMode::Rms, ((100.0 + 400.0 + 900.0 + 1600.0) / 4.0f32).sqrt()),
+        (
+            ResampleMode::Rms,
+            ((100.0 + 400.0 + 900.0 + 1600.0) / 4.0f32).sqrt(),
+        ),
     ] {
         let style = SingleBandStyle::default()
             .resample(mode)
@@ -1142,8 +1388,17 @@ fn render_single_band_unwidened_cubic_and_footprint_resample_modes() {
     let const_blk = f32_band(8, 8, true, |_, _| 42.5);
     let const_blocks = [Some(&const_blk)];
     let const_src = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &const_blocks);
-    let plan_1x = sep_plan::<4>(|i| 2.25 + (i as f32) * 0.5, |i| 2.25 + (i as f32) * 0.5, (2, 4, 2, 4), true);
-    for mode in [ResampleMode::Cubic, ResampleMode::CubicSpline, ResampleMode::Gauss] {
+    let plan_1x = sep_plan::<4>(
+        |i| 2.25 + (i as f32) * 0.5,
+        |i| 2.25 + (i as f32) * 0.5,
+        (2, 4, 2, 4),
+        true,
+    );
+    for mode in [
+        ResampleMode::Cubic,
+        ResampleMode::CubicSpline,
+        ResampleMode::Gauss,
+    ] {
         let style = SingleBandStyle::default()
             .resample(mode)
             .format(OutputFormat::RawF32);
@@ -1168,7 +1423,12 @@ fn render_single_specialized_non_separable_falls_back_to_generic() {
 
     // Mildly rotated Exact2D plan (non-separable)
     let plan = exact_plan::<8>(
-        |px, py| (2.0 + px as f32 * 0.9 + py as f32 * 0.15, 2.0 + py as f32 * 0.9 - px as f32 * 0.1),
+        |px, py| {
+            (
+                2.0 + px as f32 * 0.9 + py as f32 * 0.15,
+                2.0 + py as f32 * 0.9 - px as f32 * 0.1,
+            )
+        },
         (1, 11, 1, 11),
         true,
     );
@@ -1197,15 +1457,16 @@ fn sample_single_band_into_matches_raw_f32_and_exact_integer_grid_bilinear() {
         (0, 14, 0, 6),
         true,
     );
-    let plan_edge_exact = sep_plan::<16>(
-        |i| i as f32,
-        |i| (i / 2) as f32,
-        (0, 15, 0, 7),
-        false,
-    );
-    let b_rgb0 = rgb_ch_band(8, 8, 1, None, |c, r| [c as u8, (r * 8 + c) as u8 * 3, r as u8]);
-    let b_rgb1 = rgb_ch_band(8, 8, 1, None, |c, r| [c as u8, ((r * 8 + c) as u8).wrapping_mul(5), r as u8]);
-    let b_rgb_nd1 = rgb_ch_band(8, 8, 1, Some(15), |c, r| [0, ((r * 8 + c) as u8).wrapping_mul(5), 0]);
+    let plan_edge_exact = sep_plan::<16>(|i| i as f32, |i| (i / 2) as f32, (0, 15, 0, 7), false);
+    let b_rgb0 = rgb_ch_band(8, 8, 1, None, |c, r| {
+        [c as u8, (r * 8 + c) as u8 * 3, r as u8]
+    });
+    let b_rgb1 = rgb_ch_band(8, 8, 1, None, |c, r| {
+        [c as u8, ((r * 8 + c) as u8).wrapping_mul(5), r as u8]
+    });
+    let b_rgb_nd1 = rgb_ch_band(8, 8, 1, Some(15), |c, r| {
+        [0, ((r * 8 + c) as u8).wrapping_mul(5), 0]
+    });
     let b_f32_0 = f32_band(8, 8, true, |c, r| (r * 8 + c) as f32 * 1.5);
     let b_f32_1 = f32_band(8, 8, true, |c, r| (r * 8 + c + 64) as f32 * 1.5);
     let b_u16_0 = u16_band(8, 8, None, |c, r| (r * 8 + c) as u16 * 7);
@@ -1216,10 +1477,18 @@ fn sample_single_band_into_matches_raw_f32_and_exact_integer_grid_bilinear() {
         .format(OutputFormat::RawF32);
     for (label, blocks, sc) in [
         ("rgb_clean", [Some(&b_rgb0), Some(&b_rgb1)], None),
-        ("rgb_scaled", [Some(&b_rgb0), Some(&b_rgb1)], Some((0.5f32, 3.0f32))),
+        (
+            "rgb_scaled",
+            [Some(&b_rgb0), Some(&b_rgb1)],
+            Some((0.5f32, 3.0f32)),
+        ),
         ("rgb_nodata", [Some(&b_rgb0), Some(&b_rgb_nd1)], None),
         ("f32_clean", [Some(&b_f32_0), Some(&b_f32_1)], None),
-        ("u16_clean", [Some(&b_u16_0), Some(&b_u16_1)], Some((0.25, -1.0))),
+        (
+            "u16_clean",
+            [Some(&b_u16_0), Some(&b_u16_1)],
+            Some((0.25, -1.0)),
+        ),
     ] {
         let mut src = BandSource::new(16, 8, 8, 8, 0, 0, 2, 1, &blocks);
         if let Some((s, o)) = sc {
@@ -1278,10 +1547,28 @@ fn sample_single_band_into_matches_raw_f32_and_exact_integer_grid_bilinear() {
         (0, 14, 0, 6),
         true,
     );
-    let b_r0 = rgb_ch_band(8, 8, 0, None, |c, r| [(r * 8 + c) as u8 * 3, (c * 17) as u8, (r * 23) as u8]);
-    let b_r1 = rgb_ch_band(8, 8, 0, None, |c, r| [((r * 8 + c) as u8).wrapping_mul(5), (c * 19) as u8, (r * 29) as u8]);
-    let BandData::RgbU8Channel { rgb: ref shared0, .. } = b_r0.data else { unreachable!() };
-    let BandData::RgbU8Channel { rgb: ref shared1, .. } = b_r1.data else { unreachable!() };
+    let b_r0 = rgb_ch_band(8, 8, 0, None, |c, r| {
+        [(r * 8 + c) as u8 * 3, (c * 17) as u8, (r * 23) as u8]
+    });
+    let b_r1 = rgb_ch_band(8, 8, 0, None, |c, r| {
+        [
+            ((r * 8 + c) as u8).wrapping_mul(5),
+            (c * 19) as u8,
+            (r * 29) as u8,
+        ]
+    });
+    let BandData::RgbU8Channel {
+        rgb: ref shared0, ..
+    } = b_r0.data
+    else {
+        unreachable!()
+    };
+    let BandData::RgbU8Channel {
+        rgb: ref shared1, ..
+    } = b_r1.data
+    else {
+        unreachable!()
+    };
     let mk_ch = |rgb: &Arc<[u8]>, ch: u8| DecodedBand {
         width: 8,
         height: 8,
@@ -1303,7 +1590,12 @@ fn sample_single_band_into_matches_raw_f32_and_exact_integer_grid_bilinear() {
         BandSource::new(16, 8, 8, 8, 0, 0, 2, 1, &blks_b),
     ];
     let mut fused_rgb = [0.0f32; 3 * 16 * 16];
-    sample_bands_into::<16>(&plan_rgb_frac, &srcs_rgb, ResampleMode::Bilinear, &mut fused_rgb);
+    sample_bands_into::<16>(
+        &plan_rgb_frac,
+        &srcs_rgb,
+        ResampleMode::Bilinear,
+        &mut fused_rgb,
+    );
     for (ch, src_ch) in srcs_rgb.iter().enumerate() {
         let mut single = [0.0f32; 16 * 16];
         sample_single_band_into::<16>(&plan_rgb_frac, src_ch, ResampleMode::Bilinear, &mut single);
@@ -1333,7 +1625,12 @@ fn sample_single_band_into_matches_raw_f32_and_exact_integer_grid_bilinear() {
         (1, 1) => [5, 5, 5],
         _ => [0, 0, 0],
     });
-    let BandData::RgbU8Channel { rgb: ref rgb_half, .. } = b_half.data else { unreachable!() };
+    let BandData::RgbU8Channel {
+        rgb: ref rgb_half, ..
+    } = b_half.data
+    else {
+        unreachable!()
+    };
     let b_half_g = mk_ch_wh(rgb_half, 4, 4, 1);
     let b_half_b = mk_ch_wh(rgb_half, 4, 4, 2);
     let (hr, hg, hb) = ([Some(&b_half)], [Some(&b_half_g)], [Some(&b_half_b)]);
@@ -1344,7 +1641,12 @@ fn sample_single_band_into_matches_raw_f32_and_exact_integer_grid_bilinear() {
     ];
     let plan_half = sep_plan::<2>(|_| 0.1f32, |_| 0.1f32, (0, 1, 0, 1), true);
     let mut out_half = [0.0f32; 12];
-    sample_bands_into::<2>(&plan_half, &srcs_half, ResampleMode::Bilinear, &mut out_half);
+    sample_bands_into::<2>(
+        &plan_half,
+        &srcs_half,
+        ResampleMode::Bilinear,
+        &mut out_half,
+    );
     assert_eq!(out_half[0], 9.5f32);
 
     // 5. Non-square tile grids (`2x1` with `gy >= grid_h` and `1x2` with `gy = 1`) must never
@@ -1362,12 +1664,21 @@ fn sample_single_band_into_matches_raw_f32_and_exact_integer_grid_bilinear() {
         false,
     );
     let mut out_2x1 = [0.0f32; 3 * 64];
-    sample_bands_into::<8>(&plan_2x1_oob_y, &srcs_2x1, ResampleMode::Bilinear, &mut out_2x1);
+    sample_bands_into::<8>(
+        &plan_2x1_oob_y,
+        &srcs_2x1,
+        ResampleMode::Bilinear,
+        &mut out_2x1,
+    );
     for (ch, src_ch) in srcs_2x1.iter().enumerate() {
         let mut want = [0.0f32; 64];
         sample_single_band_into::<8>(&plan_2x1_oob_y, src_ch, ResampleMode::Bilinear, &mut want);
         for i in 0..64 {
-            assert_eq!(out_2x1[ch * 64 + i].to_bits(), want[i].to_bits(), "2x1 ch={ch} i={i}");
+            assert_eq!(
+                out_2x1[ch * 64 + i].to_bits(),
+                want[i].to_bits(),
+                "2x1 ch={ch} i={i}"
+            );
         }
     }
 
@@ -1390,7 +1701,11 @@ fn sample_single_band_into_matches_raw_f32_and_exact_integer_grid_bilinear() {
         let mut want = [0.0f32; 64];
         sample_single_band_into::<8>(&plan_1x2, src_ch, ResampleMode::Bilinear, &mut want);
         for i in 0..64 {
-            assert_eq!(out_1x2[ch * 64 + i].to_bits(), want[i].to_bits(), "1x2 ch={ch} i={i}");
+            assert_eq!(
+                out_1x2[ch * 64 + i].to_bits(),
+                want[i].to_bits(),
+                "1x2 ch={ch} i={i}"
+            );
         }
     }
 }
@@ -1420,16 +1735,23 @@ fn bilinear_preserves_negative_zero_bits_and_handles_i32_max_saturated_coords() 
         Some(&neg_zero_band),
     ];
     let src_2x2 = BandSource::new(16, 16, 8, 8, 0, 0, 2, 2, &blks_2x2);
-    let exact_int_plan =
-        sep_plan::<4>(|i| (6 + i) as f32, |i| (6 + i) as f32, (6, 9, 6, 9), true);
+    let exact_int_plan = sep_plan::<4>(|i| (6 + i) as f32, |i| (6 + i) as f32, (6, 9, 6, 9), true);
     let mut out = [0.0f32; 16];
     sample_single_band_into::<4>(&exact_int_plan, &src_2x2, ResampleMode::Bilinear, &mut out);
     for (idx, &val) in out.iter().enumerate() {
         let u = (6 + (idx % 4)) as f32;
         let v = (6 + (idx / 4)) as f32;
         let want = sample_bilinear_outlined::<true>(&src_2x2, u, v);
-        assert_eq!(val.to_bits(), want.to_bits(), "expected -0.0 bit-identity at idx={idx}");
-        assert_eq!(val.to_bits(), (-0.0f32).to_bits(), "expected -0.0 at idx={idx}");
+        assert_eq!(
+            val.to_bits(),
+            want.to_bits(),
+            "expected -0.0 bit-identity at idx={idx}"
+        );
+        assert_eq!(
+            val.to_bits(),
+            (-0.0f32).to_bits(),
+            "expected -0.0 at idx={idx}"
+        );
     }
 
     let blks = [Some(&neg_zero_band)];
@@ -1438,7 +1760,13 @@ fn bilinear_preserves_negative_zero_bits_and_handles_i32_max_saturated_coords() 
     // 2. Finite extreme out-of-bounds coordinates (`2^31`, `-2^31`) that saturate `as i32` to
     //    `i32::MAX` / `i32::MIN` must not overflow `x0 + 1` / `y0 + 1` in debug builds.
     let extreme_plan = sep_plan::<4>(
-        |i| if i % 2 == 0 { 2_147_483_648.0f32 } else { -2_147_483_648.0f32 },
+        |i| {
+            if i % 2 == 0 {
+                2_147_483_648.0f32
+            } else {
+                -2_147_483_648.0f32
+            }
+        },
         |i| if i < 2 { 2_147_483_648.0f32 } else { 1.5f32 },
         (0, 7, 0, 7),
         false,
@@ -1459,15 +1787,26 @@ fn bilinear_preserves_negative_zero_bits_and_handles_i32_max_saturated_coords() 
         BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r2),
     ];
     let mut rgb_out = [0.0f32; 3 * 16];
-    sample_bands_into::<4>(&extreme_plan, &rgb_srcs, ResampleMode::Bilinear, &mut rgb_out);
+    sample_bands_into::<4>(
+        &extreme_plan,
+        &rgb_srcs,
+        ResampleMode::Bilinear,
+        &mut rgb_out,
+    );
     assert!(rgb_out.iter().all(|v| v.is_nan()));
 
     // 3. Mixed per-band cleanliness (band 0 clean `-0.0f32`, band 1 clean finite ramp, band 2 dirty
     //    with NaN) must preserve per-band cleanliness (`-0.0` sign bits and `f64` clean lerp
     //    rounding on clean bands 0..1) bit-for-bit identically to `sample_single_band_into`.
-    let clean_ramp = f32_band(8, 8, true, |x, y| (x as f32) * 0.37 + (y as f32) * 1.13 + 0.1);
+    let clean_ramp = f32_band(8, 8, true, |x, y| {
+        (x as f32) * 0.37 + (y as f32) * 1.13 + 0.1
+    });
     let dirty_nan = f32_band(8, 8, false, |x, y| {
-        if (x + y) % 3 == 0 { f32::NAN } else { (x + y) as f32 }
+        if (x + y) % 3 == 0 {
+            f32::NAN
+        } else {
+            (x + y) as f32
+        }
     });
     let r_b0 = [Some(&neg_zero_band)];
     let r_b1 = [Some(&clean_ramp)];
@@ -1479,7 +1818,12 @@ fn bilinear_preserves_negative_zero_bits_and_handles_i32_max_saturated_coords() 
     ];
     for plan in [
         exact_int_plan,
-        sep_plan::<4>(|i| 0.3 + (i as f32) * 1.4, |i| 0.7 + (i as f32) * 1.2, (0, 6, 0, 6), true),
+        sep_plan::<4>(
+            |i| 0.3 + (i as f32) * 1.4,
+            |i| 0.7 + (i as f32) * 1.2,
+            (0, 6, 0, 6),
+            true,
+        ),
     ] {
         // Re-clamp `exact_int_plan` coordinates inside `8x8` for the `1x1` grid test.
         let p = if plan.src_pixel_bounds().1 >= 8 {

@@ -122,7 +122,10 @@ async fn s3_auto_discovers_and_caches_bucket_region_on_307() {
         let auth = req.header("authorization").unwrap_or("");
         if auth.contains("/us-east-1/s3/aws4_request") {
             return MockResponse::status(307, [])
-                .header("location", "https://region-307-test-bucket.s3.ap-northeast-1.amazonaws.com/scene.tif")
+                .header(
+                    "location",
+                    "https://region-307-test-bucket.s3.ap-northeast-1.amazonaws.com/scene.tif",
+                )
                 .header("x-amz-bucket-region", "ap-northeast-1");
         }
         assert!(
@@ -263,7 +266,10 @@ enum FirstAttempt {
 }
 
 /// Raw TCP mock: the first request is broken per `fault`, every later one gets a clean `206`.
-async fn spawn_flaky_server(fault: FirstAttempt, payload: &'static [u8]) -> (String, Arc<AtomicUsize>) {
+async fn spawn_flaky_server(
+    fault: FirstAttempt,
+    payload: &'static [u8],
+) -> (String, Arc<AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -327,7 +333,8 @@ fn anon_cfg(endpoint: String) -> S3Config {
 
 #[tokio::test]
 async fn s3_retries_connection_reset_mid_body() {
-    let (endpoint, calls) = spawn_flaky_server(FirstAttempt::ResetMidBody, b"0123456789ABCDEF").await;
+    let (endpoint, calls) =
+        spawn_flaky_server(FirstAttempt::ResetMidBody, b"0123456789ABCDEF").await;
     let src = CogSource::open_remote(
         "s3://flaky-bucket/reset.tif",
         reqwest::Client::new(),
@@ -380,7 +387,8 @@ async fn s3_read_timeout_turns_a_stalled_body_into_a_retry() {
 
 #[tokio::test]
 async fn http_retries_connection_reset_mid_body() {
-    let (endpoint, calls) = spawn_flaky_server(FirstAttempt::ResetMidBody, b"0123456789ABCDEF").await;
+    let (endpoint, calls) =
+        spawn_flaky_server(FirstAttempt::ResetMidBody, b"0123456789ABCDEF").await;
     let src = CogSource::open_remote(
         &format!("{endpoint}/plain/reset.tif"),
         reqwest::Client::new(),
@@ -408,7 +416,10 @@ async fn s3_gives_up_after_max_retries_on_persistent_transport_errors() {
     let src = CogSource::open_remote(
         "s3://flaky-bucket/gone.tif",
         reqwest::Client::new(),
-        Some(S3Config { max_retries: 1, ..anon_cfg(format!("http://{addr}")) }),
+        Some(S3Config {
+            max_retries: 1,
+            ..anon_cfg(format!("http://{addr}"))
+        }),
         Arc::new(IoMetrics::default()),
     )
     .unwrap();
@@ -424,7 +435,9 @@ async fn s3_list_region_redirect_succeeds_with_zero_max_retries() {
     let c = calls.clone();
 
     let srv = MockHttpServer::spawn(move |req| {
-        auths.lock().push(req.header("authorization").unwrap_or("").to_string());
+        auths
+            .lock()
+            .push(req.header("authorization").unwrap_or("").to_string());
         if c.fetch_add(1, Ordering::SeqCst) == 0 {
             MockResponse::status(301, []).header("x-amz-bucket-region", "eu-west-1")
         } else {
@@ -460,7 +473,9 @@ async fn s3_list_region_redirect_succeeds_with_zero_max_retries() {
     };
     let keys = cogzilla_io::s3::list_s3_prefix(&ctx, "redirect-zero-retry-bucket", "prefix/", 10)
         .await
-        .expect("region redirect with max_retries=0 must succeed instead of hitting unreachable!()");
+        .expect(
+            "region redirect with max_retries=0 must succeed instead of hitting unreachable!()",
+        );
     assert_eq!(keys, vec!["prefix/a.tif".to_string()]);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let auths = seen_auths.lock();
@@ -474,7 +489,11 @@ async fn s3_list_repeated_region_redirect_returns_http_error_instead_of_panickin
     let c = calls.clone();
 
     let srv = MockHttpServer::spawn(move |_| {
-        let next_region = if c.fetch_add(1, Ordering::SeqCst) == 0 { "eu-west-1" } else { "ap-south-1" };
+        let next_region = if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            "eu-west-1"
+        } else {
+            "ap-south-1"
+        };
         MockResponse::status(301, []).header("x-amz-bucket-region", next_region)
     })
     .await;
@@ -514,7 +533,9 @@ async fn s3_list_503_then_region_redirect_then_200_reuses_confirmed_region_and_r
     let c = calls.clone();
 
     let srv = MockHttpServer::spawn(move |req| {
-        auths.lock().push(req.header("authorization").unwrap_or("").to_string());
+        auths
+            .lock()
+            .push(req.header("authorization").unwrap_or("").to_string());
         match c.fetch_add(1, Ordering::SeqCst) {
             0 => MockResponse::status(503, []),
             1 => MockResponse::status(400, []).header("x-amz-bucket-region", "eu-central-1"),
@@ -554,7 +575,11 @@ async fn s3_list_503_then_region_redirect_then_200_reuses_confirmed_region_and_r
         .expect("503 -> 400+region -> 200 must succeed with max_retries=1");
     assert_eq!(keys, vec!["p/x.tif".to_string()]);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    assert_eq!(limiter.in_flight(), 0, "no permits leaked after retry+redirect");
+    assert_eq!(
+        limiter.in_flight(),
+        0,
+        "no permits leaked after retry+redirect"
+    );
 
     let keys2 = cogzilla_io::s3::list_s3_prefix(&ctx, "retry-then-redirect-bucket", "p/", 10)
         .await

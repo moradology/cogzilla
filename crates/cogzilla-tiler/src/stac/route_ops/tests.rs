@@ -125,7 +125,7 @@ async fn choose_stac_preview_plan_explicit_dst_crs_and_dims() {
 
     // Without explicit_dims: invokes resolve_dst_dims with reprojected bbox.
     let called = AtomicBool::new(false);
-    let dst = (CrsModel::Epsg3857, 3857u16);
+    let dst = (CrsModel::WEB_MERCATOR, 3857u16);
     let plan = choose_stac_preview_plan(
         &ctx,
         &assets,
@@ -142,7 +142,7 @@ async fn choose_stac_preview_plan_explicit_dst_crs_and_dims() {
         &ortho,
         |crs, dst_bbox| {
             called.store(true, Ordering::SeqCst);
-            assert!(matches!(crs, CrsModel::Epsg3857));
+            assert_eq!(*crs, CrsModel::WEB_MERCATOR);
             assert!(dst_bbox[0] < -1_000_000.0 && dst_bbox[2] > dst_bbox[0]);
             (128, 96)
         },
@@ -230,7 +230,7 @@ async fn choose_stac_preview_plan_multi_epoch_projected_geographic_and_same_grid
     assert!(plan_union.use_primary_resample);
     assert!(plan_union.use_default_ortho);
     assert_eq!(plan_union.out_epsg, 3857);
-    assert!(matches!(plan_union.dst_crs, CrsModel::Epsg3857));
+    assert!(matches!(plan_union.dst_crs, CrsModel::WEB_MERCATOR));
     assert_eq!(plan_union.render_bbox, plan_union.out_bbox);
     assert!(plan_union.out_w > 0 && plan_union.out_h > 0);
 
@@ -258,7 +258,7 @@ async fn choose_stac_preview_plan_multi_epoch_projected_geographic_and_same_grid
     assert!(plan_mismatch.use_primary_resample);
     assert!(plan_mismatch.use_default_ortho);
     assert_eq!(plan_mismatch.out_epsg, 4326);
-    assert!(matches!(plan_mismatch.dst_crs, CrsModel::Geographic));
+    assert!(matches!(plan_mismatch.dst_crs, CrsModel::WGS84));
     assert_eq!(plan_mismatch.out_w, 100);
 
     // Multi-epoch with identical COG grids and Intersection skips the multi-epoch branch
@@ -320,7 +320,7 @@ async fn choose_stac_preview_plan_geotiff_missing_epsg_and_rpc() {
     assert!(!plan_no_epsg.native_preview);
     assert!(plan_no_epsg.use_primary_resample);
     assert_eq!(plan_no_epsg.out_epsg, 4326);
-    assert!(matches!(plan_no_epsg.dst_crs, CrsModel::Geographic));
+    assert!(matches!(plan_no_epsg.dst_crs, CrsModel::WGS84));
     assert_eq!(plan_no_epsg.render_bbox, bbox);
     assert_eq!(plan_no_epsg.out_bbox, bbox);
 
@@ -512,7 +512,7 @@ async fn check_stac_tile_bounds_native_in_and_out_of_bounds() {
         &[1],
         EpochFootprintMode::Intersection,
         "WebMercatorQuad",
-        TileCoord { z: 1, x: 1, y: 0 },
+        TileCoord::new(1, 1, 0),
         0.0,
         256,
         &ortho,
@@ -528,7 +528,7 @@ async fn check_stac_tile_bounds_native_in_and_out_of_bounds() {
         &[1],
         EpochFootprintMode::Intersection,
         "WebMercatorQuad",
-        TileCoord { z: 1, x: 0, y: 1 },
+        TileCoord::new(1, 0, 1),
         0.0,
         256,
         &ortho,
@@ -562,7 +562,7 @@ async fn check_stac_tile_bounds_native_non_cog_tms_and_matrix_validation() {
         &[1],
         EpochFootprintMode::Intersection,
         "NonExistentTMS",
-        TileCoord { z: 1, x: 0, y: 0 },
+        TileCoord::new(1, 0, 0),
         0.0,
         256,
         &ortho,
@@ -582,7 +582,7 @@ async fn check_stac_tile_bounds_native_non_cog_tms_and_matrix_validation() {
         &[1],
         EpochFootprintMode::Intersection,
         "WebMercatorQuad",
-        TileCoord { z: 1, x: 99, y: 0 },
+        TileCoord::new(1, 99, 0),
         0.0,
         256,
         &ortho,
@@ -623,7 +623,7 @@ async fn check_stac_tile_bounds_native_multi_epoch_union_vs_intersection() {
         &[1, 2],
         EpochFootprintMode::Union,
         "WebMercatorQuad",
-        TileCoord { z: 1, x: 0, y: 0 },
+        TileCoord::new(1, 0, 0),
         0.0,
         256,
         &ortho,
@@ -638,7 +638,7 @@ async fn check_stac_tile_bounds_native_multi_epoch_union_vs_intersection() {
         &[1, 2],
         EpochFootprintMode::Intersection,
         "WebMercatorQuad",
-        TileCoord { z: 1, x: 0, y: 0 },
+        TileCoord::new(1, 0, 0),
         0.0,
         256,
         &ortho,
@@ -655,7 +655,7 @@ async fn check_stac_tile_bounds_native_multi_epoch_union_vs_intersection() {
         &[1, 2],
         EpochFootprintMode::Intersection,
         "WebMercatorQuad",
-        TileCoord { z: 1, x: 1, y: 0 },
+        TileCoord::new(1, 1, 0),
         0.0,
         256,
         &ortho,

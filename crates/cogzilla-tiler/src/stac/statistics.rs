@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use cogzilla_io::{CogStore, OpenedCog};
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_proj::CrsModel;
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::Value;
@@ -216,7 +216,8 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
             (Some(compiled), hist)
         } else if route != StatsRoute::Asset && !spatial && (q.algorithm.is_some() || grid.is_some()) {
             let opts = build_stats_options_with_bands(q, true, default_band_count(&assets), Some(reads_type(&assets)))?;
-            if grid.is_some() { (Some(opts.expressions.unwrap_or_default()), opts.hist_dtype) } else { (opts.expressions, None) }
+            let wrapped = opts.expressions.as_deref().map(crate::ExprProgram::wrap_all);
+            if grid.is_some() { (Some(wrapped.unwrap_or_default()), opts.hist_dtype) } else { (wrapped, None) }
         } else {
             (None, None)
         };
@@ -263,7 +264,7 @@ impl<Q: StatsQuery> ResolvedStatsInput<Q> {
                 let i = style.as_ref().map_or(0, |b| target_grid_asset_index(self.assets.len(), b));
                 let (_, w, h, bbox, _, _, _) = self.assets[i].crs_and_bounds_with_ortho(ctx, &ortho)?;
                 let (w, h) = preview_scaled_dims(w, h, s.max_size, q.width, q.height);
-                (CrsModel::Geographic, bbox, w, h)
+                (CrsModel::WGS84, bbox, w, h)
             }
         };
         let alg = q.algorithm.unwrap_or("algorithm");

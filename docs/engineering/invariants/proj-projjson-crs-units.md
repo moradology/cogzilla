@@ -6,7 +6,7 @@ crates:
   - cogzilla-zarr
   - cogzilla-tiler
 paths:
-  - crates/cogzilla-proj/src/projjson.rs
+  - crates/cogzilla-proj/src/lib.rs
   - crates/cogzilla-zarr/src/crs.rs
   - crates/cogzilla-tiler/src/zonal_ext/stream.rs
   - crates/cogzilla-tiler/src/zonal_ext/stream/tests.rs
@@ -21,7 +21,7 @@ Both Zarr (`cogzilla-zarr`) and GeoParquet zonal streaming (`cogzilla-tiler`) va
 
 ## Invariants
 
-1. **Single PROJJSON extractor across all callers:** Always extract `DeclaredCrsParams` via `cogzilla_proj::extract_params_from_projjson` in [crates/cogzilla-proj/src/projjson.rs](../../../crates/cogzilla-proj/src/projjson.rs)—never add a separate PROJJSON parser in `cogzilla-zarr` or `cogzilla-tiler`.
+1. **Single PROJJSON extractor across all callers:** Always extract `DeclaredCrsParams` via `cogzilla_proj::extract_params_from_projjson` in [crates/cogzilla-proj/src/lib.rs](../../../crates/cogzilla-proj/src/lib.rs)—never add a separate PROJJSON parser in `cogzilla-zarr` or `cogzilla-tiler`.
 2. **Normalize linear and angular units before CRS comparison (#2589):** Convert linear parameters (such as false easting/northing in US survey feet on EPSG:2230) to metres via `projjson_unit_to_metres` and angular parameters to degrees via `projjson_unit_to_degrees` before comparing against an EPSG `CrsModel`. Identical raw numeric values mislabelled as metres must still fail validation.
 3. **Distinguish omitted GeoParquet CRS from explicit `"crs": null`:** An omitted GeoParquet CRS (`GeoCrsState::DefaultCrs84`) resolves to WGS84 (`None`), whereas explicit `"crs": null` (`GeoCrsState::Unknown`) must return `TilerError::BadRequest` unless the caller provides an explicit `coord_crs` override.
 

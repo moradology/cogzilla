@@ -1,13 +1,13 @@
 //! Float (`RawF32` / `Npy`) and visual (`PNG` / `WebP` / `JPEG` / `RawRgba`) encoders for
 //! multi-asset rendering, preserving TiTiler's `MapAfterFormula` (`color_formula` before colormap),
-//! `255.0 / (hi - lo)` `CustomColormap::lookup`, and `wrap_raw_f32_as_npy_with_mask`.
+//! `255.0 / (hi - lo)` `CustomColormapLookup::lookup`, and `wrap_raw_f32_as_npy_with_mask`.
 
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_codec::AlignedF32Slab;
 use crate::shims::ExprProgram;
-use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat};
+use cogzilla_kernel::{ColorFormula, CustomColormapLookup, OutputFormat};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -329,7 +329,7 @@ pub(super) struct VisualEncodeParams<'a> {
     pub w: usize,
     pub h: usize,
     pub format: OutputFormat,
-    pub custom_lut: Option<&'a CustomColormap>,
+    pub custom_lut: Option<&'a CustomColormapLookup>,
     pub color_formula: Option<&'a ColorFormula>,
     pub return_mask: bool,
 }
@@ -557,7 +557,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
     if !formula_applied
         && let Some(cf) = color_formula
     {
-        cf.apply_buffer_in_place(&mut rgba, 4);
+        cf.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
         if let Some(fill) = bands.terrain_nodata_fill() {
             crate::encode::fill_clear_pixels(&mut rgba, fill);
         }

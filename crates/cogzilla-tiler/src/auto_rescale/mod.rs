@@ -16,7 +16,7 @@ use cogzilla_zarr::{
     read_strided_chunk_sample_with_nodata_and_probe,
 };
 #[cfg(feature = "zarr")]
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 
 #[cfg(feature = "zarr")]
 use crate::algorithms::{AlgorithmId, lookup_algorithm};

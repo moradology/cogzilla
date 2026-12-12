@@ -17,7 +17,7 @@ use cogzilla_pmtiles::{
     PmTilesMetadata, SPECULATIVE_OPEN_BYTES, TileLookupStep, TileType, lookup_tile_step,
     parse_directory, zxy_to_tile_id,
 };
-use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_proj::lonlat_deg_to_mercator;
 
 use super::cache::{
     CachedDecodedTile, OpenedPmTiles, PmTilesBackend, PmTilesFreshness, PmTilesRangeReader,

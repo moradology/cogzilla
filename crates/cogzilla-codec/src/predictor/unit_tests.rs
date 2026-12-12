@@ -30,22 +30,34 @@ fn validate_tile_buf_accepts_exact_oversized_and_zero_dims() {
 fn validate_tile_buf_rejects_short_and_overflowing_dims() {
     assert!(matches!(
         validate_tile_buf(23, 3, 2, 1, 4),
-        Err(CodecError::SizeMismatch { expected: 24, got: 23 })
+        Err(CodecError::SizeMismatch {
+            expected: 24,
+            got: 23
+        })
     ));
     // Overflow in w * bands_in_tile.
     assert!(matches!(
         validate_tile_buf(64, 2, 1, usize::MAX, 1),
-        Err(CodecError::SizeMismatch { expected: usize::MAX, got: 64 })
+        Err(CodecError::SizeMismatch {
+            expected: usize::MAX,
+            got: 64
+        })
     ));
     // Overflow in samples_per_row * bytes_per_sample.
     assert!(matches!(
         validate_tile_buf(64, 1, 1, (usize::MAX / 2) + 1, 2),
-        Err(CodecError::SizeMismatch { expected: usize::MAX, got: 64 })
+        Err(CodecError::SizeMismatch {
+            expected: usize::MAX,
+            got: 64
+        })
     ));
     // Overflow in row_bytes * h.
     assert!(matches!(
         validate_tile_buf(64, 1, 2, usize::MAX / 2, 2),
-        Err(CodecError::SizeMismatch { expected: usize::MAX, got: 64 })
+        Err(CodecError::SizeMismatch {
+            expected: usize::MAX,
+            got: 64
+        })
     ));
 }
 
@@ -156,7 +168,15 @@ fn check_complex_f32_and_f64_normalize_nodata_non_finite_and_track_amplitude() {
     assert!(an);
 
     // Non-matching imaginary component with re == nd is valid, not nodata.
-    let (re, im) = check_complex_f32(-9999.0, 1.0, Some(-9999.0), &mut av, &mut an, &mut mn, &mut mx);
+    let (re, im) = check_complex_f32(
+        -9999.0,
+        1.0,
+        Some(-9999.0),
+        &mut av,
+        &mut an,
+        &mut mn,
+        &mut mx,
+    );
     assert_eq!((re, im), (-9999.0, 1.0));
     assert!(mx > 9998.0);
 
@@ -177,156 +197,60 @@ fn check_complex_f32_and_f64_normalize_nodata_non_finite_and_track_amplitude() {
     let mut mn64 = f64::INFINITY;
     let mut mx64 = f64::NEG_INFINITY;
 
-    let (re, im) = check_complex_f64(-5.0, 12.0, Some(-9999.0), &mut av64, &mut an64, &mut mn64, &mut mx64);
+    let (re, im) = check_complex_f64(
+        -5.0,
+        12.0,
+        Some(-9999.0),
+        &mut av64,
+        &mut an64,
+        &mut mn64,
+        &mut mx64,
+    );
     assert_eq!((re, im), (-5.0, 12.0));
     assert!(av64 && !an64 && (mn64 - 13.0).abs() < 1e-12 && (mx64 - 13.0).abs() < 1e-12);
 
-    let (re, im) = check_complex_f64(-9999.0, 0.0, Some(-9999.0), &mut av64, &mut an64, &mut mn64, &mut mx64);
+    let (re, im) = check_complex_f64(
+        -9999.0,
+        0.0,
+        Some(-9999.0),
+        &mut av64,
+        &mut an64,
+        &mut mn64,
+        &mut mx64,
+    );
     assert!(re.is_nan() && im.is_nan() && an64);
 
-    let (re, im) = check_complex_f64(-9999.0, -9999.0, Some(-9999.0), &mut av64, &mut an64, &mut mn64, &mut mx64);
+    let (re, im) = check_complex_f64(
+        -9999.0,
+        -9999.0,
+        Some(-9999.0),
+        &mut av64,
+        &mut an64,
+        &mut mn64,
+        &mut mx64,
+    );
     assert!(re.is_nan() && im.is_nan());
 
-    let (re, im) = check_complex_f64(0.0, -9999.0, Some(-9999.0), &mut av64, &mut an64, &mut mn64, &mut mx64);
+    let (re, im) = check_complex_f64(
+        0.0,
+        -9999.0,
+        Some(-9999.0),
+        &mut av64,
+        &mut an64,
+        &mut mn64,
+        &mut mx64,
+    );
     assert_eq!((re, im), (0.0, -9999.0));
     assert!((mx64 - 9999.0).abs() < 1e-12);
 
-    let (re, im) = check_complex_f64(1.0, f64::INFINITY, None, &mut av64, &mut an64, &mut mn64, &mut mx64);
+    let (re, im) = check_complex_f64(
+        1.0,
+        f64::INFINITY,
+        None,
+        &mut av64,
+        &mut an64,
+        &mut mn64,
+        &mut mx64,
+    );
     assert!(re.is_nan() && im.is_nan());
-}
-
-#[test]
-fn prefix_sum_scalar_roundtrips_horizontal_diff_across_strides_and_wrapping() {
-    for stride in [1usize, 2, 3, 4, 5, 7, 8, 16] {
-        for len in [0usize, 1, 2, 3, 4, 5, 7, 15, 16, 17, 31, 32, 33, 48, 49, 64, 65] {
-            // `prefix_sum_scalar` stride-3 fast path expects len == 0 or len >= 3.
-            if stride == 3 && (len == 1 || len == 2) {
-                continue;
-            }
-            for pattern in 0..4u8 {
-                let orig: Vec<u8> = (0..len)
-                    .map(|i| match pattern {
-                        0 => 0xFF,
-                        1 => if i % 2 == 0 { 0x80 } else { 0x7F },
-                        2 => (i as u8).wrapping_mul(17).wrapping_add(1),
-                        _ => ((i.wrapping_mul(131) ^ (i >> 2) ^ 0xA5) & 0xFF) as u8,
-                    })
-                    .collect();
-                let mut diff = orig.clone();
-                for i in (stride..len).rev() {
-                    diff[i] = diff[i].wrapping_sub(diff[i - stride]);
-                }
-                prefix_sum_scalar(&mut diff, stride);
-                assert_eq!(diff, orig, "roundtrip mismatch stride={stride} len={len} pattern={pattern}");
-            }
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[test]
-fn prefix_sum_stride1_neon_matches_scalar_exhaustive_tails_and_wrapping() {
-    let mut lens: Vec<usize> = (0..=67).collect();
-    lens.extend([127, 128, 129, 255, 256, 257]);
-    for len in lens {
-        for pattern in 0..4u8 {
-            let input: Vec<u8> = (0..len)
-                .map(|i| match pattern {
-                    0 => 0xFF,
-                    1 => 0x01,
-                    2 => 0x80,
-                    _ => ((i.wrapping_mul(59) ^ (i >> 3) ^ 0xC3) & 0xFF) as u8,
-                })
-                .collect();
-            let mut expected = input.clone();
-            let mut got = input;
-            prefix_sum_scalar(&mut expected, 1);
-            // SAFETY: NEON is mandatory on `aarch64`; bounds are checked inside `prefix_sum_stride1_simd`.
-            unsafe { prefix_sum_stride1_simd(&mut got) };
-            assert_eq!(got, expected, "stride1 NEON mismatch len={len} pattern={pattern}");
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[test]
-fn prefix_sum_stride3_neon_matches_scalar_exhaustive_tails_and_wrapping() {
-    let mut lens: Vec<usize> = vec![0];
-    lens.extend(3..=105);
-    lens.extend([143, 144, 145, 287, 288, 291]);
-    for len in lens {
-        for pattern in 0..4u8 {
-            let input: Vec<u8> = (0..len)
-                .map(|i| match pattern {
-                    0 => 0xFF,
-                    1 => 0x01,
-                    2 => 0x80,
-                    _ => ((i.wrapping_mul(67) ^ (i >> 2) ^ 0x5A) & 0xFF) as u8,
-                })
-                .collect();
-            let mut expected = input.clone();
-            let mut got = input;
-            prefix_sum_scalar(&mut expected, 3);
-            // SAFETY: NEON is mandatory on `aarch64`; bounds are checked inside `prefix_sum_stride3_simd`.
-            unsafe { prefix_sum_stride3_simd(&mut got) };
-            assert_eq!(got, expected, "stride3 NEON mismatch len={len} pattern={pattern}");
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn prefix_sum_stride1_avx2_matches_scalar_exhaustive_tails_and_wrapping() {
-    if !std::is_x86_feature_detected!("avx2") {
-        return;
-    }
-    let mut lens: Vec<usize> = (0..=67).collect();
-    lens.extend([127, 128, 129, 255, 256, 257]);
-    for len in lens {
-        for pattern in 0..4u8 {
-            let input: Vec<u8> = (0..len)
-                .map(|i| match pattern {
-                    0 => 0xFF,
-                    1 => 0x01,
-                    2 => 0x80,
-                    _ => ((i.wrapping_mul(59) ^ (i >> 3) ^ 0xC3) & 0xFF) as u8,
-                })
-                .collect();
-            let mut expected = input.clone();
-            let mut got = input;
-            prefix_sum_scalar(&mut expected, 1);
-            // SAFETY: AVX2 availability verified above; bounds are checked inside `prefix_sum_stride1_simd`.
-            unsafe { prefix_sum_stride1_simd(&mut got) };
-            assert_eq!(got, expected, "stride1 AVX2 mismatch len={len} pattern={pattern}");
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn prefix_sum_stride3_avx2_matches_scalar_exhaustive_tails_and_wrapping() {
-    if !std::is_x86_feature_detected!("avx2") {
-        return;
-    }
-    let mut lens: Vec<usize> = vec![0];
-    lens.extend(3..=105);
-    lens.extend([143, 144, 145, 287, 288, 291]);
-    for len in lens {
-        for pattern in 0..4u8 {
-            let input: Vec<u8> = (0..len)
-                .map(|i| match pattern {
-                    0 => 0xFF,
-                    1 => 0x01,
-                    2 => 0x80,
-                    _ => ((i.wrapping_mul(67) ^ (i >> 2) ^ 0x5A) & 0xFF) as u8,
-                })
-                .collect();
-            let mut expected = input.clone();
-            let mut got = input;
-            prefix_sum_scalar(&mut expected, 3);
-            // SAFETY: AVX2 availability verified above; bounds are checked inside `prefix_sum_stride3_simd`.
-            unsafe { prefix_sum_stride3_simd(&mut got) };
-            assert_eq!(got, expected, "stride3 AVX2 mismatch len={len} pattern={pattern}");
-        }
-    }
 }

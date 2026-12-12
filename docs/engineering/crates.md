@@ -8,14 +8,15 @@ paths:
 
 # Workspace crates map
 
-Internal engineering map of all 23 workspace crates in `cogzilla`. For dependency layering rules and ratchets, see [docs/architecture.md](../architecture.md), [crate-boundaries.md](invariants/crate-boundaries.md), and [scripts/crate_boundaries.json](../../scripts/crate_boundaries.json).
+Internal engineering map of all 21 workspace crates in `cogzilla`. For dependency layering rules and ratchets, see [docs/architecture.md](../architecture.md), [crate-boundaries.md](invariants/crate-boundaries.md), and [scripts/crate_boundaries.json](../../scripts/crate_boundaries.json).
+
+The external [Blosc decoder](https://github.com/moradology/blosc-decode) owns LZ4 decoding and [parqour](https://github.com/moradology/parqour) owns Parquet reads. See the [architecture](../architecture.md) for the other extracted libraries.
 
 ## Core primitives & codecs
 
 | Crate | Role |
 | :--- | :--- |
 | [cogzilla-rt](crates/cogzilla-rt.md) | Runtime primitives (`WorkingMemoryBudget`, `CancelProbe`, `LocalFileIdentity`, URI/text/telemetry) |
-| [cogzilla-lz4](crates/cogzilla-lz4.md) | Pure-Rust LZ4 block/frame decompression |
 | [cogzilla-raster](crates/cogzilla-raster.md) | Core raster types (`DataType`, `Affine2D`, `TileCoord`, masks, band/pixel utilities) |
 | [cogzilla-codec](crates/cogzilla-codec.md) | Image/tile compression codecs (DEFLATE, ZSTD, LZW, LERC, JPEG, JPEG XL, WebP, float predictors) |
 | [cogzilla-tiff](crates/cogzilla-tiff.md) | Pure-Rust TIFF/BigTIFF/GeoTIFF/COG parser, IFD reader, and GeoTIFF writer |
@@ -34,7 +35,6 @@ Internal engineering map of all 23 workspace crates in `cogzilla`. For dependenc
 | Crate | Role |
 | :--- | :--- |
 | [cogzilla-io](crates/cogzilla-io.md) | `ByteStore`, `CogStore`, HTTP/S3/GCS/Azure range coalescing, singleflight, block/disk caches |
-| [cogzilla-parquet](crates/cogzilla-parquet.md) | Minimal IO-free Parquet/GeoParquet reader & writer with untrusted-input bounds |
 | [cogzilla-pmtiles](crates/cogzilla-pmtiles.md) | Pure-Rust IO-free PMTiles v3 parser, Hilbert tile-ID mapper, and builder |
 | [cogzilla-zarr](crates/cogzilla-zarr.md) | Zarr v2/v3, sharding, Icechunk, Kerchunk JSON/Parquet, CF `grid_mapping` & `sel=` |
 

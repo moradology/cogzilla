@@ -110,7 +110,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
     tiler: &TilerContext<S>,
     p: &WebMercatorTileParams<'_>,
 ) -> Result<(Bytes, &'static str), TilerError> {
-    let (west, south, east, north) = tile_bounds_3857(p.tile);
+    let [west, south, east, north] = tile_bounds_3857(p.tile).to_array();
     let lies = [west, south, east, north];
     let made: Result<(Bytes, &'static str), TilerError> = async {
         let first_selection = p.selection.is_none_or(|method| method == Selection::First);
@@ -128,7 +128,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             .color_formula
             .map(ColorFormula::parse)
             .transpose()
-            .map_err(TilerError::BadRequest)?;
+            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
         let mut one_grid = true;
         if !p.planes_wanted && p.scenes[0].len() > 1 {
             let mut cogs = vec![first.clone()];
@@ -172,7 +172,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             }
         }
         let first_crs = tiler.get_or_build_crs(&first)?;
-        let first_resample = if matches!(first_crs, CrsModel::Epsg3857) { p.resampling } else { p.reproject };
+        let first_resample = if matches!(first_crs, CrsModel::WEB_MERCATOR) { p.resampling } else { p.reproject };
         let too_little = engine_gathers_too_little(&first_crs, &first, first_resample, p.tile.z);
         let odd_size = (!matches!(p.dim, 256 | 512) || too_little) && p.planes_can && !raw && full.extra_samples.is_empty();
         if p.planes_wanted || !one_grid || preferred || odd_size
@@ -259,7 +259,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             format: resolved.format,
             unscale: resolved.unscale,
         };
-        treq.resample = if matches!(first_crs, CrsModel::Epsg3857) { p.resampling } else { p.reproject };
+        treq.resample = if matches!(first_crs, CrsModel::WEB_MERCATOR) { p.resampling } else { p.reproject };
         if engine_gathers_too_little(&first_crs, &first, treq.resample, treq.tile.z) {
             return Err(TilerError::BadRequest(
                 "this resampling method is drawn at a zoom this far below the raster's coarsest overview without `algorithm`, and with band math planes can read; use nearest, bilinear or cubic, or a `bbox`".into(),

@@ -10,7 +10,7 @@ use cogzilla_tiff::fixture::GeoTiffBuilder;
 #[cfg(feature = "writer")]
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 #[cfg(feature = "expr-vm")]
-use cogzilla_kernel::ExprProgram;
+use cogzilla_tiler::ExprProgram;
 use cogzilla_kernel::{
     ColormapName, DemAlgorithm, OpennessKind, OutputFormat, ResampleMode,
     SpeckleAlgorithm,
@@ -46,9 +46,9 @@ async fn cog_reader_memory_store_contiguous_chw_pin_and_arc_reader() {
     assert_eq!(info.height, 32);
     assert_eq!(info.band_count, 3);
     assert_eq!(info.sample_type, SampleType::Float32);
-    assert_eq!(info.crs, Some(CrsModel::Geographic));
+    assert_eq!(info.crs, Some(CrsModel::WGS84));
 
-    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 16, 16).unwrap();
+    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::WGS84, 16, 16).unwrap();
     let buf = reader.read(&geobox, &ReadOpts::default()).await.unwrap();
     assert_eq!(buf.width(), 16);
     assert_eq!(buf.height(), 16);
@@ -104,7 +104,7 @@ async fn cog_reader_focal_expr_halo_read() {
 
     let prog = ExprProgram::compile("focal_mean(b1, 3)").unwrap();
     assert!(prog.halo_pixels() >= 1);
-    let geobox = GeoBox::from_bbox([-9.9, 40.1, -9.1, 40.9], CrsModel::Geographic, 16, 16).unwrap();
+    let geobox = GeoBox::from_bbox([-9.9, 40.1, -9.1, 40.9], CrsModel::WGS84, 16, 16).unwrap();
     let opts = ReadOpts {
         bands: BandSelection::Expr(prog),
         resample: ResampleMode::Bilinear,
@@ -126,7 +126,7 @@ async fn cog_reader_render_formats_dem_sar_vector_point_and_typed_stats() {
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let reader = CogReader::open(ctx, "mem://scene.tif").await.unwrap();
 
-    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 32, 32).unwrap();
+    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::WGS84, 32, 32).unwrap();
 
     // 1. PNG
     let png = reader

@@ -18,11 +18,31 @@ fn redact_http_url_strips_credentials_query_and_fragment() {
 
 #[test]
 fn content_range_validation_rejects_mismatched_start_and_multipart() {
-    assert!(validate_content_range_headers(None, Some("bytes 4096-8191/65536"), 4096));
-    assert!(validate_content_range_headers(Some("image/tiff"), Some("BYTES 0-1023/*"), 0));
-    assert!(validate_content_range_headers(Some("image/tiff"), None, 4096));
-    assert!(!validate_content_range_headers(None, Some("bytes 0-4095/65536"), 4096));
-    assert!(!validate_content_range_headers(None, Some("items 4096-8191/65536"), 4096));
+    assert!(validate_content_range_headers(
+        None,
+        Some("bytes 4096-8191/65536"),
+        4096
+    ));
+    assert!(validate_content_range_headers(
+        Some("image/tiff"),
+        Some("BYTES 0-1023/*"),
+        0
+    ));
+    assert!(validate_content_range_headers(
+        Some("image/tiff"),
+        None,
+        4096
+    ));
+    assert!(!validate_content_range_headers(
+        None,
+        Some("bytes 0-4095/65536"),
+        4096
+    ));
+    assert!(!validate_content_range_headers(
+        None,
+        Some("items 4096-8191/65536"),
+        4096
+    ));
     assert!(!validate_content_range_headers(
         Some("multipart/byteranges; boundary=abc"),
         None,
@@ -40,11 +60,13 @@ fn io_error_is_fatal_identifies_forbidden_through_shared_wrappers() {
     let wrapped = IoError::Shared(Arc::new(IoError::Shared(Arc::new(direct))));
     assert!(wrapped.is_fatal());
 
-    assert!(!IoError::HttpStatus {
-        status: 404,
-        url: "https://ok.example/missing.tif".into(),
-    }
-    .is_fatal());
+    assert!(
+        !IoError::HttpStatus {
+            status: 404,
+            url: "https://ok.example/missing.tif".into(),
+        }
+        .is_fatal()
+    );
     assert!(!IoError::InvalidUri("ftp://example/a.tif".into()).is_fatal());
     assert!(!IoError::Fs(std::io::Error::new(std::io::ErrorKind::NotFound, "nope")).is_fatal());
 }
@@ -108,22 +130,48 @@ fn coalesce_ranges_handles_boundaries_overlaps_and_saturation() {
 
     // Unsorted input merges at exact gap_threshold and splits at gap_threshold + 1.
     let reqs = vec![
-        TileByteReq { slot: 2, offset: 401, len: 50 }, // gap 101 > 100 -> splits
-        TileByteReq { slot: 0, offset: 100, len: 50 }, // [100, 150)
-        TileByteReq { slot: 1, offset: 250, len: 50 }, // gap 100 == 100 -> merges [100, 300)
+        TileByteReq {
+            slot: 2,
+            offset: 401,
+            len: 50,
+        }, // gap 101 > 100 -> splits
+        TileByteReq {
+            slot: 0,
+            offset: 100,
+            len: 50,
+        }, // [100, 150)
+        TileByteReq {
+            slot: 1,
+            offset: 250,
+            len: 50,
+        }, // gap 100 == 100 -> merges [100, 300)
     ];
     let spans = coalesce_ranges(reqs, 100, 500);
     assert_eq!(spans.len(), 2);
     assert_eq!((spans[0].start, spans[0].end), (100, 300));
-    assert_eq!(spans[0].items.iter().map(|i| i.slot).collect::<Vec<_>>(), vec![0, 1]);
+    assert_eq!(
+        spans[0].items.iter().map(|i| i.slot).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
     assert_eq!((spans[1].start, spans[1].end), (401, 451));
-    assert_eq!(spans[1].items.iter().map(|i| i.slot).collect::<Vec<_>>(), vec![2]);
+    assert_eq!(
+        spans[1].items.iter().map(|i| i.slot).collect::<Vec<_>>(),
+        vec![2]
+    );
 
     // max_span_bytes boundary: exact limit merges, +1 splits.
     let exact = coalesce_ranges(
         vec![
-            TileByteReq { slot: 0, offset: 0, len: 100 },
-            TileByteReq { slot: 1, offset: 150, len: 50 }, // total span = 200
+            TileByteReq {
+                slot: 0,
+                offset: 0,
+                len: 100,
+            },
+            TileByteReq {
+                slot: 1,
+                offset: 150,
+                len: 50,
+            }, // total span = 200
         ],
         100,
         200,
@@ -133,8 +181,16 @@ fn coalesce_ranges_handles_boundaries_overlaps_and_saturation() {
 
     let over = coalesce_ranges(
         vec![
-            TileByteReq { slot: 0, offset: 0, len: 100 },
-            TileByteReq { slot: 1, offset: 150, len: 51 }, // total span = 201 > 200
+            TileByteReq {
+                slot: 0,
+                offset: 0,
+                len: 100,
+            },
+            TileByteReq {
+                slot: 1,
+                offset: 150,
+                len: 51,
+            }, // total span = 201 > 200
         ],
         100,
         200,
@@ -144,8 +200,16 @@ fn coalesce_ranges_handles_boundaries_overlaps_and_saturation() {
     // Fully contained range merges even when parent span exceeds max_span_bytes.
     let contained = coalesce_ranges(
         vec![
-            TileByteReq { slot: 0, offset: 0, len: 1000 },
-            TileByteReq { slot: 1, offset: 200, len: 100 },
+            TileByteReq {
+                slot: 0,
+                offset: 0,
+                len: 1000,
+            },
+            TileByteReq {
+                slot: 1,
+                offset: 200,
+                len: 100,
+            },
         ],
         0,
         500,
@@ -157,8 +221,16 @@ fn coalesce_ranges_handles_boundaries_overlaps_and_saturation() {
     // Saturating arithmetic near u64::MAX must not panic.
     let near_max = coalesce_ranges(
         vec![
-            TileByteReq { slot: 0, offset: u64::MAX - 10, len: 100 },
-            TileByteReq { slot: 1, offset: u64::MAX - 5, len: 20 },
+            TileByteReq {
+                slot: 0,
+                offset: u64::MAX - 10,
+                len: 100,
+            },
+            TileByteReq {
+                slot: 1,
+                offset: u64::MAX - 5,
+                len: 20,
+            },
         ],
         64,
         1024,
@@ -171,14 +243,26 @@ fn coalesce_ranges_handles_boundaries_overlaps_and_saturation() {
 fn resolve_local_or_reject_scheme_validates_file_and_unknown_schemes() {
     use super::{IoError, resolve_local_or_reject_scheme};
 
-    assert_eq!(resolve_local_or_reject_scheme("/data/a.tif").unwrap(), "/data/a.tif");
-    assert_eq!(resolve_local_or_reject_scheme("relative/a.tif").unwrap(), "relative/a.tif");
-    assert_eq!(resolve_local_or_reject_scheme("file:///data/a.tif").unwrap(), "/data/a.tif");
+    assert_eq!(
+        resolve_local_or_reject_scheme("/data/a.tif").unwrap(),
+        "/data/a.tif"
+    );
+    assert_eq!(
+        resolve_local_or_reject_scheme("relative/a.tif").unwrap(),
+        "relative/a.tif"
+    );
+    assert_eq!(
+        resolve_local_or_reject_scheme("file:///data/a.tif").unwrap(),
+        "/data/a.tif"
+    );
     assert_eq!(
         resolve_local_or_reject_scheme("file://localhost/data/a.tif").unwrap(),
         "/data/a.tif"
     );
-    assert_eq!(resolve_local_or_reject_scheme("file://localhost").unwrap(), "/");
+    assert_eq!(
+        resolve_local_or_reject_scheme("file://localhost").unwrap(),
+        "/"
+    );
 
     // Non-local file:// host is rejected.
     assert!(matches!(
@@ -186,9 +270,16 @@ fn resolve_local_or_reject_scheme_validates_file_and_unknown_schemes() {
         Err(IoError::InvalidUri(_))
     ));
     // Unsupported RFC 3986 schemes are rejected.
-    for uri in ["ftp://example.com/a.tif", "custom+v1-2.3://host/a.tif", "s3://bucket/a.tif"] {
+    for uri in [
+        "ftp://example.com/a.tif",
+        "custom+v1-2.3://host/a.tif",
+        "s3://bucket/a.tif",
+    ] {
         assert!(
-            matches!(resolve_local_or_reject_scheme(uri), Err(IoError::InvalidUri(_))),
+            matches!(
+                resolve_local_or_reject_scheme(uri),
+                Err(IoError::InvalidUri(_))
+            ),
             "expected InvalidUri for {uri}"
         );
     }
@@ -209,10 +300,8 @@ fn local_source_pread_exact_and_up_to_handle_eof_and_truncation() {
     use super::{CogSource, IoError};
     use cogzilla_tiff::TiffError;
 
-    let path = std::env::temp_dir().join(format!(
-        "cogzilla_backend_pread_{}.bin",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("cogzilla_backend_pread_{}.bin", std::process::id()));
     let data = b"0123456789ABCDEF";
     std::fs::write(&path, data).unwrap();
 

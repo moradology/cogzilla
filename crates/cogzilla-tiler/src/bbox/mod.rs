@@ -119,7 +119,7 @@ pub async fn render_native_preview_stats_style<S: CogBlockStore>(
         cogs,
         &BboxRenderRequest {
             bbox: req.bbox,
-            dst_crs: &cogzilla_proj::CrsModel::Geographic,
+            dst_crs: &cogzilla_proj::CrsModel::WGS84,
             native_preview: true,
             width: req.width,
             height: req.height,
@@ -152,7 +152,7 @@ pub async fn render_wgs84_bbox_stats_style_with_ortho<S: CogBlockStore>(
         cogs,
         &BboxRenderRequest {
             bbox: req.bbox,
-            dst_crs: &cogzilla_proj::CrsModel::Geographic,
+            dst_crs: &cogzilla_proj::CrsModel::WGS84,
             native_preview: false,
             width: req.width,
             height: req.height,

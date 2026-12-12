@@ -47,7 +47,12 @@ impl GpuMultiBandSlab {
     where
         F: FnOnce(&mut [f32]) -> Result<(), GpuError>,
     {
-        if num_bands == 0 || num_bands > GPU_MAX_BANDS || width == 0 || height == 0 || stride < width {
+        if num_bands == 0
+            || num_bands > GPU_MAX_BANDS
+            || width == 0
+            || height == 0
+            || stride < width
+        {
             return Err(GpuError::InvalidDimensions(format!(
                 "invalid multi-band slab: bands={num_bands}, {width}x{height} stride={stride}"
             )));
@@ -113,19 +118,44 @@ pub struct GpuInstr {
 
 impl GpuInstr {
     pub const fn push_const(v: f32) -> Self {
-        Self { opcode: 0, imm_u32: 0, imm_f32: v, _pad: 0 }
+        Self {
+            opcode: 0,
+            imm_u32: 0,
+            imm_f32: v,
+            _pad: 0,
+        }
     }
     pub const fn load_band(slot: u32) -> Self {
-        Self { opcode: 1, imm_u32: slot, imm_f32: 0.0, _pad: 0 }
+        Self {
+            opcode: 1,
+            imm_u32: slot,
+            imm_f32: 0.0,
+            _pad: 0,
+        }
     }
     pub const fn op(opcode: u32) -> Self {
-        Self { opcode, imm_u32: 0, imm_f32: 0.0, _pad: 0 }
+        Self {
+            opcode,
+            imm_u32: 0,
+            imm_f32: 0.0,
+            _pad: 0,
+        }
     }
     pub const fn op_u32(opcode: u32, imm_u32: u32) -> Self {
-        Self { opcode, imm_u32, imm_f32: 0.0, _pad: 0 }
+        Self {
+            opcode,
+            imm_u32,
+            imm_f32: 0.0,
+            _pad: 0,
+        }
     }
     pub const fn op_f32(opcode: u32, imm_f32: f32) -> Self {
-        Self { opcode, imm_u32: 0, imm_f32, _pad: 0 }
+        Self {
+            opcode,
+            imm_u32: 0,
+            imm_f32,
+            _pad: 0,
+        }
     }
 }
 

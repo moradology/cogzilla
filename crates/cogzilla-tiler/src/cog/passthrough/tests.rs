@@ -14,7 +14,7 @@ fn make_aligned_ifd(
     tiles_across: u32,
     tiles_down: u32,
 ) -> IfdMeta {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let res_x = (max_x - min_x) / tile_size as f64;
     let res_y = (max_y - min_y) / tile_size as f64;
     // Anchor COG origin 1 tile west and 1 tile north so `tile` lands at `(tx=1, ty=1)`.
@@ -56,11 +56,7 @@ fn identity_rgb_style() -> RenderStyle {
 
 #[test]
 fn aligned_passthrough_tile_coord_rejects_every_ineligible_metadata_and_geometry_condition() {
-    let tile = TileCoord {
-        z: 10,
-        x: 200,
-        y: 350,
-    };
+    let tile = TileCoord::new(10, 200, 350);
     let style = identity_rgb_style();
     let base_ifd = make_aligned_ifd(tile, Compression::Jpeg, 6, 256, 3, 3);
     let base_req = TileDispatch {
@@ -74,20 +70,20 @@ fn aligned_passthrough_tile_coord_rejects_every_ineligible_metadata_and_geometry
 
     // Baseline valid match
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &base_ifd, None, base_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &base_ifd, None, base_req),
         Some((1, 1))
     );
 
     // Non-3857 CRS
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Geographic, &base_ifd, None, base_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WGS84, &base_ifd, None, base_req),
         None
     );
 
     // unscale = true
     assert_eq!(
         aligned_passthrough_tile_coord::<256>(
-            &CrsModel::Epsg3857,
+            &CrsModel::WEB_MERCATOR,
             &base_ifd,
             None,
             TileDispatch {
@@ -101,7 +97,7 @@ fn aligned_passthrough_tile_coord_rejects_every_ineligible_metadata_and_geometry
     // nodata set
     assert_eq!(
         aligned_passthrough_tile_coord::<256>(
-            &CrsModel::Epsg3857,
+            &CrsModel::WEB_MERCATOR,
             &base_ifd,
             Some(0.0),
             base_req,
@@ -113,7 +109,7 @@ fn aligned_passthrough_tile_coord_rejects_every_ineligible_metadata_and_geometry
     let mut stripped = base_ifd.clone();
     stripped.is_stripped = true;
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &stripped, None, base_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &stripped, None, base_req),
         None
     );
 
@@ -121,7 +117,7 @@ fn aligned_passthrough_tile_coord_rejects_every_ineligible_metadata_and_geometry
     let mut planar = base_ifd.clone();
     planar.planar_config = PlanarConfig::Planar;
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &planar, None, base_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &planar, None, base_req),
         None
     );
 
@@ -129,7 +125,7 @@ fn aligned_passthrough_tile_coord_rejects_every_ineligible_metadata_and_geometry
     let mut u16_ifd = base_ifd.clone();
     u16_ifd.sample_type = SampleType::Uint16;
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &u16_ifd, None, base_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &u16_ifd, None, base_req),
         None
     );
 
@@ -137,7 +133,7 @@ fn aligned_passthrough_tile_coord_rejects_every_ineligible_metadata_and_geometry
     let mut rgba_ifd = base_ifd.clone();
     rgba_ifd.samples_per_pixel = 4;
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &rgba_ifd, None, base_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &rgba_ifd, None, base_req),
         None
     );
 
@@ -145,7 +141,7 @@ fn aligned_passthrough_tile_coord_rejects_every_ineligible_metadata_and_geometry
     let mut extra = base_ifd.clone();
     extra.extra_samples = vec![2];
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &extra, None, base_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &extra, None, base_req),
         None
     );
 
@@ -153,20 +149,20 @@ fn aligned_passthrough_tile_coord_rejects_every_ineligible_metadata_and_geometry
     let mut rotated = base_ifd.clone();
     rotated.crs_to_pixel.b = 0.05;
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &rotated, None, base_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &rotated, None, base_req),
         None
     );
 
     // Tile dimension mismatch (512 IFD queried as 256)
     let ifd_512 = make_aligned_ifd(tile, Compression::Jpeg, 6, 512, 3, 3);
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_512, None, base_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &ifd_512, None, base_req),
         None
     );
     // Same 512 IFD succeeds when queried as 512
     assert_eq!(
         aligned_passthrough_tile_coord::<512>(
-            &CrsModel::Epsg3857,
+            &CrsModel::WEB_MERCATOR,
             &ifd_512,
             None,
             TileDispatch {
@@ -185,7 +181,7 @@ fn aligned_passthrough_tile_coord_rejects_every_ineligible_metadata_and_geometry
     };
     assert_eq!(
         aligned_passthrough_tile_coord::<256>(
-            &CrsModel::Epsg3857,
+            &CrsModel::WEB_MERCATOR,
             &base_ifd,
             None,
             TileDispatch {
@@ -199,11 +195,7 @@ fn aligned_passthrough_tile_coord_rejects_every_ineligible_metadata_and_geometry
 
 #[test]
 fn aligned_passthrough_codec_photometric_and_bounds_checks() {
-    let tile = TileCoord {
-        z: 10,
-        x: 200,
-        y: 350,
-    };
+    let tile = TileCoord::new(10, 200, 350);
     let style = identity_rgb_style();
 
     // TIFF RGB JPEG (photometric=2) must be rejected to avoid browser YCbCr corruption
@@ -217,7 +209,7 @@ fn aligned_passthrough_codec_photometric_and_bounds_checks() {
         unscale: false,
     };
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &rgb_jpeg, None, jpeg_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &rgb_jpeg, None, jpeg_req),
         None
     );
 
@@ -230,22 +222,22 @@ fn aligned_passthrough_codec_photometric_and_bounds_checks() {
     let webp_ycbcr = make_aligned_ifd(tile, Compression::Webp, 6, 256, 3, 3);
     let webp_gray = make_aligned_ifd(tile, Compression::Webp, 1, 256, 3, 3);
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &webp_rgb, None, webp_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &webp_rgb, None, webp_req),
         Some((1, 1))
     );
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &webp_ycbcr, None, webp_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &webp_ycbcr, None, webp_req),
         Some((1, 1))
     );
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &webp_gray, None, webp_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &webp_gray, None, webp_req),
         None
     );
 
     // Uncompressed/Deflate IFD rejected even with JPEG output format
     let deflate_ifd = make_aligned_ifd(tile, Compression::Deflate, 6, 256, 3, 3);
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &deflate_ifd, None, jpeg_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &deflate_ifd, None, jpeg_req),
         None
     );
 
@@ -253,15 +245,11 @@ fn aligned_passthrough_codec_photometric_and_bounds_checks() {
     let ycbcr_jpeg = make_aligned_ifd(tile, Compression::Jpeg, 6, 256, 3, 3);
     assert_eq!(
         aligned_passthrough_tile_coord::<256>(
-            &CrsModel::Epsg3857,
+            &CrsModel::WEB_MERCATOR,
             &ycbcr_jpeg,
             None,
             TileDispatch {
-                tile: TileCoord {
-                    z: 11,
-                    x: tile.x * 2,
-                    y: tile.y * 2,
-                },
+                tile: TileCoord::new(11, tile.x * 2, tile.y * 2),
                 ..jpeg_req
             },
         ),
@@ -271,15 +259,11 @@ fn aligned_passthrough_codec_photometric_and_bounds_checks() {
     // Out-of-bounds tile (west of origin, tx = -1)
     assert_eq!(
         aligned_passthrough_tile_coord::<256>(
-            &CrsModel::Epsg3857,
+            &CrsModel::WEB_MERCATOR,
             &ycbcr_jpeg,
             None,
             TileDispatch {
-                tile: TileCoord {
-                    z: tile.z,
-                    x: tile.x - 2,
-                    y: tile.y,
-                },
+                tile: TileCoord::new(tile.z, tile.x - 2, tile.y),
                 ..jpeg_req
             },
         ),
@@ -290,7 +274,7 @@ fn aligned_passthrough_codec_photometric_and_bounds_checks() {
     let mut clipped = ycbcr_jpeg.clone();
     clipped.width = 500; // tile (1,1) covers cols [256, 512] > 500
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &clipped, None, jpeg_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &clipped, None, jpeg_req),
         None
     );
 
@@ -298,7 +282,7 @@ fn aligned_passthrough_codec_photometric_and_bounds_checks() {
     let mut tiny_drift = ycbcr_jpeg;
     tiny_drift.crs_to_pixel.c += 5e-3;
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &tiny_drift, None, jpeg_req),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &tiny_drift, None, jpeg_req),
         Some((1, 1))
     );
 }
@@ -349,11 +333,7 @@ fn splice_jpeg_tables_handles_marker_variants_and_short_inputs() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn try_zero_decode_passthrough_splices_tables_and_handles_sparse_tiles() {
-    let tile = TileCoord {
-        z: 10,
-        x: 200,
-        y: 350,
-    };
+    let tile = TileCoord::new(10, 200, 350);
     let style = identity_rgb_style();
     let req = TileDispatch {
         tile,
@@ -378,7 +358,7 @@ async fn try_zero_decode_passthrough_splices_tables_and_handles_sparse_tiles() {
     let ctx = TilerContext::new(store, 1024 * 1024);
 
     let (out, receipt) = ctx
-        .try_zero_decode_passthrough::<256>(&cog, &CrsModel::Epsg3857, 0, &cog.index.ifds[0], req)
+        .try_zero_decode_passthrough::<256>(&cog, &CrsModel::WEB_MERCATOR, 0, &cog.index.ifds[0], req)
         .await
         .expect("passthrough ok")
         .expect("expected Some(bytes)");
@@ -397,7 +377,7 @@ async fn try_zero_decode_passthrough_splices_tables_and_handles_sparse_tiles() {
     let empty = ctx
         .try_zero_decode_passthrough::<256>(
             &cog_sparse,
-            &CrsModel::Epsg3857,
+            &CrsModel::WEB_MERCATOR,
             0,
             &cog_sparse.index.ifds[0],
             req,
@@ -418,7 +398,7 @@ async fn try_zero_decode_passthrough_splices_tables_and_handles_sparse_tiles() {
     let fallback = ctx
         .try_zero_decode_passthrough::<256>(
             &cog_fill,
-            &CrsModel::Epsg3857,
+            &CrsModel::WEB_MERCATOR,
             0,
             &cog_fill.index.ifds[0],
             req,
@@ -432,11 +412,7 @@ async fn try_zero_decode_passthrough_splices_tables_and_handles_sparse_tiles() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn try_auto_jpeg_passthrough_enforces_opacity_and_codec_guards() {
-    let tile = TileCoord {
-        z: 10,
-        x: 200,
-        y: 350,
-    };
+    let tile = TileCoord::new(10, 200, 350);
     let style = identity_rgb_style();
     let ortho = crate::ortho::OrthoOptions::default();
     let payload = b"\xFF\xD8\xFF\xE0AUTO_JPEG_PAYLOAD\xFF\xD9".to_vec();

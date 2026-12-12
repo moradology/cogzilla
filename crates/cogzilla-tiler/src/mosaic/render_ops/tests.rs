@@ -9,7 +9,7 @@ use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 
 fn write_temp_cog(name: &str, tile: TileCoord, bands: usize, val: f32) -> std::path::PathBuf {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bytes = GeoTiffBuilder::new(8, 8)
         .bounds([min_x, min_y, max_x, max_y])
         .epsg(3857)
@@ -26,7 +26,7 @@ fn write_temp_cog(name: &str, tile: TileCoord, bands: usize, val: f32) -> std::p
 
 #[tokio::test]
 async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
-    let tile = TileCoord { z: 0, x: 0, y: 0 };
+    let tile = TileCoord::new(0, 0, 0);
     let one_band_path = write_temp_cog("one-band", tile, 1, 42.0);
     let three_band_path = write_temp_cog("three-band", tile, 3, 99.0);
     let missing_path = one_band_path.with_file_name("does-not-exist.tif");
@@ -159,7 +159,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     );
 
     // 5) composite_ops.rs bbox composite path
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bbox_opts = MosaicBboxCompositeOpts {
         output_dtype: None,
         pixel_selection: Selection::First,
@@ -178,7 +178,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         &tiler,
         &bad_req_scenes,
         [min_x, min_y, max_x, max_y],
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         8,
         8,
         None,
@@ -254,7 +254,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         &tiler,
         &skippable_scenes,
         [min_x, min_y, max_x, max_y],
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         8,
         8,
         None,
@@ -284,8 +284,8 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
     use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
     use std::path::PathBuf;
 
-    let tile = TileCoord { z: 9, x: 270, y: 173 };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(9, 270, 173);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let dim = 16u32;
     let dir = std::env::temp_dir().join(format!(
         "cogzilla_render_ops_npy_f64_{}",
@@ -587,11 +587,12 @@ async fn open_scene_cogs_surfaces_fatal_error_over_earlier_recoverable_error() {
 #[tokio::test]
 async fn render_mosaic_scenes_pixel_selection_quality_expr_scores_raw_bands_with_expr() {
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_kernel::{ColormapName, ExprProgram};
+    use cogzilla_kernel::{ColormapName};
+use crate::ExprProgram;
     use cogzilla_proj::{TileCoord, tile_bounds_3857};
 
-    let tile = TileCoord { z: 4, x: 8, y: 5 };
-    let (w, s, e, n) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(4, 8, 5);
+    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
     let bbox_3857 = [w, s, e, n];
     let tile_size = 8u32;
     let px = (tile_size * tile_size) as usize;
@@ -718,8 +719,8 @@ async fn render_mosaic_scenes_bidx_without_expression_scores_selected_band() {
     use cogzilla_kernel::ColormapName;
     use cogzilla_proj::{TileCoord, tile_bounds_3857};
 
-    let tile = TileCoord { z: 4, x: 8, y: 5 };
-    let (w, s, e, n) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(4, 8, 5);
+    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
     let bbox_3857 = [w, s, e, n];
     let tile_size = 8u32;
     let px = (tile_size * tile_size) as usize;
@@ -795,11 +796,12 @@ async fn render_mosaic_scenes_bidx_without_expression_scores_selected_band() {
 #[tokio::test]
 async fn render_mosaic_scenes_round_resampled_integer_scenes_2059() {
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_kernel::{ColormapName, ExprProgram};
+    use cogzilla_kernel::{ColormapName};
+use crate::ExprProgram;
     use cogzilla_proj::{TileCoord, tile_bounds_3857};
 
-    let tile = TileCoord { z: 4, x: 8, y: 5 };
-    let (w, s, e, _) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(4, 8, 5);
+    let [w, s, e, _] = tile_bounds_3857(tile).to_array();
     let res = (e - w) / 8.0;
     // 0.3 of a pixel off the tile's grid, so columns of 18 and 20 read as 18.6 and 19.4.
     let cog = |bands: [fn(u32) -> f64; 2]| {
@@ -873,11 +875,12 @@ async fn render_mosaic_scenes_round_resampled_integer_scenes_2059() {
 #[tokio::test]
 async fn render_mosaic_scenes_quality_expr_skips_nan_expression_output() {
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_kernel::{ColormapName, ExprProgram};
+    use cogzilla_kernel::{ColormapName};
+use crate::ExprProgram;
     use cogzilla_proj::{TileCoord, tile_bounds_3857};
 
-    let tile = TileCoord { z: 4, x: 8, y: 5 };
-    let (w, s, e, n) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(4, 8, 5);
+    let [w, s, e, n] = tile_bounds_3857(tile).to_array();
     let bbox_3857 = [w, s, e, n];
     let tile_size = 8u32;
 
@@ -1012,9 +1015,13 @@ fn paint_selected_renders_gray_rgb_rescales_custom_lut_and_formula() {
     assert_eq!((rgba3[1], rgba3[2], rgba3[3]), (255, 255, 255));
 
     // Custom colormap lookup on 1-band Gray.
-    let custom = CustomColormap::parse_opt(r#"{"0":[10,20,30,255],"10":[40,50,60,255]}"#, false, false)
-        .unwrap()
-        .unwrap();
+    let custom = CustomColormapLookup::from_json(
+        r#"{"0":[10,20,30,255],"10":[40,50,60,255]}"#,
+        cogzilla_kernel::colormap::JsonKind::Discrete,
+        cogzilla_kernel::ColormapKeys::Raw,
+    )
+    .unwrap()
+    .unwrap();
     let rgba_lut = paint_selected(
         sel1,
         4,

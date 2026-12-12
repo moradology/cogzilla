@@ -1,3 +1,4 @@
+use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
@@ -32,7 +33,7 @@ fn zarr_ring_lon_shifts_handles_0_360_and_projected_grids() {
         f: 90.0,
     };
     let zarr_0_360 = test_zarr_geo(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         ZarrGrid::Regular(p2c_0_360),
         360,
         180,
@@ -54,7 +55,7 @@ fn zarr_ring_lon_shifts_handles_0_360_and_projected_grids() {
         f: 100_000.0,
     };
     let zarr_merc = test_zarr_geo(
-        CrsModel::Epsg3857,
+        CrsModel::WEB_MERCATOR,
         ZarrGrid::Regular(p2c_merc),
         200,
         200,
@@ -76,24 +77,18 @@ fn densify_ring_lonlat_to_pixel_for_zarr_matches_cog_grids() {
     let c2p_merc = p2c_merc.invert().unwrap();
     let ring_merc = [(0.5, 45.0), (1.0, 45.0), (1.0, 45.5), (0.5, 45.5), (0.5, 45.0)];
     let zarr_reg_merc = test_zarr_geo(
-        CrsModel::Epsg3857,
+        CrsModel::WEB_MERCATOR,
         ZarrGrid::Regular(p2c_merc),
         200,
         200,
         [0.0, 5_800_000.0, 200_000.0, 6_000_000.0],
     );
-    let cog_pts = densify_ring_lonlat_to_pixel(
-        &ring_merc,
-        &RingToPixelOpts {
-            crs: &CrsModel::Epsg3857,
-            crs_to_pixel: &c2p_merc,
-            gcp_poly: None,
-            is_geo_dataset: false,
-            densify_lonlat: true,
-            lon_shift_deg: 0.0,
-            total_vertices_hint: ring_merc.len(),
-        },
-    );
+    let mut cog_pts = Vec::new();
+    cogzilla_zonal::visit_densified_lonlat(&ring_merc, true, ring_merc.len(), false, |lon, lat| {
+        let (sx, sy) = cogzilla_zonal::lonlat_to_dataset_crs(&CrsModel::WEB_MERCATOR, false, false, 0.0, lon, lat);
+        let (c, r) = c2p_merc.forward(sx, sy);
+        cog_pts.push((cogzilla_zonal::snap_near_int(c), cogzilla_zonal::snap_near_int(r)));
+    });
     let zarr_reg_pts = densify_ring_lonlat_to_pixel_for_zarr(&ring_merc, &zarr_reg_merc, 0.0, ring_merc.len());
     assert_eq!(cog_pts, zarr_reg_pts);
 
@@ -113,25 +108,19 @@ fn densify_ring_lonlat_to_pixel_for_zarr_matches_cog_grids() {
     };
     let c2p_geo = p2c_geo.invert().unwrap();
     let zarr_rect = test_zarr_geo(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         ZarrGrid::Rectilinear1D(rect),
         10,
         10,
         [240.0, 40.0, 250.0, 50.0],
     );
     let geo_ring = [(-118.0, 48.0), (-115.0, 48.0), (-115.0, 44.0), (-118.0, 44.0), (-118.0, 48.0)];
-    let cog_geo_pts = densify_ring_lonlat_to_pixel(
-        &geo_ring,
-        &RingToPixelOpts {
-            crs: &CrsModel::Geographic,
-            crs_to_pixel: &c2p_geo,
-            gcp_poly: None,
-            is_geo_dataset: true,
-            densify_lonlat: true,
-            lon_shift_deg: 360.0,
-            total_vertices_hint: geo_ring.len(),
-        },
-    );
+    let mut cog_geo_pts = Vec::new();
+    cogzilla_zonal::visit_densified_lonlat(&geo_ring, true, geo_ring.len(), false, |lon, lat| {
+        let (sx, sy) = cogzilla_zonal::lonlat_to_dataset_crs(&CrsModel::WGS84, true, true, 360.0, lon, lat);
+        let (c, r) = c2p_geo.forward(sx, sy);
+        cog_geo_pts.push((cogzilla_zonal::snap_near_int(c), cogzilla_zonal::snap_near_int(r)));
+    });
     let zarr_rect_pts = densify_ring_lonlat_to_pixel_for_zarr(&geo_ring, &zarr_rect, 360.0, geo_ring.len());
     assert_eq!(cog_geo_pts.len(), zarr_rect_pts.len());
     for (a, b) in cog_geo_pts.iter().zip(zarr_rect_pts.iter()) {
@@ -148,7 +137,7 @@ fn rectilinear_uneven_axes_diagonal_line_lengths_and_per_cell_weights() {
         y: RectilinearAxis::from_centers("lat", &ys).unwrap(),
     };
     let geo = test_zarr_geo(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         ZarrGrid::Rectilinear1D(rect),
         3,
         3,
@@ -187,11 +176,11 @@ fn rectilinear_uneven_axes_diagonal_line_lengths_and_per_cell_weights() {
         .expect("in-bounds rectilinear line");
     assert_eq!((zone.c0, zone.r0, zone.win_w, zone.win_h), (0, 0, 3, 3));
 
-    let PreparedZonalGeom::Line { line_len_m } = &zone.geom else {
+    let ZarrZoneGeom::Line { line_len_m } = &zone.geom else {
         panic!("expected Line geometry");
     };
     let total_len: f64 = line_len_m.iter().sum();
-    let expected_total = wgs84_lonlat_segment_length_m(0.0, 0.0, 0.001, 0.001).unwrap();
+    let expected_total = cogzilla_zonal::wgs84::segment_length_m([0.0, 0.0], [0.001, 0.001]).unwrap();
     assert!(
         (total_len - 156.9037).abs() < 0.05,
         "expected ~156.90 m (not 163.87 m), got {total_len}"
@@ -217,9 +206,9 @@ fn rectilinear_uneven_axes_diagonal_line_lengths_and_per_cell_weights() {
             line_len_m[idx]
         );
         if frac > 0.0 {
-            assert!(zone.cov[idx] > COV_EPS, "cell {idx} must have cov > 0");
+            assert!(zone.cov()[idx] > COV_EPS, "cell {idx} must have cov > 0");
         } else {
-            assert!(zone.cov[idx] <= COV_EPS, "cell {idx} must have cov == 0");
+            assert!(zone.cov()[idx] <= COV_EPS, "cell {idx} must have cov == 0");
         }
     }
 
@@ -230,10 +219,7 @@ fn rectilinear_uneven_axes_diagonal_line_lengths_and_per_cell_weights() {
         999.0,    999.0, 50.0,
     ];
     let opts = StatsOptions::default();
-    let st = compute_typed_weighted_band_stats(
-        &pixels,
-        &zone.weighted_params(true, "b1", &opts),
-    );
+    let st = zone.stats_json(&pixels, true, "b1", &opts).unwrap();
     let expected_mean = 0.05 * 10.0 + 0.20 * 20.0 + 0.30 * 30.0 + 0.20 * 40.0 + 0.25 * 50.0;
     assert!(
         (st["mean"].as_f64().unwrap() - expected_mean).abs() < 1e-5,
@@ -245,13 +231,6 @@ fn rectilinear_uneven_axes_diagonal_line_lengths_and_per_cell_weights() {
         "expected length {expected_total}, got {}",
         st["length"]
     );
-
-    // Calling rasterize_zarr_line_lengths_m directly with un-split pixel endpoints must also match.
-    let raw_px = vec![vec![(0.5, 0.5), (2.5, 2.5)]];
-    let direct = rasterize_zarr_line_lengths_m(&raw_px, &geo, 0, 0, 3, 3).unwrap();
-    for (a, b) in direct.iter().zip(line_len_m.iter()) {
-        assert!((a - b).abs() < 1e-6, "direct {a} vs prepared {b}");
-    }
 }
 
 #[test]
@@ -264,7 +243,7 @@ fn rectilinear_vertical_line_on_cell_edge_matches_coverage_column() {
         y: RectilinearAxis::from_centers("lat", &[0.01, 0.02, 0.03]).unwrap(),
     };
     let geo = test_zarr_geo(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         ZarrGrid::Rectilinear1D(rect),
         3,
         3,
@@ -301,10 +280,10 @@ fn rectilinear_vertical_line_on_cell_edge_matches_coverage_column() {
         .expect("prepare vertical boundary line")
         .expect("in-bounds vertical boundary line");
     let line_len_m = match &zone.geom {
-        PreparedZonalGeom::Line { line_len_m } => line_len_m.as_slice(),
-        other => panic!("expected PreparedZonalGeom::Line, got {other:?}"),
+        ZarrZoneGeom::Line { line_len_m } => line_len_m.as_slice(),
+        other => panic!("expected ZarrZoneGeom::Line, got {other:?}"),
     };
-    let expected_total = wgs84_lonlat_segment_length_m(0.015, 0.01, 0.015, 0.03).unwrap();
+    let expected_total = cogzilla_zonal::wgs84::segment_length_m([0.015, 0.01], [0.015, 0.03]).unwrap();
 
     // Every cell in the prepared window must agree between coverage and physical length,
     // and the vertical line at x=0.015 must live in column 1 (not dropped into column 0).
@@ -312,7 +291,7 @@ fn rectilinear_vertical_line_on_cell_edge_matches_coverage_column() {
     assert_eq!(zone.win_w, 1);
     for row in 0..zone.win_h {
         let idx = row * zone.win_w;
-        assert!(zone.cov[idx] > COV_EPS, "col 1 row {row} cov must be > 0");
+        assert!(zone.cov()[idx] > COV_EPS, "col 1 row {row} cov must be > 0");
         assert!(line_len_m[idx] > 0.0, "col 1 row {row} length must be > 0");
     }
     let sum_m: f64 = line_len_m.iter().sum();
@@ -334,7 +313,7 @@ use cogzilla_rt::{WorkError, WorkingMemoryBudget};
         Some(24 * 1024 * 1024 + 8 * 1024)
     );
     let geo = test_zarr_geo(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         ZarrGrid::Regular(Affine2D {
             a: 1.0 / 1024.0,
             b: 0.0,
@@ -461,7 +440,7 @@ use cogzilla_rt::{WorkError, WorkingMemoryBudget};
         non_spatial: Vec::new(),
     };
     let geo = test_zarr_geo(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         ZarrGrid::Regular(Affine2D {
             a: 1.0 / (w as f64),
             b: 0.0,
@@ -751,14 +730,14 @@ async fn curvilinear_zonal_enclosing_partial_and_disjoint_1879() {
     assert_eq!((zone.c0, zone.r0, zone.win_w, zone.win_h), (0, 0, 2, 4));
     for row in 0..4 {
         assert!(
-            (zone.cov[row * 2] - 1.0).abs() < 1e-9,
+            (zone.cov()[row * 2] - 1.0).abs() < 1e-9,
             "row {row} col 0 expected 1.0, got {}",
-            zone.cov[row * 2]
+            zone.cov()[row * 2]
         );
         assert!(
-            (zone.cov[row * 2 + 1] - 0.25).abs() < 1e-9,
+            (zone.cov()[row * 2 + 1] - 0.25).abs() < 1e-9,
             "row {row} col 1 expected 0.25, got {}",
-            zone.cov[row * 2 + 1]
+            zone.cov()[row * 2 + 1]
         );
     }
     let st_partial = run_stats(partial_gj, false, true).await.unwrap();
@@ -828,13 +807,13 @@ fn central_projected_swath(crs: CrsModel) -> ZarrGeo {
 fn curvilinear_hole_closing_edge_crosses_projection_antipode() {
     use cogzilla_proj::{Ellipsoid, LambertAzimuthalEqualArea};
 
-    let geo = central_projected_swath(CrsModel::Laea(LambertAzimuthalEqualArea::new(
+    let geo = central_projected_swath(cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::Laea(LambertAzimuthalEqualArea::new(
         Ellipsoid::WGS84,
         0.0,
         180.0,
         0.0,
         0.0,
-    )));
+    ))));
     // All vertices project. Only the midpoint of the hole's implicit closing edge
     // hits the antipode (0,0). The whole feature is far from the swath at 180°.
     let gj = serde_json::json!({
@@ -860,7 +839,7 @@ fn curvilinear_wide_ring_covers_dateline_swath() {
     let grid =
         cogzilla_zarr::CurvilinearGrid2D::new("lon", "lat", 11, 2, xs, ys, true).unwrap();
     let geo = test_zarr_geo(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         ZarrGrid::Curvilinear2D(grid.into()),
         11,
         2,
@@ -875,21 +854,21 @@ fn curvilinear_wide_ring_covers_dateline_swath() {
         .unwrap()
         .unwrap();
     assert_eq!((zone.c0, zone.r0, zone.win_w, zone.win_h), (5, 0, 6, 2));
-    assert!(zone.cov.iter().all(|&v| (v - 1.0).abs() < 1e-12));
+    assert!(zone.cov().iter().all(|&v| (v - 1.0).abs() < 1e-12));
 }
 
 #[test]
 fn curvilinear_geostationary_union_across_projection_horizon() {
     use cogzilla_proj::{Ellipsoid, Geostationary, SweepAxis};
 
-    let crs = CrsModel::Geostationary(Geostationary::new(
+    let crs = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::Geostationary(Geostationary::new(
         Ellipsoid::WGS84,
         35_785_831.0,
         0.0,
         SweepAxis::X,
         0.0,
         0.0,
-    ));
+    )));
     let geo = central_projected_swath(crs);
     let (meta, dims) = zonal_meta(2, 2);
     let west = [[-2, -2], [0, -2], [0, 2], [-2, 2]];
@@ -908,9 +887,9 @@ fn curvilinear_geostationary_union_across_projection_horizon() {
             .unwrap();
         assert_eq!((zone.c0, zone.r0), (0, 0));
         assert!(
-            (zone.cov[0] - expected).abs() < 1e-10,
+            (zone.cov()[0] - expected).abs() < 1e-10,
             "coverage {}",
-            zone.cov[0]
+            zone.cov()[0]
         );
     }
 }
@@ -931,7 +910,7 @@ fn curvilinear_zonal_holes_multipart_union_and_mixed_geometry_1879() {
     }
     let curv = Arc::new(CurvilinearGrid2D::new("x", "y", 4, 4, xs, ys, true).unwrap());
     let geo = test_zarr_geo(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         ZarrGrid::Curvilinear2D(curv),
         4,
         4,
@@ -966,7 +945,7 @@ fn curvilinear_zonal_holes_multipart_union_and_mixed_geometry_1879() {
         .unwrap()
         .unwrap();
     assert_eq!((z_dup.c0, z_dup.r0, z_dup.win_w, z_dup.win_h), (0, 0, 1, 1));
-    assert!((z_dup.cov[0] - 0.25).abs() < 1e-9, "expected union 0.25, got {}", z_dup.cov[0]);
+    assert!((z_dup.cov()[0] - 0.25).abs() < 1e-9, "expected union 0.25, got {}", z_dup.cov()[0]);
 
     // 3. Exterior covering cell (1,0) ([0, 1] x [1, 2]) with a 0.5x0.5 hole AND an island
     // covering 0.25x0.25 inside that hole -> 1.0 - 0.25 + 0.0625 = 0.8125.
@@ -988,9 +967,9 @@ fn curvilinear_zonal_holes_multipart_union_and_mixed_geometry_1879() {
         .unwrap();
     assert_eq!((z_island.c0, z_island.r0, z_island.win_w, z_island.win_h), (1, 0, 1, 1));
     assert!(
-        (z_island.cov[0] - 0.8125).abs() < 1e-9,
+        (z_island.cov()[0] - 0.8125).abs() < 1e-9,
         "expected 0.8125, got {}",
-        z_island.cov[0]
+        z_island.cov()[0]
     );
 
     // 4. Crossing sloped edges in x-slab union on cell (1,0) ([0, 1] x [1, 2]):
@@ -1008,9 +987,9 @@ fn curvilinear_zonal_holes_multipart_union_and_mixed_geometry_1879() {
         .unwrap();
     assert_eq!((z_sloped.c0, z_sloped.r0, z_sloped.win_w, z_sloped.win_h), (1, 0, 1, 1));
     assert!(
-        (z_sloped.cov[0] - 0.75).abs() < 1e-9,
+        (z_sloped.cov()[0] - 0.75).abs() < 1e-9,
         "expected sloped union 0.75, got {}",
-        z_sloped.cov[0]
+        z_sloped.cov()[0]
     );
 
     // 5. Disjoint polygon + two repeated in-bounds points preserves pure-point count (2.0).
@@ -1036,6 +1015,6 @@ fn curvilinear_zonal_holes_multipart_union_and_mixed_geometry_1879() {
         .unwrap()
         .unwrap();
     assert_eq!((z_mixed.c0, z_mixed.r0, z_mixed.win_w, z_mixed.win_h), (1, 0, 1, 1));
-    assert!((z_mixed.cov[0] - 2.0).abs() < 1e-9);
-    assert!(matches!(z_mixed.geom, PreparedZonalGeom::Point));
+    assert!((z_mixed.cov()[0] - 2.0).abs() < 1e-9);
+    assert!(matches!(z_mixed.geom, ZarrZoneGeom::Point));
 }

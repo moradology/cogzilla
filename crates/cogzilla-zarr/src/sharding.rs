@@ -351,12 +351,6 @@ impl<V> BoundedFifoCache<V> {
         self.map.insert(key, value);
     }
 
-    pub(crate) fn insert_if_absent(&mut self, key: String, value: V) {
-        if !self.map.contains_key(&key) {
-            self.insert(key, value);
-        }
-    }
-
     pub(crate) fn remove(&mut self, key: &str) {
         if self.map.remove(key).is_some()
             && let Some(pos) = self.order.iter().position(|k| k == key)

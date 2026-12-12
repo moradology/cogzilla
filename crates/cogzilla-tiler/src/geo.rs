@@ -1,14 +1,24 @@
 //! CRS parsing, bounding-box reprojection, and tile-footprint intersection helpers.
 
 use cogzilla_kernel::footprint_cells;
-use cogzilla_proj::crs::EdgeBoundsAcc;
-use cogzilla_proj::{Bounds, CrsModel, LonSpan, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
+use cogzilla_proj::edge_bounds::EdgeBoundsAcc;
+use cogzilla_proj::{
+    Bounds, CrsModel, LonSpan, Projection, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857,
+};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
 
-pub use cogzilla_proj::parse_coord_crs_with_epsg;
+/// Parse a user CRS string (`EPSG:32610`, `CRS84`, URN, OGC URL, PROJ4 fragment, ...) into
+/// `(CrsModel, authority_code)`, returning a human-readable error message on failure.
+pub fn parse_coord_crs_with_epsg(raw: &str) -> Result<(CrsModel, u32), String> {
+    match CrsModel::from_user_str(raw) {
+        Ok((model, Some(code))) => Ok((model, code)),
+        Ok((_, None)) => Err(format!("CRS {raw:?} has no authority code")),
+        Err(e) => Err(e.to_string()),
+    }
+}
 
 /// Compute the buffered WebMercator (EPSG:3857) bounding box for tile `(z, x, y)`.
 pub fn web_mercator_buffered_3857_bbox(
@@ -18,7 +28,7 @@ pub fn web_mercator_buffered_3857_bbox(
     buffer: f32,
     tile_size: u32,
 ) -> [f64; 4] {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z, x, y });
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(TileCoord::new(z, x, y)).to_array();
     let pad_x = (max_x - min_x) * (buffer as f64 / tile_size as f64);
     let pad_y = (max_y - min_y) * (buffer as f64 / tile_size as f64);
     [min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y]
@@ -31,8 +41,12 @@ pub fn dataset_native_crs_and_bounds_with_ortho<S: CogBlockStore>(
 ) -> Result<(CrsModel, Option<u16>, [f64; 4]), TilerError> {
     if let Some(resolved) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
         let full = cog.index.full_res();
-        let rb = resolved.model.wgs84_bounds(full.width, full.height, resolved.base_height);
-        return Ok((CrsModel::Geographic, Some(4326), rb));
+        let rb = resolved
+            .model
+            .wgs84_bounds(full.width, full.height, resolved.base_height)
+            .to_unwrapped_bounds()
+            .to_array();
+        return Ok((CrsModel::WGS84, Some(4326), rb));
     }
     let crs = tiler.get_or_build_crs(cog)?;
     let (native_epsg, native_bounds) = cog_native_epsg_and_bounds(cog);
@@ -57,11 +71,11 @@ pub(crate) fn project_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Option<[f
         return Some(wgs84);
     }
     let [w, mut s, e, mut n] = wgs84;
-    let unshifted_grid = match dst {
-        CrsModel::GridShifted { inner, .. } => &**inner,
-        d => d,
-    };
-    if matches!(unshifted_grid, CrsModel::TransverseMercator(_)) {
+    // Old `GridShifted { inner: TransverseMercator }` unwrapped only a grid bridge; a
+    // Helmert-shifted TM was not clamped. Preserve that.
+    let is_tm = matches!(dst.projection(), Projection::TransverseMercator(_))
+        && !matches!(dst.datum_bridge(), cogzilla_proj::DatumBridge::Helmert(_));
+    if is_tm {
         const MAX_TM_LAT: f64 = 89.35;
         s = s.clamp(-MAX_TM_LAT, MAX_TM_LAT);
         n = n.clamp(-MAX_TM_LAT, MAX_TM_LAT);
@@ -72,8 +86,8 @@ pub(crate) fn project_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Option<[f
     let span = LonSpan::from_west_east(w, e)?;
     let mut acc = EdgeBoundsAcc::new(f64::INFINITY);
     for (west, east) in span.parts() {
-        if matches!(dst.unshifted(), CrsModel::PolarStereographic(_)) {
-            let [x0, y0, x1, y1] = CrsModel::Geographic.transform_bbox(dst, [west, s, east, n])?;
+        if matches!(dst.projection(), Projection::PolarStereographic(_)) {
+            let [x0, y0, x1, y1] = CrsModel::WGS84.transformer_to(dst).bounds(cogzilla_proj::Bounds::from_array([west, s, east, n])).ok().map(cogzilla_proj::Bounds::to_array)?;
             acc.push_point(Some((x0, y0)));
             acc.push_point(Some((x1, y1)));
             continue;
@@ -151,7 +165,7 @@ pub(crate) fn raw_coord_to_wgs84(
     let (lon, lat) = match coord_crs {
         None => (x, y),
         Some(crs) if crs.is_wgs84_degrees() => (x, y),
-        Some(CrsModel::Epsg3857) => mercator_to_lonlat_deg(x, y),
+        Some(crs) if *crs == CrsModel::WEB_MERCATOR => mercator_to_lonlat_deg(x, y),
         Some(crs) => crs.to_lonlat_deg(x, y),
     };
     if !lon.is_finite() || !lat.is_finite() {
@@ -191,8 +205,8 @@ pub fn bbox_to_wgs84(
     if crs.is_wgs84_degrees() {
         return Ok(bbox);
     }
-    if matches!(crs.unshifted(), CrsModel::Mollweide(_)) {
-        return crs.wgs84_bounds_of_bbox(bbox).ok_or_else(|| {
+    if matches!(crs.projection(), Projection::Mollweide(_)) {
+        return crs.transformer_to(&cogzilla_proj::CrsModel::WGS84).bounds(cogzilla_proj::Bounds::from_array(bbox)).ok().map(cogzilla_proj::Bounds::to_array).ok_or_else(|| {
             TilerError::NotFound(format!("bbox {bbox:?} is outside Mollweide projection domain"))
         });
     }
@@ -254,10 +268,10 @@ pub(crate) fn unproject_bbox_to_wgs84(bbox: [f64; 4], crs: &CrsModel) -> Option<
     let is_line_pole = crs.is_geographic()
         || crs.is_web_mercator()
         || matches!(
-            crs,
-            CrsModel::WorldMercator
-                | CrsModel::CylindricalEqualArea(_)
-                | CrsModel::EqualEarth(_)
+            crs.projection(),
+            Projection::WorldMercator
+                | Projection::CylindricalEqualArea(_)
+                | Projection::EqualEarth(_)
         );
     if !is_line_pole {
         let (bx0, bx1) = (x0.min(x1), x0.max(x1));
@@ -398,7 +412,7 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
             (tms_def.crs_model()?, tb)
         } else {
             (
-                CrsModel::Epsg3857,
+                CrsModel::WEB_MERCATOR,
                 web_mercator_buffered_3857_bbox(tile.z, tile.x, tile.y, buffer, tile_size),
             )
         };
@@ -419,6 +433,8 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
             full.width,
             full.height,
         )
+        .to_unwrapped_bounds()
+        .to_array()
     });
     if let Some(tms_def) = cogzilla_tms::lookup_tms(tms) {
         let Some(tb) = tms_def.tile_bounds(tile.z, tile.x, tile.y, buffer, tile_size) else {
@@ -427,7 +443,7 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
         let dst_crs = tms_def.crs_model()?;
         if cw.is_finite() && cs.is_finite() && ce.is_finite() && cn.is_finite() {
             match dst_crs {
-                CrsModel::Epsg3857 => {
+                CrsModel::WEB_MERCATOR => {
                     let (lon0, lat0) = mercator_to_lonlat_deg(tb[0], tb[1]);
                     let (lon1, lat1) = mercator_to_lonlat_deg(tb[2], tb[3]);
                     let tw = [lon0.min(lon1), lat0.min(lat1), lon0.max(lon1), lat0.max(lat1)];
@@ -438,12 +454,13 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
                         && full.pixel_to_crs.is_axis_aligned()
                         && (crs.is_web_mercator()
                             || crs.is_geographic()
-                            || matches!(*crs, CrsModel::CylindricalEqualArea(_)))
+                            || (crs.datum_bridge().is_wgs84()
+                                && matches!(crs.projection(), Projection::CylindricalEqualArea(_))))
                     {
                         return Ok(true);
                     }
                 }
-                CrsModel::Geographic => {
+                CrsModel::WGS84 => {
                     if !wgs84_bboxes_intersect(tb, [cw, cs, ce, cn]) {
                         return Ok(false);
                     }
@@ -451,7 +468,8 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
                         && full.pixel_to_crs.is_axis_aligned()
                         && (crs.is_web_mercator()
                             || crs.is_geographic()
-                            || matches!(*crs, CrsModel::CylindricalEqualArea(_)))
+                            || (crs.datum_bridge().is_wgs84()
+                                && matches!(crs.projection(), Projection::CylindricalEqualArea(_))))
                     {
                         return Ok(true);
                     }
@@ -472,7 +490,7 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
             return Ok(false);
         }
     }
-    Ok(tile_box_intersects_cog(&crs, full, &CrsModel::Epsg3857, tb))
+    Ok(tile_box_intersects_cog(&crs, full, &CrsModel::WEB_MERCATOR, tb))
 }
 
 /// Compute the unrounded float native pixel dimensions `(w_f, h_f)` for a bounding box against
@@ -584,7 +602,7 @@ pub fn native_bbox_dims_in_crs_f64(
     let lon_domain = src_crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
     for (lon, lat) in pts {
         let (sx, sy) = src_crs.from_lonlat_deg(lon, lat);
-        let sx = lon_domain.wrap_lon_into_domain(sx);
+        let sx = lon_domain.wrap(sx);
         if sx.is_finite() && sy.is_finite() {
             let (col, row) = crs_to_px.forward(sx, sy);
             if col.is_finite() && row.is_finite() {
@@ -673,7 +691,7 @@ impl PixelFootprint {
             let (dx, dy) = if src == dst {
                 (dx, dy)
             } else {
-                let project = |x, y| dst_to_src_crs(dst, src, cogzilla_proj::LonDomain::NONE, x, y);
+                let project = |x, y| dst_to_src_crs(dst, src, cogzilla_proj::LonDomain::Unwrapped, x, y);
                 let (sx, sy) = project(x, y);
                 let (ex, ey) = project(x + dx, y + dy);
                 let ex = if src.is_geographic() { cogzilla_proj::unwrap_lon_near(ex, sx) } else { ex };
@@ -797,9 +815,9 @@ pub(crate) fn dst_to_src_crs(
     x: f64,
     y: f64,
 ) -> (f64, f64) {
-    let (sx, sy) = match dst_crs {
-        CrsModel::Epsg3857 => src_crs.from_3857(x, y),
-        CrsModel::Geographic => {
+    let (sx, sy) = match *dst_crs {
+        CrsModel::WEB_MERCATOR => cogzilla_proj::tiles::from_3857(src_crs, x, y),
+        CrsModel::WGS84 => {
             let lon = if x > 180.0 {
                 x - 360.0
             } else if x < -180.0 {
@@ -809,8 +827,8 @@ pub(crate) fn dst_to_src_crs(
             };
             src_crs.from_lonlat_deg(lon, y)
         }
-        other => {
-            let (lon, lat) = other.to_lonlat_deg(x, y);
+        _ => {
+            let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
             if lon.is_finite() && lat.is_finite() {
                 src_crs.from_lonlat_deg(lon, lat)
             } else {
@@ -818,7 +836,7 @@ pub(crate) fn dst_to_src_crs(
             }
         }
     };
-    (lon_domain.wrap_lon_into_domain(sx), sy)
+    (lon_domain.wrap(sx), sy)
 }
 
 /// Context for [`project_dst_to_ifd_uv`].
@@ -859,7 +877,7 @@ pub(crate) fn project_dst_to_ifd_uv(
     let (sx, sy) = dst_to_src_crs(ctx.dst_crs, ctx.src_crs, ctx.lon_domain, x_coord, y_coord);
     if sx.is_finite() && sy.is_finite() {
         let (col, row) = match ctx.gcp_poly {
-            Some(poly) => cogzilla_proj::gcp_crs_to_pixel(poly, sx, sy),
+            Some(poly) => poly.crs_to_pixel(sx, sy),
             None => ctx.crs_to_pixel.forward(sx, sy),
         };
         (col - 0.5, row - 0.5)
@@ -871,7 +889,7 @@ pub(crate) fn project_dst_to_ifd_uv(
 #[cfg(feature = "vector")]
 #[inline]
 fn unit_square_overlap_area(ring: &[[f64; 2]]) -> f64 {
-    let clipped = cogzilla_kernel::vector::mvt::sutherland_hodgman_clip_ring(ring, 0., 0., 1., 1.);
+    let clipped = cogzilla_kernel::vector::sutherland_hodgman_clip_ring(ring, 0., 0., 1., 1.);
     0.5 * cogzilla_kernel::vector::shoelace_2x_f64(&clipped).abs()
 }
 

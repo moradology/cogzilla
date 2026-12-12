@@ -116,10 +116,18 @@ fn mark_tile_all_nodata(tile: &mut DecodedTile) {
     for b in &mut tile.bands {
         match b.data {
             BandData::F64(ref mut s) => s.fill(f64::NAN),
-            BandData::I64 { ref data, ref mut valid, .. } => {
+            BandData::I64 {
+                ref data,
+                ref mut valid,
+                ..
+            } => {
                 *valid = Some(vec![0u8; data.len()].into_boxed_slice());
             }
-            BandData::U64 { ref data, ref mut valid, .. } => {
+            BandData::U64 {
+                ref data,
+                ref mut valid,
+                ..
+            } => {
                 *valid = Some(vec![0u8; data.len()].into_boxed_slice());
             }
             _ => b.data.make_f32_mut().fill(f32::NAN),
@@ -368,10 +376,7 @@ impl SidecarBatch {
     ) -> bool {
         match sidecar {
             ValiditySidecar::Mask(_) => match sidecar.mask_block_plan(ifd, tile_idx) {
-                Some(MaskBlockPlan::SameGrid(SidecarTileRange::Present {
-                    offset,
-                    len,
-                })) => {
+                Some(MaskBlockPlan::SameGrid(SidecarTileRange::Present { offset, len })) => {
                     targets.push(BatchRangeTarget::Mask(slot));
                     reqs.push(TileByteReq {
                         slot: targets.len() - 1,
@@ -632,7 +637,11 @@ pub(super) fn apply_local_sidecar_to_tile(
 
 /// Construct a synthetic uniform tile for `ifd` (`fill = Some(v)` for sparse unwritten-tile fill,
 /// or `fill = None` for an all-nodata / sparse-transparent tile) matching all 6 `BandData` types.
-pub(super) fn synthetic_tile_for_ifd(ifd: &IfdMeta, actual_rows: u32, fill: Option<f64>) -> DecodedTile {
+pub(super) fn synthetic_tile_for_ifd(
+    ifd: &IfdMeta,
+    actual_rows: u32,
+    fill: Option<f64>,
+) -> DecodedTile {
     let bands = match ifd.planar_config {
         PlanarConfig::Chunky => ifd.samples_per_pixel.max(1) as usize,
         _ => 1,
@@ -886,7 +895,10 @@ pub(super) async fn wait_for_block<Fut>(
     cache: &SingleflightBlockCache,
     key: BlockKey,
     mut flight: Arc<crate::cache::InFlightBlock>,
-    #[cfg_attr(not(all(feature = "native-io", not(target_arch = "wasm32"))), allow(unused_variables))]
+    #[cfg_attr(
+        not(all(feature = "native-io", not(target_arch = "wasm32"))),
+        allow(unused_variables)
+    )]
     uri: &str,
     on_absent: impl FnOnce() -> Fut,
 ) -> Result<Option<Arc<DecodedTile>>, IoError>

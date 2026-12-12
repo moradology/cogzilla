@@ -1,7 +1,7 @@
 //! Process-wide transient working-memory budgeting.
 //!
 //! Kept `std`-only with zero dependencies so every crate in the workspace (`cogzilla-io`,
-//! `cogzilla-kernel`, `cogzilla-zonal`, `cogzilla-zarr`, `cogzilla-parquet`, `cogzilla-tiler`,
+//! `cogzilla-kernel`, `cogzilla-zonal`, `cogzilla-zarr`, `parqour`, `cogzilla-tiler`,
 //! `cogzilla-api`, `cogzilla-wasm`, `cogzilla-py`) can share one vocabulary for bounding transient
 //! allocations without depending on an async runtime.
 //!
@@ -50,7 +50,11 @@ pub struct CancelProbe(Option<Arc<AtomicBool>>);
 impl CancelProbe {
     /// Return the typed cancellation error if the owner has dropped its armed trigger.
     pub fn check(&self) -> Result<(), WorkError> {
-        if self.0.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             Err(WorkError::Cancelled)
         } else {
             Ok(())
@@ -282,7 +286,9 @@ impl WorkingMemoryBudget {
     /// [`Self::try_acquire_optional`].
     pub fn register_reclaimer(&self, reclaimer: Arc<dyn Fn() -> usize + Send + Sync>) {
         if let Ok(mut list) = self.reclaimers.0.lock()
-            && !list.iter().any(|existing| Arc::ptr_eq(existing, &reclaimer))
+            && !list
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &reclaimer))
         {
             list.push(reclaimer);
         }
@@ -479,7 +485,11 @@ impl WorkingMemoryBudget {
         self.busy_active.store(true, Ordering::SeqCst);
         // Re-check after publishing `busy_active` (SeqCst pair with `release`) so a
         // concurrent release cannot leave `busy_active` stuck true while idle.
-        if delta <= self.limit_bytes.saturating_sub(self.live_bytes.load(Ordering::SeqCst)) {
+        if delta
+            <= self
+                .limit_bytes
+                .saturating_sub(self.live_bytes.load(Ordering::SeqCst))
+        {
             self.close_burst_locked(&mut guard);
         }
     }
@@ -490,7 +500,11 @@ impl WorkingMemoryBudget {
         let Some(burst) = *guard else {
             return;
         };
-        if burst.needed_bytes <= self.limit_bytes.saturating_sub(self.live_bytes.load(Ordering::Acquire)) {
+        if burst.needed_bytes
+            <= self
+                .limit_bytes
+                .saturating_sub(self.live_bytes.load(Ordering::Acquire))
+        {
             self.close_burst_locked(&mut guard);
         }
     }

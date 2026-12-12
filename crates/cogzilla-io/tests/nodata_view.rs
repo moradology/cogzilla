@@ -15,7 +15,9 @@ fn require_fixture(rel: &str) -> Option<PathBuf> {
         Some("true" | "1" | "TRUE")
     );
     let allow_missing = matches!(
-        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES").ok().as_deref(),
+        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES")
+            .ok()
+            .as_deref(),
         Some("true" | "1" | "TRUE")
     );
     if is_ci && !allow_missing {
@@ -41,16 +43,31 @@ async fn nodata_view_shares_the_parent_and_keeps_its_source() {
     assert_eq!(cog.index.nodata, Some(0.0), "the fixture's own nodata");
     assert_eq!(cog.source_id, cog.id);
 
-    assert!(Arc::ptr_eq(&store.with_nodata(&cog, None), &cog), "no override");
-    assert!(Arc::ptr_eq(&store.with_nodata(&cog, Some(0.0)), &cog), "the file's own value");
+    assert!(
+        Arc::ptr_eq(&store.with_nodata(&cog, None), &cog),
+        "no override"
+    );
+    assert!(
+        Arc::ptr_eq(&store.with_nodata(&cog, Some(0.0)), &cog),
+        "the file's own value"
+    );
 
     let view = store.with_nodata(&cog, Some(1000.0));
     assert_ne!(view.id, cog.id, "decoded apart from the file's blocks");
-    assert_eq!(view.source_id, cog.id, "a change found through the view evicts the parent");
+    assert_eq!(
+        view.source_id, cog.id,
+        "a change found through the view evicts the parent"
+    );
     assert_eq!(view.index.nodata, Some(1000.0));
     assert_eq!(view.index.nodata_f64, Some(1000.0));
-    assert!(Arc::ptr_eq(&view.index.ifds, &cog.index.ifds), "the tile tables are not copied");
-    assert!(Arc::ptr_eq(&store.with_nodata(&cog, Some(1000.0)), &view), "one view per value");
+    assert!(
+        Arc::ptr_eq(&view.index.ifds, &cog.index.ifds),
+        "the tile tables are not copied"
+    );
+    assert!(
+        Arc::ptr_eq(&store.with_nodata(&cog, Some(1000.0)), &view),
+        "one view per value"
+    );
     assert!(!Arc::ptr_eq(&store.with_nodata(&cog, Some(7.0)), &view));
 
     store.clear_open_uris();
@@ -87,20 +104,37 @@ async fn nodata_view_reads_unwritten_tiles_as_the_files_nodata() {
     let tiles = [Some(0), Some(1)];
 
     let own = store.get_blocks(&cog, 0, &tiles).await.unwrap();
-    assert!(own[0].is_none(), "the file's read: the unwritten tile is no data");
+    assert!(
+        own[0].is_none(),
+        "the file's read: the unwritten tile is no data"
+    );
     assert_eq!(own[1].as_ref().unwrap().bands[0].data.get_f32(0), 7.0);
 
     let view = store.with_nodata(&cog, Some(7.0));
     assert_eq!(view.sparse_fill, Some(0.0));
     let blocks = store.get_blocks(&view, 0, &tiles).await.unwrap();
-    let fill = &blocks[0].as_ref().expect("the unwritten tile is the file's nodata, now data").bands[0];
+    let fill = &blocks[0]
+        .as_ref()
+        .expect("the unwritten tile is the file's nodata, now data")
+        .bands[0];
     assert!(fill.stats.no_nodata && !fill.stats.all_nodata);
-    assert_eq!((fill.width, fill.height, fill.data.get_f32(0), fill.data.get_f32(255)), (16, 16, 0.0, 0.0));
+    assert_eq!(
+        (
+            fill.width,
+            fill.height,
+            fill.data.get_f32(0),
+            fill.data.get_f32(255)
+        ),
+        (16, 16, 0.0, 0.0)
+    );
     let sevens = &blocks[1].as_ref().unwrap().bands[0];
     assert!(sevens.data.get_f32(0).is_nan(), "7 is the view's nodata");
 
     // A NaN nodata on integers masks nothing: the file's 0s, written or not, are data.
-    assert_eq!(store.with_nodata(&cog, Some(f64::NAN)).sparse_fill, Some(0.0));
+    assert_eq!(
+        store.with_nodata(&cog, Some(f64::NAN)).sparse_fill,
+        Some(0.0)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -113,10 +147,19 @@ async fn nodata_views_share_one_fill_tile() {
     write_sparse_u16(&path, true);
     let store = CogStore::new(16 * 1024 * 1024);
     let cog = store.register_local("sparse", &path).unwrap();
-    let a = store.get_blocks(&store.with_nodata(&cog, Some(7.0)), 0, &[Some(0)]).await.unwrap();
-    let b = store.get_blocks(&store.with_nodata(&cog, Some(5.0)), 0, &[Some(0)]).await.unwrap();
+    let a = store
+        .get_blocks(&store.with_nodata(&cog, Some(7.0)), 0, &[Some(0)])
+        .await
+        .unwrap();
+    let b = store
+        .get_blocks(&store.with_nodata(&cog, Some(5.0)), 0, &[Some(0)])
+        .await
+        .unwrap();
     assert!(Arc::ptr_eq(a[0].as_ref().unwrap(), b[0].as_ref().unwrap()));
-    assert!(store.cache.current_bytes() >= 16 * 16 * 4, "held in the block cache, under its budget");
+    assert!(
+        store.cache.current_bytes() >= 16 * 16 * 4,
+        "held in the block cache, under its budget"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -133,8 +176,14 @@ async fn sparse_tiff_without_nodata_reads_unwritten_tiles_as_valid_zeros() {
     let cog = store.register_local("sparse_no_nd", &path).unwrap();
     assert_eq!(cog.sparse_fill, Some(0.0));
 
-    let blocks = store.get_blocks(&cog, 0, &[Some(0), Some(1)]).await.unwrap();
-    let fill = &blocks[0].as_ref().expect("unwritten tile without nodata must be valid 0s").bands[0];
+    let blocks = store
+        .get_blocks(&cog, 0, &[Some(0), Some(1)])
+        .await
+        .unwrap();
+    let fill = &blocks[0]
+        .as_ref()
+        .expect("unwritten tile without nodata must be valid 0s")
+        .bands[0];
     assert!(fill.stats.no_nodata && !fill.stats.all_nodata);
     assert_eq!((fill.data.get_f32(0), fill.data.get_f32(255)), (0.0, 0.0));
     assert_eq!(blocks[1].as_ref().unwrap().bands[0].data.get_f32(0), 7.0);
@@ -142,7 +191,10 @@ async fn sparse_tiff_without_nodata_reads_unwritten_tiles_as_valid_zeros() {
     let nd0 = store.with_nodata(&cog, Some(0.0));
     assert_eq!(nd0.sparse_fill, None);
     let masked = store.get_blocks(&nd0, 0, &[Some(0)]).await.unwrap();
-    assert!(masked[0].is_none(), "?nodata=0 masks the unwritten 0-filled tile");
+    assert!(
+        masked[0].is_none(),
+        "?nodata=0 masks the unwritten 0-filled tile"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -195,8 +247,15 @@ async fn with_nodata_preserves_f64_precision_for_uint32_and_int32() {
     assert_eq!(u32_view.index.nodata_f64, Some(4294967295.0));
     let u32_blocks = store.get_blocks(&u32_view, 0, &[Some(0)]).await.unwrap();
     let u32_band = &u32_blocks[0].as_ref().unwrap().bands[0];
-    assert!(u32_band.data.get_f64(0).is_nan(), "UInt32 4294967295 must be masked as nodata");
-    assert_eq!(u32_band.data.get_f64(8), 4294967294.0, "UInt32 4294967294 must remain valid");
+    assert!(
+        u32_band.data.get_f64(0).is_nan(),
+        "UInt32 4294967295 must be masked as nodata"
+    );
+    assert_eq!(
+        u32_band.data.get_f64(8),
+        4294967294.0,
+        "UInt32 4294967294 must remain valid"
+    );
 
     // 2. Int32: left half = 16777217 (nodata override, > 2^24), right half = 16777216 (valid,
     //    equals 16777217.0 as f32 so f32 truncation would wrongly mask it!).
@@ -214,8 +273,15 @@ async fn with_nodata_preserves_f64_precision_for_uint32_and_int32() {
     assert_eq!(i32_view.index.nodata_f64, Some(16_777_217.0));
     let i32_blocks = store.get_blocks(&i32_view, 0, &[Some(0)]).await.unwrap();
     let i32_band = &i32_blocks[0].as_ref().unwrap().bands[0];
-    assert!(i32_band.data.get_f64(0).is_nan(), "Int32 16777217 must be masked as nodata");
-    assert_eq!(i32_band.data.get_f64(8), 16_777_216.0, "Int32 16777216 must remain valid");
+    assert!(
+        i32_band.data.get_f64(0).is_nan(),
+        "Int32 16777217 must be masked as nodata"
+    );
+    assert_eq!(
+        i32_band.data.get_f64(8),
+        16_777_216.0,
+        "Int32 16777216 must remain valid"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

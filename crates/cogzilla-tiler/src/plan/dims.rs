@@ -189,11 +189,11 @@ pub fn resolve_resample<S: CogBlockStore>(
     let crs_res = if let Some(t) = tiler {
         t.get_or_build_crs(cog).ok()
     } else {
-        cogzilla_proj::CrsModel::from_geo_keys(gk).ok()
+        gk.to_crs_model().ok()
     };
     let same_crs = match crs_res {
-        Some(cogzilla_proj::CrsModel::Epsg3857) => target_epsg == 3857,
-        Some(ref c) if c.is_wgs84_degrees() => cogzilla_proj::CrsModel::from_epsg(target_epsg)
+        Some(cogzilla_proj::CrsModel::WEB_MERCATOR) => target_epsg == 3857,
+        Some(ref c) if c.is_wgs84_degrees() => cogzilla_proj::CrsModel::from_epsg(u32::from(target_epsg))
             .is_ok_and(|t| t.is_wgs84_degrees()),
         _ => false,
     };
@@ -278,23 +278,48 @@ pub fn has_embedded_palette(
         && cog.index.color_map.is_some()
 }
 
+/// How a request's custom colormap JSON is read: `colormap_type=linear` makes an object a
+/// linear ramp blended in `space` (`colormap_space=`); otherwise it is a discrete class map.
+pub fn colormap_json_kind(linear: bool, space: cogzilla_kernel::ColormapSpace) -> cogzilla_kernel::colormap::JsonKind {
+    if linear {
+        cogzilla_kernel::colormap::JsonKind::Linear(space)
+    } else {
+        cogzilla_kernel::colormap::JsonKind::Discrete
+    }
+}
+
+/// Parse a request's custom colormap JSON. An explicit `rescale` keys the map by rescaled
+/// bytes instead of raw pixel values; empty `{}` / `[]` means no colormap (`Ok(None)`).
+pub fn parse_custom_colormap(
+    json: &str,
+    rescale_explicit: bool,
+    kind: cogzilla_kernel::colormap::JsonKind,
+) -> Result<Option<cogzilla_kernel::CustomColormapLookup>, cogzilla_kernel::colormap::ColormapError> {
+    cogzilla_kernel::CustomColormapLookup::from_json(
+        json,
+        kind,
+        cogzilla_kernel::ColormapKeys::from_rescale_explicit(rescale_explicit),
+    )
+}
+
 /// The colour map a request asks for: its custom JSON map, else the raster's own palette.
 pub fn resolve_custom_lut(
     custom_colormap_json: Option<&str>,
     has_rescale: bool,
-    linear: bool,
+    json_kind: cogzilla_kernel::colormap::JsonKind,
     colormap_explicit: bool,
     cog: Option<&cogzilla_io::OpenedCog>,
     bands: &RenderStyle,
-) -> Result<Option<cogzilla_kernel::CustomColormap>, TilerError> {
+) -> Result<Option<cogzilla_kernel::CustomColormapLookup>, TilerError> {
     if let Some(json) = custom_colormap_json {
-        return cogzilla_kernel::CustomColormap::parse_opt(json, has_rescale, linear).map_err(TilerError::BadRequest);
+        return parse_custom_colormap(json, has_rescale, json_kind)
+            .map_err(|e| TilerError::BadRequest(e.to_string()));
     }
     if let Some(cog) = cog
         && has_embedded_palette(false, colormap_explicit, has_rescale, cog, bands)
         && let Some(pal) = &cog.index.color_map
     {
-        return Ok(Some(cogzilla_kernel::CustomColormap::from_rgba_palette(pal)));
+        return Ok(Some(cogzilla_kernel::CustomColormapLookup::from_rgba_palette(pal)));
     }
     Ok(None)
 }

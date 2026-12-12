@@ -8,7 +8,7 @@ fn slab(vals: &[f32]) -> AlignedF32Slab {
 }
 
 fn sample_geobox(w: u32, h: u32) -> GeoBox {
-    GeoBox::from_bbox([0.0, 0.0, f64::from(w), f64::from(h)], CrsModel::Geographic, w, h).unwrap()
+    GeoBox::from_bbox([0.0, 0.0, f64::from(w), f64::from(h)], CrsModel::WGS84, w, h).unwrap()
 }
 
 #[test]
@@ -237,7 +237,7 @@ fn band_meta_default_and_raster_buffer_dimensions() {
     assert_eq!(meta.wavelength, None);
     assert_eq!(meta.colorinterp, None);
 
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 2.0], CrsModel::Geographic, 4, 2).unwrap();
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 2.0], CrsModel::WGS84, 4, 2).unwrap();
     let buf = RasterBuffer::try_new(
         geobox,
         RasterStorage::ContiguousChw {

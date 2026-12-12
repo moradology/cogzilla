@@ -239,7 +239,7 @@ impl GpuBackend {
             }
             MosaicDispatchPlan::SingleStyled(planes, rescale, colormap, format, return_mask, out_kind) => {
                 let lut = colormap.lut();
-                let lut_u32 = pack_rgb_lut(&lut.rgb);
+                let lut_u32 = pack_rgb_lut(lut.rgb());
                 let mut mosaic_guard = self.lock_or_fallback(&self.mosaic)?;
                 let upload = MosaicUpload::Direct { planes, width, height };
                 if let OutputFormat::Jpeg { quality } = format
@@ -262,7 +262,7 @@ impl GpuBackend {
                 };
                 drop(mosaic_guard);
                 let bytes = match out_kind {
-                    GpuPixelOutput::IndexedU8 => encode_indexed_u8_png(&raw, width, height, &lut.rgb),
+                    GpuPixelOutput::IndexedU8 => encode_indexed_u8_png(&raw, width, height, lut.rgb()),
                     GpuPixelOutput::Rgba8 => encode_rgba(raw, format, return_mask),
                 };
                 Some(MosaicCompositeResult::Bytes(bytes))

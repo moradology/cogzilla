@@ -86,7 +86,10 @@ fn uri_is_remote_and_resolve_child_uri_edge_cases() {
 
     // Absolute children returned trimmed as-is
     assert_eq!(
-        resolve_child_uri("https://a.example/dir/m.json", "  https://b.example/p.parquet "),
+        resolve_child_uri(
+            "https://a.example/dir/m.json",
+            "  https://b.example/p.parquet "
+        ),
         "https://b.example/p.parquet"
     );
     assert_eq!(
@@ -100,7 +103,10 @@ fn uri_is_remote_and_resolve_child_uri_edge_cases() {
         "s3://bucket/hive/year=2024/part.parquet"
     );
     assert_eq!(
-        resolve_child_uri("https://cdn.example/cat/manifest.json", "./parts/p0.parquet"),
+        resolve_child_uri(
+            "https://cdn.example/cat/manifest.json",
+            "./parts/p0.parquet"
+        ),
         "https://cdn.example/cat/parts/p0.parquet"
     );
     assert_eq!(
@@ -237,12 +243,8 @@ fn parse_property_bound_value_covers_objects_arrays_scalars_and_errors() {
         Some(PropertyBound::Float(lo, hi)) if (lo - 0.5).abs() < 1e-12 && (hi - 12.5).abs() < 1e-12
     ));
     assert!(
-        parse_property_bound_value(
-            "eo:cloud_cover",
-            &json!({"min": 20.5, "max": 10.5}),
-            None
-        )
-        .is_none()
+        parse_property_bound_value("eo:cloud_cover", &json!({"min": 20.5, "max": 10.5}), None)
+            .is_none()
     );
 
     // 2-element array for bools and datetime strings (date-only upper bound extends to end of day)
@@ -250,12 +252,8 @@ fn parse_property_bound_value_covers_objects_arrays_scalars_and_errors() {
     assert!(matches!(b.bound, Some(PropertyBound::Bool(false, true))));
 
     // Multi-value datetime string bounds stay StrRange; single-value constant promotes to TimestampNs.
-    let dt_range = parse_property_bound_value(
-        "datetime",
-        &json!(["2024-06-01", "2024-06-02"]),
-        None,
-    )
-    .unwrap();
+    let dt_range =
+        parse_property_bound_value("datetime", &json!(["2024-06-01", "2024-06-02"]), None).unwrap();
     assert!(matches!(
         dt_range.bound,
         Some(PropertyBound::StrRange(ref a, ref b)) if a == "2024-06-01" && b == "2024-06-02"
@@ -368,10 +366,18 @@ fn parse_json_manifest_valid_and_error_cases() {
 
 #[test]
 fn is_iceberg_metadata_checks_format_version_and_table_keys() {
-    assert!(is_iceberg_metadata(&json!({"format-version": 2, "snapshots": []})));
-    assert!(is_iceberg_metadata(&json!({"format-version": 2, "current-snapshot-id": 1})));
-    assert!(is_iceberg_metadata(&json!({"format-version": 1, "partition-spec": []})));
-    assert!(is_iceberg_metadata(&json!({"format-version": 2, "partition-specs": []})));
+    assert!(is_iceberg_metadata(
+        &json!({"format-version": 2, "snapshots": []})
+    ));
+    assert!(is_iceberg_metadata(
+        &json!({"format-version": 2, "current-snapshot-id": 1})
+    ));
+    assert!(is_iceberg_metadata(
+        &json!({"format-version": 1, "partition-spec": []})
+    ));
+    assert!(is_iceberg_metadata(
+        &json!({"format-version": 2, "partition-specs": []})
+    ));
     assert!(!is_iceberg_metadata(&json!({"snapshots": []})));
     assert!(!is_iceberg_metadata(&json!({"format-version": 2})));
 }
@@ -457,7 +463,10 @@ async fn parse_iceberg_metadata_inline_bounds_transforms_and_manifests() {
     .await
     .unwrap();
     assert_eq!(parts.len(), 2);
-    assert_eq!(parts[0].uri, "https://cdn.example/warehouse/stac/data/p0.parquet");
+    assert_eq!(
+        parts[0].uri,
+        "https://cdn.example/warehouse/stac/data/p0.parquet"
+    );
     assert_eq!(parts[0].num_rows, Some(25));
     assert_eq!(
         parts[0].bbox_wgs84,
@@ -548,7 +557,13 @@ async fn parse_iceberg_metadata_inline_bounds_transforms_and_manifests() {
         "snapshots": [{"snapshot-id": 1, "manifest-list": "snap-del.json"}]
     });
     assert!(matches!(
-        parse_iceberg_metadata(&store, "https://cdn.example/warehouse/stac/metadata.json", true, &del_meta).await,
+        parse_iceberg_metadata(
+            &store,
+            "https://cdn.example/warehouse/stac/metadata.json",
+            true,
+            &del_meta
+        )
+        .await,
         Err(CatalogError::BadRequest(_))
     ));
 
@@ -600,17 +615,29 @@ fn union_partition_bounds_and_sum_partition_rows_edge_cases() {
     );
     assert_eq!(
         union_partition_bounds(&[
-            make_part(SpatialBoundEvidence::KnownOuterBound([-10.0, 2.0, 5.0, 8.0]), Some(10)),
+            make_part(
+                SpatialBoundEvidence::KnownOuterBound([-10.0, 2.0, 5.0, 8.0]),
+                Some(10)
+            ),
             make_part(SpatialBoundEvidence::Unknown, Some(5)),
-            make_part(SpatialBoundEvidence::KnownOuterBound([-2.0, -4.0, 12.0, 6.0]), Some(20)),
+            make_part(
+                SpatialBoundEvidence::KnownOuterBound([-2.0, -4.0, 12.0, 6.0]),
+                Some(20)
+            ),
         ]),
         SpatialBoundEvidence::Unknown
     );
     assert_eq!(
         union_partition_bounds(&[
-            make_part(SpatialBoundEvidence::KnownOuterBound([-10.0, 2.0, 5.0, 8.0]), Some(10)),
+            make_part(
+                SpatialBoundEvidence::KnownOuterBound([-10.0, 2.0, 5.0, 8.0]),
+                Some(10)
+            ),
             make_part(SpatialBoundEvidence::Empty, Some(0)),
-            make_part(SpatialBoundEvidence::KnownOuterBound([-2.0, -4.0, 12.0, 6.0]), Some(20)),
+            make_part(
+                SpatialBoundEvidence::KnownOuterBound([-2.0, -4.0, 12.0, 6.0]),
+                Some(20)
+            ),
         ]),
         SpatialBoundEvidence::KnownOuterBound([-10.0, -4.0, 12.0, 8.0])
     );
@@ -653,7 +680,7 @@ async fn open_parquet_partition_handles_not_found_and_no_suffix_fallback() {
     let opened = open_parquet_partition(&no_suffix, "https://cdn.example/valid.parquet")
         .await
         .unwrap();
-    assert_eq!(opened.meta.num_rows, 1);
+    assert_eq!(opened.meta().num_rows(), 1);
     assert_eq!(
         opened.bounds_wgs84,
         SpatialBoundEvidence::KnownOuterBound([-10.0, -5.0, 10.0, 5.0])

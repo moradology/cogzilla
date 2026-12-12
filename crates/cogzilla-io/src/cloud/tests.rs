@@ -1,12 +1,18 @@
 use super::*;
+use crate::test_http::{MockHttpServer, MockResponse};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use crate::test_http::{MockHttpServer, MockResponse};
 
 #[test]
 fn parses_gcs_and_azure_uris() {
-    assert_eq!(parse_gcs_uri("gs://my-bkt/a/b.tif"), Some(("my-bkt", "a/b.tif")));
-    assert_eq!(parse_gcs_uri("/vsigs/my-bkt/a/b.tif"), Some(("my-bkt", "a/b.tif")));
+    assert_eq!(
+        parse_gcs_uri("gs://my-bkt/a/b.tif"),
+        Some(("my-bkt", "a/b.tif"))
+    );
+    assert_eq!(
+        parse_gcs_uri("/vsigs/my-bkt/a/b.tif"),
+        Some(("my-bkt", "a/b.tif"))
+    );
     assert_eq!(parse_gcs_uri("s3://my-bkt/a.tif"), None);
 
     let az1 = parse_azure_uri("az://cont/dir/cog.tif", Some("myacct")).unwrap();
@@ -36,24 +42,28 @@ fn parses_gcs_and_azure_uris() {
     .unwrap();
     assert!(auth.starts_with("SharedKey myacct:"));
     // Non-canonical / malformed base64 keys must be rejected cleanly
-    assert!(sign_azure_shared_key(
-        "myacct",
-        "cont",
-        "cog.tif",
-        "bytes=0-15",
-        "Thu, 01 Jan 1970 00:00:00 GMT",
-        "not*valid*base64!",
-    )
-    .is_none());
-    assert!(sign_azure_shared_key(
-        "myacct",
-        "cont",
-        "cog.tif",
-        "bytes=0-15",
-        "Thu, 01 Jan 1970 00:00:00 GMT",
-        "AAAAA",
-    )
-    .is_none());
+    assert!(
+        sign_azure_shared_key(
+            "myacct",
+            "cont",
+            "cog.tif",
+            "bytes=0-15",
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "not*valid*base64!",
+        )
+        .is_none()
+    );
+    assert!(
+        sign_azure_shared_key(
+            "myacct",
+            "cont",
+            "cog.tif",
+            "bytes=0-15",
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "AAAAA",
+        )
+        .is_none()
+    );
 }
 
 #[tokio::test]
@@ -133,7 +143,10 @@ async fn gcs_and_azure_range_fetches_retry_503_and_send_auth_headers() {
 
 #[test]
 fn parse_gcs_and_azure_uri_reject_ssrf_and_invalid_names() {
-    assert_eq!(parse_gcs_uri("gs://gcp-public-data-landsat/a.tif"), Some(("gcp-public-data-landsat", "a.tif")));
+    assert_eq!(
+        parse_gcs_uri("gs://gcp-public-data-landsat/a.tif"),
+        Some(("gcp-public-data-landsat", "a.tif"))
+    );
     for bad in [
         "gs://attacker.example?/k",
         "gs://bucket#frag/k",
@@ -141,10 +154,17 @@ fn parse_gcs_and_azure_uri_reject_ssrf_and_invalid_names() {
         "gs://UPPERCASE/k",
         "gs://ab/k",
     ] {
-        assert!(parse_gcs_uri(bad).is_none(), "expected GCS rejection for {bad}");
+        assert!(
+            parse_gcs_uri(bad).is_none(),
+            "expected GCS rejection for {bad}"
+        );
     }
 
-    let ok = parse_azure_uri("abfss://sentinel2@pcdata.dfs.core.windows.net/a/b.tif", None).unwrap();
+    let ok = parse_azure_uri(
+        "abfss://sentinel2@pcdata.dfs.core.windows.net/a/b.tif",
+        None,
+    )
+    .unwrap();
     assert_eq!(ok.account, "pcdata");
     assert_eq!(ok.container, "sentinel2");
     assert_eq!(ok.blob, "a/b.tif");
@@ -158,7 +178,10 @@ fn parse_gcs_and_azure_uri_reject_ssrf_and_invalid_names() {
         "abfss://cont@attacker.example?/b",
         "abfss://bad..cont@pcdata.dfs.core.windows.net/b",
     ] {
-        assert!(parse_azure_uri(bad, None).is_none(), "expected Azure rejection for {bad}");
+        assert!(
+            parse_azure_uri(bad, None).is_none(),
+            "expected Azure rejection for {bad}"
+        );
     }
 }
 
@@ -181,18 +204,36 @@ fn ss1_parse_azure_connection_string_extracts_all_fields() {
         cs_sas.resolved_endpoint().as_deref(),
         Some("http://127.0.0.1:10000/devstoreaccount1")
     );
-    assert_eq!(cs_sas.sas_token.as_deref(), Some("sv=2020-10-02&sig=xyz%3D"));
+    assert_eq!(
+        cs_sas.sas_token.as_deref(),
+        Some("sv=2020-10-02&sig=xyz%3D")
+    );
 
     // SAS-only connection string infers AccountName from BlobEndpoint host.
     let cs_sas_cloud = parse_azure_connection_string(
         "BlobEndpoint=https://myacct.blob.core.windows.net;SharedAccessSignature=sv=2020-10-02&sig=abc",
     );
-    assert_eq!(cs_sas_cloud.inferred_account_name().as_deref(), Some("myacct"));
+    assert_eq!(
+        cs_sas_cloud.inferred_account_name().as_deref(),
+        Some("myacct")
+    );
 
     // Non-epoch date string in expires_on must NOT parse as Unix epoch 2026 or 11.
-    assert_eq!(extract_json_u64(r#"{"expires_on":"2026-11-27T02:00:00Z"}"#, "expires_on"), None);
-    assert_eq!(extract_json_u64(r#"{"expires_on":"11/27/2026 02:00:00 +00:00"}"#, "expires_on"), None);
-    assert_eq!(extract_json_u64(r#"{"expires_on":"4102444800"}"#, "expires_on"), Some(4102444800));
+    assert_eq!(
+        extract_json_u64(r#"{"expires_on":"2026-11-27T02:00:00Z"}"#, "expires_on"),
+        None
+    );
+    assert_eq!(
+        extract_json_u64(
+            r#"{"expires_on":"11/27/2026 02:00:00 +00:00"}"#,
+            "expires_on"
+        ),
+        None
+    );
+    assert_eq!(
+        extract_json_u64(r#"{"expires_on":"4102444800"}"#, "expires_on"),
+        Some(4102444800)
+    );
 }
 
 #[tokio::test]
@@ -201,7 +242,12 @@ async fn ss1_azure_imds_and_gcs_hmac_and_sa_jwt_work_end_to_end() {
 
     // 1. Azure IMDS managed identity token fetch + quoted expires_on parsing
     let imds_srv = MockHttpServer::spawn(|req| {
-        assert!(req.raw.contains("resource=https%3A%2F%2Fstorage.azure.com%2F"), "{}", req.raw);
+        assert!(
+            req.raw
+                .contains("resource=https%3A%2F%2Fstorage.azure.com%2F"),
+            "{}",
+            req.raw
+        );
         assert!(req.raw.contains("client_id=cid-123"), "{}", req.raw);
         assert_eq!(req.header("metadata"), Some("true"));
         MockResponse::ok(r#"{"access_token":"az-imds-tok","expires_on":"4102444800"}"#)
@@ -224,7 +270,11 @@ async fn ss1_azure_imds_and_gcs_hmac_and_sa_jwt_work_end_to_end() {
 
     // 2. GCS HMAC keys (SigV4 signing against storage.googleapis.com / custom endpoint)
     let hmac_srv = MockHttpServer::spawn(|req| {
-        assert!(req.raw.contains("AWS4-HMAC-SHA256 Credential=GOOG1ETEST/"), "{}", req.raw);
+        assert!(
+            req.raw.contains("AWS4-HMAC-SHA256 Credential=GOOG1ETEST/"),
+            "{}",
+            req.raw
+        );
         assert!(req.raw.contains("/auto/s3/aws4_request"), "{}", req.raw);
         MockResponse::partial("HMACDATA", 0, 7, 8)
     })
@@ -259,7 +309,13 @@ async fn ss1_azure_imds_and_gcs_hmac_and_sa_jwt_work_end_to_end() {
 
     // 3. GCS service-account JSON key -> RS256 JWT -> OAuth2 token exchange
     if let Ok(out) = std::process::Command::new("openssl")
-        .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"])
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+        ])
         .output()
         && out.status.success()
     {
@@ -268,7 +324,9 @@ async fn ss1_azure_imds_and_gcs_hmac_and_sa_jwt_work_end_to_end() {
         let tok_srv = MockHttpServer::spawn(|req| {
             assert!(req.raw.starts_with("POST /token HTTP/1.1"), "{}", req.raw);
             assert!(
-                req.raw.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion="),
+                req.raw.contains(
+                    "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion="
+                ),
                 "{}",
                 req.raw
             );
@@ -297,7 +355,8 @@ async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
     let client = reqwest::Client::new();
 
     // 1. GCS service account with bad private key -> gcs-sa / jwt_sign (no PEM leaked)
-    let bad_pem = "-----BEGIN PRIVATE KEY-----\nSECRET_PRIVATE_KEY_MATERIAL_939\n-----END PRIVATE KEY-----";
+    let bad_pem =
+        "-----BEGIN PRIVATE KEY-----\nSECRET_PRIVATE_KEY_MATERIAL_939\n-----END PRIVATE KEY-----";
     let bad_sa = GcsServiceAccount {
         client_email: "sa@proj.iam.gserviceaccount.com".into(),
         private_key_pem: bad_pem.into(),
@@ -309,7 +368,11 @@ async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
         .unwrap_err();
     assert_eq!(sa_err.provider, "gcs-sa");
     assert_eq!(sa_err.stage, "jwt_sign");
-    assert!(!sa_err.to_string().contains("SECRET_PRIVATE_KEY_MATERIAL_939"));
+    assert!(
+        !sa_err
+            .to_string()
+            .contains("SECRET_PRIVATE_KEY_MATERIAL_939")
+    );
 
     // 2. Azure IMDS non-2xx and malformed JSON (never leaks secret header or body)
     let secret_hdr = "SUPER_SECRET_AZURE_IDENTITY_HDR_939";
@@ -341,14 +404,10 @@ async fn issue_939_cloud_token_errors_and_403_diagnostic_surfacing() {
     assert!(!az_status_err.to_string().contains(secret_hdr));
     assert!(!az_status_err.to_string().contains(secret_body));
 
-    let az_parse_err = fetch_azure_imds_token_from(
-        &client,
-        &format!("http://{addr}/token"),
-        None,
-        None,
-    )
-    .await
-    .unwrap_err();
+    let az_parse_err =
+        fetch_azure_imds_token_from(&client, &format!("http://{addr}/token"), None, None)
+            .await
+            .unwrap_err();
     assert_eq!(az_parse_err.provider, "azure-imds");
     assert_eq!(az_parse_err.stage, "parse");
     assert!(!az_parse_err.to_string().contains(secret_body));
@@ -633,7 +692,10 @@ fn service_account_json(client_email: &str, private_key_id: &str, token_uri: &st
 #[test]
 fn service_account_private_key_newline_escapes_become_newlines() {
     let json = service_account_json("svc@example.com", "kid1", "https://example.com/token");
-    assert!(json.contains("-----BEGIN PRIVATE KEY-----\\nMII"), "fixture is escaped");
+    assert!(
+        json.contains("-----BEGIN PRIVATE KEY-----\\nMII"),
+        "fixture is escaped"
+    );
     assert!(!json.contains("-----BEGIN PRIVATE KEY-----\nMII"));
     let sa = parse_gcs_service_account_json(&json).unwrap();
     assert_eq!(sa.private_key_pem, TEST_ONLY_PRIVATE_KEY_PEM);
@@ -718,35 +780,86 @@ fn unusable_service_account_file_is_reported_by_path_and_position() {
 
     let err = report("trailing-comma.json", &format!("{{\n{body},\n}}\n"));
     assert_eq!(err.stage, "parse");
-    assert!(err.detail.ends_with("is not valid JSON: trailing comma at line 4 column 1"), "{err}");
+    assert!(
+        err.detail
+            .ends_with("is not valid JSON: trailing comma at line 4 column 1"),
+        "{err}"
+    );
 
     let err = report("comment.json", &format!("{{\n  // my key\n{body}\n}}\n"));
-    assert!(err.detail.ends_with("is not valid JSON: key must be a string at line 2 column 3"), "{err}");
+    assert!(
+        err.detail
+            .ends_with("is not valid JSON: key must be a string at line 2 column 3"),
+        "{err}"
+    );
 
-    let err = report("single-quotes.json", &format!("{{\n{}\n}}\n", body.replace('"', "'")));
-    assert!(err.detail.ends_with("is not valid JSON: key must be a string at line 2 column 3"), "{err}");
+    let err = report(
+        "single-quotes.json",
+        &format!("{{\n{}\n}}\n", body.replace('"', "'")),
+    );
+    assert!(
+        err.detail
+            .ends_with("is not valid JSON: key must be a string at line 2 column 3"),
+        "{err}"
+    );
 
     let err = report("cut-short.json", &format!("{{\n{body}\n"));
-    assert!(err.detail.ends_with("is not valid JSON: EOF while parsing an object at line 4 column 0"), "{err}");
+    assert!(
+        err.detail
+            .ends_with("is not valid JSON: EOF while parsing an object at line 4 column 0"),
+        "{err}"
+    );
 
-    let err = report("page.html", &format!("<html><body>\"private_key\":\"{secret}\"</body></html>"));
-    assert!(err.detail.ends_with("is not valid JSON: expected value at line 1 column 1"), "{err}");
+    let err = report(
+        "page.html",
+        &format!("<html><body>\"private_key\":\"{secret}\"</body></html>"),
+    );
+    assert!(
+        err.detail
+            .ends_with("is not valid JSON: expected value at line 1 column 1"),
+        "{err}"
+    );
 
-    let err = report("lone-surrogate.json", &format!("{{\n  \"note\": \"\\ud83d\",\n{body}\n}}\n"));
-    assert!(err.detail.ends_with("is not valid JSON: unexpected end of hex escape at line 2 column 18"), "{err}");
+    let err = report(
+        "lone-surrogate.json",
+        &format!("{{\n  \"note\": \"\\ud83d\",\n{body}\n}}\n"),
+    );
+    assert!(
+        err.detail
+            .ends_with("is not valid JSON: unexpected end of hex escape at line 2 column 18"),
+        "{err}"
+    );
 
     let err = report("empty.json", "");
-    assert!(err.detail.ends_with("is not valid JSON: EOF while parsing a value at line 1 column 0"), "{err}");
+    assert!(
+        err.detail
+            .ends_with("is not valid JSON: EOF while parsing a value at line 1 column 0"),
+        "{err}"
+    );
 
     let err = report("array.json", "[]");
-    assert!(err.detail.ends_with("is valid JSON, but not a JSON object"), "{err}");
+    assert!(
+        err.detail.ends_with("is valid JSON, but not a JSON object"),
+        "{err}"
+    );
 
     let err = report("no-key.json", "{\"client_email\": \"svc@example.com\"}");
     assert_eq!(err.stage, "parse");
-    assert!(err.detail.ends_with("is valid JSON, but `private_key` is missing, empty or not a string"), "{err}");
+    assert!(
+        err.detail
+            .ends_with("is valid JSON, but `private_key` is missing, empty or not a string"),
+        "{err}"
+    );
 
-    let err = report("no-email.json", &format!("{{\"client_email\": 7, \"private_key\": \"{secret}\"}}"));
-    assert!(err.detail.ends_with("is valid JSON, but `client_email` is missing, empty or not a string"), "{err}");
+    let err = report(
+        "no-email.json",
+        &format!("{{\"client_email\": 7, \"private_key\": \"{secret}\"}}"),
+    );
+    assert!(
+        err.detail
+            .ends_with("is valid JSON, but `client_email` is missing, empty or not a string"),
+        "{err}"
+    );
 
     let missing = dir.join("absent.json");
     let err = read_gcs_service_account_file(missing.to_str().unwrap()).unwrap_err();
@@ -829,7 +942,11 @@ mod json_fields {
 
     #[test]
     fn unicode_escapes() {
-        check_str("k", r#"{"k":"caf\u00e9 \u0041\u005C\u0022"}"#, Some("café A\\\""));
+        check_str(
+            "k",
+            r#"{"k":"caf\u00e9 \u0041\u005C\u0022"}"#,
+            Some("café A\\\""),
+        );
         // An escaped key name is the same key.
         check_str("k", r#"{"\u006b":"v"}"#, Some("v"));
     }
@@ -881,20 +998,12 @@ mod json_fields {
 
     #[test]
     fn string_value_is_number() {
-        check_str(
-            "access_token",
-            r#"{"access_token":123}"#,
-            None,
-        );
+        check_str("access_token", r#"{"access_token":123}"#, None);
     }
 
     #[test]
     fn string_value_is_null() {
-        check_str(
-            "access_token",
-            r#"{"access_token":null}"#,
-            None,
-        );
+        check_str("access_token", r#"{"access_token":null}"#, None);
     }
 
     #[test]
@@ -925,11 +1034,7 @@ mod json_fields {
 
     #[test]
     fn trailing_comma() {
-        check_str(
-            "access_token",
-            r#"{"access_token":"T",}"#,
-            None,
-        );
+        check_str("access_token", r#"{"access_token":"T",}"#, None);
     }
 
     #[test]
@@ -952,29 +1057,17 @@ mod json_fields {
 
     #[test]
     fn empty_string() {
-        check_str(
-            "access_token",
-            r#"{"access_token":""}"#,
-            Some(""),
-        );
+        check_str("access_token", r#"{"access_token":""}"#, Some(""));
     }
 
     #[test]
     fn unsigned_integer() {
-        check_u64(
-            "expires_in",
-            r#"{"expires_in":3599}"#,
-            Some(3599),
-        );
+        check_u64("expires_in", r#"{"expires_in":3599}"#, Some(3599));
     }
 
     #[test]
     fn quoted_integer() {
-        check_u64(
-            "expires_in",
-            r#"{"expires_in":"3599"}"#,
-            Some(3599),
-        );
+        check_u64("expires_in", r#"{"expires_in":"3599"}"#, Some(3599));
     }
 
     #[test]
@@ -984,11 +1077,7 @@ mod json_fields {
 
     #[test]
     fn negative_integer() {
-        check_u64(
-            "expires_in",
-            r#"{"expires_in":-1}"#,
-            None,
-        );
+        check_u64("expires_in", r#"{"expires_in":-1}"#, None);
     }
 
     #[test]
@@ -1002,11 +1091,7 @@ mod json_fields {
 
     #[test]
     fn overflow_u64() {
-        check_u64(
-            "expires_in",
-            r#"{"expires_in":18446744073709551616}"#,
-            None,
-        );
+        check_u64("expires_in", r#"{"expires_in":18446744073709551616}"#, None);
     }
 
     #[test]
@@ -1020,10 +1105,6 @@ mod json_fields {
 
     #[test]
     fn leading_space_in_numeric_string() {
-        check_u64(
-            "expires_in",
-            r#"{"expires_in":" 3599"}"#,
-            None,
-        );
+        check_u64("expires_in", r#"{"expires_in":" 3599"}"#, None);
     }
 }

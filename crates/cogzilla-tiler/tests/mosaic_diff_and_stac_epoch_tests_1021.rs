@@ -180,7 +180,7 @@ async fn mosaic_diff_change_detection_diff_and_ndvi_diff() {
         MosaicWindowSpec::new("2024-06-01T00:00:00Z/2024-06-30T23:59:59Z", Selection::First),
         MosaicWindowSpec::new("2024-09-01T00:00:00Z/2024-09-30T23:59:59Z", Selection::First),
     ];
-    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap();
 
     // 1. Single-output difference expression: t2_b1 - t1_b1 = 10 - 20 = -10.0
     let diff = MosaicDiffReader::new(
@@ -342,7 +342,7 @@ async fn mosaic_diff_nodata_propagation_and_union_where() {
         MosaicWindowSpec::new("2024-06-01T00:00:00Z/2024-06-30T23:59:59Z", Selection::First),
         MosaicWindowSpec::new("2024-09-01T00:00:00Z/2024-09-30T23:59:59Z", Selection::First),
     ];
-    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap();
 
     // 1. Intersection diff propagates nodata from t1's left half.
     let diff = MosaicDiffReader::new(
@@ -492,7 +492,7 @@ async fn mosaic_diff_error_handling_invalid_expr_windows_and_empty_catalog() {
     assert!(empty_diff.try_info().is_err());
     assert_eq!(empty_diff.info().band_count, 1);
 
-    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap();
     if let Ok(buf) = empty_diff.read(&geobox, &ReadOpts::default()).await {
         let alpha = buf.mask().to_alpha_vec(buf.pixels());
         assert!(
@@ -544,7 +544,7 @@ async fn stac_multi_epoch_diff_ndvi_and_multi_output_expr() {
         ],
     );
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap();
 
     // 1. Single-band diff expression (`t2_red - t1_red` = -10.0)
     let diff = StacMultiEpochReader::from_items(
@@ -732,7 +732,7 @@ async fn stac_multi_epoch_nodata_propagation_and_union_where() {
         &[("red", "mem://1021/se_nd/t2_red.tif")],
     );
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap();
 
     // 1. Intersection diff propagates nodata from epoch 1's left half.
     let diff = StacMultiEpochReader::from_items(

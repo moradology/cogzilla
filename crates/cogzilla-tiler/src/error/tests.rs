@@ -31,22 +31,14 @@ fn tiler_error_kind_classifies_every_variant() {
         ErrorKind::Forbidden
     );
 
-    // ProjError
+    // CrsError
     assert_eq!(
-        TilerError::Proj(ProjError::UnsupportedCrs {
-            reason: "polar".into(),
-            projected: Some(9999),
-            geographic: None,
-            coord_trans: None,
-        })
+        TilerError::Proj(CrsError::Unsupported { reason: "polar".into() })
         .kind(),
         ErrorKind::Unsupported
     );
     assert_eq!(
-        TilerError::Proj(ProjError::InvalidCrsString {
-            input: "EPSG:nope".into(),
-            reason: "bad".into(),
-        })
+        TilerError::Proj(CrsError::Invalid { input: "EPSG:nope".into(), reason: "bad".into() })
         .kind(),
         ErrorKind::InvalidInput
     );
@@ -85,12 +77,7 @@ fn tiler_error_kind_classifies_every_variant() {
     assert_eq!(
         TilerError::Tms(TmsError::UnsupportedCrs {
             epsg: 9999,
-            source: ProjError::UnsupportedCrs {
-                reason: "nope".into(),
-                projected: Some(9999),
-                geographic: None,
-                coord_trans: None,
-            },
+            source: CrsError::Unsupported { reason: "nope".into() },
         })
         .kind(),
         ErrorKind::Unsupported

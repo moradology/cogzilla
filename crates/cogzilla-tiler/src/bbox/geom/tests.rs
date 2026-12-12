@@ -69,9 +69,9 @@ async fn open_cog(
 
 #[test]
 fn is_separable_crs_classifies_cylindrical_and_projected_models() {
-    assert!(is_separable_crs(&CrsModel::Geographic));
-    assert!(is_separable_crs(&CrsModel::Epsg3857));
-    assert!(is_separable_crs(&CrsModel::WorldMercator));
+    assert!(is_separable_crs(wgs84_ref()));
+    assert!(is_separable_crs(&CrsModel::WEB_MERCATOR));
+    assert!(is_separable_crs(&CrsModel::WORLD_MERCATOR));
     let ease2 = CrsModel::from_epsg(6933).expect("EPSG:6933 CylindricalEqualArea");
     assert!(is_separable_crs(&ease2));
 
@@ -96,7 +96,7 @@ async fn metatile_overview_threshold_on_adjacent_reprojected_grids() {
         ..Default::default()
     };
     let overview = |left, right, width| {
-        let grid = crate::GeoBox::from_bbox([left, -10., right, 10.], CrsModel::Geographic, width, 64).unwrap();
+        let grid = crate::GeoBox::from_bbox([left, -10., right, 10.], CrsModel::WGS84, width, 64).unwrap();
         reader.rgba_overview(&grid, &plan).unwrap()
     };
     assert_eq!(overview(-7., 13., 64), 0);
@@ -115,13 +115,13 @@ async fn select_ifd_for_bbox_overviews_native_preview_and_crs_variants() {
         &ctx,
         &cog,
         [0.0, 0.0, 64.0, 64.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         false,
         64,
         64,
     )
     .expect("fine select_ifd");
-    assert_eq!(crs, CrsModel::Geographic);
+    assert_eq!(crs, CrsModel::WGS84);
     assert_eq!(ifd_fine, 0);
     assert!((dlx - 1.0).abs() < 1e-9 && (dly - 1.0).abs() < 1e-9);
     assert!((rx - 1.0).abs() < 1e-6 && (ry - 1.0).abs() < 1e-6);
@@ -131,7 +131,7 @@ async fn select_ifd_for_bbox_overviews_native_preview_and_crs_variants() {
         &ctx,
         &cog,
         [0.0, 0.0, 64.0, 64.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         false,
         16,
         16,
@@ -145,7 +145,7 @@ async fn select_ifd_for_bbox_overviews_native_preview_and_crs_variants() {
         &ctx,
         &cog,
         [0.0, 0.0, 64.0, 64.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         true,
         16,
         16,
@@ -155,13 +155,13 @@ async fn select_ifd_for_bbox_overviews_native_preview_and_crs_variants() {
     assert!((np_rx - 4.0).abs() < 1e-6 && (np_ry - 4.0).abs() < 1e-6);
 
     // EPSG:3857 destination CRS
-    let (x0, y0) = CrsModel::Epsg3857.from_lonlat_deg(10.0, 10.0);
-    let (x1, y1) = CrsModel::Epsg3857.from_lonlat_deg(30.0, 30.0);
+    let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(10.0, 10.0);
+    let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(30.0, 30.0);
     let (_, _, _, _, m_rx, m_ry) = select_ifd_for_bbox(
         &ctx,
         &cog,
         [x0, y0, x1, y1],
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         false,
         32,
         32,
@@ -197,7 +197,7 @@ async fn select_ifd_for_bbox_antimeridian_wrap_and_utm_out_of_domain_fallback() 
         &ctx,
         &geo_cog,
         [175.0, -5.0, 185.0, 5.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         false,
         10,
         10,
@@ -223,7 +223,7 @@ async fn select_ifd_for_bbox_antimeridian_wrap_and_utm_out_of_domain_fallback() 
         &u_ctx,
         &utm_cog,
         [-180.0, -60.0, 180.0, 60.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         false,
         64,
         32,
@@ -247,7 +247,7 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
         &ctx,
         &cog,
         [0.0, 0.0, 64.0, 64.0],
-        &CrsModel::Geographic,
+        wgs84_ref(),
         true,
         32,
         32,
@@ -262,7 +262,7 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
             ifd_idx,
             bbox: [0.0, 0.0, 64.0, 64.0],
             dst_affine: None,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: wgs84_ref(),
             native_preview: true,
             w: 32,
             h: 32,
@@ -297,7 +297,7 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
         &ctx,
         &cog,
         sub_bbox,
-        &CrsModel::Geographic,
+        wgs84_ref(),
         false,
         32,
         32,
@@ -312,7 +312,7 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
             ifd_idx,
             bbox: sub_bbox,
             dst_affine: None,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: wgs84_ref(),
             native_preview: false,
             w: 32,
             h: 32,
@@ -348,7 +348,7 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
             ifd_idx,
             bbox: sub_bbox,
             dst_affine: None,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: wgs84_ref(),
             native_preview: false,
             w: 32,
             h: 32,
@@ -387,7 +387,7 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
             ifd_idx,
             bbox: sub_bbox,
             dst_affine: None,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: wgs84_ref(),
             native_preview: false,
             w: 32,
             h: 32,
@@ -430,7 +430,7 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
         &ctx,
         &cog,
         center_bbox,
-        &CrsModel::Geographic,
+        wgs84_ref(),
         false,
         16,
         16,
@@ -445,7 +445,7 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
             ifd_idx,
             bbox: center_bbox,
             dst_affine: None,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: wgs84_ref(),
             native_preview: false,
             w: 16,
             h: 16,
@@ -479,7 +479,7 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
         &ctx,
         &cog,
         oob_bbox,
-        &CrsModel::Geographic,
+        wgs84_ref(),
         false,
         8,
         8,
@@ -494,7 +494,7 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
             ifd_idx,
             bbox: oob_bbox,
             dst_affine: None,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: wgs84_ref(),
             native_preview: false,
             w: 8,
             h: 8,
@@ -532,7 +532,7 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
         &ctx,
         &cog,
         inner_bbox,
-        &CrsModel::Geographic,
+        wgs84_ref(),
         false,
         15,
         15,
@@ -544,7 +544,7 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
         ifd_idx,
         bbox: inner_bbox,
         dst_affine: None,
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: wgs84_ref(),
         native_preview: false,
         w: 15,
         h: 15,
@@ -584,7 +584,7 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
         &ctx,
         &cog,
         tile_bbox,
-        &CrsModel::Geographic,
+        wgs84_ref(),
         false,
         4,
         4,
@@ -599,7 +599,7 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
             ifd_idx,
             bbox: tile_bbox,
             dst_affine: None,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: wgs84_ref(),
             native_preview: false,
             w: 4,
             h: 4,
@@ -630,7 +630,7 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
             ifd_idx,
             bbox: tile_bbox,
             dst_affine: None,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: wgs84_ref(),
             native_preview: false,
             w: 4,
             h: 4,
@@ -649,4 +649,9 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
     .unwrap();
     assert!(!avg.widen_kernel);
     assert_eq!((avg.tx0, avg.tx1, avg.ty0, avg.ty1), (1, 1, 1, 1));
+}
+
+fn wgs84_ref() -> &'static CrsModel {
+    static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
+    W.get_or_init(|| CrsModel::WGS84)
 }

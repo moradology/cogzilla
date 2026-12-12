@@ -9,9 +9,8 @@ use crate::source::BandSource;
 
 use super::single_band::encode_single_band_f32_rows_wh;
 use super::{
-    OutputFormat, ResampleMode, SingleBandStyle, encode_npy_header, kernel_widens,
-    sample_bilinear, sample_cubic, sample_general_unwidened, sample_nearest,
-    widened_plane_separable,
+    OutputFormat, ResampleMode, SingleBandStyle, encode_npy_header, kernel_widens, sample_bilinear,
+    sample_cubic, sample_general_unwidened, sample_nearest, widened_plane_separable,
 };
 
 /// Numeric encoding for a dense 2D `f32` array produced by [`encode_f32_array`].
@@ -37,8 +36,9 @@ fn validate_dims(width: u32, height: u32) -> Result<usize, CodecError> {
         .map_err(|_| CodecError::Unsupported(format!("array width {width} overflows usize")))?;
     let h = usize::try_from(height)
         .map_err(|_| CodecError::Unsupported(format!("array height {height} overflows usize")))?;
-    w.checked_mul(h)
-        .ok_or_else(|| CodecError::Unsupported(format!("array dimensions {width}x{height} overflow")))
+    w.checked_mul(h).ok_or_else(|| {
+        CodecError::Unsupported(format!("array dimensions {width}x{height} overflow"))
+    })
 }
 
 fn ensure_visual_format(format: OutputFormat) -> Result<(), CodecError> {

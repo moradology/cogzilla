@@ -17,7 +17,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["c-codecs", "mozjpeg", "full-codecs", "jpeg-encode", "webp-encode", "avif-encode", "jxl-encode", "vector", "expr-vm"]
-c-codecs = ["cogzilla-codec/c-codecs", "dep:libdeflater", "dep:libwebp-sys"]
+c-codecs = ["cogzilla-codec/c-codecs", "pnjet/c-codecs", "dep:libwebp-sys"]
 mozjpeg = ["dep:mozjpeg"]
 jpeg-encode = ["dep:jpeg-encoder"]
 webp-encode = ["dep:image-webp"]
@@ -30,23 +30,25 @@ zstd = ["cogzilla-codec/zstd"]
 jpeg = ["cogzilla-codec/jpeg"]
 webp = ["cogzilla-codec/webp"]
 full-codecs = ["cogzilla-codec/all-pure", "deflate", "zstd", "jpeg", "webp", "jpeg-encode", "webp-encode"]
-vector = []
+vector = ["dep:isoline"]
 expr-vm = []
 
 [dependencies]
 cogzilla-raster.workspace = true
 cogzilla-codec.workspace = true
+pnjet.workspace = true
 cogzilla-proj.workspace = true
+cmaps = { workspace = true, features = ["json"] }
+rastermath.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
-crc32fast.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
+isoline = { workspace = true, optional = true }
 image-webp = { workspace = true, optional = true }
 jpeg-encoder = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-libdeflater = { workspace = true, optional = true }
 libwebp-sys = { workspace = true, optional = true }
 ravif = { workspace = true, optional = true }
 mozjpeg = { workspace = true, optional = true }
@@ -59,11 +61,3 @@ wasm-bindgen-test = "0.3"
 
 [lints]
 workspace = true
-
-[[test]]
-name = "expr_refactor"
-required-features = ["expr-vm"]
-
-[[test]]
-name = "mvt_topology_oracle"
-required-features = ["vector"]

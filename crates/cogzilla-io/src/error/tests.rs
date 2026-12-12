@@ -10,7 +10,11 @@ fn io_error_kind_classifies_every_variant() {
         ErrorKind::NotFound
     );
     assert_eq!(
-        IoError::Fs(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")).kind(),
+        IoError::Fs(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied"
+        ))
+        .kind(),
         ErrorKind::Forbidden
     );
     assert_eq!(
@@ -23,44 +27,84 @@ fn io_error_kind_classifies_every_variant() {
     );
 
     // Transport, timeout, HTTP status, range, source changed
-    assert_eq!(IoError::Transport("reset".into()).kind(), ErrorKind::Upstream);
-    assert_eq!(IoError::UpstreamTimeout("5s".into()).kind(), ErrorKind::Timeout);
     assert_eq!(
-        IoError::HttpStatus { status: 401, url: "https://ex".into() }.kind(),
-        ErrorKind::Forbidden
-    );
-    assert_eq!(
-        IoError::HttpStatus { status: 403, url: "https://ex".into() }.kind(),
-        ErrorKind::Forbidden
-    );
-    assert_eq!(
-        IoError::HttpStatus { status: 404, url: "https://ex".into() }.kind(),
-        ErrorKind::NotFound
-    );
-    assert_eq!(
-        IoError::HttpStatus { status: 408, url: "https://ex".into() }.kind(),
-        ErrorKind::Timeout
-    );
-    assert_eq!(
-        IoError::HttpStatus { status: 504, url: "https://ex".into() }.kind(),
-        ErrorKind::Timeout
-    );
-    assert_eq!(
-        IoError::HttpStatus { status: 502, url: "https://ex".into() }.kind(),
+        IoError::Transport("reset".into()).kind(),
         ErrorKind::Upstream
     );
     assert_eq!(
-        IoError::RangeNotSupported { url: "https://ex".into() }.kind(),
+        IoError::UpstreamTimeout("5s".into()).kind(),
+        ErrorKind::Timeout
+    );
+    assert_eq!(
+        IoError::HttpStatus {
+            status: 401,
+            url: "https://ex".into()
+        }
+        .kind(),
+        ErrorKind::Forbidden
+    );
+    assert_eq!(
+        IoError::HttpStatus {
+            status: 403,
+            url: "https://ex".into()
+        }
+        .kind(),
+        ErrorKind::Forbidden
+    );
+    assert_eq!(
+        IoError::HttpStatus {
+            status: 404,
+            url: "https://ex".into()
+        }
+        .kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        IoError::HttpStatus {
+            status: 408,
+            url: "https://ex".into()
+        }
+        .kind(),
+        ErrorKind::Timeout
+    );
+    assert_eq!(
+        IoError::HttpStatus {
+            status: 504,
+            url: "https://ex".into()
+        }
+        .kind(),
+        ErrorKind::Timeout
+    );
+    assert_eq!(
+        IoError::HttpStatus {
+            status: 502,
+            url: "https://ex".into()
+        }
+        .kind(),
+        ErrorKind::Upstream
+    );
+    assert_eq!(
+        IoError::RangeNotSupported {
+            url: "https://ex".into()
+        }
+        .kind(),
         ErrorKind::Unsupported
     );
     assert_eq!(
-        IoError::SourceChanged { url: "https://ex".into() }.kind(),
+        IoError::SourceChanged {
+            url: "https://ex".into()
+        }
+        .kind(),
         ErrorKind::Upstream
     );
 
     // Limits
     assert_eq!(
-        IoError::ResponseTooLarge { limit: 1024, actual: Some(2048) }.kind(),
+        IoError::ResponseTooLarge {
+            limit: 1024,
+            actual: Some(2048)
+        }
+        .kind(),
         ErrorKind::LimitExceeded
     );
     let lim = IoError::LimitExceeded {
@@ -90,11 +134,19 @@ fn io_error_kind_classifies_every_variant() {
         ErrorKind::Corrupt
     );
     assert_eq!(
-        IoError::Tiff(TiffError::NeedMoreBytes { required: 100, available: 10 }).kind(),
+        IoError::Tiff(TiffError::NeedMoreBytes {
+            required: 100,
+            available: 10
+        })
+        .kind(),
         ErrorKind::Corrupt
     );
     assert_eq!(
-        IoError::Tiff(TiffError::NeedRange { offset: 0, end: 100 }).kind(),
+        IoError::Tiff(TiffError::NeedRange {
+            offset: 0,
+            end: 100
+        })
+        .kind(),
         ErrorKind::Corrupt
     );
     assert_eq!(
@@ -106,11 +158,19 @@ fn io_error_kind_classifies_every_variant() {
         ErrorKind::Unsupported
     );
     assert_eq!(
-        IoError::Tiff(TiffError::UnsupportedSampleFormat { format: 4, bits: 32 }).kind(),
+        IoError::Tiff(TiffError::UnsupportedSampleFormat {
+            format: 4,
+            bits: 32
+        })
+        .kind(),
         ErrorKind::Unsupported
     );
     assert_eq!(
-        IoError::Tiff(TiffError::UnsupportedPhotometric { code: 8, name: "CIELab" }).kind(),
+        IoError::Tiff(TiffError::UnsupportedPhotometric {
+            code: 8,
+            name: "CIELab"
+        })
+        .kind(),
         ErrorKind::Unsupported
     );
     assert_eq!(
@@ -138,7 +198,10 @@ fn io_error_kind_classifies_every_variant() {
         ErrorKind::OutOfBounds
     );
     assert_eq!(
-        IoError::Tiff(TiffError::Codec(CodecError::OutputLimitExceeded { limit: 64 })).kind(),
+        IoError::Tiff(TiffError::Codec(CodecError::OutputLimitExceeded {
+            limit: 64
+        }))
+        .kind(),
         ErrorKind::LimitExceeded
     );
     assert_eq!(
@@ -165,10 +228,22 @@ fn io_error_kind_classifies_every_variant() {
     );
 
     // Input / Forbidden / Unsupported / Shared
-    assert_eq!(IoError::InvalidUri("ftp://x".into()).kind(), ErrorKind::InvalidInput);
-    assert_eq!(IoError::InvalidZone("bad".into()).kind(), ErrorKind::InvalidInput);
-    assert_eq!(IoError::Forbidden("https://evil".into()).kind(), ErrorKind::Forbidden);
-    assert_eq!(IoError::Unsupported("feature".into()).kind(), ErrorKind::Unsupported);
+    assert_eq!(
+        IoError::InvalidUri("ftp://x".into()).kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        IoError::InvalidZone("bad".into()).kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        IoError::Forbidden("https://evil".into()).kind(),
+        ErrorKind::Forbidden
+    );
+    assert_eq!(
+        IoError::Unsupported("feature".into()).kind(),
+        ErrorKind::Unsupported
+    );
     assert_eq!(
         IoError::Shared(Arc::new(IoError::LimitExceeded {
             what: "compressed tile bytes",
@@ -228,7 +303,10 @@ fn format_limit_exceeded_handles_zero_and_non_mib_boundaries() {
         limit: 1024 * 1024 + 1,
         actual: 2 * 1024 * 1024,
     };
-    assert_eq!(non_mib.to_string(), "limit exceeded: 2097152 > 1048577 bytes");
+    assert_eq!(
+        non_mib.to_string(),
+        "limit exceeded: 2097152 > 1048577 bytes"
+    );
 }
 
 #[test]
@@ -245,7 +323,9 @@ fn format_error_chain_deduplicates_and_skips_empty_sources() {
     }
     impl std::error::Error for ChainErr {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            self.src.as_deref().map(|e| e as &(dyn std::error::Error + 'static))
+            self.src
+                .as_deref()
+                .map(|e| e as &(dyn std::error::Error + 'static))
         }
     }
 
@@ -288,13 +368,19 @@ fn redact_http_url_handles_edge_cases() {
         redact_http_url("https://host.example.com/path#only-frag"),
         "https://host.example.com/path"
     );
-    assert_eq!(redact_http_url("/local/path/file.tif"), "/local/path/file.tif");
+    assert_eq!(
+        redact_http_url("/local/path/file.tif"),
+        "/local/path/file.tif"
+    );
 }
 
 #[test]
 fn parse_content_range_total_and_validate_headers_edge_cases() {
     assert_eq!(parse_content_range_total_str("bytes 0-99/1000"), Some(1000));
-    assert_eq!(parse_content_range_total_str("  BYTES 10-19/ 20  "), Some(20));
+    assert_eq!(
+        parse_content_range_total_str("  BYTES 10-19/ 20  "),
+        Some(20)
+    );
     assert_eq!(parse_content_range_total_str("bytes 0-99/*"), None);
     assert_eq!(parse_content_range_total_str("bytes */1000"), Some(1000));
     assert_eq!(parse_content_range_total_str("items 0-9/10"), None);
@@ -303,9 +389,21 @@ fn parse_content_range_total_and_validate_headers_edge_cases() {
     assert_eq!(parse_content_range_total_str(""), None);
 
     // validate_content_range_headers edge cases
-    assert!(validate_content_range_headers(None, Some("  bytes   128 - 255/1024 "), 128));
-    assert!(!validate_content_range_headers(None, Some("bytes */1024"), 0));
-    assert!(!validate_content_range_headers(None, Some("bytes abc-255/1024"), 0));
+    assert!(validate_content_range_headers(
+        None,
+        Some("  bytes   128 - 255/1024 "),
+        128
+    ));
+    assert!(!validate_content_range_headers(
+        None,
+        Some("bytes */1024"),
+        0
+    ));
+    assert!(!validate_content_range_headers(
+        None,
+        Some("bytes abc-255/1024"),
+        0
+    ));
     assert!(!validate_content_range_headers(
         Some("  MULTIPART/BYTERANGES; boundary=xyz"),
         Some("bytes 0-10/100"),
@@ -327,7 +425,11 @@ fn remote_validator_check_response_fails_closed_when_validator_disappears() {
         etag: Some("\"v1\"".into()),
         last_modified: None,
     };
-    assert!(v_etag.check_response("https://ex/a", &mk_resp(Some("\"v1\""), None)).is_ok());
+    assert!(
+        v_etag
+            .check_response("https://ex/a", &mk_resp(Some("\"v1\""), None))
+            .is_ok()
+    );
     assert!(matches!(
         v_etag.check_response("https://ex/a", &mk_resp(None, None)),
         Err(IoError::SourceChanged { .. })
@@ -343,8 +445,11 @@ fn remote_validator_check_response_fails_closed_when_validator_disappears() {
         last_modified: Some("Mon, 01 Jan 2025 00:00:00 GMT".into()),
     };
     assert!(
-        v_lm.check_response("https://ex/a", &mk_resp(None, Some("Mon, 01 Jan 2025 00:00:00 GMT")))
-            .is_ok()
+        v_lm.check_response(
+            "https://ex/a",
+            &mk_resp(None, Some("Mon, 01 Jan 2025 00:00:00 GMT"))
+        )
+        .is_ok()
     );
     assert!(matches!(
         v_lm.check_response("https://ex/a", &mk_resp(None, None)),
@@ -357,7 +462,11 @@ fn remote_validator_check_response_fails_closed_when_validator_disappears() {
         etag: Some("\"v1\"".into()),
         last_modified: Some("Mon, 01 Jan 2025 00:00:00 GMT".into()),
     };
-    assert!(v_both.check_response("https://ex/a", &mk_resp(Some("\"v1\""), None)).is_ok());
+    assert!(
+        v_both
+            .check_response("https://ex/a", &mk_resp(Some("\"v1\""), None))
+            .is_ok()
+    );
     assert!(matches!(
         v_both.check_response(
             "https://ex/a",

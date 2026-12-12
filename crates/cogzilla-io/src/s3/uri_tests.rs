@@ -2,8 +2,14 @@ use super::*;
 
 #[test]
 fn parse_s3_uri_rejects_ssrf_and_invalid_buckets() {
-    assert_eq!(parse_s3_uri("s3://sentinel-cogs/path/to/tile.tif"), Some(("sentinel-cogs", "path/to/tile.tif")));
-    assert_eq!(parse_s3_uri("/vsis3/my.dotted.bucket/a.tif"), Some(("my.dotted.bucket", "a.tif")));
+    assert_eq!(
+        parse_s3_uri("s3://sentinel-cogs/path/to/tile.tif"),
+        Some(("sentinel-cogs", "path/to/tile.tif"))
+    );
+    assert_eq!(
+        parse_s3_uri("/vsis3/my.dotted.bucket/a.tif"),
+        Some(("my.dotted.bucket", "a.tif"))
+    );
     for bad in [
         "s3://attacker.example?/k",
         "s3://attacker.example#/k",
@@ -21,10 +27,14 @@ fn parse_s3_uri_rejects_ssrf_and_invalid_buckets() {
 #[test]
 fn build_s3_endpoint_uses_path_style_for_dotted_aws_buckets() {
     let cfg = S3Config::default();
-    let (url, host, canonical) = build_s3_endpoint("my.dotted.bucket", "a/b.tif", "us-west-2", &cfg);
+    let (url, host, canonical) =
+        build_s3_endpoint("my.dotted.bucket", "a/b.tif", "us-west-2", &cfg);
     assert_eq!(host, "s3.us-west-2.amazonaws.com");
     assert_eq!(canonical, "/my.dotted.bucket/a/b.tif");
-    assert_eq!(url, "https://s3.us-west-2.amazonaws.com/my.dotted.bucket/a/b.tif");
+    assert_eq!(
+        url,
+        "https://s3.us-west-2.amazonaws.com/my.dotted.bucket/a/b.tif"
+    );
 
     // Underscored/uppercase buckets also use path-style and custom endpoints normalize host/port
     let (_, host_u, _) = build_s3_endpoint("Legacy_Bucket", "a.tif", "us-east-1", &cfg);
@@ -41,8 +51,18 @@ fn build_s3_endpoint_uses_path_style_for_dotted_aws_buckets() {
     // Region header validation blocks SSRF payloads
     assert!(is_valid_aws_region("us-west-2"));
     assert!(is_valid_aws_region("eu-central-1"));
-    for bad in ["attacker.example?", "us-east-1/x#", "US-EAST-1", "a--b", "ab", ""] {
-        assert!(!is_valid_aws_region(bad), "expected region rejection for {bad}");
+    for bad in [
+        "attacker.example?",
+        "us-east-1/x#",
+        "US-EAST-1",
+        "a--b",
+        "ab",
+        "",
+    ] {
+        assert!(
+            !is_valid_aws_region(bad),
+            "expected region rejection for {bad}"
+        );
     }
 }
 
@@ -65,7 +85,11 @@ fn pp1_sts_endpoint_and_xml_parsing() {
         "https://sts.amazonaws.com"
     );
     assert_eq!(
-        sts_endpoint_url(Some("http://127.0.0.1:9000"), Some("regional"), Some("us-west-2")),
+        sts_endpoint_url(
+            Some("http://127.0.0.1:9000"),
+            Some("regional"),
+            Some("us-west-2")
+        ),
         "http://127.0.0.1:9000"
     );
 
@@ -143,10 +167,8 @@ async fn issue_939_credential_error_preserves_provider_stage_and_redacts_secrets
     let client = reqwest::Client::new();
 
     // 1. Missing web-identity token file -> aws-sts / token_file
-    let missing = std::env::temp_dir().join(format!(
-        "cgz_missing_irsa_token_{}",
-        std::process::id()
-    ));
+    let missing =
+        std::env::temp_dir().join(format!("cgz_missing_irsa_token_{}", std::process::id()));
     let _ = std::fs::remove_file(&missing);
     let err = fetch_web_identity_credentials_from(
         &client,
@@ -159,13 +181,14 @@ async fn issue_939_credential_error_preserves_provider_stage_and_redacts_secrets
     .unwrap_err();
     assert_eq!(err.provider, "aws-sts");
     assert_eq!(err.stage, "token_file");
-    assert!(err.detail.contains("NotFound") || err.detail.contains("not found"), "{err}");
+    assert!(
+        err.detail.contains("NotFound") || err.detail.contains("not found"),
+        "{err}"
+    );
 
     // 2. Empty web-identity token file -> aws-sts / token_file
-    let empty_tok = std::env::temp_dir().join(format!(
-        "cgz_empty_irsa_token_{}",
-        std::process::id()
-    ));
+    let empty_tok =
+        std::env::temp_dir().join(format!("cgz_empty_irsa_token_{}", std::process::id()));
     std::fs::write(&empty_tok, "   \n").unwrap();
     let err = fetch_web_identity_credentials_from(
         &client,
@@ -184,15 +207,15 @@ async fn issue_939_credential_error_preserves_provider_stage_and_redacts_secrets
     // 3. STS non-2xx status -> aws-sts / status (never leaks token or echoed secret body)
     let secret_token = "SUPER_SECRET_OIDC_JWT_VALUE_939";
     let secret_body_leak = "SUPER_SECRET_BODY_ECHO_939";
-    let tok_path = std::env::temp_dir().join(format!(
-        "cgz_irsa_err_tok_{}",
-        std::process::id()
-    ));
+    let tok_path = std::env::temp_dir().join(format!("cgz_irsa_err_tok_{}", std::process::id()));
     std::fs::write(&tok_path, secret_token).unwrap();
 
     let srv = MockHttpServer::spawn_seq([
         // Request 1: HTTP 403 from STS with secret in body
-        MockResponse::status(403, format!("<Error><Message>{secret_body_leak}</Message></Error>")),
+        MockResponse::status(
+            403,
+            format!("<Error><Message>{secret_body_leak}</Message></Error>"),
+        ),
         // Request 2: HTTP 200 with malformed STS XML containing a secret
         MockResponse::ok(format!("<Broken>{secret_body_leak}</Broken>")),
         // Request 3: ECS metadata endpoint returns 500
@@ -253,9 +276,10 @@ async fn issue_939_credential_error_preserves_provider_stage_and_redacts_secrets
     let s3_addr = s3_srv.addr();
 
     let cache = Arc::new(DynamicCredsCache::default());
-    cache
-        .0
-        .set_unavailable(Instant::now() + Duration::from_secs(60), Some(err_status.clone()));
+    cache.0.set_unavailable(
+        Instant::now() + Duration::from_secs(60),
+        Some(err_status.clone()),
+    );
     assert_eq!(cache.last_error(), Some(err_status));
 
     let cfg = S3Config {
@@ -333,7 +357,9 @@ fn bucket_region_cache_enforces_lru_cap() {
         "least-recently-used bucket must be evicted"
     );
     assert_eq!(
-        cache.get(&format!("bucket-{}", MAX_BUCKET_REGION_CACHE_ENTRIES + 99)).as_deref(),
+        cache
+            .get(&format!("bucket-{}", MAX_BUCKET_REGION_CACHE_ENTRIES + 99))
+            .as_deref(),
         Some("eu-central-1"),
         "newest bucket must be cached"
     );
@@ -431,12 +457,12 @@ async fn s3_auth_diagnostic_preserves_attempt_error_across_concurrent_cache_upda
 
 #[tokio::test]
 async fn s3_revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666() {
+    use crate::IoMetrics;
+    use crate::error::RemoteValidator;
+    use crate::limiter::AimdLimiter;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use crate::error::RemoteValidator;
-    use crate::limiter::AimdLimiter;
-    use crate::IoMetrics;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -517,12 +543,12 @@ async fn s3_revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666()
 
 #[tokio::test]
 async fn s3_revalidate_206_drain_respects_overall_deadline_and_releases_permit_1666() {
+    use crate::IoMetrics;
+    use crate::error::RemoteValidator;
+    use crate::limiter::AimdLimiter;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use crate::error::RemoteValidator;
-    use crate::limiter::AimdLimiter;
-    use crate::IoMetrics;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -585,12 +611,12 @@ async fn s3_revalidate_206_drain_respects_overall_deadline_and_releases_permit_1
 
 #[tokio::test]
 async fn s3_503_stalled_error_body_drops_connection_and_releases_permit_before_retry_1666() {
+    use crate::IoMetrics;
+    use crate::limiter::AimdLimiter;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
-    use crate::IoMetrics;
-    use crate::limiter::AimdLimiter;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -603,7 +629,8 @@ async fn s3_503_stalled_error_body_drops_connection_and_releases_permit_before_r
         let (mut sock1, _) = listener.accept().await.unwrap();
         let mut buf = [0u8; 2048];
         let _ = sock1.read(&mut buf).await;
-        let hdr503 = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 1024\r\n\r\n";
+        let hdr503 =
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 1024\r\n\r\n";
         let _ = sock1.write_all(hdr503.as_bytes()).await;
         let _ = sock1.flush().await;
         tokio::spawn(async move {

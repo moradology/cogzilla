@@ -4,10 +4,8 @@ use bytes::Bytes;
 use cogzilla_gpu::{
     BatchRenderOptions, GpuPixelOutput, TileCoordSlice, pack_rgb_lut,
 };
-use cogzilla_kernel::{
-    BandSource, ExprProgram, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle,
-    SpectralExpr,
-};
+use cogzilla_kernel::{BandSource, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr};
+use crate::ExprProgram;
 use cogzilla_proj::CoordPlan;
 
 use super::*;
@@ -57,7 +55,7 @@ impl GpuBackend {
         if out_ch == 1 {
             let out = StyledOutput {
                 style: spec.single_style,
-                rgb_lut: &spec.single_style.colormap.lut().rgb,
+                rgb_lut: spec.single_style.colormap.lut().rgb(),
                 return_mask: true,
             };
             let (job, out_kind, dst_w, dst_h) =
@@ -105,7 +103,7 @@ impl GpuBackend {
         let (active, _guard) = self.enter_in_flight();
         let out = StyledOutput {
             style,
-            rgb_lut: &style.colormap.lut().rgb,
+            rgb_lut: style.colormap.lut().rgb(),
             return_mask: true,
         };
         let (job, out_kind, dst_w, dst_h) =
@@ -156,7 +154,7 @@ impl GpuBackend {
         let (active, _guard) = self.enter_in_flight();
         let styled = StyledOutput {
             style,
-            rgb_lut: &style.colormap.lut().rgb,
+            rgb_lut: style.colormap.lut().rgb(),
             return_mask: true,
         };
         let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem_input(
@@ -277,7 +275,7 @@ impl GpuBackend {
         let (active, _guard) = self.enter_in_flight();
         let out = StyledOutput {
             style,
-            rgb_lut: &style.colormap.lut().rgb,
+            rgb_lut: style.colormap.lut().rgb(),
             return_mask: true,
         };
         let (job, out_kind, dst_w, dst_h) =
@@ -303,7 +301,7 @@ impl GpuBackend {
         let (active, _guard) = self.enter_in_flight();
         let out = StyledOutput {
             style,
-            rgb_lut: &style.colormap.lut().rgb,
+            rgb_lut: style.colormap.lut().rgb(),
             return_mask: true,
         };
         let (job, out_kind, dst_w, dst_h) =
@@ -460,7 +458,7 @@ impl GpuBackend {
             .collect();
 
         let lut = style.colormap.lut();
-        let lut_u32 = pack_rgb_lut(&lut.rgb);
+        let lut_u32 = pack_rgb_lut(lut.rgb());
         let raw = self.map_gpu_result(
             self.lock_or_fallback(&self.batcher)?.render_batch(
                 &slab,
@@ -484,7 +482,7 @@ impl GpuBackend {
             GpuPixelOutput::IndexedU8 => {
                 for i in 0..batch_size {
                     let chunk = &raw[i * per_tile_bytes..(i + 1) * per_tile_bytes];
-                    out.push(encode_indexed_u8_png(chunk, tile_size as u32, tile_size as u32, &lut.rgb));
+                    out.push(encode_indexed_u8_png(chunk, tile_size as u32, tile_size as u32, lut.rgb()));
                 }
             }
             GpuPixelOutput::Rgba8 => {

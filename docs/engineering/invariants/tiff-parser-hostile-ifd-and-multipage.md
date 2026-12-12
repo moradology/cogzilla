@@ -5,22 +5,15 @@ crates:
   - cogzilla-tiff
 paths:
   - crates/cogzilla-tiff/src/parser.rs
-  - crates/cogzilla-tiff/src/parser/tests.rs
 enforced_by:
-  - crates/cogzilla-tiff/src/parser/tests.rs::hostile_bigtiff_num_entries_overflow_is_rejected_cleanly
-  - crates/cogzilla-tiff/src/parser/tests.rs::hostile_integer_array_type_and_amplification_are_rejected_before_alloc
-  - crates/cogzilla-tiff/src/parser/tests.rs::hostile_duplicate_ifd_tags_are_rejected_immediately
-  - crates/cogzilla-tiff/src/parser/tests.rs::unknown_field_type_on_ascii_tag_is_rejected_without_range_fetch
-  - crates/cogzilla-tiff/src/parser/tests.rs::duplicate_lerc_parameters_rejected
-  - crates/cogzilla-tiff/src/parser/tests.rs::multipage_tiff_ignores_non_overview_pages_and_keeps_ifd0_pinned
-  - crates/cogzilla-tiff/src/parser/tests.rs::multipage_tiff_accepts_valid_reduced_resolution_overviews_and_masks
+  - unenforced
 ---
 
 # TIFF/BigTIFF parser hostile-input bounds and multi-page IFD classification
 
 ## Invariant
 
-`crates/cogzilla-tiff/src/parser.rs` parses untrusted TIFF/BigTIFF headers both from contiguous buffers (`parse_cog`) and sparse HTTP range fetches (`parse_cog_sparse*`). Two invariants guard against OOM/amplification attacks and silent multi-page corruption:
+The [cog-header parser](https://github.com/moradology/cog-header/blob/main/src/parser.rs) parses untrusted TIFF/BigTIFF headers both from contiguous buffers (`parse_cog`) and sparse HTTP range fetches (`parse_cog_sparse*`). Two invariants guard against OOM/amplification attacks and silent multi-page corruption:
 
 1. **Validate field types, duplicate tags, and output-size bounds before allocating or fetching out-of-line ranges:**
    - Every IFD entry count is checked with saturating/checked arithmetic and capped (`MAX_IFD_ENTRIES = 65_536`) so BigTIFF `num_entries` values like `1 << 62` cannot wrap `num_entries * 20` or abort in `Vec::with_capacity`.
@@ -39,6 +32,9 @@ enforced_by:
 
 ## Verify
 
+The [upstream tests](https://github.com/moradology/cog-header/tree/main/src/parser) run in the library repository.
+
 ```bash
-RUST_MIN_STACK=8388608 cargo test -p cogzilla-tiff --locked
+# In the cog-header checkout at the revision in Cogzilla Cargo.lock
+RUST_MIN_STACK=16777216 cargo test --lib parser
 ```

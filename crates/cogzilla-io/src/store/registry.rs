@@ -316,7 +316,10 @@ impl std::fmt::Debug for CogStore {
             .field("disk_cache", &self.disk_cache.is_some())
             .field("upstream_limiter", &self.upstream_limiter)
             .field("remote_cache_ttl", &self.remote_cache_ttl)
-            .field("invalidation_epoch", &self.invalidation_epoch.load(Ordering::Relaxed))
+            .field(
+                "invalidation_epoch",
+                &self.invalidation_epoch.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -350,7 +353,9 @@ impl CogStore {
 
     #[inline]
     fn uri_evict_target(&self) -> crate::budget::StampedMapEvictTarget<'_, String, ViewCacheEntry> {
-        crate::budget::StampedMapEvictTarget::count_bounded(&self.inner.datasets_by_uri, |e| &e.stamp)
+        crate::budget::StampedMapEvictTarget::count_bounded(&self.inner.datasets_by_uri, |e| {
+            &e.stamp
+        })
     }
 
     /// Number of currently cached opened-COG URI entries (including active opens).
@@ -468,7 +473,11 @@ impl CogStore {
         }
         let key = (
             cog.id,
-            if nd.is_nan() { f64::NAN.to_bits() } else { nd.to_bits() },
+            if nd.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                nd.to_bits()
+            },
             nd_i64,
             nd_u64,
         );
@@ -478,19 +487,25 @@ impl CogStore {
         // GDAL fills an unwritten tile with the file's nodata (0 with none); under the override
         // that is data unless it is NaN or the override itself. A mask or alpha band still
         // leaves such tiles transparent, so they are left as no data there.
-        let fill = cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)).unwrap_or(0.0);
+        let fill = cog
+            .index
+            .nodata_f64
+            .or(cog.index.nodata.map(f64::from))
+            .unwrap_or(0.0);
         let masked = cog.index.ifds.iter().any(|ifd| {
             ifd.mask_ifd.is_some()
-                || cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples).is_some()
+                || cogzilla_codec::alpha_channel_index(
+                    ifd.samples_per_pixel as usize,
+                    &ifd.extra_samples,
+                )
+                .is_some()
         });
-        let fill_i64 = cog
-            .index
-            .nodata_i64
-            .or_else(|| (cog.index.nodata_f64.is_none() && cog.index.nodata.is_none()).then_some(0));
-        let fill_u64 = cog
-            .index
-            .nodata_u64
-            .or_else(|| (cog.index.nodata_f64.is_none() && cog.index.nodata.is_none()).then_some(0));
+        let fill_i64 = cog.index.nodata_i64.or_else(|| {
+            (cog.index.nodata_f64.is_none() && cog.index.nodata.is_none()).then_some(0)
+        });
+        let fill_u64 = cog.index.nodata_u64.or_else(|| {
+            (cog.index.nodata_f64.is_none() && cog.index.nodata.is_none()).then_some(0)
+        });
         let fill_matches_override = (fill == nd || (fill.is_nan() && nd.is_nan()))
             && fill_i64 == nd_i64
             && fill_u64 == nd_u64;
@@ -524,11 +539,7 @@ impl CogStore {
     /// STAC `rpc:*` metadata or `.RPB` sidecar). Repeated calls with the same `(cog.id, rpc)`
     /// return the same `Arc<OpenedCog>` and `id`, so decoded block caches, raw caches, range
     /// coalescers, and downstream CRS/nodata caches all hit across requests (#1225).
-    pub fn with_rpc(
-        &self,
-        cog: &Arc<OpenedCog>,
-        rpc: cogzilla_tiff::RpcCoeffs,
-    ) -> Arc<OpenedCog> {
+    pub fn with_rpc(&self, cog: &Arc<OpenedCog>, rpc: cogzilla_tiff::RpcCoeffs) -> Arc<OpenedCog> {
         if !cogzilla_tiff::rpc::rpc_is_valid(&rpc) {
             return cog.clone();
         }
@@ -591,9 +602,8 @@ impl CogStore {
                 return Err(IoError::Fs(e));
             }
         };
-        let same = meta.len() == *len
-            && meta.modified().ok() == *mtime
-            && file_inode(&meta) == *inode;
+        let same =
+            meta.len() == *len && meta.modified().ok() == *mtime && file_inode(&meta) == *inode;
         if same {
             return Ok(Some(cog));
         }
@@ -715,7 +725,8 @@ impl CogStore {
             }),
             None => self.inner.uri_flights.replace(uri, false, || {
                 let removed = self.inner.datasets_by_uri.remove(uri).map(|(_, e)| e.view);
-                let (dataset_id, source_id) = removed.as_ref().map_or((0, 0), |c| (c.id, c.source_id));
+                let (dataset_id, source_id) =
+                    removed.as_ref().map_or((0, 0), |c| (c.id, c.source_id));
                 self.record_invalidation(Some(InvalidatedSource {
                     uri: uri.to_string(),
                     dataset_id,
@@ -809,10 +820,8 @@ impl CogStore {
                     let src = self.resolve_cog_source(cog)?;
                     match src.revalidate_remote(validator).await {
                         Ok(true) => {
-                            last_checked_ms.store(
-                                opened_at.elapsed().as_millis() as u64,
-                                Ordering::Release,
-                            );
+                            last_checked_ms
+                                .store(opened_at.elapsed().as_millis() as u64, Ordering::Release);
                             Ok(true)
                         }
                         Ok(false) => {
@@ -837,10 +846,7 @@ impl CogStore {
     /// Returns [`crate::UriFreshness::Fresh`] only when every URI in `uris` was resident and
     /// confirmed fresh, [`crate::UriFreshness::Changed`] if any URI changed (and was invalidated),
     /// or [`crate::UriFreshness::Unknown`] if any URI was absent/evicted from `datasets_by_uri`.
-    pub async fn ensure_uris_fresh(
-        &self,
-        uris: &[String],
-    ) -> Result<crate::UriFreshness, IoError> {
+    pub async fn ensure_uris_fresh(&self, uris: &[String]) -> Result<crate::UriFreshness, IoError> {
         let mut any_changed = false;
         let mut any_unknown = false;
         for uri in uris {
@@ -964,16 +970,22 @@ impl CogStore {
             sources: HashMap::new(),
             complete: true,
         });
-        COG_READ_SCOPE.scope(scope, async {
-            let result = render.await;
-            let sources = COG_READ_SCOPE.with(|scope| {
-                let mut scope = scope.borrow_mut();
-                (scope.complete && !scope.sources.is_empty()).then(|| {
-                    scope.sources.drain().map(|(uri, source_id)| CogSourceVersion { uri, source_id }).collect()
-                })
-            });
-            (result, sources)
-        }).await
+        COG_READ_SCOPE
+            .scope(scope, async {
+                let result = render.await;
+                let sources = COG_READ_SCOPE.with(|scope| {
+                    let mut scope = scope.borrow_mut();
+                    (scope.complete && !scope.sources.is_empty()).then(|| {
+                        scope
+                            .sources
+                            .drain()
+                            .map(|(uri, source_id)| CogSourceVersion { uri, source_id })
+                            .collect()
+                    })
+                });
+                (result, sources)
+            })
+            .await
     }
 
     /// Check that the metadata cache still holds the exact generations used by a render.
@@ -1013,7 +1025,9 @@ impl CogStore {
                 match scope.sources.get(uri) {
                     Some(&source_id) if source_id != cog.source_id => scope.complete = false,
                     Some(_) => {}
-                    None => { scope.sources.insert(uri.to_owned(), cog.source_id); }
+                    None => {
+                        scope.sources.insert(uri.to_owned(), cog.source_id);
+                    }
                 }
             } else {
                 scope.complete = false;

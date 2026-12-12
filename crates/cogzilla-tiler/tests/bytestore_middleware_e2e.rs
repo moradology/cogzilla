@@ -149,7 +149,7 @@ async fn cog_reader_runs_over_composed_custom_bytestore_without_cogblockstore_im
     assert_eq!(info.height, 64);
     assert_eq!(info.band_count, 1);
 
-    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 32, 32)
+    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 32, 32)
         .expect("valid GeoBox");
     let raster = reader
         .read(&geobox, &ReadOpts::default())
@@ -208,7 +208,7 @@ async fn cog_reader_runs_over_bare_custom_bytestore_via_block_adapter() {
         .await
         .expect("CogReader::open over ByteStoreBlockAdapter");
     let info = reader.info();
-    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 8, 8).expect("geobox");
+    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 8, 8).expect("geobox");
     let raster = reader
         .read(&geobox, &ReadOpts::default())
         .await
@@ -291,7 +291,7 @@ async fn zarr_reader_runs_over_composed_custom_bytestore() {
         .await
         .expect("open_zarr over composed custom ByteStore");
     let info = reader.info();
-    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 4, 4).expect("geobox");
+    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 4, 4).expect("geobox");
     let raster = reader
         .read(&geobox, &ReadOpts::default())
         .await

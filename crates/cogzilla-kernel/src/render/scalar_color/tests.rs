@@ -1,11 +1,19 @@
 use super::*;
+use crate::colormap::{ColormapKeys, ColormapSpace, CustomColormap, JsonKind};
+
+/// Parse a TiTiler JSON colormap (`{}` / `[]` excluded).
+fn json_cmap(json: &str, keys: ColormapKeys) -> CustomColormapLookup {
+    CustomColormapLookup::from_json(json, JsonKind::Discrete, keys)
+        .expect("valid colormap JSON")
+        .expect("non-empty colormap")
+}
 
 #[test]
 fn narrow_stretches_and_discrete_endpoint_use_the_full_byte_range() {
     let s = 2.0_f32.powi(-42);
     assert_eq!(rescale_byte(s, 0.0, s), 255);
     assert_eq!(rescale_byte(0.0, s, 0.0), 255);
-    let map = CustomColormap::from_json_str(r##"{"255":"#f00"}"##, true).unwrap();
+    let map = json_cmap(r##"{"255":"#f00"}"##, ColormapKeys::Rescaled);
     let color = ScalarColorizer::new((0.0, 7.0), ColormapName::Grayscale, Some(&map), None);
     assert_eq!(color.rgba(7.0), [255, 0, 0, 255]);
     let mut buf = [0; 4];
@@ -22,16 +30,37 @@ fn non_finite_transparency_and_degenerate_or_inverted_rescale() {
     assert_eq!(&rgba[0..4], &[0, 0, 0, 0], "NaN");
     assert_eq!(&rgba[4..8], &[0, 0, 0, 0], "+Inf");
     assert_eq!(&rgba[8..12], &[0, 0, 0, 0], "-Inf");
-    assert_eq!(&rgba[12..16], &[lut.rgb[0][0], lut.rgb[0][1], lut.rgb[0][2], 255]);
-    assert_eq!(&rgba[16..20], &[lut.rgb[127][0], lut.rgb[127][1], lut.rgb[127][2], 255]);
-    assert_eq!(&rgba[20..24], &[lut.rgb[255][0], lut.rgb[255][1], lut.rgb[255][2], 255]);
+    assert_eq!(
+        &rgba[12..16],
+        &[lut.rgb()[0][0], lut.rgb()[0][1], lut.rgb()[0][2], 255]
+    );
+    assert_eq!(
+        &rgba[16..20],
+        &[lut.rgb()[127][0], lut.rgb()[127][1], lut.rgb()[127][2], 255]
+    );
+    assert_eq!(
+        &rgba[20..24],
+        &[lut.rgb()[255][0], lut.rgb()[255][1], lut.rgb()[255][2], 255]
+    );
 
     // Degenerate rescale (min == max): all finite values collapse to index 0.
-    let degen = colorize_f32_plane_rgba(&[0.0, 50.0, 100.0], (50.0, 50.0), ColormapName::Grayscale, None, None);
+    let degen = colorize_f32_plane_rgba(
+        &[0.0, 50.0, 100.0],
+        (50.0, 50.0),
+        ColormapName::Grayscale,
+        None,
+        None,
+    );
     assert_eq!(degen, [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
 
     // Inverted rescale (min > max): ramp reverses cleanly.
-    let inv = colorize_f32_plane_rgba(&[0.0, 100.0], (100.0, 0.0), ColormapName::Grayscale, None, None);
+    let inv = colorize_f32_plane_rgba(
+        &[0.0, 100.0],
+        (100.0, 0.0),
+        ColormapName::Grayscale,
+        None,
+        None,
+    );
     assert_eq!(inv, [255, 255, 255, 255, 0, 0, 0, 255]);
 
     // Oversized dst preserves trailing sentinel bytes.
@@ -43,33 +72,59 @@ fn non_finite_transparency_and_degenerate_or_inverted_rescale() {
 
 #[test]
 fn custom_discrete_interval_and_linear_colormaps() {
-    let discrete = CustomColormap::from_json_str(
+    let discrete = json_cmap(
         r#"{"1":[10,20,30,255],"2":[40,50,60,128]}"#,
-        false,
-    )
-    .unwrap();
+        ColormapKeys::Raw,
+    );
     assert_eq!(
-        colorize_f32_plane_rgba(&[1.0, 2.0, 9.0, f32::NAN], (0.0, 10.0), ColormapName::Grayscale, Some(&discrete), None),
+        colorize_f32_plane_rgba(
+            &[1.0, 2.0, 9.0, f32::NAN],
+            (0.0, 10.0),
+            ColormapName::Grayscale,
+            Some(&discrete),
+            None
+        ),
         [10, 20, 30, 255, 40, 50, 60, 128, 0, 0, 0, 0, 0, 0, 0, 0]
     );
 
-    let intervals = CustomColormap::Intervals {
-        intervals: vec![(0.0, 10.0, [1, 2, 3, 255]), (10.0, 20.0, [4, 5, 6, 200])],
-        direct_lookup: true,
-    };
+    let intervals = CustomColormapLookup::new(
+        CustomColormap::intervals([(0.0, 10.0, [1, 2, 3, 255]), (10.0, 20.0, [4, 5, 6, 200])])
+            .unwrap(),
+        ColormapKeys::Raw,
+    );
     assert_eq!(
-        colorize_f32_plane_rgba(&[5.0, 15.0, 25.0], (0.0, 100.0), ColormapName::Grayscale, Some(&intervals), None),
+        colorize_f32_plane_rgba(
+            &[5.0, 15.0, 25.0],
+            (0.0, 100.0),
+            ColormapName::Grayscale,
+            Some(&intervals),
+            None
+        ),
         [1, 2, 3, 255, 4, 5, 6, 200, 0, 0, 0, 0]
     );
 
-    let linear = CustomColormap::Linear {
-        stops: vec![(0.0, [0, 0, 255, 255]), (100.0, [255, 0, 0, 255])],
-        direct_lookup: true,
-        oklab: None,
-    };
-    let out = colorize_f32_plane_rgba(&[0.0, 50.0, 100.0], (0.0, 100.0), ColormapName::Grayscale, Some(&linear), None);
+    let linear = CustomColormapLookup::new(
+        CustomColormap::linear(
+            [(0.0, [0, 0, 255, 255]), (100.0, [255, 0, 0, 255])],
+            ColormapSpace::Srgb,
+        )
+        .unwrap(),
+        ColormapKeys::Raw,
+    );
+    let out = colorize_f32_plane_rgba(
+        &[0.0, 50.0, 100.0],
+        (0.0, 100.0),
+        ColormapName::Grayscale,
+        Some(&linear),
+        None,
+    );
     assert_eq!(&out[0..4], &[0, 0, 255, 255]);
-    assert!((127..=128).contains(&out[4]) && out[5] == 0 && (127..=128).contains(&out[6]) && out[7] == 255);
+    assert!(
+        (127..=128).contains(&out[4])
+            && out[5] == 0
+            && (127..=128).contains(&out[6])
+            && out[7] == 255
+    );
     assert_eq!(&out[8..12], &[255, 0, 0, 255]);
 }
 
@@ -80,28 +135,42 @@ fn color_formula_ordering_named_vs_custom_and_per_pixel_parity() {
     let plane = [0.0, 50.0, 100.0, f32::NAN];
 
     // Named non-gray colormap: formula applies to grey level BEFORE Viridis LUT lookup.
-    let named = colorize_f32_plane_rgba(&plane, (0.0, 100.0), ColormapName::Viridis, None, Some(&cf));
-    let expected_mid = ColormapName::Viridis.lut().rgb[usize::from(levels[127])];
+    let named =
+        colorize_f32_plane_rgba(&plane, (0.0, 100.0), ColormapName::Viridis, None, Some(&cf));
+    let expected_mid = ColormapName::Viridis.lut().rgb()[usize::from(levels[127])];
     let post_lut_mid = {
-        let raw = ColormapName::Viridis.lut().rgb[127];
-        cf.apply_rgb(raw[0], raw[1], raw[2])
+        let raw = ColormapName::Viridis.lut().rgb()[127];
+        cf.apply(raw)
     };
-    assert_ne!(expected_mid, [post_lut_mid.0, post_lut_mid.1, post_lut_mid.2]);
-    assert_eq!(&named[4..8], &[expected_mid[0], expected_mid[1], expected_mid[2], 255]);
+    assert_ne!(expected_mid, post_lut_mid);
+    assert_eq!(
+        &named[4..8],
+        &[expected_mid[0], expected_mid[1], expected_mid[2], 255]
+    );
     assert_eq!(&named[12..16], &[0, 0, 0, 0]);
 
     // Custom colormap: formula applies POST-lookup, preserving partial alpha and skipping alpha == 0.
-    let custom = CustomColormap::from_json_str(
+    let custom = json_cmap(
         r#"{"1":[64,128,192,128],"2":[64,128,192,0]}"#,
-        false,
-    )
-    .unwrap();
-    let colorizer = ScalarColorizer::new((0.0, 10.0), ColormapName::Viridis, Some(&custom), Some(&cf));
+        ColormapKeys::Raw,
+    );
+    let colorizer =
+        ScalarColorizer::new((0.0, 10.0), ColormapName::Viridis, Some(&custom), Some(&cf));
     let custom_plane = [1.0, 2.0, f32::NAN];
-    let custom_rgba = colorize_f32_plane_rgba(&custom_plane, (0.0, 10.0), ColormapName::Viridis, Some(&custom), Some(&cf));
-    let (er, eg, eb) = cf.apply_rgb(64, 128, 192);
+    let custom_rgba = colorize_f32_plane_rgba(
+        &custom_plane,
+        (0.0, 10.0),
+        ColormapName::Viridis,
+        Some(&custom),
+        Some(&cf),
+    );
+    let [er, eg, eb] = cf.apply([64, 128, 192]);
     assert_eq!(&custom_rgba[0..4], &[er, eg, eb, 128]);
-    assert_eq!(&custom_rgba[4..8], &[64, 128, 192, 0], "alpha == 0 untouched");
+    assert_eq!(
+        &custom_rgba[4..8],
+        &[64, 128, 192, 0],
+        "alpha == 0 untouched"
+    );
     assert_eq!(&custom_rgba[8..12], &[0, 0, 0, 0]);
 
     // ScalarColorizer::rgba matches colorize_f32_plane_rgba byte-for-byte.

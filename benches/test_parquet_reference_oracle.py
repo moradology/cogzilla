@@ -19,6 +19,46 @@ HAS_DUCKDB = importlib.util.find_spec("duckdb") is not None
 
 
 class ParquetOracleComparisonTests(unittest.TestCase):
+    def test_parqour_v2_preserves_null_slots_bits_and_group_order(self) -> None:
+        leaf = {
+            "leaf_index": 0,
+            "path": ["x"],
+            "max_rep_level": 0,
+            "max_def_level": 1,
+            "physical_type": "DOUBLE",
+        }
+        data = {
+            **leaf,
+            "ok": True,
+            "def_levels": [0, 1],
+            "values": [{"f64_bits": 1 << 63}],
+        }
+        groups = [
+            {"rg_index": 0, "num_rows": 2, "leaves": [data]},
+            {
+                "rg_index": 1,
+                "num_rows": 1,
+                "leaves": [{**data, "def_levels": [1], "values": [{"f64_bits": 0}]}],
+            },
+        ]
+        dump = {
+            "schema_version": 2,
+            "num_rows": 3,
+            "num_row_groups": 2,
+            "leaves": [leaf],
+            "row_groups": groups,
+        }
+        result = oracle.flatten_parqour_dump(Path("test.parquet"), dump)
+        values = result["columns"][0]["values"]
+        self.assertEqual(values, [None, -0.0, 0.0])
+        self.assertEqual(math.copysign(1, values[1]), -1)
+        data["values"] = []
+        with self.assertRaisesRegex(ValueError, "definition levels"):
+            oracle.flatten_parqour_dump(Path("test.parquet"), dump)
+        data.update(ok=False, error="decode failed")
+        with self.assertRaisesRegex(ValueError, "decode failed"):
+            oracle.flatten_parqour_dump(Path("test.parquet"), dump)
+
     def test_wide_integers_above_2_pow_53_compared_exact(self) -> None:
         a = 9_007_199_254_740_992  # 2^53
         b = 9_007_199_254_740_993  # 2^53 + 1 (identical in f64!)

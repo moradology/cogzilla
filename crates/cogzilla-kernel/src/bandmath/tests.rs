@@ -1,5 +1,14 @@
 use super::*;
 
+/// Validated point-wise program over `b1..=b{n}` for hand-built preset bytecode.
+#[cfg(feature = "expr-vm")]
+fn pointwise(ops: &[crate::expr_vm::Op], n: usize) -> crate::expr_vm::PointwiseProgram {
+    let bands = (1..=n as u16)
+        .map(|b| crate::expr_vm::Band::new(b).unwrap())
+        .collect();
+    crate::expr_vm::PointwiseProgram::from_ops(ops.to_vec(), bands).expect("valid preset bytecode")
+}
+
 #[cfg(feature = "expr-vm")]
 #[test]
 fn stable_spectral_indices_in_presets_and_bytecode() {
@@ -7,16 +16,28 @@ fn stable_spectral_indices_in_presets_and_bytecode() {
     for (expr, a, b, want) in [
         (SpectralExpr::NormalizedDiff, 3.0 * unit, unit, 0.5),
         (SpectralExpr::NormalizedDiff, 3.0 * unit, -unit, 2.0),
-        (SpectralExpr::Msavi, 10000.0, 9999.0, 0.00009999500075_f64 as f32),
+        (
+            SpectralExpr::Msavi,
+            10000.0,
+            9999.0,
+            0.00009999500075_f64 as f32,
+        ),
         (SpectralExpr::Msavi, -0.5, -0.5, 0.0),
         (SpectralExpr::Msavi, -1.0, -1.0, -1.0),
     ] {
         let ops = expr.to_ops().unwrap();
-        let prog = crate::expr_vm::ExprProgram::from_pointwise_ops(ops.to_vec(), vec![1, 2], 8);
+        let prog = pointwise(ops, 2);
         let mut row = [0.0; 4];
-        prog.eval_row_with_scratch(&[[a; 4], [b; 4]], &mut Vec::new(), &mut row);
+        prog.eval_row(
+            &[[a; 4], [b; 4]],
+            &mut crate::expr_vm::RowScratch::new(),
+            &mut row,
+        );
         for got in [expr.eval2(a, b), prog.eval(&[a, b]), row[0]] {
-            assert!((got - want).abs() <= f32::EPSILON * want.abs(), "{expr}: {got} vs {want}");
+            assert!(
+                (got - want).abs() <= f32::EPSILON * want.abs(),
+                "{expr}: {got} vs {want}"
+            );
         }
     }
 }
@@ -36,7 +57,11 @@ fn fast_db_matches_exact_log10_within_0_01_db() {
         }
     }
     // Positive subnormals must also stay within tolerance (no implicit-1 bit-extraction bias).
-    for p in [f32::from_bits(1), f32::MIN_POSITIVE * 0.5, f32::MIN_POSITIVE * 0.25] {
+    for p in [
+        f32::from_bits(1),
+        f32::MIN_POSITIVE * 0.5,
+        f32::MIN_POSITIVE * 0.25,
+    ] {
         let exact = 10.0 * f64::from(p).log10();
         let approx = f64::from(fast_db_from_power(p));
         assert!(
@@ -76,7 +101,6 @@ fn spectral_expr_aliases_case_insensitive_and_rescale() {
 #[cfg(feature = "expr-vm")]
 #[test]
 fn spectral_expr_to_ops_matches_eval() {
-    use crate::expr_vm::ExprProgram;
     let samples = [
         (0.8f32, 0.2f32, 0.1f32, 0.35f32),
         (0.15, 0.45, 0.05, 0.25),
@@ -97,16 +121,15 @@ fn spectral_expr_to_ops_matches_eval() {
     ] {
         let ops = expr.to_ops().expect("single-output spectral expr has ops");
         let n = expr.required_bands();
-        let prog = ExprProgram::from_pointwise_ops(
-            ops.to_vec(),
-            (1..=n as u16).collect(),
-            8,
-        );
+        let prog = pointwise(ops, n);
         for &(a, b, c, d) in &samples {
             let got = prog.eval(&[a, b, c, d][..n]);
             let want = expr.eval_slice(&[a, b, c, d][..n]);
             if want.is_nan() {
-                assert!(got.is_nan(), "{expr:?} ({a},{b},{c},{d}): expected NaN, got {got}");
+                assert!(
+                    got.is_nan(),
+                    "{expr:?} ({a},{b},{c},{d}): expected NaN, got {got}"
+                );
             } else {
                 assert!(
                     (got - want).abs() < 1e-5,
@@ -146,30 +169,44 @@ fn eval_slice_short_input_returns_nan_without_panicking() {
 #[cfg(feature = "expr-vm")]
 #[test]
 fn spectral_expr_signed_boundary_and_nan_mask_parity() {
-    use crate::expr_vm::{DIV_EPSILON, ExprProgram};
+    use crate::expr_vm::DIV_EPSILON;
 
     let check_parity = |expr: SpectralExpr, bands: &[f32], expect_nan: bool| {
         let ops = expr.to_ops().expect("single-output spectral expr has ops");
         let n = expr.required_bands();
-        let prog = ExprProgram::from_pointwise_ops(
-            ops.to_vec(),
-            (1..=n as u16).collect(),
-            8,
-        );
+        let prog = pointwise(ops, n);
         let scalar = expr.eval_slice(bands);
         let vm = prog.eval(bands);
         let rows: Vec<[f32; 1]> = bands.iter().map(|&v| [v]).collect();
         let mut row_out = [0.0f32; 1];
-        prog.eval_row::<1>(&rows, &mut row_out);
+        prog.eval_row::<1>(&rows, &mut crate::expr_vm::RowScratch::new(), &mut row_out);
         let row = row_out[0];
         if expect_nan {
-            assert!(scalar.is_nan(), "{expr:?}({bands:?}): scalar expected NaN, got {scalar}");
-            assert!(vm.is_nan(), "{expr:?}({bands:?}): vm expected NaN, got {vm}");
-            assert!(row.is_nan(), "{expr:?}({bands:?}): row expected NaN, got {row}");
+            assert!(
+                scalar.is_nan(),
+                "{expr:?}({bands:?}): scalar expected NaN, got {scalar}"
+            );
+            assert!(
+                vm.is_nan(),
+                "{expr:?}({bands:?}): vm expected NaN, got {vm}"
+            );
+            assert!(
+                row.is_nan(),
+                "{expr:?}({bands:?}): row expected NaN, got {row}"
+            );
         } else {
-            assert!(scalar.is_finite(), "{expr:?}({bands:?}): scalar expected finite, got {scalar}");
-            assert!(vm.is_finite(), "{expr:?}({bands:?}): vm expected finite, got {vm}");
-            assert!(row.is_finite(), "{expr:?}({bands:?}): row expected finite, got {row}");
+            assert!(
+                scalar.is_finite(),
+                "{expr:?}({bands:?}): scalar expected finite, got {scalar}"
+            );
+            assert!(
+                vm.is_finite(),
+                "{expr:?}({bands:?}): vm expected finite, got {vm}"
+            );
+            assert!(
+                row.is_finite(),
+                "{expr:?}({bands:?}): row expected finite, got {row}"
+            );
             let rel = (scalar - vm).abs() / scalar.abs().max(1.0);
             assert!(
                 rel < 1e-5,

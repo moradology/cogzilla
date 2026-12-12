@@ -458,7 +458,7 @@ async fn main() {
         None
     };
 
-    let merc_tile = TileCoord { z: 12, x: 657, y: 1582 };
+    let merc_tile = TileCoord::new(12, 657, 1582);
 
     if let Some((engine, cog_merc, cog_4326, cog_sat, cog_utm_lzw, cog_albers, cog_coast)) =
         shared.clone()
@@ -472,7 +472,7 @@ async fn main() {
                 "mercator_z12_f32.bin",
                 &cog_merc,
                 BenchTile::new(
-                    TileCoord { z: 12, x: 657, y: 1582 },
+                    TileCoord::new(12, 657, 1582),
                     256,
                     RenderStyle::SingleBand {
                         band_1based: 1,
@@ -487,7 +487,7 @@ async fn main() {
                 "mercator_z12.png",
                 &cog_merc,
                 BenchTile::new(
-                    TileCoord { z: 12, x: 657, y: 1582 },
+                    TileCoord::new(12, 657, 1582),
                     256,
                     RenderStyle::SingleBand {
                         band_1based: 1,
@@ -502,7 +502,7 @@ async fn main() {
                 "geo4326_z12_f32.bin",
                 &cog_4326,
                 BenchTile::new(
-                    TileCoord { z: 12, x: 657, y: 1583 },
+                    TileCoord::new(12, 657, 1583),
                     256,
                     RenderStyle::SingleBand {
                         band_1based: 1,
@@ -517,7 +517,7 @@ async fn main() {
                 "sat_utm10n_rgb_z12_f32.bin",
                 &cog_sat,
                 BenchTile::new(
-                    TileCoord { z: 12, x: 652, y: 1583 },
+                    TileCoord::new(12, 652, 1583),
                     256,
                     RenderStyle::Rgb {
                         bands_1based: [1, 2, 3],
@@ -532,7 +532,7 @@ async fn main() {
                 "sat_utm10n_ndvi_z12_f32.bin",
                 &cog_sat,
                 BenchTile::new(
-                    TileCoord { z: 12, x: 652, y: 1583 },
+                    TileCoord::new(12, 652, 1583),
                     256,
                     RenderStyle::Spectral {
                         expr: SpectralExpr::NormalizedDiff,
@@ -548,7 +548,7 @@ async fn main() {
                 "albers5070_z12_f32.bin",
                 &cog_albers,
                 BenchTile::new(
-                    TileCoord { z: 12, x: 662, y: 1595 },
+                    TileCoord::new(12, 662, 1595),
                     256,
                     RenderStyle::SingleBand {
                         band_1based: 1,
@@ -618,7 +618,7 @@ async fn main() {
     // ------------------------------------------------------------------------
     if args.should_run("BM-04") {
         let req = BenchTile::new(
-            TileCoord { z: 12, x: 657, y: 1583 },
+            TileCoord::new(12, 657, 1583),
             256,
             RenderStyle::SingleBand {
                 band_1based: 1,
@@ -654,7 +654,7 @@ async fn main() {
     // ------------------------------------------------------------------------
     if args.should_run("BM-05") {
         let req_sat_png = BenchTile::new(
-            TileCoord { z: 12, x: 652, y: 1583 },
+            TileCoord::new(12, 652, 1583),
             256,
             RenderStyle::Rgb {
                 bands_1based: [1, 2, 3],
@@ -685,7 +685,7 @@ async fn main() {
         });
 
         let req_utm_lzw = BenchTile::new(
-            TileCoord { z: 12, x: 652, y: 1583 },
+            TileCoord::new(12, 652, 1583),
             256,
             RenderStyle::SingleBand {
                 band_1based: 1,
@@ -716,7 +716,7 @@ async fn main() {
         });
 
         let req_alb = BenchTile::new(
-            TileCoord { z: 12, x: 662, y: 1595 },
+            TileCoord::new(12, 662, 1595),
             256,
             RenderStyle::SingleBand {
                 band_1based: 1,
@@ -747,7 +747,7 @@ async fn main() {
         });
 
         let req_ndvi = BenchTile::new(
-            TileCoord { z: 12, x: 652, y: 1583 },
+            TileCoord::new(12, 652, 1583),
             256,
             RenderStyle::Spectral {
                 expr: SpectralExpr::NormalizedDiff,
@@ -787,7 +787,7 @@ async fn main() {
         let mut tiles = Vec::with_capacity(32);
         for y in 1581..1585 {
             for x in 654..662 {
-                tiles.push(TileCoord { z: 12, x, y });
+                tiles.push(TileCoord::new(12, x, y));
             }
         }
         let coast_reader = CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(&cog_coast));
@@ -971,7 +971,7 @@ async fn main() {
 
         let reader = CogReader::from_opened(Arc::clone(&remote_eng.tiler), Arc::clone(&cog));
         let req = BenchTile::new(
-            TileCoord { z: 12, x: 657, y: 1582 },
+            TileCoord::new(12, 657, 1582),
             256,
             RenderStyle::SingleBand {
                 band_1based: 1,
@@ -1050,7 +1050,7 @@ async fn main() {
         let landsat_reader = MultiCogReader::new(Arc::clone(&engine.tiler), landsat_scene.clone());
         let sar_reader = MultiCogReader::new(Arc::clone(&engine.tiler), sar_scene.clone());
         let lsat_req = BenchTile::new(
-            TileCoord { z: 12, x: 652, y: 1583 },
+            TileCoord::new(12, 652, 1583),
             256,
             RenderStyle::Rgb {
                 bands_1based: [1, 2, 3],
@@ -1105,7 +1105,7 @@ async fn main() {
 
         // BM-10: OPERA RTC-S1 Dual-Pol SAR False-Color RGB ([VV_dB, VH_dB, VV_dB - VH_dB])
         let sar_req = BenchTile::new(
-            TileCoord { z: 12, x: 652, y: 1583 },
+            TileCoord::new(12, 652, 1583),
             256,
             RenderStyle::SarRgb {
                 bands_1based: [1, 2],
@@ -1171,7 +1171,7 @@ async fn main() {
         println!("BM-11 Multi-Zoom Pyramid (Landsat C2 uint16 3-File RGB PNG):");
         for (z, x, y) in zoom_tiles {
             let zreq = BenchTile::new(
-                TileCoord { z, x, y },
+                TileCoord::new(z, x, y),
                 256,
                 RenderStyle::Rgb {
                     bands_1based: [1, 2, 3],
@@ -1218,7 +1218,7 @@ async fn main() {
 
             for (z, x, y) in [(8u8, 40u32, 98u32), (10, 163, 395), (14, 2608, 6332)] {
                 let zreq = BenchTile::new(
-                    TileCoord { z, x, y },
+                    TileCoord::new(z, x, y),
                     256,
                     RenderStyle::Rgb {
                         bands_1based: [1, 2, 3],
@@ -1258,7 +1258,7 @@ async fn main() {
                 "Reproj4326-PNG",
                 &cog_4326,
                 BenchTile::new(
-                    TileCoord { z: 12, x: 657, y: 1583 },
+                    TileCoord::new(12, 657, 1583),
                     256,
                     RenderStyle::SingleBand {
                         band_1based: 1,
@@ -1273,7 +1273,7 @@ async fn main() {
                 "SatUTM10N-RGB-PNG",
                 &cog_sat,
                 BenchTile::new(
-                    TileCoord { z: 12, x: 652, y: 1583 },
+                    TileCoord::new(12, 652, 1583),
                     256,
                     RenderStyle::Rgb {
                         bands_1based: [1, 2, 3],
@@ -1519,7 +1519,7 @@ async fn main() {
                 "SatRGB-z13-PNG",
                 sat_uri,
                 BenchTile::new(
-                    TileCoord { z: 13, x: 1304, y: 3166 },
+                    TileCoord::new(13, 1304, 3166),
                     256,
                     RenderStyle::Rgb {
                         bands_1based: [1, 2, 3],

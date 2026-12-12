@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use cogzilla_codec::{DecodedBand, TerrainEncoding};
 use cogzilla_kernel::{
-    ColorFormula, CustomColormap, OutputFormat, ResampleMode, has_intermediate_alpha,
+    ColorFormula, CustomColormapLookup, OutputFormat, ResampleMode, has_intermediate_alpha,
 };
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
@@ -274,7 +274,7 @@ pub struct PmTilesRenderParams<'a> {
     pub terrain_encoding: Option<TerrainEncoding>,
     pub use_terrain_decode: bool,
     pub color_formula: Option<&'a ColorFormula>,
-    pub custom_cmap: Option<&'a CustomColormap>,
+    pub custom_cmap: Option<&'a CustomColormapLookup>,
 }
 
 /// Output of decoded PMTiles rendering before HTTP-level GeoTIFF/NPY wrapping.
@@ -383,8 +383,8 @@ where
         };
         let src = layout.band_source(&block_refs, params.nodata);
 
-        let tile = TileCoord { z, x, y };
-        let (bx0, _by0, bx1, _by1) = tile_bounds_3857(tile);
+        let tile = TileCoord::new(z, x, y);
+        let [bx0, _by0, bx1, _by1] = tile_bounds_3857(tile).to_array();
         let raw_pixel_size_m = (bx1 - bx0) / (layout.tile_size as f64);
         let pixel_size_m = match &bands {
             RenderStyle::Dem { algorithm, .. } => {

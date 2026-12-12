@@ -11,11 +11,9 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::{GcpPoly, IfdMeta, PlanarConfig};
 use cogzilla_zonal::{
-    COV_EPS, HistDtype, PixelAreaModel, PolygonMask, PreparedZonalGeom, ProjectedMaskWindow,
-    StatsOptions, WeightedStatsParams, ZonalError, ZonalGeomKind, compute_f32_band_stats,
-    compute_typed_weighted_band_stats, compute_typed_weighted_f64_band_stats, geom_kind_for_mask,
-    insert_empty_geom_fields, polygon_union_area_px, project_mask_to_grid, rasterize_exact_coverage,
-    rasterize_lines_and_points_into, rasterize_line_geodesic_lengths_m_with,
+    COV_EPS, Coverage, GeomKind, GroundMapping, HistDtype, PolygonMask, ProjectedMask,
+    StatsOptions, Window, ZonalError, ZonalGeom, compute_f32_band_stats, geom_kind_for_mask,
+    project_mask_to_grid,
 };
 
 /// Borrow an IFD's georeferencing as the IO-free grid view `cogzilla-zonal` projects onto.
@@ -57,7 +55,20 @@ pub(crate) struct ExactWindowCaps {
 pub(crate) enum ExactWindowAdmission {
     Empty,
     FallbackToResampled,
-    Admitted(usize, Box<ProjectedMaskWindow>),
+    Admitted(usize, Box<ProjectedMask>),
+}
+
+/// The pixel window a projected mask touches (empty when it misses the grid).
+#[inline]
+pub(crate) fn proj_window(proj: &ProjectedMask) -> Window {
+    proj.window().unwrap_or_default()
+}
+
+/// Larger side of a projected mask's window.
+#[inline]
+pub(crate) fn proj_max_dim(proj: &ProjectedMask) -> usize {
+    let w = proj_window(proj);
+    w.width.max(w.height)
 }
 
 /// Shared tile-window geometry and block-stitching helper for native-grid zonal pipelines.
@@ -78,16 +89,21 @@ pub(crate) struct TileWindow {
 }
 
 impl TileWindow {
-    pub(crate) fn from_proj(ifd: &IfdMeta, proj: &ProjectedMaskWindow) -> Self {
-        let (win_w, win_h) = (proj.c1 - proj.c0, proj.r1 - proj.r0);
+    pub(crate) fn from_proj(ifd: &IfdMeta, proj: &ProjectedMask) -> Self {
+        Self::from_window(ifd, proj_window(proj))
+    }
+
+    pub(crate) fn from_window(ifd: &IfdMeta, w: Window) -> Self {
+        let (c0, c1, r0, r1) = (w.col0, w.col_end(), w.row0, w.row_end());
+        let (win_w, win_h) = (w.width, w.height);
         let (tw, th) = (ifd.tile_width as usize, ifd.tile_height as usize);
-        let (tx0, tx1) = (proj.c0 / tw, (proj.c1 - 1) / tw);
-        let (ty0, ty1) = (proj.r0 / th, (proj.r1 - 1) / th);
+        let (tx0, tx1) = (c0 / tw, c1.saturating_sub(1) / tw);
+        let (ty0, ty1) = (r0 / th, r1.saturating_sub(1) / th);
         Self {
-            c0: proj.c0,
-            c1: proj.c1,
-            r0: proj.r0,
-            r1: proj.r1,
+            c0,
+            c1,
+            r0,
+            r1,
             win_w,
             n_px: win_w.saturating_mul(win_h),
             tw,
@@ -250,7 +266,7 @@ pub(crate) fn band_description(cog: &OpenedCog, b1: u16) -> String {
 
 pub(crate) use crate::cog_reader::select_default_bands;
 
-pub(crate) fn needed_expr_bands(exprs: &[(String, cogzilla_kernel::ExprProgram)]) -> Vec<u16> {
+pub(crate) fn needed_expr_bands(exprs: &[(String, crate::ExprProgram)]) -> Vec<u16> {
     let mut needed = Vec::new();
     for (_, prog) in exprs {
         for &b in &prog.used_bands {
@@ -262,11 +278,31 @@ pub(crate) fn needed_expr_bands(exprs: &[(String, cogzilla_kernel::ExprProgram)]
     needed
 }
 
+/// Insert the `area` / `length` fields of an empty zone of `kind` (`area: 0.0` for polygons,
+/// `area: null` plus `length: 0.0` for lines, `area: null` for points).
+pub(crate) fn insert_empty_geom_fields(
+    kind: GeomKind,
+    o: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    match kind {
+        GeomKind::Polygon => {
+            o.insert("area".into(), serde_json::json!(0.0));
+        }
+        GeomKind::Line => {
+            o.insert("area".into(), serde_json::Value::Null);
+            o.insert("length".into(), serde_json::json!(0.0));
+        }
+        GeomKind::Point => {
+            o.insert("area".into(), serde_json::Value::Null);
+        }
+    }
+}
+
 /// Build one empty band-statistics JSON entry (`count = 0`, null summary fields,
 /// plus geometry-specific `area`/`length` fields or `"area": null` when `geom_kind` is `None`).
 pub(crate) fn empty_band_stats_json(
     desc: &str,
-    geom_kind: Option<ZonalGeomKind>,
+    geom_kind: Option<GeomKind>,
     opts: &StatsOptions,
 ) -> serde_json::Value {
     let mut empty = compute_f32_band_stats(&[], desc, opts);
@@ -295,7 +331,7 @@ pub(crate) fn empty_single_band_stats_json(
 
 pub(crate) fn empty_zonal_stats_json(
     entries: impl IntoIterator<Item = (String, String)>,
-    geom_kind: ZonalGeomKind,
+    geom_kind: GeomKind,
     opts: &StatsOptions,
 ) -> serde_json::Value {
     let mut out = serde_json::Map::new();
@@ -352,11 +388,10 @@ fn indexed_stats_object(vals: Vec<serde_json::Value>) -> serde_json::Value {
     )
 }
 
-/// Precomputed exact geometry coverage, ellipsoidal pixel area model, and geodesic line lengths
+/// Precomputed exact geometry coverage, ellipsoidal covered areas, and geodesic line lengths
 /// for a native-grid zonal window.
 pub(crate) struct ExactGeomContext {
-    pub geom: PreparedZonalGeom,
-    pub cov: Vec<f64>,
+    pub geom: ZonalGeom,
     pub win_w: usize,
     pub win_h: usize,
     pub n_px: usize,
@@ -364,88 +399,42 @@ pub(crate) struct ExactGeomContext {
 
 impl ExactGeomContext {
     pub(crate) fn build(
-        proj: &ProjectedMaskWindow,
+        proj: &ProjectedMask,
         crs: &CrsModel,
-        p2c: &Affine2D,
+        _p2c: &Affine2D,
         gcp_poly: Option<&GcpPoly>,
     ) -> Result<Self, ZonalError> {
-        let (win_w, win_h) = (proj.c1 - proj.c0, proj.r1 - proj.r0);
-        let mut cov = rasterize_exact_coverage(
-            &proj.polys_px, &[], &[], proj.c0, proj.r0, win_w, win_h,
-        );
-        let to_lonlat = |x, y| {
-            let (sx, sy) = gcp_poly.map_or_else(|| p2c.forward(x, y), |p| p.pixel_to_crs(x, y));
-            crs.to_lonlat_deg(sx, sy)
+        let ground = match gcp_poly {
+            Some(poly) => GroundMapping::Gcp { crs, poly },
+            None => GroundMapping::Crs(crs),
         };
-        let geom = if !proj.polys_px.is_empty() {
-            let total_area_px = Some(polygon_union_area_px(
-                &proj.planar.polys_px,
-                proj.poly_area_px,
-                proj.planar.lon_period_px,
-                proj.planar.coverage_matches().then_some(&cov[..]),
-                proj.c0,
-                proj.r0,
-                win_w,
-                win_h,
-            ));
-            let area_model = if gcp_poly.is_some() {
-                let vals = cov.iter().enumerate().map(|(i, &coverage)| {
-                    if coverage == 1.0 {
-                        let x = (proj.c0 + i % win_w) as f64;
-                        let y = (proj.r0 + i / win_w) as f64;
-                        PixelAreaModel::mapped_cell_area(x, y, &to_lonlat)
-                    } else {
-                        0.0
-                    }
-                }).collect();
-                PixelAreaModel::PerCell { vals, win_w }
-            } else {
-                PixelAreaModel::build(crs, p2c, proj.c0, proj.r0, win_w, win_h)
-            }.for_polygon(&proj.polys_px, &cov, [proj.c0, proj.r0], win_w,
-                    !proj.lines_px.is_empty() || !proj.pts_px.is_empty(), to_lonlat)?;
-            PreparedZonalGeom::Polygon {
-                area_model,
-                total_area_px,
-            }
-        } else if !proj.lines_px.is_empty() {
-            let line_len_m = rasterize_line_geodesic_lengths_m_with(
-                &proj.lines_px, proj.c0, proj.r0, win_w, win_h, to_lonlat,
-            )?;
-            PreparedZonalGeom::Line { line_len_m }
-        } else {
-            PreparedZonalGeom::Point
-        };
-        rasterize_lines_and_points_into(
-            &proj.lines_px, &proj.pts_px, !proj.polys_px.is_empty(),
-            proj.c0, proj.r0, win_w, win_h, &mut cov,
-        );
-        Ok(Self {
-            geom,
-            cov,
-            win_w,
-            win_h,
-            n_px: win_w.saturating_mul(win_h),
-        })
+        let geom = ZonalGeom::new(proj.clone(), ground, Coverage::DEFAULT_MAX_CELLS)?;
+        let w = geom.window();
+        Ok(Self { geom, win_w: w.width, win_h: w.height, n_px: w.width.saturating_mul(w.height) })
     }
 
-    fn weighted_params<'a>(&'a self, desc: &'a str, opts: &'a StatsOptions) -> WeightedStatsParams<'a> {
-        WeightedStatsParams {
-            cov: &self.cov,
-            win_w: self.win_w,
-            win_h: self.win_h,
-            geom: self.geom.as_weighted_geom(),
-            area_weighted: opts.area_weighted,
-            description: desc,
-            opts,
-        }
+    /// Per-cell coverage over the window.
+    #[inline]
+    pub(crate) fn cov(&self) -> &[f64] {
+        self.geom.coverage().as_slice()
     }
 
-    pub(crate) fn stats_for_plane(&self, pixels: &[f32], desc: &str, opts: &StatsOptions) -> serde_json::Value {
-        compute_typed_weighted_band_stats(pixels, &self.weighted_params(desc, opts))
+    pub(crate) fn stats_for_plane(
+        &self,
+        pixels: &[f32],
+        desc: &str,
+        opts: &StatsOptions,
+    ) -> Result<serde_json::Value, ZonalError> {
+        self.geom.stats_json(pixels, desc, opts)
     }
 
-    pub(crate) fn stats_for_plane_f64(&self, pixels: &[f64], desc: &str, opts: &StatsOptions) -> serde_json::Value {
-        compute_typed_weighted_f64_band_stats(pixels, &self.weighted_params(desc, opts))
+    pub(crate) fn stats_for_plane_f64(
+        &self,
+        pixels: &[f64],
+        desc: &str,
+        opts: &StatsOptions,
+    ) -> Result<serde_json::Value, ZonalError> {
+        self.geom.stats_json(pixels, desc, opts)
     }
 
     pub(crate) fn try_gpu_bands(
@@ -455,16 +444,10 @@ impl ExactGeomContext {
         pairs: &[(&str, &[f32])],
         opts: &StatsOptions,
     ) -> Option<Vec<serde_json::Value>> {
-        let PreparedZonalGeom::Polygon {
-            area_model,
-            total_area_px,
-        } = &self.geom
-        else {
-            return None;
-        };
+        let area_model = self.geom.full_cell_areas()?;
         let vals = try_gpu_weighted_polygon_bands(
-            gpu?, pairs, &self.cov, self.win_w, self.win_h, area_model,
-            *total_area_px, opts,
+            gpu?, pairs, self.cov(), self.win_w, self.win_h, area_model,
+            self.geom.total_area_px(), opts,
         )?;
         stats.gpu_dispatches.fetch_add(vals.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Some(vals)
@@ -474,36 +457,34 @@ impl ExactGeomContext {
     pub(crate) fn eval_expr_stats(
         &self,
         band_bufs: &[(u16, Vec<f32>)],
-        exprs: &[(String, cogzilla_kernel::ExprProgram)],
+        exprs: &[(String, crate::ExprProgram)],
         opts: &StatsOptions,
         band_dtype: HistDtype,
         gpu: Option<&GpuBackend>,
         stats: &EngineStats,
-    ) -> serde_json::Value {
-        if let PreparedZonalGeom::Polygon {
-            area_model,
-            total_area_px,
-        } = &self.geom
+    ) -> Result<serde_json::Value, ZonalError> {
+        if let Some(area_model) = self.geom.full_cell_areas()
             && let Some(gpu) = gpu
             && let Some(vals) = try_gpu_weighted_polygon_exprs(
                 gpu,
                 band_bufs,
                 exprs,
                 &crate::gpu::GpuWeightedExprParams {
-                    cov: &self.cov,
+                    cov: self.cov(),
                     win_w: self.win_w,
                     win_h: self.win_h,
                     area_model,
-                    total_poly_area_px: *total_area_px,
+                    total_poly_area_px: self.geom.total_area_px(),
                     opts,
                     band_dtype,
                 },
             )
         {
             stats.gpu_dispatches.fetch_add(vals.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            return indexed_stats_object(vals);
+            return Ok(indexed_stats_object(vals));
         }
 
+        let cov = self.cov();
         let mut expr_bufs: Vec<(&str, Vec<f32>)> = Vec::with_capacity(exprs.len());
         for (desc, prog) in exprs {
             let mut expr_px = vec![f32::NAN; self.n_px];
@@ -517,7 +498,7 @@ impl ExactGeomContext {
                 let mut b_vals = vec![0.0_f32; slot_bufs.len()];
                 for (j, out_v) in dst.iter_mut().enumerate() {
                     let i = start + j;
-                    if self.cov[i] <= COV_EPS {
+                    if cov[i] <= COV_EPS {
                         continue;
                     }
                     let mut all_valid = true;
@@ -563,7 +544,7 @@ impl ExactGeomContext {
 
         let pairs: Vec<(&str, &[f32])> = expr_bufs.iter().map(|(d, b)| (*d, b.as_slice())).collect();
         if let Some(vals) = self.try_gpu_bands(gpu, stats, &pairs, opts) {
-            return indexed_stats_object(vals);
+            return Ok(indexed_stats_object(vals));
         }
 
         let vals = expr_bufs
@@ -575,8 +556,8 @@ impl ExactGeomContext {
                 };
                 self.stats_for_plane(&expr_px, desc, &expr_opts)
             })
-            .collect();
-        indexed_stats_object(vals)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(indexed_stats_object(vals))
     }
 }
 
@@ -595,36 +576,34 @@ pub(crate) fn admit_exact_window(
         return Ok(ExactWindowAdmission::FallbackToResampled);
     }
     let is_geo = crs.is_geographic();
-    let densify_lonlat = !is_geo && !pm.coord_crs_projected;
-    let total_verts = pm.vertex_count();
 
     let mut ifd_idx = 0usize;
-    let mut proj = project_mask_to_grid(pm, crs, &grid_desc(&ifds[0]), is_geo, densify_lonlat, total_verts)?;
-    if proj.is_empty() {
+    let mut proj = project_mask_to_grid(pm, crs, &grid_desc(&ifds[0]), is_geo)?;
+    if proj.window().is_none() {
         return Ok(ExactWindowAdmission::Empty);
     }
-    if opts.max_size_explicit && max_size > 0 && proj.max_dim() > max_size as usize {
+    if opts.max_size_explicit && max_size > 0 && proj_max_dim(&proj) > max_size as usize {
         for (i, ov) in ifds.iter().enumerate().skip(1) {
             if !validate(i) {
                 break;
             }
-            proj = project_mask_to_grid(pm, crs, &grid_desc(ov), is_geo, densify_lonlat, total_verts)?;
+            proj = project_mask_to_grid(pm, crs, &grid_desc(ov), is_geo)?;
             ifd_idx = i;
-            if proj.max_dim() <= max_size as usize {
+            if proj_max_dim(&proj) <= max_size as usize {
                 break;
             }
         }
-        if proj.max_dim() > max_size as usize {
+        if proj_max_dim(&proj) > max_size as usize {
             return Ok(ExactWindowAdmission::FallbackToResampled);
         }
-        if proj.is_empty() {
+        if proj.window().is_none() {
             return Ok(ExactWindowAdmission::Empty);
         }
     }
 
     let win = TileWindow::from_proj(&ifds[ifd_idx], &proj);
     if win.n_px > MAX_EXACT_WINDOW_PX {
-        let win_h = proj.r1 - proj.r0;
+        let win_h = proj_window(&proj).height;
         return Err(TilerError::BadRequest(format!(
             "polygon window ({}x{win_h} = {} px) exceeds maximum exact statistics window ({MAX_EXACT_WINDOW_PX} px); pass max_size to downsample",
             win.win_w, win.n_px
@@ -663,7 +642,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
 ) -> Result<Option<serde_json::Value>, TilerError> {
     let full = cog.index.full_res();
     let sel_bands: Vec<u16> = if let Some(ref exprs) = opts.expressions {
-        let mut needed = needed_expr_bands(exprs);
+        let mut needed = needed_expr_bands(&crate::ExprProgram::wrap_all(exprs));
         needed.sort_unstable();
         needed
     } else {
@@ -851,8 +830,8 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
             .map_err(|e| TilerError::BadRequest(e.to_string()))?;
         if let Some(ref exprs) = opts_owned.expressions {
             return Ok(geom.eval_expr_stats(
-                &band_bufs, exprs, &opts_owned, band_dtype, gpu_opt.as_deref(), &gpu_stats_counter,
-            ));
+                &band_bufs, &crate::ExprProgram::wrap_all(exprs), &opts_owned, band_dtype, gpu_opt.as_deref(), &gpu_stats_counter,
+            )?);
         }
         let mut out = serde_json::Map::new();
         if let Some(ref tiles) = streamed_chunky_tiles {
@@ -875,7 +854,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
                         &mut pixels,
                     )?;
                     probe.check()?;
-                    out.insert(format!("b{b1}"), geom.stats_for_plane_f64(&pixels, desc, &opts_owned));
+                    out.insert(format!("b{b1}"), geom.stats_for_plane_f64(&pixels, desc, &opts_owned)?);
                 }
             } else {
                 let mut pixels = vec![f32::NAN; win.n_px];
@@ -896,13 +875,13 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
                         &mut pixels,
                     )?;
                     probe.check()?;
-                    out.insert(format!("b{b1}"), geom.stats_for_plane(&pixels, desc, &opts_owned));
+                    out.insert(format!("b{b1}"), geom.stats_for_plane(&pixels, desc, &opts_owned)?);
                 }
             }
         } else if use_f64 {
             for ((b1, pixels), desc) in band_bufs_f64.iter().zip(band_descs.iter()) {
                 probe.check()?;
-                out.insert(format!("b{b1}"), geom.stats_for_plane_f64(pixels, desc, &opts_owned));
+                out.insert(format!("b{b1}"), geom.stats_for_plane_f64(pixels, desc, &opts_owned)?);
             }
         } else {
             let pairs: Vec<(&str, &[f32])> = band_bufs
@@ -920,7 +899,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
             }
             for ((b1, pixels), desc) in band_bufs.iter().zip(band_descs.iter()) {
                 probe.check()?;
-                out.insert(format!("b{b1}"), geom.stats_for_plane(pixels, desc, &opts_owned));
+                out.insert(format!("b{b1}"), geom.stats_for_plane(pixels, desc, &opts_owned)?);
             }
         }
         Ok(serde_json::Value::Object(out))

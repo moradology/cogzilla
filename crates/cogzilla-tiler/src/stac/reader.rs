@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 #[cfg(any(test, feature = "zonal"))]
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
@@ -946,7 +946,7 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
         let opts = opts.clone();
         async move {
             let dim = opts.max_size.clamp(16, 1024);
-            let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, dim, dim)?;
+            let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, dim, dim)?;
             let mut read_opts = ReadOpts {
                 bands: BandSelection::All,
                 unscale: opts.unscale,

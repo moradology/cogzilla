@@ -314,7 +314,7 @@ pub async fn run_zones_timeseries(
         active_chunks,
     )?;
     let var_name = sel_var.name.clone();
-    let mut acc = StreamingZonalAcc::new();
+    let mut acc = StreamingZonalAcc::new(cogzilla_zonal::GeomKind::Polygon);
 
     if ndjson {
         return Ok(stream_timeseries_ndjson(slab_stream, caches, move |slab, out| {

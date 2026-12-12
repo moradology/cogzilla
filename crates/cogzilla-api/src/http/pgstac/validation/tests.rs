@@ -198,28 +198,28 @@ fn crs_checks_and_coordinate_transforms() {
         StatusCode::BAD_REQUEST
     );
 
-    assert_eq!(resolve_coord_crs(&pq_3857, &pairs("")).unwrap(), (CrsModel::Epsg3857, 3857));
-    assert_eq!(resolve_coord_crs(&pq_4326, &pairs("")).unwrap(), (CrsModel::Geographic, 4326));
+    assert_eq!(resolve_coord_crs(&pq_3857, &pairs("")).unwrap(), (CrsModel::WEB_MERCATOR, 3857));
+    assert_eq!(resolve_coord_crs(&pq_4326, &pairs("")).unwrap(), (CrsModel::WGS84, 4326));
     assert_eq!(
         resolve_coord_crs(&pq_default, &pairs("coord_crs=EPSG:3857")).unwrap(),
-        (CrsModel::Epsg3857, 3857)
+        (CrsModel::WEB_MERCATOR, 3857)
     );
-    assert_eq!(resolve_coord_crs(&pq_default, &pairs("")).unwrap(), (CrsModel::Geographic, 4326));
+    assert_eq!(resolve_coord_crs(&pq_default, &pairs("")).unwrap(), (CrsModel::WGS84, 4326));
     assert_eq!(
         resolve_coord_crs(&pq_default, &pairs("coord_crs=invalid")).unwrap_err().status(),
         StatusCode::BAD_REQUEST
     );
 
     assert_eq!(
-        resolve_dst_crs(&pairs(""), (CrsModel::Epsg3857, 3857)).unwrap(),
-        (CrsModel::Epsg3857, 3857)
+        resolve_dst_crs(&pairs(""), (CrsModel::WEB_MERCATOR, 3857)).unwrap(),
+        (CrsModel::WEB_MERCATOR, 3857)
     );
     assert_eq!(
-        resolve_dst_crs(&pairs("dst_crs=EPSG:4326"), (CrsModel::Epsg3857, 3857)).unwrap(),
-        (CrsModel::Geographic, 4326)
+        resolve_dst_crs(&pairs("dst_crs=EPSG:4326"), (CrsModel::WEB_MERCATOR, 3857)).unwrap(),
+        (CrsModel::WGS84, 4326)
     );
     assert_eq!(
-        resolve_dst_crs(&pairs("dst_crs=invalid"), (CrsModel::Geographic, 4326))
+        resolve_dst_crs(&pairs("dst_crs=invalid"), (CrsModel::WGS84, 4326))
             .unwrap_err()
             .status(),
         StatusCode::BAD_REQUEST
@@ -275,7 +275,7 @@ fn check_mosaic_query_and_renderer_assets_paths() {
 
 #[test]
 fn parse_zxy_tms_addr_point_coords_and_sizes() {
-    assert_eq!(parse_zxy("0", "0", 0).unwrap(), Some(TileCoord { z: 0, x: 0, y: 0 }));
+    assert_eq!(parse_zxy("0", "0", 0).unwrap(), Some(TileCoord::new(0, 0, 0)));
     assert_eq!(parse_zxy("0", "5", 0).unwrap(), None);
     assert_eq!(parse_zxy("abc", "0", 0).unwrap_err().status(), StatusCode::UNPROCESSABLE_ENTITY);
 
@@ -343,9 +343,9 @@ fn resolve_pg_part_bboxes_reprojects_and_handles_zero_area_mask() {
     let (wgs, drawn) = resolve_pg_part_bboxes(
         bbox,
         4326,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4326,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         false,
     )
     .unwrap()
@@ -356,9 +356,9 @@ fn resolve_pg_part_bboxes_reprojects_and_handles_zero_area_mask() {
     let (wgs2, drawn_3857) = resolve_pg_part_bboxes(
         bbox,
         4326,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         3857,
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         false,
     )
     .unwrap()
@@ -369,9 +369,9 @@ fn resolve_pg_part_bboxes_reprojects_and_handles_zero_area_mask() {
     let zero = resolve_pg_part_bboxes(
         [1.0, 2.0, 1.0, 2.0],
         4326,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4326,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         true,
     )
     .unwrap();

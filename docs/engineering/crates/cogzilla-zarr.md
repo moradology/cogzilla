@@ -17,7 +17,7 @@ Owns Zarr v2 and v3 array access: metadata and hierarchy parsing, chunk addressi
 - `src/meta.rs`, `src/hierarchy.rs` — array metadata, `.zarray`/`zarr.json`, group walking
 - `src/dtype.rs`, `src/fill.rs`, `src/validity.rs` — dtype parsing, fill values, validity masks
 - `src/codecs.rs`, `src/codec_primitives/` — codec chain, `SUPPORTED_CODECS`, CRC32C/shuffle
-- `src/blosc.rs`, `src/scientific.rs` — Blosc and scientific filters
+- `src/codec_primitives.rs` calls blosc-decode for LZ4 and shuffle filters. `src/scientific.rs` handles scientific filters.
 - `src/sharding.rs` — v3 `sharding_indexed` inner-chunk and index cache
 - `src/decode_pool.rs` — parallel chunk decode pool
 - `src/store.rs`, `src/kerchunk.rs`, `src/icechunk.rs`, `src/virtual_store.rs` — `ZarrStore`, Kerchunk and Icechunk virtual stores

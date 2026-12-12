@@ -1,10 +1,10 @@
 use super::*;
 use crate::http::handle_bytes_request;
 use crate::http::query::parse_query;
+use crate::http::test_support::TempTestFile;
 use bytes::Bytes;
 use cogzilla_catalog::catalog::MosaicJsonCatalog;
 use hyper::header::ALLOW;
-use crate::http::test_support::TempTestFile;
 
 fn temp_json(contents: &str) -> TempTestFile {
     TempTestFile::write_bytes("mosaicjson_mod", "json", contents.as_bytes())
@@ -59,17 +59,23 @@ fn mosaic_query_from_pq_maps_default_and_populated_fields() {
 
 #[test]
 fn mosaic_endpoint_prefix_empty_tile_and_wmts_title() {
-    let mj = MosaicEndpoint::MosaicJson { url: Some("a.json".into()) };
+    let mj = MosaicEndpoint::MosaicJson {
+        url: Some("a.json".into()),
+    };
     assert_eq!(mj.prefix(), "mosaicjson");
     assert!(!mj.empty_tile_as_200());
     assert_eq!(mj.wmts_title(), "MosaicJSON");
 
-    let named = MosaicEndpoint::NamedCatalog { name: "landsat".into() };
+    let named = MosaicEndpoint::NamedCatalog {
+        name: "landsat".into(),
+    };
     assert_eq!(named.prefix(), "mosaic/landsat");
     assert!(named.empty_tile_as_200());
     assert_eq!(named.wmts_title(), "landsat");
 
-    let gp = MosaicEndpoint::StatelessGeoParquet { url: "scenes.parquet".into() };
+    let gp = MosaicEndpoint::StatelessGeoParquet {
+        url: "scenes.parquet".into(),
+    };
     assert_eq!(gp.prefix(), "mosaic");
     assert!(gp.empty_tile_as_200());
     assert_eq!(gp.wmts_title(), "GeoParquet Mosaic");
@@ -81,20 +87,37 @@ async fn mosaic_endpoint_resolve_and_source_id_paths() {
 
     // MosaicJson without url: resolve fails with BadRequest, resolve_optional returns Ok(None).
     let mj_missing = MosaicEndpoint::MosaicJson { url: None };
-    let err = mj_missing.resolve_with_source_id(&engine).await.err().unwrap();
+    let err = mj_missing
+        .resolve_with_source_id(&engine)
+        .await
+        .err()
+        .unwrap();
     assert!(matches!(err, TilerError::BadRequest(ref msg) if msg.contains("missing ?url=")));
-    assert!(mj_missing.resolve_optional(&engine).await.unwrap().is_none());
+    assert!(
+        mj_missing
+            .resolve_optional(&engine)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // MosaicJson with local file: resolves with deterministic #mj=<16-hex> source id.
     let tmp = temp_json(SAMPLE_MOSAICJSON);
-    let mj_local = MosaicEndpoint::MosaicJson { url: Some(tmp.path_str()) };
+    let mj_local = MosaicEndpoint::MosaicJson {
+        url: Some(tmp.path_str()),
+    };
     let (resolved, sid, _) = mj_local.resolve_with_source_id(&engine).await.unwrap();
     assert!(matches!(resolved, ResolvedMosaic::MosaicJson(_)));
-    assert!(sid.starts_with("#mj=") && sid.len() == 20, "unexpected source id: {sid}");
+    assert!(
+        sid.starts_with("#mj=") && sid.len() == 20,
+        "unexpected source id: {sid}"
+    );
     assert!(mj_local.resolve_optional(&engine).await.unwrap().is_some());
 
     // NamedCatalog: unknown returns NotFound; registered returns #cat=<ptr>:g<gen>.
-    let unknown = MosaicEndpoint::NamedCatalog { name: "nope".into() };
+    let unknown = MosaicEndpoint::NamedCatalog {
+        name: "nope".into(),
+    };
     assert!(matches!(
         unknown.resolve_with_source_id(&engine).await.err(),
         Some(TilerError::NotFound(_))
@@ -104,40 +127,80 @@ async fn mosaic_endpoint_resolve_and_source_id_paths() {
         Some(TilerError::NotFound(_))
     ));
 
-    let known = MosaicEndpoint::NamedCatalog { name: "demo".into() };
+    let known = MosaicEndpoint::NamedCatalog {
+        name: "demo".into(),
+    };
     let (resolved, sid, _) = known.resolve_with_source_id(&engine).await.unwrap();
     assert!(matches!(resolved, ResolvedMosaic::Catalog { .. }));
-    assert!(sid.starts_with("#cat=") && sid.contains(":g"), "unexpected source id: {sid}");
+    assert!(
+        sid.starts_with("#cat=") && sid.contains(":g"),
+        "unexpected source id: {sid}"
+    );
     assert!(known.resolve_optional(&engine).await.unwrap().is_some());
 }
 
 #[test]
 fn is_temporal_mosaic_route_matrix() {
-    assert!(is_temporal_mosaic_route(&Method::GET, &["mosaicjson", "tiles", "0", "0", "0.png"]));
     assert!(is_temporal_mosaic_route(
         &Method::GET,
-        &["mosaicjson", "tiles", "WebMercatorQuad", "2", "1", "1@2x.webp"]
+        &["mosaicjson", "tiles", "0", "0", "0.png"]
     ));
-    assert!(is_temporal_mosaic_route(&Method::GET, &["mosaic", "tiles", "0", "0", "0.png"]));
+    assert!(is_temporal_mosaic_route(
+        &Method::GET,
+        &[
+            "mosaicjson",
+            "tiles",
+            "WebMercatorQuad",
+            "2",
+            "1",
+            "1@2x.webp"
+        ]
+    ));
+    assert!(is_temporal_mosaic_route(
+        &Method::GET,
+        &["mosaic", "tiles", "0", "0", "0.png"]
+    ));
     assert!(is_temporal_mosaic_route(
         &Method::GET,
         &["mosaic", "demo", "tiles", "0", "0", "0.png"]
     ));
     assert!(is_temporal_mosaic_route(
         &Method::GET,
-        &["mosaic", "demo", "tiles", "WorldCRS84Quad", "1", "0", "0.png"]
+        &[
+            "mosaic",
+            "demo",
+            "tiles",
+            "WorldCRS84Quad",
+            "1",
+            "0",
+            "0.png"
+        ]
     ));
 
     // Invalid tile coordinates, reserved catalog names, unmatched prefixes, and unsupported methods.
-    assert!(!is_temporal_mosaic_route(&Method::GET, &["mosaicjson", "tiles", "badz", "0", "0.png"]));
-    assert!(!is_temporal_mosaic_route(&Method::GET, &["mosaic", "register", "tiles", "0", "0", "0.png"]));
-    assert!(!is_temporal_mosaic_route(&Method::GET, &["cog", "tiles", "0", "0", "0.png"]));
-    assert!(!is_temporal_mosaic_route(&Method::DELETE, &["mosaic", "demo", "tiles", "0", "0", "0.png"]));
+    assert!(!is_temporal_mosaic_route(
+        &Method::GET,
+        &["mosaicjson", "tiles", "badz", "0", "0.png"]
+    ));
+    assert!(!is_temporal_mosaic_route(
+        &Method::GET,
+        &["mosaic", "register", "tiles", "0", "0", "0.png"]
+    ));
+    assert!(!is_temporal_mosaic_route(
+        &Method::GET,
+        &["cog", "tiles", "0", "0", "0.png"]
+    ));
+    assert!(!is_temporal_mosaic_route(
+        &Method::DELETE,
+        &["mosaic", "demo", "tiles", "0", "0", "0.png"]
+    ));
 }
 
 #[test]
 fn method_not_allowed_for_sub_sets_expected_allow_header() {
-    let named = MosaicEndpoint::NamedCatalog { name: "demo".into() };
+    let named = MosaicEndpoint::NamedCatalog {
+        name: "demo".into(),
+    };
     let mj = MosaicEndpoint::MosaicJson { url: None };
 
     for sub in [
@@ -158,7 +221,10 @@ fn method_not_allowed_for_sub_sets_expected_allow_header() {
 
     let root_named = method_not_allowed_for_sub(&named, &[]);
     assert_eq!(root_named.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(root_named.headers().get(ALLOW).unwrap(), "GET, HEAD, DELETE");
+    assert_eq!(
+        root_named.headers().get(ALLOW).unwrap(),
+        "GET, HEAD, DELETE"
+    );
 
     let root_mj = method_not_allowed_for_sub(&mj, &[]);
     assert_eq!(root_mj.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -277,7 +343,13 @@ async fn handle_dispatch_404_and_405_paths() {
     }
 
     // Statistics with PUT -> 405 with Allow: GET, POST, HEAD.
-    let (st, hdrs, _) = send_req(&engine, Method::PUT, "/mosaic/demo/statistics", Bytes::new()).await;
+    let (st, hdrs, _) = send_req(
+        &engine,
+        Method::PUT,
+        "/mosaic/demo/statistics",
+        Bytes::new(),
+    )
+    .await;
     assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(hdrs.get(ALLOW).unwrap(), "GET, POST, HEAD");
 
@@ -293,7 +365,8 @@ async fn handle_dispatch_404_and_405_paths() {
 }
 
 #[tokio::test]
-async fn two_engines_serving_different_mosaicjson_revisions_produce_distinct_tile_cache_keys_1631() {
+async fn two_engines_serving_different_mosaicjson_revisions_produce_distinct_tile_cache_keys_1631()
+{
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let make_tif = |val: f64| -> Vec<u8> {
@@ -463,7 +536,8 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
     .to_string();
     let partial_mj_file = temp_json(&partial_mj);
     let mut hetero_mj: serde_json::Value = serde_json::from_str(&partial_mj).unwrap();
-    hetero_mj["tiles"][""] = serde_json::json!([&valid_str, &missing_str, other_grid_tif.path_str()]);
+    hetero_mj["tiles"][""] =
+        serde_json::json!([&valid_str, &missing_str, other_grid_tif.path_str()]);
     let hetero_mj_file = temp_json(&hetero_mj.to_string());
 
     let clean_mj = serde_json::json!({
@@ -503,9 +577,20 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
         partial_mj_file.path_str()
     );
     let (st, hdrs, body) = send_req(&engine, Method::GET, &partial_bbox_uri, Bytes::new()).await;
-    assert_eq!(st, StatusCode::OK, "body: {}", String::from_utf8_lossy(&body));
-    assert_eq!(hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-store"));
-    assert!(hdrs.get(ETAG).is_none(), "partial bbox response must omit ETag");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "body: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(
+        hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(
+        hdrs.get(ETAG).is_none(),
+        "partial bbox response must omit ETag"
+    );
     let failed_hdr = hdrs
         .get("x-failed-assets")
         .expect("partial bbox response must include X-Failed-Assets")
@@ -515,8 +600,14 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
         failed_hdr.contains(&missing_str),
         "X-Failed-Assets ({failed_hdr}) must contain missing path ({missing_str})"
     );
-    assert!(hdrs.contains_key("x-assets"), "partial bbox response must still include X-Assets");
-    assert!(hdrs.contains_key("content-bbox"), "partial bbox response must still include Content-Bbox");
+    assert!(
+        hdrs.contains_key("x-assets"),
+        "partial bbox response must still include X-Assets"
+    );
+    assert!(
+        hdrs.contains_key("content-bbox"),
+        "partial bbox response must still include Content-Bbox"
+    );
 
     // Even with `If-None-Match: *`, partial bbox must return 200 OK (never 304) with no-store and no ETag.
     let req_inm = Request::builder()
@@ -528,7 +619,10 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
     let resp_inm = handle_bytes_request(Arc::clone(&engine), req_inm).await;
     assert_eq!(resp_inm.status(), StatusCode::OK);
     assert_eq!(
-        resp_inm.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        resp_inm
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
     assert!(resp_inm.headers().get(ETAG).is_none());
@@ -539,11 +633,27 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
         "/mosaicjson/feature/64x64.png?url={}",
         partial_mj_file.path_str()
     );
-    let (st, hdrs, body) =
-        send_req(&engine, Method::POST, &partial_feat_uri, feature_body.clone()).await;
-    assert_eq!(st, StatusCode::OK, "body: {}", String::from_utf8_lossy(&body));
-    assert_eq!(hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-store"));
-    assert!(hdrs.get(ETAG).is_none(), "partial feature response must omit ETag");
+    let (st, hdrs, body) = send_req(
+        &engine,
+        Method::POST,
+        &partial_feat_uri,
+        feature_body.clone(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "body: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(
+        hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(
+        hdrs.get(ETAG).is_none(),
+        "partial feature response must omit ETag"
+    );
     let failed_hdr = hdrs
         .get("x-failed-assets")
         .expect("partial feature response must include X-Failed-Assets")
@@ -553,7 +663,10 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
         failed_hdr.contains(&missing_str),
         "X-Failed-Assets ({failed_hdr}) must contain missing path ({missing_str})"
     );
-    assert!(hdrs.contains_key("x-assets"), "partial feature response must still include X-Assets");
+    assert!(
+        hdrs.contains_key("x-assets"),
+        "partial feature response must still include X-Assets"
+    );
 
     // 3. Clean MosaicJSON (no failed assets): ETag present, Cache-Control != no-store, X-Failed-Assets absent.
     let clean_bbox_uri = format!(
@@ -561,9 +674,17 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
         clean_mj_file.path_str()
     );
     let (st, hdrs, body) = send_req(&engine, Method::GET, &clean_bbox_uri, Bytes::new()).await;
-    assert_eq!(st, StatusCode::OK, "body: {}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "body: {}",
+        String::from_utf8_lossy(&body)
+    );
     assert!(hdrs.get("x-failed-assets").is_none());
-    assert!(hdrs.get(ETAG).is_some(), "clean bbox response must include ETag");
+    assert!(
+        hdrs.get(ETAG).is_some(),
+        "clean bbox response must include ETag"
+    );
     assert_ne!(
         hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
         Some("no-store"),
@@ -576,7 +697,12 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
     );
     let (st, hdrs, body) =
         send_req(&engine, Method::POST, &clean_feat_uri, feature_body.clone()).await;
-    assert_eq!(st, StatusCode::OK, "body: {}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "body: {}",
+        String::from_utf8_lossy(&body)
+    );
     assert!(hdrs.get("x-failed-assets").is_none());
     assert_ne!(
         hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
@@ -589,7 +715,11 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
     let features = [
         ["t1_missing", "2024-01-15T00:00:00Z", missing_str.as_str()],
         ["t1", "2024-01-15T00:00:00Z", valid_str.as_str()],
-        ["t1_truncated", "2024-01-15T00:00:00Z", truncated_str.as_str()],
+        [
+            "t1_truncated",
+            "2024-01-15T00:00:00Z",
+            truncated_str.as_str(),
+        ],
         ["t2", "2024-06-15T00:00:00Z", valid_str.as_str()],
     ]
     .map(|[id, dt, href]| {
@@ -601,35 +731,97 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
             "assets": { "visual": { "href": href } }
         })
     });
-    let catalog = serde_json::json!({ "type": "FeatureCollection", "features": features }).to_string();
+    let catalog =
+        serde_json::json!({ "type": "FeatureCollection", "features": features }).to_string();
     let catalog_file = temp_json(&catalog);
     let partial = partial_mj_file.path_str();
     let hetero = hetero_mj_file.path_str();
     let feature = String::from_utf8_lossy(&feature_body);
-    let two_features = format!(r#"{{"type":"FeatureCollection","features":[{feature},{feature}]}}"#);
+    let two_features =
+        format!(r#"{{"type":"FeatureCollection","features":[{feature},{feature}]}}"#);
     let dt_q = format!(
         "url={}&datetime_a=2024-01-01/2024-01-31&datetime_b=2024-06-01/2024-06-30&pixel_selection=mean&expression=t2_b1-t1_b1",
         catalog_file.path_str()
     );
     for (method, uri, body) in [
-        (Method::GET, format!("/mosaicjson/statistics?url={partial}"), Bytes::new()),
-        (Method::POST, format!("/mosaicjson/statistics?url={partial}"), feature_body.clone()),
-        (Method::POST, format!("/mosaicjson/statistics?url={partial}"), Bytes::from(two_features)),
-        (Method::POST, format!("/mosaicjson/statistics?url={hetero}"), feature_body.clone()),
-        (Method::GET, format!("/mosaicjson/tiles/0/0/0.png?{dt_q}"), Bytes::new()),
-        (Method::GET, format!("/mosaicjson/bbox/-10,-10,10,10/64x64.png?{dt_q}"), Bytes::new()),
-        (Method::POST, format!("/mosaicjson/feature/64x64.png?{dt_q}"), feature_body.clone()),
-        (Method::GET, format!("/mosaicjson/point/0,0?{dt_q}"), Bytes::new()),
-        (Method::POST, format!("/mosaicjson/points?{dt_q}"), Bytes::from_static(br#"{"coordinates":[[0,0]]}"#)),
-        (Method::GET, format!("/mosaicjson/statistics?{dt_q}"), Bytes::new()),
-        (Method::POST, format!("/mosaicjson/statistics?{dt_q}"), feature_body.clone()),
+        (
+            Method::GET,
+            format!("/mosaicjson/statistics?url={partial}"),
+            Bytes::new(),
+        ),
+        (
+            Method::POST,
+            format!("/mosaicjson/statistics?url={partial}"),
+            feature_body.clone(),
+        ),
+        (
+            Method::POST,
+            format!("/mosaicjson/statistics?url={partial}"),
+            Bytes::from(two_features),
+        ),
+        (
+            Method::POST,
+            format!("/mosaicjson/statistics?url={hetero}"),
+            feature_body.clone(),
+        ),
+        (
+            Method::GET,
+            format!("/mosaicjson/tiles/0/0/0.png?{dt_q}"),
+            Bytes::new(),
+        ),
+        (
+            Method::GET,
+            format!("/mosaicjson/bbox/-10,-10,10,10/64x64.png?{dt_q}"),
+            Bytes::new(),
+        ),
+        (
+            Method::POST,
+            format!("/mosaicjson/feature/64x64.png?{dt_q}"),
+            feature_body.clone(),
+        ),
+        (
+            Method::GET,
+            format!("/mosaicjson/point/0,0?{dt_q}"),
+            Bytes::new(),
+        ),
+        (
+            Method::POST,
+            format!("/mosaicjson/points?{dt_q}"),
+            Bytes::from_static(br#"{"coordinates":[[0,0]]}"#),
+        ),
+        (
+            Method::GET,
+            format!("/mosaicjson/statistics?{dt_q}"),
+            Bytes::new(),
+        ),
+        (
+            Method::POST,
+            format!("/mosaicjson/statistics?{dt_q}"),
+            feature_body.clone(),
+        ),
     ] {
         let label = format!("{method} {uri}");
         let (st, hdrs, body) = send_req(&engine, method, &uri, body).await;
-        assert_eq!(st, StatusCode::OK, "{label}: {}", String::from_utf8_lossy(&body));
-        assert_eq!(hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-store"), "{label}");
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{label}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "{label}"
+        );
         assert!(hdrs.get(ETAG).is_none(), "{label} must omit ETag");
-        let failed_hdr = hdrs.get("x-failed-assets").and_then(|v| v.to_str().ok()).unwrap_or_default();
-        assert_eq!(failed_hdr.matches(&missing_str).count(), 1, "{label}: X-Failed-Assets ({failed_hdr}) must name {missing_str} once");
+        let failed_hdr = hdrs
+            .get("x-failed-assets")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert_eq!(
+            failed_hdr.matches(&missing_str).count(),
+            1,
+            "{label}: X-Failed-Assets ({failed_hdr}) must name {missing_str} once"
+        );
     }
 }

@@ -18,7 +18,8 @@ use cogzilla_catalog::{
 use cogzilla_io::MemoryByteStore;
 use cogzilla_tiler::zones::{ZoneFeature, ZoneGeometry};
 use cogzilla_tiff::fixture::GeoTiffBuilder;
-use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
+use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
+use cogzilla_tiler::ExprProgram;
 use cogzilla_proj::CrsModel;
 use cogzilla_tiler::{
     AssetSpec, ContourExtractSpec, DatasetReader, DatasetStatsOpts, EpochFootprintMode,
@@ -124,7 +125,7 @@ async fn stac_reader_mixed_resolution_scl_mask_and_real_zarr_asset() {
     )
     .await
     .unwrap();
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 16, 16).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 16, 16).unwrap();
     let buf = reader
         .read(
             &geobox,
@@ -279,7 +280,7 @@ async fn stac_multi_epoch_reader_intersection_and_where_union() {
     .await
     .unwrap();
     assert_eq!(diff.footprint_mode(), EpochFootprintMode::Intersection);
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
     let buf = diff.read(&geobox, &ReadOpts::default()).await.unwrap();
     let vals = buf.band_to_f32(0).unwrap();
     assert!((vals[0] - 150.0).abs() < 1e-3);
@@ -339,7 +340,7 @@ async fn mosaic_reader_first_short_circuit_median_and_quality_expr() {
         },
     ]));
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
 
     // 1. Selection::First short-circuits after evaluating ONLY 1 scene!
     let first_reader = MosaicReader::new(
@@ -470,7 +471,7 @@ async fn mosaic_diff_reader_two_window_change_algebra() {
     .unwrap();
     assert_eq!(diff.footprint_mode(), EpochFootprintMode::Intersection);
 
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
     let buf = diff.read(&geobox, &ReadOpts::default()).await.unwrap();
     assert!((buf.band_to_f32(0).unwrap()[0] - 75.0).abs() < 1e-3);
 }
@@ -572,7 +573,7 @@ async fn zonal_ext_native_multi_cog_mosaic_fold_and_burn_geobox() {
     assert_eq!(feat["id"], 42);
 
     // 5. burn_zones_to_geobox
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 16, 16).unwrap();
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 16, 16).unwrap();
     let zone = ZoneFeature {
         id: None,
         geometry: ZoneGeometry::Polygon(vec![vec![
@@ -588,7 +589,7 @@ async fn zonal_ext_native_multi_cog_mosaic_fold_and_burn_geobox() {
     let burned = burn_zones_to_geobox(
         &geobox,
         &[zone],
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         BurnMode::Constant {
             fill_value: 1,
             background: 0,

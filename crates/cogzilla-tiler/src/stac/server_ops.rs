@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::expr_vm::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_zonal::{
@@ -161,7 +161,7 @@ pub async fn fanout_per_asset_stats_native<S: CogBlockStore>(
                     prog.first_spatial_op_name().unwrap_or("focal")
                 )));
             }
-            opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
+            opts_c.expressions = Some(vec![(expr_str.to_string(), prog.into_program())]);
         } else if let Some(sel) = entry_opts[idx].1.as_deref() {
             opts_c.bidx = Some(sel.to_vec());
         }
@@ -524,8 +524,9 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
     }
     let (def_w, def_h) = aspect_preserving_dims(poly_bbox, max_size);
     let dims = resolve_query_dims(def_w, def_h, width, height);
+    let wgs84 = CrsModel::WGS84;
     let req = raw_f32_stats_render_req(
-        poly_bbox, &CrsModel::Geographic, false, dims, Some(mask),
+        poly_bbox, &wgs84, false, dims, Some(mask),
         bands, resample, nodata, unscale, ortho,
     );
     eval_spatial_alg_stats_core(ctx, assets, cogs_opt, dem_slots, alg_name, stats_opts, &req).await
@@ -616,19 +617,19 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
     let eval_crs = if let Some(dst) = dst_crs {
         dst.clone()
     } else if let Some(cc) = coord_crs
-        && !matches!(cc, CrsModel::Geographic)
+        && *cc != CrsModel::WGS84
     {
         cc.clone()
     } else if let Some(first) = assets.first()
         && let Ok((c, _, _, _, _, epsg_opt, _)) = first.crs_and_bounds_with_ortho(ctx, ortho)
         && epsg_opt.is_some()
-        && !matches!(c, CrsModel::Geographic)
+        && !matches!(c, CrsModel::WGS84)
     {
         c
     } else {
-        CrsModel::Geographic
+        CrsModel::WGS84
     };
-    let mut eval_bbox = if matches!(eval_crs, CrsModel::Geographic) {
+    let mut eval_bbox = if matches!(eval_crs, CrsModel::WGS84) {
         poly_bbox
     } else {
         let mut padded_wgs = poly_bbox;
@@ -636,7 +637,7 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
         reproject_wgs84_bounds(padded_wgs, &eval_crs)?
     };
     if eval_bbox[2] <= eval_bbox[0] || eval_bbox[3] <= eval_bbox[1] {
-        let (px_dx, px_dy) = if matches!(eval_crs, CrsModel::Geographic) {
+        let (px_dx, px_dy) = if matches!(eval_crs, CrsModel::WGS84) {
             if let Some(first) = assets.first()
                 && let Ok((_, fw, fh, b, _, _, _)) = first.crs_and_bounds_with_ortho(ctx, ortho)
             {

@@ -57,8 +57,20 @@ pub mod catalog;
 pub mod coverage;
 pub mod cql2;
 pub mod datetime;
-#[cfg(any(all(feature = "parquet", feature = "native-io", not(target_arch = "wasm32")), all(feature = "browser-parquet", target_arch = "wasm32")))]
+#[cfg(any(
+    all(
+        feature = "parquet",
+        feature = "native-io",
+        not(target_arch = "wasm32")
+    ),
+    all(feature = "browser-parquet", target_arch = "wasm32")
+))]
 pub mod geoparquet;
+#[cfg(all(
+    feature = "parquet",
+    any(test, feature = "test-fixtures", feature = "test-util")
+))]
+pub mod parquet_fixture;
 #[cfg(feature = "zones")]
 pub mod zones;
 #[cfg(feature = "zones")]
@@ -78,7 +90,7 @@ pub enum CatalogError {
     NotFound(String),
     #[cfg(feature = "parquet")]
     #[error("parquet error: {0}")]
-    Parquet(#[from] cogzilla_parquet::ParquetError),
+    Parquet(#[from] parqour::ParquetError),
     #[error("codec error: {0}")]
     Codec(#[from] cogzilla_codec::CodecError),
     #[error("I/O error: {0}")]
@@ -95,11 +107,9 @@ impl CatalogError {
             Self::NotFound(_) => ErrorKind::NotFound,
             // A missing Parquet column in a catalog query is a bad request, not a missing resource.
             #[cfg(feature = "parquet")]
-            Self::Parquet(cogzilla_parquet::ParquetError::UnknownColumn { .. }) => {
-                ErrorKind::InvalidInput
-            }
+            Self::Parquet(parqour::ParquetError::UnknownColumn { .. }) => ErrorKind::InvalidInput,
             #[cfg(feature = "parquet")]
-            Self::Parquet(err) => err.kind(),
+            Self::Parquet(err) => cogzilla_io::parquet_bridge::error_kind(err.kind()),
             Self::Codec(err) => match err {
                 cogzilla_codec::CodecError::Unsupported(_) => ErrorKind::Unsupported,
                 cogzilla_codec::CodecError::OutputLimitExceeded { .. } => ErrorKind::LimitExceeded,
@@ -113,7 +123,10 @@ impl CatalogError {
     /// catalog/mosaic scanning rather than being skipped.
     pub fn is_fatal(&self) -> bool {
         #[cfg(feature = "parquet")]
-        if matches!(self, Self::Parquet(cogzilla_parquet::ParquetError::Work(_))) {
+        if matches!(
+            self,
+            Self::Parquet(parqour::ParquetError::Memory(_) | parqour::ParquetError::Cancelled)
+        ) {
             return true;
         }
         matches!(self, Self::Io(e) if e.is_fatal())
@@ -129,7 +142,14 @@ pub use catalog::{
 pub use coverage::{Coverage, Polygon, Ring, SampleGrid};
 #[cfg(feature = "parquet")]
 pub use coverage::{DecodedWkb, decode_wkb_checked, polygons_from_wkb, wkb_envelope};
-#[cfg(any(all(feature = "parquet", feature = "native-io", not(target_arch = "wasm32")), all(feature = "browser-parquet", target_arch = "wasm32")))]
+#[cfg(any(
+    all(
+        feature = "parquet",
+        feature = "native-io",
+        not(target_arch = "wasm32")
+    ),
+    all(feature = "browser-parquet", target_arch = "wasm32")
+))]
 pub use geoparquet::{
     GeoparquetCatalog, GeoparquetOptions, SceneExtent, decoded_column_to_row_values_with_dt,
     is_geoparquet_catalog_uri, is_geoparquet_path, query_geoparquet_extents,

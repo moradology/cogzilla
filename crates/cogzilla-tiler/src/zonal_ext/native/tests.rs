@@ -1,7 +1,8 @@
+use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
 use std::collections::BTreeMap;
 use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_zonal::zone_types::{ZoneFeature, ZoneGeometry, ZoneValue};
 
@@ -23,7 +24,7 @@ fn square_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> ZoneGeometry {
 
 #[test]
 fn burn_zones_to_geobox_rasterizes_polygon_labels() {
-    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::WGS84, 8, 8).unwrap();
     let feat = ZoneFeature {
         id: Some(ZoneValue::Int(1)),
         properties: BTreeMap::new(),
@@ -33,7 +34,7 @@ fn burn_zones_to_geobox_rasterizes_polygon_labels() {
     let burned = burn_zones_to_geobox(
         &geobox,
         &[feat],
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         BurnMode::Constant {
             fill_value: 1,
             background: 0,
@@ -646,7 +647,7 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
         };
         let geo = ZarrGeo {
             crs: ZarrCrs {
-                model: CrsModel::Geographic,
+                model: CrsModel::WGS84,
                 epsg: Some(4326),
                 description: "EPSG:4326".to_string(),
             },

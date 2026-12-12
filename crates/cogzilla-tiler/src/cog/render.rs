@@ -666,7 +666,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             (ifd_idx, plan)
         } else {
             let crs = self.get_or_build_crs_arc(cog)?;
-            let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
+            let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&crs, req.tile, N as u32);
             let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
             let ifd = &cog.index.ifds[ifd_idx];
 
@@ -699,7 +699,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         };
         let ifd = &cog.index.ifds[ifd_idx];
 
-        let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
+        let [bx0, _, bx1, _] = tile_bounds_3857(req.tile).to_array();
         let tile_pixel_size_m = (bx1 - bx0) / N as f64;
         let tile_range = tile_fetch_range_for_plan(
             &plan,
@@ -1075,7 +1075,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             return Ok(None);
         }
         let crs = self.get_or_build_crs_arc(cog)?;
-        let (target_rx, target_ry) = crs.target_resolution_for_tile(tile, N as u32);
+        let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
         let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
         let ifd = &cog.index.ifds[ifd_idx];
         if ifd.sample_type.is_complex() {

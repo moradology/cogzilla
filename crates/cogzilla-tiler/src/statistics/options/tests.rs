@@ -68,7 +68,7 @@ fn compile_stats_parts_and_options_reject_excess_parts_spatial_ops_and_bad_algor
         build_stats_options_with_bands(&q_expr, true, 2, Some(SampleType::Float32)).unwrap();
     let exprs = opts.expressions.as_ref().expect("compiled expression");
     assert_eq!(exprs.len(), 1);
-    assert_eq!(exprs[0].1.used_bands, vec![1, 2]);
+    assert_eq!(crate::shims::ExprProgram::used_bands_of(&exprs[0].1), vec![1, 2]);
 
     // Spatial focal operator rejected on statistics routes
     let mut q_spatial = default_inputs();

@@ -303,7 +303,7 @@ pub(super) async fn handle(
                 (Some(w), Some(h)) => {
                     let geobox = GeoBox::from_bbox(
                         info.bounds_wgs84,
-                        cogzilla_tiler::CrsModel::Geographic,
+                        cogzilla_tiler::CrsModel::WGS84,
                         w.max(1),
                         h.max(1),
                     )?;
@@ -327,7 +327,7 @@ pub(super) async fn handle(
             let (plan, _) = build_dataset_plan(&pq, &info, ext_opt, auto_fmt, 0)?;
             let geobox = GeoBox::from_bbox(
                 info.bounds_wgs84,
-                cogzilla_tiler::CrsModel::Geographic,
+                cogzilla_tiler::CrsModel::WGS84,
                 w,
                 h,
             )?;
@@ -399,7 +399,7 @@ async fn render_dataset_bbox(
             let projected = cogzilla_tiler::geo::reproject_wgs84_bounds(wgs_bbox, crs)?;
             (crs.clone(), projected)
         }
-        None => (cogzilla_tiler::CrsModel::Geographic, wgs_bbox),
+        None => (cogzilla_tiler::CrsModel::WGS84, wgs_bbox),
     };
     let (w, h) = match path_dims {
         Some((w, h)) => (w, h),

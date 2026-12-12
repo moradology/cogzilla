@@ -1,3 +1,4 @@
+use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use cogzilla_raster::Affine2D;
@@ -26,7 +27,7 @@ fn regular_geo_wgs84(
     let y1 = origin_y + dy * (height as f64);
     ZarrGeo {
         crs: ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".to_string(),
         },
@@ -52,7 +53,7 @@ fn rectilinear_geo_wgs84(xs: &[f64], ys: &[f64]) -> ZarrGeo {
     let bounds = [ax.min_val, ay.min_val, ax.max_val, ay.max_val];
     ZarrGeo {
         crs: ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".to_string(),
         },
@@ -81,7 +82,7 @@ fn curvilinear_geo_wgs84(width: u32, height: u32) -> ZarrGeo {
     let bounds = curv.bounds;
     ZarrGeo {
         crs: ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".to_string(),
         },
@@ -97,38 +98,19 @@ fn curvilinear_geo_wgs84(width: u32, height: u32) -> ZarrGeo {
 }
 
 #[test]
-fn unshifted_crs_unwraps_datum_shifted_and_preserves_plain_models() {
-    assert!(matches!(
-        unshifted_crs(&CrsModel::Geographic),
-        CrsModel::Geographic
-    ));
-    assert!(matches!(
-        unshifted_crs(&CrsModel::Epsg3857),
-        CrsModel::Epsg3857
-    ));
-
-    let shifted = CrsModel::from_epsg(27700).expect("EPSG:27700 is DatumShifted");
-    assert!(matches!(shifted, CrsModel::DatumShifted { .. }));
-    assert!(!matches!(
-        unshifted_crs(&shifted),
-        CrsModel::DatumShifted { .. }
-    ));
-}
-
-#[test]
 fn is_separable_crs_pair_classifies_separable_and_non_separable_pairs() {
     let utm31n = CrsModel::from_epsg(32631).expect("UTM 31N");
     let eq_earth = CrsModel::from_epsg(8857).expect("EqualEarth");
     let eqc = CrsModel::from_epsg(32662).expect("Equirectangular");
 
-    assert!(is_separable_crs_pair(&CrsModel::Epsg3857, &CrsModel::Epsg3857));
-    assert!(is_separable_crs_pair(&CrsModel::Geographic, &CrsModel::Geographic));
-    assert!(is_separable_crs_pair(&CrsModel::Epsg3857, &CrsModel::Geographic));
-    assert!(is_separable_crs_pair(&CrsModel::Geographic, &CrsModel::WorldMercator));
-    assert!(is_separable_crs_pair(&CrsModel::Epsg3857, &eqc));
+    assert!(is_separable_crs_pair(&CrsModel::WEB_MERCATOR, &CrsModel::WEB_MERCATOR));
+    assert!(is_separable_crs_pair(&CrsModel::WGS84, &CrsModel::WGS84));
+    assert!(is_separable_crs_pair(&CrsModel::WEB_MERCATOR, &CrsModel::WGS84));
+    assert!(is_separable_crs_pair(&CrsModel::WGS84, &CrsModel::WORLD_MERCATOR));
+    assert!(is_separable_crs_pair(&CrsModel::WEB_MERCATOR, &eqc));
 
-    assert!(!is_separable_crs_pair(&CrsModel::Epsg3857, &utm31n));
-    assert!(!is_separable_crs_pair(&CrsModel::Geographic, &eq_earth));
+    assert!(!is_separable_crs_pair(&CrsModel::WEB_MERCATOR, &utm31n));
+    assert!(!is_separable_crs_pair(&CrsModel::WGS84, &eq_earth));
     assert!(!is_separable_crs_pair(&utm31n, &utm31n));
 }
 
@@ -139,31 +121,31 @@ fn straddles_src_branch_cut_detects_antimeridian_crossing() {
 
     // Non-branch-cut CRS never straddles.
     assert!(!straddles_src_branch_cut(
-        &CrsModel::Geographic,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
+        &CrsModel::WGS84,
         [170.0, -10.0, 190.0, 10.0],
     ));
     assert!(!straddles_src_branch_cut(
-        &CrsModel::Epsg3857,
-        &CrsModel::Geographic,
+        &CrsModel::WEB_MERCATOR,
+        &CrsModel::WGS84,
         [170.0, -10.0, 190.0, 10.0],
     ));
 
     // Interior bounds around prime meridian do not straddle ±180°.
     assert!(!straddles_src_branch_cut(
         &eq_earth,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         [-10.0, -10.0, 10.0, 10.0],
     ));
     // Bounds from +170° to +190° (= -170°) cross the branch cut opposite lon0=0.
     assert!(straddles_src_branch_cut(
         &eq_earth,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         [170.0, -10.0, 190.0, 10.0],
     ));
     assert!(straddles_src_branch_cut(
         &eqc,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         [175.0, 0.0, -175.0, 10.0],
     ));
 }
@@ -172,31 +154,31 @@ fn straddles_src_branch_cut_detects_antimeridian_crossing() {
 fn map_separable_x_and_y_handle_regular_rectilinear_curvilinear_and_singular() {
     let reg = regular_geo_wgs84(4, 4, 10.0, 24.0, 1.0, -1.0);
     // Center of pixel (0, 0) is (10.5, 23.5) -> col=0.5, row=0.5.
-    assert!((map_separable_x_val(&reg, &CrsModel::Geographic, 10.5).unwrap() - 0.5).abs() < 1e-9);
+    assert!((map_separable_x_val(&reg, &CrsModel::WGS84, 10.5).unwrap() - 0.5).abs() < 1e-9);
     assert!(
-        (map_separable_y_val(&reg, &CrsModel::Geographic, 12.0, 23.5).unwrap() - 0.5).abs()
+        (map_separable_y_val(&reg, &CrsModel::WGS84, 12.0, 23.5).unwrap() - 0.5).abs()
             < 1e-9
     );
 
     // Cross-CRS (EPSG:3857 -> Geographic) maps the same point accurately.
-    let (mx, my) = CrsModel::Epsg3857.from_lonlat_deg(12.5, 21.5);
-    assert!((map_separable_x_val(&reg, &CrsModel::Epsg3857, mx).unwrap() - 2.5).abs() < 1e-6);
+    let (mx, my) = CrsModel::WEB_MERCATOR.from_lonlat_deg(12.5, 21.5);
+    assert!((map_separable_x_val(&reg, &CrsModel::WEB_MERCATOR, mx).unwrap() - 2.5).abs() < 1e-6);
     assert!(
-        (map_separable_y_val(&reg, &CrsModel::Epsg3857, mx, my).unwrap() - 2.5).abs() < 1e-6
+        (map_separable_y_val(&reg, &CrsModel::WEB_MERCATOR, mx, my).unwrap() - 2.5).abs() < 1e-6
     );
 
     // Rectilinear1D maps non-uniform spacing via binary search.
     let rect = rectilinear_geo_wgs84(&[0.0, 1.0, 4.0, 10.0], &[10.0, 6.0, 3.0, 1.0]);
-    assert!((map_separable_x_val(&rect, &CrsModel::Geographic, 2.5).unwrap() - 2.0).abs() < 1e-9);
+    assert!((map_separable_x_val(&rect, &CrsModel::WGS84, 2.5).unwrap() - 2.0).abs() < 1e-9);
     assert!(
-        (map_separable_y_val(&rect, &CrsModel::Geographic, 2.0, 4.5).unwrap() - 2.0).abs()
+        (map_separable_y_val(&rect, &CrsModel::WGS84, 2.0, 4.5).unwrap() - 2.0).abs()
             < 1e-9
     );
 
     // Curvilinear2D is not separable -> returns None.
     let curv = curvilinear_geo_wgs84(4, 4);
-    assert!(map_separable_x_val(&curv, &CrsModel::Geographic, 11.0).is_none());
-    assert!(map_separable_y_val(&curv, &CrsModel::Geographic, 11.0, 21.0).is_none());
+    assert!(map_separable_x_val(&curv, &CrsModel::WGS84, 11.0).is_none());
+    assert!(map_separable_y_val(&curv, &CrsModel::WGS84, 11.0, 21.0).is_none());
 
     // Singular affine (det == 0) cannot be inverted -> returns None.
     let mut singular = regular_geo_wgs84(4, 4, 0.0, 4.0, 0.0, -1.0);
@@ -208,15 +190,15 @@ fn map_separable_x_and_y_handle_regular_rectilinear_curvilinear_and_singular() {
         e: -1.0,
         f: 4.0,
     });
-    assert!(map_separable_x_val(&singular, &CrsModel::Geographic, 1.0).is_none());
-    assert!(map_separable_y_val(&singular, &CrsModel::Geographic, 1.0, 2.0).is_none());
+    assert!(map_separable_x_val(&singular, &CrsModel::WGS84, 1.0).is_none());
+    assert!(map_separable_y_val(&singular, &CrsModel::WGS84, 1.0, 2.0).is_none());
 
     // 0..360 longitude wrapping shifts negative longitudes into [0, 360].
     let mut geo_360 = regular_geo_wgs84(10, 4, 180.0, 4.0, 1.0, -1.0);
     geo_360.lon_0_360 = true;
     // -175.5° wraps to 184.5° -> col = 4.5.
     assert!(
-        (map_separable_x_val(&geo_360, &CrsModel::Geographic, -175.5).unwrap() - 4.5).abs()
+        (map_separable_x_val(&geo_360, &CrsModel::WGS84, -175.5).unwrap() - 4.5).abs()
             < 1e-9
     );
 }
@@ -226,7 +208,7 @@ fn plan_zarr_rect_uv_returns_none_on_zero_dims_or_disjoint_bounds() {
     let geo = regular_geo_wgs84(8, 8, 0.0, 8.0, 1.0, -1.0);
     let base = ZarrRectUvParams {
         geo: &geo,
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         dst_bounds: [0.0, 0.0, 8.0, 8.0],
         out_w: 4,
         out_h: 4,
@@ -261,7 +243,7 @@ fn plan_zarr_rect_uv_native_preview_produces_full_window_separable_plan() {
     let geo = regular_geo_wgs84(16, 8, 0.0, 8.0, 1.0, -1.0);
     let (coords, bounds) = plan_zarr_rect_uv(&ZarrRectUvParams {
         geo: &geo,
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         dst_bounds: [0.0, 0.0, 16.0, 8.0],
         out_w: 4,
         out_h: 2,
@@ -289,7 +271,7 @@ fn plan_zarr_rect_uv_separable_fast_path_respects_halo_and_pad() {
     let geo = regular_geo_wgs84(10, 10, 0.0, 10.0, 1.0, -1.0);
     let (coords, (wx0, wy0, wx1, wy1)) = plan_zarr_rect_uv(&ZarrRectUvParams {
         geo: &geo,
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         dst_bounds: [3.0, 3.0, 7.0, 7.0],
         out_w: 4,
         out_h: 4,
@@ -321,7 +303,7 @@ fn plan_zarr_rect_uv_curvilinear_uses_dense_adaptive_grid() {
     let curv = curvilinear_geo_wgs84(8, 8);
     let (coords, (wx0, wy0, wx1, wy1)) = plan_zarr_rect_uv(&ZarrRectUvParams {
         geo: &curv,
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         dst_bounds: [11.0, 21.0, 16.0, 26.0],
         out_w: 8,
         out_h: 8,
@@ -361,7 +343,7 @@ fn plan_zarr_rect_uv_with_polygon_mask_filters_outside_pixels() {
 
     let (coords, (wx0, wy0, wx1, wy1)) = plan_zarr_rect_uv(&ZarrRectUvParams {
         geo: &geo,
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         dst_bounds: [0.0, 0.0, 8.0, 8.0],
         out_w: 8,
         out_h: 8,
@@ -399,7 +381,7 @@ fn plan_zarr_rect_uv_with_polygon_mask_filters_outside_pixels() {
     assert!(
         plan_zarr_rect_uv(&ZarrRectUvParams {
             geo: &geo,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: &CrsModel::WGS84,
             dst_bounds: [0.0, 0.0, 8.0, 8.0],
             out_w: 8,
             out_h: 8,

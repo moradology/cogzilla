@@ -25,7 +25,7 @@ pub fn compile_expr_or_preset(
         let n = preset.required_bands();
         let used_bands =
             if bidx.len() >= n { bidx[..n].to_vec() } else { (1..=n as u16).collect() };
-        return Ok(ExprProgram::from_pointwise_ops(ops.to_vec(), used_bands, 8));
+        return ExprProgram::from_pointwise_ops(ops.to_vec(), used_bands).map_err(TilerError::BadRequest);
     }
     #[cfg(not(feature = "expr-vm"))]
     let _ = bidx;

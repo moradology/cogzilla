@@ -174,7 +174,7 @@ impl Paint {
                     let lut = colormap.lut();
                     values
                         .map(|v| {
-                            let colour = lut.rgba_u32[usize::from(after(rescale_byte(*v, min, max)))] | OPAQUE;
+                            let colour = lut.rgba_u32()[usize::from(after(rescale_byte(*v, min, max)))] | OPAQUE;
                             if v.is_nan() { NOTHING } else { colour.to_le_bytes() }
                         })
                         .collect()
@@ -227,7 +227,7 @@ pub fn paint_selected(
     bands: &RenderStyle,
     rescales: &[(f32, f32)],
     colormap: ColormapName,
-    custom: Option<&cogzilla_kernel::CustomColormap>,
+    custom: Option<&cogzilla_kernel::CustomColormapLookup>,
     formula: Option<&ColorFormula>,
 ) -> Vec<u8> {
     let three = selected.bands >= 3;
@@ -254,7 +254,7 @@ pub fn paint_selected(
         selected.bands = 3;
         let mut rgba = paint.rgba(&selected, pixels);
         if let Some(f) = formula {
-            f.apply_buffer_in_place(&mut rgba, 4);
+            f.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
         }
         return rgba;
     }

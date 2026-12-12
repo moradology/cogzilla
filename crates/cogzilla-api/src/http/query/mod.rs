@@ -33,7 +33,7 @@ fn decode_non_empty(v: &str) -> Option<String> {
 fn parse_zarr_epsg(v: &str) -> Option<u16> {
     let dec = percent_decode(v);
     if let Ok((_, epsg)) = parse_coord_crs_with_epsg(&dec) {
-        return Some(epsg);
+        return u16::try_from(epsg).ok();
     }
     let trimmed = dec.trim();
     let digits = trimmed

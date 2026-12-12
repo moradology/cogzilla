@@ -8,9 +8,10 @@ fn synthetic_dem(w: usize, h: usize, halo: usize) -> Vec<f32> {
         for x in 0..pad {
             let fx = x as f32 * 0.13;
             let fy = y as f32 * 0.17;
-            elev[y * pad + x] =
-                400.0 + 180.0 * fx.sin() * fy.cos() + 90.0 * (fx * 2.3 + fy * 1.9).sin()
-                    + 35.0 * ((fx - fy) * 0.7).cos();
+            elev[y * pad + x] = 400.0
+                + 180.0 * fx.sin() * fy.cos()
+                + 90.0 * (fx * 2.3 + fy * 1.9).sin()
+                + 35.0 * ((fx - fy) * 0.7).cos();
         }
     }
     elev
@@ -261,9 +262,8 @@ fn horizon_openness_zero_steps_exact_90() {
                 z_factor: 1.0,
             };
             for all_finite in [true, false] {
-                let out = eval_horizon_plane_with_clean(
-                    &clean, w, h, halo, 30.0, 30.0, alg, all_finite,
-                );
+                let out =
+                    eval_horizon_plane_with_clean(&clean, w, h, halo, 30.0, 30.0, alg, all_finite);
                 assert_eq!(out.len(), w * h);
                 assert!(
                     out.iter().all(|&v| v == 90.0),
@@ -349,7 +349,11 @@ fn horizon_svf_and_soft_shadow_extreme_slope_simd_scalar_parity() {
             sh_simd[i],
             sh_scalar[i]
         );
-        assert!(sh_simd[i] > 0.1, "expected partial illumination, got {}", sh_simd[i]);
+        assert!(
+            sh_simd[i] > 0.1,
+            "expected partial illumination, got {}",
+            sh_simd[i]
+        );
     }
 }
 
@@ -358,7 +362,10 @@ fn horizon_svf_and_soft_shadow_extreme_slope_simd_scalar_parity() {
     target_arch = "x86_64",
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+#[cfg_attr(
+    target_arch = "x86_64",
+    target_feature(enable = "avx2", enable = "fma")
+)]
 unsafe fn check_simd_math_helpers() {
     const L: usize = simd::LANES;
     let atan_inputs: [f32; 16] = [

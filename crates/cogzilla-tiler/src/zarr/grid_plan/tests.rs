@@ -1,3 +1,4 @@
+use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
 use cogzilla_raster::Affine2D;
@@ -26,7 +27,7 @@ fn regular_geo_wgs84(
     let y1 = origin_y + dy * (height as f64);
     ZarrGeo {
         crs: ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".to_string(),
         },
@@ -52,7 +53,7 @@ fn rectilinear_geo_wgs84(xs: &[f64], ys: &[f64]) -> ZarrGeo {
     let bounds = [ax.min_val, ay.min_val, ax.max_val, ay.max_val];
     ZarrGeo {
         crs: ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".to_string(),
         },
@@ -82,7 +83,7 @@ fn smooth_curvilinear_geo_wgs84(width: u32, height: u32) -> ZarrGeo {
     let bounds = curv.bounds;
     ZarrGeo {
         crs: ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".to_string(),
         },
@@ -104,25 +105,25 @@ fn build_zarr_tile_plan_regular_web_mercator_and_general_tms() {
     let wm = TmsDef::by_id("WebMercatorQuad").expect("WebMercatorQuad");
 
     // Tile z=2, x=2, y=1 covers [0..90°, 0..66.5°] -> overlaps [0..40, 0..40].
-    let tile_hit = TileCoord { z: 2, x: 2, y: 1 };
+    let tile_hit = TileCoord::new(2, 2, 1);
     let bounds_hit = wm.tile_bounds(2, 2, 1, 0.0, 32).expect("tile bounds");
     let plan_wm = build_zarr_tile_plan::<32>(
         "WebMercatorQuad",
         tile_hit,
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         bounds_hit,
         &geo,
     );
     assert!(plan_wm.is_some());
 
     // Tile z=2, x=0, y=3 is in southern/western hemisphere -> disjoint.
-    let tile_miss = TileCoord { z: 2, x: 0, y: 3 };
+    let tile_miss = TileCoord::new(2, 0, 3);
     let bounds_miss = wm.tile_bounds(2, 0, 3, 0.0, 32).expect("tile bounds");
     assert!(
         build_zarr_tile_plan::<32>(
             "WebMercatorQuad",
             tile_miss,
-            &CrsModel::Epsg3857,
+            &CrsModel::WEB_MERCATOR,
             bounds_miss,
             &geo,
         )
@@ -132,8 +133,8 @@ fn build_zarr_tile_plan_regular_web_mercator_and_general_tms() {
     // Non-WebMercator TMS falls through to build_general_tile_plan_from_fn -> Exact2D.
     let plan_crs84 = build_zarr_tile_plan::<16>(
         "WorldCRS84Quad",
-        TileCoord { z: 0, x: 1, y: 0 },
-        &CrsModel::Geographic,
+        TileCoord::new(0, 1, 0),
+        &CrsModel::WGS84,
         [5.0, 5.0, 25.0, 25.0],
         &geo,
     )
@@ -144,8 +145,8 @@ fn build_zarr_tile_plan_regular_web_mercator_and_general_tms() {
 #[test]
 fn small_rectilinear_extent_between_probes_overlaps_request() {
     let geo = rectilinear_geo_wgs84(&[0.42, 0.46, 0.52], &[0.52, 0.46, 0.42]);
-    assert!(zarr_geo_covers_bbox(&geo, &CrsModel::Geographic, [0.0, 0.0, 8.0, 8.0]));
-    assert!(!zarr_geo_covers_bbox(&geo, &CrsModel::Geographic, [0.56, 0.0, 8.0, 8.0]));
+    assert!(zarr_geo_covers_bbox(&geo, &CrsModel::WGS84, [0.0, 0.0, 8.0, 8.0]));
+    assert!(!zarr_geo_covers_bbox(&geo, &CrsModel::WGS84, [0.56, 0.0, 8.0, 8.0]));
 }
 
 #[test]
@@ -157,8 +158,8 @@ fn build_zarr_tile_plan_rectilinear_separable_and_non_separable() {
     // Separable CRS pair (Geographic -> Geographic) returns Separable1D.
     let plan = build_zarr_tile_plan::<16>(
         "WorldCRS84Quad",
-        TileCoord { z: 1, x: 1, y: 0 },
-        &CrsModel::Geographic,
+        TileCoord::new(1, 1, 0),
+        &CrsModel::WGS84,
         [2.0, 2.0, 14.0, 14.0],
         &rect,
     )
@@ -183,8 +184,8 @@ fn build_zarr_tile_plan_rectilinear_separable_and_non_separable() {
     assert!(
         build_zarr_tile_plan::<16>(
             "WorldCRS84Quad",
-            TileCoord { z: 1, x: 0, y: 0 },
-            &CrsModel::Geographic,
+            TileCoord::new(1, 0, 0),
+            &CrsModel::WGS84,
             [50.0, 50.0, 60.0, 60.0],
             &rect,
         )
@@ -197,7 +198,7 @@ fn build_zarr_tile_plan_rectilinear_separable_and_non_separable() {
     let (x1, y1) = utm31n.from_lonlat_deg(5.0, 5.0);
     let plan_utm = build_zarr_tile_plan::<16>(
         "CustomUtm",
-        TileCoord { z: 0, x: 0, y: 0 },
+        TileCoord::new(0, 0, 0),
         &utm31n,
         [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)],
         &rect,
@@ -213,8 +214,8 @@ fn build_zarr_tile_plan_curvilinear_uses_grid2d_when_large_and_exact2d_when_smal
     // N = 32 (>= 16) on a smooth interior region uses Grid2D fast path.
     let grid2d = build_zarr_tile_plan::<32>(
         "WorldCRS84Quad",
-        TileCoord { z: 1, x: 1, y: 0 },
-        &CrsModel::Geographic,
+        TileCoord::new(1, 1, 0),
+        &CrsModel::WGS84,
         [6.0, 6.0, 24.0, 24.0],
         &curv,
     )
@@ -224,8 +225,8 @@ fn build_zarr_tile_plan_curvilinear_uses_grid2d_when_large_and_exact2d_when_smal
     // N = 8 (< 16) bypasses Grid2D and falls back to Exact2D.
     let exact2d = build_zarr_tile_plan::<8>(
         "WorldCRS84Quad",
-        TileCoord { z: 1, x: 1, y: 0 },
-        &CrsModel::Geographic,
+        TileCoord::new(1, 1, 0),
+        &CrsModel::WGS84,
         [6.0, 6.0, 24.0, 24.0],
         &curv,
     )
@@ -236,8 +237,8 @@ fn build_zarr_tile_plan_curvilinear_uses_grid2d_when_large_and_exact2d_when_smal
     assert!(
         build_zarr_tile_plan::<32>(
             "WorldCRS84Quad",
-            TileCoord { z: 1, x: 0, y: 0 },
-            &CrsModel::Geographic,
+            TileCoord::new(1, 0, 0),
+            &CrsModel::WGS84,
             [80.0, 80.0, 85.0, 85.0],
             &curv,
         )
@@ -285,17 +286,17 @@ fn zarr_geo_covers_bbox_and_wgs84_bounds_for_geo() {
     let reg = regular_geo_wgs84(10, 10, 10.0, 20.0, 1.0, -1.0);
     assert_eq!(wgs84_bounds_for_geo(&reg, 10, 10), [10.0, 10.0, 20.0, 20.0]);
 
-    assert!(zarr_geo_covers_bbox(&reg, &CrsModel::Geographic, [12.0, 12.0, 18.0, 18.0]));
-    assert!(!zarr_geo_covers_bbox(&reg, &CrsModel::Geographic, [30.0, 30.0, 40.0, 40.0]));
+    assert!(zarr_geo_covers_bbox(&reg, &CrsModel::WGS84, [12.0, 12.0, 18.0, 18.0]));
+    assert!(!zarr_geo_covers_bbox(&reg, &CrsModel::WGS84, [30.0, 30.0, 40.0, 40.0]));
 
     // Cross-CRS check in EPSG:3857
-    let (x0, y0) = CrsModel::Epsg3857.from_lonlat_deg(12.0, 12.0);
-    let (x1, y1) = CrsModel::Epsg3857.from_lonlat_deg(18.0, 18.0);
-    assert!(zarr_geo_covers_bbox(&reg, &CrsModel::Epsg3857, [x0, y0, x1, y1]));
+    let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(12.0, 12.0);
+    let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(18.0, 18.0);
+    assert!(zarr_geo_covers_bbox(&reg, &CrsModel::WEB_MERCATOR, [x0, y0, x1, y1]));
 
     let curv = smooth_curvilinear_geo_wgs84(16, 16);
-    assert!(zarr_geo_covers_bbox(&curv, &CrsModel::Geographic, [4.0, 4.0, 12.0, 12.0]));
-    assert!(!zarr_geo_covers_bbox(&curv, &CrsModel::Geographic, [60.0, 60.0, 70.0, 70.0]));
+    assert!(zarr_geo_covers_bbox(&curv, &CrsModel::WGS84, [4.0, 4.0, 12.0, 12.0]));
+    assert!(!zarr_geo_covers_bbox(&curv, &CrsModel::WGS84, [60.0, 60.0, 70.0, 70.0]));
 }
 
 #[cfg(feature = "zonal")]
@@ -306,7 +307,7 @@ fn sample_zarr_footprint_grid_respects_extent_and_polygon_mask() {
     let mask_unmasked = sample_zarr_footprint_grid(
         &geo,
         [0.0, 0.0, 8.0, 4.0],
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         8,
         4,
         None,
@@ -327,7 +328,7 @@ fn sample_zarr_footprint_grid_respects_extent_and_polygon_mask() {
     let mask_poly = sample_zarr_footprint_grid(
         &geo,
         [0.0, 0.0, 4.0, 4.0],
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         Some(&poly),
@@ -345,10 +346,10 @@ fn multiscale_downsample_factor_handles_invalid_same_crs_and_cross_crs() {
     for bad in [0.0, -2.0, f64::NAN, f64::INFINITY] {
         assert_eq!(
             multiscale_downsample_factor(
-                &CrsModel::Geographic,
+                &CrsModel::WGS84,
                 [0.0, 0.0, 10.0, 10.0],
                 10,
-                &CrsModel::Geographic,
+                &CrsModel::WGS84,
                 bad,
             ),
             1.0
@@ -357,10 +358,10 @@ fn multiscale_downsample_factor_handles_invalid_same_crs_and_cross_crs() {
 
     // Same CRS: Geographic
     let f_geo = multiscale_downsample_factor(
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         [0.0, 0.0, 8.0, 4.0],
         4,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         0.25,
     );
     // step_x = 2.0, step_y = 1.0 => min = 1.0 => 1.0 / 0.25 = 4.0
@@ -368,23 +369,23 @@ fn multiscale_downsample_factor_handles_invalid_same_crs_and_cross_crs() {
 
     // Same CRS: EPSG:3857
     let f_3857 = multiscale_downsample_factor(
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         [0.0, 0.0, 1000.0, 1000.0],
         100,
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         20.0,
     );
     // step = 10.0 => 10.0 / 20.0 = 0.5
     assert!((f_3857 - 0.5).abs() < 1e-9);
 
     // Cross-CRS: EPSG:3857 tile at equator vs Geographic base_res = 0.01 deg.
-    let (x0, y0) = CrsModel::Epsg3857.from_lonlat_deg(0.0, 0.0);
-    let (x1, y1) = CrsModel::Epsg3857.from_lonlat_deg(1.0, 1.0);
+    let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(0.0, 0.0);
+    let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(1.0, 1.0);
     let f_cross = multiscale_downsample_factor(
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         [x0, y0, x1, y1],
         10,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         0.01,
     );
     // 1 deg / 10 px = 0.1 deg/px => factor ≈ 10.0

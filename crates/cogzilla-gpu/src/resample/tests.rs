@@ -46,11 +46,17 @@ fn sampling_wgsl_validates_with_naga() {
         ("BATCH_TILE_WGSL", crate::shaders::BATCH_TILE_WGSL),
         ("TERRAIN_WGSL", crate::shaders::TERRAIN_WGSL),
         ("EXPR_WGSL", crate::shaders::EXPR_WGSL.as_str()),
-        ("WEIGHTED_EXPR_WGSL", crate::shaders::WEIGHTED_EXPR_WGSL.as_str()),
+        (
+            "WEIGHTED_EXPR_WGSL",
+            crate::shaders::WEIGHTED_EXPR_WGSL.as_str(),
+        ),
         ("SPECKLE_WGSL", crate::shaders::SPECKLE_WGSL),
         ("STATS_WGSL", crate::shaders::STATS_WGSL),
         ("WEIGHTED_STATS_WGSL", crate::shaders::WEIGHTED_STATS_WGSL),
-        ("TEMPORAL_WELFORD_WGSL", crate::shaders::TEMPORAL_WELFORD_WGSL),
+        (
+            "TEMPORAL_WELFORD_WGSL",
+            crate::shaders::TEMPORAL_WELFORD_WGSL,
+        ),
     ] {
         let module = wgpu::naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name} must parse: {e}"));
@@ -116,8 +122,7 @@ fn gpu_slab_from_mapped_fill_propagates_fill_error() {
 
 #[test]
 fn gpu_slab_upload_rejects_short_slice() {
-    let Some(ctx) = crate::context::test_gpu_context("gpu_slab_upload_rejects_short_slice")
-    else {
+    let Some(ctx) = crate::context::test_gpu_context("gpu_slab_upload_rejects_short_slice") else {
         return;
     };
     let short = [0.0f32; 15];

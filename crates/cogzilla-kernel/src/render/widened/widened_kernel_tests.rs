@@ -13,7 +13,12 @@ fn f32_band(w: u32, h: u32, f: impl Fn(u32, u32) -> f32) -> DecodedBand {
         width: w,
         height: h,
         data: BandData::F32(slab),
-        stats: BlockStats { all_nodata: false, no_nodata, min: 0.0, max: 1.0 },
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata,
+            min: 0.0,
+            max: 1.0,
+        },
     }
 }
 
@@ -83,15 +88,26 @@ fn widened_sampler_matches_a_direct_gdal_convolution() {
     let b = f32_band(64, 64, pattern);
     let blks = [Some(&b)];
     let src = BandSource::new(64, 64, 64, 64, 0, 0, 1, 1, &blks);
-    for mode in [ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::CubicSpline, ResampleMode::Lanczos] {
+    for mode in [
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::CubicSpline,
+        ResampleMode::Lanczos,
+    ] {
         for &s in &[1.3f32, 1.56, 2.0, 3.7] {
             let sampler = WidenedSampler::new(mode, s, s);
             for &(u, v) in &[(20.0f32, 30.0f32), (31.25, 17.8), (40.6, 40.1)] {
                 let want = reference(&src, u, v, gdal_kernel_scale(s), mode);
                 let got = sample_kernel_widened(&src, u, v, s, s, mode) as f64;
                 let cached = sampler.sample(&src, u, v) as f64;
-                assert!((got - want).abs() < 2e-2, "{mode:?} s={s} ({u},{v}): {got} vs {want}");
-                assert!((cached - want).abs() < 2e-2, "{mode:?} s={s} ({u},{v}) cached: {cached} vs {want}");
+                assert!(
+                    (got - want).abs() < 2e-2,
+                    "{mode:?} s={s} ({u},{v}): {got} vs {want}"
+                );
+                assert!(
+                    (cached - want).abs() < 2e-2,
+                    "{mode:?} s={s} ({u},{v}) cached: {cached} vs {want}"
+                );
             }
         }
     }
@@ -155,7 +171,12 @@ fn separable_widened_plane_matches_per_pixel_sampling() {
         all_in_bounds: false,
     };
     let (sx, sy) = coord_plan_scale(&plan);
-    for mode in [ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::CubicSpline, ResampleMode::Lanczos] {
+    for mode in [
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::CubicSpline,
+        ResampleMode::Lanczos,
+    ] {
         assert!(plan_widened_scale(&plan, mode).is_some());
         let plane = widened_plane(&plan, &src, mode, sx, sy);
         for py in 0..N {
@@ -175,7 +196,11 @@ fn separable_widened_plane_matches_per_pixel_sampling() {
 fn grid_sampler_and_uncached_sampler_match_per_pixel_sampling() {
     // Clean data across a 2x2 block grid, non-square output grid that runs past the raster.
     let blocks: Vec<DecodedBand> = (0..4u32)
-        .map(|k| f32_band(32, 32, move |x, y| pattern(x + 32 * (k % 2), y + 32 * (k / 2))))
+        .map(|k| {
+            f32_band(32, 32, move |x, y| {
+                pattern(x + 32 * (k % 2), y + 32 * (k / 2))
+            })
+        })
         .collect();
     let refs: Vec<Option<&DecodedBand>> = blocks.iter().map(Some).collect();
     let src = BandSource::new(64, 64, 32, 32, 0, 0, 2, 2, &refs);
@@ -195,7 +220,12 @@ fn grid_sampler_and_uncached_sampler_match_per_pixel_sampling() {
     let mut skewed = v_map.clone();
     skewed[w + 3] += 0.25;
     assert!(separable_axes(&u_map, &skewed, w, h).is_none());
-    for mode in [ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::CubicSpline, ResampleMode::Lanczos] {
+    for mode in [
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::CubicSpline,
+        ResampleMode::Lanczos,
+    ] {
         let grid = WidenedSampler::with_grid(mode, 1.62, 2.7, gu.clone(), gv.clone()).unwrap();
         let uncached = WidenedSampler::new_uncached(mode, 1.62, 2.7);
         for i in 0..w * h {
@@ -222,7 +252,10 @@ fn upsampling_keeps_the_fixed_kernels() {
             sample_general_scaled(&src, u, v, 0.5, 0.5, ResampleMode::Bilinear),
             sample_bilinear::<false>(&src, u, v)
         );
-        assert_eq!(sample_general_scaled(&src, u, v, 1.02, 0.7, ResampleMode::Cubic), sample_cubic(&src, u, v));
+        assert_eq!(
+            sample_general_scaled(&src, u, v, 1.02, 0.7, ResampleMode::Cubic),
+            sample_cubic(&src, u, v)
+        );
     }
 }
 
@@ -236,7 +269,12 @@ fn widened_plane_separable_ignores_far_out_of_range_coords_with_nodata() {
     let src = BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, &blks);
     let us = [-1e9f32, -500_000.0, 4.5, 1e9];
     let vs = [-1e9f32, 4.5, 1e9];
-    for mode in [ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::CubicSpline, ResampleMode::Lanczos] {
+    for mode in [
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::CubicSpline,
+        ResampleMode::Lanczos,
+    ] {
         let plane = widened_plane_separable(&us, &vs, &src, mode, 2.0, 2.0);
         assert_eq!(plane.len(), us.len() * vs.len());
         for (py, &v) in vs.iter().enumerate() {
@@ -244,9 +282,15 @@ fn widened_plane_separable_ignores_far_out_of_range_coords_with_nodata() {
                 let got = plane[py * us.len() + px];
                 let want = sample_kernel_widened(&src, u, v, 2.0, 2.0, mode);
                 if want.is_nan() {
-                    assert!(got.is_nan(), "{mode:?} ({px},{py}): expected NaN, got {got}");
+                    assert!(
+                        got.is_nan(),
+                        "{mode:?} ({px},{py}): expected NaN, got {got}"
+                    );
                 } else {
-                    assert!((got - want).abs() < 1e-4, "{mode:?} ({px},{py}): {got} vs {want}");
+                    assert!(
+                        (got - want).abs() < 1e-4,
+                        "{mode:?} ({px},{py}): {got} vs {want}"
+                    );
                 }
             }
         }
@@ -315,7 +359,8 @@ fn rgb_separable_stream_clean_matches_per_pixel_lanczos() {
             |py, rr, rg, rb| {
                 for px in 0..32 {
                     for (b, got) in [rr[px], rg[px], rb[px]].into_iter().enumerate() {
-                        let want = sample_general_scaled(&srcs[b], u[px], v[py], scale, scale, mode);
+                        let want =
+                            sample_general_scaled(&srcs[b], u[px], v[py], scale, scale, mode);
                         assert!(
                             (got - want).abs() < 1e-3,
                             "{mode:?} s={scale} b={b} ({px},{py}): stream={got} vs scalar={want}"
@@ -381,10 +426,20 @@ fn wide_scratch_trims_all_oversized_fields_1686() {
 fn widened_f64_tiers_and_finish_precision_2096() {
     // 1) widened_finish::<f64> must evaluate the 0.5 threshold in f64 (not narrowed to f32).
     let below_half = 0.5_f64.next_down();
-    assert!(widened_finish(ResampleMode::Bilinear, 5.0_f64, below_half, 1.0, 1.0).unwrap().is_nan());
+    assert!(
+        widened_finish(ResampleMode::Bilinear, 5.0_f64, below_half, 1.0, 1.0)
+            .unwrap()
+            .is_nan()
+    );
     assert!(widened_finish(ResampleMode::Lanczos, 5.0_f64, below_half, 1.0, 1.0).is_none());
-    assert_eq!(widened_finish(ResampleMode::Bilinear, 5.0_f64, 0.5_f64, 1.0, 1.0), Some(10.0));
-    assert_eq!(widened_finish(ResampleMode::Lanczos, 5.0_f64, 0.5_f64, 1.0, 1.0), Some(10.0));
+    assert_eq!(
+        widened_finish(ResampleMode::Bilinear, 5.0_f64, 0.5_f64, 1.0, 1.0),
+        Some(10.0)
+    );
+    assert_eq!(
+        widened_finish(ResampleMode::Lanczos, 5.0_f64, 0.5_f64, 1.0, 1.0),
+        Some(10.0)
+    );
 
     // 2) Exercise all three stack buffer tiers (<=8, <=24, >24), anisotropic scale, and an f64
     // coordinate (4.0 + 2^-23, which collapses to 4.0 in f32 since ULP(4.0f32) = 2^-21) on a wide-value band.
@@ -441,7 +496,13 @@ fn widened_f64_tiers_and_finish_precision_2096() {
     };
     assert!(
         (ref_sample(ResampleMode::Bilinear, u_sub_f32, 5.25, 2.0, 2.0)
-            - ref_sample(ResampleMode::Bilinear, (u_sub_f32 as f32) as f64, 5.25, 2.0, 2.0))
+            - ref_sample(
+                ResampleMode::Bilinear,
+                (u_sub_f32 as f32) as f64,
+                5.25,
+                2.0,
+                2.0
+            ))
         .abs()
             > 1e-9,
         "sub-f32 coordinate shift must be observable in reference output"

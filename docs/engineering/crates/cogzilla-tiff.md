@@ -14,14 +14,14 @@ Owns the `#![forbid(unsafe_code)]` TIFF/BigTIFF/COG container layer: header and 
 ## Module map
 
 - `src/lib.rs` — crate root and re-exports (`parse_cog`, `CogIndex`, `TiffError`)
-- `src/parser.rs` — `parse_cog`, `parse_cog_sparse`, `parse_cog_sparse_batch`, `parse_gdal_nodata` (`parser/tests.rs`)
+- `src/parser.rs` delegates parsing to [cog-header](https://github.com/moradology/cog-header) and `src/convert.rs` maps the parsed index to Cogzilla types.
 - `src/types.rs` — `CogIndex`, `IfdMeta`, `MaskIfdMeta`, `TileLocation`, `TiffError` (`types/tests.rs`)
 - `src/tags.rs` — TIFF tag constants and parsing helpers
 - `src/block.rs` — `TiffBlock`, `DecodedTiffBand`, mask/validity sidecar planning (`block/tests.rs`)
 - `src/geotiff.rs` — GeoTIFF/COG writers (`try_write_geotiff*`, `encode_geotiff_*`); `src/geotiff/` holds `writer_tests.rs`, `golden_tests.rs`, `retype_tests.rs`, `cog_compressed_tests.rs`
 - `src/gcp.rs` — GCP tiepoint parsing (`fit_gcps` re-export)
-- `src/rpc.rs` — RPC tag 50844 and `_rpc.txt` parsing (`rpc/tests.rs`)
-- `src/gdal_meta.rs` — GDAL metadata XML (`gdal_meta/tests.rs`)
+- `src/rpc.rs` converts RPC metadata through cog-header.
+- GDAL metadata parsing lives in cog-header.
 - `src/fixture.rs` — test fixtures, compiled under `test` or `test-util`
 - `tests/checked_block_read_and_write_validation_1229.rs` — integration test
 - `tests/codec_parity.rs` — repo-only parity test (excluded from the published package)
@@ -29,7 +29,7 @@ Owns the `#![forbid(unsafe_code)]` TIFF/BigTIFF/COG container layer: header and 
 ## Key types and entrypoints
 
 - `parse_cog(&[u8]) -> CogIndex` — parse a COG/BigTIFF from a contiguous buffer
-- `parse_cog_sparse` / `parse_cog_sparse_batch` — parse from byte-range fetches
+- `HeaderBytes::parse` reports missing ranges for sparse header reads.
 - `CogIndex::block(ifd, (col,row), BandIndex)` — checked tile/strip lookup returning `TiffBlock`
 - `TiffBlock::decode_from_slice` — typed decode into `DecodedTiffBand`
 - `IfdMeta::tile` — compressed tile byte range (`TileLocation`)

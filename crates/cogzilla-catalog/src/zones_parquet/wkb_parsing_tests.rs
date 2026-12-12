@@ -84,7 +84,13 @@ fn wkb_decodes_empty_linestring_as_null() {
 
 #[test]
 fn wkb_decodes_polygon_with_hole() {
-    let outer = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]];
+    let outer = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 10.0],
+        [0.0, 10.0],
+        [0.0, 0.0],
+    ];
     let hole = [[2.0, 2.0], [2.0, 4.0], [4.0, 4.0], [4.0, 2.0], [2.0, 2.0]];
     let wkb = raw_polygon_le(&[&outer, &hole]);
 
@@ -140,8 +146,20 @@ fn wkb_decodes_multilinestring() {
 #[test]
 fn wkb_decodes_multipolygon() {
     let p1 = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]];
-    let p2_outer = [[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0], [10.0, 10.0]];
-    let p2_hole = [[12.0, 12.0], [12.0, 14.0], [14.0, 14.0], [14.0, 12.0], [12.0, 12.0]];
+    let p2_outer = [
+        [10.0, 10.0],
+        [20.0, 10.0],
+        [20.0, 20.0],
+        [10.0, 20.0],
+        [10.0, 10.0],
+    ];
+    let p2_hole = [
+        [12.0, 12.0],
+        [12.0, 14.0],
+        [14.0, 14.0],
+        [14.0, 12.0],
+        [12.0, 12.0],
+    ];
     let mut wkb = Vec::new();
     wkb.push(1u8);
     wkb.extend_from_slice(&6u32.to_le_bytes()); // MultiPolygon

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cogzilla_codec::{DecodedBand, DecodedTile};
 use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    BandSource, ColormapName, CustomColormap, DemAlgorithm, PansharpenMethod,
+    BandSource, ColormapName, CustomColormapLookup, DemAlgorithm, PansharpenMethod,
     PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr, WidenedSampler,
 };
 
@@ -612,12 +612,12 @@ impl<'a> BboxSampler<'a> {
         algorithm: DemAlgorithm,
         rescale: (f32, f32),
         colormap: ColormapName,
-        custom_lut: Option<&CustomColormap>,
+        custom_lut: Option<&CustomColormapLookup>,
     ) -> Vec<[u8; 4]> {
         let halo = algorithm.halo_pixels().max(1) as usize;
         let ring = self.sample_halo_ring(src, halo);
         let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
-        let lut_rgb = &colormap.lut().rgb;
+        let lut_rgb = &colormap.lut().rgb();
         let (dx_m, dy_m) = if algorithm.uses_horizon_lighting() {
             self.dem_dxy(algorithm)
         } else {

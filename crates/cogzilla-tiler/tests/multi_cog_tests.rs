@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
 #[cfg(feature = "expr-vm")]
-use cogzilla_kernel::ExprProgram;
+use cogzilla_tiler::ExprProgram;
 use cogzilla_kernel::{
     ColormapName, OutputFormat, ResampleMode, SpectralExpr, f32_npy_shape,
 };
@@ -34,7 +34,7 @@ fn tile_covering_wgs84(lon: f64, lat: f64, z: u8) -> TileCoord {
     let lat_rad = lat.to_radians();
     let y = (((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0) * n)
         .floor() as u32;
-    TileCoord { z, x, y }
+    TileCoord::new(z, x, y)
 }
 
 #[tokio::test]
@@ -98,7 +98,7 @@ async fn multi_cog_band_mapping_and_missing_band_error() {
         ctx.open_cog("mem://b3.tif").await.unwrap(),
     ];
     let reader = MultiCogReader::new(ctx, cogs);
-    let geobox = GeoBox::from_bbox(bbox, CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox(bbox, CrsModel::WGS84, 8, 8).unwrap();
 
     // Reordered band mapping [3, 1]
     let buf = reader
@@ -143,7 +143,7 @@ async fn multi_cog_expression_compilation_and_spectral_render_round_trip() {
         ctx.open_cog("mem://red.tif").await.unwrap(),
     ];
     let reader = MultiCogReader::new(ctx.clone(), cogs.clone());
-    let geobox = GeoBox::from_bbox(bbox, CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox(bbox, CrsModel::WGS84, 8, 8).unwrap();
 
     // Custom expression via ExprProgram::compile -> (b1 - b2) / (b1 + b2) = 0.6
     let prog = ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap();

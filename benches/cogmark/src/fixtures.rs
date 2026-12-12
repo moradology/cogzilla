@@ -1,7 +1,7 @@
 use super::*;
 use cogzilla_tiff::{fixture::GeoTiffBuilder, geotiff::GeoTiffWriteOptions};
 
-pub const TILE: TileCoord = TileCoord { z: 2, x: 2, y: 1 };
+pub const TILE: TileCoord = TileCoord::new(2, 2, 1);
 pub const BOUNDS: [f64; 4] = [0., 0., 90., 66.51326044311186];
 
 pub fn tile(coord: TileCoord, size: u32, mode: ResampleMode) -> BenchTile {

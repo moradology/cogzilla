@@ -161,8 +161,8 @@ async fn pmtiles_info_and_geojson_bounds_and_crs_always_agree() {
         }
     };
 
-    let expected_3857 = reproject_wgs84_bounds(expected_wgs84, &CrsModel::Epsg3857).unwrap();
-    let expected_4326 = reproject_wgs84_bounds(expected_wgs84, &CrsModel::Geographic).unwrap();
+    let expected_3857 = reproject_wgs84_bounds(expected_wgs84, &CrsModel::WEB_MERCATOR).unwrap();
+    let expected_4326 = reproject_wgs84_bounds(expected_wgs84, &CrsModel::WGS84).unwrap();
 
     let cases: [(&str, &str, [f64; 4]); 3] = [
         ("", "http://www.opengis.net/def/crs/OGC/1.3/CRS84", expected_wgs84),

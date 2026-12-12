@@ -1,83 +1,15 @@
 //! Predictor 1 (None / raw) integer, sub-byte, and floating-point reconstruction.
 
 use crate::ByteOrder;
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-use super::simd_ops::decode;
 
 #[cfg(test)]
 use super::finalize_stats;
-use super::{BandStatAcc, check_val, check_val_f64, validate_tile_buf};
+use super::{
+    BandStatAcc, check_val, check_val_f64, finalize_deltiff_stats, map_deltiff_err,
+    validate_tile_buf,
+};
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
-
-#[cfg(target_arch = "x86_64")]
-use crate::slab::BlockStats;
-
-/// SIMD 32-float unrolled Predictor 1 little-endian `f32` copy + nodata/stats on x86_64 AVX2.
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")` and ensure `raw.len() >= dst.len() * 4`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn reconstruct_predictor1_le_avx2(
-    raw: &[u8],
-    dst: &mut [f32],
-    finite_nodata: Option<f32>,
-) -> BlockStats {
-    use std::arch::x86_64::*;
-    let pixels = dst.len();
-    let mut i = 0usize;
-    let mut acc = BandStatAcc::<f32>::EMPTY;
-
-    // SAFETY: The caller verified AVX2 availability.
-    let mut stats = unsafe { decode::f32_stats_init(finite_nodata) };
-
-    while i + 32 <= pixels {
-        // SAFETY: `i + 32 <= pixels` and caller guarantees `raw.len() >= pixels * 4`,
-        // so 128 readable bytes exist at `raw.as_ptr().add(i * 4)`; `_mm256_loadu_ps` allows unaligned loads.
-        let (f0, f1, f2, f3) = unsafe {
-            let src_ptr = raw.as_ptr().add(i * 4) as *const f32;
-            (
-                _mm256_loadu_ps(src_ptr),
-                _mm256_loadu_ps(src_ptr.add(8)),
-                _mm256_loadu_ps(src_ptr.add(16)),
-                _mm256_loadu_ps(src_ptr.add(24)),
-            )
-        };
-
-        // SAFETY: `i + 32 <= dst.len()` guarantees 32 writable `f32`s at `dst.as_mut_ptr().add(i)`;
-        // `_mm256_storeu_ps` allows unaligned stores.
-        unsafe {
-            let dst_ptr = dst.as_mut_ptr().add(i);
-            _mm256_storeu_ps(dst_ptr, decode::f32_stats_update(f0, &mut stats));
-            _mm256_storeu_ps(dst_ptr.add(8), decode::f32_stats_update(f1, &mut stats));
-            _mm256_storeu_ps(dst_ptr.add(16), decode::f32_stats_update(f2, &mut stats));
-            _mm256_storeu_ps(dst_ptr.add(24), decode::f32_stats_update(f3, &mut stats));
-        }
-        i += 32;
-    }
-
-    // SAFETY: The caller verified AVX2 availability.
-    unsafe {
-        decode::f32_stats_reduce(
-            &stats,
-            &mut acc.any_valid,
-            &mut acc.any_nodata,
-            &mut acc.min,
-            &mut acc.max,
-        )
-    };
-
-    while i < pixels {
-        let off = i * 4;
-        let v_raw = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-        let (v, is_nd) = check_val(v_raw, finite_nodata);
-        dst[i] = v;
-        acc.record(v, is_nd);
-        i += 1;
-    }
-    acc.finalize()
-}
 
 /// Reconstruct Predictor 1 (None) into planar `DecodedBand`s with nodata normalization + `BlockStats`.
 pub fn reconstruct_predictor1(
@@ -94,70 +26,15 @@ pub fn reconstruct_predictor1(
     if bands_in_tile == 1 {
         let mut slab = AlignedF32Slab::new_uninit(pixels);
 
-        #[cfg(target_arch = "aarch64")]
         if byte_order == ByteOrder::Little {
-            use std::arch::aarch64::*;
-            let dst = slab.as_mut_slice();
-            let mut i = 0usize;
-            let mut acc = BandStatAcc::<f32>::EMPTY;
-            // SAFETY: NEON is mandatory on aarch64.
-            let mut stats = unsafe { decode::f32_stats_init(finite_nodata) };
-
-            while i + 16 <= pixels {
-                // SAFETY: `validate_tile_buf` verified `raw.len() >= pixels * 4` and `dst.len() == pixels`.
-                // `i + 16 <= pixels` guarantees 64 readable bytes in `raw` and 16 writable `f32`s in `dst`;
-                // `vld1q_f32`/`vst1q_f32` handle unaligned loads/stores on AArch64.
-                unsafe {
-                    let src_ptr = raw.as_ptr().add(i * 4) as *const f32;
-                    let f0 = vld1q_f32(src_ptr);
-                    let f1 = vld1q_f32(src_ptr.add(4));
-                    let f2 = vld1q_f32(src_ptr.add(8));
-                    let f3 = vld1q_f32(src_ptr.add(12));
-
-                    let dst_ptr = dst.as_mut_ptr().add(i);
-                    vst1q_f32(dst_ptr, decode::f32_stats_update(f0, &mut stats));
-                    vst1q_f32(dst_ptr.add(4), decode::f32_stats_update(f1, &mut stats));
-                    vst1q_f32(dst_ptr.add(8), decode::f32_stats_update(f2, &mut stats));
-                    vst1q_f32(dst_ptr.add(12), decode::f32_stats_update(f3, &mut stats));
-                }
-                i += 16;
-            }
-            // SAFETY: NEON is mandatory on `aarch64`; pure horizontal reduction intrinsics.
-            unsafe {
-                decode::f32_stats_reduce(
-                    &stats,
-                    &mut acc.any_valid,
-                    &mut acc.any_nodata,
-                    &mut acc.min,
-                    &mut acc.max,
-                );
-            }
-            while i < pixels {
-                let off = i * 4;
-                let v_raw = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-                let (v, is_nd) = check_val(v_raw, finite_nodata);
-                dst[i] = v;
-                acc.record(v, is_nd);
-                i += 1;
-            }
-            return Ok(vec![DecodedBand {
-                data: BandData::F32(slab),
-                width: tile_w,
-                height: tile_h,
-                stats: acc.finalize(),
-            }]);
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        if byte_order == ByteOrder::Little && std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability verified above; `validate_tile_buf` verified `raw.len() >= pixels * 4 == slab.len() * 4`.
             let stats =
-                unsafe { reconstruct_predictor1_le_avx2(raw, slab.as_mut_slice(), finite_nodata) };
+                deltiff::stats::copy_f32_le_with_stats(raw, slab.as_mut_slice(), finite_nodata)
+                    .map_err(map_deltiff_err)?;
             return Ok(vec![DecodedBand {
                 data: BandData::F32(slab),
                 width: tile_w,
                 height: tile_h,
-                stats,
+                stats: finalize_deltiff_stats(stats),
             }]);
         }
 
@@ -378,84 +255,7 @@ pub fn reconstruct_uint12(
     )
 }
 
-/// Convert IEEE 754 binary16 bit pattern to `f32`.
-#[inline(always)]
-pub fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let mant = u32::from(bits & 0x03FF);
-    let f_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            // Subnormal: normalize to binary32
-            let mut m = mant;
-            let mut e = 127u32 - 14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | (e << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        // Inf or NaN (preserve quiet/signaling payload bits)
-        sign | 0x7F80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(f_bits)
-}
-
-/// Convert IEEE 754 `f32` to binary16 bit pattern (round-to-nearest-even).
-#[inline(always)]
-pub fn f32_to_f16_bits(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp32 = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-    if exp32 == 255 {
-        if mant == 0 {
-            sign | 0x7C00
-        } else {
-            sign | 0x7E00
-        }
-    } else {
-        let mut exp16 = exp32 - 127 + 15;
-        if exp16 >= 31 {
-            sign | 0x7C00
-        } else if exp16 <= 0 {
-            if exp16 < -10 {
-                sign
-            } else {
-                let shift = (14 - exp16) as u32;
-                let full = mant | 0x0080_0000;
-                let half = 1u32 << (shift - 1);
-                let rem = full & ((1u32 << shift) - 1);
-                let mut m16 = full >> shift;
-                if rem > half || (rem == half && (m16 & 1) != 0) {
-                    m16 += 1;
-                }
-                sign | (m16 as u16)
-            }
-        } else {
-            let half = mant & 0x1FFF;
-            let mut m16 = mant >> 13;
-            if half > 0x1000 || (half == 0x1000 && (m16 & 1) != 0) {
-                m16 += 1;
-            }
-            if m16 == 0x0400 {
-                m16 = 0;
-                exp16 += 1;
-            }
-            if exp16 >= 31 {
-                sign | 0x7C00
-            } else {
-                sign | ((exp16 as u16) << 10) | (m16 as u16)
-            }
-        }
-    }
-}
+pub use deltiff::{f16_to_f32, f32_to_f16_bits};
 
 /// Round an IEEE-754 `f32` to the nearest `f16` (round-to-nearest-even) and convert back to `f32`.
 /// Used to quantize `GDAL_NODATA` values (e.g. `-9999.0` -> `-10000.0`) so they match the
@@ -526,9 +326,7 @@ pub fn reconstruct_f64_uncompressed(
 ) -> Result<Vec<DecodedBand>, CodecError> {
     let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 8)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
-    let mut slabs: Vec<Vec<f64>> = (0..bands_in_tile)
-        .map(|_| vec![0.0f64; pixels])
-        .collect();
+    let mut slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
     let mut stats = vec![BandStatAcc::<f64>::EMPTY; bands_in_tile];
 
     let (chunks, _) = raw.as_chunks::<8>();

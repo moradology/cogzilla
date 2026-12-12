@@ -44,7 +44,14 @@ mod imp {
     use bytes::Bytes;
     use ravif::{AlphaColorMode, Encoder, Img, RGB8, RGBA8};
 
-    pub(super) fn encode(w: u32, h: u32, data: &[u8], has_alpha: bool, quality: u8, speed: u8) -> Bytes {
+    pub(super) fn encode(
+        w: u32,
+        h: u32,
+        data: &[u8],
+        has_alpha: bool,
+        quality: u8,
+        speed: u8,
+    ) -> Bytes {
         let (wu, hu) = (w as usize, h as usize);
         let bpp = if has_alpha { 4 } else { 3 };
         let Some(expected) = wu.checked_mul(hu).and_then(|n| n.checked_mul(bpp)) else {
@@ -70,7 +77,13 @@ mod imp {
         } else {
             let px: Vec<RGBA8> = data
                 .chunks_exact(4)
-                .map(|p| if p[3] == 0 { RGBA8::new(0, 0, 0, 0) } else { RGBA8::new(p[0], p[1], p[2], p[3]) })
+                .map(|p| {
+                    if p[3] == 0 {
+                        RGBA8::new(0, 0, 0, 0)
+                    } else {
+                        RGBA8::new(p[0], p[1], p[2], p[3])
+                    }
+                })
                 .collect();
             enc.encode_rgba(Img::new(&px[..], wu, hu))
         };
@@ -106,10 +119,15 @@ mod tests {
     #[test]
     fn avif_encodes_opaque_and_transparent_rgba() {
         let n = 32usize;
-        let mut rgba: Vec<u8> = (0..n * n).flat_map(|i| [(i % 251) as u8, 90, 200, 255]).collect();
+        let mut rgba: Vec<u8> = (0..n * n)
+            .flat_map(|i| [(i % 251) as u8, 90, 200, 255])
+            .collect();
         let opaque = encode_avif_rgba(32, 32, &rgba, 65, 8);
         assert_avif(&opaque);
-        assert!(!has_alpha_item(&opaque), "opaque RGBA must drop the alpha plane");
+        assert!(
+            !has_alpha_item(&opaque),
+            "opaque RGBA must drop the alpha plane"
+        );
         // Transparent border with garbage RGB under alpha == 0.
         for y in 0..n {
             for x in 0..n {
@@ -120,14 +138,23 @@ mod tests {
         }
         let transparent = encode_avif_rgba(32, 32, &rgba, 65, 8);
         assert_avif(&transparent);
-        assert!(has_alpha_item(&transparent), "transparent RGBA must carry an alpha item");
+        assert!(
+            has_alpha_item(&transparent),
+            "transparent RGBA must carry an alpha item"
+        );
         assert_avif(&empty_transparent_avif(256));
     }
 
     #[test]
     fn avif_output_format_round_trips() {
         let f: OutputFormat = "avif".parse().unwrap();
-        assert_eq!(f, OutputFormat::Avif { quality: DEFAULT_AVIF_QUALITY, speed: DEFAULT_AVIF_SPEED });
+        assert_eq!(
+            f,
+            OutputFormat::Avif {
+                quality: DEFAULT_AVIF_QUALITY,
+                speed: DEFAULT_AVIF_SPEED
+            }
+        );
         assert_eq!(f.to_string().parse::<OutputFormat>().unwrap(), f);
     }
 }

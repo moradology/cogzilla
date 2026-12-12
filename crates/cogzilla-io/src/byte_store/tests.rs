@@ -26,13 +26,20 @@ fn build_test_tiff(
             .extra_samples(2)
             .sample_format(1)
             .tiled(tw, th)
-            .tiles_bytes(vec![vec![100u8; px], vec![150u8; px], vec![200u8; px], tile_a]);
+            .tiles_bytes(vec![
+                vec![100u8; px],
+                vec![150u8; px],
+                vec![200u8; px],
+                tile_a,
+            ]);
         if let Some(off) = ifd_offset_override {
             b = b.ifd_at_tail(off);
         }
         return b.build();
     }
-    let mut b = RawTiffBuilder::new(tw, th).tiled(tw, th).pixels_bytes(vec![77u8; px]);
+    let mut b = RawTiffBuilder::new(tw, th)
+        .tiled(tw, th)
+        .pixels_bytes(vec![77u8; px]);
     if let Some(off) = ifd_offset_override {
         b = b.ifd_at_tail(off);
     }
@@ -59,35 +66,65 @@ async fn memory_byte_store_suffix_size_capped_and_coalesced_ranges() {
     store.insert("mem://tiny.bin", vec![1u8, 2, 3, 4, 5]);
 
     // 1. get_suffix when object > suffix_len
-    let suf = store.get_suffix("mem://blob.bin", 1024).await.unwrap().unwrap();
+    let suf = store
+        .get_suffix("mem://blob.bin", 1024)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(suf.total_size, Some(200_000));
     assert_eq!(suf.bytes.as_ref(), &data[200_000 - 1024..]);
 
     // 2. get_suffix when object < suffix_len
-    let suf_tiny = store.get_suffix("mem://tiny.bin", 1024).await.unwrap().unwrap();
+    let suf_tiny = store
+        .get_suffix("mem://tiny.bin", 1024)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(suf_tiny.total_size, Some(5));
     assert_eq!(suf_tiny.bytes.as_ref(), &[1u8, 2, 3, 4, 5]);
 
     // 3. get_size present & missing
-    assert_eq!(store.get_size("mem://blob.bin").await.unwrap(), Some(200_000));
+    assert_eq!(
+        store.get_size("mem://blob.bin").await.unwrap(),
+        Some(200_000)
+    );
     assert_eq!(store.get_size("mem://missing.bin").await.unwrap(), None);
 
     // 4. get_bytes_capped enforces limit
     assert_eq!(
-        store.get_bytes_capped("mem://tiny.bin", 5).await.unwrap().as_ref(),
+        store
+            .get_bytes_capped("mem://tiny.bin", 5)
+            .await
+            .unwrap()
+            .as_ref(),
         &[1u8, 2, 3, 4, 5]
     );
     assert!(matches!(
         store.get_bytes_capped("mem://tiny.bin", 4).await,
-        Err(IoError::ResponseTooLarge { limit: 4, actual: Some(5) })
+        Err(IoError::ResponseTooLarge {
+            limit: 4,
+            actual: Some(5)
+        })
     ));
 
     // 5. Coalesced get_ranges merges nearby ranges (gap <= 64 KiB) and keeps distant ones separate
     store.reset_counters();
     let reqs = vec![
-        TileByteReq { slot: 10, offset: 100, len: 50 },
-        TileByteReq { slot: 20, offset: 200, len: 50 }, // 50 B gap -> coalesced with first
-        TileByteReq { slot: 30, offset: 150_000, len: 64 }, // > 64 KiB gap -> separate span
+        TileByteReq {
+            slot: 10,
+            offset: 100,
+            len: 50,
+        },
+        TileByteReq {
+            slot: 20,
+            offset: 200,
+            len: 50,
+        }, // 50 B gap -> coalesced with first
+        TileByteReq {
+            slot: 30,
+            offset: 150_000,
+            len: 64,
+        }, // > 64 KiB gap -> separate span
     ];
     let out = store.get_ranges("mem://blob.bin", &reqs, 4).await.unwrap();
     assert_eq!(out.len(), 3);
@@ -106,7 +143,9 @@ async fn open_cog_with_store_one_rtt_and_sparse_trailing_ifd() {
     // 1. Standard COG (IFD at offset 8): opens in exactly 1 RTT
     let cog_bytes = build_test_tiff(None, false, false);
     store.insert("mem://cog.tif", cog_bytes);
-    let opened = open_cog_with_store(&store, "mem://cog.tif", 1).await.unwrap();
+    let opened = open_cog_with_store(&store, "mem://cog.tif", 1)
+        .await
+        .unwrap();
     assert_eq!(store.requests(), 1);
     assert_eq!(opened.index.ifds[0].width, 16);
     assert_eq!(opened.index.ifds[0].height, 16);
@@ -115,7 +154,9 @@ async fn open_cog_with_store_one_rtt_and_sparse_trailing_ifd() {
     store.reset_counters();
     let trailing_bytes = build_test_tiff(Some(200 * 1024), false, false);
     store.insert("mem://trailing.tif", trailing_bytes);
-    let opened_trailing = open_cog_with_store(&store, "mem://trailing.tif", 2).await.unwrap();
+    let opened_trailing = open_cog_with_store(&store, "mem://trailing.tif", 2)
+        .await
+        .unwrap();
     assert_eq!(store.requests(), 2);
     assert_eq!(opened_trailing.index.ifds[0].width, 16);
 }
@@ -160,12 +201,21 @@ async fn masked_and_planar_alpha_decode_parity_with_cog_store() {
     .await
     .unwrap();
 
-    let lb = local_tiles[0].as_ref().unwrap().bands[0].data.as_f32_slice().unwrap();
-    let mb = mem_tiles[0].as_ref().unwrap().bands[0].data.as_f32_slice().unwrap();
+    let lb = local_tiles[0].as_ref().unwrap().bands[0]
+        .data
+        .as_f32_slice()
+        .unwrap();
+    let mb = mem_tiles[0].as_ref().unwrap().bands[0]
+        .data
+        .as_f32_slice()
+        .unwrap();
     assert_eq!(lb.len(), mb.len());
     // Top half NaN (masked), bottom half 77.0 (valid)
     for i in 0..128 {
-        assert!(lb[i].is_nan() && mb[i].is_nan(), "pixel {i} should be masked");
+        assert!(
+            lb[i].is_nan() && mb[i].is_nan(),
+            "pixel {i} should be masked"
+        );
     }
     for i in 128..256 {
         assert_eq!(lb[i], 77.0);
@@ -206,11 +256,20 @@ async fn masked_and_planar_alpha_decode_parity_with_cog_store() {
     .await
     .unwrap();
 
-    let lbp = local_p[0].as_ref().unwrap().bands[0].data.as_f32_slice().unwrap();
-    let mbp = mem_p[0].as_ref().unwrap().bands[0].data.as_f32_slice().unwrap();
+    let lbp = local_p[0].as_ref().unwrap().bands[0]
+        .data
+        .as_f32_slice()
+        .unwrap();
+    let mbp = mem_p[0].as_ref().unwrap().bands[0]
+        .data
+        .as_f32_slice()
+        .unwrap();
     assert_eq!(lbp.len(), mbp.len());
     for i in 0..128 {
-        assert!(lbp[i].is_nan() && mbp[i].is_nan(), "planar pixel {i} should be masked by alpha=0");
+        assert!(
+            lbp[i].is_nan() && mbp[i].is_nan(),
+            "planar pixel {i} should be masked by alpha=0"
+        );
     }
     for i in 128..256 {
         assert_eq!(lbp[i], 100.0);
@@ -442,11 +501,34 @@ fn explicit_suffix_range_and_validator_matching_1401() {
         None
     ));
     // CORS-hidden Content-Range (None) still accepted when length + validator match.
-    assert!(known_size_response_matches(&known, 64, 64, None, None, None));
+    assert!(known_size_response_matches(
+        &known, 64, 64, None, None, None
+    ));
     // Mismatched byte length, resized Content-Range, or changed ETag/Last-Modified triggers fallback.
-    assert!(!known_size_response_matches(&known, 64, 63, Some(1000), Some("\"v1\""), None));
-    assert!(!known_size_response_matches(&known, 64, 64, Some(2000), Some("\"v1\""), None));
-    assert!(!known_size_response_matches(&known, 64, 64, Some(1000), Some("\"v2\""), None));
+    assert!(!known_size_response_matches(
+        &known,
+        64,
+        63,
+        Some(1000),
+        Some("\"v1\""),
+        None
+    ));
+    assert!(!known_size_response_matches(
+        &known,
+        64,
+        64,
+        Some(2000),
+        Some("\"v1\""),
+        None
+    ));
+    assert!(!known_size_response_matches(
+        &known,
+        64,
+        64,
+        Some(1000),
+        Some("\"v2\""),
+        None
+    ));
     assert!(!known_size_response_matches(
         &known,
         64,
@@ -459,10 +541,19 @@ fn explicit_suffix_range_and_validator_matching_1401() {
 
 #[test]
 fn ignored_range_200_cap_bounds_small_and_large_requests_1383() {
-    assert_eq!(ignored_range_200_cap(0), DEFAULT_MAX_IGNORED_RANGE_200_BYTES);
-    assert_eq!(ignored_range_200_cap(128 * 1024), DEFAULT_MAX_IGNORED_RANGE_200_BYTES);
+    assert_eq!(
+        ignored_range_200_cap(0),
+        DEFAULT_MAX_IGNORED_RANGE_200_BYTES
+    );
+    assert_eq!(
+        ignored_range_200_cap(128 * 1024),
+        DEFAULT_MAX_IGNORED_RANGE_200_BYTES
+    );
     assert_eq!(ignored_range_200_cap(8 * 1024 * 1024), 8 * 1024 * 1024);
-    assert_eq!(ignored_range_200_cap(u64::MAX), HARD_MAX_IGNORED_RANGE_200_BYTES);
+    assert_eq!(
+        ignored_range_200_cap(u64::MAX),
+        HARD_MAX_IGNORED_RANGE_200_BYTES
+    );
 }
 
 #[derive(Clone)]
@@ -504,9 +595,21 @@ async fn get_ranges_rejects_known_total_truncation_and_honors_eof_1685() {
         last_modified: None,
     };
     let reqs = [
-        TileByteReq { slot: 0, offset: 4, len: 4 },
-        TileByteReq { slot: 1, offset: 10, len: 4 }, // overlaps EOF at 12 (expects 2)
-        TileByteReq { slot: 2, offset: 16, len: 4 }, // wholly past EOF (expects 0)
+        TileByteReq {
+            slot: 0,
+            offset: 4,
+            len: 4,
+        },
+        TileByteReq {
+            slot: 1,
+            offset: 10,
+            len: 4,
+        }, // overlaps EOF at 12 (expects 2)
+        TileByteReq {
+            slot: 2,
+            offset: 16,
+            len: 4,
+        }, // wholly past EOF (expects 0)
     ];
 
     // 1. Known total_size=12, full span 4..12 (8 bytes) returned -> exact slices + EOF clip + empty.
@@ -557,8 +660,16 @@ async fn get_ranges_rejects_known_total_truncation_and_honors_eof_1685() {
 
     // 3. Unknown total_size=None with full coverage -> exact slices on both paths (#1677).
     let unknown_full_reqs = [
-        TileByteReq { slot: 0, offset: 4, len: 4 },
-        TileByteReq { slot: 1, offset: 10, len: 4 },
+        TileByteReq {
+            slot: 0,
+            offset: 4,
+            len: 4,
+        },
+        TileByteReq {
+            slot: 1,
+            offset: 10,
+            len: 4,
+        },
     ];
     let unknown_ok_store = MockRangeStore {
         resp: RangeResponse {

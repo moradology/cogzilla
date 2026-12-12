@@ -17,7 +17,8 @@
 use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat};
+use cogzilla_kernel::{ColormapName, DemAlgorithm, OutputFormat};
+use cogzilla_tiler::ExprProgram;
 use cogzilla_proj::CrsModel;
 use cogzilla_tiler::{
     CogReader, DatasetReader, MultiCogReader, PointOpts, ReadOpts, RenderPlan,
@@ -161,7 +162,7 @@ async fn assert_dataset_reader_conformance<R: DatasetReader>(reader: &R, label: 
     let win_h = 8usize;
     let geobox = GeoBox::from_bbox(
         info.bounds_wgs84,
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         win_w as u32,
         win_h as u32,
     )
@@ -246,7 +247,7 @@ async fn assert_dataset_reader_conformance<R: DatasetReader>(reader: &R, label: 
     //     or is refused with NotImplemented, never another error.
     let aff = geobox.affine;
     let rotated = GeoBox::new(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         cogzilla_tms::Affine2D { a: 0.0, b: aff.a, c: aff.c, d: aff.e, e: 0.0, f: aff.f },
         geobox.height,
         geobox.width,
@@ -717,8 +718,8 @@ async fn cog_zarr_wave2_reader_parity() {
         assert_eq!((info.width, info.height, info.band_count), (4, 4, 1));
         assert_eq!(info.sample_type, SampleType::Float32);
         assert_eq!(info.bounds_wgs84, BOUNDS);
-        assert_eq!(info.crs, Some(CrsModel::Geographic));
-        let window = GeoBox::from_bbox(BOUNDS, CrsModel::Geographic, 4, 4).unwrap();
+        assert_eq!(info.crs, Some(CrsModel::WGS84));
+        let window = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 4, 4).unwrap();
         let samples = reader.read(&window, &ReadOpts::default()).await.unwrap();
         assert_eq!(samples.band_to_f32(0).unwrap(), values);
         let plan = RenderPlan::new(
@@ -836,7 +837,7 @@ impl DatasetReader for SyntheticCustomReader {
             sample_type: cogzilla_tiler::SampleType::Float32,
             nodata: None,
             band_descriptions: vec!["synthetic".into()],
-            crs: Some(CrsModel::Geographic),
+            crs: Some(CrsModel::WGS84),
             native_affine: None,
         }
     }
@@ -896,7 +897,7 @@ impl DatasetReader for SyntheticCustomReader {
         &self,
         opts: &DatasetStatsOpts,
     ) -> Result<cogzilla_tiler::DatasetStatistics, TilerError> {
-        let geobox = GeoBox::from_bbox(self.bounds, CrsModel::Geographic, 8, 8)?;
+        let geobox = GeoBox::from_bbox(self.bounds, CrsModel::WGS84, 8, 8)?;
         let buf = self.read(&geobox, &ReadOpts::default()).await?;
         let plane = buf.band_to_f32(0).unwrap();
         let stats = cogzilla_zonal::compute_f32_band_stats_typed(&plane, "synthetic", &opts.stats);
@@ -963,7 +964,7 @@ async fn custom_dataset_reader_conformance_and_hooks() {
     for (i, entry) in lut.iter_mut().enumerate() {
         *entry = [i as u8, 255 - i as u8, 128, 255];
     }
-    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::Geographic, 8, 8).unwrap();
+    let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap();
 
     let mut params = serde_json::Map::new();
     params.insert("gain".into(), serde_json::json!(2.0));

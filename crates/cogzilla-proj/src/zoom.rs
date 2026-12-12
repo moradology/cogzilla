@@ -1,140 +1,15 @@
-//! TMS zoom-level and raster edge-bounds helpers shared by `crs` and `rpc`.
+//! TMS zoom-level estimation (`CrsModel` / `RpcModel` extension traits) on top of `pure-proj`.
+
+use cogzilla_raster::Affine2D;
+use crate::edge_bounds::{EdgeBoundsAcc, walk_edge_bounds};
+use pure_proj::sensor::RpcModel;
+use pure_proj::tiles::{ORIGIN_SHIFT, lonlat_deg_to_mercator};
+use pure_proj::CrsModel;
 
 pub(crate) const CELL0_MERC: f64 = 156_543.033_928_040_97;
 pub(crate) const MAX_Z_MERC: u8 = 24;
 pub(crate) const CELL0_CRS84: f64 = 180.0 / 256.0;
 pub(crate) const MAX_Z_CRS84: u8 = 23;
-
-/// Bounding-box accumulator for sampling raster edges and polylines in a target CRS.
-///
-/// Tracks the accumulated `[min_x, min_y, max_x, max_y]` extent, whether every sampled
-/// point projected to finite coordinates (`all_ok`), and whether consecutive finite samples
-/// along any edge jumped by more than `jump_threshold` in `x` (`crosses_seam`, e.g. `180.0`
-/// for geographic degrees or `ORIGIN_SHIFT` for Web Mercator metres).
-#[derive(Debug, Clone, Copy)]
-pub struct EdgeBoundsAcc {
-    pub min_x: f64,
-    pub min_y: f64,
-    pub max_x: f64,
-    pub max_y: f64,
-    pub all_ok: bool,
-    pub crosses_seam: bool,
-    jump_threshold: f64,
-}
-
-impl EdgeBoundsAcc {
-    #[inline]
-    pub fn new(jump_threshold: f64) -> Self {
-        Self {
-            min_x: f64::INFINITY,
-            min_y: f64::INFINITY,
-            max_x: f64::NEG_INFINITY,
-            max_y: f64::NEG_INFINITY,
-            all_ok: true,
-            crosses_seam: false,
-            jump_threshold,
-        }
-    }
-
-    #[inline]
-    pub fn is_valid(&self) -> bool {
-        self.min_x.is_finite()
-            && self.min_y.is_finite()
-            && self.max_x.is_finite()
-            && self.max_y.is_finite()
-    }
-
-    #[inline]
-    pub fn bounds(&self) -> [f64; 4] {
-        [self.min_x, self.min_y, self.max_x, self.max_y]
-    }
-
-    /// Accumulate a single projected point without seam-jump tracking.
-    #[inline]
-    pub fn push_point(&mut self, pt: Option<(f64, f64)>) {
-        if let Some((x, y)) = pt
-            && x.is_finite()
-            && y.is_finite()
-        {
-            self.min_x = self.min_x.min(x);
-            self.max_x = self.max_x.max(x);
-            self.min_y = self.min_y.min(y);
-            self.max_y = self.max_y.max(y);
-        } else {
-            self.all_ok = false;
-        }
-    }
-
-    /// Walk a sequence of `(col, row)` points, resetting seam-jump tracking at the start of the
-    /// sequence and flagging `crosses_seam` whenever consecutive finite `x` samples jump by more
-    /// than `jump_threshold`.
-    #[inline]
-    pub fn walk_polyline<I, F>(&mut self, pts: I, mut project: F)
-    where
-        I: IntoIterator<Item = (f64, f64)>,
-        F: FnMut(f64, f64) -> Option<(f64, f64)>,
-    {
-        let mut prev_x: Option<f64> = None;
-        for (col, row) in pts {
-            if let Some((x, y)) = project(col, row)
-                && x.is_finite()
-                && y.is_finite()
-            {
-                if let Some(px) = prev_x
-                    && (x - px).abs() > self.jump_threshold
-                {
-                    self.crosses_seam = true;
-                }
-                prev_x = Some(x);
-                self.min_x = self.min_x.min(x);
-                self.max_x = self.max_x.max(x);
-                self.min_y = self.min_y.min(y);
-                self.max_y = self.max_y.max(y);
-            } else {
-                self.all_ok = false;
-            }
-        }
-    }
-
-    /// Walk all four edges of `[0..width] × [0..height]` with `steps` segments per edge.
-    pub fn walk_edges<F>(&mut self, width: f64, height: f64, steps: usize, mut project: F)
-    where
-        F: FnMut(f64, f64) -> Option<(f64, f64)>,
-    {
-        let denom = steps.max(1) as f64;
-        for edge in 0..4 {
-            self.walk_polyline(
-                (0..=steps).map(|i| {
-                    let t = (i as f64) / denom;
-                    match edge {
-                        0 => (t * width, 0.0),
-                        1 => (t * width, height),
-                        2 => (0.0, t * height),
-                        _ => (width, t * height),
-                    }
-                }),
-                &mut project,
-            );
-        }
-    }
-}
-
-/// Walk all four edges of a `[0..width] × [0..height]` raster with `steps` segments per edge,
-/// projecting each sample via `project` and flagging `x` jumps exceeding `jump_threshold`.
-pub fn walk_edge_bounds<F>(
-    width: f64,
-    height: f64,
-    steps: usize,
-    jump_threshold: f64,
-    project: F,
-) -> EdgeBoundsAcc
-where
-    F: FnMut(f64, f64) -> Option<(f64, f64)>,
-{
-    let mut acc = EdgeBoundsAcc::new(jump_threshold);
-    acc.walk_edges(width, height, steps, project);
-    acc
-}
 
 /// Compute `(res, warp_w, warp_h)` from an edge-walk accumulator and diagonal corners `(ul, lr)`.
 /// Returns `None` if edge sampling failed, crossed a seam, or produced a degenerate diagonal.
@@ -208,6 +83,301 @@ pub(crate) fn zoom_for_res(res: f64, cell0: f64, max_z: u8) -> u8 {
         zoom -= 1;
     }
     zoom
+}
+
+/// TiTiler-compatible TMS zoom-range estimation for [`CrsModel`].
+pub trait CrsZoomExt {
+    /// Estimate TiTiler-compatible `(minzoom, maxzoom)` in `WebMercatorQuad` for a raster,
+    /// matching `rio-tiler`'s `SpatialMixin` (`GDALSuggestedWarpOutput2` diagonal resolution,
+    /// `get_maximum_overview_level(..., minsize=256)`, and `morecantile.zoom_for_res("auto")`).
+    fn web_mercator_zoom_range(
+        &self,
+        pixel_to_crs: &Affine2D,
+        width: u32,
+        height: u32,
+        overview_factor: f64,
+    ) -> (u8, u8);
+
+    /// Estimate TiTiler-compatible `(minzoom, maxzoom)` for OGC `WorldCRS84Quad`
+    /// (`cellSize(z=0) = 180° / 256 = 0.703125°`, `maxzoom = 23`), matching `rio-tiler`
+    /// and `morecantile.zoom_for_res("auto")` while guarding polar `1/cos(lat)` singularities.
+    fn world_crs84_zoom_range(
+        &self,
+        pixel_to_crs: &Affine2D,
+        width: u32,
+        height: u32,
+        overview_factor: f64,
+    ) -> (u8, u8);
+}
+
+impl CrsZoomExt for CrsModel {
+    fn web_mercator_zoom_range(
+        &self,
+        pixel_to_crs: &Affine2D,
+        width: u32,
+        height: u32,
+        _overview_factor: f64,
+    ) -> (u8, u8) {
+        tms_zoom_range(self, pixel_to_crs, width, height, ZoomTms::WebMercator)
+    }
+
+    fn world_crs84_zoom_range(
+        &self,
+        pixel_to_crs: &Affine2D,
+        width: u32,
+        height: u32,
+        _overview_factor: f64,
+    ) -> (u8, u8) {
+        tms_zoom_range(self, pixel_to_crs, width, height, ZoomTms::WorldCrs84)
+    }
+}
+
+fn tms_zoom_range(
+crs: &CrsModel,
+    pixel_to_crs: &Affine2D,
+    width: u32,
+    height: u32,
+    tms: ZoomTms,
+) -> (u8, u8) {
+    let wf = (width.max(1)) as f64;
+    let hf = (height.max(1)) as f64;
+    let (cell0, max_z, half_world, native_min_res, warped_min_res, is_native) = match tms {
+        ZoomTms::WebMercator => (
+            CELL0_MERC,
+            MAX_Z_MERC,
+            ORIGIN_SHIFT,
+            1e-6,
+            1e-3,
+            *crs == CrsModel::WEB_MERCATOR,
+        ),
+        ZoomTms::WorldCrs84 => (
+            CELL0_CRS84,
+            MAX_Z_CRS84,
+            180.0,
+            1e-8,
+            1e-8,
+            crs.is_wgs84_degrees(),
+        ),
+    };
+
+    let (res, warp_w, warp_h) = if is_native {
+        let dx = pixel_to_crs.a.hypot(pixel_to_crs.d);
+        let dy = pixel_to_crs.b.hypot(pixel_to_crs.e);
+        (dx.max(dy).max(native_min_res), wf, hf)
+    } else {
+        let project = |col: f64, row: f64| -> Option<(f64, f64)> {
+            let (sx, sy) = pixel_to_crs.forward(col, row);
+            let (lon, lat) = crs.to_lonlat_deg(sx, sy);
+            if !lon.is_finite() || !lat.is_finite() {
+                return None;
+            }
+            let (tx, ty) = match tms {
+                ZoomTms::WebMercator => lonlat_deg_to_mercator(lon, lat),
+                ZoomTms::WorldCrs84 => (lon, lat),
+            };
+            (tx.is_finite() && ty.is_finite()).then_some((tx, ty))
+        };
+
+        let mut acc = walk_edge_bounds(wf, hf, 20, half_world, project);
+        let ul = project(0.0, 0.0);
+        let lr = project(wf, hf);
+
+        // Near poles (>80°) in WorldCRS84, fall back to cos(lat)-scaled local Jacobian
+        // to avoid the 1/cos(lat) longitude blow-up.
+        let lat_ok = tms != ZoomTms::WorldCrs84
+            || (acc.is_valid() && acc.min_y.abs().max(acc.max_y.abs()) < 80.0);
+
+        if lat_ok
+            && let Some(diag) =
+                warped_diagonal_res(&acc, ul, lr, wf, hf, warped_min_res)
+        {
+            diag
+        } else {
+            // For WebMercator, check if a pole lies inside the raster (e.g. Antarctic
+            // EPSG:3031 or Arctic UPS) and match GDAL's warped-extent diagonal resolution.
+            let mut pole_res = None;
+            if tms == ZoomTms::WebMercator {
+                let (north, south) = crs.poles_inside_raster(pixel_to_crs, wf, hf, false);
+                if north || south {
+                    acc.min_x = -ORIGIN_SHIFT;
+                    acc.max_x = ORIGIN_SHIFT;
+                    if north {
+                        acc.max_y = ORIGIN_SHIFT;
+                    }
+                    if south {
+                        acc.min_y = -ORIGIN_SHIFT;
+                    }
+                    if acc.is_valid() {
+                        let span_x = (acc.max_x - acc.min_x).max(1.0);
+                        let span_y = (acc.max_y - acc.min_y).max(1.0);
+                        let res = span_x.hypot(span_y) / wf.hypot(hf);
+                        let ww = (span_x / res + 0.5).floor().max(1.0);
+                        let wh = (span_y / res + 0.5).floor().max(1.0);
+                        pole_res = Some((res, ww, wh));
+                    }
+                }
+            }
+
+            if let Some(pr) = pole_res {
+                pr
+            } else {
+                // Safe fallback for antimeridian-crossing / polar CRS84 / partially
+                // out-of-domain rasters: local 1-pixel Jacobian at the raster center.
+                let cx = wf * 0.5;
+                let cy = hf * 0.5;
+                let step_px = (wf.min(hf) * 0.01).clamp(1.0, 64.0);
+                let px_res = if let (Some((x0, y0)), Some((xx, yx)), Some((xy, yy))) = (
+                    project(cx, cy),
+                    project(cx + step_px, cy),
+                    project(cx, cy + step_px),
+                ) {
+                    let wrap_dx = |d: f64| -> f64 {
+                        if d > half_world {
+                            d - 2.0 * half_world
+                        } else if d < -half_world {
+                            d + 2.0 * half_world
+                        } else {
+                            d
+                        }
+                    };
+                    let x_scale = match tms {
+                        ZoomTms::WebMercator => 1.0,
+                        ZoomTms::WorldCrs84 => y0.to_radians().cos().abs(),
+                    };
+                    let dx = (wrap_dx(xx - x0) * x_scale).hypot(yx - y0) / step_px;
+                    let dy = (wrap_dx(xy - x0) * x_scale).hypot(yy - y0) / step_px;
+                    let local = dx.max(dy);
+                    if local.is_finite() && local > warped_min_res {
+                        local
+                    } else {
+                        bounds_fallback_res(crs, BoundsFallbackParams {
+                            pixel_to_crs,
+                            width,
+                            height,
+                            wf,
+                            hf,
+                            tms,
+                            x_scale,
+                        })
+                    }
+                } else {
+                    bounds_fallback_res(crs, BoundsFallbackParams {
+                        pixel_to_crs,
+                        width,
+                        height,
+                        wf,
+                        hf,
+                        tms,
+                        x_scale: 1.0,
+                    })
+                };
+                (px_res, wf, hf)
+            }
+        }
+    };
+
+    zoom_range_from_res(res, warp_w, warp_h, cell0, max_z)
+}
+
+fn bounds_fallback_res(crs: &CrsModel, p: BoundsFallbackParams<'_>) -> f64 {
+    let [w, s, e, n] = crs
+        .wgs84_bounds_affine(p.pixel_to_crs, p.width, p.height)
+        .to_unwrapped_bounds()
+        .to_array();
+    let (span_x, span_y, floor) = match p.tms {
+        ZoomTms::WebMercator => {
+            let (a0, b0) = lonlat_deg_to_mercator(w, s);
+            let (a1, b1) = lonlat_deg_to_mercator(e, n);
+            ((a1 - a0).abs(), (b1 - b0).abs(), 1.0)
+        }
+        ZoomTms::WorldCrs84 => ((e - w).abs() * p.x_scale, (n - s).abs(), 1e-6),
+    };
+    span_x.max(span_y).max(floor) / p.wf.max(p.hf)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BoundsFallbackParams<'a> {
+    pixel_to_crs: &'a Affine2D,
+    width: u32,
+    height: u32,
+    wf: f64,
+    hf: f64,
+    tms: ZoomTms,
+    x_scale: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZoomTms {
+    WebMercator,
+    WorldCrs84,
+}
+
+/// TiTiler-compatible TMS zoom-range estimation for [`RpcModel`].
+pub trait RpcZoomExt {
+    /// Estimate TiTiler-compatible `(minzoom, maxzoom)` in `WebMercatorQuad` for this RPC dataset.
+    fn web_mercator_zoom_range(&self, width: u32, height: u32, height_m: f64) -> (u8, u8);
+    /// Estimate TiTiler-compatible `(minzoom, maxzoom)` in `WorldCRS84Quad` for this RPC dataset.
+    fn world_crs84_zoom_range(&self, width: u32, height: u32, height_m: f64) -> (u8, u8);
+}
+
+impl RpcZoomExt for RpcModel {
+    /// Estimate TiTiler-compatible `(minzoom, maxzoom)` in `WebMercatorQuad` for this RPC dataset.
+    fn web_mercator_zoom_range(&self, width: u32, height: u32, height_m: f64) -> (u8, u8) {
+        let wf = (width.max(1)) as f64;
+        let hf = (height.max(1)) as f64;
+
+        let to_merc = |col_c: f64, row_c: f64| -> Option<(f64, f64)> {
+            let (s, l) = self.corner_to_rpc_samp_line(col_c, row_c);
+            let (lon, lat) = self.inverse_pixel_h(s, l, height_m);
+            if !lon.is_finite() || !lat.is_finite() {
+                return None;
+            }
+            let (mx, my) = lonlat_deg_to_mercator(lon, lat);
+            (mx.is_finite() && my.is_finite()).then_some((mx, my))
+        };
+
+        let acc = walk_edge_bounds(wf, hf, 16, ORIGIN_SHIFT, to_merc);
+        let (res, warp_w, warp_h) = warped_diagonal_res(
+            &acc,
+            to_merc(0.0, 0.0),
+            to_merc(wf, hf),
+            wf,
+            hf,
+            1e-3,
+        )
+        .unwrap_or_else(|| {
+            let (rx_deg, ry_deg) = self.deg_per_px_at_height(height_m).unwrap_or_else(|| {
+                let [w, s, e, n] = self
+                    .wgs84_bounds(width, height, height_m)
+                    .to_unwrapped_bounds()
+                    .to_array();
+                ((e - w) / wf, (n - s) / hf)
+            });
+            let lat_rad = self.coeffs().lat_off.clamp(-85.0, 85.0).to_radians();
+            let meters_per_deg = (ORIGIN_SHIFT / 180.0) / lat_rad.cos().max(0.05);
+            let res = (rx_deg.max(ry_deg) * meters_per_deg).max(1e-3);
+            (res, wf, hf)
+        });
+
+        zoom_range_from_res(res, warp_w, warp_h, CELL0_MERC, MAX_Z_MERC)
+    }
+
+    /// Estimate TiTiler-compatible `(minzoom, maxzoom)` in `WorldCRS84Quad` for this RPC dataset.
+    fn world_crs84_zoom_range(&self, width: u32, height: u32, height_m: f64) -> (u8, u8) {
+        let wf = (width.max(1)) as f64;
+        let hf = (height.max(1)) as f64;
+        let [w, s, e, n] = self
+            .wgs84_bounds(width, height, height_m)
+            .to_unwrapped_bounds()
+            .to_array();
+        let (rx_deg, ry_deg) = self
+            .deg_per_px_at_height(height_m)
+            .unwrap_or(((e - w) / wf, (n - s) / hf));
+        let res = rx_deg.max(ry_deg).max(1e-8);
+        let ww = ((e - w) / res + 0.5).floor().max(1.0).min(wf * 4.0);
+        let wh = ((n - s) / res + 0.5).floor().max(1.0).min(hf * 4.0);
+        zoom_range_from_res(res, ww, wh, CELL0_CRS84, MAX_Z_CRS84)
+    }
 }
 
 #[cfg(test)]

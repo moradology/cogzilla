@@ -476,7 +476,7 @@ async fn temporal_change_retains_uint32_low_bit_and_ignores_physical_alpha() {
         make_window("2024-03", Selection::LastBandHigh)];
     let urls = [vec!["mem://t1".into()], vec!["mem://t2".into()], vec!["mem://gray1".into(), "mem://gray2".into()]];
     let comp = composite_temporal_windows_raster(&ctx, &make_default_opts("t2_b1-t1_b1;t3_b1"), &windows,
-        &urls, bbox, &CrsModel::Geographic, 1, 1, None, || TilerError::Empty,
+        &urls, bbox, &CrsModel::WGS84, 1, 1, None, || TilerError::Empty,
         |_| ResampleMode::Nearest, |_, _| {}).await.unwrap();
     assert_eq!(comp.selected.values, [1.0, 20.0]);
 
@@ -509,7 +509,7 @@ async fn composite_temporal_windows_raster_two_window_diff_and_multipart_expr() 
         &windows,
         &window_urls,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -547,7 +547,7 @@ async fn bitemporal_evaluation_peak_and_retry() {
     let opts = make_default_opts("t1_b1;t2_b1;t2_b1-t1_b1");
     let run = async |ctx: &TilerContext<_>| {
         composite_temporal_windows_raster(
-            ctx, &opts, &windows, &urls, bbox, &CrsModel::Geographic, 4, 4, None,
+            ctx, &opts, &windows, &urls, bbox, &CrsModel::WGS84, 4, 4, None,
             || TilerError::Empty, |_| ResampleMode::Nearest, |_, _| {},
         ).await
     };
@@ -609,7 +609,7 @@ async fn composite_temporal_windows_raster_mean_and_quality_high_selection() {
         &windows,
         &window_urls,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -648,7 +648,7 @@ async fn composite_temporal_windows_raster_union_mode_fills_empty_window_with_na
         &windows,
         &window_urls,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -689,7 +689,7 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
         &windows_first,
         &urls,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -710,7 +710,7 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
         &windows_first,
         &urls,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -734,7 +734,7 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
         &windows_last,
         &urls,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -759,7 +759,7 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
         &windows_med,
         &urls,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -782,7 +782,7 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
         &windows_first,
         &urls_with_missing,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,
@@ -806,7 +806,7 @@ async fn composite_temporal_windows_raster_validation_and_error_handling() {
         &windows_first,
         &urls_all_missing,
         bbox,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         4,
         4,
         None,

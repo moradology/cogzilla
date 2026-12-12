@@ -58,7 +58,10 @@ fn remove_if_respects_predicate() {
     assert_eq!(map.remove_if("keep", |_, v| *v == 99), None);
     assert!(map.contains_key("keep"));
 
-    assert_eq!(map.remove_if("drop", |k, v| *k == "drop" && *v == 2), Some(("drop", 2)));
+    assert_eq!(
+        map.remove_if("drop", |k, v| *k == "drop" && *v == 2),
+        Some(("drop", 2))
+    );
     assert!(!map.contains_key("drop"));
     assert_eq!(map.len(), 1);
 }
@@ -88,11 +91,7 @@ fn entry_helpers_invoke_closures_only_when_needed() {
         || (100, "inserted"),
     );
     assert_eq!(vacant_res, "inserted");
-    let occ_res = map.acquire_or_insert(
-        "b",
-        |v| *v + 1,
-        || panic!("should not be vacant"),
-    );
+    let occ_res = map.acquire_or_insert("b", |v| *v + 1, || panic!("should not be vacant"));
     assert_eq!(occ_res, 101);
 
     // entry_or_insert_with

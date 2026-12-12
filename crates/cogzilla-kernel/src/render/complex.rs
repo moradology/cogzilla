@@ -6,15 +6,14 @@
 //! decibels so `±π` branch cuts never interpolate to false `0.0` fringes.
 
 use bytes::Bytes;
-pub use cogzilla_raster::ComplexMode;
 use cogzilla_proj::CoordPlan;
+pub use cogzilla_raster::ComplexMode;
 
 use crate::source::BandSource;
 
 use super::{
-    ResampleMode, SingleBandStyle, coord_plan_scale, ResampleFloat,
-    empty_tile_bytes, nearest_index, for_each_pixel_in_row, kernel_widens,
-    render_plane_single,
+    ResampleFloat, ResampleMode, SingleBandStyle, coord_plan_scale, empty_tile_bytes,
+    for_each_pixel_in_row, kernel_widens, nearest_index, render_plane_single,
 };
 
 /// Project a single interpolated `(re, im)` pair to the requested scalar [`ComplexMode`].
@@ -181,7 +180,11 @@ fn sample_pair_f64(
         ResampleMode::Average | ResampleMode::Mode | ResampleMode::Rms | ResampleMode::Sum => {
             return eval_footprint_pair(src, u, v, scale_x, scale_y, mode);
         }
-        ResampleMode::Min | ResampleMode::Max | ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3 => {
+        ResampleMode::Min
+        | ResampleMode::Max
+        | ResampleMode::Med
+        | ResampleMode::Q1
+        | ResampleMode::Q3 => {
             return (f64::NAN, f64::NAN);
         }
         ResampleMode::Nearest if src.contains_sample(u, v) => {
@@ -197,7 +200,10 @@ fn sample_pair_f64(
         return (f64::NAN, f64::NAN);
     }
     let (sx, sy) = if widened {
-        (f64::from(scale_x.abs().max(1.0)), f64::from(scale_y.abs().max(1.0)))
+        (
+            f64::from(scale_x.abs().max(1.0)),
+            f64::from(scale_y.abs().max(1.0)),
+        )
     } else {
         (1.0, 1.0)
     };
@@ -301,7 +307,10 @@ pub fn sample_complex_f64_general_scaled(
 ) -> f64 {
     // Incoherent multi-look when footprint-averaging intensity/dB over >= 1.25 px footprints.
     if matches!(complex_mode, ComplexMode::Intensity | ComplexMode::Db)
-        && matches!(mode, ResampleMode::Average | ResampleMode::Rms | ResampleMode::Sum)
+        && matches!(
+            mode,
+            ResampleMode::Average | ResampleMode::Rms | ResampleMode::Sum
+        )
         && (scale_x.abs() > 1.25 || scale_y.abs() > 1.25)
     {
         let mut spow = 0.0f64;
@@ -311,7 +320,11 @@ pub fn sample_complex_f64_general_scaled(
         if wsum <= 1e-12 {
             return f64::NAN;
         }
-        let p = if matches!(mode, ResampleMode::Sum) { spow } else { spow / wsum };
+        let p = if matches!(mode, ResampleMode::Sum) {
+            spow
+        } else {
+            spow / wsum
+        };
         return if matches!(complex_mode, ComplexMode::Db) {
             if p > 0.0 { 10.0 * p.log10() } else { f64::NAN }
         } else {
@@ -324,7 +337,13 @@ pub fn sample_complex_f64_general_scaled(
 }
 
 /// Separable $O(1)/\text{px}$ box-sum helper over a halo-padded `(out_w + 2*halo) x (out_h + 2*halo)` plane.
-fn box_sum_halo(src: &[f64], out_w: usize, out_h: usize, halo: usize, h_sum: &mut [f64]) -> Vec<f64> {
+fn box_sum_halo(
+    src: &[f64],
+    out_w: usize,
+    out_h: usize,
+    halo: usize,
+    h_sum: &mut [f64],
+) -> Vec<f64> {
     let pw = out_w + 2 * halo;
     let win = 2 * halo + 1;
     let inter_h = out_h + 2 * halo;
@@ -417,7 +436,8 @@ pub fn eval_coherence_plane(
             out[oi] = if s_p1[oi] <= 0.0 || s_p2[oi] <= 0.0 {
                 0.0
             } else {
-                (s_re[oi].hypot(s_im[oi]) / (s_p1[oi].sqrt() * s_p2[oi].sqrt())).clamp(0.0, 1.0) as f32
+                (s_re[oi].hypot(s_im[oi]) / (s_p1[oi].sqrt() * s_p2[oi].sqrt())).clamp(0.0, 1.0)
+                    as f32
             };
         }
     }
@@ -441,14 +461,7 @@ pub fn render_complex_tile<const N: usize>(
         super::OutputFormat::RawF64 | super::OutputFormat::NpyF64 | super::OutputFormat::Npy
     ) {
         return super::rgb::encode_sampled_planes(plan, style.format, |_, _, u, v| {
-            [sample_complex_f64_general_scaled(src, u, v, sx, sy, style.resample, complex_mode)]
-        });
-    }
-    let mut plane = vec![f32::NAN; N * N];
-    for py in 0..N {
-        let row_off = py * N;
-        for_each_pixel_in_row(plan, py, |px, u, v| {
-            plane[row_off + px] = sample_complex_general_scaled(
+            [sample_complex_f64_general_scaled(
                 src,
                 u,
                 v,
@@ -456,7 +469,15 @@ pub fn render_complex_tile<const N: usize>(
                 sy,
                 style.resample,
                 complex_mode,
-            );
+            )]
+        });
+    }
+    let mut plane = vec![f32::NAN; N * N];
+    for py in 0..N {
+        let row_off = py * N;
+        for_each_pixel_in_row(plan, py, |px, u, v| {
+            plane[row_off + px] =
+                sample_complex_general_scaled(src, u, v, sx, sy, style.resample, complex_mode);
         });
     }
     render_plane_single::<N>(&plane, style)
@@ -495,11 +516,19 @@ pub fn render_complex_coherence_tile<const N: usize>(
     for oy in 0..pad {
         let py = (oy as isize - halo as isize).clamp(0, N as isize - 1) as usize;
         let dy = (oy as isize - halo as isize) - py as isize;
-        let py_nb = if dy < 0 { 1.min(N - 1) } else { N.saturating_sub(2) };
+        let py_nb = if dy < 0 {
+            1.min(N - 1)
+        } else {
+            N.saturating_sub(2)
+        };
         for ox in 0..pad {
             let px = (ox as isize - halo as isize).clamp(0, N as isize - 1) as usize;
             let dx = (ox as isize - halo as isize) - px as isize;
-            let px_nb = if dx < 0 { 1.min(N - 1) } else { N.saturating_sub(2) };
+            let px_nb = if dx < 0 {
+                1.min(N - 1)
+            } else {
+                N.saturating_sub(2)
+            };
             let extrapolate = |rows: &[[f32; N]]| {
                 let edge = rows[py][px];
                 let mut value = edge;
@@ -527,7 +556,9 @@ pub fn render_complex_coherence_tile<const N: usize>(
         style.format,
         super::OutputFormat::RawF64 | super::OutputFormat::NpyF64 | super::OutputFormat::Npy
     ) {
-        return super::rgb::encode_sampled_planes(plan, style.format, |x, y, _, _| [plane[y * N + x]]);
+        return super::rgb::encode_sampled_planes(plan, style.format, |x, y, _, _| {
+            [plane[y * N + x]]
+        });
     }
     render_plane_single::<N>(&plane, style)
 }

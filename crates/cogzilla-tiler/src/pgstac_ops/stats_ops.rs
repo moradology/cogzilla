@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
-use cogzilla_kernel::point_expr::{Kind, Program};
+use cogzilla_kernel::point_expr::{Kind, NumexprProgram as Program};
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{SampleType};
@@ -135,7 +135,7 @@ fn eval_program_into(
             }
             for (part, band) in dst.iter_mut().enumerate() {
                 if band[i].is_nan() {
-                    let v = program.eval(part, &pixel);
+                    let v = crate::shims::point_eval(program, part, &pixel);
                     if v.is_finite() {
                         band[i] = if single {
                             f64::from(cogzilla_kernel::band_math_nan_to_num(v as f32))
@@ -277,8 +277,8 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 (width, height, bounds) = (size.0, size.1, own_bounds);
             }
             let resample = match crs {
-                CrsModel::Geographic if !mercator => params.resampling,
-                CrsModel::Epsg3857 if mercator => params.resampling,
+                CrsModel::WGS84 if !mercator => params.resampling,
+                CrsModel::WEB_MERCATOR if mercator => params.resampling,
                 _ => params.reproject,
             };
             let all = usize::from(cog.index.full_res().samples_per_pixel);
@@ -348,8 +348,8 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             let input_bands = planes.len();
             let (program, descriptions) = match params.expression {
                 Some(expression) => {
-                    let parsed = Program::parse(expression, input_bands).map_err(TilerError::BadRequest)?;
-                    let described = parsed.describe(&names);
+                    let parsed = Program::parse(expression, input_bands).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+                    let described = cogzilla_kernel::point_expr::describe(&parsed, &names);
                     (Some(parsed), described)
                 }
                 None => (None, names),
@@ -616,8 +616,8 @@ pub async fn resolve_empty_stats_descriptions<S: CogBlockStore>(
             continue;
         }
         let mut descs = if let Some(expr) = expression {
-            let parsed = Program::parse(expr, names.len()).map_err(TilerError::BadRequest)?;
-            parsed.describe(&names)
+            let parsed = Program::parse(expr, names.len()).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+            cogzilla_kernel::point_expr::describe(&parsed, &names)
         } else {
             names
         };

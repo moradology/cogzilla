@@ -12,8 +12,8 @@ async fn extensionless_mosaic_tile_selects_format_from_coverage() {
     let search = SearchRecord { hash: "auto".into(), search: json!({}), where_clause: None,
         orderby: None, lastused: None, usecount: None, metadata: json!({}) };
     let engine = Arc::new(TileEngine::new(1 << 20));
-    let coord = TileCoord { z: 2, x: 1, y: 1 };
-    let (w, s, e, n) = tile_bounds_3857(coord);
+    let coord = TileCoord::new(2, 1, 1);
+    let [w, s, e, n] = tile_bounds_3857(coord).to_array();
     for (bands, east, mime, signature) in [
         (1, e + (e - w), "image/jpeg", &[0xff, 0xd8][..]),
         (3, (w + e) / 2.0, "image/png", &b"\x89PNG"[..]),
@@ -48,10 +48,10 @@ async fn neighboring_first_tiles_use_declared_or_inferred_dtype_without_opening_
     use serde_json::json;
     use std::sync::Mutex;
 
-    let left = TileCoord { z: 2, x: 1, y: 1 };
+    let left = TileCoord::new(2, 1, 1);
     let right = TileCoord { x: 2, ..left };
-    let (w, s, _, n) = tile_bounds_3857(left);
-    let (_, _, e, _) = tile_bounds_3857(right);
+    let [w, s, _, n] = tile_bounds_3857(left).to_array();
+    let [_, _, e, _] = tile_bounds_3857(right).to_array();
     let fixture = GeoTiffBuilder::new(32, 16).epsg(3857).bounds([w, s, e, n]);
     let front = fixture.clone().nodata(Some(0.0)).build_typed_f64_fn(
         SampleType::Float32, 1, |_, x, _| if x < 24 { 7.25 } else { 0.0 },
@@ -195,8 +195,8 @@ async fn first_tile_revalidates_only_the_versions_used_to_render_it() {
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::time::Duration;
 
-    let coord = TileCoord { z: 2, x: 1, y: 1 };
-    let (w, s, e, n) = tile_bounds_3857(coord);
+    let coord = TileCoord::new(2, 1, 1);
+    let [w, s, e, n] = tile_bounds_3857(coord).to_array();
     let fixture = GeoTiffBuilder::new(8, 8).epsg(3857).bounds([w, s, e, n]);
     let a = fixture.clone().nodata(Some(0.0)).build_typed_f64_fn(
         SampleType::Uint8, 1, |_, x, _| if x < 4 { 7.0 } else { 0.0 },

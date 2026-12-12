@@ -140,8 +140,16 @@ fn render_f32_array_png_nan_transparency_same_size_and_resized() {
         let (rw, rh, rrgba) = cogzilla_codec::decode_png_rgba(&resized_png).unwrap();
         assert_eq!((rw, rh), (6, 4));
         assert_eq!(rrgba[3], 255, "top-left valid block must be opaque");
-        assert_eq!(rrgba[2 * 4 + 3], 0, "top-middle NaN block must be transparent");
-        assert_eq!(rrgba[4 * 4 + 3], 255, "top-right valid block must be opaque");
+        assert_eq!(
+            rrgba[2 * 4 + 3],
+            0,
+            "top-middle NaN block must be transparent"
+        );
+        assert_eq!(
+            rrgba[4 * 4 + 3],
+            255,
+            "top-right valid block must be opaque"
+        );
     }
 
     // RawRgba also marks NaN transparent.
@@ -168,21 +176,38 @@ fn encode_f32_array_header_alignment_and_error_cases() {
     let npy32 = encode_f32_array(&values, size, ArrayEncoding::NpyF32).unwrap();
     let (shape, data_offset) = f32_npy_shape(&npy32).expect("valid <f4 .npy header");
     assert_eq!(shape, vec![2, 3]);
-    assert_eq!(data_offset % 64, 0, "NPY v1.0 header must be 64-byte aligned");
+    assert_eq!(
+        data_offset % 64,
+        0,
+        "NPY v1.0 header must be 64-byte aligned"
+    );
     assert_eq!(npy32.len(), data_offset + values.len() * 4);
-    assert!(f32::from_le_bytes(npy32[data_offset + 12..data_offset + 16].try_into().unwrap()).is_nan());
+    assert!(
+        f32::from_le_bytes(
+            npy32[data_offset + 12..data_offset + 16]
+                .try_into()
+                .unwrap()
+        )
+        .is_nan()
+    );
 
     let npy64 = encode_f32_array(&values, size, ArrayEncoding::NpyF64).unwrap();
     let payload64 = npy_payload(&npy64, "<f8", 2, 3);
     assert_eq!((npy64.len() - payload64.len()) % 64, 0);
     assert_eq!(payload64.len(), values.len() * 8);
-    assert_eq!(f64::from_le_bytes(payload64[0..8].try_into().unwrap()), -1.5);
+    assert_eq!(
+        f64::from_le_bytes(payload64[0..8].try_into().unwrap()),
+        -1.5
+    );
     assert!(f64::from_le_bytes(payload64[24..32].try_into().unwrap()).is_nan());
 
     // Size mismatch and zero-dimension errors.
     assert!(matches!(
         encode_f32_array(&values[..5], size, ArrayEncoding::RawF32),
-        Err(CodecError::SizeMismatch { expected: 6, got: 5 })
+        Err(CodecError::SizeMismatch {
+            expected: 6,
+            got: 5
+        })
     ));
     assert!(matches!(
         encode_f32_array(&[], Size::new(0, 2), ArrayEncoding::RawF32),

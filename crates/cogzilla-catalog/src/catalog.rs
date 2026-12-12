@@ -42,15 +42,8 @@ pub struct CatalogScene {
 }
 
 /// Canonical raster-first default asset key priority shared across JSON and GeoParquet catalogs.
-pub const DEFAULT_SCENE_ASSET_PRIORITY: &[&str] = &[
-    "visual",
-    "data",
-    "image",
-    "cog",
-    "B04",
-    "red",
-    "tif",
-];
+pub const DEFAULT_SCENE_ASSET_PRIORITY: &[&str] =
+    &["visual", "data", "image", "cog", "B04", "red", "tif"];
 
 #[inline]
 fn is_raster_mime(mime_type: &str) -> bool {
@@ -327,9 +320,7 @@ impl CatalogScene {
         allow_flat_fallback: bool,
     ) -> Option<SceneUris> {
         if requested.is_empty() {
-            return self
-                .primary_href()
-                .map(|h| SceneUris::Single(Arc::from(h)));
+            return self.primary_href().map(|h| SceneUris::Single(Arc::from(h)));
         }
         if allow_flat_fallback && self.assets.len() == 1 && self.assets.contains_key("data") {
             return self
@@ -578,7 +569,10 @@ impl SceneUris {
     /// Convert to owned `Vec<String>` copies (for APIs that require `Vec<String>`).
     #[inline]
     pub fn to_strings(&self) -> Vec<String> {
-        self.as_slice().iter().map(|u| u.as_ref().to_owned()).collect()
+        self.as_slice()
+            .iter()
+            .map(|u| u.as_ref().to_owned())
+            .collect()
     }
 }
 
@@ -701,7 +695,10 @@ pub trait SceneCatalog: Send + Sync {
     }
 
     /// Zero-box async multi-asset, filter-aware query returning [`CatalogScene`] entries.
-    fn lookup_scenes_3857<'a>(&'a self, q: &'a CatalogQuery) -> CatalogLookup<'a, Vec<CatalogScene>> {
+    fn lookup_scenes_3857<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> CatalogLookup<'a, Vec<CatalogScene>> {
         CatalogLookup::pending(self.query_scenes_3857_async(q))
     }
 
@@ -779,7 +776,10 @@ pub trait SceneCatalog: Send + Sync {
             if let Some(limit) = q.scan_limit {
                 uris.truncate(limit);
             }
-            Ok(uris.into_iter().map(CatalogScene::from_single_uri).collect())
+            Ok(uris
+                .into_iter()
+                .map(CatalogScene::from_single_uri)
+                .collect())
         })
     }
 
@@ -860,11 +860,12 @@ pub trait SceneCatalog: Send + Sync {
 /// Convert WGS84 `[min_lon, min_lat, max_lon, max_lat]` (degrees) to EPSG:3857 meters.
 pub fn wgs84_bbox_to_3857(bbox: [f64; 4]) -> [f64; 4] {
     let lon_to_x = |lon: f64| -> f64 {
-        (lon.clamp(-180.0, 180.0).to_radians() * WEB_MERCATOR_R)
-            .clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT)
+        (lon.clamp(-180.0, 180.0).to_radians() * WEB_MERCATOR_R).clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT)
     };
     let lat_to_y = |lat: f64| -> f64 {
-        let clamped = lat.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT).to_radians();
+        let clamped = lat
+            .clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT)
+            .to_radians();
         ((std::f64::consts::FRAC_PI_4 + clamped * 0.5).tan().ln() * WEB_MERCATOR_R)
             .clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT)
     };
@@ -886,7 +887,12 @@ pub fn wgs84_bbox_to_3857(bbox: [f64; 4]) -> [f64; 4] {
     };
     let min_y = lat_to_y(bbox[1]);
     let max_y = lat_to_y(bbox[3]);
-    [min_x.min(max_x), min_y.min(max_y), min_x.max(max_x), min_y.max(max_y)]
+    [
+        min_x.min(max_x),
+        min_y.min(max_y),
+        min_x.max(max_x),
+        min_y.max(max_y),
+    ]
 }
 
 #[inline]
@@ -962,8 +968,7 @@ impl FlatGrid {
     }
 }
 
-static NEXT_CACHE_GENERATION: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static NEXT_CACHE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Allocate a process-wide unique opaque monotonic cache generation (`>= 1`).
 pub(crate) fn next_cache_generation() -> u64 {
@@ -1264,7 +1269,9 @@ impl InMemoryCatalog {
                 continue;
             }
             let scene = if q.assets.is_empty() {
-                Some(CatalogScene::from_single_uri(self.uris[i].as_ref().to_owned()))
+                Some(CatalogScene::from_single_uri(
+                    self.uris[i].as_ref().to_owned(),
+                ))
             } else if let Some(assets) = self.named_assets.get(i).and_then(|a| a.as_ref()) {
                 let mut selected = BTreeMap::new();
                 let mut all_found = true;
@@ -1283,7 +1290,9 @@ impl InMemoryCatalog {
                     assets: selected,
                 })
             } else {
-                Some(CatalogScene::from_single_uri(self.uris[i].as_ref().to_owned()))
+                Some(CatalogScene::from_single_uri(
+                    self.uris[i].as_ref().to_owned(),
+                ))
             };
             if let Some(sc) = scene {
                 out.push(sc);
@@ -1505,7 +1514,9 @@ impl InMemoryCatalog {
     /// `?assets=` without rejecting catalogs whose primary raster URI is valid.
     pub fn retain_allowed_named_assets(&mut self, parent_uri: &str) {
         for map in self.named_assets.iter_mut().flatten() {
-            map.retain(|_, u| cogzilla_io::check_child_uri_allowed(parent_uri, u, "catalog").is_ok());
+            map.retain(|_, u| {
+                cogzilla_io::check_child_uri_allowed(parent_uri, u, "catalog").is_ok()
+            });
         }
     }
 }
@@ -1577,7 +1588,10 @@ impl SceneCatalog for InMemoryCatalog {
         CatalogLookup::ok(out)
     }
 
-    fn lookup_scenes_3857<'a>(&'a self, q: &'a CatalogQuery) -> CatalogLookup<'a, Vec<CatalogScene>> {
+    fn lookup_scenes_3857<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> CatalogLookup<'a, Vec<CatalogScene>> {
         CatalogLookup::ready(self.query_scenes_3857_sync(q))
     }
 
@@ -2170,30 +2184,24 @@ impl MosaicJsonCatalog {
             0.0
         };
         let max_idx = (1i64 << qz) - 1;
-        let x0 = if min_x == max_x
-            && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x)
-        {
+        let x0 = if min_x == max_x && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x) {
             max_idx
         } else {
             (((min_x + eps) + ORIGIN_SHIFT) / tile_span).floor() as i64
         };
-        let x1 = if min_x == max_x
-            && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x)
-        {
+        let x1 = if min_x == max_x && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x) {
             max_idx
         } else {
             (((max_x - eps) + ORIGIN_SHIFT) / tile_span).floor() as i64
         };
         // WebMercator Y increases northwards while XYZ tile y increases southwards.
-        let y0 = if min_y == max_y
-            && (-ORIGIN_SHIFT - 1e-6..=-ORIGIN_SHIFT + 1e-6).contains(&min_y)
+        let y0 = if min_y == max_y && (-ORIGIN_SHIFT - 1e-6..=-ORIGIN_SHIFT + 1e-6).contains(&min_y)
         {
             max_idx
         } else {
             ((ORIGIN_SHIFT - (max_y - eps)) / tile_span).floor() as i64
         };
-        let y1 = if min_y == max_y
-            && (-ORIGIN_SHIFT - 1e-6..=-ORIGIN_SHIFT + 1e-6).contains(&min_y)
+        let y1 = if min_y == max_y && (-ORIGIN_SHIFT - 1e-6..=-ORIGIN_SHIFT + 1e-6).contains(&min_y)
         {
             max_idx
         } else {
@@ -2338,7 +2346,10 @@ impl SceneCatalog for MosaicJsonCatalog {
         CatalogLookup::err(unsupported_datetime_error())
     }
 
-    fn lookup_scenes_3857<'a>(&'a self, q: &'a CatalogQuery) -> CatalogLookup<'a, Vec<CatalogScene>> {
+    fn lookup_scenes_3857<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> CatalogLookup<'a, Vec<CatalogScene>> {
         if let Err(e) = self.validate_query(q) {
             return CatalogLookup::err(e);
         }
@@ -2373,9 +2384,11 @@ impl SceneCatalog for MosaicJsonCatalog {
             Ok(()) => {
                 let [min_x, min_y, max_x, max_y] = q.bbox_3857;
                 let limit = q.scan_limit.unwrap_or(usize::MAX);
-                Ok(self.query_uris_into(min_x, min_y, max_x, max_y, limit, |u| {
-                    CatalogScene::from_single_uri(u.as_ref().to_owned())
-                }))
+                Ok(
+                    self.query_uris_into(min_x, min_y, max_x, max_y, limit, |u| {
+                        CatalogScene::from_single_uri(u.as_ref().to_owned())
+                    }),
+                )
             }
             Err(e) => Err(e),
         };
@@ -2383,7 +2396,10 @@ impl SceneCatalog for MosaicJsonCatalog {
     }
 
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {
-        if self.bounds.iter().all(|v| v.is_finite()) && self.bounds[0] < self.bounds[2] && self.bounds[1] < self.bounds[3] {
+        if self.bounds.iter().all(|v| v.is_finite())
+            && self.bounds[0] < self.bounds[2]
+            && self.bounds[1] < self.bounds[3]
+        {
             Some(self.bounds)
         } else {
             None

@@ -2,18 +2,18 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
 
-use cogzilla_io::ByteStore;
-use cogzilla_parquet::SpatialBoundEvidence;
 use crate::coverage::{
     Coverage, Polygon, SampleGrid, WkbDecodeError, decode_wkb_with_edges, walk_catalog_wkb,
 };
+use cogzilla_io::ByteStore;
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use parqour::geoparquet::SpatialBoundEvidence;
 
 use crate::CatalogError;
 use crate::catalog::{CatalogQuery, CatalogScene};
 use crate::cql2::{
-    ColumnStatSummary, Cql2Filter, PropertyBound, PruneDecision, RowValue,
-    scale_ts_to_ns, summary_from_parquet_stats,
+    ColumnStatSummary, Cql2Filter, PropertyBound, PruneDecision, RowValue, scale_ts_to_ns,
+    summary_from_parquet_stats,
 };
 use crate::datetime::{DatetimeRange, NS_PER_DAY, format_utc_ns_rfc3339};
 
@@ -205,14 +205,16 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
         )));
     }
     let id_leaf = part.id_leaf.or_else(|| {
-        part.meta
+        part.meta()
             .leaf_by_path(&["href"])
-            .or_else(|| part.meta.leaf_by_path(&["patch_id"]))
-            .map(|l| l.leaf_index)
+            .or_else(|| part.meta().leaf_by_path(&["patch_id"]))
+            .map(|l| l.leaf_index())
     });
-    let dt_leaf = part
-        .datetime_leaf
-        .or_else(|| part.meta.leaf_by_path(&["timestamp"]).map(|l| l.leaf_index));
+    let dt_leaf = part.datetime_leaf.or_else(|| {
+        part.meta()
+            .leaf_by_path(&["timestamp"])
+            .map(|l| l.leaf_index())
+    });
 
     let resolve_prop = |prop: &str| -> Option<usize> {
         part.prop_leaves.get(prop).copied().or(match prop {
@@ -238,17 +240,17 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
 
     let mut scenes = Vec::new();
     let probe = cogzilla_io::current_cancel_probe();
-    for (rg_idx, rg) in part.meta.row_groups.iter().enumerate() {
-        probe.check().map_err(cogzilla_parquet::ParquetError::from)?;
+    for (rg_idx, rg) in part.meta().row_groups().iter().enumerate() {
+        cogzilla_io::parquet_bridge::check_cancelled(&probe)?;
         if let Some(qb) = query_bbox
-            && part.rg_bounds[rg_idx].can_prune_for_query(qb)
+            && part.rg_bounds[rg_idx].can_prune_geographic(qb)
         {
             continue;
         }
         if let Some(filter) = cql2
-            && filter.prune_row_group(&part.meta, rg, &|prop| {
+            && filter.prune_row_group(part.meta(), rg, &|prop| {
                 let li = resolve_prop(prop)?;
-                let leaf = &part.meta.leaves[li];
+                let leaf = &part.meta().leaves()[li];
                 // RFC 3339 offsets make lexical bounds unsafe after timestamp coercion.
                 (!super::decode::is_datetime_string_leaf(leaf)).then_some(li)
             }) == PruneDecision::DefiniteSkip
@@ -279,72 +281,98 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             push_leaf(li);
         }
 
-        let (mut cols, _projection) =
-            read_and_decode_row_group(io, &part, rg_idx, &leaves, 4).await?;
+        let mut cols = read_and_decode_row_group(io, &part, rg_idx, &leaves, 4).await?;
 
         let mut cql_cols: HashMap<String, Vec<RowValue>> = HashMap::new();
         for (prop, li) in &cql_prop_leaves {
-            let dc = cols.get(li).ok_or_else(|| {
-                CatalogError::BadRequest(format!("missing decoded column for --filter property {prop:?}"))
+            let dc = cols.column(*li).ok_or_else(|| {
+                CatalogError::BadRequest(format!(
+                    "missing decoded column for --filter property {prop:?}"
+                ))
             })?;
-            let vals = decoded_column_to_row_values_with_dt(dc, &part.meta.leaves[*li], dc.def_levels.len(), true)?;
+            let vals = decoded_column_to_row_values_with_dt(
+                dc,
+                &part.meta().leaves()[*li],
+                dc.num_slots(),
+                true,
+            )?;
             cql_cols.insert(prop.clone(), vals);
         }
 
-        let (row_bboxes, mut wkbs, n_rows) = if let Some(bb) = part.bbox_cols {
+        let (row_bboxes, mut geom_col, n_rows) = if let Some(bb) = part.bbox_cols {
             let rbs = extract_row_bboxes(&mut cols, bb, None, uri, rg_idx)?;
             let n = rbs.len();
             (rbs, None, n)
         } else {
-            let gl = part.geometry_leaf.ok_or_else(|| CatalogError::BadRequest("missing geometry column".into()))?;
-            let geom_bytes = cols.remove(&gl).ok_or_else(|| CatalogError::BadRequest("missing geometry column".into()))?.take_flat_bytes()?;
-            let n = geom_bytes.len();
-            (vec![None; n], Some(geom_bytes), n)
+            let gl = part
+                .geometry_leaf
+                .ok_or_else(|| CatalogError::BadRequest("missing geometry column".into()))?;
+            let gcol = cols
+                .take(gl)
+                .ok_or_else(|| CatalogError::BadRequest("missing geometry column".into()))?;
+            let n = gcol.iter_flat_bytes()?.len();
+            (vec![None; n], Some(gcol), n)
         };
 
-        let _geometry_lease;
-        if wkbs.is_none()
+        let _geometry_rg;
+        if geom_col.is_none()
             && row_bboxes.iter().any(Option::is_none)
             && let Some(gl) = part.geometry_leaf
         {
-            let (mut gcols, glease) =
-                read_and_decode_row_group(io, &part, rg_idx, &[gl], 4).await?;
-            _geometry_lease = glease;
-            if let Some(dc) = gcols.remove(&gl) {
-                let gb = dc.take_flat_bytes()?;
-                if gb.len() != n_rows {
-                    return Err(CatalogError::BadRequest(format!("catalog {uri:?} row group {rg_idx} geometry column length {} != {n_rows}", gb.len())));
+            let mut gcols = read_and_decode_row_group(io, &part, rg_idx, &[gl], 4).await?;
+            if let Some(dc) = gcols.take(gl) {
+                let g_len = dc.iter_flat_bytes()?.len();
+                if g_len != n_rows {
+                    return Err(CatalogError::BadRequest(format!(
+                        "catalog {uri:?} row group {rg_idx} geometry column length {g_len} != {n_rows}"
+                    )));
                 }
-                wkbs = Some(gb);
+                geom_col = Some(dc);
             }
+            _geometry_rg = gcols;
         }
+        let wkbs: Option<Vec<Option<&[u8]>>> = match geom_col.as_ref() {
+            Some(dc) => Some(dc.iter_flat_bytes()?.collect()),
+            None => None,
+        };
 
-        let ids = match id_leaf.and_then(|l| cols.remove(&l)) {
+        let ids = match id_leaf.and_then(|l| cols.take(l)) {
             Some(dc) => dc.into_flat_strings()?,
             None => vec![None; n_rows],
         };
-        let dts = match dt_leaf
-            .and_then(|li| cols.remove(&li).map(|dc| (dc, part.meta.leaves[li].timestamp_unit())))
-        {
-            Some((dc, Some((unit, true)))) => dc
+        let dts = match dt_leaf.and_then(|li| {
+            cols.take(li)
+                .map(|dc| (dc, part.meta().leaves()[li].timestamp_unit()))
+        }) {
+            Some((dc, Some(tu))) if tu.is_adjusted_to_utc => dc
                 .into_flat_i64()?
                 .into_iter()
-                .map(|v| v.and_then(|n| format_utc_ns_rfc3339(scale_ts_to_ns(n, unit))))
+                .map(|v| v.and_then(|n| format_utc_ns_rfc3339(scale_ts_to_ns(n, tu.unit))))
                 .collect(),
-            Some((dc, _)) => dc.into_flat_strings().unwrap_or_else(|_| vec![None; n_rows]),
+            Some((dc, _)) => dc
+                .into_flat_strings()
+                .unwrap_or_else(|_| vec![None; n_rows]),
             None => vec![None; n_rows],
         };
-        if ids.len() != n_rows || dts.len() != n_rows || cql_cols.values().any(|v| v.len() != n_rows) {
-            return Err(CatalogError::BadRequest(format!("catalog {uri:?} row group {rg_idx} column length mismatch")));
+        if ids.len() != n_rows
+            || dts.len() != n_rows
+            || cql_cols.values().any(|v| v.len() != n_rows)
+        {
+            return Err(CatalogError::BadRequest(format!(
+                "catalog {uri:?} row group {rg_idx} column length mismatch"
+            )));
         }
 
         for i in 0..n_rows {
             let bb = if let Some(bb) = row_bboxes[i] {
                 bb
-            } else if let Some(wkb) = wkbs.as_ref().and_then(|v| v.get(i)).and_then(Option::as_deref) {
+            } else if let Some(wkb) = wkbs.as_ref().and_then(|v| v.get(i).copied().flatten()) {
                 let Some(eb) = walk_catalog_wkb(wkb, None, part.spherical_edges).map_err(|r| {
-                    CatalogError::BadRequest(format!("invalid WKB geometry in {uri:?} row group {rg_idx} row {i}: {r}"))
-                })? else {
+                    CatalogError::BadRequest(format!(
+                        "invalid WKB geometry in {uri:?} row group {rg_idx} row {i}: {r}"
+                    ))
+                })?
+                else {
                     continue;
                 };
                 eb
@@ -352,7 +380,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
                 continue;
             };
             if let Some(qb) = query_bbox
-                && SpatialBoundEvidence::KnownOuterBound(bb).can_prune_for_query(qb)
+                && SpatialBoundEvidence::KnownOuterBound(bb).can_prune_geographic(qb)
             {
                 continue;
             }
@@ -367,7 +395,9 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
                 continue;
             }
             scenes.push(SceneExtent {
-                id: ids[i].clone().unwrap_or_else(|| format!("rg{rg_idx}_row{i}")),
+                id: ids[i]
+                    .clone()
+                    .unwrap_or_else(|| format!("rg{rg_idx}_row{i}")),
                 bbox: bb,
                 timestamp: dts[i].clone(),
             });
@@ -377,26 +407,24 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
 }
 
 /// Plan, admit into working memory, fetch, and decode the requested leaf columns for a single
-/// Parquet row group, returning the decoded columns alongside the held working-memory lease.
+/// Parquet row group, returning the decoded row group (which holds the working-memory lease).
 async fn read_and_decode_row_group<S: ByteStore>(
     io: &S,
     part: &OpenedPartition,
     rg_idx: usize,
     leaves: &[usize],
     concurrency: usize,
-) -> Result<(HashMap<usize, cogzilla_parquet::DecodedColumn>, cogzilla_rt::WorkingMemoryLease), CatalogError> {
+) -> Result<parqour::DecodedRowGroup, CatalogError> {
     let probe = cogzilla_io::current_cancel_probe();
-    cogzilla_parquet::fetch_row_group_leaves_with_probe(
-        &part.meta,
-        rg_idx,
-        part.tail.file_size,
-        leaves,
-        io.decode_working_memory(),
-        &probe,
-        |ranges| async move { part.read_ranges(io, &ranges, concurrency).await },
-        |_, e| CatalogError::from(e),
-    )
-    .await
+    let pool = cogzilla_io::parquet_bridge::memory_pool(io.decode_working_memory());
+    let admitted = part.file.plan(rg_idx, leaves)?.admit(&pool)?;
+    let ranges: Vec<(u64, u64)> = admitted
+        .ranges()
+        .map(parqour::ByteRange::to_offset_len)
+        .collect();
+    let chunks = part.read_ranges(io, &ranges, concurrency).await?;
+    let cancel = cogzilla_io::parquet_bridge::cancel_fn(probe);
+    Ok(admitted.decode(&chunks, &parqour::DecodeOptions::new().with_cancel(&cancel))?)
 }
 
 /// Extract per-row finite `[xmin, ymin, xmax, ymax]` bboxes from decoded Parquet columns.
@@ -404,8 +432,8 @@ async fn read_and_decode_row_group<S: ByteStore>(
 /// When `expected_rows` is `None`, all 4 bbox columns must be present and share identical length;
 /// when `Some(n)`, missing columns fall back to `None` entries and lengths are bounded to `n`.
 fn extract_row_bboxes(
-    cols: &mut HashMap<usize, cogzilla_parquet::DecodedColumn>,
-    bb: cogzilla_parquet::BboxCols,
+    cols: &mut parqour::DecodedRowGroup,
+    bb: parqour::geoparquet::BboxCols,
     expected_rows: Option<usize>,
     uri: &str,
     rg_idx: usize,
@@ -413,14 +441,14 @@ fn extract_row_bboxes(
     let mut take_f64 = |li: usize| -> Result<Vec<Option<f64>>, CatalogError> {
         match expected_rows {
             Some(n) => Ok(cols
-                .remove(&li)
+                .take(li)
                 .map(|c| c.into_flat_f64())
                 .transpose()
                 .map_err(|e| CatalogError::BadRequest(e.to_string()))?
                 .unwrap_or_else(|| vec![None; n])),
             None => {
                 let dc = cols
-                    .remove(&li)
+                    .take(li)
                     .ok_or_else(|| CatalogError::BadRequest("missing bbox column".into()))?;
                 Ok(dc.into_flat_f64()?)
             }
@@ -445,18 +473,20 @@ fn extract_row_bboxes(
         }
     };
     Ok((0..n)
-        .map(|i| match (
-            xs0.get(i).copied().flatten(),
-            ys0.get(i).copied().flatten(),
-            xs1.get(i).copied().flatten(),
-            ys1.get(i).copied().flatten(),
-        ) {
-            (Some(x0), Some(y0), Some(x1), Some(y1))
-                if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() =>
-            {
-                Some([x0, y0, x1, y1])
+        .map(|i| {
+            match (
+                xs0.get(i).copied().flatten(),
+                ys0.get(i).copied().flatten(),
+                xs1.get(i).copied().flatten(),
+                ys1.get(i).copied().flatten(),
+            ) {
+                (Some(x0), Some(y0), Some(x1), Some(y1))
+                    if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() =>
+                {
+                    Some([x0, y0, x1, y1])
+                }
+                _ => None,
             }
-            _ => None,
         })
         .collect())
 }
@@ -477,7 +507,10 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         let wanted = &self.opts.assets;
         Ok(scenes
             .into_iter()
-            .filter_map(|s| s.resolve_hrefs(wanted, true).and_then(|mut v| v.drain(..).next()))
+            .filter_map(|s| {
+                s.resolve_hrefs(wanted, true)
+                    .and_then(|mut v| v.drain(..).next())
+            })
             .collect())
     }
 
@@ -511,6 +544,10 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             return Ok(Vec::new());
         }
 
+        let west = world_edge_longitude(west);
+        let east = world_edge_longitude(east);
+        let wgs84_bbox = [west, south, east, north];
+
         let eff_assets: Vec<String> = if q.assets.is_empty() {
             self.opts.assets.clone()
         } else {
@@ -532,11 +569,13 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             .map(|f| Cql2Filter::parse(f, q.filter_lang.as_deref()))
             .transpose()?;
 
-        let coverage_grid = q.allow_coverage_pruning.then(|| grid.unwrap_or(SampleGrid {
-            cols: 256,
-            rows: 256,
-            mercator_rows: true,
-        }));
+        let coverage_grid = q.allow_coverage_pruning.then(|| {
+            grid.unwrap_or(SampleGrid {
+                cols: 256,
+                rows: 256,
+                mercator_rows: true,
+            })
+        });
         let epoch = self.current_epoch();
         let cache_key = QueryCacheKey {
             min_x_bits: canonical_f64_bits(west),
@@ -676,7 +715,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
     ) -> Result<bool, CatalogError> {
         let probe = cogzilla_io::current_cancel_probe();
         for (part_idx, part) in parts {
-            if part.bounds_wgs84.can_prune_for_query(params.wgs84_bbox) {
+            if part.bounds_wgs84.can_prune_geographic(params.wgs84_bbox) {
                 continue;
             }
             let rg_indices = surviving_rgs_in_partition(
@@ -687,7 +726,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 params.cql_filter,
             );
             for rg_idx in rg_indices {
-                probe.check().map_err(cogzilla_parquet::ParquetError::from)?;
+                cogzilla_io::parquet_bridge::check_cancelled(&probe)?;
                 let rows = self
                     .scan_row_group(epoch, part_idx, &part, rg_idx, params)
                     .await?;
@@ -716,8 +755,8 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             wanted_assets,
             need_datetime,
         } = params;
-        let rg = &part.meta.row_groups[rg_idx];
-        let n_rows = rg.num_rows.max(0) as usize;
+        let rg = &part.meta().row_groups()[rg_idx];
+        let n_rows = rg.num_rows() as usize;
         if n_rows == 0 {
             return Ok(Vec::new());
         }
@@ -757,7 +796,10 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
 
         // Asset projection: for StructHrefs, project only requested assets (or primary when empty)
         let projected_struct_cols: Vec<(String, usize)> = match &part.asset_schema {
-            AssetSchema::Map { key_leaf, href_leaf } => {
+            AssetSchema::Map {
+                key_leaf,
+                href_leaf,
+            } => {
                 leaf_indices.push(*key_leaf);
                 leaf_indices.push(*href_leaf);
                 Vec::new()
@@ -789,37 +831,31 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             leaf_indices.push(li);
         }
 
-        let (mut col_map, _projection) = match read_and_decode_row_group(
-            self.io.as_ref(),
-            part,
-            rg_idx,
-            &leaf_indices,
-            8,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(CatalogError::Io(io_err))
-                if matches!(io_err.root(), cogzilla_io::IoError::SourceChanged { .. }) =>
+        let mut col_map =
+            match read_and_decode_row_group(self.io.as_ref(), part, rg_idx, &leaf_indices, 8).await
             {
-                self.rotate_epoch_if_current(epoch, part_idx, part);
-                return Err(CatalogError::Io(io_err));
-            }
-            Err(e) => return Err(e),
-        };
+                Ok(v) => v,
+                Err(CatalogError::Io(io_err))
+                    if matches!(io_err.root(), cogzilla_io::IoError::SourceChanged { .. }) =>
+                {
+                    self.rotate_epoch_if_current(epoch, part_idx, part);
+                    return Err(CatalogError::Io(io_err));
+                }
+                Err(e) => return Err(e),
+            };
 
-        let parse_err = |e: cogzilla_parquet::ParquetError| CatalogError::BadRequest(e.to_string());
+        let parse_err = |e: parqour::ParquetError| CatalogError::BadRequest(e.to_string());
 
         // Pre-decode CQL2 extra property columns into RowValues (before removing bbox/asset leaves)
         let mut cql_cols: HashMap<String, Vec<RowValue>> = HashMap::new();
         if !extra_props.is_empty() {
             for prop in extra_props {
                 if let Some(&li) = part.prop_leaves.get(prop)
-                    && let Some(dc) = col_map.get(&li)
+                    && let Some(dc) = col_map.column(li)
                 {
-                    let leaf = &part.meta.leaves[li];
-                    let row_vals = decoded_column_to_row_values(dc, leaf, n_rows)
-                        .map_err(parse_err)?;
+                    let leaf = &part.meta().leaves()[li];
+                    let row_vals =
+                        decoded_column_to_row_values(dc, leaf, n_rows).map_err(parse_err)?;
                     cql_cols.insert(prop.clone(), row_vals);
                 }
             }
@@ -831,12 +867,13 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             vec![None; n_rows]
         };
 
-        let wkbs = match part.geometry_leaf.and_then(|li| col_map.remove(&li)) {
-            Some(dc) => dc.take_flat_bytes().map_err(parse_err)?,
+        let geom_col = part.geometry_leaf.and_then(|li| col_map.take(li));
+        let wkbs: Vec<Option<&[u8]>> = match geom_col.as_ref() {
+            Some(dc) => dc.iter_flat_bytes().map_err(parse_err)?.collect(),
             None => vec![None; n_rows],
         };
 
-        let ids = match part.id_leaf.and_then(|li| col_map.remove(&li)) {
+        let ids = match part.id_leaf.and_then(|li| col_map.take(li)) {
             Some(dc) => dc.into_flat_strings().map_err(parse_err)?,
             None => vec![None; n_rows],
         };
@@ -844,9 +881,9 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         let datetime_intervals: Vec<Option<(i128, i128)>> = if project_datetime {
             let mut take_dt_col = |leaf_opt: Option<usize>| {
                 leaf_opt
-                    .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
+                    .and_then(|li| col_map.take(li).map(|dc| (li, dc)))
                     .map(|(li, dc)| {
-                        decode_datetime_intervals_column(dc, &part.meta.leaves[li], n_rows)
+                        decode_datetime_intervals_column(dc, &part.meta().leaves()[li], n_rows)
                             .map_err(parse_err)
                     })
                     .transpose()
@@ -876,7 +913,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             vec![None; n_rows]
         };
 
-        let colls = match part.collection_leaf.and_then(|li| col_map.remove(&li)) {
+        let colls = match part.collection_leaf.and_then(|li| col_map.take(li)) {
             Some(dc) => dc.into_flat_strings().map_err(parse_err)?,
             None => vec![None; n_rows],
         };
@@ -910,12 +947,8 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             }
 
             if let Some(filter) = cql_filter {
-                let matched = filter.eval_row(&|prop| {
-                    cql_cols
-                        .get(prop)
-                        .and_then(|col| col.get(row))
-                        .cloned()
-                });
+                let matched = filter
+                    .eval_row(&|prop| cql_cols.get(prop).and_then(|col| col.get(row)).cloned());
                 if !matched {
                     continue;
                 }
@@ -931,7 +964,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             };
             let mut decoded_wkb_polys: Option<Vec<Polygon>> = None;
             let effective_bbox = if let Some(bb) = row_bbox {
-                if SpatialBoundEvidence::KnownOuterBound(bb).can_prune_for_query(wgs84_bbox) {
+                if SpatialBoundEvidence::KnownOuterBound(bb).can_prune_geographic(wgs84_bbox) {
                     continue;
                 }
                 Some(bb)
@@ -941,7 +974,9 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                         let Some(eb) = decoded.envelope else {
                             continue;
                         };
-                        if SpatialBoundEvidence::KnownOuterBound(eb).can_prune_for_query(wgs84_bbox) {
+                        if SpatialBoundEvidence::KnownOuterBound(eb)
+                            .can_prune_geographic(wgs84_bbox)
+                        {
                             continue;
                         }
                         decoded_wkb_polys = Some(decoded.polygons);
@@ -956,6 +991,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     Err(WkbDecodeError::Malformed(reason) | WkbDecodeError::NonFinite(reason)) => {
                         return Err(wkb_err(&reason));
                     }
+                    Err(other) => return Err(wkb_err(&other.to_string())),
                 }
             } else {
                 None
@@ -986,13 +1022,18 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                         None
                     }
                     Err(WkbDecodeError::Malformed(reason)) => return Err(wkb_err(&reason)),
+                    Err(other) => return Err(wkb_err(&other.to_string())),
                 }
             } else if part.spherical_edges {
                 None
             } else {
                 effective_bbox.map(|[x0, y0, x1, y1]| {
                     let rect = |w, e| vec![vec![[w, y0], [e, y0], [e, y1], [w, y1], [w, y0]]];
-                    if x0 > x1 { vec![rect(x0, 180.0), rect(-180.0, x1)] } else { vec![rect(x0, x1)] }
+                    if x0 > x1 {
+                        vec![rect(x0, 180.0), rect(-180.0, x1)]
+                    } else {
+                        vec![rect(x0, x1)]
+                    }
                 })
             };
 
@@ -1053,6 +1094,17 @@ async fn open_partitions_bounded<'a, S: ByteStore>(
     Ok(results.into_iter().flatten().collect())
 }
 
+// Inverse Web Mercator can put a world-edge tile one ULP outside
+// [-180, 180]. Restore that endpoint before geographic pruning. Larger
+// excursions must stay unmodified so parqour treats them conservatively.
+fn world_edge_longitude(lon: f64) -> f64 {
+    if lon.abs() == 180.0_f64.next_up() {
+        180.0_f64.copysign(lon)
+    } else {
+        lon
+    }
+}
+
 fn partition_matches(
     part: &PartitionSource,
     wgs84_bbox: [f64; 4],
@@ -1060,7 +1112,7 @@ fn partition_matches(
     collections: &[String],
     cql_filter: Option<&Cql2Filter>,
 ) -> bool {
-    if part.bbox_wgs84.can_prune_for_query(wgs84_bbox) {
+    if part.bbox_wgs84.can_prune_geographic(wgs84_bbox) {
         return false;
     }
     if let (Some(q_dt), Some(p_dt)) = (dt_range, part.datetime_ns)
@@ -1077,7 +1129,11 @@ fn partition_matches(
     if let Some(filter) = cql_filter {
         let dec = filter.prune_with(&|prop| {
             let norm = prop.strip_prefix("properties.").unwrap_or(prop);
-            if let Some(st) = part.properties_bounds.get(prop).or_else(|| part.properties_bounds.get(norm)) {
+            if let Some(st) = part
+                .properties_bounds
+                .get(prop)
+                .or_else(|| part.properties_bounds.get(norm))
+            {
                 return Some(st.clone());
             }
             if matches!(norm, "datetime" | "properties.datetime")
@@ -1114,36 +1170,38 @@ pub(super) fn surviving_rgs_in_partition(
     collections: &[String],
     cql_filter: Option<&Cql2Filter>,
 ) -> Vec<usize> {
-    part.meta
-        .row_groups
+    part.meta()
+        .row_groups()
         .iter()
         .enumerate()
         .filter_map(|(idx, rg)| {
             if let Some(&ev) = part.rg_bounds.get(idx)
-                && ev.can_prune_for_query(wgs84_bbox)
+                && ev.can_prune_geographic(wgs84_bbox)
             {
                 return None;
             }
             if !collections.is_empty()
                 && let Some(cl) = part.collection_leaf
-                && let Some(cm) = rg.columns.get(cl).and_then(|c| c.meta_data.as_ref())
-                && let Some(st) = cm.statistics.as_ref()
+                && let Some(cm) = rg.columns().get(cl).and_then(|c| c.meta_data())
+                && let Some(st) = cm.statistics()
                 && let Some((cmin, cmax)) =
-                    st.min_max_str(&part.meta.leaves[cl], part.meta.column_order(cl))
-                && !collections.iter().any(|w| w.as_str() >= cmin && w.as_str() <= cmax)
+                    st.min_max_str(&part.meta().leaves()[cl], part.meta().column_order(cl))
+                && !collections
+                    .iter()
+                    .any(|w| w.as_str() >= cmin && w.as_str() <= cmax)
             {
                 return None;
             }
             if let Some(q_dt) = dt_range
                 && let Some(dl) = part.datetime_leaf
-                && let Some(cm) = rg.columns.get(dl).and_then(|c| c.meta_data.as_ref())
-                && let Some(st) = cm.statistics.as_ref()
+                && let Some(cm) = rg.columns().get(dl).and_then(|c| c.meta_data())
+                && let Some(st) = cm.statistics()
             {
                 let summary = summary_from_parquet_stats(
-                    &part.meta.leaves[dl],
-                    part.meta.column_order(dl),
+                    &part.meta().leaves()[dl],
+                    part.meta().column_order(dl),
                     st,
-                    rg.num_rows,
+                    rg.num_rows(),
                 );
                 let has_fallback_cols =
                     part.start_datetime_leaf.is_some() || part.end_datetime_leaf.is_some();
@@ -1151,7 +1209,7 @@ pub(super) fn surviving_rgs_in_partition(
                 if (!has_fallback_cols || datetime_has_no_nulls)
                     && let Some(PropertyBound::TimestampNs(lo, mut hi)) = summary.bound
                 {
-                    if part.meta.leaves[dl].is_date() {
+                    if part.meta().leaves()[dl].is_date() {
                         hi += NS_PER_DAY - 1;
                     }
                     if !q_dt.intersects((lo, hi)) {
@@ -1160,9 +1218,8 @@ pub(super) fn surviving_rgs_in_partition(
                 }
             }
             if let Some(filter) = cql_filter {
-                let dec = filter.prune_row_group(&part.meta, rg, &|prop| {
-                    part.prop_leaves.get(prop).copied()
-                });
+                let dec = filter
+                    .prune_row_group(part.meta(), rg, &|prop| part.prop_leaves.get(prop).copied());
                 if dec == PruneDecision::DefiniteSkip {
                     return None;
                 }

@@ -9,12 +9,12 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 
+use crate::zones_parquet::{GeoparquetFeatureStream, GeoparquetZoneSource};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::CogSource;
-use cogzilla_io::{ByteStore, IoError, RemoteValidator, TileByteReq};
 use cogzilla_io::internal::coalesce_ranges;
+use cogzilla_io::{ByteStore, IoError, RemoteValidator, TileByteReq};
 pub use cogzilla_zonal::zone_types::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
-use crate::zones_parquet::{GeoparquetFeatureStream, GeoparquetZoneSource};
 
 /// Default [`cogzilla_io::ByteStore`] for `ZoneSource`, `FgbZoneSource`, and
 /// `GeoparquetZoneSource`: [`CogSource`] on `native-io` and
@@ -141,7 +141,7 @@ pub struct ZoneHeader {
 #[derive(Debug, Clone)]
 pub enum ZoneCrsInfo {
     Fgb(ZoneCrsMeta),
-    GeoParquet(cogzilla_parquet::GeoCrsState),
+    GeoParquet(parqour::geoparquet::GeoCrsState),
 }
 
 fn is_fgb_uri(uri: &str) -> bool {
@@ -150,9 +150,7 @@ fn is_fgb_uri(uri: &str) -> bool {
 }
 
 fn is_geoparquet_uri(uri: &str) -> bool {
-    {
-        cogzilla_parquet::is_geoparquet_path(uri)
-    }
+    cogzilla_rt::uri::is_geoparquet_path(uri)
 }
 
 use cogzilla_raster::bboxes_intersect;
@@ -373,9 +371,8 @@ fn parse_properties(
                 ZoneValue::Float(f64::from_le_bytes(b))
             }
             ColumnType::String | ColumnType::DateTime => {
-                let len =
-                    u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated String len")?)
-                        as usize;
+                let len = u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated String len")?)
+                    as usize;
                 pos += 4;
                 let sbytes = raw
                     .get(pos..pos + len)
@@ -386,9 +383,8 @@ fn parse_properties(
                 ZoneValue::String(s.to_string())
             }
             ColumnType::Json => {
-                let len =
-                    u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated Json len")?)
-                        as usize;
+                let len = u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated Json len")?)
+                    as usize;
                 pos += 4;
                 let sbytes = raw
                     .get(pos..pos + len)
@@ -399,9 +395,8 @@ fn parse_properties(
                 ZoneValue::Json(s.to_string())
             }
             ColumnType::Binary => {
-                let len =
-                    u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated Binary len")?)
-                        as usize;
+                let len = u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated Binary len")?)
+                    as usize;
                 pos += 4;
                 if pos.checked_add(len).is_none_or(|e| e > raw.len()) {
                     return Err(IoError::InvalidZone("truncated Binary property".into()));
@@ -422,7 +417,11 @@ fn split_xy_pairs(xy: &[f64]) -> Vec<[f64; 2]> {
 fn split_rings(xy: &[f64], ends: &[u32]) -> Result<Vec<Vec<[f64; 2]>>, IoError> {
     let pts = split_xy_pairs(xy);
     if ends.is_empty() {
-        return Ok(if pts.is_empty() { Vec::new() } else { vec![pts] });
+        return Ok(if pts.is_empty() {
+            Vec::new()
+        } else {
+            vec![pts]
+        });
     }
     let mut rings = Vec::with_capacity(ends.len());
     let mut start = 0usize;
@@ -440,7 +439,11 @@ fn split_rings(xy: &[f64], ends: &[u32]) -> Result<Vec<Vec<[f64; 2]>>, IoError> 
     Ok(rings)
 }
 
-fn parse_geometry(tbl: FbTable<'_>, default_type: GeometryType, depth: usize) -> Result<ZoneGeometry, IoError> {
+fn parse_geometry(
+    tbl: FbTable<'_>,
+    default_type: GeometryType,
+    depth: usize,
+) -> Result<ZoneGeometry, IoError> {
     if depth > 8 {
         return Err(IoError::InvalidZone(
             "FlatGeobuf nested geometry depth exceeds limit".into(),
@@ -468,7 +471,9 @@ fn parse_geometry(tbl: FbTable<'_>, default_type: GeometryType, depth: usize) ->
         }
         GeometryType::MultiPoint => Ok(ZoneGeometry::MultiPoint(split_xy_pairs(&xy))),
         GeometryType::LineString => Ok(ZoneGeometry::LineString(split_xy_pairs(&xy))),
-        GeometryType::MultiLineString => Ok(ZoneGeometry::MultiLineString(split_rings(&xy, &ends)?)),
+        GeometryType::MultiLineString => {
+            Ok(ZoneGeometry::MultiLineString(split_rings(&xy, &ends)?))
+        }
         GeometryType::Polygon => Ok(ZoneGeometry::Polygon(split_rings(&xy, &ends)?)),
         GeometryType::MultiPolygon => {
             if !parts.is_empty() {
@@ -566,11 +571,7 @@ impl<S: ByteStore> std::fmt::Debug for ZoneSource<S> {
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl ZoneSource<CogSource> {
     /// Open a cloud-native zone source by URI extension or magic-byte sniffing.
-    pub async fn open(
-        source: CogSource,
-        uri: &str,
-        max_zones_bytes: u64,
-    ) -> Result<Self, IoError> {
+    pub async fn open(source: CogSource, uri: &str, max_zones_bytes: u64) -> Result<Self, IoError> {
         Self::open_with_store(source, uri, max_zones_bytes).await
     }
 }
@@ -614,10 +615,11 @@ impl<S: ByteStore> ZoneSource<S> {
                 "zone file read ({bytes_read} B) exceeds max_zones_bytes ({max_zones_bytes} B)"
             )));
         }
-        let validator = (rr.etag.is_some() || rr.last_modified.is_some()).then(|| RemoteValidator {
-            etag: rr.etag.clone(),
-            last_modified: rr.last_modified.clone(),
-        });
+        let validator =
+            (rr.etag.is_some() || rr.last_modified.is_some()).then(|| RemoteValidator {
+                etag: rr.etag.clone(),
+                last_modified: rr.last_modified.clone(),
+            });
         let prefix = rr.bytes;
         if prefix.len() >= 4 && &prefix[0..4] == MAGIC_PARQUET {
             {
@@ -738,7 +740,10 @@ impl<S: ByteStore> std::fmt::Debug for ZoneFeatureStream<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Fgb(s) => f.debug_tuple("ZoneFeatureStream::Fgb").field(s).finish(),
-            Self::Geoparquet(s) => f.debug_tuple("ZoneFeatureStream::Geoparquet").field(s).finish(),
+            Self::Geoparquet(s) => f
+                .debug_tuple("ZoneFeatureStream::Geoparquet")
+                .field(s)
+                .finish(),
         }
     }
 }
@@ -790,11 +795,7 @@ impl<S: ByteStore> std::fmt::Debug for FgbZoneSource<S> {
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl FgbZoneSource<CogSource> {
     /// Open and validate the FlatGeobuf header using a single 64 KiB prefix range read.
-    pub async fn open(
-        source: CogSource,
-        uri: &str,
-        max_zones_bytes: u64,
-    ) -> Result<Self, IoError> {
+    pub async fn open(source: CogSource, uri: &str, max_zones_bytes: u64) -> Result<Self, IoError> {
         Self::open_with_store(source, uri, max_zones_bytes).await
     }
 }
@@ -832,10 +833,11 @@ impl<S: ByteStore> FgbZoneSource<S> {
             )));
         }
 
-        let validator = (rr.etag.is_some() || rr.last_modified.is_some()).then(|| RemoteValidator {
-            etag: rr.etag.clone(),
-            last_modified: rr.last_modified.clone(),
-        });
+        let validator =
+            (rr.etag.is_some() || rr.last_modified.is_some()).then(|| RemoteValidator {
+                etag: rr.etag.clone(),
+                last_modified: rr.last_modified.clone(),
+            });
 
         Self::open_from_prefix(
             store,
@@ -908,7 +910,8 @@ impl<S: ByteStore> FgbZoneSource<S> {
             }
         }
 
-        let header = parse_header_bytes(&prefix[12..index_offset as usize], index_offset, total_size)?;
+        let header =
+            parse_header_bytes(&prefix[12..index_offset as usize], index_offset, total_size)?;
         Ok(Self {
             store,
             uri,
@@ -954,7 +957,10 @@ impl<S: ByteStore> FgbZoneSource<S> {
             .store
             .get_range_validated(&self.uri, start, need, self.validator.as_ref())
             .await?;
-        self.metrics.bytes_read = self.metrics.bytes_read.saturating_add(rr.bytes.len() as u64);
+        self.metrics.bytes_read = self
+            .metrics
+            .bytes_read
+            .saturating_add(rr.bytes.len() as u64);
         self.metrics.range_requests += 1;
         if self.max_zones_bytes > 0 && self.metrics.bytes_read > self.max_zones_bytes {
             return Err(IoError::InvalidZone(format!(
@@ -988,13 +994,23 @@ impl<S: ByteStore> FgbZoneSource<S> {
         if let Some(field) = id_field
             && !self.header.columns.iter().any(|c| c.name == field)
         {
-            let avail: Vec<&str> = self.header.columns.iter().map(|c| c.name.as_str()).collect();
+            let avail: Vec<&str> = self
+                .header
+                .columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
             return Err(IoError::InvalidZone(format!(
                 "id_field '{field}' does not exist in FlatGeobuf columns {avail:?}"
             )));
         }
         let col_filter = if let Some(wanted) = columns {
-            let avail: Vec<&str> = self.header.columns.iter().map(|c| c.name.as_str()).collect();
+            let avail: Vec<&str> = self
+                .header
+                .columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
             for req in wanted {
                 if !self.header.columns.iter().any(|c| &c.name == req) {
                     return Err(IoError::InvalidZone(format!(
@@ -1067,7 +1083,8 @@ impl<S: ByteStore> FgbZoneSource<S> {
                         let slice = bytes.get(rel..rel + item.len as usize).ok_or_else(|| {
                             IoError::InvalidZone("truncated FlatGeobuf R-tree node range".into())
                         })?;
-                        let first_node = (item.offset - self.header.index_offset) / (NODE_BYTES as u64);
+                        let first_node =
+                            (item.offset - self.header.index_offset) / (NODE_BYTES as u64);
                         for (k, chunk) in slice.as_chunks::<NODE_BYTES>().0.iter().enumerate() {
                             let idx = first_node + (k as u64);
                             let (words, _) = chunk.as_chunks::<8>();
@@ -1426,17 +1443,21 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                         }
                         let record_end = next_offset + 4 + flen as u64;
                         let full;
-                        let payload = if let Some((payload, tail)) = remaining[4..].split_at_checked(flen)
-                        {
-                            remaining = tail;
-                            payload
-                        } else {
-                            full = self.reader.read_range(next_offset, record_end).await?;
-                            remaining = &[];
-                            full.get(4..).and_then(|bytes| bytes.get(..flen)).ok_or_else(|| {
-                                IoError::InvalidZone("truncated FlatGeobuf sequential feature".into())
-                            })?
-                        };
+                        let payload =
+                            if let Some((payload, tail)) = remaining[4..].split_at_checked(flen) {
+                                remaining = tail;
+                                payload
+                            } else {
+                                full = self.reader.read_range(next_offset, record_end).await?;
+                                remaining = &[];
+                                full.get(4..)
+                                    .and_then(|bytes| bytes.get(..flen))
+                                    .ok_or_else(|| {
+                                        IoError::InvalidZone(
+                                            "truncated FlatGeobuf sequential feature".into(),
+                                        )
+                                    })?
+                            };
                         let feat = parse_feature_bytes(
                             payload,
                             &self.reader.header,
@@ -1444,7 +1465,10 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                         )?;
                         next_offset = record_end;
                         if let Some(qb) = *query_bbox
-                            && !feat.geometry.bbox().is_some_and(|fb| bboxes_intersect(qb, fb))
+                            && !feat
+                                .geometry
+                                .bbox()
+                                .is_some_and(|fb| bboxes_intersect(qb, fb))
                         {
                             continue;
                         }

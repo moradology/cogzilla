@@ -7,7 +7,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use cogzilla_io::{MaybeSend, OpenedCog};
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, SampleType};
 use cogzilla_tms::GeoBox;

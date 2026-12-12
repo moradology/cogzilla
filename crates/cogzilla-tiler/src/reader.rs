@@ -658,8 +658,7 @@ pub(crate) fn encode_vector_from_buffer(
     let plane = buf
         .band_to_f32(0)
         .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
-    let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
-    vector.encode(grid_vals, target_geobox, clip_bbox, sample_geobox, None)
+    vector.encode(plane, target_geobox, clip_bbox, sample_geobox, None)
     }
 }
 
@@ -683,11 +682,17 @@ pub(crate) fn geobox_geotiff_epsg(geobox: &GeoBox) -> Result<u16, TilerError> {
     let epsg = geobox
         .validated_epsg()
         .map_err(|e| TilerError::BadRequest(format!("cannot encode GeoTIFF: {e}")))?;
-    epsg.ok_or_else(|| {
+    let epsg = epsg.ok_or_else(|| {
         TilerError::BadRequest(format!(
             "cannot encode GeoTIFF: GeoBox CRS {:?} has no known EPSG code for GeoKeys; \
              construct the GeoBox with an EPSG code (e.g. GeoBox::try_with_epsg or GeoBox::from_bbox_epsg)",
             geobox.crs
+        ))
+    })?;
+    // GeoKey values are 16-bit.
+    u16::try_from(epsg).map_err(|_| {
+        TilerError::BadRequest(format!(
+            "cannot encode GeoTIFF: EPSG:{epsg} does not fit a 16-bit GeoKey"
         ))
     })
 }
@@ -1040,7 +1045,7 @@ fn encode_raster_buffer_validated(
                 if !v.is_finite() || alpha[i] == 0 {
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
                 } else {
-                    let c = cmap.lookup_range(v, lo, hi);
+                    let c = cmap.color(v, lo, hi);
                     rgba[i * 4] = c[0];
                     rgba[i * 4 + 1] = c[1];
                     rgba[i * 4 + 2] = c[2];
@@ -1048,7 +1053,7 @@ fn encode_raster_buffer_validated(
                 }
             }
         } else {
-            let lut = colormap.lut().rgb;
+            let lut = colormap.lut().rgb();
             let inv = if (hi - lo).abs() > 1e-12 {
                 1.0 / (hi - lo)
             } else {
@@ -1131,7 +1136,10 @@ fn encode_raster_buffer_validated(
         }
     }
     if let Some(ref formula) = plan.color_formula {
-        formula.apply_buffer_in_place(&mut rgba, 4);
+        formula.apply_rgba(
+            rgba.as_chunks_mut::<4>().0,
+            cogzilla_kernel::color_formula::Transparent::Skip,
+        );
     }
     let fmt = match product {
         ValidatedProduct::AutoVisual if plan.return_mask && alpha.iter().any(|&a| a < 255) => {

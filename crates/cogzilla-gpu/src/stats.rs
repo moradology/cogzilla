@@ -177,9 +177,8 @@ impl StatsPipeline {
             bind_group_layouts: &[&bgl],
             push_constant_ranges: &[],
         });
-        let mk_pipe = |label: &str, entry: &str| {
-            create_compute_pipeline(device, label, &pl, &shader, entry)
-        };
+        let mk_pipe =
+            |label: &str, entry: &str| create_compute_pipeline(device, label, &pl, &shader, entry);
         let pipe_pass1 = mk_pipe("cogzilla-stats-pass1", "stats_reduce_pass1");
         let pipe_finalize1 = mk_pipe("cogzilla-stats-finalize1", "stats_finalize_pass1");
         let pipe_pass2 = mk_pipe("cogzilla-stats-pass2", "stats_hist_pass2");
@@ -213,7 +212,10 @@ impl StatsBuffers {
         let storage_src = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
         let partials_bytes = (MAX_WG as usize * std::mem::size_of::<PartialStats>()) as u64;
         Self {
-            params_buf: create_uniform_buf::<StatsParams>(device, &format!("{label_prefix}-params")),
+            params_buf: create_uniform_buf::<StatsParams>(
+                device,
+                &format!("{label_prefix}-params"),
+            ),
             partials_buf: create_buf(
                 device,
                 &format!("{label_prefix}-partials"),
@@ -394,7 +396,14 @@ impl GpuStatsReducer {
         self.queue
             .write_buffer(self.src_buf.get(), 0, bytemuck::cast_slice(pixels));
         let src_buf = self.src_buf.get().clone();
-        self.reduce_buffer(&src_buf, pixels.len(), nodata, num_bins, hist_range, percentiles)
+        self.reduce_buffer(
+            &src_buf,
+            pixels.len(),
+            nodata,
+            num_bins,
+            hist_range,
+            percentiles,
+        )
     }
 
     fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
@@ -421,7 +430,8 @@ impl GpuStatsReducer {
         if len == 0 {
             return Ok(empty_stats(0, percentiles));
         }
-        let params = StatsParams::new(len, (slab.width, slab.stride), nodata, num_bins, hist_range)?;
+        let params =
+            StatsParams::new(len, (slab.width, slab.stride), nodata, num_bins, hist_range)?;
         self.reduce_rows(&slab.buffer, params, hist_range, percentiles)
     }
 
@@ -467,19 +477,37 @@ impl GpuStatsReducer {
                 label: Some("cogzilla-stats-enc"),
             });
         encoder.clear_buffer(&self.bufs.hist_buf, 0, None);
-        encode_compute_pass(&mut encoder, "cogzilla-stats-pass1", &self.pipeline.pipe_pass1, &bg, (num_wg, 1, 1));
-        encode_compute_pass(&mut encoder, "cogzilla-stats-finalize1", &self.pipeline.pipe_finalize1, &bg, (1, 1, 1));
-        encode_compute_pass(&mut encoder, "cogzilla-stats-pass2", &self.pipeline.pipe_pass2, &bg, (num_wg, 1, 1));
+        encode_compute_pass(
+            &mut encoder,
+            "cogzilla-stats-pass1",
+            &self.pipeline.pipe_pass1,
+            &bg,
+            (num_wg, 1, 1),
+        );
+        encode_compute_pass(
+            &mut encoder,
+            "cogzilla-stats-finalize1",
+            &self.pipeline.pipe_finalize1,
+            &bg,
+            (1, 1, 1),
+        );
+        encode_compute_pass(
+            &mut encoder,
+            "cogzilla-stats-pass2",
+            &self.pipeline.pipe_pass2,
+            &bg,
+            (num_wg, 1, 1),
+        );
         let total_readback = self
             .bufs
             .copy_to_staging(&mut encoder, &self.staging_buf, 0, num_wg);
         self.queue.submit(Some(encoder.finish()));
 
-        let res = self.poller.readback_staging(
-            &mut self.staging_buf,
-            total_readback,
-            |mapped| decode_stats_readback(mapped, len, n_bins as usize, hist_range, percentiles),
-        );
+        let res = self
+            .poller
+            .readback_staging(&mut self.staging_buf, total_readback, |mapped| {
+                decode_stats_readback(mapped, len, n_bins as usize, hist_range, percentiles)
+            });
         let used_oversized = std::mem::take(&mut self.used_oversized_src_this_job);
         if res.is_ok() {
             self.maybe_shrink_oversized(used_oversized);
@@ -542,10 +570,27 @@ pub fn decode_stats_readback(
     let sum = f64::from(res.anchor) * valid_px as f64 + f64::from(res.sum);
     let mean = sum / valid_px as f64;
     let std_dev = (var_sum / valid_px as f64).sqrt();
-    let median = Some(cdf_percentile(&cdf_counts, valid_px as u64, min_v, max_v, 50.0));
+    let median = Some(cdf_percentile(
+        &cdf_counts,
+        valid_px as u64,
+        min_v,
+        max_v,
+        50.0,
+    ));
     let p_vals = percentiles
         .iter()
-        .map(|&p| (p, Some(cdf_percentile(&cdf_counts, valid_px as u64, min_v, max_v, p))))
+        .map(|&p| {
+            (
+                p,
+                Some(cdf_percentile(
+                    &cdf_counts,
+                    valid_px as u64,
+                    min_v,
+                    max_v,
+                    p,
+                )),
+            )
+        })
         .collect();
     let (h_min, h_max) = hist_range.unwrap_or((min_v, max_v));
     let h_span = (h_max - h_min).max(1e-12);

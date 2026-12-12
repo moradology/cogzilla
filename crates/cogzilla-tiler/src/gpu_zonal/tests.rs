@@ -1,8 +1,72 @@
 use super::*;
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
-use cogzilla_zonal::{WeightedGeom, WeightedStatsParams, compute_weighted_band_stats_with_params};
+use cogzilla_zonal::{
+    AreaWeights, Coverage, Grid, GridKind, StatsFlavor, Window, ZonalWeights, cell_areas_in_crs,
+    ec_affine, weighted_stats,
+};
+
+fn const_area(area_m2: f64) -> CellAreas {
+    let grid = Grid::new(
+        ec_affine(&Affine2D { a: area_m2, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: 0.0 }),
+        1024,
+        1024,
+        GridKind::Planar,
+    )
+    .unwrap();
+    CellAreas::equal_area(&grid, 1.0).unwrap()
+}
+
+fn per_row_area(win_w: usize, win_h: usize) -> CellAreas {
+    let grid = Grid::new(
+        ec_affine(&Affine2D { a: 0.1, b: 0.0, c: 0.0, d: 0.0, e: -0.1, f: 50.0 }),
+        win_w.max(1) as u32,
+        win_h.max(1) as u32,
+        GridKind::Geographic,
+    )
+    .unwrap();
+    CellAreas::geographic(&grid, Window::new(0, 0, win_w, win_h))
+}
+
+fn lattice_area(win_w: usize, win_h: usize) -> CellAreas {
+    let grid = Grid::new(
+        ec_affine(&Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: 10.0 }),
+        win_w.max(1) as u32,
+        win_h.max(1) as u32,
+        GridKind::Planar,
+    )
+    .unwrap();
+    CellAreas::from_mapping(&grid, Window::new(0, 0, win_w, win_h), |x, y| {
+        (x + 0.1 * x * x, y)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_weighted_json(
+    pixels: &[f32],
+    cov: &[f64],
+    win_w: usize,
+    win_h: usize,
+    area_model: &CellAreas,
+    total_area_px: Option<f64>,
+    desc: &str,
+    opts: &StatsOptions,
+) -> serde_json::Value {
+    let cov_obj = Coverage::new(Window::new(0, 0, win_w, win_h), cov.to_vec()).unwrap();
+    let core = opts.zonal_core();
+    let stats = weighted_stats(
+        pixels,
+        &cov_obj,
+        ZonalWeights::Polygon {
+            areas: AreaWeights::Cells(area_model),
+            total_area_px,
+        },
+        &core,
+    )
+    .unwrap();
+    BandStats::from_engine(stats, desc, StatsFlavor::Zonal, &core, opts.hist_dtype).to_json()
+}
 
 fn sample_gpu_stats() -> ReducedWeightedBandStats {
     ReducedWeightedBandStats {
@@ -48,7 +112,7 @@ fn test_gpu_backend() -> Option<std::sync::Arc<GpuBackend>> {
 fn prepare_weights_constant_positive_area_normalizes_to_ones() {
     let cov = vec![0.0, 0.25, 0.5, 1.0];
     let opts = StatsOptions::default();
-    let w = prepare_gpu_zonal_weights(&cov, 2, &PixelAreaModel::Constant(125.0), &opts)
+    let w = prepare_gpu_zonal_weights(&cov, 2, &const_area(125.0), &opts)
         .expect("Constant area model should be eligible");
     assert_eq!(w.area_scale, 125.0);
     assert_eq!(w.row_areas, vec![1.0f32, 1.0f32]);
@@ -57,43 +121,35 @@ fn prepare_weights_constant_positive_area_normalizes_to_ones() {
 }
 
 #[test]
-fn prepare_weights_constant_non_positive_area_uses_unit_scale() {
+fn prepare_weights_constant_small_area_normalizes_to_ones() {
     let cov = vec![0.5, 1.0];
     let opts = StatsOptions::default();
 
-    let w_zero = prepare_gpu_zonal_weights(&cov, 2, &PixelAreaModel::Constant(0.0), &opts)
-        .expect("zero constant area should still return Some");
-    assert_eq!(w_zero.area_scale, 1.0);
-    assert_eq!(w_zero.row_areas, vec![0.0f32, 0.0f32]);
-
-    let w_neg = prepare_gpu_zonal_weights(&cov, 2, &PixelAreaModel::Constant(-4.0), &opts)
-        .expect("negative constant area uses scale=1.0");
-    assert_eq!(w_neg.area_scale, 1.0);
-    assert_eq!(w_neg.row_areas, vec![-4.0f32, -4.0f32]);
+    let w_small = prepare_gpu_zonal_weights(&cov, 2, &const_area(1e-6), &opts)
+        .expect("small positive constant area should return Some");
+    assert!((w_small.area_scale - 1e-6).abs() < 1e-18);
+    assert_eq!(w_small.row_areas, vec![1.0f32, 1.0f32]);
 }
 
 #[test]
 fn prepare_weights_per_row_normalizes_by_max_and_checks_length() {
     let cov = vec![1.0; 8];
     let opts = StatsOptions::default();
-    let rows = vec![10.0, 25.0, 50.0, 20.0];
+    let areas = per_row_area(2, 4);
+    let rows = match areas.view() {
+        CellAreasView::PerRow(r) => r.to_vec(),
+        other => panic!("expected PerRow, got {other:?}"),
+    };
+    let max_a = rows.iter().copied().fold(0.0_f64, f64::max);
 
-    let w = prepare_gpu_zonal_weights(&cov, 4, &PixelAreaModel::PerRow(rows.clone()), &opts)
+    let w = prepare_gpu_zonal_weights(&cov, 4, &areas, &opts)
         .expect("matching PerRow length should be eligible");
-    assert_eq!(w.area_scale, 50.0);
-    assert_eq!(w.row_areas, vec![0.2f32, 0.5, 1.0, 0.4]);
+    assert_eq!(w.area_scale, max_a);
+    let expected: Vec<f32> = rows.iter().map(|&a| (a / max_a) as f32).collect();
+    assert_eq!(w.row_areas, expected);
 
     // Mismatched row count must be rejected.
-    assert!(
-        prepare_gpu_zonal_weights(&cov, 3, &PixelAreaModel::PerRow(rows), &opts).is_none()
-    );
-
-    // All-zero PerRow falls back to unit scale without NaN/inf.
-    let w_zero =
-        prepare_gpu_zonal_weights(&cov, 2, &PixelAreaModel::PerRow(vec![0.0, 0.0]), &opts)
-            .expect("all-zero PerRow should use unit scale");
-    assert_eq!(w_zero.area_scale, 1.0);
-    assert_eq!(w_zero.row_areas, vec![0.0f32, 0.0f32]);
+    assert!(prepare_gpu_zonal_weights(&cov, 3, &areas, &opts).is_none());
 }
 
 #[test]
@@ -101,32 +157,15 @@ fn prepare_weights_rejects_unsupported_area_models() {
     let cov = vec![1.0; 4];
     let opts = StatsOptions::default();
 
-    let lattice = PixelAreaModel::Lattice {
-        nx: 2,
-        ny: 2,
-        vals: vec![100.0; 4],
-        win_w: 2,
-        win_h: 2,
-    };
+    let lattice = lattice_area(2, 2);
+    assert!(matches!(lattice.view(), CellAreasView::Lattice { .. }));
     assert!(prepare_gpu_zonal_weights(&cov, 2, &lattice, &opts).is_none());
-
-    let separable = PixelAreaModel::Separable {
-        col_widths: vec![10.0, 10.0],
-        row_factors: vec![10.0, 10.0],
-    };
-    assert!(prepare_gpu_zonal_weights(&cov, 2, &separable, &opts).is_none());
-
-    let per_cell = PixelAreaModel::PerCell {
-        vals: vec![100.0; 4],
-        win_w: 2,
-    };
-    assert!(prepare_gpu_zonal_weights(&cov, 2, &per_cell, &opts).is_none());
 }
 
 #[test]
 fn prepare_weights_percentiles_default_and_custom() {
     let cov = vec![1.0; 4];
-    let area = PixelAreaModel::Constant(10.0);
+    let area = const_area(10.0);
 
     let empty_pcts = StatsOptions {
         percentiles: vec![],
@@ -150,7 +189,7 @@ fn prepare_weights_parallel_cov_f32_conversion_matches_scalar() {
     let cov: Vec<f64> = (0..n).map(|i| ((i % 1000) as f64) / 999.0).collect();
     let opts = StatsOptions::default();
 
-    let w = prepare_gpu_zonal_weights(&cov, 256, &PixelAreaModel::Constant(10.0), &opts)
+    let w = prepare_gpu_zonal_weights(&cov, 256, &const_area(10.0), &opts)
         .expect("large cov buffer should succeed");
     assert_eq!(w.cov_f32.len(), n);
     for (i, (&got, &src)) in w.cov_f32.iter().zip(cov.iter()).enumerate() {
@@ -172,8 +211,9 @@ fn prepare_weights_with_built_geographic_and_projected_crs_models() {
         e: -10.0,
         f: 40.0,
     };
-    let geo_model = PixelAreaModel::build(&CrsModel::Geographic, &geo_affine, 0, 0, 4, 4);
-    assert!(matches!(geo_model, PixelAreaModel::PerRow(_)));
+    let geo_grid = Grid::new(ec_affine(&geo_affine), 4, 4, GridKind::Geographic).unwrap();
+    let geo_model = cell_areas_in_crs(&CrsModel::WGS84, &geo_grid, Window::new(0, 0, 4, 4));
+    assert!(matches!(geo_model.view(), CellAreasView::PerRow(_)));
     let w_geo = prepare_gpu_zonal_weights(&cov, 4, &geo_model, &opts)
         .expect("Geographic PerRow model should be eligible");
     assert_eq!(w_geo.row_areas.len(), 4);
@@ -192,7 +232,8 @@ fn prepare_weights_with_built_geographic_and_projected_crs_models() {
         f: 4_500_000.0,
     };
     let utm_crs = CrsModel::from_epsg(32632).expect("UTM 32N should resolve");
-    let utm_model = PixelAreaModel::build(&utm_crs, &utm_affine, 0, 0, 4, 4);
+    let utm_grid = Grid::new(ec_affine(&utm_affine), 4, 4, GridKind::Planar).unwrap();
+    let utm_model = cell_areas_in_crs(&utm_crs, &utm_grid, Window::new(0, 0, 4, 4));
     let w_utm = prepare_gpu_zonal_weights(&cov, 4, &utm_model, &opts)
         .expect("small UTM model should be eligible");
     assert_eq!(w_utm.row_areas.len(), 4);
@@ -418,7 +459,7 @@ fn bands_early_none_guards() {
     };
     let vals = vec![1.0f32, 2.0, 3.0, 4.0];
     let cov = vec![1.0; 4];
-    let area = PixelAreaModel::Constant(10.0);
+    let area = const_area(10.0);
     let bands = [("b1", vals.as_slice())];
 
     // categorical == true -> None
@@ -449,10 +490,7 @@ fn bands_early_none_guards() {
     );
 
     // unsupported area model -> None
-    let unsupported = PixelAreaModel::PerCell {
-        vals: vec![10.0; 4],
-        win_w: 2,
-    };
+    let unsupported = lattice_area(2, 2);
     assert!(
         try_gpu_weighted_polygon_bands(
             &gpu,
@@ -468,7 +506,7 @@ fn bands_early_none_guards() {
     );
 
     // PerRow length mismatch -> None
-    let bad_rows = PixelAreaModel::PerRow(vec![10.0]);
+    let bad_rows = per_row_area(2, 1);
     assert!(
         try_gpu_weighted_polygon_bands(
             &gpu,
@@ -507,14 +545,14 @@ fn exprs_early_none_guards() {
     };
     let band_bufs = vec![(1u16, vec![1.0f32; 4]), (2u16, vec![2.0f32; 4])];
     let cov = vec![1.0; 4];
-    let area = PixelAreaModel::Constant(10.0);
+    let area = const_area(10.0);
     let prog = ExprProgram::compile("b1 + b2").expect("valid expr");
     let exprs = vec![("b1 + b2".to_string(), prog)];
     let default_opts = StatsOptions::default();
     fn make_params<'a>(
         cov: &'a [f64],
         opts: &'a StatsOptions,
-        area_model: &'a PixelAreaModel,
+        area_model: &'a CellAreas,
     ) -> GpuWeightedExprParams<'a> {
         GpuWeightedExprParams {
             cov,
@@ -619,10 +657,7 @@ fn exprs_early_none_guards() {
     );
 
     // unsupported area model -> None
-    let unsupported = PixelAreaModel::Separable {
-        col_widths: vec![1.0, 1.0],
-        row_factors: vec![1.0, 1.0],
-    };
+    let unsupported = lattice_area(2, 2);
     assert!(
         try_gpu_weighted_polygon_exprs(
             &gpu,
@@ -677,10 +712,7 @@ fn gpu_bands_parity_with_cpu_weighted_stats() {
         }
     }
 
-    let row_areas: Vec<f64> = (0..win_h)
-        .map(|r| 100.0 * (1.0 - 0.3 * (r as f64) / (win_h as f64)))
-        .collect();
-    let area_model = PixelAreaModel::PerRow(row_areas);
+    let area_model = per_row_area(win_w, win_h);
     let total_poly_area_px = Some(cov.iter().sum::<f64>());
     let opts = StatsOptions {
         histogram_bins: 10,
@@ -704,21 +736,7 @@ fn gpu_bands_parity_with_cpu_weighted_stats() {
 
     for ((desc, pixels), gpu_json) in [("b1", &b1), ("b2", &b2)].into_iter().zip(gpu_res.iter())
     {
-        let cpu_json = compute_weighted_band_stats_with_params(
-            pixels,
-            &WeightedStatsParams {
-                cov: &cov,
-                win_w,
-                win_h,
-                geom: WeightedGeom::Polygon {
-                    area_model: &area_model,
-                    total_area_px: total_poly_area_px,
-                },
-                area_weighted: opts.area_weighted,
-                description: desc,
-                opts: &opts,
-            },
-        );
+        let cpu_json = cpu_weighted_json(pixels, &cov, win_w, win_h, &area_model, total_poly_area_px, desc, &opts);
 
         assert_eq!(gpu_json["min"], cpu_json["min"]);
         assert_eq!(gpu_json["max"], cpu_json["max"]);
@@ -783,7 +801,7 @@ fn gpu_exprs_parity_with_cpu_weighted_stats() {
         })
         .collect();
 
-    let area_model = PixelAreaModel::Constant(25.0);
+    let area_model = const_area(25.0);
     let total_poly_area_px = Some(cov.iter().sum::<f64>());
     let opts = StatsOptions {
         histogram_bins: 10,
@@ -826,21 +844,7 @@ fn gpu_exprs_parity_with_cpu_weighted_stats() {
             }
         })
         .collect();
-    let cpu_json = compute_weighted_band_stats_with_params(
-        &cpu_px,
-        &WeightedStatsParams {
-            cov: &cov,
-            win_w,
-            win_h,
-            geom: WeightedGeom::Polygon {
-                area_model: &area_model,
-                total_area_px: total_poly_area_px,
-            },
-            area_weighted: opts.area_weighted,
-            description: expr_str,
-            opts: &opts,
-        },
-    );
+    let cpu_json = cpu_weighted_json(&cpu_px, &cov, win_w, win_h, &area_model, total_poly_area_px, expr_str, &opts);
 
     assert_eq!(gpu_json["valid_pixels"], cpu_json["valid_pixels"]);
     assert_eq!(gpu_json["description"], cpu_json["description"]);

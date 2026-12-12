@@ -72,8 +72,8 @@ fn write_single_scene_mosaicjson(path: &Path, tile: TileCoord, cog_path: &Path) 
 #[tokio::test]
 async fn uint16_single_band_png_parity_across_routes() {
     let dir = TempDir::new("parity_u16_png");
-    let tile = TileCoord { z: 10, x: 163, y: 395 };
-    let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(10, 163, 395);
+    let [minx, miny, maxx, maxy] = tile_bounds_3857(tile).to_array();
     let bbox = [minx, miny, maxx, maxy];
 
     // 16x16 uint16 single-band COG with high dynamic range values (>255) so 16-bit PNG is distinguishable.
@@ -122,8 +122,8 @@ async fn uint16_single_band_png_parity_across_routes() {
 #[tokio::test]
 async fn rgba_alpha_zero_return_mask_false_parity_across_routes() {
     let dir = TempDir::new("parity_rgba_mask_false");
-    let tile = TileCoord { z: 10, x: 163, y: 395 };
-    let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(10, 163, 395);
+    let [minx, miny, maxx, maxy] = tile_bounds_3857(tile).to_array();
     let bbox = [minx, miny, maxx, maxy];
 
     // 16x16 RGBA uint8 COG:
@@ -212,8 +212,8 @@ async fn rgba_alpha_zero_return_mask_false_parity_across_routes() {
 #[tokio::test]
 async fn opaque_rgb_omitted_extension_auto_jpeg_parity_across_routes() {
     let dir = TempDir::new("parity_auto_jpeg");
-    let tile = TileCoord { z: 10, x: 163, y: 395 };
-    let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(10, 163, 395);
+    let [minx, miny, maxx, maxy] = tile_bounds_3857(tile).to_array();
     let bbox = [minx, miny, maxx, maxy];
 
     let mut pixels = Vec::with_capacity(16 * 16 * 3);
@@ -268,8 +268,8 @@ async fn opaque_rgb_omitted_extension_auto_jpeg_parity_across_routes() {
 #[tokio::test]
 async fn multi_cog_first_grey_alpha_keeps_second_cog() {
     let dir = TempDir::new("parity_grey_alpha_multi");
-    let tile = TileCoord { z: 10, x: 163, y: 395 };
-    let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(10, 163, 395);
+    let [minx, miny, maxx, maxy] = tile_bounds_3857(tile).to_array();
     let bbox = [minx, miny, maxx, maxy];
 
     // First COG: grey + alpha (samples_per_pixel = 2, data_band_count = 1), value = 42.

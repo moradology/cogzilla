@@ -76,7 +76,7 @@ fn count_npy_mask_valid_pixels(npy: &[u8], expected_dim: usize) -> usize {
 }
 
 fn write_3band_u8_nodata7(path: &Path, tile: TileCoord, dim: u32) {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bytes = GeoTiffBuilder::new(dim, dim)
         .bounds([min_x, min_y, max_x, max_y])
         .epsg(3857)
@@ -108,7 +108,7 @@ fn write_3band_u8_nodata7(path: &Path, tile: TileCoord, dim: u32) {
 }
 
 fn write_3band_i16_nodata7(path: &Path, tile: TileCoord, dim: u32) {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bytes = GeoTiffBuilder::new(dim, dim)
         .bounds([min_x, min_y, max_x, max_y])
         .epsg(3857)
@@ -138,7 +138,7 @@ fn write_3band_i16_nodata7(path: &Path, tile: TileCoord, dim: u32) {
 }
 
 fn write_3band_f32_nodata_nan(path: &Path, tile: TileCoord, dim: u32) {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bytes = GeoTiffBuilder::new(dim, dim)
         .bounds([min_x, min_y, max_x, max_y])
         .epsg(3857)
@@ -166,7 +166,7 @@ fn write_3band_f32_nodata_nan(path: &Path, tile: TileCoord, dim: u32) {
 #[tokio::test]
 async fn mosaic_npy_nodata_masks_only_when_all_bands_equal_nodata() {
     let dir = TempDir::new("mosaic_npy_nodata_1283");
-    let tile = TileCoord { z: 9, x: 270, y: 173 };
+    let tile = TileCoord::new(9, 270, 173);
     let dim = 256u32;
     let n_px = (dim * dim) as usize;
     let expected_valid = n_px - 10;

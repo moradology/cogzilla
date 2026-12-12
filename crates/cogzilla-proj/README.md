@@ -1,14 +1,17 @@
 # cogzilla-proj
 
-Zero-unsafe, pure-Rust coordinate reference system (CRS), EPSG, ellipsoid, geodesic, Web Mercator, GCP, and RPC projection engine for [Cogzilla](https://github.com/moradology/cogzilla).
+Cogzilla's projection layer: a thin facade over the external [`pure-proj`](https://github.com/moradology/pure-proj) pure-Rust CRS / EPSG / WKT / geodesic / RPC / GCP engine, plus the Cogzilla-specific `CoordPlan` tile reprojection planner and TiTiler-compatible TMS zoom-range estimators.
 
-Replaces external `libproj` / `GDAL` runtime dependencies with closed-form map projections, datum shifts, adaptive reprojection grids, and WGS84 geodesics.
+Everything `pure-proj` exports is re-exported unchanged; the CRS engine's own tests live in that crate.
 
 ## Main Public Entry Points
 
-- `CrsModel` (`from_epsg`, `from_user_str`, `transform_point`, `from_lonlat_deg`, `to_lonlat_deg`, `is_web_mercator`), `LonDomain` — CRS representation and point transformation.
-- `parse_coord_crs_with_epsg`, `extract_epsg_from_wkt`, `validate_wkt_against_epsg`, `lookup_epsg`, `EpsgDef` — EPSG and WKT CRS resolution and validation.
+- `CrsModel` (`from_epsg`, `from_user_str`, `from_wkt`, `transformer_to`, `from_lonlat_deg`, `to_lonlat_deg`, `is_web_mercator`), `Transformer`, `LonDomain` — CRS representation and point transformation.
+- `wkt::extract_epsg`, `wkt::DeclaredCrs`, `epsg_codes`, `crs_model_from_crs` — EPSG and WKT CRS resolution and validation.
+- `CrsZoomExt`, `RpcZoomExt` — TiTiler-compatible `(minzoom, maxzoom)` estimation for `CrsModel` / `RpcModel`.
+- `ProjErrorExt::error_kind` — bridge from `pure_proj::CrsError` / `TransformError` / `GeoKeyError` to the workspace-wide `cogzilla_rt::ErrorKind`.
 - `CoordPlan`, `RpcPlanSpec`, `fill_adaptive_grid`, `AdaptiveGridConfig` — tile, bounding-box, and RPC reprojection coordinate plans.
+- `edge_bounds::EdgeBoundsAcc`, `edge_bounds::walk_edge_bounds` — raster edge-walk bounding-box accumulation.
 - `TransverseMercator`, `LambertConformalConic`, `AlbersEqualArea`, `PolarStereographic`, `HotineObliqueMercator`, `HotineObliqueMercatorParams`, `Krovak`, `KrovakParams`, `Ellipsoid`, `HelmertTransform` — closed-form projections and datum transforms.
 - `geodesic_inverse`, `geodesic_direct` — WGS84 ellipsoidal geodesics.
 - `RpcModel`, `ElevationSampler`, `fit_gcps`, `GcpPoly` — RPC orthorectification and Ground Control Point warps.
@@ -29,18 +32,18 @@ use cogzilla_proj::CrsModel;
 let mercator = CrsModel::from_epsg(3857)?;
 assert!(mercator.is_web_mercator());
 
-let (x, y) = CrsModel::Geographic
-    .transform_point(&mercator, -122.4194, 37.7749)
-    .expect("valid WGS84 coordinate");
+let (x, y) = CrsModel::WGS84
+    .transformer_to(&mercator)
+    .point(-122.4194, 37.7749)?;
 let (lon, lat) = mercator.to_lonlat_deg(x, y);
 assert!((lon - (-122.4194)).abs() < 1e-6);
 assert!((lat - 37.7749).abs() < 1e-6);
-# Ok::<(), cogzilla_proj::ProjError>(())
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 ## Features & Toolchain Requirements
 
-- **No Cargo features**: pure Rust with `#![forbid(unsafe_code)]` / zero-unsafe design and no `libproj` or C dependencies.
+- **`projjson`**: forwards to `pure-proj/projjson` (PROJJSON parameter extraction). Pure Rust, `#![forbid(unsafe_code)]`, no `libproj` or C dependencies.
 - **No native C toolchain required**: compiles cleanly on native targets and `wasm32-unknown-unknown`.
 
 ## Pre-1.0 Compatibility

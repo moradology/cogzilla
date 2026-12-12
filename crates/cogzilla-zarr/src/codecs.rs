@@ -380,12 +380,51 @@ fn decompress_bytes_stage(
             exact_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES),
             chunk_key,
         ),
-        Compressor::Blosc => crate::blosc::decompress_blosc(
+        Compressor::Blosc => decompress_blosc(
             buf,
             exact_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES),
             chunk_key,
         ),
     }
+}
+
+fn blosc_err(chunk_key: &str, e: blosc_decode::Error) -> ZarrError {
+    ZarrError::Codec {
+        codec: "blosc".into(),
+        chunk_key: chunk_key.into(),
+        detail: e.to_string(),
+    }
+}
+
+/// Blosc decode limits capping the decoded size at `expected` (and `MAX_DECODED_CHUNK_BYTES`).
+fn blosc_limits(expected: usize) -> blosc_decode::DecodeLimits {
+    blosc_decode::DecodeLimits::new(expected.min(MAX_DECODED_CHUNK_BYTES))
+}
+
+/// Decompress a Blosc 1.x buffer, enforcing `expected` and `MAX_DECODED_CHUNK_BYTES` before
+/// allocating. Reuses a thread-local [`blosc_decode::Scratch`] workspace trimmed to
+/// [`MAX_RETAINED_SHUFFLE_SCRATCH_BYTES`] after each call.
+pub(crate) fn decompress_blosc(
+    src: &[u8],
+    expected: usize,
+    chunk_key: &str,
+) -> Result<Vec<u8>, ZarrError> {
+    with_blosc_scratch(|scratch| scratch.decompress_with(src, blosc_limits(expected)))
+        .map_err(|e| blosc_err(chunk_key, e))
+}
+
+thread_local! {
+    static BLOSC_SCRATCH: std::cell::RefCell<blosc_decode::Scratch> =
+        std::cell::RefCell::new(blosc_decode::Scratch::new());
+}
+
+fn with_blosc_scratch<R>(f: impl FnOnce(&mut blosc_decode::Scratch) -> R) -> R {
+    BLOSC_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let out = f(&mut scratch);
+        scratch.shrink_to(MAX_RETAINED_SHUFFLE_SCRATCH_BYTES);
+        out
+    })
 }
 
 /// Cap retained thread-local shuffle scratch buffers so a single huge chunk cannot pin excessive
@@ -1625,21 +1664,24 @@ impl PlaneSlicePlan {
                 }
             }
             Some(Compressor::Blosc) => {
-                let Some(dec) = crate::blosc::BloscBlockDecoder::open_prefix(
+                let dec = match blosc_decode::Chunk::open_prefix(
                     prefix,
-                    full_compressed_len,
-                    self.wire_total_bytes,
-                    chunk_key,
-                )? else {
-                    return Ok(None);
+                    usize::try_from(full_compressed_len).unwrap_or(usize::MAX),
+                    blosc_limits(self.wire_total_bytes),
+                )
+                .map_err(|e| blosc_err(chunk_key, e))?
+                {
+                    blosc_decode::PrefixOpen::Ready(dec) => dec,
+                    // The prefix does not reach the block-offset table: fall back to a full read.
+                    blosc_decode::PrefixOpen::NeedMore { .. } => return Ok(None),
                 };
-                let bsize = dec.blocksize();
+                let bsize = dec.header().blocksize();
                 if self.ch == 0
                     || self.cw == 0
                     || self.y_stride_bytes == 0
                     || self.x_stride_bytes == 0
                     || !bsize.is_multiple_of(self.elem_size)
-                    || !dec.nbytes().is_multiple_of(self.elem_size)
+                    || !dec.header().nbytes().is_multiple_of(self.elem_size)
                     || !self.base_bytes.is_multiple_of(self.elem_size)
                     || !self.y_stride_bytes.is_multiple_of(self.elem_size)
                     || !self.x_stride_bytes.is_multiple_of(self.elem_size)
@@ -1649,7 +1691,7 @@ impl PlaneSlicePlan {
                 let j_start = self.base_bytes / bsize;
                 let j_end = ((end_bytes.saturating_sub(1)) / bsize).min(dec.nblocks().saturating_sub(1));
                 for j in j_start..=j_end {
-                    if !dec.block_in_prefix(j) {
+                    if !dec.block_available(j) {
                         return Ok(None);
                     }
                 }
@@ -1665,7 +1707,7 @@ impl PlaneSlicePlan {
     /// into a contiguous 2-D plane (avoiding full-volume allocation and transpose).
     pub(crate) fn stream_blosc_blocks_to_plane_bytes(
         &self,
-        dec: &crate::blosc::BloscBlockDecoder<'_>,
+        dec: &blosc_decode::Chunk<'_>,
         chunk_key: &str,
     ) -> Result<Vec<u8>, ZarrError> {
         self.stream_blosc_block_range_to_plane_bytes(
@@ -1677,7 +1719,7 @@ impl PlaneSlicePlan {
 
     fn stream_blosc_block_range_to_plane_bytes(
         &self,
-        dec: &crate::blosc::BloscBlockDecoder<'_>,
+        dec: &blosc_decode::Chunk<'_>,
         block_range: std::ops::RangeInclusive<usize>,
         chunk_key: &str,
     ) -> Result<Vec<u8>, ZarrError> {
@@ -1695,63 +1737,66 @@ impl PlaneSlicePlan {
                 (self.cw, self.x_stride_bytes, self.ch, self.y_stride_bytes, false)
             };
         let inner_max_off = inner_len.saturating_sub(1).saturating_mul(inner_stride);
-        let bsize = dec.blocksize();
 
-        let mut scratch = crate::blosc::BloscScratch::default();
         let mut block_buf = vec![0u8; dec.max_block_len()];
 
-        for j in block_range {
-            // Decode every block in `block_range` into bounded L2 scratch (the full-chunk path
-            // covers `0..nblocks` to preserve whole-chunk corruption semantics; prefix reads cover
-            // only `j_start..=j_end`).
-            let cur_bsize = dec.decode_block_into(j, &mut block_buf, &mut scratch, chunk_key)?;
-            let b_lo = j * bsize;
-            let b_hi = b_lo + cur_bsize;
-            if b_hi <= self.base_bytes {
-                continue;
-            }
-            let o_end = ((b_hi - 1 - self.base_bytes) / outer_stride).min(outer_len - 1);
-            let o_start = if b_lo > self.base_bytes + inner_max_off {
-                (b_lo - (self.base_bytes + inner_max_off)).div_ceil(outer_stride)
-            } else {
-                0
-            };
-            if o_start > o_end {
-                continue;
-            }
-
-            let blk = &block_buf[..cur_bsize];
-            for o in o_start..=o_end {
-                let o_base = self.base_bytes + o * outer_stride;
-                if o_base >= b_hi {
-                    break;
+        with_blosc_scratch(|scratch| -> Result<(), ZarrError> {
+            for j in block_range {
+                // Decode every block in `block_range` into bounded L2 scratch (the full-chunk path
+                // covers `0..nblocks` to preserve whole-chunk corruption semantics; prefix reads cover
+                // only `j_start..=j_end`).
+                let cur_bsize = dec
+                    .decode_block_into(j, &mut block_buf, scratch)
+                    .map_err(|e| blosc_err(chunk_key, e))?;
+                let b_lo = dec.block_range(j).map_or(0, |r| r.start);
+                let b_hi = b_lo + cur_bsize;
+                if b_hi <= self.base_bytes {
+                    continue;
                 }
-                let i_start = if b_lo > o_base {
-                    (b_lo - o_base).div_ceil(inner_stride)
+                let o_end = ((b_hi - 1 - self.base_bytes) / outer_stride).min(outer_len - 1);
+                let o_start = if b_lo > self.base_bytes + inner_max_off {
+                    (b_lo - (self.base_bytes + inner_max_off)).div_ceil(outer_stride)
                 } else {
                     0
                 };
-                let i_end = ((b_hi - 1 - o_base) / inner_stride).min(inner_len - 1);
-                if i_start > i_end {
+                if o_start > o_end {
                     continue;
                 }
-                if inner_stride == elem_size && outer_is_y {
-                    let rel = (o_base + i_start * elem_size) - b_lo;
-                    let dst_off = (o * cw + i_start) * elem_size;
-                    let run_bytes = (i_end - i_start + 1) * elem_size;
-                    plane[dst_off..dst_off + run_bytes]
-                        .copy_from_slice(&blk[rel..rel + run_bytes]);
-                } else {
-                    for i in i_start..=i_end {
-                        let rel = (o_base + i * inner_stride) - b_lo;
-                        let dst_px = if outer_is_y { o * cw + i } else { i * cw + o };
-                        let dst_off = dst_px * elem_size;
-                        plane[dst_off..dst_off + elem_size]
-                            .copy_from_slice(&blk[rel..rel + elem_size]);
+
+                let blk = &block_buf[..cur_bsize];
+                for o in o_start..=o_end {
+                    let o_base = self.base_bytes + o * outer_stride;
+                    if o_base >= b_hi {
+                        break;
+                    }
+                    let i_start = if b_lo > o_base {
+                        (b_lo - o_base).div_ceil(inner_stride)
+                    } else {
+                        0
+                    };
+                    let i_end = ((b_hi - 1 - o_base) / inner_stride).min(inner_len - 1);
+                    if i_start > i_end {
+                        continue;
+                    }
+                    if inner_stride == elem_size && outer_is_y {
+                        let rel = (o_base + i_start * elem_size) - b_lo;
+                        let dst_off = (o * cw + i_start) * elem_size;
+                        let run_bytes = (i_end - i_start + 1) * elem_size;
+                        plane[dst_off..dst_off + run_bytes]
+                            .copy_from_slice(&blk[rel..rel + run_bytes]);
+                    } else {
+                        for i in i_start..=i_end {
+                            let rel = (o_base + i * inner_stride) - b_lo;
+                            let dst_px = if outer_is_y { o * cw + i } else { i * cw + o };
+                            let dst_off = dst_px * elem_size;
+                            plane[dst_off..dst_off + elem_size]
+                                .copy_from_slice(&blk[rel..rel + elem_size]);
+                        }
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
         if let Some(endian) = self.swap_from {
             convert_endian_to_native(&mut plane, self.dtype.component_bytes(), endian);
         }
@@ -1773,33 +1818,29 @@ impl PlaneSlicePlan {
                 Ok(self.gather_plane_bytes(payload, self.base_bytes))
             }
             Some(Compressor::Blosc) => {
-                let dec = crate::blosc::BloscBlockDecoder::open(
-                    payload,
-                    self.wire_total_bytes,
-                    chunk_key,
-                )?;
-                if dec.nbytes() != self.wire_total_bytes {
+                let dec = blosc_decode::Chunk::open(payload, blosc_limits(self.wire_total_bytes))
+                    .map_err(|e| blosc_err(chunk_key, e))?;
+                if dec.header().nbytes() != self.wire_total_bytes {
                     return Err(ZarrError::Codec {
                         codec: "blosc".into(),
                         chunk_key: chunk_key.to_string(),
                         detail: format!(
                             "decoded blosc chunk len {} does not match expected {}",
-                            dec.nbytes(),
+                            dec.header().nbytes(),
                             self.wire_total_bytes
                         ),
                     });
                 }
-                if let Some(mc) = dec.memcpy_slice() {
+                if let Some(mc) = dec.stored_bytes() {
                     return Ok(self.gather_plane_bytes(mc, self.base_bytes));
                 }
-                let bsize = dec.blocksize();
-                if !dec.do_delta()
-                    && self.ch > 0
+                let bsize = dec.header().blocksize();
+                if self.ch > 0
                     && self.cw > 0
                     && self.y_stride_bytes > 0
                     && self.x_stride_bytes > 0
                     && bsize.is_multiple_of(self.elem_size)
-                    && dec.nbytes().is_multiple_of(self.elem_size)
+                    && dec.header().nbytes().is_multiple_of(self.elem_size)
                     && self.base_bytes.is_multiple_of(self.elem_size)
                     && self.y_stride_bytes.is_multiple_of(self.elem_size)
                     && self.x_stride_bytes.is_multiple_of(self.elem_size)
@@ -1809,7 +1850,7 @@ impl PlaneSlicePlan {
                     ));
                 }
                 let decoded =
-                    crate::blosc::decompress_blosc(payload, self.wire_total_bytes, chunk_key)?;
+                    decompress_blosc(payload, self.wire_total_bytes, chunk_key)?;
                 Ok(Cow::Owned(
                     self.gather_plane_bytes(&decoded, self.base_bytes)
                         .into_owned(),

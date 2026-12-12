@@ -8,10 +8,7 @@ pub use cogzilla_raster::env_parse::{env_truthy, parse_bool_str};
 /// Read `key` from the process environment and return `true` iff it parses as a falsy boolean
 /// (`0`, `false`, `no`, `off`, case-insensitive, trimmed).
 pub fn env_falsy(key: &str) -> bool {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| parse_bool_str(&v))
-        == Some(false)
+    std::env::var(key).ok().and_then(|v| parse_bool_str(&v)) == Some(false)
 }
 
 #[cfg(test)]

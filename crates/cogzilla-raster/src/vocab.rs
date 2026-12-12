@@ -1,284 +1,28 @@
 //! Canonical plain-data geospatial vocabulary types shared across cogzilla crates.
 //!
-//! Provides [`Bounds`], [`Size`], [`PixelWindow`], [`ValueRange`], [`Crs`], [`ByteRange`], and
-//! [`BandIndex`] with zero external dependencies so foundation, I/O, kernel, projection, and
-//! server crates share one strongly typed vocabulary instead of bare `[f64; 4]`, `(u32, u32)`,
-//! `(f32, f32)`, loose CRS string/EPSG pairs, ambiguous `(start, end)` vs `(offset, len)` byte
-//! tuples, or untyped 0-based vs 1-based band indices.
+//! Re-exports [`Bounds`] and [`LonSpan`] from `pure-proj` and defines [`Size`], [`ValueRange`],
+//! [`Crs`], [`ParseEnumError`], [`PixelWindow`], [`ByteRange`], and [`BandIndex`].
 
 use std::fmt;
 use std::num::NonZeroU16;
 use std::ops::Range;
 use std::str::FromStr;
 
-use crate::ParseEnumError;
+// Geometry vocabulary lives in the external `pure-proj` crate; re-exported here so every
+// workspace crate shares one nominal type.
+pub use pure_proj::{Bounds, LonSpan};
 
-/// Axis-aligned 2D bounding box `[min_x, min_y, max_x, max_y]` in a CRS's native units.
-///
-/// For WGS84 geographic bounds, [`Bounds::intersects_wgs84`] handles standard `[-180, 180]`
-/// intervals, RFC 7946 antimeridian-crossing bounds (`min_x > max_x`), unwrapped `0..360`
-/// bounds, and negative west-antimeridian bounds (`[-190, -170]`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Bounds {
-    /// Minimum X coordinate (west / left).
-    pub min_x: f64,
-    /// Minimum Y coordinate (south / bottom).
-    pub min_y: f64,
-    /// Maximum X coordinate (east / right).
-    pub max_x: f64,
-    /// Maximum Y coordinate (north / top).
-    pub max_y: f64,
-}
+/// Error returned when parsing a [`Crs`] from a string fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseEnumError(pub String);
 
-impl Bounds {
-    /// Construct a [`Bounds`] directly from its four corners.
-    #[inline]
-    pub const fn new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Self {
-        Self {
-            min_x,
-            min_y,
-            max_x,
-            max_y,
-        }
-    }
-
-    /// Extract finite horizontal bounds from a 2D or 3D bbox in axis order.
-    /// The third ordinate in each 3D corner is ignored.
-    pub fn from_bbox_ordinates<T>(coords: &[T], number: impl Fn(&T) -> Option<f64>) -> Option<Self> {
-        let (xmin, ymin, xmax, ymax) = match coords {
-            [xmin, ymin, xmax, ymax] | [xmin, ymin, _, xmax, ymax, _] => (xmin, ymin, xmax, ymax),
-            _ => return None,
-        };
-        let bounds = Self::new(number(xmin)?, number(ymin)?, number(xmax)?, number(ymax)?);
-        bounds.is_finite().then_some(bounds)
-    }
-
-    /// Construct a validated [`Bounds`], returning `None` if any coordinate is non-finite
-    /// or if `min_x > max_x` or `min_y > max_y`.
-    #[inline]
-    pub fn try_new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Option<Self> {
-        let b = Self::new(min_x, min_y, max_x, max_y);
-        (b.is_finite() && b.min_x <= b.max_x && b.min_y <= b.max_y).then_some(b)
-    }
-
-    /// Construct a [`Bounds`] from `[min_x, min_y, max_x, max_y]`.
-    #[inline]
-    pub const fn from_array(arr: [f64; 4]) -> Self {
-        Self {
-            min_x: arr[0],
-            min_y: arr[1],
-            max_x: arr[2],
-            max_y: arr[3],
-        }
-    }
-
-    /// Convert this [`Bounds`] to `[min_x, min_y, max_x, max_y]`.
-    #[inline]
-    pub const fn to_array(self) -> [f64; 4] {
-        [self.min_x, self.min_y, self.max_x, self.max_y]
-    }
-
-    /// Horizontal span `max_x - min_x`.
-    #[inline]
-    pub fn width(self) -> f64 {
-        self.max_x - self.min_x
-    }
-
-    /// Vertical span `max_y - min_y`.
-    #[inline]
-    pub fn height(self) -> f64 {
-        self.max_y - self.min_y
-    }
-
-    /// Midpoint `(cx, cy)` of the bounding box.
-    #[inline]
-    pub fn center(self) -> (f64, f64) {
-        (
-            0.5 * (self.min_x + self.max_x),
-            0.5 * (self.min_y + self.max_y),
-        )
-    }
-
-    /// Returns `true` when all four coordinates are finite (neither `NaN` nor `±inf`).
-    #[inline]
-    pub fn is_finite(self) -> bool {
-        self.min_x.is_finite()
-            && self.min_y.is_finite()
-            && self.max_x.is_finite()
-            && self.max_y.is_finite()
-    }
-
-    /// Returns `true` when `(x, y)` lies inside or on the boundary of this box.
-    #[inline]
-    pub fn contains(self, x: f64, y: f64) -> bool {
-        x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
-    }
-
-    /// Returns `true` when two axis-aligned planar boxes intersect (inclusive of shared edges).
-    #[inline]
-    pub fn intersects(self, other: Self) -> bool {
-        self.min_x <= other.max_x
-            && self.max_x >= other.min_x
-            && self.min_y <= other.max_y
-            && self.max_y >= other.min_y
-    }
-
-    /// Antimeridian-aware WGS84 intersection test (inclusive of shared edges and the `±180°` seam).
-    ///
-    /// Supports standard `[-180, 180]` boxes, RFC 7946 antimeridian-crossing boxes
-    /// (`min_x > max_x`, e.g. `[170, -10, -170, 10]`), unwrapped `0..360` boxes
-    /// (e.g. `[170, -10, 190, 10]`), negative west-antimeridian boxes (`[-190, -10, -170, 10]`),
-    /// and global `>= 360°` extents. Returns `false` if any coordinate is non-finite.
-    pub fn intersects_wgs84(self, other: Self) -> bool {
-        if !self.is_finite() || !other.is_finite() {
-            return false;
-        }
-        // Accept latitude endpoints in either order.
-        let (ay0, ay1) = (self.min_y.min(self.max_y), self.min_y.max(self.max_y));
-        let (by0, by1) = (other.min_y.min(other.max_y), other.min_y.max(other.max_y));
-        if ay0 > by1 || ay1 < by0 {
-            return false;
-        }
-
-        self.normalize_wgs84_lon_span()
-            .zip(other.normalize_wgs84_lon_span())
-            .is_some_and(|(a, b)| a.intersects(b))
-    }
-
-    fn normalize_wgs84_lon_span(self) -> Option<LonSpan> {
-        LonSpan::from_west_east(self.min_x, self.max_x)
-    }
-
-    /// Smallest axis-aligned bounding box enclosing both `self` and `other`.
-    #[inline]
-    pub fn union(self, other: Self) -> Self {
-        Self {
-            min_x: self.min_x.min(other.min_x),
-            min_y: self.min_y.min(other.min_y),
-            max_x: self.max_x.max(other.max_x),
-            max_y: self.max_y.max(other.max_y),
-        }
-    }
-
-    /// Expand (or shrink when negative) the bounding box by `dx` on left/right and `dy` on bottom/top.
-    #[inline]
-    pub fn expand(self, dx: f64, dy: f64) -> Self {
-        Self {
-            min_x: self.min_x - dx,
-            min_y: self.min_y - dy,
-            max_x: self.max_x + dx,
-            max_y: self.max_y + dy,
-        }
+impl std::fmt::Display for ParseEnumError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
-/// A closed, eastward longitude interval. Zero width is a meridian and 360° is the globe.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LonSpan {
-    west: f64,
-    width: f64,
-}
-
-impl LonSpan {
-    /// Construct from finite longitudes. A positive full turn covers the globe.
-    /// A reversed east endpoint advances by as many whole turns as needed.
-    pub fn from_west_east(west: f64, east: f64) -> Option<Self> {
-        if !west.is_finite() || !east.is_finite() {
-            return None;
-        }
-        let delta = east - west;
-        let west = Self::wrap(west);
-        let width = if delta < 0.0 {
-            Self::distance(west, Self::wrap(east))
-        } else {
-            delta
-        };
-        if width >= 360.0 {
-            Some(Self { west: -180.0, width: 360.0 })
-        } else {
-            Some(Self { west, width })
-        }
-    }
-
-    fn wrap(lon: f64) -> f64 {
-        let lon = lon % 360.0;
-        if lon >= 180.0 {
-            lon - 360.0
-        } else if lon < -180.0 {
-            lon + 360.0
-        } else {
-            lon
-        }
-    }
-
-    // Eastward distance between canonical meridians, measured through the seam if needed.
-    fn distance(west: f64, east: f64) -> f64 {
-        if west <= east { east - west } else { (180.0 - west) + (east + 180.0) }
-    }
-
-    /// One or two closed pieces in ascending longitude order within `[-180, 180]`.
-    pub fn parts(self) -> impl Iterator<Item = (f64, f64)> {
-        let to_seam = 180.0 - self.west;
-        let (first, second) = if self.width > to_seam {
-            ((-180.0, (self.width - to_seam) - 180.0), Some((self.west, 180.0)))
-        } else {
-            // Adding a rounded width back to west can overshoot an exact seam endpoint.
-            let east = if self.width == to_seam { 180.0 } else { self.west + self.width };
-            ((self.west, east), None)
-        };
-        std::iter::once(first).chain(second)
-    }
-
-    /// Eastward angular width in degrees.
-    pub fn width(self) -> f64 {
-        self.width
-    }
-
-    /// Longitude halfway along the arc, in degrees. The full globe is centered on Greenwich.
-    pub fn midpoint(self) -> f64 {
-        let mid = self.west + self.width / 2.0;
-        if mid > 180.0 { mid - 360.0 } else { mid }
-    }
-
-    /// Whether the arcs overlap, including contact across the ±180° seam.
-    pub fn intersects(self, other: Self) -> bool {
-        Self::distance(self.west, other.west) <= self.width
-            || Self::distance(other.west, self.west) <= other.width
-    }
-
-    /// Smallest arc enclosing all inputs, or `None` for empty input. Equal largest gaps
-    /// are resolved by choosing the enclosing arc with the lowest canonical west.
-    pub fn enclosing(spans: impl IntoIterator<Item = Self>) -> Option<Self> {
-        let mut parts: Vec<_> = spans.into_iter().flat_map(Self::parts).collect();
-        parts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let &(first, mut end) = parts.first()?;
-        let last = parts.iter().map(|p| p.1).fold(end, f64::max);
-        let mut gap = (180.0 - last) + (first + 180.0);
-        let (mut west, mut east) = (first, last);
-        for &(left, right) in &parts[1..] {
-            if left - end > gap {
-                gap = left - end;
-                (west, east) = (left, end);
-            }
-            end = end.max(right);
-        }
-        Self::from_west_east(west, east)
-    }
-}
-
-impl From<[f64; 4]> for Bounds {
-    #[inline]
-    fn from(arr: [f64; 4]) -> Self {
-        Self::from_array(arr)
-    }
-}
-
-impl From<Bounds> for [f64; 4] {
-    #[inline]
-    fn from(bounds: Bounds) -> Self {
-        bounds.to_array()
-    }
-}
+impl std::error::Error for ParseEnumError {}
 
 /// 2D raster / tile dimensions in pixels (`width × height`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -329,91 +73,6 @@ impl From<Size> for (u32, u32) {
     #[inline]
     fn from(size: Size) -> Self {
         (size.width, size.height)
-    }
-}
-
-/// Checked non-empty half-open 2D pixel window `[col_start..col_end) × [row_start..row_end)`.
-///
-/// Both column and row ranges are zero-based and guaranteed non-empty (`start < end`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PixelWindow {
-    cols: Range<u32>,
-    rows: Range<u32>,
-}
-
-impl PixelWindow {
-    /// Construct a validated half-open [`PixelWindow`], returning `None` if either range is
-    /// empty or reversed (`start >= end`).
-    #[inline]
-    pub fn new(cols: Range<u32>, rows: Range<u32>) -> Option<Self> {
-        (cols.start < cols.end && rows.start < rows.end).then_some(Self { cols, rows })
-    }
-
-    /// Construct a validated half-open [`PixelWindow`] from `[x0, y0, x1, y1]`
-    /// (`[col_start, row_start, col_end, row_end]`), returning `None` if empty or reversed.
-    #[inline]
-    pub fn from_xy_bounds([x0, y0, x1, y1]: [u32; 4]) -> Option<Self> {
-        Self::new(x0..x1, y0..y1)
-    }
-
-    /// Return this window as half-open `[col_start, row_start, col_end, row_end]` (`[x0, y0, x1, y1]`).
-    #[inline]
-    pub const fn to_xy_bounds(&self) -> [u32; 4] {
-        [self.cols.start, self.rows.start, self.cols.end, self.rows.end]
-    }
-
-    /// Half-open column range `col_start..col_end`.
-    #[inline]
-    pub fn cols(&self) -> Range<u32> {
-        self.cols.clone()
-    }
-
-    /// Half-open row range `row_start..row_end`.
-    #[inline]
-    pub fn rows(&self) -> Range<u32> {
-        self.rows.clone()
-    }
-
-    /// Inclusive start column index.
-    #[inline]
-    pub const fn col_start(&self) -> u32 {
-        self.cols.start
-    }
-
-    /// Exclusive end column index.
-    #[inline]
-    pub const fn col_end(&self) -> u32 {
-        self.cols.end
-    }
-
-    /// Inclusive start row index.
-    #[inline]
-    pub const fn row_start(&self) -> u32 {
-        self.rows.start
-    }
-
-    /// Exclusive end row index.
-    #[inline]
-    pub const fn row_end(&self) -> u32 {
-        self.rows.end
-    }
-
-    /// Window width in pixels (`col_end - col_start`), always `>= 1`.
-    #[inline]
-    pub const fn width(&self) -> u32 {
-        self.cols.end - self.cols.start
-    }
-
-    /// Window height in pixels (`row_end - row_start`), always `>= 1`.
-    #[inline]
-    pub const fn height(&self) -> u32 {
-        self.rows.end - self.rows.start
-    }
-
-    /// Window dimensions as a [`Size`].
-    #[inline]
-    pub const fn size(&self) -> Size {
-        Size::new(self.width(), self.height())
     }
 }
 
@@ -592,6 +251,91 @@ impl FromStr for Crs {
         Err(ParseEnumError(format!(
             "invalid CRS '{s}' (expected EPSG:<code>, OGC:CRS84, OGC URI, WKT, or PROJ4 string)"
         )))
+    }
+}
+
+/// Checked non-empty half-open 2D pixel window `[col_start..col_end) × [row_start..row_end)`.
+///
+/// Both column and row ranges are zero-based and guaranteed non-empty (`start < end`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PixelWindow {
+    cols: Range<u32>,
+    rows: Range<u32>,
+}
+
+impl PixelWindow {
+    /// Construct a validated half-open [`PixelWindow`], returning `None` if either range is
+    /// empty or reversed (`start >= end`).
+    #[inline]
+    pub fn new(cols: Range<u32>, rows: Range<u32>) -> Option<Self> {
+        (cols.start < cols.end && rows.start < rows.end).then_some(Self { cols, rows })
+    }
+
+    /// Construct a validated half-open [`PixelWindow`] from `[x0, y0, x1, y1]`
+    /// (`[col_start, row_start, col_end, row_end]`), returning `None` if empty or reversed.
+    #[inline]
+    pub fn from_xy_bounds([x0, y0, x1, y1]: [u32; 4]) -> Option<Self> {
+        Self::new(x0..x1, y0..y1)
+    }
+
+    /// Return this window as half-open `[col_start, row_start, col_end, row_end]` (`[x0, y0, x1, y1]`).
+    #[inline]
+    pub const fn to_xy_bounds(&self) -> [u32; 4] {
+        [self.cols.start, self.rows.start, self.cols.end, self.rows.end]
+    }
+
+    /// Half-open column range `col_start..col_end`.
+    #[inline]
+    pub fn cols(&self) -> Range<u32> {
+        self.cols.clone()
+    }
+
+    /// Half-open row range `row_start..row_end`.
+    #[inline]
+    pub fn rows(&self) -> Range<u32> {
+        self.rows.clone()
+    }
+
+    /// Inclusive start column index.
+    #[inline]
+    pub const fn col_start(&self) -> u32 {
+        self.cols.start
+    }
+
+    /// Exclusive end column index.
+    #[inline]
+    pub const fn col_end(&self) -> u32 {
+        self.cols.end
+    }
+
+    /// Inclusive start row index.
+    #[inline]
+    pub const fn row_start(&self) -> u32 {
+        self.rows.start
+    }
+
+    /// Exclusive end row index.
+    #[inline]
+    pub const fn row_end(&self) -> u32 {
+        self.rows.end
+    }
+
+    /// Window width in pixels (`col_end - col_start`), always `>= 1`.
+    #[inline]
+    pub const fn width(&self) -> u32 {
+        self.cols.end - self.cols.start
+    }
+
+    /// Window height in pixels (`row_end - row_start`), always `>= 1`.
+    #[inline]
+    pub const fn height(&self) -> u32 {
+        self.rows.end - self.rows.start
+    }
+
+    /// Window dimensions as a [`Size`].
+    #[inline]
+    pub const fn size(&self) -> Size {
+        Size::new(self.width(), self.height())
     }
 }
 

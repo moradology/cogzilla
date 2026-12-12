@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use cogzilla_catalog::{
     CatalogQuery, GeoparquetCatalog, GeoparquetOptions, SceneCatalog, wgs84_bbox_to_3857,
 };
-use cogzilla_io::{ByteStore, Bytes, IoError, MemoryByteStore, RangeResponse, RemoteValidator, TileByteReq};
-use cogzilla_parquet::ParquetFile;
+use cogzilla_io::{
+    ByteStore, Bytes, IoError, MemoryByteStore, RangeResponse, RemoteValidator, TileByteReq,
+};
+use parqour::ParquetFile;
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -46,20 +48,12 @@ impl RecordingByteStore {
     }
 
     fn recorded_ranges(&self) -> Vec<(u64, u64)> {
-        self.ranges
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.ranges.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
 impl ByteStore for RecordingByteStore {
-    async fn get_range(
-        &self,
-        uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> Result<RangeResponse, IoError> {
+    async fn get_range(&self, uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
         self.record_range(offset, len);
         self.inner.get_range(uri, offset, len).await
     }
@@ -137,18 +131,17 @@ impl ByteStore for RecordingByteStore {
 fn row_group_byte_spans(bytes: &[u8]) -> Result<Vec<(u64, u64)>, Box<dyn Error>> {
     let pf = ParquetFile::from_slice(bytes)?;
     let meta = pf.metadata();
-    let mut spans = Vec::with_capacity(meta.row_groups.len());
-    for rg in &meta.row_groups {
+    let mut spans = Vec::with_capacity(meta.row_groups().len());
+    for rg in meta.row_groups() {
         let mut min_off = u64::MAX;
         let mut max_end = 0u64;
-        for col in &rg.columns {
-            if let Some(cm) = &col.meta_data {
+        for col in rg.columns() {
+            if let Some(cm) = col.meta_data() {
                 let start = cm
-                    .dictionary_page_offset
+                    .dictionary_page_offset()
                     .filter(|&d| d > 0)
-                    .map(|d| d.min(cm.data_page_offset))
-                    .unwrap_or(cm.data_page_offset) as u64;
-                let end = start.saturating_add(cm.total_compressed_size.max(0) as u64);
+                    .map_or(cm.data_page_offset(), |d| d.min(cm.data_page_offset()));
+                let end = start.saturating_add(cm.total_compressed_size());
                 min_off = min_off.min(start);
                 max_end = max_end.max(end);
             }

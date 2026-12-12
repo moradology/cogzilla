@@ -95,7 +95,7 @@ pub(super) fn point_query_geobox_and_opts(
     let eps = 1e-4;
     let geobox = GeoBox::from_bbox(
         [lon - eps, lat - eps, lon + eps, lat + eps],
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         1,
         1,
     )?;
@@ -147,7 +147,7 @@ pub(super) fn stats_query_geobox_and_opts(
     opts: &DatasetStatsOpts,
 ) -> Result<(GeoBox, ReadOpts), TilerError> {
     let dim = opts.max_size.clamp(16, 1024);
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, dim, dim)?;
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, dim, dim)?;
     let read_opts = ReadOpts {
         bands: BandSelection::All,
         unscale: opts.unscale,

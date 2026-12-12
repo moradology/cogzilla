@@ -336,10 +336,18 @@ impl IcechunkArraySpec {
     }
 }
 
+const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes();
+const IMPL_NAME_LEN: usize = 24;
+const HEADER_LEN: usize = ICECHUNK_MAGIC.len() + IMPL_NAME_LEN + 3;
+const FILE_TYPE_SNAPSHOT: u8 = 1;
+const FILE_TYPE_MANIFEST: u8 = 2;
+const FILE_TYPE_REPO: u8 = 6;
+const COMP_NONE: u8 = 0;
+const COMP_ZSTD: u8 = 1;
+
 /// Wrap a FlatBuffers payload in an Icechunk v1 binary header (with optional zstd compression).
 #[must_use]
 pub fn wrap_icechunk_binary(file_type: u8, zstd: bool, fb_payload: &[u8]) -> Vec<u8> {
-    use crate::icechunk::{COMP_NONE, COMP_ZSTD, HEADER_LEN, ICECHUNK_MAGIC, IMPL_NAME_LEN};
     let mut out = Vec::with_capacity(HEADER_LEN + fb_payload.len());
     out.extend_from_slice(ICECHUNK_MAGIC);
     let mut impl_name = [b' '; IMPL_NAME_LEN];
@@ -411,7 +419,7 @@ pub fn build_icechunk_manifest(
         .collect();
     let arrs_vec = fb.push_offset_vec(&arr_tabs);
     let root = fb.push_table(2, &[(0, FbField::Inline(&id)), (1, FbField::Offset(arrs_vec))]);
-    wrap_icechunk_binary(crate::icechunk::FILE_TYPE_MANIFEST, true, &fb.finish(root))
+    wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &fb.finish(root))
 }
 
 /// Build an Icechunk binary snapshot containing a root group and the given arrays.
@@ -502,7 +510,7 @@ pub fn build_icechunk_snapshot(
 
     let nodes_vec = fb.push_offset_vec(&node_tabs);
     let snap_tab = fb.push_table(3, &[(0, FbField::Inline(&snap_id)), (2, FbField::Offset(nodes_vec))]);
-    wrap_icechunk_binary(crate::icechunk::FILE_TYPE_SNAPSHOT, true, &fb.finish(snap_tab))
+    wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, true, &fb.finish(snap_tab))
 }
 
 /// Build an Icechunk v2 `repo` metadata file referencing `snaps` and `branches`.
@@ -530,5 +538,5 @@ pub fn build_icechunk_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> V
         5,
         &[(2, FbField::Offset(branch_vec)), (4, FbField::Offset(snap_vec))],
     );
-    wrap_icechunk_binary(crate::icechunk::FILE_TYPE_REPO, true, &fb.finish(root))
+    wrap_icechunk_binary(FILE_TYPE_REPO, true, &fb.finish(root))
 }

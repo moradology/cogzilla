@@ -21,12 +21,11 @@ Owns the format-agnostic raster vocabulary shared by every cogzilla crate: sampl
 - `src/dem.rs` — `DemAlgorithm`, `CurvatureKind`, `OpennessKind`
 - `src/speckle.rs`, `src/pansharpen.rs`, `src/temporal.rs` — SAR/fusion/temporal op descriptors
 - `src/coord_scale.rs` — coordinate scaling helpers
-- `src/text.rs` — percent-encoding, XML escape, path normalization
-- `src/uri.rs`, `src/wkb.rs`, `src/geojson.rs` (feature `geojson`), `src/flatbuffers.rs` — encoding/URI helpers
+- `src/geojson.rs` and `src/flatbuffers.rs` contain encoding helpers.
+- [cogzilla-rt](cogzilla-rt.md) owns text, URI, file identity, telemetry and working memory helpers.
 - `src/datetime.rs`, `src/env_parse.rs`, `src/hash.rs` — parsing and hashing utilities
-- `src/fs_identity.rs` — `LocalFileIdentity`
-- `src/work.rs` — `WorkingMemoryBudget`, `WorkingMemoryLease`, `checked_working_bytes`
-- `src/telemetry.rs` — doc-hidden telemetry hooks
+
+
 - `src/tests.rs`, `src/*/tests.rs` — unit tests; `tests/checked_samples_and_ranges_1262.rs` — integration test
 
 ## Key types and entrypoints
@@ -39,7 +38,7 @@ Owns the format-agnostic raster vocabulary shared by every cogzilla crate: sampl
 - `TileCoord`, `tile_bounds_3857`, `lonlat_deg_to_mercator_checked` — Web Mercator math
 - `fit_gcps`, `GcpPoly`, `GeoKeys`, `RpcCoeffs` — georeferencing metadata
 - `DemAlgorithm`, `ComplexMode`, `PansharpenParams`, `TemporalOp` — processing descriptors
-- `WorkingMemoryBudget` — working-memory accounting for decode/resample paths
+
 - `GpuBandStats`, `GpuWeightedBandStats`, `GpuPixelSelection` — stat/mosaic wire types shared with `cogzilla-gpu`
 
 ## Related invariants

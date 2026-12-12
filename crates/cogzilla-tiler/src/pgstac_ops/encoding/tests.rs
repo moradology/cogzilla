@@ -99,7 +99,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     let mut rgba = vec![128, 128, 128, 255, 99, 88, 77, 0];
     maf.colour(&mut rgba);
     let expected_level = maf.levels[128];
-    let expected_rgb = ColormapName::Viridis.lut().rgb[usize::from(expected_level)];
+    let expected_rgb = ColormapName::Viridis.lut().rgb()[usize::from(expected_level)];
     assert_eq!(&rgba[0..4], &[expected_rgb[0], expected_rgb[1], expected_rgb[2], 255]);
     assert_eq!(&rgba[4..8], &[99, 88, 77, 0]);
 

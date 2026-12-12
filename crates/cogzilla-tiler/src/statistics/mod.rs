@@ -14,7 +14,7 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_rt::WorkingMemorySite;
 use cogzilla_tiff::PlanarConfig;
-use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
+use cogzilla_zonal::{HistDtype, PolygonMask, PolygonMaskCrsExt, StatsOptions};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{
@@ -56,7 +56,7 @@ pub(crate) fn band_hist_dtype(
     f64_unscale: bool,
 ) -> HistDtype {
     let st = if f64_unscale { cogzilla_raster::SampleType::Float64 } else { sample_type };
-    HistDtype::for_sample_type(st, unscale)
+    cogzilla_zonal::hist_dtype_for(st, unscale)
 }
 
 /// Estimate peak transient working memory (bytes) for `PolygonMask::rasterize_all_touched_bits`:
@@ -123,7 +123,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
     if let Some(ref exprs) = opts.expressions {
         let count = cog.index.full_res().samples_per_pixel;
         for (_, prog) in exprs {
-            for &b in &prog.used_bands {
+            for b in crate::ExprProgram::used_bands_of(prog) {
                 if b == 0 || b > count {
                     return Err(TilerError::BadRequest(format!(
                         "expression references band {b} out of range (dataset has {count} bands)"
@@ -135,7 +135,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
     const MAX_STATS_BLOCKS: usize = 512;
     const MAX_STATS_MASK_TILES: usize = 65_536;
     let crs = if poly_mask.is_none() && !cog.index.is_georeferenced() {
-        cogzilla_proj::CrsModel::Geographic
+        cogzilla_proj::CrsModel::WGS84
     } else {
         engine.get_or_build_crs(cog)?
     };
@@ -202,7 +202,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             native_bbox_dims_in_crs(
                 full,
                 &crs,
-                &cogzilla_proj::CrsModel::Geographic,
+                &cogzilla_proj::CrsModel::WGS84,
                 eff_bbox,
                 eff_bbox,
             )
@@ -271,12 +271,12 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 let expr_dtype = exprs.first().map(|(desc, _)| {
                     HistDtype::for_expression(
                         desc,
-                        HistDtype::for_sample_type(full.sample_type, unscale),
+                        cogzilla_zonal::hist_dtype_for(full.sample_type, unscale),
                     )
                 });
                 for (i, (desc, prog)) in exprs.iter().enumerate() {
                     let bands = RenderStyle::ExprVm {
-                        prog: prog.clone(),
+                        prog: crate::ExprProgram::from(prog.clone()),
                         rescale: (0.0, 1.0),
                         colormap: ColormapName::Grayscale,
                     };
@@ -348,7 +348,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 StatsOptions {
                     hist_dtype: opts
                         .hist_dtype
-                        .or(Some(HistDtype::for_sample_type(full.sample_type, unscale))),
+                        .or(Some(cogzilla_zonal::hist_dtype_for(full.sample_type, unscale))),
                     ..opts.clone()
                 }
             };
@@ -371,18 +371,18 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             let burn_bytes = estimate_all_touched_burn_bytes(
                 out_w as usize,
                 out_h as usize,
-                !pm.polygons.is_empty(),
+                !pm.polygons().is_empty(),
             );
             let _burn_lease = acquire_lease_checked(
                 &engine.working_mem,
                 WorkingMemorySite::StatisticsCoverage,
                 burn_bytes,
             )?;
-            pm.rasterize_all_touched_bits(
+            pm.rasterize_all_touched_bits_in_crs(
                 out_w as usize,
                 out_h as usize,
                 eff_bbox,
-                &cogzilla_proj::CrsModel::Geographic,
+                &cogzilla_proj::CrsModel::WGS84,
             )
             .1
         };
@@ -403,14 +403,14 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         if let Some(ref exprs) = opts.expressions {
             for (i, (desc, prog)) in exprs.iter().enumerate() {
                 let bands = RenderStyle::ExprVm {
-                    prog: prog.clone(),
+                    prog: crate::ExprProgram::from(prog.clone()),
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Grayscale,
                 };
                 let expr_opts = StatsOptions {
                     hist_dtype: opts.hist_dtype.or(Some(HistDtype::for_expression(
                         desc,
-                        HistDtype::for_sample_type(full.sample_type, unscale),
+                        cogzilla_zonal::hist_dtype_for(full.sample_type, unscale),
                     ))),
                     ..opts.clone()
                 };
@@ -448,7 +448,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         let band_opts = StatsOptions {
             hist_dtype: opts
                 .hist_dtype
-                .or(Some(HistDtype::for_sample_type(full.sample_type, unscale))),
+                .or(Some(cogzilla_zonal::hist_dtype_for(full.sample_type, unscale))),
             ..opts.clone()
         };
         for chunk in sel_bands.chunks(15) {
@@ -655,7 +655,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             {
                 let mut mask = vec![false; count];
                 for (_, prog) in exprs {
-                    for &b1 in &prog.used_bands {
+                    for b1 in crate::ExprProgram::used_bands_of(prog) {
                         if let Some(slot) = mask.get_mut((b1.saturating_sub(1)) as usize) {
                             *slot = true;
                         }

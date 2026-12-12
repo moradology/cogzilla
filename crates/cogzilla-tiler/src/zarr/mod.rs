@@ -60,7 +60,6 @@ pub use self::asset::{
 pub use self::asset::{
     compute_zarr_asset_stats_json, compute_zarr_asset_stats_typed, compute_zarr_polygon_stats,
 };
-pub use cogzilla_zarr::ValidatedChunkEntry;
 pub use self::cache::{
     DataGeneration, MAX_ZARR_DECODED_CHUNK_CACHE_BYTES, MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES,
     MAX_ZARR_SHARD_INDEX_CACHE_BYTES, OpenId, RootObject, ZarrCacheStats, ZarrCaches,
@@ -75,9 +74,10 @@ pub use self::selection::{
 pub use self::store_adapter::{
     ByteStoreZarrAdapter, is_remote_zarr_uri, map_io_err, zarr_err_to_tiler_err,
 };
-pub use self::timeseries::{TimeseriesPointSeries, TimeseriesPointsOutput};
 #[cfg(feature = "zonal")]
 pub use self::timeseries::TimeseriesZonesOutput;
+pub use self::timeseries::{TimeseriesPointSeries, TimeseriesPointsOutput};
+pub use cogzilla_zarr::ValidatedChunkEntry;
 
 #[doc(hidden)]
 pub use self::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
@@ -94,9 +94,7 @@ pub use self::grid_plan::{
 };
 #[doc(hidden)]
 #[cfg(feature = "parquet")]
-pub use self::kerchunk_parquet::{
-    DEFAULT_PARQUET_RECORD_SIZE, ParquetRefStore,
-};
+pub use self::kerchunk_parquet::{DEFAULT_PARQUET_RECORD_SIZE, ParquetRefStore};
 #[doc(hidden)]
 pub use self::metadata::{
     ZarrMultiscaleTileParams, build_zarr_coordinate_json, build_zarr_dataset_dict_json,
@@ -104,17 +102,17 @@ pub use self::metadata::{
     resolve_default_multiscale_group, resolve_default_multiscale_target,
     resolve_multiscale_group_for_tile, resolve_multiscale_target_for_tile,
 };
+#[cfg(feature = "zonal")]
+pub use self::ops::resolve_zarr_feature_bounds;
 #[doc(hidden)]
 pub use self::ops::{
     ResolvedProfileTarget, ZarrRenderSpecParams, build_zarr_render_spec,
-    compile_zarr_pointwise_expressions, eval_scalar_plane_expr_f64, eval_zarr_expr_plane,
-    format_zarr_stats_json, parse_lon_lat_pair, reproject_bbox_between_crs,
+    compile_zarr_pointwise_expressions, eval_scalar_plane_expr_f32, eval_scalar_plane_expr_f64,
+    eval_zarr_expr_plane, format_zarr_stats_json, parse_lon_lat_pair, reproject_bbox_between_crs,
     reproject_zarr_wgs84_bounds, resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
     resolve_zarr_profile_target, validate_point_query_spec, wrap_feature_statistics,
     zarr_bbox_to_wgs84, zarr_expression_max_band,
 };
-#[cfg(feature = "zonal")]
-pub use self::ops::resolve_zarr_feature_bounds;
 #[doc(hidden)]
 pub use self::render::{
     ResolvedTemporalAxis, ZarrExactInt64EncodeParams, ZarrF64EncodeParams, ZarrGpuRenderParams,
@@ -131,17 +129,12 @@ pub use self::render_encode::encode_zarr_plane_raw_f32;
 pub use self::render_encode::window_blocks_as_band_source;
 #[doc(hidden)]
 pub use self::store_open::{
-    is_kerchunk_parquet_store, open_icechunk_store, open_store_and_hierarchy_url, open_store_and_hierarchy_with_ref,
-    zarr_validators_hash,
+    is_kerchunk_parquet_store, open_icechunk_store, open_store_and_hierarchy_url,
+    open_store_and_hierarchy_with_ref, zarr_validators_hash,
 };
 #[doc(hidden)]
 pub use self::tile::{
     compute_contour_grid_dims, compute_preview_dims, parse_dims_ext, split_bbox_ext,
-};
-#[doc(hidden)]
-pub use self::timeseries::{
-    PreparedPointTimeseries, ZarrPointsTimeseriesParams, build_timeseries_plan, f64_to_json,
-    is_points_geojson, slice_time_label, timeseries_at_points,
 };
 #[cfg(feature = "zonal")]
 pub use self::timeseries::{
@@ -150,11 +143,16 @@ pub use self::timeseries::{
     timeseries_over_zones,
 };
 #[doc(hidden)]
-pub use self::timeseries_exec::{
-    TimeseriesNdjsonStream, TimeseriesOutput, run_batch_points_timeseries, run_point_timeseries,
+pub use self::timeseries::{
+    PreparedPointTimeseries, ZarrPointsTimeseriesParams, build_timeseries_plan, f64_to_json,
+    is_points_geojson, slice_time_label, timeseries_at_points,
 };
 #[cfg(feature = "zonal")]
 pub use self::timeseries_exec::run_zones_timeseries;
+#[doc(hidden)]
+pub use self::timeseries_exec::{
+    TimeseriesNdjsonStream, TimeseriesOutput, run_batch_points_timeseries, run_point_timeseries,
+};
 #[doc(hidden)]
 #[cfg(feature = "zonal")]
 pub use self::zonal::{PreparedZarrZone, ZoneChunkPixel, ZoneChunkSlot};

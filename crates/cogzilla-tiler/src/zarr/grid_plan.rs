@@ -283,7 +283,7 @@ fn zoom_range_for_non_regular_zarr(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
         if !lon.is_finite() || !lat.is_finite() {
             return None;
         }
-        let clat = if matches!(dst_crs, CrsModel::Epsg3857) {
+        let clat = if matches!(dst_crs, CrsModel::WEB_MERCATOR) {
             lat.clamp(
                 -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
                 cogzilla_proj::WEB_MERCATOR_MAX_LAT,
@@ -308,7 +308,7 @@ fn zoom_range_for_non_regular_zarr(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
         None
     };
 
-    let min_lat = if matches!(dst_crs, CrsModel::Epsg3857) {
+    let min_lat = if matches!(dst_crs, CrsModel::WEB_MERCATOR) {
         wgs[1].clamp(
             -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
             cogzilla_proj::WEB_MERCATOR_MAX_LAT,
@@ -316,7 +316,7 @@ fn zoom_range_for_non_regular_zarr(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
     } else {
         wgs[1]
     };
-    let max_lat = if matches!(dst_crs, CrsModel::Epsg3857) {
+    let max_lat = if matches!(dst_crs, CrsModel::WEB_MERCATOR) {
         wgs[3].clamp(
             -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
             cogzilla_proj::WEB_MERCATOR_MAX_LAT,
@@ -324,9 +324,9 @@ fn zoom_range_for_non_regular_zarr(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
     } else {
         wgs[3]
     };
-    let span_res = if matches!(dst_crs, CrsModel::Epsg3857) {
-        let (ax, ay) = CrsModel::Epsg3857.from_lonlat_deg(wgs[0], min_lat);
-        let (bx, by) = CrsModel::Epsg3857.from_lonlat_deg(wgs[2], max_lat);
+    let span_res = if matches!(dst_crs, CrsModel::WEB_MERCATOR) {
+        let (ax, ay) = CrsModel::WEB_MERCATOR.from_lonlat_deg(wgs[0], min_lat);
+        let (bx, by) = CrsModel::WEB_MERCATOR.from_lonlat_deg(wgs[2], max_lat);
         let diag = (bx - ax).hypot(by - ay);
         if diag.is_finite() && diag > 0.0 {
             Some(diag / wf.hypot(hf))
@@ -389,7 +389,10 @@ pub fn zarr_geo_covers_bbox(
         let overlaps = |lo, hi| min_x <= hi && max_x >= lo;
         let mut x_overlap = overlaps(grid.x.min_val, grid.x.max_val);
         let domain = geo.lon_domain();
-        if domain.wrap_lo.is_some() || domain.wrap_hi.is_some() || domain.global.is_some() {
+        if domain.wrap_below().is_some()
+            || domain.wrap_above().is_some()
+            || domain.global_extent().is_some()
+        {
             let shift = ((min_x - grid.x.max_val) / 360.0).ceil() * 360.0;
             x_overlap = overlaps(grid.x.min_val + shift, grid.x.max_val + shift);
         }
@@ -480,8 +483,7 @@ pub fn multiscale_downsample_factor(
     let denom = tile_size.max(1) as f64;
     let step_x = (tile_bounds[2] - tile_bounds[0]).abs() / denom;
     let step_y = (tile_bounds[3] - tile_bounds[1]).abs() / denom;
-    let same_crs = (matches!(dst_crs, CrsModel::Epsg3857)
-        && matches!(base_crs, CrsModel::Epsg3857))
+    let same_crs = (*dst_crs == CrsModel::WEB_MERCATOR && *base_crs == CrsModel::WEB_MERCATOR)
         || (dst_crs.is_wgs84_degrees() && base_crs.is_wgs84_degrees());
     if same_crs {
         return step_x.min(step_y) / base_res;

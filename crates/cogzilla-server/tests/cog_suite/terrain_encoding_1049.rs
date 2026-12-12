@@ -18,7 +18,7 @@ use common::{TempDir, decode_png_rgba, get, test_engine, write_stripped_f32_geot
 use hyper::StatusCode;
 use serde_json::json;
 
-const TILE: TileCoord = TileCoord { z: 12, x: 655, y: 1583 };
+const TILE: TileCoord = TileCoord::new(12, 655, 1583);
 const ELEV_M: f32 = 1234.5;
 
 fn decode_m(alg: &str, px: &[u8]) -> f64 {
@@ -62,7 +62,7 @@ fn write_mosaicjson_for(path: &Path, tile: TileCoord, cogs: &[&Path]) {
 /// The tile's bounds as `minlon,minlat,maxlon,maxlat`.
 fn tile_lonlat_bbox() -> String {
     const R: f64 = 6_378_137.0;
-    let (x0, y0, x1, y1) = tile_bounds_3857(TILE);
+    let [x0, y0, x1, y1] = tile_bounds_3857(TILE).to_array();
     let lon = |x: f64| (x / R).to_degrees();
     let lat = |y: f64| (y / R).sinh().atan().to_degrees();
     format!("{},{},{},{}", lon(x0), lat(y0), lon(x1), lat(y1))
@@ -70,7 +70,7 @@ fn tile_lonlat_bbox() -> String {
 
 /// A flat DEM at [`ELEV_M`] over the whole tile (`full`) or its west half only.
 fn write_dem(path: &Path, full: bool) {
-    let (x0, y0, x1, y1) = tile_bounds_3857(TILE);
+    let [x0, y0, x1, y1] = tile_bounds_3857(TILE).to_array();
     let east = if full { x1 } else { (x0 + x1) / 2.0 };
     let (w, h) = (if full { 64 } else { 32 }, 64);
     write_stripped_f32_geotiff(path, w, h, [x0, y0, east, y1], 3857, &vec![ELEV_M; (w * h) as usize]);
@@ -166,7 +166,7 @@ async fn pixels_without_elevation_are_masked_or_take_nodata_height() {
 async fn nodata_height_fills_only_what_no_mosaic_scene_covers() {
     const EAST_M: f32 = 777.0;
     let dir = TempDir::new("terrain_1049_mosaic");
-    let (x0, y0, x1, y1) = tile_bounds_3857(TILE);
+    let [x0, y0, x1, y1] = tile_bounds_3857(TILE).to_array();
     let west = dir.join("dem_west.tif");
     write_dem(&west, false);
     let east = dir.join("dem_east.tif");

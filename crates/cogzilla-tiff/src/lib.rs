@@ -1,7 +1,7 @@
 //! Zero-unsafe Cloud Optimized GeoTIFF (COG), BigTIFF, GeoKeys, GCP, and RPC metadata parser.
 //!
 //! Parse TIFF headers and IFD metadata from byte buffers or sparse range fetches via
-//! [`parse_cog`] and [`parse_cog_sparse`], inspect CRS metadata via [`CogIndex::epsg`] and
+//! [`parse_cog`] and [`HeaderBytes`], inspect CRS metadata via [`CogIndex::epsg`] and
 //! [`GeoKeys`], and locate tile byte ranges via [`IfdMeta::tile`].
 //!
 //! Core raster primitives ([`Affine2D`] and [`SampleType`]) are re-exported at the crate root so
@@ -12,7 +12,7 @@
 //! | Operation | Where to find it |
 //! |---|---|
 //! | Parse a COG / BigTIFF from a contiguous buffer | [`parse_cog`], [`CogIndex`], [`TiffError`] |
-//! | Parse a COG / BigTIFF from sparse byte-range fetches | [`parse_cog_sparse`] |
+//! | Parse a COG / BigTIFF from sparse byte-range fetches | [`HeaderBytes`], [`HeaderBytes::parse`], [`HeaderParse`] |
 //! | Inspect IFD dimensions, bands, dtype, and geotransform | [`IfdMeta`], [`SampleType`], [`Affine2D`] |
 //! | Look up a checked tile/strip descriptor and decode typed samples | [`CogIndex::block`], [`TiffBlock`], [`TiffBlock::decode_from_slice`], [`DecodedTiffBand`] |
 //! | Look up a compressed tile or strip byte range | [`IfdMeta::tile`], [`TileLocation`] |
@@ -52,12 +52,12 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod block;
+mod convert;
 #[cfg(all(any(test, feature = "test-util"), feature = "writer"))]
 pub mod fixture;
-pub mod gcp;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fixture_gtg;
-mod gdal_meta;
+pub mod gcp;
 #[cfg(feature = "writer")]
 pub mod geotiff;
 pub mod parser;
@@ -66,8 +66,8 @@ pub mod tags;
 pub mod types;
 
 pub use block::{
-    DecodedTiffBand, MaskBlockPlan, MaskOverlapPiece, SidecarTileRange, TiffBlock,
-    ValiditySidecar, mask_grid_matches_ifd,
+    DecodedTiffBand, MaskBlockPlan, MaskOverlapPiece, SidecarTileRange, TiffBlock, ValiditySidecar,
+    mask_grid_matches_ifd,
 };
 pub use cogzilla_codec::{
     BlockDecodeOptions, BlockLayout, ByteOrder, CodecError, Compression, MaskBlockLayout,
@@ -75,9 +75,10 @@ pub use cogzilla_codec::{
 };
 pub use cogzilla_raster::{Affine2D, GcpFit, GcpPoly, GeoKeys, RpcCoeffs, SampleType, fit_gcps};
 pub use parser::gtg::{GridIfd, parse_grid_ifds};
-pub use parser::{
-    SparseParseResult, parse_cog, parse_cog_sparse, parse_cog_sparse_batch, parse_gdal_nodata,
-};
+pub use parser::{HeaderBytes, HeaderParse, parse_cog, parse_gdal_nodata};
 pub use types::{
     CogIndex, ErrorKind, Georef, IfdMeta, MaskIfdMeta, TiffError, TileLocation, photometric_name,
 };
+
+#[cfg(all(test, feature = "writer"))]
+mod parse_decode_tests;

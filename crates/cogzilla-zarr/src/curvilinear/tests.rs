@@ -189,7 +189,7 @@ fn antimeridian_crossing_swath_does_not_span_earth_and_inverts_under_1e4_px() {
     // 36x28 swath centered right on +/-180 deg
     let g = make_rotated_swath(36, 28, 177.5, -18.0, 22.0);
     assert!(g.crosses_antimeridian);
-    let wgs = g.wgs84_bounds(&CrsModel::Geographic);
+    let wgs = g.wgs84_bounds(&CrsModel::WGS84);
     assert!(
         wgs[0] > 175.0 && wgs[2] > 180.0 && (wgs[2] - wgs[0]) < 15.0,
         "expected compact unwrapped antimeridian bounds, got {wgs:?}"

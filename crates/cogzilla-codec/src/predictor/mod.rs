@@ -8,8 +8,6 @@ mod pred3;
     target_arch = "x86_64",
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
-mod simd_ops;
-
 #[cfg(test)]
 mod tests;
 
@@ -18,9 +16,9 @@ pub use pred1::{
     reconstruct_f64_uncompressed, reconstruct_predictor1, reconstruct_subbyte, reconstruct_uint12,
 };
 pub use pred2::{
-    encode_predictor2_le, reconstruct_complex_int, reconstruct_i16, reconstruct_i8,
+    encode_predictor2_le, reconstruct_complex_int, reconstruct_i8, reconstruct_i16,
     reconstruct_int32, reconstruct_int64, reconstruct_int64_exact, reconstruct_predictor2,
-    reconstruct_u16, reconstruct_u8,
+    reconstruct_u8, reconstruct_u16,
 };
 pub(crate) use pred3::reconstruct_complex_float_impl;
 pub use pred3::{
@@ -28,8 +26,8 @@ pub use pred3::{
     reconstruct_f16, reconstruct_f64, reconstruct_predictor3,
 };
 
-use crate::{ByteOrder, CodecError};
 use crate::slab::BlockStats;
+use crate::{ByteOrder, CodecError};
 
 /// Tile dimensions and byte order shared across predictor reconstruction entry points.
 #[derive(Debug, Clone, Copy)]
@@ -81,16 +79,19 @@ pub(super) fn validate_tile_buf(
         expected: usize::MAX,
         got: raw_len,
     })?;
-    let samples_per_row = w.checked_mul(bands_in_tile).ok_or(CodecError::SizeMismatch {
-        expected: usize::MAX,
-        got: raw_len,
-    })?;
-    let row_bytes = samples_per_row
-        .checked_mul(bytes_per_sample)
+    let samples_per_row = w
+        .checked_mul(bands_in_tile)
         .ok_or(CodecError::SizeMismatch {
             expected: usize::MAX,
             got: raw_len,
         })?;
+    let row_bytes =
+        samples_per_row
+            .checked_mul(bytes_per_sample)
+            .ok_or(CodecError::SizeMismatch {
+                expected: usize::MAX,
+                got: raw_len,
+            })?;
     let expected_bytes = row_bytes.checked_mul(h).ok_or(CodecError::SizeMismatch {
         expected: usize::MAX,
         got: raw_len,
@@ -284,105 +285,65 @@ pub(super) fn check_complex_f64(
 
 /// Portable SIMD 16-lane Kogge-Stone prefix sum for stride-1 byte streams.
 ///
-/// # Safety
-/// On `x86_64`, caller must verify `is_x86_feature_detected!("avx2")`.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "x86_64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
-#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
-pub(super) unsafe fn prefix_sum_stride1_simd(row: &mut [u8]) {
-    use simd_ops::decode;
-    let len = row.len();
-    let ptr = row.as_mut_ptr();
-    // SAFETY: Caller guarantees target SIMD availability.
-    let mut carry = unsafe { decode::carry1_zero() };
-    let mut i = 0usize;
-
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len` guarantees 16 readable/writable bytes at `ptr.add(i)`.
-        unsafe { decode::prefix_sum_u8_stride1_16(ptr.add(i), &mut carry) };
-        i += 16;
-    }
-
-    if i < len {
-        let mut acc = if i > 0 { row[i - 1] } else { 0 };
-        for b in &mut row[i..] {
-            acc = acc.wrapping_add(*b);
-            *b = acc;
-        }
+pub(super) fn map_deltiff_err(e: deltiff::Error) -> CodecError {
+    match e {
+        deltiff::Error::BufferTooSmall { needed, got, .. } => CodecError::SizeMismatch {
+            expected: needed,
+            got,
+        },
+        deltiff::Error::LayoutOverflow => CodecError::SizeMismatch {
+            expected: usize::MAX,
+            got: 0,
+        },
+        other => CodecError::Unsupported(other.to_string()),
     }
 }
 
-/// Portable SIMD Kogge-Stone prefix sum for stride-3 interleaved byte streams
-/// (48-byte `vld3q_u8`/`vst3q_u8` on NEON; 16-byte load / 12-byte commit on AVX2 & WASM `simd128`).
-///
-/// # Safety
-/// On `x86_64`, caller must verify `is_x86_feature_detected!("avx2")`.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "x86_64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
-#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
-pub(super) unsafe fn prefix_sum_stride3_simd(row: &mut [u8]) {
-    use simd_ops::decode;
-    let len = row.len();
-    let ptr = row.as_mut_ptr();
-    // SAFETY: Caller guarantees target SIMD availability.
-    let mut carry = unsafe { decode::carry3_zero() };
-    let mut i = 0usize;
-
-    while i + decode::STRIDE3_READ_BYTES <= len {
-        // SAFETY: `i + STRIDE3_READ_BYTES <= len` guarantees readable/writable chunk bytes at `ptr.add(i)`.
-        unsafe { decode::prefix_sum_u8_stride3_chunk(ptr.add(i), &mut carry) };
-        i += decode::STRIDE3_ADVANCE_BYTES;
+pub(super) fn deltiff_p2_decode_in_place(
+    raw: &mut [u8],
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+    width: deltiff::SampleWidth,
+    big_endian: bool,
+) -> Result<(), CodecError> {
+    if tile_w == 0 || tile_h == 0 {
+        return Ok(());
     }
-
-    if i < len {
-        let mut idx = i.max(3);
-        while idx < len {
-            row[idx] = row[idx].wrapping_add(row[idx - 3]);
-            idx += 1;
-        }
-    }
-}
-
-#[inline(always)]
-pub(super) fn prefix_sum_scalar(row: &mut [u8], stride: usize) {
-    if stride == 1 {
-        let mut acc = 0u8;
-        for b in row.iter_mut() {
-            acc = acc.wrapping_add(*b);
-            *b = acc;
-        }
-    } else if stride == 3 {
-        let mut a0 = 0u8;
-        let mut a1 = 0u8;
-        let mut a2 = 0u8;
-        let mut i = 0usize;
-        let len = row.len();
-        while i + 3 <= len {
-            a0 = a0.wrapping_add(row[i]);
-            row[i] = a0;
-            a1 = a1.wrapping_add(row[i + 1]);
-            row[i + 1] = a1;
-            a2 = a2.wrapping_add(row[i + 2]);
-            row[i + 2] = a2;
-            i += 3;
-        }
-        while i < len {
-            row[i] = row[i].wrapping_add(row[i - 3]);
-            i += 1;
-        }
+    let layout = deltiff::Layout::new(tile_w as usize, tile_h as usize, bands_in_tile)
+        .map_err(map_deltiff_err)?;
+    let order = if big_endian {
+        deltiff::ByteOrder::Big
     } else {
-        for i in stride..row.len() {
-            row[i] = row[i].wrapping_add(row[i - stride]);
-        }
+        deltiff::ByteOrder::Little
+    };
+    deltiff::predictor2::decode_in_place(raw, layout, width, order).map_err(map_deltiff_err)
+}
+
+pub(super) fn deltiff_prefix_sum_row(row: &mut [u8], stride: usize) {
+    if row.len() <= stride || stride == 0 {
+        return;
     }
+    if row.len().is_multiple_of(stride)
+        && let Ok(layout) = deltiff::Layout::new(row.len() / stride, 1, stride)
+        && deltiff::predictor2::decode_row_in_place(
+            row,
+            layout,
+            deltiff::SampleWidth::One,
+            deltiff::ByteOrder::Little,
+        )
+        .is_ok()
+    {
+        return;
+    }
+    for i in stride..row.len() {
+        row[i] = row[i].wrapping_add(row[i - stride]);
+    }
+}
+
+#[inline]
+pub(super) fn finalize_deltiff_stats(s: deltiff::F32Stats) -> BlockStats {
+    finalize_stats(s.any_valid, s.any_nodata, s.min, s.max)
 }
 
 #[cfg(test)]

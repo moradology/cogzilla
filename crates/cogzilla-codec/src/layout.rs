@@ -154,14 +154,8 @@ impl YCbCrParams {
     /// TIFF 6.0 default `YCbCrCoefficients` (ITU-R BT.601: 0.299, 0.587, 0.114).
     pub const DEFAULT_COEFFICIENTS: [(u32, u32); 3] = [(299, 1000), (587, 1000), (114, 1000)];
     /// TIFF 6.0 default 8-bit YCbCr `ReferenceBlackWhite` (`[0, 255, 128, 255, 128, 255]`).
-    pub const DEFAULT_REFERENCE_BLACK_WHITE: [(u32, u32); 6] = [
-        (0, 1),
-        (255, 1),
-        (128, 1),
-        (255, 1),
-        (128, 1),
-        (255, 1),
-    ];
+    pub const DEFAULT_REFERENCE_BLACK_WHITE: [(u32, u32); 6] =
+        [(0, 1), (255, 1), (128, 1), (255, 1), (128, 1), (255, 1)];
 }
 
 impl Default for YCbCrParams {

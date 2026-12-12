@@ -134,7 +134,6 @@ macro_rules! trace_warn {
 pub(crate) use {trace_debug, trace_warn};
 
 pub(crate) mod array;
-pub mod blosc;
 mod codec_primitives;
 pub mod codecs;
 pub mod crs;
@@ -159,6 +158,7 @@ pub mod sharding;
 pub mod store;
 pub(crate) mod temporal;
 mod validity;
+mod virtual_bridge;
 pub mod virtual_store;
 
 #[cfg(test)]

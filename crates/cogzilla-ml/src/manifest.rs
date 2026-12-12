@@ -3,14 +3,12 @@
 
 use std::path::Path;
 
-use cogzilla_parquet::writer::{
-    GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
-    write_geoparquet,
-};
-use cogzilla_parquet::{
-    FooterParse, decode_row_group_leaves_from_slice, parse_footer_from_tail,
+use crate::geoparquet_writer::{
+    Column, ColumnData, GeoParquetSpec, Values, WriterOptions, write_geoparquet,
 };
 use cogzilla_tiler::{Affine2D, CrsModel, GeoBox};
+use parqour::wkb::encode_wkb_bbox_polygon;
+use parqour::{DecodeOptions, ParquetFile, Unbounded};
 use serde::{Deserialize, Serialize};
 
 use crate::MlError;
@@ -37,8 +35,9 @@ pub struct ManifestPatch {
 impl ManifestPatch {
     /// Reconstruct the validated [`GeoBox`] for this patch.
     pub fn to_geobox(&self) -> Result<GeoBox, MlError> {
-        let crs = CrsModel::from_epsg(self.epsg)
-            .map_err(|e| MlError::InvalidArgument(format!("unsupported EPSG:{}: {e}", self.epsg)))?;
+        let crs = CrsModel::from_epsg(u32::from(self.epsg)).map_err(|e| {
+            MlError::InvalidArgument(format!("unsupported EPSG:{}: {e}", self.epsg))
+        })?;
         let affine = Affine2D {
             a: self.affine[0],
             b: self.affine[1],
@@ -48,7 +47,7 @@ impl ManifestPatch {
             f: self.affine[5],
         };
         GeoBox::new(crs, affine, self.width, self.height)
-            .and_then(|gb| gb.try_with_epsg(self.epsg))
+            .and_then(|gb| gb.try_with_epsg(u32::from(self.epsg)))
             .map_err(|e| MlError::InvalidArgument(format!("invalid patch GeoBox: {e}")))
     }
 
@@ -115,7 +114,12 @@ pub fn encode_manifest_geoparquet(patches: &[ManifestPatch]) -> Result<Vec<u8>, 
     let mut scene_ids = Vec::with_capacity(patches.len());
     let mut timestamps = Vec::with_capacity(patches.len());
 
-    let mut global_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut global_bbox = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
 
     for p in patches {
         let w = i32::try_from(p.width).map_err(|_| {
@@ -130,14 +134,14 @@ pub fn encode_manifest_geoparquet(patches: &[ManifestPatch]) -> Result<Vec<u8>, 
                 p.patch_id, p.height
             ))
         })?;
-        patch_ids.push(Some(p.patch_id.clone()));
-        epsgs.push(Some(i32::from(p.epsg)));
-        affines.push(Some(serde_json::to_string(&p.affine)?));
-        widths.push(Some(w));
-        heights.push(Some(h));
+        patch_ids.push(p.patch_id.clone());
+        epsgs.push(i32::from(p.epsg));
+        affines.push(serde_json::to_string(&p.affine)?);
+        widths.push(w);
+        heights.push(h);
         bboxes.push(p.bbox);
-        geoms.push(Some(encode_wkb_bbox_polygon(p.bbox)));
-        scene_ids.push(Some(serde_json::to_string(&p.scene_ids)?));
+        geoms.push(encode_wkb_bbox_polygon(p.bbox));
+        scene_ids.push(serde_json::to_string(&p.scene_ids)?);
         timestamps.push(p.timestamp.clone());
 
         global_bbox[0] = global_bbox[0].min(p.bbox[0]);
@@ -147,26 +151,23 @@ pub fn encode_manifest_geoparquet(patches: &[ManifestPatch]) -> Result<Vec<u8>, 
     }
 
     let cols = vec![
-        WriteColumn::required("patch_id", WriteColumnData::Utf8(patch_ids)),
-        WriteColumn::required("epsg", WriteColumnData::Int32(epsgs)),
-        WriteColumn::required("affine", WriteColumnData::Utf8(affines)),
-        WriteColumn::required("width", WriteColumnData::Int32(widths)),
-        WriteColumn::required("height", WriteColumnData::Int32(heights)),
-        WriteColumn::required("bbox", WriteColumnData::BboxStruct(bboxes)),
-        WriteColumn::required("geometry", WriteColumnData::Binary(geoms)),
-        WriteColumn::required("scene_ids", WriteColumnData::Utf8(scene_ids)),
-        WriteColumn::optional("timestamp", WriteColumnData::Utf8(timestamps)),
+        Column::new("patch_id", ColumnData::Utf8(Values::Required(patch_ids))),
+        Column::new("epsg", ColumnData::Int32(Values::Required(epsgs))),
+        Column::new("affine", ColumnData::Utf8(Values::Required(affines))),
+        Column::new("width", ColumnData::Int32(Values::Required(widths))),
+        Column::new("height", ColumnData::Int32(Values::Required(heights))),
+        Column::new("bbox", ColumnData::Bbox(bboxes)),
+        Column::new("geometry", ColumnData::Binary(Values::Required(geoms))),
+        Column::new("scene_ids", ColumnData::Utf8(Values::Required(scene_ids))),
+        Column::new("timestamp", ColumnData::Utf8(Values::Optional(timestamps))),
     ];
 
-    let geo = GeoParquetV11Spec {
-        primary_column: "geometry".into(),
-        geometry_types: vec!["Polygon".into()],
-        bbox: (!patches.is_empty()).then_some(global_bbox),
-        bbox_column: Some("bbox".into()),
-        crs: None,
-    };
+    let mut geo = GeoParquetSpec::default().with_geometry_types(["Polygon"]);
+    if !patches.is_empty() {
+        geo = geo.with_bbox(global_bbox);
+    }
 
-    write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).map_err(MlError::Parquet)
+    write_geoparquet(&cols, &geo, &WriterOptions)
 }
 
 /// Read a manifest from `.parquet` (GeoParquet v1.1) or `.jsonl`.
@@ -184,7 +185,10 @@ pub fn load_manifest(path: &Path) -> Result<Vec<ManifestPatch>, MlError> {
                 continue;
             }
             let p: ManifestPatch = serde_json::from_str(trimmed).map_err(|e| {
-                MlError::InvalidArgument(format!("invalid JSONL manifest line {}: {e}", line_no + 1))
+                MlError::InvalidArgument(format!(
+                    "invalid JSONL manifest line {}: {e}",
+                    line_no + 1
+                ))
             })?;
             validate_manifest_patch(&p, line_no)?;
             patches.push(p);
@@ -253,20 +257,9 @@ fn req_pos_int<T: TryFrom<i64> + PartialOrd + Default>(
 
 /// Decode a GeoParquet v1.1 manifest produced by [`encode_manifest_geoparquet`].
 pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, MlError> {
-    let fsize = bytes.len() as u64;
-    let FooterParse::Complete(meta) = parse_footer_from_tail(bytes, fsize)? else {
-        return Err(MlError::InvalidArgument(
-            "incomplete Parquet footer in manifest".into(),
-        ));
-    };
-
-    if meta.num_rows < 0 {
-        return Err(MlError::InvalidArgument(format!(
-            "manifest parquet has negative num_rows ({})",
-            meta.num_rows
-        )));
-    }
-    let initial_cap = usize::try_from(meta.num_rows)
+    let file = ParquetFile::from_slice(bytes)?;
+    let meta = file.metadata();
+    let initial_cap = usize::try_from(meta.num_rows())
         .unwrap_or(MAX_INITIAL_MANIFEST_RESERVE)
         .min(MAX_INITIAL_MANIFEST_RESERVE);
     let mut out = Vec::new();
@@ -277,7 +270,7 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
     })?;
     let req_leaf = |name: &str| {
         meta.leaf_by_path(&[name])
-            .map(|l| l.leaf_index)
+            .map(|l| l.leaf_index())
             .ok_or_else(|| MlError::InvalidArgument(format!("manifest parquet missing '{name}'")))
     };
     let leaf_pid = req_leaf("patch_id")?;
@@ -285,32 +278,42 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
     let leaf_affine = req_leaf("affine")?;
     let leaf_w = req_leaf("width")?;
     let leaf_h = req_leaf("height")?;
-    let leaf_xmin = meta.leaf_by_path(&["bbox", "xmin"]).map(|l| l.leaf_index);
-    let leaf_ymin = meta.leaf_by_path(&["bbox", "ymin"]).map(|l| l.leaf_index);
-    let leaf_xmax = meta.leaf_by_path(&["bbox", "xmax"]).map(|l| l.leaf_index);
-    let leaf_ymax = meta.leaf_by_path(&["bbox", "ymax"]).map(|l| l.leaf_index);
-    let leaf_scenes = meta.leaf_by_path(&["scene_ids"]).map(|l| l.leaf_index);
-    let leaf_ts = meta.leaf_by_path(&["timestamp"]).map(|l| l.leaf_index);
+    let leaf_xmin = meta.leaf_by_path(&["bbox", "xmin"]).map(|l| l.leaf_index());
+    let leaf_ymin = meta.leaf_by_path(&["bbox", "ymin"]).map(|l| l.leaf_index());
+    let leaf_xmax = meta.leaf_by_path(&["bbox", "xmax"]).map(|l| l.leaf_index());
+    let leaf_ymax = meta.leaf_by_path(&["bbox", "ymax"]).map(|l| l.leaf_index());
+    let leaf_scenes = meta.leaf_by_path(&["scene_ids"]).map(|l| l.leaf_index());
+    let leaf_ts = meta.leaf_by_path(&["timestamp"]).map(|l| l.leaf_index());
 
     let mut want_leaves = vec![leaf_pid, leaf_epsg, leaf_affine, leaf_w, leaf_h];
     want_leaves.extend(
-        [leaf_xmin, leaf_ymin, leaf_xmax, leaf_ymax, leaf_scenes, leaf_ts]
-            .into_iter()
-            .flatten(),
+        [
+            leaf_xmin,
+            leaf_ymin,
+            leaf_xmax,
+            leaf_ymax,
+            leaf_scenes,
+            leaf_ts,
+        ]
+        .into_iter()
+        .flatten(),
     );
 
-    for (rg_idx, rg) in meta.row_groups.iter().enumerate() {
+    for (rg_idx, rg) in meta.row_groups().iter().enumerate() {
         for &li in &want_leaves {
-            if li >= rg.columns.len() {
+            if li >= rg.columns().len() {
                 return Err(MlError::InvalidArgument(format!(
                     "manifest parquet row group {rg_idx} missing column {li} (only {} columns)",
-                    rg.columns.len()
+                    rg.columns().len()
                 )));
             }
         }
-        let mut cols = decode_row_group_leaves_from_slice(&meta, rg_idx, bytes, &want_leaves)?;
+        let mut cols = file
+            .plan(rg_idx, &want_leaves)?
+            .admit(&Unbounded)?
+            .decode_file_bytes(bytes, &DecodeOptions::new())?;
         let mut take_req = |li: usize| {
-            cols.remove(&li)
+            cols.take(li)
                 .ok_or_else(|| MlError::InvalidArgument("missing column metadata".into()))
         };
 
@@ -322,7 +325,7 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
         let n_rows = pids.len();
 
         let mut opt_f64 = |li: Option<usize>| -> Result<Vec<Option<f64>>, MlError> {
-            match li.and_then(|i| cols.remove(&i)) {
+            match li.and_then(|i| cols.take(i)) {
                 Some(dc) => Ok(dc.into_flat_f64()?),
                 None => Ok(vec![Some(0.0); n_rows]),
             }
@@ -332,7 +335,7 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
         let xmaxs = opt_f64(leaf_xmax)?;
         let ymaxs = opt_f64(leaf_ymax)?;
         let mut opt_str = |li: Option<usize>| -> Result<Vec<Option<String>>, MlError> {
-            match li.and_then(|i| cols.remove(&i)) {
+            match li.and_then(|i| cols.take(i)) {
                 Some(dc) => Ok(dc.into_flat_strings()?),
                 None => Ok(vec![None; n_rows]),
             }
@@ -420,17 +423,35 @@ pub(crate) struct TempFileGuard<'a> {
 
 impl<'a> TempFileGuard<'a> {
     // Bind the guard before the file so the file closes before cleanup on error.
-    pub(crate) fn sibling(target: &'a Path, suffix: &str) -> std::io::Result<(Self, std::fs::File)> {
+    pub(crate) fn sibling(
+        target: &'a Path,
+        suffix: &str,
+    ) -> std::io::Result<(Self, std::fs::File)> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let mut retries = 8;
         loop {
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("part");
-            let path = target.with_extension(format!("{ext}.{suffix}.{}.{seq}", std::process::id()));
+            let ext = target
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("part");
+            let path =
+                target.with_extension(format!("{ext}.{suffix}.{}.{seq}", std::process::id()));
             match std::fs::File::create_new(&path) {
-                Ok(file) => return Ok((Self { path, target, committed: false }, file)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => retries -= 1,
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            path,
+                            target,
+                            committed: false,
+                        },
+                        file,
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => {
+                    retries -= 1
+                }
                 Err(e) => return Err(e),
             }
         }

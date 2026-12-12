@@ -1,10 +1,10 @@
-use cogzilla_parquet::fixture::{
+use crate::parquet_fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
-use cogzilla_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
 pub(super) fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
-    cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
+    crate::parquet_fixture::writer::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
 }
 
 fn wrap_zstd_v1(num_values: usize, raw: &[u8]) -> (Vec<u8>, usize, usize) {
@@ -105,7 +105,12 @@ fn push_zstd_chunk(
 
 pub fn build_custom_stac_geoparquet(specs: &[([f64; 4], &str)]) -> (Vec<u8>, Vec<(usize, usize)>) {
     let mut fb = ParquetFixtureBuilder::new();
-    let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut overall_bbox = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
 
     for (i, (bb, visual_href)) in specs.iter().enumerate() {
         overall_bbox[0] = overall_bbox[0].min(bb[0]);
@@ -117,7 +122,12 @@ pub fn build_custom_stac_geoparquet(specs: &[([f64; 4], &str)]) -> (Vec<u8>, Vec
         }
         let rg_start = fb.len();
         let mut cols = Vec::new();
-        for (name, val) in [("xmin", bb[0]), ("ymin", bb[1]), ("xmax", bb[2]), ("ymax", bb[3])] {
+        for (name, val) in [
+            ("xmin", bb[0]),
+            ("ymin", bb[1]),
+            ("xmax", bb[2]),
+            ("ymax", bb[3]),
+        ] {
             let b = val.to_le_bytes().to_vec();
             push_zstd_chunk(
                 &mut fb,
@@ -172,6 +182,7 @@ pub fn build_custom_stac_geoparquet(specs: &[([f64; 4], &str)]) -> (Vec<u8>, Vec
         FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
     ]);
     fb.add_kv("geo", stac_geo_json(overall_bbox));
+    fb.set_column_orders(FixtureColumnOrders::TypeDefined(6));
     fb.finish()
 }
 
@@ -193,8 +204,23 @@ pub fn build_rich_stac_geoparquet(
     rg_rows: &[Vec<RichStacRow<'_>>],
     pad_between_rgs: bool,
 ) -> (Vec<u8>, Vec<(usize, usize)>) {
+    build_rich_stac_geoparquet_with_datetime_null_counts(rg_rows, pad_between_rgs, &[])
+}
+
+/// [`build_rich_stac_geoparquet`], overriding the `datetime` column's `null_count` statistic per
+/// row group (`dt_null_counts[i]`; missing entries default to `Some(0)`).
+pub fn build_rich_stac_geoparquet_with_datetime_null_counts(
+    rg_rows: &[Vec<RichStacRow<'_>>],
+    pad_between_rgs: bool,
+    dt_null_counts: &[Option<i64>],
+) -> (Vec<u8>, Vec<(usize, usize)>) {
     let mut fb = ParquetFixtureBuilder::new();
-    let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut overall_bbox = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
 
     for (i, rows) in rg_rows.iter().enumerate() {
         if pad_between_rgs && i > 0 {
@@ -202,8 +228,12 @@ pub fn build_rich_stac_geoparquet(
         }
         let rg_start = fb.len();
         let n = rows.len();
-        let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) =
-            (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
         let (mut ids, mut colls, mut dts, mut clouds, mut plats, mut reds, mut nirs) = (
             Vec::with_capacity(n),
             Vec::with_capacity(n),
@@ -232,15 +262,51 @@ pub fn build_rich_stac_geoparquet(
         }
 
         let mut cols = Vec::new();
-        let push_f64 = |fb: &mut ParquetFixtureBuilder, cols: &mut Vec<FixtureChunk>, path: &[&str], vals: &[f64]| {
-            let mn = vals.iter().copied().fold(f64::INFINITY, f64::min).to_le_bytes().to_vec();
-            let mx = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max).to_le_bytes().to_vec();
-            push_zstd_chunk(fb, cols, PhysicalType::Double, path, req_f64_page(vals), vals.len(), Some(mn), Some(mx), Some(0));
+        let push_f64 = |fb: &mut ParquetFixtureBuilder,
+                        cols: &mut Vec<FixtureChunk>,
+                        path: &[&str],
+                        vals: &[f64]| {
+            let mn = vals
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min)
+                .to_le_bytes()
+                .to_vec();
+            let mx = vals
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max)
+                .to_le_bytes()
+                .to_vec();
+            push_zstd_chunk(
+                fb,
+                cols,
+                PhysicalType::Double,
+                path,
+                req_f64_page(vals),
+                vals.len(),
+                Some(mn),
+                Some(mx),
+                Some(0),
+            );
         };
-        let push_str = |fb: &mut ParquetFixtureBuilder, cols: &mut Vec<FixtureChunk>, path: &[&str], vals: &[&str]| {
+        let push_str = |fb: &mut ParquetFixtureBuilder,
+                        cols: &mut Vec<FixtureChunk>,
+                        path: &[&str],
+                        vals: &[&str]| {
             let mn = vals.iter().min().map(|s| s.as_bytes().to_vec());
             let mx = vals.iter().max().map(|s| s.as_bytes().to_vec());
-            push_zstd_chunk(fb, cols, PhysicalType::ByteArray, path, req_str_page(vals), vals.len(), mn, mx, Some(0));
+            push_zstd_chunk(
+                fb,
+                cols,
+                PhysicalType::ByteArray,
+                path,
+                req_str_page(vals),
+                vals.len(),
+                mn,
+                mx,
+                Some(0),
+            );
         };
 
         push_f64(&mut fb, &mut cols, &["bbox", "xmin"], &xmins);
@@ -258,7 +324,7 @@ pub fn build_rich_stac_geoparquet(
             dts.len(),
             dts.iter().min().map(|v| v.to_le_bytes().to_vec()),
             dts.iter().max().map(|v| v.to_le_bytes().to_vec()),
-            Some(0),
+            dt_null_counts.get(i).copied().unwrap_or(Some(0)),
         );
         push_f64(&mut fb, &mut cols, &["eo:cloud_cover"], &clouds);
         push_str(&mut fb, &mut cols, &["platform"], &plats);
@@ -278,16 +344,16 @@ pub fn build_rich_stac_geoparquet(
         FixtureSchema::leaf("ymin", PhysicalType::Double, Repetition::Required),
         FixtureSchema::leaf("xmax", PhysicalType::Double, Repetition::Required),
         FixtureSchema::leaf("ymax", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::leaf("id", PhysicalType::ByteArray, Repetition::Required),
-        FixtureSchema::leaf("collection", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::utf8_leaf("id", Repetition::Required),
+        FixtureSchema::utf8_leaf("collection", Repetition::Required),
         FixtureSchema::timestamp_millis("datetime"),
         FixtureSchema::leaf("eo:cloud_cover", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::leaf("platform", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::utf8_leaf("platform", Repetition::Required),
         FixtureSchema::group("assets", Repetition::Required, 2),
         FixtureSchema::group("red", Repetition::Required, 1),
-        FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::utf8_leaf("href", Repetition::Required),
         FixtureSchema::group("nir", Repetition::Required, 1),
-        FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::utf8_leaf("href", Repetition::Required),
     ]);
     fb.add_kv("geo", stac_geo_json(overall_bbox));
     fb.set_column_orders(FixtureColumnOrders::TypeDefined(11));

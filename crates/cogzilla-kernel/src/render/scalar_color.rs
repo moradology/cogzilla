@@ -1,7 +1,7 @@
 //! Scalar `f32`-to-RGBA colorization with named/custom colormaps and `rio-color` formulas.
 
-use crate::color_formula::ColorFormula;
-use crate::colormap::{ColormapLut, ColormapName, CustomColormap};
+use crate::color_formula::{ColorFormula, Transparent};
+use crate::colormap::{ColormapLut, ColormapName, CustomColormapLookup};
 
 /// A value as a byte, by rio-tiler's `linear_rescale` step for step and in its double
 /// precision: clip to the range, take the share of it, scale to 255, drop the fraction.
@@ -22,7 +22,11 @@ pub fn rescale_byte(v: f32, min: f32, max: f32) -> u8 {
     }
     let span = max - min;
     // Either way, what is not a number lands on `min` and so on 0.
-    let within = if min <= max { v.max(min).min(max) } else { v.min(min).max(max) };
+    let within = if min <= max {
+        v.max(min).min(max)
+    } else {
+        v.min(min).max(max)
+    };
     ((within - min) / span * 255.0) as u8
 }
 
@@ -30,9 +34,7 @@ pub fn rescale_byte(v: f32, min: f32, max: f32) -> u8 {
 pub fn formula_levels(formula: &ColorFormula) -> [u8; 256] {
     let mut levels = [0u8; 256];
     for (level, out) in levels.iter_mut().enumerate() {
-        let mut px = [level as u8, level as u8, level as u8, 255];
-        formula.apply_buffer_in_place(&mut px, 4);
-        *out = px[0];
+        *out = formula.apply([level as u8; 3])[0];
     }
     levels
 }
@@ -42,18 +44,18 @@ enum ColorizerMode<'a> {
     Named(&'static ColormapLut),
     NamedWithFormula(Box<[[u8; 4]; 256]>),
     Custom {
-        cmap: &'a CustomColormap,
+        cmap: &'a CustomColormapLookup,
         formula: Option<&'a ColorFormula>,
     },
 }
 
 /// Precomputed scalar `f32`-to-RGBA colorizer for a rescale range, colormap (named or
-/// [`CustomColormap`]), and optional [`ColorFormula`].
+/// [`CustomColormapLookup`]), and optional [`ColorFormula`].
 ///
 /// Non-finite samples (`NaN`, `±Inf`) map to transparent `[0, 0, 0, 0]`.
 /// For named colormaps, `color_formula` is pre-composed with [`formula_levels`] into a
 /// 256-entry RGBA table once at construction (rio-tiler order, zero per-pixel formula
-/// evaluation). For [`CustomColormap`], `color_formula` is applied post-lookup to
+/// evaluation). For [`CustomColormapLookup`], `color_formula` is applied post-lookup to
 /// non-transparent pixels (preserving custom alpha and skipping `alpha == 0`).
 #[derive(Debug, Clone)]
 pub struct ScalarColorizer<'a> {
@@ -68,7 +70,7 @@ impl<'a> ScalarColorizer<'a> {
     pub fn new(
         rescale: (f32, f32),
         colormap: ColormapName,
-        custom: Option<&'a CustomColormap>,
+        custom: Option<&'a CustomColormapLookup>,
         color_formula: Option<&'a ColorFormula>,
     ) -> Self {
         let (rmin, rmax) = rescale;
@@ -84,7 +86,7 @@ impl<'a> ScalarColorizer<'a> {
                     let levels = formula_levels(cf);
                     let mut table = Box::new([[0u8; 4]; 256]);
                     for (slot, &mapped) in table.iter_mut().zip(&levels) {
-                        let [r, g, b] = lut.rgb[usize::from(mapped)];
+                        let [r, g, b] = lut.rgb()[usize::from(mapped)];
                         *slot = [r, g, b, 255];
                     }
                     ColorizerMode::NamedWithFormula(table)
@@ -103,24 +105,19 @@ impl<'a> ScalarColorizer<'a> {
         }
         match &self.mode {
             ColorizerMode::Named(lut) => {
-                let [r, g, b] = lut.rgb[usize::from(rescale_byte(val, self.rmin, self.rmax))];
+                let [r, g, b] = lut.rgb()[usize::from(rescale_byte(val, self.rmin, self.rmax))];
                 [r, g, b, 255]
             }
             ColorizerMode::NamedWithFormula(table) => {
                 table[usize::from(rescale_byte(val, self.rmin, self.rmax))]
             }
-            ColorizerMode::Custom {
-                cmap,
-                formula,
-            } => {
-                let mut px = cmap.lookup_range(val, self.rmin, self.rmax);
+            ColorizerMode::Custom { cmap, formula } => {
+                let mut px = cmap.color(val, self.rmin, self.rmax);
                 if px[3] != 0
                     && let Some(cf) = formula
                 {
-                    let (r, g, b) = cf.apply_rgb(px[0], px[1], px[2]);
-                    px[0] = r;
-                    px[1] = g;
-                    px[2] = b;
+                    let [r, g, b] = cf.apply([px[0], px[1], px[2]]);
+                    px = [r, g, b, px[3]];
                 }
                 px
             }
@@ -147,7 +144,7 @@ impl<'a> ScalarColorizer<'a> {
                 let (rmin, rmax) = (self.rmin, self.rmax);
                 for (px, &val) in active.chunks_exact_mut(4).zip(plane) {
                     if val.is_finite() {
-                        let [r, g, b] = lut.rgb[usize::from(rescale_byte(val, rmin, rmax))];
+                        let [r, g, b] = lut.rgb()[usize::from(rescale_byte(val, rmin, rmax))];
                         px.copy_from_slice(&[r, g, b, 255]);
                     } else {
                         px.copy_from_slice(&[0; 4]);
@@ -164,20 +161,17 @@ impl<'a> ScalarColorizer<'a> {
                     }
                 }
             }
-            ColorizerMode::Custom {
-                cmap,
-                formula,
-            } => {
+            ColorizerMode::Custom { cmap, formula } => {
                 let rmin = self.rmin;
                 for (px, &val) in active.chunks_exact_mut(4).zip(plane) {
                     if val.is_finite() {
-                        px.copy_from_slice(&cmap.lookup_range(val, rmin, self.rmax));
+                        px.copy_from_slice(&cmap.color(val, rmin, self.rmax));
                     } else {
                         px.copy_from_slice(&[0; 4]);
                     }
                 }
                 if let Some(cf) = formula {
-                    cf.apply_buffer_in_place(active, 4);
+                    cf.apply_rgba(active.as_chunks_mut::<4>().0, Transparent::Skip);
                 }
             }
         }
@@ -194,7 +188,7 @@ pub fn colorize_f32_plane_rgba(
     plane: &[f32],
     rescale: (f32, f32),
     colormap: ColormapName,
-    custom: Option<&CustomColormap>,
+    custom: Option<&CustomColormapLookup>,
     color_formula: Option<&ColorFormula>,
 ) -> Vec<u8> {
     let colorizer = ScalarColorizer::new(rescale, colormap, custom, color_formula);

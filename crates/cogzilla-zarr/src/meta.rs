@@ -744,6 +744,87 @@ impl ArrayMeta {
         .finalize_cf(v.get("fill_value"))
     }
 
+    /// Convert an already-parsed Zarr v3 [`zarr_virtual::ArrayMeta`] without re-parsing JSON.
+    pub(crate) fn from_zv_v3(meta: &zarr_virtual::ArrayMeta) -> Result<Self, ZarrError> {
+        let shape = meta.shape.clone();
+        let chunk_shape = meta.chunk_shape.clone();
+        validate_shape_and_chunks(&shape, &chunk_shape)?;
+
+        let mut unreadable = None;
+        let (dtype, string_dtype) = if meta.data_type == "string" {
+            (SampleType::Uint8, Some(StringDtype::VlenUtf8))
+        } else {
+            match parse_v3_dtype(&meta.data_type) {
+                Ok(dt) => (dt, None),
+                Err(ZarrError::UnsupportedSampleType(name)) => {
+                    note_unreadable(&mut unreadable, || {
+                        UnreadableArray::unsupported_dtype("data_type", name)
+                    });
+                    (SampleType::Uint8, None)
+                }
+                Err(other) => return Err(other),
+            }
+        };
+
+        let codecs: Vec<CodecSpec> = meta
+            .codecs
+            .iter()
+            .map(|c| CodecSpec {
+                name: c.name.clone(),
+                configuration: c.configuration.clone(),
+            })
+            .collect();
+        let require_bytes_endian = string_dtype.is_none() && dtype.bytes_per_sample() > 1;
+        let mut endianness = Endianness::Little;
+        let mut seen_bytes_endian = false;
+        for c in &codecs {
+            if c.name == "bytes" {
+                let parsed = parse_bytes_codec_endian(
+                    &c.configuration,
+                    require_bytes_endian,
+                    "codecs[].configuration.endian",
+                )?;
+                if !seen_bytes_endian {
+                    endianness = parsed;
+                    seen_bytes_endian = true;
+                }
+            }
+        }
+
+        let chunk_key = match meta.chunk_key {
+            zarr_virtual::ChunkKeyEncoding::V2 { separator } => {
+                ChunkKeyEncoding::V2 { separator }
+            }
+            zarr_virtual::ChunkKeyEncoding::Default { separator } => {
+                ChunkKeyEncoding::Default { separator }
+            }
+        };
+
+        let attributes = meta.attributes.clone();
+        let dimension_names = meta
+            .dimension_names
+            .clone()
+            .or_else(|| parse_v3_legacy_array_dimensions(&attributes, shape.len()));
+
+        ArrayMeta {
+            version: ZarrVersion::V3,
+            shape,
+            chunk_shape,
+            dtype,
+            string_dtype,
+            endianness,
+            fill_value: None,
+            fill_value_typed: None,
+            codecs,
+            chunk_key,
+            dimension_names,
+            attributes,
+            unreadable,
+            cf_unsigned: false,
+        }
+        .finalize_cf(meta.fill_value.as_ref())
+    }
+
     fn finalize_cf(mut self, raw_fill_value: Option<&Value>) -> Result<Self, ZarrError> {
         if self.unsupported_dtype().is_none() {
             let cf_u = parse_cf_unsigned(&self.attributes)?;

@@ -132,7 +132,7 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) colormap_explicit: bool,
     pub(in crate::http) colormap_name_set: bool,
     pub(in crate::http) custom_colormap_name: Option<String>,
-    pub(in crate::http) registered_colormap: Option<cogzilla_tiler::CustomColormap>,
+    pub(in crate::http) registered_colormap: Option<cogzilla_tiler::CustomColormapLookup>,
     pub(in crate::http) registered_algorithm: Option<std::sync::Arc<dyn cogzilla_tiler::CustomAlgorithm>>,
     pub(in crate::http) colormap_type_linear: bool,
     /// `colormap_2d=`: built-in 2D colormap for two-channel visual output.
@@ -303,7 +303,7 @@ impl ParsedQuery {
             .as_deref()
             .map(ColorFormula::parse)
             .transpose()
-            .map_err(TilerError::BadRequest)
+            .map_err(|e| TilerError::BadRequest(e.to_string()))
     }
 
     #[inline]

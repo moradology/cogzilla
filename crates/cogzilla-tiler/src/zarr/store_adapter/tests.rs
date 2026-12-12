@@ -8,9 +8,14 @@ async fn get_ranges_rejects_range_exceeding_u32_max() {
     store.insert("mem://bucket/shard.bin", data);
 
     let oversized_len = u64::from(u32::MAX) + 1;
-    let err = fetch_ranges_validated(&store, "mem://bucket/shard.bin", &[(0, oversized_len)], None)
-        .await
-        .expect_err("range > u32::MAX must return an error instead of truncating");
+    let err = fetch_ranges_validated(
+        &store,
+        "mem://bucket/shard.bin",
+        &[(0, oversized_len)],
+        None,
+    )
+    .await
+    .expect_err("range > u32::MAX must return an error instead of truncating");
 
     match err {
         IoError::ResponseTooLarge { limit, actual } => {
@@ -31,9 +36,14 @@ async fn get_ranges_rejects_u64_offset_len_overflow() {
     let store = MemoryByteStore::new();
     store.insert("mem://bucket/shard.bin", vec![0u8; 8]);
 
-    let err = fetch_ranges_validated(&store, "mem://bucket/shard.bin", &[(u64::MAX - 4, 10)], None)
-        .await
-        .expect_err("offset + len overflow must return an error");
+    let err = fetch_ranges_validated(
+        &store,
+        "mem://bucket/shard.bin",
+        &[(u64::MAX - 4, 10)],
+        None,
+    )
+    .await
+    .expect_err("offset + len overflow must return an error");
 
     assert!(
         matches!(err, IoError::InvalidUri(_)),
@@ -49,8 +59,7 @@ async fn adapter_get_ranges_for_key_rejects_range_exceeding_u32_max() {
     store.insert("mem://bucket/shard.bin", data);
 
     let caches = Arc::new(ZarrCaches::default());
-    let adapter =
-        ByteStoreZarrAdapter::from_url("mem://bucket", store.clone(), caches).unwrap();
+    let adapter = ByteStoreZarrAdapter::from_url("mem://bucket", store.clone(), caches).unwrap();
 
     let oversized_len = u64::from(u32::MAX) + 1;
     let err = adapter
@@ -90,10 +99,7 @@ async fn signed_urls_are_redacted_in_zarr_errors_and_debug_output() {
             !msg.contains("TOPSECRET"),
             "{ctx}: leaked query signature in {msg:?}"
         );
-        assert!(
-            !msg.contains("secret"),
-            "{ctx}: leaked password in {msg:?}"
-        );
+        assert!(!msg.contains("secret"), "{ctx}: leaked password in {msg:?}");
         assert!(
             !msg.contains("X-Amz-Signature"),
             "{ctx}: leaked query key in {msg:?}"
@@ -113,7 +119,10 @@ async fn signed_urls_are_redacted_in_zarr_errors_and_debug_output() {
         },
     )
     .unwrap_err();
-    assert!(matches!(refused, ZarrError::UpstreamRefused { status: 403, .. }));
+    assert!(matches!(
+        refused,
+        ZarrError::UpstreamRefused { status: 403, .. }
+    ));
     assert_redacted(&refused.to_string(), "map_io_err 403");
 
     let forbidden = map_io_err::<()>(
@@ -181,11 +190,7 @@ async fn signed_urls_are_redacted_in_zarr_errors_and_debug_output() {
             })
         }
 
-        async fn get_bytes_capped(
-            &self,
-            uri: &str,
-            _max_bytes: usize,
-        ) -> Result<Bytes, IoError> {
+        async fn get_bytes_capped(&self, uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
             Err(IoError::HttpStatus {
                 status: 500,
                 url: cogzilla_io::redact_http_url(uri),
@@ -201,10 +206,9 @@ async fn signed_urls_are_redacted_in_zarr_errors_and_debug_output() {
             .unwrap_err();
     assert_redacted(&overflow_err.to_string(), "store_get_ranges overflow");
 
-    let fetch_err =
-        store_get_ranges(&RefusingByteStore, &caches, signed, None, &[(0, 4)], false)
-            .await
-            .unwrap_err();
+    let fetch_err = store_get_ranges(&RefusingByteStore, &caches, signed, None, &[(0, 4)], false)
+        .await
+        .unwrap_err();
     assert_redacted(&fetch_err.to_string(), "store_get_ranges fetch failure");
 
     let obj_err = store_get_object(&RefusingByteStore, &caches, signed, None, 1024)
@@ -227,8 +231,14 @@ async fn signed_urls_are_redacted_in_zarr_errors_and_debug_output() {
     let local_with_secret = "file://user:secret@localhost/etc/passwd?sig=TOPSECRET";
     let ext_err = adapter.check_external_uri(local_with_secret).unwrap_err();
     let ext_msg = ext_err.to_string();
-    assert!(!ext_msg.contains("TOPSECRET"), "check_external_uri leaked query: {ext_msg:?}");
-    assert!(!ext_msg.contains("secret"), "check_external_uri leaked password: {ext_msg:?}");
+    assert!(
+        !ext_msg.contains("TOPSECRET"),
+        "check_external_uri leaked query: {ext_msg:?}"
+    );
+    assert!(
+        !ext_msg.contains("secret"),
+        "check_external_uri leaked password: {ext_msg:?}"
+    );
 
     // 6. zarr_err_to_tiler_err defense-in-depth redaction.
     for err in [
@@ -390,13 +400,19 @@ async fn icechunk_ref_keys_bypass_remote_chunk_cache_while_immutable_objects_sta
     store.insert("mem://repo/chunks/CHK1", b"chk-v1".to_vec());
 
     let caches = Arc::new(ZarrCaches::default());
-    let adapter =
-        ByteStoreZarrAdapter::from_url("mem://repo", store.clone(), Arc::clone(&caches))
-            .expect("adapter");
+    let adapter = ByteStoreZarrAdapter::from_url("mem://repo", store.clone(), Arc::clone(&caches))
+        .expect("adapter");
 
-    assert_eq!(adapter.get("repo").await.unwrap().as_deref(), Some(b"repo-v1".as_slice()));
     assert_eq!(
-        adapter.get("refs/branch.main/ref.json").await.unwrap().as_deref(),
+        adapter.get("repo").await.unwrap().as_deref(),
+        Some(b"repo-v1".as_slice())
+    );
+    assert_eq!(
+        adapter
+            .get("refs/branch.main/ref.json")
+            .await
+            .unwrap()
+            .as_deref(),
         Some(b"ref-v1".as_slice())
     );
     assert_eq!(
@@ -421,9 +437,16 @@ async fn icechunk_ref_keys_bypass_remote_chunk_cache_while_immutable_objects_sta
     store.insert("mem://repo/chunks/CHK1", b"chk-mutated".to_vec());
 
     let reqs_before = store.requests();
-    assert_eq!(adapter.get("repo").await.unwrap().as_deref(), Some(b"repo-v2".as_slice()));
     assert_eq!(
-        adapter.get("refs/branch.main/ref.json").await.unwrap().as_deref(),
+        adapter.get("repo").await.unwrap().as_deref(),
+        Some(b"repo-v2".as_slice())
+    );
+    assert_eq!(
+        adapter
+            .get("refs/branch.main/ref.json")
+            .await
+            .unwrap()
+            .as_deref(),
         Some(b"ref-v2".as_slice())
     );
     assert_eq!(
@@ -473,14 +496,20 @@ async fn ttl_expiry_keeps_unchanged_shard_bytes_and_notices_overwritten_ones() {
             .await
             .unwrap()
             .unwrap();
-        let payload = adapter.get_range_validated("c/0", 0, 8, etag.as_deref()).await;
+        let payload = adapter
+            .get_range_validated("c/0", 0, 8, etag.as_deref())
+            .await;
         (index, payload.unwrap().unwrap())
     };
 
     let first = read(1).await;
     let downloaded = store.bytes_read();
     assert_eq!(read(2).await, first);
-    assert_eq!(store.bytes_read() - downloaded, 4, "only the index is read again");
+    assert_eq!(
+        store.bytes_read() - downloaded,
+        4,
+        "only the index is read again"
+    );
 
     store.insert("mem://zarr/c/0", b"payload2idx2".to_vec());
     assert_eq!(read(3).await, (b"idx2".to_vec(), b"payload2".to_vec()));
@@ -494,9 +523,8 @@ async fn cache_scope_isolates_cached_objects_ranges_sizes_and_shards_across_gene
     store.insert("mem://zarr/tailshard/c/0", b"0123456789abcdef".to_vec());
 
     let caches = Arc::new(ZarrCaches::default());
-    let base =
-        ByteStoreZarrAdapter::from_url("mem://zarr", store.clone(), Arc::clone(&caches))
-            .expect("adapter");
+    let base = ByteStoreZarrAdapter::from_url("mem://zarr", store.clone(), Arc::clone(&caches))
+        .expect("adapter");
     let rev1 = ZarrSourceRevision::Mutable {
         root: crate::zarr::cache::ZarrRootRevision::Remote {
             object: crate::zarr::cache::RootObject::ZarrJson,
@@ -545,14 +573,8 @@ async fn cache_scope_isolates_cached_objects_ranges_sizes_and_shards_across_gene
 
     // Mutate underlying origin bytes.
     store.insert("mem://zarr/data/c/0/0", b"gen2-chunk-updated".to_vec());
-    store.insert(
-        "mem://zarr/shard/c/0",
-        b"ABCDEFGHIJKLMNOPQRST".to_vec(),
-    );
-    store.insert(
-        "mem://zarr/tailshard/c/0",
-        b"ABCDEFGHIJKLMNOPQRST".to_vec(),
-    );
+    store.insert("mem://zarr/shard/c/0", b"ABCDEFGHIJKLMNOPQRST".to_vec());
+    store.insert("mem://zarr/tailshard/c/0", b"ABCDEFGHIJKLMNOPQRST".to_vec());
 
     // Same generation still hits cache with 0 origin requests.
     let reqs_before_gen1 = store.requests();
@@ -665,10 +687,19 @@ async fn store_get_ranges_does_not_pin_parent_span_allocation() {
         dropped: Arc<AtomicBool>,
     }
     impl ByteStore for SlicedSpanStore {
-        async fn get_range(&self, _uri: &str, _offset: u64, _len: u64) -> Result<cogzilla_io::RangeResponse, IoError> {
+        async fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<cogzilla_io::RangeResponse, IoError> {
             unreachable!()
         }
-        async fn get_suffix(&self, _uri: &str, _suffix_len: u64) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+        async fn get_suffix(
+            &self,
+            _uri: &str,
+            _suffix_len: u64,
+        ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
             unreachable!()
         }
         async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
@@ -738,10 +769,19 @@ async fn store_get_ranges_singleflight_deduplicates_and_recovers_on_cancel() {
         release: Arc<Notify>,
     }
     impl ByteStore for GatedStore {
-        async fn get_range(&self, _uri: &str, _offset: u64, _len: u64) -> Result<cogzilla_io::RangeResponse, IoError> {
+        async fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<cogzilla_io::RangeResponse, IoError> {
             unreachable!()
         }
-        async fn get_suffix(&self, _uri: &str, _suffix_len: u64) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+        async fn get_suffix(
+            &self,
+            _uri: &str,
+            _suffix_len: u64,
+        ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
             unreachable!()
         }
         async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
@@ -824,7 +864,10 @@ async fn store_get_ranges_singleflight_deduplicates_and_recovers_on_cancel() {
     };
     tokio::task::yield_now().await;
     owner.abort();
-    let res = follower.await.unwrap().expect("follower must recover after owner abort");
+    let res = follower
+        .await
+        .unwrap()
+        .expect("follower must recover after owner abort");
     assert_eq!(res.len(), 4);
     assert_eq!(store2.calls.load(Ordering::SeqCst), 2);
 }
@@ -842,10 +885,19 @@ async fn range_flight_owner_cancellation_is_not_published_to_live_followers() {
         release: Arc<Notify>,
     }
     impl ByteStore for CancelFirstStore {
-        async fn get_range(&self, _uri: &str, _offset: u64, _len: u64) -> Result<cogzilla_io::RangeResponse, IoError> {
+        async fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<cogzilla_io::RangeResponse, IoError> {
             unreachable!()
         }
-        async fn get_suffix(&self, _uri: &str, _suffix_len: u64) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+        async fn get_suffix(
+            &self,
+            _uri: &str,
+            _suffix_len: u64,
+        ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
             unreachable!()
         }
         async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
@@ -863,7 +915,10 @@ async fn range_flight_owner_cancellation_is_not_published_to_live_followers() {
                 self.release.notified().await;
                 return Err(IoError::Work(cogzilla_rt::WorkError::Cancelled));
             }
-            Ok(reqs.iter().map(|r| Bytes::from(vec![7u8; r.len as usize])).collect())
+            Ok(reqs
+                .iter()
+                .map(|r| Bytes::from(vec![7u8; r.len as usize]))
+                .collect())
         }
         async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
             unreachable!()
@@ -893,7 +948,10 @@ async fn range_flight_owner_cancellation_is_not_published_to_live_followers() {
 
     let owner_err = owner.await.unwrap().unwrap_err();
     assert!(
-        matches!(owner_err, ZarrError::Work(cogzilla_rt::WorkError::Cancelled)),
+        matches!(
+            owner_err,
+            ZarrError::Work(cogzilla_rt::WorkError::Cancelled)
+        ),
         "{owner_err:?}"
     );
     let res = follower
@@ -1215,10 +1273,10 @@ async fn size_plus_range_fallback_retries_on_total_size_or_length_disagreement_1
 
 #[tokio::test]
 async fn virtual_adapter_forwards_get_resolved_store_key_without_double_resolution() {
+    use cogzilla_zarr::MemoryStore;
     use cogzilla_zarr::virtual_store::{
         ChunkLocation, VirtualChunkResolver, VirtualZarrStore, fetch_chunk_payloads,
     };
-    use cogzilla_zarr::MemoryStore;
 
     struct AliasResolver;
     impl VirtualChunkResolver for AliasResolver {
@@ -1242,7 +1300,11 @@ async fn virtual_adapter_forwards_get_resolved_store_key_without_double_resoluti
         ByteStoreZarrAdapter::Virtual(vstore);
 
     assert_eq!(
-        adapter.get_resolved_store_key("B").await.unwrap().as_deref(),
+        adapter
+            .get_resolved_store_key("B")
+            .await
+            .unwrap()
+            .as_deref(),
         Some(b"backing-bytes-at-B".as_slice())
     );
     assert_eq!(
@@ -1252,7 +1314,10 @@ async fn virtual_adapter_forwards_get_resolved_store_key_without_double_resoluti
     let fetched = fetch_chunk_payloads(&adapter, &["A".to_string()], false, 1)
         .await
         .unwrap();
-    assert_eq!(fetched[0].as_deref(), Some(b"backing-bytes-at-B".as_slice()));
+    assert_eq!(
+        fetched[0].as_deref(),
+        Some(b"backing-bytes-at-B".as_slice())
+    );
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -1281,10 +1346,10 @@ async fn wait_for_publication_distinguishes_published_outcomes_from_aborted_owne
 
 #[tokio::test]
 async fn mutable_generation_advance_reuses_strong_etag_and_rejects_weak_lm_or_absent_1986() {
+    use crate::zarr::cache::{DataGeneration, RootObject, ZarrRootRevision};
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use crate::zarr::cache::{DataGeneration, RootObject, ZarrRootRevision};
 
     #[derive(Clone)]
     struct ObjEntry {
@@ -1388,11 +1453,7 @@ async fn mutable_generation_advance_reuses_strong_etag_and_rejects_weak_lm_or_ab
                 .collect())
         }
 
-        async fn get_bytes_capped(
-            &self,
-            uri: &str,
-            _max_bytes: usize,
-        ) -> Result<Bytes, IoError> {
+        async fn get_bytes_capped(&self, uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
             self.payload_gets.fetch_add(1, Ordering::SeqCst);
             self.objs
                 .lock()
@@ -1466,42 +1527,121 @@ async fn mutable_generation_advance_reuses_strong_etag_and_rejects_weak_lm_or_ab
     };
 
     // 1. Unsharded + sharded with STRONG ETag: cold -> warm -> gen advance (unchanged) -> changed.
-    store.put("https://example.test/zarr/u/0", b"UNSHARD_A", Some("\"s-a\""), None);
-    store.put("https://example.test/zarr/s/0", b"SHARD__AidxA", Some("\"sh-a\""), None);
+    store.put(
+        "https://example.test/zarr/u/0",
+        b"UNSHARD_A",
+        Some("\"s-a\""),
+        None,
+    );
+    store.put(
+        "https://example.test/zarr/s/0",
+        b"SHARD__AidxA",
+        Some("\"sh-a\""),
+        None,
+    );
 
     let a1 = base.with_revision(&rev(1));
-    assert_eq!(a1.get("u/0").await.unwrap().as_deref(), Some(b"UNSHARD_A".as_slice()));
-    let (idx1, _, val1) = a1.get_suffix_with_size_and_validator("s/0", 4).await.unwrap().unwrap();
+    assert_eq!(
+        a1.get("u/0").await.unwrap().as_deref(),
+        Some(b"UNSHARD_A".as_slice())
+    );
+    let (idx1, _, val1) = a1
+        .get_suffix_with_size_and_validator("s/0", 4)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(idx1, b"idxA");
-    assert_eq!(a1.get_range_validated("s/0", 0, 8, val1.as_deref()).await.unwrap().as_deref(), Some(b"SHARD__A".as_slice()));
+    assert_eq!(
+        a1.get_range_validated("s/0", 0, 8, val1.as_deref())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"SHARD__A".as_slice())
+    );
     let gets_after_cold = store.payload_gets.load(Ordering::SeqCst);
     assert_eq!(gets_after_cold, 3);
 
     // Warm same generation: 0 additional origin requests.
-    assert_eq!(a1.get("u/0").await.unwrap().as_deref(), Some(b"UNSHARD_A".as_slice()));
-    let (_, _, val1_warm) = a1.get_suffix_with_size_and_validator("s/0", 4).await.unwrap().unwrap();
-    assert_eq!(a1.get_range_validated("s/0", 0, 8, val1_warm.as_deref()).await.unwrap().as_deref(), Some(b"SHARD__A".as_slice()));
+    assert_eq!(
+        a1.get("u/0").await.unwrap().as_deref(),
+        Some(b"UNSHARD_A".as_slice())
+    );
+    let (_, _, val1_warm) = a1
+        .get_suffix_with_size_and_validator("s/0", 4)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        a1.get_range_validated("s/0", 0, 8, val1_warm.as_deref())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"SHARD__A".as_slice())
+    );
     assert_eq!(store.payload_gets.load(Ordering::SeqCst), gets_after_cold);
 
     // Advance generation with unchanged strong ETag: revalidates with 0 extra payload GETs!
     let a2 = base.with_revision(&rev(2));
-    assert_eq!(a2.get("u/0").await.unwrap().as_deref(), Some(b"UNSHARD_A".as_slice()));
-    let (idx2, _, val2) = a2.get_suffix_with_size_and_validator("s/0", 4).await.unwrap().unwrap();
+    assert_eq!(
+        a2.get("u/0").await.unwrap().as_deref(),
+        Some(b"UNSHARD_A".as_slice())
+    );
+    let (idx2, _, val2) = a2
+        .get_suffix_with_size_and_validator("s/0", 4)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(idx2, b"idxA");
-    assert_eq!(a2.get_range_validated("s/0", 0, 8, val2.as_deref()).await.unwrap().as_deref(), Some(b"SHARD__A".as_slice()));
-    assert_eq!(store.payload_gets.load(Ordering::SeqCst), gets_after_cold, "unchanged strong ETag must reuse payload bytes across generation advance");
+    assert_eq!(
+        a2.get_range_validated("s/0", 0, 8, val2.as_deref())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"SHARD__A".as_slice())
+    );
+    assert_eq!(
+        store.payload_gets.load(Ordering::SeqCst),
+        gets_after_cold,
+        "unchanged strong ETag must reuse payload bytes across generation advance"
+    );
     assert_eq!(store.not_modified_304s.load(Ordering::SeqCst), 1);
     assert_eq!(store.unchanged_checks.load(Ordering::SeqCst), 1);
 
     // Changed strong ETag across generation advance: fetches fresh B bytes.
-    store.put("https://example.test/zarr/u/0", b"UNSHARD_B", Some("\"s-b\""), None);
-    store.put("https://example.test/zarr/s/0", b"SHARD__BidxB", Some("\"sh-b\""), None);
+    store.put(
+        "https://example.test/zarr/u/0",
+        b"UNSHARD_B",
+        Some("\"s-b\""),
+        None,
+    );
+    store.put(
+        "https://example.test/zarr/s/0",
+        b"SHARD__BidxB",
+        Some("\"sh-b\""),
+        None,
+    );
     let a3 = base.with_revision(&rev(3));
-    assert_eq!(a3.get("u/0").await.unwrap().as_deref(), Some(b"UNSHARD_B".as_slice()));
-    let (idx3, _, val3) = a3.get_suffix_with_size_and_validator("s/0", 4).await.unwrap().unwrap();
+    assert_eq!(
+        a3.get("u/0").await.unwrap().as_deref(),
+        Some(b"UNSHARD_B".as_slice())
+    );
+    let (idx3, _, val3) = a3
+        .get_suffix_with_size_and_validator("s/0", 4)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(idx3, b"idxB");
-    assert_eq!(a3.get_range_validated("s/0", 0, 8, val3.as_deref()).await.unwrap().as_deref(), Some(b"SHARD__B".as_slice()));
-    assert_eq!(store.payload_gets.load(Ordering::SeqCst), gets_after_cold + 3);
+    assert_eq!(
+        a3.get_range_validated("s/0", 0, 8, val3.as_deref())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"SHARD__B".as_slice())
+    );
+    assert_eq!(
+        store.payload_gets.load(Ordering::SeqCst),
+        gets_after_cold + 3
+    );
 
     // 2. Weak ETag, Last-Modified-only, and absent validator must NEVER authorize reuse across generation advance.
     for (idx, (tag, lm)) in [
@@ -1520,9 +1660,22 @@ async fn mutable_generation_advance_reuses_strong_etag_and_rejects_weak_lm_or_ab
         store.put(&s_uri, b"PAYL_AAAidx1", tag, lm);
 
         let g_a = base.with_revision(&rev(10 + idx as u64 * 2));
-        assert_eq!(g_a.get(&u_key).await.unwrap().as_deref(), Some(b"EQUAL_A!".as_slice()));
-        let (_, _, sv_a) = g_a.get_suffix_with_size_and_validator(&s_key, 4).await.unwrap().unwrap();
-        assert_eq!(g_a.get_range_validated(&s_key, 0, 8, sv_a.as_deref()).await.unwrap().as_deref(), Some(b"PAYL_AAA".as_slice()));
+        assert_eq!(
+            g_a.get(&u_key).await.unwrap().as_deref(),
+            Some(b"EQUAL_A!".as_slice())
+        );
+        let (_, _, sv_a) = g_a
+            .get_suffix_with_size_and_validator(&s_key, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            g_a.get_range_validated(&s_key, 0, 8, sv_a.as_deref())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"PAYL_AAA".as_slice())
+        );
 
         // Replace with equal-length B keeping the exact same weak/LM/absent headers.
         store.put(&u_uri, b"EQUAL_B!", tag, lm);
@@ -1530,9 +1683,22 @@ async fn mutable_generation_advance_reuses_strong_etag_and_rejects_weak_lm_or_ab
 
         let gets_before = store.payload_gets.load(Ordering::SeqCst);
         let g_b = base.with_revision(&rev(11 + idx as u64 * 2));
-        assert_eq!(g_b.get(&u_key).await.unwrap().as_deref(), Some(b"EQUAL_B!".as_slice()));
-        let (_, _, sv_b) = g_b.get_suffix_with_size_and_validator(&s_key, 4).await.unwrap().unwrap();
-        assert_eq!(g_b.get_range_validated(&s_key, 0, 8, sv_b.as_deref()).await.unwrap().as_deref(), Some(b"PAYL_BBB".as_slice()));
+        assert_eq!(
+            g_b.get(&u_key).await.unwrap().as_deref(),
+            Some(b"EQUAL_B!".as_slice())
+        );
+        let (_, _, sv_b) = g_b
+            .get_suffix_with_size_and_validator(&s_key, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            g_b.get_range_validated(&s_key, 0, 8, sv_b.as_deref())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"PAYL_BBB".as_slice())
+        );
         assert_eq!(
             store.payload_gets.load(Ordering::SeqCst),
             gets_before + 3,
@@ -1547,12 +1713,9 @@ async fn decoded_chunk_publication_rejects_stale_clear_epoch_and_stale_source_re
 
     let store = MemoryByteStore::new();
     let caches = Arc::new(ZarrCaches::default());
-    let base = ByteStoreZarrAdapter::from_url(
-        "https://example.test/zarr",
-        store,
-        Arc::clone(&caches),
-    )
-    .unwrap();
+    let base =
+        ByteStoreZarrAdapter::from_url("https://example.test/zarr", store, Arc::clone(&caches))
+            .unwrap();
     let root = ZarrRootRevision::Remote {
         object: RootObject::ZarrJson,
         validator: Arc::from("\"etag-fixed\""),
@@ -1638,7 +1801,11 @@ async fn parquet_inner_adapter_forwards_range_validator_and_virtual_preflight_de
 
     let virtual_adapter: ByteStoreZarrAdapter<MemoryByteStore> =
         ByteStoreZarrAdapter::Virtual(Arc::new(PolicyValidatedStore));
-    assert!(virtual_adapter.check_external_uri("https://allowed.example/a.nc").is_ok());
+    assert!(
+        virtual_adapter
+            .check_external_uri("https://allowed.example/a.nc")
+            .is_ok()
+    );
     assert!(matches!(
         virtual_adapter.check_external_uri("https://blocked.example/a.nc"),
         Err(ZarrError::Forbidden(_))

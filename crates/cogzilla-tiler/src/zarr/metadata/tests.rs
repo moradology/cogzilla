@@ -100,7 +100,7 @@ mod async_tests {
             hierarchy: &hierarchy,
             explicit_group: None,
             variable: Some("temp"),
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: &CrsModel::WGS84,
             tile_bounds: [0.0, 0.0, 8.0, 8.0],
             out_dim: 8,
         };
@@ -168,7 +168,7 @@ mod async_tests {
             hierarchy: &hierarchy,
             explicit_group: None,
             variable: Some("0"),
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: &CrsModel::WGS84,
             tile_bounds: [0.0, 0.0, 8.0, 8.0],
             out_dim: 8,
         };

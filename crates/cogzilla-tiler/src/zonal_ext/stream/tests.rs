@@ -1,5 +1,5 @@
 use super::*;
-use cogzilla_parquet::{GeoCrs, GeoCrsState};
+use parqour::geoparquet::{GeoCrs, GeoCrsState};
 use serde_json::json;
 
 #[test]
@@ -27,13 +27,9 @@ fn resolve_zone_crs_distinguishes_default_unknown_crs84_and_projected() {
 
     // Explicit `"crs": null` with explicit coord_crs override -> allowed
     let explicit_utm = CrsModel::from_epsg(32610).unwrap();
-    let (crs_override, _) = resolve_zone_crs_and_bbox(
-        Some(&explicit_utm),
-        Some(&unknown_info),
-        wgs84_bounds,
-        None,
-    )
-    .unwrap();
+    let (crs_override, _) =
+        resolve_zone_crs_and_bbox(Some(&explicit_utm), Some(&unknown_info), wgs84_bounds, None)
+            .unwrap();
     assert!(crs_override.is_some());
 
     // Explicit OGC:CRS84 -> WGS84 (None)
@@ -45,8 +41,7 @@ fn resolve_zone_crs_distinguishes_default_unknown_crs84_and_projected() {
     let crs84_info = ZoneCrsInfo::GeoParquet(GeoCrsState::Declared(
         GeoCrs::from_json(&crs84_json).unwrap(),
     ));
-    let (crs, _) =
-        resolve_zone_crs_and_bbox(None, Some(&crs84_info), wgs84_bounds, None).unwrap();
+    let (crs, _) = resolve_zone_crs_and_bbox(None, Some(&crs84_info), wgs84_bounds, None).unwrap();
     assert!(crs.is_none());
 
     // Explicit projected CRS (EPSG:32610) -> Some(CrsModel)
@@ -55,12 +50,13 @@ fn resolve_zone_crs_distinguishes_default_unknown_crs84_and_projected() {
         "name": "WGS 84 / UTM zone 10N",
         "id": { "authority": "EPSG", "code": 32610 }
     });
-    let utm_info = ZoneCrsInfo::GeoParquet(GeoCrsState::Declared(
-        GeoCrs::from_json(&utm_json).unwrap(),
-    ));
-    let (crs, _) =
-        resolve_zone_crs_and_bbox(None, Some(&utm_info), wgs84_bounds, None).unwrap();
-    assert!(crs.is_some(), "Projected EPSG:32610 must resolve to projected CrsModel");
+    let utm_info =
+        ZoneCrsInfo::GeoParquet(GeoCrsState::Declared(GeoCrs::from_json(&utm_json).unwrap()));
+    let (crs, _) = resolve_zone_crs_and_bbox(None, Some(&utm_info), wgs84_bounds, None).unwrap();
+    assert!(
+        crs.is_some(),
+        "Projected EPSG:32610 must resolve to projected CrsModel"
+    );
 }
 
 #[test]
@@ -70,9 +66,7 @@ fn geoparquet_projjson_foot_unit_parameters_are_converted_to_metres() {
     let ftus = 1200.0 / 3937.0;
     let unit = json!({"type": "LinearUnit", "name": "US survey foot", "conversion_factor": ftus});
     let deg = json!("degree");
-    let param = |name: &str, value: f64, unit: &serde_json::Value| {
-        json!({"name": name, "value": value, "unit": unit})
-    };
+    let param = |name: &str, value: f64, unit: &serde_json::Value| json!({"name": name, "value": value, "unit": unit});
     let raw = json!({
         "type": "ProjectedCRS",
         "base_crs": {

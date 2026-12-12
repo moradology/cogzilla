@@ -14,8 +14,16 @@ fn float_dtypes_write_nan_for_absent_pixels_in_npy() {
     assert_eq!(body.len(), 4);
     assert_eq!(u16::from_le_bytes([body[0], body[1]]), 0x3C00);
     let nan_bits = u16::from_le_bytes([body[2], body[3]]);
-    assert_eq!(nan_bits & 0x7C00, 0x7C00, "Float16 absent pixel must have NaN exponent");
-    assert_ne!(nan_bits & 0x03FF, 0, "Float16 absent pixel must have non-zero mantissa (NaN, not Inf)");
+    assert_eq!(
+        nan_bits & 0x7C00,
+        0x7C00,
+        "Float16 absent pixel must have NaN exponent"
+    );
+    assert_ne!(
+        nan_bits & 0x03FF,
+        0,
+        "Float16 absent pixel must have non-zero mantissa (NaN, not Inf)"
+    );
 
     // Float32: absent pixel -> NaN.
     let f32_npy = encode_npy_typed_f64(&[1.0, f64::NAN], 1, 1, 2, SampleType::Float32, None, false);
@@ -73,14 +81,8 @@ fn continuous_alpha_mask_is_preserved_in_f32_and_retyped_u8_npy() {
         raw_bytes.extend_from_slice(&v.to_le_bytes());
     }
     let alpha = [0.0f32, 64.0, 128.0, 255.0];
-    let wrapped = wrap_raw_f32_as_npy_with_alpha_mask(
-        Bytes::from(raw_bytes),
-        1,
-        1,
-        4,
-        Some(&alpha),
-        true,
-    );
+    let wrapped =
+        wrap_raw_f32_as_npy_with_alpha_mask(Bytes::from(raw_bytes), 1, 1, 4, Some(&alpha), true);
     let f32_body = npy_body(&wrapped);
     let f32_out: Vec<f32> = f32_body
         .chunks_exact(4)
@@ -98,7 +100,11 @@ fn continuous_alpha_mask_is_preserved_in_f32_and_retyped_u8_npy() {
     let mut raw_u16_bytes = Vec::with_capacity(sample_u16s.len() * 4);
     let mut alpha_u16_f32 = Vec::with_capacity(sample_u16s.len());
     for (i, &a) in sample_u16s.iter().enumerate() {
-        let v = if a == 0 { f32::NAN } else { (1000 + i * 500) as f32 };
+        let v = if a == 0 {
+            f32::NAN
+        } else {
+            (1000 + i * 500) as f32
+        };
         raw_u16_bytes.extend_from_slice(&v.to_le_bytes());
         alpha_u16_f32.push(a as f32 * (255.0 / 65535.0));
     }

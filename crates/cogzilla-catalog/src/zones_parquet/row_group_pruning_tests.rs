@@ -3,17 +3,11 @@ use super::test_parquet_builder::{
 };
 use super::*;
 use cogzilla_io::MemoryByteStore;
-use cogzilla_parquet::CompressionCodec;
+use parqour::CompressionCodec;
 
 fn rect_row(id: i64, bb: [f64; 4]) -> RowSpec {
     let [x0, y0, x1, y1] = bb;
-    let poly = ZoneGeometry::Polygon(vec![vec![
-        [x0, y0],
-        [x1, y0],
-        [x1, y1],
-        [x0, y1],
-        [x0, y0],
-    ]]);
+    let poly = ZoneGeometry::Polygon(vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]]);
     let mut props = BTreeMap::new();
     props.insert("id".to_string(), ZoneValue::Int(id));
     RowSpec {

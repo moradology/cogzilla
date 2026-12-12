@@ -28,7 +28,11 @@ pub mod reader;
 #[doc(hidden)]
 pub mod render_ops;
 
-#[cfg(all(feature = "parquet", feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "parquet",
+    feature = "native-io",
+    not(target_arch = "wasm32")
+))]
 pub use catalog_ops::{BoundedGeoparquetCache, MAX_GEOPARQUET_CACHE_ENTRIES};
 pub use engine::{
     MAX_PLANES_PER_RASTER, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands, wanted_bands,

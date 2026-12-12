@@ -108,7 +108,7 @@ impl Iterator for HilbertTiles {
             }
             let z = self.z;
             if size == 1 {
-                return Some((zxy_to_tile_id(z, x, y).ok()?, TileCoord { z, x, y }));
+                return Some((zxy_to_tile_id(z, x, y).ok()?, TileCoord::new(z, x, y)));
             }
             let h = size / 2;
             let mut kids = [(x, y), (x + h, y), (x, y + h), (x + h, y + h)]

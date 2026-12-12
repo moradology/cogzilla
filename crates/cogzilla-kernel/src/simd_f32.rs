@@ -142,7 +142,10 @@ pub(crate) mod ops {
         unsafe {
             let x0_f = vrndmq_f32(u);
             let fx = vsubq_f32(u, x0_f);
-            let idx = vminq_s32(vmaxq_s32(vcvtq_s32_f32(x0_f), vdupq_n_s32(0)), vdupq_n_s32(max_x));
+            let idx = vminq_s32(
+                vmaxq_s32(vcvtq_s32_f32(x0_f), vdupq_n_s32(0)),
+                vdupq_n_s32(max_x),
+            );
             let mut out = [0i32; 4];
             vst1q_s32(out.as_mut_ptr(), idx);
             (out, fx)
@@ -351,7 +354,11 @@ pub(crate) mod ops {
         let r0 = _mm256_rsqrt_ps(x2_1);
         let r = _mm256_mul_ps(
             r0,
-            _mm256_fnmadd_ps(_mm256_mul_ps(v_half, x2_1), _mm256_mul_ps(r0, r0), v_three_half),
+            _mm256_fnmadd_ps(
+                _mm256_mul_ps(v_half, x2_1),
+                _mm256_mul_ps(r0, r0),
+                v_three_half,
+            ),
         );
         let res = _mm256_mul_ps(max_tan, r);
         let huge = _mm256_cmp_ps::<_CMP_GT_OQ>(max_tan, _mm256_set1_ps(1e18));

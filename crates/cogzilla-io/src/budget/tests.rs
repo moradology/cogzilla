@@ -89,7 +89,8 @@ impl InstrumentedTarget {
 
     fn record_evictor_enter(&self) {
         let cur = self.active_evictors.fetch_add(1, Ordering::SeqCst) + 1;
-        self.max_concurrent_evictors.fetch_max(cur, Ordering::SeqCst);
+        self.max_concurrent_evictors
+            .fetch_max(cur, Ordering::SeqCst);
     }
 
     fn record_evictor_exit(&self) {
@@ -526,9 +527,11 @@ async fn singleflight_lru_cache_fetch_and_fetch_opt_error_and_none_handling() {
     assert_eq!(cache.inflight_len(), 0);
 
     let opt_some: Result<Option<String>, &str> = cache
-        .get_or_try_fetch_opt("k2", |_, v| v.len() as u64, || async {
-            Ok(Some("world".to_string()))
-        })
+        .get_or_try_fetch_opt(
+            "k2",
+            |_, v| v.len() as u64,
+            || async { Ok(Some("world".to_string())) },
+        )
         .await;
     assert_eq!(opt_some, Ok(Some("world".to_string())));
     assert_eq!(cache.get("k2").as_deref(), Some("world"));
@@ -690,7 +693,8 @@ impl ShardedTarget {
             },
         );
         if now > self.budget.max_bytes() {
-            self.budget.evict_after_insert(self, || self.budget.max_bytes(), stamp);
+            self.budget
+                .evict_after_insert(self, || self.budget.max_bytes(), stamp);
         }
     }
 }
@@ -751,7 +755,10 @@ fn sampled_eviction_keeps_the_cache_full_at_every_shard_count() {
             for k in 0..cap * 4 {
                 t.insert(k, bytes);
                 let cur = t.budget.current_bytes();
-                assert!(cur <= t.budget.max_bytes(), "over budget at {shards} shards");
+                assert!(
+                    cur <= t.budget.max_bytes(),
+                    "over budget at {shards} shards"
+                );
                 if k >= cap * 2 {
                     lowest = lowest.min(cur);
                 }
@@ -875,7 +882,9 @@ fn touch_hit_before_insert_does_not_tie_or_escalate_to_pass2() {
             last_used: AtomicU64::new(new_stamp),
         },
     );
-    target.budget.evict_after_insert(&target, || target.budget.max_bytes(), new_stamp);
+    target
+        .budget
+        .evict_after_insert(&target, || target.budget.max_bytes(), new_stamp);
 
     assert!(
         target.map.contains_key(&999),
@@ -1065,7 +1074,11 @@ fn full_sweep_progress_returns_to_sampling_with_original_protection() {
         ) -> Option<SampledCandidates<u64>> {
             let call = self.sample_calls.fetch_add(1, Ordering::Relaxed);
             // First sample contains only protected entries. The next contains unrelated later inserts.
-            let stamp = if call == 0 { self.protected_stamp } else { self.protected_stamp + 2 };
+            let stamp = if call == 0 {
+                self.protected_stamp
+            } else {
+                self.protected_stamp + 2
+            };
             let cands = (0..MIN_SAMPLE_CANDIDATES as u64)
                 .map(|k| (stamp, k))
                 .collect();
@@ -1103,7 +1116,9 @@ fn full_sweep_progress_returns_to_sampling_with_original_protection() {
         protected_stamp,
     };
 
-    target.budget.evict_after_insert(&target, || target.budget.max_bytes(), protected_stamp);
+    target
+        .budget
+        .evict_after_insert(&target, || target.budget.max_bytes(), protected_stamp);
 
     assert_eq!(
         target.full_calls.load(Ordering::Relaxed),
@@ -1302,9 +1317,11 @@ async fn singleflight_lru_queued_follower_after_clear_cannot_publish_into_new_ep
     // Clear detaches L2/F2's slot, then post-clear replacement leader publishes fresh_v2.
     cache.clear();
     let fresh = cache
-        .get_or_try_fetch_opt("k2", |_, v| v.len() as u64, || async {
-            Ok::<_, ()>(Some("fresh_v2".to_string()))
-        })
+        .get_or_try_fetch_opt(
+            "k2",
+            |_, v| v.len() as u64,
+            || async { Ok::<_, ()>(Some("fresh_v2".to_string())) },
+        )
         .await
         .unwrap();
     assert_eq!(fresh.as_deref(), Some("fresh_v2"));
@@ -1810,10 +1827,14 @@ async fn zero_budget_bypasses_singleflight_and_does_not_retain() {
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let fetch = |val| {
         let b = Arc::clone(&barrier);
-        cache.get_or_try_fetch("k", |_, _| 16, move || async move {
-            b.wait().await;
-            Ok::<_, ()>(val)
-        })
+        cache.get_or_try_fetch(
+            "k",
+            |_, _| 16,
+            move || async move {
+                b.wait().await;
+                Ok::<_, ()>(val)
+            },
+        )
     };
     let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         tokio::join!(fetch(1), fetch(2))

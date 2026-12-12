@@ -11,11 +11,11 @@ pub async fn run(metrics: &mut metrics::Metrics) {
             x: 41 >> (8 - z),
             y: 99 >> (8 - z),
         };
-        let (west, south, east, north) = tile_bounds_3857(tile);
+        let [west, south, east, north] = tile_bounds_3857(tile).to_array();
         let mut datasets = Vec::new();
         for (name, crs, epsg, shift) in [
-            ("aligned-control", CrsModel::Epsg3857, 3857, 0.),
-            ("unaligned", CrsModel::Epsg3857, 3857, 0.5),
+            ("aligned-control", CrsModel::WEB_MERCATOR, 3857, 0.),
+            ("unaligned", CrsModel::WEB_MERCATOR, 3857, 0.5),
             (
                 "utm10-to-3857",
                 CrsModel::from_epsg(32610).unwrap(),
@@ -35,10 +35,7 @@ pub async fn run(metrics: &mut metrics::Metrics) {
                 ];
                 for y in 0..=8 {
                     for x in 0..=8 {
-                        let (u, v) = crs.from_3857(
-                            west + (east - west) * f64::from(x) / 8.,
-                            south + (north - south) * f64::from(y) / 8.,
-                        );
+                        let (u, v) = cogzilla_proj::tiles::from_3857(&crs, west + (east - west) * f64::from(x) / 8., south + (north - south) * f64::from(y) / 8.);
                         bounds = [
                             bounds[0].min(u),
                             bounds[1].min(v),
@@ -84,7 +81,7 @@ pub async fn run(metrics: &mut metrics::Metrics) {
                         .src_pixel_window(1024, 1024)
                         .is_some()
                 );
-                let center = crs.from_3857((west + east) / 2., (south + north) / 2.);
+                let center = cogzilla_proj::tiles::from_3857(crs, (west + east) / 2., (south + north) / 2.);
                 let (u, v) = affine.forward(center.0, center.1);
                 assert!((0.0..1024.).contains(&u) && (0.0..1024.).contains(&v));
             } else {

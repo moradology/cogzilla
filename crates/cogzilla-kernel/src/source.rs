@@ -15,7 +15,9 @@ pub enum BandSourceError {
         grid_h: u32,
         expected: usize,
     },
-    #[error("block {index} dimensions ({width}x{height}) exceed tile dimensions ({tile_w}x{tile_h})")]
+    #[error(
+        "block {index} dimensions ({width}x{height}) exceed tile dimensions ({tile_w}x{tile_h})"
+    )]
     BlockDimensionsExceedTile {
         index: usize,
         width: u32,
@@ -23,7 +25,9 @@ pub enum BandSourceError {
         tile_w: u32,
         tile_h: u32,
     },
-    #[error("block {index} required buffer length overflows ({width}x{height} with stride {tile_w})")]
+    #[error(
+        "block {index} required buffer length overflows ({width}x{height} with stride {tile_w})"
+    )]
     BlockSizeOverflow {
         index: usize,
         width: u32,
@@ -152,20 +156,22 @@ impl<'a> BandSource<'a> {
                         });
                     }
                     let required = if b.width > 0 && b.height > 0 {
-                        let stride =
-                            usize::try_from(tile_w).map_err(|_| BandSourceError::BlockSizeOverflow {
+                        let stride = usize::try_from(tile_w).map_err(|_| {
+                            BandSourceError::BlockSizeOverflow {
                                 index,
                                 width: b.width,
                                 height: b.height,
                                 tile_w,
-                            })?;
-                        let w =
-                            usize::try_from(b.width).map_err(|_| BandSourceError::BlockSizeOverflow {
+                            }
+                        })?;
+                        let w = usize::try_from(b.width).map_err(|_| {
+                            BandSourceError::BlockSizeOverflow {
                                 index,
                                 width: b.width,
                                 height: b.height,
                                 tile_w,
-                            })?;
+                            }
+                        })?;
                         let h = usize::try_from(b.height).map_err(|_| {
                             BandSourceError::BlockSizeOverflow {
                                 index,
@@ -189,12 +195,12 @@ impl<'a> BandSource<'a> {
                     let actual = match &b.data {
                         cogzilla_codec::BandData::F32(s) => s.len(),
                         cogzilla_codec::BandData::F64(s) => s.len(),
-                        cogzilla_codec::BandData::I64 { data, valid, .. } => {
-                            valid.as_ref().map_or(data.len(), |v| data.len().min(v.len()))
-                        }
-                        cogzilla_codec::BandData::U64 { data, valid, .. } => {
-                            valid.as_ref().map_or(data.len(), |v| data.len().min(v.len()))
-                        }
+                        cogzilla_codec::BandData::I64 { data, valid, .. } => valid
+                            .as_ref()
+                            .map_or(data.len(), |v| data.len().min(v.len())),
+                        cogzilla_codec::BandData::U64 { data, valid, .. } => valid
+                            .as_ref()
+                            .map_or(data.len(), |v| data.len().min(v.len())),
                         cogzilla_codec::BandData::U16 { data, .. } => data.len(),
                         cogzilla_codec::BandData::U8 { data, .. } => data.len(),
                         cogzilla_codec::BandData::RgbU8Channel { rgb, channel, .. } => {
@@ -276,7 +282,9 @@ impl<'a> BandSource<'a> {
         grid_h: u32,
         blocks: &'a [Option<&'a DecodedBand>],
     ) -> Self {
-        match Self::try_new(ifd_w, ifd_h, tile_w, tile_h, tx0, ty0, grid_w, grid_h, blocks) {
+        match Self::try_new(
+            ifd_w, ifd_h, tile_w, tile_h, tx0, ty0, grid_w, grid_h, blocks,
+        ) {
             Ok(src) => src,
             Err(err) => panic!("BandSource::new: {err}"),
         }
@@ -311,17 +319,21 @@ impl<'a> BandSource<'a> {
             // Negative kernel lobes can overshoot. Bound both raw and transformed
             // absolute sums (including intermediate products) before deferring scale.
             let limit = f64::from(f32::MAX) / 16.0;
-            self.clean_interpolation = self.no_nodata() && self.blocks.iter().flatten().all(|b| {
-                let (lo, hi) = (f64::from(b.stats.min), f64::from(b.stats.max));
-                let (sc, off) = (f64::from(sc), f64::from(off));
-                let peak = lo.abs().max(hi.abs());
-                let scaled_peak = peak * sc.abs();
-                // If the offset cancels nearly the entire signal, interpolation
-                // in raw units would discard significant bits of the result.
-                let output_peak = (lo * sc + off).abs().max((hi * sc + off).abs());
-                lo.is_finite() && hi.is_finite() && peak <= limit
-                    && scaled_peak + off.abs() <= limit && scaled_peak <= 16.0 * output_peak
-            });
+            self.clean_interpolation = self.no_nodata()
+                && self.blocks.iter().flatten().all(|b| {
+                    let (lo, hi) = (f64::from(b.stats.min), f64::from(b.stats.max));
+                    let (sc, off) = (f64::from(sc), f64::from(off));
+                    let peak = lo.abs().max(hi.abs());
+                    let scaled_peak = peak * sc.abs();
+                    // If the offset cancels nearly the entire signal, interpolation
+                    // in raw units would discard significant bits of the result.
+                    let output_peak = (lo * sc + off).abs().max((hi * sc + off).abs());
+                    lo.is_finite()
+                        && hi.is_finite()
+                        && peak <= limit
+                        && scaled_peak + off.abs() <= limit
+                        && scaled_peak <= 16.0 * output_peak
+                });
         }
         self
     }
@@ -403,7 +415,8 @@ impl<'a> BandSource<'a> {
 
     #[inline(always)]
     pub(crate) fn scale_interpolated(&self, value: f32) -> f32 {
-        self.scale_offset_f32.map_or(value, |(sc, off)| value * sc + off)
+        self.scale_offset_f32
+            .map_or(value, |(sc, off)| value * sc + off)
     }
 
     #[inline(always)]
@@ -481,7 +494,8 @@ impl<'a> BandSource<'a> {
     /// `f64` twin of [`Self::contains_sample`].
     #[inline(always)]
     pub fn contains_sample_f64(&self, u: f64, v: f64) -> bool {
-        Self::axis_contains_sample_f64(u, self.ifd_w) && Self::axis_contains_sample_f64(v, self.ifd_h)
+        Self::axis_contains_sample_f64(u, self.ifd_w)
+            && Self::axis_contains_sample_f64(v, self.ifd_h)
     }
 
     /// Sample source pixel `(col, row)` with bounds check. Out-of-bounds returns `f32::NAN`.
@@ -528,9 +542,11 @@ impl<'a> BandSource<'a> {
         // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
         // overflow, and `gx < grid_w && gy < grid_h` guarantees `bidx < self.blocks.len()`.
         match unsafe { *self.blocks.get_unchecked(bidx) } {
-            Some(blk) if ly < blk.height && lx < blk.width => {
-                Some((bidx, blk, (ly as usize) * (self.tile_w as usize) + (lx as usize)))
-            }
+            Some(blk) if ly < blk.height && lx < blk.width => Some((
+                bidx,
+                blk,
+                (ly as usize) * (self.tile_w as usize) + (lx as usize),
+            )),
             _ => None,
         }
     }
@@ -540,7 +556,8 @@ impl<'a> BandSource<'a> {
         if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
             return None;
         }
-        self.resolve_inbounds(col as u32, row as u32).map(|(_, blk, pidx)| (blk, pidx))
+        self.resolve_inbounds(col as u32, row as u32)
+            .map(|(_, blk, pidx)| (blk, pidx))
     }
 
     /// Sample complex `(re, im)` pixel `(col, row)` guaranteed in `[0..ifd_w, 0..ifd_h]`.
@@ -832,8 +849,13 @@ impl<'a> BandSource<'a> {
     /// and every intersecting block has `no_nodata == true`.
     #[inline(always)]
     pub fn is_clean_inbounds(&self, c0: i32, c1: i32, r0: i32, r1: i32) -> bool {
-        if !self.clean_interpolation || c0 < 0 || r0 < 0 || c1 >= self.ifd_w || r1 >= self.ifd_h
-            || c1 < c0 || r1 < r0
+        if !self.clean_interpolation
+            || c0 < 0
+            || r0 < 0
+            || c1 >= self.ifd_w
+            || r1 >= self.ifd_h
+            || c1 < c0
+            || r1 < r0
         {
             return false;
         }
@@ -931,7 +953,6 @@ pub fn apply_continuous_alpha_to_rgba(rgba: &mut [u8], alpha: &[f32]) {
 }
 
 impl<'a> BandSource<'a> {
-
     #[inline(always)]
     fn single_block_base_exact(&self) -> Option<(u32, u32)> {
         let base_col = self.tx0.checked_mul(self.tile_w)?;
@@ -1053,11 +1074,13 @@ impl<'a> BandSource<'a> {
                 // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
                 // overflow, and `gx < grid_w && gy < grid_h` guarantees `bidx < self.blocks.len()`.
                 if let Some(blk) = unsafe { *self.blocks.get_unchecked(bidx) }
-                    && ly + 1 < blk.height && lx + 1 < blk.width {
-                        let tw = self.tile_w as usize;
-                        let p00 = (ly as usize) * tw + (lx as usize);
-                        return Some((bidx, p00, p00 + tw));
-                    }
+                    && ly + 1 < blk.height
+                    && lx + 1 < blk.width
+                {
+                    let tw = self.tile_w as usize;
+                    let p00 = (ly as usize) * tw + (lx as usize);
+                    return Some((bidx, p00, p00 + tw));
+                }
             }
         }
         None
@@ -1068,14 +1091,21 @@ impl<'a> BandSource<'a> {
     /// all 3 RGB bands.
     #[inline(always)]
     pub fn pixel_loc(&self, col: u32, row: u32) -> Option<(usize, usize)> {
-        self.resolve_inbounds(col, row).map(|(bidx, _, pidx)| (bidx, pidx))
+        self.resolve_inbounds(col, row)
+            .map(|(bidx, _, pidx)| (bidx, pidx))
     }
 
     /// The block holding the whole `w x h` pixel rectangle at `(x0, y0)` when it is in bounds and
     /// inside one decoded block: `(band, index_of_(x0, y0), row_stride)`. Raw block values: the
     /// caller applies `nodata_override` and `scale_offset` when present.
     #[inline(always)]
-    pub fn rect_in_block(&self, x0: i32, y0: i32, w: u32, h: u32) -> Option<(&'a DecodedBand, usize, usize)> {
+    pub fn rect_in_block(
+        &self,
+        x0: i32,
+        y0: i32,
+        w: u32,
+        h: u32,
+    ) -> Option<(&'a DecodedBand, usize, usize)> {
         if w == 0
             || h == 0
             || x0 < 0
@@ -1194,7 +1224,9 @@ impl<'a> BandSource<'a> {
                     let base = ly as usize * self.tile_w as usize + lx as usize;
                     let valid = ((b.width - lx) as usize).min(run);
                     match b.data.as_f32_slice() {
-                        Some(sl) if self.nodata_override.is_none() && self.scale_offset.is_none() => {
+                        Some(sl)
+                            if self.nodata_override.is_none() && self.scale_offset.is_none() =>
+                        {
                             dst[..valid].copy_from_slice(&sl[base..base + valid]);
                         }
                         _ => {
@@ -1230,8 +1262,11 @@ impl<'a> BandSource<'a> {
     /// the scale and offset once to the interpolated result.
     #[inline(always)]
     pub fn interior_4x4_f32(&self, x0: i32, y0: i32) -> Option<(*const f32, usize)> {
-        if !self.clean_interpolation || x0 < 1 || y0 < 1
-            || x0 >= self.ifd_w.saturating_sub(2) || y0 >= self.ifd_h.saturating_sub(2)
+        if !self.clean_interpolation
+            || x0 < 1
+            || y0 < 1
+            || x0 >= self.ifd_w.saturating_sub(2)
+            || y0 >= self.ifd_h.saturating_sub(2)
         {
             return None;
         }
@@ -1310,11 +1345,21 @@ fn validate_rect_copy_bounds(
     match data {
         BandData::F32(slab) => src_end <= slab.len(),
         BandData::F64(sdata) => src_end <= sdata.len(),
-        BandData::I64 { data: sdata, valid, .. } => {
-            src_end <= valid.as_ref().map_or(sdata.len(), |v| sdata.len().min(v.len()))
+        BandData::I64 {
+            data: sdata, valid, ..
+        } => {
+            src_end
+                <= valid
+                    .as_ref()
+                    .map_or(sdata.len(), |v| sdata.len().min(v.len()))
         }
-        BandData::U64 { data: sdata, valid, .. } => {
-            src_end <= valid.as_ref().map_or(sdata.len(), |v| sdata.len().min(v.len()))
+        BandData::U64 {
+            data: sdata, valid, ..
+        } => {
+            src_end
+                <= valid
+                    .as_ref()
+                    .map_or(sdata.len(), |v| sdata.len().min(v.len()))
         }
         BandData::U16 { data: sdata, .. } => src_end <= sdata.len(),
         BandData::U8 { data: sdata, .. } => src_end <= sdata.len(),
@@ -1383,7 +1428,9 @@ fn apply_float_transform<F: CopyFloat>(
     if reject_non_finite && !v.is_finite() {
         return F::NAN;
     }
-    if let Some(nd) = nd_ovr && v.to_f64() == nd {
+    if let Some(nd) = nd_ovr
+        && v.to_f64() == nd
+    {
         return F::NAN;
     }
     match scale_offset {
@@ -1420,15 +1467,38 @@ impl CopyFloat for f32 {
     const ZERO: Self = 0.0;
     const MAX: Self = f32::MAX;
     const MIN: Self = f32::MIN;
-    #[inline(always)] fn is_finite(self) -> bool { self.is_finite() }
-    #[inline(always)] fn is_nan(self) -> bool { self.is_nan() }
-    #[inline(always)] fn is_pos(self) -> bool { self > 0.0 }
-    #[inline(always)] fn to_f64(self) -> f64 { f64::from(self) }
-    #[inline(always)] fn scale_add(self, sc: Self, off: Self) -> Self { self * sc + off }
-    #[inline(always)] fn get_band(data: &cogzilla_codec::BandData, idx: usize) -> Self { data.get_f32(idx) }
+    #[inline(always)]
+    fn is_finite(self) -> bool {
+        self.is_finite()
+    }
+    #[inline(always)]
+    fn is_nan(self) -> bool {
+        self.is_nan()
+    }
+    #[inline(always)]
+    fn is_pos(self) -> bool {
+        self > 0.0
+    }
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+    #[inline(always)]
+    fn scale_add(self, sc: Self, off: Self) -> Self {
+        self * sc + off
+    }
+    #[inline(always)]
+    fn get_band(data: &cogzilla_codec::BandData, idx: usize) -> Self {
+        data.get_f32(idx)
+    }
 
     #[inline(always)]
-    fn transform_from_f64(v64: f64, nd_ovr: Option<f64>, scale_offset: Option<(f32, f32)>, reject_non_finite: bool) -> f32 {
+    fn transform_from_f64(
+        v64: f64,
+        nd_ovr: Option<f64>,
+        scale_offset: Option<(f32, f32)>,
+        reject_non_finite: bool,
+    ) -> f32 {
         if (reject_non_finite && !v64.is_finite()) || nd_ovr == Some(v64) {
             return f32::NAN;
         }
@@ -1443,12 +1513,26 @@ impl CopyFloat for f32 {
     }
 
     #[inline(always)]
-    fn copy_f32_rect(sdata: &[f32], g: RectCopyGeom, dst: &mut [f32], nd_ovr: Option<f64>, scale_offset: Option<(f32, f32)>, reject_non_finite: bool) {
+    fn copy_f32_rect(
+        sdata: &[f32],
+        g: RectCopyGeom,
+        dst: &mut [f32],
+        nd_ovr: Option<f64>,
+        scale_offset: Option<(f32, f32)>,
+        reject_non_finite: bool,
+    ) {
         copy_same_float_rect(sdata, g, dst, nd_ovr, scale_offset, reject_non_finite);
     }
 
     #[inline(always)]
-    fn copy_f64_rect(sdata: &[f64], g: RectCopyGeom, dst: &mut [f32], nd_ovr: Option<f64>, scale_offset: Option<(f32, f32)>, reject_non_finite: bool) {
+    fn copy_f64_rect(
+        sdata: &[f64],
+        g: RectCopyGeom,
+        dst: &mut [f32],
+        nd_ovr: Option<f64>,
+        scale_offset: Option<(f32, f32)>,
+        reject_non_finite: bool,
+    ) {
         for dy in 0..g.copy_h {
             let srow = &sdata[(g.ly0 + dy) * g.src_stride + g.lx0..][..g.copy_w];
             let drow = &mut dst[(g.dst_y0 + dy) * g.dst_stride + g.dst_x0..][..g.copy_w];
@@ -1464,20 +1548,50 @@ impl CopyFloat for f64 {
     const ZERO: Self = 0.0;
     const MAX: Self = f64::MAX;
     const MIN: Self = f64::MIN;
-    #[inline(always)] fn is_finite(self) -> bool { self.is_finite() }
-    #[inline(always)] fn is_nan(self) -> bool { self.is_nan() }
-    #[inline(always)] fn is_pos(self) -> bool { self > 0.0 }
-    #[inline(always)] fn to_f64(self) -> f64 { self }
-    #[inline(always)] fn scale_add(self, sc: Self, off: Self) -> Self { self * sc + off }
-    #[inline(always)] fn get_band(data: &cogzilla_codec::BandData, idx: usize) -> Self { data.get_f64(idx) }
+    #[inline(always)]
+    fn is_finite(self) -> bool {
+        self.is_finite()
+    }
+    #[inline(always)]
+    fn is_nan(self) -> bool {
+        self.is_nan()
+    }
+    #[inline(always)]
+    fn is_pos(self) -> bool {
+        self > 0.0
+    }
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self
+    }
+    #[inline(always)]
+    fn scale_add(self, sc: Self, off: Self) -> Self {
+        self * sc + off
+    }
+    #[inline(always)]
+    fn get_band(data: &cogzilla_codec::BandData, idx: usize) -> Self {
+        data.get_f64(idx)
+    }
 
     #[inline(always)]
-    fn transform_from_f64(v64: f64, nd_ovr: Option<f64>, scale_offset: Option<(f64, f64)>, reject_non_finite: bool) -> f64 {
+    fn transform_from_f64(
+        v64: f64,
+        nd_ovr: Option<f64>,
+        scale_offset: Option<(f64, f64)>,
+        reject_non_finite: bool,
+    ) -> f64 {
         apply_float_transform(v64, nd_ovr, scale_offset, reject_non_finite)
     }
 
     #[inline(always)]
-    fn copy_f32_rect(sdata: &[f32], g: RectCopyGeom, dst: &mut [f64], nd_ovr: Option<f64>, scale_offset: Option<(f64, f64)>, reject_non_finite: bool) {
+    fn copy_f32_rect(
+        sdata: &[f32],
+        g: RectCopyGeom,
+        dst: &mut [f64],
+        nd_ovr: Option<f64>,
+        scale_offset: Option<(f64, f64)>,
+        reject_non_finite: bool,
+    ) {
         // Inline body (not per-element helper): avoids 2.8x slowdown observed in generic
         // x86-64 fat-LTO builds on the zonal f64 path.
         for dy in 0..g.copy_h {
@@ -1498,7 +1612,14 @@ impl CopyFloat for f64 {
     }
 
     #[inline(always)]
-    fn copy_f64_rect(sdata: &[f64], g: RectCopyGeom, dst: &mut [f64], nd_ovr: Option<f64>, scale_offset: Option<(f64, f64)>, reject_non_finite: bool) {
+    fn copy_f64_rect(
+        sdata: &[f64],
+        g: RectCopyGeom,
+        dst: &mut [f64],
+        nd_ovr: Option<f64>,
+        scale_offset: Option<(f64, f64)>,
+        reject_non_finite: bool,
+    ) {
         copy_same_float_rect(sdata, g, dst, nd_ovr, scale_offset, reject_non_finite);
     }
 }
@@ -1550,27 +1671,62 @@ fn copy_band_data_rect<F: CopyFloat>(
 ) {
     use cogzilla_codec::BandData;
 
-    if !validate_rect_copy_bounds(data, g.src_stride, g.lx0, g.ly0, g.copy_w, g.copy_h, dst.len(), g.dst_stride, g.dst_x0, g.dst_y0) {
+    if !validate_rect_copy_bounds(
+        data,
+        g.src_stride,
+        g.lx0,
+        g.ly0,
+        g.copy_w,
+        g.copy_h,
+        dst.len(),
+        g.dst_stride,
+        g.dst_x0,
+        g.dst_y0,
+    ) {
         return;
     }
 
     let nd_ovr = nodata_override.filter(|nd| !nd.is_nan());
 
     match data {
-        BandData::F32(slab) => F::copy_f32_rect(slab.as_slice(), g, dst, nd_ovr, scale_offset, reject_non_finite),
-        BandData::F64(sdata) => F::copy_f64_rect(sdata, g, dst, nd_ovr, scale_offset, reject_non_finite),
+        BandData::F32(slab) => F::copy_f32_rect(
+            slab.as_slice(),
+            g,
+            dst,
+            nd_ovr,
+            scale_offset,
+            reject_non_finite,
+        ),
+        BandData::F64(sdata) => {
+            F::copy_f64_rect(sdata, g, dst, nd_ovr, scale_offset, reject_non_finite)
+        }
         BandData::I64 { .. } | BandData::U64 { .. } => {
             for dy in 0..g.copy_h {
                 let s0 = (g.ly0 + dy) * g.src_stride + g.lx0;
                 let drow = &mut dst[(g.dst_y0 + dy) * g.dst_stride + g.dst_x0..][..g.copy_w];
                 for (dx, d) in drow.iter_mut().enumerate() {
-                    *d = F::transform_from_f64(data.get_f64(s0 + dx), nd_ovr, scale_offset, reject_non_finite);
+                    *d = F::transform_from_f64(
+                        data.get_f64(s0 + dx),
+                        nd_ovr,
+                        scale_offset,
+                        reject_non_finite,
+                    );
                 }
             }
         }
-        BandData::U16 { data: sdata, nodata } => copy_uint_slice_rect(sdata, *nodata, g, dst, nd_ovr, scale_offset),
-        BandData::U8 { data: sdata, nodata } => copy_uint_slice_rect(sdata, *nodata, g, dst, nd_ovr, scale_offset),
-        BandData::RgbU8Channel { rgb, channel, nodata } => {
+        BandData::U16 {
+            data: sdata,
+            nodata,
+        } => copy_uint_slice_rect(sdata, *nodata, g, dst, nd_ovr, scale_offset),
+        BandData::U8 {
+            data: sdata,
+            nodata,
+        } => copy_uint_slice_rect(sdata, *nodata, g, dst, nd_ovr, scale_offset),
+        BandData::RgbU8Channel {
+            rgb,
+            channel,
+            nodata,
+        } => {
             let ch = *channel as usize;
             let nd_u8 = *nodata;
             let raw: &[u8] = rgb;
@@ -1599,7 +1755,12 @@ fn copy_band_data_rect<F: CopyFloat>(
                 let s0 = (g.ly0 + dy) * g.src_stride + g.lx0;
                 let drow = &mut dst[(g.dst_y0 + dy) * g.dst_stride + g.dst_x0..][..g.copy_w];
                 for (i, d) in drow.iter_mut().enumerate() {
-                    *d = apply_float_transform(F::get_band(data, s0 + i), nd_ovr, scale_offset, reject_non_finite);
+                    *d = apply_float_transform(
+                        F::get_band(data, s0 + i),
+                        nd_ovr,
+                        scale_offset,
+                        reject_non_finite,
+                    );
                 }
             }
         }
@@ -1629,8 +1790,24 @@ pub fn copy_band_data_rect_to_f32(
     scale_offset: Option<(f32, f32)>,
     reject_non_finite: bool,
 ) {
-    let g = RectCopyGeom { src_stride, lx0, ly0, copy_w, copy_h, dst_stride, dst_x0, dst_y0 };
-    copy_band_data_rect(data, g, dst, nodata_override, scale_offset, reject_non_finite);
+    let g = RectCopyGeom {
+        src_stride,
+        lx0,
+        ly0,
+        copy_w,
+        copy_h,
+        dst_stride,
+        dst_x0,
+        dst_y0,
+    };
+    copy_band_data_rect(
+        data,
+        g,
+        dst,
+        nodata_override,
+        scale_offset,
+        reject_non_finite,
+    );
 }
 
 /// Copy a rectangle `[lx0..lx0+copy_w) x [ly0..ly0+copy_h)` from a decoded `BandData` tile into
@@ -1656,8 +1833,24 @@ pub fn copy_band_data_rect_to_f64(
     scale_offset: Option<(f64, f64)>,
     reject_non_finite: bool,
 ) {
-    let g = RectCopyGeom { src_stride, lx0, ly0, copy_w, copy_h, dst_stride, dst_x0, dst_y0 };
-    copy_band_data_rect(data, g, dst, nodata_override, scale_offset, reject_non_finite);
+    let g = RectCopyGeom {
+        src_stride,
+        lx0,
+        ly0,
+        copy_w,
+        copy_h,
+        dst_stride,
+        dst_x0,
+        dst_y0,
+    };
+    copy_band_data_rect(
+        data,
+        g,
+        dst,
+        nodata_override,
+        scale_offset,
+        reject_non_finite,
+    );
 }
 
 #[inline(always)]
@@ -1687,28 +1880,36 @@ pub fn band_math_nan_to_num_f64(v: f64) -> f64 {
 
 /// Per-band input tuple for [`band_math_blocks`]: `(blocks, nodata, scale_offset)`.
 #[cfg(feature = "expr-vm")]
-pub type BandMathBlockInput<'a> = (&'a [Option<&'a DecodedBand>], Option<f64>, Option<(f32, f32)>);
+pub type BandMathBlockInput<'a> = (
+    &'a [Option<&'a DecodedBand>],
+    Option<f64>,
+    Option<(f32, f32)>,
+);
 
 /// One band of band math, block by block: for a terrain algorithm (hillshade, slope, ...)
 /// over an expression's first output, read like any one band. `inputs` are the blocks of
-/// each band `prog` reads, in its slot order (`prog.used_bands`), each with the request's
+/// each band `prog` reads, in its slot order (`prog.bands()`), each with the request's
 /// `nodata` and the band's scale and offset; a pixel missing in any band is missing in the
 /// result (`NaN`), as rio-tiler masks band math. Blocks missing in every band stay missing.
+/// A spatial program needs neighbouring blocks, so block by block every pixel is missing.
 #[cfg(feature = "expr-vm")]
 pub fn band_math_blocks(
-    prog: &crate::expr_vm::ExprProgram,
+    prog: &crate::expr_vm::Program,
     inputs: &[BandMathBlockInput<'_>],
 ) -> Vec<Option<DecodedBand>> {
+    use crate::expr_vm::{Program, RowScratch};
     use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats};
     const RUN: usize = 64;
-    let use_row_vm = inputs.len() <= crate::expr_ast::MAX_EXPR_BANDS && prog.halo_pixels() == 0;
+    let pointwise = match prog {
+        Program::Pointwise(p) => Some(p),
+        Program::Spatial(_) => None,
+    };
+    let slots = prog.bands().len();
+    let use_row_vm = pointwise.is_some() && inputs.len() == slots;
     let blocks = inputs.iter().map(|(b, _, _)| b.len()).max().unwrap_or(0);
     let mut planes: Vec<Vec<f32>> = vec![Vec::new(); inputs.len()];
-    let mut band_rows: Vec<[f32; RUN]> =
-        vec![[0.0f32; RUN]; if use_row_vm { inputs.len() } else { 0 }];
-    let mut vm_scratch: Vec<[f32; RUN]> = Vec::new();
-    let mut out_row = [0.0f32; RUN];
-    let mut vals = vec![0.0f32; if use_row_vm { 0 } else { inputs.len() }];
+    let mut vm_scratch = RowScratch::<RUN>::new();
+    let mut vals = vec![f32::NAN; if use_row_vm { 0 } else { slots }];
     (0..blocks)
         .map(|i| {
             let shape = inputs
@@ -1720,9 +1921,12 @@ pub fn band_math_blocks(
             let mut out = AlignedF32Slab::new_uninit(n);
             if use_row_vm
                 && !inputs.is_empty()
-                && inputs
-                    .iter()
-                    .any(|(b, _, _)| b.get(i).copied().flatten().is_none_or(|band| band.stats.all_nodata))
+                && inputs.iter().any(|(b, _, _)| {
+                    b.get(i)
+                        .copied()
+                        .flatten()
+                        .is_none_or(|band| band.stats.all_nodata)
+                })
             {
                 out.as_mut_slice().fill(f32::NAN);
                 return Some(DecodedBand {
@@ -1757,35 +1961,17 @@ pub fn band_math_blocks(
             let (mut min, mut max, mut any, mut all) =
                 (f32::INFINITY, f32::NEG_INFINITY, false, true);
             let dst_all = out.as_mut_slice();
-            if use_row_vm {
-                for start in (0..n).step_by(RUN) {
-                    let chunk = RUN.min(n - start);
-                    let mut valid_mask: u64 = if chunk == 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << chunk) - 1
-                    };
-                    for (row, plane) in band_rows.iter_mut().zip(&planes) {
-                        let src_chunk = &plane[start..start + chunk];
-                        row[..chunk].copy_from_slice(src_chunk);
-                        for (t, &v) in src_chunk.iter().enumerate() {
-                            if v.is_nan() {
-                                valid_mask &= !(1u64 << t);
-                            }
-                        }
-                    }
-                    let dst_chunk = &mut dst_all[start..start + chunk];
-                    if valid_mask == 0 {
-                        dst_chunk.fill(f32::NAN);
-                        all = false;
-                        continue;
-                    }
-                    prog.eval_row_with_scratch::<RUN>(&band_rows, &mut vm_scratch, &mut out_row);
-                    for (t, o) in dst_chunk.iter_mut().enumerate() {
-                        let v = if ((valid_mask >> t) & 1) == 0 {
+            if let (true, Some(prog)) = (use_row_vm, pointwise) {
+                let plane_slices: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+                if prog.eval_slices(&plane_slices, &mut vm_scratch, dst_all).is_err() {
+                    dst_all.fill(f32::NAN);
+                    all = false;
+                } else {
+                    for (px, o) in dst_all.iter_mut().enumerate() {
+                        let v = if plane_slices.iter().any(|p| p[px].is_nan()) {
                             f32::NAN
                         } else {
-                            band_math_nan_to_num(out_row[t])
+                            band_math_nan_to_num(*o)
                         };
                         *o = v;
                         if v.is_nan() {
@@ -1799,12 +1985,14 @@ pub fn band_math_blocks(
                 }
             } else {
                 for (px, o) in dst_all.iter_mut().enumerate() {
-                    let mut missing = false;
+                    let missing = planes.iter().any(|plane| plane[px].is_nan());
                     for (v, plane) in vals.iter_mut().zip(&planes) {
                         *v = plane[px];
-                        missing |= v.is_nan();
                     }
-                    *o = if missing { f32::NAN } else { band_math_nan_to_num(prog.eval(&vals)) };
+                    *o = match pointwise {
+                        Some(prog) if !missing => band_math_nan_to_num(prog.eval(&vals)),
+                        _ => f32::NAN,
+                    };
                     if o.is_nan() {
                         all = false;
                     } else {

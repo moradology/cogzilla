@@ -21,9 +21,9 @@ use cogzilla_tms::GeoBox;
 
 #[tokio::test]
 async fn one_scene_mosaic_f64_output_matches_cog_reader() {
-    let (minx, miny, maxx, maxy) = tile_bounds_3857(TileCoord { z: 4, x: 8, y: 5 });
+    let [minx, miny, maxx, maxy] = tile_bounds_3857(TileCoord::new(4, 8, 5)).to_array();
     let bbox = [minx, miny, maxx, maxy];
-    let geobox = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 256, 256).unwrap();
+    let geobox = GeoBox::from_bbox(bbox, CrsModel::WEB_MERCATOR, 256, 256).unwrap();
     for (st, nodata, hole) in [
         (SampleType::Uint8, Some(0.0), 0.0),
         (SampleType::Float32, None, f32::NAN),

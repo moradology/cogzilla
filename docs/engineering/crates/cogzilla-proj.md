@@ -9,23 +9,14 @@ paths:
 
 # `cogzilla-proj`
 
-Owns CRS identity (EPSG, WKT, PROJJSON parsing and validation), closed-form projections, ellipsoid and Helmert datum math, WGS84 geodesics, GCP and RPC warps, and reprojection grid plans. Does not own raster I/O or tile-grid indexing; `cogzilla-tms` and `cogzilla-kernel` depend on it, not the reverse.
+[pure-proj](https://github.com/moradology/pure-proj) owns EPSG lookup, projection math, parsing, geodesics and sensor models. This crate adapts those primitives to Cogzilla rendering.
 
 ## Module map
 
-- `src/crs.rs` — `CrsModel` (central CRS type), `ProjError`, `LonDomain`
-- `src/parse.rs` — EPSG, URI, and WKT parse entrypoints
-- `src/wkt.rs` — WKT and declared-parameter validation against EPSG or model
-- `src/epsg.rs`, `src/epsg_def.rs`, `src/epsg_table.rs` — built-in EPSG definitions and lookup
-- `src/epsg_extended.rs`, `src/epsg_extended_table.rs` — extended EPSG table
-- `src/projjson.rs` — PROJJSON extraction (behind the `projjson` feature)
-- `src/projection_spec.rs` — projection method and parameter spec (private)
-- `src/datum.rs`, `src/ellipsoid.rs` — Helmert datum shifts and ellipsoids
-- `src/geodesic.rs` — WGS84 forward and inverse geodesics
-- `src/plan.rs` — `CoordPlan` and adaptive reprojection grids
-- `src/gcp.rs` — GCP polynomial fit and warps
-- `src/rpc.rs` — RPC sensor model and elevation sampler
-- `src/zoom.rs` — zoom helpers (private)
+- `src/lib.rs` re-exports the spatial vocabulary.
+- `src/crs_bridge.rs` translates between Cogzilla and upstream models.
+- `src/plan.rs` builds coordinate plans and adaptive grids.
+- `src/zoom.rs` selects resolution and zoom levels.
 
 ## Key types and entrypoints
 

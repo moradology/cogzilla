@@ -345,7 +345,13 @@ pub fn encode_jpeg_rgba_colour(width: u32, height: u32, rgba: &[u8], quality: u8
     encode_jpeg_rgba_as(width, height, rgba, quality, false)
 }
 
-fn encode_jpeg_rgba_as(width: u32, height: u32, rgba: &[u8], quality: u8, grey_if_grey: bool) -> Bytes {
+fn encode_jpeg_rgba_as(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    quality: u8,
+    grey_if_grey: bool,
+) -> Bytes {
     match try_encode_jpeg_rgba_as(width, height, rgba, quality, grey_if_grey) {
         Ok(bytes) => bytes,
         Err(err) => {

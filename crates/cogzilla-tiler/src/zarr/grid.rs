@@ -4,50 +4,45 @@
 //! renders, and `/stac/*` format-polymorphic Zarr assets so every consumer handles `Regular`,
 //! `Rectilinear1D`, and `Curvilinear2D` grids identically.
 
-use cogzilla_proj::{AdaptiveGridConfig, CrsModel, fill_adaptive_grid};
+use cogzilla_proj::{AdaptiveGridConfig, CrsModel, Projection, fill_adaptive_grid};
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
 use crate::PolygonMask;
 
 use super::grid_coords::ZarrRectCoords;
 
-pub(super) fn unshifted_crs(mut crs: &CrsModel) -> &CrsModel {
-    while let CrsModel::DatumShifted { inner, .. } = crs {
-        crs = inner;
-    }
-    crs
-}
-
 /// True iff `dst_crs` -> `src_crs` is strictly axis-separable (`x = f(dx)`, `y = g(dy)`).
 #[inline]
 pub fn is_separable_crs_pair(dst_crs: &CrsModel, src_crs: &CrsModel) -> bool {
     let is_sep = |c: &CrsModel| {
-        matches!(
-            c,
-            CrsModel::Epsg3857
-                | CrsModel::WorldMercator
-                | CrsModel::Geographic
-                | CrsModel::CylindricalEqualArea(_)
-                | CrsModel::Equirectangular(_)
-                | CrsModel::Mercator(_)
-        )
+        c.datum_bridge().is_wgs84()
+            && matches!(
+                c.projection(),
+                Projection::WebMercator
+                    | Projection::WorldMercator
+                    | Projection::Geographic
+                    | Projection::CylindricalEqualArea(_)
+                    | Projection::Equirectangular(_)
+                    | Projection::Mercator(_)
+            )
     };
-    let same = (matches!(dst_crs, CrsModel::Epsg3857) && matches!(src_crs, CrsModel::Epsg3857))
+    let same = (*dst_crs == CrsModel::WEB_MERCATOR && *src_crs == CrsModel::WEB_MERCATOR)
         || (dst_crs.is_wgs84_degrees() && src_crs.is_wgs84_degrees());
     same || (is_sep(dst_crs) && is_sep(src_crs))
 }
 
 pub(super) fn straddles_src_branch_cut(src_crs: &CrsModel, dst_crs: &CrsModel, dst_bounds: [f64; 4]) -> bool {
-    let branch_lon0: Option<f64> = match unshifted_crs(src_crs) {
-        CrsModel::Sinusoidal(p) => Some(p.lon0),
-        CrsModel::EqualEarth(p) => Some(p.lon0),
-        CrsModel::Mollweide(p) => Some(p.lon0),
-        CrsModel::Albers(p) => Some(p.lon0),
-        CrsModel::LambertConformalConic(p) => Some(p.lon0),
-        CrsModel::CylindricalEqualArea(p) => Some(p.lon0),
-        CrsModel::Equirectangular(p) => Some(p.lon0),
-        CrsModel::Mercator(p) => Some(p.lon0),
+    let branch_lon0_deg: Option<f64> = match src_crs.projection() {
+        Projection::Sinusoidal(p) => Some(p.lon0_deg()),
+        Projection::EqualEarth(p) => Some(p.lon0_deg()),
+        Projection::Mollweide(p) => Some(p.lon0_deg()),
+        Projection::Albers(p) => Some(p.lon0_deg()),
+        Projection::LambertConformalConic(p) => Some(p.lon0_deg()),
+        Projection::CylindricalEqualArea(p) => Some(p.lon0_deg()),
+        Projection::Equirectangular(p) => Some(p.lon0_deg()),
+        Projection::Mercator(p) => Some(p.lon0_deg()),
         _ => None,
     };
+    let branch_lon0 = branch_lon0_deg.map(f64::to_radians);
     let Some(lon0) = branch_lon0 else {
         return false;
     };
@@ -62,7 +57,7 @@ pub(super) fn straddles_src_branch_cut(src_crs: &CrsModel, dst_crs: &CrsModel, d
 
 pub(super) fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) -> Option<f64> {
     let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
+        *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
     let sx = if same_3857 || same_geo {
         dx
@@ -76,7 +71,7 @@ pub(super) fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) ->
     if !sx.is_finite() {
         return None;
     }
-    let sx = geo.lon_domain().wrap_lon_into_domain(sx);
+    let sx = geo.lon_domain().wrap(sx);
     Some(match &geo.grid {
         ZarrGrid::Regular(aff) => {
             let inv = aff.invert()?;
@@ -89,7 +84,7 @@ pub(super) fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) ->
 
 pub(super) fn map_separable_y_val(geo: &ZarrGeo, dst_crs: &CrsModel, mid_x: f64, dy: f64) -> Option<f64> {
     let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
+        *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
     let sy = if same_3857 || same_geo {
         dy
@@ -98,10 +93,10 @@ pub(super) fn map_separable_y_val(geo: &ZarrGeo, dst_crs: &CrsModel, mid_x: f64,
         if !lat.is_finite() {
             return None;
         }
-        let src_lon_ref = match unshifted_crs(&geo.crs.model) {
-            CrsModel::CylindricalEqualArea(p) => p.lon0.to_degrees(),
-            CrsModel::Equirectangular(p) => p.lon0.to_degrees(),
-            CrsModel::Mercator(p) => p.lon0.to_degrees(),
+        let src_lon_ref = match geo.crs.model.projection() {
+            Projection::CylindricalEqualArea(p) => p.lon0_deg(),
+            Projection::Equirectangular(p) => p.lon0_deg(),
+            Projection::Mercator(p) => p.lon0_deg(),
             _ => 0.0,
         };
         geo.crs.model.from_lonlat_deg(src_lon_ref, lat).1
@@ -348,7 +343,7 @@ impl<'a> ZarrDstProjector<'a> {
     #[inline(always)]
     pub(super) fn new(geo: &'a ZarrGeo, dst_crs: &'a CrsModel) -> Self {
         let same_3857 =
-            matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
+            *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
         let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
         Self { geo, dst_crs, identity: same_3857 || same_geo }
     }

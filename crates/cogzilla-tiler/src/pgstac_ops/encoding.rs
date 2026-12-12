@@ -1,6 +1,7 @@
 //! Encoding, colormap, and band-painting helpers for pgSTAC mosaics.
 
 use cogzilla_kernel::pixel_selection::Selected;
+use cogzilla_kernel::colormap::ColormapView;
 use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap};
 use serde_json::Value;
 
@@ -30,8 +31,8 @@ impl MosaicColormap {
         Self::parse_with_options(json, false, false)
     }
 
-    /// Like [`Self::parse`], forwarding `has_rescale` and `linear` (`colormap_type=linear`)
-    /// to [`CustomColormap::from_json_value`].
+    /// Like [`Self::parse`]; `linear` (`colormap_type=linear`) reads an object as a linear
+    /// ramp. `has_rescale` does not change the map itself: [`Self::colour`] takes the range.
     pub fn parse_with_options(
         json: &str,
         has_rescale: bool,
@@ -52,10 +53,16 @@ impl MosaicColormap {
             }
             _ => false,
         };
-        let Some(map) =
-            CustomColormap::from_json_value(&given, has_rescale, linear).map_err(TilerError::BadRequest)?
-        else {
-            return Ok(None);
+        let _ = has_rescale;
+        let kind = if linear {
+            cogzilla_kernel::colormap::JsonKind::Linear(cogzilla_kernel::ColormapSpace::Srgb)
+        } else {
+            cogzilla_kernel::colormap::JsonKind::Discrete
+        };
+        let map = match CustomColormap::from_json(json, kind) {
+            Ok(map) => map,
+            Err(e) if e.kind() == cogzilla_kernel::colormap::ColormapErrorKind::Empty => return Ok(None),
+            Err(e) => return Err(TilerError::BadRequest(e.to_string())),
         };
         Ok(Some(Self { map, every_byte }))
     }
@@ -63,8 +70,8 @@ impl MosaicColormap {
     /// The colour of a value, with the range `rescale` gave when it gave one.
     pub fn colour(&self, v: f32, scaled: Option<(f32, f32)>) -> [u8; 4] {
         const NOTHING: [u8; 4] = [0; 4];
-        match &self.map {
-            CustomColormap::Discrete { lut, extra, .. } => {
+        match self.map.view() {
+            ColormapView::Discrete { dense, sparse } => {
                 let key = match scaled {
                     Some((min, max)) => i64::from(rescale_byte(v, min, max)),
                     None if self.every_byte => (v.trunc() as i64).rem_euclid(256),
@@ -72,18 +79,20 @@ impl MosaicColormap {
                     None => return NOTHING,
                 };
                 match usize::try_from(key) {
-                    Ok(byte) if byte < 256 => lut.rgba_u32[byte].to_le_bytes(),
-                    _ => extra.get(&key).copied().unwrap_or(NOTHING),
+                    Ok(byte) if byte < 256 => dense.rgba_u32()[byte].to_le_bytes(),
+                    _ => sparse.get(&key).copied().unwrap_or(NOTHING),
                 }
             }
-            CustomColormap::Intervals { intervals: spans, .. } => {
-                let x = scaled.map_or(v, |(min, max)| f32::from(rescale_byte(v, min, max)));
+            ColormapView::Intervals(spans) => {
+                let x = f64::from(scaled.map_or(v, |(min, max)| f32::from(rescale_byte(v, min, max))));
                 spans.iter().rev().find(|(low, high, _)| x >= *low && x < *high).map_or(NOTHING, |span| span.2)
             }
-            CustomColormap::Linear { .. } => {
+            ColormapView::Linear { .. } => {
                 let (min, max) = scaled.unwrap_or((0.0, 255.0));
-                self.map.lookup_range(v, min, max)
+                let rescale = cogzilla_kernel::colormap::Rescale::new(f64::from(min), f64::from(max));
+                self.map.color_at(rescale.to_byte(f64::from(v)))
             }
+            _ => NOTHING,
         }
     }
 }
@@ -126,7 +135,7 @@ impl MapAfterFormula {
         for px in rgba.chunks_exact_mut(4) {
             if px[3] != 0 {
                 let level = self.levels[usize::from(px[0])];
-                px[..3].copy_from_slice(&lut.rgb[usize::from(level)]);
+                px[..3].copy_from_slice(&lut.rgb()[usize::from(level)]);
             }
         }
     }

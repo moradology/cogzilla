@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_kernel::{ColorFormula, CustomColormapLookup, OutputFormat, ResampleMode};
 use crate::PolygonMask;
 use super::StatsOptions;
 
@@ -68,7 +68,7 @@ pub struct BboxRenderRequest<'a> {
     /// Optional nodata override.
     pub nodata_override: Option<f64>,
     /// Optional custom colormap lookup table.
-    pub custom_lut: Option<&'a CustomColormap>,
+    pub custom_lut: Option<&'a CustomColormapLookup>,
     /// Optional color formula applied to RGBA output.
     pub color_formula: Option<&'a ColorFormula>,
     /// Whether to preserve an alpha channel in encoded raster output.
@@ -79,7 +79,7 @@ pub struct BboxRenderRequest<'a> {
     pub ortho: &'a crate::ortho::OrthoOptions,
 }
 
-static WGS84: cogzilla_proj::CrsModel = cogzilla_proj::CrsModel::Geographic;
+static WGS84: cogzilla_proj::CrsModel = cogzilla_proj::CrsModel::WGS84;
 static NO_ORTHO: crate::ortho::OrthoOptions = crate::ortho::OrthoOptions {
     rpc_override: None,
     rpc_height: None,
@@ -106,7 +106,7 @@ impl<'a> BboxRenderRequest<'a> {
     pub fn poly_mask(self, poly_mask: Option<&'a PolygonMask>) -> Self { Self { poly_mask, ..self } }
     pub fn resample(self, resample: ResampleMode) -> Self { Self { resample, ..self } }
     pub fn nodata(self, nodata_override: Option<f64>) -> Self { Self { nodata_override, ..self } }
-    pub fn styling(self, custom_lut: Option<&'a CustomColormap>, color_formula: Option<&'a ColorFormula>) -> Self {
+    pub fn styling(self, custom_lut: Option<&'a CustomColormapLookup>, color_formula: Option<&'a ColorFormula>) -> Self {
         Self { custom_lut, color_formula, ..self }
     }
     pub fn return_mask(self, return_mask: bool) -> Self { Self { return_mask, ..self } }

@@ -5,7 +5,8 @@ use crate::resample::GpuSlab;
 
 #[test]
 fn uncaptured_error_marks_context_unhealthy_without_panicking() {
-    let Some(ctx) = test_gpu_context("uncaptured_error_marks_context_unhealthy_without_panicking") else {
+    let Some(ctx) = test_gpu_context("uncaptured_error_marks_context_unhealthy_without_panicking")
+    else {
         return;
     };
     assert!(ctx.is_healthy());
@@ -39,7 +40,9 @@ fn uncaptured_error_marks_context_unhealthy_without_panicking() {
 
 #[test]
 fn checked_buffer_allocation_catches_oversized_buffer_without_tripping_uncaptured_error() {
-    let Some(ctx) = test_gpu_context("checked_buffer_allocation_catches_oversized_buffer_without_tripping_uncaptured_error") else {
+    let Some(ctx) = test_gpu_context(
+        "checked_buffer_allocation_catches_oversized_buffer_without_tripping_uncaptured_error",
+    ) else {
         return;
     };
     assert!(ctx.is_healthy());
@@ -67,7 +70,9 @@ fn checked_buffer_allocation_catches_oversized_buffer_without_tripping_uncapture
 
 #[test]
 fn device_destroy_marks_context_unhealthy_and_coalescer_returns_err() {
-    let Some(ctx) = test_gpu_context("device_destroy_marks_context_unhealthy_and_coalescer_returns_err") else {
+    let Some(ctx) =
+        test_gpu_context("device_destroy_marks_context_unhealthy_and_coalescer_returns_err")
+    else {
         return;
     };
     let coalescer = GpuCoalescer::new(&ctx, 4, 0);
@@ -171,16 +176,21 @@ fn gpu_options_default_and_custom_fields() {
 
 #[test]
 fn gpu_options_parse_all_process_overrides() {
-    let options = GpuOptions::from_lookup(&|key| Some(match key {
-        "COGZILLA_GPU_INDEX" => " 2 ",
-        "COGZILLA_ALLOW_SOFTWARE_GPU" => "yes",
-        "COGZILLA_REQUIRE_GPU" => "ON",
-        "COGZILLA_GPU_POLICY" => "cpu",
-        "COGZILLA_GPU_COALESCE_US" => "0",
-        "COGZILLA_GPU_RING_DEPTH" => "4",
-        "COGZILLA_GPU_MAX_QUEUED" => "128",
-        _ => return None,
-    }.into()));
+    let options = GpuOptions::from_lookup(&|key| {
+        Some(
+            match key {
+                "COGZILLA_GPU_INDEX" => " 2 ",
+                "COGZILLA_ALLOW_SOFTWARE_GPU" => "yes",
+                "COGZILLA_REQUIRE_GPU" => "ON",
+                "COGZILLA_GPU_POLICY" => "cpu",
+                "COGZILLA_GPU_COALESCE_US" => "0",
+                "COGZILLA_GPU_RING_DEPTH" => "4",
+                "COGZILLA_GPU_MAX_QUEUED" => "128",
+                _ => return None,
+            }
+            .into(),
+        )
+    });
     assert_eq!(options.adapter_index, Some(2));
     assert!(options.allow_software && options.require_gpu);
     assert_eq!(options.policy, crate::PolicyOverride::Never);
@@ -309,7 +319,8 @@ fn concurrent_gpu_context_new_default_serializes_cleanly() {
         .collect();
 
     for h in handles {
-        h.join().expect("concurrent GpuContext init thread must not panic");
+        h.join()
+            .expect("concurrent GpuContext init thread must not panic");
     }
 }
 

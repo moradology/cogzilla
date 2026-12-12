@@ -1,40 +1,110 @@
 use super::*;
-use cogzilla_parquet::fixture::{FixtureSchema, ParquetFixtureBuilder};
-use cogzilla_parquet::{PhysicalType, Repetition};
 
 #[cfg(feature = "parquet")]
 fn build_minimal_stac_geoparquet(bbox: [f64; 4]) -> Vec<u8> {
-    let mut fb = ParquetFixtureBuilder::new();
-    fb.set_schema(vec![
-        FixtureSchema::group("schema", Repetition::Required, 2),
-        FixtureSchema::group("bbox", Repetition::Required, 4),
-        FixtureSchema::leaf("xmin", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::leaf("ymin", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::leaf("xmax", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::leaf("ymax", PhysicalType::Double, Repetition::Required),
-        FixtureSchema::group("assets", Repetition::Optional, 1),
-        FixtureSchema::group("key_value", Repetition::Repeated, 2),
-        FixtureSchema::leaf("key", PhysicalType::ByteArray, Repetition::Required),
-        FixtureSchema::group("value", Repetition::Optional, 1),
-        FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required),
-    ]);
-    fb.add_kv(
-        "geo",
-        json!({
-            "version": "1.1.0",
-            "primary_column": "geometry",
-            "columns": {
-                "geometry": {
-                    "encoding": "WKB",
-                    "geometry_types": ["Polygon"],
-                    "crs": { "id": { "authority": "OGC", "code": "CRS84" }, "name": "WGS 84 (CRS84)" },
-                    "bbox": bbox
-                }
+    fn write_uvarint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
             }
-        })
-        .to_string(),
-    );
-    fb.finish().0
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn write_zigzag(out: &mut Vec<u8>, v: i64) {
+        write_uvarint(out, ((v << 1) ^ (v >> 63)) as u64);
+    }
+    fn write_hdr(out: &mut Vec<u8>, last: &mut i16, id: i16, ty: u8) {
+        let delta = id - *last;
+        if (1..=15).contains(&delta) {
+            out.push(((delta as u8) << 4) | ty);
+        } else {
+            out.push(ty);
+            write_zigzag(out, i64::from(id));
+        }
+        *last = id;
+    }
+    fn write_i32(out: &mut Vec<u8>, last: &mut i16, id: i16, v: i32) {
+        write_hdr(out, last, id, 5);
+        write_zigzag(out, i64::from(v));
+    }
+    fn write_str(out: &mut Vec<u8>, last: &mut i16, id: i16, s: &str) {
+        write_hdr(out, last, id, 8);
+        write_uvarint(out, s.len() as u64);
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn push_group(out: &mut Vec<u8>, name: &str, rep: i32, num_children: i32) {
+        let mut l = 0i16;
+        write_i32(out, &mut l, 3, rep);
+        write_str(out, &mut l, 4, name);
+        write_i32(out, &mut l, 5, num_children);
+        out.push(0);
+    }
+    fn push_leaf(out: &mut Vec<u8>, name: &str, pt: i32, rep: i32) {
+        let mut l = 0i16;
+        write_i32(out, &mut l, 1, pt);
+        write_i32(out, &mut l, 3, rep);
+        write_str(out, &mut l, 4, name);
+        out.push(0);
+    }
+
+    let geo = json!({
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "geometry_types": ["Polygon"],
+                "crs": { "id": { "authority": "OGC", "code": "CRS84" }, "name": "WGS 84 (CRS84)" },
+                "bbox": bbox
+            }
+        }
+    })
+    .to_string();
+
+    let mut fmd = Vec::new();
+    let mut fl = 0i16;
+    write_i32(&mut fmd, &mut fl, 1, 2); // version
+    // Field 2: schema (11 SchemaElements)
+    write_hdr(&mut fmd, &mut fl, 2, 9);
+    fmd.push((11u8 << 4) | 12);
+    push_group(&mut fmd, "schema", 0, 2);
+    push_group(&mut fmd, "bbox", 0, 4);
+    for axis in ["xmin", "ymin", "xmax", "ymax"] {
+        push_leaf(&mut fmd, axis, 5, 0); // DOUBLE, REQUIRED
+    }
+    push_group(&mut fmd, "assets", 1, 1); // OPTIONAL
+    push_group(&mut fmd, "key_value", 2, 2); // REPEATED
+    push_leaf(&mut fmd, "key", 6, 0); // BYTE_ARRAY, REQUIRED
+    push_group(&mut fmd, "value", 1, 1); // OPTIONAL
+    push_leaf(&mut fmd, "href", 6, 0); // BYTE_ARRAY, REQUIRED
+    // Field 3: num_rows = 0
+    write_hdr(&mut fmd, &mut fl, 3, 6);
+    write_zigzag(&mut fmd, 0);
+    // Field 4: row_groups = []
+    write_hdr(&mut fmd, &mut fl, 4, 9);
+    fmd.push(12); // len 0, Struct
+    // Field 5: key_value_metadata = [("geo", geo)]
+    write_hdr(&mut fmd, &mut fl, 5, 9);
+    fmd.push((1u8 << 4) | 12);
+    {
+        let mut kl = 0i16;
+        write_str(&mut fmd, &mut kl, 1, "geo");
+        write_str(&mut fmd, &mut kl, 2, &geo);
+        fmd.push(0);
+    }
+    fmd.push(0);
+
+    let mut out = Vec::with_capacity(8 + fmd.len() + 4);
+    out.extend_from_slice(b"PAR1");
+    out.extend_from_slice(&fmd);
+    out.extend_from_slice(&(fmd.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"PAR1");
+    out
 }
 
 #[cfg(feature = "parquet")]
@@ -69,23 +139,34 @@ async fn bounded_geoparquet_cache_evicts_lru_without_clear_all_storm() {
     assert_eq!(hit0.bounds_wgs84(), Some([0.0, 0.0, 1.0, 1.0]));
 
     // Insert 65th catalog: only entry 1 should be evicted, leaving all other 63 + new warm.
-    let key_new = format!(
-        "https://example.com/catalogs/cat-{MAX_GEOPARQUET_CACHE_ENTRIES}.parquet"
-    );
+    let key_new =
+        format!("https://example.com/catalogs/cat-{MAX_GEOPARQUET_CACHE_ENTRIES}.parquet");
     resolve_geoparquet_catalog_cached(&cache, &store, &key_new, GeoparquetOptions::default())
         .await
         .unwrap();
 
     assert_eq!(cache.len(), MAX_GEOPARQUET_CACHE_ENTRIES);
-    assert!(cache.contains_key(key0), "recently accessed catalog must stay cached");
+    assert!(
+        cache.contains_key(key0),
+        "recently accessed catalog must stay cached"
+    );
     assert!(cache.has_validator(key0));
     assert!(!cache.contains_key(key1), "LRU catalog must be evicted");
-    assert!(!cache.has_validator(key1), "evicted catalog validator must be removed");
-    assert!(cache.contains_key(&key_new), "newly inserted catalog must be cached");
+    assert!(
+        !cache.has_validator(key1),
+        "evicted catalog validator must be removed"
+    );
+    assert!(
+        cache.contains_key(&key_new),
+        "newly inserted catalog must be cached"
+    );
     assert!(cache.has_validator(&key_new));
     for i in 2..MAX_GEOPARQUET_CACHE_ENTRIES {
         let k = format!("https://example.com/catalogs/cat-{i}.parquet");
-        assert!(cache.contains_key(&k), "warm catalog {k} must not be cleared");
+        assert!(
+            cache.contains_key(&k),
+            "warm catalog {k} must not be cleared"
+        );
     }
 }
 
@@ -170,48 +251,44 @@ async fn local_hive_directory_validator_revalidates_on_partition_replace_and_add
     let part1_dir = root.join("part=1");
     std::fs::create_dir_all(&part1_dir).unwrap();
     let p1_path = part1_dir.join("p1.parquet");
-    std::fs::write(&p1_path, build_minimal_stac_geoparquet([1.0, 2.0, 3.0, 4.0])).unwrap();
+    std::fs::write(
+        &p1_path,
+        build_minimal_stac_geoparquet([1.0, 2.0, 3.0, 4.0]),
+    )
+    .unwrap();
 
     let dir_uri = format!("{}/", root.to_str().unwrap());
     let store = Arc::new(cogzilla_io::CogStore::new(1024 * 1024));
     let cache: BoundedGeoparquetCache = BoundedGeoparquetCache::default();
 
     // First open: 1 partition.
-    let cat1 = resolve_geoparquet_catalog_cached(
-        &cache,
-        &store,
-        &dir_uri,
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat1 =
+        resolve_geoparquet_catalog_cached(&cache, &store, &dir_uri, GeoparquetOptions::default())
+            .await
+            .unwrap();
     assert_eq!(cat1.partition_count(), 1);
 
     // Unchanged directory must hit the cache.
-    let cat1_again = resolve_geoparquet_catalog_cached(
-        &cache,
-        &store,
-        &dir_uri,
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat1_again =
+        resolve_geoparquet_catalog_cached(&cache, &store, &dir_uri, GeoparquetOptions::default())
+            .await
+            .unwrap();
     assert!(Arc::ptr_eq(&cat1, &cat1_again));
 
     // Replace part=1/p1.parquet in place (via rename to guarantee inode/mtime change) ->
     // directory validator must detect the change and reopen a fresh GeoparquetCatalog.
     let p1_tmp = part1_dir.join("p1.parquet.tmp");
-    std::fs::write(&p1_tmp, build_minimal_stac_geoparquet([10.0, 10.0, 15.0, 15.0])).unwrap();
+    std::fs::write(
+        &p1_tmp,
+        build_minimal_stac_geoparquet([10.0, 10.0, 15.0, 15.0]),
+    )
+    .unwrap();
     std::fs::rename(&p1_tmp, &p1_path).unwrap();
 
-    let cat2 = resolve_geoparquet_catalog_cached(
-        &cache,
-        &store,
-        &dir_uri,
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat2 =
+        resolve_geoparquet_catalog_cached(&cache, &store, &dir_uri, GeoparquetOptions::default())
+            .await
+            .unwrap();
     assert!(!Arc::ptr_eq(&cat1, &cat2));
     assert_ne!(cat1.cache_generation(), cat2.cache_generation());
     assert_eq!(cat2.partition_count(), 1);
@@ -225,14 +302,10 @@ async fn local_hive_directory_validator_revalidates_on_partition_replace_and_add
     )
     .unwrap();
 
-    let cat3 = resolve_geoparquet_catalog_cached(
-        &cache,
-        &store,
-        &dir_uri,
-        GeoparquetOptions::default(),
-    )
-    .await
-    .unwrap();
+    let cat3 =
+        resolve_geoparquet_catalog_cached(&cache, &store, &dir_uri, GeoparquetOptions::default())
+            .await
+            .unwrap();
     assert!(!Arc::ptr_eq(&cat2, &cat3));
     assert_ne!(cat2.cache_generation(), cat3.cache_generation());
     assert_eq!(cat3.partition_count(), 2);
@@ -300,11 +373,23 @@ async fn geoparquet_polar_and_dateline_geographic_queries_1884() {
     }
 
     let cat = Arc::new(Wgs84Catalog(vec![
-        ([-20.0, 86.0, 20.0, 88.0], "https://example.com/north_polar.tif"),
-        ([-20.0, -88.0, 20.0, -86.0], "https://example.com/south_polar.tif"),
+        (
+            [-20.0, 86.0, 20.0, 88.0],
+            "https://example.com/north_polar.tif",
+        ),
+        (
+            [-20.0, -88.0, 20.0, -86.0],
+            "https://example.com/south_polar.tif",
+        ),
         ([-10.0, 40.0, 10.0, 45.0], "https://example.com/mid_lat.tif"),
-        ([172.0, 86.0, 179.0, 88.0], "https://example.com/dateline_east_polar.tif"),
-        ([-179.0, 86.0, -172.0, 88.0], "https://example.com/dateline_west_polar.tif"),
+        (
+            [172.0, 86.0, 179.0, 88.0],
+            "https://example.com/dateline_east_polar.tif",
+        ),
+        (
+            [-179.0, 86.0, -172.0, 88.0],
+            "https://example.com/dateline_west_polar.tif",
+        ),
     ]));
     let mosaic = ResolvedMosaic::Catalog {
         catalog: cat as Arc<dyn SceneCatalog>,
@@ -330,9 +415,10 @@ async fn geoparquet_polar_and_dateline_geographic_queries_1884() {
     );
 
     // South polar bbox & point
-    let (_, south_grouped) = query_scenes_wgs84(&mosaic, [-10.0, -87.5, 10.0, -86.5], &params, None)
-        .await
-        .unwrap();
+    let (_, south_grouped) =
+        query_scenes_wgs84(&mosaic, [-10.0, -87.5, 10.0, -86.5], &params, None)
+            .await
+            .unwrap();
     assert_eq!(
         flatten_grouped_hrefs(&south_grouped),
         vec!["https://example.com/south_polar.tif"]

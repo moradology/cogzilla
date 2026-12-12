@@ -289,7 +289,9 @@ pub fn format_reqwest_error(err: &reqwest::Error) -> String {
 /// such as an allowlist refusal thrown by the redirect policy hook.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[doc(hidden)]
-pub fn find_forbidden_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a IoError> {
+pub fn find_forbidden_source<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a IoError> {
     let mut src = err.source();
     while let Some(s) = src {
         if let Some(io_e @ IoError::Forbidden(_)) = s.downcast_ref::<IoError>() {
@@ -368,9 +370,11 @@ pub fn validate_content_range_headers(
     content_range: Option<&str>,
     expected_start: u64,
 ) -> bool {
-    if content_type
-        .is_some_and(|s| s.trim_start().to_ascii_lowercase().starts_with("multipart/byteranges"))
-    {
+    if content_type.is_some_and(|s| {
+        s.trim_start()
+            .to_ascii_lowercase()
+            .starts_with("multipart/byteranges")
+    }) {
         return false;
     }
     let Some(cr) = content_range else {
@@ -392,7 +396,10 @@ pub fn validate_content_range_headers(
 #[doc(hidden)]
 pub fn parse_content_range_total_str(content_range: &str) -> Option<u64> {
     let cr = content_range.trim();
-    if !cr.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes ")) {
+    if !cr
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("bytes "))
+    {
         return None;
     }
     let (_, total_str) = cr.rsplit_once('/')?;

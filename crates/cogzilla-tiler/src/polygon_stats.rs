@@ -65,7 +65,7 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
     } else {
         (((dim as f64 * (dx / dy)).round() as u32).clamp(1, dim), dim)
     };
-    let geobox = GeoBox::from_bbox(bbox_wgs84, CrsModel::Geographic, w, h)?;
+    let geobox = GeoBox::from_bbox(bbox_wgs84, CrsModel::WGS84, w, h)?;
     // Let `reader.read` admit its own I/O & decode buffers without holding a nested reservation
     // for downstream conversion/coverage buffers that do not exist yet (#1904).
     let buf = reader.read(&geobox, read_opts).await?;

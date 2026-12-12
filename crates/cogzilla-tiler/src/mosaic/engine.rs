@@ -399,7 +399,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         let mut one = req.clone();
         one.format = OutputFormat::RawF32;
         one.resample = match self.get_or_build_crs(&cog)? {
-            CrsModel::Epsg3857 => resampling,
+            CrsModel::WEB_MERCATOR => resampling,
             _ => reproject,
         };
         let pixels = (req.tile_size as usize).pow(2);

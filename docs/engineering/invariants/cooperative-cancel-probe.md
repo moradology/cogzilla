@@ -7,7 +7,6 @@ crates:
   - cogzilla-catalog
   - cogzilla-tiler
   - cogzilla-zarr
-  - cogzilla-parquet
 paths:
   - crates/cogzilla-rt/src/work.rs
   - crates/cogzilla-io/src/cancellation.rs
@@ -17,9 +16,7 @@ paths:
   - crates/cogzilla-tiler/src/mosaic/fold.rs
   - crates/cogzilla-tiler/src/zarr/store_adapter/ranges.rs
   - crates/cogzilla-zarr/src/reader.rs
-  - crates/cogzilla-parquet/src/file.rs
 enforced_by:
-  - crates/cogzilla-parquet/src/file/tests.rs::cancelled_page_decode_releases_row_group_projection
   - crates/cogzilla-tiler/src/analytics/sample/tests.rs::sample_mosaic_matrix_aborts_on_cancelled_asset_instead_of_partial_success
   - crates/cogzilla-tiler/src/auto_rescale/tests.rs::cancelled_leader_releases_waiting_sampler
   - crates/cogzilla-tiler/src/mosaic/composite_ops/tests.rs::cancelled_mosaic_fold_releases_admitted_scene
@@ -31,7 +28,7 @@ enforced_by:
 
 # Cooperative `CancelProbe` checkpoints, lease release, and singleflight isolation
 
-Long-running compute and I/O pipelines across `cogzilla-tiler`, `cogzilla-zarr`, `cogzilla-parquet`, and `cogzilla-zonal` share cooperative `CancelProbe` checkpoints defined in [crates/cogzilla-io/src/cancellation.rs](../../../crates/cogzilla-io/src/cancellation.rs) (#2557).
+Long-running compute and I/O pipelines across `cogzilla-tiler`, `cogzilla-zarr`, [parqour](https://github.com/moradology/parqour), and `cogzilla-zonal` share cooperative `CancelProbe` checkpoints defined in [crates/cogzilla-io/src/cancellation.rs](../../../crates/cogzilla-io/src/cancellation.rs) (#2557).
 
 ## Invariants
 
@@ -48,6 +45,5 @@ Long-running compute and I/O pipelines across `cogzilla-tiler`, `cogzilla-zarr`,
 ## Verify
 
 ```bash
-RUST_MIN_STACK=8388608 cargo test -p cogzilla-parquet --locked cancelled_page_decode
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-tiler --locked --features mosaic,zarr,pmtiles,pgstac cancelled
 ```

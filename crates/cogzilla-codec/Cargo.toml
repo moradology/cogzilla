@@ -18,8 +18,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["all-pure", "c-codecs", "jxl-encode"]
 all-pure = ["deflate", "zstd", "brotli", "jpeg", "webp", "jxl", "lerc"]
-jxl-encode = []
-c-codecs = ["dep:libdeflater", "dep:zstd-sys", "dep:libwebp-sys"]
+jxl-encode = ["dep:jxlite"]
+c-codecs = ["dep:libdeflater", "dep:zstd-sys", "dep:libwebp-sys", "pnjet/c-codecs"]
 deflate = ["dep:flate2"]
 zstd = ["dep:ruzstd"]
 brotli = ["dep:brotli"]
@@ -32,6 +32,10 @@ lerc = ["dep:lerc-core", "dep:lerc-reader"]
 cogzilla-raster.workspace = true
 cogzilla-rt.workspace = true
 crc32fast.workspace = true
+deltiff.workspace = true
+tifflzw.workspace = true
+pnjet.workspace = true
+jxlite = { workspace = true, optional = true }
 thiserror.workspace = true
 brotli = { workspace = true, optional = true }
 zune-jpeg = { workspace = true, optional = true }

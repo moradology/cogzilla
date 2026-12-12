@@ -8,14 +8,26 @@ fn lupton_preserves_hue_ratios_without_bright_channel_clipping() {
         minimum: [100.0, 100.0, 100.0],
     };
     let bright = lupton_rgb_f32(15_100.0, 10_100.0, 5_100.0, &p);
-    assert!(bright[0] > bright[1] && bright[1] > bright[2], "bright={bright:?}");
+    assert!(
+        bright[0] > bright[1] && bright[1] > bright[2],
+        "bright={bright:?}"
+    );
     let ratio_rg = bright[0] / bright[1];
-    assert!((ratio_rg - 1.5).abs() < 0.03, "expected 3:2 ratio, got {ratio_rg} ({bright:?})");
+    assert!(
+        (ratio_rg - 1.5).abs() < 0.03,
+        "expected 3:2 ratio, got {ratio_rg} ({bright:?})"
+    );
     let ratio_rb = bright[0] / bright[2];
-    assert!((ratio_rb - 3.0).abs() < 0.06, "expected 3:1 ratio, got {ratio_rb} ({bright:?})");
+    assert!(
+        (ratio_rb - 3.0).abs() < 0.06,
+        "expected 3:1 ratio, got {ratio_rb} ({bright:?})"
+    );
 
     let dark = lupton_rgb_f32(300.0, 200.0, 150.0, &p);
-    assert!(dark[0] >= 10.0 && dark[0] > dark[1] && dark[1] > dark[2], "dark={dark:?}");
+    assert!(
+        dark[0] >= 10.0 && dark[0] > dark[1] && dark[1] > dark[2],
+        "dark={dark:?}"
+    );
 
     assert_eq!(lupton_rgb_u8(50.0, 100.0, 20.0, &p), [0, 0, 0]);
 }
@@ -71,9 +83,24 @@ fn fused_nonclean_rgb_matches_scalar_reference_nearest_and_bilinear() {
         make_block(91.0, 0, 1, 16, 13, false),
         make_block(91.0, 1, 1, 14, 13, true),
     ];
-    let r_refs = [Some(&r_blks[0]), Some(&r_blks[1]), Some(&r_blks[2]), Some(&r_blks[3])];
-    let g_refs = [Some(&g_blks[0]), Some(&g_blks[1]), Some(&g_blks[2]), Some(&g_blks[3])];
-    let b_refs = [Some(&b_blks[0]), Some(&b_blks[1]), Some(&b_blks[2]), Some(&b_blks[3])];
+    let r_refs = [
+        Some(&r_blks[0]),
+        Some(&r_blks[1]),
+        Some(&r_blks[2]),
+        Some(&r_blks[3]),
+    ];
+    let g_refs = [
+        Some(&g_blks[0]),
+        Some(&g_blks[1]),
+        Some(&g_blks[2]),
+        Some(&g_blks[3]),
+    ];
+    let b_refs = [
+        Some(&b_blks[0]),
+        Some(&b_blks[1]),
+        Some(&b_blks[2]),
+        Some(&b_blks[3]),
+    ];
     let srcs = [
         BandSource::new(30, 29, 16, 16, 0, 0, 2, 2, &r_refs),
         BandSource::new(30, 29, 16, 16, 0, 0, 2, 2, &g_refs),

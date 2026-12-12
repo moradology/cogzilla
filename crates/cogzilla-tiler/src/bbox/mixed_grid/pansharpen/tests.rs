@@ -193,7 +193,7 @@ async fn render_pansharpen_strips_brovey_weighted_and_ihs_math_4band_and_5band_n
     let pan100 = ctx.open_cog("mem://pan_100.tif").await.unwrap();
     let pan_dark = ctx.open_cog("mem://pan_dark.tif").await.unwrap();
 
-    let crs = CrsModel::Geographic;
+    let crs = CrsModel::WGS84;
 
     // 1. 4-band Brovey: pseudo_pan = (20+40+60)/3 = 40, gain = 80/40 = 2.0 -> [40, 80, 120]
     let brovey4 = PansharpenParams::default();
@@ -320,7 +320,7 @@ async fn render_pansharpen_strips_hpm_auto_ratio_halo_modulation_and_crs_mismatc
     let nir_nan = ctx.open_cog("mem://hpm_nir_nan.tif").await.unwrap();
     let pan_3857 = ctx.open_cog("mem://hpm_pan_3857.tif").await.unwrap();
 
-    let crs = CrsModel::Geographic;
+    let crs = CrsModel::WGS84;
     let b4 = [1, 2, 3, 4, 0];
 
     // 1. HPM with hpm_ratio = 0.0 triggers auto-ratio inference (ms_g/pan_g = 4.0 -> halo = 2).
@@ -441,7 +441,7 @@ async fn render_pansharpen_strips_nodata_override_partial_nan_and_polygon_mask_p
     let b = ctx.open_cog("mem://nd_b.tif").await.unwrap();
     let pan = ctx.open_cog("mem://nd_pan.tif").await.unwrap();
 
-    let crs = CrsModel::Geographic;
+    let crs = CrsModel::WGS84;
     let b4 = [1, 2, 3, 4, 0];
     let brovey = PansharpenParams::default();
 
@@ -541,7 +541,7 @@ async fn render_pansharpen_strips_formats_rescale_color_formula_and_asset_bands(
     let cogs = [ms3.clone(), ms3.clone(), ms3, pan];
     let asset_bands = [1u16, 2, 3, 1];
     let b4 = [1, 2, 3, 4, 0];
-    let crs = CrsModel::Geographic;
+    let crs = CrsModel::WGS84;
     let brovey = PansharpenParams::default();
 
     // 1. RawF64 via asset_bands remapping: Brovey produces [40, 80, 120] widened to f64.
@@ -629,7 +629,7 @@ async fn render_pansharpen_strips_multi_strip_streaming_and_working_memory_budge
     let pan = ctx.open_cog("mem://ms_pan.tif").await.unwrap();
     let cogs = [r, g, b, pan];
     let b4 = [1, 2, 3, 4, 0];
-    let crs = CrsModel::Geographic;
+    let crs = CrsModel::WGS84;
 
     // 1. Multi-strip path: 1024 * 260 = 266,240 > 512 * 512 => strip_h = 256 (2 strips: 256 + 4 rows).
     //    Test both Brovey (scanline) and HPM (strip with halo) across the strip boundary.
@@ -682,7 +682,7 @@ async fn try_render_pansharpen_gpu_returns_none_without_gpu() {
     store.insert("mem://gpu_c.tif", make_const_cog_bytes(4, 4, bbox, 4326, 10.0));
     let ctx = TilerContext::new(store, 1024 * 1024);
     let c = ctx.open_cog("mem://gpu_c.tif").await.unwrap();
-    let crs = CrsModel::Geographic;
+    let crs = CrsModel::WGS84;
     let b4 = [1, 2, 3, 4, 0];
     let brovey = PansharpenParams::default();
     let p = base_strip_params(&crs, &brovey, &b4, 4, OutputFormat::RawF32);

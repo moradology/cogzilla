@@ -21,14 +21,23 @@ fn roundtrip_u64_and_u32() {
 #[test]
 fn rejects_eof_and_overflow() {
     let mut pos = 0;
-    assert_eq!(decode_varint_u64(&[0x80], &mut pos), Err(VarintError::UnexpectedEof));
+    assert_eq!(
+        decode_varint_u64(&[0x80], &mut pos),
+        Err(VarintError::UnexpectedEof)
+    );
     let mut pos = 0;
     assert_eq!(
-        decode_varint_u64(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02], &mut pos),
+        decode_varint_u64(
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02],
+            &mut pos
+        ),
         Err(VarintError::Overflow)
     );
     let mut pos = 0;
-    assert_eq!(decode_varint_u32(&[0x80], &mut pos), Err(VarintError::UnexpectedEof));
+    assert_eq!(
+        decode_varint_u32(&[0x80], &mut pos),
+        Err(VarintError::UnexpectedEof)
+    );
     let mut pos = 0;
     assert_eq!(
         decode_varint_u32(&[0x80, 0x80, 0x80, 0x80, 0x10], &mut pos),

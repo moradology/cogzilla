@@ -101,19 +101,19 @@ fn ortho_options_is_explicitly_requested_truth_table() {
 #[test]
 fn target_deg_res_wgs84_bounds_and_dst_xy_helpers() {
     // Geographic target resolution clamps to >= 1e-9.
-    let (rx, ry) = target_deg_res_for_bbox(&CrsModel::Geographic, [0.0, 0.0, 10.0, 5.0], 100, 50);
+    let (rx, ry) = target_deg_res_for_bbox(&CrsModel::WGS84, [0.0, 0.0, 10.0, 5.0], 100, 50);
     assert!((rx - 0.1).abs() < 1e-12);
     assert!((ry - 0.1).abs() < 1e-12);
-    let (rx_tiny, ry_tiny) = target_deg_res_for_bbox(&CrsModel::Geographic, [0.0, 0.0, 0.0, 0.0], 10, 10);
+    let (rx_tiny, ry_tiny) = target_deg_res_for_bbox(&CrsModel::WGS84, [0.0, 0.0, 0.0, 0.0], 10, 10);
     assert_eq!((rx_tiny, ry_tiny), (1e-9, 1e-9));
 
     // WebMercator target resolution and WGS84 envelope.
     let m_bbox = [-111_319.49, -111_325.14, 111_319.49, 111_325.14];
-    let (mrx, mry) = target_deg_res_for_bbox(&CrsModel::Epsg3857, m_bbox, 200, 200);
+    let (mrx, mry) = target_deg_res_for_bbox(&CrsModel::WEB_MERCATOR, m_bbox, 200, 200);
     assert!(mrx > 0.005 && mrx < 0.02);
     assert!(mry > 0.005 && mry < 0.02);
 
-    let wgs = wgs84_bounds_for_dst_bbox(&CrsModel::Epsg3857, m_bbox);
+    let wgs = wgs84_bounds_for_dst_bbox(&CrsModel::WEB_MERCATOR, m_bbox);
     assert!((wgs[0] - (-1.0)).abs() < 0.01);
     assert!((wgs[2] - 1.0).abs() < 0.01);
     assert!((wgs[1] - (-1.0)).abs() < 0.01);
@@ -121,23 +121,23 @@ fn target_deg_res_wgs84_bounds_and_dst_xy_helpers() {
 
     // Geographic passthrough and non-finite fallback.
     assert_eq!(
-        wgs84_bounds_for_dst_bbox(&CrsModel::Geographic, [1.0, 2.0, 3.0, 4.0]),
+        wgs84_bounds_for_dst_bbox(&CrsModel::WGS84, [1.0, 2.0, 3.0, 4.0]),
         [1.0, 2.0, 3.0, 4.0]
     );
     assert_eq!(
-        wgs84_bounds_for_dst_bbox(&CrsModel::Epsg3857, [f64::NAN, 0.0, 1.0, 1.0]),
+        wgs84_bounds_for_dst_bbox(&CrsModel::WEB_MERCATOR, [f64::NAN, 0.0, 1.0, 1.0]),
         [-180.0, -90.0, 180.0, 90.0]
     );
     assert_eq!(
-        target_deg_res_for_bbox(&CrsModel::Epsg3857, [f64::NAN, 0.0, 1.0, 1.0], 10, 10),
+        target_deg_res_for_bbox(&CrsModel::WEB_MERCATOR, [f64::NAN, 0.0, 1.0, 1.0], 10, 10),
         (1e-5, 1e-5)
     );
 
     // dst_xy_to_lonlat_deg wraps geographic longitudes > 180 / < -180.
-    assert_eq!(dst_xy_to_lonlat_deg(&CrsModel::Geographic, 190.0, 10.0), (-170.0, 10.0));
-    assert_eq!(dst_xy_to_lonlat_deg(&CrsModel::Geographic, -190.0, -10.0), (170.0, -10.0));
-    assert_eq!(dst_xy_to_lonlat_deg(&CrsModel::Geographic, 15.0, 45.0), (15.0, 45.0));
-    let (lon0, lat0) = dst_xy_to_lonlat_deg(&CrsModel::Epsg3857, 0.0, 0.0);
+    assert_eq!(dst_xy_to_lonlat_deg(&CrsModel::WGS84, 190.0, 10.0), (-170.0, 10.0));
+    assert_eq!(dst_xy_to_lonlat_deg(&CrsModel::WGS84, -190.0, -10.0), (170.0, -10.0));
+    assert_eq!(dst_xy_to_lonlat_deg(&CrsModel::WGS84, 15.0, 45.0), (15.0, 45.0));
+    let (lon0, lat0) = dst_xy_to_lonlat_deg(&CrsModel::WEB_MERCATOR, 0.0, 0.0);
     assert!(lon0.abs() < 1e-9 && lat0.abs() < 1e-9);
 }
 
@@ -150,7 +150,7 @@ fn tile_box_intersects_rpc_handles_overlap_disjoint_and_enclosing_tile() {
         100,
         100,
         250.0,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         [10.5, 44.5, 11.5, 45.5],
     ));
     // Completely disjoint Geographic bbox.
@@ -159,7 +159,7 @@ fn tile_box_intersects_rpc_handles_overlap_disjoint_and_enclosing_tile() {
         100,
         100,
         250.0,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         [-50.0, -20.0, -40.0, -10.0],
     ));
     // Huge coarse Geographic tile completely enclosing the small RPC scene
@@ -169,18 +169,18 @@ fn tile_box_intersects_rpc_handles_overlap_disjoint_and_enclosing_tile() {
         100,
         100,
         250.0,
-        &CrsModel::Geographic,
+        &CrsModel::WGS84,
         [-180.0, -85.0, 180.0, 85.0],
     ));
     // Overlapping WebMercator tile around (11.0, 45.0).
-    let (mx0, my0) = CrsModel::Epsg3857.from_lonlat_deg(10.5, 44.5);
-    let (mx1, my1) = CrsModel::Epsg3857.from_lonlat_deg(11.5, 45.5);
+    let (mx0, my0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(10.5, 44.5);
+    let (mx1, my1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(11.5, 45.5);
     assert!(tile_box_intersects_rpc(
         &model,
         100,
         100,
         250.0,
-        &CrsModel::Epsg3857,
+        &CrsModel::WEB_MERCATOR,
         [mx0, my0, mx1, my1],
     ));
 }
@@ -197,8 +197,8 @@ fn unknown_terrain_defers_base_height_rejection() {
     let model = RpcModel::new(rpc).unwrap();
     let bbox = [1.4, 0.4, 1.6, 0.6];
     assert_eq!(model.forward_lonlat_h(1.5, 0.5, 100.), (50., 50.));
-    assert!(!tile_box_intersects_rpc(&model, 100, 100, 0., &CrsModel::Geographic, bbox));
-    assert!(tile_box_intersects_rpc(&model, 100, 100, None, &CrsModel::Geographic, bbox));
+    assert!(!tile_box_intersects_rpc(&model, 100, 100, 0., &CrsModel::WGS84, bbox));
+    assert!(tile_box_intersects_rpc(&model, 100, 100, None, &CrsModel::WGS84, bbox));
 }
 
 #[tokio::test]
@@ -522,7 +522,7 @@ async fn rpc_ortho_render_preserves_asymmetric_pixel_orientation() {
         &rpc_cog,
         &ExactF64RenderRequest {
             bbox: [10.0, 44.0, 12.0, 46.0],
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: &CrsModel::WGS84,
             native_preview: false,
             width: 100,
             height: 100,

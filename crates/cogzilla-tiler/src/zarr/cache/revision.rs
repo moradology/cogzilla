@@ -107,9 +107,9 @@ impl ZarrSourceRevision {
     /// Root-level metadata revision, when this store is backed by a byte-store or local root.
     pub fn root(&self) -> Option<&ZarrRootRevision> {
         match self {
-            Self::Mutable { root, .. }
-            | Self::ParquetRefs { root, .. }
-            | Self::Root(root) => Some(root),
+            Self::Mutable { root, .. } | Self::ParquetRefs { root, .. } | Self::Root(root) => {
+                Some(root)
+            }
             Self::Icechunk { .. } | Self::Virtual => None,
         }
     }

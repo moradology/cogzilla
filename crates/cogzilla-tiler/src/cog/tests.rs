@@ -19,7 +19,7 @@ fn make_aligned_ifd(
     tiles_across: u32,
     tiles_down: u32,
 ) -> IfdMeta {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let res_x = (max_x - min_x) / tile_size as f64;
     let res_y = (max_y - min_y) / tile_size as f64;
     // Anchor COG origin 1 tile west and 1 tile north so `tile` sits at internal `(tx=1, ty=1)`.
@@ -44,7 +44,7 @@ fn make_aligned_ifd(
 
 #[test]
 fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms() {
-    let tile = TileCoord { z: 12, x: 655, y: 1583 };
+    let tile = TileCoord::new(12, 655, 1583);
     let ifd_jpeg = make_aligned_ifd(tile, Compression::Jpeg, 256, 4, 4);
     let ifd_webp = make_aligned_ifd(tile, Compression::Webp, 256, 4, 4);
 
@@ -63,7 +63,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
         unscale: false,
     };
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, req_jpeg),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &ifd_jpeg, None, req_jpeg),
         Some((1, 1))
     );
 
@@ -76,7 +76,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
         unscale: false,
     };
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_webp, None, req_webp),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &ifd_webp, None, req_webp),
         Some((1, 1))
     );
 
@@ -86,7 +86,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
         ..req_jpeg
     };
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, req_png),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &ifd_jpeg, None, req_png),
         None
     );
 
@@ -101,7 +101,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
         ..req_jpeg
     };
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, req_rescaled),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &ifd_jpeg, None, req_rescaled),
         None
     );
 
@@ -116,7 +116,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
         ..req_jpeg
     };
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, req_swap),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &ifd_jpeg, None, req_swap),
         None
     );
 
@@ -125,7 +125,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
     ifd_shifted.pixel_to_crs.c += ifd_shifted.pixel_to_crs.a * 128.0;
     ifd_shifted.crs_to_pixel = ifd_shifted.pixel_to_crs.invert().unwrap();
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_shifted, None, req_jpeg),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &ifd_shifted, None, req_jpeg),
         None
     );
 
@@ -142,7 +142,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
 
 #[tokio::test]
 async fn zero_decode_passthrough_streams_exact_bytes_without_decoding() {
-    let tile = TileCoord { z: 12, x: 655, y: 1583 };
+    let tile = TileCoord::new(12, 655, 1583);
     let mut ifd = make_aligned_ifd(tile, Compression::Jpeg, 256, 2, 2);
     // Write a real payload to a temp file and point tile (1, 1) (index 3) to it.
     let payload = b"\xFF\xD8\xFF\xE0\x00\x10JFIF_ZERO_DECODE_TEST_PAYLOAD\xFF\xD9";
@@ -205,7 +205,7 @@ fn tile_fetch_range_for_plan_pads_large_footprint() {
         src_max_row: 4341,
         all_in_bounds: true,
     };
-    let ifd = make_aligned_ifd(TileCoord { z: 8, x: 0, y: 0 }, Compression::None, 256, 32, 32);
+    let ifd = make_aligned_ifd(TileCoord::new(8, 0, 0), Compression::None, 256, 32, 32);
     let (tx0, _tx1, ty0, _ty1) =
         tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &ifd);
     assert_eq!(tx0, 0, "footprint sx=16 at u=260 must fetch left neighbor tile 0");
@@ -236,7 +236,7 @@ fn tile_fetch_range_for_plan_pads_large_footprint() {
 #[cfg(feature = "expr-vm")]
 #[test]
 fn value_bands_covers_custom_expr_and_terrain() {
-    let p = cogzilla_kernel::ExprProgram::compile("b1").unwrap();
+    let p = crate::ExprProgram::compile("b1").unwrap();
     assert_eq!(
         crate::plan::RenderStyle::ExprRgb {
             progs: [p.clone(), p.clone(), p.clone()],
@@ -330,8 +330,8 @@ fn tolerate_asset_failure_surfaces_fatal_and_absorbs_non_fatal() {
 #[test]
 fn resolve_dem_algorithm_and_pixel_size_uses_ground_meters_at_high_latitude() {
     // z=8, x=137, y=73 is ~60.5°N where cos(lat) ≈ 0.49, so ground metres ≈ 0.5× Web Mercator metres.
-    let tile = TileCoord { z: 8, x: 137, y: 73 };
-    let (bx0, _, bx1, _) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(8, 137, 73);
+    let [bx0, _, bx1, _] = tile_bounds_3857(tile).to_array();
     let merc_px = (bx1 - bx0) / 256.0;
     let ground_px = cogzilla_proj::tile_ground_dxy_3857(tile, 256).0 as f32;
     assert!(
@@ -448,14 +448,14 @@ fn make_gpu_forced_ctx(
 #[tokio::test]
 async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
     // ~60.5°N where Web Mercator metres differ from ground metres by ~2x.
-    let tile = TileCoord { z: 8, x: 137, y: 73 };
+    let tile = TileCoord::new(8, 137, 73);
     let (store, cog) = make_synthetic_dem_cog(tile);
 
     let gpu_ctx = make_gpu_forced_ctx(store.clone(), 16 * 1024 * 1024);
     let mut cpu_ctx = TilerContext::new(store, 16 * 1024 * 1024);
     cpu_ctx.gpu = crate::gpu::GpuSlot::none();
 
-    let prog = cogzilla_kernel::ExprProgram::compile("b1").unwrap();
+    let prog = crate::ExprProgram::compile("b1").unwrap();
     let cases = [
         (
             "curvature_mean",
@@ -644,7 +644,7 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
         &cpu_ctx,
         std::slice::from_ref(&cog),
         &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Png)
-            .dst_crs(&CrsModel::Geographic)
+            .dst_crs(&CrsModel::WGS84)
             .resample(ResampleMode::Nearest),
     )
     .await
@@ -680,7 +680,7 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
                 &gpu_ctx,
                 std::slice::from_ref(&cog),
                 &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Png)
-                    .dst_crs(&CrsModel::Geographic)
+                    .dst_crs(&CrsModel::WGS84)
                     .resample(ResampleMode::Nearest),
             )
             .await
@@ -697,7 +697,7 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
         &cpu_ctx,
         std::slice::from_ref(&cog),
         &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Npy)
-            .dst_crs(&CrsModel::Geographic)
+            .dst_crs(&CrsModel::WGS84)
             .resample(ResampleMode::Nearest),
     )
     .await
@@ -739,7 +739,7 @@ async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
         .color_map
         .clone()
         .expect("8-bit MinIsWhite should synthesize inverted 256-entry palette");
-    let custom_lut = cogzilla_kernel::CustomColormap::from_rgba_palette(&pal);
+    let custom_lut = cogzilla_kernel::CustomColormapLookup::from_rgba_palette(&pal);
 
     let store = cogzilla_io::MemoryByteStore::new();
     store.insert("mem://miniswhite_u8.tif", tif_bytes);
@@ -757,7 +757,7 @@ async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
         &cpu_ctx,
         std::slice::from_ref(&cog),
         &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Png)
-            .dst_crs(&CrsModel::Geographic)
+            .dst_crs(&CrsModel::WGS84)
             .resample(ResampleMode::Nearest)
             .styling(Some(&custom_lut), None),
     )
@@ -776,7 +776,7 @@ async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
         &cpu_ctx,
         std::slice::from_ref(&cog),
         &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Npy)
-            .dst_crs(&CrsModel::Geographic)
+            .dst_crs(&CrsModel::WGS84)
             .resample(ResampleMode::Nearest)
             .styling(Some(&custom_lut), None),
     )
@@ -836,7 +836,7 @@ async fn multipage_tiff_preview_ignores_extra_page_and_uses_true_overview() {
             &ctx,
             std::slice::from_ref(&cog),
             &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 1.0, 1.0], 32, 32, &style, OutputFormat::Npy)
-                .dst_crs(&CrsModel::Geographic)
+                .dst_crs(&CrsModel::WGS84)
                 .resample(ResampleMode::Nearest),
         )
         .await
@@ -866,7 +866,7 @@ async fn multipage_tiff_preview_ignores_extra_page_and_uses_true_overview() {
         &ctx,
         std::slice::from_ref(&cog),
         &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 1.0, 1.0], 32, 32, &style, OutputFormat::Npy)
-            .dst_crs(&CrsModel::Geographic)
+            .dst_crs(&CrsModel::WGS84)
             .resample(ResampleMode::Nearest),
     )
     .await
@@ -1139,7 +1139,7 @@ async fn cpu_render_with_semaphore_gates_heavy_and_bypasses_lightweight_renders(
 async fn expr_vm_256_nearest_render_acquires_cpu_render_semaphore() {
     use std::time::Duration;
 
-    let tile = TileCoord { z: 12, x: 655, y: 1583 };
+    let tile = TileCoord::new(12, 655, 1583);
     let ifd = make_aligned_ifd(tile, Compression::None, 256, 2, 2);
     let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd).build();
     let store = cogzilla_io::MemoryByteStore::new();
@@ -1160,7 +1160,7 @@ async fn expr_vm_256_nearest_render_acquires_cpu_render_semaphore() {
         let engine = Arc::clone(&engine);
         let cog = Arc::clone(&cog);
         async move {
-            let prog = cogzilla_kernel::ExprProgram::compile("42.0").expect("compile const expr");
+            let prog = crate::ExprProgram::compile("42.0").expect("compile const expr");
             let style = crate::plan::RenderStyle::ExprVm {
                 prog,
                 rescale: (0.0, 255.0),

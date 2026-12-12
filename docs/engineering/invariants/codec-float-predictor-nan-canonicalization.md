@@ -5,7 +5,6 @@ crates:
   - cogzilla-codec
 paths:
   - crates/cogzilla-codec/src/predictor/mod.rs
-  - crates/cogzilla-codec/src/predictor/simd_ops.rs
   - crates/cogzilla-codec/src/predictor/pred1.rs
   - crates/cogzilla-codec/src/predictor/pred2.rs
   - crates/cogzilla-codec/src/predictor/pred3.rs

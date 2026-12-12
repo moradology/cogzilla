@@ -227,7 +227,9 @@ fn internal_transparency_mask_applies_to_slice_and_ranged_decode() {
         .unwrap()
         .unwrap();
 
-    let mask_range = block.mask_range().expect("internal mask range must be present");
+    let mask_range = block
+        .mask_range()
+        .expect("internal mask range must be present");
     assert!(block.mask_layout().is_some());
 
     let from_slice = block.decode_from_slice(&file).unwrap();
@@ -301,7 +303,11 @@ fn sparse_block_returns_ok_none_and_invalid_band_or_coords_error() {
     assert_eq!(ifd.tile_byte_range(0, 0, 7), None);
     assert!(matches!(
         index.block(0, (0, 0), BandIndex::new(7).unwrap()),
-        Err(TiffError::TileOutOfRange { band: 6, bands: 1, .. })
+        Err(TiffError::TileOutOfRange {
+            band: 6,
+            bands: 1,
+            ..
+        })
     ));
 
     // Out-of-range tile coordinates and IFD index
@@ -391,7 +397,11 @@ fn multiband_chunky_and_planar_block_reads_select_requested_band() {
         );
         assert!(matches!(
             index.block(0, (0, 0), BandIndex::new(3).unwrap()),
-            Err(TiffError::TileOutOfRange { band: 2, bands: 2, .. })
+            Err(TiffError::TileOutOfRange {
+                band: 2,
+                bands: 2,
+                ..
+            })
         ));
     }
 }

@@ -2,7 +2,7 @@
 """Independent Parquet & GeoParquet reference oracle for Cogzilla (#1021).
 
 Validates:
-1. `cogzilla-parquet` schema, native values, wide 64-bit integers (> 2^53),
+1. `parqour` schema, native values, wide 64-bit integers (> 2^53),
    null validity, encodings, and compression codecs against PyArrow-generated
    Parquet files (and optionally an Apache `parquet-testing` corpus checkout).
 2. `cogzilla-catalog`'s `GeoparquetCatalog` pruning, null-predicate safety,
@@ -81,7 +81,7 @@ def canonicalize_value(value: Any, *, float_tol: float = 0.0) -> Any:
     if isinstance(value, (bytes, bytearray)):
         return {"__bytes_hex__": bytes(value).hex()}
     if isinstance(value, dt.datetime):
-        # Parquet timestamps decode as raw INT64 in cogzilla-parquet; represent
+        # Parquet timestamps decode as raw INT64 in parqour; represent
         # microsecond/millisecond integer epochs according to caller conversion.
         return int(round(value.timestamp() * 1_000_000))
     if isinstance(value, dict):
@@ -119,7 +119,7 @@ def compare_parquet_dumps(
     *,
     float_tol: float = 0.0,
 ) -> list[str]:
-    """Compare reference (PyArrow) dump against `cogzilla-parquet` dump.
+    """Compare reference (PyArrow) dump against `parqour` dump.
 
     Returns a list of human-readable mismatch descriptions (empty = exact parity).
     """
@@ -149,9 +149,9 @@ def compare_parquet_dumps(
     missing = sorted(set(exp_cols) - set(act_cols))
     extra = sorted(set(act_cols) - set(exp_cols))
     if missing:
-        errors.append(f"missing columns in cogzilla-parquet: {missing}")
+        errors.append(f"missing columns in parqour: {missing}")
     if extra:
-        errors.append(f"unexpected extra columns in cogzilla-parquet: {extra}")
+        errors.append(f"unexpected extra columns in parqour: {extra}")
 
     for name in sorted(set(exp_cols) & set(act_cols)):
         ec = exp_cols[name]
@@ -315,7 +315,7 @@ def default_geoparquet_queries() -> list[dict[str, Any]]:
     """Query matrix exercising bbox, datetime, null-predicate pruning, CQL2, and ordering.
 
     Note on spatial pruning vs PyArrow statistics: PyArrow does not emit Thrift
-    `Statistics.nan_count` for float64 `bbox` columns, so `cogzilla-parquet`
+    `Statistics.nan_count` for float64 `bbox` columns, so `parqour`
     conservatively withholds spatial RG pruning per PARQUET-2249 (preventing false
     drops of rows with NaN bbox components), while still pruning RG 0 via INT64
     `datetime` statistics and pruning RG 0 + RG 2 via `null_count == 0` on `IS NULL`.
@@ -728,7 +728,7 @@ def dump_with_pyarrow(parquet_path: Path) -> dict[str, Any]:
                 {
                     "name": path,
                     "physical_type": col_schema.physical_type,
-                    "reason": "INT96 is unsupported by cogzilla-parquet",
+                    "reason": "INT96 is excluded from the flat comparison",
                 }
             )
             continue
@@ -742,7 +742,7 @@ def dump_with_pyarrow(parquet_path: Path) -> dict[str, Any]:
             arr = table[path].combine_chunks()
 
         # Convert Arrow timestamp/date values to raw physical int64/int32 so they
-        # match cogzilla-parquet's raw physical integer representation.
+        # match parqour's raw physical integer representation.
         if pa.types.is_timestamp(arr.type):
             arr = arr.cast(pa.int64())
         elif pa.types.is_date32(arr.type):
@@ -772,28 +772,99 @@ def dump_with_pyarrow(parquet_path: Path) -> dict[str, Any]:
 
 
 def run_rust_parquet_dump(parquet_paths: list[Path]) -> list[dict[str, Any]]:
-    """Invoke `cogzilla-parquet`'s `parquet_oracle_dump` example on one or more files."""
-    cmd = [
-        "cargo",
-        "run",
-        "--quiet",
-        "--locked",
-        "-p",
-        "cogzilla-parquet",
-        "--example",
-        "parquet_oracle_dump",
-        "--",
-        *[str(p) for p in parquet_paths],
-    ]
-    proc = subprocess.run(
-        cmd,
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
+    """Invoke `parqour`'s `parquet_oracle_dump` example on one or more files.
+
+    The example ships with the external `parqour` repo, so it is run from a checkout of it
+    (`PARQOUR_DIR`, default: a sibling `../parqour` directory).
+    """
+    parqour_dir = Path(
+        os.environ.get("PARQOUR_DIR", REPO_ROOT.parent / "parqour")
     )
-    parsed = json.loads(proc.stdout)
-    return parsed if isinstance(parsed, list) else [parsed]
+    # v2 omits file names. Run one input per invocation to preserve path identity.
+    dumps = []
+    for path in parquet_paths:
+        proc = subprocess.run(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "--locked",
+                "--example",
+                "parquet_oracle_dump",
+                "--",
+                "--mode",
+                "v2",
+                str(path.resolve()),
+            ],
+            cwd=parqour_dir,
+            stdout=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+        dumps.append(flatten_parqour_dump(path, json.loads(proc.stdout)))
+    return dumps
+
+
+def _physical_value(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    if "bytes_hex" in value:
+        return bytes.fromhex(value["bytes_hex"])
+    for key, fmt, size in (("f32_bits", "<f", 4), ("f64_bits", "<d", 8)):
+        if key in value:
+            return struct.unpack(fmt, value[key].to_bytes(size, "little"))[0]
+    raise ValueError(f"unexpected Parqour physical value {value!r}")
+
+
+def flatten_parqour_dump(path: Path, dump: dict[str, Any]) -> dict[str, Any]:
+    """Reconstruct flat nullable columns from Parqour v2 dense row-group leaves."""
+    if dump.get("schema_version") != 2 or dump.get("ok") is False:
+        raise ValueError(f"{path}: {dump.get('error', 'expected a v2 dump')}")
+    groups = dump["row_groups"]
+    if (
+        len(groups) != dump["num_row_groups"]
+        or sum(g["num_rows"] for g in groups) != dump["num_rows"]
+    ):
+        raise ValueError(f"{path}: inconsistent row group counts")
+    for i, group in enumerate(groups):
+        if group["rg_index"] != i or len(group["leaves"]) != len(dump["leaves"]):
+            raise ValueError(f"{path}: inconsistent row group {i}")
+    columns, skipped = [], []
+    for index, leaf in enumerate(dump["leaves"]):
+        if leaf["max_rep_level"]:
+            continue
+        name = ".".join(leaf["path"])
+        physical = leaf["physical_type"]
+        if physical == "INT96":
+            skipped.append({"name": name, "physical_type": physical})
+            continue
+        values = []
+        for group in groups:
+            data = group["leaves"][index]
+            if data["path"] != leaf["path"] or data["leaf_index"] != index:
+                raise ValueError(f"{path}: unexpected leaf for {name}")
+            if not data["ok"]:
+                raise ValueError(f"{path}: {name}: {data['error']}")
+            levels, dense = data["def_levels"], data["values"]
+            present = leaf["max_def_level"]
+            if (
+                len(levels) != group["num_rows"]
+                or any(d < 0 or d > present for d in levels)
+                or levels.count(present) != len(dense)
+            ):
+                raise ValueError(f"{path}: inconsistent definition levels for {name}")
+            items = iter(dense)
+            values.extend(
+                _physical_value(next(items)) if d == present else None for d in levels
+            )
+        columns.append({"name": name, "physical_type": physical, "values": values})
+    return {
+        "path": str(path),
+        "num_rows": dump["num_rows"],
+        "num_row_groups": len(groups),
+        "columns": columns,
+        "skipped_columns": skipped,
+    }
 
 
 def run_rust_geoparquet_queries(
@@ -867,7 +938,7 @@ def run_oracle(parquet_testing_dir: Path | None = None) -> dict[str, Any]:
         "geoparquet_queries_checked": [],
     }
 
-    with tempfile.TemporaryDirectory(prefix="cogzilla_parquet_oracle_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="parqour_oracle_") as tmp:
         tmp_dir = Path(tmp)
 
         # 1. PyArrow-generated Parquet fixtures

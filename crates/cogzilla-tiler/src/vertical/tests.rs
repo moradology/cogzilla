@@ -1,4 +1,4 @@
-use super::{ElevationOutput, EllipsoidFrame, ShiftOptions, SourceHeights, dataset_heights, shift_elevation_output};
+use super::{ElevationOutput, EllipsoidFrame, ShiftOptions, SourceHeights, VerticalDatum, dataset_heights, shift_elevation_output};
 use crate::shift_grid::{GridSources, GtgHeader, ShiftGridRegistry, load_gtg_geoid_grid};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::shift_grid::RemoteGtg;
@@ -7,7 +7,7 @@ use bytes::Bytes;
 use cogzilla_io::ProjGridStore;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::test_http::{MockHttpServer, MockResponse};
-use cogzilla_proj::{GeoKeys, VerticalDatum};
+use cogzilla_proj::GeoKeys;
 use cogzilla_tiff::fixture_gtg::{GtgGridSpec, build_gtg};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::sync::Arc;
@@ -107,7 +107,12 @@ async fn geoid18_never_mixes_ellipsoidal_frames() {
 
 #[test]
 fn dataset_heights_from_geokeys() {
-    let gk = |v, u| GeoKeys { vertical_type: v, vertical_units: u, ..GeoKeys::default() };
+    let gk = |v, u| {
+        let mut gk = GeoKeys::default();
+        gk.vertical_type = v;
+        gk.vertical_units = u;
+        gk
+    };
     assert_eq!(dataset_heights(&gk(Some(3855), None)).unwrap().datum, VerticalDatum::Egm2008);
     assert_eq!(dataset_heights(&gk(Some(5703), None)).unwrap().datum, VerticalDatum::Geoid18);
     assert_eq!(dataset_heights(&gk(None, None)).unwrap().datum, VerticalDatum::Ellipsoid);
@@ -115,7 +120,11 @@ fn dataset_heights_from_geokeys() {
     // An explicit vertical CRS we do not know is refused, never assumed ellipsoidal.
     assert!(dataset_heights(&gk(Some(5714), None)).is_err());
     assert!(dataset_heights(&gk(None, Some(9036))).is_err());
-    let nad = GeoKeys { geographic_type: Some(6318), ..GeoKeys::default() };
+    let nad = {
+        let mut gk = GeoKeys::default();
+        gk.geographic_type = Some(6318);
+        gk
+    };
     assert_eq!(dataset_heights(&nad).unwrap().frame, EllipsoidFrame::Nad83_2011);
 }
 

@@ -32,7 +32,7 @@ use crate::{plan::{DatasetStatistics, DatasetStatsOpts}, reader::json_to_band_st
 #[cfg(feature = "zonal")]
 use crate::statistics::compute_statistics_with_options_and_ortho;
 #[cfg(all(feature = "vector", not(target_arch = "wasm32")))]
-use crate::vector::sample_cog_scalar_grid_with_ortho;
+use crate::vector::sample_cog_scalar_values_with_ortho;
 
 /// Cheaply cloneable COG dataset reader backed by any [`CogBlockStore`] (`CogStore`,
 /// `MemoryByteStore`, `FetchByteStore`, `CogSource`).
@@ -77,11 +77,11 @@ impl<S: CogBlockStore> CogReader<S> {
             plan, OutputFormat::RawRgba, geobox.width, nodata.is_some(), false,
         ).can_use_fast_path() && let Some(tile) = grid.webmercator_xyz() {
             if let Some(rpc) = rpc {
-                let (rx, ry) = CrsModel::Geographic.target_resolution_for_tile(tile, geobox.width);
+                let (rx, ry) = cogzilla_proj::target_resolution_for_tile(&CrsModel::WGS84, tile, geobox.width);
                 return Ok(crate::ortho::select_rpc_ifd(&cog.index, &rpc.model, rx, ry));
             }
             let crs = self.ctx.get_or_build_crs_arc(&cog)?;
-            let (rx, ry) = crs.target_resolution_for_tile(tile, geobox.width);
+            let (rx, ry) = cogzilla_proj::target_resolution_for_tile(&crs, tile, geobox.width);
             return Ok(cog.index.select_ifd(rx, ry));
         }
         let bbox = crate::geo::normalize_render_bbox(grid.envelope(), &geobox.crs)?;
@@ -137,8 +137,10 @@ impl<S: CogBlockStore> CogReader<S> {
                 (
                     resolved
                         .model
-                        .wgs84_bounds(full.width, full.height, resolved.base_height),
-                    CrsModel::Geographic,
+                        .wgs84_bounds(full.width, full.height, resolved.base_height)
+                        .to_unwrapped_bounds()
+                        .to_array(),
+                    CrsModel::WGS84,
                 )
             } else {
                 let crs = self.ctx.get_or_build_crs(&self.cog)?;
@@ -382,7 +384,7 @@ fn band_slice_to_stats_acc(
                     }
                 }
             }
-            BandStatsAcc::Floats(valid)
+            BandStatsAcc::from_f32_values(valid)
         }};
     }
 
@@ -406,67 +408,16 @@ fn band_slice_to_stats_acc(
                     }
                 }
             }
-            BandStatsAcc::Floats64(valid)
+            BandStatsAcc::from_f64_values(valid)
         }};
     }
 
     match slice {
         BandSlice::F32(s) => collect_f32!(s.len(), s.iter().copied()),
         BandSlice::F64(s) => collect_f64!(s.len(), s.iter().copied()),
-        BandSlice::Bool(s) => {
-            let mut hist = [0u64; 256];
-            match alpha {
-                None => {
-                    for &v in s {
-                        hist[usize::from(v != 0)] += 1;
-                    }
-                }
-                Some(a) => {
-                    for (&v, &m) in s.iter().zip(a.iter()) {
-                        if m != 0 {
-                            hist[usize::from(v != 0)] += 1;
-                        }
-                    }
-                }
-            }
-            BandStatsAcc::HistU8(hist)
-        }
-        BandSlice::U8(s) => {
-            let mut hist = [0u64; 256];
-            match alpha {
-                None => {
-                    for &v in s {
-                        hist[usize::from(v)] += 1;
-                    }
-                }
-                Some(a) => {
-                    for (&v, &m) in s.iter().zip(a.iter()) {
-                        if m != 0 {
-                            hist[usize::from(v)] += 1;
-                        }
-                    }
-                }
-            }
-            BandStatsAcc::HistU8(hist)
-        }
-        BandSlice::U16(s) if s.len() >= 4096 => {
-            let mut hist = vec![0u64; 65_536];
-            match alpha {
-                None => {
-                    for &v in s {
-                        hist[usize::from(v)] += 1;
-                    }
-                }
-                Some(a) => {
-                    for (&v, &m) in s.iter().zip(a.iter()) {
-                        if m != 0 {
-                            hist[usize::from(v)] += 1;
-                        }
-                    }
-                }
-            }
-            BandStatsAcc::HistU16(hist)
-        }
+        BandSlice::Bool(s) => BandStatsAcc::from_bool_slice(s, alpha),
+        BandSlice::U8(s) => BandStatsAcc::from_u8_slice(s, alpha),
+        BandSlice::U16(s) if s.len() >= 4096 => BandStatsAcc::from_u16_slice(s, alpha),
         BandSlice::U16(s) => collect_f32!(s.len(), s.iter().map(|&v| f32::from(v))),
         BandSlice::I8(s) => collect_f32!(s.len(), s.iter().map(|&v| f32::from(v))),
         BandSlice::I16(s) => collect_f32!(s.len(), s.iter().map(|&v| f32::from(v))),
@@ -500,7 +451,7 @@ pub(crate) fn raster_buffer_to_statistics(
     for b in 0..buf.bands() {
         let acc = match buf.band_slice(b) {
             Some(slice) => band_slice_to_stats_acc(slice, alpha),
-            None => cogzilla_zonal::BandStatsAcc::Floats(Vec::new()),
+            None => cogzilla_zonal::BandStatsAcc::from_f32_values(Vec::new()),
         };
         let fallback_key = format!("b{}", b + 1);
         let name = buf
@@ -781,7 +732,7 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
         },
     };
     let sample_geobox = vector.sample_geobox(geobox)?;
-    let grid_vals = sample_cog_scalar_grid_with_ortho(
+    let grid_vals = sample_cog_scalar_values_with_ortho(
         ctx,
         cogs,
         &crate::vector::CogScalarGridRequest {

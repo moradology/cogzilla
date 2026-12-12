@@ -4,8 +4,12 @@
 use super::{encode_geotiff_f32, encode_geotiff_rgba};
 use bytes::Bytes;
 
-
-const MERC: [f64; 4] = [-20037508.342789244, -7.081154551613622e-10, 0.0, 20037508.342789244];
+const MERC: [f64; 4] = [
+    -20037508.342789244,
+    -7.081154551613622e-10,
+    0.0,
+    20037508.342789244,
+];
 const UTM: [f64; 4] = [399960.0, 4890240.0, 509760.0, 5000040.0];
 const GEO: [f64; 4] = [8.25, 45.5, 9.75, 46.125];
 const ANTIMERIDIAN: [f64; 4] = [170.0, -10.5, -170.0, 10.25];
@@ -24,7 +28,9 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(1);
     (0..len)
         .map(|_| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (state >> 56) as u8
         })
         .collect()
@@ -82,49 +88,209 @@ fn cases() -> Vec<(&'static str, Bytes)> {
         out.push((name, encode_geotiff_rgba(w, h, px, bbox, epsg, mask)));
     };
     let colour = rgba(1, 8, 8, false, Alpha::Opaque);
-    rgba_case("rgba colour opaque 8x8 3857", 8, 8, &colour, MERC, 3857, false);
-    rgba_case("rgba colour opaque 8x8 3857 mask", 8, 8, &colour, MERC, 3857, true);
+    rgba_case(
+        "rgba colour opaque 8x8 3857",
+        8,
+        8,
+        &colour,
+        MERC,
+        3857,
+        false,
+    );
+    rgba_case(
+        "rgba colour opaque 8x8 3857 mask",
+        8,
+        8,
+        &colour,
+        MERC,
+        3857,
+        true,
+    );
     let colour_holes = rgba(2, 8, 8, false, Alpha::Mixed);
-    rgba_case("rgba colour transparent 8x8 3857", 8, 8, &colour_holes, MERC, 3857, false);
-    rgba_case("rgba colour transparent 8x8 3857 mask", 8, 8, &colour_holes, MERC, 3857, true);
+    rgba_case(
+        "rgba colour transparent 8x8 3857",
+        8,
+        8,
+        &colour_holes,
+        MERC,
+        3857,
+        false,
+    );
+    rgba_case(
+        "rgba colour transparent 8x8 3857 mask",
+        8,
+        8,
+        &colour_holes,
+        MERC,
+        3857,
+        true,
+    );
     let gray = rgba(3, 8, 8, true, Alpha::Opaque);
     rgba_case("rgba gray opaque 8x8 4326", 8, 8, &gray, GEO, 4326, false);
-    rgba_case("rgba gray opaque 8x8 4326 mask", 8, 8, &gray, GEO, 4326, true);
+    rgba_case(
+        "rgba gray opaque 8x8 4326 mask",
+        8,
+        8,
+        &gray,
+        GEO,
+        4326,
+        true,
+    );
     // Gray detection only looks at pixels with alpha > 0: colour under transparent pixels.
     let mut gray_holes = rgba(4, 8, 8, true, Alpha::Mixed);
     for p in gray_holes.chunks_exact_mut(4).filter(|p| p[3] == 0) {
         p[1] = p[0].wrapping_add(17);
     }
-    rgba_case("rgba gray transparent 8x8 4326", 8, 8, &gray_holes, GEO, 4326, false);
-    rgba_case("rgba gray transparent 8x8 4326 mask", 8, 8, &gray_holes, GEO, 4326, true);
+    rgba_case(
+        "rgba gray transparent 8x8 4326",
+        8,
+        8,
+        &gray_holes,
+        GEO,
+        4326,
+        false,
+    );
+    rgba_case(
+        "rgba gray transparent 8x8 4326 mask",
+        8,
+        8,
+        &gray_holes,
+        GEO,
+        4326,
+        true,
+    );
     let clear = rgba(5, 8, 8, true, Alpha::Clear);
-    rgba_case("rgba all transparent 8x8 3857", 8, 8, &clear, MERC, 3857, false);
-    rgba_case("rgba all transparent 8x8 3857 mask", 8, 8, &clear, MERC, 3857, true);
+    rgba_case(
+        "rgba all transparent 8x8 3857",
+        8,
+        8,
+        &clear,
+        MERC,
+        3857,
+        false,
+    );
+    rgba_case(
+        "rgba all transparent 8x8 3857 mask",
+        8,
+        8,
+        &clear,
+        MERC,
+        3857,
+        true,
+    );
     let wide = rgba(6, 7, 3, false, Alpha::Mixed);
     rgba_case("rgba colour 7x3 4326", 7, 3, &wide, GEO, 4326, false);
     rgba_case("rgba colour 7x3 4326 mask", 7, 3, &wide, GEO, 4326, true);
-    rgba_case("rgba colour 7x3 antimeridian 4326 mask", 7, 3, &wide, ANTIMERIDIAN, 4326, true);
-    rgba_case("rgba colour 7x3 antimeridian 3857 mask", 7, 3, &wide, ANTIMERIDIAN, 3857, true);
+    rgba_case(
+        "rgba colour 7x3 antimeridian 4326 mask",
+        7,
+        3,
+        &wide,
+        ANTIMERIDIAN,
+        4326,
+        true,
+    );
+    rgba_case(
+        "rgba colour 7x3 antimeridian 3857 mask",
+        7,
+        3,
+        &wide,
+        ANTIMERIDIAN,
+        3857,
+        true,
+    );
     rgba_case("rgba colour 7x3 32633", 7, 3, &wide, UTM, 32633, false);
-    rgba_case("rgba colour 7x3 4269 geographic", 7, 3, &wide, GEO, 4269, false);
+    rgba_case(
+        "rgba colour 7x3 4269 geographic",
+        7,
+        3,
+        &wide,
+        GEO,
+        4269,
+        false,
+    );
     rgba_case("rgba colour 7x3 unknown epsg", 7, 3, &wide, GEO, 1, true);
     let tall = rgba(7, 3, 9, true, Alpha::Mixed);
     rgba_case("rgba gray 3x9 3857 mask", 3, 9, &tall, MERC, 3857, true);
     // Buffer shorter than width*height*4: the strip is zero-padded.
-    rgba_case("rgba colour short buffer", 8, 8, &colour[..100], MERC, 3857, false);
-    rgba_case("rgba colour short buffer mask", 8, 8, &colour_holes[..101], MERC, 3857, true);
-    rgba_case("rgba gray short buffer", 8, 8, &gray[..100], MERC, 3857, false);
-    rgba_case("rgba gray short buffer mask", 8, 8, &gray[..102], MERC, 3857, true);
+    rgba_case(
+        "rgba colour short buffer",
+        8,
+        8,
+        &colour[..100],
+        MERC,
+        3857,
+        false,
+    );
+    rgba_case(
+        "rgba colour short buffer mask",
+        8,
+        8,
+        &colour_holes[..101],
+        MERC,
+        3857,
+        true,
+    );
+    rgba_case(
+        "rgba gray short buffer",
+        8,
+        8,
+        &gray[..100],
+        MERC,
+        3857,
+        false,
+    );
+    rgba_case(
+        "rgba gray short buffer mask",
+        8,
+        8,
+        &gray[..102],
+        MERC,
+        3857,
+        true,
+    );
     // Buffer longer than width*height*4: the tail is ignored.
     rgba_case("rgba colour long buffer", 4, 8, &colour, MERC, 3857, false);
-    rgba_case("rgba colour long buffer mask", 4, 8, &colour, MERC, 3857, true);
+    rgba_case(
+        "rgba colour long buffer mask",
+        4,
+        8,
+        &colour,
+        MERC,
+        3857,
+        true,
+    );
     rgba_case("rgba empty buffer", 2, 2, &[], MERC, 3857, true);
     // Dimensions clamp to 1..=4096.
     rgba_case("rgba zero width", 0, 4, &colour, MERC, 3857, false);
     rgba_case("rgba zero size mask", 0, 0, &colour, GEO, 4326, true);
-    rgba_case("rgba 5000x2 clamps to 4096", 5000, 2, &colour, MERC, 3857, true);
-    rgba_case("rgba 2x5000 clamps to 4096", 2, 5000, &gray, GEO, 4326, false);
-    rgba_case("rgba degenerate bbox", 8, 8, &colour, [5.0, 5.0, 5.0, 5.0], 4326, false);
+    rgba_case(
+        "rgba 5000x2 clamps to 4096",
+        5000,
+        2,
+        &colour,
+        MERC,
+        3857,
+        true,
+    );
+    rgba_case(
+        "rgba 2x5000 clamps to 4096",
+        2,
+        5000,
+        &gray,
+        GEO,
+        4326,
+        false,
+    );
+    rgba_case(
+        "rgba degenerate bbox",
+        8,
+        8,
+        &colour,
+        [5.0, 5.0, 5.0, 5.0],
+        4326,
+        false,
+    );
 
     let mut f32_case = |name, w: u32, h: u32, data: &[u8], bbox, epsg, mask| {
         out.push((name, encode_geotiff_f32(w, h, data, bbox, epsg, mask)));
@@ -133,18 +299,58 @@ fn cases() -> Vec<(&'static str, Bytes)> {
     f32_case("f32 1 band 8x8 3857", 8, 8, &one, MERC, 3857, false);
     f32_case("f32 1 band 8x8 3857 mask", 8, 8, &one, MERC, 3857, true);
     let one_holes = f32_chw(12, 8, 8, 1, true);
-    f32_case("f32 1 band holes 8x8 4326", 8, 8, &one_holes, GEO, 4326, false);
-    f32_case("f32 1 band holes 8x8 4326 mask", 8, 8, &one_holes, GEO, 4326, true);
+    f32_case(
+        "f32 1 band holes 8x8 4326",
+        8,
+        8,
+        &one_holes,
+        GEO,
+        4326,
+        false,
+    );
+    f32_case(
+        "f32 1 band holes 8x8 4326 mask",
+        8,
+        8,
+        &one_holes,
+        GEO,
+        4326,
+        true,
+    );
     let two = f32_chw(13, 8, 8, 2, true);
     f32_case("f32 2 bands 8x8 3857", 8, 8, &two, MERC, 3857, false);
     f32_case("f32 2 bands 8x8 3857 mask", 8, 8, &two, MERC, 3857, true);
     let three = f32_chw(14, 7, 3, 3, true);
     f32_case("f32 3 bands 7x3 4326", 7, 3, &three, GEO, 4326, false);
     f32_case("f32 3 bands 7x3 4326 mask", 7, 3, &three, GEO, 4326, true);
-    f32_case("f32 3 bands 7x3 antimeridian 4326", 7, 3, &three, ANTIMERIDIAN, 4326, false);
-    f32_case("f32 3 bands 7x3 antimeridian 3857", 7, 3, &three, ANTIMERIDIAN, 3857, false);
+    f32_case(
+        "f32 3 bands 7x3 antimeridian 4326",
+        7,
+        3,
+        &three,
+        ANTIMERIDIAN,
+        4326,
+        false,
+    );
+    f32_case(
+        "f32 3 bands 7x3 antimeridian 3857",
+        7,
+        3,
+        &three,
+        ANTIMERIDIAN,
+        3857,
+        false,
+    );
     f32_case("f32 3 bands 7x3 32633 mask", 7, 3, &three, UTM, 32633, true);
-    f32_case("f32 3 bands 7x3 4269 geographic", 7, 3, &three, GEO, 4269, false);
+    f32_case(
+        "f32 3 bands 7x3 4269 geographic",
+        7,
+        3,
+        &three,
+        GEO,
+        4269,
+        false,
+    );
     f32_case("f32 3 bands 7x3 unknown epsg", 7, 3, &three, GEO, 1, true);
     let four = f32_chw(15, 3, 9, 4, true);
     f32_case("f32 4 bands 3x9 3857", 3, 9, &four, MERC, 3857, false);
@@ -154,24 +360,80 @@ fn cases() -> Vec<(&'static str, Bytes)> {
     f32_case("f32 5 bands 4x4 3857 mask", 4, 4, &five, MERC, 3857, true);
     // More than 15 planes: the band count clamps to 15.
     let many = f32_chw(17, 2, 2, 17, false);
-    f32_case("f32 17 bands 2x2 clamps to 15", 2, 2, &many, MERC, 3857, false);
-    f32_case("f32 17 bands 2x2 clamps to 15 mask", 2, 2, &many, MERC, 3857, true);
+    f32_case(
+        "f32 17 bands 2x2 clamps to 15",
+        2,
+        2,
+        &many,
+        MERC,
+        3857,
+        false,
+    );
+    f32_case(
+        "f32 17 bands 2x2 clamps to 15 mask",
+        2,
+        2,
+        &many,
+        MERC,
+        3857,
+        true,
+    );
     // Buffer shorter than one plane: one band, NaN-padded.
     f32_case("f32 short buffer", 8, 8, &one[..100], MERC, 3857, false);
-    f32_case("f32 short ragged buffer", 8, 8, &one[..103], MERC, 3857, false);
-    f32_case("f32 short buffer mask", 8, 8, &one_holes[..100], MERC, 3857, true);
+    f32_case(
+        "f32 short ragged buffer",
+        8,
+        8,
+        &one[..103],
+        MERC,
+        3857,
+        false,
+    );
+    f32_case(
+        "f32 short buffer mask",
+        8,
+        8,
+        &one_holes[..100],
+        MERC,
+        3857,
+        true,
+    );
     f32_case("f32 empty buffer", 2, 2, &[], MERC, 3857, false);
     f32_case("f32 empty buffer mask", 2, 2, &[], GEO, 4326, true);
     // Trailing partial plane: the band count rounds down and the tail is ignored.
-    f32_case("f32 2.5 planes", 8, 8, &two[..two.len() - 30], MERC, 3857, false);
-    f32_case("f32 1 band ragged tail", 8, 8, &two[..one.len() + 6], MERC, 3857, false);
+    f32_case(
+        "f32 2.5 planes",
+        8,
+        8,
+        &two[..two.len() - 30],
+        MERC,
+        3857,
+        false,
+    );
+    f32_case(
+        "f32 1 band ragged tail",
+        8,
+        8,
+        &two[..one.len() + 6],
+        MERC,
+        3857,
+        false,
+    );
     f32_case("f32 2.5 planes mask", 4, 8, &two[..320], MERC, 3857, true);
     // Dimensions clamp to 1..=4096.
     f32_case("f32 zero width", 0, 4, &one, MERC, 3857, false);
     f32_case("f32 zero size mask", 0, 0, &one, GEO, 4326, true);
     f32_case("f32 5000x1 clamps to 4096", 5000, 1, &one, MERC, 3857, true);
     f32_case("f32 1x5000 clamps to 4096", 1, 5000, &one, GEO, 4326, false);
-    f32_case("f32 degenerate bbox", 8, 8, &one, [5.0, 5.0, 5.0, 5.0], 4326, false);
+    f32_case(
+        "f32 degenerate bbox",
+        8,
+        8,
+        &one,
+        [5.0, 5.0, 5.0, 5.0],
+        4326,
+        false,
+    );
     out
 }
 
@@ -247,10 +509,18 @@ fn existing_geotiff_encoders_are_byte_stable() {
     let cases = cases();
     if std::env::var_os("COGZILLA_PRINT_GEOTIFF_GOLDEN").is_some() {
         for (name, bytes) in &cases {
-            println!("        ({name:?}, {}, 0x{:032x}),", bytes.len(), fnv1a_128(bytes));
+            println!(
+                "        ({name:?}, {}, 0x{:032x}),",
+                bytes.len(),
+                fnv1a_128(bytes)
+            );
         }
     }
-    assert_eq!(cases.len(), GOLDEN.len(), "golden table and case list differ in length");
+    assert_eq!(
+        cases.len(),
+        GOLDEN.len(),
+        "golden table and case list differ in length"
+    );
     for ((name, bytes), (want_name, want_len, want_hash)) in cases.iter().zip(GOLDEN) {
         assert_eq!(name, want_name, "golden table order");
         assert_eq!(bytes.len(), *want_len, "{name}: length changed");

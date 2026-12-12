@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile, PlanarConfig};
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 use cogzilla_raster::{GeoKeys, SampleType};
 
 use super::*;
@@ -59,14 +59,7 @@ fn make_opened_cog(
 }
 
 fn dummy_poly_mask() -> PolygonMask {
-    PolygonMask {
-        polygons: Vec::new(),
-        lines: Vec::new(),
-        points: Vec::new(),
-        bbox: [0.0; 4],
-        raw_bbox: [0.0; 4],
-        coord_crs_projected: false,
-    }
+    PolygonMask::empty()
 }
 
 fn compile_exprs(raw: &[&str]) -> Vec<(String, ExprProgram)> {

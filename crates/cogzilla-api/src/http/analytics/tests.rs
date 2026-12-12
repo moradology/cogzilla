@@ -76,7 +76,7 @@ fn build_memory_zarr_fixture() -> (MemoryStore, ArrayMeta, ZarrGeo) {
     let affine = Affine2D { a: 5.0, b: 0.0, c: -10.0, d: 0.0, e: -5.0, f: 10.0 };
     let geo = ZarrGeo {
         crs: ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".to_string(),
         },
@@ -105,7 +105,7 @@ fn parse_points_and_normalized_points_handle_crs_and_errors() {
     assert_eq!(lonlat, vec![(1.0, 2.0), (3.0, 4.0)]);
 
     // Explicit coord_crs=EPSG:3857 reprojects coordinates into WGS84 lon/lat.
-    let (mx, my) = cogzilla_proj::mercator::lonlat_deg_to_mercator(2.5, -3.5);
+    let (mx, my) = cogzilla_proj::lonlat_deg_to_mercator(2.5, -3.5);
     let pq_3857 = parse_query(Some("coord_crs=EPSG:3857"));
     let merc_body = serde_json::to_vec(&serde_json::json!({
         "type": "MultiPoint",
@@ -212,7 +212,7 @@ async fn handle_cog_points_and_profile_sample_synthetic_geotiff_offline() {
     assert_eq!(rows[1][0].as_f64(), Some(20.0));
 
     // 2. POST /cog/points with coord_crs=EPSG:3857 echoes raw coords and samples correctly.
-    let (mx, my) = cogzilla_proj::mercator::lonlat_deg_to_mercator(0.0, 0.0);
+    let (mx, my) = cogzilla_proj::lonlat_deg_to_mercator(0.0, 0.0);
     let merc_body = serde_json::to_vec(&serde_json::json!({
         "type": "MultiPoint",
         "coordinates": [[mx, my]]

@@ -104,7 +104,9 @@ pub(crate) fn apply_custom_ca_certs(
 /// `GDAL_HTTP_BEARER`, `GDAL_HTTP_USERPWD`, `GDAL_HTTP_HEADERS`, and `GDAL_HTTP_HEADER_FILE`.
 /// Only attached when an explicit prefix allowlist is configured so credentials can
 /// never be exfiltrated to arbitrary attacker-controlled origins via SSRF.
-fn build_gdal_http_headers(allowlist: &crate::allowlist::UrlAllowlist) -> reqwest::header::HeaderMap {
+fn build_gdal_http_headers(
+    allowlist: &crate::allowlist::UrlAllowlist,
+) -> reqwest::header::HeaderMap {
     use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 
     let mut headers = HeaderMap::new();
@@ -116,20 +118,21 @@ fn build_gdal_http_headers(allowlist: &crate::allowlist::UrlAllowlist) -> reqwes
             && let (Ok(name), Ok(mut val)) = (
                 HeaderName::from_bytes(k.trim().as_bytes()),
                 HeaderValue::from_str(v.trim()),
-            ) {
-                val.set_sensitive(true);
-                headers.insert(name, val);
-            }
+            )
+        {
+            val.set_sensitive(true);
+            headers.insert(name, val);
+        }
     };
 
     if let Ok(path) = std::env::var("GDAL_HTTP_HEADER_FILE")
         && !path.trim().is_empty()
-            && let Ok(contents) = std::fs::read_to_string(path.trim())
-        {
-            for line in contents.lines() {
-                push_line(line);
-            }
+        && let Ok(contents) = std::fs::read_to_string(path.trim())
+    {
+        for line in contents.lines() {
+            push_line(line);
         }
+    }
     if let Ok(raw) = std::env::var("GDAL_HTTP_HEADERS") {
         for part in raw.split(['\n', '\r']) {
             push_line(part);
@@ -493,12 +496,8 @@ impl CogStore {
         let read_timeout = Duration::from_secs(env_secs("GDAL_HTTP_TIMEOUT", 30));
         let allowlist = Arc::new(crate::allowlist::UrlAllowlist::from_env());
         let custom_ca_certs = load_custom_ca_certs_from_env();
-        let client = Self::build_http_client(
-            &allowlist,
-            connect_timeout,
-            read_timeout,
-            &custom_ca_certs,
-        );
+        let client =
+            Self::build_http_client(&allowlist, connect_timeout, read_timeout, &custom_ca_certs);
         let cloud_client =
             Self::build_cloud_http_client(connect_timeout, read_timeout, &custom_ca_certs);
         // Cap heavy background CPU work (large block decodes, full-dataset statistics, bbox
@@ -625,9 +624,8 @@ impl CogStore {
     /// client and the S3/cloud HTTP client, rebuilding both clients so outbound
     /// HTTPS requests trust the supplied CA(s) alongside the compiled-in web roots.
     pub fn with_extra_ca_pem(mut self, pem: &[u8]) -> Result<Self, IoError> {
-        let parsed = parse_pem_ca_certs(pem).map_err(|e| {
-            IoError::Transport(format!("failed to parse PEM CA certificates: {e}"))
-        })?;
+        let parsed = parse_pem_ca_certs(pem)
+            .map_err(|e| IoError::Transport(format!("failed to parse PEM CA certificates: {e}")))?;
         self.custom_ca_certs.extend(parsed);
         self.client = Self::build_http_client(
             &self.allowlist,
@@ -700,10 +698,7 @@ impl CogStore {
     }
 
     /// Attach a shared transient [`cogzilla_rt::WorkingMemoryBudget`] to this store (#1746).
-    pub fn with_working_mem(
-        mut self,
-        budget: Arc<cogzilla_rt::WorkingMemoryBudget>,
-    ) -> Self {
+    pub fn with_working_mem(mut self, budget: Arc<cogzilla_rt::WorkingMemoryBudget>) -> Self {
         self.working_mem_configured = true;
         self.working_mem = budget;
         self

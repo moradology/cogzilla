@@ -395,7 +395,7 @@ fn find_tile_and_find_tile_async_cover_hits_misses_errors_and_leaf_depth() {
 
     // Hit via sync find_tile
     let desc = hdr
-        .find_tile(TileCoord { z: 4, x: 5, y: 2 }, |r| {
+        .find_tile(TileCoord::new(4, 5, 2), |r| {
             Ok(&archive[r.start as usize..r.end as usize])
         })
         .unwrap()
@@ -407,7 +407,7 @@ fn find_tile_and_find_tile_async_cover_hits_misses_errors_and_leaf_depth() {
 
     // Miss via sync find_tile
     let missing = hdr
-        .find_tile(TileCoord { z: 4, x: 15, y: 15 }, |r| {
+        .find_tile(TileCoord::new(4, 15, 15), |r| {
             Ok(&archive[r.start as usize..r.end as usize])
         })
         .unwrap();
@@ -415,7 +415,7 @@ fn find_tile_and_find_tile_async_cover_hits_misses_errors_and_leaf_depth() {
 
     // Invalid coordinate rejected without invoking fetch
     let mut fetched = false;
-    let bad_coord = hdr.find_tile(TileCoord { z: 32, x: 0, y: 0 }, |_| {
+    let bad_coord = hdr.find_tile(TileCoord::new(32, 0, 0), |_| {
         fetched = true;
         Ok(&archive[..0])
     });
@@ -423,12 +423,12 @@ fn find_tile_and_find_tile_async_cover_hits_misses_errors_and_leaf_depth() {
     assert!(!fetched);
 
     // Truncated directory read rejected
-    let truncated = hdr.find_tile(TileCoord { z: 4, x: 0, y: 0 }, |_| Ok(&[][..]));
+    let truncated = hdr.find_tile(TileCoord::new(4, 0, 0), |_| Ok(&[][..]));
     assert!(matches!(truncated, Err(PmTilesError::InvalidDirectory(_))));
 
     // Async hit, miss, and Fetch error preservation
     let async_desc = block_on_ready(hdr.find_tile_async(
-        TileCoord { z: 4, x: 5, y: 2 },
+        TileCoord::new(4, 5, 2),
         |r| core::future::ready(Ok::<_, &'static str>(&archive[r.start as usize..r.end as usize])),
     ))
     .unwrap()
@@ -436,14 +436,14 @@ fn find_tile_and_find_tile_async_cover_hits_misses_errors_and_leaf_depth() {
     assert_eq!(async_desc, desc);
 
     let async_miss = block_on_ready(hdr.find_tile_async(
-        TileCoord { z: 4, x: 15, y: 15 },
+        TileCoord::new(4, 15, 15),
         |r| core::future::ready(Ok::<_, &'static str>(&archive[r.start as usize..r.end as usize])),
     ))
     .unwrap();
     assert!(async_miss.is_none());
 
     let async_err = block_on_ready(hdr.find_tile_async(
-        TileCoord { z: 4, x: 0, y: 0 },
+        TileCoord::new(4, 0, 0),
         |_| core::future::ready(Err::<&[u8], _>("io timeout")),
     ));
     assert!(matches!(
@@ -477,7 +477,7 @@ fn find_tile_and_find_tile_async_cover_hits_misses_errors_and_leaf_depth() {
     cyclic_hdr.leaf_dirs_bytes = cyclic_dir.len() as u64;
 
     let mut hops = 0usize;
-    let cycle_err = cyclic_hdr.find_tile(TileCoord { z: 0, x: 0, y: 0 }, |_| {
+    let cycle_err = cyclic_hdr.find_tile(TileCoord::new(0, 0, 0), |_| {
         hops += 1;
         Ok(cyclic_dir.as_slice())
     });

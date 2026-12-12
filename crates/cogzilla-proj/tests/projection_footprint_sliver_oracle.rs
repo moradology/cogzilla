@@ -51,7 +51,7 @@ fn verify_plan_against_exact_centers(
     plan: &CoordPlan<256>,
     uv_tol: f32,
 ) -> (usize, usize) {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let step_x = (max_x - min_x) / 256.0;
     let step_y = (max_y - min_y) / 256.0;
     let max_u_in = ifd_w as f32 - 0.5;
@@ -67,7 +67,7 @@ fn verify_plan_against_exact_centers(
         let my = max_y - (py as f64 + 0.5) * step_y;
         for px in 0..256usize {
             let mx = min_x + (px as f64 + 0.5) * step_x;
-            let (sx, sy) = crs.from_3857(mx, my);
+            let (sx, sy) = cogzilla_proj::tiles::from_3857(crs, mx, my);
             let (pu, pv) = eval_plan_uv(plan, px, py);
             let plan_in = pu.is_finite()
                 && pv.is_finite()
@@ -134,13 +134,13 @@ fn proj_grid2d_rotated_utm_corner_sliver_preserves_every_valid_pixel() {
     // EPSG:32632 (UTM Zone 32N, central meridian 9°E).
     let crs = CrsModel::from_epsg(32632).expect("EPSG:32632");
     // Tile at z=10 over ~9°E, 48°N (high enough zoom to select Grid2D).
-    let tile = TileCoord { z: 10, x: 537, y: 355 };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(10, 537, 355);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     // Anchor a 35-degree rotated 64x64 raster so one corner pokes cleanly into the tile's
     // bottom-right corner (~10% of the tile), leaving both valid and invalid pixels.
     let anchor_mx = min_x + 0.85 * (max_x - min_x);
     let anchor_my = min_y + 0.15 * (max_y - min_y);
-    let (ax, ay) = crs.from_3857(anchor_mx, anchor_my);
+    let (ax, ay) = cogzilla_proj::tiles::from_3857(&crs, anchor_mx, anchor_my);
     let px_m = (max_x - min_x) / 256.0 * 0.7; // ~0.7x tile pixel size
     let theta = 35.0_f64.to_radians();
     let (ct, st) = (theta.cos(), theta.sin());
@@ -174,14 +174,14 @@ fn proj_grid2d_single_valid_pixel_tile_vs_adjacent_near_miss() {
     // EPSG:32632 at z=11: place a tiny 1x1-pixel-equivalent raster dead-center on ONE tile pixel
     // (px=137, py=73) inside a Grid2D cell (NOT on a 17x17 control knot!).
     let crs = CrsModel::from_epsg(32632).expect("EPSG:32632");
-    let tile = TileCoord { z: 11, x: 1075, y: 710 };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(11, 1075, 710);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let step_x = (max_x - min_x) / 256.0;
     let step_y = (max_y - min_y) / 256.0;
     // Choose (px=137, py=73): neither 137 nor 73 is a multiple of 16 (Grid2D knot spacing).
     let target_mx = min_x + (137.0 + 0.5) * step_x;
     let target_my = max_y - (73.0 + 0.5) * step_y;
-    let (cx, cy) = crs.from_3857(target_mx, target_my);
+    let (cx, cy) = cogzilla_proj::tiles::from_3857(&crs, target_mx, target_my);
     // Make a 2x2 raster of size ~0.85 tile pixels centered at (cx, cy) so ONLY (137, 73) hits it!
     let px_m = step_x * 0.40;
     let p2c = Affine2D {
@@ -209,7 +209,7 @@ fn proj_grid2d_single_valid_pixel_tile_vs_adjacent_near_miss() {
     assert!(invalid > 65_000);
 
     // Adjacent tile (x + 1) must be a clean near-miss -> None!
-    let miss_tile = TileCoord { z: 11, x: 1076, y: 710 };
+    let miss_tile = TileCoord::new(11, 1076, 710);
     assert!(
         CoordPlan::<256>::build(&crs, &c2p, None, 2, 2, miss_tile).is_none(),
         "adjacent non-overlapping tile must return None"
@@ -221,11 +221,11 @@ fn proj_exact2d_polar_antimeridian_and_south_pole_partial_footprints() {
     // 1) North Polar Stereographic (EPSG:3413) at z=2, x=0, y=0 (lon -180..-90, lat 66.5..85.05):
     // wide polar span forces Exact2D.
     let crs_n = CrsModel::from_epsg(3413).expect("EPSG:3413");
-    let tile_n = TileCoord { z: 2, x: 0, y: 0 };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile_n);
+    let tile_n = TileCoord::new(2, 0, 0);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile_n).to_array();
     let mid_mx = 0.5 * (min_x + max_x);
     let mid_my = 0.5 * (min_y + max_y);
-    let (sx_c, sy_c) = crs_n.from_3857(mid_mx, mid_my);
+    let (sx_c, sy_c) = cogzilla_proj::tiles::from_3857(&crs_n, mid_mx, mid_my);
     let px_m = 20_000.0;
     let p2c_n = Affine2D {
         a: px_m,
@@ -260,9 +260,9 @@ fn proj_exact2d_polar_antimeridian_and_south_pole_partial_footprints() {
 
     // 2) South Polar Stereographic (EPSG:3031) partial footprint at z=2, x=2, y=3.
     let crs_s = CrsModel::from_epsg(3031).expect("EPSG:3031");
-    let tile_s = TileCoord { z: 2, x: 2, y: 3 };
-    let (smin_x, smin_y, smax_x, smax_y) = tile_bounds_3857(tile_s);
-    let (ssx, ssy) = crs_s.from_3857(0.5 * (smin_x + smax_x), 0.5 * (smin_y + smax_y));
+    let tile_s = TileCoord::new(2, 2, 3);
+    let [smin_x, smin_y, smax_x, smax_y] = tile_bounds_3857(tile_s).to_array();
+    let (ssx, ssy) = cogzilla_proj::tiles::from_3857(&crs_s, 0.5 * (smin_x + smax_x), 0.5 * (smin_y + smax_y));
     let px_ms = 20_000.0;
     let p2c_s = Affine2D {
         a: px_ms,

@@ -444,7 +444,7 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
         let params = CrsMosaicParams {
             scenes,
             bbox: BBOX,
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: &CrsModel::WGS84,
             dst_epsg: 4326,
             fixed_dims: Some((W as usize, H as usize)),
             size: PartSize::Exact(W, H),

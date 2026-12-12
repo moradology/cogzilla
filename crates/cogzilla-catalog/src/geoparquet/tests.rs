@@ -1,14 +1,12 @@
 use super::test_fixtures::*;
 use super::*;
 use crate::datetime::{DatetimeRange, parse_rfc3339_to_utc_ns};
+use crate::parquet_fixture::PARQUET_MAGIC;
 use cogzilla_io::is_local_or_non_remote_uri;
-use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
+use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-fn build_three_rg_stac_geoparquet(
-    href_rg1: &str,
-    href_rg2: &str,
-) -> (Vec<u8>, usize, usize) {
+fn build_three_rg_stac_geoparquet(href_rg1: &str, href_rg2: &str) -> (Vec<u8>, usize, usize) {
     let (pfile, spans) = build_custom_stac_geoparquet(&[
         ([50.0, 10.0, 60.0, 20.0], "https://cdn.example/distant.tif"),
         ([-10.0, -10.0, 10.0, 10.0], href_rg1),
@@ -35,7 +33,9 @@ async fn geoparquet_prunes_rowgroups_stops_on_coverage_and_blocks_ssrf() {
     let r2_s = Arc::clone(&rg2_reads);
 
     let srv = cogzilla_io::test_http::MockHttpServer::spawn(move |req| {
-        let (s, e) = req.range_span(blob_s.len()).unwrap_or((0, blob_s.len() - 1));
+        let (s, e) = req
+            .range_span(blob_s.len())
+            .unwrap_or((0, blob_s.len() - 1));
         if s < rg0_end {
             r0_s.fetch_add(1, Ordering::Relaxed);
         }
@@ -60,7 +60,10 @@ async fn geoparquet_prunes_rowgroups_stops_on_coverage_and_blocks_ssrf() {
     .unwrap();
 
     assert_eq!(cat.len(), 3);
-    assert_eq!(cat.surviving_row_group_indices([-4.0, -4.0, 4.0, 4.0]), vec![1, 2]);
+    assert_eq!(
+        cat.surviving_row_group_indices([-4.0, -4.0, 4.0, 4.0]),
+        vec![1, 2]
+    );
     assert_eq!(cat.bounds_wgs84(), Some([-10.0, -10.0, 60.0, 20.0]));
 
     let hits = cat
@@ -68,16 +71,26 @@ async fn geoparquet_prunes_rowgroups_stops_on_coverage_and_blocks_ssrf() {
         .await
         .unwrap();
     assert_eq!(hits, vec!["https://cdn.example/rg1_visual.tif"]);
-    assert_eq!(rg0_reads.load(Ordering::Relaxed), 0, "RG0 pruned by bbox stats");
-    assert_eq!(rg2_reads.load(Ordering::Relaxed), 0, "RG2 skipped by Coverage early exit");
+    assert_eq!(
+        rg0_reads.load(Ordering::Relaxed),
+        0,
+        "RG0 pruned by bbox stats"
+    );
+    assert_eq!(
+        rg2_reads.load(Ordering::Relaxed),
+        0,
+        "RG2 skipped by Coverage early exit"
+    );
 
-    let (bad_pfile, _, _) = build_three_rg_stac_geoparquet("file:///etc/passwd", "https://cdn.example/ok.tif");
+    let (bad_pfile, _, _) =
+        build_three_rg_stac_geoparquet("file:///etc/passwd", "https://cdn.example/ok.tif");
     let tmp = std::env::temp_dir().join("cogzilla_gp_ssrf_test.parquet");
     std::fs::write(&tmp, &bad_pfile).unwrap();
     let bad_local_uri = tmp.to_string_lossy().to_string();
-    let cat_local = GeoparquetCatalog::open(Arc::clone(&io), bad_local_uri, GeoparquetOptions::default())
-        .await
-        .unwrap();
+    let cat_local =
+        GeoparquetCatalog::open(Arc::clone(&io), bad_local_uri, GeoparquetOptions::default())
+            .await
+            .unwrap();
     assert!(is_local_or_non_remote_uri("file:///etc/passwd"));
     let _ = cat_local;
     let _ = std::fs::remove_file(&tmp);
@@ -240,7 +253,10 @@ async fn partitioned_manifest_prunes_partitions_and_rowgroups_with_cql2_and_isol
     )
     .await
     .expect_err("remote manifest referencing file:// must be rejected");
-    assert!(err.is_fatal(), "expected fatal SSRF Forbidden error, got {err}");
+    assert!(
+        err.is_fatal(),
+        "expected fatal SSRF Forbidden error, got {err}"
+    );
 
     // 2. Open valid manifest (0 Parquet footer requests during open!)
     let cat = GeoparquetCatalog::open(
@@ -268,11 +284,29 @@ async fn partitioned_manifest_prunes_partitions_and_rowgroups_with_cql2_and_isol
     let scenes = cat.query_scenes_3857_async(&q).await.unwrap();
     assert_eq!(scenes.len(), 1);
     assert_eq!(scenes[0].id.as_deref(), Some("item_jun_s2b"));
-    assert_eq!(scenes[0].assets.get("red").map(String::as_str), Some("https://cdn.example/s2b_red.tif"));
-    assert_eq!(scenes[0].assets.get("nir").map(String::as_str), Some("https://cdn.example/s2b_nir.tif"));
-    assert_eq!(may_hits.load(Ordering::Relaxed), 0, "May partition must be pruned before footer fetch");
-    assert_eq!(jun_rg0_hits.load(Ordering::Relaxed), 0, "RG0 (cloud_cover=50) must be pruned by ColumnStats");
-    assert_eq!(jun_rg2_hits.load(Ordering::Relaxed), 0, "RG2 (1965 pre-1970) must be pruned by datetime");
+    assert_eq!(
+        scenes[0].assets.get("red").map(String::as_str),
+        Some("https://cdn.example/s2b_red.tif")
+    );
+    assert_eq!(
+        scenes[0].assets.get("nir").map(String::as_str),
+        Some("https://cdn.example/s2b_nir.tif")
+    );
+    assert_eq!(
+        may_hits.load(Ordering::Relaxed),
+        0,
+        "May partition must be pruned before footer fetch"
+    );
+    assert_eq!(
+        jun_rg0_hits.load(Ordering::Relaxed),
+        0,
+        "RG0 (cloud_cover=50) must be pruned by ColumnStats"
+    );
+    assert_eq!(
+        jun_rg2_hits.load(Ordering::Relaxed),
+        0,
+        "RG2 (1965 pre-1970) must be pruned by datetime"
+    );
 
     // 4. Cache key isolation: changing filter to platform='sentinel-2a' must NOT return cached s2b!
     let q2 = CatalogQuery {
@@ -300,7 +334,8 @@ async fn partitioned_manifest_prunes_partitions_and_rowgroups_with_cql2_and_isol
 
 #[tokio::test]
 async fn hive_and_iceberg_metadata_partitions_prune_and_resolve() {
-    let tmp_root = std::env::temp_dir().join(format!("cogzilla_gp_hive_iceberg_{}", std::process::id()));
+    let tmp_root =
+        std::env::temp_dir().join(format!("cogzilla_gp_hive_iceberg_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_root);
     let hive_dir = tmp_root.join("hive");
     let may_dir = hive_dir.join("year=2024/month=05/collection=s2");
@@ -460,7 +495,12 @@ fn build_minimal_geoparquet(
     let mut b = ParquetFixtureBuilder::new();
     let rg_start = b.len();
     let mut chunks = Vec::new();
-    for (val, name) in [(-122.5f64, "xmin"), (37.0, "ymin"), (-122.0, "xmax"), (38.0, "ymax")] {
+    for (val, name) in [
+        (-122.5f64, "xmin"),
+        (37.0, "ymin"),
+        (-122.0, "xmax"),
+        (38.0, "ymax"),
+    ] {
         let (pg, uncomp, comp) = req_f64_page(&[val]);
         let offset = b.write_page_bytes(&pg);
         let bytes = val.to_le_bytes().to_vec();
@@ -532,7 +572,11 @@ async fn catalog_handles_3d_bbox_and_rejects_projected_utm_crs_and_unsafe_rg_sta
     })
     .to_string();
     let path_3d = tmp_dir.join("bbox3d.parquet");
-    std::fs::write(&path_3d, build_minimal_geoparquet(Some(&geo_3d), false, false)).unwrap();
+    std::fs::write(
+        &path_3d,
+        build_minimal_geoparquet(Some(&geo_3d), false, false),
+    )
+    .unwrap();
     let cat_3d = GeoparquetCatalog::open(
         Arc::clone(&io),
         path_3d.to_string_lossy().to_string(),
@@ -757,10 +801,8 @@ async fn catalog_handles_3d_bbox_and_rejects_projected_utm_crs_and_unsafe_rg_sta
 
 #[tokio::test]
 async fn query_bbox_3857_in_datetime_preserves_subsecond_precision() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "cogzilla_gp_subsec_test_{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("cogzilla_gp_subsec_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
@@ -804,7 +846,8 @@ async fn query_bbox_3857_in_datetime_preserves_subsecond_precision() {
     assert_eq!(uris_day, vec!["https://cdn.example/last_half_sec.tif"]);
 
     // Sub-second window containing .500Z includes the item.
-    let range_hit = DatetimeRange::parse("2024-06-30T23:59:59.400Z/2024-06-30T23:59:59.600Z").unwrap();
+    let range_hit =
+        DatetimeRange::parse("2024-06-30T23:59:59.400Z/2024-06-30T23:59:59.600Z").unwrap();
     let uris_hit = cat
         .query_bbox_3857_in_datetime_async(min_x, min_y, max_x, max_y, &range_hit, None)
         .await
@@ -812,7 +855,8 @@ async fn query_bbox_3857_in_datetime_preserves_subsecond_precision() {
     assert_eq!(uris_hit, vec!["https://cdn.example/last_half_sec.tif"]);
 
     // Sub-second window after .500Z excludes the item.
-    let range_miss = DatetimeRange::parse("2024-06-30T23:59:59.600Z/2024-06-30T23:59:59.900Z").unwrap();
+    let range_miss =
+        DatetimeRange::parse("2024-06-30T23:59:59.600Z/2024-06-30T23:59:59.900Z").unwrap();
     let uris_miss = cat
         .query_bbox_3857_in_datetime_async(min_x, min_y, max_x, max_y, &range_miss, None)
         .await
@@ -856,7 +900,7 @@ struct ParityRow<'a> {
     assets_json: &'a str,
 }
 
-use cogzilla_parquet::fixture::{
+use crate::parquet_fixture::{
     FixtureChunk, FixtureColumnOrders, FixtureSchema, ParquetFixtureBuilder,
 };
 
@@ -891,14 +935,23 @@ fn push_fixture_chunk(
 
 fn build_parity_stac_geoparquet(row_groups: &[Vec<ParityRow<'_>>]) -> Vec<u8> {
     let mut fb = ParquetFixtureBuilder::new();
-    let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut overall_bbox = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
 
     for rg_rows in row_groups {
         let rg_start = fb.len();
         let n = rg_rows.len();
         let mut cols = Vec::new();
-        let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) =
-            (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut xmins, mut ymins, mut xmaxs, mut ymaxs) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
         let (mut ids, mut dts, mut starts, mut ends, mut assets) = (
             Vec::with_capacity(n),
             Vec::with_capacity(n),
@@ -921,16 +974,68 @@ fn build_parity_stac_geoparquet(row_groups: &[Vec<ParityRow<'_>>]) -> Vec<u8> {
             ends.push(r.end_datetime);
             assets.push(r.assets_json);
         }
-        for (name, vals) in [("xmin", &xmins), ("ymin", &ymins), ("xmax", &xmaxs), ("ymax", &ymaxs)] {
-            let lo = vals.iter().copied().fold(f64::INFINITY, f64::min).to_le_bytes().to_vec();
-            let hi = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max).to_le_bytes().to_vec();
-            push_fixture_chunk(&mut fb, &mut cols, PhysicalType::Double, CompressionCodec::Zstd, &["bbox", name], req_f64_page(vals), n, Some(lo), Some(hi), None);
+        for (name, vals) in [
+            ("xmin", &xmins),
+            ("ymin", &ymins),
+            ("xmax", &xmaxs),
+            ("ymax", &ymaxs),
+        ] {
+            let lo = vals
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min)
+                .to_le_bytes()
+                .to_vec();
+            let hi = vals
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max)
+                .to_le_bytes()
+                .to_vec();
+            push_fixture_chunk(
+                &mut fb,
+                &mut cols,
+                PhysicalType::Double,
+                CompressionCodec::Zstd,
+                &["bbox", name],
+                req_f64_page(vals),
+                n,
+                Some(lo),
+                Some(hi),
+                None,
+            );
         }
         for (name, vals) in [("id", &ids), ("assets", &assets)] {
-            push_fixture_chunk(&mut fb, &mut cols, PhysicalType::ByteArray, CompressionCodec::Zstd, &[name], req_str_page(vals), n, None, None, None);
+            push_fixture_chunk(
+                &mut fb,
+                &mut cols,
+                PhysicalType::ByteArray,
+                CompressionCodec::Zstd,
+                &[name],
+                req_str_page(vals),
+                n,
+                None,
+                None,
+                None,
+            );
         }
-        for (name, vals) in [("datetime", &dts), ("start_datetime", &starts), ("end_datetime", &ends)] {
-            push_fixture_chunk(&mut fb, &mut cols, PhysicalType::ByteArray, CompressionCodec::Zstd, &[name], nullable_str_page(vals), n, None, None, None);
+        for (name, vals) in [
+            ("datetime", &dts),
+            ("start_datetime", &starts),
+            ("end_datetime", &ends),
+        ] {
+            push_fixture_chunk(
+                &mut fb,
+                &mut cols,
+                PhysicalType::ByteArray,
+                CompressionCodec::Zstd,
+                &[name],
+                nullable_str_page(vals),
+                n,
+                None,
+                None,
+                None,
+            );
         }
         fb.push_row_group(rg_start, n as i64, 1024, cols);
     }
@@ -945,8 +1050,16 @@ fn build_parity_stac_geoparquet(row_groups: &[Vec<ParityRow<'_>>]) -> Vec<u8> {
         FixtureSchema::leaf("id", PhysicalType::ByteArray, Repetition::Required),
         FixtureSchema::leaf("assets", PhysicalType::ByteArray, Repetition::Required),
         FixtureSchema::leaf("datetime", PhysicalType::ByteArray, Repetition::Optional),
-        FixtureSchema::leaf("start_datetime", PhysicalType::ByteArray, Repetition::Optional),
-        FixtureSchema::leaf("end_datetime", PhysicalType::ByteArray, Repetition::Optional),
+        FixtureSchema::leaf(
+            "start_datetime",
+            PhysicalType::ByteArray,
+            Repetition::Optional,
+        ),
+        FixtureSchema::leaf(
+            "end_datetime",
+            PhysicalType::ByteArray,
+            Repetition::Optional,
+        ),
     ]);
     fb.add_kv(
         "geo",
@@ -1091,12 +1204,8 @@ async fn json_and_geoparquet_backend_parity_assets_utc_order_and_datetime_filter
     .await
     .unwrap();
 
-    let json_utc_hits = json_cat_utc.query_bbox_3857(
-        bbox_3857[0],
-        bbox_3857[1],
-        bbox_3857[2],
-        bbox_3857[3],
-    );
+    let json_utc_hits =
+        json_cat_utc.query_bbox_3857(bbox_3857[0], bbox_3857[1], bbox_3857[2], bbox_3857[3]);
     let gp_utc_scenes = gp_cat_utc
         .query_scenes_3857_async(&CatalogQuery {
             bbox_3857,
@@ -1338,7 +1447,10 @@ async fn geoparquet_catalog_works_over_memory_byte_store() {
 
     assert_eq!(cat.len(), 2);
     assert_eq!(cat.bounds_wgs84(), Some([-10.0, -10.0, 60.0, 20.0]));
-    assert_eq!(cat.surviving_row_group_indices([-4.0, -4.0, 4.0, 4.0]), vec![1]);
+    assert_eq!(
+        cat.surviving_row_group_indices([-4.0, -4.0, 4.0, 4.0]),
+        vec![1]
+    );
 
     let hits = cat
         .query_wgs84([-4.0, -4.0, 4.0, 4.0], SampleGrid::for_image(64, 64, false))
@@ -1374,7 +1486,10 @@ async fn geoparquet_catalog_works_over_memory_byte_store() {
     .unwrap();
     assert_eq!(manifest_cat.partition_count(), 1);
     let m_hits = manifest_cat
-        .query_wgs84([52.0, 12.0, 58.0, 18.0], SampleGrid::for_image(32, 32, false))
+        .query_wgs84(
+            [52.0, 12.0, 58.0, 18.0],
+            SampleGrid::for_image(32, 32, false),
+        )
         .await
         .unwrap();
     assert_eq!(m_hits, vec!["https://cdn.example/distant.tif"]);
@@ -1442,7 +1557,12 @@ fn build_int64_precision_geoparquet(
     write_filter_stats: bool,
 ) -> Vec<u8> {
     let mut fb = ParquetFixtureBuilder::new();
-    let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut overall_bbox = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
 
     for &(id, bbox, scene_no, neg_scene_no, cloud_cover, href) in rows {
         let rg_start = fb.len();
@@ -1451,19 +1571,79 @@ fn build_int64_precision_geoparquet(
         overall_bbox[2] = overall_bbox[2].max(bbox[2]);
         overall_bbox[3] = overall_bbox[3].max(bbox[3]);
         let mut cols = Vec::new();
-        for (name, val) in [("xmin", bbox[0]), ("ymin", bbox[1]), ("xmax", bbox[2]), ("ymax", bbox[3])] {
+        for (name, val) in [
+            ("xmin", bbox[0]),
+            ("ymin", bbox[1]),
+            ("xmax", bbox[2]),
+            ("ymax", bbox[3]),
+        ] {
             let b = val.to_le_bytes().to_vec();
-            push_fixture_chunk(&mut fb, &mut cols, PhysicalType::Double, CompressionCodec::Zstd, &["bbox", name], req_f64_page(&[val]), 1, Some(b.clone()), Some(b), Some(0));
+            push_fixture_chunk(
+                &mut fb,
+                &mut cols,
+                PhysicalType::Double,
+                CompressionCodec::Zstd,
+                &["bbox", name],
+                req_f64_page(&[val]),
+                1,
+                Some(b.clone()),
+                Some(b),
+                Some(0),
+            );
         }
         let idb = id.as_bytes().to_vec();
-        push_fixture_chunk(&mut fb, &mut cols, PhysicalType::ByteArray, CompressionCodec::Zstd, &["id"], req_str_page(&[id]), 1, Some(idb.clone()), Some(idb), Some(0));
+        push_fixture_chunk(
+            &mut fb,
+            &mut cols,
+            PhysicalType::ByteArray,
+            CompressionCodec::Zstd,
+            &["id"],
+            req_str_page(&[id]),
+            1,
+            Some(idb.clone()),
+            Some(idb),
+            Some(0),
+        );
         for (col_name, val) in [("scene_no", scene_no), ("neg_scene_no", neg_scene_no)] {
             let mm = write_filter_stats.then(|| val.to_le_bytes().to_vec());
-            push_fixture_chunk(&mut fb, &mut cols, PhysicalType::Int64, CompressionCodec::Zstd, &[col_name], req_i64_page(&[val]), 1, mm.clone(), mm, Some(0));
+            push_fixture_chunk(
+                &mut fb,
+                &mut cols,
+                PhysicalType::Int64,
+                CompressionCodec::Zstd,
+                &[col_name],
+                req_i64_page(&[val]),
+                1,
+                mm.clone(),
+                mm,
+                Some(0),
+            );
         }
         let cc_mm = write_filter_stats.then(|| cloud_cover.to_le_bytes().to_vec());
-        push_fixture_chunk(&mut fb, &mut cols, PhysicalType::Double, CompressionCodec::Zstd, &["cloud_cover"], req_f64_page(&[cloud_cover]), 1, cc_mm.clone(), cc_mm, Some(0));
-        push_fixture_chunk(&mut fb, &mut cols, PhysicalType::ByteArray, CompressionCodec::Zstd, &["assets", "visual", "href"], req_str_page(&[href]), 1, None, None, Some(0));
+        push_fixture_chunk(
+            &mut fb,
+            &mut cols,
+            PhysicalType::Double,
+            CompressionCodec::Zstd,
+            &["cloud_cover"],
+            req_f64_page(&[cloud_cover]),
+            1,
+            cc_mm.clone(),
+            cc_mm,
+            Some(0),
+        );
+        push_fixture_chunk(
+            &mut fb,
+            &mut cols,
+            PhysicalType::ByteArray,
+            CompressionCodec::Zstd,
+            &["assets", "visual", "href"],
+            req_str_page(&[href]),
+            1,
+            None,
+            None,
+            Some(0),
+        );
         fb.push_row_group(rg_start, 1, 128, cols);
     }
 
@@ -1512,40 +1692,56 @@ async fn geoparquet_cql2_int64_precision_matches_with_and_without_row_group_stat
     const C: i64 = 9_007_199_254_740_994; // 2^53 + 2
 
     let rows = [
-        ("A", [-4.0, -4.0, -2.0, 4.0], A, -C, 0.5, "https://cdn.example/A.tif"),
-        ("B", [-1.0, -4.0, 1.0, 4.0], B, -B, 1.5, "https://cdn.example/B.tif"),
-        ("C", [2.0, -4.0, 4.0, 4.0], C, -A, 10.5, "https://cdn.example/C.tif"),
+        (
+            "A",
+            [-4.0, -4.0, -2.0, 4.0],
+            A,
+            -C,
+            0.5,
+            "https://cdn.example/A.tif",
+        ),
+        (
+            "B",
+            [-1.0, -4.0, 1.0, 4.0],
+            B,
+            -B,
+            1.5,
+            "https://cdn.example/B.tif",
+        ),
+        (
+            "C",
+            [2.0, -4.0, 4.0, 4.0],
+            C,
+            -A,
+            10.5,
+            "https://cdn.example/C.tif",
+        ),
     ];
 
     let bytes_with_stats = build_int64_precision_geoparquet(&rows, true);
     let bytes_without_stats = build_int64_precision_geoparquet(&rows, false);
 
     // Verify Parquet row-group statistics pruning directly on FileMetaData.
-    let cogzilla_parquet::FooterParse::Complete(meta_with) =
-        cogzilla_parquet::parse_footer_from_tail(&bytes_with_stats, bytes_with_stats.len() as u64)
-            .unwrap()
-    else {
-        panic!("expected complete footer for with_stats");
-    };
-    let cogzilla_parquet::FooterParse::Complete(meta_without) =
-        cogzilla_parquet::parse_footer_from_tail(
-            &bytes_without_stats,
-            bytes_without_stats.len() as u64,
-        )
+    let meta_with = parqour::ParquetFile::from_slice(&bytes_with_stats)
         .unwrap()
-    else {
-        panic!("expected complete footer for without_stats");
-    };
+        .into_metadata();
+    let meta_without = parqour::ParquetFile::from_slice(&bytes_without_stats)
+        .unwrap()
+        .into_metadata();
     let scene_no_idx = meta_with
-        .leaves
+        .leaves()
         .iter()
-        .position(|l| l.path == ["scene_no"])
+        .position(|l| l.path() == ["scene_no"])
         .unwrap();
     let f_eq_b = Cql2Filter::parse("scene_no = 9007199254740993", Some("cql2-text")).unwrap();
     let decisions_with: Vec<PruneDecision> = meta_with
-        .row_groups
+        .row_groups()
         .iter()
-        .map(|rg| f_eq_b.prune_row_group(&meta_with, rg, &|p| (p == "scene_no").then_some(scene_no_idx)))
+        .map(|rg| {
+            f_eq_b.prune_row_group(&meta_with, rg, &|p| {
+                (p == "scene_no").then_some(scene_no_idx)
+            })
+        })
         .collect();
     assert_eq!(
         decisions_with,
@@ -1556,9 +1752,13 @@ async fn geoparquet_cql2_int64_precision_matches_with_and_without_row_group_stat
         ]
     );
     let decisions_without: Vec<PruneDecision> = meta_without
-        .row_groups
+        .row_groups()
         .iter()
-        .map(|rg| f_eq_b.prune_row_group(&meta_without, rg, &|p| (p == "scene_no").then_some(scene_no_idx)))
+        .map(|rg| {
+            f_eq_b.prune_row_group(&meta_without, rg, &|p| {
+                (p == "scene_no").then_some(scene_no_idx)
+            })
+        })
         .collect();
     assert_eq!(
         decisions_without,
@@ -1684,8 +1884,14 @@ async fn geoparquet_cql2_int64_precision_matches_with_and_without_row_group_stat
             hits_with.sort();
             hits_without.sort();
             let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
-            assert_eq!(hits_with, expected_vec, "with stats failed for {lang}: {expr}");
-            assert_eq!(hits_without, expected_vec, "without stats failed for {lang}: {expr}");
+            assert_eq!(
+                hits_with, expected_vec,
+                "with stats failed for {lang}: {expr}"
+            );
+            assert_eq!(
+                hits_without, expected_vec,
+                "without stats failed for {lang}: {expr}"
+            );
         }
     }
 }
@@ -1875,7 +2081,7 @@ fn build_rich_stac_geoparquet_handles_empty_row_group() {
     assert!(bytes.ends_with(PARQUET_MAGIC));
 }
 
-use cogzilla_parquet::wkb::{
+use parqour::wkb::{
     encode_wkb_bbox_polygon as encode_wkb_rect_polygon_le, encode_wkb_point as encode_wkb_point_le,
 };
 
@@ -1901,18 +2107,55 @@ fn build_two_rg_partial_stats_stac_geoparquet(
     for ((bb, id, href), emit_bbox_stats) in [(rg0, true), (rg1, false)] {
         let rg_start = fb.len();
         let mut chunks = Vec::new();
-        for (name, val) in [("xmin", bb[0]), ("ymin", bb[1]), ("xmax", bb[2]), ("ymax", bb[3])] {
+        for (name, val) in [
+            ("xmin", bb[0]),
+            ("ymin", bb[1]),
+            ("xmax", bb[2]),
+            ("ymax", bb[3]),
+        ] {
             let raw = val.to_le_bytes();
-            let pg = cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), &raw, 1, Encoding::Plain);
+            let pg = crate::parquet_fixture::writer::wrap_data_page_v1(
+                raw.len(),
+                &raw,
+                1,
+                Encoding::Plain,
+            );
             let mm = emit_bbox_stats.then(|| raw.to_vec());
-            push_fixture_chunk(&mut fb, &mut chunks, PhysicalType::Double, CompressionCodec::Uncompressed, &["bbox", name], pg, 1, mm.clone(), mm, Some(0));
+            push_fixture_chunk(
+                &mut fb,
+                &mut chunks,
+                PhysicalType::Double,
+                CompressionCodec::Uncompressed,
+                &["bbox", name],
+                pg,
+                1,
+                mm.clone(),
+                mm,
+                Some(0),
+            );
         }
         for (col_name, s) in [("id", id), ("href", href)] {
             let mut raw = Vec::with_capacity(4 + s.len());
             raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
             raw.extend_from_slice(s.as_bytes());
-            let pg = cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), &raw, 1, Encoding::Plain);
-            push_fixture_chunk(&mut fb, &mut chunks, PhysicalType::ByteArray, CompressionCodec::Uncompressed, &[col_name], pg, 1, None, None, Some(0));
+            let pg = crate::parquet_fixture::writer::wrap_data_page_v1(
+                raw.len(),
+                &raw,
+                1,
+                Encoding::Plain,
+            );
+            push_fixture_chunk(
+                &mut fb,
+                &mut chunks,
+                PhysicalType::ByteArray,
+                CompressionCodec::Uncompressed,
+                &[col_name],
+                pg,
+                1,
+                None,
+                None,
+                Some(0),
+            );
         }
         fb.push_row_group(rg_start, 1, 128, chunks);
     }
@@ -1936,6 +2179,7 @@ fn build_two_rg_partial_stats_stac_geoparquet(
         })
         .to_string(),
     );
+    fb.set_column_orders(FixtureColumnOrders::TypeDefined(6));
     fb.finish().0
 }
 
@@ -1945,7 +2189,11 @@ async fn unknown_rg_stats_and_unknown_partition_bounds_never_false_prune_1697() 
 
     // 1. Single file: RG0 has known bbox outside query; RG1 has NO bbox stats and holds the only match.
     let bytes = build_two_rg_partial_stats_stac_geoparquet(
-        ([100.0, 10.0, 110.0, 20.0], "far", "https://cdn.example/far.tif"),
+        (
+            [100.0, 10.0, 110.0, 20.0],
+            "far",
+            "https://cdn.example/far.tif",
+        ),
         ([-1.0, -1.0, 1.0, 1.0], "hit", "https://cdn.example/hit.tif"),
     );
     store.insert("mem://partial_rg.parquet", bytes);
@@ -2032,8 +2280,9 @@ async fn unknown_rg_stats_and_unknown_partition_bounds_never_false_prune_1697() 
 
 #[tokio::test]
 async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697() {
-    use cogzilla_parquet::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+    use crate::parquet_fixture::writer::{
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        write_geoparquet_raw_meta,
     };
 
     let cols = [
@@ -2060,13 +2309,10 @@ async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697()
             ]),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        geometry_types: vec!["Polygon".into()],
-        bbox: None,
-        bbox_column: None,
-        ..GeoParquetV11Spec::default()
-    };
-    let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Polygon"])
+        .without_bbox_column();
+    let bytes = write_geoparquet_raw_meta(&cols, &geo, ParquetWriterOptions::default()).unwrap();
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert("mem://null_bbox.parquet", bytes);
@@ -2095,8 +2341,9 @@ async fn null_bbox_row_with_valid_wkb_is_not_pruned_by_sibling_bbox_stats_1697()
 
 #[tokio::test]
 async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_error_1697() {
-    use cogzilla_parquet::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+    use crate::parquet_fixture::writer::{
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        write_geoparquet_raw_meta,
     };
 
     let wkb_point = encode_wkb_point_le(-100.0, -20.0);
@@ -2130,13 +2377,8 @@ async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_er
             ]),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        geometry_types: vec![],
-        bbox: None,
-        bbox_column: None,
-        ..GeoParquetV11Spec::default()
-    };
-    let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+    let geo = GeoParquetSpec::default().without_bbox_column();
+    let bytes = write_geoparquet_raw_meta(&cols, &geo, ParquetWriterOptions::default()).unwrap();
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert("mem://wkb_envelopes.parquet", bytes);
@@ -2203,14 +2445,17 @@ async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_er
         WriteColumn::required("id", WriteColumnData::Utf8(vec![Some("bad".into())])),
         WriteColumn::required(
             "geometry",
-            WriteColumnData::Binary(vec![Some(truncated_poly[..truncated_poly.len() - 5].to_vec())]),
+            WriteColumnData::Binary(vec![Some(
+                truncated_poly[..truncated_poly.len() - 5].to_vec(),
+            )]),
         ),
         WriteColumn::required(
             "href",
             WriteColumnData::Utf8(vec![Some("https://cdn.example/bad.tif".into())]),
         ),
     ];
-    let bad_bytes = write_geoparquet(&bad_cols, &geo, ParquetWriterOptions::default()).unwrap();
+    let bad_bytes =
+        write_geoparquet_raw_meta(&bad_cols, &geo, ParquetWriterOptions::default()).unwrap();
     store.insert("mem://truncated_wkb.parquet", bad_bytes);
     let bad_cat = GeoparquetCatalog::open(
         Arc::clone(&store),
@@ -2234,8 +2479,9 @@ async fn bboxless_point_linestring_geomcollection_envelopes_and_truncated_wkb_er
 
 #[tokio::test]
 async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_null_bbox_sibling() {
-    use cogzilla_parquet::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+    use crate::parquet_fixture::writer::{
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        write_geoparquet_raw_meta,
     };
 
     // Underlying Parquet file: row 0 has distant bbox [100..110, 10..20], row 1 has NULL bbox +
@@ -2267,12 +2513,8 @@ async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_n
             ]),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        bbox: None,
-        bbox_column: None,
-        ..GeoParquetV11Spec::default()
-    };
-    let pq_bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+    let geo = GeoParquetSpec::default().without_bbox_column();
+    let pq_bytes = write_geoparquet_raw_meta(&cols, &geo, ParquetWriterOptions::default()).unwrap();
 
     let tmp_root = std::env::temp_dir().join(format!(
         "cogzilla_gp_iceberg_null_counts_{}",
@@ -2339,7 +2581,7 @@ async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_n
     assert_eq!(parsed.len(), 1);
     assert_eq!(
         parsed[0].bbox_wgs84,
-        cogzilla_parquet::SpatialBoundEvidence::Unknown,
+        parqour::geoparquet::SpatialBoundEvidence::Unknown,
         "omitted null_value_counts must yield Unknown"
     );
 
@@ -2407,7 +2649,7 @@ async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_n
     assert_eq!(parsed_nan.len(), 1);
     assert_eq!(
         parsed_nan[0].bbox_wgs84,
-        cogzilla_parquet::SpatialBoundEvidence::Unknown,
+        parqour::geoparquet::SpatialBoundEvidence::Unknown,
         "non-zero nan_value_counts must yield Unknown"
     );
 
@@ -2449,7 +2691,7 @@ async fn iceberg_omitted_null_value_counts_and_nonzero_nan_counts_do_not_prune_n
     assert_eq!(parsed_no_nan.len(), 1);
     assert_eq!(
         parsed_no_nan[0].bbox_wgs84,
-        cogzilla_parquet::SpatialBoundEvidence::Unknown,
+        parqour::geoparquet::SpatialBoundEvidence::Unknown,
         "omitted nan_value_counts on floating-point bbox columns must yield Unknown"
     );
 
@@ -2499,8 +2741,15 @@ async fn parquet_nan_bbox_row_beside_distant_finite_bbox_is_not_pruned() {
         let geom_comp = cogzilla_codec::compress_zstd(&geom_raw, 1).unwrap();
         let (gpg, gu, gc) = wrap_v1(2, &geom_raw, &geom_comp);
         let (ipg, iu, ic) = req_str_page(&["distant-finite", "matching-nan-bbox"]);
-        let (hpg, hu, hc) = req_str_page(&["https://cdn.example/distant.tif", "https://cdn.example/matching_nan.tif"]);
-        for (name, pg, uncomp, comp) in [("geometry", gpg, gu, gc), ("id", ipg, iu, ic), ("href", hpg, hu, hc)] {
+        let (hpg, hu, hc) = req_str_page(&[
+            "https://cdn.example/distant.tif",
+            "https://cdn.example/matching_nan.tif",
+        ]);
+        for (name, pg, uncomp, comp) in [
+            ("geometry", gpg, gu, gc),
+            ("id", ipg, iu, ic),
+            ("href", hpg, hu, hc),
+        ] {
             let offset = b.write_page_bytes(&pg);
             chunks.push(FixtureChunk {
                 pt: PhysicalType::ByteArray,
@@ -2560,8 +2809,9 @@ async fn parquet_nan_bbox_row_beside_distant_finite_bbox_is_not_pruned() {
 
 #[tokio::test]
 async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_errors() {
-    use cogzilla_parquet::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+    use crate::parquet_fixture::writer::{
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        write_geoparquet_raw_meta,
     };
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
@@ -2582,10 +2832,7 @@ async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_er
         ),
         WriteColumn::required(
             "bbox",
-            WriteColumnData::BboxStruct(vec![
-                [100.0, 10.0, 110.0, 20.0],
-                [0.0, 0.0, 5.0, 5.0],
-            ]),
+            WriteColumnData::BboxStruct(vec![[100.0, 10.0, 110.0, 20.0], [0.0, 0.0, 5.0, 5.0]]),
         ),
         WriteColumn::required(
             "geometry",
@@ -2599,9 +2846,9 @@ async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_er
             ]),
         ),
     ];
-    let bytes_trunc = write_geoparquet(
+    let bytes_trunc = write_geoparquet_raw_meta(
         &cols_trunc,
-        &GeoParquetV11Spec::default(),
+        &GeoParquetSpec::default(),
         ParquetWriterOptions::default(),
     )
     .unwrap();
@@ -2638,10 +2885,7 @@ async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_er
         ),
         WriteColumn::required(
             "bbox",
-            WriteColumnData::BboxStruct(vec![
-                [100.0, 10.0, 110.0, 20.0],
-                [0.0, 0.0, 5.0, 5.0],
-            ]),
+            WriteColumnData::BboxStruct(vec![[100.0, 10.0, 110.0, 20.0], [0.0, 0.0, 5.0, 5.0]]),
         ),
         WriteColumn::required(
             "geometry",
@@ -2655,9 +2899,9 @@ async fn malformed_wkb_with_intersecting_bbox_and_trailing_garbage_return_row_er
             ]),
         ),
     ];
-    let bytes_trailing = write_geoparquet(
+    let bytes_trailing = write_geoparquet_raw_meta(
         &cols_trailing,
-        &GeoParquetV11Spec::default(),
+        &GeoParquetSpec::default(),
         ParquetWriterOptions::default(),
     )
     .unwrap();
@@ -2727,7 +2971,9 @@ impl ByteStore for VersionedMemoryByteStore {
                 });
             };
             let total = data.len() as u64;
-            let s = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
+            let s = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(data.len());
             let e = usize::try_from(offset.saturating_add(len))
                 .unwrap_or(usize::MAX)
                 .min(data.len());
@@ -2820,8 +3066,9 @@ impl ByteStore for VersionedMemoryByteStore {
 }
 
 fn build_large_geoparquet_outside_tail(bbox: [f64; 4], tag: &str, pad_byte: u8) -> Vec<u8> {
-    use cogzilla_parquet::writer::{
-        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, write_geoparquet,
+    use crate::parquet_fixture::writer::{
+        GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        write_geoparquet_raw_meta,
     };
 
     // Place a 96 KiB uncompressed payload column AFTER row 0's bbox/href/id columns so the
@@ -2835,15 +3082,12 @@ fn build_large_geoparquet_outside_tail(bbox: [f64; 4], tag: &str, pad_byte: u8) 
         WriteColumn::required("href", WriteColumnData::Utf8(vec![Some(href)])),
         WriteColumn::required("pad", WriteColumnData::Binary(vec![Some(pad)])),
     ];
-    let geo = GeoParquetV11Spec {
-        bbox: Some(bbox),
-        ..GeoParquetV11Spec::default()
-    };
+    let geo = GeoParquetSpec::default().with_bbox(bbox);
     let opts = ParquetWriterOptions {
         compression: CompressionCodec::Uncompressed,
         ..ParquetWriterOptions::default()
     };
-    write_geoparquet(&cols, &geo, opts).unwrap()
+    write_geoparquet_raw_meta(&cols, &geo, opts).unwrap()
 }
 
 fn build_large_multi_row_assets_geoparquet_outside_tail(
@@ -2852,7 +3096,12 @@ fn build_large_multi_row_assets_geoparquet_outside_tail(
     pad_byte: u8,
 ) -> Vec<u8> {
     let mut fb = ParquetFixtureBuilder::new();
-    let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut overall_bbox = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
     let pad = vec![pad_byte; 96 * 1024];
 
     for (idx, &(id, bbox, href)) in rows.iter().enumerate() {
@@ -2862,21 +3111,75 @@ fn build_large_multi_row_assets_geoparquet_outside_tail(
         overall_bbox[2] = overall_bbox[2].max(bbox[2]);
         overall_bbox[3] = overall_bbox[3].max(bbox[3]);
         let mut cols = Vec::new();
-        for (name, val) in [("xmin", bbox[0]), ("ymin", bbox[1]), ("xmax", bbox[2]), ("ymax", bbox[3])] {
+        for (name, val) in [
+            ("xmin", bbox[0]),
+            ("ymin", bbox[1]),
+            ("xmax", bbox[2]),
+            ("ymax", bbox[3]),
+        ] {
             let b = val.to_le_bytes().to_vec();
-            push_fixture_chunk(&mut fb, &mut cols, PhysicalType::Double, CompressionCodec::Zstd, &["bbox", name], req_f64_page(&[val]), 1, Some(b.clone()), Some(b), None);
+            push_fixture_chunk(
+                &mut fb,
+                &mut cols,
+                PhysicalType::Double,
+                CompressionCodec::Zstd,
+                &["bbox", name],
+                req_f64_page(&[val]),
+                1,
+                Some(b.clone()),
+                Some(b),
+                None,
+            );
         }
-        push_fixture_chunk(&mut fb, &mut cols, PhysicalType::ByteArray, CompressionCodec::Zstd, &["id"], req_str_page(&[id]), 1, None, None, None);
+        push_fixture_chunk(
+            &mut fb,
+            &mut cols,
+            PhysicalType::ByteArray,
+            CompressionCodec::Zstd,
+            &["id"],
+            req_str_page(&[id]),
+            1,
+            None,
+            None,
+            None,
+        );
         for &aname in asset_names {
-            push_fixture_chunk(&mut fb, &mut cols, PhysicalType::ByteArray, CompressionCodec::Zstd, &["assets", aname, "href"], req_str_page(&[href]), 1, None, None, None);
+            push_fixture_chunk(
+                &mut fb,
+                &mut cols,
+                PhysicalType::ByteArray,
+                CompressionCodec::Zstd,
+                &["assets", aname, "href"],
+                req_str_page(&[href]),
+                1,
+                None,
+                None,
+                None,
+            );
         }
         // Write 96 KiB pad on the last row group so all earlier columns sit outside the 64 KiB tail.
-        let pad_slice: &[u8] = if idx + 1 == rows.len() { &pad } else { &[pad_byte] };
+        let pad_slice: &[u8] = if idx + 1 == rows.len() {
+            &pad
+        } else {
+            &[pad_byte]
+        };
         let mut raw = Vec::with_capacity(4 + pad_slice.len());
         raw.extend_from_slice(&(pad_slice.len() as u32).to_le_bytes());
         raw.extend_from_slice(pad_slice);
-        let pg = cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), &raw, 1, Encoding::Plain);
-        push_fixture_chunk(&mut fb, &mut cols, PhysicalType::ByteArray, CompressionCodec::Uncompressed, &["pad"], pg, 1, None, None, None);
+        let pg =
+            crate::parquet_fixture::writer::wrap_data_page_v1(raw.len(), &raw, 1, Encoding::Plain);
+        push_fixture_chunk(
+            &mut fb,
+            &mut cols,
+            PhysicalType::ByteArray,
+            CompressionCodec::Uncompressed,
+            &["pad"],
+            pg,
+            1,
+            None,
+            None,
+            None,
+        );
         let total_bytes: i64 = cols.iter().map(|c| c.comp as i64).sum();
         fb.push_row_group(rg_start, 1, total_bytes, cols);
     }
@@ -2893,9 +3196,17 @@ fn build_large_multi_row_assets_geoparquet_outside_tail(
     ];
     for &aname in asset_names {
         schema.push(FixtureSchema::group(aname, Repetition::Required, 1));
-        schema.push(FixtureSchema::leaf("href", PhysicalType::ByteArray, Repetition::Required));
+        schema.push(FixtureSchema::leaf(
+            "href",
+            PhysicalType::ByteArray,
+            Repetition::Required,
+        ));
     }
-    schema.push(FixtureSchema::leaf("pad", PhysicalType::ByteArray, Repetition::Required));
+    schema.push(FixtureSchema::leaf(
+        "pad",
+        PhysicalType::ByteArray,
+        Repetition::Required,
+    ));
     fb.set_schema(schema);
     fb.add_kv(
         "geo",
@@ -2917,6 +3228,7 @@ fn build_large_multi_row_assets_geoparquet_outside_tail(
         })
         .to_string(),
     );
+    fb.set_column_orders(FixtureColumnOrders::TypeDefined(6 + asset_names.len()));
     fb.finish().0
 }
 
@@ -2932,7 +3244,7 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
         "test fixture requires equal-sized revision B"
     );
     assert!(
-        bytes_a.len() > cogzilla_parquet::SPECULATIVE_FOOTER_BYTES as usize + 8192,
+        bytes_a.len() > parqour::ParquetFile::TAIL_HINT as usize + 8192,
         "test fixture must place queried columns outside the 64 KiB cached tail"
     );
 
@@ -2948,7 +3260,9 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
     let err = cat
         .query_wgs84([1.0, 1.0, 5.0, 5.0], None)
         .await
-        .expect_err("reading columns from equal-sized replaced revision must surface SourceChanged");
+        .expect_err(
+            "reading columns from equal-sized replaced revision must surface SourceChanged",
+        );
     assert!(
         matches!(
             err,
@@ -2967,14 +3281,26 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
     // Verify SourceChanged, no stale fallback during invalidation, and all four accessors
     // (`bounds_wgs84`, `len`, `asset_names`, `info_json`) agree with C after reopening.
     let bytes_a_assets = build_large_multi_row_assets_geoparquet_outside_tail(
-        &[("scene-a", [0.0, 0.0, 10.0, 10.0], "https://cdn.example/scene-a.tif")],
+        &[(
+            "scene-a",
+            [0.0, 0.0, 10.0, 10.0],
+            "https://cdn.example/scene-a.tif",
+        )],
         &["visual"],
         b'A',
     );
     let bytes_c_moved = build_large_multi_row_assets_geoparquet_outside_tail(
         &[
-            ("scene-c1", [50.0, 50.0, 55.0, 55.0], "https://cdn.example/scene-c1.tif"),
-            ("scene-c2", [55.0, 55.0, 60.0, 60.0], "https://cdn.example/scene-c2.tif"),
+            (
+                "scene-c1",
+                [50.0, 50.0, 55.0, 55.0],
+                "https://cdn.example/scene-c1.tif",
+            ),
+            (
+                "scene-c2",
+                [55.0, 55.0, 60.0, 60.0],
+                "https://cdn.example/scene-c2.tif",
+            ),
         ],
         &["red", "nir"],
         b'C',
@@ -3007,7 +3333,10 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
     assert_eq!(cat2.len(), 1);
     assert_eq!(cat2.asset_names(), vec!["visual"]);
     let info_mid = cat2.info_json();
-    assert_eq!(info_mid["bounds"], serde_json::json!([0.0, 0.0, 10.0, 10.0]));
+    assert_eq!(
+        info_mid["bounds"],
+        serde_json::json!([0.0, 0.0, 10.0, 10.0])
+    );
     assert_eq!(info_mid["scenes"], 1);
     assert_eq!(info_mid["assets"], serde_json::json!(["visual"]));
 
@@ -3029,7 +3358,10 @@ async fn geoparquet_revision_pinning_detects_equal_size_and_moved_bounds_replace
     assert_eq!(cat2.len(), 2);
     assert_eq!(cat2.asset_names(), vec!["red", "nir"]);
     let info_c = cat2.info_json();
-    assert_eq!(info_c["bounds"], serde_json::json!([50.0, 50.0, 60.0, 60.0]));
+    assert_eq!(
+        info_c["bounds"],
+        serde_json::json!([50.0, 50.0, 60.0, 60.0])
+    );
     assert_eq!(info_c["scenes"], 2);
     assert_eq!(info_c["assets"], serde_json::json!(["red", "nir"]));
 }
@@ -3086,7 +3418,10 @@ async fn geoparquet_source_changed_rotates_generation_and_evicts_warm_cache_1701
 
     // Without calling invalidate(), BOTH bbox 1 (previously warm on A) and bbox 2 must see B.
     let hits_b1 = cat.query_wgs84([1.0, 1.0, 5.0, 5.0], None).await.unwrap();
-    let hits_b2 = cat.query_wgs84([21.0, 21.0, 25.0, 25.0], None).await.unwrap();
+    let hits_b2 = cat
+        .query_wgs84([21.0, 21.0, 25.0, 25.0], None)
+        .await
+        .unwrap();
     assert_eq!(hits_b1, vec!["https://cdn.example/scene-b1.tif"]);
     assert_eq!(hits_b2, vec!["https://cdn.example/scene-b2.tif"]);
 }
@@ -3096,7 +3431,7 @@ async fn geoparquet_local_filesystem_equal_size_replacement_outside_tail_detecte
     let bytes_a = build_large_geoparquet_outside_tail([0.0, 0.0, 10.0, 10.0], "loc-a", b'A');
     let bytes_b = build_large_geoparquet_outside_tail([0.0, 0.0, 10.0, 10.0], "loc-b", b'B');
     assert_eq!(bytes_a.len(), bytes_b.len());
-    assert!(bytes_a.len() > cogzilla_parquet::SPECULATIVE_FOOTER_BYTES as usize + 8192);
+    assert!(bytes_a.len() > parqour::ParquetFile::TAIL_HINT as usize + 8192);
 
     let dir = std::env::temp_dir().join(format!(
         "cogzilla_local_rev_pin_1701_{}_{}",
@@ -3113,9 +3448,13 @@ async fn geoparquet_local_filesystem_equal_size_replacement_outside_tail_detecte
 
     let store = Arc::new(cogzilla_io::CogStore::new(1024 * 1024));
     let target_str = target.to_string_lossy().into_owned();
-    let cat = GeoparquetCatalog::open(Arc::clone(&store), &target_str, GeoparquetOptions::default())
-        .await
-        .unwrap();
+    let cat = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        &target_str,
+        GeoparquetOptions::default(),
+    )
+    .await
+    .unwrap();
 
     // Equal-sized atomic rename replacement between open and column read outside the 64 KiB tail.
     std::fs::write(&staging, &bytes_b).unwrap();
@@ -3227,20 +3566,15 @@ async fn geoparquet_result_cache_uses_exact_f64_bits_around_lon_zero_1701() {
         .query_wgs84([-0.0, 0.5, -0.0, 0.5], None)
         .await
         .unwrap();
-    let pos_zero = cat2
-        .query_wgs84([0.0, 0.5, 0.0, 0.5], None)
-        .await
-        .unwrap();
+    let pos_zero = cat2.query_wgs84([0.0, 0.5, 0.0, 0.5], None).await.unwrap();
     assert_eq!(neg_zero, cold_pos);
     assert_eq!(pos_zero, cold_pos);
 }
 
 #[tokio::test]
 async fn geoparquet_cache_generation_unique_across_instances_and_invalidation_1701() {
-    let (pfile, _) = build_custom_stac_geoparquet(&[(
-        [0.0, 0.0, 1.0, 1.0],
-        "https://cdn.example/scene.tif",
-    )]);
+    let (pfile, _) =
+        build_custom_stac_geoparquet(&[([0.0, 0.0, 1.0, 1.0], "https://cdn.example/scene.tif")]);
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert("mem://gen.parquet", pfile);
 
@@ -3275,7 +3609,8 @@ async fn geoparquet_cache_generation_unique_across_instances_and_invalidation_17
     cat1.invalidate();
     let g1_after2 = cat1.cache_generation();
 
-    let uniq: std::collections::HashSet<u64> = [g1, g2, g3, g1_after, g1_after2].into_iter().collect();
+    let uniq: std::collections::HashSet<u64> =
+        [g1, g2, g3, g1_after, g1_after2].into_iter().collect();
     assert_eq!(
         uniq.len(),
         5,
@@ -3339,28 +3674,41 @@ fn resolve_child_uri_handles_slash_in_signed_url_query_1701() {
 
 #[tokio::test]
 async fn spatial_queries_respect_wrapped_boxes_geometry_ownership_and_spherical_edges() {
-    use cogzilla_parquet::writer::{
+    use crate::parquet_fixture::writer::{
         ParquetWriterOptions, WriteColumn as Col, WriteColumnData::*, write_parquet,
     };
 
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
-    let check = async |name: &str, geo: Value, mut cols: Vec<Col>, query: [f64; 4], expected: usize| {
-        let uri = format!("mem://{name}.parquet");
-        let n = cols[0].data.len();
-        cols.push(Col::required("href", Utf8(vec![Some("https://example.org/hit.tif".into()); n])));
-        let options = ParquetWriterOptions {
-            key_value_metadata: [("geo".into(), geo.to_string())].into(),
-            ..Default::default()
+    let check =
+        async |name: &str, geo: Value, mut cols: Vec<Col>, query: [f64; 4], expected: usize| {
+            let uri = format!("mem://{name}.parquet");
+            let n = cols[0].data.len();
+            cols.push(Col::required(
+                "href",
+                Utf8(vec![Some("https://example.org/hit.tif".into()); n]),
+            ));
+            let options = ParquetWriterOptions {
+                key_value_metadata: [("geo".into(), geo.to_string())].into(),
+                ..Default::default()
+            };
+            store.insert(uri.clone(), write_parquet(&cols, &options).unwrap());
+            let cat = GeoparquetCatalog::open(store.clone(), &uri, Default::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                cat.query_wgs84(query, None).await.unwrap().len(),
+                expected,
+                "{name}"
+            );
+            assert_eq!(
+                query_geoparquet_extents(&*store, &uri, Some(query), None)
+                    .await
+                    .unwrap()
+                    .len(),
+                expected,
+                "{name}"
+            );
         };
-        store.insert(uri.clone(), write_parquet(&cols, &options).unwrap());
-        let cat = GeoparquetCatalog::open(store.clone(), &uri, Default::default()).await.unwrap();
-        assert_eq!(cat.query_wgs84(query, None).await.unwrap().len(), expected, "{name}");
-        assert_eq!(
-            query_geoparquet_extents(&*store, &uri, Some(query), None).await.unwrap().len(),
-            expected,
-            "{name}"
-        );
-    };
     let meta = |columns| serde_json::json!({"version":"1.1.0","primary_column":"geometry","columns":columns});
     let wrapped = [177., -20., -178., -16.];
     for (name, query, expected) in [
@@ -3369,10 +3717,20 @@ async fn spatial_queries_respect_wrapped_boxes_geometry_ownership_and_spherical_
         ("file-gap", [0., -19., 1., -17.], 0),
     ] {
         let file = meta(serde_json::json!({"geometry":{"encoding":"WKB","bbox":wrapped}}));
-        check(name, file, vec![Col::required("bbox", BboxStruct(vec![wrapped]))], query, expected).await;
+        check(
+            name,
+            file,
+            vec![Col::required("bbox", BboxStruct(vec![wrapped]))],
+            query,
+            expected,
+        )
+        .await;
     }
 
-    let cols = vec![Col::required("bbox", BboxStruct(vec![[179., 0., -179., 0.], [0.; 4]]))];
+    let cols = vec![Col::required(
+        "bbox",
+        BboxStruct(vec![[179., 0., -179., 0.], [0.; 4]]),
+    )];
     check(
         "wrapped-row",
         meta(serde_json::json!({"geometry":{"encoding":"WKB"}})),
@@ -3390,7 +3748,10 @@ async fn spatial_queries_respect_wrapped_boxes_geometry_ownership_and_spherical_
     });
     let cols = vec![
         Col::required("geometry", Binary(vec![Some(encode_wkb_point_le(0., 0.))])),
-        Col::required("secondary", Binary(vec![Some(encode_wkb_point_le(50., 50.))])),
+        Col::required(
+            "secondary",
+            Binary(vec![Some(encode_wkb_point_le(50., 50.))]),
+        ),
         Col::required("bbox", BboxStruct(vec![[50.; 4]])),
     ];
     check("secondary", meta(geometries), cols, [-1., -1., 1., 1.], 1).await;
@@ -3417,7 +3778,11 @@ async fn sorted_scan_limit_counts_contributions_and_extents_use_timestamp_units(
         .map(|(i, id)| RichStacRow {
             id,
             collection: "test",
-            bbox: if i == 4 { [0., 0., 2., 2.] } else { [0., 0., 0.5, 0.5] },
+            bbox: if i == 4 {
+                [0., 0., 2., 2.]
+            } else {
+                [0., 0., 0.5, 0.5]
+            },
             datetime_ms: 1004 - i as i64,
             cloud_cover: 0.,
             platform: "test",
@@ -3428,23 +3793,40 @@ async fn sorted_scan_limit_counts_contributions_and_extents_use_timestamp_units(
     let uri = "mem://sorted.parquet";
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
     store.insert(uri, build_rich_stac_geoparquet(&[rows], false).0);
-    let cat = GeoparquetCatalog::open(store.clone(), uri, Default::default()).await.unwrap();
+    let cat = GeoparquetCatalog::open(store.clone(), uri, Default::default())
+        .await
+        .unwrap();
     let q = CatalogQuery {
         scan_limit: Some(1),
         sort_by_datetime: Some(true),
         allow_coverage_pruning: true,
         ..Default::default()
     };
-    let grid = Some(SampleGrid { cols: 1, rows: 1, mercator_rows: false });
-    let hits = cat.query_scenes_wgs84_with_opts([0., 0., 2., 2.], grid, &q).await.unwrap();
-    assert_eq!(hits.iter().map(|s| s.id.as_deref()).collect::<Vec<_>>(), [Some("fifth")]);
-    let extents = query_geoparquet_extents(&*store, uri, None, None).await.unwrap();
-    assert_eq!(extents[4].timestamp.as_deref(), Some("1970-01-01T00:00:01Z"));
+    let grid = Some(SampleGrid {
+        cols: 1,
+        rows: 1,
+        mercator_rows: false,
+    });
+    let hits = cat
+        .query_scenes_wgs84_with_opts([0., 0., 2., 2.], grid, &q)
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|s| s.id.as_deref()).collect::<Vec<_>>(),
+        [Some("fifth")]
+    );
+    let extents = query_geoparquet_extents(&*store, uri, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        extents[4].timestamp.as_deref(),
+        Some("1970-01-01T00:00:01Z")
+    );
 }
 
 #[tokio::test]
 async fn temporal_filters_keep_offset_equivalents_open_intervals_and_null_datetimes() {
-    use cogzilla_parquet::writer::{
+    use crate::parquet_fixture::writer::{
         ParquetWriterOptions, WriteColumn as Col, WriteColumnData::*, write_parquet,
     };
 
@@ -3452,24 +3834,53 @@ async fn temporal_filters_keep_offset_equivalents_open_intervals_and_null_dateti
     let uri = "mem://time/items.parquet";
     let cols = [
         Col::required("bbox", BboxStruct(vec![[0., 0., 1., 1.]; 2])),
-        Col::required("href", Utf8(vec![Some("https://example.org/hit.tif".into()); 2])),
+        Col::required(
+            "href",
+            Utf8(vec![Some("https://example.org/hit.tif".into()); 2]),
+        ),
         Col::required(
             "datetime",
-            Utf8(vec![Some("2024-01-01T01:00:00+01:00".into()), Some("1970-01-01T00:00:00Z/..".into())]),
+            Utf8(vec![
+                Some("2024-01-01T01:00:00+01:00".into()),
+                Some("1970-01-01T00:00:00Z/..".into()),
+            ]),
         ),
     ];
     store.insert(
         uri,
-        write_parquet(&cols, &ParquetWriterOptions { row_group_size: 1, ..Default::default() }).unwrap(),
+        write_parquet(
+            &cols,
+            &ParquetWriterOptions {
+                row_group_size: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
     );
     let filter = crate::cql2::Cql2Filter::parse("datetime = '2024-01-01T00:00:00Z'", None).unwrap();
-    let extents = query_geoparquet_extents(&*store, uri, None, Some(&filter)).await.unwrap();
+    let extents = query_geoparquet_extents(&*store, uri, None, Some(&filter))
+        .await
+        .unwrap();
     assert_eq!(extents.len(), 1);
-    assert_eq!(extents[0].timestamp.as_deref(), Some("2024-01-01T01:00:00+01:00"));
+    assert_eq!(
+        extents[0].timestamp.as_deref(),
+        Some("2024-01-01T01:00:00+01:00")
+    );
 
-    let cat = GeoparquetCatalog::open(store.clone(), uri, Default::default()).await.unwrap();
-    let q = CatalogQuery { datetime: Some("1970-01-01T00:00:01Z".into()), ..Default::default() };
-    assert_eq!(cat.query_scenes_wgs84_with_opts([0., 0., 1., 1.], None, &q).await.unwrap().len(), 1);
+    let cat = GeoparquetCatalog::open(store.clone(), uri, Default::default())
+        .await
+        .unwrap();
+    let q = CatalogQuery {
+        datetime: Some("1970-01-01T00:00:01Z".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        cat.query_scenes_wgs84_with_opts([0., 0., 1., 1.], None, &q)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Only the interval row belongs to this January partition.
     let jan = "mem://time/january.parquet";
@@ -3484,11 +3895,24 @@ async fn temporal_filters_keep_offset_equivalents_open_intervals_and_null_dateti
             assets_json: r#"{"visual":{"href":"https://example.org/hit.tif"}}"#,
         }]]),
     );
-    let manifest =
-        serde_json::json!({"partitions":[{"href":"january.parquet","datetime":"2024-01","num_rows":1}]});
-    store.insert("mem://time/manifest.json", serde_json::to_vec(&manifest).unwrap());
-    let cat = GeoparquetCatalog::open(store, "mem://time/manifest.json", Default::default()).await.unwrap();
-    let q = CatalogQuery { filter: Some("datetime IS NULL".into()), ..Default::default() };
-    let hits = cat.query_scenes_wgs84_with_opts([0., 0., 1., 1.], None, &q).await.unwrap();
-    assert_eq!(hits.iter().map(|s| s.id.as_deref()).collect::<Vec<_>>(), [Some("interval")]);
+    let manifest = serde_json::json!({"partitions":[{"href":"january.parquet","datetime":"2024-01","num_rows":1}]});
+    store.insert(
+        "mem://time/manifest.json",
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    let cat = GeoparquetCatalog::open(store, "mem://time/manifest.json", Default::default())
+        .await
+        .unwrap();
+    let q = CatalogQuery {
+        filter: Some("datetime IS NULL".into()),
+        ..Default::default()
+    };
+    let hits = cat
+        .query_scenes_wgs84_with_opts([0., 0., 1., 1.], None, &q)
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|s| s.id.as_deref()).collect::<Vec<_>>(),
+        [Some("interval")]
+    );
 }

@@ -12,7 +12,7 @@ fn sample_info(bounds: [f64; 4], sample_type: SampleType, width: u32, height: u3
         sample_type,
         nodata: Some(-9999.0),
         band_descriptions: vec!["raw".into()],
-        crs: Some(CrsModel::Geographic),
+        crs: Some(CrsModel::WGS84),
         native_affine: None,
     }
 }
@@ -269,7 +269,7 @@ mod async_tests {
         assert_eq!(info.band_count, 1);
         assert_eq!(info.band_descriptions, vec!["spectral"]);
 
-        let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+        let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
         let buf = reader.read(&geobox, &ReadOpts::default()).await.unwrap();
         assert_eq!((buf.width(), buf.height(), buf.bands()), (8, 8, 2));
         assert!((buf.band_to_f32(0).unwrap()[0] - 42.0).abs() < 1e-3);
@@ -358,7 +358,7 @@ mod async_tests {
         .await
         .unwrap();
 
-        let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+        let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
         let buf = reader
             .read(
                 &geobox,
@@ -514,7 +514,7 @@ mod async_tests {
         assert_eq!(info.band_count, 2);
 
         // Multi-COG render delegates to MultiCogReader.
-        let overlap = GeoBox::from_bbox([1.0, 0.0, 2.0, 2.0], CrsModel::Geographic, 8, 8).unwrap();
+        let overlap = GeoBox::from_bbox([1.0, 0.0, 2.0, 2.0], CrsModel::WGS84, 8, 8).unwrap();
         let png = reader
             .render(
                 &overlap,
@@ -563,7 +563,7 @@ mod async_tests {
         )
         .await
         .unwrap();
-        let wide_box = GeoBox::from_bbox(b_left, CrsModel::Geographic, 4, 4).unwrap();
+        let wide_box = GeoBox::from_bbox(b_left, CrsModel::WGS84, 4, 4).unwrap();
         let gt = wide_reader
             .render(
                 &wide_box,
@@ -621,7 +621,7 @@ mod async_tests {
         assert_eq!(info.band_count, 2);
         assert_eq!(info.band_descriptions, vec!["cog", "zarr"]);
 
-        let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+        let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
         let buf = reader.read(&geobox, &ReadOpts::default()).await.unwrap();
         assert_eq!(buf.bands(), 2);
         assert!((buf.band_to_f32(0).unwrap()[0] - 50.0).abs() < 1e-3);
@@ -767,7 +767,7 @@ mod async_tests {
         assert_eq!(info.band_count, 1);
         assert_eq!(info.band_descriptions, vec!["b1"]);
 
-        let overlap = GeoBox::from_bbox([1.0, 0.0, 2.0, 2.0], CrsModel::Geographic, 8, 8).unwrap();
+        let overlap = GeoBox::from_bbox([1.0, 0.0, 2.0, 2.0], CrsModel::WGS84, 8, 8).unwrap();
         let buf = diff_reader
             .read(
                 &overlap,
@@ -915,7 +915,7 @@ mod async_tests {
         .unwrap();
 
         let geobox_8x8 = |a, b, c, d, e, f| {
-            GeoBox::new(CrsModel::Geographic, cogzilla_raster::Affine2D { a, b, c, d, e, f }, 8, 8).unwrap()
+            GeoBox::new(CrsModel::WGS84, cogzilla_raster::Affine2D { a, b, c, d, e, f }, 8, 8).unwrap()
         };
         let north_up = geobox_8x8(0.125, 0.0, 2.0, 0.0, -0.125, 4.0);
         let south_up = geobox_8x8(0.125, 0.0, 2.0, 0.0, 0.125, 3.0);

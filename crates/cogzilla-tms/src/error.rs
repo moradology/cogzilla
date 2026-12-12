@@ -1,4 +1,4 @@
-use cogzilla_proj::ProjError;
+use cogzilla_proj::CrsError;
 use thiserror::Error;
 
 pub use cogzilla_rt::ErrorKind;
@@ -12,9 +12,9 @@ pub enum TmsError {
 
     #[error("unsupported TMS CRS EPSG:{epsg}: {source}")]
     UnsupportedCrs {
-        epsg: u16,
+        epsg: u32,
         #[source]
-        source: ProjError,
+        source: CrsError,
     },
 
     #[error("invalid tile coordinate ({tms}/{z}/{x}/{y})")]
@@ -30,15 +30,15 @@ pub enum TmsError {
 
     #[error("CRS mismatch: GeoBox CRS (EPSG:{expected:?}) is incompatible with EPSG:{actual}")]
     CrsMismatch {
-        expected: Option<u16>,
-        actual: u16,
+        expected: Option<u32>,
+        actual: u32,
     },
 
     #[error("invalid geographic coordinate: lon={lon}, lat={lat}")]
     InvalidCoord { lon: f64, lat: f64 },
 
     #[error(transparent)]
-    Proj(#[from] ProjError),
+    Proj(#[from] CrsError),
 }
 
 impl TmsError {
@@ -51,7 +51,7 @@ impl TmsError {
             Self::InvalidGeoBox(_) | Self::CrsMismatch { .. } | Self::InvalidCoord { .. } => {
                 ErrorKind::InvalidInput
             }
-            Self::Proj(p) => p.kind(),
+            Self::Proj(p) => cogzilla_proj::ProjErrorExt::error_kind(p),
         }
     }
 }

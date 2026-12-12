@@ -23,8 +23,14 @@ fn fletcher_zlib(vals: &[f32]) -> Vec<u8> {
 }
 
 fn lat_lon_32() -> (Vec<u8>, Vec<u8>) {
-    let lat = (0..32).map(|r| 31.0f64 - (r as f64) * 2.0).flat_map(f64::to_le_bytes).collect();
-    let lon = (0..32).map(|c| -31.0f64 + (c as f64) * 2.0).flat_map(f64::to_le_bytes).collect();
+    let lat = (0..32)
+        .map(|r| 31.0f64 - (r as f64) * 2.0)
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let lon = (0..32)
+        .map(|c| -31.0f64 + (c as f64) * 2.0)
+        .flat_map(f64::to_le_bytes)
+        .collect();
     (lat, lon)
 }
 
@@ -32,20 +38,31 @@ fn b64(data: &[u8]) -> String {
     const TAB: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for ch in data.chunks(3) {
-        let n = ((ch[0] as usize) << 16) | ((*ch.get(1).unwrap_or(&0) as usize) << 8) | (*ch.get(2).unwrap_or(&0) as usize);
+        let n = ((ch[0] as usize) << 16)
+            | ((*ch.get(1).unwrap_or(&0) as usize) << 8)
+            | (*ch.get(2).unwrap_or(&0) as usize);
         out.push(TAB[(n >> 18) & 63] as char);
         out.push(TAB[(n >> 12) & 63] as char);
-        out.push(if ch.len() > 1 { TAB[(n >> 6) & 63] as char } else { '=' });
-        out.push(if ch.len() > 2 { TAB[n & 63] as char } else { '=' });
+        out.push(if ch.len() > 1 {
+            TAB[(n >> 6) & 63] as char
+        } else {
+            '='
+        });
+        out.push(if ch.len() > 2 {
+            TAB[n & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
 
 #[tokio::test]
-async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_and_blocks_file_pivot() {
+async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_and_blocks_file_pivot()
+ {
     use cogzilla_zarr::{
-        ArrayMeta, ChunkKeyEncoding, ChunkLocation, CodecSpec, Endianness,
-        VirtualChunkResolver, VirtualZarrStore, ZarrError, ZarrStore, ZarrVersion, read_chunk_window,
+        ArrayMeta, ChunkKeyEncoding, ChunkLocation, CodecSpec, Endianness, VirtualChunkResolver,
+        VirtualZarrStore, ZarrError, ZarrStore, ZarrVersion, read_chunk_window,
     };
 
     let c0 = fletcher_bytes(&[11.0, 22.0, 33.0, 44.0]);
@@ -58,18 +75,39 @@ async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_an
         move |_| HashMap::from([("/granule.nc".into(), blob)]),
         None,
         move |_, _, rng| {
-            if rng.is_some() { rr.fetch_add(1, Ordering::Relaxed); }
+            if rng.is_some() {
+                rr.fetch_add(1, Ordering::Relaxed);
+            }
         },
     )
     .await;
 
-    struct RemoteResolver { data_uri: Arc<str>, c0_len: u64, c1_len: u64 }
+    struct RemoteResolver {
+        data_uri: Arc<str>,
+        c0_len: u64,
+        c1_len: u64,
+    }
     impl VirtualChunkResolver for RemoteResolver {
-        fn resolve_chunk<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<ChunkLocation>, ZarrError>> {
+        fn resolve_chunk<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> BoxFuture<'a, Result<Option<ChunkLocation>, ZarrError>> {
             let loc = match key {
-                "t/0.0" => Some(ChunkLocation::ByteRange { uri: Arc::clone(&self.data_uri), offset: 0, length: self.c0_len }),
-                "t/0.1" => Some(ChunkLocation::ByteRange { uri: Arc::clone(&self.data_uri), offset: self.c0_len, length: self.c1_len }),
-                "t/evil" => Some(ChunkLocation::ByteRange { uri: Arc::from("file:///etc/passwd"), offset: 0, length: 16 }),
+                "t/0.0" => Some(ChunkLocation::ByteRange {
+                    uri: Arc::clone(&self.data_uri),
+                    offset: 0,
+                    length: self.c0_len,
+                }),
+                "t/0.1" => Some(ChunkLocation::ByteRange {
+                    uri: Arc::clone(&self.data_uri),
+                    offset: self.c0_len,
+                    length: self.c1_len,
+                }),
+                "t/evil" => Some(ChunkLocation::ByteRange {
+                    uri: Arc::from("file:///etc/passwd"),
+                    offset: 0,
+                    length: 16,
+                }),
                 _ => None,
             };
             Box::pin(async move { Ok(loc) })
@@ -78,44 +116,77 @@ async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_an
 
     let io = Arc::new(cogzilla_tiler::CogStore::new(8 * 1024 * 1024));
     let caches = Arc::new(cogzilla_tiler::zarr::ZarrCaches::new());
-    let server_store = ServerZarrStore::from_url(&format!("http://{addr}/manifest.json"), io, caches).unwrap();
+    let server_store =
+        ServerZarrStore::from_url(&format!("http://{addr}/manifest.json"), io, caches).unwrap();
     let vstore = VirtualZarrStore::new(
         server_store,
-        RemoteResolver { data_uri: Arc::from(format!("http://{addr}/granule.nc")), c0_len: c0.len() as u64, c1_len: c1.len() as u64 },
+        RemoteResolver {
+            data_uri: Arc::from(format!("http://{addr}/granule.nc")),
+            c0_len: c0.len() as u64,
+            c1_len: c1.len() as u64,
+        },
         true,
     );
     let meta = ArrayMeta {
-        version: ZarrVersion::V2, shape: vec![2, 4], chunk_shape: vec![2, 2],
-        dtype: cogzilla_tiler::SampleType::Float32, string_dtype: None, endianness: Endianness::Little,
-        fill_value: None, codecs: vec![CodecSpec { name: "fletcher32".into(), configuration: Value::Null }],
-            fill_value_typed: None,
-        chunk_key: ChunkKeyEncoding::V2 { separator: '.' }, dimension_names: None,
+        version: ZarrVersion::V2,
+        shape: vec![2, 4],
+        chunk_shape: vec![2, 2],
+        dtype: cogzilla_tiler::SampleType::Float32,
+        string_dtype: None,
+        endianness: Endianness::Little,
+        fill_value: None,
+        codecs: vec![CodecSpec {
+            name: "fletcher32".into(),
+            configuration: Value::Null,
+        }],
+        fill_value_typed: None,
+        chunk_key: ChunkKeyEncoding::V2 { separator: '.' },
+        dimension_names: None,
         attributes: std::collections::BTreeMap::new(),
         unreadable: None,
         cf_unsigned: false,
     };
 
-    let blocks = read_chunk_window(&vstore, "t", &meta, 0, 0, 4, 2).await.unwrap();
+    let blocks = read_chunk_window(&vstore, "t", &meta, 0, 0, 4, 2)
+        .await
+        .unwrap();
     assert_eq!(blocks.blocks.len(), 2);
     assert_eq!(blocks.blocks[0].as_ref().unwrap().data.get_f32(0), 11.0);
     assert_eq!(blocks.blocks[1].as_ref().unwrap().data.get_f32(3), 88.0);
-    assert_eq!(range_requests.load(Ordering::Relaxed), 1, "adjacent ByteRange chunks must coalesce into 1 Range GET");
+    assert_eq!(
+        range_requests.load(Ordering::Relaxed),
+        1,
+        "adjacent ByteRange chunks must coalesce into 1 Range GET"
+    );
 
     // Remote->local SSRF pivot must return 403 even when COGZILLA_ALLOWED_URL_PREFIXES is unset.
     for evil in ["file:///etc/passwd", "/etc/passwd"] {
-        let err = vstore.get_external_ranges(evil, &[(0, 16)]).await.unwrap_err();
-        assert_eq!(classify_zarr_error(&err).status(), StatusCode::FORBIDDEN, "{evil}");
+        let err = vstore
+            .get_external_ranges(evil, &[(0, 16)])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            classify_zarr_error(&err).status(),
+            StatusCode::FORBIDDEN,
+            "{evil}"
+        );
     }
     srv.abort();
 }
 
 #[tokio::test]
 async fn kerchunk_json_serves_info_tiles_point_with_fletcher32_and_range_coalescing() {
-    let mut quads = [Vec::with_capacity(256), Vec::with_capacity(256), Vec::with_capacity(256), Vec::with_capacity(256)];
+    let mut quads = [
+        Vec::with_capacity(256),
+        Vec::with_capacity(256),
+        Vec::with_capacity(256),
+        Vec::with_capacity(256),
+    ];
     for r in 0..32usize {
         for c in 0..32usize {
             let (x, y) = (c as f32 / 31.0, r as f32 / 31.0);
-            let v = 10.0 + 70.0 * (0.5 + 0.5 * ((x * 4.5).sin() * (y * 3.8).cos())) + 20.0 * (1.0 - y);
+            let v =
+                10.0 + 70.0 * (0.5 + 0.5 * ((x * 4.5).sin() * (y * 3.8).cos())) + 20.0 * (1.0 - y);
             quads[(usize::from(r >= 16) << 1) | usize::from(c >= 16)].push(v);
         }
     }
@@ -124,7 +195,8 @@ async fn kerchunk_json_serves_info_tiles_point_with_fletcher32_and_range_coalesc
     let nc_blob = [c0.as_slice(), c1.as_slice()].concat();
     let (lat_bytes, lon_bytes) = lat_lon_32();
 
-    let (manifest_gets, granule_range_gets) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (manifest_gets, granule_range_gets) =
+        (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let (mg, gr) = (Arc::clone(&manifest_gets), Arc::clone(&granule_range_gets));
     let (addr, _, srv) = spawn_mock_http_server(
         move |addr| {
@@ -165,21 +237,39 @@ async fn kerchunk_json_serves_info_tiles_point_with_fletcher32_and_range_coalesc
     let manifest_url = format!("http://{addr}/refs.json");
 
     // 1) /zarr/info (cold open parses refs.json once)
-    let (st, _, info_b) = zarr_get(&engine, &format!("/zarr/info?url={manifest_url}&variable=temp")).await;
+    let (st, _, info_b) = zarr_get(
+        &engine,
+        &format!("/zarr/info?url={manifest_url}&variable=temp"),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let info_json: Value = serde_json::from_slice(&info_b).unwrap();
-    assert_eq!((&info_json["width"], &info_json["height"], &info_json["dtype"]), (&json!(32), &json!(32), &json!("float32")));
+    assert_eq!(
+        (
+            &info_json["width"],
+            &info_json["height"],
+            &info_json["dtype"]
+        ),
+        (&json!(32), &json!(32), &json!("float32"))
+    );
 
     // 2) preview hits ZarrHierarchyCache (0 manifest re-GETs) and coalesces [c0, c1] into 1 Range GET
     let (st, _, tile_b) = zarr_get(&engine, &format!("/zarr/preview/256x256.png?url={manifest_url}&variable=temp&colormap=viridis&rescale=0,100")).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(tile_b.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG preview");
+    assert!(
+        tile_b.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "valid PNG preview"
+    );
     if let Ok(demo_path) = std::env::var("COGZILLA_WRITE_KERCHUNK_PREVIEW") {
         let _ = std::fs::write(demo_path, &tile_b);
     }
 
     // 3) /zarr/point/1.0,1.0 -> reads pixel temp[lat=1.0, lon=1.0] = 35.0
-    let (st, _, pt_b) = zarr_get(&engine, &format!("/zarr/point/1.0,1.0?url={manifest_url}&variable=temp")).await;
+    let (st, _, pt_b) = zarr_get(
+        &engine,
+        &format!("/zarr/point/1.0,1.0?url={manifest_url}&variable=temp"),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let pt_json: Value = serde_json::from_slice(&pt_b).unwrap();
     assert_eq!(pt_json["values"][0], json!(35.0));
@@ -191,31 +281,61 @@ async fn kerchunk_json_serves_info_tiles_point_with_fletcher32_and_range_coalesc
     assert_eq!(zb_b.len() - (10 + zb_hdr), 16 * 16 * 4);
 
     for (method, uri, body) in [
-        (Method::GET, format!("/zarr/point/1.0,1.0?url={manifest_url}&variable=temp&expression=focal_max(b1,2)"), ""),
-        (Method::POST, format!("/zarr/points?url={manifest_url}&variable=temp&expression=focal_mean(b1,2)"), r#"{"type":"Point","coordinates":[1.0,1.0]}"#),
-        (Method::POST, format!("/zarr/profile?url={manifest_url}&variable=temp&expression=grad(b1)"), r#"{"type":"LineString","coordinates":[[0.0,0.0],[1.0,1.0]]}"#),
+        (
+            Method::GET,
+            format!(
+                "/zarr/point/1.0,1.0?url={manifest_url}&variable=temp&expression=focal_max(b1,2)"
+            ),
+            "",
+        ),
+        (
+            Method::POST,
+            format!("/zarr/points?url={manifest_url}&variable=temp&expression=focal_mean(b1,2)"),
+            r#"{"type":"Point","coordinates":[1.0,1.0]}"#,
+        ),
+        (
+            Method::POST,
+            format!("/zarr/profile?url={manifest_url}&variable=temp&expression=grad(b1)"),
+            r#"{"type":"LineString","coordinates":[[0.0,0.0],[1.0,1.0]]}"#,
+        ),
     ] {
         let hdr = (!body.is_empty()).then_some(("content-type", "application/json"));
         let (st, _, _) = zarr_req(&engine, method, &uri, hdr, Bytes::from(body)).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{uri}");
     }
 
-    assert_eq!(manifest_gets.load(Ordering::Relaxed), 1, "refs.json must be downloaded only once");
-    assert_eq!(granule_range_gets.load(Ordering::Relaxed), 1, "adjacent granule.nc chunks must coalesce into 1 Range GET");
+    assert_eq!(
+        manifest_gets.load(Ordering::Relaxed),
+        1,
+        "refs.json must be downloaded only once"
+    );
+    assert_eq!(
+        granule_range_gets.load(Ordering::Relaxed),
+        1,
+        "adjacent granule.nc chunks must coalesce into 1 Range GET"
+    );
     srv.abort();
 }
 
 #[tokio::test]
 async fn kerchunk_parquet_serves_info_preview_and_coalesces_single_rowgroup() {
-    use cogzilla_parquet::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
-    use cogzilla_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+    use cogzilla_catalog::parquet_fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
+    use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
     fn wrap_zstd(num_values: usize, raw: &[u8]) -> (Vec<u8>, usize, usize) {
         let comp = cogzilla_codec::compress_zstd(raw, 3).unwrap();
-        cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), &comp, num_values, Encoding::Plain)
+        cogzilla_catalog::parquet_fixture::wrap_data_page_v1(
+            raw.len(),
+            &comp,
+            num_values,
+            Encoding::Plain,
+        )
     }
     fn opt_bytes(vals: &[Option<&[u8]>]) -> (Vec<u8>, usize, usize) {
-        let bits = vals.iter().enumerate().fold(0u8, |b, (i, v)| b | (u8::from(v.is_some()) << i));
+        let bits = vals
+            .iter()
+            .enumerate()
+            .fold(0u8, |b, (i, v)| b | (u8::from(v.is_some()) << i));
         let mut raw = vec![2, 0, 0, 0, 0x03, bits];
         for v in vals.iter().flatten() {
             raw.extend_from_slice(&(v.len() as u32).to_le_bytes());
@@ -230,11 +350,24 @@ async fn kerchunk_parquet_serves_info_preview_and_coalesces_single_rowgroup() {
 
     let mk_chunk = |r0: usize, c0: usize| {
         let vals: Vec<f32> = (0..16)
-            .flat_map(|dr| (0..16).map(move |dc| 20.0 + 60.0 * (0.5 + 0.5 * (((c0 + dc) as f32 / 31.0 * 5.0).cos() * ((r0 + dr) as f32 / 31.0 * 4.0).sin()))))
+            .flat_map(|dr| {
+                (0..16).map(move |dc| {
+                    20.0 + 60.0
+                        * (0.5
+                            + 0.5
+                                * (((c0 + dc) as f32 / 31.0 * 5.0).cos()
+                                    * ((r0 + dr) as f32 / 31.0 * 4.0).sin()))
+                })
+            })
             .collect();
         fletcher_zlib(&vals)
     };
-    let chunks = [mk_chunk(0, 0), mk_chunk(0, 16), mk_chunk(16, 0), mk_chunk(16, 16)];
+    let chunks = [
+        mk_chunk(0, 0),
+        mk_chunk(0, 16),
+        mk_chunk(16, 0),
+        mk_chunk(16, 16),
+    ];
     let mut nc_blob = Vec::new();
     let mut offs = [0i64; 4];
     for (i, ch) in chunks.iter().enumerate() {
@@ -242,8 +375,17 @@ async fn kerchunk_parquet_serves_info_preview_and_coalesces_single_rowgroup() {
         nc_blob.extend_from_slice(ch);
     }
 
-    let (parq_reqs, parq_rg0_touched, rg0_end_cell) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)));
-    let (pq_c, rg0_c, rg0_end_set, rg0_end_rd) = (Arc::clone(&parq_reqs), Arc::clone(&parq_rg0_touched), Arc::clone(&rg0_end_cell), Arc::clone(&rg0_end_cell));
+    let (parq_reqs, parq_rg0_touched, rg0_end_cell) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (pq_c, rg0_c, rg0_end_set, rg0_end_rd) = (
+        Arc::clone(&parq_reqs),
+        Arc::clone(&parq_rg0_touched),
+        Arc::clone(&rg0_end_cell),
+        Arc::clone(&rg0_end_cell),
+    );
     let (lat_bytes, lon_bytes) = lat_lon_32();
 
     let (addr, _, srv) = spawn_mock_http_server(
@@ -331,16 +473,33 @@ async fn kerchunk_parquet_serves_info_preview_and_coalesces_single_rowgroup() {
     // 1) /zarr/info (opens .zmetadata with ZERO Parquet file reads!)
     let (st, _, _) = zarr_get(&engine, &format!("/zarr/info?url={store_url}&variable=sst")).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(parq_reqs.load(Ordering::Relaxed), 0, "opening Kerchunk Parquet /info must fetch 0 Parquet files");
+    assert_eq!(
+        parq_reqs.load(Ordering::Relaxed),
+        0,
+        "opening Kerchunk Parquet /info must fetch 0 Parquet files"
+    );
 
     // 2) Render southern-half bbox strictly inside RowGroup 1 (chunks 1.0 & 1.1)!
     let (st, _, bbox_png) = zarr_get(&engine, &format!("/zarr/bbox/-32,-32,32,-6/256x104.png?url={store_url}&variable=sst&colormap=plasma&rescale=20,80")).await;
-    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&bbox_png));
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "body={}",
+        String::from_utf8_lossy(&bbox_png)
+    );
     assert!(bbox_png.starts_with(b"\x89PNG\r\n\x1a\n"));
     if let Ok(p) = std::env::var("COGZILLA_WRITE_PARQUET_PREVIEW") {
         let _ = std::fs::write(p, &bbox_png);
     }
-    assert_eq!(parq_rg0_touched.load(Ordering::Relaxed), 0, "RowGroup 0 must NOT be read");
-    assert!(parq_reqs.load(Ordering::Relaxed) <= 2, "expected <= 2 Range GETs, got {}", parq_reqs.load(Ordering::Relaxed));
+    assert_eq!(
+        parq_rg0_touched.load(Ordering::Relaxed),
+        0,
+        "RowGroup 0 must NOT be read"
+    );
+    assert!(
+        parq_reqs.load(Ordering::Relaxed) <= 2,
+        "expected <= 2 Range GETs, got {}",
+        parq_reqs.load(Ordering::Relaxed)
+    );
     srv.abort();
 }

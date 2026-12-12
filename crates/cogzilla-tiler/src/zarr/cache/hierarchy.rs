@@ -116,9 +116,10 @@ impl CachedSource {
                     config_digest: bd,
                 },
             ) => a == b && ad == bd,
-            (Self::KerchunkJson { root, .. } | Self::LocalRoot(root), ZarrSourceRevision::Root(b)) => {
-                root == b
-            }
+            (
+                Self::KerchunkJson { root, .. } | Self::LocalRoot(root),
+                ZarrSourceRevision::Root(b),
+            ) => root == b,
             (
                 Self::ParquetRefs {
                     root,
@@ -246,9 +247,17 @@ impl CachedZarrStore {
     pub(crate) fn hit<S: ByteStore>(
         &self,
         adapter: &ByteStoreZarrAdapter<S>,
-    ) -> (ByteStoreZarrAdapter<S>, Arc<ZarrHierarchy>, ZarrSourceRevision) {
+    ) -> (
+        ByteStoreZarrAdapter<S>,
+        Arc<ZarrHierarchy>,
+        ZarrSourceRevision,
+    ) {
         let revision = self.revision();
-        (self.out_store(adapter, &revision), Arc::clone(&self.hierarchy), revision)
+        (
+            self.out_store(adapter, &revision),
+            Arc::clone(&self.hierarchy),
+            revision,
+        )
     }
 
     /// Root revalidated after TTL expiry: refresh `fetched_at` and, for [`CachedSource::Mutable`],
@@ -373,7 +382,9 @@ impl ZarrHierarchyCache {
         max_entries: usize,
     ) -> bool {
         self.epoch_gate
-            .publish_if(expected_epoch, || self.insert_and_evict(key, entry, max_entries))
+            .publish_if(expected_epoch, || {
+                self.insert_and_evict(key, entry, max_entries)
+            })
             .is_some()
     }
 
@@ -412,7 +423,11 @@ impl ZarrHierarchyCache {
         self.budget.touch()
     }
 
-    pub(crate) fn get_if<R>(&self, key: &str, f: impl FnOnce(&CachedZarrStore) -> Option<R>) -> Option<R> {
+    pub(crate) fn get_if<R>(
+        &self,
+        key: &str,
+        f: impl FnOnce(&CachedZarrStore) -> Option<R>,
+    ) -> Option<R> {
         self.map.with_value(key, f)?
     }
 
@@ -443,13 +458,19 @@ impl ZarrHierarchyCache {
             return self
                 .map
                 .with_value(&hkey, |entry| {
-                    entry.source.revision_eq(revision).then(|| Arc::clone(&entry.geo_cache))
+                    entry
+                        .source
+                        .revision_eq(revision)
+                        .then(|| Arc::clone(&entry.geo_cache))
                 })
                 .flatten();
         }
         self.map
             .with_value(url, |entry| {
-                entry.source.revision_eq(revision).then(|| Arc::clone(&entry.geo_cache))
+                entry
+                    .source
+                    .revision_eq(revision)
+                    .then(|| Arc::clone(&entry.geo_cache))
             })
             .flatten()
     }

@@ -4,19 +4,14 @@ kind: invariant
 crates:
   - cogzilla-kernel
 paths:
-  - crates/cogzilla-kernel/src/expr_focal.rs
-  - crates/cogzilla-kernel/src/expr_focal/tests.rs
+  - crates/cogzilla-kernel/src/rastermath_compat.rs
 enforced_by:
-  - crates/cogzilla-kernel/src/expr_focal/tests.rs::focal_scratch_releases_oversized_buffers_after_wide_eval_1686
-  - crates/cogzilla-kernel/src/expr_focal/tests.rs::focal_scratch_reuse_across_varying_sizes_has_no_stale_state
-  - crates/cogzilla-kernel/src/expr_focal/tests.rs::focal_std_avoids_catastrophic_cancellation_on_large_offsets
-  - crates/cogzilla-kernel/src/expr_focal/tests.rs::sobel_differences_opposing_large_taps_before_adding
-  - crates/cogzilla-kernel/src/expr_focal/tests.rs::sobel_nan_propagation_respects_stencil_weights
+  - unenforced
 ---
 
 # Focal expression thread-local scratch cap and numerical cancellation invariants
 
-Spatial expression ops (`FocalMean`, `FocalStd`, `Dx`, `Dy`, `Grad`, Gil-Werman min/max) in [crates/cogzilla-kernel/src/expr_focal.rs](../../../crates/cogzilla-kernel/src/expr_focal.rs) reuse thread-local scratch buffers on hot tile paths while handling high-offset DEM/reflectance rasters.
+Spatial expression ops (`FocalMean`, `FocalStd`, `Dx`, `Dy`, `Grad`, Gil-Werman min/max) in [rastermath/src/focal.rs](https://github.com/moradology/rastermath/blob/main/src/focal.rs) reuse thread-local scratch buffers on hot tile paths while handling high-offset DEM/reflectance rasters.
 
 ## Invariants
 
@@ -28,6 +23,9 @@ Spatial expression ops (`FocalMean`, `FocalStd`, `Dx`, `Dy`, `Grad`, Gil-Werman 
 
 ## Verify
 
+The [upstream tests](https://github.com/moradology/rastermath/tree/main/src/focal) run in the library repository.
+
 ```bash
-RUST_MIN_STACK=16777216 cargo test -p cogzilla-kernel --locked --lib expr_focal::tests
+# In the rastermath checkout at the revision in Cogzilla Cargo.lock
+RUST_MIN_STACK=16777216 cargo test --lib focal
 ```

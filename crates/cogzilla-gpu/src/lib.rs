@@ -112,13 +112,16 @@ pub use coalesce::{
     CoalescerRejectionReason, CoalescerStats, CoalescerTelemetrySnapshot, GpuCoalescer,
     GpuSpecklePost, MAX_GPU_WIDENED_SCALE, OwnedCoordPlan, ReadbackFailureReason, StagingEvent,
 };
+pub use cogzilla_raster::{
+    CurvatureKind, DecodeMask, DemAlgorithm, PansharpenMethod, PansharpenParams, SpeckleAlgorithm,
+    TemporalOp,
+};
 pub use colormap::{GpuColormapMode, GpuPixelOutput, pack_rgb_lut};
 pub use context::{GpuAdapterInfo, GpuContext, GpuError, GpuOptions, gpu_required_by_env};
 pub use expr::{GpuColorFormula, GpuInstr, GpuMultiBandSlab};
 pub use jpeg::{GpuJpegEncoder, JpegDctPipeline, JpegReadbackTicket, huffman_encode_coeffs};
 pub use mosaic::{
-    GpuMosaicCompositor, GpuPixelSelection, MosaicCompositeResult, MosaicOutput,
-    MosaicUpload,
+    GpuMosaicCompositor, GpuPixelSelection, MosaicCompositeResult, MosaicOutput, MosaicUpload,
 };
 pub use policy::{
     DispatchDecision, DispatchPolicy, DispatchReason, DispatchRequest, GPU_POLICY_ENV, GpuDemAlg,
@@ -126,10 +129,6 @@ pub use policy::{
 };
 pub use resample::GpuSlab;
 pub use stats::{GpuBandStats, GpuStatsReducer, StatsPipeline, decode_stats_readback};
-pub use cogzilla_raster::{
-    CurvatureKind, DecodeMask, DemAlgorithm, PansharpenMethod, PansharpenParams, SpeckleAlgorithm,
-    TemporalOp,
-};
 pub use temporal::{GpuTemporalGrid, GpuTemporalReducer, TemporalSlotBatch};
 pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer, WeightedStatsRequest};
 

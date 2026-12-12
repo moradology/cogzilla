@@ -2,7 +2,7 @@ use super::*;
 use cogzilla_codec::CodecError;
 use cogzilla_io::IoError;
 #[cfg(feature = "parquet")]
-use cogzilla_parquet::ParquetError;
+use parqour::ParquetError;
 
 #[test]
 fn catalog_error_kind_classifies_every_variant() {
@@ -26,7 +26,10 @@ fn catalog_error_kind_classifies_every_variant() {
     // ParquetError variants
     #[cfg(feature = "parquet")]
     assert_eq!(
-        CatalogError::Parquet(ParquetError::Unsupported("v2".into())).kind(),
+        CatalogError::Parquet(ParquetError::Unsupported(parqour::Unsupported::Encoding(
+            "v2".into()
+        )))
+        .kind(),
         ErrorKind::Unsupported
     );
     #[cfg(feature = "parquet")]
@@ -39,17 +42,29 @@ fn catalog_error_kind_classifies_every_variant() {
     );
     #[cfg(feature = "parquet")]
     assert_eq!(
-        CatalogError::Parquet(ParquetError::Format("bad magic".into())).kind(),
+        CatalogError::Parquet(ParquetError::Corrupt {
+            stage: parqour::Stage::Footer,
+            msg: "bad magic".into()
+        })
+        .kind(),
         ErrorKind::Corrupt
     );
     #[cfg(feature = "parquet")]
     assert_eq!(
-        CatalogError::Parquet(ParquetError::Thrift("truncated".into())).kind(),
+        CatalogError::Parquet(ParquetError::Corrupt {
+            stage: parqour::Stage::PageHeader,
+            msg: "truncated".into()
+        })
+        .kind(),
         ErrorKind::Corrupt
     );
     #[cfg(feature = "parquet")]
     assert_eq!(
-        CatalogError::Parquet(ParquetError::Codec("bad page".into())).kind(),
+        CatalogError::Parquet(ParquetError::Corrupt {
+            stage: parqour::Stage::Codec,
+            msg: "bad page".into()
+        })
+        .kind(),
         ErrorKind::Corrupt
     );
 

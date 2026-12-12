@@ -141,7 +141,11 @@ impl MaskBlockPlan {
         }
         let mut decoded_pieces = Vec::with_capacity(pieces.len());
         for (piece, bytes) in pieces.iter().zip(piece_bytes.iter()) {
-            decoded_pieces.push(decode_mask_tile_rows(bytes, &mask_ifd.layout, piece.mask_rows)?);
+            decoded_pieces.push(decode_mask_tile_rows(
+                bytes,
+                &mask_ifd.layout,
+                piece.mask_rows,
+            )?);
         }
         let mut idx = 0usize;
         Self::stitch_from_decoded(mask_ifd, dst_width, dst_height, pieces, |_| {
@@ -409,10 +413,24 @@ impl IfdMeta {
 #[derive(Debug, Clone, Copy)]
 enum BlockSidecarPlan<'a> {
     None(ValiditySidecar<'a>),
-    Transparent { sidecar: ValiditySidecar<'a>, mismatched: bool },
-    MaskRange { mask_ifd: &'a MaskIfdMeta, range: ByteRange, mask_rows: u32 },
-    AlphaRange { alpha_plane: usize, range: ByteRange },
-    Stitched { ifd: &'a IfdMeta, mask_ifd: &'a MaskIfdMeta, tile_idx: u32 },
+    Transparent {
+        sidecar: ValiditySidecar<'a>,
+        mismatched: bool,
+    },
+    MaskRange {
+        mask_ifd: &'a MaskIfdMeta,
+        range: ByteRange,
+        mask_rows: u32,
+    },
+    AlphaRange {
+        alpha_plane: usize,
+        range: ByteRange,
+    },
+    Stitched {
+        ifd: &'a IfdMeta,
+        mask_ifd: &'a MaskIfdMeta,
+        tile_idx: u32,
+    },
 }
 
 /// Checked descriptor for a single band of a populated TIFF tile or strip, produced by
@@ -555,16 +573,22 @@ impl<'a> TiffBlock<'a> {
     pub fn mask_block_plan(&self) -> Option<MaskBlockPlan> {
         match self.sidecar {
             BlockSidecarPlan::None(ValiditySidecar::Mask(_))
-            | BlockSidecarPlan::Transparent { sidecar: ValiditySidecar::Mask(_), mismatched: false }
+            | BlockSidecarPlan::Transparent {
+                sidecar: ValiditySidecar::Mask(_),
+                mismatched: false,
+            }
             | BlockSidecarPlan::MaskRange { .. } => {
                 Some(MaskBlockPlan::SameGrid(self.sidecar_range()))
             }
-            BlockSidecarPlan::Transparent { sidecar: ValiditySidecar::Mask(_), mismatched: true } => {
-                Some(MaskBlockPlan::SparseTransparent)
-            }
-            BlockSidecarPlan::Stitched { ifd, mask_ifd, tile_idx } => {
-                ValiditySidecar::Mask(mask_ifd).mask_block_plan(ifd, tile_idx)
-            }
+            BlockSidecarPlan::Transparent {
+                sidecar: ValiditySidecar::Mask(_),
+                mismatched: true,
+            } => Some(MaskBlockPlan::SparseTransparent),
+            BlockSidecarPlan::Stitched {
+                ifd,
+                mask_ifd,
+                tile_idx,
+            } => ValiditySidecar::Mask(mask_ifd).mask_block_plan(ifd, tile_idx),
             _ => None,
         }
     }
@@ -580,7 +604,11 @@ impl<'a> TiffBlock<'a> {
             PlanarConfig::Planar => BandIndex::new(1)
                 .ok_or_else(|| CodecError::Unsupported("invalid planar block band index".into()))?,
         };
-        Ok(DecodedTiffBand { block, block_band, validity })
+        Ok(DecodedTiffBand {
+            block,
+            block_band,
+            validity,
+        })
     }
 
     /// Decode this block from externally fetched `sample_bytes` (for [`Self::range`]) and
@@ -592,20 +620,24 @@ impl<'a> TiffBlock<'a> {
         piece_bytes: &[&[u8]],
     ) -> Result<DecodedTiffBand, CodecError> {
         let validity = match self.sidecar {
-            BlockSidecarPlan::Stitched { ifd, mask_ifd, tile_idx } => {
-                match ValiditySidecar::Mask(mask_ifd).mask_block_plan(ifd, tile_idx) {
-                    Some(MaskBlockPlan::Stitched { dst_width, dst_height, pieces }) => {
-                        DecodedValidity::Mask(MaskBlockPlan::decode_stitched(
-                            mask_ifd,
-                            dst_width,
-                            dst_height,
-                            &pieces,
-                            piece_bytes,
-                        )?)
-                    }
-                    _ => DecodedValidity::AllInvalid,
-                }
-            }
+            BlockSidecarPlan::Stitched {
+                ifd,
+                mask_ifd,
+                tile_idx,
+            } => match ValiditySidecar::Mask(mask_ifd).mask_block_plan(ifd, tile_idx) {
+                Some(MaskBlockPlan::Stitched {
+                    dst_width,
+                    dst_height,
+                    pieces,
+                }) => DecodedValidity::Mask(MaskBlockPlan::decode_stitched(
+                    mask_ifd,
+                    dst_width,
+                    dst_height,
+                    &pieces,
+                    piece_bytes,
+                )?),
+                _ => DecodedValidity::AllInvalid,
+            },
             BlockSidecarPlan::Transparent {
                 sidecar: ValiditySidecar::Mask(_),
                 mismatched: false,
@@ -648,9 +680,14 @@ impl<'a> TiffBlock<'a> {
                         .into(),
                 ));
             }
-            (BlockSidecarPlan::MaskRange { mask_ifd, mask_rows, .. }, Some(mbytes)) => {
-                DecodedValidity::Mask(decode_mask_tile_rows(mbytes, &mask_ifd.layout, mask_rows)?)
-            }
+            (
+                BlockSidecarPlan::MaskRange {
+                    mask_ifd,
+                    mask_rows,
+                    ..
+                },
+                Some(mbytes),
+            ) => DecodedValidity::Mask(decode_mask_tile_rows(mbytes, &mask_ifd.layout, mask_rows)?),
             (BlockSidecarPlan::MaskRange { .. }, None) => {
                 return Err(CodecError::Unsupported(
                     "block has an internal transparency mask; pass mask bytes from mask_range()"
@@ -660,7 +697,8 @@ impl<'a> TiffBlock<'a> {
             (BlockSidecarPlan::AlphaRange { .. }, Some(abytes)) => {
                 // Sidecar bytes are raw opacity samples and carry no dataset nodata.
                 let (nodata, mode) =
-                    self.ifd.tile_decode_policy(None, TileNodata::default(), false);
+                    self.ifd
+                        .tile_decode_policy(None, TileNodata::default(), false);
                 let alpha_tile = decode_tile_rows_with_mode(
                     abytes,
                     self.layout(),
@@ -705,9 +743,16 @@ impl<'a> TiffBlock<'a> {
         };
         let sample_bytes = slice(self.range)?;
         match self.sidecar {
-            BlockSidecarPlan::Stitched { ifd, mask_ifd, tile_idx } => {
-                if let Some(MaskBlockPlan::Stitched { dst_width, dst_height, pieces }) =
-                    ValiditySidecar::Mask(mask_ifd).mask_block_plan(ifd, tile_idx)
+            BlockSidecarPlan::Stitched {
+                ifd,
+                mask_ifd,
+                tile_idx,
+            } => {
+                if let Some(MaskBlockPlan::Stitched {
+                    dst_width,
+                    dst_height,
+                    pieces,
+                }) = ValiditySidecar::Mask(mask_ifd).mask_block_plan(ifd, tile_idx)
                 {
                     let mut piece_slices = Vec::with_capacity(pieces.len());
                     for piece in &pieces {
@@ -725,13 +770,14 @@ impl<'a> TiffBlock<'a> {
                     self.finish_decode(sample_bytes, DecodedValidity::Mask(mask))
                         .map_err(TiffError::from)
                 } else {
-                    self.finish_decode(sample_bytes, DecodedValidity::AllInvalid).map_err(TiffError::from)
+                    self.finish_decode(sample_bytes, DecodedValidity::AllInvalid)
+                        .map_err(TiffError::from)
                 }
             }
             BlockSidecarPlan::MaskRange { range, .. }
-            | BlockSidecarPlan::AlphaRange { range, .. } => {
-                self.decode(sample_bytes, Some(slice(range)?)).map_err(TiffError::from)
-            }
+            | BlockSidecarPlan::AlphaRange { range, .. } => self
+                .decode(sample_bytes, Some(slice(range)?))
+                .map_err(TiffError::from),
             BlockSidecarPlan::Transparent { .. } | BlockSidecarPlan::None(_) => {
                 self.decode(sample_bytes, None).map_err(TiffError::from)
             }
@@ -815,12 +861,16 @@ impl CogIndex {
     /// preserving full integer precision without lossy `f32` rounding.
     pub fn typed_nodata(&self, sample_type: SampleType) -> Option<SampleValue> {
         let exact_u64 = || {
-            self.nodata_u64
-                .or_else(|| self.nodata_f64.and_then(cogzilla_raster::exact_u64_from_f64))
+            self.nodata_u64.or_else(|| {
+                self.nodata_f64
+                    .and_then(cogzilla_raster::exact_u64_from_f64)
+            })
         };
         let exact_i64 = || {
-            self.nodata_i64
-                .or_else(|| self.nodata_f64.and_then(cogzilla_raster::exact_i64_from_f64))
+            self.nodata_i64.or_else(|| {
+                self.nodata_f64
+                    .and_then(cogzilla_raster::exact_i64_from_f64)
+            })
         };
         let as_f32 = || self.nodata.or_else(|| self.nodata_f64.map(|v| v as f32));
         let as_f64 = || self.nodata_f64.or_else(|| self.nodata.map(f64::from));
@@ -898,36 +948,44 @@ impl CogIndex {
         let sidecar = match ifd.validity_sidecar(true) {
             sidecar @ ValiditySidecar::Mask(mask_ifd) if !mask_grid_matches_ifd(ifd, mask_ifd) => {
                 match sidecar.mask_block_plan(ifd, tile_idx) {
-                    Some(MaskBlockPlan::SparseTransparent) => {
-                        BlockSidecarPlan::Transparent { sidecar, mismatched: true }
-                    }
+                    Some(MaskBlockPlan::SparseTransparent) => BlockSidecarPlan::Transparent {
+                        sidecar,
+                        mismatched: true,
+                    },
                     Some(MaskBlockPlan::Stitched { pieces, .. }) => {
                         for piece in &pieces {
                             checked_range(piece.offset, piece.len)?;
                         }
-                        BlockSidecarPlan::Stitched { ifd, mask_ifd, tile_idx }
+                        BlockSidecarPlan::Stitched {
+                            ifd,
+                            mask_ifd,
+                            tile_idx,
+                        }
                     }
                     _ => BlockSidecarPlan::None(sidecar),
                 }
             }
             sidecar => match (sidecar, sidecar.tile_range(ifd, tile_idx)) {
                 (ValiditySidecar::Mask(mask_ifd), SidecarTileRange::Present { offset, len }) => {
-                    let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
+                    let per_plane =
+                        ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
                     BlockSidecarPlan::MaskRange {
                         mask_ifd,
                         range: checked_range(offset, len)?,
                         mask_rows: mask_ifd.block_height((tile_idx as usize) % per_plane),
                     }
                 }
-                (ValiditySidecar::PlanarAlpha(alpha_plane), SidecarTileRange::Present { offset, len }) => {
-                    BlockSidecarPlan::AlphaRange {
-                        alpha_plane,
-                        range: checked_range(offset, len)?,
-                    }
-                }
-                (_, SidecarTileRange::SparseTransparent) => {
-                    BlockSidecarPlan::Transparent { sidecar, mismatched: false }
-                }
+                (
+                    ValiditySidecar::PlanarAlpha(alpha_plane),
+                    SidecarTileRange::Present { offset, len },
+                ) => BlockSidecarPlan::AlphaRange {
+                    alpha_plane,
+                    range: checked_range(offset, len)?,
+                },
+                (_, SidecarTileRange::SparseTransparent) => BlockSidecarPlan::Transparent {
+                    sidecar,
+                    mismatched: false,
+                },
                 (_, SidecarTileRange::NotApplicable) | (ValiditySidecar::None, _) => {
                     BlockSidecarPlan::None(sidecar)
                 }

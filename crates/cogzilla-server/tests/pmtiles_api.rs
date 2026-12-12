@@ -87,7 +87,7 @@ fn to_rgba(img: &cogzilla_codec::DecodedImage) -> Vec<u8> {
 }
 
 fn pixel_center_lonlat(z: u8, tx: u32, ty: u32, tw: u32, th: u32, px: u32, py: u32) -> (f64, f64) {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z, x: tx, y: ty });
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(TileCoord::new(z, tx, ty)).to_array();
     let mx = min_x + ((px as f64) + 0.5) / (tw as f64) * (max_x - min_x);
     let my = max_y - ((py as f64) + 0.5) / (th as f64) * (max_y - min_y);
     cogzilla_proj::mercator_to_lonlat_deg(mx, my)
@@ -252,20 +252,19 @@ async fn pmtiles_mvt_serving_compression_tilejson_and_error_status_table() {
     let srv = MockHttpRangeServer::start().await;
     let engine = test_engine();
 
-    let mut layer = cogzilla_kernel::vector::MvtLayer::new("roads", 4096);
+    let mut layer = cogzilla_kernel::vector::mvt::Layer::with_extent("roads", 4096, 64).unwrap();
     for i in 0..40 {
         let y = 100.0 + (i as f64) * 90.0;
-        layer.add_lines_clipped(
+        layer.push_lines(
             Some((i + 1) as u64),
             &[vec![[50.0, y], [1200.0, y + 30.0], [3500.0, y + 10.0]]],
-            64,
-            &[
-                ("class", cogzilla_kernel::vector::MvtValue::String("primary".into())),
-                ("lanes", cogzilla_kernel::vector::MvtValue::Int(2 + (i % 3))),
+            [
+                ("class", cogzilla_kernel::vector::mvt::Value::String("primary".into())),
+                ("lanes", cogzilla_kernel::vector::mvt::Value::Int(2 + (i % 3))),
             ],
         );
     }
-    let mvt_payload = cogzilla_kernel::vector::encode_mvt_tile(&[layer]);
+    let mvt_payload = cogzilla_kernel::vector::mvt::encode_tile(&[layer]).unwrap();
     assert!(mvt_payload.len() >= 500);
     let vector_layers = json!([{"id": "roads", "fields": {"class": "String", "lanes": "Number"}, "minzoom": 0, "maxzoom": 2}]);
 
@@ -383,7 +382,7 @@ async fn pmtiles_terrain_3x3_halo_seamless_algorithms_and_point_query() {
         };
         let mono_refs = [Some(&mono_band)];
         let mono_src = BandSource::new(512, 512, 512, 512, 0, 0, 1, 1, &mono_refs);
-        let (min_x, _, max_x, _) = tile_bounds_3857(TileCoord { z, x: base_tx, y: base_ty });
+        let [min_x, _, max_x, _] = tile_bounds_3857(TileCoord::new(z, base_tx, base_ty)).to_array();
         let pixel_size_m = ((max_x - min_x) / 256.0) as f32;
 
         for (qx, qy) in [(0u32, 0u32), (1u32, 1u32)] {

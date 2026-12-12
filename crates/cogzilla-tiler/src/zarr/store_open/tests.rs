@@ -10,7 +10,10 @@ async fn parquet_refs_require_parquet_feature() {
         &br#"{"zarr_consolidated_format":1,"record_size":1000,"metadata":{".zgroup":{"zarr_format":2}}}"#[..],
     );
     let result = open_store_and_hierarchy_url(&store, &Arc::new(ZarrCaches::new()), base).await;
-    assert!(matches!(result, Err(ZarrError::UnsupportedOperation { .. })));
+    assert!(matches!(
+        result,
+        Err(ZarrError::UnsupportedOperation { .. })
+    ));
 }
 
 struct TempFileGuard(std::path::PathBuf);
@@ -57,8 +60,8 @@ fn read_local_file_capped_enforces_exact_cap_plus_one() {
 
     let over_payload = vec![b'b'; cap + 1];
     let over_file = TempFileGuard::new("over", &over_payload);
-    let err = read_local_file_capped(&over_file.0, "over", cap)
-        .expect_err("cap + 1 must be rejected");
+    let err =
+        read_local_file_capped(&over_file.0, "over", cap).expect_err("cap + 1 must be rejected");
     assert!(
         matches!(
             err,
@@ -187,14 +190,21 @@ async fn local_store_validator_tracks_unconsolidated_v2_and_v3_per_array_meta() 
         br#"{"zarr_format":2,"shape":[2,4],"chunks":[1,4],"dtype":"<f4","fill_value":"NaN","order":"C","filters":null,"compressor":null}"#,
     )
     .unwrap();
-    std::fs::write(v2.0.join("v/.zattrs"), br#"{"_ARRAY_DIMENSIONS":["t","x"]}"#).unwrap();
+    std::fs::write(
+        v2.0.join("v/.zattrs"),
+        br#"{"_ARRAY_DIMENSIONS":["t","x"]}"#,
+    )
+    .unwrap();
     std::fs::write(v2.0.join("v/0.0"), vec![0u8; 16]).unwrap();
 
     let fs_v2 = cogzilla_zarr::FsStore::new(&v2.0);
     let h_v2 = ZarrHierarchy::open(&fs_v2).await.unwrap();
     assert_eq!(h_v2.open_mode, cogzilla_zarr::OpenMode::V2Walked);
     let val1 = local_store_validator(&v2.0, &h_v2);
-    assert!(val1.starts_with("fs:v2walk:"), "unexpected validator: {val1}");
+    assert!(
+        val1.starts_with("fs:v2walk:"),
+        "unexpected validator: {val1}"
+    );
 
     // Chunk-only write inside array dir must not change metadata validator.
     std::fs::write(v2.0.join("v/0.0"), vec![1u8; 16]).unwrap();
@@ -207,7 +217,10 @@ async fn local_store_validator_tracks_unconsolidated_v2_and_v3_per_array_meta() 
     )
     .unwrap();
     let val2 = local_store_validator(&v2.0, &h_v2);
-    assert_ne!(val2, val1, "v/.zarray edit must invalidate v2walk validator");
+    assert_ne!(
+        val2, val1,
+        "v/.zarray edit must invalidate v2walk validator"
+    );
 
     // Per-array .zattrs edit must also change metadata validator.
     std::fs::write(
@@ -216,7 +229,10 @@ async fn local_store_validator_tracks_unconsolidated_v2_and_v3_per_array_meta() 
     )
     .unwrap();
     let val3 = local_store_validator(&v2.0, &h_v2);
-    assert_ne!(val3, val2, "v/.zattrs edit must invalidate v2walk validator");
+    assert_ne!(
+        val3, val2,
+        "v/.zattrs edit must invalidate v2walk validator"
+    );
 
     // 2. Unconsolidated v3: editing v/zarr.json invalidates without touching root zarr.json,
     //    while editing a chunk file inside v/c/ does not descend into chunks.
@@ -238,7 +254,10 @@ async fn local_store_validator_tracks_unconsolidated_v2_and_v3_per_array_meta() 
     let h_v3 = ZarrHierarchy::open(&fs_v3).await.unwrap();
     assert_eq!(h_v3.open_mode, cogzilla_zarr::OpenMode::V3Walked);
     let v3_val1 = local_store_validator(&v3.0, &h_v3);
-    assert!(v3_val1.starts_with("fs:v3walk:"), "unexpected validator: {v3_val1}");
+    assert!(
+        v3_val1.starts_with("fs:v3walk:"),
+        "unexpected validator: {v3_val1}"
+    );
 
     std::fs::write(v3.0.join("v/c/0/0"), vec![9u8; 16]).unwrap();
     assert_eq!(local_store_validator(&v3.0, &h_v3), v3_val1);
@@ -257,7 +276,7 @@ async fn local_store_validator_tracks_unconsolidated_v2_and_v3_per_array_meta() 
 
 #[tokio::test]
 async fn http_shard_replacement_with_fixed_root_metadata_detects_etag_mismatch_and_returns_consistent_chunk_1703()
-{
+ {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
@@ -305,10 +324,22 @@ async fn http_shard_replacement_with_fixed_root_metadata_detects_etag_mismatch_a
         }"#
     .to_vec();
 
-    let v1_c0: Vec<u8> = [1.0f32, 2.0].into_iter().flat_map(f32::to_le_bytes).collect();
-    let v1_c1: Vec<u8> = [3.0f32, 4.0].into_iter().flat_map(f32::to_le_bytes).collect();
-    let v2_c0: Vec<u8> = [100.0f32, 200.0].into_iter().flat_map(f32::to_le_bytes).collect();
-    let v2_c1: Vec<u8> = [300.0f32, 400.0].into_iter().flat_map(f32::to_le_bytes).collect();
+    let v1_c0: Vec<u8> = [1.0f32, 2.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let v1_c1: Vec<u8> = [3.0f32, 4.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let v2_c0: Vec<u8> = [100.0f32, 200.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let v2_c1: Vec<u8> = [300.0f32, 400.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
 
     let shard_v1 = build_shard(&v1_c0, &v1_c1, false);
     let shard_v2 = build_shard(&v2_c0, &v2_c1, true);
@@ -332,7 +363,9 @@ async fn http_shard_replacement_with_fixed_root_metadata_detects_etag_mismatch_a
         if req.path == "/store/c/0/0" {
             // Gate shard replacement between index suffix read (`bytes=-N`) and
             // inner-chunk payload range read (`bytes=start-end`).
-            let is_suffix = req.header("range").is_some_and(|r| r.starts_with("bytes=-"));
+            let is_suffix = req
+                .header("range")
+                .is_some_and(|r| r.starts_with("bytes=-"));
             if !is_suffix && !sw.swap(true, Ordering::SeqCst) {
                 *ss.lock().unwrap() = ("\"shard-v2\"".to_string(), (*sv2).clone());
             }
@@ -357,10 +390,9 @@ async fn http_shard_replacement_with_fixed_root_metadata_detects_etag_mismatch_a
     let caches = Arc::new(ZarrCaches::default());
     let url = format!("http://{addr}/store");
 
-    let (adapter, hierarchy, val1) =
-        open_store_and_hierarchy_url(&cog_store, &caches, &url)
-            .await
-            .expect("open sharded remote Zarr store");
+    let (adapter, hierarchy, val1) = open_store_and_hierarchy_url(&cog_store, &caches, &url)
+        .await
+        .expect("open sharded remote Zarr store");
     let meta = hierarchy.array("").expect("root array");
     let cfg = ShardingConfig::from_meta(meta)
         .unwrap()
@@ -437,8 +469,14 @@ async fn mutable_zarr_rotates_data_gen_and_geo_cache_on_cold_open_and_ttl_renewa
     });
     let zmeta_bytes = serde_json::to_vec(&zmeta).unwrap();
     let lon_bytes: Vec<u8> = [0.0f64, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let lat_v1: Vec<u8> = [10.0f64, 20.0].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let lat_v2: Vec<u8> = [50.0f64, 60.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let lat_v1: Vec<u8> = [10.0f64, 20.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let lat_v2: Vec<u8> = [50.0f64, 60.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
     let lat_state = Arc::new(Mutex::new(lat_v1));
 
     let lat_srv = Arc::clone(&lat_state);
@@ -447,8 +485,12 @@ async fn mutable_zarr_rotates_data_gen_and_geo_cache_on_cold_open_and_ttl_renewa
     let srv = cogzilla_io::test_http::MockHttpServer::spawn(move |req| {
         use cogzilla_io::test_http::MockResponse;
         match req.path.as_str() {
-            "/store/.zmetadata" => MockResponse::ok(zmeta_srv.clone()).header("ETag", "\"fixed-zmeta\""),
-            "/store/lat/0" => MockResponse::ok(lat_srv.lock().unwrap().clone()).header("ETag", "\"lat-tag\""),
+            "/store/.zmetadata" => {
+                MockResponse::ok(zmeta_srv.clone()).header("ETag", "\"fixed-zmeta\"")
+            }
+            "/store/lat/0" => {
+                MockResponse::ok(lat_srv.lock().unwrap().clone()).header("ETag", "\"lat-tag\"")
+            }
             "/store/lon/0" => MockResponse::ok(lon_srv.clone()).header("ETag", "\"lon-tag\""),
             _ => MockResponse::status(404, ""),
         }
@@ -509,7 +551,10 @@ async fn mutable_zarr_rotates_data_gen_and_geo_cache_on_cold_open_and_ttl_renewa
     assert_ne!(rev1, rev2);
     assert_eq!(rev1.root(), rev2.root());
     assert_ne!(rev1.data_generation(), rev2.data_generation());
-    assert!(Arc::ptr_eq(&h1, &h2), "parsed hierarchy should be reused across TTL renewal");
+    assert!(
+        Arc::ptr_eq(&h1, &h2),
+        "parsed hierarchy should be reused across TTL renewal"
+    );
     let geo2 = resolve_temp_geo(&caches, &url, &adapter2, &h2, &rev2).await;
     assert!(
         (geo2.bounds[1] - 45.0).abs() < 1e-6 && (geo2.bounds[3] - 65.0).abs() < 1e-6,

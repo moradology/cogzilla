@@ -122,7 +122,7 @@ impl<S: ByteStore> StacRasterAsset<S> {
             Self::Zarr(z) => {
                 let w = z.meta.shape[z.dims.x_axis] as u32;
                 let h = z.meta.shape[z.dims.y_axis] as u32;
-                Ok((z.geo.crs.model.clone(), w, h, z.wgs84_bounds, 1.0, z.geo.crs.epsg, Some(z.geo.bounds)))
+                Ok((z.geo.crs.model.clone(), w, h, z.wgs84_bounds, 1.0, z.geo.crs.epsg.and_then(|c| u16::try_from(c).ok()), Some(z.geo.bounds)))
             }
             #[cfg(not(feature = "zarr"))]
             Self::_Phantom(_, never) => match *never {},

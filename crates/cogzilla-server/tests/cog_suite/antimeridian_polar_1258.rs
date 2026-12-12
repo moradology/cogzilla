@@ -153,7 +153,7 @@ async fn polar_tiles_and_crops_have_no_antimeridian_seam_strip() {
     ];
 
     for &(crs_str, epsg, bbox) in bbox_cases {
-        let dst_crs = CrsModel::from_epsg(epsg).expect("known polar EPSG");
+        let dst_crs = CrsModel::from_epsg(u32::from(epsg)).expect("known polar EPSG");
         for &(resampling, tol) in &[("bilinear", 2.0), ("nearest", 7.0)] {
             let uri = format!(
                 "/cog/bbox/{},{},{},{}/256x256.npy?url={url}&coord_crs={crs_str}&dst_crs={crs_str}&resampling={resampling}&reproject={resampling}",

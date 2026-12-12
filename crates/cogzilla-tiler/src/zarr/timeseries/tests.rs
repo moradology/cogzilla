@@ -303,7 +303,7 @@ async fn prepare_slots_and_eval_zone_slice_stats_dedup_chunks_and_handle_empty_o
     assert!(matches!(bad_gj, Err(TilerError::BadRequest(_))));
 
     // Evaluate stats against a synthetic slab with missing chunk (None) vs populated chunk
-    let mut acc = StreamingZonalAcc::new();
+    let mut acc = StreamingZonalAcc::new(cogzilla_zonal::GeomKind::Polygon);
     let empty_slab = TimeseriesTzSlab {
         tz_pos: 0,
         tz: 0,
@@ -375,7 +375,7 @@ async fn prepared_point_timeseries_handles_single_batch_crs_errors_and_eval() {
     assert_eq!(single.chunk_to_slot.get(&(0, 0)), Some(&0));
 
     // Single point via EPSG:3857 reprojection
-    let (mx, my) = CrsModel::Epsg3857.from_lonlat_deg(0.5, 3.5);
+    let (mx, my) = CrsModel::WEB_MERCATOR.from_lonlat_deg(0.5, 3.5);
     let single_3857 = PreparedPointTimeseries::prepare_single(
         sel_var.meta,
         &sel_var.dims,
@@ -587,7 +587,7 @@ use cogzilla_rt::{WorkError, WorkingMemoryBudget};
     };
     let geo = ZarrGeo {
         crs: ZarrCrs {
-            model: CrsModel::Geographic,
+            model: CrsModel::WGS84,
             epsg: Some(4326),
             description: "EPSG:4326".to_string(),
         },

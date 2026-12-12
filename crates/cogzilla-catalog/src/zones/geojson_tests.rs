@@ -150,9 +150,10 @@ fn geojson_value_and_seq_parsing_and_bbox_filter() {
 
 #[tokio::test]
 async fn geoparquet_zones_rejects_20000_deep_schema_with_invalid_zone_and_stays_alive() {
+    use crate::parquet_fixture::PARQUET_MAGIC;
+    use crate::parquet_fixture::thrift::{CompactType, CompactWriter};
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_parquet::compact::{CompactType, CompactWriter};
-    use cogzilla_parquet::{CompressionCodec, PARQUET_MAGIC, PhysicalType, Repetition};
+    use parqour::{CompressionCodec, PhysicalType, Repetition};
 
     use crate::zones_parquet::test_parquet_builder::{
         GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
@@ -171,7 +172,7 @@ async fn geoparquet_zones_rejects_20000_deep_schema_with_invalid_zone_and_stays_
         fmd.write_stop();
     }
     let mut sl = 0i16;
-    fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
+    fmd.write_i32_field(&mut sl, 1, i32::from(PhysicalType::ByteArray));
     fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
     fmd.write_str_field(&mut sl, 4, "geometry");
     fmd.write_stop();

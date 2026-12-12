@@ -1,3 +1,4 @@
+use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
 #[cfg(feature = "zonal")]
 use crate::plan::DatasetStatsOpts;
@@ -105,7 +106,7 @@ async fn zarr_reader_v2_read_render_point_stats_and_mvt_contours() {
     let info = reader.info();
     assert_eq!((info.width, info.height, info.band_count), (4, 4, 1));
 
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4)
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4)
         .expect("geobox");
     let buf = reader.read(&geobox, &ReadOpts::default()).await.expect("read");
     assert_eq!((buf.width(), buf.height(), buf.bands()), (4, 4, 1));
@@ -203,7 +204,7 @@ async fn zarr_reader_temporal_reducers_and_timeseries() {
         .open_zarr("mem://cube.zarr", Some("temp"), None, &ZarrOpenOpts::default_pinned())
         .await
         .expect("open 3d zarr");
-    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4)
+    let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4)
         .expect("geobox");
 
     // 1. Temporal reducer: mean (mean of 10, 20, 30, 40 = 25)
@@ -879,7 +880,7 @@ async fn zarr_cf_valid_range_masks_tiles_point_stats_packed_and_timeseries_1857(
         "col 14 (9999.0 > valid_max 50.0) must be masked to None"
     );
 
-    let geobox = GeoBox::from_bbox([-120.0, 30.0, -110.0, 40.0], CrsModel::Geographic, 16, 16)
+    let geobox = GeoBox::from_bbox([-120.0, 30.0, -110.0, 40.0], CrsModel::WGS84, 16, 16)
         .unwrap();
     let buf = vr_reader.read(&geobox, &ReadOpts::default()).await.unwrap();
     let vals = buf.band_f32_slice(0).unwrap();
@@ -1038,7 +1039,7 @@ async fn zarr_v3_unwritten_storage_fill_matches_written_fill_1878() {
         mem
     };
 
-    let geobox = GeoBox::from_bbox([-2.0, -1.0, 2.0, 1.0], CrsModel::Geographic, 4, 2).unwrap();
+    let geobox = GeoBox::from_bbox([-2.0, -1.0, 2.0, 1.0], CrsModel::WGS84, 4, 2).unwrap();
     let temp_opts = ZarrOpenOpts {
         temporal_op: Some("mean".into()),
         ..ZarrOpenOpts::default_pinned()

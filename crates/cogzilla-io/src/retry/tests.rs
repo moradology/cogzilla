@@ -11,7 +11,10 @@ use crate::limiter::AimdLimiter;
 use crate::s3::{S3Config, fetch_s3_object_capped};
 use crate::test_http::{MockHttpServer, MockResponse};
 
-async fn spawn_flaky_server(fail_count: usize, body: &'static [u8]) -> (MockHttpServer, Arc<AtomicUsize>) {
+async fn spawn_flaky_server(
+    fail_count: usize,
+    body: &'static [u8],
+) -> (MockHttpServer, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_srv = Arc::clone(&hits);
     let srv = MockHttpServer::spawn(move |_| {
@@ -144,8 +147,7 @@ async fn remote_range_requests_counts_attempts_uniformly_across_all_backends() {
 fn retry_policy_from_lookup_unifies_primary_fallback_cap_and_invalid() {
     use super::{GDAL_HTTP_MAX_RETRY_ENV, MAX_RETRIES_CAP, RetryPolicy};
     assert_eq!(
-        RetryPolicy::from_lookup_with_fallback(&|_| None, Some("AWS_MAX_ATTEMPTS"), 3)
-            .max_retries,
+        RetryPolicy::from_lookup_with_fallback(&|_| None, Some("AWS_MAX_ATTEMPTS"), 3).max_retries,
         3
     );
     assert_eq!(
@@ -307,17 +309,26 @@ async fn cloud_backends_capture_etag_enforce_if_match_and_revalidate() {
         };
 
         // 2. Revalidate unchanged -> Ok(true) via 304 Not Modified.
-        assert!(src.revalidate_remote(&v1).await.unwrap(), "{label} unchanged");
+        assert!(
+            src.revalidate_remote(&v1).await.unwrap(),
+            "{label} unchanged"
+        );
 
         // 3. Mutate object ETag -> conditional range fetch returns SourceChanged (412),
         //    and revalidate_remote returns Ok(false).
         state.lock().unwrap().etag = "\"v2-cloud\"".into();
-        let err = src.fetch_range_with_meta(8, 16, Some(&v1)).await.unwrap_err();
+        let err = src
+            .fetch_range_with_meta(8, 16, Some(&v1))
+            .await
+            .unwrap_err();
         assert!(
             matches!(err.root(), IoError::SourceChanged { .. }),
             "{label} expected SourceChanged on 412, got {err:?}"
         );
-        assert!(!src.revalidate_remote(&v1).await.unwrap(), "{label} changed");
+        assert!(
+            !src.revalidate_remote(&v1).await.unwrap(),
+            "{label} changed"
+        );
 
         // 4. Deleted object -> revalidate_remote returns 404 error.
         state.lock().unwrap().missing = true;
@@ -402,8 +413,8 @@ async fn generic_5xx_retries_without_throttling_while_429_and_503_retry_after_sh
 
 #[tokio::test]
 async fn trickle_body_is_cut_off_by_total_fetch_deadline_and_releases_permit() {
-    use std::time::Duration;
     use super::{FetchSpec, IoError, execute_get_with_retry};
+    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -434,12 +445,8 @@ async fn trickle_body_is_cut_off_by_total_fetch_deadline_and_releases_permit() {
         .build()
         .unwrap();
     let metrics = IoMetrics::default();
-    let limiter = AimdLimiter::with_deadlines(
-        2,
-        8,
-        Duration::from_secs(2),
-        Duration::from_millis(220),
-    );
+    let limiter =
+        AimdLimiter::with_deadlines(2, 8, Duration::from_secs(2), Duration::from_millis(220));
     let url = format!("http://{addr}/trickle");
 
     let start = std::time::Instant::now();
@@ -471,12 +478,12 @@ async fn trickle_body_is_cut_off_by_total_fetch_deadline_and_releases_permit() {
 
 #[test]
 fn status_classification_and_backoff_duration_bounds() {
-    use std::time::Duration;
     use super::{
         RetryPolicy, deadline_exceeded_error, is_retryable_status, is_throttle_response,
         retry_backoff_duration,
     };
     use crate::error::IoError;
+    use std::time::Duration;
 
     for s in [429, 500, 502, 503, 504] {
         assert!(is_retryable_status(s), "status {s} must be retryable");
@@ -498,17 +505,32 @@ fn status_classification_and_backoff_duration_bounds() {
     // Retry-After overrides exponential backoff and caps at 10s
     assert_eq!(retry_backoff_duration(0, Some(0)), Duration::from_secs(0));
     assert_eq!(retry_backoff_duration(3, Some(5)), Duration::from_secs(5));
-    assert_eq!(retry_backoff_duration(0, Some(999)), Duration::from_secs(10));
+    assert_eq!(
+        retry_backoff_duration(0, Some(999)),
+        Duration::from_secs(10)
+    );
 
     // Exponential backoff stays within [base, base + 49ms] and caps at 4000ms without overflow
     let d0 = retry_backoff_duration(0, None);
-    assert!(d0 >= Duration::from_millis(100) && d0 <= Duration::from_millis(149), "{d0:?}");
+    assert!(
+        d0 >= Duration::from_millis(100) && d0 <= Duration::from_millis(149),
+        "{d0:?}"
+    );
     let d1 = retry_backoff_duration(1, None);
-    assert!(d1 >= Duration::from_millis(200) && d1 <= Duration::from_millis(249), "{d1:?}");
+    assert!(
+        d1 >= Duration::from_millis(200) && d1 <= Duration::from_millis(249),
+        "{d1:?}"
+    );
     let d2 = retry_backoff_duration(2, None);
-    assert!(d2 >= Duration::from_millis(400) && d2 <= Duration::from_millis(449), "{d2:?}");
+    assert!(
+        d2 >= Duration::from_millis(400) && d2 <= Duration::from_millis(449),
+        "{d2:?}"
+    );
     let d_hi = retry_backoff_duration(100, None);
-    assert!(d_hi >= Duration::from_millis(3200) && d_hi <= Duration::from_millis(4000), "{d_hi:?}");
+    assert!(
+        d_hi >= Duration::from_millis(3200) && d_hi <= Duration::from_millis(4000),
+        "{d_hi:?}"
+    );
 
     // Deadline exceeded error format
     let err = deadline_exceeded_error(Duration::from_millis(2500), "https://example.com/a.tif");
@@ -538,8 +560,8 @@ fn status_classification_and_backoff_duration_bounds() {
 
 #[tokio::test]
 async fn sleep_before_retry_returns_false_when_budget_exhausted() {
-    use std::time::Duration;
     use super::sleep_before_retry;
+    use std::time::Duration;
 
     let past = tokio::time::Instant::now() - Duration::from_millis(10);
     assert!(!sleep_before_retry(Duration::from_millis(1), past).await);
@@ -714,11 +736,11 @@ async fn execute_get_conditional_and_revalidate_handle_edge_cases() {
 
 #[tokio::test]
 async fn revalidate_206_holds_origin_permit_across_body_drain_and_drop_1666() {
+    use super::execute_revalidate_with_retry;
+    use crate::backend::RemoteValidator;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use crate::backend::RemoteValidator;
-    use super::execute_revalidate_with_retry;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -806,7 +828,12 @@ async fn shrunk_validated_object_416_with_changed_etag_returns_source_changed_19
 
     // Pinned read receiving 416 with changed ETag must surface SourceChanged.
     let err = execute_get_with_retry(
-        || Ok((client.get(&url).header("Range", "bytes=4096-8191"), url.clone())),
+        || {
+            Ok((
+                client.get(&url).header("Range", "bytes=4096-8191"),
+                url.clone(),
+            ))
+        },
         FetchSpec {
             range: Some((4096, 8192)),
             max_bytes: Some(4096),
@@ -825,7 +852,12 @@ async fn shrunk_validated_object_416_with_changed_etag_returns_source_changed_19
 
     // Unpinned read receiving 416 still returns HttpStatus { status: 416 }.
     let err_unpinned = execute_get_with_retry(
-        || Ok((client.get(&url).header("Range", "bytes=4096-8191"), url.clone())),
+        || {
+            Ok((
+                client.get(&url).header("Range", "bytes=4096-8191"),
+                url.clone(),
+            ))
+        },
         FetchSpec {
             range: Some((4096, 8192)),
             max_bytes: Some(4096),

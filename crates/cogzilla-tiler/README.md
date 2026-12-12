@@ -98,7 +98,7 @@ See also the runnable examples in `crates/cogzilla-tiler/examples/` (`cog_reader
 - `c-codecs` — C-accelerated Deflate/Zstd/WebP (**requires a C compiler**).
 - `mozjpeg` — MozJPEG SIMD encoder (**requires a C compiler and `nasm`** on x86/x86_64).
 - `native-io` — Tokio/DashMap async I/O and concurrent caches (expects a Tokio `rt-multi-thread` + `time` + `io` runtime; disable for `wasm32`).
-- `full-codecs` — enables all pure-Rust codecs across `cogzilla-codec`, `cogzilla-tiff`, `cogzilla-kernel`, `cogzilla-zarr`, and `cogzilla-parquet`.
+- `full-codecs` — enables all pure-Rust codecs across `cogzilla-codec`, `cogzilla-tiff`, `cogzilla-kernel`, `cogzilla-zarr`, and `parqour`.
 - `zonal` enables polygon masks, dataset statistics, and zonal reducers. `zones` adds catalog-backed zone sources.
 - Format features: `zarr`, `pmtiles`, `stac`, `mosaic`, `parquet`.
 - `gpu` *(opt-in)* — enables `cogzilla-gpu` (`wgpu` Metal/Vulkan/DX12).

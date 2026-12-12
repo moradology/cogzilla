@@ -9,375 +9,6 @@ fn assert_stats_eq(got: BlockStats, exp: BlockStats, ctx: &str) {
     assert_eq!(got.max.to_bits(), exp.max.to_bits(), "max mismatch: {ctx}");
 }
 
-fn scalar_pred2_f32_le(
-    raw: &[u8],
-    w: usize,
-    h: usize,
-    finite_nodata: Option<f32>,
-) -> (Vec<f32>, BlockStats) {
-    let mut dst = vec![0.0f32; w * h];
-    let mut any_valid = false;
-    let mut any_nodata = false;
-    let mut min_val = f32::INFINITY;
-    let mut max_val = f32::NEG_INFINITY;
-    for y in 0..h {
-        let mut acc = 0u32;
-        for x in 0..w {
-            let off = (y * w + x) * 4;
-            let delta = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-            acc = acc.wrapping_add(delta);
-            let (v, is_nd) = check_val(f32::from_bits(acc), finite_nodata);
-            dst[y * w + x] = v;
-            if is_nd {
-                any_nodata = true;
-            } else {
-                any_valid = true;
-                if v < min_val {
-                    min_val = v;
-                }
-                if v > max_val {
-                    max_val = v;
-                }
-            }
-        }
-    }
-    (dst, finalize_stats(any_valid, any_nodata, min_val, max_val))
-}
-
-fn scalar_u16_pred2_row(src_u16: &[u8], w: usize, nd_u16: Option<u16>) -> (Vec<u16>, BlockStats) {
-    let mut dst = vec![0u16; w];
-    let mut acc = 0u16;
-    let mut any_valid = false;
-    let mut any_nodata = false;
-    let mut min_val = f32::INFINITY;
-    let mut max_val = f32::NEG_INFINITY;
-    for i in 0..w {
-        let off = i * 2;
-        acc = acc.wrapping_add(u16::from_le_bytes([src_u16[off], src_u16[off + 1]]));
-        dst[i] = acc;
-        if nd_u16 == Some(acc) {
-            any_nodata = true;
-        } else {
-            any_valid = true;
-            let vf = acc as f32;
-            if vf < min_val {
-                min_val = vf;
-            }
-            if vf > max_val {
-                max_val = vf;
-            }
-        }
-    }
-    (dst, finalize_stats(any_valid, any_nodata, min_val, max_val))
-}
-
-fn scalar_u8_rgb3(
-    src: &[u8],
-    w: usize,
-    h: usize,
-    horizontal_diff: bool,
-    nd_u8: Option<u8>,
-) -> (Vec<u8>, [BlockStats; 3]) {
-    let mut buf = src.to_vec();
-    if horizontal_diff {
-        for y in 0..h {
-            let row = &mut buf[y * w * 3..(y + 1) * w * 3];
-            let mut acc = [0u8; 3];
-            for px in row.chunks_exact_mut(3) {
-                for b in 0..3 {
-                    acc[b] = acc[b].wrapping_add(px[b]);
-                    px[b] = acc[b];
-                }
-            }
-        }
-    }
-    let mut any_valid = [false; 3];
-    let mut any_nodata = [false; 3];
-    let mut min_u8 = [255u8; 3];
-    let mut max_u8 = [0u8; 3];
-    for px in buf.chunks_exact(3) {
-        for b in 0..3 {
-            if nd_u8 == Some(px[b]) {
-                any_nodata[b] = true;
-            } else {
-                any_valid[b] = true;
-                min_u8[b] = min_u8[b].min(px[b]);
-                max_u8[b] = max_u8[b].max(px[b]);
-            }
-        }
-    }
-    let stats = std::array::from_fn(|b| {
-        finalize_stats(
-            any_valid[b],
-            any_nodata[b],
-            if any_valid[b] { min_u8[b] as f32 } else { f32::INFINITY },
-            if any_valid[b] { max_u8[b] as f32 } else { f32::NEG_INFINITY },
-        )
-    });
-    (buf, stats)
-}
-
-#[cfg(target_arch = "aarch64")]
-#[test]
-fn neon_forward_diff_kernels_match_scalar_across_lengths_and_tails() {
-    for len in [0usize, 1, 2, 15, 16, 17, 31, 32, 33, 65] {
-        let input: Vec<u8> = (0..len)
-            .map(|i| ((i.wrapping_mul(67) ^ (i >> 2) ^ 0xA5) & 0xFF) as u8)
-            .collect();
-        let mut scalar = input.clone();
-        let mut simd = input;
-        diff_backward_scalar::<u8, 1>(&mut scalar, 1);
-        // SAFETY: NEON is mandatory on `aarch64`.
-        unsafe { diff_stride1_simd::<1>(&mut simd) };
-        assert_eq!(simd, scalar, "diff_stride1_simd::<1> neon len={len}");
-    }
-
-    for w in [0usize, 1, 2, 15, 16, 17, 31, 32, 33, 65] {
-        let input: Vec<u8> = (0..w * 3)
-            .map(|i| ((i.wrapping_mul(41) ^ (i >> 1) ^ 0x3C) & 0xFF) as u8)
-            .collect();
-        let mut scalar = input.clone();
-        let mut simd = input;
-        diff_backward_scalar::<u8, 1>(&mut scalar, 3);
-        // SAFETY: NEON is mandatory on `aarch64`.
-        unsafe { diff_u8_stride3_neon(&mut simd) };
-        assert_eq!(simd, scalar, "diff_u8_stride3_neon w={w}");
-    }
-
-    for samples in [0usize, 1, 7, 8, 9, 15, 16, 17, 33] {
-        let input: Vec<u8> = (0..samples)
-            .flat_map(|i| ((i.wrapping_mul(997) ^ (i << 5)) as u16).to_le_bytes())
-            .collect();
-        let mut scalar = input.clone();
-        let mut simd = input;
-        diff_backward_scalar::<u16, 2>(&mut scalar, 1);
-        // SAFETY: NEON is mandatory on `aarch64`.
-        unsafe { diff_stride1_simd::<2>(&mut simd) };
-        assert_eq!(simd, scalar, "diff_stride1_simd::<2> neon samples={samples}");
-    }
-
-    for samples in [0usize, 1, 3, 4, 5, 8, 9, 17] {
-        let input: Vec<u8> = (0..samples)
-            .flat_map(|i| ((i as u32).wrapping_mul(2654435761)).to_le_bytes())
-            .collect();
-        let mut scalar = input.clone();
-        let mut simd = input;
-        diff_backward_scalar::<u32, 4>(&mut scalar, 1);
-        // SAFETY: NEON is mandatory on `aarch64`.
-        unsafe { diff_stride1_simd::<4>(&mut simd) };
-        assert_eq!(simd, scalar, "diff_stride1_simd::<4> neon samples={samples}");
-    }
-
-    for samples in [0usize, 1, 2, 3, 4, 5, 9] {
-        let input: Vec<u8> = (0..samples)
-            .flat_map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes())
-            .collect();
-        let mut scalar = input.clone();
-        let mut simd = input;
-        diff_backward_scalar::<u64, 8>(&mut scalar, 1);
-        // SAFETY: NEON is mandatory on `aarch64`.
-        unsafe { diff_stride1_simd::<8>(&mut simd) };
-        assert_eq!(simd, scalar, "diff_stride1_simd::<8> neon samples={samples}");
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn avx2_forward_diff_kernels_match_scalar_across_lengths_and_tails() {
-    if !std::is_x86_feature_detected!("avx2") {
-        return;
-    }
-    for len in [0usize, 1, 2, 15, 16, 17, 31, 32, 33, 65] {
-        let input: Vec<u8> = (0..len)
-            .map(|i| ((i.wrapping_mul(67) ^ (i >> 2) ^ 0xA5) & 0xFF) as u8)
-            .collect();
-        let mut scalar = input.clone();
-        let mut simd = input;
-        diff_backward_scalar::<u8, 1>(&mut scalar, 1);
-        // SAFETY: AVX2 availability verified above.
-        unsafe { diff_stride1_simd::<1>(&mut simd) };
-        assert_eq!(simd, scalar, "diff_stride1_simd::<1> avx2 len={len}");
-    }
-
-    for w in [0usize, 1, 2, 5, 6, 15, 16, 17, 33] {
-        let input: Vec<u8> = (0..w * 3)
-            .map(|i| ((i.wrapping_mul(41) ^ (i >> 1) ^ 0x3C) & 0xFF) as u8)
-            .collect();
-        let mut scalar = input.clone();
-        let mut simd = input;
-        diff_backward_scalar::<u8, 1>(&mut scalar, 3);
-        // SAFETY: AVX2 availability verified above.
-        unsafe { diff_u8_stride3_avx2(&mut simd) };
-        assert_eq!(simd, scalar, "diff_u8_stride3_avx2 w={w}");
-    }
-
-    for samples in [0usize, 1, 7, 8, 9, 15, 16, 17, 33] {
-        let input: Vec<u8> = (0..samples)
-            .flat_map(|i| ((i.wrapping_mul(997) ^ (i << 5)) as u16).to_le_bytes())
-            .collect();
-        let mut scalar = input.clone();
-        let mut simd = input;
-        diff_backward_scalar::<u16, 2>(&mut scalar, 1);
-        // SAFETY: AVX2 availability verified above.
-        unsafe { diff_stride1_simd::<2>(&mut simd) };
-        assert_eq!(simd, scalar, "diff_stride1_simd::<2> avx2 samples={samples}");
-    }
-
-    for samples in [0usize, 1, 3, 4, 5, 8, 9, 17] {
-        let input: Vec<u8> = (0..samples)
-            .flat_map(|i| ((i as u32).wrapping_mul(2654435761)).to_le_bytes())
-            .collect();
-        let mut scalar = input.clone();
-        let mut simd = input;
-        diff_backward_scalar::<u32, 4>(&mut scalar, 1);
-        // SAFETY: AVX2 availability verified above.
-        unsafe { diff_stride1_simd::<4>(&mut simd) };
-        assert_eq!(simd, scalar, "diff_stride1_simd::<4> avx2 samples={samples}");
-    }
-
-    for samples in [0usize, 1, 2, 3, 4, 5, 9] {
-        let input: Vec<u8> = (0..samples)
-            .flat_map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes())
-            .collect();
-        let mut scalar = input.clone();
-        let mut simd = input;
-        diff_backward_scalar::<u64, 8>(&mut scalar, 1);
-        // SAFETY: AVX2 availability verified above.
-        unsafe { diff_stride1_simd::<8>(&mut simd) };
-        assert_eq!(simd, scalar, "diff_stride1_simd::<8> avx2 samples={samples}");
-    }
-}
-
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[test]
-fn simd_reconstruct_kernels_match_scalar_across_widths_and_nodata() {
-    #[cfg(target_arch = "x86_64")]
-    if !std::is_x86_feature_detected!("avx2") {
-        return;
-    }
-
-    // 1. f32 Predictor 2 LE SIMD kernel vs scalar
-    for &w in &[1u32, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33] {
-        let h = 3u32;
-        let pixels = (w * h) as usize;
-        let vals: Vec<f32> = (0..pixels)
-            .map(|i| match i % 11 {
-                0 => -9999.0,
-                3 => f32::NAN,
-                5 => f32::INFINITY,
-                7 => f32::NEG_INFINITY,
-                9 => -0.0,
-                _ => (i as f32) * 0.75 - 20.5,
-            })
-            .collect();
-        let mut raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        encode_predictor2_le(&mut raw, w, h, 1, 4).unwrap();
-
-        for nd in [None, Some(-9999.0f32), Some(0.0f32)] {
-            let (exp_dst, exp_stats) = scalar_pred2_f32_le(&raw, w as usize, h as usize, nd);
-            let mut got_dst = vec![0.0f32; pixels];
-            // SAFETY: Target SIMD verified above; buffer sizes match `w * h`.
-            let got_stats = unsafe {
-                reconstruct_predictor2_le_simd(&raw, w, h, &mut got_dst, nd)
-            };
-            for p in 0..pixels {
-                if exp_dst[p].is_nan() {
-                    assert!(got_dst[p].is_nan(), "f32 SIMD NaN w={w} nd={nd:?} p={p}");
-                } else {
-                    assert_eq!(
-                        got_dst[p].to_bits(),
-                        exp_dst[p].to_bits(),
-                        "f32 SIMD bits w={w} nd={nd:?} p={p}"
-                    );
-                }
-            }
-            assert_stats_eq(got_stats, exp_stats, &format!("f32 SIMD w={w} nd={nd:?}"));
-        }
-    }
-
-    // 2. u16 Predictor 2 LE row SIMD kernel vs scalar (including wrapping & all-nodata)
-    for &w in &[1usize, 7, 8, 9, 15, 16, 17, 33] {
-        let vals: Vec<u16> = (0..w)
-            .map(|i| match i % 7 {
-                0 => 0,
-                3 => u16::MAX,
-                _ => (i.wrapping_mul(4093) & 0xFFFF) as u16,
-            })
-            .collect();
-        let mut raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        encode_predictor2_le(&mut raw, w as u32, 1, 1, 2).unwrap();
-
-        for nd in [None, Some(0u16), Some(u16::MAX)] {
-            let (exp_dst, exp_stats) = scalar_u16_pred2_row(&raw, w, nd);
-            let mut got_dst = vec![0u16; w];
-            let mut av = false;
-            let mut an = false;
-            let mut mn = f32::INFINITY;
-            let mut mx = f32::NEG_INFINITY;
-            // SAFETY: Target SIMD verified above; `raw.len() == w * 2`.
-            unsafe {
-                u16_pred2_row_simd(&raw, &mut got_dst, nd, &mut av, &mut an, &mut mn, &mut mx);
-            }
-            assert_eq!(got_dst, exp_dst, "u16 SIMD w={w} nd={nd:?}");
-            assert_stats_eq(
-                finalize_stats(av, an, mn, mx),
-                exp_stats,
-                &format!("u16 SIMD w={w} nd={nd:?}"),
-            );
-        }
-    }
-
-    // 3. RGB3 u8 SIMD kernel vs scalar with mixed per-band nodata states
-    for &w in &[1usize, 3, 4, 5, 15, 16, 17, 33] {
-        let h = 2usize;
-        // Band 0: all nodata (255), Band 1: mixed (some 255, some valid), Band 2: all valid
-        let mut orig = vec![0u8; w * h * 3];
-        for p in 0..w * h {
-            orig[p * 3] = 255;
-            orig[p * 3 + 1] = if p % 3 == 0 { 255 } else { ((p * 17) % 250) as u8 };
-            orig[p * 3 + 2] = ((p * 29 + 5) % 250) as u8;
-        }
-        for horiz in [false, true] {
-            let mut raw = orig.clone();
-            if horiz {
-                encode_predictor2_le(&mut raw, w as u32, h as u32, 3, 1).unwrap();
-            }
-            for nd in [None, Some(255u8)] {
-                let (exp_buf, exp_stats) = scalar_u8_rgb3(&raw, w, h, horiz, nd);
-                let mut got_buf = raw.clone();
-                let mut av = [false; 3];
-                let mut an = [false; 3];
-                let mut mn = [255u8; 3];
-                let mut mx = [0u8; 3];
-                let mut stats = Rgb3U8Stats {
-                    any_valid: &mut av,
-                    any_nodata: &mut an,
-                    min_u8: &mut mn,
-                    max_u8: &mut mx,
-                };
-                // SAFETY: Target SIMD verified above; `got_buf.len() == w * h * 3`.
-                unsafe {
-                    reconstruct_u8_rgb3_simd(&mut got_buf, w, h, horiz, nd, &mut stats);
-                }
-                assert_eq!(got_buf, exp_buf, "rgb3 SIMD w={w} horiz={horiz} nd={nd:?}");
-                for b in 0..3 {
-                    let got_st = finalize_stats(
-                        av[b],
-                        an[b],
-                        if av[b] { mn[b] as f32 } else { f32::INFINITY },
-                        if av[b] { mx[b] as f32 } else { f32::NEG_INFINITY },
-                    );
-                    assert_stats_eq(
-                        got_st,
-                        exp_stats[b],
-                        &format!("rgb3 SIMD stats w={w} horiz={horiz} nd={nd:?} b={b}"),
-                    );
-                }
-            }
-        }
-    }
-}
-
 #[test]
 fn reconstruct_predictor2_handles_le_be_special_floats_nodata_and_all_nodata() {
     let w = 9u32;
@@ -395,7 +26,11 @@ fn reconstruct_predictor2_handles_le_be_special_floats_nodata_and_all_nodata() {
             4 => -9999.0,
             _ => (p as f32) * 1.5 - 5.0,
         };
-        target[p * 3 + 2] = if p % 2 == 0 { f32::NAN } else { (p as f32) * 2.0 };
+        target[p * 3 + 2] = if p % 2 == 0 {
+            f32::NAN
+        } else {
+            (p as f32) * 2.0
+        };
     }
 
     let mut delta_u32: Vec<u32> = target.iter().map(|v| v.to_bits()).collect();
@@ -416,7 +51,11 @@ fn reconstruct_predictor2_handles_le_be_special_floats_nodata_and_all_nodata() {
 
         let bands = reconstruct_predictor2(&raw, w, h, 3, bo, Some(-9999.0)).unwrap();
         assert_eq!(bands.len(), 3);
-        assert_stats_eq(bands[0].stats, BlockStats::ALL_NODATA, "pred2 band 0 all_nodata");
+        assert_stats_eq(
+            bands[0].stats,
+            BlockStats::ALL_NODATA,
+            "pred2 band 0 all_nodata",
+        );
         assert!(bands[0].data.get_f32(0).is_nan());
 
         assert!(!bands[1].stats.all_nodata);
@@ -440,10 +79,15 @@ fn reconstruct_predictor2_handles_le_be_special_floats_nodata_and_all_nodata() {
         .collect();
     encode_predictor2_le(&mut all_nd, w, h, 1, 4).unwrap();
     let b_nd = reconstruct_predictor2(&all_nd, w, h, 1, ByteOrder::Little, Some(-9999.0)).unwrap();
-    assert_stats_eq(b_nd[0].stats, BlockStats::ALL_NODATA, "pred2 1-band all_nodata");
+    assert_stats_eq(
+        b_nd[0].stats,
+        BlockStats::ALL_NODATA,
+        "pred2 1-band all_nodata",
+    );
 
     // NaN nodata parameter is treated as "no finite nodata" (only NaN samples are nodata)
-    let b_nan_nd = reconstruct_predictor2(&all_nd, w, h, 1, ByteOrder::Little, Some(f32::NAN)).unwrap();
+    let b_nan_nd =
+        reconstruct_predictor2(&all_nd, w, h, 1, ByteOrder::Little, Some(f32::NAN)).unwrap();
     assert!(!b_nan_nd[0].stats.all_nodata);
     assert!(b_nan_nd[0].stats.no_nodata);
     assert_eq!(b_nan_nd[0].stats.min, -9999.0);
@@ -465,7 +109,11 @@ fn reconstruct_u8_and_u16_ignore_non_integer_or_out_of_range_nodata_and_compute_
     // u8 1-band all-nodata
     let all_zero = vec![0u8; 20];
     let b_all_nd = reconstruct_u8(&all_zero, 10, 2, 1, true, Some(0.0)).unwrap();
-    assert_stats_eq(b_all_nd[0].stats, BlockStats::ALL_NODATA, "u8 1-band all_nodata");
+    assert_stats_eq(
+        b_all_nd[0].stats,
+        BlockStats::ALL_NODATA,
+        "u8 1-band all_nodata",
+    );
 
     // u16: 1-band LE Predictor 1 fast path with nodata & all-nodata
     let vals_u16: [u16; 6] = [0, 500, 65535, 0, 1234, 42];
@@ -478,7 +126,10 @@ fn reconstruct_u8_and_u16_ignore_non_integer_or_out_of_range_nodata_and_compute_
 
     for bad_nd in [Some(-1.0f32), Some(65536.0), Some(12.25), Some(f32::NAN)] {
         let b16_bad = reconstruct_u16(&raw_u16, 3, 2, 1, ByteOrder::Little, false, bad_nd).unwrap();
-        assert!(matches!(b16_bad[0].data, BandData::U16 { nodata: None, .. }));
+        assert!(matches!(
+            b16_bad[0].data,
+            BandData::U16 { nodata: None, .. }
+        ));
         assert!(b16_bad[0].stats.no_nodata);
         assert_eq!(b16_bad[0].stats.min, 0.0);
         assert_eq!(b16_bad[0].stats.max, 65535.0);
@@ -503,7 +154,11 @@ fn reconstruct_u8_and_u16_ignore_non_integer_or_out_of_range_nodata_and_compute_
     assert!(b16_be[0].stats.no_nodata);
     assert_eq!(b16_be[0].stats.min, 5.0);
     assert_eq!(b16_be[0].stats.max, 65535.0);
-    assert_stats_eq(b16_be[1].stats, BlockStats::ALL_NODATA, "u16 BE band 1 all_nodata");
+    assert_stats_eq(
+        b16_be[1].stats,
+        BlockStats::ALL_NODATA,
+        "u16 BE band 1 all_nodata",
+    );
 }
 
 #[test]
@@ -527,7 +182,8 @@ fn reconstruct_i8_i16_int32_int64_wrapping_le_be_and_nodata() {
     let i16_vals: [i16; 4] = [32760, -32768, -100, 32767];
     let mut enc_i16: Vec<u8> = i16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     encode_predictor2_le(&mut enc_i16, 2, 2, 1, 2).unwrap();
-    let b_i16 = reconstruct_i16(&enc_i16, 2, 2, 1, ByteOrder::Little, true, Some(-32768.0)).unwrap();
+    let b_i16 =
+        reconstruct_i16(&enc_i16, 2, 2, 1, ByteOrder::Little, true, Some(-32768.0)).unwrap();
     assert_eq!(b_i16[0].data.get_f32(0), 32760.0);
     assert!(b_i16[0].data.get_f32(1).is_nan());
     assert_eq!(b_i16[0].data.get_f32(2), -100.0);
@@ -623,10 +279,10 @@ fn reconstruct_complex_int_cint16_and_cint32_nodata_and_amplitude_stats() {
 
     // CInt32: 2-band LE/BE horizontal diff with large 32-bit values
     let pairs_32: [(i32, i32); 4] = [
-        (300_000, 400_000),   // p0 b0 -> amp 500_000
-        (-999, 0),            // p0 b1 -> nodata
-        (-600_000, 800_000),  // p1 b0 -> amp 1_000_000
-        (-999, -999),         // p1 b1 -> nodata (b1 all nodata)
+        (300_000, 400_000),  // p0 b0 -> amp 500_000
+        (-999, 0),           // p0 b1 -> nodata
+        (-600_000, 800_000), // p1 b0 -> amp 1_000_000
+        (-999, -999),        // p1 b1 -> nodata (b1 all nodata)
     ];
     for bo in [ByteOrder::Little, ByteOrder::Big] {
         let mut raw = Vec::new();
@@ -654,7 +310,11 @@ fn reconstruct_complex_int_cint16_and_cint32_nodata_and_amplitude_stats() {
         assert!(bands[0].stats.no_nodata);
         assert_eq!(bands[0].stats.min, 500_000.0);
         assert_eq!(bands[0].stats.max, 1_000_000.0);
-        assert_stats_eq(bands[1].stats, BlockStats::ALL_NODATA, "cint32 band 1 all_nodata");
+        assert_stats_eq(
+            bands[1].stats,
+            BlockStats::ALL_NODATA,
+            "cint32 band 1 all_nodata",
+        );
     }
 }
 
@@ -679,7 +339,10 @@ fn encode_predictor2_le_zero_dims_and_error_paths() {
     ));
     assert!(matches!(
         encode_predictor2_le(&mut buf, 2, 2, 1, 2),
-        Err(CodecError::SizeMismatch { expected: 8, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 8,
+            got: 7
+        })
     ));
 
     let spec = ReconstructTileSpec {
@@ -690,19 +353,31 @@ fn encode_predictor2_le_zero_dims_and_error_paths() {
     };
     assert!(matches!(
         reconstruct_predictor2(&buf, 2, 2, 1, ByteOrder::Little, None),
-        Err(CodecError::SizeMismatch { expected: 16, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 16,
+            got: 7
+        })
     ));
     assert!(matches!(
         reconstruct_u16(&buf, 2, 2, 1, ByteOrder::Little, true, None),
-        Err(CodecError::SizeMismatch { expected: 8, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 8,
+            got: 7
+        })
     ));
     assert!(matches!(
         reconstruct_int64_exact(&buf, spec, true, true, None, None),
-        Err(CodecError::SizeMismatch { expected: 32, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 32,
+            got: 7
+        })
     ));
     assert!(matches!(
         reconstruct_complex_int(&buf, spec, false, true, None),
-        Err(CodecError::SizeMismatch { expected: 16, got: 7 })
+        Err(CodecError::SizeMismatch {
+            expected: 16,
+            got: 7
+        })
     ));
 }
 

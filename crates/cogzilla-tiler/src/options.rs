@@ -557,7 +557,7 @@ impl RenderOptions {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| ColorFormula::parse(s).map_err(TilerError::BadRequest))
+            .map(|s| ColorFormula::parse(s).map_err(|e| TilerError::BadRequest(e.to_string())))
             .transpose()?;
 
         let mut plan = RenderPlan::new(style, format);

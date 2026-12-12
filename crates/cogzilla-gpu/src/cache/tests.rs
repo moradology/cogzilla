@@ -2,22 +2,59 @@ use super::*;
 
 #[test]
 fn gpu_slab_cache_lru_eviction_and_stats() {
-    let Some(ctx) = crate::context::test_gpu_context("gpu_slab_cache_lru_eviction_and_stats") else {
+    let Some(ctx) = crate::context::test_gpu_context("gpu_slab_cache_lru_eviction_and_stats")
+    else {
         return;
     };
     // Each 512x512 f32 slab is 1 MiB; cap at 2 MiB so 3rd insert evicts LRU.
     let cache = GpuSlabCache::new(2 * 1024 * 1024);
     let data = vec![1.0f32; 512 * 512];
 
-    let k0 = SlabKey { domain: SlabKey::DOMAIN_COG, dataset_id: 1, ifd_idx: 0, decode_mask: DecodeMask::Apply, band: 0, tx: 0, ty: 0, grid_w: 1, grid_h: 1 };
-    let k1 = SlabKey { domain: SlabKey::DOMAIN_COG, dataset_id: 1, ifd_idx: 0, decode_mask: DecodeMask::Apply, band: 0, tx: 1, ty: 0, grid_w: 1, grid_h: 1 };
-    let k2 = SlabKey { domain: SlabKey::DOMAIN_COG, dataset_id: 1, ifd_idx: 0, decode_mask: DecodeMask::Apply, band: 0, tx: 2, ty: 0, grid_w: 1, grid_h: 1 };
+    let k0 = SlabKey {
+        domain: SlabKey::DOMAIN_COG,
+        dataset_id: 1,
+        ifd_idx: 0,
+        decode_mask: DecodeMask::Apply,
+        band: 0,
+        tx: 0,
+        ty: 0,
+        grid_w: 1,
+        grid_h: 1,
+    };
+    let k1 = SlabKey {
+        domain: SlabKey::DOMAIN_COG,
+        dataset_id: 1,
+        ifd_idx: 0,
+        decode_mask: DecodeMask::Apply,
+        band: 0,
+        tx: 1,
+        ty: 0,
+        grid_w: 1,
+        grid_h: 1,
+    };
+    let k2 = SlabKey {
+        domain: SlabKey::DOMAIN_COG,
+        dataset_id: 1,
+        ifd_idx: 0,
+        decode_mask: DecodeMask::Apply,
+        band: 0,
+        tx: 2,
+        ty: 0,
+        grid_w: 1,
+        grid_h: 1,
+    };
 
-    let _ = cache.get_or_upload(k0, &data, 512, 512, 512, &ctx.device).unwrap();
-    let _ = cache.get_or_upload(k1, &data, 512, 512, 512, &ctx.device).unwrap();
+    let _ = cache
+        .get_or_upload(k0, &data, 512, 512, 512, &ctx.device)
+        .unwrap();
+    let _ = cache
+        .get_or_upload(k1, &data, 512, 512, 512, &ctx.device)
+        .unwrap();
     // Touch k0 so k1 becomes LRU
     assert!(cache.get(&k0).is_some());
-    let _ = cache.get_or_upload(k2, &data, 512, 512, 512, &ctx.device).unwrap();
+    let _ = cache
+        .get_or_upload(k2, &data, 512, 512, 512, &ctx.device)
+        .unwrap();
 
     let st = cache.stats();
     assert_eq!(st.entries, 2);

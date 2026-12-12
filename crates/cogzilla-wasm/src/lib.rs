@@ -20,17 +20,18 @@ pub mod tile_view;
 
 pub use batch::{MAX_BATCH_OUTPUT_BYTES, MAX_BATCH_TILES, WasmTileBatch};
 pub use coalescer::CoalescerConfig;
+#[cfg(feature = "zarr")]
+pub use engine::DEFAULT_ZARR_LATEST_TTL;
 pub use engine::{
     DEFAULT_WASM_BLOCK_CACHE_BYTES, WasmEngine, WasmError, normalize_block_cache_bytes,
 };
-#[cfg(feature = "zarr")]
-pub use engine::DEFAULT_ZARR_LATEST_TTL;
 #[cfg(feature = "export-cog")]
 pub use export::{
     CogExportRequest, CogWriteOptions, DEFAULT_MAX_EXPORT_PIXELS, EncodeCogSpec,
     HARD_MAX_EXPORT_PIXELS, encode_cog_buffer,
 };
-pub use range_cache::{CompressedRangeCache, DEFAULT_COMPRESSED_RANGE_CACHE_BYTES};
+#[cfg(feature = "mosaic")]
+pub use options::parse_pixel_selection;
 pub use options::{
     CogMetadata, RenderOptions, WasmCacheStats, build_dem_params, build_render_plan,
     parse_colormap, parse_resample, resolve_render_style, resolve_tile_geobox,
@@ -40,8 +41,7 @@ pub use options::{
 pub use options::{ParsedWasmZarrSel, ZarrMetadata, ZarrRenderOptions, split_zarr_sel_shorthands};
 #[cfg(feature = "vector")]
 pub use options::{TerrainTileOptions, ViewshedOptions};
-#[cfg(feature = "mosaic")]
-pub use options::parse_pixel_selection;
+pub use range_cache::{CompressedRangeCache, DEFAULT_COMPRESSED_RANGE_CACHE_BYTES};
 pub use store::{StoreTelemetrySnapshot, WasmByteStore};
 pub use tile_view::{BatchTileFormat, WasmTileView};
 
@@ -248,16 +248,22 @@ mod browser_bindings {
     use wasm_bindgen::prelude::*;
     use wasm_bindgen_futures::future_to_promise;
 
+    #[cfg(feature = "zarr")]
+    use crate::ZarrRenderOptions;
     use crate::batch::snapshot_js_tile_coords;
     use crate::cancel_registry::ActiveRenderRegistry;
     use crate::tile_view::{BatchTileFormat, WasmTileView};
-    use crate::{RenderOptions, WasmEngine, WasmError};
     #[cfg(feature = "export-cog")]
     use crate::{CogExportRequest, EncodeCogSpec, encode_cog_buffer};
-    #[cfg(feature = "zarr")]
-    use crate::ZarrRenderOptions;
+    use crate::{RenderOptions, WasmEngine, WasmError};
 
-    #[cfg(any(feature = "zarr", feature = "export-cog", feature = "zonal", feature = "parquet", feature = "vector"))]
+    #[cfg(any(
+        feature = "zarr",
+        feature = "export-cog",
+        feature = "zonal",
+        feature = "parquet",
+        feature = "vector"
+    ))]
     #[cfg_attr(feature = "wasm-split", path = "split_points.rs")]
     #[cfg_attr(not(feature = "wasm-split"), path = "operations.rs")]
     mod feature_ops;
@@ -311,7 +317,10 @@ mod browser_bindings {
     }
 
     #[inline(never)]
-    fn start_maybe_cancelable_boxed(request_id: Option<u32>, fut: JsResultFuture) -> js_sys::Promise {
+    fn start_maybe_cancelable_boxed(
+        request_id: Option<u32>,
+        fut: JsResultFuture,
+    ) -> js_sys::Promise {
         match request_id {
             Some(id) => start_cancelable_js(id, fut),
             None => future_to_promise(fut),
@@ -353,8 +362,11 @@ mod browser_bindings {
     fn serialize_to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsValue> {
         let json = serde_json::to_string(value)
             .map_err(|e| to_js_error(WasmError::internal(e.to_string())))?;
-        js_sys::JSON::parse(&json)
-            .map_err(|_| to_js_error(WasmError::internal("failed to parse serialized JSON result")))
+        js_sys::JSON::parse(&json).map_err(|_| {
+            to_js_error(WasmError::internal(
+                "failed to parse serialized JSON result",
+            ))
+        })
     }
 
     /// Register an in-memory GeoTIFF byte buffer under a virtual URL (e.g. `local://myfile.tif`)
@@ -416,7 +428,10 @@ mod browser_bindings {
     /// Configure the byte-bounded compressed-range reuse cache (`#1385`, default 16 MiB; `0` disables).
     #[wasm_bindgen]
     pub fn set_compressed_range_cache_bytes(bytes: u32) {
-        engine().ctx.store.set_compressed_range_cache_bytes(bytes as usize);
+        engine()
+            .ctx
+            .store
+            .set_compressed_range_cache_bytes(bytes as usize);
     }
 
     /// Install or clear an injectable JS `fetch(input, init?) -> Promise<Response>` transport
@@ -476,9 +491,8 @@ mod browser_bindings {
         if raw.trim().is_empty() {
             Ok(T::default())
         } else {
-            serde_json::from_str(raw).map_err(|e| {
-                to_js_error(WasmError::bad_request(format!("invalid {label}: {e}")))
-            })
+            serde_json::from_str(raw)
+                .map_err(|e| to_js_error(WasmError::bad_request(format!("invalid {label}: {e}"))))
         }
     }
 
@@ -546,7 +560,9 @@ mod browser_bindings {
     wasm_tile_json_export!(
         /// Render a 256×256 PNG tile directly in the browser (single-COG, multi-COG expression,
         /// DEM/SAR algorithms, or multi-scene mosaic).
-        render_tile, RenderOptions, render_tile
+        render_tile,
+        RenderOptions,
+        render_tile
     );
 
     /// Open a Zarr v2/v3 dataset and return its bounds, zoom range, dimensions, and time info.
@@ -572,16 +588,16 @@ mod browser_bindings {
         start_maybe_cancelable(
             None,
             feature_ops::zarr_op(
-            engine(),
-            url,
-            ZarrOp::Tile {
-                z,
-                x,
-                y,
-                options: ZarrOptions::Json(options_json),
-                rgba: false,
-                as_view: false,
-            },
+                engine(),
+                url,
+                ZarrOp::Tile {
+                    z,
+                    x,
+                    y,
+                    options: ZarrOptions::Json(options_json),
+                    rgba: false,
+                    as_view: false,
+                },
             ),
         )
     }
@@ -602,18 +618,24 @@ mod browser_bindings {
 
     wasm_tile_handle_exports!(
         /// Render a 256×256 PNG tile using a pre-compiled handle from [`compile_render_options`].
-        render_tile_with_handle, render_tile_with_handle_cancelable, render_tile_with_handle
+        render_tile_with_handle,
+        render_tile_with_handle_cancelable,
+        render_tile_with_handle
     );
 
     wasm_tile_json_export!(
         /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
-        render_tile_rgba, RenderOptions, render_tile_rgba
+        render_tile_rgba,
+        RenderOptions,
+        render_tile_rgba
     );
 
     wasm_tile_handle_exports!(
         /// Render a 256×256 uncompressed RGBA8 tile (`262,144` bytes) using a pre-compiled handle from
         /// [`compile_render_options`].
-        render_tile_rgba_with_handle, render_tile_rgba_with_handle_cancelable, render_tile_rgba_with_handle
+        render_tile_rgba_with_handle,
+        render_tile_rgba_with_handle_cancelable,
+        render_tile_rgba_with_handle
     );
 
     /// Render a horizontal `K×1` row strip (`min_x..=max_x` at row `y`, `K <= 8`) into one
@@ -675,7 +697,9 @@ mod browser_bindings {
                 .render_tile_handle_fmt(&url, z, x, y, handle, format.to_output_format())
                 .await
                 .map_err(to_js_error)?;
-            Ok(JsValue::from(WasmTileView::with_format(bytes, format, 256, 256)))
+            Ok(JsValue::from(WasmTileView::with_format(
+                bytes, format, 256, 256,
+            )))
         })
     }
 
@@ -709,7 +733,10 @@ mod browser_bindings {
         coords: &js_sys::Uint32Array,
         format: &str,
     ) -> Result<(Vec<[u32; 3]>, BatchTileFormat), WasmError> {
-        Ok((snapshot_js_tile_coords(coords)?, BatchTileFormat::parse(format)?))
+        Ok((
+            snapshot_js_tile_coords(coords)?,
+            BatchTileFormat::parse(format)?,
+        ))
     }
 
     /// Re-style a cached single-band `f32` tile plane into uncompressed RGBA8 (`plane.len() * 4`
@@ -780,16 +807,16 @@ mod browser_bindings {
         start_maybe_cancelable(
             None,
             feature_ops::zarr_op(
-            engine(),
-            url,
-            ZarrOp::Tile {
-                z,
-                x,
-                y,
-                options: ZarrOptions::Handle(handle),
-                rgba: false,
-                as_view: false,
-            },
+                engine(),
+                url,
+                ZarrOp::Tile {
+                    z,
+                    x,
+                    y,
+                    options: ZarrOptions::Handle(handle),
+                    rgba: false,
+                    as_view: false,
+                },
             ),
         )
     }
@@ -835,16 +862,16 @@ mod browser_bindings {
         start_maybe_cancelable(
             None,
             feature_ops::zarr_op(
-            engine(),
-            url,
-            ZarrOp::Tile {
-                z,
-                x,
-                y,
-                options: ZarrOptions::Json(options_json),
-                rgba: true,
-                as_view: false,
-            },
+                engine(),
+                url,
+                ZarrOp::Tile {
+                    z,
+                    x,
+                    y,
+                    options: ZarrOptions::Json(options_json),
+                    rgba: true,
+                    as_view: false,
+                },
             ),
         )
     }
@@ -863,16 +890,16 @@ mod browser_bindings {
         start_maybe_cancelable(
             None,
             feature_ops::zarr_op(
-            engine(),
-            url,
-            ZarrOp::Tile {
-                z,
-                x,
-                y,
-                options: ZarrOptions::Handle(handle),
-                rgba: true,
-                as_view: false,
-            },
+                engine(),
+                url,
+                ZarrOp::Tile {
+                    z,
+                    x,
+                    y,
+                    options: ZarrOptions::Handle(handle),
+                    rgba: true,
+                    as_view: false,
+                },
             ),
         )
     }
@@ -1039,7 +1066,10 @@ mod browser_bindings {
         on_progress: Option<js_sys::Function>,
     ) -> js_sys::Promise {
         let fut = feature_ops::export_op(engine(), ExportOp::Crop(url, request_json, on_progress));
-        start_cancelable_js(request_id, Box::pin(async move { fut.await.map(Into::into) }))
+        start_cancelable_js(
+            request_id,
+            Box::pin(async move { fut.await.map(Into::into) }),
+        )
     }
 
     /// Encode an already-computed in-browser raster buffer (CHW little-endian bytes from a
@@ -1052,9 +1082,8 @@ mod browser_bindings {
         mask: Option<Vec<u8>>,
         spec_json: String,
     ) -> Result<js_sys::Uint8Array, JsValue> {
-        let spec: EncodeCogSpec = serde_json::from_str(&spec_json).map_err(|e| {
-            to_js_error(WasmError::bad_request(format!("invalid spec_json: {e}")))
-        })?;
+        let spec: EncodeCogSpec = serde_json::from_str(&spec_json)
+            .map_err(|e| to_js_error(WasmError::bad_request(format!("invalid spec_json: {e}"))))?;
         let bytes = encode_cog_buffer(data, mask.as_deref(), &spec).map_err(to_js_error)?;
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
@@ -1173,30 +1202,30 @@ mod browser_bindings {
 #[cfg(target_arch = "wasm32")]
 pub use browser_bindings::{
     WasmCacheStatsJs, block_cache_bytes, cache_stats, cancel_render, clear_caches,
-    colorize_f32_tile_png, colorize_f32_tile_rgba, compile_render_options,
-    drop_render_options, open_cog, register_local_cog, register_local_file, render_tile,
+    colorize_f32_tile_png, colorize_f32_tile_rgba, compile_render_options, drop_render_options,
+    open_cog, register_local_cog, register_local_file, render_tile,
     render_tile_f32_with_handle_cancelable, render_tile_rgba, render_tile_rgba_with_handle,
     render_tile_rgba_with_handle_cancelable, render_tile_strip_rgba_with_handle_cancelable,
     render_tile_view_with_handle, render_tile_with_handle, render_tile_with_handle_cancelable,
-    render_tiles_batch_with_handle, set_block_cache_bytes,
-    set_cog_latest_ttl_ms, set_compressed_range_cache_bytes, set_fetch, set_range_coalescer_config,
+    render_tiles_batch_with_handle, set_block_cache_bytes, set_cog_latest_ttl_ms,
+    set_compressed_range_cache_bytes, set_fetch, set_range_coalescer_config,
     set_range_coalescer_streaming, unregister_local,
 };
 #[cfg(all(target_arch = "wasm32", feature = "zarr"))]
 pub use browser_bindings::{
-    compile_zarr_options, drop_zarr_options, open_zarr, render_zarr_tile,
-    render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle,
-    render_zarr_tile_rgba_with_handle_cancelable, render_zarr_tile_view_with_handle,
-    render_zarr_tile_with_handle, render_zarr_tile_with_handle_cancelable,
-    render_zarr_tiles_batch_with_handle, set_zarr_latest_ttl_ms,
+    compile_zarr_options, drop_zarr_options, open_zarr, render_zarr_tile, render_zarr_tile_rgba,
+    render_zarr_tile_rgba_with_handle, render_zarr_tile_rgba_with_handle_cancelable,
+    render_zarr_tile_view_with_handle, render_zarr_tile_with_handle,
+    render_zarr_tile_with_handle_cancelable, render_zarr_tiles_batch_with_handle,
+    set_zarr_latest_ttl_ms,
 };
 #[cfg(all(target_arch = "wasm32", feature = "export-cog"))]
 pub use browser_bindings::{encode_cog, export_cog, export_cog_cancelable};
 
-#[cfg(all(target_arch = "wasm32", feature = "zonal"))]
-pub use browser_bindings::zonal_stats_cog;
 #[cfg(all(target_arch = "wasm32", feature = "parquet"))]
 pub use browser_bindings::query_geoparquet_catalog;
+#[cfg(all(target_arch = "wasm32", feature = "zonal"))]
+pub use browser_bindings::zonal_stats_cog;
 
 #[cfg(test)]
 mod cancel_registry_tests;

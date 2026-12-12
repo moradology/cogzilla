@@ -31,7 +31,7 @@ fn make_uncompressed_cog(
     scales: Vec<f32>,
     offsets: Vec<f32>,
 ) -> OpenedCog {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(256, 256)
         .bands(samples_per_pixel)
         .planar(planar_config)
@@ -47,7 +47,7 @@ fn make_uncompressed_cog(
 
 #[test]
 fn band_scale_offset_handles_valid_zero_and_out_of_range_bands() {
-    let tile = TileCoord { z: 4, x: 5, y: 6 };
+    let tile = TileCoord::new(4, 5, 6);
     let cog = make_uncompressed_cog(
         "mem://scales.tif",
         tile,
@@ -72,7 +72,7 @@ fn band_scale_offset_handles_valid_zero_and_out_of_range_bands() {
 #[cfg(feature = "expr-vm")]
 #[test]
 fn terrain_blocks_chunky_planar_and_compute_math_with_and_without_unscale() {
-    let tile = TileCoord { z: 4, x: 5, y: 6 };
+    let tile = TileCoord::new(4, 5, 6);
     let cog = make_uncompressed_cog(
         "mem://math.tif",
         tile,
@@ -132,7 +132,7 @@ fn terrain_blocks_chunky_planar_and_compute_math_with_and_without_unscale() {
 #[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn read_terrain_blocks_validates_band_bounds_and_reads_chunky_and_planar() {
-    let tile = TileCoord { z: 4, x: 5, y: 6 };
+    let tile = TileCoord::new(4, 5, 6);
     let px_count = 256 * 256;
 
     // Chunky 2-band uncompressed tile: band 1 = 10, band 2 = 20
@@ -208,8 +208,8 @@ async fn read_terrain_blocks_validates_band_bounds_and_reads_chunky_and_planar()
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch() {
-    let tile = TileCoord { z: 6, x: 10, y: 20 };
-    let oob_tile = TileCoord { z: 6, x: 40, y: 40 };
+    let tile = TileCoord::new(6, 10, 20);
+    let oob_tile = TileCoord::new(6, 40, 40);
     let px_count = 256 * 256;
 
     // RGBA COG with intermediate translucency (alpha = 128)

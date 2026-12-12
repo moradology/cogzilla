@@ -125,7 +125,7 @@ async fn derived_ndvi_expression_exports_float32_cog_with_expected_pixels() {
         reader.cog.index.nodata_f64, None,
         "derived NDVI must not inherit source nodata=0"
     );
-    let gb = GeoBox::from_bbox([-122.5, 47.5, -122.1, 47.7], CrsModel::Geographic, 16, 16).unwrap();
+    let gb = GeoBox::from_bbox([-122.5, 47.5, -122.1, 47.7], CrsModel::WGS84, 16, 16).unwrap();
     let buf = reader
         .read(
             &gb,

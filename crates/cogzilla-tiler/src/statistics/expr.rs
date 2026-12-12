@@ -89,7 +89,7 @@ pub(super) struct ExprStatsParams<'a> {
     pub(super) tile_ys: &'a Option<Vec<Vec<usize>>>,
     pub(super) denom_pixels: usize,
     pub(super) opts: &'a StatsOptions,
-    pub(super) exprs: &'a [(String, cogzilla_kernel::ExprProgram)],
+    pub(super) exprs: &'a [(String, crate::ExprProgram)],
     pub(super) gpu: Option<&'a crate::gpu::GpuBackend>,
 }
 
@@ -200,7 +200,7 @@ pub(super) fn compute_expression_statistics_cpu(
                         opts,
                         HistDtype::for_expression(
                             expr_str,
-                            HistDtype::for_sample_type(ifd.sample_type, unscale),
+                            cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale),
                         ),
                         None,
                     )?,
@@ -368,10 +368,10 @@ pub(super) fn compute_expression_statistics_cpu(
     let mut out = serde_json::Map::new();
     for (i, ((expr_str, _), vals)) in exprs.iter().zip(accs).enumerate() {
         let dtype = opts.hist_dtype.unwrap_or_else(|| {
-            HistDtype::for_expression(expr_str, HistDtype::for_sample_type(ifd.sample_type, unscale))
+            HistDtype::for_expression(expr_str, cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale))
         });
         let val = super::cpu::finalize_acc_with_optional_gpu(
-            BandStatsAcc::Floats(vals),
+            BandStatsAcc::from_f32_values(vals),
             gpu,
             dtype,
             &BandStatsFinalize {

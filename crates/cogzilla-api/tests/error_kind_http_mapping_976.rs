@@ -23,7 +23,7 @@ use cogzilla_catalog::CatalogError;
 use cogzilla_tiler::CodecError;
 use cogzilla_io::{CogStore, ErrorKind as IoErrorKind, IoError, UrlAllowlist};
 use cogzilla_tiler::pmtiles::{Compression as PmTilesCompression, ErrorKind as PmTilesErrorKind, PmTilesError};
-use cogzilla_tiler::ProjError;
+use cogzilla_tiler::CrsError;
 use cogzilla_tiler::SampleType;
 use cogzilla_tiff::TiffError;
 use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
@@ -613,13 +613,12 @@ fn error_kind_alignment_matrix_across_crates() {
         ErrorKind::InvalidInput
     );
     assert_eq!(CatalogError::InvalidCql2("bad filter".into()).kind(), ErrorKind::InvalidInput);
-    assert_eq!(ZonalError::SingularTransform.kind(), ErrorKind::InvalidInput);
+    assert_eq!(cogzilla_zonal::ZonalErrorExt::error_kind(&ZonalError::SingularTransform), ErrorKind::InvalidInput);
     assert_eq!(
-        ZonalError::UnsupportedGeometry {
+        cogzilla_zonal::ZonalErrorExt::error_kind(&ZonalError::UnsupportedGeometry {
             kind: "Point",
             mode: "FractionalCoverage",
-        }
-        .kind(),
+        }),
         ErrorKind::InvalidInput
     );
     assert_eq!(TmsError::InvalidGeoBox("degenerate".into()).kind(), ErrorKind::InvalidInput);
@@ -703,12 +702,7 @@ fn error_kind_alignment_matrix_across_crates() {
     assert_eq!(
         TmsError::UnsupportedCrs {
             epsg: 9999,
-            source: ProjError::UnsupportedCrs {
-                reason: "unsupported".into(),
-                projected: Some(9999),
-                geographic: None,
-                coord_trans: None,
-            },
+            source: CrsError::Unsupported { reason: "unsupported".into() },
         }
         .kind(),
         ErrorKind::Unsupported
@@ -743,11 +737,10 @@ fn error_kind_alignment_matrix_across_crates() {
         ErrorKind::LimitExceeded
     );
     assert_eq!(
-        ZonalError::AllocationLimitExceeded {
+        cogzilla_zonal::ZonalErrorExt::error_kind(&ZonalError::AllocationLimitExceeded {
             requested_bytes: 2048,
             max_bytes: 1024,
-        }
-        .kind(),
+        }),
         ErrorKind::LimitExceeded
     );
     assert_eq!(

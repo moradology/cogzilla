@@ -91,10 +91,10 @@ async fn cog_bounds_and_info_return_exact_native_bounds_for_native_crs() {
         // 4. /cog/bounds?crs=EPSG:{other_epsg} transforms native footprint directly.
         let b_other =
             get_json(&engine, &format!("/cog/bounds?url={url}&crs=EPSG:{other_epsg}")).await;
-        let native_crs = CrsModel::from_epsg(epsg).unwrap();
-        let other_crs = CrsModel::from_epsg(other_epsg).unwrap();
+        let native_crs = CrsModel::from_epsg(u32::from(epsg)).unwrap();
+        let other_crs = CrsModel::from_epsg(u32::from(other_epsg)).unwrap();
         let got_other = json_bounds(&b_other["bounds"]);
-        let want_other = native_crs.transform_bbox(&other_crs, native_bounds).unwrap();
+        let want_other = native_crs.transformer_to(&other_crs).bounds(cogzilla_proj::Bounds::from_array(native_bounds)).ok().map(cogzilla_proj::Bounds::to_array).unwrap();
         for (g, w) in got_other.iter().zip(&want_other) {
             assert!(
                 (g - w).abs() <= 1e-9,

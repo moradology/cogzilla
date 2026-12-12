@@ -1,6 +1,7 @@
 //! Vector label burning (`burn_zones`), zonal statistics (`zonal_stats`),
 //! and Arrow C Stream [`PyTable`] (zero `unsafe`).
 
+use cogzilla_tiler::PolygonMaskCrsExt;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -61,12 +62,11 @@ fn resolve_batch_srid(
     }
     match batch_srid {
         Some(srid) => {
-            let crs = CrsModel::from_crs(&cogzilla_tiler::Crs::Epsg(srid)).map_err(|e| {
-                    PyValueError::new_err(format!(
-                        "unsupported EWKB SRID {srid} in {source_label}: {e} (specify source_crs)"
-                    ))
-                },
-            )?;
+            let crs = CrsModel::from_epsg(srid).map_err(|e| {
+                PyValueError::new_err(format!(
+                    "unsupported EWKB SRID {srid} in {source_label}: {e} (specify source_crs)"
+                ))
+            })?;
             Ok(Some(crs))
         }
         None => Ok(None),
@@ -199,7 +199,7 @@ pub fn burn_zones(
 
     let src_crs = explicit_crs
         .or(detected_crs)
-        .unwrap_or(CrsModel::Geographic);
+        .unwrap_or(CrsModel::WGS84);
     let gbox = geobox.inner.clone();
     let mode_lower = mode.to_ascii_lowercase();
     let attr_owned = attribute.clone();
@@ -353,11 +353,8 @@ async fn eval_zone_features<R: DatasetReader>(
         let feat_crs = if crs.is_none()
             && let Some(srid) = feat.srid.filter(|&s| s > 0 && s != 4326)
         {
-            let code = u16::try_from(srid).map_err(|_| {
-                cogzilla_tiler::TilerError::BadRequest(format!("unsupported EWKB SRID {srid}"))
-            })?;
             Some(
-                CrsModel::from_epsg(code)
+                CrsModel::from_epsg(srid)
                     .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?,
             )
         } else {

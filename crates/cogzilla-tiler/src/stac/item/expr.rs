@@ -460,8 +460,8 @@ pub fn classify_footprint_mode_and_validate(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let prog = cogzilla_kernel::ExprProgram::compile(part).map_err(TilerError::BadRequest)?;
-        if prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where) {
+        let prog = crate::ExprProgram::compile(part).map_err(TilerError::BadRequest)?;
+        if prog.ops().contains(&cogzilla_kernel::expr_vm::Op::Where) {
             uses_where = true;
         }
     }

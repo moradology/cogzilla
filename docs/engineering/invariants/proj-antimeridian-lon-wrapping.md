@@ -3,19 +3,18 @@ title: Longitude domain wrapping and half-cell antimeridian clamping
 kind: invariant
 crates:
   - cogzilla-proj
+  - cogzilla-catalog
 paths:
-  - crates/cogzilla-proj/src/crs.rs
-  - crates/cogzilla-proj/src/crs
+  - crates/cogzilla-catalog/src/geoparquet/query.rs
+  - crates/cogzilla-proj/src/lib.rs
 enforced_by:
-  - crates/cogzilla-proj/src/crs/tests.rs::lon_domain_matches_between_pixel_to_crs_and_crs_to_pixel
-  - crates/cogzilla-proj/src/crs/tests.rs::geographic_0_360_wraps_western_hemisphere
-  - crates/cogzilla-proj/src/crs/tests.rs::west_antimeridian_neg190_geographic_raster_wraps_eastern_hemisphere_tiles
-  - crates/cogzilla-proj/src/crs/tests.rs::shifted_global_grid_wraps_to_native_column
+  - crates/cogzilla-catalog/src/geoparquet/query/tests.rs::geographic_pruning_corrects_only_world_edge_roundoff
+  - crates/cogzilla-server/tests/mosaic_stac_suite/geoparquet_mosaic_e2e.rs::partitioned_mosaic_full_route_parity_multi_asset_and_cql2_e2e
 ---
 
 # Longitude domain wrapping and half-cell antimeridian clamping
 
-Tile, bbox, point, Zarr, and statistics paths all rely on `LonDomain` in [crates/cogzilla-proj/src/crs.rs](../../../crates/cogzilla-proj/src/crs.rs) to map queries onto geographic rasters spanning `[-180, 180]`, `[0, 360]`, or shifted domains.
+Tile, bbox, point, Zarr, and statistics paths all rely on `LonDomain` (re-exported via [crates/cogzilla-proj/src/lib.rs](../../../crates/cogzilla-proj/src/lib.rs) from the external `pure-proj` crate, where the unit tests live) to map queries onto geographic rasters spanning `[-180, 180]`, `[0, 360]`, or shifted domains.
 
 ## Invariants
 
@@ -24,8 +23,14 @@ Tile, bbox, point, Zarr, and statistics paths all rely on `LonDomain` in [crates
 3. **Only geographic and rotated-pole CRSs have a longitude domain:** Projected CRSs must return `LonDomain::NONE`; wrapping projected meter coordinates by `360` is always invalid.
 4. **Wrap only out-of-range longitudes:** On `[0, 360]` or `[-360, 0]` rasters, coordinates already inside the native grid extent (for example `[min_lon, 0)` on a shifted grid) must stay in their native column without wrapping.
 
+## GeoParquet partition pruning
+
+Inverse Web Mercator can put a world-edge tile one representable step outside
+±180°. After validating a query, the catalog restores that endpoint before
+cache lookup and pruning. Preserve larger excursions so the reader can fall
+back to conservative selection. Keep partition and row group queries on the
+same bounds.
+
 ## Verify
 
-```bash
-RUST_MIN_STACK=8388608 cargo test -p cogzilla-proj --locked --lib crs::tests
-```
+Enforced by `pure-proj` unit tests (`lon_domain_matches_between_pixel_to_crs_and_crs_to_pixel`, `geographic_0_360_wraps_western_hemisphere`, `west_antimeridian_neg190_geographic_raster_wraps_eastern_hemisphere_tiles`, `shifted_global_grid_wraps_to_native_column`).

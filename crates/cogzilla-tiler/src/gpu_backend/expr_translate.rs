@@ -6,7 +6,8 @@ use cogzilla_gpu::{
     CoalescedJob, CoalescedOutput, GpuInstr, GpuOp, GpuPixelOutput, pack_rgb_lut,
 };
 use cogzilla_kernel::expr_vm::{GPU_MAX_BANDS, GPU_MAX_OPS, Op};
-use cogzilla_kernel::{BandSource, ExprProgram, ResampleMode, SpectralExpr};
+use cogzilla_kernel::{BandSource, ResampleMode, SpectralExpr};
+use crate::ExprProgram;
 
 use super::*;
 
@@ -33,8 +34,8 @@ impl GpuBackend {
             let ins = match op {
                 Op::PushConst(v) => GpuInstr::push_const(v),
                 Op::LoadBand(slot) => GpuInstr::load_band(slot as u32),
-                Op::ModPow2(c) => GpuInstr::op_f32(opcode, c),
-                Op::In(n) => GpuInstr::op_u32(opcode, n as u32),
+                Op::ModPow2(c) => GpuInstr::op_f32(opcode, c.get()),
+                Op::In(n) => GpuInstr::op_u32(opcode, u32::from(n.get())),
                 Op::IsFinite
                 | Op::IsNan
                 | Op::IsInf
@@ -65,7 +66,7 @@ impl GpuBackend {
             if halo > 0 {
                 Err(GpuExprFallback::SpatialHalo { halo_pixels: halo })
             } else {
-                Self::compile_ops_to_gpu(&prog.ops)
+                Self::compile_ops_to_gpu(prog.ops())
             }
         };
         if let Err(reason) = res {

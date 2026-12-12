@@ -63,15 +63,15 @@ pub fn apply_batch_expression(
     };
     let n_bands = matrix.band_names.len();
     let expanded = expand_batch_spectral_presets(expr, n_bands)?;
-    let prog = PointProgram::parse(&expanded, n_bands).map_err(TilerError::BadRequest)?;
-    let out_len = prog.len();
-    let descs = prog.describe(&matrix.band_descriptions);
+    let prog = PointProgram::parse(&expanded, n_bands).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+    let out_len = prog.outputs().len();
+    let descs = crate::shims::point_describe(&prog, &matrix.band_descriptions);
     let names: Vec<String> = (1..=out_len).map(|i| format!("b{i}")).collect();
     let mut rows = Vec::with_capacity(matrix.rows.len());
     for row in &matrix.rows {
         let mut out_row = Vec::with_capacity(out_len);
         for part in 0..out_len {
-            out_row.push(prog.eval(part, row));
+            out_row.push(crate::shims::point_eval(&prog, part, row));
         }
         rows.push(out_row);
     }

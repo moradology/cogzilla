@@ -101,7 +101,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let rgba = match plan.color_formula.as_ref() {
                 Some(cf) => {
                     buf.extend_from_slice(&raw);
-                    cf.apply_buffer_in_place(&mut buf, 4);
+                    cf.apply_rgba(buf.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
                     &buf[..]
                 }
                 None => &raw[..],

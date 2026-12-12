@@ -3,7 +3,7 @@ use cogzilla_tiler::{Affine2D, BandMeta, CrsModel, GeoBox, RasterMask};
 
 fn make_u16_buf(val: u16) -> (Arc<RasterBuffer>, *const c_void) {
     let geobox = GeoBox::new(
-        CrsModel::Geographic,
+        CrsModel::WGS84,
         Affine2D {
             a: 1.0,
             b: 0.0,

@@ -364,8 +364,9 @@ pub async fn eval_single_epoch_spatial_alg_stats_native<S: CogBlockStore>(
     let cogs: Option<Vec<Arc<OpenedCog>>> = all_cog
         .then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect());
     let default_ortho = OrthoOptions::default();
+    let wgs84 = CrsModel::WGS84;
     let req = crate::stac::server_ops::raw_f32_stats_render_req(
-        bbox, &CrsModel::Geographic, true, (out_w, out_h), None,
+        bbox, &wgs84, true, (out_w, out_h), None,
         bands, resample, nodata, unscale, &default_ortho,
     );
     crate::stac::server_ops::eval_spatial_alg_stats_core(

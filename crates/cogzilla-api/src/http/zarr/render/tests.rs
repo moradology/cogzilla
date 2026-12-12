@@ -90,7 +90,7 @@ async fn try_build_zarr_render_plan_selects_expected_styles_and_filters_formats_
     let plan_sr = try_build_zarr_render_plan(&reader, &q_sr, &spec_sr, OutputFormat::Png, 3857).unwrap();
     match plan_sr.style {
         RenderStyle::Dem { colormap, .. } => {
-            assert_eq!(colormap, ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis));
+            assert_eq!(colormap, "terrain".parse::<ColormapName>().unwrap_or(ColormapName::Viridis));
         }
         other => panic!("expected Dem style for shaded_relief, got {other:?}"),
     }
@@ -123,7 +123,7 @@ async fn try_build_zarr_render_plan_selects_expected_styles_and_filters_formats_
     match plan_phase.style {
         RenderStyle::Complex { mode, colormap, .. } => {
             assert_eq!(mode, ComplexMode::Phase);
-            assert_eq!(colormap, ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis));
+            assert_eq!(colormap, "twilight".parse::<ColormapName>().unwrap_or(ColormapName::Viridis));
         }
         other => panic!("expected Complex style, got {other:?}"),
     }
@@ -277,7 +277,7 @@ async fn render_zarr_raw_f32_and_handlers_work_end_to_end_on_local_store() {
     let spec_vec = zarr_render_spec_from_query(&q_vec).unwrap();
     let err_vec = reader
         .render_raw_f32(
-            &CrsModel::Geographic,
+            &CrsModel::WGS84,
             [0.0, 0.0, 4.0, 4.0],
             4326,
             4,

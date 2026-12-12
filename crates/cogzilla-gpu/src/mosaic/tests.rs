@@ -41,8 +41,7 @@ fn cpu_select(planes: &[Vec<f32>], idx: usize, method: GpuPixelSelection) -> f32
         }
         GpuPixelSelection::Stdev => {
             let mean = vals.iter().sum::<f32>() / vals.len() as f32;
-            let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>()
-                / vals.len() as f32;
+            let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / vals.len() as f32;
             var.sqrt()
         }
         GpuPixelSelection::Count => vals.len() as f32,
@@ -169,7 +168,9 @@ fn gpu_mosaic_all_seven_pixel_selection_methods_match_cpu() {
 
 #[test]
 fn gpu_mosaic_batched_bands_and_fused_jpeg_match_reference() {
-    let Some(ctx) = crate::context::test_gpu_context("gpu_mosaic_batched_bands_and_fused_jpeg_match_reference") else {
+    let Some(ctx) =
+        crate::context::test_gpu_context("gpu_mosaic_batched_bands_and_fused_jpeg_match_reference")
+    else {
         return;
     };
     let mut comp = GpuMosaicCompositor::new(&ctx);
@@ -223,8 +224,7 @@ fn gpu_mosaic_batched_bands_and_fused_jpeg_match_reference() {
             unreachable!();
         };
         assert_eq!(direct_batched.len(), 3);
-        for (b_idx, (band_refs, got_direct)) in
-            direct_bands.iter().zip(&direct_batched).enumerate()
+        for (b_idx, (band_refs, got_direct)) in direct_bands.iter().zip(&direct_batched).enumerate()
         {
             let MosaicCompositeResult::F32(single) = comp
                 .composite(
@@ -309,7 +309,9 @@ fn gpu_mosaic_batched_bands_and_fused_jpeg_match_reference() {
 
 #[test]
 fn gpu_mosaic_rgb_rgba8_and_fused_jpeg_match_cpu() {
-    let Some(ctx) = crate::context::test_gpu_context("gpu_mosaic_rgb_rgba8_and_fused_jpeg_match_cpu") else {
+    let Some(ctx) =
+        crate::context::test_gpu_context("gpu_mosaic_rgb_rgba8_and_fused_jpeg_match_cpu")
+    else {
         return;
     };
     let mut comp = GpuMosaicCompositor::new(&ctx);
@@ -427,7 +429,9 @@ fn gpu_mosaic_rgb_rgba8_and_fused_jpeg_match_cpu() {
 
 #[test]
 fn gpu_mosaic_medoid_multiband_and_rgb_preserve_scene_tuples_and_match_cpu() {
-    let Some(ctx) = crate::context::test_gpu_context("gpu_mosaic_medoid_multiband_and_rgb_preserve_scene_tuples_and_match_cpu") else {
+    let Some(ctx) = crate::context::test_gpu_context(
+        "gpu_mosaic_medoid_multiband_and_rgb_preserve_scene_tuples_and_match_cpu",
+    ) else {
         return;
     };
     let mut comp = GpuMosaicCompositor::new(&ctx);
@@ -509,7 +513,12 @@ fn gpu_mosaic_medoid_multiband_and_rgb_preserve_scene_tuples_and_match_cpu() {
     }
     // Pixel 1 tie between scene 2 and 4 must select earliest scene 2 exactly.
     assert_eq!(
-        [gpu_bands[0][1], gpu_bands[1][1], gpu_bands[2][1], gpu_bands[3][1]],
+        [
+            gpu_bands[0][1],
+            gpu_bands[1][1],
+            gpu_bands[2][1],
+            gpu_bands[3][1]
+        ],
         [100.0, 200.0, 50.0, 300.0]
     );
 
@@ -1028,7 +1037,10 @@ fn from_selection_mapping_covers_all_wire_codes_and_excludes_lastband() {
             "Selection::gpu_capable must agree with GpuPixelSelection::from_selection for {sel:?}"
         );
     }
-    let gpu_mapped: Vec<GpuPixelSelection> = all_api.iter().filter_map(|m| GpuPixelSelection::from_selection(*m)).collect();
+    let gpu_mapped: Vec<GpuPixelSelection> = all_api
+        .iter()
+        .filter_map(|m| GpuPixelSelection::from_selection(*m))
+        .collect();
     assert_eq!(
         gpu_mapped.as_slice(),
         &GpuPixelSelection::ALL,
@@ -1038,9 +1050,18 @@ fn from_selection_mapping_covers_all_wire_codes_and_excludes_lastband() {
     assert!(GpuPixelSelection::from_selection(Selection::LastBandHigh).is_none());
     assert!(GpuPixelSelection::from_selection(Selection::QualityHigh).is_none());
     assert!(GpuPixelSelection::from_selection(Selection::QualityLow).is_none());
-    assert_eq!(GpuPixelSelection::from_selection(Selection::Percentile(20)), Some(GpuPixelSelection::Percentile(20)));
-    assert_eq!(GpuPixelSelection::from_selection(Selection::Iqr), Some(GpuPixelSelection::Iqr));
-    assert_eq!(GpuPixelSelection::from_selection(Selection::Medoid), Some(GpuPixelSelection::Medoid));
+    assert_eq!(
+        GpuPixelSelection::from_selection(Selection::Percentile(20)),
+        Some(GpuPixelSelection::Percentile(20))
+    );
+    assert_eq!(
+        GpuPixelSelection::from_selection(Selection::Iqr),
+        Some(GpuPixelSelection::Iqr)
+    );
+    assert_eq!(
+        GpuPixelSelection::from_selection(Selection::Medoid),
+        Some(GpuPixelSelection::Medoid)
+    );
 }
 
 #[test]
@@ -1055,4 +1076,3 @@ fn gpu_pixel_selection_quantiles() {
     assert_eq!(GpuPixelSelection::Iqr.quantile(), 0.0);
     assert_eq!(GpuPixelSelection::Medoid.quantile(), 0.0);
 }
-

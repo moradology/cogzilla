@@ -1,7 +1,8 @@
 use super::*;
 #[test]
 fn gpu_jpeg_encodes_valid_jfif_with_high_psnr() {
-    let Some(ctx) = crate::context::test_gpu_context("gpu_jpeg_encodes_valid_jfif_with_high_psnr") else {
+    let Some(ctx) = crate::context::test_gpu_context("gpu_jpeg_encodes_valid_jfif_with_high_psnr")
+    else {
         return;
     };
     let mut enc = GpuJpegEncoder::new(&ctx);
@@ -22,7 +23,10 @@ fn gpu_jpeg_encodes_valid_jfif_with_high_psnr() {
             }
         }
         let jpg = enc.encode_rgba8(&rgba, w, h, q).expect("gpu jpeg encode");
-        assert!(jpg.starts_with(&[0xff, 0xd8, 0xff, 0xe0]), "missing JFIF SOI/APP0");
+        assert!(
+            jpg.starts_with(&[0xff, 0xd8, 0xff, 0xe0]),
+            "missing JFIF SOI/APP0"
+        );
         assert!(jpg.ends_with(&[0xff, 0xd9]), "missing EOI");
 
         // Decode with zune-jpeg and verify PSNR against alpha-stripped RGB.
@@ -38,7 +42,11 @@ fn gpu_jpeg_encodes_valid_jfif_with_high_psnr() {
             let (er, eg, eb) = if a == 0 {
                 (0.0, 0.0, 0.0)
             } else {
-                (rgba[i * 4] as f64, rgba[i * 4 + 1] as f64, rgba[i * 4 + 2] as f64)
+                (
+                    rgba[i * 4] as f64,
+                    rgba[i * 4 + 1] as f64,
+                    rgba[i * 4 + 2] as f64,
+                )
             };
             let dr = decoded[i * 3] as f64 - er;
             let dg = decoded[i * 3 + 1] as f64 - eg;
@@ -47,7 +55,10 @@ fn gpu_jpeg_encodes_valid_jfif_with_high_psnr() {
         }
         mse /= w as f64 * h as f64 * 3.0;
         let psnr = 10.0 * (255.0 * 255.0 / mse.max(1e-9)).log10();
-        eprintln!("GPU JPEG {w}x{h} Q={q}: {} bytes, PSNR={psnr:.2} dB", jpg.len());
+        eprintln!(
+            "GPU JPEG {w}x{h} Q={q}: {} bytes, PSNR={psnr:.2} dB",
+            jpg.len()
+        );
         assert!(psnr > 35.0, "PSNR too low for {w}x{h} Q={q}: {psnr:.2} dB");
     }
 }
@@ -86,10 +97,22 @@ fn scale_qtable_quality_1_saturates_all_standard_entries_to_255() {
 #[test]
 fn scale_qtable_clamps_out_of_range_qualities() {
     assert_eq!(scale_qtable(&STD_LUMA_Q, 0), scale_qtable(&STD_LUMA_Q, 1));
-    assert_eq!(scale_qtable(&STD_LUMA_Q, 101), scale_qtable(&STD_LUMA_Q, 100));
-    assert_eq!(scale_qtable(&STD_LUMA_Q, 255), scale_qtable(&STD_LUMA_Q, 100));
-    assert_eq!(scale_qtable(&STD_CHROMA_Q, 0), scale_qtable(&STD_CHROMA_Q, 1));
-    assert_eq!(scale_qtable(&STD_CHROMA_Q, 200), scale_qtable(&STD_CHROMA_Q, 100));
+    assert_eq!(
+        scale_qtable(&STD_LUMA_Q, 101),
+        scale_qtable(&STD_LUMA_Q, 100)
+    );
+    assert_eq!(
+        scale_qtable(&STD_LUMA_Q, 255),
+        scale_qtable(&STD_LUMA_Q, 100)
+    );
+    assert_eq!(
+        scale_qtable(&STD_CHROMA_Q, 0),
+        scale_qtable(&STD_CHROMA_Q, 1)
+    );
+    assert_eq!(
+        scale_qtable(&STD_CHROMA_Q, 200),
+        scale_qtable(&STD_CHROMA_Q, 100)
+    );
 }
 
 #[test]
@@ -153,7 +176,10 @@ fn huff_table_build_assigns_prefix_free_codes_matching_annex_k_lengths() {
         let mut kraft_num = 0u32;
         for &sym in vals {
             let l = tbl.len[sym as usize];
-            assert!((1..=16).contains(&l), "symbol 0x{sym:02x} has invalid length {l}");
+            assert!(
+                (1..=16).contains(&l),
+                "symbol 0x{sym:02x} has invalid length {l}"
+            );
             len_counts[(l - 1) as usize] += 1;
             kraft_num += 1u32 << (16 - l);
             // JPEG reserves the all-1s codeword of each length so no valid code is all 1s.
@@ -161,7 +187,10 @@ fn huff_table_build_assigns_prefix_free_codes_matching_annex_k_lengths() {
             assert_ne!(tbl.code[sym as usize] as u32, all_ones);
         }
         assert_eq!(&len_counts, bits);
-        assert!(kraft_num < (1u32 << 16), "Kraft inequality violated: {kraft_num}");
+        assert!(
+            kraft_num < (1u32 << 16),
+            "Kraft inequality violated: {kraft_num}"
+        );
     }
 }
 
@@ -190,7 +219,11 @@ fn bit_size_and_code_negative_values_are_ones_complement_of_positive() {
         let (pb, pc) = bit_size_and_code(v);
         let (nb, nc) = bit_size_and_code(-v);
         assert_eq!(pb, nb);
-        assert_eq!(pc ^ nc, (1u32 << pb) - 1, "ones-complement mismatch for {v}");
+        assert_eq!(
+            pc ^ nc,
+            (1u32 << pb) - 1,
+            "ones-complement mismatch for {v}"
+        );
     }
 }
 
@@ -224,7 +257,10 @@ fn bit_writer_flush_align_pads_with_ones_and_stuffs_resulting_0xff() {
 /// Walk JPEG marker segments from SOI through SOS and return `(marker_byte, payload_slice)` pairs.
 fn parse_header_markers(jpg: &[u8]) -> Vec<(u8, &[u8])> {
     let mut markers = Vec::new();
-    assert!(jpg.len() >= 2 && jpg[0] == 0xff && jpg[1] == 0xd8, "missing SOI");
+    assert!(
+        jpg.len() >= 2 && jpg[0] == 0xff && jpg[1] == 0xd8,
+        "missing SOI"
+    );
     markers.push((0xd8, &[][..]));
     let mut pos = 2usize;
     while pos + 1 < jpg.len() {
@@ -285,7 +321,10 @@ fn write_jfif_headers_emits_dri_marker_when_restart_interval_nonzero() {
     write_jfif_headers(&mut buf, 64, 64, &q_y, &q_c, 1024);
 
     let markers = parse_header_markers(&buf);
-    let dri = markers.iter().find(|&&(m, _)| m == 0xdd).expect("missing DRI marker");
+    let dri = markers
+        .iter()
+        .find(|&&(m, _)| m == 0xdd)
+        .expect("missing DRI marker");
     assert_eq!(dri.1, &1024u16.to_be_bytes());
 }
 
@@ -294,7 +333,10 @@ fn huffman_encode_coeffs_rejects_invalid_dimensions() {
     for (w, h) in [(65_500, 1), (65_501, 1), (1, 65_500), (1, 65_501)] {
         let pixels = vec![0; (w * h) as usize];
         let cpu = cogzilla_kernel::jpeg_fast::try_encode_jpeg_gray(w, h, &pixels, 85);
-        assert_eq!(jpeg_dimensions_supported(w as usize, h as usize), cpu.is_ok());
+        assert_eq!(
+            jpeg_dimensions_supported(w as usize, h as usize),
+            cpu.is_ok()
+        );
     }
     let dummy = vec![0u8; 384 * 2];
     assert!(huffman_encode_coeffs(&dummy, 0, 16, 85).is_empty());
@@ -322,11 +364,16 @@ fn huffman_encode_coeffs_all_zero_mcu_roundtrips_to_neutral_gray() {
     assert!(jpg.ends_with(&[0xff, 0xd9]));
 
     let mut dec = zune_jpeg::JpegDecoder::new(&jpg);
-    let rgb = dec.decode().expect("zune-jpeg decode of zero-coeff 16x16 JFIF");
+    let rgb = dec
+        .decode()
+        .expect("zune-jpeg decode of zero-coeff 16x16 JFIF");
     let info = dec.info().expect("jpeg info");
     assert_eq!((info.width, info.height), (16, 16));
     assert_eq!(rgb.len(), 16 * 16 * 3);
-    assert!(rgb.iter().all(|&p| p == 128), "all-zero DCT block must decode to RGB(128,128,128)");
+    assert!(
+        rgb.iter().all(|&p| p == 128),
+        "all-zero DCT block must decode to RGB(128,128,128)"
+    );
 }
 
 #[test]
@@ -377,13 +424,18 @@ fn huffman_encode_coeffs_encodes_zrl_runs_and_dc_diffs_cleanly() {
 
     let jpg = huffman_encode_coeffs(bytemuck::cast_slice(&coeffs), 32, 16, 90);
     let mut dec = zune_jpeg::JpegDecoder::new(&jpg);
-    let rgb = dec.decode().expect("zune-jpeg decode with ZRL and DC diffs");
+    let rgb = dec
+        .decode()
+        .expect("zune-jpeg decode with ZRL and DC diffs");
     let info = dec.info().expect("jpeg info");
     assert_eq!((info.width, info.height), (32, 16));
     assert_eq!(rgb.len(), 32 * 16 * 3);
     let min_v = *rgb.iter().min().unwrap();
     let max_v = *rgb.iter().max().unwrap();
-    assert!(max_v - min_v > 50, "expected strong luminance contrast, got [{min_v}, {max_v}]");
+    assert!(
+        max_v - min_v > 50,
+        "expected strong luminance contrast, got [{min_v}, {max_v}]"
+    );
 }
 
 #[test]
@@ -410,7 +462,9 @@ fn huffman_encode_coeffs_parallel_dri_restart_markers_decode_cleanly() {
     }
 
     let mut dec = zune_jpeg::JpegDecoder::new(&jpg);
-    let rgb = dec.decode().expect("zune-jpeg decode of parallel DRI/RST JFIF");
+    let rgb = dec
+        .decode()
+        .expect("zune-jpeg decode of parallel DRI/RST JFIF");
     let info = dec.info().expect("jpeg info");
     assert_eq!((info.width as u32, info.height as u32), (w, h));
     assert_eq!(rgb.len(), (w * h * 3) as usize);

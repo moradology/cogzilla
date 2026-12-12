@@ -20,7 +20,7 @@ use cogzilla_api::api::parsing::parse_pixel_selection;
 use cogzilla_api::{Api, InMemoryCatalog, SceneEntry, TileEngine, wgs84_bbox_to_3857};
 use cogzilla_tiler::COLORMAP_CATALOG_NAMES;
 use cogzilla_tiler::Selection;
-use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
+use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode, parse_catalog_name};
 use cogzilla_tiler::SampleType;
 use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64,
@@ -227,9 +227,11 @@ fn canonical_resample_mode_roundtrip_aliases_case_whitespace_and_rejections() {
 fn canonical_colormap_name_roundtrip_aliases_case_whitespace_and_rejections() {
     assert!(!COLORMAP_CATALOG_NAMES.is_empty());
 
-    // Every catalog entry round-trips identically through as_str(), Display, from_str_opt, and FromStr.
-    for (idx, &canonical) in COLORMAP_CATALOG_NAMES.iter().enumerate() {
-        let cm = ColormapName::Catalog(u16::try_from(idx).expect("catalog index fits u16"));
+    // Every catalog entry round-trips identically through FromStr, as_str(), and Display.
+    for &canonical in COLORMAP_CATALOG_NAMES {
+        let cm: ColormapName = canonical
+            .parse()
+            .unwrap_or_else(|e| panic!("canonical catalog parse '{canonical}': {e}"));
         assert_eq!(cm.as_str(), canonical);
         assert_eq!(cm.to_string(), canonical);
         assert_eq!(
@@ -237,22 +239,12 @@ fn canonical_colormap_name_roundtrip_aliases_case_whitespace_and_rejections() {
             Some(cm),
             "canonical catalog round-trip '{canonical}'"
         );
-        assert_eq!(
-            ColormapName::from_str_opt(canonical),
-            Some(cm),
-            "from_str_opt '{canonical}'"
-        );
     }
 
-    // Exhaustive variant guard for ColormapName.
-    for cm in [ColormapName::Grayscale, ColormapName::Viridis] {
-        match cm {
-            ColormapName::Grayscale => assert_eq!(cm.as_str(), "grayscale"),
-            ColormapName::Catalog(_) => assert_eq!(cm.as_str(), "viridis"),
-        }
-    }
+    assert_eq!(ColormapName::Grayscale.as_str(), "grayscale");
+    assert_eq!(ColormapName::Viridis.as_str(), "viridis");
 
-    // Named constants + documented aliases.
+    // Named constants + documented aliases (FromStr round-trips "grayscale" to the identity ramp).
     let gray_catalog = "gray".parse::<ColormapName>().expect("gray catalog entry");
     for (name, expected) in [
         ("viridis", ColormapName::Viridis),
@@ -266,7 +258,7 @@ fn canonical_colormap_name_roundtrip_aliases_case_whitespace_and_rejections() {
         ("ndvi", ColormapName::Ndvi),
         ("gray", gray_catalog),
         ("grey", gray_catalog),
-        ("grayscale", gray_catalog),
+        ("grayscale", ColormapName::Grayscale),
     ] {
         assert_eq!(name.parse::<ColormapName>().ok(), Some(expected), "name '{name}'");
         assert_eq!(
@@ -277,6 +269,21 @@ fn canonical_colormap_name_roundtrip_aliases_case_whitespace_and_rejections() {
             "case+whitespace '{name}'"
         );
     }
+
+    // TiTiler catalog lookup maps "grayscale" and "grey" to the catalog `gray` entry and
+    // rejects surrounding whitespace.
+    for (name, expected) in [
+        ("gray", gray_catalog),
+        ("grey", gray_catalog),
+        ("grayscale", gray_catalog),
+        ("Grayscale", gray_catalog),
+        ("GREY", gray_catalog),
+        ("ndvi", ColormapName::Ndvi),
+    ] {
+        assert_eq!(parse_catalog_name(name), Some(expected), "catalog name '{name}'");
+    }
+    assert_eq!(parse_catalog_name(" grayscale"), None);
+    assert_eq!(parse_catalog_name("viridis "), None);
 
     // Reject unknown and blank values cleanly.
     for invalid in ["", "   ", "\n", "not_a_colormap", "viridis_extra", "rgb"] {

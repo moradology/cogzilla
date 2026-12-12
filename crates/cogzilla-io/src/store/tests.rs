@@ -18,16 +18,16 @@ fn write_sparse_tiled_tiff(
     bits_per_sample: u16,
     sample_format: u16,
 ) {
-    std::fs::write(path, build_sparse_tiled_tiff(tile_dim, bits_per_sample, sample_format))
-        .unwrap();
+    std::fs::write(
+        path,
+        build_sparse_tiled_tiff(tile_dim, bits_per_sample, sample_format),
+    )
+    .unwrap();
 }
 
 #[tokio::test]
 async fn decoded_bytes_cap_uses_exact_bytes_per_sample_for_f64_and_i8() {
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla-io-cap-475-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("cogzilla-io-cap-475-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
     // Float64 (8 bytes/sample), 512x512 tiles => 2 MiB per block.
@@ -35,10 +35,7 @@ async fn decoded_bytes_cap_uses_exact_bytes_per_sample_for_f64_and_i8() {
     let f64_path = dir.join("sparse_f64.tif");
     write_sparse_tiled_tiff(&f64_path, 512, 64, 3);
     let store = CogStore::new(4 * 1024 * 1024);
-    let f64_cog = store
-        .open_uri(&f64_path.to_string_lossy())
-        .await
-        .unwrap();
+    let f64_cog = store.open_uri(&f64_path.to_string_lossy()).await.unwrap();
     assert_eq!(
         f64_cog.index.ifds[0].sample_type,
         cogzilla_raster::SampleType::Float64
@@ -60,10 +57,7 @@ async fn decoded_bytes_cap_uses_exact_bytes_per_sample_for_f64_and_i8() {
     // 257 blocks = 257 MiB > 256 MiB cap => must be refused; 256 blocks = 256 MiB => ok.
     let i8_path = dir.join("sparse_i8.tif");
     write_sparse_tiled_tiff(&i8_path, 512, 8, 2);
-    let i8_cog = store
-        .open_uri(&i8_path.to_string_lossy())
-        .await
-        .unwrap();
+    let i8_cog = store.open_uri(&i8_path.to_string_lossy()).await.unwrap();
     assert_eq!(
         i8_cog.index.ifds[0].sample_type,
         cogzilla_raster::SampleType::Int8
@@ -80,10 +74,7 @@ async fn decoded_bytes_cap_uses_exact_bytes_per_sample_for_f64_and_i8() {
     // 300 blocks = 75 MiB <= 256 MiB cap => must succeed.
     let u8_path = dir.join("sparse_u8.tif");
     write_sparse_tiled_tiff(&u8_path, 512, 8, 1);
-    let u8_cog = store
-        .open_uri(&u8_path.to_string_lossy())
-        .await
-        .unwrap();
+    let u8_cog = store.open_uri(&u8_path.to_string_lossy()).await.unwrap();
     assert_eq!(
         u8_cog.index.ifds[0].sample_type,
         cogzilla_raster::SampleType::Uint8
@@ -95,10 +86,7 @@ async fn decoded_bytes_cap_uses_exact_bytes_per_sample_for_f64_and_i8() {
     // 129 blocks = 258 MiB > 256 MiB cap => must be refused.
     let i32_path = dir.join("sparse_i32.tif");
     write_sparse_tiled_tiff(&i32_path, 512, 32, 2);
-    let i32_cog = store
-        .open_uri(&i32_path.to_string_lossy())
-        .await
-        .unwrap();
+    let i32_cog = store.open_uri(&i32_path.to_string_lossy()).await.unwrap();
     assert_eq!(
         i32_cog.index.ifds[0].sample_type,
         cogzilla_raster::SampleType::Int32
@@ -118,22 +106,19 @@ async fn generic_pipeline_enforces_block_count_and_decoded_bytes_caps() {
     store.insert("mem://f64.tif", build_sparse_tiled_tiff(512, 64, 3));
 
     let cache = Arc::new(SingleflightBlockCache::new(4 * 1024 * 1024));
-    let u8_cog = open_cog_with_store(&store, "mem://u8.tif", 1).await.unwrap();
-    let f64_cog = open_cog_with_store(&store, "mem://f64.tif", 2).await.unwrap();
+    let u8_cog = open_cog_with_store(&store, "mem://u8.tif", 1)
+        .await
+        .unwrap();
+    let f64_cog = open_cog_with_store(&store, "mem://f64.tif", 2)
+        .await
+        .unwrap();
 
     // Exceeding MAX_BLOCKS_PER_REQUEST (512) must be rejected before any I/O.
     let over_blocks = vec![0u32; MAX_BLOCKS_PER_REQUEST + 1];
-    let err = fetch_cog_blocks_with_store::<_, true>(
-        &store,
-        &cache,
-        None,
-        &u8_cog,
-        0,
-        &over_blocks,
-        4,
-    )
-    .await
-    .expect_err("expected 512 source block cap error");
+    let err =
+        fetch_cog_blocks_with_store::<_, true>(&store, &cache, None, &u8_cog, 0, &over_blocks, 4)
+            .await
+            .expect_err("expected 512 source block cap error");
     assert!(
         matches!(
             err.root(),
@@ -161,17 +146,10 @@ async fn generic_pipeline_enforces_block_count_and_decoded_bytes_caps() {
 
     // 129 Float64 512x512 blocks = 258 MiB > 256 MiB decoded-bytes cap must be rejected.
     let over_decoded = vec![0u32; 129];
-    let err = fetch_cog_blocks_with_store::<_, true>(
-        &store,
-        &cache,
-        None,
-        &f64_cog,
-        0,
-        &over_decoded,
-        4,
-    )
-    .await
-    .expect_err("expected 256 MiB decoded-bytes cap error");
+    let err =
+        fetch_cog_blocks_with_store::<_, true>(&store, &cache, None, &f64_cog, 0, &over_decoded, 4)
+            .await
+            .expect_err("expected 256 MiB decoded-bytes cap error");
     assert!(
         matches!(err.root(), IoError::LimitExceeded { .. }),
         "expected IoError::LimitExceeded for >256 MiB decoded bytes, got {err:?}"
@@ -185,17 +163,9 @@ async fn generic_pipeline_enforces_block_count_and_decoded_bytes_caps() {
     // 128 Float64 512x512 blocks = exactly 256 MiB must succeed.
     let at_decoded = vec![0u32; 128];
     assert!(
-        fetch_cog_blocks_with_store::<_, true>(
-            &store,
-            &cache,
-            None,
-            &f64_cog,
-            0,
-            &at_decoded,
-            4,
-        )
-        .await
-        .is_ok()
+        fetch_cog_blocks_with_store::<_, true>(&store, &cache, None, &f64_cog, 0, &at_decoded, 4,)
+            .await
+            .is_ok()
     );
 }
 
@@ -461,9 +431,7 @@ fn range_gap_threshold_from_lookup_parses_clamps_and_falls_back() {
         64 * 1024
     );
     assert_eq!(
-        range_gap_threshold_bytes_from_lookup(&|k| {
-            (k == RANGE_GAP_KB_ENV).then(|| "0".into())
-        }),
+        range_gap_threshold_bytes_from_lookup(&|k| { (k == RANGE_GAP_KB_ENV).then(|| "0".into()) }),
         0
     );
     assert_eq!(
@@ -500,7 +468,10 @@ fn block_indices_for_window_covers_tiled_planar_and_stripped_layouts() {
     let chunky = OpenedCog::from_index(1, "mem://chunky.tif", chunky_idx);
 
     // Single interior tile (tx=1, ty=1 -> idx 5).
-    assert_eq!(chunky.block_indices_for_window(0, 256, 256, 512, 512), vec![5]);
+    assert_eq!(
+        chunky.block_indices_for_window(0, 256, 256, 512, 512),
+        vec![5]
+    );
     // Straddling 2x2 tiles (tx=0..=1, ty=1..=2 -> row 1: 4, 5; row 2: 8, 9).
     assert_eq!(
         chunky.block_indices_for_window(0, 200, 300, 400, 600),
@@ -512,10 +483,26 @@ fn block_indices_for_window_covers_tiled_planar_and_stripped_layouts() {
         vec![11, 15]
     );
     // Empty, inverted, out-of-bounds, and invalid IFD windows return empty.
-    assert!(chunky.block_indices_for_window(0, 100, 100, 100, 200).is_empty());
-    assert!(chunky.block_indices_for_window(0, 300, 100, 200, 200).is_empty());
-    assert!(chunky.block_indices_for_window(0, 1000, 0, 1200, 100).is_empty());
-    assert!(chunky.block_indices_for_window(99, 0, 0, 100, 100).is_empty());
+    assert!(
+        chunky
+            .block_indices_for_window(0, 100, 100, 100, 200)
+            .is_empty()
+    );
+    assert!(
+        chunky
+            .block_indices_for_window(0, 300, 100, 200, 200)
+            .is_empty()
+    );
+    assert!(
+        chunky
+            .block_indices_for_window(0, 1000, 0, 1200, 100)
+            .is_empty()
+    );
+    assert!(
+        chunky
+            .block_indices_for_window(99, 0, 0, 100, 100)
+            .is_empty()
+    );
 
     // 2. Tiled planar: 512x512 with 256x256 tiles (2x2 = 4 per plane), 3 bands.
     let mut planar_idx = parse_cog(&base_bytes).unwrap();
@@ -563,10 +550,8 @@ fn block_indices_for_window_covers_tiled_planar_and_stripped_layouts() {
 
 #[test]
 fn cog_store_builder_configures_caches_allowlist_and_coalescing() {
-    let allowlist = crate::allowlist::UrlAllowlist::new(
-        vec!["https://example.com/public/".to_string()],
-        false,
-    );
+    let allowlist =
+        crate::allowlist::UrlAllowlist::new(vec!["https://example.com/public/".to_string()], false);
     let store = CogStore::builder()
         .cache_mb(32)
         .raw_cache_mb(8)
@@ -577,8 +562,18 @@ fn cog_store_builder_configures_caches_allowlist_and_coalescing() {
     assert_eq!(store.cache.current_bytes(), 0);
     assert_eq!(store.raw_cache.current_bytes(), 0);
     assert!(store.disk_cache.is_none());
-    assert!(store.allowlist().check_url("https://example.com/public/a.tif").is_ok());
-    assert!(store.allowlist().check_url("https://evil.example/a.tif").is_err());
+    assert!(
+        store
+            .allowlist()
+            .check_url("https://example.com/public/a.tif")
+            .is_ok()
+    );
+    assert!(
+        store
+            .allowlist()
+            .check_url("https://evil.example/a.tif")
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -592,10 +587,24 @@ async fn byte_store_validated_ranges_use_configured_gap_and_span() {
     })
     .await;
     let mut store = CogStore::new(1024);
-    store.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(Duration::ZERO, 1, 4));
-    let reqs = [7, 4, 2, 0].map(|offset| TileByteReq { slot: 0, offset, len: 1 });
-    let validator = crate::RemoteValidator { etag: Some("\"v1\"".into()), last_modified: None };
-    let bytes = store.get_ranges_validated(&server.url(), &reqs, 4, Some(&validator)).await.unwrap();
+    store.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
+        Duration::ZERO,
+        1,
+        4,
+    ));
+    let reqs = [7, 4, 2, 0].map(|offset| TileByteReq {
+        slot: 0,
+        offset,
+        len: 1,
+    });
+    let validator = crate::RemoteValidator {
+        etag: Some("\"v1\"".into()),
+        last_modified: None,
+    };
+    let bytes = store
+        .get_ranges_validated(&server.url(), &reqs, 4, Some(&validator))
+        .await
+        .unwrap();
     assert_eq!(bytes.concat(), b"7420");
     // The span cap splits at offset 4 and the gap threshold splits at offset 7.
     assert_eq!(server.hits(), 3);
@@ -605,10 +614,7 @@ async fn byte_store_validated_ranges_use_configured_gap_and_span() {
 async fn byte_store_batch_read_uses_pinned_open_local_source_after_atomic_replace() {
     use crate::byte_store::ByteStore;
 
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla-io-pinned-batch-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("cogzilla-io-pinned-batch-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("pinned.tif");
     let replacement = dir.join("pinned.tif.new");
@@ -622,9 +628,22 @@ async fn byte_store_batch_read_uses_pinned_open_local_source_after_atomic_replac
     std::fs::write(&replacement, b"REPLACED_LOCAL_FILE_BYTES").unwrap();
     std::fs::rename(&replacement, &path).unwrap();
 
-    let scalar = store.get_range_validated(&uri, 0, 16, None).await.unwrap().bytes;
+    let scalar = store
+        .get_range_validated(&uri, 0, 16, None)
+        .await
+        .unwrap()
+        .bytes;
     let batch = store
-        .get_ranges_validated(&uri, &[TileByteReq { slot: 0, offset: 0, len: 16 }], 1, None)
+        .get_ranges_validated(
+            &uri,
+            &[TileByteReq {
+                slot: 0,
+                offset: 0,
+                len: 16,
+            }],
+            1,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(scalar.as_ref(), &original[..16]);
@@ -645,7 +664,11 @@ async fn byte_store_coalesced_singleton_range_tracks_upstream_wait() {
     .await;
     let store = CogStore::new(1024).with_range_coalesce_window(Duration::from_millis(5));
     let tracker = Arc::new(UpstreamWaitTracker::new());
-    let reqs = [TileByteReq { slot: 0, offset: 2, len: 4 }];
+    let reqs = [TileByteReq {
+        slot: 0,
+        offset: 2,
+        len: 4,
+    }];
     let bytes = scope_upstream_wait(
         Arc::clone(&tracker),
         store.get_ranges_validated(&server.url(), &reqs, 1, None),
@@ -699,10 +722,8 @@ async fn byte_range_conversions_with_memory_byte_store_and_cog_store() {
     ));
 
     // 2. CogStore fetch_uri_byte_range & fetch_uri_byte_ranges on a local file
-    let tmp_path = std::env::temp_dir().join(format!(
-        "cogzilla-io-byte-range-{}.bin",
-        std::process::id()
-    ));
+    let tmp_path =
+        std::env::temp_dir().join(format!("cogzilla-io-byte-range-{}.bin", std::process::id()));
     std::fs::write(&tmp_path, payload).unwrap();
     let uri = tmp_path.to_str().unwrap();
 
@@ -715,7 +736,13 @@ async fn byte_range_conversions_with_memory_byte_store_and_cog_store() {
     assert_eq!(&single[..], b"456789");
 
     // Empty slice returns empty vec
-    assert!(store.fetch_uri_byte_ranges(uri, &[]).await.unwrap().is_empty());
+    assert!(
+        store
+            .fetch_uri_byte_ranges(uri, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Multi-range matches fetch_uri_ranges and preserves caller order + empty ranges
     let ranges = [r3, r_empty, r1, r2];
@@ -751,10 +778,22 @@ async fn blocks_for_window_decodes_only_intersecting_tiles_in_order() {
     let store = CogStore::builder().build();
     let cog = store.open_uri(path.to_str().unwrap()).await.unwrap();
     let window = crate::PixelWindow::new(16..100, 15..17).unwrap();
-    let blocks = store.blocks_for_window(&cog, 0, window.clone()).await.unwrap();
-    let values: Vec<_> = blocks.iter().map(|b| b.as_ref().unwrap().bands[0].data.get_f32(0)).collect();
+    let blocks = store
+        .blocks_for_window(&cog, 0, window.clone())
+        .await
+        .unwrap();
+    let values: Vec<_> = blocks
+        .iter()
+        .map(|b| b.as_ref().unwrap().bands[0].data.get_f32(0))
+        .collect();
     assert_eq!(values, [2.0, 4.0]);
-    assert!(store.blocks_for_window(&cog, 1, window).await.unwrap().is_empty());
+    assert!(
+        store
+            .blocks_for_window(&cog, 1, window)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     std::fs::remove_file(path).unwrap();
 }
 
@@ -790,10 +829,8 @@ fn sample_valid_rpc(lat_off: f64) -> cogzilla_tiff::RpcCoeffs {
 
 #[tokio::test]
 async fn with_rpc_memoizes_view_id_hits_block_cache_and_clears_on_invalidation() {
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla-io-rpc-views-1225-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("cogzilla-io-rpc-views-1225-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path_a = dir.join("a.tif");
     let path_b = dir.join("b.tif");
@@ -810,8 +847,14 @@ async fn with_rpc_memoizes_view_id_hits_block_cache_and_clears_on_invalidation()
     let view1 = store.with_rpc(&cog_a, rpc1.clone());
     let view2 = store.with_rpc(&cog_a, rpc1.clone());
     assert_ne!(view1.id, cog_a.id);
-    assert_eq!(view1.id, view2.id, "repeat with_rpc must reuse the same view id");
-    assert!(Arc::ptr_eq(&view1, &view2), "repeat with_rpc must return the same Arc");
+    assert_eq!(
+        view1.id, view2.id,
+        "repeat with_rpc must reuse the same view id"
+    );
+    assert!(
+        Arc::ptr_eq(&view1, &view2),
+        "repeat with_rpc must return the same Arc"
+    );
 
     // Canonicalization: -0.0 and +0.0 must map to the same memoized view.
     let mut rpc1_neg_zero = rpc1.clone();
@@ -931,10 +974,7 @@ async fn with_nodata_evicts_lru_without_clearing_warm_views() {
 
 #[tokio::test]
 async fn with_rpc_evicts_lru_without_clearing_warm_views() {
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla-io-rpc-lru-1022-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("cogzilla-io-rpc-lru-1022-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("a.tif");
     std::fs::write(&path, build_non_sparse_tiled_u8_tiff(16)).unwrap();
@@ -1068,10 +1108,7 @@ fn custom_ca_bundle_env_var_priority_and_deduplication() {
 
 #[test]
 fn custom_ca_bundle_missing_and_invalid_files_emit_warnings_without_panicking() {
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla_ca_bundle_test_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("cogzilla_ca_bundle_test_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let valid_path = dir.join("valid-ca.pem");
     let invalid_path = dir.join("invalid-ca.pem");
@@ -1102,7 +1139,8 @@ fn custom_ca_bundle_missing_and_invalid_files_emit_warnings_without_panicking() 
         .with_extra_ca_pem(b"not a pem")
         .unwrap_err();
     assert!(
-        err.to_string().contains("failed to parse PEM CA certificates"),
+        err.to_string()
+            .contains("failed to parse PEM CA certificates"),
         "unexpected error: {err}"
     );
 
@@ -1123,7 +1161,9 @@ fn format_error_chain_surfaces_nested_tls_cause_and_deduplicates() {
     }
     impl std::error::Error for ChainErr {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            self.src.as_deref().map(|s| s as &(dyn std::error::Error + 'static))
+            self.src
+                .as_deref()
+                .map(|s| s as &(dyn std::error::Error + 'static))
         }
     }
 
@@ -1155,7 +1195,9 @@ async fn format_reqwest_error_surfaces_real_tls_handshake_source() {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         if let Ok((mut stream, _)) = listener.accept().await {
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
             let _ = stream.shutdown().await;
         }
     });
@@ -1237,9 +1279,7 @@ async fn s3_cog_revalidates_on_ttl_if_match_412_and_validator_scopes_disk_cache(
     let make_store = |ttl: Duration, dc_dir: &std::path::Path| {
         let mut s = CogStore::builder()
             .cache_mb(4)
-            .disk_cache(
-                crate::disk_cache::DiskBlockCache::open(dc_dir, 4 * 1024 * 1024).unwrap(),
-            )
+            .disk_cache(crate::disk_cache::DiskBlockCache::open(dc_dir, 4 * 1024 * 1024).unwrap())
             .build();
         s.remote_cache_ttl = ttl;
         s.s3_cfg = Some(crate::s3::S3Config {
@@ -1269,8 +1309,7 @@ async fn s3_cog_revalidates_on_ttl_if_match_412_and_validator_scopes_disk_cache(
     );
 
     let b0 = store.get_blocks(&cog1, 0, &[Some(0)]).await.unwrap();
-    let cogzilla_codec::BandData::U8 { data: ref px0, .. } =
-        b0[0].as_ref().unwrap().bands[0].data
+    let cogzilla_codec::BandData::U8 { data: ref px0, .. } = b0[0].as_ref().unwrap().bands[0].data
     else {
         panic!("expected u8 band");
     };
@@ -1299,7 +1338,10 @@ async fn s3_cog_revalidates_on_ttl_if_match_412_and_validator_scopes_disk_cache(
         cog2.disk_cache_uri().as_deref(),
         Some("s3://test-bucket/live.tif#v=\"s3-v2\"")
     );
-    let b_both = store.get_blocks(&cog2, 0, &[Some(0), Some(1)]).await.unwrap();
+    let b_both = store
+        .get_blocks(&cog2, 0, &[Some(0), Some(1)])
+        .await
+        .unwrap();
     for tile in &b_both {
         let cogzilla_codec::BandData::U8 { data: ref px, .. } =
             tile.as_ref().unwrap().bands[0].data
@@ -1313,7 +1355,10 @@ async fn s3_cog_revalidates_on_ttl_if_match_412_and_validator_scopes_disk_cache(
     let store_zero = make_store(Duration::ZERO, &disk_dir);
     let z1 = store_zero.open_uri(uri).await.unwrap();
     let z1_again = store_zero.open_uri(uri).await.unwrap();
-    assert_eq!(z1.id, z1_again.id, "304 Not Modified must keep cached OpenedCog");
+    assert_eq!(
+        z1.id, z1_again.id,
+        "304 Not Modified must keep cached OpenedCog"
+    );
 
     let ep_z = store_zero.invalidation_epoch.load(Ordering::Acquire);
     *state.lock().unwrap() = ("\"s3-v3\"".to_string(), build_two_tile_u8_tiff(16, 77));
@@ -1323,8 +1368,9 @@ async fn s3_cog_revalidates_on_ttl_if_match_412_and_validator_scopes_disk_cache(
 
     // Fresh CogStore sharing the same DiskBlockCache dir must never serve stale v1/v2 blocks.
     let b_z2 = store_zero.get_blocks(&z2, 0, &[Some(0)]).await.unwrap();
-    let cogzilla_codec::BandData::U8 { data: ref px_z2, .. } =
-        b_z2[0].as_ref().unwrap().bands[0].data
+    let cogzilla_codec::BandData::U8 {
+        data: ref px_z2, ..
+    } = b_z2[0].as_ref().unwrap().bands[0].data
     else {
         panic!("expected u8 band");
     };
@@ -1355,8 +1401,7 @@ async fn local_cog_truncated_after_open_returns_error_without_sigbus() {
 
     // Warm tile 0 before truncating.
     let b0 = store.get_blocks(&cog, 0, &[Some(0)]).await.unwrap();
-    let cogzilla_codec::BandData::U8 { data: ref px0, .. } =
-        b0[0].as_ref().unwrap().bands[0].data
+    let cogzilla_codec::BandData::U8 { data: ref px0, .. } = b0[0].as_ref().unwrap().bands[0].data
     else {
         panic!("expected u8 band");
     };
@@ -1378,7 +1423,10 @@ async fn local_cog_truncated_after_open_returns_error_without_sigbus() {
     //    returns Err cleanly instead of killing the process with SIGBUS.
     let block_err = store.get_blocks(&cog, 0, &[Some(1)]).await.unwrap_err();
     assert!(
-        matches!(block_err.root(), IoError::Tiff(TiffError::NeedMoreBytes { .. })),
+        matches!(
+            block_err.root(),
+            IoError::Tiff(TiffError::NeedMoreBytes { .. })
+        ),
         "expected NeedMoreBytes from truncated local block read, got {block_err:?}"
     );
 
@@ -1397,7 +1445,11 @@ async fn registered_local_stat_freshness_reopens_on_inplace_rewrite() {
     ));
     let v1 = build_two_tile_u8_tiff(16, 10);
     let v2 = build_two_tile_u8_tiff(16, 200);
-    assert_eq!(v1.len(), v2.len(), "test requires same-size in-place rewrite");
+    assert_eq!(
+        v1.len(),
+        v2.len(),
+        "test requires same-size in-place rewrite"
+    );
     std::fs::write(&path, &v1).unwrap();
 
     let store = CogStore::new(1024 * 1024);
@@ -1405,8 +1457,7 @@ async fn registered_local_stat_freshness_reopens_on_inplace_rewrite() {
 
     // Warm tile 0 of v1.
     let b0 = store.get_blocks(&cog1, 0, &[Some(0)]).await.unwrap();
-    let cogzilla_codec::BandData::U8 { data: ref px0, .. } =
-        b0[0].as_ref().unwrap().bands[0].data
+    let cogzilla_codec::BandData::U8 { data: ref px0, .. } = b0[0].as_ref().unwrap().bands[0].data
     else {
         panic!("expected u8 band");
     };
@@ -1430,14 +1481,20 @@ async fn registered_local_stat_freshness_reopens_on_inplace_rewrite() {
 
     // Freshness check must notice the rewrite, reopen with a new id, and bump invalidation_epoch.
     let cog2 = store.get_registered_fresh("reg").unwrap().unwrap();
-    assert_ne!(cog2.id, cog1.id, "in-place rewrite must reopen registered dataset");
+    assert_ne!(
+        cog2.id, cog1.id,
+        "in-place rewrite must reopen registered dataset"
+    );
     assert!(
         store.invalidation_epoch.load(Ordering::Acquire) > ep_before,
         "in-place rewrite must advance invalidation_epoch"
     );
 
     // Reading both previously-warmed tile 0 and unseen tile 1 must return v2 only (never mixed).
-    let both = store.get_blocks(&cog2, 0, &[Some(0), Some(1)]).await.unwrap();
+    let both = store
+        .get_blocks(&cog2, 0, &[Some(0), Some(1)])
+        .await
+        .unwrap();
     for tile in &both {
         let cogzilla_codec::BandData::U8 { data: ref px, .. } =
             tile.as_ref().unwrap().bands[0].data
@@ -1692,7 +1749,11 @@ async fn small_remote_strip_reuses_header_bytes_for_its_source_generation() {
             GeoTiffGridSpec::uncompressed(size, size, [0.0, 0.0, 1.0, 1.0], 4326, false),
         )
     };
-    let strips = [make_strip(32, 7.0), make_strip(32, 19.0), make_strip(512, 31.0)];
+    let strips = [
+        make_strip(32, 7.0),
+        make_strip(32, 19.0),
+        make_strip(512, 31.0),
+    ];
     let version = Arc::new(AtomicU8::new(0));
     let server = MockHttpServer::spawn({
         let version = Arc::clone(&version);
@@ -1701,7 +1762,8 @@ async fn small_remote_strip_reuses_header_bytes_for_its_source_generation() {
             MockResponse::range_bytes(&req, &strips[current as usize])
                 .header("ETag", format!("\"strip-{current}\""))
         }
-    }).await;
+    })
+    .await;
     let uri = format!("{}/strip.tif", server.url());
     let store = CogStore::new(4 * 1024 * 1024);
     let mut previous = None;
@@ -1714,7 +1776,8 @@ async fn small_remote_strip_reuses_header_bytes_for_its_source_generation() {
         let cog = store.open_uri(&uri).await.unwrap();
         assert_ne!(Some(cog.source_id), previous);
         let blocks = store.get_blocks(&cog, 0, &[Some(0)]).await.unwrap();
-        let cogzilla_codec::BandData::U8 { data, .. } = &blocks[0].as_ref().unwrap().bands[0].data else {
+        let cogzilla_codec::BandData::U8 { data, .. } = &blocks[0].as_ref().unwrap().bands[0].data
+        else {
             panic!("expected an unsigned byte strip");
         };
         assert!(data.iter().all(|&sample| sample == value));
@@ -1728,34 +1791,51 @@ async fn cog_reads_distinguish_a_reopened_uri_from_its_original_generation() {
     let bytes = build_sparse_tiled_tiff(16, 8, 1);
     let server = crate::test_http::MockHttpServer::spawn(move |request| {
         crate::test_http::MockResponse::range_bytes(&request, &bytes).header("ETag", r#""test""#)
-    }).await;
+    })
+    .await;
     let a = format!("{}/a.tif", server.url());
     let b = format!("{}/b.tif", server.url());
     let base = CogStore::new(1024 * 1024);
     let store = CogStore::with_limits(1024 * 1024, 1, Arc::clone(&base.upstream_limiter));
 
-    let (old_id, sources) = store.capture_cog_reads(async {
-        let first = store.open_uri(&a).await.unwrap();
-        let again = store.open_uri(&a).await.unwrap();
-        assert_eq!(first.source_id, again.source_id);
-        first.source_id
-    }).await;
+    let (old_id, sources) = store
+        .capture_cog_reads(async {
+            let first = store.open_uri(&a).await.unwrap();
+            let again = store.open_uri(&a).await.unwrap();
+            assert_eq!(first.source_id, again.source_id);
+            first.source_id
+        })
+        .await;
     let sources = sources.unwrap();
-    assert_eq!(sources, [CogSourceVersion { uri: a.clone(), source_id: old_id }]);
+    assert_eq!(
+        sources,
+        [CogSourceVersion {
+            uri: a.clone(),
+            source_id: old_id
+        }]
+    );
     assert!(store.revalidate_cog_sources(&sources).await);
 
     store.open_uri(&b).await.unwrap();
     assert!(!store.revalidate_cog_sources(&sources).await);
     let reopened = store.open_uri(&a).await.unwrap();
     assert_ne!(reopened.source_id, old_id);
-    assert_eq!(store.ensure_uris_fresh(std::slice::from_ref(&a)).await.unwrap(), crate::UriFreshness::Fresh);
+    assert_eq!(
+        store
+            .ensure_uris_fresh(std::slice::from_ref(&a))
+            .await
+            .unwrap(),
+        crate::UriFreshness::Fresh
+    );
     assert!(!store.revalidate_cog_sources(&sources).await);
 
-    let (_, mixed) = store.capture_cog_reads(async {
-        store.open_uri(&a).await.unwrap();
-        store.open_uri(&b).await.unwrap();
-        store.open_uri(&a).await.unwrap();
-    }).await;
+    let (_, mixed) = store
+        .capture_cog_reads(async {
+            store.open_uri(&a).await.unwrap();
+            store.open_uri(&b).await.unwrap();
+            store.open_uri(&a).await.unwrap();
+        })
+        .await;
     assert!(mixed.is_none());
 }
 
@@ -1815,7 +1895,10 @@ fn local_source_metadata_reads_open_fd_across_atomic_rename_1626() {
     let meta_b = std::fs::metadata(&path).unwrap();
 
     // local_metadata() must fstat the open FD (file A), not stat(path) (file B).
-    let fd_meta = source.local_metadata().unwrap().expect("local source has fd metadata");
+    let fd_meta = source
+        .local_metadata()
+        .unwrap()
+        .expect("local source has fd metadata");
     let _ = std::fs::remove_file(&path);
     assert_eq!(fd_meta.len(), meta_a.len());
     assert_ne!(fd_meta.len(), meta_b.len());
@@ -1841,10 +1924,7 @@ fn select_validity_sidecar_prefers_internal_mask_exclusively_over_planar_alpha_1
         ifd.validity_sidecar(true),
         ValiditySidecar::PlanarAlpha(3)
     ));
-    assert!(matches!(
-        ifd.validity_sidecar(false),
-        ValiditySidecar::None
-    ));
+    assert!(matches!(ifd.validity_sidecar(false), ValiditySidecar::None));
 
     // Attach matching internal mask IFD -> exclusively selects Mask even when planar alpha is present.
     ifd.mask_ifd = Some(Box::new(cogzilla_tiff::MaskIfdMeta {
@@ -1873,10 +1953,7 @@ fn select_validity_sidecar_prefers_internal_mask_exclusively_over_planar_alpha_1
         ValiditySidecar::Mask(_)
     ));
     // APPLY_MASK=false disables both mask and planar alpha.
-    assert!(matches!(
-        ifd.validity_sidecar(false),
-        ValiditySidecar::None
-    ));
+    assert!(matches!(ifd.validity_sidecar(false), ValiditySidecar::None));
     // Clear to avoid unused mut warning on `idx`.
     let _ = &mut idx;
 }
@@ -1947,10 +2024,7 @@ async fn planar_gray_alpha_tiff_block_and_cog_store_agree_with_and_without_mask_
         b.build()
     }
 
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla_1698_planar_ga_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("cogzilla_1698_planar_ga_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let store = CogStore::new(1024 * 1024);
 
@@ -1963,8 +2037,20 @@ async fn planar_gray_alpha_tiff_block_and_cog_store_agree_with_and_without_mask_
         .unwrap()
         .decode_from_slice(&bytes_no_mask)
         .unwrap();
-    assert_eq!(tb1.sample(0), Some(Sample { value: SampleValue::U8(7), valid: true }));
-    assert_eq!(tb1.sample(1), Some(Sample { value: SampleValue::U8(7), valid: false }));
+    assert_eq!(
+        tb1.sample(0),
+        Some(Sample {
+            value: SampleValue::U8(7),
+            valid: true
+        })
+    );
+    assert_eq!(
+        tb1.sample(1),
+        Some(Sample {
+            value: SampleValue::U8(7),
+            valid: false
+        })
+    );
 
     let p1 = dir.join("planar_ga_no_mask.tif");
     std::fs::write(&p1, &bytes_no_mask).unwrap();
@@ -1983,16 +2069,35 @@ async fn planar_gray_alpha_tiff_block_and_cog_store_agree_with_and_without_mask_
         .unwrap()
         .decode_from_slice(&bytes_mask)
         .unwrap();
-    assert_eq!(tb2.sample(0), Some(Sample { value: SampleValue::U8(7), valid: false }));
-    assert_eq!(tb2.sample(1), Some(Sample { value: SampleValue::U8(7), valid: true }));
+    assert_eq!(
+        tb2.sample(0),
+        Some(Sample {
+            value: SampleValue::U8(7),
+            valid: false
+        })
+    );
+    assert_eq!(
+        tb2.sample(1),
+        Some(Sample {
+            value: SampleValue::U8(7),
+            valid: true
+        })
+    );
 
     let p2 = dir.join("planar_ga_with_mask.tif");
     std::fs::write(&p2, &bytes_mask).unwrap();
     let cog2 = store.open_uri(p2.to_str().unwrap()).await.unwrap();
     let tiles2 = store.get_blocks(&cog2, 0, &[Some(0)]).await.unwrap();
     let b2 = &tiles2[0].as_ref().unwrap().bands[0];
-    assert!(b2.data.get_f32(0).is_nan(), "mask=0 must invalidate pixel 0 in CogStore");
-    assert_eq!(b2.data.get_f32(1), 7.0, "mask=255 must keep pixel 1 valid in CogStore");
+    assert!(
+        b2.data.get_f32(0).is_nan(),
+        "mask=0 must invalidate pixel 0 in CogStore"
+    );
+    assert_eq!(
+        b2.data.get_f32(1),
+        7.0,
+        "mask=255 must keep pixel 1 valid in CogStore"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2020,10 +2125,7 @@ async fn local_single_block_sync_preserves_internal_mask_over_chunky_alpha_and_c
         )
         .build();
 
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla_1698_sync_mask_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("cogzilla_1698_sync_mask_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("chunky_ga_mask255.tif");
     std::fs::write(&path, &buf).unwrap();
@@ -2087,11 +2189,17 @@ async fn planar_alpha_direct_band_read_ignores_gdal_nodata_255_in_tiff_block_and
         .unwrap();
     assert_eq!(
         alpha_tb.sample(0),
-        Some(Sample { value: SampleValue::U8(255), valid: true })
+        Some(Sample {
+            value: SampleValue::U8(255),
+            valid: true
+        })
     );
     assert_eq!(
         alpha_tb.sample(1),
-        Some(Sample { value: SampleValue::U8(0), valid: true })
+        Some(Sample {
+            value: SampleValue::U8(0),
+            valid: true
+        })
     );
 
     // 2. CogStore direct read of planar alpha tile (tile_idx = 1) via both local & ByteStore paths.
@@ -2196,7 +2304,11 @@ async fn fetch_cog_blocks_with_store_rechecks_take_outcome_on_cache_none_1662() 
 
     let tiff = Arc::new(build_non_sparse_tiled_u8_tiff(16));
     let idx = parse_cog(&tiff).unwrap();
-    let cog = Arc::new(OpenedCog::from_index(1662, "mem://take-outcome-1662.tif", idx));
+    let cog = Arc::new(OpenedCog::from_index(
+        1662,
+        "mem://take-outcome-1662.tif",
+        idx,
+    ));
     let cache = Arc::new(SingleflightBlockCache::new(1024 * 1024));
     let calls = Arc::new(AtomicUsize::new(0));
     let store = CountingTiffStore {
@@ -2233,8 +2345,15 @@ async fn fetch_cog_blocks_with_store_rechecks_take_outcome_on_cache_none_1662() 
         .await
         .unwrap()
         .expect_err("waiter must observe leader's shared 503 error");
-    assert!(matches!(err.root(), IoError::HttpStatus { status: 503, .. }));
-    assert_eq!(calls.load(AOrd::SeqCst), 0, "failed leader must not trigger retry");
+    assert!(matches!(
+        err.root(),
+        IoError::HttpStatus { status: 503, .. }
+    ));
+    assert_eq!(
+        calls.load(AOrd::SeqCst),
+        0,
+        "failed leader must not trigger retry"
+    );
 
     // 2. Leader completes and entry is immediately cleared so peek_state == None while
     //    take_outcome == Some(Ok(tile)): waiter must return that exact tile with 0 retries.
@@ -2273,7 +2392,11 @@ async fn fetch_cog_blocks_with_store_rechecks_take_outcome_on_cache_none_1662() 
         .expect("waiter must recover completed tile via take_outcome even after clear");
     let got = tiles[0].as_ref().expect("expected decoded tile");
     assert!(Arc::ptr_eq(got, &expected_tile));
-    assert_eq!(calls.load(AOrd::SeqCst), 0, "completed+cleared leader must not trigger retry");
+    assert_eq!(
+        calls.load(AOrd::SeqCst),
+        0,
+        "completed+cleared leader must not trigger retry"
+    );
 
     // 3. Leader is cancelled (guard dropped without outcome): peek_state == None and
     //    take_outcome == None, so waiter must take over and fetch from store once.
@@ -2296,7 +2419,11 @@ async fn fetch_cog_blocks_with_store_rechecks_take_outcome_on_cache_none_1662() 
         .unwrap()
         .expect("waiter must take over after leader cancellation");
     assert!(tiles[0].is_some());
-    assert_eq!(calls.load(AOrd::SeqCst), 1, "cancelled leader must trigger exactly 1 retry");
+    assert_eq!(
+        calls.load(AOrd::SeqCst),
+        1,
+        "cancelled leader must trigger exactly 1 retry"
+    );
 }
 
 #[test]
@@ -2388,7 +2515,10 @@ async fn gcs_limiter_for_uri_matches_fetch_uri_bytes_origin_key_1631() {
     });
 
     let body = tokio::time::timeout(Duration::from_secs(10), async {
-        let res = custom_store.fetch_uri_bytes(custom_uri, 1024).await.unwrap();
+        let res = custom_store
+            .fetch_uri_bytes(custom_uri, 1024)
+            .await
+            .unwrap();
         observer.await.unwrap();
         srv.await.unwrap();
         res
@@ -2413,15 +2543,21 @@ async fn coalescer_sparse_uri_bypass_rejects_mid_file_truncation() {
     .await;
     let mut store = CogStore::new(1024 * 1024);
     store.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new_adaptive(
-        Duration::from_millis(3), Duration::from_millis(10), 0, 1024,
+        Duration::from_millis(3),
+        Duration::from_millis(10),
+        0,
+        1024,
     ));
     let url = format!("http://{}/sparse", srv.addr());
     assert_eq!(store.fetch_uri_range(&url, 0, 1).await.unwrap().len(), 1);
     tokio::time::sleep(Duration::from_millis(25)).await;
     // Batched errors are wrapped in Shared. A direct Transport error proves bypass ran.
     let err = store.fetch_uri_range(&url, 100, 200).await.unwrap_err();
-    assert!(matches!(err, IoError::Transport(ref msg) if msg.contains("expected 100 bytes")
-        && msg.contains("returned 50 bytes")), "{err:?}");
+    assert!(
+        matches!(err, IoError::Transport(ref msg) if msg.contains("expected 100 bytes")
+        && msg.contains("returned 50 bytes")),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
@@ -2429,10 +2565,7 @@ async fn fetch_uri_ranges_rejects_u64_overflow_without_upstream_request_1665() {
     use crate::test_http::{MockHttpServer, MockResponse};
 
     // 1. Local file path: overflowing ranges return explicit InvalidUri error instead of wrapping.
-    let tmp = std::env::temp_dir().join(format!(
-        "cgz_overflow_1665_{}.bin",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("cgz_overflow_1665_{}.bin", std::process::id()));
     std::fs::write(&tmp, b"0123456789abcdef").unwrap();
     let store = CogStore::new(1024 * 1024);
     let path_str = tmp.to_str().unwrap();
@@ -2452,12 +2585,11 @@ async fn fetch_uri_ranges_rejects_u64_overflow_without_upstream_request_1665() {
     let addr = srv.addr();
 
     let mut coalesced_store = CogStore::new(1024 * 1024);
-    coalesced_store.range_coalescer =
-        Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
-            Duration::from_millis(5),
-            32 * 1024,
-            1024 * 1024,
-        ));
+    coalesced_store.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
+        Duration::from_millis(5),
+        32 * 1024,
+        1024 * 1024,
+    ));
     let url = format!("http://{addr}/overflow.tif");
     let err = coalesced_store
         .fetch_uri_ranges(&url, &[(u64::MAX, 1)])

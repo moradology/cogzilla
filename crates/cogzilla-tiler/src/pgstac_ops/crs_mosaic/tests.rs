@@ -151,7 +151,7 @@ async fn render_crs_bbox_mosaic_validation_errors() {
     let scenes = vec![vec![uri_3b.to_string()]];
 
     // Invalid color_formula
-    let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+    let mut p = base_params(&scenes, bbox, wgs84_ref());
     p.color_formula = Some("NotARealFormula ???");
     let err = render_crs_bbox_mosaic(&tiler, &p)
         .await
@@ -159,7 +159,7 @@ async fn render_crs_bbox_mosaic_validation_errors() {
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // asset_as_band with multiband COG
-    let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+    let mut p = base_params(&scenes, bbox, wgs84_ref());
     p.asset_as_band = true;
     let err = render_crs_bbox_mosaic(&tiler, &p)
         .await
@@ -167,7 +167,7 @@ async fn render_crs_bbox_mosaic_validation_errors() {
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // Dynamic sizing exceeding MAX_PART_SIDE
-    let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+    let mut p = base_params(&scenes, bbox, wgs84_ref());
     p.fixed_dims = None;
     p.size = PartSize::Query { max_size: None, width: Some(MAX_PART_SIDE + 1), height: Some(16) };
     let err = render_crs_bbox_mosaic(&tiler, &p)
@@ -176,7 +176,7 @@ async fn render_crs_bbox_mosaic_validation_errors() {
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // Terrain guard: selection != None when paint_selected returns None
-    let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+    let mut p = base_params(&scenes, bbox, wgs84_ref());
     p.selection = Some(Selection::Mean);
     p.style.algorithm = Some("terrarium");
     let err = render_crs_bbox_mosaic(&tiler, &p)
@@ -209,7 +209,7 @@ async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
 
     // Single partial scene with auto format -> transparent pixels -> PNG
     let scenes_partial = vec![vec![uri_left.to_string()]];
-    let p_partial = base_params(&scenes_partial, bbox, &CrsModel::Geographic);
+    let p_partial = base_params(&scenes_partial, bbox, wgs84_ref());
     let (png_bytes, png_ct) = render_crs_bbox_mosaic(&tiler, &p_partial)
         .await
         .expect("partial RGBA auto PNG");
@@ -218,7 +218,7 @@ async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
 
     // Two complementary scenes fill canvas completely -> auto format picks JPEG
     let scenes_both = vec![vec![uri_left.to_string()], vec![uri_right.to_string()]];
-    let p_both = base_params(&scenes_both, bbox, &CrsModel::Geographic);
+    let p_both = base_params(&scenes_both, bbox, wgs84_ref());
     let (jpg_bytes, jpg_ct) = render_crs_bbox_mosaic(&tiler, &p_both)
         .await
         .expect("opaque RGBA auto JPEG");
@@ -226,7 +226,7 @@ async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
     assert_eq!(&jpg_bytes[..2], b"\xff\xd8");
 
     // explicit_jpg rewrites content-type to image/jpg
-    let mut p_jpg = base_params(&scenes_both, bbox, &CrsModel::Geographic);
+    let mut p_jpg = base_params(&scenes_both, bbox, wgs84_ref());
     p_jpg.format = Some((OutputFormat::Jpeg { quality: 80 }, "image/jpeg"));
     p_jpg.explicit_jpg = true;
     let (_, ct_jpg) = render_crs_bbox_mosaic(&tiler, &p_jpg)
@@ -235,7 +235,7 @@ async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
     assert_eq!(ct_jpg, "image/jpg");
 
     // Visual array (want_array + has_rescale) outputs .npy uint8
-    let mut p_vis_npy = base_params(&scenes_both, bbox, &CrsModel::Geographic);
+    let mut p_vis_npy = base_params(&scenes_both, bbox, wgs84_ref());
     p_vis_npy.want_array = true;
     p_vis_npy.has_rescale = true;
     let (npy_bytes, npy_ct) = render_crs_bbox_mosaic(&tiler, &p_vis_npy)
@@ -245,7 +245,7 @@ async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
     assert_eq!(&npy_bytes[..6], b"\x93NUMPY");
 
     // Dynamic sizing (fixed_dims: None) + GeoTIFF RGBA output
-    let mut p_tif = base_params(&scenes_both, bbox, &CrsModel::Geographic);
+    let mut p_tif = base_params(&scenes_both, bbox, wgs84_ref());
     p_tif.fixed_dims = None;
     p_tif.size = PartSize::Query { max_size: None, width: Some(8), height: Some(8) };
     p_tif.format = Some((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE));
@@ -276,7 +276,7 @@ async fn render_crs_bbox_mosaic_selection_raw_npy_f64_and_geotiff() {
 
     // Selection::Mean painted to PNG
     let scenes = vec![vec![uri_a.to_string()], vec![uri_b.to_string()]];
-    let mut p_png = base_params(&scenes, bbox, &CrsModel::Geographic);
+    let mut p_png = base_params(&scenes, bbox, wgs84_ref());
     p_png.selection = Some(Selection::Mean);
     p_png.format = Some((OutputFormat::Png, "image/png"));
     let (png, ct) = render_crs_bbox_mosaic(&tiler, &p_png)
@@ -286,7 +286,7 @@ async fn render_crs_bbox_mosaic_selection_raw_npy_f64_and_geotiff() {
     assert_eq!(&png[..4], b"\x89PNG");
 
     // Selection::Mean raw .npy output
-    let mut p_npy = base_params(&scenes, bbox, &CrsModel::Geographic);
+    let mut p_npy = base_params(&scenes, bbox, wgs84_ref());
     p_npy.selection = Some(Selection::Mean);
     p_npy.want_array = true;
     let (npy, ct_npy) = render_crs_bbox_mosaic(&tiler, &p_npy)
@@ -296,7 +296,7 @@ async fn render_crs_bbox_mosaic_selection_raw_npy_f64_and_geotiff() {
     assert_eq!(&npy[..6], b"\x93NUMPY");
 
     // Raw GeoTIFF output via tiff_raw_values
-    let mut p_raw_tif = base_params(&scenes, bbox, &CrsModel::Geographic);
+    let mut p_raw_tif = base_params(&scenes, bbox, wgs84_ref());
     p_raw_tif.selection = Some(Selection::Highest);
     p_raw_tif.tiff = true;
     p_raw_tif.tiff_raw_values = true;
@@ -308,7 +308,7 @@ async fn render_crs_bbox_mosaic_selection_raw_npy_f64_and_geotiff() {
 
     // Float64 preservation path (use_f64 = true)
     let scenes_f64 = vec![vec![uri_f64.to_string()]];
-    let mut p_f64 = base_params(&scenes_f64, bbox, &CrsModel::Geographic);
+    let mut p_f64 = base_params(&scenes_f64, bbox, wgs84_ref());
     p_f64.fixed_dims = Some((4, 4));
     p_f64.want_array = true;
     p_f64.return_mask = false;
@@ -337,7 +337,7 @@ async fn crs_mosaic_rounds_resampled_uint8_scenes_2059() {
     }
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let scenes = vec![vec!["mem://crs_2059_a.tif".to_string()], vec!["mem://crs_2059_b.tif".to_string()]];
-    let mut p = base_params(&scenes, [0.0, 0.0, 1.0, 1.0], &CrsModel::Geographic);
+    let mut p = base_params(&scenes, [0.0, 0.0, 1.0, 1.0], wgs84_ref());
     p.selection = Some(Selection::Mean);
     p.resampling = ResampleMode::Bilinear;
     p.want_array = true;
@@ -434,7 +434,7 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
         (Selection::QualityHigh, 20.0f32),
         (Selection::QualityLow, 80.0f32),
     ] {
-        let mut p = base_params(&qe_scenes, bbox, &CrsModel::Geographic);
+        let mut p = base_params(&qe_scenes, bbox, wgs84_ref());
         p.fixed_dims = Some((4, 4));
         p.selection = Some(sel);
         p.quality_expr = Some("b2");
@@ -456,7 +456,7 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
         vec![vec!["mem://crs_mean_u16.tif".to_string()], vec!["mem://crs_mean_f32.tif".to_string()]],
         vec![vec!["mem://crs_mean_f32.tif".to_string()], vec!["mem://crs_mean_u16.tif".to_string()]],
     ] {
-        let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+        let mut p = base_params(&scenes, bbox, wgs84_ref());
         p.fixed_dims = Some((4, 4));
         p.selection = Some(Selection::Mean);
         p.want_array = true;
@@ -475,7 +475,7 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
         vec!["mem://crs_lb_f32_s1.tif".to_string()],
         vec!["mem://crs_lb_f32_s2.tif".to_string()],
     ];
-    let mut p_lb32 = base_params(&lb_f32, bbox, &CrsModel::Geographic);
+    let mut p_lb32 = base_params(&lb_f32, bbox, wgs84_ref());
     p_lb32.fixed_dims = Some((4, 4));
     p_lb32.selection = Some(Selection::LastBandHigh);
     p_lb32.want_array = true;
@@ -495,7 +495,7 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
         vec!["mem://crs_lb_f64_s1.tif".to_string()],
         vec!["mem://crs_lb_f64_s2.tif".to_string()],
     ];
-    let mut p_lb64 = base_params(&lb_f64, bbox, &CrsModel::Geographic);
+    let mut p_lb64 = base_params(&lb_f64, bbox, wgs84_ref());
     p_lb64.fixed_dims = Some((4, 4));
     p_lb64.selection = Some(Selection::LastBandHigh);
     p_lb64.want_array = true;
@@ -511,7 +511,7 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     );
 
     // Test 4: Lowered SingleBand (`band_1based: 1`, `quality_expr: "b2"`) on 2-band scenes
-    let mut p_sb = base_params(&qe_scenes, bbox, &CrsModel::Geographic);
+    let mut p_sb = base_params(&qe_scenes, bbox, wgs84_ref());
     p_sb.fixed_dims = Some((4, 4));
     p_sb.selection = Some(Selection::QualityHigh);
     p_sb.quality_expr = Some("b2");
@@ -569,7 +569,7 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
         vec!["mem://crs_ma_u16_a.tif".to_string(), "mem://crs_ma_f32_a.tif".to_string()],
         vec!["mem://crs_ma_u16_b.tif".to_string(), "mem://crs_ma_f32_b.tif".to_string()],
     ];
-    let mut p_ma = base_params(&ma_mean_scenes, bbox, &CrsModel::Geographic);
+    let mut p_ma = base_params(&ma_mean_scenes, bbox, wgs84_ref());
     p_ma.fixed_dims = Some((4, 4));
     p_ma.selection = Some(Selection::Mean);
     p_ma.want_array = true;
@@ -594,7 +594,7 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
         vec!["mem://crs_ma_lb_v1.tif".to_string(), "mem://crs_ma_lb_s1.tif".to_string()],
         vec!["mem://crs_ma_lb_v2.tif".to_string(), "mem://crs_ma_lb_s2.tif".to_string()],
     ];
-    let mut p_malb = base_params(&ma_lb_scenes, bbox, &CrsModel::Geographic);
+    let mut p_malb = base_params(&ma_lb_scenes, bbox, wgs84_ref());
     p_malb.fixed_dims = Some((4, 4));
     p_malb.selection = Some(Selection::LastBandHigh);
     p_malb.want_array = true;
@@ -634,7 +634,7 @@ async fn crs_mosaic_bidx_without_expression_scores_selected_band() {
         vec!["mem://crs_bidx_s1.tif".to_string()],
         vec!["mem://crs_bidx_s2.tif".to_string()],
     ];
-    let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+    let mut p = base_params(&scenes, bbox, wgs84_ref());
     p.fixed_dims = Some((4, 4));
     p.selection = Some(Selection::QualityHigh);
     p.quality_expr = Some("b1");
@@ -676,7 +676,7 @@ async fn numeric_mosaic_keeps_a_wide_sample_after_scene_64() {
     for position in [64, 65] {
         let mut scenes = vec![vec![narrow.to_string()]; 65];
         scenes[position - 1] = vec![wide.to_string()];
-        let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+        let mut p = base_params(&scenes, bbox, wgs84_ref());
         p.fixed_dims = Some((4, 4));
         p.selection = Some(Selection::Highest);
         p.want_array = true;
@@ -714,7 +714,7 @@ async fn numeric_first_only_opens_scenes_needed_for_coverage() {
         let scenes: Vec<_> = [front, wide, rear].map(|href| vec![href.to_owned()]).into();
         let store = GatedStore::new(mem.clone(), GateMode::Exact(front.into()), None);
         let tiler = TilerContext::new(store.clone(), 0);
-        let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+        let mut p = base_params(&scenes, bbox, wgs84_ref());
         p.fixed_dims = Some((4, 4));
         p.want_array = true;
         p.return_mask = false;
@@ -745,4 +745,9 @@ async fn numeric_first_only_opens_scenes_needed_for_coverage() {
         opened.dedup();
         assert_eq!(opened, expected_opens);
     }
+}
+
+fn wgs84_ref() -> &'static CrsModel {
+    static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
+    W.get_or_init(|| CrsModel::WGS84)
 }

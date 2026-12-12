@@ -3,14 +3,16 @@
 
 use std::sync::Arc;
 
-use cogzilla_parquet::{
-    SPECULATIVE_FOOTER_BYTES, aggregate_spatial_bounds, extract_rg_bbox_evidence_with_meta,
-    find_bbox_cols, is_geoparquet_path, parse_footer_with_fetch, parse_geo_metadata,
-};
+use cogzilla_tiler::is_geoparquet_path;
 use cogzilla_tiler::{
     ByteStore, CogBlockStore, CogReader, DatasetReader, PinnedTailReader, TilerContext,
     ZarrAssetOpenOpts, ZarrCaches, build_zarr_asset_info_value, open_zarr_asset,
 };
+use parqour::geoparquet::{
+    SpatialBoundEvidence, aggregate_spatial_bounds, extract_rg_bbox_evidence, find_bbox_cols,
+    parse_geo_metadata,
+};
+use parqour::{ParquetFile, ReadError};
 use serde_json::{Value, json};
 
 use crate::MlError;
@@ -208,54 +210,59 @@ async fn inspect_stac_item<S: ByteStore>(store: &S, uri: &str) -> Result<Value, 
 }
 
 async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, MlError> {
-    let mut tail_reader =
-        PinnedTailReader::open(store, uri, SPECULATIVE_FOOTER_BYTES, 0, None, None)
-            .await?
-            .ok_or_else(|| MlError::InvalidArgument(format!("unable to determine size of {uri:?}")))?;
+    let mut tail_reader = PinnedTailReader::open(store, uri, ParquetFile::TAIL_HINT, 0, None, None)
+        .await?
+        .ok_or_else(|| MlError::InvalidArgument(format!("unable to determine size of {uri:?}")))?;
     let total_size = tail_reader.file_size;
     let tail_clone = tail_reader.tail.clone();
-    let meta = parse_footer_with_fetch(
-        &tail_clone,
-        total_size,
-        |offset, length| {
-            let reader = &mut tail_reader;
-            async move { reader.fetch_range(store, offset, length, None).await.map_err(MlError::from) }
-        },
-        MlError::from,
-    )
-    .await?;
+    let file = ParquetFile::open_with(&tail_clone, total_size, |range| {
+        let reader = &mut tail_reader;
+        async move {
+            reader
+                .fetch_range(store, range.start(), range.len(), None)
+                .await
+                .map_err(MlError::from)
+        }
+    })
+    .await
+    .map_err(|e| match e {
+        ReadError::Fetch(e) => e,
+        ReadError::Parquet(e) => MlError::from(e),
+    })?;
+    let meta = file.metadata();
 
-    let geo = parse_geo_metadata(&meta)?;
+    let geo = parse_geo_metadata(meta)?;
     let covering = geo
         .as_ref()
         .and_then(|g| g.primary())
-        .and_then(|c| c.covering_bbox.as_ref());
-    let bbox_cols = find_bbox_cols(&meta, covering);
-    let rg_bounds: Vec<cogzilla_parquet::SpatialBoundEvidence> = meta
-        .row_groups
+        .and_then(|c| c.covering_bbox());
+    let bbox_cols = find_bbox_cols(meta, covering);
+    let rg_bounds: Vec<SpatialBoundEvidence> = meta
+        .row_groups()
         .iter()
-        .map(|rg| extract_rg_bbox_evidence_with_meta(rg, bbox_cols, &meta))
+        .map(|rg| extract_rg_bbox_evidence(rg, bbox_cols, meta))
         .collect();
     let spatial_bounds = aggregate_spatial_bounds(&rg_bounds).known_outer_bound();
 
     let columns: Vec<Value> = meta
-        .leaves
+        .leaves()
         .iter()
         .map(|l| {
             json!({
-                "path": l.path.join("."),
-                "physical_type": format!("{:?}", l.physical_type),
-                "logical_type": l.logical_type.map(|lt| format!("{lt:?}")),
+                "path": l.path().join("."),
+                "physical_type": format!("{:?}", l.physical_type()),
+                "logical_type": l.logical_type().map(|lt| format!("{lt:?}")),
             })
         })
         .collect();
 
     let mut asset_keys: Vec<String> = meta
-        .leaves
+        .leaves()
         .iter()
         .filter_map(|l| {
-            if l.path.len() >= 2 && l.path[0] == "assets" {
-                Some(l.path[1].clone())
+            let path = l.path();
+            if path.len() >= 2 && path[0] == "assets" {
+                Some(path[1].clone())
             } else {
                 None
             }
@@ -270,13 +277,13 @@ async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, Ml
         let mut max_s: Option<String> = None;
         let mut min_i: Option<i64> = None;
         let mut max_i: Option<i64> = None;
-        let order = meta.column_order(dt_leaf.leaf_index);
-        for rg in &meta.row_groups {
+        let order = meta.column_order(dt_leaf.leaf_index());
+        for rg in meta.row_groups() {
             let st = rg
-                .columns
-                .get(dt_leaf.leaf_index)
-                .and_then(|c| c.meta_data.as_ref())
-                .and_then(|m| m.statistics.as_ref());
+                .columns()
+                .get(dt_leaf.leaf_index())
+                .and_then(|c| c.meta_data())
+                .and_then(|m| m.statistics());
             if let Some(st) = st {
                 if let Some((lo, hi)) = st.min_max_str(dt_leaf, order) {
                     min_s = Some(match min_s {
@@ -303,16 +310,16 @@ async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, Ml
     Ok(json!({
         "kind": "geoparquet",
         "uri": uri,
-        "num_rows": meta.num_rows,
-        "row_group_count": meta.row_groups.len(),
+        "num_rows": meta.num_rows(),
+        "row_group_count": meta.row_groups().len(),
         "spatial_bounds": spatial_bounds,
         "temporal_span": temporal_span,
         "geo": geo.as_ref().map(|g| json!({
-            "version": g.version,
-            "primary_column": g.primary_column,
-            "encoding": g.primary().map(|p| p.encoding.as_str()),
-            "geometry_types": g.primary().map(|p| &p.geometry_types),
-            "bbox": g.primary().and_then(|p| p.bbox),
+            "version": g.version(),
+            "primary_column": g.primary_column(),
+            "encoding": g.primary().map(|p| p.encoding()),
+            "geometry_types": g.primary().map(|p| p.geometry_types()),
+            "bbox": g.primary().and_then(|p| p.bbox()),
         })),
         "asset_keys": asset_keys,
         "columns": columns,
@@ -335,8 +342,14 @@ pub fn format_inspect_human(val: &Value) -> String {
                 .and_then(|c| c.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            let comp = val.get("compression").and_then(Value::as_str).unwrap_or("?");
-            let ovr = val.get("overview_count").and_then(Value::as_u64).unwrap_or(0);
+            let comp = val
+                .get("compression")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let ovr = val
+                .get("overview_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             out.push_str(&format!(
                 "CRS:     {crs}\nShape:   {b} x {h} x {w} ({dt})\nCodec:   {comp}\nOverviews: {ovr}\n"
             ));
@@ -360,11 +373,7 @@ pub fn format_inspect_human(val: &Value) -> String {
             let t = val
                 .get("time_steps")
                 .and_then(Value::as_u64)
-                .unwrap_or_else(|| {
-                    val.get("info")
-                        .map(extract_zarr_time_steps)
-                        .unwrap_or(0)
-                });
+                .unwrap_or_else(|| val.get("info").map(extract_zarr_time_steps).unwrap_or(0));
             out.push_str(&format!("Grid:    {w} x {h} (time_steps={t})\n"));
         }
         _ => {

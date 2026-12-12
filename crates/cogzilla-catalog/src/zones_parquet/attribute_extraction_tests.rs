@@ -2,18 +2,14 @@ use super::test_parquet_builder::{
     GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
 };
 use super::*;
-use cogzilla_io::MemoryByteStore;
-use cogzilla_parquet::CompressionCodec;
-use cogzilla_parquet::writer::{
-    GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
+use crate::parquet_fixture::writer::{
+    GeoParquetSpec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
     write_geoparquet,
 };
+use cogzilla_io::MemoryByteStore;
+use parqour::CompressionCodec;
 
-fn single_row_geoparquet(
-    col_name: &str,
-    col_kind: TestColKind,
-    val: ZoneValue,
-) -> MemoryByteStore {
+fn single_row_geoparquet(col_name: &str, col_kind: TestColKind, val: ZoneValue) -> MemoryByteStore {
     let mut props = BTreeMap::new();
     props.insert(col_name.to_string(), val);
     let row = RowSpec {
@@ -37,11 +33,18 @@ fn single_row_geoparquet(
 
 #[tokio::test]
 async fn extracts_signed_int32_id() {
-    let store = single_row_geoparquet("zid", TestColKind::Int32 { signed: true }, ZoneValue::Int(-42));
+    let store = single_row_geoparquet(
+        "zid",
+        TestColKind::Int32 { signed: true },
+        ZoneValue::Int(-42),
+    );
     let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
         .await
         .unwrap();
-    let mut stream = src.prepare_query(None, Some("zid"), None, 10).await.unwrap();
+    let mut stream = src
+        .prepare_query(None, Some("zid"), None, 10)
+        .await
+        .unwrap();
     let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
     assert_eq!(feat.id, Some(ZoneValue::Int(-42)));
     assert_eq!(feat.properties.get("zid"), Some(&ZoneValue::Int(-42)));
@@ -50,7 +53,11 @@ async fn extracts_signed_int32_id() {
 #[tokio::test]
 async fn extracts_unsigned_int32_property() {
     let val = u64::from(u32::MAX);
-    let store = single_row_geoparquet("u32_col", TestColKind::Int32 { signed: false }, ZoneValue::UInt(val));
+    let store = single_row_geoparquet(
+        "u32_col",
+        TestColKind::Int32 { signed: false },
+        ZoneValue::UInt(val),
+    );
     let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
         .await
         .unwrap();
@@ -62,11 +69,18 @@ async fn extracts_unsigned_int32_property() {
 #[tokio::test]
 async fn extracts_signed_int64_id() {
     let val = -9_000_000_000i64;
-    let store = single_row_geoparquet("zid64", TestColKind::Int64 { signed: true }, ZoneValue::Int(val));
+    let store = single_row_geoparquet(
+        "zid64",
+        TestColKind::Int64 { signed: true },
+        ZoneValue::Int(val),
+    );
     let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
         .await
         .unwrap();
-    let mut stream = src.prepare_query(None, Some("zid64"), None, 10).await.unwrap();
+    let mut stream = src
+        .prepare_query(None, Some("zid64"), None, 10)
+        .await
+        .unwrap();
     let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
     assert_eq!(feat.id, Some(ZoneValue::Int(val)));
 }
@@ -74,7 +88,11 @@ async fn extracts_signed_int64_id() {
 #[tokio::test]
 async fn extracts_unsigned_int64_property() {
     let val = u64::MAX - 7;
-    let store = single_row_geoparquet("u64_col", TestColKind::Int64 { signed: false }, ZoneValue::UInt(val));
+    let store = single_row_geoparquet(
+        "u64_col",
+        TestColKind::Int64 { signed: false },
+        ZoneValue::UInt(val),
+    );
     let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
         .await
         .unwrap();
@@ -85,11 +103,18 @@ async fn extracts_unsigned_int64_property() {
 
 #[tokio::test]
 async fn extracts_utf8_id() {
-    let store = single_row_geoparquet("name", TestColKind::String, ZoneValue::String("zone-alpha".into()));
+    let store = single_row_geoparquet(
+        "name",
+        TestColKind::String,
+        ZoneValue::String("zone-alpha".into()),
+    );
     let src = GeoparquetZoneSource::open_with_store(store, "mem://attr.parquet", 0)
         .await
         .unwrap();
-    let mut stream = src.prepare_query(None, Some("name"), None, 10).await.unwrap();
+    let mut stream = src
+        .prepare_query(None, Some("name"), None, 10)
+        .await
+        .unwrap();
     let feat = stream.next_batch().await.unwrap().unwrap().remove(0);
     assert_eq!(feat.id, Some(ZoneValue::String("zone-alpha".into())));
 }
@@ -160,11 +185,9 @@ async fn extracts_null_values_in_optional_columns() {
             ]),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        geometry_types: vec!["Point".into()],
-        bbox_column: None,
-        ..GeoParquetV11Spec::default()
-    };
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Point"])
+        .without_bbox_column();
     let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
     let store = MemoryByteStore::new();
     store.insert("mem://nulls.parquet", bytes);
@@ -177,7 +200,10 @@ async fn extracts_null_values_in_optional_columns() {
     assert_eq!(batch.len(), 2);
     assert_eq!(batch[0].id, Some(ZoneValue::Int(10)));
     assert_eq!(batch[0].properties.get("label"), Some(&ZoneValue::Null));
-    assert_eq!(batch[0].properties.get("score"), Some(&ZoneValue::Float(1.5)));
+    assert_eq!(
+        batch[0].properties.get("score"),
+        Some(&ZoneValue::Float(1.5))
+    );
     assert_eq!(batch[1].id, Some(ZoneValue::Null));
     assert_eq!(
         batch[1].properties.get("label"),
@@ -283,8 +309,8 @@ fn encode_json_str_array_escapes_special_chars() {
 #[test]
 fn format_uuid_bytes_formats_rfc4122_lowercase_hex() {
     let raw: [u8; 16] = [
-        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
-        0x32, 0x10,
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
+        0x10,
     ];
     assert_eq!(
         format_uuid_bytes(&raw),

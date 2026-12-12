@@ -52,7 +52,11 @@ impl std::str::FromStr for Selection {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let trimmed = s.trim();
         let lower = trimmed.to_ascii_lowercase();
-        let normalized = if lower == "std" { "stdev" } else { lower.as_str() };
+        let normalized = if lower == "std" {
+            "stdev"
+        } else {
+            lower.as_str()
+        };
         Self::parse(normalized).ok_or_else(|| {
             PixelSelectionError(format!(
                 "unknown pixel selection method '{trimmed}' (expected one of: first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, quality_high, quality_low, or p1..p99)"
@@ -151,7 +155,10 @@ impl Selection {
 
     /// Whether the method buffers all scene planes in memory before finishing (`State::All`).
     pub const fn holds_scenes(self) -> bool {
-        matches!(self, Self::Median | Self::Percentile(_) | Self::Iqr | Self::Medoid)
+        matches!(
+            self,
+            Self::Median | Self::Percentile(_) | Self::Iqr | Self::Medoid
+        )
     }
 
     /// Whether the method truncates floating averages/quantiles back to whole numbers on integer inputs.
@@ -195,7 +202,9 @@ impl LastBandScore {
                 return Some(Ordering::Greater);
             }
             Some(integer.cmp(&(float as i128)).then_with(|| {
-                0.0f64.partial_cmp(&float.fract()).unwrap_or(Ordering::Equal)
+                0.0f64
+                    .partial_cmp(&float.fract())
+                    .unwrap_or(Ordering::Equal)
             }))
         }
         let integer = |score| match score {
@@ -299,7 +308,9 @@ macro_rules! integer_sample {
             }
             fn distance_from_midpoint(self, lo: Self, hi: Self) -> f64 {
                 // Center exact integers before converting the distance for the medoid score.
-                let (Some(v), Some(lo), Some(hi)) = (self, lo, hi) else { return f64::NAN };
+                let (Some(v), Some(lo), Some(hi)) = (self, lo, hi) else {
+                    return f64::NAN;
+                };
                 (2 * i128::from(v) - i128::from(lo) - i128::from(hi)) as f64 * 0.5
             }
         }
@@ -343,17 +354,30 @@ enum State<T> {
     /// `first`, `highest`, and `lowest`: the value kept so far.
     Kept(Vec<T>),
     /// The retained planes and the original comparison score for the retained last band.
-    LastBand { kept: Vec<T>, scores: Vec<LastBandScore> },
+    LastBand {
+        kept: Vec<T>,
+        scores: Vec<LastBandScore>,
+    },
     /// `quality_high` and `quality_low`: full scene tuple for the highest/lowest
     /// quality score seen so far at each pixel (`scores` initialized to `f64::NAN`),
     /// together with the validated scalar quality-score program and the number of
     /// input bands `program` indexes (normally `bands`, or raw scene bands when an
     /// expression transforms the output planes before folding).
     #[cfg(feature = "expr-vm")]
-    Scored { kept: Vec<T>, scores: Vec<f64>, program: crate::point_expr::Program, score_bands: usize },
+    Scored {
+        kept: Vec<T>,
+        scores: Vec<f64>,
+        program: crate::point_expr::NumexprProgram,
+        score_bands: usize,
+    },
     /// `mean` and `stdev`: the sum, the sum of squared distances from the mean and how many
     /// values went into them.
-    Moments { anchor: Vec<f64>, sum: Vec<f64>, squares: Vec<f64>, count: Vec<u32> },
+    Moments {
+        anchor: Vec<f64>,
+        sum: Vec<f64>,
+        squares: Vec<f64>,
+        count: Vec<u32>,
+    },
     /// `median`, percentiles, `iqr`, and `medoid`: every scene's values, scene after scene.
     All(Vec<Vec<T>>),
     /// `count`: how many scenes had a value in the first band.
@@ -368,7 +392,9 @@ impl Fold<f32> {
     pub fn add_le_bytes(&mut self, scene: &[u8], integer: bool) {
         debug_assert_eq!(scene.len(), self.bands * self.pixels * 4);
         self.add(
-            scene.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])),
+            scene
+                .chunks_exact(4)
+                .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])),
             integer,
         );
     }
@@ -464,7 +490,12 @@ impl Fold<f32> {
                 }
             }
             #[cfg(feature = "expr-vm")]
-            State::Scored { kept, scores, program, score_bands } => {
+            State::Scored {
+                kept,
+                scores,
+                program,
+                score_bands,
+            } => {
                 self.scenes += 1;
                 self.integer &= integer;
                 if scene.len() < kept.len() || *score_bands != self.bands {
@@ -526,9 +557,9 @@ impl<T: Sample> Fold<T> {
                             method.name()
                         )));
                     };
-                    let program = crate::point_expr::Program::parse(expr_str, score_bands)
-                        .map_err(PixelSelectionError)?;
-                    if program.len() != 1 {
+                    let program = crate::point_expr::NumexprProgram::parse(expr_str, score_bands)
+                        .map_err(|e| PixelSelectionError(e.to_string()))?;
+                    if program.outputs().len() != 1 {
                         return Err(PixelSelectionError(
                             "quality_expr must evaluate to a single scalar expression".into(),
                         ));
@@ -557,9 +588,9 @@ impl<T: Sample> Fold<T> {
                     )));
                 }
                 match method {
-                    Selection::First
-                    | Selection::Highest
-                    | Selection::Lowest => State::Kept(vec![T::NAN; len]),
+                    Selection::First | Selection::Highest | Selection::Lowest => {
+                        State::Kept(vec![T::NAN; len])
+                    }
                     Selection::LastBandLow | Selection::LastBandHigh => State::LastBand {
                         kept: vec![T::NAN; len],
                         scores: vec![LastBandScore::Float(f64::NAN); pixels],
@@ -651,7 +682,9 @@ impl<T: Sample> Fold<T> {
                     .saturating_add(pixels.saturating_mul(std::mem::size_of::<f64>()));
             }
             Selection::LastBandHigh | Selection::LastBandLow => {
-                return bands.saturating_mul(pixels).saturating_mul(std::mem::size_of::<T>())
+                return bands
+                    .saturating_mul(pixels)
+                    .saturating_mul(std::mem::size_of::<T>())
                     .saturating_add(pixels.saturating_mul(std::mem::size_of::<LastBandScore>()));
             }
             Selection::Count => return pixels.saturating_mul(std::mem::size_of::<T>()),
@@ -707,7 +740,8 @@ impl<T: Sample> Fold<T> {
             return;
         };
         let scene: Vec<T> = scene.take(kept.len()).collect();
-        if scene.len() != kept.len() || exact_scores.is_some_and(|v| v.values.len() != self.pixels) {
+        if scene.len() != kept.len() || exact_scores.is_some_and(|v| v.values.len() != self.pixels)
+        {
             return;
         }
         self.scenes += 1;
@@ -774,7 +808,12 @@ impl<T: Sample> Fold<T> {
                 }
             }
             #[cfg(feature = "expr-vm")]
-            State::Scored { kept, scores, program, score_bands } => {
+            State::Scored {
+                kept,
+                scores,
+                program,
+                score_bands,
+            } => {
                 let high = self.method != Selection::QualityLow;
                 let pixels = self.pixels;
                 let bands = self.bands;
@@ -794,7 +833,12 @@ impl<T: Sample> Fold<T> {
                     program,
                 );
             }
-            State::Moments { anchor, sum, squares, count } => {
+            State::Moments {
+                anchor,
+                sum,
+                squares,
+                count,
+            } => {
                 let track_sq = !squares.is_empty();
                 for (i, v) in scene.enumerate().take(sum.len()) {
                     if !v.is_nan() {
@@ -848,7 +892,12 @@ impl<T: Sample> Fold<T> {
         let _ = score_scene;
         match &mut self.state {
             #[cfg(feature = "expr-vm")]
-            State::Scored { kept, scores, program, score_bands } => {
+            State::Scored {
+                kept,
+                scores,
+                program,
+                score_bands,
+            } => {
                 self.scenes += 1;
                 self.integer &= integer;
                 let high = self.method != Selection::QualityLow;
@@ -888,7 +937,12 @@ impl<T: Sample> Fold<T> {
         let _ = score_planes;
         match &mut self.state {
             #[cfg(feature = "expr-vm")]
-            State::Scored { kept, scores, program, score_bands } => {
+            State::Scored {
+                kept,
+                scores,
+                program,
+                score_bands,
+            } => {
                 self.scenes += 1;
                 self.integer &= integer;
                 let high = self.method != Selection::QualityLow;
@@ -928,7 +982,7 @@ impl<T: Sample> Fold<T> {
         score_scene: &[T],
         kept: &mut [T],
         scores: &mut [f64],
-        program: &crate::point_expr::Program,
+        program: &crate::point_expr::NumexprProgram,
     ) {
         Self::score_and_keep_with(
             high,
@@ -954,8 +1008,11 @@ impl<T: Sample> Fold<T> {
         score_at: impl Fn(usize, usize) -> T,
         kept: &mut [T],
         scores: &mut [f64],
-        program: &crate::point_expr::Program,
+        program: &crate::point_expr::NumexprProgram,
     ) {
+        let Some(output) = program.outputs().next() else {
+            return;
+        };
         let mut px_bands = vec![f64::NAN; score_bands];
         for i in 0..pixels {
             if (0..bands).all(|b| scene[b * pixels + i].is_nan()) {
@@ -965,10 +1022,14 @@ impl<T: Sample> Fold<T> {
                 let v = score_at(b, i);
                 *slot = if v.is_nan() { f64::NAN } else { v.to_f64() };
             }
-            let score = program.eval(0, &px_bands);
+            let score = output.eval(&px_bands);
             if score.is_finite() {
                 let better = scores[i].is_nan()
-                    || if high { score > scores[i] } else { score < scores[i] };
+                    || if high {
+                        score > scores[i]
+                    } else {
+                        score < scores[i]
+                    };
                 if better {
                     scores[i] = score;
                     for b in 0..bands {
@@ -1012,7 +1073,9 @@ impl<T: Sample> Fold<T> {
     /// every value is there. rio-tiler stops reading then.
     pub fn is_done(&self) -> bool {
         match (&self.state, self.method) {
-            (State::Kept(kept), Selection::First) => self.scenes > 0 && kept.iter().all(|v| !v.is_nan()),
+            (State::Kept(kept), Selection::First) => {
+                self.scenes > 0 && kept.iter().all(|v| !v.is_nan())
+            }
             _ => false,
         }
     }
@@ -1045,11 +1108,19 @@ impl<T: Sample> Fold<T> {
             State::Kept(kept) => kept,
             State::LastBand { mut kept, .. } => {
                 kept.truncate(len - self.pixels);
-                return Some(Selected { bands: self.bands - 1, values: kept });
+                return Some(Selected {
+                    bands: self.bands - 1,
+                    values: kept,
+                });
             }
             #[cfg(feature = "expr-vm")]
             State::Scored { kept, .. } => kept,
-            State::Moments { sum, squares, count, .. } => {
+            State::Moments {
+                sum,
+                squares,
+                count,
+                ..
+            } => {
                 let mut values = vec![T::NAN; len];
                 for i in 0..len {
                     if count[i] == 0 {
@@ -1102,7 +1173,11 @@ impl<T: Sample> Fold<T> {
                         Selection::Iqr => {
                             // IQR is a dispersion metric: keep floating-point precision even on
                             // whole-number rasters, and return 0.0 when only one valid scene exists.
-                            *out = if n == 1 { T::ZERO } else { T::from_f64(iqr_linear(&mut column)) };
+                            *out = if n == 1 {
+                                T::ZERO
+                            } else {
+                                T::from_f64(iqr_linear(&mut column))
+                            };
                         }
                         _ => unreachable!(),
                     }
@@ -1110,9 +1185,17 @@ impl<T: Sample> Fold<T> {
                 values
             }
             // One band, and no pixel of it is masked.
-            State::Count(counts) => return Some(Selected { bands: 1, values: counts }),
+            State::Count(counts) => {
+                return Some(Selected {
+                    bands: 1,
+                    values: counts,
+                });
+            }
         };
-        Some(Selected { bands: self.bands, values })
+        Some(Selected {
+            bands: self.bands,
+            values,
+        })
     }
 }
 

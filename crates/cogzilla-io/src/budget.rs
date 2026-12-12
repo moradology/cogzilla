@@ -644,7 +644,9 @@ impl<K: Eq + Hash + Clone> std::fmt::Debug for FlightLockRegistry<K> {
 
 impl<K: Eq + Hash + Clone> FlightLockRegistry<K> {
     pub fn new() -> Self {
-        Self { map: SyncMap::new() }
+        Self {
+            map: SyncMap::new(),
+        }
     }
 
     /// Synchronously enroll `key` in the registry and return an unacquired [`FlightLockGuard`]
@@ -931,9 +933,8 @@ impl<V> SingleflightLruCache<V> {
     }
 
     pub fn retain_keys(&self, mut keep: impl FnMut(&str) -> bool) {
-        self.budget.remove_where(&self.map, |k, entry| {
-            (!keep(k)).then_some(entry.bytes)
-        });
+        self.budget
+            .remove_where(&self.map, |k, entry| (!keep(k)).then_some(entry.bytes));
     }
 
     /// Clear the cache, bumping `clear_epoch` and invoking `detach` while holding
@@ -1064,7 +1065,9 @@ impl<K: Eq + Hash + Clone, E> EvictTarget for StampedMapEvictTarget<'_, K, E> {
     fn remove_if_cold(&self, key: &K, expected_stamp: u64) -> Option<u64> {
         let stamp = self.stamp;
         self.map
-            .remove_if(key, |_, v| stamp(v).load(Ordering::Relaxed) == expected_stamp)
+            .remove_if(key, |_, v| {
+                stamp(v).load(Ordering::Relaxed) == expected_stamp
+            })
             .map(|(_, v)| self.units.map_or(1, |u| u(&v)))
     }
 

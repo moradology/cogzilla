@@ -4,19 +4,14 @@ kind: invariant
 crates:
   - cogzilla-zonal
 paths:
-  - crates/cogzilla-zonal/src/burn.rs
-  - crates/cogzilla-zonal/src/burn/tests.rs
+  - crates/cogzilla-zonal/src/crs.rs
 enforced_by:
-  - crates/cogzilla-zonal/src/burn/tests.rs::merge_modes_and_first_with_class_equal_to_background
-  - crates/cogzilla-zonal/src/burn/tests.rs::multipolygon_and_nested_geometry_collection_share_instance_id
-  - crates/cogzilla-zonal/src/burn/tests.rs::error_guards_nan_negative_allocation_singular_and_hole_preservation
-  - crates/cogzilla-zonal/src/burn/tests.rs::burn_zone_iter_streaming_and_antimeridian
-  - crates/cogzilla-zonal/src/burn/tests.rs::multi_hole_polygon_and_overlapping_zones_fractional_and_instance_merge
+  - unenforced
 ---
 
 # Zonal label rasterization merge modes, occupancy tracking, and instance IDs
 
-`burn_zones_to_grid` and `burn_zone_iter` in [crates/cogzilla-zonal/src/burn.rs](../../../crates/cogzilla-zonal/src/burn.rs) rasterize vector features into class-ID, instance-ID, and fractional-coverage label masks (used by `cogzilla-ml` chipping and zonal analytics).
+`burn_zones_to_grid` and `burn_zone_iter` in [exactcover/src/burn.rs](https://github.com/moradology/exactcover/blob/main/src/burn.rs) rasterize vector features into class-ID, instance-ID, and fractional-coverage label masks (used by `cogzilla-ml` chipping and zonal analytics).
 
 ## Invariants
 
@@ -27,6 +22,9 @@ enforced_by:
 
 ## Verify
 
+The [upstream tests](https://github.com/moradology/exactcover/tree/main/src/burn) run in the library repository.
+
 ```bash
-RUST_MIN_STACK=8388608 cargo test -p cogzilla-zonal --locked --lib burn::tests
+# In the exactcover checkout at the revision in Cogzilla Cargo.lock
+RUST_MIN_STACK=16777216 cargo test --lib burn
 ```

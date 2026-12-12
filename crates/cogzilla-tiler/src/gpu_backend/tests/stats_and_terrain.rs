@@ -1,6 +1,7 @@
 use super::super::*;
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
-use cogzilla_kernel::{ColormapName, ExprProgram, LuptonParams};
+use cogzilla_kernel::{ColormapName, LuptonParams};
+use crate::ExprProgram;
 use cogzilla_proj::CoordPlan;
 
 #[test]
@@ -255,9 +256,9 @@ fn resolve_styled_rgb_lut_applies_formula_before_builtin_colormap() {
     let cf = ColorFormula::parse("Gamma RGB 2.0").expect("parse gamma");
     let gpu_lut =
         GpuBackend::resolve_styled_rgb_lut(ColormapName::Viridis, None, Some(&cf)).unwrap();
-    let viridis = ColormapName::Viridis.lut().rgb;
+    let viridis = *ColormapName::Viridis.lut().rgb();
     for i in 0..256 {
-        let (mapped_idx, _, _) = cf.apply_rgb(i as u8, i as u8, i as u8);
+        let [mapped_idx, _, _] = cf.apply([i as u8, i as u8, i as u8]);
         assert_eq!(
             gpu_lut[i], viridis[mapped_idx as usize],
             "mismatch at byte {i}: color_formula must apply before built-in colormap lookup"
@@ -344,7 +345,7 @@ fn encode_indexed_u8_png_emits_l_and_la_for_grayscale_lut() {
     assert_eq!(masked[25], 4, "masked grayscale PNG must use color_type 4 (LA)");
 
     // Colored LUT -> PNG color_type 3 (Indexed P)
-    let viridis = ColormapName::Viridis.lut().rgb;
+    let viridis = *ColormapName::Viridis.lut().rgb();
     let colored = encode_indexed_u8_png(&[0, 128, 200, 255], 2, 2, &viridis);
     assert_eq!(colored[25], 3, "colored LUT PNG must use color_type 3 (Indexed P)");
 }
@@ -568,7 +569,7 @@ async fn shaded_relief_cpu_gpu_parity() {
     let style = SingleBandStyle {
         rescale_min: 0.0,
         rescale_max: 4000.0,
-        colormap: ColormapName::from_str_opt("terrain").unwrap(),
+        colormap: cogzilla_kernel::parse_catalog_name("terrain").unwrap(),
         resample: ResampleMode::Lanczos,
         format: OutputFormat::RawRgba,
     };
@@ -737,8 +738,8 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         shadow_radius: 64,
         penumbra_deg: 0.533,
     };
-    let terrain_cmap = ColormapName::from_str_opt("terrain").unwrap();
-    let terrain_lut = terrain_cmap.lut().rgb;
+    let terrain_cmap = cogzilla_kernel::parse_catalog_name("terrain").unwrap();
+    let terrain_lut = *terrain_cmap.lut().rgb();
     let sr_style = SingleBandStyle {
         rescale_min: 200.0,
         rescale_max: 1800.0,
@@ -776,7 +777,7 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
         .expect("GPU must execute ShadedRelief + ColorFormula");
     assert_eq!(sr_cf_rgba.len(), N * N * 4);
     let mut sr_cpu_rgba = cogzilla_kernel::render_dem_algorithm::<N>(&plan, &src0, sr, 30.0, &sr_style).to_vec();
-    cf.apply_buffer_in_place(&mut sr_cpu_rgba, 4);
+    cf.apply_rgba(sr_cpu_rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
     let (mut max_cf_diff, mut worst_info) = (0u8, (0usize, [0u8; 4], [0u8; 4]));
     let mut cf_mse = 0.0f64;
     for i in (0..sr_cf_rgba.len().min(sr_cpu_rgba.len())).step_by(4) {

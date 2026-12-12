@@ -1,21 +1,38 @@
 use bytemuck::Zeroable;
+use cogzilla_kernel::expr_vm::wire::{Arity, Pow2};
 use cogzilla_kernel::expr_vm::{
-    DIV_EPSILON, ExprArithmetic, ExprCapabilities, GPU_MAX_BANDS as KERNEL_GPU_MAX_BANDS,
-    GPU_MAX_OPS as KERNEL_GPU_MAX_OPS, MAX_VM_STACK, Op, OpBudget,
+    Arithmetic, Backend, Band, DIV_EPSILON, GPU_MAX_BANDS as KERNEL_GPU_MAX_BANDS,
+    GPU_MAX_OPS as KERNEL_GPU_MAX_OPS, Op, OpBudget, PointwiseProgram, wire,
 };
+
+/// Whether the CPU VM accepts bytecode whose stack peaks at `depth` (`depth` constants
+/// summed pairwise).
+fn cpu_accepts_stack_depth(depth: usize) -> bool {
+    let mut ops = vec![Op::PushConst(1.0); depth];
+    ops.extend(std::iter::repeat_n(Op::Add, depth - 1));
+    PointwiseProgram::from_ops(ops, Vec::<Band>::new()).is_ok()
+}
 
 use super::{GPU_MAX_BANDS, GPU_MAX_OPS, GpuColorFormula, GpuInstr};
 
 /// Pin that every `case <N>u:` in `common_expr_vm.wgsl` is in exact 1-to-1 bijection
-/// with `Op::GPU_WIRE_OPCODES` and that WGSL VM constants match `ExprCapabilities::GPU_WGSL`.
+/// with `wire::OPCODES` and that WGSL VM constants match `Backend::GpuWgsl`.
 #[test]
 fn wgsl_switch_matches_kernel_wire_opcodes() {
-    assert_eq!(GpuInstr::push_const(0.0).opcode, Op::PushConst(0.0).wire_opcode().unwrap());
-    assert_eq!(GpuInstr::load_band(0).opcode, Op::LoadBand(0).wire_opcode().unwrap());
+    // Review the shader dispatch and operand encoding before accepting a wire version bump.
+    assert_eq!(wire::VERSION, 1);
+    assert_eq!(
+        GpuInstr::push_const(0.0).opcode,
+        Op::PushConst(0.0).wire_opcode().unwrap()
+    );
+    assert_eq!(
+        GpuInstr::load_band(0).opcode,
+        Op::LoadBand(0).wire_opcode().unwrap()
+    );
 
     let wgsl = crate::shaders::COMMON_EXPR_VM_WGSL.as_str();
 
-    // Verify WGSL VM constants match `ExprCapabilities::GPU_WGSL` and kernel limits.
+    // Verify WGSL VM constants match `Backend::GpuWgsl` and kernel limits.
     let parse_wgsl_const = |name: &str| -> String {
         wgsl.lines()
             .find_map(|line| {
@@ -37,12 +54,16 @@ fn wgsl_switch_matches_kernel_wire_opcodes() {
     assert_eq!(GPU_MAX_BANDS, KERNEL_GPU_MAX_BANDS);
     assert_eq!(GPU_MAX_OPS, KERNEL_GPU_MAX_OPS);
     assert_eq!(wgsl_max_bands, GPU_MAX_BANDS);
-    assert_eq!(ExprCapabilities::GPU_WGSL.max_bands, Some(wgsl_max_bands));
-    assert_eq!(ExprCapabilities::GPU_WGSL.max_ops, OpBudget::Hard(GPU_MAX_OPS));
-    assert_eq!(wgsl_stack_depth, MAX_VM_STACK);
+    assert_eq!(Backend::GpuWgsl.max_bands(), Some(wgsl_max_bands));
+    assert_eq!(Backend::GpuWgsl.max_ops(), OpBudget::Hard(GPU_MAX_OPS));
+    // The WGSL stack is exactly as deep as the deepest program the CPU VM accepts.
+    assert!(cpu_accepts_stack_depth(wgsl_stack_depth));
+    assert!(!cpu_accepts_stack_depth(wgsl_stack_depth + 1));
     assert_eq!(
-        ExprCapabilities::GPU_WGSL.arithmetic,
-        ExprArithmetic::Tile { div_epsilon: wgsl_div_eps }
+        Backend::GpuWgsl.arithmetic(),
+        Arithmetic::Tile {
+            div_epsilon: wgsl_div_eps
+        }
     );
     assert_eq!(wgsl_div_eps, DIV_EPSILON);
     let mut wgsl_cases: Vec<(String, u32)> = Vec::new();
@@ -68,28 +89,39 @@ fn wgsl_switch_matches_kernel_wire_opcodes() {
             pair[0].1
         );
     }
-    let expected: Vec<(String, u32)> = Op::GPU_WIRE_OPCODES
+    let expected: Vec<(String, u32)> = wire::OPCODES
         .iter()
         .map(|&(name, id)| (name.to_string(), id))
         .collect();
     assert_eq!(
         wgsl_cases.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
         expected.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
-        "common_expr_vm.wgsl switch case IDs drifted from Op::GPU_WIRE_OPCODES"
+        "common_expr_vm.wgsl switch case IDs drifted from wire::OPCODES"
     );
     // Verify each case's ID and that its comment names the matching opcode (for ops >= 28
     // where comments match Op variant names verbatim, plus all pilot ops).
     for ((wname, wid), (ename, eid)) in wgsl_cases.iter().zip(expected.iter()) {
         assert_eq!(wid, eid);
         if *wid >= 28 || matches!(*wid, 13 | 33 | 42) {
-            assert_eq!(wname, ename, "WGSL case {wid}u comment '{wname}' != expected '{ename}'");
+            assert_eq!(
+                wname, ename,
+                "WGSL case {wid}u comment '{wname}' != expected '{ename}'"
+            );
         }
     }
 }
 
 #[test]
 fn gpu_instr_push_const_preserves_f32_bit_patterns() {
-    for v in [0.0f32, -0.0, 1.5, -42.25, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+    for v in [
+        0.0f32,
+        -0.0,
+        1.5,
+        -42.25,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ] {
         let ins = GpuInstr::push_const(v);
         assert_eq!(ins.opcode, Op::PushConst(v).wire_opcode().unwrap());
         assert_eq!(ins.imm_u32, 0);
@@ -148,7 +180,7 @@ fn gpu_instr_op_encodes_arithmetic_math_comparison_bitwise_and_ternary() {
 
 #[test]
 fn gpu_instr_op_u32_encodes_in_arity() {
-    let wire = Op::In(5).wire_opcode().unwrap();
+    let wire = Op::In(Arity::new(5).unwrap()).wire_opcode().unwrap();
     let ins = GpuInstr::op_u32(wire, 5);
     assert_eq!(ins.opcode, 52);
     assert_eq!(ins.imm_u32, 5);
@@ -158,7 +190,7 @@ fn gpu_instr_op_u32_encodes_in_arity() {
 
 #[test]
 fn gpu_instr_op_f32_encodes_mod_pow2_divisor() {
-    let wire = Op::ModPow2(16.0).wire_opcode().unwrap();
+    let wire = Op::ModPow2(Pow2::new(16.0).unwrap()).wire_opcode().unwrap();
     let ins = GpuInstr::op_f32(wire, 16.0);
     assert_eq!(ins.opcode, 32);
     assert_eq!(ins.imm_u32, 0);
@@ -172,14 +204,21 @@ fn cpu_only_opcodes_have_no_gpu_wire_opcode() {
         Op::IsFinite,
         Op::IsNan,
         Op::IsInf,
-        Op::Median(3),
-        Op::Std(3),
-        Op::Var(3),
+        Op::Median(Arity::new(3).unwrap()),
+        Op::Std(Arity::new(3).unwrap()),
+        Op::Var(Arity::new(3).unwrap()),
         Op::LoadStage(0),
     ];
     for op in cpu_only {
-        assert_eq!(op.wire_opcode(), None, "{op:?} should not have a GPU wire opcode");
-        assert!(!op.gpu_supported(), "{op:?} should report gpu_supported() == false");
+        assert_eq!(
+            op.wire_opcode(),
+            None,
+            "{op:?} should not have a GPU wire opcode"
+        );
+        assert!(
+            !op.gpu_supported(),
+            "{op:?} should report gpu_supported() == false"
+        );
     }
 }
 
@@ -251,7 +290,10 @@ fn color_formula_gamma_2_lifts_midtones_monotonically() {
     assert_eq!(r[255], 255);
     let expected_mid = ((128.0f32 / 255.0).sqrt() * 255.0).round() as u8;
     assert_eq!(r[128], expected_mid);
-    assert!(r.windows(2).all(|w| w[0] <= w[1]), "gamma LUT must be monotonic");
+    assert!(
+        r.windows(2).all(|w| w[0] <= w[1]),
+        "gamma LUT must be monotonic"
+    );
 }
 
 #[test]
@@ -263,7 +305,10 @@ fn color_formula_sigmoidal_pins_endpoints_and_matches_normalized_logistic() {
     let r: Vec<u8> = lut.iter().map(|&w| (w & 0xff) as u8).collect();
     assert_eq!(r[0], 0);
     assert_eq!(r[255], 255);
-    assert!(r.windows(2).all(|w| w[0] <= w[1]), "sigmoidal LUT must be monotonic");
+    assert!(
+        r.windows(2).all(|w| w[0] <= w[1]),
+        "sigmoidal LUT must be monotonic"
+    );
 
     let s0 = 1.0 / (1.0 + (contrast * bias).exp());
     let s1 = 1.0 / (1.0 + (contrast * (bias - 1.0)).exp());

@@ -1,6 +1,7 @@
 //! Statistics option resolution and expression/algorithm compilation.
 
-use cogzilla_kernel::{ExprProgram, ResampleMode};
+use cogzilla_kernel::{ResampleMode};
+use crate::ExprProgram;
 use cogzilla_raster::SampleType;
 
 use crate::algorithm_math;
@@ -58,7 +59,7 @@ pub fn compile_stats_parts(
             c.outputs,
             c.max_ops,
             c.kind
-                .map(|kind| cogzilla_zonal::histogram::HistDtype::for_sample_type(kind, false)),
+                .map(|kind| cogzilla_zonal::hist_dtype_for(kind, false)),
         ),
         None => (parts, ExprProgram::MAX_OPS, None),
     };
@@ -112,7 +113,7 @@ pub fn build_stats_options_with_bands(
             }
         }
         if !compiled.is_empty() {
-            opts.expressions = Some(compiled);
+            opts.expressions = Some(crate::ExprProgram::unwrap_all(compiled));
         }
         if hist.is_some() {
             opts.hist_dtype = hist;
@@ -132,7 +133,7 @@ pub fn build_stats_options_with_bands(
                 )),
             })?;
         let prog = ExprProgram::compile(&expr_str).map_err(TilerError::BadRequest)?;
-        opts.expressions = Some(vec![(alg_raw.to_string(), prog)]);
+        opts.expressions = Some(vec![(alg_raw.to_string(), prog.into_program())]);
     }
     Ok(opts)
 }

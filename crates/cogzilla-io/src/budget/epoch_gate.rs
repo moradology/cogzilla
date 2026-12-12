@@ -88,7 +88,10 @@ impl<K: Eq + Hash + Clone> EpochGate<K> {
     /// Enrols `key` in the singleflight registry, atomically with reading the epoch (no `clear`
     /// can interleave between the two).
     fn enroll(&self, key: K) -> (u64, FlightLockGuard<'_, K>) {
-        let _g = self.publish_lock.read().unwrap_or_else(PoisonError::into_inner);
+        let _g = self
+            .publish_lock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let epoch = self.epoch.load(Ordering::Acquire);
         (epoch, self.inflight.enroll(key))
     }
@@ -101,28 +104,40 @@ impl<K: Eq + Hash + Clone> EpochGate<K> {
             let (epoch, mut guard) = self.enroll(key.clone());
             guard.acquire().await;
             if self.epoch() == epoch {
-                return EpochFlight { epoch, _guard: guard };
+                return EpochFlight {
+                    epoch,
+                    _guard: guard,
+                };
             }
         }
     }
 
     /// Runs `publish` under the shared publish lock iff the epoch still equals `expected`.
     pub fn publish_if<R>(&self, expected: u64, publish: impl FnOnce() -> R) -> Option<R> {
-        let _g = self.publish_lock.read().unwrap_or_else(PoisonError::into_inner);
+        let _g = self
+            .publish_lock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         (self.epoch.load(Ordering::Acquire) == expected).then(publish)
     }
 
     /// Like [`publish_if`](Self::publish_if) but excludes concurrent publishers too (write
     /// side), for check-then-insert sequences that must be atomic.
     pub fn publish_exclusive_if<R>(&self, expected: u64, publish: impl FnOnce() -> R) -> Option<R> {
-        let _g = self.publish_lock.write().unwrap_or_else(PoisonError::into_inner);
+        let _g = self
+            .publish_lock
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         (self.epoch.load(Ordering::Acquire) == expected).then(publish)
     }
 
     /// Bumps the epoch, runs `wipe` (which must empty the owner's maps), and detaches all
     /// in-flight locks, all under the exclusive publish lock.
     pub fn clear_with(&self, wipe: impl FnOnce()) {
-        let _g = self.publish_lock.write().unwrap_or_else(PoisonError::into_inner);
+        let _g = self
+            .publish_lock
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         wipe();
         self.inflight.clear();

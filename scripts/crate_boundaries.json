@@ -28,7 +28,6 @@
     "cogzilla-catalog": [
       "cogzilla-codec",
       "cogzilla-io",
-      "cogzilla-parquet",
       "cogzilla-proj",
       "cogzilla-raster",
       "cogzilla-rt",
@@ -57,16 +56,9 @@
     "cogzilla-lambda": [
       "cogzilla-api"
     ],
-    "cogzilla-lz4": [],
     "cogzilla-ml": [
-      "cogzilla-parquet",
       "cogzilla-tiff",
       "cogzilla-tiler"
-    ],
-    "cogzilla-parquet": [
-      "cogzilla-codec",
-      "cogzilla-raster",
-      "cogzilla-rt"
     ],
     "cogzilla-pgstac": [
       "cogzilla-catalog",
@@ -100,7 +92,6 @@
       "cogzilla-gpu",
       "cogzilla-io",
       "cogzilla-kernel",
-      "cogzilla-parquet",
       "cogzilla-pmtiles",
       "cogzilla-proj",
       "cogzilla-raster",
@@ -120,7 +111,6 @@
     ],
     "cogzilla-zarr": [
       "cogzilla-codec",
-      "cogzilla-lz4",
       "cogzilla-proj",
       "cogzilla-raster",
       "cogzilla-rt"

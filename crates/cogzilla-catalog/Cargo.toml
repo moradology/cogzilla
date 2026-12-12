@@ -18,13 +18,13 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["native-io", "c-codecs", "brotli", "parquet", "zones"]
-parquet = ["dep:cogzilla-parquet"]
+parquet = ["dep:parqour", "cogzilla-io/parquet"]
 browser-parquet = ["parquet", "dep:tokio"]
 test-fixtures = ["parquet"]
 zones = ["dep:cogzilla-zonal", "parquet"]
-test-util = ["parquet", "cogzilla-parquet/test-util"]
+test-util = ["parquet"]
 c-codecs = ["cogzilla-codec/c-codecs"]
-brotli = ["cogzilla-codec/brotli"]
+brotli = ["cogzilla-codec/brotli", "parqour?/brotli"]
 native-io = [
     "cogzilla-io/native-io",
     "dep:ahash",
@@ -36,8 +36,9 @@ cogzilla-raster = { workspace = true, features = ["geojson"] }
 cogzilla-rt.workspace = true
 cogzilla-proj.workspace = true
 cogzilla-codec = { workspace = true, features = ["deflate", "zstd"] }
-cogzilla-parquet = { workspace = true, optional = true }
+parqour = { workspace = true, optional = true }
 cogzilla-zonal = { workspace = true, optional = true }
+exactcover = { workspace = true, default-features = false }
 bytes.workspace = true
 cogzilla-io.workspace = true
 serde_json.workspace = true
@@ -52,6 +53,9 @@ tokio = { workspace = true, optional = true }
 tokio = { version = "1", features = ["sync"], optional = true }
 
 [dev-dependencies]
+# Integration tests link the library without cfg(test).
+cogzilla-catalog = { path = ".", default-features = false, features = ["test-fixtures"] }
+parqour = { workspace = true }
 tokio.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
@@ -60,3 +64,7 @@ cogzilla-codec = { workspace = true, features = ["c-codecs"] }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "geoparquet_oracle_query"
+required-features = ["native-io", "parquet"]

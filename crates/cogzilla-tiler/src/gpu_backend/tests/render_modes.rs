@@ -1,6 +1,7 @@
 use super::super::*;
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
-use cogzilla_kernel::{ColormapName, ExprProgram, LuptonParams, RgbStyle, SpectralExpr};
+use cogzilla_kernel::{ColormapName, LuptonParams, RgbStyle, SpectralExpr};
+use crate::ExprProgram;
 
 #[test]
 fn raw_f32_single_dem_and_expr_match_cpu() {
@@ -467,7 +468,7 @@ fn lupton_rgb_matches_cpu() {
                 );
                 let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(cr, cg, cb, &params);
                 let mut cpu_px = [ru, gu, bu, 255];
-                cf.apply_buffer_in_place(&mut cpu_px, 4);
+                cf.apply_rgba(cpu_px.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
                 let off = (py * n + px) * 4;
                 for c in 0..3 {
                     max_diff = max_diff.max((cpu_px[c] as i32 - gpu_rgba[off + c] as i32).abs());
@@ -562,7 +563,7 @@ fn batched_single_band_tiles_match_single_render() {
                     &src,
                     StyledOutput {
                         style: &style,
-                        rgb_lut: &style.colormap.lut().rgb,
+                        rgb_lut: style.colormap.lut().rgb(),
                         return_mask: true,
                     },
                 )
@@ -658,11 +659,9 @@ fn sar_rgb_and_color_formula_match_cpu() {
                 );
                 let vv = 10.0 * p0.log10();
                 let vh = 10.0 * p1.log10();
-                let (cr, cg, cb) = cf.apply_rgb(
-                    ((vv - style.rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8,
+                let [cr, cg, cb] = cf.apply([((vv - style.rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8,
                     ((vh - style.rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8,
-                    (((vv - vh) - style.rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8,
-                );
+                    (((vv - vh) - style.rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8,]);
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba[off + 3], 255);
                 max_diff = max_diff
@@ -684,20 +683,16 @@ fn color_formula_and_custom_lut_folding_match_cpu() {
     for (i, e) in entries.iter_mut().enumerate() {
         *e = [i as u8, (255 - i) as u8, ((i * 3) & 255) as u8, 255];
     }
-    let direct_cmap = CustomColormap::from_rgba_palette(&entries);
+    let direct_cmap = CustomColormapLookup::from_rgba_palette(&entries);
     assert!(
         GpuBackend::resolve_styled_rgb_lut(ColormapName::Viridis, Some(&direct_cmap), None)
             .is_none(),
         "direct_lookup custom colormap must fall back to CPU"
     );
-    let opaque_cmap = CustomColormap::Discrete {
-        lut: Box::new(cogzilla_kernel::ColormapLut::new(
-            std::array::from_fn(|i| u32::from_le_bytes(entries[i])),
-            std::array::from_fn(|i| [entries[i][0], entries[i][1], entries[i][2]]),
-        )),
-        extra: std::collections::HashMap::new(),
-        direct_lookup: false,
-    };
+    let opaque_cmap = CustomColormapLookup::new(
+        cogzilla_kernel::CustomColormap::from_rgba_palette(&entries),
+        cogzilla_kernel::ColormapKeys::Rescaled,
+    );
     let folded = GpuBackend::resolve_styled_rgb_lut(
         ColormapName::Viridis,
         Some(&opaque_cmap),
@@ -767,7 +762,7 @@ fn color_formula_and_custom_lut_folding_match_cpu() {
                     ResampleMode::Lanczos,
                 );
                 let ci = ((v - 100.0) * inv255).clamp(0.0, 255.0) as usize;
-                let (cr, cg, cb) = cf.apply_rgb(entries[ci][0], entries[ci][1], entries[ci][2]);
+                let [cr, cg, cb] = cf.apply([entries[ci][0], entries[ci][1], entries[ci][2]]);
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba[off + 3], 255);
                 max_diff = max_diff
@@ -778,7 +773,7 @@ fn color_formula_and_custom_lut_folding_match_cpu() {
         }
         assert!(
             max_diff <= 4,
-            "LUT-folded CustomColormap + ColorFormula max channel diff {max_diff} > 4"
+            "LUT-folded CustomColormapLookup + ColorFormula max channel diff {max_diff} > 4"
         );
     }
 }
@@ -878,11 +873,9 @@ fn custom_expr_rgb_and_color_formula_match_cpu() {
                 let vr = (s0 - s1) / (s0 + s1);
                 let vg = s1 * 0.001;
                 let vb = s2.sqrt() * 0.02;
-                let (cr, cg, cb) = cf.apply_rgb(
-                    ((vr - style.rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8,
+                let [cr, cg, cb] = cf.apply([((vr - style.rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8,
                     ((vg - style.rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8,
-                    ((vb - style.rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8,
-                );
+                    ((vb - style.rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8,]);
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba[off + 3], 255);
                 max_diff = max_diff
@@ -987,7 +980,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                     s0,
                     StyledOutput {
                         style: &cm_style,
-                        rgb_lut: &lut.rgb,
+                        rgb_lut: lut.rgb(),
                         return_mask: true,
                     },
                 )
@@ -1020,7 +1013,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                         let ci = ((cv - 0.0) * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
                         for ch in 0..3 {
                             cm_max_diff = cm_max_diff
-                                .max((lut.rgb[ci][ch] as i32 - cm_rgba[off + ch] as i32).abs());
+                                .max((lut.rgb()[ci][ch] as i32 - cm_rgba[off + ch] as i32).abs());
                         }
                     }
                 }
@@ -1112,7 +1105,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                     },
                     StyledOutput {
                         style: &expr_style,
-                        rgb_lut: &lut.rgb,
+                        rgb_lut: lut.rgb(),
                         return_mask: true,
                     },
                 )
@@ -1138,7 +1131,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                         let ci = ((cv + 500.0) * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
                         for ch in 0..3 {
                             expr_max_diff = expr_max_diff
-                                .max((lut.rgb[ci][ch] as i32 - expr_rgba[off + ch] as i32).abs());
+                                .max((lut.rgb()[ci][ch] as i32 - expr_rgba[off + ch] as i32).abs());
                         }
                     }
                 }
@@ -1170,7 +1163,7 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
             s0,
             StyledOutput {
                 style: &over_style,
-                rgb_lut: &lut.rgb,
+                rgb_lut: lut.rgb(),
                 return_mask: true,
             },
         )
@@ -1278,7 +1271,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
                 s0,
                 StyledOutput {
                     style: &batch_style,
-                    rgb_lut: &lut.rgb,
+                    rgb_lut: lut.rgb(),
                     return_mask: true,
                 },
             )
@@ -1301,7 +1294,7 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
                     let ci = (cv * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
                     for ch in 0..3 {
                         batch_max_diff = batch_max_diff
-                            .max((lut.rgb[ci][ch] as i32 - batch[1][off + ch] as i32).abs());
+                            .max((lut.rgb()[ci][ch] as i32 - batch[1][off + ch] as i32).abs());
                     }
                 }
             }

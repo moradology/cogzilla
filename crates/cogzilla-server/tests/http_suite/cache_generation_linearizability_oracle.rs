@@ -30,7 +30,7 @@ use hyper::StatusCode;
 use tokio::sync::{Mutex, Notify, RwLock};
 
 fn build_gen_cog(base_tile: TileCoord, tile_dim: u32, gen_base: u8) -> Vec<u8> {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(base_tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(base_tile).to_array();
     let tiles_per_side = 1024 / tile_dim;
     let n_blocks = (tiles_per_side * tiles_per_side) as u8;
     let tile_px = (tile_dim * tile_dim) as usize;
@@ -231,7 +231,7 @@ fn cache_generation_linearizability_412_range_and_inflight_invalidation() {
 }
 
 async fn cache_generation_linearizability_impl() {
-    let base = TileCoord { z: 10, x: 163, y: 395 };
+    let base = TileCoord::new(10, 163, 395);
     let cog_a = build_gen_cog(base, 256, 10); // 4x4 = 16 blocks of 256x256 (10..=25)
     let cog_b = build_gen_cog(base, 512, 40); // 2x2 = 4 blocks of 512x512 (40..=43)
     assert_ne!(

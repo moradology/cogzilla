@@ -9,7 +9,7 @@ fn make_3band_f64_3857_cog(
     dim: u32,
     pixel_fn: impl Fn(u32, u32) -> [f64; 3],
 ) -> Vec<u8> {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     GeoTiffBuilder::new(dim, dim)
         .bounds([min_x, min_y, max_x, max_y])
         .epsg(3857)
@@ -29,7 +29,7 @@ fn make_3band_3857_cog(
     dim: u32,
     pixel_fn: impl Fn(u32, u32) -> [f32; 3],
 ) -> Vec<u8> {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     GeoTiffBuilder::new(dim, dim)
         .bounds([min_x, min_y, max_x, max_y])
         .epsg(3857)
@@ -60,7 +60,7 @@ fn decode_npy_f64_planes(npy: &[u8]) -> Vec<f64> {
 
 #[tokio::test]
 async fn mosaic_f64_matches_f32_with_partial_band_coverage_and_no_early_exit() {
-    let tile = TileCoord { z: 0, x: 0, y: 0 };
+    let tile = TileCoord::new(0, 0, 0);
     let dim = 256u32;
     let n_px = (dim * dim) as usize;
 
@@ -295,7 +295,7 @@ fn make_3band_nodata_u8_cog(
     nodata: &str,
     pixel_fn: impl Fn(u32, u32) -> [u8; 3],
 ) -> Vec<u8> {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     GeoTiffBuilder::new(dim, dim)
         .bounds([min_x, min_y, max_x, max_y])
         .epsg(3857)
@@ -316,7 +316,7 @@ fn make_3band_nodata_i16_cog(
     nodata: &str,
     pixel_fn: impl Fn(u32, u32) -> [i16; 3],
 ) -> Vec<u8> {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     GeoTiffBuilder::new(dim, dim)
         .bounds([min_x, min_y, max_x, max_y])
         .epsg(3857)
@@ -340,7 +340,7 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
     };
     use cogzilla_kernel::pixel_selection::Selection;
 
-    let tile = TileCoord { z: 9, x: 270, y: 173 };
+    let tile = TileCoord::new(9, 270, 173);
     let dim = 256u32;
     let n_px = (dim * dim) as usize;
 

@@ -15,10 +15,9 @@ use crate::tags::{
     TAG_BITS_PER_SAMPLE, TAG_COMPRESSION, TAG_EXTRA_SAMPLES, TAG_GDAL_NODATA,
     TAG_GEO_KEY_DIRECTORY, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_MODEL_PIXEL_SCALE,
     TAG_MODEL_TIEPOINT, TAG_MODEL_TRANSFORMATION, TAG_NEW_SUBFILE_TYPE, TAG_PHOTOMETRIC,
-    TAG_PLANAR_CONFIG, TAG_PREDICTOR, TAG_ROWS_PER_STRIP, TAG_SAMPLE_FORMAT,
-    TAG_SAMPLES_PER_PIXEL, TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS, TAG_TILE_BYTE_COUNTS,
-    TAG_TILE_LENGTH, TAG_TILE_OFFSETS, TAG_TILE_WIDTH, TYPE_ASCII, TYPE_DOUBLE, TYPE_LONG,
-    TYPE_LONG8, TYPE_SHORT,
+    TAG_PLANAR_CONFIG, TAG_PREDICTOR, TAG_ROWS_PER_STRIP, TAG_SAMPLE_FORMAT, TAG_SAMPLES_PER_PIXEL,
+    TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS, TAG_TILE_BYTE_COUNTS, TAG_TILE_LENGTH,
+    TAG_TILE_OFFSETS, TAG_TILE_WIDTH, TYPE_ASCII, TYPE_DOUBLE, TYPE_LONG, TYPE_LONG8, TYPE_SHORT,
 };
 use crate::{Compression, Predictor};
 
@@ -216,7 +215,7 @@ impl GeoTiffSpec<'_> {
     }
 
     fn pixel_size_and_corner(&self) -> ([f64; 2], [f64; 2]) {
-        let is_geographic = cogzilla_raster::is_geographic_epsg(self.epsg);
+        let is_geographic = cogzilla_raster::is_geographic_epsg(u32::from(self.epsg));
         let bbox = self.bbox;
         let span_x = if is_geographic && bbox[2] < bbox[0] {
             (bbox[2] + 360.0) - bbox[0]
@@ -275,8 +274,18 @@ impl WrittenIfdPatches {
         chunks: &[(u64, u64)],
     ) -> Result<(), cogzilla_codec::CodecError> {
         debug_assert_eq!(chunks.len(), self.count);
-        backpatch_u64s(buf, self.offsets_at, self.elem_bytes, chunks.iter().map(|&(offset, _)| offset))?;
-        backpatch_u64s(buf, self.counts_at, self.elem_bytes, chunks.iter().map(|&(_, count)| count))
+        backpatch_u64s(
+            buf,
+            self.offsets_at,
+            self.elem_bytes,
+            chunks.iter().map(|&(offset, _)| offset),
+        )?;
+        backpatch_u64s(
+            buf,
+            self.counts_at,
+            self.elem_bytes,
+            chunks.iter().map(|&(_, count)| count),
+        )
     }
 }
 
@@ -526,18 +535,27 @@ fn backpatch_u64s(
 /// Write the GeoKey directory for a PixelIsArea raster.
 fn push_geokey_directory(b: &mut IfdBuilder, epsg: u16) {
     if epsg == 4979 {
-        b.push_shorts(TAG_GEO_KEY_DIRECTORY, &[
-            1, 1, 1, 4, // GeoTIFF 1.1
-            1024, 0, 1, 2, 1025, 0, 1, 1,
-            2048, 0, 1, 4326, // horizontal WGS 84
-            4096, 0, 1, 4979, // ellipsoidal height
-        ]);
+        b.push_shorts(
+            TAG_GEO_KEY_DIRECTORY,
+            &[
+                1, 1, 1, 4, // GeoTIFF 1.1
+                1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326, // horizontal WGS 84
+                4096, 0, 1, 4979, // ellipsoidal height
+            ],
+        );
         return;
     }
-    let (model, key) = if cogzilla_raster::is_geographic_epsg(epsg) { (2, 2048) } else { (1, 3072) };
-    b.push_shorts(TAG_GEO_KEY_DIRECTORY, &[
-        1, 1, 0, 3, 1024, 0, 1, model, 1025, 0, 1, 1, key, 0, 1, epsg,
-    ]);
+    let (model, key) = if cogzilla_raster::is_geographic_epsg(u32::from(epsg)) {
+        (2, 2048)
+    } else {
+        (1, 3072)
+    };
+    b.push_shorts(
+        TAG_GEO_KEY_DIRECTORY,
+        &[
+            1, 1, 0, 3, 1024, 0, 1, model, 1025, 0, 1, 1, key, 0, 1, epsg,
+        ],
+    );
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -643,7 +661,10 @@ fn build_raster_ifd(p: RasterIfdParams<'_>) -> IfdBuilder {
         match placement {
             GeoTiffPlacement::ScaleTiepoint { pixel_size, corner } => {
                 b.push_doubles(TAG_MODEL_PIXEL_SCALE, &[pixel_size[0], pixel_size[1], 0.0]);
-                b.push_doubles(TAG_MODEL_TIEPOINT, &[0.0, 0.0, 0.0, corner[0], corner[1], 0.0]);
+                b.push_doubles(
+                    TAG_MODEL_TIEPOINT,
+                    &[0.0, 0.0, 0.0, corner[0], corner[1], 0.0],
+                );
             }
             GeoTiffPlacement::Affine([a, b_coef, c, d, e, f]) => {
                 b.push_doubles(
@@ -724,7 +745,10 @@ fn overview_footprints(w: usize, h: usize, mut visit: impl FnMut(usize, &[(usize
         for y in 0..dh {
             for x in 0..dw {
                 let i = 2 * (y * w + x);
-                visit(y * dw + x, &[(i, 1), (i + 1, 1), (i + w, 1), (i + w + 1, 1)]);
+                visit(
+                    y * dw + x,
+                    &[(i, 1), (i + 1, 1), (i + w, 1), (i + w + 1, 1)],
+                );
             }
         }
         return;
@@ -736,9 +760,8 @@ fn overview_footprints(w: usize, h: usize, mut visit: impl FnMut(usize, &[(usize
         let dst = dst as u64;
         let left = i as u64 * src as u64;
         let right = left + src as u64;
-        (left / dst..right.div_ceil(dst)).map(move |j| {
-            (j as usize, right.min((j + 1) * dst) - left.max(j * dst))
-        })
+        (left / dst..right.div_ceil(dst))
+            .map(move |j| (j as usize, right.min((j + 1) * dst) - left.max(j * dst)))
     };
     for y in 0..dh {
         for x in 0..dw {
@@ -957,10 +980,7 @@ fn downgrade_unsupported_compression(options: GeoTiffWriteOptions) -> GeoTiffWri
 }
 
 /// Write an uncompressed Classic GeoTIFF described by `spec` (preserves legacy byte-exact default).
-pub fn write_geotiff(
-    spec: &GeoTiffSpec<'_>,
-    write_pixels: impl FnOnce(&mut BytesMut),
-) -> Bytes {
+pub fn write_geotiff(spec: &GeoTiffSpec<'_>, write_pixels: impl FnOnce(&mut BytesMut)) -> Bytes {
     write_geotiff_with_options(spec, GeoTiffWriteOptions::default(), write_pixels)
 }
 
@@ -1101,7 +1121,8 @@ fn write_geotiff_placed_with_options_and_mask(
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Bytes {
     let effective = downgrade_unsupported_compression(options);
-    #[allow(clippy::expect_used)] // documented panicking convenience wrapper; see try_write_geotiff_with_options
+    #[allow(clippy::expect_used)]
+    // documented panicking convenience wrapper; see try_write_geotiff_with_options
     try_write_geotiff_placed_with_options_and_mask_inner(
         spec,
         placement,
@@ -1121,7 +1142,14 @@ fn try_write_geotiff_placed_with_options(
     options: GeoTiffWriteOptions,
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Result<Bytes, cogzilla_codec::CodecError> {
-    try_write_geotiff_placed_with_options_and_mask(spec, placement, options, None, None, write_pixels)
+    try_write_geotiff_placed_with_options_and_mask(
+        spec,
+        placement,
+        options,
+        None,
+        None,
+        write_pixels,
+    )
 }
 
 /// Expand a per-pixel (`w * h`) validity mask into `spec.layout` sample order (`w * h * bands`)
@@ -1237,11 +1265,18 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
             let mut prev_valid = overview_validity
                 .filter(|v| v.len() == w * h * bands)
                 .or_else(|| {
-                    levels[0].mask.as_deref().map(|m| expand_pixel_mask_to_samples(m, bands, planar))
+                    levels[0]
+                        .mask
+                        .as_deref()
+                        .map(|m| expand_pixel_mask_to_samples(m, bands, planar))
                 });
             let mut i = 0;
             while levels[i].width > ts || levels[i].height > ts {
-                let PyramidLevel { width, height, mask } = &levels[i];
+                let PyramidLevel {
+                    width,
+                    height,
+                    mask,
+                } = &levels[i];
                 let (next_buf, next_valid) = downsample_2x_raw(
                     &pixels[i],
                     prev_valid.as_deref(),
@@ -1258,7 +1293,9 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
                 levels.push(PyramidLevel {
                     width: width.div_ceil(2).max(1),
                     height: height.div_ceil(2).max(1),
-                    mask: mask.as_deref().map(|m| downsample_2x_mask(m, *width as usize, *height as usize)),
+                    mask: mask
+                        .as_deref()
+                        .map(|m| downsample_2x_mask(m, *width as usize, *height as usize)),
                 });
                 pixels.push(Bytes::from(next_buf));
                 prev_valid = next_valid;
@@ -1276,7 +1313,11 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
             let valid_h = lh.saturating_sub(y0).min(ts as usize);
             let tile_row_bytes = (ts as usize) * sample_bytes;
             let copy_bytes = valid_w * sample_bytes;
-            let plane_off = if planar { (band as usize) * lw * lh * bw } else { 0 };
+            let plane_off = if planar {
+                (band as usize) * lw * lh * bw
+            } else {
+                0
+            };
             let lrow_bytes = lw * sample_bytes;
             for row in 0..valid_h {
                 let src_off = plane_off + (y0 + row) * lrow_bytes + x0 * sample_bytes;
@@ -1324,11 +1365,10 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
         )
     });
     let header_len = if is_bigtiff { 16 } else { 8 };
-    let ifds_bytes = ifd.serialized_bytes()
-        + mask_ifd.as_ref().map_or(0, IfdBuilder::serialized_bytes);
-    let mut out = BytesMut::with_capacity(
-        header_len + ifds_bytes + pixel_bytes.min(16 * 1024 * 1024),
-    );
+    let ifds_bytes =
+        ifd.serialized_bytes() + mask_ifd.as_ref().map_or(0, IfdBuilder::serialized_bytes);
+    let mut out =
+        BytesMut::with_capacity(header_len + ifds_bytes + pixel_bytes.min(16 * 1024 * 1024));
     write_tiff_header(&mut out, is_bigtiff);
     let next_ifd = if mask_ifd.is_some() {
         (out.len() + ifd.serialized_bytes()) as u64
@@ -1397,7 +1437,11 @@ where
         spec,
         GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
         options,
-        &[PyramidLevel { width: spec.width, height: spec.height, mask: None }],
+        &[PyramidLevel {
+            width: spec.width,
+            height: spec.height,
+            mask: None,
+        }],
         ts,
         |level, tx, ty, band, dst| {
             debug_assert_eq!(level, 0);
@@ -1426,7 +1470,8 @@ where
     F: FnMut(u32, u32, u16, &mut [u8]),
 {
     let effective = downgrade_unsupported_compression(options);
-    #[allow(clippy::expect_used)] // documented panicking convenience wrapper; see try_write_geotiff_tiled_with_options
+    #[allow(clippy::expect_used)]
+    // documented panicking convenience wrapper; see try_write_geotiff_tiled_with_options
     try_write_geotiff_tiled_with_options(spec, effective, fill_tile)
         .expect("geotiff tiled compression")
 }
@@ -1467,7 +1512,8 @@ where
     let mut total_mask_tiles = 0;
     let mut ifd_count = levels.len();
     for level in levels {
-        let tiles = u64::from(level.width.div_ceil(tile_size)) * u64::from(level.height.div_ceil(tile_size));
+        let tiles = u64::from(level.width.div_ceil(tile_size))
+            * u64::from(level.height.div_ceil(tile_size));
         total_tiles_all += tiles * planes as u64;
         if level.mask.is_some() {
             total_mask_tiles += tiles;
@@ -1489,7 +1535,11 @@ where
 
     // Emit all IFDs and their out-of-line tables upfront at the head of the file (COG order).
     let mut emit = |ifd: IfdBuilder, last: bool| {
-        let next = if last { 0 } else { (out.len() + ifd.serialized_bytes()) as u64 };
+        let next = if last {
+            0
+        } else {
+            (out.len() + ifd.serialized_bytes()) as u64
+        };
         ifd.write_into(&mut out, next)
     };
     let mut patches = Vec::with_capacity(levels.len());
@@ -1508,7 +1558,12 @@ where
         let data = emit(data_ifd, last && level.mask.is_none());
         let mask = level.mask.as_deref().map(|pixels| {
             let ifd = build_mask_ifd(
-                is_bigtiff, i > 0, level.width, level.height, options.compression, Some((tile_size, tile_size)),
+                is_bigtiff,
+                i > 0,
+                level.width,
+                level.height,
+                options.compression,
+                Some((tile_size, tile_size)),
             );
             (pixels, emit(ifd, last))
         });
@@ -1519,73 +1574,75 @@ where
     let pad_sample = nodata_pad_sample(spec);
     let ts_us = tile_size as usize;
 
-    with_tile_scratch(|tile_buf, comp_buf| -> Result<(), cogzilla_codec::CodecError> {
-        tile_buf.resize(tile_bytes, 0);
-        // Write tile payloads coarsest-overview-first -> full-res-last (COG standard).
-        for (level, (dims, data_patch, mask)) in patches.into_iter().enumerate().rev() {
-            let (lw, lh) = (dims.width, dims.height);
-            let tiles_across = lw.div_ceil(tile_size);
-            let tiles_down = lh.div_ceil(tile_size);
-            let total_tiles = (tiles_across as usize) * (tiles_down as usize) * planes;
-            let mut chunks = Vec::with_capacity(total_tiles);
+    with_tile_scratch(
+        |tile_buf, comp_buf| -> Result<(), cogzilla_codec::CodecError> {
+            tile_buf.resize(tile_bytes, 0);
+            // Write tile payloads coarsest-overview-first -> full-res-last (COG standard).
+            for (level, (dims, data_patch, mask)) in patches.into_iter().enumerate().rev() {
+                let (lw, lh) = (dims.width, dims.height);
+                let tiles_across = lw.div_ceil(tile_size);
+                let tiles_down = lh.div_ceil(tile_size);
+                let total_tiles = (tiles_across as usize) * (tiles_down as usize) * planes;
+                let mut chunks = Vec::with_capacity(total_tiles);
 
-            for band in 0..planes {
-                for ty in 0..tiles_down {
-                    for tx in 0..tiles_across {
-                        let x0 = (tx as usize) * ts_us;
-                        let y0 = (ty as usize) * ts_us;
-                        let is_edge = x0 + ts_us > (lw as usize) || y0 + ts_us > (lh as usize);
-                        if is_edge {
-                            fill_pad_buffer(tile_buf, &pad_sample, bw);
+                for band in 0..planes {
+                    for ty in 0..tiles_down {
+                        for tx in 0..tiles_across {
+                            let x0 = (tx as usize) * ts_us;
+                            let y0 = (ty as usize) * ts_us;
+                            let is_edge = x0 + ts_us > (lw as usize) || y0 + ts_us > (lh as usize);
+                            if is_edge {
+                                fill_pad_buffer(tile_buf, &pad_sample, bw);
+                            }
+                            fill_tile(level, tx, ty, band as u16, tile_buf);
+                            let chunk = encode_and_append_chunk(
+                                tile_buf,
+                                ChunkLayout {
+                                    width: tile_size,
+                                    height: tile_size,
+                                    bands: bands_in_tile,
+                                    sample: spec.sample,
+                                },
+                                options,
+                                comp_buf,
+                                &mut out,
+                            )?;
+                            chunks.push(chunk);
                         }
-                        fill_tile(level, tx, ty, band as u16, tile_buf);
-                        let chunk = encode_and_append_chunk(
-                            tile_buf,
-                            ChunkLayout {
-                                width: tile_size,
-                                height: tile_size,
-                                bands: bands_in_tile,
-                                sample: spec.sample,
-                            },
-                            options,
-                            comp_buf,
-                            &mut out,
-                        )?;
-                        chunks.push(chunk);
                     }
                 }
-            }
 
-            data_patch.backpatch(&mut out, &chunks)?;
+                data_patch.backpatch(&mut out, &chunks)?;
 
-            if let Some((level_mask, mask_patch)) = mask {
-                let mask_tile_count = (tiles_across as usize) * (tiles_down as usize);
-                let mut mask_chunks = Vec::with_capacity(mask_tile_count);
-                let mut tile_mask_px = vec![0u8; ts_us * ts_us];
-                for ty in 0..tiles_down {
-                    for tx in 0..tiles_across {
-                        tile_mask_px.fill(0);
-                        let x0 = (tx as usize) * ts_us;
-                        let y0 = (ty as usize) * ts_us;
-                        let valid_w = (lw as usize).saturating_sub(x0).min(ts_us);
-                        let valid_h = (lh as usize).saturating_sub(y0).min(ts_us);
-                        for row in 0..valid_h {
-                            let src_off = (y0 + row) * (lw as usize) + x0;
-                            let dst_off = row * ts_us;
-                            tile_mask_px[dst_off..dst_off + valid_w]
-                                .copy_from_slice(&level_mask[src_off..src_off + valid_w]);
+                if let Some((level_mask, mask_patch)) = mask {
+                    let mask_tile_count = (tiles_across as usize) * (tiles_down as usize);
+                    let mut mask_chunks = Vec::with_capacity(mask_tile_count);
+                    let mut tile_mask_px = vec![0u8; ts_us * ts_us];
+                    for ty in 0..tiles_down {
+                        for tx in 0..tiles_across {
+                            tile_mask_px.fill(0);
+                            let x0 = (tx as usize) * ts_us;
+                            let y0 = (ty as usize) * ts_us;
+                            let valid_w = (lw as usize).saturating_sub(x0).min(ts_us);
+                            let valid_h = (lh as usize).saturating_sub(y0).min(ts_us);
+                            for row in 0..valid_h {
+                                let src_off = (y0 + row) * (lw as usize) + x0;
+                                let dst_off = row * ts_us;
+                                tile_mask_px[dst_off..dst_off + valid_w]
+                                    .copy_from_slice(&level_mask[src_off..src_off + valid_w]);
+                            }
+                            let packed = pack_1bit_mask_rows(&tile_mask_px, ts_us, ts_us);
+                            let chunk =
+                                compress_and_append_chunk(&packed, options, comp_buf, &mut out)?;
+                            mask_chunks.push(chunk);
                         }
-                        let packed = pack_1bit_mask_rows(&tile_mask_px, ts_us, ts_us);
-                        let chunk =
-                            compress_and_append_chunk(&packed, options, comp_buf, &mut out)?;
-                        mask_chunks.push(chunk);
                     }
+                    mask_patch.backpatch(&mut out, &mask_chunks)?;
                 }
-                mask_patch.backpatch(&mut out, &mask_chunks)?;
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
 
     Ok(out.freeze())
 }
@@ -1690,14 +1747,22 @@ fn parse_overview_nodata(sample: GeoTiffSample, nodata: Option<&str>) -> Overvie
             .ok()
             .or_else(|| crate::parse_gdal_nodata(trimmed).map(|v| v as f32))
             .map_or(OverviewNodata::None, |v| {
-                if v.is_nan() { OverviewNodata::Nan } else { OverviewNodata::F32(v) }
+                if v.is_nan() {
+                    OverviewNodata::Nan
+                } else {
+                    OverviewNodata::F32(v)
+                }
             }),
         GeoTiffSample::F64 => trimmed
             .parse::<f64>()
             .ok()
             .or_else(|| crate::parse_gdal_nodata(trimmed))
             .map_or(OverviewNodata::None, |v| {
-                if v.is_nan() { OverviewNodata::Nan } else { OverviewNodata::F64(v) }
+                if v.is_nan() {
+                    OverviewNodata::Nan
+                } else {
+                    OverviewNodata::F64(v)
+                }
             }),
         _ => unreachable!(),
     }
@@ -1725,7 +1790,9 @@ fn integer_mean(samples: impl Iterator<Item = (i128, u64)>) -> Option<i128> {
 }
 
 fn float_mean(samples: &[(f64, u64)]) -> f64 {
-    let &[(first, _), ..] = samples else { return f64::NAN };
+    let &[(first, _), ..] = samples else {
+        return f64::NAN;
+    };
     if samples.len() == 1 {
         return first;
     }
@@ -1739,7 +1806,9 @@ fn float_mean(samples: &[(f64, u64)]) -> f64 {
     }
     // Scale each weight by the same power of two to avoid intermediate overflow.
     let scale = total.next_power_of_two() as f64;
-    samples.iter().fold(0.0, |acc, &(v, w)| acc + v * (w as f64 / scale))
+    samples
+        .iter()
+        .fold(0.0, |acc, &(v, w)| acc + v * (w as f64 / scale))
         / (total as f64 / scale)
 }
 
@@ -1797,7 +1866,11 @@ fn downsample_2x_raw(
         _ => None,
     };
     let idx_of = |pixel, band, plane| {
-        if planar { band * plane + pixel } else { pixel * bands + band }
+        if planar {
+            band * plane + pixel
+        } else {
+            pixel * bands + band
+        }
     };
 
     overview_footprints(src_w, src_h, |pixel, taps| {
@@ -1824,7 +1897,8 @@ fn downsample_2x_raw(
             let out = &mut dst[dst_idx * bw..][..bw];
             if sample.is_float() {
                 let value = if is_alpha {
-                    let max = indices.map(|(i, _)| read_float(i))
+                    let max = indices
+                        .map(|(i, _)| read_float(i))
                         .filter(|v| v.is_finite())
                         .fold(0.0, f64::max);
                     any_valid = max > 0.0;
@@ -1843,10 +1917,18 @@ fn downsample_2x_raw(
                     if any_valid {
                         let mean = float_mean(&values[..count]);
                         // Float32 averages use a positive-zero accumulator.
-                        if sample == GeoTiffSample::F32 { mean + 0.0 } else { mean }
+                        if sample == GeoTiffSample::F32 {
+                            mean + 0.0
+                        } else {
+                            mean
+                        }
                     } else {
                         float_nodata.unwrap_or_else(|| {
-                            if indices.all(|(i, _)| read_float(i).is_nan()) { f64::NAN } else { 0.0 }
+                            if indices.all(|(i, _)| read_float(i).is_nan()) {
+                                f64::NAN
+                            } else {
+                                0.0
+                            }
                         })
                     }
                 };
@@ -1886,7 +1968,11 @@ fn downsample_2x_raw(
 /// Check whether a finished `.tif` payload uses TIFF compression (`Compression != 1`),
 /// so HTTP compression middleware can skip redundant gzip/brotli passes.
 pub fn is_geotiff_compressed(bytes: &[u8]) -> bool {
-    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u16_at = |at: usize| {
+        bytes
+            .get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
     let u32_at = |at: usize| {
         bytes
             .get(at..at + 4)
@@ -1966,8 +2052,10 @@ fn try_write_geotiff_placed(
     let chunks: Vec<_> = (0..n_strips)
         .map(|band| ((pixel_off + band * strip_bytes) as u64, strip_bytes as u64))
         .collect();
-    #[allow(clippy::expect_used)] // invariant: Classic TIFF fast path fits strip offsets/bytecounts in u32::MAX
-    patches.backpatch(&mut buf, &chunks)
+    #[allow(clippy::expect_used)]
+    // invariant: Classic TIFF fast path fits strip offsets/bytecounts in u32::MAX
+    patches
+        .backpatch(&mut buf, &chunks)
         .expect("invariant: Classic TIFF strip offsets/bytecounts fit in u32");
 
     let before_pixels = buf.len();
@@ -2160,7 +2248,13 @@ fn write_typed_sample_stream(
     match kind {
         T::Bool | T::Uint1 | T::Uint4 => put_samples!(u8, |v: f64| v as u8),
         T::Uint8 => put_samples!(u8, |v: f64| v as u8, |v: f64| {
-            if !v.is_finite() || v <= 0.0 { 0u8 } else if v >= 255.0 { 255u8 } else { v.round() as u8 }
+            if !v.is_finite() || v <= 0.0 {
+                0u8
+            } else if v >= 255.0 {
+                255u8
+            } else {
+                v.round() as u8
+            }
         }),
         T::Int8 => put_samples!(i8, |v: f64| v as i8),
         T::Uint12 => put_samples!(u16, |v: f64| v as u16),
@@ -2223,7 +2317,11 @@ fn format_nodata_tag(mask: bool, nodata: Option<f64>) -> Option<String> {
 
 /// A float32 GeoTIFF that [`write_geotiff`] made, rewritten in the sample type of `kind`, or
 /// `None` when `tif` is not such a file.
-pub fn retype_f32_geotiff(tif: &[u8], kind: cogzilla_raster::SampleType, mask: bool) -> Option<Bytes> {
+pub fn retype_f32_geotiff(
+    tif: &[u8],
+    kind: cogzilla_raster::SampleType,
+    mask: bool,
+) -> Option<Bytes> {
     retype_f32_geotiff_with(tif, kind, mask, None, |v| v)
 }
 
@@ -2302,11 +2400,16 @@ fn encode_staged_strips(tif: &[u8], options: GeoTiffWriteOptions) -> Option<Byte
     }
     let sample = geotiff_sample(ifd.sample_type);
     let planar = ifd.planar_config == crate::PlanarConfig::Planar;
-    let planes = if planar { usize::from(ifd.samples_per_pixel) } else { 1 };
+    let planes = if planar {
+        usize::from(ifd.samples_per_pixel)
+    } else {
+        1
+    };
     if ifd.tile_offsets.len() != planes || ifd.tile_byte_counts.len() != planes {
         return None;
     }
-    let strip_len = (ifd.width as usize).checked_mul(ifd.height as usize)?
+    let strip_len = (ifd.width as usize)
+        .checked_mul(ifd.height as usize)?
         .checked_mul(usize::from(ifd.samples_per_pixel) / planes)?
         .checked_mul(sample.byte_width())?;
     let mut strips = Vec::with_capacity(planes);
@@ -2317,14 +2420,18 @@ fn encode_staged_strips(tif: &[u8], options: GeoTiffWriteOptions) -> Option<Byte
         }
         strips.push(tif.get(start..start.checked_add(strip_len)?)?);
     }
-    let nodata = crate::parser::read_nodata_tag(tif, &index).ok()?;
+    let nodata = crate::parser::read_nodata_tag(tif).ok()?;
     let spec = GeoTiffSpec {
         width: ifd.width,
         height: ifd.height,
         bands: ifd.samples_per_pixel,
         sample,
         sample_format_tag: true,
-        layout: if planar { GeoTiffLayout::Planar } else { GeoTiffLayout::Chunky },
+        layout: if planar {
+            GeoTiffLayout::Planar
+        } else {
+            GeoTiffLayout::Chunky
+        },
         photometric: match ifd.photometric {
             1 => GeoTiffPhotometric::MinIsBlack,
             2 => GeoTiffPhotometric::Rgb,
@@ -2333,7 +2440,11 @@ fn encode_staged_strips(tif: &[u8], options: GeoTiffWriteOptions) -> Option<Byte
         extra_samples: &ifd.extra_samples,
         nodata: nodata.as_deref(),
         bbox: [0.0; 4],
-        epsg: index.epsg().or(index.geo_keys.projected_cs_type).or(index.geo_keys.geographic_type).unwrap_or(4326),
+        epsg: index
+            .epsg()
+            .or(index.geo_keys.projected_cs_type)
+            .or(index.geo_keys.geographic_type)
+            .unwrap_or(4326),
     };
     let t = ifd.pixel_to_crs;
     let mask = match ifd.mask_ifd.as_deref() {
@@ -2343,12 +2454,16 @@ fn encode_staged_strips(tif: &[u8], options: GeoTiffWriteOptions) -> Option<Byte
     let overview_validity = (options.overviews && options.tile_size.is_some() && mask.is_none())
         .then(|| match sample {
             GeoTiffSample::F32 => Some(
-                strips.iter().flat_map(|s| s.as_chunks::<4>().0)
+                strips
+                    .iter()
+                    .flat_map(|s| s.as_chunks::<4>().0)
                     .map(|&b| u8::from(!f32::from_le_bytes(b).is_nan()))
                     .collect(),
             ),
             GeoTiffSample::F64 => Some(
-                strips.iter().flat_map(|s| s.as_chunks::<8>().0)
+                strips
+                    .iter()
+                    .flat_map(|s| s.as_chunks::<8>().0)
                     .map(|&b| u8::from(!f64::from_le_bytes(b).is_nan()))
                     .collect(),
             ),
@@ -2366,7 +2481,8 @@ fn encode_staged_strips(tif: &[u8], options: GeoTiffWriteOptions) -> Option<Byte
                 out.extend_from_slice(strip);
             }
         },
-    ).ok()
+    )
+    .ok()
 }
 
 /// [`retype_f32_geotiff_with`] supporting Classic/BigTIFF, stripped/tiled, and
@@ -2385,11 +2501,7 @@ pub fn retype_f32_geotiff_with_options(
     let height = ifd.height;
     let bands = ifd.samples_per_pixel;
     let bands_us = usize::from(bands);
-    let src_mask_ifd = if mask {
-        ifd.mask_ifd.as_deref()
-    } else {
-        None
-    };
+    let src_mask_ifd = if mask { ifd.mask_ifd.as_deref() } else { None };
     let input_has_mask_ifd = src_mask_ifd.is_some();
     if width == 0 || height == 0 || bands == 0 || (mask && !input_has_mask_ifd && bands < 2) {
         return None;
@@ -2416,9 +2528,14 @@ pub fn retype_f32_geotiff_with_options(
     } = typed_geotiff_spec_parts(data_bands, kind, mask);
     let out_bands_us = usize::from(out_bands);
     let planar = matches!(ifd.planar_config, crate::PlanarConfig::Planar);
-    let layout = if planar { GeoTiffLayout::Planar } else { GeoTiffLayout::Chunky };
+    let layout = if planar {
+        GeoTiffLayout::Planar
+    } else {
+        GeoTiffLayout::Chunky
+    };
     // Preserve user-defined codes as well when retyping an existing TIFF.
-    let epsg = index.epsg()
+    let epsg = index
+        .epsg()
         .or(index.geo_keys.projected_cs_type)
         .or(index.geo_keys.geographic_type)
         .unwrap_or(4326);
@@ -2466,60 +2583,63 @@ pub fn retype_f32_geotiff_with_options(
     // monomorphized and inlined into the per-sample loop.
     macro_rules! emit_retype {
         ($read_out_data:expr, $read_mask_px:expr) => {{
-        let read_out_data = $read_out_data;
-        let read_mask_px = $read_mask_px;
-        let internal_mask = (mask_placement == MaskPlacement::InternalIfd).then(|| {
-            if let Some(ref m) = decoded_src_mask_ifd {
-                m.clone()
-            } else {
-                (0..pixels)
-                    .map(|px| u8::from(cogzilla_raster::is_valid_mask_sample(read_mask_px(px))))
-                    .collect::<Vec<u8>>()
-            }
-        });
-        let overview_validity = (options.overviews && options.tile_size.is_some() && !mask).then(|| {
-            (0..total_out_samples)
-                .map(|i| u8::from(!read_out_data(i).is_nan()))
-                .collect::<Vec<u8>>()
-        });
-        let effective = downgrade_unsupported_compression(options);
-        try_write_geotiff_placed_with_options_and_mask(
-            &spec,
-            placement,
-            effective,
-            overview_validity,
-            internal_mask,
-            |buf| {
-                write_typed_sample_stream(
-                    buf,
-                    TypedSampleStreamConfig {
-                        total_samples: total_out_samples,
-                        kind,
-                        mask,
-                        nodata_fill,
-                        source: SampleSource::Retyped,
-                    },
-                    is_mask,
-                    |i| read_mask_px(px_of_out(i)),
-                    |i| {
-                        if is_mask(i) && input_has_mask_ifd {
-                            read_mask_px(px_of_out(i))
-                        } else {
-                            read_out_data(i)
-                        }
-                    },
-                    &prepare,
-                );
-            },
-        )
-        .ok()
+            let read_out_data = $read_out_data;
+            let read_mask_px = $read_mask_px;
+            let internal_mask = (mask_placement == MaskPlacement::InternalIfd).then(|| {
+                if let Some(ref m) = decoded_src_mask_ifd {
+                    m.clone()
+                } else {
+                    (0..pixels)
+                        .map(|px| u8::from(cogzilla_raster::is_valid_mask_sample(read_mask_px(px))))
+                        .collect::<Vec<u8>>()
+                }
+            });
+            let overview_validity = (options.overviews && options.tile_size.is_some() && !mask)
+                .then(|| {
+                    (0..total_out_samples)
+                        .map(|i| u8::from(!read_out_data(i).is_nan()))
+                        .collect::<Vec<u8>>()
+                });
+            let effective = downgrade_unsupported_compression(options);
+            try_write_geotiff_placed_with_options_and_mask(
+                &spec,
+                placement,
+                effective,
+                overview_validity,
+                internal_mask,
+                |buf| {
+                    write_typed_sample_stream(
+                        buf,
+                        TypedSampleStreamConfig {
+                            total_samples: total_out_samples,
+                            kind,
+                            mask,
+                            nodata_fill,
+                            source: SampleSource::Retyped,
+                        },
+                        is_mask,
+                        |i| read_mask_px(px_of_out(i)),
+                        |i| {
+                            if is_mask(i) && input_has_mask_ifd {
+                                read_mask_px(px_of_out(i))
+                            } else {
+                                read_out_data(i)
+                            }
+                        },
+                        &prepare,
+                    );
+                },
+            )
+            .ok()
         }};
     }
 
     // Fast path for uncompressed single-strip Classic/BigTIFF source: zero intermediate decode.
     if ifd.compression == Compression::None && ifd.is_stripped && ifd.tile_offsets.len() == 1 {
         let src_bytes_per_sample = if is_f64 { 8usize } else { 4usize };
-        let in_bytes = bands_us.checked_mul(pixels)?.checked_mul(src_bytes_per_sample)?;
+        let in_bytes = bands_us
+            .checked_mul(pixels)?
+            .checked_mul(src_bytes_per_sample)?;
         let start = *ifd.tile_offsets.first()? as usize;
         let samples = tif.get(start..start.checked_add(in_bytes)?)?;
         let (samples_f64, _) = samples.as_chunks::<8>();
@@ -2575,7 +2695,9 @@ pub fn retype_f32_geotiff_with_options(
                 .ok()?;
                 let x0 = (tx as usize) * (ifd.tile_width as usize);
                 let y0 = (ty as usize) * (ifd.tile_height as usize);
-                let valid_w = (width as usize).saturating_sub(x0).min(ifd.tile_width as usize);
+                let valid_w = (width as usize)
+                    .saturating_sub(x0)
+                    .min(ifd.tile_width as usize);
                 let valid_h = (height as usize).saturating_sub(y0).min(tile_h as usize);
                 for (b_local, db) in decoded.bands.iter().enumerate() {
                     let b_global = if planar { plane } else { b_local };
@@ -2737,16 +2859,18 @@ pub fn write_geotiff_typed_f64_affine_with_options(
             .map(|px| u8::from(px_valid(px)))
             .collect::<Vec<u8>>()
     });
-    let overview_validity =
-        (options.overviews && options.tile_size.is_some() && !return_mask).then(|| {
+    let overview_validity = (options.overviews && options.tile_size.is_some() && !return_mask)
+        .then(|| {
             (0..total_samples)
                 .map(|i| u8::from(data.get(i).is_some_and(|v| !v.is_nan())))
                 .collect::<Vec<u8>>()
         });
-    let placement = affine.map(GeoTiffPlacement::from_affine).unwrap_or_else(|| {
-        let (pixel_size, corner) = spec.pixel_size_and_corner();
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner }
-    });
+    let placement = affine
+        .map(GeoTiffPlacement::from_affine)
+        .unwrap_or_else(|| {
+            let (pixel_size, corner) = spec.pixel_size_and_corner();
+            GeoTiffPlacement::ScaleTiepoint { pixel_size, corner }
+        });
     let is_mask = |i: usize| mask_placement == MaskPlacement::AlphaBand && i >= bands * pixels;
     write_geotiff_placed_with_options_and_mask(
         &spec,
@@ -2838,7 +2962,8 @@ fn write_geotiff_typed_f32_chw_placed_with_options(
     grid: GeoTiffGridSpec,
     placement_override: Option<GeoTiffPlacement>,
 ) -> Bytes {
-    #[allow(clippy::expect_used)] // documented panicking convenience wrapper; see try_write_geotiff_typed_f32_chw_affine_with_options
+    #[allow(clippy::expect_used)]
+    // documented panicking convenience wrapper; see try_write_geotiff_typed_f32_chw_affine_with_options
     try_write_geotiff_typed_f32_chw_placed_with_options(
         raw_f32_chw,
         kind,
@@ -2936,8 +3061,8 @@ fn try_write_geotiff_typed_f32_chw_placed_with_options(
             .map(|px| u8::from(cogzilla_raster::is_valid_mask_sample(read_px_mask(px))))
             .collect::<Vec<u8>>()
     });
-    let overview_validity =
-        (options.overviews && options.tile_size.is_some() && !return_mask).then(|| {
+    let overview_validity = (options.overviews && options.tile_size.is_some() && !return_mask)
+        .then(|| {
             (0..total_samples)
                 .map(|i| {
                     let px = i / spp_us;
@@ -2971,7 +3096,11 @@ fn try_write_geotiff_typed_f32_chw_placed_with_options(
                     kind,
                     mask: return_mask,
                     nodata_fill,
-                    source: if alpha_plane.is_some() { SampleSource::ChwAlphaMask } else { SampleSource::ChwBinaryMask },
+                    source: if alpha_plane.is_some() {
+                        SampleSource::ChwAlphaMask
+                    } else {
+                        SampleSource::ChwBinaryMask
+                    },
                 },
                 is_mask,
                 |i| read_px_mask(i / spp_us),
@@ -3050,15 +3179,19 @@ pub fn encode_geotiff_rgba_with_options(
         // 8-bit unsigned is the TIFF default, and GDAL's own byte GeoTIFFs carry no SampleFormat.
         sample_format_tag: false,
         layout: GeoTiffLayout::Chunky,
-        photometric: if is_gray { GeoTiffPhotometric::MinIsBlack } else { GeoTiffPhotometric::Rgb },
+        photometric: if is_gray {
+            GeoTiffPhotometric::MinIsBlack
+        } else {
+            GeoTiffPhotometric::Rgb
+        },
         extra_samples: if return_mask { &[2] } else { &[] }, // UnassociatedAlpha
         nodata: None,
         bbox,
         epsg,
     };
     let spp_us = spp as usize;
-    let overview_validity =
-        (options.overviews && options.tile_size.is_some() && !return_mask).then(|| {
+    let overview_validity = (options.overviews && options.tile_size.is_some() && !return_mask)
+        .then(|| {
             let mut v = Vec::with_capacity(n_px * spp_us);
             for px in rgba.chunks_exact(4).take(n_px) {
                 let ok = u8::from(px[3] > 0);
@@ -3079,26 +3212,27 @@ pub fn encode_geotiff_rgba_with_options(
         |buf| {
             if is_gray {
                 if return_mask {
-                for px in rgba.chunks_exact(4).take(n_px) {
-                    buf.put_u8(px[0]);
-                    buf.put_u8(px[3]);
+                    for px in rgba.chunks_exact(4).take(n_px) {
+                        buf.put_u8(px[0]);
+                        buf.put_u8(px[3]);
+                    }
+                } else {
+                    for px in rgba.chunks_exact(4).take(n_px) {
+                        buf.put_u8(px[0]);
+                    }
                 }
+            } else if return_mask {
+                let take = (n_px * 4).min(rgba.len());
+                buf.put_slice(&rgba[..take]);
             } else {
                 for px in rgba.chunks_exact(4).take(n_px) {
                     buf.put_u8(px[0]);
+                    buf.put_u8(px[1]);
+                    buf.put_u8(px[2]);
                 }
             }
-        } else if return_mask {
-            let take = (n_px * 4).min(rgba.len());
-            buf.put_slice(&rgba[..take]);
-        } else {
-            for px in rgba.chunks_exact(4).take(n_px) {
-                buf.put_u8(px[0]);
-                buf.put_u8(px[1]);
-                buf.put_u8(px[2]);
-            }
-        }
-    })
+        },
+    )
 }
 
 /// Encode a CHW `f32` little-endian buffer as a spec-compliant uncompressed Classic IEEE Float32
@@ -3301,7 +3435,9 @@ pub fn encode_geotiff_from_npy_with_nodata_and_options(
     let &[bands, height, width, ..] = hdr.shape.as_slice() else {
         return None;
     };
-    let strip = width.checked_mul(height)?.checked_mul(sample.byte_width())?;
+    let strip = width
+        .checked_mul(height)?
+        .checked_mul(sample.byte_width())?;
     if bands == 0 || bands > 64 || strip == 0 || data.len() != strip.checked_mul(bands)? {
         return None;
     }
@@ -3344,12 +3480,16 @@ pub fn encode_geotiff_from_npy_with_nodata_and_options(
                     GeoTiffSample::I64 => {
                         i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) > 0
                     }
-                    GeoTiffSample::F32 => cogzilla_raster::is_valid_mask_sample(f64::from(
-                        f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
-                    )),
-                    GeoTiffSample::F64 => cogzilla_raster::is_valid_mask_sample(
-                        f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
-                    ),
+                    GeoTiffSample::F32 => {
+                        cogzilla_raster::is_valid_mask_sample(f64::from(f32::from_le_bytes([
+                            c[0], c[1], c[2], c[3],
+                        ])))
+                    }
+                    GeoTiffSample::F64 => {
+                        cogzilla_raster::is_valid_mask_sample(f64::from_le_bytes([
+                            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+                        ]))
+                    }
                 };
                 u8::from(valid)
             })
@@ -3445,7 +3585,6 @@ pub fn encode_geotiff_from_f32_npy_with_options(
         ))
     }
 }
-
 
 #[cfg(test)]
 mod golden_tests;

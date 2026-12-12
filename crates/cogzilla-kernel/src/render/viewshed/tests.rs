@@ -24,10 +24,20 @@ fn flat_earth_horizon_matches_curvature_formula() {
     let out = compute_viewshed(&dem, n, n, &params(c, c, 100.0, cell, 0.13)).unwrap();
     let expected_px = (2.0 * R * 100.0 / 0.87).sqrt() / f64::from(cell);
     let row = &out[(n / 2) * n..(n / 2 + 1) * n];
-    let last_visible = (n / 2..n).take_while(|&x| row[x] == VIEWSHED_VISIBLE).last().unwrap();
+    let last_visible = (n / 2..n)
+        .take_while(|&x| row[x] == VIEWSHED_VISIBLE)
+        .last()
+        .unwrap();
     let got = (last_visible - n / 2) as f64;
-    assert!((got - expected_px).abs() <= 1.0, "horizon {got} px vs {expected_px} px");
-    assert!(row[n / 2 + expected_px.ceil() as usize + 1..].iter().all(|&v| v == VIEWSHED_OCCLUDED));
+    assert!(
+        (got - expected_px).abs() <= 1.0,
+        "horizon {got} px vs {expected_px} px"
+    );
+    assert!(
+        row[n / 2 + expected_px.ceil() as usize + 1..]
+            .iter()
+            .all(|&v| v == VIEWSHED_OCCLUDED)
+    );
 }
 
 #[test]
@@ -41,7 +51,11 @@ fn wall_casts_exact_geometric_shadow() {
     let out = compute_viewshed(&dem, n, n, &params(10.0, 40.0, 10.0, 1.0, 1.0)).unwrap();
     let row = &out[40 * n..41 * n];
     assert!(row[..=30].iter().all(|&v| v == VIEWSHED_VISIBLE));
-    assert!(row[31..50].iter().all(|&v| v == VIEWSHED_OCCLUDED), "{:?}", &row[31..50]);
+    assert!(
+        row[31..50].iter().all(|&v| v == VIEWSHED_OCCLUDED),
+        "{:?}",
+        &row[31..50]
+    );
     assert!(row[51..].iter().all(|&v| v == VIEWSHED_VISIBLE));
 }
 
@@ -54,7 +68,10 @@ fn brute_force(dem: &[f32], n: usize, p: &ViewshedParams, cx: usize, cy: usize) 
     let len = rx.hypot(ry);
     let cell = f64::from(p.cell_size_m);
     let slope = |z: f64, s: f64| (z - s * s * curv - eye) / s;
-    let target = slope(f64::from(dem[cy * n + cx]) + f64::from(p.target_height_m), len * cell);
+    let target = slope(
+        f64::from(dem[cy * n + cx]) + f64::from(p.target_height_m),
+        len * cell,
+    );
     let steps = (len * 8.0).ceil() as usize;
     (1..steps).all(|i| {
         let t = i as f64 / steps as f64;
@@ -75,7 +92,10 @@ fn r2_agrees_with_brute_force_on_rolling_hills() {
     let p = params(32.0, 32.0, 10.0, 30.0, 0.13);
     let out = compute_viewshed(&dem, n, n, &p).unwrap();
     let agree = (0..n * n)
-        .filter(|&i| (out[i] == VIEWSHED_VISIBLE) == (i == 32 * n + 32 || brute_force(&dem, n, &p, i % n, i / n)))
+        .filter(|&i| {
+            (out[i] == VIEWSHED_VISIBLE)
+                == (i == 32 * n + 32 || brute_force(&dem, n, &p, i % n, i / n))
+        })
         .count();
     let ratio = agree as f64 / (n * n) as f64;
     assert!(ratio >= 0.99, "agreement {ratio}");
@@ -87,18 +107,32 @@ fn nodata_observer_errors_and_nodata_cells_are_transparent() {
     let mut dem = vec![0.0f32; n * n];
     dem[20 * n + 20] = f32::NAN;
     let p = params(20.0, 20.0, 2.0, 1.0, 1.0);
-    assert_eq!(compute_viewshed(&dem, n, n, &p), Err(ViewshedError::ObserverNodata));
-    let ok = ViewshedParams { observer_elevation_override: Some(0.0), ..p };
+    assert_eq!(
+        compute_viewshed(&dem, n, n, &p),
+        Err(ViewshedError::ObserverNodata)
+    );
+    let ok = ViewshedParams {
+        observer_elevation_override: Some(0.0),
+        ..p
+    };
     assert!(compute_viewshed(&dem, n, n, &ok).is_ok());
 
     // A tall wall with a nodata gap: the gap does not block, the cells behind it stay visible.
     let mut dem = vec![0.0f32; n * n];
     for r in 0..n {
-        dem[r * n + 25] = if (18..=22).contains(&r) { f32::NAN } else { 100.0 };
+        dem[r * n + 25] = if (18..=22).contains(&r) {
+            f32::NAN
+        } else {
+            100.0
+        };
     }
     let out = compute_viewshed(&dem, n, n, &p).unwrap();
     assert_eq!(out[20 * n + 25], VIEWSHED_NODATA);
-    assert!(out[20 * n + 26..21 * n].iter().all(|&v| v == VIEWSHED_VISIBLE));
+    assert!(
+        out[20 * n + 26..21 * n]
+            .iter()
+            .all(|&v| v == VIEWSHED_VISIBLE)
+    );
     assert_eq!(out[10 * n + 35], VIEWSHED_OCCLUDED);
 }
 
@@ -106,7 +140,10 @@ fn nodata_observer_errors_and_nodata_cells_are_transparent() {
 fn max_distance_marks_nodata() {
     let n = 21;
     let dem = vec![0.0f32; n * n];
-    let p = ViewshedParams { max_distance_m: 5.0, ..params(10.0, 10.0, 2.0, 1.0, 1.0) };
+    let p = ViewshedParams {
+        max_distance_m: 5.0,
+        ..params(10.0, 10.0, 2.0, 1.0, 1.0)
+    };
     let out = compute_viewshed(&dem, n, n, &p).unwrap();
     assert_eq!(out[10 * n + 15], VIEWSHED_VISIBLE);
     assert_eq!(out[10 * n + 16], VIEWSHED_NODATA);
@@ -118,7 +155,9 @@ fn even_grid_observer_elevation_is_interpolated() {
     // 4x4 plane z = 10 col + 2 row; the even-grid centre (1.5, 1.5) sits at 18 m, not the 26 m of
     // the rounded cell (2, 2).
     let n = 4;
-    let dem: Vec<f32> = (0..n * n).map(|i| 10.0 * (i % n) as f32 + 2.0 * (i / n) as f32).collect();
+    let dem: Vec<f32> = (0..n * n)
+        .map(|i| 10.0 * (i % n) as f32 + 2.0 * (i / n) as f32)
+        .collect();
     assert_eq!(observer_ground(&dem, n, n, 1.5, 1.5), Some(18.0));
     // A nodata corner falls back to the nearest finite corner; all-nodata is an error.
     let mut holed = dem.clone();
@@ -128,7 +167,10 @@ fn even_grid_observer_elevation_is_interpolated() {
         holed[i] = f32::NAN;
     }
     let p = params(1.5, 1.5, 2.0, 1.0, 1.0);
-    assert_eq!(compute_viewshed(&holed, n, n, &p), Err(ViewshedError::ObserverNodata));
+    assert_eq!(
+        compute_viewshed(&holed, n, n, &p),
+        Err(ViewshedError::ObserverNodata)
+    );
 
     // End to end: raise cells off the 2x2 so the line of sight to (0, 0) clears the slope from
     // the old rounded-cell eye (26 m + 0.5 m) but not from the interpolated one (18 m + 0.5 m).
@@ -136,10 +178,28 @@ fn even_grid_observer_elevation_is_interpolated() {
     (ridge[0], ridge[1], ridge[n]) = (24.6, 40.0, 40.0);
     let p = params(1.5, 1.5, 0.5, 1.0, 1.0);
     let got = compute_viewshed(&ridge, n, n, &p).unwrap();
-    assert_eq!(got, compute_viewshed(&ridge, n, n, &ViewshedParams { observer_elevation_override: Some(18.0), ..p }).unwrap());
+    assert_eq!(
+        got,
+        compute_viewshed(
+            &ridge,
+            n,
+            n,
+            &ViewshedParams {
+                observer_elevation_override: Some(18.0),
+                ..p
+            }
+        )
+        .unwrap()
+    );
     assert_eq!(got[0], VIEWSHED_OCCLUDED);
-    let rounded = ViewshedParams { observer_elevation_override: Some(26.0), ..p };
-    assert_eq!(compute_viewshed(&ridge, n, n, &rounded).unwrap()[0], VIEWSHED_VISIBLE);
+    let rounded = ViewshedParams {
+        observer_elevation_override: Some(26.0),
+        ..p
+    };
+    assert_eq!(
+        compute_viewshed(&ridge, n, n, &rounded).unwrap()[0],
+        VIEWSHED_VISIBLE
+    );
 }
 
 #[test]
@@ -147,6 +207,13 @@ fn exact_diagonal_ray_decides_cell_on_it() {
     let n = 4;
     let dem = vec![0.0f32; n * n];
     let mut owner = Vec::new();
-    run_viewshed(&dem, n, n, &params(1.5, 1.5, 2.0, 1.0, 1.0), Some(&mut owner)).unwrap();
+    run_viewshed(
+        &dem,
+        n,
+        n,
+        &params(1.5, 1.5, 2.0, 1.0, 1.0),
+        Some(&mut owner),
+    )
+    .unwrap();
     assert_eq!(owner[n + 1], (0.0, 0.0));
 }

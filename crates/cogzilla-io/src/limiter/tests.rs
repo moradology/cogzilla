@@ -101,8 +101,14 @@ async fn origin_pool_isolates_origins_and_evicts_lru_idle() {
 
     let _d = pool.for_origin("http://origin-d:8080");
     assert_eq!(pool.origin_count(), 3);
-    assert!(pool.get_origin("http://origin-a:8080").is_some(), "active origin must not be evicted");
-    assert!(pool.get_origin("http://origin-b:8080").is_none(), "LRU idle origin must be evicted");
+    assert!(
+        pool.get_origin("http://origin-a:8080").is_some(),
+        "active origin must not be evicted"
+    );
+    assert!(
+        pool.get_origin("http://origin-b:8080").is_none(),
+        "LRU idle origin must be evicted"
+    );
 
     // Drop A's permit, touch C and D, then insert E -> A is evicted and its 10 throttles
     // remain preserved in pool.throttle_events().
@@ -126,7 +132,12 @@ fn origin_key_partitions_http_s3_gcs_azure() {
         "http://example.com"
     );
     assert_eq!(
-        upstream_origin_key("/vsicurl/https://cdn.example.org:443/x.tif?sig=1", None, None, None),
+        upstream_origin_key(
+            "/vsicurl/https://cdn.example.org:443/x.tif?sig=1",
+            None,
+            None,
+            None
+        ),
         "https://cdn.example.org"
     );
     assert_eq!(
@@ -151,7 +162,12 @@ fn origin_key_partitions_http_s3_gcs_azure() {
         "s3:http://127.0.0.1:9000:bucket-a"
     );
     assert_eq!(
-        upstream_origin_key("gs://my-gcs-bkt/a.tif", None, Some("https://storage.googleapis.com"), None),
+        upstream_origin_key(
+            "gs://my-gcs-bkt/a.tif",
+            None,
+            Some("https://storage.googleapis.com"),
+            None
+        ),
         "gs:https://storage.googleapis.com:my-gcs-bkt"
     );
     assert_eq!(
@@ -214,8 +230,14 @@ async fn permit_wait_metrics_track_handoff_abandonment_timeouts_and_evicted_limi
     h.await.unwrap();
     let s = pool1.permit_wait_snapshot();
     assert_eq!(s.waiters, 0);
-    assert_eq!(s.wait[UpstreamPermitWaitOutcome::Acquired.index()].total_count(), 1);
-    assert_eq!(s.wait[UpstreamPermitWaitOutcome::Abandoned.index()].total_count(), 0);
+    assert_eq!(
+        s.wait[UpstreamPermitWaitOutcome::Acquired.index()].total_count(),
+        1
+    );
+    assert_eq!(
+        s.wait[UpstreamPermitWaitOutcome::Abandoned.index()].total_count(),
+        0
+    );
 
     // 2. Cancellation before handoff & after handoff (Abandoned) + Wait/NoWait/DeadlineBeforeWait timeouts.
     let p_hold = lim.acquire().await;
@@ -228,7 +250,11 @@ async fn permit_wait_metrics_track_handoff_abandonment_timeouts_and_evicted_limi
             .is_err()
     );
     // Wait timeout (also records 1 abandoned slow-path wait)
-    assert!(lim.acquire_timeout(Duration::from_millis(10)).await.is_err());
+    assert!(
+        lim.acquire_timeout(Duration::from_millis(10))
+            .await
+            .is_err()
+    );
 
     // Cancel after handoff: poll future once to enqueue, release holder (hands off permit), then drop future without polling.
     let mut fut = Box::pin(lim.acquire());
@@ -238,7 +264,11 @@ async fn permit_wait_metrics_track_handoff_abandonment_timeouts_and_evicted_limi
     assert_eq!(pool1.permit_wait_snapshot().waiters, 1);
     p_hold.on_success();
     drop(fut);
-    assert_eq!(lim.in_flight(), 0, "dropped handed-off permit must be released");
+    assert_eq!(
+        lim.in_flight(),
+        0,
+        "dropped handed-off permit must be released"
+    );
 
     // Evict origin-a from pool1 LRU while `lim` is still live, then observe a late timeout.
     let _lim_b = pool1.for_origin("https://origin-b.example");
@@ -248,8 +278,14 @@ async fn permit_wait_metrics_track_handoff_abandonment_timeouts_and_evicted_limi
 
     let s = pool1.permit_wait_snapshot();
     assert_eq!(s.waiters, 0);
-    assert_eq!(s.wait[UpstreamPermitWaitOutcome::Acquired.index()].total_count(), 1);
-    assert_eq!(s.wait[UpstreamPermitWaitOutcome::Abandoned.index()].total_count(), 2);
+    assert_eq!(
+        s.wait[UpstreamPermitWaitOutcome::Acquired.index()].total_count(),
+        1
+    );
+    assert_eq!(
+        s.wait[UpstreamPermitWaitOutcome::Abandoned.index()].total_count(),
+        2
+    );
     assert_eq!(s.timeouts[UpstreamPermitTimeoutPhase::Wait.index()], 1);
     assert_eq!(s.timeouts[UpstreamPermitTimeoutPhase::NoWait.index()], 2);
     assert_eq!(

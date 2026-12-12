@@ -105,8 +105,8 @@ struct Fixtures {
 
 async fn setup_fixtures(engine: &Arc<cogzilla_server::engine::TileEngine>) -> Fixtures {
     let tmp = TempDir::new("1742_query_matrix");
-    let tile = TileCoord { z: 10, x: 164, y: 396 };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let tile = TileCoord::new(10, 164, 396);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let bbox_3857 = [min_x, min_y, max_x, max_y];
 
     // 1. 1-band Float32 DEM COG with non-constant step pattern (so resampling & colormaps are observable)

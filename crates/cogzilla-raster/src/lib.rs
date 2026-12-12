@@ -5,7 +5,7 @@
 
 //! Shared raster vocabulary across all cogzilla crates (`SampleType`, `Affine2D`, and `DemAlgorithm`).
 //!
-//! Kept format-agnostic with zero dependencies so TIFF, Zarr, kernel, codec, projection,
+//! Re-exports spatial types from `pure-proj` so TIFF, Zarr, kernel, codec, projection,
 //! IO, GPU, and server crates share one definition of pixel sample types, 2D geotransforms,
 //! and DEM algorithm descriptors.
 //!
@@ -18,7 +18,7 @@
 //! | Work with bounding boxes, sizes, windows, ranges, bands, and CRS tags | [`Bounds`], [`Size`], [`PixelWindow`], [`ValueRange`], [`ByteRange`], [`BandIndex`], [`Crs`], [`bboxes_intersect`] |
 //! | Convert Web Mercator (`EPSG:3857`) tiles & coordinates | [`TileCoord`], [`tile_bounds_3857`], [`tile_ground_dxy_3857`], [`lonlat_deg_to_mercator`], [`lonlat_deg_to_mercator_checked`], [`mercator_to_lonlat_deg`] |
 //! | Store 64-byte SIMD-aligned decoded raster tiles & checked samples | [`AlignedF32Slab`], [`BandData`], [`BandData::sample`], [`BandValidity`], [`Sample`], [`SampleValue`], [`DecodedBand`], [`DecodedTile`], [`BlockStats`] |
-//! | Carry GeoTIFF GeoKeys, GCP polynomials, RPCs, and geographic EPSG checks | [`GeoKeys`], [`GcpPoly`], [`GcpFit`], [`fit_gcps`], [`RpcCoeffs`], [`is_geographic_epsg`], [`WGS84_LIKE_GCS`] |
+//! | Carry GeoTIFF GeoKeys, GCP polynomials, RPCs, and geographic EPSG checks | [`GeoKeys`], [`GcpPoly`], [`GcpFit`], [`fit_gcps`], [`RpcCoeffs`], [`is_geographic_epsg`] |
 //! | Select DEM terrain, curvature, and openness modes | [`DemAlgorithm`], [`CurvatureKind`], [`OpennessKind`] |
 //! | Configure SAR, speckle, pansharpen, and temporal ops | [`ComplexMode`], [`SpeckleAlgorithm`], [`PansharpenMethod`], [`PansharpenParams`], [`TemporalOp`] |
 //! | Normalize validity masks, exact integer conversions, & inspect `.npy` headers | [`is_valid_mask_sample`], [`retype_value_with_mask`], [`exact_i64_from_f64`], [`exact_u64_from_f64`], [`f32_npy_shape`] |
@@ -45,8 +45,8 @@
 //! assert_eq!(dtype, SampleType::Uint16);
 //! assert_eq!(dtype.bytes_per_sample(), 2);
 //!
-//! let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z: 0, x: 0, y: 0 });
-//! assert!(min_x < max_x && min_y < max_y);
+//! let world = tile_bounds_3857(TileCoord::new(0, 0, 0));
+//! assert!(world.min_x < world.max_x && world.min_y < world.max_y);
 //!
 //! let band = BandData::U16 {
 //!     data: vec![10, 0, 25].into_boxed_slice(),
@@ -79,11 +79,9 @@ pub mod speckle;
 pub mod temporal;
 pub mod vocab;
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
-pub use georef::{
-    GcpFit, GcpPoly, GeoKeys, RpcCoeffs, WGS84_LIKE_GCS, fit_gcps, is_geographic_epsg,
-};
+pub use georef::{GcpFit, GcpPoly, GeoKeyError, GeoKeys, RpcCoeffs, fit_gcps, is_geographic_epsg};
 pub use mercator::{
-    ORIGIN_SHIFT, TileCoord, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, lonlat_deg_to_mercator,
+    MAX_TILE_ZOOM, ORIGIN_SHIFT, XyzTile, TileCoord, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, lonlat_deg_to_mercator,
     lonlat_deg_to_mercator_checked, mercator_cos_lat, mercator_to_lonlat_deg,
     mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
 };
@@ -310,17 +308,7 @@ pub fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
 }
 
-/// Error returned when parsing a named enum from a string fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseEnumError(pub String);
-
-impl std::fmt::Display for ParseEnumError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ParseEnumError {}
+pub use vocab::ParseEnumError;
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -682,164 +670,10 @@ impl std::str::FromStr for ComplexMode {
     }
 }
 
-/// Default subpixel tolerance (in pixels) used when comparing raster placement and linear pixel
-/// basis in pixel coordinates, independent of absolute CRS origin coordinates.
-pub const DEFAULT_SUBPIXEL_TOLERANCE: f64 = 1e-6;
+pub use pure_proj::Affine2D;
 
-/// 2D affine transform mapping `(col, row)` -> `(x, y)` in source CRS:
-/// `x = a * col + b * row + c`
-/// `y = d * col + e * row + f`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Affine2D {
-    pub a: f64,
-    pub b: f64,
-    pub c: f64,
-    pub d: f64,
-    pub e: f64,
-    pub f: f64,
-}
-
-impl Affine2D {
-    /// Construct an [`Affine2D`] from a GDAL 6-element geotransform
-    /// `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]`.
-    ///
-    /// Uses GDAL's pixel-corner convention where `(col, row) = (0.0, 0.0)` is the upper-left
-    /// corner of pixel `(0, 0)` and `(col + 0.5, row + 0.5)` is its center:
-    /// - `x = pixel_w * col + row_rot * row + origin_x`
-    /// - `y = col_rot * col + pixel_h * row + origin_y`
-    #[inline(always)]
-    pub const fn from_gdal(gt: [f64; 6]) -> Self {
-        Self {
-            a: gt[1],
-            b: gt[2],
-            c: gt[0],
-            d: gt[4],
-            e: gt[5],
-            f: gt[3],
-        }
-    }
-
-    /// Convert this [`Affine2D`] to a GDAL 6-element geotransform
-    /// `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]` (`[c, a, b, f, d, e]`,
-    /// pixel-corner convention).
-    #[inline(always)]
-    pub const fn to_gdal(&self) -> [f64; 6] {
-        [self.c, self.a, self.b, self.f, self.d, self.e]
-    }
-
-    #[inline(always)]
-    pub fn forward(&self, col: f64, row: f64) -> (f64, f64) {
-        (
-            self.a * col + self.b * row + self.c,
-            self.d * col + self.e * row + self.f,
-        )
-    }
-
-    pub fn invert(&self) -> Option<Self> {
-        if !self.a.is_finite()
-            || !self.b.is_finite()
-            || !self.c.is_finite()
-            || !self.d.is_finite()
-            || !self.e.is_finite()
-            || !self.f.is_finite()
-        {
-            return None;
-        }
-        let det = self.a * self.e - self.b * self.d;
-        if !det.is_finite() || det.abs() < 1e-30 {
-            return None;
-        }
-        let inv = 1.0 / det;
-        let a = self.e * inv;
-        let b = -self.b * inv;
-        let d = -self.d * inv;
-        let e = self.a * inv;
-        let c = -(a * self.c + b * self.f);
-        let f = -(d * self.c + e * self.f);
-        if !a.is_finite()
-            || !b.is_finite()
-            || !c.is_finite()
-            || !d.is_finite()
-            || !e.is_finite()
-            || !f.is_finite()
-        {
-            return None;
-        }
-        Some(Self { a, b, c, d, e, f })
-    }
-
-    #[inline(always)]
-    pub fn is_axis_aligned(&self) -> bool {
-        self.b == 0.0 && self.d == 0.0
-    }
-
-    /// Returns `true` when `self` and `other` share the same linear pixel basis `(a, b, d, e)` in
-    /// `self`'s pixel coordinates: `M_self⁻¹ * M_other ≈ I` with every matrix entry within `tol`
-    /// (dimensionless pixels per pixel).
-    ///
-    /// Works identically for north-up, south-up, and rotated/sheared grids and is independent of
-    /// absolute CRS origin coordinates `(c, f)`. Returns `false` if `self` is singular, if `tol`
-    /// is negative or non-finite, or if any basis coefficient is non-finite.
-    pub fn same_basis(&self, other: &Self, tol: f64) -> bool {
-        if !tol.is_finite() || tol < 0.0 {
-            return false;
-        }
-        if !other.a.is_finite()
-            || !other.b.is_finite()
-            || !other.d.is_finite()
-            || !other.e.is_finite()
-        {
-            return false;
-        }
-        let Some(inv) = self.invert() else {
-            return false;
-        };
-        let m00 = inv.a * other.a + inv.b * other.d;
-        let m01 = inv.a * other.b + inv.b * other.e;
-        let m10 = inv.d * other.a + inv.e * other.d;
-        let m11 = inv.d * other.b + inv.e * other.e;
-        m00.is_finite()
-            && m01.is_finite()
-            && m10.is_finite()
-            && m11.is_finite()
-            && (m00 - 1.0).abs() <= tol
-            && m01.abs() <= tol
-            && m10.abs() <= tol
-            && (m11 - 1.0).abs() <= tol
-    }
-
-    /// Express `other`'s upper-left origin `(other.c, other.f)` in `self`'s pixel coordinates
-    /// `(col, row)`.
-    ///
-    /// Subtracts `(other.c - self.c, other.f - self.f)` before applying `self`'s inverse linear
-    /// basis so precision is independent of large CRS origin coordinates (such as UTM eastings or
-    /// Web Mercator metres). Returns `None` if `self` is singular or if the result is non-finite.
-    pub fn pixel_offset_of(&self, other: &Self) -> Option<(f64, f64)> {
-        if !other.c.is_finite() || !other.f.is_finite() {
-            return None;
-        }
-        let inv = self.invert()?;
-        let dx = other.c - self.c;
-        let dy = other.f - self.f;
-        let col = inv.a * dx + inv.b * dy;
-        let row = inv.d * dx + inv.e * dy;
-        (col.is_finite() && row.is_finite()).then_some((col, row))
-    }
-
-    /// Returns `true` when `self` and `other` define the same pixel grid in pixel coordinates:
-    /// identical linear pixel basis (`same_basis(other, subpixel_tol)`) and coincident origin
-    /// (`|Δcol| <= subpixel_tol && |Δrow| <= subpixel_tol`), independent of absolute CRS
-    /// coordinates.
-    pub fn matches_grid(&self, other: &Self, subpixel_tol: f64) -> bool {
-        if !self.same_basis(other, subpixel_tol) {
-            return false;
-        }
-        let Some((dcol, drow)) = self.pixel_offset_of(other) else {
-            return false;
-        };
-        dcol.abs() <= subpixel_tol && drow.abs() <= subpixel_tol
-    }
-}
+/// Default sub-pixel tolerance for [`Affine2D::matches_grid`] / [`Affine2D::same_basis`].
+pub const DEFAULT_SUBPIXEL_TOLERANCE: f64 = Affine2D::DEFAULT_SUBPIXEL_TOLERANCE;
 
 #[cfg(test)]
 mod tests;

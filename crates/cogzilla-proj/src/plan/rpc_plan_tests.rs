@@ -58,7 +58,7 @@ fn constant_height_and_steep_dem_rpc_plans_use_exact_pixels() {
     let ty = (((1.0 - (lat_r.tan() + 1.0 / lat_r.cos()).ln() / std::f64::consts::PI) / 2.0)
         * (n as f64))
         .floor() as u32;
-    let tile = TileCoord { z: 14, x: tx, y: ty };
+    let tile = TileCoord::new(14, tx, ty);
 
     let const_plan = CoordPlan::<256>::build_rpc(
         &rpc,
@@ -97,7 +97,7 @@ fn constant_height_and_steep_dem_rpc_plans_use_exact_pixels() {
     };
 
     // Verify every pixel against exact RPC + DEM elevation (< 0.05 px)
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let step_x = (max_x - min_x) / 256.0;
     let step_y = (max_y - min_y) / 256.0;
     let mut max_err = 0.0f64;
@@ -130,8 +130,8 @@ fn global_geographic_half_cell_antimeridian_clamps_without_seam() {
     };
     let crs_to_pixel = pixel_to_crs.invert().unwrap();
     // Rightmost z=4 tile touching 180° (lon in [157.5°, 180.0°])
-    let tile = TileCoord { z: 4, x: 15, y: 6 };
-    let plan = CoordPlan::<256>::build(&CrsModel::Geographic, &crs_to_pixel, None, 1440, 721, tile)
+    let tile = TileCoord::new(4, 15, 6);
+    let plan = CoordPlan::<256>::build(&CrsModel::WGS84, &crs_to_pixel, None, 1440, 721, tile)
         .expect("antimeridian tile intersects global GFS grid");
     let CoordPlan::Separable1D { ref u, src_min_col, src_max_col, .. } = plan else {
         panic!("expected Separable1D for global Geographic grid");
@@ -396,7 +396,7 @@ fn build_rpc_low_zoom_off_tile_dem_fallback_and_overview_scale() {
     let rpc = make_off_nadir_rpc();
 
     // Tile completely outside RPC footprint (opposite hemisphere) returns None
-    let far_tile = TileCoord { z: 14, x: 12000, y: 8000 };
+    let far_tile = TileCoord::new(14, 12000, 8000);
     assert!(
         CoordPlan::<256>::build_rpc(
             &rpc,
@@ -420,7 +420,7 @@ fn build_rpc_low_zoom_off_tile_dem_fallback_and_overview_scale() {
     let ty8 = (((1.0 - (lat_r.tan() + 1.0 / lat_r.cos()).ln() / std::f64::consts::PI) / 2.0)
         * (n8 as f64))
         .floor() as u32;
-    let low_z_tile = TileCoord { z: 8, x: tx8, y: ty8 };
+    let low_z_tile = TileCoord::new(8, tx8, ty8);
     let low_plan = CoordPlan::<64>::build_rpc(
         &rpc,
         None,
@@ -447,7 +447,7 @@ fn build_rpc_low_zoom_off_tile_dem_fallback_and_overview_scale() {
     let ty14 = (((1.0 - (lat_r.tan() + 1.0 / lat_r.cos()).ln() / std::f64::consts::PI) / 2.0)
         * (n14 as f64))
         .floor() as u32;
-    let tile14 = TileCoord { z: 14, x: tx14, y: ty14 };
+    let tile14 = TileCoord::new(14, tx14, ty14);
     let spec_ov = RpcPlanSpec {
         rpc_height: 125.0,
         scale_x: 2.0,
@@ -465,7 +465,7 @@ fn build_rpc_low_zoom_off_tile_dem_fallback_and_overview_scale() {
     let CoordPlan::Exact2D { ref u, ref v, .. } = plan_none else {
         panic!("expected per-pixel RPC overview coordinates");
     };
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile14);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile14).to_array();
     let step_x = (max_x - min_x) / 256.0;
     let step_y = (max_y - min_y) / 256.0;
     let (lon_c, lat_c) = mercator_to_lonlat_deg(

@@ -13,7 +13,8 @@ use cogzilla_catalog::{
 };
 use cogzilla_io::{MemoryByteStore, OpenedCog};
 use cogzilla_tiff::fixture::GeoTiffBuilder;
-use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat};
+use cogzilla_kernel::{ColormapName, DemAlgorithm, OutputFormat};
+use cogzilla_tiler::ExprProgram;
 use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::Compression;
@@ -25,7 +26,7 @@ use cogzilla_tiler::{
 use cogzilla_tms::{GeoBox, lookup_tms};
 
 fn make_aligned_jpeg_cog(tile: TileCoord, uri: &str, payload: &[u8]) -> (MemoryByteStore, Arc<OpenedCog>) {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let tile_px = 256u32;
     let res_x = (max_x - min_x) / f64::from(tile_px);
     let res_y = (max_y - min_y) / f64::from(tile_px);
@@ -52,7 +53,7 @@ fn make_aligned_jpeg_cog(tile: TileCoord, uri: &str, payload: &[u8]) -> (MemoryB
 }
 
 fn make_3band_3857_cog(tile: TileCoord) -> Vec<u8> {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     GeoTiffBuilder::new(64, 64)
         .bounds([min_x, min_y, max_x, max_y])
         .epsg(3857)
@@ -60,7 +61,7 @@ fn make_3band_3857_cog(tile: TileCoord) -> Vec<u8> {
 }
 
 fn make_1band_3857_cog(tile: TileCoord, offset: f32) -> Vec<u8> {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     GeoTiffBuilder::new(64, 64)
         .bounds([min_x, min_y, max_x, max_y])
         .epsg(3857)
@@ -104,7 +105,7 @@ fn insert_minimal_zarr_v2(store: &MemoryByteStore, prefix: &str) {
 
 #[tokio::test]
 async fn cog_reader_takes_passthrough_and_matches_render_tile_byte_for_byte() {
-    let tile = TileCoord { z: 12, x: 655, y: 1583 };
+    let tile = TileCoord::new(12, 655, 1583);
     let payload = b"\xFF\xD8\xFF\xE0\x00\x10JFIF_READER_PASSTHROUGH_871\xFF\xD9";
     let (store, cog) = make_aligned_jpeg_cog(tile, "mem://aligned_jpeg.tif", payload);
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
@@ -138,7 +139,7 @@ async fn cog_reader_takes_passthrough_and_matches_render_tile_byte_for_byte() {
 
 #[tokio::test]
 async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile() {
-    let tile = TileCoord { z: 10, x: 163, y: 395 };
+    let tile = TileCoord::new(10, 163, 395);
     let store = MemoryByteStore::new();
     store.insert("mem://scene3.tif", make_3band_3857_cog(tile));
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
@@ -225,7 +226,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
 
 #[tokio::test]
 async fn multi_cog_reader_takes_fast_paths_and_passthrough_for_single_cog() {
-    let tile = TileCoord { z: 10, x: 163, y: 395 };
+    let tile = TileCoord::new(10, 163, 395);
     let tms = lookup_tms("WebMercatorQuad").unwrap();
     let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(256)).unwrap();
 
@@ -279,7 +280,7 @@ async fn zarr_reader_takes_fused_or_gpu_path_never_generic() {
         .open_zarr("mem://climate.zarr", Some("temp"), None, &ZarrOpenOpts::default())
         .await
         .unwrap();
-    let geobox = GeoBox::from_bbox(reader.info().bounds_wgs84, CrsModel::Geographic, 16, 16).unwrap();
+    let geobox = GeoBox::from_bbox(reader.info().bounds_wgs84, CrsModel::WGS84, 16, 16).unwrap();
 
     let plan = RenderPlan::new(
         RenderStyle::SingleBand {
@@ -297,7 +298,7 @@ async fn zarr_reader_takes_fused_or_gpu_path_never_generic() {
 
 #[tokio::test]
 async fn stac_reader_and_stac_multi_epoch_reader_render_paths() {
-    let tile = TileCoord { z: 10, x: 163, y: 395 };
+    let tile = TileCoord::new(10, 163, 395);
     let tms = lookup_tms("WebMercatorQuad").unwrap();
     let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(256)).unwrap();
 
@@ -377,7 +378,7 @@ async fn stac_reader_and_stac_multi_epoch_reader_render_paths() {
     )
     .await
     .unwrap();
-    let gb2 = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8).unwrap();
+    let gb2 = GeoBox::from_bbox(bounds, CrsModel::WGS84, 8, 8).unwrap();
     let ep_plan = RenderPlan::new(
         RenderStyle::SingleBand {
             band_1based: 1,
@@ -431,10 +432,10 @@ impl SceneCatalog for TimedTestCatalog {
 
 #[tokio::test]
 async fn mosaic_reader_fast_xyz_path_and_mosaic_diff_reader_explicit_path() {
-    let tile = TileCoord { z: 10, x: 163, y: 395 };
+    let tile = TileCoord::new(10, 163, 395);
     let tms = lookup_tms("WebMercatorQuad").unwrap();
     let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(256)).unwrap();
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
 
     let store = MemoryByteStore::new();
     store.insert("mem://m1.tif", make_1band_3857_cog(tile, 10.0));
@@ -499,7 +500,7 @@ async fn mosaic_reader_fast_xyz_path_and_mosaic_diff_reader_explicit_path() {
         "t2_b1 - t1_b1",
     )
     .unwrap();
-    let gb_diff = GeoBox::from_bbox(bounds_wgs, CrsModel::Geographic, 8, 8).unwrap();
+    let gb_diff = GeoBox::from_bbox(bounds_wgs, CrsModel::WGS84, 8, 8).unwrap();
     let diff_out = diff.render(&gb_diff, &plan).await.unwrap();
     assert_eq!(diff_out.path, RenderPath::Generic);
     assert!(diff_out.bytes.starts_with(b"\x89PNG"));

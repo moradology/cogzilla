@@ -3,8 +3,8 @@
 use cogzilla_raster::{BandIndex, Sample, SampleType, SampleValue, Size};
 
 use crate::{
-    BlockLayout, CodecError, DecodedBand, DecodedTile, PlanarConfig, TileNodata,
-    TileDecodeMode, alpha_channel_index, decode_tile_rows_exact_impl,
+    BlockLayout, CodecError, DecodedBand, DecodedTile, PlanarConfig, TileDecodeMode, TileNodata,
+    alpha_channel_index, decode_tile_rows_exact_impl,
 };
 
 /// Options for [`decode_block`], carrying the actual stored row count, optional typed nodata,
@@ -160,7 +160,9 @@ impl<'a> DecodedBlockBand<'a> {
         };
         let valid = base_valid
             && alpha_valid
-            && !self.nodata.is_some_and(|nd| sample_matches_nodata(value, nd));
+            && !self
+                .nodata
+                .is_some_and(|nd| sample_matches_nodata(value, nd));
         Some(Sample { value, valid })
     }
 
@@ -292,12 +294,10 @@ fn sample_matches_nodata(value: SampleValue, nodata: SampleValue) -> bool {
         (SampleValue::F32(a), SampleValue::F32(b)) => (a.is_nan() && b.is_nan()) || a == b,
         (SampleValue::F64(a), SampleValue::F64(b)) => (a.is_nan() && b.is_nan()) || a == b,
         (SampleValue::ComplexF32(ar, ai), SampleValue::ComplexF32(br, bi)) => {
-            ((ar.is_nan() && br.is_nan()) || ar == br)
-                && ((ai.is_nan() && bi.is_nan()) || ai == bi)
+            ((ar.is_nan() && br.is_nan()) || ar == br) && ((ai.is_nan() && bi.is_nan()) || ai == bi)
         }
         (SampleValue::ComplexF64(ar, ai), SampleValue::ComplexF64(br, bi)) => {
-            ((ar.is_nan() && br.is_nan()) || ar == br)
-                && ((ai.is_nan() && bi.is_nan()) || ai == bi)
+            ((ar.is_nan() && br.is_nan()) || ar == br) && ((ai.is_nan() && bi.is_nan()) || ai == bi)
         }
         _ => false,
     }

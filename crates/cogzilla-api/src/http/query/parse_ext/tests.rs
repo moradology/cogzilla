@@ -168,11 +168,11 @@ fn crs_and_resampling_params_validate_and_reset_on_error() {
     ]);
     assert!(errs.is_empty(), "unexpected errors: {errs:?}");
     assert!(pq.coord_crs_3857);
-    assert_eq!(pq.coord_crs, Some(CrsModel::Epsg3857));
+    assert_eq!(pq.coord_crs, Some(CrsModel::WEB_MERCATOR));
     assert_eq!(pq.coord_crs_epsg, Some(3857));
-    assert_eq!(pq.dst_crs, Some((CrsModel::Geographic, 4326)));
-    assert_eq!(pq.bounds_crs, Some((CrsModel::Epsg3857, 3857)));
-    assert_eq!(pq.bbox_crs, Some((CrsModel::Geographic, 4326)));
+    assert_eq!(pq.dst_crs, Some((CrsModel::WGS84, 4326)));
+    assert_eq!(pq.bounds_crs, Some((CrsModel::WEB_MERCATOR, 3857)));
+    assert_eq!(pq.bbox_crs, Some((CrsModel::WGS84, 4326)));
     assert_eq!(pq.resample, ResampleMode::Bilinear);
     assert_eq!(pq.reproject, ResampleMode::Cubic);
 

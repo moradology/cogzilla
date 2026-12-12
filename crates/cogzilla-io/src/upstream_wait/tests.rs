@@ -92,14 +92,23 @@ async fn maybe_scope_and_nested_scopes_isolate_trackers() {
     let outer = Arc::new(UpstreamWaitTracker::new());
     let inner = Arc::new(UpstreamWaitTracker::new());
     maybe_scope_upstream_wait(Some(Arc::clone(&outer)), async {
-        assert!(Arc::ptr_eq(&current_upstream_wait_tracker().unwrap(), &outer));
+        assert!(Arc::ptr_eq(
+            &current_upstream_wait_tracker().unwrap(),
+            &outer
+        ));
         scope_upstream_wait(Arc::clone(&inner), async {
-            assert!(Arc::ptr_eq(&current_upstream_wait_tracker().unwrap(), &inner));
+            assert!(Arc::ptr_eq(
+                &current_upstream_wait_tracker().unwrap(),
+                &inner
+            ));
             let _g = track_upstream_wait();
         })
         .await;
         // Outer tracker is restored after inner scope exits.
-        assert!(Arc::ptr_eq(&current_upstream_wait_tracker().unwrap(), &outer));
+        assert!(Arc::ptr_eq(
+            &current_upstream_wait_tracker().unwrap(),
+            &outer
+        ));
     })
     .await;
     assert_eq!(outer.elapsed(), Duration::ZERO);

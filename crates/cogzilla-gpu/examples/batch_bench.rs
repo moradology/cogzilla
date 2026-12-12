@@ -13,7 +13,8 @@ fn make_dem(w: u32, h: u32) -> Vec<f32> {
         let fy = y as f32 * 0.013;
         for x in 0..w {
             let fx = x as f32 * 0.017;
-            data[(y * w + x) as usize] = 1200.0 + 350.0 * fx.sin() * fy.cos() + 40.0 * (fx + fy).sin();
+            data[(y * w + x) as usize] =
+                1200.0 + 350.0 * fx.sin() * fy.cos() + 40.0 * (fx + fy).sin();
         }
     }
     data
@@ -60,7 +61,8 @@ fn bench_cpu_tile(
 }
 
 fn main() {
-    let ctx = GpuContext::new(cogzilla_gpu::GpuOptions::from_env()).expect("failed to initialize GPU context");
+    let ctx = GpuContext::new(cogzilla_gpu::GpuOptions::from_env())
+        .expect("failed to initialize GPU context");
     let policy = DispatchPolicy::calibrate(&ctx);
     println!(
         "Selected GPU [{}]: {} ({:?}, floor={:.1} us, up={:.2} GB/s, down={:.2} GB/s)\n",
@@ -111,7 +113,7 @@ fn main() {
         .unwrap();
 
     let lut = ColormapName::Viridis.lut();
-    let lut_u32 = pack_rgb_lut(&lut.rgb);
+    let lut_u32 = pack_rgb_lut(lut.rgb());
     let rmin = 800.0f32;
     let rmax = 1600.0f32;
 
@@ -129,8 +131,16 @@ fn main() {
                 let u0 = 8.0 + (tx as f32) * 220.0;
                 let v0 = 8.0 + (ty as f32) * 220.0;
                 let step = 220.0 / (tile_n as f32);
-                u_vecs.push((0..tile_n).map(|i| u0 + i as f32 * step).collect::<Vec<f32>>());
-                v_vecs.push((0..tile_n).map(|i| v0 + i as f32 * step).collect::<Vec<f32>>());
+                u_vecs.push(
+                    (0..tile_n)
+                        .map(|i| u0 + i as f32 * step)
+                        .collect::<Vec<f32>>(),
+                );
+                v_vecs.push(
+                    (0..tile_n)
+                        .map(|i| v0 + i as f32 * step)
+                        .collect::<Vec<f32>>(),
+                );
             }
         }
 
@@ -159,13 +169,17 @@ fn main() {
                 };
 
                 // Warmup
-                let _ = batcher.render_batch(&gpu_slab, &slices, render_opts).unwrap();
+                let _ = batcher
+                    .render_batch(&gpu_slab, &slices, render_opts)
+                    .unwrap();
 
                 let iters = if k <= 16 { 9 } else { 5 };
                 let mut times = Vec::with_capacity(iters);
                 for _ in 0..iters {
                     let t0 = Instant::now();
-                    let out = batcher.render_batch(&gpu_slab, &slices, render_opts).unwrap();
+                    let out = batcher
+                        .render_batch(&gpu_slab, &slices, render_opts)
+                        .unwrap();
                     std::hint::black_box(out[0]);
                     times.push(t0.elapsed());
                 }

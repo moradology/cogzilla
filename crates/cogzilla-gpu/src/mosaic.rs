@@ -355,8 +355,8 @@ impl GpuMosaicCompositor {
         let scene_buf = SCENE_BUF_SPEC.new_shrinkable(&device);
         let limits = device.limits();
         let min_storage_align = limits.min_storage_buffer_offset_alignment.max(256) as u64;
-        let max_scene_bytes = (limits.max_storage_buffer_binding_size as u64)
-            .min(limits.max_buffer_size);
+        let max_scene_bytes =
+            (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
 
         Self {
             device,
@@ -398,7 +398,9 @@ impl GpuMosaicCompositor {
         self.out
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
-            .grow_to(words, |cap| OutputPair::new_checked(device, cap, Self::OUT_LABELS))
+            .grow_to(words, |cap| {
+                OutputPair::new_checked(device, cap, Self::OUT_LABELS)
+            })
     }
 
     fn validate_band_planes<'a, B: AsRef<[&'a [f32]]>>(
@@ -543,7 +545,9 @@ impl GpuMosaicCompositor {
                     height.div_ceil(16),
                     pixels * 4,
                 )?;
-                Ok(MosaicCompositeResult::F32(bytemuck::cast_slice(&raw).to_vec()))
+                Ok(MosaicCompositeResult::F32(
+                    bytemuck::cast_slice(&raw).to_vec(),
+                ))
             }
             MosaicOutput::F32Bands => self.composite_bands_impl(upload, selection),
             MosaicOutput::Styled { lut, out, rescale } => {
@@ -560,13 +564,8 @@ impl GpuMosaicCompositor {
                 quality,
                 rescale,
             } => {
-                let (width, height, direct_bytes) = self.prepare_styled(
-                    &upload,
-                    selection,
-                    lut,
-                    GpuPixelOutput::Rgba8,
-                    rescale,
-                )?;
+                let (width, height, direct_bytes) =
+                    self.prepare_styled(&upload, selection, lut, GpuPixelOutput::Rgba8, rescale)?;
                 let binding = self.direct_binding(direct_bytes);
                 Ok(MosaicCompositeResult::Bytes(self.run_jpeg_binding(
                     binding,
@@ -619,7 +618,14 @@ impl GpuMosaicCompositor {
         rgb: bool,
     ) -> Result<(u32, u32, u32, u32, u64), GpuError> {
         match (upload, rgb) {
-            (MosaicUpload::Direct { planes, width, height }, false) => {
+            (
+                MosaicUpload::Direct {
+                    planes,
+                    width,
+                    height,
+                },
+                false,
+            ) => {
                 let layout =
                     self.write_band_planes(&[*planes], *width, *height, 1, "scene stack")?;
                 Ok((
@@ -630,7 +636,14 @@ impl GpuMosaicCompositor {
                     layout.total_bytes as u64,
                 ))
             }
-            (MosaicUpload::DirectRgb { planes, width, height }, true) => {
+            (
+                MosaicUpload::DirectRgb {
+                    planes,
+                    width,
+                    height,
+                },
+                true,
+            ) => {
                 let layout = self.write_band_planes(
                     planes.as_slice(),
                     *width,
@@ -771,9 +784,8 @@ impl GpuMosaicCompositor {
                     ..
                 } = layout;
 
-                let total_out_words = plane_stride
-                    .checked_mul(band_planes.len())
-                    .ok_or_else(|| {
+                let total_out_words =
+                    plane_stride.checked_mul(band_planes.len()).ok_or_else(|| {
                         GpuError::InvalidDimensions("batched out words overflow".into())
                     })?;
                 self.ensure_out_cap(total_out_words)?;
@@ -826,8 +838,7 @@ impl GpuMosaicCompositor {
                         size: std::num::NonZeroU64::new(raw_band_bytes),
                     })
                     .collect();
-                let bands =
-                    self.run_f32_bands_bindings(&bindings, width, height, plane_stride)?;
+                let bands = self.run_f32_bands_bindings(&bindings, width, height, plane_stride)?;
                 Ok(MosaicCompositeResult::F32Bands(bands))
             }
             _ => Err(GpuError::Unsupported(
@@ -850,20 +861,19 @@ impl GpuMosaicCompositor {
             GpuPixelOutput::IndexedU8 => w.div_ceil(4),
         };
         let (pipeline, wg_x, wg_y) = match output {
-            GpuPixelOutput::Rgba8 => (&self.rgba8_pipeline, width.div_ceil(16), height.div_ceil(16)),
+            GpuPixelOutput::Rgba8 => (
+                &self.rgba8_pipeline,
+                width.div_ceil(16),
+                height.div_ceil(16),
+            ),
             GpuPixelOutput::IndexedU8 => (
                 &self.indexed_pipeline,
                 (words_per_row as u32).div_ceil(16),
                 height.div_ceil(16),
             ),
         };
-        let raw = self.run_pipeline_binding(
-            scene_binding,
-            pipeline,
-            wg_x,
-            wg_y,
-            words_per_row * h * 4,
-        )?;
+        let raw =
+            self.run_pipeline_binding(scene_binding, pipeline, wg_x, wg_y, words_per_row * h * 4)?;
         match output {
             GpuPixelOutput::Rgba8 => Ok(raw),
             GpuPixelOutput::IndexedU8 if w.is_multiple_of(4) => Ok(raw),
@@ -943,10 +953,11 @@ impl GpuMosaicCompositor {
         }
         self.queue.submit(Some(encoder.finish()));
 
-        self.poller.readback_staging(&mut pair.staging, total_bytes, |mapped| {
-            let all_f32: &[f32] = bytemuck::cast_slice(mapped);
-            all_f32.chunks_exact(pixels).map(|c| c.to_vec()).collect()
-        })
+        self.poller
+            .readback_staging(&mut pair.staging, total_bytes, |mapped| {
+                let all_f32: &[f32] = bytemuck::cast_slice(mapped);
+                all_f32.chunks_exact(pixels).map(|c| c.to_vec()).collect()
+            })
     }
 
     fn run_jpeg_binding(
@@ -973,13 +984,8 @@ impl GpuMosaicCompositor {
             &bind_group,
             (width.div_ceil(16), height.div_ceil(16), 1),
         );
-        let jpeg_ticket = jpeg.record_encode_rgba8_from_buffer(
-            &mut encoder,
-            out_buf,
-            width,
-            height,
-            quality,
-        )?;
+        let jpeg_ticket =
+            jpeg.record_encode_rgba8_from_buffer(&mut encoder, out_buf, width, height, quality)?;
         self.queue.submit(Some(encoder.finish()));
         drop(out);
         jpeg.readback_jpeg(jpeg_ticket)
@@ -1013,7 +1019,9 @@ impl GpuMosaicCompositor {
         self.queue.submit(Some(encoder.finish()));
 
         self.poller
-            .readback_staging(&mut pair.staging, out_bytes as u64, |mapped| mapped.to_vec())
+            .readback_staging(&mut pair.staging, out_bytes as u64, |mapped| {
+                mapped.to_vec()
+            })
     }
 }
 

@@ -26,8 +26,14 @@ pub enum VectorAlgorithm {
 }
 
 impl VectorAlgorithm {
-    pub const ALL: [Self; 6] =
-        [Self::Divergence, Self::Vorticity, Self::ShearStrain, Self::WindPng, Self::WindBarbs, Self::Quiver];
+    pub const ALL: [Self; 6] = [
+        Self::Divergence,
+        Self::Vorticity,
+        Self::ShearStrain,
+        Self::WindPng,
+        Self::WindBarbs,
+        Self::Quiver,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -122,7 +128,9 @@ impl std::str::FromStr for UvFrame {
             "auto" => Ok(Self::Auto),
             "earth" => Ok(Self::Earth),
             "grid" => Ok(Self::Grid),
-            _ => Err(format!("invalid uv_frame '{s}' (expected auto, earth, or grid)")),
+            _ => Err(format!(
+                "invalid uv_frame '{s}' (expected auto, earth, or grid)"
+            )),
         }
     }
 }
@@ -156,9 +164,15 @@ fn stencil(i: usize, n: usize, step_m: f64) -> Option<(usize, usize, f64)> {
 /// non-finite value.
 #[inline(always)]
 fn deriv(stencil: Option<(usize, usize, f64)>, at: impl Fn(usize) -> f32) -> f64 {
-    let Some((lo, hi, den)) = stencil else { return f64::NAN };
+    let Some((lo, hi, den)) = stencil else {
+        return f64::NAN;
+    };
     let (a, b) = (at(lo), at(hi));
-    if a.is_finite() && b.is_finite() { (f64::from(b) - f64::from(a)) / den } else { f64::NAN }
+    if a.is_finite() && b.is_finite() {
+        (f64::from(b) - f64::from(a)) / den
+    } else {
+        f64::NAN
+    }
 }
 
 /// Kinematic scalar of a row-major `width × height` `(u, v)` field (east, north components,
@@ -180,24 +194,57 @@ pub fn compute_kinematics(
     alg: VectorAlgorithm,
 ) -> Vec<f32> {
     let n = width * height;
-    assert!(u.len() >= n && v.len() >= n && dx_m.len() >= height && dy_m.len() >= height && lat_rad_per_row.len() >= height);
+    assert!(
+        u.len() >= n
+            && v.len() >= n
+            && dx_m.len() >= height
+            && dy_m.len() >= height
+            && lat_rad_per_row.len() >= height
+    );
     // Monomorphise the per-pixel combination so the algorithm is chosen once, not per pixel.
     // Arguments: (du/dx, du/dy, dv/dx, dv/dy, u, v, tan φ / R).
     match alg {
-        VectorAlgorithm::Divergence => {
-            kinematics(u, v, width, height, dx_m, dy_m, lat_rad_per_row, |ux, _, _, vy, _, v, m| (ux + vy - v * m) as f32)
-        }
-        VectorAlgorithm::Vorticity => {
-            kinematics(u, v, width, height, dx_m, dy_m, lat_rad_per_row, |_, uy, vx, _, u, _, m| (vx - uy + u * m) as f32)
-        }
+        VectorAlgorithm::Divergence => kinematics(
+            u,
+            v,
+            width,
+            height,
+            dx_m,
+            dy_m,
+            lat_rad_per_row,
+            |ux, _, _, vy, _, v, m| (ux + vy - v * m) as f32,
+        ),
+        VectorAlgorithm::Vorticity => kinematics(
+            u,
+            v,
+            width,
+            height,
+            dx_m,
+            dy_m,
+            lat_rad_per_row,
+            |_, uy, vx, _, u, _, m| (vx - uy + u * m) as f32,
+        ),
         // Stretching and shearing deformation with their spherical metric terms.
-        VectorAlgorithm::ShearStrain => {
-            kinematics(u, v, width, height, dx_m, dy_m, lat_rad_per_row, |ux, uy, vx, vy, u, v, m| hypot_f32(ux - vy - v * m, vx + uy + u * m))
-        }
+        VectorAlgorithm::ShearStrain => kinematics(
+            u,
+            v,
+            width,
+            height,
+            dx_m,
+            dy_m,
+            lat_rad_per_row,
+            |ux, uy, vx, vy, u, v, m| hypot_f32(ux - vy - v * m, vx + uy + u * m),
+        ),
         _ => u[..n]
             .iter()
             .zip(&v[..n])
-            .map(|(&a, &b)| if a.is_finite() && b.is_finite() { f64::from(a).hypot(f64::from(b)) as f32 } else { f32::NAN })
+            .map(|(&a, &b)| {
+                if a.is_finite() && b.is_finite() {
+                    f64::from(a).hypot(f64::from(b)) as f32
+                } else {
+                    f32::NAN
+                }
+            })
             .collect(),
     }
 }
@@ -248,7 +295,11 @@ fn hypot_f32(x: f64, y: f64) -> f32 {
     const DROPPED: u64 = (1 << 29) - 1;
     const MIDPOINT: u64 = 1 << 28;
     let r = (x * x + y * y).sqrt();
-    if r > 1e-30 && r < 1e30 && (r.to_bits() & DROPPED).abs_diff(MIDPOINT) > 16 { r as f32 } else { x.hypot(y) as f32 }
+    if r > 1e-30 && r < 1e30 && (r.to_bits() & DROPPED).abs_diff(MIDPOINT) > 16 {
+        r as f32
+    } else {
+        x.hypot(y) as f32
+    }
 }
 
 #[inline]
@@ -262,7 +313,14 @@ fn quantize(x: f32, min: f32, max: f32) -> u8 {
 
 /// Pack `(u, v)` into RGBA8: `u` → R and `v` → G linearly over their ranges (clamped), B = 0,
 /// A = 255; a pixel with a non-finite component is `[0, 0, 0, 0]`.
-pub fn pack_wind_png_rgba(u: &[f32], v: &[f32], min_u: f32, max_u: f32, min_v: f32, max_v: f32) -> Vec<u8> {
+pub fn pack_wind_png_rgba(
+    u: &[f32],
+    v: &[f32],
+    min_u: f32,
+    max_u: f32,
+    min_v: f32,
+    max_v: f32,
+) -> Vec<u8> {
     u.iter()
         .zip(v)
         .flat_map(|(&a, &b)| {
@@ -284,13 +342,22 @@ mod tests {
 
     /// A lat/lon grid of `n × n` cells of `step_deg` with its top row at `lat0_deg`.
     fn latlon_grid(lat0_deg: f64, step_deg: f64, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let lats: Vec<f64> = (0..n).map(|r| (lat0_deg - r as f64 * step_deg).to_radians()).collect();
+        let lats: Vec<f64> = (0..n)
+            .map(|r| (lat0_deg - r as f64 * step_deg).to_radians())
+            .collect();
         let step = step_deg.to_radians() * EARTH_RADIUS_M;
-        (lats.iter().map(|p| step * p.cos()).collect(), vec![step; n], lats)
+        (
+            lats.iter().map(|p| step * p.cos()).collect(),
+            vec![step; n],
+            lats,
+        )
     }
 
     fn field(lats: &[f64], n: usize, f: impl Fn(f64) -> (f64, f64)) -> (Vec<f32>, Vec<f32>) {
-        lats.iter().flat_map(|&p| std::iter::repeat_n(f(p), n)).map(|(a, b)| (a as f32, b as f32)).unzip()
+        lats.iter()
+            .flat_map(|&p| std::iter::repeat_n(f(p), n))
+            .map(|(a, b)| (a as f32, b as f32))
+            .unzip()
     }
 
     #[test]
@@ -327,7 +394,16 @@ mod tests {
         let mut u = vec![1.0f32; 9];
         u[1] = f32::NAN;
         let v = vec![0.0f32; 9];
-        let out = compute_kinematics(&u, &v, 3, 3, &[1.0; 3], &[1.0; 3], &[0.0; 3], VectorAlgorithm::Divergence);
+        let out = compute_kinematics(
+            &u,
+            &v,
+            3,
+            3,
+            &[1.0; 3],
+            &[1.0; 3],
+            &[0.0; 3],
+            VectorAlgorithm::Divergence,
+        );
         assert!(out[0].is_nan() && out[2].is_nan() && out[4].is_finite());
     }
 
@@ -335,16 +411,33 @@ mod tests {
     fn row_stencils_match_the_per_pixel_derivative() {
         // The per-pixel formulation the row loop replaced.
         #[allow(clippy::too_many_arguments)]
-        fn reference(u: &[f32], v: &[f32], w: usize, h: usize, dx: &[f64], dy: &[f64], lat: &[f64], alg: VectorAlgorithm) -> Vec<f32> {
+        fn reference(
+            u: &[f32],
+            v: &[f32],
+            w: usize,
+            h: usize,
+            dx: &[f64],
+            dy: &[f64],
+            lat: &[f64],
+            alg: VectorAlgorithm,
+        ) -> Vec<f32> {
             let deriv = |i: usize, n: usize, step: f64, at: &dyn Fn(usize) -> f32| {
                 let (lo, hi) = (i.saturating_sub(1), (i + 1).min(n.max(1) - 1));
                 let (a, b) = (at(lo), at(hi));
-                if n < 2 || !a.is_finite() || !b.is_finite() { f64::NAN } else { (f64::from(b) - f64::from(a)) / ((hi - lo) as f64 * step) }
+                if n < 2 || !a.is_finite() || !b.is_finite() {
+                    f64::NAN
+                } else {
+                    (f64::from(b) - f64::from(a)) / ((hi - lo) as f64 * step)
+                }
             };
             (0..w * h)
                 .map(|i| {
                     let (r, c) = (i / w, i % w);
-                    let (uc, vc, m) = (f64::from(u[i]), f64::from(v[i]), lat[r].tan() / EARTH_RADIUS_M);
+                    let (uc, vc, m) = (
+                        f64::from(u[i]),
+                        f64::from(v[i]),
+                        lat[r].tan() / EARTH_RADIUS_M,
+                    );
                     if !uc.is_finite() || !vc.is_finite() {
                         return f32::NAN;
                     }
@@ -361,11 +454,35 @@ mod tests {
         }
         for (w, h) in [(9, 7), (1, 5), (6, 1)] {
             let (dx, dy, lat) = latlon_grid(40.0, 0.3, h);
-            let u: Vec<f32> = (0..w * h).map(|i| if i % 11 == 4 { f32::NAN } else { (i as f32 * 0.7).sin() * 12.0 }).collect();
-            let v: Vec<f32> = (0..w * h).map(|i| if i % 13 == 6 { f32::INFINITY } else { (i as f32 * 0.3).cos() * 9.0 }).collect();
-            for alg in [VectorAlgorithm::Divergence, VectorAlgorithm::Vorticity, VectorAlgorithm::ShearStrain] {
+            let u: Vec<f32> = (0..w * h)
+                .map(|i| {
+                    if i % 11 == 4 {
+                        f32::NAN
+                    } else {
+                        (i as f32 * 0.7).sin() * 12.0
+                    }
+                })
+                .collect();
+            let v: Vec<f32> = (0..w * h)
+                .map(|i| {
+                    if i % 13 == 6 {
+                        f32::INFINITY
+                    } else {
+                        (i as f32 * 0.3).cos() * 9.0
+                    }
+                })
+                .collect();
+            for alg in [
+                VectorAlgorithm::Divergence,
+                VectorAlgorithm::Vorticity,
+                VectorAlgorithm::ShearStrain,
+            ] {
                 let bits = |x: Vec<f32>| x.into_iter().map(f32::to_bits).collect::<Vec<_>>();
-                assert_eq!(bits(compute_kinematics(&u, &v, w, h, &dx, &dy, &lat, alg)), bits(reference(&u, &v, w, h, &dx, &dy, &lat, alg)), "{alg} {w}x{h}");
+                assert_eq!(
+                    bits(compute_kinematics(&u, &v, w, h, &dx, &dy, &lat, alg)),
+                    bits(reference(&u, &v, w, h, &dx, &dy, &lat, alg)),
+                    "{alg} {w}x{h}"
+                );
             }
         }
     }
@@ -378,12 +495,31 @@ mod tests {
             state ^= state >> 7;
             state ^= state << 17;
             // Random signs, mantissas and exponents over ±2^±64.
-            f64::from_bits((state & 0x800f_ffff_ffff_ffff) | ((1023 - 64 + (state >> 52) % 128) << 52))
+            f64::from_bits(
+                (state & 0x800f_ffff_ffff_ffff) | ((1023 - 64 + (state >> 52) % 128) << 52),
+            )
         };
-        let edge = [0.0, -0.0, 1e-200, 1e200, f64::MAX, f64::MIN_POSITIVE, f64::INFINITY, f64::NAN, 3.0, 4.0];
-        let pairs = (0..1_000_000).map(|_| (next(), next())).chain(edge.iter().flat_map(|&a| edge.map(|b| (a, b))));
+        let edge = [
+            0.0,
+            -0.0,
+            1e-200,
+            1e200,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            f64::INFINITY,
+            f64::NAN,
+            3.0,
+            4.0,
+        ];
+        let pairs = (0..1_000_000)
+            .map(|_| (next(), next()))
+            .chain(edge.iter().flat_map(|&a| edge.map(|b| (a, b))));
         for (x, y) in pairs {
-            assert_eq!(hypot_f32(x, y).to_bits(), (x.hypot(y) as f32).to_bits(), "{x} {y}");
+            assert_eq!(
+                hypot_f32(x, y).to_bits(),
+                (x.hypot(y) as f32).to_bits(),
+                "{x} {y}"
+            );
         }
         // Near-midpoint results take the exact path: 1 + 2^-24 is halfway between two f32s.
         assert_eq!(hypot_f32(1.0 + f64::EPSILON * 2f64.powi(28), 0.0), 1.0);
@@ -406,7 +542,17 @@ mod tests {
 
     #[test]
     fn wind_png_quantizes_and_masks() {
-        let rgba = pack_wind_png_rgba(&[-50.0, 0.0, 50.0, f32::NAN], &[50.0, 25.0, -60.0, 0.0], -50.0, 50.0, -50.0, 50.0);
-        assert_eq!(rgba, [0, 255, 0, 255, 128, 191, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0]);
+        let rgba = pack_wind_png_rgba(
+            &[-50.0, 0.0, 50.0, f32::NAN],
+            &[50.0, 25.0, -60.0, 0.0],
+            -50.0,
+            50.0,
+            -50.0,
+            50.0,
+        );
+        assert_eq!(
+            rgba,
+            [0, 255, 0, 255, 128, 191, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0]
+        );
     }
 }

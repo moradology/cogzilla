@@ -244,3 +244,12 @@ pub fn resolve_against_base(base: UriBase<'_>, href: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether `uri` names a (Geo)Parquet file by extension (`.parquet`, `.geoparquet`, `.parq`),
+/// ignoring any `?query` / `#fragment` and ASCII case.
+#[must_use]
+pub fn is_geoparquet_path(uri: &str) -> bool {
+    let base = uri.split(['?', '#']).next().unwrap_or(uri).trim();
+    let lower = base.to_ascii_lowercase();
+    lower.ends_with(".parquet") || lower.ends_with(".geoparquet") || lower.ends_with(".parq")
+}

@@ -13,8 +13,8 @@ mod flight;
 
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -25,9 +25,7 @@ use flight::SpanFlight;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
-use crate::backend::{
-    CogSource, IoError, RemoteValidator, TileByteReq, coalesce_ranges,
-};
+use crate::backend::{CogSource, IoError, RemoteValidator, TileByteReq, coalesce_ranges};
 use crate::cache::RawBlockCache;
 use crate::store::{GapStashContext, PhysicalBlockIndex, stash_gap_blocks_indexed};
 use cogzilla_tiff::CogIndex;
@@ -66,7 +64,8 @@ pub async fn with_batching_budget<F: std::future::Future>(
     budget: BatchingBudget,
     fut: F,
 ) -> F::Output {
-    let deadline = current_batching_deadline().map(|outer| outer.min(budget.0))
+    let deadline = current_batching_deadline()
+        .map(|outer| outer.min(budget.0))
         .unwrap_or(budget.0);
     BATCHING_BUDGET.scope(BatchingBudget(deadline), fut).await
 }
@@ -136,7 +135,13 @@ fn origin_fingerprint(source: &CogSource) -> u64 {
             (3u8, cfg.endpoint.as_str(), bucket.as_str()).hash(&mut h);
         }
         CogSource::RemoteAzure { target, cfg, .. } => {
-            (4u8, cfg.endpoint_override.as_deref(), target.account.as_str(), target.container.as_str()).hash(&mut h);
+            (
+                4u8,
+                cfg.endpoint_override.as_deref(),
+                target.account.as_str(),
+                target.container.as_str(),
+            )
+                .hash(&mut h);
         }
         CogSource::Custom { store, uri } => {
             let scheme = uri.split_once("://").map_or("", |(s, _)| s);
@@ -161,7 +166,11 @@ impl OriginState {
     fn record_rtt(&self, elapsed: Duration) {
         let sample = (elapsed.as_micros() as u64).max(1);
         let prev = self.ewma_rtt_us.load(Ordering::Relaxed);
-        let next = if prev == 0 { sample } else { prev.saturating_add(sample) / 2 };
+        let next = if prev == 0 {
+            sample
+        } else {
+            prev.saturating_add(sample) / 2
+        };
         self.ewma_rtt_us.store(next, Ordering::Relaxed);
     }
 
@@ -273,12 +282,15 @@ impl From<&CogSource> for ObjectKey {
         match source {
             CogSource::LocalFile { file, .. } => Self::Local(Arc::as_ptr(file) as usize),
             CogSource::RemoteHttp { url, .. } => Self::Http(url.clone()),
-            CogSource::RemoteS3 { bucket, key, s3_cfg, .. } => {
-                Self::S3(s3_cfg.endpoint_url.clone(), bucket.clone(), key.clone())
-            }
-            CogSource::RemoteGcs { bucket, key, cfg, .. } => {
-                Self::Gcs(cfg.endpoint.clone(), bucket.clone(), key.clone())
-            }
+            CogSource::RemoteS3 {
+                bucket,
+                key,
+                s3_cfg,
+                ..
+            } => Self::S3(s3_cfg.endpoint_url.clone(), bucket.clone(), key.clone()),
+            CogSource::RemoteGcs {
+                bucket, key, cfg, ..
+            } => Self::Gcs(cfg.endpoint.clone(), bucket.clone(), key.clone()),
             CogSource::RemoteAzure { target, cfg, .. } => Self::Azure(
                 cfg.endpoint_override.clone(),
                 target.account.clone(),
@@ -353,7 +365,9 @@ impl BatchOwnerGuard {
             origin.pending_batches.fetch_sub(1, Ordering::Release);
         }
         self.pending
-            .remove_if(&key, |_, batch| Arc::ptr_eq(&batch.flush_notify, &self.notify))
+            .remove_if(&key, |_, batch| {
+                Arc::ptr_eq(&batch.flush_notify, &self.notify)
+            })
             .map(|(_, batch)| batch)
     }
 }
@@ -517,11 +531,18 @@ impl RemoteRangeCoalescer {
         let origin = self.adaptive.origin_state(source).ok_or(None)?;
         let now_us = self.adaptive.now_us();
         let prev_us = origin.last_enqueue_us.swap(now_us, Ordering::Relaxed);
-        let gap_us = if prev_us == 0 { u64::MAX } else { now_us.saturating_sub(prev_us) };
+        let gap_us = if prev_us == 0 {
+            u64::MAX
+        } else {
+            now_us.saturating_sub(prev_us)
+        };
         let pending = origin.pending_batches.load(Ordering::Acquire);
         let solo = origin.solo_streak.load(Ordering::Relaxed);
         let rtt_us = origin.ewma_rtt_us.load(Ordering::Relaxed);
-        if pending == 0 && gap_us >= SPARSE_IDLE_US && (solo >= 1 || (rtt_us > 0 && rtt_us < LOW_RTT_US)) {
+        if pending == 0
+            && gap_us >= SPARSE_IDLE_US
+            && (solo >= 1 || (rtt_us > 0 && rtt_us < LOW_RTT_US))
+        {
             if !self.objects.is_empty()
                 && let Some(object) = self
                     .objects
@@ -539,7 +560,11 @@ impl RemoteRangeCoalescer {
             {
                 return Err(Some(OriginHandle(origin)));
             }
-            Ok(SparseBypassGuard { origin, enqueue_us: now_us, started_at: Instant::now() })
+            Ok(SparseBypassGuard {
+                origin,
+                enqueue_us: now_us,
+                started_at: Instant::now(),
+            })
         } else {
             Err(Some(OriginHandle(origin)))
         }
@@ -623,7 +648,11 @@ impl RemoteRangeCoalescer {
         ranges: &[(u64, u32)],
         origin_hint: Option<OriginHandle>,
     ) -> Vec<oneshot::Receiver<Result<Bytes, Arc<IoError>>>> {
-        let BatchOptions { kind, gap_stash, span_concurrency } = options;
+        let BatchOptions {
+            kind,
+            gap_stash,
+            span_concurrency,
+        } = options;
         if ranges.is_empty() {
             return Vec::new();
         }
@@ -665,8 +694,7 @@ impl RemoteRangeCoalescer {
         let adaptive_sliding = self.adaptive.enabled && self.max_window > self.window;
 
         let now = Instant::now();
-        let budget = current_batching_deadline()
-            .unwrap_or(now + self.max_window);
+        let budget = current_batching_deadline().unwrap_or(now + self.max_window);
         let span_limit = effective_span_limit(
             self.max_span_bytes,
             self.adaptive.enabled,
@@ -701,7 +729,11 @@ impl RemoteRangeCoalescer {
                     batch.gap_stashes.push(gs);
                 }
                 let (flush, merge) = classify_arrival(
-                    &batch.items, old_count, batch.total_bytes, self.gap_threshold, span_limit,
+                    &batch.items,
+                    old_count,
+                    batch.total_bytes,
+                    self.gap_threshold,
+                    span_limit,
                 );
                 batch.hard_deadline = batch.hard_deadline.min(budget);
                 let mut deadline = batch.deadline.lock();
@@ -724,7 +756,11 @@ impl RemoteRangeCoalescer {
                 let hard_deadline = budget.min(now + self.max_window);
                 let (flush, _) =
                     classify_arrival(&new_items, 0, added_bytes, self.gap_threshold, span_limit);
-                let until = if flush { now } else { (now + self.window).min(hard_deadline) };
+                let until = if flush {
+                    now
+                } else {
+                    (now + self.window).min(hard_deadline)
+                };
                 let deadline = Arc::new(Mutex::new(until));
                 if let Some(ref origin) = origin {
                     origin.pending_batches.fetch_add(1, Ordering::Release);
@@ -866,7 +902,8 @@ impl PendingBatch {
         let mut items: Vec<_> = items.into_iter().map(Some).collect();
         // Before origin RTT is measured (cold TCP/TLS pool), cap merged spans to avoid slow-start
         // stragglers on wide multi-block rows; once warm (or untracked), allow full `max_span_bytes`.
-        let eff_max_span = effective_span_limit(max_span_bytes, adaptive_enabled, self.origin.as_deref());
+        let eff_max_span =
+            effective_span_limit(max_span_bytes, adaptive_enabled, self.origin.as_deref());
         let spans = coalesce_ranges(reqs, gap_threshold, eff_max_span);
 
         let flights: Vec<_> = spans

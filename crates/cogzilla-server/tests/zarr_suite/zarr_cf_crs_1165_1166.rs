@@ -278,14 +278,14 @@ async fn issue_1166_cf_polar_stereographic_variant_a_b_poles_and_central_meridia
     assert_eq!(preview_resp.status, StatusCode::OK);
 
     // 2. CF-only Variant A with non-zero central meridian (-45°), North Pole
-    let model_a_n = CrsModel::PolarStereographic(cogzilla_proj::PolarStereographic::new_pole_scale(
+    let model_a_n = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::PolarStereographic(cogzilla_proj::PolarStereographic::new_pole_scale(
         cogzilla_proj::Ellipsoid::WGS84,
         false,
         0.994,
         -45.0,
         0.0,
         0.0,
-    ));
+    )));
     let (cx_an, cy_an) = model_a_n.from_lonlat_deg(-30.0, 78.0);
     let cf_a_n_dir = tmp.path().join("cf_ps_a_north_m45.zarr");
     write_xy_index_store(

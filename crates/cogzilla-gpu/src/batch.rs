@@ -176,7 +176,8 @@ impl GpuTileBatcher {
         }
     }
 
-    const OUT_LABELS: (&'static str, &'static str) = ("cogzilla-batch-out", "cogzilla-batch-staging");
+    const OUT_LABELS: (&'static str, &'static str) =
+        ("cogzilla-batch-out", "cogzilla-batch-staging");
 
     fn ensure_capacities(
         &mut self,
@@ -349,16 +350,18 @@ impl GpuTileBatcher {
         );
         self.queue.submit(Some(encoder.finish()));
 
-        let res = self.poller.readback_staging(
-            &mut self.out.get_mut().staging,
-            out_bytes,
-            |mapped| match output {
-                GpuPixelOutput::Rgba8 => mapped.to_vec(),
-                GpuPixelOutput::IndexedU8 => {
-                    unpack_indexed_u8(mapped, tile_w, batch_size * tile_h, words_per_row)
-                }
-            },
-        );
+        let res =
+            self.poller
+                .readback_staging(
+                    &mut self.out.get_mut().staging,
+                    out_bytes,
+                    |mapped| match output {
+                        GpuPixelOutput::Rgba8 => mapped.to_vec(),
+                        GpuPixelOutput::IndexedU8 => {
+                            unpack_indexed_u8(mapped, tile_w, batch_size * tile_h, words_per_row)
+                        }
+                    },
+                );
         if res.is_ok() {
             let used_oversized = u_total > MAX_RETAINED_COORD_CAP
                 || v_total > MAX_RETAINED_COORD_CAP

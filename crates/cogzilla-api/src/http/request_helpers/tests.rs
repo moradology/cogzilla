@@ -48,7 +48,7 @@ async fn load_mosaicjson_revalidates_local_file_on_inplace_modification() {
 
 #[test]
 fn web_mercator_buffered_3857_bbox_zero_and_positive_buffer() {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z: 3, x: 2, y: 5 });
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(TileCoord::new(3, 2, 5)).to_array();
     let exact = web_mercator_buffered_3857_bbox(3, 2, 5, 0.0, 256);
     assert_eq!(exact, [min_x, min_y, max_x, max_y]);
 

@@ -25,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // The northwest quarter covers the first eight rows and columns at native resolution.
-    let window = GeoBox::from_bbox([-10., 40.5, -9.5, 41.], CrsModel::Geographic, 8, 8)?;
+    let window = GeoBox::from_bbox([-10., 40.5, -9.5, 41.], CrsModel::WGS84, 8, 8)?;
     let samples = reader.read(&window, &ReadOpts::default()).await?;
     assert_eq!((samples.width(), samples.height()), (8, 8));
     assert_eq!(samples.band_to_f32(0).unwrap()[63], 119.0);

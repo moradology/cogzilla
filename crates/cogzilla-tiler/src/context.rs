@@ -23,8 +23,7 @@ use crate::engine_stats::EngineStats;
 use crate::error::TilerError;
 
 #[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
-pub(crate) const REMOTE_CATALOG_CACHE_TTL: std::time::Duration =
-    std::time::Duration::from_secs(60);
+pub(crate) const REMOTE_CATALOG_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
 const MAX_LOCAL_DIR_DEPTH: usize = 32;
@@ -393,10 +392,7 @@ impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
     }
 
     /// Removes `key` only if `pred` holds for the current entry value; returns whether removed.
-    #[cfg(all(
-        any(feature = "stac", feature = "mosaic"),
-        not(target_arch = "wasm32")
-    ))]
+    #[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
     fn remove_if<Q>(&self, key: &Q, pred: impl FnOnce(&V) -> bool) -> bool
     where
         K: Borrow<Q>,
@@ -449,7 +445,12 @@ pub struct CatalogCaches {
     #[cfg(feature = "mosaic")]
     pub mosaicjson_cache:
         BoundedValidatedCache<cogzilla_catalog::MosaicJsonCatalog, MAX_MOSAICJSON_CACHE_ENTRIES>,
-    #[cfg(all(feature = "parquet", feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "parquet",
+        feature = "mosaic",
+        feature = "native-io",
+        not(target_arch = "wasm32")
+    ))]
     pub geoparquet_cache: crate::mosaic::catalog_ops::BoundedGeoparquetCache,
 }
 
@@ -463,7 +464,12 @@ impl std::fmt::Debug for CatalogCaches {
         s.field("rpb_len", &self.rpb_cache.len());
         #[cfg(feature = "mosaic")]
         s.field("mosaicjson_len", &self.mosaicjson_cache.len());
-        #[cfg(all(feature = "parquet", feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+        #[cfg(all(
+            feature = "parquet",
+            feature = "mosaic",
+            feature = "native-io",
+            not(target_arch = "wasm32")
+        ))]
         s.field("geoparquet_len", &self.geoparquet_cache.len());
         s.finish_non_exhaustive()
     }
@@ -486,7 +492,12 @@ impl CatalogCaches {
             rpb_cache: BoundedValidatedCache::default(),
             #[cfg(feature = "mosaic")]
             mosaicjson_cache: BoundedValidatedCache::default(),
-            #[cfg(all(feature = "parquet", feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                feature = "parquet",
+                feature = "mosaic",
+                feature = "native-io",
+                not(target_arch = "wasm32")
+            ))]
             geoparquet_cache: crate::mosaic::catalog_ops::BoundedGeoparquetCache::default(),
         }
     }
@@ -499,7 +510,12 @@ impl CatalogCaches {
         self.rpb_cache.clear();
         #[cfg(feature = "mosaic")]
         self.mosaicjson_cache.clear();
-        #[cfg(all(feature = "parquet", feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+        #[cfg(all(
+            feature = "parquet",
+            feature = "mosaic",
+            feature = "native-io",
+            not(target_arch = "wasm32")
+        ))]
         self.geoparquet_cache.clear();
     }
 }
@@ -526,10 +542,7 @@ impl<T: AsRef<[u8]>> AsRef<[u8]> for LeasedBytesOwner<T> {
 /// Zero-copy wrapper attaching a [`cogzilla_rt::WorkingMemoryLease`] (shrunk to `bytes.len()`)
 /// to a [`Bytes`] buffer so live memory stays charged until Hyper or downstream callers drop the
 /// last clone (#1755).
-pub fn attach_lease_to_bytes(
-    bytes: Bytes,
-    mut lease: cogzilla_rt::WorkingMemoryLease,
-) -> Bytes {
+pub fn attach_lease_to_bytes(bytes: Bytes, mut lease: cogzilla_rt::WorkingMemoryLease) -> Bytes {
     if lease.bytes() == 0 || bytes.is_empty() {
         return bytes;
     }
@@ -677,11 +690,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// for CPU only, or a slot shared with another context. No backend is initialised here,
     /// so a caller that would replace [`Self::gpu`] anyway does not pay for building one.
     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-    pub fn new_with_gpu(
-        store: S,
-        cache_max_bytes: usize,
-        gpu: crate::gpu::GpuSlot,
-    ) -> Self {
+    pub fn new_with_gpu(store: S, cache_max_bytes: usize, gpu: crate::gpu::GpuSlot) -> Self {
         let (block_cache, raw_block_cache) = store.block_caches(cache_max_bytes);
         Self::with_caches_and_gpu(store, block_cache, raw_block_cache, gpu)
     }
@@ -792,10 +801,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 
     /// Attach a shared transient [`cogzilla_rt::WorkingMemoryBudget`] to this context (#1746).
-    pub fn with_working_mem(
-        mut self,
-        budget: Arc<cogzilla_rt::WorkingMemoryBudget>,
-    ) -> Self {
+    pub fn with_working_mem(mut self, budget: Arc<cogzilla_rt::WorkingMemoryBudget>) -> Self {
         #[cfg(feature = "zarr")]
         if let Some(zc) = Arc::get_mut(&mut self.zarr_caches) {
             zc.working_mem = Arc::clone(&budget);
@@ -932,7 +938,9 @@ impl<S: CogBlockStore> TilerContext<S> {
     #[cfg(feature = "zarr")]
     pub fn set_zarr_decoded_cache_bytes(&self, decoded_bytes: usize) {
         const MAX_SHARD_INDEX_BYTES: u64 = 4 * 1024 * 1024;
-        self.zarr_caches.decoded_chunks.set_max_bytes(decoded_bytes as u64);
+        self.zarr_caches
+            .decoded_chunks
+            .set_max_bytes(decoded_bytes as u64);
         self.zarr_caches
             .shard_indexes
             .set_max_bytes((decoded_bytes as u64).min(MAX_SHARD_INDEX_BYTES));
@@ -970,7 +978,10 @@ impl<S: CogBlockStore> TilerContext<S> {
     pub fn cache_stats(&self) -> TilerCacheStats {
         TilerCacheStats {
             block_cache_ready_bytes: self.block_cache.exact_ready_bytes(),
-            block_cache_hits: self.block_cache.hits.load(std::sync::atomic::Ordering::Relaxed),
+            block_cache_hits: self
+                .block_cache
+                .hits
+                .load(std::sync::atomic::Ordering::Relaxed),
             block_cache_misses: self
                 .block_cache
                 .misses
@@ -1049,7 +1060,13 @@ impl<S: CogBlockStore> TilerContext<S> {
         tile_indices: &[Option<u32>],
     ) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
         self.store
-            .get_blocks(&self.block_cache, &self.raw_block_cache, cog, ifd_idx, tile_indices)
+            .get_blocks(
+                &self.block_cache,
+                &self.raw_block_cache,
+                cog,
+                ifd_idx,
+                tile_indices,
+            )
             .await
     }
 
@@ -1081,7 +1098,14 @@ impl<S: CogBlockStore> TilerContext<S> {
         byte_len: u32,
     ) -> Result<Bytes, IoError> {
         self.store
-            .get_raw_block(&self.raw_block_cache, cog, ifd_idx, tile_idx, offset, byte_len)
+            .get_raw_block(
+                &self.raw_block_cache,
+                cog,
+                ifd_idx,
+                tile_idx,
+                offset,
+                byte_len,
+            )
             .await
     }
 
@@ -1171,15 +1195,25 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// Run owned heavy work with admission permits held by the worker until it exits.
     pub async fn run_heavy_cpu_owned<R: cogzilla_io::MaybeSend + 'static>(
         &self,
-        f: impl FnOnce(&cogzilla_rt::work::CancelProbe) -> Result<R, TilerError> + cogzilla_io::MaybeSend + 'static,
+        f: impl FnOnce(&cogzilla_rt::work::CancelProbe) -> Result<R, TilerError>
+        + cogzilla_io::MaybeSend
+        + 'static,
     ) -> Result<R, TilerError> {
         let probe = crate::work::current_cancel_probe();
         probe.check()?;
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         {
-            let heavy = self.heavy_lane_sem.clone().acquire_owned().await
+            let heavy = self
+                .heavy_lane_sem
+                .clone()
+                .acquire_owned()
+                .await
                 .map_err(|err| IoError::Fs(std::io::Error::other(err)))?;
-            let cpu = self.cpu_render_sem.clone().acquire_owned().await
+            let cpu = self
+                .cpu_render_sem
+                .clone()
+                .acquire_owned()
+                .await
                 .map_err(|err| IoError::Fs(std::io::Error::other(err)))?;
             let job = move || {
                 let _permits = (heavy, cpu);
@@ -1199,7 +1233,9 @@ impl<S: CogBlockStore> TilerContext<S> {
             })?
         }
         #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        { f(&probe) }
+        {
+            f(&probe)
+        }
     }
 
     /// Returns the active GPU backend when the `gpu` feature is enabled and hardware initialized,
@@ -1214,7 +1250,8 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// running after the wait is dropped from this context, so it stays on CPU instead of later
     /// picking up a GPU without the override.
     pub fn force_gpu_always(&mut self) {
-        self.gpu.wait_unless_stalled(crate::gpu::DEFAULT_GPU_INIT_TIMEOUT);
+        self.gpu
+            .wait_unless_stalled(crate::gpu::DEFAULT_GPU_INIT_TIMEOUT);
         if self.gpu.is_pending() {
             self.gpu = crate::gpu::GpuSlot::none();
         }
@@ -1251,21 +1288,27 @@ impl<S: CogBlockStore> TilerContext<S> {
             return Ok(c);
         }
         let mut cache_as = Some(generation);
-        let crs = Arc::new(if !cog.index.has_geo_transform() && cog.index.rpc.is_some() {
-            CrsModel::Geographic
-        } else {
-            let gk = &cog.index.geo_keys;
-            let model = CrsModel::from_geo_keys(gk)?;
-            if self.shift_grids.is_empty() {
-                model
+        let crs = Arc::new(
+            if !cog.index.has_geo_transform() && cog.index.rpc.is_some() {
+                CrsModel::WGS84
             } else {
-                // A model built before its network grid arrived must not stick (#789).
-                let footprint = crate::shift_grid::dataset_lonlat_box(&cog.index, model.unshifted(), 0.0);
-                let (model, generation) = self.shift_grids.attach_prepared(model, gk, cog.id, footprint)?;
-                cache_as = generation;
-                model
-            }
-        });
+                let gk = &cog.index.geo_keys;
+                let model = gk.to_crs_model()?;
+                if self.shift_grids.is_empty() {
+                    model
+                } else {
+                    // A model built before its network grid arrived must not stick (#789).
+                    let own_datum = crate::shift_grid::own_datum_model(&model);
+                    let footprint =
+                        crate::shift_grid::dataset_lonlat_box(&cog.index, &own_datum, 0.0);
+                    let (model, generation) = self
+                        .shift_grids
+                        .attach_prepared(model, gk, cog.id, footprint)?;
+                    cache_as = generation;
+                    model
+                }
+            },
+        );
         if let Some(g) = cache_as {
             self.crs_cache.insert(cog.id, (g, Arc::clone(&crs)));
         }
@@ -1288,6 +1331,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                 full.width,
                 full.height,
             )
+            .to_unwrapped_bounds()
+            .to_array()
         }))
     }
 }

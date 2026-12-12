@@ -82,7 +82,7 @@ async fn f64_exact_raw_and_npy_preserve_precision_nodata_override_and_unscale() 
     // 1. Raw f64 preserves bit-exact values and maps file nodata (-9999) to NaN.
     let req = ExactF64RenderRequest {
         bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 4,
         height: 4,
@@ -212,7 +212,7 @@ async fn exact_int64_and_uint64_npy_fast_paths_preserve_64bit_values_chunky_and_
     let cog_i64 = ctx.open_cog("mem://i64_chunky.tif").await.unwrap();
     let req_i64 = ExactF64RenderRequest {
         bbox: [0.0, 0.0, 2.0, 2.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 2,
         height: 2,
@@ -306,7 +306,7 @@ async fn int64_and_uint64_nodata_override_fill_and_unrepresentable_fallback() {
 
     let base_i64 = ExactF64RenderRequest {
         bbox: [0.0, 0.0, 2.0, 2.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 2,
         height: 2,
@@ -438,7 +438,7 @@ async fn resampling_modes_native_preview_bounds_errors_and_polygon_mask() {
     // 1. Invalid band indices -> BadRequest.
     let bad_band = ExactF64RenderRequest {
         bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 2,
         height: 2,
@@ -636,7 +636,7 @@ async fn parsed_tiff_f64_scale_precision_preserved_in_exact_f64_and_pgstac_warp_
     let ortho = crate::ortho::OrthoOptions::default();
     let req = ExactF64RenderRequest {
         bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 4,
         height: 4,
@@ -663,7 +663,7 @@ async fn parsed_tiff_f64_scale_precision_preserved_in_exact_f64_and_pgstac_warp_
     {
         let p_no_nd = crate::pgstac_ops::warp_io::WarpNearestParams {
             cog: &cog,
-            crs: &CrsModel::Geographic,
+            crs: &CrsModel::WGS84,
             bounds: [0.0, 0.0, 4.0, 4.0],
             mercator: false,
             size: (4, 4),
@@ -776,7 +776,7 @@ async fn int64_and_uint64_nodata_gt_2_pow_53_return_mask_and_boundary_conversion
 
     let base_i64 = ExactF64RenderRequest {
         bbox: [0.0, 0.0, 2.0, 2.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 2,
         height: 2,
@@ -969,7 +969,7 @@ async fn int64_and_uint64_allow_empty_polygon_mask_native_preview_and_f64_fallth
 
     let base_i64 = ExactF64RenderRequest {
         bbox: [0.0, 0.0, 2.0, 2.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 2,
         height: 2,
@@ -1145,7 +1145,7 @@ async fn planar_f64_path_multiband_unscale_reordered_bands_and_resampling() {
     // 1. Reordered bands [2, 1] with per-band f64 unscale in Planar layout.
     let req = ExactF64RenderRequest {
         bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 4,
         height: 4,
@@ -1296,7 +1296,7 @@ async fn f64_resampling_kernels_and_int32_uint32_npy_rounding_and_masks() {
 
     let base = ExactF64RenderRequest {
         bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 1,
         height: 1,
@@ -1572,7 +1572,7 @@ async fn alpha_mask_propagation_web_mercator_multitile_and_edge_errors() {
 
     let base = ExactF64RenderRequest {
         bbox: [0.0, 0.0, 4.0, 4.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: &CrsModel::WGS84,
         native_preview: false,
         width: 4,
         height: 4,
@@ -1614,8 +1614,8 @@ async fn alpha_mask_propagation_web_mercator_multitile_and_edge_errors() {
 
     // WebMercator reprojection over [0.5..3.5 deg, 0.5..3.5 deg] in EPSG:3857 meters.
     let wm = CrsModel::from_epsg(3857).unwrap();
-    let (x0, y0) = crate::geo::dst_to_src_crs(&CrsModel::Geographic, &wm, LonDomain::NONE, 0.5, 0.5);
-    let (x1, y1) = crate::geo::dst_to_src_crs(&CrsModel::Geographic, &wm, LonDomain::NONE, 3.5, 3.5);
+    let (x0, y0) = crate::geo::dst_to_src_crs(&CrsModel::WGS84, &wm, LonDomain::Unwrapped, 0.5, 0.5);
+    let (x1, y1) = crate::geo::dst_to_src_crs(&CrsModel::WGS84, &wm, LonDomain::Unwrapped, 3.5, 3.5);
     let wm_vals = decode_raw_f64(
         &render_exact_f64_array_with_ortho(
             &ctx,
@@ -1677,9 +1677,9 @@ async fn alpha_mask_propagation_web_mercator_multitile_and_edge_errors() {
 
     // Edge & error cases: invalid bboxes -> BadRequest; width=0/height=0 clamps to 1x1; non-georeferenced with native_preview=false -> error.
     for (bad_bbox, crs) in [
-        ([2.0, 0.0, 2.0, 4.0], &CrsModel::Geographic),
-        ([0.0, 4.0, 4.0, 0.0], &CrsModel::Geographic),
-        ([f64::NAN, 0.0, 4.0, 4.0], &CrsModel::Geographic),
+        ([2.0, 0.0, 2.0, 4.0], &CrsModel::WGS84),
+        ([0.0, 4.0, 4.0, 0.0], &CrsModel::WGS84),
+        ([f64::NAN, 0.0, 4.0, 4.0], &CrsModel::WGS84),
         ([x1, y0, x0, y1], &wm),
     ] {
         assert!(

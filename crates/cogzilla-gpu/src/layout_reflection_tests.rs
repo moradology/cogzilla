@@ -33,7 +33,10 @@ fn parse_shader(name: &str, source: &str) -> naga::Module {
     )
     .validate(&module)
     .unwrap_or_else(|error| {
-        panic!("{name}: naga validation failed: {}", error.emit_to_string(source))
+        panic!(
+            "{name}: naga validation failed: {}",
+            error.emit_to_string(source)
+        )
     });
     module
 }
@@ -387,11 +390,17 @@ fn all_composed_wgsl_shaders_pass_naga_validator() {
         ("EXPR_WGSL", crate::shaders::EXPR_WGSL.as_str()),
         ("SPECKLE_WGSL", crate::shaders::SPECKLE_WGSL),
         ("MOSAIC_WGSL", crate::shaders::MOSAIC_WGSL),
-        ("WEIGHTED_EXPR_WGSL", crate::shaders::WEIGHTED_EXPR_WGSL.as_str()),
+        (
+            "WEIGHTED_EXPR_WGSL",
+            crate::shaders::WEIGHTED_EXPR_WGSL.as_str(),
+        ),
         ("JPEG_DCT_WGSL", crate::shaders::JPEG_DCT_WGSL),
         ("STATS_WGSL", crate::shaders::STATS_WGSL),
         ("WEIGHTED_STATS_WGSL", crate::shaders::WEIGHTED_STATS_WGSL),
-        ("TEMPORAL_WELFORD_WGSL", crate::shaders::TEMPORAL_WELFORD_WGSL),
+        (
+            "TEMPORAL_WELFORD_WGSL",
+            crate::shaders::TEMPORAL_WELFORD_WGSL,
+        ),
     ];
     for (name, source) in shaders {
         let _ = parse_shader(name, source);

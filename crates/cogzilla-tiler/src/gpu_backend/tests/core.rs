@@ -1,10 +1,11 @@
 use super::super::*;
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
 use cogzilla_gpu::CoalescedOutput;
-use cogzilla_kernel::expr_ops::{PILOT_EXPR_CASES, PilotCase};
-use cogzilla_kernel::expr_vm::Op;
+use rastermath::conformance::{PILOT_EXPR_CASES, PilotCase};
+use cogzilla_kernel::expr_vm::wire::{Arity, Op};
 use cogzilla_kernel::pixel_selection::Selection;
-use cogzilla_kernel::{ColormapName, ExprProgram, RgbStyle, sample_cubic};
+use cogzilla_kernel::{ColormapName, RgbStyle, sample_cubic};
+use crate::ExprProgram;
 
 #[test]
 fn forced_gpu_stats_returns_observed_median_and_modes() {
@@ -87,7 +88,7 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
         &src,
         StyledOutput {
             style: &style,
-            rgb_lut: &style.colormap.lut().rgb,
+            rgb_lut: style.colormap.lut().rgb(),
             return_mask: true,
         },
     ) {
@@ -102,7 +103,7 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba[off + 3], 255);
                 for ch in 0..3 {
-                    max_diff = max_diff.max((lut.rgb[ci][ch] as i32 - rgba[off + ch] as i32).abs());
+                    max_diff = max_diff.max((lut.rgb()[ci][ch] as i32 - rgba[off + ch] as i32).abs());
                 }
             }
         }
@@ -114,7 +115,7 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
 fn gpu_expr_vm_translator_and_render_match_cpu() {
     let prog = ExprProgram::compile("db(b1)-db(b2)+sqrt(b3)").unwrap();
     let instrs = GpuBackend::compile_expr_to_gpu(&prog).expect("should translate to GPU VM");
-    assert_eq!(instrs.len(), prog.ops.len());
+    assert_eq!(instrs.len(), prog.ops().len());
 
     // All 16 scalar opcodes unlocked in #435 + #723 bitwise/QA opcodes must translate to GPU VM
     for expr in [
@@ -138,9 +139,9 @@ fn gpu_expr_vm_translator_and_render_match_cpu() {
     // Unsupported multi-band reductions, predicates, band-limit overflows, and staged focal/gradient
     // ops must cleanly return structured `GpuExprFallback` reasons for CPU fallback.
     for (expr, expected) in [
-        ("median(b1, b2, b3)", GpuExprFallback::UnsupportedOp(Op::Median(3))),
-        ("std(b1, b2, b3)", GpuExprFallback::UnsupportedOp(Op::Std(3))),
-        ("var(b1, b2, b3)", GpuExprFallback::UnsupportedOp(Op::Var(3))),
+        ("median(b1, b2, b3)", GpuExprFallback::UnsupportedOp(Op::Median(Arity::new(3).unwrap()))),
+        ("std(b1, b2, b3)", GpuExprFallback::UnsupportedOp(Op::Std(Arity::new(3).unwrap()))),
+        ("var(b1, b2, b3)", GpuExprFallback::UnsupportedOp(Op::Var(Arity::new(3).unwrap()))),
         ("isfinite(b1)", GpuExprFallback::UnsupportedOp(Op::IsFinite)),
         ("focal_max(b1, 2)", GpuExprFallback::SpatialHalo { halo_pixels: 2 }),
         (
@@ -167,9 +168,9 @@ fn gpu_expr_vm_translator_and_render_match_cpu() {
 
     // Metadata-vs-eligibility agreement: 8 distinct bands & high-numbered single slot succeed;
     // 9 bands fails with `GPU_MAX_BANDS`; 256 ops succeeds, 257 fails with `GPU_MAX_OPS`.
-    use cogzilla_kernel::expr_vm::{ExprCapabilities, GPU_MAX_BANDS, GPU_MAX_OPS, OpBudget};
-    assert_eq!(ExprCapabilities::GPU_WGSL.max_bands, Some(GPU_MAX_BANDS));
-    assert_eq!(ExprCapabilities::GPU_WGSL.max_ops, OpBudget::Hard(GPU_MAX_OPS));
+    use cogzilla_kernel::expr_vm::{Backend, GPU_MAX_BANDS, GPU_MAX_OPS, OpBudget};
+    assert_eq!(Backend::GpuWgsl.max_bands(), Some(GPU_MAX_BANDS));
+    assert_eq!(Backend::GpuWgsl.max_ops(), OpBudget::Hard(GPU_MAX_OPS));
 
     let p_8 = ExprProgram::compile("b1+b2+b3+b4+b5+b6+b7+b8").unwrap();
     assert!(GpuBackend::compile_expr_to_gpu(&p_8).is_ok());
@@ -180,12 +181,12 @@ fn gpu_expr_vm_translator_and_render_match_cpu() {
     // prepend `-` for even count: `-b1 + 1 + ...` has 2 + 2*k ops.
     let expr_256 = format!("-b1{}", "+1".repeat(127));
     let p_256 = ExprProgram::compile(&expr_256).unwrap();
-    assert_eq!(p_256.ops.len(), GPU_MAX_OPS);
+    assert_eq!(p_256.ops().len(), GPU_MAX_OPS);
     assert!(GpuBackend::compile_expr_to_gpu(&p_256).is_ok());
 
     let expr_257 = format!("b1{}", "+1".repeat(128));
     let p_257 = ExprProgram::compile_with_limit(&expr_257, 300).unwrap();
-    assert_eq!(p_257.ops.len(), GPU_MAX_OPS + 1);
+    assert_eq!(p_257.ops().len(), GPU_MAX_OPS + 1);
     assert_eq!(
         GpuBackend::compile_expr_to_gpu(&p_257).err(),
         Some(GpuExprFallback::TooManyOps {
@@ -197,10 +198,10 @@ fn gpu_expr_vm_translator_and_render_match_cpu() {
     // Packed RGB: total 256 accepted, total 257 rejected, single channel of 256 rejected (`u8`).
     let p_1 = ExprProgram::compile("b1").unwrap();
     let p_254 = ExprProgram::compile(&format!("-b1{}", "+1".repeat(126))).unwrap();
-    assert_eq!(p_254.ops.len(), 254);
+    assert_eq!(p_254.ops().len(), 254);
     assert!(GpuBackend::compile_expr_rgb_to_gpu(&[p_254.clone(), p_1.clone(), p_1.clone()], &[1]).is_some());
     let p_255 = ExprProgram::compile(&format!("b1{}", "+1".repeat(127))).unwrap();
-    assert_eq!(p_255.ops.len(), 255);
+    assert_eq!(p_255.ops().len(), 255);
     assert!(GpuBackend::compile_expr_rgb_to_gpu(&[p_255, p_1.clone(), p_1.clone()], &[1]).is_none());
     assert!(GpuBackend::compile_expr_rgb_to_gpu(&[p_256, p_1.clone(), p_1], &[1]).is_none());
 }
@@ -564,7 +565,7 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
         &src,
         StyledOutput {
             style: &style,
-            rgb_lut: &style.colormap.lut().rgb,
+            rgb_lut: style.colormap.lut().rgb(),
             return_mask: true,
         },
     ) {
@@ -593,7 +594,7 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
                     );
                     let ci = (v * inv255).clamp(0.0, 255.0) as usize;
                     for ch in 0..3 {
-                        max_diff = max_diff.max((lut.rgb[ci][ch] as i32 - rgba[off + ch] as i32).abs());
+                        max_diff = max_diff.max((lut.rgb()[ci][ch] as i32 - rgba[off + ch] as i32).abs());
                     }
                     checked_inside += 1;
                 }
@@ -611,10 +612,10 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
         return;
     };
     let cf = ColorFormula::parse("Gamma RGB 1.5 Sigmoidal RGB 15 0.35 Saturation 1.2").unwrap();
-    assert!(cf.as_lut_then_saturation().is_some());
+    assert!(cf.as_single_pass().is_some());
     // Multi-stage post-saturation LUT must fall back cleanly to CPU
     let cf_complex = ColorFormula::parse("Saturation 1.2 Gamma RGB 1.5").unwrap();
-    assert!(cf_complex.as_lut_then_saturation().is_none());
+    assert!(cf_complex.as_single_pass().is_none());
 
     let w = 256u32;
     let h = 256u32;
@@ -714,11 +715,11 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
                 let sb = cogzilla_kernel::sample_general_scaled(
                     &srcs[2], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
                 );
-                let (cr, cg, cb) = cf.apply_rgb(
+                let [cr, cg, cb] = cf.apply([
                     (sr * inv).clamp(0.0, 255.0) as u8,
                     (sg * inv).clamp(0.0, 255.0) as u8,
                     (sb * inv).clamp(0.0, 255.0) as u8,
-                );
+                ]);
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba1[off + 3], 255);
                 max_diff = max_diff
@@ -923,17 +924,17 @@ fn gpu_indexed_png_palette_matches_cpu_for_all_named_colormaps() {
         ("Coolwarm", ColormapName::Coolwarm),
         ("Ndvi/RdYlGn", ColormapName::Ndvi),
         ("Grayscale", ColormapName::Grayscale),
-        ("gray", ColormapName::from_str_opt("gray").unwrap()),
-        ("spectral", ColormapName::from_str_opt("spectral").unwrap()),
-        ("jet", ColormapName::from_str_opt("jet").unwrap()),
-        ("cividis", ColormapName::from_str_opt("cividis").unwrap()),
-        ("bwr", ColormapName::from_str_opt("bwr").unwrap()),
+        ("gray", cogzilla_kernel::parse_catalog_name("gray").unwrap()),
+        ("spectral", cogzilla_kernel::parse_catalog_name("spectral").unwrap()),
+        ("jet", cogzilla_kernel::parse_catalog_name("jet").unwrap()),
+        ("cividis", cogzilla_kernel::parse_catalog_name("cividis").unwrap()),
+        ("bwr", cogzilla_kernel::parse_catalog_name("bwr").unwrap()),
     ];
 
     for (label, cmap) in named {
         let lut = cmap.lut();
-        let (cpu_plte, _) = lut.nodata_plte();
-        let gpu_plte = build_plte_nodata(&lut.rgb);
+        let cpu_plte = lut.nodata_palette().plte();
+        let gpu_plte = build_plte_nodata(lut.rgb());
         assert_eq!(
             &gpu_plte, cpu_plte,
             "GPU indexed-PNG nodata palette drifted from CPU colormap for {label}"
@@ -1025,7 +1026,7 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
                 &src,
                 StyledOutput {
                     style: &style,
-                    rgb_lut: &lut.rgb,
+                    rgb_lut: lut.rgb(),
                     return_mask: true,
                 },
             )
@@ -1744,7 +1745,7 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
             ] {
                 let req = BboxRenderRequest {
                     bbox,
-                    dst_crs: &CrsModel::Geographic,
+                    dst_crs: &CrsModel::WGS84,
                     native_preview: false,
                     width: w,
                     height: h,

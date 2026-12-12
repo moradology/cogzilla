@@ -1,16 +1,14 @@
 //! Opening, caching, and freshness validation for Zarr / Kerchunk / Icechunk stores.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use cogzilla_io::ByteStore;
 
-use cogzilla_zarr::{
-    IcechunkRef, IcechunkStore, ZarrError, ZarrHierarchy, ZarrStore,
-};
+use cogzilla_zarr::{IcechunkRef, IcechunkStore, ZarrError, ZarrHierarchy, ZarrStore};
 
 use crate::zarr::cache::{
     CachedSource, CachedZarrStore, DataGeneration, OpenId, RootObject, Timestamp, ZarrCaches,
@@ -20,9 +18,7 @@ use crate::zarr::cache::{
 use super::cache::ParquetRefsRevalidator;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use super::store_adapter::local_path_stamp;
-use super::store_adapter::{
-    ByteStoreZarrAdapter, map_io_err,
-};
+use super::store_adapter::{ByteStoreZarrAdapter, map_io_err};
 
 type OpenedHierarchy = (
     Arc<ZarrHierarchy>,
@@ -311,18 +307,20 @@ fn maybe_upgrade_kerchunk_parquet_from_bytes<S: ByteStore>(
         && is_kerchunk_parquet_store(manifest_uri, zmeta_bytes)
     {
         #[cfg(not(feature = "parquet"))]
-        return Err(ZarrError::UnsupportedOperation { detail: "Kerchunk Parquet reference stores require the parquet feature".into() });
+        return Err(ZarrError::UnsupportedOperation {
+            detail: "Kerchunk Parquet reference stores require the parquet feature".into(),
+        });
         #[cfg(feature = "parquet")]
         {
             let inner = store.uncached_ranges();
             let validator: Arc<dyn super::kerchunk_parquet::ParquetKeyValidator> =
                 Arc::new(inner.clone());
             let mut pstore = super::kerchunk_parquet::ParquetRefStore::from_zmetadata_bytes(
-                    inner,
-                    manifest_uri,
-                    zmeta_bytes,
-                )?
-                .with_key_validator(validator);
+                inner,
+                manifest_uri,
+                zmeta_bytes,
+            )?
+            .with_key_validator(validator);
             pstore.working_mem = match store {
                 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
                 ByteStoreZarrAdapter::Local { caches, .. } => Some(caches.working_mem.clone()),
@@ -423,7 +421,14 @@ pub async fn open_icechunk_store<S: ByteStore>(
     url: &str,
     backing: ByteStoreZarrAdapter<S>,
     ice_ref: &IcechunkRef,
-) -> Result<(ByteStoreZarrAdapter<S>, Arc<ZarrHierarchy>, ZarrSourceRevision), ZarrError> {
+) -> Result<
+    (
+        ByteStoreZarrAdapter<S>,
+        Arc<ZarrHierarchy>,
+        ZarrSourceRevision,
+    ),
+    ZarrError,
+> {
     let ttl = store.remote_cache_ttl();
 
     let snapshot_id = match ice_ref {
@@ -532,7 +537,14 @@ pub async fn open_store_and_hierarchy_url<S: ByteStore>(
     store: &S,
     caches: &Arc<ZarrCaches>,
     url: &str,
-) -> Result<(ByteStoreZarrAdapter<S>, Arc<ZarrHierarchy>, ZarrSourceRevision), ZarrError> {
+) -> Result<
+    (
+        ByteStoreZarrAdapter<S>,
+        Arc<ZarrHierarchy>,
+        ZarrSourceRevision,
+    ),
+    ZarrError,
+> {
     open_store_and_hierarchy_with_ref(store, caches, url, &IcechunkRef::Default).await
 }
 
@@ -542,7 +554,14 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
     caches: &Arc<ZarrCaches>,
     url: &str,
     ice_ref: &IcechunkRef,
-) -> Result<(ByteStoreZarrAdapter<S>, Arc<ZarrHierarchy>, ZarrSourceRevision), ZarrError> {
+) -> Result<
+    (
+        ByteStoreZarrAdapter<S>,
+        Arc<ZarrHierarchy>,
+        ZarrSourceRevision,
+    ),
+    ZarrError,
+> {
     let adapter = ByteStoreZarrAdapter::from_url(url, store.clone(), Arc::clone(caches))?;
     if *ice_ref != IcechunkRef::Default {
         return Box::pin(open_icechunk_store(store, caches, url, adapter, ice_ref)).await;
@@ -611,48 +630,49 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                 return Box::pin(open_icechunk_store(store, caches, url, adapter, ice_ref)).await;
             }
             let start_epoch = caches.hierarchies.clear_epoch();
-            let (hierarchy, source) =
-                if let Some(file_path) = single_file {
-                    let base_root = matched_root.unwrap_or_else(|| ZarrRootRevision::Local {
-                        validator: Arc::from(local_file_validator(file_path)),
-                    });
-                    let path_owned = file_path.to_path_buf();
-                    let url_owned = url.to_string();
-                    let bytes =
-                        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ZarrError> {
-                            read_local_file_capped(
-                                &path_owned,
-                                &url_owned,
-                                cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES,
-                            )
-                        })
-                        .await
-                        .map_err(|e| ZarrError::Io {
-                            key: url.to_string(),
-                            message: e.to_string(),
-                        })??;
-                    let kstore = cogzilla_zarr::KerchunkStore::from_json_bytes(
-                        adapter.clone(),
-                        url,
-                        &bytes,
-                    )?;
-                    let h = Arc::new(kstore.open_hierarchy().await?);
-                    let vs: Arc<dyn ZarrStore> = Arc::new(kstore);
-                    (h, CachedSource::KerchunkJson { store: vs, root: base_root })
-                } else {
-                    let root = fs.root().to_path_buf();
-                    let h = Arc::new(ZarrHierarchy::open(&adapter).await?);
-                    let base_root = ZarrRootRevision::Local {
-                        validator: Arc::from(local_store_validator(&root, &h)),
-                    };
-                    let (h, vs_opt, reval_opt) =
-                        maybe_upgrade_kerchunk_parquet(&adapter, url, h).await?;
-                    let source = match vs_opt {
-                        Some(vs) => CachedSource::virtual_over_root(vs, reval_opt, base_root),
-                        None => CachedSource::LocalRoot(base_root),
-                    };
-                    (h, source)
+            let (hierarchy, source) = if let Some(file_path) = single_file {
+                let base_root = matched_root.unwrap_or_else(|| ZarrRootRevision::Local {
+                    validator: Arc::from(local_file_validator(file_path)),
+                });
+                let path_owned = file_path.to_path_buf();
+                let url_owned = url.to_string();
+                let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ZarrError> {
+                    read_local_file_capped(
+                        &path_owned,
+                        &url_owned,
+                        cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES,
+                    )
+                })
+                .await
+                .map_err(|e| ZarrError::Io {
+                    key: url.to_string(),
+                    message: e.to_string(),
+                })??;
+                let kstore =
+                    cogzilla_zarr::KerchunkStore::from_json_bytes(adapter.clone(), url, &bytes)?;
+                let h = Arc::new(kstore.open_hierarchy().await?);
+                let vs: Arc<dyn ZarrStore> = Arc::new(kstore);
+                (
+                    h,
+                    CachedSource::KerchunkJson {
+                        store: vs,
+                        root: base_root,
+                    },
+                )
+            } else {
+                let root = fs.root().to_path_buf();
+                let h = Arc::new(ZarrHierarchy::open(&adapter).await?);
+                let base_root = ZarrRootRevision::Local {
+                    validator: Arc::from(local_store_validator(&root, &h)),
                 };
+                let (h, vs_opt, reval_opt) =
+                    maybe_upgrade_kerchunk_parquet(&adapter, url, h).await?;
+                let source = match vs_opt {
+                    Some(vs) => CachedSource::virtual_over_root(vs, reval_opt, base_root),
+                    None => CachedSource::LocalRoot(base_root),
+                };
+                (h, source)
+            };
             caches.metrics.stores_opened.fetch_add(1, Ordering::Relaxed);
             let entry = CachedZarrStore::new(hierarchy, source, caches.hierarchies.next_stamp());
             let hit = entry.hit(&adapter);
@@ -672,7 +692,11 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
         } => {
             let ttl = inner_store.remote_cache_ttl();
             let default_rkey = format!("{url}#ref:{}", ice_ref.cache_key_suffix());
-            if caches.refs.get_fresh(&default_rkey, *is_remote, ttl).is_some() {
+            if caches
+                .refs
+                .get_fresh(&default_rkey, *is_remote, ttl)
+                .is_some()
+            {
                 return Box::pin(open_icechunk_store(store, caches, url, adapter, ice_ref)).await;
             }
             let lookup_cached = || {
@@ -779,11 +803,9 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                         // Only attach a validator obtained from the same GET response as `bytes`
                         // so a concurrent mutation between GET and a separate HEAD cannot pair
                         // old metadata with a new validator.
-                        if let Some(v) = format_conditional_root_validator(
-                            meta_uri,
-                            val.as_ref(),
-                            bytes.len(),
-                        ) {
+                        if let Some(v) =
+                            format_conditional_root_validator(meta_uri, val.as_ref(), bytes.len())
+                        {
                             remote_root = Some(ZarrRootRevision::Remote {
                                 object,
                                 validator: Arc::from(v),
@@ -865,15 +887,22 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                     }
                 }
                 _ => {
-                    Box::pin(open_byte_store_hierarchy(&scoped_adapter, base_uri, inner_store))
-                        .await
+                    Box::pin(open_byte_store_hierarchy(
+                        &scoped_adapter,
+                        base_uri,
+                        inner_store,
+                    ))
+                    .await
                 }
             };
             let (hierarchy, virtual_store, parquet_revalidator) = match open_res {
                 Ok(triple) => triple,
                 Err(ZarrError::NotAZarrStore { .. })
-                    if cogzilla_zarr::icechunk::looks_like_icechunk(&adapter.uncached(), ice_ref)
-                        .await =>
+                    if cogzilla_zarr::icechunk::looks_like_icechunk(
+                        &adapter.uncached(),
+                        ice_ref,
+                    )
+                    .await =>
                 {
                     let backing_clone = adapter.clone();
                     drop(guard);
@@ -902,12 +931,16 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
             let entry = CachedZarrStore::new(hierarchy, source, caches.hierarchies.next_stamp());
             // `scoped_adapter` already carries `mutable_revision`, which equals the entry's.
             let hit = match entry.source() {
-                CachedSource::Mutable { .. } => {
-                    (scoped_adapter, Arc::clone(&entry.hierarchy), mutable_revision)
-                }
+                CachedSource::Mutable { .. } => (
+                    scoped_adapter,
+                    Arc::clone(&entry.hierarchy),
+                    mutable_revision,
+                ),
                 _ => entry.hit(&adapter),
             };
-            caches.hierarchies.insert_if_epoch(guard.epoch(), url.to_string(), entry, max_open);
+            caches
+                .hierarchies
+                .insert_if_epoch(guard.epoch(), url.to_string(), entry, max_open);
             Ok(hit)
         }
     }

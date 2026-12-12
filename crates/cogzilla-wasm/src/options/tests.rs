@@ -72,7 +72,7 @@ fn rejects_unknown_enum_strings_instead_of_silent_fallback() {
     );
     assert_eq!(
         parse_colormap(Some("inferno"), ColormapName::Viridis).unwrap(),
-        ColormapName::from_str_opt("inferno").unwrap()
+        "inferno".parse::<ColormapName>().unwrap()
     );
     assert!(parse_colormap(Some("not_a_real_colormap"), ColormapName::Viridis).is_err());
 

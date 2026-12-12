@@ -1,8 +1,7 @@
 use super::*;
 use crate::zarr::selection::TemporalPlan;
-use cogzilla_kernel::{
-    ColorFormula, CustomColormap, DemAlgorithm, ExprProgram, SpeckleAlgorithm,
-};
+use cogzilla_kernel::{ColorFormula, CustomColormapLookup, DemAlgorithm, SpeckleAlgorithm};
+use crate::ExprProgram;
 use cogzilla_raster::{BandData, BlockStats, DecodedBand};
 use cogzilla_zarr::{ChunkWindow, TemporalOp, TemporalParams};
 
@@ -108,11 +107,12 @@ fn zarr_exact_int64_dtype_covers_all_guards() {
             ..ZarrRenderSpec::default()
         },
         ZarrRenderSpec {
-            custom_cmap: Some(cogzilla_kernel::CustomColormap::Linear {
-                stops: vec![(0.0, [0, 0, 0, 255])],
-                direct_lookup: false,
-                oklab: None,
-            }),
+            custom_cmap: cogzilla_kernel::CustomColormapLookup::from_json(
+                r#"{"0":[0,0,0,255]}"#,
+                cogzilla_kernel::colormap::JsonKind::Linear(cogzilla_kernel::ColormapSpace::Srgb),
+                cogzilla_kernel::ColormapKeys::Rescaled,
+            )
+            .unwrap(),
             ..ZarrRenderSpec::default()
         },
         ZarrRenderSpec {
@@ -291,11 +291,12 @@ fn zarr_wide_f64_dtype_and_encode_zarr_f64_plane_handle_wide_cf_unscale_and_form
             ..ZarrRenderSpec::default()
         },
         ZarrRenderSpec {
-            custom_cmap: Some(cogzilla_kernel::CustomColormap::Linear {
-                stops: vec![(0.0, [0, 0, 0, 255])],
-                direct_lookup: false,
-                oklab: None,
-            }),
+            custom_cmap: cogzilla_kernel::CustomColormapLookup::from_json(
+                r#"{"0":[0,0,0,255]}"#,
+                cogzilla_kernel::colormap::JsonKind::Linear(cogzilla_kernel::ColormapSpace::Srgb),
+                cogzilla_kernel::ColormapKeys::Rescaled,
+            )
+            .unwrap(),
             ..ZarrRenderSpec::default()
         },
         ZarrRenderSpec {
@@ -674,10 +675,12 @@ fn encode_zarr_plane_typed_handles_pointwise_algs_expr_styling_and_formats() {
 
     // Styled PNG with custom colormap + color formula, and styled RGBA GeoTIFF
     let custom_spec = ZarrRenderSpec {
-        custom_cmap: Some(
-            CustomColormap::from_json_str(r#"{"0":[0,0,0,255],"255":[255,0,0,255]}"#, true)
-                .unwrap(),
-        ),
+        custom_cmap: CustomColormapLookup::from_json(
+            r#"{"0":[0,0,0,255],"255":[255,0,0,255]}"#,
+            cogzilla_kernel::colormap::JsonKind::Discrete,
+            cogzilla_kernel::ColormapKeys::Rescaled,
+        )
+        .unwrap(),
         color_formula: Some(ColorFormula::parse("Gamma RGB 1.2").unwrap()),
         ..ZarrRenderSpec::default()
     };

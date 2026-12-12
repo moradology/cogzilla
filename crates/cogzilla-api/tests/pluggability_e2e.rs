@@ -121,7 +121,7 @@ impl DatasetReader for SyntheticDataset {
             sample_type: SampleType::Float32,
             nodata: None,
             band_descriptions: vec!["temperature".into()],
-            crs: Some(CrsModel::Geographic),
+            crs: Some(CrsModel::WGS84),
             native_affine: None,
         }
     }
@@ -165,7 +165,7 @@ impl DatasetReader for SyntheticDataset {
     }
 
     async fn statistics(&self, opts: &DatasetStatsOpts) -> Result<DatasetStatistics, TilerError> {
-        let geobox = GeoBox::from_bbox(self.bounds, CrsModel::Geographic, 8, 8)?;
+        let geobox = GeoBox::from_bbox(self.bounds, CrsModel::WGS84, 8, 8)?;
         let buf = self.read(&geobox, &ReadOpts::default()).await?;
         let plane = buf.band_to_f32(0).unwrap();
         let stats = cogzilla_zonal::compute_f32_band_stats_typed(&plane, "temperature", &opts.stats);

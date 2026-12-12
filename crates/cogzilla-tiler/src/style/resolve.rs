@@ -86,11 +86,7 @@ pub(crate) fn preset_program(preset: SpectralExpr) -> Option<ExprProgram> {
     #[cfg(feature = "expr-vm")]
     {
         let ops = preset.to_ops()?;
-        Some(ExprProgram::from_pointwise_ops(
-            ops.to_vec(),
-            (1..=preset.required_bands() as u16).collect(),
-            16,
-        ))
+        ExprProgram::from_pointwise_ops(ops.to_vec(), (1..=preset.required_bands() as u16).collect()).ok()
     }
     #[cfg(not(feature = "expr-vm"))]
     {
@@ -1016,7 +1012,7 @@ pub fn build_render_style(
                 && !pq.colormap_name_set
                 && !pq.has_custom_colormap
             {
-                ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis)
+                cogzilla_kernel::parse_catalog_name("twilight").unwrap_or(ColormapName::Viridis)
             } else {
                 pq.colormap
             };

@@ -57,7 +57,7 @@ async fn setup_mixed_cogs() -> (
 
 #[tokio::test]
 async fn tpi_radius_uses_ground_metres_in_web_mercator() {
-    let crs = CrsModel::Epsg3857;
+    let crs = CrsModel::WEB_MERCATOR;
     let (_, y) = crs.from_lonlat_deg(0., 60.);
     let store = MemoryByteStore::new();
     store.insert(
@@ -320,7 +320,7 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
             3
         )
         .unwrap(),
-        vec![2, 1]
+        vec![1, 2]
     );
     assert_eq!(
         collect_needed_bands(
@@ -332,7 +332,7 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
             3
         )
         .unwrap(),
-        vec![2, 1, 3]
+        vec![1, 2, 3]
     );
     assert_eq!(
         collect_needed_bands(
@@ -342,7 +342,7 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
             3
         )
         .unwrap(),
-        vec![3, 2, 1]
+        vec![3, 1, 2]
     );
     assert_eq!(
         collect_needed_bands(
@@ -385,7 +385,7 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
             3
         )
         .unwrap(),
-        vec![2, 1]
+        vec![1, 2]
     );
     assert_eq!(
         collect_needed_bands(
@@ -450,7 +450,7 @@ fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
 async fn cog_native_crs_and_bbox_and_exact_f64_multi_cog_guards_and_roundtrip() {
     let (ctx, c1, c2, _, _) = setup_mixed_cogs().await;
     let (crs, native_bbox) = cog_native_crs_and_bbox(&c1).unwrap();
-    assert_eq!(crs, CrsModel::Geographic);
+    assert_eq!(crs, CrsModel::WGS84);
     assert_eq!(native_bbox, [0.0, 0.0, 8.0, 8.0]);
 
     let ortho = OrthoOptions::default();
@@ -465,7 +465,7 @@ async fn cog_native_crs_and_bbox_and_exact_f64_multi_cog_guards_and_roundtrip() 
     ) -> BboxRenderRequest<'a> {
         BboxRenderRequest {
             bbox: [0.0, 0.0, 8.0, 8.0],
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: wgs84_ref(),
             native_preview: false,
             width: 4,
             height: 4,
@@ -592,7 +592,7 @@ async fn render_mixed_grid_bbox_with_ortho_evaluates_spectral_expr_terrain_pansh
     ) -> BboxRenderRequest<'a> {
         BboxRenderRequest {
             bbox: [0.0, 0.0, 8.0, 8.0],
-            dst_crs: &CrsModel::Geographic,
+            dst_crs: wgs84_ref(),
             native_preview,
             width: 4,
             height: 4,
@@ -714,7 +714,7 @@ async fn multi_asset_over_budget_returns_too_large_not_busy_1759() {
     };
     let req = BboxRenderRequest {
         bbox: [0.0, 0.0, 8.0, 8.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: wgs84_ref(),
         native_preview: false,
         width: 2048,
         height: 2048,
@@ -761,7 +761,7 @@ async fn rendered_bbox_bytes_do_not_pin_working_memory_lease_1759() {
     // 1536×1536 × 1 band × 4 B × 2 = 18 MiB > 8 MiB threshold -> acquires a real lease.
     let req = BboxRenderRequest {
         bbox: [0.0, 0.0, 8.0, 8.0],
-        dst_crs: &CrsModel::Geographic,
+        dst_crs: wgs84_ref(),
         native_preview: false,
         width: 1536,
         height: 1536,
@@ -792,4 +792,9 @@ async fn rendered_bbox_bytes_do_not_pin_working_memory_lease_1759() {
         "cached/returned render bytes must not hold a WorkingMemoryLease"
     );
     drop(bytes);
+}
+
+fn wgs84_ref() -> &'static CrsModel {
+    static W: std::sync::OnceLock<CrsModel> = std::sync::OnceLock::new();
+    W.get_or_init(|| CrsModel::WGS84)
 }

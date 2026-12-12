@@ -16,9 +16,9 @@ Owns byte-level decompression and compression (Deflate/Gzip, Zstd, Brotli, LZW, 
 - `src/lib.rs` — `CompressionCodec`, `CodecError` (→ `ErrorKind`), `inflate_into`, `zstd_into`, `decompress_zstd_limited`, thread-local codec state and scratch
 - `src/block.rs` — `decode_block`, `BlockDecodeOptions`, `DecodedBlock`, `DecodedBlockBand` (`block/tests.rs`)
 - `src/layout.rs` — `BlockLayout`, `MaskBlockLayout`, `Compression`, `Predictor`, `PlanarConfig`, `ByteOrder`, `YCbCrParams`
-- `src/predictor/` — `mod.rs` plus `pred1.rs`, `pred2.rs`, `pred3.rs`, `simd_ops.rs`; f16 helpers
-- `src/lzw.rs` — TIFF LZW decoder (`lzw/tests.rs`)
-- `src/png.rs` — `decode_png_image`, `decode_png_rgba` (`png/unfilter_tests.rs`)
+- `src/predictor/` — `mod.rs` plus `pred1.rs`, `pred2.rs`, `pred3.rs`; f16 helpers
+- `src/lzw.rs` — adapter for `tifflzw`
+- `src/png.rs` — `decode_png_image`, `decode_png_rgba` via `pnjet`
 - `src/jxl.rs` — JPEG-XL decode (feature `jxl`)
 - `src/unshuffle.rs` — byte-unshuffle for predictor/shuffled blocks
 - `src/varint.rs` — protobuf-style `encode_varint_u64` / `decode_varint_u64` (`varint/tests.rs`)

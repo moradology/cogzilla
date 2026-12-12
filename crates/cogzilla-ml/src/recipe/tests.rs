@@ -45,16 +45,28 @@ fn accepts_valid_version_and_all_modality_kinds() {
 fn rejects_unknown_root_key_with_line_number() {
     let toml = "version = 1\nunknown_root = \"oops\"\n\n[[modalities]]\nname = \"rgb\"\nuri = \"mem://rgb.tif\"\n";
     let err = parse_simple_toml_recipe(toml).unwrap_err().to_string();
-    assert!(err.contains("unknown_root"), "error should mention key: {err}");
-    assert!(err.contains("line 2"), "error should mention line number: {err}");
+    assert!(
+        err.contains("unknown_root"),
+        "error should mention key: {err}"
+    );
+    assert!(
+        err.contains("line 2"),
+        "error should mention line number: {err}"
+    );
 }
 
 #[test]
 fn rejects_unknown_section_with_line_number() {
     let toml = "[output]\nformat = \"tar\"\n";
     let err = parse_simple_toml_recipe(toml).unwrap_err().to_string();
-    assert!(err.contains("[output]"), "error should mention section: {err}");
-    assert!(err.contains("line 1"), "error should mention line number: {err}");
+    assert!(
+        err.contains("[output]"),
+        "error should mention section: {err}"
+    );
+    assert!(
+        err.contains("line 1"),
+        "error should mention line number: {err}"
+    );
 }
 
 #[test]
@@ -62,7 +74,10 @@ fn rejects_unknown_modality_key_typo_with_line_number() {
     let toml = "[[modalities]]\nname = \"rgb\"\nuri = \"mem://rgb.tif\"\nband = [1]\n";
     let err = parse_simple_toml_recipe(toml).unwrap_err().to_string();
     assert!(err.contains("band"), "error should mention typo key: {err}");
-    assert!(err.contains("line 4"), "error should mention line number: {err}");
+    assert!(
+        err.contains("line 4"),
+        "error should mention line number: {err}"
+    );
 }
 
 #[test]
@@ -70,25 +85,34 @@ fn rejects_unknown_label_key_with_line_number() {
     let toml = "[labels]\nuri = \"mem://l.parquet\"\nburn_mode = \"constant\"\n";
     let err = parse_simple_toml_recipe(toml).unwrap_err().to_string();
     assert!(err.contains("burn_mode"), "error should mention key: {err}");
-    assert!(err.contains("line 3"), "error should mention line number: {err}");
+    assert!(
+        err.contains("line 3"),
+        "error should mention line number: {err}"
+    );
 }
 
 #[test]
 fn rejects_unsupported_version() {
     let toml = "version = 99\n\n[[modalities]]\nname = \"rgb\"\nuri = \"mem://rgb.tif\"\n";
     let err = parse_simple_toml_recipe(toml).unwrap_err().to_string();
-    assert!(err.contains("99"), "error should mention unsupported version: {err}");
-    assert!(err.contains("line 1"), "error should mention line number: {err}");
+    assert!(
+        err.contains("99"),
+        "error should mention unsupported version: {err}"
+    );
+    assert!(
+        err.contains("line 1"),
+        "error should mention line number: {err}"
+    );
 
     // Also rejected when loaded via JSON.
-    let tmp = std::env::temp_dir().join(format!(
-        "cogzilla_ml_bad_ver_{}.json",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("cogzilla_ml_bad_ver_{}.json", std::process::id()));
     std::fs::write(&tmp, r#"{"version": 99, "modalities": []}"#).unwrap();
     let json_err = load_recipe(&tmp).unwrap_err().to_string();
     let _ = std::fs::remove_file(&tmp);
-    assert!(json_err.contains("99"), "JSON error should mention version: {json_err}");
+    assert!(
+        json_err.contains("99"),
+        "JSON error should mention version: {json_err}"
+    );
 }
 
 #[test]
@@ -96,19 +120,32 @@ fn rejects_unknown_modality_kind() {
     let toml = "[[modalities]]\nname = \"rgb\"\nkind = \"coog\"\nuri = \"mem://rgb.tif\"\n";
     let err = parse_simple_toml_recipe(toml).unwrap_err().to_string();
     assert!(err.contains("coog"), "error should mention bad kind: {err}");
-    assert!(err.contains("line 3"), "error should mention line number: {err}");
+    assert!(
+        err.contains("line 3"),
+        "error should mention line number: {err}"
+    );
 
     // Also rejected when loaded via JSON.
     let json = r#"{"modalities": [{"name": "rgb", "kind": "coog", "uri": "mem://rgb.tif"}]}"#;
-    let json_err = serde_json::from_str::<DatasetRecipe>(json).unwrap_err().to_string();
-    assert!(json_err.contains("coog"), "JSON error should mention bad kind: {json_err}");
+    let json_err = serde_json::from_str::<DatasetRecipe>(json)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        json_err.contains("coog"),
+        "JSON error should mention bad kind: {json_err}"
+    );
 }
 
 #[test]
 fn rejects_unknown_keys_in_json_recipe() {
     let json = r#"{"modalities": [{"name": "rgb", "uri": "mem://rgb.tif", "band": [1]}]}"#;
-    let err = serde_json::from_str::<DatasetRecipe>(json).unwrap_err().to_string();
-    assert!(err.contains("band"), "JSON error should mention unknown key: {err}");
+    let err = serde_json::from_str::<DatasetRecipe>(json)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("band"),
+        "JSON error should mention unknown key: {err}"
+    );
 }
 
 #[test]
@@ -165,7 +202,11 @@ fn parse_resample_mode_covers_backwards_compatible_aliases_and_case_insensitivit
         ("  SuM ", ResampleMode::Sum),
     ];
     for (input, expected) in cases {
-        assert_eq!(parse_resample_mode(input).unwrap(), expected, "input={input}");
+        assert_eq!(
+            parse_resample_mode(input).unwrap(),
+            expected,
+            "input={input}"
+        );
     }
 }
 
@@ -183,7 +224,10 @@ fn parse_resample_mode_rejects_invalid_names_with_descriptive_error() {
             "error for {invalid:?} should echo input: {msg}"
         );
         assert!(
-            msg.contains("nearest") && msg.contains("rms") && msg.contains("q1") && msg.contains("sum"),
+            msg.contains("nearest")
+                && msg.contains("rms")
+                && msg.contains("q1")
+                && msg.contains("sum"),
             "error for {invalid:?} should list canonical modes: {msg}"
         );
     }
@@ -212,15 +256,26 @@ fn recipe_validation_accepts_canonical_resample_and_rejects_unknown() {
     assert_eq!(rec.modalities[1].resample, "sum");
     assert_eq!(rec.modalities[2].resample, "q1");
 
-    let toml_bad = "[[modalities]]\nname = \"rgb\"\nuri = \"mem://rgb.tif\"\nresample = \"bicubic_typo\"\n";
+    let toml_bad =
+        "[[modalities]]\nname = \"rgb\"\nuri = \"mem://rgb.tif\"\nresample = \"bicubic_typo\"\n";
     let err = parse_simple_toml_recipe(toml_bad).unwrap_err().to_string();
-    assert!(err.contains("bicubic_typo"), "error should mention bad resample: {err}");
-    assert!(err.contains("line 4"), "error should mention line number: {err}");
+    assert!(
+        err.contains("bicubic_typo"),
+        "error should mention bad resample: {err}"
+    );
+    assert!(
+        err.contains("line 4"),
+        "error should mention line number: {err}"
+    );
 
-    let json_bad = r#"{"modalities": [{"name": "rgb", "uri": "mem://rgb.tif", "resample": "bicubic_typo"}]}"#;
+    let json_bad =
+        r#"{"modalities": [{"name": "rgb", "uri": "mem://rgb.tif", "resample": "bicubic_typo"}]}"#;
     let rec_bad: DatasetRecipe = serde_json::from_str(json_bad).unwrap();
     let json_err = validate_recipe(&rec_bad).unwrap_err().to_string();
-    assert!(json_err.contains("bicubic_typo"), "validate_recipe error should mention bad resample: {json_err}");
+    assert!(
+        json_err.contains("bicubic_typo"),
+        "validate_recipe error should mention bad resample: {json_err}"
+    );
 }
 
 #[test]
@@ -233,7 +288,10 @@ fn modality_kind_display_and_from_str_roundtrip() {
     ] {
         let s = kind.to_string();
         assert_eq!(s, kind.as_str());
-        assert_eq!(ModalityKind::from_str(&s.to_ascii_uppercase()).unwrap(), kind);
+        assert_eq!(
+            ModalityKind::from_str(&s.to_ascii_uppercase()).unwrap(),
+            kind
+        );
         assert_eq!(ModalityKind::from_str(&format!("  {s}  ")).unwrap(), kind);
     }
     assert!(ModalityKind::from_str("netcdf").is_err());

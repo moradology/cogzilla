@@ -8,12 +8,12 @@ The cost is scope. If your data is in an unsupported format or projection outsid
 
 ## Pipeline stages
 
-1. **Reading (`cogzilla-tiff`, `cogzilla-zarr`, `cogzilla-parquet`, `cogzilla-pmtiles`, `cogzilla-io`).** Local COGs open via `mmap` in ~1–2 µs; remote COGs open with a single speculative 128 KiB Range GET, and PMTiles v3 archives open in a single 16 KiB Range GET. Adjacent remote byte ranges within `COGZILLA_RANGE_GAP_KB` (default `32` KiB) are coalesced into one GET, with adaptive cross-request batching on the server (3 ms window, 10 ms maximum). Setting `COGZILLA_RANGE_COALESCE_MS=0` disables batching, the default for `CogStore::new()`. S3, GCS, and Azure Blob requests are signed natively and gated by a throttle-only AIMD upstream limiter (`COGZILLA_MAX_UPSTREAM_FETCHES`). Decoded and compressed blocks are served through the multi-tier cache hierarchy documented in [cache-tiers.md](cache-tiers.md).
+1. **Reading (`cogzilla-tiff`, `cogzilla-zarr`, `parqour` (external), `cogzilla-pmtiles`, `cogzilla-io`).** Local COGs open via `mmap` in ~1–2 µs; remote COGs open with a single speculative 128 KiB Range GET, and PMTiles v3 archives open in a single 16 KiB Range GET. Adjacent remote byte ranges within `COGZILLA_RANGE_GAP_KB` (default `32` KiB) are coalesced into one GET, with adaptive cross-request batching on the server (3 ms window, 10 ms maximum). Setting `COGZILLA_RANGE_COALESCE_MS=0` disables batching, the default for `CogStore::new()`. S3, GCS, and Azure Blob requests are signed natively and gated by a throttle-only AIMD upstream limiter (`COGZILLA_MAX_UPSTREAM_FETCHES`). Decoded and compressed blocks are served through the multi-tier cache hierarchy documented in [cache-tiers.md](cache-tiers.md).
 2. **Decoding (`cogzilla-codec`, `cogzilla-zarr`).** DEFLATE, ZSTD, LZW, LERC (`LERC`, `LERC_DEFLATE`, `LERC_ZSTD`), JPEG, JPEG XL, and WebP compression with NEON/AVX2 TIFF predictors 1, 2, and 3; plus Zarr v2/v3 codecs (`blosc`, `lz4`, `zstd`, `gzip`, `zlib`, `shuffle`/`bitshuffle`, `transpose`, `pcodec`, scientific filters, and v3 `sharding_indexed`). All eight GDAL numeric types plus complex SAR types (`CInt16`, `CInt32`, `CFloat32`, `CFloat64`) are supported, with `uint8` and `uint16` stored in compact native slabs. Empty all-nodata blocks are flagged at decode, and WebMercator-aligned JPEG/WebP COGs and unstyled PMTiles tiles bypass decode/encode via zero-decode pass-through.
 3. **Projecting (`cogzilla-proj`, `cogzilla-tms`).** Closed-form `f64` math covering 3,280+ projected EPSG codes and 270+ geographic codes generated from PROJ's database and checked against PROJ to a millimetre, plus GCP polynomial fitting and RPC00B sensor-model orthorectification (with optional live DEM sampling). Unsupported projections or datums are refused with `400` rather than drawn out of place (see [api.md](api.md#coordinate-systems)). `cogzilla-tms` provides all 13 OGC TileMatrixSets, `GeoBox`, and UTM grid math.
 4. **Rendering & analytics (`cogzilla-tiler`, `cogzilla-kernel`, `cogzilla-tiff`, `cogzilla-gpu`, `cogzilla-zonal`).** Rendering happens in **`cogzilla-tiler`**, not in the HTTP layer. `cogzilla-tiler` plans overviews, coordinates block/chunk fetches through `DatasetReader`, dispatches heavy workloads to `cogzilla-gpu` (`wgpu` Metal/Vulkan via `GpuCoalescer`) or CPU SIMD kernels in `cogzilla-kernel` (all 15 GDAL resampling methods, 35 algorithms, band-math bytecode VM, 211 `rio-tiler` colormaps, `vector` contour/isoband/polygonize/MVT extraction, and PNG/JPEG/WebP/`.npy`/raw float encoders), writes GeoTIFF outputs via `cogzilla-tiff`, and runs exact analytical scanline zonal statistics via `cogzilla-zonal`. Every frontend (`cogzilla-api` powering `cogzilla-server` and `cogzilla-lambda`, plus `cogzilla-wasm`, `cogzilla-ml`, and `cogzilla-py`) is a thin adapter over `cogzilla-tiler`.
 
-## Workspace layering (23 crates + `cogmark`)
+## Workspace layering (21 crates + `cogmark`)
 
 The workspace is organized into six layers with strictly downward dependencies:
 
@@ -24,8 +24,8 @@ flowchart TD
     L4["Layer 4: Core Tiler Facade<br/>cogzilla-tiler (DatasetReader, planning, GPU/CPU dispatch, rendering, analytics)"]
     L3["Layer 3: Storage & Catalogs<br/>cogzilla-io · cogzilla-catalog · cogzilla-pgstac"]
     L2["Layer 2: Compute, Zarr & Zonal (IO-free)<br/>cogzilla-kernel · cogzilla-gpu · cogzilla-zarr · cogzilla-zonal"]
-    L1["Layer 1: Formats, Codecs & Projections (IO-free)<br/>cogzilla-codec · cogzilla-tiff · cogzilla-proj · cogzilla-tms · cogzilla-parquet · cogzilla-pmtiles"]
-    L0["Layer 0: Foundation Vocabulary & Primitives (zero deps)<br/>cogzilla-rt · cogzilla-raster · cogzilla-lz4"]
+    L1["Layer 1: Formats, Codecs & Projections (IO-free)<br/>cogzilla-codec · cogzilla-tiff · cogzilla-proj · cogzilla-tms · cogzilla-pmtiles"]
+    L0["Layer 0: Foundation Vocabulary & Primitives<br/>cogzilla-rt · cogzilla-raster"]
 
     L5B --> L5A
     L5A --> L4
@@ -41,22 +41,21 @@ flowchart TD
 
 ### Layer 0 — Foundation vocabulary & primitives
 - **`crates/cogzilla-rt`**: Zero-dependency runtime primitives (`ErrorKind`, `WorkingMemoryBudget`, `WorkingMemoryLease`, `WorkError`, `MaybeSend`, `MaybeSync`, `BoxFuture`, telemetry histograms, URI/text/fs helpers) shared across the workspace.
-- **`crates/cogzilla-raster`**: Pure, zero-dependency format-agnostic raster vocabulary (`SampleType`, `Affine2D`, `Bounds`, `Size`, `Crs`, `GeoKeys`, `GcpPoly`, `RpcCoeffs`, `DemAlgorithm`, `slab` pixel buffers, and `mercator`/`TileCoord`) shared across every crate in the workspace.
-- **`crates/cogzilla-lz4`**: Safe, `no_std`, zero-dependency LZ4 block decoder matching `lz4 1.10.0` acceptance rules (used by `cogzilla-zarr` for LZ4 and Blosc decompression).
+- **`crates/cogzilla-raster`**: Format-agnostic raster vocabulary built on `pure-proj` (`SampleType`, `Affine2D`, `Bounds`, `Size`, `Crs`, `GeoKeys`, `GcpPoly`, `RpcCoeffs`, `DemAlgorithm`, `slab` pixel buffers, and `mercator`/`TileCoord`) shared across every crate in the workspace.
 
 ### Layer 1 — IO-free formats, codecs & projections
-- **`crates/cogzilla-codec`**: Raster block decompression and image encoding codecs with granular per-format features (`deflate`, `zstd`, `brotli`, `jpeg`, `webp`, `jxl`, `lerc`, grouped as `all-pure` for pure-Rust/`wasm32` builds plus optional native `c-codecs`), NEON/AVX2 predictors 1/2/3, and per-block nodata statistics. Depends only on `cogzilla-raster` (no `cogzilla-tiff` dependency).
-- **`crates/cogzilla-tiff`**: Zero-unsafe Classic/BigTIFF and GeoTIFF parser **and writer** (`geotiff.rs`, moved from `cogzilla-kernel`) with compact IFD index, GeoKey/GCP/RPC00B tag and sidecar parsing, and GDAL metadata support (tiled or stripped). Depends only on `cogzilla-raster` and `cogzilla-codec`.
-- **`crates/cogzilla-proj`**: Zero-unsafe CRS math, generated EPSG table, ellipsoid/geodesic math, Helmert datum shifts, Web Mercator/UTM/Albers/LCC/LAEA/Polar/Oblique/Geostationary/Sinusoidal projections, RPC projection engine, and reprojection plans. Depends only on `cogzilla-raster` (no `cogzilla-tiff` dependency).
+- **`crates/cogzilla-codec`**: Raster block decompression and image encoding codecs with granular per-format features (`deflate`, `zstd`, `brotli`, `jpeg`, `webp`, `jxl`, `lerc`, grouped as `all-pure` for pure-Rust/`wasm32` builds plus optional native `c-codecs`), NEON/AVX2 predictors 1/2/3, and per-block nodata statistics. Uses `deltiff` for predictor kernels, `tifflzw` for LZW, `pnjet` for PNG and optional `jxlite` for JPEG XL encoding.
+- **`crates/cogzilla-tiff`**: Zero-unsafe Classic/BigTIFF and GeoTIFF parser **and writer** (`geotiff.rs`, moved from `cogzilla-kernel`) with compact IFD index, GeoKey/GCP/RPC00B tag and sidecar parsing, and GDAL metadata support (tiled or stripped). Adapts sparse headers from `cog-header` to raster metadata and delegates block decoding to `cogzilla-codec`.
+- **`crates/cogzilla-proj`**: Zero-unsafe CRS math, generated EPSG table, ellipsoid/geodesic math, Helmert datum shifts, Web Mercator/UTM/Albers/LCC/LAEA/Polar/Oblique/Geostationary/Sinusoidal projections, RPC projection engine, and reprojection plans. Uses `pure-proj` for the CRS engine and owns tile reprojection plans and zoom estimates.
 - **`crates/cogzilla-tms`**: Zero-unsafe OGC Tile Matrix Set (all 13 `morecantile` TMS definitions), `GeoBox`, and UTM grid math.
-- **`crates/cogzilla-parquet`**: Minimal pure-Rust ranged Apache Parquet reader for Kerchunk Parquet virtual Zarr stores, STAC-GeoParquet catalogs, and GeoParquet zone tables.
+- **`parqour`** (external crate, `git = moradology/parqour`): Minimal pure-Rust ranged Apache Parquet reader for Kerchunk Parquet virtual Zarr stores, STAC-GeoParquet catalogs, and GeoParquet zone tables.
 - **`crates/cogzilla-pmtiles`**: Pure-Rust, IO-free PMTiles v3 header/directory parser, Hilbert curve mapper, and writer.
 
 ### Layer 2 — Compute, Zarr & zonal engines (IO-free)
-- **`crates/cogzilla-kernel`**: Fused SIMD (NEON / AVX2) raster resampling (all 15 GDAL methods including widened downsampling kernels), rescaling, band-math bytecode VM, all 211 `rio-tiler` colormaps, terrain algorithms, PNG/JPEG/WebP/`.npy`/raw float image encoders, and `vector` extraction (`contours`, `isobands`, `polygonize`, `mvt`). Has no `cogzilla-tiff` dependency.
+- **`crates/cogzilla-kernel`**: Fused SIMD (NEON / AVX2) raster resampling (all 15 GDAL methods including widened downsampling kernels), rescaling, band-math bytecode VM, all 211 `rio-tiler` colormaps, terrain algorithms, PNG/JPEG/WebP/`.npy`/raw float image encoders, and `vector` extraction (`contours`, `isobands`, `polygonize`, `mvt`). Integrates `rastermath` expressions, `cmaps` palettes, `pnjet` PNG encoding and optional `isoline` vector extraction.
 - **`crates/cogzilla-gpu`**: Optional `wgpu` (Metal/Vulkan) GPU compute backend — continuous micro-batching (`GpuCoalescer`), VRAM slab caches, fused terrain/expression/colormap/mosaic pipelines, GPU JPEG DCT, and single-submit band/weighted-zonal statistics reducers.
-- **`crates/cogzilla-zarr`**: Pure-Rust Zarr v2 and v3 array metadata, chunk addressing, codec pipelines (Blosc, Zstd, LZ4, gzip, scientific filters, `pcodec`, v3 sharding), regular/rectilinear/curvilinear georeferencing, CF time decoding, and Icechunk/Kerchunk virtual stores (see [zarr-integration.md](zarr-integration.md)).
-- **`crates/cogzilla-zonal`**: Exact analytical scanline coverage-weighted and WGS84 ellipsoidal area-weighted zonal statistics, band statistics, histograms, `GeoBox` vector rasterization, and the pure `ZoneFeature`/`ZoneGeometry` value types. It is IO-free L2 compute (depends only on `cogzilla-kernel`, `cogzilla-proj`, `cogzilla-raster`, `cogzilla-rt`); callers describe raster grids with `GridDesc`.
+- **`crates/cogzilla-zarr`**: Pure-Rust Zarr v2 and v3 array metadata, chunk addressing, codec pipelines (Blosc, Zstd, LZ4, gzip, scientific filters, `pcodec`, v3 sharding), regular/rectilinear/curvilinear georeferencing, CF time decoding, and Icechunk/Kerchunk virtual stores. Uses `blosc-decode` for Blosc and `zarr-virtual` for reference resolution (see [zarr-integration.md](zarr-integration.md)).
+- **`crates/cogzilla-zonal`**: Exact analytical scanline coverage-weighted and WGS84 ellipsoidal area-weighted zonal statistics, band statistics, histograms, `GeoBox` vector rasterization, and the pure `ZoneFeature`/`ZoneGeometry` value types. Callers describe raster grids with `GridDesc`. The adapters pass coverage, reduction and burn operations to `exactcover`.
 
 ### Layer 3 — Storage & spatial catalogs
 - **`crates/cogzilla-io`**: Async range-read storage backends (`mmap` local files, HTTP/HTTPS, S3 SigV4, GCS OAuth2/HMAC, Azure SharedKey/SAS/Managed Identity), range coalescing, throttle-only AIMD upstream limiter, SSRF allowlist (`COGZILLA_ALLOWED_URL_PREFIXES`), and the RAM/disk block caches (`SingleflightBlockCache`, `RawBlockCache`, `DiskBlockCache`). Also provides `FetchByteStore` on `wasm32`.
@@ -64,7 +63,7 @@ flowchart TD
 - **`crates/cogzilla-pgstac`**: Pure async PostgreSQL/pgSTAC client (`deadpool-postgres` + `tokio-postgres-rustls`) for querying pgSTAC catalogs, lean item lookup, CQL2 filter conversion, and TTL caches. All HTTP request/response shaping lives in `cogzilla-api`.
 
 ### Layer 4 — Core tiling & dataset facade
-- **`crates/cogzilla-tiler`**: The single top-level facade for all frontends (`cogzilla-api`, `cogzilla-py`, and `cogzilla-wasm` have zero direct lower-crate dependencies; `cogzilla-ml` takes explicit L1 `cogzilla-parquet` and `cogzilla-tiff` edges for manifest/stitch writing). Houses modular `DatasetReader` implementations, overview planning, tile/bbox/preview/feature rendering, multi-COG & mosaic compositing, RPC orthorectification, vector contour/isoband/polygonize extraction, 35-algorithm registry, auto-rescale sketching, Zarr/PMTiles orchestration, GPU/CPU dispatch, and zonal statistics. Optional format features (`zarr`, `pmtiles`, `stac`, `mosaic`, `parquet`) plus `native` and `gpu` let consumers compile minimal native or `wasm32` (`default-features = false`) builds.
+- **`crates/cogzilla-tiler`**: The single top-level facade for all frontends (`cogzilla-api`, `cogzilla-py`, and `cogzilla-wasm` have zero direct lower-crate dependencies; `cogzilla-ml` uses `parqour` for reads, Apache `parquet` for manifest writes and `cogzilla-tiff` for stitched output). Houses modular `DatasetReader` implementations, overview planning, tile/bbox/preview/feature rendering, multi-COG & mosaic compositing, RPC orthorectification, vector contour/isoband/polygonize extraction, 35-algorithm registry, auto-rescale sketching, Zarr/PMTiles orchestration, GPU/CPU dispatch, and zonal statistics. Optional format features (`zarr`, `pmtiles`, `stac`, `mosaic`, `parquet`) plus `native` and `gpu` let consumers compile minimal native or `wasm32` (`default-features = false`) builds.
 
 ### Layer 5 — Frontends & runtimes
 - **`crates/cogzilla-api`**: Embeddable TiTiler-compatible HTTP API library (`Api`, `TileEngine`, router, `TileCache`, AIMD HTTP admission control, OpenAPI schema, landing page, and pgSTAC HTTP routes). Supports direct `hyper` dispatch via `Api::handle` and an optional `tower` feature (`tower_service::Service`) for mounting inside `axum` or `tower` services. Default features: `["gpu", "pgstac"]`.
@@ -77,6 +76,21 @@ flowchart TD
 ### Benchmarks
 - **`benches/cogmark`**: End-to-end tile rendering and HTTP serving benchmark harness (`BM-01`–`BM-11`) and GDAL parity checks.
 
+## Migrating from the 0.15 workspace
+
+The extraction changes public Rust imports. Treat incompatible imports and type changes as a minor-version migration during 0.x development. The existing 0.15.0 archives remain unchanged. Until the independent packages are published, use the source revisions in the workspace lockfile for local testing.
+
+| Previous API | Replacement | Consumer change |
+| --- | --- | --- |
+| `cogzilla_lz4::decompress_into` | `blosc_decode::lz4::decompress_into` | Use the `blosc-decode` package with default features disabled for raw LZ4 blocks. Keep the destination buffer and handle its new error type. |
+| `cogzilla_parquet` | `parqour` | Select the compression features used by the files. Use `ParquetFile::from_slice`, `decode_slice` and `take_required` for in-memory reads. Ranged consumers supply a memory pool and cancellation policy. |
+| `ExprProgram` and `ExprStage` | `Program`, `PointwiseProgram` and `SpatialProgram` | Use `PointwiseProgram::compile("b1 + b2")` for scalar or row evaluation. Handle `CompileError` and pass a reusable `&mut expr_vm::RowScratch` between the input and output of `eval_row`. |
+| Parquet writer and fixtures | Apache `parquet` for production writes | The ML manifest writer demonstrates the production path. Catalog fixture builders are test helpers. |
+| `vector::march_contours` and `march_isobands` | `NodeGrid::contours` and `isobands` | Choose pixel centers or vertices explicitly when constructing the grid. |
+| `vector::polygonize_grid` and `encode_mvt_tile` | `CellGrid::polygonize` and `mvt::encode_tile` | Construct the grid or MVT layers first and propagate errors. |
+
+Consumers can keep importing shared spatial types, expression instructions and statistics through Cogzilla. A new version of a re-exported type can break downstream builds if the application also depends directly on a different version of the library. Run the [independent consumer](engineering/runbooks/local-testing-and-fixtures.md) when changing these pins. A rastermath wire version change also requires reviewing shader dispatch, operand encoding and CPU/GPU parity.
+
 ## Automated CI boundary checks
 
 Crate layering and API hygiene are enforced automatically in CI:
@@ -84,7 +98,7 @@ Crate layering and API hygiene are enforced automatically in CI:
 - **Dependency allow-list & ratchets ([`scripts/check_crate_boundaries.py`](../scripts/check_crate_boundaries.py) + [`scripts/crate_boundaries.json`](../scripts/crate_boundaries.json))**:
   - **`allowed_edges`**: validates every workspace-internal normal dependency from `cargo metadata` against an explicit allow-list. Removing an edge is always allowed; adding a new edge fails CI until explicitly reviewed and added to `crate_boundaries.json`.
   - **Architectural ratchets** (counts may only stay equal or decrease):
-    - `frontend_direct_lower_crate_deps` (`0`): ensures frontends never add unapproved direct dependencies on lower crates outside `cogzilla-tiler`, `cogzilla-api`, optional `cogzilla-pgstac`, and `cogzilla-ml`'s explicit L1 format-writer edges (`cogzilla-parquet`, `cogzilla-tiff`).
+    - `frontend_direct_lower_crate_deps` (`0`): ensures frontends never add unapproved direct dependencies on lower crates outside `cogzilla-tiler`, `cogzilla-api`, optional `cogzilla-pgstac`, and `cogzilla-ml`'s explicit `cogzilla-tiff` edge. External dependencies are outside this workspace ratchet.
     - `url_vocab_in_lib_signatures` (`0`): blocks HTTP/URL routing parameters (`host: &str`, `raw_query`, `segs: &[&str]`, `forwarded_prefix`) from leaking into core library crates.
     - `cogstore_in_non_io_signatures`: bounds non-test public signatures outside `cogzilla-io` that reference `CogStore` directly rather than generic `ByteStore` abstractions.
 - **Visibility hygiene**: `#![warn(unreachable_pub)]` is enabled across all 17 library crates to prevent internal helpers from leaking into public crate surfaces.
@@ -113,30 +127,9 @@ Under mixed map traffic (thousands of `256²`/`512²` interactive tiles per seco
 
 ## Regenerating the EPSG tables
 
-`crates/cogzilla-proj` embeds two offline-generated EPSG lookup tables and their PROJ verification fixtures:
+[pure-proj](https://github.com/moradology/pure-proj) owns the generator, the core and extended Rust tables, and their PROJ reference CSVs. Update the pinned pyproj environment there and follow its Oracle workflow. Review the printed `SHIFTED_GCS` list against `pure-proj/src/geotiff.rs` before updating the dependency.
 
-- Core WGS84-equivalent table: `crates/cogzilla-proj/src/epsg_table.rs` + `crates/cogzilla-proj/tests/data/epsg_reference.csv`
-- Extended Helmert-shifted table: `crates/cogzilla-proj/src/epsg_extended_table.rs` + `crates/cogzilla-proj/tests/data/extended_epsg_reference.csv`
-
-Both are generated by [`benches/gen_epsg_table.py`](../benches/gen_epsg_table.py) using the pinned `pyproj` wheel in [`benches/requirements-epsg.txt`](../benches/requirements-epsg.txt) (which bundles the exact PROJ version and EPSG `proj.db` recorded in the generated file headers).
-
-### Reproducing the committed tables
-
-```bash
-uv venv --python 3.12 benches/.venv
-uv pip install --python benches/.venv/bin/python -r benches/requirements-epsg.txt
-benches/.venv/bin/python benches/gen_epsg_table.py
-```
-
-Running this against the pinned wheel must produce zero `git diff`. [`.github/workflows/epsg-table-check.yml`](../.github/workflows/epsg-table-check.yml) enforces this automatically on a weekly schedule, on manual dispatch, and on any pull request carrying the `check-epsg-table` label.
-
-### Bumping PROJ / EPSG versions
-
-1. Update the pinned `pyproj==...` version (and the PROJ / EPSG / `proj.db` hash comment) in [`benches/requirements-epsg.txt`](../benches/requirements-epsg.txt).
-2. Reinstall `benches/.venv` from `benches/requirements-epsg.txt` and run `benches/.venv/bin/python benches/gen_epsg_table.py`.
-3. Review the diffs in `epsg_table.rs`, `epsg_extended_table.rs`, and both reference CSVs. If `EXTENDED_GCS_TABLE` changed, sync `cogzilla_raster::georef::SHIFTED_GCS` with the `SHIFTED_GCS:` list printed by the generator.
-4. Update the expected PROJ/EPSG version header and entry/method counts in `extended_table_registry_counts_and_method_coverage` (`crates/cogzilla-proj/src/epsg_extended.rs`).
-5. Run `cargo test -p cogzilla-proj` (which checks every core entry to 1 mm and every extended entry directionally to 1 cm) and apply the `check-epsg-table` label on the PR to confirm CI reproduces the tables bit-for-bit.
+The [EPSG check](../.github/workflows/epsg-table-check.yml) runs the locked dependency's table tests and Cogzilla projection tests weekly, on manual dispatch and on PRs labeled `check-epsg-table`. For end-to-end checks use [the projection oracle](engineering/runbooks/benchmarks-and-oracles.md).
 
 ## Related documentation
 

@@ -442,6 +442,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "blosc-decode"
+version = "0.1.0"
+source = "git+https://github.com/moradology/blosc-decode?rev=86eef47a172ae6d7da7d82faed42d5bdc1a47566#86eef47a172ae6d7da7d82faed42d5bdc1a47566"
+
+[[package]]
 name = "borsh"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -642,6 +647,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "cmaps"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#e4df83fcc7b0c216f60c65b87b96cf3842fe32c3"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -655,6 +668,15 @@ checksum = "3538270d33cc669650c4b093848450d380def10c331d38c768e34cac80576e6e"
 dependencies = [
  "termcolor",
  "unicode-width",
+]
+
+[[package]]
+name = "cog-header"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/cog-header.git?branch=main#b5743253cf56a12edd180dbdd6e5c81462c471e0"
+dependencies = [
+ "libm",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -699,7 +721,6 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-io",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-pgstac",
  "cogzilla-pmtiles",
  "cogzilla-proj",
@@ -715,6 +736,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "libdeflater",
+ "parqour",
  "serde",
  "serde_json",
  "tempfile",
@@ -731,14 +753,16 @@ version = "0.15.0"
 dependencies = [
  "ahash",
  "bytes",
+ "cogzilla-catalog",
  "cogzilla-codec",
  "cogzilla-io",
- "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
  "cogzilla-zonal",
+ "exactcover",
  "futures-util",
+ "parqour",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -752,17 +776,21 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
  "crc32fast",
+ "deltiff",
  "flate2",
  "image-webp",
  "jxl-oxide",
  "jxl-render",
+ "jxlite",
  "lerc-core",
  "lerc-reader",
  "libdeflater",
  "libwebp-sys",
+ "pnjet",
  "proptest",
  "ruzstd",
  "thiserror 2.0.21",
+ "tifflzw",
  "zstd-sys",
  "zune-jpeg",
 ]
@@ -804,6 +832,7 @@ dependencies = [
  "hyper",
  "js-sys",
  "parking_lot",
+ "parqour",
  "quick-xml",
  "reqwest",
  "ring",
@@ -823,16 +852,18 @@ name = "cogzilla-kernel"
 version = "0.15.0"
 dependencies = [
  "bytes",
+ "cmaps",
  "cogzilla-codec",
  "cogzilla-proj",
  "cogzilla-raster",
- "crc32fast",
  "flate2",
  "image-webp",
+ "isoline",
  "jpeg-encoder",
- "libdeflater",
  "libwebp-sys",
  "mozjpeg",
+ "pnjet",
+ "rastermath",
  "ravif",
  "serde_json",
  "sha2 0.10.9",
@@ -853,40 +884,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "cogzilla-lz4"
-version = "0.15.0"
-dependencies = [
- "lz4_flex",
-]
-
-[[package]]
 name = "cogzilla-ml"
 version = "0.15.0"
 dependencies = [
  "bytes",
  "clap",
- "cogzilla-parquet",
+ "cogzilla-catalog",
  "cogzilla-tiff",
  "cogzilla-tiler",
  "futures-util",
+ "parqour",
+ "parquet",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "cogzilla-parquet"
-version = "0.15.0"
-dependencies = [
- "cogzilla-codec",
- "cogzilla-raster",
- "cogzilla-rt",
- "serde_json",
- "snap",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -928,8 +942,7 @@ version = "0.15.0"
 dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
- "serde_json",
- "thiserror 2.0.21",
+ "pure-proj",
 ]
 
 [[package]]
@@ -955,6 +968,7 @@ dependencies = [
 name = "cogzilla-raster"
 version = "0.15.0"
 dependencies = [
+ "pure-proj",
  "serde_json",
 ]
 
@@ -973,7 +987,6 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-io",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-pgstac",
  "cogzilla-pmtiles",
  "cogzilla-proj",
@@ -989,6 +1002,7 @@ dependencies = [
  "insta",
  "libdeflater",
  "mimalloc",
+ "parqour",
  "reqwest",
  "serde_json",
  "tokio",
@@ -1003,6 +1017,7 @@ name = "cogzilla-tiff"
 version = "0.15.0"
 dependencies = [
  "bytes",
+ "cog-header",
  "cogzilla-codec",
  "cogzilla-raster",
  "cogzilla-tiff",
@@ -1020,7 +1035,6 @@ dependencies = [
  "cogzilla-gpu",
  "cogzilla-io",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-pmtiles",
  "cogzilla-proj",
  "cogzilla-raster",
@@ -1032,6 +1046,8 @@ dependencies = [
  "dashmap",
  "futures-util",
  "half",
+ "parqour",
+ "rastermath",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
@@ -1074,9 +1090,10 @@ name = "cogzilla-zarr"
 version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
+ "blosc-decode",
+ "bytes",
  "cogzilla-codec",
  "cogzilla-kernel",
- "cogzilla-lz4",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
@@ -1092,6 +1109,7 @@ dependencies = [
  "tokio",
  "tracing",
  "twox-hash",
+ "zarr-virtual",
 ]
 
 [[package]]
@@ -1102,8 +1120,8 @@ dependencies = [
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
+ "exactcover",
  "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1300,6 +1318,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "deltiff"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/deltiff.git?branch=main#545b9e3afb1ae3e304df5457c778ce399a12300f"
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1437,6 +1460,17 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "exactcover"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/exactcover.git?branch=main#f7380a7b4d7ca5a123794b8599e42343044514cb"
+dependencies = [
+ "isoline",
+ "pure-proj",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2151,6 +2185,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
+name = "isoline"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#4bf565b245401cccae12ecaa34d759d853b5b70a"
+
+[[package]]
 name = "itertools"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2395,6 +2434,11 @@ dependencies = [
  "jxl-threadpool",
  "tracing",
 ]
+
+[[package]]
+name = "jxlite"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/jxlite.git?branch=main#d1f6551f37ea22654e95da3f82441d448e3827c1"
 
 [[package]]
 name = "khronos-egl"
@@ -3042,6 +3086,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "parqour"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/parqour.git?branch=main#a8a0b27d57cab1fff2011f3c031d5f057c3b03ad"
+dependencies = [
+ "blosc-decode",
+ "brotli",
+ "serde_json",
+ "snap",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "parquet"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6701f0dd63f5ee23a0f1f2865ff76825c301759d6ab649e3e5686cc32d066957"
+dependencies = [
+ "ahash",
+ "bytes",
+ "chrono",
+ "half",
+ "hashbrown 0.17.2",
+ "num-bigint 0.5.1",
+ "num-integer",
+ "num-traits",
+ "seq-macro",
+ "twox-hash",
+ "zstd",
+]
+
+[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3115,6 +3190,17 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "pnjet"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/pnjet.git?branch=main#a7527f0683b663ba0ca4e64384ec31b50a4bbda4"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "flate2",
+ "libdeflater",
+]
 
 [[package]]
 name = "pollster"
@@ -3253,6 +3339,15 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
+]
+
+[[package]]
+name = "pure-proj"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?branch=main#086bcd477b215164af78d3470fd7ba1afc90fe6f"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3500,6 +3595,11 @@ name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
+
+[[package]]
+name = "rastermath"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/rastermath.git?branch=main#00fbd9cf3ec54e68f10347ff8bd82e6205cce5b4"
 
 [[package]]
 name = "rav1e"
@@ -3775,6 +3875,12 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+
+[[package]]
+name = "seq-macro"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
@@ -4172,6 +4278,11 @@ checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
 ]
+
+[[package]]
+name = "tifflzw"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/tifflzw.git?branch=main#9334cad7b26ea698bcf0cfb1a850315f5b1ff2b9"
 
 [[package]]
 name = "time"
@@ -5242,6 +5353,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zarr-virtual"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/zarr-virtual.git?branch=main#1ab846bc27dae603be6b9ad8024643f46e3f4969"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "ruzstd",
+ "serde_json",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.64"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5348,10 +5471,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
-name = "zstd-sys"
-version = "2.1.3+zstd.1.5.7"
+name = "zstd"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f729a06d0257428fd9d997ac8db7e1407bd0262ab016b085b36bc52957c0052d"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "8.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

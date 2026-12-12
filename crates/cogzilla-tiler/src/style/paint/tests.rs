@@ -71,7 +71,7 @@ fn grey_without_a_colour_map_is_the_byte_itself() {
     // And what the kernel's grey table holds, which draws the same band on its own road.
     let table = ColormapName::Grayscale.lut();
     for level in 0..256 {
-        assert_eq!(usize::from(table.rgb[level][0]), level);
+        assert_eq!(usize::from(table.rgb()[level][0]), level);
         assert_eq!(rgba[level * 4], level as u8);
     }
 }
@@ -81,7 +81,7 @@ fn one_band_goes_through_the_colour_map_and_is_opaque_where_it_has_a_value() {
     let viridis = Paint::Gray { min: 0.0, max: 255.0, colormap: ColormapName::Viridis };
     let table = ColormapName::Viridis.lut();
     let rgba = viridis.rgba(&one(&[0.0, f32::NAN, 64.0, 300.0, f32::INFINITY, f32::NEG_INFINITY]), 6);
-    let colour = |level: usize| [table.rgb[level][0], table.rgb[level][1], table.rgb[level][2], 255];
+    let colour = |level: usize| [table.rgb()[level][0], table.rgb()[level][1], table.rgb()[level][2], 255];
     assert_eq!(rgba[..4], colour(0));
     assert_eq!(rgba[4..8], [0, 0, 0, 0]);
     assert_eq!(rgba[8..12], colour(64));
@@ -124,7 +124,7 @@ fn a_colour_formula_works_on_the_byte_before_the_colour_map() {
     let through = usize::from(levels[64]);
     assert_eq!(
         viridis.rgba_through(&values, 2, &levels),
-        [table.rgb[through][0], table.rgb[through][1], table.rgb[through][2], 255, 0, 0, 0, 0]
+        [table.rgb()[through][0], table.rgb()[through][1], table.rgb()[through][2], 255, 0, 0, 0, 0]
     );
     // Without a colour map what the formula leaves is the grey.
     let grey = Paint::Gray { min: 0.0, max: 255.0, colormap: ColormapName::Grayscale };
@@ -201,7 +201,7 @@ fn plainly(paint: &Paint, selected: &Selected, pixels: usize) -> Vec<u8> {
                 if !v.is_nan() {
                     let level = rescale_byte(*v, min, max);
                     match lut {
-                        Some(lut) => px[..3].copy_from_slice(&lut.rgb[usize::from(level)]),
+                        Some(lut) => px[..3].copy_from_slice(&lut.rgb()[usize::from(level)]),
                         None => px[..3].fill(level),
                     }
                     px[3] = 255;

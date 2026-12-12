@@ -112,7 +112,7 @@ pub async fn compute_cog_viewshed<S: CogBlockStore>(
     let cell = viewshed_cell_size(req.radius_m, req.width, req.height);
     let (ex, ey) = (cell * w as f64 / 2.0, cell * h as f64 / 2.0);
     let laea = LambertAzimuthalEqualArea::new(Ellipsoid::WGS84, req.lat, req.lon, 0.0, 0.0);
-    let crs = CrsModel::Laea(laea);
+    let crs = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::Laea(laea));
     let dem = sample_cog_scalar_grid_with_ortho(
         tiler,
         cogs,
@@ -197,7 +197,7 @@ fn encode_wgs84_tif(
     use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, try_write_geotiff};
     let (w, h) = (req.width as usize, req.height as usize);
     let bbox = crs
-        .wgs84_bounds_of_bbox([-ex, -ey, ex, ey])
+        .transformer_to(&cogzilla_proj::CrsModel::WGS84).bounds(cogzilla_proj::Bounds::from_array([-ex, -ey, ex, ey])).ok().map(cogzilla_proj::Bounds::to_array)
         .ok_or_else(|| TilerError::BadRequest("viewshed extent has no WGS84 bounds".into()))?;
     let (dlon, dlat) = ((bbox[2] - bbox[0]) / w as f64, (bbox[3] - bbox[1]) / h as f64);
     let mut out = Vec::with_capacity(w * h);

@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 
 use cogzilla_catalog::catalog::CatalogScene;
 use cogzilla_kernel::pixel_selection::Selection;
-use cogzilla_kernel::point_expr::Program;
-use cogzilla_proj::mercator::lonlat_deg_to_mercator;
-use cogzilla_proj::{CrsModel, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
+use cogzilla_kernel::point_expr::NumexprProgram as Program;
+use cogzilla_proj::lonlat_deg_to_mercator;
+use cogzilla_proj::{CrsModel, CrsZoomExt, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
 use cogzilla_raster::Affine2D;
 use cogzilla_tms::{TileMatrixDef, TmsDef};
 use cogzilla_zonal::PolygonMask;
@@ -54,7 +54,7 @@ pub fn bbox_3857_to_wgs84_polygon(bbox: [f64; 4]) -> Value {
 
 /// The Web Mercator tile's outline in WGS84 as a GeoJSON polygon.
 pub fn tile_polygon_wgs84(tile: TileCoord) -> Value {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     bbox_3857_to_wgs84_polygon([min_x, min_y, max_x, max_y])
 }
 
@@ -69,7 +69,7 @@ pub fn tms_tile_polygon_wgs84(
     let wgs84 = if tms_def.epsg == 4326 {
         bbox
     } else {
-        tms_def.crs_model().ok()?.wgs84_bounds_of_bbox(bbox)?
+        tms_def.crs_model().ok()?.transformer_to(&cogzilla_proj::CrsModel::WGS84).bounds(cogzilla_proj::Bounds::from_array(bbox)).ok().map(cogzilla_proj::Bounds::to_array)?
     };
     Some(wgs84_bbox_polygon(clamp_wgs84_bbox(wgs84)))
 }
@@ -129,7 +129,7 @@ pub fn grid_extent_wgs84_mercator(
         ))
     };
     let wgs84 = span(&lonlat).unwrap_or([-180.0, -90.0, 180.0, 90.0]);
-    let merc_pts: Vec<(f64, f64)> = if matches!(crs, CrsModel::Epsg3857) {
+    let merc_pts: Vec<(f64, f64)> = if *crs == CrsModel::WEB_MERCATOR {
         edge_pts.to_vec()
     } else {
         lonlat.iter().map(|&(lon, lat)| lonlat_deg_to_mercator(lon, lat)).collect()
@@ -159,18 +159,18 @@ pub fn rings_on_grid(
         (bounds[2] - bounds[0]) / width as f64,
         (bounds[3] - bounds[1]) / height as f64,
     );
-    let on_grid = |&(lon, lat): &(f64, f64)| {
+    let on_grid = |&[lon, lat]: &[f64; 2]| {
         let (across, up) = if mercator { lonlat_deg_to_mercator(lon, lat) } else { (lon, lat) };
         ((across - bounds[0]) / dx, (bounds[3] - up) / dy)
     };
     GridShape {
         polygons: mask
-            .polygons
+            .polygons()
             .iter()
             .map(|p| p.iter().map(|r| r.iter().map(on_grid).collect()).collect())
             .collect(),
-        lines: mask.lines.iter().map(|l| l.iter().map(on_grid).collect()).collect(),
-        points: mask.points.iter().map(on_grid).collect(),
+        lines: mask.lines().iter().map(|l| l.iter().map(on_grid).collect()).collect(),
+        points: mask.points().iter().map(on_grid).collect(),
     }
 }
 
@@ -296,7 +296,7 @@ pub fn wants_planes_mosaic(
 
 /// Whether planes band math can parse every expression of the request.
 pub fn planes_read_all_exprs(expr_raw: Option<&String>, assets: &[AssetSpec]) -> bool {
-    let reads = |e: &String| Program::parse(e, usize::from(u16::MAX)).is_ok_and(|p| p.plain());
+    let reads = |e: &String| Program::parse(e, usize::from(u16::MAX)).is_ok_and(|p| p.arithmetic_only());
     expr_raw.is_none_or(reads) && assets.iter().all(|a| a.expression.as_ref().is_none_or(reads))
 }
 
@@ -512,7 +512,7 @@ pub fn resolve_item_bbox_placed(
         None => Some(default),
         Some(s) => parse_crs(s),
     };
-    let (given_crs, given_epsg) = parse_sys(coord_crs_raw, (CrsModel::Geographic, 4326))?;
+    let (given_crs, given_epsg) = parse_sys(coord_crs_raw, (CrsModel::WGS84, 4326))?;
     let (drawn_crs, drawn_epsg) = parse_sys(dst_crs_raw, (given_crs.clone(), given_epsg))?;
     let bounds = if given_epsg == drawn_epsg {
         bbox
