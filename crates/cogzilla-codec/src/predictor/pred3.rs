@@ -33,6 +33,28 @@ pub fn reconstruct_predictor3(
     let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 4)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
 
+    // The common single-band path needs only the returned Vec and pixel storage.
+    if bands_in_tile == 1 && pixels > 0 {
+        let layout =
+            deltiff::Layout::new(tile_w as usize, tile_h as usize, 1).map_err(map_deltiff_err)?;
+        let mut slab = AlignedF32Slab::new_uninit(pixels);
+        let mut stats = [deltiff::F32Stats::EMPTY];
+        deltiff::stats::decode_f32_predictor3_to_planar_with_stats(
+            raw,
+            layout,
+            finite_nodata,
+            &mut [slab.as_mut_slice()],
+            &mut stats,
+        )
+        .map_err(map_deltiff_err)?;
+        return Ok(vec![DecodedBand {
+            data: BandData::F32(slab),
+            width: tile_w,
+            height: tile_h,
+            stats: finalize_deltiff_stats(stats[0]),
+        }]);
+    }
+
     let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
         .map(|_| AlignedF32Slab::new_uninit(pixels))
         .collect();
