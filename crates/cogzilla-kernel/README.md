@@ -8,10 +8,10 @@ Serves as Cogzilla's format-agnostic CPU render core: anything that produces dec
 
 - **In-memory array rendering & numeric encoding**: `render_f32_array`, `render_f32_array_to_size`, `encode_f32_array`, `ArrayEncoding` (`RawF32`, `RawF64`, `NpyF32`, `NpyF64`).
 - **Tile renderers over `BandSource`**: `render_single_band`, `render_rgb_bands`, `render_sar_rgb`, `render_lupton_rgb`.
-- **Band-math expression VM & spectral indices**: `ExprProgram`, `ExprStage`, `SpatialOp`, `render_expr_vm`, `point_expr`, `SpectralExpr`, `render_bandmath` (`render_bandmath1`..`render_bandmath4`).
+- **Band-math expression VM & spectral indices**: `Program`, `PointwiseProgram`, `SpatialProgram`, `SpatialOp`, `render_expr_vm`, `point_expr`, `SpectralExpr`, `render_bandmath` (`render_bandmath1`..`render_bandmath4`).
 - **DEM terrain, horizons & SAR filters**: `render_terrain_tile`, `render_dem_algorithm`, `eval_horizon_plane`, `eval_shaded_relief_horizon_plane`, `render_speckle_tile`, `render_complex_tile`, `render_complex_coherence_tile`.
 - **Styling, colormaps & output formats**: `SingleBandStyle`, `RgbStyle`, `ResampleMode`, `OutputFormat`, `ColormapName`, `ColormapLut`, `CustomColormap`, `ColorFormula`, `pixel_selection::Selection`.
-- **Raster-to-vector & MVT encoding**: `vector::march_contours`, `vector::march_isobands`, `vector::polygonize_grid`, `vector::encode_mvt_tile`.
+- **Raster-to-vector & MVT encoding**: `vector::NodeGrid::contours`, `vector::NodeGrid::isobands`, `vector::CellGrid::polygonize`, `vector::mvt::encode_tile`.
 
 ## Installation
 

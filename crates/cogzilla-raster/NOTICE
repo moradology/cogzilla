@@ -38,13 +38,13 @@ including:
     (BSD-3-Clause License, Development Seed and rio-tiler contributors)
 
 -------------------------------------------------------------------------------
-2. Embedded EPSG Geodetic Parameters (`crates/cogzilla-proj/src/epsg_table.rs`)
+2. Embedded EPSG Geodetic Parameters (`pure-proj/src/epsg_table.rs`)
 -------------------------------------------------------------------------------
 
 The projected and geographic CRS parameter tables in
-`crates/cogzilla-proj/src/epsg_table.rs` (and the reference test points in
-`crates/cogzilla-proj/tests/data/epsg_reference.csv`) are extracted from PROJ
-9.8.1's EPSG database by `benches/gen_epsg_table.py`.
+`pure-proj/src/epsg_table.rs` (and the reference test points in
+`pure-proj/tests/data/epsg_reference.csv`) are extracted from PROJ
+9.8.1's EPSG database by `pure-proj/scripts/gen_epsg_table.py`.
 
   EPSG Geodetic Parameter Dataset (IOGP)
   This software incorporates data derived from the EPSG Geodetic Parameter

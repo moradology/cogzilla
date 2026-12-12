@@ -713,3 +713,14 @@ async fn open_partitions_bounded_preserves_order_above_concurrency_limit() {
         );
     }
 }
+
+#[test]
+fn geographic_pruning_corrects_only_world_edge_roundoff() {
+    let outside = 180.0_f64.next_up();
+    for sign in [-1.0, 1.0] {
+        assert_eq!(world_edge_longitude(sign * outside), sign * 180.0);
+        for lon in [180.0_f64.next_down(), outside.next_up(), 181.0, 360.0] {
+            assert_eq!(world_edge_longitude(sign * lon), sign * lon);
+        }
+    }
+}

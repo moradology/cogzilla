@@ -130,7 +130,7 @@ def main() -> int:
 
         st_wkt, body_wkt, _ = req_raw(f"{base}/zarr/info?url={u('crs_spatial_ref_wkt.zarr')}")
         require(
-            st_wkt == 200 and json.loads(body_wkt)["crs"] == "EPSG:3857",
+            st_wkt == 200 and json.loads(body_wkt)["crs"] == "http://www.opengis.net/def/crs/EPSG/0/3857",
             f"unexpected spatial_ref WKT response: status={st_wkt} body={body_wkt!r}",
         )
 

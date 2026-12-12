@@ -459,6 +459,13 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
                 }
             }
         }
+        TilerError::Proj(cogzilla_tiler::CrsError::GeoKey(key)) => json_error_full_resp(
+            HttpErrorClass::ClientFault.status(),
+            &format!(
+                "unsupported CRS in GeoTIFF: {} (GeoKeys: projected={:?}, geographic={:?}, coord_trans={:?})",
+                key.reason, key.projected, key.geographic, key.coord_trans
+            ),
+        ),
         TilerError::Proj(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
         TilerError::Tms(e @ cogzilla_tiler::TmsError::UnknownTileMatrixSet(_)) => {
             json_error_full_resp(HttpErrorClass::NotFound.status(), &e.to_string())

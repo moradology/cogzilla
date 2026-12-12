@@ -3,10 +3,13 @@ title: Longitude domain wrapping and half-cell antimeridian clamping
 kind: invariant
 crates:
   - cogzilla-proj
+  - cogzilla-catalog
 paths:
+  - crates/cogzilla-catalog/src/geoparquet/query.rs
   - crates/cogzilla-proj/src/lib.rs
 enforced_by:
-  - unenforced
+  - crates/cogzilla-catalog/src/geoparquet/query/tests.rs::geographic_pruning_corrects_only_world_edge_roundoff
+  - crates/cogzilla-server/tests/mosaic_stac_suite/geoparquet_mosaic_e2e.rs::partitioned_mosaic_full_route_parity_multi_asset_and_cql2_e2e
 ---
 
 # Longitude domain wrapping and half-cell antimeridian clamping
@@ -19,6 +22,14 @@ Tile, bbox, point, Zarr, and statistics paths all rely on `LonDomain` (re-export
 2. **Forward and inverse derivations must agree:** `lon_domain` (from `pixel_to_crs`) and `lon_domain_from_crs_to_pixel` (from `crs_to_pixel`) must produce identical `LonDomain` values for the same raster.
 3. **Only geographic and rotated-pole CRSs have a longitude domain:** Projected CRSs must return `LonDomain::NONE`; wrapping projected meter coordinates by `360` is always invalid.
 4. **Wrap only out-of-range longitudes:** On `[0, 360]` or `[-360, 0]` rasters, coordinates already inside the native grid extent (for example `[min_lon, 0)` on a shifted grid) must stay in their native column without wrapping.
+
+## GeoParquet partition pruning
+
+Inverse Web Mercator can put a world-edge tile one representable step outside
+±180°. After validating a query, the catalog restores that endpoint before
+cache lookup and pruning. Preserve larger excursions so the reader can fall
+back to conservative selection. Keep partition and row group queries on the
+same bounds.
 
 ## Verify
 

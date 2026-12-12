@@ -143,7 +143,7 @@ tifflzw = { version = "0.1", git = "ssh://git@github.com/moradology/tifflzw.git"
 jxlite = { version = "0.1", git = "ssh://git@github.com/moradology/jxlite.git", branch = "main" }
 pnjet = { version = "0.1", git = "ssh://git@github.com/moradology/pnjet.git", branch = "main", default-features = false }
 pure-proj = { version = "0.1", git = "ssh://git@github.com/moradology/pure-proj.git", branch = "main" }
-exactcover = { version = "0.1", git = "ssh://git@github.com/moradology/exactcover.git", branch = "main" }
+exactcover = { version = "0.1", git = "ssh://git@github.com/moradology/exactcover.git", branch = "main", default-features = false }
 rastermath = { version = "0.1", git = "ssh://git@github.com/moradology/rastermath.git", branch = "main" }
 # Internal publishable workspace crates (lockstep version with [workspace.package]).
 # Crates with default features set `default-features = false` here so members can

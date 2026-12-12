@@ -544,6 +544,10 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             return Ok(Vec::new());
         }
 
+        let west = world_edge_longitude(west);
+        let east = world_edge_longitude(east);
+        let wgs84_bbox = [west, south, east, north];
+
         let eff_assets: Vec<String> = if q.assets.is_empty() {
             self.opts.assets.clone()
         } else {
@@ -1088,6 +1092,17 @@ async fn open_partitions_bounded<'a, S: ByteStore>(
     }
 
     Ok(results.into_iter().flatten().collect())
+}
+
+// Inverse Web Mercator can put a world-edge tile one ULP outside
+// [-180, 180]. Restore that endpoint before geographic pruning. Larger
+// excursions must stay unmodified so parqour treats them conservatively.
+fn world_edge_longitude(lon: f64) -> f64 {
+    if lon.abs() == 180.0_f64.next_up() {
+        180.0_f64.copysign(lon)
+    } else {
+        lon
+    }
 }
 
 fn partition_matches(
