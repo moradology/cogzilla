@@ -146,6 +146,9 @@ pub fn lonlat_to_dataset_crs(
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PolygonMask {
     inner: exactcover::PolygonMask,
+    // Straight edges in projected coordinates need not be straight in WGS84.
+    // Keep the original vertices for grids in the input projection.
+    planar: Option<std::sync::Arc<(CrsModel, exactcover::PolygonMask)>>,
     /// `[min_lon, min_lat, max_lon, max_lat]` of the mask (zero for an empty mask).
     pub bbox: [f64; 4],
     /// Raw `[min_x, min_y, max_x, max_y]` of the incoming coordinates in their source system,
@@ -193,7 +196,7 @@ impl PolygonMask {
     fn wrap(inner: exactcover::PolygonMask, raw: Option<[f64; 4]>) -> (Self, [f64; 4]) {
         let bbox = inner.bbox().unwrap_or([0.0; 4]);
         let raw_bbox = raw.unwrap_or(bbox);
-        (Self { inner, bbox, raw_bbox, coord_crs_projected: false }, bbox)
+        (Self { inner, planar: None, bbox, raw_bbox, coord_crs_projected: false }, bbox)
     }
 
     /// The engine mask.
@@ -234,7 +237,14 @@ impl PolygonMask {
     /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` in WGS84 degrees. Returns
     /// the mask and its bbox.
     pub fn from_geojson(val: &serde_json::Value) -> Result<(Self, [f64; 4]), ZonalError> {
-        Ok(Self::wrap(exactcover::PolygonMask::from_lonlat_geojson(val)?, None))
+        let inner = exactcover::PolygonMask::from_lonlat_geojson(val).map_err(|err| match err {
+            ZonalError::InvalidInput(message) if message.contains("outside WGS84") => {
+                let detail = message.split(';').next().unwrap_or(&message);
+                ZonalError::InvalidInput(format!("{detail}. For projected coordinates specify coord_crs or include a GeoJSON crs member"))
+            }
+            other => other,
+        })?;
+        Ok(Self::wrap(inner, None))
     }
 
     /// [`Self::from_geojson`] for coordinates mapped to WGS84 `(lon, lat)` by `to_lonlat`.
@@ -341,11 +351,14 @@ pub trait PolygonMaskCrsExt: Sized {
 fn finish_crs_mask(
     built: Result<(PolygonMask, [f64; 4]), ZonalError>,
     crs: Option<&CrsModel>,
+    planar: impl FnOnce() -> Result<exactcover::PolygonMask, ZonalError>,
 ) -> Result<(PolygonMask, [f64; 4]), ZonalError> {
-    built.map(|(mut mask, bbox)| {
-        mask.coord_crs_projected = crs.is_some_and(|c| !c.is_geographic());
-        (mask, bbox)
-    })
+    let (mut mask, bbox) = built?;
+    if let Some(source) = crs.filter(|c| !c.is_geographic()) {
+        mask.coord_crs_projected = true;
+        mask.planar = Some(std::sync::Arc::new((source.clone(), planar()?)));
+    }
+    Ok((mask, bbox))
 }
 
 impl PolygonMaskCrsExt for PolygonMask {
@@ -359,7 +372,7 @@ impl PolygonMaskCrsExt for PolygonMask {
             Some(crs) => Self::from_geojson_with(val, |x, y| Some(crs.to_lonlat_deg(x, y))),
             None => Self::from_geojson(val),
         };
-        finish_crs_mask(built, effective)
+        finish_crs_mask(built, effective, || exactcover::PolygonMask::from_planar_geojson(val))
     }
 
     fn from_zone_geometry_in_crs(
@@ -372,7 +385,7 @@ impl PolygonMaskCrsExt for PolygonMask {
             }
             None => Self::from_zone_geometry(geom),
         };
-        finish_crs_mask(built, effective_crs)
+        finish_crs_mask(built, effective_crs, || exactcover::PolygonMask::from_planar_geometry(geom))
     }
 
     fn bbox_in_crs(&self, dst_crs: &CrsModel) -> Option<[f64; 4]> {
@@ -519,7 +532,9 @@ pub fn project_mask_to_grid(
         None => {
             let ec = ec_grid(&grid.pixel_to_crs, grid.width, grid.height, is_geo)?;
             let is_wgs84_geo = crs.is_wgs84_degrees();
-            if is_geo && is_wgs84_geo {
+            if let Some((_, original)) = pm.planar.as_deref().filter(|(source, _)| same_crs(source, crs)) {
+                Ok(original.project(&ec))
+            } else if is_geo && is_wgs84_geo {
                 Ok(pm.project(&ec))
             } else {
                 Ok(pm.project_with(&ec, |lon, lat| {

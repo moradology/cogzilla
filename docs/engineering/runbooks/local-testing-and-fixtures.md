@@ -35,6 +35,16 @@ RUST_MIN_STACK=8388608 cargo test --workspace --doc --locked
 - On **ARM64 (NEON)** for `cogzilla-codec` and `cogzilla-kernel`, use `RUST_MIN_STACK=16777216`.
 - `/searches` pgSTAC HTTP tests skip themselves unless `COGZILLA_TEST_DATABASE_URL` points to a PostGIS + pgSTAC database.
 
+### Projected zonal geometry
+
+When the input CRS matches an affine raster's projected CRS, preserve the
+input edges in that coordinate system. A round trip through WGS84 can turn
+a straight grid boundary into a curve that touches adjacent cells. Exercise
+both typed and GeoJSON inputs with `cargo test -p cogzilla-zonal --locked
+matching_utm_grid`. The HTTP cases in `cargo test -p cogzilla-server --locked
+--test http_suite -- sweep11 sweep15 sweep16 audit53` cover the CRS hint,
+categorical pixels and expression statistics on the COG and STAC routes.
+
 ## 3. Clippy, rustdoc, and feature-matrix checks
 
 ```bash

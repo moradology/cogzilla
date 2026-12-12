@@ -238,3 +238,32 @@ fn zone_geometry_to_geojson_reprojects_polygon_to_wgs84() {
     assert!((corner[0].as_f64().unwrap() - 10.0).abs() < 1e-9);
     assert!((corner[1].as_f64().unwrap() - 45.0).abs() < 1e-9);
 }
+
+#[test]
+fn matching_utm_grid_preserves_straight_pixel_edges() {
+    let crs = CrsModel::from_epsg(32610).unwrap();
+    let ring = vec![
+        [500_300., 4_200_300.],
+        [500_390., 4_200_300.],
+        [500_390., 4_200_390.],
+        [500_300., 4_200_390.],
+        [500_300., 4_200_300.],
+    ];
+    let geojson = json!({"type": "Polygon", "coordinates": [ring]});
+    let geometry = ZoneGeometry::Polygon(vec![ring]);
+    let grid = GridDesc {
+        width: 32,
+        height: 32,
+        pixel_to_crs: Affine2D { a: 30., b: 0., c: 500_000., d: 0., e: -30., f: 4_200_690. },
+        gcp_poly: None,
+    };
+    for (mask, _) in [
+        PolygonMask::from_geojson_in_crs(&geojson, Some(&crs)).unwrap(),
+        PolygonMask::from_zone_geometry_in_crs(&geometry, Some(&crs)).unwrap(),
+    ] {
+        let projected = project_mask_to_grid(&mask, &crs, &grid, false).unwrap();
+        assert_eq!(projected.area_px(), 9.);
+        let window = projected.window().unwrap();
+        assert_eq!((window.width, window.height), (3, 3));
+    }
+}
