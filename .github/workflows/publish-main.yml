@@ -60,6 +60,8 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             GIT_SHA=${{ github.sha }}
+          secrets: |
+            "private_crates_token=${{ secrets.PRIVATE_CRATES_TOKEN }}"
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=main-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=main-${{ matrix.arch }}

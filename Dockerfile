@@ -26,7 +26,20 @@ ARG CARGO_PROFILE="release"
 COPY --from=planner /src/recipe.json recipe.json
 # Build and cache third-party dependencies in an exportable Docker layer so
 # source edits do not recompile the dependency graph.
-RUN cargo chef cook --profile "${CARGO_PROFILE}" --locked --package cogzilla-server --recipe-path recipe.json
+RUN --mount=type=secret,id=private_crates_token \
+    TOKEN="" && \
+    if [ -s /run/secrets/private_crates_token ]; then \
+        TOKEN="$(tr -d '\r\n' < /run/secrets/private_crates_token)"; \
+    fi && \
+    if [ -n "${TOKEN}" ]; then \
+        export GIT_CONFIG_COUNT=2 \
+               GIT_CONFIG_KEY_0="url.https://x-access-token:${TOKEN}@github.com/moradology/.insteadOf" \
+               GIT_CONFIG_VALUE_0="ssh://git@github.com/moradology/" \
+               GIT_CONFIG_KEY_1="url.https://x-access-token:${TOKEN}@github.com/moradology/.insteadOf" \
+               GIT_CONFIG_VALUE_1="https://github.com/moradology/" \
+               CARGO_NET_GIT_FETCH_WITH_CLI=true; \
+    fi && \
+    cargo chef cook --profile "${CARGO_PROFILE}" --locked --package cogzilla-server --recipe-path recipe.json
 
 COPY . .
 RUN cargo build --profile "${CARGO_PROFILE}" --locked -p cogzilla-server \
