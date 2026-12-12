@@ -456,7 +456,7 @@ jobs:
   msrv:
     name: MSRV (Rust 1.88)
     needs: changes
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -465,14 +465,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-private-crates
+        if: github.event_name != 'pull_request'
         with:
           token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: rustc --version | grep -q "^rustc 1\.88\.0 "
+      - name: Parse all manifests with Cargo 1.88 without fetching private dependencies
+        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
       - uses: Swatinem/rust-cache@v2
+        if: github.event_name != 'pull_request'
         with:
           key: msrv-1.88
       - name: Check publishable crates on Rust 1.88 (default features)
+        if: github.event_name != 'pull_request'
         run: |
           cargo check --locked \
             -p cogzilla-rt \
@@ -494,6 +499,7 @@ jobs:
             -p cogzilla-ml \
             -p cogzilla-server
       - name: Check minimal / pure-Rust and optional feature sets on Rust 1.88
+        if: github.event_name != 'pull_request'
         run: |
           cargo check --locked -p cogzilla-codec --no-default-features
           cargo check --locked -p cogzilla-kernel --no-default-features

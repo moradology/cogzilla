@@ -49,6 +49,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 Run the [standalone feature checks](../../../scripts/check_breakout.py) in separate Cargo invocations to prevent feature unification across packages. The script reads the standalone wave from Cargo metadata, checks normal dependency trees without test helpers and runs an independent [consumer](../../../scripts/breakout_consumer.rs) against the checkout. The comparison checkout needs its locked dependencies fetched before the offline consumer run. A successful smoke test covers only the imports and operations used by that program. CI checks the default and Deflate-only WASM builds separately with and without SIMD. The [EPSG job](../../../.github/workflows/epsg-table-check.yml) tests the locked pure-proj package and the Cogzilla adapter. [Regenerate the tables upstream](../../architecture.md#regenerating-the-epsg-tables).
 
 ```sh
+# Parse the whole workspace with the minimum supported Cargo before building.
+cargo +1.88.0 metadata --locked --no-deps --format-version 1 > /dev/null
 python3 scripts/check_breakout.py
 # Compare a second checkout with the same consumer
 python3 scripts/check_breakout.py --consumer-only /path/to/checkout
