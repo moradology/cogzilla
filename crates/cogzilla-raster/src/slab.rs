@@ -867,8 +867,8 @@ impl BandData {
     ///
     /// # Safety
     /// - `idx` must be `< self.len()`.
-    /// - For `I64`/`U64` with `valid: Some(m)`, `m.len()` must be `>= data.len()`.
-    /// - For `ComplexF32`/`ComplexF64`, `im.len()` must be `>= re.len()`.
+    /// - For `I64`/`U64` with `valid: Some(m)`, `idx` must be `< m.len()`.
+    /// - For `ComplexF32`/`ComplexF64`, `idx` must be `< im.len()`.
     /// - For `RgbU8Channel`, `channel` must be `< 3`.
     #[inline(always)]
     pub unsafe fn get_f32_unchecked(&self, idx: usize) -> f32 {
@@ -1050,8 +1050,8 @@ impl BandData {
     ///
     /// # Safety
     /// - `idx` must be `< self.len()`.
-    /// - For `I64`/`U64` with `valid: Some(m)`, `m.len()` must be `>= data.len()`.
-    /// - For `ComplexF32`/`ComplexF64`, `im.len()` must be `>= re.len()`.
+    /// - For `I64`/`U64` with `valid: Some(m)`, `idx` must be `< m.len()`.
+    /// - For `ComplexF32`/`ComplexF64`, `idx` must be `< im.len()`.
     /// - For `RgbU8Channel`, `channel` must be `< 3`.
     #[inline(always)]
     pub unsafe fn get_f64_unchecked(&self, idx: usize) -> f64 {
@@ -1122,7 +1122,7 @@ impl BandData {
     ///
     /// # Safety
     /// - `idx` must be `< self.len()`.
-    /// - For `I64` with `valid: Some(m)`, `m.len()` must be `>= data.len()`.
+    /// - For `I64` with `valid: Some(m)`, `idx` must be `< m.len()`.
     #[inline(always)]
     pub unsafe fn get_i64_unchecked(&self, idx: usize) -> Option<i64> {
         match self {
@@ -1138,7 +1138,7 @@ impl BandData {
     ///
     /// # Safety
     /// - `idx` must be `< self.len()`.
-    /// - For `U64` with `valid: Some(m)`, `m.len()` must be `>= data.len()`.
+    /// - For `U64` with `valid: Some(m)`, `idx` must be `< m.len()`.
     #[inline(always)]
     pub unsafe fn get_u64_unchecked(&self, idx: usize) -> Option<u64> {
         match self {
