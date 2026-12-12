@@ -46,10 +46,12 @@ cargo clippy -p cogzilla-lambda --all-targets --locked -- -D warnings -A clippy:
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
-Run these checks separately to exercise the pure Rust JPEG backend and catalog Brotli pages without features supplied by other workspace members.
+Run the [standalone feature checks](../../../scripts/check_breakout.py) in separate Cargo invocations to prevent feature unification across packages. The script reads the standalone wave from Cargo metadata, checks normal dependency trees without test helpers and runs an independent [consumer](../../../scripts/breakout_consumer.rs) against the checkout. The comparison checkout needs its locked dependencies fetched before the offline consumer run. A successful smoke test covers only the imports and operations used by that program. CI checks the default and Deflate-only WASM builds separately with and without SIMD. The [EPSG job](../../../.github/workflows/epsg-table-check.yml) tests the locked pure-proj package and the Cogzilla adapter. [Regenerate the tables upstream](../../architecture.md#regenerating-the-epsg-tables).
 
 ```sh
-cargo check -p cogzilla-kernel --no-default-features --features jpeg-encode --locked
+python3 scripts/check_breakout.py
+# Compare a second checkout with the same consumer
+python3 scripts/check_breakout.py --consumer-only /path/to/checkout
 cargo test -p cogzilla-catalog --lib --locked parquet_fixture::catalog_reads_brotli_pages
 ```
 

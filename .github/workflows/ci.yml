@@ -369,16 +369,12 @@ jobs:
           cargo $TEST_CMD -p cogzilla-codec --no-default-features --locked
           cargo $TEST_CMD -p cogzilla-kernel --no-default-features --locked
           # Isolate these builds so the tiler cannot supply missing dependency features.
-          cargo check -p cogzilla-kernel --no-default-features --features jpeg-encode --locked
+          python3 scripts/check_breakout.py
           cargo test -p cogzilla-catalog --lib --locked parquet_fixture::catalog_reads_brotli_pages
           cargo check -p cogzilla-tiler --no-default-features --locked
           cargo $TEST_CMD -p cogzilla-tiler --no-default-features --features full-codecs,expr-vm,vector,writer --locked
           cargo check -p cogzilla-tiler --no-default-features --features pmtiles --locked
           cargo check -p cogzilla-tiler --no-default-features --features native-io --locked
-          if cargo tree -p cogzilla-tiler --edges normal --no-default-features --features native-io --locked | grep -E "cogzilla-(zarr|pmtiles|catalog)|parqour "; then
-            echo "ERROR: COG-only cogzilla-tiler unexpectedly pulled in format crates" >&2
-            exit 1
-          fi
           # Run cogzilla-zarr pure-Rust tests (skipping the 6 test-setup helpers that call zstd compress,
           # which requires `c-codecs`), plus full check of cogzilla-zarr and cogzilla-io without default features.
           skips=(
@@ -545,10 +541,12 @@ jobs:
           cargo check -p cogzilla-tiler --no-default-features --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-tiler --no-default-features --features pmtiles --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked
+          cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked --no-default-features --features deflate
       - name: Check portable scalar wasm32 build (no simd128)
         run: |
           RUSTFLAGS="" cargo check -p cogzilla-codec -p cogzilla-kernel --no-default-features --target wasm32-unknown-unknown --locked
           RUSTFLAGS="" cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked
+          RUSTFLAGS="" cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked --no-default-features --features deflate
       - name: Test cogzilla-kernel horizon, shaded-relief, and expr pilot wasm32 under Node
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner

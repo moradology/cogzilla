@@ -19,6 +19,8 @@ use super::{GPU_MAX_BANDS, GPU_MAX_OPS, GpuColorFormula, GpuInstr};
 /// with `wire::OPCODES` and that WGSL VM constants match `Backend::GpuWgsl`.
 #[test]
 fn wgsl_switch_matches_kernel_wire_opcodes() {
+    // Review the shader dispatch and operand encoding before accepting a wire version bump.
+    assert_eq!(wire::VERSION, 1);
     assert_eq!(
         GpuInstr::push_const(0.0).opcode,
         Op::PushConst(0.0).wire_opcode().unwrap()
