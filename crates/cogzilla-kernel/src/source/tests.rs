@@ -748,3 +748,74 @@ fn band_math_blocks_chunk_boundaries_atan2_and_over_16_bands_fallback() {
     };
     assert_eq!(s.as_slice(), &[3.0, 3.0, 3.0, 3.0]);
 }
+
+#[test]
+fn single_block_views_reject_two_row_partial_edge_blocks_shorter_than_two_strides() {
+    // Valid 2-row partial edge block accepted by `BandSource::try_new`:
+    // required = (height - 1) * tile_w + width = 8 + 4 = 12 < 2 * tile_w (16).
+    let tile_w = 8u32;
+    let tile_h = 8u32;
+    let width = 4u32;
+    let height = 2u32;
+    let elems = ((height - 1) * tile_w + width) as usize;
+    let clean_stats = BlockStats {
+        min: 1.0,
+        max: 1.0,
+        all_nodata: false,
+        no_nodata: true,
+    };
+
+    let f32_blk = DecodedBand {
+        width,
+        height,
+        data: BandData::F32(AlignedF32Slab::filled(elems, 1.0)),
+        stats: clean_stats,
+    };
+    let u16_blk = DecodedBand {
+        width,
+        height,
+        data: BandData::U16 {
+            data: vec![1u16; elems].into_boxed_slice(),
+            nodata: None,
+        },
+        stats: clean_stats,
+    };
+    let u8_blk = DecodedBand {
+        width,
+        height,
+        data: BandData::U8 {
+            data: vec![1u8; elems].into_boxed_slice(),
+            nodata: None,
+        },
+        stats: clean_stats,
+    };
+    let rgb_blk = DecodedBand {
+        width,
+        height,
+        data: BandData::RgbU8Channel {
+            rgb: std::sync::Arc::from(vec![1u8; elems * 3]),
+            channel: 0,
+            nodata: None,
+        },
+        stats: clean_stats,
+    };
+
+    let f32_blks = [Some(&f32_blk)];
+    let u16_blks = [Some(&u16_blk)];
+    let u8_blks = [Some(&u8_blk)];
+    let rgb_blks = [Some(&rgb_blk)];
+
+    let f32_src = BandSource::try_new(width, height, tile_w, tile_h, 0, 0, 1, 1, &f32_blks)
+        .expect("partial edge block is valid");
+    let u16_src = BandSource::try_new(width, height, tile_w, tile_h, 0, 0, 1, 1, &u16_blks)
+        .expect("partial edge block is valid");
+    let u8_src = BandSource::try_new(width, height, tile_w, tile_h, 0, 0, 1, 1, &u8_blks)
+        .expect("partial edge block is valid");
+    let rgb_src = BandSource::try_new(width, height, tile_w, tile_h, 0, 0, 1, 1, &rgb_blks)
+        .expect("partial edge block is valid");
+
+    assert!(f32_src.single_block_flat().is_none());
+    assert!(u16_src.single_block_u16().is_none());
+    assert!(u8_src.single_block_u8().is_none());
+    assert!(rgb_src.single_block_rgb_u8().is_none());
+}
