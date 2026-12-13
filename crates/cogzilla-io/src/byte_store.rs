@@ -1947,7 +1947,12 @@ impl PinnedTailReader {
         let eff_suffix = budget
             .as_deref()
             .map_or(suffix_len, |b| suffix_len.min(b.remaining()));
-        if let Some(rr) = store.get_suffix(uri, eff_suffix).await?
+        let suffix_res = match store.get_suffix(uri, eff_suffix).await {
+            Ok(opt) => opt,
+            Err(e) if e.kind() == cogzilla_rt::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if let Some(rr) = suffix_res
             && let Some(file_size) = rr.total_size
         {
             if let Some(ref v) = validator {
@@ -1957,6 +1962,11 @@ impl PinnedTailReader {
             }
             if let Some(b) = budget.as_deref_mut() {
                 b.record(rr.bytes.len() as u64)?;
+            }
+            if file_size < min_file_size {
+                return Err(IoError::InvalidZone(format!(
+                    "file too small ({file_size} bytes)"
+                )));
             }
             let tail_start = file_size.saturating_sub(rr.bytes.len() as u64);
             return Ok(Some(Self {
