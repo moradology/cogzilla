@@ -6099,7 +6099,8 @@ null,
 }
 ]
 },
-"valid": true
+"valid": true,
+"quirk": true
 },
 {
 "text": "a = DATE('2024-2-3')",

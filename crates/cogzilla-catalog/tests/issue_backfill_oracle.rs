@@ -5,7 +5,6 @@ use cogzilla_catalog::zones::geojson_str_to_zone_features;
 use cogzilla_catalog::{InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, tile_to_quadkey};
 
 #[test]
-#[ignore = "tracks #2828: DATE('YYYY-MM-DD') collapses to midnight instant instead of full-day interval"]
 fn cql2_date_during_matches_midday_timestamp_2828() {
     let filter = Cql2Filter::parse("T_DURING(datetime, DATE('2024-06-01'))", Some("cql2-text"))
         .expect("CQL2 filter parses");
@@ -21,7 +20,6 @@ fn cql2_date_during_matches_midday_timestamp_2828() {
 }
 
 #[test]
-#[ignore = "tracks #2828: CQL2-Text is_date accepts impossible calendar dates like 2024-02-30"]
 fn cql2_text_rejects_impossible_calendar_date_2828() {
     let res = cql2::to_json_exact("datetime = DATE('2024-02-30')");
     assert!(
@@ -31,7 +29,6 @@ fn cql2_text_rejects_impossible_calendar_date_2828() {
 }
 
 #[test]
-#[ignore = "tracks #2828: CQL2 WKT parser accepts overflowing decimal coordinates as f64::INFINITY and emits JSON null"]
 fn cql2_wkt_rejects_non_finite_coordinates_2828() {
     let huge = "9".repeat(310);
     let expr = format!("S_INTERSECTS(geometry, POINT({huge} 0))");
