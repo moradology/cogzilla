@@ -1,5 +1,7 @@
 //! Ignored differential oracle cases surfacing #2837 (`cogzilla-codec`).
 
+#![cfg(feature = "deflate")]
+
 use cogzilla_codec::CompressionCodec;
 
 #[test]
