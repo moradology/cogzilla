@@ -21,6 +21,10 @@ enum CachedValue {
     Object {
         bytes: Bytes,
         validator: Option<RemoteValidator>,
+        /// `true` when populated from `get_object_conditional` (so `validator` reflects the
+        /// origin's validator metadata, even when `None`). `false` when populated from
+        /// `get_bytes_capped` (which only returns `Bytes` without validator metadata).
+        from_conditional: bool,
     },
 }
 
@@ -32,7 +36,9 @@ impl CachedValue {
                     + resp.last_modified.as_ref().map_or(0, String::len);
                 (resp.bytes.len().max(1), meta)
             }
-            Self::Object { bytes, validator } => {
+            Self::Object {
+                bytes, validator, ..
+            } => {
                 let meta = validator.as_ref().map_or(0, |v| {
                     v.etag.as_ref().map_or(0, String::len)
                         + v.last_modified.as_ref().map_or(0, String::len)
@@ -253,7 +259,9 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                     async move {
                         let resp = match v.as_ref() {
                             Some(val) => {
-                                inner.get_range_validated(&u, offset, len, Some(val)).await?
+                                inner
+                                    .get_range_validated(&u, offset, len, Some(val))
+                                    .await?
                             }
                             None => inner.get_range(&u, offset, len).await?,
                         };
@@ -432,7 +440,8 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                 .zip(missing_reqs.iter())
                 .zip(fetched)
             {
-                let key: Arc<str> = Arc::from(range_key(&uri_owned, req.offset, u64::from(req.len)));
+                let key: Arc<str> =
+                    Arc::from(range_key(&uri_owned, req.offset, u64::from(req.len)));
                 let entry = CachedValue::Range {
                     resp: RangeResponse {
                         bytes: bytes.clone(),
@@ -484,6 +493,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                             Ok::<_, IoError>(Some(CachedValue::Object {
                                 bytes,
                                 validator: None,
+                                from_conditional: false,
                             }))
                         }
                     },
@@ -543,6 +553,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                     let entry = CachedValue::Object {
                         bytes: bytes.clone(),
                         validator: validator.clone(),
+                        from_conditional: true,
                     };
                     let weight = CachedValue::entry_bytes(&key, &entry);
                     store.cache.put_if_epoch(key, entry, weight, epoch);
@@ -559,7 +570,12 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                     .await;
             }
             let key = object_key(&uri_owned);
-            if let Some(CachedValue::Object { bytes, validator }) = store.cache.get(&key) {
+            if let Some(CachedValue::Object {
+                bytes,
+                validator,
+                from_conditional: true,
+            }) = store.cache.get(&key)
+            {
                 store.hits.fetch_add(1, Ordering::Relaxed);
                 let bytes = check_bytes_capped(bytes, max_bytes)?;
                 return Ok(ConditionalBytes::Modified { bytes, validator });
@@ -571,7 +587,15 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                 .get_or_try_refresh(
                     &key,
                     CachedValue::entry_bytes,
-                    |v| matches!(v, CachedValue::Object { .. }),
+                    |v| {
+                        matches!(
+                            v,
+                            CachedValue::Object {
+                                from_conditional: true,
+                                ..
+                            }
+                        )
+                    },
                     |_| {
                         fetched_inner = true;
                         let inner = store.inner.clone();
@@ -582,6 +606,7 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                                     Ok::<_, IoError>(Some(CachedValue::Object {
                                         bytes,
                                         validator,
+                                        from_conditional: true,
                                     }))
                                 }
                                 ConditionalBytes::NotModified => Ok(None),
@@ -597,7 +622,9 @@ impl<S: ByteStore> ByteStore for CachedStore<S> {
                 store.hits.fetch_add(1, Ordering::Relaxed);
             }
             match res {
-                Some(CachedValue::Object { bytes, validator }) => {
+                Some(CachedValue::Object {
+                    bytes, validator, ..
+                }) => {
                     let bytes = check_bytes_capped(bytes, max_bytes)?;
                     Ok(ConditionalBytes::Modified { bytes, validator })
                 }

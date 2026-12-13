@@ -16,12 +16,7 @@ struct VersionedMockStore {
 }
 
 impl ByteStore for VersionedMockStore {
-    async fn get_range(
-        &self,
-        _uri: &str,
-        offset: u64,
-        len: u64,
-    ) -> Result<RangeResponse, IoError> {
+    async fn get_range(&self, _uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
         let data = if self.version.load(Ordering::SeqCst) == 1 {
             &self.v1
         } else {
@@ -37,11 +32,7 @@ impl ByteStore for VersionedMockStore {
         })
     }
 
-    async fn get_suffix(
-        &self,
-        _uri: &str,
-        _len: u64,
-    ) -> Result<Option<RangeResponse>, IoError> {
+    async fn get_suffix(&self, _uri: &str, _len: u64) -> Result<Option<RangeResponse>, IoError> {
         Ok(None)
     }
 
@@ -86,7 +77,6 @@ impl ByteStore for VersionedMockStore {
 }
 
 #[tokio::test]
-#[ignore = "tracks #2803: oversized conditional refresh leaves stale smaller object cached"]
 async fn cached_store_evicts_stale_object_on_oversized_conditional_refresh_2803() {
     let version = Arc::new(AtomicUsize::new(1));
     let inner = VersionedMockStore {
@@ -113,7 +103,9 @@ async fn cached_store_evicts_stale_object_on_oversized_conditional_refresh_2803(
         )
         .await
         .unwrap();
-    assert!(matches!(refreshed, ConditionalBytes::Modified { ref bytes, .. } if bytes.len() == 256));
+    assert!(
+        matches!(refreshed, ConditionalBytes::Modified { ref bytes, .. } if bytes.len() == 256)
+    );
 
     // Subsequent unconditional read must not serve the stale v1 entry.
     let after = store.get_bytes_capped(uri, 1024).await.unwrap();
@@ -125,7 +117,6 @@ async fn cached_store_evicts_stale_object_on_oversized_conditional_refresh_2803(
 }
 
 #[tokio::test]
-#[ignore = "tracks #2803: get_object_conditional(..., None) loses validator after get_bytes_capped caches object"]
 async fn cached_store_unconditional_conditional_preserves_validator_2803() {
     let inner = VersionedMockStore {
         v1: Bytes::from_static(b"hello"),
@@ -177,14 +168,8 @@ async fn cog_store_try_get_blocks_sync_rejects_oob_ifd_idx_2804() {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    let tiff = cogzilla_tiff::geotiff::encode_geotiff_f32(
-        2,
-        2,
-        &raw,
-        [0.0, 0.0, 2.0, 2.0],
-        4326,
-        false,
-    );
+    let tiff =
+        cogzilla_tiff::geotiff::encode_geotiff_f32(2, 2, &raw, [0.0, 0.0, 2.0, 2.0], 4326, false);
     let path = std::env::temp_dir().join(format!(
         "cogzilla_io_oracle_2804_{}.tif",
         std::process::id()
