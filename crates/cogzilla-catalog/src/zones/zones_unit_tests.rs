@@ -209,6 +209,22 @@ fn geojson_str_rejects_corrupt_ndjson_line() {
 }
 
 #[test]
+fn geojson_str_parses_multiline_rfc8142_and_rejects_corrupt_record() {
+    let rfc8142 = "\u{001e}{\n  \"type\": \"Feature\",\n  \"id\": \"a\",\n  \"properties\": {},\n  \"geometry\": {\n    \"type\": \"Point\",\n    \"coordinates\": [1.0, 2.0]\n  }\n}\n\u{001e}{\n  \"type\": \"Feature\",\n  \"id\": \"b\",\n  \"properties\": {},\n  \"geometry\": {\n    \"type\": \"Point\",\n    \"coordinates\": [3.0, 4.0]\n  }\n}\n";
+    let feats = geojson_str_to_zone_features(rfc8142, None).unwrap();
+    assert_eq!(feats.len(), 2);
+    assert_eq!(feats[0].id, Some(ZoneValue::String("a".into())));
+    assert_eq!(feats[1].id, Some(ZoneValue::String("b".into())));
+
+    let bad_rfc8142 =
+        "\u{001e}{\n  \"type\": \"Point\",\n  \"coordinates\": [1.0, 2.0]\n}\n\u{001e}{not json}\n";
+    assert!(matches!(
+        geojson_str_to_zone_features(bad_rfc8142, None),
+        Err(IoError::InvalidZone(_))
+    ));
+}
+
+#[test]
 fn geojson_geometry_polygon_preserves_exterior_and_hole_rings() {
     let poly = json!({
         "type": "Polygon",

@@ -1718,10 +1718,24 @@ pub fn geojson_str_to_zone_features(
     }
     let mut out = if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
         geojson_value_to_zone_features(&val)?
+    } else if trimmed.contains('\u{001e}') {
+        // RFC 8142 GeoJSON text sequences frame each record with ASCII RS (0x1E),
+        // allowing multiline pretty-printed JSON records.
+        let mut seq = Vec::new();
+        for record in trimmed.split('\u{001e}') {
+            let rec = record.trim();
+            if rec.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(rec)
+                .map_err(|e| IoError::InvalidZone(format!("invalid GeoJSONSeq record: {e}")))?;
+            seq.extend(geojson_value_to_zone_features(&val)?);
+        }
+        seq
     } else {
         let mut seq = Vec::new();
         for line in trimmed.lines() {
-            let l = line.trim().trim_start_matches('\u{001e}');
+            let l = line.trim();
             if l.is_empty() {
                 continue;
             }

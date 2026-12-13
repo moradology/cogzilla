@@ -371,9 +371,9 @@ async fn apigw_v2_preserves_existing_x_forwarded_prefix() {
 #[tokio::test]
 async fn apigw_v2_base64_and_text_post_bodies_forward_to_mosaicjson_validate() {
     let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
-    // Valid MosaicJSON: {"mosaicjson":"0.0.3","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"tiles":{"0":["a.tif"]}}
+    // Valid MosaicJSON: {"mosaicjson":"0.0.3","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"tiles":{"":["a.tif"]}}
     // Base64 of that exact JSON string:
-    let b64_valid = "eyJtb3NhaWNqc29uIjoiMC4wLjMiLCJtaW56b29tIjowLCJtYXh6b29tIjo0LCJxdWFka2V5X3pvb20iOjAsInRpbGVzIjp7IjAiOlsiYS50aWYiXX19";
+    let b64_valid = "eyJtb3NhaWNqc29uIjoiMC4wLjMiLCJtaW56b29tIjowLCJtYXh6b29tIjo0LCJxdWFka2V5X3pvb20iOjAsInRpbGVzIjp7IiI6WyJhLnRpZiJdfX0=";
     let ev_b64 = apigw_v2_event_json(
         "POST",
         "/mosaicjson/validate",
@@ -517,7 +517,7 @@ async fn alb_event_forwards_query_headers_and_base64_body() {
             "headers": {
                 "content-type": "application/json"
             },
-            "body": "eyJtb3NhaWNqc29uIjoiMC4wLjMiLCJtaW56b29tIjowLCJtYXh6b29tIjo0LCJxdWFka2V5X3pvb20iOjAsInRpbGVzIjp7IjAiOlsiYS50aWYiXX19",
+            "body": "eyJtb3NhaWNqc29uIjoiMC4wLjMiLCJtaW56b29tIjowLCJtYXh6b29tIjo0LCJxdWFka2V5X3pvb20iOjAsInRpbGVzIjp7IiI6WyJhLnRpZiJdfX0=",
             "isBase64Encoded": true
         }"#;
     let post_req = lambda_http::request::from_str(alb_post).expect("valid ALB POST event");

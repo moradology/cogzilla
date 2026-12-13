@@ -449,7 +449,11 @@ fn cql2_camelcase_temporal_ops_match_text_and_json_1186() {
         );
         let ft = Cql2Filter::parse(&text_expr, Some("cql2-text")).unwrap();
         let fj = Cql2Filter::parse(&json_expr, Some("cql2-json")).unwrap();
-        assert_eq!(ft.canonical_json(), fj.canonical_json(), "{text_op} vs {json_op}");
+        assert_eq!(
+            ft.canonical_json(),
+            fj.canonical_json(),
+            "{text_op} vs {json_op}"
+        );
         assert_eq!(ft.eval_row(&|_| None), fj.eval_row(&|_| None));
     }
 
@@ -828,13 +832,34 @@ fn cql2_in_between_and_is_null_edge_cases() {
         null_count: Some(2),
         num_rows: Some(10),
     };
-    assert_eq!(f_null.prune_with(&|_| Some(all_null.clone())), PruneDecision::MaybeMatch);
-    assert_eq!(f_null.prune_with(&|_| Some(no_null.clone())), PruneDecision::DefiniteSkip);
-    assert_eq!(f_null.prune_with(&|_| Some(some_null.clone())), PruneDecision::MaybeMatch);
-    assert_eq!(f_not_null.prune_with(&|_| Some(all_null.clone())), PruneDecision::DefiniteSkip);
-    assert_eq!(f_not_null.prune_with(&|_| Some(no_null.clone())), PruneDecision::MaybeMatch);
-    assert_eq!(f_btw.prune_with(&|_| Some(no_null.clone())), PruneDecision::DefiniteSkip);
-    assert_eq!(f_btw.prune_with(&|_| Some(all_null.clone())), PruneDecision::DefiniteSkip);
+    assert_eq!(
+        f_null.prune_with(&|_| Some(all_null.clone())),
+        PruneDecision::MaybeMatch
+    );
+    assert_eq!(
+        f_null.prune_with(&|_| Some(no_null.clone())),
+        PruneDecision::DefiniteSkip
+    );
+    assert_eq!(
+        f_null.prune_with(&|_| Some(some_null.clone())),
+        PruneDecision::MaybeMatch
+    );
+    assert_eq!(
+        f_not_null.prune_with(&|_| Some(all_null.clone())),
+        PruneDecision::DefiniteSkip
+    );
+    assert_eq!(
+        f_not_null.prune_with(&|_| Some(no_null.clone())),
+        PruneDecision::MaybeMatch
+    );
+    assert_eq!(
+        f_btw.prune_with(&|_| Some(no_null.clone())),
+        PruneDecision::DefiniteSkip
+    );
+    assert_eq!(
+        f_btw.prune_with(&|_| Some(all_null.clone())),
+        PruneDecision::DefiniteSkip
+    );
 
     let f_str_in = Cql2Filter::parse("platform IN ('s2a', 's2b')", None).unwrap();
     assert_eq!(
@@ -897,7 +922,10 @@ fn cql2_like_wildcards_escapes_and_nulls() {
     let f_not_like = Cql2Filter::parse("s NOT LIKE 'x%'", None).unwrap();
     for val in [None, Some(RowValue::Null), Some(RowValue::Int(42))] {
         assert!(!f_like.eval_row(&|_| val.clone()), "LIKE with {val:?}");
-        assert!(!f_not_like.eval_row(&|_| val.clone()), "NOT LIKE with {val:?}");
+        assert!(
+            !f_not_like.eval_row(&|_| val.clone()),
+            "NOT LIKE with {val:?}"
+        );
     }
 }
 
@@ -910,12 +938,14 @@ fn cql2_temporal_operators_eval_and_pruning() {
     let t_jul = parse_rfc3339_to_utc_ns("2024-07-15T00:00:00Z").unwrap().0;
 
     // t_before / t_after strict boundary semantics
-    let f_before = Cql2Filter::parse("T_BEFORE(dt, TIMESTAMP('2024-06-01T00:00:00Z'))", None).unwrap();
+    let f_before =
+        Cql2Filter::parse("T_BEFORE(dt, TIMESTAMP('2024-06-01T00:00:00Z'))", None).unwrap();
     assert!(f_before.eval_row(&|_| Some(RowValue::TimestampNs(t_may))));
     assert!(!f_before.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1))));
     assert!(!f_before.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
 
-    let f_after = Cql2Filter::parse("T_AFTER(dt, TIMESTAMP('2024-06-01T00:00:00Z'))", None).unwrap();
+    let f_after =
+        Cql2Filter::parse("T_AFTER(dt, TIMESTAMP('2024-06-01T00:00:00Z'))", None).unwrap();
     assert!(!f_after.eval_row(&|_| Some(RowValue::TimestampNs(t_may))));
     assert!(!f_after.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1))));
     assert!(f_after.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
@@ -938,7 +968,8 @@ fn cql2_temporal_operators_eval_and_pruning() {
     assert!(f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
 
     // t_disjoint, t_intersects, t_equals, t_meets, t_starts, t_finishes, t_overlaps
-    let f_disjoint = Cql2Filter::parse("T_DISJOINT(dt, INTERVAL('2024-06-01', '2024-06-30'))", None).unwrap();
+    let f_disjoint =
+        Cql2Filter::parse("T_DISJOINT(dt, INTERVAL('2024-06-01', '2024-06-30'))", None).unwrap();
     assert!(f_disjoint.eval_row(&|_| Some(RowValue::TimestampNs(t_may))));
     assert!(!f_disjoint.eval_row(&|_| Some(RowValue::TimestampNs(t_jun15))));
     assert!(f_disjoint.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
@@ -960,9 +991,18 @@ fn cql2_temporal_operators_eval_and_pruning() {
         null_count: Some(0),
         num_rows: Some(10),
     };
-    assert_eq!(f_before.prune_with(&|_| Some(jun_summary.clone())), PruneDecision::DefiniteSkip);
-    assert_eq!(f_after.prune_with(&|_| Some(jun_summary.clone())), PruneDecision::MaybeMatch);
-    assert_eq!(f_disjoint.prune_with(&|_| Some(jun_summary.clone())), PruneDecision::DefiniteSkip);
+    assert_eq!(
+        f_before.prune_with(&|_| Some(jun_summary.clone())),
+        PruneDecision::DefiniteSkip
+    );
+    assert_eq!(
+        f_after.prune_with(&|_| Some(jun_summary.clone())),
+        PruneDecision::MaybeMatch
+    );
+    assert_eq!(
+        f_disjoint.prune_with(&|_| Some(jun_summary.clone())),
+        PruneDecision::DefiniteSkip
+    );
 
     // String datetime stats cannot be pruned safely (lexical "00Z" > "00.500Z" and mixed offsets).
     let utc_str_summary = ColumnStatSummary {
@@ -973,9 +1013,15 @@ fn cql2_temporal_operators_eval_and_pruning() {
         null_count: Some(0),
         num_rows: Some(5),
     };
-    assert_eq!(f_open_lo.prune_with(&|_| Some(utc_str_summary.clone())), PruneDecision::MaybeMatch);
+    assert_eq!(
+        f_open_lo.prune_with(&|_| Some(utc_str_summary.clone())),
+        PruneDecision::MaybeMatch
+    );
     let f_gt_ts = Cql2Filter::parse("dt > TIMESTAMP('2024-07-31T23:59:59Z')", None).unwrap();
-    assert_eq!(f_gt_ts.prune_with(&|_| Some(utc_str_summary.clone())), PruneDecision::MaybeMatch);
+    assert_eq!(
+        f_gt_ts.prune_with(&|_| Some(utc_str_summary.clone())),
+        PruneDecision::MaybeMatch
+    );
 
     let non_utc_summary = ColumnStatSummary {
         bound: Some(PropertyBound::StrRange(
@@ -985,7 +1031,10 @@ fn cql2_temporal_operators_eval_and_pruning() {
         null_count: Some(0),
         num_rows: Some(5),
     };
-    assert_eq!(f_open_lo.prune_with(&|_| Some(non_utc_summary.clone())), PruneDecision::MaybeMatch);
+    assert_eq!(
+        f_open_lo.prune_with(&|_| Some(non_utc_summary.clone())),
+        PruneDecision::MaybeMatch
+    );
 }
 
 #[test]
@@ -1008,19 +1057,13 @@ fn cql2_temporal_boundary_semantics_and_allen_duality() {
     assert!(!f_during_closed.eval_row(&|_| Some(RowValue::TimestampNs(t_jun30 + 1))));
 
     // Open-ended intervals in T_DURING are also inclusive at the finite endpoint.
-    let f_open_lo = Cql2Filter::parse(
-        "T_DURING(dt, INTERVAL('..', '2024-06-30T23:59:59Z'))",
-        None,
-    )
-    .unwrap();
+    let f_open_lo =
+        Cql2Filter::parse("T_DURING(dt, INTERVAL('..', '2024-06-30T23:59:59Z'))", None).unwrap();
     assert!(f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_jun30))));
     assert!(!f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_jun30 + 1))));
 
-    let f_open_hi = Cql2Filter::parse(
-        "T_DURING(dt, INTERVAL('2024-06-01T00:00:00Z', '..'))",
-        None,
-    )
-    .unwrap();
+    let f_open_hi =
+        Cql2Filter::parse("T_DURING(dt, INTERVAL('2024-06-01T00:00:00Z', '..'))", None).unwrap();
     assert!(!f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1 - 1))));
     assert!(f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1))));
 
@@ -1073,7 +1116,11 @@ fn cql2_temporal_boundary_semantics_and_allen_duality() {
         let f_during = Cql2Filter::parse(&format!("T_DURING({a}, {b})"), None).unwrap();
         let f_contains = Cql2Filter::parse(&format!("T_CONTAINS({b}, {a})"), None).unwrap();
         assert_eq!(f_during.eval_row(&|_| None), expected, "T_DURING({a}, {b})");
-        assert_eq!(f_contains.eval_row(&|_| None), expected, "T_CONTAINS({b}, {a})");
+        assert_eq!(
+            f_contains.eval_row(&|_| None),
+            expected,
+            "T_CONTAINS({b}, {a})"
+        );
     }
 
     // Pruning consistency for T_DURING at exact boundaries:
@@ -1266,12 +1313,42 @@ fn cql2_numeric_coercion_arithmetic_and_parse_errors() {
         Err(CatalogError::InvalidCql2(_))
     ));
     // Auto-detected valid JSON when filter_lang is None.
-    let auto_json = Cql2Filter::parse(
-        r#"{"op":"=","args":[{"property":"platform"},"s2b"]}"#,
-        None,
-    )
-    .unwrap();
+    let auto_json =
+        Cql2Filter::parse(r#"{"op":"=","args":[{"property":"platform"},"s2b"]}"#, None).unwrap();
     assert!(auto_json.eval_row(&|_| Some(RowValue::Str("s2b".into()))));
+}
+
+#[test]
+fn cql2_date_literal_evaluates_as_full_day_interval() {
+    let (before_ns, _) = parse_rfc3339_to_utc_ns("2024-05-31T23:59:59Z").unwrap();
+    let (start_ns, _) = parse_rfc3339_to_utc_ns("2024-06-01T00:00:00Z").unwrap();
+    let (midday_ns, _) = parse_rfc3339_to_utc_ns("2024-06-01T12:00:00Z").unwrap();
+    let (end_ns, _) = parse_rfc3339_to_utc_ns("2024-06-01T23:59:59.999999999Z").unwrap();
+    let (after_ns, _) = parse_rfc3339_to_utc_ns("2024-06-02T00:00:00Z").unwrap();
+
+    let eval_at = |f: &Cql2Filter, ns: i128| {
+        f.eval_row(&|prop| (prop == "datetime").then_some(RowValue::TimestampNs(ns)))
+    };
+
+    let during =
+        Cql2Filter::parse("T_DURING(datetime, DATE('2024-06-01'))", Some("cql2-text")).unwrap();
+    assert!(!eval_at(&during, before_ns));
+    assert!(eval_at(&during, start_ns));
+    assert!(eval_at(&during, midday_ns));
+    assert!(eval_at(&during, end_ns));
+    assert!(!eval_at(&during, after_ns));
+
+    let after =
+        Cql2Filter::parse("T_AFTER(datetime, DATE('2024-06-01'))", Some("cql2-text")).unwrap();
+    assert!(!eval_at(&after, midday_ns));
+    assert!(!eval_at(&after, end_ns));
+    assert!(eval_at(&after, after_ns));
+
+    let before =
+        Cql2Filter::parse("T_BEFORE(datetime, DATE('2024-06-01'))", Some("cql2-text")).unwrap();
+    assert!(eval_at(&before, before_ns));
+    assert!(!eval_at(&before, start_ns));
+    assert!(!eval_at(&before, midday_ns));
 }
 
 #[cfg(feature = "parquet")]

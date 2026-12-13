@@ -1665,6 +1665,20 @@ impl SceneCatalog for InMemoryCatalog {
         self.uris.len()
     }
 
+    fn asset_names(&self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for map in self.named_assets.iter().flatten() {
+            for key in map.keys() {
+                names.insert(key.as_ref());
+            }
+        }
+        names.into_iter().map(str::to_owned).collect()
+    }
+
+    fn supports_named_assets(&self) -> bool {
+        true
+    }
+
     fn cache_generation(&self) -> u64 {
         self.instance_id
     }
@@ -1802,7 +1816,7 @@ fn extract_stac_feature_named_assets(feat: &serde_json::Value) -> Option<BTreeMa
 pub fn tile_to_quadkey(z: u8, x: u32, y: u32) -> String {
     let mut qk = String::with_capacity(z as usize);
     for i in (1..=z).rev() {
-        let mask = 1u32 << (i - 1);
+        let mask = 1u32.checked_shl(u32::from(i - 1)).unwrap_or(0);
         let mut digit = b'0';
         if (x & mask) != 0 {
             digit += 1;
@@ -2078,24 +2092,33 @@ impl MosaicJsonCatalog {
             )));
         }
         let quadkey_zoom = raw_qk_zoom as u8;
+        for qk in tiles_obj.keys() {
+            if qk.len() != quadkey_zoom as usize {
+                return Err(crate::CatalogError::InvalidJson(format!(
+                    "MosaicJSON 'tiles' key '{qk}' has length {}, expected quadkey_zoom {quadkey_zoom}",
+                    qk.len()
+                )));
+            }
+        }
         quadkeys.sort_unstable();
 
         let mut tiles_by_xy: HashMap<u64, (u32, u32), FastHasher> =
             HashMap::with_capacity_and_hasher(raw_tiles.len(), FastHasher::new());
         let mut sorted_tiles: Vec<IndexedTile> = Vec::with_capacity(raw_tiles.len());
         for (qk, offset, len) in raw_tiles {
-            if qk.len() == quadkey_zoom as usize
-                && let Some((tx, ty, morton)) = quadkey_to_tile_and_morton(&qk)
-            {
-                tiles_by_xy.insert(pack_xy(tx, ty), (offset, len));
-                sorted_tiles.push(IndexedTile {
-                    morton,
-                    tx,
-                    ty,
-                    offset,
-                    len,
-                });
-            }
+            let Some((tx, ty, morton)) = quadkey_to_tile_and_morton(&qk) else {
+                return Err(crate::CatalogError::InvalidJson(format!(
+                    "MosaicJSON 'tiles' key '{qk}' is not a valid quadkey at zoom {quadkey_zoom}"
+                )));
+            };
+            tiles_by_xy.insert(pack_xy(tx, ty), (offset, len));
+            sorted_tiles.push(IndexedTile {
+                morton,
+                tx,
+                ty,
+                offset,
+                len,
+            });
         }
         sorted_tiles.sort_unstable_by_key(|t| t.morton);
 

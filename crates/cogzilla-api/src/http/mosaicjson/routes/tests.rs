@@ -15,7 +15,7 @@ fn sample_mosaic_payload(name: &str) -> Bytes {
                 "maxzoom": 4,
                 "quadkey_zoom": 0,
                 "bounds": [-180.0, -85.0, 180.0, 85.0],
-                "tiles": { "0": ["https://example.com/a.tif"] }
+                "tiles": { "": ["https://example.com/a.tif"] }
             }
         })
         .to_string(),
@@ -25,7 +25,7 @@ fn sample_mosaic_payload(name: &str) -> Bytes {
 fn dummy_startup_catalog() -> Arc<dyn cogzilla_catalog::catalog::SceneCatalog> {
     Arc::new(
         MosaicJsonCatalog::from_json_str(
-            r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["https://example.com/startup.tif"]}}"#,
+            r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"":["https://example.com/startup.tif"]}}"#,
         )
         .expect("valid startup MosaicJSON"),
     )
@@ -469,7 +469,7 @@ async fn validate_endpoint_accepts_valid_mosaicjson_and_rejects_invalid_payloads
             "maxzoom": 4,
             "quadkey_zoom": 0,
             "bounds": [-180.0, -85.0, 180.0, 85.0],
-            "tiles": { "0": ["https://example.com/a.tif"] }
+            "tiles": { "": ["https://example.com/a.tif"] }
         })
         .to_string(),
     );
