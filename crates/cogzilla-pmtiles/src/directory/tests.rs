@@ -43,10 +43,15 @@ fn test_header() -> PmTilesHeader {
 }
 
 #[test]
-fn encode_and_parse_empty_contiguous_and_noncontiguous_directories() {
-    let empty = encode_uncompressed_directory(&[]).unwrap();
-    assert_eq!(empty, vec![0]);
-    assert!(parse_uncompressed_directory(&empty).unwrap().is_empty());
+fn encode_and_parse_contiguous_and_noncontiguous_directories() {
+    assert!(matches!(
+        encode_uncompressed_directory(&[]),
+        Err(PmTilesError::InvalidDirectory(_))
+    ));
+    assert!(matches!(
+        parse_uncompressed_directory(&[0]),
+        Err(PmTilesError::InvalidDirectory(_))
+    ));
 
     let entries = vec![
         DirEntry {
@@ -129,7 +134,12 @@ fn encode_uncompressed_directory_rejects_unsorted_and_offset_overflow() {
 #[test]
 fn directory_rejects_zero_stored_length_for_tiles_and_leaves() {
     for run_length in [0, 1] {
-        let entry = DirEntry { tile_id: 0, offset: 0, length: 0, run_length };
+        let entry = DirEntry {
+            tile_id: 0,
+            offset: 0,
+            length: 0,
+            run_length,
+        };
         assert!(matches!(
             encode_uncompressed_directory(&[entry]),
             Err(PmTilesError::InvalidDirectory(_))
@@ -194,6 +204,22 @@ fn parse_uncompressed_directory_rejects_corrupt_and_overflow_inputs() {
     id_overflow.extend_from_slice(&[1, 1, 1, 1, 1, 1]);
     assert!(matches!(
         parse_uncompressed_directory(&id_overflow),
+        Err(PmTilesError::InvalidDirectory(_))
+    ));
+
+    // Duplicate tile_id (delta == 0 after first entry) is rejected on read.
+    let mut dup_ids = Vec::new();
+    write_varint(&mut dup_ids, 2); // count
+    write_varint(&mut dup_ids, 5); // tile_id[0] = 5
+    write_varint(&mut dup_ids, 0); // tile_id[1] = 5 (duplicate)
+    write_varint(&mut dup_ids, 1); // run_length[0]
+    write_varint(&mut dup_ids, 1); // run_length[1]
+    write_varint(&mut dup_ids, 4); // length[0]
+    write_varint(&mut dup_ids, 4); // length[1]
+    write_varint(&mut dup_ids, 1); // offset[0] = 0
+    write_varint(&mut dup_ids, 0); // offset[1] = contiguous
+    assert!(matches!(
+        parse_uncompressed_directory(&dup_ids),
         Err(PmTilesError::InvalidDirectory(_))
     ));
 
@@ -368,8 +394,14 @@ fn empty_sections_reject_one_byte_entries() {
     hdr.tile_data_bytes = 0;
     hdr.leaf_dirs_bytes = 0;
     for entry in [
-        DirLookup::Tile { offset: 0, length: 1 },
-        DirLookup::Leaf { offset: 0, length: 1 },
+        DirLookup::Tile {
+            offset: 0,
+            length: 1,
+        },
+        DirLookup::Leaf {
+            offset: 0,
+            length: 1,
+        },
     ] {
         assert!(matches!(
             resolve_dir_lookup(&hdr, entry),
@@ -427,25 +459,26 @@ fn find_tile_and_find_tile_async_cover_hits_misses_errors_and_leaf_depth() {
     assert!(matches!(truncated, Err(PmTilesError::InvalidDirectory(_))));
 
     // Async hit, miss, and Fetch error preservation
-    let async_desc = block_on_ready(hdr.find_tile_async(
-        TileCoord::new(4, 5, 2),
-        |r| core::future::ready(Ok::<_, &'static str>(&archive[r.start as usize..r.end as usize])),
-    ))
+    let async_desc = block_on_ready(hdr.find_tile_async(TileCoord::new(4, 5, 2), |r| {
+        core::future::ready(Ok::<_, &'static str>(
+            &archive[r.start as usize..r.end as usize],
+        ))
+    }))
     .unwrap()
     .expect("async tile should exist");
     assert_eq!(async_desc, desc);
 
-    let async_miss = block_on_ready(hdr.find_tile_async(
-        TileCoord::new(4, 15, 15),
-        |r| core::future::ready(Ok::<_, &'static str>(&archive[r.start as usize..r.end as usize])),
-    ))
+    let async_miss = block_on_ready(hdr.find_tile_async(TileCoord::new(4, 15, 15), |r| {
+        core::future::ready(Ok::<_, &'static str>(
+            &archive[r.start as usize..r.end as usize],
+        ))
+    }))
     .unwrap();
     assert!(async_miss.is_none());
 
-    let async_err = block_on_ready(hdr.find_tile_async(
-        TileCoord::new(4, 0, 0),
-        |_| core::future::ready(Err::<&[u8], _>("io timeout")),
-    ));
+    let async_err = block_on_ready(hdr.find_tile_async(TileCoord::new(4, 0, 0), |_| {
+        core::future::ready(Err::<&[u8], _>("io timeout"))
+    }));
     assert!(matches!(
         async_err,
         Err(LookupError::Fetch {

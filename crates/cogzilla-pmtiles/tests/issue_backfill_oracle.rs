@@ -18,7 +18,6 @@ fn minimal_header_bytes(root_dir_offset: u64, root_dir_bytes: u64) -> [u8; 127] 
 }
 
 #[test]
-#[ignore = "tracks #2809: PmTilesHeader::parse accepts root directory extending past 16 KiB window"]
 fn header_rejects_root_dir_past_16kib_2809() {
     let buf = minimal_header_bytes(127, 16_258);
     let err = PmTilesHeader::parse(&buf);
@@ -29,7 +28,6 @@ fn header_rejects_root_dir_past_16kib_2809() {
 }
 
 #[test]
-#[ignore = "tracks #2809: directory parser and encoder accept 0-entry directories"]
 fn directory_rejects_empty_entries_2809() {
     assert!(
         parse_uncompressed_directory(&[0]).is_err(),
@@ -42,7 +40,6 @@ fn directory_rejects_empty_entries_2809() {
 }
 
 #[test]
-#[ignore = "tracks #2809: directory parser and encoder accept duplicate tile_id entries"]
 fn directory_rejects_duplicate_tile_ids_2809() {
     let dup = [
         DirEntry {
@@ -66,7 +63,6 @@ fn directory_rejects_duplicate_tile_ids_2809() {
 }
 
 #[test]
-#[ignore = "tracks #2809: lookup_entry misses tile_id == u64::MAX due to saturating_add comparison"]
 fn lookup_entry_finds_u64_max_tile_id_2809() {
     let entries = [DirEntry {
         tile_id: u64::MAX,

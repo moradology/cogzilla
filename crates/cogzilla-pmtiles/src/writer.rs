@@ -13,7 +13,9 @@ use serde_json::Value;
 
 use crate::PmTilesError;
 use crate::directory::{DirEntry, compress_pmtiles_bytes, encode_directory};
-use crate::header::{Compression, PMTILES_HEADER_LEN, PmTilesHeader, TileType, xyz_wgs84_bounds};
+use crate::header::{
+    Compression, PMTILES_HEADER_LEN, PmTilesHeader, TileType, check_root_dir_span, xyz_wgs84_bounds,
+};
 use crate::hilbert::{tile_id_to_zxy, zxy_to_tile_id};
 
 const MAX_ROOT_BYTES: usize = 16_384 - PMTILES_HEADER_LEN;
@@ -192,8 +194,8 @@ impl ArchiveLayout {
         tile_data_len: u64,
     ) -> Result<(PmTilesHeader, Vec<u8>), PmTilesError> {
         let comp = self.internal_compression;
-        let meta_json =
-            serde_json::to_vec(metadata).map_err(|e| PmTilesError::InvalidMetadata(e.to_string()))?;
+        let meta_json = serde_json::to_vec(metadata)
+            .map_err(|e| PmTilesError::InvalidMetadata(e.to_string()))?;
         let compressed_meta = compress_pmtiles_bytes(&meta_json, comp)?;
 
         // Build root directory; if larger than `max_root_bytes`, split into leaf directories.
@@ -224,6 +226,7 @@ impl ArchiveLayout {
         }
 
         let root_dir_offset = PMTILES_HEADER_LEN as u64;
+        check_root_dir_span(root_dir_offset, root_bytes.len() as u64)?;
         let json_metadata_offset = root_dir_offset + root_bytes.len() as u64;
         let leaf_dirs_offset = json_metadata_offset + compressed_meta.len() as u64;
         let tile_data_offset = leaf_dirs_offset + leaf_dirs_bytes.len() as u64;
@@ -319,7 +322,12 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
             contents: 0,
             addressed: 0,
             zooms: None,
-            extent: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            extent: [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
             bounds: None,
             tile_type,
             internal_compression: Compression::Gzip,
@@ -355,7 +363,10 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
     /// Longitudes are clamped to `[-180, 180]` and latitudes to `[-90, 90]`.
     pub fn with_bounds(mut self, bounds: [f64; 4]) -> Self {
         let [w, s, e, n] = bounds;
-        let (lon, lat) = (|v: f64| v.clamp(-180.0, 180.0), |v: f64| v.clamp(-90.0, 90.0));
+        let (lon, lat) = (
+            |v: f64| v.clamp(-180.0, 180.0),
+            |v: f64| v.clamp(-90.0, 90.0),
+        );
         self.bounds = Some([lon(w), lat(s), lon(e), lat(n)]);
         self
     }
@@ -405,7 +416,12 @@ impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
         {
             last.run_length += 1;
         } else {
-            self.entries.push(DirEntry { tile_id, offset, length, run_length: 1 });
+            self.entries.push(DirEntry {
+                tile_id,
+                offset,
+                length,
+                run_length: 1,
+            });
         }
         Ok(())
     }
