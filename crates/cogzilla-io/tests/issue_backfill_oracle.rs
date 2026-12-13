@@ -140,7 +140,6 @@ async fn cached_store_unconditional_conditional_preserves_validator_2803() {
 }
 
 #[test]
-#[ignore = "tracks #2807: hand-rolled parse_aws_json_credentials corrupts \\uXXXX escapes"]
 fn parse_aws_json_credentials_decodes_unicode_escapes_2807() {
     let json = r#"{
         "AccessKeyId": "AKIAEXAMPLE",

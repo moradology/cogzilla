@@ -692,40 +692,22 @@ async fn fetch_imds_v2_credentials(
         .ensure_valid("aws-imds")
 }
 
-/// Minimal dependency-free JSON parser for AWS ECS / IMDSv2 credential responses
-/// (`AccessKeyId`, `SecretAccessKey`, `Token`, `Expiration`).
+/// Parse AWS ECS / IMDSv2 / credential-process JSON responses
+/// (`AccessKeyId`, `SecretAccessKey`, `Token`/`SessionToken`, `Expiration`).
 pub fn parse_aws_json_credentials(body: &str) -> Option<AwsCredentials> {
-    fn extract_str(json: &str, key: &str) -> Option<String> {
-        let needle = format!("\"{key}\"");
-        let idx = json.find(&needle)?;
-        let rest = &json[idx + needle.len()..];
-        let colon = rest.find(':')?;
-        let after = rest[colon + 1..].trim_start();
-        if !after.starts_with('"') {
-            return None;
-        }
-        let inner = &after[1..];
-        let mut out = String::new();
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                if let Some(esc) = chars.next() {
-                    out.push(esc);
-                }
-            } else if c == '"' {
-                return Some(out);
-            } else {
-                out.push(c);
-            }
-        }
-        None
-    }
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let object = value.as_object()?;
+    let get_str = |key: &str| object.get(key).and_then(serde_json::Value::as_str);
 
-    let access_key = extract_str(body, "AccessKeyId")?;
-    let secret_key = extract_str(body, "SecretAccessKey")?;
-    let session_token = extract_str(body, "Token").filter(|s| !s.is_empty());
-    let ttl_secs = extract_str(body, "Expiration")
-        .and_then(|s| parse_iso8601_utc_epoch(&s))
+    let access_key = get_str("AccessKeyId")?.to_owned();
+    let secret_key = get_str("SecretAccessKey")?.to_owned();
+    let session_token = get_str("Token")
+        .filter(|s| !s.is_empty())
+        .or_else(|| get_str("SessionToken").filter(|s| !s.is_empty()))
+        .map(str::to_owned);
+    let ttl_secs = get_str("Expiration")
+        .and_then(parse_iso8601_utc_epoch)
         .and_then(|exp_epoch| {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
