@@ -195,11 +195,12 @@ pub fn encode_quantized_mesh(
         vertex_of,
     } = martini.mesh(max_error.max(0.0), min_depth);
     let h = &martini.heights;
-    // Header range covers the whole sampled lattice, so simplified-away peaks still count.
-    let (min_h, max_h) = heights
+    // Header range covers the whole substituted lattice (including nodata-substituted 0.0 and
+    // simplified-away peaks) so quantized heights, bounding spheres, and cross-tile seams agree.
+    let (min_h, max_h) = h
         .iter()
-        .filter(|v| v.is_finite())
-        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
+        .copied()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
             (lo.min(v), hi.max(v))
         });
     let span = f64::from(max_h) - f64::from(min_h);
@@ -238,7 +239,11 @@ pub fn encode_quantized_mesh(
             } else {
                 0
             };
-            ([u, v, hq], ell.geodetic_sin_cos_to_ecef(lat, lon, height))
+            let decoded_height = f64::from(min_h) + f64::from(hq) / QMAX * span;
+            (
+                [u, v, hq],
+                ell.geodetic_sin_cos_to_ecef(lat, lon, decoded_height),
+            )
         })
         .unzip();
     let center = ell.geodetic_to_ecef(
@@ -639,5 +644,73 @@ mod tests {
         let mut h = vec![5.0; 65 * 65];
         h[10] = f32::NAN;
         assert!(encode_quantized_mesh(&h, 65, B, 1.0).is_some());
+    }
+
+    #[test]
+    fn partial_nodata_includes_zero_in_header_and_quantized_heights() {
+        let ell = Ellipsoid::WGS84;
+        let assert_decoded_in_sphere = |d: &DecodedMesh, bounds: [f64; 4]| {
+            let [w, s, e, n] = bounds;
+            let center = [d.header[3], d.header[4], d.header[5]];
+            let radius = d.header[6];
+            let span = f64::from(d.max_h) - f64::from(d.min_h);
+            for &[u, v, hq] in &d.uvh {
+                let lon = w + (e - w) * f64::from(u) / QMAX;
+                let lat = s + (n - s) * f64::from(v) / QMAX;
+                let height = f64::from(d.min_h) + f64::from(hq) / QMAX * span;
+                let p = ell.geodetic_to_ecef(lon, lat, height);
+                let dist = ((p[0] - center[0]).powi(2)
+                    + (p[1] - center[1]).powi(2)
+                    + (p[2] - center[2]).powi(2))
+                .sqrt();
+                assert!(
+                    dist <= radius + 1e-6,
+                    "decoded vertex outside bounding sphere: dist={dist} > radius={radius}"
+                );
+            }
+        };
+
+        // High-altitude tile (1000..=3000 m) with a NaN corner substituted to 0.0.
+        let mut high = grid_of(9, |x, y| 1000.0 + (x + y) * 125.0);
+        high[0] = f32::NAN;
+        let d_high = decode_quantized_mesh(&encode_quantized_mesh(&high, 9, B, 0.0).unwrap());
+        assert_eq!(d_high.min_h, 0.0);
+        assert_eq!(d_high.max_h, 3000.0);
+        let nw_high = d_high
+            .uvh
+            .iter()
+            .find(|v| v[0] == 0 && v[1] == QMAX as u16)
+            .expect("NW corner vertex");
+        assert_eq!(nw_high[2], 0, "nodata corner should quantize to 0 (0.0 m)");
+        assert_decoded_in_sphere(&d_high, B);
+
+        // Below-sea-level tile (-400..=-300 m) with a NaN corner substituted to 0.0.
+        let mut low = grid_of(9, |x, y| -400.0 + (x + y) * 6.25);
+        low[0] = f32::NAN;
+        let d_low = decode_quantized_mesh(&encode_quantized_mesh(&low, 9, B, 0.0).unwrap());
+        assert_eq!(d_low.min_h, -393.75);
+        assert_eq!(d_low.max_h, 0.0);
+        let nw_low = d_low
+            .uvh
+            .iter()
+            .find(|v| v[0] == 0 && v[1] == QMAX as u16)
+            .expect("NW corner vertex");
+        assert_eq!(
+            nw_low[2], QMAX as u16,
+            "nodata corner should quantize to QMAX (0.0 m)"
+        );
+        assert_decoded_in_sphere(&d_low, B);
+
+        // Rounding quantization upward to max_h must still stay inside the bounding sphere.
+        let mut rounded = vec![3000.0f32; 9];
+        for i in [0, 2, 6, 8] {
+            rounded[i] = 2999.96;
+        }
+        rounded[4] = f32::NAN;
+        let bounds = [-0.005, -0.005, 0.005, 0.005];
+        let d_round =
+            decode_quantized_mesh(&encode_quantized_mesh(&rounded, 3, bounds, 0.0).unwrap());
+        assert_eq!((d_round.min_h, d_round.max_h), (0.0, 3000.0));
+        assert_decoded_in_sphere(&d_round, bounds);
     }
 }
