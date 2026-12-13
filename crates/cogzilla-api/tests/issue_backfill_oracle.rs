@@ -34,7 +34,6 @@ impl Drop for TempCog {
 }
 
 #[tokio::test]
-#[ignore = "tracks #2838: OGC Coverages Accept uses raw substring matching and ignores q=0 exclusions"]
 async fn coverages_accept_respects_q_zero_exclusion_2838() {
     let cog = TempCog::new("2838_accept");
     let url = cog.0.to_string_lossy();
@@ -60,7 +59,6 @@ async fn coverages_accept_respects_q_zero_exclusion_2838() {
 }
 
 #[tokio::test]
-#[ignore = "tracks #2838: OGC Coverages Accept substring match falsely treats image/apng as image/png"]
 async fn coverages_accept_does_not_match_apng_as_png_2838() {
     let cog = TempCog::new("2838_apng");
     let url = cog.0.to_string_lossy();
