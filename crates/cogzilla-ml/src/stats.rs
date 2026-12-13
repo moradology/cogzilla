@@ -5,14 +5,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cogzilla_tiler::{
-    BurnedLabels, ByteStore, CogBlockStore, TilerContext, ZarrCaches,
-    quantile_linear_type7_f32,
+    BurnedLabels, ByteStore, CogBlockStore, TilerContext, ZarrCaches, quantile_linear_type7_f32,
 };
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::MlError;
-use crate::chip::{EvaluatedPatch, evaluate_patch, preload_labels};
+use crate::chip::{EvaluatedPatch, MosaicCatalogCache, evaluate_patch_inner, preload_labels};
 use crate::manifest::{ManifestPatch, write_atomic};
 use crate::morton::SplitMix64;
 use crate::recipe::DatasetRecipe;
@@ -201,6 +200,7 @@ where
 
     let ctx = Arc::new(TilerContext::new(store.clone(), 64 * 1024 * 1024));
     let zarr_caches = Arc::new(ZarrCaches::default());
+    let mosaic_catalogs = Arc::new(MosaicCatalogCache::default());
     let loaded_labels = preload_labels(store, &cfg.recipe).await?;
     let recipe = Arc::new(cfg.recipe.clone());
 
@@ -208,14 +208,18 @@ where
     let mut labels = LabelCounts::default();
     let mut patches_sampled = 0usize;
 
-    let mut st = stream::iter(selected.into_iter().map(move |patch| {
-        let ctx_c = ctx.clone();
-        let zc = zarr_caches.clone();
-        let rec = recipe.clone();
-        let lbl = loaded_labels.clone();
-        async move { evaluate_patch(ctx_c, zc, &patch, &rec, lbl.as_ref(), 0.0).await }
-    }))
-    .buffered(cfg.concurrency.max(1));
+    let mut st =
+        stream::iter(selected.into_iter().map(move |patch| {
+            let ctx_c = ctx.clone();
+            let zc = zarr_caches.clone();
+            let mc = mosaic_catalogs.clone();
+            let rec = recipe.clone();
+            let lbl = loaded_labels.clone();
+            async move {
+                evaluate_patch_inner(ctx_c, zc, Some(mc), &patch, &rec, lbl.as_ref(), 0.0).await
+            }
+        }))
+        .buffered(cfg.concurrency.max(1));
 
     while let Some(res) = st.next().await {
         let Some(ep) = res? else {
@@ -254,11 +258,23 @@ fn accumulate_patch(
 ) -> Result<(), MlError> {
     for m in &ep.modalities {
         let pixels = m.width * m.height;
-        let band_name = |c: usize| m.band_names.get(c).cloned().unwrap_or_else(|| format!("b{}", c + 1));
-        let entry = mod_accs
-            .entry(m.name.clone())
-            .or_insert_with(|| (0..m.channels).map(|c| WelfordChannel::new(band_name(c))).collect());
-        if entry.len() != m.channels || entry.iter().enumerate().any(|(c, ch)| ch.band != band_name(c)) {
+        let band_name = |c: usize| {
+            m.band_names
+                .get(c)
+                .cloned()
+                .unwrap_or_else(|| format!("b{}", c + 1))
+        };
+        let entry = mod_accs.entry(m.name.clone()).or_insert_with(|| {
+            (0..m.channels)
+                .map(|c| WelfordChannel::new(band_name(c)))
+                .collect()
+        });
+        if entry.len() != m.channels
+            || entry
+                .iter()
+                .enumerate()
+                .any(|(c, ch)| ch.band != band_name(c))
+        {
             return Err(MlError::InvalidArgument(format!(
                 "patch {:?}, modality {:?}: band count or names differ from earlier patches",
                 ep.patch.patch_id, m.name
@@ -302,9 +318,13 @@ impl LabelCounts {
         let class_counts = self.counts;
         let total_pixels = class_counts.values().sum::<u64>();
         let n_classes = class_counts.len().max(1) as f64;
-        let frequency =
-            |cls: &i64, count: u64| count as f64 / self.pixels_in_containing_patches[cls].max(1) as f64;
-        let mut freqs: Vec<_> = class_counts.iter().map(|(cls, &cnt)| frequency(cls, cnt)).collect();
+        let frequency = |cls: &i64, count: u64| {
+            count as f64 / self.pixels_in_containing_patches[cls].max(1) as f64
+        };
+        let mut freqs: Vec<_> = class_counts
+            .iter()
+            .map(|(cls, &cnt)| frequency(cls, cnt))
+            .collect();
         freqs.sort_by(|a, b| a.total_cmp(b));
         let median_freq = if freqs.is_empty() {
             1.0
@@ -318,7 +338,11 @@ impl LabelCounts {
         let mut med = BTreeMap::new();
         for (&cls, &cnt) in &class_counts {
             let freq = frequency(&cls, cnt);
-            let inv_w = if cnt > 0 { (total_pixels as f64) / (n_classes * (cnt as f64)) } else { 0.0 };
+            let inv_w = if cnt > 0 {
+                (total_pixels as f64) / (n_classes * (cnt as f64))
+            } else {
+                0.0
+            };
             let med_w = if freq > 0.0 { median_freq / freq } else { 0.0 };
             inv.insert(cls, inv_w);
             med.insert(cls, med_w);

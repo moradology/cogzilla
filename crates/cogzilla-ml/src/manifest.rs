@@ -282,6 +282,17 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
     let leaf_ymin = meta.leaf_by_path(&["bbox", "ymin"]).map(|l| l.leaf_index());
     let leaf_xmax = meta.leaf_by_path(&["bbox", "xmax"]).map(|l| l.leaf_index());
     let leaf_ymax = meta.leaf_by_path(&["bbox", "ymax"]).map(|l| l.leaf_index());
+    let bbox_leaf_count = [leaf_xmin, leaf_ymin, leaf_xmax, leaf_ymax]
+        .into_iter()
+        .flatten()
+        .count();
+    if bbox_leaf_count != 0 && bbox_leaf_count != 4 {
+        return Err(MlError::InvalidArgument(
+            "manifest parquet has incomplete 'bbox' struct columns (expected xmin, ymin, xmax, ymax)"
+                .into(),
+        ));
+    }
+    let has_bbox_cols = bbox_leaf_count == 4;
     let leaf_scenes = meta.leaf_by_path(&["scene_ids"]).map(|l| l.leaf_index());
     let leaf_ts = meta.leaf_by_path(&["timestamp"]).map(|l| l.leaf_index());
 
@@ -327,7 +338,7 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
         let mut opt_f64 = |li: Option<usize>| -> Result<Vec<Option<f64>>, MlError> {
             match li.and_then(|i| cols.take(i)) {
                 Some(dc) => Ok(dc.into_flat_f64()?),
-                None => Ok(vec![Some(0.0); n_rows]),
+                None => Ok(vec![None; n_rows]),
             }
         };
         let xmins = opt_f64(leaf_xmin)?;
@@ -387,16 +398,42 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
             })?;
             let width: u32 = req_pos_int(widths[i], rg_idx, i, &patch_id, "width")?;
             let height: u32 = req_pos_int(heights[i], rg_idx, i, &patch_id, "height")?;
-            let bbox = [
-                xmins[i].unwrap_or(0.0),
-                ymins[i].unwrap_or(0.0),
-                xmaxs[i].unwrap_or(0.0),
-                ymaxs[i].unwrap_or(0.0),
-            ];
-            let scene_ids: Vec<String> = scenes[i]
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
+            let bbox = if has_bbox_cols {
+                let req_coord = |v: Option<f64>, name: &str| -> Result<f64, MlError> {
+                    v.ok_or_else(|| {
+                        MlError::InvalidArgument(format!(
+                            "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) has null 'bbox.{name}'"
+                        ))
+                    })
+                };
+                [
+                    req_coord(xmins[i], "xmin")?,
+                    req_coord(ymins[i], "ymin")?,
+                    req_coord(xmaxs[i], "xmax")?,
+                    req_coord(ymaxs[i], "ymax")?,
+                ]
+            } else {
+                let crs = CrsModel::from_epsg(u32::from(epsg))?;
+                let aff = Affine2D {
+                    a: affine[0],
+                    b: affine[1],
+                    c: affine[2],
+                    d: affine[3],
+                    e: affine[4],
+                    f: affine[5],
+                };
+                let gb = GeoBox::new(crs, aff, width, height)
+                    .map_err(|e| MlError::InvalidArgument(e.to_string()))?;
+                gb.bounds_wgs84()
+            };
+            let scene_ids: Vec<String> = match scenes[i].as_deref() {
+                None => Vec::new(),
+                Some(s) => serde_json::from_str(s).map_err(|e| {
+                    MlError::InvalidArgument(format!(
+                        "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) invalid 'scene_ids': {e}"
+                    ))
+                })?,
+            };
             let patch = ManifestPatch {
                 patch_id,
                 epsg,
