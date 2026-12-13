@@ -357,6 +357,13 @@ fn resolve_dem_algorithm_and_pixel_size_uses_ground_meters_at_high_latitude() {
             z_factor: 1.0,
             penumbra_deg: 0.0,
         },
+        cogzilla_kernel::DemAlgorithm::Tri { normalize: true },
+        cogzilla_kernel::DemAlgorithm::Roughness { normalize: true },
+        cogzilla_kernel::DemAlgorithm::Tpi {
+            radius: 4,
+            radius_m: None,
+            normalize: true,
+        },
     ] {
         let (resolved, px) =
             super::render::resolve_dem_algorithm_and_pixel_size(alg, tile, 256, merc_px);
@@ -371,6 +378,13 @@ fn resolve_dem_algorithm_and_pixel_size_uses_ground_meters_at_high_latitude() {
             azimuth_deg: 315.0,
             altitude_deg: 45.0,
             z_factor: 1.0,
+        },
+        cogzilla_kernel::DemAlgorithm::Tri { normalize: false },
+        cogzilla_kernel::DemAlgorithm::Roughness { normalize: false },
+        cogzilla_kernel::DemAlgorithm::Tpi {
+            radius: 4,
+            radius_m: None,
+            normalize: false,
         },
     ] {
         let (resolved, px) =
