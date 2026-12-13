@@ -21,11 +21,51 @@ fn array_json(shape: &[u64], dims: &[&str], extra_attrs: serde_json::Value) -> s
 async fn selects_variables_refuses_ranks_and_extracts_valid_range() {
     let store = crate::fixture::ZarrFixtureBuilder::v3()
         .consolidated(true)
-        .array_meta("y", &[8], &[8], "float32", &["y"], serde_json::json!("NaN"), serde_json::json!({}))
-        .array_meta("x", &[8], &[8], "float32", &["x"], serde_json::json!("NaN"), serde_json::json!({}))
-        .array_meta("a2d", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"valid_range": [0.0, 100.0]}))
-        .array_meta("b3d", &[8, 8, 3], &[8, 8, 3], "float32", &["y", "x", "band"], serde_json::json!("NaN"), serde_json::json!({}))
-        .array_meta("c4d", &[2, 2, 8, 8], &[2, 2, 8, 8], "float32", &["e", "t", "y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "y",
+            &[8],
+            &[8],
+            "float32",
+            &["y"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
+        .array_meta(
+            "x",
+            &[8],
+            &[8],
+            "float32",
+            &["x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
+        .array_meta(
+            "a2d",
+            &[8, 8],
+            &[8, 8],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"valid_range": [0.0, 100.0]}),
+        )
+        .array_meta(
+            "b3d",
+            &[8, 8, 3],
+            &[8, 8, 3],
+            "float32",
+            &["y", "x", "band"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
+        .array_meta(
+            "c4d",
+            &[2, 2, 8, 8],
+            &[2, 2, 8, 8],
+            "float32",
+            &["e", "t", "y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .build_memory();
     let h = ZarrHierarchy::open(&store).await.unwrap();
 
@@ -35,7 +75,9 @@ async fn selects_variables_refuses_ranks_and_extracts_valid_range() {
 
     // Missing variable lists available ones
     let miss = select_variable(&h, None, Some("nope")).unwrap_err();
-    assert!(matches!(&miss, ZarrError::VariableNotFound { requested, available } if requested == "nope" && available.contains(&"a2d".to_string())));
+    assert!(
+        matches!(&miss, ZarrError::VariableNotFound { requested, available } if requested == "nope" && available.contains(&"a2d".to_string()))
+    );
 
     // 2-D variable carries valid_min/valid_max out of valid_range
     let s2 = select_variable(&h, None, Some("a2d")).unwrap();
@@ -158,18 +200,60 @@ async fn select_variable_handles_root_array_auto_select_and_multi_variable() {
     assert_eq!(sel_empty.name, "");
 
     let err_named = select_variable(&h_root, None, Some("other")).unwrap_err();
-    assert!(matches!(err_named, ZarrError::VariableNotFound { ref requested, .. } if requested == "other"));
+    assert!(
+        matches!(err_named, ZarrError::VariableNotFound { ref requested, .. } if requested == "other")
+    );
 
     // 2. Single-variable auto-select and multi-variable select_variables in a subgroup
     let group_store = crate::fixture::ZarrFixtureBuilder::v3()
         .consolidated(true)
         .group("solo", serde_json::json!({}))
-        .array_meta("solo/y", &[4], &[4], "float32", &["y"], serde_json::json!("NaN"), serde_json::json!({}))
-        .array_meta("solo/x", &[4], &[4], "float32", &["x"], serde_json::json!("NaN"), serde_json::json!({}))
-        .array_meta("solo/temp", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "solo/y",
+            &[4],
+            &[4],
+            "float32",
+            &["y"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
+        .array_meta(
+            "solo/x",
+            &[4],
+            &[4],
+            "float32",
+            &["x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
+        .array_meta(
+            "solo/temp",
+            &[4, 4],
+            &[4, 4],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .group("multi", serde_json::json!({}))
-        .array_meta("multi/r", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
-        .array_meta("multi/g", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "multi/r",
+            &[4, 4],
+            &[4, 4],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
+        .array_meta(
+            "multi/g",
+            &[4, 4],
+            &[4, 4],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .build_memory();
     let h = ZarrHierarchy::open(&group_store).await.unwrap();
 
@@ -202,18 +286,67 @@ async fn select_variable_handles_root_array_auto_select_and_multi_variable() {
 async fn valid_min_max_precedence_and_partial_fallback() {
     let store = crate::fixture::ZarrFixtureBuilder::v3()
         .consolidated(true)
-        .array_meta("explicit", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"valid_min": -10.0, "valid_max": 50.0, "valid_range": [0.0, 100.0]}))
-        .array_meta("min_plus_range", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"valid_min": 5.0, "valid_range": [0.0, 99.0]}))
-        .array_meta("max_plus_range", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"valid_max": 42.0, "valid_range": [-5.0, 99.0]}))
-        .array_meta("bad_range", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"valid_range": [1.0, 2.0, 3.0]}))
-        .array_meta("none", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "explicit",
+            &[4, 4],
+            &[4, 4],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"valid_min": -10.0, "valid_max": 50.0, "valid_range": [0.0, 100.0]}),
+        )
+        .array_meta(
+            "min_plus_range",
+            &[4, 4],
+            &[4, 4],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"valid_min": 5.0, "valid_range": [0.0, 99.0]}),
+        )
+        .array_meta(
+            "max_plus_range",
+            &[4, 4],
+            &[4, 4],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"valid_max": 42.0, "valid_range": [-5.0, 99.0]}),
+        )
+        .array_meta(
+            "bad_range",
+            &[4, 4],
+            &[4, 4],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"valid_range": [1.0, 2.0, 3.0]}),
+        )
+        .array_meta(
+            "none",
+            &[4, 4],
+            &[4, 4],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .build_memory();
     let h = ZarrHierarchy::open(&store).await.unwrap();
     let g = h.group(None).unwrap();
 
-    assert_eq!(valid_min_max(g.array("explicit").unwrap()), (Some(-10.0), Some(50.0)));
-    assert_eq!(valid_min_max(g.array("min_plus_range").unwrap()), (Some(5.0), Some(99.0)));
-    assert_eq!(valid_min_max(g.array("max_plus_range").unwrap()), (Some(-5.0), Some(42.0)));
+    assert_eq!(
+        valid_min_max(g.array("explicit").unwrap()),
+        (Some(-10.0), Some(50.0))
+    );
+    assert_eq!(
+        valid_min_max(g.array("min_plus_range").unwrap()),
+        (Some(5.0), Some(99.0))
+    );
+    assert_eq!(
+        valid_min_max(g.array("max_plus_range").unwrap()),
+        (Some(-5.0), Some(42.0))
+    );
     assert_eq!(valid_min_max(g.array("bad_range").unwrap()), (None, None));
     assert_eq!(valid_min_max(g.array("none").unwrap()), (None, None));
 }

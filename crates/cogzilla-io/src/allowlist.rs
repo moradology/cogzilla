@@ -95,11 +95,7 @@ impl UrlAllowlist {
     /// falls outside `self.allowed_prefixes`.
     pub fn check_url(&self, uri: &str) -> Result<(), IoError> {
         if !self.allowed_prefixes.is_empty()
-            && !matches_any_prefix_with_opts(
-                &self.allowed_prefixes,
-                uri,
-                self.resolve_symlinks,
-            )
+            && !matches_any_prefix_with_opts(&self.allowed_prefixes, uri, self.resolve_symlinks)
         {
             return Err(IoError::Forbidden(crate::error::redact_http_url(uri)));
         }
@@ -217,11 +213,7 @@ pub fn matches_any_prefix(prefixes: &[String], uri: &str) -> bool {
 }
 
 /// Same as [`matches_any_prefix`], with opt-in symlink canonicalization for local paths.
-fn matches_any_prefix_with_opts(
-    prefixes: &[String],
-    uri: &str,
-    resolve_symlinks: bool,
-) -> bool {
+fn matches_any_prefix_with_opts(prefixes: &[String], uri: &str, resolve_symlinks: bool) -> bool {
     #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
     let _ = resolve_symlinks;
 
@@ -261,7 +253,10 @@ fn matches_any_prefix_with_opts(
     // `gs://allowed/public/?/../../../secret/key.tif` cannot bypass traversal checks.
     let is_http = effective_uri.starts_with("http://") || effective_uri.starts_with("https://");
     let inspect = if is_http {
-        effective_uri.split(['?', '#']).next().unwrap_or(effective_uri)
+        effective_uri
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(effective_uri)
     } else {
         effective_uri
     };
@@ -302,10 +297,12 @@ fn matches_any_prefix_with_opts(
             // `:80`/`:443`) so prefixes like `https://Bucket.Example.com:443/` still match
             // WHATWG-normalized URLs without relaxing path-boundary or scheme checks.
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            if cand_http && (p.starts_with("http://") || p.starts_with("https://"))
-                && let Ok(parsed_p) = reqwest::Url::parse(p) {
-                    return matches_prefix(parsed_p.as_str());
-                }
+            if cand_http
+                && (p.starts_with("http://") || p.starts_with("https://"))
+                && let Ok(parsed_p) = reqwest::Url::parse(p)
+            {
+                return matches_prefix(parsed_p.as_str());
+            }
             false
         })
     };
@@ -404,24 +401,24 @@ fn matches_any_prefix_with_opts(
 mod native {
     use super::*;
 
-fn global_allowlist() -> &'static UrlAllowlist {
-    static GLOBAL: OnceLock<UrlAllowlist> = OnceLock::new();
-    GLOBAL.get_or_init(UrlAllowlist::from_env)
-}
+    fn global_allowlist() -> &'static UrlAllowlist {
+        static GLOBAL: OnceLock<UrlAllowlist> = OnceLock::new();
+        GLOBAL.get_or_init(UrlAllowlist::from_env)
+    }
 
-/// Reject `uri` with [`IoError::Forbidden`] when an allowlist is configured
-/// and the location is outside it.
-pub fn check_uri_allowed(uri: &str) -> Result<(), IoError> {
-    global_allowlist().check_url(uri)
-}
+    /// Reject `uri` with [`IoError::Forbidden`] when an allowlist is configured
+    /// and the location is outside it.
+    pub fn check_uri_allowed(uri: &str) -> Result<(), IoError> {
+        global_allowlist().check_url(uri)
+    }
 
-/// Whether an allowlist is in force.
-pub fn allowlist_enabled() -> bool {
-    global_allowlist().is_enabled()
-}
+    /// Whether an allowlist is in force.
+    pub fn allowlist_enabled() -> bool {
+        global_allowlist().is_enabled()
+    }
 
-#[cfg(test)]
-mod tests;
+    #[cfg(test)]
+    mod tests;
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

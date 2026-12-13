@@ -18,21 +18,13 @@ pub enum TmsError {
     },
 
     #[error("invalid tile coordinate ({tms}/{z}/{x}/{y})")]
-    InvalidTileCoord {
-        tms: String,
-        z: u8,
-        x: u32,
-        y: u32,
-    },
+    InvalidTileCoord { tms: String, z: u8, x: u32, y: u32 },
 
     #[error("invalid GeoBox: {0}")]
     InvalidGeoBox(String),
 
     #[error("CRS mismatch: GeoBox CRS (EPSG:{expected:?}) is incompatible with EPSG:{actual}")]
-    CrsMismatch {
-        expected: Option<u32>,
-        actual: u32,
-    },
+    CrsMismatch { expected: Option<u32>, actual: u32 },
 
     #[error("invalid geographic coordinate: lon={lon}, lat={lat}")]
     InvalidCoord { lon: f64, lat: f64 },

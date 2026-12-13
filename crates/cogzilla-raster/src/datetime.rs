@@ -70,7 +70,11 @@ pub const fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
+    (
+        yoe + era * 400 + if m <= 2 { 1 } else { 0 },
+        m as u32,
+        d as u32,
+    )
 }
 
 /// Validate that `(y, m, d)` is a real proleptic-Gregorian calendar date.
@@ -164,8 +168,12 @@ pub struct CivilParseOptions {
 }
 
 impl CivilParseOptions {
-    pub const STRICT_RFC3339: Self = Self { strict_rfc3339: true };
-    pub const LENIENT: Self = Self { strict_rfc3339: false };
+    pub const STRICT_RFC3339: Self = Self {
+        strict_rfc3339: true,
+    };
+    pub const LENIENT: Self = Self {
+        strict_rfc3339: false,
+    };
 }
 
 fn digits(s: &str, min_len: usize, max_len: usize) -> Option<u32> {
@@ -196,10 +204,16 @@ fn parse_tz(tz: &str, strict: bool) -> Result<i64, CivilParseError> {
         _ => return Err(E::TzSuffix),
     };
     let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
-        (digits(h, 1, 2).ok_or(E::TzHours)?, digits(m, 2, 2).ok_or(E::TzMinutes)?)
+        (
+            digits(h, 1, 2).ok_or(E::TzHours)?,
+            digits(m, 2, 2).ok_or(E::TzMinutes)?,
+        )
     } else if (3..=4).contains(&rest.len()) && rest.is_ascii() {
         let (h, m) = rest.split_at(rest.len() - 2);
-        (digits(h, 1, 2).ok_or(E::TzHours)?, digits(m, 2, 2).ok_or(E::TzMinutes)?)
+        (
+            digits(h, 1, 2).ok_or(E::TzHours)?,
+            digits(m, 2, 2).ok_or(E::TzMinutes)?,
+        )
     } else if (1..=2).contains(&rest.len()) {
         (digits(rest, 1, 2).ok_or(E::TzHours)?, 0)
     } else {
@@ -256,7 +270,11 @@ pub fn parse_civil_fields(
     if d_parts.len() != 3 {
         return Err(E::DateShape);
     }
-    let (ylen, flen) = if strict { ((4, 4), (2, 2)) } else { ((1, 6), (1, 2)) };
+    let (ylen, flen) = if strict {
+        ((4, 4), (2, 2))
+    } else {
+        ((1, 6), (1, 2))
+    };
     let year = digits(d_parts[0], ylen.0, ylen.1).ok_or(E::Year)?;
     let month = digits(d_parts[1], flen.0, flen.1).ok_or(E::Month)?;
     let day = digits(d_parts[2], flen.0, flen.1).ok_or(E::Day)?;
@@ -264,7 +282,11 @@ pub fn parse_civil_fields(
         return Err(E::DateRange);
     }
     let mut out = CivilDateTimeFields {
-        year: if negative { -i64::from(year) } else { i64::from(year) },
+        year: if negative {
+            -i64::from(year)
+        } else {
+            i64::from(year)
+        },
         month,
         day,
         hour: 0,
@@ -377,7 +399,9 @@ pub fn format_utc_ns_rfc3339(ns: i128) -> Option<String> {
     } else {
         let frac_buf = format!("{frac_ns:09}");
         let frac = frac_buf.trim_end_matches('0');
-        Some(format!("{y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{frac}Z"))
+        Some(format!(
+            "{y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{frac}Z"
+        ))
     }
 }
 

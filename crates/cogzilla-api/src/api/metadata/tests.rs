@@ -1,6 +1,6 @@
 use super::*;
-use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::Affine2D;
+use cogzilla_tiler::CrsModel;
 use cogzilla_tms::lookup_tms;
 use cogzilla_zarr::{ZarrCrs, ZarrGrid};
 
@@ -118,7 +118,11 @@ fn build_stac_zarr_tilejson_formats_url_with_and_without_query() {
 #[test]
 fn build_zarr_tileset_list_and_single_tileset_json() {
     let geo = sample_zarr_geo();
-    let list = build_zarr_tileset_list_json(&geo, "https://zarr.example.com", "url=s3://b/z&variable=t2m");
+    let list = build_zarr_tileset_list_json(
+        &geo,
+        "https://zarr.example.com",
+        "url=s3://b/z&variable=t2m",
+    );
     let tilesets = list["tilesets"].as_array().unwrap();
     assert_eq!(tilesets.len(), ALL_TMS.len());
     assert_eq!(tilesets[0]["dataType"], "map");
@@ -154,7 +158,13 @@ fn build_zarr_tilejson_and_wmts_xml_honor_defaults_clamping_and_query_filtering(
     let geo = sample_zarr_geo();
     let tms = lookup_tms("WebMercatorQuad").unwrap();
 
-    let tj = build_zarr_tilejson(tms, &geo, "temperature", "https://zarr.example.com/", "variable=temperature");
+    let tj = build_zarr_tilejson(
+        tms,
+        &geo,
+        "temperature",
+        "https://zarr.example.com/",
+        "variable=temperature",
+    );
     assert_eq!(tj["tilejson"], "3.0.0");
     assert_eq!(tj["name"], "temperature");
     assert_eq!(

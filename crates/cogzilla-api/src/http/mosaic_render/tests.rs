@@ -1,6 +1,6 @@
 use super::*;
-use cogzilla_tiler::RenderStyle;
 use crate::http::query::parse_query;
+use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::Selection;
 
 #[test]
@@ -28,7 +28,9 @@ fn filter_params_from_pq_propagates_filters_and_coverage_pruning_flag() {
 
 #[test]
 fn catalog_query_from_pq_propagates_bbox_and_filters() {
-    let pq = parse_query(Some("collections=sentinel&scan_limit=12&pixel_selection=first"));
+    let pq = parse_query(Some(
+        "collections=sentinel&scan_limit=12&pixel_selection=first",
+    ));
     let bbox = [-1000.0, -2000.0, 1000.0, 2000.0];
     let q = catalog_query_from_pq(&pq, bbox, None);
     assert_eq!(q.bbox_3857, bbox);
@@ -82,31 +84,56 @@ fn validate_mosaic_tile_params_enforces_min_and_max_bounds() {
 fn prepare_mosaic_pq_rewrites_asset_expressions_and_leaves_others_unchanged() {
     // No expression -> unchanged.
     let pq_none = parse_query(Some("assets=red,nir"));
-    assert!(matches!(prepare_mosaic_pq(&pq_none).unwrap(), Cow::Borrowed(_)));
+    assert!(matches!(
+        prepare_mosaic_pq(&pq_none).unwrap(),
+        Cow::Borrowed(_)
+    ));
 
     // Expression without assets -> unchanged.
     let pq_no_assets = parse_query(Some("expression=b1+b2"));
-    assert!(matches!(prepare_mosaic_pq(&pq_no_assets).unwrap(), Cow::Borrowed(_)));
+    assert!(matches!(
+        prepare_mosaic_pq(&pq_no_assets).unwrap(),
+        Cow::Borrowed(_)
+    ));
 
     // Expression not referencing asset names -> unchanged.
     let pq_band_expr = parse_query(Some("assets=red,nir&expression=b1-b2"));
-    assert!(matches!(prepare_mosaic_pq(&pq_band_expr).unwrap(), Cow::Borrowed(_)));
+    assert!(matches!(
+        prepare_mosaic_pq(&pq_band_expr).unwrap(),
+        Cow::Borrowed(_)
+    ));
 
     // Expression referencing asset names -> rewritten to b1/b2.
     let pq_asset_expr = parse_query(Some("assets=red,nir&expression=(nir-red)/(nir+red)"));
-    let Cow::Owned(rewritten) = prepare_mosaic_pq(&pq_asset_expr).unwrap() else { panic!("expected rewritten query") };
+    let Cow::Owned(rewritten) = prepare_mosaic_pq(&pq_asset_expr).unwrap() else {
+        panic!("expected rewritten query")
+    };
     assert_eq!(rewritten.expr_raw.as_deref(), Some("(b2-b1)/(b2+b1)"));
 }
 
 #[test]
 fn paint_rescales_respects_selected_band_count() {
-    let style = RenderStyle::MultiBand { bands_1based: vec![1] };
+    let style = RenderStyle::MultiBand {
+        bands_1based: vec![1],
+    };
     let pq_one = parse_query(Some("rescale=0,100"));
-    assert_eq!(render_ops::paint_rescales(&pq_one.rescale, &style, 1).unwrap(), vec![(0.0, 100.0)]);
-    assert_eq!(render_ops::paint_rescales(&pq_one.rescale, &style, 3).unwrap(), vec![(0.0, 100.0); 3]);
+    assert_eq!(
+        render_ops::paint_rescales(&pq_one.rescale, &style, 1).unwrap(),
+        vec![(0.0, 100.0)]
+    );
+    assert_eq!(
+        render_ops::paint_rescales(&pq_one.rescale, &style, 3).unwrap(),
+        vec![(0.0, 100.0); 3]
+    );
 
     // Unused 2nd channel percentile does not fail a 1-band gray selection, but fails 3-band RGB.
     let pq_extra_pct = parse_query(Some("rescale=0,100&rescale=p2,p98"));
-    assert_eq!(render_ops::paint_rescales(&pq_extra_pct.rescale, &style, 1).unwrap(), vec![(0.0, 100.0)]);
-    assert!(matches!(render_ops::paint_rescales(&pq_extra_pct.rescale, &style, 3), Err(TilerError::BadRequest(_))));
+    assert_eq!(
+        render_ops::paint_rescales(&pq_extra_pct.rescale, &style, 1).unwrap(),
+        vec![(0.0, 100.0)]
+    );
+    assert!(matches!(
+        render_ops::paint_rescales(&pq_extra_pct.rescale, &style, 3),
+        Err(TilerError::BadRequest(_))
+    ));
 }

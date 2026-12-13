@@ -8,11 +8,28 @@
 /// `WorldCRS84Quad`, and `WebMercatorQuad` renders — on both GPU and CPU-only deployments.
 #[derive(Debug)]
 pub enum BboxCoordMap {
-    Separable { u_cols: Vec<f32>, v_rows: Vec<f32> },
-    Grid2D { grid_u: [f32; 289], grid_v: [f32; 289] },
-    SeparableMasked { u_cols: Vec<f32>, v_rows: Vec<f32>, mask_bits: Vec<u32> },
-    Grid2DMasked { grid_u: [f32; 289], grid_v: [f32; 289], mask_bits: Vec<u32> },
-    Exact2D { u_map: Vec<f32>, v_map: Vec<f32> },
+    Separable {
+        u_cols: Vec<f32>,
+        v_rows: Vec<f32>,
+    },
+    Grid2D {
+        grid_u: [f32; 289],
+        grid_v: [f32; 289],
+    },
+    SeparableMasked {
+        u_cols: Vec<f32>,
+        v_rows: Vec<f32>,
+        mask_bits: Vec<u32>,
+    },
+    Grid2DMasked {
+        grid_u: [f32; 289],
+        grid_v: [f32; 289],
+        mask_bits: Vec<u32>,
+    },
+    Exact2D {
+        u_map: Vec<f32>,
+        v_map: Vec<f32>,
+    },
 }
 
 impl BboxCoordMap {
@@ -32,7 +49,11 @@ impl BboxCoordMap {
                     (f32::NAN, f32::NAN)
                 }
             }
-            Self::SeparableMasked { u_cols, v_rows, mask_bits } => {
+            Self::SeparableMasked {
+                u_cols,
+                v_rows,
+                mask_bits,
+            } => {
                 let idx = py * w + px;
                 if (mask_bits[idx >> 5] & (1u32 << (idx & 31))) == 0 {
                     return (f32::NAN, f32::NAN);
@@ -46,7 +67,11 @@ impl BboxCoordMap {
                 }
             }
             Self::Grid2D { grid_u, grid_v } => Self::eval_grid2d(grid_u, grid_v, px, py, w, h),
-            Self::Grid2DMasked { grid_u, grid_v, mask_bits } => {
+            Self::Grid2DMasked {
+                grid_u,
+                grid_v,
+                mask_bits,
+            } => {
                 let idx = py * w + px;
                 if (mask_bits[idx >> 5] & (1u32 << (idx & 31))) == 0 {
                     return (f32::NAN, f32::NAN);
@@ -88,14 +113,20 @@ impl BboxCoordMap {
     }
 
     pub(super) fn for_each_uv_checked(
-        &self, probe: &cogzilla_rt::work::CancelProbe, w: usize, h: usize,
+        &self,
+        probe: &cogzilla_rt::work::CancelProbe,
+        w: usize,
+        h: usize,
         f: impl FnMut(usize, f32, f32),
     ) -> Result<(), cogzilla_rt::WorkError> {
         self.visit_rows(w, h, || probe.check(), f)
     }
 
     fn visit_rows<E>(
-        &self, w: usize, h: usize, check: impl Fn() -> Result<(), E>,
+        &self,
+        w: usize,
+        h: usize,
+        check: impl Fn() -> Result<(), E>,
         mut f: impl FnMut(usize, f32, f32),
     ) -> Result<(), E> {
         match self {
@@ -128,7 +159,11 @@ impl BboxCoordMap {
                     }
                 }
             }
-            Self::SeparableMasked { u_cols, v_rows, mask_bits } => {
+            Self::SeparableMasked {
+                u_cols,
+                v_rows,
+                mask_bits,
+            } => {
                 for py in 0..h {
                     check()?;
                     let vv = v_rows[py];
@@ -168,14 +203,20 @@ impl BboxCoordMap {
                         let gx = (gx_f as usize).min(15);
                         let tx = gx_f - (gx as f32);
                         let u_l = grid_u[r0 + gx] + (grid_u[r1 + gx] - grid_u[r0 + gx]) * ty;
-                        let u_r = grid_u[r0 + gx + 1] + (grid_u[r1 + gx + 1] - grid_u[r0 + gx + 1]) * ty;
+                        let u_r =
+                            grid_u[r0 + gx + 1] + (grid_u[r1 + gx + 1] - grid_u[r0 + gx + 1]) * ty;
                         let v_l = grid_v[r0 + gx] + (grid_v[r1 + gx] - grid_v[r0 + gx]) * ty;
-                        let v_r = grid_v[r0 + gx + 1] + (grid_v[r1 + gx + 1] - grid_v[r0 + gx + 1]) * ty;
+                        let v_r =
+                            grid_v[r0 + gx + 1] + (grid_v[r1 + gx + 1] - grid_v[r0 + gx + 1]) * ty;
                         f(row_off + px, u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx);
                     }
                 }
             }
-            Self::Grid2DMasked { grid_u, grid_v, mask_bits } => {
+            Self::Grid2DMasked {
+                grid_u,
+                grid_v,
+                mask_bits,
+            } => {
                 let inv_w = 16.0f32 / (w as f32);
                 let inv_h = 16.0f32 / (h as f32);
                 for py in 0..h {
@@ -196,9 +237,11 @@ impl BboxCoordMap {
                         let gx = (gx_f as usize).min(15);
                         let tx = gx_f - (gx as f32);
                         let u_l = grid_u[r0 + gx] + (grid_u[r1 + gx] - grid_u[r0 + gx]) * ty;
-                        let u_r = grid_u[r0 + gx + 1] + (grid_u[r1 + gx + 1] - grid_u[r0 + gx + 1]) * ty;
+                        let u_r =
+                            grid_u[r0 + gx + 1] + (grid_u[r1 + gx + 1] - grid_u[r0 + gx + 1]) * ty;
                         let v_l = grid_v[r0 + gx] + (grid_v[r1 + gx] - grid_v[r0 + gx]) * ty;
-                        let v_r = grid_v[r0 + gx + 1] + (grid_v[r1 + gx + 1] - grid_v[r0 + gx + 1]) * ty;
+                        let v_r =
+                            grid_v[r0 + gx + 1] + (grid_v[r1 + gx + 1] - grid_v[r0 + gx + 1]) * ty;
                         f(idx, u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx);
                     }
                 }
@@ -209,12 +252,10 @@ impl BboxCoordMap {
 
     pub(super) fn as_gpu_source(&self, w: usize, h: usize) -> crate::gpu::BboxCoordSource<'_> {
         match self {
-            Self::Separable { u_cols, v_rows } => {
-                crate::gpu::BboxCoordSource::Separable {
-                    u: u_cols,
-                    v: v_rows,
-                }
-            }
+            Self::Separable { u_cols, v_rows } => crate::gpu::BboxCoordSource::Separable {
+                u: u_cols,
+                v: v_rows,
+            },
             Self::Grid2D { grid_u, grid_v } => crate::gpu::BboxCoordSource::Grid2D {
                 dst_w: w,
                 dst_h: h,

@@ -101,7 +101,9 @@ impl ContourGrid {
         values: impl Into<ScalarGridValues>,
     ) -> Result<Self, String> {
         if width < 2 || height < 2 {
-            return Err(format!("contour grid must be at least 2x2 (got {width}x{height})"));
+            return Err(format!(
+                "contour grid must be at least 2x2 (got {width}x{height})"
+            ));
         }
         Self::new(bbox, width, height, values.into(), Layout::PixelCenters)
     }
@@ -135,7 +137,9 @@ impl ContourGrid {
         values: impl Into<ScalarGridValues>,
     ) -> Result<Self, String> {
         if width == 0 || height == 0 {
-            return Err(format!("pixel grid must be non-empty (got {width}x{height})"));
+            return Err(format!(
+                "pixel grid must be non-empty (got {width}x{height})"
+            ));
         }
         Self::new(bbox, width, height, values.into(), Layout::PixelClasses)
     }
@@ -190,7 +194,13 @@ impl ContourGrid {
                 values.len()
             ));
         }
-        Ok(Self { bbox, width, height, values, layout })
+        Ok(Self {
+            bbox,
+            width,
+            height,
+            values,
+            layout,
+        })
     }
 
     /// Bounding box the grid covers.
@@ -211,23 +221,27 @@ impl ContourGrid {
     /// Finite `(min, max)` over all samples (`None` when every sample is nodata).
     pub fn finite_min_max(&self) -> Option<(f64, f64)> {
         match &self.values {
-            ScalarGridValues::F64(values) => values
-                .iter()
-                .filter(|v| v.is_finite())
-                .fold(None, |acc, &v| match acc {
-                    None => Some((v, v)),
-                    Some((mn, mx)) => Some((v.min(mn), v.max(mx))),
-                }),
-            ScalarGridValues::F32(values) => values
-                .iter()
-                .filter(|v| v.is_finite())
-                .fold(None, |acc, &v| {
-                    let v = f64::from(v);
-                    match acc {
+            ScalarGridValues::F64(values) => {
+                values
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .fold(None, |acc, &v| match acc {
                         None => Some((v, v)),
                         Some((mn, mx)) => Some((v.min(mn), v.max(mx))),
-                    }
-                }),
+                    })
+            }
+            ScalarGridValues::F32(values) => {
+                values
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .fold(None, |acc, &v| {
+                        let v = f64::from(v);
+                        match acc {
+                            None => Some((v, v)),
+                            Some((mn, mx)) => Some((v.min(mn), v.max(mx))),
+                        }
+                    })
+            }
         }
     }
 
@@ -304,10 +318,16 @@ impl ContourGrid {
 }
 
 fn limits(max_vertices: usize) -> Limits {
-    Limits::vertices(if max_vertices == 0 { DEFAULT_MAX_CONTOUR_VERTICES } else { max_vertices })
+    Limits::vertices(if max_vertices == 0 {
+        DEFAULT_MAX_CONTOUR_VERTICES
+    } else {
+        max_vertices
+    })
 }
 
 /// `polygon` as `[exterior, holes...]` rings.
 pub fn polygon_rings(polygon: cogzilla_kernel::vector::Polygon) -> Vec<Vec<[f64; 2]>> {
-    std::iter::once(polygon.exterior).chain(polygon.holes).collect()
+    std::iter::once(polygon.exterior)
+        .chain(polygon.holes)
+        .collect()
 }

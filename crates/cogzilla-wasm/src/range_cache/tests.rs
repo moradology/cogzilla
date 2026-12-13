@@ -69,7 +69,10 @@ fn exact_prefix_suffix_and_out_of_bounds_subrange_semantics() {
     // Prefix, suffix, single-byte interior
     assert_eq!(&cache.get("u", 100, 1, None).unwrap().bytes[..], &[10]);
     assert_eq!(&cache.get("u", 149, 1, None).unwrap().bytes[..], &[59]);
-    assert_eq!(&cache.get("u", 125, 5, None).unwrap().bytes[..], &data[25..30]);
+    assert_eq!(
+        &cache.get("u", 125, 5, None).unwrap().bytes[..],
+        &data[25..30]
+    );
     assert_eq!(cache.hits(), 4);
 
     // Misses: 1 byte before start, 1 byte past end, unknown URI, zero len, overflow
@@ -118,10 +121,22 @@ fn zero_capacity_empty_oversized_and_overflow_inserts_are_noops() {
 #[test]
 fn etag_change_invalidates_stale_spans_for_that_uri_only() {
     let mut cache = CompressedRangeCache::new(1024);
-    cache.insert("https://ex/a.tif", 0, &mk_resp(&[1, 2, 3, 4], Some("\"v1\"")));
-    cache.insert("https://ex/b.tif", 0, &mk_resp(&[9, 8, 7, 6], Some("\"b1\"")));
+    cache.insert(
+        "https://ex/a.tif",
+        0,
+        &mk_resp(&[1, 2, 3, 4], Some("\"v1\"")),
+    );
+    cache.insert(
+        "https://ex/b.tif",
+        0,
+        &mk_resp(&[9, 8, 7, 6], Some("\"b1\"")),
+    );
 
-    cache.insert("https://ex/a.tif", 10, &mk_resp(&[5, 6, 7, 8], Some("\"v2\"")));
+    cache.insert(
+        "https://ex/a.tif",
+        10,
+        &mk_resp(&[5, 6, 7, 8], Some("\"v2\"")),
+    );
     assert!(cache.get("https://ex/a.tif", 0, 4, None).is_none());
     assert_eq!(
         &cache.get("https://ex/a.tif", 10, 4, None).unwrap().bytes[..],
@@ -140,12 +155,22 @@ fn last_modified_and_validator_matching_semantics() {
     cache.insert(
         "u",
         0,
-        &mk_resp_full(&[1, 2, 3, 4], Some("\"e1\""), Some("Mon, 01 Jan 2026 00:00:00 GMT"), Some(500)),
+        &mk_resp_full(
+            &[1, 2, 3, 4],
+            Some("\"e1\""),
+            Some("Mon, 01 Jan 2026 00:00:00 GMT"),
+            Some(500),
+        ),
     );
     cache.insert(
         "u",
         10,
-        &mk_resp_full(&[5, 6, 7, 8], Some("\"e1\""), Some("Mon, 01 Jan 2026 00:00:00 GMT"), Some(500)),
+        &mk_resp_full(
+            &[5, 6, 7, 8],
+            Some("\"e1\""),
+            Some("Mon, 01 Jan 2026 00:00:00 GMT"),
+            Some(500),
+        ),
     );
 
     // Both etag and last_modified match
@@ -154,7 +179,10 @@ fn last_modified_and_validator_matching_semantics() {
         last_modified: Some("Mon, 01 Jan 2026 00:00:00 GMT".into()),
     };
     let hit = cache.get("u", 0, 4, Some(&both_ok)).unwrap();
-    assert_eq!(hit.last_modified.as_deref(), Some("Mon, 01 Jan 2026 00:00:00 GMT"));
+    assert_eq!(
+        hit.last_modified.as_deref(),
+        Some("Mon, 01 Jan 2026 00:00:00 GMT")
+    );
 
     // Mismatched etag or mismatched last_modified misses
     let bad_etag = RemoteValidator {
@@ -173,7 +201,12 @@ fn last_modified_and_validator_matching_semantics() {
     cache.insert(
         "u",
         20,
-        &mk_resp_full(&[9, 9, 9, 9], Some("\"e1\""), Some("Tue, 02 Jan 2026 00:00:00 GMT"), Some(500)),
+        &mk_resp_full(
+            &[9, 9, 9, 9],
+            Some("\"e1\""),
+            Some("Tue, 02 Jan 2026 00:00:00 GMT"),
+            Some(500),
+        ),
     );
     assert_eq!(cache.invalidations(), 2);
     assert_eq!(cache.used_bytes(), 4);
@@ -239,7 +272,11 @@ fn lru_eviction_respects_recency_and_multi_entry_eviction() {
     for _ in 0..500 {
         assert!(cache.get("e", 0, 70, None).is_some());
     }
-    assert!(cache.lru.len() <= 256, "stale LRU markers were not compacted: {}", cache.lru.len());
+    assert!(
+        cache.lru.len() <= 256,
+        "stale LRU markers were not compacted: {}",
+        cache.lru.len()
+    );
 }
 
 #[test]
@@ -251,12 +288,18 @@ fn duplicate_span_insert_is_ignored_without_double_counting_bytes() {
     // Same (uri, start, end) is deduplicated; original bytes remain
     cache.insert("u", 10, &mk_resp(&[9, 9, 9, 9], None));
     assert_eq!(cache.used_bytes(), 4);
-    assert_eq!(&cache.get("u", 10, 4, None).unwrap().bytes[..], &[1, 2, 3, 4]);
+    assert_eq!(
+        &cache.get("u", 10, 4, None).unwrap().bytes[..],
+        &[1, 2, 3, 4]
+    );
 
     // Different span on the same URI is stored alongside
     cache.insert("u", 10, &mk_resp(&[5, 6, 7, 8, 9, 10], None));
     assert_eq!(cache.used_bytes(), 10);
-    assert_eq!(&cache.get("u", 10, 6, None).unwrap().bytes[..], &[5, 6, 7, 8, 9, 10]);
+    assert_eq!(
+        &cache.get("u", 10, 6, None).unwrap().bytes[..],
+        &[5, 6, 7, 8, 9, 10]
+    );
 }
 
 #[test]
@@ -327,7 +370,11 @@ fn set_max_bytes_clear_and_invalidate_uri_maintain_accounting() {
 #[test]
 fn oversized_response_with_new_etag_invalidates_stale_spans() {
     let mut cache = CompressedRangeCache::new(8);
-    cache.insert("https://ex/a.tif", 0, &mk_resp(&[1, 2, 3, 4], Some("\"v1\"")));
+    cache.insert(
+        "https://ex/a.tif",
+        0,
+        &mk_resp(&[1, 2, 3, 4], Some("\"v1\"")),
+    );
     assert!(cache.get("https://ex/a.tif", 0, 4, None).is_some());
 
     // 9-byte response exceeds 8-byte budget, but still carries ETag "v2" -> must invalidate "v1".
@@ -364,17 +411,26 @@ fn exact_capacity_eviction_preserves_version_and_invalidates_on_v2() {
     // Evicts A(v1) and inserts B(v1) at exact capacity.
     cache.insert(uri, 4, &mk_resp(&[2, 2, 2, 2], Some("\"v1\"")));
     assert_eq!(cache.used_bytes(), 4);
-    assert_eq!(cache.get(uri, 4, 4, None).unwrap().bytes.as_ref(), &[2, 2, 2, 2]);
+    assert_eq!(
+        cache.get(uri, 4, 4, None).unwrap().bytes.as_ref(),
+        &[2, 2, 2, 2]
+    );
 
     // Now B(v2) arrives for the exact same offset: must invalidate B(v1) and store B(v2).
     cache.insert(uri, 4, &mk_resp(&[9, 9, 9, 9], Some("\"v2\"")));
     assert_eq!(cache.used_bytes(), 4);
-    assert_eq!(cache.get(uri, 4, 4, None).unwrap().bytes.as_ref(), &[9, 9, 9, 9]);
+    assert_eq!(
+        cache.get(uri, 4, 4, None).unwrap().bytes.as_ref(),
+        &[9, 9, 9, 9]
+    );
     let v2 = RemoteValidator {
         etag: Some("\"v2\"".to_string()),
         last_modified: None,
     };
-    assert_eq!(cache.get(uri, 4, 4, Some(&v2)).unwrap().bytes.as_ref(), &[9, 9, 9, 9]);
+    assert_eq!(
+        cache.get(uri, 4, 4, Some(&v2)).unwrap().bytes.as_ref(),
+        &[9, 9, 9, 9]
+    );
     let v1 = RemoteValidator {
         etag: Some("\"v1\"".to_string()),
         last_modified: None,
@@ -391,12 +447,18 @@ fn tagged_and_untagged_transitions_invalidate_overlapping_spans_in_both_orders()
     cache.insert(uri, 0, &mk_resp(&[1, 2, 3, 4, 5, 6, 7, 8], Some("\"v1\"")));
     cache.insert(uri, 2, &mk_resp(&[9, 9, 9, 9], None));
     assert!(cache.get(uri, 0, 2, None).is_none());
-    assert_eq!(cache.get(uri, 2, 4, None).unwrap().bytes.as_ref(), &[9, 9, 9, 9]);
+    assert_eq!(
+        cache.get(uri, 2, 4, None).unwrap().bytes.as_ref(),
+        &[9, 9, 9, 9]
+    );
 
     // Untagged -> tagged overlapping span must invalidate untagged span.
     cache.insert(uri, 4, &mk_resp(&[7, 7, 7, 7], Some("\"v2\"")));
     assert!(cache.get(uri, 2, 2, None).is_none());
-    assert_eq!(cache.get(uri, 4, 4, None).unwrap().bytes.as_ref(), &[7, 7, 7, 7]);
+    assert_eq!(
+        cache.get(uri, 4, 4, None).unwrap().bytes.as_ref(),
+        &[7, 7, 7, 7]
+    );
 }
 
 #[test]
@@ -409,11 +471,17 @@ fn late_older_fetch_cannot_clobber_newer_generation_1626() {
 
     // Newer fetch finishes first and publishes v2.
     cache.insert_for_fetch(uri, 0, &mk_resp(&[2, 2, 2, 2], Some("\"v2\"")), ep_new);
-    assert_eq!(cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(), &[2, 2, 2, 2]);
+    assert_eq!(
+        cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(),
+        &[2, 2, 2, 2]
+    );
 
     // Older fetch finishes last with v1: must NOT overwrite v2 or move unpinned lookups back!
     cache.insert_for_fetch(uri, 0, &mk_resp(&[1, 1, 1, 1], Some("\"v1\"")), ep_old);
-    assert_eq!(cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(), &[2, 2, 2, 2]);
+    assert_eq!(
+        cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(),
+        &[2, 2, 2, 2]
+    );
     let v1 = RemoteValidator {
         etag: Some("\"v1\"".to_string()),
         last_modified: None,
@@ -454,7 +522,10 @@ fn clear_rejects_late_pre_clear_insert_for_fetch_1665() {
     let ep_post = cache.begin_fetch();
     cache.insert_for_fetch(uri, 0, &mk_resp(&[5, 6, 7, 8], Some("\"v2\"")), ep_post);
     assert_eq!(cache.used_bytes(), 4);
-    assert_eq!(cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(), &[5, 6, 7, 8]);
+    assert_eq!(
+        cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(),
+        &[5, 6, 7, 8]
+    );
 }
 
 #[test]
@@ -469,12 +540,20 @@ fn insert_for_fetch_overflow_is_noop_and_preserves_state_1665() {
     // Overflowing range ends on insert_for_fetch and get must neither panic nor corrupt state.
     let ep_ovf = cache.begin_fetch();
     cache.insert_for_fetch(uri, u64::MAX, &mk_resp(&[9], Some("\"v2\"")), ep_ovf);
-    cache.insert_for_fetch(uri, u64::MAX - 2, &mk_resp(&[9, 9, 9, 9], Some("\"v1\"")), ep_ovf);
+    cache.insert_for_fetch(
+        uri,
+        u64::MAX - 2,
+        &mk_resp(&[9, 9, 9, 9], Some("\"v1\"")),
+        ep_ovf,
+    );
 
     assert_eq!(cache.used_bytes(), 4);
     assert!(cache.get(uri, u64::MAX, 1, None).is_none());
     assert!(cache.get(uri, 1, u64::MAX, None).is_none());
-    assert_eq!(cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(), &[1, 2, 3, 4]);
+    assert_eq!(
+        cache.get(uri, 0, 4, None).unwrap().bytes.as_ref(),
+        &[1, 2, 3, 4]
+    );
 }
 
 #[test]

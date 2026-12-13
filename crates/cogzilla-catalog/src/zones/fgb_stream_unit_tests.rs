@@ -289,7 +289,10 @@ async fn fgb_source_unindexed_bbox_filter_skips_disjoint_features() {
     assert_eq!(stream.matched_count_hint(), None);
     let batch = stream.next_batch().await.unwrap().unwrap();
     let ids: Vec<_> = batch.iter().map(|f| f.id.clone()).collect();
-    assert_eq!(ids, vec![Some(ZoneValue::Int(10)), Some(ZoneValue::Int(30))]);
+    assert_eq!(
+        ids,
+        vec![Some(ZoneValue::Int(10)), Some(ZoneValue::Int(30))]
+    );
     assert!(stream.next_batch().await.unwrap().is_none());
 }
 
@@ -297,7 +300,10 @@ async fn fgb_source_unindexed_bbox_filter_skips_disjoint_features() {
 async fn fgb_source_unindexed_filtered_oversized_feature_keeps_streaming() {
     // ~1.1 MB of ring coordinates: larger than the 1 MiB sequential read window, outside the bbox.
     let (bbox, mut rings, props) = unit_square_feature(100.0, 0.0, 1, "big");
-    rings[0].splice(1..1, (1..70_000).map(|k| [100.0 + f64::from(k) / 70_000.0, 0.0]));
+    rings[0].splice(
+        1..1,
+        (1..70_000).map(|k| [100.0 + f64::from(k) / 70_000.0, 0.0]),
+    );
     let feats = [
         (bbox, rings, props),
         unit_square_feature(0.0, 0.0, 2, "a"),
@@ -332,17 +338,30 @@ async fn fgb_source_unindexed_max_features_exceeded_returns_invalid_zone() {
         .await
         .unwrap();
     let mut stream = src.prepare_query(None, Some("id"), 1).await.unwrap();
-    assert!(matches!(stream.next_batch().await, Err(IoError::InvalidZone(_))));
+    assert!(matches!(
+        stream.next_batch().await,
+        Err(IoError::InvalidZone(_))
+    ));
 }
 
 #[tokio::test]
 async fn fgb_source_polygon_with_hole_roundtrips_through_stream() {
-    let exterior = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]];
+    let exterior = vec![
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 10.0],
+        [0.0, 10.0],
+        [0.0, 0.0],
+    ];
     let hole = vec![[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0], [3.0, 3.0]];
     let mut props = BTreeMap::new();
     props.insert("id".into(), ZoneValue::Int(5));
     let fgb = build_polygon_fgb(
-        &[([0.0, 0.0, 10.0, 10.0], vec![exterior.clone(), hole.clone()], props)],
+        &[(
+            [0.0, 0.0, 10.0, 10.0],
+            vec![exterior.clone(), hole.clone()],
+            props,
+        )],
         &[("id", ColumnType::Int)],
         Some(4326),
         None,
@@ -355,7 +374,10 @@ async fn fgb_source_polygon_with_hole_roundtrips_through_stream() {
         .unwrap();
     let mut stream = src.prepare_query(None, Some("id"), 10).await.unwrap();
     let batch = stream.next_batch().await.unwrap().unwrap();
-    assert_eq!(batch[0].geometry, ZoneGeometry::Polygon(vec![exterior, hole]));
+    assert_eq!(
+        batch[0].geometry,
+        ZoneGeometry::Polygon(vec![exterior, hole])
+    );
 }
 
 #[tokio::test]
@@ -369,13 +391,10 @@ async fn zone_source_extensionless_sniffs_fgb_magic_bytes() {
     );
     let store = MemoryByteStore::new();
     store.insert("mem://presigned/object_without_ext", fgb);
-    let zsrc = ZoneSource::open_with_store(
-        store,
-        "mem://presigned/object_without_ext",
-        1024 * 1024,
-    )
-    .await
-    .unwrap();
+    let zsrc =
+        ZoneSource::open_with_store(store, "mem://presigned/object_without_ext", 1024 * 1024)
+            .await
+            .unwrap();
     assert_eq!(zsrc.file_bbox(), Some([0.0, 0.0, 1.0, 1.0]));
     match zsrc.crs_info() {
         Some(ZoneCrsInfo::Fgb(meta)) => {
@@ -384,7 +403,10 @@ async fn zone_source_extensionless_sniffs_fgb_magic_bytes() {
         }
         other => panic!("expected FGB CRS info, got {other:?}"),
     }
-    let mut stream = zsrc.prepare_query(None, Some("id"), None, 10).await.unwrap();
+    let mut stream = zsrc
+        .prepare_query(None, Some("id"), None, 10)
+        .await
+        .unwrap();
     let batch = stream.next_batch().await.unwrap().unwrap();
     assert_eq!(batch.len(), 1);
     assert_eq!(batch[0].id, Some(ZoneValue::Int(42)));
@@ -393,7 +415,10 @@ async fn zone_source_extensionless_sniffs_fgb_magic_bytes() {
 #[tokio::test]
 async fn zone_source_extensionless_rejects_unknown_magic_bytes() {
     let store = MemoryByteStore::new();
-    store.insert("mem://presigned/unknown", b"RANDOM_GARBAGE_BYTES_1234".to_vec());
+    store.insert(
+        "mem://presigned/unknown",
+        b"RANDOM_GARBAGE_BYTES_1234".to_vec(),
+    );
     let err = ZoneSource::open_with_store(store, "mem://presigned/unknown", 1024 * 1024)
         .await
         .unwrap_err();

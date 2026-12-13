@@ -38,7 +38,10 @@ fn byte_range_constructors_methods_and_edge_cases() {
     assert_eq!(ByteRange::from_start_end(u64::MAX, 0), None);
     assert_eq!(ByteRange::from_offset_len(u64::MAX, 1), None);
     assert_eq!(ByteRange::from_offset_len(1, u64::MAX), None);
-    assert_eq!(ByteRange::from_offset_len(u64::MAX / 2 + 1, u64::MAX / 2 + 1), None);
+    assert_eq!(
+        ByteRange::from_offset_len(u64::MAX / 2 + 1, u64::MAX / 2 + 1),
+        None
+    );
 
     // Direct struct construction with inverted bounds saturates len to 0 and fails slice
     let inverted = ByteRange { start: 50, end: 10 };
@@ -60,8 +63,14 @@ fn byte_range_constructors_methods_and_edge_cases() {
         ByteRange::from_start_end(4, 4).unwrap().slice(b"abcd"),
         Some(&b""[..])
     );
-    assert_eq!(ByteRange::from_start_end(1, 5).unwrap().slice(b"abcd"), None);
-    assert_eq!(ByteRange::from_start_end(5, 5).unwrap().slice(b"abcd"), None);
+    assert_eq!(
+        ByteRange::from_start_end(1, 5).unwrap().slice(b"abcd"),
+        None
+    );
+    assert_eq!(
+        ByteRange::from_start_end(5, 5).unwrap().slice(b"abcd"),
+        None
+    );
     assert_eq!(full.slice(b"abcd"), None);
     assert_eq!(at_max.slice(b"abcd"), None);
 

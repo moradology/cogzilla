@@ -168,14 +168,20 @@ pub fn resolve_dem_algorithm(id: AlgorithmId, p: &DemParams) -> Option<DemAlgori
             shadow_radius: p.shadow_radius,
             penumbra_deg: p.penumbra_deg,
         },
-        AlgorithmId::Slope => DemAlgorithm::Slope { z_factor: p.z_factor },
+        AlgorithmId::Slope => DemAlgorithm::Slope {
+            z_factor: p.z_factor,
+        },
         AlgorithmId::Aspect => DemAlgorithm::Aspect,
         AlgorithmId::Curvature => DemAlgorithm::Curvature {
             kind: p.curvature_kind,
             z_factor: p.z_factor,
         },
-        AlgorithmId::Tri => DemAlgorithm::Tri { normalize: p.dem_normalize },
-        AlgorithmId::Roughness => DemAlgorithm::Roughness { normalize: p.dem_normalize },
+        AlgorithmId::Tri => DemAlgorithm::Tri {
+            normalize: p.dem_normalize,
+        },
+        AlgorithmId::Roughness => DemAlgorithm::Roughness {
+            normalize: p.dem_normalize,
+        },
         AlgorithmId::Tpi => DemAlgorithm::Tpi {
             radius: p.radius.unwrap_or(DEFAULT_TPI_RADIUS).clamp(1, 32),
             radius_m: p.tpi_radius_m,
@@ -202,8 +208,12 @@ pub fn resolve_dem_algorithm(id: AlgorithmId, p: &DemParams) -> Option<DemAlgori
             z_factor: p.z_factor,
             penumbra_deg: p.penumbra_deg,
         },
-        AlgorithmId::Terrarium => DemAlgorithm::Terrarium { nodata_height: p.nodata_height },
-        AlgorithmId::TerrainRgb => DemAlgorithm::TerrainRgb { nodata_height: p.nodata_height },
+        AlgorithmId::Terrarium => DemAlgorithm::Terrarium {
+            nodata_height: p.nodata_height,
+        },
+        AlgorithmId::TerrainRgb => DemAlgorithm::TerrainRgb {
+            nodata_height: p.nodata_height,
+        },
         AlgorithmId::Contours => DemAlgorithm::Contours {
             increment: p.contour_increment.max(1e-6),
             thickness: p.contour_thickness,
@@ -216,7 +226,9 @@ pub fn resolve_dem_algorithm(id: AlgorithmId, p: &DemParams) -> Option<DemAlgori
 
 /// Canonical default rescale and colormap for a resolved [`DemAlgorithm`] (#848 / #818).
 pub fn dem_defaults(alg: &DemAlgorithm, p: &DemParams) -> DemDefaults {
-    let cmap = |name: &str, fallback: ColormapName| Some(cogzilla_kernel::parse_catalog_name(name).unwrap_or(fallback));
+    let cmap = |name: &str, fallback: ColormapName| {
+        Some(cogzilla_kernel::parse_catalog_name(name).unwrap_or(fallback))
+    };
     let (rescale, colormap, is_direct_terrain) = match alg {
         DemAlgorithm::Hillshade { .. } | DemAlgorithm::MultidirectionalHillshade { .. } => {
             ((0.0, 255.0), cmap("gray", ColormapName::Grayscale), false)
@@ -231,22 +243,34 @@ pub fn dem_defaults(alg: &DemAlgorithm, p: &DemParams) -> DemDefaults {
         ),
         DemAlgorithm::Slope { .. } => ((0.0, 90.0), None, false),
         DemAlgorithm::Aspect => ((0.0, 360.0), None, false),
-        DemAlgorithm::Curvature { .. } => ((-0.05, 0.05), cmap("rdbu_r", ColormapName::Viridis), false),
-        DemAlgorithm::Tri { normalize } | DemAlgorithm::Roughness { normalize } => {
-            (if *normalize { (0.0, 2.5) } else { (0.0, 50.0) }, None, false)
+        DemAlgorithm::Curvature { .. } => {
+            ((-0.05, 0.05), cmap("rdbu_r", ColormapName::Viridis), false)
         }
+        DemAlgorithm::Tri { normalize } | DemAlgorithm::Roughness { normalize } => (
+            if *normalize { (0.0, 2.5) } else { (0.0, 50.0) },
+            None,
+            false,
+        ),
         DemAlgorithm::Tpi { normalize, .. } => (
-            if *normalize { (-0.2, 0.2) } else { (-20.0, 20.0) },
+            if *normalize {
+                (-0.2, 0.2)
+            } else {
+                (-20.0, 20.0)
+            },
             cmap("rdbu_r", ColormapName::Viridis),
             false,
         ),
         DemAlgorithm::Svf { .. } | DemAlgorithm::Shadows { .. } => ((0.0, 1.0), None, false),
         DemAlgorithm::Openness { .. } => ((45.0, 135.0), None, false),
-        DemAlgorithm::Terrarium { .. } | DemAlgorithm::TerrainRgb { .. } | DemAlgorithm::Contours { .. } => {
-            ((0.0, 255.0), None, true)
-        }
+        DemAlgorithm::Terrarium { .. }
+        | DemAlgorithm::TerrainRgb { .. }
+        | DemAlgorithm::Contours { .. } => ((0.0, 255.0), None, true),
     };
-    DemDefaults { rescale, colormap, is_direct_terrain }
+    DemDefaults {
+        rescale,
+        colormap,
+        is_direct_terrain,
+    }
 }
 
 /// Resolve both [`DemAlgorithm`] and [`DemDefaults`] in one canonical call (#848 / #818).

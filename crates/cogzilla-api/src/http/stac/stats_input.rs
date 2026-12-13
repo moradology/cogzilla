@@ -1,8 +1,8 @@
 use super::{StacRouteMode, helpers::*};
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
 use crate::http::{band_request::to_style_inputs, ogc::stats_inputs, query::ParsedQuery};
 use crate::stac::StacSource;
+use cogzilla_tiler::TilerError;
 use cogzilla_tiler::output::select::StacAssetLike;
 use cogzilla_tiler::stac::{
     route_ops::{ResolvedStacExpanded, ResolvedStacRaw},
@@ -59,7 +59,8 @@ impl EpochBounds<ParsedQuery> for TileEngine {
         epochs: &[usize],
         footprint: crate::stac::EpochFootprintMode,
     ) -> Result<[f64; 4], TilerError> {
-        compute_epochs_wgs84_bounds(self, items, Some((assets, slots, epochs, footprint)), query).await
+        compute_epochs_wgs84_bounds(self, items, Some((assets, slots, epochs, footprint)), query)
+            .await
     }
 }
 
@@ -74,9 +75,18 @@ pub(super) async fn resolve(
     if route == StatsRoute::Polygon || (multi && route == StatsRoute::Summary) {
         check_stats_algorithm(pq.algorithm.as_deref(), route == StatsRoute::Summary)?;
     }
-    let items = if multi || route == StatsRoute::Asset { source.load_epochs(engine).await? } else { vec![source.load(engine).await?] };
-    let expr = if route == StatsRoute::Asset { None } else { pq.expr_raw.as_deref() };
-    let mut raw = resolve_stac_epochs_raw_from_items(engine, items, &pq, expr, pq.nodata, true).await?;
+    let items = if multi || route == StatsRoute::Asset {
+        source.load_epochs(engine).await?
+    } else {
+        vec![source.load(engine).await?]
+    };
+    let expr = if route == StatsRoute::Asset {
+        None
+    } else {
+        pq.expr_raw.as_deref()
+    };
+    let mut raw =
+        resolve_stac_epochs_raw_from_items(engine, items, &pq, expr, pq.nodata, true).await?;
     if route == StatsRoute::Summary
         && mode.is_pgstac_item()
         && let ResolvedStacRaw::Single { rewritten_expr, .. } = &mut raw

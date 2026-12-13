@@ -38,7 +38,12 @@ fn plain_numbers_normalizes_python_spelled_numbers_and_drops_zero_dims() {
     assert!(out.contains("assets=red"), "output: {out}");
     assert_eq!(parsed.common.tile_size, 256);
     assert_eq!(parsed.common.buffer, 10.5);
-    assert!(parsed.pairs.iter().any(|(k, v)| k == "tilesize" && v == "256"));
+    assert!(
+        parsed
+            .pairs
+            .iter()
+            .any(|(k, v)| k == "tilesize" && v == "256")
+    );
     assert!(!parsed.pairs.iter().any(|(k, _)| k == "width"));
 }
 
@@ -59,13 +64,22 @@ fn tile_bounds_point_and_render_query_validation() {
     );
 
     // point_query_error only validates resampling, nodata, unscale and ignores unrelated params.
-    assert!(point_query_error(&pairs("resampling=bilinear&nodata=0&unscale=true&colormap_name=bogus")).is_none());
+    assert!(
+        point_query_error(&pairs(
+            "resampling=bilinear&nodata=0&unscale=true&colormap_name=bogus"
+        ))
+        .is_none()
+    );
     assert_eq!(
-        point_query_error(&pairs("resampling=bogus")).unwrap().status(),
+        point_query_error(&pairs("resampling=bogus"))
+            .unwrap()
+            .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
-        point_query_error(&pairs("nodata=not_num")).unwrap().status(),
+        point_query_error(&pairs("nodata=not_num"))
+            .unwrap()
+            .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
@@ -78,15 +92,21 @@ fn tile_bounds_point_and_render_query_validation() {
             .is_none()
     );
     assert_eq!(
-        render_query_error(&pairs("pixel_selection=bogus")).unwrap().status(),
+        render_query_error(&pairs("pixel_selection=bogus"))
+            .unwrap()
+            .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
-        render_query_error(&pairs("colormap_name=bogus")).unwrap().status(),
+        render_query_error(&pairs("colormap_name=bogus"))
+            .unwrap()
+            .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
-        render_query_error(&pairs("algorithm=no_such_algo")).unwrap().status(),
+        render_query_error(&pairs("algorithm=no_such_algo"))
+            .unwrap()
+            .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
 }
@@ -103,17 +123,23 @@ async fn strict_pgstac_preserves_duplicate_precedence_alias_422_and_non_render_s
 
     // 2. Alias `resample=max` rejected with 422 and loc=["query", "resample"] (not 400).
     let bad_alias = crate::http::query::parse_searches_request("assets=red&resample=max");
-    let err = check_mosaic_query(&bad_alias.common, &bad_alias.pairs).err().unwrap();
+    let err = check_mosaic_query(&bad_alias.common, &bad_alias.pairs)
+        .err()
+        .unwrap();
     assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let bytes = err.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["detail"][0]["loc"], serde_json::json!(["query", "resample"]));
+    assert_eq!(
+        body["detail"][0]["loc"],
+        serde_json::json!(["query", "resample"])
+    );
 
     // 3. Canonical `resampling=bilinear` takes precedence over `resample=max`.
-    let canon = crate::http::query::parse_searches_request(
-        "assets=red&resample=max&resampling=bilinear",
-    );
-    let mq = check_mosaic_query(&canon.common, &canon.pairs).ok().unwrap();
+    let canon =
+        crate::http::query::parse_searches_request("assets=red&resample=max&resampling=bilinear");
+    let mq = check_mosaic_query(&canon.common, &canon.pairs)
+        .ok()
+        .unwrap();
     assert_eq!(mq.resampling, ResampleMode::Bilinear);
 
     // 4. Non-rendering routes (point/info) ignore strict-only colormap_name=VIRIDIS.
@@ -131,10 +157,18 @@ fn limits_lookup_grids_tms_and_resample_parsing() {
     );
 
     assert_eq!(parse_lookup(&pairs("")).unwrap(), Lookup::Configured);
-    assert_eq!(parse_lookup(&pairs("item_lookup=lean")).unwrap(), Lookup::Lean);
-    assert_eq!(parse_lookup(&pairs("item_lookup=geojsonsearch")).unwrap(), Lookup::Reference);
     assert_eq!(
-        parse_lookup(&pairs("item_lookup=bogus")).unwrap_err().status(),
+        parse_lookup(&pairs("item_lookup=lean")).unwrap(),
+        Lookup::Lean
+    );
+    assert_eq!(
+        parse_lookup(&pairs("item_lookup=geojsonsearch")).unwrap(),
+        Lookup::Reference
+    );
+    assert_eq!(
+        parse_lookup(&pairs("item_lookup=bogus"))
+            .unwrap_err()
+            .status(),
         StatusCode::BAD_REQUEST
     );
 
@@ -144,22 +178,34 @@ fn limits_lookup_grids_tms_and_resample_parsing() {
     assert!(part_grid(PartSize::Exact(128, 64), [0.0, 0.0, 1.0, 1.0]).is_some());
     assert!(
         part_grid(
-            PartSize::Query { max_size: Some(256), width: None, height: None },
+            PartSize::Query {
+                max_size: Some(256),
+                width: None,
+                height: None
+            },
             [0.0, 0.0, 2.0, 1.0],
         )
         .is_some()
     );
 
     assert!(check_tms("WebMercatorQuad").is_ok());
-    assert_eq!(check_tms("NoSuchTms").unwrap_err().status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        check_tms("NoSuchTms").unwrap_err().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 
-    assert_eq!(parse_resample(&pairs(""), "resampling").unwrap(), ResampleMode::Nearest);
+    assert_eq!(
+        parse_resample(&pairs(""), "resampling").unwrap(),
+        ResampleMode::Nearest
+    );
     assert_eq!(
         parse_resample(&pairs("resampling=bilinear"), "resampling").unwrap(),
         ResampleMode::Bilinear
     );
     assert_eq!(
-        parse_resample(&pairs("resampling=invalid"), "resampling").unwrap_err().status(),
+        parse_resample(&pairs("resampling=invalid"), "resampling")
+            .unwrap_err()
+            .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
 
@@ -194,19 +240,32 @@ fn crs_checks_and_coordinate_transforms() {
     assert!(!drawn_in_mercator(&pairs("dst_crs=EPSG:4326"), true).unwrap());
     assert!(drawn_in_mercator(&pairs("dst_crs=EPSG:3857"), false).unwrap());
     assert_eq!(
-        drawn_in_mercator(&pairs("dst_crs=EPSG:32610"), false).unwrap_err().status(),
+        drawn_in_mercator(&pairs("dst_crs=EPSG:32610"), false)
+            .unwrap_err()
+            .status(),
         StatusCode::BAD_REQUEST
     );
 
-    assert_eq!(resolve_coord_crs(&pq_3857, &pairs("")).unwrap(), (CrsModel::WEB_MERCATOR, 3857));
-    assert_eq!(resolve_coord_crs(&pq_4326, &pairs("")).unwrap(), (CrsModel::WGS84, 4326));
+    assert_eq!(
+        resolve_coord_crs(&pq_3857, &pairs("")).unwrap(),
+        (CrsModel::WEB_MERCATOR, 3857)
+    );
+    assert_eq!(
+        resolve_coord_crs(&pq_4326, &pairs("")).unwrap(),
+        (CrsModel::WGS84, 4326)
+    );
     assert_eq!(
         resolve_coord_crs(&pq_default, &pairs("coord_crs=EPSG:3857")).unwrap(),
         (CrsModel::WEB_MERCATOR, 3857)
     );
-    assert_eq!(resolve_coord_crs(&pq_default, &pairs("")).unwrap(), (CrsModel::WGS84, 4326));
     assert_eq!(
-        resolve_coord_crs(&pq_default, &pairs("coord_crs=invalid")).unwrap_err().status(),
+        resolve_coord_crs(&pq_default, &pairs("")).unwrap(),
+        (CrsModel::WGS84, 4326)
+    );
+    assert_eq!(
+        resolve_coord_crs(&pq_default, &pairs("coord_crs=invalid"))
+            .unwrap_err()
+            .status(),
         StatusCode::BAD_REQUEST
     );
 
@@ -266,7 +325,10 @@ fn check_mosaic_query_and_renderer_assets_paths() {
     let pq_expr_ok = parse_query("assets=red&assets=nir&expression=nir_b1-red_b1");
     assert!(expression_names(&pq_expr_ok, &mq).is_ok());
     let pq_expr_bare = parse_query("assets=red&assets=nir&expression=nir-red");
-    assert_eq!(expression_names(&pq_expr_bare, &mq).unwrap_err().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        expression_names(&pq_expr_bare, &mq).unwrap_err().status(),
+        StatusCode::BAD_REQUEST
+    );
 
     // parse_error maps QueryParseError to HTTP error response
     let err_resp = parse_error(&QueryParseError::invalid_value("rescale", "bad rescale"));
@@ -275,9 +337,15 @@ fn check_mosaic_query_and_renderer_assets_paths() {
 
 #[test]
 fn parse_zxy_tms_addr_point_coords_and_sizes() {
-    assert_eq!(parse_zxy("0", "0", 0).unwrap(), Some(TileCoord::new(0, 0, 0)));
+    assert_eq!(
+        parse_zxy("0", "0", 0).unwrap(),
+        Some(TileCoord::new(0, 0, 0))
+    );
     assert_eq!(parse_zxy("0", "5", 0).unwrap(), None);
-    assert_eq!(parse_zxy("abc", "0", 0).unwrap_err().status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        parse_zxy("abc", "0", 0).unwrap_err().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 
     let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
     let addr = parse_tms_addr(tms, "1", "1", 0).unwrap().unwrap();
@@ -301,7 +369,14 @@ fn parse_zxy_tms_addr_point_coords_and_sizes() {
     assert!(format_error(Some("not_a_fmt")).is_some());
 
     let ps = part_size_from_query(&pairs("width=100&height=200")).unwrap();
-    assert!(matches!(ps, PartSize::Query { width: Some(100), height: Some(200), .. }));
+    assert!(matches!(
+        ps,
+        PartSize::Query {
+            width: Some(100),
+            height: Some(200),
+            ..
+        }
+    ));
     assert!(part_size_from_query(&pairs("width=0")).is_err());
 
     assert!(parse_assets(&pairs("assets=red")).is_ok());
@@ -321,7 +396,8 @@ fn normalized_index_as_band_math_rewrites_only_eligible_queries() {
     assert!(pq_tif.rescale.is_empty());
 
     // Preserves caller-provided rescale
-    let mut pq_rescaled = parse_query("assets=red&assets=nir&algorithm=normalizedindex&rescale=0,1");
+    let mut pq_rescaled =
+        parse_query("assets=red&assets=nir&algorithm=normalizedindex&rescale=0,1");
     assert!(normalized_index_as_band_math(&mut pq_rescaled, Some("png")));
     assert_eq!(pq_rescaled.rescale, vec![RescaleSpec::Numeric(0.0, 1.0)]);
 
@@ -333,23 +409,18 @@ fn normalized_index_as_band_math_rewrites_only_eligible_queries() {
     let mut pq_one = parse_query("assets=red&algorithm=normalizedindex");
     assert!(!normalized_index_as_band_math(&mut pq_one, Some("png")));
 
-    let mut pq_expr = parse_query("assets=red&assets=nir&algorithm=normalizedindex&expression=b1+b2");
+    let mut pq_expr =
+        parse_query("assets=red&assets=nir&algorithm=normalizedindex&expression=b1+b2");
     assert!(!normalized_index_as_band_math(&mut pq_expr, Some("png")));
 }
 
 #[test]
 fn resolve_pg_part_bboxes_reprojects_and_handles_zero_area_mask() {
     let bbox = [-10.0, -5.0, 10.0, 5.0];
-    let (wgs, drawn) = resolve_pg_part_bboxes(
-        bbox,
-        4326,
-        &CrsModel::WGS84,
-        4326,
-        &CrsModel::WGS84,
-        false,
-    )
-    .unwrap()
-    .unwrap();
+    let (wgs, drawn) =
+        resolve_pg_part_bboxes(bbox, 4326, &CrsModel::WGS84, 4326, &CrsModel::WGS84, false)
+            .unwrap()
+            .unwrap();
     assert_eq!(wgs, bbox);
     assert_eq!(drawn, bbox);
 
@@ -381,7 +452,13 @@ fn resolve_pg_part_bboxes_reprojects_and_handles_zero_area_mask() {
 #[test]
 fn parse_feature_path_and_body_validate_routes_and_geojson() {
     let (sz, ext) = parse_feature_path(&["feature"], &pairs("max_size=512")).unwrap();
-    assert!(matches!(sz, PartSize::Query { max_size: Some(512), .. }));
+    assert!(matches!(
+        sz,
+        PartSize::Query {
+            max_size: Some(512),
+            ..
+        }
+    ));
     assert_eq!(ext, None);
 
     let (_, ext_png) = parse_feature_path(&["feature.png"], &pairs("")).unwrap();
@@ -392,25 +469,37 @@ fn parse_feature_path_and_body_validate_routes_and_geojson() {
     assert_eq!(ext_jpg, Some("jpg"));
 
     assert_eq!(
-        parse_feature_path(&["unknown"], &pairs("")).err().unwrap().status(),
+        parse_feature_path(&["unknown"], &pairs(""))
+            .err()
+            .unwrap()
+            .status(),
         StatusCode::NOT_FOUND
     );
 
-    assert_eq!(parse_feature_body(None).unwrap_err().status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
-        parse_feature_body(Some(&Bytes::from_static(b"not-json"))).unwrap_err().status(),
+        parse_feature_body(None).unwrap_err().status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
-        parse_feature_body(Some(&Bytes::from_static(br#"{"type":"FeatureCollection","features":[]}"#)))
+        parse_feature_body(Some(&Bytes::from_static(b"not-json")))
             .unwrap_err()
             .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
-        parse_feature_body(Some(&Bytes::from_static(br#"{"type":"Feature","geometry":null}"#)))
-            .unwrap_err()
-            .status(),
+        parse_feature_body(Some(&Bytes::from_static(
+            br#"{"type":"FeatureCollection","features":[]}"#
+        )))
+        .unwrap_err()
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        parse_feature_body(Some(&Bytes::from_static(
+            br#"{"type":"Feature","geometry":null}"#
+        )))
+        .unwrap_err()
+        .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
 
@@ -427,7 +516,10 @@ fn check_temporal_mosaic_query_validates_selection_and_quality_expr() {
     let q_bad_spell = "assets=red&pixel_selection=not_a_mode";
     let pq_bad_spell = parse_query(q_bad_spell);
     assert_eq!(
-        check_temporal_mosaic_query(&pq_bad_spell, &pairs(q_bad_spell), 2).err().unwrap().status(),
+        check_temporal_mosaic_query(&pq_bad_spell, &pairs(q_bad_spell), 2)
+            .err()
+            .unwrap()
+            .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
 
@@ -435,7 +527,10 @@ fn check_temporal_mosaic_query_validates_selection_and_quality_expr() {
     let q_missing = "assets=red&pixel_selection=median&pixel_selection_b=quality_high";
     let pq_missing = parse_query(q_missing);
     assert_eq!(
-        check_temporal_mosaic_query(&pq_missing, &pairs(q_missing), 2).err().unwrap().status(),
+        check_temporal_mosaic_query(&pq_missing, &pairs(q_missing), 2)
+            .err()
+            .unwrap()
+            .status(),
         StatusCode::BAD_REQUEST
     );
 
@@ -450,7 +545,10 @@ fn check_temporal_mosaic_query_validates_selection_and_quality_expr() {
     let q_overridden = "assets=red&pixel_selection=quality_high&pixel_selection_a=first&pixel_selection_b=median&quality_expr=b1";
     let pq_overridden = parse_query(q_overridden);
     assert_eq!(
-        check_temporal_mosaic_query(&pq_overridden, &pairs(q_overridden), 2).err().unwrap().status(),
+        check_temporal_mosaic_query(&pq_overridden, &pairs(q_overridden), 2)
+            .err()
+            .unwrap()
+            .status(),
         StatusCode::BAD_REQUEST
     );
 
@@ -458,11 +556,17 @@ fn check_temporal_mosaic_query_validates_selection_and_quality_expr() {
     let q_blank = "assets=red&pixel_selection=first&quality_expr=";
     let pq_blank = parse_query(q_blank);
     assert_eq!(
-        check_mosaic_query(&pq_blank, &pairs(q_blank)).err().unwrap().status(),
+        check_mosaic_query(&pq_blank, &pairs(q_blank))
+            .err()
+            .unwrap()
+            .status(),
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        check_temporal_mosaic_query(&pq_blank, &pairs(q_blank), 2).err().unwrap().status(),
+        check_temporal_mosaic_query(&pq_blank, &pairs(q_blank), 2)
+            .err()
+            .unwrap()
+            .status(),
         StatusCode::BAD_REQUEST
     );
 }

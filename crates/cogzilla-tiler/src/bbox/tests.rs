@@ -4,14 +4,14 @@ use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 
-use crate::plan::RenderStyle;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
+use crate::plan::RenderStyle;
 
 use super::{
-    ResolveCogGridRequest, BboxRenderRequest, render_bbox_with_request,
-    resolve_cog_grid_for_bbox, select_ifd_for_bbox,
+    BboxRenderRequest, ResolveCogGridRequest, render_bbox_with_request, resolve_cog_grid_for_bbox,
+    select_ifd_for_bbox,
 };
 
 fn make_f32_ramp_cog(w: u32, h: u32, bbox: [f64; 4]) -> Vec<u8> {
@@ -239,7 +239,12 @@ async fn resolve_cog_grid_for_bbox_fetches_tiles_and_rejects_bad_bands() {
     };
 
     // Empty cogs -> Ok(None)
-    assert!(resolve_cog_grid_for_bbox(&ctx, &[], &[1], &req).await.unwrap().is_none());
+    assert!(
+        resolve_cog_grid_for_bbox(&ctx, &[], &[1], &req)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Valid single COG resolution
     let resolved = resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &req)

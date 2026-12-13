@@ -145,8 +145,16 @@ fn build_zarr_tile_plan_regular_web_mercator_and_general_tms() {
 #[test]
 fn small_rectilinear_extent_between_probes_overlaps_request() {
     let geo = rectilinear_geo_wgs84(&[0.42, 0.46, 0.52], &[0.52, 0.46, 0.42]);
-    assert!(zarr_geo_covers_bbox(&geo, &CrsModel::WGS84, [0.0, 0.0, 8.0, 8.0]));
-    assert!(!zarr_geo_covers_bbox(&geo, &CrsModel::WGS84, [0.56, 0.0, 8.0, 8.0]));
+    assert!(zarr_geo_covers_bbox(
+        &geo,
+        &CrsModel::WGS84,
+        [0.0, 0.0, 8.0, 8.0]
+    ));
+    assert!(!zarr_geo_covers_bbox(
+        &geo,
+        &CrsModel::WGS84,
+        [0.56, 0.0, 8.0, 8.0]
+    ));
 }
 
 #[test]
@@ -286,17 +294,37 @@ fn zarr_geo_covers_bbox_and_wgs84_bounds_for_geo() {
     let reg = regular_geo_wgs84(10, 10, 10.0, 20.0, 1.0, -1.0);
     assert_eq!(wgs84_bounds_for_geo(&reg, 10, 10), [10.0, 10.0, 20.0, 20.0]);
 
-    assert!(zarr_geo_covers_bbox(&reg, &CrsModel::WGS84, [12.0, 12.0, 18.0, 18.0]));
-    assert!(!zarr_geo_covers_bbox(&reg, &CrsModel::WGS84, [30.0, 30.0, 40.0, 40.0]));
+    assert!(zarr_geo_covers_bbox(
+        &reg,
+        &CrsModel::WGS84,
+        [12.0, 12.0, 18.0, 18.0]
+    ));
+    assert!(!zarr_geo_covers_bbox(
+        &reg,
+        &CrsModel::WGS84,
+        [30.0, 30.0, 40.0, 40.0]
+    ));
 
     // Cross-CRS check in EPSG:3857
     let (x0, y0) = CrsModel::WEB_MERCATOR.from_lonlat_deg(12.0, 12.0);
     let (x1, y1) = CrsModel::WEB_MERCATOR.from_lonlat_deg(18.0, 18.0);
-    assert!(zarr_geo_covers_bbox(&reg, &CrsModel::WEB_MERCATOR, [x0, y0, x1, y1]));
+    assert!(zarr_geo_covers_bbox(
+        &reg,
+        &CrsModel::WEB_MERCATOR,
+        [x0, y0, x1, y1]
+    ));
 
     let curv = smooth_curvilinear_geo_wgs84(16, 16);
-    assert!(zarr_geo_covers_bbox(&curv, &CrsModel::WGS84, [4.0, 4.0, 12.0, 12.0]));
-    assert!(!zarr_geo_covers_bbox(&curv, &CrsModel::WGS84, [60.0, 60.0, 70.0, 70.0]));
+    assert!(zarr_geo_covers_bbox(
+        &curv,
+        &CrsModel::WGS84,
+        [4.0, 4.0, 12.0, 12.0]
+    ));
+    assert!(!zarr_geo_covers_bbox(
+        &curv,
+        &CrsModel::WGS84,
+        [60.0, 60.0, 70.0, 70.0]
+    ));
 }
 
 #[cfg(feature = "zonal")]
@@ -304,14 +332,8 @@ fn zarr_geo_covers_bbox_and_wgs84_bounds_for_geo() {
 fn sample_zarr_footprint_grid_respects_extent_and_polygon_mask() {
     // Raster covers [0..4, 0..4]. Query bbox [0..8, 0..4] at 8x4 => left half true, right half false.
     let geo = regular_geo_wgs84(4, 4, 0.0, 4.0, 1.0, -1.0);
-    let mask_unmasked = sample_zarr_footprint_grid(
-        &geo,
-        [0.0, 0.0, 8.0, 4.0],
-        &CrsModel::WGS84,
-        8,
-        4,
-        None,
-    );
+    let mask_unmasked =
+        sample_zarr_footprint_grid(&geo, [0.0, 0.0, 8.0, 4.0], &CrsModel::WGS84, 8, 4, None);
     assert_eq!(mask_unmasked.len(), 32);
     for py in 0..4 {
         for px in 0..8 {
@@ -389,5 +411,8 @@ fn multiscale_downsample_factor_handles_invalid_same_crs_and_cross_crs() {
         0.01,
     );
     // 1 deg / 10 px = 0.1 deg/px => factor ≈ 10.0
-    assert!((f_cross - 10.0).abs() < 0.2, "expected ~10.0, got {f_cross}");
+    assert!(
+        (f_cross - 10.0).abs() < 0.2,
+        "expected ~10.0, got {f_cross}"
+    );
 }

@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::shims::GeoTiffWriteOptions;
 use cogzilla_io::{MaybeSend, MaybeSync};
 use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat};
 use cogzilla_raster::SampleType;
@@ -12,7 +13,6 @@ use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
     try_write_geotiff_affine_with_options,
 };
-use crate::shims::GeoTiffWriteOptions;
 use cogzilla_tms::GeoBox;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
@@ -25,8 +25,8 @@ use crate::error::TilerError;
 use crate::output::product::ValidatedProduct;
 use crate::plan::grid::ValidatedGrid;
 use crate::plan::{
-    BandSelection, DatasetInfo, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, Target,
+    BandSelection, DatasetInfo, EncodedOutput, PointOpts, PointResult, ReadOpts, RenderPath,
+    RenderPlan, RenderStyle, Target,
 };
 #[cfg(feature = "zonal")]
 use crate::plan::{DatasetStatistics, DatasetStatsOpts};
@@ -154,7 +154,9 @@ impl<S: DatasetStore> std::fmt::Debug for Dataset<S> {
             Self::Mosaic(_) => "Mosaic",
             Self::Custom(_) => "Custom",
         };
-        f.debug_tuple("Dataset").field(&format_args!("{kind}")).finish()
+        f.debug_tuple("Dataset")
+            .field(&format_args!("{kind}"))
+            .finish()
     }
 }
 
@@ -213,11 +215,19 @@ impl<S: DatasetStore> DatasetReader for Dataset<S> {
         dispatch_dataset!(self, r => r.read(geobox, opts).await)
     }
 
-    async fn render(&self, geobox: &GeoBox, plan: &RenderPlan) -> Result<EncodedOutput, TilerError> {
+    async fn render(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> Result<EncodedOutput, TilerError> {
         dispatch_dataset!(self, r => r.render(geobox, plan).await)
     }
 
-    async fn render_target(&self, target: &Target, plan: &RenderPlan) -> Result<EncodedOutput, TilerError> {
+    async fn render_target(
+        &self,
+        target: &Target,
+        plan: &RenderPlan,
+    ) -> Result<EncodedOutput, TilerError> {
         dispatch_dataset!(self, r => r.render_target(target, plan).await)
     }
 
@@ -437,7 +447,9 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
         .map_or(0, |inv| inv.algorithm.halo_pixels());
     let read_geobox = if halo > 0 {
         let halo_u32 = u32::try_from(halo).map_err(|_| {
-            TilerError::BadRequest(format!("custom algorithm halo_pixels {halo} exceeds u32::MAX"))
+            TilerError::BadRequest(format!(
+                "custom algorithm halo_pixels {halo} exceeds u32::MAX"
+            ))
         })?;
         let padded = ValidatedGrid::try_new(&target_geobox)?.padded_geobox(halo_u32)?;
         ValidatedGrid::try_new(&padded)?;
@@ -498,48 +510,58 @@ pub(crate) fn encode_geotiff_f32_chw_output(
 ) -> Result<EncodedOutput, TilerError> {
     #[cfg(not(feature = "writer"))]
     {
-        let _ = (geobox, bbox, epsg, raw, sample_type, nodata, return_mask, options, path);
+        let _ = (
+            geobox,
+            bbox,
+            epsg,
+            raw,
+            sample_type,
+            nodata,
+            return_mask,
+            options,
+            path,
+        );
         return Err(TilerError::BadRequest(
             "GeoTIFF encoding requires the `writer` feature".into(),
         ));
     }
     #[cfg(feature = "writer")]
     {
-    let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
-        width: geobox.width,
-        height: geobox.height,
-        bbox,
-        epsg,
-        return_mask,
-        options,
-    };
-    let plane_bytes = (geobox.width as usize)
-        .saturating_mul(geobox.height as usize)
-        .saturating_mul(4);
-    if plane_bytes == 0 || raw.is_empty() || !raw.len().is_multiple_of(plane_bytes) {
-        return Err(TilerError::BadRequest(format!(
-            "GeoTIFF raster buffer size {} does not match {}x{} f32 planes",
-            raw.len(),
-            geobox.width,
-            geobox.height
-        )));
-    }
-    let aff = geobox.affine;
-    let bytes = cogzilla_tiff::geotiff::try_write_geotiff_typed_f32_chw_affine_with_options(
-        raw,
-        sample_type,
-        None,
-        nodata,
-        |v| v,
-        grid_spec,
-        [aff.a, aff.b, aff.c, aff.d, aff.e, aff.f],
-    )
-    .map_err(|e| TilerError::BadRequest(format!("invalid GeoTIFF write options: {e}")))?;
-    Ok(EncodedOutput {
-        bytes,
-        content_type: crate::encode::GEOTIFF_CONTENT_TYPE,
-        path,
-    })
+        let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: geobox.width,
+            height: geobox.height,
+            bbox,
+            epsg,
+            return_mask,
+            options,
+        };
+        let plane_bytes = (geobox.width as usize)
+            .saturating_mul(geobox.height as usize)
+            .saturating_mul(4);
+        if plane_bytes == 0 || raw.is_empty() || !raw.len().is_multiple_of(plane_bytes) {
+            return Err(TilerError::BadRequest(format!(
+                "GeoTIFF raster buffer size {} does not match {}x{} f32 planes",
+                raw.len(),
+                geobox.width,
+                geobox.height
+            )));
+        }
+        let aff = geobox.affine;
+        let bytes = cogzilla_tiff::geotiff::try_write_geotiff_typed_f32_chw_affine_with_options(
+            raw,
+            sample_type,
+            None,
+            nodata,
+            |v| v,
+            grid_spec,
+            [aff.a, aff.b, aff.c, aff.d, aff.e, aff.f],
+        )
+        .map_err(|e| TilerError::BadRequest(format!("invalid GeoTIFF write options: {e}")))?;
+        Ok(EncodedOutput {
+            bytes,
+            content_type: crate::encode::GEOTIFF_CONTENT_TYPE,
+            path,
+        })
     }
 }
 
@@ -594,10 +616,7 @@ pub(crate) fn encode_geotiff_f64_chw_output(
 }
 
 /// Prepare the sampling [`GeoBox`] and [`ReadOpts`] for a `RenderStyle::Vector` request.
-#[cfg(any(
-    all(not(target_arch = "wasm32"), feature = "mosaic"),
-    feature = "stac"
-))]
+#[cfg(any(all(not(target_arch = "wasm32"), feature = "mosaic"), feature = "stac"))]
 pub(crate) fn prepare_vector_read(
     target_geobox: &GeoBox,
     plan: &RenderPlan,
@@ -611,31 +630,28 @@ pub(crate) fn prepare_vector_read(
     }
     #[cfg(feature = "vector")]
     {
-    let Some(vector) = crate::vector::extract_vector_spec(plan) else {
-        unreachable!("prepare_vector_read called with non-Vector RenderStyle");
-    };
-    let bands = match vector.math {
-        Some(prog) => BandSelection::Expr(prog.clone()),
-        None => BandSelection::Indices(vec![vector.band_1based]),
-    };
-    let sample_geobox = vector.sample_geobox(target_geobox)?;
-    let read_opts = ReadOpts {
-        bands,
-        resample: plan.resample,
-        unscale: plan.unscale,
-        nodata_override: plan.nodata_override,
-        return_mask: true,
-        ortho: plan.ortho.clone(),
-    };
-    Ok((sample_geobox, read_opts))
+        let Some(vector) = crate::vector::extract_vector_spec(plan) else {
+            unreachable!("prepare_vector_read called with non-Vector RenderStyle");
+        };
+        let bands = match vector.math {
+            Some(prog) => BandSelection::Expr(prog.clone()),
+            None => BandSelection::Indices(vec![vector.band_1based]),
+        };
+        let sample_geobox = vector.sample_geobox(target_geobox)?;
+        let read_opts = ReadOpts {
+            bands,
+            resample: plan.resample,
+            unscale: plan.unscale,
+            nodata_override: plan.nodata_override,
+            return_mask: true,
+            ortho: plan.ortho.clone(),
+        };
+        Ok((sample_geobox, read_opts))
     }
 }
 
 /// Encode a single-band [`RasterBuffer`] into MVT / GeoJSON vector output for `plan`.
-#[cfg(any(
-    all(not(target_arch = "wasm32"), feature = "mosaic"),
-    feature = "stac"
-))]
+#[cfg(any(all(not(target_arch = "wasm32"), feature = "mosaic"), feature = "stac"))]
 pub(crate) fn encode_vector_from_buffer(
     buf: &RasterBuffer,
     target_geobox: &GeoBox,
@@ -652,13 +668,13 @@ pub(crate) fn encode_vector_from_buffer(
     }
     #[cfg(feature = "vector")]
     {
-    let Some(vector) = crate::vector::extract_vector_spec(plan) else {
-        unreachable!("encode_vector_from_buffer called with non-Vector RenderStyle");
-    };
-    let plane = buf
-        .band_to_f32(0)
-        .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
-    vector.encode(plane, target_geobox, clip_bbox, sample_geobox, None)
+        let Some(vector) = crate::vector::extract_vector_spec(plan) else {
+            unreachable!("encode_vector_from_buffer called with non-Vector RenderStyle");
+        };
+        let plane = buf
+            .band_to_f32(0)
+            .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
+        vector.encode(plane, target_geobox, clip_bbox, sample_geobox, None)
     }
 }
 
@@ -710,12 +726,12 @@ fn raster_planes_geotiff_sample(planes: &RasterPlanes) -> Result<GeoTiffSample, 
         RasterPlanes::I64(_) => Ok(GeoTiffSample::I64),
         RasterPlanes::F32(_) => Ok(GeoTiffSample::F32),
         RasterPlanes::F64(_) => Ok(GeoTiffSample::F64),
-        RasterPlanes::F16(_)
-        | RasterPlanes::ComplexF32(_)
-        | RasterPlanes::ComplexF64(_) => Err(TilerError::BadRequest(format!(
-            "cannot encode GeoTIFF: unsupported sample type {:?}",
-            planes.sample_type()
-        ))),
+        RasterPlanes::F16(_) | RasterPlanes::ComplexF32(_) | RasterPlanes::ComplexF64(_) => {
+            Err(TilerError::BadRequest(format!(
+                "cannot encode GeoTIFF: unsupported sample type {:?}",
+                planes.sample_type()
+            )))
+        }
     }
 }
 
@@ -798,33 +814,36 @@ fn encode_geotiff_from_buffer(
     }
     #[cfg(feature = "writer")]
     {
-    let w = buf.width();
-    let h = buf.height();
-    let n = buf.pixels();
-    let bands = buf.bands();
-    if w == 0 || h == 0 || bands == 0 {
-        return Err(TilerError::BadRequest(format!(
-            "cannot encode empty GeoTIFF ({bands}x{h}x{w})"
-        )));
-    }
-    let epsg = geobox_geotiff_epsg(&buf.geobox)?;
-    let t = buf.geobox.affine;
-    let affine = [t.a, t.b, t.c, t.d, t.e, t.f];
-    let nodata_str = buf
-        .band_meta
-        .first()
-        .and_then(|m| m.nodata)
-        .map(|nd| if nd.is_nan() { "nan".to_string() } else { nd.to_string() });
+        let w = buf.width();
+        let h = buf.height();
+        let n = buf.pixels();
+        let bands = buf.bands();
+        if w == 0 || h == 0 || bands == 0 {
+            return Err(TilerError::BadRequest(format!(
+                "cannot encode empty GeoTIFF ({bands}x{h}x{w})"
+            )));
+        }
+        let epsg = geobox_geotiff_epsg(&buf.geobox)?;
+        let t = buf.geobox.affine;
+        let affine = [t.a, t.b, t.c, t.d, t.e, t.f];
+        let nodata_str = buf.band_meta.first().and_then(|m| m.nodata).map(|nd| {
+            if nd.is_nan() {
+                "nan".to_string()
+            } else {
+                nd.to_string()
+            }
+        });
 
-    let data_bands = u16::try_from(bands)
-        .map_err(|_| TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}")))?;
-    let total_bands = data_bands
-        .checked_add(u16::from(return_mask))
-        .ok_or_else(|| TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}")))?;
+        let data_bands = u16::try_from(bands)
+            .map_err(|_| TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}")))?;
+        let total_bands = data_bands
+            .checked_add(u16::from(return_mask))
+            .ok_or_else(|| {
+                TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}"))
+            })?;
 
-    let write_with_spec =
-        |sample: GeoTiffSample,
-         write_data: &mut dyn FnMut(&mut bytes::BytesMut)|
+        let write_with_spec = |sample: GeoTiffSample,
+                               write_data: &mut dyn FnMut(&mut bytes::BytesMut)|
          -> Result<bytes::Bytes, TilerError> {
             let is_rgb = data_bands == 3 && sample == GeoTiffSample::U8;
             let photometric = if is_rgb {
@@ -834,7 +853,13 @@ fn encode_geotiff_from_buffer(
             };
             let first_extra = if is_rgb { 3 } else { 1 };
             let extra: Vec<u16> = (first_extra..total_bands)
-                .map(|b| if return_mask && b + 1 == total_bands { 2 } else { 0 })
+                .map(|b| {
+                    if return_mask && b + 1 == total_bands {
+                        2
+                    } else {
+                        0
+                    }
+                })
                 .collect();
             let spec = GeoTiffSpec {
                 width: w as u32,
@@ -859,69 +884,71 @@ fn encode_geotiff_from_buffer(
             .map_err(|e| TilerError::BadRequest(e.to_string()))
         };
 
-    let bytes = match &buf.storage {
-        RasterStorage::ContiguousChw { bands: c, data } => {
-            let expected = c
-                .checked_mul(n)
-                .ok_or_else(|| TilerError::BadRequest("raster sample count overflow".into()))?;
-            if data.len() < expected {
-                return Err(TilerError::BadRequest(format!(
-                    "contiguous raster buffer truncated: expected {expected} samples, got {}",
-                    data.len()
-                )));
-            }
-            let sample = raster_planes_geotiff_sample(data)?;
-            write_with_spec(sample, &mut |out| write_raster_planes_le(out, data, expected))?
-        }
-        RasterStorage::Heterogeneous(band_bufs) => {
-            let uniform_sample: Option<GeoTiffSample> = band_bufs
-                .iter()
-                .map(|b| match b {
-                    BandBuffer::Scalar(p) => raster_planes_geotiff_sample(p).ok(),
-                    BandBuffer::ComplexF32 { .. } | BandBuffer::ComplexF64 { .. } => None,
-                })
-                .try_fold(None, |acc, cur| {
-                    let s = cur?;
-                    match acc {
-                        None => Some(Some(s)),
-                        Some(prev) if prev == s => Some(Some(prev)),
-                        Some(_) => None,
-                    }
-                })
-                .flatten();
-
-            if let Some(sample) = uniform_sample {
-                write_with_spec(sample, &mut |out| {
-                    for b in band_bufs {
-                        if let BandBuffer::Scalar(p) = b {
-                            write_raster_planes_le(out, p, n);
-                        }
-                    }
-                })?
-            } else {
-                let mut planes: Vec<Vec<f32>> = Vec::with_capacity(bands);
-                for b in 0..bands {
-                    let p = buf
-                        .band_to_f32(b)
-                        .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
-                    planes.push(p);
+        let bytes = match &buf.storage {
+            RasterStorage::ContiguousChw { bands: c, data } => {
+                let expected = c
+                    .checked_mul(n)
+                    .ok_or_else(|| TilerError::BadRequest("raster sample count overflow".into()))?;
+                if data.len() < expected {
+                    return Err(TilerError::BadRequest(format!(
+                        "contiguous raster buffer truncated: expected {expected} samples, got {}",
+                        data.len()
+                    )));
                 }
-                write_with_spec(GeoTiffSample::F32, &mut |out| {
-                    for p in &planes {
-                        for &v in p.iter().take(n) {
-                            out.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
+                let sample = raster_planes_geotiff_sample(data)?;
+                write_with_spec(sample, &mut |out| {
+                    write_raster_planes_le(out, data, expected)
                 })?
             }
-        }
-    };
+            RasterStorage::Heterogeneous(band_bufs) => {
+                let uniform_sample: Option<GeoTiffSample> = band_bufs
+                    .iter()
+                    .map(|b| match b {
+                        BandBuffer::Scalar(p) => raster_planes_geotiff_sample(p).ok(),
+                        BandBuffer::ComplexF32 { .. } | BandBuffer::ComplexF64 { .. } => None,
+                    })
+                    .try_fold(None, |acc, cur| {
+                        let s = cur?;
+                        match acc {
+                            None => Some(Some(s)),
+                            Some(prev) if prev == s => Some(Some(prev)),
+                            Some(_) => None,
+                        }
+                    })
+                    .flatten();
 
-    Ok(EncodedOutput {
-        bytes,
-        content_type: "image/tiff; application=geotiff",
-        path: RenderPath::Generic,
-    })
+                if let Some(sample) = uniform_sample {
+                    write_with_spec(sample, &mut |out| {
+                        for b in band_bufs {
+                            if let BandBuffer::Scalar(p) = b {
+                                write_raster_planes_le(out, p, n);
+                            }
+                        }
+                    })?
+                } else {
+                    let mut planes: Vec<Vec<f32>> = Vec::with_capacity(bands);
+                    for b in 0..bands {
+                        let p = buf.band_to_f32(b).ok_or_else(|| {
+                            TilerError::BadRequest(format!("missing band plane {b}"))
+                        })?;
+                        planes.push(p);
+                    }
+                    write_with_spec(GeoTiffSample::F32, &mut |out| {
+                        for p in &planes {
+                            for &v in p.iter().take(n) {
+                                out.extend_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                    })?
+                }
+            }
+        };
+
+        Ok(EncodedOutput {
+            bytes,
+            content_type: "image/tiff; application=geotiff",
+            path: RenderPath::Generic,
+        })
     }
 }
 
@@ -953,9 +980,9 @@ fn encode_raster_buffer_validated(
         }
         ValidatedProduct::Numeric(fmt @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
             let shape = crate::buffer::ChwShape::new(c, h, w);
-            let total_samples = shape.samples().ok_or_else(|| {
-                TilerError::BadRequest("CHW raster sample count overflow".into())
-            })?;
+            let total_samples = shape
+                .samples()
+                .ok_or_else(|| TilerError::BadRequest("CHW raster sample count overflow".into()))?;
             let mut vals = Vec::with_capacity(total_samples);
             for b in 0..c {
                 let p = buf
@@ -1034,42 +1061,40 @@ fn encode_raster_buffer_validated(
     let alpha = buf.mask.to_alpha_vec(n);
     let mut rgba = vec![0u8; n * 4];
     let has_custom_alg = plan.custom_algorithm.is_some();
-    let render_single_band = |plane: &[f32],
-                              rescale: (f32, f32),
-                              colormap: ColormapName,
-                              rgba: &mut [u8]| {
-        let (lo, hi) = rescale;
-        if let Some(ref cmap) = plan.custom_colormap {
-            for i in 0..n {
-                let v = plane[i];
-                if !v.is_finite() || alpha[i] == 0 {
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
+    let render_single_band =
+        |plane: &[f32], rescale: (f32, f32), colormap: ColormapName, rgba: &mut [u8]| {
+            let (lo, hi) = rescale;
+            if let Some(ref cmap) = plan.custom_colormap {
+                for i in 0..n {
+                    let v = plane[i];
+                    if !v.is_finite() || alpha[i] == 0 {
+                        rgba[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    } else {
+                        let c = cmap.color(v, lo, hi);
+                        rgba[i * 4] = c[0];
+                        rgba[i * 4 + 1] = c[1];
+                        rgba[i * 4 + 2] = c[2];
+                        rgba[i * 4 + 3] =
+                            ((u16::from(c[3]) * u16::from(alpha[i]) + 127) / 255) as u8;
+                    }
+                }
+            } else {
+                let lut = colormap.lut().rgb();
+                let inv = if (hi - lo).abs() > 1e-12 {
+                    1.0 / (hi - lo)
                 } else {
-                    let c = cmap.color(v, lo, hi);
-                    rgba[i * 4] = c[0];
-                    rgba[i * 4 + 1] = c[1];
-                    rgba[i * 4 + 2] = c[2];
-                    rgba[i * 4 + 3] = ((u16::from(c[3]) * u16::from(alpha[i]) + 127) / 255) as u8;
+                    0.0
+                };
+                for i in 0..n {
+                    let idx = (((plane[i] - lo) * inv).clamp(0.0, 1.0) * 255.0).round() as usize;
+                    let rgb = lut[idx.min(255)];
+                    rgba[i * 4] = rgb[0];
+                    rgba[i * 4 + 1] = rgb[1];
+                    rgba[i * 4 + 2] = rgb[2];
+                    rgba[i * 4 + 3] = alpha[i];
                 }
             }
-        } else {
-            let lut = colormap.lut().rgb();
-            let inv = if (hi - lo).abs() > 1e-12 {
-                1.0 / (hi - lo)
-            } else {
-                0.0
-            };
-            for i in 0..n {
-                let idx =
-                    (((plane[i] - lo) * inv).clamp(0.0, 1.0) * 255.0).round() as usize;
-                let rgb = lut[idx.min(255)];
-                rgba[i * 4] = rgb[0];
-                rgba[i * 4 + 1] = rgb[1];
-                rgba[i * 4 + 2] = rgb[2];
-                rgba[i * 4 + 3] = alpha[i];
-            }
-        }
-    };
+        };
     let render_rgb = |rescale_min: [f32; 3], rescale_max: [f32; 3], rgba: &mut [u8]| {
         for i in 0..n {
             for k in 0..3 {
@@ -1171,7 +1196,10 @@ fn numeric_histogram_from_json(
             _ => return invalid("edges must be finite numbers"),
         }
     }
-    if raw_counts.iter().any(|x| !x.as_f64().is_some_and(|c| c.is_finite() && c >= 0.0)) {
+    if raw_counts
+        .iter()
+        .any(|x| !x.as_f64().is_some_and(|c| c.is_finite() && c >= 0.0))
+    {
         return invalid("counts must be non-negative finite numbers");
     }
     if !raw_counts.is_empty() && edges.len() != raw_counts.len() + 1 {
@@ -1201,14 +1229,8 @@ pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
             .unwrap_or(StatCount::Int(0))
     };
 
-    let categories = v
-        .get("categories")
-        .and_then(|c| c.as_object())
-        .cloned();
-    let category_areas = v
-        .get("category_areas")
-        .and_then(|c| c.as_object())
-        .cloned();
+    let categories = v.get("categories").and_then(|c| c.as_object()).cloned();
+    let category_areas = v.get("category_areas").and_then(|c| c.as_object()).cloned();
 
     let hist = if let Some(message) = v["histogram"]["error"].as_str() {
         BandHistogram::Error(message.to_owned())
@@ -1222,14 +1244,15 @@ pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
         match v.get("histogram") {
             None => BandHistogram::NumericInt(Vec::new(), Vec::new()),
             Some(h) => match h.as_array().map(Vec::as_slice) {
-                Some([counts_val, edges_val]) => match (counts_val.as_array(), edges_val.as_array())
-                {
-                    (Some(counts), Some(edges)) => numeric_histogram_from_json(counts, edges)
-                        .unwrap_or_else(|| {
-                            BandHistogram::Error("invalid numeric histogram".to_owned())
-                        }),
-                    _ => BandHistogram::Error("invalid numeric histogram shape".to_owned()),
-                },
+                Some([counts_val, edges_val]) => {
+                    match (counts_val.as_array(), edges_val.as_array()) {
+                        (Some(counts), Some(edges)) => numeric_histogram_from_json(counts, edges)
+                            .unwrap_or_else(|| {
+                                BandHistogram::Error("invalid numeric histogram".to_owned())
+                            }),
+                        _ => BandHistogram::Error("invalid numeric histogram shape".to_owned()),
+                    }
+                }
                 _ => BandHistogram::Error("invalid numeric histogram shape".to_owned()),
             },
         }

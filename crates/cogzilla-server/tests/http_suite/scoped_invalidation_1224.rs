@@ -90,18 +90,30 @@ async fn validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_blo
         assert!(parse_u8_npy_band0(&ra_i.body).iter().all(|&p| p == 42));
 
         // COG B must remain a 100% TileCache hit (hits +1, misses +0, zero range GETs).
-        let hits_before = engine.tile_cache.hits.load(std::sync::atomic::Ordering::Relaxed);
-        let misses_before = engine.tile_cache.misses.load(std::sync::atomic::Ordering::Relaxed);
+        let hits_before = engine
+            .tile_cache
+            .hits
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let misses_before = engine
+            .tile_cache
+            .misses
+            .load(std::sync::atomic::Ordering::Relaxed);
         let rb_i = get(&engine, &tile_b).await;
         assert_eq!(rb_i.status, StatusCode::OK);
         assert!(parse_u8_npy_band0(&rb_i.body).iter().all(|&p| p == 111));
         assert_eq!(
-            engine.tile_cache.hits.load(std::sync::atomic::Ordering::Relaxed),
+            engine
+                .tile_cache
+                .hits
+                .load(std::sync::atomic::Ordering::Relaxed),
             hits_before + 1,
             "round {round}: validator-less invalidation of /a.tif must not evict /b.tif from TileCache"
         );
         assert_eq!(
-            engine.tile_cache.misses.load(std::sync::atomic::Ordering::Relaxed),
+            engine
+                .tile_cache
+                .misses
+                .load(std::sync::atomic::Ordering::Relaxed),
             misses_before,
             "round {round}: /b.tif must not suffer a TileCache miss"
         );
@@ -135,18 +147,30 @@ async fn validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_blo
     );
 
     // COG C must still be a TileCache hit (hits +1, misses +0).
-    let c_hits_before = engine.tile_cache.hits.load(std::sync::atomic::Ordering::Relaxed);
-    let c_misses_before = engine.tile_cache.misses.load(std::sync::atomic::Ordering::Relaxed);
+    let c_hits_before = engine
+        .tile_cache
+        .hits
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let c_misses_before = engine
+        .tile_cache
+        .misses
+        .load(std::sync::atomic::Ordering::Relaxed);
     let rc2 = get(&engine, &tile_c).await;
     assert_eq!(rc2.status, StatusCode::OK);
     assert!(parse_u8_npy_band0(&rc2.body).iter().all(|&p| p == 77));
     assert_eq!(
-        engine.tile_cache.hits.load(std::sync::atomic::Ordering::Relaxed),
+        engine
+            .tile_cache
+            .hits
+            .load(std::sync::atomic::Ordering::Relaxed),
         c_hits_before + 1,
         "invalidation of /b.tif must not evict unrelated /c.tif from TileCache"
     );
     assert_eq!(
-        engine.tile_cache.misses.load(std::sync::atomic::Ordering::Relaxed),
+        engine
+            .tile_cache
+            .misses
+            .load(std::sync::atomic::Ordering::Relaxed),
         c_misses_before,
         "/c.tif must not suffer a TileCache miss when /b.tif is invalidated"
     );
@@ -162,7 +186,9 @@ async fn scoped_invalidation_drops_auto_rescale_sketches_of_the_source() {
     let srv = MockHttpRangeServer::start().await;
     let base = TileCoord::new(10, 163, 395);
     // Empty etag => validator-less HTTP source.
-    let url_a = srv.put("/a.tif", build_tiled_3857_cog(base, 512, 256, 42), "").await;
+    let url_a = srv
+        .put("/a.tif", build_tiled_3857_cog(base, 512, 256, 42), "")
+        .await;
     let mut store = CogStore::builder().cache_mb(32).build();
     store.remote_cache_ttl = Duration::from_millis(250);
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(
@@ -207,7 +233,13 @@ async fn scoped_invalidation_drops_auto_rescale_sketches_of_the_source() {
 async fn overwritten_source_evicts_tile_requested_with_escaped_key() {
     let srv = MockHttpRangeServer::start().await;
     let base = TileCoord::new(10, 163, 395);
-    let url_b = srv.put("/b.tif", build_tiled_3857_cog(base, 512, 256, 111), "\"b-v1\"").await;
+    let url_b = srv
+        .put(
+            "/b.tif",
+            build_tiled_3857_cog(base, 512, 256, 111),
+            "\"b-v1\"",
+        )
+        .await;
 
     let mut store = CogStore::builder().cache_mb(32).build();
     store.remote_cache_ttl = Duration::from_millis(250);
@@ -225,7 +257,12 @@ async fn overwritten_source_evicts_tile_requested_with_escaped_key() {
     assert_eq!(r1.status, StatusCode::OK);
     assert!(parse_u8_npy_band0(&r1.body).iter().all(|&p| p == 111));
 
-    srv.put("/b.tif", build_tiled_3857_cog(base, 512, 256, 222), "\"b-v2\"").await;
+    srv.put(
+        "/b.tif",
+        build_tiled_3857_cog(base, 512, 256, 222),
+        "\"b-v2\"",
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     // A request for the source after the TTL notices the change and invalidates it.
     let r_other = get(&engine, &other).await;

@@ -6,13 +6,13 @@
 //! re-exported by `cogzilla_tiler` — zero duplicated default tables or hand-rolled parsers
 //! (#818, #973).
 
+#[cfg(feature = "mosaic")]
+use cogzilla_tiler::Selection;
 use cogzilla_tiler::{
     AlgorithmId, ColormapName, CurvatureKind, DEFAULT_RESAMPLE_MODE, DemParams, GeoBox,
     RenderOptions as TilerRenderOptions, RenderPlan, RenderStyle, ResampleMode, lookup_tms,
     resolve_dem_spec,
 };
-#[cfg(feature = "mosaic")]
-use cogzilla_tiler::Selection;
 use serde::{Deserialize, Serialize};
 
 /// Single 1-based band index (`2`) or multi-band list (`[4, 3, 2]`) accepted by `bidx`/`bands`.

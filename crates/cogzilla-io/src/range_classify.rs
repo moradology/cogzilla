@@ -130,11 +130,21 @@ fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
 }
 
 #[inline]
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+#[inline]
 fn is_multipart_byteranges(content_type: Option<&str>) -> bool {
     content_type.is_some_and(|s| {
-        s.trim_start()
-            .to_ascii_lowercase()
-            .starts_with("multipart/byteranges")
+        s.split(',').any(|part| {
+            let p = part.trim_start();
+            p.len() >= 20 && p.as_bytes()[..20].eq_ignore_ascii_case(b"multipart/byteranges")
+        })
     })
 }
 
@@ -155,10 +165,7 @@ fn validate_suffix_content_range(content_range: Option<&str>) -> bool {
     let Some((start_str, end_str)) = range_part.trim().split_once('-') else {
         return false;
     };
-    let (Ok(start), Ok(end)) = (
-        start_str.trim().parse::<u64>(),
-        end_str.trim().parse::<u64>(),
-    ) else {
+    let (Some(start), Some(end)) = (parse_ascii_u64(start_str), parse_ascii_u64(end_str)) else {
         return false;
     };
     if start > end {
@@ -168,7 +175,7 @@ fn validate_suffix_content_range(content_range: Option<&str>) -> bool {
     if total_part == "*" {
         return true;
     }
-    let Ok(total) = total_part.parse::<u64>() else {
+    let Some(total) = parse_ascii_u64(total_part) else {
         return false;
     };
     end.checked_add(1) == Some(total)

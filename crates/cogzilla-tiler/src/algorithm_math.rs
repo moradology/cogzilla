@@ -23,9 +23,13 @@ pub fn compile_expr_or_preset(
         && let Some(ops) = preset.to_ops()
     {
         let n = preset.required_bands();
-        let used_bands =
-            if bidx.len() >= n { bidx[..n].to_vec() } else { (1..=n as u16).collect() };
-        return ExprProgram::from_pointwise_ops(ops.to_vec(), used_bands).map_err(TilerError::BadRequest);
+        let used_bands = if bidx.len() >= n {
+            bidx[..n].to_vec()
+        } else {
+            (1..=n as u16).collect()
+        };
+        return ExprProgram::from_pointwise_ops(ops.to_vec(), used_bands)
+            .map_err(TilerError::BadRequest);
     }
     #[cfg(not(feature = "expr-vm"))]
     let _ = bidx;
@@ -72,9 +76,18 @@ pub fn whole_numbers(source: SampleType, unscale: bool) -> Option<SampleType> {
 /// to 32 bits, and the type's range, which a picture of it spans.
 /// A `cast` to a float type, or to a name that is not a type, leaves the band
 /// as it is, with no range of its own.
-pub fn integer_band(alg: &str, band: u16, whole: Option<SampleType>, dtype: Option<&str>) -> (String, Option<(f32, f32)>) {
+pub fn integer_band(
+    alg: &str,
+    band: u16,
+    whole: Option<SampleType>,
+    dtype: Option<&str>,
+) -> (String, Option<(f32, f32)>) {
     let b = format!("b{band}");
-    let kind = if alg == "cast" { cast_type(dtype) } else { Some(SampleType::Uint8) };
+    let kind = if alg == "cast" {
+        cast_type(dtype)
+    } else {
+        Some(SampleType::Uint8)
+    };
     let Some((kind, (lo, hi))) = kind.and_then(|kind| Some((kind, kind.storable_range()?))) else {
         return (b, None);
     };
@@ -85,7 +98,9 @@ pub fn integer_band(alg: &str, band: u16, whole: Option<SampleType>, dtype: Opti
         (None, _) => format!("trunc({b})"),
     };
     // Powers of two through 2^32 are exact literals in both expression evaluators.
-    let fits = whole.and_then(SampleType::storable_range).is_some_and(|(from, to)| from >= lo && to <= hi);
+    let fits = whole
+        .and_then(SampleType::storable_range)
+        .is_some_and(|(from, to)| from >= lo && to <= hi);
     let expr = if fits || kind.bytes_per_sample() > 4 {
         rounded
     } else if kind == SampleType::Int32 {
@@ -109,7 +124,13 @@ pub fn band_math(
     cast_dtype: Option<&str>,
     threshold: f32,
 ) -> Result<String, String> {
-    let list = |sep: &str| bands.iter().map(|b| format!("b{b}")).collect::<Vec<_>>().join(sep);
+    let list = |sep: &str| {
+        bands
+            .iter()
+            .map(|b| format!("b{b}"))
+            .collect::<Vec<_>>()
+            .join(sep)
+    };
     // TiTiler's ITU-R 601-2 luma, as floats; `grayscale` truncates it for whole numbers.
     let luma = |[r, g, b]: [u16; 3]| format!("0.299 * b{r} + 0.587 * b{g} + 0.114 * b{b}");
     let rgb = (bands.len() >= 3).then(|| [bands[0], bands[1], bands[2]]);
@@ -125,7 +146,8 @@ pub fn band_math(
             let Some((&first, rest)) = bands.split_first() else {
                 return Err(format!("algorithm '{alg}' requires at least 1 band"));
             };
-            rest.iter().fold(format!("b{first}"), |acc, b| format!("{alg}({acc}, b{b})"))
+            rest.iter()
+                .fold(format!("b{first}"), |acc, b| format!("{alg}({acc}, b{b})"))
         }
         "sum" => {
             if bands.is_empty() {
@@ -148,7 +170,11 @@ pub fn band_math(
         // A sample's spread, numpy's `ddof=1`: the population's scaled by n / (n - 1).
         "var" | "std" if bands.len() >= 2 => {
             let n = bands.len() as f64;
-            let scale = if alg == "var" { n / (n - 1.0) } else { (n / (n - 1.0)).sqrt() };
+            let scale = if alg == "var" {
+                n / (n - 1.0)
+            } else {
+                (n / (n - 1.0)).sqrt()
+            };
             format!("{alg}({}) * {scale}", list(", "))
         }
         // One sample has no spread under `ddof=1`: numpy's NaN, which TiTiler masks.
@@ -160,7 +186,10 @@ pub fn band_math(
         }
         // TiTiler fails (a `500`) on fewer than three bands; its words, as a `400`.
         "grayscale" if rgb.is_none() => {
-            return Err(format!("Cannot apply `grayscale` algorithm on image with {} bands.", bands.len()));
+            return Err(format!(
+                "Cannot apply `grayscale` algorithm on image with {} bands.",
+                bands.len()
+            ));
         }
         "bitonal" if bands.len() == 2 => {
             return Err("Cannot apply `bitonal` algorithm on image with 2 bands.".into());
@@ -170,7 +199,9 @@ pub fn band_math(
             (Some(rgb), None) => luma(rgb),
             // In whole numbers the sum is exact and one division rounds it once, as close to
             // numpy's float64 as single precision comes; then truncated toward zero.
-            (Some([r, g, b]), Some(_)) => format!("trunc((b{r} * 299 + b{g} * 587 + b{b} * 114) / 1000)"),
+            (Some([r, g, b]), Some(_)) => {
+                format!("trunc((b{r} * 299 + b{g} * 587 + b{b} * 114) / 1000)")
+            }
         },
         "bitonal" => {
             let src = match rgb {
@@ -264,7 +295,10 @@ pub fn compose_over_results(request: &str, results: &[String]) -> Result<String,
         }
     });
     match missing {
-        Some(k) => Err(TilerError::BadRequest(format!("band {k} out of range ({} bands)", results.len()))),
+        Some(k) => Err(TilerError::BadRequest(format!(
+            "band {k} out of range ({} bands)",
+            results.len()
+        ))),
         None => Ok(composed),
     }
 }
@@ -297,41 +331,72 @@ pub fn over_results(
     }
     let one_output = matches!(
         alg.as_str(),
-        "normalizedindex" | "min" | "max" | "sum" | "mean" | "median" | "var" | "std" | "grayscale" | "bitonal"
+        "normalizedindex"
+            | "min"
+            | "max"
+            | "sum"
+            | "mean"
+            | "median"
+            | "var"
+            | "std"
+            | "grayscale"
+            | "bitonal"
     );
     if !one_output && !matches!(alg.as_str(), "cast" | "ceil" | "floor") {
         return Ok(None);
     }
     if parts.len() > 16 {
-        return Err(TilerError::BadRequest("expression exceeds max 16 semicolon-separated outputs".into()));
+        return Err(TilerError::BadRequest(
+            "expression exceeds max 16 semicolon-separated outputs".into(),
+        ));
     }
     let mut ops = 0usize;
     for (_, text) in parts {
-        ops += ExprProgram::compile(text).map_err(TilerError::BadRequest)?.op_count();
+        ops += ExprProgram::compile(text)
+            .map_err(TilerError::BadRequest)?
+            .op_count();
     }
     let max_ops = 2 * ops + 64;
     let whole = typed.and_then(|kind| whole_numbers(kind, false));
     let kind = typed.and_then(|kind| {
         let cast = (alg == "cast").then(|| cast_type(cast_dtype)).flatten();
-        crate::algorithms::lookup_algorithm(&alg)?.out_dtype.resolve(cast, kind)
+        crate::algorithms::lookup_algorithm(&alg)?
+            .out_dtype
+            .resolve(cast, kind)
     });
     if !one_output {
         let one = integer_band(&alg, 1, whole, cast_dtype).0;
         let outputs = parts
             .iter()
-            .map(|(desc, text)| Ok((desc.clone(), compose_over_results(&one, std::slice::from_ref(text))?)))
+            .map(|(desc, text)| {
+                Ok((
+                    desc.clone(),
+                    compose_over_results(&one, std::slice::from_ref(text))?,
+                ))
+            })
             .collect::<Result<Vec<_>, TilerError>>()?;
-        return Ok(Some(Composed { outputs, max_ops, kind }));
+        return Ok(Some(Composed {
+            outputs,
+            max_ops,
+            kind,
+        }));
     }
     let texts: Vec<String> = parts.iter().map(|(_, text)| text.clone()).collect();
     let bands: Vec<u16> = (1..=parts.len().min(usize::from(u16::MAX)) as u16).collect();
-    let expr = band_math(&alg, &bands, whole, cast_dtype, threshold).map_err(TilerError::BadRequest)?;
+    let expr =
+        band_math(&alg, &bands, whole, cast_dtype, threshold).map_err(TilerError::BadRequest)?;
     let desc = if alg == "normalizedindex" {
-        substitute_band_tokens(&expr, |k| parts.get(k.wrapping_sub(1)).map(|(desc, _)| desc.clone()))
+        substitute_band_tokens(&expr, |k| {
+            parts.get(k.wrapping_sub(1)).map(|(desc, _)| desc.clone())
+        })
     } else {
         alg.clone()
     };
-    Ok(Some(Composed { outputs: vec![(desc, compose_over_results(&expr, &texts)?)], max_ops, kind }))
+    Ok(Some(Composed {
+        outputs: vec![(desc, compose_over_results(&expr, &texts)?)],
+        max_ops,
+        kind,
+    }))
 }
 
 #[cfg(test)]

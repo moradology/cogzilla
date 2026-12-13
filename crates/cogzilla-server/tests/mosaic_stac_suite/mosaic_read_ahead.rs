@@ -11,12 +11,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{GeoTiffBuilder, decode_png_rgba};
+use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_server::engine::MOSAIC_SCENES_AHEAD;
 use cogzilla_server::{RenderStyle, TileEngine, TileRequest};
-use cogzilla_io::test_http::{MockHttpServer, MockResponse};
+use common::{GeoTiffBuilder, decode_png_rgba};
 
 const DELAY: Duration = Duration::from_millis(60);
 
@@ -32,7 +32,10 @@ struct Seen {
 impl Seen {
     /// Forget what was seen, and return it: the peak and the paths.
     fn take(&self) -> (usize, BTreeSet<String>) {
-        (self.peak.swap(0, Ordering::SeqCst), std::mem::take(&mut *self.paths.lock().unwrap()))
+        (
+            self.peak.swap(0, Ordering::SeqCst),
+            std::mem::take(&mut *self.paths.lock().unwrap()),
+        )
     }
 }
 
@@ -70,7 +73,12 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
     // (12, 652, 1580) (so that tile is never full) and wholly covers tile (12, 655, 1583).
     let [ex0, _ey0, ex1, ey1] = tile_bounds_3857(TileCoord::new(12, 652, 1580)).to_array();
     let [_ix0, iy0, ix1, _iy1] = tile_bounds_3857(TileCoord::new(12, 655, 1583)).to_array();
-    let bbox = [ex1 - 0.14 * (ex1 - ex0), iy0 - 1000.0, ix1 + 1000.0, ey1 + 1000.0];
+    let bbox = [
+        ex1 - 0.14 * (ex1 - ex0),
+        iy0 - 1000.0,
+        ix1 + 1000.0,
+        ey1 + 1000.0,
+    ];
     let mut tiles = Vec::with_capacity(16);
     for ty in 0..4u32 {
         for tx in 0..4u32 {
@@ -100,18 +108,30 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
     let request = |x, y| TileRequest {
         tile: TileCoord::new(12, x, y),
         tile_size: 256,
-        bands: RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 2500.0), colormap: ColormapName::Viridis },
+        bands: RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 2500.0),
+            colormap: ColormapName::Viridis,
+        },
         resample: ResampleMode::Nearest,
         format: OutputFormat::Png,
         unscale: false,
     };
     let (edge, inside) = (request(652, 1580), request(655, 1583));
     // Six scenes that are the same picture under six names, so nothing is shared in a cache.
-    let scenes = |set: &str| -> Vec<Vec<String>> { (0..6).map(|i| vec![format!("{storage}/{set}{i}.tif")]).collect() };
+    let scenes = |set: &str| -> Vec<Vec<String>> {
+        (0..6)
+            .map(|i| vec![format!("{storage}/{set}{i}.tif")])
+            .collect()
+    };
 
     // What one scene costs here.
     let started = Instant::now();
-    let single = engine.tiler.render_mosaic_scenes_ahead(&scenes("one")[..1], &edge, 1).await.unwrap();
+    let single = engine
+        .tiler
+        .render_mosaic_scenes_ahead(&scenes("one")[..1], &edge, 1)
+        .await
+        .unwrap();
     let one_scene = started.elapsed();
     let (peak, paths) = seen.take();
     assert_eq!(paths.len(), 1);
@@ -119,7 +139,11 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
 
     // All six at once: about what one costs, and the server sees them in flight together.
     let started = Instant::now();
-    let together = engine.tiler.render_mosaic_scenes_ahead(&scenes("all"), &edge, MOSAIC_SCENES_AHEAD).await.unwrap();
+    let together = engine
+        .tiler
+        .render_mosaic_scenes_ahead(&scenes("all"), &edge, MOSAIC_SCENES_AHEAD)
+        .await
+        .unwrap();
     let all_at_once = started.elapsed();
     let (peak_together, paths) = seen.take();
     assert_eq!(paths.len(), 6, "a tile no scene fills reads every scene");
@@ -127,14 +151,24 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
 
     // One, then two, then the rest: more waiting, the same picture.
     let started = Instant::now();
-    let ramped = engine.tiler.render_mosaic_scenes(&scenes("ramp"), &edge).await.unwrap();
+    let ramped = engine
+        .tiler
+        .render_mosaic_scenes(&scenes("ramp"), &edge)
+        .await
+        .unwrap();
     let ramp = started.elapsed();
     let (peak_ramped, paths) = seen.take();
     assert_eq!(paths.len(), 6);
     // The window grows as each scene comes back, so the last three may start while the
     // third is still being read.
-    assert!(matches!(peak_ramped, 3 | 4), "the ramp reads one scene, then two, then the rest: {peak_ramped} at once");
-    assert_eq!(together, ramped, "how many scenes are read at once must not change the tile");
+    assert!(
+        matches!(peak_ramped, 3 | 4),
+        "the ramp reads one scene, then two, then the rest: {peak_ramped} at once"
+    );
+    assert_eq!(
+        together, ramped,
+        "how many scenes are read at once must not change the tile"
+    );
     // Every scene is the same picture, so six of them composite to what one gives: the same
     // pixels covered, and the same colours to within a step of the colour map, which is how
     // far the palette one scene is written with can sit from the mosaic's RGBA.
@@ -142,20 +176,42 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
     assert_eq!(six.len(), one.len());
     for (at, (a, b)) in six.chunks_exact(4).zip(one.chunks_exact(4)).enumerate() {
         let near = a[3] == b[3] && a.iter().zip(b).all(|(p, q)| p.abs_diff(*q) <= 3);
-        assert!(near, "pixel {},{}: six scenes drew {a:?}, one drew {b:?}", at % 256, at / 256);
+        assert!(
+            near,
+            "pixel {},{}: six scenes drew {a:?}, one drew {b:?}",
+            at % 256,
+            at / 256
+        );
     }
 
     eprintln!("one scene {one_scene:?}; six together {all_at_once:?}; six ramped {ramp:?}");
     // Generous bounds: read one after another, six scenes would take six times one.
-    assert!(all_at_once < one_scene * 3, "six together took {all_at_once:?}, one took {one_scene:?}");
-    assert!(ramp < one_scene * 5, "six ramped took {ramp:?}, one took {one_scene:?}");
+    assert!(
+        all_at_once < one_scene * 3,
+        "six together took {all_at_once:?}, one took {one_scene:?}"
+    );
+    assert!(
+        ramp < one_scene * 5,
+        "six ramped took {ramp:?}, one took {one_scene:?}"
+    );
 
     // A tile the first scene fills: read alone, it is the only scene asked for.
-    let full = engine.tiler.render_mosaic_scenes(&scenes("first"), &inside).await.unwrap();
+    let full = engine
+        .tiler
+        .render_mosaic_scenes(&scenes("first"), &inside)
+        .await
+        .unwrap();
     let (_, paths) = seen.take();
-    assert_eq!(paths.into_iter().collect::<Vec<_>>(), ["/first0.tif".to_string()]);
+    assert_eq!(
+        paths.into_iter().collect::<Vec<_>>(),
+        ["/first0.tif".to_string()]
+    );
     // Read together, later scenes may be asked for, and the tile is the same.
-    let eager = engine.tiler.render_mosaic_scenes_ahead(&scenes("eager"), &inside, MOSAIC_SCENES_AHEAD).await.unwrap();
+    let eager = engine
+        .tiler
+        .render_mosaic_scenes_ahead(&scenes("eager"), &inside, MOSAIC_SCENES_AHEAD)
+        .await
+        .unwrap();
     assert_eq!(full, eager);
 
     // That tile was full after its first scene, so the five behind it were dropped part way
@@ -163,7 +219,9 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
     seen.take();
     let again = tokio::time::timeout(
         Duration::from_secs(20),
-        engine.tiler.render_mosaic_scenes_ahead(&scenes("eager"), &edge, MOSAIC_SCENES_AHEAD),
+        engine
+            .tiler
+            .render_mosaic_scenes_ahead(&scenes("eager"), &edge, MOSAIC_SCENES_AHEAD),
     )
     .await
     .expect("scenes dropped mid-read must be readable afterwards")
@@ -173,15 +231,33 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
     let engine = Arc::new(engine);
     let mut tiles = tokio::task::JoinSet::new();
     for n in 0..16 {
-        let (engine, scenes, inside, edge) = (engine.clone(), scenes(&format!("storm{}-", n % 4)), inside.clone(), edge.clone());
+        let (engine, scenes, inside, edge) = (
+            engine.clone(),
+            scenes(&format!("storm{}-", n % 4)),
+            inside.clone(),
+            edge.clone(),
+        );
         tiles.spawn(async move {
             let req = if n % 2 == 0 { inside } else { edge };
-            engine.tiler.render_mosaic_scenes_ahead(&scenes, &req, MOSAIC_SCENES_AHEAD).await.map(|b| (n % 2, b))
+            engine
+                .tiler
+                .render_mosaic_scenes_ahead(&scenes, &req, MOSAIC_SCENES_AHEAD)
+                .await
+                .map(|b| (n % 2, b))
         });
     }
-    let all = tokio::time::timeout(Duration::from_secs(60), tiles.join_all()).await.expect("no tile may hang");
+    let all = tokio::time::timeout(Duration::from_secs(60), tiles.join_all())
+        .await
+        .expect("no tile may hang");
     for result in all {
         let (kind, bytes) = result.unwrap();
-        assert_eq!(bytes, if kind == 0 { full.clone() } else { together.clone() });
+        assert_eq!(
+            bytes,
+            if kind == 0 {
+                full.clone()
+            } else {
+                together.clone()
+            }
+        );
     }
 }

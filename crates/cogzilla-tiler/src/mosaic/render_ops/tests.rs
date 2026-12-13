@@ -1,12 +1,10 @@
 use super::*;
 use crate::cog::TileRequest;
+use crate::mosaic::composite_ops::{MosaicBboxCompositeOpts, render_mosaic_scenes_bbox_composite};
 use crate::plan::RenderStyle;
-use crate::mosaic::composite_ops::{
-    MosaicBboxCompositeOpts, render_mosaic_scenes_bbox_composite,
-};
 use cogzilla_kernel::ColormapName;
-use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
 
 fn write_temp_cog(name: &str, tile: TileCoord, bands: usize, val: f32) -> std::path::PathBuf {
     let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
@@ -303,9 +301,15 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
                     for y in 0..dim {
                         for _x in 0..dim {
                             let base = if y < dim / 2 { top_val } else { bot_val };
-                            let v = if base == -9999.0 { base } else { base + (b as f64) * 10.0 };
+                            let v = if base == -9999.0 {
+                                base
+                            } else {
+                                base + (b as f64) * 10.0
+                            };
                             match sample {
-                                GeoTiffSample::I32 => buf.extend_from_slice(&(v as i32).to_le_bytes()),
+                                GeoTiffSample::I32 => {
+                                    buf.extend_from_slice(&(v as i32).to_le_bytes())
+                                }
                                 GeoTiffSample::F64 => buf.extend_from_slice(&v.to_le_bytes()),
                                 _ => unreachable!(),
                             }
@@ -372,7 +376,10 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
     let hdr_len = usize::from(u16::from_le_bytes([npy_i32[8], npy_i32[9]]));
     let hdr = std::str::from_utf8(&npy_i32[10..10 + hdr_len]).unwrap();
     assert!(hdr.contains("'<i4'"), "expected <i4 dtype, got {hdr}");
-    assert!(hdr.contains("(3, 16, 16)"), "expected (3, 16, 16) shape, got {hdr}");
+    assert!(
+        hdr.contains("(3, 16, 16)"),
+        "expected (3, 16, 16) shape, got {hdr}"
+    );
     let body = &npy_i32[10 + hdr_len..];
     let n_px = (dim * dim) as usize;
     assert_eq!(body.len(), 3 * n_px * 4);
@@ -430,9 +437,7 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
 fn push_raw_f64_scene_to_fold_preserves_wide_values_1281() {
     let vals_a = [16_777_217.0_f64, 4_294_967_294.0, -1e300, 0.6];
     let vals_b = [2_147_483_647.0_f64, 4_294_967_295.0, 1e300, 0.6];
-    let to_bytes = |xs: &[f64]| -> Vec<u8> {
-        xs.iter().flat_map(|v| v.to_le_bytes()).collect()
-    };
+    let to_bytes = |xs: &[f64]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let raw_a = to_bytes(&vals_a);
     let raw_b = to_bytes(&vals_b);
 
@@ -480,7 +485,9 @@ async fn open_scene_cogs_validates_bounds_and_reports_failing_asset_uri() {
     let err_empty = open_scene_cogs(&store, &[], None).await.unwrap_err();
     assert!(matches!(err_empty, TilerError::BadRequest(_)));
 
-    let too_many: Vec<String> = (0..17).map(|i| format!("https://example.com/{i}.tif")).collect();
+    let too_many: Vec<String> = (0..17)
+        .map(|i| format!("https://example.com/{i}.tif"))
+        .collect();
     let err_many = open_scene_cogs(&store, &too_many, None).await.unwrap_err();
     assert!(matches!(err_many, TilerError::BadRequest(_)));
 
@@ -552,11 +559,7 @@ async fn open_scene_cogs_surfaces_fatal_error_over_earlier_recoverable_error() {
             Ok(None)
         }
 
-        async fn get_bytes_capped(
-            &self,
-            uri: &str,
-            _max_bytes: usize,
-        ) -> Result<Bytes, IoError> {
+        async fn get_bytes_capped(&self, uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
             Err(IoError::HttpStatus {
                 status: 404,
                 url: uri.to_string(),
@@ -586,9 +589,9 @@ async fn open_scene_cogs_surfaces_fatal_error_over_earlier_recoverable_error() {
 
 #[tokio::test]
 async fn render_mosaic_scenes_pixel_selection_quality_expr_scores_raw_bands_with_expr() {
+    use crate::ExprProgram;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_kernel::{ColormapName};
-use crate::ExprProgram;
+    use cogzilla_kernel::ColormapName;
     use cogzilla_proj::{TileCoord, tile_bounds_3857};
 
     let tile = TileCoord::new(4, 8, 5);
@@ -735,8 +738,14 @@ async fn render_mosaic_scenes_bidx_without_expression_scores_selected_band() {
     // bidx=2&quality_expr=b1&pixel_selection=quality_high (no expression -> has_expr=false)
     // Scene 1: (10, 200, 50, 90), Scene 2: (20, 100, 150, 10) -> scene 1 (200) must win!
     let store = MemoryByteStore::new();
-    store.insert("mem://render_ops_bidx_s1.tif", make_4band([10.0, 200.0, 50.0, 90.0]));
-    store.insert("mem://render_ops_bidx_s2.tif", make_4band([20.0, 100.0, 150.0, 10.0]));
+    store.insert(
+        "mem://render_ops_bidx_s1.tif",
+        make_4band([10.0, 200.0, 50.0, 90.0]),
+    );
+    store.insert(
+        "mem://render_ops_bidx_s2.tif",
+        make_4band([20.0, 100.0, 150.0, 10.0]),
+    );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let scenes = vec![
         vec!["mem://render_ops_bidx_s1.tif".to_string()],
@@ -795,9 +804,9 @@ async fn render_mosaic_scenes_bidx_without_expression_scores_selected_band() {
 /// the bands as read that `quality_expr` scores an expression's scenes on.
 #[tokio::test]
 async fn render_mosaic_scenes_round_resampled_integer_scenes_2059() {
+    use crate::ExprProgram;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_kernel::{ColormapName};
-use crate::ExprProgram;
+    use cogzilla_kernel::ColormapName;
     use cogzilla_proj::{TileCoord, tile_bounds_3857};
 
     let tile = TileCoord::new(4, 8, 5);
@@ -805,18 +814,31 @@ use crate::ExprProgram;
     let res = (e - w) / 8.0;
     // 0.3 of a pixel off the tile's grid, so columns of 18 and 20 read as 18.6 and 19.4.
     let cog = |bands: [fn(u32) -> f64; 2]| {
-        let vals: Vec<f64> = bands.iter().flat_map(|b| (0..16 * 16).map(move |i| b(i % 16))).collect();
+        let vals: Vec<f64> = bands
+            .iter()
+            .flat_map(|b| (0..16 * 16).map(move |i| b(i % 16)))
+            .collect();
         GeoTiffBuilder::new(16, 16)
             .bounds([w - 4.3 * res, s - 4.0 * res, w + 11.7 * res, s + 12.0 * res])
             .epsg(3857)
             .build_typed_f64(SampleType::Uint8, 2, &vals)
     };
     let store = MemoryByteStore::new();
-    store.insert("mem://r2059_a.tif", cog([|_| 100.0, |x| 18.0 + 2.0 * f64::from(x % 2)]));
-    store.insert("mem://r2059_b.tif", cog([|_| 200.0, |x| 20.0 + 2.0 * f64::from(x % 2)]));
+    store.insert(
+        "mem://r2059_a.tif",
+        cog([|_| 100.0, |x| 18.0 + 2.0 * f64::from(x % 2)]),
+    );
+    store.insert(
+        "mem://r2059_b.tif",
+        cog([|_| 200.0, |x| 20.0 + 2.0 * f64::from(x % 2)]),
+    );
     store.insert("mem://r2059_c.tif", cog([|_| 200.0, |_| 19.0]));
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
-    let b2 = RenderStyle::SingleBand { band_1based: 2, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale };
+    let b2 = RenderStyle::SingleBand {
+        band_1based: 2,
+        rescale: (0.0, 255.0),
+        colormap: ColormapName::Grayscale,
+    };
     let expr_b1 = RenderStyle::ExprVm {
         prog: ExprProgram::compile("b1").unwrap(),
         rescale: (0.0, 255.0),
@@ -826,10 +848,19 @@ use crate::ExprProgram;
     // Scored on b2, a's 18.6 rounds to c's 19: quality_high keeps a (b1 100) on the tie.
     let cases = [
         (["a", "b"], b2, Selection::Mean, None, 20.0),
-        (["a", "c"], expr_b1, Selection::QualityHigh, Some("b2"), 100.0),
+        (
+            ["a", "c"],
+            expr_b1,
+            Selection::QualityHigh,
+            Some("b2"),
+            100.0,
+        ),
     ];
     for (names, style, method, quality_expr, want) in cases {
-        let scenes: Vec<Vec<String>> = names.iter().map(|n| vec![format!("mem://r2059_{n}.tif")]).collect();
+        let scenes: Vec<Vec<String>> = names
+            .iter()
+            .map(|n| vec![format!("mem://r2059_{n}.tif")])
+            .collect();
         for format in [OutputFormat::RawF32, OutputFormat::RawF64] {
             let raw = render_mosaic_scenes_pixel_selection(
                 &tiler,
@@ -853,7 +884,10 @@ use crate::ExprProgram;
                     bidx_empty: false,
                     has_expr: quality_expr.is_some(),
                     has_algorithm: false,
-                    look: MosaicLook { resample: ResampleMode::Bilinear, ..plain_look(false) },
+                    look: MosaicLook {
+                        resample: ResampleMode::Bilinear,
+                        ..plain_look(false)
+                    },
                     quality_expr,
                 },
                 &mut Vec::new(),
@@ -861,9 +895,17 @@ use crate::ExprProgram;
             .await
             .unwrap();
             let vals: Vec<f64> = if format == OutputFormat::RawF32 {
-                raw.as_chunks::<4>().0.iter().map(|&c| f64::from(f32::from_le_bytes(c))).collect()
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f64::from(f32::from_le_bytes(c)))
+                    .collect()
             } else {
-                raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)).collect()
+                raw.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| f64::from_le_bytes(c))
+                    .collect()
             };
             assert_eq!(vals.len(), 64);
             let off = vals.iter().filter(|&&v| (v - want).abs() > 1e-3).count();
@@ -874,9 +916,9 @@ use crate::ExprProgram;
 
 #[tokio::test]
 async fn render_mosaic_scenes_quality_expr_skips_nan_expression_output() {
+    use crate::ExprProgram;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_kernel::{ColormapName};
-use crate::ExprProgram;
+    use cogzilla_kernel::ColormapName;
     use cogzilla_proj::{TileCoord, tile_bounds_3857};
 
     let tile = TileCoord::new(4, 8, 5);
@@ -899,8 +941,14 @@ use crate::ExprProgram;
     store.insert("mem://render_ops_nan_div_s2.tif", make_cog(3.0, 1.0, None));
     // Case 2: expression=b1&quality_expr=b2&pixel_selection=quality_high with nodata in b1
     // Scene 1: (-9999, 90) with nodata=-9999 -> b1=NaN, raw b2=90; Scene 2: (80, 10) -> b1=80, raw b2=10 -> Scene 2 (80) must win!
-    store.insert("mem://render_ops_nan_nd_s1.tif", make_cog(-9999.0, 90.0, Some(-9999.0)));
-    store.insert("mem://render_ops_nan_nd_s2.tif", make_cog(80.0, 10.0, Some(-9999.0)));
+    store.insert(
+        "mem://render_ops_nan_nd_s1.tif",
+        make_cog(-9999.0, 90.0, Some(-9999.0)),
+    );
+    store.insert(
+        "mem://render_ops_nan_nd_s2.tif",
+        make_cog(80.0, 10.0, Some(-9999.0)),
+    );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
 
     let div_prog = ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap();
@@ -983,8 +1031,13 @@ use crate::ExprProgram;
 #[test]
 fn paint_selected_renders_gray_rgb_rescales_custom_lut_and_formula() {
     // 1-band MultiBand with numeric rescale (0..10) -> mid value 5 maps near 128 gray.
-    let sel1 = Selected { bands: 1, values: vec![0.0, 5.0, 10.0, f32::NAN] };
-    let style1 = RenderStyle::MultiBand { bands_1based: vec![1] };
+    let sel1 = Selected {
+        bands: 1,
+        values: vec![0.0, 5.0, 10.0, f32::NAN],
+    };
+    let style1 = RenderStyle::MultiBand {
+        bands_1based: vec![1],
+    };
     let rgba = paint_selected(
         sel1.clone(),
         4,
@@ -1000,8 +1053,13 @@ fn paint_selected_renders_gray_rgb_rescales_custom_lut_and_formula() {
     assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
 
     // 3-band MultiBand with per-band rescales.
-    let sel3 = Selected { bands: 3, values: vec![5.0, 10.0, 20.0] };
-    let style3 = RenderStyle::MultiBand { bands_1based: vec![1, 2, 3] };
+    let sel3 = Selected {
+        bands: 3,
+        values: vec![5.0, 10.0, 20.0],
+    };
+    let style3 = RenderStyle::MultiBand {
+        bands_1based: vec![1, 2, 3],
+    };
     let rgba3 = paint_selected(
         sel3,
         1,

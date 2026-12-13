@@ -3,14 +3,16 @@ use cogzilla_tiler::profile::ProfileSampling;
 
 #[test]
 fn parse_points_body_accepts_coordinates_point_multipoint_feature_and_collection() {
-    let (c1, crs1) = parse_points_body(br#"{"coordinates":[[-10.0,40.0],[-9.5,40.5]]}"#, 10).unwrap();
+    let (c1, crs1) =
+        parse_points_body(br#"{"coordinates":[[-10.0,40.0],[-9.5,40.5]]}"#, 10).unwrap();
     assert_eq!(c1, vec![[-10.0, 40.0], [-9.5, 40.5]]);
     assert!(crs1.is_none());
 
     let (c2, _) = parse_points_body(br#"{"type":"Point","coordinates":[1.25,2.5]}"#, 10).unwrap();
     assert_eq!(c2, vec![[1.25, 2.5]]);
 
-    let (c3, _) = parse_points_body(br#"{"type":"MultiPoint","coordinates":[[0,1],[2,3]]}"#, 10).unwrap();
+    let (c3, _) =
+        parse_points_body(br#"{"type":"MultiPoint","coordinates":[[0,1],[2,3]]}"#, 10).unwrap();
     assert_eq!(c3, vec![[0.0, 1.0], [2.0, 3.0]]);
 
     let (c4, _) = parse_points_body(
@@ -33,8 +35,14 @@ fn parse_points_body_accepts_coordinates_point_multipoint_feature_and_collection
 
 #[test]
 fn parse_points_body_rejects_empty_invalid_unsupported_and_over_limit() {
-    assert!(matches!(parse_points_body(b"", 10), Err(TilerError::BadRequest(_))));
-    assert!(matches!(parse_points_body(b"{bad", 10), Err(TilerError::BadRequest(_))));
+    assert!(matches!(
+        parse_points_body(b"", 10),
+        Err(TilerError::BadRequest(_))
+    ));
+    assert!(matches!(
+        parse_points_body(b"{bad", 10),
+        Err(TilerError::BadRequest(_))
+    ));
     assert!(matches!(
         parse_points_body(br#"{"type":"Polygon","coordinates":[]}"#, 10),
         Err(TilerError::BadRequest(_))
@@ -90,8 +98,12 @@ fn profile_param_parser_enforces_defaults_and_bounds() {
     assert_eq!(p.sampling, ProfileSampling::FixedSamples(256));
     assert_eq!(p.resample, ResampleMode::Bilinear);
 
-    let p2 = parse_profile_params("samples=512&resampling=nearest", ResampleMode::Nearest, true)
-        .unwrap();
+    let p2 = parse_profile_params(
+        "samples=512&resampling=nearest",
+        ResampleMode::Nearest,
+        true,
+    )
+    .unwrap();
     assert_eq!(p2.sampling, ProfileSampling::FixedSamples(512));
     assert_eq!(p2.resample, ResampleMode::Nearest);
 
@@ -152,16 +164,33 @@ fn project_bounds_to_crs_preserves_exact_native_bounds_and_avoids_wgs84_inflatio
 
     let cases: &[(u16, [f64; 4], u16)] = &[
         // EPSG:3035 (ETRS89-LAEA Europe) -> also test reprojection to UTM 32N
-        (3035, [4_000_000.0, 2_800_000.0, 4_100_000.0, 2_900_000.0], 32632),
+        (
+            3035,
+            [4_000_000.0, 2_800_000.0, 4_100_000.0, 2_900_000.0],
+            32632,
+        ),
         // EPSG:2193 (NZGD2000 / NZTM2000) -> also test reprojection to UTM 60S
-        (2193, [1_700_000.0, 5_400_000.0, 1_800_000.0, 5_500_000.0], 32760),
+        (
+            2193,
+            [1_700_000.0, 5_400_000.0, 1_800_000.0, 5_500_000.0],
+            32760,
+        ),
         // EPSG:26711 (NAD27 / UTM zone 11N) -> also test reprojection to WGS84 UTM 11N
-        (26711, [400_000.0, 3_700_000.0, 500_000.0, 3_800_000.0], 32611),
+        (
+            26711,
+            [400_000.0, 3_700_000.0, 500_000.0, 3_800_000.0],
+            32611,
+        ),
     ];
 
     for &(native_epsg, native_bounds, other_epsg) in cases {
         let native_crs = CrsModel::from_epsg(u32::from(native_epsg)).unwrap();
-        let wgs84_bounds = native_crs.transformer_to(&cogzilla_proj::CrsModel::WGS84).bounds(cogzilla_proj::Bounds::from_array(native_bounds)).ok().map(cogzilla_proj::Bounds::to_array).unwrap();
+        let wgs84_bounds = native_crs
+            .transformer_to(&cogzilla_proj::CrsModel::WGS84)
+            .bounds(cogzilla_proj::Bounds::from_array(native_bounds))
+            .ok()
+            .map(cogzilla_proj::Bounds::to_array)
+            .unwrap();
 
         // 1. Requesting the dataset's native CRS returns exact native bounds (0.0 excess).
         let exact = project_bounds_to_crs(
@@ -171,12 +200,16 @@ fn project_bounds_to_crs_preserves_exact_native_bounds_and_avoids_wgs84_inflatio
             native_epsg,
         )
         .unwrap();
-        assert_eq!(exact, native_bounds, "EPSG:{native_epsg} native bounds must be exact");
+        assert_eq!(
+            exact, native_bounds,
+            "EPSG:{native_epsg} native bounds must be exact"
+        );
 
         // Confirm the old WGS84-roundtrip path actually inflated the bounds.
         let roundtrip =
             cogzilla_tiler::geo::reproject_wgs84_bounds(wgs84_bounds, &native_crs).unwrap();
-        let roundtrip_excess = (roundtrip[2] - roundtrip[0]) - (native_bounds[2] - native_bounds[0]);
+        let roundtrip_excess =
+            (roundtrip[2] - roundtrip[0]) - (native_bounds[2] - native_bounds[0]);
         assert!(
             roundtrip_excess > 1.0,
             "expected WGS84 roundtrip to inflate EPSG:{native_epsg} width, got excess {roundtrip_excess}"
@@ -201,8 +234,16 @@ fn project_bounds_to_crs_preserves_exact_native_bounds_and_avoids_wgs84_inflatio
             other_epsg,
         )
         .unwrap();
-        let expected = native_crs.transformer_to(&other_crs).bounds(cogzilla_proj::Bounds::from_array(native_bounds)).ok().map(cogzilla_proj::Bounds::to_array).unwrap();
-        assert_eq!(direct, expected, "EPSG:{native_epsg} -> EPSG:{other_epsg} must match direct transform_bbox");
+        let expected = native_crs
+            .transformer_to(&other_crs)
+            .bounds(cogzilla_proj::Bounds::from_array(native_bounds))
+            .ok()
+            .map(cogzilla_proj::Bounds::to_array)
+            .unwrap();
+        assert_eq!(
+            direct, expected,
+            "EPSG:{native_epsg} -> EPSG:{other_epsg} must match direct transform_bbox"
+        );
 
         // WebMercator also transforms directly from native footprint.
         let merc = project_bounds_to_crs(
@@ -212,7 +253,15 @@ fn project_bounds_to_crs_preserves_exact_native_bounds_and_avoids_wgs84_inflatio
             3857,
         )
         .unwrap();
-        assert_eq!(merc, native_crs.transformer_to(&CrsModel::WEB_MERCATOR).bounds(cogzilla_proj::Bounds::from_array(native_bounds)).ok().map(cogzilla_proj::Bounds::to_array).unwrap());
+        assert_eq!(
+            merc,
+            native_crs
+                .transformer_to(&CrsModel::WEB_MERCATOR)
+                .bounds(cogzilla_proj::Bounds::from_array(native_bounds))
+                .ok()
+                .map(cogzilla_proj::Bounds::to_array)
+                .unwrap()
+        );
 
         // 4. Requesting WGS84 (EPSG:4326) returns the WGS84 bounds cleanly.
         let as_wgs84 = project_bounds_to_crs(
@@ -236,7 +285,9 @@ fn project_bounds_to_crs_preserves_exact_native_bounds_and_avoids_wgs84_inflatio
         assert_eq!(info["bounds"], serde_json::json!(native_bounds));
         assert_eq!(
             info["crs"],
-            serde_json::json!(format!("http://www.opengis.net/def/crs/EPSG/0/{native_epsg}"))
+            serde_json::json!(format!(
+                "http://www.opengis.net/def/crs/EPSG/0/{native_epsg}"
+            ))
         );
     }
 }

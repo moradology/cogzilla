@@ -4,12 +4,11 @@
 //! Compiled unconditionally as `crate::gpu_types` in both `gpu` and non-`gpu` (`wasm32` /
 //! CPU-only) builds so request/result types can never drift between `gpu_backend` and `gpu_stub`.
 
-use bytes::Bytes;
 use crate::shims::{ExprOp, ExprProgram};
+use bytes::Bytes;
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, DemAlgorithm,
-    LuptonParams, OutputFormat, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,
-    SpeckleAlgorithm, SpectralExpr,
+    BandSource, ColorFormula, ColormapName, DemAlgorithm, LuptonParams, OutputFormat,
+    PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
 };
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use cogzilla_proj::CoordPlan;
@@ -163,13 +162,25 @@ impl<'a> BboxCoordSource<'a> {
             Self::Separable { u, v } | Self::SeparableMasked { u, v, .. } => {
                 cogzilla_kernel::separable_coord_scale(u, v)
             }
-            Self::Grid2D { dst_w, dst_h, grid_u, grid_v }
-            | Self::Grid2DMasked { dst_w, dst_h, grid_u, grid_v, .. } => {
-                cogzilla_kernel::grid_coord_scale(grid_u, grid_v, dst_w, dst_h)
+            Self::Grid2D {
+                dst_w,
+                dst_h,
+                grid_u,
+                grid_v,
             }
-            Self::Exact2D { dst_w, dst_h, u_map, v_map } => {
-                cogzilla_kernel::exact_coord_scale(u_map, v_map, dst_w, dst_h)
-            }
+            | Self::Grid2DMasked {
+                dst_w,
+                dst_h,
+                grid_u,
+                grid_v,
+                ..
+            } => cogzilla_kernel::grid_coord_scale(grid_u, grid_v, dst_w, dst_h),
+            Self::Exact2D {
+                dst_w,
+                dst_h,
+                u_map,
+                v_map,
+            } => cogzilla_kernel::exact_coord_scale(u_map, v_map, dst_w, dst_h),
         }
     }
 
@@ -212,7 +223,6 @@ impl<'a> BboxCoordSource<'a> {
         }
     }
 }
-
 
 /// Compute the stitched slab geometry `(base_col, base_row, width, height)` for a `BandSource`.
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -286,7 +296,8 @@ fn stitch_band_row_strip(src: &BandSource<'_>, w_us: usize, gy: usize, strip: &m
     let strip_rows = strip.len() / w_us;
     let max_rows = strip_rows.min(th);
 
-    let row_blocks = &src.blocks()[gy * (src.grid_w() as usize)..(gy + 1) * (src.grid_w() as usize)];
+    let row_blocks =
+        &src.blocks()[gy * (src.grid_w() as usize)..(gy + 1) * (src.grid_w() as usize)];
     let all_full = (src.grid_w() as usize * tw == w_us)
         && (max_rows == th)
         && row_blocks.iter().all(|b| {
@@ -338,7 +349,6 @@ pub fn stitch_band_source(src: &BandSource<'_>) -> Option<(Vec<f32>, u32, u32, u
     stitch_band_source_into(src, w, h, &mut out);
     Some((out, base_col, base_row, w, h))
 }
-
 
 /// Input planes for `GpuBackend::try_composite_mosaic`.
 #[derive(Debug)]

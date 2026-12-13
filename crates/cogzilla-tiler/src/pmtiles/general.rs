@@ -12,9 +12,9 @@ use cogzilla_kernel::{
     wrap_raw_f32_as_npy_with_mask,
 };
 
-use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
+use crate::plan::RenderStyle;
 
 /// Pure rendering options for general-dimension PMTiles tile rendering.
 #[derive(Clone, Copy, Debug)]
@@ -138,7 +138,10 @@ pub(super) fn finalize_pmtiles_rgba(
         apply_continuous_alpha_to_rgba(rgba, a);
     }
     if let Some(cf) = color_formula {
-        cf.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+        cf.apply_rgba(
+            rgba.as_chunks_mut::<4>().0,
+            cogzilla_kernel::color_formula::Transparent::Skip,
+        );
     }
     encode_rgba_output(out_dim, out_dim, rgba, format, return_mask)
 }
@@ -151,7 +154,12 @@ pub fn render_pmtiles_general_terrain(
     out: PmTilesGeneralOutput<'_>,
 ) -> Result<Bytes, TilerError> {
     let out_dim = layout.out_dim;
-    let PmTilesGeneralOutput { opts, format, color_formula, custom_cmap } = out;
+    let PmTilesGeneralOutput {
+        opts,
+        format,
+        color_formula,
+        custom_cmap,
+    } = out;
     let w = out_dim as usize;
     let h = out_dim as usize;
 
@@ -185,7 +193,10 @@ pub fn render_pmtiles_general_terrain(
                 };
                 let mut rgba = eval_shaded_relief_plane_rgba(&padded, grid, sr_style);
                 if let Some(cf) = color_formula {
-                    cf.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+                    cf.apply_rgba(
+                        rgba.as_chunks_mut::<4>().0,
+                        cogzilla_kernel::color_formula::Transparent::Skip,
+                    );
                 }
                 return Ok(encode_pmtiles_rgba_or_array(
                     w,
@@ -230,7 +241,11 @@ pub fn render_pmtiles_general_terrain(
             }
             let mut plane = sample_general_plane(src, layout, opts.resample, 0);
             for v in &mut plane {
-                *v = if v.is_finite() { prog.eval(&[*v]) } else { f32::NAN };
+                *v = if v.is_finite() {
+                    prog.eval(&[*v])
+                } else {
+                    f32::NAN
+                };
             }
             (plane, *rescale, *colormap, None)
         }
@@ -244,7 +259,10 @@ pub fn render_pmtiles_general_terrain(
     if let Some(alg) = is_terrain_rgb_alg {
         let mut rgba = encode_terrain_plane_rgba(&out_plane, alg);
         if let Some(cf) = color_formula {
-            cf.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+            cf.apply_rgba(
+                rgba.as_chunks_mut::<4>().0,
+                cogzilla_kernel::color_formula::Transparent::Skip,
+            );
         }
         return Ok(encode_pmtiles_rgba_or_array(
             w,
@@ -328,7 +346,12 @@ pub fn render_pmtiles_general_raster(
         continuous_alpha,
     } = *grid;
     let out_dim = layout.out_dim;
-    let PmTilesGeneralOutput { opts, format, color_formula, custom_cmap } = out;
+    let PmTilesGeneralOutput {
+        opts,
+        format,
+        color_formula,
+        custom_cmap,
+    } = out;
     let w = out_dim as usize;
     let grid_layout = super::dispatch::PmTilesGridLayout {
         tile_px: layout.tile_px,
@@ -398,13 +421,8 @@ pub fn render_pmtiles_general_raster(
                     opts.return_mask,
                 ));
             }
-            let mut rgba = colorize_f32_plane_rgba(
-                &p,
-                *rescale,
-                *colormap,
-                custom_cmap,
-                color_formula,
-            );
+            let mut rgba =
+                colorize_f32_plane_rgba(&p, *rescale, *colormap, custom_cmap, color_formula);
             let alpha = sample_alpha_plane();
             Ok(finalize_pmtiles_rgba(
                 &mut rgba,

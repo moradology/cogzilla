@@ -133,7 +133,13 @@ fn global_geographic_half_cell_antimeridian_clamps_without_seam() {
     let tile = TileCoord::new(4, 15, 6);
     let plan = CoordPlan::<256>::build(&CrsModel::WGS84, &crs_to_pixel, None, 1440, 721, tile)
         .expect("antimeridian tile intersects global GFS grid");
-    let CoordPlan::Separable1D { ref u, src_min_col, src_max_col, .. } = plan else {
+    let CoordPlan::Separable1D {
+        ref u,
+        src_min_col,
+        src_max_col,
+        ..
+    } = plan
+    else {
         panic!("expected Separable1D for global Geographic grid");
     };
     // Every pixel including lon in (179.875°, 180.0°] must stay inside valid sample bounds
@@ -143,7 +149,10 @@ fn global_geographic_half_cell_antimeridian_clamps_without_seam() {
         u[255]
     );
     // Must NOT wrap src_min_col back to 0 (which would fetch every chunk around the globe)
-    assert!(src_min_col > 1300 && src_max_col == 1439, "bounds={src_min_col}..={src_max_col}");
+    assert!(
+        src_min_col > 1300 && src_max_col == 1439,
+        "bounds={src_min_col}..={src_max_col}"
+    );
 }
 
 #[test]
@@ -528,7 +537,13 @@ fn coord_plan_debug_variants_and_zero_size_adaptive_grid() {
         check_subcell: false,
         jump_guard: true,
     };
-    let bounds = fill_adaptive_grid(&cfg, |_, _| (0.0, 0.0), |_, _, _, _| false, &mut [], &mut []);
+    let bounds = fill_adaptive_grid(
+        &cfg,
+        |_, _| (0.0, 0.0),
+        |_, _, _, _| false,
+        &mut [],
+        &mut [],
+    );
     assert!(!bounds.any_in);
 }
 
@@ -544,20 +559,40 @@ fn checked_src_bounds_handles_large_dimensions_and_src_tile_range_guards_zero() 
             checked_src_bounds(0.0, 10.0, 0.0, 10.0, 256, huge_dim),
             Some((0, 11, 0, 11))
         );
-        assert!(src_window_all_in_bounds(0.0, 10.0, 0.0, 10.0, huge_dim, 256));
-        assert!(src_window_all_in_bounds(0.0, 10.0, 0.0, 10.0, 256, huge_dim));
+        assert!(src_window_all_in_bounds(
+            0.0, 10.0, 0.0, 10.0, huge_dim, 256
+        ));
+        assert!(src_window_all_in_bounds(
+            0.0, 10.0, 0.0, 10.0, 256, huge_dim
+        ));
     }
 
     // Coordinates beyond i32::MAX cleanly return None rather than truncating.
-    assert_eq!(checked_src_bounds(0.0, 3.0e9, 0.0, 10.0, u32::MAX, 256), None);
+    assert_eq!(
+        checked_src_bounds(0.0, 3.0e9, 0.0, 10.0, u32::MAX, 256),
+        None
+    );
 
     // Zero dimensions and non-finite coordinates return None / false.
     assert_eq!(checked_src_bounds(0.0, 10.0, 0.0, 10.0, 0, 256), None);
     assert_eq!(checked_src_bounds(0.0, 10.0, 0.0, 10.0, 256, 0), None);
-    assert_eq!(checked_src_bounds(f32::NAN, 10.0, 0.0, 10.0, 256, 256), None);
-    assert_eq!(checked_src_bounds(0.0, f32::INFINITY, 0.0, 10.0, 256, 256), None);
+    assert_eq!(
+        checked_src_bounds(f32::NAN, 10.0, 0.0, 10.0, 256, 256),
+        None
+    );
+    assert_eq!(
+        checked_src_bounds(0.0, f32::INFINITY, 0.0, 10.0, 256, 256),
+        None
+    );
     assert!(!src_window_all_in_bounds(0.0, -2.0, 0.0, 0.0, 0, 256));
-    assert!(!src_window_all_in_bounds(f32::NAN, 10.0, 0.0, 10.0, 256, 256));
+    assert!(!src_window_all_in_bounds(
+        f32::NAN,
+        10.0,
+        0.0,
+        10.0,
+        256,
+        256
+    ));
 
     // CoordPlan::src_tile_range handles zero tile sizes, empty tile grids, and out-of-range windows.
     let plan = CoordPlan::<2>::Separable1D {

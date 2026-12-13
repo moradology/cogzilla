@@ -45,10 +45,15 @@ fn assert_html_security_headers(headers: &reqwest::header::HeaderMap, path: &str
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    assert!(ct.starts_with("text/html"), "{path}: expected text/html, got {ct}");
+    assert!(
+        ct.starts_with("text/html"),
+        "{path}: expected text/html, got {ct}"
+    );
 
     assert_eq!(
-        headers.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
         Some("nosniff"),
         "{path}: expected X-Content-Type-Options: nosniff"
     );
@@ -61,10 +66,22 @@ fn assert_html_security_headers(headers: &reqwest::header::HeaderMap, path: &str
         .get("content-security-policy")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_else(|| panic!("{path}: missing Content-Security-Policy header"));
-    assert!(csp.contains("default-src 'self'"), "{path}: CSP missing default-src 'self': {csp}");
-    assert!(csp.contains("frame-ancestors 'self'"), "{path}: CSP missing frame-ancestors 'self': {csp}");
-    assert!(csp.contains("object-src 'none'"), "{path}: CSP missing object-src 'none': {csp}");
-    assert!(!csp.contains("script-src *"), "{path}: CSP must not use wildcard script-src: {csp}");
+    assert!(
+        csp.contains("default-src 'self'"),
+        "{path}: CSP missing default-src 'self': {csp}"
+    );
+    assert!(
+        csp.contains("frame-ancestors 'self'"),
+        "{path}: CSP missing frame-ancestors 'self': {csp}"
+    );
+    assert!(
+        csp.contains("object-src 'none'"),
+        "{path}: CSP missing object-src 'none': {csp}"
+    );
+    assert!(
+        !csp.contains("script-src *"),
+        "{path}: CSP must not use wildcard script-src: {csp}"
+    );
 }
 
 #[tokio::test]
@@ -73,18 +90,43 @@ async fn html_pages_have_pinned_sri_and_security_headers() {
 
     // 1. /docs & /api.html: pinned swagger-ui-dist@5.36.0 (no floating @5/), SHA-384 SRI, crossorigin, CSP.
     for path in ["/docs", "/api.html"] {
-        let resp = srv.client.get(format!("{}{path}", srv.base)).send().await.unwrap();
+        let resp = srv
+            .client
+            .get(format!("{}{path}", srv.base))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK, "{path}");
         assert_html_security_headers(resp.headers(), path);
         let csp = resp.headers()["content-security-policy"].to_str().unwrap();
-        assert!(csp.contains("https://unpkg.com"), "{path}: CSP must allow https://unpkg.com: {csp}");
+        assert!(
+            csp.contains("https://unpkg.com"),
+            "{path}: CSP must allow https://unpkg.com: {csp}"
+        );
 
         let body = resp.text().await.unwrap();
-        assert!(!body.contains("swagger-ui-dist@5/"), "{path}: floating @5/ tag found");
-        assert!(body.contains("https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css"), "{path}");
-        assert!(body.contains("https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js"), "{path}");
-        assert_eq!(body.matches("integrity=\"sha384-").count(), 2, "{path}: expected 2 SHA-384 SRI hashes");
-        assert_eq!(body.matches("crossorigin=\"anonymous\"").count(), 2, "{path}: expected 2 crossorigin attrs");
+        assert!(
+            !body.contains("swagger-ui-dist@5/"),
+            "{path}: floating @5/ tag found"
+        );
+        assert!(
+            body.contains("https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css"),
+            "{path}"
+        );
+        assert!(
+            body.contains("https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js"),
+            "{path}"
+        );
+        assert_eq!(
+            body.matches("integrity=\"sha384-").count(),
+            2,
+            "{path}: expected 2 SHA-384 SRI hashes"
+        );
+        assert_eq!(
+            body.matches("crossorigin=\"anonymous\"").count(),
+            2,
+            "{path}: expected 2 crossorigin attrs"
+        );
     }
 
     // 2. /, /cog/viewer, and /cog/WebMercatorQuad/map.html: pinned maplibre-gl@4.7.1, SHA-384 SRI, crossorigin, CSP.
@@ -96,20 +138,40 @@ async fn html_pages_have_pinned_sri_and_security_headers() {
         let resp = srv
             .client
             .get(format!("{}{path}", srv.base))
-            .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+            .header(
+                reqwest::header::ACCEPT,
+                "text/html,application/xhtml+xml,*/*;q=0.8",
+            )
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK, "{path}");
         assert_html_security_headers(resp.headers(), path);
         let csp = resp.headers()["content-security-policy"].to_str().unwrap();
-        assert!(csp.contains("https://unpkg.com"), "{path}: CSP must allow https://unpkg.com: {csp}");
+        assert!(
+            csp.contains("https://unpkg.com"),
+            "{path}: CSP must allow https://unpkg.com: {csp}"
+        );
 
         let body = resp.text().await.unwrap();
-        assert!(body.contains("https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css"), "{path}");
-        assert!(body.contains("https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"), "{path}");
-        assert_eq!(body.matches("integrity=\"sha384-").count(), 2, "{path}: expected 2 SHA-384 SRI hashes");
-        assert_eq!(body.matches("crossorigin=\"anonymous\"").count(), 2, "{path}: expected 2 crossorigin attrs");
+        assert!(
+            body.contains("https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css"),
+            "{path}"
+        );
+        assert!(
+            body.contains("https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"),
+            "{path}"
+        );
+        assert_eq!(
+            body.matches("integrity=\"sha384-").count(),
+            2,
+            "{path}: expected 2 SHA-384 SRI hashes"
+        );
+        assert_eq!(
+            body.matches("crossorigin=\"anonymous\"").count(),
+            2,
+            "{path}: expected 2 crossorigin attrs"
+        );
     }
 }
 

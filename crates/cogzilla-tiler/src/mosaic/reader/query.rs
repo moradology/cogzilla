@@ -15,7 +15,11 @@ pub(super) fn build_composite_band_metas(
             } else {
                 (format!("b{}", i + 1), sample_type)
             };
-            BandMeta { name, source_sample_type, ..Default::default() }
+            BandMeta {
+                name,
+                source_sample_type,
+                ..Default::default()
+            }
         })
         .collect()
 }
@@ -84,7 +88,10 @@ pub(super) fn mosaic_try_info(
             "mosaic catalog has non-finite or empty WGS84 bounds".into(),
         ));
     }
-    Ok(DatasetInfo { bounds_wgs84, ..info })
+    Ok(DatasetInfo {
+        bounds_wgs84,
+        ..info
+    })
 }
 
 pub(super) fn point_query_geobox_and_opts(
@@ -138,7 +145,11 @@ pub(super) fn raster_buffer_to_point_result(
             format!("b{}", b + 1)
         });
     }
-    PointResult { coordinates: [lon, lat], values, band_names }
+    PointResult {
+        coordinates: [lon, lat],
+        values,
+        band_names,
+    }
 }
 
 #[cfg(feature = "zonal")]

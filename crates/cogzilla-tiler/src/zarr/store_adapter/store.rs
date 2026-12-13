@@ -44,7 +44,11 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         }
     }
 
-    fn get_decoded_chunk_at(&self, key: &str, token: DecodedChunkToken) -> Option<Arc<ValidatedChunkEntry>> {
+    fn get_decoded_chunk_at(
+        &self,
+        key: &str,
+        token: DecodedChunkToken,
+    ) -> Option<Arc<ValidatedChunkEntry>> {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             Self::Local { .. } => None,
@@ -66,7 +70,12 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         }
     }
 
-    fn put_decoded_chunk_at(&self, key: &str, token: DecodedChunkToken, entry: Arc<ValidatedChunkEntry>) {
+    fn put_decoded_chunk_at(
+        &self,
+        key: &str,
+        token: DecodedChunkToken,
+        entry: Arc<ValidatedChunkEntry>,
+    ) {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             Self::Local { .. } => {}
@@ -217,7 +226,10 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                     if start >= end {
                         return Ok(Some((Vec::new(), None)));
                     }
-                    match store.get_range_validated(&uri, start, end.saturating_sub(start), None).await {
+                    match store
+                        .get_range_validated(&uri, start, end.saturating_sub(start), None)
+                        .await
+                    {
                         Ok(rr) => {
                             let val = encode_remote_validator(
                                 rr.etag.as_deref(),
@@ -263,9 +275,15 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                         return Ok(Some(Vec::new()));
                     }
                     if bypass_cache {
-                        let remote_val = validator_owned.as_deref().and_then(decode_remote_validator);
+                        let remote_val =
+                            validator_owned.as_deref().and_then(decode_remote_validator);
                         return match store
-                            .get_range_validated(&uri, start, end.saturating_sub(start), remote_val.as_ref())
+                            .get_range_validated(
+                                &uri,
+                                start,
+                                end.saturating_sub(start),
+                                remote_val.as_ref(),
+                            )
                             .await
                         {
                             Ok(rr) => Ok(Some(rr.bytes.to_vec())),
@@ -346,7 +364,8 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         &'a self,
         key: &'a str,
         suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::store::SuffixWithSizeAndValidator>, ZarrError>> {
+    ) -> BoxFuture<'a, Result<Option<cogzilla_zarr::store::SuffixWithSizeAndValidator>, ZarrError>>
+    {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             Self::Local { fs, .. } => fs.get_suffix_with_size_and_validator(key, suffix_bytes),
@@ -362,8 +381,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
                 let full_scope = revision.as_deref().map(ZarrSourceRevision::cache_scope_key);
                 #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-                let cache_key =
-                    scoped_suffix_cache_key(&uri, full_scope.as_deref(), suffix_bytes);
+                let cache_key = scoped_suffix_cache_key(&uri, full_scope.as_deref(), suffix_bytes);
                 #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
                 let size_key = scoped_cache_key(&uri, full_scope.as_deref());
                 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -445,7 +463,12 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                             };
                             let start = total_size.saturating_sub(suffix_bytes);
                             match store
-                                .get_range_validated(&uri, start, total_size.saturating_sub(start), None)
+                                .get_range_validated(
+                                    &uri,
+                                    start,
+                                    total_size.saturating_sub(start),
+                                    None,
+                                )
                                 .await
                             {
                                 Ok(rr) => {
@@ -748,8 +771,7 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 let revision = revision.clone();
                 Box::pin(async move {
                     self.check_external_uri(uri)?;
-                    store_get_ranges(&store, &caches, uri, revision.as_deref(), ranges, false)
-                        .await
+                    store_get_ranges(&store, &caches, uri, revision.as_deref(), ranges, false).await
                 })
             }
             Self::Virtual(vs) => vs.get_external_ranges(uri, ranges),

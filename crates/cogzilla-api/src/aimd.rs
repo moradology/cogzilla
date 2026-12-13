@@ -29,18 +29,18 @@
 //!   (`Retry-After: 1`) instead of queueing into multi-second latency collapse or Tokio worker
 //!   starvation.
 
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cogzilla_tiler::{UpstreamWaitObserver, UpstreamWaitTracker};
 use cogzilla_tiler::telemetry::{AtomicHistogram, HistogramSnapshot};
+use cogzilla_tiler::{UpstreamWaitObserver, UpstreamWaitTracker};
 
 /// Shared inclusive upper bounds (in microseconds) for HTTP handler, probe, and AIMD
 /// local-work duration histograms.
 pub(crate) const HTTP_DURATION_US_BOUNDS: [u64; 20] = [
-    100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 150_000, 250_000,
-    500_000, 600_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 30_000_000, 60_000_000,
+    100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 150_000, 250_000, 500_000,
+    600_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 30_000_000, 60_000_000,
 ];
 
 /// Default idle window between gentle recovery steps toward `initial_limit` when `in_flight == 0`.
@@ -287,7 +287,10 @@ impl ClassWindow {
             max_limit,
             extra_waiting: EXTRA_WAITING_PER_IDLE_SLOT,
             target_us: target_ms.max(1) * 1000,
-            adjustments: Mutex::new(LimitAdjustments { last_inc_ms: -1000, last_dec_ms: -1000 }),
+            adjustments: Mutex::new(LimitAdjustments {
+                last_inc_ms: -1000,
+                last_dec_ms: -1000,
+            }),
             last_activity_ms: AtomicI64::new(0),
             stats_window: AtomicU64::new(0),
             idle_recovery_interval_ms: DEFAULT_IDLE_RECOVERY_INTERVAL_MS,
@@ -384,7 +387,10 @@ impl ClassWindow {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => break acute_burst || (window_full && next_slow.saturating_mul(20) >= next_total),
+                Ok(_) => {
+                    break acute_burst
+                        || (window_full && next_slow.saturating_mul(20) >= next_total);
+                }
                 Err(actual) => cur = actual,
             }
         };
@@ -400,7 +406,9 @@ impl ClassWindow {
     }
 
     fn adjustments(&self) -> std::sync::MutexGuard<'_, LimitAdjustments> {
-        self.adjustments.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.adjustments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn maybe_recover_idle(&self, epoch: Instant) {
@@ -434,13 +442,20 @@ impl ClassWindow {
         {
             let step_size = (self.initial_limit.saturating_sub(self.min_limit) / 4).max(2);
             let delta = step_size.saturating_mul(steps);
-            self.limit.store(cur.saturating_add(delta).min(self.initial_limit), Ordering::Relaxed);
+            self.limit.store(
+                cur.saturating_add(delta).min(self.initial_limit),
+                Ordering::Relaxed,
+            );
         }
     }
 
     fn increase_limit(&self, epoch: Instant, prev_in_flight: usize) {
         let cur = self.limit.load(Ordering::Relaxed);
-        let cap = if prev_in_flight >= cur / 2 { self.max_limit } else { self.initial_limit };
+        let cap = if prev_in_flight >= cur / 2 {
+            self.max_limit
+        } else {
+            self.initial_limit
+        };
         if cur >= cap {
             return;
         }
@@ -450,10 +465,15 @@ impl ClassWindow {
             return;
         }
         let cur = self.limit.load(Ordering::Relaxed);
-        let cap = if prev_in_flight >= cur / 2 { self.max_limit } else { self.initial_limit };
+        let cap = if prev_in_flight >= cur / 2 {
+            self.max_limit
+        } else {
+            self.initial_limit
+        };
         if cur < cap {
             adjustments.last_inc_ms = now_ms;
-            self.limit.store(cur.saturating_add(2).min(cap), Ordering::Relaxed);
+            self.limit
+                .store(cur.saturating_add(2).min(cap), Ordering::Relaxed);
         }
     }
 
@@ -464,7 +484,10 @@ impl ClassWindow {
         if now_ms - adjustments.last_dec_ms >= 100 {
             adjustments.last_dec_ms = now_ms;
             let cur = self.limit.load(Ordering::Relaxed);
-            self.limit.store(((cur as f64 * 0.85) as usize).max(self.min_limit), Ordering::Relaxed);
+            self.limit.store(
+                ((cur as f64 * 0.85) as usize).max(self.min_limit),
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -850,7 +873,10 @@ impl AimdLimiter {
     }
 
     /// Lock-free snapshot of AIMD local-work feedback histogram and target latency (µs) for `class`.
-    pub(crate) fn latency_snapshot_class(&self, class: WorkloadClass) -> (HistogramSnapshot<20>, u64) {
+    pub(crate) fn latency_snapshot_class(
+        &self,
+        class: WorkloadClass,
+    ) -> (HistogramSnapshot<20>, u64) {
         let w = self.window(class);
         (w.local_work.snapshot(), w.target_us)
     }

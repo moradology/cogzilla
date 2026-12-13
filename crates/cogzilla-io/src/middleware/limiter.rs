@@ -169,7 +169,9 @@ impl<S: ByteStore> ByteStore for LimitedStore<S> {
         let uri_owned = uri.to_string();
         async move {
             store
-                .run_limited(&uri_owned, || store.inner.get_range(&uri_owned, offset, len))
+                .run_limited(&uri_owned, || {
+                    store.inner.get_range(&uri_owned, offset, len)
+                })
                 .await
         }
     }
@@ -204,7 +206,9 @@ impl<S: ByteStore> ByteStore for LimitedStore<S> {
         let uri_owned = uri.to_string();
         async move {
             store
-                .run_limited(&uri_owned, || store.inner.get_suffix(&uri_owned, suffix_len))
+                .run_limited(&uri_owned, || {
+                    store.inner.get_suffix(&uri_owned, suffix_len)
+                })
                 .await
         }
     }

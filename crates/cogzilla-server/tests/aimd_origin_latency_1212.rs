@@ -123,14 +123,8 @@ async fn cold_4vcpu_defaults_serve_16_tile_viewport_from_250ms_origin_with_zero_
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(store, 0).with_aimd(aimd));
 
     // Fire 16 concurrent uncached z13 tiles against the 250 ms delayed origin.
-    let (ok_200, too_many_429) = fire_viewport(
-        &engine,
-        &origin.url(),
-        base.z + 3,
-        base.x * 8,
-        base.y * 8,
-    )
-    .await;
+    let (ok_200, too_many_429) =
+        fire_viewport(&engine, &origin.url(), base.z + 3, base.x * 8, base.y * 8).await;
 
     assert_eq!(too_many_429, 0, "expected zero 429s on 250 ms origin");
     assert_eq!(ok_200, 16, "expected all 16 tiles to return 200 OK");
@@ -171,12 +165,18 @@ async fn tight_16_limit_does_not_shrink_across_multiple_cold_viewports_from_250m
         let (ok_200, too_many_429) =
             fire_viewport(&engine, &origin.url(), base.z + 3, x0, y0).await;
         assert_eq!(
-            too_many_429, 0,
+            too_many_429,
+            0,
             "viewport {} must not shed 429s on slow origin (limit={})",
             idx + 1,
             engine.aimd.current_limit()
         );
-        assert_eq!(ok_200, 16, "viewport {} must answer 16/16 HTTP 200", idx + 1);
+        assert_eq!(
+            ok_200,
+            16,
+            "viewport {} must answer 16/16 HTTP 200",
+            idx + 1
+        );
     }
 
     let snap = engine.aimd.snapshot();

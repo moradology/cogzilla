@@ -6,7 +6,9 @@ fn reduce_pixel(op: TemporalOp, samples: &[(f64, f64)]) -> f64 {
     for (i, &(t, y)) in samples.iter().enumerate() {
         acc.update_pixel(0, y, t, i + 1 == samples.len());
     }
-    let BandData::F64(vals) = acc.finalize().unwrap().data else { unreachable!() };
+    let BandData::F64(vals) = acc.finalize().unwrap().data else {
+        unreachable!()
+    };
     vals[0]
 }
 
@@ -18,7 +20,10 @@ fn large_offset_keeps_centered_moments_and_last_anomaly() {
         (TemporalOp::Anomaly, 1.),
         (TemporalOp::Zscore, 1.),
     ] {
-        assert_eq!(reduce_pixel(op, &[(0., f64::NAN), (0., 1e16), (1., 1e16 + 2.)]), expected);
+        assert_eq!(
+            reduce_pixel(op, &[(0., f64::NAN), (0., 1e16), (1., 1e16 + 2.)]),
+            expected
+        );
     }
 }
 
@@ -39,13 +44,22 @@ fn theil_sen_preserves_microsecond_pairs_and_large_even_medians() {
         ref_fraction: 0.,
         calendar: CfCalendar::NoLeap,
     };
-    for (unit, expected) in [(TrendUnit::Day, 86_400_000_000.), (TrendUnit::Year, 31_536_000_000_000.)] {
+    for (unit, expected) in [
+        (TrendUnit::Day, 86_400_000_000.),
+        (TrendUnit::Year, 31_536_000_000_000.),
+    ] {
         let slices = normalize_temporal_slices(&[(0, 0.), (1, 1e-6)], unit, Some(&cf)).unwrap();
-        let slope = reduce_pixel(TemporalOp::TheilSen, &[(slices[0].t_val, 0.), (slices[1].t_val, 1.)]);
+        let slope = reduce_pixel(
+            TemporalOp::TheilSen,
+            &[(slices[0].t_val, 0.), (slices[1].t_val, 1.)],
+        );
         assert!((slope / expected - 1.).abs() < 1e-15);
     }
     let samples = [0., 1., 2., 3.].map(|i| (i / 8., i * 2f64.powi(1020)));
-    assert_eq!(reduce_pixel(TemporalOp::TheilSen, &samples), 2f64.powi(1023));
+    assert_eq!(
+        reduce_pixel(TemporalOp::TheilSen, &samples),
+        2f64.powi(1023)
+    );
 }
 
 #[test]
@@ -85,7 +99,11 @@ fn welford_recovers_exact_slope_and_anomaly_with_gaps_and_descending_time() {
     let run = |op, norm: &[TemporalSlice], flip: bool| -> Vec<f64> {
         let mut acc = TileWelford::new(op, 5, 1, 5, 1);
         for s in norm {
-            let m = if flip { n_steps - 1 - s.slice_idx } else { s.slice_idx };
+            let m = if flip {
+                n_steps - 1 - s.slice_idx
+            } else {
+                s.slice_idx
+            };
             let t_yr = (m as f64) / 12.0;
             let y0 = 10.0 + 0.25 * t_yr;
             let y1 = if matches!(m % 12, 0 | 1 | 11) {
@@ -95,21 +113,35 @@ fn welford_recovers_exact_slope_and_anomaly_with_gaps_and_descending_time() {
             };
             let y2 = 5.0;
             let y3 = if m == 7 { 42.0 } else { f64::NAN };
-            let y4 = if m == n_steps - 1 { f64::NAN } else { 1.0 + 0.5 * t_yr };
+            let y4 = if m == n_steps - 1 {
+                f64::NAN
+            } else {
+                1.0 + 0.5 * t_yr
+            };
             for (px, y) in [y0, y1, y2, y3, y4].into_iter().enumerate() {
                 acc.update_pixel(px, y, s.t_val, s.is_last);
             }
         }
         let band = acc.finalize().unwrap();
-        let BandData::F64(vals) = band.data else { unreachable!() };
+        let BandData::F64(vals) = band.data else {
+            unreachable!()
+        };
         vals.to_vec()
     };
 
     let s_asc = run(TemporalOp::TrendSlope, &norm_asc, false);
     let s_desc = run(TemporalOp::TrendSlope, &norm_desc, true);
     for (px, exp) in [(0, 0.25), (1, 0.25), (2, 0.0), (4, 0.5)] {
-        assert!((s_asc[px] - exp).abs() < 1e-12, "asc px {px}: {}", s_asc[px]);
-        assert!((s_desc[px] - exp).abs() < 1e-12, "desc px {px}: {}", s_desc[px]);
+        assert!(
+            (s_asc[px] - exp).abs() < 1e-12,
+            "asc px {px}: {}",
+            s_asc[px]
+        );
+        assert!(
+            (s_desc[px] - exp).abs() < 1e-12,
+            "desc px {px}: {}",
+            s_desc[px]
+        );
     }
     assert!(s_asc[3].is_nan() && s_desc[3].is_nan());
 
@@ -143,7 +175,8 @@ fn harmonic_regression_recovers_amp_phase_and_anomaly_across_calendars() {
         };
         let n_steps = 36usize;
         let dt_days = days_per_yr / 12.0;
-        let raw_slices: Vec<(usize, f64)> = (0..n_steps).map(|m| (m, (m as f64) * dt_days)).collect();
+        let raw_slices: Vec<(usize, f64)> =
+            (0..n_steps).map(|m| (m, (m as f64) * dt_days)).collect();
 
         for unit in [TrendUnit::Year, TrendUnit::Day] {
             let slices = normalize_temporal_slices(&raw_slices, unit, Some(&cf)).unwrap();
@@ -172,7 +205,11 @@ fn harmonic_regression_recovers_amp_phase_and_anomaly_across_calendars() {
                     };
                     let y2 = 15.0 + 4.0 * (wt - 0.7).cos() + if s.is_last { 5.0 } else { 0.0 };
                     let y3 = if m % 12 == 0 { 10.0 } else { f64::NAN };
-                    let y4 = if m % 6 == 0 { 10.0 + (wt).cos() } else { f64::NAN };
+                    let y4 = if m % 6 == 0 {
+                        10.0 + (wt).cos()
+                    } else {
+                        f64::NAN
+                    };
                     let y5 = if s.is_last {
                         f64::NAN
                     } else {
@@ -183,7 +220,9 @@ fn harmonic_regression_recovers_amp_phase_and_anomaly_across_calendars() {
                     }
                 }
                 let band = acc.finalize().unwrap();
-                let BandData::F64(vals) = band.data else { unreachable!() };
+                let BandData::F64(vals) = band.data else {
+                    unreachable!()
+                };
                 vals.to_vec()
             };
 
@@ -191,13 +230,37 @@ fn harmonic_regression_recovers_amp_phase_and_anomaly_across_calendars() {
             let phase = run_op(TemporalOp::HarmonicPhase);
             let anom = run_op(TemporalOp::DeseasonalizedAnomaly);
 
-            assert!((amp[0] - 4.5).abs() < 1e-11, "{cal:?} {unit:?} amp[0]={}", amp[0]);
-            assert!((phase[0] - 1.1).abs() < 1e-11, "{cal:?} {unit:?} phase[0]={}", phase[0]);
-            assert!(anom[0].abs() < 1e-11, "{cal:?} {unit:?} anom[0]={}", anom[0]);
+            assert!(
+                (amp[0] - 4.5).abs() < 1e-11,
+                "{cal:?} {unit:?} amp[0]={}",
+                amp[0]
+            );
+            assert!(
+                (phase[0] - 1.1).abs() < 1e-11,
+                "{cal:?} {unit:?} phase[0]={}",
+                phase[0]
+            );
+            assert!(
+                anom[0].abs() < 1e-11,
+                "{cal:?} {unit:?} anom[0]={}",
+                anom[0]
+            );
 
-            assert!((amp[1] - 3.2).abs() < 1e-11, "{cal:?} {unit:?} amp[1]={}", amp[1]);
-            assert!((phase[1] - (-2.3)).abs() < 1e-11, "{cal:?} {unit:?} phase[1]={}", phase[1]);
-            assert!(anom[1].abs() < 1e-11, "{cal:?} {unit:?} anom[1]={}", anom[1]);
+            assert!(
+                (amp[1] - 3.2).abs() < 1e-11,
+                "{cal:?} {unit:?} amp[1]={}",
+                amp[1]
+            );
+            assert!(
+                (phase[1] - (-2.3)).abs() < 1e-11,
+                "{cal:?} {unit:?} phase[1]={}",
+                phase[1]
+            );
+            assert!(
+                anom[1].abs() < 1e-11,
+                "{cal:?} {unit:?} anom[1]={}",
+                anom[1]
+            );
 
             // Pixel 2: compare deseasonalized_anomaly against two-pass reference solve of exact model
             let mut pts2 = Vec::new();
@@ -278,7 +341,10 @@ fn harmonic_regression_recovers_amp_phase_and_anomaly_across_calendars() {
     for s in &short_slices {
         acc.update_pixel(0, 10.0 + (s.slice_idx as f64) * 0.1, s.t_val, s.is_last);
     }
-    assert!(acc.finalize().is_none(), "3 6-hourly steps must fail conditioning -> NaN");
+    assert!(
+        acc.finalize().is_none(),
+        "3 6-hourly steps must fail conditioning -> NaN"
+    );
 }
 
 #[test]
@@ -288,22 +354,10 @@ fn theil_sen_resists_outliers_and_enforces_slice_cap() {
     assert!(params.validate_for_op(TemporalOp::TheilSen, 257).is_err());
 
     // 20 steps: y = 5.0 + 0.5 * t, with 4 gross outliers (20%) corrupting OLS trend_slope.
-    let mut acc_ts = TileTemporalAccumulator::new_with_params(
-        TemporalOp::TheilSen,
-        &params,
-        3,
-        1,
-        3,
-        1,
-    );
-    let mut acc_ols = TileTemporalAccumulator::new_with_params(
-        TemporalOp::TrendSlope,
-        &params,
-        3,
-        1,
-        3,
-        1,
-    );
+    let mut acc_ts =
+        TileTemporalAccumulator::new_with_params(TemporalOp::TheilSen, &params, 3, 1, 3, 1);
+    let mut acc_ols =
+        TileTemporalAccumulator::new_with_params(TemporalOp::TrendSlope, &params, 3, 1, 3, 1);
     for i in 0..20usize {
         let t = i as f64;
         let clean = 5.0 + 0.5 * t;
@@ -324,13 +378,24 @@ fn theil_sen_resists_outliers_and_enforces_slice_cap() {
         acc_ts.update_pixel(2, y2, t, i == 19);
     }
 
-    let BandData::F64(ts_vals) = acc_ts.finalize().unwrap().data else { unreachable!() };
-    let BandData::F64(ols_vals) = acc_ols.finalize().unwrap().data else { unreachable!() };
+    let BandData::F64(ts_vals) = acc_ts.finalize().unwrap().data else {
+        unreachable!()
+    };
+    let BandData::F64(ols_vals) = acc_ols.finalize().unwrap().data else {
+        unreachable!()
+    };
 
     assert!((ts_vals[0] - 0.5).abs() < 1e-12, "theil_sen={}", ts_vals[0]);
-    assert!((ols_vals[0] - 0.5).abs() > 1.0, "OLS should be corrupted: {}", ols_vals[0]);
+    assert!(
+        (ols_vals[0] - 0.5).abs() > 1.0,
+        "OLS should be corrupted: {}",
+        ols_vals[0]
+    );
     assert!(ts_vals[1].is_nan(), "duplicate timestamps must yield NaN");
-    assert!(ts_vals[2].is_nan(), "single valid observation must yield NaN");
+    assert!(
+        ts_vals[2].is_nan(),
+        "single valid observation must yield NaN"
+    );
 
     // Threshold validation
     assert!(params.validate_for_op(TemporalOp::CountAbove, 10).is_err());
@@ -350,15 +415,24 @@ fn threshold_reducers_match_bruteforce_and_preserve_nodata() {
     for (op, expected) in [
         (TemporalOp::CountAbove, 3.0), // 26, 30, 35
         (TemporalOp::CountBelow, 2.0), // 20, 24.5
-        (TemporalOp::DegreeDays, (26.0 - 25.0) + (30.0 - 25.0) + (35.0 - 25.0)), // 16.0
+        (
+            TemporalOp::DegreeDays,
+            (26.0 - 25.0) + (30.0 - 25.0) + (35.0 - 25.0),
+        ), // 16.0
     ] {
         let mut acc = TileTemporalAccumulator::new_with_params(op, &params, 2, 1, 2, 1);
         for (i, &v) in series.iter().enumerate() {
             acc.update_pixel(0, v, i as f64, i == series.len() - 1);
             acc.update_pixel(1, f64::NAN, i as f64, i == series.len() - 1);
         }
-        let BandData::F64(vals) = acc.finalize().unwrap().data else { unreachable!() };
-        assert!((vals[0] - expected).abs() < 1e-12, "{op:?}: {} vs {expected}", vals[0]);
+        let BandData::F64(vals) = acc.finalize().unwrap().data else {
+            unreachable!()
+        };
+        assert!(
+            (vals[0] - expected).abs() < 1e-12,
+            "{op:?}: {} vs {expected}",
+            vals[0]
+        );
         assert!(vals[1].is_nan(), "{op:?}: all-NaN pixel must stay NaN");
     }
 }

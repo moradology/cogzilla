@@ -3,12 +3,11 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::shims::ExprProgram;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    BandSource, ColormapName, OutputFormat, ResampleMode, SingleBandStyle,
-    render_single_band,
+    BandSource, ColormapName, OutputFormat, ResampleMode, SingleBandStyle, render_single_band,
 };
 use cogzilla_proj::{CoordPlan, CrsModel, RpcPlanSpec, tile_bounds_3857};
 use cogzilla_tiff::PlanarConfig;
@@ -44,12 +43,22 @@ pub(super) struct TerrainBlocks {
 impl TerrainBlocks {
     pub(super) fn band(&self, b_1based: u16) -> Vec<Option<&cogzilla_codec::DecodedBand>> {
         let (blocks, in_decoded) = if self.planar {
-            let at = self.planes.iter().position(|&p| p + 1 == b_1based).unwrap_or(0);
-            (&self.tiles[at * self.per_plane..(at + 1) * self.per_plane], 0)
+            let at = self
+                .planes
+                .iter()
+                .position(|&p| p + 1 == b_1based)
+                .unwrap_or(0);
+            (
+                &self.tiles[at * self.per_plane..(at + 1) * self.per_plane],
+                0,
+            )
         } else {
             (&self.tiles[..], usize::from(b_1based - 1))
         };
-        blocks.iter().map(|opt| opt.as_ref().and_then(|t| t.bands.get(in_decoded))).collect()
+        blocks
+            .iter()
+            .map(|opt| opt.as_ref().and_then(|t| t.bands.get(in_decoded)))
+            .collect()
     }
 
     /// Consume the fetched input blocks and evaluate `prog` block-by-block on the CPU.
@@ -72,7 +81,10 @@ impl TerrainBlocks {
 
 pub(super) fn band_scale_offset(cog: &OpenedCog, b_1based: u16) -> (f32, f32) {
     let b = usize::from(b_1based.saturating_sub(1));
-    (cog.index.scales.get(b).copied().unwrap_or(1.0), cog.index.offsets.get(b).copied().unwrap_or(0.0))
+    (
+        cog.index.scales.get(b).copied().unwrap_or(1.0),
+        cog.index.offsets.get(b).copied().unwrap_or(0.0),
+    )
 }
 
 impl<S: CogBlockStore> TilerContext<S> {
@@ -110,7 +122,12 @@ impl<S: CogBlockStore> TilerContext<S> {
             }
         }
         let tiles = self.get_blocks(cog, ifd_idx, &indices).await?;
-        Ok(TerrainBlocks { tiles, planar, planes, per_plane })
+        Ok(TerrainBlocks {
+            tiles,
+            planar,
+            planes,
+            per_plane,
+        })
     }
 }
 
@@ -119,7 +136,9 @@ fn unsupported_tile_size_err(other: u32) -> TilerError {
     let expected = "256 or 512";
     #[cfg(target_arch = "wasm32")]
     let expected = "256";
-    TilerError::BadRequest(format!("unsupported tile_size={other}, expected {expected}"))
+    TilerError::BadRequest(format!(
+        "unsupported tile_size={other}, expected {expected}"
+    ))
 }
 
 impl<S: CogBlockStore> TilerContext<S> {
@@ -131,7 +150,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, TilerError> {
         let dispatch = req.dispatch(&req.bands);
-        Ok(self.render_tile_style_with_ortho_and_path(cog, dispatch, ortho).await?.0)
+        Ok(self
+            .render_tile_style_with_ortho_and_path(cog, dispatch, ortho)
+            .await?
+            .0)
     }
 
     /// Render a single XYZ tile directly from [`TileDispatch`] and report the exact [`crate::plan::RenderPath`] executed.
@@ -210,24 +232,32 @@ impl<S: CogBlockStore> TilerContext<S> {
                 },
             ))
             .await?;
-            return Ok((bytes, ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted)));
+            return Ok((
+                bytes,
+                ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
+            ));
         }
         let has_alpha_channel = {
             let full = cog.index.full_res();
-            cogzilla_codec::alpha_channel_index(full.samples_per_pixel as usize, &full.extra_samples)
-                .is_some()
+            cogzilla_codec::alpha_channel_index(
+                full.samples_per_pixel as usize,
+                &full.extra_samples,
+            )
+            .is_some()
         };
         if req.format == OutputFormat::Npy {
             let mut raw_req = req;
             raw_req.format = OutputFormat::RawF32;
-            let (raw, receipt) = Box::pin(
-                self.render_tile_sized_with_ortho_receipt::<N>(cog, raw_req, ortho),
-            )
-            .await?;
+            let (raw, receipt) =
+                Box::pin(self.render_tile_sized_with_ortho_receipt::<N>(cog, raw_req, ortho))
+                    .await?;
             let continuous_alpha = if has_alpha_channel {
-                let sample = Box::pin(
-                    self.sample_continuous_alpha_tile_with_ortho::<N>(cog, req.tile, req.resample, ortho),
-                )
+                let sample = Box::pin(self.sample_continuous_alpha_tile_with_ortho::<N>(
+                    cog,
+                    req.tile,
+                    req.resample,
+                    ortho,
+                ))
                 .await?;
                 match sample {
                     AlphaTileSample::Continuous(alpha) => Some(alpha),
@@ -259,9 +289,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                     | OutputFormat::RawRgba
             )
         {
-            let alpha_sample = Box::pin(
-                self.sample_continuous_alpha_tile_with_ortho::<N>(cog, req.tile, req.resample, ortho),
-            )
+            let alpha_sample = Box::pin(self.sample_continuous_alpha_tile_with_ortho::<N>(
+                cog,
+                req.tile,
+                req.resample,
+                ortho,
+            ))
             .await?;
             match alpha_sample {
                 AlphaTileSample::OutOfBounds => {
@@ -302,7 +335,8 @@ impl<S: CogBlockStore> TilerContext<S> {
     ) -> Result<Option<(Arc<CrsModel>, usize, CoordPlan<N>)>, TilerError> {
         let crs = self.get_or_build_crs_arc(cog)?;
         if let Some(resolved_rpc) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
-            let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&CrsModel::WGS84, tile, N as u32);
+            let (target_rx, target_ry) =
+                cogzilla_proj::target_resolution_for_tile(&CrsModel::WGS84, tile, N as u32);
             let ifd_idx =
                 crate::ortho::select_rpc_ifd(&cog.index, &resolved_rpc.model, target_rx, target_ry);
             let full = cog.index.full_res();
@@ -334,7 +368,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             };
             return Ok(plan.map(|p| (crs, ifd_idx, p)));
         }
-        let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
+        let (target_rx, target_ry) =
+            cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
         let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
         let ifd = &cog.index.ifds[ifd_idx];
         let plan = CoordPlan::<N>::build(
@@ -361,26 +396,30 @@ impl<S: CogBlockStore> TilerContext<S> {
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<AlphaTileSample, TilerError> {
         let (ifd_idx, plan, alpha_idx) = if crate::ortho::resolve_cog_rpc(cog, ortho)?.is_some() {
-            let Some((_crs, ifd_idx, plan)) =
-                self.build_tile_plan_with_ortho::<N>(cog, tile, ortho).await?
+            let Some((_crs, ifd_idx, plan)) = self
+                .build_tile_plan_with_ortho::<N>(cog, tile, ortho)
+                .await?
             else {
                 return Ok(AlphaTileSample::OutOfBounds);
             };
             let ifd = &cog.index.ifds[ifd_idx];
-            let Some(alpha_idx) =
-                cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
-            else {
+            let Some(alpha_idx) = cogzilla_codec::alpha_channel_index(
+                ifd.samples_per_pixel as usize,
+                &ifd.extra_samples,
+            ) else {
                 return Ok(AlphaTileSample::NoIntermediateAlpha);
             };
             (ifd_idx, plan, alpha_idx)
         } else {
             let crs = self.get_or_build_crs_arc(cog)?;
-            let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
+            let (target_rx, target_ry) =
+                cogzilla_proj::target_resolution_for_tile(&crs, tile, N as u32);
             let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
             let ifd = &cog.index.ifds[ifd_idx];
-            let Some(alpha_idx) =
-                cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
-            else {
+            let Some(alpha_idx) = cogzilla_codec::alpha_channel_index(
+                ifd.samples_per_pixel as usize,
+                &ifd.extra_samples,
+            ) else {
                 return Ok(AlphaTileSample::NoIntermediateAlpha);
             };
             let Some(plan) = CoordPlan::<N>::build(
@@ -509,7 +548,14 @@ impl<S: CogBlockStore> TilerContext<S> {
             ) -> Option<(TileRange, BatchItem)> {
                 if let CoordPlan::Separable1D { u, v, .. } = &plan {
                     let range = tile_fetch_range_for_plan(&plan, resample, 0, ifd)?;
-                    Some((range, BatchItem { req_idx, u: u.to_vec(), v: v.to_vec() }))
+                    Some((
+                        range,
+                        BatchItem {
+                            req_idx,
+                            u: u.to_vec(),
+                            v: v.to_vec(),
+                        },
+                    ))
                 } else {
                     None
                 }
@@ -541,13 +587,13 @@ impl<S: CogBlockStore> TilerContext<S> {
                     OutputFormat::Avif { quality, speed } => {
                         (4, Some((u32::from(quality) << 8) | u32::from(speed)))
                     }
-                    OutputFormat::Jxl { quality, lossless, .. } => (
-                        if lossless { 5 } else { 6 },
-                        quality.map(f32::to_bits),
-                    ),
+                    OutputFormat::Jxl {
+                        quality, lossless, ..
+                    } => (if lossless { 5 } else { 6 }, quality.map(f32::to_bits)),
                     _ => continue,
                 };
-                let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&crs, req.tile, req.tile_size);
+                let (target_rx, target_ry) =
+                    cogzilla_proj::target_resolution_for_tile(&crs, req.tile, req.tile_size);
                 let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
                 let ifd = &cog.index.ifds[ifd_idx];
                 if cogzilla_codec::alpha_channel_index(
@@ -591,11 +637,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let grid_h = ty1 - ty0 + 1;
 
                 let eff_rescale = crate::output::select::apply_miniswhite_visual_rescale(
-                    cog,
-                    rescale,
-                    colormap,
-                    req.format,
-                    false,
+                    cog, rescale, colormap, req.format, false,
                 );
                 let key = BatchKey {
                     ifd_idx,

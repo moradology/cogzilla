@@ -146,7 +146,10 @@ fn unbitshuffle_matches_the_bitwise_loop() {
             );
             let mut dst = vec![0xA5u8; len];
             unbitshuffle_bytes_into(src, &mut dst, &mut scratch, elem_size, CHUNK_KEY).unwrap();
-            assert_eq!(dst, expected, "shared scratch elem_size={elem_size} len={len}");
+            assert_eq!(
+                dst, expected,
+                "shared scratch elem_size={elem_size} len={len}"
+            );
         }
     }
 }
@@ -212,7 +215,10 @@ fn unshuffle_and_unbitshuffle_bytes_into_reuse_dst_without_stale_bytes() {
         for elem_size in [1usize, 2, 3, 4, 8] {
             super::unshuffle_bytes_into(&src, &mut dst, elem_size, CHUNK_KEY).unwrap();
             assert_eq!(dst.as_ptr(), initial_ptr);
-            assert_eq!(dst, legacy_unshuffle_bytes(&src, elem_size, CHUNK_KEY).unwrap());
+            assert_eq!(
+                dst,
+                legacy_unshuffle_bytes(&src, elem_size, CHUNK_KEY).unwrap()
+            );
 
             super::unbitshuffle_bytes_into(&src, &mut dst, &mut bit_scratch, elem_size, CHUNK_KEY)
                 .unwrap();

@@ -9,7 +9,14 @@ use cogzilla_zonal::{
 
 fn const_area(area_m2: f64) -> CellAreas {
     let grid = Grid::new(
-        ec_affine(&Affine2D { a: area_m2, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: 0.0 }),
+        ec_affine(&Affine2D {
+            a: area_m2,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -1.0,
+            f: 0.0,
+        }),
         1024,
         1024,
         GridKind::Planar,
@@ -20,7 +27,14 @@ fn const_area(area_m2: f64) -> CellAreas {
 
 fn per_row_area(win_w: usize, win_h: usize) -> CellAreas {
     let grid = Grid::new(
-        ec_affine(&Affine2D { a: 0.1, b: 0.0, c: 0.0, d: 0.0, e: -0.1, f: 50.0 }),
+        ec_affine(&Affine2D {
+            a: 0.1,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -0.1,
+            f: 50.0,
+        }),
         win_w.max(1) as u32,
         win_h.max(1) as u32,
         GridKind::Geographic,
@@ -31,7 +45,14 @@ fn per_row_area(win_w: usize, win_h: usize) -> CellAreas {
 
 fn lattice_area(win_w: usize, win_h: usize) -> CellAreas {
     let grid = Grid::new(
-        ec_affine(&Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: 10.0 }),
+        ec_affine(&Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -1.0,
+            f: 10.0,
+        }),
         win_w.max(1) as u32,
         win_h.max(1) as u32,
         GridKind::Planar,
@@ -289,8 +310,12 @@ fn stats_to_json_with_values_recomputes_histogram_and_formats_all_fields() {
     assert!(json.get("category_areas").is_none());
     assert!(json.get("length").is_none());
 
-    let (expected_vp, expected_mp) =
-        weighted_valid_percent_and_masked(gs.count_cov, gs.valid_pixels, gs.masked_pixels, Some(6.0));
+    let (expected_vp, expected_mp) = weighted_valid_percent_and_masked(
+        gs.count_cov,
+        gs.valid_pixels,
+        gs.masked_pixels,
+        Some(6.0),
+    );
     assert!((json["valid_percent"].as_f64().unwrap() - expected_vp).abs() < 1e-12);
     assert!((json["masked_pixels"].as_f64().unwrap() - expected_mp).abs() < 1e-12);
 
@@ -468,8 +493,7 @@ fn bands_early_none_guards() {
         ..StatsOptions::default()
     };
     assert!(
-        try_gpu_weighted_polygon_bands(&gpu, &bands, &cov, 2, 2, &area, None, &cat_opts)
-            .is_none()
+        try_gpu_weighted_polygon_bands(&gpu, &bands, &cov, 2, 2, &area, None, &cat_opts).is_none()
     );
 
     // explicit histogram_edges -> None
@@ -485,56 +509,28 @@ fn bands_early_none_guards() {
     // empty bands -> None
     let default_opts = StatsOptions::default();
     assert!(
-        try_gpu_weighted_polygon_bands(&gpu, &[], &cov, 2, 2, &area, None, &default_opts)
-            .is_none()
+        try_gpu_weighted_polygon_bands(&gpu, &[], &cov, 2, 2, &area, None, &default_opts).is_none()
     );
 
     // unsupported area model -> None
     let unsupported = lattice_area(2, 2);
     assert!(
-        try_gpu_weighted_polygon_bands(
-            &gpu,
-            &bands,
-            &cov,
-            2,
-            2,
-            &unsupported,
-            None,
-            &default_opts
-        )
-        .is_none()
+        try_gpu_weighted_polygon_bands(&gpu, &bands, &cov, 2, 2, &unsupported, None, &default_opts)
+            .is_none()
     );
 
     // PerRow length mismatch -> None
     let bad_rows = per_row_area(2, 1);
     assert!(
-        try_gpu_weighted_polygon_bands(
-            &gpu,
-            &bands,
-            &cov,
-            2,
-            2,
-            &bad_rows,
-            None,
-            &default_opts
-        )
-        .is_none()
+        try_gpu_weighted_polygon_bands(&gpu, &bands, &cov, 2, 2, &bad_rows, None, &default_opts)
+            .is_none()
     );
 
     // All-masked (zero coverage) -> None (even on large windows)
     let zero_cov = vec![0.0; 4];
     assert!(
-        try_gpu_weighted_polygon_bands(
-            &gpu,
-            &bands,
-            &zero_cov,
-            2,
-            2,
-            &area,
-            None,
-            &default_opts
-        )
-        .is_none()
+        try_gpu_weighted_polygon_bands(&gpu, &bands, &zero_cov, 2, 2, &area, None, &default_opts)
+            .is_none()
     );
 }
 
@@ -608,13 +604,8 @@ fn exprs_early_none_guards() {
 
     // empty band_bufs -> None
     assert!(
-        try_gpu_weighted_polygon_exprs(
-            &gpu,
-            &[],
-            &exprs,
-            &make_params(&cov, &default_opts, &area)
-        )
-        .is_none()
+        try_gpu_weighted_polygon_exprs(&gpu, &[], &exprs, &make_params(&cov, &default_opts, &area))
+            .is_none()
     );
 
     // > 8 band_bufs -> None
@@ -734,9 +725,17 @@ fn gpu_bands_parity_with_cpu_weighted_stats() {
     .expect("GPU weighted polygon bands should succeed on 512x512");
     assert_eq!(gpu_res.len(), 2);
 
-    for ((desc, pixels), gpu_json) in [("b1", &b1), ("b2", &b2)].into_iter().zip(gpu_res.iter())
-    {
-        let cpu_json = cpu_weighted_json(pixels, &cov, win_w, win_h, &area_model, total_poly_area_px, desc, &opts);
+    for ((desc, pixels), gpu_json) in [("b1", &b1), ("b2", &b2)].into_iter().zip(gpu_res.iter()) {
+        let cpu_json = cpu_weighted_json(
+            pixels,
+            &cov,
+            win_w,
+            win_h,
+            &area_model,
+            total_poly_area_px,
+            desc,
+            &opts,
+        );
 
         assert_eq!(gpu_json["min"], cpu_json["min"]);
         assert_eq!(gpu_json["max"], cpu_json["max"]);
@@ -844,11 +843,29 @@ fn gpu_exprs_parity_with_cpu_weighted_stats() {
             }
         })
         .collect();
-    let cpu_json = cpu_weighted_json(&cpu_px, &cov, win_w, win_h, &area_model, total_poly_area_px, expr_str, &opts);
+    let cpu_json = cpu_weighted_json(
+        &cpu_px,
+        &cov,
+        win_w,
+        win_h,
+        &area_model,
+        total_poly_area_px,
+        expr_str,
+        &opts,
+    );
 
     assert_eq!(gpu_json["valid_pixels"], cpu_json["valid_pixels"]);
     assert_eq!(gpu_json["description"], cpu_json["description"]);
-    for key in ["min", "max", "mean", "std", "count", "sum", "area", "valid_percent"] {
+    for key in [
+        "min",
+        "max",
+        "mean",
+        "std",
+        "count",
+        "sum",
+        "area",
+        "valid_percent",
+    ] {
         let g = gpu_json[key].as_f64().unwrap();
         let c = cpu_json[key].as_f64().unwrap();
         let tol = (c.abs() * 1e-3).max(1e-3);

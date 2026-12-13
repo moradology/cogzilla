@@ -1,6 +1,5 @@
 //! Fused GPU band, expression, and weighted polygon zonal statistics.
 
-
 use cogzilla_gpu::{
     CoalescedJob, CoalescedOutput, GpuBandStats, GpuInstr, GpuWeightedBandStats,
     WeightedStatsRequest,
@@ -162,8 +161,10 @@ impl GpuBackend {
             }
             compiled.push((instrs, band_mask));
         }
-        let exprs: Vec<(&[GpuInstr], u32)> =
-            compiled.iter().map(|(ins, mask)| (ins.as_slice(), *mask)).collect();
+        let exprs: Vec<(&[GpuInstr], u32)> = compiled
+            .iter()
+            .map(|(ins, mask)| (ins.as_slice(), *mask))
+            .collect();
         let mut guard = self.lock_or_fallback(&self.weighted_stats)?;
         self.map_gpu_result(guard.reduce_weighted_exprs(
             raw_bands,
@@ -354,7 +355,9 @@ impl GpuBackend {
             }
             super::dem_terrain::DemInput::Expr(expr) => {
                 let instrs = compiled_expr?;
-                let warm_slab = expr.cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
+                let warm_slab = expr
+                    .cache_key
+                    .and_then(|k| self.multi_slab_cache.get(&k.raw));
                 let (_active, _guard) = self.enter_in_flight();
                 let (slab, base_col, base_row) =
                     self.resolve_multiband_slab(expr.cache_key, warm_slab, expr.srcs)?;
@@ -383,18 +386,45 @@ impl GpuBackend {
             stats.percentiles,
         )
     }
-
 }
 
 impl From<GpuBandStats> for ReducedBandStats {
     fn from(g: GpuBandStats) -> Self {
         let GpuBandStats {
-            total_pixels, valid_pixels, masked_pixels, valid_percent, min, max, mean, sum, std,
-            median, majority, minority, unique_bins, percentiles, hist_counts, hist_edges,
+            total_pixels,
+            valid_pixels,
+            masked_pixels,
+            valid_percent,
+            min,
+            max,
+            mean,
+            sum,
+            std,
+            median,
+            majority,
+            minority,
+            unique_bins,
+            percentiles,
+            hist_counts,
+            hist_edges,
         } = g;
         Self {
-            total_pixels, valid_pixels, masked_pixels, valid_percent, min, max, mean, sum, std,
-            median, majority, minority, unique_bins, percentiles, hist_counts, hist_edges,
+            total_pixels,
+            valid_pixels,
+            masked_pixels,
+            valid_percent,
+            min,
+            max,
+            mean,
+            sum,
+            std,
+            median,
+            majority,
+            minority,
+            unique_bins,
+            percentiles,
+            hist_counts,
+            hist_edges,
         }
     }
 }
@@ -402,13 +432,41 @@ impl From<GpuBandStats> for ReducedBandStats {
 impl From<GpuWeightedBandStats> for ReducedWeightedBandStats {
     fn from(g: GpuWeightedBandStats) -> Self {
         let GpuWeightedBandStats {
-            valid_pixels, masked_pixels, count_cov, sum_cov, w_total, area_valid_m2, min, max,
-            mean, std, median, majority, minority, unique_bins, percentiles, hist_counts,
+            valid_pixels,
+            masked_pixels,
+            count_cov,
+            sum_cov,
+            w_total,
+            area_valid_m2,
+            min,
+            max,
+            mean,
+            std,
+            median,
+            majority,
+            minority,
+            unique_bins,
+            percentiles,
+            hist_counts,
             hist_edges,
         } = g;
         Self {
-            valid_pixels, masked_pixels, count_cov, sum_cov, w_total, area_valid_m2, min, max,
-            mean, std, median, majority, minority, unique_bins, percentiles, hist_counts,
+            valid_pixels,
+            masked_pixels,
+            count_cov,
+            sum_cov,
+            w_total,
+            area_valid_m2,
+            min,
+            max,
+            mean,
+            std,
+            median,
+            majority,
+            minority,
+            unique_bins,
+            percentiles,
+            hist_counts,
             hist_edges,
         }
     }

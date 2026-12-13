@@ -32,13 +32,22 @@ async fn five_index_checksums_and_inner_index_bounds() {
         "codecs":[{"name":"sharding_indexed","configuration":{
             "chunk_shape":[1,1], "codecs":["bytes"], "index_codecs":codecs
         }}]
-    })).unwrap();
+    }))
+    .unwrap();
     let cfg = ShardingConfig::from_meta(&meta).unwrap().unwrap();
-    assert_eq!(ShardIndex::parse(&cfg, &index, "s").unwrap().entries, [Some((0, 1))]);
+    assert_eq!(
+        ShardIndex::parse(&cfg, &index, "s").unwrap().entries,
+        [Some((0, 1))]
+    );
     let mut store = crate::MemoryStore::new();
     store.insert("c/0/0", [vec![42], index.clone()].concat());
     let cache = ShardIndexCache::new();
-    assert_eq!(read_sharded_inner_chunk(&store, "", &meta, &cfg, &cache, &[0, 0]).await.unwrap(), Some(vec![42]));
+    assert_eq!(
+        read_sharded_inner_chunk(&store, "", &meta, &cfg, &cache, &[0, 0])
+            .await
+            .unwrap(),
+        Some(vec![42])
+    );
     for idx in [&[0, 0, 7][..], &[0], &[1, 0], &[0, 1]] {
         assert!(matches!(
             read_sharded_inner_chunk(&store, "", &meta, &cfg, &cache, idx).await,
@@ -102,11 +111,7 @@ fn shard_index_parse_rejects_oversized_inner_chunk_nbytes() {
     );
 }
 
-fn build_two_chunk_shard(
-    chunk0: &[u8],
-    chunk1: &[u8],
-    swapped_layout: bool,
-) -> Vec<u8> {
+fn build_two_chunk_shard(chunk0: &[u8], chunk1: &[u8], swapped_layout: bool) -> Vec<u8> {
     // Equal-length shard with two 8-byte inner chunks + 32-byte trailing index.
     // Normal layout: chunk0 at 0..8, chunk1 at 8..16.
     // Swapped layout: chunk1 at 0..8, chunk0 at 8..16.
@@ -172,7 +177,8 @@ async fn shard_replacement_between_index_and_payload_detects_mismatch_and_return
             &'a self,
             _key: &'a str,
             suffix_bytes: u64,
-        ) -> BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>> {
+        ) -> BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>>
+        {
             Box::pin(async move {
                 self.tail_reads.fetch_add(1, Ordering::SeqCst);
                 let (rev, bytes) = self.state.lock().unwrap().clone();
@@ -231,14 +237,30 @@ async fn shard_replacement_between_index_and_payload_detects_mismatch_and_return
         }
     }
 
-    let v1_c0: Vec<u8> = [1.0f32, 2.0].into_iter().flat_map(f32::to_le_bytes).collect();
-    let v1_c1: Vec<u8> = [3.0f32, 4.0].into_iter().flat_map(f32::to_le_bytes).collect();
-    let v2_c0: Vec<u8> = [10.0f32, 20.0].into_iter().flat_map(f32::to_le_bytes).collect();
-    let v2_c1: Vec<u8> = [30.0f32, 40.0].into_iter().flat_map(f32::to_le_bytes).collect();
+    let v1_c0: Vec<u8> = [1.0f32, 2.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let v1_c1: Vec<u8> = [3.0f32, 4.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let v2_c0: Vec<u8> = [10.0f32, 20.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let v2_c1: Vec<u8> = [30.0f32, 40.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
 
     let shard_v1 = build_two_chunk_shard(&v1_c0, &v1_c1, false);
     let shard_v2 = build_two_chunk_shard(&v2_c0, &v2_c1, true);
-    assert_eq!(shard_v1.len(), shard_v2.len(), "shards must be equal length");
+    assert_eq!(
+        shard_v1.len(),
+        shard_v2.len(),
+        "shards must be equal length"
+    );
 
     let cfg = ShardingConfig {
         inner_chunk_shape: vec![1, 2],
@@ -286,17 +308,9 @@ async fn shard_replacement_between_index_and_payload_detects_mismatch_and_return
         swap_on_payload: true,
     };
     let index_cache = ShardIndexCache::new();
-    let batch = fetch_sharded_raw_batch(
-        &store,
-        "",
-        &meta,
-        &cfg,
-        &index_cache,
-        &[vec![0, 0]],
-        4,
-    )
-    .await
-    .expect("bounded retry after revision mismatch should succeed with consistent v2 chunk");
+    let batch = fetch_sharded_raw_batch(&store, "", &meta, &cfg, &index_cache, &[vec![0, 0]], 4)
+        .await
+        .expect("bounded retry after revision mismatch should succeed with consistent v2 chunk");
     assert_eq!(store.range_mismatches.load(Ordering::SeqCst), 1);
     assert_eq!(store.tail_reads.load(Ordering::SeqCst), 2);
     let (raw, _) = batch[0].as_ref().expect("inner chunk present");
@@ -314,17 +328,11 @@ async fn shard_replacement_between_index_and_payload_detects_mismatch_and_return
         swap_on_payload: true,
     };
     let index_cache_single = ShardIndexCache::new();
-    let got = read_sharded_inner_chunk(
-        &store_single,
-        "",
-        &meta,
-        &cfg,
-        &index_cache_single,
-        &[0, 0],
-    )
-    .await
-    .expect("single-chunk read should recover on bounded retry")
-    .expect("chunk present");
+    let got =
+        read_sharded_inner_chunk(&store_single, "", &meta, &cfg, &index_cache_single, &[0, 0])
+            .await
+            .expect("single-chunk read should recover on bounded retry")
+            .expect("chunk present");
     assert_eq!(store_single.range_mismatches.load(Ordering::SeqCst), 1);
     assert_eq!(got, v2_c0);
 
@@ -457,7 +465,8 @@ impl ZarrStore for CountingShardStore {
     }
 }
 
-fn build_four_chunk_sharded_fixture() -> (CountingShardStore, ArrayMeta, ShardingConfig, [[f32; 4]; 4]) {
+fn build_four_chunk_sharded_fixture()
+-> (CountingShardStore, ArrayMeta, ShardingConfig, [[f32; 4]; 4]) {
     let expected: [[f32; 4]; 4] = [
         [1.0, 2.0, 3.0, 4.0],
         [10.0, 20.0, 30.0, 40.0],
@@ -536,10 +545,7 @@ async fn single_shard_then_batched_lookup_issues_exactly_one_shard_footer_get() 
     assert_eq!(decode_f32_le(&single), expected[0]);
     assert_eq!(store.full_get_count(), 0);
     assert_eq!(store.footer_gets(), vec![(shard_key.clone(), index_bytes)]);
-    assert_eq!(
-        store.payload_range_gets(),
-        vec![(shard_key.clone(), 0, 16)]
-    );
+    assert_eq!(store.payload_range_gets(), vec![(shard_key.clone(), 0, 16)]);
 
     // 2. Follow-up batched lookup in the same shard hits the cached index (still 1 footer GET total).
     let batch = fetch_sharded_raw_batch(

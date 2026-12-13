@@ -9,7 +9,9 @@ use std::sync::Arc;
 use cogzilla_raster::{PixelWindow, Sample, SampleType, SampleValue, Size};
 
 use crate::geo::read_coord_1d_values_with_caps;
-use crate::reader::{ChunkWindow, RawChunkPlanesRequest, read_raw_chunk_planes_with_slices_and_caps};
+use crate::reader::{
+    ChunkWindow, RawChunkPlanesRequest, read_raw_chunk_planes_with_slices_and_caps,
+};
 use crate::sel::{CfTimeUnits, SelDimSpec, SelMethod, resolve_sel_indices_values};
 use crate::select::{ArrangedDims, arrange_dims};
 use crate::store::ZarrStore;
@@ -97,8 +99,14 @@ impl ZarrWindowData {
             Self::I64(v) => v.get(idx).copied().map(SampleValue::I64),
             Self::F32(v) => v.get(idx).copied().map(SampleValue::F32),
             Self::F64(v) => v.get(idx).copied().map(SampleValue::F64),
-            Self::ComplexF32(v) => v.get(idx).copied().map(|(r, i)| SampleValue::ComplexF32(r, i)),
-            Self::ComplexF64(v) => v.get(idx).copied().map(|(r, i)| SampleValue::ComplexF64(r, i)),
+            Self::ComplexF32(v) => v
+                .get(idx)
+                .copied()
+                .map(|(r, i)| SampleValue::ComplexF32(r, i)),
+            Self::ComplexF64(v) => v
+                .get(idx)
+                .copied()
+                .map(|(r, i)| SampleValue::ComplexF64(r, i)),
         }
     }
 }
@@ -494,13 +502,14 @@ impl<'a> ZarrArray<'a> {
         } else {
             format!("{parent}/{dim}")
         };
-        let coord_meta = self.hierarchy.array(&coord_path).ok_or_else(|| {
-            ZarrError::InvalidSelection {
-                detail: format!(
-                    "dimension {dim:?} has no sibling 1-D coordinate array at {coord_path:?}"
-                ),
-            }
-        })?;
+        let coord_meta =
+            self.hierarchy
+                .array(&coord_path)
+                .ok_or_else(|| ZarrError::InvalidSelection {
+                    detail: format!(
+                        "dimension {dim:?} has no sibling 1-D coordinate array at {coord_path:?}"
+                    ),
+                })?;
         if coord_meta.rank() != 1 {
             return Err(ZarrError::InvalidSelection {
                 detail: format!(
@@ -554,8 +563,10 @@ impl<'a> ZarrArray<'a> {
     /// [`ZarrArray::read_cf_window`] for explicit CF interpretation.
     pub async fn read_window(&self, window: PixelWindow) -> Result<ZarrWindow, ZarrError> {
         let pinned = self.require_all_non_spatial_pinned()?;
-        let data =
-            read_window_data(self.store, &self.path, &self.meta, &self.dims, &pinned, &self.caps, &window).await?;
+        let data = read_window_data(
+            self.store, &self.path, &self.meta, &self.dims, &pinned, &self.caps, &window,
+        )
+        .await?;
 
         Ok(ZarrWindow {
             window,
@@ -684,7 +695,15 @@ pub(crate) async fn read_window_data(
     }
     let planes = read_raw_chunk_planes_with_slices_and_caps(
         store,
-        &RawChunkPlanesRequest { array_prefix: path, meta, dims, pinned, window: &cw, max_concurrency: 16, caps },
+        &RawChunkPlanesRequest {
+            array_prefix: path,
+            meta,
+            dims,
+            pinned,
+            window: &cw,
+            max_concurrency: 16,
+            caps,
+        },
     )
     .await?;
     assemble_window_data(window, &cw, &planes, meta)
@@ -709,21 +728,26 @@ fn copy_window_rows(
     for gy in 0..cw.grid_h {
         let chunk_y0 = (cw.ty0 + gy) * cw.tile_h;
         let y_lo = window.row_start().max(chunk_y0);
-        let y_hi = u64::from(window.row_end()).min(u64::from(chunk_y0) + u64::from(cw.tile_h)) as u32;
+        let y_hi =
+            u64::from(window.row_end()).min(u64::from(chunk_y0) + u64::from(cw.tile_h)) as u32;
         for gx in 0..cw.grid_w {
             let Some(plane_bytes) = planes[(gy * cw.grid_w + gx) as usize].as_deref() else {
                 continue;
             };
             let chunk_x0 = (cw.tx0 + gx) * cw.tile_w;
             let x_lo = window.col_start().max(chunk_x0);
-            let x_hi = u64::from(window.col_end()).min(u64::from(chunk_x0) + u64::from(cw.tile_w)) as u32;
+            let x_hi =
+                u64::from(window.col_end()).min(u64::from(chunk_x0) + u64::from(cw.tile_w)) as u32;
             let copy_cols = (x_hi - x_lo) as usize;
             let src_col = (x_lo - chunk_x0) as usize;
             let dst_col = (x_lo - window.col_start()) as usize;
             for y in y_lo..y_hi {
                 let src_off = ((y - chunk_y0) as usize * tile_w + src_col) * elem_size;
                 let dst_idx = (y - window.row_start()) as usize * out_w + dst_col;
-                on_row(dst_idx, &plane_bytes[src_off..src_off + copy_cols * elem_size]);
+                on_row(
+                    dst_idx,
+                    &plane_bytes[src_off..src_off + copy_cols * elem_size],
+                );
             }
         }
     }
@@ -771,20 +795,67 @@ fn assemble_window_data(
             });
             ZarrWindowData::U8(out)
         }
-        SampleType::Int8 => ZarrWindowData::I8(assemble_typed(window, cw, planes, total, fv as i8, |[b]| b as i8)),
-        SampleType::Uint12 | SampleType::Uint16 => {
-            ZarrWindowData::U16(assemble_typed(window, cw, planes, total, fv as u16, u16::from_ne_bytes))
-        }
-        SampleType::Int16 => ZarrWindowData::I16(assemble_typed(window, cw, planes, total, fv as i16, i16::from_ne_bytes)),
-        SampleType::Uint32 => ZarrWindowData::U32(assemble_typed(window, cw, planes, total, fv as u32, u32::from_ne_bytes)),
-        SampleType::Int32 => ZarrWindowData::I32(assemble_typed(window, cw, planes, total, fv as i32, i32::from_ne_bytes)),
+        SampleType::Int8 => ZarrWindowData::I8(assemble_typed(
+            window,
+            cw,
+            planes,
+            total,
+            fv as i8,
+            |[b]| b as i8,
+        )),
+        SampleType::Uint12 | SampleType::Uint16 => ZarrWindowData::U16(assemble_typed(
+            window,
+            cw,
+            planes,
+            total,
+            fv as u16,
+            u16::from_ne_bytes,
+        )),
+        SampleType::Int16 => ZarrWindowData::I16(assemble_typed(
+            window,
+            cw,
+            planes,
+            total,
+            fv as i16,
+            i16::from_ne_bytes,
+        )),
+        SampleType::Uint32 => ZarrWindowData::U32(assemble_typed(
+            window,
+            cw,
+            planes,
+            total,
+            fv as u32,
+            u32::from_ne_bytes,
+        )),
+        SampleType::Int32 => ZarrWindowData::I32(assemble_typed(
+            window,
+            cw,
+            planes,
+            total,
+            fv as i32,
+            i32::from_ne_bytes,
+        )),
         SampleType::Uint64 => {
             let fill = meta.storage_fill_u64().unwrap_or(fv as u64);
-            ZarrWindowData::U64(assemble_typed(window, cw, planes, total, fill, u64::from_ne_bytes))
+            ZarrWindowData::U64(assemble_typed(
+                window,
+                cw,
+                planes,
+                total,
+                fill,
+                u64::from_ne_bytes,
+            ))
         }
         SampleType::Int64 => {
             let fill = meta.storage_fill_i64().unwrap_or(fv as i64);
-            ZarrWindowData::I64(assemble_typed(window, cw, planes, total, fill, i64::from_ne_bytes))
+            ZarrWindowData::I64(assemble_typed(
+                window,
+                cw,
+                planes,
+                total,
+                fill,
+                i64::from_ne_bytes,
+            ))
         }
         SampleType::Float16 => ZarrWindowData::F32(assemble_typed(
             window,
@@ -794,15 +865,34 @@ fn assemble_window_data(
             crate::packed_f16(fv).to_f32(),
             |b| half::f16::from_ne_bytes(b).to_f32(),
         )),
-        SampleType::Float32 => ZarrWindowData::F32(assemble_typed(window, cw, planes, total, fv as f32, f32::from_ne_bytes)),
-        SampleType::Float64 => ZarrWindowData::F64(assemble_typed(window, cw, planes, total, fv, f64::from_ne_bytes)),
+        SampleType::Float32 => ZarrWindowData::F32(assemble_typed(
+            window,
+            cw,
+            planes,
+            total,
+            fv as f32,
+            f32::from_ne_bytes,
+        )),
+        SampleType::Float64 => ZarrWindowData::F64(assemble_typed(
+            window,
+            cw,
+            planes,
+            total,
+            fv,
+            f64::from_ne_bytes,
+        )),
         SampleType::CInt16 => ZarrWindowData::ComplexF32(assemble_typed(
             window,
             cw,
             planes,
             total,
             (complex_fill.0 as f32, complex_fill.1 as f32),
-            |c: [u8; 4]| (f32::from(i16::from_ne_bytes([c[0], c[1]])), f32::from(i16::from_ne_bytes([c[2], c[3]]))),
+            |c: [u8; 4]| {
+                (
+                    f32::from(i16::from_ne_bytes([c[0], c[1]])),
+                    f32::from(i16::from_ne_bytes([c[2], c[3]])),
+                )
+            },
         )),
         SampleType::CFloat32 => ZarrWindowData::ComplexF32(assemble_typed(
             window,
@@ -810,10 +900,12 @@ fn assemble_window_data(
             planes,
             total,
             (complex_fill.0 as f32, complex_fill.1 as f32),
-            |c: [u8; 8]| (
-                f32::from_ne_bytes([c[0], c[1], c[2], c[3]]),
-                f32::from_ne_bytes([c[4], c[5], c[6], c[7]]),
-            ),
+            |c: [u8; 8]| {
+                (
+                    f32::from_ne_bytes([c[0], c[1], c[2], c[3]]),
+                    f32::from_ne_bytes([c[4], c[5], c[6], c[7]]),
+                )
+            },
         )),
         SampleType::CInt32 => ZarrWindowData::ComplexF64(assemble_typed(
             window,
@@ -821,10 +913,12 @@ fn assemble_window_data(
             planes,
             total,
             complex_fill,
-            |c: [u8; 8]| (
-                f64::from(i32::from_ne_bytes([c[0], c[1], c[2], c[3]])),
-                f64::from(i32::from_ne_bytes([c[4], c[5], c[6], c[7]])),
-            ),
+            |c: [u8; 8]| {
+                (
+                    f64::from(i32::from_ne_bytes([c[0], c[1], c[2], c[3]])),
+                    f64::from(i32::from_ne_bytes([c[4], c[5], c[6], c[7]])),
+                )
+            },
         )),
         SampleType::CFloat64 => ZarrWindowData::ComplexF64(assemble_typed(
             window,
@@ -832,10 +926,12 @@ fn assemble_window_data(
             planes,
             total,
             complex_fill,
-            |c: [u8; 16]| (
-                f64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
-                f64::from_ne_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]),
-            ),
+            |c: [u8; 16]| {
+                (
+                    f64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
+                    f64::from_ne_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]),
+                )
+            },
         )),
     })
 }
@@ -855,8 +951,12 @@ pub(crate) fn cf_validity(meta: &ArrayMeta, data: &ZarrWindowData) -> Vec<bool> 
         (P::I64(r), D::I64(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
         (P::F64(r), D::F64(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
         (P::F16(r) | P::F32(r), D::F32(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
-        (P::CInt16(r) | P::CFloat32(r), D::ComplexF32(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
-        (P::CInt32(r) | P::CFloat64(r), D::ComplexF64(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        (P::CInt16(r) | P::CFloat32(r), D::ComplexF32(v)) => {
+            v.iter().map(|&x| r.accepts(x)).collect()
+        }
+        (P::CInt32(r) | P::CFloat64(r), D::ComplexF64(v)) => {
+            v.iter().map(|&x| r.accepts(x)).collect()
+        }
         _ => unreachable!("window buffer must match its packed dtype"),
     }
 }
@@ -869,16 +969,31 @@ pub(crate) struct CfPacking {
 }
 
 impl CfPacking {
-    pub(crate) const IDENTITY: Self = Self { scale: 1.0, offset: 0.0, integers: Some((1, 0)) };
+    pub(crate) const IDENTITY: Self = Self {
+        scale: 1.0,
+        offset: 0.0,
+        integers: Some((1, 0)),
+    };
 
     pub(crate) fn from_meta(meta: &ArrayMeta) -> Option<Self> {
         let (scale, offset) = meta.scale_offset_f64()?;
         let integer = |name, f: f64| {
             let val = crate::cf_scalar(meta.attributes.get(name));
-            val.and_then(|v| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from)))
-                .or_else(|| (f.fract() == 0.0 && f >= i128::MIN as f64 && f < -(i128::MIN as f64)).then_some(f as i128))
+            val.and_then(|v| {
+                v.as_i64()
+                    .map(i128::from)
+                    .or_else(|| v.as_u64().map(i128::from))
+            })
+            .or_else(|| {
+                (f.fract() == 0.0 && f >= i128::MIN as f64 && f < -(i128::MIN as f64))
+                    .then_some(f as i128)
+            })
         };
-        Some(Self { scale, offset, integers: integer("scale_factor", scale).zip(integer("add_offset", offset)) })
+        Some(Self {
+            scale,
+            offset,
+            integers: integer("scale_factor", scale).zip(integer("add_offset", offset)),
+        })
     }
 
     pub(crate) fn unpack_int(self, value: i128) -> f64 {
@@ -896,7 +1011,10 @@ impl CfPacking {
 }
 
 fn scale_slice<T: Copy>(vals: &[T], valid: &[bool], unpack: impl Fn(T) -> f64) -> Vec<f64> {
-    vals.iter().zip(valid).map(|(&x, &ok)| if ok { unpack(x) } else { f64::NAN }).collect()
+    vals.iter()
+        .zip(valid)
+        .map(|(&x, &ok)| if ok { unpack(x) } else { f64::NAN })
+        .collect()
 }
 
 pub(crate) fn scale_window_to_f64(data: &ZarrWindowData, valid: &[bool], p: CfPacking) -> Vec<f64> {
@@ -911,7 +1029,9 @@ pub(crate) fn scale_window_to_f64(data: &ZarrWindowData, valid: &[bool], p: CfPa
         ZarrWindowData::I64(v) => scale_slice(v, valid, |x| p.unpack_int(i128::from(x))),
         ZarrWindowData::F32(v) => scale_slice(v, valid, |x| p.unpack(f64::from(x))),
         ZarrWindowData::F64(v) => scale_slice(v, valid, |x| p.unpack(x)),
-        ZarrWindowData::ComplexF32(v) => scale_slice(v, valid, |(r, i)| p.unpack(f64::from(r).hypot(f64::from(i)))),
+        ZarrWindowData::ComplexF32(v) => scale_slice(v, valid, |(r, i)| {
+            p.unpack(f64::from(r).hypot(f64::from(i)))
+        }),
         ZarrWindowData::ComplexF64(v) => scale_slice(v, valid, |(r, i)| p.unpack(r.hypot(i))),
     }
 }

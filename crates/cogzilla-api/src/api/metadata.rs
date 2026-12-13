@@ -1,10 +1,10 @@
 //! HTTP metadata document builders (WMTS 1.0.0, TileJSON 3.0.0, and Zarr OGC Tilesets).
 
 use cogzilla_tiler::OpenedCog;
-use cogzilla_tiler::{ALL_TMS, TmsDef};
 use cogzilla_tiler::ZarrGeo;
 use cogzilla_tiler::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, resolve_cog_rpc};
 use cogzilla_tiler::zarr::zoom_range_for_zarr_geo;
+use cogzilla_tiler::{ALL_TMS, TmsDef};
 use cogzilla_tiler::{CogBlockStore, TilerContext, TilerError};
 use serde_json::{Value, json};
 
@@ -144,7 +144,9 @@ pub fn build_tilejson_with_ortho<S: CogBlockStore>(
     raw_query: &str,
     ortho: &OrthoOptions,
 ) -> Result<Value, TilerError> {
-    Ok(build_tilejson_3(cog_tilejson_spec(engine, cog, host, tms, raw_query, ortho)?))
+    Ok(build_tilejson_3(cog_tilejson_spec(
+        engine, cog, host, tms, raw_query, ortho,
+    )?))
 }
 
 pub(crate) fn cog_tilejson_spec<'a, S: CogBlockStore>(
@@ -234,7 +236,9 @@ pub(crate) fn stac_zarr_tilejson_spec<'a>(params: &StacZarrTileJsonParams<'a>) -
     TileJsonSpec {
         name: Some(item_id),
         version: "1.0.0",
-        tiles: vec![format!("{origin}/{stac_prefix}/tiles/{tms}/{{z}}/{{x}}/{{y}}{qs}")],
+        tiles: vec![format!(
+            "{origin}/{stac_prefix}/tiles/{tms}/{{z}}/{{x}}/{{y}}{qs}"
+        )],
         minzoom: i64::from(minz),
         maxzoom: i64::from(maxz),
         bounds: wgs,
@@ -283,12 +287,7 @@ pub fn build_zarr_tileset_list_json(geo: &ZarrGeo, host: &str, raw_query: &str) 
 }
 
 /// Build an OGC Tileset JSON document for `/zarr/tiles/{tms}`.
-pub fn build_zarr_tileset_json(
-    tms: &TmsDef,
-    geo: &ZarrGeo,
-    host: &str,
-    raw_query: &str,
-) -> Value {
+pub fn build_zarr_tileset_json(tms: &TmsDef, geo: &ZarrGeo, host: &str, raw_query: &str) -> Value {
     build_zarr_tileset_json_with_zoom(tms, geo, host, raw_query, None, None)
 }
 

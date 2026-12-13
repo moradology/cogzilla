@@ -23,14 +23,14 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
-use cogzilla_tiler::{
-    AssetSpec, DatasetReader, EpochFootprintMode, MosaicDiffReader, MosaicQuery,
-    MosaicWindowSpec, PointOpts, ReadOpts, RenderPlan, RenderStyle, StacMultiEpochOpenOpts,
-    StacMultiEpochReader, TilerContext, TilerOutputFormat, stac_item_from_json,
-};
-use cogzilla_tms::GeoBox;
 #[cfg(feature = "zonal")]
 use cogzilla_tiler::DatasetStatsOpts;
+use cogzilla_tiler::{
+    AssetSpec, DatasetReader, EpochFootprintMode, MosaicDiffReader, MosaicQuery, MosaicWindowSpec,
+    PointOpts, ReadOpts, RenderPlan, RenderStyle, StacMultiEpochOpenOpts, StacMultiEpochReader,
+    TilerContext, TilerOutputFormat, stac_item_from_json,
+};
+use cogzilla_tms::GeoBox;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::{StatCount, StatScalar};
 
@@ -74,13 +74,18 @@ fn make_cog_f32_planes(
     GeoTiffBuilder::new(w, h)
         .bounds(bounds)
         .nodata(nodata.and_then(|s| s.parse().ok()))
-        .build_raw(planes.len() as u16, GeoTiffSample::F32, GeoTiffLayout::Chunky, |out| {
-            for i in 0..pixels {
-                for plane in planes {
-                    out.extend_from_slice(&plane[i].to_le_bytes());
+        .build_raw(
+            planes.len() as u16,
+            GeoTiffSample::F32,
+            GeoTiffLayout::Chunky,
+            |out| {
+                for i in 0..pixels {
+                    for plane in planes {
+                        out.extend_from_slice(&plane[i].to_le_bytes());
+                    }
                 }
-            }
-        })
+            },
+        )
 }
 
 fn make_const_cog(
@@ -177,8 +182,14 @@ async fn mosaic_diff_change_detection_diff_and_ndvi_diff() {
     ]));
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let windows = vec![
-        MosaicWindowSpec::new("2024-06-01T00:00:00Z/2024-06-30T23:59:59Z", Selection::First),
-        MosaicWindowSpec::new("2024-09-01T00:00:00Z/2024-09-30T23:59:59Z", Selection::First),
+        MosaicWindowSpec::new(
+            "2024-06-01T00:00:00Z/2024-06-30T23:59:59Z",
+            Selection::First,
+        ),
+        MosaicWindowSpec::new(
+            "2024-09-01T00:00:00Z/2024-09-30T23:59:59Z",
+            Selection::First,
+        ),
     ];
     let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap();
 
@@ -249,7 +260,10 @@ async fn mosaic_diff_change_detection_diff_and_ndvi_diff() {
     assert_eq!(multi_diff.info().band_count, 2);
     assert_eq!(multi_diff.try_info().unwrap().band_count, 2);
 
-    let mbuf = multi_diff.read(&geobox, &ReadOpts::default()).await.unwrap();
+    let mbuf = multi_diff
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .unwrap();
     assert_eq!(mbuf.bands(), 2);
     assert!((mbuf.band_to_f32(0).unwrap()[0] - (-10.0)).abs() < 1e-4);
     assert!((mbuf.band_to_f32(1).unwrap()[0] - 30.0).abs() < 1e-4);
@@ -339,8 +353,14 @@ async fn mosaic_diff_nodata_propagation_and_union_where() {
     ]));
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let windows = vec![
-        MosaicWindowSpec::new("2024-06-01T00:00:00Z/2024-06-30T23:59:59Z", Selection::First),
-        MosaicWindowSpec::new("2024-09-01T00:00:00Z/2024-09-30T23:59:59Z", Selection::First),
+        MosaicWindowSpec::new(
+            "2024-06-01T00:00:00Z/2024-06-30T23:59:59Z",
+            Selection::First,
+        ),
+        MosaicWindowSpec::new(
+            "2024-09-01T00:00:00Z/2024-09-30T23:59:59Z",
+            Selection::First,
+        ),
     ];
     let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::WGS84, 8, 8).unwrap();
 
@@ -406,7 +426,10 @@ async fn mosaic_diff_nodata_propagation_and_union_where() {
     .unwrap();
     assert_eq!(union_diff.footprint_mode(), EpochFootprintMode::Union);
 
-    let ubuf = union_diff.read(&geobox, &ReadOpts::default()).await.unwrap();
+    let ubuf = union_diff
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .unwrap();
     let uplane = ubuf.band_to_f32(0).unwrap();
     let ualpha = ubuf.mask().to_alpha_vec(ubuf.pixels());
     for y in 0..8 {
@@ -428,8 +451,14 @@ async fn mosaic_diff_error_handling_invalid_expr_windows_and_empty_catalog() {
     let store = MemoryByteStore::new();
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let empty_catalog = Arc::new(InMemoryCatalog::new(vec![]));
-    let w1 = MosaicWindowSpec::new("2024-06-01T00:00:00Z/2024-06-30T23:59:59Z", Selection::First);
-    let w2 = MosaicWindowSpec::new("2024-09-01T00:00:00Z/2024-09-30T23:59:59Z", Selection::First);
+    let w1 = MosaicWindowSpec::new(
+        "2024-06-01T00:00:00Z/2024-06-30T23:59:59Z",
+        Selection::First,
+    );
+    let w2 = MosaicWindowSpec::new(
+        "2024-09-01T00:00:00Z/2024-09-30T23:59:59Z",
+        Selection::First,
+    );
 
     // Too few windows (0 and 1)
     assert!(
@@ -665,7 +694,10 @@ async fn stac_multi_epoch_diff_ndvi_and_multi_output_expr() {
     assert_eq!(multi_expr.info().band_descriptions, vec!["b1", "b2"]);
     assert_eq!(multi_expr.try_info().unwrap().band_count, 2);
 
-    let mbuf = multi_expr.read(&geobox, &ReadOpts::default()).await.unwrap();
+    let mbuf = multi_expr
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .unwrap();
     assert_eq!(mbuf.bands(), 2);
     assert!((mbuf.band_to_f32(0).unwrap()[0] - (-10.0)).abs() < 1e-4);
     assert!((mbuf.band_to_f32(1).unwrap()[0] - 30.0).abs() < 1e-4);
@@ -805,7 +837,10 @@ async fn stac_multi_epoch_nodata_propagation_and_union_where() {
     .unwrap();
     assert_eq!(union_reader.footprint_mode(), EpochFootprintMode::Union);
 
-    let ubuf = union_reader.read(&geobox, &ReadOpts::default()).await.unwrap();
+    let ubuf = union_reader
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .unwrap();
     let uplane = ubuf.band_to_f32(0).unwrap();
     let ualpha = ubuf.mask().to_alpha_vec(ubuf.pixels());
     for y in 0..8 {
@@ -898,7 +933,11 @@ async fn stac_multi_epoch_error_handling_invalid_expr_and_epochs() {
     );
 
     // Invalid expression syntax, unknown asset, and out-of-range epoch index
-    for bad_expr in ["t2_red + * t1_red", "t2_missing - t1_missing", "t3_red - t1_red"] {
+    for bad_expr in [
+        "t2_red + * t1_red",
+        "t2_missing - t1_missing",
+        "t3_red - t1_red",
+    ] {
         let bad_opts = StacMultiEpochOpenOpts {
             expr_raw: Some(bad_expr),
             ..base_opts

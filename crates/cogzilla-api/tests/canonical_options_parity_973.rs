@@ -18,13 +18,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use cogzilla_api::api::parsing::parse_pixel_selection;
 use cogzilla_api::{Api, InMemoryCatalog, SceneEntry, TileEngine, wgs84_bbox_to_3857};
-use cogzilla_tiler::COLORMAP_CATALOG_NAMES;
-use cogzilla_tiler::Selection;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode, parse_catalog_name};
+use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64};
+use cogzilla_tiler::COLORMAP_CATALOG_NAMES;
 use cogzilla_tiler::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64,
-};
+use cogzilla_tiler::Selection;
 use cogzilla_tiler::plan::TilerOutputFormat;
 use http_body_util::{BodyExt, Empty};
 use hyper::header::CONTENT_TYPE;
@@ -192,9 +190,17 @@ fn canonical_resample_mode_roundtrip_aliases_case_whitespace_and_rejections() {
 
         // Case-insensitivity and whitespace trimming.
         let upper = expected_canonical.to_ascii_uppercase();
-        assert_eq!(upper.parse::<ResampleMode>().ok(), Some(mode), "uppercase '{upper}'");
+        assert_eq!(
+            upper.parse::<ResampleMode>().ok(),
+            Some(mode),
+            "uppercase '{upper}'"
+        );
         let padded = format!("  \t{expected_canonical}\n ");
-        assert_eq!(padded.parse::<ResampleMode>().ok(), Some(mode), "trimmed '{padded}'");
+        assert_eq!(
+            padded.parse::<ResampleMode>().ok(),
+            Some(mode),
+            "trimmed '{padded}'"
+        );
     }
 
     // Documented FromStr aliases.
@@ -215,7 +221,15 @@ fn canonical_resample_mode_roundtrip_aliases_case_whitespace_and_rejections() {
     }
 
     // Reject unknown and blank values cleanly.
-    for invalid in ["", "   ", "\t\n", "bogus", "bicubic", "nearest_neighbor", "mean"] {
+    for invalid in [
+        "",
+        "   ",
+        "\t\n",
+        "bogus",
+        "bicubic",
+        "nearest_neighbor",
+        "mean",
+    ] {
         assert!(
             invalid.parse::<ResampleMode>().is_err(),
             "expected ResampleMode::from_str to reject '{invalid}'"
@@ -260,7 +274,11 @@ fn canonical_colormap_name_roundtrip_aliases_case_whitespace_and_rejections() {
         ("grey", gray_catalog),
         ("grayscale", ColormapName::Grayscale),
     ] {
-        assert_eq!(name.parse::<ColormapName>().ok(), Some(expected), "name '{name}'");
+        assert_eq!(
+            name.parse::<ColormapName>().ok(),
+            Some(expected),
+            "name '{name}'"
+        );
         assert_eq!(
             format!("  {} \t", name.to_ascii_uppercase())
                 .parse::<ColormapName>()
@@ -280,7 +298,11 @@ fn canonical_colormap_name_roundtrip_aliases_case_whitespace_and_rejections() {
         ("GREY", gray_catalog),
         ("ndvi", ColormapName::Ndvi),
     ] {
-        assert_eq!(parse_catalog_name(name), Some(expected), "catalog name '{name}'");
+        assert_eq!(
+            parse_catalog_name(name),
+            Some(expected),
+            "catalog name '{name}'"
+        );
     }
     assert_eq!(parse_catalog_name(" grayscale"), None);
     assert_eq!(parse_catalog_name("viridis "), None);
@@ -298,10 +320,15 @@ fn canonical_colormap_name_roundtrip_aliases_case_whitespace_and_rejections() {
 fn canonical_output_format_and_tiler_output_format_roundtrip_and_rejections() {
     let all_output_formats: &[OutputFormat] = &[
         OutputFormat::Png,
-        OutputFormat::Webp { quality: Some(82.0) },
+        OutputFormat::Webp {
+            quality: Some(82.0),
+        },
         OutputFormat::Jpeg { quality: 85 },
         #[cfg(feature = "avif-encode")]
-        OutputFormat::Avif { quality: 65, speed: 8 },
+        OutputFormat::Avif {
+            quality: 65,
+            speed: 8,
+        },
         #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
         OutputFormat::jxl(None, true),
         OutputFormat::RawF32,
@@ -329,7 +356,9 @@ fn canonical_output_format_and_tiler_output_format_roundtrip_and_rejections() {
 
         let parsed = expected_canonical
             .parse::<OutputFormat>()
-            .unwrap_or_else(|e| panic!("OutputFormat::from_str('{expected_canonical}') failed: {e}"));
+            .unwrap_or_else(|e| {
+                panic!("OutputFormat::from_str('{expected_canonical}') failed: {e}")
+            });
         assert_eq!(parsed.as_str(), expected_canonical);
 
         let padded_upper = format!("  {} \n", expected_canonical.to_ascii_uppercase());
@@ -341,7 +370,10 @@ fn canonical_output_format_and_tiler_output_format_roundtrip_and_rejections() {
 
     // Documented OutputFormat alias.
     assert_eq!(
-        "  JPG ".parse::<OutputFormat>().map(OutputFormat::as_str).ok(),
+        "  JPG "
+            .parse::<OutputFormat>()
+            .map(OutputFormat::as_str)
+            .ok(),
         Some("jpeg")
     );
 
@@ -369,13 +401,17 @@ fn canonical_output_format_and_tiler_output_format_roundtrip_and_rejections() {
 
         let parsed = expected_canonical
             .parse::<TilerOutputFormat>()
-            .unwrap_or_else(|e| panic!("TilerOutputFormat::from_str('{expected_canonical}') failed: {e}"));
+            .unwrap_or_else(|e| {
+                panic!("TilerOutputFormat::from_str('{expected_canonical}') failed: {e}")
+            });
         assert_eq!(parsed.as_str(), expected_canonical);
 
         let padded_upper = format!("\t {}  ", expected_canonical.to_ascii_uppercase());
         let parsed_padded = padded_upper
             .parse::<TilerOutputFormat>()
-            .unwrap_or_else(|e| panic!("TilerOutputFormat::from_str('{padded_upper}') failed: {e}"));
+            .unwrap_or_else(|e| {
+                panic!("TilerOutputFormat::from_str('{padded_upper}') failed: {e}")
+            });
         assert_eq!(parsed_padded.as_str(), expected_canonical);
     }
 
@@ -477,8 +513,16 @@ fn canonical_selection_roundtrip_aliases_case_whitespace_and_rejections() {
         ("PERCENTILE_25", Selection::Percentile(25)),
         ("  P50  ", Selection::Median),
     ] {
-        assert_eq!(alias.parse::<Selection>().ok(), Some(expected), "alias '{alias}'");
-        assert_eq!(parse_pixel_selection(alias), Some(expected), "parse_pixel_selection '{alias}'");
+        assert_eq!(
+            alias.parse::<Selection>().ok(),
+            Some(expected),
+            "alias '{alias}'"
+        );
+        assert_eq!(
+            parse_pixel_selection(alias),
+            Some(expected),
+            "parse_pixel_selection '{alias}'"
+        );
     }
 
     // Reject unknown, blank, and out-of-range values cleanly.
@@ -524,9 +568,7 @@ async fn http_resampling_accepts_all_canonical_names_and_aliases_and_rejects_inv
     for &mode in ALL_RESAMPLE_MODES {
         let name = mode.as_str();
         for key in ["resampling", "resample", "reproject"] {
-            let uri = format!(
-                "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}={name}"
-            );
+            let uri = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}={name}");
             let (status, _) = get_status_and_ct(&api, &uri).await;
             assert_eq!(
                 status,
@@ -548,9 +590,7 @@ async fn http_resampling_accepts_all_canonical_names_and_aliases_and_rejects_inv
         ("resample", "+cubic+"),
         ("reproject", "%09nearest%09"),
     ] {
-        let uri = format!(
-            "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}={raw}"
-        );
+        let uri = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}={raw}");
         let (status, _) = get_status_and_ct(&api, &uri).await;
         assert_eq!(status, StatusCode::OK, "expected 200 for {key}={raw}");
     }
@@ -558,9 +598,7 @@ async fn http_resampling_accepts_all_canonical_names_and_aliases_and_rejects_inv
     // Reject unknown and blank values cleanly (no silent fallback to Nearest).
     for key in ["resampling", "resample", "reproject"] {
         for invalid in ["", "%20%20", "bogus", "bicubic"] {
-            let uri = format!(
-                "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}={invalid}"
-            );
+            let uri = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}={invalid}");
             let (status, _) = get_status_and_ct(&api, &uri).await;
             assert_client_error(status, &format!("{key}={invalid}"));
         }
@@ -575,9 +613,7 @@ async fn http_colormap_accepts_all_canonical_names_and_aliases_and_rejects_inval
 
     // Every single one of the 211 canonical catalog colormaps is accepted by HTTP query parsing.
     for &name in COLORMAP_CATALOG_NAMES {
-        let uri = format!(
-            "/cog/WebMercatorQuad/tilejson.json?url={url}&colormap_name={name}"
-        );
+        let uri = format!("/cog/WebMercatorQuad/tilejson.json?url={url}&colormap_name={name}");
         let (status, _) = get_status_and_ct(&api, &uri).await;
         assert_eq!(
             status,
@@ -609,9 +645,7 @@ async fn http_colormap_accepts_all_canonical_names_and_aliases_and_rejects_inval
             "+magma+",
             "%09terrain%09",
         ] {
-            let uri = format!(
-                "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}={raw}"
-            );
+            let uri = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}={raw}");
             let (status, _) = get_status_and_ct(&api, &uri).await;
             assert_eq!(status, StatusCode::OK, "expected 200 for {key}={raw}");
         }
@@ -620,9 +654,7 @@ async fn http_colormap_accepts_all_canonical_names_and_aliases_and_rejects_inval
     // Reject unknown and blank values cleanly.
     for key in ["colormap_name", "colormap"] {
         for invalid in ["", "%20%20", "not_a_colormap", "bogus"] {
-            let uri = format!(
-                "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}={invalid}"
-            );
+            let uri = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}={invalid}");
             let (status, _) = get_status_and_ct(&api, &uri).await;
             assert_client_error(status, &format!("{key}={invalid}"));
         }
@@ -663,9 +695,7 @@ async fn http_format_accepts_canonical_names_and_aliases_and_rejects_invalid() {
 
     for key in ["format", "f"] {
         for &(raw, expected_ct_prefix) in raster_cases {
-            let uri = format!(
-                "/cog/tiles/WebMercatorQuad/0/0/0?url={url}&{key}={raw}"
-            );
+            let uri = format!("/cog/tiles/WebMercatorQuad/0/0/0?url={url}&{key}={raw}");
             let (status, ct) = get_status_and_ct(&api, &uri).await;
             assert_eq!(status, StatusCode::OK, "expected 200 for {key}={raw}");
             assert!(
@@ -687,7 +717,11 @@ async fn http_format_accepts_canonical_names_and_aliases_and_rejects_invalid() {
         ] {
             let uri = format!("/cog/contours?url={url}&bidx=1&increment=25&{key}={raw}");
             let (status, ct) = get_status_and_ct(&api, &uri).await;
-            assert_eq!(status, StatusCode::OK, "expected 200 for contours {key}={raw}");
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "expected 200 for contours {key}={raw}"
+            );
             assert!(
                 ct.starts_with(expected_ct_prefix),
                 "expected Content-Type starting with '{expected_ct_prefix}' for contours {key}={raw}, got '{ct}'"
@@ -714,9 +748,7 @@ async fn http_format_accepts_canonical_names_and_aliases_and_rejects_invalid() {
         "%20WEBP%20",
         "%20GeoTIFF%20",
     ] {
-        let uri = format!(
-            "/cog/WebMercatorQuad/tilejson.json?url={url}&tile_format={raw}"
-        );
+        let uri = format!("/cog/WebMercatorQuad/tilejson.json?url={url}&tile_format={raw}");
         let (status, _) = get_status_and_ct(&api, &uri).await;
         assert_eq!(status, StatusCode::OK, "expected 200 for tile_format={raw}");
     }
@@ -724,26 +756,20 @@ async fn http_format_accepts_canonical_names_and_aliases_and_rejects_invalid() {
     // Reject unknown and blank values cleanly (no silent fallback to PNG).
     for key in ["format", "f"] {
         for invalid in ["", "%20%20", "gif", "bmp", "jp2", "bogus"] {
-            let uri = format!(
-                "/cog/tiles/WebMercatorQuad/0/0/0?url={url}&{key}={invalid}"
-            );
+            let uri = format!("/cog/tiles/WebMercatorQuad/0/0/0?url={url}&{key}={invalid}");
             let (status, _) = get_status_and_ct(&api, &uri).await;
             assert_client_error(status, &format!("{key}={invalid}"));
         }
     }
     for invalid in ["", "%20%20", "gif", "bmp", "bogus"] {
-        let uri = format!(
-            "/cog/WebMercatorQuad/tilejson.json?url={url}&tile_format={invalid}"
-        );
+        let uri = format!("/cog/WebMercatorQuad/tilejson.json?url={url}&tile_format={invalid}");
         let (status, _) = get_status_and_ct(&api, &uri).await;
         assert_client_error(status, &format!("tile_format={invalid}"));
     }
 
     // WMS GetCapabilities must not be broken by a blank/whitespace `format=%20` query param,
     // even while raster tile endpoints reject `format=` cleanly with 4xx above.
-    let wms_uri = format!(
-        "/cog/wms?SERVICE=WMS&REQUEST=GetCapabilities&url={url}&format=%20"
-    );
+    let wms_uri = format!("/cog/wms?SERVICE=WMS&REQUEST=GetCapabilities&url={url}&format=%20");
     let (wms_status, wms_ct) = get_status_and_ct(&api, &wms_uri).await;
     assert_eq!(
         wms_status,
@@ -770,9 +796,8 @@ async fn http_pixel_selection_accepts_all_canonical_names_and_aliases_and_reject
         } else {
             ""
         };
-        let uri = format!(
-            "/mosaic/parity/WebMercatorQuad/tilejson.json?pixel_selection={name}{extra}"
-        );
+        let uri =
+            format!("/mosaic/parity/WebMercatorQuad/tilejson.json?pixel_selection={name}{extra}");
         let (status, _) = get_status_and_ct(&api, &uri).await;
         assert_eq!(
             status,
@@ -805,9 +830,8 @@ async fn http_pixel_selection_accepts_all_canonical_names_and_aliases_and_reject
         ("+std+", ""),
         ("%09median%09", ""),
     ] {
-        let uri = format!(
-            "/mosaic/parity/WebMercatorQuad/tilejson.json?pixel_selection={raw}{extra}"
-        );
+        let uri =
+            format!("/mosaic/parity/WebMercatorQuad/tilejson.json?pixel_selection={raw}{extra}");
         let (status, _) = get_status_and_ct(&api, &uri).await;
         assert_eq!(
             status,
@@ -818,9 +842,7 @@ async fn http_pixel_selection_accepts_all_canonical_names_and_aliases_and_reject
 
     // Verify end-to-end mosaic tile rendering also accepts canonical + padded values.
     for raw in ["first", "mean", "median", "std", "%20MEAN%20", "p50"] {
-        let uri = format!(
-            "/mosaic/parity/tiles/WebMercatorQuad/0/0/0.png?pixel_selection={raw}"
-        );
+        let uri = format!("/mosaic/parity/tiles/WebMercatorQuad/0/0/0.png?pixel_selection={raw}");
         let (status, _) = get_status_and_ct(&api, &uri).await;
         assert_eq!(
             status,
@@ -854,7 +876,11 @@ async fn http_pixel_selection_accepts_all_canonical_names_and_aliases_and_reject
     let mean_api = Api::new(mean_engine);
 
     let decode_finite_f32s = |body: &Bytes| -> Vec<f32> {
-        assert_eq!(body.len() % 4, 0, "raw f32 tile length must be a multiple of 4");
+        assert_eq!(
+            body.len() % 4,
+            0,
+            "raw f32 tile length must be a multiple of 4"
+        );
         body.chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -873,9 +899,14 @@ async fn http_pixel_selection_accepts_all_canonical_names_and_aliases_and_reject
         String::from_utf8_lossy(&first_body)
     );
     let first_vals = decode_finite_f32s(&first_body);
-    assert!(!first_vals.is_empty(), "expected non-empty pixels for first");
     assert!(
-        first_vals.iter().all(|&v| (v - 10.0).abs() < 1e-3 || (v - 30.0).abs() < 1e-3),
+        !first_vals.is_empty(),
+        "expected non-empty pixels for first"
+    );
+    assert!(
+        first_vals
+            .iter()
+            .all(|&v| (v - 10.0).abs() < 1e-3 || (v - 30.0).abs() < 1e-3),
         "expected Selection::First to pick a single scene (10 or 30), got {:?}",
         &first_vals[..first_vals.len().min(8)]
     );
@@ -892,7 +923,10 @@ async fn http_pixel_selection_accepts_all_canonical_names_and_aliases_and_reject
         String::from_utf8_lossy(&mean_body)
     );
     let mean_vals = decode_finite_f32s(&mean_body);
-    assert!(!mean_vals.is_empty(), "expected non-empty pixels for padded MEAN");
+    assert!(
+        !mean_vals.is_empty(),
+        "expected non-empty pixels for padded MEAN"
+    );
     assert!(
         mean_vals.iter().all(|&v| (v - 20.0).abs() < 1e-3),
         "expected padded pixel_selection=%20MEAN%20 to average 10 and 30 to 20.0, got {:?}",
@@ -901,9 +935,7 @@ async fn http_pixel_selection_accepts_all_canonical_names_and_aliases_and_reject
 
     // Percent-encoded/padded temporal override `pixel_selection_a` is accepted and invalid values rejected.
     for raw in ["%20MEAN%20", "+std+", "%09p25%09"] {
-        let uri = format!(
-            "/mosaic/parity/WebMercatorQuad/tilejson.json?pixel_selection_a={raw}"
-        );
+        let uri = format!("/mosaic/parity/WebMercatorQuad/tilejson.json?pixel_selection_a={raw}");
         let (status, _) = get_status_and_ct(&api, &uri).await;
         assert_eq!(
             status,
@@ -912,9 +944,8 @@ async fn http_pixel_selection_accepts_all_canonical_names_and_aliases_and_reject
         );
     }
     for invalid in ["", "%20%20", "bogus"] {
-        let uri = format!(
-            "/mosaic/parity/WebMercatorQuad/tilejson.json?pixel_selection_a={invalid}"
-        );
+        let uri =
+            format!("/mosaic/parity/WebMercatorQuad/tilejson.json?pixel_selection_a={invalid}");
         let (status, _) = get_status_and_ct(&api, &uri).await;
         assert_client_error(status, &format!("pixel_selection_a={invalid}"));
     }
@@ -931,9 +962,8 @@ async fn http_pixel_selection_accepts_all_canonical_names_and_aliases_and_reject
         "percentile_0",
         "percentile_100",
     ] {
-        let uri = format!(
-            "/mosaic/parity/tiles/WebMercatorQuad/0/0/0.png?pixel_selection={invalid}"
-        );
+        let uri =
+            format!("/mosaic/parity/tiles/WebMercatorQuad/0/0/0.png?pixel_selection={invalid}");
         let (status, _) = get_status_and_ct(&api, &uri).await;
         assert_client_error(status, &format!("pixel_selection={invalid}"));
     }
@@ -984,9 +1014,8 @@ async fn http_canonical_option_names_table_parity_973() {
             "resampling" => {
                 assert_eq!(spec.canonical, "resampling");
                 for key in [spec.canonical, "resample"] {
-                    let uri = format!(
-                        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}=bilinear"
-                    );
+                    let uri =
+                        format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}=bilinear");
                     let (status, _) = get_status_and_ct(&api, &uri).await;
                     assert_eq!(status, StatusCode::OK, "HTTP resampling key '{key}' failed");
                 }
@@ -1006,9 +1035,8 @@ async fn http_canonical_option_names_table_parity_973() {
             "colormap" => {
                 assert_eq!(spec.canonical, "colormap_name");
                 for key in [spec.canonical, "colormap"] {
-                    let uri = format!(
-                        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}=viridis"
-                    );
+                    let uri =
+                        format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&{key}=viridis");
                     let (status, _) = get_status_and_ct(&api, &uri).await;
                     assert_eq!(status, StatusCode::OK, "HTTP colormap key '{key}' failed");
                 }

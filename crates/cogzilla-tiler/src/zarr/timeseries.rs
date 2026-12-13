@@ -11,15 +11,15 @@ use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+#[cfg(any(test, feature = "zonal"))]
+use crate::PolygonMask;
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
 #[cfg(any(feature = "zonal", test))]
 use cogzilla_zarr::SelectedVariable;
 use cogzilla_zarr::{
-    ArrangedDims, ArrayMeta, TemporalChunkPlan, TimeseriesTzSlab, ZarrCaps,
-    ZarrError, ZarrGeo, ZarrStore, stream_timeseries_chunks_with_probe,
+    ArrangedDims, ArrayMeta, TemporalChunkPlan, TimeseriesTzSlab, ZarrCaps, ZarrError, ZarrGeo,
+    ZarrStore, stream_timeseries_chunks_with_probe,
 };
-#[cfg(any(test, feature = "zonal"))]
-use crate::PolygonMask;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::{CellWeight, GeomKind, StatsOptions, StreamingZonalAcc, streaming_stats_json};
 use futures_util::StreamExt;
@@ -197,10 +197,9 @@ pub(crate) fn prepare_mask_slots_into_lease(
     ])
     .ok_or_else(|| {
         if let Some(budget) = working_mem {
-            TilerError::Work(budget.reject_too_large_at(
-                cogzilla_rt::WorkingMemorySite::NativeZonal,
-                u64::MAX,
-            ))
+            TilerError::Work(
+                budget.reject_too_large_at(cogzilla_rt::WorkingMemorySite::NativeZonal, u64::MAX),
+            )
         } else {
             TilerError::BadRequest("zone chunk pixel buffer size overflow".into())
         }
@@ -210,12 +209,17 @@ pub(crate) fn prepare_mask_slots_into_lease(
             .checked_add(zone.retained_bytes())
             .and_then(|b| b.checked_add(retained_pixels_bytes))
             .ok_or_else(|| {
-                TilerError::Work(budget.reject_too_large_at(
-                    cogzilla_rt::WorkingMemorySite::NativeZonal,
-                    u64::MAX,
-                ))
+                TilerError::Work(
+                    budget
+                        .reject_too_large_at(cogzilla_rt::WorkingMemorySite::NativeZonal, u64::MAX),
+                )
             })?;
-        crate::work::resize_lease(budget, req_lease, cogzilla_rt::WorkingMemorySite::NativeZonal, peak_bytes)?;
+        crate::work::resize_lease(
+            budget,
+            req_lease,
+            cogzilla_rt::WorkingMemorySite::NativeZonal,
+            peak_bytes,
+        )?;
     }
     let geom_kind = zone.geom_kind();
     let total_poly_area_px = zone.total_poly_area_px();
@@ -374,7 +378,7 @@ pub(crate) fn open_timeseries_slab_stream(
         &caps,
         crate::work::current_cancel_probe(),
     )
-        .map_err(zarr_err_to_tiler_err)
+    .map_err(zarr_err_to_tiler_err)
 }
 
 pub(crate) async fn consume_timeseries_slabs(
@@ -580,11 +584,7 @@ pub async fn timeseries_over_zones(
 /// Format a finite `f64` as JSON number or `null` when non-finite.
 #[inline]
 pub fn f64_to_json(v: f64) -> Value {
-    if v.is_finite() {
-        json!(v)
-    } else {
-        Value::Null
-    }
+    if v.is_finite() { json!(v) } else { Value::Null }
 }
 
 /// Return `true` when `val` is a GeoJSON Point/MultiPoint (or Feature/FeatureCollection of
@@ -601,19 +601,20 @@ pub fn is_points_geojson(val: &Value) -> bool {
                 .and_then(Value::as_str),
             Some("Point" | "MultiPoint")
         ),
-        Some("FeatureCollection") => val
-            .get("features")
-            .and_then(Value::as_array)
-            .is_some_and(|feats| {
-                !feats.is_empty()
-                    && feats.iter().all(|f| {
-                        let g = f.get("geometry").unwrap_or(f);
-                        matches!(
-                            g.get("type").and_then(Value::as_str),
-                            Some("Point" | "MultiPoint")
-                        )
-                    })
-            }),
+        Some("FeatureCollection") => {
+            val.get("features")
+                .and_then(Value::as_array)
+                .is_some_and(|feats| {
+                    !feats.is_empty()
+                        && feats.iter().all(|f| {
+                            let g = f.get("geometry").unwrap_or(f);
+                            matches!(
+                                g.get("type").and_then(Value::as_str),
+                                Some("Point" | "MultiPoint")
+                            )
+                        })
+                })
+        }
         _ => false,
     }
 }
@@ -730,17 +731,18 @@ impl PreparedPointTimeseries {
     ) -> f64 {
         let tw = self.proj.tile_w as i64;
         let th = self.proj.tile_h as i64;
-        self.proj.eval_stencil_f64(col_f, row_f, self.mode, |gx, gy| {
-            let tx = (gx / tw) as u32;
-            let ty = (gy / th) as u32;
-            let Some(&slot) = self.chunk_to_slot.get(&(tx, ty)) else {
-                return f64::NAN;
-            };
-            let Some(bytes) = slab.chunks[slot].as_deref() else {
-                return f64::NAN;
-            };
-            plan.decode_sample(bytes, lz, (gy % th) as usize, (gx % tw) as usize)
-        })
+        self.proj
+            .eval_stencil_f64(col_f, row_f, self.mode, |gx, gy| {
+                let tx = (gx / tw) as u32;
+                let ty = (gy / th) as u32;
+                let Some(&slot) = self.chunk_to_slot.get(&(tx, ty)) else {
+                    return f64::NAN;
+                };
+                let Some(bytes) = slab.chunks[slot].as_deref() else {
+                    return f64::NAN;
+                };
+                plan.decode_sample(bytes, lz, (gy % th) as usize, (gx % tw) as usize)
+            })
     }
 
     /// Evaluate the single planned point as a JSON value (`number` or `null`).

@@ -8,7 +8,9 @@ fn binary_content_type_includes_npy_mvt_and_images() {
     assert!(is_binary_content_type("application/x-npy"));
     assert!(is_binary_content_type("application/x-npy; charset=binary"));
     assert!(is_binary_content_type("application/vnd.mapbox-vector-tile"));
-    assert!(is_binary_content_type("application/vnd.mapbox-vector-tile; charset=binary"));
+    assert!(is_binary_content_type(
+        "application/vnd.mapbox-vector-tile; charset=binary"
+    ));
     assert!(is_binary_content_type("application/x-protobuf"));
     assert!(is_binary_content_type("image/png"));
     assert!(is_binary_content_type("image/webp"));
@@ -149,7 +151,10 @@ async fn hot_tile_survives_churn_and_concurrent_herd_stays_bounded() {
     let cache = Arc::new(TileCache::new(cap));
     cache.insert("hot".into(), Bytes::from(vec![9u8; 160]), "image/png");
     for round in 0..40 {
-        assert!(cache.get("hot").is_some(), "hot tile evicted at round {round}");
+        assert!(
+            cache.get("hot").is_some(),
+            "hot tile evicted at round {round}"
+        );
         cache.insert(
             format!("cold_{round}"),
             Bytes::from(vec![1u8; 160]),
@@ -168,7 +173,11 @@ async fn hot_tile_survives_churn_and_concurrent_herd_stays_bounded() {
         tasks.push(tokio::spawn(async move {
             for i in 0..64usize {
                 let key = format!("k_{}_{}", t, i);
-                c.insert(key.clone(), Bytes::from(vec![(i & 0xff) as u8; 200]), "image/png");
+                c.insert(
+                    key.clone(),
+                    Bytes::from(vec![(i & 0xff) as u8; 200]),
+                    "image/png",
+                );
                 let _ = c.get(&format!("k_{}_{}", t, i.saturating_sub(1)));
             }
         }));
@@ -178,7 +187,11 @@ async fn hot_tile_survives_churn_and_concurrent_herd_stays_bounded() {
     }
     let mut exact = 0usize;
     herd.ready.for_each(|_, e| exact += e.byte_len);
-    assert_eq!(herd.current_bytes(), exact, "byte accounting drifted under concurrent herd");
+    assert_eq!(
+        herd.current_bytes(),
+        exact,
+        "byte accounting drifted under concurrent herd"
+    );
     assert!(
         herd.current_bytes() <= herd_cap,
         "current_bytes {} exceeded cap {}",
@@ -218,7 +231,10 @@ async fn singleflight_and_warm_hit_preserve_leader_response_headers() {
         assert_eq!(tile.content_type, "image/png");
         assert!(tile.etag.is_some());
         assert!(!tile.has_failed_assets());
-        assert_eq!(tile.extra_headers.as_ref(), expected_headers.headers.as_slice());
+        assert_eq!(
+            tile.extra_headers.as_ref(),
+            expected_headers.headers.as_slice()
+        );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(cache.coalesced.load(Ordering::Relaxed), 7);
@@ -232,7 +248,10 @@ async fn singleflight_and_warm_hit_preserve_leader_response_headers() {
         .unwrap();
     assert_eq!(warm.bytes.as_ref(), b"PNG_TILE");
     assert!(warm.etag.is_some());
-    assert_eq!(warm.extra_headers.as_ref(), expected_headers.headers.as_slice());
+    assert_eq!(
+        warm.extra_headers.as_ref(),
+        expected_headers.headers.as_slice()
+    );
     assert_eq!(cache.hits.load(Ordering::Relaxed), 1);
 }
 
@@ -305,7 +324,10 @@ async fn failed_assets_tile_coalesces_singleflight_but_is_not_cached() {
         assert_eq!(tile.bytes.as_ref(), b"HOLED_PNG");
         assert!(tile.has_failed_assets());
         assert!(tile.etag.is_none(), "partial tile must not carry an ETag");
-        assert_eq!(tile.extra_headers.as_ref(), partial_headers.headers.as_slice());
+        assert_eq!(
+            tile.extra_headers.as_ref(),
+            partial_headers.headers.as_slice()
+        );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(cache.coalesced.load(Ordering::Relaxed), 7);
@@ -341,7 +363,10 @@ async fn failed_assets_tile_coalesces_singleflight_but_is_not_cached() {
         .await
         .unwrap();
     assert_eq!(warm.bytes.as_ref(), b"COMPLETE_PNG");
-    assert_eq!(warm.extra_headers.as_ref(), complete_headers.headers.as_slice());
+    assert_eq!(
+        warm.extra_headers.as_ref(),
+        complete_headers.headers.as_slice()
+    );
     assert_eq!(cache.hits.load(Ordering::Relaxed), 1);
 }
 
@@ -373,8 +398,7 @@ async fn evict_uris_keeps_unrelated_cog_tiles_and_evicts_matching_1224() {
     let cache = TileCache::new(64 * 1024);
     let key_a_raw = "/cog/tiles/WebMercatorQuad/0/0/0.png?url=http://origin-a/a.tif";
     let key_a_enc = "/cog/tiles/WebMercatorQuad/1/0/0.png?url=http%3A%2F%2Forigin-a%2Fa.tif";
-    let key_a_dem =
-        "/cog/tiles/WebMercatorQuad/1/0/1.png?url=http://origin-b/b.tif&dem_url=http://origin-a/a.tif";
+    let key_a_dem = "/cog/tiles/WebMercatorQuad/1/0/1.png?url=http://origin-b/b.tif&dem_url=http://origin-a/a.tif";
     let key_b = "/cog/tiles/WebMercatorQuad/0/0/0.png?url=http%3A%2F%2Forigin-b%2Fb.tif";
     let key_mosaic = "/mosaicjson/tiles/WebMercatorQuad/0/0/0.png?url=http://origin-b/m.json";
 
@@ -455,14 +479,22 @@ fn tile_key_affected_by_uris_decodes_plus_percent_utf8_and_malformed() {
 async fn dependency_validation_only_applies_to_the_entry_it_checked() {
     let uri = "https://origin.test/a.tif";
     let key = "/collections/first/tiles/0/0/0.png";
-    let sources = |source_id| Some(vec![CogSourceVersion { uri: uri.into(), source_id }]);
+    let sources = |source_id| {
+        Some(vec![CogSourceVersion {
+            uri: uri.into(),
+            source_id,
+        }])
+    };
     let always_fresh: &SourceValidator<'_> = &|_| Box::pin(async { true });
 
     for old_is_fresh in [true, false] {
         let cache = TileCache::new(64 * 1024);
-        cache.get_or_render_with_sources(key.into(), always_fresh, || async {
-            Ok((Bytes::from_static(b"old"), "image/png", sources(1)))
-        }).await.unwrap();
+        cache
+            .get_or_render_with_sources(key.into(), always_fresh, || async {
+                Ok((Bytes::from_static(b"old"), "image/png", sources(1)))
+            })
+            .await
+            .unwrap();
 
         let started = Notify::new();
         let release = Notify::new();
@@ -492,9 +524,12 @@ async fn dependency_validation_only_applies_to_the_entry_it_checked() {
         }
 
         cache.evict_uris(&[uri]);
-        cache.get_or_render_with_sources(key.into(), always_fresh, || async {
-            Ok((Bytes::from_static(b"new"), "image/png", sources(2)))
-        }).await.unwrap();
+        cache
+            .get_or_render_with_sources(key.into(), always_fresh, || async {
+                Ok((Bytes::from_static(b"new"), "image/png", sources(2)))
+            })
+            .await
+            .unwrap();
 
         release.notify_one();
         assert_eq!(&request.await.unwrap().bytes[..], b"new");
@@ -508,7 +543,12 @@ async fn invalidated_source_render_cannot_replace_new_ready_tile() {
     let uri = "https://origin.test/a.tif";
     let key = "/collections/first/tiles/0/0/0.png";
     let validate: &SourceValidator<'_> = &|_| Box::pin(async { true });
-    let sources = |source_id| Some(vec![CogSourceVersion { uri: uri.into(), source_id }]);
+    let sources = |source_id| {
+        Some(vec![CogSourceVersion {
+            uri: uri.into(),
+            source_id,
+        }])
+    };
     let started = Notify::new();
     let release = Notify::new();
     let old = cache.get_or_render_with_sources(key.into(), validate, || async {
@@ -523,16 +563,22 @@ async fn invalidated_source_render_cannot_replace_new_ready_tile() {
     }
 
     cache.evict_uris(&[uri]);
-    let new = cache.get_or_render_with_sources(key.into(), validate, || async {
-        Ok((Bytes::from_static(b"new"), "image/png", sources(2)))
-    }).await.unwrap();
+    let new = cache
+        .get_or_render_with_sources(key.into(), validate, || async {
+            Ok((Bytes::from_static(b"new"), "image/png", sources(2)))
+        })
+        .await
+        .unwrap();
     assert_eq!(&new.bytes[..], b"new");
     release.notify_one();
     let _ = old.await.unwrap();
 
-    let ready = cache.get_or_render_with_sources(key.into(), validate, || async {
-        panic!("the new render should still be cached")
-    }).await.unwrap();
+    let ready = cache
+        .get_or_render_with_sources(key.into(), validate, || async {
+            panic!("the new render should still be cached")
+        })
+        .await
+        .unwrap();
     assert_eq!(&ready.bytes[..], b"new");
 }
 
@@ -540,13 +586,15 @@ async fn invalidated_source_render_cannot_replace_new_ready_tile() {
 async fn source_checked_render_without_a_complete_trace_is_not_retained() {
     let cache = TileCache::new(64 * 1024);
     let key = "/collections/first/tiles/0/0/0.png";
-    let validate: &SourceValidator<'_> = &|_| Box::pin(async {
-        panic!("an incomplete trace must never become a ready entry")
-    });
+    let validate: &SourceValidator<'_> =
+        &|_| Box::pin(async { panic!("an incomplete trace must never become a ready entry") });
     for (bytes, sources) in [(b"one", None), (b"two", Some(Vec::new()))] {
-        let tile = cache.get_or_render_with_sources(key.into(), validate, || async {
-            Ok((Bytes::from_static(bytes), "image/png", sources))
-        }).await.unwrap();
+        let tile = cache
+            .get_or_render_with_sources(key.into(), validate, || async {
+                Ok((Bytes::from_static(bytes), "image/png", sources))
+            })
+            .await
+            .unwrap();
         assert_eq!(&tile.bytes[..], bytes);
     }
     assert_eq!(cache.current_bytes(), 0);
@@ -740,16 +788,21 @@ async fn maybe_cached_false_coalesces_concurrent_renders_without_retaining_ready
 
 #[tokio::test]
 async fn cached_tile_render_releases_working_memory_budget_1759() {
-    let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(
-        64 * 1024 * 1024,
-    ));
+    let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(64 * 1024 * 1024));
     let cache = TileCache::new(4 * 1024 * 1024);
     let budget_c = Arc::clone(&budget);
     let tile = cache
-        .get_or_render("/cog/tiles/0/0/0.npy?url=mem://test.tif".to_string(), || async move {
-            let _lease = budget_c.try_acquire(16 * 1024 * 1024)?;
-            Ok((Bytes::from(vec![42u8; 64 * 1024]), "application/x-npy", None))
-        })
+        .get_or_render(
+            "/cog/tiles/0/0/0.npy?url=mem://test.tif".to_string(),
+            || async move {
+                let _lease = budget_c.try_acquire(16 * 1024 * 1024)?;
+                Ok((
+                    Bytes::from(vec![42u8; 64 * 1024]),
+                    "application/x-npy",
+                    None,
+                ))
+            },
+        )
         .await
         .expect("cached tile render succeeds");
     assert_eq!(tile.bytes.len(), 64 * 1024);
@@ -777,6 +830,9 @@ async fn cooperative_owner_cancellation_allows_subscriber_takeover() {
     }));
     assert!(subscriber.as_mut().now_or_never().is_none());
     release.send(()).unwrap();
-    assert!(matches!(owner.await, Err(TilerError::Work(cogzilla_tiler::WorkError::Cancelled))));
+    assert!(matches!(
+        owner.await,
+        Err(TilerError::Work(cogzilla_tiler::WorkError::Cancelled))
+    ));
     assert_eq!(subscriber.await.unwrap().bytes, "replacement");
 }

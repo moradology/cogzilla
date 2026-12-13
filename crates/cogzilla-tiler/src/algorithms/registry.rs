@@ -7,26 +7,50 @@ use super::{
     DEFAULT_AZIMUTH_DEG, DEFAULT_BLEND_INTENSITY, DEFAULT_CAST_SHADOWS, DEFAULT_CONTOUR_INCREMENT,
     DEFAULT_CONTOUR_MAXZ, DEFAULT_CONTOUR_MINZ, DEFAULT_CONTOUR_THICKNESS, DEFAULT_DEM_BUFFER,
     DEFAULT_DEM_NORMALIZE, DEFAULT_DIRECTIONS, DEFAULT_HORIZON_RADIUS, DEFAULT_LUPTON_Q,
-    DEFAULT_LUPTON_STRETCH, DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL, DEFAULT_PENUMBRA_DEG,
-    DEFAULT_SHADED_RELIEF_MAXZ, DEFAULT_SHADED_RELIEF_MINZ, DEFAULT_SHADOW_RADIUS,
-    DEFAULT_SHADOWS_ALTITUDE_DEG, DEFAULT_SPECKLE_LOOKS, DEFAULT_SPECKLE_TO_DB,
-    DEFAULT_SPECKLE_WINDOW, DEFAULT_TERRAINRGB_BASEVAL, DEFAULT_TERRAINRGB_INTERVAL,
-    DEFAULT_TITILER_AZIMUTH_DEG, DEFAULT_TPI_RADIUS, DEFAULT_Z_FACTOR, OutputDtype, ParamDef,
-    ParamDefault, ParamKind,
+    DEFAULT_LUPTON_STRETCH, DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL,
+    DEFAULT_PENUMBRA_DEG, DEFAULT_SHADED_RELIEF_MAXZ, DEFAULT_SHADED_RELIEF_MINZ,
+    DEFAULT_SHADOW_RADIUS, DEFAULT_SHADOWS_ALTITUDE_DEG, DEFAULT_SPECKLE_LOOKS,
+    DEFAULT_SPECKLE_TO_DB, DEFAULT_SPECKLE_WINDOW, DEFAULT_TERRAINRGB_BASEVAL,
+    DEFAULT_TERRAINRGB_INTERVAL, DEFAULT_TITILER_AZIMUTH_DEG, DEFAULT_TPI_RADIUS, DEFAULT_Z_FACTOR,
+    OutputDtype, ParamDef, ParamDefault, ParamKind,
 };
 
-const P_AZIMUTH: ParamDef = ParamDef::int("azimuth", "Azimuth", DEFAULT_TITILER_AZIMUTH_DEG, 0.0, 360.0);
-const P_ALTITUDE: ParamDef = ParamDef::float("angle_altitude", "Angle Altitude", DEFAULT_ALTITUDE_DEG, -90.0, 90.0);
+const P_AZIMUTH: ParamDef = ParamDef::int(
+    "azimuth",
+    "Azimuth",
+    DEFAULT_TITILER_AZIMUTH_DEG,
+    0.0,
+    360.0,
+);
+const P_ALTITUDE: ParamDef = ParamDef::float(
+    "angle_altitude",
+    "Angle Altitude",
+    DEFAULT_ALTITUDE_DEG,
+    -90.0,
+    90.0,
+);
 const P_BUFFER: ParamDef = ParamDef::int("buffer", "Buffer", DEFAULT_DEM_BUFFER as i64, 0.0, 99.0);
 const P_BUFFER_EDGE: ParamDef = P_BUFFER.desc("Buffer size for edge effects");
-const P_Z: ParamDef = ParamDef::float("z_exaggeration", "Z Exaggeration", DEFAULT_Z_FACTOR, 1e-6, 1_000_000.0);
+const P_Z: ParamDef = ParamDef::float(
+    "z_exaggeration",
+    "Z Exaggeration",
+    DEFAULT_Z_FACTOR,
+    1e-6,
+    1_000_000.0,
+);
 const P_RADIUS_HORIZON: ParamDef =
     ParamDef::int("radius", "Radius", DEFAULT_HORIZON_RADIUS as i64, 8.0, 64.0)
         .desc("Horizon search radius in output pixels (8..=64)");
-const P_DIRECTIONS: ParamDef =
-    ParamDef::int("directions", "Directions", DEFAULT_DIRECTIONS as i64, 4.0, 32.0)
-        .desc("Number of evenly spaced horizon azimuths (4..=32)");
-const P_NODATA_HEIGHT: ParamDef = ParamDef::opt_float("nodata_height", "Nodata Height", -99_999.0, 99_999.0);
+const P_DIRECTIONS: ParamDef = ParamDef::int(
+    "directions",
+    "Directions",
+    DEFAULT_DIRECTIONS as i64,
+    4.0,
+    32.0,
+)
+.desc("Number of evenly spaced horizon azimuths (4..=32)");
+const P_NODATA_HEIGHT: ParamDef =
+    ParamDef::opt_float("nodata_height", "Nodata Height", -99_999.0, 99_999.0);
 
 const SPECKLE_PARAMS: &[ParamDef] = &[
     ParamDef::new(
@@ -38,8 +62,14 @@ const SPECKLE_PARAMS: &[ParamDef] = &[
         15.0,
     )
     .desc("Odd local window width in pixels (3..=15)."),
-    ParamDef::float("looks", "Number of Looks", DEFAULT_SPECKLE_LOOKS, 0.25, 256.0)
-        .desc("Equivalent number of looks (ENL) >= 0.25."),
+    ParamDef::float(
+        "looks",
+        "Number of Looks",
+        DEFAULT_SPECKLE_LOOKS,
+        0.25,
+        256.0,
+    )
+    .desc("Equivalent number of looks (ENL) >= 0.25."),
     ParamDef::bool_param("to_db", "Convert to dB", DEFAULT_SPECKLE_TO_DB)
         .desc("Apply 10*log10 decibel conversion after filtering in linear power."),
 ];
@@ -47,8 +77,14 @@ const SPECKLE_PARAMS: &[ParamDef] = &[
 const HILLSHADE_PARAMS: &[ParamDef] = &[P_AZIMUTH, P_ALTITUDE, P_BUFFER, P_Z];
 
 const MULTIDIRECTIONAL_HILLSHADE_PARAMS: &[ParamDef] = &[
-    ParamDef::float("altitude", "Altitude", DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, 0.0, 90.0)
-        .desc("Solar elevation angle in degrees [0, 90]."),
+    ParamDef::float(
+        "altitude",
+        "Altitude",
+        DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG,
+        0.0,
+        90.0,
+    )
+    .desc("Solar elevation angle in degrees [0, 90]."),
     P_BUFFER,
     P_Z,
 ];
@@ -76,9 +112,15 @@ const SHADED_RELIEF_PARAMS: &[ParamDef] = &[
         .desc("Solar angular diameter in degrees for soft shadow penumbra (0 = hard, 0.53 = solar disk)."),
 ];
 
-const P_GLYPH_UNITS: ParamDef =
-    ParamDef::new("units", "Units", ParamKind::StringEnum(&["m/s", "kt"]), ParamDefault::Str("m/s"), 0.0, 0.0)
-        .desc("Units of the (U, V) components: m/s (converted at 1.943844 kt per m/s) or kt.");
+const P_GLYPH_UNITS: ParamDef = ParamDef::new(
+    "units",
+    "Units",
+    ParamKind::StringEnum(&["m/s", "kt"]),
+    ParamDefault::Str("m/s"),
+    0.0,
+    0.0,
+)
+.desc("Units of the (U, V) components: m/s (converted at 1.943844 kt per m/s) or kt.");
 const P_GLYPH_SPACING: ParamDef = ParamDef::int(
     "spacing",
     "Spacing",
@@ -90,19 +132,35 @@ const P_GLYPH_SPACING: ParamDef = ParamDef::int(
 const P_GLYPH_UV_FRAME: ParamDef =
     ParamDef::new("uv_frame", "UV Frame", ParamKind::StringEnum(&["auto", "earth", "grid"]), ParamDefault::Str("auto"), 0.0, 0.0)
         .desc("Frame of (U, V): auto (grid on projected CRSes), earth, or grid. Overrides the uv_frame query parameter.");
-const P_GLYPH_LINE_WIDTH: ParamDef =
-    ParamDef::float("line_width", "Line Width", cogzilla_kernel::DEFAULT_GLYPH_LINE_WIDTH as f64, 0.5, 6.0)
-        .desc("Stroke width in output pixels.");
+const P_GLYPH_LINE_WIDTH: ParamDef = ParamDef::float(
+    "line_width",
+    "Line Width",
+    cogzilla_kernel::DEFAULT_GLYPH_LINE_WIDTH as f64,
+    0.5,
+    6.0,
+)
+.desc("Stroke width in output pixels.");
 
-const WIND_BARBS_PARAMS: &[ParamDef] = &[P_GLYPH_UNITS, P_GLYPH_SPACING, P_GLYPH_UV_FRAME, P_GLYPH_LINE_WIDTH];
+const WIND_BARBS_PARAMS: &[ParamDef] = &[
+    P_GLYPH_UNITS,
+    P_GLYPH_SPACING,
+    P_GLYPH_UV_FRAME,
+    P_GLYPH_LINE_WIDTH,
+];
 
 const QUIVER_PARAMS: &[ParamDef] = &[
     P_GLYPH_UNITS,
     P_GLYPH_SPACING,
     P_GLYPH_UV_FRAME,
     P_GLYPH_LINE_WIDTH,
-    ParamDef::float("scale", "Scale", cogzilla_kernel::DEFAULT_QUIVER_SCALE as f64, 0.1, 1000.0)
-        .desc("Speed, in units, drawn one lattice spacing long (arrows are capped at 0.95 spacing)."),
+    ParamDef::float(
+        "scale",
+        "Scale",
+        cogzilla_kernel::DEFAULT_QUIVER_SCALE as f64,
+        0.1,
+        1000.0,
+    )
+    .desc("Speed, in units, drawn one lattice spacing long (arrows are capped at 0.95 spacing)."),
 ];
 
 const SLOPE_ASPECT_PARAMS: &[ParamDef] = &[P_BUFFER_EDGE, P_Z];
@@ -110,15 +168,24 @@ const SLOPE_ASPECT_PARAMS: &[ParamDef] = &[P_BUFFER_EDGE, P_Z];
 const CURVATURE_KINDS: &[&str] = &["mean", "profile", "planform", "tangential", "gaussian"];
 const CURVATURE_PARAMS: &[ParamDef] = &[
     P_BUFFER_EDGE,
-    ParamDef::new("kind", "Kind", ParamKind::Enum(CURVATURE_KINDS), ParamDefault::Str("mean"), 0.0, 0.0)
-        .desc("Curvature measure: mean, profile, planform, tangential, or gaussian"),
+    ParamDef::new(
+        "kind",
+        "Kind",
+        ParamKind::Enum(CURVATURE_KINDS),
+        ParamDefault::Str("mean"),
+        0.0,
+        0.0,
+    )
+    .desc("Curvature measure: mean, profile, planform, tangential, or gaussian"),
     P_Z,
 ];
 
-const NORMALIZE_DEM_PARAMS: &[ParamDef] = &[
-    ParamDef::bool_param("normalize", "Normalize by Pixel Size", DEFAULT_DEM_NORMALIZE)
-        .desc("Divide output by ground pixel spacing (dx) for zoom-invariant dimensionless relief"),
-];
+const NORMALIZE_DEM_PARAMS: &[ParamDef] = &[ParamDef::bool_param(
+    "normalize",
+    "Normalize by Pixel Size",
+    DEFAULT_DEM_NORMALIZE,
+)
+.desc("Divide output by ground pixel spacing (dx) for zoom-invariant dimensionless relief")];
 
 const TPI_PARAMS: &[ParamDef] = &[
     ParamDef::int("radius", "Radius", DEFAULT_TPI_RADIUS as i64, 1.0, 32.0)
@@ -133,29 +200,70 @@ const SVF_PARAMS: &[ParamDef] = &[P_RADIUS_HORIZON, P_DIRECTIONS, P_Z];
 
 const OPENNESS_KINDS: &[&str] = &["positive", "negative"];
 const OPENNESS_PARAMS: &[ParamDef] = &[
-    ParamDef::new("kind", "Kind", ParamKind::Enum(OPENNESS_KINDS), ParamDefault::Str("positive"), 0.0, 0.0)
-        .desc("Topographic openness variant: positive (zenith) or negative (nadir)"),
+    ParamDef::new(
+        "kind",
+        "Kind",
+        ParamKind::Enum(OPENNESS_KINDS),
+        ParamDefault::Str("positive"),
+        0.0,
+        0.0,
+    )
+    .desc("Topographic openness variant: positive (zenith) or negative (nadir)"),
     P_RADIUS_HORIZON,
     P_DIRECTIONS,
     P_Z,
 ];
 
 const SHADOWS_PARAMS: &[ParamDef] = &[
-    ParamDef::float("azimuth", "Solar Azimuth (deg)", DEFAULT_AZIMUTH_DEG, 0.0, 360.0)
-        .desc("Compass solar azimuth in degrees clockwise from North (0=N, 90=E, 180=S, 270=W, 315=NW)"),
-    ParamDef::float("altitude", "Solar Altitude (deg)", DEFAULT_SHADOWS_ALTITUDE_DEG, 0.0, 90.0)
-        .desc("Solar elevation angle above horizon in degrees [0, 90]"),
+    ParamDef::float(
+        "azimuth",
+        "Solar Azimuth (deg)",
+        DEFAULT_AZIMUTH_DEG,
+        0.0,
+        360.0,
+    )
+    .desc(
+        "Compass solar azimuth in degrees clockwise from North (0=N, 90=E, 180=S, 270=W, 315=NW)",
+    ),
+    ParamDef::float(
+        "altitude",
+        "Solar Altitude (deg)",
+        DEFAULT_SHADOWS_ALTITUDE_DEG,
+        0.0,
+        90.0,
+    )
+    .desc("Solar elevation angle above horizon in degrees [0, 90]"),
     ParamDef::int("radius", "Radius", DEFAULT_HORIZON_RADIUS as i64, 8.0, 64.0)
         .desc("Ray-march search radius in output pixels (8..=64)"),
     P_Z,
-    ParamDef::float("penumbra_deg", "Solar Penumbra (deg)", DEFAULT_PENUMBRA_DEG, 0.0, 10.0)
-        .desc("Solar angular diameter in degrees for soft penumbra (0 = crisp edge, 0.53 = solar disk)"),
+    ParamDef::float(
+        "penumbra_deg",
+        "Solar Penumbra (deg)",
+        DEFAULT_PENUMBRA_DEG,
+        0.0,
+        10.0,
+    )
+    .desc(
+        "Solar angular diameter in degrees for soft penumbra (0 = crisp edge, 0.53 = solar disk)",
+    ),
 ];
 
 const TERRARIUM_PARAMS: &[ParamDef] = &[P_NODATA_HEIGHT];
 const TERRAINRGB_PARAMS: &[ParamDef] = &[
-    ParamDef::float("interval", "Interval", DEFAULT_TERRAINRGB_INTERVAL, 0.0, 1.0),
-    ParamDef::float("baseval", "Baseval", DEFAULT_TERRAINRGB_BASEVAL, -99_999.0, 99_999.0),
+    ParamDef::float(
+        "interval",
+        "Interval",
+        DEFAULT_TERRAINRGB_INTERVAL,
+        0.0,
+        1.0,
+    ),
+    ParamDef::float(
+        "baseval",
+        "Baseval",
+        DEFAULT_TERRAINRGB_BASEVAL,
+        -99_999.0,
+        99_999.0,
+    ),
     P_NODATA_HEIGHT,
 ];
 
@@ -168,16 +276,43 @@ const CONTOURS_PARAMS: &[ParamDef] = &[
         0.0,
         999.0,
     ),
-    ParamDef::int("thickness", "Thickness", DEFAULT_CONTOUR_THICKNESS as i64, 0.0, 10.0),
-    ParamDef::int("minz", "Minz", DEFAULT_CONTOUR_MINZ as i64, -99_999.0, 99_999.0),
-    ParamDef::int("maxz", "Maxz", DEFAULT_CONTOUR_MAXZ as i64, -99_999.0, 99_999.0),
+    ParamDef::int(
+        "thickness",
+        "Thickness",
+        DEFAULT_CONTOUR_THICKNESS as i64,
+        0.0,
+        10.0,
+    ),
+    ParamDef::int(
+        "minz",
+        "Minz",
+        DEFAULT_CONTOUR_MINZ as i64,
+        -99_999.0,
+        99_999.0,
+    ),
+    ParamDef::int(
+        "maxz",
+        "Maxz",
+        DEFAULT_CONTOUR_MAXZ as i64,
+        -99_999.0,
+        99_999.0,
+    ),
 ];
 
 const LUPTON_PARAMS: &[ParamDef] = &[
-    ParamDef::float("q", "Q", DEFAULT_LUPTON_Q, 0.01, 1_000.0).desc("Non-linearity softening parameter"),
-    ParamDef::float("stretch", "Stretch", DEFAULT_LUPTON_STRETCH, 1e-4, 1e6).desc("Linear normalization scale"),
-    ParamDef::new("minimum", "Minimum", ParamKind::FloatOrFloat3, ParamDefault::Float(0.0), -1e6, 1e6)
-        .desc("Per-channel or scalar black-level pedestal"),
+    ParamDef::float("q", "Q", DEFAULT_LUPTON_Q, 0.01, 1_000.0)
+        .desc("Non-linearity softening parameter"),
+    ParamDef::float("stretch", "Stretch", DEFAULT_LUPTON_STRETCH, 1e-4, 1e6)
+        .desc("Linear normalization scale"),
+    ParamDef::new(
+        "minimum",
+        "Minimum",
+        ParamKind::FloatOrFloat3,
+        ParamDefault::Float(0.0),
+        -1e6,
+        1e6,
+    )
+    .desc("Per-channel or scalar black-level pedestal"),
 ];
 
 const PANSHARPEN_PARAMS: &[ParamDef] = &[
@@ -190,11 +325,20 @@ const PANSHARPEN_PARAMS: &[ParamDef] = &[
         0.0,
     )
     .desc("Pansharpening intensity-injection method"),
-    ParamDef::new("weights", "Weights", ParamKind::FloatList, ParamDefault::Null, -10.0, 10.0)
-        .desc("Optional per-MS-band pseudo-pan weights [w_r, w_g, w_b[, w_nir]]"),
-    ParamDef::opt_float("ratio", "Ratio", 1.0, 32.0)
-        .desc("Optional MS-to-PAN GSD ratio for HPM low-pass filtering (auto-inferred when omitted)"),
-    ParamDef::opt_float("sigma", "Sigma", 0.25, 16.0).desc("Optional Gaussian low-pass sigma in PAN pixels for HPM"),
+    ParamDef::new(
+        "weights",
+        "Weights",
+        ParamKind::FloatList,
+        ParamDefault::Null,
+        -10.0,
+        10.0,
+    )
+    .desc("Optional per-MS-band pseudo-pan weights [w_r, w_g, w_b[, w_nir]]"),
+    ParamDef::opt_float("ratio", "Ratio", 1.0, 32.0).desc(
+        "Optional MS-to-PAN GSD ratio for HPM low-pass filtering (auto-inferred when omitted)",
+    ),
+    ParamDef::opt_float("sigma", "Sigma", 0.25, 16.0)
+        .desc("Optional Gaussian low-pass sigma in PAN pixels for HPM"),
 ];
 
 use AlgorithmId as Id;
@@ -290,14 +434,46 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
 
 /// Canonical list of advertised algorithm names, derived from [`ALGORITHMS`].
 pub const SUPPORTED_ALGORITHMS: &[&str] = &[
-    ALGORITHMS[0].name, ALGORITHMS[1].name, ALGORITHMS[2].name, ALGORITHMS[3].name, ALGORITHMS[4].name,
-    ALGORITHMS[5].name, ALGORITHMS[6].name, ALGORITHMS[7].name, ALGORITHMS[8].name, ALGORITHMS[9].name,
-    ALGORITHMS[10].name, ALGORITHMS[11].name, ALGORITHMS[12].name, ALGORITHMS[13].name, ALGORITHMS[14].name,
-    ALGORITHMS[15].name, ALGORITHMS[16].name, ALGORITHMS[17].name, ALGORITHMS[18].name, ALGORITHMS[19].name,
-    ALGORITHMS[20].name, ALGORITHMS[21].name, ALGORITHMS[22].name, ALGORITHMS[23].name, ALGORITHMS[24].name,
-    ALGORITHMS[25].name, ALGORITHMS[26].name, ALGORITHMS[27].name, ALGORITHMS[28].name, ALGORITHMS[29].name,
-    ALGORITHMS[30].name, ALGORITHMS[31].name, ALGORITHMS[32].name, ALGORITHMS[33].name, ALGORITHMS[34].name,
-    ALGORITHMS[35].name, ALGORITHMS[36].name, ALGORITHMS[37].name, ALGORITHMS[38].name, ALGORITHMS[39].name,
+    ALGORITHMS[0].name,
+    ALGORITHMS[1].name,
+    ALGORITHMS[2].name,
+    ALGORITHMS[3].name,
+    ALGORITHMS[4].name,
+    ALGORITHMS[5].name,
+    ALGORITHMS[6].name,
+    ALGORITHMS[7].name,
+    ALGORITHMS[8].name,
+    ALGORITHMS[9].name,
+    ALGORITHMS[10].name,
+    ALGORITHMS[11].name,
+    ALGORITHMS[12].name,
+    ALGORITHMS[13].name,
+    ALGORITHMS[14].name,
+    ALGORITHMS[15].name,
+    ALGORITHMS[16].name,
+    ALGORITHMS[17].name,
+    ALGORITHMS[18].name,
+    ALGORITHMS[19].name,
+    ALGORITHMS[20].name,
+    ALGORITHMS[21].name,
+    ALGORITHMS[22].name,
+    ALGORITHMS[23].name,
+    ALGORITHMS[24].name,
+    ALGORITHMS[25].name,
+    ALGORITHMS[26].name,
+    ALGORITHMS[27].name,
+    ALGORITHMS[28].name,
+    ALGORITHMS[29].name,
+    ALGORITHMS[30].name,
+    ALGORITHMS[31].name,
+    ALGORITHMS[32].name,
+    ALGORITHMS[33].name,
+    ALGORITHMS[34].name,
+    ALGORITHMS[35].name,
+    ALGORITHMS[36].name,
+    ALGORITHMS[37].name,
+    ALGORITHMS[38].name,
+    ALGORITHMS[39].name,
     ALGORITHMS[40].name,
 ];
 

@@ -81,9 +81,9 @@ pub mod vocab;
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
 pub use georef::{GcpFit, GcpPoly, GeoKeys, RpcCoeffs, fit_gcps, is_geographic_epsg};
 pub use mercator::{
-    MAX_TILE_ZOOM, ORIGIN_SHIFT, XyzTile, TileCoord, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, lonlat_deg_to_mercator,
-    lonlat_deg_to_mercator_checked, mercator_cos_lat, mercator_to_lonlat_deg,
-    mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
+    MAX_TILE_ZOOM, ORIGIN_SHIFT, TileCoord, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, XyzTile,
+    lonlat_deg_to_mercator, lonlat_deg_to_mercator_checked, mercator_cos_lat,
+    mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
 };
 
 /// Nearest source cell for a full-precision pixel-center coordinate, with ties going to the
@@ -162,10 +162,7 @@ pub fn exact_i64_from_f64(v: f64) -> Option<i64> {
 /// Rejects `NaN`, infinities, negative values, fractional values, and `2^64`.
 #[inline]
 pub fn exact_u64_from_f64(v: f64) -> Option<u64> {
-    if v.is_finite()
-        && v.fract() == 0.0
-        && (0.0..18_446_744_073_709_551_616.0).contains(&v)
-    {
+    if v.is_finite() && v.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&v) {
         Some(v as u64)
     } else {
         None

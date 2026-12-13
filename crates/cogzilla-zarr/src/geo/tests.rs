@@ -11,20 +11,29 @@ fn geo_crs() -> ZarrCrs {
 
 #[test]
 fn global_bbox_edges_seams_and_descending_bounds() {
-    let grid = |xs: &[f64]| derive_regular_geo(geo_crs(), "x".into(), xs, "y".into(), &[0., 1., 3.]).unwrap();
+    let grid = |xs: &[f64]| {
+        derive_regular_geo(geo_crs(), "x".into(), xs, "y".into(), &[0., 1., 3.]).unwrap()
+    };
     let g = grid(&[-135., -45., 45., 135.]);
     let bbox = |west, east| g.covering_pixel_bounds_for_crs_bbox(west, -0.5, east, 4.);
     assert_eq!(bbox(90., 180.), Some([3, 0, 4, 3]));
     assert_eq!(bbox(-180., 180.), Some([0, 0, 4, 3]));
     assert_eq!(bbox(170., -170.), Some([0, 0, 4, 3]));
-    assert_eq!(grid(&[315., 225., 135., 45.]).wgs84_bounds(), [-180., -0.5, 180., 4.]);
+    assert_eq!(
+        grid(&[315., 225., 135., 45.]).wgs84_bounds(),
+        [-180., -0.5, 180., 4.]
+    );
 }
 
 #[test]
 fn accumulated_f64_axis_drift_requires_rectilinear_lookup() {
     let mut xs = vec![0., 1.];
     xs.extend((1..=32768).map(|i| 1.0 + f64::from(i) * (1.0 + 2f64.powi(-14))));
-    let crs = ZarrCrs { model: CrsModel::WEB_MERCATOR, epsg: Some(3857), description: "EPSG:3857".into() };
+    let crs = ZarrCrs {
+        model: CrsModel::WEB_MERCATOR,
+        epsg: Some(3857),
+        description: "EPSG:3857".into(),
+    };
     let geo = derive_regular_geo(crs, "x".into(), &xs, "y".into(), &[0., 1.]).unwrap();
     assert!(!geo.is_regular());
     assert_eq!(geo.pixel_to_crs(32769.5, 0.5).0, 32771.);
@@ -35,10 +44,34 @@ async fn declared_cf_bounds_control_extent_and_pixel_lookup() {
     use serde_json::json;
     let store = crate::fixture::ZarrFixtureBuilder::v3()
         .consolidated(true)
-        .array_meta("band", &[2, 2], &[2, 2], "uint8", &["y", "x"], json!(0), json!({}))
-        .array_meta("x", &[2], &[2], "uint8", &["x"], json!(0), json!({"bounds":"x_bounds"}))
+        .array_meta(
+            "band",
+            &[2, 2],
+            &[2, 2],
+            "uint8",
+            &["y", "x"],
+            json!(0),
+            json!({}),
+        )
+        .array_meta(
+            "x",
+            &[2],
+            &[2],
+            "uint8",
+            &["x"],
+            json!(0),
+            json!({"bounds":"x_bounds"}),
+        )
         .array_meta("y", &[2], &[2], "uint8", &["y"], json!(0), json!({}))
-        .array_meta("x_bounds", &[2, 2], &[1, 2], "uint8", &["x", "nv"], json!(0), json!({}))
+        .array_meta(
+            "x_bounds",
+            &[2, 2],
+            &[1, 2],
+            "uint8",
+            &["x", "nv"],
+            json!(0),
+            json!({}),
+        )
         .chunk("x", &[0], vec![1, 4])
         .chunk("y", &[0], vec![0, 1])
         .chunk("x_bounds", &[0, 0], vec![0, 2])
@@ -46,7 +79,9 @@ async fn declared_cf_bounds_control_extent_and_pixel_lookup() {
         .build_memory();
     let hierarchy = crate::ZarrHierarchy::open(&store).await.unwrap();
     let group = hierarchy.group(None).unwrap();
-    let geo = resolve_geo(&store, &group, group.array("band").unwrap()).await.unwrap();
+    let geo = resolve_geo(&store, &group, group.array("band").unwrap())
+        .await
+        .unwrap();
     assert_eq!(geo.bounds, [0., -0.5, 6., 1.5]);
     assert_eq!(geo.crs_to_pixel(2.25, 0.).unwrap().0.floor(), 1.);
     for (pixel, x) in [(0., 0.), (0.5, 1.), (1., 2.), (1.5, 4.), (2., 6.)] {
@@ -59,18 +94,56 @@ async fn coordinate_masking_and_exact_integer_selection() {
     use serde_json::json;
     let store = crate::fixture::ZarrFixtureBuilder::v3()
         .consolidated(true)
-        .array_meta("half", &[1], &[1], "float16", &["t"], json!(0), json!({"missing_value":0.1}))
-        .array_meta("packed", &[1], &[1], "uint8", &["t"], json!(0), json!({"valid_range":[0,10],"scale_factor":2}))
-        .array_meta("time", &[2], &[2], "int64", &["t"], json!(0), json!({"missing_value":99}))
+        .array_meta(
+            "half",
+            &[1],
+            &[1],
+            "float16",
+            &["t"],
+            json!(0),
+            json!({"missing_value":0.1}),
+        )
+        .array_meta(
+            "packed",
+            &[1],
+            &[1],
+            "uint8",
+            &["t"],
+            json!(0),
+            json!({"valid_range":[0,10],"scale_factor":2}),
+        )
+        .array_meta(
+            "time",
+            &[2],
+            &[2],
+            "int64",
+            &["t"],
+            json!(0),
+            json!({"missing_value":99}),
+        )
         .chunk("half", &[0], 0x2e66u16.to_le_bytes().to_vec())
         .chunk("packed", &[0], vec![11])
-        .chunk("time", &[0], [7i64, 99].into_iter().flat_map(i64::to_le_bytes).collect::<Vec<_>>())
+        .chunk(
+            "time",
+            &[0],
+            [7i64, 99]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
         .build_memory();
     let h = crate::ZarrHierarchy::open(&store).await.unwrap();
     for name in ["half", "packed"] {
-        assert!(read_coord_1d(&store, name, h.array(name).unwrap()).await.unwrap()[0].is_nan());
+        assert!(
+            read_coord_1d(&store, name, h.array(name).unwrap())
+                .await
+                .unwrap()[0]
+                .is_nan()
+        );
     }
-    let axis = read_coord_1d_values(&store, "time", h.array("time").unwrap()).await.unwrap();
+    let axis = read_coord_1d_values(&store, "time", h.array("time").unwrap())
+        .await
+        .unwrap();
     let select = |label: &str| {
         let spec = crate::parse_sel_params(&[format!("t={label}")]).unwrap();
         crate::resolve_sel_indices_values(&spec[0], &axis, None)
@@ -166,7 +239,9 @@ fn lon_0_360_normalizes_global_and_regional() {
 
     // RotatedPole CORDEX/ICON-EU with rlon in [331.75..398.25] wraps cleanly to [-28.25..38.25]
     let rot_crs = ZarrCrs {
-        model: cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::RotatedPole(cogzilla_proj::RotatedPole::new(39.25, -162.0, 0.0))),
+        model: cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::RotatedPole(
+            cogzilla_proj::RotatedPole::new(39.25, -162.0, 0.0),
+        )),
         epsg: None,
         description: "CF:rotated_latitude_longitude".into(),
     };
@@ -198,14 +273,78 @@ fn float32_regular_coords_tolerate_f32_ulp_but_refuse_irregular() {
 async fn allows_non_spatial_2d_aux_coords_and_discovers_2d_curvilinear_pairs() {
     let store = crate::fixture::ZarrFixtureBuilder::v3()
         .consolidated(true)
-        .array_meta("latitude", &[2], &[2], "float64", &["latitude"], serde_json::json!("NaN"), serde_json::json!({"axis": "Y"}))
-        .array_meta("longitude", &[2], &[2], "float64", &["longitude"], serde_json::json!("NaN"), serde_json::json!({"axis": "X"}))
-        .array_meta("valid_time", &[2, 2], &[2, 2], "int64", &["init_time", "lead_time"], serde_json::json!(0), serde_json::json!({"standard_name": "time"}))
-        .array_meta("curv_lat", &[2, 2], &[2, 2], "float64", &["latitude", "longitude"], serde_json::json!("NaN"), serde_json::json!({"standard_name": "latitude"}))
-        .array_meta("curv_lon", &[2, 2], &[2, 2], "float64", &["latitude", "longitude"], serde_json::json!("NaN"), serde_json::json!({"standard_name": "longitude"}))
-        .array_meta("temp", &[2, 2, 2, 2], &[1, 1, 2, 2], "float32", &["init_time", "lead_time", "latitude", "longitude"], serde_json::json!("NaN"), serde_json::json!({"coordinates": "valid_time"}))
-        .array_meta("incomplete_curv", &[2, 2], &[2, 2], "float32", &["latitude", "longitude"], serde_json::json!("NaN"), serde_json::json!({"coordinates": "curv_lat"}))
-        .array_meta("curv_var", &[2, 2], &[2, 2], "float32", &["latitude", "longitude"], serde_json::json!("NaN"), serde_json::json!({"coordinates": "curv_lat curv_lon"}))
+        .array_meta(
+            "latitude",
+            &[2],
+            &[2],
+            "float64",
+            &["latitude"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"axis": "Y"}),
+        )
+        .array_meta(
+            "longitude",
+            &[2],
+            &[2],
+            "float64",
+            &["longitude"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"axis": "X"}),
+        )
+        .array_meta(
+            "valid_time",
+            &[2, 2],
+            &[2, 2],
+            "int64",
+            &["init_time", "lead_time"],
+            serde_json::json!(0),
+            serde_json::json!({"standard_name": "time"}),
+        )
+        .array_meta(
+            "curv_lat",
+            &[2, 2],
+            &[2, 2],
+            "float64",
+            &["latitude", "longitude"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"standard_name": "latitude"}),
+        )
+        .array_meta(
+            "curv_lon",
+            &[2, 2],
+            &[2, 2],
+            "float64",
+            &["latitude", "longitude"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"standard_name": "longitude"}),
+        )
+        .array_meta(
+            "temp",
+            &[2, 2, 2, 2],
+            &[1, 1, 2, 2],
+            "float32",
+            &["init_time", "lead_time", "latitude", "longitude"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"coordinates": "valid_time"}),
+        )
+        .array_meta(
+            "incomplete_curv",
+            &[2, 2],
+            &[2, 2],
+            "float32",
+            &["latitude", "longitude"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"coordinates": "curv_lat"}),
+        )
+        .array_meta(
+            "curv_var",
+            &[2, 2],
+            &[2, 2],
+            "float32",
+            &["latitude", "longitude"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"coordinates": "curv_lat curv_lon"}),
+        )
         .build_memory();
     let h = crate::ZarrHierarchy::open(&store).await.unwrap();
     let g = h.group(None).unwrap();
@@ -253,7 +392,10 @@ fn rectilinear_gaussian_ascending_and_descending_round_trips_under_1e4_px() {
         let (sx, sy) = g.pixel_to_crs(col, row);
         let (ic, ir) = g.crs_to_pixel_unwrapped(sx, sy).unwrap();
         let err = (ic - col).hypot(ir - row);
-        assert!(err < 1e-4, "rectilinear desc error {err:.2e} px at ({col}, {row})");
+        assert!(
+            err < 1e-4,
+            "rectilinear desc error {err:.2e} px at ({col}, {row})"
+        );
     }
 
     // Ascending Gaussian latitudes
@@ -265,13 +407,19 @@ fn rectilinear_gaussian_ascending_and_descending_round_trips_under_1e4_px() {
         let (sx, sy) = ga.pixel_to_crs(col, row);
         let (ic, ir) = ga.crs_to_pixel_unwrapped(sx, sy).unwrap();
         let err = (ic - col).hypot(ir - row);
-        assert!(err < 1e-4, "rectilinear asc error {err:.2e} px at ({col}, {row})");
+        assert!(
+            err < 1e-4,
+            "rectilinear asc error {err:.2e} px at ({col}, {row})"
+        );
     }
 
     // Out of bounds maps outside [0..w, 0..h]
     let (oc, or) = ga.crs_to_pixel(-10.0, 0.0).unwrap();
     assert!(oc < 0.0 || oc >= w as f64 || or < 0.0 || or >= h as f64);
-    assert!(ga.crs_to_pixel(175.0, 90.0).is_some_and(|(_, r)| r < 0.0 || r >= h as f64));
+    assert!(
+        ga.crs_to_pixel(175.0, 90.0)
+            .is_some_and(|(_, r)| r < 0.0 || r >= h as f64)
+    );
 }
 
 #[tokio::test]
@@ -279,9 +427,33 @@ async fn curvilinear_cap_enforced_before_chunk_fetch_and_transposed_2d_coords() 
     // Transposed [x=3, y=2] 2D coords while data array is [y=2, x=3]
     let mut store = crate::fixture::ZarrFixtureBuilder::v3()
         .consolidated(true)
-        .array_meta("lon2d", &[3, 2], &[3, 2], "float64", &["x", "y"], serde_json::json!("NaN"), serde_json::json!({"standard_name": "longitude"}))
-        .array_meta("lat2d", &[3, 2], &[3, 2], "float64", &["x", "y"], serde_json::json!("NaN"), serde_json::json!({"standard_name": "latitude"}))
-        .array_meta("sst", &[2, 3], &[2, 3], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"coordinates": "lat2d lon2d"}))
+        .array_meta(
+            "lon2d",
+            &[3, 2],
+            &[3, 2],
+            "float64",
+            &["x", "y"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"standard_name": "longitude"}),
+        )
+        .array_meta(
+            "lat2d",
+            &[3, 2],
+            &[3, 2],
+            "float64",
+            &["x", "y"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"standard_name": "latitude"}),
+        )
+        .array_meta(
+            "sst",
+            &[2, 3],
+            &[2, 3],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"coordinates": "lat2d lon2d"}),
+        )
         .build_memory();
     let h = crate::ZarrHierarchy::open(&store).await.unwrap();
     let g = h.group(None).unwrap();
@@ -294,8 +466,20 @@ async fn curvilinear_cap_enforced_before_chunk_fetch_and_transposed_2d_coords() 
         max_curvilinear_coord_bytes: 16,
         ..ZarrCaps::default()
     };
-    let err = resolve_geo_with_caps(&store, &g, meta, &tiny_caps).await.unwrap_err();
-    assert!(matches!(err, ZarrError::CapExceeded { kind: "curvilinear coordinate bytes", computed: 96, cap: 16 }), "{err:?}");
+    let err = resolve_geo_with_caps(&store, &g, meta, &tiny_caps)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ZarrError::CapExceeded {
+                kind: "curvilinear coordinate bytes",
+                computed: 96,
+                cap: 16
+            }
+        ),
+        "{err:?}"
+    );
 
     // Now write transposed [x=3, y=2] chunks in row-major C order: (x0,y0),(x0,y1),(x1,y0),...
     let lon_vals = [10.0f64, 10.2, 11.0, 11.2, 12.0, 12.2];
@@ -340,7 +524,13 @@ async fn coord_1d_rejects_hostile_shape_and_chunk_count_before_allocating() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ZarrError::CapExceeded { kind: "1D coordinate bytes", .. }),
+        matches!(
+            err,
+            ZarrError::CapExceeded {
+                kind: "1D coordinate bytes",
+                ..
+            }
+        ),
         "expected CapExceeded for huge 1D coordinate shape, got {err:?}"
     );
     assert_eq!(store.get_count(), 0);
@@ -360,7 +550,13 @@ async fn coord_1d_rejects_hostile_shape_and_chunk_count_before_allocating() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ZarrError::CapExceeded { kind: "1D coordinate chunks", .. }),
+        matches!(
+            err,
+            ZarrError::CapExceeded {
+                kind: "1D coordinate chunks",
+                ..
+            }
+        ),
         "expected CapExceeded for huge 1D chunk count, got {err:?}"
     );
     assert_eq!(store.get_count(), 0);
@@ -380,7 +576,13 @@ async fn coord_1d_rejects_hostile_shape_and_chunk_count_before_allocating() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ZarrError::CapExceeded { kind: "1D coordinate bytes", .. }),
+        matches!(
+            err,
+            ZarrError::CapExceeded {
+                kind: "1D coordinate bytes",
+                ..
+            }
+        ),
         "expected CapExceeded for huge 1D string shape, got {err:?}"
     );
     assert_eq!(store.get_count(), 0);
@@ -389,12 +591,10 @@ async fn coord_1d_rejects_hostile_shape_and_chunk_count_before_allocating() {
 #[tokio::test]
 async fn coord_1d_and_2d_apply_cf_scale_factor_and_add_offset_issue_1248() {
     let mut store = crate::MemoryStore::new();
-    let i16_bytes = |vals: &[i16]| -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    };
-    let f64_bytes = |vals: &[f64]| -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    };
+    let i16_bytes =
+        |vals: &[i16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let f64_bytes =
+        |vals: &[f64]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
 
     // 1. Scale-only int16 [0, 2, 4] with scale_factor=0.4 (Zarr v3 with storage fill_value=0).
     // Storage fill_value=0 in Zarr v3 must NOT mask coordinate value 0.
@@ -462,7 +662,11 @@ async fn coord_1d_and_2d_apply_cf_scale_factor_and_add_offset_issue_1248() {
     assert_eq!(got[0], 100.0);
     assert_eq!(got[1], 101.0);
     assert_eq!(got[2], 102.0);
-    assert!(got[3].is_nan(), "fill value must remain NaN, got {}", got[3]);
+    assert!(
+        got[3].is_nan(),
+        "fill value must remain NaN, got {}",
+        got[3]
+    );
 
     // 4. Float64 NaN stays NaN even with non-zero add_offset / scale_factor.
     let nan_meta = ArrayMeta::from_v3_value(&serde_json::json!({
@@ -507,9 +711,21 @@ async fn coord_1d_and_2d_apply_cf_scale_factor_and_add_offset_issue_1248() {
         .unwrap();
     assert_eq!((w, h), (2, 2));
     assert_eq!(vals[0], 1000.0);
-    assert!((vals[1] - 1000.8).abs() < 1e-12, "expected f64 1000.8, got {}", vals[1]);
-    assert!((vals[2] - 1001.6).abs() < 1e-12, "expected f64 1001.6, got {}", vals[2]);
-    assert!(vals[3].is_nan(), "2D fill value must remain NaN, got {}", vals[3]);
+    assert!(
+        (vals[1] - 1000.8).abs() < 1e-12,
+        "expected f64 1000.8, got {}",
+        vals[1]
+    );
+    assert!(
+        (vals[2] - 1001.6).abs() < 1e-12,
+        "expected f64 1001.6, got {}",
+        vals[2]
+    );
+    assert!(
+        vals[3].is_nan(),
+        "2D fill value must remain NaN, got {}",
+        vals[3]
+    );
 }
 
 #[test]
@@ -530,13 +746,19 @@ fn rectilinear_cf_bounds_reject_large_coordinate_gap() {
         .unwrap()
         .with_bounds("x", &[base, base + 0.1, base + 0.9, base + 1.0])
         .unwrap_err();
-    assert!(matches!(err, ZarrError::IrregularGrid { index: 1, .. }), "unexpected err: {err:?}");
+    assert!(
+        matches!(err, ZarrError::IrregularGrid { index: 1, .. }),
+        "unexpected err: {err:?}"
+    );
 
     // Genuine ULP-level rounding noise at 1e9 with 0.1-wide cells is still accepted.
     let ok = RectilinearAxis::from_centers("x", &[base + 0.05, base + 0.15])
         .unwrap()
         .with_bounds("x", &[base, base + 0.1, base + 0.1 + 5e-7, base + 0.2]);
-    assert!(ok.is_ok(), "expected ULP-level rounding noise to pass: {ok:?}");
+    assert!(
+        ok.is_ok(),
+        "expected ULP-level rounding noise to pass: {ok:?}"
+    );
 
     // Float32 bounds sharing an edge differing by 1 f32 ULP are accepted while real gaps fail.
     let edge_f32 = 0.0001_f32;
@@ -548,14 +770,20 @@ fn rectilinear_cf_bounds_reject_large_coordinate_gap() {
             &[0.0, edge_f32 as f64, next_f32 as f64, 0.0002],
             SampleType::Float32,
         );
-    assert!(ok_f32.is_ok(), "expected 1-ULP f32 bounds noise to pass: {ok_f32:?}");
+    assert!(
+        ok_f32.is_ok(),
+        "expected 1-ULP f32 bounds noise to pass: {ok_f32:?}"
+    );
 
     // Float16 bounds sharing an edge at zero differing by 1 f16 subnormal ULP are accepted.
     let sub_f16 = half::f16::from_bits(1).to_f64();
     let ok_f16 = RectilinearAxis::from_centers("x", &[-0.0005, 0.0005])
         .unwrap()
         .with_bounds_with_dtype("x", &[-0.001, 0.0, sub_f16, 0.001], SampleType::Float16);
-    assert!(ok_f16.is_ok(), "expected 1-ULP f16 subnormal bounds noise to pass: {ok_f16:?}");
+    assert!(
+        ok_f16.is_ok(),
+        "expected 1-ULP f16 subnormal bounds noise to pass: {ok_f16:?}"
+    );
 }
 
 #[tokio::test]
@@ -564,13 +792,17 @@ async fn spatial_convention_transform_skips_1d_coordinate_reads() {
 
     struct FailOnReadStore(AtomicUsize);
     impl crate::ZarrStore for FailOnReadStore {
-        fn get<'a>(&'a self, key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
             self.0.fetch_add(1, Ordering::Relaxed);
             let k = key.to_string();
             Box::pin(async move {
                 Err(ZarrError::Io {
                     key: k,
-                    message: "should not fetch coordinate arrays when spatial:transform is present".into(),
+                    message: "should not fetch coordinate arrays when spatial:transform is present"
+                        .into(),
                 })
             })
         }
@@ -607,7 +839,10 @@ async fn spatial_convention_transform_skips_1d_coordinate_reads() {
         "dimension_names": ["time", "band", "y", "x"]
     }))
     .unwrap();
-    nodes.insert("embeddings".into(), crate::ZarrNode::Array(arr_meta.clone()));
+    nodes.insert(
+        "embeddings".into(),
+        crate::ZarrNode::Array(arr_meta.clone()),
+    );
     let h = crate::ZarrHierarchy::from_v3_nodes(nodes);
     let grp = h.group(None).unwrap();
     let store = FailOnReadStore(AtomicUsize::new(0));

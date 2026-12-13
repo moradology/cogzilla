@@ -35,7 +35,12 @@ pub fn geo_keys_match(a: &cogzilla_tiff::GeoKeys, b: &cogzilla_tiff::GeoKeys) ->
 }
 
 /// Compare the selected IFD layout and the transform used by `IfdMeta::pixel_to_crs_pt`.
-pub(crate) fn same_source_grid(a: &CogIndex, left: &IfdMeta, b: &CogIndex, right: &IfdMeta) -> bool {
+pub(crate) fn same_source_grid(
+    a: &CogIndex,
+    left: &IfdMeta,
+    b: &CogIndex,
+    right: &IfdMeta,
+) -> bool {
     geo_keys_match(&a.geo_keys, &b.geo_keys)
         && a.rpc == b.rpc
         && a.has_geo_transform() == b.has_geo_transform()
@@ -55,23 +60,25 @@ pub(crate) fn same_source_grid(a: &CogIndex, left: &IfdMeta, b: &CogIndex, right
 /// dimensions, tile grid, overview count, CRS, and geotransform across all IFDs (allowing the
 /// single-grid fast path).
 pub fn cogs_share_base_grid(cogs: &[Arc<OpenedCog>]) -> bool {
-    let Some((primary, others)) = cogs.split_first() else { return true };
+    let Some((primary, others)) = cogs.split_first() else {
+        return true;
+    };
     let base = &primary.index;
     others.iter().all(|c| {
-        !base.ifds.is_empty() && c.index.ifds.len() == base.ifds.len()
-            && c.index.ifds.iter().zip(base.ifds.iter()).all(|(other, primary)| {
-                same_source_grid(&c.index, other, base, primary)
-            })
+        !base.ifds.is_empty()
+            && c.index.ifds.len() == base.ifds.len()
+            && c.index
+                .ifds
+                .iter()
+                .zip(base.ifds.iter())
+                .all(|(other, primary)| same_source_grid(&c.index, other, base, primary))
     })
 }
 
 /// Verify that all secondary COGs in a multi-COG / STAC composite share the exact same overview
 /// index, image dimensions, internal tile grid, CRS, and geotransform as `cogs[0]` so `BandSource`
 /// never reads OOB or misregisters pixels.
-pub fn validate_multi_cog_grid(
-    cogs: &[Arc<OpenedCog>],
-    ifd_idx: usize,
-) -> Result<(), TilerError> {
+pub fn validate_multi_cog_grid(cogs: &[Arc<OpenedCog>], ifd_idx: usize) -> Result<(), TilerError> {
     if cogs.len() <= 1 {
         return Ok(());
     }
@@ -83,7 +90,11 @@ pub fn validate_multi_cog_grid(
                 c.index.ifds.len()
             )));
         };
-        if !primary.ifds.get(ifd_idx).is_some_and(|p| same_source_grid(&c.index, other, primary, p)) {
+        if !primary
+            .ifds
+            .get(ifd_idx)
+            .is_some_and(|p| same_source_grid(&c.index, other, primary, p))
+        {
             return Err(TilerError::BadRequest(format!(
                 "multi-COG asset #{k} grid does not match primary asset at IFD {ifd_idx}"
             )));

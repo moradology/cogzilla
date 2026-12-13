@@ -12,16 +12,16 @@ pub mod tile;
 #[cfg(feature = "mosaic")]
 pub use self::temporal::TemporalWindow;
 
-use bytes::Bytes;
+use crate::error::TilerError;
 use crate::shims::{ExprProgram, GeoTiffWriteOptions};
+use bytes::Bytes;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, ComplexMode, CustomColormapLookup, DemAlgorithm,
-    LuptonParams, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
+    ColorFormula, ColormapName, ComplexMode, CustomColormapLookup, DemAlgorithm, LuptonParams,
+    OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_proj::{CrsModel, TileCoord};
-use cogzilla_tms::{GeoBox, TmsDef};
-use crate::error::TilerError;
 use cogzilla_raster::SampleType;
+use cogzilla_tms::{GeoBox, TmsDef};
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::StatsOptions;
 use serde::{Deserialize, Serialize};
@@ -89,7 +89,11 @@ impl BandSelection {
         match self {
             Self::Indices(_) | Self::All | Self::Complex { .. } => 0,
             Self::Expr(prog) => prog.halo_pixels(),
-            Self::ExprMulti(progs) => progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0),
+            Self::ExprMulti(progs) => progs
+                .iter()
+                .map(ExprProgram::halo_pixels)
+                .max()
+                .unwrap_or(0),
             Self::ComplexCoherence { window, .. } => usize::from(*window / 2),
             Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
             Self::Pansharpen { params, .. } => params.hpm_halo(),
@@ -444,7 +448,8 @@ impl RenderStyle {
     pub fn terrain_nodata_fill(&self) -> Option<[u8; 4]> {
         match self {
             Self::Terrain { algorithm, .. } => {
-                Some(cogzilla_kernel::terrain_missing_rgba(*algorithm)).filter(|fill| fill[3] == 255)
+                Some(cogzilla_kernel::terrain_missing_rgba(*algorithm))
+                    .filter(|fill| fill[3] == 255)
             }
             _ => None,
         }
@@ -474,7 +479,10 @@ impl RenderStyle {
     }
 
     /// Fold GDAL `scale`/`offset` into rescale bounds for `SingleBand`/`Rgb` styles (zero per-pixel cost).
-    pub(crate) fn fold_unscale(&mut self, mut scale_offset_for_band: impl FnMut(u16) -> (f32, f32)) {
+    pub(crate) fn fold_unscale(
+        &mut self,
+        mut scale_offset_for_band: impl FnMut(u16) -> (f32, f32),
+    ) {
         let mut adj = |b1: u16, mn: f32, mx: f32| -> (f32, f32) {
             let (sc, off) = scale_offset_for_band(b1);
             if ((sc - 1.0).abs() < 1e-9 && off.abs() < 1e-9)
@@ -547,7 +555,6 @@ impl RenderStyle {
             Self::Vector { .. } => "Vector",
         }
     }
-
 }
 
 /// Inputs to [`XyzFastPathCheck::can_use_fast_path`], the single shared eligibility
@@ -639,7 +646,13 @@ impl<'a> XyzFastPathCheck<'a> {
                 return false;
             }
             return !self.unscale
-                && matches!(self.resample, ResampleMode::Nearest | ResampleMode::Bilinear | ResampleMode::Average | ResampleMode::Mode)
+                && matches!(
+                    self.resample,
+                    ResampleMode::Nearest
+                        | ResampleMode::Bilinear
+                        | ResampleMode::Average
+                        | ResampleMode::Mode
+                )
                 && matches!(
                     self.style,
                     RenderStyle::SingleBand { .. }
@@ -842,11 +855,31 @@ impl RenderPlan {
             | RenderStyle::Dem { rescale, .. }
             | RenderStyle::Complex { rescale, .. }
             | RenderStyle::ComplexCoherence { rescale, .. } => *rescale = (min, max),
-            RenderStyle::Rgb { rescale_min, rescale_max, .. }
-            | RenderStyle::SarRgb { rescale_min, rescale_max, .. }
-            | RenderStyle::ExprRgb { rescale_min, rescale_max, .. }
-            | RenderStyle::Speckle { rescale_min, rescale_max, .. }
-            | RenderStyle::Pansharpen { rescale_min, rescale_max, .. } => {
+            RenderStyle::Rgb {
+                rescale_min,
+                rescale_max,
+                ..
+            }
+            | RenderStyle::SarRgb {
+                rescale_min,
+                rescale_max,
+                ..
+            }
+            | RenderStyle::ExprRgb {
+                rescale_min,
+                rescale_max,
+                ..
+            }
+            | RenderStyle::Speckle {
+                rescale_min,
+                rescale_max,
+                ..
+            }
+            | RenderStyle::Pansharpen {
+                rescale_min,
+                rescale_max,
+                ..
+            } => {
                 (*rescale_min, *rescale_max) = ([min; 3], [max; 3]);
             }
             _ => {}
@@ -916,7 +949,10 @@ impl RenderPlan {
 
     /// Attach a pluggable CPU [`crate::CustomAlgorithm`] to transform the read [`crate::RasterBuffer`]
     /// before encoding.
-    pub fn with_custom_algorithm<A: crate::custom::CustomAlgorithm>(mut self, algorithm: A) -> Self {
+    pub fn with_custom_algorithm<A: crate::custom::CustomAlgorithm>(
+        mut self,
+        algorithm: A,
+    ) -> Self {
         self.custom_algorithm = Some(crate::custom::CustomAlgorithmInvocation::new(
             std::sync::Arc::new(algorithm),
         ));
@@ -963,7 +999,11 @@ impl RenderPlan {
 #[allow(clippy::large_enum_variant)] // short-lived request value; boxing would burden `Target::Grid(geobox)` callers
 pub enum Target {
     /// XYZ tile in a named OGC TileMatrixSet (preserves zero-decode passthrough & const-size fused tile paths).
-    Tile { tms: &'static TmsDef, coord: TileCoord, size: u32 },
+    Tile {
+        tms: &'static TmsDef,
+        coord: TileCoord,
+        size: u32,
+    },
     /// Arbitrary georeferenced grid (`GeoBox`).
     Grid(GeoBox),
     /// Native-grid preview scaled down to fit within `max_size` pixels on the longest edge.
@@ -989,12 +1029,18 @@ impl Target {
     ) -> Result<GeoBox, TilerError> {
         match self {
             Self::Grid(geobox) => Ok(geobox.clone()),
-            Self::Tile { tms, coord, size } => {
-                Ok(GeoBox::from_tms_tile(tms, coord.z, coord.x, coord.y, Some(*size))?)
-            }
+            Self::Tile { tms, coord, size } => Ok(GeoBox::from_tms_tile(
+                tms,
+                coord.z,
+                coord.x,
+                coord.y,
+                Some(*size),
+            )?),
             Self::Preview { max_size } => {
                 if *max_size == 0 {
-                    return Err(TilerError::BadRequest("preview max_size must be non-zero".into()));
+                    return Err(TilerError::BadRequest(
+                        "preview max_size must be non-zero".into(),
+                    ));
                 }
                 let info = info()?;
                 let max = f64::from(*max_size);
@@ -1005,7 +1051,10 @@ impl Target {
                     let scale = (max / f64::from(info.width.max(info.height))).min(1.0);
                     let dim = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
                     let (w, h) = (dim(info.width), dim(info.height));
-                    let (sx, sy) = (f64::from(info.width) / f64::from(w), f64::from(info.height) / f64::from(h));
+                    let (sx, sy) = (
+                        f64::from(info.width) / f64::from(w),
+                        f64::from(info.height) / f64::from(h),
+                    );
                     let scaled = cogzilla_raster::Affine2D {
                         a: affine.a * sx,
                         b: affine.b * sy,
@@ -1025,7 +1074,9 @@ impl Target {
                     let b = info.bounds_wgs84;
                     let (bw, bh) = ((b[2] - b[0]).abs(), (b[3] - b[1]).abs());
                     if !(bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0) {
-                        return Err(TilerError::BadRequest("preview needs non-empty WGS84 bounds".into()));
+                        return Err(TilerError::BadRequest(
+                            "preview needs non-empty WGS84 bounds".into(),
+                        ));
                     }
                     let dim = |r: f64| ((max * r.min(1.0)).round() as u32).max(1);
                     (dim(bw / bw.max(bh)), dim(bh / bw.max(bh)))

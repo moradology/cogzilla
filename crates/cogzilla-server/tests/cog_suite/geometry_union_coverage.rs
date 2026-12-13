@@ -25,8 +25,13 @@ fn b1(resp: &Value) -> &Value {
 }
 
 fn assert_close(actual: &Value, expected: f64, what: &str, label: &str) {
-    let v = actual.as_f64().unwrap_or_else(|| panic!("{label}: {what} missing in {actual}"));
-    assert!((v - expected).abs() < 1e-6, "{label}: {what} = {v}, expected {expected}");
+    let v = actual
+        .as_f64()
+        .unwrap_or_else(|| panic!("{label}: {what} missing in {actual}"));
+    assert!(
+        (v - expected).abs() < 1e-6,
+        "{label}: {what} = {v}, expected {expected}"
+    );
 }
 
 #[tokio::test]
@@ -122,11 +127,32 @@ async fn overlapping_parts_crossing_the_seam_of_a_0_360_raster_count_once() {
     };
     let cases = [
         // The same part twice, crossing 0°.
-        ("twice", multi([square(-10.0, 10.0, 10.0, 20.0), square(-10.0, 10.0, 10.0, 20.0)]), 200.0),
+        (
+            "twice",
+            multi([
+                square(-10.0, 10.0, 10.0, 20.0),
+                square(-10.0, 10.0, 10.0, 20.0),
+            ]),
+            200.0,
+        ),
         // Parts written a turn apart cover the same ground.
-        ("a turn apart", multi([square(-20.0, 10.0, -10.0, 20.0), square(340.0, 10.0, 350.0, 20.0)]), 100.0),
+        (
+            "a turn apart",
+            multi([
+                square(-20.0, 10.0, -10.0, 20.0),
+                square(340.0, 10.0, 350.0, 20.0),
+            ]),
+            100.0,
+        ),
         // A part crossing 0° overlaps a part written past 350°: union [-10, 10], 200 px.
-        ("mixed frames", multi([square(-10.0, 10.0, 10.0, 20.0), square(350.0, 10.0, 355.0, 20.0)]), 200.0),
+        (
+            "mixed frames",
+            multi([
+                square(-10.0, 10.0, 10.0, 20.0),
+                square(350.0, 10.0, 355.0, 20.0),
+            ]),
+            200.0,
+        ),
     ];
     for route in [
         format!("/cog/statistics?url={}", cog_path.display()),

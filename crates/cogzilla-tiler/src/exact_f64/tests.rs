@@ -97,7 +97,9 @@ async fn f64_exact_raw_and_npy_preserve_precision_nodata_override_and_unscale() 
         allow_empty: false,
         ortho: &ortho,
     };
-    let out_raw = render_exact_f64_array_with_ortho(&ctx, &cog, &req).await.unwrap();
+    let out_raw = render_exact_f64_array_with_ortho(&ctx, &cog, &req)
+        .await
+        .unwrap();
     let decoded = decode_raw_f64(&out_raw);
     assert_eq!(decoded.len(), 16);
     assert!(decoded[0].is_nan());
@@ -159,7 +161,12 @@ async fn exact_int64_and_uint64_npy_fast_paths_preserve_64bit_values_chunky_and_
     let store = MemoryByteStore::new();
     // 2x2, 2-band Int64 Chunky with values beyond f64 53-bit exact range.
     let i64_b1 = [i64::MAX - 5, i64::MIN + 7, 0, -1];
-    let i64_b2 = [1_000_000_000_000_000_123_i64, -1_000_000_000_000_000_456_i64, 42, 99];
+    let i64_b2 = [
+        1_000_000_000_000_000_123_i64,
+        -1_000_000_000_000_000_456_i64,
+        42,
+        99,
+    ];
     let mut i64_chunky = Vec::with_capacity(4 * 2 * 8);
     for i in 0..4 {
         i64_chunky.extend_from_slice(&i64_b1[i].to_le_bytes());
@@ -339,7 +346,10 @@ async fn int64_and_uint64_nodata_override_fill_and_unrepresentable_fallback() {
         .chunks_exact(8)
         .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    assert_eq!(got_i64_ovr, vec![42, 42, (1_i64 << 53) + 5, (1_i64 << 53) + 7]);
+    assert_eq!(
+        got_i64_ovr,
+        vec![42, 42, (1_i64 << 53) + 5, (1_i64 << 53) + 7]
+    );
 
     // 2. Int64 with unrepresentable nodata_override=1e30:
     //    must NOT saturate to i64::MAX and must NOT fall back to file's -9999; fills with 0.
@@ -358,7 +368,10 @@ async fn int64_and_uint64_nodata_override_fill_and_unrepresentable_fallback() {
         .chunks_exact(8)
         .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    assert_eq!(got_i64_big, vec![0, 42, (1_i64 << 53) + 5, (1_i64 << 53) + 7]);
+    assert_eq!(
+        got_i64_big,
+        vec![0, 42, (1_i64 << 53) + 5, (1_i64 << 53) + 7]
+    );
 
     let base_u64 = ExactF64RenderRequest {
         out_kind: SampleType::Uint64,
@@ -381,7 +394,10 @@ async fn int64_and_uint64_nodata_override_fill_and_unrepresentable_fallback() {
         .chunks_exact(8)
         .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    assert_eq!(got_u64_ovr, vec![42, 42, (1_u64 << 53) + 5, (1_u64 << 53) + 7]);
+    assert_eq!(
+        got_u64_ovr,
+        vec![42, 42, (1_u64 << 53) + 5, (1_u64 << 53) + 7]
+    );
 
     // 4. Uint64 with unrepresentable nodata_override=1e30 (and negative -1.0):
     //    must NOT saturate to u64::MAX and must NOT fall back to 9999; fills with 0.
@@ -521,7 +537,9 @@ async fn resampling_modes_native_preview_bounds_errors_and_polygon_mask() {
 
     // 5. Native preview works on a non-georeferenced COG.
     let mut ungeo_index = (*cog.index).clone();
-    ungeo_index.georef = cogzilla_tiff::Georef::None { rpc_unusable: false };
+    ungeo_index.georef = cogzilla_tiff::Georef::None {
+        rpc_unusable: false,
+    };
     let ungeo_cog = OpenedCog::from_index(502, cog.uri.clone(), ungeo_index);
     let native_req = ExactF64RenderRequest {
         native_preview: true,
@@ -591,7 +609,12 @@ async fn fetch_blocks_for_mask_mode_respects_return_mask_on_alpha_cog() {
     let masked = fetch_blocks_for_mask_mode(&ctx, &cog, 0, &[Some(0)], true)
         .await
         .unwrap();
-    assert!(masked[0].as_ref().unwrap().bands[0].data.get_f64(0).is_nan());
+    assert!(
+        masked[0].as_ref().unwrap().bands[0]
+            .data
+            .get_f64(0)
+            .is_nan()
+    );
 
     let unmasked = fetch_blocks_for_mask_mode(&ctx, &cog, 0, &[Some(0)], false)
         .await
@@ -797,7 +820,10 @@ async fn int64_and_uint64_nodata_gt_2_pow_53_return_mask_and_boundary_conversion
         .await
         .unwrap();
     let (hdr, pay) = parse_npy(&npy);
-    assert!(hdr.contains("<i8") && hdr.contains("(2, 2, 2)"), "hdr={hdr}");
+    assert!(
+        hdr.contains("<i8") && hdr.contains("(2, 2, 2)"),
+        "hdr={hdr}"
+    );
     let vals = decode_i64_le(pay);
     assert_eq!(&vals[0..4], &[0, neighbor_i64, (1_i64 << 53) + 2, i64::MIN]);
     assert_eq!(&vals[4..8], &[i64::MIN, i64::MAX, i64::MAX, i64::MAX]);
@@ -826,9 +852,15 @@ async fn int64_and_uint64_nodata_gt_2_pow_53_return_mask_and_boundary_conversion
         .await
         .unwrap();
     let (hdr_u, pay_u) = parse_npy(&npy_u);
-    assert!(hdr_u.contains("<u8") && hdr_u.contains("(2, 2, 2)"), "hdr={hdr_u}");
+    assert!(
+        hdr_u.contains("<u8") && hdr_u.contains("(2, 2, 2)"),
+        "hdr={hdr_u}"
+    );
     let vals_u = decode_u64_le(pay_u);
-    assert_eq!(&vals_u[0..4], &[0, neighbor_u64, (1_u64 << 53) + 2, u64::MAX]);
+    assert_eq!(
+        &vals_u[0..4],
+        &[0, neighbor_u64, (1_u64 << 53) + 2, u64::MAX]
+    );
     assert_eq!(&vals_u[4..8], &[u64::MIN, u64::MAX, u64::MAX, u64::MAX]);
 
     // 4. Fallback to nodata_f64 via exact_i64_from_f64 / exact_u64_from_f64 when nodata_i64/u64 is None,
@@ -1185,7 +1217,10 @@ async fn planar_f64_path_multiband_unscale_reordered_bands_and_resampling() {
     .await
     .unwrap();
     let (hdr, pay) = parse_npy(&npy_unscaled);
-    assert!(hdr.contains("<f8") && hdr.contains("(2, 4, 4)"), "hdr={hdr}");
+    assert!(
+        hdr.contains("<f8") && hdr.contains("(2, 4, 4)"),
+        "hdr={hdr}"
+    );
     let npy_vals = decode_raw_f64(pay);
     assert!(npy_vals[0].is_nan());
     assert!(npy_vals[16].is_nan());
@@ -1253,7 +1288,12 @@ async fn f64_resampling_kernels_and_int32_uint32_npy_rounding_and_masks() {
     );
 
     // 2x2 Int32 with >24-bit values that f32 cannot represent exactly.
-    let i32_vals = [-9999_i32, 1_000_000_001_i32, 1_000_000_002_i32, 1_000_000_004_i32];
+    let i32_vals = [
+        -9999_i32,
+        1_000_000_001_i32,
+        1_000_000_002_i32,
+        1_000_000_004_i32,
+    ];
     let i32_raw: Vec<u8> = i32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     store.insert(
         "mem://i32_exact.tif",
@@ -1271,7 +1311,12 @@ async fn f64_resampling_kernels_and_int32_uint32_npy_rounding_and_masks() {
     );
 
     // 2x2 Uint32 with >24-bit values.
-    let u32_vals = [0_u32, 3_000_000_001_u32, 3_000_000_002_u32, 3_000_000_003_u32];
+    let u32_vals = [
+        0_u32,
+        3_000_000_001_u32,
+        3_000_000_002_u32,
+        3_000_000_003_u32,
+    ];
     let u32_raw: Vec<u8> = u32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     store.insert(
         "mem://u32_exact.tif",
@@ -1434,7 +1479,10 @@ async fn f64_resampling_kernels_and_int32_uint32_npy_rounding_and_masks() {
         .await
         .unwrap();
     let (hdr, pay) = parse_npy(&i32_npy);
-    assert!(hdr.contains("<i4") && hdr.contains("(2, 2, 2)"), "hdr={hdr}");
+    assert!(
+        hdr.contains("<i4") && hdr.contains("(2, 2, 2)"),
+        "hdr={hdr}"
+    );
     let got_i32 = decode_i32_le(pay);
     assert_eq!(
         &got_i32[0..4],
@@ -1614,8 +1662,10 @@ async fn alpha_mask_propagation_web_mercator_multitile_and_edge_errors() {
 
     // WebMercator reprojection over [0.5..3.5 deg, 0.5..3.5 deg] in EPSG:3857 meters.
     let wm = CrsModel::from_epsg(3857).unwrap();
-    let (x0, y0) = crate::geo::dst_to_src_crs(&CrsModel::WGS84, &wm, LonDomain::Unwrapped, 0.5, 0.5);
-    let (x1, y1) = crate::geo::dst_to_src_crs(&CrsModel::WGS84, &wm, LonDomain::Unwrapped, 3.5, 3.5);
+    let (x0, y0) =
+        crate::geo::dst_to_src_crs(&CrsModel::WGS84, &wm, LonDomain::Unwrapped, 0.5, 0.5);
+    let (x1, y1) =
+        crate::geo::dst_to_src_crs(&CrsModel::WGS84, &wm, LonDomain::Unwrapped, 3.5, 3.5);
     let wm_vals = decode_raw_f64(
         &render_exact_f64_array_with_ortho(
             &ctx,
@@ -1717,7 +1767,9 @@ async fn alpha_mask_propagation_web_mercator_multitile_and_edge_errors() {
     assert!(zero_dim[0].is_finite());
 
     let mut ungeo_idx = (*cog_mt_f64.index).clone();
-    ungeo_idx.georef = cogzilla_tiff::Georef::None { rpc_unusable: false };
+    ungeo_idx.georef = cogzilla_tiff::Georef::None {
+        rpc_unusable: false,
+    };
     let ungeo_cog = OpenedCog::from_index(605, cog_mt_f64.uri.clone(), ungeo_idx);
     assert!(matches!(
         render_exact_f64_array_with_ortho(&ctx, &ungeo_cog, &base).await,

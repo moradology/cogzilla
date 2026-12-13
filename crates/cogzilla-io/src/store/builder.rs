@@ -200,7 +200,11 @@ impl std::fmt::Debug for CogStoreBuilder {
             .field("working_mem", &self.working_mem.is_some())
             .field(
                 "scheme_stores",
-                &self.scheme_stores.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(),
+                &self
+                    .scheme_stores
+                    .iter()
+                    .map(|(s, _)| s.as_str())
+                    .collect::<Vec<_>>(),
             )
             .field("fallback_store", &self.fallback_store.is_some())
             .finish()

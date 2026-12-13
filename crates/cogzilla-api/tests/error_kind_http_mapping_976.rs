@@ -20,17 +20,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use cogzilla_api::{Api, ApiBody, TileEngine};
 use cogzilla_catalog::CatalogError;
-use cogzilla_tiler::CodecError;
 use cogzilla_io::{CogStore, ErrorKind as IoErrorKind, IoError, UrlAllowlist};
-use cogzilla_tiler::pmtiles::{Compression as PmTilesCompression, ErrorKind as PmTilesErrorKind, PmTilesError};
-use cogzilla_tiler::CrsError;
-use cogzilla_tiler::SampleType;
 use cogzilla_tiff::TiffError;
 use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+use cogzilla_tiler::CodecError;
+use cogzilla_tiler::CrsError;
+use cogzilla_tiler::SampleType;
+use cogzilla_tiler::pmtiles::{
+    Compression as PmTilesCompression, ErrorKind as PmTilesErrorKind, PmTilesError,
+};
+use cogzilla_tiler::{ErrorKind as TilerErrorKind, TilerError};
 use cogzilla_tms::{ErrorKind as TmsErrorKind, TmsError};
 use cogzilla_zarr::{ZarrError, ZarrErrorKind};
 use cogzilla_zonal::{ErrorKind as ZonalErrorKind, ZonalError};
-use cogzilla_tiler::{ErrorKind as TilerErrorKind, TilerError};
 use http_body_util::{BodyExt, Full};
 use hyper::header::{ALLOW, CONTENT_TYPE};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
@@ -97,7 +99,11 @@ impl Drop for TempGeoTiff {
 
 /// Patch the TIFF Compression tag (259) in a little-endian classic TIFF buffer.
 fn patch_tiff_compression_tag(bytes: &mut [u8], new_compression: u16) {
-    assert!(bytes.len() >= 16 && &bytes[0..2] == b"II" && u16::from_le_bytes([bytes[2], bytes[3]]) == 42);
+    assert!(
+        bytes.len() >= 16
+            && &bytes[0..2] == b"II"
+            && u16::from_le_bytes([bytes[2], bytes[3]]) == 42
+    );
     let ifd_offset = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
     let entry_count = u16::from_le_bytes([bytes[ifd_offset], bytes[ifd_offset + 1]]) as usize;
     let mut patched = false;
@@ -112,7 +118,10 @@ fn patch_tiff_compression_tag(bytes: &mut [u8], new_compression: u16) {
             break;
         }
     }
-    assert!(patched, "expected Compression tag (259) in generated GeoTIFF IFD");
+    assert!(
+        patched,
+        "expected Compression tag (259) in generated GeoTIFF IFD"
+    );
 }
 
 /// Minimal RAII temp directory fixture for Zarr stores.
@@ -150,7 +159,8 @@ impl TempDirFixture {
             r#"{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":"<f8","compressor":null,"fill_value":null,"order":"C","filters":null}"#,
         )
         .expect("write x/.zarray");
-        std::fs::write(path.join("x/.zattrs"), r#"{"_ARRAY_DIMENSIONS":["x"]}"#).expect("write x/.zattrs");
+        std::fs::write(path.join("x/.zattrs"), r#"{"_ARRAY_DIMENSIONS":["x"]}"#)
+            .expect("write x/.zattrs");
         std::fs::write(path.join("x/0"), &x_coords).expect("write x/0");
 
         std::fs::write(
@@ -158,7 +168,8 @@ impl TempDirFixture {
             r#"{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":"<f8","compressor":null,"fill_value":null,"order":"C","filters":null}"#,
         )
         .expect("write y/.zarray");
-        std::fs::write(path.join("y/.zattrs"), r#"{"_ARRAY_DIMENSIONS":["y"]}"#).expect("write y/.zattrs");
+        std::fs::write(path.join("y/.zattrs"), r#"{"_ARRAY_DIMENSIONS":["y"]}"#)
+            .expect("write y/.zattrs");
         std::fs::write(path.join("y/0"), &y_coords).expect("write y/0");
 
         // 2D data variable with an unsupported compressor codec.
@@ -167,7 +178,11 @@ impl TempDirFixture {
             r#"{"zarr_format":2,"shape":[4,4],"chunks":[4,4],"dtype":"<f4","compressor":{"id":"unsupported_codec_976"},"fill_value":0.0,"order":"C","filters":null}"#,
         )
         .expect("write var/.zarray");
-        std::fs::write(path.join("var/.zattrs"), r#"{"_ARRAY_DIMENSIONS":["y","x"]}"#).expect("write var/.zattrs");
+        std::fs::write(
+            path.join("var/.zattrs"),
+            r#"{"_ARRAY_DIMENSIONS":["y","x"]}"#,
+        )
+        .expect("write var/.zattrs");
         std::fs::write(path.join("var/0.0"), vec![0u8; 64]).expect("write var/0.0");
 
         Self { path }
@@ -239,7 +254,9 @@ async fn send_json_error(
                 let msg = item
                     .get("msg")
                     .and_then(serde_json::Value::as_str)
-                    .unwrap_or_else(|| panic!("expected 'msg' string in validation item for {uri}, got {json}"));
+                    .unwrap_or_else(|| {
+                        panic!("expected 'msg' string in validation item for {uri}, got {json}")
+                    });
                 assert!(
                     !msg.trim().is_empty(),
                     "expected non-empty 'msg' in validation item for {uri}, got {json}"
@@ -303,8 +320,14 @@ async fn invalid_input_maps_to_400_bad_request() {
     // TiTiler/FastAPI query-parameter validation errors map to 422 Unprocessable Entity
     // with structured `{"detail": [{"loc": ..., "msg": ..., "type": ...}]}`.
     let validation_cases = [
-        ("malformed bidx", format!("/cog/preview.png?url={url}&bidx=not_a_number")),
-        ("malformed rescale", format!("/cog/preview.png?url={url}&rescale=not_a_range")),
+        (
+            "malformed bidx",
+            format!("/cog/preview.png?url={url}&bidx=not_a_number"),
+        ),
+        (
+            "malformed rescale",
+            format!("/cog/preview.png?url={url}&rescale=not_a_range"),
+        ),
         (
             "inverted zoom bounds",
             format!("/cog/WebMercatorQuad/tilejson.json?url={url}&minzoom=14&maxzoom=4"),
@@ -344,9 +367,16 @@ async fn forbidden_allowlist_maps_to_403_and_redacts_credentials() {
     let disallowed_remote = format!(
         "https://{secret_user}:{secret_pass}@blocked.example.com/private/scene.tif?X-Amz-Signature={secret_sig}&token={secret_tok}"
     );
-    let uri = format!("/cog/info?url={}", percent_encode_query_val(&disallowed_remote));
+    let uri = format!(
+        "/cog/info?url={}",
+        percent_encode_query_val(&disallowed_remote)
+    );
     let (status, _headers, body) = send_json_error(&api, Method::GET, &uri, Bytes::new()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "disallowed remote COG must return 403, body={body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "disallowed remote COG must return 403, body={body}"
+    );
     let detail = body["detail"].as_str().unwrap();
     for secret in [secret_user, secret_pass, secret_sig, secret_tok] {
         assert!(
@@ -357,16 +387,29 @@ async fn forbidden_allowlist_maps_to_403_and_redacts_credentials() {
 
     // 2. Disallowed local filesystem path under remote-only allowlist.
     let local_uri = format!("/cog/info?url={}", percent_encode_query_val(&fixture.url()));
-    let (status, _headers, body) = send_json_error(&api, Method::GET, &local_uri, Bytes::new()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "disallowed local path must return 403, body={body}");
+    let (status, _headers, body) =
+        send_json_error(&api, Method::GET, &local_uri, Bytes::new()).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "disallowed local path must return 403, body={body}"
+    );
 
     // 3. Disallowed remote Zarr URL with embedded credentials + signed query token.
     let disallowed_zarr = format!(
         "https://{secret_user}:{secret_pass}@blocked.example.com/private/cube.zarr?X-Amz-Signature={secret_sig}&token={secret_tok}"
     );
-    let zarr_uri = format!("/zarr/info?url={}", percent_encode_query_val(&disallowed_zarr));
-    let (status, _headers, body) = send_json_error(&api, Method::GET, &zarr_uri, Bytes::new()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "disallowed remote Zarr must return 403, body={body}");
+    let zarr_uri = format!(
+        "/zarr/info?url={}",
+        percent_encode_query_val(&disallowed_zarr)
+    );
+    let (status, _headers, body) =
+        send_json_error(&api, Method::GET, &zarr_uri, Bytes::new()).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "disallowed remote Zarr must return 403, body={body}"
+    );
     let zarr_detail = body["detail"].as_str().unwrap();
     for secret in [secret_user, secret_pass, secret_sig, secret_tok] {
         assert!(
@@ -382,25 +425,40 @@ async fn not_found_maps_to_404_not_found() {
     let valid_url = percent_encode_query_val(&fixture.url());
     let missing_tif = percent_encode_query_val(
         &std::env::temp_dir()
-            .join(format!("cogzilla_missing_dataset_976_{}.tif", std::process::id()))
+            .join(format!(
+                "cogzilla_missing_dataset_976_{}.tif",
+                std::process::id()
+            ))
             .to_string_lossy(),
     );
     let missing_zarr = percent_encode_query_val(
         &std::env::temp_dir()
-            .join(format!("cogzilla_missing_zarr_976_{}.zarr", std::process::id()))
+            .join(format!(
+                "cogzilla_missing_zarr_976_{}.zarr",
+                std::process::id()
+            ))
             .to_string_lossy(),
     );
     let api = default_api();
 
     let cases = [
-        ("missing COG dataset", format!("/cog/info?url={missing_tif}")),
-        ("unknown TMS metadata", "/tileMatrixSets/NoSuchTms976".to_string()),
+        (
+            "missing COG dataset",
+            format!("/cog/info?url={missing_tif}"),
+        ),
+        (
+            "unknown TMS metadata",
+            "/tileMatrixSets/NoSuchTms976".to_string(),
+        ),
         ("unknown route", "/does-not-exist-976".to_string()),
         (
             "unknown named mosaic catalog",
             "/mosaic/nonexistent_catalog_976/info".to_string(),
         ),
-        ("missing Zarr store", format!("/zarr/info?url={missing_zarr}")),
+        (
+            "missing Zarr store",
+            format!("/zarr/info?url={missing_zarr}"),
+        ),
         (
             "missing tile on unknown TMS tilejson",
             format!("/cog/NoSuchTms976/tilejson.json?url={valid_url}"),
@@ -435,7 +493,11 @@ async fn unsupported_maps_to_400_or_501_per_contract() {
 
     // Client-supplied unsupported parameters -> 400 Bad Request (or 422 for FastAPI query validation).
     for (label, uri, expected) in [
-        ("unsupported output format", format!("/cog/preview.bmp?url={valid_url}"), StatusCode::BAD_REQUEST),
+        (
+            "unsupported output format",
+            format!("/cog/preview.bmp?url={valid_url}"),
+            StatusCode::BAD_REQUEST,
+        ),
         (
             "unsupported algorithm",
             format!("/cog/preview.png?url={valid_url}&algorithm=unknown_algo_976"),
@@ -449,8 +511,7 @@ async fn unsupported_maps_to_400_or_501_per_contract() {
     ] {
         let (status, _headers, body) = send_json_error(&api, Method::GET, &uri, Bytes::new()).await;
         assert_eq!(
-            status,
-            expected,
+            status, expected,
             "{label}: expected {expected}, got {status} with body {body}"
         );
     }
@@ -527,7 +588,10 @@ async fn limit_exceeded_maps_to_400_or_413_payload_too_large() {
         actual: 513,
     };
     assert_eq!(io_limit.kind(), IoErrorKind::LimitExceeded);
-    assert_eq!(TilerError::Io(io_limit).kind(), TilerErrorKind::LimitExceeded);
+    assert_eq!(
+        TilerError::Io(io_limit).kind(),
+        TilerErrorKind::LimitExceeded
+    );
     assert_eq!(
         TilerError::LimitExceeded("exceeded pixel budget".into()).kind(),
         TilerErrorKind::LimitExceeded
@@ -541,7 +605,12 @@ async fn method_not_allowed_maps_to_405_with_allow_header() {
     let api = default_api();
 
     let cases = [
-        ("POST on GET-only /healthz", Method::POST, "/healthz".to_string(), "GET"),
+        (
+            "POST on GET-only /healthz",
+            Method::POST,
+            "/healthz".to_string(),
+            "GET",
+        ),
         (
             "POST on GET-only /cog/info",
             Method::POST,
@@ -606,14 +675,29 @@ fn error_kind_alignment_matrix_across_crates() {
     let _: cogzilla_pgstac::ErrorKind = ErrorKind::Forbidden;
 
     // 2. InvalidInput alignment across crates.
-    assert_eq!(IoError::InvalidUri("bad://".into()).kind(), ErrorKind::InvalidInput);
-    assert_eq!(TilerError::BadRequest("bad".into()).kind(), ErrorKind::InvalidInput);
     assert_eq!(
-        ZarrError::InvalidSelection { detail: "bad".into() }.kind(),
+        IoError::InvalidUri("bad://".into()).kind(),
         ErrorKind::InvalidInput
     );
-    assert_eq!(CatalogError::InvalidCql2("bad filter".into()).kind(), ErrorKind::InvalidInput);
-    assert_eq!(cogzilla_zonal::ZonalErrorExt::error_kind(&ZonalError::SingularTransform), ErrorKind::InvalidInput);
+    assert_eq!(
+        TilerError::BadRequest("bad".into()).kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        ZarrError::InvalidSelection {
+            detail: "bad".into()
+        }
+        .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        CatalogError::InvalidCql2("bad filter".into()).kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        cogzilla_zonal::ZonalErrorExt::error_kind(&ZonalError::SingularTransform),
+        ErrorKind::InvalidInput
+    );
     assert_eq!(
         cogzilla_zonal::ZonalErrorExt::error_kind(&ZonalError::UnsupportedGeometry {
             kind: "Point",
@@ -621,7 +705,10 @@ fn error_kind_alignment_matrix_across_crates() {
         }),
         ErrorKind::InvalidInput
     );
-    assert_eq!(TmsError::InvalidGeoBox("degenerate".into()).kind(), ErrorKind::InvalidInput);
+    assert_eq!(
+        TmsError::InvalidGeoBox("degenerate".into()).kind(),
+        ErrorKind::InvalidInput
+    );
     #[cfg(feature = "pgstac")]
     assert_eq!(
         cogzilla_pgstac::PgStacError::Config("bad dsn".into()).kind(),
@@ -637,10 +724,25 @@ fn error_kind_alignment_matrix_across_crates() {
         .kind(),
         ErrorKind::NotFound
     );
-    assert_eq!(TilerError::NotFound("missing".into()).kind(), ErrorKind::NotFound);
-    assert_eq!(ZarrError::NotFound { key: "missing".into() }.kind(), ErrorKind::NotFound);
-    assert_eq!(CatalogError::NotFound("missing".into()).kind(), ErrorKind::NotFound);
-    assert_eq!(TmsError::UnknownTileMatrixSet("UnknownGrid".into()).kind(), ErrorKind::NotFound);
+    assert_eq!(
+        TilerError::NotFound("missing".into()).kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        ZarrError::NotFound {
+            key: "missing".into()
+        }
+        .kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        CatalogError::NotFound("missing".into()).kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        TmsError::UnknownTileMatrixSet("UnknownGrid".into()).kind(),
+        ErrorKind::NotFound
+    );
 
     // 4. OutOfBounds alignment across crates.
     assert_eq!(
@@ -656,7 +758,13 @@ fn error_kind_alignment_matrix_across_crates() {
         ErrorKind::OutOfBounds
     );
     assert_eq!(TilerError::Empty.kind(), ErrorKind::OutOfBounds);
-    assert_eq!(ZarrError::OutOfBounds { detail: "outside".into() }.kind(), ErrorKind::OutOfBounds);
+    assert_eq!(
+        ZarrError::OutOfBounds {
+            detail: "outside".into()
+        }
+        .kind(),
+        ErrorKind::OutOfBounds
+    );
     assert_eq!(
         TmsError::InvalidTileCoord {
             tms: "WebMercatorQuad".into(),
@@ -667,25 +775,43 @@ fn error_kind_alignment_matrix_across_crates() {
         .kind(),
         ErrorKind::OutOfBounds
     );
-    assert_eq!(PmTilesError::InvalidTileCoord("z=99".into()).kind(), ErrorKind::OutOfBounds);
+    assert_eq!(
+        PmTilesError::InvalidTileCoord("z=99".into()).kind(),
+        ErrorKind::OutOfBounds
+    );
 
     // 5. Forbidden alignment across crates.
-    assert_eq!(IoError::Forbidden("https://blocked.example/a.tif".into()).kind(), ErrorKind::Forbidden);
+    assert_eq!(
+        IoError::Forbidden("https://blocked.example/a.tif".into()).kind(),
+        ErrorKind::Forbidden
+    );
     assert_eq!(
         TilerError::Io(IoError::Forbidden("https://blocked.example/a.tif".into())).kind(),
         ErrorKind::Forbidden
     );
-    assert_eq!(ZarrError::Forbidden("blocked".into()).kind(), ErrorKind::Forbidden);
-    assert_eq!(CatalogError::Io(IoError::Forbidden("blocked".into())).kind(), ErrorKind::Forbidden);
+    assert_eq!(
+        ZarrError::Forbidden("blocked".into()).kind(),
+        ErrorKind::Forbidden
+    );
+    assert_eq!(
+        CatalogError::Io(IoError::Forbidden("blocked".into())).kind(),
+        ErrorKind::Forbidden
+    );
     #[cfg(feature = "pgstac")]
-    assert_eq!(cogzilla_pgstac::PgStacError::ReadOnly.kind(), ErrorKind::Forbidden);
+    assert_eq!(
+        cogzilla_pgstac::PgStacError::ReadOnly.kind(),
+        ErrorKind::Forbidden
+    );
 
     // 6. Unsupported alignment across crates.
     assert_eq!(
         IoError::Tiff(TiffError::UnsupportedCompression(34712)).kind(),
         ErrorKind::Unsupported
     );
-    assert_eq!(TilerError::NotImplemented("todo".into()).kind(), ErrorKind::Unsupported);
+    assert_eq!(
+        TilerError::NotImplemented("todo".into()).kind(),
+        ErrorKind::Unsupported
+    );
     assert_eq!(
         ZarrError::UnsupportedCodec {
             codec: "j2k".into(),
@@ -702,7 +828,9 @@ fn error_kind_alignment_matrix_across_crates() {
     assert_eq!(
         TmsError::UnsupportedCrs {
             epsg: 9999,
-            source: CrsError::Unsupported { reason: "unsupported".into() },
+            source: CrsError::Unsupported {
+                reason: "unsupported".into()
+            },
         }
         .kind(),
         ErrorKind::Unsupported
@@ -722,7 +850,10 @@ fn error_kind_alignment_matrix_across_crates() {
         .kind(),
         ErrorKind::LimitExceeded
     );
-    assert_eq!(TilerError::LimitExceeded("too big".into()).kind(), ErrorKind::LimitExceeded);
+    assert_eq!(
+        TilerError::LimitExceeded("too big".into()).kind(),
+        ErrorKind::LimitExceeded
+    );
     assert_eq!(
         ZarrError::CapExceeded {
             kind: "pixels",
@@ -744,7 +875,11 @@ fn error_kind_alignment_matrix_across_crates() {
         ErrorKind::LimitExceeded
     );
     assert_eq!(
-        PmTilesError::SizeCapExceeded { limit: 1024, actual: 2048 }.kind(),
+        PmTilesError::SizeCapExceeded {
+            limit: 1024,
+            actual: 2048
+        }
+        .kind(),
         ErrorKind::LimitExceeded
     );
 
@@ -757,7 +892,10 @@ fn error_kind_alignment_matrix_across_crates() {
         .kind(),
         ErrorKind::Upstream
     );
-    assert_eq!(TilerError::Upstream("502".into()).kind(), ErrorKind::Upstream);
+    assert_eq!(
+        TilerError::Upstream("502".into()).kind(),
+        ErrorKind::Upstream
+    );
     assert_eq!(
         ZarrError::UpstreamError {
             key: "0.0".into(),
@@ -773,8 +911,14 @@ fn error_kind_alignment_matrix_across_crates() {
     );
 
     // 9. Timeout alignment across crates.
-    assert_eq!(IoError::UpstreamTimeout("5s".into()).kind(), ErrorKind::Timeout);
-    assert_eq!(TilerError::RequestTimeout("5s".into()).kind(), ErrorKind::Timeout);
+    assert_eq!(
+        IoError::UpstreamTimeout("5s".into()).kind(),
+        ErrorKind::Timeout
+    );
+    assert_eq!(
+        TilerError::RequestTimeout("5s".into()).kind(),
+        ErrorKind::Timeout
+    );
     assert_eq!(
         ZarrError::UpstreamTimeout {
             key: "0.0".into(),
@@ -785,10 +929,22 @@ fn error_kind_alignment_matrix_across_crates() {
     );
 
     // 10. Corrupt alignment across crates.
-    assert_eq!(IoError::Tiff(TiffError::InvalidHeader).kind(), ErrorKind::Corrupt);
-    assert_eq!(TilerError::Io(IoError::Tiff(TiffError::InvalidHeader)).kind(), ErrorKind::Corrupt);
-    assert_eq!(ZarrError::MissingField { field: "shape" }.kind(), ErrorKind::Corrupt);
-    assert_eq!(PmTilesError::InvalidHeader("bad magic".into()).kind(), ErrorKind::Corrupt);
+    assert_eq!(
+        IoError::Tiff(TiffError::InvalidHeader).kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(
+        TilerError::Io(IoError::Tiff(TiffError::InvalidHeader)).kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(
+        ZarrError::MissingField { field: "shape" }.kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(
+        PmTilesError::InvalidHeader("bad magic".into()).kind(),
+        ErrorKind::Corrupt
+    );
     #[cfg(feature = "pgstac")]
     assert_eq!(
         cogzilla_pgstac::PgStacError::Shape("missing column".into()).kind(),

@@ -135,7 +135,10 @@ async fn fetch_immediate_ranges<S: ByteStore>(
         async move {
             let len = span.end.saturating_sub(span.start);
             let resp = match v.as_ref() {
-                Some(val) => s.get_range_validated(&u, span.start, len, Some(val)).await?,
+                Some(val) => {
+                    s.get_range_validated(&u, span.start, len, Some(val))
+                        .await?
+                }
                 None => s.get_range(&u, span.start, len).await?,
             };
             Ok::<_, IoError>((span, resp))
@@ -299,8 +302,7 @@ mod portable {
             max_bytes: usize,
             validator: Option<&RemoteValidator>,
         ) -> impl Future<Output = Result<crate::ConditionalBytes, IoError>> + MaybeSend {
-            self.inner
-                .get_object_conditional(uri, max_bytes, validator)
+            self.inner.get_object_conditional(uri, max_bytes, validator)
         }
 
         fn is_unchanged(
@@ -479,11 +481,7 @@ mod native {
         }
     }
 
-    fn effective_span_limit(
-        max_span: u64,
-        adaptive: bool,
-        origin: Option<&OriginState>,
-    ) -> u64 {
+    fn effective_span_limit(max_span: u64, adaptive: bool, origin: Option<&OriginState>) -> u64 {
         if adaptive && origin.is_some_and(|o| o.ewma_rtt_us.load(Ordering::Relaxed) == 0) {
             max_span.min(COLD_SPAN_CAP_BYTES)
         } else {
@@ -582,15 +580,15 @@ mod native {
                             offset: w.offset,
                             len: w.len,
                         };
-                        let outcome =
-                            slice_coalesced_span_item(uri, self.start, self.end, req, &resp).map(
-                                |slice| RangeResponse {
-                                    bytes: slice,
-                                    etag: resp.etag.clone(),
-                                    last_modified: resp.last_modified.clone(),
-                                    total_size: resp.total_size,
-                                },
-                            );
+                        let outcome = slice_coalesced_span_item(
+                            uri, self.start, self.end, req, &resp,
+                        )
+                        .map(|slice| RangeResponse {
+                            bytes: slice,
+                            etag: resp.etag.clone(),
+                            last_modified: resp.last_modified.clone(),
+                            total_size: resp.total_size,
+                        });
                         let _ = w.tx.send(outcome);
                     }
                 }
@@ -659,7 +657,9 @@ mod native {
                 origin.pending_batches.fetch_sub(1, Ordering::Release);
             }
             self.pending
-                .remove_if(&key, |_, batch| Arc::ptr_eq(&batch.flush_notify, &self.notify))
+                .remove_if(&key, |_, batch| {
+                    Arc::ptr_eq(&batch.flush_notify, &self.notify)
+                })
                 .map(|(_, batch)| batch)
         }
     }
@@ -972,8 +972,7 @@ mod native {
                 Entry::Vacant(entry) => {
                     let notify = Arc::new(Notify::new());
                     let hard_deadline = budget.min(now + max_window);
-                    let (flush, _) =
-                        classify_arrival(&new_items, 0, added_bytes, gap, span_limit);
+                    let (flush, _) = classify_arrival(&new_items, 0, added_bytes, gap, span_limit);
                     let until = if flush {
                         now
                     } else {
@@ -1314,13 +1313,8 @@ mod native {
                 let concurrency = max_concurrency
                     .min(store.config.max_span_concurrency)
                     .max(1);
-                let receivers = store.enqueue_ranges(
-                    &uri_owned,
-                    val_owned,
-                    &ranges,
-                    concurrency,
-                    origin_hint,
-                );
+                let receivers =
+                    store.enqueue_ranges(&uri_owned, val_owned, &ranges, concurrency, origin_hint);
                 let mut out = vec![Bytes::new(); receivers.len()];
                 let mut pending: FuturesUnordered<_> = receivers
                     .into_iter()
@@ -1361,8 +1355,7 @@ mod native {
             max_bytes: usize,
             validator: Option<&RemoteValidator>,
         ) -> impl Future<Output = Result<crate::ConditionalBytes, IoError>> + MaybeSend {
-            self.inner
-                .get_object_conditional(uri, max_bytes, validator)
+            self.inner.get_object_conditional(uri, max_bytes, validator)
         }
 
         fn is_unchanged(

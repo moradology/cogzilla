@@ -30,7 +30,13 @@ pub(crate) async fn load_wgs84_zones<S: ByteStore + Clone>(
     uri: &str,
     bbox: Option<[f64; 4]>,
 ) -> Result<(Vec<ZoneFeature>, CrsModel), MlError> {
-    load_zones(store, uri, |crs| bbox.map(|bb| wgs84_bbox_to_crs(crs, bb)).transpose(), None).await
+    load_zones(
+        store,
+        uri,
+        |crs| bbox.map(|bb| wgs84_bbox_to_crs(crs, bb)).transpose(),
+        None,
+    )
+    .await
 }
 
 pub(crate) fn wgs84_bbox_to_crs(crs: &CrsModel, bb: [f64; 4]) -> Result<[f64; 4], MlError> {

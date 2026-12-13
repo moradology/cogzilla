@@ -145,7 +145,6 @@ impl TileWindow {
         };
         Ok((ctx.get_blocks(cog, ifd_idx, &indices).await?, is_planar))
     }
-
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -196,11 +195,30 @@ impl TileWindow {
         spec: StitchTileSpec<f32>,
         dst: &mut [f32],
     ) -> Result<(), cogzilla_rt::WorkError> {
-        self.for_each_tile_rect(probe, tiles, spec.band_in_tile, spec.tile_w, spec.tile_h, |data, lx0, ly0, w, h, dx0, dy0| {
-            cogzilla_kernel::copy_band_data_rect_to_f32(
-                data, spec.tile_w, lx0, ly0, w, h, dst, self.win_w, dx0, dy0, spec.eff_nodata, spec.scale_off, true,
-            );
-        })
+        self.for_each_tile_rect(
+            probe,
+            tiles,
+            spec.band_in_tile,
+            spec.tile_w,
+            spec.tile_h,
+            |data, lx0, ly0, w, h, dx0, dy0| {
+                cogzilla_kernel::copy_band_data_rect_to_f32(
+                    data,
+                    spec.tile_w,
+                    lx0,
+                    ly0,
+                    w,
+                    h,
+                    dst,
+                    self.win_w,
+                    dx0,
+                    dy0,
+                    spec.eff_nodata,
+                    spec.scale_off,
+                    true,
+                );
+            },
+        )
     }
 
     pub(crate) fn stitch_tiles(
@@ -222,11 +240,30 @@ impl TileWindow {
         spec: StitchTileSpec<f64>,
         dst: &mut [f64],
     ) -> Result<(), cogzilla_rt::WorkError> {
-        self.for_each_tile_rect(probe, tiles, spec.band_in_tile, spec.tile_w, spec.tile_h, |data, lx0, ly0, w, h, dx0, dy0| {
-            cogzilla_kernel::copy_band_data_rect_to_f64(
-                data, spec.tile_w, lx0, ly0, w, h, dst, self.win_w, dx0, dy0, spec.eff_nodata, spec.scale_off, true,
-            );
-        })
+        self.for_each_tile_rect(
+            probe,
+            tiles,
+            spec.band_in_tile,
+            spec.tile_w,
+            spec.tile_h,
+            |data, lx0, ly0, w, h, dx0, dy0| {
+                cogzilla_kernel::copy_band_data_rect_to_f64(
+                    data,
+                    spec.tile_w,
+                    lx0,
+                    ly0,
+                    w,
+                    h,
+                    dst,
+                    self.win_w,
+                    dx0,
+                    dy0,
+                    spec.eff_nodata,
+                    spec.scale_off,
+                    true,
+                );
+            },
+        )
     }
 
     pub(crate) fn stitch_tiles_f64(
@@ -322,10 +359,7 @@ pub(crate) fn empty_band_stats_json(
     feature = "zarr",
     all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32"))
 ))]
-pub(crate) fn empty_single_band_stats_json(
-    desc: &str,
-    opts: &StatsOptions,
-) -> serde_json::Value {
+pub(crate) fn empty_single_band_stats_json(desc: &str, opts: &StatsOptions) -> serde_json::Value {
     serde_json::json!({ "b1": empty_band_stats_json(desc, None, opts) })
 }
 
@@ -376,7 +410,11 @@ pub(crate) fn stitch_parallel<T: Sync, R: Send>(
     }
     #[cfg(target_arch = "wasm32")]
     let _ = n_px;
-    items.iter().enumerate().map(|(i, item)| f(i, item)).collect()
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| f(i, item))
+        .collect()
 }
 
 fn indexed_stats_object(vals: Vec<serde_json::Value>) -> serde_json::Value {
@@ -410,7 +448,12 @@ impl ExactGeomContext {
         };
         let geom = ZonalGeom::new(proj.clone(), ground, Coverage::DEFAULT_MAX_CELLS)?;
         let w = geom.window();
-        Ok(Self { geom, win_w: w.width, win_h: w.height, n_px: w.width.saturating_mul(w.height) })
+        Ok(Self {
+            geom,
+            win_w: w.width,
+            win_h: w.height,
+            n_px: w.width.saturating_mul(w.height),
+        })
     }
 
     /// Per-cell coverage over the window.
@@ -446,10 +489,18 @@ impl ExactGeomContext {
     ) -> Option<Vec<serde_json::Value>> {
         let area_model = self.geom.full_cell_areas()?;
         let vals = try_gpu_weighted_polygon_bands(
-            gpu?, pairs, self.cov(), self.win_w, self.win_h, area_model,
-            self.geom.total_area_px(), opts,
+            gpu?,
+            pairs,
+            self.cov(),
+            self.win_w,
+            self.win_h,
+            area_model,
+            self.geom.total_area_px(),
+            opts,
         )?;
-        stats.gpu_dispatches.fetch_add(vals.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        stats
+            .gpu_dispatches
+            .fetch_add(vals.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Some(vals)
     }
 
@@ -480,7 +531,9 @@ impl ExactGeomContext {
                 },
             )
         {
-            stats.gpu_dispatches.fetch_add(vals.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            stats
+                .gpu_dispatches
+                .fetch_add(vals.len() as u64, std::sync::atomic::Ordering::Relaxed);
             return Ok(indexed_stats_object(vals));
         }
 
@@ -491,7 +544,12 @@ impl ExactGeomContext {
             let slot_bufs: Vec<Option<&[f32]>> = prog
                 .used_bands
                 .iter()
-                .map(|&b1| band_bufs.iter().find(|(k, _)| *k == b1).map(|(_, buf)| buf.as_slice()))
+                .map(|&b1| {
+                    band_bufs
+                        .iter()
+                        .find(|(k, _)| *k == b1)
+                        .map(|(_, buf)| buf.as_slice())
+                })
                 .collect();
             let allow_nan = prog.contains_where();
             let eval_chunk = |start: usize, dst: &mut [f32]| {
@@ -542,7 +600,8 @@ impl ExactGeomContext {
             expr_bufs.push((desc.as_str(), expr_px));
         }
 
-        let pairs: Vec<(&str, &[f32])> = expr_bufs.iter().map(|(d, b)| (*d, b.as_slice())).collect();
+        let pairs: Vec<(&str, &[f32])> =
+            expr_bufs.iter().map(|(d, b)| (*d, b.as_slice())).collect();
         if let Some(vals) = self.try_gpu_bands(gpu, stats, &pairs, opts) {
             return Ok(indexed_stats_object(vals));
         }
@@ -551,7 +610,9 @@ impl ExactGeomContext {
             .into_iter()
             .map(|(desc, expr_px)| {
                 let expr_opts = StatsOptions {
-                    hist_dtype: opts.hist_dtype.or(Some(HistDtype::for_expression(desc, band_dtype))),
+                    hist_dtype: opts
+                        .hist_dtype
+                        .or(Some(HistDtype::for_expression(desc, band_dtype))),
                     ..opts.clone()
                 };
                 self.stats_for_plane(&expr_px, desc, &expr_opts)
@@ -657,7 +718,11 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         PlanarConfig::Planar => sel_bands.len(),
     };
     let (ifd_idx, proj) = match admit_exact_window(
-        &cog.index.ifds, pm, crs, max_size, opts,
+        &cog.index.ifds,
+        pm,
+        crs,
+        max_size,
+        opts,
         ExactWindowCaps {
             block_multiplier: Some(block_mult),
             retained_bands: (!stream_chunky).then_some(sel_bands.len()),
@@ -666,9 +731,16 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     )? {
         ExactWindowAdmission::Empty => {
             let entries: Vec<(String, String)> = if let Some(ref exprs) = opts.expressions {
-                exprs.iter().enumerate().map(|(i, (d, _))| (format!("b{}", i + 1), d.clone())).collect()
+                exprs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (d, _))| (format!("b{}", i + 1), d.clone()))
+                    .collect()
             } else {
-                sel_bands.iter().map(|&b1| (format!("b{b1}"), band_description(cog, b1))).collect()
+                sel_bands
+                    .iter()
+                    .map(|&b1| (format!("b{b1}"), band_description(cog, b1)))
+                    .collect()
             };
             return Ok(Some(empty_zonal_stats_json(entries, geom_kind, opts)));
         }
@@ -708,7 +780,9 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         ),
     )?;
 
-    let (all_tiles, is_planar) = win.fetch_cog_tiles(engine, cog, ifd_idx, &sel_bands).await?;
+    let (all_tiles, is_planar) = win
+        .fetch_cog_tiles(engine, cog, ifd_idx, &sel_bands)
+        .await?;
     let has_f64_band = all_tiles.iter().flatten().any(|t| {
         t.bands.iter().any(|b| {
             matches!(
@@ -720,8 +794,8 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
             )
         })
     });
-    let use_f64 =
-        opts.expressions.is_none() && (ifd.sample_type.needs_f64() || has_f64_band || unscale_needs_f64);
+    let use_f64 = opts.expressions.is_none()
+        && (ifd.sample_type.needs_f64() || has_f64_band || unscale_needs_f64);
     let eff_nodata_f64 = nodata_override
         .or(cog.index.nodata_f64)
         .or_else(|| cog.index.nodata.map(f64::from));
@@ -732,7 +806,9 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
         {
             None
         } else {
-            cog.index.nodata_f64.or_else(|| cog.index.nodata.map(f64::from))
+            cog.index
+                .nodata_f64
+                .or_else(|| cog.index.nodata.map(f64::from))
         }
     });
 
@@ -744,16 +820,25 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     if opts_owned.expressions.is_none() {
         opts_owned.hist_dtype.get_or_insert(band_dtype);
     }
-    let band_descs: Vec<String> = sel_bands.iter().map(|&b1| band_description(cog, b1)).collect();
+    let band_descs: Vec<String> = sel_bands
+        .iter()
+        .map(|&b1| band_description(cog, b1))
+        .collect();
     let band_scale_offs: Vec<Option<(f32, f32)>> = if !use_f64 {
-        sel_bands.iter().map(|&b1| scale_offset(cog, (b1 - 1) as usize, unscale)).collect()
+        sel_bands
+            .iter()
+            .map(|&b1| scale_offset(cog, (b1 - 1) as usize, unscale))
+            .collect()
     } else {
         Vec::new()
     };
     // Expressions stay on f32 planes; a band whose scale/offset f32 cannot hold is unscaled
     // in f64 there and then narrowed, as `/statistics` expressions do.
     let band_scale_offs_f64: Vec<Option<(f64, f64)>> = if use_f64 || unscale_needs_f64 {
-        sel_bands.iter().map(|&b1| scale_offset_f64(cog, (b1 - 1) as usize, unscale)).collect()
+        sel_bands
+            .iter()
+            .map(|&b1| scale_offset_f64(cog, (b1 - 1) as usize, unscale))
+            .collect()
     } else {
         Vec::new()
     };
@@ -765,145 +850,187 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     let gpu_stats_counter = Arc::clone(&engine.stats);
     let gcp_poly = ifd.gcp_poly.clone();
     let admitted_tiles = Admitted::with_lease(all_tiles, work_lease);
-    let compute_cpu = move |probe: &cogzilla_rt::work::CancelProbe| -> Result<serde_json::Value, TilerError> {
-        let (all_tiles, _work_lease) = admitted_tiles.into_parts();
-        // Stitch retained planes INSIDE the heavy CPU permit so concurrent requests cannot
-        // allocate hundreds of MiB of f32/f64 planes while waiting for `heavy_cpu_sem` (#1690).
-        let mut streamed_chunky_tiles = None;
-        let mut band_bufs_f64: Vec<(u16, Vec<f64>)> = Vec::new();
-        let band_bufs: Vec<(u16, Vec<f32>)> = if stream_chunky && !is_planar {
-            streamed_chunky_tiles = Some(all_tiles);
-            Vec::new()
-        } else if use_f64 {
-            let per_band = win.blocks_x * win.blocks_y;
-            band_bufs_f64 = stitch_parallel(&sel_bands, win.n_px, &|bi, &b1| {
-                let b0 = (b1 - 1) as usize;
-                let (slice, band_in_tile) = if is_planar {
-                    (&all_tiles[bi * per_band..(bi + 1) * per_band], 0)
-                } else {
-                    (&all_tiles[..], b0)
-                };
-                Ok::<_, cogzilla_rt::WorkError>((
-                    b1,
-                    win.stitch_tiles_f64(
-                        probe,
-                        slice,
-                        StitchTileSpec { band_in_tile, tile_w: win.tw, tile_h: win.th, eff_nodata: eff_nodata_f64, scale_off: band_scale_offs_f64[bi] },
-                    )?,
-                ))
-            }).into_iter().collect::<Result<Vec<_>, _>>()?;
-            drop(all_tiles);
-            Vec::new()
-        } else {
-            let per_band = win.blocks_x * win.blocks_y;
-            let bufs = stitch_parallel(&sel_bands, win.n_px, &|bi, &b1| {
-                let b0 = (b1 - 1) as usize;
-                let (slice, band_in_tile) = if is_planar {
-                    (&all_tiles[bi * per_band..(bi + 1) * per_band], 0)
-                } else {
-                    (&all_tiles[..], b0)
-                };
-                if let Some(&Some((sc, off))) = band_scale_offs_f64.get(bi)
-                    && crate::statistics::scale_offset_needs_f64(sc, off)
-                {
-                    let px = win.stitch_tiles_f64(
-                        probe,
-                        slice,
-                        StitchTileSpec { band_in_tile, tile_w: win.tw, tile_h: win.th, eff_nodata: eff_nodata_f64, scale_off: Some((sc, off)) },
-                    )?;
-                    return Ok((b1, px.into_iter().map(|v| v as f32).collect()));
-                }
-                Ok::<_, cogzilla_rt::WorkError>((
-                    b1,
-                    win.stitch_tiles(
-                        probe,
-                        slice,
-                        StitchTileSpec { band_in_tile, tile_w: win.tw, tile_h: win.th, eff_nodata, scale_off: band_scale_offs[bi] },
-                    )?,
-                ))
-            }).into_iter().collect::<Result<Vec<_>, _>>()?;
-            drop(all_tiles);
-            bufs
-        };
-        probe.check()?;
-        let geom = ExactGeomContext::build(&proj, &crs_owned, &p2c, gcp_poly.as_deref())
-            .map_err(|e| TilerError::BadRequest(e.to_string()))?;
-        if let Some(ref exprs) = opts_owned.expressions {
-            return Ok(geom.eval_expr_stats(
-                &band_bufs, &crate::ExprProgram::wrap_all(exprs), &opts_owned, band_dtype, gpu_opt.as_deref(), &gpu_stats_counter,
-            )?);
-        }
-        let mut out = serde_json::Map::new();
-        if let Some(ref tiles) = streamed_chunky_tiles {
-            if use_f64 {
-                let mut pixels = vec![f64::NAN; win.n_px];
-                for (bi_sel, (&b1, desc)) in sel_bands.iter().zip(band_descs.iter()).enumerate() {
-                    if bi_sel > 0 {
-                        pixels.fill(f64::NAN);
+    let compute_cpu =
+        move |probe: &cogzilla_rt::work::CancelProbe| -> Result<serde_json::Value, TilerError> {
+            let (all_tiles, _work_lease) = admitted_tiles.into_parts();
+            // Stitch retained planes INSIDE the heavy CPU permit so concurrent requests cannot
+            // allocate hundreds of MiB of f32/f64 planes while waiting for `heavy_cpu_sem` (#1690).
+            let mut streamed_chunky_tiles = None;
+            let mut band_bufs_f64: Vec<(u16, Vec<f64>)> = Vec::new();
+            let band_bufs: Vec<(u16, Vec<f32>)> = if stream_chunky && !is_planar {
+                streamed_chunky_tiles = Some(all_tiles);
+                Vec::new()
+            } else if use_f64 {
+                let per_band = win.blocks_x * win.blocks_y;
+                band_bufs_f64 = stitch_parallel(&sel_bands, win.n_px, &|bi, &b1| {
+                    let b0 = (b1 - 1) as usize;
+                    let (slice, band_in_tile) = if is_planar {
+                        (&all_tiles[bi * per_band..(bi + 1) * per_band], 0)
+                    } else {
+                        (&all_tiles[..], b0)
+                    };
+                    Ok::<_, cogzilla_rt::WorkError>((
+                        b1,
+                        win.stitch_tiles_f64(
+                            probe,
+                            slice,
+                            StitchTileSpec {
+                                band_in_tile,
+                                tile_w: win.tw,
+                                tile_h: win.th,
+                                eff_nodata: eff_nodata_f64,
+                                scale_off: band_scale_offs_f64[bi],
+                            },
+                        )?,
+                    ))
+                })
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+                drop(all_tiles);
+                Vec::new()
+            } else {
+                let per_band = win.blocks_x * win.blocks_y;
+                let bufs = stitch_parallel(&sel_bands, win.n_px, &|bi, &b1| {
+                    let b0 = (b1 - 1) as usize;
+                    let (slice, band_in_tile) = if is_planar {
+                        (&all_tiles[bi * per_band..(bi + 1) * per_band], 0)
+                    } else {
+                        (&all_tiles[..], b0)
+                    };
+                    if let Some(&Some((sc, off))) = band_scale_offs_f64.get(bi)
+                        && crate::statistics::scale_offset_needs_f64(sc, off)
+                    {
+                        let px = win.stitch_tiles_f64(
+                            probe,
+                            slice,
+                            StitchTileSpec {
+                                band_in_tile,
+                                tile_w: win.tw,
+                                tile_h: win.th,
+                                eff_nodata: eff_nodata_f64,
+                                scale_off: Some((sc, off)),
+                            },
+                        )?;
+                        return Ok((b1, px.into_iter().map(|v| v as f32).collect()));
                     }
-                    win.stitch_tiles_into_f64(
-                        probe,
-                        tiles,
-                        StitchTileSpec {
-                            band_in_tile: (b1 - 1) as usize,
-                            tile_w: win.tw,
-                            tile_h: win.th,
-                            eff_nodata: eff_nodata_f64,
-                            scale_off: band_scale_offs_f64[bi_sel],
-                        },
-                        &mut pixels,
-                    )?;
+                    Ok::<_, cogzilla_rt::WorkError>((
+                        b1,
+                        win.stitch_tiles(
+                            probe,
+                            slice,
+                            StitchTileSpec {
+                                band_in_tile,
+                                tile_w: win.tw,
+                                tile_h: win.th,
+                                eff_nodata,
+                                scale_off: band_scale_offs[bi],
+                            },
+                        )?,
+                    ))
+                })
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+                drop(all_tiles);
+                bufs
+            };
+            probe.check()?;
+            let geom = ExactGeomContext::build(&proj, &crs_owned, &p2c, gcp_poly.as_deref())
+                .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+            if let Some(ref exprs) = opts_owned.expressions {
+                return Ok(geom.eval_expr_stats(
+                    &band_bufs,
+                    &crate::ExprProgram::wrap_all(exprs),
+                    &opts_owned,
+                    band_dtype,
+                    gpu_opt.as_deref(),
+                    &gpu_stats_counter,
+                )?);
+            }
+            let mut out = serde_json::Map::new();
+            if let Some(ref tiles) = streamed_chunky_tiles {
+                if use_f64 {
+                    let mut pixels = vec![f64::NAN; win.n_px];
+                    for (bi_sel, (&b1, desc)) in sel_bands.iter().zip(band_descs.iter()).enumerate()
+                    {
+                        if bi_sel > 0 {
+                            pixels.fill(f64::NAN);
+                        }
+                        win.stitch_tiles_into_f64(
+                            probe,
+                            tiles,
+                            StitchTileSpec {
+                                band_in_tile: (b1 - 1) as usize,
+                                tile_w: win.tw,
+                                tile_h: win.th,
+                                eff_nodata: eff_nodata_f64,
+                                scale_off: band_scale_offs_f64[bi_sel],
+                            },
+                            &mut pixels,
+                        )?;
+                        probe.check()?;
+                        out.insert(
+                            format!("b{b1}"),
+                            geom.stats_for_plane_f64(&pixels, desc, &opts_owned)?,
+                        );
+                    }
+                } else {
+                    let mut pixels = vec![f32::NAN; win.n_px];
+                    for (bi_sel, (&b1, desc)) in sel_bands.iter().zip(band_descs.iter()).enumerate()
+                    {
+                        if bi_sel > 0 {
+                            pixels.fill(f32::NAN);
+                        }
+                        win.stitch_tiles_into(
+                            probe,
+                            tiles,
+                            StitchTileSpec {
+                                band_in_tile: (b1 - 1) as usize,
+                                tile_w: win.tw,
+                                tile_h: win.th,
+                                eff_nodata,
+                                scale_off: band_scale_offs[bi_sel],
+                            },
+                            &mut pixels,
+                        )?;
+                        probe.check()?;
+                        out.insert(
+                            format!("b{b1}"),
+                            geom.stats_for_plane(&pixels, desc, &opts_owned)?,
+                        );
+                    }
+                }
+            } else if use_f64 {
+                for ((b1, pixels), desc) in band_bufs_f64.iter().zip(band_descs.iter()) {
                     probe.check()?;
-                    out.insert(format!("b{b1}"), geom.stats_for_plane_f64(&pixels, desc, &opts_owned)?);
+                    out.insert(
+                        format!("b{b1}"),
+                        geom.stats_for_plane_f64(pixels, desc, &opts_owned)?,
+                    );
                 }
             } else {
-                let mut pixels = vec![f32::NAN; win.n_px];
-                for (bi_sel, (&b1, desc)) in sel_bands.iter().zip(band_descs.iter()).enumerate() {
-                    if bi_sel > 0 {
-                        pixels.fill(f32::NAN);
+                let pairs: Vec<(&str, &[f32])> = band_bufs
+                    .iter()
+                    .zip(band_descs.iter())
+                    .map(|((_, px), d)| (d.as_str(), px.as_slice()))
+                    .collect();
+                if let Some(vals) =
+                    geom.try_gpu_bands(gpu_opt.as_deref(), &gpu_stats_counter, &pairs, &opts_owned)
+                {
+                    for ((b1, _), val) in band_bufs.iter().zip(vals) {
+                        out.insert(format!("b{b1}"), val);
                     }
-                    win.stitch_tiles_into(
-                        probe,
-                        tiles,
-                        StitchTileSpec {
-                            band_in_tile: (b1 - 1) as usize,
-                            tile_w: win.tw,
-                            tile_h: win.th,
-                            eff_nodata,
-                            scale_off: band_scale_offs[bi_sel],
-                        },
-                        &mut pixels,
-                    )?;
+                    return Ok(serde_json::Value::Object(out));
+                }
+                for ((b1, pixels), desc) in band_bufs.iter().zip(band_descs.iter()) {
                     probe.check()?;
-                    out.insert(format!("b{b1}"), geom.stats_for_plane(&pixels, desc, &opts_owned)?);
+                    out.insert(
+                        format!("b{b1}"),
+                        geom.stats_for_plane(pixels, desc, &opts_owned)?,
+                    );
                 }
             }
-        } else if use_f64 {
-            for ((b1, pixels), desc) in band_bufs_f64.iter().zip(band_descs.iter()) {
-                probe.check()?;
-                out.insert(format!("b{b1}"), geom.stats_for_plane_f64(pixels, desc, &opts_owned)?);
-            }
-        } else {
-            let pairs: Vec<(&str, &[f32])> = band_bufs
-                .iter()
-                .zip(band_descs.iter())
-                .map(|((_, px), d)| (d.as_str(), px.as_slice()))
-                .collect();
-            if let Some(vals) =
-                geom.try_gpu_bands(gpu_opt.as_deref(), &gpu_stats_counter, &pairs, &opts_owned)
-            {
-                for ((b1, _), val) in band_bufs.iter().zip(vals) {
-                    out.insert(format!("b{b1}"), val);
-                }
-                return Ok(serde_json::Value::Object(out));
-            }
-            for ((b1, pixels), desc) in band_bufs.iter().zip(band_descs.iter()) {
-                probe.check()?;
-                out.insert(format!("b{b1}"), geom.stats_for_plane(pixels, desc, &opts_owned)?);
-            }
-        }
-        Ok(serde_json::Value::Object(out))
-    };
+            Ok(serde_json::Value::Object(out))
+        };
 
     let res = if win.n_px >= 65_536 || stitched_working_bytes >= 256 * 1024 {
         engine.run_heavy_cpu_owned(compute_cpu).await
@@ -925,16 +1052,26 @@ fn estimate_native_zonal_working_bytes(
     area_weighted: bool,
 ) -> Option<u64> {
     let is_planar_est = matches!(ifd.planar_config, PlanarConfig::Planar);
-    let n_fetch_blocks = win.blocks_x.checked_mul(win.blocks_y)?.checked_mul(block_mult)?;
+    let n_fetch_blocks = win
+        .blocks_x
+        .checked_mul(win.blocks_y)?
+        .checked_mul(block_mult)?;
     let pinned_tiles_bytes = ifd_decoded_blocks_bytes(ifd, n_fetch_blocks)?;
-    let retained_planes_est = if stream_chunky && !is_planar_est { 1 } else { sel_band_count.max(1) };
+    let retained_planes_est = if stream_chunky && !is_planar_est {
+        1
+    } else {
+        sel_band_count.max(1)
+    };
     let stitched_est_bytes = cogzilla_rt::checked_working_bytes(&[
         win.n_px,
         retained_planes_est,
         if f64_planes { 8 } else { 4 },
     ])?;
-    let eval_bytes = exact_zonal_eval_bytes(win.win_w, win.r1.saturating_sub(win.r0), area_weighted)?;
-    pinned_tiles_bytes.checked_add(stitched_est_bytes)?.checked_add(eval_bytes)
+    let eval_bytes =
+        exact_zonal_eval_bytes(win.win_w, win.r1.saturating_sub(win.r0), area_weighted)?;
+    pinned_tiles_bytes
+        .checked_add(stitched_est_bytes)?
+        .checked_add(eval_bytes)
 }
 
 #[cfg(test)]

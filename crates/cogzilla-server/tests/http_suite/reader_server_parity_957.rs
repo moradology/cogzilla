@@ -115,15 +115,35 @@ fn write_temporal_zarr_v2(root: &Path) {
         vals.push(10.0 + i as f32);
     }
     for i in 0..16 {
-        vals.push(if i == 0 { f32::NAN } else { 100.0 + (i as f32) * 2.0 });
+        vals.push(if i == 0 {
+            f32::NAN
+        } else {
+            100.0 + (i as f32) * 2.0
+        });
     }
     let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
         .coord_f64("time", &[0.0, 1.0], json!({}))
-        .coord_f64("x", &[0.5, 1.5, 2.5, 3.5], json!({"standard_name": "longitude"}))
-        .coord_f64("y", &[3.5, 2.5, 1.5, 0.5], json!({"standard_name": "latitude"}))
-        .array_meta("temp", &[2, 4, 4], &[2, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+        .coord_f64(
+            "x",
+            &[0.5, 1.5, 2.5, 3.5],
+            json!({"standard_name": "longitude"}),
+        )
+        .coord_f64(
+            "y",
+            &[3.5, 2.5, 1.5, 0.5],
+            json!({"standard_name": "latitude"}),
+        )
+        .array_meta(
+            "temp",
+            &[2, 4, 4],
+            &[2, 4, 4],
+            "<f4",
+            &["time", "y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("temp", &[0, 0, 0], raw)
         .write_to_dir(root);
 }
@@ -144,7 +164,9 @@ async fn cog_reader_vs_http_info_point_statistics_f32_with_nodata() {
     let r_info = reader.info();
     let h_info = get_ok_json(&engine, &format!("/cog/info?url={url}")).await;
 
-    let h_wgs84 = h_info["wgs84_bounds"].as_array().expect("wgs84_bounds array");
+    let h_wgs84 = h_info["wgs84_bounds"]
+        .as_array()
+        .expect("wgs84_bounds array");
     for i in 0..4 {
         assert!(
             (r_info.bounds_wgs84[i] - h_wgs84[i].as_f64().unwrap()).abs() < 1e-6,
@@ -153,12 +175,24 @@ async fn cog_reader_vs_http_info_point_statistics_f32_with_nodata() {
             h_wgs84[i]
         );
     }
-    assert_eq!(u64::from(r_info.minzoom), h_info["minzoom"].as_u64().unwrap());
-    assert_eq!(u64::from(r_info.maxzoom), h_info["maxzoom"].as_u64().unwrap());
+    assert_eq!(
+        u64::from(r_info.minzoom),
+        h_info["minzoom"].as_u64().unwrap()
+    );
+    assert_eq!(
+        u64::from(r_info.maxzoom),
+        h_info["maxzoom"].as_u64().unwrap()
+    );
     assert_eq!(u64::from(r_info.width), h_info["width"].as_u64().unwrap());
     assert_eq!(u64::from(r_info.height), h_info["height"].as_u64().unwrap());
-    assert_eq!(u64::from(r_info.band_count), h_info["count"].as_u64().unwrap());
-    assert_eq!(sample_type_dtype_str(r_info.sample_type), h_info["dtype"].as_str().unwrap());
+    assert_eq!(
+        u64::from(r_info.band_count),
+        h_info["count"].as_u64().unwrap()
+    );
+    assert_eq!(
+        sample_type_dtype_str(r_info.sample_type),
+        h_info["dtype"].as_str().unwrap()
+    );
     assert_eq!(r_info.nodata, h_info["nodata_value"].as_f64());
 
     // 2a. point parity (valid pixel): CogReader::point() vs GET /cog/point/{lon},{lat}
@@ -168,7 +202,12 @@ async fn cog_reader_vs_http_info_point_statistics_f32_with_nodata() {
         .await
         .expect("reader valid point");
     let h_pt = get_ok_json(&engine, &format!("/cog/point/{lon},{lat}?url={url}")).await;
-    assert_json_approx_eq(&json!(r_pt.coordinates), &h_pt["coordinates"], 1e-9, "point.coordinates");
+    assert_json_approx_eq(
+        &json!(r_pt.coordinates),
+        &h_pt["coordinates"],
+        1e-9,
+        "point.coordinates",
+    );
     assert_json_approx_eq(&json!(r_pt.values), &h_pt["values"], 1e-5, "point.values");
     assert_eq!(json!(r_pt.band_names), h_pt["band_names"]);
     let sampled_val = r_pt.values[0].expect("valid pixel must be Some");
@@ -264,12 +303,24 @@ async fn cog_reader_vs_http_multiband_rgb_epsg3857_parity() {
         );
     }
     assert_eq!(r_info.band_count, 3);
-    assert_eq!(u64::from(r_info.band_count), h_info["count"].as_u64().unwrap());
+    assert_eq!(
+        u64::from(r_info.band_count),
+        h_info["count"].as_u64().unwrap()
+    );
     assert_eq!(u64::from(r_info.width), h_info["width"].as_u64().unwrap());
     assert_eq!(u64::from(r_info.height), h_info["height"].as_u64().unwrap());
-    assert_eq!(u64::from(r_info.minzoom), h_info["minzoom"].as_u64().unwrap());
-    assert_eq!(u64::from(r_info.maxzoom), h_info["maxzoom"].as_u64().unwrap());
-    assert_eq!(sample_type_dtype_str(r_info.sample_type), h_info["dtype"].as_str().unwrap());
+    assert_eq!(
+        u64::from(r_info.minzoom),
+        h_info["minzoom"].as_u64().unwrap()
+    );
+    assert_eq!(
+        u64::from(r_info.maxzoom),
+        h_info["maxzoom"].as_u64().unwrap()
+    );
+    assert_eq!(
+        sample_type_dtype_str(r_info.sample_type),
+        h_info["dtype"].as_str().unwrap()
+    );
 
     // 2. point parity at tile center
     let center_lon = (r_info.bounds_wgs84[0] + r_info.bounds_wgs84[2]) * 0.5;
@@ -284,7 +335,12 @@ async fn cog_reader_vs_http_multiband_rgb_epsg3857_parity() {
     )
     .await;
     assert_eq!(r_pt.values.len(), 3);
-    assert_json_approx_eq(&json!(r_pt.values), &h_pt["values"], 1e-5, "rgb.point.values");
+    assert_json_approx_eq(
+        &json!(r_pt.values),
+        &h_pt["values"],
+        1e-5,
+        "rgb.point.values",
+    );
     assert_eq!(json!(r_pt.band_names), h_pt["band_names"]);
 
     // 3. statistics parity (all bands + bidx subset)
@@ -330,7 +386,12 @@ async fn cog_reader_vs_http_multiband_rgb_epsg3857_parity() {
         &format!("/cog/statistics?url={url}&bidx=1&nodata={nd_val}"),
     )
     .await;
-    assert_json_approx_eq(&r_nd.to_json(), &h_nd, 1e-5, "rgb.statistics.nodata_override");
+    assert_json_approx_eq(
+        &r_nd.to_json(),
+        &h_nd,
+        1e-5,
+        "rgb.statistics.nodata_override",
+    );
 }
 
 #[tokio::test]
@@ -365,7 +426,9 @@ async fn zarr_reader_vs_http_info_point_statistics_parity() {
         &format!("/zarr/info?url={url}&variable=temp&sel=time=1"),
     )
     .await;
-    let h_bounds = h_info["wgs84_bounds"].as_array().expect("zarr info wgs84_bounds");
+    let h_bounds = h_info["wgs84_bounds"]
+        .as_array()
+        .expect("zarr info wgs84_bounds");
     for i in 0..4 {
         assert!(
             (r_info.bounds_wgs84[i] - h_bounds[i].as_f64().unwrap()).abs() < 1e-6,
@@ -374,8 +437,14 @@ async fn zarr_reader_vs_http_info_point_statistics_parity() {
     }
     assert_eq!(u64::from(r_info.width), h_info["width"].as_u64().unwrap());
     assert_eq!(u64::from(r_info.height), h_info["height"].as_u64().unwrap());
-    assert_eq!(u64::from(r_info.band_count), h_info["count"].as_u64().unwrap());
-    assert_eq!(sample_type_dtype_str(r_info.sample_type), h_info["dtype"].as_str().unwrap());
+    assert_eq!(
+        u64::from(r_info.band_count),
+        h_info["count"].as_u64().unwrap()
+    );
+    assert_eq!(
+        sample_type_dtype_str(r_info.sample_type),
+        h_info["dtype"].as_str().unwrap()
+    );
 
     // 2. point parity: ZarrReader::point() vs GET /zarr/point/{lon},{lat}
     let (lon, lat) = (2.5, 1.5);
@@ -388,8 +457,18 @@ async fn zarr_reader_vs_http_info_point_statistics_parity() {
         &format!("/zarr/point/{lon},{lat}?url={url}&variable=temp&sel=time=1"),
     )
     .await;
-    assert_json_approx_eq(&json!(r_pt.coordinates), &h_pt["coordinates"], 1e-9, "zarr.point.coordinates");
-    assert_json_approx_eq(&json!(r_pt.values), &h_pt["values"], 1e-5, "zarr.point.values");
+    assert_json_approx_eq(
+        &json!(r_pt.coordinates),
+        &h_pt["coordinates"],
+        1e-9,
+        "zarr.point.coordinates",
+    );
+    assert_json_approx_eq(
+        &json!(r_pt.values),
+        &h_pt["values"],
+        1e-5,
+        "zarr.point.values",
+    );
     assert_eq!(json!(r_pt.band_names), h_pt["band_names"]);
 
     // 3. statistics parity: ZarrReader::statistics() vs GET /zarr/statistics
@@ -402,5 +481,10 @@ async fn zarr_reader_vs_http_info_point_statistics_parity() {
         &format!("/zarr/statistics?url={url}&variable=temp&sel=time=1"),
     )
     .await;
-    assert_json_approx_eq(&r_stats.to_json(), &h_stats, 1e-5, "zarr.statistics.default");
+    assert_json_approx_eq(
+        &r_stats.to_json(),
+        &h_stats,
+        1e-5,
+        "zarr.statistics.default",
+    );
 }

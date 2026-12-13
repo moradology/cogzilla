@@ -40,7 +40,14 @@ fn ellipsoidal_area_and_40n_60n_cos_weighted_mean() {
     let win_w = 20usize;
     let win_h = 400usize;
     let step = 20.0 / win_h as f64;
-    let p2c = Affine2D { a: step, b: 0.0, c: 0.0, d: 0.0, e: -step, f: 60.0 };
+    let p2c = Affine2D {
+        a: step,
+        b: 0.0,
+        c: 0.0,
+        d: 0.0,
+        e: -step,
+        f: 60.0,
+    };
     let mut pixels = vec![0.0_f32; win_w * win_h];
     for r in 0..win_h {
         let lat_center = 60.0 - (r as f64 + 0.5) * step;
@@ -51,10 +58,15 @@ fn ellipsoidal_area_and_40n_60n_cos_weighted_mean() {
     let grid = ec_grid(&p2c, win_w as u32, win_h as u32, true).unwrap();
     let cov = full_coverage(win_w, win_h);
     let cells = cell_areas_in_crs(&CrsModel::WGS84, &grid, cov.window());
-    let weights =
-        ZonalWeights::Polygon { areas: AreaWeights::Cells(&cells), total_area_px: None };
+    let weights = ZonalWeights::Polygon {
+        areas: AreaWeights::Cells(&cells),
+        total_area_px: None,
+    };
     let st_weighted = zonal_json(&pixels, &cov, weights, &StatsOptions::default());
-    let unweighted = StatsOptions { area_weighted: false, ..Default::default() };
+    let unweighted = StatsOptions {
+        area_weighted: false,
+        ..Default::default()
+    };
     let st_unweighted = zonal_json(&pixels, &cov, weights, &unweighted);
 
     // Exact analytic WGS84 ellipsoidal mean latitude over 40..60N:
@@ -86,10 +98,20 @@ fn ellipsoidal_area_and_40n_60n_cos_weighted_mean() {
 
     // 3. Small UTM window: the area lattice short-circuits to a constant.
     let utm = CrsModel::from_epsg(32610).unwrap();
-    let p2c_utm = Affine2D { a: 30.0, b: 0.0, c: 500_000.0, d: 0.0, e: -30.0, f: 4_200_000.0 };
+    let p2c_utm = Affine2D {
+        a: 30.0,
+        b: 0.0,
+        c: 500_000.0,
+        d: 0.0,
+        e: -30.0,
+        f: 4_200_000.0,
+    };
     let utm_grid = ec_grid(&p2c_utm, 10, 10, false).unwrap();
     let utm_cells = cell_areas_in_crs(&utm, &utm_grid, Window::new(0, 0, 10, 10));
-    assert!(utm_cells.is_constant(), "small UTM window must short-circuit to Constant");
+    assert!(
+        utm_cells.is_constant(),
+        "small UTM window must short-circuit to Constant"
+    );
 
     // 4. An ellipsoidal equal-area CRS uses the exact constant cell area.
     let laea = CrsModel::from_epsg(3035).unwrap();
@@ -101,11 +123,20 @@ fn ellipsoidal_area_and_40n_60n_cos_weighted_mean() {
 #[test]
 fn q1_q2_q3_zero_cov_categorical_and_point_line_semantics() {
     let utm = CrsModel::from_epsg(32610).unwrap();
-    let p2c = Affine2D { a: 30.0, b: 0.0, c: 500_000.0, d: 0.0, e: -30.0, f: 4_200_000.0 };
+    let p2c = Affine2D {
+        a: 30.0,
+        b: 0.0,
+        c: 500_000.0,
+        d: 0.0,
+        e: -30.0,
+        f: 4_200_000.0,
+    };
     let grid = ec_grid(&p2c, 100, 100, false).unwrap();
     let cells = CellAreas::equal_area(&grid, 1.0).unwrap();
-    let poly_weights =
-        ZonalWeights::Polygon { areas: AreaWeights::Cells(&cells), total_area_px: None };
+    let poly_weights = ZonalWeights::Polygon {
+        areas: AreaWeights::Cells(&cells),
+        total_area_px: None,
+    };
 
     // Q1: Grid-aligned 3x3 square surrounded by extreme outlier neighbors (-999, +999)
     // with floating-point edge-touch perturbation (1e-15).
@@ -136,23 +167,39 @@ fn q1_q2_q3_zero_cov_categorical_and_point_line_semantics() {
     // Q2: categorical=true returns [[counts], [values]] histogram + categories map
     let cat_px = vec![1.0f32; 1600];
     let cat_cov = full_coverage(40, 40);
-    let cat_opts = StatsOptions { categorical: true, ..Default::default() };
+    let cat_opts = StatsOptions {
+        categorical: true,
+        ..Default::default()
+    };
     let st_cat = zonal_json(&cat_px, &cat_cov, poly_weights, &cat_opts);
     assert_eq!(st_cat["histogram"], serde_json::json!([[1600.0], [1.0]]));
     assert_eq!(st_cat["categories"]["1"], serde_json::json!(1600.0));
-    assert_eq!(st_cat["category_areas"]["1"], serde_json::json!(1_440_000.0));
+    assert_eq!(
+        st_cat["category_areas"]["1"],
+        serde_json::json!(1_440_000.0)
+    );
 
-    let cat_opts2 =
-        StatsOptions { categorical: true, categories: Some(vec![1.0, 2.0]), ..Default::default() };
+    let cat_opts2 = StatsOptions {
+        categorical: true,
+        categories: Some(vec![1.0, 2.0]),
+        ..Default::default()
+    };
     let st_cat2 = zonal_json(&cat_px, &cat_cov, poly_weights, &cat_opts2);
-    assert_eq!(st_cat2["histogram"], serde_json::json!([[1600.0, 0.0], [1.0, 2.0]]));
+    assert_eq!(
+        st_cat2["histogram"],
+        serde_json::json!([[1600.0, 0.0], [1.0, 2.0]])
+    );
 
     // Q3: Point -> count=1, area=null; 100-px diagonal LineString -> count=141.421..., area=null,
     // length in m
     let pt_cov = Coverage::rasterize(&[], &[], &[[2.5, 2.5]], Window::new(0, 0, 5, 5)).unwrap();
     let st_pt = zonal_json(&[42.0f32; 25], &pt_cov, ZonalWeights::Point, &opts);
     assert_eq!(st_pt["count"].as_f64().unwrap(), 1.0);
-    assert!(st_pt["area"].is_null(), "Point must have area=null, got {:?}", st_pt["area"]);
+    assert!(
+        st_pt["area"].is_null(),
+        "Point must have area=null, got {:?}",
+        st_pt["area"]
+    );
 
     // A line given in the grid's own UTM coordinates.
     let (x0, y0) = p2c.forward(0.0, 0.0);
@@ -163,10 +210,16 @@ fn q1_q2_q3_zero_cov_categorical_and_point_line_semantics() {
     )
     .unwrap();
     let projected = pm.project(&grid);
-    let zone = ZonalGeom::new(projected, GroundMapping::Crs(&utm), Coverage::DEFAULT_MAX_CELLS)
-        .unwrap();
+    let zone = ZonalGeom::new(
+        projected,
+        GroundMapping::Crs(&utm),
+        Coverage::DEFAULT_MAX_CELLS,
+    )
+    .unwrap();
     let w = zone.window();
-    let st_line = zone.stats_json(&vec![5.0f32; w.width * w.height], "b1", &opts).unwrap();
+    let st_line = zone
+        .stats_json(&vec![5.0f32; w.width * w.height], "b1", &opts)
+        .unwrap();
     let expected_px = 100.0 * std::f64::consts::SQRT_2;
     assert!(
         (st_line["count"].as_f64().unwrap() - expected_px).abs() < 1e-6,

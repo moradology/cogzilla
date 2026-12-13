@@ -130,7 +130,9 @@ impl BakeArgs {
 }
 
 async fn run_bake(args: BakeArgs) {
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     let req = args.into_request(cores);
     let engine = cogzilla_server::TileEngine::boot(Config::global().engine_boot_config());
     match bake_cog_pmtiles(&engine, &req).await {
@@ -204,10 +206,8 @@ fn format_print_config(
     for (var, val, source) in library_entries {
         let _ = writeln!(out, "{var}={val} ({source})");
     }
-    let mut stderr_warnings: Vec<String> = warnings
-        .iter()
-        .map(|w| format!("warning: {w}"))
-        .collect();
+    let mut stderr_warnings: Vec<String> =
+        warnings.iter().map(|w| format!("warning: {w}")).collect();
     if let Some(noop) = cfg.disk_cache_noop_warning() {
         stderr_warnings.push(format!("warning: {noop}"));
     }
@@ -322,7 +322,11 @@ async fn async_main() {
         };
         match engine.register_local_scene(name, &paths) {
             Ok(cogs) => {
-                tracing::info!(scene = name, assets = cogs.len(), "registered multi-COG scene");
+                tracing::info!(
+                    scene = name,
+                    assets = cogs.len(),
+                    "registered multi-COG scene"
+                );
             }
             Err(e) => {
                 eprintln!("Failed to open scene '{name}': {e}");

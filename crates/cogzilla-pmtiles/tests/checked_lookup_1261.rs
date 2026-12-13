@@ -55,9 +55,7 @@ fn sync_lookup_rejects_invalid_xyz_before_fetching_and_bounds_leaf_depth() {
 
     // Truncated directory read returns InvalidDirectory.
     let err = header
-        .find_tile(TileCoord::new(5, 2, 3), |_range: ByteRange| {
-            Ok(&[0u8][..])
-        })
+        .find_tile(TileCoord::new(5, 2, 3), |_range: ByteRange| Ok(&[0u8][..]))
         .unwrap_err();
     assert!(matches!(err, PmTilesError::InvalidDirectory(_)));
 

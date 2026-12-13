@@ -10,7 +10,10 @@ async fn method_not_allowed_opt_and_resp_set_status_body_and_allow_header() {
     let resp = method_not_allowed_resp("GET, HEAD, OPTIONS");
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(resp.headers().get(ALLOW).unwrap(), "GET, HEAD, OPTIONS");
-    assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "application/json");
+    assert_eq!(
+        resp.headers().get(CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["detail"], "Method Not Allowed");
@@ -75,8 +78,11 @@ fn build_style_for_output_handles_multiband_upgrade_and_algorithm_bands() {
 
 #[test]
 fn finalize_prepared_render_style_to_render_plan_and_finalize_output() {
-    let pq = parse_query(Some("color_formula=Gamma RGB 1.5&unscale=false&return_mask=false"));
-    let style = build_style_for_output(&pq, 3, SampleType::Uint8, OutputFormat::Png, "image/png").unwrap();
+    let pq = parse_query(Some(
+        "color_formula=Gamma RGB 1.5&unscale=false&return_mask=false",
+    ));
+    let style =
+        build_style_for_output(&pq, 3, SampleType::Uint8, OutputFormat::Png, "image/png").unwrap();
     let assets: [Arc<cogzilla_tiler::OpenedCog>; 0] = [];
     let prepared = finalize_prepared_render_style(
         &pq,
@@ -112,39 +118,41 @@ fn finalize_prepared_render_style_to_render_plan_and_finalize_output() {
     let pq_mask = parse_query(Some("return_mask=true"));
     let opaque_rgba = Bytes::from(vec![255u8; 2 * 2 * 4]);
     let mut geo_meta = None;
-    let (_out_bytes, out_ct) = prepared.finalize_output(
-        &pq_mask,
-        opaque_rgba,
-        FinalizeOutputSpec {
-            out_w: 2,
-            out_h: 2,
-            out_bbox: [0.0, 0.0, 10.0, 10.0],
-            out_epsg: 4326,
-            has_typed_retype: false,
-            set_geo_meta: false,
-        },
-        &mut geo_meta,
-    )
-    .unwrap();
+    let (_out_bytes, out_ct) = prepared
+        .finalize_output(
+            &pq_mask,
+            opaque_rgba,
+            FinalizeOutputSpec {
+                out_w: 2,
+                out_h: 2,
+                out_bbox: [0.0, 0.0, 10.0, 10.0],
+                out_epsg: 4326,
+                has_typed_retype: false,
+                set_geo_meta: false,
+            },
+            &mut geo_meta,
+        )
+        .unwrap();
     assert_eq!(out_ct, "image/jpeg");
     assert!(geo_meta.is_none());
 
     let mut transparent_rgba = vec![255u8; 2 * 2 * 4];
     transparent_rgba[3] = 0;
-    let (_out_bytes2, out_ct2) = prepared.finalize_output(
-        &pq_mask,
-        Bytes::from(transparent_rgba),
-        FinalizeOutputSpec {
-            out_w: 2,
-            out_h: 2,
-            out_bbox: [1.0, 2.0, 3.0, 4.0],
-            out_epsg: 3857,
-            has_typed_retype: false,
-            set_geo_meta: true,
-        },
-        &mut geo_meta,
-    )
-    .unwrap();
+    let (_out_bytes2, out_ct2) = prepared
+        .finalize_output(
+            &pq_mask,
+            Bytes::from(transparent_rgba),
+            FinalizeOutputSpec {
+                out_w: 2,
+                out_h: 2,
+                out_bbox: [1.0, 2.0, 3.0, 4.0],
+                out_epsg: 3857,
+                has_typed_retype: false,
+                set_geo_meta: true,
+            },
+            &mut geo_meta,
+        )
+        .unwrap();
     assert_eq!(out_ct2, "image/png");
     assert_eq!(geo_meta, Some(([1.0, 2.0, 3.0, 4.0], Some(3857), false)));
 
@@ -187,17 +195,27 @@ fn build_tile_request_and_for_tms_validate_tms_format_and_max_tilesize() {
     assert_eq!(treq_crs84.tile_size, 256);
 
     // Explicit ext_opt overrides pq.format_param.
-    let params_png = TileRequestParams { ext_opt: Some("png"), ..params };
+    let params_png = TileRequestParams {
+        ext_opt: Some("png"),
+        ..params
+    };
     let (_, ct_png) = build_tile_request(None, &pq, &params_png, false, None).unwrap();
     assert_eq!(ct_png, "image/png");
 
     // Unknown format extension returns an error.
-    let params_bad_ext = TileRequestParams { ext_opt: Some("not_a_format"), ..params };
-    let err_ext = build_tile_request_for_tms(None, &pq, &params_bad_ext, "WebMercatorQuad", None, false);
+    let params_bad_ext = TileRequestParams {
+        ext_opt: Some("not_a_format"),
+        ..params
+    };
+    let err_ext =
+        build_tile_request_for_tms(None, &pq, &params_bad_ext, "WebMercatorQuad", None, false);
     assert!(err_ext.is_err());
 
     // Out-of-range scale_opt is rejected.
-    let params_bad_scale = TileRequestParams { scale_opt: Some(9), ..params };
+    let params_bad_scale = TileRequestParams {
+        scale_opt: Some(9),
+        ..params
+    };
     let err_scale = build_tile_request(None, &pq, &params_bad_scale, false, None).unwrap_err();
     assert!(matches!(err_scale, TilerError::BadRequest(_)));
 
@@ -213,7 +231,9 @@ fn build_tile_request_and_for_tms_validate_tms_format_and_max_tilesize() {
 
 #[test]
 fn build_stats_options_and_compile_stats_parts_enforce_expr_and_options() {
-    let pq_expr = parse_query(Some("expression=b1*2&p=5&p=95&histogram_bins=12&categorical=true"));
+    let pq_expr = parse_query(Some(
+        "expression=b1*2&p=5&p=95&histogram_bins=12&categorical=true",
+    ));
     let opts_no_expr = build_stats_options(&pq_expr, false).unwrap();
     assert!(opts_no_expr.expressions.is_none());
     let opts = build_stats_options(&pq_expr, true).unwrap();
@@ -223,7 +243,8 @@ fn build_stats_options_and_compile_stats_parts_enforce_expr_and_options() {
     assert!(opts.categorical);
 
     let pq_plain = parse_query(Some("bidx=1&max_size=256"));
-    let opts_plain = build_stats_options_with_bands(&pq_plain, false, 3, Some(SampleType::Uint16)).unwrap();
+    let opts_plain =
+        build_stats_options_with_bands(&pq_plain, false, 3, Some(SampleType::Uint16)).unwrap();
     assert_eq!(opts_plain.bidx, Some(vec![1]));
 
     let compiled = compile_stats_parts(
@@ -245,8 +266,23 @@ use crate::http::test_support::TempTestFile;
 
 struct TempTif;
 impl TempTif {
-    fn create(bands: usize, sample_type: SampleType, values: &[f64], w: u32, h: u32) -> TempTestFile {
-        TempTestFile::write_geotiff("ogc", 4326, [0.0, 0.0, 10.0, 10.0], bands, sample_type, values, w, h)
+    fn create(
+        bands: usize,
+        sample_type: SampleType,
+        values: &[f64],
+        w: u32,
+        h: u32,
+    ) -> TempTestFile {
+        TempTestFile::write_geotiff(
+            "ogc",
+            4326,
+            [0.0, 0.0, 10.0, 10.0],
+            bands,
+            sample_type,
+            values,
+            w,
+            h,
+        )
     }
 }
 
@@ -294,7 +330,10 @@ fn build_stats_options_forwards_histogram_categories_dims_and_rejects_bad_expr()
         "histogram_bins=0,50,100&histogram_range=0,100&c=1,2&width=64&height=32&max_size=0",
     ));
     let opts = build_stats_options(&pq, false).unwrap();
-    assert_eq!(opts.histogram_edges.as_deref(), Some(&[0.0, 50.0, 100.0][..]));
+    assert_eq!(
+        opts.histogram_edges.as_deref(),
+        Some(&[0.0, 50.0, 100.0][..])
+    );
     assert_eq!(opts.histogram_range, Some((0.0, 100.0)));
     assert_eq!(opts.categories, Some(vec![1.0, 2.0]));
     assert_eq!(opts.width, Some(64));
@@ -316,7 +355,8 @@ async fn finalize_prepared_render_style_handles_non_auto_fmt_unscale_and_custom_
     let pq = parse_query(Some(
         "unscale=true&colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%2C%22255%22%3A%5B255%2C255%2C255%2C255%5D%7D",
     ));
-    let style = build_style_for_output(&pq, 1, SampleType::Uint8, OutputFormat::Png, "image/png").unwrap();
+    let style =
+        build_style_for_output(&pq, 1, SampleType::Uint8, OutputFormat::Png, "image/png").unwrap();
     let prepared = finalize_prepared_render_style(
         &pq,
         &cogs,
@@ -362,10 +402,8 @@ async fn build_resolved_style_for_output_resolves_auto_rescale_and_slot_bands() 
         1,
         SampleType::Float32,
         &[
-            10.0, 20.0, 30.0, 40.0,
-            15.0, 25.0, 35.0, 45.0,
-            12.0, 22.0, 32.0, 42.0,
-            18.0, 28.0, 38.0, 48.0,
+            10.0, 20.0, 30.0, 40.0, 15.0, 25.0, 35.0, 45.0, 12.0, 22.0, 32.0, 42.0, 18.0, 28.0,
+            38.0, 48.0,
         ],
         4,
         4,
@@ -390,7 +428,10 @@ async fn build_resolved_style_for_output_resolves_auto_rescale_and_slot_bands() 
     .await
     .unwrap();
     assert_eq!(style.output_bands(), 1);
-    assert!(!pq.rescale.is_empty(), "expected auto rescale to populate pq.rescale");
+    assert!(
+        !pq.rescale.is_empty(),
+        "expected auto rescale to populate pq.rescale"
+    );
 }
 
 #[tokio::test]
@@ -469,10 +510,28 @@ async fn build_resolved_tile_request_for_tms_handles_scale_typed_arrays_and_erro
 #[test]
 fn resolve_geotiff_nodata_and_finalize_output_propagate_gdal_nodata() {
     let pq_i64 = parse_query(Some("nodata=9007199254740993&return_mask=false"));
-    assert_eq!(resolve_geotiff_nodata(&pq_i64, None).as_deref(), Some("9007199254740993"));
-    assert_eq!(resolve_geotiff_nodata(&parse_query(Some("nodata=-9999&return_mask=true")), None), None);
-    assert_eq!(resolve_geotiff_nodata(&parse_query(Some("nodata=-9999&return_mask=false&unscale=true")), None), None);
-    assert_eq!(resolve_geotiff_nodata(&parse_query(Some("nodata=-9999&return_mask=false&expression=b1*2")), None), None);
+    assert_eq!(
+        resolve_geotiff_nodata(&pq_i64, None).as_deref(),
+        Some("9007199254740993")
+    );
+    assert_eq!(
+        resolve_geotiff_nodata(&parse_query(Some("nodata=-9999&return_mask=true")), None),
+        None
+    );
+    assert_eq!(
+        resolve_geotiff_nodata(
+            &parse_query(Some("nodata=-9999&return_mask=false&unscale=true")),
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_geotiff_nodata(
+            &parse_query(Some("nodata=-9999&return_mask=false&expression=b1*2")),
+            None
+        ),
+        None
+    );
 
     let prepared = PreparedRenderStyle {
         style: RenderStyle::SingleBand {
@@ -491,20 +550,21 @@ fn resolve_geotiff_nodata_and_finalize_output_propagate_gdal_nodata() {
     let mut npy = cogzilla_kernel::encode_npy_header("<i8", &[1, 2, 2]);
     npy.extend_from_slice(&9_007_199_254_740_993i64.to_le_bytes().repeat(4));
     let mut geo_meta = None;
-    let (tif, ct) = prepared.finalize_output(
-        &pq_i64,
-        Bytes::from(npy),
-        FinalizeOutputSpec {
-            out_w: 2,
-            out_h: 2,
-            out_bbox: [0.0, 0.0, 1.0, 1.0],
-            out_epsg: 4326,
-            has_typed_retype: false,
-            set_geo_meta: true,
-        },
-        &mut geo_meta,
-    )
-    .unwrap();
+    let (tif, ct) = prepared
+        .finalize_output(
+            &pq_i64,
+            Bytes::from(npy),
+            FinalizeOutputSpec {
+                out_w: 2,
+                out_h: 2,
+                out_bbox: [0.0, 0.0, 1.0, 1.0],
+                out_epsg: 4326,
+                has_typed_retype: false,
+                set_geo_meta: true,
+            },
+            &mut geo_meta,
+        )
+        .unwrap();
     assert_eq!(ct, crate::http::format::GEOTIFF_CONTENT_TYPE);
     let idx = cogzilla_tiff::parse_cog(&tif).expect("parse geotiff");
     assert_eq!(idx.nodata_i64, Some(9_007_199_254_740_993));

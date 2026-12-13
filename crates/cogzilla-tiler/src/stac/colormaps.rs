@@ -12,8 +12,8 @@ pub const AVAILABLE_COLORMAPS: &[&str] = &[
 ];
 
 pub fn get_colormap_json(id: &str) -> Result<serde_json::Value, TilerError> {
-    let cm = cogzilla_kernel::parse_catalog_name(id)
-        .ok_or_else(|| TilerError::unknown_colormap(id))?;
+    let cm =
+        cogzilla_kernel::parse_catalog_name(id).ok_or_else(|| TilerError::unknown_colormap(id))?;
     let lut = cm.lut();
     let mut map = serde_json::Map::with_capacity(256);
     for i in 0..256 {
@@ -29,10 +29,14 @@ pub fn get_colormap_png(
     width: Option<u32>,
     height: Option<u32>,
 ) -> Result<Bytes, TilerError> {
-    let cm = cogzilla_kernel::parse_catalog_name(id)
-        .ok_or_else(|| TilerError::unknown_colormap(id))?;
+    let cm =
+        cogzilla_kernel::parse_catalog_name(id).ok_or_else(|| TilerError::unknown_colormap(id))?;
     let lut = cm.lut();
-    let (def_w, def_h) = if vertical { (20u32, 256u32) } else { (256u32, 20u32) };
+    let (def_w, def_h) = if vertical {
+        (20u32, 256u32)
+    } else {
+        (256u32, 20u32)
+    };
     let w = width.unwrap_or(def_w).clamp(1, 4096) as usize;
     let h = height.unwrap_or(def_h).clamp(1, 4096) as usize;
     let stride = 1 + w * 3;
@@ -70,10 +74,14 @@ pub fn get_colormap_image(
     if matches!(format, cogzilla_kernel::OutputFormat::Png) {
         return get_colormap_png(id, vertical, width, height);
     }
-    let cm = cogzilla_kernel::parse_catalog_name(id)
-        .ok_or_else(|| TilerError::unknown_colormap(id))?;
+    let cm =
+        cogzilla_kernel::parse_catalog_name(id).ok_or_else(|| TilerError::unknown_colormap(id))?;
     let lut = cm.lut();
-    let (def_w, def_h) = if vertical { (20u32, 256u32) } else { (256u32, 20u32) };
+    let (def_w, def_h) = if vertical {
+        (20u32, 256u32)
+    } else {
+        (256u32, 20u32)
+    };
     let w = width.unwrap_or(def_w).clamp(1, 4096) as usize;
     let h = height.unwrap_or(def_h).clamp(1, 4096) as usize;
     let denom = if vertical { h } else { w }.saturating_sub(1).max(1);

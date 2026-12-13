@@ -39,7 +39,10 @@ fn unwrap_lon_continuously_handles_extreme_values_in_o1() {
     // Extreme magnitudes previously hung in an infinite while loop
     for huge in [1e30, -1e30, 1e100, -1e100, f64::MAX, f64::MIN] {
         let out = unwrap_lon_continuously(huge, 0.0);
-        assert!(out.is_finite() && (-180.0..=180.0).contains(&out), "huge={huge} -> {out}");
+        assert!(
+            out.is_finite() && (-180.0..=180.0).contains(&out),
+            "huge={huge} -> {out}"
+        );
     }
     // Difference overflow (lon - prev_lon == inf)
     let diff_ovf = unwrap_lon_continuously(f64::MAX, -f64::MAX);
@@ -54,7 +57,9 @@ fn unwrap_lon_continuously_handles_extreme_values_in_o1() {
 fn contour_extract_spec_rejects_non_finite_minz_maxz() {
     assert!(ContourExtractSpec::from_opts(Some(10.0), Some(f64::NAN), None).is_err());
     assert!(ContourExtractSpec::from_opts(Some(10.0), None, Some(f64::INFINITY)).is_err());
-    assert!(ContourExtractSpec::from_opts(Some(10.0), Some(f64::NEG_INFINITY), Some(100.0)).is_err());
+    assert!(
+        ContourExtractSpec::from_opts(Some(10.0), Some(f64::NEG_INFINITY), Some(100.0)).is_err()
+    );
     assert!(ContourExtractSpec::from_opts(Some(10.0), Some(100.0), Some(100.0)).is_ok());
 }
 

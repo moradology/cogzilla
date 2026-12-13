@@ -129,7 +129,12 @@ fn encode_uncompressed_directory_rejects_unsorted_and_offset_overflow() {
 #[test]
 fn directory_rejects_zero_stored_length_for_tiles_and_leaves() {
     for run_length in [0, 1] {
-        let entry = DirEntry { tile_id: 0, offset: 0, length: 0, run_length };
+        let entry = DirEntry {
+            tile_id: 0,
+            offset: 0,
+            length: 0,
+            run_length,
+        };
         assert!(matches!(
             encode_uncompressed_directory(&[entry]),
             Err(PmTilesError::InvalidDirectory(_))
@@ -368,8 +373,14 @@ fn empty_sections_reject_one_byte_entries() {
     hdr.tile_data_bytes = 0;
     hdr.leaf_dirs_bytes = 0;
     for entry in [
-        DirLookup::Tile { offset: 0, length: 1 },
-        DirLookup::Leaf { offset: 0, length: 1 },
+        DirLookup::Tile {
+            offset: 0,
+            length: 1,
+        },
+        DirLookup::Leaf {
+            offset: 0,
+            length: 1,
+        },
     ] {
         assert!(matches!(
             resolve_dir_lookup(&hdr, entry),
@@ -427,25 +438,26 @@ fn find_tile_and_find_tile_async_cover_hits_misses_errors_and_leaf_depth() {
     assert!(matches!(truncated, Err(PmTilesError::InvalidDirectory(_))));
 
     // Async hit, miss, and Fetch error preservation
-    let async_desc = block_on_ready(hdr.find_tile_async(
-        TileCoord::new(4, 5, 2),
-        |r| core::future::ready(Ok::<_, &'static str>(&archive[r.start as usize..r.end as usize])),
-    ))
+    let async_desc = block_on_ready(hdr.find_tile_async(TileCoord::new(4, 5, 2), |r| {
+        core::future::ready(Ok::<_, &'static str>(
+            &archive[r.start as usize..r.end as usize],
+        ))
+    }))
     .unwrap()
     .expect("async tile should exist");
     assert_eq!(async_desc, desc);
 
-    let async_miss = block_on_ready(hdr.find_tile_async(
-        TileCoord::new(4, 15, 15),
-        |r| core::future::ready(Ok::<_, &'static str>(&archive[r.start as usize..r.end as usize])),
-    ))
+    let async_miss = block_on_ready(hdr.find_tile_async(TileCoord::new(4, 15, 15), |r| {
+        core::future::ready(Ok::<_, &'static str>(
+            &archive[r.start as usize..r.end as usize],
+        ))
+    }))
     .unwrap();
     assert!(async_miss.is_none());
 
-    let async_err = block_on_ready(hdr.find_tile_async(
-        TileCoord::new(4, 0, 0),
-        |_| core::future::ready(Err::<&[u8], _>("io timeout")),
-    ));
+    let async_err = block_on_ready(hdr.find_tile_async(TileCoord::new(4, 0, 0), |_| {
+        core::future::ready(Err::<&[u8], _>("io timeout"))
+    }));
     assert!(matches!(
         async_err,
         Err(LookupError::Fetch {

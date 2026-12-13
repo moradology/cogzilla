@@ -39,10 +39,14 @@ fn stac_source_from_urls_enforces_max_epochs_and_accessors() {
     assert!(multi.is_multi_epoch());
     assert_eq!(multi.urls().len(), 2);
 
-    let at_cap: Vec<String> = (0..MAX_STAC_EPOCHS).map(|i| format!("https://example.com/{i}.json")).collect();
+    let at_cap: Vec<String> = (0..MAX_STAC_EPOCHS)
+        .map(|i| format!("https://example.com/{i}.json"))
+        .collect();
     assert!(StacSource::from_urls(at_cap).is_ok());
 
-    let over_cap: Vec<String> = (0..=MAX_STAC_EPOCHS).map(|i| format!("https://example.com/{i}.json")).collect();
+    let over_cap: Vec<String> = (0..=MAX_STAC_EPOCHS)
+        .map(|i| format!("https://example.com/{i}.json"))
+        .collect();
     let err = StacSource::from_urls(over_cap).unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(ref s) if s.contains("too many STAC ?url=")));
 
@@ -56,10 +60,16 @@ async fn stac_source_load_and_load_epochs_handle_in_memory_and_error_cases() {
     let engine = TileEngine::new(1024 * 1024);
 
     let item = sample_stac_item("in-mem-1");
-    let loaded = StacSource::Item(Arc::clone(&item)).load(&engine).await.unwrap();
+    let loaded = StacSource::Item(Arc::clone(&item))
+        .load(&engine)
+        .await
+        .unwrap();
     assert_eq!(loaded.id, "in-mem-1");
 
-    let epochs = StacSource::Item(Arc::clone(&item)).load_epochs(&engine).await.unwrap();
+    let epochs = StacSource::Item(Arc::clone(&item))
+        .load_epochs(&engine)
+        .await
+        .unwrap();
     assert_eq!(epochs.len(), 1);
     assert_eq!(epochs[0].id, "in-mem-1");
 
@@ -70,7 +80,9 @@ async fn stac_source_load_and_load_epochs_handle_in_memory_and_error_cases() {
         .load(&engine)
         .await
         .unwrap_err();
-    assert!(matches!(err_multi, TilerError::BadRequest(ref s) if s.contains("requires a single STAC ?url=")));
+    assert!(
+        matches!(err_multi, TilerError::BadRequest(ref s) if s.contains("requires a single STAC ?url="))
+    );
 }
 
 #[test]
@@ -102,7 +114,9 @@ fn plan_multi_epoch_stac_builds_plan_for_two_epochs() {
 #[test]
 fn list_and_get_tms_json_expose_web_mercator_and_reject_unknown() {
     let list = list_tms_json("https://tiles.example.com");
-    let sets = list["tileMatrixSets"].as_array().expect("tileMatrixSets array");
+    let sets = list["tileMatrixSets"]
+        .as_array()
+        .expect("tileMatrixSets array");
     assert!(sets.iter().any(|s| s["id"] == "WebMercatorQuad"));
 
     let wmq = get_tms_json("WebMercatorQuad").unwrap();

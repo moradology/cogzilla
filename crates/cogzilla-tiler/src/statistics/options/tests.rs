@@ -56,31 +56,34 @@ fn build_stats_options_populates_histogram_percentiles_and_categories() {
 #[test]
 fn compile_stats_parts_and_options_reject_excess_parts_spatial_ops_and_bad_algorithms() {
     let q = default_inputs();
-    let too_many: Vec<(String, String)> =
-        (0..17).map(|i| (format!("e{i}"), "b1".to_string())).collect();
+    let too_many: Vec<(String, String)> = (0..17)
+        .map(|i| (format!("e{i}"), "b1".to_string()))
+        .collect();
     let err = compile_stats_parts(&q, too_many, Some(SampleType::Float32)).unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
 
     // Valid band math expression compiles
     let mut q_expr = default_inputs();
     q_expr.expr_raw = Some("(b1 - b2) / (b1 + b2)");
-    let opts =
-        build_stats_options_with_bands(&q_expr, true, 2, Some(SampleType::Float32)).unwrap();
+    let opts = build_stats_options_with_bands(&q_expr, true, 2, Some(SampleType::Float32)).unwrap();
     let exprs = opts.expressions.as_ref().expect("compiled expression");
     assert_eq!(exprs.len(), 1);
-    assert_eq!(crate::shims::ExprProgram::used_bands_of(&exprs[0].1), vec![1, 2]);
+    assert_eq!(
+        crate::shims::ExprProgram::used_bands_of(&exprs[0].1),
+        vec![1, 2]
+    );
 
     // Spatial focal operator rejected on statistics routes
     let mut q_spatial = default_inputs();
     q_spatial.expr_raw = Some("focal_mean(b1, 3)");
-    let err = build_stats_options_with_bands(&q_spatial, true, 1, Some(SampleType::Float32))
-        .unwrap_err();
+    let err =
+        build_stats_options_with_bands(&q_spatial, true, 1, Some(SampleType::Float32)).unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
 
     // Unsupported algorithm rejected
     let mut q_alg = default_inputs();
     q_alg.algorithm = Some("nonexistent_algorithm");
-    let err = build_stats_options_with_bands(&q_alg, true, 1, Some(SampleType::Float32))
-        .unwrap_err();
+    let err =
+        build_stats_options_with_bands(&q_alg, true, 1, Some(SampleType::Float32)).unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
 }

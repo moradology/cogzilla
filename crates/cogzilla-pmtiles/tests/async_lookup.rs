@@ -35,7 +35,10 @@ async fn leaf_fetch_failure_keeps_its_range_and_cause() {
     assert_eq!(source.to_string(), "leaf read timed out");
 
     let tile = header
-        .find_tile_async(present, |range: ByteRange| async move { fetch(file, range) })
+        .find_tile_async(
+            present,
+            |range: ByteRange| async move { fetch(file, range) },
+        )
         .await
         .unwrap()
         .unwrap();
@@ -47,7 +50,10 @@ async fn leaf_fetch_failure_keeps_its_range_and_cause() {
     let missing = TileCoord::new(5, 31, 31);
     assert!(
         header
-            .find_tile_async(missing, |range: ByteRange| async move { fetch(file, range) })
+            .find_tile_async(
+                missing,
+                |range: ByteRange| async move { fetch(file, range) }
+            )
             .await
             .unwrap()
             .is_none()
@@ -207,7 +213,10 @@ async fn lookup_error_implements_display_and_std_error_source_and_decode_caps() 
     );
 
     let tile = header
-        .find_tile_async(present, |range: ByteRange| async move { fetch(file, range) })
+        .find_tile_async(
+            present,
+            |range: ByteRange| async move { fetch(file, range) },
+        )
         .await
         .unwrap()
         .unwrap();

@@ -34,10 +34,7 @@ class_map = { forest = 1, water = 2 }
 #[test]
 #[ignore = "tracks #2846: stitching fallback selects valid_mask as prediction tensor when prediction name sorts after valid_mask"]
 fn load_stitch_patches_skips_valid_mask_as_prediction_tensor_2846() {
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla_ml_oracle_2846_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("cogzilla_ml_oracle_2846_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 

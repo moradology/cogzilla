@@ -103,7 +103,9 @@ fn partially_transparent_first_scene_stops_discovery_while_auto_stays_png() {
     // Auto never picks a lossy format for terrain-encoded output, whatever its alpha.
     let terrain = crate::plan::RenderStyle::Terrain {
         band_1based: 1,
-        algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: Some(0.0) },
+        algorithm: cogzilla_kernel::DemAlgorithm::Terrarium {
+            nodata_height: Some(0.0),
+        },
         math: None,
     };
     for (rgba, mask) in [
@@ -112,7 +114,12 @@ fn partially_transparent_first_scene_stops_discovery_while_auto_stays_png() {
         ([0, 0, 0, 0, 40, 50, 60, 128], false),
     ] {
         let (_, ct) = crate::encode::encode_mosaic_rgba_format(
-            &terrain, 2, 1, &rgba, &crate::plan::TilerOutputFormat::Auto, mask,
+            &terrain,
+            2,
+            1,
+            &rgba,
+            &crate::plan::TilerOutputFormat::Auto,
+            mask,
         );
         assert_eq!(ct, "image/png");
     }
@@ -120,10 +127,24 @@ fn partially_transparent_first_scene_stops_discovery_while_auto_stays_png() {
     // Open-time NotFound is a failure (!any_ok); render-time NotFound is OutOfBounds (any_ok).
     let s = vec!["mem://s.tif".to_string()];
     let mut t = super::SceneErrorTracker::default();
-    t.record_open_error(&s, crate::error::TilerError::NotFound("x".into()), true, false).unwrap();
+    t.record_open_error(
+        &s,
+        crate::error::TilerError::NotFound("x".into()),
+        true,
+        false,
+    )
+    .unwrap();
     assert!(!t.any_ok() && t.last_err.is_some() && t.failed_assets == s);
     let mut t = super::SceneErrorTracker::default();
-    assert!(t.observe_render(Err::<(), _>(crate::error::TilerError::NotFound("oob".into())), &s, false).unwrap().is_none());
+    assert!(
+        t.observe_render(
+            Err::<(), _>(crate::error::TilerError::NotFound("oob".into())),
+            &s,
+            false
+        )
+        .unwrap()
+        .is_none()
+    );
     assert!(t.any_ok() && !t.rendered_any && t.failed_assets.is_empty());
 }
 
@@ -213,12 +234,16 @@ fn f64_or_widened_f32_preserves_whole_scene_tuple_and_precision() {
         .into_iter()
         .flat_map(f64::to_le_bytes)
         .collect();
-    assert!(!super::feed_f64_or_widened_f32_to_fold(&mut fold, &f64_scene, 2, None, None, false));
+    assert!(!super::feed_f64_or_widened_f32_to_fold(
+        &mut fold, &f64_scene, 2, None, None, false
+    ));
     let f32_scene: Vec<u8> = [99.0f32, 7.0]
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect();
-    assert!(super::feed_f64_or_widened_f32_to_fold(&mut fold, &f32_scene, 2, None, None, false));
+    assert!(super::feed_f64_or_widened_f32_to_fold(
+        &mut fold, &f32_scene, 2, None, None, false
+    ));
     let sel = fold.finish().unwrap();
     assert_eq!(sel.values, vec![1_000_000_000_001.0, 7.0]);
 }
@@ -265,9 +290,17 @@ fn first_accumulator_preserves_continuous_npy_alpha_across_scenes() {
 
     let mut acc64 = super::FirstAccumulator::f64(4, None);
     let mut alpha64 = vec![0.0f32; 4];
-    assert!(acc64.push_f32_npy_into_f64_with_alpha(&front_npy, 1, 2, 2, None, &mut alpha64).unwrap());
+    assert!(
+        acc64
+            .push_f32_npy_into_f64_with_alpha(&front_npy, 1, 2, 2, None, &mut alpha64)
+            .unwrap()
+    );
     assert!(acc64.has_unfilled());
-    assert!(acc64.push_f32_npy_into_f64_with_alpha(&rear_npy, 1, 2, 2, None, &mut alpha64).unwrap());
+    assert!(
+        acc64
+            .push_f32_npy_into_f64_with_alpha(&rear_npy, 1, 2, 2, None, &mut alpha64)
+            .unwrap()
+    );
     assert!(!acc64.has_unfilled());
     let (nb64, vals64, _, filled64, _) = acc64.into_f64(1);
     assert_eq!((nb64, filled64), (1, 4));

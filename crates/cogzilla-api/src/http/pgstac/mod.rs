@@ -5,21 +5,21 @@ use std::sync::Arc;
 
 use crate::pgstac_http::query_params::{ParamError, query_value};
 use crate::pgstac_http::search_meta::{bbox_polygon, item_name};
-use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, PgStacError, SampleGrid, SearchLimits, SearchRecord};
+use cogzilla_pgstac::{
+    Lookup, MosaicItem, PgStac, PgStacError, SampleGrid, SearchLimits, SearchRecord,
+};
 use cogzilla_tiler::pgstac_ops::BandAlgorithm;
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::Resp;
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
 use crate::http::parsing::parse_bbox4;
 use crate::http::responses::fastapi_detail_resp;
+use cogzilla_tiler::TilerError;
 
 #[cfg(test)]
-use cogzilla_tiler::ColormapName;
-#[cfg(test)]
-use cogzilla_tiler::Selected;
+use super::paint::Paint;
 #[cfg(test)]
 use crate::pgstac_http::item_meta::{
     ProjGrid, item_proj_grid, item_render_json, item_renders, item_route_needs_assets,
@@ -30,15 +30,19 @@ use crate::pgstac_http::query_params::{error_parameter, own_error, own_size_erro
 #[cfg(test)]
 use crate::pgstac_http::search_meta::{layer_queries, tile_limits};
 #[cfg(test)]
-use cogzilla_tiler::pgstac_ops::{AssetSpec, MosaicColormap, PartSize, as_geotiff, point_expression};
+use cogzilla_tiler::ColormapName;
 #[cfg(test)]
-use hyper::header::CONTENT_TYPE;
+use cogzilla_tiler::Selected;
+#[cfg(test)]
+use cogzilla_tiler::pgstac_ops::{
+    AssetSpec, MosaicColormap, PartSize, as_geotiff, point_expression,
+};
+#[cfg(test)]
+use cogzilla_tiler::zonal_grid::{Bins, StatsOptions};
 #[cfg(test)]
 use hyper::Response;
 #[cfg(test)]
-use super::paint::Paint;
-#[cfg(test)]
-use cogzilla_tiler::zonal_grid::{Bins, StatsOptions};
+use hyper::header::CONTENT_TYPE;
 
 mod bitemporal;
 mod collections;
@@ -89,9 +93,14 @@ pub(super) struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     pub(super) fn from_request(req: super::RequestCtx<'a>) -> Self {
         Self {
-            engine: req.engine, host: req.host, forwarded_prefix: req.forwarded_prefix,
-            path: req.path, raw_query: req.raw_query, query_pairs: req.query_pairs,
-            if_none_match: req.if_none_match, only: None,
+            engine: req.engine,
+            host: req.host,
+            forwarded_prefix: req.forwarded_prefix,
+            path: req.path,
+            raw_query: req.raw_query,
+            query_pairs: req.query_pairs,
+            if_none_match: req.if_none_match,
+            only: None,
         }
     }
 }
@@ -136,8 +145,28 @@ async fn pixel_items(
 impl PixelItemsQuery<'_> {
     async fn fetch(&self, pg: &PgStac) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
         match self.source {
-            MosaicSource::Registered(rec) => pg.items_for_pixels(self.geometry, &rec.hash, self.limits, self.names, self.grid, self.lookup).await,
-            MosaicSource::Ephemeral(rec) => pg.items_for_search_pixels(self.geometry, rec, self.limits, self.names, self.grid, self.lookup).await,
+            MosaicSource::Registered(rec) => {
+                pg.items_for_pixels(
+                    self.geometry,
+                    &rec.hash,
+                    self.limits,
+                    self.names,
+                    self.grid,
+                    self.lookup,
+                )
+                .await
+            }
+            MosaicSource::Ephemeral(rec) => {
+                pg.items_for_search_pixels(
+                    self.geometry,
+                    rec,
+                    self.limits,
+                    self.names,
+                    self.grid,
+                    self.lookup,
+                )
+                .await
+            }
         }
     }
 }
@@ -145,13 +174,27 @@ impl PixelItemsQuery<'_> {
 fn json_resp(status: StatusCode, body: &Value) -> Resp {
     crate::http::request_helpers::plain_resp(status, body.to_string(), "application/json")
 }
-fn detail(status: StatusCode, msg: impl Into<String>) -> Resp { crate::http::responses::json_error_resp(status, &msg.into()) }
-fn method_not_allowed(takes: Option<Method>) -> Resp { crate::http::ogc::method_not_allowed_opt(takes.as_ref().map(Method::as_str)) }
-fn no_content() -> Resp { crate::http::responses::error_to_http_response(&TilerError::Empty) }
-pub(super) fn bad_request(message: String) -> Resp { detail(StatusCode::BAD_REQUEST, message) }
+fn detail(status: StatusCode, msg: impl Into<String>) -> Resp {
+    crate::http::responses::json_error_resp(status, &msg.into())
+}
+fn method_not_allowed(takes: Option<Method>) -> Resp {
+    crate::http::ogc::method_not_allowed_opt(takes.as_ref().map(Method::as_str))
+}
+fn no_content() -> Resp {
+    crate::http::responses::error_to_http_response(&TilerError::Empty)
+}
+pub(super) fn bad_request(message: String) -> Resp {
+    detail(StatusCode::BAD_REQUEST, message)
+}
 
 fn missing_query_param(name: &str) -> Resp {
-    fastapi_detail_resp("missing", &["query", name], "Field required", Some(Value::Null), None)
+    fastapi_detail_resp(
+        "missing",
+        &["query", name],
+        "Field required",
+        Some(Value::Null),
+        None,
+    )
 }
 
 fn invalid_param(location: &str, name: &str, msg: impl Into<String>) -> Resp {
@@ -162,9 +205,19 @@ fn param_error(err: ParamError) -> Resp {
     match err {
         ParamError::Missing(name) => missing_query_param(name),
         ParamError::Invalid { loc, name, msg } => invalid_param(loc, name, msg),
-        ParamError::Literal { loc, name, msg, input, expected } => {
-            fastapi_detail_resp("literal_error", &[loc, name], &msg, Some(input.into()), expected.map(|exp| json!({ "expected": exp })))
-        }
+        ParamError::Literal {
+            loc,
+            name,
+            msg,
+            input,
+            expected,
+        } => fastapi_detail_resp(
+            "literal_error",
+            &[loc, name],
+            &msg,
+            Some(input.into()),
+            expected.map(|exp| json!({ "expected": exp })),
+        ),
         ParamError::BadRequest(msg) => detail(StatusCode::BAD_REQUEST, msg),
         ParamError::Forbidden(msg) => detail(StatusCode::FORBIDDEN, msg),
         ParamError::NotFound => detail(StatusCode::NOT_FOUND, "Not Found"),
@@ -177,11 +230,17 @@ fn db_error(err: &PgStacError) -> Resp {
         PgStacError::ReadOnly => detail(StatusCode::BAD_REQUEST, err.to_string()),
         PgStacError::Unavailable(_) | PgStacError::Config(_) => {
             tracing::warn!(error = %err, "pgSTAC database unavailable");
-            detail(StatusCode::SERVICE_UNAVAILABLE, "pgSTAC database is unavailable")
+            detail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "pgSTAC database is unavailable",
+            )
         }
         _ => {
             tracing::warn!(error = %err, "pgSTAC query failed");
-            detail(StatusCode::INTERNAL_SERVER_ERROR, err.server_message().unwrap_or("pgSTAC query failed"))
+            detail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                err.server_message().unwrap_or("pgSTAC query failed"),
+            )
         }
     }
 }
@@ -206,11 +265,24 @@ impl BandAlgorithmParseExt for BandAlgorithm {
     }
 }
 
-pub(super) fn placed(resp: Resp, bounds: [f64; 4], epsg: u16) -> Resp { placed_as(resp, bounds, epsg, None) }
+pub(super) fn placed(resp: Resp, bounds: [f64; 4], epsg: u16) -> Resp {
+    placed_as(resp, bounds, epsg, None)
+}
 
-pub(super) fn placed_as(mut resp: Resp, bounds: [f64; 4], epsg: u16, spelled: Option<&str>) -> Resp {
+pub(super) fn placed_as(
+    mut resp: Resp,
+    bounds: [f64; 4],
+    epsg: u16,
+    spelled: Option<&str>,
+) -> Resp {
     let crs84 = epsg == 4326 && spelled.is_some_and(|s| s.to_ascii_lowercase().contains("crs84"));
-    crate::http::responses::attach_geo_headers_formatted(&mut resp, bounds, Some(epsg), crs84, true);
+    crate::http::responses::attach_geo_headers_formatted(
+        &mut resp,
+        bounds,
+        Some(epsg),
+        crs84,
+        true,
+    );
     resp
 }
 

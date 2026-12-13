@@ -1,12 +1,11 @@
 use std::sync::Arc;
 
-use cogzilla_codec::{DecodedBand, DecodedTile};
 #[cfg(feature = "expr-vm")]
 use crate::ExprProgram;
+use cogzilla_codec::{DecodedBand, DecodedTile};
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, LuptonParams,
-    OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
-    fast_db_from_power,
+    ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, LuptonParams, OutputFormat,
+    PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr, fast_db_from_power,
 };
 use cogzilla_raster::{AlignedF32Slab, BandData, BlockStats, ComplexMode};
 
@@ -192,7 +191,10 @@ fn render_cpu_raw_f32_single_multi_rgb_and_vector_styles() {
             bands_1based: vec![3, 2],
         };
         let multi_vals = bytes_to_f32s(&render_cpu_raw_f32(&sampler, &multi, None).unwrap());
-        assert_eq!(multi_vals, vec![100.0, 200.0, 300.0, 400.0, 10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(
+            multi_vals,
+            vec![100.0, 200.0, 300.0, 400.0, 10.0, 20.0, 30.0, 40.0]
+        );
 
         let vec_style = RenderStyle::Vector {
             band_1based: 1,
@@ -208,7 +210,11 @@ fn render_cpu_raw_f32_single_multi_rgb_and_vector_styles() {
             mvt_buffer: 64,
             corner_lattice: false,
         };
-        assert!(render_cpu_raw_f32(&sampler, &vec_style, None).unwrap().is_empty());
+        assert!(
+            render_cpu_raw_f32(&sampler, &vec_style, None)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -259,7 +265,10 @@ fn render_cpu_raw_f32_dem_scalar_shaded_and_terrain_with_math() {
     let t_vals = bytes_to_f32s(&render_cpu_raw_f32(&sampler, &terrain, None).unwrap());
     assert_eq!(t_vals.len(), 12);
     let [er, eg, eb] = cogzilla_kernel::encode_terrain_pixel(alg, 100.0);
-    assert_eq!([t_vals[0], t_vals[4], t_vals[8]], [er as f32, eg as f32, eb as f32]);
+    assert_eq!(
+        [t_vals[0], t_vals[4], t_vals[8]],
+        [er as f32, eg as f32, eb as f32]
+    );
     let [mr, mg, mb] = cogzilla_kernel::terrain_missing_planes(alg);
     assert!(t_vals[3].to_bits() == mr.to_bits() || (t_vals[3].is_nan() && mr.is_nan()));
     assert!(t_vals[7].to_bits() == mg.to_bits() || (t_vals[7].is_nan() && mg.is_nan()));
@@ -274,7 +283,10 @@ fn render_cpu_raw_f32_dem_scalar_shaded_and_terrain_with_math() {
     };
     let tm_vals = bytes_to_f32s(&render_cpu_raw_f32(&sampler_tm, &terrain_math, None).unwrap());
     let [mr2, mg2, mb2] = cogzilla_kernel::encode_terrain_pixel(alg, 200.0);
-    assert_eq!([tm_vals[0], tm_vals[4], tm_vals[8]], [mr2 as f32, mg2 as f32, mb2 as f32]);
+    assert_eq!(
+        [tm_vals[0], tm_vals[4], tm_vals[8]],
+        [mr2 as f32, mg2 as f32, mb2 as f32]
+    );
 }
 
 #[cfg(feature = "expr-vm")]
@@ -311,7 +323,10 @@ fn render_cpu_raw_f32_expr_spectral_lupton_sar_speckle_pansharpen_and_complex() 
     };
     let ergb_vals = bytes_to_f32s(&render_cpu_raw_f32(&sampler, &ergb, None).unwrap());
     assert_eq!(ergb_vals.len(), 12);
-    assert_eq!([ergb_vals[0], ergb_vals[4], ergb_vals[8]], [10.0, 30.0, 50.0]);
+    assert_eq!(
+        [ergb_vals[0], ergb_vals[4], ergb_vals[8]],
+        [10.0, 30.0, 50.0]
+    );
 
     let emulti = RenderStyle::ExprMulti {
         progs: vec![
@@ -428,7 +443,16 @@ fn render_cpu_rgba_single_band_custom_lut_color_formula_and_continuous_alpha() {
     // 1. Separable (plane_of path) basic grayscale + NaN transparency
     let sep = identity_separable(2, 2);
     let sampler = BboxSampler::new(sampler_params(2, 2, &sep, &tiles));
-    let raw = render_cpu_rgba(&sampler, &style, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let raw = render_cpu_rgba(
+        &sampler,
+        &style,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(&raw[0..4], &[0, 0, 0, 255]);
     assert!(raw[4] >= 127 && raw[4] <= 128 && raw[7] == 255);
     assert_eq!(&raw[8..12], &[255, 255, 255, 255]);
@@ -448,7 +472,8 @@ fn render_cpu_rgba_single_band_custom_lut_color_formula_and_continuous_alpha() {
         None,
         None,
         None,
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(&exact_raw[0..4], &[0, 0, 0, 255]);
     assert_eq!(&exact_raw[4..8], &[0, 0, 0, 0]); // NaN coord
 
@@ -462,7 +487,8 @@ fn render_cpu_rgba_single_band_custom_lut_color_formula_and_continuous_alpha() {
         None,
         Some(&cf),
         None,
-    ).unwrap();
+    )
+    .unwrap();
     assert_ne!(cf_raw[4], raw[4], "gamma 2 should shift midtone");
 
     // 4. CustomColormapLookup + ColorFormula (post-render path since cf_single_lut is None)
@@ -481,7 +507,8 @@ fn render_cpu_rgba_single_band_custom_lut_color_formula_and_continuous_alpha() {
         Some(&custom_lut),
         None,
         None,
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(&lut_raw[0..4], &[10, 20, 30, 255]);
     assert_eq!(&lut_raw[8..12], &[200, 100, 50, 255]);
     assert_eq!(&lut_raw[12..16], &[0, 0, 0, 0]);
@@ -496,7 +523,8 @@ fn render_cpu_rgba_single_band_custom_lut_color_formula_and_continuous_alpha() {
         None,
         None,
         Some(&alpha),
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(a_raw[3], 0);
     assert_eq!(a_raw[7], 128);
     assert_eq!(a_raw[11], 255);
@@ -520,7 +548,8 @@ fn render_cpu_rgba_rgb_sar_lupton_terrain_and_dem() {
     let ex = identity_exact2d(2, 2);
     let s_sep = BboxSampler::new(sampler_params(2, 2, &sep, &tiles));
     let s_ex = BboxSampler::new(sampler_params(2, 2, &ex, &tiles));
-    let r_sep = render_cpu_rgba(&s_sep, &rgb, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let r_sep =
+        render_cpu_rgba(&s_sep, &rgb, OutputFormat::RawRgba, true, None, None, None).unwrap();
     let r_ex = render_cpu_rgba(&s_ex, &rgb, OutputFormat::RawRgba, true, None, None, None).unwrap();
     assert_eq!(r_sep, r_ex);
     assert_eq!(&r_sep[0..4], &[255, 128, 0, 255]);
@@ -533,7 +562,8 @@ fn render_cpu_rgba_rgb_sar_lupton_terrain_and_dem() {
         rescale_min: [-25.0; 3],
         rescale_max: [30.0; 3],
     };
-    let sar_rgba = render_cpu_rgba(&s_sep, &sar, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let sar_rgba =
+        render_cpu_rgba(&s_sep, &sar, OutputFormat::RawRgba, true, None, None, None).unwrap();
     assert_eq!(sar_rgba[3], 255);
     assert_eq!(sar_rgba[7], 0); // vv is NaN
     assert_eq!(sar_rgba[15], 0);
@@ -543,8 +573,16 @@ fn render_cpu_rgba_rgb_sar_lupton_terrain_and_dem() {
         bands_1based: [1, 2, 3],
         params: LuptonParams::default(),
     };
-    let lup_rgba =
-        render_cpu_rgba(&s_sep, &lupton, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let lup_rgba = render_cpu_rgba(
+        &s_sep,
+        &lupton,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(lup_rgba[3], 255);
     assert_eq!(lup_rgba[7], 255);
     assert_eq!(lup_rgba[15], 0);
@@ -557,8 +595,16 @@ fn render_cpu_rgba_rgb_sar_lupton_terrain_and_dem() {
         },
         math: None,
     };
-    let tc_rgba =
-        render_cpu_rgba(&s_sep, &t_clear, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let tc_rgba = render_cpu_rgba(
+        &s_sep,
+        &t_clear,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(tc_rgba[3], 255);
     assert_eq!(tc_rgba[7], 0); // NaN stays clear
 
@@ -569,8 +615,16 @@ fn render_cpu_rgba_rgb_sar_lupton_terrain_and_dem() {
         },
         math: None,
     };
-    let tf_rgba =
-        render_cpu_rgba(&s_sep, &t_fill, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let tf_rgba = render_cpu_rgba(
+        &s_sep,
+        &t_fill,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let [fr, fg, fb] = cogzilla_kernel::encode_terrain_pixel(
         DemAlgorithm::Terrarium {
             nodata_height: Some(0.0),
@@ -587,8 +641,16 @@ fn render_cpu_rgba_rgb_sar_lupton_terrain_and_dem() {
         colormap: ColormapName::Grayscale,
         math: None,
     };
-    let ds_rgba =
-        render_cpu_rgba(&s_sep, &dem_scalar, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let ds_rgba = render_cpu_rgba(
+        &s_sep,
+        &dem_scalar,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(ds_rgba[3], 255);
 
     let dem_shaded = RenderStyle::Dem {
@@ -598,8 +660,16 @@ fn render_cpu_rgba_rgb_sar_lupton_terrain_and_dem() {
         colormap: ColormapName::Terrain,
         math: None,
     };
-    let dr_rgba =
-        render_cpu_rgba(&s_sep, &dem_shaded, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let dr_rgba = render_cpu_rgba(
+        &s_sep,
+        &dem_shaded,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(dr_rgba[3], 255);
     assert_eq!(dr_rgba[15], 0);
 }
@@ -642,8 +712,16 @@ fn render_cpu_rgba_expr_rgb_multi_run_halo_and_remaining_styles() {
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
     };
-    let rgba =
-        render_cpu_rgba(&sampler, &expr_rgb, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let rgba = render_cpu_rgba(
+        &sampler,
+        &expr_rgb,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(&rgba[0..4], &[50, 100, 200, 255]);
     assert_eq!(&rgba[5 * 4..5 * 4 + 4], &[0, 0, 0, 0]); // NaN coord skipped
     assert_eq!(&rgba[70 * 4..70 * 4 + 4], &[0, 0, 0, 0]); // NaN band value skipped
@@ -669,7 +747,8 @@ fn render_cpu_rgba_expr_rgb_multi_run_halo_and_remaining_styles() {
         None,
         None,
         None,
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(&halo_rgba[0..4], &[50, 100, 200, 255]);
 
     // 3. ExprVm, Spectral, Pansharpen, Speckle (1-band and 3-band), and no-op styles
@@ -678,8 +757,16 @@ fn render_cpu_rgba_expr_rgb_multi_run_halo_and_remaining_styles() {
         rescale: (0.0, 200.0),
         colormap: ColormapName::Grayscale,
     };
-    let evm_rgba =
-        render_cpu_rgba(&sep_sampler, &evm, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let evm_rgba = render_cpu_rgba(
+        &sep_sampler,
+        &evm,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert!(evm_rgba[0] >= 127 && evm_rgba[0] <= 128 && evm_rgba[3] == 255);
 
     let spec = RenderStyle::Spectral {
@@ -688,8 +775,16 @@ fn render_cpu_rgba_expr_rgb_multi_run_halo_and_remaining_styles() {
         rescale: (-1.0, 1.0),
         colormap: ColormapName::Grayscale,
     };
-    let spec_rgba =
-        render_cpu_rgba(&sep_sampler, &spec, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let spec_rgba = render_cpu_rgba(
+        &sep_sampler,
+        &spec,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(spec_rgba[3], 255);
 
     let pan = RenderStyle::Pansharpen {
@@ -700,8 +795,16 @@ fn render_cpu_rgba_expr_rgb_multi_run_halo_and_remaining_styles() {
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
     };
-    let pan_rgba =
-        render_cpu_rgba(&sep_sampler, &pan, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let pan_rgba = render_cpu_rgba(
+        &sep_sampler,
+        &pan,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(pan_rgba[3], 255);
 
     let sp1 = RenderStyle::Speckle {
@@ -716,8 +819,16 @@ fn render_cpu_rgba_expr_rgb_multi_run_halo_and_remaining_styles() {
         rescale_max: [200.0; 3],
         colormap: ColormapName::Grayscale,
     };
-    let sp1_rgba =
-        render_cpu_rgba(&sep_sampler, &sp1, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let sp1_rgba = render_cpu_rgba(
+        &sep_sampler,
+        &sp1,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(sp1_rgba[3], 255);
 
     let sp3 = RenderStyle::Speckle {
@@ -732,16 +843,32 @@ fn render_cpu_rgba_expr_rgb_multi_run_halo_and_remaining_styles() {
         rescale_max: [255.0; 3],
         colormap: ColormapName::Grayscale,
     };
-    let sp3_rgba =
-        render_cpu_rgba(&sep_sampler, &sp3, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let sp3_rgba = render_cpu_rgba(
+        &sep_sampler,
+        &sp3,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(sp3_rgba[3], 255);
 
     // MultiBand / ExprMulti / Vector leave RGBA buffer untouched (all zeros)
     let multi = RenderStyle::MultiBand {
         bands_1based: vec![1, 2],
     };
-    let multi_rgba =
-        render_cpu_rgba(&sep_sampler, &multi, OutputFormat::RawRgba, true, None, None, None).unwrap();
+    let multi_rgba = render_cpu_rgba(
+        &sep_sampler,
+        &multi,
+        OutputFormat::RawRgba,
+        true,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert!(multi_rgba.iter().all(|&b| b == 0));
 
     // Complex & ComplexCoherence RGBA
@@ -764,7 +891,8 @@ fn render_cpu_rgba_expr_rgb_multi_run_halo_and_remaining_styles() {
         None,
         None,
         None,
-    ).unwrap();
+    )
+    .unwrap();
     assert!(c_rgba[0] >= 127 && c_rgba[0] <= 128 && c_rgba[3] == 255);
 
     let coh_rgba = render_cpu_rgba(
@@ -780,7 +908,8 @@ fn render_cpu_rgba_expr_rgb_multi_run_halo_and_remaining_styles() {
         None,
         None,
         None,
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(&coh_rgba[0..4], &[255, 255, 255, 255]);
 }
 
@@ -791,40 +920,88 @@ fn nearest_separable_matches_exact2d_for_raw_rgba_alpha_and_terrain() {
         4,
         4,
         &[
-            10.0, f32::NAN, 30.0, 40.0,
-            50.0, 60.0, 70.0, 80.0,
-            90.0, 100.0, f32::NAN, 120.0,
-            130.0, 140.0, 150.0, 160.0,
+            10.0,
+            f32::NAN,
+            30.0,
+            40.0,
+            50.0,
+            60.0,
+            70.0,
+            80.0,
+            90.0,
+            100.0,
+            f32::NAN,
+            120.0,
+            130.0,
+            140.0,
+            150.0,
+            160.0,
         ],
     );
     let g = make_f32_band(
         4,
         4,
         &[
-            20.0, 25.0, f32::NAN, 45.0,
-            55.0, 65.0, 75.0, 85.0,
-            95.0, 105.0, f32::NAN, 125.0,
-            135.0, 145.0, 155.0, 165.0,
+            20.0,
+            25.0,
+            f32::NAN,
+            45.0,
+            55.0,
+            65.0,
+            75.0,
+            85.0,
+            95.0,
+            105.0,
+            f32::NAN,
+            125.0,
+            135.0,
+            145.0,
+            155.0,
+            165.0,
         ],
     );
     let b = make_f32_band(
         4,
         4,
         &[
-            30.0, f32::NAN, 35.0, 50.0,
-            60.0, 70.0, 80.0, 90.0,
-            100.0, 110.0, f32::NAN, 130.0,
-            140.0, 150.0, 160.0, 170.0,
+            30.0,
+            f32::NAN,
+            35.0,
+            50.0,
+            60.0,
+            70.0,
+            80.0,
+            90.0,
+            100.0,
+            110.0,
+            f32::NAN,
+            130.0,
+            140.0,
+            150.0,
+            160.0,
+            170.0,
         ],
     );
     let alpha = make_f32_band(
         4,
         4,
         &[
-            128.0, 255.0, 0.0, 64.0,
-            200.0, f32::NAN, 100.0, 255.0,
-            50.0, 150.0, 250.0, 0.0,
-            255.0, 128.0, 64.0, 32.0,
+            128.0,
+            255.0,
+            0.0,
+            64.0,
+            200.0,
+            f32::NAN,
+            100.0,
+            255.0,
+            50.0,
+            150.0,
+            250.0,
+            0.0,
+            255.0,
+            128.0,
+            64.0,
+            32.0,
         ],
     );
     let tiles = make_tile(vec![r, g, b, alpha]);
@@ -908,7 +1085,8 @@ fn nearest_separable_matches_exact2d_for_raw_rgba_alpha_and_terrain() {
             None,
             None,
             Some(&alpha_sep),
-        ).unwrap();
+        )
+        .unwrap();
         let rgba_ex = render_cpu_rgba(
             &s_ex,
             style,
@@ -917,7 +1095,8 @@ fn nearest_separable_matches_exact2d_for_raw_rgba_alpha_and_terrain() {
             None,
             None,
             Some(&alpha_ex),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(rgba_sep, rgba_ex, "RGBA mismatch for {style:?}");
     }
 }

@@ -350,7 +350,9 @@ fn local_read_exact_into_and_with_local_exact_reuse_scratch_without_zero_fill_or
             std::process::id()
         ));
         let total_len = LOCAL_SCRATCH_MAX_RETAINED_BYTES + 8192;
-        let payload: Vec<u8> = (0..total_len).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let payload: Vec<u8> = (0..total_len)
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
         std::fs::write(&path, &payload).unwrap();
 
         let src = CogSource::open_local(&path).unwrap();
@@ -359,7 +361,10 @@ fn local_read_exact_into_and_with_local_exact_reuse_scratch_without_zero_fill_or
         let mut dst = [0xAAu8; 16];
         assert!(src.read_local_exact_into(100, &mut dst).unwrap());
         assert_eq!(&dst, &payload[100..116]);
-        assert!(src.read_local_exact_into(total_len as u64 + 99, &mut []).unwrap());
+        assert!(
+            src.read_local_exact_into(total_len as u64 + 99, &mut [])
+                .unwrap()
+        );
         let err = src
             .read_local_exact_into((total_len - 4) as u64, &mut dst)
             .unwrap_err();
@@ -415,7 +420,10 @@ fn local_read_exact_into_and_with_local_exact_reuse_scratch_without_zero_fill_or
                 })
                 .unwrap()
                 .unwrap();
-            assert_eq!(ptr, warm_ptr, "scratch reallocated on steady-state read {i}");
+            assert_eq!(
+                ptr, warm_ptr,
+                "scratch reallocated on steady-state read {i}"
+            );
         }
         // High-water-mark `len` stayed 64 KiB and tail bytes beyond the last smaller read were
         // NOT cleared/zeroed, proving no redundant memset occurs before pread.
@@ -469,7 +477,10 @@ fn local_read_exact_into_and_with_local_exact_reuse_scratch_without_zero_fill_or
             })
             .unwrap()
             .unwrap();
-        assert_ne!(over_ptr, cap_ptr1, "oversized read must use transient buffer");
+        assert_ne!(
+            over_ptr, cap_ptr1,
+            "oversized read must use transient buffer"
+        );
         assert_eq!(
             local_scratch_snapshot(),
             (len_at_cap, cap_at_cap, snap_at_cap),
@@ -525,7 +536,10 @@ fn local_read_exact_into_and_with_local_exact_reuse_scratch_without_zero_fill_or
             }
             let (len, cap, _) = local_scratch_snapshot();
             assert_eq!(len, 2500);
-            assert!(cap <= custom_cap, "cap {cap} exceeded custom_cap {custom_cap}");
+            assert!(
+                cap <= custom_cap,
+                "cap {cap} exceeded custom_cap {custom_cap}"
+            );
         })
         .join()
         .unwrap();
@@ -553,9 +567,7 @@ fn cog_store_local_sync_and_async_block_reads_reuse_thread_scratch() {
             ));
             // 2x2 grid of 128x128 uint8 uncompressed tiles (16 KiB each).
             let tile_px = 128 * 128usize;
-            let tiles: Vec<Vec<u8>> = (0..4u8)
-                .map(|t| vec![10 + t * 20; tile_px])
-                .collect();
+            let tiles: Vec<Vec<u8>> = (0..4u8).map(|t| vec![10 + t * 20; tile_px]).collect();
             let tiff = cogzilla_tiff::fixture::RawTiffBuilder::new(256, 256)
                 .bps(8)
                 .sample_format(1)
@@ -595,7 +607,10 @@ fn cog_store_local_sync_and_async_block_reads_reuse_thread_scratch() {
                 .await
                 .unwrap();
             for (i, expected) in [10.0f32, 30.0, 50.0, 70.0].into_iter().enumerate() {
-                assert_eq!(batch[i].as_ref().unwrap().bands[0].data.get_f32(0), expected);
+                assert_eq!(
+                    batch[i].as_ref().unwrap().bands[0].data.get_f32(0),
+                    expected
+                );
             }
             assert_eq!(local_scratch_snapshot(), (len1, cap1, ptr1));
 
@@ -652,11 +667,15 @@ fn bench_local_block_read_throughput() {
     let pid = std::process::id();
     let raw_path = std::env::temp_dir().join(format!("cogzilla_bench_raw_{pid}.bin"));
     let file_size = 16 * 1024 * 1024usize;
-    let payload: Vec<u8> = (0..file_size).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+    let payload: Vec<u8> = (0..file_size)
+        .map(|i| ((i * 17 + 3) & 0xFF) as u8)
+        .collect();
     std::fs::write(&raw_path, &payload).unwrap();
     let src = CogSource::open_local(&raw_path).unwrap();
 
-    println!("\n=== Part 1: CogSource local block read (read_local_exact vs with_local_exact vs read_local_exact_into) ===");
+    println!(
+        "\n=== Part 1: CogSource local block read (read_local_exact vs with_local_exact vs read_local_exact_into) ==="
+    );
     for &(label, size, iters) in &[
         ("4 KiB", 4 * 1024usize, 20_000usize),
         ("32 KiB", 32 * 1024, 10_000),
@@ -672,7 +691,9 @@ fn bench_local_block_read_throughput() {
         // Warmup page cache + TLS scratch
         for i in 0..slots.min(16) {
             let off = (i * size) as u64;
-            let _ = src.with_local_exact::<u8, IoError>(off, size as u32, |b| Ok(b[0])).unwrap();
+            let _ = src
+                .with_local_exact::<u8, IoError>(off, size as u32, |b| Ok(b[0]))
+                .unwrap();
         }
 
         for _ in 0..5 {

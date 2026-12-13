@@ -7,8 +7,7 @@
 
 use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, OutputFormat, ResampleMode, SpeckleAlgorithm,
-    SpectralExpr,
+    ColorFormula, ColormapName, OutputFormat, ResampleMode, SpeckleAlgorithm, SpectralExpr,
 };
 
 use crate::algorithms::{AlgorithmDef, DemParams, ParamDefault, lookup_algorithm};
@@ -137,7 +136,10 @@ pub fn parse_output_format_with_quality(
             quality: jpeg_quality.unwrap_or(cogzilla_kernel::avif::DEFAULT_AVIF_QUALITY),
             speed: cogzilla_kernel::avif::DEFAULT_AVIF_SPEED,
         })),
-        "jxl" if crate::JXL_ENCODE_ENABLED => Ok(TilerOutputFormat::Raster(OutputFormat::jxl(webp_quality, webp_quality.is_none()))),
+        "jxl" if crate::JXL_ENCODE_ENABLED => Ok(TilerOutputFormat::Raster(OutputFormat::jxl(
+            webp_quality,
+            webp_quality.is_none(),
+        ))),
         "npy" => Ok(TilerOutputFormat::Raster(OutputFormat::Npy)),
         "tif" | "tiff" | "geotiff" => Ok(TilerOutputFormat::GeoTiff(Default::default())),
         "mvt" => Ok(TilerOutputFormat::Mvt),
@@ -158,8 +160,9 @@ pub fn parse_speckle_algorithm(
     to_db: Option<bool>,
 ) -> Result<SpeckleAlgorithm, TilerError> {
     let trimmed = name.trim();
-    let def = lookup_algorithm(trimmed)
-        .ok_or_else(|| TilerError::BadRequest(format!("unsupported SAR speckle filter '{trimmed}'")))?;
+    let def = lookup_algorithm(trimmed).ok_or_else(|| {
+        TilerError::BadRequest(format!("unsupported SAR speckle filter '{trimmed}'"))
+    })?;
     resolve_speckle_from_def(def, window, looks, to_db).ok_or_else(|| {
         TilerError::BadRequest(format!("unsupported SAR speckle filter '{trimmed}'"))
     })
@@ -368,7 +371,6 @@ impl RenderOptions {
         band_count: impl FnOnce() -> u16,
         explicit_colormap: Option<ColormapName>,
     ) -> Result<RenderStyle, TilerError> {
-
         match self.bind_op(OpTarget::Render)? {
             BoundOp::Algorithm(def) => {
                 let band_1based = self
@@ -444,7 +446,9 @@ impl RenderOptions {
                 })
             }
             BoundOp::Exprs(mut progs) if progs.len() == 1 => Ok(RenderStyle::ExprVm {
-                prog: progs.pop().unwrap_or_else(|| unreachable!("checked len == 1")),
+                prog: progs
+                    .pop()
+                    .unwrap_or_else(|| unreachable!("checked len == 1")),
                 rescale: self.rescale.unwrap_or(DEFAULT_EXPR_RESCALE),
                 colormap: explicit_colormap.unwrap_or(DEFAULT_COLORMAP),
             }),
@@ -549,7 +553,9 @@ impl RenderOptions {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(fmt) => parse_output_format_with_quality(fmt, self.jpeg_quality, self.webp_quality)?,
+            Some(fmt) => {
+                parse_output_format_with_quality(fmt, self.jpeg_quality, self.webp_quality)?
+            }
             None => TilerOutputFormat::Raster(OutputFormat::Png),
         };
         let color_formula = self

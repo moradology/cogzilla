@@ -189,7 +189,15 @@ pub fn cog_tms_zoom_range_with_ortho<S: CogBlockStore>(
     let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
         .max(full.height as f64 / coarsest.height.max(1) as f64);
     if let Some(tms_def) = cogzilla_tms::lookup_tms(tms) {
-        Ok(tms_def.zoom_range_for_cog(&crs, &full.pixel_to_crs, full.width, full.height, ov_factor))
+        Ok(
+            tms_def.zoom_range_for_cog(
+                &crs,
+                &full.pixel_to_crs,
+                full.width,
+                full.height,
+                ov_factor,
+            ),
+        )
     } else if tms == "WorldCRS84Quad" {
         Ok(crs.world_crs84_zoom_range(&full.pixel_to_crs, full.width, full.height, ov_factor))
     } else {
@@ -292,7 +300,9 @@ impl ElevationSampler for PrefetchedDem {
         let ifd = self.ifds.get(self.ifd_idx)?;
         let (col_f, row_f) = ifd.crs_to_pixel_pt(sx, sy);
         let value = cogzilla_kernel::checked_bilinear(
-            col_f - 0.5, row_f - 0.5, (ifd.width.into(), ifd.height.into()),
+            col_f - 0.5,
+            row_f - 0.5,
+            (ifd.width.into(), ifd.height.into()),
             |x, y| {
                 let h = self.read_px(ifd, x, y);
                 if h.is_finite() { h } else { f64::NAN }
@@ -401,11 +411,11 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
             return None;
         }
         let tx0 = (c0.clamp(0, iw - 1) as u32) / ifd.tile_width;
-        let tx1 = ((c1.clamp(0, iw - 1) as u32) / ifd.tile_width)
-            .min(ifd.tiles_across.saturating_sub(1));
+        let tx1 =
+            ((c1.clamp(0, iw - 1) as u32) / ifd.tile_width).min(ifd.tiles_across.saturating_sub(1));
         let ty0 = (r0.clamp(0, ih - 1) as u32) / ifd.tile_height;
-        let ty1 = ((r1.clamp(0, ih - 1) as u32) / ifd.tile_height)
-            .min(ifd.tiles_down.saturating_sub(1));
+        let ty1 =
+            ((r1.clamp(0, ih - 1) as u32) / ifd.tile_height).min(ifd.tiles_down.saturating_sub(1));
         Some((tx0, tx1, ty0, ty1))
     };
 
@@ -506,7 +516,12 @@ pub async fn prefetch_dem_for_points<S: CogBlockStore>(
     prefetch_dem_for_wgs84_bounds(
         engine,
         dem_url,
-        [min_lon - 1e-6, min_lat - 1e-6, max_lon + 1e-6, max_lat + 1e-6],
+        [
+            min_lon - 1e-6,
+            min_lat - 1e-6,
+            max_lon + 1e-6,
+            max_lat + 1e-6,
+        ],
         (1e-9, 1e-9),
         height_offset,
     )
@@ -514,7 +529,12 @@ pub async fn prefetch_dem_for_points<S: CogBlockStore>(
 }
 
 /// Estimate `(target_wgs_rx_deg, target_wgs_ry_deg)` for a bounding box in `dst_crs` of dimensions `(w, h)`.
-pub fn target_deg_res_for_bbox(dst_crs: &CrsModel, bbox: [f64; 4], w: usize, h: usize) -> (f64, f64) {
+pub fn target_deg_res_for_bbox(
+    dst_crs: &CrsModel,
+    bbox: [f64; 4],
+    w: usize,
+    h: usize,
+) -> (f64, f64) {
     let dlx = (bbox[2] - bbox[0]).abs() / (w.max(1) as f64);
     let dly = (bbox[3] - bbox[1]).abs() / (h.max(1) as f64);
     if dst_crs.is_geographic() {
@@ -540,7 +560,10 @@ pub fn wgs84_bounds_for_dst_bbox(dst_crs: &CrsModel, bbox: [f64; 4]) -> [f64; 4]
         return bbox;
     }
     dst_crs
-        .transformer_to(&cogzilla_proj::CrsModel::WGS84).bounds(cogzilla_proj::Bounds::from_array(bbox)).ok().map(cogzilla_proj::Bounds::to_array)
+        .transformer_to(&cogzilla_proj::CrsModel::WGS84)
+        .bounds(cogzilla_proj::Bounds::from_array(bbox))
+        .ok()
+        .map(cogzilla_proj::Bounds::to_array)
         .unwrap_or([-180.0, -90.0, 180.0, 90.0])
 }
 
@@ -578,7 +601,9 @@ pub fn tile_box_intersects_rpc(
     tb: [f64; 4],
 ) -> bool {
     // Terrain can shift the footprint beyond its fixed-height bounds.
-    let Some(base_height) = base_height.into() else { return true };
+    let Some(base_height) = base_height.into() else {
+        return true;
+    };
     let rb = model
         .wgs84_bounds(full_w, full_h, base_height)
         .to_unwrapped_bounds()

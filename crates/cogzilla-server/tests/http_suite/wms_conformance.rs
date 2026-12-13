@@ -39,7 +39,11 @@ const LON_LAT: &str = "-122.98,37.93,-122.86,38.03";
 const LAT_LON: &str = "37.93,-122.98,38.03,-122.86";
 
 async fn wms(engine: &Arc<TileEngine>, url: &str, query: &str) -> TestResp {
-    get(engine, &format!("/cog/wms?url={url}&bidx=1&rescale=0,1&{query}")).await
+    get(
+        engine,
+        &format!("/cog/wms?url={url}&bidx=1&rescale=0,1&{query}"),
+    )
+    .await
 }
 
 fn text(response: &TestResp) -> String {
@@ -48,7 +52,10 @@ fn text(response: &TestResp) -> String {
 
 /// The value of `name="..."` in the first start tag `<element ...>` of `xml`.
 fn attribute(xml: &str, element: &str, name: &str) -> Option<String> {
-    let tag = xml.split(&format!("<{element}")).skip(1).find(|rest| rest.starts_with([' ', '>', '\n']))?;
+    let tag = xml
+        .split(&format!("<{element}"))
+        .skip(1)
+        .find(|rest| rest.starts_with([' ', '>', '\n']))?;
     let tag = &tag[..tag.find('>')?];
     let start = tag.find(&format!("{name}=\""))? + name.len() + 2;
     Some(tag[start..start + tag[start..].find('"')?].to_string())
@@ -60,9 +67,22 @@ fn attribute(xml: &str, element: &str, name: &str) -> Option<String> {
 fn assert_exception(response: &TestResp, version: &str, code: Option<&str>) -> String {
     let xml = text(response);
     assert_eq!(response.status, StatusCode::BAD_REQUEST, "{xml}");
-    assert_eq!(attribute(&xml, "ServiceExceptionReport", "version").as_deref(), Some(version), "{xml}");
-    assert_eq!(attribute(&xml, "ServiceException", "code").as_deref(), code, "{xml}");
-    let message = xml.split("<ServiceException").nth(2).and_then(|rest| rest.split_once('>')).expect("message").1;
+    assert_eq!(
+        attribute(&xml, "ServiceExceptionReport", "version").as_deref(),
+        Some(version),
+        "{xml}"
+    );
+    assert_eq!(
+        attribute(&xml, "ServiceException", "code").as_deref(),
+        code,
+        "{xml}"
+    );
+    let message = xml
+        .split("<ServiceException")
+        .nth(2)
+        .and_then(|rest| rest.split_once('>'))
+        .expect("message")
+        .1;
     message[..message.find("</ServiceException>").expect("closed")].to_string()
 }
 
@@ -84,21 +104,56 @@ async fn getmap_without_version_is_a_service_exception() {
 
     let missing = wms(&engine, &url, &format!("{map}&CRS=CRS:84&BBOX={LON_LAT}")).await;
     assert!(assert_exception(&missing, "1.3.0", None).contains("VERSION"));
-    let missing_111 = wms(&engine, &url, &format!("{map}&SRS=EPSG:4326&BBOX={LON_LAT}")).await;
+    let missing_111 = wms(
+        &engine,
+        &url,
+        &format!("{map}&SRS=EPSG:4326&BBOX={LON_LAT}"),
+    )
+    .await;
     assert!(assert_exception(&missing_111, "1.1.1", None).contains("VERSION"));
-    let empty = wms(&engine, &url, &format!("{map}&VERSION=&CRS=CRS:84&BBOX={LON_LAT}")).await;
+    let empty = wms(
+        &engine,
+        &url,
+        &format!("{map}&VERSION=&CRS=CRS:84&BBOX={LON_LAT}"),
+    )
+    .await;
     assert!(assert_exception(&empty, "1.3.0", None).contains("VERSION"));
-    let not_a_version = wms(&engine, &url, &format!("{map}&VERSION=latest&CRS=CRS:84&BBOX={LON_LAT}")).await;
+    let not_a_version = wms(
+        &engine,
+        &url,
+        &format!("{map}&VERSION=latest&CRS=CRS:84&BBOX={LON_LAT}"),
+    )
+    .await;
     assert!(assert_exception(&not_a_version, "1.3.0", None).contains("latest"));
 
     // With it, in either spelling, the same requests are maps, and the same map.
-    let v130 = wms(&engine, &url, &format!("{map}&VERSION=1.3.0&CRS=CRS:84&BBOX={LON_LAT}")).await;
+    let v130 = wms(
+        &engine,
+        &url,
+        &format!("{map}&VERSION=1.3.0&CRS=CRS:84&BBOX={LON_LAT}"),
+    )
+    .await;
     assert!(is_png(&v130), "{}", text(&v130));
-    let v111 = wms(&engine, &url, &format!("{map}&VERSION=1.1.1&SRS=EPSG:4326&BBOX={LON_LAT}")).await;
+    let v111 = wms(
+        &engine,
+        &url,
+        &format!("{map}&VERSION=1.1.1&SRS=EPSG:4326&BBOX={LON_LAT}"),
+    )
+    .await;
     assert!(is_png(&v111), "{}", text(&v111));
-    let wmtver = wms(&engine, &url, &format!("{map}&WMTVER=1.1.1&SRS=EPSG:4326&BBOX={LON_LAT}")).await;
+    let wmtver = wms(
+        &engine,
+        &url,
+        &format!("{map}&WMTVER=1.1.1&SRS=EPSG:4326&BBOX={LON_LAT}"),
+    )
+    .await;
     assert!(is_png(&wmtver), "{}", text(&wmtver));
-    let lat_first = wms(&engine, &url, &format!("{map}&VERSION=1.3.0&CRS=EPSG:4326&BBOX={LAT_LON}")).await;
+    let lat_first = wms(
+        &engine,
+        &url,
+        &format!("{map}&VERSION=1.3.0&CRS=EPSG:4326&BBOX={LAT_LON}"),
+    )
+    .await;
     assert!(is_png(&lat_first), "{}", text(&lat_first));
     assert_eq!(v130.body, v111.body);
     assert_eq!(v130.body, wmtver.body);
@@ -124,16 +179,46 @@ async fn getcapabilities_content_type_follows_format() {
         ("VERSION=1.3.0&FORMAT=text/html", "text/xml"),
         ("VERSION=1.3.0&FORMAT=image/png", "text/xml"),
         ("VERSION=1.1.1", "application/vnd.ogc.wms_xml"),
-        ("VERSION=1.1.1&FORMAT=text/xml", "application/vnd.ogc.wms_xml"),
+        (
+            "VERSION=1.1.1&FORMAT=text/xml",
+            "application/vnd.ogc.wms_xml",
+        ),
     ] {
-        let response = wms(&engine, &url, &format!("SERVICE=WMS&REQUEST=GetCapabilities&{query}")).await;
-        assert_eq!(response.status, StatusCode::OK, "{query}: {}", text(&response));
+        let response = wms(
+            &engine,
+            &url,
+            &format!("SERVICE=WMS&REQUEST=GetCapabilities&{query}"),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{query}: {}",
+            text(&response)
+        );
         assert_eq!(response.content_type(), Some(content_type), "{query}");
     }
     // Every format the 1.3.0 document lists for GetCapabilities is one of those served.
-    let document = text(&wms(&engine, &url, "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0").await);
-    let listed = document.split("<GetCapabilities>").nth(1).unwrap().split("</GetCapabilities>").next().unwrap();
-    let formats: Vec<&str> = listed.split("<Format>").skip(1).map(|rest| &rest[..rest.find('<').unwrap()]).collect();
+    let document = text(
+        &wms(
+            &engine,
+            &url,
+            "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0",
+        )
+        .await,
+    );
+    let listed = document
+        .split("<GetCapabilities>")
+        .nth(1)
+        .unwrap()
+        .split("</GetCapabilities>")
+        .next()
+        .unwrap();
+    let formats: Vec<&str> = listed
+        .split("<Format>")
+        .skip(1)
+        .map(|rest| &rest[..rest.find('<').unwrap()])
+        .collect();
     assert_eq!(formats, ["text/xml", "application/xml"]);
 }
 
@@ -145,14 +230,26 @@ async fn getcapabilities_content_type_follows_format() {
 #[tokio::test]
 async fn capabilities_1_3_0_root_binds_its_namespace_to_the_schema() {
     let (_temp, url) = fixture();
-    let document = text(&wms(&test_engine(), &url, "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0").await);
+    let document = text(
+        &wms(
+            &test_engine(),
+            &url,
+            "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0",
+        )
+        .await,
+    );
     let root = |name: &str| attribute(&document, "WMS_Capabilities", name);
     assert_eq!(root("version").as_deref(), Some("1.3.0"));
     assert_eq!(root("xmlns").as_deref(), Some("http://www.opengis.net/wms"));
-    assert_eq!(root("xmlns:xsi").as_deref(), Some("http://www.w3.org/2001/XMLSchema-instance"));
+    assert_eq!(
+        root("xmlns:xsi").as_deref(),
+        Some("http://www.w3.org/2001/XMLSchema-instance")
+    );
     assert_eq!(
         root("xsi:schemaLocation").as_deref(),
-        Some("http://www.opengis.net/wms http://schemas.opengis.net/wms/1.3.0/capabilities_1_3_0.xsd")
+        Some(
+            "http://www.opengis.net/wms http://schemas.opengis.net/wms/1.3.0/capabilities_1_3_0.xsd"
+        )
     );
 }
 
@@ -167,16 +264,38 @@ async fn capabilities_1_3_0_root_binds_its_namespace_to_the_schema() {
 #[tokio::test]
 async fn capabilities_1_1_1_declares_its_document_type() {
     let (_temp, url) = fixture();
-    let document = text(&wms(&test_engine(), &url, "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.1.1").await);
+    let document = text(
+        &wms(
+            &test_engine(),
+            &url,
+            "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.1.1",
+        )
+        .await,
+    );
     let mut lines = document.lines();
-    assert_eq!(lines.next(), Some(r#"<?xml version="1.0" encoding="UTF-8"?>"#));
     assert_eq!(
         lines.next(),
-        Some(r#"<!DOCTYPE WMT_MS_Capabilities SYSTEM "http://schemas.opengis.net/wms/1.1.1/capabilities_1_1_1.dtd">"#)
+        Some(r#"<?xml version="1.0" encoding="UTF-8"?>"#)
     );
-    assert_eq!(lines.next(), Some(r#"<WMT_MS_Capabilities version="1.1.1">"#));
+    assert_eq!(
+        lines.next(),
+        Some(
+            r#"<!DOCTYPE WMT_MS_Capabilities SYSTEM "http://schemas.opengis.net/wms/1.1.1/capabilities_1_1_1.dtd">"#
+        )
+    );
+    assert_eq!(
+        lines.next(),
+        Some(r#"<WMT_MS_Capabilities version="1.1.1">"#)
+    );
     // The 1.3.0 document is described by a schema and has no document type declaration.
-    let v130 = text(&wms(&test_engine(), &url, "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0").await);
+    let v130 = text(
+        &wms(
+            &test_engine(),
+            &url,
+            "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0",
+        )
+        .await,
+    );
     assert!(!v130.contains("<!DOCTYPE"));
 }
 
@@ -193,39 +312,128 @@ async fn capabilities_1_1_1_declares_its_document_type() {
 async fn invalid_requests_are_service_exception_reports() {
     let (_temp, url) = fixture();
     let engine = test_engine();
-    let map_130 = format!("REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png");
-    let map_111 = format!("REQUEST=GetMap&VERSION=1.1.1&LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png");
+    let map_130 = format!(
+        "REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png"
+    );
+    let map_111 = format!(
+        "REQUEST=GetMap&VERSION=1.1.1&LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png"
+    );
     assert!(is_png(&wms(&engine, &url, &map_130).await));
     assert!(is_png(&wms(&engine, &url, &map_111).await));
 
     // (label, query, version of the report, code)
     let without = |query: &str, name: &str| {
-        query.split('&').filter(|pair| !pair.starts_with(&format!("{name}="))).collect::<Vec<_>>().join("&")
+        query
+            .split('&')
+            .filter(|pair| !pair.starts_with(&format!("{name}=")))
+            .collect::<Vec<_>>()
+            .join("&")
     };
-    let with = |query: &str, name: &str, value: &str| format!("{}&{name}={value}", without(query, name));
+    let with =
+        |query: &str, name: &str, value: &str| format!("{}&{name}={value}", without(query, name));
     let cases: Vec<(&str, String, &str, Option<&str>)> = vec![
         ("no REQUEST", "SERVICE=WMS".into(), "1.3.0", None),
-        ("no REQUEST, 1.1.1", "SERVICE=WMS&VERSION=1.1.1".into(), "1.1.1", None),
-        ("unknown REQUEST", "SERVICE=WMS&VERSION=1.3.0&REQUEST=Frobnicate".into(), "1.3.0", None),
-        ("unknown REQUEST, 1.1.1", "SERVICE=WMS&VERSION=1.1.1&REQUEST=Frobnicate".into(), "1.1.1", None),
-        ("GetCapabilities VERSION", "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=abc".into(), "1.3.0", None),
-        ("CRS", with(&map_130, "CRS", "EPSG:99999"), "1.3.0", Some("InvalidCRS")),
-        ("SRS", with(&map_111, "SRS", "EPSG:99999"), "1.1.1", Some("InvalidSRS")),
-        ("FORMAT", with(&map_130, "FORMAT", "image/gif"), "1.3.0", Some("InvalidFormat")),
-        ("FORMAT, 1.1.1", with(&map_111, "FORMAT", "image/gif"), "1.1.1", Some("InvalidFormat")),
+        (
+            "no REQUEST, 1.1.1",
+            "SERVICE=WMS&VERSION=1.1.1".into(),
+            "1.1.1",
+            None,
+        ),
+        (
+            "unknown REQUEST",
+            "SERVICE=WMS&VERSION=1.3.0&REQUEST=Frobnicate".into(),
+            "1.3.0",
+            None,
+        ),
+        (
+            "unknown REQUEST, 1.1.1",
+            "SERVICE=WMS&VERSION=1.1.1&REQUEST=Frobnicate".into(),
+            "1.1.1",
+            None,
+        ),
+        (
+            "GetCapabilities VERSION",
+            "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=abc".into(),
+            "1.3.0",
+            None,
+        ),
+        (
+            "CRS",
+            with(&map_130, "CRS", "EPSG:99999"),
+            "1.3.0",
+            Some("InvalidCRS"),
+        ),
+        (
+            "SRS",
+            with(&map_111, "SRS", "EPSG:99999"),
+            "1.1.1",
+            Some("InvalidSRS"),
+        ),
+        (
+            "FORMAT",
+            with(&map_130, "FORMAT", "image/gif"),
+            "1.3.0",
+            Some("InvalidFormat"),
+        ),
+        (
+            "FORMAT, 1.1.1",
+            with(&map_111, "FORMAT", "image/gif"),
+            "1.1.1",
+            Some("InvalidFormat"),
+        ),
         ("no BBOX", without(&map_130, "BBOX"), "1.3.0", None),
         ("no BBOX, 1.1.1", without(&map_111, "BBOX"), "1.1.1", None),
-        ("BBOX of three", with(&map_130, "BBOX", "-122.98,37.93,-122.86"), "1.3.0", None),
-        ("BBOX not numbers", with(&map_130, "BBOX", "a,b,c,d"), "1.3.0", None),
+        (
+            "BBOX of three",
+            with(&map_130, "BBOX", "-122.98,37.93,-122.86"),
+            "1.3.0",
+            None,
+        ),
+        (
+            "BBOX not numbers",
+            with(&map_130, "BBOX", "a,b,c,d"),
+            "1.3.0",
+            None,
+        ),
         ("no WIDTH", without(&map_130, "WIDTH"), "1.3.0", None),
         ("no HEIGHT", without(&map_111, "HEIGHT"), "1.1.1", None),
         ("WIDTH=0", with(&map_130, "WIDTH", "0"), "1.3.0", None),
-        ("WIDTH over the limit", with(&map_130, "WIDTH", "5000"), "1.3.0", None),
-        ("HEIGHT not a number", with(&map_130, "HEIGHT", "tall"), "1.3.0", None),
-        ("TRANSPARENT", with(&map_130, "TRANSPARENT", "maybe"), "1.3.0", None),
-        ("TRANSPARENT, 1.1.1", with(&map_111, "TRANSPARENT", "maybe"), "1.1.1", None),
-        ("LAYERS", with(&map_130, "LAYERS", "nope"), "1.3.0", Some("LayerNotDefined")),
-        ("LAYERS, 1.1.1", with(&map_111, "LAYERS", "nope"), "1.1.1", Some("LayerNotDefined")),
+        (
+            "WIDTH over the limit",
+            with(&map_130, "WIDTH", "5000"),
+            "1.3.0",
+            None,
+        ),
+        (
+            "HEIGHT not a number",
+            with(&map_130, "HEIGHT", "tall"),
+            "1.3.0",
+            None,
+        ),
+        (
+            "TRANSPARENT",
+            with(&map_130, "TRANSPARENT", "maybe"),
+            "1.3.0",
+            None,
+        ),
+        (
+            "TRANSPARENT, 1.1.1",
+            with(&map_111, "TRANSPARENT", "maybe"),
+            "1.1.1",
+            None,
+        ),
+        (
+            "LAYERS",
+            with(&map_130, "LAYERS", "nope"),
+            "1.3.0",
+            Some("LayerNotDefined"),
+        ),
+        (
+            "LAYERS, 1.1.1",
+            with(&map_111, "LAYERS", "nope"),
+            "1.1.1",
+            Some("LayerNotDefined"),
+        ),
     ];
     for (label, query, version, code) in cases {
         let response = wms(&engine, &url, &query).await;
@@ -236,10 +444,16 @@ async fn invalid_requests_are_service_exception_reports() {
         let content_type = response.content_type();
         if version == "1.3.0" {
             assert_eq!(content_type, Some("text/xml"), "{label}");
-            assert_eq!(attribute(&xml, "ServiceExceptionReport", "xmlns").as_deref(), Some("http://www.opengis.net/ogc"), "{label}");
+            assert_eq!(
+                attribute(&xml, "ServiceExceptionReport", "xmlns").as_deref(),
+                Some("http://www.opengis.net/ogc"),
+                "{label}"
+            );
             assert_eq!(
                 attribute(&xml, "ServiceExceptionReport", "xsi:schemaLocation").as_deref(),
-                Some("http://www.opengis.net/ogc http://schemas.opengis.net/wms/1.3.0/exceptions_1_3_0.xsd"),
+                Some(
+                    "http://www.opengis.net/ogc http://schemas.opengis.net/wms/1.3.0/exceptions_1_3_0.xsd"
+                ),
                 "{label}"
             );
         } else {
@@ -267,40 +481,109 @@ async fn invalid_requests_are_service_exception_reports() {
 async fn mandatory_parameters_are_mandatory() {
     let (_temp, url) = fixture();
     let engine = test_engine();
-    let map_130 = format!("REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png");
-    let map_111 = format!("REQUEST=GetMap&VERSION=1.1.1&LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png");
+    let map_130 = format!(
+        "REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png"
+    );
+    let map_111 = format!(
+        "REQUEST=GetMap&VERSION=1.1.1&LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png"
+    );
     assert!(is_png(&wms(&engine, &url, &map_130).await));
     assert!(is_png(&wms(&engine, &url, &map_111).await));
 
     let without = |query: &str, name: &str| {
-        query.split('&').filter(|pair| !pair.starts_with(&format!("{name}="))).collect::<Vec<_>>().join("&")
+        query
+            .split('&')
+            .filter(|pair| !pair.starts_with(&format!("{name}=")))
+            .collect::<Vec<_>>()
+            .join("&")
     };
-    let with = |query: &str, name: &str, value: &str| format!("{}&{name}={value}", without(query, name));
+    let with =
+        |query: &str, name: &str, value: &str| format!("{}&{name}={value}", without(query, name));
     // (query, version of the report, code, a word the message has)
     let cases: Vec<(String, &str, Option<&str>, &str)> = vec![
         (without(&map_130, "STYLES"), "1.3.0", None, "STYLES"),
         (without(&map_111, "STYLES"), "1.1.1", None, "STYLES"),
-        (with(&map_130, "STYLES", "fancy"), "1.3.0", Some("StyleNotDefined"), "fancy"),
-        (with(&map_111, "STYLES", "fancy"), "1.1.1", Some("StyleNotDefined"), "fancy"),
+        (
+            with(&map_130, "STYLES", "fancy"),
+            "1.3.0",
+            Some("StyleNotDefined"),
+            "fancy",
+        ),
+        (
+            with(&map_111, "STYLES", "fancy"),
+            "1.1.1",
+            Some("StyleNotDefined"),
+            "fancy",
+        ),
         (without(&map_130, "CRS"), "1.3.0", None, "CRS"),
         (without(&map_111, "SRS"), "1.1.1", None, "SRS"),
         // Each version has its own name for the parameter; the other's does not stand in.
-        (with(&without(&map_130, "CRS"), "SRS", "EPSG:4326"), "1.3.0", None, "CRS"),
-        (with(&without(&map_111, "SRS"), "CRS", "CRS:84"), "1.1.1", None, "SRS"),
+        (
+            with(&without(&map_130, "CRS"), "SRS", "EPSG:4326"),
+            "1.3.0",
+            None,
+            "CRS",
+        ),
+        (
+            with(&without(&map_111, "SRS"), "CRS", "CRS:84"),
+            "1.1.1",
+            None,
+            "SRS",
+        ),
         (without(&map_130, "FORMAT"), "1.3.0", None, "FORMAT"),
         (without(&map_111, "FORMAT"), "1.1.1", None, "FORMAT"),
         (with(&map_130, "FORMAT", ""), "1.3.0", None, "FORMAT"),
-        (without(&map_130, "LAYERS"), "1.3.0", Some("LayerNotDefined"), "LAYERS"),
+        (
+            without(&map_130, "LAYERS"),
+            "1.3.0",
+            Some("LayerNotDefined"),
+            "LAYERS",
+        ),
         (without(&map_130, "BBOX"), "1.3.0", None, "BBOX"),
         (without(&map_130, "WIDTH"), "1.3.0", None, "WIDTH"),
         (without(&map_130, "HEIGHT"), "1.3.0", None, "HEIGHT"),
-        (with(&map_130, "BBOX", "-122.86,37.93,-122.98,38.03"), "1.3.0", None, "BBOX"),
-        (with(&map_130, "BBOX", "-122.98,38.03,-122.86,37.93"), "1.3.0", None, "BBOX"),
-        (with(&map_130, "BBOX", "-122.98,37.93,-122.98,38.03"), "1.3.0", None, "BBOX"),
-        (with(&map_111, "BBOX", "-122.86,37.93,-122.98,38.03"), "1.1.1", None, "BBOX"),
-        ("REQUEST=GetCapabilities".to_string(), "1.3.0", None, "SERVICE"),
-        ("REQUEST=GetCapabilities&VERSION=1.1.1".to_string(), "1.1.1", None, "SERVICE"),
-        ("REQUEST=GetCapabilities&SERVICE=WFS".to_string(), "1.3.0", None, "SERVICE"),
+        (
+            with(&map_130, "BBOX", "-122.86,37.93,-122.98,38.03"),
+            "1.3.0",
+            None,
+            "BBOX",
+        ),
+        (
+            with(&map_130, "BBOX", "-122.98,38.03,-122.86,37.93"),
+            "1.3.0",
+            None,
+            "BBOX",
+        ),
+        (
+            with(&map_130, "BBOX", "-122.98,37.93,-122.98,38.03"),
+            "1.3.0",
+            None,
+            "BBOX",
+        ),
+        (
+            with(&map_111, "BBOX", "-122.86,37.93,-122.98,38.03"),
+            "1.1.1",
+            None,
+            "BBOX",
+        ),
+        (
+            "REQUEST=GetCapabilities".to_string(),
+            "1.3.0",
+            None,
+            "SERVICE",
+        ),
+        (
+            "REQUEST=GetCapabilities&VERSION=1.1.1".to_string(),
+            "1.1.1",
+            None,
+            "SERVICE",
+        ),
+        (
+            "REQUEST=GetCapabilities&SERVICE=WFS".to_string(),
+            "1.3.0",
+            None,
+            "SERVICE",
+        ),
     ];
     for (query, version, code, word) in cases {
         let message = assert_exception(&wms(&engine, &url, &query).await, version, code);
@@ -311,14 +594,26 @@ async fn mandatory_parameters_are_mandatory() {
     // case sensitive (§6.8.1: "Parameter names shall not be case sensitive").
     let listed = wms(&engine, &url, &with(&map_130, "STYLES", ",")).await;
     assert!(is_png(&listed), "{}", text(&listed));
-    let lower = map_130.replace("REQUEST", "request").replace("VERSION", "version").replace("LAYERS", "layers")
-        .replace("STYLES", "styles").replace("CRS=", "crs=").replace("BBOX", "bbox").replace("WIDTH", "width")
-        .replace("HEIGHT", "height").replace("FORMAT", "format");
+    let lower = map_130
+        .replace("REQUEST", "request")
+        .replace("VERSION", "version")
+        .replace("LAYERS", "layers")
+        .replace("STYLES", "styles")
+        .replace("CRS=", "crs=")
+        .replace("BBOX", "bbox")
+        .replace("WIDTH", "width")
+        .replace("HEIGHT", "height")
+        .replace("FORMAT", "format");
     let lower = wms(&engine, &url, &lower).await;
     assert!(is_png(&lower), "{}", text(&lower));
     assert_eq!(lower.body, wms(&engine, &url, &map_130).await.body);
     let capabilities = wms(&engine, &url, "service=WMS&request=GetCapabilities").await;
-    assert_eq!(capabilities.status, StatusCode::OK, "{}", text(&capabilities));
+    assert_eq!(
+        capabilities.status,
+        StatusCode::OK,
+        "{}",
+        text(&capabilities)
+    );
 }
 
 // WMS 1.3.0 §6.10: "The return value of a valid Service request shall correspond to the type
@@ -331,9 +626,26 @@ async fn getmap_content_type_is_exactly_the_requested_format() {
     let (_temp, url) = fixture();
     let engine = test_engine();
     for (version, crs) in [("1.3.0", "CRS=CRS:84"), ("1.1.1", "SRS=EPSG:4326")] {
-        let document = text(&wms(&engine, &url, &format!("SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}")).await);
-        let listed = document.split("<GetMap>").nth(1).unwrap().split("</GetMap>").next().unwrap();
-        let formats: Vec<&str> = listed.split("<Format>").skip(1).map(|f| f.split("</Format>").next().unwrap()).collect();
+        let document = text(
+            &wms(
+                &engine,
+                &url,
+                &format!("SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}"),
+            )
+            .await,
+        );
+        let listed = document
+            .split("<GetMap>")
+            .nth(1)
+            .unwrap()
+            .split("</GetMap>")
+            .next()
+            .unwrap();
+        let formats: Vec<&str> = listed
+            .split("<Format>")
+            .skip(1)
+            .map(|f| f.split("</Format>").next().unwrap())
+            .collect();
         let mut expected = vec!["image/png", "image/jpeg", "image/webp"];
         if cfg!(feature = "avif-encode") {
             expected.push("image/avif");
@@ -344,9 +656,16 @@ async fn getmap_content_type_is_exactly_the_requested_format() {
         expected.push("image/tiff");
         assert_eq!(formats, expected, "{version}");
         for format in formats {
-            let query = format!("REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{crs}&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT={format}");
+            let query = format!(
+                "REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{crs}&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT={format}"
+            );
             let response = wms(&engine, &url, &query).await;
-            assert_eq!(response.status, StatusCode::OK, "{version} {format}: {}", text(&response));
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{version} {format}: {}",
+                text(&response)
+            );
             assert_eq!(response.content_type(), Some(format), "{version} {format}");
         }
     }
@@ -363,17 +682,45 @@ async fn getmap_content_type_is_exactly_the_requested_format() {
 async fn wms_1_0_0_request_names_are_accepted() {
     let (_temp, url) = fixture();
     let engine = test_engine();
-    let named = wms(&engine, &url, "SERVICE=WMS&VERSION=1.1.1&REQUEST=GetCapabilities").await;
+    let named = wms(
+        &engine,
+        &url,
+        "SERVICE=WMS&VERSION=1.1.1&REQUEST=GetCapabilities",
+    )
+    .await;
     assert_eq!(named.status, StatusCode::OK, "{}", text(&named));
-    for query in ["WMTVER=1.0.0&REQUEST=capabilities", "SERVICE=WMS&VERSION=1.1.1&REQUEST=capabilities"] {
+    for query in [
+        "WMTVER=1.0.0&REQUEST=capabilities",
+        "SERVICE=WMS&VERSION=1.1.1&REQUEST=capabilities",
+    ] {
         let response = wms(&engine, &url, query).await;
-        assert_eq!(response.status, StatusCode::OK, "{query}: {}", text(&response));
-        assert_eq!(response.content_type(), Some("application/vnd.ogc.wms_xml"), "{query}");
-        assert_eq!(attribute(&text(&response), "WMT_MS_Capabilities", "version").as_deref(), Some("1.1.1"), "{query}");
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{query}: {}",
+            text(&response)
+        );
+        assert_eq!(
+            response.content_type(),
+            Some("application/vnd.ogc.wms_xml"),
+            "{query}"
+        );
+        assert_eq!(
+            attribute(&text(&response), "WMT_MS_Capabilities", "version").as_deref(),
+            Some("1.1.1"),
+            "{query}"
+        );
     }
 
-    let map = format!("LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png");
-    let named = wms(&engine, &url, &format!("VERSION=1.1.1&REQUEST=GetMap&{map}")).await;
+    let map = format!(
+        "LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png"
+    );
+    let named = wms(
+        &engine,
+        &url,
+        &format!("VERSION=1.1.1&REQUEST=GetMap&{map}"),
+    )
+    .await;
     assert!(is_png(&named), "{}", text(&named));
     for version in ["WMTVER=1.0.0", "VERSION=1.1.1"] {
         let response = wms(&engine, &url, &format!("{version}&REQUEST=map&{map}")).await;
@@ -394,7 +741,9 @@ fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 fn decode_jpeg_rgb(jpeg: &[u8]) -> Vec<u8> {
     let options = zune_jpeg::zune_core::options::DecoderOptions::default()
         .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGB);
-    zune_jpeg::JpegDecoder::new_with_options(jpeg, options).decode().expect("a JPEG")
+    zune_jpeg::JpegDecoder::new_with_options(jpeg, options)
+        .decode()
+        .expect("a JPEG")
 }
 
 /// Whether a WebP file says it has an alpha channel (the VP8X flag, or the VP8L header bit).
@@ -428,8 +777,14 @@ async fn transparent_defaults_to_false_and_the_background_is_opaque() {
             );
             let (engine, url) = (Arc::clone(&engine), url.clone());
             async move {
-                let response = get(&engine, &format!("/cog/wms?url={url}&rescale=0,1&{query}")).await;
-                assert_eq!(response.status, StatusCode::OK, "{query}: {}", text(&response));
+                let response =
+                    get(&engine, &format!("/cog/wms?url={url}&rescale=0,1&{query}")).await;
+                assert_eq!(
+                    response.status,
+                    StatusCode::OK,
+                    "{query}: {}",
+                    text(&response)
+                );
                 response.body
             }
         };
@@ -442,26 +797,51 @@ async fn transparent_defaults_to_false_and_the_background_is_opaque() {
         let (width, height, default) = decode_png_rgba(&default);
         let (_, _, clear) = decode_png_rgba(&clear);
         assert_eq!((width, height), (64, 32));
-        assert!(default.chunks_exact(4).all(|p| p[3] == 255), "{version}: opaque everywhere");
+        assert!(
+            default.chunks_exact(4).all(|p| p[3] == 255),
+            "{version}: opaque everywhere"
+        );
         for y in [0, 16, 31] {
-            assert_eq!(pixel(&default, 64, 4, y), WHITE, "{version}: no data at (4, {y})");
-            assert_eq!(pixel(&clear, 64, 4, y)[3], 0, "{version}: transparent at (4, {y}) when asked");
+            assert_eq!(
+                pixel(&default, 64, 4, y),
+                WHITE,
+                "{version}: no data at (4, {y})"
+            );
+            assert_eq!(
+                pixel(&clear, 64, 4, y)[3],
+                0,
+                "{version}: transparent at (4, {y}) when asked"
+            );
             let data = pixel(&clear, 64, 60, y);
             assert_eq!(data[3], 255, "{version}: data at (60, {y})");
             assert_ne!(data, WHITE);
-            assert_eq!(pixel(&default, 64, 60, y), data, "{version}: the data pixel is the same");
+            assert_eq!(
+                pixel(&default, 64, 60, y),
+                data,
+                "{version}: the data pixel is the same"
+            );
         }
 
         // JPEG has no transparency: TRANSPARENT=TRUE is not an error, and the default is white.
         let default = decode_jpeg_rgb(&map("image/jpeg", "").await);
         assert_eq!(default.len(), 64 * 32 * 3);
         let at = (16 * 64 + 4) * 3;
-        assert!(default[at..at + 3].iter().all(|&v| v >= 250), "{version}: {:?}", &default[at..at + 3]);
-        assert_eq!(decode_jpeg_rgb(&map("image/jpeg", "&TRANSPARENT=TRUE").await).len(), 64 * 32 * 3);
+        assert!(
+            default[at..at + 3].iter().all(|&v| v >= 250),
+            "{version}: {:?}",
+            &default[at..at + 3]
+        );
+        assert_eq!(
+            decode_jpeg_rgb(&map("image/jpeg", "&TRANSPARENT=TRUE").await).len(),
+            64 * 32 * 3
+        );
 
         // WebP: no alpha channel by default, one when asked.
         assert!(!webp_has_alpha(&map("image/webp", "").await), "{version}");
-        assert!(webp_has_alpha(&map("image/webp", "&TRANSPARENT=TRUE").await), "{version}");
+        assert!(
+            webp_has_alpha(&map("image/webp", "&TRANSPARENT=TRUE").await),
+            "{version}"
+        );
     }
 }
 
@@ -472,12 +852,26 @@ async fn transparent_true_is_the_map_of_the_bbox_route() {
     let (_temp, url) = fixture();
     let engine = test_engine();
     for bbox in [LON_LAT, HALF_OUTSIDE] {
-        for (format, extension) in [("image/png", "png"), ("image/webp", "webp"), ("image/jpeg", "jpg")] {
+        for (format, extension) in [
+            ("image/png", "png"),
+            ("image/webp", "webp"),
+            ("image/jpeg", "jpg"),
+        ] {
             let map = get(&engine, &format!(
                 "/cog/wms?url={url}&rescale=0,1&REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={bbox}&WIDTH=64&HEIGHT=32&FORMAT={format}&TRANSPARENT=TRUE"
             )).await;
-            let part = get(&engine, &format!("/cog/bbox/{bbox}/64x32.{extension}?url={url}&rescale=0,1&return_mask=true")).await;
-            assert_eq!((map.status, part.status), (StatusCode::OK, StatusCode::OK), "{bbox} {format}");
+            let part = get(
+                &engine,
+                &format!(
+                    "/cog/bbox/{bbox}/64x32.{extension}?url={url}&rescale=0,1&return_mask=true"
+                ),
+            )
+            .await;
+            assert_eq!(
+                (map.status, part.status),
+                (StatusCode::OK, StatusCode::OK),
+                "{bbox} {format}"
+            );
             assert_eq!(map.body, part.body, "{bbox} {format}");
         }
     }
@@ -505,9 +899,17 @@ fn tiff_pixels(tiff: &[u8]) -> (usize, usize, usize, &[u8]) {
     assert_eq!(tags[&259].1, 1, "uncompressed");
     assert_eq!(tags[&273].0, 1, "one strip");
     let samples = tags.get(&277).map_or(1, |tag| tag.1);
-    assert!(samples == 1 || tags.get(&284).is_none_or(|tag| tag.1 == 1), "pixel-interleaved");
+    assert!(
+        samples == 1 || tags.get(&284).is_none_or(|tag| tag.1 == 1),
+        "pixel-interleaved"
+    );
     let (offset, bytes) = (tags[&273].1, tags[&279].1);
-    (samples, tags[&258].1, tags.get(&339).map_or(1, |tag| tag.1), &tiff[offset..offset + bytes])
+    (
+        samples,
+        tags[&258].1,
+        tags.get(&339).map_or(1, |tag| tag.1),
+        &tiff[offset..offset + bytes],
+    )
 }
 
 // WMS 1.3.0 §7.3.3.10 (WMS 1.1.1 §7.2.3.10): "The general format of BGCOLOR is a hexadecimal
@@ -533,40 +935,87 @@ async fn bgcolor_is_the_background_of_an_opaque_map() {
             let response = request(format, more);
             async move {
                 let response = response.await;
-                assert_eq!(response.status, StatusCode::OK, "{format}{more}: {}", text(&response));
+                assert_eq!(
+                    response.status,
+                    StatusCode::OK,
+                    "{format}{more}: {}",
+                    text(&response)
+                );
                 response.body
             }
         };
 
         let (_, _, data) = decode_png_rgba(&map("image/png", "&TRANSPARENT=TRUE").await);
-        for (value, colour) in [("0xFF8000", [0xFF, 0x80, 0x00]), ("0x1a2B3c", [0x1A, 0x2B, 0x3C]), ("0x000000", [0, 0, 0])] {
+        for (value, colour) in [
+            ("0xFF8000", [0xFF, 0x80, 0x00]),
+            ("0x1a2B3c", [0x1A, 0x2B, 0x3C]),
+            ("0x000000", [0, 0, 0]),
+        ] {
             let more: &'static str = format!("&BGCOLOR={value}").leak();
             // PNG, and the same with TRANSPARENT=FALSE spelled out.
             let png = map("image/png", more).await;
-            assert_eq!(png, map("image/png", format!("{more}&TRANSPARENT=FALSE").leak()).await);
+            assert_eq!(
+                png,
+                map("image/png", format!("{more}&TRANSPARENT=FALSE").leak()).await
+            );
             let (_, _, png) = decode_png_rgba(&png);
-            assert_eq!(pixel(&png, 64, 4, 16), [colour[0], colour[1], colour[2], 255], "{version} {value}");
-            assert_eq!(pixel(&png, 64, 60, 16), pixel(&data, 64, 60, 16), "{version} {value}: data pixel");
+            assert_eq!(
+                pixel(&png, 64, 4, 16),
+                [colour[0], colour[1], colour[2], 255],
+                "{version} {value}"
+            );
+            assert_eq!(
+                pixel(&png, 64, 60, 16),
+                pixel(&data, 64, 60, 16),
+                "{version} {value}: data pixel"
+            );
             // JPEG, within what its compression does to a flat colour.
             let jpeg = decode_jpeg_rgb(&map("image/jpeg", more).await);
             let at = (16 * 64 + 4) * 3;
             for (got, want) in jpeg[at..at + 3].iter().zip(colour) {
-                assert!(got.abs_diff(want) <= 6, "{version} {value}: {:?}", &jpeg[at..at + 3]);
+                assert!(
+                    got.abs_diff(want) <= 6,
+                    "{version} {value}: {:?}",
+                    &jpeg[at..at + 3]
+                );
             }
             // The 8-bit GeoTIFF of a styled request: three samples, no alpha, the colour.
             let tiff = map("image/tiff", more).await;
             let (samples, bits, format, pixels) = tiff_pixels(&tiff);
-            assert_eq!((samples, bits, format, pixels.len()), (3, 8, 1, 64 * 32 * 3), "{version} {value}");
+            assert_eq!(
+                (samples, bits, format, pixels.len()),
+                (3, 8, 1, 64 * 32 * 3),
+                "{version} {value}"
+            );
             assert_eq!(pixels[at..at + 3], colour, "{version} {value}");
         }
         // WebP: the colour changes the file, and only where there is no data.
-        assert_ne!(map("image/webp", "&BGCOLOR=0xFF0000").await, map("image/webp", "&BGCOLOR=0x00FF00").await);
+        assert_ne!(
+            map("image/webp", "&BGCOLOR=0xFF0000").await,
+            map("image/webp", "&BGCOLOR=0x00FF00").await
+        );
         // A transparent map has no background to colour.
-        assert_eq!(map("image/png", "&TRANSPARENT=TRUE&BGCOLOR=0xFF0000").await, map("image/png", "&TRANSPARENT=TRUE").await);
+        assert_eq!(
+            map("image/png", "&TRANSPARENT=TRUE&BGCOLOR=0xFF0000").await,
+            map("image/png", "&TRANSPARENT=TRUE").await
+        );
 
-        for value in ["red", "FF0000", "%23FF0000", "0XFF0000", "0xFFF", "0xFF00000", "0xGG0000", "", "0x+F0000"] {
+        for value in [
+            "red",
+            "FF0000",
+            "%23FF0000",
+            "0XFF0000",
+            "0xFFF",
+            "0xFF00000",
+            "0xGG0000",
+            "",
+            "0x+F0000",
+        ] {
             let response = request("image/png", &format!("&BGCOLOR={value}")).await;
-            assert!(assert_exception(&response, version, None).contains("BGCOLOR"), "{version} {value}");
+            assert!(
+                assert_exception(&response, version, None).contains("BGCOLOR"),
+                "{version} {value}"
+            );
         }
     }
 }
@@ -584,15 +1033,31 @@ async fn a_geotiff_of_sample_values_keeps_its_nodata() {
             let response = get(&engine, &format!(
                 "/cog/wms?url={url}&bidx=1&REQUEST=GetMap&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={HALF_OUTSIDE}&WIDTH=64&HEIGHT=32&FORMAT=image/tiff{more}"
             )).await;
-            assert_eq!(response.status, StatusCode::OK, "{more}: {}", text(&response));
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{more}: {}",
+                text(&response)
+            );
             response.body
         }
     };
     let default = map("").await;
     let (samples, bits, format, pixels) = tiff_pixels(&default);
     assert_eq!((bits, format), (32, 3), "float32");
-    let value = |x: usize| f32::from_le_bytes(pixels[(16 * 64 + x) * 4 * samples..][..4].try_into().unwrap());
-    assert!(value(4).is_nan() && value(60) > 0.0, "{} {}", value(4), value(60));
+    let value = |x: usize| {
+        f32::from_le_bytes(
+            pixels[(16 * 64 + x) * 4 * samples..][..4]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    assert!(
+        value(4).is_nan() && value(60) > 0.0,
+        "{} {}",
+        value(4),
+        value(60)
+    );
     assert_eq!(default, map("&TRANSPARENT=TRUE").await);
     assert_eq!(default, map("&BGCOLOR=0xFF0000").await);
 }
@@ -608,49 +1073,105 @@ async fn a_bbox_outside_the_layer_is_a_blank_map() {
     let engine = test_engine();
     const OUTSIDE: &str = "10,10,11,11";
     for (version, crs) in [("1.3.0", "CRS=CRS:84"), ("1.1.1", "SRS=EPSG:4326")] {
-        let map = |style: &'static str, bbox: &'static str, format: &'static str, more: &'static str| {
+        let map = |style: &'static str,
+                   bbox: &'static str,
+                   format: &'static str,
+                   more: &'static str| {
             let (engine, url) = (Arc::clone(&engine), url.clone());
             async move {
                 let query = format!(
                     "REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{crs}&BBOX={bbox}&WIDTH=64&HEIGHT=32&FORMAT={format}{more}"
                 );
                 let response = get(&engine, &format!("/cog/wms?url={url}&{style}&{query}")).await;
-                assert_eq!(response.status, StatusCode::OK, "{version} {format}{more}: {}", text(&response));
-                assert_eq!(response.content_type(), Some(format), "{version} {format}{more}");
+                assert_eq!(
+                    response.status,
+                    StatusCode::OK,
+                    "{version} {format}{more}: {}",
+                    text(&response)
+                );
+                assert_eq!(
+                    response.content_type(),
+                    Some(format),
+                    "{version} {format}{more}"
+                );
                 response.body
             }
         };
 
         // PNG: white, the BGCOLOR, or transparent, at the requested size.
-        for (more, colour) in [("", [255, 255, 255, 255]), ("&BGCOLOR=0x336699", [0x33, 0x66, 0x99, 255]), ("&TRANSPARENT=TRUE", [0, 0, 0, 0])] {
-            let (width, height, rgba) = decode_png_rgba(&map("rescale=0,1", OUTSIDE, "image/png", more).await);
+        for (more, colour) in [
+            ("", [255, 255, 255, 255]),
+            ("&BGCOLOR=0x336699", [0x33, 0x66, 0x99, 255]),
+            ("&TRANSPARENT=TRUE", [0, 0, 0, 0]),
+        ] {
+            let (width, height, rgba) =
+                decode_png_rgba(&map("rescale=0,1", OUTSIDE, "image/png", more).await);
             assert_eq!((width, height), (64, 32), "{version}{more}");
-            assert!(rgba.chunks_exact(4).all(|p| p == colour), "{version}{more}: {:?}", &rgba[..4]);
+            assert!(
+                rgba.chunks_exact(4).all(|p| p == colour),
+                "{version}{more}: {:?}",
+                &rgba[..4]
+            );
         }
         // JPEG: the background colour, which a flat picture keeps exactly or nearly so.
-        let jpeg = decode_jpeg_rgb(&map("rescale=0,1", OUTSIDE, "image/jpeg", "&BGCOLOR=0x336699").await);
+        let jpeg =
+            decode_jpeg_rgb(&map("rescale=0,1", OUTSIDE, "image/jpeg", "&BGCOLOR=0x336699").await);
         assert_eq!(jpeg.len(), 64 * 32 * 3);
-        assert!(jpeg.chunks_exact(3).all(|p| p.iter().zip([0x33u8, 0x66, 0x99]).all(|(got, want)| got.abs_diff(want) <= 3)));
+        assert!(jpeg.chunks_exact(3).all(|p| {
+            p.iter()
+                .zip([0x33u8, 0x66, 0x99])
+                .all(|(got, want)| got.abs_diff(want) <= 3)
+        }));
         // "If the picture format does not support transparency, then the server shall respond
         // with a non-transparent image" (§7.3.3.9): a JPEG all the same, here a grey one.
-        let jpeg = decode_jpeg_rgb(&map("rescale=0,1", OUTSIDE, "image/jpeg", "&TRANSPARENT=TRUE").await);
-        assert!(jpeg.len() == 64 * 32 || jpeg.len() == 64 * 32 * 3, "{version}: {}", jpeg.len());
+        let jpeg =
+            decode_jpeg_rgb(&map("rescale=0,1", OUTSIDE, "image/jpeg", "&TRANSPARENT=TRUE").await);
+        assert!(
+            jpeg.len() == 64 * 32 || jpeg.len() == 64 * 32 * 3,
+            "{version}: {}",
+            jpeg.len()
+        );
         // WebP: opaque, or with an alpha channel.
-        assert!(!webp_has_alpha(&map("rescale=0,1", OUTSIDE, "image/webp", "").await));
-        assert!(webp_has_alpha(&map("rescale=0,1", OUTSIDE, "image/webp", "&TRANSPARENT=TRUE").await));
+        assert!(!webp_has_alpha(
+            &map("rescale=0,1", OUTSIDE, "image/webp", "").await
+        ));
+        assert!(webp_has_alpha(
+            &map("rescale=0,1", OUTSIDE, "image/webp", "&TRANSPARENT=TRUE").await
+        ));
         // The 8-bit GeoTIFF of a styled request: the colour in every pixel.
         let tiff = map("rescale=0,1", OUTSIDE, "image/tiff", "&BGCOLOR=0x336699").await;
         let (samples, bits, format, pixels) = tiff_pixels(&tiff);
-        assert_eq!((samples, bits, format, pixels.len()), (3, 8, 1, 64 * 32 * 3), "{version}");
-        assert!(pixels.chunks_exact(3).all(|p| p == [0x33, 0x66, 0x99]), "{version}");
+        assert_eq!(
+            (samples, bits, format, pixels.len()),
+            (3, 8, 1, 64 * 32 * 3),
+            "{version}"
+        );
+        assert!(
+            pixels.chunks_exact(3).all(|p| p == [0x33, 0x66, 0x99]),
+            "{version}"
+        );
         // The GeoTIFF of sample values: laid out as the one of a box that overlaps, all no data.
         let blank = map("bidx=1", OUTSIDE, "image/tiff", "").await;
         let partly = map("bidx=1", HALF_OUTSIDE, "image/tiff", "").await;
         let (samples, bits, format, pixels) = tiff_pixels(&blank);
         let (partly_samples, partly_bits, partly_format, partly_pixels) = tiff_pixels(&partly);
-        assert_eq!((samples, bits, format, pixels.len()), (partly_samples, partly_bits, partly_format, partly_pixels.len()), "{version}");
+        assert_eq!(
+            (samples, bits, format, pixels.len()),
+            (
+                partly_samples,
+                partly_bits,
+                partly_format,
+                partly_pixels.len()
+            ),
+            "{version}"
+        );
         assert_eq!((bits, format), (32, 3), "{version}: float32");
-        assert!(pixels.chunks_exact(4 * samples).all(|p| f32::from_le_bytes(p[..4].try_into().unwrap()).is_nan()), "{version}");
+        assert!(
+            pixels
+                .chunks_exact(4 * samples)
+                .all(|p| f32::from_le_bytes(p[..4].try_into().unwrap()).is_nan()),
+            "{version}"
+        );
     }
 }
 
@@ -680,22 +1201,45 @@ async fn getmap_serves_the_listed_reference_systems_and_no_other() {
     // The TileMatrixSet reference systems, in the order of the registry, without the two the
     // list already has; EPSG:32610 is the fixture's own.
     const CURATED: [&str; 11] = [
-        "EPSG:4326", "EPSG:3857", "EPSG:32610", "EPSG:3978", "EPSG:3035", "EPSG:5482", "EPSG:2193", "EPSG:5042",
-        "EPSG:5041", "EPSG:32631", "EPSG:3395",
+        "EPSG:4326",
+        "EPSG:3857",
+        "EPSG:32610",
+        "EPSG:3978",
+        "EPSG:3035",
+        "EPSG:5482",
+        "EPSG:2193",
+        "EPSG:5042",
+        "EPSG:5041",
+        "EPSG:32631",
+        "EPSG:3395",
     ];
     // The ones whose first axis is northing (or latitude): WMS 1.3.0 reads their BBOX that way.
     const NORTHING_FIRST: [&str; 4] = ["EPSG:4326", "EPSG:3035", "EPSG:5482", "EPSG:2193"];
     // The fixture lies outside the range of UTM zone 31: `/cog/bounds` cannot state its extent
     // there, and a map there is blank.
     const LAYER_OUTSIDE: [&str; 1] = ["EPSG:32631"];
-    for (version, element, parameter, code) in [("1.3.0", "CRS", "CRS", "InvalidCRS"), ("1.1.1", "SRS", "SRS", "InvalidSRS")] {
-        let document = text(&wms(&engine, &url, &format!("SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}")).await);
+    for (version, element, parameter, code) in [
+        ("1.3.0", "CRS", "CRS", "InvalidCRS"),
+        ("1.1.1", "SRS", "SRS", "InvalidSRS"),
+    ] {
+        let document = text(
+            &wms(
+                &engine,
+                &url,
+                &format!("SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}"),
+            )
+            .await,
+        );
         let offered: Vec<&str> = document
             .split(&format!("<{element}>"))
             .skip(1)
             .map(|rest| rest.split(&format!("</{element}>")).next().unwrap())
             .collect();
-        let mut listed: Vec<&str> = if version == "1.3.0" { vec!["CRS:84"] } else { Vec::new() };
+        let mut listed: Vec<&str> = if version == "1.3.0" {
+            vec!["CRS:84"]
+        } else {
+            Vec::new()
+        };
         listed.extend(CURATED);
         assert_eq!(offered, listed, "{version}");
         let boxed: Vec<&str> = document
@@ -703,7 +1247,11 @@ async fn getmap_serves_the_listed_reference_systems_and_no_other() {
             .skip(1)
             .map(|rest| rest.split('"').next().unwrap())
             .collect();
-        assert_eq!(boxed, listed[..listed.len() - 8], "{version}: one bounding box each for the first four");
+        assert_eq!(
+            boxed,
+            listed[..listed.len() - 8],
+            "{version}: one bounding box each for the first four"
+        );
         let map = |crs: &str, bbox: &str| {
             let query = format!(
                 "REQUEST=GetMap&VERSION={version}&LAYERS=cog&STYLES=&{parameter}={crs}&BBOX={bbox}&WIDTH=64&HEIGHT=64&FORMAT=image/png"
@@ -714,17 +1262,35 @@ async fn getmap_serves_the_listed_reference_systems_and_no_other() {
         let data_pixels = |response: &TestResp| {
             let (width, height, rgba) = decode_png_rgba(&response.body);
             assert_eq!((width, height), (64, 64));
-            rgba.chunks_exact(4).filter(|p| p[..3] != [255, 255, 255]).count()
+            rgba.chunks_exact(4)
+                .filter(|p| p[..3] != [255, 255, 255])
+                .count()
         };
         for crs in &offered {
             // Where the document gives a bounding box, the map over it is full of data.
-            if let Some(tag) = document.split(&format!("<BoundingBox {element}=\"{crs}\"")).nth(1) {
+            if let Some(tag) = document
+                .split(&format!("<BoundingBox {element}=\"{crs}\""))
+                .nth(1)
+            {
                 let tag = format!("<BoundingBox{}>", &tag[..tag.find('>').unwrap()]);
                 let side = |name: &str| attribute(&tag, "BoundingBox", name).unwrap();
-                let bbox = format!("{},{},{},{}", side("minx"), side("miny"), side("maxx"), side("maxy"));
+                let bbox = format!(
+                    "{},{},{},{}",
+                    side("minx"),
+                    side("miny"),
+                    side("maxx"),
+                    side("maxy")
+                );
                 let response = map(crs, &bbox).await;
-                assert!(is_png(&response), "{version} {crs} {bbox}: {}", text(&response));
-                assert!(data_pixels(&response) > 64 * 64 / 2, "{version} {crs}: over its BoundingBox");
+                assert!(
+                    is_png(&response),
+                    "{version} {crs} {bbox}: {}",
+                    text(&response)
+                );
+                assert!(
+                    data_pixels(&response) > 64 * 64 / 2,
+                    "{version} {crs}: over its BoundingBox"
+                );
             }
             // Every listed one is served over the extent `/cog/bounds` states in it (east
             // first), in the axis order of the version. The extent of a rotated footprint is
@@ -732,14 +1298,24 @@ async fn getmap_serves_the_listed_reference_systems_and_no_other() {
             let name = if *crs == "CRS:84" { "EPSG:4326" } else { crs };
             let bounds = get(&engine, &format!("/cog/bounds?url={url}&crs={name}")).await;
             if LAYER_OUTSIDE.contains(crs) {
-                assert_eq!(bounds.status, StatusCode::BAD_REQUEST, "{crs}: {}", text(&bounds));
+                assert_eq!(
+                    bounds.status,
+                    StatusCode::BAD_REQUEST,
+                    "{crs}: {}",
+                    text(&bounds)
+                );
                 let response = map(crs, "300000,5000000,400000,5100000").await;
                 assert!(is_png(&response), "{version} {crs}: {}", text(&response));
                 assert_eq!(data_pixels(&response), 0, "{version} {crs}: a blank map");
                 continue;
             }
             assert_eq!(bounds.status, StatusCode::OK, "{crs}: {}", text(&bounds));
-            let b: Vec<f64> = bounds.json()["bounds"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let b: Vec<f64> = bounds.json()["bounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect();
             let northing_first = version == "1.3.0" && NORTHING_FIRST.contains(crs);
             let bbox = if northing_first {
                 format!("{},{},{},{}", b[1], b[0], b[3], b[2])
@@ -747,9 +1323,16 @@ async fn getmap_serves_the_listed_reference_systems_and_no_other() {
                 format!("{},{},{},{}", b[0], b[1], b[2], b[3])
             };
             let response = map(crs, &bbox).await;
-            assert!(is_png(&response), "{version} {crs} {bbox}: {}", text(&response));
+            assert!(
+                is_png(&response),
+                "{version} {crs} {bbox}: {}",
+                text(&response)
+            );
             let data = data_pixels(&response);
-            assert!(data > 64 * 64 / 3, "{version} {crs} {bbox}: {data} pixels of data");
+            assert!(
+                data > 64 * 64 / 3,
+                "{version} {crs} {bbox}: {data} pixels of data"
+            );
             // The other axis order names another place: nothing of the layer is there.
             if NORTHING_FIRST.contains(crs) && *crs != "EPSG:4326" {
                 let other = if northing_first {
@@ -758,13 +1341,25 @@ async fn getmap_serves_the_listed_reference_systems_and_no_other() {
                     format!("{},{},{},{}", b[1], b[0], b[3], b[2])
                 };
                 let response = map(crs, &other).await;
-                assert!(is_png(&response), "{version} {crs} {other}: {}", text(&response));
+                assert!(
+                    is_png(&response),
+                    "{version} {crs} {other}: {}",
+                    text(&response)
+                );
                 assert_eq!(data_pixels(&response), 0, "{version} {crs} {other}");
             }
         }
         // Any other is refused, whether or not the server could have drawn it: another UTM
         // zone, a national grid, another spelling of a listed one.
-        let mut others = vec!["EPSG:32611", "EPSG:32632", "EPSG:4258", "EPSG:900913", "EPSG:2154", "urn:ogc:def:crs:EPSG::4326", "OGC:CRS84"];
+        let mut others = vec![
+            "EPSG:32611",
+            "EPSG:32632",
+            "EPSG:4258",
+            "EPSG:900913",
+            "EPSG:2154",
+            "urn:ogc:def:crs:EPSG::4326",
+            "OGC:CRS84",
+        ];
         if version == "1.1.1" {
             others.push("CRS:84");
         }
@@ -789,32 +1384,83 @@ async fn getfeatureinfo_answers_with_the_values_of_the_point_route() {
     let (_temp, url) = fixture();
     let engine = test_engine();
     for version in ["1.3.0", "1.1.1"] {
-        let document = text(&wms(&engine, &url, &format!("SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}")).await);
-        let listed = document.split("<GetFeatureInfo>").nth(1).expect("advertised").split("</GetFeatureInfo>").next().unwrap();
-        let formats: Vec<&str> = listed.split("<Format>").skip(1).map(|f| f.split("</Format>").next().unwrap()).collect();
-        assert_eq!(formats, ["text/html", "text/plain", "application/json", "application/geo+json"], "{version}");
+        let document = text(
+            &wms(
+                &engine,
+                &url,
+                &format!("SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}"),
+            )
+            .await,
+        );
+        let listed = document
+            .split("<GetFeatureInfo>")
+            .nth(1)
+            .expect("advertised")
+            .split("</GetFeatureInfo>")
+            .next()
+            .unwrap();
+        let formats: Vec<&str> = listed
+            .split("<Format>")
+            .skip(1)
+            .map(|f| f.split("</Format>").next().unwrap())
+            .collect();
+        assert_eq!(
+            formats,
+            [
+                "text/html",
+                "text/plain",
+                "application/json",
+                "application/geo+json"
+            ],
+            "{version}"
+        );
         assert!(listed.contains("<Get>"), "{version}");
-        assert_eq!(attribute(&document, "Layer", "queryable").as_deref(), Some("1"), "{version}");
+        assert_eq!(
+            attribute(&document, "Layer", "queryable").as_deref(),
+            Some("1"),
+            "{version}"
+        );
     }
 
     // The values `/cog/point` gives for a point, as GetFeatureInfo writes them.
     let point = |coordinates: String, more: &'static str| {
         let (engine, url) = (Arc::clone(&engine), url.clone());
         async move {
-            let response = get(&engine, &format!("/cog/point/{coordinates}?url={url}{more}")).await;
-            assert_eq!(response.status, StatusCode::OK, "{coordinates}: {}", text(&response));
-            let values: Vec<f32> = response.json()["values"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+            let response = get(
+                &engine,
+                &format!("/cog/point/{coordinates}?url={url}{more}"),
+            )
+            .await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{coordinates}: {}",
+                text(&response)
+            );
+            let values: Vec<f32> = response.json()["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect();
             assert_eq!(values.len(), 3);
             values
         }
     };
     // The answer's numbers; the fixture is float32, and each is the shortest text of one.
     let numbers = |body: &str| -> Vec<f32> {
-        body.split(',').map(|v| { assert!(v.contains('.'), "{body}"); v.parse().expect("a number") }).collect()
+        body.split(',')
+            .map(|v| {
+                assert!(v.contains('.'), "{body}");
+                v.parse().expect("a number")
+            })
+            .collect()
     };
     let info = |query: String| {
         let (engine, url) = (Arc::clone(&engine), url.clone());
-        async move { get(&engine, &format!("/cog/wms?url={url}&REQUEST=GetFeatureInfo&LAYERS=cog&STYLES=&QUERY_LAYERS=cog&{query}")).await }
+        async move {
+            get(&engine, &format!("/cog/wms?url={url}&REQUEST=GetFeatureInfo&LAYERS=cog&STYLES=&QUERY_LAYERS=cog&{query}")).await
+        }
     };
     let (west, south, east, north) = (-122.98, 37.93, -122.86, 38.03);
     let mut answers = std::collections::HashSet::new();
@@ -823,14 +1469,27 @@ async fn getfeatureinfo_answers_with_the_values_of_the_point_route() {
         let lat = north - (f64::from(row) + 0.5) * (north - south) / 48.0;
         let expected = point(format!("{lon},{lat}"), "").await;
         for query in [
-            format!("VERSION=1.3.0&CRS=CRS:84&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&INFO_FORMAT=text/html&I={column}&J={row}"),
-            format!("VERSION=1.3.0&CRS=EPSG:4326&BBOX={LAT_LON}&WIDTH=64&HEIGHT=48&FORMAT=image/png&INFO_FORMAT=text/html&I={column}&J={row}&FEATURE_COUNT=many"),
-            format!("VERSION=1.1.1&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&INFO_FORMAT=text/html&X={column}&Y={row}"),
+            format!(
+                "VERSION=1.3.0&CRS=CRS:84&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&INFO_FORMAT=text/html&I={column}&J={row}"
+            ),
+            format!(
+                "VERSION=1.3.0&CRS=EPSG:4326&BBOX={LAT_LON}&WIDTH=64&HEIGHT=48&FORMAT=image/png&INFO_FORMAT=text/html&I={column}&J={row}&FEATURE_COUNT=many"
+            ),
+            format!(
+                "VERSION=1.1.1&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&INFO_FORMAT=text/html&X={column}&Y={row}"
+            ),
             // INFO_FORMAT is optional in WMS 1.1.1.
-            format!("VERSION=1.1.1&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&X={column}&Y={row}&FEATURE_COUNT=5"),
+            format!(
+                "VERSION=1.1.1&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&X={column}&Y={row}&FEATURE_COUNT=5"
+            ),
         ] {
             let response = info(query.clone()).await;
-            assert_eq!(response.status, StatusCode::OK, "{query}: {}", text(&response));
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "{query}: {}",
+                text(&response)
+            );
             assert_eq!(response.content_type(), Some("text/html"), "{query}");
             assert_eq!(numbers(&text(&response)), expected, "{query}");
         }
@@ -845,13 +1504,23 @@ async fn getfeatureinfo_answers_with_the_values_of_the_point_route() {
     let projected = info(format!(
         "VERSION=1.3.0&CRS=EPSG:32610&BBOX={x0},{y0},{x1},{y1}&WIDTH=60&HEIGHT=60&FORMAT=image/png&INFO_FORMAT=text/html&I=20&J=7"
     )).await;
-    assert_eq!((projected.status, numbers(&text(&projected))), (StatusCode::OK, expected));
+    assert_eq!(
+        (projected.status, numbers(&text(&projected))),
+        (StatusCode::OK, expected)
+    );
 
     // A pixel of the map where the layer has nothing: every band reads nan.
     let nothing = info(format!(
         "VERSION=1.3.0&CRS=CRS:84&BBOX={HALF_OUTSIDE}&WIDTH=64&HEIGHT=32&FORMAT=image/png&INFO_FORMAT=text/html&I=2&J=16"
     )).await;
-    assert_eq!((nothing.status, nothing.content_type(), text(&nothing).as_str()), (StatusCode::OK, Some("text/html"), "nan,nan,nan"));
+    assert_eq!(
+        (
+            nothing.status,
+            nothing.content_type(),
+            text(&nothing).as_str()
+        ),
+        (StatusCode::OK, Some("text/html"), "nan,nan,nan")
+    );
 }
 
 // WMS 1.3.0 §7.4.3.4: "If any layer in the QUERY_LAYERS parameter is not defined in the service
@@ -867,47 +1536,151 @@ async fn getfeatureinfo_answers_with_the_values_of_the_point_route() {
 async fn an_invalid_getfeatureinfo_is_a_service_exception() {
     let (_temp, url) = fixture();
     let engine = test_engine();
-    let info_130 = format!("REQUEST=GetFeatureInfo&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&QUERY_LAYERS=cog&INFO_FORMAT=text/html&I=5&J=6");
-    let info_111 = format!("REQUEST=GetFeatureInfo&VERSION=1.1.1&LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&QUERY_LAYERS=cog&INFO_FORMAT=text/html&X=5&Y=6");
+    let info_130 = format!(
+        "REQUEST=GetFeatureInfo&VERSION=1.3.0&LAYERS=cog&STYLES=&CRS=CRS:84&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&QUERY_LAYERS=cog&INFO_FORMAT=text/html&I=5&J=6"
+    );
+    let info_111 = format!(
+        "REQUEST=GetFeatureInfo&VERSION=1.1.1&LAYERS=cog&STYLES=&SRS=EPSG:4326&BBOX={LON_LAT}&WIDTH=64&HEIGHT=48&FORMAT=image/png&QUERY_LAYERS=cog&INFO_FORMAT=text/html&X=5&Y=6"
+    );
     for valid in [&info_130, &info_111] {
         let response = wms(&engine, &url, valid).await;
         assert_eq!(response.status, StatusCode::OK, "{}", text(&response));
     }
     let without = |query: &str, name: &str| {
-        query.split('&').filter(|pair| !pair.starts_with(&format!("{name}="))).collect::<Vec<_>>().join("&")
+        query
+            .split('&')
+            .filter(|pair| !pair.starts_with(&format!("{name}=")))
+            .collect::<Vec<_>>()
+            .join("&")
     };
-    let with = |query: &str, name: &str, value: &str| format!("{}&{name}={value}", without(query, name));
+    let with =
+        |query: &str, name: &str, value: &str| format!("{}&{name}={value}", without(query, name));
     // (query, version of the report, code, a word the message has)
     let cases: Vec<(String, &str, Option<&str>, &str)> = vec![
         (without(&info_130, "VERSION"), "1.3.0", None, "VERSION"),
-        (without(&info_130, "QUERY_LAYERS"), "1.3.0", None, "QUERY_LAYERS"),
-        (with(&info_130, "QUERY_LAYERS", ""), "1.3.0", None, "QUERY_LAYERS"),
-        (with(&info_130, "QUERY_LAYERS", "roads"), "1.3.0", Some("LayerNotDefined"), "roads"),
-        (with(&info_130, "QUERY_LAYERS", "cog,roads"), "1.3.0", Some("LayerNotDefined"), "roads"),
-        (with(&info_111, "QUERY_LAYERS", "roads"), "1.1.1", Some("LayerNotDefined"), "roads"),
-        (without(&info_130, "INFO_FORMAT"), "1.3.0", None, "INFO_FORMAT"),
-        (with(&info_130, "INFO_FORMAT", "text/xml"), "1.3.0", Some("InvalidFormat"), "text/xml"),
-        (with(&info_111, "INFO_FORMAT", "application/vnd.ogc.gml"), "1.1.1", Some("InvalidFormat"), "gml"),
+        (
+            without(&info_130, "QUERY_LAYERS"),
+            "1.3.0",
+            None,
+            "QUERY_LAYERS",
+        ),
+        (
+            with(&info_130, "QUERY_LAYERS", ""),
+            "1.3.0",
+            None,
+            "QUERY_LAYERS",
+        ),
+        (
+            with(&info_130, "QUERY_LAYERS", "roads"),
+            "1.3.0",
+            Some("LayerNotDefined"),
+            "roads",
+        ),
+        (
+            with(&info_130, "QUERY_LAYERS", "cog,roads"),
+            "1.3.0",
+            Some("LayerNotDefined"),
+            "roads",
+        ),
+        (
+            with(&info_111, "QUERY_LAYERS", "roads"),
+            "1.1.1",
+            Some("LayerNotDefined"),
+            "roads",
+        ),
+        (
+            without(&info_130, "INFO_FORMAT"),
+            "1.3.0",
+            None,
+            "INFO_FORMAT",
+        ),
+        (
+            with(&info_130, "INFO_FORMAT", "text/xml"),
+            "1.3.0",
+            Some("InvalidFormat"),
+            "text/xml",
+        ),
+        (
+            with(&info_111, "INFO_FORMAT", "application/vnd.ogc.gml"),
+            "1.1.1",
+            Some("InvalidFormat"),
+            "gml",
+        ),
         (without(&info_130, "I"), "1.3.0", None, "I"),
         (without(&info_130, "J"), "1.3.0", None, "J"),
         // WMS 1.3.0 names the point I and J; X and Y do not stand in, nor I and J in 1.1.1.
-        (format!("{}&X=5&Y=6", without(&without(&info_130, "I"), "J")), "1.3.0", None, "I"),
-        (format!("{}&I=5&J=6", without(&without(&info_111, "X"), "Y")), "1.1.1", None, "X"),
-        (with(&info_130, "I", "64"), "1.3.0", Some("InvalidPoint"), "I"),
-        (with(&info_130, "J", "48"), "1.3.0", Some("InvalidPoint"), "J"),
-        (with(&info_130, "I", "-1"), "1.3.0", Some("InvalidPoint"), "I"),
-        (with(&info_130, "J", "2.5"), "1.3.0", Some("InvalidPoint"), "J"),
-        (with(&info_130, "I", "left"), "1.3.0", Some("InvalidPoint"), "I"),
+        (
+            format!("{}&X=5&Y=6", without(&without(&info_130, "I"), "J")),
+            "1.3.0",
+            None,
+            "I",
+        ),
+        (
+            format!("{}&I=5&J=6", without(&without(&info_111, "X"), "Y")),
+            "1.1.1",
+            None,
+            "X",
+        ),
+        (
+            with(&info_130, "I", "64"),
+            "1.3.0",
+            Some("InvalidPoint"),
+            "I",
+        ),
+        (
+            with(&info_130, "J", "48"),
+            "1.3.0",
+            Some("InvalidPoint"),
+            "J",
+        ),
+        (
+            with(&info_130, "I", "-1"),
+            "1.3.0",
+            Some("InvalidPoint"),
+            "I",
+        ),
+        (
+            with(&info_130, "J", "2.5"),
+            "1.3.0",
+            Some("InvalidPoint"),
+            "J",
+        ),
+        (
+            with(&info_130, "I", "left"),
+            "1.3.0",
+            Some("InvalidPoint"),
+            "I",
+        ),
         (with(&info_111, "X", "64"), "1.1.1", None, "X"),
         (with(&info_111, "Y", "-3"), "1.1.1", None, "Y"),
         // The map request part is checked as GetMap checks it.
-        (without(&info_130, "LAYERS"), "1.3.0", Some("LayerNotDefined"), "LAYERS"),
+        (
+            without(&info_130, "LAYERS"),
+            "1.3.0",
+            Some("LayerNotDefined"),
+            "LAYERS",
+        ),
         (without(&info_130, "BBOX"), "1.3.0", None, "BBOX"),
         (without(&info_130, "WIDTH"), "1.3.0", None, "WIDTH"),
         (without(&info_130, "CRS"), "1.3.0", None, "CRS"),
-        (with(&info_130, "CRS", "EPSG:32611"), "1.3.0", Some("InvalidCRS"), "EPSG:32611"),
-        (with(&info_111, "SRS", "EPSG:32611"), "1.1.1", Some("InvalidSRS"), "EPSG:32611"),
-        (with(&info_130, "STYLES", "fancy"), "1.3.0", Some("StyleNotDefined"), "fancy"),
+        (
+            with(&info_130, "CRS", "EPSG:32611"),
+            "1.3.0",
+            Some("InvalidCRS"),
+            "EPSG:32611",
+        ),
+        (
+            with(&info_111, "SRS", "EPSG:32611"),
+            "1.1.1",
+            Some("InvalidSRS"),
+            "EPSG:32611",
+        ),
+        (
+            with(&info_130, "STYLES", "fancy"),
+            "1.3.0",
+            Some("StyleNotDefined"),
+            "fancy",
+        ),
     ];
     for (query, version, code, word) in cases {
         let message = assert_exception(&wms(&engine, &url, &query).await, version, code);
@@ -935,20 +1708,44 @@ async fn multiroute_fixture(engine: &Arc<TileEngine>) -> (TempDir, String, Strin
         .coord_f64("lat", &lats, json!({}))
         .coord_f64("time", &[0.0, 1.0], json!({}))
         .coord_f64("level", &[500.0, 850.0], json!({}))
-        .array_meta("temp", &[2, 2, 8, 8], &[2, 2, 8, 8], "float32", &["time", "level", "lat", "lon"], json!("NaN"), json!({}))
+        .array_meta(
+            "temp",
+            &[2, 2, 8, 8],
+            &[2, 2, 8, 8],
+            "float32",
+            &["time", "level", "lat", "lon"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("temp", &[0, 0, 0, 0], px)
         .write_to_dir(&zarr);
     let tif = temp.join("scene.tif");
-    let grid = common::Grid4326 { width: 16, height: 16, origin_lon: 10.0, origin_lat: 22.0, px_w: 0.125, px_h: 0.125 };
+    let grid = common::Grid4326 {
+        width: 16,
+        height: 16,
+        origin_lon: 10.0,
+        origin_lat: 22.0,
+        px_w: 0.125,
+        px_h: 0.125,
+    };
     common::write_f32_cog_4326(&tif, grid, |x, y| (x + y) as f32);
     let item = temp.join("item.json");
     common::write_stac_item_json(&item, "scene", [10.0, 20.0, 12.0, 22.0], &[("data", &tif)]);
     let feature = json!({"type": "Feature", "bbox": [10.0, 20.0, 12.0, 22.0],
         "geometry": {"type": "Polygon", "coordinates": [[[10.0, 20.0], [12.0, 20.0], [12.0, 22.0], [10.0, 22.0], [10.0, 20.0]]]},
         "properties": {"datetime": "2024-01-01T00:00:00Z"}, "assets": {"data": {"href": tif.to_string_lossy()}}});
-    let (status, body) = common::post_json(engine, "/mosaic/register", &json!({"name": "scenes", "catalog": {"type": "FeatureCollection", "features": [feature]}})).await;
+    let (status, body) = common::post_json(
+        engine,
+        "/mosaic/register",
+        &json!({"name": "scenes", "catalog": {"type": "FeatureCollection", "features": [feature]}}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    (temp, zarr.to_string_lossy().into_owned(), item.to_string_lossy().into_owned())
+    (
+        temp,
+        zarr.to_string_lossy().into_owned(),
+        item.to_string_lossy().into_owned(),
+    )
 }
 
 // The same WMS service on every route family: capabilities whose OnlineResource is the route's
@@ -959,23 +1756,40 @@ async fn wms_is_served_on_stac_zarr_and_mosaic_routes() {
     let (_temp, zarr, item) = multiroute_fixture(&engine).await;
     let routes = [
         ("/stac/wms", "stac", format!("url={item}&assets=data")),
-        ("/zarr/wms", "zarr", format!("url={zarr}&variable=temp&sel=time=0&sel=level=500")),
+        (
+            "/zarr/wms",
+            "zarr",
+            format!("url={zarr}&variable=temp&sel=time=0&sel=level=500"),
+        ),
         ("/mosaic/scenes/wms", "scenes", "assets=data".to_string()),
     ];
     let bbox = "BBOX=20.5,10.5,21.5,11.5&CRS=EPSG:4326&WIDTH=8&HEIGHT=8";
     for (path, layer, dataset) in &routes {
-        let caps = get(&engine, &format!("{path}?{dataset}&SERVICE=WMS&REQUEST=GetCapabilities")).await;
+        let caps = get(
+            &engine,
+            &format!("{path}?{dataset}&SERVICE=WMS&REQUEST=GetCapabilities"),
+        )
+        .await;
         let xml = text(&caps);
         assert_eq!(caps.status, StatusCode::OK, "{path}: {xml}");
-        assert!(xml.contains(&format!("<Name>{layer}</Name>")), "{path}: {xml}");
+        assert!(
+            xml.contains(&format!("<Name>{layer}</Name>")),
+            "{path}: {xml}"
+        );
         let href = attribute(&xml, "OnlineResource", "xlink:href").unwrap();
-        assert!(href.contains(&format!("{path}?")) && !href.contains("REQUEST"), "{path}: {href}");
+        assert!(
+            href.contains(&format!("{path}?")) && !href.contains("REQUEST"),
+            "{path}: {href}"
+        );
 
         let map = get(&engine, &format!("{path}?{dataset}&VERSION=1.3.0&REQUEST=GetMap&LAYERS={layer}&STYLES=&{bbox}&FORMAT=image/png&rescale=0,2000")).await;
         assert!(is_png(&map), "{path}: {}", text(&map));
         let (w, h, rgba) = decode_png_rgba(&map.body);
         assert_eq!((w, h), (8, 8));
-        assert!(rgba.chunks(4).all(|p| p[3] == 255), "{path}: an opaque map by default");
+        assert!(
+            rgba.chunks(4).all(|p| p[3] == 255),
+            "{path}: an opaque map by default"
+        );
 
         let info = get(&engine, &format!("{path}?{dataset}&VERSION=1.3.0&REQUEST=GetFeatureInfo&LAYERS={layer}&QUERY_LAYERS={layer}&STYLES=&{bbox}&FORMAT=image/png&INFO_FORMAT=application/json&I=0&J=0")).await;
         assert_eq!(info.status, StatusCode::OK, "{path}: {}", text(&info));
@@ -983,7 +1797,12 @@ async fn wms_is_served_on_stac_zarr_and_mosaic_routes() {
         let doc = info.json();
         assert_eq!(doc["type"], "FeatureCollection");
         assert_eq!(doc["features"][0]["geometry"]["type"], "Point");
-        assert!(doc["features"][0]["properties"].to_string().contains("\"values\""), "{path}: {doc}");
+        assert!(
+            doc["features"][0]["properties"]
+                .to_string()
+                .contains("\"values\""),
+            "{path}: {doc}"
+        );
 
         // Bad requests are WMS reports before any dataset is looked up.
         let missing = get(&engine, &format!("{path}?VERSION=1.3.0&REQUEST=GetMap")).await;
@@ -1005,9 +1824,18 @@ async fn zarr_wms_time_and_elevation_select_one_slice() {
         );
         async move { get(&engine, &uri).await }
     };
-    for (dims, value) in [("TIME=0&ELEVATION=500", "1"), ("TIME=1&ELEVATION=500", "1001"), ("TIME=1&ELEVATION=850", "1101")] {
+    for (dims, value) in [
+        ("TIME=0&ELEVATION=500", "1"),
+        ("TIME=1&ELEVATION=500", "1001"),
+        ("TIME=1&ELEVATION=850", "1101"),
+    ] {
         let response = info(dims).await;
-        assert_eq!(response.status, StatusCode::OK, "{dims}: {}", text(&response));
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{dims}: {}",
+            text(&response)
+        );
         assert_eq!(text(&response), value, "{dims}");
     }
     for dims in ["TIME=0/1&ELEVATION=500", "TIME=0&ELEVATION=500,850"] {
@@ -1024,37 +1852,88 @@ async fn cog_coverage_subsets_and_describes_the_grid() {
     let subset = "subset=Lon(-122.98:-122.86),Lat(37.93:38.03)";
     let tif = get(&engine, &format!("/cog/coverage?url={url}&{subset}")).await;
     assert_eq!(tif.status, StatusCode::OK, "{}", text(&tif));
-    assert!(tif.body.starts_with(b"II*\0") || tif.body.starts_with(b"II+\0"), "a GeoTIFF");
+    assert!(
+        tif.body.starts_with(b"II*\0") || tif.body.starts_with(b"II+\0"),
+        "a GeoTIFF"
+    );
     let png = get(&engine, &format!("/cog/coverage?url={url}&subset=x(-122.98:-122.86),y(37.93:38.03)&f=png&bidx=1&rescale=0,1")).await;
     assert!(is_png(&png), "{}", text(&png));
     // Without `f=`, `Accept` picks the representation, so the response varies on it; `f=` does not.
-    let vary = |r: &TestResp| r.headers.get_all("vary").iter().any(|v| v.to_str().unwrap().contains("Accept"));
+    let vary = |r: &TestResp| {
+        r.headers
+            .get_all("vary")
+            .iter()
+            .any(|v| v.to_str().unwrap().contains("Accept"))
+    };
     assert!(vary(&tif));
     assert!(!vary(&png));
-    let by_accept = get_hdrs(&engine, &format!("/cog/coverage?url={url}&{subset}&bidx=1&rescale=0,1"), &[("accept", "image/png")]).await;
-    assert!(is_png(&by_accept) && vary(&by_accept), "{}", text(&by_accept));
-    assert_eq!(get(&engine, &format!("/cog/coverage?url={url}&subset=x(1)")).await.status, StatusCode::BAD_REQUEST);
+    let by_accept = get_hdrs(
+        &engine,
+        &format!("/cog/coverage?url={url}&{subset}&bidx=1&rescale=0,1"),
+        &[("accept", "image/png")],
+    )
+    .await;
+    assert!(
+        is_png(&by_accept) && vary(&by_accept),
+        "{}",
+        text(&by_accept)
+    );
+    assert_eq!(
+        get(&engine, &format!("/cog/coverage?url={url}&subset=x(1)"))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
     // One axis in EPSG:3857 metres: the other spans the coverage in the same CRS.
     let one_axis = get(&engine, &format!("/cog/coverage?url={url}&subset-crs=EPSG:3857&subset=x(-13690070:-13676712)&f=png&bidx=1&rescale=0,1")).await;
     assert!(is_png(&one_axis), "{}", text(&one_axis));
     let (w, h, _) = decode_png_rgba(&one_axis.body);
-    assert!(h > w, "a narrow strip spanning the full height, got {w}x{h}");
-    for bbox in ["-122.98,bad,-122.86,38.03", "-122.98,37.93,-122.86", "-122.98,37.93,-122.86,38.03,1"] {
-        assert_eq!(get(&engine, &format!("/cog/coverage?url={url}&bbox={bbox}")).await.status, StatusCode::BAD_REQUEST, "{bbox}");
+    assert!(
+        h > w,
+        "a narrow strip spanning the full height, got {w}x{h}"
+    );
+    for bbox in [
+        "-122.98,bad,-122.86,38.03",
+        "-122.98,37.93,-122.86",
+        "-122.98,37.93,-122.86,38.03,1",
+    ] {
+        assert_eq!(
+            get(&engine, &format!("/cog/coverage?url={url}&bbox={bbox}"))
+                .await
+                .status,
+            StatusCode::BAD_REQUEST,
+            "{bbox}"
+        );
     }
 
-    let domain = get(&engine, &format!("/cog/coverage/domainset?url={url}")).await.json();
+    let domain = get(&engine, &format!("/cog/coverage/domainset?url={url}"))
+        .await
+        .json();
     assert_eq!(domain["type"], "DomainSet");
     // The source grid: EPSG:32610 metres from the corner at (500000, 4211440), 30 m a pixel.
-    assert_eq!(domain["generalGrid"]["srsName"], "http://www.opengis.net/def/crs/EPSG/0/32610");
-    assert_eq!(domain["generalGrid"]["axisLabels"], serde_json::json!(["E", "N"]));
+    assert_eq!(
+        domain["generalGrid"]["srsName"],
+        "http://www.opengis.net/def/crs/EPSG/0/32610"
+    );
+    assert_eq!(
+        domain["generalGrid"]["axisLabels"],
+        serde_json::json!(["E", "N"])
+    );
     assert_eq!(domain["generalGrid"]["axis"][0]["lowerBound"], 500_000.0);
     assert_eq!(domain["generalGrid"]["axis"][0]["resolution"], 30.0);
-    assert_eq!(domain["generalGrid"]["gridLimits"]["axis"][0]["upperBound"], 511.0);
-    let range = get(&engine, &format!("/cog/coverage/rangetype?url={url}")).await.json();
+    assert_eq!(
+        domain["generalGrid"]["gridLimits"]["axis"][0]["upperBound"],
+        511.0
+    );
+    let range = get(&engine, &format!("/cog/coverage/rangetype?url={url}"))
+        .await
+        .json();
     assert_eq!(range["type"], "DataRecord");
     assert_eq!(range["field"].as_array().map(Vec::len), Some(3), "{range}");
-    assert_eq!(range["field"][0]["encodingInfo"]["dataType"], "http://www.opengis.net/def/dataType/OGC/0/float32");
+    assert_eq!(
+        range["field"][0]["encodingInfo"]["dataType"],
+        "http://www.opengis.net/def/dataType/OGC/0/float32"
+    );
 }
 
 // The route adapter: GetFeatureInfo GeoJSON in WGS84 whatever the request CRS (RFC 7946 §4),
@@ -1066,37 +1945,65 @@ async fn route_wms_reports_wgs84_points_bgcolor_and_bad_dimensions() {
     let (_temp, zarr, _) = multiroute_fixture(&engine).await;
     let dataset = format!("url={zarr}&variable=temp&sel=time=0&sel=level=500");
     let info = "VERSION=1.3.0&REQUEST=GetFeatureInfo&LAYERS=zarr&QUERY_LAYERS=zarr&STYLES=&CRS=EPSG:3857&BBOX=1168854,2332357,1280174,2451599&WIDTH=8&HEIGHT=8&FORMAT=image/png&INFO_FORMAT=application/json&I=4&J=4";
-    let doc = get(&engine, &format!("/zarr/wms?{dataset}&{info}")).await.json();
-    let [lon, lat] = [0, 1].map(|i| doc["features"][0]["geometry"]["coordinates"][i].as_f64().unwrap());
-    assert!((10.5..11.5).contains(&lon) && (20.5..21.5).contains(&lat), "{doc}");
+    let doc = get(&engine, &format!("/zarr/wms?{dataset}&{info}"))
+        .await
+        .json();
+    let [lon, lat] = [0, 1].map(|i| {
+        doc["features"][0]["geometry"]["coordinates"][i]
+            .as_f64()
+            .unwrap()
+    });
+    assert!(
+        (10.5..11.5).contains(&lon) && (20.5..21.5).contains(&lat),
+        "{doc}"
+    );
 
     // Half the box is off the cube; those pixels take BGCOLOR.
     let map = get(&engine, &format!("/zarr/wms/?{dataset}&VERSION=1.3.0&REQUEST=GetMap&LAYERS=zarr&STYLES=&CRS=CRS:84&BBOX=11,21,13,23&WIDTH=8&HEIGHT=8&FORMAT=image/png&TRANSPARENT=FALSE&BGCOLOR=0xFF0000&return_mask=false&rescale=0,2000")).await;
     assert!(is_png(&map), "{}", text(&map));
     let (_, _, rgba) = decode_png_rgba(&map.body);
-    assert_eq!(&rgba[(7 * 8 + 7) * 4..][..4], &[255, 0, 0, 255], "the off-cube corner is the background");
+    assert_eq!(
+        &rgba[(7 * 8 + 7) * 4..][..4],
+        &[255, 0, 0, 255],
+        "the off-cube corner is the background"
+    );
     assert!(rgba.chunks(4).all(|p| p[3] == 255));
 
     // Invalid return_mask on an opaque map must still be rejected rather than silently stripped.
     let bad_mask = get(&engine, &format!("/zarr/wms?{dataset}&VERSION=1.3.0&REQUEST=GetMap&LAYERS=zarr&STYLES=&CRS=CRS:84&BBOX=10,20,12,22&WIDTH=8&HEIGHT=8&FORMAT=image/png&TRANSPARENT=FALSE&return_mask=maybe")).await;
-    assert!(bad_mask.status.is_client_error(), "expected 4xx for return_mask=maybe, got {}", bad_mask.status);
+    assert!(
+        bad_mask.status.is_client_error(),
+        "expected 4xx for return_mask=maybe, got {}",
+        bad_mask.status
+    );
 
     let unoffered = get(&engine, "/zarr/wms?url=/no/such.zarr&variable=temp&VERSION=1.3.0&REQUEST=GetMap&LAYERS=zarr&STYLES=&CRS=EPSG:32611&BBOX=0,0,1,1&WIDTH=8&HEIGHT=8&FORMAT=image/png").await;
     assert_exception(&unoffered, "1.3.0", Some("InvalidCRS"));
 
     let getmap = "VERSION=1.3.0&REQUEST=GetMap&LAYERS=zarr&STYLES=&CRS=CRS:84&BBOX=10,20,12,22&WIDTH=8&HEIGHT=8&FORMAT=image/png";
     for (more, word) in [
-        ("&sel=level=500&elevation_dim=le%20vel&ELEVATION=500", "elevation_dim"),
+        (
+            "&sel=level=500&elevation_dim=le%20vel&ELEVATION=500",
+            "elevation_dim",
+        ),
         ("&sel=level=500&time_dim=&TIME=0", "time_dim"),
         ("&sel=time=1&sel=level=500&TIME=0", "conflicts"),
     ] {
-        let response = get(&engine, &format!("/zarr/wms?url={zarr}&variable=temp{more}&{getmap}")).await;
+        let response = get(
+            &engine,
+            &format!("/zarr/wms?url={zarr}&variable=temp{more}&{getmap}"),
+        )
+        .await;
         let message = assert_exception(&response, "1.3.0", Some("InvalidDimensionValue"));
         assert!(message.contains(word), "{more}: {message}");
     }
     #[cfg(feature = "pgstac")]
     {
-        let search = get(&engine, &format!("/searches/abc/wms?{getmap}&LAYERS=abc&TIME=2024-01-01")).await;
+        let search = get(
+            &engine,
+            &format!("/searches/abc/wms?{getmap}&LAYERS=abc&TIME=2024-01-01"),
+        )
+        .await;
         assert!(assert_exception(&search, "1.3.0", Some("InvalidDimensionValue")).contains("TIME"));
     }
 }
@@ -1108,6 +2015,13 @@ async fn cog_wms_feature_info_point_is_wgs84() {
     let engine = test_engine();
     let query = "VERSION=1.3.0&REQUEST=GetFeatureInfo&LAYERS=cog&QUERY_LAYERS=cog&STYLES=&CRS=EPSG:3857&BBOX=-13690070,4569541,-13676712,4583664&WIDTH=8&HEIGHT=8&FORMAT=image/png&INFO_FORMAT=application/json&I=4&J=4";
     let doc = wms(&engine, &url, query).await.json();
-    let [lon, lat] = [0, 1].map(|i| doc["features"][0]["geometry"]["coordinates"][i].as_f64().unwrap());
-    assert!((-122.98..-122.86).contains(&lon) && (37.93..38.03).contains(&lat), "{doc}");
+    let [lon, lat] = [0, 1].map(|i| {
+        doc["features"][0]["geometry"]["coordinates"][i]
+            .as_f64()
+            .unwrap()
+    });
+    assert!(
+        (-122.98..-122.86).contains(&lon) && (37.93..38.03).contains(&lat),
+        "{doc}"
+    );
 }

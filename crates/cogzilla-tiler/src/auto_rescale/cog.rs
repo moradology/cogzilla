@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use cogzilla_io::{CoarseBlockSample, OpenedCog};
 use crate::shims::{ExprProgram, expr_has_where};
+use cogzilla_io::{CoarseBlockSample, OpenedCog};
 use cogzilla_kernel::SpectralExpr;
 
 use super::{MAX_SKETCH_SAMPLES, apply_unscale_val};
-use crate::error::TilerError;
 use crate::bbox::grid::{geo_keys_match, same_source_grid};
+use crate::error::TilerError;
 
 pub fn cog_validator_tag(cog: &OpenedCog) -> String {
     if let Some(v) = cog.remote_validator() {
@@ -23,7 +23,6 @@ pub fn cog_validator_tag(cog: &OpenedCog) -> String {
     }
 }
 
-
 #[inline]
 fn band_scale_offset(cog: &OpenedCog, band_1based: u16) -> (f64, f64) {
     let i = usize::from(band_1based.saturating_sub(1));
@@ -31,7 +30,6 @@ fn band_scale_offset(cog: &OpenedCog, band_1based: u16) -> (f64, f64) {
     let off = cog.index.band_offset_f64(i);
     (sc, off)
 }
-
 
 /// What a single output channel needs from source COGs for percentile estimation.
 #[derive(Debug, Clone)]
@@ -90,7 +88,9 @@ impl AutoChannel {
 
     pub fn needed_stack_bands(&self) -> Vec<u16> {
         match self {
-            Self::Band { stack_band_1based, .. } => vec![*stack_band_1based],
+            Self::Band {
+                stack_band_1based, ..
+            } => vec![*stack_band_1based],
             Self::Spectral1 { band_1based, .. } => vec![*band_1based],
             Self::Spectral2 { bands, .. } | Self::SarRgb { bands, .. } => bands.to_vec(),
             Self::Spectral3 { bands, .. } => bands.to_vec(),
@@ -107,15 +107,24 @@ impl AutoChannel {
                 cache_tag,
                 ..
             } => format!("b{stack_band_1based}:{cache_tag}"),
-            Self::Spectral1 { expr, band_1based, .. } => format!("sp1:{expr:?}:b{band_1based}"),
-            Self::Spectral2 { expr, bands, .. } => format!("sp2:{expr:?}:{}:{}", bands[0], bands[1]),
+            Self::Spectral1 {
+                expr, band_1based, ..
+            } => format!("sp1:{expr:?}:b{band_1based}"),
+            Self::Spectral2 { expr, bands, .. } => {
+                format!("sp2:{expr:?}:{}:{}", bands[0], bands[1])
+            }
             Self::Spectral3 { expr, bands, .. } => {
                 format!("sp3:{expr:?}:{}:{}:{}", bands[0], bands[1], bands[2])
             }
             Self::Spectral4 { expr, bands, .. } => {
-                format!("sp4:{expr:?}:{}:{}:{}:{}", bands[0], bands[1], bands[2], bands[3])
+                format!(
+                    "sp4:{expr:?}:{}:{}:{}:{}",
+                    bands[0], bands[1], bands[2], bands[3]
+                )
             }
-            Self::SarRgb { bands, component, .. } => {
+            Self::SarRgb {
+                bands, component, ..
+            } => {
                 format!("sarrgb:{}:{}:{component}", bands[0], bands[1])
             }
             Self::Expr { raw, .. } => format!("expr:{raw}"),
@@ -142,9 +151,7 @@ pub fn resolve_stack_slot(
                 cogs.len(),
             ));
         }
-        let actual_band = slot_bands
-            .and_then(|s| s.get(slot).copied())
-            .unwrap_or(1);
+        let actual_band = slot_bands.and_then(|s| s.get(slot).copied()).unwrap_or(1);
         let max_b = cogs[slot]
             .index
             .ifds
@@ -175,19 +182,29 @@ pub fn resolve_stack_slot(
     }
 }
 
-
 /// Valid image extent in this block; decoded rows retain their storage stride.
-fn sample_extent(ifd: &cogzilla_tiff::IfdMeta, (tx, ty): (u32, u32), band: &cogzilla_codec::DecodedBand) -> (usize, usize) {
+fn sample_extent(
+    ifd: &cogzilla_tiff::IfdMeta,
+    (tx, ty): (u32, u32),
+    band: &cogzilla_codec::DecodedBand,
+) -> (usize, usize) {
     let w = ifd.width.saturating_sub(tx.saturating_mul(ifd.tile_width));
-    let h = ifd.height.saturating_sub(ty.saturating_mul(ifd.tile_height));
+    let h = ifd
+        .height
+        .saturating_sub(ty.saturating_mul(ifd.tile_height));
     (w.min(band.width) as usize, h.min(band.height) as usize)
 }
 
 fn sample_pixel_count(ifd: &cogzilla_tiff::IfdMeta, sample: &CoarseBlockSample, b: u16) -> usize {
-    sample.tile_coords.iter().enumerate().filter_map(|(i, &coord)| {
-        let (w, h) = sample_extent(ifd, coord, sample.band_at(i, b)?);
-        Some(w * h)
-    }).sum()
+    sample
+        .tile_coords
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &coord)| {
+            let (w, h) = sample_extent(ifd, coord, sample.band_at(i, b)?);
+            Some(w * h)
+        })
+        .sum()
 }
 
 fn row_stride(band: &cogzilla_codec::DecodedBand, tile_w: usize) -> usize {
@@ -266,7 +283,10 @@ fn sample_at_cog_px(
     let ty = row / ifd.tile_height.max(1);
     let lx = (col % ifd.tile_width.max(1)) as usize;
     let ly = (row % ifd.tile_height.max(1)) as usize;
-    let pos = sample.tile_coords.iter().position(|&(x, y)| x == tx && y == ty)?;
+    let pos = sample
+        .tile_coords
+        .iter()
+        .position(|&(x, y)| x == tx && y == ty)?;
     let band = sample.band_at(pos, actual_band)?;
     if band.stats.all_nodata || lx >= band.width as usize || ly >= band.height as usize {
         return None;
@@ -281,14 +301,19 @@ fn sample_at_cog_px(
 
 fn eval_channel_from_band_vals(ch: &AutoChannel, stack_vals: &[Option<f64>]) -> Option<f64> {
     let get = |b1: u16| -> Option<f64> {
-        let v = stack_vals.get(usize::from(b1.saturating_sub(1))).copied().flatten()?;
+        let v = stack_vals
+            .get(usize::from(b1.saturating_sub(1)))
+            .copied()
+            .flatten()?;
         v.is_finite().then_some(v)
     };
     let out = match ch {
-        AutoChannel::Band { stack_band_1based, .. } => return get(*stack_band_1based),
-        AutoChannel::Spectral1 { expr, band_1based, .. } => {
-            f64::from(expr.eval1(get(*band_1based)? as f32))
-        }
+        AutoChannel::Band {
+            stack_band_1based, ..
+        } => return get(*stack_band_1based),
+        AutoChannel::Spectral1 {
+            expr, band_1based, ..
+        } => f64::from(expr.eval1(get(*band_1based)? as f32)),
         AutoChannel::Spectral2 { expr, bands, .. } => {
             f64::from(expr.eval2(get(bands[0])? as f32, get(bands[1])? as f32))
         }
@@ -303,7 +328,9 @@ fn eval_channel_from_band_vals(ch: &AutoChannel, stack_vals: &[Option<f64>]) -> 
             get(bands[2])? as f32,
             get(bands[3])? as f32,
         )),
-        AutoChannel::SarRgb { bands, component, .. } => {
+        AutoChannel::SarRgb {
+            bands, component, ..
+        } => {
             let p0 = get(bands[0])? as f32;
             let p1 = get(bands[1])? as f32;
             if p0 <= 0.0 || p1 <= 0.0 {
@@ -355,7 +382,10 @@ pub fn sample_channel_from_preloaded(
     preloaded: &[CoarseBlockSample],
     unscale: bool,
 ) -> Result<Vec<f64>, TilerError> {
-    if let AutoChannel::Band { stack_band_1based, .. } = ch {
+    if let AutoChannel::Band {
+        stack_band_1based, ..
+    } = ch
+    {
         let (slot, actual_band) = resolve_stack_slot(*stack_band_1based, cogs, slot_bands)?;
         let Some(sample) = preloaded.get(slot) else {
             return Err(TilerError::BadRequest(format!(
@@ -451,10 +481,7 @@ pub fn sample_channel_from_preloaded(
         slot_crs_models[ref_slot] = Some((ref_crs, true));
         for &(_, slot, _) in &band_map {
             if slot_crs_models[slot].is_none() {
-                let same_crs = geo_keys_match(
-                    &cogs[slot].index.geo_keys,
-                    &ref_cog.index.geo_keys,
-                );
+                let same_crs = geo_keys_match(&cogs[slot].index.geo_keys, &ref_cog.index.geo_keys);
                 let s_crs = cogzilla_proj::CrsModel::from_geokeys(&cogs[slot].index.geo_keys)
                     .map_err(|_| {
                         TilerError::BadRequest(
@@ -583,7 +610,6 @@ pub fn sample_channel_from_preloaded(
     }
     Ok(out)
 }
-
 
 #[cfg(test)]
 mod tests;

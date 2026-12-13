@@ -2,10 +2,10 @@ use super::*;
 use cogzilla_kernel::ResampleMode;
 use std::sync::atomic::Ordering;
 
+use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_proj::tile_bounds_3857;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
-use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 
 fn make_3857_tile_cog_bytes(tc: TileCoord, nodata: Option<f64>) -> Vec<u8> {
     let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tc).to_array();
@@ -36,7 +36,10 @@ async fn nodata_matching_file_stays_on_xyz_fast_path_and_matches_none() {
         .await
         .unwrap();
 
-    assert_eq!(normalize_nodata_override(&reader_nd.cog, Some(-9999.0)), None);
+    assert_eq!(
+        normalize_nodata_override(&reader_nd.cog, Some(-9999.0)),
+        None
+    );
     assert_eq!(
         normalize_nodata_override(&reader_nd.cog, Some(0.0)),
         Some(0.0)
@@ -98,7 +101,10 @@ async fn nodata_matching_file_stays_on_xyz_fast_path_and_matches_none() {
 async fn read_xyz_fused_fast_path_bit_identical_to_crs_bbox() {
     let tc = TileCoord::new(6, 33, 24);
     let store = MemoryByteStore::new();
-    store.insert("mem://xyz_read.tif", make_3857_tile_cog_bytes(tc, Some(-9999.0)));
+    store.insert(
+        "mem://xyz_read.tif",
+        make_3857_tile_cog_bytes(tc, Some(-9999.0)),
+    );
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let reader = CogReader::open(Arc::clone(&ctx), "mem://xyz_read.tif")
         .await
@@ -140,10 +146,16 @@ async fn read_xyz_fused_fast_path_bit_identical_to_crs_bbox() {
             let bbox_raw = render_bbox_with_request(
                 &ctx,
                 std::slice::from_ref(&reader.cog),
-                &BboxRenderRequest::new(bbox, geobox.width, geobox.height, &style, OutputFormat::RawF32)
-                    .dst_crs(&geobox.crs)
-                    .resample(resample)
-                    .return_mask(true),
+                &BboxRenderRequest::new(
+                    bbox,
+                    geobox.width,
+                    geobox.height,
+                    &style,
+                    OutputFormat::RawF32,
+                )
+                .dst_crs(&geobox.crs)
+                .resample(resample)
+                .return_mask(true),
             )
             .await
             .unwrap();
@@ -316,7 +328,8 @@ async fn auto_format_zero_decode_jpeg_passthrough_matches_explicit_jpeg_and_guar
 
     // Guard 4: color_formula or non-identity rescale must NOT passthrough.
     let mut formula_plan = auto_plan.clone();
-    formula_plan.color_formula = Some(cogzilla_kernel::ColorFormula::parse("gamma RGB 1.5").unwrap());
+    formula_plan.color_formula =
+        Some(cogzilla_kernel::ColorFormula::parse("gamma RGB 1.5").unwrap());
     assert!(
         reader
             .try_auto_jpeg_passthrough(&geobox, &formula_plan)
@@ -371,44 +384,35 @@ fn cog_reader_info_populates_crs_for_projected_geographic_utm_and_ungeoreference
     };
 
     // EPSG:3857 (Web Mercator)
-    let r_3857 = make_reader(
-        2001,
-        true,
-        {
-            let mut gk = GeoKeys::default();
-            gk.model_type = Some(1);
-            gk.projected_cs_type = Some(3857);
-            gk
-        },
-    );
+    let r_3857 = make_reader(2001, true, {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(1);
+        gk.projected_cs_type = Some(3857);
+        gk
+    });
     assert_eq!(r_3857.info().crs, Some(CrsModel::WEB_MERCATOR));
 
     // EPSG:4326 (WGS84 Geographic)
-    let r_4326 = make_reader(
-        2002,
-        true,
-        {
-            let mut gk = GeoKeys::default();
-            gk.model_type = Some(2);
-            gk.geographic_type = Some(4326);
-            gk
-        },
-    );
+    let r_4326 = make_reader(2002, true, {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(2);
+        gk.geographic_type = Some(4326);
+        gk
+    });
     assert_eq!(r_4326.info().crs, Some(CrsModel::WGS84));
 
     // EPSG:32632 (WGS84 / UTM zone 32N)
-    let r_utm = make_reader(
-        2003,
-        true,
-        {
-            let mut gk = GeoKeys::default();
-            gk.model_type = Some(1);
-            gk.projected_cs_type = Some(32632);
-            gk
-        },
-    );
+    let r_utm = make_reader(2003, true, {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(1);
+        gk.projected_cs_type = Some(32632);
+        gk
+    });
     assert!(
-        matches!(r_utm.info().crs.as_ref().map(|c| c.projection()), Some(cogzilla_proj::Projection::TransverseMercator(_))),
+        matches!(
+            r_utm.info().crs.as_ref().map(|c| c.projection()),
+            Some(cogzilla_proj::Projection::TransverseMercator(_))
+        ),
         "expected TransverseMercator for EPSG:32632, got {:?}",
         r_utm.info().crs
     );
@@ -565,16 +569,12 @@ fn try_info_reports_explicit_errors_for_unsupported_crs_and_missing_bounds() {
     let ctx = Arc::new(TilerContext::new(MemoryByteStore::new(), 1024 * 1024));
 
     // 1. Valid EPSG:4326 COG -> Ok with exact bounds and Geographic CRS.
-    let ok_cog = make_cog(
-        3001,
-        true,
-        {
-            let mut gk = cogzilla_tiff::GeoKeys::default();
-            gk.model_type = Some(2);
-            gk.geographic_type = Some(4326);
-            gk
-        },
-    );
+    let ok_cog = make_cog(3001, true, {
+        let mut gk = cogzilla_tiff::GeoKeys::default();
+        gk.model_type = Some(2);
+        gk.geographic_type = Some(4326);
+        gk
+    });
     let ok_reader = CogReader::from_opened(Arc::clone(&ctx), ok_cog);
     let ok_info = ok_reader.try_info().expect("valid COG try_info");
     assert_eq!(ok_info.crs, Some(CrsModel::WGS84));
@@ -592,16 +592,12 @@ fn try_info_reports_explicit_errors_for_unsupported_crs_and_missing_bounds() {
     );
 
     // 3. Unsupported CRS code -> explicit Proj error (never silent EPSG:4326).
-    let bad_crs_cog = make_cog(
-        3003,
-        true,
-        {
-            let mut gk = cogzilla_tiff::GeoKeys::default();
-            gk.model_type = Some(1);
-            gk.projected_cs_type = Some(65000);
-            gk
-        },
-    );
+    let bad_crs_cog = make_cog(3003, true, {
+        let mut gk = cogzilla_tiff::GeoKeys::default();
+        gk.model_type = Some(1);
+        gk.projected_cs_type = Some(65000);
+        gk
+    });
     let bad_crs_reader = CogReader::from_opened(Arc::clone(&ctx), Arc::clone(&bad_crs_cog));
     let crs_err = bad_crs_reader
         .try_info()
@@ -613,10 +609,16 @@ fn try_info_reports_explicit_errors_for_unsupported_crs_and_missing_bounds() {
 
     // 4. MultiCogReader::try_info propagates the same explicit errors.
     let multi_empty = crate::MultiCogReader::new(Arc::clone(&ctx), vec![]);
-    assert!(matches!(multi_empty.try_info(), Err(TilerError::BadRequest(_))));
+    assert!(matches!(
+        multi_empty.try_info(),
+        Err(TilerError::BadRequest(_))
+    ));
 
     let multi_ungeo = crate::MultiCogReader::new(Arc::clone(&ctx), vec![ungeo_cog]);
-    assert!(matches!(multi_ungeo.try_info(), Err(TilerError::BadRequest(_))));
+    assert!(matches!(
+        multi_ungeo.try_info(),
+        Err(TilerError::BadRequest(_))
+    ));
 
     let multi_bad_crs = crate::MultiCogReader::new(ctx, vec![bad_crs_cog]);
     assert!(matches!(multi_bad_crs.try_info(), Err(TilerError::Proj(_))));
@@ -648,14 +650,24 @@ async fn cog_reader_open_valid_invalid_truncated_and_missing() {
     let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
 
     // Valid GeoTIFF opens cleanly
-    let reader = CogReader::open(ctx.clone(), "mem://valid.tif").await.unwrap();
+    let reader = CogReader::open(ctx.clone(), "mem://valid.tif")
+        .await
+        .unwrap();
     assert_eq!(reader.info().width, 8);
 
     // Missing object fails
-    assert!(CogReader::open(ctx.clone(), "mem://does_not_exist.tif").await.is_err());
+    assert!(
+        CogReader::open(ctx.clone(), "mem://does_not_exist.tif")
+            .await
+            .is_err()
+    );
 
     // Invalid/garbage bytes fail
-    assert!(CogReader::open(ctx.clone(), "mem://garbage.tif").await.is_err());
+    assert!(
+        CogReader::open(ctx.clone(), "mem://garbage.tif")
+            .await
+            .is_err()
+    );
 
     // Truncated bytes fail
     assert!(CogReader::open(ctx, "mem://truncated.tif").await.is_err());
@@ -744,7 +756,10 @@ async fn cog_reader_point_in_bounds_out_of_bounds_and_nodata() {
 
     // Non-finite longitude returns NotFound
     let bad_lon = reader.point(f64::NAN, 4.0, &PointOpts::default()).await;
-    assert!(matches!(bad_lon, Err(TilerError::NotFound(_))), "got {bad_lon:?}");
+    assert!(
+        matches!(bad_lon, Err(TilerError::NotFound(_))),
+        "got {bad_lon:?}"
+    );
 }
 
 #[tokio::test]
@@ -769,7 +784,10 @@ async fn cog_reader_scale_offset_unscale_and_nodata_override() {
     // normalize_nodata_override collapses matching file nodata (-9999.0) to None,
     // while keeping distinct overrides
     assert_eq!(normalize_nodata_override(&reader.cog, Some(-9999.0)), None);
-    assert_eq!(normalize_nodata_override(&reader.cog, Some(23.0)), Some(23.0));
+    assert_eq!(
+        normalize_nodata_override(&reader.cog, Some(23.0)),
+        Some(23.0)
+    );
 
     // Raw point at (col=3, row=2) -> (23.0, 123.0)
     let raw_pt = reader.point(3.5, 5.5, &PointOpts::default()).await.unwrap();
@@ -866,7 +884,14 @@ async fn cog_reader_read_respects_south_up_and_rotated_geobox_affines() {
     // 1. South-up GeoBox: x = col, y = row (row 0 is southern edge y=0.5 -> source row 3).
     let south_up = GeoBox::new(
         CrsModel::WGS84,
-        Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 },
+        Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: 1.0,
+            f: 0.0,
+        },
         4,
         4,
     )
@@ -889,7 +914,14 @@ async fn cog_reader_read_respects_south_up_and_rotated_geobox_affines() {
     //    x = row, y = 4 - col (so output (col, row) samples source (row, col)).
     let rotated = GeoBox::new(
         CrsModel::WGS84,
-        Affine2D { a: 0.0, b: 1.0, c: 0.0, d: -1.0, e: 0.0, f: 4.0 },
+        Affine2D {
+            a: 0.0,
+            b: 1.0,
+            c: 0.0,
+            d: -1.0,
+            e: 0.0,
+            f: 4.0,
+        },
         4,
         4,
     )
@@ -912,7 +944,14 @@ async fn cog_reader_read_respects_south_up_and_rotated_geobox_affines() {
     // 3. Degenerate GeoBox is rejected before any I/O.
     let bad = GeoBox {
         crs: CrsModel::WGS84,
-        affine: Affine2D { a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: 4.0 },
+        affine: Affine2D {
+            a: 0.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -1.0,
+            f: 4.0,
+        },
         width: 4,
         height: 4,
         epsg: Some(4326),
@@ -968,14 +1007,28 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
     let north_up = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4).unwrap();
     let south_up = GeoBox::new(
         CrsModel::WGS84,
-        Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 },
+        Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: 1.0,
+            f: 0.0,
+        },
         4,
         4,
     )
     .unwrap();
     let rotated = GeoBox::new(
         CrsModel::WGS84,
-        Affine2D { a: 0.0, b: 1.0, c: 0.0, d: -1.0, e: 0.0, f: 4.0 },
+        Affine2D {
+            a: 0.0,
+            b: 1.0,
+            c: 0.0,
+            d: -1.0,
+            e: 0.0,
+            f: 4.0,
+        },
         4,
         4,
     )
@@ -1021,16 +1074,28 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
         let roundtrip = reopened
             .read(
                 &north_up,
-                &ReadOpts { resample: ResampleMode::Nearest, ..ReadOpts::default() },
+                &ReadOpts {
+                    resample: ResampleMode::Nearest,
+                    ..ReadOpts::default()
+                },
             )
             .await
             .unwrap();
         let rt_data = roundtrip.band_f32_slice(0).unwrap();
-        assert!(rt_data[0].is_nan(), "{label}: pixel (0,0) should remain masked/NaN");
+        assert!(
+            rt_data[0].is_nan(),
+            "{label}: pixel (0,0) should remain masked/NaN"
+        );
         match &roundtrip.mask {
             RasterMask::AlphaU8(alpha) => {
-                assert_eq!(alpha[0], 0, "{label}: decoded mask bit at masked pixel (0,0) must be 0");
-                assert_ne!(alpha[1], 0, "{label}: decoded mask bit at valid pixel (1,0) must be non-zero");
+                assert_eq!(
+                    alpha[0], 0,
+                    "{label}: decoded mask bit at masked pixel (0,0) must be 0"
+                );
+                assert_ne!(
+                    alpha[1], 0,
+                    "{label}: decoded mask bit at valid pixel (1,0) must be non-zero"
+                );
             }
             other => panic!("{label}: expected RasterMask::AlphaU8, got {other:?}"),
         }
@@ -1053,7 +1118,14 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
     //    and produces accurate downsampled overview pixels.
     let rotated_32 = GeoBox::new(
         CrsModel::WGS84,
-        Affine2D { a: 0.0, b: 0.125, c: 0.0, d: -0.125, e: 0.0, f: 4.0 },
+        Affine2D {
+            a: 0.0,
+            b: 0.125,
+            c: 0.0,
+            d: -0.125,
+            e: 0.0,
+            f: 4.0,
+        },
         32,
         32,
     )
@@ -1084,12 +1156,14 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
     );
     // Sample at 16x16 (selecting the 2x overview IFD) back onto the north-up extent and verify
     // a known interior pixel value (at north-up col=10, row=10 -> source pixel (2, 2) = 22.0).
-    let north_up_16 =
-        GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 16, 16).unwrap();
+    let north_up_16 = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 16, 16).unwrap();
     let ov_read = reopened_ov
         .read(
             &north_up_16,
-            &ReadOpts { resample: ResampleMode::Nearest, ..ReadOpts::default() },
+            &ReadOpts {
+                resample: ResampleMode::Nearest,
+                ..ReadOpts::default()
+            },
         )
         .await
         .unwrap();
@@ -1101,8 +1175,7 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
     );
 
     // 4. Oversized (>4096) GeoTIFF dimensions fail fast with BadRequest instead of misaligning rows.
-    let oversized =
-        GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4097, 2).unwrap();
+    let oversized = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4097, 2).unwrap();
     let err = reader.render(&oversized, &plan).await.unwrap_err();
     assert!(
         matches!(err, TilerError::BadRequest(_)),
@@ -1121,7 +1194,10 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
             ..GeoTiffWriteOptions::default()
         }),
     );
-    let err = reader.render(&rotated_32, &bad_tile_plan).await.unwrap_err();
+    let err = reader
+        .render(&rotated_32, &bad_tile_plan)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, TilerError::BadRequest(_)),
         "expected BadRequest for tile_size=15 GeoTIFF, got {err:?}"
@@ -1135,27 +1211,36 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
         colormap: ColormapName::Grayscale,
     };
     let receipt_plans = [
-        RenderPlan::new(receipt_style.clone(), TilerOutputFormat::Raster(OutputFormat::RawRgba)),
-        RenderPlan::new(receipt_style.clone(), TilerOutputFormat::Raster(OutputFormat::RawF32)),
-        RenderPlan::new(receipt_style, TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default())),
+        RenderPlan::new(
+            receipt_style.clone(),
+            TilerOutputFormat::Raster(OutputFormat::RawRgba),
+        ),
+        RenderPlan::new(
+            receipt_style.clone(),
+            TilerOutputFormat::Raster(OutputFormat::RawF32),
+        ),
+        RenderPlan::new(
+            receipt_style,
+            TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+        ),
     ];
     // 600x600 takes the bulk prepare/await path (`w * h > 512 * 512`).
     let bulk = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 600, 600).unwrap();
     #[allow(unused_mut)]
-    let mut cases: Vec<(Option<Arc<crate::gpu::GpuBackend>>, ExecutionReceipt)> = vec![(
-        None,
-        ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
-    )];
+    let mut cases: Vec<(Option<Arc<crate::gpu::GpuBackend>>, ExecutionReceipt)> =
+        vec![(None, ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted))];
     #[cfg(feature = "gpu")]
     if let Some(g) = crate::gpu::GpuBackend::try_init(8 * 1024 * 1024) {
         let mut g_never = Arc::try_unwrap(g).expect("unique GpuBackend");
         g_never.policy.override_mode = cogzilla_gpu::PolicyOverride::Never;
-        let mut g_always = Arc::try_unwrap(
-            crate::gpu::GpuBackend::try_init(8 * 1024 * 1024).expect("gpu init"),
-        )
-        .expect("unique GpuBackend");
+        let mut g_always =
+            Arc::try_unwrap(crate::gpu::GpuBackend::try_init(8 * 1024 * 1024).expect("gpu init"))
+                .expect("unique GpuBackend");
         g_always.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
-        cases.push((Some(Arc::new(g_never)), ExecutionReceipt::fused_cpu(GpuDecision::Declined)));
+        cases.push((
+            Some(Arc::new(g_never)),
+            ExecutionReceipt::fused_cpu(GpuDecision::Declined),
+        ));
         cases.push((Some(Arc::new(g_always)), ExecutionReceipt::gpu()));
     } else {
         assert!(
@@ -1166,7 +1251,9 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
     for (gpu, expected) in cases {
         let mut c = TilerContext::new(store.clone(), 1024 * 1024);
         c.gpu = gpu.clone().into();
-        let r = CogReader::open(Arc::new(c), "mem://ramp_src.tif").await.unwrap();
+        let r = CogReader::open(Arc::new(c), "mem://ramp_src.tif")
+            .await
+            .unwrap();
         // A declined render counts its policy decline once, even when the bulk path's
         // prepare step declined before the CPU fallback.
         #[cfg(feature = "gpu")]
@@ -1182,10 +1269,21 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
             for p in &receipt_plans {
                 let before = forced_cpu();
                 let (out, receipt) = r.render_with_receipt(geobox, p).await.unwrap();
-                assert_eq!(receipt, expected, "{}x{} {:?}", geobox.width, geobox.height, p.format);
+                assert_eq!(
+                    receipt, expected,
+                    "{}x{} {:?}",
+                    geobox.width, geobox.height, p.format
+                );
                 assert_eq!(out.path, expected.to_render_path());
                 if expected == ExecutionReceipt::fused_cpu(GpuDecision::Declined) {
-                    assert_eq!(forced_cpu(), before.map(|n| n + 1), "{}x{} {:?}", geobox.width, geobox.height, p.format);
+                    assert_eq!(
+                        forced_cpu(),
+                        before.map(|n| n + 1),
+                        "{}x{} {:?}",
+                        geobox.width,
+                        geobox.height,
+                        p.format
+                    );
                 }
             }
         }
@@ -1205,9 +1303,8 @@ async fn read_xyz_bands_to_slab_enforces_working_mem_budget_before_fetch_or_empt
             .build_f32_fn(1, |_, x, y| (x + y) as f32),
     );
     let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(4 * 1024 * 1024));
-    let ctx = Arc::new(
-        TilerContext::new(store, 4 * 1024 * 1024).with_working_mem(Arc::clone(&budget)),
-    );
+    let ctx =
+        Arc::new(TilerContext::new(store, 4 * 1024 * 1024).with_working_mem(Arc::clone(&budget)));
     let reader = CogReader::open(Arc::clone(&ctx), "mem://small_bounds.tif")
         .await
         .unwrap();
@@ -1221,9 +1318,15 @@ async fn read_xyz_bands_to_slab_enforces_working_mem_budget_before_fetch_or_empt
 
     // 1. Overlapping XYZ tile fails fast BEFORE fetching blocks.
     let in_bounds_xyz = GeoBox::from_tms_tile(tms, 1, 1, 0, Some(256)).unwrap();
-    let err_in = reader.read(&in_bounds_xyz, &repeated_opts).await.unwrap_err();
+    let err_in = reader
+        .read(&in_bounds_xyz, &repeated_opts)
+        .await
+        .unwrap_err();
     assert!(
-        matches!(err_in, TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })),
+        matches!(
+            err_in,
+            TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })
+        ),
         "expected WorkError::TooLarge on overlapping XYZ tile, got {err_in:?}"
     );
     assert_eq!(ctx.block_cache.misses.load(Ordering::Relaxed), 0);
@@ -1233,7 +1336,10 @@ async fn read_xyz_bands_to_slab_enforces_working_mem_budget_before_fetch_or_empt
     let empty_xyz = GeoBox::from_tms_tile(tms, 4, 0, 0, Some(256)).unwrap();
     let err_empty = reader.read(&empty_xyz, &repeated_opts).await.unwrap_err();
     assert!(
-        matches!(err_empty, TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })),
+        matches!(
+            err_empty,
+            TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })
+        ),
         "expected WorkError::TooLarge on empty XYZ tile, got {err_empty:?}"
     );
     assert_eq!(ctx.stats.tiles_served.load(Ordering::Relaxed), 0);
@@ -1389,7 +1495,11 @@ async fn direct_to_slab_cog_reader_and_multi_cog_reader_bit_exact_parity() {
         let got_slice = buf.contiguous_f32().unwrap();
         assert_eq!(got_slice.len(), ref_slab.len(), "{label}");
         for (a, b) in got_slice.iter().zip(ref_slab.as_slice().iter()) {
-            assert_eq!(a.to_bits(), b.to_bits(), "MultiCogReader::read {label} mismatch");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "MultiCogReader::read {label} mismatch"
+            );
         }
         assert_eq!(buf.mask(), &ref_mask, "{label} mask mismatch");
     }
@@ -1469,7 +1579,16 @@ fn raster_buffer_to_statistics_streaming_matches_reference_across_dtypes_and_mas
 
     // 3. F64 preserves 64-bit precision without f32 truncation
     let precise = 1_000_000_000.0_f64 + 0.125;
-    let f64_vals = vec![precise, precise + 1.0, precise + 2.0, precise + 3.0, f64::NAN, precise + 4.0, precise + 5.0, precise + 6.0];
+    let f64_vals = vec![
+        precise,
+        precise + 1.0,
+        precise + 2.0,
+        precise + 3.0,
+        f64::NAN,
+        precise + 4.0,
+        precise + 5.0,
+        precise + 6.0,
+    ];
     let buf_f64 = RasterBuffer::try_new(
         gb,
         RasterStorage::ContiguousChw {
@@ -1489,17 +1608,19 @@ fn raster_buffer_to_statistics_streaming_matches_reference_across_dtypes_and_mas
 #[ignore = "reproducible release-mode benchmark for issue #2720"]
 #[tokio::test]
 async fn bench_issue_2720_direct_slab_and_stats() {
-    use std::hint::black_box;
-    use std::time::Instant;
     use cogzilla_io::MemoryByteStore;
     use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use std::hint::black_box;
+    use std::time::Instant;
 
     let store = MemoryByteStore::new();
     store.insert(
         "mem://bench_rgb.tif",
         GeoTiffBuilder::new(512, 512)
             .bounds([0.0, 0.0, 10.0, 10.0])
-            .build_f32_fn(3, |b, x, y| (b as f32 + 1.0) * 100.0 + (x as f32) * 0.25 + (y as f32) * 0.125),
+            .build_f32_fn(3, |b, x, y| {
+                (b as f32 + 1.0) * 100.0 + (x as f32) * 0.25 + (y as f32) * 0.125
+            }),
     );
     store.insert(
         "mem://bench_b1.tif",
@@ -1517,7 +1638,9 @@ async fn bench_issue_2720_direct_slab_and_stats() {
         "mem://bench_b3_same.tif",
         GeoTiffBuilder::new(512, 512)
             .bounds([0.0, 0.0, 10.0, 10.0])
-            .build_f32_fn(1, |_, x, y| 90.0 + (x as f32) * 0.0625 + (y as f32) * 0.0625),
+            .build_f32_fn(1, |_, x, y| {
+                90.0 + (x as f32) * 0.0625 + (y as f32) * 0.0625
+            }),
     );
     store.insert(
         "mem://bench_b2_mixed.tif",
@@ -1533,7 +1656,9 @@ async fn bench_issue_2720_direct_slab_and_stats() {
     );
 
     let ctx = Arc::new(TilerContext::new(store, 64 * 1024 * 1024));
-    let rgb_reader = CogReader::open(Arc::clone(&ctx), "mem://bench_rgb.tif").await.unwrap();
+    let rgb_reader = CogReader::open(Arc::clone(&ctx), "mem://bench_rgb.tif")
+        .await
+        .unwrap();
     let c1 = ctx.open_cog("mem://bench_b1.tif").await.unwrap();
     let c2_same = ctx.open_cog("mem://bench_b2_same.tif").await.unwrap();
     let c3_same = ctx.open_cog("mem://bench_b3_same.tif").await.unwrap();

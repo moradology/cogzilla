@@ -64,14 +64,29 @@ fn write_u16_fixture_cog(path: &Path) {
 /// Write a Zarr v3 store with a 2x3 `uint32` array `v` covering `[0.0, 0.0, 3.0, 2.0]`,
 /// `fill_value: 7`, and pixel values `[16777217, 7, 0]` in each row.
 fn write_u32_fixture_zarr(root: &Path) {
-    let raw: Vec<u8> = [HIGH_VAL, FILE_NODATA, ZERO_VAL, HIGH_VAL, FILE_NODATA, ZERO_VAL]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
+    let raw: Vec<u8> = [
+        HIGH_VAL,
+        FILE_NODATA,
+        ZERO_VAL,
+        HIGH_VAL,
+        FILE_NODATA,
+        ZERO_VAL,
+    ]
+    .iter()
+    .flat_map(|v| v.to_le_bytes())
+    .collect();
     ZarrFixtureBuilder::v3()
         .coord_f64("x", &[0.5, 1.5, 2.5], json!({ "units": "degrees_east" }))
         .coord_f64("y", &[1.5, 0.5], json!({ "units": "degrees_north" }))
-        .array_meta("v", &[2, 3], &[2, 3], "uint32", &["y", "x"], json!(FILE_NODATA), json!({ "_FillValue": FILE_NODATA }))
+        .array_meta(
+            "v",
+            &[2, 3],
+            &[2, 3],
+            "uint32",
+            &["y", "x"],
+            json!(FILE_NODATA),
+            json!({ "_FillValue": FILE_NODATA }),
+        )
         .chunk("v", &[0, 0], raw)
         .write_to_dir(root);
 }
@@ -172,8 +187,18 @@ async fn nodata_f64_replace_semantics_across_all_http_routes() {
     let coords = [(0.5_f64, 0.5_f64), (1.5_f64, 0.5_f64), (2.5_f64, 0.5_f64)];
     let cases: &[(&str, [Option<f64>; 3])] = &[
         ("", [Some(f64::from(HIGH_VAL)), None, Some(0.0)]),
-        ("&nodata=16777217", [None, Some(f64::from(FILE_NODATA)), Some(0.0)]),
-        ("&nodata=0", [Some(f64::from(HIGH_VAL)), Some(f64::from(FILE_NODATA)), None]),
+        (
+            "&nodata=16777217",
+            [None, Some(f64::from(FILE_NODATA)), Some(0.0)],
+        ),
+        (
+            "&nodata=0",
+            [
+                Some(f64::from(HIGH_VAL)),
+                Some(f64::from(FILE_NODATA)),
+                None,
+            ],
+        ),
     ];
 
     type PointRouteCase<'a> = (&'a str, bool, Box<dyn Fn(f64, f64, &str) -> String>);
@@ -249,17 +274,32 @@ async fn nodata_f64_replace_semantics_across_all_http_routes() {
     type NpyCase<'a> = (&'a str, [bool; 3], [Option<u32>; 3]);
     let npy_cases: &[NpyCase<'_>] = &[
         ("", [true, false, true], [Some(HIGH_VAL), None, Some(0)]),
-        ("&nodata=16777217", [false, true, true], [None, Some(FILE_NODATA), Some(0)]),
-        ("&nodata=0", [true, true, false], [Some(HIGH_VAL), Some(FILE_NODATA), None]),
+        (
+            "&nodata=16777217",
+            [false, true, true],
+            [None, Some(FILE_NODATA), Some(0)],
+        ),
+        (
+            "&nodata=0",
+            [true, true, false],
+            [Some(HIGH_VAL), Some(FILE_NODATA), None],
+        ),
     ];
     for (nd_param, expected_valid, expected_vals) in npy_cases {
-        let uri = format!(
-            "/mosaicjson/bbox/0,0,3,1/3x1.npy?url={mj_str}&resampling=nearest{nd_param}"
-        );
+        let uri =
+            format!("/mosaicjson/bbox/0,0,3,1/3x1.npy?url={mj_str}&resampling=nearest{nd_param}");
         let resp = get(&engine, &uri).await;
-        assert_eq!(resp.status, StatusCode::OK, "bbox npy failed for '{nd_param}'");
+        assert_eq!(
+            resp.status,
+            StatusCode::OK,
+            "bbox npy failed for '{nd_param}'"
+        );
         let (shape, vals) = parse_npy_u32(&resp.body);
-        assert_eq!(shape, vec![2, 1, 3], "expected (2, 1, 3) npy shape for '{nd_param}'");
+        assert_eq!(
+            shape,
+            vec![2, 1, 3],
+            "expected (2, 1, 3) npy shape for '{nd_param}'"
+        );
         let data_plane = &vals[0..3];
         let mask_plane = &vals[3..6];
         for i in 0..3 {
@@ -331,8 +371,18 @@ async fn pgstac_ops_preserve_f64_nodata_and_replace_semantics() {
     };
     for (nodata, expected) in [
         (None, [Some(f64::from(HIGH_VAL)), None, Some(0.0)]),
-        (Some(f64::from(HIGH_VAL)), [None, Some(f64::from(FILE_NODATA)), Some(0.0)]),
-        (Some(0.0), [Some(f64::from(HIGH_VAL)), Some(f64::from(FILE_NODATA)), None]),
+        (
+            Some(f64::from(HIGH_VAL)),
+            [None, Some(f64::from(FILE_NODATA)), Some(0.0)],
+        ),
+        (
+            Some(0.0),
+            [
+                Some(f64::from(HIGH_VAL)),
+                Some(f64::from(FILE_NODATA)),
+                None,
+            ],
+        ),
     ] {
         let mut actual = [None; 3];
         for (i, lon) in [0.5_f64, 1.5_f64, 2.5_f64].into_iter().enumerate() {

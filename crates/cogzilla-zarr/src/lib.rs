@@ -168,14 +168,7 @@ pub use codecs::{
     MAX_DECODED_CHUNK_BYTES, SUPPORTED_CODECS, decode_chunk_bytes, decode_string_chunk,
     hdf5_fletcher32,
 };
-pub use icechunk::{IcechunkRef, IcechunkStore};
 pub use cogzilla_raster::ByteRange;
-pub use store::{
-    BoxFuture, ChunkLocation, DecodedChunkClaim, DecodedChunkFlightLeader, DecodedChunkToken,
-    DecodedFlightResult, MaybeSend, MaybeSync, RefsGeneration, ShardIndexTail,
-    ValidatedChunkEntry, VirtualChunkResolver, ZarrStore, is_local_or_non_remote_uri,
-};
-pub use virtual_store::{VirtualZarrStore, fetch_chunk_payloads};
 pub use crs::{ZarrCrs, resolve_crs, resolve_crs_with_units};
 pub use curvilinear::{CurvilinearCursor, CurvilinearGrid2D};
 pub use geo::{
@@ -183,7 +176,10 @@ pub use geo::{
     read_coord_1d_values_with_caps, read_coord_1d_with_caps, read_coord_2d, resolve_geo,
     resolve_geo_with_caps,
 };
-pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode};
+pub use hierarchy::{
+    FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode,
+};
+pub use icechunk::{IcechunkRef, IcechunkStore};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
 pub use multiscales::{MultiscaleLevel, MultiscalePyramid, MultiscaleTransform};
 pub use reader::{
@@ -195,11 +191,11 @@ pub use reader::{
     TemporalWindowRequest, TimeseriesTzSlab, TimeseriesTzSlabRequest,
     ZARR_MAX_CHUNKS_PER_REQUEST_ENV, ZARR_MAX_COORD_BYTES_ENV, ZARR_MAX_DECODED_WINDOW_BYTES_ENV,
     ZARR_MAX_TIMESERIES_CHUNKS_ENV, ZarrCaps, ZarrExactInt64Window, ZarrSampledBlocks,
-    ZarrSparseChunks, ZarrWindowBlocks, read_chunk_window,
-    read_sparse_chunks_for_band_with_caps, read_strided_chunk_sample_for_band_with_caps,
-    read_strided_chunk_sample_with_nodata, read_strided_chunk_sample_with_nodata_and_probe,
-    read_temporal_window_nd_with_caps_and_gpu, read_temporal_window_with_caps,
-    read_temporal_window_with_caps_and_gpu, read_timeseries_tz_slab, read_timeseries_tz_slab_with_probe, stream_timeseries_chunks,
+    ZarrSparseChunks, ZarrWindowBlocks, read_chunk_window, read_sparse_chunks_for_band_with_caps,
+    read_strided_chunk_sample_for_band_with_caps, read_strided_chunk_sample_with_nodata,
+    read_strided_chunk_sample_with_nodata_and_probe, read_temporal_window_nd_with_caps_and_gpu,
+    read_temporal_window_with_caps, read_temporal_window_with_caps_and_gpu,
+    read_timeseries_tz_slab, read_timeseries_tz_slab_with_probe, stream_timeseries_chunks,
     stream_timeseries_chunks_with_probe,
 };
 pub use sel::{
@@ -207,20 +203,28 @@ pub use sel::{
     resolve_sel_indices, resolve_sel_indices_values, resolve_sel_range_indices,
 };
 pub use select::{
-    ArrangedDims, NonSpatialAxis, SelectedVariable, arrange_dims, select_variable,
-    select_variables, check_vector_pair, valid_min_max,
+    ArrangedDims, NonSpatialAxis, SelectedVariable, arrange_dims, check_vector_pair,
+    select_variable, select_variables, valid_min_max,
 };
 pub use sharding::{IndexLocation, ShardIndex, ShardIndexCache, ShardingConfig};
+pub use store::{
+    BoxFuture, ChunkLocation, DecodedChunkClaim, DecodedChunkFlightLeader, DecodedChunkToken,
+    DecodedFlightResult, MaybeSend, MaybeSync, RefsGeneration, ShardIndexTail, ValidatedChunkEntry,
+    VirtualChunkResolver, ZarrStore, is_local_or_non_remote_uri,
+};
 pub use temporal::{
     MAX_THEIL_SEN_SLICES, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
     harmonic_angular_freq, normalize_temporal_slices, parse_temporal_op, resolve_trend_unit,
 };
+pub use virtual_store::{VirtualZarrStore, fetch_chunk_payloads};
 
 pub use cogzilla_raster::{Affine2D, SampleType};
 pub use dtype::{Endianness, StringDtype, parse_codec_dtype, parse_v2_dtype, parse_v3_dtype};
 pub use error::{ZarrError, ZarrErrorKind};
 pub use fill::StorageFillValue;
-pub use meta::{ArrayMeta, ChunkKeyEncoding, CodecSpec, UnreadableArray, UnreadableCause, ZarrVersion};
+pub use meta::{
+    ArrayMeta, ChunkKeyEncoding, CodecSpec, UnreadableArray, UnreadableCause, ZarrVersion,
+};
 
 use fill::{cf_scalar, decode_storage_fill_value, packed_f16, push_unique_f64};
 use meta::{object_map, parse_bytes_codec_endian};

@@ -14,22 +14,20 @@ use cogzilla_zonal::StatsOptions;
 use crate::band_stats::{is_single_band_fast_stats, raw_f32_planes_to_stats_map};
 #[cfg(feature = "zonal")]
 use crate::bbox::{
-    BboxRenderRequest, BboxStatsRequest, render_bbox_with_request, render_native_preview_stats_style,
-    render_wgs84_bbox_stats_style_with_ortho,
+    BboxRenderRequest, BboxStatsRequest, render_bbox_with_request,
+    render_native_preview_stats_style, render_wgs84_bbox_stats_style_with_ortho,
 };
 use crate::block_store::CogBlockStore;
-#[cfg(feature = "zonal")]
-use crate::plan::RenderStyle;
 use crate::context::TilerContext;
 use crate::error::TilerError;
-use crate::geo::{
-    normalize_render_bbox, reproject_wgs84_bounds,
-};
+use crate::geo::{normalize_render_bbox, reproject_wgs84_bounds};
 use crate::ortho::{OrthoOptions, cog_wgs84_bounds_with_ortho};
 #[cfg(feature = "zonal")]
-use crate::{ortho::resolve_cog_rpc, geo::dataset_native_crs_and_bounds_with_ortho};
+use crate::plan::RenderStyle;
 #[cfg(feature = "zonal")]
 use crate::statistics::compute_statistics_with_options;
+#[cfg(feature = "zonal")]
+use crate::{geo::dataset_native_crs_and_bounds_with_ortho, ortho::resolve_cog_rpc};
 
 /// Options for building a STAC 1.1.0 Item JSON from a COG (`GET /cog/stac`).
 #[derive(Debug, Clone)]
@@ -90,7 +88,10 @@ pub async fn build_cog_stac_item<S: CogBlockStore>(
     if opts.with_proj {
         push_ext("https://stac-extensions.github.io/projection/v2.0.0/schema.json");
         props.insert("proj:epsg".into(), serde_json::json!(native_epsg));
-        props.insert("proj:shape".into(), serde_json::json!([full.height, full.width]));
+        props.insert(
+            "proj:shape".into(),
+            serde_json::json!([full.height, full.width]),
+        );
         props.insert(
             "proj:transform".into(),
             serde_json::json!([
@@ -123,15 +124,29 @@ pub async fn build_cog_stac_item<S: CogBlockStore>(
     });
     if opts.with_raster {
         push_ext("https://stac-extensions.github.io/raster/v1.1.0/schema.json");
-        let sampling = if cog.index.geo_keys.raster_type == Some(2) { "point" } else { "area" };
-        let stats_json =
-            compute_statistics_with_options(tiler, cog, 128, None, false, None, &StatsOptions::default())
-                .await
-                .ok();
+        let sampling = if cog.index.geo_keys.raster_type == Some(2) {
+            "point"
+        } else {
+            "area"
+        };
+        let stats_json = compute_statistics_with_options(
+            tiler,
+            cog,
+            128,
+            None,
+            false,
+            None,
+            &StatsOptions::default(),
+        )
+        .await
+        .ok();
         let rb: Vec<serde_json::Value> = (0..count)
             .map(|i| {
                 let mut b = serde_json::Map::new();
-                b.insert("data_type".into(), serde_json::json!(full.sample_type.numpy_name()));
+                b.insert(
+                    "data_type".into(),
+                    serde_json::json!(full.sample_type.numpy_name()),
+                );
                 b.insert(
                     "scale".into(),
                     serde_json::json!(cog.index.scales_f64.get(i).copied().unwrap_or(1.0)),
@@ -141,14 +156,21 @@ pub async fn build_cog_stac_item<S: CogBlockStore>(
                     serde_json::json!(cog.index.offsets_f64.get(i).copied().unwrap_or(0.0)),
                 );
                 b.insert("sampling".into(), serde_json::json!(sampling));
-                if let Some(nd) = cog.index.nodata_f64.or_else(|| cog.index.nodata.map(|v| v as f64)) {
+                if let Some(nd) = cog
+                    .index
+                    .nodata_f64
+                    .or_else(|| cog.index.nodata.map(|v| v as f64))
+                {
                     if nd.is_nan() {
                         b.insert("nodata".into(), serde_json::json!("nan"));
                     } else {
                         b.insert("nodata".into(), serde_json::json!(nd));
                     }
                 }
-                if let Some(bs) = stats_json.as_ref().and_then(|s| s.get(format!("b{}", i + 1))) {
+                if let Some(bs) = stats_json
+                    .as_ref()
+                    .and_then(|s| s.get(format!("b{}", i + 1)))
+                {
                     b.insert(
                         "statistics".into(),
                         serde_json::json!({
@@ -276,7 +298,11 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
         .nodata(nodata)
         .return_mask(true)
         .unscale(unscale);
-    req = if use_rpc { req.ortho(ortho) } else { req.native_preview() };
+    req = if use_rpc {
+        req.ortho(ortho)
+    } else {
+        req.native_preview()
+    };
     let raw = render_bbox_with_request(tiler, cogs, &req).await?;
     Ok(raw_f32_planes_to_stats_map(
         tiler,

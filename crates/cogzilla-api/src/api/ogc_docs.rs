@@ -10,8 +10,7 @@ use cogzilla_tiler::{TileMatrixDef, TmsDef, lookup_tms};
 use serde_json::{Map, Value, json};
 
 pub(crate) const CRS84_URI: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
-pub(crate) const TILING_SCHEME_REL: &str =
-    "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme";
+pub(crate) const TILING_SCHEME_REL: &str = "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme";
 
 /// Specification for an OGC API Tiles tileset document.
 #[derive(Debug, Clone)]
@@ -121,7 +120,11 @@ pub struct TileJsonSpec<'a> {
 
 /// Build a canonical TileJSON 3.0.0 JSON object.
 pub fn build_tilejson_3(spec: TileJsonSpec<'_>) -> Value {
-    let mut out: Map<_, _> = spec.extras.into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
+    let mut out: Map<_, _> = spec
+        .extras
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
     out.insert("tilejson".into(), json!("3.0.0"));
     if let Some(name) = spec.name {
         out.insert("name".into(), json!(name));
@@ -201,8 +204,7 @@ pub fn build_wmts_capabilities_xml(spec: &WmtsCapabilitiesSpec<'_>) -> String {
     let mut tms_ranges: Vec<(&'static TmsDef, String, u8, u8)> = Vec::new();
 
     for layer in spec.layers {
-        let Some(tms_def) =
-            lookup_tms(layer.tms_id).or_else(|| lookup_tms("WebMercatorQuad"))
+        let Some(tms_def) = lookup_tms(layer.tms_id).or_else(|| lookup_tms("WebMercatorQuad"))
         else {
             continue;
         };
@@ -210,9 +212,10 @@ pub fn build_wmts_capabilities_xml(spec: &WmtsCapabilitiesSpec<'_>) -> String {
         let eff_minz = layer.minzoom.clamp(min_tms_z, max_tms_z);
         let eff_maxz = layer.maxzoom.clamp(eff_minz, max_tms_z);
 
-        if let Some(entry) = tms_ranges.iter_mut().find(|(def, id, _, _)| {
-            def.id == tms_def.id && id == layer.tms_id
-        }) {
+        if let Some(entry) = tms_ranges
+            .iter_mut()
+            .find(|(def, id, _, _)| def.id == tms_def.id && id == layer.tms_id)
+        {
             entry.2 = entry.2.min(eff_minz);
             entry.3 = entry.3.max(eff_maxz);
         } else {

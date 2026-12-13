@@ -73,7 +73,10 @@ fn single_asset_bidx_sets_override_only_when_bidx_empty_and_no_rewritten_expr() 
     )
     .unwrap();
     assert_eq!(plan.expr_raw, None);
-    assert_eq!(plan.query_edit, AssetQueryEdit::ReplaceGlobalBands(vec![3, 1]));
+    assert_eq!(
+        plan.query_edit,
+        AssetQueryEdit::ReplaceGlobalBands(vec![3, 1])
+    );
     assert_eq!(plan.expanded_slots, None);
 
     // No expression + bidx_empty=false -> caller's bidx is preserved.
@@ -106,7 +109,10 @@ fn single_asset_bidx_sets_override_only_when_bidx_empty_and_no_rewritten_expr() 
         true,
     )
     .unwrap();
-    assert_eq!(plan_unrewritten.query_edit, AssetQueryEdit::ReplaceGlobalBands(vec![3, 1]));
+    assert_eq!(
+        plan_unrewritten.query_edit,
+        AssetQueryEdit::ReplaceGlobalBands(vec![3, 1])
+    );
 }
 
 #[test]
@@ -193,7 +199,10 @@ fn single_asset_bidx_rewrites_named_and_positional_expressions() {
         true,
     )
     .unwrap_err();
-    assert_bad_request(err_pos, "band 3 out of range for asset 'visual' (2 bands chosen)");
+    assert_bad_request(
+        err_pos,
+        "band 3 out of range for asset 'visual' (2 bands chosen)",
+    );
 }
 
 #[test]
@@ -288,7 +297,10 @@ fn bidx_out_of_range_errors() {
         true,
     )
     .unwrap_err();
-    assert_bad_request(err_zero, "band 0 out of range for asset 'rgb' (dataset has 3 bands)");
+    assert_bad_request(
+        err_zero,
+        "band 0 out of range for asset 'rgb' (dataset has 3 bands)",
+    );
 
     let err_high = expand_stac_asset_bidx_plan(
         &names,
@@ -303,7 +315,10 @@ fn bidx_out_of_range_errors() {
         true,
     )
     .unwrap_err();
-    assert_bad_request(err_high, "band 4 out of range for asset 'rgb' (dataset has 3 bands)");
+    assert_bad_request(
+        err_high,
+        "band 4 out of range for asset 'rgb' (dataset has 3 bands)",
+    );
 }
 
 #[test]
@@ -311,49 +326,55 @@ fn asset_as_band_validation() {
     let names = strs(&["a"]);
 
     // Single-band asset -> ok.
-    assert!(expand_stac_asset_bidx_plan(
-        &names,
-        &[1],
-        &[SampleType::Uint8],
-        &[(None, None)],
-        None,
-        None,
-        true,
-        false,
-        true,
-        true,
-    )
-    .is_ok());
+    assert!(
+        expand_stac_asset_bidx_plan(
+            &names,
+            &[1],
+            &[SampleType::Uint8],
+            &[(None, None)],
+            None,
+            None,
+            true,
+            false,
+            true,
+            true,
+        )
+        .is_ok()
+    );
 
     // Multi-band asset narrowed to 1 band via |bidx= -> ok.
-    assert!(expand_stac_asset_bidx_plan(
-        &names,
-        &[3],
-        &[SampleType::Uint8],
-        &[(None, Some(vec![2]))],
-        None,
-        None,
-        true,
-        false,
-        true,
-        true,
-    )
-    .is_ok());
+    assert!(
+        expand_stac_asset_bidx_plan(
+            &names,
+            &[3],
+            &[SampleType::Uint8],
+            &[(None, Some(vec![2]))],
+            None,
+            None,
+            true,
+            false,
+            true,
+            true,
+        )
+        .is_ok()
+    );
 
     // Multi-band asset reduced to 1 output via |expression= -> ok.
-    assert!(expand_stac_asset_bidx_plan(
-        &names,
-        &[3],
-        &[SampleType::Uint8],
-        &[(Some("b1 + b2".into()), None)],
-        None,
-        None,
-        true,
-        false,
-        true,
-        true,
-    )
-    .is_ok());
+    assert!(
+        expand_stac_asset_bidx_plan(
+            &names,
+            &[3],
+            &[SampleType::Uint8],
+            &[(Some("b1 + b2".into()), None)],
+            None,
+            None,
+            true,
+            false,
+            true,
+            true,
+        )
+        .is_ok()
+    );
 
     // Multi-band asset with no bidx/expression -> BadRequest.
     let err_multi = expand_stac_asset_bidx_plan(
@@ -498,7 +519,10 @@ fn multi_asset_expands_slots_and_rewrites_named_expressions() {
     )
     .unwrap();
     assert_eq!(plan.expr_raw.as_deref(), Some("(b4 - b2) / (b3 + b1)"));
-    assert_eq!(plan.expanded_slots, Some(vec![(0, 3), (0, 1), (1, 1), (1, 2)]));
+    assert_eq!(
+        plan.expanded_slots,
+        Some(vec![(0, 3), (0, 1), (1, 1), (1, 2)])
+    );
     assert_eq!(plan.query_edit, AssetQueryEdit::Keep);
     assert_eq!(plan.band_math_type, None);
 
@@ -630,11 +654,7 @@ fn multi_asset_own_expressions_shift_bands_and_compose() {
         &names,
         &[3, 2, 2],
         &[SampleType::Uint8; 3],
-        &[
-            (Some("b4".into()), None),
-            (None, None),
-            (None, None),
-        ],
+        &[(Some("b4".into()), None), (None, None), (None, None)],
         None,
         None,
         false,
@@ -653,11 +673,7 @@ fn multi_asset_own_expressions_shift_bands_and_compose() {
         &names,
         &[3, 2, 2],
         &[SampleType::Uint8; 3],
-        &[
-            (Some("b0 + b1".into()), None),
-            (None, None),
-            (None, None),
-        ],
+        &[(Some("b0 + b1".into()), None), (None, None), (None, None)],
         None,
         None,
         false,
@@ -707,7 +723,10 @@ fn multi_asset_slot_guards_at_15_and_16_boundaries() {
         true,
     )
     .unwrap_err();
-    assert_bad_request(err_17, "17 bands over the assets are more than the 16 read at once");
+    assert_bad_request(
+        err_17,
+        "17 bands over the assets are more than the 16 read at once",
+    );
 
     // 16 slots with no expression and bidx_empty=true exceeds the 15-band output cap.
     let err_16_no_expr = expand_stac_asset_bidx_plan(
@@ -813,7 +832,10 @@ fn describe_stac_stats_expr_parts_preserves_asset_names_longest_first() {
     assert_eq!(
         stac_out,
         vec![
-            ("b1_extra + b1 + nir_b1".to_string(), "b2 + b1 + b5".to_string()),
+            (
+                "b1_extra + b1 + nir_b1".to_string(),
+                "b2 + b1 + b5".to_string()
+            ),
             ("red-edge - red".to_string(), "b4 - b3".to_string()),
         ]
     );
@@ -829,7 +851,10 @@ fn describe_stac_stats_expr_parts_preserves_asset_names_longest_first() {
     .unwrap();
     assert_eq!(
         non_stac_out,
-        vec![("b1_extra + b1_b1 + nir_b1".to_string(), "b2 + b1 + b5".to_string())]
+        vec![(
+            "b1_extra + b1_b1 + nir_b1".to_string(),
+            "b2 + b1 + b5".to_string()
+        )]
     );
 }
 
@@ -849,7 +874,10 @@ fn describe_stac_stats_expr_parts_boundaries_utf8_and_fallback() {
     assert_eq!(
         out,
         vec![
-            ("α + foo_b1 + b1 + second_b1 + b99".to_string(), "b1 + b2".to_string()),
+            (
+                "α + foo_b1 + b1 + second_b1 + b99".to_string(),
+                "b1 + b2".to_string()
+            ),
             ("b2 * 2".to_string(), "b2 * 2".to_string()),
         ]
     );
@@ -857,11 +885,17 @@ fn describe_stac_stats_expr_parts_boundaries_utf8_and_fallback() {
 
 #[test]
 fn describe_stac_stats_expr_parts_enforces_max_16_outputs() {
-    let expr_16 = (1..=16).map(|i| format!("b{i}")).collect::<Vec<_>>().join(";");
+    let expr_16 = (1..=16)
+        .map(|i| format!("b{i}"))
+        .collect::<Vec<_>>()
+        .join(";");
     let ok = describe_stac_stats_expr_parts(&[], vec![], None, &expr_16, true).unwrap();
     assert_eq!(ok.len(), 16);
 
-    let expr_17 = (1..=17).map(|i| format!("b{i}")).collect::<Vec<_>>().join(";");
+    let expr_17 = (1..=17)
+        .map(|i| format!("b{i}"))
+        .collect::<Vec<_>>()
+        .join(";");
     let err = describe_stac_stats_expr_parts(&[], vec![], None, &expr_17, true).unwrap_err();
     assert_bad_request(err, "expression exceeds max 16 semicolon-separated outputs");
 }

@@ -1,5 +1,6 @@
 //! Canonical RGBA, 16-bit PNG, NumPy `.npy`, and GeoTIFF output encoders.
 
+use crate::shims::GeoTiffWriteOptions;
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_kernel::OutputFormat;
 use cogzilla_kernel::jpeg_fast::{encode_jpeg_rgba, encode_jpeg_rgba_colour};
@@ -9,7 +10,6 @@ use cogzilla_kernel::png_fast::{
 };
 use cogzilla_kernel::webp_fast::{encode_webp_rgb, encode_webp_rgba};
 use cogzilla_raster::SampleType;
-use crate::shims::GeoTiffWriteOptions;
 
 use crate::plan::RenderStyle;
 
@@ -64,7 +64,9 @@ pub const fn raster_content_type(format: OutputFormat) -> &'static str {
         OutputFormat::Jpeg { .. } => "image/jpeg",
         OutputFormat::Avif { .. } => "image/avif",
         OutputFormat::Jxl { .. } => "image/jxl",
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::RawRgba => "application/octet-stream",
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::RawRgba => {
+            "application/octet-stream"
+        }
         OutputFormat::Npy | OutputFormat::NpyF64 => "application/x-binary",
     }
 }
@@ -119,7 +121,13 @@ pub fn encode_f32_plane_png(
 /// JPEG and WebP encoding require the `full-codecs` feature (or `cogzilla-kernel`'s
 /// `jpeg-encode` / `webp-encode` features); under `--no-default-features`, JPEG and WebP
 /// requests return empty [`Bytes`].
-pub fn encode_rgba_output(w: usize, h: usize, rgba: &[u8], format: OutputFormat, return_mask: bool) -> Bytes {
+pub fn encode_rgba_output(
+    w: usize,
+    h: usize,
+    rgba: &[u8],
+    format: OutputFormat,
+    return_mask: bool,
+) -> Bytes {
     encode_rgba_output_as(w, h, rgba, format, return_mask, true)
 }
 
@@ -129,13 +137,23 @@ pub fn encode_rgba_output(w: usize, h: usize, rgba: &[u8], format: OutputFormat,
 /// Like [`encode_rgba_output`], JPEG and WebP encoding require the `full-codecs` feature (or
 /// `cogzilla-kernel`'s `jpeg-encode` / `webp-encode` features); under `--no-default-features`,
 /// JPEG and WebP requests return empty [`Bytes`].
-pub fn encode_rgba_output_colour(w: usize, h: usize, rgba: &[u8], format: OutputFormat, return_mask: bool) -> Bytes {
+pub fn encode_rgba_output_colour(
+    w: usize,
+    h: usize,
+    rgba: &[u8],
+    format: OutputFormat,
+    return_mask: bool,
+) -> Bytes {
     encode_rgba_output_as(w, h, rgba, format, return_mask, false)
 }
 
 /// Empty `tile_size × tile_size` tile for `style`: honours a terrain encoding's `nodata_height`
 /// when set, otherwise returns the shared transparent/NaN empty tile.
-pub(crate) fn empty_tile_for_style(tile_size: u32, format: OutputFormat, style: &RenderStyle) -> Bytes {
+pub(crate) fn empty_tile_for_style(
+    tile_size: u32,
+    format: OutputFormat,
+    style: &RenderStyle,
+) -> Bytes {
     if let Some(fill) = style.terrain_nodata_fill() {
         cogzilla_kernel::empty_terrain_tile_bytes(tile_size, fill, format)
     } else {
@@ -157,7 +175,10 @@ pub(crate) fn fill_clear_pixels(rgba: &mut [u8], fill: [u8; 4]) {
     }
 }
 
-#[cfg(any(test, all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32"))))]
+#[cfg(any(
+    test,
+    all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32"))
+))]
 pub(crate) fn encode_mosaic_rgba_output(
     style: &RenderStyle,
     w: usize,
@@ -166,7 +187,15 @@ pub(crate) fn encode_mosaic_rgba_output(
     format: OutputFormat,
     return_mask: bool,
 ) -> Bytes {
-    encode_mosaic_rgba_format(style, w, h, rgba, &crate::plan::TilerOutputFormat::Raster(format), return_mask).0
+    encode_mosaic_rgba_format(
+        style,
+        w,
+        h,
+        rgba,
+        &crate::plan::TilerOutputFormat::Raster(format),
+        return_mask,
+    )
+    .0
 }
 
 /// Encode a mosaic's RGBA buffer for `format` (including `Auto`), applying terrain `nodata_height`
@@ -195,9 +224,10 @@ pub(crate) fn encode_mosaic_rgba_format(
         crate::plan::TilerOutputFormat::Auto if !matches!(style, RenderStyle::Terrain { .. }) => {
             encode_auto_image(w, h, eff, 85, return_mask)
         }
-        crate::plan::TilerOutputFormat::Raster(f) => {
-            (encode_rgba_output(w, h, eff, *f, return_mask), raster_content_type(*f))
-        }
+        crate::plan::TilerOutputFormat::Raster(f) => (
+            encode_rgba_output(w, h, eff, *f, return_mask),
+            raster_content_type(*f),
+        ),
         _ => (
             encode_rgba_output(w, h, eff, OutputFormat::Png, return_mask),
             raster_content_type(OutputFormat::Png),
@@ -268,7 +298,10 @@ fn encode_png_rgba_impl(w: usize, h: usize, rgba: &[u8], is_gray: bool, alpha: b
             let total = h * stride;
             prepare_png_scratch(filtered, total);
             for py in 0..h {
-                filter_sub_rgba_row(&rgba[py * w * 4..(py + 1) * w * 4], &mut filtered[py * stride..(py + 1) * stride]);
+                filter_sub_rgba_row(
+                    &rgba[py * w * 4..(py + 1) * w * 4],
+                    &mut filtered[py * stride..(py + 1) * stride],
+                );
             }
             encode_filtered_png_from_scratch(w as u32, h as u32, 6, filtered, total)
         };
@@ -317,7 +350,11 @@ fn encode_rgba_output_as(
         OutputFormat::Webp { quality } => {
             if !return_mask {
                 let mut rgb = vec![0u8; w * h * 3];
-                for (src, dst) in rgba.chunks_exact(4).take(w * h).zip(rgb.chunks_exact_mut(3)) {
+                for (src, dst) in rgba
+                    .chunks_exact(4)
+                    .take(w * h)
+                    .zip(rgb.chunks_exact_mut(3))
+                {
                     if src[3] != 0 {
                         dst.copy_from_slice(&src[..3]);
                     }
@@ -334,12 +371,20 @@ fn encode_rgba_output_as(
             } else {
                 let rgb: Vec<u8> = rgba
                     .chunks_exact(4)
-                    .flat_map(|p| if p[3] == 0 { [0; 3] } else { [p[0], p[1], p[2]] })
+                    .flat_map(|p| {
+                        if p[3] == 0 {
+                            [0; 3]
+                        } else {
+                            [p[0], p[1], p[2]]
+                        }
+                    })
                     .collect();
                 cogzilla_kernel::avif::encode_avif_rgb(w as u32, h as u32, &rgb, quality, speed)
             }
         }
-        OutputFormat::Jxl { quality, lossless, .. } => {
+        OutputFormat::Jxl {
+            quality, lossless, ..
+        } => {
             let pixels = w.saturating_mul(h);
             let rgba = &rgba[..pixels.saturating_mul(4).min(rgba.len())];
             let is_gray = grey_if_grey
@@ -349,26 +394,41 @@ fn encode_rgba_output_as(
                     .all(|p| p[3] == 0 || (p[0] == p[1] && p[1] == p[2]));
             if is_gray {
                 cogzilla_kernel::jxl::encode_jxl_grey_rgba(
-                    w as u32, h as u32, rgba, !return_mask, quality, lossless,
+                    w as u32,
+                    h as u32,
+                    rgba,
+                    !return_mask,
+                    quality,
+                    lossless,
                 )
             } else if return_mask {
-                cogzilla_kernel::jxl::encode_jxl_rgba(
-                    w as u32, h as u32, rgba, quality, lossless,
-                )
+                cogzilla_kernel::jxl::encode_jxl_rgba(w as u32, h as u32, rgba, quality, lossless)
             } else {
                 let rgb: Vec<u8> = rgba
                     .chunks_exact(4)
                     .take(pixels)
-                    .flat_map(|p| if p[3] == 0 { [0; 3] } else { [p[0], p[1], p[2]] })
+                    .flat_map(|p| {
+                        if p[3] == 0 {
+                            [0; 3]
+                        } else {
+                            [p[0], p[1], p[2]]
+                        }
+                    })
                     .collect();
                 cogzilla_kernel::jxl::encode_jxl_rgb(w as u32, h as u32, &rgb, quality, lossless)
             }
         }
-        OutputFormat::Jpeg { quality } if grey_if_grey => encode_jpeg_rgba(w as u32, h as u32, rgba, quality),
-        OutputFormat::Jpeg { quality } => encode_jpeg_rgba_colour(w as u32, h as u32, rgba, quality),
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 | OutputFormat::RawRgba => {
-            Bytes::copy_from_slice(rgba)
+        OutputFormat::Jpeg { quality } if grey_if_grey => {
+            encode_jpeg_rgba(w as u32, h as u32, rgba, quality)
         }
+        OutputFormat::Jpeg { quality } => {
+            encode_jpeg_rgba_colour(w as u32, h as u32, rgba, quality)
+        }
+        OutputFormat::RawF32
+        | OutputFormat::RawF64
+        | OutputFormat::Npy
+        | OutputFormat::NpyF64
+        | OutputFormat::RawRgba => Bytes::copy_from_slice(rgba),
     }
 }
 
@@ -378,7 +438,13 @@ fn encode_rgba_output_as(
 /// color types 0, 4, 2, and 6 respectively). Returns empty [`Bytes`] if `bands == 0`,
 /// `bands + usize::from(alpha) > 4` (for example `bands == 4 && alpha`), or either dimension
 /// is `0`.
-pub fn png_of_16_bits(values: &[f32], bands: usize, width: usize, height: usize, alpha: bool) -> Bytes {
+pub fn png_of_16_bits(
+    values: &[f32],
+    bands: usize,
+    width: usize,
+    height: usize,
+    alpha: bool,
+) -> Bytes {
     png_of_16_bits_with_alpha(values, bands, width, height, None, alpha)
 }
 
@@ -412,7 +478,11 @@ pub fn png_of_16_bits_with_alpha(
             for band in 0..bands {
                 let v = values.get(band * pixels + i).copied().unwrap_or(f32::NAN);
                 there |= !v.is_nan();
-                let sample = if v.is_nan() { 0u16 } else { v.round().clamp(0.0, 65535.0) as u16 };
+                let sample = if v.is_nan() {
+                    0u16
+                } else {
+                    v.round().clamp(0.0, 65535.0) as u16
+                };
                 rows.extend_from_slice(&sample.to_be_bytes());
             }
             if alpha {
@@ -451,7 +521,13 @@ pub fn npy_array(
 }
 
 /// Encode an RGBA buffer as a NumPy `|u1` array of shape `(C, H, W)` (or `(C + 1, H, W)` with mask).
-pub fn rgba_to_npy_u8(rgba: &[u8], width: usize, height: usize, grey: bool, return_mask: bool) -> Bytes {
+pub fn rgba_to_npy_u8(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    grey: bool,
+    return_mask: bool,
+) -> Bytes {
     let pixels = width.saturating_mul(height);
     let shown = if grey { 1 } else { 3 };
     let planes = shown + usize::from(return_mask);
@@ -459,7 +535,12 @@ pub fn rgba_to_npy_u8(rgba: &[u8], width: usize, height: usize, grey: bool, retu
     let mut out = Vec::with_capacity(hdr.len().saturating_add(planes.saturating_mul(pixels)));
     out.extend_from_slice(&hdr);
     for band in 0..shown {
-        out.extend(rgba.chunks_exact(4).map(|px| px[band]).chain(std::iter::repeat(0u8)).take(pixels));
+        out.extend(
+            rgba.chunks_exact(4)
+                .map(|px| px[band])
+                .chain(std::iter::repeat(0u8))
+                .take(pixels),
+        );
     }
     if return_mask {
         out.extend(
@@ -495,7 +576,9 @@ pub fn npy_as_geotiff(
 ) -> Option<Bytes> {
     #[cfg(feature = "writer")]
     {
-        cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(npy, bounds, epsg, mask, options)
+        cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(
+            npy, bounds, epsg, mask, options,
+        )
     }
     #[cfg(not(feature = "writer"))]
     {
@@ -505,10 +588,10 @@ pub fn npy_as_geotiff(
 }
 
 mod compat {
+    use crate::shims::GeoTiffWriteOptions;
     use bytes::Bytes;
     use cogzilla_kernel::jpeg_fast::encode_jpeg_gray;
     use cogzilla_kernel::{ColorFormula, OutputFormat};
-    use crate::shims::GeoTiffWriteOptions;
 
     use super::{
         GEOTIFF_CONTENT_TYPE, encode_rgba_output, encode_rgba_output_colour, grey_png,
@@ -529,13 +612,23 @@ mod compat {
         let all_opaque =
             !return_mask || (pixels > 0 && rgba.chunks_exact(4).take(pixels).all(|p| p[3] == 255));
         if all_opaque {
-            let jpeg =
-                encode_rgba_output(w, h, rgba, OutputFormat::Jpeg { quality: jpeg_quality }, false);
+            let jpeg = encode_rgba_output(
+                w,
+                h,
+                rgba,
+                OutputFormat::Jpeg {
+                    quality: jpeg_quality,
+                },
+                false,
+            );
             if !jpeg.is_empty() {
                 return (jpeg, "image/jpeg");
             }
         }
-        (encode_rgba_output(w, h, rgba, OutputFormat::Png, return_mask), "image/png")
+        (
+            encode_rgba_output(w, h, rgba, OutputFormat::Png, return_mask),
+            "image/png",
+        )
     }
 
     /// Options for [`encode_picture`].
@@ -562,21 +655,38 @@ mod compat {
         height: usize,
         opts: EncodePictureOptions<'_>,
     ) -> Result<(Bytes, &'static str), TilerError> {
-        let EncodePictureOptions { formula, asked, two_band, jpeg_quality, return_mask, grey } = opts;
+        let EncodePictureOptions {
+            formula,
+            asked,
+            two_band,
+            jpeg_quality,
+            return_mask,
+            grey,
+        } = opts;
         if let Some(formula) = formula {
-            formula.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+            formula.apply_rgba(
+                rgba.as_chunks_mut::<4>().0,
+                cogzilla_kernel::color_formula::Transparent::Skip,
+            );
             if grey {
-                rgba.chunks_exact_mut(4).for_each(|p| (p[1], p[2]) = (p[0], p[0]));
+                rgba.chunks_exact_mut(4)
+                    .for_each(|p| (p[1], p[2]) = (p[0], p[0]));
             }
         }
-        let all_opaque = rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
+        let all_opaque =
+            rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
         let auto_opaque = if two_band {
             rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[2] == 255)
         } else {
             all_opaque
         };
         let (format, content_type) = asked.unwrap_or(if auto_opaque {
-            (OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")
+            (
+                OutputFormat::Jpeg {
+                    quality: jpeg_quality,
+                },
+                "image/jpeg",
+            )
         } else {
             (OutputFormat::Png, "image/png")
         });
@@ -588,15 +698,26 @@ mod compat {
         let alpha = return_mask && !(matches!(format, OutputFormat::Png) && all_opaque);
         if grey && rgba.len() == width * height * 4 {
             match format {
-                OutputFormat::Png => return Ok((grey_png(&rgba, width, height, alpha), content_type)),
+                OutputFormat::Png => {
+                    return Ok((grey_png(&rgba, width, height, alpha), content_type));
+                }
                 OutputFormat::Jpeg { quality } => {
-                    let luma: Vec<u8> = rgba.chunks_exact(4).map(|p| if p[3] == 0 { 0 } else { p[0] }).collect();
-                    return Ok((encode_jpeg_gray(width as u32, height as u32, &luma, quality), content_type));
+                    let luma: Vec<u8> = rgba
+                        .chunks_exact(4)
+                        .map(|p| if p[3] == 0 { 0 } else { p[0] })
+                        .collect();
+                    return Ok((
+                        encode_jpeg_gray(width as u32, height as u32, &luma, quality),
+                        content_type,
+                    ));
                 }
                 _ => {}
             }
         }
-        Ok((encode_rgba_output_colour(width, height, &rgba, format, alpha), content_type))
+        Ok((
+            encode_rgba_output_colour(width, height, &rgba, format, alpha),
+            content_type,
+        ))
     }
 
     /// [`npy_as_geotiff`] of a route's answer when a GeoTIFF was asked for.
@@ -622,7 +743,11 @@ mod compat {
 // Callers: zarr/render_encode.rs and pmtiles::general (gated behind native-io + !wasm32).
 #[cfg(any(
     feature = "zarr",
-    all(feature = "pmtiles", feature = "native-io", not(target_arch = "wasm32"))
+    all(
+        feature = "pmtiles",
+        feature = "native-io",
+        not(target_arch = "wasm32")
+    )
 ))]
 pub(crate) fn rgba_to_f32_chw(rgba: &[u8], npix: usize) -> Vec<f32> {
     let mut planes = vec![f32::NAN; npix * 3];

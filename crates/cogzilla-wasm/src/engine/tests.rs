@@ -39,10 +39,15 @@ fn latest_numeric_handles_ascending_descending_and_rejects_ambiguous() {
         resolve_latest_numeric_index("init_time", &[3000.0, 2000.0, 1000.0]).unwrap(),
         0
     );
-    assert_eq!(resolve_latest_numeric_index("init_time", &[42.0]).unwrap(), 0);
+    assert_eq!(
+        resolve_latest_numeric_index("init_time", &[42.0]).unwrap(),
+        0
+    );
 
     assert_eq!(
-        resolve_latest_numeric_index("init_time", &[]).unwrap_err().code,
+        resolve_latest_numeric_index("init_time", &[])
+            .unwrap_err()
+            .code,
         WasmError::BAD_REQUEST
     );
     assert_eq!(
@@ -83,9 +88,15 @@ fn latest_string_handles_ascending_descending_tz_and_rejects_ambiguous() {
         "2026-01-01T05:00:00+05:00".to_string(),
         "2026-01-01T01:00:00Z".to_string(),
     ];
-    assert_eq!(resolve_latest_string_index("init_time", &tz_asc).unwrap(), 1);
+    assert_eq!(
+        resolve_latest_string_index("init_time", &tz_asc).unwrap(),
+        1
+    );
     let tz_desc: Vec<String> = tz_asc.iter().rev().cloned().collect();
-    assert_eq!(resolve_latest_string_index("init_time", &tz_desc).unwrap(), 0);
+    assert_eq!(
+        resolve_latest_string_index("init_time", &tz_desc).unwrap(),
+        0
+    );
 
     // Reject non-monotonic, duplicate instant, mixed tz/naive, and unsupported strings.
     let non_mono = vec![
@@ -94,7 +105,9 @@ fn latest_string_handles_ascending_descending_tz_and_rejects_ambiguous() {
         "2026-01-02T00:00:00Z".to_string(),
     ];
     assert_eq!(
-        resolve_latest_string_index("init_time", &non_mono).unwrap_err().code,
+        resolve_latest_string_index("init_time", &non_mono)
+            .unwrap_err()
+            .code,
         WasmError::BAD_REQUEST
     );
 
@@ -114,13 +127,17 @@ fn latest_string_handles_ascending_descending_tz_and_rejects_ambiguous() {
         "2026-01-02T00:00:00".to_string(),
     ];
     assert_eq!(
-        resolve_latest_string_index("init_time", &mixed_tz).unwrap_err().code,
+        resolve_latest_string_index("init_time", &mixed_tz)
+            .unwrap_err()
+            .code,
         WasmError::BAD_REQUEST
     );
 
     let non_iso = vec!["run_a".to_string(), "run_b".to_string()];
     assert_eq!(
-        resolve_latest_string_index("init_time", &non_iso).unwrap_err().code,
+        resolve_latest_string_index("init_time", &non_iso)
+            .unwrap_err()
+            .code,
         WasmError::BAD_REQUEST
     );
 }
@@ -128,17 +145,23 @@ fn latest_string_handles_ascending_descending_tz_and_rejects_ambiguous() {
 #[test]
 fn compiled_handle_ids_never_reuse_across_clear_caches_or_new_engine() {
     let engine = WasmEngine::default();
-    let h1 = engine.compile_render_options(RenderOptions::default()).unwrap();
+    let h1 = engine
+        .compile_render_options(RenderOptions::default())
+        .unwrap();
     assert_ne!(h1, 0);
     #[cfg(feature = "zarr")]
     {
-        let z1 = engine.compile_zarr_options(ZarrRenderOptions::default()).unwrap();
+        let z1 = engine
+            .compile_zarr_options(ZarrRenderOptions::default())
+            .unwrap();
         assert_ne!(z1, 0);
         assert_ne!(h1, z1);
     }
 
     engine.clear_caches();
-    let h2 = engine.compile_render_options(RenderOptions::default()).unwrap();
+    let h2 = engine
+        .compile_render_options(RenderOptions::default())
+        .unwrap();
     assert_ne!(h2, h1, "handle ID must not collide after clear_caches()");
 
     // Replacing the whole engine (as `browser_bindings::clear_caches()` does) must also
@@ -153,12 +176,21 @@ fn compiled_handle_ids_never_reuse_across_clear_caches_or_new_engine() {
 
 #[test]
 fn block_cache_budget_normalizes_and_configures_engine() {
-    assert_eq!(normalize_block_cache_bytes(0), DEFAULT_WASM_BLOCK_CACHE_BYTES);
+    assert_eq!(
+        normalize_block_cache_bytes(0),
+        DEFAULT_WASM_BLOCK_CACHE_BYTES
+    );
     assert_eq!(normalize_block_cache_bytes(64), MIN_WASM_BLOCK_CACHE_BYTES);
-    assert_eq!(normalize_block_cache_bytes(16 * 1024 * 1024), 16 * 1024 * 1024);
+    assert_eq!(
+        normalize_block_cache_bytes(16 * 1024 * 1024),
+        16 * 1024 * 1024
+    );
 
     let e_default = WasmEngine::default();
-    assert_eq!(e_default.block_cache_bytes(), DEFAULT_WASM_BLOCK_CACHE_BYTES);
+    assert_eq!(
+        e_default.block_cache_bytes(),
+        DEFAULT_WASM_BLOCK_CACHE_BYTES
+    );
 
     let e_split = WasmEngine::with_block_cache_bytes(WasmByteStore::new(), 16 * 1024 * 1024);
     assert_eq!(e_split.block_cache_bytes(), 16 * 1024 * 1024);
@@ -183,7 +215,12 @@ fn block_cache_budget_normalizes_and_configures_engine() {
             )),
         );
         assert!(
-            e_split.ctx.zarr_caches.decoded_chunks.get("dec/0").is_some(),
+            e_split
+                .ctx
+                .zarr_caches
+                .decoded_chunks
+                .get("dec/0")
+                .is_some(),
             "decoded Zarr chunk cache must retain entries within budget"
         );
         assert!(
@@ -225,14 +262,7 @@ fn resolve_latest_ord_index_preserves_64bit_integer_precision_above_2_pow_53() {
 
 #[test]
 fn colorize_f32_plane_rgba_and_png_special_values_and_rescale_modes() {
-    let plane = [
-        f32::NAN,
-        f32::NEG_INFINITY,
-        0.0,
-        50.0,
-        100.0,
-        f32::INFINITY,
-    ];
+    let plane = [f32::NAN, f32::NEG_INFINITY, 0.0, 50.0, 100.0, f32::INFINITY];
     let lut = ColormapName::Viridis.lut();
 
     // Standard rescale [0, 100]: NaN -> transparent, -inf -> 0, +inf -> 255.
@@ -304,7 +334,11 @@ fn colorize_f32_plane_rgba_and_png_special_values_and_rescale_modes() {
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert!(WasmEngine::colorize_f32_plane_png(&plane, 2, 2, 0.0, 100.0, None).is_err());
     assert!(WasmEngine::colorize_f32_plane_rgba(&plane, 0.0, 100.0, Some("nope")).is_err());
-    assert!(WasmEngine::colorize_f32_plane_rgba(&[], 0.0, 100.0, None).unwrap().is_empty());
+    assert!(
+        WasmEngine::colorize_f32_plane_rgba(&[], 0.0, 100.0, None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -328,10 +362,9 @@ fn set_block_cache_bytes_resizes_in_place_without_wiping_tables() {
     #[cfg(feature = "zarr")]
     {
         // Populate Zarr decoded chunk cache and shard index cache above the 1 MiB target.
-        let big = Arc::new(cogzilla_tiler::zarr::ValidatedChunkEntry::unvalidated(vec![
-            42u8;
-            768 * 1024
-        ]));
+        let big = Arc::new(cogzilla_tiler::zarr::ValidatedChunkEntry::unvalidated(
+            vec![42u8; 768 * 1024],
+        ));
         engine
             .ctx
             .zarr_caches
@@ -372,7 +405,10 @@ fn local_alias_generation_stays_monotonic_and_bounded_across_clears_1686() {
     engine.clear_caches();
     engine.with_tables(|t| assert!(t.local_aliases.is_empty()));
     let a2 = engine.bump_local_alias("local://a.tif");
-    assert_ne!(a1, a2, "generation must stay monotonic across clear_caches()");
+    assert_ne!(
+        a1, a2,
+        "generation must stay monotonic across clear_caches()"
+    );
 }
 
 #[test]
@@ -382,7 +418,11 @@ fn cache_stats_includes_decoded_block_cache_hits_and_misses() {
     assert_eq!(engine.cache_stats().cache_misses, 0);
 
     engine.ctx.block_cache.hits.fetch_add(7, Ordering::Relaxed);
-    engine.ctx.block_cache.misses.fetch_add(3, Ordering::Relaxed);
+    engine
+        .ctx
+        .block_cache
+        .misses
+        .fetch_add(3, Ordering::Relaxed);
 
     let stats = engine.cache_stats();
     assert_eq!(stats.cache_hits, 7);
@@ -435,7 +475,11 @@ fn custom_colormap_parsing_normalization_and_style_rejection() {
 
     assert!(parse_custom_colormap(None, false).unwrap().is_none());
     assert!(parse_custom_colormap(Some(""), false).unwrap().is_none());
-    assert!(parse_custom_colormap(Some("   \n\t "), false).unwrap().is_none());
+    assert!(
+        parse_custom_colormap(Some("   \n\t "), false)
+            .unwrap()
+            .is_none()
+    );
 
     let invalid = parse_custom_colormap(Some("not json"), false).unwrap_err();
     assert_eq!(invalid.code, WasmError::BAD_REQUEST);
@@ -468,8 +512,7 @@ fn custom_colormap_parsing_normalization_and_style_rejection() {
         WasmError::BAD_REQUEST
     );
 
-    let sar_rgb_opts: RenderOptions =
-        serde_json::from_str(r#"{"expression":"sar_rgb"}"#).unwrap();
+    let sar_rgb_opts: RenderOptions = serde_json::from_str(r#"{"expression":"sar_rgb"}"#).unwrap();
     let mut sar_rgb_plan = build_render_plan(&sar_rgb_opts, 2, 1).unwrap();
     assert_eq!(
         attach_custom_colormap(&mut sar_rgb_plan, Some(&discrete))
@@ -514,10 +557,8 @@ fn compile_render_and_zarr_options_validate_upfront_and_cache_custom_colormap() 
     }
 
     // Valid custom_colormap is pre-parsed and cached in the compiled handle.
-    let valid_opts: RenderOptions = serde_json::from_str(
-        r#"{"bidx":1,"custom_colormap":"{\"1\":[255,0,0,255]}"}"#,
-    )
-    .unwrap();
+    let valid_opts: RenderOptions =
+        serde_json::from_str(r#"{"bidx":1,"custom_colormap":"{\"1\":[255,0,0,255]}"}"#).unwrap();
     let h = engine.compile_render_options(valid_opts).unwrap();
     engine.with_tables(|t| {
         let entry = t.compiled_render_opts.get(&h).expect("compiled handle");
@@ -529,7 +570,10 @@ fn compile_render_and_zarr_options_validate_upfront_and_cache_custom_colormap() 
         serde_json::from_str(r#"{"bidx":[1,2,3],"custom_colormap":"   "}"#).unwrap();
     let hb = engine.compile_render_options(blank_opts).unwrap();
     engine.with_tables(|t| {
-        let entry = t.compiled_render_opts.get(&hb).expect("compiled blank handle");
+        let entry = t
+            .compiled_render_opts
+            .get(&hb)
+            .expect("compiled blank handle");
         assert!(entry.custom_colormap.is_none());
     });
 
@@ -562,7 +606,12 @@ fn embedded_palette_forces_nearest_by_default_and_skips_raw_f32() {
     // Default single-band PNG: applies palette and forces Nearest.
     let default_opts = RenderOptions::default();
     let mut plan = build_render_plan(&default_opts, 1, 1).unwrap();
-    apply_embedded_palette_if_applicable(&mut plan, &default_opts, OutputFormat::Png, Some(&palette));
+    apply_embedded_palette_if_applicable(
+        &mut plan,
+        &default_opts,
+        OutputFormat::Png,
+        Some(&palette),
+    );
     assert!(plan.custom_colormap.is_some());
     assert_eq!(plan.resample, ResampleMode::Nearest);
 
@@ -665,10 +714,8 @@ fn compile_options_accepts_raw_json_object_and_array_custom_colormap() {
         assert_eq!(lut.color(2.0, 0.0, 255.0), [0, 0, 0, 0]);
     });
 
-    let arr_opts: RenderOptions = serde_json::from_str(
-        r#"{"bidx":1,"custom_colormap":[[[0,10],[0,255,0,255]]]}"#,
-    )
-    .unwrap();
+    let arr_opts: RenderOptions =
+        serde_json::from_str(r#"{"bidx":1,"custom_colormap":[[[0,10],[0,255,0,255]]]}"#).unwrap();
     let h_arr = engine.compile_render_options(arr_opts).unwrap();
     engine.with_tables(|t| {
         let entry = t.compiled_render_opts.get(&h_arr).unwrap();
@@ -682,10 +729,9 @@ fn compile_options_accepts_raw_json_object_and_array_custom_colormap() {
 
     #[cfg(feature = "zarr")]
     {
-        let z_obj: ZarrRenderOptions = serde_json::from_str(
-            r#"{"variable":"t2m","custom_colormap":{"10":[0,128,255,255]}}"#,
-        )
-        .unwrap();
+        let z_obj: ZarrRenderOptions =
+            serde_json::from_str(r#"{"variable":"t2m","custom_colormap":{"10":[0,128,255,255]}}"#)
+                .unwrap();
         let zh = engine.compile_zarr_options(z_obj).unwrap();
         engine.with_tables(|t| {
             let entry = t.compiled_zarr_opts.get(&zh).unwrap();
@@ -717,7 +763,9 @@ fn compiled_handles_preparse_resample_colormap_and_pixel_selection() {
     });
 
     // Omitted colormap stays None so automatic RGB selection is preserved.
-    let h_default = engine.compile_render_options(RenderOptions::default()).unwrap();
+    let h_default = engine
+        .compile_render_options(RenderOptions::default())
+        .unwrap();
     engine.with_tables(|t| {
         let entry = t.compiled_render_opts.get(&h_default).unwrap();
         assert_eq!(entry.colormap, None);
@@ -899,7 +947,10 @@ async fn register_local_cog_overwrite_evicts_superseded_opened_cog_and_blocks() 
 
     engine.register_local_cog(url.to_string(), remote_cog_fixture(1024, 17));
     assert_eq!(engine.open_cog(url).await.unwrap().width, 1024);
-    assert_eq!(&engine.render_tile_rgba(url, 0, 0, 0, &opts).await.unwrap()[..4], &[17, 17, 17, 255]);
+    assert_eq!(
+        &engine.render_tile_rgba(url, 0, 0, 0, &opts).await.unwrap()[..4],
+        &[17, 17, 17, 255]
+    );
     let first_stats = engine.cache_stats();
     assert_eq!(first_stats.opened_cogs, 1);
 

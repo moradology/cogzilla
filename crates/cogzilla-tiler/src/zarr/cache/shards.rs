@@ -229,16 +229,18 @@ impl ZarrShardIndexCache {
         validator: Option<String>,
     ) {
         let len = bytes.len() as u64;
-        self.inner
-            .put(key, CachedShardIndex::new(bytes, total_size, validator), len);
+        self.inner.put(
+            key,
+            CachedShardIndex::new(bytes, total_size, validator),
+            len,
+        );
     }
 
     pub(crate) fn remove_uri(&self, uri: &str) {
         let with_gen = format!("{uri}\0");
         let with_suffix = format!("{uri}#");
-        self.inner.retain_keys(|k| {
-            k != uri && !k.starts_with(&with_gen) && !k.starts_with(&with_suffix)
-        });
+        self.inner
+            .retain_keys(|k| k != uri && !k.starts_with(&with_gen) && !k.starts_with(&with_suffix));
     }
 
     pub async fn get_or_fetch<F, Fut>(

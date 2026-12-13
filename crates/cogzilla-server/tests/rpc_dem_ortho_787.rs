@@ -18,7 +18,10 @@ use cogzilla_io::CogStore;
 use cogzilla_proj::RpcModel;
 use cogzilla_server::engine::TileEngine;
 use cogzilla_tiff::RpcCoeffs;
-use common::{GeoTiffBuilder, MockHttpRangeServer, TempDir, decode_npy_f32, get, get_ok_json, post_json, test_engine};
+use common::{
+    GeoTiffBuilder, MockHttpRangeServer, TempDir, decode_npy_f32, get, get_ok_json, post_json,
+    test_engine,
+};
 use hyper::StatusCode;
 use serde_json::json;
 
@@ -212,14 +215,22 @@ fn write_f32_tiled_cog(
             for py in 0..tile_h {
                 for px in 0..tile_w {
                     let (gx, gy) = (tx * tile_w + px, ty * tile_h + py);
-                    let v = if gx < width && gy < height { pixel_val(gx, gy) } else { f32::NAN };
+                    let v = if gx < width && gy < height {
+                        pixel_val(gx, gy)
+                    } else {
+                        f32::NAN
+                    };
                     tile.extend_from_slice(&v.to_le_bytes());
                 }
             }
             tiles.push(tile);
         }
     }
-    let mut b = GeoTiffBuilder::new(width, height).bps(32).sample_format(3).tiled(tile_w, tile_h).tiles_bytes(tiles);
+    let mut b = GeoTiffBuilder::new(width, height)
+        .bps(32)
+        .sample_format(3)
+        .tiled(tile_w, tile_h)
+        .tiles_bytes(tiles);
     if let Some([lon, lat, sx, sy]) = geo_4326 {
         b = b.geo_4326_xy(lon, lat, sx, sy);
     }
@@ -250,19 +261,41 @@ async fn rpc_tag_50844_cog_endpoints_constant_height_and_accuracy() {
 
     // 1. /cog/info, /cog/info.geojson, /cog/bounds, /cog/validate
     let info = get_ok_json(&engine, &format!("/cog/info?url={u}")).await;
-    assert_eq!(info["crs"], json!("http://www.opengis.net/def/crs/EPSG/0/4326"));
-    let b0: Vec<f64> = info["bounds"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert_eq!(
+        info["crs"],
+        json!("http://www.opengis.net/def/crs/EPSG/0/4326")
+    );
+    let b0: Vec<f64> = info["bounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
     assert_eq!(b0.len(), 4);
     assert!(info["minzoom"].as_u64().unwrap() <= info["maxzoom"].as_u64().unwrap());
 
     // Changing ?rpc_height=500 shifts bounds West because samp = ... + 0.4 * h_norm!
     let info_hi = get_ok_json(&engine, &format!("/cog/info?url={u}&rpc_height=500")).await;
-    let b_hi: Vec<f64> = info_hi["bounds"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
-    assert!((b_hi[0] - b0[0]).abs() > 0.01, "rpc_height parallax must shift bounds: default={b0:?}, h500={b_hi:?}");
+    let b_hi: Vec<f64> = info_hi["bounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    assert!(
+        (b_hi[0] - b0[0]).abs() > 0.01,
+        "rpc_height parallax must shift bounds: default={b0:?}, h500={b_hi:?}"
+    );
 
     let igj = get_ok_json(&engine, &format!("/cog/info.geojson?url={u}")).await;
-    assert_eq!((&igj["type"], &igj["geometry"]["type"]), (&json!("Feature"), &json!("Polygon")));
-    assert_eq!(get_ok_json(&engine, &format!("/cog/bounds?url={u}")).await["bounds"], info["bounds"]);
+    assert_eq!(
+        (&igj["type"], &igj["geometry"]["type"]),
+        (&json!("Feature"), &json!("Polygon"))
+    );
+    assert_eq!(
+        get_ok_json(&engine, &format!("/cog/bounds?url={u}")).await["bounds"],
+        info["bounds"]
+    );
 
     let val = get_ok_json(&engine, &format!("/cog/validate?url={u}")).await;
     assert_eq!(val["COG"], json!(true), "validate={val}");
@@ -272,19 +305,41 @@ async fn rpc_tag_50844_cog_endpoints_constant_height_and_accuracy() {
     // 2. /cog/point (nearest-neighbor) & POST /cog/points (bilinear) exact comparison against RPC00B forward
     let model = RpcModel::new(rpc.clone()).unwrap();
     let (lon, lat) = (-122.255, 37.752);
-    let v0 = get_ok_json(&engine, &format!("/cog/point/{lon},{lat}?url={u}")).await["values"][0].as_f64().unwrap();
+    let v0 = get_ok_json(&engine, &format!("/cog/point/{lon},{lat}?url={u}")).await["values"][0]
+        .as_f64()
+        .unwrap();
     let (u_exp, v_exp) = model.forward_to_ifd_uv(lon, lat, 100.0, 1.0, 1.0);
     let expected0_nearest = (u_exp + 0.5).floor() * 100.0 + (v_exp + 0.5).floor();
-    assert!((v0 - expected0_nearest).abs() < 1e-3, "got {v0}, expected {expected0_nearest}");
+    assert!(
+        (v0 - expected0_nearest).abs() < 1e-3,
+        "got {v0}, expected {expected0_nearest}"
+    );
 
-    let v500 = get_ok_json(&engine, &format!("/cog/point/{lon},{lat}?url={u}&rpc_height=500")).await["values"][0].as_f64().unwrap();
+    let v500 = get_ok_json(
+        &engine,
+        &format!("/cog/point/{lon},{lat}?url={u}&rpc_height=500"),
+    )
+    .await["values"][0]
+        .as_f64()
+        .unwrap();
     let (u_500, v_500) = model.forward_to_ifd_uv(lon, lat, 500.0, 1.0, 1.0);
     let expected500_nearest = (u_500 + 0.5).floor() * 100.0 + (v_500 + 0.5).floor();
-    assert!((v500 - expected500_nearest).abs() < 1e-3, "got {v500}, expected {expected500_nearest}");
-    assert!((v500 - v0).abs() > 1000.0, "expected strong parallax shift between h=100 and h=500");
+    assert!(
+        (v500 - expected500_nearest).abs() < 1e-3,
+        "got {v500}, expected {expected500_nearest}"
+    );
+    assert!(
+        (v500 - v0).abs() > 1000.0,
+        "expected strong parallax shift between h=100 and h=500"
+    );
 
     // Batch POST /cog/points supports bilinear resampling (< 0.05 px)
-    let (st, pts_bi) = post_json(&engine, &format!("/cog/points?url={u}&rpc_height=500&resampling=bilinear"), &json!({ "coordinates": [[lon, lat]] })).await;
+    let (st, pts_bi) = post_json(
+        &engine,
+        &format!("/cog/points?url={u}&rpc_height=500&resampling=bilinear"),
+        &json!({ "coordinates": [[lon, lat]] }),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "pts_bi={pts_bi}");
     assert!((pts_bi["values"][0][0].as_f64().unwrap() - (u_500 * 100.0 + v_500)).abs() < 0.05);
 
@@ -309,19 +364,46 @@ async fn rpc_tag_50844_cog_endpoints_constant_height_and_accuracy() {
         }
     }
     assert!(checked > 4000, "too few interior pixels checked: {checked}");
-    assert!(max_px_err < 0.05, "max pixel error {max_px_err:.5} px (must be < 0.05 px)");
+    assert!(
+        max_px_err < 0.05,
+        "max pixel error {max_px_err:.5} px (must be < 0.05 px)"
+    );
 
     // 4. /cog/tiles (WebMercatorQuad + WorldCRS84Quad + out-of-bounds 404), /cog/statistics
-    let r_crs84 = get(&engine, &format!("/cog/tiles/WorldCRS84Quad/11/657/594.png?url={u}&rescale=0,13000")).await;
-    assert_eq!((r_crs84.status, r_crs84.content_type()), (StatusCode::OK, Some("image/png")));
+    let r_crs84 = get(
+        &engine,
+        &format!("/cog/tiles/WorldCRS84Quad/11/657/594.png?url={u}&rescale=0,13000"),
+    )
+    .await;
+    assert_eq!(
+        (r_crs84.status, r_crs84.content_type()),
+        (StatusCode::OK, Some("image/png"))
+    );
     assert!(!r_crs84.body.is_empty());
 
-    let r_wm = get(&engine, &format!("/cog/tiles/WebMercatorQuad/12/657/1583.png?url={u}&rescale=0,13000")).await;
+    let r_wm = get(
+        &engine,
+        &format!("/cog/tiles/WebMercatorQuad/12/657/1583.png?url={u}&rescale=0,13000"),
+    )
+    .await;
     assert_eq!(r_wm.status, StatusCode::OK);
     assert!(!r_wm.body.is_empty());
 
-    assert_eq!(get(&engine, &format!("/cog/tiles/WebMercatorQuad/12/2000/1583.png?url={u}")).await.status, StatusCode::NOT_FOUND);
-    assert!(get_ok_json(&engine, &format!("/cog/statistics?url={u}")).await["b1"]["max"].as_f64().unwrap() > 10000.0);
+    assert_eq!(
+        get(
+            &engine,
+            &format!("/cog/tiles/WebMercatorQuad/12/2000/1583.png?url={u}")
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        get_ok_json(&engine, &format!("/cog/statistics?url={u}")).await["b1"]["max"]
+            .as_f64()
+            .unwrap()
+            > 10000.0
+    );
 }
 
 #[tokio::test]
@@ -338,7 +420,12 @@ async fn gdal_metadata_domain_rpc_and_pixel_is_area_tag_42112() {
 
     let _ = get_ok_json(&engine, &format!("/cog/info?url={u}")).await;
     let (lon, lat) = (-122.24, 37.76);
-    let (st, pt) = post_json(&engine, &format!("/cog/points?url={u}&resampling=bilinear"), &json!({ "coordinates": [[lon, lat]] })).await;
+    let (st, pt) = post_json(
+        &engine,
+        &format!("/cog/points?url={u}&resampling=bilinear"),
+        &json!({ "coordinates": [[lon, lat]] }),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let (eu, ev) = model.forward_to_ifd_uv(lon, lat, 100.0, 1.0, 1.0);
     assert!((pt["values"][0][0].as_f64().unwrap() - (eu * 100.0 + ev)).abs() < 0.05);
@@ -359,9 +446,20 @@ async fn live_dem_assisted_ortho_slope_and_steep_relief_subdivision() {
         let base = 200.0 + ((lon - (-122.30)) / 0.10) * 150.0 + ((lat - 37.70) / 0.10) * 100.0;
         (base + if lon >= -122.25 { 600.0 } else { 0.0 }) as f32
     };
-    write_f32_tiled_cog(&dem_path, dem_w, dem_h, Some([ox, oy, px_w, px_h]), None, None, |col, row| {
-        dem_fn(ox + (col as f64 + 0.5) * px_w, oy - (row as f64 + 0.5) * px_h)
-    });
+    write_f32_tiled_cog(
+        &dem_path,
+        dem_w,
+        dem_h,
+        Some([ox, oy, px_w, px_h]),
+        None,
+        None,
+        |col, row| {
+            dem_fn(
+                ox + (col as f64 + 0.5) * px_w,
+                oy - (row as f64 + 0.5) * px_h,
+            )
+        },
+    );
 
     let engine = test_engine();
     let (u_rpc, u_dem) = (rpc_path.to_string_lossy(), dem_path.to_string_lossy());
@@ -384,25 +482,48 @@ async fn live_dem_assisted_ortho_slope_and_steep_relief_subdivision() {
         let py = bbox[3] - (row as f64 + 0.5) * dy;
         for col in 6..122 {
             let px = bbox[0] + (col as f64 + 0.5) * dx;
-            if (px - (-122.25)).abs() < px_w * 2.0 { continue; }
+            if (px - (-122.25)).abs() < px_w * 2.0 {
+                continue;
+            }
             let h = dem_fn(px, py) as f64 + offset;
             let (eu, ev) = model.forward_to_ifd_uv(px, py, h, 1.0, 1.0);
             if eu > 2.0 && eu < 125.0 && ev > 2.0 && ev < 125.0 {
                 let got = arr_dem[row * 128 + col] as f64;
                 max_px_err = max_px_err.max((got - (eu * 100.0 + ev)).abs() / 100.0);
-                max_const_diff = max_const_diff.max((got - arr_const[row * 128 + col] as f64).abs());
+                max_const_diff =
+                    max_const_diff.max((got - arr_const[row * 128 + col] as f64).abs());
                 checked += 1;
             }
         }
     }
-    assert!(checked > 3000 && max_px_err < 0.05 && max_const_diff > 1000.0, "checked={checked} max_px_err={max_px_err:.5} diff={max_const_diff}");
+    assert!(
+        checked > 3000 && max_px_err < 0.05 && max_const_diff > 1000.0,
+        "checked={checked} max_px_err={max_px_err:.5} diff={max_const_diff}"
+    );
 
     let (test_lon, test_lat) = (-122.24, 37.76);
     let pt_dem = get_ok_json(&engine, &format!("/cog/point/{test_lon},{test_lat}?url={u_rpc}&dem_url={u_dem}&rpc_height_offset={offset}")).await;
-    let (pu, pv) = model.forward_to_ifd_uv(test_lon, test_lat, dem_fn(test_lon, test_lat) as f64 + offset, 1.0, 1.0);
-    assert!((pt_dem["values"][0].as_f64().unwrap() - ((pu + 0.5).floor() * 100.0 + (pv + 0.5).floor())).abs() < 1e-3);
+    let (pu, pv) = model.forward_to_ifd_uv(
+        test_lon,
+        test_lat,
+        dem_fn(test_lon, test_lat) as f64 + offset,
+        1.0,
+        1.0,
+    );
+    assert!(
+        (pt_dem["values"][0].as_f64().unwrap() - ((pu + 0.5).floor() * 100.0 + (pv + 0.5).floor()))
+            .abs()
+            < 1e-3
+    );
 
-    let (st, pts_dem) = post_json(&engine, &format!("/cog/points?url={u_rpc}&dem_url={u_dem}&rpc_height_offset={offset}&resampling=bilinear"), &json!({ "coordinates": [[-122.24, 37.76], [-122.27, 37.74]] })).await;
+    let (st, pts_dem) = post_json(
+        &engine,
+        &format!(
+            "/cog/points?url={u_rpc}&dem_url={u_dem}&rpc_height_offset={offset}&resampling=bilinear"
+        ),
+        &json!({ "coordinates": [[-122.24, 37.76], [-122.27, 37.74]] }),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "pts_dem={pts_dem}");
     assert!((pts_dem["values"][0][0].as_f64().unwrap() - (pu * 100.0 + pv)).abs() < 0.05);
 }
@@ -412,7 +533,15 @@ async fn dual_georef_prefers_geotransform_unless_rpc_true() {
     let dir = TempDir::new("787_dual_georef");
     let arr92 = rpc_to_92_doubles(&sample_oblique_rpc(false));
     let path = dir.join("dual.tif");
-    write_f32_tiled_cog(&path, 128, 128, Some([10.0, 21.0, 1.0 / 128.0, 1.0 / 128.0]), None, Some(&arr92), pattern_at);
+    write_f32_tiled_cog(
+        &path,
+        128,
+        128,
+        Some([10.0, 21.0, 1.0 / 128.0, 1.0 / 128.0]),
+        None,
+        Some(&arr92),
+        pattern_at,
+    );
 
     let engine = test_engine();
     let u = path.to_string_lossy();
@@ -420,7 +549,11 @@ async fn dual_georef_prefers_geotransform_unless_rpc_true() {
     assert!((b_def["bounds"][0].as_f64().unwrap() - 10.0).abs() < 0.01);
     let b_rpc = get_ok_json(&engine, &format!("/cog/bounds?url={u}&rpc=true")).await;
     assert!(b_rpc["bounds"][0].as_f64().unwrap() < -122.0);
-    let _ = get_ok_json(&engine, &format!("/cog/point/-122.25,37.75?url={u}&rpc=true&resampling=bilinear")).await;
+    let _ = get_ok_json(
+        &engine,
+        &format!("/cog/point/-122.25,37.75?url={u}&rpc=true&resampling=bilinear"),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -432,7 +565,15 @@ async fn stac_rpc_properties_and_rpb_sidecar_with_dem_ortho() {
     std::fs::write(dir.join("red.rpb"), format_rpb_rpc00a(&rpc)).unwrap();
 
     let dem_path = dir.join("dem.tif");
-    write_f32_tiled_cog(&dem_path, 64, 64, Some([-122.35, 37.85, 0.20 / 64.0, 0.20 / 64.0]), None, None, |_, _| 250.0);
+    write_f32_tiled_cog(
+        &dem_path,
+        64,
+        64,
+        Some([-122.35, 37.85, 0.20 / 64.0, 0.20 / 64.0]),
+        None,
+        None,
+        |_, _| 250.0,
+    );
 
     let item_json_rpc = dir.join("item_json_rpc.json");
     let mut item_val = json!({
@@ -468,8 +609,15 @@ async fn stac_rpc_properties_and_rpb_sidecar_with_dem_ortho() {
     for (label, item_p) in [("stac_props", &item_json_rpc), ("rpb_sidecar", &item_rpb)] {
         let iu = item_p.to_string_lossy();
         let _ = get_ok_json(&engine, &format!("/stac/info?url={iu}&assets=red")).await;
-        let pt = get_ok_json(&engine, &format!("/stac/point/{lon},{lat}?url={iu}&assets=red&dem_url={dem_u}")).await;
-        assert!((pt["values"][0].as_f64().unwrap() - expected).abs() < 1e-3, "{label} point mismatch");
+        let pt = get_ok_json(
+            &engine,
+            &format!("/stac/point/{lon},{lat}?url={iu}&assets=red&dem_url={dem_u}"),
+        )
+        .await;
+        assert!(
+            (pt["values"][0].as_f64().unwrap() - expected).abs() < 1e-3,
+            "{label} point mismatch"
+        );
         let r_tile = get(&engine, &format!("/stac/tiles/WebMercatorQuad/12/657/1583.png?url={iu}&assets=red&dem_url={dem_u}&rescale=0,13000")).await;
         assert_eq!(r_tile.status, StatusCode::OK, "{label} tile failed");
         assert!(!r_tile.body.is_empty());
@@ -480,7 +628,15 @@ async fn stac_rpc_properties_and_rpb_sidecar_with_dem_ortho() {
 async fn degenerate_zero_scale_rpc_returns_400_and_validate_warns() {
     let dir = TempDir::new("787_zero_rpc");
     let bad_path = dir.join("zero_rpc.tif");
-    write_f32_tiled_cog(&bad_path, 32, 32, None, None, Some(&[0.0f64; 92]), pattern_at);
+    write_f32_tiled_cog(
+        &bad_path,
+        32,
+        32,
+        None,
+        None,
+        Some(&[0.0f64; 92]),
+        pattern_at,
+    );
 
     let engine = test_engine();
     let u = bad_path.to_string_lossy();
@@ -488,11 +644,25 @@ async fn degenerate_zero_scale_rpc_returns_400_and_validate_warns() {
     let r_pt = get(&engine, &format!("/cog/point/-122.25,37.75?url={u}")).await;
     assert_eq!(r_pt.status, StatusCode::BAD_REQUEST);
     assert!(String::from_utf8_lossy(&r_pt.body).contains("RPC"));
-    assert_eq!(get(&engine, &format!("/cog/tiles/WebMercatorQuad/10/164/396.png?url={u}")).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        get(
+            &engine,
+            &format!("/cog/tiles/WebMercatorQuad/10/164/396.png?url={u}")
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
 
     let val = get_ok_json(&engine, &format!("/cog/validate?url={u}")).await;
     assert!(val["GEO"]["BoundingBox"].is_null());
-    assert!(val["COG_warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("RPC")));
+    assert!(
+        val["COG_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("RPC"))
+    );
 }
 
 #[tokio::test]
@@ -508,22 +678,49 @@ async fn dem_url_enforces_allowed_url_prefixes_403() {
         write_f32_tiled_cog(&rpc_path, 64, 64, None, None, Some(&arr92), pattern_at);
 
         let blocked_dem = blocked_dir.join("secret_dem.tif");
-        write_f32_tiled_cog(&blocked_dem, 32, 32, Some([-122.35, 37.85, 0.2 / 32.0, 0.2 / 32.0]), None, None, |_, _| 100.0);
+        write_f32_tiled_cog(
+            &blocked_dem,
+            32,
+            32,
+            Some([-122.35, 37.85, 0.2 / 32.0, 0.2 / 32.0]),
+            None,
+            None,
+            |_, _| 100.0,
+        );
 
         let exe = std::env::current_exe().unwrap();
         let out = tokio::task::spawn_blocking(move || {
             std::process::Command::new(exe)
-                .args(["--exact", "dem_url_enforces_allowed_url_prefixes_403", "--nocapture"])
+                .args([
+                    "--exact",
+                    "dem_url_enforces_allowed_url_prefixes_403",
+                    "--nocapture",
+                ])
                 .env("COGZILLA_RPC_DEM_ALLOWLIST_CHILD", "1")
-                .env("COGZILLA_ALLOWED_URL_PREFIXES", allowed_dir.to_string_lossy().as_ref())
-                .env("COGZILLA_TEST_RPC_PATH", rpc_path.to_string_lossy().as_ref())
-                .env("COGZILLA_TEST_BLOCKED_DEM", blocked_dem.to_string_lossy().as_ref())
+                .env(
+                    "COGZILLA_ALLOWED_URL_PREFIXES",
+                    allowed_dir.to_string_lossy().as_ref(),
+                )
+                .env(
+                    "COGZILLA_TEST_RPC_PATH",
+                    rpc_path.to_string_lossy().as_ref(),
+                )
+                .env(
+                    "COGZILLA_TEST_BLOCKED_DEM",
+                    blocked_dem.to_string_lossy().as_ref(),
+                )
                 .output()
-        }).await.unwrap().unwrap();
+        })
+        .await
+        .unwrap()
+        .unwrap();
 
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "allowlist child failed:\n{stdout}\n{stderr}");
+        assert!(
+            out.status.success(),
+            "allowlist child failed:\n{stdout}\n{stderr}"
+        );
         assert!(
             stdout.contains("1 passed; 0 failed"),
             "allowlist child did not run exactly 1 passing test (was the test renamed?):\n{stdout}\n{stderr}"
@@ -535,8 +732,26 @@ async fn dem_url_enforces_allowed_url_prefixes_403() {
     let rpc_u = std::env::var("COGZILLA_TEST_RPC_PATH").unwrap();
     let blocked_u = std::env::var("COGZILLA_TEST_BLOCKED_DEM").unwrap();
     for bad_dem in [blocked_u.as_str(), "http://169.254.169.254/latest/dem.tif"] {
-        assert_eq!(get(&engine, &format!("/cog/point/-122.25,37.75?url={rpc_u}&dem_url={bad_dem}")).await.status, StatusCode::FORBIDDEN);
-        assert_eq!(get(&engine, &format!("/cog/tiles/WebMercatorQuad/12/657/1583.png?url={rpc_u}&dem_url={bad_dem}")).await.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            get(
+                &engine,
+                &format!("/cog/point/-122.25,37.75?url={rpc_u}&dem_url={bad_dem}")
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            get(
+                &engine,
+                &format!(
+                    "/cog/tiles/WebMercatorQuad/12/657/1583.png?url={rpc_u}&dem_url={bad_dem}"
+                )
+            )
+            .await
+            .status,
+            StatusCode::FORBIDDEN
+        );
     }
 }
 
@@ -556,7 +771,10 @@ async fn cog_and_mosaic_tiles_with_local_dem_url_invalidate_tile_cache_on_replac
     write_f32_tiled_cog(&dem_path, 64, 64, dem_geo, None, None, |_, _| 10.0);
 
     let store = Arc::new(CogStore::new(16 * 1024 * 1024));
-    let engine = Arc::new(TileEngine::with_store_and_tile_cache(store, 4 * 1024 * 1024));
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        store,
+        4 * 1024 * 1024,
+    ));
     let (u_rpc, u_dem) = (rpc_path.to_string_lossy(), dem_path.to_string_lossy());
 
     // 1. /cog/tiles with TileCache enabled: warm hit, then replace local DEM in place -> immediate bust.
@@ -565,7 +783,10 @@ async fn cog_and_mosaic_tiles_with_local_dem_url_invalidate_tile_cache_on_replac
     );
     let r1 = get(&engine, &cog_tile_url).await;
     assert_eq!(r1.status, StatusCode::OK);
-    let etag1 = r1.etag().expect("cached /cog/tiles response must have ETag").to_string();
+    let etag1 = r1
+        .etag()
+        .expect("cached /cog/tiles response must have ETag")
+        .to_string();
 
     let hits_before = engine.tile_cache.hits.load(Ordering::Relaxed);
     let r1_warm = get(&engine, &cog_tile_url).await;
@@ -584,9 +805,18 @@ async fn cog_and_mosaic_tiles_with_local_dem_url_invalidate_tile_cache_on_replac
 
     let r2 = get(&engine, &cog_tile_url).await;
     assert_eq!(r2.status, StatusCode::OK);
-    let etag2 = r2.etag().expect("updated /cog/tiles response must have ETag").to_string();
-    assert_ne!(r2.body, r1.body, "/cog/tiles must re-render after local DEM replacement");
-    assert_ne!(etag2, etag1, "/cog/tiles must return a new ETag after local DEM replacement");
+    let etag2 = r2
+        .etag()
+        .expect("updated /cog/tiles response must have ETag")
+        .to_string();
+    assert_ne!(
+        r2.body, r1.body,
+        "/cog/tiles must re-render after local DEM replacement"
+    );
+    assert_ne!(
+        etag2, etag1,
+        "/cog/tiles must return a new ETag after local DEM replacement"
+    );
 
     // 2. /stac/tiles with TileCache enabled: warm hit, then replace local DEM in place -> immediate bust.
     let item_path = dir.join("item.json");
@@ -615,7 +845,10 @@ async fn cog_and_mosaic_tiles_with_local_dem_url_invalidate_tile_cache_on_replac
     );
     let s1 = get(&engine, &stac_tile_url).await;
     assert_eq!(s1.status, StatusCode::OK);
-    let s_etag1 = s1.etag().expect("cached /stac/tiles response must have ETag").to_string();
+    let s_etag1 = s1
+        .etag()
+        .expect("cached /stac/tiles response must have ETag")
+        .to_string();
 
     let stac_hits_before = engine.tile_cache.hits.load(Ordering::Relaxed);
     let s1_warm = get(&engine, &stac_tile_url).await;
@@ -633,9 +866,18 @@ async fn cog_and_mosaic_tiles_with_local_dem_url_invalidate_tile_cache_on_replac
 
     let s2 = get(&engine, &stac_tile_url).await;
     assert_eq!(s2.status, StatusCode::OK);
-    let s_etag2 = s2.etag().expect("updated /stac/tiles response must have ETag").to_string();
-    assert_ne!(s2.body, s1.body, "/stac/tiles must re-render after local DEM replacement");
-    assert_ne!(s_etag2, s_etag1, "/stac/tiles must return a new ETag after local DEM replacement");
+    let s_etag2 = s2
+        .etag()
+        .expect("updated /stac/tiles response must have ETag")
+        .to_string();
+    assert_ne!(
+        s2.body, s1.body,
+        "/stac/tiles must re-render after local DEM replacement"
+    );
+    assert_ne!(
+        s_etag2, s_etag1,
+        "/stac/tiles must return a new ETag after local DEM replacement"
+    );
 
     // 3. /mosaicjson/tiles with TileCache enabled: shared freshness helper invalidates cache on DEM replace.
     let mj_path = dir.join("mosaic.json");
@@ -725,7 +967,10 @@ async fn cog_tiles_with_http_dem_url_revalidates_after_ttl_and_busts_tile_cache_
     let r1 = get(&engine, &tile_url).await;
     let t_after_r1 = Instant::now();
     assert_eq!(r1.status, StatusCode::OK);
-    let etag1 = r1.etag().expect("cached /cog/tiles response must have ETag").to_string();
+    let etag1 = r1
+        .etag()
+        .expect("cached /cog/tiles response must have ETag")
+        .to_string();
 
     // Within TTL, tile cache serves the warm entry without hitting the DEM origin.
     let reqs_before_warm = mock.stats.requests.load(Ordering::SeqCst);
@@ -744,13 +989,22 @@ async fn cog_tiles_with_http_dem_url_revalidates_after_ttl_and_busts_tile_cache_
 
     let r2 = get(&engine, &tile_url).await;
     assert_eq!(r2.status, StatusCode::OK);
-    let etag2 = r2.etag().expect("revalidated /cog/tiles response must have ETag").to_string();
+    let etag2 = r2
+        .etag()
+        .expect("revalidated /cog/tiles response must have ETag")
+        .to_string();
     assert!(
         mock.stats.requests.load(Ordering::SeqCst) > reqs_before_warm,
         "after TTL expiry, /cog/tiles must revalidate the HTTP DEM origin"
     );
-    assert_ne!(r2.body, r1.body, "/cog/tiles must re-render after HTTP DEM ETag changes");
-    assert_ne!(etag2, etag1, "/cog/tiles must return a new ETag after HTTP DEM ETag changes");
+    assert_ne!(
+        r2.body, r1.body,
+        "/cog/tiles must re-render after HTTP DEM ETag changes"
+    );
+    assert_ne!(
+        etag2, etag1,
+        "/cog/tiles must return a new ETag after HTTP DEM ETag changes"
+    );
 
     mock.abort();
 }

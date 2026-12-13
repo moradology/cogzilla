@@ -133,7 +133,11 @@ impl InitWorker {
             value: OnceLock::new(),
             worker: Some(self),
         });
-        let mut fill = Fill { cell: Some(Arc::clone(&cell)), value: None, ran: false };
+        let mut fill = Fill {
+            cell: Some(Arc::clone(&cell)),
+            value: None,
+            ran: false,
+        };
         self.submit(Box::new(move || {
             if !fill.abandoned() {
                 fill.ran = true;
@@ -230,7 +234,10 @@ pub struct InitSlot<T>(Arc<SlotCell<T>>);
 
 impl<T> InitSlot<T> {
     fn resolved(value: Option<T>) -> Self {
-        Self(Arc::new(SlotCell { value: OnceLock::from(value), worker: None }))
+        Self(Arc::new(SlotCell {
+            value: OnceLock::from(value),
+            worker: None,
+        }))
     }
 
     /// A slot that will never be filled.

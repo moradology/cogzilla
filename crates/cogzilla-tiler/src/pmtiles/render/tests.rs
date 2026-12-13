@@ -3,9 +3,9 @@ use std::sync::atomic::AtomicUsize;
 
 use crate::encode::encode_rgba_output;
 
-use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::{ColormapName};
 use crate::ExprProgram;
+use cogzilla_io::MemoryByteStore;
+use cogzilla_kernel::ColormapName;
 use cogzilla_pmtiles::{Compression, PmTilesBuilder, TileType};
 use cogzilla_raster::DemAlgorithm;
 
@@ -223,7 +223,10 @@ async fn assemble_grid_neighbor_fetch_clamping_filtering_and_error_propagation()
     assert_eq!(grid3.grid_h, 3);
     assert_eq!(grid3.gx_center, 1);
     assert_eq!(grid3.gy_center, 1);
-    assert!(grid3.items[0].is_none(), "mismatched neighbor (0,0) filtered out");
+    assert!(
+        grid3.items[0].is_none(),
+        "mismatched neighbor (0,0) filtered out"
+    );
     assert_eq!(grid3.items[4].as_deref(), Some(&(1, 1, 256)));
     assert_eq!(grid3.items[8].as_deref(), Some(&(2, 2, 256)));
 
@@ -279,11 +282,8 @@ async fn assemble_grid_neighbor_fetch_clamping_filtering_and_error_propagation()
 async fn render_decoded_missing_encoding_and_tile_holes_increment_metrics() {
     // Archive has only z=0 tile so z=2/1/1 is a hole.
     let dummy = encode_solid_rgba_png(4, [0, 0, 0, 255]);
-    let (pmtiles, archive) = open_memory_archive(
-        "mem://pmtiles_render_holes.pmtiles",
-        vec![(0, 0, 0, dummy)],
-    )
-    .await;
+    let (pmtiles, archive) =
+        open_memory_archive("mem://pmtiles_render_holes.pmtiles", vec![(0, 0, 0, dummy)]).await;
     let stats = EngineStats::default();
     let sem = tokio::sync::Semaphore::new(4);
 
@@ -310,17 +310,12 @@ async fn render_decoded_missing_encoding_and_tile_holes_increment_metrics() {
 
     // 3. Raster tile hole -> NoContent + tile_holes incremented
     let p_raster = base_params();
-    let err_r = render_pmtiles_decoded(
-        &pmtiles,
-        None,
-        &stats,
-        &sem,
-        &archive,
-        &p_raster,
-        |_, _| unreachable!("plan should not be called on hole"),
-    )
-    .await
-    .unwrap_err();
+    let err_r =
+        render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p_raster, |_, _| {
+            unreachable!("plan should not be called on hole")
+        })
+        .await
+        .unwrap_err();
     assert!(matches!(err_r, TilerError::Empty));
     assert_eq!(pmtiles.metrics.tile_holes.load(Ordering::Relaxed), 2);
 }
@@ -381,35 +376,33 @@ async fn render_decoded_terrain_fast_256_and_general_fallback_paths() {
     p_gen.algorithm = Some("slope");
     let math_prog = ExprProgram::compile("b1 * 2.0").expect("compile math");
 
-    let gen_out = render_pmtiles_decoded(
-        &pmtiles,
-        None,
-        &stats,
-        &sem,
-        &archive,
-        &p_gen,
-        |_, _| {
-            Ok((
-                RenderStyle::Dem {
-                    band_1based: 1,
-                    algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
-                    rescale: (0.0, 90.0),
-                    colormap: ColormapName::Grayscale,
-                    math: Some(math_prog),
-                },
-                OutputFormat::RawF32,
-            ))
-        },
-    )
+    let gen_out = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p_gen, |_, _| {
+        Ok((
+            RenderStyle::Dem {
+                band_1based: 1,
+                algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
+                rescale: (0.0, 90.0),
+                colormap: ColormapName::Grayscale,
+                math: Some(math_prog),
+            },
+            OutputFormat::RawF32,
+        ))
+    })
     .await
     .expect("general terrain DEM render");
     assert_eq!(gen_out.out_dim, 32);
     assert_eq!(gen_out.raw_bytes.len(), 32 * 32 * 4);
     // Constant elevation (500 * 2 = 1000) has 0 slope in interior pixels.
     let center_idx = (16 * 32 + 16) * 4;
-    let center_slope =
-        f32::from_le_bytes(gen_out.raw_bytes[center_idx..center_idx + 4].try_into().unwrap());
-    assert!(center_slope.abs() < 1e-3, "expected ~0 slope, got {center_slope}");
+    let center_slope = f32::from_le_bytes(
+        gen_out.raw_bytes[center_idx..center_idx + 4]
+            .try_into()
+            .unwrap(),
+    );
+    assert!(
+        center_slope.abs() < 1e-3,
+        "expected ~0 slope, got {center_slope}"
+    );
 }
 
 #[tokio::test]
@@ -468,22 +461,14 @@ async fn render_decoded_raster_fast_256_post_rgba_and_general_fallback() {
     p_gen.has_explicit_ts = true;
     p_gen.requested_tile_size = 16;
 
-    let gen_out = render_pmtiles_decoded(
-        &pmtiles,
-        None,
-        &stats,
-        &sem,
-        &archive,
-        &p_gen,
-        |_, _| {
-            Ok((
-                RenderStyle::MultiBand {
-                    bands_1based: vec![1, 3],
-                },
-                OutputFormat::RawF32,
-            ))
-        },
-    )
+    let gen_out = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p_gen, |_, _| {
+        Ok((
+            RenderStyle::MultiBand {
+                bands_1based: vec![1, 3],
+            },
+            OutputFormat::RawF32,
+        ))
+    })
     .await
     .expect("general raster multiband");
     assert_eq!(gen_out.out_dim, 16);
@@ -559,15 +544,30 @@ async fn render_decoded_alpha_ignores_data_nodata_override_and_missing_neighbor_
     assert_eq!(&out.raw_bytes[0..4], &[100, 150, 200, 128]);
     assert_eq!(pmtiles.metrics.tile_holes.load(Ordering::Relaxed), 0);
 
-    let raw_f32 = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &base_params(), |_, _| {
-        Ok((rgb_req(), OutputFormat::RawF32))
-    })
+    let raw_f32 = render_pmtiles_decoded(
+        &pmtiles,
+        None,
+        &stats,
+        &sem,
+        &archive,
+        &base_params(),
+        |_, _| Ok((rgb_req(), OutputFormat::RawF32)),
+    )
     .await
     .unwrap();
     let n_px = 256 * 256;
     assert_eq!(raw_f32.raw_bytes.len(), 3 * n_px * 4);
-    let plane_at = |band: usize| f32::from_le_bytes(raw_f32.raw_bytes[band * n_px * 4..band * n_px * 4 + 4].try_into().unwrap());
-    assert_eq!((plane_at(0), plane_at(1), plane_at(2)), (100.0, 150.0, 200.0));
+    let plane_at = |band: usize| {
+        f32::from_le_bytes(
+            raw_f32.raw_bytes[band * n_px * 4..band * n_px * 4 + 4]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        (plane_at(0), plane_at(1), plane_at(2)),
+        (100.0, 150.0, 200.0)
+    );
 
     // 2. Buffered general (out_dim=260): missing neighbors are transparent holes, not center tile_holes.
     p.buffer = 2.0;
@@ -576,7 +576,13 @@ async fn render_decoded_alpha_ignores_data_nodata_override_and_missing_neighbor_
     })
     .await
     .unwrap();
-    assert_eq!((out.out_dim, pmtiles.metrics.tile_holes.load(Ordering::Relaxed)), (260, 0));
+    assert_eq!(
+        (
+            out.out_dim,
+            pmtiles.metrics.tile_holes.load(Ordering::Relaxed)
+        ),
+        (260, 0)
+    );
     assert_eq!(out.raw_bytes[3], 0);
     let inner = (10 * 260 + 10) * 4;
     assert_eq!(&out.raw_bytes[inner..inner + 4], &[100, 150, 200, 128]);
@@ -604,24 +610,43 @@ async fn render_decoded_alpha_ignores_data_nodata_override_and_missing_neighbor_
         .collect();
     let (sz, px) = (20 * 20, 5 * 20 + 5);
     assert!(vals[0].is_nan() && vals[3 * sz] == 0.0);
-    assert_eq!((vals[px], vals[sz + px], vals[2 * sz + px], vals[3 * sz + px]), (100.0, 150.0, 200.0, 255.0));
+    assert_eq!(
+        (
+            vals[px],
+            vals[sz + px],
+            vals[2 * sz + px],
+            vals[3 * sz + px]
+        ),
+        (100.0, 150.0, 200.0, 255.0)
+    );
 
     // 4. Band 0 rejected consistently on both fixed-256 and general-17 paths (Single + Rgb).
     let bad_reqs = [
-        RenderStyle::SingleBand { band_1based: 0, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
-        RenderStyle::Rgb { bands_1based: [1, 0, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] },
+        RenderStyle::SingleBand {
+            band_1based: 0,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        },
+        RenderStyle::Rgb {
+            bands_1based: [1, 0, 3],
+            rescale_min: [0.0; 3],
+            rescale_max: [255.0; 3],
+        },
     ];
     for (explicit_ts, req_ts) in [(false, 256u32), (true, 17u32)] {
         let mut p0 = base_params();
         p0.has_explicit_ts = explicit_ts;
         p0.requested_tile_size = req_ts;
         for req in &bad_reqs {
-            let err = render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p0, |_, _| {
-                Ok((req.clone(), OutputFormat::RawRgba))
-            })
-            .await
-            .unwrap_err();
-            assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("band 0 out of range")));
+            let err =
+                render_pmtiles_decoded(&pmtiles, None, &stats, &sem, &archive, &p0, |_, _| {
+                    Ok((req.clone(), OutputFormat::RawRgba))
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TilerError::BadRequest(ref m) if m.contains("band 0 out of range"))
+            );
         }
     }
 }

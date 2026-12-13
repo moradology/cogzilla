@@ -1,13 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
-use cogzilla_io::MemoryByteStore;
 #[cfg(feature = "expr-vm")]
 use crate::ExprProgram;
+use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
+use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{
-    ColormapName, ComplexMode, DemAlgorithm, OutputFormat, PansharpenParams,
-    ResampleMode, SpectralExpr,
+    ColormapName, ComplexMode, DemAlgorithm, OutputFormat, PansharpenParams, ResampleMode,
+    SpectralExpr,
 };
 use cogzilla_proj::{TileCoord, tile_bounds_3857, tile_ground_dxy_3857};
 use cogzilla_raster::{CurvatureKind, SampleType};
@@ -23,12 +23,7 @@ use crate::plan::{ContourExtractSpec, RenderPath, RenderStyle, VectorExtractMode
 
 use super::{BandSourceGrid, FetchedTileBands, resolve_dem_algorithm_and_pixel_size};
 
-fn make_const_bands_cog(
-    w: u32,
-    h: u32,
-    bbox: [f64; 4],
-    band_vals: &[f32],
-) -> Vec<u8> {
+fn make_const_bands_cog(w: u32, h: u32, bbox: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(band_vals.len() * (w as usize) * (h as usize) * 4);
     for &val in band_vals {
         let bytes = val.to_le_bytes();
@@ -233,8 +228,12 @@ async fn fetched_tile_bands_chunky_planar_refs_and_unscale_sources() {
     assert!((unscaled_srcs[1].sample_checked(0, 0) - 20.0).abs() < 1e-5);
 
     // Planar: 2 unique planes across grid_len=2, plane_slots=[1, 0, 1]
-    let p0_t0 = Arc::new(DecodedTile { bands: vec![make_decoded_band(11.0)] });
-    let p1_t0 = Arc::new(DecodedTile { bands: vec![make_decoded_band(22.0)] });
+    let p0_t0 = Arc::new(DecodedTile {
+        bands: vec![make_decoded_band(11.0)],
+    });
+    let p1_t0 = Arc::new(DecodedTile {
+        bands: vec![make_decoded_band(22.0)],
+    });
     let planar = FetchedTileBands {
         tiles: vec![Some(p0_t0), None, Some(p1_t0), None],
         planar: PlanarConfig::Planar,
@@ -343,8 +342,14 @@ async fn render_tile_sized_out_of_bounds_and_bbox_only_style_errors() {
         .expect("OOB tile should return empty tile");
     assert_eq!(path, RenderPath::FusedCpu);
     assert_eq!(raw.len(), 64 * 64 * 4);
-    assert!(raw.chunks_exact(4).all(|c| f32::from_le_bytes(c.try_into().unwrap()).is_nan()));
-    assert_eq!(ctx.stats.empty_short_circuits.load(Ordering::Relaxed), before + 1);
+    assert!(
+        raw.chunks_exact(4)
+            .all(|c| f32::from_le_bytes(c.try_into().unwrap()).is_nan())
+    );
+    assert_eq!(
+        ctx.stats.empty_short_circuits.load(Ordering::Relaxed),
+        before + 1
+    );
 
     // Intersecting tile (z=4, x=8, y=7 covers [0..22.5°, 0..~21.9°]) rejects bbox/vector-only styles
     let prog = ExprProgram::compile("b1").expect("compile b1");
@@ -434,7 +439,8 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
         .expect("single band render");
     assert!(matches!(path, RenderPath::FusedCpu | RenderPath::Gpu));
     assert_eq!(raw.len(), 64 * 64 * 4);
-    let center_val = f32::from_le_bytes(raw[center_idx * 4..center_idx * 4 + 4].try_into().unwrap());
+    let center_val =
+        f32::from_le_bytes(raw[center_idx * 4..center_idx * 4 + 4].try_into().unwrap());
     assert!((center_val - 30.0).abs() < 1e-4, "got {center_val}");
 
     // 2. RGB ([1, 2, 3] -> 10.0, 30.0, 50.0 in band-major RawF32)
@@ -463,7 +469,10 @@ async fn render_tile_sized_single_rgb_spectral_and_expr_vm() {
     for (band_i, expected) in [10.0f32, 30.0, 50.0].into_iter().enumerate() {
         let off = (band_i * 64 * 64 + center_idx) * 4;
         let v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-        assert!((v - expected).abs() < 1e-4, "band {band_i}: got {v}, expected {expected}");
+        assert!(
+            (v - expected).abs() < 1e-4,
+            "band {band_i}: got {v}, expected {expected}"
+        );
     }
 
     // 3. Spectral NormalizedDiff on [b2=30, b1=10] -> (30-10)/(30+10) = 0.5
@@ -603,7 +612,10 @@ async fn render_tile_sized_dem_terrain_nodata_and_complex_validation() {
         .expect("dem slope render");
     assert!(matches!(path, RenderPath::FusedCpu | RenderPath::Gpu));
     let slope = f32::from_le_bytes(raw[center_idx * 4..center_idx * 4 + 4].try_into().unwrap());
-    assert!(slope.is_finite() && slope.abs() < 1e-3, "expected flat slope 0, got {slope}");
+    assert!(
+        slope.is_finite() && slope.abs() < 1e-3,
+        "expected flat slope 0, got {slope}"
+    );
 
     // DEM with math expression (b1 * 2.0 is still flat -> slope 0.0)
     let dem_math = RenderStyle::Dem {
@@ -635,7 +647,9 @@ async fn render_tile_sized_dem_terrain_nodata_and_complex_validation() {
     // Terrain Terrarium PNG output
     let terrain_style = RenderStyle::Terrain {
         band_1based: 1,
-        algorithm: DemAlgorithm::Terrarium { nodata_height: None },
+        algorithm: DemAlgorithm::Terrarium {
+            nodata_height: None,
+        },
         math: None,
     };
     let (png, path) = ctx
@@ -704,5 +718,8 @@ async fn render_tile_sized_dem_terrain_nodata_and_complex_validation() {
         )
         .await
         .expect("all-nan render");
-    assert_eq!(nan_ctx.stats.empty_short_circuits.load(Ordering::Relaxed), before + 1);
+    assert_eq!(
+        nan_ctx.stats.empty_short_circuits.load(Ordering::Relaxed),
+        before + 1
+    );
 }

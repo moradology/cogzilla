@@ -2,7 +2,10 @@ use super::*;
 use crate::pgstac_http::query_params::ParamError;
 
 fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
-    items.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    items
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
 }
 
 #[test]
@@ -115,9 +118,24 @@ fn item_render_json_and_list_doc_links() {
     assert_eq!(ok["valid"], true);
     let ok_links = ok["links"].as_array().unwrap();
     assert_eq!(ok_links.len(), 3);
-    assert!(ok_links[0]["href"].as_str().unwrap().contains("/renders/ok?url=%3CItem+id%3Di1%3E"));
-    assert!(ok_links[1]["href"].as_str().unwrap().contains("/%7BtileMatrixSetId%7D/tilejson.json?url=%3CItem+id%3Di1%3E&assets=red"));
-    assert!(ok_links[2]["href"].as_str().unwrap().contains("/WMTSCapabilities.xml?url=%3CItem+id%3Di1%3E&assets=red"));
+    assert!(
+        ok_links[0]["href"]
+            .as_str()
+            .unwrap()
+            .contains("/renders/ok?url=%3CItem+id%3Di1%3E")
+    );
+    assert!(
+        ok_links[1]["href"]
+            .as_str()
+            .unwrap()
+            .contains("/%7BtileMatrixSetId%7D/tilejson.json?url=%3CItem+id%3Di1%3E&assets=red")
+    );
+    assert!(
+        ok_links[2]["href"]
+            .as_str()
+            .unwrap()
+            .contains("/WMTSCapabilities.xml?url=%3CItem+id%3Di1%3E&assets=red")
+    );
 
     let empty = &doc["renders"]["empty"];
     assert_eq!(empty["valid"], false);
@@ -150,7 +168,9 @@ fn proj_crs_and_grid_parsing() {
     );
     // Zero scale or short transform or wrong shape len -> None
     assert_eq!(
-        proj_grid_of(&json!({"proj:transform": [0.0, 0.0, 0.0, 0.0, -10.0, 0.0], "proj:shape": [10, 10]})),
+        proj_grid_of(
+            &json!({"proj:transform": [0.0, 0.0, 0.0, 0.0, -10.0, 0.0], "proj:shape": [10, 10]})
+        ),
         None
     );
     assert_eq!(
@@ -158,7 +178,9 @@ fn proj_crs_and_grid_parsing() {
         None
     );
     assert_eq!(
-        proj_grid_of(&json!({"proj:transform": [10.0, 0.0, 0.0, 0.0, -10.0, 0.0], "proj:shape": [10]})),
+        proj_grid_of(
+            &json!({"proj:transform": [10.0, 0.0, 0.0, 0.0, -10.0, 0.0], "proj:shape": [10]})
+        ),
         None
     );
 }
@@ -230,8 +252,14 @@ fn edge_points_returns_84_boundary_points() {
 
 #[test]
 fn route_predicates_and_methods() {
-    assert!(asset_math_asked(&pairs(&[("assets", "red|expression=b1*2")])));
-    assert!(asset_math_asked(&pairs(&[("assets", "red|bidx=1|expression=b1+1")])));
+    assert!(asset_math_asked(&pairs(&[(
+        "assets",
+        "red|expression=b1*2"
+    )])));
+    assert!(asset_math_asked(&pairs(&[(
+        "assets",
+        "red|bidx=1|expression=b1+1"
+    )])));
     assert!(!asset_math_asked(&pairs(&[("assets", "red|bidx=1")])));
     assert!(!asset_math_asked(&pairs(&[("other", "red|expression=b1")])));
 
@@ -240,8 +268,21 @@ fn route_predicates_and_methods() {
     assert!(item_preview_route(&["preview", "256x256.png"]));
     assert!(!item_preview_route(&["info"]));
 
-    assert!(applies_algorithm(&["tiles", "WebMercatorQuad", "0", "0", "0"]));
-    assert!(!applies_algorithm(&["tiles", "WebMercatorQuad", "0", "0", "0", "assets"]));
+    assert!(applies_algorithm(&[
+        "tiles",
+        "WebMercatorQuad",
+        "0",
+        "0",
+        "0"
+    ]));
+    assert!(!applies_algorithm(&[
+        "tiles",
+        "WebMercatorQuad",
+        "0",
+        "0",
+        "0",
+        "assets"
+    ]));
     assert!(applies_algorithm(&["WebMercatorQuad", "tilejson.json"]));
     assert!(applies_algorithm(&["WMTSCapabilities.xml"]));
     assert!(applies_algorithm(&["feature.png"]));
@@ -255,11 +296,20 @@ fn route_predicates_and_methods() {
     assert_eq!(item_route_methods(&["feature.png"]), Some((false, true)));
     assert_eq!(item_route_methods(&["info"]), Some((true, false)));
     assert_eq!(item_route_methods(&["preview.webp"]), Some((true, false)));
-    assert_eq!(item_route_methods(&["tiles", "WebMercatorQuad", "0", "0", "0"]), Some((true, false)));
+    assert_eq!(
+        item_route_methods(&["tiles", "WebMercatorQuad", "0", "0", "0"]),
+        Some((true, false))
+    );
     assert_eq!(item_route_methods(&["unknown", "x", "y"]), None);
 
     assert!(item_route_needs_assets(&["info"]));
-    assert!(item_route_needs_assets(&["tiles", "WebMercatorQuad", "0", "0", "0"]));
+    assert!(item_route_needs_assets(&[
+        "tiles",
+        "WebMercatorQuad",
+        "0",
+        "0",
+        "0"
+    ]));
     assert!(item_route_needs_assets(&["preview.png"]));
     assert!(item_route_needs_assets(&["feature"]));
     assert!(!item_route_needs_assets(&["assets"]));
@@ -269,18 +319,34 @@ fn route_predicates_and_methods() {
 
 #[test]
 fn item_route_reads_and_query_filtering() {
-    assert!(item_route_reads(false, &["tiles", "WebMercatorQuad", "0", "0", "0"], "buffer"));
-    assert!(!item_route_reads(false, &["tiles", "WebMercatorQuad", "0", "0", "0"], "width"));
+    assert!(item_route_reads(
+        false,
+        &["tiles", "WebMercatorQuad", "0", "0", "0"],
+        "buffer"
+    ));
+    assert!(!item_route_reads(
+        false,
+        &["tiles", "WebMercatorQuad", "0", "0", "0"],
+        "width"
+    ));
     assert!(item_route_reads(false, &["point", "0,0"], "coord_crs"));
     assert!(!item_route_reads(false, &["point", "0,0"], "dst_crs"));
-    assert!(!item_route_reads(false, &["bbox", "0,0,1,1", "64x64.png"], "width"));
+    assert!(!item_route_reads(
+        false,
+        &["bbox", "0,0,1,1", "64x64.png"],
+        "width"
+    ));
     assert!(item_route_reads(false, &["bbox", "0,0,1,1"], "width"));
     assert!(!item_route_reads(false, &["preview.png"], "coord_crs"));
     assert!(item_route_reads(false, &["preview.png"], "width"));
     assert!(item_route_reads(true, &["statistics"], "coord_crs"));
     assert!(!item_route_reads(false, &["statistics"], "coord_crs"));
     assert!(item_route_reads(false, &["preview.png"], "algorithm"));
-    assert!(!item_route_reads(false, &["point", "0,0"], "algorithm_params"));
+    assert!(!item_route_reads(
+        false,
+        &["point", "0,0"],
+        "algorithm_params"
+    ));
 
     let stripped = without_search_options(
         "assets=red&pixel_selection=first&items_limit=10&algorithm_params=%7B%7D&rescale=0,1",
@@ -292,7 +358,10 @@ fn item_route_reads_and_query_filtering() {
         "assets=red&algorithm=hillshade&algorithm_params=%7B%7D&skipcovered=true",
         |k| k.to_ascii_lowercase(),
     );
-    assert_eq!(with_alg, "assets=red&algorithm=hillshade&algorithm_params=%7B%7D");
+    assert_eq!(
+        with_alg,
+        "assets=red&algorithm=hillshade&algorithm_params=%7B%7D"
+    );
 
     let filtered = filter_item_search_query(
         "assets=red&coord_crs=EPSG:4326&width=64&nodata=0&items_limit=5",
@@ -319,13 +388,22 @@ fn item_self_href_and_mosaic_item_building() {
     assert_eq!(item_self_href(&doc), "https://example.com/c1/items/i1");
     assert_eq!(item_self_href(&json!({})), "");
 
-    let mi = item_mosaic_item("c1", "i1", &doc, &["red".to_string()], "https://example.com/c1/items/i1");
+    let mi = item_mosaic_item(
+        "c1",
+        "i1",
+        &doc,
+        &["red".to_string()],
+        "https://example.com/c1/items/i1",
+    );
     assert_eq!(mi.id, "i1");
     assert_eq!(mi.collection.as_deref(), Some("c1"));
     assert_eq!(mi.bbox, Some([-10.0, 20.0, 30.0, 40.0]));
     assert_eq!(mi.assets.len(), 1);
     assert!(mi.assets.contains_key("red"));
-    assert_eq!(mi.self_href.as_deref(), Some("https://example.com/c1/items/i1"));
+    assert_eq!(
+        mi.self_href.as_deref(),
+        Some("https://example.com/c1/items/i1")
+    );
 
     let mi_empty_href = item_mosaic_item("c1", "i1", &json!({"bbox": [1.0, 2.0]}), &[], "");
     assert_eq!(mi_empty_href.bbox, None);
@@ -337,14 +415,14 @@ fn validate_item_asset_bidx_and_readable_assets() {
     let readable = vec!["red".to_string(), "green".to_string()];
 
     assert!(validate_item_asset_bidx(&pairs(&[]), &readable).is_ok());
-    assert!(validate_item_asset_bidx(
-        &pairs(&[("assets", "red,green"), ("asset_bidx", "red|1")]),
-        &readable
-    ).is_ok());
-    assert!(validate_item_asset_bidx(
-        &pairs(&[("asset_bidx", "green|1,2")]),
-        &readable
-    ).is_ok());
+    assert!(
+        validate_item_asset_bidx(
+            &pairs(&[("assets", "red,green"), ("asset_bidx", "red|1")]),
+            &readable
+        )
+        .is_ok()
+    );
+    assert!(validate_item_asset_bidx(&pairs(&[("asset_bidx", "green|1,2")]), &readable).is_ok());
     assert!(matches!(
         validate_item_asset_bidx(
             &pairs(&[("assets", "red"), ("asset_bidx", "green|1")]),
@@ -382,16 +460,28 @@ fn parse_preview_zero_dims_and_respelled_headers() {
         parse_preview_zero_dims(&["preview", "0x0.webp"], 1024),
         Some((None, None, "preview.webp".to_string()))
     );
-    assert_eq!(parse_preview_zero_dims(&["preview", "256x256.png"], 1024), None);
-    assert_eq!(parse_preview_zero_dims(&["preview", "2048x0.png"], 1024), None);
+    assert_eq!(
+        parse_preview_zero_dims(&["preview", "256x256.png"], 1024),
+        None
+    );
+    assert_eq!(
+        parse_preview_zero_dims(&["preview", "2048x0.png"], 1024),
+        None
+    );
     assert_eq!(parse_preview_zero_dims(&["bbox", "0x256.png"], 1024), None);
 
     assert_eq!(
-        parse_respelled_headers("-10, 20, 30, 40", "<http://www.opengis.net/def/crs/OGC/0/CRS84>"),
+        parse_respelled_headers(
+            "-10, 20, 30, 40",
+            "<http://www.opengis.net/def/crs/OGC/0/CRS84>"
+        ),
         Some(([-10.0, 20.0, 30.0, 40.0], 4326))
     );
     assert_eq!(
-        parse_respelled_headers("0,0,1000,2000", "<http://www.opengis.net/def/crs/EPSG/0/3857>"),
+        parse_respelled_headers(
+            "0,0,1000,2000",
+            "<http://www.opengis.net/def/crs/EPSG/0/3857>"
+        ),
         Some(([0.0, 0.0, 1000.0, 2000.0], 3857))
     );
     assert_eq!(parse_respelled_headers("0,0,1", "EPSG/0/4326"), None);
@@ -402,7 +492,10 @@ fn parse_preview_zero_dims_and_respelled_headers() {
 fn check_item_asset_options_enforces_route_rules() {
     // Preview and statistics short-circuit to None
     assert_eq!(
-        check_item_asset_options(&["preview.png"], &pairs(&[("assets", "red|expression=b1*2")])),
+        check_item_asset_options(
+            &["preview.png"],
+            &pairs(&[("assets", "red|expression=b1*2")])
+        ),
         Ok(None)
     );
     assert_eq!(
@@ -519,7 +612,12 @@ fn fixup_item_json_doc_handles_info_point_and_tilejson() {
 #[test]
 fn is_item_picture_by_asset_detects_delegation_cases() {
     let tile = &["tiles", "WebMercatorQuad", "0", "0", "0.png"];
-    assert!(!is_item_picture_by_asset(&["info"], &[], |_| false, |_| false));
+    assert!(!is_item_picture_by_asset(
+        &["info"],
+        &[],
+        |_| false,
+        |_| false
+    ));
     assert!(is_item_picture_by_asset(
         &["tiles", "WebMercatorQuad", "0", "0", "0.npy"],
         &[],

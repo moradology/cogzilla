@@ -3,13 +3,11 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use bytes::Bytes;
-use cogzilla_io::OpenedCog;
 #[cfg(all(test, feature = "expr-vm"))]
 use crate::ExprProgram;
-use cogzilla_kernel::{
-    OutputFormat, empty_tile_bytes,
-};
+use bytes::Bytes;
+use cogzilla_io::OpenedCog;
+use cogzilla_kernel::{OutputFormat, empty_tile_bytes};
 use cogzilla_proj::tile_bounds_3857;
 
 use crate::block_store::CogBlockStore;
@@ -65,7 +63,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, TilerError> {
         let dispatch = req.dispatch(&req.bands);
-        Ok(self.render_multi_cog_tile_style_with_ortho_and_path(cogs, dispatch, ortho).await?.0)
+        Ok(self
+            .render_multi_cog_tile_style_with_ortho_and_path(cogs, dispatch, ortho)
+            .await?
+            .0)
     }
 
     pub(crate) async fn render_multi_cog_tile_style_with_ortho_and_path(
@@ -76,7 +77,9 @@ impl<S: CogBlockStore> TilerContext<S> {
     ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
         use crate::plan::RenderPath;
         if cogs.len() == 1 {
-            return self.render_tile_style_with_ortho_and_path(&cogs[0], req, ortho).await;
+            return self
+                .render_tile_style_with_ortho_and_path(&cogs[0], req, ortho)
+                .await;
         }
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
@@ -90,9 +93,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             let mut vals = Vec::with_capacity(b1.len() * n_px);
             let mut dtype_rule = crate::array_type::DtypeRule::empty();
             for &band_1 in b1 {
-                let slot =
-                    crate::plan::stack::Band0::from_1based_slot(band_1, cogs.len() as u16)?
-                        .as_usize();
+                let slot = crate::plan::stack::Band0::from_1based_slot(band_1, cogs.len() as u16)?
+                    .as_usize();
                 let cog = &cogs[slot];
                 let st = cog.index.full_res().sample_type;
                 dtype_rule.insert(st);
@@ -125,7 +127,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     }
                     // Each asset is read into its own type, as TiTiler stacks them.
                     let npy = req.format == OutputFormat::NpyF64;
-                    if let Some(round) = crate::array_type::SceneRounding::of(npy, st, req.resample) {
+                    if let Some(round) = crate::array_type::SceneRounding::of(npy, st, req.resample)
+                    {
                         round.apply_all(&mut vals[start..]);
                     }
                 } else {
@@ -133,19 +136,16 @@ impl<S: CogBlockStore> TilerContext<S> {
                 }
             }
             if req.format == OutputFormat::RawF64 {
-                return Ok((crate::encode::f64_slice_to_le_bytes(&vals), RenderPath::FusedCpu));
+                return Ok((
+                    crate::encode::f64_slice_to_le_bytes(&vals),
+                    RenderPath::FusedCpu,
+                ));
             }
-            let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
+            let kind = dtype_rule
+                .resolve()
+                .unwrap_or(cogzilla_raster::SampleType::Float64);
             return Ok((
-                cogzilla_kernel::encode_npy_typed_f64(
-                    &vals,
-                    b1.len(),
-                    ts,
-                    ts,
-                    kind,
-                    None,
-                    true,
-                ),
+                cogzilla_kernel::encode_npy_typed_f64(&vals, b1.len(), ts, ts, kind, None, true),
                 RenderPath::FusedCpu,
             ));
         }
@@ -155,7 +155,9 @@ impl<S: CogBlockStore> TilerContext<S> {
         ) {
             let mut raw_req = req;
             raw_req.format = OutputFormat::RawF32;
-            let (raw, path) = self.dispatch_multi_cog_tile_size(cogs, raw_req, ortho).await?;
+            let (raw, path) = self
+                .dispatch_multi_cog_tile_size(cogs, raw_req, ortho)
+                .await?;
             let nb = req.style.output_bands();
             return Ok((format_float_tile(raw, nb, req.tile_size, req.format), path));
         }
@@ -169,9 +171,15 @@ impl<S: CogBlockStore> TilerContext<S> {
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<(Bytes, crate::RenderPath), TilerError> {
         match req.tile_size {
-            256 => self.render_multi_cog_sized_with_ortho::<256>(cogs, req, ortho).await,
+            256 => {
+                self.render_multi_cog_sized_with_ortho::<256>(cogs, req, ortho)
+                    .await
+            }
             #[cfg(not(target_arch = "wasm32"))]
-            512 => self.render_multi_cog_sized_with_ortho::<512>(cogs, req, ortho).await,
+            512 => {
+                self.render_multi_cog_sized_with_ortho::<512>(cogs, req, ortho)
+                    .await
+            }
             other => Err(TilerError::BadRequest(format!(
                 "unsupported tile_size={other}, expected 256 or 512"
             ))),
@@ -192,11 +200,17 @@ impl<S: CogBlockStore> TilerContext<S> {
             )));
         }
         let primary = &cogs[0];
-        let Some((_crs, ifd_idx, plan)) =
-            self.build_tile_plan_with_ortho::<N>(primary, req.tile, ortho).await?
+        let Some((_crs, ifd_idx, plan)) = self
+            .build_tile_plan_with_ortho::<N>(primary, req.tile, ortho)
+            .await?
         else {
-            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-            return Ok((empty_tile_bytes(N as u32, req.format, req.style.output_bands()), RenderPath::FusedCpu));
+            self.stats
+                .empty_short_circuits
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok((
+                empty_tile_bytes(N as u32, req.format, req.style.output_bands()),
+                RenderPath::FusedCpu,
+            ));
         };
         validate_multi_cog_grid(cogs, ifd_idx)?;
         let ifd = &primary.index.ifds[ifd_idx];
@@ -209,7 +223,9 @@ impl<S: CogBlockStore> TilerContext<S> {
             req.style.halo_out_px_for_pixel_size(tile_pixel_size_m),
             ifd,
         ) else {
-            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .empty_short_circuits
+                .fetch_add(1, Ordering::Relaxed);
             return Ok((
                 empty_tile_bytes(N as u32, req.format, req.style.output_bands()),
                 RenderPath::FusedCpu,
@@ -312,9 +328,8 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             };
         };
         let ortho = crate::ortho::OrthoOptions::default();
-        let bounds_wgs84 =
-            crate::ortho::cog_wgs84_bounds_with_ortho(&self.ctx, primary, &ortho)
-                .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+        let bounds_wgs84 = crate::ortho::cog_wgs84_bounds_with_ortho(&self.ctx, primary, &ortho)
+            .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
         let (minzoom, maxzoom) =
             crate::ortho::cog_web_mercator_zoom_range_with_ortho(&self.ctx, primary, &ortho)
                 .unwrap_or((0, 0));
@@ -336,8 +351,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
         };
         let ortho = crate::ortho::OrthoOptions::default();
         let crs = self.ctx.get_or_build_crs(primary)?;
-        let bounds_wgs84 =
-            crate::ortho::cog_wgs84_bounds_with_ortho(&self.ctx, primary, &ortho)?;
+        let bounds_wgs84 = crate::ortho::cog_wgs84_bounds_with_ortho(&self.ctx, primary, &ortho)?;
         if !bounds_wgs84.iter().all(|v| v.is_finite()) || bounds_wgs84[1] >= bounds_wgs84[3] {
             return Err(TilerError::BadRequest(
                 "multi-COG dataset has non-finite or empty WGS84 bounds".into(),
@@ -383,11 +397,10 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 .map(|c| ctx.store.with_nodata(c, opts.nodata_override))
                 .collect();
 
-            let (style, out_bands, band_meta) = crate::reader::resolve_band_selection(
-                &opts.bands,
-                cogs.len() as u16,
-                |indices| meta_builder.build_band_meta(indices),
-            )?;
+            let (style, out_bands, band_meta) =
+                crate::reader::resolve_band_selection(&opts.bands, cogs.len() as u16, |indices| {
+                    meta_builder.build_band_meta(indices)
+                })?;
 
             let (slab, _) = crate::bbox::render_bbox_to_slab_with_ortho_and_affine(
                 &ctx,

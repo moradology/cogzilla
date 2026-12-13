@@ -160,14 +160,8 @@ async fn build_timeseries_plan_succeeds_and_rejects_empty_slices() {
     let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
     let resolved = make_resolved_temporal_axis();
 
-    let plan = build_timeseries_plan(
-        sel_var.meta,
-        &sel_var.dims,
-        &resolved,
-        Some(-8888.0),
-        false,
-    )
-    .expect("valid plan");
+    let plan = build_timeseries_plan(sel_var.meta, &sel_var.dims, &resolved, Some(-8888.0), false)
+        .expect("valid plan");
     assert_eq!(plan.time_axis, 0);
     assert_eq!(plan.effective_chunk_shape, vec![2, 2, 2]);
     let chunk = f32_chunk_2x2x2(|_, y, x| [[-9999.0, 42.0], [-8888.0, 43.0]][y][x]);
@@ -179,8 +173,7 @@ async fn build_timeseries_plan_succeeds_and_rejects_empty_slices() {
     let mut empty_resolved = resolved.clone();
     empty_resolved.raw_slices.clear();
     assert!(
-        build_timeseries_plan(sel_var.meta, &sel_var.dims, &empty_resolved, None, false)
-            .is_err()
+        build_timeseries_plan(sel_var.meta, &sel_var.dims, &empty_resolved, None, false).is_err()
     );
 }
 
@@ -193,14 +186,8 @@ async fn prepare_slots_and_eval_zone_slice_stats_dedup_chunks_and_handle_empty_o
     let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
     let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
     let resolved = make_resolved_temporal_axis();
-    let plan = build_timeseries_plan(
-        sel_var.meta,
-        &sel_var.dims,
-        &resolved,
-        Some(-9999.0),
-        false,
-    )
-    .unwrap();
+    let plan = build_timeseries_plan(sel_var.meta, &sel_var.dims, &resolved, Some(-9999.0), false)
+        .unwrap();
 
     let mut active_map = BTreeMap::new();
     let mut active_chunks = Vec::new();
@@ -316,7 +303,8 @@ async fn prepare_slots_and_eval_zone_slice_stats_dedup_chunks_and_handle_empty_o
         }],
         chunks: vec![None],
     };
-    let empty_feat_stats = eval_zone_slice_stats(&outside_ok, &empty_slab, &plan, 0, "temp", &mut acc);
+    let empty_feat_stats =
+        eval_zone_slice_stats(&outside_ok, &empty_slab, &plan, 0, "temp", &mut acc);
     assert_eq!(empty_feat_stats["count"].as_u64(), Some(0));
 
     let missing_chunk_stats = eval_zone_slice_stats(&f1, &empty_slab, &plan, 0, "temp", &mut acc);
@@ -351,14 +339,8 @@ async fn prepared_point_timeseries_handles_single_batch_crs_errors_and_eval() {
     let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
     let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
     let resolved = make_resolved_temporal_axis();
-    let plan = build_timeseries_plan(
-        sel_var.meta,
-        &sel_var.dims,
-        &resolved,
-        Some(-9999.0),
-        false,
-    )
-    .unwrap();
+    let plan = build_timeseries_plan(sel_var.meta, &sel_var.dims, &resolved, Some(-9999.0), false)
+        .unwrap();
 
     // Single point at pixel center (col=0, row=0) -> lon=0.5, lat=3.5
     let single = PreparedPointTimeseries::prepare_single(
@@ -472,7 +454,10 @@ async fn prepared_point_timeseries_handles_single_batch_crs_errors_and_eval() {
         slices: Vec::new(),
         chunks: vec![None],
     };
-    assert_eq!(single.eval_single_json(&missing_slab, &plan, 0), Value::Null);
+    assert_eq!(
+        single.eval_single_json(&missing_slab, &plan, 0),
+        Value::Null
+    );
 }
 
 #[cfg(feature = "zonal")]
@@ -484,14 +469,8 @@ async fn prepared_zones_timeseries_handles_single_feature_and_feature_collection
     let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
     let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
     let resolved = make_resolved_temporal_axis();
-    let plan = build_timeseries_plan(
-        sel_var.meta,
-        &sel_var.dims,
-        &resolved,
-        Some(-9999.0),
-        false,
-    )
-    .unwrap();
+    let plan = build_timeseries_plan(sel_var.meta, &sel_var.dims, &resolved, Some(-9999.0), false)
+        .unwrap();
 
     // Single polygon (not FeatureCollection)
     let single = PreparedZonesTimeseries::prepare(
@@ -531,17 +510,23 @@ async fn prepared_zones_timeseries_handles_single_feature_and_feature_collection
             }
         ]
     });
-    let prep_fc = PreparedZonesTimeseries::prepare(&sel_var, &geo, &plan, &fc, None, false, None)
-        .unwrap();
+    let prep_fc =
+        PreparedZonesTimeseries::prepare(&sel_var, &geo, &plan, &fc, None, false, None).unwrap();
     assert!(prep_fc.is_fc);
     assert_eq!(prep_fc.features_slots.len(), 3);
     assert!(!prep_fc.features_slots[0].is_empty);
     assert!(!prep_fc.features_slots[1].is_empty);
     assert!(prep_fc.features_slots[2].is_empty);
     assert_eq!(prep_fc.active_chunks, vec![(0, 0), (1, 1)]);
-    assert_eq!(prep_fc.fc_meta[0], (Some(json!("z1")), json!({"name": "top-left"})));
+    assert_eq!(
+        prep_fc.fc_meta[0],
+        (Some(json!("z1")), json!({"name": "top-left"}))
+    );
     assert_eq!(prep_fc.fc_meta[1], (None, json!({})));
-    assert_eq!(prep_fc.fc_meta[2], (Some(json!(99)), json!({"name": "outside"})));
+    assert_eq!(
+        prep_fc.fc_meta[2],
+        (Some(json!(99)), json!({"name": "outside"}))
+    );
 
     // FeatureCollection missing 'features' -> BadRequest
     let bad_fc = json!({"type": "FeatureCollection"});
@@ -554,8 +539,8 @@ async fn prepared_zones_timeseries_handles_single_feature_and_feature_collection
 #[cfg(feature = "zonal")]
 #[test]
 fn prepared_zones_timeseries_enforces_working_mem_and_holds_lease_1904() {
-    use cogzilla_raster::{Affine2D};
-use cogzilla_rt::{WorkError, WorkingMemoryBudget};
+    use cogzilla_raster::Affine2D;
+    use cogzilla_rt::{WorkError, WorkingMemoryBudget};
     use cogzilla_zarr::{ZarrCrs, ZarrGrid};
 
     let (w, h) = (512usize, 512usize);
@@ -632,16 +617,9 @@ use cogzilla_rt::{WorkError, WorkingMemoryBudget};
 
     // 1. Over-budget (10 MiB fits 6 MiB rasterization but NOT the ~14 MiB retained ZoneChunkPixel list) -> TooLarge.
     let tight = Arc::new(WorkingMemoryBudget::new(10 * 1024 * 1024));
-    let err = PreparedZonesTimeseries::prepare(
-        &sel_var,
-        &geo,
-        &plan,
-        &poly,
-        None,
-        false,
-        Some(&tight),
-    )
-    .unwrap_err();
+    let err =
+        PreparedZonesTimeseries::prepare(&sel_var, &geo, &plan, &poly, None, false, Some(&tight))
+            .unwrap_err();
     assert!(
         matches!(err, TilerError::Work(WorkError::TooLarge { .. })),
         "expected WorkError::TooLarge, got {err:?}"
@@ -695,8 +673,8 @@ use cogzilla_rt::{WorkError, WorkingMemoryBudget};
     assert_eq!(mid_budget.snapshot().live_bytes, 0);
 
     // 4. PreparedZonesTimeseries::prepare_masks enforces identical TooLarge + lease retention.
-    let (mask, _) = PolygonMask::from_geojson_in_crs(&poly_geojson(0.0, 0.0, 1.0, 1.0), None)
-        .unwrap();
+    let (mask, _) =
+        PolygonMask::from_geojson_in_crs(&poly_geojson(0.0, 0.0, 1.0, 1.0), None).unwrap();
     let err_mask = PreparedZonesTimeseries::prepare_masks(
         &meta,
         &dims,
@@ -707,7 +685,10 @@ use cogzilla_rt::{WorkError, WorkingMemoryBudget};
         Some(&tight),
     )
     .unwrap_err();
-    assert!(matches!(err_mask, TilerError::Work(WorkError::TooLarge { .. })));
+    assert!(matches!(
+        err_mask,
+        TilerError::Work(WorkError::TooLarge { .. })
+    ));
     assert_eq!(tight.snapshot().live_bytes, 0);
     let prep_mask = PreparedZonesTimeseries::prepare_masks(
         &meta,
@@ -732,11 +713,24 @@ async fn morton_chunk_ordering_and_point_order_preserved() {
     let mut b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
         .consolidated(false)
         .coord_f64("time", &[0.0, 1.0], serde_json::json!({}))
-        .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
-        .array_meta("temp", &[2, 4, 8], &[2, 2, 2], "float32", &["time", "y", "x"], serde_json::json!("NaN"), serde_json::json!({}));
+        .lat_lon_f64(
+            &[3.5, 2.5, 1.5, 0.5],
+            &[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5],
+        )
+        .array_meta(
+            "temp",
+            &[2, 4, 8],
+            &[2, 2, 2],
+            "float32",
+            &["time", "y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        );
     for ty in 0usize..2 {
         for tx in 0usize..4 {
-            let buf = f32_chunk_2x2x2(|t, ly, lx| ((t + 1) * 100 + (ty * 2 + ly) * 10 + (tx * 2 + lx)) as f32);
+            let buf = f32_chunk_2x2x2(|t, ly, lx| {
+                ((t + 1) * 100 + (ty * 2 + ly) * 10 + (tx * 2 + lx)) as f32
+            });
             b = b.chunk("temp", &[0, ty, tx], buf);
         }
     }
@@ -746,7 +740,9 @@ async fn morton_chunk_ordering_and_point_order_preserved() {
     let hier = ZarrHierarchy::open(store.as_ref()).await.unwrap();
     let group = hier.group(None).unwrap();
     let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
-    let geo = resolve_geo(store.as_ref(), &group, sel_var.meta).await.unwrap();
+    let geo = resolve_geo(store.as_ref(), &group, sel_var.meta)
+        .await
+        .unwrap();
 
     // Points touching chunks (2,0), (1,1), (0,1), (1,0), (0,0), and duplicate (2,0).
     // Morton order [(0,0)=0, (1,0)=1, (0,1)=2, (1,1)=3, (2,0)=4] differs from input order,
@@ -767,7 +763,10 @@ async fn morton_chunk_ordering_and_point_order_preserved() {
         PointResample::Nearest,
     )
     .unwrap();
-    assert_eq!(prep.active_chunks, vec![(0, 0), (1, 0), (0, 1), (1, 1), (2, 0)]);
+    assert_eq!(
+        prep.active_chunks,
+        vec![(0, 0), (1, 0), (0, 1), (1, 1), (2, 0)]
+    );
     for (slot, &coord) in prep.active_chunks.iter().enumerate() {
         assert_eq!(prep.chunk_to_slot.get(&coord), Some(&slot));
     }
@@ -801,11 +800,25 @@ async fn morton_chunk_ordering_and_point_order_preserved() {
     let t1: Vec<Option<f64>> = out.series.iter().map(|s| s.values[1]).collect();
     assert_eq!(
         t0,
-        vec![Some(104.0), Some(122.0), Some(120.0), Some(102.0), Some(100.0), Some(104.0)]
+        vec![
+            Some(104.0),
+            Some(122.0),
+            Some(120.0),
+            Some(102.0),
+            Some(100.0),
+            Some(104.0)
+        ]
     );
     assert_eq!(
         t1,
-        vec![Some(204.0), Some(222.0), Some(220.0), Some(202.0), Some(200.0), Some(204.0)]
+        vec![
+            Some(204.0),
+            Some(222.0),
+            Some(220.0),
+            Some(202.0),
+            Some(200.0),
+            Some(204.0)
+        ]
     );
 }
 
@@ -815,7 +828,9 @@ async fn timeseries_at_points_extracts_exact_values_and_handles_all_outside() {
     let hier = ZarrHierarchy::open(store.as_ref()).await.unwrap();
     let group = hier.group(None).unwrap();
     let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
-    let geo = resolve_geo(store.as_ref(), &group, sel_var.meta).await.unwrap();
+    let geo = resolve_geo(store.as_ref(), &group, sel_var.meta)
+        .await
+        .unwrap();
     let resolved = make_resolved_temporal_axis();
     let caches = ZarrCaches::new();
 
@@ -851,7 +866,10 @@ async fn timeseries_at_points_extracts_exact_values_and_handles_all_outside() {
     assert_eq!(out.series.len(), 3);
     assert_eq!(out.series[0].coordinates, [0.5, 3.5]);
     assert_eq!(out.series[0].values, vec![Some(100.0), None, Some(300.0)]);
-    assert_eq!(out.series[1].values, vec![Some(133.0), Some(233.0), Some(333.0)]);
+    assert_eq!(
+        out.series[1].values,
+        vec![Some(133.0), Some(233.0), Some(333.0)]
+    );
     assert_eq!(out.series[2].values, vec![None, None, None]);
 
     // All points outside -> fast path with all None values
@@ -882,7 +900,9 @@ async fn timeseries_over_zones_extracts_exact_zonal_stats_and_handles_all_outsid
     let hier = ZarrHierarchy::open(store.as_ref()).await.unwrap();
     let group = hier.group(None).unwrap();
     let sel_var = select_variable(&hier, None, Some("temp")).unwrap();
-    let geo = resolve_geo(store.as_ref(), &group, sel_var.meta).await.unwrap();
+    let geo = resolve_geo(store.as_ref(), &group, sel_var.meta)
+        .await
+        .unwrap();
     let resolved = make_resolved_temporal_axis();
     let caches = ZarrCaches::new();
 

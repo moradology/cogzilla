@@ -11,13 +11,11 @@ fn product_rejects_illegal_style_format_pairs() {
         ValidatedProduct::AutoVisual
     );
     assert_eq!(
-        ValidatedProduct::classify(&single, &TilerOutputFormat::Raster(OutputFormat::Png))
-            .unwrap(),
+        ValidatedProduct::classify(&single, &TilerOutputFormat::Raster(OutputFormat::Png)).unwrap(),
         ValidatedProduct::Visual(OutputFormat::Png)
     );
     assert_eq!(
-        ValidatedProduct::classify(&single, &TilerOutputFormat::Raster(OutputFormat::Npy))
-            .unwrap(),
+        ValidatedProduct::classify(&single, &TilerOutputFormat::Raster(OutputFormat::Npy)).unwrap(),
         ValidatedProduct::Numeric(OutputFormat::Npy)
     );
     assert!(ValidatedProduct::classify(&single, &TilerOutputFormat::Mvt).is_err());
@@ -30,9 +28,7 @@ fn product_rejects_illegal_style_format_pairs() {
     assert!(
         ValidatedProduct::classify(&mb, &TilerOutputFormat::Raster(OutputFormat::Png)).is_err()
     );
-    assert!(
-        ValidatedProduct::classify(&mb, &TilerOutputFormat::Raster(OutputFormat::Npy)).is_ok()
-    );
+    assert!(ValidatedProduct::classify(&mb, &TilerOutputFormat::Raster(OutputFormat::Npy)).is_ok());
     assert!(
         ValidatedProduct::classify(&mb, &TilerOutputFormat::GeoTiff(Default::default())).is_ok()
     );
@@ -69,8 +65,9 @@ fn product_rejects_illegal_style_format_pairs() {
             colormap: cogzilla_kernel::ColormapName::Terrain,
             math: Some(crate::ExprProgram::compile("5").unwrap()),
         };
-        let err = ValidatedProduct::classify(&const_dem, &TilerOutputFormat::Raster(OutputFormat::Png))
-            .unwrap_err();
+        let err =
+            ValidatedProduct::classify(&const_dem, &TilerOutputFormat::Raster(OutputFormat::Png))
+                .unwrap_err();
         assert!(
             matches!(&err, crate::error::TilerError::BadRequest(msg) if msg.contains("a terrain algorithm's expression must read a band")),
             "expected constant DEM expression BadRequest, got {err:?}"

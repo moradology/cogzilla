@@ -42,7 +42,9 @@ fn require_fixture(name: &str) -> Option<PathBuf> {
         Some("true" | "1" | "TRUE")
     );
     let allow_missing = matches!(
-        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES").ok().as_deref(),
+        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES")
+            .ok()
+            .as_deref(),
         Some("true" | "1" | "TRUE")
     );
     if is_ci && !allow_missing {
@@ -60,7 +62,11 @@ async fn lambda_handler_serves_binary_png_tile_and_304_not_modified() {
     let Some(merc_path) = require_fixture("mercator_4k_zstd_p3.tif") else {
         return;
     };
-    let merc_url = merc_path.canonicalize().unwrap().to_string_lossy().to_string();
+    let merc_url = merc_path
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
     let engine = Arc::new(TileEngine::new(32 * 1024 * 1024));
 
     let uri = format!(
@@ -146,10 +152,9 @@ fn strip_stage_prefix_edge_cases_and_query_preservation() {
     assert_eq!(strip_stage_prefix(&u_other, Some("prod")), (u_other, None));
 
     // Scheme and authority are preserved when stripping stage prefix
-    let u_full: lambda_http::http::Uri =
-        "https://tiles.example.com/prod/colorMaps/viridis?f=png"
-            .parse()
-            .unwrap();
+    let u_full: lambda_http::http::Uri = "https://tiles.example.com/prod/colorMaps/viridis?f=png"
+        .parse()
+        .unwrap();
     let (r_full, p_full) = strip_stage_prefix(&u_full, Some("prod"));
     assert_eq!(
         r_full.to_string(),
@@ -263,7 +268,10 @@ async fn apigw_v2_named_stage_strips_prefix_and_injects_forwarded_prefix() {
     );
     match resp.body() {
         Body::Text(body) => {
-            assert!(body.contains("viridis"), "expected viridis in colorMaps: {body}");
+            assert!(
+                body.contains("viridis"),
+                "expected viridis in colorMaps: {body}"
+            );
         }
         other => panic!("expected Body::Text for /colorMaps, got {other:?}"),
     }
@@ -552,7 +560,10 @@ async fn response_encoding_binary_text_empty_and_gzip_non_utf8_fallback() {
         .unwrap();
     let jpg_resp = lambda_handler(engine.clone(), jpg_req).await.unwrap();
     assert_eq!(jpg_resp.status(), 200);
-    assert_eq!(jpg_resp.headers().get("content-type").unwrap(), "image/jpeg");
+    assert_eq!(
+        jpg_resp.headers().get("content-type").unwrap(),
+        "image/jpeg"
+    );
     assert!(matches!(
         jpg_resp.body(),
         Body::Binary(b) if b.starts_with(&[0xFF, 0xD8, 0xFF])
@@ -682,7 +693,12 @@ async fn error_status_handling_400_404_405_and_options_head() {
     let resp_opt = lambda_handler(engine.clone(), req_opt).await.unwrap();
     assert_eq!(resp_opt.status(), 204);
     assert_eq!(resp_opt.body(), &Body::Empty);
-    assert!(resp_opt.headers().get("access-control-allow-methods").is_some());
+    assert!(
+        resp_opt
+            .headers()
+            .get("access-control-allow-methods")
+            .is_some()
+    );
 
     // HEAD /healthz -> 200 OK with Body::Empty
     let req_head = lambda_http::http::Request::builder()

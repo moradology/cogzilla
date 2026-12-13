@@ -6,11 +6,11 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use cogzilla_io::OpenedCog;
+use cogzilla_kernel::ResampleMode;
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
 use cogzilla_kernel::point_expr::{Kind, NumexprProgram as Program};
-use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::{SampleType};
+use cogzilla_raster::SampleType;
 use cogzilla_rt::{WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
 use cogzilla_zonal::PolygonMask;
 use serde_json::{Value, json};
@@ -24,11 +24,12 @@ use crate::work::{CANCEL_BLOCK_PIXELS, resize_lease_checked};
 
 use super::algorithms::BandAlgorithm;
 use super::warp_io::{
-    PlaneFloat, ResampledPlanesParams, WarpNearestParams, resampled_planes_typed, warp_nearest_typed,
+    PlaneFloat, ResampledPlanesParams, WarpNearestParams, resampled_planes_typed,
+    warp_nearest_typed,
 };
 use super::warp_math::{
-    AssetSpec, MAX_HELD_BYTES, PartSize, WarpPath, asset_bands, check_working_bytes,
-    create_fold, FoldMemory, part_dims, resize_nearest, warped_grid,
+    AssetSpec, FoldMemory, MAX_HELD_BYTES, PartSize, WarpPath, asset_bands, check_working_bytes,
+    create_fold, part_dims, resize_nearest, warped_grid,
 };
 
 /// The most pixels one feature's statistics may read.
@@ -82,9 +83,11 @@ pub fn polygons_of_collection(feature: &Value) -> Cow<'_, Value> {
                 into.extend(polygons);
                 true
             }),
-            Some("GeometryCollection") if depth < 16 => geometry["geometries"]
-                .as_array()
-                .is_some_and(|members| members.iter().all(|member| gather(member, into, depth + 1))),
+            Some("GeometryCollection") if depth < 16 => {
+                geometry["geometries"].as_array().is_some_and(|members| {
+                    members.iter().all(|member| gather(member, into, depth + 1))
+                })
+            }
             _ => false,
         }
     }
@@ -100,7 +103,8 @@ pub fn polygons_of_collection(feature: &Value) -> Cow<'_, Value> {
 }
 
 /// Callback that burns a [`PolygonMask`] onto a `(width, height)` grid over `bounds`.
-pub type BurnMaskCountsFn = fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<u32>, TilerError>;
+pub type BurnMaskCountsFn =
+    fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<u32>, TilerError>;
 
 struct StatsMeta {
     input_bands: usize,
@@ -111,8 +115,16 @@ struct StatsMeta {
 
 enum StatsAccum {
     AwaitingCompleteScene,
-    FillingCanvas { meta: StatsMeta, canvas: Vec<Vec<f64>> },
-    Folding { meta: StatsMeta, method: Selection, step: FoldStep<f64>, taken: usize },
+    FillingCanvas {
+        meta: StatsMeta,
+        canvas: Vec<Vec<f64>>,
+    },
+    Folding {
+        meta: StatsMeta,
+        method: Selection,
+        step: FoldStep<f64>,
+        taken: usize,
+    },
 }
 
 fn eval_program_into(
@@ -209,8 +221,10 @@ async fn read_stats_asset_planes<T: PlaneFloat, S: CogBlockStore>(
     match read {
         Ok(read) => {
             let (plan, described) = asset_bands(asset, read.len(), params.asset_as_band)?;
-            let read: Vec<Vec<T>> =
-                read.into_iter().map(|p| resize_nearest(p, size, dst_size)).collect();
+            let read: Vec<Vec<T>> = read
+                .into_iter()
+                .map(|p| resize_nearest(p, size, dst_size))
+                .collect();
             Ok(Some((plan.planes_typed(&read), described)))
         }
         Err(TilerError::NotFound(_)) => Ok(None),
@@ -242,7 +256,12 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
         probe.check()?;
         let mut cogs = Vec::with_capacity(hrefs.len());
         for href in &hrefs {
-            cogs.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, params.nodata))?);
+            cogs.push(
+                tiler
+                    .open_cog(href)
+                    .await
+                    .map(|c| tiler.store.with_nodata(&c, params.nodata))?,
+            );
         }
         let mut planes: Vec<Vec<f64>> = Vec::new();
         let mut names: Vec<String> = Vec::new();
@@ -254,15 +273,38 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 TilerError::BadRequest(format!("cannot place asset '{}' in WGS84", asset.name))
             })?;
             let own_bounds = grid.align(params.bbox);
-            let own = PartSize::Query { max_size: None, width: None, height: None };
+            let own = PartSize::Query {
+                max_size: None,
+                width: None,
+                height: None,
+            };
             let native = part_dims(own, own_bounds, grid.res);
             let (w, h) = part_dims(params.size, own_bounds, grid.res);
             let (own_bounds, native, w, h) = if pad > 0 {
-                let (span_x, span_y) = (own_bounds[2] - own_bounds[0], own_bounds[3] - own_bounds[1]);
-                let (grow_x, grow_y) = (pad as f64 * span_x / w as f64, pad as f64 * span_y / h as f64);
-                let grown = [own_bounds[0] - grow_x, own_bounds[1] - grow_y, own_bounds[2] + grow_x, own_bounds[3] + grow_y];
-                let more = |n: u64, grow: f64, span: f64| n + 2 * (grow / (span / n as f64)).round() as u64;
-                (grown, (more(native.0, grow_x, span_x), more(native.1, grow_y, span_y)), w + 2 * pad as u64, h + 2 * pad as u64)
+                let (span_x, span_y) =
+                    (own_bounds[2] - own_bounds[0], own_bounds[3] - own_bounds[1]);
+                let (grow_x, grow_y) = (
+                    pad as f64 * span_x / w as f64,
+                    pad as f64 * span_y / h as f64,
+                );
+                let grown = [
+                    own_bounds[0] - grow_x,
+                    own_bounds[1] - grow_y,
+                    own_bounds[2] + grow_x,
+                    own_bounds[3] + grow_y,
+                ];
+                let more = |n: u64, grow: f64, span: f64| {
+                    n + 2 * (grow / (span / n as f64)).round() as u64
+                };
+                (
+                    grown,
+                    (
+                        more(native.0, grow_x, span_x),
+                        more(native.1, grow_y, span_y),
+                    ),
+                    w + 2 * pad as u64,
+                    h + 2 * pad as u64,
+                )
             } else {
                 (own_bounds, native, w, h)
             };
@@ -282,25 +324,60 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 _ => params.reproject,
             };
             let all = usize::from(cog.index.full_res().samples_per_pixel);
-            let read_elem = if cog.index.full_res().sample_type.needs_f64() && !params.unscale { 8 } else { 4 };
+            let read_elem = if cog.index.full_res().sample_type.needs_f64() && !params.unscale {
+                8
+            } else {
+                4
+            };
             let pre_est = checked_working_bytes(&[all, size.0, size.1, read_elem])
-                .and_then(|r| r.checked_add(checked_working_bytes(&[planes.len().saturating_add(all), width, height, 8])?))
+                .and_then(|r| {
+                    r.checked_add(checked_working_bytes(&[
+                        planes.len().saturating_add(all),
+                        width,
+                        height,
+                        8,
+                    ])?)
+                })
                 .and_then(|s| s.checked_add(retained_bytes));
             resize_lease_checked(&tiler.working_mem, &mut work_lease, site, pre_est)?;
             let path = match &asset.indexes {
-                Some(indexes) if asset.expression.is_none() && indexes.len() != all => WarpPath::Blocks,
+                Some(indexes) if asset.expression.is_none() && indexes.len() != all => {
+                    WarpPath::Blocks
+                }
                 _ => WarpPath::Direct,
             };
             let loaded = if cog.index.full_res().sample_type.needs_f64() && !params.unscale {
                 read_stats_asset_planes::<f64, S>(
-                    tiler, work_lease.bytes(), cog, &crs, own_bounds, mercator,
-                    size, (width, height), native, path, resample, asset, params,
+                    tiler,
+                    work_lease.bytes(),
+                    cog,
+                    &crs,
+                    own_bounds,
+                    mercator,
+                    size,
+                    (width, height),
+                    native,
+                    path,
+                    resample,
+                    asset,
+                    params,
                 )
                 .await?
             } else {
                 read_stats_asset_planes::<f32, S>(
-                    tiler, work_lease.bytes(), cog, &crs, own_bounds, mercator,
-                    size, (width, height), native, path, resample, asset, params,
+                    tiler,
+                    work_lease.bytes(),
+                    cog,
+                    &crs,
+                    own_bounds,
+                    mercator,
+                    size,
+                    (width, height),
+                    native,
+                    path,
+                    resample,
+                    asset,
+                    params,
                 )
                 .await?
             };
@@ -325,19 +402,32 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
         let scene_whole = !params.unscale
             && assets.iter().all(|a| a.expression.is_none())
             && scene_dtype_rule.is_all_integer();
-        let scene_peak = |scenes_taken: usize, n_planes: usize, n_canvas: usize, has_prog: bool| -> Option<u64> {
+        let scene_peak = |scenes_taken: usize,
+                          n_planes: usize,
+                          n_canvas: usize,
+                          has_prog: bool|
+         -> Option<u64> {
             let n_px = width.checked_mul(height)?;
             let mut total = checked_working_bytes(&[n_planes, n_px, 8])?;
             if let Some(method) = params.selection {
                 total = total
                     .checked_add(Fold::<f64>::working_bytes(method, n_canvas, n_px) as u64)?
-                    .checked_add(Fold::<f64>::held_bytes(method, scenes_taken.max(1), n_canvas, n_px) as u64)?;
+                    .checked_add(Fold::<f64>::held_bytes(
+                        method,
+                        scenes_taken.max(1),
+                        n_canvas,
+                        n_px,
+                    ) as u64)?;
             } else {
                 total = total.checked_add(checked_working_bytes(&[n_canvas, n_px, 8])?)?;
             }
             if has_prog && let Some(method) = params.selection {
                 let score_n = usize::from(method.accepts_quality_expr()) * n_planes;
-                total = total.checked_add(checked_working_bytes(&[n_canvas.checked_add(score_n)?, n_px, 8])?)?;
+                total = total.checked_add(checked_working_bytes(&[
+                    n_canvas.checked_add(score_n)?,
+                    n_px,
+                    8,
+                ])?)?;
             }
             Some(total)
         };
@@ -348,7 +438,8 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             let input_bands = planes.len();
             let (program, descriptions) = match params.expression {
                 Some(expression) => {
-                    let parsed = Program::parse(expression, input_bands).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+                    let parsed = Program::parse(expression, input_bands)
+                        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
                     let described = cogzilla_kernel::point_expr::describe(&parsed, &names);
                     (Some(parsed), described)
                 }
@@ -367,7 +458,9 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                         "pixel_selection by the last band needs at least two bands".into(),
                     ));
                 }
-                if Fold::<f64>::held_bytes(method, scene_count, canvas_bands, width * height) > MAX_HELD_BYTES {
+                if Fold::<f64>::held_bytes(method, scene_count, canvas_bands, width * height)
+                    > MAX_HELD_BYTES
+                {
                     return Err(TilerError::BadRequest(format!(
                         "{scene_count} items are too many for pixel_selection={} at this size; narrow the search, lower items_limit or pass max_size",
                         method.name()
@@ -387,7 +480,12 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 site,
                 scene_peak(1, input_bands, canvas_bands, program.is_some()),
             )?;
-            let meta = StatsMeta { input_bands, descriptions, program, whole: scene_whole };
+            let meta = StatsMeta {
+                input_bands,
+                descriptions,
+                program,
+                whole: scene_whole,
+            };
             accum = if let Some(method) = params.selection {
                 let score_bands = if meta.program.is_some() && method.accepts_quality_expr() {
                     input_bands
@@ -412,7 +510,11 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 StatsAccum::Folding {
                     meta,
                     method,
-                    step: FoldStep::Continue(OpenFold::new(new.absent_as(absent), first_st, scene_dtype_rule)),
+                    step: FoldStep::Continue(OpenFold::new(
+                        new.absent_as(absent),
+                        first_st,
+                        scene_dtype_rule,
+                    )),
                     taken: 0,
                 }
             } else {
@@ -422,7 +524,9 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 }
             };
         } else {
-            let (StatsAccum::FillingCanvas { meta, .. } | StatsAccum::Folding { meta, .. }) = &mut accum else {
+            let (StatsAccum::FillingCanvas { meta, .. } | StatsAccum::Folding { meta, .. }) =
+                &mut accum
+            else {
                 unreachable!();
             };
             if planes.len() != meta.input_bands {
@@ -437,7 +541,8 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
         accum = match accum {
             StatsAccum::AwaitingCompleteScene => unreachable!(),
             StatsAccum::FillingCanvas { meta, mut canvas } => {
-                retained_bytes = checked_working_bytes(&[canvas.len(), width, height, 8]).unwrap_or(u64::MAX);
+                retained_bytes =
+                    checked_working_bytes(&[canvas.len(), width, height, 8]).unwrap_or(u64::MAX);
                 if let Some(ref program) = meta.program {
                     eval_program_into(program, &planes, &mut canvas, params.single, &probe)?;
                 } else {
@@ -452,7 +557,12 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 done = canvas.iter().all(|band| band.iter().all(|v| !v.is_nan()));
                 StatsAccum::FillingCanvas { meta, canvas }
             }
-            StatsAccum::Folding { meta, method, step, mut taken } => {
+            StatsAccum::Folding {
+                meta,
+                method,
+                step,
+                mut taken,
+            } => {
                 let canvas_bands = meta.descriptions.len();
                 taken += 1;
                 if taken > 1 {
@@ -463,12 +573,27 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                         scene_peak(taken, planes.len(), canvas_bands, meta.program.is_some()),
                     )?;
                 }
-                retained_bytes = (Fold::<f64>::working_bytes(method, canvas_bands, width * height) as u64)
-                    .saturating_add(Fold::<f64>::held_bytes(method, taken, canvas_bands, width * height) as u64);
-                let scene_integer = meta.program.as_ref().is_none_or(|p| p.kind() == Kind::Whole) && scene_whole;
-                let score_planes_opt = (meta.program.is_some() && method.accepts_quality_expr()).then(|| {
-                    planes.iter().flatten().map(|v| if v.is_finite() { *v } else { f64::NAN }).collect::<Vec<f64>>()
-                });
+                retained_bytes = (Fold::<f64>::working_bytes(method, canvas_bands, width * height)
+                    as u64)
+                    .saturating_add(Fold::<f64>::held_bytes(
+                        method,
+                        taken,
+                        canvas_bands,
+                        width * height,
+                    ) as u64);
+                let scene_integer = meta
+                    .program
+                    .as_ref()
+                    .is_none_or(|p| p.kind() == Kind::Whole)
+                    && scene_whole;
+                let score_planes_opt = (meta.program.is_some() && method.accepts_quality_expr())
+                    .then(|| {
+                        planes
+                            .iter()
+                            .flatten()
+                            .map(|v| if v.is_finite() { *v } else { f64::NAN })
+                            .collect::<Vec<f64>>()
+                    });
                 let bands = match &meta.program {
                     Some(program) => {
                         let mut bands = vec![vec![f64::NAN; width * height]; canvas_bands];
@@ -479,9 +604,17 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 };
                 let step = match step {
                     FoldStep::Continue(open) => {
-                        let values = bands.iter().flatten().map(|v| if v.is_finite() { *v } else { f64::NAN });
+                        let values = bands
+                            .iter()
+                            .flatten()
+                            .map(|v| if v.is_finite() { *v } else { f64::NAN });
                         if let Some(ref score_flat) = score_planes_opt {
-                            open.push_scene_with_score_planes(values, score_flat, scene_dtype_rule, scene_integer)
+                            open.push_scene_with_score_planes(
+                                values,
+                                score_flat,
+                                scene_dtype_rule,
+                                scene_integer,
+                            )
                         } else {
                             open.push_scene(values, scene_dtype_rule, scene_integer)
                         }
@@ -489,7 +622,12 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                     done_step @ FoldStep::Done(_) => done_step,
                 };
                 done = step.is_done();
-                StatsAccum::Folding { meta, method, step, taken }
+                StatsAccum::Folding {
+                    meta,
+                    method,
+                    step,
+                    taken,
+                }
             }
         };
         used.push(name);
@@ -504,10 +642,23 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
         }
         StatsAccum::Folding { mut meta, step, .. } => {
             let canvas = if let Some(selected) = step.into_closed().into_parts().0.finish() {
-                let bools = meta.program.as_ref().is_some_and(|p| p.kind() == Kind::Bool);
-                let cast = |v: f64| if bools && v.is_finite() { f64::from(u8::from(v != 0.0)) } else { v + 0.0 };
+                let bools = meta
+                    .program
+                    .as_ref()
+                    .is_some_and(|p| p.kind() == Kind::Bool);
+                let cast = |v: f64| {
+                    if bools && v.is_finite() {
+                        f64::from(u8::from(v != 0.0))
+                    } else {
+                        v + 0.0
+                    }
+                };
                 meta.descriptions.truncate(selected.bands);
-                selected.values.chunks(width * height).map(|band| band.iter().map(|&v| cast(v)).collect()).collect()
+                selected
+                    .values
+                    .chunks(width * height)
+                    .map(|band| band.iter().map(|&v| cast(v)).collect())
+                    .collect()
             } else {
                 vec![vec![f64::NAN; width * height]; meta.descriptions.len()]
             };
@@ -525,10 +676,19 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 b.checked_add(mask_b)
             });
         resize_lease_checked(&tiler.working_mem, &mut work_lease, site, alg_est)?;
-        let whole = whole && (program.is_none() || canvas.iter().flatten().all(|v| v.is_nan() || v.fract() == 0.0));
-        let raw_pixel = ((bounds[2] - bounds[0]) / width as f64, (bounds[3] - bounds[1]) / height as f64);
+        let whole = whole
+            && (program.is_none()
+                || canvas
+                    .iter()
+                    .flatten()
+                    .all(|v| v.is_nan() || v.fract() == 0.0));
+        let raw_pixel = (
+            (bounds[2] - bounds[0]) / width as f64,
+            (bounds[3] - bounds[1]) / height as f64,
+        );
         let alg_pixel = if !mercator {
-            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bounds[1] + bounds[3]));
+            let (mx, my) =
+                cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bounds[1] + bounds[3]));
             (raw_pixel.0 * mx, raw_pixel.1 * my)
         } else if algorithm.uses_ground_meters() {
             let c = cogzilla_proj::mercator_cos_lat(0.5 * (bounds[1] + bounds[3]));
@@ -616,7 +776,8 @@ pub async fn resolve_empty_stats_descriptions<S: CogBlockStore>(
             continue;
         }
         let mut descs = if let Some(expr) = expression {
-            let parsed = Program::parse(expr, names.len()).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+            let parsed = Program::parse(expr, names.len())
+                .map_err(|e| TilerError::BadRequest(e.to_string()))?;
             cogzilla_kernel::point_expr::describe(&parsed, &names)
         } else {
             names

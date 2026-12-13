@@ -138,8 +138,11 @@ impl BarrierRangeServer {
             Arc::clone(&status_412_count),
         );
         let server = MockHttpServer::spawn_async(move |req| {
-            let (origin_s, gate_s, c412_s) =
-                (Arc::clone(&origin_c), Arc::clone(&gate_c), Arc::clone(&c412));
+            let (origin_s, gate_s, c412_s) = (
+                Arc::clone(&origin_c),
+                Arc::clone(&gate_c),
+                Arc::clone(&c412),
+            );
             async move {
                 // Check if this Range read trips the armed barrier.
                 let matched_arm = if let Some((start, _)) = req.range_span(usize::MAX) {
@@ -253,10 +256,17 @@ async fn cache_generation_linearizability_impl() {
     ));
 
     // Warm Gen A block 0 (z=12 top-left child tile -> pixel value 10).
-    let uri_blk0 = format!("/cog/tiles/WebMercatorQuad/12/652/1580.npy?url={}", srv1.url);
+    let uri_blk0 = format!(
+        "/cog/tiles/WebMercatorQuad/12/652/1580.npy?url={}",
+        srv1.url
+    );
     let r_a0 = get(&engine1, &uri_blk0).await;
     assert_eq!(r_a0.status, StatusCode::OK);
-    assert!(parse_u8_npy_band0(&r_a0.body, 256, 256).iter().all(|&v| v == 10));
+    assert!(
+        parse_u8_npy_band0(&r_a0.body, 256, 256)
+            .iter()
+            .all(|&v| v == 10)
+    );
 
     // Arm barrier for a non-leading data block (offset >= 65536) on the z=10 tile that spans
     // ALL 16 blocks (including cached block 0 + uncached block 15), evaluating If-Match AFTER swap!
@@ -274,15 +284,27 @@ async fn cache_generation_linearizability_impl() {
     srv1.gate.release_one();
 
     let r_full = inflight_full.await.unwrap();
-    assert_eq!(r_full.status, StatusCode::OK, "server must recover from 412 cleanly");
+    assert_eq!(
+        r_full.status,
+        StatusCode::OK,
+        "server must recover from 412 cleanly"
+    );
     let px_full = parse_u8_npy_band0(&r_full.body, 256, 256);
     assert!(
         px_full.iter().all(|&v| (40..=43).contains(&v)),
         "Schedule 1: full tile spanning cached block 0 and bottom-right must contain 100% Gen B (40..=43), never a torn A+B mix!"
     );
     // Confirm both top-left (block 0 = 40) and bottom-right (block 3 = 43) are present from Gen B.
-    assert_eq!(px_full[10 * 256 + 10], 40, "top-left corner must be refreshed Gen B block 0 (40)");
-    assert_eq!(px_full[245 * 256 + 245], 43, "bottom-right corner must be Gen B block 3 (43)");
+    assert_eq!(
+        px_full[10 * 256 + 10],
+        40,
+        "top-left corner must be refreshed Gen B block 0 (40)"
+    );
+    assert_eq!(
+        px_full[245 * 256 + 245],
+        43,
+        "bottom-right corner must be Gen B block 3 (43)"
+    );
     assert!(
         srv1.status_412_count.load(Ordering::Relaxed) >= 1,
         "Schedule 1 must have actually observed a 412 Precondition Failed"
@@ -300,14 +322,21 @@ async fn cache_generation_linearizability_impl() {
         32 * 1024 * 1024,
     ));
 
-    let uri_s2 = format!("/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={}", srv2.url);
+    let uri_s2 = format!(
+        "/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={}",
+        srv2.url
+    );
     let r_warm_a = get(&engine2, &uri_s2).await;
     assert_eq!(r_warm_a.status, StatusCode::OK);
     let etag_a = r_warm_a
         .header("etag")
         .expect("tile response must carry ETag")
         .to_string();
-    assert!(parse_u8_npy_band0(&r_warm_a.body, 256, 256).iter().all(|&v| v == 25));
+    assert!(
+        parse_u8_npy_band0(&r_warm_a.body, 256, 256)
+            .iter()
+            .all(|&v| v == 25)
+    );
     engine2.tile_cache.clear();
     store2.cache.clear();
     store2.raw_cache.clear();
@@ -332,7 +361,11 @@ async fn cache_generation_linearizability_impl() {
     assert_eq!(r_b.status, StatusCode::OK);
     let etag_b = r_b.header("etag").expect("Gen B ETag").to_string();
     assert_ne!(etag_a, etag_b, "Gen A and Gen B tile ETags must differ");
-    assert!(parse_u8_npy_band0(&r_b.body, 256, 256).iter().all(|&v| v == 43));
+    assert!(
+        parse_u8_npy_band0(&r_b.body, 256, 256)
+            .iter()
+            .all(|&v| v == 43)
+    );
 
     // Release slow A -> assert A actually succeeded with Gen A's pixels (25), proving a genuine
     // successful late-A completion attempted to publish without clobbering B in `TileCache`!
@@ -341,9 +374,15 @@ async fn cache_generation_linearizability_impl() {
         .await
         .expect("slow_a join timeout")
         .unwrap();
-    assert_eq!(r_slow_a.status, StatusCode::OK, "detached slow_a must finish cleanly");
+    assert_eq!(
+        r_slow_a.status,
+        StatusCode::OK,
+        "detached slow_a must finish cleanly"
+    );
     assert!(
-        parse_u8_npy_band0(&r_slow_a.body, 256, 256).iter().all(|&v| v == 25),
+        parse_u8_npy_band0(&r_slow_a.body, 256, 256)
+            .iter()
+            .all(|&v| v == 25),
         "detached slow_a must have completed with genuine Gen A pixels (25)"
     );
 
@@ -359,7 +398,9 @@ async fn cache_generation_linearizability_impl() {
         "If-None-Match: A after invalidation must return 200 OK (not 304)"
     );
     assert!(
-        parse_u8_npy_band0(&r_stale_inm.body, 256, 256).iter().all(|&v| v == 43),
+        parse_u8_npy_band0(&r_stale_inm.body, 256, 256)
+            .iter()
+            .all(|&v| v == 43),
         "If-None-Match: A must return 100% Gen B pixels (43), never clobbered by late A"
     );
     assert_eq!(

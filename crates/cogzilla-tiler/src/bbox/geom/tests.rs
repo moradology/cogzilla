@@ -15,9 +15,7 @@ use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 
-use super::{
-    BboxGridGeomParams, build_bbox_grid_geom, is_separable_crs, select_ifd_for_bbox,
-};
+use super::{BboxGridGeomParams, build_bbox_grid_geom, is_separable_crs, select_ifd_for_bbox};
 
 fn make_cog(
     w: u32,
@@ -88,7 +86,14 @@ async fn metatile_overview_threshold_on_adjacent_reprojected_grids() {
     // The 2x UTM overview has 37 km pixels. A 20-degree tile near the
     // central meridian selects full resolution, while its eastern neighbor
     // crosses the overview threshold at the same destination pixel size.
-    let bytes = make_cog(64, 64, [0., 0., 1_184_000., 1_184_000.], 32631, Some(16), true);
+    let bytes = make_cog(
+        64,
+        64,
+        [0., 0., 1_184_000., 1_184_000.],
+        32631,
+        Some(16),
+        true,
+    );
     let (ctx, cog) = open_cog("mem://overview-threshold", bytes).await;
     let reader = crate::CogReader::from_opened(Arc::new(ctx), cog);
     let plan = crate::RenderPlan {
@@ -96,7 +101,8 @@ async fn metatile_overview_threshold_on_adjacent_reprojected_grids() {
         ..Default::default()
     };
     let overview = |left, right, width| {
-        let grid = crate::GeoBox::from_bbox([left, -10., right, 10.], CrsModel::WGS84, width, 64).unwrap();
+        let grid =
+            crate::GeoBox::from_bbox([left, -10., right, 10.], CrsModel::WGS84, width, 64).unwrap();
         reader.rgba_overview(&grid, &plan).unwrap()
     };
     assert_eq!(overview(-7., 13., 64), 0);
@@ -174,16 +180,9 @@ async fn select_ifd_for_bbox_overviews_native_preview_and_crs_variants() {
     let utm31n = CrsModel::from_epsg(32631).expect("UTM 31N");
     let (ux0, uy0) = utm31n.from_lonlat_deg(1.0, 10.0);
     let (ux1, uy1) = utm31n.from_lonlat_deg(5.0, 14.0);
-    let (_, _, _, _, u_rx, u_ry) = select_ifd_for_bbox(
-        &ctx,
-        &cog,
-        [ux0, uy0, ux1, uy1],
-        &utm31n,
-        false,
-        16,
-        16,
-    )
-    .expect("UTM dst select_ifd");
+    let (_, _, _, _, u_rx, u_ry) =
+        select_ifd_for_bbox(&ctx, &cog, [ux0, uy0, ux1, uy1], &utm31n, false, 16, 16)
+            .expect("UTM dst select_ifd");
     assert!(u_rx.is_finite() && u_rx > 0.0);
     assert!(u_ry.is_finite() && u_ry > 0.0);
 }
@@ -205,7 +204,10 @@ async fn select_ifd_for_bbox_antimeridian_wrap_and_utm_out_of_domain_fallback() 
     .expect("antimeridian select_ifd");
     assert!((dlx - 1.0).abs() < 1e-9 && (dly - 1.0).abs() < 1e-9);
     // Wrapped dx1 must be ~1.0° (NOT ~359°!)
-    assert!((rx - 1.0).abs() < 1e-4, "expected wrapped rx ~1.0, got {rx}");
+    assert!(
+        (rx - 1.0).abs() < 1e-4,
+        "expected wrapped rx ~1.0, got {rx}"
+    );
     assert!((ry - 1.0).abs() < 1e-4, "expected ry ~1.0, got {ry}");
 
     // 2. UTM 10N (~ -123° lon) queried with global bbox [-180, -60, 180, 60]:
@@ -293,16 +295,8 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
 
     // 2. Separable sub-bbox [16, 16, 48, 48] at 32x32 -> covers internal tiles 1..=2
     let sub_bbox = [16.0, 16.0, 48.0, 48.0];
-    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) = select_ifd_for_bbox(
-        &ctx,
-        &cog,
-        sub_bbox,
-        wgs84_ref(),
-        false,
-        32,
-        32,
-    )
-    .unwrap();
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
+        select_ifd_for_bbox(&ctx, &cog, sub_bbox, wgs84_ref(), false, 32, 32).unwrap();
     let sep = build_bbox_grid_geom(
         &ctx,
         &Default::default(),
@@ -365,12 +359,21 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
     )
     .await
     .expect("separable masked geom");
-    assert!(matches!(masked.coord_map, BboxCoordMap::SeparableMasked { .. }));
+    assert!(matches!(
+        masked.coord_map,
+        BboxCoordMap::SeparableMasked { .. }
+    ));
     // Pixel (9, 22) -> lon=25.5, lat=25.5 (inside [20..30, 20..30]); pixel (0, 0) -> lon=16.5, lat=47.5 (outside)
     let (u_in, v_in) = masked.coord_map.uv(9, 22, 32, 32);
     let (u_out, v_out) = masked.coord_map.uv(0, 0, 32, 32);
-    assert!(u_in.is_finite() && v_in.is_finite(), "inside polygon should be finite");
-    assert!(u_out.is_nan() && v_out.is_nan(), "outside polygon should be NaN");
+    assert!(
+        u_in.is_finite() && v_in.is_finite(),
+        "inside polygon should be finite"
+    );
+    assert!(
+        u_out.is_nan() && v_out.is_nan(),
+        "outside polygon should be NaN"
+    );
 
     // 4. Disjoint PolygonMask inside an overlapping bbox -> empty_but_overlapping collapses tile range to (0,0,0,0)
     let (poly_disjoint, _) = PolygonMask::from_geojson(&serde_json::json!({
@@ -404,7 +407,15 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
     )
     .await
     .expect("disjoint mask inside overlapping bbox should not error");
-    assert_eq!((empty_masked.tx0, empty_masked.tx1, empty_masked.ty0, empty_masked.ty1), (0, 0, 0, 0));
+    assert_eq!(
+        (
+            empty_masked.tx0,
+            empty_masked.tx1,
+            empty_masked.ty0,
+            empty_masked.ty1
+        ),
+        (0, 0, 0, 0)
+    );
 }
 
 #[tokio::test]
@@ -424,18 +435,16 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
     let utm10 = CrsModel::from_epsg(32610).unwrap();
     let (lon0, lat0) = utm10.to_lonlat_deg(504_000.0, 4_104_000.0);
     let (lon1, lat1) = utm10.to_lonlat_deg(512_000.0, 4_112_000.0);
-    let center_bbox = [lon0.min(lon1), lat0.min(lat1), lon0.max(lon1), lat0.max(lat1)];
+    let center_bbox = [
+        lon0.min(lon1),
+        lat0.min(lat1),
+        lon0.max(lon1),
+        lat0.max(lat1),
+    ];
 
-    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) = select_ifd_for_bbox(
-        &ctx,
-        &cog,
-        center_bbox,
-        wgs84_ref(),
-        false,
-        16,
-        16,
-    )
-    .expect("select_ifd for UTM");
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
+        select_ifd_for_bbox(&ctx, &cog, center_bbox, wgs84_ref(), false, 16, 16)
+            .expect("select_ifd for UTM");
     let geom = build_bbox_grid_geom(
         &ctx,
         &Default::default(),
@@ -475,16 +484,9 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
 
     // Request completely outside UTM raster bounds -> NotFound
     let oob_bbox = [10.0, 10.0, 20.0, 20.0];
-    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) = select_ifd_for_bbox(
-        &ctx,
-        &cog,
-        oob_bbox,
-        wgs84_ref(),
-        false,
-        8,
-        8,
-    )
-    .expect("select_ifd OOB");
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
+        select_ifd_for_bbox(&ctx, &cog, oob_bbox, wgs84_ref(), false, 8, 8)
+            .expect("select_ifd OOB");
     let err = build_bbox_grid_geom(
         &ctx,
         &Default::default(),
@@ -528,16 +530,8 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
 
     // Interior of tile (1, 1) near its edges: [16.5, 32.5, 31.5, 47.5] at 15x15 (1:1 scale)
     let inner_bbox = [16.5, 32.5, 31.5, 47.5];
-    let (crs, ifd_idx, dlx, dly, rx, ry) = select_ifd_for_bbox(
-        &ctx,
-        &cog,
-        inner_bbox,
-        wgs84_ref(),
-        false,
-        15,
-        15,
-    )
-    .unwrap();
+    let (crs, ifd_idx, dlx, dly, rx, ry) =
+        select_ifd_for_bbox(&ctx, &cog, inner_bbox, wgs84_ref(), false, 15, 15).unwrap();
 
     let make_params = |resample, halo_out_px| BboxGridGeomParams {
         crs: &crs,
@@ -560,36 +554,49 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
     };
 
     // Nearest without halo stays strictly inside tile (1, 1)
-    let nearest = build_bbox_grid_geom(&ctx, &Default::default(), &cog, make_params(ResampleMode::Nearest, 0))
-        .await
-        .unwrap();
+    let nearest = build_bbox_grid_geom(
+        &ctx,
+        &Default::default(),
+        &cog,
+        make_params(ResampleMode::Nearest, 0),
+    )
+    .await
+    .unwrap();
     assert!(!nearest.widen_kernel);
-    assert_eq!((nearest.tx0, nearest.tx1, nearest.ty0, nearest.ty1), (1, 1, 1, 1));
+    assert_eq!(
+        (nearest.tx0, nearest.tx1, nearest.ty0, nearest.ty1),
+        (1, 1, 1, 1)
+    );
 
     // Lanczos margin (lo=2, hi=3) crosses boundaries into neighboring tiles 0..=2
-    let lanczos = build_bbox_grid_geom(&ctx, &Default::default(), &cog, make_params(ResampleMode::Lanczos, 0))
-        .await
-        .unwrap();
-    assert_eq!((lanczos.tx0, lanczos.tx1, lanczos.ty0, lanczos.ty1), (0, 2, 0, 2));
+    let lanczos = build_bbox_grid_geom(
+        &ctx,
+        &Default::default(),
+        &cog,
+        make_params(ResampleMode::Lanczos, 0),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (lanczos.tx0, lanczos.tx1, lanczos.ty0, lanczos.ty1),
+        (0, 2, 0, 2)
+    );
 
     // Nearest with halo_out_px=2 also expands into neighboring tiles 0..=2
-    let halo = build_bbox_grid_geom(&ctx, &Default::default(), &cog, make_params(ResampleMode::Nearest, 2))
-        .await
-        .unwrap();
+    let halo = build_bbox_grid_geom(
+        &ctx,
+        &Default::default(),
+        &cog,
+        make_params(ResampleMode::Nearest, 2),
+    )
+    .await
+    .unwrap();
     assert_eq!((halo.tx0, halo.tx1, halo.ty0, halo.ty1), (0, 2, 0, 2));
 
     // 4x downscale over tile (1, 1) with Bilinear triggers kernel widening
     let tile_bbox = [16.0, 32.0, 32.0, 48.0];
-    let (crs, ifd_idx, dlx, dly, rx, ry) = select_ifd_for_bbox(
-        &ctx,
-        &cog,
-        tile_bbox,
-        wgs84_ref(),
-        false,
-        4,
-        4,
-    )
-    .unwrap();
+    let (crs, ifd_idx, dlx, dly, rx, ry) =
+        select_ifd_for_bbox(&ctx, &cog, tile_bbox, wgs84_ref(), false, 4, 4).unwrap();
     let widened = build_bbox_grid_geom(
         &ctx,
         &Default::default(),
@@ -616,9 +623,15 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
     )
     .await
     .unwrap();
-    assert!(widened.widen_kernel, "4x Bilinear downscale should widen kernel");
+    assert!(
+        widened.widen_kernel,
+        "4x Bilinear downscale should widen kernel"
+    );
     assert!((widened.footprint_sx - 4.0).abs() < 1e-4);
-    assert_eq!((widened.tx0, widened.tx1, widened.ty0, widened.ty1), (0, 2, 0, 2));
+    assert_eq!(
+        (widened.tx0, widened.tx1, widened.ty0, widened.ty1),
+        (0, 2, 0, 2)
+    );
 
     // Footprint mode (Average) at 4x downscale uses exact footprint bounds without kernel widening
     let avg = build_bbox_grid_geom(

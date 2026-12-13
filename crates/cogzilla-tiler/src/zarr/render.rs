@@ -4,35 +4,35 @@
 //! generic over [`cogzilla_zarr::ZarrStore`]. Uses [`crate::algorithms::resolve_dem_spec`]
 //! as the single authoritative DEM algorithm resolver (#848).
 
-use bytes::Bytes;
-use cogzilla_kernel::{BandSource, ColormapName, DemAlgorithm, OutputFormat, ResampleMode, SingleBandStyle};
 use crate::ExprProgram;
+use crate::PolygonMask;
+use bytes::Bytes;
+use cogzilla_kernel::{
+    BandSource, ColormapName, DemAlgorithm, OutputFormat, ResampleMode, SingleBandStyle,
+};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{ComplexMode, SampleType};
 use cogzilla_zarr::{TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
-use crate::PolygonMask;
 
 use crate::gpu::{
     GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult, MultiBandCacheKey, SlabCacheKey,
     ZarrGpuSourceKey,
 };
 use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
-use crate::zarr::grid_coords::{
-    BuiltZarrRectCoords, ZarrRectCoordsParams, build_zarr_rect_coords,
-};
+use crate::zarr::grid_coords::{BuiltZarrRectCoords, ZarrRectCoordsParams, build_zarr_rect_coords};
 
 pub use super::render_encode::{
     ZarrExactInt64EncodeParams, ZarrF64EncodeParams, configure_band_source,
     encode_zarr_exact_int64_plane, encode_zarr_f64_plane, encode_zarr_npy, encode_zarr_plane_typed,
     encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif, f32_plane_to_le_bytes,
-    resolve_zarr_tif_dtype, zarr_jxl_styling, zarr_scientific_jxl_kind,
-    zarr_exact_int64_dtype, zarr_wide_f64_dtype,
+    resolve_zarr_tif_dtype, zarr_exact_int64_dtype, zarr_jxl_styling, zarr_scientific_jxl_kind,
+    zarr_wide_f64_dtype,
 };
 pub use super::selection::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrNonSpatialSliceParams,
-    ZarrRenderOpts, ZarrRenderSpec, ZarrSelectionParams, coord_range_hint,
-    effective_zarr_nodata, find_coord_meta, resolve_non_spatial_slices_parts,
-    resolve_temporal_axis_and_slices, resolve_zarr_selection,
+    ZarrRenderOpts, ZarrRenderSpec, ZarrSelectionParams, coord_range_hint, effective_zarr_nodata,
+    find_coord_meta, resolve_non_spatial_slices_parts, resolve_temporal_axis_and_slices,
+    resolve_zarr_selection,
 };
 
 /// Build a [`crate::plan::RenderPlan`] for Zarr raster output when the output format, target EPSG,
@@ -117,7 +117,11 @@ pub fn try_build_zarr_render_plan(
             math: math.clone(),
         },
         (Some(ZarrAlg::Speckle(alg)), None) => {
-            let def_r = if alg.to_db() { (-25.0, 0.0) } else { (0.0, 0.5) };
+            let def_r = if alg.to_db() {
+                (-25.0, 0.0)
+            } else {
+                (0.0, 0.5)
+            };
             let r = opts.rescale.unwrap_or(def_r);
             RenderStyle::Speckle {
                 bands_1based: vec![1],
@@ -422,12 +426,8 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         .and_then(GpuBboxResult::into_bytes)?;
         return Some(match fmt {
             OutputFormat::RawF32 => {
-                let kind = resolve_zarr_tif_dtype(
-                    src_dtype,
-                    opts,
-                    Some(spec),
-                    selection.is_temporal(),
-                );
+                let kind =
+                    resolve_zarr_tif_dtype(src_dtype, opts, Some(spec), selection.is_temporal());
                 encode_zarr_raw_tif(&raw_opt, out_w, out_h, dst_bounds, dst_epsg, opts, kind)
             }
             OutputFormat::Npy => {
@@ -722,13 +722,7 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
             ),
         });
     }
-    zarr_scientific_jxl_kind(
-        sel_var.meta.dtype,
-        opts,
-        spec,
-        fmt,
-        selection.is_temporal(),
-    )?;
+    zarr_scientific_jxl_kind(sel_var.meta.dtype, opts, spec, fmt, selection.is_temporal())?;
     let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
         dst_crs,
         dst_bounds,
@@ -764,12 +758,17 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         .with_slices(&sel_var.dims, pinned)
         .with_concurrency(16)
         .with_caps(*caps)
-        .read_chunk_window_exact_int64_with_probe(ctx.var.store, opts.nodata, &crate::work::current_cancel_probe())
+        .read_chunk_window_exact_int64_with_probe(
+            ctx.var.store,
+            opts.nodata,
+            &crate::work::current_cancel_probe(),
+        )
         .await?;
         ctx.var.caches.record_exact_int64_window_metrics(&exact_win);
-        let plane = built
-            .coords
-            .sample_plane_cpu_exact_int64(&exact_win, built.grid_w, built.grid_h);
+        let plane =
+            built
+                .coords
+                .sample_plane_cpu_exact_int64(&exact_win, built.grid_w, built.grid_h);
         return Ok((
             encode_zarr_exact_int64_plane(&ZarrExactInt64EncodeParams {
                 plane: &plane,
@@ -883,7 +882,12 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
             let wb_h = ctx
                 .read_window(
                     selection,
-                    (halo_built.wx0, halo_built.wy0, halo_built.wx1, halo_built.wy1),
+                    (
+                        halo_built.wx0,
+                        halo_built.wy0,
+                        halo_built.wx1,
+                        halo_built.wy1,
+                    ),
                     16,
                     caps,
                     opts.nodata,

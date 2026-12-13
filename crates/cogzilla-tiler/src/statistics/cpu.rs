@@ -10,8 +10,8 @@ use super::expr::{
     ExprStatsParams, build_stats_separable_coords, compute_expression_statistics_cpu,
     stats_band_blocks,
 };
-use super::{band_hist_dtype, band_unscale_needs_f64, scale_offset_needs_f64};
 use super::tiles::StatsTiles;
+use super::{band_hist_dtype, band_unscale_needs_f64, scale_offset_needs_f64};
 
 pub(super) struct CpuStatsParams<'a> {
     pub(super) cog: &'a OpenedCog,
@@ -52,7 +52,11 @@ pub(super) fn run_parallel_gpu_stats<T: Sync>(
     eval: impl Fn(usize, &T) -> Option<(String, serde_json::Value)> + Sync,
 ) -> Option<serde_json::Value> {
     let results: Vec<Option<(String, serde_json::Value)>> = if items.len() <= 1 {
-        items.iter().enumerate().map(|(i, item)| eval(i, item)).collect()
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| eval(i, item))
+            .collect()
     } else {
         let max_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -150,13 +154,20 @@ impl StatsTileSampler<'_> {
         let tx = (ti as u32) % self.ifd.tiles_across;
         let ty = (ti as u32) / self.ifd.tiles_across;
         let x_max = (self.ifd.width - tx * self.ifd.tile_width).min(self.ifd.tile_width) as usize;
-        let y_max = (self.ifd.height - ty * self.ifd.tile_height).min(self.ifd.tile_height) as usize;
+        let y_max =
+            (self.ifd.height - ty * self.ifd.tile_height).min(self.ifd.tile_height) as usize;
         let tw = self.ifd.tile_width as usize;
         if let (Some(xs_all), Some(ys_all)) = (self.tile_xs, self.tile_ys) {
             let xs = &xs_all[tx as usize];
             let ys = &ys_all[ty as usize];
             if !xs.is_empty() && !ys.is_empty() {
-                let _ = acc.push_tile_coords(&cogzilla_zonal::band_data(&band.data), tw, xs, ys, transform);
+                let _ = acc.push_tile_coords(
+                    &cogzilla_zonal::band_data(&band.data),
+                    tw,
+                    xs,
+                    ys,
+                    transform,
+                );
             }
         } else if self.step > 1 {
             let x0_tile = (tx * self.ifd.tile_width) as usize;
@@ -188,10 +199,23 @@ impl StatsTileSampler<'_> {
             );
         } else if let Some(masks) = self.tile_masks {
             if let Some(ref mask_bits) = masks[ti] {
-                let _ = acc.push_tile_masked(&cogzilla_zonal::band_data(&band.data), tw, x_max, y_max, mask_bits, transform);
+                let _ = acc.push_tile_masked(
+                    &cogzilla_zonal::band_data(&band.data),
+                    tw,
+                    x_max,
+                    y_max,
+                    mask_bits,
+                    transform,
+                );
             }
         } else {
-            let _ = acc.push_tile_unmasked(&cogzilla_zonal::band_data(&band.data), tw, x_max, y_max, transform);
+            let _ = acc.push_tile_unmasked(
+                &cogzilla_zonal::band_data(&band.data),
+                tw,
+                x_max,
+                y_max,
+                transform,
+            );
         }
     }
 }
@@ -368,7 +392,10 @@ pub(super) fn compute_statistics_checked(
                         .and_then(crate::gpu::GpuBboxResult::into_stats)?;
                     let bname = format!("b{}", b + 1);
                     let dtype = cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale);
-                    Some((bname.clone(), gpu_band_stats_to_json(&gs, total_pixels, &bname, opts, dtype, None)?))
+                    Some((
+                        bname.clone(),
+                        gpu_band_stats_to_json(&gs, total_pixels, &bname, opts, dtype, None)?,
+                    ))
                 }) {
                     return Ok(gpu_val);
                 }

@@ -1,9 +1,8 @@
-
-use cogzilla_tiler::{ColorFormula, ColormapName, ResampleMode};
-use cogzilla_tiler::Selection;
 pub(crate) use crate::api::parsing::{QueryErrorKind, QueryParseError};
-use cogzilla_tiler::TilerError;
 use crate::http::parsing::percent_decode;
+use cogzilla_tiler::Selection;
+use cogzilla_tiler::TilerError;
+use cogzilla_tiler::{ColorFormula, ColormapName, ResampleMode};
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::http) enum HistogramBinsSpec {
     Count(usize),
@@ -133,7 +132,8 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) colormap_name_set: bool,
     pub(in crate::http) custom_colormap_name: Option<String>,
     pub(in crate::http) registered_colormap: Option<cogzilla_tiler::CustomColormapLookup>,
-    pub(in crate::http) registered_algorithm: Option<std::sync::Arc<dyn cogzilla_tiler::CustomAlgorithm>>,
+    pub(in crate::http) registered_algorithm:
+        Option<std::sync::Arc<dyn cogzilla_tiler::CustomAlgorithm>>,
     pub(in crate::http) colormap_type_linear: bool,
     /// `colormap_2d=`: built-in 2D colormap for two-channel visual output.
     pub(in crate::http) colormap_2d: Option<cogzilla_tiler::Colormap2dName>,
@@ -241,13 +241,17 @@ impl ParsedQuery {
                             "temporal windows datetime_a..datetime_d must be contiguous without gaps".into(),
                         ));
                     }
-                    Some(dt) => windows.push(EpochWindow { datetime: dt.to_string(), pixel_selection }),
+                    Some(dt) => windows.push(EpochWindow {
+                        datetime: dt.to_string(),
+                        pixel_selection,
+                    }),
                     None => saw_none = true,
                 }
             }
             if windows.len() < 2 {
                 return Err(TilerError::BadRequest(
-                    "dual-window mosaic differencing requires both datetime_a and datetime_b".into(),
+                    "dual-window mosaic differencing requires both datetime_a and datetime_b"
+                        .into(),
                 ));
             }
             return Ok(windows);
@@ -270,7 +274,10 @@ impl ParsedQuery {
                             idx + 1
                         )));
                     }
-                    Ok(EpochWindow { datetime: dt.clone(), pixel_selection: slots[idx].1 })
+                    Ok(EpochWindow {
+                        datetime: dt.clone(),
+                        pixel_selection: slots[idx].1,
+                    })
                 })
                 .collect();
         }
@@ -282,7 +289,9 @@ impl ParsedQuery {
         cogzilla_tiler::geotiff::GeoTiffWriteOptions {
             compression: self.tiff_compression,
             predictor: self.tiff_predictor,
-            tile_size: self.tiff_tile_size.or_else(|| self.tiff_tiled.then_some(256)),
+            tile_size: self
+                .tiff_tile_size
+                .or_else(|| self.tiff_tiled.then_some(256)),
             overviews: self.tiff_overviews,
             ..cogzilla_tiler::geotiff::GeoTiffWriteOptions::default()
         }
@@ -318,11 +327,10 @@ impl ParsedQuery {
     pub(in crate::http) fn numeric_rescale_pairs(
         &self,
     ) -> Result<cogzilla_tiler::style::resolve::RescalePairs, &'static str> {
-        cogzilla_tiler::style::resolve::RescalePairs::try_from_iter(
-            self.rescale
-                .iter()
-                .map(|&r| r.as_numeric().ok_or(cogzilla_tiler::style::resolve::PERCENTILE_RESCALE_ERR)),
-        )
+        cogzilla_tiler::style::resolve::RescalePairs::try_from_iter(self.rescale.iter().map(|&r| {
+            r.as_numeric()
+                .ok_or(cogzilla_tiler::style::resolve::PERCENTILE_RESCALE_ERR)
+        }))
     }
 
     pub(in crate::http) fn stac_zarr_open_opts(
@@ -388,9 +396,20 @@ pub(in crate::http) fn parse_histogram_bins_spec(
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|tok| tok.parse::<f64>().ok().filter(|e| e.is_finite()).ok_or("expected numeric histogram_bins edge list"))
+            .map(|tok| {
+                tok.parse::<f64>()
+                    .ok()
+                    .filter(|e| e.is_finite())
+                    .ok_or("expected numeric histogram_bins edge list")
+            })
             .collect::<Result<_, _>>()?;
-        let monotonic = edges.windows(2).all(|w| if strict_monotonic { w[0] < w[1] } else { w[0] <= w[1] });
+        let monotonic = edges.windows(2).all(|w| {
+            if strict_monotonic {
+                w[0] < w[1]
+            } else {
+                w[0] <= w[1]
+            }
+        });
         if edges.len() >= 2 && edges.len() <= max_edges && monotonic {
             Ok(HistogramBinsSpec::Edges(edges))
         } else {
@@ -404,26 +423,49 @@ pub(in crate::http) fn parse_histogram_bins_spec(
     }
 }
 
-fn parse_range_pair(a: &str, b: &str, allow_equal: bool, err: &'static str) -> Result<(f64, f64), &'static str> {
+fn parse_range_pair(
+    a: &str,
+    b: &str,
+    allow_equal: bool,
+    err: &'static str,
+) -> Result<(f64, f64), &'static str> {
     match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(lo), Ok(hi)) if lo.is_finite() && hi.is_finite() && if allow_equal { lo <= hi } else { lo < hi } => {
+        (Ok(lo), Ok(hi))
+            if lo.is_finite() && hi.is_finite() && if allow_equal { lo <= hi } else { lo < hi } =>
+        {
             Ok((lo, hi))
         }
         _ => Err(err),
     }
 }
 
-pub(in crate::http) fn parse_histogram_range_spec(raw: &str, allow_equal: bool) -> Result<(f64, f64), &'static str> {
-    let mut it = raw.trim_matches(|c| c == '[' || c == ']').split(',').map(str::trim);
+pub(in crate::http) fn parse_histogram_range_spec(
+    raw: &str,
+    allow_equal: bool,
+) -> Result<(f64, f64), &'static str> {
+    let mut it = raw
+        .trim_matches(|c| c == '[' || c == ']')
+        .split(',')
+        .map(str::trim);
     match (it.next(), it.next(), it.next()) {
-        (Some(a), Some(b), None) => parse_range_pair(a, b, allow_equal, "expected histogram_range=min,max with min < max"),
+        (Some(a), Some(b), None) => parse_range_pair(
+            a,
+            b,
+            allow_equal,
+            "expected histogram_range=min,max with min < max",
+        ),
         _ => Err("expected histogram_range=min,max with min < max"),
     }
 }
 
 #[cfg(any(feature = "pgstac", test))]
-pub(in crate::http) fn parse_histogram_range_strict(raw: &str, allow_equal: bool) -> Result<(f64, f64), &'static str> {
-    let Some((a, b)) = raw.split_once(',') else { return Err("expected histogram_range=min,max"); };
+pub(in crate::http) fn parse_histogram_range_strict(
+    raw: &str,
+    allow_equal: bool,
+) -> Result<(f64, f64), &'static str> {
+    let Some((a, b)) = raw.split_once(',') else {
+        return Err("expected histogram_range=min,max");
+    };
     parse_range_pair(a, b, allow_equal, "expected histogram_range=min,max")
 }
 
@@ -436,7 +478,9 @@ pub(in crate::http) fn validate_stac_datetime_range(raw: &str) -> bool {
     let is_open = |p: &str| matches!(p, "" | "..");
     parts.len() <= 2
         && !parts.iter().all(|p| is_open(p))
-        && parts.iter().all(|p| is_open(p) || looks_like_rfc3339_datetime(p))
+        && parts
+            .iter()
+            .all(|p| is_open(p) || looks_like_rfc3339_datetime(p))
 }
 
 pub(crate) use cogzilla_tiler::cql2::looks_like_rfc3339_datetime;

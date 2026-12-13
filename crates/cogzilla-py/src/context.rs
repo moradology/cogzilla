@@ -24,10 +24,10 @@ use std::sync::{Arc, OnceLock};
 
 use cogzilla_tiler::{CogStore, DiskBlockCache, TilerContext};
 use parking_lot::Mutex;
-use tokio::sync::OnceCell;
 #[cfg(not(feature = "gpu"))]
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use tokio::sync::OnceCell;
 
 use crate::error::CogzillaError;
 use crate::store::PyByteStore;
@@ -205,7 +205,8 @@ impl ForkSafeRuntime {
     /// If `os.fork()` occurred since creation, abandons the inherited handle without locking or
     /// dropping it and initializes a fresh runtime in the child process.
     pub fn handle(&self) -> Result<Arc<tokio::runtime::Runtime>, String> {
-        self.state.get_or_init(|| Ok(Arc::new(Self::build_runtime()?)))
+        self.state
+            .get_or_init(|| Ok(Arc::new(Self::build_runtime()?)))
     }
 
     /// Run `fut` to completion on the current process's Tokio runtime.
@@ -246,8 +247,12 @@ impl ContextInner {
         let cache_bytes = cache_mb.max(1).saturating_mul(1024 * 1024);
         let disk_cache_bytes = disk_cache_mb.saturating_mul(1024 * 1024);
         let runtime = Arc::new(ForkSafeRuntime::new()?);
-        let (cog_store, tiler) =
-            Self::build_tiler(cache_bytes, disk_cache_dir.as_deref(), disk_cache_bytes, gpu)?;
+        let (cog_store, tiler) = Self::build_tiler(
+            cache_bytes,
+            disk_cache_dir.as_deref(),
+            disk_cache_bytes,
+            gpu,
+        )?;
         Ok(Self {
             cache_bytes,
             disk_cache_dir,

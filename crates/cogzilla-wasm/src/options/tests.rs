@@ -10,10 +10,9 @@ fn denies_unknown_option_keys() {
 
     #[cfg(feature = "zarr")]
     {
-        let zerr = serde_json::from_str::<ZarrRenderOptions>(
-            r#"{"variable":"t2m","unknown_flag":true}"#,
-        )
-        .unwrap_err();
+        let zerr =
+            serde_json::from_str::<ZarrRenderOptions>(r#"{"variable":"t2m","unknown_flag":true}"#)
+                .unwrap_err();
         assert!(
             zerr.to_string().contains("unknown field"),
             "expected unknown field error, got: {zerr}"
@@ -23,17 +22,13 @@ fn denies_unknown_option_keys() {
 
 #[test]
 fn supports_canonical_aliases_and_existing_keys() {
-    let legacy: RenderOptions = serde_json::from_str(
-        r#"{"colormap_name":"viridis","reproject":"cubic"}"#,
-    )
-    .unwrap();
+    let legacy: RenderOptions =
+        serde_json::from_str(r#"{"colormap_name":"viridis","reproject":"cubic"}"#).unwrap();
     assert_eq!(legacy.colormap_name.as_deref(), Some("viridis"));
     assert_eq!(legacy.reproject.as_deref(), Some("cubic"));
 
-    let canonical: RenderOptions = serde_json::from_str(
-        r#"{"colormap":"inferno","resample":"lanczos"}"#,
-    )
-    .unwrap();
+    let canonical: RenderOptions =
+        serde_json::from_str(r#"{"colormap":"inferno","resample":"lanczos"}"#).unwrap();
     assert_eq!(canonical.colormap_name.as_deref(), Some("inferno"));
     assert_eq!(canonical.reproject.as_deref(), Some("lanczos"));
 
@@ -59,7 +54,10 @@ fn supports_canonical_aliases_and_existing_keys() {
 fn rejects_unknown_enum_strings_instead_of_silent_fallback() {
     assert_eq!(parse_resample(None).unwrap(), DEFAULT_RESAMPLE_MODE);
     assert_eq!(parse_resample(Some("  ")).unwrap(), DEFAULT_RESAMPLE_MODE);
-    assert_eq!(parse_resample(Some("lanczos")).unwrap(), ResampleMode::Lanczos);
+    assert_eq!(
+        parse_resample(Some("lanczos")).unwrap(),
+        ResampleMode::Lanczos
+    );
     assert!(parse_resample(Some("biliner")).is_err());
 
     assert_eq!(
@@ -120,7 +118,11 @@ fn wasm_option_parsers_match_canonical_fromstr() {
         "sum",
     ] {
         let expected = raw.parse::<ResampleMode>().unwrap();
-        assert_eq!(parse_resample(Some(raw)).unwrap(), expected, "resample '{raw}'");
+        assert_eq!(
+            parse_resample(Some(raw)).unwrap(),
+            expected,
+            "resample '{raw}'"
+        );
     }
 
     for raw in [
@@ -233,7 +235,10 @@ fn metadata_and_stats_serde_round_trip() {
     assert_eq!(stats.remote_bytes_fetched, 0);
     assert_eq!(stats.tiles_rendered, 0);
     let stats_json = serde_json::to_string(&stats).unwrap();
-    assert_eq!(serde_json::from_str::<WasmCacheStats>(&stats_json).unwrap(), stats);
+    assert_eq!(
+        serde_json::from_str::<WasmCacheStats>(&stats_json).unwrap(),
+        stats
+    );
 
     #[cfg(feature = "zarr")]
     {
@@ -250,7 +255,10 @@ fn metadata_and_stats_serde_round_trip() {
             selection: std::collections::BTreeMap::new(),
         };
         let zarr_json = serde_json::to_string(&zarr).unwrap();
-        assert_eq!(serde_json::from_str::<ZarrMetadata>(&zarr_json).unwrap(), zarr);
+        assert_eq!(
+            serde_json::from_str::<ZarrMetadata>(&zarr_json).unwrap(),
+            zarr
+        );
     }
 }
 
@@ -554,7 +562,11 @@ fn parse_resample_handles_all_canonical_modes_case_insensitively_and_rejects_inv
     ];
 
     for (raw, expected) in cases {
-        assert_eq!(parse_resample(Some(raw)).unwrap(), expected, "input '{raw}'");
+        assert_eq!(
+            parse_resample(Some(raw)).unwrap(),
+            expected,
+            "input '{raw}'"
+        );
 
         // End-to-end JSON alias -> build_render_plan
         let json = format!(r#"{{"resample":"{raw}"}}"#);
@@ -581,17 +593,16 @@ fn parse_resample_handles_all_canonical_modes_case_insensitively_and_rejects_inv
 
 #[test]
 fn build_dem_params_trims_curvature_kind_consistently_with_validation() {
-    let opts: RenderOptions = serde_json::from_str(
-        r#"{"algorithm":"curvature","curvature_kind":" profile "}"#,
-    )
-    .unwrap();
-    assert_eq!(build_dem_params(&opts).curvature_kind, CurvatureKind::Profile);
+    let opts: RenderOptions =
+        serde_json::from_str(r#"{"algorithm":"curvature","curvature_kind":" profile "}"#).unwrap();
+    assert_eq!(
+        build_dem_params(&opts).curvature_kind,
+        CurvatureKind::Profile
+    );
     assert!(build_render_plan(&opts, 1, 1).is_ok());
 
-    let bad: RenderOptions = serde_json::from_str(
-        r#"{"algorithm":"curvature","curvature_kind":"Profile"}"#,
-    )
-    .unwrap();
+    let bad: RenderOptions =
+        serde_json::from_str(r#"{"algorithm":"curvature","curvature_kind":"Profile"}"#).unwrap();
     assert!(build_render_plan(&bad, 1, 1).is_err());
 }
 
@@ -599,7 +610,10 @@ fn build_dem_params_trims_curvature_kind_consistently_with_validation() {
 fn bidx_accepts_single_or_array_and_forwards_unscale_nodata_color_formula() {
     let single: RenderOptions = serde_json::from_str(r#"{"bidx":2}"#).unwrap();
     let plan_s = build_render_plan(&single, 4, 1).unwrap();
-    assert!(matches!(plan_s.style, RenderStyle::SingleBand { band_1based: 2, .. }));
+    assert!(matches!(
+        plan_s.style,
+        RenderStyle::SingleBand { band_1based: 2, .. }
+    ));
 
     let multi: RenderOptions = serde_json::from_str(
         r#"{"bands":[4,3,2],"unscale":true,"nodata":0.0,"color_formula":"Gamma RGB 1.5"}"#,
@@ -701,10 +715,9 @@ fn custom_colormap_accepts_string_object_array_and_normalizes_blank_or_null() {
     #[cfg(feature = "zarr")]
     {
         // ZarrRenderOptions supports all three forms as well
-        let z_obj: ZarrRenderOptions = serde_json::from_str(
-            r#"{"variable":"t2m","custom_colormap":{"10":[0,128,255,255]}}"#,
-        )
-        .unwrap();
+        let z_obj: ZarrRenderOptions =
+            serde_json::from_str(r#"{"variable":"t2m","custom_colormap":{"10":[0,128,255,255]}}"#)
+                .unwrap();
         assert_eq!(
             z_obj.custom_colormap.as_deref(),
             Some(r#"{"10":[0,128,255,255]}"#)
@@ -738,15 +751,15 @@ fn custom_colormap_accepts_string_object_array_and_normalizes_blank_or_null() {
         #[cfg(feature = "zarr")]
         {
             let zopts: ZarrRenderOptions = serde_json::from_str(empty_json).unwrap();
-            assert_eq!(zopts.custom_colormap, None, "expected None for Zarr {empty_json}");
+            assert_eq!(
+                zopts.custom_colormap, None,
+                "expected None for Zarr {empty_json}"
+            );
         }
     }
 
     // Non-string/object/array JSON types fail cleanly
-    for bad_json in [
-        r#"{"custom_colormap":42}"#,
-        r#"{"custom_colormap":true}"#,
-    ] {
+    for bad_json in [r#"{"custom_colormap":42}"#, r#"{"custom_colormap":true}"#] {
         assert!(
             serde_json::from_str::<RenderOptions>(bad_json).is_err(),
             "expected error for {bad_json}"
@@ -849,7 +862,11 @@ fn nodata_accepts_numbers_special_float_strings_and_null_and_rejects_invalid() {
     for (s, expected) in [("0", 0.0), ("-9999.5", -9999.5), (" -32768 ", -32768.0)] {
         let json = format!(r#"{{"nodata":"{s}"}}"#);
         let opts: RenderOptions = serde_json::from_str(&json).unwrap();
-        assert_eq!(opts.nodata, Some(expected), "expected {expected} for {json}");
+        assert_eq!(
+            opts.nodata,
+            Some(expected),
+            "expected {expected} for {json}"
+        );
         #[cfg(feature = "zarr")]
         {
             let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
@@ -925,7 +942,11 @@ fn wasm_canonical_option_names_table_parity_973() {
                 for key in [spec.canonical, "colormap"] {
                     let opts: RenderOptions =
                         serde_json::from_str(&format!(r#"{{"{key}":"viridis"}}"#)).unwrap();
-                    assert_eq!(opts.colormap_name.as_deref(), Some("viridis"), "COG key {key}");
+                    assert_eq!(
+                        opts.colormap_name.as_deref(),
+                        Some("viridis"),
+                        "COG key {key}"
+                    );
                     #[cfg(feature = "zarr")]
                     {
                         let zopts: ZarrRenderOptions = serde_json::from_str(&format!(

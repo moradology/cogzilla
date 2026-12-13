@@ -41,8 +41,14 @@ fn sample_type_facts_are_consistent() {
     assert_eq!(SampleType::Uint4.storable_range(), Some((0.0, 15.0)));
     assert_eq!(SampleType::Uint12.reported_range(), Some((0.0, 65_535.0)));
     assert_eq!(SampleType::Uint12.storable_range(), Some((0.0, 4095.0)));
-    assert_eq!(SampleType::Uint64.reported_range(), Some((0.0, u64::MAX as f32)));
-    assert_eq!(SampleType::Uint64.storable_range(), Some((0.0, u64::MAX as f64)));
+    assert_eq!(
+        SampleType::Uint64.reported_range(),
+        Some((0.0, u64::MAX as f32))
+    );
+    assert_eq!(
+        SampleType::Uint64.storable_range(),
+        Some((0.0, u64::MAX as f64))
+    );
     assert_eq!(
         SampleType::Int64.reported_range(),
         Some((i64::MIN as f32, i64::MAX as f32))
@@ -105,29 +111,65 @@ fn sample_type_row_bytes_and_needs_f64() {
     ] {
         assert!(!narrow.needs_f64(), "{narrow:?} should not require f64");
     }
-    assert_eq!(SampleType::from_numpy_name("complex64"), Some(SampleType::CFloat32));
-    assert_eq!(SampleType::from_numpy_name("complex128"), Some(SampleType::CFloat64));
-    assert_eq!(SampleType::from_numpy_name("cint16"), Some(SampleType::CInt16));
-    assert_eq!(SampleType::from_numpy_name("cint32"), Some(SampleType::CInt32));
+    assert_eq!(
+        SampleType::from_numpy_name("complex64"),
+        Some(SampleType::CFloat32)
+    );
+    assert_eq!(
+        SampleType::from_numpy_name("complex128"),
+        Some(SampleType::CFloat64)
+    );
+    assert_eq!(
+        SampleType::from_numpy_name("cint16"),
+        Some(SampleType::CInt16)
+    );
+    assert_eq!(
+        SampleType::from_numpy_name("cint32"),
+        Some(SampleType::CInt32)
+    );
     assert_eq!(SampleType::from_numpy_name("float128"), None);
     assert_eq!(SampleType::from_numpy_name(""), None);
     assert_eq!(ComplexMode::from_str_opt("phase"), Some(ComplexMode::Phase));
-    assert_eq!(ComplexMode::from_str_opt("Coherence"), Some(ComplexMode::Coherence));
+    assert_eq!(
+        ComplexMode::from_str_opt("Coherence"),
+        Some(ComplexMode::Coherence)
+    );
     assert_eq!(ComplexMode::from_str_opt("bogus"), None);
 }
 
 #[test]
 fn dem_algorithm_and_pixel_selection_wire_codes() {
     assert_eq!(
-        DemAlgorithm::Hillshade { azimuth_deg: 315.0, altitude_deg: 45.0, z_factor: 1.0 }.gpu_mode(),
+        DemAlgorithm::Hillshade {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 1.0
+        }
+        .gpu_mode(),
         Some(0)
     );
     assert_eq!(DemAlgorithm::Slope { z_factor: 1.0 }.gpu_mode(), Some(1));
     assert_eq!(DemAlgorithm::Aspect.gpu_mode(), Some(2));
-    assert_eq!(DemAlgorithm::Terrarium { nodata_height: None }.gpu_mode(), Some(3));
-    assert_eq!(DemAlgorithm::TerrainRgb { nodata_height: None }.gpu_mode(), Some(4));
     assert_eq!(
-        DemAlgorithm::MultidirectionalHillshade { altitude_deg: 30.0, z_factor: 1.0 }.gpu_mode(),
+        DemAlgorithm::Terrarium {
+            nodata_height: None
+        }
+        .gpu_mode(),
+        Some(3)
+    );
+    assert_eq!(
+        DemAlgorithm::TerrainRgb {
+            nodata_height: None
+        }
+        .gpu_mode(),
+        Some(4)
+    );
+    assert_eq!(
+        DemAlgorithm::MultidirectionalHillshade {
+            altitude_deg: 30.0,
+            z_factor: 1.0
+        }
+        .gpu_mode(),
         Some(5)
     );
     assert_eq!(
@@ -146,7 +188,11 @@ fn dem_algorithm_and_pixel_selection_wire_codes() {
         Some(6)
     );
     assert_eq!(
-        DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.gpu_mode(),
+        DemAlgorithm::Curvature {
+            kind: CurvatureKind::Mean,
+            z_factor: 1.0
+        }
+        .gpu_mode(),
         Some(7)
     );
     assert_eq!(CurvatureKind::Mean.gpu_submode(), 0);
@@ -156,38 +202,129 @@ fn dem_algorithm_and_pixel_selection_wire_codes() {
     assert_eq!(CurvatureKind::Gaussian.gpu_submode(), 4);
     assert_eq!(DemAlgorithm::Tri { normalize: false }.gpu_mode(), Some(8));
     assert_eq!(DemAlgorithm::Tri { normalize: true }.gpu_submode(), 1);
-    assert_eq!(DemAlgorithm::Roughness { normalize: false }.gpu_mode(), Some(9));
-    assert_eq!(DemAlgorithm::Roughness { normalize: true }.gpu_submode(), 1);
-    assert_eq!(DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }.gpu_mode(), Some(10));
-    assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.gpu_mode(), Some(15));
-    assert_eq!(DemAlgorithm::Tpi { radius: 64, radius_m: None, normalize: false }.gpu_mode(), None);
     assert_eq!(
-        DemAlgorithm::Tpi { radius: 1, radius_m: Some(600.0), normalize: true }
-            .resolve_for_pixel_size(50.0),
-        DemAlgorithm::Tpi { radius: 12, radius_m: None, normalize: true }
+        DemAlgorithm::Roughness { normalize: false }.gpu_mode(),
+        Some(9)
+    );
+    assert_eq!(DemAlgorithm::Roughness { normalize: true }.gpu_submode(), 1);
+    assert_eq!(
+        DemAlgorithm::Tpi {
+            radius: 1,
+            radius_m: None,
+            normalize: false
+        }
+        .gpu_mode(),
+        Some(10)
     );
     assert_eq!(
-        DemAlgorithm::Tpi { radius: 1, radius_m: Some(600.0), normalize: true }
-            .halo_pixels_for_pixel_size(1200.0),
+        DemAlgorithm::Tpi {
+            radius: 16,
+            radius_m: None,
+            normalize: false
+        }
+        .gpu_mode(),
+        Some(15)
+    );
+    assert_eq!(
+        DemAlgorithm::Tpi {
+            radius: 64,
+            radius_m: None,
+            normalize: false
+        }
+        .gpu_mode(),
+        None
+    );
+    assert_eq!(
+        DemAlgorithm::Tpi {
+            radius: 1,
+            radius_m: Some(600.0),
+            normalize: true
+        }
+        .resolve_for_pixel_size(50.0),
+        DemAlgorithm::Tpi {
+            radius: 12,
+            radius_m: None,
+            normalize: true
+        }
+    );
+    assert_eq!(
+        DemAlgorithm::Tpi {
+            radius: 1,
+            radius_m: Some(600.0),
+            normalize: true
+        }
+        .halo_pixels_for_pixel_size(1200.0),
         1
     );
     assert_eq!(DemAlgorithm::Tri { normalize: false }.halo_pixels(), 1);
-    assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.halo_pixels(), 16);
-    assert_eq!(DemAlgorithm::Terrarium { nodata_height: None }.halo_pixels(), 0);
+    assert_eq!(
+        DemAlgorithm::Tpi {
+            radius: 16,
+            radius_m: None,
+            normalize: false
+        }
+        .halo_pixels(),
+        16
+    );
+    assert_eq!(
+        DemAlgorithm::Terrarium {
+            nodata_height: None
+        }
+        .halo_pixels(),
+        0
+    );
     assert_eq!(DemAlgorithm::Slope { z_factor: 1.0 }.output_channels(), 1);
-    assert!(DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.uses_ground_meters());
+    assert!(
+        DemAlgorithm::Curvature {
+            kind: CurvatureKind::Mean,
+            z_factor: 1.0
+        }
+        .uses_ground_meters()
+    );
     assert!(DemAlgorithm::Tri { normalize: true }.uses_ground_meters());
     assert!(!DemAlgorithm::Tri { normalize: false }.uses_ground_meters());
     assert!(DemAlgorithm::Roughness { normalize: true }.uses_ground_meters());
     assert!(!DemAlgorithm::Roughness { normalize: false }.uses_ground_meters());
-    assert!(DemAlgorithm::Tpi { radius: 4, radius_m: None, normalize: true }.uses_ground_meters());
-    assert!(DemAlgorithm::Tpi { radius: 1, radius_m: Some(100.0), normalize: true }.uses_ground_meters());
-    assert!(DemAlgorithm::Tpi { radius: 1, radius_m: Some(100.0), normalize: false }.uses_ground_meters());
-    assert!(!DemAlgorithm::Tpi { radius: 4, radius_m: None, normalize: false }.uses_ground_meters());
+    assert!(
+        DemAlgorithm::Tpi {
+            radius: 4,
+            radius_m: None,
+            normalize: true
+        }
+        .uses_ground_meters()
+    );
+    assert!(
+        DemAlgorithm::Tpi {
+            radius: 1,
+            radius_m: Some(100.0),
+            normalize: true
+        }
+        .uses_ground_meters()
+    );
+    assert!(
+        DemAlgorithm::Tpi {
+            radius: 1,
+            radius_m: Some(100.0),
+            normalize: false
+        }
+        .uses_ground_meters()
+    );
+    assert!(
+        !DemAlgorithm::Tpi {
+            radius: 4,
+            radius_m: None,
+            normalize: false
+        }
+        .uses_ground_meters()
+    );
     assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.uses_ground_meters());
     assert!(!DemAlgorithm::Aspect.uses_ground_meters());
     assert_eq!(
-        DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.output_channels(),
+        DemAlgorithm::Curvature {
+            kind: CurvatureKind::Mean,
+            z_factor: 1.0
+        }
+        .output_channels(),
         1
     );
     assert_eq!(
@@ -235,7 +372,12 @@ fn dem_algorithm_and_pixel_selection_wire_codes() {
     assert!(sr_horizon.uses_ground_meters());
     assert!(sr_horizon.uses_horizon_lighting());
     assert_eq!(
-        DemAlgorithm::Svf { radius: 32, directions: 8, z_factor: 1.0 }.gpu_mode(),
+        DemAlgorithm::Svf {
+            radius: 32,
+            directions: 8,
+            z_factor: 1.0
+        }
+        .gpu_mode(),
         Some(11)
     );
     assert_eq!(
@@ -269,18 +411,45 @@ fn dem_algorithm_and_pixel_selection_wire_codes() {
         .halo_pixels(),
         64
     );
-    assert_eq!(OpennessKind::from_str_opt("positive"), Some(OpennessKind::Positive));
-    assert_eq!(OpennessKind::from_str_opt("negative"), Some(OpennessKind::Negative));
+    assert_eq!(
+        OpennessKind::from_str_opt("positive"),
+        Some(OpennessKind::Positive)
+    );
+    assert_eq!(
+        OpennessKind::from_str_opt("negative"),
+        Some(OpennessKind::Negative)
+    );
     assert_eq!(OpennessKind::from_str_opt("bogus"), None);
-    assert!(DemAlgorithm::Terrarium { nodata_height: None }.is_colorized_rgba());
+    assert!(
+        DemAlgorithm::Terrarium {
+            nodata_height: None
+        }
+        .is_colorized_rgba()
+    );
     assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.is_colorized_rgba());
     assert_eq!(
-        DemAlgorithm::Contours { increment: 10.0, thickness: 1, minz: 0.0, maxz: 100.0 }.gpu_mode(),
+        DemAlgorithm::Contours {
+            increment: 10.0,
+            thickness: 1,
+            minz: 0.0,
+            maxz: 100.0
+        }
+        .gpu_mode(),
         Some(14)
     );
 
-    assert!(DemAlgorithm::Terrarium { nodata_height: None }.is_terrain_rgb_encoding());
-    assert!(DemAlgorithm::TerrainRgb { nodata_height: None }.is_terrain_rgb_encoding());
+    assert!(
+        DemAlgorithm::Terrarium {
+            nodata_height: None
+        }
+        .is_terrain_rgb_encoding()
+    );
+    assert!(
+        DemAlgorithm::TerrainRgb {
+            nodata_height: None
+        }
+        .is_terrain_rgb_encoding()
+    );
     assert!(!DemAlgorithm::Aspect.is_terrain_rgb_encoding());
     assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.is_terrain_rgb_encoding());
 }
@@ -322,7 +491,13 @@ fn named_enums_display_and_from_str_roundtrip() {
     ] {
         assert_eq!(cm.to_string().parse::<ComplexMode>().unwrap(), cm);
     }
-    assert!("bogus".parse::<ComplexMode>().unwrap_err().to_string().contains("amplitude"));
+    assert!(
+        "bogus"
+            .parse::<ComplexMode>()
+            .unwrap_err()
+            .to_string()
+            .contains("amplitude")
+    );
 
     for ck in [
         CurvatureKind::Mean,
@@ -333,12 +508,24 @@ fn named_enums_display_and_from_str_roundtrip() {
     ] {
         assert_eq!(ck.to_string().parse::<CurvatureKind>().unwrap(), ck);
     }
-    assert!("bogus".parse::<CurvatureKind>().unwrap_err().to_string().contains("mean"));
+    assert!(
+        "bogus"
+            .parse::<CurvatureKind>()
+            .unwrap_err()
+            .to_string()
+            .contains("mean")
+    );
 
     for ok in [OpennessKind::Positive, OpennessKind::Negative] {
         assert_eq!(ok.to_string().parse::<OpennessKind>().unwrap(), ok);
     }
-    assert!("bogus".parse::<OpennessKind>().unwrap_err().to_string().contains("positive"));
+    assert!(
+        "bogus"
+            .parse::<OpennessKind>()
+            .unwrap_err()
+            .to_string()
+            .contains("positive")
+    );
 
     for pm in [
         PansharpenMethod::Brovey,
@@ -348,16 +535,40 @@ fn named_enums_display_and_from_str_roundtrip() {
     ] {
         assert_eq!(pm.to_string().parse::<PansharpenMethod>().unwrap(), pm);
     }
-    assert!("bogus".parse::<PansharpenMethod>().unwrap_err().to_string().contains("brovey"));
+    assert!(
+        "bogus"
+            .parse::<PansharpenMethod>()
+            .unwrap_err()
+            .to_string()
+            .contains("brovey")
+    );
 
     for sa in [
-        SpeckleAlgorithm::Lee { window: 7, looks: 1.0, to_db: false },
-        SpeckleAlgorithm::GammaMap { window: 7, looks: 1.0, to_db: false },
-        SpeckleAlgorithm::RefinedLee { window: 7, looks: 1.0, to_db: false },
+        SpeckleAlgorithm::Lee {
+            window: 7,
+            looks: 1.0,
+            to_db: false,
+        },
+        SpeckleAlgorithm::GammaMap {
+            window: 7,
+            looks: 1.0,
+            to_db: false,
+        },
+        SpeckleAlgorithm::RefinedLee {
+            window: 7,
+            looks: 1.0,
+            to_db: false,
+        },
     ] {
         assert_eq!(sa.to_string().parse::<SpeckleAlgorithm>().unwrap(), sa);
     }
-    assert!("bogus".parse::<SpeckleAlgorithm>().unwrap_err().to_string().contains("lee"));
+    assert!(
+        "bogus"
+            .parse::<SpeckleAlgorithm>()
+            .unwrap_err()
+            .to_string()
+            .contains("lee")
+    );
 
     for op in [
         TemporalOp::Mean,
@@ -377,7 +588,13 @@ fn named_enums_display_and_from_str_roundtrip() {
     ] {
         assert_eq!(op.to_string().parse::<TemporalOp>().unwrap(), op);
     }
-    assert!("bogus".parse::<TemporalOp>().unwrap_err().to_string().contains("mean"));
+    assert!(
+        "bogus"
+            .parse::<TemporalOp>()
+            .unwrap_err()
+            .to_string()
+            .contains("mean")
+    );
 }
 
 #[test]
@@ -394,21 +611,33 @@ fn mask_validity_retype_and_exact_int_conversions() {
     assert!(!is_valid_mask_sample(f64::NEG_INFINITY));
 
     // retype_value_with_mask
-    assert_eq!(retype_value_with_mask(f64::NAN, Some(255.0), Some(-9999.0)), -9999.0);
+    assert_eq!(
+        retype_value_with_mask(f64::NAN, Some(255.0), Some(-9999.0)),
+        -9999.0
+    );
     assert_eq!(retype_value_with_mask(f64::NAN, Some(1.0), None), 0.0);
     assert!(retype_value_with_mask(f64::NAN, Some(0.0), Some(-9999.0)).is_nan());
     assert!(retype_value_with_mask(f64::NAN, Some(-1.0), Some(-9999.0)).is_nan());
     assert!(retype_value_with_mask(f64::NAN, Some(f64::NAN), Some(-9999.0)).is_nan());
     assert!(retype_value_with_mask(f64::NAN, None, Some(-9999.0)).is_nan());
-    assert_eq!(retype_value_with_mask(42.5, Some(255.0), Some(-9999.0)), 42.5);
-    assert_eq!(retype_value_with_mask(f64::INFINITY, Some(255.0), Some(-9999.0)), f64::INFINITY);
+    assert_eq!(
+        retype_value_with_mask(42.5, Some(255.0), Some(-9999.0)),
+        42.5
+    );
+    assert_eq!(
+        retype_value_with_mask(f64::INFINITY, Some(255.0), Some(-9999.0)),
+        f64::INFINITY
+    );
 
     // exact_i64_from_f64
     assert_eq!(exact_i64_from_f64(0.0), Some(0));
     assert_eq!(exact_i64_from_f64(-0.0), Some(0));
     assert_eq!(exact_i64_from_f64(-42.0), Some(-42));
     assert_eq!(exact_i64_from_f64(i64::MIN as f64), Some(i64::MIN));
-    assert_eq!(exact_i64_from_f64(9_223_372_036_854_774_784.0), Some(9_223_372_036_854_774_784));
+    assert_eq!(
+        exact_i64_from_f64(9_223_372_036_854_774_784.0),
+        Some(9_223_372_036_854_774_784)
+    );
     // 2^63 (i64::MAX as f64) is out of range for i64
     assert_eq!(exact_i64_from_f64(i64::MAX as f64), None);
     assert_eq!(exact_i64_from_f64(-9_223_372_036_854_777_856.0), None);
@@ -419,7 +648,10 @@ fn mask_validity_retype_and_exact_int_conversions() {
     // exact_u64_from_f64
     assert_eq!(exact_u64_from_f64(0.0), Some(0));
     assert_eq!(exact_u64_from_f64(-0.0), Some(0));
-    assert_eq!(exact_u64_from_f64(18_446_744_073_709_549_568.0), Some(18_446_744_073_709_549_568));
+    assert_eq!(
+        exact_u64_from_f64(18_446_744_073_709_549_568.0),
+        Some(18_446_744_073_709_549_568)
+    );
     // 2^64 (u64::MAX as f64) is out of range for u64
     assert_eq!(exact_u64_from_f64(u64::MAX as f64), None);
     assert_eq!(exact_u64_from_f64(-1.0), None);
@@ -443,7 +675,10 @@ fn f32_npy_shape_valid_and_malformed_headers() {
     assert_eq!(f32_npy_shape(&npy_1d), Some((vec![12], npy_1d.len())));
 
     let npy_3d = make_npy("{'descr': '<f4', 'fortran_order': False, 'shape': (3, 256, 256), }\n");
-    assert_eq!(f32_npy_shape(&npy_3d), Some((vec![3, 256, 256], npy_3d.len())));
+    assert_eq!(
+        f32_npy_shape(&npy_3d),
+        Some((vec![3, 256, 256], npy_3d.len()))
+    );
 
     let npy_scalar = make_npy("{'descr': '<f4', 'fortran_order': False, 'shape': (), }\n");
     assert_eq!(f32_npy_shape(&npy_scalar), Some((vec![], npy_scalar.len())));
@@ -455,15 +690,21 @@ fn f32_npy_shape_valid_and_malformed_headers() {
     assert_eq!(f32_npy_shape(b"\x93NUMPY\x01\x00\xff\x00abc"), None);
     // Wrong descr / fortran_order / missing shape / non-numeric dim
     assert_eq!(
-        f32_npy_shape(&make_npy("{'descr': '<f8', 'fortran_order': False, 'shape': (4,)}")),
+        f32_npy_shape(&make_npy(
+            "{'descr': '<f8', 'fortran_order': False, 'shape': (4,)}"
+        )),
         None
     );
     assert_eq!(
-        f32_npy_shape(&make_npy("{'descr': '<f4', 'fortran_order': True, 'shape': (4,)}")),
+        f32_npy_shape(&make_npy(
+            "{'descr': '<f4', 'fortran_order': True, 'shape': (4,)}"
+        )),
         None
     );
     assert_eq!(
-        f32_npy_shape(&make_npy("{'descr': '<f4', 'fortran_order': False, 'shape': (abc,)}")),
+        f32_npy_shape(&make_npy(
+            "{'descr': '<f4', 'fortran_order': False, 'shape': (abc,)}"
+        )),
         None
     );
     assert_eq!(
@@ -517,25 +758,58 @@ fn bboxes_intersect_and_sample_type_complex_and_complex_mode() {
             assert_eq!(st.component_bytes(), st.bytes_per_sample(), "st={st:?}");
         }
     }
-    assert_eq!(SampleType::from_numpy_name("CInt16"), Some(SampleType::CInt16));
-    assert_eq!(SampleType::from_numpy_name("CInt32"), Some(SampleType::CInt32));
-    assert_eq!(SampleType::from_numpy_name("CFloat32"), Some(SampleType::CFloat32));
-    assert_eq!(SampleType::from_numpy_name("CFloat64"), Some(SampleType::CFloat64));
+    assert_eq!(
+        SampleType::from_numpy_name("CInt16"),
+        Some(SampleType::CInt16)
+    );
+    assert_eq!(
+        SampleType::from_numpy_name("CInt32"),
+        Some(SampleType::CInt32)
+    );
+    assert_eq!(
+        SampleType::from_numpy_name("CFloat32"),
+        Some(SampleType::CFloat32)
+    );
+    assert_eq!(
+        SampleType::from_numpy_name("CFloat64"),
+        Some(SampleType::CFloat64)
+    );
     assert_eq!(SampleType::Uint12.row_bytes(usize::MAX / 3 + 1, 1), None);
     assert_eq!(SampleType::CFloat64.row_bytes(4, 2), Some(128));
 
     // ComplexMode aliases, default, is_coherence, default_rescale
     assert_eq!(ComplexMode::default(), ComplexMode::Amplitude);
-    assert_eq!(ComplexMode::from_str_opt("amp"), Some(ComplexMode::Amplitude));
-    assert_eq!(ComplexMode::from_str_opt("MAG"), Some(ComplexMode::Amplitude));
-    assert_eq!(ComplexMode::from_str_opt("magnitude"), Some(ComplexMode::Amplitude));
-    assert_eq!(ComplexMode::from_str_opt("power"), Some(ComplexMode::Intensity));
-    assert_eq!(ComplexMode::from_str_opt("pwr"), Some(ComplexMode::Intensity));
+    assert_eq!(
+        ComplexMode::from_str_opt("amp"),
+        Some(ComplexMode::Amplitude)
+    );
+    assert_eq!(
+        ComplexMode::from_str_opt("MAG"),
+        Some(ComplexMode::Amplitude)
+    );
+    assert_eq!(
+        ComplexMode::from_str_opt("magnitude"),
+        Some(ComplexMode::Amplitude)
+    );
+    assert_eq!(
+        ComplexMode::from_str_opt("power"),
+        Some(ComplexMode::Intensity)
+    );
+    assert_eq!(
+        ComplexMode::from_str_opt("pwr"),
+        Some(ComplexMode::Intensity)
+    );
     assert_eq!(ComplexMode::from_str_opt("angle"), Some(ComplexMode::Phase));
     assert_eq!(ComplexMode::from_str_opt("re"), Some(ComplexMode::Real));
     assert_eq!(ComplexMode::from_str_opt("im"), Some(ComplexMode::Imag));
-    assert_eq!(ComplexMode::from_str_opt("coh"), Some(ComplexMode::Coherence));
-    assert_eq!(ComplexMode::from_str_opt("this_is_over_sixteen_chars"), None);
+    assert_eq!(
+        ComplexMode::from_str_opt("coh"),
+        Some(ComplexMode::Coherence)
+    );
+    assert_eq!(
+        ComplexMode::from_str_opt("this_is_over_sixteen_chars"),
+        None
+    );
 
     assert!(ComplexMode::Coherence.is_coherence());
     assert!(!ComplexMode::Amplitude.is_coherence());

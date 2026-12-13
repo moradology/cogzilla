@@ -204,11 +204,9 @@ pub fn encode_safetensors(
                 TensorError::InvalidSpec(format!("shape overflow for tensor {:?}", entry.name))
             })?;
         }
-        let expected_bytes = elems
-            .checked_mul(entry.dtype.byte_width())
-            .ok_or_else(|| {
-                TensorError::InvalidSpec(format!("byte length overflow for tensor {:?}", entry.name))
-            })?;
+        let expected_bytes = elems.checked_mul(entry.dtype.byte_width()).ok_or_else(|| {
+            TensorError::InvalidSpec(format!("byte length overflow for tensor {:?}", entry.name))
+        })?;
         if entry.data.len() != expected_bytes {
             return Err(TensorError::InvalidSpec(format!(
                 "tensor {:?} byte length {} != expected {} for shape {:?} dtype {}",
@@ -281,9 +279,8 @@ pub fn decode_safetensors(bytes: &[u8]) -> Result<DecodedSafeTensors<'_>, Tensor
                 bytes.len()
             ))
         })?;
-    let header_val: Value = serde_json::from_slice(&bytes[8..payload_start]).map_err(|e| {
-        TensorError::InvalidSafeTensors(format!("invalid UTF-8 JSON header: {e}"))
-    })?;
+    let header_val: Value = serde_json::from_slice(&bytes[8..payload_start])
+        .map_err(|e| TensorError::InvalidSafeTensors(format!("invalid UTF-8 JSON header: {e}")))?;
     let obj = header_val.as_object().ok_or_else(|| {
         TensorError::InvalidSafeTensors("SafeTensors header must be a JSON object".into())
     })?;
@@ -308,17 +305,15 @@ pub fn decode_safetensors(bytes: &[u8]) -> Result<DecodedSafeTensors<'_>, Tensor
         let desc = val.as_object().ok_or_else(|| {
             TensorError::InvalidSafeTensors(format!("tensor {key:?} entry must be an object"))
         })?;
-        let dtype_str = desc
-            .get("dtype")
-            .and_then(Value::as_str)
-            .ok_or_else(|| TensorError::InvalidSafeTensors(format!("tensor {key:?} missing dtype")))?;
+        let dtype_str = desc.get("dtype").and_then(Value::as_str).ok_or_else(|| {
+            TensorError::InvalidSafeTensors(format!("tensor {key:?} missing dtype"))
+        })?;
         let dtype = SafeTensorDtype::from_str_code(dtype_str).ok_or_else(|| {
             TensorError::InvalidSafeTensors(format!("unknown SafeTensors dtype {dtype_str:?}"))
         })?;
-        let shape_arr = desc
-            .get("shape")
-            .and_then(Value::as_array)
-            .ok_or_else(|| TensorError::InvalidSafeTensors(format!("tensor {key:?} missing shape")))?;
+        let shape_arr = desc.get("shape").and_then(Value::as_array).ok_or_else(|| {
+            TensorError::InvalidSafeTensors(format!("tensor {key:?} missing shape"))
+        })?;
         let mut shape = Vec::with_capacity(shape_arr.len());
         let mut elems = 1usize;
         for d in shape_arr {
@@ -374,7 +369,9 @@ pub fn decode_safetensors(bytes: &[u8]) -> Result<DecodedSafeTensors<'_>, Tensor
         cursor = end;
     }
     if cursor != payload.len() {
-        return Err(TensorError::InvalidSafeTensors("unclaimed trailing payload".into()));
+        return Err(TensorError::InvalidSafeTensors(
+            "unclaimed trailing payload".into(),
+        ));
     }
 
     Ok(DecodedSafeTensors {
@@ -585,12 +582,19 @@ pub fn parse_tar_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, TensorE
         let stored_chk_str = std::str::from_utf8(&hdr[148..156])
             .map_err(|_| TensorError::InvalidTar("non-UTF-8 tar checksum".into()))?
             .trim_matches(|c: char| c == '\0' || c == ' ');
-        let stored_chk = u32::from_str_radix(stored_chk_str, 8)
-            .map_err(|_| TensorError::InvalidTar(format!("invalid octal checksum {stored_chk_str:?}")))?;
+        let stored_chk = u32::from_str_radix(stored_chk_str, 8).map_err(|_| {
+            TensorError::InvalidTar(format!("invalid octal checksum {stored_chk_str:?}"))
+        })?;
         let computed_chk: u32 = hdr
             .iter()
             .enumerate()
-            .map(|(i, &b)| if (148..156).contains(&i) { u32::from(b' ') } else { u32::from(b) })
+            .map(|(i, &b)| {
+                if (148..156).contains(&i) {
+                    u32::from(b' ')
+                } else {
+                    u32::from(b)
+                }
+            })
             .sum();
         if stored_chk != computed_chk {
             return Err(TensorError::InvalidTar(format!(
@@ -665,7 +669,9 @@ fn parse_pax_records(
     while pos < payload.len() {
         let rest = &payload[pos..];
         let Some(sp) = rest.iter().position(|&b| b == b' ') else {
-            return Err(TensorError::InvalidTar("malformed PAX record (no space)".into()));
+            return Err(TensorError::InvalidTar(
+                "malformed PAX record (no space)".into(),
+            ));
         };
         let len_str = std::str::from_utf8(&rest[..sp])
             .map_err(|_| TensorError::InvalidTar("non-UTF-8 PAX record length".into()))?;
@@ -673,7 +679,9 @@ fn parse_pax_records(
             .parse()
             .map_err(|_| TensorError::InvalidTar(format!("invalid PAX length {len_str:?}")))?;
         if rec_len < sp + 2 || pos + rec_len > payload.len() {
-            return Err(TensorError::InvalidTar("PAX record length out of bounds".into()));
+            return Err(TensorError::InvalidTar(
+                "PAX record length out of bounds".into(),
+            ));
         }
         let kv = &payload[pos + sp + 1..pos + rec_len];
         let kv = kv.strip_suffix(b"\n").unwrap_or(kv);
@@ -683,9 +691,10 @@ fn parse_pax_records(
             match k {
                 "path" => *pax_path = Some(v.to_string()),
                 "size" => {
-                    *pax_size = Some(v.parse().map_err(|_| {
-                        TensorError::InvalidTar(format!("invalid PAX size {v:?}"))
-                    })?);
+                    *pax_size =
+                        Some(v.parse().map_err(|_| {
+                            TensorError::InvalidTar(format!("invalid PAX size {v:?}"))
+                        })?);
                 }
                 _ => {}
             }

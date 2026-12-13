@@ -27,7 +27,9 @@ pub struct DirEntry {
 
 fn check_entry_length(length: u64) -> Result<(), PmTilesError> {
     if length == 0 {
-        return Err(PmTilesError::InvalidDirectory("directory entry has zero length".into()));
+        return Err(PmTilesError::InvalidDirectory(
+            "directory entry has zero length".into(),
+        ));
     }
     Ok(())
 }
@@ -61,10 +63,12 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, PmTilesError> {
         cogzilla_codec::VarintError::UnexpectedEof => {
             PmTilesError::InvalidDirectory("truncated varint in PMTiles directory".into())
         }
-        cogzilla_codec::VarintError::Overflow => {
-            PmTilesError::InvalidDirectory("varint overflow (> 64 bits) in PMTiles directory".into())
+        cogzilla_codec::VarintError::Overflow => PmTilesError::InvalidDirectory(
+            "varint overflow (> 64 bits) in PMTiles directory".into(),
+        ),
+        other => {
+            PmTilesError::InvalidDirectory(format!("invalid varint in PMTiles directory: {other}"))
         }
-        other => PmTilesError::InvalidDirectory(format!("invalid varint in PMTiles directory: {other}")),
     })
 }
 
@@ -295,9 +299,9 @@ fn resolve_tile_span(
     let start = header.tile_data_offset.checked_add(offset).ok_or_else(|| {
         PmTilesError::InvalidDirectory("tile_data_offset + entry.offset overflow".into())
     })?;
-    let end = start.checked_add(length).ok_or_else(|| {
-        PmTilesError::InvalidDirectory("tile byte range end overflow".into())
-    })?;
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| PmTilesError::InvalidDirectory("tile byte range end overflow".into()))?;
     Ok((start, end))
 }
 
@@ -306,10 +310,7 @@ fn resolve_tile_span(
 ///
 /// Rejects leaf directory pointers (`run_length == 0`), `u64` offset/end overflows, and
 /// entries extending past `tile_data_bytes`.
-pub fn resolve_tile(
-    header: &PmTilesHeader,
-    entry: &DirEntry,
-) -> Result<(u64, u64), PmTilesError> {
+pub fn resolve_tile(header: &PmTilesHeader, entry: &DirEntry) -> Result<(u64, u64), PmTilesError> {
     if entry.run_length == 0 {
         return Err(PmTilesError::InvalidDirectory(
             "cannot resolve leaf directory entry as a tile".into(),

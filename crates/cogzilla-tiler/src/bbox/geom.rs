@@ -5,10 +5,10 @@
 use cogzilla_zonal::PolygonMaskCrsExt;
 use std::sync::Arc;
 
+use crate::PolygonMask;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::{CrsModel, Projection};
-use crate::PolygonMask;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -41,7 +41,17 @@ pub fn select_ifd_for_bbox<S: CogBlockStore>(
     w: usize,
     h: usize,
 ) -> Result<(cogzilla_proj::CrsModel, usize, f64, f64, f64, f64), TilerError> {
-    select_ifd_for_bbox_with_affine(engine, primary, bbox, None, dst_crs, native_preview, w, h, None)
+    select_ifd_for_bbox_with_affine(
+        engine,
+        primary,
+        bbox,
+        None,
+        dst_crs,
+        native_preview,
+        w,
+        h,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -91,18 +101,28 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
 
     let (ifd_idx, target_rx, target_ry) = if let Some(rpc) = rpc {
         let (rx, ry) = crate::ortho::target_deg_res_for_bbox(dst_crs, bbox, w, h);
-        (crate::ortho::select_rpc_ifd(&primary.index, &rpc.model, rx, ry), rx, ry)
+        (
+            crate::ortho::select_rpc_ifd(&primary.index, &rpc.model, rx, ry),
+            rx,
+            ry,
+        )
     } else if native_preview {
         let full = primary.index.full_res();
         let rx0 = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d);
         let ry0 = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e);
         let target_rx = rx0 * (full.width as f64) / (w as f64);
         let target_ry = ry0 * (full.height as f64) / (h as f64);
-        (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
+        (
+            primary.index.select_ifd(target_rx, target_ry),
+            target_rx,
+            target_ry,
+        )
     } else {
         let to_src_crs = |x: f64, y: f64| -> (f64, f64) {
             match *dst_crs {
-                cogzilla_proj::CrsModel::WEB_MERCATOR => cogzilla_proj::tiles::from_3857(&crs, x, y),
+                cogzilla_proj::CrsModel::WEB_MERCATOR => {
+                    cogzilla_proj::tiles::from_3857(&crs, x, y)
+                }
                 cogzilla_proj::CrsModel::WGS84 => {
                     let lon = if x > 180.0 { x - 360.0 } else { x };
                     crs.from_lonlat_deg(lon, y)
@@ -143,25 +163,39 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
         if !target_rx.is_finite() || !target_ry.is_finite() {
             let full = primary.index.full_res();
             let rb = crs
-                .wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height)
+                .wgs84_bounds(
+                    &full.pixel_to_crs,
+                    full.gcp_poly.as_deref(),
+                    full.width,
+                    full.height,
+                )
                 .to_unwrapped_bounds()
                 .to_array();
             let (mut rcx_raw, rcy_raw) =
                 dst_crs.from_lonlat_deg(0.5 * (rb[0] + rb[2]), 0.5 * (rb[1] + rb[3]));
-            if dst_crs.is_geographic()
-                && rcx_raw < bbox[0]
-                && rcx_raw + 360.0 <= bbox[2]
-            {
+            if dst_crs.is_geographic() && rcx_raw < bbox[0] && rcx_raw + 360.0 <= bbox[2] {
                 rcx_raw += 360.0;
             }
             let rcx = rcx_raw.clamp(bbox[0], bbox[2]);
             let rcy = rcy_raw.clamp(bbox[1], bbox[3]);
             let probes = [
                 (rcx, rcy),
-                (bbox[0] + 0.25 * (bbox[2] - bbox[0]), bbox[1] + 0.25 * (bbox[3] - bbox[1])),
-                (bbox[0] + 0.75 * (bbox[2] - bbox[0]), bbox[1] + 0.25 * (bbox[3] - bbox[1])),
-                (bbox[0] + 0.25 * (bbox[2] - bbox[0]), bbox[1] + 0.75 * (bbox[3] - bbox[1])),
-                (bbox[0] + 0.75 * (bbox[2] - bbox[0]), bbox[1] + 0.75 * (bbox[3] - bbox[1])),
+                (
+                    bbox[0] + 0.25 * (bbox[2] - bbox[0]),
+                    bbox[1] + 0.25 * (bbox[3] - bbox[1]),
+                ),
+                (
+                    bbox[0] + 0.75 * (bbox[2] - bbox[0]),
+                    bbox[1] + 0.25 * (bbox[3] - bbox[1]),
+                ),
+                (
+                    bbox[0] + 0.25 * (bbox[2] - bbox[0]),
+                    bbox[1] + 0.75 * (bbox[3] - bbox[1]),
+                ),
+                (
+                    bbox[0] + 0.75 * (bbox[2] - bbox[0]),
+                    bbox[1] + 0.75 * (bbox[3] - bbox[1]),
+                ),
             ];
             for (px, py) in probes {
                 let (rx, ry) = probe_res(px, py);
@@ -172,7 +206,11 @@ pub(crate) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
                 }
             }
         }
-        (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
+        (
+            primary.index.select_ifd(target_rx, target_ry),
+            target_rx,
+            target_ry,
+        )
     };
     Ok((crs, ifd_idx, dlx, dly, target_rx, target_ry))
 }
@@ -267,7 +305,10 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         })
         .flatten();
     let (footprint_sx, footprint_sy) = if native_preview {
-        ((ifd.width as f64 / w as f64) as f32, (ifd.height as f64 / h as f64) as f32)
+        (
+            (ifd.width as f64 / w as f64) as f32,
+            (ifd.height as f64 / h as f64) as f32,
+        )
     } else if let Some(fp) = footprint {
         let (sx, sy) = fp.extent();
         (sx as f32, sy as f32)
@@ -280,17 +321,27 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 ry0 * (full.height as f64) / (ifd.height.max(1) as f64),
             )
         } else {
-            (ifd.pixel_to_crs.a.hypot(ifd.pixel_to_crs.d), ifd.pixel_to_crs.b.hypot(ifd.pixel_to_crs.e))
+            (
+                ifd.pixel_to_crs.a.hypot(ifd.pixel_to_crs.d),
+                ifd.pixel_to_crs.b.hypot(ifd.pixel_to_crs.e),
+            )
         };
         let scale = |target: f64, src: f64| {
-            if target.is_finite() && src > 0.0 { (target / src).max(1e-3) as f32 } else { 1.0 }
+            if target.is_finite() && src > 0.0 {
+                (target / src).max(1e-3) as f32
+            } else {
+                1.0
+            }
         };
         (scale(target_rx, ifd_rx), scale(target_ry, ifd_ry))
     };
 
     let is_footprint_mode = resample.is_footprint();
-    let (margin_x, margin_y) =
-        if is_footprint_mode { (0.5 + 0.5 * footprint_sx, 0.5 + 0.5 * footprint_sy) } else { (1.0, 1.0) };
+    let (margin_x, margin_y) = if is_footprint_mode {
+        (0.5 + 0.5 * footprint_sx, 0.5 + 0.5 * footprint_sy)
+    } else {
+        (1.0, 1.0)
+    };
     let u_limit = (ifd.width as f64 + f64::from(margin_x) - 1.0) as f32;
     let v_limit = (ifd.height as f64 + f64::from(margin_y) - 1.0) as f32;
     // Keep fractional coordinates when their f32 representation selects the same cell;
@@ -309,13 +360,23 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     let (coord_map, min_u, max_u, min_v, max_v) = if native_preview {
         let sx = (ifd.width as f64) / (w as f64);
         let sy = (ifd.height as f64) / (h as f64);
-        let u_cols: Vec<f32> = (0..w).map(|px| compact((px as f64 + 0.5) * sx - 0.5)).collect();
-        let v_rows: Vec<f32> = (0..h).map(|py| compact((py as f64 + 0.5) * sy - 0.5)).collect();
+        let u_cols: Vec<f32> = (0..w)
+            .map(|px| compact((px as f64 + 0.5) * sx - 0.5))
+            .collect();
+        let v_rows: Vec<f32> = (0..h)
+            .map(|py| compact((py as f64 + 0.5) * sy - 0.5))
+            .collect();
         let min_u = u_cols.first().copied().unwrap_or(0.0);
         let max_u = u_cols.last().copied().unwrap_or(0.0);
         let min_v = v_rows.first().copied().unwrap_or(0.0);
         let max_v = v_rows.last().copied().unwrap_or(0.0);
-        (BboxCoordMap::Separable { u_cols, v_rows }, min_u, max_u, min_v, max_v)
+        (
+            BboxCoordMap::Separable { u_cols, v_rows },
+            min_u,
+            max_u,
+            min_v,
+            max_v,
+        )
     } else {
         let is_separable_fast = dst_affine.is_none()
             && rpc_ctx.is_none()
@@ -327,7 +388,9 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
             let crs_to_pixel = ifd.crs_to_pixel;
             let (origin_x, origin_y) = match dst_crs.projection() {
-                Projection::CylindricalEqualArea(cea) => (cea.false_easting(), cea.false_northing()),
+                Projection::CylindricalEqualArea(cea) => {
+                    (cea.false_easting(), cea.false_northing())
+                }
                 _ => (0.0, 0.0),
             };
             let mut u_cols = vec![f32::NAN; w];
@@ -361,13 +424,21 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 }
             }
             if !min_u.is_finite() || !min_v.is_finite() {
-                (min_u, max_u, min_v, max_v) =
-                    (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+                (min_u, max_u, min_v, max_v) = (
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                );
             }
             if let Some((mask_bits, covered)) = coverage() {
                 if covered == 0 {
-                    (min_u, max_u, min_v, max_v) =
-                        (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+                    (min_u, max_u, min_v, max_v) = (
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                    );
                 }
                 (
                     BboxCoordMap::SeparableMasked {
@@ -381,7 +452,13 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                     max_v,
                 )
             } else {
-                (BboxCoordMap::Separable { u_cols, v_rows }, min_u, max_u, min_v, max_v)
+                (
+                    BboxCoordMap::Separable { u_cols, v_rows },
+                    min_u,
+                    max_u,
+                    min_v,
+                    max_v,
+                )
             }
         } else {
             let geos_near_limb = match crs.projection() {
@@ -463,24 +540,25 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 }
                 if all_finite {
                     let mut accurate = !cogzilla_proj::grid2d_has_seam_or_curvature(
-                        &grid_u,
-                        &grid_v,
-                        ifd_w_f,
-                        ifd_h_f,
+                        &grid_u, &grid_v, ifd_w_f, ifd_h_f,
                     );
                     if accurate && rpc_ctx.is_some() {
                         'rpc_acc: for gy_i in 0..16usize {
                             for gx_i in 0..16usize {
                                 let i00 = gy_i * 17 + gx_i;
                                 let (fx_c, fy_c) = (0.5, 0.5);
-                                let (ex_u, ex_v) =
-                                    project_px((gx_i as f64 + fx_c) * cell_x, (gy_i as f64 + fy_c) * cell_y);
+                                let (ex_u, ex_v) = project_px(
+                                    (gx_i as f64 + fx_c) * cell_x,
+                                    (gy_i as f64 + fy_c) * cell_y,
+                                );
                                 let (fx, fy) = (fx_c as f32, fy_c as f32);
                                 let u_top = grid_u[i00] + fx * (grid_u[i00 + 1] - grid_u[i00]);
-                                let u_bot = grid_u[i00 + 17] + fx * (grid_u[i00 + 18] - grid_u[i00 + 17]);
+                                let u_bot =
+                                    grid_u[i00 + 17] + fx * (grid_u[i00 + 18] - grid_u[i00 + 17]);
                                 let bi_u = u_top + fy * (u_bot - u_top);
                                 let v_top = grid_v[i00] + fx * (grid_v[i00 + 1] - grid_v[i00]);
-                                let v_bot = grid_v[i00 + 17] + fx * (grid_v[i00 + 18] - grid_v[i00 + 17]);
+                                let v_bot =
+                                    grid_v[i00 + 17] + fx * (grid_v[i00 + 18] - grid_v[i00 + 17]);
                                 let bi_v = v_top + fy * (v_bot - v_top);
                                 if !ex_u.is_finite()
                                     || !ex_v.is_finite()
@@ -494,8 +572,10 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                         }
                     } else if accurate {
                         for (gx_i, gy_i) in [(3usize, 3usize), (11, 3), (3, 11), (11, 11)] {
-                            let (ex_u, ex_v) =
-                                project_px((gx_i as f64 + 0.5) * cell_x, (gy_i as f64 + 0.5) * cell_y);
+                            let (ex_u, ex_v) = project_px(
+                                (gx_i as f64 + 0.5) * cell_x,
+                                (gy_i as f64 + 0.5) * cell_y,
+                            );
                             let i00 = gy_i * 17 + gx_i;
                             let bi_u = 0.25
                                 * (grid_u[i00]
@@ -551,14 +631,19 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                                 grid_v[i0] + ty_end * (grid_v[i1] - grid_v[i0]),
                             );
                         }
-                        let (c00, c10, c01, c11) = (15 * 17 + 15, 15 * 17 + 16, 16 * 17 + 15, 16 * 17 + 16);
+                        let (c00, c10, c01, c11) =
+                            (15 * 17 + 15, 15 * 17 + 16, 16 * 17 + 15, 16 * 17 + 16);
                         let u_t = grid_u[c00] + tx_end * (grid_u[c10] - grid_u[c00]);
                         let u_b = grid_u[c01] + tx_end * (grid_u[c11] - grid_u[c01]);
                         let v_t = grid_v[c00] + tx_end * (grid_v[c10] - grid_v[c00]);
                         let v_b = grid_v[c01] + tx_end * (grid_v[c11] - grid_v[c01]);
                         track(u_t + ty_end * (u_b - u_t), v_t + ty_end * (v_b - v_t));
 
-                        if max_u < -margin_x || min_u > u_limit || max_v < -margin_y || min_v > v_limit {
+                        if max_u < -margin_x
+                            || min_u > u_limit
+                            || max_v < -margin_y
+                            || min_v > v_limit
+                        {
                             (min_u, max_u, min_v, max_v) = (
                                 f32::INFINITY,
                                 f32::NEG_INFINITY,
@@ -587,7 +672,13 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                                 max_v,
                             ))
                         } else {
-                            Some((BboxCoordMap::Grid2D { grid_u, grid_v }, min_u, max_u, min_v, max_v))
+                            Some((
+                                BboxCoordMap::Grid2D { grid_u, grid_v },
+                                min_u,
+                                max_u,
+                                min_v,
+                                max_v,
+                            ))
                         }
                     } else {
                         None
@@ -684,10 +775,18 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                             }
                             let inv_dx = 1.0 / ((x1 - x0) as f64);
                             let i00 = gy * gw + gx;
-                            let (u00, u10, u01, u11) =
-                                (grid_u[i00], grid_u[i00 + 1], grid_u[i00 + gw], grid_u[i00 + gw + 1]);
-                            let (v00, v10, v01, v11) =
-                                (grid_v[i00], grid_v[i00 + 1], grid_v[i00 + gw], grid_v[i00 + gw + 1]);
+                            let (u00, u10, u01, u11) = (
+                                grid_u[i00],
+                                grid_u[i00 + 1],
+                                grid_u[i00 + gw],
+                                grid_u[i00 + gw + 1],
+                            );
+                            let (v00, v10, v01, v11) = (
+                                grid_v[i00],
+                                grid_v[i00 + 1],
+                                grid_v[i00 + gw],
+                                grid_v[i00 + gw + 1],
+                            );
                             let all_finite = dem.is_none()
                                 && u00.is_finite()
                                 && u10.is_finite()
@@ -796,7 +895,13 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                     } else {
                         build_uv_maps(&crate::work::current_cancel_probe())?
                     };
-                (BboxCoordMap::Exact2D { u_map, v_map }, min_u, max_u, min_v, max_v)
+                (
+                    BboxCoordMap::Exact2D { u_map, v_map },
+                    min_u,
+                    max_u,
+                    min_v,
+                    max_v,
+                )
             }
         }
     };
@@ -842,7 +947,14 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         if empty_but_overlapping {
             (0, 0)
         } else {
-            resample.fetch_bounds(lo.into(), hi.into(), scale.into(), widen_kernel, halo_out_px, dim)
+            resample.fetch_bounds(
+                lo.into(),
+                hi.into(),
+                scale.into(),
+                widen_kernel,
+                halo_out_px,
+                dim,
+            )
         }
     };
     let (c0, c1) = bounds(min_u, max_u, footprint_sx, ifd.width);

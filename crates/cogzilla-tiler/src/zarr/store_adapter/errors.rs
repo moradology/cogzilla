@@ -122,7 +122,9 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
             detail,
         } => {
             let safe = cogzilla_io::redact_http_url(&chunk_key);
-            TilerError::Upstream(format!("codec {codec:?} failed on chunk '{safe}': {detail}"))
+            TilerError::Upstream(format!(
+                "codec {codec:?} failed on chunk '{safe}': {detail}"
+            ))
         }
         ZarrError::Io { key, message } => {
             let safe = cogzilla_io::redact_http_url(&key);

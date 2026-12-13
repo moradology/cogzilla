@@ -7,17 +7,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_catalog::{
     CatalogError, CatalogQuery, CatalogScene, InMemoryCatalog, SceneCatalog, SceneEntry,
 };
 use cogzilla_io::{MemoryByteStore, OpenedCog};
-use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, OutputFormat};
-use cogzilla_tiler::ExprProgram;
 use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::Compression;
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiler::ExprProgram;
 use cogzilla_tiler::{
     AssetSpec, CogReader, DatasetReader, MosaicDiffReader, MosaicQuery, MosaicReader,
     MosaicWindowSpec, MultiCogReader, RenderPath, RenderPlan, RenderStyle, StacMultiEpochReader,
@@ -25,7 +25,11 @@ use cogzilla_tiler::{
 };
 use cogzilla_tms::{GeoBox, lookup_tms};
 
-fn make_aligned_jpeg_cog(tile: TileCoord, uri: &str, payload: &[u8]) -> (MemoryByteStore, Arc<OpenedCog>) {
+fn make_aligned_jpeg_cog(
+    tile: TileCoord,
+    uri: &str,
+    payload: &[u8],
+) -> (MemoryByteStore, Arc<OpenedCog>) {
     let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tile).to_array();
     let tile_px = 256u32;
     let res_x = (max_x - min_x) / f64::from(tile_px);
@@ -57,7 +61,9 @@ fn make_3band_3857_cog(tile: TileCoord) -> Vec<u8> {
     GeoTiffBuilder::new(64, 64)
         .bounds([min_x, min_y, max_x, max_y])
         .epsg(3857)
-        .build_f32_fn(3, |b, x, y| (b as f32) * 50.0 + (x as f32) * 2.0 + (y as f32) * 1.5 + 10.0)
+        .build_f32_fn(3, |b, x, y| {
+            (b as f32) * 50.0 + (x as f32) * 2.0 + (y as f32) * 1.5 + 10.0
+        })
 }
 
 fn make_1band_3857_cog(tile: TileCoord, offset: f32) -> Vec<u8> {
@@ -69,7 +75,9 @@ fn make_1band_3857_cog(tile: TileCoord, offset: f32) -> Vec<u8> {
 }
 
 fn make_const_wgs84_cog(bounds: [f64; 4], val: f32) -> Vec<u8> {
-    GeoTiffBuilder::new(16, 16).bounds(bounds).build_f32_const(&[val])
+    GeoTiffBuilder::new(16, 16)
+        .bounds(bounds)
+        .build_f32_const(&[val])
 }
 
 fn insert_minimal_zarr_v2(store: &MemoryByteStore, prefix: &str) {
@@ -94,12 +102,23 @@ fn insert_minimal_zarr_v2(store: &MemoryByteStore, prefix: &str) {
             "lon/.zattrs": { "_ARRAY_DIMENSIONS": ["lon"] }
         }
     });
-    store.insert(format!("{prefix}/.zmetadata"), zmetadata.to_string().into_bytes());
-    let data: Vec<u8> = (0..16).flat_map(|i| (20.0f32 + i as f32).to_le_bytes()).collect();
+    store.insert(
+        format!("{prefix}/.zmetadata"),
+        zmetadata.to_string().into_bytes(),
+    );
+    let data: Vec<u8> = (0..16)
+        .flat_map(|i| (20.0f32 + i as f32).to_le_bytes())
+        .collect();
     store.insert(format!("{prefix}/temp/0.0"), data);
-    let lats: Vec<u8> = [41.0f64, 40.7, 40.3, 40.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    let lats: Vec<u8> = [41.0f64, 40.7, 40.3, 40.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
     store.insert(format!("{prefix}/lat/0"), lats);
-    let lons: Vec<u8> = [-10.0f64, -9.7, -9.3, -9.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    let lons: Vec<u8> = [-10.0f64, -9.7, -9.3, -9.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
     store.insert(format!("{prefix}/lon/0"), lons);
 }
 
@@ -143,7 +162,9 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
     let store = MemoryByteStore::new();
     store.insert("mem://scene3.tif", make_3band_3857_cog(tile));
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    let reader = CogReader::open(Arc::clone(&ctx), "mem://scene3.tif").await.unwrap();
+    let reader = CogReader::open(Arc::clone(&ctx), "mem://scene3.tif")
+        .await
+        .unwrap();
 
     let tms = lookup_tms("WebMercatorQuad").unwrap();
     let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(256)).unwrap();
@@ -158,7 +179,10 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let sb_out = reader.render(&geobox, &sb_plan).await.unwrap();
-    assert!(matches!(sb_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
+    assert!(matches!(
+        sb_out.path,
+        RenderPath::FusedCpu | RenderPath::Gpu
+    ));
     assert_eq!(&sb_out.bytes[..4], b"\x89PNG");
 
     // 2. RGB
@@ -171,7 +195,10 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let rgb_out = reader.render(&geobox, &rgb_plan).await.unwrap();
-    assert!(matches!(rgb_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
+    assert!(matches!(
+        rgb_out.path,
+        RenderPath::FusedCpu | RenderPath::Gpu
+    ));
     assert_eq!(&rgb_out.bytes[..4], b"\x89PNG");
 
     // 3. ExprVm
@@ -185,7 +212,10 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let expr_out = reader.render(&geobox, &expr_plan).await.unwrap();
-    assert!(matches!(expr_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
+    assert!(matches!(
+        expr_out.path,
+        RenderPath::FusedCpu | RenderPath::Gpu
+    ));
     assert_eq!(&expr_out.bytes[..4], b"\x89PNG");
 
     // 4. DEM (Hillshade)
@@ -205,7 +235,10 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let dem_out = reader.render(&geobox, &dem_plan).await.unwrap();
-    assert!(matches!(dem_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
+    assert!(matches!(
+        dem_out.path,
+        RenderPath::FusedCpu | RenderPath::Gpu
+    ));
     assert_eq!(&dem_out.bytes[..4], b"\x89PNG");
 
     // 5. ExprRgb on XYZ tile (falls through to fused CRS bbox, still never Generic!)
@@ -221,7 +254,10 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let expr_rgb_out = reader.render(&geobox, &expr_rgb_plan).await.unwrap();
-    assert!(matches!(expr_rgb_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
+    assert!(matches!(
+        expr_rgb_out.path,
+        RenderPath::FusedCpu | RenderPath::Gpu
+    ));
 }
 
 #[tokio::test]
@@ -277,7 +313,12 @@ async fn zarr_reader_takes_fused_or_gpu_path_never_generic() {
     insert_minimal_zarr_v2(&store, "mem://climate.zarr");
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let reader = ctx
-        .open_zarr("mem://climate.zarr", Some("temp"), None, &ZarrOpenOpts::default())
+        .open_zarr(
+            "mem://climate.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default(),
+        )
         .await
         .unwrap();
     let geobox = GeoBox::from_bbox(reader.info().bounds_wgs84, CrsModel::WGS84, 16, 16).unwrap();
@@ -408,8 +449,9 @@ impl SceneCatalog for TimedTestCatalog {
     fn query_scenes_3857_async<'a>(
         &'a self,
         q: &'a CatalogQuery,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<CatalogScene>, CatalogError>> + Send + 'a>>
-    {
+    ) -> Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<CatalogScene>, CatalogError>> + Send + 'a>,
+    > {
         let dt = q.datetime.clone();
         let matched: Vec<CatalogScene> = self
             .entries

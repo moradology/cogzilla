@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use super::StatsOptions;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, CustomColormapLookup, OutputFormat};
-use super::StatsOptions;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::HistDtype;
 
@@ -14,16 +14,16 @@ use crate::band_stats::gpu_band_stats_to_json;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::dispatch::{ExecutionReceipt, GpuDecision};
-use crate::plan::RenderStyle;
 use crate::error::TilerError;
+use crate::plan::RenderStyle;
 
 use super::coord_map::BboxCoordMap;
 use super::core::BboxRenderRequest;
 use super::cpu_render::{f32_slab_to_le_bytes, render_cpu_f32_slab, render_cpu_rgba};
-use crate::exact_f64::decode_mask_for_ifd;
 use super::geom::BboxGridGeom;
 use super::gpu_dispatch::GpuBboxDispatcher;
 use super::sampler::{BboxSampler, BboxSamplerParams};
+use crate::exact_f64::decode_mask_for_ifd;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BboxOutputTarget {
@@ -97,7 +97,9 @@ fn encode_f32_float_sink(
             return_mask,
         )),
         OutputFormat::RawF64 => Ok(raw_chw.widen_f32_to_f64()?.into_bytes()),
-        OutputFormat::NpyF64 => raw_chw.encode_npy_f64_with_alpha_mask(continuous_alpha, return_mask),
+        OutputFormat::NpyF64 => {
+            raw_chw.encode_npy_f64_with_alpha_mask(continuous_alpha, return_mask)
+        }
         other => Err(TilerError::BadRequest(format!(
             "unexpected non-float format {other:?} in float sink"
         ))),
@@ -215,7 +217,10 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         if is_single_planar && !planar_bands.contains(&alpha_b0) {
             planar_bands.push(alpha_b0);
         }
-        Some((alpha_b0 + 1, cogzilla_kernel::alpha_full_opaque(ifd.sample_type)))
+        Some((
+            alpha_b0 + 1,
+            cogzilla_kernel::alpha_full_opaque(ifd.sample_type),
+        ))
     } else {
         None
     };
@@ -252,10 +257,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     let asset_decode_masks: Vec<crate::DecodeMask> = if num_cogs > 1 {
         cogs.iter()
             .map(|c| {
-                c.index
-                    .ifds
-                    .get(ifd_idx)
-                    .map_or(decode_mask, |asset_ifd| decode_mask_for_ifd(asset_ifd, return_mask))
+                c.index.ifds.get(ifd_idx).map_or(decode_mask, |asset_ifd| {
+                    decode_mask_for_ifd(asset_ifd, return_mask)
+                })
             })
             .collect()
     } else {
@@ -310,20 +314,31 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         (None, false)
     };
 
-    let gpu_ctx = engine.gpu.get().filter(|_| !widen_kernel && oblique.is_none()).map(|g| {
-        let asset_ids: Vec<u64> = cogs.iter().map(|c| c.id).collect();
-        (Arc::clone(g), Arc::clone(&engine.stats), primary.id, asset_ids)
-    });
-    let bulk_gpu_async_inputs = (w * h > 512 * 512 && fused_stats.is_none()).then(|| {
-        gpu_ctx.as_ref().map(|g| {
+    let gpu_ctx = engine
+        .gpu
+        .get()
+        .filter(|_| !widen_kernel && oblique.is_none())
+        .map(|g| {
+            let asset_ids: Vec<u64> = cogs.iter().map(|c| c.id).collect();
             (
-                g.clone(),
-                planar_bands.clone(),
-                band_scale_offsets.clone(),
-                asset_decode_masks.clone(),
+                Arc::clone(g),
+                Arc::clone(&engine.stats),
+                primary.id,
+                asset_ids,
             )
+        });
+    let bulk_gpu_async_inputs = (w * h > 512 * 512 && fused_stats.is_none())
+        .then(|| {
+            gpu_ctx.as_ref().map(|g| {
+                (
+                    g.clone(),
+                    planar_bands.clone(),
+                    band_scale_offsets.clone(),
+                    asset_decode_masks.clone(),
+                )
+            })
         })
-    }).flatten();
+        .flatten();
 
     macro_rules! build_sampler {
         ($probe:expr, $planar:expr, $scale:expr, $unscale:expr, $coord:expr, $tiles:expr $(,)?) => {
@@ -438,9 +453,16 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                         percentiles: &sopts.percentiles,
                     };
                     if let Some(gs) = dispatcher.try_stats(bands, &stats_out) {
-                        stats.gpu_dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        stats
+                            .gpu_dispatches
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if let Some(json) = gpu_band_stats_to_json(
-                            &gs, w * h, desc, sopts, sopts.hist_dtype.unwrap_or(HistDtype::Float32), None,
+                            &gs,
+                            w * h,
+                            desc,
+                            sopts,
+                            sopts.hist_dtype.unwrap_or(HistDtype::Float32),
+                            None,
                         ) {
                             return Ok(BboxRenderOutput::Stats(json));
                         }
@@ -681,10 +703,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 } else {
                                     raw
                                 };
-                                return Ok(BboxRenderOutput::Bytes(
-                                    bytes,
-                                    ExecutionReceipt::gpu(),
-                                ));
+                                return Ok(BboxRenderOutput::Bytes(bytes, ExecutionReceipt::gpu()));
                             }
                             let apply_source_unscale = should_apply_source_unscale(
                                 unscale,

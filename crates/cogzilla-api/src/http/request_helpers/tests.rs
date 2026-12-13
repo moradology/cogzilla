@@ -6,7 +6,10 @@ async fn load_mosaicjson_revalidates_local_file_on_inplace_modification() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("cogzilla-mj-reval-{}-{nanos}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "cogzilla-mj-reval-{}-{nanos}.json",
+        std::process::id()
+    ));
     let uri = path.to_str().unwrap();
 
     let v1 = serde_json::json!({
@@ -23,7 +26,9 @@ async fn load_mosaicjson_revalidates_local_file_on_inplace_modification() {
     let engine = TileEngine::new(1024 * 1024);
     let cat1 = load_mosaicjson(&engine, uri).await.unwrap();
     assert_eq!(cat1.maxzoom, 4);
-    let hash1 = engine.mosaicjson_source_hash(uri).expect("hash recorded on load");
+    let hash1 = engine
+        .mosaicjson_source_hash(uri)
+        .expect("hash recorded on load");
 
     // Modify the local MosaicJSON in-place with updated maxzoom and tile list.
     let v2 = serde_json::json!({
@@ -42,8 +47,13 @@ async fn load_mosaicjson_revalidates_local_file_on_inplace_modification() {
     let _ = std::fs::remove_file(&path);
     assert_eq!(cat2.maxzoom, 8);
     assert_eq!(cat2.doc_version, "2.0.0-updated");
-    let hash2 = engine.mosaicjson_source_hash(uri).expect("hash updated on reload");
-    assert_ne!(hash1, hash2, "content hash must change when MosaicJSON changes");
+    let hash2 = engine
+        .mosaicjson_source_hash(uri)
+        .expect("hash updated on reload");
+    assert_ne!(
+        hash1, hash2,
+        "content hash must change when MosaicJSON changes"
+    );
 }
 
 #[test]
@@ -67,13 +77,22 @@ fn build_tile_geobox_handles_integer_fractional_named_tms_and_oob() {
 
     let p0 = build_tile_geobox(wm, "WebMercatorQuad", 2, 1, 1, 256, 0.0).unwrap();
     assert_eq!((p0.buffer_px, p0.out_dim, p0.geobox.width), (0, 256, 256));
-    assert_eq!(p0.out_bbox, web_mercator_buffered_3857_bbox(2, 1, 1, 0.0, 256));
+    assert_eq!(
+        p0.out_bbox,
+        web_mercator_buffered_3857_bbox(2, 1, 1, 0.0, 256)
+    );
 
     let p_int = build_tile_geobox(wm, "WebMercatorQuad", 2, 1, 1, 256, 8.0).unwrap();
-    assert_eq!((p_int.buffer_px, p_int.out_dim, p_int.geobox.width), (8, 272, 256));
+    assert_eq!(
+        (p_int.buffer_px, p_int.out_dim, p_int.geobox.width),
+        (8, 272, 256)
+    );
 
     let p_frac = build_tile_geobox(wm, "WebMercatorQuad", 2, 1, 1, 256, 0.5).unwrap();
-    assert_eq!((p_frac.buffer_px, p_frac.out_dim, p_frac.geobox.width), (0, 257, 257));
+    assert_eq!(
+        (p_frac.buffer_px, p_frac.out_dim, p_frac.geobox.width),
+        (0, 257, 257)
+    );
     let expected_frac = web_mercator_buffered_3857_bbox(2, 1, 1, 0.5, 256);
     for i in 0..4 {
         assert!((p_frac.out_bbox[i] - expected_frac[i]).abs() < 1e-5);
@@ -83,9 +102,13 @@ fn build_tile_geobox_handles_integer_fractional_named_tms_and_oob() {
     let crs84 = cogzilla_tms::lookup_tms("WorldCRS84Quad").unwrap();
     let p_crs84 = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 0, 0, 256, 0.5).unwrap();
     assert_eq!(p_crs84.geobox.epsg, Some(crs84.epsg));
-    let err = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 99, 0, 256, 0.0).err().unwrap();
+    let err = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 99, 0, 256, 0.0)
+        .err()
+        .unwrap();
     assert!(matches!(err, TilerError::NotFound(_)));
-    let err_frac = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 99, 0, 256, 0.5).err().unwrap();
+    let err_frac = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 99, 0, 256, 0.5)
+        .err()
+        .unwrap();
     assert!(matches!(err_frac, TilerError::NotFound(_)));
 }
 
@@ -97,25 +120,45 @@ fn resolve_custom_lut_opt_handles_none_valid_and_invalid_json() {
         colormap: cogzilla_tiler::ColormapName::Grayscale,
         rescale: (0.0, 255.0),
     };
-    assert!(resolve_custom_lut_opt(&pq_none, None, &style).unwrap().is_none());
+    assert!(
+        resolve_custom_lut_opt(&pq_none, None, &style)
+            .unwrap()
+            .is_none()
+    );
 
     let pq_valid = crate::http::query::parse_query(Some(
         "colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%2C%221%22%3A%5B255%2C255%2C255%2C255%5D%7D",
     ));
-    assert!(resolve_custom_lut_opt(&pq_valid, None, &style).unwrap().is_some());
+    assert!(
+        resolve_custom_lut_opt(&pq_valid, None, &style)
+            .unwrap()
+            .is_some()
+    );
 
     let pq_empty_obj = crate::http::query::parse_query(Some("colormap=[[1,2]]&colormap=%7B%7D"));
     assert!(pq_empty_obj.custom_colormap_json.is_none());
-    assert!(resolve_custom_lut_opt(&pq_empty_obj, None, &style).unwrap().is_none());
+    assert!(
+        resolve_custom_lut_opt(&pq_empty_obj, None, &style)
+            .unwrap()
+            .is_none()
+    );
 
     let pq_empty_arr = crate::http::query::parse_query(Some("colormap=%5B%5D"));
     assert!(pq_empty_arr.custom_colormap_json.is_none());
-    assert!(resolve_custom_lut_opt(&pq_empty_arr, None, &style).unwrap().is_none());
+    assert!(
+        resolve_custom_lut_opt(&pq_empty_arr, None, &style)
+            .unwrap()
+            .is_none()
+    );
 
     for empty in ["{}", "[]"] {
         let mut pq_empty_raw = crate::http::query::parse_query(None);
         pq_empty_raw.custom_colormap_json = Some(empty.into());
-        assert!(resolve_custom_lut_opt(&pq_empty_raw, None, &style).unwrap().is_none());
+        assert!(
+            resolve_custom_lut_opt(&pq_empty_raw, None, &style)
+                .unwrap()
+                .is_none()
+        );
     }
 
     let mut pq_invalid = crate::http::query::parse_query(None);
@@ -126,14 +169,22 @@ fn resolve_custom_lut_opt_handles_none_valid_and_invalid_json() {
 
 #[tokio::test]
 async fn plain_full_resp_and_plain_resp_set_status_headers_and_body() {
-    let resp = plain_full_resp(StatusCode::CREATED, "hello world", "text/plain; charset=utf-8");
+    let resp = plain_full_resp(
+        StatusCode::CREATED,
+        "hello world",
+        "text/plain; charset=utf-8",
+    );
     assert_eq!(resp.status(), StatusCode::CREATED);
     assert_eq!(
-        resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        resp.headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
         Some("text/plain; charset=utf-8")
     );
     assert_eq!(
-        resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
+        resp.headers()
+            .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
         Some("*")
     );
     let collected = resp.into_body().collect().await.unwrap().to_bytes();
@@ -142,7 +193,10 @@ async fn plain_full_resp_and_plain_resp_set_status_headers_and_body() {
     let resp2 = plain_resp(StatusCode::ACCEPTED, b"ok".as_slice(), "application/json");
     assert_eq!(resp2.status(), StatusCode::ACCEPTED);
     assert_eq!(
-        resp2.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        resp2
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
         Some("application/json")
     );
     let collected2 = resp2.into_body().collect().await.unwrap().to_bytes();
@@ -167,7 +221,10 @@ fn check_feature_collection_len_enforces_configured_cap() {
         match err {
             TilerError::BadRequest(msg) => {
                 assert!(msg.contains(&cap.to_string()), "unexpected msg: {msg}");
-                assert!(msg.contains(&(cap + 1).to_string()), "unexpected msg: {msg}");
+                assert!(
+                    msg.contains(&(cap + 1).to_string()),
+                    "unexpected msg: {msg}"
+                );
             }
             other => panic!("expected BadRequest, got {other:?}"),
         }
@@ -210,7 +267,9 @@ fn parse_feature_mask_or_null_handles_null_valid_and_invalid_geometries() {
 fn wrap_feature_error_formats_string_numeric_and_missing_ids() {
     let feat_str = serde_json::json!({ "id": "parcel-7" });
     let err = wrap_feature_error(2, &feat_str, TilerError::BadRequest("bad ring".into()));
-    assert!(matches!(err, TilerError::BadRequest(ref s) if s == "features[2] (id=\"parcel-7\"): bad ring"));
+    assert!(
+        matches!(err, TilerError::BadRequest(ref s) if s == "features[2] (id=\"parcel-7\"): bad ring")
+    );
 
     let feat_num = serde_json::json!({ "id": 42 });
     let err = wrap_feature_error(0, &feat_num, TilerError::BadRequest("empty".into()));
@@ -289,7 +348,10 @@ async fn run_feature_collection_stats_handles_single_multi_null_and_errors() {
     .await
     .unwrap();
     assert_eq!(extras, vec![0]);
-    assert_eq!(single["features"][0]["properties"]["statistics"]["minx"], 0.0);
+    assert_eq!(
+        single["features"][0]["properties"]["statistics"]["minx"],
+        0.0
+    );
 
     // Multi-feature parallel path including a null-geometry feature.
     let mut multi = serde_json::json!({
@@ -307,10 +369,22 @@ async fn run_feature_collection_stats_handles_single_multi_null_and_errors() {
     .await
     .unwrap();
     assert_eq!(extras, vec![1, 0, 3, 4]);
-    assert_eq!(multi["features"][0]["properties"]["statistics"]["minx"], 1.0);
-    assert_eq!(multi["features"][1]["properties"]["statistics"]["minx"], 0.0);
-    assert_eq!(multi["features"][2]["properties"]["statistics"]["minx"], 3.0);
-    assert_eq!(multi["features"][3]["properties"]["statistics"]["minx"], 4.0);
+    assert_eq!(
+        multi["features"][0]["properties"]["statistics"]["minx"],
+        1.0
+    );
+    assert_eq!(
+        multi["features"][1]["properties"]["statistics"]["minx"],
+        0.0
+    );
+    assert_eq!(
+        multi["features"][2]["properties"]["statistics"]["minx"],
+        3.0
+    );
+    assert_eq!(
+        multi["features"][3]["properties"]["statistics"]["minx"],
+        4.0
+    );
 
     // Compute error in multi-feature path wraps with feature index and id.
     let mut failing = serde_json::json!({
@@ -329,36 +403,29 @@ async fn run_feature_collection_stats_handles_single_multi_null_and_errors() {
     })
     .await
     .unwrap_err();
-    assert!(matches!(err, TilerError::BadRequest(ref s) if s == "features[1] (id=\"boom\"): bad area"));
+    assert!(
+        matches!(err, TilerError::BadRequest(ref s) if s == "features[1] (id=\"boom\"): bad area")
+    );
 }
 
 #[tokio::test]
 async fn read_limited_body_enforces_exact_byte_kib_and_mib_limits() {
-    let ok_exact = read_limited_body_with_limit_and_timeout(
-        Full::new(Bytes::from_static(b"12345")),
-        5,
-        0,
-    )
-    .await
-    .unwrap();
+    let ok_exact =
+        read_limited_body_with_limit_and_timeout(Full::new(Bytes::from_static(b"12345")), 5, 0)
+            .await
+            .unwrap();
     assert_eq!(&ok_exact[..], b"12345");
 
-    let err_bytes = read_limited_body_with_limit_and_timeout(
-        Full::new(Bytes::from_static(b"123456")),
-        5,
-        0,
-    )
-    .await
-    .unwrap_err();
+    let err_bytes =
+        read_limited_body_with_limit_and_timeout(Full::new(Bytes::from_static(b"123456")), 5, 0)
+            .await
+            .unwrap_err();
     assert!(matches!(err_bytes, TilerError::LimitExceeded(ref s) if s.contains("5 byte limit")));
 
-    let err_kib = read_limited_body_with_limit_and_timeout(
-        Full::new(Bytes::from(vec![0u8; 2049])),
-        2048,
-        0,
-    )
-    .await
-    .unwrap_err();
+    let err_kib =
+        read_limited_body_with_limit_and_timeout(Full::new(Bytes::from(vec![0u8; 2049])), 2048, 0)
+            .await
+            .unwrap_err();
     assert!(matches!(err_kib, TilerError::LimitExceeded(ref s) if s.contains("2 KiB limit")));
 
     let err_mib = read_limited_body_with_limit_and_timeout(
@@ -391,10 +458,14 @@ fn preflight_geojson_bytes_rejects_excess_features_and_vertices_1690() {
     let fc = br#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}},{"type":"Feature","geometry":null},{"type":"Feature","geometry":null}]}"#;
     preflight_geojson_bytes(fc, 3, 16).expect("within limits");
     let err_feat = preflight_geojson_bytes(fc, 2, 16).unwrap_err();
-    assert!(matches!(err_feat, TilerError::BadRequest(ref s) if s.contains("exceeds max 2 features")));
+    assert!(
+        matches!(err_feat, TilerError::BadRequest(ref s) if s.contains("exceeds max 2 features"))
+    );
 
     let err_vert = preflight_geojson_bytes(fc, 10, 4).unwrap_err();
-    assert!(matches!(err_vert, TilerError::BadRequest(ref s) if s.contains("maximum vertex limit")));
+    assert!(
+        matches!(err_vert, TilerError::BadRequest(ref s) if s.contains("maximum vertex limit"))
+    );
 }
 
 #[tokio::test]
@@ -460,11 +531,14 @@ async fn dropping_feature_collection_request_aborts_workers_and_signals_their_pr
             let entered = entered.clone();
             async move {
                 let (exited, exit) = tokio::sync::oneshot::channel::<()>();
-                entered.send((cogzilla_tiler::cancellation::current_probe(), exit)).unwrap();
+                entered
+                    .send((cogzilla_tiler::cancellation::current_probe(), exit))
+                    .unwrap();
                 let _on_drop = exited;
                 std::future::pending::<Result<(serde_json::Value, ()), TilerError>>().await
             }
-        }).await
+        })
+        .await
     }));
     let workers = [started.recv().await.unwrap(), started.recv().await.unwrap()];
     request.abort();

@@ -39,10 +39,8 @@ impl TempDir {
     pub fn new(tag: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "cogzilla_itest_{tag}_{}_{id}",
-            std::process::id()
-        ));
+        let p =
+            std::env::temp_dir().join(format!("cogzilla_itest_{tag}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         Self(p)
@@ -111,7 +109,11 @@ pub async fn send(
     let status = resp.status();
     let headers = resp.headers().clone();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
-    TestResp { status, headers, body }
+    TestResp {
+        status,
+        headers,
+        body,
+    }
 }
 
 pub async fn get(engine: &Arc<TileEngine>, uri: &str) -> TestResp {
@@ -129,19 +131,38 @@ pub async fn get_json(engine: &Arc<TileEngine>, uri: &str) -> (StatusCode, Value
 
 pub async fn get_ok_json(engine: &Arc<TileEngine>, uri: &str) -> Value {
     let r = get(engine, uri).await;
-    assert_eq!(r.status, StatusCode::OK, "GET {uri} failed: {}", String::from_utf8_lossy(&r.body));
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "GET {uri} failed: {}",
+        String::from_utf8_lossy(&r.body)
+    );
     r.json()
 }
 
 pub async fn post_json(engine: &Arc<TileEngine>, uri: &str, body: &Value) -> (StatusCode, Value) {
     let bytes = Bytes::from(serde_json::to_vec(body).unwrap());
-    let r = send(engine, "POST", uri, &[("content-type", "application/json")], Some(bytes)).await;
+    let r = send(
+        engine,
+        "POST",
+        uri,
+        &[("content-type", "application/json")],
+        Some(bytes),
+    )
+    .await;
     (r.status, r.json())
 }
 
 pub async fn post_json_raw(engine: &Arc<TileEngine>, uri: &str, body: &Value) -> TestResp {
     let bytes = Bytes::from(serde_json::to_vec(body).unwrap());
-    send(engine, "POST", uri, &[("content-type", "application/json")], Some(bytes)).await
+    send(
+        engine,
+        "POST",
+        uri,
+        &[("content-type", "application/json")],
+        Some(bytes),
+    )
+    .await
 }
 
 pub async fn spawn_http_server(engine: Arc<TileEngine>) -> String {
@@ -235,12 +256,18 @@ pub fn parse_npy(bytes: &[u8]) -> ParsedNpy<'_> {
 
     let descr_key = "'descr': '";
     let d_start = header.find(descr_key).expect("descr in npy header") + descr_key.len();
-    let d_end = d_start + header[d_start..].find('\'').expect("closing quote for descr");
+    let d_end = d_start
+        + header[d_start..]
+            .find('\'')
+            .expect("closing quote for descr");
     let descr = header[d_start..d_end].to_string();
 
     let shape_key = "'shape': (";
     let s_start = header.find(shape_key).expect("shape in npy header") + shape_key.len();
-    let s_end = s_start + header[s_start..].find(')').expect("closing paren for shape");
+    let s_end = s_start
+        + header[s_start..]
+            .find(')')
+            .expect("closing paren for shape");
     let shape: Vec<usize> = header[s_start..s_end]
         .split(',')
         .map(str::trim)
@@ -262,7 +289,11 @@ pub fn decode_npy_f32(bytes: &[u8]) -> Vec<f32> {
 }
 
 /// Decode a `(2, H, W)` `<f4` `.npy` payload into `(band0, mask)`.
-pub fn decode_npy_f32_2band(bytes: &[u8], expected_h: usize, expected_w: usize) -> (Vec<f32>, Vec<f32>) {
+pub fn decode_npy_f32_2band(
+    bytes: &[u8],
+    expected_h: usize,
+    expected_w: usize,
+) -> (Vec<f32>, Vec<f32>) {
     let npy = parse_npy(bytes);
     assert_eq!(
         npy.shape,
@@ -284,7 +315,11 @@ pub fn parse_u8_npy_band0(npy: &[u8]) -> Vec<u8> {
         "expected |u1 .npy response, got header: {}",
         parsed.header
     );
-    assert_eq!(parsed.body.len() % 2, 0, "expected (2, H, W) band+mask body");
+    assert_eq!(
+        parsed.body.len() % 2,
+        0,
+        "expected (2, H, W) band+mask body"
+    );
     parsed.body[..parsed.body.len() / 2].to_vec()
 }
 
@@ -333,11 +368,23 @@ pub fn write_zarr_v3_f32_4326(
         px_h,
     } = grid;
     let (chunk_w, chunk_h) = chunk_size;
-    let xs: Vec<f64> = (0..width).map(|i| origin_lon + (i as f64 + 0.5) * px_w).collect();
-    let ys: Vec<f64> = (0..height).map(|i| origin_lat - (i as f64 + 0.5) * px_h).collect();
+    let xs: Vec<f64> = (0..width)
+        .map(|i| origin_lon + (i as f64 + 0.5) * px_w)
+        .collect();
+    let ys: Vec<f64> = (0..height)
+        .map(|i| origin_lat - (i as f64 + 0.5) * px_h)
+        .collect();
     let mut b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
-        .coord_f64("x", &xs, json!({"standard_name": "longitude", "units": "degrees_east"}))
-        .coord_f64("y", &ys, json!({"standard_name": "latitude", "units": "degrees_north"}))
+        .coord_f64(
+            "x",
+            &xs,
+            json!({"standard_name": "longitude", "units": "degrees_east"}),
+        )
+        .coord_f64(
+            "y",
+            &ys,
+            json!({"standard_name": "latitude", "units": "degrees_north"}),
+        )
         .array_meta(
             var,
             &[u64::from(height), u64::from(width)],
@@ -357,7 +404,11 @@ pub fn write_zarr_v3_f32_4326(
             for py in 0..chunk_h {
                 for px in 0..chunk_w {
                     let (gx, gy) = (tx * chunk_w + px, ty * chunk_h + py);
-                    let v = if gx < width && gy < height { val_at(gx, gy) } else { f32::NAN };
+                    let v = if gx < width && gy < height {
+                        val_at(gx, gy)
+                    } else {
+                        f32::NAN
+                    };
                     raw.extend_from_slice(&v.to_le_bytes());
                 }
             }

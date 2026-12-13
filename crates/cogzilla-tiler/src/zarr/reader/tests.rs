@@ -7,7 +7,11 @@ fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn insert_fixture(mem: &MemoryByteStore, base: &str, builder: cogzilla_zarr::fixture::ZarrFixtureBuilder) {
+fn insert_fixture(
+    mem: &MemoryByteStore,
+    base: &str,
+    builder: cogzilla_zarr::fixture::ZarrFixtureBuilder,
+) {
     for (k, v) in builder.build_files() {
         mem.insert(format!("{base}/{k}"), v);
     }
@@ -23,7 +27,15 @@ fn insert_3d_time_store(mem: &MemoryByteStore, base: &str) {
         .consolidated(true)
         .coord_f64("time", &[100.0, 200.0, 300.0], json!({}))
         .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-        .array_meta("temp", &[3, 4, 4], &[3, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+        .array_meta(
+            "temp",
+            &[3, 4, 4],
+            &[3, 4, 4],
+            "<f4",
+            &["time", "y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("temp", &[0, 0, 0], f32_le_bytes(&data));
     insert_fixture(mem, base, b);
 }
@@ -40,9 +52,18 @@ async fn zarr_open_opts_sel_applies_without_default_pinned() {
         ..ZarrOpenOpts::default()
     };
     assert!(!opts.require_pinned);
-    let reader = ZarrReader::open(&mem, &caches, crate::gpu::GpuSlot::none(), None, "mem://sel.zarr", Some("temp"), None, &opts)
-        .await
-        .expect("open zarr with sel");
+    let reader = ZarrReader::open(
+        &mem,
+        &caches,
+        crate::gpu::GpuSlot::none(),
+        None,
+        "mem://sel.zarr",
+        Some("temp"),
+        None,
+        &opts,
+    )
+    .await
+    .expect("open zarr with sel");
     assert_eq!(
         reader.asset.pinned,
         vec![(0, 2)],
@@ -63,11 +84,22 @@ async fn zarr_open_opts_sel_applies_without_default_pinned() {
         bidx_0based: Some(1),
         ..ZarrOpenOpts::default()
     };
-    let bidx_reader =
-        ZarrReader::open(&mem, &caches, crate::gpu::GpuSlot::none(), None, "mem://sel.zarr", Some("temp"), None, &bidx_opts)
-            .await
-            .expect("open zarr with bidx_0based");
-    let bidx_buf = bidx_reader.read(&geobox, &ReadOpts::default()).await.unwrap();
+    let bidx_reader = ZarrReader::open(
+        &mem,
+        &caches,
+        crate::gpu::GpuSlot::none(),
+        None,
+        "mem://sel.zarr",
+        Some("temp"),
+        None,
+        &bidx_opts,
+    )
+    .await
+    .expect("open zarr with bidx_0based");
+    let bidx_buf = bidx_reader
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .unwrap();
     let bidx_vals = bidx_buf.band_f32_slice(0).unwrap();
     assert!(
         (bidx_vals[0] - 20.0).abs() < 1e-3,
@@ -94,10 +126,18 @@ async fn zarr_open_opts_custom_caps_honoured_on_opened_asset() {
         ..ZarrOpenOpts::default()
     };
 
-    let reader =
-        ZarrReader::open(&mem, &caches, crate::gpu::GpuSlot::none(), None, "mem://caps.zarr", Some("temp"), None, &opts)
-            .await
-            .expect("open zarr with custom caps");
+    let reader = ZarrReader::open(
+        &mem,
+        &caches,
+        crate::gpu::GpuSlot::none(),
+        None,
+        "mem://caps.zarr",
+        Some("temp"),
+        None,
+        &opts,
+    )
+    .await
+    .expect("open zarr with custom caps");
 
     assert_eq!(reader.asset.caps.max_chunks_per_request, 7);
     assert_eq!(reader.asset.caps.max_decoded_window_bytes, 1);
@@ -124,16 +164,9 @@ async fn zarr_open_opts_custom_caps_honoured_on_opened_asset() {
         "expected sample_zarr_plane to fail against custom max_decoded_window_bytes=1"
     );
 
-    let point_err = super::super::asset::query_zarr_point_value(
-        &reader.asset,
-        0.5,
-        3.5,
-        0.5,
-        3.5,
-        true,
-        None,
-    )
-    .await;
+    let point_err =
+        super::super::asset::query_zarr_point_value(&reader.asset, 0.5, 3.5, 0.5, 3.5, true, None)
+            .await;
     assert!(
         point_err.is_err(),
         "expected query_zarr_point_value to fail against custom max_decoded_window_bytes=1"
@@ -170,13 +203,37 @@ async fn zarr_metadata_explicitly_rejects_unsupported_crs_and_missing_bounds() {
     //    from ZarrReader::open and valid=false + geo_error from build_zarr_validate_json.
     let bad_crs = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
-        .coord_f64("x", &[1000.0, 2000.0, 3000.0, 4000.0], json!({"standard_name": "projection_x_coordinate"}))
-        .coord_f64("y", &[4000.0, 3000.0, 2000.0, 1000.0], json!({"standard_name": "projection_y_coordinate"}))
-        .array_meta("spatial_ref", &[], &[], "<i4", &[], json!(0), json!({
-            "grid_mapping_name": "polyconic",
-            "crs_wkt": "PROJCS[\"Unsupported_Polyconic\"]"
-        }))
-        .array_meta("var", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({"grid_mapping": "spatial_ref"}));
+        .coord_f64(
+            "x",
+            &[1000.0, 2000.0, 3000.0, 4000.0],
+            json!({"standard_name": "projection_x_coordinate"}),
+        )
+        .coord_f64(
+            "y",
+            &[4000.0, 3000.0, 2000.0, 1000.0],
+            json!({"standard_name": "projection_y_coordinate"}),
+        )
+        .array_meta(
+            "spatial_ref",
+            &[],
+            &[],
+            "<i4",
+            &[],
+            json!(0),
+            json!({
+                "grid_mapping_name": "polyconic",
+                "crs_wkt": "PROJCS[\"Unsupported_Polyconic\"]"
+            }),
+        )
+        .array_meta(
+            "var",
+            &[4, 4],
+            &[4, 4],
+            "<f4",
+            &["y", "x"],
+            json!("NaN"),
+            json!({"grid_mapping": "spatial_ref"}),
+        );
     insert_fixture(&mem, "mem://bad_crs.zarr", bad_crs);
     let crs_err = ZarrReader::open(
         &mem,
@@ -196,13 +253,9 @@ async fn zarr_metadata_explicitly_rejects_unsupported_crs_and_missing_bounds() {
     );
 
     let (adapter, hierarchy, revision) =
-        super::super::store_open::open_store_and_hierarchy_url(
-            &mem,
-            &caches,
-            "mem://bad_crs.zarr",
-        )
-        .await
-        .expect("open hierarchy");
+        super::super::store_open::open_store_and_hierarchy_url(&mem, &caches, "mem://bad_crs.zarr")
+            .await
+            .expect("open hierarchy");
     let group = hierarchy.group(None).expect("root group");
     let sel_var = cogzilla_zarr::select_variable(&hierarchy, None, Some("var")).expect("var");
     let val = super::super::metadata::build_zarr_validate_json(
@@ -226,7 +279,15 @@ async fn zarr_metadata_explicitly_rejects_unsupported_crs_and_missing_bounds() {
     //    instead of fabricating [-180, -90, 180, 90].
     let no_bounds = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
-        .array_meta("var", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({}));
+        .array_meta(
+            "var",
+            &[4, 4],
+            &[4, 4],
+            "<f4",
+            &["y", "x"],
+            json!("NaN"),
+            json!({}),
+        );
     insert_fixture(&mem, "mem://no_bounds.zarr", no_bounds);
     let bounds_err = ZarrReader::open(
         &mem,
@@ -262,7 +323,15 @@ fn insert_speckle_10x5_store(mem: &MemoryByteStore, base: &str) {
     let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
         .lat_lon_f64(&ys, &xs)
-        .array_meta("amp", &[5, 10], &[5, 10], "<f4", &["y", "x"], json!("NaN"), json!({}))
+        .array_meta(
+            "amp",
+            &[5, 10],
+            &[5, 10],
+            "<f4",
+            &["y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("amp", &[0, 0], f32_le_bytes(&amp));
     insert_fixture(mem, base, b);
 }
@@ -433,23 +502,49 @@ async fn zarr_speckle_seam_continuity_across_read_and_render_raw_f32() {
     assert!((right_render[row_y2 * 4] - expected_5_2).abs() < 1e-4);
 
     let speckle_read = |bands: &[u16], post| ReadOpts {
-        bands: BandSelection::Speckle { bands_1based: bands.to_vec(), algorithm: alg, post },
+        bands: BandSelection::Speckle {
+            bands_1based: bands.to_vec(),
+            algorithm: alg,
+            post,
+        },
         ..ReadOpts::default()
     };
-    let speckle_render = |bands: &[u16], post, fmt| RenderPlan::new(
-        RenderStyle::Speckle {
-            bands_1based: bands.to_vec(), algorithm: alg, post,
-            rescale_min: [0.0; 3], rescale_max: [500.0; 3], colormap: ColormapName::Viridis,
-        },
-        TilerOutputFormat::Raster(fmt),
-    );
+    let speckle_render = |bands: &[u16], post, fmt| {
+        RenderPlan::new(
+            RenderStyle::Speckle {
+                bands_1based: bands.to_vec(),
+                algorithm: alg,
+                post,
+                rescale_min: [0.0; 3],
+                rescale_max: [500.0; 3],
+                colormap: ColormapName::Viridis,
+            },
+            TilerOutputFormat::Raster(fmt),
+        )
+    };
     for bad in [&[][..], &[2], &[1, 2]] {
-        assert!(matches!(reader.read(&left_gb, &speckle_read(bad, None)).await, Err(TilerError::BadRequest(_))));
-        assert!(matches!(reader.render(&left_gb, &speckle_render(bad, None, OutputFormat::RawF32)).await, Err(TilerError::BadRequest(_))));
+        assert!(matches!(
+            reader.read(&left_gb, &speckle_read(bad, None)).await,
+            Err(TilerError::BadRequest(_))
+        ));
+        assert!(matches!(
+            reader
+                .render(&left_gb, &speckle_render(bad, None, OutputFormat::RawF32))
+                .await,
+            Err(TilerError::BadRequest(_))
+        ));
     }
     let sar = Some(cogzilla_kernel::SpectralExpr::SarRgb);
-    assert!(matches!(reader.read(&left_gb, &speckle_read(&[1, 2], sar)).await, Err(TilerError::NotImplemented(_))));
-    assert!(matches!(reader.render(&left_gb, &speckle_render(&[1, 2], sar, OutputFormat::Png)).await, Err(TilerError::NotImplemented(_))));
+    assert!(matches!(
+        reader.read(&left_gb, &speckle_read(&[1, 2], sar)).await,
+        Err(TilerError::NotImplemented(_))
+    ));
+    assert!(matches!(
+        reader
+            .render(&left_gb, &speckle_render(&[1, 2], sar, OutputFormat::Png))
+            .await,
+        Err(TilerError::NotImplemented(_))
+    ));
 }
 
 #[tokio::test]
@@ -475,10 +570,8 @@ async fn zarr_read_rejects_unsupported_band_selections_with_zero_chunk_reads() {
     .await
     .expect("open zarr");
 
-    let intersecting =
-        GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4).unwrap();
-    let disjoint =
-        GeoBox::from_bbox([100.0, 100.0, 104.0, 104.0], CrsModel::WGS84, 4, 4).unwrap();
+    let intersecting = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::WGS84, 4, 4).unwrap();
+    let disjoint = GeoBox::from_bbox([100.0, 100.0, 104.0, 104.0], CrsModel::WGS84, 4, 4).unwrap();
 
     let unsupported_selections = [
         BandSelection::ExprMulti(vec![ExprProgram::compile("b1").unwrap()]),
@@ -521,30 +614,51 @@ async fn zarr_read_rejects_unsupported_band_selections_with_zero_chunk_reads() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn zarr_vector_geojson_projected_crs_and_corner_lattice_edge_stitching() {
+    use crate::plan::{ContourExtractSpec, VectorExtractMode};
     use serde_json::Value;
     use std::collections::BTreeMap;
-    use crate::plan::{ContourExtractSpec, VectorExtractMode};
 
     let mem = MemoryByteStore::new();
     insert_speckle_10x5_store(&mem, "mem://vec_3857.zarr");
     let caches = Arc::new(ZarrCaches::new());
     let reader = ZarrReader::open(
-        &mem, &caches, crate::gpu::GpuSlot::none(), None, "mem://vec_3857.zarr", Some("amp"), None,
+        &mem,
+        &caches,
+        crate::gpu::GpuSlot::none(),
+        None,
+        "mem://vec_3857.zarr",
+        Some("amp"),
+        None,
         &ZarrOpenOpts::default(),
     )
     .await
     .unwrap();
 
-    let proj = |lon, lat| CrsModel::WGS84.transformer_to(&CrsModel::WEB_MERCATOR).point(lon, lat).ok().unwrap();
+    let proj = |lon, lat| {
+        CrsModel::WGS84
+            .transformer_to(&CrsModel::WEB_MERCATOR)
+            .point(lon, lat)
+            .ok()
+            .unwrap()
+    };
     let ((x0, y0), (xm, _), (x1, y1)) = (proj(1.0, 1.0), proj(5.0, 1.0), proj(9.0, 4.0));
     let left_gb = GeoBox::from_bbox([x0, y0, xm, y1], CrsModel::WEB_MERCATOR, 16, 16).unwrap();
     let right_gb = GeoBox::from_bbox([xm, y0, x1, y1], CrsModel::WEB_MERCATOR, 16, 16).unwrap();
 
     let mut plan = RenderPlan::new(
         RenderStyle::Vector {
-            band_1based: 1, math: None, mode: VectorExtractMode::Contours,
-            spec: ContourExtractSpec { increment: 2.0, minz: Some(14.0), maxz: Some(22.0), max_levels: 128 },
-            mvt_extent: 4096, mvt_buffer: 64, corner_lattice: true,
+            band_1based: 1,
+            math: None,
+            mode: VectorExtractMode::Contours,
+            spec: ContourExtractSpec {
+                increment: 2.0,
+                minz: Some(14.0),
+                maxz: Some(22.0),
+                max_levels: 128,
+            },
+            mvt_extent: 4096,
+            mvt_buffer: 64,
+            corner_lattice: true,
         },
         TilerOutputFormat::GeoJson,
     );
@@ -556,7 +670,10 @@ async fn zarr_vector_geojson_projected_crs_and_corner_lattice_edge_stitching() {
         assert!(!feats.is_empty());
         let mut by_level: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
         for f in feats {
-            let elev = f["properties"]["elevation"].as_f64().or_else(|| f["properties"]["level"].as_f64()).unwrap();
+            let elev = f["properties"]["elevation"]
+                .as_f64()
+                .or_else(|| f["properties"]["level"].as_f64())
+                .unwrap();
             let key = (elev * 1000.0).round() as i64;
             let coords = f["geometry"]["coordinates"].as_array().unwrap();
             let pts: Vec<&Value> = match f["geometry"]["type"].as_str().unwrap() {
@@ -566,24 +683,49 @@ async fn zarr_vector_geojson_projected_crs_and_corner_lattice_edge_stitching() {
             };
             for pt in pts {
                 let (lon, lat) = (pt[0].as_f64().unwrap(), pt[1].as_f64().unwrap());
-                assert!((lon_lo - 1e-5..=lon_hi + 1e-5).contains(&lon), "lon {lon} outside [{lon_lo}, {lon_hi}]");
-                assert!((1.0 - 1e-5..=4.0 + 1e-5).contains(&lat), "lat {lat} outside [1.0, 4.0]");
+                assert!(
+                    (lon_lo - 1e-5..=lon_hi + 1e-5).contains(&lon),
+                    "lon {lon} outside [{lon_lo}, {lon_hi}]"
+                );
+                assert!(
+                    (1.0 - 1e-5..=4.0 + 1e-5).contains(&lat),
+                    "lat {lat} outside [1.0, 4.0]"
+                );
                 if (lon - 5.0).abs() < 1e-5 {
                     by_level.entry(key).or_default().push(lat);
                 }
             }
         }
-        by_level.values_mut().for_each(|v| v.sort_by(f64::total_cmp));
+        by_level
+            .values_mut()
+            .for_each(|v| v.sort_by(f64::total_cmp));
         by_level
     };
 
-    let left = edge_crossings(&reader.render(&left_gb, &plan).await.unwrap().bytes, 1.0, 5.0);
-    let right = edge_crossings(&reader.render(&right_gb, &plan).await.unwrap().bytes, 5.0, 9.0);
-    assert!(!left.is_empty(), "expected crossings on shared edge lon=5.0");
-    assert_eq!(left.keys().collect::<Vec<_>>(), right.keys().collect::<Vec<_>>());
+    let left = edge_crossings(
+        &reader.render(&left_gb, &plan).await.unwrap().bytes,
+        1.0,
+        5.0,
+    );
+    let right = edge_crossings(
+        &reader.render(&right_gb, &plan).await.unwrap().bytes,
+        5.0,
+        9.0,
+    );
+    assert!(
+        !left.is_empty(),
+        "expected crossings on shared edge lon=5.0"
+    );
+    assert_eq!(
+        left.keys().collect::<Vec<_>>(),
+        right.keys().collect::<Vec<_>>()
+    );
     for (lvl, ls) in &left {
         let rs = &right[lvl];
         assert_eq!(ls.len(), rs.len());
-        assert!(ls.iter().zip(rs).all(|(a, b)| (a - b).abs() < 1e-5), "mismatch at {lvl}: {ls:?} vs {rs:?}");
+        assert!(
+            ls.iter().zip(rs).all(|(a, b)| (a - b).abs() < 1e-5),
+            "mismatch at {lvl}: {ls:?} vs {rs:?}"
+        );
     }
 }

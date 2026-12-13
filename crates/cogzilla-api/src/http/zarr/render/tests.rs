@@ -6,21 +6,38 @@ use hyper::StatusCode;
 #[test]
 fn resolve_zarr_tile_size_handles_scale_explicit_default_and_bounds() {
     let q_default = parse_zarr_q("url=file:///tmp/x.zarr");
-    assert_eq!(resolve_zarr_tile_size(&q_default, "WebMercatorQuad", 256, None).unwrap(), 256);
-    assert_eq!(resolve_zarr_tile_size(&q_default, "WebMercatorQuad", 256, Some(1)).unwrap(), 256);
-    assert_eq!(resolve_zarr_tile_size(&q_default, "WebMercatorQuad", 256, Some(2)).unwrap(), 512);
-    assert_eq!(resolve_zarr_tile_size(&q_default, "WebMercatorQuad", 256, Some(4)).unwrap(), 1024);
+    assert_eq!(
+        resolve_zarr_tile_size(&q_default, "WebMercatorQuad", 256, None).unwrap(),
+        256
+    );
+    assert_eq!(
+        resolve_zarr_tile_size(&q_default, "WebMercatorQuad", 256, Some(1)).unwrap(),
+        256
+    );
+    assert_eq!(
+        resolve_zarr_tile_size(&q_default, "WebMercatorQuad", 256, Some(2)).unwrap(),
+        512
+    );
+    assert_eq!(
+        resolve_zarr_tile_size(&q_default, "WebMercatorQuad", 256, Some(4)).unwrap(),
+        1024
+    );
 
     // Out-of-range scales rejected.
     for bad_scale in [0, 5, 99] {
-        let err = resolve_zarr_tile_size(&q_default, "WebMercatorQuad", 256, Some(bad_scale)).unwrap_err();
-        assert!(matches!(err, ZarrError::InvalidSelection { .. }), "scale {bad_scale}");
+        let err = resolve_zarr_tile_size(&q_default, "WebMercatorQuad", 256, Some(bad_scale))
+            .unwrap_err();
+        assert!(
+            matches!(err, ZarrError::InvalidSelection { .. }),
+            "scale {bad_scale}"
+        );
         assert!(err.to_string().contains("expected 1..=4"));
     }
 
     // Scaled size exceeding max_tilesize rejected.
     let max_ts = crate::config::Config::global().max_tilesize;
-    let err_overflow = resolve_zarr_tile_size(&q_default, "WebMercatorQuad", max_ts, Some(2)).unwrap_err();
+    let err_overflow =
+        resolve_zarr_tile_size(&q_default, "WebMercatorQuad", max_ts, Some(2)).unwrap_err();
     assert!(matches!(err_overflow, ZarrError::InvalidSelection { .. }));
     assert!(err_overflow.to_string().contains("exceeds maximum"));
 
@@ -30,7 +47,10 @@ fn resolve_zarr_tile_size_handles_scale_explicit_default_and_bounds() {
 
     // Explicit tilesize parameter overrides base_tile_size when scale is None.
     let q_explicit = parse_zarr_q("url=file:///tmp/x.zarr&tilesize=512");
-    assert_eq!(resolve_zarr_tile_size(&q_explicit, "WebMercatorQuad", 256, None).unwrap(), 512);
+    assert_eq!(
+        resolve_zarr_tile_size(&q_explicit, "WebMercatorQuad", 256, None).unwrap(),
+        512
+    );
 
     // Invalid tilesize query parameter surfaces as InvalidSelection.
     let q_bad = parse_zarr_q("url=file:///tmp/x.zarr&tilesize=notanumber");
@@ -41,7 +61,11 @@ fn resolve_zarr_tile_size_handles_scale_explicit_default_and_bounds() {
 #[tokio::test]
 async fn try_build_zarr_render_plan_selects_expected_styles_and_filters_formats_and_epsg() {
     use cogzilla_tiler::RenderStyle;
-    let try_build_zarr_render_plan = |reader: &ServerZarrReader, q: &ZarrQuery, spec: &ZarrRenderSpec, fmt: OutputFormat, epsg: u16| {
+    let try_build_zarr_render_plan = |reader: &ServerZarrReader,
+                                      q: &ZarrQuery,
+                                      spec: &ZarrRenderSpec,
+                                      fmt: OutputFormat,
+                                      epsg: u16| {
         cogzilla_tiler::zarr::try_build_zarr_render_plan(
             &q.to_render_opts(),
             spec,
@@ -55,42 +79,78 @@ async fn try_build_zarr_render_plan_selects_expected_styles_and_filters_formats_
     let url = write_geo_zarr_v3(&tmp.0, &vals);
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
     let base_q = parse_zarr_q(&format!("url={url}&variable=band"));
-    let reader = open_zarr_reader(&engine, &base_q, true, false).await.unwrap();
+    let reader = open_zarr_reader(&engine, &base_q, true, false)
+        .await
+        .unwrap();
     let base_spec = zarr_render_spec_from_query(&base_q).unwrap();
 
     // Unsupported formats & EPSGs return None.
-    assert!(try_build_zarr_render_plan(&reader, &base_q, &base_spec, OutputFormat::Npy, 3857).is_none());
-    assert!(try_build_zarr_render_plan(&reader, &base_q, &base_spec, OutputFormat::RawF32, 3857).is_none());
-    assert!(try_build_zarr_render_plan(&reader, &base_q, &base_spec, OutputFormat::Png, 32610).is_none());
+    assert!(
+        try_build_zarr_render_plan(&reader, &base_q, &base_spec, OutputFormat::Npy, 3857).is_none()
+    );
+    assert!(
+        try_build_zarr_render_plan(&reader, &base_q, &base_spec, OutputFormat::RawF32, 3857)
+            .is_none()
+    );
+    assert!(
+        try_build_zarr_render_plan(&reader, &base_q, &base_spec, OutputFormat::Png, 32610)
+            .is_none()
+    );
 
     // SingleBand default on EPSG:3857 and EPSG:4326.
     for epsg in [3857u16, 4326] {
-        let plan = try_build_zarr_render_plan(&reader, &base_q, &base_spec, OutputFormat::Png, epsg).unwrap();
+        let plan =
+            try_build_zarr_render_plan(&reader, &base_q, &base_spec, OutputFormat::Png, epsg)
+                .unwrap();
         assert!(matches!(
             plan.style,
-            RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 255.0), .. }
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 255.0),
+                ..
+            }
         ));
     }
 
     // Expression -> ExprVm.
-    let q_expr = parse_zarr_q(&format!("url={url}&variable=band&expression=b1*2&rescale=0,100"));
+    let q_expr = parse_zarr_q(&format!(
+        "url={url}&variable=band&expression=b1*2&rescale=0,100"
+    ));
     let spec_expr = zarr_render_spec_from_query(&q_expr).unwrap();
-    let plan_expr = try_build_zarr_render_plan(&reader, &q_expr, &spec_expr, OutputFormat::RawRgba, 4326).unwrap();
-    assert!(matches!(plan_expr.style, RenderStyle::ExprVm { rescale: (0.0, 100.0), .. }));
+    let plan_expr =
+        try_build_zarr_render_plan(&reader, &q_expr, &spec_expr, OutputFormat::RawRgba, 4326)
+            .unwrap();
+    assert!(matches!(
+        plan_expr.style,
+        RenderStyle::ExprVm {
+            rescale: (0.0, 100.0),
+            ..
+        }
+    ));
 
     // DEM stencil (hillshade) -> Dem with default rescale.
     let q_hs = parse_zarr_q(&format!("url={url}&variable=band&algorithm=hillshade"));
     let spec_hs = zarr_render_spec_from_query(&q_hs).unwrap();
-    let plan_hs = try_build_zarr_render_plan(&reader, &q_hs, &spec_hs, OutputFormat::Png, 3857).unwrap();
-    assert!(matches!(plan_hs.style, RenderStyle::Dem { band_1based: 1, .. }));
+    let plan_hs =
+        try_build_zarr_render_plan(&reader, &q_hs, &spec_hs, OutputFormat::Png, 3857).unwrap();
+    assert!(matches!(
+        plan_hs.style,
+        RenderStyle::Dem { band_1based: 1, .. }
+    ));
 
     // Shaded relief -> Dem defaulting colormap to terrain unless explicit.
     let q_sr = parse_zarr_q(&format!("url={url}&variable=band&algorithm=shaded_relief"));
     let spec_sr = zarr_render_spec_from_query(&q_sr).unwrap();
-    let plan_sr = try_build_zarr_render_plan(&reader, &q_sr, &spec_sr, OutputFormat::Png, 3857).unwrap();
+    let plan_sr =
+        try_build_zarr_render_plan(&reader, &q_sr, &spec_sr, OutputFormat::Png, 3857).unwrap();
     match plan_sr.style {
         RenderStyle::Dem { colormap, .. } => {
-            assert_eq!(colormap, "terrain".parse::<ColormapName>().unwrap_or(ColormapName::Viridis));
+            assert_eq!(
+                colormap,
+                "terrain"
+                    .parse::<ColormapName>()
+                    .unwrap_or(ColormapName::Viridis)
+            );
         }
         other => panic!("expected Dem style for shaded_relief, got {other:?}"),
     }
@@ -98,32 +158,57 @@ async fn try_build_zarr_render_plan_selects_expected_styles_and_filters_formats_
     // TerrainRGB -> Terrain.
     let q_trgb = parse_zarr_q(&format!("url={url}&variable=band&algorithm=terrainrgb"));
     let spec_trgb = zarr_render_spec_from_query(&q_trgb).unwrap();
-    let plan_trgb = try_build_zarr_render_plan(&reader, &q_trgb, &spec_trgb, OutputFormat::Png, 3857).unwrap();
-    assert!(matches!(plan_trgb.style, RenderStyle::Terrain { band_1based: 1, .. }));
+    let plan_trgb =
+        try_build_zarr_render_plan(&reader, &q_trgb, &spec_trgb, OutputFormat::Png, 3857).unwrap();
+    assert!(matches!(
+        plan_trgb.style,
+        RenderStyle::Terrain { band_1based: 1, .. }
+    ));
 
     // Speckle (lee) without expression -> Speckle; with expression -> None.
     let q_lee = parse_zarr_q(&format!("url={url}&variable=band&algorithm=lee"));
     let spec_lee = zarr_render_spec_from_query(&q_lee).unwrap();
-    let plan_lee = try_build_zarr_render_plan(&reader, &q_lee, &spec_lee, OutputFormat::Png, 3857).unwrap();
+    let plan_lee =
+        try_build_zarr_render_plan(&reader, &q_lee, &spec_lee, OutputFormat::Png, 3857).unwrap();
     assert!(matches!(plan_lee.style, RenderStyle::Speckle { .. }));
 
-    let q_lee_expr = parse_zarr_q(&format!("url={url}&variable=band&algorithm=lee&expression=b1*2"));
+    let q_lee_expr = parse_zarr_q(&format!(
+        "url={url}&variable=band&algorithm=lee&expression=b1*2"
+    ));
     let spec_lee_expr = zarr_render_spec_from_query(&q_lee_expr).unwrap();
-    assert!(try_build_zarr_render_plan(&reader, &q_lee_expr, &spec_lee_expr, OutputFormat::Png, 3857).is_none());
+    assert!(
+        try_build_zarr_render_plan(
+            &reader,
+            &q_lee_expr,
+            &spec_lee_expr,
+            OutputFormat::Png,
+            3857
+        )
+        .is_none()
+    );
 
     // Vector algorithm (isobands) -> None (not a raster RenderPlan).
     let q_vec = parse_zarr_q(&format!("url={url}&variable=band&algorithm=isobands"));
     let spec_vec = zarr_render_spec_from_query(&q_vec).unwrap();
-    assert!(try_build_zarr_render_plan(&reader, &q_vec, &spec_vec, OutputFormat::Png, 3857).is_none());
+    assert!(
+        try_build_zarr_render_plan(&reader, &q_vec, &spec_vec, OutputFormat::Png, 3857).is_none()
+    );
 
     // Complex phase mode defaults colormap to twilight unless explicitly overridden.
     let q_phase = parse_zarr_q(&format!("url={url}&variable=band&complex_mode=phase"));
     let spec_phase = zarr_render_spec_from_query(&q_phase).unwrap();
-    let plan_phase = try_build_zarr_render_plan(&reader, &q_phase, &spec_phase, OutputFormat::Png, 4326).unwrap();
+    let plan_phase =
+        try_build_zarr_render_plan(&reader, &q_phase, &spec_phase, OutputFormat::Png, 4326)
+            .unwrap();
     match plan_phase.style {
         RenderStyle::Complex { mode, colormap, .. } => {
             assert_eq!(mode, ComplexMode::Phase);
-            assert_eq!(colormap, "twilight".parse::<ColormapName>().unwrap_or(ColormapName::Viridis));
+            assert_eq!(
+                colormap,
+                "twilight"
+                    .parse::<ColormapName>()
+                    .unwrap_or(ColormapName::Viridis)
+            );
         }
         other => panic!("expected Complex style, got {other:?}"),
     }
@@ -165,7 +250,10 @@ async fn handle_point_and_tile_and_bbox_validate_inputs_before_opening_store() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_tms, TilerError::Zarr(ZarrError::InvalidSelection { .. })));
+    assert!(matches!(
+        err_tms,
+        TilerError::Zarr(ZarrError::InvalidSelection { .. })
+    ));
 
     let err_coord = handle_tile(
         &engine,
@@ -182,7 +270,10 @@ async fn handle_point_and_tile_and_bbox_validate_inputs_before_opening_store() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_coord, TilerError::Zarr(ZarrError::InvalidSelection { .. })));
+    assert!(matches!(
+        err_coord,
+        TilerError::Zarr(ZarrError::InvalidSelection { .. })
+    ));
 
     let err_zoom = handle_tile(
         &engine,
@@ -199,7 +290,10 @@ async fn handle_point_and_tile_and_bbox_validate_inputs_before_opening_store() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_zoom, TilerError::Zarr(ZarrError::NotFound { .. })));
+    assert!(matches!(
+        err_zoom,
+        TilerError::Zarr(ZarrError::NotFound { .. })
+    ));
 
     let q_multi_bidx = parse_zarr_q("url=file:///nonexistent.zarr&bidx=1&bidx=2");
     let err_bidx = handle_tile(
@@ -217,13 +311,19 @@ async fn handle_point_and_tile_and_bbox_validate_inputs_before_opening_store() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_bidx, TilerError::Zarr(ZarrError::InvalidSelection { .. })));
+    assert!(matches!(
+        err_bidx,
+        TilerError::Zarr(ZarrError::InvalidSelection { .. })
+    ));
 
     // handle_bbox rejects malformed bbox string before opening store.
     let err_bbox = handle_bbox(&engine, &q_ok, "1,2,3", None, Some("png"), "", None)
         .await
         .unwrap_err();
-    assert!(matches!(err_bbox, TilerError::Zarr(ZarrError::InvalidSelection { .. })));
+    assert!(matches!(
+        err_bbox,
+        TilerError::Zarr(ZarrError::InvalidSelection { .. })
+    ));
 }
 
 #[tokio::test]
@@ -240,7 +340,10 @@ async fn render_zarr_raw_f32_and_handlers_work_end_to_end_on_local_store() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let sampled = doc["values"][0].as_f64().unwrap();
-    assert!((sampled - 10.0).abs() < 1e-4, "expected ~10.0, got {sampled}");
+    assert!(
+        (sampled - 10.0).abs() < 1e-4,
+        "expected ~10.0, got {sampled}"
+    );
 
     // 2. handle_preview returns 200 PNG with geo headers and ETag; matching If-None-Match returns 304.
     let raw_q = format!("url={url}&variable=band&rescale=0,100");
@@ -250,30 +353,56 @@ async fn render_zarr_raw_f32_and_handlers_work_end_to_end_on_local_store() {
         .unwrap();
     assert_eq!(resp_prev.status(), StatusCode::OK);
     assert!(resp_prev.headers().contains_key("content-bbox"));
-    let etag = resp_prev.headers().get("etag").unwrap().to_str().unwrap().to_string();
+    let etag = resp_prev
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     let bytes_prev = resp_prev.into_body().collect().await.unwrap().to_bytes();
     assert!(bytes_prev.starts_with(b"\x89PNG"));
 
-    let resp_304 = handle_preview(&engine, &q_prev, Some((8, 8)), Some("png"), &raw_q, Some(&etag))
-        .await
-        .unwrap();
+    let resp_304 = handle_preview(
+        &engine,
+        &q_prev,
+        Some((8, 8)),
+        Some("png"),
+        &raw_q,
+        Some(&etag),
+    )
+    .await
+    .unwrap();
     assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
 
     // 3. handle_bbox with raw f32 + expression evaluates pointwise expression into little-endian f32 bytes.
     let raw_q_f32 = format!("url={url}&variable=band&expression=b1*2");
     let q_f32 = parse_zarr_q(&raw_q_f32);
-    let resp_f32 = handle_bbox(&engine, &q_f32, "0,0,4,4", Some((4, 4)), Some("f32"), &raw_q_f32, None)
-        .await
-        .unwrap();
+    let resp_f32 = handle_bbox(
+        &engine,
+        &q_f32,
+        "0,0,4,4",
+        Some((4, 4)),
+        Some("f32"),
+        &raw_q_f32,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(resp_f32.status(), StatusCode::OK);
     let f32_bytes = resp_f32.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(f32_bytes.len(), 16 * 4);
     let first_val = f32::from_le_bytes(f32_bytes[0..4].try_into().unwrap());
-    assert!((first_val - 20.0).abs() < 1e-3, "expected ~20.0, got {first_val}");
+    assert!(
+        (first_val - 20.0).abs() < 1e-3,
+        "expected ~20.0, got {first_val}"
+    );
 
     // 4. render_raw_f32 rejects vector algorithms with InvalidSelection.
     let q_vec = parse_zarr_q(&format!("url={url}&variable=band&algorithm=isobands"));
-    let reader = open_zarr_reader(&engine, &q_vec, true, false).await.unwrap();
+    let reader = open_zarr_reader(&engine, &q_vec, true, false)
+        .await
+        .unwrap();
     let spec_vec = zarr_render_spec_from_query(&q_vec).unwrap();
     let err_vec = reader
         .render_raw_f32(
@@ -293,7 +422,9 @@ async fn render_zarr_raw_f32_and_handlers_work_end_to_end_on_local_store() {
     // 5. handle_get_contours returns valid GeoJSON FeatureCollection.
     let raw_q_cnt = format!("url={url}&variable=band&increment=20");
     let q_cnt = parse_zarr_q(&raw_q_cnt);
-    let resp_cnt = handle_get_contours(&engine, &q_cnt, &raw_q_cnt, None).await.unwrap();
+    let resp_cnt = handle_get_contours(&engine, &q_cnt, &raw_q_cnt, None)
+        .await
+        .unwrap();
     assert_eq!(resp_cnt.status(), StatusCode::OK);
     let cnt_bytes = resp_cnt.into_body().collect().await.unwrap().to_bytes();
     let cnt_doc: serde_json::Value = serde_json::from_slice(&cnt_bytes).unwrap();
@@ -309,7 +440,9 @@ async fn preview_builds_one_render_spec_with_auto_rescale() {
     let q = parse_zarr_q(&format!("url={url}&variable=band&rescale=auto"));
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
     let before = RENDER_SPEC_BUILDS.get();
-    let response = handle_preview(&engine, &q, Some((4, 4)), Some("png"), "", None).await.unwrap();
+    let response = handle_preview(&engine, &q, Some((4, 4)), Some("png"), "", None)
+        .await
+        .unwrap();
     assert_eq!(response.status(), hyper::StatusCode::OK);
     assert_eq!(RENDER_SPEC_BUILDS.get() - before, 1);
 }

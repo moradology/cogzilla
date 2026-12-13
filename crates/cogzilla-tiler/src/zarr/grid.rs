@@ -4,9 +4,9 @@
 //! renders, and `/stac/*` format-polymorphic Zarr assets so every consumer handles `Regular`,
 //! `Rectilinear1D`, and `Curvilinear2D` grids identically.
 
+use crate::PolygonMask;
 use cogzilla_proj::{AdaptiveGridConfig, CrsModel, Projection, fill_adaptive_grid};
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
-use crate::PolygonMask;
 
 use super::grid_coords::ZarrRectCoords;
 
@@ -30,7 +30,11 @@ pub fn is_separable_crs_pair(dst_crs: &CrsModel, src_crs: &CrsModel) -> bool {
     same || (is_sep(dst_crs) && is_sep(src_crs))
 }
 
-pub(super) fn straddles_src_branch_cut(src_crs: &CrsModel, dst_crs: &CrsModel, dst_bounds: [f64; 4]) -> bool {
+pub(super) fn straddles_src_branch_cut(
+    src_crs: &CrsModel,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+) -> bool {
     let branch_lon0_deg: Option<f64> = match src_crs.projection() {
         Projection::Sinusoidal(p) => Some(p.lon0_deg()),
         Projection::EqualEarth(p) => Some(p.lon0_deg()),
@@ -56,8 +60,7 @@ pub(super) fn straddles_src_branch_cut(src_crs: &CrsModel, dst_crs: &CrsModel, d
 }
 
 pub(super) fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) -> Option<f64> {
-    let same_3857 =
-        *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
+    let same_3857 = *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
     let sx = if same_3857 || same_geo {
         dx
@@ -82,9 +85,13 @@ pub(super) fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) ->
     })
 }
 
-pub(super) fn map_separable_y_val(geo: &ZarrGeo, dst_crs: &CrsModel, mid_x: f64, dy: f64) -> Option<f64> {
-    let same_3857 =
-        *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
+pub(super) fn map_separable_y_val(
+    geo: &ZarrGeo,
+    dst_crs: &CrsModel,
+    mid_x: f64,
+    dy: f64,
+) -> Option<f64> {
+    let same_3857 = *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
     let sy = if same_3857 || same_geo {
         dy
@@ -131,7 +138,9 @@ pub struct ZarrRectUvParams<'a> {
 /// Plan `(u, v)` source pixel coordinates and half-open source pixel bounds
 /// `(col_start, row_start, col_end, row_end)` (exclusive ends)
 /// for any rectangular output grid `(out_w × out_h)` with `halo` border pixels.
-pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<(ZarrRectCoords, (u32, u32, u32, u32))> {
+pub fn plan_zarr_rect_uv(
+    params: &ZarrRectUvParams<'_>,
+) -> Option<(ZarrRectCoords, (u32, u32, u32, u32))> {
     let ZarrRectUvParams {
         geo,
         dst_crs,
@@ -345,7 +354,11 @@ impl<'a> ZarrDstProjector<'a> {
         let same_3857 =
             *dst_crs == CrsModel::WEB_MERCATOR && geo.crs.model == CrsModel::WEB_MERCATOR;
         let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
-        Self { geo, dst_crs, identity: same_3857 || same_geo }
+        Self {
+            geo,
+            dst_crs,
+            identity: same_3857 || same_geo,
+        }
     }
 
     #[inline(always)]
@@ -373,7 +386,8 @@ impl<'a> ZarrDstProjector<'a> {
             Some((dx, dy))
         } else {
             let (lon, lat) = self.dst_crs.to_lonlat_deg(dx, dy);
-            (lon.is_finite() && lat.is_finite()).then(|| self.geo.crs.model.from_lonlat_deg(lon, lat))
+            (lon.is_finite() && lat.is_finite())
+                .then(|| self.geo.crs.model.from_lonlat_deg(lon, lat))
         }
     }
 

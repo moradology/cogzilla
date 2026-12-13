@@ -1,22 +1,29 @@
-
-use bytes::Bytes;
-use cogzilla_tiler::{OutputFormat, ResampleMode};
-use cogzilla_tiler::pmtiles::{TerrainEncoding, TileType};
-use cogzilla_tiler::TilerError;
-use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesPointValues, PmTilesRenderParams, PmTilesState, ext_matches_tile_type, fetch_passthrough_tile, is_source_changed, open_pmtiles, render_pmtiles_decoded, sample_pmtiles_point, tile_type_image_hint};
 use crate::engine::TileEngine;
 use crate::http::format::{
-    GEOTIFF_CONTENT_TYPE, ScientificJxlKind, geotiff_render_format,
-    wants_scientific_jxl,
+    GEOTIFF_CONTENT_TYPE, ScientificJxlKind, geotiff_render_format, wants_scientific_jxl,
 };
 use crate::http::geo::reproject_wgs84_bounds;
 use crate::http::ogc::apply_point_filters;
-use crate::http::parsing::{apply_tilejson_overrides, parse_point_coord, parse_pq_ext_format, parse_tile_path, percent_decode, resolve_zoom_range};
+use crate::http::parsing::{
+    apply_tilejson_overrides, parse_point_coord, parse_pq_ext_format, parse_tile_path,
+    percent_decode, resolve_zoom_range,
+};
 use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
 use crate::http::query::{ParsedQuery, PmTilesParams};
 use crate::http::request_helpers::plain_resp;
-use crate::http::responses::{attach_tile_geo_headers, cache_control_header, cached_binary_response};
+use crate::http::responses::{
+    attach_tile_geo_headers, cache_control_header, cached_binary_response,
+};
 use crate::stats::{build_map_html, build_wmts_capabilities};
+use bytes::Bytes;
+use cogzilla_tiler::TilerError;
+use cogzilla_tiler::pmtiles::{
+    OpenedPmTiles, PmTilesPointValues, PmTilesRenderParams, PmTilesState, ext_matches_tile_type,
+    fetch_passthrough_tile, is_source_changed, open_pmtiles, render_pmtiles_decoded,
+    sample_pmtiles_point, tile_type_image_hint,
+};
+use cogzilla_tiler::pmtiles::{TerrainEncoding, TileType};
+use cogzilla_tiler::{OutputFormat, ResampleMode};
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -32,7 +39,14 @@ pub(in crate::http) async fn handle<B>(
 where
     B: hyper::body::Body,
 {
-    let super::super::RequestCtx { engine, path, raw_query, host, if_none_match, .. } = ctx;
+    let super::super::RequestCtx {
+        engine,
+        path,
+        raw_query,
+        host,
+        if_none_match,
+        ..
+    } = ctx;
     if method != Method::GET {
         return crate::http::ogc::method_not_allowed_resp("GET, HEAD");
     }
@@ -56,22 +70,105 @@ where
     let pmtiles = &engine.tiler.pmtiles;
     let res = match sub {
         ["info"] => handle_info(&engine.store, pmtiles, url, &pq, terrain_encoding, false).await,
-        ["info.geojson"] => handle_info(&engine.store, pmtiles, url, &pq, terrain_encoding, true).await,
+        ["info.geojson"] => {
+            handle_info(&engine.store, pmtiles, url, &pq, terrain_encoding, true).await
+        }
         ["bounds"] => handle_bounds(&engine.store, pmtiles, url, &pq).await,
-        ["tilejson.json"] => handle_tilejson(&engine.store, pmtiles, url, "WebMercatorQuad", host, raw_query, &pq).await,
-        [tms, "tilejson.json"] => handle_tilejson(&engine.store, pmtiles, url, tms, host, raw_query, &pq).await,
-        ["WMTSCapabilities.xml"] => handle_wmts(&engine.store, pmtiles, url, "WebMercatorQuad", host, raw_query, &pq).await,
-        [tms, "WMTSCapabilities.xml"] => handle_wmts(&engine.store, pmtiles, url, tms, host, raw_query, &pq).await,
-        ["map.html"] => handle_map_html(&engine.store, pmtiles, url, "WebMercatorQuad", host, raw_query).await,
-        [tms, "map.html"] => handle_map_html(&engine.store, pmtiles, url, tms, host, raw_query).await,
+        ["tilejson.json"] => {
+            handle_tilejson(
+                &engine.store,
+                pmtiles,
+                url,
+                "WebMercatorQuad",
+                host,
+                raw_query,
+                &pq,
+            )
+            .await
+        }
+        [tms, "tilejson.json"] => {
+            handle_tilejson(&engine.store, pmtiles, url, tms, host, raw_query, &pq).await
+        }
+        ["WMTSCapabilities.xml"] => {
+            handle_wmts(
+                &engine.store,
+                pmtiles,
+                url,
+                "WebMercatorQuad",
+                host,
+                raw_query,
+                &pq,
+            )
+            .await
+        }
+        [tms, "WMTSCapabilities.xml"] => {
+            handle_wmts(&engine.store, pmtiles, url, tms, host, raw_query, &pq).await
+        }
+        ["map.html"] => {
+            handle_map_html(
+                &engine.store,
+                pmtiles,
+                url,
+                "WebMercatorQuad",
+                host,
+                raw_query,
+            )
+            .await
+        }
+        [tms, "map.html"] => {
+            handle_map_html(&engine.store, pmtiles, url, tms, host, raw_query).await
+        }
         ["tiles", zs, xs, ys] => {
-            Box::pin(handle_tile(engine, &PmTileRoute { url, path, tms_id: "WebMercatorQuad", zs, xs, ys, raw_query, if_none_match }, &pq, terrain_encoding)).await
+            Box::pin(handle_tile(
+                engine,
+                &PmTileRoute {
+                    url,
+                    path,
+                    tms_id: "WebMercatorQuad",
+                    zs,
+                    xs,
+                    ys,
+                    raw_query,
+                    if_none_match,
+                },
+                &pq,
+                terrain_encoding,
+            ))
+            .await
         }
         ["tiles", tms, zs, xs, ys] => {
-            Box::pin(handle_tile(engine, &PmTileRoute { url, path, tms_id: tms, zs, xs, ys, raw_query, if_none_match }, &pq, terrain_encoding)).await
+            Box::pin(handle_tile(
+                engine,
+                &PmTileRoute {
+                    url,
+                    path,
+                    tms_id: tms,
+                    zs,
+                    xs,
+                    ys,
+                    raw_query,
+                    if_none_match,
+                },
+                &pq,
+                terrain_encoding,
+            ))
+            .await
         }
-        ["point", coords] => handle_point(&engine.store, pmtiles, url, &percent_decode(coords), &pq, terrain_encoding, z).await,
-        _ => Err(TilerError::NotFound(format!("unknown PMTiles route {path}"))),
+        ["point", coords] => {
+            handle_point(
+                &engine.store,
+                pmtiles,
+                url,
+                &percent_decode(coords),
+                &pq,
+                terrain_encoding,
+                z,
+            )
+            .await
+        }
+        _ => Err(TilerError::NotFound(format!(
+            "unknown PMTiles route {path}"
+        ))),
     };
     match res {
         Ok(resp) => resp,
@@ -95,12 +192,23 @@ fn require_pmtiles_tms(tms_id: &str) -> Result<(), TilerError> {
     Ok(())
 }
 
-fn optional_meta(meta: &cogzilla_tiler::pmtiles::PmTilesMetadata, include_name: bool) -> Vec<(&'static str, Value)> {
+fn optional_meta(
+    meta: &cogzilla_tiler::pmtiles::PmTilesMetadata,
+    include_name: bool,
+) -> Vec<(&'static str, Value)> {
     let mut fields = Vec::new();
-    if include_name && let Some(ref name) = meta.name { fields.push(("name", json!(name))); }
-    if let Some(ref desc) = meta.description { fields.push(("description", json!(desc))); }
-    if let Some(ref attr) = meta.attribution { fields.push(("attribution", json!(attr))); }
-    if let Some(ref layers) = meta.vector_layers { fields.push(("vector_layers", layers.clone())); }
+    if include_name && let Some(ref name) = meta.name {
+        fields.push(("name", json!(name)));
+    }
+    if let Some(ref desc) = meta.description {
+        fields.push(("description", json!(desc)));
+    }
+    if let Some(ref attr) = meta.attribution {
+        fields.push(("attribution", json!(attr)));
+    }
+    if let Some(ref layers) = meta.vector_layers {
+        fields.push(("vector_layers", layers.clone()));
+    }
     fields
 }
 
@@ -108,7 +216,13 @@ async fn open_archive_and_metadata(
     io: &cogzilla_tiler::CogStore,
     pmtiles: &PmTilesState,
     url: &str,
-) -> Result<(Arc<OpenedPmTiles>, Arc<cogzilla_tiler::pmtiles::PmTilesMetadata>), TilerError> {
+) -> Result<
+    (
+        Arc<OpenedPmTiles>,
+        Arc<cogzilla_tiler::pmtiles::PmTilesMetadata>,
+    ),
+    TilerError,
+> {
     for attempt in 0..2 {
         let archive = match open_pmtiles(io, pmtiles, url).await {
             Ok(a) => a,
@@ -145,7 +259,10 @@ async fn handle_info(
             format!("http://www.opengis.net/def/crs/EPSG/0/{dst_epsg}"),
         )
     } else {
-        (wgs84, "http://www.opengis.net/def/crs/OGC/1.3/CRS84".to_string())
+        (
+            wgs84,
+            "http://www.opengis.net/def/crs/OGC/1.3/CRS84".to_string(),
+        )
     };
     let mut info = json!({
         "bounds": bounds,
@@ -165,7 +282,9 @@ async fn handle_info(
         "driver": "PMTiles",
         "metadata": meta.raw,
     });
-    for (key, value) in optional_meta(&meta, true) { info[key] = value; }
+    for (key, value) in optional_meta(&meta, true) {
+        info[key] = value;
+    }
     if as_geojson {
         let [w, s, e, n] = wgs84;
         let gj = json!({
@@ -193,7 +312,10 @@ async fn handle_bounds(
     } else {
         wgs84
     };
-    Ok(json_ok(&crate::http::geo::bounds_document(bounds, pq.bounds_crs.as_ref()), "application/json"))
+    Ok(json_ok(
+        &crate::http::geo::bounds_document(bounds, pq.bounds_crs.as_ref()),
+        "application/json",
+    ))
 }
 
 async fn handle_tilejson(
@@ -243,9 +365,17 @@ async fn handle_map_html(
         Err(e) => return Err(e),
     };
     let origin = crate::api::normalize_http_origin(host);
-    let qs = if raw_query.is_empty() { String::new() } else { format!("?{raw_query}") };
+    let qs = if raw_query.is_empty() {
+        String::new()
+    } else {
+        format!("?{raw_query}")
+    };
     let html = build_map_html(&format!("{origin}/pmtiles/{tms_id}/tilejson.json{qs}"));
-    Ok(plain_resp(StatusCode::OK, Bytes::from(html), "text/html; charset=utf-8"))
+    Ok(plain_resp(
+        StatusCode::OK,
+        Bytes::from(html),
+        "text/html; charset=utf-8",
+    ))
 }
 
 async fn handle_wmts(
@@ -261,7 +391,10 @@ async fn handle_wmts(
     let (archive, meta) = open_archive_and_metadata(io, pmtiles, url).await?;
     let bounds = meta.bounds.unwrap_or_else(|| archive.header.wgs84_bounds());
     let (minzoom, maxzoom) = resolve_zoom_range(
-        archive.header.min_zoom, archive.header.max_zoom, pq.minzoom, pq.maxzoom,
+        archive.header.min_zoom,
+        archive.header.max_zoom,
+        pq.minzoom,
+        pq.maxzoom,
     );
     let tile_format = pq
         .tile_format
@@ -286,7 +419,11 @@ async fn handle_wmts(
             raw_query,
         ),
     );
-    Ok(plain_resp(StatusCode::OK, Bytes::from(xml), "application/xml"))
+    Ok(plain_resp(
+        StatusCode::OK,
+        Bytes::from(xml),
+        "application/xml",
+    ))
 }
 
 async fn handle_point(
@@ -303,20 +440,38 @@ async fn handle_point(
             "invalid point coordinate '{coords}', expected {{lon}},{{lat}}"
         )));
     };
-    let (lon, lat) = pq.coord_crs.as_ref().map_or((px, py), |c| c.to_lonlat_deg(px, py));
+    let (lon, lat) = pq
+        .coord_crs
+        .as_ref()
+        .map_or((px, py), |c| c.to_lonlat_deg(px, py));
     let Some(norm_lon) = cogzilla_tiler::normalize_geographic_lon(lon)
         .filter(|_| lat.is_finite() && lat.abs() <= cogzilla_tiler::WEB_MERCATOR_MAX_LAT)
     else {
-        return Err(TilerError::NotFound(format!("point ({px}, {py}) is outside WebMercator bounds")));
+        return Err(TilerError::NotFound(format!(
+            "point ({px}, {py}) is outside WebMercator bounds"
+        )));
     };
     let sample = sample_pmtiles_point(
-        io, pmtiles, url, px, py, norm_lon, lat, z, terrain_encoding, pq.nodata,
+        io,
+        pmtiles,
+        url,
+        px,
+        py,
+        norm_lon,
+        lat,
+        z,
+        terrain_encoding,
+        pq.nodata,
     )
     .await?;
     let (values_json, band_names, band_descriptions): (Vec<Value>, Vec<String>, Vec<String>) =
         match sample.values {
             PmTilesPointValues::Elevation(elev) => (
-                vec![if elev.is_finite() { json!(elev) } else { Value::Null }],
+                vec![if elev.is_finite() {
+                    json!(elev)
+                } else {
+                    Value::Null
+                }],
                 vec!["b1".to_owned()],
                 vec!["elevation_m".to_owned()],
             ),
@@ -329,7 +484,12 @@ async fn handle_point(
                 (values, names.clone(), names)
             }
         };
-    let mut pt = crate::http::request_helpers::point_result_json([px, py], values_json, band_names, band_descriptions);
+    let mut pt = crate::http::request_helpers::point_result_json(
+        [px, py],
+        values_json,
+        band_names,
+        band_descriptions,
+    );
     pt["zoom"] = json!(sample.zoom);
     apply_point_filters(&mut pt, pq.expr_raw.as_deref(), &pq.bidx)?;
     Ok(json_ok(&pt, "application/json"))
@@ -388,9 +548,23 @@ fn finish_cached_tile(
         Ok(cached) => {
             engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
             let mut resp = cached_binary_response(
-                cached.bytes, cached.content_type, None, Some(meta.validator), cache_control_header().clone(), meta.if_none_match,
-            ).map(super::super::RespBody::Full);
-            attach_tile_geo_headers(&mut resp, meta.tms_id, meta.z, meta.x, meta.y, meta.scale_opt, pq);
+                cached.bytes,
+                cached.content_type,
+                None,
+                Some(meta.validator),
+                cache_control_header().clone(),
+                meta.if_none_match,
+            )
+            .map(super::super::RespBody::Full);
+            attach_tile_geo_headers(
+                &mut resp,
+                meta.tms_id,
+                meta.z,
+                meta.x,
+                meta.y,
+                meta.scale_opt,
+                pq,
+            );
             Ok(resp)
         }
         Err(e) => Err(e),
@@ -415,16 +589,34 @@ async fn handle_tile(
     pq: &ParsedQuery,
     terrain_encoding: Option<TerrainEncoding>,
 ) -> Result<super::super::Resp, TilerError> {
-    let PmTileRoute { url, path, tms_id, zs, xs, ys, raw_query, if_none_match } = *route;
+    let PmTileRoute {
+        url,
+        path,
+        tms_id,
+        zs,
+        xs,
+        ys,
+        raw_query,
+        if_none_match,
+    } = *route;
     require_pmtiles_tms(tms_id)?;
     let Some((z, x, y, scale_opt, ext_opt)) = parse_tile_path(zs, xs, ys) else {
-        return Err(TilerError::BadRequest(format!("invalid tile coordinate z={zs} x={xs} y={ys}")));
+        return Err(TilerError::BadRequest(format!(
+            "invalid tile coordinate z={zs} x={xs} y={ys}"
+        )));
     };
-    if let Some(sc) = scale_opt && !(1..=4).contains(&sc) {
-        return Err(TilerError::BadRequest(format!("invalid tile scale @{sc}x (expected 1..=4)")));
+    if let Some(sc) = scale_opt
+        && !(1..=4).contains(&sc)
+    {
+        return Err(TilerError::BadRequest(format!(
+            "invalid tile scale @{sc}x (expected 1..=4)"
+        )));
     }
     if !pq.buffer.is_finite() || pq.buffer < 0.0 || pq.buffer > 256.0 {
-        return Err(TilerError::BadRequest(format!("buffer {} out of allowed range 0..=256", pq.buffer)));
+        return Err(TilerError::BadRequest(format!(
+            "buffer {} out of allowed range 0..=256",
+            pq.buffer
+        )));
     }
 
     let pmtiles = &engine.tiler.pmtiles;
@@ -432,7 +624,16 @@ async fn handle_tile(
     let custom_cmap = pq
         .custom_colormap_json
         .as_deref()
-        .map(|j| cogzilla_tiler::plan::dims::parse_custom_colormap(j, !pq.rescale.is_empty(), cogzilla_tiler::plan::dims::colormap_json_kind(pq.colormap_type_linear, pq.colormap_space)))
+        .map(|j| {
+            cogzilla_tiler::plan::dims::parse_custom_colormap(
+                j,
+                !pq.rescale.is_empty(),
+                cogzilla_tiler::plan::dims::colormap_json_kind(
+                    pq.colormap_type_linear,
+                    pq.colormap_space,
+                ),
+            )
+        })
         .transpose()
         .map_err(|e| TilerError::BadRequest(e.to_string()))?
         .flatten();
@@ -461,9 +662,13 @@ async fn handle_tile(
             _ => false,
         };
         let requested_ext = ext_opt.or(pq.format_param.as_deref());
-        let passthrough_ct = passthrough_content_type(native, scale_opt, requested_ext, pq, terrain_encoding);
-        let output_ext = requested_ext
-            .or_else(|| native.default_ext().filter(|_| passthrough_ct.is_some() && native_quality));
+        let passthrough_ct =
+            passthrough_content_type(native, scale_opt, requested_ext, pq, terrain_encoding);
+        let output_ext = requested_ext.or_else(|| {
+            native
+                .default_ext()
+                .filter(|_| passthrough_ct.is_some() && native_quality)
+        });
         let rendered = if let Some(ct) = passthrough_ct.filter(|_| !native_quality) {
             engine
                 .tile_cache
@@ -471,7 +676,10 @@ async fn handle_tile(
                     let arch = Arc::clone(&archive);
                     async move {
                         let bytes = fetch_passthrough_tile(pmtiles, &arch, z, x, y).await?;
-                        engine.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
+                        engine
+                            .stats
+                            .passthrough_hits
+                            .fetch_add(1, Ordering::Relaxed);
                         Ok((bytes, ct))
                     }
                 })
@@ -484,9 +692,11 @@ async fn handle_tile(
                 None => match archive.metadata(pmtiles).await {
                     Ok(m) => m.terrain_encoding,
                     Err(ref e) if attempt == 0 && is_source_changed(e) => {
-                        pmtiles
-                            .archive_cache
-                            .remove_if_same(engine.store.store_id(), url.trim(), &archive);
+                        pmtiles.archive_cache.remove_if_same(
+                            engine.store.store_id(),
+                            url.trim(),
+                            &archive,
+                        );
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -514,7 +724,10 @@ async fn handle_tile(
                     || content_type == GEOTIFF_CONTENT_TYPE);
 
             let render_params = PmTilesRenderParams {
-                z, x, y, scale_opt,
+                z,
+                x,
+                y,
+                scale_opt,
                 has_explicit_ts: pq.has_explicit_tile_size(),
                 requested_tile_size: pq.tile_size,
                 max_ts: crate::config::Config::global().max_tilesize,

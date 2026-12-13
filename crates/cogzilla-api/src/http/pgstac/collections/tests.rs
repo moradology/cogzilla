@@ -2,7 +2,10 @@ use super::{collection_compiled_search_key, collection_search, collection_search
 use serde_json::json;
 
 fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
-    items.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    items
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
 }
 
 #[test]
@@ -104,8 +107,17 @@ fn issue_1704_compiled_collection_identity_changes_on_bounds_assets_or_render_de
     let k_renders = collection_compiled_search_key("sentinel-2", &p, &s_renders, &m_renders);
     let k_assets = collection_compiled_search_key("sentinel-2", &p, &s_assets, &m_assets);
 
-    assert_ne!(k_base, k_bounds, "changing only collection bounds must yield a new compiled key");
-    assert_ne!(k_base, k_renders, "changing only render defaults must yield a new compiled key");
-    assert_ne!(k_base, k_assets, "changing only item_assets must yield a new compiled key");
+    assert_ne!(
+        k_base, k_bounds,
+        "changing only collection bounds must yield a new compiled key"
+    );
+    assert_ne!(
+        k_base, k_renders,
+        "changing only render defaults must yield a new compiled key"
+    );
+    assert_ne!(
+        k_base, k_assets,
+        "changing only item_assets must yield a new compiled key"
+    );
     assert_ne!(k_bounds, k_renders);
 }

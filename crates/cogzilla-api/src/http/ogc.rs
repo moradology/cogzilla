@@ -1,33 +1,32 @@
 //! Thin HTTP adapter over [`crate::api::ogc`], [`cogzilla_tiler::plan::tile`],
 //! and [`cogzilla_tiler::statistics::options`].
 
-use crate::http::array_type;
-use bytes::Bytes;
-use cogzilla_tiler::OutputFormat;
-use cogzilla_tiler::TileCoord;
-use cogzilla_tiler::RenderStyle;
-use cogzilla_tiler::plan::tile::{self as core_tile, ResolvedTileRequest};
-use cogzilla_tiler::statistics::options as core_stats_opts;
+use crate::api::ogc as core_ogc;
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
 use crate::http::Resp;
+use crate::http::array_type;
 use crate::http::band_request::{build_render_style, to_style_inputs};
 use crate::http::parsing::parse_pq_ext_format;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::plain_resp;
 use crate::stats::StatsOptions;
+use bytes::Bytes;
+use cogzilla_tiler::OutputFormat;
+use cogzilla_tiler::RenderStyle;
+use cogzilla_tiler::TileCoord;
+use cogzilla_tiler::TilerError;
+use cogzilla_tiler::output::select::data_band_count;
+use cogzilla_tiler::plan::tile::{self as core_tile, ResolvedTileRequest};
+use cogzilla_tiler::statistics::options as core_stats_opts;
 use hyper::StatusCode;
 use hyper::header::HeaderValue;
 use std::sync::Arc;
-use cogzilla_tiler::output::select::data_band_count;
-use crate::api::ogc as core_ogc;
 
 pub(super) use cogzilla_tiler::output::select::reads_type;
 pub(super) use core_ogc::{
     OgcTilesetParams, build_ogc_tileset_json, build_ogc_tilesets_list, build_stac_render_entry,
     percent_encode_component, strip_null_object_fields, utc_now_rfc3339,
 };
-
 
 /// A 405 response with an optional `Allow` header, shared across all route families.
 pub(super) fn method_not_allowed_opt(allow: Option<&str>) -> Resp {
@@ -53,30 +52,68 @@ pub(super) fn lookup_tms_or_404(tms: &str) -> Result<&'static cogzilla_tiler::Tm
 }
 
 pub(super) fn ogc_tilesets_list_resp(
-    host: &str, forwarded_prefix: &str, route_prefix: &str, raw_query: &str, bounds: Option<[f64; 4]>,
+    host: &str,
+    forwarded_prefix: &str,
+    route_prefix: &str,
+    raw_query: &str,
+    bounds: Option<[f64; 4]>,
 ) -> (Bytes, &'static str) {
-    (Bytes::from(build_ogc_tilesets_list(host, forwarded_prefix, route_prefix, raw_query, bounds).to_string()), "application/json")
+    (
+        Bytes::from(
+            build_ogc_tilesets_list(host, forwarded_prefix, route_prefix, raw_query, bounds)
+                .to_string(),
+        ),
+        "application/json",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ogc_tileset_resp(
-    host: &str, forwarded_prefix: &str, route_prefix: &str, tms_def: &cogzilla_tiler::TmsDef,
-    raw_query: &str, bounds: Option<[f64; 4]>, minzoom: Option<u8>, maxzoom: Option<u8>,
+    host: &str,
+    forwarded_prefix: &str,
+    route_prefix: &str,
+    tms_def: &cogzilla_tiler::TmsDef,
+    raw_query: &str,
+    bounds: Option<[f64; 4]>,
+    minzoom: Option<u8>,
+    maxzoom: Option<u8>,
 ) -> (Bytes, &'static str) {
     let doc = build_ogc_tileset_json(&OgcTilesetParams {
-        host, forwarded_prefix, route_prefix, tms_def, raw_query, bounds, minzoom, maxzoom,
+        host,
+        forwarded_prefix,
+        route_prefix,
+        tms_def,
+        raw_query,
+        bounds,
+        minzoom,
+        maxzoom,
     });
     (Bytes::from(doc.to_string()), "application/json")
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_wmts_params<'a>(
-    host: &'a str, family: &'a str, title: &'a str, bounds: [f64; 4], pq: &'a ParsedQuery,
-    tile_format: &'a str, tile_scale: u32, tile_query: &'a str, capabilities_query: &'a str,
+    host: &'a str,
+    family: &'a str,
+    title: &'a str,
+    bounds: [f64; 4],
+    pq: &'a ParsedQuery,
+    tile_format: &'a str,
+    tile_scale: u32,
+    tile_query: &'a str,
+    capabilities_query: &'a str,
 ) -> crate::stats::WmtsParams<'a> {
     crate::stats::WmtsParams {
-        host, family, title, bounds, tile_format, tile_scale, tile_query, capabilities_query,
-        use_epsg: pq.use_epsg, layer_identifier: None,
+        host,
+        family,
+        title,
+        bounds,
+        tile_format,
+        tile_scale,
+        tile_query,
+        capabilities_query,
+        use_epsg: pq.use_epsg,
+        layer_identifier: None,
     }
 }
 
@@ -105,7 +142,8 @@ fn maybe_upgrade_multiband_default(
             has_algorithm: pq.algorithm.is_some(),
             has_rescale: !pq.rescale.is_empty(),
             colormap_explicit: pq.colormap_explicit,
-            has_custom_colormap: pq.custom_colormap_json.is_some() || pq.registered_colormap.is_some(),
+            has_custom_colormap: pq.custom_colormap_json.is_some()
+                || pq.registered_colormap.is_some(),
             has_color_formula: pq.color_formula.is_some(),
         },
         default_bands,
@@ -150,7 +188,12 @@ pub(super) async fn build_resolved_style_for_output(
     spec: &OutputStyleSpec<'_>,
 ) -> Result<RenderStyle, TilerError> {
     let _ = crate::stats::auto_rescale::resolve_cog_rescale(
-        engine, pq, cogs, spec.slot_bands, spec.default_bands, spec.sample_type,
+        engine,
+        pq,
+        cogs,
+        spec.slot_bands,
+        spec.default_bands,
+        spec.sample_type,
     )
     .await?;
     build_style_for_output(pq, spec.default_bands, spec.sample_type, spec.fmt, spec.ct)
@@ -174,7 +217,10 @@ pub(super) async fn build_resolved_tile_request_for_tms(
     tms_id: &str,
     typed_arrays: bool,
 ) -> Result<(ResolvedTileRequest, &'static str, Option<String>), TilerError> {
-    let eff_ext = params.ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+    let eff_ext = params
+        .ext_opt
+        .or(pq.format_param.as_deref())
+        .unwrap_or("png");
     let (_format, _content_type) = parse_pq_ext_format(eff_ext, pq)?;
     let source_cog = cogs.first().map(Arc::as_ref);
     let eff_default_bands = match source_cog {
@@ -192,14 +238,8 @@ pub(super) async fn build_resolved_tile_request_for_tms(
         params.sample_type,
     )
     .await?;
-    let (treq, ct) = build_tile_request_for_tms(
-        Some(engine),
-        pq,
-        params,
-        tms_id,
-        source_cog,
-        typed_arrays,
-    )?;
+    let (treq, ct) =
+        build_tile_request_for_tms(Some(engine), pq, params, tms_id, source_cog, typed_arrays)?;
     Ok((treq, ct, etag_extra))
 }
 
@@ -308,7 +348,12 @@ impl PreparedRenderStyle {
             pq.jpeg_quality,
             pq.return_mask,
             self.geotiff_nodata.as_deref(),
-            crate::http::array_resolve::geotiff_stage_options(pq, self.fmt, self.ct, spec.has_typed_retype),
+            crate::http::array_resolve::geotiff_stage_options(
+                pq,
+                self.fmt,
+                self.ct,
+                spec.has_typed_retype,
+            ),
         )?;
         if spec.set_geo_meta {
             *geo_meta = Some((spec.out_bbox, Some(spec.out_epsg), false));
@@ -348,7 +393,8 @@ pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLi
             spec.single_source,
         )
     };
-    let custom_lut = crate::http::request_helpers::resolve_custom_lut_opt(pq, spec.primary_cog, &style)?;
+    let custom_lut =
+        crate::http::request_helpers::resolve_custom_lut_opt(pq, spec.primary_cog, &style)?;
     let cf = pq.parse_color_formula()?;
     let geotiff_nodata = resolve_geotiff_nodata(pq, spec.primary_cog);
     Ok(PreparedRenderStyle {
@@ -383,7 +429,8 @@ pub(super) fn build_style_for_output(
             has_algorithm: pq.algorithm.is_some(),
             has_rescale: !pq.rescale.is_empty(),
             colormap_explicit: pq.colormap_explicit,
-            has_custom_colormap: pq.custom_colormap_json.is_some() || pq.registered_colormap.is_some(),
+            has_custom_colormap: pq.custom_colormap_json.is_some()
+                || pq.registered_colormap.is_some(),
             has_color_formula: pq.color_formula.is_some(),
         },
         &core_tile::AlgorithmBandHints {

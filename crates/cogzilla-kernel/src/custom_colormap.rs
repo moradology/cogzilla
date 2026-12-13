@@ -135,10 +135,9 @@ impl CustomColormapLookup {
     pub fn color(&self, v: f32, min: f32, max: f32) -> [u8; 4] {
         match self.keys {
             ColormapKeys::Raw => self.map.color_at(f64::from(v)),
-            ColormapKeys::Rescaled => {
-                self.map
-                    .color_at_rescaled(f64::from(v), Rescale::new(f64::from(min), f64::from(max)))
-            }
+            ColormapKeys::Rescaled => self
+                .map
+                .color_at_rescaled(f64::from(v), Rescale::new(f64::from(min), f64::from(max))),
         }
     }
 

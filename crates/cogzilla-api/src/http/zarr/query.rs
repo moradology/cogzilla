@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::CrsModel;
+use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::algorithms::DemParams;
 use cogzilla_tiler::zarr::{
     ResolvedTemporalAxis, ZarrBandSelection, ZarrOpenOpts, ZarrRenderOpts, ZarrRenderSpec,
@@ -31,9 +31,19 @@ impl ZarrQuery {
     pub(super) fn from_parts(common: RequestParams, zp: ZarrParams) -> Self {
         let rescale = common.rescale.last().copied();
         let coord_crs = zp.coord_crs_raw_epsg;
-        let dst_crs = zp.dst_crs_raw_epsg.or_else(|| common.dst_crs.as_ref().map(|(_, epsg)| *epsg));
+        let dst_crs = zp
+            .dst_crs_raw_epsg
+            .or_else(|| common.dst_crs.as_ref().map(|(_, epsg)| *epsg));
         let (shape_mask, area_weighted) = (common.shape_mask, common.area_weighted);
-        Self { common, zp, rescale, coord_crs, dst_crs, shape_mask, area_weighted }
+        Self {
+            common,
+            zp,
+            rescale,
+            coord_crs,
+            dst_crs,
+            shape_mask,
+            area_weighted,
+        }
     }
 
     pub(super) fn validate_resample(&self) -> Result<(), ZarrError> {
@@ -68,7 +78,11 @@ impl ZarrQuery {
 
     pub(super) fn max_size(&self) -> Option<u32> {
         self.has_key(&["max_size"])
-            .then_some(if self.common.max_size_zero { 0 } else { self.common.max_size })
+            .then_some(if self.common.max_size_zero {
+                0
+            } else {
+                self.common.max_size
+            })
     }
 
     pub(super) fn to_render_opts(&self) -> ZarrRenderOpts {
@@ -88,8 +102,9 @@ impl ZarrQuery {
     pub(super) fn validate_single_band_bidx(&self) -> Result<(), ZarrError> {
         if self.zp.bidx.len() > 1 {
             return Err(ZarrError::InvalidSelection {
-                detail: "multiple bidx values are not supported on single-band Zarr rendering routes"
-                    .into(),
+                detail:
+                    "multiple bidx values are not supported on single-band Zarr rendering routes"
+                        .into(),
             });
         }
         Ok(())
@@ -108,12 +123,28 @@ impl ZarrQuery {
         let first_bidx = self.zp.bidx.first().map(|&b| b - 1);
         Ok(ZarrOpenOpts {
             icechunk_ref,
-            sel: if require_pinned { self.common.zarr_sel.clone() } else { Vec::new() },
+            sel: if require_pinned {
+                self.common.zarr_sel.clone()
+            } else {
+                Vec::new()
+            },
             bidx_0based: if require_pinned { first_bidx } else { None },
             decode_times: self.zp.decode_times,
-            temporal_op: if require_pinned { self.zp.temporal_op.clone() } else { None },
-            trend_unit: if require_pinned { self.zp.trend_unit.clone() } else { None },
-            threshold_explicit: if require_pinned { self.zp.threshold_explicit } else { None },
+            temporal_op: if require_pinned {
+                self.zp.temporal_op.clone()
+            } else {
+                None
+            },
+            trend_unit: if require_pinned {
+                self.zp.trend_unit.clone()
+            } else {
+                None
+            },
+            threshold_explicit: if require_pinned {
+                self.zp.threshold_explicit
+            } else {
+                None
+            },
             require_pinned,
             default_multiscale,
             ..ZarrOpenOpts::default()
@@ -153,7 +184,12 @@ pub(super) fn resolve_zarr_band_selections(
                 .zp
                 .bidx
                 .iter()
-                .map(|&b| (format!("b{b}"), ZarrBandSelection::Single(vec![(axis, b - 1)])))
+                .map(|&b| {
+                    (
+                        format!("b{b}"),
+                        ZarrBandSelection::Single(vec![(axis, b - 1)]),
+                    )
+                })
                 .collect());
         }
         return Ok(q
@@ -183,7 +219,12 @@ pub(super) fn resolve_zarr_band_selections(
             }
             let axis = sel_var.dims.non_spatial[0].axis;
             return Ok((1..=max_band)
-                .map(|b| (format!("b{b}"), ZarrBandSelection::Single(vec![(axis, u64::from(b - 1))])))
+                .map(|b| {
+                    (
+                        format!("b{b}"),
+                        ZarrBandSelection::Single(vec![(axis, u64::from(b - 1))]),
+                    )
+                })
                 .collect());
         }
     }
@@ -249,16 +290,29 @@ pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpe
         is_percentile_rescale: q.rescale.is_some_and(|r| r.is_percentile()),
         colormap_type_linear: c.colormap_type_linear,
         dem: DemParams {
-            azimuth: c.azimuth, azimuth_param: c.azimuth_param, altitude: c.altitude,
-            z_factor: c.z_factor, blend_intensity: c.blend_intensity,
-            multidirectional: c.multidirectional, cast_shadows: c.cast_shadows,
-            ambient_svf: c.ambient_svf, shadow_radius: c.shadow_radius,
-            penumbra_deg: c.penumbra_deg, curvature_kind: c.curvature_kind,
-            dem_normalize: c.dem_normalize, radius: c.radius, tpi_radius_m: c.tpi_radius_m,
-            directions: c.directions, openness_kind: c.openness_kind, minz_opt: c.minz_opt,
-            maxz_opt: c.maxz_opt, contour_increment: c.contour_increment,
-            contour_thickness: c.contour_thickness, contour_minz: c.contour_minz,
-            contour_maxz: c.contour_maxz, nodata_height: c.nodata_height,
+            azimuth: c.azimuth,
+            azimuth_param: c.azimuth_param,
+            altitude: c.altitude,
+            z_factor: c.z_factor,
+            blend_intensity: c.blend_intensity,
+            multidirectional: c.multidirectional,
+            cast_shadows: c.cast_shadows,
+            ambient_svf: c.ambient_svf,
+            shadow_radius: c.shadow_radius,
+            penumbra_deg: c.penumbra_deg,
+            curvature_kind: c.curvature_kind,
+            dem_normalize: c.dem_normalize,
+            radius: c.radius,
+            tpi_radius_m: c.tpi_radius_m,
+            directions: c.directions,
+            openness_kind: c.openness_kind,
+            minz_opt: c.minz_opt,
+            maxz_opt: c.maxz_opt,
+            contour_increment: c.contour_increment,
+            contour_thickness: c.contour_thickness,
+            contour_minz: c.contour_minz,
+            contour_maxz: c.contour_maxz,
+            nodata_height: c.nodata_height,
         },
         threshold: c.threshold,
         speckle_window: c.speckle_window,
@@ -275,19 +329,30 @@ pub(super) fn zarr_contour_spec(
     q: &ZarrQuery,
 ) -> Result<cogzilla_tiler::vector::ContourExtractSpec, ZarrError> {
     if let Some(msg) = q.common.algorithm_error.as_deref() {
-        return Err(ZarrError::InvalidSelection { detail: msg.to_string() });
+        return Err(ZarrError::InvalidSelection {
+            detail: msg.to_string(),
+        });
     }
     cogzilla_tiler::vector::ContourExtractSpec::from_opts(
-        q.common.contour_increment_f64, q.common.contour_minz_f64, q.common.contour_maxz_f64,
+        q.common.contour_increment_f64,
+        q.common.contour_minz_f64,
+        q.common.contour_maxz_f64,
     )
-    .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })
+    .map_err(|e| ZarrError::InvalidSelection {
+        detail: e.to_string(),
+    })
 }
 
 pub(super) fn parse_output_format(
     ext: Option<&str>,
     q: &ZarrQuery,
 ) -> Result<(OutputFormat, &'static str), ZarrError> {
-    if let Some(err) = q.common.errors.iter().find(|e| e.is_invalid_param("quality")) {
+    if let Some(err) = q
+        .common
+        .errors
+        .iter()
+        .find(|e| e.is_invalid_param("quality"))
+    {
         return Err(ZarrError::InvalidSelection {
             detail: err.message.clone(),
         });
@@ -300,13 +365,11 @@ pub(super) fn parse_output_format(
     match raw_ext.as_str() {
         "tif" | "tiff" => Ok((OutputFormat::RawF32, "image/tiff; application=geotiff")),
         "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
-        other => {
-            crate::http::parsing::parse_pq_ext_format(other, &q.common).map_err(|e| {
-                ZarrError::InvalidSelection {
-                    detail: e.to_string(),
-                }
-            })
-        }
+        other => crate::http::parsing::parse_pq_ext_format(other, &q.common).map_err(|e| {
+            ZarrError::InvalidSelection {
+                detail: e.to_string(),
+            }
+        }),
     }
 }
 
@@ -322,10 +385,15 @@ pub(super) async fn open_store_and_hierarchy(
     ZarrError,
 > {
     let ice_ref = IcechunkRef::from_parts(
-        q.zp.snapshot.as_deref(), q.zp.branch.as_deref(), q.zp.tag.as_deref(),
+        q.zp.snapshot.as_deref(),
+        q.zp.branch.as_deref(),
+        q.zp.tag.as_deref(),
     )?;
     cogzilla_tiler::zarr::open_store_and_hierarchy_with_ref(
-        &engine.store, &engine.tiler.zarr_caches, q.url().unwrap_or(""), &ice_ref,
+        &engine.store,
+        &engine.tiler.zarr_caches,
+        q.url().unwrap_or(""),
+        &ice_ref,
     )
     .await
 }
@@ -411,7 +479,13 @@ pub(super) async fn resolve_temporal_axis_and_slices(
     require_numeric_time: bool,
 ) -> Result<ResolvedTemporalAxis, ZarrError> {
     cogzilla_tiler::zarr::resolve_temporal_axis_and_slices(
-        store, hierarchy, group, sel_var, &q.common.zarr_sel, q.zp.decode_times, require_numeric_time,
+        store,
+        hierarchy,
+        group,
+        sel_var,
+        &q.common.zarr_sel,
+        q.zp.decode_times,
+        require_numeric_time,
     )
     .await
 }

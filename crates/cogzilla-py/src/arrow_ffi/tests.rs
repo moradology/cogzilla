@@ -177,10 +177,7 @@ fn import_attribute(attribute: ArrayRef) -> Result<Vec<ArrowWkbRow>, String> {
     import_batches(vec![geometry_and_attribute(attribute)], Some("attr"))
 }
 
-fn dictionary<K: ArrowDictionaryKeyType>(
-    keys: PrimitiveArray<K>,
-    values: ArrayRef,
-) -> ArrayRef {
+fn dictionary<K: ArrowDictionaryKeyType>(keys: PrimitiveArray<K>, values: ArrayRef) -> ArrayRef {
     Arc::new(DictionaryArray::try_new(keys, values).unwrap())
 }
 
@@ -390,11 +387,9 @@ fn import_binary_view_and_utf8_view() {
     );
 
     let keys = UInt16Array::from(vec![Some(2), None, Some(0)]);
-    let batch = RecordBatch::try_from_iter([
-        ("geometry", geometry),
-        ("attr", dictionary(keys, values)),
-    ])
-    .unwrap();
+    let batch =
+        RecordBatch::try_from_iter([("geometry", geometry), ("attr", dictionary(keys, values))])
+            .unwrap();
     assert_eq!(
         import_batches(vec![batch], Some("attr")).unwrap(),
         [

@@ -1,7 +1,7 @@
 use super::*;
-use std::sync::Arc;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::DemAlgorithm;
+use std::sync::Arc;
 
 fn make_synthetic_cog(bands: usize, w: u32, h: u32) -> Vec<u8> {
     cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
@@ -45,13 +45,25 @@ async fn build_cog_stac_item_assembles_proj_raster_eo_and_media_types() {
     assert_eq!(item["id"], "scene_dem.tif");
     assert_eq!(item["collection"], "dem-col");
     assert_eq!(item["properties"]["proj:epsg"], 4326);
-    assert_eq!(item["properties"]["proj:shape"], serde_json::json!([16, 16]));
+    assert_eq!(
+        item["properties"]["proj:shape"],
+        serde_json::json!([16, 16])
+    );
     assert_eq!(
         item["assets"]["elev"]["type"],
         "image/tiff; application=geotiff; profile=cloud-optimized"
     );
-    assert_eq!(item["assets"]["elev"]["raster:bands"].as_array().unwrap().len(), 2);
-    assert_eq!(item["assets"]["elev"]["eo:bands"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        item["assets"]["elev"]["raster:bands"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        item["assets"]["elev"]["eo:bands"].as_array().unwrap().len(),
+        2
+    );
     assert_eq!(item["links"].as_array().unwrap().len(), 1);
     assert!(
         item["stac_extensions"]
@@ -98,7 +110,9 @@ async fn compute_cog_whole_dem_stats_covers_single_dem_and_multiband_paths() {
     assert!(slope_stats["b1"]["valid_pixels"].as_u64().unwrap() > 0);
 
     // Multi-band RawF32 fallback path
-    let multi = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
+    let multi = RenderStyle::MultiBand {
+        bands_1based: vec![1, 2],
+    };
     let multi_stats = compute_cog_whole_dem_stats(
         &tiler,
         &[cog],
@@ -116,7 +130,9 @@ async fn compute_cog_whole_dem_stats_covers_single_dem_and_multiband_paths() {
     .await
     .unwrap();
     assert!(multi_stats["b1"]["mean"].as_f64().unwrap() > 0.0);
-    assert!(multi_stats["b2"]["mean"].as_f64().unwrap() > multi_stats["b1"]["mean"].as_f64().unwrap());
+    assert!(
+        multi_stats["b2"]["mean"].as_f64().unwrap() > multi_stats["b1"]["mean"].as_f64().unwrap()
+    );
 }
 
 #[tokio::test]

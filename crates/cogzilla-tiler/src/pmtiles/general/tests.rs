@@ -1,7 +1,7 @@
 use super::*;
-use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
-use cogzilla_kernel::{BandSource};
 use crate::ExprProgram;
+use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
+use cogzilla_kernel::BandSource;
 use cogzilla_raster::DemAlgorithm;
 
 fn make_f32_band(w: u32, h: u32, vals: &[f32]) -> DecodedBand {
@@ -16,7 +16,11 @@ fn make_f32_band(w: u32, h: u32, vals: &[f32]) -> DecodedBand {
         stats: BlockStats {
             all_nodata,
             no_nodata: vals.iter().all(|v| v.is_finite()),
-            min: vals.iter().copied().filter(|v| v.is_finite()).fold(f32::INFINITY, f32::min),
+            min: vals
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(f32::INFINITY, f32::min),
             max: vals
                 .iter()
                 .copied()
@@ -127,7 +131,10 @@ fn terrain_single_band_raw_f32_and_npy_and_buffer_sampling() {
             layout,
             10.0,
             PmTilesGeneralOutput {
-                opts: PmTilesGeneralOpts { return_mask, ..opts },
+                opts: PmTilesGeneralOpts {
+                    return_mask,
+                    ..opts
+                },
                 format: OutputFormat::Npy,
                 color_formula: None,
                 custom_cmap: None,
@@ -406,7 +413,11 @@ fn terrain_dem_algorithms_cover_stencil_tpi_horizon_and_shaded_relief() {
     .expect("svf raw f32");
     let svf_vals = bytes_to_f32_vec(&svf_bytes);
     assert_eq!(svf_vals.len(), 16);
-    assert!(svf_vals.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
+    assert!(
+        svf_vals
+            .iter()
+            .all(|&v| v.is_finite() && (0.0..=1.0).contains(&v))
+    );
 
     // 4. Colorized RGBA DEM (ShadedRelief): both non-horizon & horizon lighting, RGBA + NPY.
     let sr_plain = RenderStyle::Dem {
@@ -642,7 +653,9 @@ fn raster_rgb_single_multiband_alpha_and_error_paths() {
     .expect("rgb f32");
     assert_eq!(
         bytes_to_f32_vec(&rgb_f32),
-        vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0]
+        vec![
+            10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0
+        ]
     );
     let rgb_npy = render_pmtiles_general_raster(
         &grid,

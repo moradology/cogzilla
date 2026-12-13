@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::PolygonMask;
 use cogzilla_io::ByteStore;
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
 use cogzilla_raster::SampleType;
@@ -12,7 +13,6 @@ use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, IcechunkRef, SelectedVariable, ZarrCaps, ZarrGeo, ZarrGrid,
     select_variable,
 };
-use crate::PolygonMask;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::{StatsOptions, compute_f64_band_stats};
 use serde_json::{Value, json};
@@ -38,14 +38,11 @@ use super::grid_coords::ZarrRectCoordsParams;
 #[cfg(feature = "zonal")]
 use super::grid_coords::build_zarr_rect_coords;
 use super::grid_plan::{
-    sample_zarr_footprint_grid, wgs84_bounds_for_geo, zarr_geo_covers_bbox,
-    zoom_range_for_zarr_geo,
+    sample_zarr_footprint_grid, wgs84_bounds_for_geo, zarr_geo_covers_bbox, zoom_range_for_zarr_geo,
 };
 #[cfg(feature = "zonal")]
 use super::render::ZarrBandSelection;
-use super::render::{
-    ZarrNonSpatialSliceParams, effective_zarr_nodata,
-};
+use super::render::{ZarrNonSpatialSliceParams, effective_zarr_nodata};
 use super::selection::{ZarrCoordCacheCtx, resolve_non_spatial_slices_with_pins_cached};
 use super::store_adapter::{ByteStoreZarrAdapter, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_url;
@@ -302,9 +299,7 @@ pub async fn open_zarr_asset<S: ByteStore>(
         )
         .await
         .map_err(zarr_err_to_tiler_err)?;
-    let group = hierarchy
-        .group(group_hint)
-        .map_err(zarr_err_to_tiler_err)?;
+    let group = hierarchy.group(group_hint).map_err(zarr_err_to_tiler_err)?;
 
     let effective_var = match variable_hint {
         Some(v) => Some(v.to_string()),
@@ -367,10 +362,9 @@ pub async fn open_zarr_asset<S: ByteStore>(
             Ok(Vec::new())
         }
     };
-    let (geo, pinned) =
-        futures_util::future::try_join(Box::pin(geo_fut), Box::pin(pinned_fut))
-            .await
-            .map_err(zarr_err_to_tiler_err)?;
+    let (geo, pinned) = futures_util::future::try_join(Box::pin(geo_fut), Box::pin(pinned_fut))
+        .await
+        .map_err(zarr_err_to_tiler_err)?;
 
     let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
@@ -472,9 +466,21 @@ pub async fn sample_zarr_plane<S: ByteStore>(
 ) -> Result<Vec<f32>, TilerError> {
     let n_px = (out_w as usize) * (out_h as usize);
     let use_native_swath = native_preview && matches!(z.geo.grid, ZarrGrid::Curvilinear2D(_));
-    let Some(built) = super::grid_coords::build_rect_coords(&ZarrRectCoordsParams {
-        geo: &z.geo, dst_crs, dst_bounds, out_w, out_h, halo: 0, poly_mask, resample,
-    }, use_native_swath).map_err(zarr_err_to_tiler_err)? else {
+    let Some(built) = super::grid_coords::build_rect_coords(
+        &ZarrRectCoordsParams {
+            geo: &z.geo,
+            dst_crs,
+            dst_bounds,
+            out_w,
+            out_h,
+            halo: 0,
+            poly_mask,
+            resample,
+        },
+        use_native_swath,
+    )
+    .map_err(zarr_err_to_tiler_err)?
+    else {
         return Ok(vec![f32::NAN; n_px]);
     };
     let (wx0, wy0, wx1, wy1) = (built.wx0, built.wy0, built.wx1, built.wy1);
@@ -625,7 +631,16 @@ pub async fn compute_zarr_asset_stats_json<S: ByteStore>(
                 let st = compute_f64_band_stats(&[], &z.variable, opts);
                 return Ok(json!({ "b1": st }));
             };
-            let wb = read_asset_window(z, built.wx0, built.wy0, built.wx1, built.wy1, 16, nodata_override).await?;
+            let wb = read_asset_window(
+                z,
+                built.wx0,
+                built.wy0,
+                built.wx1,
+                built.wy1,
+                16,
+                nodata_override,
+            )
+            .await?;
             let refs = wb.block_refs();
             let src = asset_band_source(&wb, &refs, unscale);
             built.coords.sample_plane_cpu_f64(
@@ -638,7 +653,13 @@ pub async fn compute_zarr_asset_stats_json<S: ByteStore>(
             let wb = read_asset_window(z, 0, 0, ifd_w, ifd_h, 16, nodata_override).await?;
             let refs = wb.block_refs();
             let src = asset_band_source(&wb, &refs, unscale);
-            crate::zarr::render_encode::sample_window_f64(&src, 0, 0, ifd_w as usize, ifd_h as usize)
+            crate::zarr::render_encode::sample_window_f64(
+                &src,
+                0,
+                0,
+                ifd_w as usize,
+                ifd_h as usize,
+            )
         };
         let st = compute_f64_band_stats(&pixels, &z.variable, opts);
         return Ok(json!({ "b1": st }));
@@ -709,7 +730,10 @@ pub async fn compute_zarr_polygon_stats<S: ByteStore>(
     opts: &StatsOptions,
 ) -> Result<Value, TilerError> {
     let sel_var = z.selected_variable();
-    let single = [("b1".to_string(), ZarrBandSelection::Single(z.pinned.clone()))];
+    let single = [(
+        "b1".to_string(),
+        ZarrBandSelection::Single(z.pinned.clone()),
+    )];
     compute_zarr_mask_stats_bands_with_ctx(
         ZarrVarCtx::new(&z.store, &z.caches, &sel_var),
         &ZarrMaskStatsRequest {

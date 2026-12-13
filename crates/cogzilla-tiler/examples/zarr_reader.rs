@@ -31,7 +31,10 @@ fn insert_minimal_zarr_v2(store: &MemoryByteStore, prefix: &str) {
             "lon/.zattrs": { "_ARRAY_DIMENSIONS": ["lon"] }
         }
     });
-    store.insert(format!("{prefix}/.zmetadata"), zmetadata.to_string().into_bytes());
+    store.insert(
+        format!("{prefix}/.zmetadata"),
+        zmetadata.to_string().into_bytes(),
+    );
     let data: Vec<u8> = (0..16)
         .flat_map(|i| (20.0f32 + i as f32).to_le_bytes())
         .collect();
@@ -55,7 +58,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
 
     let reader = ctx
-        .open_zarr("mem://climate.zarr", Some("temp"), None, &ZarrOpenOpts::default())
+        .open_zarr(
+            "mem://climate.zarr",
+            Some("temp"),
+            None,
+            &ZarrOpenOpts::default(),
+        )
         .await?;
 
     // 1. Dataset metadata

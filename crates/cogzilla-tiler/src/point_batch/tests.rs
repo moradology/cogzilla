@@ -2,9 +2,11 @@ use super::*;
 
 #[test]
 fn cubic_falls_back_only_for_missing_contributing_taps() {
-    let sample = |first| eval_stencil_f64(2.0, 0.5, 4, 1, PointResample::Cubic, |x, _| {
-        [first, 0.0, 16.0, 0.0][x as usize]
-    });
+    let sample = |first| {
+        eval_stencil_f64(2.0, 0.5, 4, 1, PointResample::Cubic, |x, _| {
+            [first, 0.0, 16.0, 0.0][x as usize]
+        })
+    };
     assert_eq!(sample(0.0), 9.0);
     assert_eq!(sample(f64::NAN), 8.0);
 }
@@ -32,8 +34,7 @@ fn normalize_batch_coords_rejects_out_of_range_wgs84_with_explicit_epsg4326() {
     }
 
     // Valid geographic coordinates (including antimeridian wrap within [-360, 360]) succeed.
-    let ok = normalize_batch_coords(&[[-122.4, 37.8], [181.5, -17.0]], Some(&wgs84), 100)
-        .unwrap();
+    let ok = normalize_batch_coords(&[[-122.4, 37.8], [181.5, -17.0]], Some(&wgs84), 100).unwrap();
     assert_eq!(ok.len(), 2);
     assert!((ok[0].0 - (-122.4)).abs() < 1e-12);
     assert!((ok[0].1 - 37.8).abs() < 1e-12);
@@ -113,7 +114,10 @@ fn zarr_point_projection_rejects_out_of_bounds_axes() {
 
     // In-bounds axes succeed.
     let proj = ZarrPointProjection::new(&meta, 1, 0, &geo).unwrap();
-    assert_eq!((proj.ifd_w, proj.ifd_h, proj.tile_w, proj.tile_h), (128, 64, 32, 16));
+    assert_eq!(
+        (proj.ifd_w, proj.ifd_h, proj.tile_w, proj.tile_h),
+        (128, 64, 32, 16)
+    );
 
     // Out-of-bounds x_axis or y_axis against shape returns InvalidSelection.
     assert!(matches!(

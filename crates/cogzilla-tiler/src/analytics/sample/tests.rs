@@ -10,7 +10,10 @@ fn make_const_cog(vals_per_band: &[f32], w: u32, h: u32) -> Vec<u8> {
 #[tokio::test]
 async fn sample_cog_matrix_single_and_multi_cog_with_bidx_expr_and_nodata() {
     let store = MemoryByteStore::new();
-    store.insert("mem://multi.tif", make_const_cog(&[10.0, 30.0, 50.0], 16, 16));
+    store.insert(
+        "mem://multi.tif",
+        make_const_cog(&[10.0, 30.0, 50.0], 16, 16),
+    );
     store.insert("mem://a.tif", make_const_cog(&[0.8], 16, 16));
     store.insert("mem://b.tif", make_const_cog(&[0.2], 16, 16));
     let tiler = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
@@ -170,7 +173,13 @@ async fn sample_stac_matrix_stacks_assets_own_expr_and_validates_asset_as_band()
 async fn sample_mosaic_matrix_handles_empty_catalog_and_multi_scene_folding() {
     struct VecCatalog(Vec<String>);
     impl SceneCatalog for VecCatalog {
-        fn query_bbox_3857(&self, _min_x: f64, _min_y: f64, _max_x: f64, _max_y: f64) -> Vec<String> {
+        fn query_bbox_3857(
+            &self,
+            _min_x: f64,
+            _min_y: f64,
+            _max_x: f64,
+            _max_y: f64,
+        ) -> Vec<String> {
             self.0.clone()
         }
         fn len(&self) -> usize {
@@ -290,7 +299,12 @@ async fn sample_mosaic_matrix_aborts_on_cancelled_asset_instead_of_partial_succe
     #[derive(Clone)]
     struct CancelOneStore(MemoryByteStore);
     impl ByteStore for CancelOneStore {
-        async fn get_range(&self, uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
+        async fn get_range(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<RangeResponse, IoError> {
             if uri.contains("cancelled") {
                 return Err(IoError::Work(cogzilla_rt::WorkError::Cancelled));
             }
@@ -363,5 +377,8 @@ async fn sample_mosaic_matrix_aborts_on_cancelled_asset_instead_of_partial_succe
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, TilerError::Work(cogzilla_rt::WorkError::Cancelled)), "{err:?}");
+    assert!(
+        matches!(err, TilerError::Work(cogzilla_rt::WorkError::Cancelled)),
+        "{err:?}"
+    );
 }

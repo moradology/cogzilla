@@ -248,7 +248,9 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                     .filter(|&e| e <= meta.len())
                 {
                     let md_bytes = if meta_end <= first.len() as u64 {
-                        Some(first[header.json_metadata_offset as usize..meta_end as usize].to_vec())
+                        Some(
+                            first[header.json_metadata_offset as usize..meta_end as usize].to_vec(),
+                        )
                     } else if let Ok(md_len) = u32::try_from(header.json_metadata_bytes) {
                         source.read_local_exact(header.json_metadata_offset, md_len)?
                     } else {
@@ -517,8 +519,10 @@ async fn fetch_and_decode_cached<F>(
     decode: F,
 ) -> Result<Option<CachedDecodedTile>, TilerError>
 where
-    F: FnOnce(&[u8], cogzilla_codec::ImageFormatHint)
-        -> Result<(CachedDecodedTile, usize), TilerError>,
+    F: FnOnce(
+        &[u8],
+        cogzilla_codec::ImageFormatHint,
+    ) -> Result<(CachedDecodedTile, usize), TilerError>,
 {
     if !archive.header.tile_within_bounds(z, x, y) {
         return Ok(None);
@@ -764,9 +768,9 @@ async fn sample_pmtiles_point_inner<S: CogBlockStore>(
             });
         }
 
-        let Some(tile) = retry_if_changed!(
-            fetch_and_decode_raster(pmtiles, &archive, z, tx, ty, true).await
-        ) else {
+        let Some(tile) =
+            retry_if_changed!(fetch_and_decode_raster(pmtiles, &archive, z, tx, ty, true).await)
+        else {
             return Err(TilerError::Empty);
         };
         let n_channels = tile.bands.len();

@@ -33,7 +33,8 @@ fn is_valid_uri_scheme(scheme: &str) -> bool {
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix))
+    s.get(..prefix.len())
+        .is_some_and(|h| h.eq_ignore_ascii_case(prefix))
 }
 
 fn split_scheme_origin(base: &str) -> Option<(&str, &str, &str, bool)> {
@@ -56,7 +57,10 @@ pub fn classify_uri_scheme(uri: &str) -> Option<UriSchemeClass> {
             || starts_with_ignore_ascii_case(rest, "https://"))
         .then_some(UriSchemeClass::VsiRemote);
     }
-    if ["/vsis3/", "/vsigs/", "/vsiaz/"].iter().any(|p| trimmed.starts_with(p)) {
+    if ["/vsis3/", "/vsigs/", "/vsiaz/"]
+        .iter()
+        .any(|p| trimmed.starts_with(p))
+    {
         return Some(UriSchemeClass::VsiRemote);
     }
     let scheme = &trimmed[..trimmed.find("://")?];
@@ -95,11 +99,24 @@ pub fn is_remote_uri(uri: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UriBase<'a> {
     /// `http(s)://host[:port][/path]` (case-insensitive scheme).
-    Http { scheme: &'a str, origin: &'a str, path: &'a str, query: Option<&'a str> },
+    Http {
+        scheme: &'a str,
+        origin: &'a str,
+        path: &'a str,
+        query: Option<&'a str>,
+    },
     /// Object-store, `file://`, or other scheme-with-authority URI.
-    AuthorityUri { origin: &'a str, path: &'a str, query: Option<&'a str>, is_remote: bool },
+    AuthorityUri {
+        origin: &'a str,
+        path: &'a str,
+        query: Option<&'a str>,
+        is_remote: bool,
+    },
     /// Absolute local filesystem path (`/dir/item.json`).
-    Filesystem { path: &'a str, query: Option<&'a str> },
+    Filesystem {
+        path: &'a str,
+        query: Option<&'a str>,
+    },
 }
 
 impl UriBase<'_> {
@@ -131,13 +148,26 @@ pub fn classify_uri_base(raw: &str) -> Option<UriBase<'_>> {
         Some(sc) => {
             let (scheme, origin, path, has_host) = split_scheme_origin(base)?;
             match sc {
-                UriSchemeClass::Http if has_host => Some(UriBase::Http { scheme, origin, path, query }),
+                UriSchemeClass::Http if has_host => Some(UriBase::Http {
+                    scheme,
+                    origin,
+                    path,
+                    query,
+                }),
                 UriSchemeClass::ObjectStore | UriSchemeClass::Other if has_host => {
-                    Some(UriBase::AuthorityUri { origin, path, query, is_remote: sc.is_remote() })
+                    Some(UriBase::AuthorityUri {
+                        origin,
+                        path,
+                        query,
+                        is_remote: sc.is_remote(),
+                    })
                 }
-                UriSchemeClass::File => {
-                    Some(UriBase::AuthorityUri { origin, path, query, is_remote: false })
-                }
+                UriSchemeClass::File => Some(UriBase::AuthorityUri {
+                    origin,
+                    path,
+                    query,
+                    is_remote: false,
+                }),
                 _ => None,
             }
         }
@@ -152,7 +182,9 @@ pub fn split_remote_origin_and_path(uri: &str) -> Option<(&str, &str)> {
     let path_only = uri.split(['?', '#']).next().unwrap_or(uri);
     if let Some(rest) = path_only.strip_prefix("/vsicurl/") {
         let after = "/vsicurl/".len() + rest.find("://")? + 3;
-        let end = path_only[after..].find('/').map_or(path_only.len(), |p| after + p);
+        let end = path_only[after..]
+            .find('/')
+            .map_or(path_only.len(), |p| after + p);
         return Some((&path_only[..end], &path_only[end..]));
     }
     for vsi in ["/vsis3/", "/vsigs/", "/vsiaz/"] {
@@ -174,7 +206,10 @@ pub fn split_remote_origin_and_path(uri: &str) -> Option<(&str, &str)> {
 pub fn remove_dot_segments(mut input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     while !input.is_empty() {
-        if let Some(rest) = input.strip_prefix("../").or_else(|| input.strip_prefix("./")) {
+        if let Some(rest) = input
+            .strip_prefix("../")
+            .or_else(|| input.strip_prefix("./"))
+        {
             input = rest;
         } else if input.starts_with("/./") {
             input = &input[2..];
@@ -230,12 +265,26 @@ pub fn resolve_against_base(base: UriBase<'_>, href: &str) -> Option<String> {
         None => (href, ""),
     };
     let (origin, path, query, has_auth) = match base {
-        UriBase::Http { origin, path, query, .. }
-        | UriBase::AuthorityUri { origin, path, query, .. } => (origin, path, query, true),
+        UriBase::Http {
+            origin,
+            path,
+            query,
+            ..
+        }
+        | UriBase::AuthorityUri {
+            origin,
+            path,
+            query,
+            ..
+        } => (origin, path, query, true),
         UriBase::Filesystem { path, query } => ("", path, query, false),
     };
     if href_path.is_empty() {
-        let q = if href_suffix.starts_with('?') { "" } else { query.unwrap_or("") };
+        let q = if href_suffix.starts_with('?') {
+            ""
+        } else {
+            query.unwrap_or("")
+        };
         return Some(format!("{origin}{path}{q}{href_suffix}"));
     }
     let normalized = resolve_uri_path(has_auth, path, href_path);

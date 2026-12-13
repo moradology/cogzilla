@@ -28,10 +28,7 @@ pub async fn render_multi_asset_bbox_with_ortho<S: CogBlockStore>(
 /// Format-polymorphic multi-asset renderer supporting COG+COG, Zarr+Zarr, and mixed COG+Zarr
 /// compositing, band math, DEM, Terrain, Speckle, Complex/Coherence, SarRgb, Lupton asinh RGB
 /// (CPU + GPU), and HPM pansharpening (CPU + GPU) (#715, #856).
-pub async fn render_mixed_raster_bbox_with_ortho<
-    S: CogBlockStore,
-    Z: cogzilla_io::ByteStore,
->(
+pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
     req: &crate::bbox::BboxRenderRequest<'_>,

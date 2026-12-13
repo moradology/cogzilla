@@ -22,14 +22,22 @@ fn make_cog(
         .build_typed_f64_fn(kind, bands, pixel_fn)
 }
 
-fn base_params<'a>(scenes: &'a [Vec<String>], bbox: [f64; 4], dst_crs: &'a CrsModel) -> CrsMosaicParams<'a> {
+fn base_params<'a>(
+    scenes: &'a [Vec<String>],
+    bbox: [f64; 4],
+    dst_crs: &'a CrsModel,
+) -> CrsMosaicParams<'a> {
     CrsMosaicParams {
         scenes,
         bbox,
         dst_crs,
         dst_epsg: 4326,
         fixed_dims: Some((8, 8)),
-        size: PartSize::Query { max_size: None, width: Some(8), height: Some(8) },
+        size: PartSize::Query {
+            max_size: None,
+            width: Some(8),
+            height: Some(8),
+        },
         mask: None,
         asset_as_band: false,
         resampling: ResampleMode::Nearest,
@@ -54,7 +62,10 @@ fn base_params<'a>(scenes: &'a [Vec<String>], bbox: [f64; 4], dst_crs: &'a CrsMo
         tiff_raw_values: false,
         style: StyleInputs::default(),
         output_dtype: None,
-        array_rule: Some(ArrayRule::Data { unscale: false, resampled: false }),
+        array_rule: Some(ArrayRule::Data {
+            unscale: false,
+            resampled: false,
+        }),
         array_expr: None,
     }
 }
@@ -67,34 +78,59 @@ async fn open_first_scene_cogs_detects_alpha_and_applies_nodata() {
     let uri_2b = "mem://crs_mosaic_open_2b.tif";
     let uri_3b = "mem://crs_mosaic_open_3b.tif";
     let uri_4b = "mem://crs_mosaic_open_4b.tif";
-    store.insert(uri_1b, make_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 10.0));
-    store.insert(uri_2b, make_cog(2, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 20.0));
-    store.insert(uri_3b, make_cog(3, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 30.0));
-    store.insert(uri_4b, make_cog(4, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 40.0));
+    store.insert(
+        uri_1b,
+        make_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 10.0),
+    );
+    store.insert(
+        uri_2b,
+        make_cog(2, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 20.0),
+    );
+    store.insert(
+        uri_3b,
+        make_cog(3, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 30.0),
+    );
+    store.insert(
+        uri_4b,
+        make_cog(4, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 40.0),
+    );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
 
-    let (cogs1, alpha1) = open_first_scene_cogs(&tiler, &[uri_1b.into()], Some(0.0)).await.unwrap();
+    let (cogs1, alpha1) = open_first_scene_cogs(&tiler, &[uri_1b.into()], Some(0.0))
+        .await
+        .unwrap();
     assert_eq!(cogs1.len(), 1);
     assert!(!alpha1);
     assert_eq!(cogs1[0].index.nodata, Some(0.0));
 
-    let (_, alpha2) = open_first_scene_cogs(&tiler, &[uri_2b.into()], None).await.unwrap();
+    let (_, alpha2) = open_first_scene_cogs(&tiler, &[uri_2b.into()], None)
+        .await
+        .unwrap();
     assert!(alpha2);
 
-    let (_, alpha3) = open_first_scene_cogs(&tiler, &[uri_3b.into()], None).await.unwrap();
+    let (_, alpha3) = open_first_scene_cogs(&tiler, &[uri_3b.into()], None)
+        .await
+        .unwrap();
     assert!(!alpha3);
 
-    let (_, alpha4) = open_first_scene_cogs(&tiler, &[uri_4b.into()], None).await.unwrap();
+    let (_, alpha4) = open_first_scene_cogs(&tiler, &[uri_4b.into()], None)
+        .await
+        .unwrap();
     assert!(alpha4);
 
     // Multi-asset scene with 1-band COGs -> alpha == false
-    let (multi, alpha_multi) =
-        open_first_scene_cogs(&tiler, &[uri_1b.into(), uri_1b.into()], None).await.unwrap();
+    let (multi, alpha_multi) = open_first_scene_cogs(&tiler, &[uri_1b.into(), uri_1b.into()], None)
+        .await
+        .unwrap();
     assert_eq!(multi.len(), 2);
     assert!(!alpha_multi);
 
     // Missing URI fails
-    assert!(open_first_scene_cogs(&tiler, &["mem://crs_mosaic_missing.tif".into()], None).await.is_err());
+    assert!(
+        open_first_scene_cogs(&tiler, &["mem://crs_mosaic_missing.tif".into()], None)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -103,8 +139,16 @@ async fn compute_part_planes_dims_picks_finest_resolution_and_enforces_limit() {
     let bbox = [0.0, 0.0, 1.0, 1.0];
     let uri_coarse = "mem://crs_mosaic_dims_coarse.tif";
     let uri_fine = "mem://crs_mosaic_dims_fine.tif";
-    store.insert(uri_coarse, make_cog(1, 8, 8, bbox, 4326, SampleType::Uint8, None, |_, _, _| 1.0));
-    store.insert(uri_fine, make_cog(1, 32, 32, bbox, 4326, SampleType::Uint8, None, |_, _, _| 2.0));
+    store.insert(
+        uri_coarse,
+        make_cog(1, 8, 8, bbox, 4326, SampleType::Uint8, None, |_, _, _| 1.0),
+    );
+    store.insert(
+        uri_fine,
+        make_cog(1, 32, 32, bbox, 4326, SampleType::Uint8, None, |_, _, _| {
+            2.0
+        }),
+    );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
 
     let c_coarse = tiler.open_cog(uri_coarse).await.unwrap();
@@ -114,7 +158,11 @@ async fn compute_part_planes_dims_picks_finest_resolution_and_enforces_limit() {
         &tiler,
         std::slice::from_ref(&c_coarse),
         false,
-        PartSize::Query { max_size: None, width: None, height: None },
+        PartSize::Query {
+            max_size: None,
+            width: None,
+            height: None,
+        },
         bbox,
     )
     .unwrap();
@@ -122,7 +170,11 @@ async fn compute_part_planes_dims_picks_finest_resolution_and_enforces_limit() {
         &tiler,
         &[c_coarse.clone(), c_fine.clone()],
         false,
-        PartSize::Query { max_size: None, width: None, height: None },
+        PartSize::Query {
+            max_size: None,
+            width: None,
+            height: None,
+        },
         bbox,
     )
     .unwrap();
@@ -134,7 +186,11 @@ async fn compute_part_planes_dims_picks_finest_resolution_and_enforces_limit() {
         &tiler,
         &[c_fine],
         false,
-        PartSize::Query { max_size: None, width: Some(MAX_PART_SIDE + 1), height: Some(16) },
+        PartSize::Query {
+            max_size: None,
+            width: Some(MAX_PART_SIDE + 1),
+            height: Some(16),
+        },
         bbox,
     )
     .expect_err("oversized part dims must fail");
@@ -146,7 +202,12 @@ async fn render_crs_bbox_mosaic_validation_errors() {
     let store = MemoryByteStore::new();
     let bbox = [0.0, 0.0, 1.0, 1.0];
     let uri_3b = "mem://crs_mosaic_val_3b.tif";
-    store.insert(uri_3b, make_cog(3, 8, 8, bbox, 4326, SampleType::Uint8, None, |_, _, _| 100.0));
+    store.insert(
+        uri_3b,
+        make_cog(3, 8, 8, bbox, 4326, SampleType::Uint8, None, |_, _, _| {
+            100.0
+        }),
+    );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     let scenes = vec![vec![uri_3b.to_string()]];
 
@@ -169,7 +230,11 @@ async fn render_crs_bbox_mosaic_validation_errors() {
     // Dynamic sizing exceeding MAX_PART_SIDE
     let mut p = base_params(&scenes, bbox, wgs84_ref());
     p.fixed_dims = None;
-    p.size = PartSize::Query { max_size: None, width: Some(MAX_PART_SIDE + 1), height: Some(16) };
+    p.size = PartSize::Query {
+        max_size: None,
+        width: Some(MAX_PART_SIDE + 1),
+        height: Some(16),
+    };
     let err = render_crs_bbox_mosaic(&tiler, &p)
         .await
         .expect_err("dynamic dims exceeding MAX_PART_SIDE must fail");
@@ -194,16 +259,34 @@ async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
     // Left scene covers left half (x < 4), right half is nodata (0)
     store.insert(
         uri_left,
-        make_cog(3, 8, 8, bbox, 4326, SampleType::Uint8, Some(0.0), |b, x, _| {
-            if x < 4 { [200.0, 50.0, 50.0][b] } else { 0.0 }
-        }),
+        make_cog(
+            3,
+            8,
+            8,
+            bbox,
+            4326,
+            SampleType::Uint8,
+            Some(0.0),
+            |b, x, _| {
+                if x < 4 { [200.0, 50.0, 50.0][b] } else { 0.0 }
+            },
+        ),
     );
     // Right scene covers right half (x >= 4), left half is nodata (0)
     store.insert(
         uri_right,
-        make_cog(3, 8, 8, bbox, 4326, SampleType::Uint8, Some(0.0), |b, x, _| {
-            if x >= 4 { [50.0, 200.0, 50.0][b] } else { 0.0 }
-        }),
+        make_cog(
+            3,
+            8,
+            8,
+            bbox,
+            4326,
+            SampleType::Uint8,
+            Some(0.0),
+            |b, x, _| {
+                if x >= 4 { [50.0, 200.0, 50.0][b] } else { 0.0 }
+            },
+        ),
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
 
@@ -247,7 +330,11 @@ async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
     // Dynamic sizing (fixed_dims: None) + GeoTIFF RGBA output
     let mut p_tif = base_params(&scenes_both, bbox, wgs84_ref());
     p_tif.fixed_dims = None;
-    p_tif.size = PartSize::Query { max_size: None, width: Some(8), height: Some(8) };
+    p_tif.size = PartSize::Query {
+        max_size: None,
+        width: Some(8),
+        height: Some(8),
+    };
     p_tif.format = Some((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE));
     p_tif.tiff = true;
     let (tif_bytes, tif_ct) = render_crs_bbox_mosaic(&tiler, &p_tif)
@@ -264,13 +351,25 @@ async fn render_crs_bbox_mosaic_selection_raw_npy_f64_and_geotiff() {
     let uri_a = "mem://crs_mosaic_sel_a.tif";
     let uri_b = "mem://crs_mosaic_sel_b.tif";
     let uri_f64 = "mem://crs_mosaic_sel_f64.tif";
-    store.insert(uri_a, make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| 20.0));
-    store.insert(uri_b, make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| 60.0));
+    store.insert(
+        uri_a,
+        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            20.0
+        }),
+    );
+    store.insert(
+        uri_b,
+        make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            60.0
+        }),
+    );
     // Value that requires f64 precision (> 2^24)
     let exact_f64 = 1_000_000_000.25_f64;
     store.insert(
         uri_f64,
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float64, None, |_, _, _| exact_f64),
+        make_cog(1, 4, 4, bbox, 4326, SampleType::Float64, None, |_, _, _| {
+            exact_f64
+        }),
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
 
@@ -331,12 +430,20 @@ async fn crs_mosaic_rounds_resampled_uint8_scenes_2059() {
     // 0.3 of a pixel off the 8x8 grid on [0, 1]: columns of 18 and 20 read as 18.6 and 19.4.
     let bbox = [-4.3 / 8.0, -0.5, 11.7 / 8.0, 1.5];
     let store = MemoryByteStore::new();
-    for (uri, low) in [("mem://crs_2059_a.tif", 18.0), ("mem://crs_2059_b.tif", 20.0)] {
-        let cog = make_cog(1, 16, 16, bbox, 4326, SampleType::Uint8, None, |_, x, _| low + 2.0 * f64::from(x % 2));
+    for (uri, low) in [
+        ("mem://crs_2059_a.tif", 18.0),
+        ("mem://crs_2059_b.tif", 20.0),
+    ] {
+        let cog = make_cog(1, 16, 16, bbox, 4326, SampleType::Uint8, None, |_, x, _| {
+            low + 2.0 * f64::from(x % 2)
+        });
         store.insert(uri, cog);
     }
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
-    let scenes = vec![vec!["mem://crs_2059_a.tif".to_string()], vec!["mem://crs_2059_b.tif".to_string()]];
+    let scenes = vec![
+        vec!["mem://crs_2059_a.tif".to_string()],
+        vec!["mem://crs_2059_b.tif".to_string()],
+    ];
     let mut p = base_params(&scenes, [0.0, 0.0, 1.0, 1.0], wgs84_ref());
     p.selection = Some(Selection::Mean);
     p.resampling = ResampleMode::Bilinear;
@@ -352,7 +459,6 @@ async fn crs_mosaic_rounds_resampled_uint8_scenes_2059() {
 
 #[tokio::test]
 async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nodata() {
-
     let store = MemoryByteStore::new();
     let bbox = [0.0, 0.0, 1.0, 1.0];
     // 1. quality_expr + expression parity (20/80)
@@ -375,32 +481,70 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     );
     store.insert(
         "mem://crs_mean_f32.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 1.5),
+        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            1.5
+        }),
     );
     // 3. Negative-sentinel LastBandHigh absent_as (both f32 and f64 branches)
     store.insert(
         "mem://crs_lb_f32_s1.tif",
-        make_cog(2, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |b, _, _| {
-            if b == 0 { 10.0 } else { -9999.0 }
-        }),
+        make_cog(
+            2,
+            4,
+            4,
+            bbox,
+            4326,
+            SampleType::Float32,
+            Some(-9999.0),
+            |b, _, _| {
+                if b == 0 { 10.0 } else { -9999.0 }
+            },
+        ),
     );
     store.insert(
         "mem://crs_lb_f32_s2.tif",
-        make_cog(2, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |b, _, _| {
-            if b == 0 { 20.0 } else { -5.0 }
-        }),
+        make_cog(
+            2,
+            4,
+            4,
+            bbox,
+            4326,
+            SampleType::Float32,
+            Some(-9999.0),
+            |b, _, _| {
+                if b == 0 { 20.0 } else { -5.0 }
+            },
+        ),
     );
     store.insert(
         "mem://crs_lb_f64_s1.tif",
-        make_cog(2, 4, 4, bbox, 4326, SampleType::Float64, Some(-9999.0), |b, _, _| {
-            if b == 0 { 10.0 } else { -9999.0 }
-        }),
+        make_cog(
+            2,
+            4,
+            4,
+            bbox,
+            4326,
+            SampleType::Float64,
+            Some(-9999.0),
+            |b, _, _| {
+                if b == 0 { 10.0 } else { -9999.0 }
+            },
+        ),
     );
     store.insert(
         "mem://crs_lb_f64_s2.tif",
-        make_cog(2, 4, 4, bbox, 4326, SampleType::Float64, Some(-9999.0), |b, _, _| {
-            if b == 0 { 20.0 } else { -5.0 }
-        }),
+        make_cog(
+            2,
+            4,
+            4,
+            bbox,
+            4326,
+            SampleType::Float64,
+            Some(-9999.0),
+            |b, _, _| {
+                if b == 0 { 20.0 } else { -5.0 }
+            },
+        ),
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
 
@@ -453,8 +597,14 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
 
     // Test 2: Order-independent mixed-type Mean -> 1.75
     for scenes in [
-        vec![vec!["mem://crs_mean_u16.tif".to_string()], vec!["mem://crs_mean_f32.tif".to_string()]],
-        vec![vec!["mem://crs_mean_f32.tif".to_string()], vec!["mem://crs_mean_u16.tif".to_string()]],
+        vec![
+            vec!["mem://crs_mean_u16.tif".to_string()],
+            vec!["mem://crs_mean_f32.tif".to_string()],
+        ],
+        vec![
+            vec!["mem://crs_mean_f32.tif".to_string()],
+            vec!["mem://crs_mean_u16.tif".to_string()],
+        ],
     ] {
         let mut p = base_params(&scenes, bbox, wgs84_ref());
         p.fixed_dims = Some((4, 4));
@@ -536,7 +686,9 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     );
     store2.insert(
         "mem://crs_ma_f32_a.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 1.5),
+        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            1.5
+        }),
     );
     store2.insert(
         "mem://crs_ma_u16_b.tif",
@@ -544,30 +696,60 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     );
     store2.insert(
         "mem://crs_ma_f32_b.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 2.0),
+        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            2.0
+        }),
     );
     // Multi-asset LastBandHigh where asset 0 has no nodata and last asset has nodata=-9999.0
     store2.insert(
         "mem://crs_ma_lb_v1.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 10.0),
+        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            10.0
+        }),
     );
     store2.insert(
         "mem://crs_ma_lb_s1.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |_, _, _| -9999.0),
+        make_cog(
+            1,
+            4,
+            4,
+            bbox,
+            4326,
+            SampleType::Float32,
+            Some(-9999.0),
+            |_, _, _| -9999.0,
+        ),
     );
     store2.insert(
         "mem://crs_ma_lb_v2.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 20.0),
+        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| {
+            20.0
+        }),
     );
     store2.insert(
         "mem://crs_ma_lb_s2.tif",
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, Some(-9999.0), |_, _, _| -5.0),
+        make_cog(
+            1,
+            4,
+            4,
+            bbox,
+            4326,
+            SampleType::Float32,
+            Some(-9999.0),
+            |_, _, _| -5.0,
+        ),
     );
     let tiler2 = TilerContext::new(store2, 4 * 1024 * 1024);
 
     let ma_mean_scenes = vec![
-        vec!["mem://crs_ma_u16_a.tif".to_string(), "mem://crs_ma_f32_a.tif".to_string()],
-        vec!["mem://crs_ma_u16_b.tif".to_string(), "mem://crs_ma_f32_b.tif".to_string()],
+        vec![
+            "mem://crs_ma_u16_a.tif".to_string(),
+            "mem://crs_ma_f32_a.tif".to_string(),
+        ],
+        vec![
+            "mem://crs_ma_u16_b.tif".to_string(),
+            "mem://crs_ma_f32_b.tif".to_string(),
+        ],
     ];
     let mut p_ma = base_params(&ma_mean_scenes, bbox, wgs84_ref());
     p_ma.fixed_dims = Some((4, 4));
@@ -591,8 +773,14 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     );
 
     let ma_lb_scenes = vec![
-        vec!["mem://crs_ma_lb_v1.tif".to_string(), "mem://crs_ma_lb_s1.tif".to_string()],
-        vec!["mem://crs_ma_lb_v2.tif".to_string(), "mem://crs_ma_lb_s2.tif".to_string()],
+        vec![
+            "mem://crs_ma_lb_v1.tif".to_string(),
+            "mem://crs_ma_lb_s1.tif".to_string(),
+        ],
+        vec![
+            "mem://crs_ma_lb_v2.tif".to_string(),
+            "mem://crs_ma_lb_s2.tif".to_string(),
+        ],
     ];
     let mut p_malb = base_params(&ma_lb_scenes, bbox, wgs84_ref());
     p_malb.fixed_dims = Some((4, 4));
@@ -670,7 +858,9 @@ async fn numeric_mosaic_keeps_a_wide_sample_after_scene_64() {
     );
     store.insert(
         wide,
-        make_cog(1, 4, 4, bbox, 4326, SampleType::Int32, None, |_, _, _| 16_777_217.0),
+        make_cog(1, 4, 4, bbox, 4326, SampleType::Int32, None, |_, _, _| {
+            16_777_217.0
+        }),
     );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
     for position in [64, 65] {
@@ -681,7 +871,7 @@ async fn numeric_mosaic_keeps_a_wide_sample_after_scene_64() {
         p.selection = Some(Selection::Highest);
         p.want_array = true;
         p.return_mask = false;
-                let (npy, _) = render_crs_bbox_mosaic(&tiler, &p).await.unwrap();
+        let (npy, _) = render_crs_bbox_mosaic(&tiler, &p).await.unwrap();
         let start = 10 + usize::from(u16::from_le_bytes(npy[8..10].try_into().unwrap()));
         let header = std::str::from_utf8(&npy[10..start]).unwrap();
         assert!(header.contains("<i4"), "{header}");
@@ -700,12 +890,37 @@ async fn numeric_first_only_opens_scenes_needed_for_coverage() {
     let hole = "mem://first/hole.tif";
     let wide = "mem://first/wide.tif";
     let rear = "mem://first/rear.tif";
-    mem.insert(full, make_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 7.0));
-    mem.insert(hole, make_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, Some(0.0), |_, x, _| {
-        if x < 2 { 7.0 } else { 0.0 }
-    }));
-    mem.insert(wide, make_cog(1, 4, 4, bbox, 4326, SampleType::Int32, None, |_, _, _| 16_777_217.0));
-    mem.insert(rear, make_cog(1, 4, 4, bbox, 4326, SampleType::Float64, None, |_, _, _| 1.25));
+    mem.insert(
+        full,
+        make_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 7.0),
+    );
+    mem.insert(
+        hole,
+        make_cog(
+            1,
+            4,
+            4,
+            bbox,
+            4326,
+            SampleType::Uint8,
+            Some(0.0),
+            |_, x, _| {
+                if x < 2 { 7.0 } else { 0.0 }
+            },
+        ),
+    );
+    mem.insert(
+        wide,
+        make_cog(1, 4, 4, bbox, 4326, SampleType::Int32, None, |_, _, _| {
+            16_777_217.0
+        }),
+    );
+    mem.insert(
+        rear,
+        make_cog(1, 4, 4, bbox, 4326, SampleType::Float64, None, |_, _, _| {
+            1.25
+        }),
+    );
 
     for (front, descr, filled_right, expected_opens) in [
         (full, "|u1", 7, vec![full]),

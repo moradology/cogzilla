@@ -150,7 +150,12 @@ fn virtual_resolver_batches_external_ranges_decodes_fletcher32_and_blocks_ssrf()
     assert_eq!(vstore.inner.external_calls.load(Ordering::Relaxed), 1);
 
     // Remote manifest targeting file:///etc/passwd or /etc/passwd -> Forbidden with 0 fetches.
-    for evil in ["file:///etc/passwd", "/etc/passwd", "../secret.nc", "ftp://bad/x"] {
+    for evil in [
+        "file:///etc/passwd",
+        "/etc/passwd",
+        "../secret.nc",
+        "ftp://bad/x",
+    ] {
         let mut bad_map = HashMap::new();
         bad_map.insert(
             "var/0.0".into(),
@@ -207,7 +212,10 @@ fn missing_virtual_target_returns_error_even_with_fill_value_while_absent_key_fi
         matches!(err_range, ZarrError::UpstreamError { .. }),
         "expected UpstreamError for missing ByteRange target, got {err_range:?}"
     );
-    assert!(msg_range.contains("var/0.0"), "missing chunk key: {msg_range}");
+    assert!(
+        msg_range.contains("var/0.0"),
+        "missing chunk key: {msg_range}"
+    );
     assert!(
         msg_range.contains("missing_granule.nc"),
         "missing target URI: {msg_range}"
@@ -229,7 +237,10 @@ fn missing_virtual_target_returns_error_even_with_fill_value_while_absent_key_fi
         matches!(err_whole, ZarrError::UpstreamError { .. }),
         "expected UpstreamError for missing WholeObject target, got {err_whole:?}"
     );
-    assert!(msg_whole.contains("var/0.1"), "missing chunk key: {msg_whole}");
+    assert!(
+        msg_whole.contains("var/0.1"),
+        "missing chunk key: {msg_whole}"
+    );
     assert!(
         msg_whole.contains("missing_whole.bin"),
         "missing target URI: {msg_whole}"
@@ -278,8 +289,7 @@ fn missing_virtual_target_returns_error_even_with_fill_value_while_absent_key_fi
         ("temp/0.0", "does_not_exist.nc"),
         ("temp/0.1", "does_not_exist_whole.bin"),
     ] {
-        let err = run_async(fetch_chunk_payloads(&kc, &[key.to_string()], true, 4))
-            .unwrap_err();
+        let err = run_async(fetch_chunk_payloads(&kc, &[key.to_string()], true, 4)).unwrap_err();
         let msg = err.to_string();
         assert!(
             matches!(err, ZarrError::UpstreamError { .. }),
@@ -301,7 +311,13 @@ fn missing_virtual_target_returns_error_even_with_fill_value_while_absent_key_fi
     // Absent key in KerchunkStore returns Ok(None) (fill value).
     assert_eq!(run_async(kc.get("temp/1.1")).unwrap(), None);
     assert_eq!(
-        run_async(fetch_chunk_payloads(&kc, &["temp/1.1".to_string()], true, 4)).unwrap(),
+        run_async(fetch_chunk_payloads(
+            &kc,
+            &["temp/1.1".to_string()],
+            true,
+            4
+        ))
+        .unwrap(),
         vec![None]
     );
     let _ = std::fs::remove_dir_all(&tmp);
@@ -453,7 +469,10 @@ fn virtual_wrappers_route_mid_object_shards_ignore_decoys_and_preserve_native_va
             length: real_shard.len() as u64,
         },
     );
-    map.insert("arr/c/0/2".into(), ChunkLocation::Inline(inline_shard.clone()));
+    map.insert(
+        "arr/c/0/2".into(),
+        ChunkLocation::Inline(inline_shard.clone()),
+    );
 
     let backing = ValidatedCountingStore {
         inner: mem,
@@ -520,10 +539,9 @@ fn virtual_wrappers_route_mid_object_shards_ignore_decoys_and_preserve_native_va
     assert_eq!(blocks.blocks[5].as_ref().unwrap().data.get_f32(0), 601.0);
 
     // 2. Native (un-virtualized) shard path preserves validators and SourceChanged rejection.
-    let native_tail =
-        run_async(vstore.get_shard_index_tail("arr/c/0/1", index_bytes, 1, 2, 16))
-            .unwrap()
-            .expect("native shard tail");
+    let native_tail = run_async(vstore.get_shard_index_tail("arr/c/0/1", index_bytes, 1, 2, 16))
+        .unwrap()
+        .expect("native shard tail");
     assert_eq!(native_tail.total_size, native_shard.len() as u64);
     assert_eq!(native_tail.validator.as_deref(), Some("rev-1"));
 
@@ -545,10 +563,9 @@ fn virtual_wrappers_route_mid_object_shards_ignore_decoys_and_preserve_native_va
         run_async(vstore.size("arr/c/0/2")).unwrap(),
         Some(inline_shard.len() as u64)
     );
-    let inline_tail =
-        run_async(vstore.get_shard_index_tail("arr/c/0/2", index_bytes, 1, 2, 16))
-            .unwrap()
-            .expect("inline shard tail");
+    let inline_tail = run_async(vstore.get_shard_index_tail("arr/c/0/2", index_bytes, 1, 2, 16))
+        .unwrap()
+        .expect("inline shard tail");
     assert_eq!(inline_tail.total_size, inline_shard.len() as u64);
     assert_eq!(inline_tail.start, inline_shard.len() as u64 - index_bytes);
     assert_eq!(inline_tail.validator, None);
@@ -577,10 +594,16 @@ fn virtual_wrappers_route_mid_object_shards_ignore_decoys_and_preserve_native_va
     assert_eq!(kc_tail.start, real_shard.len() as u64 - index_bytes);
     assert_eq!(kc_tail.validator, None);
     let idx_cache = ShardIndexCache::new();
-    let decoded_inner =
-        run_async(read_sharded_inner_chunk(&kc, "arr", &meta, &scfg, &idx_cache, &[0, 0]))
-            .unwrap()
-            .expect("kerchunk inner chunk");
+    let decoded_inner = run_async(read_sharded_inner_chunk(
+        &kc,
+        "arr",
+        &meta,
+        &scfg,
+        &idx_cache,
+        &[0, 0],
+    ))
+    .unwrap()
+    .expect("kerchunk inner chunk");
     assert_eq!(
         decoded_inner,
         [101.0f32, 102.0f32]
@@ -597,7 +620,10 @@ fn fetch_chunk_payloads_does_not_double_resolve_store_key() {
 
     let mut map = HashMap::new();
     map.insert("A".into(), ChunkLocation::StoreKey("B".into()));
-    map.insert("B".into(), ChunkLocation::Inline(b"inline-decoy-at-B".to_vec()));
+    map.insert(
+        "B".into(),
+        ChunkLocation::Inline(b"inline-decoy-at-B".to_vec()),
+    );
 
     let vstore = VirtualZarrStore::new(mem, MapResolver { map }, false);
 
@@ -719,7 +745,10 @@ fn store_byte_range_enforces_base_overflow_and_nonzero_base_stale_validator() {
     .unwrap();
     assert_eq!(bytes, b"CDEF");
     assert_eq!(val, None);
-    assert_eq!(backing.range_with_validator_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        backing.range_with_validator_calls.load(Ordering::Relaxed),
+        0
+    );
 
     let ok = run_async(fetch_target_range_validated(
         &backing,
@@ -860,7 +889,10 @@ fn kerchunk_whole_object_shard_fetches_once_and_reuses_cached_object() {
             self.object_fetches.fetch_add(1, Ordering::Relaxed);
             let uri_owned = uri.to_string();
             Box::pin(async move {
-                let fetched = self.inner.get_external_object(&uri_owned, max_bytes).await?;
+                let fetched = self
+                    .inner
+                    .get_external_object(&uri_owned, max_bytes)
+                    .await?;
                 if let Some(ref bytes) = fetched {
                     self.object_cache
                         .lock()
@@ -938,9 +970,16 @@ fn kerchunk_whole_object_shard_fetches_once_and_reuses_cached_object() {
     let scfg = ShardingConfig::from_meta(&meta).unwrap().unwrap();
 
     let idx_cache = ShardIndexCache::new();
-    let c0 = run_async(read_sharded_inner_chunk(&kc, "arr", &meta, &scfg, &idx_cache, &[0, 0]))
-        .unwrap()
-        .expect("first inner chunk");
+    let c0 = run_async(read_sharded_inner_chunk(
+        &kc,
+        "arr",
+        &meta,
+        &scfg,
+        &idx_cache,
+        &[0, 0],
+    ))
+    .unwrap()
+    .expect("first inner chunk");
     assert_eq!(
         c0,
         [11.0f32, 12.0]
@@ -953,9 +992,16 @@ fn kerchunk_whole_object_shard_fetches_once_and_reuses_cached_object() {
     assert_eq!(range_fetches.load(Ordering::Relaxed), 0);
 
     // Subsequent inner chunk (single-range path) makes 0 additional requests.
-    let c1 = run_async(read_sharded_inner_chunk(&kc, "arr", &meta, &scfg, &idx_cache, &[0, 1]))
-        .unwrap()
-        .expect("second inner chunk");
+    let c1 = run_async(read_sharded_inner_chunk(
+        &kc,
+        "arr",
+        &meta,
+        &scfg,
+        &idx_cache,
+        &[0, 1],
+    ))
+    .unwrap()
+    .expect("second inner chunk");
     assert_eq!(
         c1,
         [21.0f32, 22.0]

@@ -176,25 +176,37 @@ pub struct RenderedTile {
 
 impl From<(Bytes, &'static str)> for RenderedTile {
     fn from((bytes, ct): (Bytes, &'static str)) -> Self {
-        Self { output: (bytes, ct, None, TileHeaders::default()), sources: None }
+        Self {
+            output: (bytes, ct, None, TileHeaders::default()),
+            sources: None,
+        }
     }
 }
 
 impl From<(Bytes, &'static str, TileHeaders)> for RenderedTile {
     fn from((bytes, ct, headers): (Bytes, &'static str, TileHeaders)) -> Self {
-        Self { output: (bytes, ct, None, headers), sources: None }
+        Self {
+            output: (bytes, ct, None, headers),
+            sources: None,
+        }
     }
 }
 
 impl From<(Bytes, &'static str, Option<String>)> for RenderedTile {
     fn from((bytes, ct, etag_extra): (Bytes, &'static str, Option<String>)) -> Self {
-        Self { output: (bytes, ct, etag_extra, TileHeaders::default()), sources: None }
+        Self {
+            output: (bytes, ct, etag_extra, TileHeaders::default()),
+            sources: None,
+        }
     }
 }
 
 impl From<RenderOutput> for RenderedTile {
     fn from(output: RenderOutput) -> Self {
-        Self { output, sources: None }
+        Self {
+            output,
+            sources: None,
+        }
     }
 }
 
@@ -369,8 +381,12 @@ impl TileCache {
         let mut removed = 0u64;
         self.ready.retain(|key, entry| {
             let affected = match &entry.sources {
-                Some(sources) => include_versioned
-                    && sources.iter().any(|source| uris.contains(&source.uri.as_str())),
+                Some(sources) => {
+                    include_versioned
+                        && sources
+                            .iter()
+                            .any(|source| uris.contains(&source.uri.as_str()))
+                }
                 None => tile_key_affected_by_uris(key, uris),
             };
             if affected {
@@ -395,9 +411,10 @@ impl TileCache {
             .map(|(k, v)| k.as_str().len() + v.len() + 16)
             .sum();
         let source_bytes = sources.as_ref().map_or(0, |sources| {
-            sources.iter().map(|source| {
-                std::mem::size_of::<CogSourceVersion>() + source.uri.capacity()
-            }).sum()
+            sources
+                .iter()
+                .map(|source| std::mem::size_of::<CogSourceVersion>() + source.uri.capacity())
+                .sum()
         });
         let byte_len = tile.bytes.len() + key.len() + headers_bytes + source_bytes + 64;
         if (byte_len as u64) > self.budget.max_bytes() {
@@ -521,15 +538,24 @@ impl TileCache {
     ) -> Result<CachedTile, TilerError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Bytes, &'static str, Option<Vec<CogSourceVersion>>), TilerError>>,
+        Fut: Future<
+            Output = Result<(Bytes, &'static str, Option<Vec<CogSourceVersion>>), TilerError>,
+        >,
     {
-        self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, Some(validate), || async move {
-            let (bytes, ct, sources) = render_fn().await?;
-            Ok(RenderedTile {
-                output: (bytes, ct, None, TileHeaders::default()),
-                sources: sources.filter(|sources| !sources.is_empty()).map(Arc::from),
-            })
-        }).await
+        self.get_or_render_full(
+            key,
+            false,
+            CachePolicy::CacheAndCoalesce,
+            Some(validate),
+            || async move {
+                let (bytes, ct, sources) = render_fn().await?;
+                Ok(RenderedTile {
+                    output: (bytes, ct, None, TileHeaders::default()),
+                    sources: sources.filter(|sources| !sources.is_empty()).map(Arc::from),
+                })
+            },
+        )
+        .await
     }
 
     async fn ready_hit(
@@ -543,26 +569,36 @@ impl TileCache {
             entry.tile.clone()
         };
         let Some(validate) = validate else {
-            return self.ready.with_value(key, |entry| entry.sources.is_none().then(|| get_tile(entry)))?;
+            return self.ready.with_value(key, |entry| {
+                entry.sources.is_none().then(|| get_tile(entry))
+            })?;
         };
         loop {
-            let (generation, sources) =
-                self.ready.with_value(key, |entry| (entry.generation, entry.sources.clone()))?;
+            let (generation, sources) = self
+                .ready
+                .with_value(key, |entry| (entry.generation, entry.sources.clone()))?;
             if let Some(sources) = sources
                 && validate(sources).await
             {
-                if let Some(tile) = self.ready.with_value(key, |entry| {
-                    (entry.generation == generation).then(|| get_tile(entry))
-                }).flatten() {
+                if let Some(tile) = self
+                    .ready
+                    .with_value(key, |entry| {
+                        (entry.generation == generation).then(|| get_tile(entry))
+                    })
+                    .flatten()
+                {
                     return Some(tile);
                 }
             } else {
                 // Once an entry can be removed here, the render that published
                 // it has detached. A miss cannot join that completed flight.
-                let _publish_guard = self.publish_lock.write()
+                let _publish_guard = self
+                    .publish_lock
+                    .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some((_, entry)) =
-                    self.ready.remove_if(key, |_, entry| entry.generation == generation)
+                if let Some((_, entry)) = self
+                    .ready
+                    .remove_if(key, |_, entry| entry.generation == generation)
                 {
                     self.budget.sub(entry.byte_len as u64);
                 }
@@ -660,8 +696,10 @@ impl TileCache {
 
         match Box::pin(render_fn()).await {
             Ok(product) => {
-                let RenderedTile { output: (bytes, content_type, etag_extra, extra_headers), sources } =
-                    product.into();
+                let RenderedTile {
+                    output: (bytes, content_type, etag_extra, extra_headers),
+                    sources,
+                } = product.into();
                 let has_failed = extra_headers.has_failed_assets;
                 let etag = (!has_failed && (force_etag || is_binary_content_type(content_type)))
                     .then(|| match etag_extra {
@@ -683,13 +721,14 @@ impl TileCache {
                     // Publish into `ready` under `publish_lock.read()` BEFORE detaching `inflight`
                     // so a concurrent `clear()` or scoped `evict_uris()` (write lock) cannot slip
                     // between the staleness check and `ready` insertion (#1626).
-                    let retain = use_ready && !has_failed && (validate.is_none() || sources.is_some());
+                    let retain =
+                        use_ready && !has_failed && (validate.is_none() || sources.is_some());
                     let _publish_guard = retain.then(|| {
-                        self.publish_lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+                        self.publish_lock
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                     });
-                    if retain
-                        && !guard.slot.stale.load(Ordering::Acquire)
-                    {
+                    if retain && !guard.slot.stale.load(Ordering::Acquire) {
                         self.insert_ready(key, tile.clone(), sources);
                     }
                     drop(guard);
@@ -736,9 +775,9 @@ impl EvictTarget for TileCache {
     }
 
     fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
-        let (_, entry) = self
-            .ready
-            .remove_if(key, |_, e| e.last_used.load(Ordering::Relaxed) == expected_stamp)?;
+        let (_, entry) = self.ready.remove_if(key, |_, e| {
+            e.last_used.load(Ordering::Relaxed) == expected_stamp
+        })?;
         Some(entry.byte_len as u64)
     }
 

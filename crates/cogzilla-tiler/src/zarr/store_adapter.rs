@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_io::{ByteStore, IoError, RemoteValidator, TileByteReq};
-use cogzilla_zarr::hierarchy::BoxFuture;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_zarr::FsStore;
+use cogzilla_zarr::hierarchy::BoxFuture;
 use cogzilla_zarr::{DecodedChunkToken, ValidatedChunkEntry, ZarrError, ZarrStore};
 
 use crate::error::TilerError;
@@ -23,15 +23,15 @@ mod shard_tail;
 mod store;
 mod validators;
 
-pub use adapter::{AdapterCachePolicy, ByteStoreZarrAdapter, is_remote_zarr_uri};
 pub(crate) use adapter::is_mutable_icechunk_ref_key;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) use adapter::local_path_stamp;
-pub use errors::{map_io_err, zarr_err_to_tiler_err};
+pub use adapter::{AdapterCachePolicy, ByteStoreZarrAdapter, is_remote_zarr_uri};
 use errors::*;
-use validators::*;
-use shard_tail::*;
+pub use errors::{map_io_err, zarr_err_to_tiler_err};
 use ranges::*;
+use shard_tail::*;
+use validators::*;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

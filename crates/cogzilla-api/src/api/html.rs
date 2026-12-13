@@ -9,7 +9,11 @@ use serde_json::Value;
 /// `.../tiles/{tileMatrixSetId}`), and the tile matrix set, colour map, algorithm and
 /// conformance documents.
 pub fn offers_html(path: &str) -> bool {
-    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let segs: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
     match segs.as_slice() {
         ["tileMatrixSets"]
         | ["tileMatrixSets", _]
@@ -214,12 +218,14 @@ pub fn negotiate_colormap_accept(accept: &str) -> Option<&'static str> {
     winner.and_then(|(fmt, _)| fmt)
 }
 
-
 /// A query with `f` set to `format` in place of whatever it was.
 fn query_with_format(query: &str, format: &str) -> String {
     let mut out: Vec<String> = query
         .split('&')
-        .filter(|kv| !kv.is_empty() && super::parsing::query_key(kv.split_once('=').map_or(*kv, |(k, _)| k)) != "f")
+        .filter(|kv| {
+            !kv.is_empty()
+                && super::parsing::query_key(kv.split_once('=').map_or(*kv, |(k, _)| k)) != "f"
+        })
         .map(str::to_string)
         .collect();
     out.push(format!("f={format}"));
@@ -229,7 +235,9 @@ fn query_with_format(query: &str, format: &str) -> String {
 /// A link to another document, kept as HTML when that document offers it.
 fn html_href(href: &str) -> String {
     let (base, query) = href.split_once('?').unwrap_or((href, ""));
-    let path = base.split_once("://").map_or(base, |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
+    let path = base
+        .split_once("://")
+        .map_or(base, |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
     if offers_html(path) && !href.contains('{') {
         format!("{base}?{}", query_with_format(query, "html"))
     } else {
@@ -255,7 +263,8 @@ fn escape(s: &str) -> String {
 /// `tileMatrixSets` as `TileMatrixSets`, `ff265…` as `Ff265…`, as TiTiler titles its trail.
 fn titled(seg: &str) -> String {
     let mut c = seg.chars();
-    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+    c.next()
+        .map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
 fn value_html(v: &Value, out: &mut String) {
@@ -309,29 +318,50 @@ fn links_html(links: &Value, out: &mut String) {
     out.push_str("<ul>");
     for link in links {
         let href = link["href"].as_str().unwrap_or_default();
-        let text = link["title"].as_str().or_else(|| link["rel"].as_str()).unwrap_or(href);
-        out.push_str(&format!("<li><a href=\"{}\">{}</a></li>", escape(&html_href(href)), escape(text)));
+        let text = link["title"]
+            .as_str()
+            .or_else(|| link["rel"].as_str())
+            .unwrap_or(href);
+        out.push_str(&format!(
+            "<li><a href=\"{}\">{}</a></li>",
+            escape(&html_href(href)),
+            escape(text)
+        ));
     }
     out.push_str("</ul>");
 }
 
 /// The page for `doc`, the JSON a route answered at `path` with `query`.
 pub fn page(path: &str, query: &str, doc: &Value) -> String {
-    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let segs: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
     let title = doc["title"]
         .as_str()
         .map(str::to_string)
         .or_else(|| doc.get("tilesets").map(|_| "Tilesets".to_string()))
-        .unwrap_or_else(|| segs.last().map_or_else(|| "cogzilla".to_string(), |s| titled(s)));
+        .unwrap_or_else(|| {
+            segs.last()
+                .map_or_else(|| "cogzilla".to_string(), |s| titled(s))
+        });
 
     // The trail, relative to this page so that it holds under any prefix the server is behind.
     // A page at `/a/b/c` sits in `/a/b/`: `/` is `../../` from there and `/a` is `../../a`.
     let depth = segs.len();
-    let home = if depth > 1 { "../".repeat(depth - 1) } else { "./".to_string() };
+    let home = if depth > 1 {
+        "../".repeat(depth - 1)
+    } else {
+        "./".to_string()
+    };
     let mut trail = format!("<li class=\"breadcrumb-item\"><a href=\"{home}\">Home</a></li>");
     for (i, seg) in segs.iter().enumerate() {
         if i + 1 == depth {
-            trail.push_str(&format!("<li class=\"breadcrumb-item active\" aria-current=\"page\">{}</li>", escape(&titled(seg))));
+            trail.push_str(&format!(
+                "<li class=\"breadcrumb-item active\" aria-current=\"page\">{}</li>",
+                escape(&titled(seg))
+            ));
         } else {
             trail.push_str(&format!(
                 "<li class=\"breadcrumb-item\"><a href=\"{}{}\">{}</a></li>",
@@ -341,8 +371,15 @@ pub fn page(path: &str, query: &str, doc: &Value) -> String {
             ));
         }
     }
-    let json_href = format!("{}?{}", segs.last().copied().unwrap_or(""), query_with_format(query, "json"));
-    trail.push_str(&format!("<li class=\"ml-auto json-link\"><a target=\"_blank\" href=\"{}\">JSON</a></li>", escape(&json_href)));
+    let json_href = format!(
+        "{}?{}",
+        segs.last().copied().unwrap_or(""),
+        query_with_format(query, "json")
+    );
+    trail.push_str(&format!(
+        "<li class=\"ml-auto json-link\"><a target=\"_blank\" href=\"{}\">JSON</a></li>",
+        escape(&json_href)
+    ));
 
     let mut body = format!("<h1>{}</h1>", escape(&title));
     if let Some(links) = doc.get("links") {
@@ -367,8 +404,11 @@ pub fn page(path: &str, query: &str, doc: &Value) -> String {
         body.push_str("</ul>");
     }
     if let Value::Object(map) = doc {
-        let rest: serde_json::Map<String, Value> =
-            map.iter().filter(|(k, _)| !matches!(k.as_str(), "links" | "tilesets" | "title")).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let rest: serde_json::Map<String, Value> = map
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "links" | "tilesets" | "title"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         if !rest.is_empty() {
             value_html(&Value::Object(rest), &mut body);
         }

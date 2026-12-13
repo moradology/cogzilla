@@ -70,7 +70,11 @@ async fn v2_consolidated_opens_in_one_metadata_hit() {
     let h = ZarrHierarchy::open(&store).await.unwrap();
     assert_eq!(h.version, ZarrVersion::V2);
     assert_eq!(h.open_mode, OpenMode::V2Consolidated);
-    assert_eq!(store.hit_count(), 1, "v2 consolidated must issue 1 metadata hit");
+    assert_eq!(
+        store.hit_count(),
+        1,
+        "v2 consolidated must issue 1 metadata hit"
+    );
     assert_eq!(h.group(None).unwrap().variable_names().len(), 15);
 }
 
@@ -79,7 +83,15 @@ async fn v2_and_v3_unconsolidated_walk_nested_groups() {
     // v2 nested
     let s2 = crate::fixture::ZarrFixtureBuilder::v2()
         .group("sub", serde_json::json!({}))
-        .array_meta("sub/temp", &[16, 32], &[16, 32], "<f4", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "sub/temp",
+            &[16, 32],
+            &[16, 32],
+            "<f4",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .build_memory();
     let h2 = ZarrHierarchy::open(&s2).await.unwrap();
     assert_eq!(h2.open_mode, OpenMode::V2Walked);
@@ -91,7 +103,15 @@ async fn v2_and_v3_unconsolidated_walk_nested_groups() {
     // v3 nested
     let s3 = crate::fixture::ZarrFixtureBuilder::v3()
         .group("level0", serde_json::json!({"scale": 1}))
-        .array_meta("level0/band", &[16, 32], &[16, 32], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "level0/band",
+            &[16, 32],
+            &[16, 32],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .build_memory();
     let h3 = ZarrHierarchy::open(&s3).await.unwrap();
     assert_eq!(h3.open_mode, OpenMode::V3Walked);
@@ -146,7 +166,10 @@ async fn fs_store_rejects_path_traversal_and_absolute_keys() {
 
     let store = FsStore::new(&root);
     // Valid key inside root succeeds.
-    assert_eq!(store.get("ok.txt").await.unwrap().as_deref(), Some(b"hello".as_slice()));
+    assert_eq!(
+        store.get("ok.txt").await.unwrap().as_deref(),
+        Some(b"hello".as_slice())
+    );
 
     for bad in [
         "../secret",
@@ -172,10 +195,7 @@ async fn fs_store_rejects_path_traversal_and_absolute_keys() {
             "FsStore::size should reject {bad:?}"
         );
         assert!(
-            matches!(
-                store.list_dir(bad).await,
-                Err(ZarrError::Forbidden(_))
-            ),
+            matches!(store.list_dir(bad).await, Err(ZarrError::Forbidden(_))),
             "FsStore::list_dir should reject {bad:?}"
         );
         assert!(
@@ -212,12 +232,24 @@ async fn fs_store_rejects_oversized_range_and_external_range_without_allocating(
     // Oversized get_range is rejected before allocating.
     let err = store.get_range("chunk.bin", 0, over_cap).await.unwrap_err();
     assert!(
-        matches!(err, ZarrError::ChunkTooLarge { cap: MAX_DECODED_CHUNK_BYTES, .. }),
+        matches!(
+            err,
+            ZarrError::ChunkTooLarge {
+                cap: MAX_DECODED_CHUNK_BYTES,
+                ..
+            }
+        ),
         "expected ChunkTooLarge for oversized get_range, got {err:?}"
     );
     let err = store.get_range("chunk.bin", 0, u64::MAX).await.unwrap_err();
     assert!(
-        matches!(err, ZarrError::ChunkTooLarge { cap: MAX_DECODED_CHUNK_BYTES, .. }),
+        matches!(
+            err,
+            ZarrError::ChunkTooLarge {
+                cap: MAX_DECODED_CHUNK_BYTES,
+                ..
+            }
+        ),
         "expected ChunkTooLarge for u64::MAX get_range, got {err:?}"
     );
 
@@ -229,7 +261,13 @@ async fn fs_store_rejects_oversized_range_and_external_range_without_allocating(
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ZarrError::ChunkTooLarge { cap: MAX_DECODED_CHUNK_BYTES, .. }),
+        matches!(
+            err,
+            ZarrError::ChunkTooLarge {
+                cap: MAX_DECODED_CHUNK_BYTES,
+                ..
+            }
+        ),
         "expected ChunkTooLarge for oversized get_external_ranges, got {err:?}"
     );
     let err = store
@@ -237,7 +275,13 @@ async fn fs_store_rejects_oversized_range_and_external_range_without_allocating(
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ZarrError::ChunkTooLarge { cap: MAX_DECODED_CHUNK_BYTES, .. }),
+        matches!(
+            err,
+            ZarrError::ChunkTooLarge {
+                cap: MAX_DECODED_CHUNK_BYTES,
+                ..
+            }
+        ),
         "expected ChunkTooLarge for u64::MAX get_external_ranges, got {err:?}"
     );
 
@@ -297,10 +341,12 @@ async fn assert_one_unreadable_array(store: &dyn ZarrStore, h: &ZarrHierarchy) {
     let err = crate::reader::read_chunk_window(store, "packed", packed, 0, 0, 4, 4)
         .await
         .unwrap_err();
-    assert!(matches!(err, ZarrError::UnsupportedCodecId { .. }), "{err:?}");
+    assert!(
+        matches!(err, ZarrError::UnsupportedCodecId { .. }),
+        "{err:?}"
+    );
     assert_eq!(err.to_string(), strict);
-    let err =
-        crate::decode_chunk_bytes(packed, &unhex(V2_PACKED_CHUNK), "packed/0.0").unwrap_err();
+    let err = crate::decode_chunk_bytes(packed, &unhex(V2_PACKED_CHUNK), "packed/0.0").unwrap_err();
     assert_eq!(err.to_string(), strict);
 }
 
@@ -308,7 +354,16 @@ async fn assert_one_unreadable_array(store: &dyn ZarrStore, h: &ZarrHierarchy) {
 fn v2_non_string_codec_id_is_malformed_not_unsupported() {
     let zarray = r#"{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":"<f4","compressor":{"id":42},"fill_value":0.0,"order":"C","filters":null}"#;
     let err = ArrayMeta::from_v2(zarray.as_bytes(), None).unwrap_err();
-    assert!(matches!(err, ZarrError::BadField { field: "compressor.id", .. }), "{err:?}");
+    assert!(
+        matches!(
+            err,
+            ZarrError::BadField {
+                field: "compressor.id",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 fn v2_store_with_one_bz2_array(consolidated: bool) -> MemoryStore {
@@ -405,7 +460,10 @@ async fn v2_root_array_with_unsupported_codec_opens_and_refuses_reads() {
     let err = crate::reader::read_chunk_window(&store, "", meta, 0, 0, 4, 4)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("unsupported codec id \"bz2\""), "{err}");
+    assert!(
+        err.to_string().contains("unsupported codec id \"bz2\""),
+        "{err}"
+    );
 }
 
 #[test]
@@ -474,19 +532,38 @@ async fn v3_and_v2_stores_open_when_one_array_has_unsupported_dtype() {
     for consolidated in [true, false] {
         let store = ZarrFixtureBuilder::v3()
             .consolidated(consolidated)
-            .array_meta("good", &[2, 2], &[2, 2], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .array_meta(
+                "good",
+                &[2, 2],
+                &[2, 2],
+                "float32",
+                &["y", "x"],
+                serde_json::json!("NaN"),
+                serde_json::json!({}),
+            )
             .meta_file("labels/zarr.json", utf32_v3.clone())
             .meta_file("ts/zarr.json", dt64_v3.clone())
             .build_memory();
         let h = ZarrHierarchy::open(&store).await.unwrap();
-        assert_eq!(h.open_mode, if consolidated { OpenMode::V3Consolidated } else { OpenMode::V3Walked });
+        assert_eq!(
+            h.open_mode,
+            if consolidated {
+                OpenMode::V3Consolidated
+            } else {
+                OpenMode::V3Walked
+            }
+        );
         assert!(crate::select_variable(&h, None, Some("good")).is_ok());
         assert_eq!(
-            crate::select_variable(&h, None, Some("labels")).unwrap_err().to_string(),
+            crate::select_variable(&h, None, Some("labels"))
+                .unwrap_err()
+                .to_string(),
             "unsupported data type fixed_length_utf32"
         );
         assert_eq!(
-            crate::select_variable(&h, None, Some("ts")).unwrap_err().to_string(),
+            crate::select_variable(&h, None, Some("ts"))
+                .unwrap_err()
+                .to_string(),
             "unsupported data type numpy.datetime64"
         );
     }
@@ -505,14 +582,29 @@ async fn v3_and_v2_stores_open_when_one_array_has_unsupported_dtype() {
     for consolidated in [true, false] {
         let store = ZarrFixtureBuilder::v2()
             .consolidated(consolidated)
-            .array_meta("good", &[2, 2], &[2, 2], "<f4", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .array_meta(
+                "good",
+                &[2, 2],
+                &[2, 2],
+                "<f4",
+                &["y", "x"],
+                serde_json::json!("NaN"),
+                serde_json::json!({}),
+            )
             .meta_file("ts/.zarray", dt64_v2.clone())
             .meta_file("ts/.zattrs", attrs_yx.clone())
             .meta_file("rec/.zarray", struct_v2.clone())
             .meta_file("rec/.zattrs", attrs_yx.clone())
             .build_memory();
         let h = ZarrHierarchy::open(&store).await.unwrap();
-        assert_eq!(h.open_mode, if consolidated { OpenMode::V2Consolidated } else { OpenMode::V2Walked });
+        assert_eq!(
+            h.open_mode,
+            if consolidated {
+                OpenMode::V2Consolidated
+            } else {
+                OpenMode::V2Walked
+            }
+        );
         assert!(crate::select_variable(&h, None, Some("good")).is_ok());
         let err_ts = crate::select_variable(&h, None, Some("ts")).unwrap_err();
         assert!(err_ts.to_string().contains("M8[ns]"), "{err_ts}");
@@ -528,7 +620,9 @@ async fn v3_and_v2_stores_open_when_one_array_has_unsupported_dtype() {
 #[tokio::test]
 async fn walk_v3_group_bounded_stops_at_node_and_byte_caps_1687() {
     let mut store = MemoryStore::new();
-    let group_json = br#"{"zarr_format":3,"node_type":"group","attributes":{"pad":"0123456789abcdef"}}"#.to_vec();
+    let group_json =
+        br#"{"zarr_format":3,"node_type":"group","attributes":{"pad":"0123456789abcdef"}}"#
+            .to_vec();
     store.insert("zarr.json", group_json.clone());
     for i in 0..5 {
         store.insert(format!("g{i}/zarr.json"), group_json.clone());
@@ -537,7 +631,13 @@ async fn walk_v3_group_bounded_stops_at_node_and_byte_caps_1687() {
     let err = walk_group_bounded(&store, ZarrVersion::V3, "", &mut nodes, 2, 1024 * 1024)
         .await
         .unwrap_err();
-    assert!(matches!(err, ZarrError::CapExceeded { kind: "hierarchy nodes", .. }));
+    assert!(matches!(
+        err,
+        ZarrError::CapExceeded {
+            kind: "hierarchy nodes",
+            ..
+        }
+    ));
     assert_eq!(nodes.len(), 2);
 
     let mut nodes2 = BTreeMap::new();
@@ -551,7 +651,13 @@ async fn walk_v3_group_bounded_stops_at_node_and_byte_caps_1687() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err2, ZarrError::CapExceeded { kind: "hierarchy metadata bytes", .. }));
+    assert!(matches!(
+        err2,
+        ZarrError::CapExceeded {
+            kind: "hierarchy metadata bytes",
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
@@ -638,16 +744,40 @@ async fn probe_variable_discovers_v3_and_v2_arrays_in_unlistable_stores_1830() {
         serde_json::json!({"coordinates": ["extra_coord"], "grid_mapping": "crs:latitude longitude"}),
     );
     for (name, len) in [
-        ("time", 2), ("latitude", 4), ("longitude", 4), ("extra_coord", 4), ("crs", 1), ("spatial_ref", 1),
+        ("time", 2),
+        ("latitude", 4),
+        ("longitude", 4),
+        ("extra_coord", 4),
+        ("crs", 1),
+        ("spatial_ref", 1),
     ] {
-        b3 = b3.array_meta(name, &[len], &[len], "float64", &[name], serde_json::json!("NaN"), serde_json::json!({}));
+        b3 = b3.array_meta(
+            name,
+            &[len],
+            &[len],
+            "float64",
+            &[name],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        );
     }
     let store_v3 = UnlistableStore(b3.build_memory());
     let mut h3 = ZarrHierarchy::open(&store_v3).await.unwrap();
     assert_eq!(h3.open_mode, OpenMode::V3Unlistable);
     assert!(h3.probe_variable(&store_v3, None, "temp").await.unwrap());
-    for expected in ["temp", "time", "latitude", "longitude", "extra_coord", "crs", "spatial_ref"] {
-        assert!(h3.array(expected).is_some(), "expected {expected} to be probed");
+    for expected in [
+        "temp",
+        "time",
+        "latitude",
+        "longitude",
+        "extra_coord",
+        "crs",
+        "spatial_ref",
+    ] {
+        assert!(
+            h3.array(expected).is_some(),
+            "expected {expected} to be probed"
+        );
     }
     // Second probe of the same variable is a no-op (Ok(false)).
     assert!(!h3.probe_variable(&store_v3, None, "temp").await.unwrap());
@@ -693,13 +823,21 @@ async fn probe_variable_discovers_v3_and_v2_arrays_in_unlistable_stores_1830() {
     let store_v2 = UnlistableStore(b2.build_memory());
     let mut h2 = ZarrHierarchy::open(&store_v2).await.unwrap();
     assert_eq!(h2.open_mode, OpenMode::V2Unlistable);
-    assert!(h2.probe_variable(&store_v2, Some("sub"), "sst").await.unwrap());
+    assert!(
+        h2.probe_variable(&store_v2, Some("sub"), "sst")
+            .await
+            .unwrap()
+    );
     assert!(h2.group(Some("sub")).is_ok());
     for expected in ["sub/sst", "sub/y", "sub/x", "sub/spatial_ref"] {
-        assert!(h2.array(expected).is_some(), "expected {expected} to be probed");
+        assert!(
+            h2.array(expected).is_some(),
+            "expected {expected} to be probed"
+        );
     }
     assert!(matches!(
-        h2.probe_variable(&store_v2, Some("missing_grp"), "sst").await,
+        h2.probe_variable(&store_v2, Some("missing_grp"), "sst")
+            .await,
         Err(ZarrError::GroupNotFound { .. })
     ));
 }

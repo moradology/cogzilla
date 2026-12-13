@@ -31,32 +31,52 @@ fn default_rgb_style() -> RenderStyle {
 fn terrain_style() -> RenderStyle {
     RenderStyle::Terrain {
         band_1based: 1,
-        algorithm: DemAlgorithm::Terrarium { nodata_height: None },
+        algorithm: DemAlgorithm::Terrarium {
+            nodata_height: None,
+        },
         math: None,
     }
 }
 
 async fn read_resp_bytes(resp: Resp) -> (StatusCode, hyper::HeaderMap, Bytes) {
     let (parts, body) = resp.into_parts();
-    let bytes = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+    let bytes = body
+        .collect()
+        .await
+        .map(|c| c.to_bytes())
+        .unwrap_or_default();
     (parts.status, parts.headers, bytes)
 }
 
 #[test]
 fn empty_default_bands_respects_assets_colormap_and_clamp() {
     assert_eq!(empty_default_bands(&parse_query(None)), 3);
-    assert_eq!(empty_default_bands(&parse_query(Some("assets=red&assets=nir"))), 2);
+    assert_eq!(
+        empty_default_bands(&parse_query(Some("assets=red&assets=nir"))),
+        2
+    );
 
-    let twenty_assets = (1..=20).map(|i| format!("assets=b{i}")).collect::<Vec<_>>().join("&");
+    let twenty_assets = (1..=20)
+        .map(|i| format!("assets=b{i}"))
+        .collect::<Vec<_>>()
+        .join("&");
     assert_eq!(empty_default_bands(&parse_query(Some(&twenty_assets))), 16);
 
-    assert_eq!(empty_default_bands(&parse_query(Some("colormap_name=viridis"))), 1);
     assert_eq!(
-        empty_default_bands(&parse_query(Some("colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%7D"))),
+        empty_default_bands(&parse_query(Some("colormap_name=viridis"))),
+        1
+    );
+    assert_eq!(
+        empty_default_bands(&parse_query(Some(
+            "colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%7D"
+        ))),
         1
     );
     // Explicit bidx takes precedence over colormap-only single-band default.
-    assert_eq!(empty_default_bands(&parse_query(Some("bidx=1&colormap_name=viridis"))), 3);
+    assert_eq!(
+        empty_default_bands(&parse_query(Some("bidx=1&colormap_name=viridis"))),
+        3
+    );
 }
 
 #[test]
@@ -80,8 +100,12 @@ fn handle_empty_mosaic_tile_errors_when_not_empty_as_200_and_encodes_png_geotiff
         bbox,
         epsg: 3857,
     };
-    let err_in = handle_empty_mosaic_tile(&mj, &err_spec, &default_rgb_style(), &pq, None).unwrap_err();
-    assert!(matches!(err_in, TilerError::Empty), "expected NoContent inside bounds, got {err_in:?}");
+    let err_in =
+        handle_empty_mosaic_tile(&mj, &err_spec, &default_rgb_style(), &pq, None).unwrap_err();
+    assert!(
+        matches!(err_in, TilerError::Empty),
+        "expected NoContent inside bounds, got {err_in:?}"
+    );
 
     let small_mj = ResolvedMosaic::MosaicJson(Arc::new(
         MosaicJsonCatalog::from_json_str(
@@ -94,8 +118,12 @@ fn handle_empty_mosaic_tile_errors_when_not_empty_as_200_and_encodes_png_geotiff
         tile_wgs: [-180.0, 66.5, -90.0, 85.05],
         ..err_spec
     };
-    let err_oob = handle_empty_mosaic_tile(&small_mj, &oob_spec, &default_rgb_style(), &pq, None).unwrap_err();
-    assert!(matches!(err_oob, TilerError::NotFound(_)), "expected NotFound outside bounds, got {err_oob:?}");
+    let err_oob = handle_empty_mosaic_tile(&small_mj, &oob_spec, &default_rgb_style(), &pq, None)
+        .unwrap_err();
+    assert!(
+        matches!(err_oob, TilerError::NotFound(_)),
+        "expected NotFound outside bounds, got {err_oob:?}"
+    );
 
     let cat = empty_resolved_mosaic();
 
@@ -176,13 +204,19 @@ async fn render_mosaic_endpoint_tile_validates_endpoint_coords_zoom_and_tms() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(std::str::from_utf8(&body).unwrap().contains("missing ?url="));
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("missing ?url=")
+    );
 
     // Unknown named catalog -> 404 Not Found.
     let (st, _, _) = read_resp_bytes(
         render_mosaic_endpoint_tile(
             &engine,
-            &MosaicEndpoint::NamedCatalog { name: "missing_cat".into() },
+            &MosaicEndpoint::NamedCatalog {
+                name: "missing_cat".into(),
+            },
             &MosaicTileReq {
                 tms: "WebMercatorQuad",
                 zs: "0",
@@ -200,7 +234,9 @@ async fn render_mosaic_endpoint_tile_validates_endpoint_coords_zoom_and_tms() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
-    let cat_ep = MosaicEndpoint::NamedCatalog { name: "empty_cat".into() };
+    let cat_ep = MosaicEndpoint::NamedCatalog {
+        name: "empty_cat".into(),
+    };
 
     // Invalid coordinate syntax -> 400 Bad Request mentioning prefix.
     let (st, _, body) = read_resp_bytes(
@@ -223,7 +259,11 @@ async fn render_mosaic_endpoint_tile_validates_endpoint_coords_zoom_and_tms() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert!(std::str::from_utf8(&body).unwrap().contains("invalid /mosaic/empty_cat/tiles coordinate path"));
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("invalid /mosaic/empty_cat/tiles coordinate path")
+    );
 
     // Zoom > 30 -> 404 Not Found.
     let (st, _, body) = read_resp_bytes(
@@ -246,7 +286,11 @@ async fn render_mosaic_endpoint_tile_validates_endpoint_coords_zoom_and_tms() {
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    assert!(std::str::from_utf8(&body).unwrap().contains("invalid zoom level z=31"));
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("invalid zoom level z=31")
+    );
 
     // Unknown TMS -> 404 Not Found.
     let (st, _, body) = read_resp_bytes(
@@ -269,7 +313,11 @@ async fn render_mosaic_endpoint_tile_validates_endpoint_coords_zoom_and_tms() {
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    assert!(std::str::from_utf8(&body).unwrap().contains("unknown TileMatrixSet 'NoSuchTms'"));
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("unknown TileMatrixSet 'NoSuchTms'")
+    );
 
     // Out-of-range coordinate for non-WebMercator TMS -> 404 Not Found.
     let (st, _, body) = read_resp_bytes(
@@ -292,14 +340,20 @@ async fn render_mosaic_endpoint_tile_validates_endpoint_coords_zoom_and_tms() {
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-    assert!(std::str::from_utf8(&body).unwrap().contains("out of range for TileMatrixSet 'WGS1984Quad'"));
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("out of range for TileMatrixSet 'WGS1984Quad'")
+    );
 }
 
 #[tokio::test]
 async fn render_mosaic_endpoint_tile_empty_catalog_renders_webmercator_other_tms_and_caches() {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
     engine.register_catalog("empty_cat", Arc::new(InMemoryCatalog::new(vec![])));
-    let cat_ep = MosaicEndpoint::NamedCatalog { name: "empty_cat".into() };
+    let cat_ep = MosaicEndpoint::NamedCatalog {
+        name: "empty_cat".into(),
+    };
     let pq = parse_query(None);
 
     // 1. WebMercatorQuad empty tile returns 200 PNG with ETag and geo headers.
@@ -313,16 +367,26 @@ async fn render_mosaic_endpoint_tile_empty_catalog_renders_webmercator_other_tms
         last_seg: Some("0.png"),
         if_none_match: None,
     };
-    let (st, hdrs, body) = read_resp_bytes(render_mosaic_endpoint_tile(&engine, &cat_ep, &wm_req, &pq).await).await;
+    let (st, hdrs, body) =
+        read_resp_bytes(render_mosaic_endpoint_tile(&engine, &cat_ep, &wm_req, &pq).await).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(hdrs.get(CONTENT_TYPE).unwrap(), "image/png");
     assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
-    let etag = hdrs.get(ETAG).expect("cached tile should carry ETag").to_str().unwrap().to_string();
+    let etag = hdrs
+        .get(ETAG)
+        .expect("cached tile should carry ETag")
+        .to_str()
+        .unwrap()
+        .to_string();
 
     // 2. Conditional GET with matching ETag returns 304 Not Modified from tile cache.
-    let wm_req_304 = MosaicTileReq { if_none_match: Some(&etag), ..wm_req };
+    let wm_req_304 = MosaicTileReq {
+        if_none_match: Some(&etag),
+        ..wm_req
+    };
     let (st304, _, body304) =
-        read_resp_bytes(render_mosaic_endpoint_tile(&engine, &cat_ep, &wm_req_304, &pq).await).await;
+        read_resp_bytes(render_mosaic_endpoint_tile(&engine, &cat_ep, &wm_req_304, &pq).await)
+            .await;
     assert_eq!(st304, StatusCode::NOT_MODIFIED);
     assert!(body304.is_empty());
 
@@ -362,10 +426,9 @@ async fn render_mosaic_endpoint_tile_empty_catalog_renders_webmercator_other_tms
 
     // 5. Invalid tile_size (< 64) fails validation with 400 Bad Request.
     let bad_ts_pq = parse_query(Some("tilesize=32"));
-    let (st_bad, _, _) = read_resp_bytes(
-        render_mosaic_endpoint_tile(&engine, &cat_ep, &wgs_req, &bad_ts_pq).await,
-    )
-    .await;
+    let (st_bad, _, _) =
+        read_resp_bytes(render_mosaic_endpoint_tile(&engine, &cat_ep, &wgs_req, &bad_ts_pq).await)
+            .await;
     assert_eq!(st_bad, StatusCode::BAD_REQUEST);
 }
 
@@ -373,19 +436,26 @@ async fn render_mosaic_endpoint_tile_empty_catalog_renders_webmercator_other_tms
 async fn handle_mosaic_statistics_error_paths_and_empty_catalog_geojson() {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
     engine.register_catalog("empty_cat", Arc::new(InMemoryCatalog::new(vec![])));
-    let cat_ep = MosaicEndpoint::NamedCatalog { name: "empty_cat".into() };
+    let cat_ep = MosaicEndpoint::NamedCatalog {
+        name: "empty_cat".into(),
+    };
 
     // 1. POST with both ?zones_url=... and a non-empty body is rejected with BadRequest.
     let pq_zones = parse_query(Some("zones_url=https://example.com/zones.geojson"));
     let req_both = Request::builder()
         .method(Method::POST)
         .uri("/mosaic/empty_cat/statistics?zones_url=https://example.com/zones.geojson")
-        .body(Full::new(Bytes::from_static(br#"{"type":"Polygon","coordinates":[]}"#)))
+        .body(Full::new(Bytes::from_static(
+            br#"{"type":"Polygon","coordinates":[]}"#,
+        )))
         .unwrap();
     let err = handle_mosaic_statistics(&engine, &cat_ep, &Method::POST, pq_zones, req_both)
         .await
         .unwrap_err();
-    assert!(matches!(err, TilerError::BadRequest(_)), "expected BadRequest, got {err:?}");
+    assert!(
+        matches!(err, TilerError::BadRequest(_)),
+        "expected BadRequest, got {err:?}"
+    );
 
     // 2. Missing ?url= for MosaicJson returns BadRequest.
     let req_mj = Request::builder()
@@ -402,7 +472,10 @@ async fn handle_mosaic_statistics_error_paths_and_empty_catalog_geojson() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, TilerError::BadRequest(_)), "expected BadRequest, got {err:?}");
+    assert!(
+        matches!(err, TilerError::BadRequest(_)),
+        "expected BadRequest, got {err:?}"
+    );
 
     // 3. Unknown named catalog returns NotFound.
     let req_missing = Request::builder()
@@ -412,14 +485,19 @@ async fn handle_mosaic_statistics_error_paths_and_empty_catalog_geojson() {
         .unwrap();
     let err = handle_mosaic_statistics(
         &engine,
-        &MosaicEndpoint::NamedCatalog { name: "does_not_exist".into() },
+        &MosaicEndpoint::NamedCatalog {
+            name: "does_not_exist".into(),
+        },
         &Method::GET,
         parse_query(None),
         req_missing,
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, TilerError::NotFound(_)), "expected NotFound, got {err:?}");
+    assert!(
+        matches!(err, TilerError::NotFound(_)),
+        "expected NotFound, got {err:?}"
+    );
 
     // 4. POST with malformed JSON body returns BadRequest.
     let req_bad_json = Request::builder()
@@ -436,7 +514,10 @@ async fn handle_mosaic_statistics_error_paths_and_empty_catalog_geojson() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, TilerError::BadRequest(_)), "expected BadRequest, got {err:?}");
+    assert!(
+        matches!(err, TilerError::BadRequest(_)),
+        "expected BadRequest, got {err:?}"
+    );
 
     // 5. POST with valid GeoJSON Feature on empty catalog exercises empty-polygon stats path.
     let feature = serde_json::json!({
@@ -453,18 +534,19 @@ async fn handle_mosaic_statistics_error_paths_and_empty_catalog_geojson() {
         .uri("/mosaic/empty_cat/statistics")
         .body(Full::new(Bytes::from(feature.to_string())))
         .unwrap();
-    let resp = handle_mosaic_statistics(
-        &engine,
-        &cat_ep,
-        &Method::POST,
-        parse_query(None),
-        req_poly,
-    )
-    .await
-    .expect("empty catalog polygon stats should succeed");
+    let resp =
+        handle_mosaic_statistics(&engine, &cat_ep, &Method::POST, parse_query(None), req_poly)
+            .await
+            .expect("empty catalog polygon stats should succeed");
     let (st, hdrs, body) = read_resp_bytes(resp).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(hdrs.get(CONTENT_TYPE).unwrap().to_str().unwrap().contains("json"));
+    assert!(
+        hdrs.get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("json")
+    );
     let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(val["type"], "Feature");
     assert_eq!(val["properties"]["name"], "zone-1");
@@ -492,7 +574,14 @@ async fn handle_mosaic_statistics_error_paths_and_empty_catalog_geojson() {
     .expect("empty catalog NDJSON stats should succeed");
     let (st_nd, hdrs_nd, body_nd) = read_resp_bytes(resp_nd).await;
     assert_eq!(st_nd, StatusCode::OK);
-    assert!(hdrs_nd.get(CONTENT_TYPE).unwrap().to_str().unwrap().contains("ndjson"));
+    assert!(
+        hdrs_nd
+            .get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("ndjson")
+    );
     let line: serde_json::Value =
         serde_json::from_str(std::str::from_utf8(&body_nd).unwrap().trim()).unwrap();
     assert_eq!(line["id"], "zone-1");

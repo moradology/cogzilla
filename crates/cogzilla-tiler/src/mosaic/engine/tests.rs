@@ -1,8 +1,8 @@
 use super::*;
 use cogzilla_io::{IoError, MemoryByteStore};
+use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
-use cogzilla_proj::{TileCoord, tile_bounds_3857};
 
 fn make_3band_f64_3857_cog(
     tile: TileCoord,
@@ -196,21 +196,35 @@ fn skippable_scene_error_policy_classifies_variants_consistently() {
     assert!(is_skippable_scene_error(&TilerError::Io(IoError::from(
         std::io::Error::new(std::io::ErrorKind::NotFound, "missing")
     ))));
-    assert!(is_skippable_scene_error(&TilerError::Upstream("upstream 502".into())));
-    assert!(is_skippable_scene_error(&TilerError::RequestTimeout("timed out".into())));
-    assert!(is_skippable_scene_error(&TilerError::NotFound("no overlap".into())));
+    assert!(is_skippable_scene_error(&TilerError::Upstream(
+        "upstream 502".into()
+    )));
+    assert!(is_skippable_scene_error(&TilerError::RequestTimeout(
+        "timed out".into()
+    )));
+    assert!(is_skippable_scene_error(&TilerError::NotFound(
+        "no overlap".into()
+    )));
     assert!(is_skippable_scene_error(&TilerError::Shared(Arc::new(
         TilerError::Upstream("shared 502".into())
     ))));
 
     // Non-skippable fatal or client/request errors:
-    assert!(!is_skippable_scene_error(&TilerError::Io(IoError::Forbidden("ssrf".into()))));
+    assert!(!is_skippable_scene_error(&TilerError::Io(
+        IoError::Forbidden("ssrf".into())
+    )));
     assert!(!is_skippable_scene_error(&TilerError::Shared(Arc::new(
         TilerError::Io(IoError::Forbidden("ssrf".into()))
     ))));
-    assert!(!is_skippable_scene_error(&TilerError::BadRequest("band out of range".into())));
-    assert!(!is_skippable_scene_error(&TilerError::LimitExceeded("budget".into())));
-    assert!(!is_skippable_scene_error(&TilerError::NotImplemented("unsupported".into())));
+    assert!(!is_skippable_scene_error(&TilerError::BadRequest(
+        "band out of range".into()
+    )));
+    assert!(!is_skippable_scene_error(&TilerError::LimitExceeded(
+        "budget".into()
+    )));
+    assert!(!is_skippable_scene_error(&TilerError::NotImplemented(
+        "unsupported".into()
+    )));
 }
 
 #[test]
@@ -222,24 +236,41 @@ fn composite_float_first_masks_only_when_all_bands_are_nan() {
     // px 3: all bands NaN in both scenes -> remains NaN / unfilled
     let bands = 3usize;
     let n_px = 4usize;
-    let encode_f32 = |vals: &[f32]| -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    };
+    let encode_f32 =
+        |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let scene1 = encode_f32(&[
         // band 0
-        f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
         // band 1
-        10.0, 20.0, f32::NAN, f32::NAN,
+        10.0,
+        20.0,
+        f32::NAN,
+        f32::NAN,
         // band 2
-        30.0, f32::NAN, f32::NAN, f32::NAN,
+        30.0,
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
     ]);
     let scene2 = encode_f32(&[
         // band 0
-        100.0, 101.0, 102.0, f32::NAN,
+        100.0,
+        101.0,
+        102.0,
+        f32::NAN,
         // band 1
-        200.0, 201.0, 202.0, f32::NAN,
+        200.0,
+        201.0,
+        202.0,
+        f32::NAN,
         // band 2
-        300.0, 301.0, 302.0, f32::NAN,
+        300.0,
+        301.0,
+        302.0,
+        f32::NAN,
     ]);
 
     let mut canvas = vec![f32::NAN; bands * n_px];
@@ -415,9 +446,14 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
             has_expr: false,
             has_algorithm: false,
             look: crate::mosaic::render_ops::MosaicLook {
-                colormap: ColormapName::Grayscale, colormap_explicit: false, custom_colormap_json: None,
-                colormap_type_linear: false, rescale: &[], color_formula: None,
-                resample: ResampleMode::Nearest, reproject: ResampleMode::Nearest,
+                colormap: ColormapName::Grayscale,
+                colormap_explicit: false,
+                custom_colormap_json: None,
+                colormap_type_linear: false,
+                rescale: &[],
+                color_formula: None,
+                resample: ResampleMode::Nearest,
+                reproject: ResampleMode::Nearest,
             },
             quality_expr: None,
         };
@@ -429,17 +465,10 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
             format: OutputFormat::Npy,
             unscale: false,
         };
-        let mosaic_npy = render_mosaic_scenes_styled(
-            &ctx,
-            &scenes,
-            treq,
-            &opts,
-            false,
-            true,
-            &mut failed,
-        )
-        .await
-        .unwrap();
+        let mosaic_npy =
+            render_mosaic_scenes_styled(&ctx, &scenes, treq, &opts, false, true, &mut failed)
+                .await
+                .unwrap();
         let mosaic_vals = decode_npy_f32_planes(&mosaic_npy);
         let mosaic_valid = mosaic_vals[3 * n_px..4 * n_px]
             .iter()

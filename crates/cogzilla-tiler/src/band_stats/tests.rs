@@ -92,7 +92,8 @@ fn compute_f32_band_stats_categorical_and_custom_edges() {
         categorical: true,
         ..StatsOptions::default()
     };
-    let cat = compute_f32_band_stats_with_gpu(None, &[1.0, 2.0, 2.0, 3.0, f32::NAN], "lc", &cat_opts);
+    let cat =
+        compute_f32_band_stats_with_gpu(None, &[1.0, 2.0, 2.0, 3.0, f32::NAN], "lc", &cat_opts);
     assert_eq!(cat["valid_pixels"], 4);
     assert_eq!(cat["masked_pixels"], 1);
     assert_eq!(cat["majority"], 2.0);
@@ -102,9 +103,13 @@ fn compute_f32_band_stats_categorical_and_custom_edges() {
         histogram_edges: Some(vec![0.0, 10.0, 20.0, 30.0]),
         ..StatsOptions::default()
     };
-    let edged = compute_f32_band_stats_with_gpu(None, &[5.0, 15.0, 15.0, 25.0], "edged", &edge_opts);
+    let edged =
+        compute_f32_band_stats_with_gpu(None, &[5.0, 15.0, 15.0, 25.0], "edged", &edge_opts);
     assert_eq!(edged["histogram"][0], serde_json::json!([1, 2, 1]));
-    assert_eq!(edged["histogram"][1], serde_json::json!([0.0, 10.0, 20.0, 30.0]));
+    assert_eq!(
+        edged["histogram"][1],
+        serde_json::json!([0.0, 10.0, 20.0, 30.0])
+    );
 }
 
 #[test]
@@ -134,7 +139,8 @@ fn gpu_band_stats_to_json_covers_empty_constant_values_and_prebinned_paths() {
         hist_counts: vec![0, 0, 0, 0],
         hist_edges: vec![0.0, 0.25, 0.5, 0.75, 1.0],
     };
-    let empty_json = gpu_band_stats_to_json(&empty_gs, 10, "zero", &opts, HistDtype::Float32, None).unwrap();
+    let empty_json =
+        gpu_band_stats_to_json(&empty_gs, 10, "zero", &opts, HistDtype::Float32, None).unwrap();
     assert_eq!(empty_json["valid_pixels"], 0);
     assert_eq!(empty_json["masked_pixels"], 10);
     assert!(empty_json["min"].is_null());
@@ -160,11 +166,15 @@ fn gpu_band_stats_to_json_covers_empty_constant_values_and_prebinned_paths() {
         hist_edges: vec![10.0, 15.0, 20.0, 25.0, 30.0],
     };
     let raw_vals = [10.0f32, 30.0, f32::NAN];
-    let with_vals = gpu_band_stats_to_json(&gs, 3, "vals", &opts, HistDtype::Float32, Some(&raw_vals)).unwrap();
+    let with_vals =
+        gpu_band_stats_to_json(&gs, 3, "vals", &opts, HistDtype::Float32, Some(&raw_vals)).unwrap();
     assert_eq!(with_vals["valid_pixels"], 2);
     assert_eq!(with_vals["masked_pixels"], 1);
     assert_eq!(with_vals["valid_percent"], 66.67);
-    assert_eq!(with_vals["percentile_25"], compute_f32_band_stats(&raw_vals, "vals", &opts)["percentile_25"]);
+    assert_eq!(
+        with_vals["percentile_25"],
+        compute_f32_band_stats(&raw_vals, "vals", &opts)["percentile_25"]
+    );
 
     assert_eq!(with_vals["histogram"][0], serde_json::json!([1, 0, 0, 1]));
 
@@ -187,7 +197,8 @@ fn gpu_band_stats_to_json_covers_empty_constant_values_and_prebinned_paths() {
         hist_counts: vec![0, 0, 0, 0],
         hist_edges: vec![41.5, 41.75, 42.0, 42.25, 42.5],
     };
-    let const_json = gpu_band_stats_to_json(&const_gs, 5, "const", &opts, HistDtype::Float64, None).unwrap();
+    let const_json =
+        gpu_band_stats_to_json(&const_gs, 5, "const", &opts, HistDtype::Float64, None).unwrap();
     let counts: Vec<u64> = const_json["histogram"][0]
         .as_array()
         .unwrap()
@@ -200,11 +211,25 @@ fn gpu_band_stats_to_json_covers_empty_constant_values_and_prebinned_paths() {
     // A fused readback cannot recover exact ranks without the sample plane.
     assert!(gpu_band_stats_to_json(&gs, 3, "vals", &opts, HistDtype::Float32, None).is_none());
     let values = [0.0, 0.25, 1024.0, 1024.0];
-    let binned = ReducedBandStats { min: Some(0.0), max: Some(1024.0), valid_pixels: 4,
-        median: Some(0.75), majority: Some(0.5), unique_bins: 2, ..gs };
-    let exact = gpu_band_stats_to_json(&binned, 4, "b1", &opts, HistDtype::Float32, Some(&values)).unwrap();
-    assert_eq!((&exact["median"], &exact["majority"], &exact["unique"]), (&serde_json::json!(0.25), &serde_json::json!(1024.0), &serde_json::json!(3)));
-
+    let binned = ReducedBandStats {
+        min: Some(0.0),
+        max: Some(1024.0),
+        valid_pixels: 4,
+        median: Some(0.75),
+        majority: Some(0.5),
+        unique_bins: 2,
+        ..gs
+    };
+    let exact =
+        gpu_band_stats_to_json(&binned, 4, "b1", &opts, HistDtype::Float32, Some(&values)).unwrap();
+    assert_eq!(
+        (&exact["median"], &exact["majority"], &exact["unique"]),
+        (
+            &serde_json::json!(0.25),
+            &serde_json::json!(1024.0),
+            &serde_json::json!(3)
+        )
+    );
 }
 
 #[test]

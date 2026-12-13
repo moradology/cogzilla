@@ -34,7 +34,10 @@ async fn format_statistics_response_handles_geojson_ndjson_geometry_and_x_assets
         }]
     });
 
-    let assets = vec!["s3://bucket/a.tif".to_string(), "s3://bucket/b.tif".to_string()];
+    let assets = vec![
+        "s3://bucket/a.tif".to_string(),
+        "s3://bucket/b.tif".to_string(),
+    ];
     let resp = format_statistics_response(fc.clone(), false, false, Some(&assets));
     assert_eq!(resp.headers()[CONTENT_TYPE], "application/geo+json");
     assert_eq!(resp.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], "*");
@@ -80,7 +83,10 @@ async fn dispatch_geojson_stats_single_feature_and_invalid_json() {
         true,
         Arc::new(|_mask, bbox| async move {
             assert_eq!(bbox, [0.0, 0.0, 1.0, 1.0]);
-            Ok((json!({"b1": {"min": 1.0, "max": 5.0}}), vec!["s3://b/one.tif".into()]))
+            Ok((
+                json!({"b1": {"min": 1.0, "max": 5.0}}),
+                vec!["s3://b/one.tif".into()],
+            ))
         }),
     )
     .await
@@ -151,7 +157,10 @@ async fn dispatch_geojson_stats_feature_collection_ndjson_and_error_propagation(
 #[test]
 fn reexported_ndjson_and_zones_url_guards_work() {
     assert!(wants_ndjson(Some("application/x-ndjson"), None));
-    assert!(wants_ndjson(Some("text/plain, application/ndjson; charset=utf-8"), None));
+    assert!(wants_ndjson(
+        Some("text/plain, application/ndjson; charset=utf-8"),
+        None
+    ));
     assert!(wants_ndjson(None, Some("NDJSON")));
     assert!(!wants_ndjson(Some("application/geo+json"), Some("geojson")));
 

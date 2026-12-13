@@ -53,17 +53,30 @@ impl MidLeaseBarrierServer {
         let armed = Arc::new(Mutex::new(false));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let (data_c, armed_c, entered_c, release_c) =
-            (Arc::clone(&data), Arc::clone(&armed), Arc::clone(&entered), Arc::clone(&release));
+        let (data_c, armed_c, entered_c, release_c) = (
+            Arc::clone(&data),
+            Arc::clone(&armed),
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        );
 
         let server = MockHttpServer::spawn_async(move |req| {
-            let (d, arm, ent, rel) =
-                (Arc::clone(&data_c), Arc::clone(&armed_c), Arc::clone(&entered_c), Arc::clone(&release_c));
+            let (d, arm, ent, rel) = (
+                Arc::clone(&data_c),
+                Arc::clone(&armed_c),
+                Arc::clone(&entered_c),
+                Arc::clone(&release_c),
+            );
             async move {
                 if req.header("range").is_some() {
                     let should_pause = {
                         let mut g = arm.lock().await;
-                        if *g { *g = false; true } else { false }
+                        if *g {
+                            *g = false;
+                            true
+                        } else {
+                            false
+                        }
                     };
                     if should_pause {
                         ent.notify_one();

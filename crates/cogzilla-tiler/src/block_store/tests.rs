@@ -26,7 +26,9 @@ fn make_u8_cog(
     if let Some(nd) = nodata {
         b = b.nodata_str(nd);
     }
-    Bytes::from(b.build_raw(bands, GeoTiffSample::U8, layout, |buf| buf.extend_from_slice(pixels)))
+    Bytes::from(b.build_raw(bands, GeoTiffSample::U8, layout, |buf| {
+        buf.extend_from_slice(pixels)
+    }))
 }
 
 fn valid_rpc() -> cogzilla_tiff::RpcCoeffs {
@@ -82,12 +84,28 @@ async fn memory_store_defaults_and_arc_forwarding() {
 
     #[cfg(feature = "native-io")]
     {
-        assert!(store.try_open_native_source("mem://any.tif").unwrap().is_none());
-        assert!(arc_store.try_open_native_source("mem://any.tif").unwrap().is_none());
+        assert!(
+            store
+                .try_open_native_source("mem://any.tif")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            arc_store
+                .try_open_native_source("mem://any.tif")
+                .unwrap()
+                .is_none()
+        );
     }
 
-    store.ensure_uris_fresh(&["mem://a.tif".into()]).await.unwrap();
-    arc_store.ensure_uris_fresh(&["mem://a.tif".into()]).await.unwrap();
+    store
+        .ensure_uris_fresh(&["mem://a.tif".into()])
+        .await
+        .unwrap();
+    arc_store
+        .ensure_uris_fresh(&["mem://a.tif".into()])
+        .await
+        .unwrap();
 
     let err = store
         .post_json_capped("https://example.invalid/search", "{}", 1024)
@@ -284,7 +302,16 @@ async fn sample_coarse_blocks_handles_chunky_planar_and_empty_bands() {
 #[tokio::test]
 async fn with_nodata_and_with_rpc_reuse_or_clone_views_correctly() {
     let store = MemoryByteStore::new();
-    let tif_no_nd = make_u8_cog(16, 16, 1, GeoTiffLayout::Chunky, &[], None, Some(16), &vec![1u8; 256]);
+    let tif_no_nd = make_u8_cog(
+        16,
+        16,
+        1,
+        GeoTiffLayout::Chunky,
+        &[],
+        None,
+        Some(16),
+        &vec![1u8; 256],
+    );
     let tif_with_nd = make_u8_cog(
         16,
         16,
@@ -314,11 +341,20 @@ async fn with_nodata_and_with_rpc_reuse_or_clone_views_correctly() {
     let cog_alpha = store.open_cog("mem://alpha_nd.tif", 303).await.unwrap();
 
     // None or NaN on a file without nodata returns the same Arc.
-    assert!(Arc::ptr_eq(&cog_no_nd, &store.with_nodata(&cog_no_nd, None)));
-    assert!(Arc::ptr_eq(&cog_no_nd, &store.with_nodata(&cog_no_nd, Some(f64::NAN))));
+    assert!(Arc::ptr_eq(
+        &cog_no_nd,
+        &store.with_nodata(&cog_no_nd, None)
+    ));
+    assert!(Arc::ptr_eq(
+        &cog_no_nd,
+        &store.with_nodata(&cog_no_nd, Some(f64::NAN))
+    ));
 
     // Matching finite nodata returns the same Arc.
-    assert!(Arc::ptr_eq(&cog_with_nd, &store.with_nodata(&cog_with_nd, Some(0.0))));
+    assert!(Arc::ptr_eq(
+        &cog_with_nd,
+        &store.with_nodata(&cog_with_nd, Some(0.0))
+    ));
 
     // Different nodata on unmasked COG allocates a new view with sparse_fill set to prior fill.
     let view = store.with_nodata(&cog_with_nd, Some(255.0));
@@ -337,7 +373,10 @@ async fn with_nodata_and_with_rpc_reuse_or_clone_views_correctly() {
     // Invalid RPC returns the same Arc unchanged.
     let mut bad_rpc = valid_rpc();
     bad_rpc.line_scale = 0.0;
-    assert!(Arc::ptr_eq(&cog_no_nd, &store.with_rpc(&cog_no_nd, bad_rpc)));
+    assert!(Arc::ptr_eq(
+        &cog_no_nd,
+        &store.with_rpc(&cog_no_nd, bad_rpc)
+    ));
 
     // Valid RPC attaches and allocates a new id; re-attaching identical RPC reuses the Arc.
     let rpc = valid_rpc();

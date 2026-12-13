@@ -121,7 +121,9 @@ fn io_error_all_variants_and_nested_shared_unwrap() {
         assert!(nested_limit.is_instance_of::<LimitError>(py));
 
         // InvalidZone -> BadRequestError
-        let bad_zone = io_err(EngineIoError::InvalidZone("empty zone geometry".to_string()));
+        let bad_zone = io_err(EngineIoError::InvalidZone(
+            "empty zone geometry".to_string(),
+        ));
         assert!(bad_zone.is_instance_of::<BadRequestError>(py));
         assert!(bad_zone.is_instance_of::<CogzillaError>(py));
 
@@ -353,7 +355,7 @@ fn zarr_error_all_variants_mapping() {
 
 #[test]
 fn tiler_error_kind_aligns_with_python_exception_mapping() {
-    use cogzilla_tiler::{ErrorKind, CrsError};
+    use cogzilla_tiler::{CrsError, ErrorKind};
 
     Python::initialize();
     Python::attach(|py| {
@@ -386,13 +388,18 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
             ),
             (
                 "Proj::InvalidCrsString",
-                TilerError::Proj(CrsError::Invalid { input: "EPSG:abc".into(), reason: "bad".into() }),
+                TilerError::Proj(CrsError::Invalid {
+                    input: "EPSG:abc".into(),
+                    reason: "bad".into(),
+                }),
                 ErrorKind::InvalidInput,
                 is_bad_req,
             ),
             (
                 "Proj::UnsupportedCrs",
-                TilerError::Proj(CrsError::Unsupported { reason: "unsupported".into() }),
+                TilerError::Proj(CrsError::Unsupported {
+                    reason: "unsupported".into(),
+                }),
                 ErrorKind::Unsupported,
                 is_bad_req,
             ),
@@ -528,7 +535,10 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
                 py_err.is_instance_of::<CogzillaError>(py),
                 "{label}: must inherit from CogzillaError"
             );
-            assert!(check(py, &py_err), "{label}: unexpected Python exception type: {py_err}");
+            assert!(
+                check(py, &py_err),
+                "{label}: unexpected Python exception type: {py_err}"
+            );
         }
     });
 }

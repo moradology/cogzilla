@@ -126,8 +126,7 @@ fn burn_zone_iter_streaming_and_antimeridian() {
             max_bytes: None,
         },
     )
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!();
     };
     assert_eq!(classes, 2);
@@ -145,10 +144,24 @@ fn burn_zone_iter_streaming_and_antimeridian() {
 fn geographic_point_and_line_burn_on_the_next_longitude_turn() {
     let geo = CrsModel::WGS84;
     let grid = Affine2D::from_gdal([180.0, 1.0, 0.0, 1.0, 0.0, -1.0]);
-    for geom in [ZoneGeometry::Point([-179.5, 0.5]),
-        ZoneGeometry::LineString(vec![[-179.75, 0.5], [-179.25, 0.5]])] {
-        let labels = burn_zones_to_grid(&geo, grid, 1, 1, &[feat(geom, vec![])], &geo,
-            BurnMode::Constant { fill_value: 7, background: 0, all_touched: true }).unwrap();
+    for geom in [
+        ZoneGeometry::Point([-179.5, 0.5]),
+        ZoneGeometry::LineString(vec![[-179.75, 0.5], [-179.25, 0.5]]),
+    ] {
+        let labels = burn_zones_to_grid(
+            &geo,
+            grid,
+            1,
+            1,
+            &[feat(geom, vec![])],
+            &geo,
+            BurnMode::Constant {
+                fill_value: 7,
+                background: 0,
+                all_touched: true,
+            },
+        )
+        .unwrap();
         assert_eq!(unwrap_i32(labels), [7]);
     }
 }
@@ -208,7 +221,10 @@ fn south_up_affine_rasterization() {
         f: 0.0,
     };
     // Polygon [0..2] x [0..1] must land on row 0 (cols 0..2), NOT row 3.
-    let f = feat(ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 2.0, 1.0)]), vec![]);
+    let f = feat(
+        ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 2.0, 1.0)]),
+        vec![],
+    );
     let data = unwrap_i32(
         burn_zones_to_grid(
             &crs,
@@ -248,7 +264,10 @@ fn rotated_affine_rasterization() {
         f: 0.0,
     };
     // World [0..1] x [0..3] => pixel py in [0..1], px in [0..3] => row 0, cols 0..3.
-    let f = feat(ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 1.0, 3.0)]), vec![]);
+    let f = feat(
+        ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 1.0, 3.0)]),
+        vec![],
+    );
     let data = unwrap_i32(
         burn_zones_to_grid(
             &crs,

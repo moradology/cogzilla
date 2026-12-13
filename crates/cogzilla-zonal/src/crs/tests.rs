@@ -10,8 +10,16 @@ fn web_mercator_xy(lon: f64, lat: f64) -> (f64, f64) {
 
 #[test]
 fn extract_geojson_crs_legacy_forms() {
-    assert!(extract_geojson_crs(&json!({"type": "Point"})).unwrap().is_none());
-    assert!(extract_geojson_crs(&json!({"type": "Point", "crs": null})).unwrap().is_none());
+    assert!(
+        extract_geojson_crs(&json!({"type": "Point"}))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        extract_geojson_crs(&json!({"type": "Point", "crs": null}))
+            .unwrap()
+            .is_none()
+    );
     assert!(
         extract_geojson_crs(&json!({
             "type": "Feature",
@@ -88,8 +96,7 @@ fn from_geojson_in_crs_explicit_crs_overrides_embedded_crs() {
         "coordinates": [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]]
     });
     let (mask, bbox) =
-        PolygonMask::from_geojson_in_crs(&poly, Some(&cogzilla_proj::CrsModel::WGS84))
-            .unwrap();
+        PolygonMask::from_geojson_in_crs(&poly, Some(&cogzilla_proj::CrsModel::WGS84)).unwrap();
     assert!(!mask.coord_crs_projected);
     assert_eq!(bbox, [0.0, 0.0, 10.0, 10.0]);
 }
@@ -148,13 +155,18 @@ fn extract_geojson_crs_missing_epsg_code_returns_bad_request() {
 
 #[test]
 fn bbox_in_crs_projects_wgs84_polygon_to_web_mercator() {
-    let (mask, _) = PolygonMask::from_geojson_in_crs(&json!({
-        "type": "Polygon",
-        "coordinates": [[[0.0, 0.0], [10.0, 0.0], [10.0, 45.0], [0.0, 45.0], [0.0, 0.0]]]
-    }), None)
+    let (mask, _) = PolygonMask::from_geojson_in_crs(
+        &json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [10.0, 0.0], [10.0, 45.0], [0.0, 45.0], [0.0, 0.0]]]
+        }),
+        None,
+    )
     .unwrap();
     let merc = cogzilla_proj::CrsModel::from_epsg(3857).unwrap();
-    let proj_bbox = mask.bbox_in_crs(&merc).expect("non-degenerate projected bbox");
+    let proj_bbox = mask
+        .bbox_in_crs(&merc)
+        .expect("non-degenerate projected bbox");
     let (x0, y0) = web_mercator_xy(0.0, 0.0);
     let (x1, y1) = web_mercator_xy(10.0, 45.0);
     assert!((proj_bbox[0] - x0).abs() < 1e-4);
@@ -165,10 +177,13 @@ fn bbox_in_crs_projects_wgs84_polygon_to_web_mercator() {
 
 #[test]
 fn bbox_in_crs_returns_none_for_single_point() {
-    let (mask, _) = PolygonMask::from_geojson_in_crs(&json!({
-        "type": "Point",
-        "coordinates": [5.0, 10.0]
-    }), None)
+    let (mask, _) = PolygonMask::from_geojson_in_crs(
+        &json!({
+            "type": "Point",
+            "coordinates": [5.0, 10.0]
+        }),
+        None,
+    )
     .unwrap();
     let merc = cogzilla_proj::CrsModel::from_epsg(3857).unwrap();
     assert!(mask.bbox_in_crs(&merc).is_none());
@@ -181,11 +196,9 @@ fn from_zone_geometry_non_finite_coord_returns_bad_request() {
             .unwrap_err();
     assert!(matches!(err_nan, ZonalError::InvalidInput(ref m) if m.contains("finite")));
 
-    let err_inf = PolygonMask::from_zone_geometry_in_crs(
-        &ZoneGeometry::Point([0.0, f64::INFINITY]),
-        None,
-    )
-    .unwrap_err();
+    let err_inf =
+        PolygonMask::from_zone_geometry_in_crs(&ZoneGeometry::Point([0.0, f64::INFINITY]), None)
+            .unwrap_err();
     assert!(matches!(err_inf, ZonalError::InvalidInput(ref m) if m.contains("finite")));
 }
 
@@ -194,13 +207,7 @@ fn from_zone_geometry_reprojects_projected_polygon() {
     let merc = cogzilla_proj::CrsModel::from_epsg(3857).unwrap();
     let (x0, y0) = web_mercator_xy(0.0, 0.0);
     let (x1, y1) = web_mercator_xy(10.0, 45.0);
-    let geom = ZoneGeometry::Polygon(vec![vec![
-        [x0, y0],
-        [x1, y0],
-        [x1, y1],
-        [x0, y1],
-        [x0, y0],
-    ]]);
+    let geom = ZoneGeometry::Polygon(vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]]);
     let (mask, bbox) = PolygonMask::from_zone_geometry_in_crs(&geom, Some(&merc)).unwrap();
     assert!(mask.coord_crs_projected);
     assert!((mask.raw_bbox[2] - x1).abs() < 1e-6);
@@ -254,7 +261,14 @@ fn matching_utm_grid_preserves_straight_pixel_edges() {
     let grid = GridDesc {
         width: 32,
         height: 32,
-        pixel_to_crs: Affine2D { a: 30., b: 0., c: 500_000., d: 0., e: -30., f: 4_200_690. },
+        pixel_to_crs: Affine2D {
+            a: 30.,
+            b: 0.,
+            c: 500_000.,
+            d: 0.,
+            e: -30.,
+            f: 4_200_690.,
+        },
         gcp_poly: None,
     };
     for (mask, _) in [

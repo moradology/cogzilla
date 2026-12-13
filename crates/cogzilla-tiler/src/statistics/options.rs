@@ -1,13 +1,13 @@
 //! Statistics option resolution and expression/algorithm compilation.
 
-use cogzilla_kernel::{ResampleMode};
 use crate::ExprProgram;
+use cogzilla_kernel::ResampleMode;
 use cogzilla_raster::SampleType;
 
 use crate::algorithm_math;
+use crate::algorithm_math::{compile_expr_or_preset, expression_parts};
 use crate::band_stats::StatsOptions;
 use crate::error::TilerError;
-use crate::algorithm_math::{compile_expr_or_preset, expression_parts};
 use crate::style::resolve::band_math_output_type;
 
 /// Borrowed inputs needed for [`compile_stats_parts`] and [`build_stats_options_with_bands`].
@@ -34,8 +34,10 @@ pub struct StatsInputs<'a> {
 }
 
 /// Compiled expression parts and optional histogram dtype for statistics evaluation.
-pub type CompiledStatsParts =
-    (Vec<(String, ExprProgram)>, Option<cogzilla_zonal::histogram::HistDtype>);
+pub type CompiledStatsParts = (
+    Vec<(String, ExprProgram)>,
+    Option<cogzilla_zonal::histogram::HistDtype>,
+);
 
 pub fn compile_stats_parts(
     q: &StatsInputs<'_>,
@@ -49,9 +51,7 @@ pub fn compile_stats_parts(
     }
     let typed = band_math_output_type(q.band_math_type, q.unscale, &parts, read);
     let composed = match q.algorithm {
-        Some(alg) => {
-            algorithm_math::over_results(alg, typed, q.cast_dtype, q.threshold, &parts)?
-        }
+        Some(alg) => algorithm_math::over_results(alg, typed, q.cast_dtype, q.threshold, &parts)?,
         None => None,
     };
     let (parts, max_ops, hist) = match composed {

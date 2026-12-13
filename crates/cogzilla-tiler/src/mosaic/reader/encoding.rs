@@ -201,10 +201,13 @@ fn encode_mosaic_planes_inner(
         #[cfg(not(target_arch = "wasm32"))]
         ValidatedProduct::GeoTiff(gt_opts) => {
             let epsg = geobox_geotiff_epsg(geobox)?;
-            let nodata_str = band_meta
-                .first()
-                .and_then(|m| m.nodata)
-                .map(|nd| if nd.is_nan() { "nan".to_string() } else { nd.to_string() });
+            let nodata_str = band_meta.first().and_then(|m| m.nodata).map(|nd| {
+                if nd.is_nan() {
+                    "nan".to_string()
+                } else {
+                    nd.to_string()
+                }
+            });
             let data_bands = u16::try_from(raw_planes.len()).map_err(|_| {
                 TilerError::BadRequest(format!("too many bands for GeoTIFF: {}", raw_planes.len()))
             })?;
@@ -217,7 +220,13 @@ fn encode_mosaic_planes_inner(
                     ))
                 })?;
             let extra: Vec<u16> = (1..total_bands)
-                .map(|b| if plan.return_mask && b + 1 == total_bands { 2 } else { 0 })
+                .map(|b| {
+                    if plan.return_mask && b + 1 == total_bands {
+                        2
+                    } else {
+                        0
+                    }
+                })
                 .collect();
             let a = geobox.affine;
             let affine = [a.a, a.b, a.c, a.d, a.e, a.f];
@@ -323,9 +332,15 @@ fn encode_mosaic_planes_inner(
     let mut rgba = vec![0u8; n * 4];
     let mut apply_rgba_color_formula = false;
     match &plan.style {
-        RenderStyle::SingleBand { rescale, colormap, .. }
-        | RenderStyle::ExprVm { rescale, colormap, .. }
-        | RenderStyle::Spectral { rescale, colormap, .. } => {
+        RenderStyle::SingleBand {
+            rescale, colormap, ..
+        }
+        | RenderStyle::ExprVm {
+            rescale, colormap, ..
+        }
+        | RenderStyle::Spectral {
+            rescale, colormap, ..
+        } => {
             let plane = if matches!(plan.style, RenderStyle::Spectral { .. }) {
                 raw_planes[0]
             } else {
@@ -374,17 +389,41 @@ fn encode_mosaic_planes_inner(
                     }
                     let (vr, vg, vb) = (p0[i], p1[i], p2[i]);
                     let dst = &mut rgba[i * 4..i * 4 + 4];
-                    dst[0] = if vr.is_finite() { ((vr - r0) * ir).clamp(0.0, 255.0) as u8 } else { 0 };
-                    dst[1] = if vg.is_finite() { ((vg - g0) * ig).clamp(0.0, 255.0) as u8 } else { 0 };
-                    dst[2] = if vb.is_finite() { ((vb - b0) * ib).clamp(0.0, 255.0) as u8 } else { 0 };
+                    dst[0] = if vr.is_finite() {
+                        ((vr - r0) * ir).clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    };
+                    dst[1] = if vg.is_finite() {
+                        ((vg - g0) * ig).clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    };
+                    dst[2] = if vb.is_finite() {
+                        ((vb - b0) * ib).clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    };
                     dst[3] = a;
                 }
             } else {
                 for (i, dst) in rgba.chunks_exact_mut(4).take(n).enumerate() {
                     let (vr, vg, vb) = (p0[i], p1[i], p2[i]);
-                    dst[0] = if vr.is_finite() { ((vr - r0) * ir).clamp(0.0, 255.0) as u8 } else { 0 };
-                    dst[1] = if vg.is_finite() { ((vg - g0) * ig).clamp(0.0, 255.0) as u8 } else { 0 };
-                    dst[2] = if vb.is_finite() { ((vb - b0) * ib).clamp(0.0, 255.0) as u8 } else { 0 };
+                    dst[0] = if vr.is_finite() {
+                        ((vr - r0) * ir).clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    };
+                    dst[1] = if vg.is_finite() {
+                        ((vg - g0) * ig).clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    };
+                    dst[2] = if vb.is_finite() {
+                        ((vb - b0) * ib).clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    };
                     dst[3] = 255;
                 }
             }
@@ -460,7 +499,10 @@ fn encode_mosaic_planes_inner(
     }
 
     if apply_rgba_color_formula && let Some(cf) = plan.color_formula.as_ref() {
-        cf.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+        cf.apply_rgba(
+            rgba.as_chunks_mut::<4>().0,
+            cogzilla_kernel::color_formula::Transparent::Skip,
+        );
     }
 
     let (bytes, content_type) =

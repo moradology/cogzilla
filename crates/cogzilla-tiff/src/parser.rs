@@ -103,7 +103,11 @@ impl HeaderBytes {
     /// resident IFDs, plus the next IFD), so a typical COG completes in one or two rounds.
     /// Never returns [`TiffError::NeedMoreBytes`] / [`TiffError::NeedRange`].
     pub fn parse(&self) -> Result<HeaderParse, TiffError> {
-        match self.buf.parse(&ch::ParseLimits::default()).map_err(tiff_error)? {
+        match self
+            .buf
+            .parse(&ch::ParseLimits::default())
+            .map_err(tiff_error)?
+        {
             ch::Parse::Complete(index) => Ok(HeaderParse::Complete(Box::new(cog_index(index)?))),
             ch::Parse::Incomplete(ranges) => Ok(HeaderParse::Incomplete(
                 ranges

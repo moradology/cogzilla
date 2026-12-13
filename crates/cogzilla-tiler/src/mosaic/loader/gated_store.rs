@@ -34,7 +34,11 @@ pub(crate) struct GatedStore {
 }
 
 impl GatedStore {
-    pub(crate) fn new(inner: MemoryByteStore, gate_mode: GateMode, signal_uri: Option<&str>) -> Self {
+    pub(crate) fn new(
+        inner: MemoryByteStore,
+        gate_mode: GateMode,
+        signal_uri: Option<&str>,
+    ) -> Self {
         let released = matches!(gate_mode, GateMode::Disabled);
         Self {
             inner,

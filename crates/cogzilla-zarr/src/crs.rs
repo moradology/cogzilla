@@ -24,7 +24,8 @@ use cogzilla_proj::wkt::{
     resolve_cf_datum,
 };
 use cogzilla_proj::{
-    CrsModel, DatumBridge, Ellipsoid, LinearUnit, Projection, ProjectionMethod, ProjectionSpec, SweepAxis,
+    CrsModel, DatumBridge, Ellipsoid, LinearUnit, Projection, ProjectionMethod, ProjectionSpec,
+    SweepAxis,
 };
 use serde_json::Value;
 
@@ -209,7 +210,9 @@ fn finalize_epsg_crs(
     {
         None
     } else if let Projection::Geostationary(geos) = crs.model.projection() {
-        let gm_units = gm_attrs.and_then(|a| a.get("units")).and_then(Value::as_str);
+        let gm_units = gm_attrs
+            .and_then(|a| a.get("units"))
+            .and_then(Value::as_str);
         resolve_geostationary_linear_unit(
             &crs.description,
             geos.height_m(),
@@ -218,7 +221,9 @@ fn finalize_epsg_crs(
             gm_units,
         )?
     } else {
-        let gm_units = gm_attrs.and_then(|a| a.get("units")).and_then(Value::as_str);
+        let gm_units = gm_attrs
+            .and_then(|a| a.get("units"))
+            .and_then(Value::as_str);
         resolve_projected_linear_unit(&crs.description, x_units, y_units, gm_units)?
     };
 
@@ -287,15 +292,14 @@ fn crs_from_cf_grid_mapping(
         .and_then(Value::as_str);
     declaration.has_numeric_ellipsoid = has_numeric_ellipsoid;
     declaration.towgs84 = towgs84_vals.as_deref();
-    let helmert = match resolve_cf_datum(ellip, declaration).map_err(|e| {
-        ZarrError::UnsupportedCrs {
+    let helmert =
+        match resolve_cf_datum(ellip, declaration).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("CF:{name}"),
             detail: e.to_string(),
-        }
-    })? {
-        DatumBridge::Helmert(h) => Some(h),
-        _ => None,
-    };
+        })? {
+            DatumBridge::Helmert(h) => Some(h),
+            _ => None,
+        };
 
     let false_easting = attr_f64(attrs, "false_easting").unwrap_or(0.0);
     let false_northing = attr_f64(attrs, "false_northing").unwrap_or(0.0);
@@ -436,10 +440,9 @@ fn crs_from_cf_grid_mapping(
             let sweep = parse_cf_geostationary_sweep(attrs, name)?.unwrap_or(SweepAxis::Y);
 
             let gm_units = attrs.get("units").and_then(Value::as_str);
-            metres_per_unit = resolve_geostationary_linear_unit(
-                name, height_m, x_units, y_units, gm_units,
-            )?
-            .unwrap_or(1.0);
+            metres_per_unit =
+                resolve_geostationary_linear_unit(name, height_m, x_units, y_units, gm_units)?
+                    .unwrap_or(1.0);
 
             ProjectionMethod::Geostationary {
                 height_m,
@@ -463,7 +466,10 @@ fn crs_from_cf_grid_mapping(
                 alpha_deg,
                 gamma_deg: attr_f64(attrs, "rectified_grid_angle").unwrap_or(alpha_deg),
                 k0: attr_f64(attrs, "scale_factor_at_projection_origin").unwrap_or(1.0),
-                no_uoff: attrs.get("no_uoff").and_then(Value::as_bool).unwrap_or(false),
+                no_uoff: attrs
+                    .get("no_uoff")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             }
         }
         "rotated_latitude_longitude" => ProjectionMethod::RotatedPole {
@@ -769,12 +775,12 @@ fn resolve_geostationary_linear_unit(
         };
         match raw.to_ascii_lowercase().as_str() {
             "rad" | "radian" | "radians" => Ok(Some(height_m)),
-            _ => LinearUnit::from_name(raw).map(|u| Some(u.metres())).ok_or_else(|| {
-                ZarrError::UnsupportedCrs {
+            _ => LinearUnit::from_name(raw)
+                .map(|u| Some(u.metres()))
+                .ok_or_else(|| ZarrError::UnsupportedCrs {
                     crs: crs_label.to_string(),
                     detail: format!("unsupported geostationary coordinate units {raw:?}"),
-                }
-            }),
+                }),
         }
     };
     let ux = parse(x_units)?;
@@ -793,10 +799,7 @@ fn resolve_geostationary_linear_unit(
     parse(gm_units)
 }
 
-fn check_cf_prime_meridian(
-    name: &str,
-    attrs: &BTreeMap<String, Value>,
-) -> Result<(), ZarrError> {
+fn check_cf_prime_meridian(name: &str, attrs: &BTreeMap<String, Value>) -> Result<(), ZarrError> {
     if let Some(pm) = attr_f64(attrs, "longitude_of_prime_meridian")
         && (!pm.is_finite() || pm.abs() > 1e-6)
     {
@@ -1178,7 +1181,10 @@ fn validate_projjson_against_epsg(attr: &str, val: &Value, code: u32) -> Result<
 
 fn parse_epsg_str(s: &str) -> Option<u32> {
     let trimmed = s.trim();
-    if trimmed.len() < 5 || !trimmed.is_char_boundary(5) || !trimmed[..5].eq_ignore_ascii_case("epsg:") {
+    if trimmed.len() < 5
+        || !trimmed.is_char_boundary(5)
+        || !trimmed[..5].eq_ignore_ascii_case("epsg:")
+    {
         return None;
     }
     trimmed[5..].trim().parse::<u32>().ok().filter(|&c| c > 0)
@@ -1218,7 +1224,9 @@ fn validate_declared_against_model(
         Some(e) => ValidateOptions::new().with_ellipsoid(e),
         None => ValidateOptions::new(),
     };
-    declared.validate_against_with(model, &opts).map_err(|e| e.to_string())
+    declared
+        .validate_against_with(model, &opts)
+        .map_err(|e| e.to_string())
 }
 
 /// Parse a WKT1/WKT2 CRS and check its declared parameters against `EPSG:<code>`.

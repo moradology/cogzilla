@@ -186,7 +186,11 @@ pub(crate) fn expr_has_where(prog: &ExprProgram) -> bool {
 #[cfg(not(feature = "expr-vm"))]
 pub(crate) fn band_math_blocks(
     _prog: &ExprProgram,
-    _inputs: &[(&[Option<&cogzilla_codec::DecodedBand>], Option<f64>, Option<(f32, f32)>)],
+    _inputs: &[(
+        &[Option<&cogzilla_codec::DecodedBand>],
+        Option<f64>,
+        Option<(f32, f32)>,
+    )],
 ) -> Vec<Option<cogzilla_codec::DecodedBand>> {
     Vec::new()
 }

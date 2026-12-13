@@ -40,7 +40,11 @@ fn safetensors_64_byte_alignment_and_roundtrip() {
         .unwrap();
 
         let hdr_len = u64::from_le_bytes(encoded[0..8].try_into().unwrap()) as usize;
-        assert_eq!((8 + hdr_len) % 64, 0, "payload start must be 64-byte aligned");
+        assert_eq!(
+            (8 + hdr_len) % 64,
+            0,
+            "payload start must be 64-byte aligned"
+        );
         assert_eq!(hdr_len % 8, 0, "header_len must be 8-byte aligned");
 
         let decoded = decode_safetensors(&encoded).unwrap();
@@ -125,7 +129,10 @@ fn safetensors_spans_must_partition_the_payload_in_offset_order() {
             .iter()
             .enumerate()
             .map(|(i, &(a, b))| {
-                (i.to_string(), serde_json::json!({"dtype":"U8","shape":[b-a],"data_offsets":[a,b]}))
+                (
+                    i.to_string(),
+                    serde_json::json!({"dtype":"U8","shape":[b-a],"data_offsets":[a,b]}),
+                )
             })
             .collect();
         let header = serde_json::to_vec(&header).unwrap();

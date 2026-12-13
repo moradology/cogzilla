@@ -17,11 +17,14 @@ use std::time::{Duration, Instant};
 
 use cogzilla_io::CogStore;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, OutputFormat, ResampleMode};
-use cogzilla_tiler::ExprProgram;
 use cogzilla_proj::TileCoord;
 use cogzilla_server::engine::{RenderStyle, TileEngine, TileRequest};
 use cogzilla_server::stats::{PolygonMask, StatsOptions};
-use cogzilla_tiler::bbox::{BboxRenderRequest, BboxStatsRequest, render_bbox_with_request, render_wgs84_bbox_stats_style_with_ortho};
+use cogzilla_tiler::ExprProgram;
+use cogzilla_tiler::bbox::{
+    BboxRenderRequest, BboxStatsRequest, render_bbox_with_request,
+    render_wgs84_bbox_stats_style_with_ortho,
+};
 use cogzilla_tiler::ortho::OrthoOptions;
 use cogzilla_tiler::zonal_ext::compute_native_exact_polygon_stats;
 
@@ -215,7 +218,8 @@ async fn run_tile_soak(
         let prog = ndvi_prog.clone();
         handles.push(tokio::spawn(async move {
             let mut lats = Vec::with_capacity(256);
-            let mut rng: u64 = 0x9e37_79b9_7f4a_7c15 ^ ((worker as u64 + 1) * 0xbf58_476d_1ce4_e5b9);
+            let mut rng: u64 =
+                0x9e37_79b9_7f4a_7c15 ^ ((worker as u64 + 1) * 0xbf58_476d_1ce4_e5b9);
             let mut next_u64 = || {
                 rng ^= rng >> 12;
                 rng ^= rng << 25;
@@ -290,7 +294,8 @@ async fn run_mixed_contention_soak(
         let prog = ndvi_prog.clone();
         tile_handles.push(tokio::spawn(async move {
             let mut lats = Vec::new();
-            let mut rng: u64 = 0x1234_5678_9abc_def0 ^ ((worker as u64 + 1) * 0x94d0_49bb_1331_11eb);
+            let mut rng: u64 =
+                0x1234_5678_9abc_def0 ^ ((worker as u64 + 1) * 0x94d0_49bb_1331_11eb);
             let mut next_u64 = || {
                 rng ^= rng >> 12;
                 rng ^= rng << 25;
@@ -355,12 +360,18 @@ async fn run_mixed_contention_soak(
                         let b = render_bbox_with_request(
                             &eng.tiler,
                             &cogs,
-                            &BboxRenderRequest::new(sub_bbox, 2048, 2048, &RenderStyle::Rgb {
-                                bands_1based: [1, 2, 3],
-                                rescale_min: [0.0, 0.0, 0.0],
-                                rescale_max: [2500.0, 1500.0, 1000.0],
-                            }, OutputFormat::Jpeg { quality: 85 })
-                                .resample(ResampleMode::Lanczos),
+                            &BboxRenderRequest::new(
+                                sub_bbox,
+                                2048,
+                                2048,
+                                &RenderStyle::Rgb {
+                                    bands_1based: [1, 2, 3],
+                                    rescale_min: [0.0, 0.0, 0.0],
+                                    rescale_max: [2500.0, 1500.0, 1000.0],
+                                },
+                                OutputFormat::Jpeg { quality: 85 },
+                            )
+                            .resample(ResampleMode::Lanczos),
                         )
                         .await
                         .expect("bbox ok");
@@ -376,10 +387,10 @@ async fn run_mixed_contention_soak(
                                 height: 2048,
                                 poly_mask: None,
                                 style: &RenderStyle::ExprVm {
-                                prog: prog.clone(),
-                                rescale: (-1.0, 1.0),
-                                colormap: ColormapName::Viridis,
-                            },
+                                    prog: prog.clone(),
+                                    rescale: (-1.0, 1.0),
+                                    colormap: ColormapName::Viridis,
+                                },
                                 resample: ResampleMode::Lanczos,
                                 nodata_override: None,
                                 unscale: false,
@@ -393,7 +404,8 @@ async fn run_mixed_contention_soak(
                         std::hint::black_box(j.is_object());
                     }
                     _ => {
-                        let j = compute_native_exact_polygon_stats(&eng.tiler,
+                        let j = compute_native_exact_polygon_stats(
+                            &eng.tiler,
                             &cog,
                             &crs,
                             &pm,
@@ -424,7 +436,10 @@ async fn run_mixed_contention_soak(
         heavy_lats.extend(h.await.unwrap());
     }
     let elapsed = start.elapsed();
-    (summarize(tile_lats, elapsed), summarize(heavy_lats, elapsed))
+    (
+        summarize(tile_lats, elapsed),
+        summarize(heavy_lats, elapsed),
+    )
 }
 
 fn print_row(label: &str, cpu: &LatencyStats, gpu: &LatencyStats) {
@@ -527,7 +542,11 @@ async fn main() {
         s1_cfg,
     )
     .await;
-    print_row("Pan & Zoom (16 clients, 0–6ms jitter, mixed)", &cpu_s1, &gpu_s1);
+    print_row(
+        "Pan & Zoom (16 clients, 0–6ms jitter, mixed)",
+        &cpu_s1,
+        &gpu_s1,
+    );
 
     // Scenario 2: 32 clients flood (0 ms think time), 8s
     let s2_cfg = TileSoakConfig {
@@ -555,7 +574,9 @@ async fn main() {
     print_row("Mixed Tile Flood (32 clients, 0ms think)", &cpu_s2, &gpu_s2);
 
     // Scenario 3: Live tiles + Heavy 2048² analytics contention, 8s
-    println!("\n### 3. Live Tiles + Heavy Analytics Contention (12 live tile clients + 2 heavy 2048² clients, 8s)");
+    println!(
+        "\n### 3. Live Tiles + Heavy Analytics Contention (12 live tile clients + 2 heavy 2048² clients, 8s)"
+    );
     println!("| Stream | CPU-Only | GPU Continuous Batching | Speedup |");
     println!("| :--- | :--- | :--- | ---: |");
     let (cpu_live, cpu_heavy) = run_mixed_contention_soak(
@@ -575,7 +596,11 @@ async fn main() {
     )
     .await;
     print_row("Live Tiles (12 clients, 2ms pacing)", &cpu_live, &gpu_live);
-    print_row("Heavy Analytics (2048² bbox/stats + 1024² zonal)", &cpu_heavy, &gpu_heavy);
+    print_row(
+        "Heavy Analytics (2048² bbox/stats + 1024² zonal)",
+        &cpu_heavy,
+        &gpu_heavy,
+    );
 
     // Scenario 4: Concurrency scaling sweep (1, 4, 16, 32 clients × 4s each on 512² RGB Lanczos3 JPEG)
     println!("\n### 4. Concurrency Scaling (`512×512` RGB Lanczos3 JPEG, 4s each)");

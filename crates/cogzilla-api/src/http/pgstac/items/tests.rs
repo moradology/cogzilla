@@ -21,12 +21,22 @@ async fn resp_json(resp: Resp) -> (StatusCode, Value) {
 #[tokio::test]
 async fn item_asset_options_handles_empty_bidx_and_unsupported_per_asset_expression() {
     // Preview/statistics routes bypass per-asset option parsing.
-    assert_eq!(item_asset_options(&["preview"], &query_pairs("assets=red|bidx=1")).unwrap(), None);
-    assert_eq!(item_asset_options(&["statistics"], &query_pairs("assets=red|bidx=1")).unwrap(), None);
+    assert_eq!(
+        item_asset_options(&["preview"], &query_pairs("assets=red|bidx=1")).unwrap(),
+        None
+    );
+    assert_eq!(
+        item_asset_options(&["statistics"], &query_pairs("assets=red|bidx=1")).unwrap(),
+        None
+    );
 
     // Plain asset list with no per-asset bidx/expression yields None.
     assert_eq!(
-        item_asset_options(&["tiles", "WebMercatorQuad", "0", "0", "0"], &query_pairs("assets=red")).unwrap(),
+        item_asset_options(
+            &["tiles", "WebMercatorQuad", "0", "0", "0"],
+            &query_pairs("assets=red")
+        )
+        .unwrap(),
         None
     );
 
@@ -48,7 +58,12 @@ async fn item_asset_options_handles_empty_bidx_and_unsupported_per_asset_express
     .unwrap_err();
     let (status, body) = resp_json(err_resp).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["detail"].as_str().unwrap_or("").contains("not supported on this item route"));
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not supported on this item route")
+    );
 }
 
 #[test]
@@ -57,19 +72,46 @@ fn item_passes_over_and_passes_over_error_respect_route_param_usage() {
     assert!(item_passes_over(&Method::GET, &["assets"], "nodata"));
     assert!(item_passes_over(&Method::GET, &["assets"], "buffer"));
     assert!(item_passes_over(&Method::GET, &["assets"], "algorithm"));
-    assert!(item_passes_over(&Method::GET, &["assets"], "algorithm_params"));
+    assert!(item_passes_over(
+        &Method::GET,
+        &["assets"],
+        "algorithm_params"
+    ));
     // Unchecked params are never passed over.
-    assert!(!item_passes_over(&Method::GET, &["assets"], "completely_unknown_param"));
+    assert!(!item_passes_over(
+        &Method::GET,
+        &["assets"],
+        "completely_unknown_param"
+    ));
     // Tile routes read nodata, buffer, and algorithm, so they are NOT passed over.
-    assert!(!item_passes_over(&Method::GET, &["tiles", "WebMercatorQuad", "0", "0", "0"], "nodata"));
-    assert!(!item_passes_over(&Method::GET, &["tiles", "WebMercatorQuad", "0", "0", "0"], "buffer"));
-    assert!(!item_passes_over(&Method::GET, &["tiles", "WebMercatorQuad", "0", "0", "0"], "algorithm"));
+    assert!(!item_passes_over(
+        &Method::GET,
+        &["tiles", "WebMercatorQuad", "0", "0", "0"],
+        "nodata"
+    ));
+    assert!(!item_passes_over(
+        &Method::GET,
+        &["tiles", "WebMercatorQuad", "0", "0", "0"],
+        "buffer"
+    ));
+    assert!(!item_passes_over(
+        &Method::GET,
+        &["tiles", "WebMercatorQuad", "0", "0", "0"],
+        "algorithm"
+    ));
 
     // Exercise item_passes_over_error via real QueryParseError produced by parse_query.
     let pq = parse_query(Some("nodata=not_a_number"));
-    let err = pq.errors.first().expect("expected parse error for bad nodata");
+    let err = pq
+        .errors
+        .first()
+        .expect("expected parse error for bad nodata");
     assert!(item_passes_over_error(&Method::GET, &["assets"], err));
-    assert!(!item_passes_over_error(&Method::GET, &["tiles", "WebMercatorQuad", "0", "0", "0"], err));
+    assert!(!item_passes_over_error(
+        &Method::GET,
+        &["tiles", "WebMercatorQuad", "0", "0", "0"],
+        err
+    ));
 }
 
 #[test]
@@ -98,7 +140,8 @@ fn respelled_rewrites_valid_geo_headers_and_leaves_missing_or_invalid_untouched(
 
     // Valid headers -> respelled via placed().
     let mut r = ok_resp();
-    r.headers_mut().insert("content-bbox", HeaderValue::from_static("0, 1, 2, 3"));
+    r.headers_mut()
+        .insert("content-bbox", HeaderValue::from_static("0, 1, 2, 3"));
     r.headers_mut().insert(
         "content-crs",
         HeaderValue::from_static("<http://www.opengis.net/def/crs/EPSG/0/4326>"),
@@ -106,20 +149,26 @@ fn respelled_rewrites_valid_geo_headers_and_leaves_missing_or_invalid_untouched(
     let out = respelled(r);
     assert!(out.headers().get("content-bbox").is_some());
     assert_eq!(
-        out.headers().get("content-crs").and_then(|v| v.to_str().ok()),
+        out.headers()
+            .get("content-crs")
+            .and_then(|v| v.to_str().ok()),
         Some("<http://www.opengis.net/def/crs/EPSG/0/4326>")
     );
 
     // Invalid bbox -> returned unchanged.
     let mut bad = ok_resp();
-    bad.headers_mut().insert("content-bbox", HeaderValue::from_static("not,a,bbox"));
+    bad.headers_mut()
+        .insert("content-bbox", HeaderValue::from_static("not,a,bbox"));
     bad.headers_mut().insert(
         "content-crs",
         HeaderValue::from_static("<http://www.opengis.net/def/crs/EPSG/0/4326>"),
     );
     let out_bad = respelled(bad);
     assert_eq!(
-        out_bad.headers().get("content-bbox").and_then(|v| v.to_str().ok()),
+        out_bad
+            .headers()
+            .get("content-bbox")
+            .and_then(|v| v.to_str().ok()),
         Some("not,a,bbox")
     );
 }
@@ -129,46 +178,81 @@ fn item_placed_attaches_headers_for_tiles_and_bbox_and_skips_errors() {
     // Non-200 status is returned unchanged.
     let mut not_found = ok_resp();
     *not_found.status_mut() = StatusCode::NOT_FOUND;
-    let out = item_placed(not_found, &["tiles", "WebMercatorQuad", "0", "0", "0.png"], "");
+    let out = item_placed(
+        not_found,
+        &["tiles", "WebMercatorQuad", "0", "0", "0.png"],
+        "",
+    );
     assert!(out.headers().get("content-bbox").is_none());
 
     // Valid WebMercatorQuad tile -> EPSG:3857 headers.
-    let out = item_placed(ok_resp(), &["tiles", "WebMercatorQuad", "0", "0", "0.png"], "");
+    let out = item_placed(
+        ok_resp(),
+        &["tiles", "WebMercatorQuad", "0", "0", "0.png"],
+        "",
+    );
     assert!(out.headers().get("content-bbox").is_some());
     assert_eq!(
-        out.headers().get("content-crs").and_then(|v| v.to_str().ok()),
+        out.headers()
+            .get("content-crs")
+            .and_then(|v| v.to_str().ok()),
         Some("<http://www.opengis.net/def/crs/EPSG/0/3857>")
     );
 
     // buffer=0 still computes exact tile bounds.
-    let out_b0 = item_placed(ok_resp(), &["tiles", "WebMercatorQuad", "0", "0", "0.png"], "buffer=0");
+    let out_b0 = item_placed(
+        ok_resp(),
+        &["tiles", "WebMercatorQuad", "0", "0", "0.png"],
+        "buffer=0",
+    );
     assert!(out_b0.headers().get("content-bbox").is_some());
 
     // Non-zero buffer delegates to respelled() (which is a no-op when headers are absent).
-    let out_b1 = item_placed(ok_resp(), &["tiles", "WebMercatorQuad", "0", "0", "0.png"], "buffer=2");
+    let out_b1 = item_placed(
+        ok_resp(),
+        &["tiles", "WebMercatorQuad", "0", "0", "0.png"],
+        "buffer=2",
+    );
     assert!(out_b1.headers().get("content-bbox").is_none());
 
     // Out-of-range zoom or x/y is ignored.
-    let out_oob = item_placed(ok_resp(), &["tiles", "WebMercatorQuad", "1", "2", "0.png"], "");
+    let out_oob = item_placed(
+        ok_resp(),
+        &["tiles", "WebMercatorQuad", "1", "2", "0.png"],
+        "",
+    );
     assert!(out_oob.headers().get("content-bbox").is_none());
-    let out_z31 = item_placed(ok_resp(), &["tiles", "WebMercatorQuad", "31", "0", "0.png"], "");
+    let out_z31 = item_placed(
+        ok_resp(),
+        &["tiles", "WebMercatorQuad", "31", "0", "0.png"],
+        "",
+    );
     assert!(out_z31.headers().get("content-bbox").is_none());
 
     // Non-WebMercatorQuad tiles route delegates to respelled().
     let mut crs84_tile = ok_resp();
-    crs84_tile.headers_mut().insert("content-bbox", HeaderValue::from_static("-180,-90,0,90"));
+    crs84_tile
+        .headers_mut()
+        .insert("content-bbox", HeaderValue::from_static("-180,-90,0,90"));
     crs84_tile.headers_mut().insert(
         "content-crs",
         HeaderValue::from_static("<http://www.opengis.net/def/crs/OGC/0/CRS84>"),
     );
-    let out_other = item_placed(crs84_tile, &["tiles", "WorldCRS84Quad", "0", "0", "0.png"], "");
+    let out_other = item_placed(
+        crs84_tile,
+        &["tiles", "WorldCRS84Quad", "0", "0", "0.png"],
+        "",
+    );
     assert!(out_other.headers().get("content-bbox").is_some());
 
     // Bbox route attaches EPSG:4326 by default and honors dst_crs=EPSG:3857.
     let out_bbox = item_placed(ok_resp(), &["bbox", "-10,-5,10,5.png"], "");
     assert!(out_bbox.headers().get("content-bbox").is_some());
     assert_eq!(
-        out_bbox.headers().get("content-crs").and_then(|v| v.to_str().ok()),
+        out_bbox
+            .headers()
+            .get("content-crs")
+            .and_then(|v| v.to_str().ok()),
         Some("<http://www.opengis.net/def/crs/EPSG/0/4326>")
     );
 
@@ -179,13 +263,26 @@ fn item_placed_attaches_headers_for_tiles_and_bbox_and_skips_errors() {
     );
     assert!(out_bbox_3857.headers().get("content-bbox").is_some());
     assert_eq!(
-        out_bbox_3857.headers().get("content-crs").and_then(|v| v.to_str().ok()),
+        out_bbox_3857
+            .headers()
+            .get("content-crs")
+            .and_then(|v| v.to_str().ok()),
         Some("<http://www.opengis.net/def/crs/EPSG/0/3857>")
     );
 
     // Invalid bbox segment and non-spatial route leave response unchanged.
-    assert!(item_placed(ok_resp(), &["bbox", "bad"], "").headers().get("content-bbox").is_none());
-    assert!(item_placed(ok_resp(), &["info"], "").headers().get("content-bbox").is_none());
+    assert!(
+        item_placed(ok_resp(), &["bbox", "bad"], "")
+            .headers()
+            .get("content-bbox")
+            .is_none()
+    );
+    assert!(
+        item_placed(ok_resp(), &["info"], "")
+            .headers()
+            .get("content-bbox")
+            .is_none()
+    );
 }
 
 #[test]
@@ -200,34 +297,64 @@ fn item_drawn_placed_applies_only_to_picture_routes_with_finite_bounds() {
         &["feature", "256x256.png"][..],
     ] {
         let out = item_drawn_placed(ok_resp(), sub, valid);
-        assert!(out.headers().get("content-bbox").is_some(), "expected headers for {sub:?}");
+        assert!(
+            out.headers().get("content-bbox").is_some(),
+            "expected headers for {sub:?}"
+        );
         assert_eq!(
-            out.headers().get("content-crs").and_then(|v| v.to_str().ok()),
+            out.headers()
+                .get("content-crs")
+                .and_then(|v| v.to_str().ok()),
             Some("<http://www.opengis.net/def/crs/EPSG/0/4326>")
         );
     }
 
     // crs84=true emits OGC CRS84 URI.
-    let out_crs84 = item_drawn_placed(ok_resp(), &["preview.png"], Some(([-1.0, -1.0, 1.0, 1.0], Some(4326), true)));
+    let out_crs84 = item_drawn_placed(
+        ok_resp(),
+        &["preview.png"],
+        Some(([-1.0, -1.0, 1.0, 1.0], Some(4326), true)),
+    );
     assert_eq!(
-        out_crs84.headers().get("content-crs").and_then(|v| v.to_str().ok()),
+        out_crs84
+            .headers()
+            .get("content-crs")
+            .and_then(|v| v.to_str().ok()),
         Some("<http://www.opengis.net/def/crs/OGC/0/CRS84>")
     );
 
     // Non-picture route, missing epsg, None, or non-finite bounds are untouched.
-    assert!(item_drawn_placed(ok_resp(), &["info"], valid).headers().get("content-bbox").is_none());
-    assert!(item_drawn_placed(ok_resp(), &["preview"], None).headers().get("content-bbox").is_none());
     assert!(
-        item_drawn_placed(ok_resp(), &["preview"], Some(([0.0, 0.0, 1.0, 1.0], None, false)))
+        item_drawn_placed(ok_resp(), &["info"], valid)
             .headers()
             .get("content-bbox")
             .is_none()
     );
     assert!(
-        item_drawn_placed(ok_resp(), &["preview"], Some(([f64::NAN, 0.0, 1.0, 1.0], Some(4326), false)))
+        item_drawn_placed(ok_resp(), &["preview"], None)
             .headers()
             .get("content-bbox")
             .is_none()
+    );
+    assert!(
+        item_drawn_placed(
+            ok_resp(),
+            &["preview"],
+            Some(([0.0, 0.0, 1.0, 1.0], None, false))
+        )
+        .headers()
+        .get("content-bbox")
+        .is_none()
+    );
+    assert!(
+        item_drawn_placed(
+            ok_resp(),
+            &["preview"],
+            Some(([f64::NAN, 0.0, 1.0, 1.0], Some(4326), false))
+        )
+        .headers()
+        .get("content-bbox")
+        .is_none()
     );
 }
 
@@ -271,7 +398,14 @@ async fn item_fixup_rewrites_jpg_content_type_tilejson_extent_and_reports_bad_po
     assert_eq!(ct_png, "image/png");
 
     // Invalid JSON on info route is passed through untouched.
-    let (raw, ct_raw) = item_fixup(&["info"], None, &[], Bytes::from_static(b"not json"), "application/json").unwrap();
+    let (raw, ct_raw) = item_fixup(
+        &["info"],
+        None,
+        &[],
+        Bytes::from_static(b"not json"),
+        "application/json",
+    )
+    .unwrap();
     assert_eq!(raw, Bytes::from_static(b"not json"));
     assert_eq!(ct_raw, "application/json");
 
@@ -282,7 +416,10 @@ async fn item_fixup_rewrites_jpg_content_type_tilejson_extent_and_reports_bad_po
         minzoom: 3,
         maxzoom: 12,
     };
-    let tj_in = Bytes::from(json!({"tilejson": "2.2.0", "bounds": [0, 0, 1, 1], "minzoom": 0, "maxzoom": 24}).to_string());
+    let tj_in = Bytes::from(
+        json!({"tilejson": "2.2.0", "bounds": [0, 0, 1, 1], "minzoom": 0, "maxzoom": 24})
+            .to_string(),
+    );
     let (tj_out, _) = item_fixup(
         &["WebMercatorQuad", "tilejson.json"],
         Some(&extent),
@@ -297,7 +434,9 @@ async fn item_fixup_rewrites_jpg_content_type_tilejson_extent_and_reports_bad_po
     assert_eq!(tj_doc["maxzoom"], json!(12));
 
     // Invalid expression on point route returns 400 BadRequest Resp.
-    let pt_in = Bytes::from(json!({"coordinates": [0.0, 0.0], "values": [1.0], "band_names": ["red_b1"]}).to_string());
+    let pt_in = Bytes::from(
+        json!({"coordinates": [0.0, 0.0], "values": [1.0], "band_names": ["red_b1"]}).to_string(),
+    );
     let err_resp = item_fixup(
         &["point", "0,0"],
         None,
@@ -330,7 +469,10 @@ fn item_preview_by_query_handles_zero_dims_and_rejects_nonzero_or_oversized() {
 
     // Both non-zero or non-preview route -> None.
     let mut pq3 = parse_query(None);
-    assert_eq!(item_preview_by_query(&["preview", "256x256.png"], &mut pq3), None);
+    assert_eq!(
+        item_preview_by_query(&["preview", "256x256.png"], &mut pq3),
+        None
+    );
     assert_eq!(item_preview_by_query(&["info"], &mut pq3), None);
 }
 
@@ -351,17 +493,27 @@ fn without_search_options_and_item_picture_by_asset_behave_as_expected() {
     assert!(!stripped.contains("algorithm_params="));
 
     // Keeps algorithm_params when algorithm= is present.
-    let with_algo = without_search_options("algorithm=hillshade&algorithm_params=%7B%7D&scan_limit=10");
+    let with_algo =
+        without_search_options("algorithm=hillshade&algorithm_params=%7B%7D&scan_limit=10");
     assert!(with_algo.contains("algorithm=hillshade"));
     assert!(with_algo.contains("algorithm_params="));
     assert!(!with_algo.contains("scan_limit="));
 
     // Picture route with .tif/.npy format or multi-asset per-asset bidx triggers item_picture_by_asset.
     let pairs_multi = query_pairs("assets=red|bidx=1&assets=green");
-    assert!(item_picture_by_asset(&["tiles", "WebMercatorQuad", "0", "0", "0.png"], &pairs_multi));
-    assert!(item_picture_by_asset(&["tiles", "WebMercatorQuad", "0", "0", "0.tif"], &[]));
+    assert!(item_picture_by_asset(
+        &["tiles", "WebMercatorQuad", "0", "0", "0.png"],
+        &pairs_multi
+    ));
+    assert!(item_picture_by_asset(
+        &["tiles", "WebMercatorQuad", "0", "0", "0.tif"],
+        &[]
+    ));
     assert!(item_picture_by_asset(&["bbox", "0,0,1,1.npy"], &[]));
-    assert!(!item_picture_by_asset(&["tiles", "WebMercatorQuad", "0", "0", "0.png"], &query_pairs("assets=red")));
+    assert!(!item_picture_by_asset(
+        &["tiles", "WebMercatorQuad", "0", "0", "0.png"],
+        &query_pairs("assets=red")
+    ));
     assert!(!item_picture_by_asset(&["info"], &pairs_multi));
 }
 
@@ -385,5 +537,10 @@ async fn item_route_returns_503_when_pgstac_is_not_configured() {
     };
     let (status, body) = resp_json(resp).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(body["detail"].as_str().unwrap_or("").contains("pgSTAC is not configured"));
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("pgSTAC is not configured")
+    );
 }

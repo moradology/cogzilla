@@ -73,8 +73,14 @@ fn integer<T: Copy + TryFrom<i128> + Into<i128>>(
         ExactValidBound::Float(f) => f.floor() as i128,
     };
     let range = (bounds != (None, None)).then(|| {
-        let lo = bounds.0.map_or(min.into(), |b| bound(b, true)).max(min.into());
-        let hi = bounds.1.map_or(max.into(), |b| bound(b, false)).min(max.into());
+        let lo = bounds
+            .0
+            .map_or(min.into(), |b| bound(b, true))
+            .max(min.into());
+        let hi = bounds
+            .1
+            .map_or(max.into(), |b| bound(b, false))
+            .min(max.into());
         // Intersect with the dtype domain. A disjoint interval rejects every sample.
         match (T::try_from(lo), T::try_from(hi)) {
             (Ok(lo), Ok(hi)) => (lo, hi),

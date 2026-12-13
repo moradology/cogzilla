@@ -29,8 +29,7 @@ pub use self::bitemporal_ops::{
 };
 #[cfg(feature = "native-io")]
 pub use self::crs_mosaic::{
-    CrsMosaicParams, compute_part_planes_dims, open_first_scene_cogs,
-    render_crs_bbox_mosaic,
+    CrsMosaicParams, compute_part_planes_dims, open_first_scene_cogs, render_crs_bbox_mosaic,
 };
 pub use self::encoding::{GEOTIFF_CONTENT_TYPE, as_geotiff, encode_picture};
 pub use self::encoding::{
@@ -52,17 +51,14 @@ pub use self::stats_ops::{
     compute_feature_stats_planes, polygons_of_collection, resolve_empty_stats_descriptions,
 };
 #[cfg(feature = "native-io")]
-pub use self::tile_ops::{
-    WebMercatorTileParams, render_web_mercator_mosaic_tile,
-};
+pub use self::tile_ops::{WebMercatorTileParams, render_web_mercator_mosaic_tile};
 pub use self::tms_ops::{
     PixelSelectionParamError, bbox_3857_to_wgs84_polygon, burn_polygon_counts, burn_polygon_mask,
     compute_band_statistics_from_planes, coords_in_degrees, float32_bins,
     grid_extent_wgs84_mercator, mosaic_item_assets_to_catalog_scene, pad_degenerate_wgs84_bbox,
     parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs,
     resolve_item_bbox_placed, resolve_part_bboxes, rings_on_grid, tile_polygon_wgs84,
-    tms_tile_polygon_wgs84, tms_tilejson_extent, validate_renderer_assets,
-    wants_planes_mosaic,
+    tms_tile_polygon_wgs84, tms_tilejson_extent, validate_renderer_assets, wants_planes_mosaic,
 };
 #[cfg(feature = "native-io")]
 pub use self::warp_io::{ResampledPlanesParams, WarpNearestParams, resampled_planes, warp_nearest};

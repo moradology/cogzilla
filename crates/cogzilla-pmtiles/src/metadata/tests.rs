@@ -97,14 +97,38 @@ fn from_compressed_roundtrips_and_rejects_invalid_json_or_non_object() {
 #[test]
 fn rejects_malformed_or_wrong_arity_bounds_and_center_without_shifting() {
     for (label, json) in [
-        ("center string with invalid middle", serde_json::json!({ "center": "10,invalid,7" })),
-        ("bounds string with invalid component", serde_json::json!({ "bounds": "-120,bad,35,-110,45" })),
-        ("center string with trailing comma", serde_json::json!({ "center": "10,20," })),
-        ("center string with 4 components", serde_json::json!({ "center": "10,20,5,9" })),
-        ("center string with NaN", serde_json::json!({ "center": "10,NaN,5" })),
-        ("bounds string with Inf", serde_json::json!({ "bounds": "-10,0,10,inf" })),
-        ("center array with 4 components", serde_json::json!({ "center": [10.0, 20.0, 5.0, 9.0] })),
-        ("center array with invalid 3rd element", serde_json::json!({ "center": [10.0, 20.0, "bad"] })),
+        (
+            "center string with invalid middle",
+            serde_json::json!({ "center": "10,invalid,7" }),
+        ),
+        (
+            "bounds string with invalid component",
+            serde_json::json!({ "bounds": "-120,bad,35,-110,45" }),
+        ),
+        (
+            "center string with trailing comma",
+            serde_json::json!({ "center": "10,20," }),
+        ),
+        (
+            "center string with 4 components",
+            serde_json::json!({ "center": "10,20,5,9" }),
+        ),
+        (
+            "center string with NaN",
+            serde_json::json!({ "center": "10,NaN,5" }),
+        ),
+        (
+            "bounds string with Inf",
+            serde_json::json!({ "bounds": "-10,0,10,inf" }),
+        ),
+        (
+            "center array with 4 components",
+            serde_json::json!({ "center": [10.0, 20.0, 5.0, 9.0] }),
+        ),
+        (
+            "center array with invalid 3rd element",
+            serde_json::json!({ "center": [10.0, 20.0, "bad"] }),
+        ),
     ] {
         let meta = PmTilesMetadata::from_json_bytes(&serde_json::to_vec(&json).unwrap()).unwrap();
         assert_eq!(meta.bounds, None, "{label}: bounds should be None");

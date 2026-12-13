@@ -1,12 +1,12 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+use std::sync::Arc;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::atomic::{AtomicPtr, Ordering};
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::{Arc, Mutex};
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-use std::sync::Arc;
 
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 struct SendF32Ptr(*mut f32);
@@ -94,7 +94,9 @@ fn pop_pooled_slab(len: usize) -> Option<*mut f32> {
         1_048_576 => &slab_pools().p1024,
         _ => return None,
     };
-    pool.lock().ok().and_then(|mut g| g.pop().map(|SendF32Ptr(p)| p))
+    pool.lock()
+        .ok()
+        .and_then(|mut g| g.pop().map(|SendF32Ptr(p)| p))
 }
 
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
@@ -176,14 +178,16 @@ const HUGE_SLAB_BYTES: usize = 2 * 1024 * 1024;
 
 #[inline]
 fn slab_layout(len: usize) -> Layout {
-    #[allow(clippy::expect_used)] // invariant: len * 4 fits in usize (matches Vec::with_capacity contract)
+    #[allow(clippy::expect_used)]
+    // invariant: len * 4 fits in usize (matches Vec::with_capacity contract)
     let bytes = len
         .checked_mul(std::mem::size_of::<f32>())
         .expect("invariant: AlignedF32Slab size overflow");
     // Page-align large slabs (>= 2 MiB) so `madvise(MADV_HUGEPAGE)` on Linux is guaranteed
     // page-aligned, reducing TLB pressure in multi-GiB block caches.
     let align = if bytes >= HUGE_SLAB_BYTES { 4096 } else { 64 };
-    #[allow(clippy::expect_used)] // invariant: align is power of two (64 or 4096) and bytes <= isize::MAX - align
+    #[allow(clippy::expect_used)]
+    // invariant: align is power of two (64 or 4096) and bytes <= isize::MAX - align
     Layout::from_size_align(bytes, align).expect("invariant: valid aligned f32 layout")
 }
 
@@ -191,7 +195,10 @@ fn slab_layout(len: usize) -> Layout {
 ///
 /// # Safety
 /// `ptr` must be a valid page-aligned pointer to at least `bytes` allocated bytes.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[inline]
 unsafe fn advise_hugepage(ptr: *mut f32, bytes: usize) {
     // MADV_HUGEPAGE = 14 on Linux x86_64 and aarch64.
@@ -257,7 +264,10 @@ impl AlignedF32Slab {
         // On Linux (x86_64/aarch64) for >= 2 MiB slabs, allocate uninitialized first and call
         // `madvise(MADV_HUGEPAGE)` *before* zeroing so the first-touch page faults allocate
         // 2 MiB transparent huge pages under `madvise` mode instead of 4 KiB pages.
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         let ptr = if layout.size() >= HUGE_SLAB_BYTES {
             // SAFETY: `len > 0` so `layout.size() > 0` and `slab_layout` guarantees valid alignment.
             let raw = unsafe { std::alloc::alloc(layout) as *mut f32 };
@@ -279,7 +289,10 @@ impl AlignedF32Slab {
             };
             ptr
         };
-        #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
         let ptr = {
             // SAFETY: `len > 0` so `layout.size() > 0` and `slab_layout` guarantees valid alignment.
             let raw = unsafe { alloc_zeroed(layout) as *mut f32 };
@@ -401,7 +414,10 @@ pub fn pod_slice_as_bytes_mut<T: PodSample>(slice: &mut [T]) -> &mut [u8] {
     // SAFETY: `PodSample` is sealed to tightly-packed, zero-padding primitive/array types;
     // `slice` is uniquely borrowed and valid for `size_of_val(slice)` writable bytes.
     unsafe {
-        std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+        std::slice::from_raw_parts_mut(
+            slice.as_mut_ptr().cast::<u8>(),
+            std::mem::size_of_val(slice),
+        )
     }
 }
 
@@ -663,12 +679,8 @@ impl BandData {
         match self {
             Self::F32(s) => s.len() * 4,
             Self::F64(s) => s.len() * 8,
-            Self::I64 { data, valid, .. } => {
-                data.len() * 8 + valid.as_ref().map_or(0, |v| v.len())
-            }
-            Self::U64 { data, valid, .. } => {
-                data.len() * 8 + valid.as_ref().map_or(0, |v| v.len())
-            }
+            Self::I64 { data, valid, .. } => data.len() * 8 + valid.as_ref().map_or(0, |v| v.len()),
+            Self::U64 { data, valid, .. } => data.len() * 8 + valid.as_ref().map_or(0, |v| v.len()),
             Self::U16 { data, .. } => data.len() * 2,
             Self::U8 { data, .. } => data.len(),
             Self::RgbU8Channel { rgb, .. } => rgb.len() / 3,
@@ -841,7 +853,11 @@ impl BandData {
             Self::ComplexF64 { re, im } => (re[idx] as f32, im[idx] as f32),
             _ => {
                 let v = self.get_f32(idx);
-                if v.is_nan() { (f32::NAN, f32::NAN) } else { (v, 0.0) }
+                if v.is_nan() {
+                    (f32::NAN, f32::NAN)
+                } else {
+                    (v, 0.0)
+                }
             }
         }
     }
@@ -851,13 +867,16 @@ impl BandData {
     pub fn get_complex_f64(&self, idx: usize) -> (f64, f64) {
         match self {
             Self::ComplexF64 { re, im } => (re[idx], im[idx]),
-            Self::ComplexF32 { re, im } => (
-                f64::from(re.as_slice()[idx]),
-                f64::from(im.as_slice()[idx]),
-            ),
+            Self::ComplexF32 { re, im } => {
+                (f64::from(re.as_slice()[idx]), f64::from(im.as_slice()[idx]))
+            }
             _ => {
                 let v = self.get_f64(idx);
-                if v.is_nan() { (f64::NAN, f64::NAN) } else { (v, 0.0) }
+                if v.is_nan() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (v, 0.0)
+                }
             }
         }
     }
@@ -878,37 +897,59 @@ impl BandData {
             // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F64(s) => unsafe { *s.get_unchecked(idx) as f32 },
             // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
-            Self::I64 { data, nodata, valid } => {
-                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-                    .map_or(f32::NAN, |v| v as f32)
-            }
+            Self::I64 {
+                data,
+                nodata,
+                valid,
+            } => unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                .map_or(f32::NAN, |v| v as f32),
             // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
-            Self::U64 { data, nodata, valid } => {
-                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-                    .map_or(f32::NAN, |v| v as f32)
-            }
+            Self::U64 {
+                data,
+                nodata,
+                valid,
+            } => unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                .map_or(f32::NAN, |v| v as f32),
             // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
             Self::ComplexF32 { re, im } => unsafe {
                 let r = *re.as_slice().get_unchecked(idx);
                 let i = *im.as_slice().get_unchecked(idx);
-                if r.is_finite() && i.is_finite() { r.hypot(i) } else { f32::NAN }
+                if r.is_finite() && i.is_finite() {
+                    r.hypot(i)
+                } else {
+                    f32::NAN
+                }
             },
             // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
             Self::ComplexF64 { re, im } => unsafe {
                 let r = *re.get_unchecked(idx);
                 let i = *im.get_unchecked(idx);
-                if r.is_finite() && i.is_finite() { r.hypot(i) as f32 } else { f32::NAN }
+                if r.is_finite() && i.is_finite() {
+                    r.hypot(i) as f32
+                } else {
+                    f32::NAN
+                }
             },
             // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
-            Self::U16 { data, nodata } => {
-                scalar_or_nan(unsafe { *data.get_unchecked(idx) }, *nodata, f32::NAN, |v| v as f32)
-            }
+            Self::U16 { data, nodata } => scalar_or_nan(
+                unsafe { *data.get_unchecked(idx) },
+                *nodata,
+                f32::NAN,
+                |v| v as f32,
+            ),
             // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
-            Self::U8 { data, nodata } => {
-                scalar_or_nan(unsafe { *data.get_unchecked(idx) }, *nodata, f32::NAN, |v| v as f32)
-            }
+            Self::U8 { data, nodata } => scalar_or_nan(
+                unsafe { *data.get_unchecked(idx) },
+                *nodata,
+                f32::NAN,
+                |v| v as f32,
+            ),
             // SAFETY: Caller guarantees `idx < self.len() == rgb.len() / 3` and `*channel < 3`.
-            Self::RgbU8Channel { rgb, channel, nodata } => scalar_or_nan(
+            Self::RgbU8Channel {
+                rgb,
+                channel,
+                nodata,
+            } => scalar_or_nan(
                 unsafe { *rgb.get_unchecked(idx * 3 + (*channel as usize)) },
                 *nodata,
                 f32::NAN,
@@ -926,29 +967,53 @@ impl BandData {
             // the helper form compiles to a 13-19% slower per-pixel loop.
             Self::F32(s) => s.as_slice()[idx],
             Self::F64(s) => s[idx] as f32,
-            Self::I64 { data, nodata, valid } => {
+            Self::I64 {
+                data,
+                nodata,
+                valid,
+            } => {
                 if valid.as_ref().is_some_and(|m| m[idx] == 0) {
                     return f32::NAN;
                 }
                 let v = data[idx];
-                if *nodata == Some(v) { f32::NAN } else { v as f32 }
+                if *nodata == Some(v) {
+                    f32::NAN
+                } else {
+                    v as f32
+                }
             }
-            Self::U64 { data, nodata, valid } => {
+            Self::U64 {
+                data,
+                nodata,
+                valid,
+            } => {
                 if valid.as_ref().is_some_and(|m| m[idx] == 0) {
                     return f32::NAN;
                 }
                 let v = data[idx];
-                if *nodata == Some(v) { f32::NAN } else { v as f32 }
+                if *nodata == Some(v) {
+                    f32::NAN
+                } else {
+                    v as f32
+                }
             }
             Self::ComplexF32 { re, im } => {
                 let r = re.as_slice()[idx];
                 let i = im.as_slice()[idx];
-                if r.is_finite() && i.is_finite() { r.hypot(i) } else { f32::NAN }
+                if r.is_finite() && i.is_finite() {
+                    r.hypot(i)
+                } else {
+                    f32::NAN
+                }
             }
             Self::ComplexF64 { re, im } => {
                 let r = re[idx];
                 let i = im[idx];
-                if r.is_finite() && i.is_finite() { r.hypot(i) as f32 } else { f32::NAN }
+                if r.is_finite() && i.is_finite() {
+                    r.hypot(i) as f32
+                } else {
+                    f32::NAN
+                }
             }
             Self::U16 { data, nodata } => {
                 let v = data[idx];
@@ -989,30 +1054,54 @@ impl BandData {
             // Arms are written out rather than routed through `int64_opt` / `scalar_or_nan`:
             // the helper form compiles to a 13-19% slower per-pixel loop.
             Self::F64(s) => s[idx],
-            Self::I64 { data, nodata, valid } => {
+            Self::I64 {
+                data,
+                nodata,
+                valid,
+            } => {
                 if valid.as_ref().is_some_and(|m| m[idx] == 0) {
                     return f64::NAN;
                 }
                 let v = data[idx];
-                if *nodata == Some(v) { f64::NAN } else { v as f64 }
+                if *nodata == Some(v) {
+                    f64::NAN
+                } else {
+                    v as f64
+                }
             }
-            Self::U64 { data, nodata, valid } => {
+            Self::U64 {
+                data,
+                nodata,
+                valid,
+            } => {
                 if valid.as_ref().is_some_and(|m| m[idx] == 0) {
                     return f64::NAN;
                 }
                 let v = data[idx];
-                if *nodata == Some(v) { f64::NAN } else { v as f64 }
+                if *nodata == Some(v) {
+                    f64::NAN
+                } else {
+                    v as f64
+                }
             }
             Self::F32(s) => s.as_slice()[idx] as f64,
             Self::ComplexF64 { re, im } => {
                 let r = re[idx];
                 let i = im[idx];
-                if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN }
+                if r.is_finite() && i.is_finite() {
+                    r.hypot(i)
+                } else {
+                    f64::NAN
+                }
             }
             Self::ComplexF32 { re, im } => {
                 let r = f64::from(re.as_slice()[idx]);
                 let i = f64::from(im.as_slice()[idx]);
-                if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN }
+                if r.is_finite() && i.is_finite() {
+                    r.hypot(i)
+                } else {
+                    f64::NAN
+                }
             }
             Self::U16 { data, nodata } => {
                 let v = data[idx];
@@ -1059,39 +1148,61 @@ impl BandData {
             // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F64(s) => unsafe { *s.get_unchecked(idx) },
             // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
-            Self::I64 { data, nodata, valid } => {
-                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-                    .map_or(f64::NAN, |v| v as f64)
-            }
+            Self::I64 {
+                data,
+                nodata,
+                valid,
+            } => unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                .map_or(f64::NAN, |v| v as f64),
             // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
-            Self::U64 { data, nodata, valid } => {
-                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-                    .map_or(f64::NAN, |v| v as f64)
-            }
+            Self::U64 {
+                data,
+                nodata,
+                valid,
+            } => unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                .map_or(f64::NAN, |v| v as f64),
             // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F32(s) => unsafe { *s.as_slice().get_unchecked(idx) as f64 },
             // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
             Self::ComplexF64 { re, im } => unsafe {
                 let r = *re.get_unchecked(idx);
                 let i = *im.get_unchecked(idx);
-                if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN }
+                if r.is_finite() && i.is_finite() {
+                    r.hypot(i)
+                } else {
+                    f64::NAN
+                }
             },
             // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
             Self::ComplexF32 { re, im } => unsafe {
                 let r = f64::from(*re.as_slice().get_unchecked(idx));
                 let i = f64::from(*im.as_slice().get_unchecked(idx));
-                if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN }
+                if r.is_finite() && i.is_finite() {
+                    r.hypot(i)
+                } else {
+                    f64::NAN
+                }
             },
             // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
-            Self::U16 { data, nodata } => {
-                scalar_or_nan(unsafe { *data.get_unchecked(idx) }, *nodata, f64::NAN, |v| v as f64)
-            }
+            Self::U16 { data, nodata } => scalar_or_nan(
+                unsafe { *data.get_unchecked(idx) },
+                *nodata,
+                f64::NAN,
+                |v| v as f64,
+            ),
             // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
-            Self::U8 { data, nodata } => {
-                scalar_or_nan(unsafe { *data.get_unchecked(idx) }, *nodata, f64::NAN, |v| v as f64)
-            }
+            Self::U8 { data, nodata } => scalar_or_nan(
+                unsafe { *data.get_unchecked(idx) },
+                *nodata,
+                f64::NAN,
+                |v| v as f64,
+            ),
             // SAFETY: Caller guarantees `idx < self.len() == rgb.len() / 3` and `*channel < 3`.
-            Self::RgbU8Channel { rgb, channel, nodata } => scalar_or_nan(
+            Self::RgbU8Channel {
+                rgb,
+                channel,
+                nodata,
+            } => scalar_or_nan(
                 unsafe { *rgb.get_unchecked(idx * 3 + (*channel as usize)) },
                 *nodata,
                 f64::NAN,
@@ -1104,7 +1215,11 @@ impl BandData {
     #[inline(always)]
     pub fn get_i64(&self, idx: usize) -> Option<i64> {
         match self {
-            Self::I64 { data, nodata, valid } => int64_opt(data, *nodata, valid.as_deref(), idx),
+            Self::I64 {
+                data,
+                nodata,
+                valid,
+            } => int64_opt(data, *nodata, valid.as_deref(), idx),
             _ => None,
         }
     }
@@ -1113,7 +1228,11 @@ impl BandData {
     #[inline(always)]
     pub fn get_u64(&self, idx: usize) -> Option<u64> {
         match self {
-            Self::U64 { data, nodata, valid } => int64_opt(data, *nodata, valid.as_deref(), idx),
+            Self::U64 {
+                data,
+                nodata,
+                valid,
+            } => int64_opt(data, *nodata, valid.as_deref(), idx),
             _ => None,
         }
     }
@@ -1127,9 +1246,11 @@ impl BandData {
     pub unsafe fn get_i64_unchecked(&self, idx: usize) -> Option<i64> {
         match self {
             // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
-            Self::I64 { data, nodata, valid } => {
-                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-            }
+            Self::I64 {
+                data,
+                nodata,
+                valid,
+            } => unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) },
             _ => None,
         }
     }
@@ -1143,9 +1264,11 @@ impl BandData {
     pub unsafe fn get_u64_unchecked(&self, idx: usize) -> Option<u64> {
         match self {
             // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
-            Self::U64 { data, nodata, valid } => {
-                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
-            }
+            Self::U64 {
+                data,
+                nodata,
+                valid,
+            } => unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) },
             _ => None,
         }
     }

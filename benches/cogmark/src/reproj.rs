@@ -35,7 +35,11 @@ pub async fn run(metrics: &mut metrics::Metrics) {
                 ];
                 for y in 0..=8 {
                     for x in 0..=8 {
-                        let (u, v) = cogzilla_proj::tiles::from_3857(&crs, west + (east - west) * f64::from(x) / 8., south + (north - south) * f64::from(y) / 8.);
+                        let (u, v) = cogzilla_proj::tiles::from_3857(
+                            &crs,
+                            west + (east - west) * f64::from(x) / 8.,
+                            south + (north - south) * f64::from(y) / 8.,
+                        );
                         bounds = [
                             bounds[0].min(u),
                             bounds[1].min(v),
@@ -81,7 +85,8 @@ pub async fn run(metrics: &mut metrics::Metrics) {
                         .src_pixel_window(1024, 1024)
                         .is_some()
                 );
-                let center = cogzilla_proj::tiles::from_3857(crs, (west + east) / 2., (south + north) / 2.);
+                let center =
+                    cogzilla_proj::tiles::from_3857(crs, (west + east) / 2., (south + north) / 2.);
                 let (u, v) = affine.forward(center.0, center.1);
                 assert!((0.0..1024.).contains(&u) && (0.0..1024.).contains(&v));
             } else {

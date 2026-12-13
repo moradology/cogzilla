@@ -7,8 +7,8 @@ use bytes::Bytes;
 use cogzilla_tiler::DatasetReader;
 use cogzilla_tiler::{ZarrError, ZarrHierarchy, select_variable};
 use http_body_util::Full;
-use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::Response;
+use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use serde_json::json;
 
 use crate::engine::TileEngine;
@@ -26,8 +26,10 @@ pub(super) fn require_tms(tms_id: &str) -> Result<&'static TmsDef, ZarrError> {
 
 fn text_ok(body: String, content_type: &'static str) -> Response<Full<Bytes>> {
     let mut resp = Response::new(Full::new(Bytes::from(body)));
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     resp
 }
 
@@ -39,24 +41,41 @@ pub(super) async fn handle_info(
     let reader = open_zarr_reader(engine, q, false, false).await?;
     let (sel_var, group) = (reader.asset.selected_variable(), reader.group()?);
     let (mut info, wgs84) = cogzilla_tiler::zarr::build_zarr_info_json(
-        &reader.asset.store, q.zp.group.as_deref(), &sel_var, &group, &reader.asset.geo,
-        &q.common.zarr_sel, q.zp.temporal_op.as_deref(), q.zp.decode_times, q.zp.show_times,
+        &reader.asset.store,
+        q.zp.group.as_deref(),
+        &sel_var,
+        &group,
+        &reader.asset.geo,
+        &q.common.zarr_sel,
+        q.zp.temporal_op.as_deref(),
+        q.zp.decode_times,
+        q.zp.show_times,
     )
     .await?;
     if let Some((dst, epsg)) = q.common.bounds_crs.as_ref() {
         let proj_bounds = if reader.asset.geo.crs.epsg == Some(u32::from(*epsg)) {
             reader.asset.geo.bounds
         } else {
-            crate::http::geo::reproject_wgs84_bounds(wgs84, dst)
-                .map_err(|e| ZarrError::UnsupportedCrs { crs: format!("EPSG:{epsg}"), detail: e.to_string() })?
+            crate::http::geo::reproject_wgs84_bounds(wgs84, dst).map_err(|e| {
+                ZarrError::UnsupportedCrs {
+                    crs: format!("EPSG:{epsg}"),
+                    detail: e.to_string(),
+                }
+            })?
         };
         if let Some(obj) = info.as_object_mut() {
             obj.insert("bounds".into(), serde_json::json!(proj_bounds));
-            obj.insert("crs".into(), serde_json::json!(crate::http::geo::crs_uri(*epsg)));
+            obj.insert(
+                "crs".into(),
+                serde_json::json!(crate::http::geo::crs_uri(*epsg)),
+            );
         }
     }
     if as_geojson {
-        Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_info_geojson(info, wgs84), "application/geo+json"))
+        Ok(json_ok(
+            &cogzilla_tiler::zarr::build_zarr_info_geojson(info, wgs84),
+            "application/geo+json",
+        ))
     } else {
         Ok(json_ok(&info, "application/json"))
     }
@@ -70,10 +89,17 @@ pub(super) async fn handle_bounds(
     let asked = q.common.bounds_crs.as_ref();
     let mut bounds = reader.info().bounds_wgs84;
     if let Some((dst, epsg)) = asked {
-        bounds = crate::http::geo::reproject_wgs84_bounds(bounds, dst)
-            .map_err(|e| ZarrError::UnsupportedCrs { crs: format!("EPSG:{epsg}"), detail: e.to_string() })?;
+        bounds = crate::http::geo::reproject_wgs84_bounds(bounds, dst).map_err(|e| {
+            ZarrError::UnsupportedCrs {
+                crs: format!("EPSG:{epsg}"),
+                detail: e.to_string(),
+            }
+        })?;
     }
-    Ok(json_ok(&crate::http::geo::bounds_document(bounds, asked), "application/json"))
+    Ok(json_ok(
+        &crate::http::geo::bounds_document(bounds, asked),
+        "application/json",
+    ))
 }
 
 pub(super) async fn handle_validate(
@@ -82,7 +108,11 @@ pub(super) async fn handle_validate(
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (store, mut hierarchy, revision) = open_store_and_hierarchy(engine, q).await?;
     if hierarchy.is_unlistable()
-        && let Some(var_name) = q.zp.variable.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(var_name) =
+            q.zp.variable
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
     {
         let mut probed = (*hierarchy).clone();
         if probed
@@ -95,8 +125,14 @@ pub(super) async fn handle_validate(
     let sel_var = select_variable(&hierarchy, q.zp.group.as_deref(), q.zp.variable.as_deref())?;
     let group = hierarchy.group(q.zp.group.as_deref())?;
     let body = cogzilla_tiler::zarr::build_zarr_validate_json(
-        &engine.tiler.zarr_caches, q.url(), &revision, &store, &hierarchy, q.zp.group.as_deref(),
-        &sel_var, &group,
+        &engine.tiler.zarr_caches,
+        q.url(),
+        &revision,
+        &store,
+        &hierarchy,
+        q.zp.group.as_deref(),
+        &sel_var,
+        &group,
     )
     .await?;
     Ok(json_ok(&body, "application/json"))
@@ -111,8 +147,7 @@ fn require_listable_group<'a>(
         || hierarchy.has_unlistable_ancestor(group.path())
         || matches!(
             hierarchy.open_mode,
-            cogzilla_tiler::OpenMode::V2Unlistable
-                | cogzilla_tiler::OpenMode::V3Unlistable
+            cogzilla_tiler::OpenMode::V2Unlistable | cogzilla_tiler::OpenMode::V3Unlistable
         )
     {
         return Err(ZarrError::UnsupportedOperation {
@@ -146,7 +181,10 @@ pub(super) async fn handle_dataset_dict(
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(engine, q).await?;
     let group = require_listable_group(&hierarchy, q.zp.group.as_deref())?;
-    Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_dataset_dict_json(&group), "application/json"))
+    Ok(json_ok(
+        &cogzilla_tiler::zarr::build_zarr_dataset_dict_json(&group),
+        "application/json",
+    ))
 }
 
 pub(super) async fn handle_dataset_coordinate(
@@ -157,7 +195,10 @@ pub(super) async fn handle_dataset_coordinate(
     let (store, hierarchy, _) = open_store_and_hierarchy(engine, q).await?;
     let group = hierarchy.group(q.zp.group.as_deref())?;
     let body = cogzilla_tiler::zarr::build_zarr_coordinate_json(
-        &store, &group, coord_name, q.zp.decode_times,
+        &store,
+        &group,
+        coord_name,
+        q.zp.decode_times,
     )
     .await?;
     Ok(json_ok(&body, "application/json"))
@@ -170,7 +211,10 @@ pub(super) async fn handle_tileset_list(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let reader = open_zarr_reader(engine, q, false, false).await?;
-    Ok(json_ok(&crate::api::metadata::build_zarr_tileset_list_json(&reader.asset.geo, host, raw_query), "application/json"))
+    Ok(json_ok(
+        &crate::api::metadata::build_zarr_tileset_list_json(&reader.asset.geo, host, raw_query),
+        "application/json",
+    ))
 }
 
 pub(super) async fn handle_tileset(
@@ -180,7 +224,10 @@ pub(super) async fn handle_tileset(
     host: &str,
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (tms, reader) = (require_tms(tms_id)?, open_zarr_reader(engine, q, false, false).await?);
+    let (tms, reader) = (
+        require_tms(tms_id)?,
+        open_zarr_reader(engine, q, false, false).await?,
+    );
     Ok(json_ok(
         &crate::api::metadata::build_zarr_tileset_json_with_zoom(
             tms,
@@ -201,7 +248,10 @@ pub(super) async fn handle_tilejson(
     host: &str,
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (tms, reader) = (require_tms(tms_id)?, open_zarr_reader(engine, q, false, false).await?);
+    let (tms, reader) = (
+        require_tms(tms_id)?,
+        open_zarr_reader(engine, q, false, false).await?,
+    );
     let mut tj = crate::api::metadata::build_zarr_tilejson(
         tms,
         &reader.asset.geo,
@@ -210,12 +260,7 @@ pub(super) async fn handle_tilejson(
         raw_query,
     );
     crate::http::parsing::apply_tilejson_overrides(
-        &mut tj,
-        &q.common,
-        host,
-        "zarr",
-        tms.id,
-        raw_query,
+        &mut tj, &q.common, host, "zarr", tms.id, raw_query,
     );
     Ok(json_ok(&tj, "application/json"))
 }
@@ -227,8 +272,15 @@ pub(super) fn handle_map_html(
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let tms = require_tms(tms_id)?;
     let origin = crate::api::normalize_http_origin(host);
-    let qs = if raw_query.is_empty() { String::new() } else { format!("?{raw_query}") };
-    Ok(text_ok(build_map_html(&format!("{origin}/zarr/{}/tilejson.json{qs}", tms.id)), "text/html; charset=utf-8"))
+    let qs = if raw_query.is_empty() {
+        String::new()
+    } else {
+        format!("?{raw_query}")
+    };
+    Ok(text_ok(
+        build_map_html(&format!("{origin}/zarr/{}/tilejson.json{qs}", tms.id)),
+        "text/html; charset=utf-8",
+    ))
 }
 
 pub(super) async fn handle_wmts(
@@ -238,7 +290,10 @@ pub(super) async fn handle_wmts(
     host: &str,
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (tms, reader) = (require_tms(tms_id)?, open_zarr_reader(engine, q, false, false).await?);
+    let (tms, reader) = (
+        require_tms(tms_id)?,
+        open_zarr_reader(engine, q, false, false).await?,
+    );
     let tile_format = q.common.tile_format.as_deref().unwrap_or("png");
     let tile_scale = q.common.tile_scale.unwrap_or(1);
     Ok(text_ok(

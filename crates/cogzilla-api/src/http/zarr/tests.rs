@@ -4,8 +4,8 @@ use super::metadata::require_tms;
 use super::query::{parse_output_format, zarr_render_spec_from_query};
 use super::render::{encode_zarr_plane, reproject_bbox_between_crs, resolve_zarr_tile_size};
 use super::*;
-use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::CrsModel;
+use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::zarr::multiscale_downsample_factor;
 use cogzilla_tiler::zarr::render::encode_zarr_npy;
 use cogzilla_zarr::SUPPORTED_CODECS;
@@ -35,7 +35,10 @@ pub(super) async fn zarr_req(
     (st, hdrs, bytes)
 }
 
-pub(super) async fn zarr_get(engine: &Arc<crate::TileEngine>, uri: &str) -> (StatusCode, hyper::HeaderMap, Bytes) {
+pub(super) async fn zarr_get(
+    engine: &Arc<crate::TileEngine>,
+    uri: &str,
+) -> (StatusCode, hyper::HeaderMap, Bytes) {
     zarr_req(engine, Method::GET, uri, None, Bytes::new()).await
 }
 
@@ -96,27 +99,145 @@ use super::test_fixtures::parse_zarr_q;
 #[test]
 fn status_table_covers_every_row_of_issue_388() {
     let cases: Vec<(ZarrError, StatusCode, &str)> = vec![
-        (ZarrError::NotAZarrStore { searched: "zarr.json, .zmetadata, .zgroup, .zarray" }, StatusCode::BAD_REQUEST, "zarr.json"),
-        (ZarrError::NotFound { key: "s3://bucket/missing.zarr".into() }, StatusCode::NOT_FOUND, "missing.zarr"),
-        (ZarrError::OutOfBounds { detail: "GeoJSON feature does not intersect Zarr dataset bounds".into() }, StatusCode::NOT_FOUND, "does not intersect Zarr dataset bounds"),
-        (ZarrError::Forbidden("s3://blocked/store".into()), StatusCode::FORBIDDEN, "blocked/store"),
-        (ZarrError::UpstreamRefused { key: "s3://private/store".into(), status: 403 }, StatusCode::FORBIDDEN, "403"),
-        (ZarrError::UpstreamTimeout { key: "https://example.com/zarr.json".into(), detail: "timed out".into() }, StatusCode::GATEWAY_TIMEOUT, "zarr.json"),
-        (ZarrError::UpstreamError { key: "https://example.com/c/0/0".into(), detail: "truncated".into() }, StatusCode::BAD_GATEWAY, "c/0/0"),
-        (ZarrError::AmbiguousVariable { available: vec!["temp".into(), "precip".into()] }, StatusCode::BAD_REQUEST, "precip"),
-        (ZarrError::SelOutOfRange { dim: "time".into(), requested: "2025-01-01".into(), min: "2000-01-01".into(), max: "2000-06-01".into() }, StatusCode::BAD_REQUEST, "2000-06-01"),
-        (ZarrError::InvalidSel { detail: "conflicting sel methods for dimension \"time\"".into() }, StatusCode::BAD_REQUEST, "conflicting"),
+        (
+            ZarrError::NotAZarrStore {
+                searched: "zarr.json, .zmetadata, .zgroup, .zarray",
+            },
+            StatusCode::BAD_REQUEST,
+            "zarr.json",
+        ),
+        (
+            ZarrError::NotFound {
+                key: "s3://bucket/missing.zarr".into(),
+            },
+            StatusCode::NOT_FOUND,
+            "missing.zarr",
+        ),
+        (
+            ZarrError::OutOfBounds {
+                detail: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
+            },
+            StatusCode::NOT_FOUND,
+            "does not intersect Zarr dataset bounds",
+        ),
+        (
+            ZarrError::Forbidden("s3://blocked/store".into()),
+            StatusCode::FORBIDDEN,
+            "blocked/store",
+        ),
+        (
+            ZarrError::UpstreamRefused {
+                key: "s3://private/store".into(),
+                status: 403,
+            },
+            StatusCode::FORBIDDEN,
+            "403",
+        ),
+        (
+            ZarrError::UpstreamTimeout {
+                key: "https://example.com/zarr.json".into(),
+                detail: "timed out".into(),
+            },
+            StatusCode::GATEWAY_TIMEOUT,
+            "zarr.json",
+        ),
+        (
+            ZarrError::UpstreamError {
+                key: "https://example.com/c/0/0".into(),
+                detail: "truncated".into(),
+            },
+            StatusCode::BAD_GATEWAY,
+            "c/0/0",
+        ),
+        (
+            ZarrError::AmbiguousVariable {
+                available: vec!["temp".into(), "precip".into()],
+            },
+            StatusCode::BAD_REQUEST,
+            "precip",
+        ),
+        (
+            ZarrError::SelOutOfRange {
+                dim: "time".into(),
+                requested: "2025-01-01".into(),
+                min: "2000-01-01".into(),
+                max: "2000-06-01".into(),
+            },
+            StatusCode::BAD_REQUEST,
+            "2000-06-01",
+        ),
+        (
+            ZarrError::InvalidSel {
+                detail: "conflicting sel methods for dimension \"time\"".into(),
+            },
+            StatusCode::BAD_REQUEST,
+            "conflicting",
+        ),
         (ZarrError::UnsupportedRank(1), StatusCode::BAD_REQUEST, "1"),
-        (ZarrError::IrregularGrid { dim: "x".into(), index: 3, detail: "non-uniform spacing".into() }, StatusCode::BAD_REQUEST, "index 3"),
-        (ZarrError::UnsupportedCrs { crs: "polyconic".into(), detail: "not modelled".into() }, StatusCode::BAD_REQUEST, "polyconic"),
-        (ZarrError::UnsupportedCodec { codec: "mystery".into(), chunk_key: "c/0/0".into(), supported: SUPPORTED_CODECS }, StatusCode::NOT_IMPLEMENTED, "zstd"),
-        (ZarrError::MissingChunk { chunk_key: "temp/c/1/2".into() }, StatusCode::BAD_GATEWAY, "temp/c/1/2"),
-        (ZarrError::Codec { codec: "sharding_indexed".into(), chunk_key: "data/c/0/0".into(), detail: "crc32c mismatch".into() }, StatusCode::BAD_GATEWAY, "data/c/0/0"),
-        (ZarrError::CapExceeded { kind: "covering chunk count", computed: 512, cap: 256 }, StatusCode::BAD_REQUEST, "512"),
+        (
+            ZarrError::IrregularGrid {
+                dim: "x".into(),
+                index: 3,
+                detail: "non-uniform spacing".into(),
+            },
+            StatusCode::BAD_REQUEST,
+            "index 3",
+        ),
+        (
+            ZarrError::UnsupportedCrs {
+                crs: "polyconic".into(),
+                detail: "not modelled".into(),
+            },
+            StatusCode::BAD_REQUEST,
+            "polyconic",
+        ),
+        (
+            ZarrError::UnsupportedCodec {
+                codec: "mystery".into(),
+                chunk_key: "c/0/0".into(),
+                supported: SUPPORTED_CODECS,
+            },
+            StatusCode::NOT_IMPLEMENTED,
+            "zstd",
+        ),
+        (
+            ZarrError::MissingChunk {
+                chunk_key: "temp/c/1/2".into(),
+            },
+            StatusCode::BAD_GATEWAY,
+            "temp/c/1/2",
+        ),
+        (
+            ZarrError::Codec {
+                codec: "sharding_indexed".into(),
+                chunk_key: "data/c/0/0".into(),
+                detail: "crc32c mismatch".into(),
+            },
+            StatusCode::BAD_GATEWAY,
+            "data/c/0/0",
+        ),
+        (
+            ZarrError::CapExceeded {
+                kind: "covering chunk count",
+                computed: 512,
+                cap: 256,
+            },
+            StatusCode::BAD_REQUEST,
+            "512",
+        ),
     ];
     for (err, expected_status, expected_substr) in cases {
-        assert_eq!(zarr_error_to_response(&err).status(), expected_status, "wrong status for {err}");
-        assert!(err.to_string().contains(expected_substr), "message {:?} missing {:?}", err.to_string(), expected_substr);
+        assert_eq!(
+            zarr_error_to_response(&err).status(),
+            expected_status,
+            "wrong status for {err}"
+        );
+        assert!(
+            err.to_string().contains(expected_substr),
+            "message {:?} missing {:?}",
+            err.to_string(),
+            expected_substr
+        );
     }
 }
 
@@ -142,7 +263,11 @@ async fn zarr_remote_chunk_cache_singleflights_16_concurrent_misses() {
     for h in handles {
         assert_eq!(h.await.unwrap(), b"chunk-payload");
     }
-    assert_eq!(fetches.load(Ordering::SeqCst), 1, "16 concurrent misses must coalesce into 1 upstream fetch");
+    assert_eq!(
+        fetches.load(Ordering::SeqCst),
+        1,
+        "16 concurrent misses must coalesce into 1 upstream fetch"
+    );
     assert_eq!(cache.inflight_len(), 0, "idle inflight lock must be pruned");
 }
 
@@ -150,7 +275,10 @@ async fn zarr_remote_chunk_cache_singleflights_16_concurrent_misses() {
 fn encode_zarr_npy_writes_valid_header_and_rio_tiler_f32_mask() {
     let plane = [12.5f32, f32::NAN, -3.25, 0.0];
     let with_mask = encode_zarr_npy(&plane, 2, 2, true);
-    assert_eq!(cogzilla_kernel::f32_npy_shape(&with_mask).unwrap().0, vec![2, 2, 2]);
+    assert_eq!(
+        cogzilla_kernel::f32_npy_shape(&with_mask).unwrap().0,
+        vec![2, 2, 2]
+    );
     let vals = read_npy_f32(&with_mask);
     assert_eq!(vals[0], 12.5);
     assert!(vals[1].is_nan());
@@ -158,7 +286,10 @@ fn encode_zarr_npy_writes_valid_header_and_rio_tiler_f32_mask() {
     assert_eq!(&vals[4..8], &[f32::MAX, f32::MIN, f32::MAX, f32::MAX]);
 
     let no_mask = encode_zarr_npy(&plane, 2, 2, false);
-    assert_eq!(cogzilla_kernel::f32_npy_shape(&no_mask).unwrap().0, vec![1, 2, 2]);
+    assert_eq!(
+        cogzilla_kernel::f32_npy_shape(&no_mask).unwrap().0,
+        vec![1, 2, 2]
+    );
     let no_mask_vals = read_npy_f32(&no_mask);
     assert_eq!(no_mask_vals[0], 12.5);
     assert!(no_mask_vals[1].is_nan());
@@ -169,36 +300,82 @@ fn encode_zarr_npy_writes_valid_header_and_rio_tiler_f32_mask() {
 fn multiscale_downsample_factor_handles_cross_crs_mercator_over_epsg4326() {
     let base_res = 1.0 / 128.0;
     let tms = require_tms("WebMercatorQuad").unwrap();
-    let f_z10 = multiscale_downsample_factor(&CrsModel::WEB_MERCATOR, tms.tile_bounds(10, 163, 396, 0.0, 256).unwrap(), 256, &CrsModel::WGS84, base_res);
-    let f_z5 = multiscale_downsample_factor(&CrsModel::WEB_MERCATOR, tms.tile_bounds(5, 5, 12, 0.0, 256).unwrap(), 256, &CrsModel::WGS84, base_res);
+    let f_z10 = multiscale_downsample_factor(
+        &CrsModel::WEB_MERCATOR,
+        tms.tile_bounds(10, 163, 396, 0.0, 256).unwrap(),
+        256,
+        &CrsModel::WGS84,
+        base_res,
+    );
+    let f_z5 = multiscale_downsample_factor(
+        &CrsModel::WEB_MERCATOR,
+        tms.tile_bounds(5, 5, 12, 0.0, 256).unwrap(),
+        256,
+        &CrsModel::WGS84,
+        base_res,
+    );
     assert!(f_z10 < 1.0, "expected z10 downsample < 1.0, got {f_z10}");
-    assert!(f_z5 > 4.0 && f_z5 < 8.0, "expected z5 downsample in (4, 8), got {f_z5}");
+    assert!(
+        f_z5 > 4.0 && f_z5 < 8.0,
+        "expected z5 downsample in (4, 8), got {f_z5}"
+    );
 }
 
 #[test]
 fn zarr_query_parses_dst_crs_and_shape_mask() {
-    let q = parse_zarr_q("url=file:///tmp/x.zarr&coord_crs=EPSG:4326&dst_crs=EPSG:3857&shape_mask=false");
-    assert_eq!((q.coord_crs, q.dst_crs, q.shape_mask), (Some(4326), Some(3857), false));
+    let q = parse_zarr_q(
+        "url=file:///tmp/x.zarr&coord_crs=EPSG:4326&dst_crs=EPSG:3857&shape_mask=false",
+    );
+    assert_eq!(
+        (q.coord_crs, q.dst_crs, q.shape_mask),
+        (Some(4326), Some(3857), false)
+    );
 
     // Unsupported dst_crs preserves raw EPSG code so handlers return 400 instead of silently falling back.
     let q_bad = parse_zarr_q("dst_crs=EPSG:9999");
-    assert_eq!((q_bad.dst_crs, q_bad.shape_mask, q_bad.area_weighted), (Some(9999), true, true));
+    assert_eq!(
+        (q_bad.dst_crs, q_bad.shape_mask, q_bad.area_weighted),
+        (Some(9999), true, true)
+    );
 
-    let q_st = parse_zarr_q("categorical=true&c=10&c=20&p=10&p=90&histogram_bins=5&histogram_range=0,100&area_weighted=false");
+    let q_st = parse_zarr_q(
+        "categorical=true&c=10&c=20&p=10&p=90&histogram_bins=5&histogram_range=0,100&area_weighted=false",
+    );
     assert!(!q_st.area_weighted);
-    let opts = crate::http::ogc::build_stats_options(&q_st.common, false).expect("valid stats opts");
+    let opts =
+        crate::http::ogc::build_stats_options(&q_st.common, false).expect("valid stats opts");
     assert!(opts.categorical);
-    assert_eq!((opts.categories, opts.percentiles, opts.histogram_bins, opts.histogram_range), (Some(vec![10.0, 20.0]), vec![10.0, 90.0], 5, Some((0.0, 100.0))));
+    assert_eq!(
+        (
+            opts.categories,
+            opts.percentiles,
+            opts.histogram_bins,
+            opts.histogram_range
+        ),
+        (
+            Some(vec![10.0, 20.0]),
+            vec![10.0, 90.0],
+            5,
+            Some((0.0, 100.0))
+        )
+    );
 }
 
 #[test]
 fn reproject_bbox_between_crs_handles_4326_to_3857_and_back() {
     let wgs = [-122.5, 37.5, -122.0, 38.0];
-    let m = reproject_bbox_between_crs(wgs, &CrsModel::WGS84, &CrsModel::WEB_MERCATOR).expect("4326 -> 3857");
+    let m = reproject_bbox_between_crs(wgs, &CrsModel::WGS84, &CrsModel::WEB_MERCATOR)
+        .expect("4326 -> 3857");
     assert!(m[0] < m[2] && m[1] < m[3] && (m[0] - (-13636637.0)).abs() < 2000.0);
-    let back = reproject_bbox_between_crs(m, &CrsModel::WEB_MERCATOR, &CrsModel::WGS84).expect("3857 -> 4326");
+    let back = reproject_bbox_between_crs(m, &CrsModel::WEB_MERCATOR, &CrsModel::WGS84)
+        .expect("3857 -> 4326");
     for i in 0..4 {
-        assert!((back[i] - wgs[i]).abs() < 1e-4, "roundtrip mismatch at {i}: {} vs {}", back[i], wgs[i]);
+        assert!(
+            (back[i] - wgs[i]).abs() < 1e-4,
+            "roundtrip mismatch at {i}: {} vs {}",
+            back[i],
+            wgs[i]
+        );
     }
 }
 
@@ -224,22 +401,34 @@ async fn shard_index_cache_deduplicates_concurrent_fetches_and_bounds_memory() {
         let (raw, tot) = h.await.unwrap().unwrap();
         assert_eq!((raw.len(), tot), (16, 4096));
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "singleflight must collapse 8 callers to 1 fetch");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "singleflight must collapse 8 callers to 1 fetch"
+    );
     for i in 0..6 {
-        cache.put(Arc::from(format!("k{i}")), Bytes::from(vec![i as u8; 16]), 1024);
+        cache.put(
+            Arc::from(format!("k{i}")),
+            Bytes::from(vec![i as u8; 16]),
+            1024,
+        );
     }
-    assert!(cache.len() <= 4, "LRU budget must cap entries to <= 4 (64B / 16B)");
+    assert!(
+        cache.len() <= 4,
+        "LRU budget must cap entries to <= 4 (64B / 16B)"
+    );
     cache.clear();
     assert!(cache.is_empty());
 }
 
 #[test]
 fn zarr_render_spec_applies_algorithms_expr_colormap_and_color_formula() {
-    let render = |qs: &str, plane: &[f32], w: u32, h: u32, bbox: [f64; 4], epsg: u16, fmt: OutputFormat| {
-        let q = parse_zarr_q(qs);
-        let spec = zarr_render_spec_from_query(&q).unwrap();
-        encode_zarr_plane(plane, (w, h), bbox, epsg, &q, &spec, fmt)
-    };
+    let render =
+        |qs: &str, plane: &[f32], w: u32, h: u32, bbox: [f64; 4], epsg: u16, fmt: OutputFormat| {
+            let q = parse_zarr_q(qs);
+            let spec = zarr_render_spec_from_query(&q).unwrap();
+            encode_zarr_plane(plane, (w, h), bbox, epsg, &q, &spec, fmt)
+        };
 
     // 1. Unknown algorithm and invalid expression/color_formula must fail validation.
     for bad_qs in [
@@ -248,68 +437,235 @@ fn zarr_render_spec_applies_algorithms_expr_colormap_and_color_formula() {
         "url=/tmp/a.zarr&color_formula=NotAFormula 1.0",
         "url=/tmp/a.zarr&colormap={bad_json}",
     ] {
-        assert!(zarr_render_spec_from_query(&parse_zarr_q(bad_qs)).is_err(), "expected error for {bad_qs}");
+        assert!(
+            zarr_render_spec_from_query(&parse_zarr_q(bad_qs)).is_err(),
+            "expected error for {bad_qs}"
+        );
     }
 
     // 2. Expression b1*2+5 transforms plane values exactly in .npy output.
-    let npy = render("url=/tmp/a.zarr&expression=b1*2+5", &[10.0, 20.0, 30.0, 40.0], 2, 2, [0.0, 0.0, 2.0, 2.0], 3857, OutputFormat::Npy);
+    let npy = render(
+        "url=/tmp/a.zarr&expression=b1*2+5",
+        &[10.0, 20.0, 30.0, 40.0],
+        2,
+        2,
+        [0.0, 0.0, 2.0, 2.0],
+        3857,
+        OutputFormat::Npy,
+    );
     assert_eq!(&read_npy_f32(&npy)[..4], &[25.0, 45.0, 65.0, 85.0]);
 
     // 3. Slope on a 45-degree ramp (dz/dx = 1.0, dz/dy = 0.0) produces 45.0 deg.
     let ramp: Vec<f32> = (0..9).map(|i| (i % 3) as f32).collect();
-    let npy_s = render("url=/tmp/a.zarr&algorithm=slope", &ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, OutputFormat::Npy);
+    let npy_s = render(
+        "url=/tmp/a.zarr&algorithm=slope",
+        &ramp,
+        3,
+        3,
+        [0.0, 0.0, 3.0, 3.0],
+        3857,
+        OutputFormat::Npy,
+    );
     assert!((read_npy_f32(&npy_s)[4] - 45.0).abs() < 1e-3);
 
     // 4. Hillshade, multidirectional_hillshade, and shaded_relief PNG/NPY outputs.
-    let png_raw = render("url=/tmp/a.zarr", &ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, OutputFormat::Png);
+    let png_raw = render(
+        "url=/tmp/a.zarr",
+        &ramp,
+        3,
+        3,
+        [0.0, 0.0, 3.0, 3.0],
+        3857,
+        OutputFormat::Png,
+    );
     for qs in [
         "url=/tmp/a.zarr&algorithm=hillshade",
         "url=/tmp/a.zarr&algorithm=multidirectional_hillshade",
     ] {
-        assert_ne!(render(qs, &ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, OutputFormat::Png), png_raw, "{qs}");
+        assert_ne!(
+            render(
+                qs,
+                &ramp,
+                3,
+                3,
+                [0.0, 0.0, 3.0, 3.0],
+                3857,
+                OutputFormat::Png
+            ),
+            png_raw,
+            "{qs}"
+        );
     }
     let sr_qs = "url=/tmp/a.zarr&algorithm=shaded_relief&rescale=0,2&multidirectional=true&blend_intensity=0.7";
-    let png_sr = render(sr_qs, &ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, OutputFormat::Png);
+    let png_sr = render(
+        sr_qs,
+        &ramp,
+        3,
+        3,
+        [0.0, 0.0, 3.0, 3.0],
+        3857,
+        OutputFormat::Png,
+    );
     assert!(matches!(png_sr[25], 2 | 6) && png_sr != png_raw);
-    let npy_sr = render(sr_qs, &ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, OutputFormat::Npy);
-    let npy_sr_hdr = std::str::from_utf8(&npy_sr[10..npy_sr.iter().position(|&b| b == b'\n').unwrap() + 1]).unwrap();
-    assert!(npy_sr_hdr.contains("'descr': '|u1'") && npy_sr_hdr.contains("'shape': (4, 3, 3)"), "{npy_sr_hdr}");
+    let npy_sr = render(
+        sr_qs,
+        &ramp,
+        3,
+        3,
+        [0.0, 0.0, 3.0, 3.0],
+        3857,
+        OutputFormat::Npy,
+    );
+    let npy_sr_hdr =
+        std::str::from_utf8(&npy_sr[10..npy_sr.iter().position(|&b| b == b'\n').unwrap() + 1])
+            .unwrap();
+    assert!(
+        npy_sr_hdr.contains("'descr': '|u1'") && npy_sr_hdr.contains("'shape': (4, 3, 3)"),
+        "{npy_sr_hdr}"
+    );
 
     // 4b. Curvature on oblique z = 1e-3 * x * y evaluates Gaussian = -1e-6 and scales EPSG:4326 into m^-2.
-    let saddle: Vec<f32> = (0..9).map(|i| (1e-3 * (((i % 3) as f64 - 1.0) * 10.0) * ((1.0 - (i / 3) as f64) * 10.0)) as f32).collect();
-    let kg_qs = "url=/tmp/a.zarr&algorithm=curvature&algorithm_params=%7B%22kind%22%3A%22gaussian%22%7D";
-    assert!((read_npy_f32(&render(kg_qs, &saddle, 3, 3, [0.0, 0.0, 30.0, 30.0], 3857, OutputFormat::Npy))[4] + 1e-6).abs() < 1e-8);
-    let center_kg = read_npy_f32(&render(kg_qs, &saddle, 3, 3, [0.0, 0.0, 0.0003, 0.0003], 4326, OutputFormat::Npy))[4];
-    assert!(center_kg.abs() > 0.0 && center_kg.abs() < 1e-4, "4326 Gaussian={center_kg}");
-    assert_eq!(&render("url=/tmp/a.zarr&algorithm=curvature", &saddle, 3, 3, [0.0, 0.0, 30.0, 30.0], 3857, OutputFormat::Png)[0..4], b"\x89PNG");
+    let saddle: Vec<f32> = (0..9)
+        .map(|i| (1e-3 * (((i % 3) as f64 - 1.0) * 10.0) * ((1.0 - (i / 3) as f64) * 10.0)) as f32)
+        .collect();
+    let kg_qs =
+        "url=/tmp/a.zarr&algorithm=curvature&algorithm_params=%7B%22kind%22%3A%22gaussian%22%7D";
+    assert!(
+        (read_npy_f32(&render(
+            kg_qs,
+            &saddle,
+            3,
+            3,
+            [0.0, 0.0, 30.0, 30.0],
+            3857,
+            OutputFormat::Npy
+        ))[4]
+            + 1e-6)
+            .abs()
+            < 1e-8
+    );
+    let center_kg = read_npy_f32(&render(
+        kg_qs,
+        &saddle,
+        3,
+        3,
+        [0.0, 0.0, 0.0003, 0.0003],
+        4326,
+        OutputFormat::Npy,
+    ))[4];
+    assert!(
+        center_kg.abs() > 0.0 && center_kg.abs() < 1e-4,
+        "4326 Gaussian={center_kg}"
+    );
+    assert_eq!(
+        &render(
+            "url=/tmp/a.zarr&algorithm=curvature",
+            &saddle,
+            3,
+            3,
+            [0.0, 0.0, 30.0, 30.0],
+            3857,
+            OutputFormat::Png
+        )[0..4],
+        b"\x89PNG"
+    );
 
     // 4c. Roughness and TPI match GDAL 3x3 exact formulas in Zarr.
     let spike = [10.0f32, 12.0, 14.0, 8.0, 25.0, 11.0, 6.0, 9.0, 15.0];
-    for (qs, expected) in [("url=/tmp/a.zarr&algorithm=roughness", 19.0f32), ("url=/tmp/a.zarr&algorithm=tpi", 14.375f32)] {
-        let got = read_npy_f32(&render(qs, &spike, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, OutputFormat::Npy))[4];
-        assert!((got - expected).abs() < 1e-4, "{qs}: got={got} want={expected}");
+    for (qs, expected) in [
+        ("url=/tmp/a.zarr&algorithm=roughness", 19.0f32),
+        ("url=/tmp/a.zarr&algorithm=tpi", 14.375f32),
+    ] {
+        let got = read_npy_f32(&render(
+            qs,
+            &spike,
+            3,
+            3,
+            [0.0, 0.0, 3.0, 3.0],
+            3857,
+            OutputFormat::Npy,
+        ))[4];
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "{qs}: got={got} want={expected}"
+        );
     }
 
     // 5. Rescaled custom JSON colormap [0, 100] matches direct lookup on [0.0, 255.0].
-    let cm_qs = "colormap=%7B%220%22%3A%5B255%2C0%2C0%2C255%5D%2C%22255%22%3A%5B0%2C0%2C255%2C255%5D%7D";
+    let cm_qs =
+        "colormap=%7B%220%22%3A%5B255%2C0%2C0%2C255%5D%2C%22255%22%3A%5B0%2C0%2C255%2C255%5D%7D";
     assert_eq!(
-        render(&format!("url=/tmp/a.zarr&rescale=0,100&{cm_qs}"), &[0.0, 100.0], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, OutputFormat::Png),
-        render(&format!("url=/tmp/a.zarr&{cm_qs}"), &[0.0, 255.0], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, OutputFormat::Png),
+        render(
+            &format!("url=/tmp/a.zarr&rescale=0,100&{cm_qs}"),
+            &[0.0, 100.0],
+            2,
+            1,
+            [0.0, 0.0, 2.0, 1.0],
+            3857,
+            OutputFormat::Png
+        ),
+        render(
+            &format!("url=/tmp/a.zarr&{cm_qs}"),
+            &[0.0, 255.0],
+            2,
+            1,
+            [0.0, 0.0, 2.0, 1.0],
+            3857,
+            OutputFormat::Png
+        ),
     );
 
     // 6. Color formula modifies rendered PNG bytes.
     assert_ne!(
-        render("url=/tmp/a.zarr", &[64.0, 128.0], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, OutputFormat::Png),
-        render("url=/tmp/a.zarr&rescale=0,255&color_formula=Gamma%20RGB%202.0", &[64.0, 128.0], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, OutputFormat::Png),
+        render(
+            "url=/tmp/a.zarr",
+            &[64.0, 128.0],
+            2,
+            1,
+            [0.0, 0.0, 2.0, 1.0],
+            3857,
+            OutputFormat::Png
+        ),
+        render(
+            "url=/tmp/a.zarr&rescale=0,255&color_formula=Gamma%20RGB%202.0",
+            &[64.0, 128.0],
+            2,
+            1,
+            [0.0, 0.0, 2.0, 1.0],
+            3857,
+            OutputFormat::Png
+        ),
     );
 
     // 7. Terrarium on .npy produces 4-band uint8 (R, G, B, mask) and on .tif produces RGBA GeoTIFF.
-    let npy_ter = render("url=/tmp/a.zarr&algorithm=terrarium", &[100.0, 200.5], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, OutputFormat::Npy);
+    let npy_ter = render(
+        "url=/tmp/a.zarr&algorithm=terrarium",
+        &[100.0, 200.5],
+        2,
+        1,
+        [0.0, 0.0, 2.0, 1.0],
+        3857,
+        OutputFormat::Npy,
+    );
     let hdr_t = npy_ter.iter().position(|&b| b == b'\n').unwrap() + 1;
     let hdr_str = std::str::from_utf8(&npy_ter[10..hdr_t]).unwrap();
-    assert!(hdr_str.contains("'|u1'") && hdr_str.contains("(4, 1, 2)"), "{hdr_str}");
+    assert!(
+        hdr_str.contains("'|u1'") && hdr_str.contains("(4, 1, 2)"),
+        "{hdr_str}"
+    );
     assert_eq!(&npy_ter[hdr_t..], &[128, 128, 100, 200, 0, 128, 255, 255]);
-    assert_eq!(&render("url=/tmp/a.zarr&algorithm=terrarium", &[100.0, 200.5], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, OutputFormat::RawF32)[..2], b"II");
+    assert_eq!(
+        &render(
+            "url=/tmp/a.zarr&algorithm=terrarium",
+            &[100.0, 200.5],
+            2,
+            1,
+            [0.0, 0.0, 2.0, 1.0],
+            3857,
+            OutputFormat::RawF32
+        )[..2],
+        b"II"
+    );
 }
 
 #[tokio::test]
@@ -333,9 +689,7 @@ async fn zarr_error_to_response_redacts_signed_urls_and_credentials() {
             key: signed.into(),
             detail: format!("timeout on {signed}"),
         },
-        ZarrError::NotFound {
-            key: signed.into(),
-        },
+        ZarrError::NotFound { key: signed.into() },
         ZarrError::Io {
             key: signed.into(),
             message: format!("io error reading {signed}"),
@@ -402,7 +756,12 @@ fn zarr_output_format_quality_tile_size_resample_and_sel_parity() {
     let q_webp40 = parse_zarr_q("url=/tmp/a.zarr&quality=40");
     assert_eq!(
         parse_output_format(Some("webp"), &q_webp40).unwrap(),
-        (OutputFormat::Webp { quality: Some(40.0) }, "image/webp")
+        (
+            OutputFormat::Webp {
+                quality: Some(40.0)
+            },
+            "image/webp"
+        )
     );
     let q_jpg50 = parse_zarr_q("url=/tmp/a.zarr&quality=50");
     assert_eq!(
@@ -419,9 +778,18 @@ fn zarr_output_format_quality_tile_size_resample_and_sel_parity() {
     let err_0x = resolve_zarr_tile_size(&q_plain, "WebMercatorQuad", 256, Some(0)).unwrap_err();
     assert_eq!(zarr_error_status(&err_0x), StatusCode::BAD_REQUEST);
     let q_ts128 = parse_zarr_q("url=/tmp/a.zarr&tilesize=128");
-    assert_eq!(resolve_zarr_tile_size(&q_ts128, "WebMercatorQuad", 256, Some(2)).unwrap(), 512);
-    assert_eq!(resolve_zarr_tile_size(&q_ts128, "WebMercatorQuad", 256, None).unwrap(), 128);
-    assert_eq!(resolve_zarr_tile_size(&q_plain, "Custom512", 512, Some(2)).unwrap(), 1024);
+    assert_eq!(
+        resolve_zarr_tile_size(&q_ts128, "WebMercatorQuad", 256, Some(2)).unwrap(),
+        512
+    );
+    assert_eq!(
+        resolve_zarr_tile_size(&q_ts128, "WebMercatorQuad", 256, None).unwrap(),
+        128
+    );
+    assert_eq!(
+        resolve_zarr_tile_size(&q_plain, "Custom512", 512, Some(2)).unwrap(),
+        1024
+    );
 
     // 5. Unknown resampling= / resample= returns 400 instead of silently falling back to Nearest.
     for qs in [
@@ -434,12 +802,20 @@ fn zarr_output_format_quality_tile_size_resample_and_sel_parity() {
     }
 
     // 6. sel=a=1,b=2 comma-splitting parity with STAC without breaking ranges or multi-value lists.
-    assert_eq!(parse_zarr_q("url=/tmp/a.zarr&sel=a=1,b=2").common.zarr_sel, vec!["a=1", "b=2"]);
     assert_eq!(
-        parse_zarr_q("url=/tmp/a.zarr&sel=time=2024-01-01..2024-01-05").common.zarr_sel,
+        parse_zarr_q("url=/tmp/a.zarr&sel=a=1,b=2").common.zarr_sel,
+        vec!["a=1", "b=2"]
+    );
+    assert_eq!(
+        parse_zarr_q("url=/tmp/a.zarr&sel=time=2024-01-01..2024-01-05")
+            .common
+            .zarr_sel,
         vec!["time=2024-01-01..2024-01-05"]
     );
-    assert_eq!(parse_zarr_q("url=/tmp/a.zarr&sel=band=1,2").common.zarr_sel, vec!["band=1,2"]);
+    assert_eq!(
+        parse_zarr_q("url=/tmp/a.zarr&sel=band=1,2").common.zarr_sel,
+        vec!["band=1,2"]
+    );
 }
 
 #[tokio::test]
@@ -457,7 +833,15 @@ async fn zarr_http_routes_f32_gif_scale_and_resampling_parity() {
     cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
         .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-        .array_meta("temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "temp",
+            &[4, 4],
+            &[4, 4],
+            "<f4",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .chunk("temp", &[0, 0], grid_bytes)
         .write_to_dir(&dir);
 
@@ -467,7 +851,10 @@ async fn zarr_http_routes_f32_gif_scale_and_resampling_parity() {
     // .f32 on preview returns raw little-endian float32 bytes (not PNG).
     let (st, hdrs, body) = zarr_get(&engine, &format!("/zarr/preview/4x4.f32?url={url}")).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(hdrs.get(hyper::header::CONTENT_TYPE).unwrap(), "application/octet-stream");
+    assert_eq!(
+        hdrs.get(hyper::header::CONTENT_TYPE).unwrap(),
+        "application/octet-stream"
+    );
     assert_eq!(body.len(), 4 * 4 * 4);
     assert!(!body.starts_with(b"\x89PNG"));
     let got: Vec<f32> = body
@@ -477,22 +864,34 @@ async fn zarr_http_routes_f32_gif_scale_and_resampling_parity() {
     assert!((got[0] - 10.0).abs() < 1e-3 && (got[15] - 85.0).abs() < 1e-3);
 
     // .f32 on tile returns raw float32 bytes (256*256*4) with application/octet-stream.
-    let (st_t, hdrs_t, body_t) =
-        zarr_get(&engine, &format!("/zarr/tiles/WebMercatorQuad/0/0/0.f32?url={url}")).await;
+    let (st_t, hdrs_t, body_t) = zarr_get(
+        &engine,
+        &format!("/zarr/tiles/WebMercatorQuad/0/0/0.f32?url={url}"),
+    )
+    .await;
     assert_eq!(st_t, StatusCode::OK);
-    assert_eq!(hdrs_t.get(hyper::header::CONTENT_TYPE).unwrap(), "application/octet-stream");
+    assert_eq!(
+        hdrs_t.get(hyper::header::CONTENT_TYPE).unwrap(),
+        "application/octet-stream"
+    );
     assert_eq!(body_t.len(), 256 * 256 * 4);
 
     // .gif returns 400 on both tiles and preview.
-    let (st_gif_t, _, _) =
-        zarr_get(&engine, &format!("/zarr/tiles/WebMercatorQuad/0/0/0.gif?url={url}")).await;
+    let (st_gif_t, _, _) = zarr_get(
+        &engine,
+        &format!("/zarr/tiles/WebMercatorQuad/0/0/0.gif?url={url}"),
+    )
+    .await;
     assert_eq!(st_gif_t, StatusCode::BAD_REQUEST);
     let (st_gif_p, _, _) = zarr_get(&engine, &format!("/zarr/preview.gif?url={url}")).await;
     assert_eq!(st_gif_p, StatusCode::BAD_REQUEST);
 
     // @8x returns 400.
-    let (st_8x, _, _) =
-        zarr_get(&engine, &format!("/zarr/tiles/WebMercatorQuad/0/0/0@8x.png?url={url}")).await;
+    let (st_8x, _, _) = zarr_get(
+        &engine,
+        &format!("/zarr/tiles/WebMercatorQuad/0/0/0@8x.png?url={url}"),
+    )
+    .await;
     assert_eq!(st_8x, StatusCode::BAD_REQUEST);
 
     // Unknown resampling=bogus returns 422 (consistent with /cog/tiles).
@@ -510,7 +909,10 @@ async fn zarr_http_routes_f32_gif_scale_and_resampling_parity() {
     )
     .await;
     assert_eq!(st_w40, StatusCode::OK);
-    assert_eq!(hdrs_w40.get(hyper::header::CONTENT_TYPE).unwrap(), "image/webp");
+    assert_eq!(
+        hdrs_w40.get(hyper::header::CONTENT_TYPE).unwrap(),
+        "image/webp"
+    );
     let (st_w100, _, body_w100) = zarr_get(
         &engine,
         &format!("/zarr/preview/32x32.webp?url={url}&rescale=0,100&quality=100"),
@@ -525,7 +927,10 @@ async fn zarr_http_routes_f32_gif_scale_and_resampling_parity() {
     )
     .await;
     assert_eq!(st_j50, StatusCode::OK);
-    assert_eq!(hdrs_j50.get(hyper::header::CONTENT_TYPE).unwrap(), "image/jpeg");
+    assert_eq!(
+        hdrs_j50.get(hyper::header::CONTENT_TYPE).unwrap(),
+        "image/jpeg"
+    );
     let (st_j95, _, body_j95) = zarr_get(
         &engine,
         &format!("/zarr/preview/32x32.jpg?url={url}&rescale=0,100&quality=95"),
@@ -663,9 +1068,13 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
 
     for (mk, expected, label) in cases {
         let direct = classify_zarr_error(&mk()).status();
-        let via_tiler = crate::http::responses::error_to_http_response(&zarr_err_to_tiler_err(mk())).status();
+        let via_tiler =
+            crate::http::responses::error_to_http_response(&zarr_err_to_tiler_err(mk())).status();
         assert_eq!(direct, expected, "{label}: classify_zarr_error mismatch");
-        assert_eq!(via_tiler, expected, "{label}: zarr_err_to_tiler_err -> error_to_http_response mismatch");
+        assert_eq!(
+            via_tiler, expected,
+            "{label}: zarr_err_to_tiler_err -> error_to_http_response mismatch"
+        );
     }
 
     // SourceChanged intentionally differs between direct Zarr (500 + Vary: Accept, no retry header)
@@ -696,11 +1105,31 @@ fn issue_937_tiler_err_preserves_upstream_and_not_implemented_statuses() {
     use cogzilla_tiler::TilerError;
 
     let cases: Vec<(TilerError, StatusCode, &str)> = vec![
-        (TilerError::Upstream("upstream 502".into()), StatusCode::BAD_GATEWAY, "BadGateway"),
-        (TilerError::RequestTimeout("upstream timed out".into()), StatusCode::REQUEST_TIMEOUT, "RequestTimeout"),
-        (TilerError::NotImplemented("unsupported codec".into()), StatusCode::NOT_IMPLEMENTED, "NotImplemented"),
-        (TilerError::NotFound("missing".into()), StatusCode::NOT_FOUND, "NotFound"),
-        (TilerError::Io(IoError::Forbidden("ssrf".into())), StatusCode::FORBIDDEN, "Io(Forbidden)"),
+        (
+            TilerError::Upstream("upstream 502".into()),
+            StatusCode::BAD_GATEWAY,
+            "BadGateway",
+        ),
+        (
+            TilerError::RequestTimeout("upstream timed out".into()),
+            StatusCode::REQUEST_TIMEOUT,
+            "RequestTimeout",
+        ),
+        (
+            TilerError::NotImplemented("unsupported codec".into()),
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+        ),
+        (
+            TilerError::NotFound("missing".into()),
+            StatusCode::NOT_FOUND,
+            "NotFound",
+        ),
+        (
+            TilerError::Io(IoError::Forbidden("ssrf".into())),
+            StatusCode::FORBIDDEN,
+            "Io(Forbidden)",
+        ),
         (
             TilerError::Io(IoError::Fs(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -739,11 +1168,35 @@ async fn issue_1215_zarr_query_validation_and_bidx_bounds() {
     cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
         .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-        .array_meta("band", &[3], &[3], "<i4", &["band"], serde_json::Value::Null, serde_json::json!({}))
+        .array_meta(
+            "band",
+            &[3],
+            &[3],
+            "<i4",
+            &["band"],
+            serde_json::Value::Null,
+            serde_json::json!({}),
+        )
         .chunk("band", &[0], i32_bytes(&[1, 2, 3]))
-        .array_meta("temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "temp",
+            &[4, 4],
+            &[4, 4],
+            "<f4",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .chunk("temp", &[0, 0], f32_bytes(&grid))
-        .array_meta("stack", &[3, 4, 4], &[3, 4, 4], "<f4", &["band", "y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+        .array_meta(
+            "stack",
+            &[3, 4, 4],
+            &[3, 4, 4],
+            "<f4",
+            &["band", "y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
         .chunk("stack", &[0, 0, 0], f32_bytes(&stack))
         .write_to_dir(&dir);
 
@@ -785,7 +1238,8 @@ async fn issue_1215_zarr_query_validation_and_bidx_bounds() {
 
     // Out-of-range bidx must return 400 Bad Request (consistent with /cog/tiles).
     for (var, bidx) in [("temp", 99), ("stack", 4)] {
-        let uri = format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable={var}&bidx={bidx}");
+        let uri =
+            format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable={var}&bidx={bidx}");
         let (st, _, body) = zarr_get(&engine, &uri).await;
         assert_eq!(
             st,
@@ -801,7 +1255,9 @@ async fn issue_1215_zarr_query_validation_and_bidx_bounds() {
             "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable=temp&colormap_name=viridis&rescale=0,100&nodata=-9999&return_mask=true&unscale=false&buffer=0&bidx=1&resampling=bilinear&tilesize=256&padding=16"
         ),
         format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable=stack&bidx=2"),
-        format!("/zarr/preview.png?url={url}&variable=temp&max_size=64&width=32&height=32&dst_crs=EPSG:3857"),
+        format!(
+            "/zarr/preview.png?url={url}&variable=temp&max_size=64&width=32&height=32&dst_crs=EPSG:3857"
+        ),
         format!("/zarr/statistics?url={url}&variable=temp&expression=b1*2&p=50"),
         format!("/zarr/point/1.5,1.5?url={url}&variable=temp&coord_crs=EPSG:4326"),
     ];
@@ -822,10 +1278,7 @@ async fn issue_1215_zarr_query_validation_and_bidx_bounds() {
 async fn zarr_info_and_point_resolve_and_refuse_crs_attrs_issue_1266() {
     use serde_json::{Value, json};
 
-    let base = std::env::temp_dir().join(format!(
-        "cogzilla_zarr_crs_1266_{}",
-        std::process::id()
-    ));
+    let base = std::env::temp_dir().join(format!("cogzilla_zarr_crs_1266_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
@@ -833,13 +1286,23 @@ async fn zarr_info_and_point_resolve_and_refuse_crs_attrs_issue_1266() {
         let dir = base.join(name);
         let xs: Vec<f64> = (0..4).map(|i| 400_000.0 + (i as f64) * 30.0).collect();
         let ys: Vec<f64> = (0..4).map(|i| 3_800_000.0 - (i as f64) * 30.0).collect();
-        let vals: Vec<u8> = (0..16).flat_map(|i| (100.0 + i as f32).to_le_bytes()).collect();
+        let vals: Vec<u8> = (0..16)
+            .flat_map(|i| (100.0 + i as f32).to_le_bytes())
+            .collect();
         cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
             .consolidated(true)
             .group_attrs(group_attrs)
             .coord_f64("x", &xs, json!({}))
             .coord_f64("y", &ys, json!({}))
-            .array_meta("band", &[4, 4], &[4, 4], "float32", &["y", "x"], json!("NaN"), json!({}))
+            .array_meta(
+                "band",
+                &[4, 4],
+                &[4, 4],
+                "float32",
+                &["y", "x"],
+                json!("NaN"),
+                json!({}),
+            )
             .chunk("band", &[0, 0], vals)
             .write_to_dir(&dir);
         dir.to_string_lossy().to_string()
@@ -895,7 +1358,11 @@ async fn zarr_info_and_point_resolve_and_refuse_crs_attrs_issue_1266() {
 
     // 2. Uninterpretable CRS attributes & CRS-less UTM store -> 400 naming the attribute
     let refused_cases = [
-        ("bad_wkt2", "proj:wkt2", json!({"proj:wkt2": r#"PROJCRS["Custom",CS[Cartesian,2]]"#})),
+        (
+            "bad_wkt2",
+            "proj:wkt2",
+            json!({"proj:wkt2": r#"PROJCRS["Custom",CS[Cartesian,2]]"#}),
+        ),
         (
             "bad_projjson",
             "proj:projjson",
@@ -906,7 +1373,11 @@ async fn zarr_info_and_point_resolve_and_refuse_crs_attrs_issue_1266() {
             "proj:code",
             json!({"proj:code": "urn:ogc:def:crs:EPSG::32611"}),
         ),
-        ("bad_proj_epsg", "proj:epsg", json!({"proj:epsg": "not-a-code"})),
+        (
+            "bad_proj_epsg",
+            "proj:epsg",
+            json!({"proj:epsg": "not-a-code"}),
+        ),
         ("bad_crs", "crs", json!({"crs": "custom-crs"})),
         ("no_crs_utm", "missing", json!({})),
     ];

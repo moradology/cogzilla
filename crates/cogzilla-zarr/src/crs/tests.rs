@@ -1,5 +1,5 @@
 use super::*;
-use crate::{fixture::ZarrFixtureBuilder, ZarrHierarchy};
+use crate::{ZarrHierarchy, fixture::ZarrFixtureBuilder};
 use cogzilla_proj::wkt::DeclaredProjection;
 
 fn parse_linear_unit_metres(raw: &str) -> Option<f64> {
@@ -39,7 +39,10 @@ async fn geozarr_proj_and_unmodellable_crs_are_handled_explicitly() {
     .await
     .unwrap();
     assert_eq!(crs1.epsg, Some(32610));
-    assert!(matches!(crs1.model.projection(), Projection::TransverseMercator(_)));
+    assert!(matches!(
+        crs1.model.projection(),
+        Projection::TransverseMercator(_)
+    ));
 
     // 2. Unmodellable CF grid_mapping must return UnsupportedCrs (never silent 4326!)
     let err = resolve_cf_grid_mapping(serde_json::json!({"grid_mapping_name": "polyconic"}))
@@ -126,26 +129,75 @@ async fn resolves_cf_geos_omerc_rotated_pole_and_krovak_with_units() {
                 "crs_wkt": "PROJCRS[\"S-JTSK / Krovak East North\",ID[\"EPSG\",5514]]"
             }),
         )
-        .array_meta("b_geos", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"grid_mapping": "gm_geos_x"}))
-        .array_meta("b_geos_fixed", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"grid_mapping": "gm_geos_fixed"}))
-        .array_meta("b_omerc", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"grid_mapping": "gm_omerc"}))
-        .array_meta("b_rot", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"grid_mapping": "gm_rot"}))
-        .array_meta("b_krovak", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"grid_mapping": "gm_krovak"}))
+        .array_meta(
+            "b_geos",
+            &[8, 8],
+            &[8, 8],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"grid_mapping": "gm_geos_x"}),
+        )
+        .array_meta(
+            "b_geos_fixed",
+            &[8, 8],
+            &[8, 8],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"grid_mapping": "gm_geos_fixed"}),
+        )
+        .array_meta(
+            "b_omerc",
+            &[8, 8],
+            &[8, 8],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"grid_mapping": "gm_omerc"}),
+        )
+        .array_meta(
+            "b_rot",
+            &[8, 8],
+            &[8, 8],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"grid_mapping": "gm_rot"}),
+        )
+        .array_meta(
+            "b_krovak",
+            &[8, 8],
+            &[8, 8],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"grid_mapping": "gm_krovak"}),
+        )
         .build_memory();
     let h = ZarrHierarchy::open(&s).await.unwrap();
     let g = h.group(None).unwrap();
 
-    let geos_rad = resolve_crs_with_units(&g, g.array("b_geos").unwrap(), Some("rad"), Some("rad")).unwrap();
+    let geos_rad =
+        resolve_crs_with_units(&g, g.array("b_geos").unwrap(), Some("rad"), Some("rad")).unwrap();
     assert!((geos_rad.model.linear_unit().metres() - 35_786_023.0).abs() < 1e-6);
-    let geos_m = resolve_crs_with_units(&g, g.array("b_geos").unwrap(), Some("m"), Some("m")).unwrap();
+    let geos_m =
+        resolve_crs_with_units(&g, g.array("b_geos").unwrap(), Some("m"), Some("m")).unwrap();
     assert!((geos_m.model.linear_unit().metres() - 1.0).abs() < 1e-9);
-    assert!(resolve_crs_with_units(&g, g.array("b_geos").unwrap(), Some("rad"), Some("m")).is_err());
+    assert!(
+        resolve_crs_with_units(&g, g.array("b_geos").unwrap(), Some("rad"), Some("m")).is_err()
+    );
 
     let geos_fixed = resolve_crs(&g, g.array("b_geos_fixed").unwrap()).unwrap();
-    assert!(matches!(geos_fixed.model.projection(), Projection::Geostationary(p) if p.sweep() == SweepAxis::Y));
+    assert!(
+        matches!(geos_fixed.model.projection(), Projection::Geostationary(p) if p.sweep() == SweepAxis::Y)
+    );
 
     let omerc = resolve_crs(&g, g.array("b_omerc").unwrap()).unwrap();
-    assert!(matches!(omerc.model.projection(), Projection::HotineObliqueMercator(_)));
+    assert!(matches!(
+        omerc.model.projection(),
+        Projection::HotineObliqueMercator(_)
+    ));
 
     let rot = resolve_crs(&g, g.array("b_rot").unwrap()).unwrap();
     assert!(matches!(rot.model.projection(), Projection::RotatedPole(_)));
@@ -162,7 +214,15 @@ async fn resolve_with_attrs(
     let s = ZarrFixtureBuilder::v3()
         .consolidated(true)
         .group_attrs(group_attrs)
-        .array_meta("band", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), array_attrs)
+        .array_meta(
+            "band",
+            &[8, 8],
+            &[8, 8],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            array_attrs,
+        )
         .build_memory();
     let h = ZarrHierarchy::open(&s).await.unwrap();
     let g = h.group(None).unwrap();
@@ -188,7 +248,10 @@ async fn resolves_crs_wkt2_projjson_and_string_codes_issue_1266() {
     .await
     .unwrap();
     assert_eq!(c.epsg, Some(32611));
-    assert!(matches!(c.model.projection(), Projection::TransverseMercator(_)));
+    assert!(matches!(
+        c.model.projection(),
+        Projection::TransverseMercator(_)
+    ));
 
     // 1b. Array attribute `crs` as WKT2 and PROJJSON object
     let c = resolve_with_attrs(
@@ -259,12 +322,9 @@ async fn resolves_crs_wkt2_projjson_and_string_codes_issue_1266() {
         ("epsg", "epsg:32611"),
         ("epsg_code", "32611"),
     ] {
-        let c = resolve_with_attrs(
-            serde_json::json!({k: v}),
-            serde_json::json!({}),
-        )
-        .await
-        .unwrap();
+        let c = resolve_with_attrs(serde_json::json!({k: v}), serde_json::json!({}))
+            .await
+            .unwrap();
         assert_eq!(c.epsg, Some(32611), "failed for {k}={v}");
     }
 
@@ -302,7 +362,10 @@ async fn refuses_uninterpretable_crs_attributes_naming_the_attribute_issue_1266(
             "proj:wkt2",
             serde_json::json!({"proj:wkt2": r#"PROJCRS["Custom",UNIT["metre",1,ID["EPSG",9001]]]"#}),
         ),
-        ("proj:wkt2", serde_json::json!({"proj:wkt2": "not valid wkt"})),
+        (
+            "proj:wkt2",
+            serde_json::json!({"proj:wkt2": "not valid wkt"}),
+        ),
         ("proj:wkt2", serde_json::json!({"proj:wkt2": ""})),
         ("proj:wkt2", serde_json::json!({"proj:wkt2": 42})),
         // `proj:projjson` without top-level EPSG id (must NOT fall back to base_crs.id = 4326!)
@@ -331,8 +394,14 @@ async fn refuses_uninterpretable_crs_attributes_naming_the_attribute_issue_1266(
         ("proj:epsg", serde_json::json!({"proj:epsg": -1})),
         ("proj:epsg", serde_json::json!({"proj:epsg": true})),
         ("epsg", serde_json::json!({"epsg": "abc"})),
-        ("crs", serde_json::json!({"crs": "urn:ogc:def:crs:EPSG::32611"})),
-        ("crs", serde_json::json!({"crs": {"type": "ProjectedCRS", "name": "No ID"}})),
+        (
+            "crs",
+            serde_json::json!({"crs": "urn:ogc:def:crs:EPSG::32611"}),
+        ),
+        (
+            "crs",
+            serde_json::json!({"crs": {"type": "ProjectedCRS", "name": "No ID"}}),
+        ),
         ("crs", serde_json::json!({"crs": 32611})),
         // Controls: WKT without authority and non-EPSG `proj:code`
         (
@@ -420,7 +489,10 @@ async fn default_epsg_4326_applies_only_for_no_crs_with_geographic_coords() {
         .await
         .unwrap();
     assert_eq!(geo_utm.crs.epsg, Some(32611));
-    assert!(matches!(geo_utm.crs.model.projection(), Projection::TransverseMercator(_)));
+    assert!(matches!(
+        geo_utm.crs.model.projection(),
+        Projection::TransverseMercator(_)
+    ));
 }
 
 #[tokio::test]
@@ -560,7 +632,10 @@ async fn cf_mercator_uses_projection_parameters_issue_1255() {
     .await
     .unwrap();
     assert_eq!(crs_3832.epsg, Some(3832));
-    assert!(matches!(crs_3832.model.projection(), Projection::Mercator(_)));
+    assert!(matches!(
+        crs_3832.model.projection(),
+        Projection::Mercator(_)
+    ));
     let ref_3832 = CrsModel::from_epsg(3832).unwrap();
     assert_eq!(crs_3832.model, ref_3832);
     // A point at (160.0°E, 10.0°N) must round-trip near 160°E (NOT 10°E!)
@@ -586,7 +661,10 @@ async fn cf_mercator_uses_projection_parameters_issue_1255() {
     .await
     .unwrap();
     assert_eq!(crs_3994.epsg, Some(3994));
-    assert!(matches!(crs_3994.model.projection(), Projection::Mercator(_)));
+    assert!(matches!(
+        crs_3994.model.projection(),
+        Projection::Mercator(_)
+    ));
     let ref_3994 = CrsModel::from_epsg(3994).unwrap();
     assert_eq!(crs_3994.model, ref_3994);
     let (mx, my) = ref_3994.from_lonlat_deg(170.0, -45.0);
@@ -609,13 +687,9 @@ async fn cf_mercator_uses_projection_parameters_issue_1255() {
     .await
     .unwrap();
     assert_eq!(crs_1sp.epsg, None);
-    let expected_1sp = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::Mercator(Mercator::new_1sp(
-        Ellipsoid::WGS84,
-        110.0,
-        0.997,
-        3_900_000.0,
-        900_000.0,
-    )));
+    let expected_1sp = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::Mercator(
+        Mercator::new_1sp(Ellipsoid::WGS84, 110.0, 0.997, 3_900_000.0, 900_000.0),
+    ));
     assert_eq!(crs_1sp.model, expected_1sp);
     // At origin (110°E, 0°N), easting/northing must equal false_easting/false_northing
     let (ox, oy) = crs_1sp.model.from_lonlat_deg(110.0, 0.0);
@@ -687,7 +761,10 @@ async fn cf_mercator_uses_projection_parameters_issue_1255() {
     }))
     .await
     .unwrap();
-    assert!(matches!(crs_shifted_sphere.model.projection(), Projection::Mercator(_)));
+    assert!(matches!(
+        crs_shifted_sphere.model.projection(),
+        Projection::Mercator(_)
+    ));
 
     // Custom earth_radius must NOT collapse to EPSG:3857
     let crs_custom_r = resolve_cf_grid_mapping(serde_json::json!({
@@ -722,7 +799,10 @@ async fn cf_earth_radius_builds_spherical_ellipsoid_issue_1256() {
     let mut equal_axes = BTreeMap::new();
     equal_axes.insert("semi_major_axis".into(), serde_json::json!(6_371_229.0));
     equal_axes.insert("semi_minor_axis".into(), serde_json::json!(6_371_229.0));
-    assert_eq!(parse_cf_ellipsoid(&equal_axes), Ellipsoid::sphere(6_371_229.0));
+    assert_eq!(
+        parse_cf_ellipsoid(&equal_axes),
+        Ellipsoid::sphere(6_371_229.0)
+    );
 
     // Control: semi_major_axis alone (no earth_radius, no semi_minor_axis/inverse_flattening)
     // preserves WGS84 flattening
@@ -740,24 +820,28 @@ async fn cf_earth_radius_builds_spherical_ellipsoid_issue_1256() {
     }))
     .await
     .unwrap();
-    let expected_lcc = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::LambertConformalConic(LambertConformalConic::new_1sp(
-        Ellipsoid::sphere(6_371_229.0),
-        38.5,
-        262.5,
-        1.0,
-        0.0,
-        0.0,
-    )));
+    let expected_lcc = cogzilla_proj::CrsModel::new(
+        cogzilla_proj::Projection::LambertConformalConic(LambertConformalConic::new_1sp(
+            Ellipsoid::sphere(6_371_229.0),
+            38.5,
+            262.5,
+            1.0,
+            0.0,
+            0.0,
+        )),
+    );
     assert_eq!(lcc.model, expected_lcc);
     // Verify spherical vs buggy WGS84-flattened offset at a CONUS point (~1.7 km difference)
-    let buggy_lcc = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::LambertConformalConic(LambertConformalConic::new_1sp(
-        Ellipsoid::new(6_371_229.0, 298.257_223_563),
-        38.5,
-        262.5,
-        1.0,
-        0.0,
-        0.0,
-    )));
+    let buggy_lcc = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::LambertConformalConic(
+        LambertConformalConic::new_1sp(
+            Ellipsoid::new(6_371_229.0, 298.257_223_563),
+            38.5,
+            262.5,
+            1.0,
+            0.0,
+            0.0,
+        ),
+    ));
     let (sx, sy) = lcc.model.from_lonlat_deg(-105.0, 45.0);
     let (bx, by) = buggy_lcc.from_lonlat_deg(-105.0, 45.0);
     let lcc_diff = (sx - bx).hypot(sy - by);
@@ -782,21 +866,20 @@ async fn cf_earth_radius_builds_spherical_ellipsoid_issue_1256() {
     }))
     .await
     .unwrap();
-    let expected_pstere = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::PolarStereographic(PolarStereographic::new(
-        Ellipsoid::sphere(6_371_229.0),
-        60.0,
-        -105.0,
-        0.0,
-        0.0,
-    )));
+    let expected_pstere =
+        cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::PolarStereographic(
+            PolarStereographic::new(Ellipsoid::sphere(6_371_229.0), 60.0, -105.0, 0.0, 0.0),
+        ));
     assert_eq!(pstere.model, expected_pstere);
-    let buggy_pstere = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::PolarStereographic(PolarStereographic::new(
-        Ellipsoid::new(6_371_229.0, 298.257_223_563),
-        60.0,
-        -105.0,
-        0.0,
-        0.0,
-    )));
+    let buggy_pstere = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::PolarStereographic(
+        PolarStereographic::new(
+            Ellipsoid::new(6_371_229.0, 298.257_223_563),
+            60.0,
+            -105.0,
+            0.0,
+            0.0,
+        ),
+    ));
     let (px, py) = pstere.model.from_lonlat_deg(-105.0, 45.0);
     let (bpx, bpy) = buggy_pstere.from_lonlat_deg(-105.0, 45.0);
     let pstere_diff = (px - bpx).hypot(py - bpy);
@@ -814,21 +897,19 @@ async fn cf_earth_radius_builds_spherical_ellipsoid_issue_1256() {
     }))
     .await
     .unwrap();
-    let expected_laea = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::Laea(LambertAzimuthalEqualArea::new(
-        Ellipsoid::sphere(6_370_997.0),
-        45.0,
-        -100.0,
-        0.0,
-        0.0,
-    )));
+    let expected_laea = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::Laea(
+        LambertAzimuthalEqualArea::new(Ellipsoid::sphere(6_370_997.0), 45.0, -100.0, 0.0, 0.0),
+    ));
     assert_eq!(laea.model, expected_laea);
-    let buggy_laea = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::Laea(LambertAzimuthalEqualArea::new(
-        Ellipsoid::new(6_370_997.0, 298.257_223_563),
-        45.0,
-        -100.0,
-        0.0,
-        0.0,
-    )));
+    let buggy_laea = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::Laea(
+        LambertAzimuthalEqualArea::new(
+            Ellipsoid::new(6_370_997.0, 298.257_223_563),
+            45.0,
+            -100.0,
+            0.0,
+            0.0,
+        ),
+    ));
     let (lx, ly) = laea.model.from_lonlat_deg(-95.0, 50.0);
     let (blx, bly) = buggy_laea.from_lonlat_deg(-95.0, 50.0);
     let laea_diff = (lx - blx).hypot(ly - bly);
@@ -845,7 +926,15 @@ async fn resolve_cf_grid_mapping_with_units(
 ) -> Result<ZarrCrs, ZarrError> {
     let s = ZarrFixtureBuilder::v3()
         .consolidated(true)
-        .array_meta("spatial_ref", &[], &[], "int32", &[], serde_json::json!(0), gm_attrs)
+        .array_meta(
+            "spatial_ref",
+            &[],
+            &[],
+            "int32",
+            &[],
+            serde_json::json!(0),
+            gm_attrs,
+        )
         .array_meta(
             "band",
             &[20, 36],
@@ -917,17 +1006,16 @@ async fn cf_polar_stereographic_variant_a_and_b_both_poles_issue_1166() {
     }))
     .await
     .unwrap();
-    let expected_rot_n = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::PolarStereographic(PolarStereographic::new_pole_scale(
-        Ellipsoid::WGS84,
-        false,
-        0.994,
-        -45.0,
-        0.0,
-        0.0,
-    )));
+    let expected_rot_n =
+        cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::PolarStereographic(
+            PolarStereographic::new_pole_scale(Ellipsoid::WGS84, false, 0.994, -45.0, 0.0, 0.0),
+        ));
     assert_eq!(rot_n.model, expected_rot_n);
     let (rnx, rny) = rot_n.model.from_lonlat_deg(-45.0, 75.0);
-    assert!(rnx.abs() < 1e-6 && rny < 0.0, "north pole along lon0=-45 should have x=0, y<0");
+    assert!(
+        rnx.abs() < 1e-6 && rny < 0.0,
+        "north pole along lon0=-45 should have x=0, y<0"
+    );
     let (rnlon, rnlat) = rot_n.model.to_lonlat_deg(rnx, rny);
     assert!((rnlon - (-45.0)).abs() < 1e-9 && (rnlat - 75.0).abs() < 1e-9);
 
@@ -941,17 +1029,16 @@ async fn cf_polar_stereographic_variant_a_and_b_both_poles_issue_1166() {
     }))
     .await
     .unwrap();
-    let expected_rot_s = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::PolarStereographic(PolarStereographic::new_pole_scale(
-        Ellipsoid::WGS84,
-        true,
-        0.994,
-        -45.0,
-        0.0,
-        0.0,
-    )));
+    let expected_rot_s =
+        cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::PolarStereographic(
+            PolarStereographic::new_pole_scale(Ellipsoid::WGS84, true, 0.994, -45.0, 0.0, 0.0),
+        ));
     assert_eq!(rot_s.model, expected_rot_s);
     let (rsx, rsy) = rot_s.model.from_lonlat_deg(-45.0, -75.0);
-    assert!(rsx.abs() < 1e-6 && rsy > 0.0, "south pole along lon0=-45 should have x=0, y>0");
+    assert!(
+        rsx.abs() < 1e-6 && rsy > 0.0,
+        "south pole along lon0=-45 should have x=0, y>0"
+    );
     let (rslon, rslat) = rot_s.model.to_lonlat_deg(rsx, rsy);
     assert!((rslon - (-45.0)).abs() < 1e-9 && (rslat - (-75.0)).abs() < 1e-9);
 
@@ -1062,7 +1149,10 @@ async fn cf_grid_mapping_honors_epsg_datum_shifts_2m_gate_and_linear_units_issue
     }))
     .await
     .unwrap_err();
-    assert!(matches!(ed50_err, ZarrError::UnsupportedCrs { .. }), "{ed50_err:?}");
+    assert!(
+        matches!(ed50_err, ZarrError::UnsupportedCrs { .. }),
+        "{ed50_err:?}"
+    );
 
     // 5. CF parameters contradicting accompanying EPSG code are refused (#1267/#1317)
     let contradict_err = resolve_cf_grid_mapping(serde_json::json!({
@@ -1096,7 +1186,10 @@ async fn cf_grid_mapping_honors_epsg_datum_shifts_2m_gate_and_linear_units_issue
     }))
     .await
     .unwrap_err();
-    assert!(matches!(airy_err, ZarrError::UnsupportedCrs { .. }), "{airy_err:?}");
+    assert!(
+        matches!(airy_err, ZarrError::UnsupportedCrs { .. }),
+        "{airy_err:?}"
+    );
 
     // 7. CF-only non-WGS84 horizontal_datum_name must be refused
     let datum_err = resolve_cf_grid_mapping(serde_json::json!({
@@ -1105,7 +1198,10 @@ async fn cf_grid_mapping_honors_epsg_datum_shifts_2m_gate_and_linear_units_issue
     }))
     .await
     .unwrap_err();
-    assert!(matches!(datum_err, ZarrError::UnsupportedCrs { .. }), "{datum_err:?}");
+    assert!(
+        matches!(datum_err, ZarrError::UnsupportedCrs { .. }),
+        "{datum_err:?}"
+    );
 
     // 7b. pyproj.CRS.to_cf() sentinel `horizontal_datum_name: "unknown"` with WGS84/sphere
     //     ellipsoid must be accepted, while `"unknown"` with a non-WGS84 ellipsoid (Airy 1830)
@@ -1128,7 +1224,10 @@ async fn cf_grid_mapping_honors_epsg_datum_shifts_2m_gate_and_linear_units_issue
     }))
     .await
     .unwrap_err();
-    assert!(matches!(unknown_airy, ZarrError::UnsupportedCrs { .. }), "{unknown_airy:?}");
+    assert!(
+        matches!(unknown_airy, ZarrError::UnsupportedCrs { .. }),
+        "{unknown_airy:?}"
+    );
 
     // 8. CF-only Airy 1830 WITH explicit 7-param towgs84 resolves to DatumShifted
     let airy_shifted = resolve_cf_grid_mapping(serde_json::json!({
@@ -1247,7 +1346,10 @@ fn pure_unit_epsg_datum_and_projjson_helpers_handle_edge_cases() {
     assert_eq!(parse_linear_unit_metres("mm"), Some(0.001));
     assert_eq!(parse_linear_unit_metres("dm"), Some(0.1));
     assert_eq!(parse_linear_unit_metres("international_foot"), Some(0.3048));
-    assert_eq!(parse_linear_unit_metres("us-survey-foot"), Some(1200.0 / 3937.0));
+    assert_eq!(
+        parse_linear_unit_metres("us-survey-foot"),
+        Some(1200.0 / 3937.0)
+    );
     assert_eq!(parse_linear_unit_metres("mi"), Some(1609.344));
     assert_eq!(parse_linear_unit_metres("yd"), Some(0.9144));
     assert_eq!(parse_linear_unit_metres("degrees"), None);
@@ -1303,8 +1405,14 @@ fn pure_unit_epsg_datum_and_projjson_helpers_handle_edge_cases() {
 
     // Geostationary x/y unit mismatch between international ft and US survey ft must fail.
     assert!(
-        resolve_geostationary_linear_unit("CF:geostationary", 35_786_023.0, Some("ft"), Some("ftus"), None)
-            .is_err()
+        resolve_geostationary_linear_unit(
+            "CF:geostationary",
+            35_786_023.0,
+            Some("ft"),
+            Some("ftus"),
+            None
+        )
+        .is_err()
     );
 
     // extract_epsg_from_projjson
@@ -1350,7 +1458,9 @@ async fn resolves_extended_cf_grid_mapping_geoproj_and_additional_cf_projections
     )
     .await
     .unwrap_err();
-    assert!(matches!(missing_gm, ZarrError::UnsupportedCrs { ref crs, .. } if crs == "nonexistent_gm"));
+    assert!(
+        matches!(missing_gm, ZarrError::UnsupportedCrs { ref crs, .. } if crs == "nonexistent_gm")
+    );
 
     // 3. CF Albers (2 parallels & 1 parallel), Sinusoidal, Cylindrical Equal Area, Equal Earth
     let alb = resolve_cf_grid_mapping(serde_json::json!({
@@ -1386,7 +1496,10 @@ async fn resolves_extended_cf_grid_mapping_geoproj_and_additional_cf_projections
     }))
     .await
     .unwrap();
-    assert!(matches!(cea.model.projection(), Projection::CylindricalEqualArea(_)));
+    assert!(matches!(
+        cea.model.projection(),
+        Projection::CylindricalEqualArea(_)
+    ));
 
     let ee = resolve_cf_grid_mapping(serde_json::json!({
         "grid_mapping_name": "equal_earth",
@@ -1432,13 +1545,23 @@ async fn scope_first_crs_precedence_same_scope_conflict_and_cf_fallback_issue_17
         gm_attrs: Option<Value>,
     ) -> Result<ZarrCrs, ZarrError> {
         let mut band_attrs = array_attrs.as_object().cloned().unwrap_or_default();
-        let mut b = ZarrFixtureBuilder::v3().consolidated(true).group_attrs(group_attrs);
+        let mut b = ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(group_attrs);
         if let Some(gm) = gm_attrs {
             band_attrs.insert("grid_mapping".into(), Value::String("gm".into()));
             b = b.array_meta("gm", &[], &[], "int32", &[], serde_json::json!(0), gm);
         }
         let store = b
-            .array_meta("band", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!(0.0), Value::Object(band_attrs))
+            .array_meta(
+                "band",
+                &[4, 4],
+                &[4, 4],
+                "float32",
+                &["y", "x"],
+                serde_json::json!(0.0),
+                Value::Object(band_attrs),
+            )
             .build_memory();
         let h = ZarrHierarchy::open(&store).await.unwrap();
         let g = h.group(None).unwrap();
@@ -1544,7 +1667,10 @@ async fn scope_first_crs_precedence_same_scope_conflict_and_cf_fallback_issue_17
     .unwrap();
     assert_eq!(cf_fallback.epsg, None);
     assert_eq!(cf_fallback.description, "CF:transverse_mercator");
-    assert!(matches!(cf_fallback.model.projection(), Projection::TransverseMercator(_)));
+    assert!(matches!(
+        cf_fallback.model.projection(),
+        Projection::TransverseMercator(_)
+    ));
 
     // 7. Malformed WKT (missing closing bracket) on grid_mapping MUST be rejected even if
     //    CF grid_mapping_name is also present (no silent fallback on syntax errors!).
@@ -1632,7 +1758,9 @@ async fn cf_spherical_latitude_longitude_with_authorityless_spatial_ref_succeeds
         "crs_wkt": gfs_sphere_wkt
     }))
     .await
-    .expect("spherical-Earth GFS/Dynamical.org latitude_longitude + matching spatial_ref must succeed");
+    .expect(
+        "spherical-Earth GFS/Dynamical.org latitude_longitude + matching spatial_ref must succeed",
+    );
     assert_eq!(gfs_crs.model, CrsModel::WGS84);
     assert_eq!(gfs_crs.epsg, Some(4326));
 
@@ -1675,7 +1803,9 @@ async fn cf_spherical_latitude_longitude_with_authorityless_spatial_ref_succeeds
         "spatial_ref": gfs_sphere_wkt
     }))
     .await
-    .expect("CF latitude_longitude without ellipsoid attrs + Earth sphere spatial_ref must succeed");
+    .expect(
+        "CF latitude_longitude without ellipsoid attrs + Earth sphere spatial_ref must succeed",
+    );
     assert_eq!(omitted_ellip_crs.model, CrsModel::WGS84);
 
     // 5. Genuine contradiction: CF explicitly declares WGS84 (`semi_major_axis = 6378137`),

@@ -69,7 +69,14 @@ impl<S: ZarrStore + 'static> KerchunkStore<S> {
             .limits(config.limits.clone())
             .parse(bytes)?;
         let inner: Arc<dyn ZarrStore> = Arc::clone(&backing) as Arc<dyn ZarrStore>;
-        Ok(Bridged::new(Arc::new(store), backing, inner, None, None, config))
+        Ok(Bridged::new(
+            Arc::new(store),
+            backing,
+            inner,
+            None,
+            None,
+            config,
+        ))
     }
 
     /// Number of entries parsed from `"refs"`.

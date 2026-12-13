@@ -285,7 +285,9 @@ impl LocalScratch {
                 retain: false,
             };
         }
-        let mut buf = LOCAL_READ_SCRATCH.try_with(std::cell::Cell::take).unwrap_or_default();
+        let mut buf = LOCAL_READ_SCRATCH
+            .try_with(std::cell::Cell::take)
+            .unwrap_or_default();
         let cur_len = buf.len();
         if cur_len < len {
             if buf.capacity() < len {
@@ -1126,7 +1128,9 @@ impl CogSource {
                 validator: None,
             }),
             Self::Custom { uri, store } => {
-                store.get_object_conditional(uri, max_bytes, validator).await
+                store
+                    .get_object_conditional(uri, max_bytes, validator)
+                    .await
             }
             _ => unreachable!("cloud variants handled above"),
         }

@@ -10,17 +10,17 @@ use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_catalog::{
     CatalogError, CatalogQuery, CatalogScene, InMemoryCatalog, SceneCatalog, SceneEntry,
     wgs84_bbox_to_3857,
 };
 use cogzilla_io::MemoryByteStore;
-use cogzilla_tiler::zones::{ZoneFeature, ZoneGeometry};
-use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
-use cogzilla_tiler::ExprProgram;
 use cogzilla_proj::CrsModel;
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiler::ExprProgram;
+use cogzilla_tiler::zones::{ZoneFeature, ZoneGeometry};
 use cogzilla_tiler::{
     AssetSpec, ContourExtractSpec, DatasetReader, DatasetStatsOpts, EpochFootprintMode,
     MosaicDiffReader, MosaicQuery, MosaicReader, MosaicWindowSpec, PointOpts, ReadOpts, RenderPlan,
@@ -33,7 +33,9 @@ use cogzilla_zonal::{BurnMode, PolygonMask, StatsOptions};
 
 /// Synthesize a constant-value N-band `w x h` Float32 GeoTIFF in WGS84.
 fn make_const_cog_bytes(w: u32, h: u32, bounds: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
-    GeoTiffBuilder::new(w, h).bounds(bounds).build_f32_const(band_vals)
+    GeoTiffBuilder::new(w, h)
+        .bounds(bounds)
+        .build_f32_const(band_vals)
 }
 
 /// Synthesize a 1-band `w x h` Float32 GeoTIFF with left half = `left_val` and right half = `right_val`.
@@ -95,9 +97,18 @@ async fn stac_reader_mixed_resolution_scl_mask_and_real_zarr_asset() {
     let bounds = [-10.0, 40.0, -9.0, 41.0];
     let store = MemoryByteStore::new();
     // 32x32 "10m" red & nir, 16x16 "20m" SCL (left=4 clear, right=9 cloud), and a real Zarr v2 store
-    store.insert("mem://s2/B04.tif", make_const_cog_bytes(32, 32, bounds, &[100.0]));
-    store.insert("mem://s2/B08.tif", make_const_cog_bytes(32, 32, bounds, &[300.0]));
-    store.insert("mem://s2/SCL.tif", make_split_cog_bytes(16, 16, bounds, 4.0, 9.0));
+    store.insert(
+        "mem://s2/B04.tif",
+        make_const_cog_bytes(32, 32, bounds, &[100.0]),
+    );
+    store.insert(
+        "mem://s2/B08.tif",
+        make_const_cog_bytes(32, 32, bounds, &[300.0]),
+    );
+    store.insert(
+        "mem://s2/SCL.tif",
+        make_split_cog_bytes(16, 16, bounds, 4.0, 9.0),
+    );
     insert_const_zarr_v2(&store, "mem://era5.zarr", bounds, 25.0);
     let item_json = serde_json::json!({
         "type": "Feature",
@@ -138,9 +149,17 @@ async fn stac_reader_mixed_resolution_scl_mask_and_real_zarr_asset() {
         .unwrap();
     let ndvi = buf.band_to_f32(0).unwrap();
     // Left half clear: (300 - 100) / (300 + 100) = 0.5
-    assert!((ndvi[0] - 0.5).abs() < 1e-4, "expected 0.5, got {}", ndvi[0]);
+    assert!(
+        (ndvi[0] - 0.5).abs() < 1e-4,
+        "expected 0.5, got {}",
+        ndvi[0]
+    );
     // Right half cloud-masked: NaN
-    assert!(ndvi[15].is_nan(), "expected NaN on cloud half, got {}", ndvi[15]);
+    assert!(
+        ndvi[15].is_nan(),
+        "expected NaN on cloud half, got {}",
+        ndvi[15]
+    );
 
     // 2. Single Zarr asset via StacReader::open (no mock, no opener registration)
     let zarr_only = StacReader::open(
@@ -154,10 +173,20 @@ async fn stac_reader_mixed_resolution_scl_mask_and_real_zarr_asset() {
     .unwrap();
     let zbuf = zarr_only.read(&geobox, &ReadOpts::default()).await.unwrap();
     let zvals = zbuf.band_to_f32(0).unwrap();
-    assert!((zvals[0] - 25.0).abs() < 1e-3, "expected 25.0, got {}", zvals[0]);
-    let zpt = zarr_only.point(-9.5, 40.5, &PointOpts::default()).await.unwrap();
+    assert!(
+        (zvals[0] - 25.0).abs() < 1e-3,
+        "expected 25.0, got {}",
+        zvals[0]
+    );
+    let zpt = zarr_only
+        .point(-9.5, 40.5, &PointOpts::default())
+        .await
+        .unwrap();
     assert!((zpt.values[0].unwrap() - 25.0).abs() < 1e-3);
-    let zstats = zarr_only.statistics(&DatasetStatsOpts::default()).await.unwrap();
+    let zstats = zarr_only
+        .statistics(&DatasetStatsOpts::default())
+        .await
+        .unwrap();
     assert!((zstats.bands.get("ERA5").unwrap().mean.unwrap() - 25.0).abs() < 1e-3);
     let zpng = zarr_only
         .render(
@@ -187,7 +216,11 @@ async fn stac_reader_mixed_resolution_scl_mask_and_real_zarr_asset() {
     .unwrap();
     let mbuf = mixed.read(&geobox, &ReadOpts::default()).await.unwrap();
     let sum = mbuf.band_to_f32(0).unwrap();
-    assert!((sum[0] - 125.0).abs() < 1e-3, "expected 100 + 25 = 125, got {}", sum[0]);
+    assert!(
+        (sum[0] - 125.0).abs() < 1e-3,
+        "expected 100 + 25 = 125, got {}",
+        sum[0]
+    );
 
     // 3. Render PNG & MVT contours from StacReader
     let png = reader
@@ -237,8 +270,14 @@ async fn stac_reader_mixed_resolution_scl_mask_and_real_zarr_asset() {
 async fn stac_multi_epoch_reader_intersection_and_where_union() {
     let bounds = [-10.0, 40.0, -9.0, 41.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://e1/nir.tif", make_const_cog_bytes(16, 16, bounds, &[200.0]));
-    store.insert("mem://e2/nir.tif", make_const_cog_bytes(16, 16, bounds, &[350.0]));
+    store.insert(
+        "mem://e1/nir.tif",
+        make_const_cog_bytes(16, 16, bounds, &[200.0]),
+    );
+    store.insert(
+        "mem://e2/nir.tif",
+        make_const_cog_bytes(16, 16, bounds, &[350.0]),
+    );
     store.insert(
         "mem://e1/item.json",
         serde_json::json!({
@@ -305,7 +344,10 @@ async fn stac_multi_epoch_reader_intersection_and_where_union() {
     .await
     .unwrap();
     assert_eq!(union_reader.footprint_mode(), EpochFootprintMode::Union);
-    let ubuf = union_reader.read(&geobox, &ReadOpts::default()).await.unwrap();
+    let ubuf = union_reader
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .unwrap();
     assert!((ubuf.band_to_f32(0).unwrap()[0] - 150.0).abs() < 1e-3);
 }
 
@@ -318,9 +360,18 @@ async fn mosaic_reader_first_short_circuit_median_and_quality_expr() {
     //   scene1: b1=10, b2=12  (quality b2-b1 = 2)
     //   scene2: b1=50, b2=150 (quality b2-b1 = 100 -> highest quality!)
     //   scene3: b1=90, b2=95  (quality b2-b1 = 5)
-    store.insert("mem://m/s1.tif", make_const_cog_bytes(16, 16, bounds, &[10.0, 12.0]));
-    store.insert("mem://m/s2.tif", make_const_cog_bytes(16, 16, bounds, &[50.0, 150.0]));
-    store.insert("mem://m/s3.tif", make_const_cog_bytes(16, 16, bounds, &[90.0, 95.0]));
+    store.insert(
+        "mem://m/s1.tif",
+        make_const_cog_bytes(16, 16, bounds, &[10.0, 12.0]),
+    );
+    store.insert(
+        "mem://m/s2.tif",
+        make_const_cog_bytes(16, 16, bounds, &[50.0, 150.0]),
+    );
+    store.insert(
+        "mem://m/s3.tif",
+        make_const_cog_bytes(16, 16, bounds, &[90.0, 95.0]),
+    );
 
     let catalog = Arc::new(InMemoryCatalog::new(vec![
         SceneEntry {
@@ -355,7 +406,10 @@ async fn mosaic_reader_first_short_circuit_median_and_quality_expr() {
         .read_with_scene_count(&geobox, &ReadOpts::default())
         .await
         .unwrap();
-    assert_eq!(evaluated, 1, "Selection::First must short-circuit after 1 covering scene");
+    assert_eq!(
+        evaluated, 1,
+        "Selection::First must short-circuit after 1 covering scene"
+    );
     assert!((fbuf.band_to_f32(0).unwrap()[0] - 10.0).abs() < 1e-3);
 
     // 2. Selection::Median across [10, 50, 90] -> 50.0
@@ -384,7 +438,10 @@ async fn mosaic_reader_first_short_circuit_median_and_quality_expr() {
             ..Default::default()
         },
     );
-    let qbuf = qual_reader.read(&geobox, &ReadOpts::default()).await.unwrap();
+    let qbuf = qual_reader
+        .read(&geobox, &ReadOpts::default())
+        .await
+        .unwrap();
     assert!((qbuf.band_to_f32(0).unwrap()[0] - 50.0).abs() < 1e-3);
     assert!((qbuf.band_to_f32(1).unwrap()[0] - 150.0).abs() < 1e-3);
 }
@@ -406,8 +463,9 @@ impl SceneCatalog for TimedTestCatalog {
     fn query_scenes_3857_async<'a>(
         &'a self,
         q: &'a CatalogQuery,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<CatalogScene>, CatalogError>> + Send + 'a>>
-    {
+    ) -> Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<CatalogScene>, CatalogError>> + Send + 'a>,
+    > {
         let dt = q.datetime.clone();
         let matched: Vec<CatalogScene> = self
             .entries
@@ -432,8 +490,14 @@ impl SceneCatalog for TimedTestCatalog {
 async fn mosaic_diff_reader_two_window_change_algebra() {
     let bounds = [-10.0, 40.0, -9.0, 41.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://diff/t1.tif", make_const_cog_bytes(16, 16, bounds, &[40.0]));
-    store.insert("mem://diff/t2.tif", make_const_cog_bytes(16, 16, bounds, &[115.0]));
+    store.insert(
+        "mem://diff/t1.tif",
+        make_const_cog_bytes(16, 16, bounds, &[40.0]),
+    );
+    store.insert(
+        "mem://diff/t2.tif",
+        make_const_cog_bytes(16, 16, bounds, &[115.0]),
+    );
 
     let catalog = Arc::new(TimedTestCatalog {
         entries: vec![
@@ -480,9 +544,18 @@ async fn mosaic_diff_reader_two_window_change_algebra() {
 async fn zonal_ext_native_multi_cog_mosaic_fold_and_burn_geobox() {
     let bounds = [-10.0, 40.0, -9.0, 41.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://z/a.tif", make_const_cog_bytes(16, 16, bounds, &[20.0]));
-    store.insert("mem://z/b.tif", make_const_cog_bytes(16, 16, bounds, &[60.0]));
-    store.insert("mem://z/c.tif", make_const_cog_bytes(16, 16, bounds, &[100.0]));
+    store.insert(
+        "mem://z/a.tif",
+        make_const_cog_bytes(16, 16, bounds, &[20.0]),
+    );
+    store.insert(
+        "mem://z/b.tif",
+        make_const_cog_bytes(16, 16, bounds, &[60.0]),
+    );
+    store.insert(
+        "mem://z/c.tif",
+        make_const_cog_bytes(16, 16, bounds, &[100.0]),
+    );
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
 
     let cog_a = ctx.open_cog("mem://z/a.tif").await.unwrap();
@@ -545,16 +618,10 @@ async fn zonal_ext_native_multi_cog_mosaic_fold_and_burn_geobox() {
 
     // 3. Generic DatasetReader polygon stats via CogReader
     let reader = cogzilla_tiler::CogReader::from_opened(Arc::clone(&ctx), Arc::clone(&cog_b));
-    let ds_stats = compute_dataset_polygon_stats(
-        &reader,
-        &pm,
-        bbox,
-        64,
-        &ReadOpts::default(),
-        &opts,
-    )
-    .await
-    .unwrap();
+    let ds_stats =
+        compute_dataset_polygon_stats(&reader, &pm, bbox, 64, &ReadOpts::default(), &opts)
+            .await
+            .unwrap();
     assert!((ds_stats["b1"]["mean"].as_f64().unwrap() - 60.0).abs() < 1e-3);
 
     // 4. ZoneStatsRecord serialization (GeoJSON + NDJSON)
@@ -598,7 +665,11 @@ async fn zonal_ext_native_multi_cog_mosaic_fold_and_burn_geobox() {
     )
     .unwrap();
     match burned {
-        cogzilla_zonal::BurnedLabels::I32 { data, width, height } => {
+        cogzilla_zonal::BurnedLabels::I32 {
+            data,
+            width,
+            height,
+        } => {
             assert_eq!((width, height), (16, 16));
             assert_eq!(data.len(), 16 * 16);
             assert!(data.contains(&1));

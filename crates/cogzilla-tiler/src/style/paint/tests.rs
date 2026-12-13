@@ -1,7 +1,10 @@
 use super::*;
 
 fn one(values: &[f32]) -> Selected {
-    Selected { bands: 1, values: values.to_vec() }
+    Selected {
+        bands: 1,
+        values: values.to_vec(),
+    }
 }
 
 /// The renderer's arithmetic, which this module's replaced for a pixel selection: the
@@ -54,8 +57,16 @@ fn a_value_on_a_boundary_lands_where_double_precision_puts_it() {
     ];
     for (v, min, max, exact, single) in cases {
         assert_eq!(rescale_byte(v, min, max), exact, "{v} over {min}..{max}");
-        assert_eq!(single_precision_byte(v, min, max), single, "{v} over {min}..{max} in single precision");
-        let grey = Paint::Gray { min, max, colormap: ColormapName::Grayscale };
+        assert_eq!(
+            single_precision_byte(v, min, max),
+            single,
+            "{v} over {min}..{max} in single precision"
+        );
+        let grey = Paint::Gray {
+            min,
+            max,
+            colormap: ColormapName::Grayscale,
+        };
         assert_eq!(grey.rgba(&one(&[v]), 1), [exact, exact, exact, 255]);
     }
 }
@@ -63,10 +74,18 @@ fn a_value_on_a_boundary_lands_where_double_precision_puts_it() {
 #[test]
 fn grey_without_a_colour_map_is_the_byte_itself() {
     let levels: Vec<f32> = (0..=255u8).map(f32::from).collect();
-    let grey = Paint::Gray { min: 0.0, max: 255.0, colormap: ColormapName::Grayscale };
+    let grey = Paint::Gray {
+        min: 0.0,
+        max: 255.0,
+        colormap: ColormapName::Grayscale,
+    };
     let rgba = grey.rgba(&one(&levels), 256);
     for (level, px) in rgba.chunks_exact(4).enumerate() {
-        assert_eq!(px, [level as u8, level as u8, level as u8, 255], "level {level}");
+        assert_eq!(
+            px,
+            [level as u8, level as u8, level as u8, 255],
+            "level {level}"
+        );
     }
     // And what the kernel's grey table holds, which draws the same band on its own road.
     let table = ColormapName::Grayscale.lut();
@@ -78,10 +97,24 @@ fn grey_without_a_colour_map_is_the_byte_itself() {
 
 #[test]
 fn one_band_goes_through_the_colour_map_and_is_opaque_where_it_has_a_value() {
-    let viridis = Paint::Gray { min: 0.0, max: 255.0, colormap: ColormapName::Viridis };
+    let viridis = Paint::Gray {
+        min: 0.0,
+        max: 255.0,
+        colormap: ColormapName::Viridis,
+    };
     let table = ColormapName::Viridis.lut();
-    let rgba = viridis.rgba(&one(&[0.0, f32::NAN, 64.0, 300.0, f32::INFINITY, f32::NEG_INFINITY]), 6);
-    let colour = |level: usize| [table.rgb()[level][0], table.rgb()[level][1], table.rgb()[level][2], 255];
+    let rgba = viridis.rgba(
+        &one(&[0.0, f32::NAN, 64.0, 300.0, f32::INFINITY, f32::NEG_INFINITY]),
+        6,
+    );
+    let colour = |level: usize| {
+        [
+            table.rgb()[level][0],
+            table.rgb()[level][1],
+            table.rgb()[level][2],
+            255,
+        ]
+    };
     assert_eq!(rgba[..4], colour(0));
     assert_eq!(rgba[4..8], [0, 0, 0, 0]);
     assert_eq!(rgba[8..12], colour(64));
@@ -90,19 +123,33 @@ fn one_band_goes_through_the_colour_map_and_is_opaque_where_it_has_a_value() {
     assert_eq!(rgba[16..20], colour(255));
     assert_eq!(rgba[20..24], colour(0));
     // Of two bands under one band's paint, the first is the picture.
-    let two = Selected { bands: 2, values: vec![64.0, f32::NAN, 9.0, 9.0] };
+    let two = Selected {
+        bands: 2,
+        values: vec![64.0, f32::NAN, 9.0, 9.0],
+    };
     assert_eq!(viridis.rgba(&two, 2), [colour(64), [0, 0, 0, 0]].concat());
     // One band left of an RGB request (a count) is grey over the first band's range.
-    let rgb = Paint::Rgb { min: [0.0, 5.0, 5.0], max: [2.0, 6.0, 6.0] };
-    assert_eq!(rgb.rgba(&one(&[1.0, f32::NAN]), 2), [127, 127, 127, 255, 0, 0, 0, 0]);
+    let rgb = Paint::Rgb {
+        min: [0.0, 5.0, 5.0],
+        max: [2.0, 6.0, 6.0],
+    };
+    assert_eq!(
+        rgb.rgba(&one(&[1.0, f32::NAN]), 2),
+        [127, 127, 127, 255, 0, 0, 0, 0]
+    );
 }
 
 #[test]
 fn a_pixel_is_transparent_only_where_no_band_has_a_value() {
     let nan = f32::NAN;
-    let rgb = Paint::Rgb { min: [0.0; 3], max: [255.0, 100.0, 10.0] };
+    let rgb = Paint::Rgb {
+        min: [0.0; 3],
+        max: [255.0, 100.0, 10.0],
+    };
     // Pixels: all three, red absent, red and green absent, none; band-major.
-    let values = vec![10.0, nan, nan, nan, 50.0, 50.0, nan, nan, 5.0, 5.0, 5.0, nan];
+    let values = vec![
+        10.0, nan, nan, nan, 50.0, 50.0, nan, nan, 5.0, 5.0, 5.0, nan,
+    ];
     let rgba = rgb.rgba(&Selected { bands: 3, values }, 4);
     assert_eq!(rgba[..4], [10, 127, 127, 255]);
     // A band without a value among bands that have one is 0, and the pixel is there.
@@ -119,40 +166,102 @@ fn a_colour_formula_works_on_the_byte_before_the_colour_map() {
     assert_eq!(levels[255], 255);
     assert!(levels[64] > 64, "gamma 2 brightens: {}", levels[64]);
     let table = ColormapName::Viridis.lut();
-    let viridis = Paint::Gray { min: 0.0, max: 255.0, colormap: ColormapName::Viridis };
+    let viridis = Paint::Gray {
+        min: 0.0,
+        max: 255.0,
+        colormap: ColormapName::Viridis,
+    };
     let values = one(&[64.0, f32::NAN]);
     let through = usize::from(levels[64]);
     assert_eq!(
         viridis.rgba_through(&values, 2, &levels),
-        [table.rgb()[through][0], table.rgb()[through][1], table.rgb()[through][2], 255, 0, 0, 0, 0]
+        [
+            table.rgb()[through][0],
+            table.rgb()[through][1],
+            table.rgb()[through][2],
+            255,
+            0,
+            0,
+            0,
+            0
+        ]
     );
     // Without a colour map what the formula leaves is the grey.
-    let grey = Paint::Gray { min: 0.0, max: 255.0, colormap: ColormapName::Grayscale };
-    assert_eq!(grey.rgba_through(&values, 2, &levels)[..4], [levels[64], levels[64], levels[64], 255]);
+    let grey = Paint::Gray {
+        min: 0.0,
+        max: 255.0,
+        colormap: ColormapName::Grayscale,
+    };
+    assert_eq!(
+        grey.rgba_through(&values, 2, &levels)[..4],
+        [levels[64], levels[64], levels[64], 255]
+    );
     // The levels as they are change nothing.
     let same: [u8; 256] = std::array::from_fn(|i| i as u8);
-    assert_eq!(viridis.rgba_through(&values, 2, &same), viridis.rgba(&values, 2));
+    assert_eq!(
+        viridis.rgba_through(&values, 2, &same),
+        viridis.rgba(&values, 2)
+    );
 }
 
 #[test]
 fn a_range_upside_down_is_the_ramp_inverted() {
     let values = one(&[0.0, 51.0, 255.0, f32::NAN]);
-    let rgba = Paint::Gray { min: 255.0, max: 0.0, colormap: ColormapName::Grayscale }.rgba(&values, 4);
+    let rgba = Paint::Gray {
+        min: 255.0,
+        max: 0.0,
+        colormap: ColormapName::Grayscale,
+    }
+    .rgba(&values, 4);
     assert_eq!([rgba[0], rgba[4], rgba[8]], [255, 204, 0]);
     assert_eq!(rgba[12..], [0, 0, 0, 0]);
     // Only the bands whose range is upside down.
-    let three = Selected { bands: 3, values: vec![10.0, 10.0, 10.0] };
-    let rgb = Paint::Rgb { min: [0.0, 20.0, 0.0], max: [20.0, 0.0, 20.0] };
+    let three = Selected {
+        bands: 3,
+        values: vec![10.0, 10.0, 10.0],
+    };
+    let rgb = Paint::Rgb {
+        min: [0.0, 20.0, 0.0],
+        max: [20.0, 0.0, 20.0],
+    };
     assert_eq!(rgb.rgba(&three, 1), [127, 127, 127, 255]);
 }
 
 #[test]
 fn a_request_names_its_own_paint() {
-    let gray = Paint::of(&RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 100.0), colormap: ColormapName::Grayscale }).unwrap();
-    assert_eq!(gray, Paint::Gray { min: 0.0, max: 100.0, colormap: ColormapName::Grayscale });
-    let rgb = Paint::of(&RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0, 1.0, 2.0], rescale_max: [255.0, 100.0, 10.0] }).unwrap();
-    assert_eq!(rgb, Paint::Rgb { min: [0.0, 1.0, 2.0], max: [255.0, 100.0, 10.0] });
-    assert!(Paint::of(&RenderStyle::MultiBand { bands_1based: vec![1, 2] }).is_none());
+    let gray = Paint::of(&RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (0.0, 100.0),
+        colormap: ColormapName::Grayscale,
+    })
+    .unwrap();
+    assert_eq!(
+        gray,
+        Paint::Gray {
+            min: 0.0,
+            max: 100.0,
+            colormap: ColormapName::Grayscale
+        }
+    );
+    let rgb = Paint::of(&RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0, 1.0, 2.0],
+        rescale_max: [255.0, 100.0, 10.0],
+    })
+    .unwrap();
+    assert_eq!(
+        rgb,
+        Paint::Rgb {
+            min: [0.0, 1.0, 2.0],
+            max: [255.0, 100.0, 10.0]
+        }
+    );
+    assert!(
+        Paint::of(&RenderStyle::MultiBand {
+            bands_1based: vec![1, 2]
+        })
+        .is_none()
+    );
 }
 
 /// The picture a pixel at a time, by `rescale_byte` and nothing else.
@@ -161,19 +270,31 @@ fn plainly(paint: &Paint, selected: &Selected, pixels: usize) -> Vec<u8> {
     match (paint, selected.bands) {
         (Paint::Rgb { min, max }, 3) => {
             for (i, px) in out.chunks_exact_mut(4).enumerate() {
-                let v = [selected.values[i], selected.values[pixels + i], selected.values[2 * pixels + i]];
+                let v = [
+                    selected.values[i],
+                    selected.values[pixels + i],
+                    selected.values[2 * pixels + i],
+                ];
                 if v.iter().all(|v| v.is_nan()) {
                     continue;
                 }
                 for k in 0..3 {
-                    px[k] = if v[k].is_nan() { 0 } else { rescale_byte(v[k], min[k], max[k]) };
+                    px[k] = if v[k].is_nan() {
+                        0
+                    } else {
+                        rescale_byte(v[k], min[k], max[k])
+                    };
                 }
                 px[3] = 255;
             }
         }
         (Paint::Lupton(params), 3) => {
             for (i, px) in out.chunks_exact_mut(4).enumerate() {
-                let v = [selected.values[i], selected.values[pixels + i], selected.values[2 * pixels + i]];
+                let v = [
+                    selected.values[i],
+                    selected.values[pixels + i],
+                    selected.values[2 * pixels + i],
+                ];
                 if v.iter().all(|v| v.is_nan()) {
                     continue;
                 }
@@ -239,8 +360,15 @@ fn the_quick_way_paints_what_the_plain_way_does() {
     for round in 0..600 {
         let mut range = || {
             let r = next();
-            let any = (f32::from_bits((next() >> 32) as u32), f32::from_bits((next() >> 32) as u32));
-            if r % 4 == 0 && any.0.is_finite() && any.1.is_finite() { any } else { usual[(r >> 8) as usize % usual.len()] }
+            let any = (
+                f32::from_bits((next() >> 32) as u32),
+                f32::from_bits((next() >> 32) as u32),
+            );
+            if r % 4 == 0 && any.0.is_finite() && any.1.is_finite() {
+                any
+            } else {
+                usual[(r >> 8) as usize % usual.len()]
+            }
         };
         let ranges = [range(), range(), range()];
         let values: Vec<f32> = (0..3 * pixels)
@@ -250,11 +378,13 @@ fn the_quick_way_paints_what_the_plain_way_does() {
                 match r % 16 {
                     0 => f32::NAN,
                     1 => f32::from_bits((r >> 32) as u32),
-                    2 => [f32::INFINITY, f32::NEG_INFINITY, min, max, 0.0, -0.0][(r >> 8) as usize % 6],
+                    2 => [f32::INFINITY, f32::NEG_INFINITY, min, max, 0.0, -0.0]
+                        [(r >> 8) as usize % 6],
                     // On a level's boundary, and a step either side of it.
                     3..=8 => {
                         let level = ((r >> 8) % 256) as f64;
-                        let v = (f64::from(min) + level * (f64::from(max) - f64::from(min)) / 255.0) as f32;
+                        let v = (f64::from(min) + level * (f64::from(max) - f64::from(min)) / 255.0)
+                            as f32;
                         match (r >> 20) % 3 {
                             0 => v,
                             1 => f32::from_bits(v.to_bits().wrapping_add(1)),
@@ -273,19 +403,41 @@ fn the_quick_way_paints_what_the_plain_way_does() {
                 let (v, min, max) = (f64::from(*v), f64::from(min), f64::from(max));
                 let span = if max == min { 1e-12 } else { max - min };
                 let (low, high) = if min <= max { (min, max) } else { (max, min) };
-                if v.is_nan() { 0 } else { (((v.max(low).min(high) - min) / span) * 255.0).clamp(0.0, 255.0) as u8 }
+                if v.is_nan() {
+                    0
+                } else {
+                    (((v.max(low).min(high) - min) / span) * 255.0).clamp(0.0, 255.0) as u8
+                }
             };
             assert_eq!(rescale_byte(*v, min, max), clamped, "{v} over {min}..{max}");
         }
-        let colormap = [ColormapName::Grayscale, ColormapName::Viridis, ColormapName::Terrain][round % 3];
+        let colormap = [
+            ColormapName::Grayscale,
+            ColormapName::Viridis,
+            ColormapName::Terrain,
+        ][round % 3];
         let paints = [
-            Paint::Rgb { min: [ranges[0].0, ranges[1].0, ranges[2].0], max: [ranges[0].1, ranges[1].1, ranges[2].1] },
-            Paint::Gray { min: ranges[0].0, max: ranges[0].1, colormap },
+            Paint::Rgb {
+                min: [ranges[0].0, ranges[1].0, ranges[2].0],
+                max: [ranges[0].1, ranges[1].1, ranges[2].1],
+            },
+            Paint::Gray {
+                min: ranges[0].0,
+                max: ranges[0].1,
+                colormap,
+            },
         ];
         for paint in &paints {
             for bands in 1..=3 {
-                let selected = Selected { bands, values: values[..bands * pixels].to_vec() };
-                assert_eq!(paint.rgba(&selected, pixels), plainly(paint, &selected, pixels), "round {round}: {paint:?} of {bands}");
+                let selected = Selected {
+                    bands,
+                    values: values[..bands * pixels].to_vec(),
+                };
+                assert_eq!(
+                    paint.rgba(&selected, pixels),
+                    plainly(paint, &selected, pixels),
+                    "round {round}: {paint:?} of {bands}"
+                );
             }
         }
     }

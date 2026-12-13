@@ -14,12 +14,12 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
-use cogzilla_tiler::style::resolve::StyleInputs;
 use cogzilla_tiler::pgstac_ops::{
-    AssetSpec, CrsMosaicParams, Look, PartSize, PlanesTile, StatsPlanesParams,
-    Window, as_geotiff, burn_polygon_counts, burn_polygon_mask, compute_band_statistics_from_planes,
+    AssetSpec, CrsMosaicParams, Look, PartSize, PlanesTile, StatsPlanesParams, Window, as_geotiff,
+    burn_polygon_counts, burn_polygon_mask, compute_band_statistics_from_planes,
     compute_feature_stats_planes, render_crs_bbox_mosaic, rings_on_grid,
 };
+use cogzilla_tiler::style::resolve::StyleInputs;
 use cogzilla_zonal::PolygonMask;
 use common::{TempDir, get, parse_npy, post_json, post_json_raw, test_engine};
 use hyper::StatusCode;
@@ -29,15 +29,21 @@ const W: u32 = 96;
 const H: u32 = 64;
 const BBOX: [f64; 4] = [0.0, 0.0, 9.6, 6.4];
 
-fn write_wgs84_cog<T>(path: &Path, sample: GeoTiffSample, values: &[T], encode: impl Fn(&T, &mut BytesMut)) {
+fn write_wgs84_cog<T>(
+    path: &Path,
+    sample: GeoTiffSample,
+    values: &[T],
+    encode: impl Fn(&T, &mut BytesMut),
+) {
     assert_eq!(values.len(), (W * H) as usize);
-    let bytes = GeoTiffBuilder::new(W, H)
-        .bounds(BBOX)
-        .build_raw(1, sample, GeoTiffLayout::Planar, |buf| {
-        for v in values {
-            encode(v, buf);
-        }
-    });
+    let bytes =
+        GeoTiffBuilder::new(W, H)
+            .bounds(BBOX)
+            .build_raw(1, sample, GeoTiffLayout::Planar, |buf| {
+                for v in values {
+                    encode(v, buf);
+                }
+            });
     fs::write(path, bytes).expect("write wgs84 cog");
 }
 
@@ -102,16 +108,29 @@ fn npy_band0_f64(bytes: &[u8]) -> Vec<f64> {
         .collect()
 }
 
-async fn read_tif_band0_f64(engine: &cogzilla_api::TileEngine, dir: &Path, name: &str, bytes: &[u8]) -> (SampleType, Vec<f64>) {
+async fn read_tif_band0_f64(
+    engine: &cogzilla_api::TileEngine,
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> (SampleType, Vec<f64>) {
     let p = dir.join(name);
     fs::write(&p, bytes).expect("write temp tif");
-    let cog = engine.tiler.open_cog(&p.to_string_lossy()).await.expect("open output tif");
+    let cog = engine
+        .tiler
+        .open_cog(&p.to_string_lossy())
+        .await
+        .expect("open output tif");
     let ifd = cog.index.full_res();
     let st = ifd.sample_type;
     assert_eq!((ifd.width, ifd.height), (W, H));
     let n_tiles = (ifd.tiles_across * ifd.tiles_down) as usize;
     let idxs: Vec<Option<u32>> = (0..n_tiles).map(|i| Some(i as u32)).collect();
-    let blocks = engine.tiler.get_blocks(&cog, 0, &idxs).await.expect("decode output tif blocks");
+    let blocks = engine
+        .tiler
+        .get_blocks(&cog, 0, &idxs)
+        .await
+        .expect("decode output tif blocks");
     let band_refs: Vec<Option<&cogzilla_codec::DecodedBand>> = blocks
         .iter()
         .map(|t| t.as_ref().and_then(|t| t.bands.first()))
@@ -195,9 +214,15 @@ async fn mosaicjson_and_named_mosaic_bbox_feature_and_stats_preserve_exact_uint3
     let u32_path = dir.path().join("u32.tif");
     let i32_path = dir.path().join("i32.tif");
     let f64_path = dir.path().join("f64.tif");
-    write_wgs84_cog(&u32_path, GeoTiffSample::U32, &u32_vals, |v, b| b.extend_from_slice(&v.to_le_bytes()));
-    write_wgs84_cog(&i32_path, GeoTiffSample::I32, &i32_vals, |v, b| b.extend_from_slice(&v.to_le_bytes()));
-    write_wgs84_cog(&f64_path, GeoTiffSample::F64, &f64_vals, |v, b| b.extend_from_slice(&v.to_le_bytes()));
+    write_wgs84_cog(&u32_path, GeoTiffSample::U32, &u32_vals, |v, b| {
+        b.extend_from_slice(&v.to_le_bytes())
+    });
+    write_wgs84_cog(&i32_path, GeoTiffSample::I32, &i32_vals, |v, b| {
+        b.extend_from_slice(&v.to_le_bytes())
+    });
+    write_wgs84_cog(&f64_path, GeoTiffSample::F64, &f64_vals, |v, b| {
+        b.extend_from_slice(&v.to_le_bytes())
+    });
 
     let u32_mj_1 = dir.path().join("u32_1.json");
     let u32_mj_2 = dir.path().join("u32_2.json");
@@ -213,8 +238,17 @@ async fn mosaicjson_and_named_mosaic_bbox_feature_and_stats_preserve_exact_uint3
     fs::write(&f64_mj_2, serde_json::to_vec(&f64_doc_2).unwrap()).unwrap();
 
     let engine = test_engine();
-    for (name, doc) in [("u32_1281", &u32_doc_2), ("i32_1281", &i32_doc_2), ("f64_1281", &f64_doc_2)] {
-        let (st, _) = post_json(&engine, "/mosaic/register", &json!({ "name": name, "catalog": doc })).await;
+    for (name, doc) in [
+        ("u32_1281", &u32_doc_2),
+        ("i32_1281", &i32_doc_2),
+        ("f64_1281", &f64_doc_2),
+    ] {
+        let (st, _) = post_json(
+            &engine,
+            "/mosaic/register",
+            &json!({ "name": name, "catalog": doc }),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
     }
 
@@ -223,62 +257,149 @@ async fn mosaicjson_and_named_mosaic_bbox_feature_and_stats_preserve_exact_uint3
     let feat = bbox_feature_geojson();
 
     // 1. uint32 parity with /cog across /mosaicjson/bbox (1-scene, 2-scene, highest), /mosaic/{name}/bbox, /mosaicjson/feature (.npy & .tif)
-    let cog_u32_resp = get(&engine, &format!("/cog/bbox/{bbox_seg}/{dims}.npy?url={}", u32_path.display())).await;
+    let cog_u32_resp = get(
+        &engine,
+        &format!("/cog/bbox/{bbox_seg}/{dims}.npy?url={}", u32_path.display()),
+    )
+    .await;
     assert_eq!(cog_u32_resp.status, StatusCode::OK);
     let cog_u32 = npy_band0_u32(&cog_u32_resp.body);
-    assert_eq!(&cog_u32[..5], &[0, 4_294_967_295, 16_777_217, 4_294_967_294, 2_147_483_647]);
+    assert_eq!(
+        &cog_u32[..5],
+        &[0, 4_294_967_295, 16_777_217, 4_294_967_294, 2_147_483_647]
+    );
 
     for (label, uri) in [
-        ("mosaicjson 1-scene npy", format!("/mosaicjson/bbox/{bbox_seg}/{dims}.npy?url={}", u32_mj_1.display())),
-        ("mosaicjson 2-scene npy", format!("/mosaicjson/bbox/{bbox_seg}/{dims}.npy?url={}", u32_mj_2.display())),
-        ("mosaicjson 2-scene highest npy", format!("/mosaicjson/bbox/{bbox_seg}/{dims}.npy?url={}&pixel_selection=highest", u32_mj_2.display())),
-        ("named mosaic npy", format!("/mosaic/u32_1281/bbox/{bbox_seg}/{dims}.npy")),
+        (
+            "mosaicjson 1-scene npy",
+            format!(
+                "/mosaicjson/bbox/{bbox_seg}/{dims}.npy?url={}",
+                u32_mj_1.display()
+            ),
+        ),
+        (
+            "mosaicjson 2-scene npy",
+            format!(
+                "/mosaicjson/bbox/{bbox_seg}/{dims}.npy?url={}",
+                u32_mj_2.display()
+            ),
+        ),
+        (
+            "mosaicjson 2-scene highest npy",
+            format!(
+                "/mosaicjson/bbox/{bbox_seg}/{dims}.npy?url={}&pixel_selection=highest",
+                u32_mj_2.display()
+            ),
+        ),
+        (
+            "named mosaic npy",
+            format!("/mosaic/u32_1281/bbox/{bbox_seg}/{dims}.npy"),
+        ),
     ] {
         let resp = get(&engine, &uri).await;
         assert_eq!(resp.status, StatusCode::OK, "{label}");
-        assert_eq!(npy_band0_u32(&resp.body), cog_u32, "{label} must match /cog bit-for-bit");
+        assert_eq!(
+            npy_band0_u32(&resp.body),
+            cog_u32,
+            "{label} must match /cog bit-for-bit"
+        );
     }
 
-    let feat_u32_resp = post_json_raw(&engine, &format!("/mosaicjson/feature/{dims}.npy?url={}", u32_mj_2.display()), &feat).await;
+    let feat_u32_resp = post_json_raw(
+        &engine,
+        &format!("/mosaicjson/feature/{dims}.npy?url={}", u32_mj_2.display()),
+        &feat,
+    )
+    .await;
     assert_eq!(feat_u32_resp.status, StatusCode::OK);
-    assert_eq!(npy_band0_u32(&feat_u32_resp.body), cog_u32, "mosaicjson feature npy must match /cog");
+    assert_eq!(
+        npy_band0_u32(&feat_u32_resp.body),
+        cog_u32,
+        "mosaicjson feature npy must match /cog"
+    );
 
     for (label, uri, fname) in [
-        ("mosaicjson u32 tif", format!("/mosaicjson/bbox/{bbox_seg}/{dims}.tif?url={}", u32_mj_2.display()), "out_u32_mj.tif"),
-        ("named mosaic u32 tif", format!("/mosaic/u32_1281/bbox/{bbox_seg}/{dims}.tif"), "out_u32_named.tif"),
+        (
+            "mosaicjson u32 tif",
+            format!(
+                "/mosaicjson/bbox/{bbox_seg}/{dims}.tif?url={}",
+                u32_mj_2.display()
+            ),
+            "out_u32_mj.tif",
+        ),
+        (
+            "named mosaic u32 tif",
+            format!("/mosaic/u32_1281/bbox/{bbox_seg}/{dims}.tif"),
+            "out_u32_named.tif",
+        ),
     ] {
         let resp = get(&engine, &uri).await;
         assert_eq!(resp.status, StatusCode::OK, "{label}");
         let (out_st, out_vals) = read_tif_band0_f64(&engine, dir.path(), fname, &resp.body).await;
         assert_eq!(out_st, SampleType::Uint32, "{label} dtype");
         let got_u32: Vec<u32> = out_vals.iter().map(|&v| v as u32).collect();
-        assert_eq!(got_u32, cog_u32, "{label} must preserve exact uint32 values");
+        assert_eq!(
+            got_u32, cog_u32,
+            "{label} must preserve exact uint32 values"
+        );
     }
 
     // 2. int32 parity with /cog (.npy & .tif)
-    let cog_i32_resp = get(&engine, &format!("/cog/bbox/{bbox_seg}/{dims}.npy?url={}", i32_path.display())).await;
+    let cog_i32_resp = get(
+        &engine,
+        &format!("/cog/bbox/{bbox_seg}/{dims}.npy?url={}", i32_path.display()),
+    )
+    .await;
     assert_eq!(cog_i32_resp.status, StatusCode::OK);
     let cog_i32 = npy_band0_i32(&cog_i32_resp.body);
-    assert_eq!(&cog_i32[..4], &[16_777_217, 2_147_483_646, -16_777_217, -2_147_483_647]);
+    assert_eq!(
+        &cog_i32[..4],
+        &[16_777_217, 2_147_483_646, -16_777_217, -2_147_483_647]
+    );
 
     for (label, uri) in [
-        ("mosaicjson i32 npy", format!("/mosaicjson/bbox/{bbox_seg}/{dims}.npy?url={}", i32_mj_2.display())),
-        ("named mosaic i32 npy", format!("/mosaic/i32_1281/bbox/{bbox_seg}/{dims}.npy")),
+        (
+            "mosaicjson i32 npy",
+            format!(
+                "/mosaicjson/bbox/{bbox_seg}/{dims}.npy?url={}",
+                i32_mj_2.display()
+            ),
+        ),
+        (
+            "named mosaic i32 npy",
+            format!("/mosaic/i32_1281/bbox/{bbox_seg}/{dims}.npy"),
+        ),
     ] {
         let resp = get(&engine, &uri).await;
         assert_eq!(resp.status, StatusCode::OK, "{label}");
-        assert_eq!(npy_band0_i32(&resp.body), cog_i32, "{label} must match /cog bit-for-bit");
+        assert_eq!(
+            npy_band0_i32(&resp.body),
+            cog_i32,
+            "{label} must match /cog bit-for-bit"
+        );
     }
 
-    let resp = get(&engine, &format!("/mosaicjson/bbox/{bbox_seg}/{dims}.tif?url={}", i32_mj_2.display())).await;
+    let resp = get(
+        &engine,
+        &format!(
+            "/mosaicjson/bbox/{bbox_seg}/{dims}.tif?url={}",
+            i32_mj_2.display()
+        ),
+    )
+    .await;
     assert_eq!(resp.status, StatusCode::OK);
-    let (out_st, out_vals) = read_tif_band0_f64(&engine, dir.path(), "out_i32_mj.tif", &resp.body).await;
+    let (out_st, out_vals) =
+        read_tif_band0_f64(&engine, dir.path(), "out_i32_mj.tif", &resp.body).await;
     assert_eq!(out_st, SampleType::Int32);
     let got_i32: Vec<i32> = out_vals.iter().map(|&v| v as i32).collect();
     assert_eq!(got_i32, cog_i32);
 
     // 3. float64 parity with /cog (.npy & .tif) — including ±1e300 and 0.6!
-    let cog_f64_resp = get(&engine, &format!("/cog/bbox/{bbox_seg}/{dims}.npy?url={}", f64_path.display())).await;
+    let cog_f64_resp = get(
+        &engine,
+        &format!("/cog/bbox/{bbox_seg}/{dims}.npy?url={}", f64_path.display()),
+    )
+    .await;
     assert_eq!(cog_f64_resp.status, StatusCode::OK);
     let cog_f64 = npy_band0_f64(&cog_f64_resp.body);
     assert_eq!(cog_f64[0].to_bits(), (-1e300_f64).to_bits());
@@ -286,35 +407,85 @@ async fn mosaicjson_and_named_mosaic_bbox_feature_and_stats_preserve_exact_uint3
     assert_eq!(cog_f64[2].to_bits(), 0.6_f64.to_bits());
 
     for (label, uri) in [
-        ("mosaicjson f64 npy", format!("/mosaicjson/bbox/{bbox_seg}/{dims}.npy?url={}", f64_mj_2.display())),
-        ("mosaicjson f64 highest npy", format!("/mosaicjson/bbox/{bbox_seg}/{dims}.npy?url={}&pixel_selection=highest", f64_mj_2.display())),
-        ("named mosaic f64 npy", format!("/mosaic/f64_1281/bbox/{bbox_seg}/{dims}.npy")),
+        (
+            "mosaicjson f64 npy",
+            format!(
+                "/mosaicjson/bbox/{bbox_seg}/{dims}.npy?url={}",
+                f64_mj_2.display()
+            ),
+        ),
+        (
+            "mosaicjson f64 highest npy",
+            format!(
+                "/mosaicjson/bbox/{bbox_seg}/{dims}.npy?url={}&pixel_selection=highest",
+                f64_mj_2.display()
+            ),
+        ),
+        (
+            "named mosaic f64 npy",
+            format!("/mosaic/f64_1281/bbox/{bbox_seg}/{dims}.npy"),
+        ),
     ] {
         let resp = get(&engine, &uri).await;
         assert_eq!(resp.status, StatusCode::OK, "{label}");
-        let got: Vec<u64> = npy_band0_f64(&resp.body).iter().map(|v| v.to_bits()).collect();
+        let got: Vec<u64> = npy_band0_f64(&resp.body)
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
         let exp: Vec<u64> = cog_f64.iter().map(|v| v.to_bits()).collect();
         assert_eq!(got, exp, "{label} must match /cog bit-for-bit");
     }
 
-    let resp = get(&engine, &format!("/mosaicjson/bbox/{bbox_seg}/{dims}.tif?url={}", f64_mj_2.display())).await;
+    let resp = get(
+        &engine,
+        &format!(
+            "/mosaicjson/bbox/{bbox_seg}/{dims}.tif?url={}",
+            f64_mj_2.display()
+        ),
+    )
+    .await;
     assert_eq!(resp.status, StatusCode::OK);
-    let (out_st, out_vals) = read_tif_band0_f64(&engine, dir.path(), "out_f64_mj.tif", &resp.body).await;
+    let (out_st, out_vals) =
+        read_tif_band0_f64(&engine, dir.path(), "out_f64_mj.tif", &resp.body).await;
     assert_eq!(out_st, SampleType::Float64);
     assert_eq!(out_vals[0].to_bits(), (-1e300_f64).to_bits());
     assert_eq!(out_vals[1].to_bits(), 1e300_f64.to_bits());
     assert_eq!(out_vals[2].to_bits(), 0.6_f64.to_bits());
 
     // 4. GET /mosaicjson/statistics and POST /mosaicjson/statistics on uint32 must preserve exact unique count!
-    let cog_stats_resp = get(&engine, &format!("/cog/statistics?url={}&categorical=true", u32_path.display())).await;
+    let cog_stats_resp = get(
+        &engine,
+        &format!(
+            "/cog/statistics?url={}&categorical=true",
+            u32_path.display()
+        ),
+    )
+    .await;
     assert_eq!(cog_stats_resp.status, StatusCode::OK);
     let cog_stats = cog_stats_resp.json();
-    let cog_unique = cog_stats["b1"]["unique"].as_u64().expect("cog unique count");
+    let cog_unique = cog_stats["b1"]["unique"]
+        .as_u64()
+        .expect("cog unique count");
 
     for (label, uri) in [
-        ("GET /mosaicjson/statistics 1-scene", format!("/mosaicjson/statistics?url={}&categorical=true", u32_mj_1.display())),
-        ("GET /mosaicjson/statistics 2-scene", format!("/mosaicjson/statistics?url={}&categorical=true", u32_mj_2.display())),
-        ("GET /mosaic/u32_1281/statistics", "/mosaic/u32_1281/statistics?categorical=true".to_string()),
+        (
+            "GET /mosaicjson/statistics 1-scene",
+            format!(
+                "/mosaicjson/statistics?url={}&categorical=true",
+                u32_mj_1.display()
+            ),
+        ),
+        (
+            "GET /mosaicjson/statistics 2-scene",
+            format!(
+                "/mosaicjson/statistics?url={}&categorical=true",
+                u32_mj_2.display()
+            ),
+        ),
+        (
+            "GET /mosaic/u32_1281/statistics",
+            "/mosaic/u32_1281/statistics?categorical=true".to_string(),
+        ),
     ] {
         let resp = get(&engine, &uri).await;
         assert_eq!(resp.status, StatusCode::OK, "{label}");
@@ -324,19 +495,30 @@ async fn mosaicjson_and_named_mosaic_bbox_feature_and_stats_preserve_exact_uint3
             Some(cog_unique),
             "{label} lost unique uint32 values through f32 quantization"
         );
-        assert_eq!(v["b1"]["max"].as_f64(), Some(4_294_967_295.0), "{label} max");
+        assert_eq!(
+            v["b1"]["max"].as_f64(),
+            Some(4_294_967_295.0),
+            "{label} max"
+        );
     }
 
     let (st, post_stats) = post_json(
         &engine,
-        &format!("/mosaicjson/statistics?url={}&categorical=true", u32_mj_2.display()),
+        &format!(
+            "/mosaicjson/statistics?url={}&categorical=true",
+            u32_mj_2.display()
+        ),
         &feat,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let post_unique = post_stats["properties"]["statistics"]["b1"]["unique"]
         .as_u64()
-        .or_else(|| post_stats["properties"]["statistics"]["b1"]["unique"].as_f64().map(|v| v as u64));
+        .or_else(|| {
+            post_stats["properties"]["statistics"]["b1"]["unique"]
+                .as_f64()
+                .map(|v| v as u64)
+        });
     assert_eq!(
         post_unique,
         Some(cog_unique),
@@ -355,9 +537,15 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
     let u32_path = dir.path().join("pg_u32.tif");
     let i32_path = dir.path().join("pg_i32.tif");
     let f64_path = dir.path().join("pg_f64.tif");
-    write_wgs84_cog(&u32_path, GeoTiffSample::U32, &u32_vals, |v, b| b.extend_from_slice(&v.to_le_bytes()));
-    write_wgs84_cog(&i32_path, GeoTiffSample::I32, &i32_vals, |v, b| b.extend_from_slice(&v.to_le_bytes()));
-    write_wgs84_cog(&f64_path, GeoTiffSample::F64, &f64_vals, |v, b| b.extend_from_slice(&v.to_le_bytes()));
+    write_wgs84_cog(&u32_path, GeoTiffSample::U32, &u32_vals, |v, b| {
+        b.extend_from_slice(&v.to_le_bytes())
+    });
+    write_wgs84_cog(&i32_path, GeoTiffSample::I32, &i32_vals, |v, b| {
+        b.extend_from_slice(&v.to_le_bytes())
+    });
+    write_wgs84_cog(&f64_path, GeoTiffSample::F64, &f64_vals, |v, b| {
+        b.extend_from_slice(&v.to_le_bytes())
+    });
 
     let engine = test_engine();
     let feat = bbox_feature_geojson();
@@ -375,7 +563,11 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
 
     // 1. PlanesTile::picture (.npy) + as_geotiff (.tif) on uint32, int32, float64
     let make_job = |selection: Selection, with_mask: bool| PlanesTile {
-        assets: vec![AssetSpec { name: "data".into(), indexes: None, expression: None }],
+        assets: vec![AssetSpec {
+            name: "data".into(),
+            indexes: None,
+            expression: None,
+        }],
         as_band: false,
         expression: None,
         selection,
@@ -390,7 +582,12 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
             width: W,
             height: H,
             size: PartSize::Exact(W, H),
-            mask: with_mask.then(|| (std::sync::Arc::new(mask.clone()), tokio::sync::OnceCell::new())),
+            mask: with_mask.then(|| {
+                (
+                    std::sync::Arc::new(mask.clone()),
+                    tokio::sync::OnceCell::new(),
+                )
+            }),
             burn_mask: burn_polygon_mask,
             unscale: false,
         },
@@ -402,15 +599,34 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
     for (sel, with_mask) in [(Selection::First, false), (Selection::Highest, true)] {
         let job = make_job(sel, with_mask);
         let (npy, ct) = job
-            .picture(&engine.tiler, &u32_scenes, W as usize, H as usize, &look, |st, _| st)
+            .picture(
+                &engine.tiler,
+                &u32_scenes,
+                W as usize,
+                H as usize,
+                &look,
+                |st, _| st,
+            )
             .await
             .expect("pgstac planes u32");
         assert_eq!(ct, "application/x-binary");
-        assert_eq!(npy_band0_u32(&npy), u32_vals, "pgstac PlanesTile u32 npy (sel={sel:?}, mask={with_mask})");
+        assert_eq!(
+            npy_band0_u32(&npy),
+            u32_vals,
+            "pgstac PlanesTile u32 npy (sel={sel:?}, mask={with_mask})"
+        );
 
-        let (tif, tif_ct) = as_geotiff((npy, ct), true, BBOX, 4326, true, GeoTiffWriteOptions::default());
+        let (tif, tif_ct) = as_geotiff(
+            (npy, ct),
+            true,
+            BBOX,
+            4326,
+            true,
+            GeoTiffWriteOptions::default(),
+        );
         assert_eq!(tif_ct, "image/tiff; application=geotiff");
-        let (out_st, out_vals) = read_tif_band0_f64(&engine, dir.path(), "pg_out_u32.tif", &tif).await;
+        let (out_st, out_vals) =
+            read_tif_band0_f64(&engine, dir.path(), "pg_out_u32.tif", &tif).await;
         assert_eq!(out_st, SampleType::Uint32);
         let got_u32: Vec<u32> = out_vals.iter().map(|&v| v as u32).collect();
         assert_eq!(got_u32, u32_vals);
@@ -418,29 +634,61 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
 
     let i32_scenes = vec![vec![i32_path.to_string_lossy().into_owned()]];
     let (i32_npy, _) = make_job(Selection::First, false)
-        .picture(&engine.tiler, &i32_scenes, W as usize, H as usize, &look, |st, _| st)
+        .picture(
+            &engine.tiler,
+            &i32_scenes,
+            W as usize,
+            H as usize,
+            &look,
+            |st, _| st,
+        )
         .await
         .expect("pgstac planes i32");
-    assert_eq!(npy_band0_i32(&i32_npy), i32_vals, "pgstac PlanesTile i32 npy");
+    assert_eq!(
+        npy_band0_i32(&i32_npy),
+        i32_vals,
+        "pgstac PlanesTile i32 npy"
+    );
 
     let f64_scenes = vec![vec![f64_path.to_string_lossy().into_owned()]];
     let (f64_npy, f64_ct) = make_job(Selection::First, false)
-        .picture(&engine.tiler, &f64_scenes, W as usize, H as usize, &look, |st, _| st)
+        .picture(
+            &engine.tiler,
+            &f64_scenes,
+            W as usize,
+            H as usize,
+            &look,
+            |st, _| st,
+        )
         .await
         .expect("pgstac planes f64");
-    let got_f64: Vec<u64> = npy_band0_f64(&f64_npy).iter().map(|v| v.to_bits()).collect();
+    let got_f64: Vec<u64> = npy_band0_f64(&f64_npy)
+        .iter()
+        .map(|v| v.to_bits())
+        .collect();
     let exp_f64: Vec<u64> = f64_vals.iter().map(|v| v.to_bits()).collect();
     assert_eq!(got_f64, exp_f64, "pgstac PlanesTile f64 npy");
 
-    let (f64_tif, _) = as_geotiff((f64_npy, f64_ct), true, BBOX, 4326, true, GeoTiffWriteOptions::default());
-    let (out_st, out_vals) = read_tif_band0_f64(&engine, dir.path(), "pg_out_f64.tif", &f64_tif).await;
+    let (f64_tif, _) = as_geotiff(
+        (f64_npy, f64_ct),
+        true,
+        BBOX,
+        4326,
+        true,
+        GeoTiffWriteOptions::default(),
+    );
+    let (out_st, out_vals) =
+        read_tif_band0_f64(&engine, dir.path(), "pg_out_f64.tif", &f64_tif).await;
     assert_eq!(out_st, SampleType::Float64);
     assert_eq!(out_vals[0].to_bits(), (-1e300_f64).to_bits());
     assert_eq!(out_vals[1].to_bits(), 1e300_f64.to_bits());
     assert_eq!(out_vals[2].to_bits(), 0.6_f64.to_bits());
 
     // 2. render_crs_bbox_mosaic (arbitrary CRS path) on float64 & uint32
-    for (scenes, expected_st) in [(&u32_scenes, SampleType::Uint32), (&f64_scenes, SampleType::Float64)] {
+    for (scenes, expected_st) in [
+        (&u32_scenes, SampleType::Uint32),
+        (&f64_scenes, SampleType::Float64),
+    ] {
         let params = CrsMosaicParams {
             scenes,
             bbox: BBOX,
@@ -470,7 +718,10 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
             return_mask: true,
             geotiff_opts: GeoTiffWriteOptions::default(),
             tiff_raw_values: false,
-            style: StyleInputs { bidx: &[1], ..Default::default() },
+            style: StyleInputs {
+                bidx: &[1],
+                ..Default::default()
+            },
             output_dtype: Some(expected_st),
             array_rule: None,
             array_expr: None,
@@ -479,7 +730,9 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
             .await
             .expect("render_crs_bbox_mosaic");
         match expected_st {
-            SampleType::Uint32 => assert_eq!(npy_band0_u32(&npy), u32_vals, "render_crs_bbox_mosaic u32"),
+            SampleType::Uint32 => {
+                assert_eq!(npy_band0_u32(&npy), u32_vals, "render_crs_bbox_mosaic u32")
+            }
             SampleType::Float64 => {
                 let got: Vec<u64> = npy_band0_f64(&npy).iter().map(|v| v.to_bits()).collect();
                 assert_eq!(got, exp_f64, "render_crs_bbox_mosaic f64");
@@ -489,7 +742,11 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
     }
 
     // 3. compute_feature_stats_planes + compute_band_statistics_from_planes on uint32 & float64
-    let assets = [AssetSpec { name: "data".into(), indexes: None, expression: None }];
+    let assets = [AssetSpec {
+        name: "data".into(),
+        indexes: None,
+        expression: None,
+    }];
     let stats_params = StatsPlanesParams {
         assets: &assets,
         asset_as_band: false,
@@ -509,7 +766,10 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
     };
     let planes = compute_feature_stats_planes(
         &engine.tiler,
-        vec![("item-u32".into(), vec![u32_path.to_string_lossy().into_owned()])],
+        vec![(
+            "item-u32".into(),
+            vec![u32_path.to_string_lossy().into_owned()],
+        )],
         &mask,
         &stats_params,
         burn_polygon_counts,
@@ -553,7 +813,10 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
 
     let f64_planes = compute_feature_stats_planes(
         &engine.tiler,
-        vec![("item-f64".into(), vec![f64_path.to_string_lossy().into_owned()])],
+        vec![(
+            "item-f64".into(),
+            vec![f64_path.to_string_lossy().into_owned()],
+        )],
         &mask,
         &stats_params,
         burn_polygon_counts,

@@ -22,12 +22,24 @@ async fn empty_stac_items_preserve_requested_geotiff_encoding() {
         85,
         pq.return_mask,
         geotiff_stage_options(&pq, fmt, GEOTIFF_CONTENT_TYPE, typed),
-    ).unwrap();
+    )
+    .unwrap();
     let engine = TileEngine::new(0);
-    assert!(cogzilla_tiff::parse_cog(&stage).unwrap().full_res().is_stripped);
+    assert!(
+        cogzilla_tiff::parse_cog(&stage)
+            .unwrap()
+            .full_res()
+            .is_stripped
+    );
     for result in [
         stac_items_array_in_its_type(&engine, asked.clone(), &[], stage.clone()).await,
-        stac_source_array_in_its_type(&engine, asked, &StacSource::Urls(vec!["/nonexistent/stac-item.json".into()]), stage).await,
+        stac_source_array_in_its_type(
+            &engine,
+            asked,
+            &StacSource::Urls(vec!["/nonexistent/stac-item.json".into()]),
+            stage,
+        )
+        .await,
     ] {
         let index = cogzilla_tiff::parse_cog(&result).unwrap();
         let ifd = index.full_res();

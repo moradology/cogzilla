@@ -1979,7 +1979,10 @@ pub fn band_math_blocks(
             let dst_all = out.as_mut_slice();
             if let (true, Some(prog)) = (use_row_vm, pointwise) {
                 let plane_slices: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-                if prog.eval_slices(&plane_slices, &mut vm_scratch, dst_all).is_err() {
+                if prog
+                    .eval_slices(&plane_slices, &mut vm_scratch, dst_all)
+                    .is_err()
+                {
                     dst_all.fill(f32::NAN);
                     all = false;
                 } else {

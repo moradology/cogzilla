@@ -13,6 +13,8 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+#[cfg(feature = "mosaic")]
+use cogzilla_tiler::Selection;
 use cogzilla_tiler::geo::cog_native_epsg_and_bounds;
 use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
 use cogzilla_tiler::{
@@ -21,18 +23,15 @@ use cogzilla_tiler::{
     RasterMask, RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, ResampleMode,
     SampleType, TilerOutputFormat, encode_raster_buffer,
 };
-#[cfg(feature = "mosaic")]
-use cogzilla_tiler::Selection;
 use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{WasmEngine, WasmError};
-use crate::options::{
-    RenderOptions, build_render_plan, deserialize_opt_nodata, non_empty_trimmed,
-    parse_resample,
-};
 #[cfg(feature = "mosaic")]
 use crate::options::parse_pixel_selection;
+use crate::options::{
+    RenderOptions, build_render_plan, deserialize_opt_nodata, non_empty_trimmed, parse_resample,
+};
 
 /// Default safety cap on output raster pixels (`2048 × 2048 = 4,194,304` pixels) to keep browser
 /// linear memory bounded by default. Callers may raise this up to [`HARD_MAX_EXPORT_PIXELS`].
@@ -253,10 +252,7 @@ fn check_pixel_limit(width: u32, height: u32, max_pixels: Option<u64>) -> Result
     Ok(())
 }
 
-fn resolve_export_geobox(
-    cog: &OpenedCog,
-    req: &CogExportRequest,
-) -> Result<GeoBox, WasmError> {
+fn resolve_export_geobox(cog: &OpenedCog, req: &CogExportRequest) -> Result<GeoBox, WasmError> {
     let (native_epsg, native_bounds) = cog_native_epsg_and_bounds(cog);
     let (dst_epsg, dst_crs) = parse_epsg_str(req.crs.as_deref().unwrap_or("native"), native_epsg)?;
 
@@ -273,23 +269,35 @@ fn resolve_export_geobox(
     // Determine target bounds in `dst_crs`.
     let dst_bounds = if let Some(raw_bounds) = req.bounds {
         let b = validate_bounds(raw_bounds, "export")?;
-        let (_src_epsg, src_crs) =
-            parse_epsg_str(req.bounds_crs.as_deref().unwrap_or("EPSG:4326"), native_epsg)?;
+        let (_src_epsg, src_crs) = parse_epsg_str(
+            req.bounds_crs.as_deref().unwrap_or("EPSG:4326"),
+            native_epsg,
+        )?;
         if src_crs == dst_crs {
             b
         } else {
-            src_crs.transformer_to(&dst_crs).bounds(b.into()).ok().map(|out| out.to_array()).ok_or_else(|| {
-                WasmError::bad_request("failed to project export bounds into target CRS")
-            })?
+            src_crs
+                .transformer_to(&dst_crs)
+                .bounds(b.into())
+                .ok()
+                .map(|out| out.to_array())
+                .ok_or_else(|| {
+                    WasmError::bad_request("failed to project export bounds into target CRS")
+                })?
         }
     } else {
         let nat_crs = native_crs_for_transform()?;
         if nat_crs == dst_crs {
             native_bounds
         } else {
-            nat_crs.transformer_to(&dst_crs).bounds(native_bounds.into()).ok().map(|out| out.to_array()).ok_or_else(|| {
-                WasmError::bad_request("failed to project source bounds into target CRS")
-            })?
+            nat_crs
+                .transformer_to(&dst_crs)
+                .bounds(native_bounds.into())
+                .ok()
+                .map(|out| out.to_array())
+                .ok_or_else(|| {
+                    WasmError::bad_request("failed to project source bounds into target CRS")
+                })?
         }
     };
     let dst_bounds = validate_bounds(dst_bounds, "projected export")?;
@@ -341,20 +349,35 @@ fn resolve_export_geobox(
                     if nat_crs == dst_crs {
                         Some(native_bounds)
                     } else {
-                        nat_crs.transformer_to(&dst_crs).bounds(native_bounds.into()).ok().map(|out| out.to_array())
+                        nat_crs
+                            .transformer_to(&dst_crs)
+                            .bounds(native_bounds.into())
+                            .ok()
+                            .map(|out| out.to_array())
                     }
                 })
                 .unwrap_or(dst_bounds);
             let span_x = (src_in_dst[2] - src_in_dst[0]).abs();
             let span_y = (src_in_dst[3] - src_in_dst[1]).abs();
-            let (px_x, px_y) = if span_x > 0.0 && span_y > 0.0 && full.width > 0 && full.height > 0 {
-                (span_x / f64::from(full.width), span_y / f64::from(full.height))
+            let (px_x, px_y) = if span_x > 0.0 && span_y > 0.0 && full.width > 0 && full.height > 0
+            {
+                (
+                    span_x / f64::from(full.width),
+                    span_y / f64::from(full.height),
+                )
             } else {
-                ((dst_bounds[2] - dst_bounds[0]) / 512.0, (dst_bounds[3] - dst_bounds[1]) / 512.0)
+                (
+                    (dst_bounds[2] - dst_bounds[0]) / 512.0,
+                    (dst_bounds[3] - dst_bounds[1]) / 512.0,
+                )
             };
             let w = ((dst_bounds[2] - dst_bounds[0]) / px_x).round().max(1.0);
             let h = ((dst_bounds[3] - dst_bounds[1]) / px_y).round().max(1.0);
-            (w.min(f64::from(u32::MAX)) as u32, h.min(f64::from(u32::MAX)) as u32, dst_bounds)
+            (
+                w.min(f64::from(u32::MAX)) as u32,
+                h.min(f64::from(u32::MAX)) as u32,
+                dst_bounds,
+            )
         }
     };
 
@@ -388,7 +411,11 @@ fn parse_sample_type(dtype: &str) -> Result<SampleType, WasmError> {
     }
 }
 
-fn bytes_to_raster_planes(raw: &[u8], sample_type: SampleType, expected_samples: usize) -> Result<RasterPlanes, WasmError> {
+fn bytes_to_raster_planes(
+    raw: &[u8],
+    sample_type: SampleType,
+    expected_samples: usize,
+) -> Result<RasterPlanes, WasmError> {
     if !matches!(
         sample_type,
         SampleType::Uint8
@@ -524,10 +551,16 @@ fn encode_geotiff_buffer(
         TilerOutputFormat::GeoTiff(gt_opts),
     );
     plan.return_mask = return_mask;
-    Ok(encode_raster_buffer(buf, &plan).map_err(WasmError::from)?.bytes)
+    Ok(encode_raster_buffer(buf, &plan)
+        .map_err(WasmError::from)?
+        .bytes)
 }
 
-fn build_crop_read_opts(req: &CogExportRequest, cog: &OpenedCog, resample: ResampleMode) -> ReadOpts {
+fn build_crop_read_opts(
+    req: &CogExportRequest,
+    cog: &OpenedCog,
+    resample: ResampleMode,
+) -> ReadOpts {
     ReadOpts {
         bands: BandSelection::Indices(resolve_export_bands(req, cog)),
         resample,
@@ -731,7 +764,10 @@ async fn render_derived_export(
         build_render_plan(&req.render, band_count, asset_count).map_err(WasmError::bad_request)?;
     plan.format = TilerOutputFormat::Raster(OutputFormat::RawF32);
     plan.return_mask = false;
-    let raw = reader.render(&geobox, &plan).await.map_err(WasmError::from)?;
+    let raw = reader
+        .render(&geobox, &plan)
+        .await
+        .map_err(WasmError::from)?;
     on_progress("encoding", 0.85);
     let bytes = encode_derived_raw_f32_cog(&raw.bytes, geobox, req.include_mask, gt_opts)?;
     on_progress("done", 1.0);
@@ -754,11 +790,7 @@ impl WasmEngine {
     /// Export a selected area of a local or remote COG (plain crop preserving native dtype,
     /// derived expression/DEM/SAR product, or multi-scene mosaic) as a lossless, tiled Cloud
     /// Optimized GeoTIFF with internal overviews (`#1872`).
-    pub async fn export_cog(
-        &self,
-        url: &str,
-        req: &CogExportRequest,
-    ) -> Result<Bytes, WasmError> {
+    pub async fn export_cog(&self, url: &str, req: &CogExportRequest) -> Result<Bytes, WasmError> {
         self.export_cog_with_progress(url, req, |_, _| {}).await
     }
 
@@ -773,10 +805,11 @@ impl WasmEngine {
         F: FnMut(&'static str, f32),
     {
         let gt_opts = req.write.to_geotiff_options()?;
-        let resample = parse_resample(req.render.reproject.as_deref()).map_err(WasmError::bad_request)?;
+        let resample =
+            parse_resample(req.render.reproject.as_deref()).map_err(WasmError::bad_request)?;
         #[cfg(feature = "mosaic")]
-        let pixel_selection =
-            parse_pixel_selection(req.render.pixel_selection.as_deref()).map_err(WasmError::bad_request)?;
+        let pixel_selection = parse_pixel_selection(req.render.pixel_selection.as_deref())
+            .map_err(WasmError::bad_request)?;
 
         on_progress("opening", 0.1);
 
@@ -796,31 +829,63 @@ impl WasmEngine {
             let mosaic = self.build_mosaic_reader(&resolved_urls, &opened_cogs, method);
             if is_derived_product(&req.render) {
                 let bands = primary.index.full_res().samples_per_pixel;
-                return render_derived_export(&mosaic, geobox, req, bands, 1, gt_opts, &mut on_progress).await;
+                return render_derived_export(
+                    &mosaic,
+                    geobox,
+                    req,
+                    bands,
+                    1,
+                    gt_opts,
+                    &mut on_progress,
+                )
+                .await;
             }
 
             let read_opts = build_crop_read_opts(req, primary, resample);
-            let buf = mosaic.read(&geobox, &read_opts).await.map_err(WasmError::from)?;
+            let buf = mosaic
+                .read(&geobox, &read_opts)
+                .await
+                .map_err(WasmError::from)?;
             let primary_st = primary.index.full_res().sample_type;
             let uniform_int_dtype = !req.render.unscale
-                && opened_cogs.iter().all(|c| c.index.full_res().sample_type == primary_st)
-                && matches!(method, Selection::First | Selection::Lowest | Selection::Highest);
-            return finish_crop_export(buf, req, gt_opts, uniform_int_dtype.then_some(primary_st), &mut on_progress);
+                && opened_cogs
+                    .iter()
+                    .all(|c| c.index.full_res().sample_type == primary_st)
+                && matches!(
+                    method,
+                    Selection::First | Selection::Lowest | Selection::Highest
+                );
+            return finish_crop_export(
+                buf,
+                req,
+                gt_opts,
+                uniform_int_dtype.then_some(primary_st),
+                &mut on_progress,
+            );
         }
 
         // 2. Multi-COG derived expression / `sar_rgb` export (`extra_urls` without `pixel_selection`).
         if !req.render.extra_urls.is_empty() {
             let (_, cogs) = self.open_export_cogs(url, &req.render.extra_urls).await?;
-            let primary = cogs
-                .first()
-                .ok_or_else(|| WasmError::bad_request("multi-COG export requires at least one URL"))?;
+            let primary = cogs.first().ok_or_else(|| {
+                WasmError::bad_request("multi-COG export requires at least one URL")
+            })?;
             let geobox = resolve_export_geobox(primary, req)?;
 
             on_progress("reading", 0.45);
             let bands = primary.index.full_res().samples_per_pixel;
             let asset_count = cogs.len();
             let reader = MultiCogReader::new(Arc::clone(&self.ctx), cogs);
-            return render_derived_export(&reader, geobox, req, bands, asset_count, gt_opts, &mut on_progress).await;
+            return render_derived_export(
+                &reader,
+                geobox,
+                req,
+                bands,
+                asset_count,
+                gt_opts,
+                &mut on_progress,
+            )
+            .await;
         }
 
         // 3. Single-COG path: plain crop (preserving native dtype) vs derived calculation.
@@ -833,12 +898,24 @@ impl WasmEngine {
         on_progress("reading", 0.45);
         if is_derived_product(&req.render) {
             let bands = reader.info().band_count;
-            return render_derived_export(&reader, geobox, req, bands, 1, gt_opts, &mut on_progress).await;
+            return render_derived_export(
+                &reader,
+                geobox,
+                req,
+                bands,
+                1,
+                gt_opts,
+                &mut on_progress,
+            )
+            .await;
         }
 
         // Plain crop: read RasterBuffer and encode preserving native SampleType (when not unscaled).
         let read_opts = build_crop_read_opts(req, &reader.cog, resample);
-        let buf = reader.read(&geobox, &read_opts).await.map_err(WasmError::from)?;
+        let buf = reader
+            .read(&geobox, &read_opts)
+            .await
+            .map_err(WasmError::from)?;
         let retype_to = (!req.render.unscale).then(|| reader.cog.index.full_res().sample_type);
         finish_crop_export(buf, req, gt_opts, retype_to, &mut on_progress)
     }

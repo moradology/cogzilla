@@ -3,7 +3,6 @@ use crate::algorithms::{ALGORITHMS, AlgorithmId};
 use crate::auto_rescale::AutoRescaleCache;
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 use crate::context::CatalogCaches;
-use crate::{EngineStats, TilerContext};
 #[cfg(feature = "mosaic")]
 use crate::mosaic::MosaicQuery;
 use crate::point_batch::PointResample;
@@ -16,6 +15,7 @@ use crate::vector::VectorTileFormat;
 use crate::zarr::{ZarrCaches, ZarrOpenOpts};
 #[cfg(feature = "zonal")]
 use crate::zonal_grid::Bins;
+use crate::{EngineStats, TilerContext};
 
 #[test]
 fn tiler_enums_display_and_from_str_roundtrip() {
@@ -33,7 +33,9 @@ fn tiler_enums_display_and_from_str_roundtrip() {
     for fmt in [
         TilerOutputFormat::Auto,
         TilerOutputFormat::Raster(OutputFormat::Png),
-        TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(85.0) }),
+        TilerOutputFormat::Raster(OutputFormat::Webp {
+            quality: Some(85.0),
+        }),
         TilerOutputFormat::Raster(OutputFormat::Jpeg { quality: 85 }),
         TilerOutputFormat::Raster(OutputFormat::RawF32),
         TilerOutputFormat::Raster(OutputFormat::RawF64),
@@ -48,8 +50,14 @@ fn tiler_enums_display_and_from_str_roundtrip() {
         let parsed: TilerOutputFormat = s.parse().unwrap();
         assert_eq!(parsed.to_string(), s);
     }
-    assert_eq!("tif".parse::<TilerOutputFormat>().unwrap().to_string(), "geotiff");
-    assert_eq!("pbf".parse::<TilerOutputFormat>().unwrap().to_string(), "mvt");
+    assert_eq!(
+        "tif".parse::<TilerOutputFormat>().unwrap().to_string(),
+        "geotiff"
+    );
+    assert_eq!(
+        "pbf".parse::<TilerOutputFormat>().unwrap().to_string(),
+        "mvt"
+    );
     let err = "bogus_fmt".parse::<TilerOutputFormat>().unwrap_err();
     assert!(err.to_string().contains("geotiff"));
 
@@ -61,8 +69,17 @@ fn tiler_enums_display_and_from_str_roundtrip() {
     ] {
         assert_eq!(rp.to_string().parse::<RenderPath>().unwrap(), rp);
     }
-    assert_eq!("fused-cpu".parse::<RenderPath>().unwrap(), RenderPath::FusedCpu);
-    assert!("bogus".parse::<RenderPath>().unwrap_err().to_string().contains("passthrough"));
+    assert_eq!(
+        "fused-cpu".parse::<RenderPath>().unwrap(),
+        RenderPath::FusedCpu
+    );
+    assert!(
+        "bogus"
+            .parse::<RenderPath>()
+            .unwrap_err()
+            .to_string()
+            .contains("passthrough")
+    );
 
     for mode in [
         VectorExtractMode::Contours,
@@ -71,28 +88,59 @@ fn tiler_enums_display_and_from_str_roundtrip() {
     ] {
         assert_eq!(mode.to_string().parse::<VectorExtractMode>().unwrap(), mode);
     }
-    assert!("bogus".parse::<VectorExtractMode>().unwrap_err().to_string().contains("contours"));
+    assert!(
+        "bogus"
+            .parse::<VectorExtractMode>()
+            .unwrap_err()
+            .to_string()
+            .contains("contours")
+    );
 
     #[cfg(feature = "vector")]
     {
         for vfmt in [VectorTileFormat::GeoJson, VectorTileFormat::Mvt] {
             assert_eq!(vfmt.to_string().parse::<VectorTileFormat>().unwrap(), vfmt);
         }
-        assert_eq!("pbf".parse::<VectorTileFormat>().unwrap(), VectorTileFormat::Mvt);
-        assert!("bogus".parse::<VectorTileFormat>().unwrap_err().to_string().contains("geojson"));
+        assert_eq!(
+            "pbf".parse::<VectorTileFormat>().unwrap(),
+            VectorTileFormat::Mvt
+        );
+        assert!(
+            "bogus"
+                .parse::<VectorTileFormat>()
+                .unwrap_err()
+                .to_string()
+                .contains("geojson")
+        );
     }
 
-    for pr in [PointResample::Nearest, PointResample::Bilinear, PointResample::Cubic] {
+    for pr in [
+        PointResample::Nearest,
+        PointResample::Bilinear,
+        PointResample::Cubic,
+    ] {
         assert_eq!(pr.to_string().parse::<PointResample>().unwrap(), pr);
     }
-    assert!("bogus".parse::<PointResample>().unwrap_err().to_string().contains("nearest"));
+    assert!(
+        "bogus"
+            .parse::<PointResample>()
+            .unwrap_err()
+            .to_string()
+            .contains("nearest")
+    );
 
     #[cfg(feature = "stac")]
     {
         for af in [AssetFormat::Cog, AssetFormat::Zarr] {
             assert_eq!(af.to_string().parse::<AssetFormat>().unwrap(), af);
         }
-        assert!("bogus".parse::<AssetFormat>().unwrap_err().to_string().contains("cog"));
+        assert!(
+            "bogus"
+                .parse::<AssetFormat>()
+                .unwrap_err()
+                .to_string()
+                .contains("cog")
+        );
 
         for fm in [EpochFootprintMode::Intersection, EpochFootprintMode::Union] {
             assert_eq!(fm.to_string().parse::<EpochFootprintMode>().unwrap(), fm);
@@ -133,7 +181,10 @@ fn tiler_option_defaults_and_debug() {
         assert_eq!(mq.max_scenes, 64);
     }
     let pp = ProfileParams::default();
-    assert_eq!(pp.sampling, ProfileSampling::FixedSamples(DEFAULT_PROFILE_SAMPLES));
+    assert_eq!(
+        pp.sampling,
+        ProfileSampling::FixedSamples(DEFAULT_PROFILE_SAMPLES)
+    );
     assert_eq!(Bins::default(), Bins::Count(10));
 
     let ctx = TilerContext::new(cogzilla_io::MemoryByteStore::new(), 1024 * 1024);
@@ -163,19 +214,36 @@ fn tiler_option_defaults_and_debug() {
 fn target_resolves_to_geobox_and_plan_builder_sets_style() {
     let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
     let coord = TileCoord::new(2, 1, 1);
-    let tile = Target::tile(tms, coord, 512).geobox(|| unreachable!()).unwrap();
-    assert_eq!(tile, GeoBox::from_tms_tile(tms, 2, 1, 1, Some(512)).unwrap());
+    let tile = Target::tile(tms, coord, 512)
+        .geobox(|| unreachable!())
+        .unwrap();
+    assert_eq!(
+        tile,
+        GeoBox::from_tms_tile(tms, 2, 1, 1, Some(512)).unwrap()
+    );
 
-    let info = DatasetInfo { width: 4000, height: 1000, bounds_wgs84: [0.0, 0.0, 40.0, 10.0], ..Default::default() };
+    let info = DatasetInfo {
+        width: 4000,
+        height: 1000,
+        bounds_wgs84: [0.0, 0.0, 40.0, 10.0],
+        ..Default::default()
+    };
     let preview = Target::preview(1000).geobox(|| Ok(info.clone())).unwrap();
     assert_eq!((preview.width, preview.height), (1000, 250));
     let small = Target::preview(8000).geobox(|| Ok(info)).unwrap();
     assert_eq!((small.width, small.height), (4000, 1000));
 
-    let plan = RenderPlan::single_band(3).with_rescale(1.0, 9.0).with_colormap(ColormapName::Viridis).jpeg(80);
+    let plan = RenderPlan::single_band(3)
+        .with_rescale(1.0, 9.0)
+        .with_colormap(ColormapName::Viridis)
+        .jpeg(80);
     assert!(matches!(
         plan.style,
-        RenderStyle::SingleBand { band_1based: 3, rescale: (1.0, 9.0), colormap: ColormapName::Viridis }
+        RenderStyle::SingleBand {
+            band_1based: 3,
+            rescale: (1.0, 9.0),
+            colormap: ColormapName::Viridis
+        }
     ));
     assert_eq!(plan.format.as_str(), "jpeg");
 }
@@ -185,7 +253,14 @@ fn preview_target_rejects_zero_and_keeps_native_grid() {
     assert!(Target::preview(0).geobox(|| unreachable!()).is_err());
 
     // Rotated, non-square projected grid keeps its CRS and (scaled) affine.
-    let affine = cogzilla_raster::Affine2D { a: 10.0, b: 2.0, c: 500_000.0, d: 3.0, e: -10.0, f: 4_000_000.0 };
+    let affine = cogzilla_raster::Affine2D {
+        a: 10.0,
+        b: 2.0,
+        c: 500_000.0,
+        d: 3.0,
+        e: -10.0,
+        f: 4_000_000.0,
+    };
     let info = DatasetInfo {
         width: 4000,
         height: 1000,
@@ -197,13 +272,19 @@ fn preview_target_rejects_zero_and_keeps_native_grid() {
     let g = Target::preview(1000).geobox(|| Ok(info.clone())).unwrap();
     assert_eq!((g.width, g.height), (1000, 250));
     assert_eq!(g.crs, CrsModel::from_epsg(32633).unwrap());
-    assert_eq!((g.affine.a, g.affine.b, g.affine.d, g.affine.e), (40.0, 8.0, 12.0, -40.0));
+    assert_eq!(
+        (g.affine.a, g.affine.b, g.affine.d, g.affine.e),
+        (40.0, 8.0, 12.0, -40.0)
+    );
     assert_eq!((g.affine.c, g.affine.f), (500_000.0, 4_000_000.0));
 }
 
 #[test]
 fn preview_target_virtual_mosaic_uses_bounds_aspect() {
-    let info = DatasetInfo { bounds_wgs84: [0.0, 0.0, 40.0, 10.0], ..Default::default() };
+    let info = DatasetInfo {
+        bounds_wgs84: [0.0, 0.0, 40.0, 10.0],
+        ..Default::default()
+    };
     let g = Target::preview(512).geobox(|| Ok(info)).unwrap();
     assert_eq!((g.width, g.height), (512, 128));
 }
@@ -214,6 +295,8 @@ fn multi_band_defaults_to_npy_and_with_colormap_clears_custom() {
     assert_eq!(plan.format.as_str(), "npy");
 
     let lut = CustomColormapLookup::from_rgba_palette(&[[0, 0, 0, 255]; 4]);
-    let plan = RenderPlan::single_band(1).with_custom_colormap(lut).with_colormap(ColormapName::Viridis);
+    let plan = RenderPlan::single_band(1)
+        .with_custom_colormap(lut)
+        .with_colormap(ColormapName::Viridis);
     assert!(plan.custom_colormap.is_none());
 }

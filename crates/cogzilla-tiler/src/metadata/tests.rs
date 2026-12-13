@@ -26,8 +26,16 @@ fn ungeoreferenced_cog_metadata_outcomes_are_explicit() {
 
     // /cog/info returns explicit nulls for geo fields (never silent EPSG:4326 / world bounds).
     let info = build_cog_info_with_ortho(&ctx, &cog, &ortho).expect("info json");
-    assert!(info["crs"].is_null(), "expected null crs, got {}", info["crs"]);
-    assert!(info["bounds"].is_null(), "expected null bounds, got {}", info["bounds"]);
+    assert!(
+        info["crs"].is_null(),
+        "expected null crs, got {}",
+        info["crs"]
+    );
+    assert!(
+        info["bounds"].is_null(),
+        "expected null bounds, got {}",
+        info["bounds"]
+    );
     assert!(
         info["wgs84_bounds"].is_null(),
         "expected null wgs84_bounds, got {}",
@@ -50,7 +58,9 @@ fn ungeoreferenced_cog_metadata_outcomes_are_explicit() {
     assert!(val["GEO"]["BoundingBox"].is_null());
     let warnings = val["COG_warnings"].as_array().expect("warnings array");
     assert!(
-        warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("no georeferencing"))),
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("no georeferencing"))),
         "expected missing-georeferencing warning, got {warnings:?}"
     );
 }
@@ -58,16 +68,12 @@ fn ungeoreferenced_cog_metadata_outcomes_are_explicit() {
 #[test]
 fn unsupported_crs_cog_metadata_outcomes_are_explicit() {
     let ctx = Arc::new(TilerContext::new(MemoryByteStore::new(), 1024 * 1024));
-    let cog = synthetic_cog(
-        9002,
-        true,
-        {
-            let mut gk = GeoKeys::default();
-            gk.model_type = Some(1);
-            gk.projected_cs_type = Some(65000);
-            gk
-        },
-    );
+    let cog = synthetic_cog(9002, true, {
+        let mut gk = GeoKeys::default();
+        gk.model_type = Some(1);
+        gk.projected_cs_type = Some(65000);
+        gk
+    });
     let ortho = crate::ortho::OrthoOptions::default();
 
     // /cog/info and /cog/info.geojson must return explicit Proj errors (never silent EPSG:4326).
@@ -90,7 +96,9 @@ fn unsupported_crs_cog_metadata_outcomes_are_explicit() {
     assert!(val["GEO"]["BoundingBox"].is_null());
     let warnings = val["COG_warnings"].as_array().expect("warnings array");
     assert!(
-        warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("Unsupported CRS"))),
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("Unsupported CRS"))),
         "expected Unsupported CRS warning, got {warnings:?}"
     );
 }

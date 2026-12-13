@@ -6,7 +6,14 @@ use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use cogzilla_zarr::{ZarrArray, ZarrWindowData};
 use serde_json::json;
 
-fn add_v3_1d(b: ZarrFixtureBuilder, name: &str, dtype: &str, len: usize, raw: Vec<u8>, attrs: serde_json::Value) -> ZarrFixtureBuilder {
+fn add_v3_1d(
+    b: ZarrFixtureBuilder,
+    name: &str,
+    dtype: &str,
+    len: usize,
+    raw: Vec<u8>,
+    attrs: serde_json::Value,
+) -> ZarrFixtureBuilder {
     let sh = [1, len as u64];
     b.array_meta(name, &sh, &sh, dtype, &["y", "x"], json!(0), attrs)
         .chunk(name, &[0, 0], raw)
@@ -16,29 +23,108 @@ fn add_v3_1d(b: ZarrFixtureBuilder, name: &str, dtype: &str, len: usize, raw: Ve
 async fn zarr_u64_and_i64_cf_valid_bounds_exact_above_2_pow_53() {
     let two_53: u64 = 1u64 << 53; // 9007199254740992
     let neg_two_53: i64 = -(1i64 << 53);
-    let u64_le = |vals: &[u64]| vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
-    let i64_le = |vals: &[i64]| vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+    let u64_le = |vals: &[u64]| {
+        vals.iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let i64_le = |vals: &[i64]| {
+        vals.iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
 
     let mut b = ZarrFixtureBuilder::v3();
-    b = add_v3_1d(b, "u64_vmax_exact", "uint64", 3, u64_le(&[two_53, two_53 + 1, two_53 + 2]), json!({ "valid_max": two_53 }));
-    b = add_v3_1d(b, "u64_vmax_odd", "uint64", 3, u64_le(&[two_53, two_53 + 1, two_53 + 2]), json!({ "valid_max": two_53 + 1 }));
-    b = add_v3_1d(b, "u64_vrange", "uint64", 5, u64_le(&[two_53, two_53 + 1, two_53 + 2, two_53 + 3, two_53 + 4]), json!({ "valid_range": [two_53 + 1, two_53 + 3] }));
-    b = add_v3_1d(b, "i64_vmin_odd", "int64", 3, i64_le(&[neg_two_53 - 2, neg_two_53 - 1, neg_two_53]), json!({ "valid_min": neg_two_53 - 1 }));
-    b = add_v3_1d(b, "u64_max_edge", "uint64", 3, u64_le(&[u64::MAX - 2, u64::MAX - 1, u64::MAX]), json!({ "valid_max": u64::MAX - 1 }));
-    b = add_v3_1d(b, "i64_frac_bounds", "int64", 5, i64_le(&[-2, -1, 0, 1, 2]), json!({ "valid_min": -1.5, "valid_max": 1.5 }));
+    b = add_v3_1d(
+        b,
+        "u64_vmax_exact",
+        "uint64",
+        3,
+        u64_le(&[two_53, two_53 + 1, two_53 + 2]),
+        json!({ "valid_max": two_53 }),
+    );
+    b = add_v3_1d(
+        b,
+        "u64_vmax_odd",
+        "uint64",
+        3,
+        u64_le(&[two_53, two_53 + 1, two_53 + 2]),
+        json!({ "valid_max": two_53 + 1 }),
+    );
+    b = add_v3_1d(
+        b,
+        "u64_vrange",
+        "uint64",
+        5,
+        u64_le(&[two_53, two_53 + 1, two_53 + 2, two_53 + 3, two_53 + 4]),
+        json!({ "valid_range": [two_53 + 1, two_53 + 3] }),
+    );
+    b = add_v3_1d(
+        b,
+        "i64_vmin_odd",
+        "int64",
+        3,
+        i64_le(&[neg_two_53 - 2, neg_two_53 - 1, neg_two_53]),
+        json!({ "valid_min": neg_two_53 - 1 }),
+    );
+    b = add_v3_1d(
+        b,
+        "u64_max_edge",
+        "uint64",
+        3,
+        u64_le(&[u64::MAX - 2, u64::MAX - 1, u64::MAX]),
+        json!({ "valid_max": u64::MAX - 1 }),
+    );
+    b = add_v3_1d(
+        b,
+        "i64_frac_bounds",
+        "int64",
+        5,
+        i64_le(&[-2, -1, 0, 1, 2]),
+        json!({ "valid_min": -1.5, "valid_max": 1.5 }),
+    );
     let store = b.build_memory();
 
     for (path, expected, msg) in [
-        ("/u64_vmax_exact", &[true, false, false][..], "u64 valid_max=2^53 must reject 2^53+1 (not round it to f64)"),
-        ("/u64_vmax_odd", &[true, true, false][..], "u64 valid_max=2^53+1 must accept 2^53+1 and reject 2^53+2"),
-        ("/u64_vrange", &[false, true, true, true, false][..], "u64 valid_range=[2^53+1, 2^53+3] must be bit-exact"),
-        ("/i64_vmin_odd", &[false, true, true][..], "i64 valid_min=-(2^53+1) must reject -(2^53+2) and accept -(2^53+1)"),
-        ("/u64_max_edge", &[true, true, false][..], "u64 valid_max=u64::MAX-1 must accept u64::MAX-1 and reject u64::MAX"),
-        ("/i64_frac_bounds", &[false, true, true, true, false][..], "fractional valid_min=-1.5 / valid_max=1.5 on i64 must accept [-1,0,1] and reject -2 and 2"),
+        (
+            "/u64_vmax_exact",
+            &[true, false, false][..],
+            "u64 valid_max=2^53 must reject 2^53+1 (not round it to f64)",
+        ),
+        (
+            "/u64_vmax_odd",
+            &[true, true, false][..],
+            "u64 valid_max=2^53+1 must accept 2^53+1 and reject 2^53+2",
+        ),
+        (
+            "/u64_vrange",
+            &[false, true, true, true, false][..],
+            "u64 valid_range=[2^53+1, 2^53+3] must be bit-exact",
+        ),
+        (
+            "/i64_vmin_odd",
+            &[false, true, true][..],
+            "i64 valid_min=-(2^53+1) must reject -(2^53+2) and accept -(2^53+1)",
+        ),
+        (
+            "/u64_max_edge",
+            &[true, true, false][..],
+            "u64 valid_max=u64::MAX-1 must accept u64::MAX-1 and reject u64::MAX",
+        ),
+        (
+            "/i64_frac_bounds",
+            &[false, true, true, true, false][..],
+            "fractional valid_min=-1.5 / valid_max=1.5 on i64 must accept [-1,0,1] and reject -2 and 2",
+        ),
     ] {
         let arr = ZarrArray::open(&store, path).await.unwrap();
-        let win = arr.read_cf_window(PixelWindow::new(0..(expected.len() as u32), 0..1).unwrap()).await.unwrap();
-        let got: Vec<bool> = (0..expected.len() as u32).map(|x| win.is_valid(x, 0).unwrap()).collect();
+        let win = arr
+            .read_cf_window(PixelWindow::new(0..(expected.len() as u32), 0..1).unwrap())
+            .await
+            .unwrap();
+        let got: Vec<bool> = (0..expected.len() as u32)
+            .map(|x| win.is_valid(x, 0).unwrap())
+            .collect();
         assert_eq!(got, expected, "{msg}");
     }
 }
@@ -107,23 +193,35 @@ async fn zarr_v3_4d_non_self_inverse_transpose_1203_partial_chunks_and_missing_c
                     let mut logical = vec![FILL; CT * CL * CY * CX];
                     for lt in 0..CT {
                         let t = tc * CT + lt;
-                        if t >= T { continue; }
+                        if t >= T {
+                            continue;
+                        }
                         for ll in 0..CL {
                             let l = lc * CL + ll;
-                            if l >= L { continue; }
+                            if l >= L {
+                                continue;
+                            }
                             for ly in 0..CY {
                                 let y = yc * CY + ly;
-                                if y >= Y { continue; }
+                                if y >= Y {
+                                    continue;
+                                }
                                 for lx in 0..CX {
                                     let x = xc * CX + lx;
-                                    if x >= X { continue; }
+                                    if x >= X {
+                                        continue;
+                                    }
                                     let idx = ((lt * CL + ll) * CY + ly) * CX + lx;
                                     logical[idx] = cell_val(t, l, y, x);
                                 }
                             }
                         }
                     }
-                    b = b.chunk("cube_1203", &[tc, lc, yc, xc], encode_transposed_chunk_1203([CT, CL, CY, CX], &logical));
+                    b = b.chunk(
+                        "cube_1203",
+                        &[tc, lc, yc, xc],
+                        encode_transposed_chunk_1203([CT, CL, CY, CX], &logical),
+                    );
                 }
             }
         }
@@ -149,7 +247,9 @@ async fn zarr_v3_4d_non_self_inverse_transpose_1203_partial_chunks_and_missing_c
                 .select_index("level", l)
                 .unwrap();
             let cf = plane
-                .read_cf_window(PixelWindow::new((x0 as u32)..(x1 as u32), (y0 as u32)..(y1 as u32)).unwrap())
+                .read_cf_window(
+                    PixelWindow::new((x0 as u32)..(x1 as u32), (y0 as u32)..(y1 as u32)).unwrap(),
+                )
                 .await
                 .unwrap();
             let ZarrWindowData::I32(vals) = cf.data() else {
@@ -163,7 +263,10 @@ async fn zarr_v3_4d_non_self_inverse_transpose_1203_partial_chunks_and_missing_c
                     let in_missing = (t / CT, l / CL, y / CY, x / CX) == missing_chunk;
                     if in_missing {
                         saw_missing_cells += 1;
-                        assert_eq!(vals[idx], FILL, "missing chunk cell ({t},{l},{y},{x}) must equal FILL");
+                        assert_eq!(
+                            vals[idx], FILL,
+                            "missing chunk cell ({t},{l},{y},{x}) must equal FILL"
+                        );
                         assert_eq!(
                             cf.is_valid(col as u32, row as u32),
                             Some(false),
@@ -193,35 +296,72 @@ async fn zarr_v3_4d_non_self_inverse_transpose_1203_partial_chunks_and_missing_c
 
 #[tokio::test]
 async fn zarr_v3_plain_fill_value_stays_valid_while_v2_fill_value_masks_missing_chunk() {
-    let c00: Vec<u8> = [10i32, 11, 20, 21].into_iter().flat_map(i32::to_le_bytes).collect();
+    let c00: Vec<u8> = [10i32, 11, 20, 21]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
 
     // Zarr v3: plain storage fill_value WITHOUT CF _FillValue -> missing chunk cells are VALID.
     let store = ZarrFixtureBuilder::v3()
-        .array_meta("v3_plain", &[2, 4], &[2, 2], "int32", &["y", "x"], json!(-999), json!({}))
+        .array_meta(
+            "v3_plain",
+            &[2, 4],
+            &[2, 2],
+            "int32",
+            &["y", "x"],
+            json!(-999),
+            json!({}),
+        )
         .chunk("v3_plain", &[0, 0], c00.clone())
         .build_memory();
     let arr_v3 = ZarrArray::open(&store, "/v3_plain").await.unwrap();
-    let cf_v3 = arr_v3.read_cf_window(PixelWindow::new(0..4, 0..2).unwrap()).await.unwrap();
-    let ZarrWindowData::I32(vals_v3) = cf_v3.data() else { panic!("expected I32"); };
+    let cf_v3 = arr_v3
+        .read_cf_window(PixelWindow::new(0..4, 0..2).unwrap())
+        .await
+        .unwrap();
+    let ZarrWindowData::I32(vals_v3) = cf_v3.data() else {
+        panic!("expected I32");
+    };
     assert_eq!(vals_v3, &[10, 11, -999, -999, 20, 21, -999, -999]);
     for row in 0..2u32 {
         for col in 0..4u32 {
-            assert_eq!(cf_v3.is_valid(col, row), Some(true), "Zarr v3 plain storage fill_value without CF _FillValue must stay valid at ({col},{row})");
+            assert_eq!(
+                cf_v3.is_valid(col, row),
+                Some(true),
+                "Zarr v3 plain storage fill_value without CF _FillValue must stay valid at ({col},{row})"
+            );
         }
     }
 
     // Zarr v2: fill_value IS CF nodata -> missing chunk cells are INVALID.
     let v2_store = ZarrFixtureBuilder::v2()
-        .array_meta("", &[2, 4], &[2, 2], "<i4", &["y", "x"], json!(-999), json!({}))
+        .array_meta(
+            "",
+            &[2, 4],
+            &[2, 2],
+            "<i4",
+            &["y", "x"],
+            json!(-999),
+            json!({}),
+        )
         .chunk("", &[0, 0], c00)
         .build_memory();
     let arr_v2 = ZarrArray::open(&v2_store, "/").await.unwrap();
-    let cf_v2 = arr_v2.read_cf_window(PixelWindow::new(0..4, 0..2).unwrap()).await.unwrap();
-    let ZarrWindowData::I32(vals_v2) = cf_v2.data() else { panic!("expected I32"); };
+    let cf_v2 = arr_v2
+        .read_cf_window(PixelWindow::new(0..4, 0..2).unwrap())
+        .await
+        .unwrap();
+    let ZarrWindowData::I32(vals_v2) = cf_v2.data() else {
+        panic!("expected I32");
+    };
     assert_eq!(vals_v2, &[10, 11, -999, -999, 20, 21, -999, -999]);
     for row in 0..2u32 {
         for col in 0..4u32 {
-            assert_eq!(cf_v2.is_valid(col, row), Some(col < 2), "Zarr v2 fill_value must mask missing chunk at ({col},{row})");
+            assert_eq!(
+                cf_v2.is_valid(col, row),
+                Some(col < 2),
+                "Zarr v2 fill_value must mask missing chunk at ({col},{row})"
+            );
         }
     }
 }

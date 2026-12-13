@@ -18,7 +18,10 @@ async fn cancelled_leader_releases_waiting_sampler() {
     assert!(follower.as_mut().now_or_never().is_none());
 
     release.notify_one();
-    assert!(matches!(leader.await, Err(TilerError::Work(cogzilla_rt::WorkError::Cancelled))));
+    assert!(matches!(
+        leader.await,
+        Err(TilerError::Work(cogzilla_rt::WorkError::Cancelled))
+    ));
     assert_eq!(follower.await.unwrap().as_slice(), &[42.0]);
 }
 
@@ -81,9 +84,10 @@ async fn clear_during_inflight_sample_does_not_poison_cache() {
 
     // Subsequent call must NOT observe the pre-clear stale sketch.
     let v2 = cache
-        .get_or_sample("epoch_key".into(), || async move {
-            Ok(vec![10.0, 20.0, 30.0])
-        })
+        .get_or_sample(
+            "epoch_key".into(),
+            || async move { Ok(vec![10.0, 20.0, 30.0]) },
+        )
         .await
         .unwrap();
     assert_eq!(v2.as_slice(), &[10.0, 20.0, 30.0]);

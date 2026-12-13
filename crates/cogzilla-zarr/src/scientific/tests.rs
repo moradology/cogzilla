@@ -17,7 +17,9 @@ fn bitround_config_validates_dtype_and_keepbits_bounds() {
     // Missing / invalid keepbits or non-float dtype
     assert!(bitround_wire_dtype(&json!({}), SampleType::Float32, true, "c").is_err());
     assert!(bitround_wire_dtype(&json!({"keepbits": -1}), SampleType::Float32, true, "c").is_err());
-    assert!(bitround_wire_dtype(&json!({"keepbits": "4"}), SampleType::Float32, true, "c").is_err());
+    assert!(
+        bitround_wire_dtype(&json!({"keepbits": "4"}), SampleType::Float32, true, "c").is_err()
+    );
     assert!(bitround_wire_dtype(&json!({"keepbits": 4}), SampleType::Int32, true, "c").is_err());
     assert!(bitround_wire_dtype(&json!({"keepbits": 4}), SampleType::Bool, true, "c").is_err());
 }
@@ -25,8 +27,13 @@ fn bitround_config_validates_dtype_and_keepbits_bounds() {
 #[test]
 fn quantize_config_parses_dtype_and_astype_and_rejects_invalid() {
     assert_eq!(
-        parse_quantize_config(&json!({"digits": 3}), SampleType::Float64, Endianness::Little, "c")
-            .unwrap(),
+        parse_quantize_config(
+            &json!({"digits": 3}),
+            SampleType::Float64,
+            Endianness::Little,
+            "c"
+        )
+        .unwrap(),
         (SampleType::Float64, Endianness::Little)
     );
     assert_eq!(
@@ -41,27 +48,54 @@ fn quantize_config_parses_dtype_and_astype_and_rejects_invalid() {
     );
 
     // Non-float logical, missing/non-int digits, mismatched dtype, non-float astype
-    assert!(parse_quantize_config(&json!({"digits": 2}), SampleType::Int16, Endianness::Little, "c").is_err());
-    assert!(parse_quantize_config(&json!({}), SampleType::Float32, Endianness::Little, "c").is_err());
-    assert!(parse_quantize_config(&json!({"digits": 1.5}), SampleType::Float32, Endianness::Little, "c").is_err());
-    assert!(parse_quantize_config(
-        &json!({"digits": 2, "dtype": "<f8"}),
-        SampleType::Float32,
-        Endianness::Little,
-        "c",
-    ).is_err());
-    assert!(parse_quantize_config(
-        &json!({"digits": 2, "dtype": "<i4"}),
-        SampleType::Float32,
-        Endianness::Little,
-        "c",
-    ).is_err());
-    assert!(parse_quantize_config(
-        &json!({"digits": 2, "astype": "<i2"}),
-        SampleType::Float32,
-        Endianness::Little,
-        "c",
-    ).is_err());
+    assert!(
+        parse_quantize_config(
+            &json!({"digits": 2}),
+            SampleType::Int16,
+            Endianness::Little,
+            "c"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_quantize_config(&json!({}), SampleType::Float32, Endianness::Little, "c").is_err()
+    );
+    assert!(
+        parse_quantize_config(
+            &json!({"digits": 1.5}),
+            SampleType::Float32,
+            Endianness::Little,
+            "c"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_quantize_config(
+            &json!({"digits": 2, "dtype": "<f8"}),
+            SampleType::Float32,
+            Endianness::Little,
+            "c",
+        )
+        .is_err()
+    );
+    assert!(
+        parse_quantize_config(
+            &json!({"digits": 2, "dtype": "<i4"}),
+            SampleType::Float32,
+            Endianness::Little,
+            "c",
+        )
+        .is_err()
+    );
+    assert!(
+        parse_quantize_config(
+            &json!({"digits": 2, "astype": "<i2"}),
+            SampleType::Float32,
+            Endianness::Little,
+            "c",
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -86,40 +120,60 @@ fn fixedscaleoffset_config_validates_scale_offset_and_dtypes() {
         "c",
     )
     .unwrap();
-    assert_eq!((cfg2.wire_dtype, cfg2.wire_endian), (SampleType::Float32, Endianness::Big));
+    assert_eq!(
+        (cfg2.wire_dtype, cfg2.wire_endian),
+        (SampleType::Float32, Endianness::Big)
+    );
 
     // Zero scale, missing offset, mismatched dtype, unsupported complex dtype
-    assert!(parse_fixedscaleoffset_config(
-        &json!({"scale": 0.0, "offset": 0.0}),
-        SampleType::Float32,
-        Endianness::Little,
-        "c",
-    ).is_err());
-    assert!(parse_fixedscaleoffset_config(
-        &json!({"scale": 10.0}),
-        SampleType::Float32,
-        Endianness::Little,
-        "c",
-    ).is_err());
-    assert!(parse_fixedscaleoffset_config(
-        &json!({"scale": 10.0, "offset": 0.0, "dtype": "<f4"}),
-        SampleType::Float64,
-        Endianness::Little,
-        "c",
-    ).is_err());
-    assert!(parse_fixedscaleoffset_config(
-        &json!({"scale": 10.0, "offset": 0.0}),
-        SampleType::CFloat32,
-        Endianness::Little,
-        "c",
-    ).is_err());
+    assert!(
+        parse_fixedscaleoffset_config(
+            &json!({"scale": 0.0, "offset": 0.0}),
+            SampleType::Float32,
+            Endianness::Little,
+            "c",
+        )
+        .is_err()
+    );
+    assert!(
+        parse_fixedscaleoffset_config(
+            &json!({"scale": 10.0}),
+            SampleType::Float32,
+            Endianness::Little,
+            "c",
+        )
+        .is_err()
+    );
+    assert!(
+        parse_fixedscaleoffset_config(
+            &json!({"scale": 10.0, "offset": 0.0, "dtype": "<f4"}),
+            SampleType::Float64,
+            Endianness::Little,
+            "c",
+        )
+        .is_err()
+    );
+    assert!(
+        parse_fixedscaleoffset_config(
+            &json!({"scale": 10.0, "offset": 0.0}),
+            SampleType::CFloat32,
+            Endianness::Little,
+            "c",
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn delta_and_astype_configs_validate_dtypes_and_required_fields() {
     assert_eq!(
-        parse_delta_config(&json!({"dtype": "<i4", "astype": ">i2"}), SampleType::Int32, Endianness::Little, "c")
-            .unwrap(),
+        parse_delta_config(
+            &json!({"dtype": "<i4", "astype": ">i2"}),
+            SampleType::Int32,
+            Endianness::Little,
+            "c"
+        )
+        .unwrap(),
         (SampleType::Int16, Endianness::Big)
     );
     assert_eq!(
@@ -127,34 +181,64 @@ fn delta_and_astype_configs_validate_dtypes_and_required_fields() {
         (SampleType::Uint8, Endianness::Little)
     );
     assert!(parse_delta_config(&json!({}), SampleType::Bool, Endianness::Little, "c").is_err());
-    assert!(parse_delta_config(&json!({"dtype": "<i2"}), SampleType::Int32, Endianness::Little, "c").is_err());
+    assert!(
+        parse_delta_config(
+            &json!({"dtype": "<i2"}),
+            SampleType::Int32,
+            Endianness::Little,
+            "c"
+        )
+        .is_err()
+    );
 
     assert_eq!(
-        parse_astype_config(&json!({"encode_dtype": ">i2", "decode_dtype": "<f4"}), SampleType::Float32, "c")
-            .unwrap(),
+        parse_astype_config(
+            &json!({"encode_dtype": ">i2", "decode_dtype": "<f4"}),
+            SampleType::Float32,
+            "c"
+        )
+        .unwrap(),
         (SampleType::Int16, Endianness::Big)
     );
     assert!(parse_astype_config(&json!({}), SampleType::Float32, "c").is_err());
     assert!(parse_astype_config(&json!({"encode_dtype": 123}), SampleType::Float32, "c").is_err());
-    assert!(parse_astype_config(
-        &json!({"encode_dtype": "<i2", "decode_dtype": "<f8"}),
-        SampleType::Float32,
-        "c",
-    ).is_err());
+    assert!(
+        parse_astype_config(
+            &json!({"encode_dtype": "<i2", "decode_dtype": "<f8"}),
+            SampleType::Float32,
+            "c",
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn fixedscaleoffset_casts_at_each_integer_width() {
     use SampleType::*;
     let cast = |dtype, value: f64| {
-        decode_fixedscaleoffset(&value.to_le_bytes(), Float64, Endianness::Little, dtype, 1.0, 0.0, "c").unwrap()
+        decode_fixedscaleoffset(
+            &value.to_le_bytes(),
+            Float64,
+            Endianness::Little,
+            dtype,
+            1.0,
+            0.0,
+            "c",
+        )
+        .unwrap()
     };
     assert_eq!(cast(Uint8, -1.125), [255]);
     assert_eq!(cast(Int8, 128.75), i8::MIN.to_ne_bytes());
     assert_eq!(cast(Uint16, -1.125), u16::MAX.to_ne_bytes());
     assert_eq!(cast(Int16, 32768.75), i16::MIN.to_ne_bytes());
-    assert_eq!(cast(Uint32, 4_000_000_000.75), 4_000_000_000u32.to_ne_bytes());
-    assert_eq!(cast(Int32, -2_000_000_000.75), (-2_000_000_000i32).to_ne_bytes());
+    assert_eq!(
+        cast(Uint32, 4_000_000_000.75),
+        4_000_000_000u32.to_ne_bytes()
+    );
+    assert_eq!(
+        cast(Int32, -2_000_000_000.75),
+        (-2_000_000_000i32).to_ne_bytes()
+    );
     assert_eq!(cast(Uint64, 2f64.powi(63)), (1u64 << 63).to_ne_bytes());
     assert_eq!(cast(Int64, -2f64.powi(55)), (-(1i64 << 55)).to_ne_bytes());
 }
@@ -225,47 +309,55 @@ fn decode_fixedscaleoffset_covers_int_f32_f16_endianness_and_errors() {
     assert_eq!(vals16, vec![3.0, 0.0]);
 
     // Empty input and error cases
-    assert!(decode_fixedscaleoffset(
-        &[],
-        SampleType::Int16,
-        Endianness::Little,
-        SampleType::Float64,
-        1.0,
-        0.0,
-        "0.0",
-    )
-    .unwrap()
-    .is_empty());
-    assert!(decode_fixedscaleoffset(
-        &[0, 1, 2],
-        SampleType::Int16,
-        Endianness::Little,
-        SampleType::Float64,
-        1.0,
-        0.0,
-        "0.0",
-    )
-    .is_err());
-    assert!(decode_fixedscaleoffset(
-        &[0, 0],
-        SampleType::Int16,
-        Endianness::Little,
-        SampleType::Float64,
-        0.0,
-        0.0,
-        "0.0",
-    )
-    .is_err());
-    assert!(decode_fixedscaleoffset(
-        &[0, 0],
-        SampleType::Int16,
-        Endianness::Little,
-        SampleType::Float64,
-        1.0,
-        f64::NAN,
-        "0.0",
-    )
-    .is_err());
+    assert!(
+        decode_fixedscaleoffset(
+            &[],
+            SampleType::Int16,
+            Endianness::Little,
+            SampleType::Float64,
+            1.0,
+            0.0,
+            "0.0",
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        decode_fixedscaleoffset(
+            &[0, 1, 2],
+            SampleType::Int16,
+            Endianness::Little,
+            SampleType::Float64,
+            1.0,
+            0.0,
+            "0.0",
+        )
+        .is_err()
+    );
+    assert!(
+        decode_fixedscaleoffset(
+            &[0, 0],
+            SampleType::Int16,
+            Endianness::Little,
+            SampleType::Float64,
+            0.0,
+            0.0,
+            "0.0",
+        )
+        .is_err()
+    );
+    assert!(
+        decode_fixedscaleoffset(
+            &[0, 0],
+            SampleType::Int16,
+            Endianness::Little,
+            SampleType::Float64,
+            1.0,
+            f64::NAN,
+            "0.0",
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -368,11 +460,37 @@ fn decode_delta_covers_wrapping_ints_floats_and_errors() {
     assert_eq!(vals_f16, vec![1.0, 1.5]);
 
     // Empty and error cases
-    assert!(decode_delta(&[], SampleType::Int32, Endianness::Little, SampleType::Int32, "c")
+    assert!(
+        decode_delta(
+            &[],
+            SampleType::Int32,
+            Endianness::Little,
+            SampleType::Int32,
+            "c"
+        )
         .unwrap()
-        .is_empty());
-    assert!(decode_delta(&[1], SampleType::Bool, Endianness::Little, SampleType::Bool, "c").is_err());
-    assert!(decode_delta(&[1, 2, 3], SampleType::Int32, Endianness::Little, SampleType::Int32, "c").is_err());
+        .is_empty()
+    );
+    assert!(
+        decode_delta(
+            &[1],
+            SampleType::Bool,
+            Endianness::Little,
+            SampleType::Bool,
+            "c"
+        )
+        .is_err()
+    );
+    assert!(
+        decode_delta(
+            &[1, 2, 3],
+            SampleType::Int32,
+            Endianness::Little,
+            SampleType::Int32,
+            "c"
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -460,10 +578,27 @@ fn decode_astype_casts_across_numeric_and_bool_types() {
     assert_eq!(out_bool, vec![0, 0, 1]);
 
     // Empty & misaligned
-    assert!(decode_astype(&[], SampleType::Uint8, Endianness::Little, SampleType::Float64, "c")
+    assert!(
+        decode_astype(
+            &[],
+            SampleType::Uint8,
+            Endianness::Little,
+            SampleType::Float64,
+            "c"
+        )
         .unwrap()
-        .is_empty());
-    assert!(decode_astype(&[1, 2, 3], SampleType::Float32, Endianness::Little, SampleType::Float64, "c").is_err());
+        .is_empty()
+    );
+    assert!(
+        decode_astype(
+            &[1, 2, 3],
+            SampleType::Float32,
+            Endianness::Little,
+            SampleType::Float64,
+            "c"
+        )
+        .is_err()
+    );
 }
 
 #[cfg(feature = "pcodec")]
@@ -480,10 +615,21 @@ fn pcodec_validates_dtypes_and_roundtrips_or_rejects_mismatches() {
         SampleType::Float32,
         SampleType::Float64,
     ] {
-        assert!(validate_pcodec_dtype(ok, "c").is_ok(), "expected {ok:?} valid");
+        assert!(
+            validate_pcodec_dtype(ok, "c").is_ok(),
+            "expected {ok:?} valid"
+        );
     }
-    for bad in [SampleType::Uint8, SampleType::Int8, SampleType::Bool, SampleType::CFloat32] {
-        assert!(validate_pcodec_dtype(bad, "c").is_err(), "expected {bad:?} invalid");
+    for bad in [
+        SampleType::Uint8,
+        SampleType::Int8,
+        SampleType::Bool,
+        SampleType::CFloat32,
+    ] {
+        assert!(
+            validate_pcodec_dtype(bad, "c").is_err(),
+            "expected {bad:?} invalid"
+        );
     }
 
     // Round-trip f32

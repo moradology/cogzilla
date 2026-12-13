@@ -25,13 +25,9 @@ fn decode_single_band_f64(file: &[u8], ifd: &IfdMeta) -> Vec<f64> {
             let slice = &file[off as usize..off as usize + cnt as usize];
             let tile_idx = ifd.tile_index(tx, ty, 0);
             let tile_h = ifd.block_height(tile_idx as u32);
-            let decoded = cogzilla_codec::decode_tile_rows_exact_unmasked(
-                slice,
-                &ifd.layout,
-                None,
-                tile_h,
-            )
-            .expect("decode data tile");
+            let decoded =
+                cogzilla_codec::decode_tile_rows_exact_unmasked(slice, &ifd.layout, None, tile_h)
+                    .expect("decode data tile");
             let x0 = (tx as usize) * (ifd.tile_width as usize);
             let y0 = (ty as usize) * (ifd.tile_height as usize);
             let vw = w.saturating_sub(x0).min(ifd.tile_width as usize);
@@ -74,8 +70,7 @@ fn decode_mask_ifd(file: &[u8], mask: &MaskIfdMeta) -> Vec<u8> {
             .expect("decode mask tile");
             for ry in 0..vh {
                 for rx in 0..vw {
-                    out[(y0 + ry) * w + (x0 + rx)] =
-                        decoded[ry * (mask.tile_width as usize) + rx];
+                    out[(y0 + ry) * w + (x0 + rx)] = decoded[ry * (mask.tile_width as usize) + rx];
                 }
             }
         }
@@ -116,7 +111,10 @@ async fn cog_preview_signed_int16_and_float_geotiff_expose_internal_mask_ifd_115
     let idx = parse_cog(&resp.body).expect("parse int16 preview");
     let ifd = idx.full_res();
     assert_eq!(ifd.sample_type, SampleType::Int16);
-    assert_eq!(ifd.samples_per_pixel, 1, "no signed ExtraSamples alpha band");
+    assert_eq!(
+        ifd.samples_per_pixel, 1,
+        "no signed ExtraSamples alpha band"
+    );
     assert!(ifd.extra_samples.is_empty());
     assert!(idx.nodata.is_none());
     let mask_ifd = ifd
@@ -124,7 +122,10 @@ async fn cog_preview_signed_int16_and_float_geotiff_expose_internal_mask_ifd_115
         .as_ref()
         .expect("int16 return_mask=true must emit internal mask IFD");
     assert_eq!(mask_ifd.bits_per_sample, 1);
-    assert_eq!(decode_mask_ifd(&resp.body, mask_ifd), vec![0, 255, 255, 255]);
+    assert_eq!(
+        decode_mask_ifd(&resp.body, mask_ifd),
+        vec![0, 255, 255, 255]
+    );
     let data = decode_single_band_f64(&resp.body, ifd);
     assert_eq!((data[1], data[2], data[3]), (0.0, 25.0, 99.0));
 
@@ -159,7 +160,10 @@ async fn cog_preview_signed_int16_and_float_geotiff_expose_internal_mask_ifd_115
     assert!(ifd_f32.extra_samples.is_empty());
     let mask_f32 = ifd_f32.mask_ifd.as_ref().expect("f32 internal mask IFD");
     assert_eq!(mask_f32.bits_per_sample, 1);
-    assert_eq!(decode_mask_ifd(&resp_f32.body, mask_f32), vec![0, 255, 255, 255]);
+    assert_eq!(
+        decode_mask_ifd(&resp_f32.body, mask_f32),
+        vec![0, 255, 255, 255]
+    );
     let data_f32 = decode_single_band_f64(&resp_f32.body, ifd_f32);
     assert_eq!((data_f32[1], data_f32[2], data_f32[3]), (0.0, 25.5, 99.25));
 
@@ -194,9 +198,15 @@ async fn cog_preview_signed_int16_and_float_geotiff_expose_internal_mask_ifd_115
     assert!(ifd_f64.extra_samples.is_empty());
     let mask_f64 = ifd_f64.mask_ifd.as_ref().expect("f64 internal mask IFD");
     assert_eq!(mask_f64.bits_per_sample, 1);
-    assert_eq!(decode_mask_ifd(&resp_f64.body, mask_f64), vec![0, 255, 255, 255]);
+    assert_eq!(
+        decode_mask_ifd(&resp_f64.body, mask_f64),
+        vec![0, 255, 255, 255]
+    );
     let data_f64 = decode_single_band_f64(&resp_f64.body, ifd_f64);
-    assert_eq!((data_f64[1], data_f64[2], data_f64[3]), (0.0, 25.125, 99.75));
+    assert_eq!(
+        (data_f64[1], data_f64[2], data_f64[3]),
+        (0.0, 25.125, 99.75)
+    );
 
     // 4. Positive controls: uint8 and uint16 keep ExtraSamples = 2 alpha band.
     let u8_path = tmp.join("u8_2x2.tif");
@@ -258,7 +268,11 @@ async fn cog_bbox_int16_tiled_overviews_with_return_mask_emits_overview_mask_ifd
     assert_eq!(resp.status, StatusCode::OK);
 
     let idx = parse_cog(&resp.body).expect("parse tiled i16 COG with overviews");
-    assert_eq!(idx.ifds.len(), 2, "expected 32x32 full-res + 16x16 overview");
+    assert_eq!(
+        idx.ifds.len(),
+        2,
+        "expected 32x32 full-res + 16x16 overview"
+    );
     for (level, dim) in [(0usize, 32u32), (1, 16)] {
         let ifd = &idx.ifds[level];
         assert_eq!((ifd.width, ifd.height), (dim, dim));
@@ -277,7 +291,10 @@ async fn cog_bbox_int16_tiled_overviews_with_return_mask_emits_overview_mask_ifd
     let ov_data = decode_single_band_f64(&resp.body, &idx.ifds[1]);
     let ov_mask = decode_mask_ifd(&resp.body, idx.ifds[1].mask_ifd.as_ref().unwrap());
     // Col 8 in 16x16 overview straddles valid col 16 (200) and masked col 17 (-9999).
-    assert_eq!(ov_data[8], 200.0, "overview data must exclude masked pixels");
+    assert_eq!(
+        ov_data[8], 200.0,
+        "overview data must exclude masked pixels"
+    );
     assert_eq!(ov_mask[8], 255, "straddling overview pixel must be valid");
     assert_eq!(ov_mask[9], 0, "fully masked overview pixel must be invalid");
 }
@@ -362,7 +379,12 @@ async fn cog_mismatched_mask_grid_65x49_bbox_and_statistics_oracle() {
                 .bps(1)
                 .photometric(4)
                 .tiled(mtw, mth)
-                .tiles_bytes(mask_tiles.into_iter().map(Option::unwrap_or_default).collect()),
+                .tiles_bytes(
+                    mask_tiles
+                        .into_iter()
+                        .map(Option::unwrap_or_default)
+                        .collect(),
+                ),
         )
         .build();
 
@@ -376,7 +398,12 @@ async fn cog_mismatched_mask_grid_65x49_bbox_and_statistics_oracle() {
         path.display()
     );
     let resp = get(&engine, &uri).await;
-    assert_eq!(resp.status, StatusCode::OK, "{}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(
+        resp.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&resp.body)
+    );
     let hdr_len = u16::from_le_bytes([resp.body[8], resp.body[9]]) as usize;
     let payload = &resp.body[10 + hdr_len..];
     let npy: Vec<u16> = payload
@@ -391,7 +418,11 @@ async fn cog_mismatched_mask_grid_65x49_bbox_and_statistics_oracle() {
         for x in 0..w {
             let idx = (y * w + x) as usize;
             if expected_valid(x, y) {
-                assert_eq!(mask_plane[idx], u16::MAX, "expected valid mask at ({x},{y})");
+                assert_eq!(
+                    mask_plane[idx],
+                    u16::MAX,
+                    "expected valid mask at ({x},{y})"
+                );
                 assert_eq!(data_plane[idx], 7, "expected value 7 at ({x},{y})");
             } else {
                 assert_eq!(mask_plane[idx], 0, "expected masked 0 at ({x},{y})");
@@ -408,5 +439,9 @@ async fn cog_mismatched_mask_grid_65x49_bbox_and_statistics_oracle() {
     let stats = common::get_ok_json(&engine, &stats_uri).await;
     let b1 = &stats["b1"];
     assert_eq!(b1["min"].as_f64(), Some(7.0), "stats b1={b1}");
-    assert_eq!(b1["max"].as_f64(), Some(7.0), "masked 900 leaked into stats: b1={b1}");
+    assert_eq!(
+        b1["max"].as_f64(),
+        Some(7.0),
+        "masked 900 leaked into stats: b1={b1}"
+    );
 }

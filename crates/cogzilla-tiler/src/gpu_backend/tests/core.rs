@@ -1,11 +1,11 @@
 use super::super::*;
+use crate::ExprProgram;
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
 use cogzilla_gpu::CoalescedOutput;
-use rastermath::conformance::{PILOT_EXPR_CASES, PilotCase};
 use cogzilla_kernel::expr_vm::wire::{Arity, Op};
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, RgbStyle, sample_cubic};
-use crate::ExprProgram;
+use rastermath::conformance::{PILOT_EXPR_CASES, PilotCase};
 
 #[test]
 fn forced_gpu_stats_returns_observed_median_and_modes() {
@@ -14,7 +14,10 @@ fn forced_gpu_stats_returns_observed_median_and_modes() {
         return;
     };
     let stats = crate::band_stats::compute_f32_band_stats_with_gpu(
-        Some(&gpu), &[0.0, 0.25, 1024.0, 1024.0], "b1", &Default::default(),
+        Some(&gpu),
+        &[0.0, 0.25, 1024.0, 1024.0],
+        "b1",
+        &Default::default(),
     );
     assert_eq!(stats["median"], 0.25);
     assert_eq!(stats["majority"], 1024.0);
@@ -44,7 +47,10 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
                 }
             }
             bands.push(DecodedBand {
-                data: BandData::U16 { data: data.into_boxed_slice(), nodata: None },
+                data: BandData::U16 {
+                    data: data.into_boxed_slice(),
+                    nodata: None,
+                },
                 width: tw,
                 height: th,
                 stats: BlockStats {
@@ -61,8 +67,12 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
 
     // Force GPU via 1024x1024 Lanczos3 crop spanning all 4 blocks
     let n = 1024usize;
-    let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + i as f32 * (504.0 / n as f32)).collect();
-    let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + i as f32 * (504.0 / n as f32)).collect();
+    let u_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + i as f32 * (504.0 / n as f32))
+        .collect();
+    let v_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + i as f32 * (504.0 / n as f32))
+        .collect();
     let style = SingleBandStyle {
         rescale_min: 500.0,
         rescale_max: 2500.0,
@@ -103,11 +113,15 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba[off + 3], 255);
                 for ch in 0..3 {
-                    max_diff = max_diff.max((lut.rgb()[ci][ch] as i32 - rgba[off + ch] as i32).abs());
+                    max_diff =
+                        max_diff.max((lut.rgb()[ci][ch] as i32 - rgba[off + ch] as i32).abs());
                 }
             }
         }
-        assert!(max_diff <= 4, "multi-block U16 crop max channel diff {max_diff} > 4");
+        assert!(
+            max_diff <= 4,
+            "multi-block U16 crop max channel diff {max_diff} > 4"
+        );
     }
 }
 
@@ -139,11 +153,23 @@ fn gpu_expr_vm_translator_and_render_match_cpu() {
     // Unsupported multi-band reductions, predicates, band-limit overflows, and staged focal/gradient
     // ops must cleanly return structured `GpuExprFallback` reasons for CPU fallback.
     for (expr, expected) in [
-        ("median(b1, b2, b3)", GpuExprFallback::UnsupportedOp(Op::Median(Arity::new(3).unwrap()))),
-        ("std(b1, b2, b3)", GpuExprFallback::UnsupportedOp(Op::Std(Arity::new(3).unwrap()))),
-        ("var(b1, b2, b3)", GpuExprFallback::UnsupportedOp(Op::Var(Arity::new(3).unwrap()))),
+        (
+            "median(b1, b2, b3)",
+            GpuExprFallback::UnsupportedOp(Op::Median(Arity::new(3).unwrap())),
+        ),
+        (
+            "std(b1, b2, b3)",
+            GpuExprFallback::UnsupportedOp(Op::Std(Arity::new(3).unwrap())),
+        ),
+        (
+            "var(b1, b2, b3)",
+            GpuExprFallback::UnsupportedOp(Op::Var(Arity::new(3).unwrap())),
+        ),
         ("isfinite(b1)", GpuExprFallback::UnsupportedOp(Op::IsFinite)),
-        ("focal_max(b1, 2)", GpuExprFallback::SpatialHalo { halo_pixels: 2 }),
+        (
+            "focal_max(b1, 2)",
+            GpuExprFallback::SpatialHalo { halo_pixels: 2 },
+        ),
         (
             "where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)",
             GpuExprFallback::SpatialHalo { halo_pixels: 4 },
@@ -199,10 +225,15 @@ fn gpu_expr_vm_translator_and_render_match_cpu() {
     let p_1 = ExprProgram::compile("b1").unwrap();
     let p_254 = ExprProgram::compile(&format!("-b1{}", "+1".repeat(126))).unwrap();
     assert_eq!(p_254.ops().len(), 254);
-    assert!(GpuBackend::compile_expr_rgb_to_gpu(&[p_254.clone(), p_1.clone(), p_1.clone()], &[1]).is_some());
+    assert!(
+        GpuBackend::compile_expr_rgb_to_gpu(&[p_254.clone(), p_1.clone(), p_1.clone()], &[1])
+            .is_some()
+    );
     let p_255 = ExprProgram::compile(&format!("b1{}", "+1".repeat(127))).unwrap();
     assert_eq!(p_255.ops().len(), 255);
-    assert!(GpuBackend::compile_expr_rgb_to_gpu(&[p_255, p_1.clone(), p_1.clone()], &[1]).is_none());
+    assert!(
+        GpuBackend::compile_expr_rgb_to_gpu(&[p_255, p_1.clone(), p_1.clone()], &[1]).is_none()
+    );
     assert!(GpuBackend::compile_expr_rgb_to_gpu(&[p_256, p_1.clone(), p_1], &[1]).is_none());
 }
 
@@ -225,10 +256,38 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
     // Inject edge-case pixels: NaN, signed zeros (±0.0, ±0.0), -1.0, out-of-domain ±1.5,
     // small ±1e-5, and single-zero `arctan2` cases (`(±0, ±1)`, `(±1, -0)`).
     let edge_b1 = [
-        f32::NAN, 0.0, 0.0, -0.0, -0.0, -1.0, 1.5, -1.5, 1e-5, -1e-5, 0.0, -0.0, -0.0, 1.0, -1.0,
+        f32::NAN,
+        0.0,
+        0.0,
+        -0.0,
+        -0.0,
+        -1.0,
+        1.5,
+        -1.5,
+        1e-5,
+        -1e-5,
+        0.0,
+        -0.0,
+        -0.0,
+        1.0,
+        -1.0,
     ];
     let edge_b2 = [
-        1.0, 0.0, -0.0, 0.0, -0.0, 2.0, f32::NAN, -2.5, 1e-5, -1e-5, -1.0, -1.0, 1.0, -0.0, -0.0,
+        1.0,
+        0.0,
+        -0.0,
+        0.0,
+        -0.0,
+        2.0,
+        f32::NAN,
+        -2.5,
+        1e-5,
+        -1e-5,
+        -1.0,
+        -1.0,
+        1.0,
+        -0.0,
+        -0.0,
     ];
     for (idx, (&x, &y)) in edge_b1.iter().zip(edge_b2.iter()).enumerate() {
         b1_vals[idx] = x;
@@ -285,7 +344,11 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
         "tanh(b1)",
         "trunc(b2 * 3.0 - 5.0)",
     ];
-    let exprs = fixed.iter().map(|e| (e.to_string(), None)).chain(declared.into_iter().map(|(e, op, first)| (e, Some((op, first)))));
+    let exprs = fixed.iter().map(|e| (e.to_string(), None)).chain(
+        declared
+            .into_iter()
+            .map(|(e, op, first)| (e, Some((op, first)))),
+    );
     for (expr, declared) in exprs {
         let expr = expr.as_str();
         let prog = ExprProgram::compile(expr).unwrap();
@@ -505,9 +568,8 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
     let mut vals = vec![0u16; (w * h) as usize];
     for y in 0..h {
         for x in 0..w {
-            vals[(y * w + x) as usize] = (100.0
-                + 50.0 * (x as f32 * 0.04).sin()
-                + 40.0 * (y as f32 * 0.05).cos()) as u16;
+            vals[(y * w + x) as usize] =
+                (100.0 + 50.0 * (x as f32 * 0.04).sin() + 40.0 * (y as f32 * 0.05).cos()) as u16;
         }
     }
     let b0 = DecodedBand {
@@ -594,14 +656,18 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
                     );
                     let ci = (v * inv255).clamp(0.0, 255.0) as usize;
                     for ch in 0..3 {
-                        max_diff = max_diff.max((lut.rgb()[ci][ch] as i32 - rgba[off + ch] as i32).abs());
+                        max_diff =
+                            max_diff.max((lut.rgb()[ci][ch] as i32 - rgba[off + ch] as i32).abs());
                     }
                     checked_inside += 1;
                 }
             }
         }
         assert!(checked_inside > 100 && checked_outside > 50);
-        assert!(max_diff <= 4, "Exact2D masked bbox max channel diff {max_diff} > 4");
+        assert!(
+            max_diff <= 4,
+            "Exact2D masked bbox max channel diff {max_diff} > 4"
+        );
     }
 }
 
@@ -623,10 +689,9 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
         let mut vals = vec![0u16; (w * h) as usize];
         for y in 0..h {
             for x in 0..w {
-                vals[(y * w + x) as usize] = (offset
-                    + 400.0 * (x as f32 * 0.03).sin()
-                    + 300.0 * (y as f32 * 0.04).cos())
-                    .max(0.0) as u16;
+                vals[(y * w + x) as usize] =
+                    (offset + 400.0 * (x as f32 * 0.03).sin() + 300.0 * (y as f32 * 0.04).cos())
+                        .max(0.0) as u16;
             }
         }
         DecodedBand {
@@ -657,8 +722,12 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
     ];
 
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
-    let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
+    let u_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
+        .collect();
+    let v_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
+        .collect();
     let style = RgbStyle {
         rescale_min: [0.0; 3],
         rescale_max: [2000.0; 3],
@@ -699,7 +768,10 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
                 true,
             )
             .expect("warm cached RGB render should use GPU");
-        assert_eq!(rgba1, rgba2, "cached multi-band slab output must be bit-identical");
+        assert_eq!(
+            rgba1, rgba2,
+            "cached multi-band slab output must be bit-identical"
+        );
         assert!(gpu.multi_slab_cache.stats().hits >= 1);
 
         let inv = 255.0 / 2000.0;
@@ -707,13 +779,28 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
         for py in (0..n).step_by(19) {
             for px in (0..n).step_by(19) {
                 let sr = cogzilla_kernel::sample_general_scaled(
-                    &srcs[0], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[0],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let sg = cogzilla_kernel::sample_general_scaled(
-                    &srcs[1], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[1],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let sb = cogzilla_kernel::sample_general_scaled(
-                    &srcs[2], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[2],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let [cr, cg, cb] = cf.apply([
                     (sr * inv).clamp(0.0, 255.0) as u8,
@@ -728,7 +815,10 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
                     .max((cb as i32 - rgba1[off + 2] as i32).abs());
             }
         }
-        assert!(max_diff <= 4, "RGB ColorFormula max channel diff {max_diff} > 4");
+        assert!(
+            max_diff <= 4,
+            "RGB ColorFormula max channel diff {max_diff} > 4"
+        );
     }
 }
 
@@ -749,9 +839,8 @@ fn mosaic_median_and_styled_match_cpu() {
         for i in 0..n_px {
             // Sprinkle 15% nodata holes across scenes
             if (i + s * 37) % 7 != 0 {
-                plane[i] = 100.0
-                    + 50.0 * ((i as f32) * 0.001 + (s as f32) * 0.7).sin()
-                    + (s as f32) * 8.0;
+                plane[i] =
+                    100.0 + 50.0 * ((i as f32) * 0.001 + (s as f32) * 0.7).sin() + (s as f32) * 8.0;
             }
         }
         scenes.push(plane);
@@ -791,7 +880,10 @@ fn mosaic_median_and_styled_match_cpu() {
                 max_err = max_err.max((cpu_v - gpu_med[i]).abs());
             }
         }
-        assert!(max_err < 1e-4, "GPU mosaic median max err {max_err} >= 1e-4");
+        assert!(
+            max_err < 1e-4,
+            "GPU mosaic median max err {max_err} >= 1e-4"
+        );
     }
 
     if let Some(png) = gpu
@@ -809,7 +901,10 @@ fn mosaic_median_and_styled_match_cpu() {
         })
         .and_then(MosaicCompositeResult::into_bytes)
     {
-        assert!(png.starts_with(b"\x89PNG"), "fused mosaic styled output must be valid PNG");
+        assert!(
+            png.starts_with(b"\x89PNG"),
+            "fused mosaic styled output must be valid PNG"
+        );
     }
 
     // 1-pass fused Mosaic -> GPU JPEG
@@ -925,9 +1020,15 @@ fn gpu_indexed_png_palette_matches_cpu_for_all_named_colormaps() {
         ("Ndvi/RdYlGn", ColormapName::Ndvi),
         ("Grayscale", ColormapName::Grayscale),
         ("gray", cogzilla_kernel::parse_catalog_name("gray").unwrap()),
-        ("spectral", cogzilla_kernel::parse_catalog_name("spectral").unwrap()),
+        (
+            "spectral",
+            cogzilla_kernel::parse_catalog_name("spectral").unwrap(),
+        ),
         ("jet", cogzilla_kernel::parse_catalog_name("jet").unwrap()),
-        ("cividis", cogzilla_kernel::parse_catalog_name("cividis").unwrap()),
+        (
+            "cividis",
+            cogzilla_kernel::parse_catalog_name("cividis").unwrap(),
+        ),
         ("bwr", cogzilla_kernel::parse_catalog_name("bwr").unwrap()),
     ];
 
@@ -1140,7 +1241,11 @@ fn gpu_expr_vm_integer_exact_ops_match_cpu_1284() {
             let cpu_v = prog.eval(&[i16_vals[i]]);
             let gpu_v = gpu_f32[i];
             if cpu_v.is_nan() {
-                assert!(gpu_v.is_nan(), "{expr} b1={}: cpu=NaN gpu={gpu_v}", i16_vals[i]);
+                assert!(
+                    gpu_v.is_nan(),
+                    "{expr} b1={}: cpu=NaN gpu={gpu_v}",
+                    i16_vals[i]
+                );
             } else {
                 assert_eq!(
                     gpu_v, cpu_v,
@@ -1311,7 +1416,12 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
     };
 
     let cases: [(&str, &str, Vec<u8>, cogzilla_raster::SampleType); 3] = [
-        ("uint8", "0", vec![0u8, 42, 128, 255], cogzilla_raster::SampleType::Uint8),
+        (
+            "uint8",
+            "0",
+            vec![0u8, 42, 128, 255],
+            cogzilla_raster::SampleType::Uint8,
+        ),
         (
             "int16",
             "-32768",
@@ -1378,7 +1488,13 @@ async fn zarr_tif_gpu_and_cpu_have_identical_dtype_and_mask_1284() {
             .await
             .unwrap();
             let (gpu_tif, gpu_path) = crate::zarr::render::render_zarr_coords_with_ctx(
-                crate::zarr::ctx::ZarrExecCtx::new(var_ctx, Some(&gpu), None, &store_url, &test_rev),
+                crate::zarr::ctx::ZarrExecCtx::new(
+                    var_ctx,
+                    Some(&gpu),
+                    None,
+                    &store_url,
+                    &test_rev,
+                ),
                 &target,
                 &caps,
             )
@@ -1696,7 +1812,8 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
 
     let cpu_store = MemoryByteStore::new();
     cpu_store.insert("mem://rgba_mask_1835.tif", tif_bytes);
-    let cpu_ctx = TilerContext::new_with_gpu(cpu_store, 4 * 1024 * 1024, crate::gpu::GpuSlot::none());
+    let cpu_ctx =
+        TilerContext::new_with_gpu(cpu_store, 4 * 1024 * 1024, crate::gpu::GpuSlot::none());
     let cpu_cog = cpu_ctx.open_cog("mem://rgba_mask_1835.tif").await.unwrap();
 
     let ortho = OrthoOptions::default();
@@ -1775,7 +1892,8 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
                 .await
                 .unwrap();
                 assert_eq!(
-                    gpu_path, RenderPath::Gpu,
+                    gpu_path,
+                    RenderPath::Gpu,
                     "{order_name} step {step} {mode_name} return_mask={return_mask} must use GPU"
                 );
                 assert_eq!(cpu_path, RenderPath::FusedCpu);
@@ -1789,7 +1907,11 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
                 for (b_idx, &expected) in expected_bands.iter().enumerate() {
                     let plane = &gpu_vals[b_idx * plane_len..(b_idx + 1) * plane_len];
                     // Opaque pixel (x=2, y=2) is always valid.
-                    assert_eq!(plane[2 * w as usize + 2], expected, "{label} band {b_idx} opaque");
+                    assert_eq!(
+                        plane[2 * w as usize + 2],
+                        expected,
+                        "{label} band {b_idx} opaque"
+                    );
                     // Transparent pixel (x=12, y=2) is NaN under Apply and raw value under Bypass.
                     let right_val = plane[2 * w as usize + 12];
                     if return_mask {
@@ -1981,7 +2103,10 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
 
     // 4. Fused JPEG under Auto uses a deterministic fixed pixel cutoff (1024×1024 unified /
     // 512×512 discrete) so identical tiles always produce identical JPEG bytes/ETags.
-    assert!(gpu.fused_jpeg_quality(8, 8, OutputFormat::Jpeg { quality: 85 }).is_none());
+    assert!(
+        gpu.fused_jpeg_quality(8, 8, OutputFormat::Jpeg { quality: 85 })
+            .is_none()
+    );
     assert_eq!(
         gpu.fallback_snapshot().fallbacks[below_idx],
         before_below + 3,
@@ -2072,5 +2197,3 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
         "PolicyOverride::Never must decline standalone GPU JPEG"
     );
 }
-
-

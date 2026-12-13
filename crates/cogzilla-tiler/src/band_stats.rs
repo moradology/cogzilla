@@ -80,7 +80,9 @@ fn compute_f32_band_stats_with_gpu_impl(
         let dtype = opts
             .hist_dtype
             .unwrap_or_else(|| HistDtype::infer(pixels.iter().copied()));
-        if let Some(stats) = gpu_band_stats_to_json(&gs, pixels.len(), description, opts, dtype, None) {
+        if let Some(stats) =
+            gpu_band_stats_to_json(&gs, pixels.len(), description, opts, dtype, None)
+        {
             return stats;
         }
     }
@@ -109,16 +111,29 @@ fn gpu_band_stats_to_json_impl(
 ) -> Option<serde_json::Value> {
     let masked_pixels = denom_pixels.saturating_sub(gs.valid_pixels);
     if gs.valid_pixels == 0 {
-        return Some(empty_band_stats_json(masked_pixels, description, opts, dtype));
+        return Some(empty_band_stats_json(
+            masked_pixels,
+            description,
+            opts,
+            dtype,
+        ));
     }
     // A binned CDF cannot distinguish samples in the same bin. Only a constant
     // band has exact order and frequency statistics without the original values.
     if gs.min != gs.max {
         let values = values?;
-        let acc = BandStatsAcc::from_f32_values(values.iter().copied().filter(|v| v.is_finite()).collect());
+        let acc = BandStatsAcc::from_f32_values(
+            values.iter().copied().filter(|v| v.is_finite()).collect(),
+        );
         return Some(acc.finalize(&BandStatsFinalize {
-            denom_pixels, description, opts, dtype: Some(dtype),
-            unscale: false, scale: 1.0, offset: 0.0, nodata_override: None,
+            denom_pixels,
+            description,
+            opts,
+            dtype: Some(dtype),
+            unscale: false,
+            scale: 1.0,
+            offset: 0.0,
+            nodata_override: None,
         }));
     }
     let value = gs.min?;
@@ -135,33 +150,35 @@ fn gpu_band_stats_to_json_impl(
     } else {
         0.0
     };
-    Some(BandStats {
-        min: gs.min.map(StatScalar::from),
-        max: gs.max.map(StatScalar::from),
-        mean: gs.mean,
-        count: StatCount::Int(gs.valid_pixels),
-        sum: gs.sum,
-        std: gs.std,
-        median: Some(value.into()),
-        majority: Some(value.into()),
-        minority: Some(value.into()),
-        unique: StatCount::Int(1),
-        valid_percent,
-        masked_pixels: StatCount::Int(masked_pixels),
-        valid_pixels: StatCount::Int(gs.valid_pixels),
-        percentiles: gs
-            .percentiles
-            .iter()
-            .map(|&(p, val)| (p, val.map(StatScalar::from)))
-            .collect(),
-        histogram,
-        categories: None,
-        category_areas: None,
-        area: None,
-        length: None,
-        description: Some(description.to_string()),
-    }
-    .to_json())
+    Some(
+        BandStats {
+            min: gs.min.map(StatScalar::from),
+            max: gs.max.map(StatScalar::from),
+            mean: gs.mean,
+            count: StatCount::Int(gs.valid_pixels),
+            sum: gs.sum,
+            std: gs.std,
+            median: Some(value.into()),
+            majority: Some(value.into()),
+            minority: Some(value.into()),
+            unique: StatCount::Int(1),
+            valid_percent,
+            masked_pixels: StatCount::Int(masked_pixels),
+            valid_pixels: StatCount::Int(gs.valid_pixels),
+            percentiles: gs
+                .percentiles
+                .iter()
+                .map(|&(p, val)| (p, val.map(StatScalar::from)))
+                .collect(),
+            histogram,
+            categories: None,
+            category_areas: None,
+            area: None,
+            length: None,
+            description: Some(description.to_string()),
+        }
+        .to_json(),
+    )
 }
 
 /// Format exact GPU statistics, returning `None` when the sample values are required.
@@ -210,7 +227,8 @@ pub fn raw_f32_planes_to_stats_map<S: CogBlockStore>(
     for b in 0..nb {
         let start = b * n_px * 4;
         let end = (start + n_px * 4).min(raw.len());
-        let plane = crate::bbox::mixed_grid::le_bytes_to_f32_vec(&raw[start..end], (end - start) / 4);
+        let plane =
+            crate::bbox::mixed_grid::le_bytes_to_f32_vec(&raw[start..end], (end - start) / 4);
         let desc = if nb == 1 {
             alg_name.to_string()
         } else {

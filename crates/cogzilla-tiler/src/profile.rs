@@ -198,7 +198,8 @@ pub fn discretize_geodesic_profile(
                         part_breaks.push(lonlat_pts.len());
                         last_part = p_idx;
                     }
-                    let local_s = (s - part_offsets[p_idx].0).clamp(0.0, part_geoms[p_idx].length_m);
+                    let local_s =
+                        (s - part_offsets[p_idx].0).clamp(0.0, part_geoms[p_idx].length_m);
                     distances_m.push(s);
                     lonlat_pts.push(sample_part_at_dist(&part_geoms[p_idx], local_s));
                 }
@@ -348,14 +349,25 @@ pub fn discretize_native_profile(
     let h_i = img_h as i64;
 
     let to_pixel = |lon, lat, ref_lon| {
-        let lon = if is_geo_wrapped { unwrap_lon_near(lon, ref_lon) } else { lon };
+        let lon = if is_geo_wrapped {
+            unwrap_lon_near(lon, ref_lon)
+        } else {
+            lon
+        };
         let (sx, sy) = crs.from_lonlat_deg(lon, lat);
         let (x, y) = p2c_inv.forward(sx, sy);
         [x, y]
     };
     let cell_of = |[x, y]: [f64; 2]| {
         let col = x.floor() as i64;
-        (if periodic_cols { col.rem_euclid(w_i) } else { col }, y.floor() as i64)
+        (
+            if periodic_cols {
+                col.rem_euclid(w_i)
+            } else {
+                col
+            },
+            y.floor() as i64,
+        )
     };
     let cell_at = |lon, lat| cell_of(to_pixel(lon, lat, ref_lon));
 

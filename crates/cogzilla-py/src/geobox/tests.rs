@@ -152,13 +152,9 @@ fn geobox_from_bbox_resolution_pad_crop_and_centered_utm_validation() {
 
         // Tuple (res_x, res_y) resolution with snap_origin=true
         let pair = (0.5f64, 0.25f64).into_pyobject(py).unwrap().into_any();
-        let gb_pair = PyGeoBox::from_bbox_resolution(
-            [0.0, 0.0, 10.0, 5.0],
-            "EPSG:4326",
-            Some(&pair),
-            true,
-        )
-        .unwrap();
+        let gb_pair =
+            PyGeoBox::from_bbox_resolution([0.0, 0.0, 10.0, 5.0], "EPSG:4326", Some(&pair), true)
+                .unwrap();
         assert_eq!(gb_pair.shape(), (20, 20));
 
         // Missing resolution -> BadRequestError
@@ -196,7 +192,9 @@ fn geobox_from_bbox_resolution_pad_crop_and_centered_utm_validation() {
         assert_eq!(padded.shape(), (16, 26));
         let cropped = padded.crop(3).unwrap();
         assert_eq!(cropped.shape(), (10, 20));
-        let over_crop = gb.crop(5).expect_err("cropping away entire height must fail");
+        let over_crop = gb
+            .crop(5)
+            .expect_err("cropping away entire height must fail");
         assert!(over_crop.is_instance_of::<BadRequestError>(py));
 
         // centered_utm valid + invalid lat/resolution
@@ -204,8 +202,8 @@ fn geobox_from_bbox_resolution_pad_crop_and_centered_utm_validation() {
         assert_eq!(utm.crs(), "EPSG:32632");
         assert_eq!(utm.shape(), (64, 64));
 
-        let bad_lat = PyGeoBox::centered_utm(10.0, 95.0, 64, 64, 10.0)
-            .expect_err("lat > 90 must fail");
+        let bad_lat =
+            PyGeoBox::centered_utm(10.0, 95.0, 64, 64, 10.0).expect_err("lat > 90 must fail");
         assert!(bad_lat.is_instance_of::<BadRequestError>(py));
 
         let bad_utm_res = PyGeoBox::centered_utm(10.0, 45.0, 64, 64, 0.0)

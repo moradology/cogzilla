@@ -10,12 +10,24 @@ fn admin_clear_cache_auth_enforces_token_and_stays_open_when_unset() {
     ));
 
     // 1. Token configured: missing / wrong headers return 401 and leave caches intact.
-    engine.stac_cache.insert("k".into(), Arc::clone(&dummy_item));
+    engine
+        .stac_cache
+        .insert("k".into(), Arc::clone(&dummy_item));
     let resp_missing = admin_clear_cache_response(&engine, &HeaderMap::new(), Some("s3cr3t"));
     assert_eq!(resp_missing.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(resp_missing.headers().get(WWW_AUTHENTICATE).unwrap(), "Bearer");
-    assert_eq!(resp_missing.headers().get(CACHE_CONTROL).unwrap(), "no-store");
-    assert_eq!(engine.stac_cache.len(), 1, "unauthorized request must not clear caches");
+    assert_eq!(
+        resp_missing.headers().get(WWW_AUTHENTICATE).unwrap(),
+        "Bearer"
+    );
+    assert_eq!(
+        resp_missing.headers().get(CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    assert_eq!(
+        engine.stac_cache.len(),
+        1,
+        "unauthorized request must not clear caches"
+    );
 
     let mut wrong_hdrs = HeaderMap::new();
     wrong_hdrs.insert(AUTHORIZATION, HeaderValue::from_static("Bearer wrong"));
@@ -38,7 +50,9 @@ fn admin_clear_cache_auth_enforces_token_and_stays_open_when_unset() {
     assert!(engine.stac_cache.is_empty());
 
     // 3. Valid X-Admin-Token: <token> also returns 200 and clears caches.
-    engine.stac_cache.insert("k".into(), Arc::clone(&dummy_item));
+    engine
+        .stac_cache
+        .insert("k".into(), Arc::clone(&dummy_item));
     let mut xtok_hdrs = HeaderMap::new();
     xtok_hdrs.insert("x-admin-token", HeaderValue::from_static("s3cr3t"));
     let resp_xtok = admin_clear_cache_response(&engine, &xtok_hdrs, Some("s3cr3t"));
@@ -62,11 +76,20 @@ async fn validate_request_query_preserves_status_and_loc_across_message_rewordin
         "width",
         "completely reworded diagnostic without any prefix",
     ));
-    let resp = validate_request_query(&["cog", "preview.png"], &pq, query::QueryDialect::StandardCogzilla, false).unwrap();
+    let resp = validate_request_query(
+        &["cog", "preview.png"],
+        &pq,
+        query::QueryDialect::StandardCogzilla,
+        false,
+    )
+    .unwrap();
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["detail"][0]["loc"], serde_json::json!(["query", "width"]));
+    assert_eq!(
+        body["detail"][0]["loc"],
+        serde_json::json!(["query", "width"])
+    );
     assert_eq!(
         body["detail"][0]["msg"],
         serde_json::json!("completely reworded diagnostic without any prefix")
@@ -78,7 +101,13 @@ async fn validate_request_query_preserves_status_and_loc_across_message_rewordin
         QueryErrorKind::InvalidRange,
         "reworded range failure",
     ));
-    let resp_range = validate_request_query(&["cog", "WebMercatorQuad", "tilejson.json"], &pq_range, query::QueryDialect::StandardCogzilla, false).unwrap();
+    let resp_range = validate_request_query(
+        &["cog", "WebMercatorQuad", "tilejson.json"],
+        &pq_range,
+        query::QueryDialect::StandardCogzilla,
+        false,
+    )
+    .unwrap();
     assert_eq!(resp_range.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let bytes_range = resp_range.into_body().collect().await.unwrap().to_bytes();
     let body_range: serde_json::Value = serde_json::from_slice(&bytes_range).unwrap();
@@ -91,7 +120,15 @@ async fn validate_request_query_preserves_status_and_loc_across_message_rewordin
         QueryErrorKind::UnsupportedParam,
         "reworded without the word in quotes",
     ));
-    assert!(validate_request_query(&["stac", "point", "0,0"], &pq_expr, query::QueryDialect::StrictTiTilerPgStac, true).is_none());
+    assert!(
+        validate_request_query(
+            &["stac", "point", "0,0"],
+            &pq_expr,
+            query::QueryDialect::StrictTiTilerPgStac,
+            true
+        )
+        .is_none()
+    );
 
     // Non-expression errors on pgSTAC item point route still return 400 Bad Request.
     let mut pq_other = query::parse_query(None);
@@ -99,14 +136,20 @@ async fn validate_request_query_preserves_status_and_loc_across_message_rewordin
         "nodata",
         "contains 'expression' as a red herring",
     ));
-    let resp_other = validate_request_query(&["stac", "point", "0,0"], &pq_other, query::QueryDialect::StrictTiTilerPgStac, true).unwrap();
+    let resp_other = validate_request_query(
+        &["stac", "point", "0,0"],
+        &pq_other,
+        query::QueryDialect::StrictTiTilerPgStac,
+        true,
+    )
+    .unwrap();
     assert_eq!(resp_other.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn registered_tile_geotiff_propagates_nodata_tag() {
-    use cogzilla_tiler::SampleType;
     use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+    use cogzilla_tiler::SampleType;
     use http_body_util::{BodyExt, Full};
 
     let path = std::env::temp_dir().join(format!(
@@ -149,8 +192,16 @@ async fn registered_and_url_tiles_share_nodata_ortho_and_vector_rendering() {
     use crate::http::test_support::{TempTestFile, send_req};
     use cogzilla_tiler::SampleType;
 
-    let scene = TempTestFile::write_geotiff("registered_parity", 4326, [-180., -85., 180., 85.],
-        1, SampleType::Uint8, &[10., 20., 30., 40.], 2, 2);
+    let scene = TempTestFile::write_geotiff(
+        "registered_parity",
+        4326,
+        [-180., -85., 180., 85.],
+        1,
+        SampleType::Uint8,
+        &[10., 20., 30., 40.],
+        2,
+        2,
+    );
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
     engine.store.register_local("scene", &scene.path).unwrap();
 
@@ -161,29 +212,69 @@ async fn registered_and_url_tiles_share_nodata_ortho_and_vector_rendering() {
         ("png", "rescale=0,50&nodata=10", StatusCode::OK),
         ("tif", "nodata=10&return_mask=false", StatusCode::OK),
         ("png", "rpc=true", StatusCode::BAD_REQUEST),
-        ("geojson", "algorithm=contours&algorithm_params=%7B", StatusCode::UNPROCESSABLE_ENTITY),
-        ("geojson", "algorithm=contours&increment=10&dst_crs=epsg:4326", StatusCode::OK),
+        (
+            "geojson",
+            "algorithm=contours&algorithm_params=%7B",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "geojson",
+            "algorithm=contours&increment=10&dst_crs=epsg:4326",
+            StatusCode::OK,
+        ),
     ] {
-        let url = format!("/cog/tiles/0/0/0.{ext}?url={}&{query}", scene.path.display());
+        let url = format!(
+            "/cog/tiles/0/0/0.{ext}?url={}&{query}",
+            scene.path.display()
+        );
         let registered = format!("/tiles/scene/0/0/0.{ext}?{query}");
-        let (url_status, url_headers, body) = Box::pin(send_req(&engine, Method::GET, &url, &[], Bytes::new())).await;
-        let (reg_status, reg_headers, registered_body) = Box::pin(send_req(&engine, Method::GET, &registered, &[], Bytes::new())).await;
+        let (url_status, url_headers, body) =
+            Box::pin(send_req(&engine, Method::GET, &url, &[], Bytes::new())).await;
+        let (reg_status, reg_headers, registered_body) = Box::pin(send_req(
+            &engine,
+            Method::GET,
+            &registered,
+            &[],
+            Bytes::new(),
+        ))
+        .await;
         assert_eq!((url_status, reg_status), (status, status), "{query}");
-        assert_eq!(url_headers.get("content-type"), reg_headers.get("content-type"));
-        assert_eq!(url_headers.contains_key("etag"), reg_headers.contains_key("etag"), "{query}");
+        assert_eq!(
+            url_headers.get("content-type"),
+            reg_headers.get("content-type")
+        );
+        assert_eq!(
+            url_headers.contains_key("etag"),
+            reg_headers.contains_key("etag"),
+            "{query}"
+        );
         if url_headers.contains_key("etag") {
             for (uri, headers) in [(&url, url_headers), (&registered, reg_headers)] {
                 let etag = headers["etag"].to_str().unwrap();
-                let (status, _, _) = Box::pin(send_req(&engine, Method::GET, uri, &[("if-none-match", etag)], Bytes::new())).await;
+                let (status, _, _) = Box::pin(send_req(
+                    &engine,
+                    Method::GET,
+                    uri,
+                    &[("if-none-match", etag)],
+                    Bytes::new(),
+                ))
+                .await;
                 assert_eq!(status, StatusCode::NOT_MODIFIED, "{uri}");
             }
         }
         assert!(body == registered_body, "{query}");
         match query {
             "rescale=0,50" => baseline = body,
-            "rescale=0,50&nodata=nan" => assert!(body == baseline, "NaN on a COG without nodata is a no-op"),
-            "rescale=0,50&nodata=10" => assert!(body != baseline, "the override must mask the pixels with value 10"),
-            "rpc=true" => assert!(String::from_utf8_lossy(&body).contains("no valid RPC coefficients")),
+            "rescale=0,50&nodata=nan" => {
+                assert!(body == baseline, "NaN on a COG without nodata is a no-op")
+            }
+            "rescale=0,50&nodata=10" => assert!(
+                body != baseline,
+                "the override must mask the pixels with value 10"
+            ),
+            "rpc=true" => {
+                assert!(String::from_utf8_lossy(&body).contains("no valid RPC coefficients"))
+            }
             _ => {}
         }
     }

@@ -23,7 +23,10 @@ async fn resolve_empty_stats_descriptions_probes_bands_and_falls_back() {
         indexes: None,
         expression: None,
     };
-    let probe = vec![("item-1".into(), vec![cog_path.to_string_lossy().into_owned()])];
+    let probe = vec![(
+        "item-1".into(),
+        vec![cog_path.to_string_lossy().into_owned()],
+    )];
 
     // Probing a 3-band COG yields all 3 bands matching an intersecting feature.
     let probed = resolve_empty_stats_descriptions(
@@ -52,31 +55,19 @@ async fn resolve_empty_stats_descriptions_probes_bands_and_falls_back() {
         indexes: Some(vec![99]),
         expression: None,
     };
-    let err = resolve_empty_stats_descriptions(
-        &tiler,
-        &probe,
-        &[bad_asset],
-        false,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, TilerError::BadRequest(_)), "expected BadRequest, got {err:?}");
+    let err =
+        resolve_empty_stats_descriptions(&tiler, &probe, &[bad_asset], false, None, None, None)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(err, TilerError::BadRequest(_)),
+        "expected BadRequest, got {err:?}"
+    );
 
     // Empty search (no probe scenes) falls back cleanly to 1 band per requested asset.
-    let fallback = resolve_empty_stats_descriptions(
-        &tiler,
-        &[],
-        &[asset],
-        false,
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let fallback = resolve_empty_stats_descriptions(&tiler, &[], &[asset], false, None, None, None)
+        .await
+        .unwrap();
     assert_eq!(fallback, vec![("b1".into(), "visual_b1".into())]);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -136,17 +127,9 @@ async fn resolve_empty_stats_descriptions_propagates_fatal_cancelled_open() {
     };
     let probe = vec![("item-1".into(), vec!["mem://cancelled.tif".into()])];
 
-    let err = resolve_empty_stats_descriptions(
-        &tiler,
-        &probe,
-        &[asset],
-        false,
-        None,
-        None,
-        None,
-    )
-    .await
-    .expect_err("fatal Cancelled open must not fall back to default descriptions");
+    let err = resolve_empty_stats_descriptions(&tiler, &probe, &[asset], false, None, None, None)
+        .await
+        .expect_err("fatal Cancelled open must not fall back to default descriptions");
     assert!(
         matches!(err, TilerError::Work(WorkError::Cancelled)),
         "expected Work(Cancelled), got {err:?}"
@@ -165,11 +148,26 @@ async fn stats_planes_quality_expr_raw_bands_and_mixed_dtype_mean() {
 
     let store = MemoryByteStore::new();
     let bbox = [0.0, 0.0, 1.0, 1.0];
-    store.insert("mem://stats_qe_a.tif", make_cog(2, SampleType::Float32, &[20.0, 90.0]));
-    store.insert("mem://stats_qe_b.tif", make_cog(2, SampleType::Float32, &[80.0, 10.0]));
-    store.insert("mem://stats_u16.tif", make_cog(1, SampleType::Uint16, &[2.0]));
-    store.insert("mem://stats_f32.tif", make_cog(1, SampleType::Float32, &[1.5]));
-    store.insert("mem://stats_f16.tif", make_cog(1, SampleType::Float16, &[1.5]));
+    store.insert(
+        "mem://stats_qe_a.tif",
+        make_cog(2, SampleType::Float32, &[20.0, 90.0]),
+    );
+    store.insert(
+        "mem://stats_qe_b.tif",
+        make_cog(2, SampleType::Float32, &[80.0, 10.0]),
+    );
+    store.insert(
+        "mem://stats_u16.tif",
+        make_cog(1, SampleType::Uint16, &[2.0]),
+    );
+    store.insert(
+        "mem://stats_f32.tif",
+        make_cog(1, SampleType::Float32, &[1.5]),
+    );
+    store.insert(
+        "mem://stats_f16.tif",
+        make_cog(1, SampleType::Float16, &[1.5]),
+    );
     let tiler = TilerContext::new(store, 4 * 1024 * 1024);
 
     let (poly, _) = PolygonMask::from_geojson(&json!({
@@ -177,7 +175,11 @@ async fn stats_planes_quality_expr_raw_bands_and_mixed_dtype_mean() {
         "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
     }))
     .unwrap();
-    let asset = AssetSpec { name: "data".into(), indexes: None, expression: None };
+    let asset = AssetSpec {
+        name: "data".into(),
+        indexes: None,
+        expression: None,
+    };
     let dummy_burn: BurnMaskCountsFn = |_, _, (w, h), _| Ok(vec![1u32; w * h]);
 
     // 1. quality_expr scores raw pre-expression bands (20/80 parity).
@@ -196,7 +198,11 @@ async fn stats_planes_quality_expr_raw_bands_and_mixed_dtype_mean() {
             reproject: ResampleMode::Nearest,
             selection: Some(sel),
             quality_expr: Some("b2"),
-            size: PartSize::Query { max_size: None, width: Some(4), height: Some(4) },
+            size: PartSize::Query {
+                max_size: None,
+                width: Some(4),
+                height: Some(4),
+            },
             bbox,
             mercator: false,
             expression: Some("b1"),
@@ -206,10 +212,11 @@ async fn stats_planes_quality_expr_raw_bands_and_mixed_dtype_mean() {
             nodata: None,
             cover_scale: 1,
         };
-        let res = compute_feature_stats_planes(&tiler, qe_scenes.clone(), &poly, &params, dummy_burn)
-            .await
-            .unwrap()
-            .unwrap();
+        let res =
+            compute_feature_stats_planes(&tiler, qe_scenes.clone(), &poly, &params, dummy_burn)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(res.canvas.len(), 1);
         assert!(
             res.canvas[0].iter().all(|&v| (v - expected).abs() < 1e-4),
@@ -240,7 +247,11 @@ async fn stats_planes_quality_expr_raw_bands_and_mixed_dtype_mean() {
             reproject: ResampleMode::Nearest,
             selection: Some(Selection::Mean),
             quality_expr: None,
-            size: PartSize::Query { max_size: None, width: Some(4), height: Some(4) },
+            size: PartSize::Query {
+                max_size: None,
+                width: Some(4),
+                height: Some(4),
+            },
             bbox,
             mercator: false,
             expression: None,
@@ -264,9 +275,9 @@ async fn stats_planes_quality_expr_raw_bands_and_mixed_dtype_mean() {
 
 #[tokio::test]
 async fn stats_planes_enforces_working_mem_too_large_busy_and_median_growth_1904() {
-    use std::sync::Arc;
     use cogzilla_io::MemoryByteStore;
     use cogzilla_rt::{WorkError, WorkingMemoryBudget};
+    use std::sync::Arc;
 
     let store = MemoryByteStore::new();
     let bbox = [0.0, 0.0, 1.0, 1.0];
@@ -275,9 +286,11 @@ async fn stats_planes_enforces_working_mem_too_large_busy_and_median_growth_1904
         let url = format!("mem://pg_wm_{i}.tif");
         store.insert(
             url.clone(),
-            GeoTiffBuilder::new(8, 8)
-                .bounds(bbox)
-                .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| (i + 1) as f64),
+            GeoTiffBuilder::new(8, 8).bounds(bbox).build_typed_f64_fn(
+                SampleType::Float32,
+                1,
+                |_, _, _| (i + 1) as f64,
+            ),
         );
         scenes.push((format!("s{i}"), vec![url]));
     }
@@ -286,7 +299,11 @@ async fn stats_planes_enforces_working_mem_too_large_busy_and_median_growth_1904
         "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
     }))
     .unwrap();
-    let asset = AssetSpec { name: "data".into(), indexes: None, expression: None };
+    let asset = AssetSpec {
+        name: "data".into(),
+        indexes: None,
+        expression: None,
+    };
     let dummy_burn: BurnMaskCountsFn = |_, _, (w, h), _| Ok(vec![1u32; w * h]);
     let make_params = |selection| StatsPlanesParams {
         assets: std::slice::from_ref(&asset),
@@ -296,7 +313,11 @@ async fn stats_planes_enforces_working_mem_too_large_busy_and_median_growth_1904
         selection,
         quality_expr: None,
         // 512x512 f64 plane = 2 MiB; final reduce_est = 2 + 10 = 12 MiB.
-        size: PartSize::Query { max_size: None, width: Some(512), height: Some(512) },
+        size: PartSize::Query {
+            max_size: None,
+            width: Some(512),
+            height: Some(512),
+        },
         bbox,
         mercator: false,
         expression: None,
@@ -310,47 +331,88 @@ async fn stats_planes_enforces_working_mem_too_large_busy_and_median_growth_1904
     // 1. Oversized (10 MiB budget < 12 MiB final reduce_est) -> WorkError::TooLarge, lease released.
     let tight = Arc::new(WorkingMemoryBudget::new(10 * 1024 * 1024));
     let t1 = TilerContext::new(store.clone(), 4 * 1024 * 1024).with_working_mem(Arc::clone(&tight));
-    let err = compute_feature_stats_planes(&t1, scenes[..1].to_vec(), &poly, &make_params(None), dummy_burn)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, TilerError::Work(WorkError::TooLarge { .. })), "got {err:?}");
+    let err = compute_feature_stats_planes(
+        &t1,
+        scenes[..1].to_vec(),
+        &poly,
+        &make_params(None),
+        dummy_burn,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, TilerError::Work(WorkError::TooLarge { .. })),
+        "got {err:?}"
+    );
     assert_eq!(tight.snapshot().live_bytes, 0);
 
     // 2. Contended (20 MiB budget with 10 MiB held -> 10 MiB free < 12 MiB) -> WorkError::Busy.
     let shared = Arc::new(WorkingMemoryBudget::new(20 * 1024 * 1024));
-    let t2 = TilerContext::new(store.clone(), 4 * 1024 * 1024).with_working_mem(Arc::clone(&shared));
+    let t2 =
+        TilerContext::new(store.clone(), 4 * 1024 * 1024).with_working_mem(Arc::clone(&shared));
     let held = shared.try_acquire(10 * 1024 * 1024).unwrap();
-    let err_busy = compute_feature_stats_planes(&t2, scenes[..1].to_vec(), &poly, &make_params(None), dummy_burn)
-        .await
-        .unwrap_err();
-    assert!(matches!(err_busy, TilerError::Work(WorkError::Busy { .. })), "got {err_busy:?}");
+    let err_busy = compute_feature_stats_planes(
+        &t2,
+        scenes[..1].to_vec(),
+        &poly,
+        &make_params(None),
+        dummy_burn,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err_busy, TilerError::Work(WorkError::Busy { .. })),
+        "got {err_busy:?}"
+    );
     drop(held);
     assert_eq!(shared.snapshot().live_bytes, 0);
 
     // 3. Median growth across 8 scenes (scene 2 + held 16 = 18 MiB) exceeds 14 MiB
     //    budget that fits 1 scene (12 MiB), while 24 MiB budget succeeds and holds lease until drop.
     let mid = Arc::new(WorkingMemoryBudget::new(14 * 1024 * 1024));
-    let t_mid = TilerContext::new(store.clone(), 4 * 1024 * 1024).with_working_mem(Arc::clone(&mid));
-    let one = compute_feature_stats_planes(&t_mid, scenes[..1].to_vec(), &poly, &make_params(Some(Selection::Median)), dummy_burn)
-        .await
-        .unwrap()
-        .unwrap();
+    let t_mid =
+        TilerContext::new(store.clone(), 4 * 1024 * 1024).with_working_mem(Arc::clone(&mid));
+    let one = compute_feature_stats_planes(
+        &t_mid,
+        scenes[..1].to_vec(),
+        &poly,
+        &make_params(Some(Selection::Median)),
+        dummy_burn,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(mid.snapshot().live_bytes, 12 * 1024 * 1024);
     drop(one);
     assert_eq!(mid.snapshot().live_bytes, 0);
 
-    let err_grow = compute_feature_stats_planes(&t_mid, scenes.clone(), &poly, &make_params(Some(Selection::Median)), dummy_burn)
-        .await
-        .unwrap_err();
-    assert!(matches!(err_grow, TilerError::Work(WorkError::TooLarge { .. })), "got {err_grow:?}");
+    let err_grow = compute_feature_stats_planes(
+        &t_mid,
+        scenes.clone(),
+        &poly,
+        &make_params(Some(Selection::Median)),
+        dummy_burn,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err_grow, TilerError::Work(WorkError::TooLarge { .. })),
+        "got {err_grow:?}"
+    );
     assert_eq!(mid.snapshot().live_bytes, 0);
 
     let big = Arc::new(WorkingMemoryBudget::new(24 * 1024 * 1024));
     let t_big = TilerContext::new(store, 4 * 1024 * 1024).with_working_mem(Arc::clone(&big));
-    let all = compute_feature_stats_planes(&t_big, scenes, &poly, &make_params(Some(Selection::Median)), dummy_burn)
-        .await
-        .unwrap()
-        .unwrap();
+    let all = compute_feature_stats_planes(
+        &t_big,
+        scenes,
+        &poly,
+        &make_params(Some(Selection::Median)),
+        dummy_burn,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!((all.canvas[0][0] - 4.5).abs() < 1e-6);
     assert_eq!(big.snapshot().live_bytes, 12 * 1024 * 1024);
     drop(all);
@@ -372,7 +434,10 @@ async fn stats_planes_first_early_exit_and_last_asset_absent_as_1902() {
     ] {
         store.insert(
             uri.to_string(),
-            GeoTiffBuilder::new(4, 4).bounds(bbox).nodata(nd).build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| val),
+            GeoTiffBuilder::new(4, 4)
+                .bounds(bbox)
+                .nodata(nd)
+                .build_typed_f64_fn(SampleType::Float32, 1, |_, _, _| val),
         );
     }
     let tiler = TilerContext::new(store, 0);
@@ -389,7 +454,11 @@ async fn stats_planes_first_early_exit_and_last_asset_absent_as_1902() {
         reproject: ResampleMode::Nearest,
         selection: Some(selection),
         quality_expr: None,
-        size: PartSize::Query { max_size: None, width: Some(4), height: Some(4) },
+        size: PartSize::Query {
+            max_size: None,
+            width: Some(4),
+            height: Some(4),
+        },
         bbox,
         mercator: false,
         expression: None,
@@ -401,7 +470,11 @@ async fn stats_planes_first_early_exit_and_last_asset_absent_as_1902() {
     };
 
     // 1. Explicit Selection::First breaks before opening missing rear scene.
-    let one_asset = [AssetSpec { name: "data".into(), indexes: None, expression: None }];
+    let one_asset = [AssetSpec {
+        name: "data".into(),
+        indexes: None,
+        expression: None,
+    }];
     let res = compute_feature_stats_planes(
         &tiler,
         vec![
@@ -420,14 +493,28 @@ async fn stats_planes_first_early_exit_and_last_asset_absent_as_1902() {
 
     // 2. LastBandHigh seeds absent_as from trailing quality asset nodata (-9999 < -5 -> 42.0 wins).
     let two_assets = [
-        AssetSpec { name: "data".into(), indexes: None, expression: None },
-        AssetSpec { name: "qual".into(), indexes: None, expression: None },
+        AssetSpec {
+            name: "data".into(),
+            indexes: None,
+            expression: None,
+        },
+        AssetSpec {
+            name: "qual".into(),
+            indexes: None,
+            expression: None,
+        },
     ];
     let res_abs = compute_feature_stats_planes(
         &tiler,
         vec![
-            ("a".into(), vec!["mem://sa_data.tif".into(), "mem://sa_qual.tif".into()]),
-            ("b".into(), vec!["mem://sb_data.tif".into(), "mem://sb_qual.tif".into()]),
+            (
+                "a".into(),
+                vec!["mem://sa_data.tif".into(), "mem://sa_qual.tif".into()],
+            ),
+            (
+                "b".into(),
+                vec!["mem://sb_data.tif".into(), "mem://sb_qual.tif".into()],
+            ),
         ],
         &poly,
         &make_params(&two_assets, Selection::LastBandHigh),
@@ -436,5 +523,9 @@ async fn stats_planes_first_early_exit_and_last_asset_absent_as_1902() {
     .await
     .unwrap()
     .unwrap();
-    assert!(res_abs.canvas[0].iter().all(|&v| (v - 42.0).abs() < 1e-4), "got {:?}", &res_abs.canvas[0][..4]);
+    assert!(
+        res_abs.canvas[0].iter().all(|&v| (v - 42.0).abs() < 1e-4),
+        "got {:?}",
+        &res_abs.canvas[0][..4]
+    );
 }

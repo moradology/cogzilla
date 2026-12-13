@@ -1,7 +1,7 @@
 //! GeoJSON & shared coverage helpers for `cogzilla-pgstac`.
 
-pub(crate) use cogzilla_catalog::coverage::{Coverage, Polygon, polygons_from_wkb};
 pub use cogzilla_catalog::coverage::SampleGrid;
+pub(crate) use cogzilla_catalog::coverage::{Coverage, Polygon, polygons_from_wkb};
 use cogzilla_raster::geojson::{
     GeoJsonError, GeoJsonKind, GeoJsonLimits, GeoJsonMode, GeoJsonVisitor, walk_geojson_geometry,
 };

@@ -105,7 +105,8 @@ async fn cog_bbox_tiff_overviews_exclude_nodata_and_reduce_mask_properly_1192() 
                 "cols 0..300 level {level} edge col {valid_edge_col} (return_mask={return_mask})"
             );
             assert_eq!(
-                bands[0][valid_edge_col + 1], 0,
+                bands[0][valid_edge_col + 1],
+                0,
                 "cols 0..300 level {level} nodata col {} (return_mask={return_mask})",
                 valid_edge_col + 1
             );
@@ -163,7 +164,8 @@ async fn cog_bbox_tiff_overviews_exclude_nodata_and_reduce_mask_properly_1192() 
                 "level {level} edge col {edge_col} drifted from 200 (return_mask={return_mask})"
             );
             assert_eq!(
-                bands[0][edge_col + 1], 0,
+                bands[0][edge_col + 1],
+                0,
                 "level {level} nodata col {} must be 0 (return_mask={return_mask})",
                 edge_col + 1
             );
@@ -173,7 +175,8 @@ async fn cog_bbox_tiff_overviews_exclude_nodata_and_reduce_mask_properly_1192() 
                     "level {level} edge col {edge_col} mask must stay 255"
                 );
                 assert_eq!(
-                    bands[1][edge_col + 1], 0,
+                    bands[1][edge_col + 1],
+                    0,
                     "level {level} nodata col {} mask must be 0",
                     edge_col + 1
                 );

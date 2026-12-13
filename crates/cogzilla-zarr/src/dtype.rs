@@ -87,7 +87,10 @@ pub fn parse_codec_dtype(s: &str) -> Result<(SampleType, Option<Endianness>), Za
     Ok((dt, endian))
 }
 
-pub(super) fn parse_v2_string_dtype(s: &str, codecs: &[CodecSpec]) -> Result<Option<StringDtype>, ZarrError> {
+pub(super) fn parse_v2_string_dtype(
+    s: &str,
+    codecs: &[CodecSpec],
+) -> Result<Option<StringDtype>, ZarrError> {
     let mut chars = s.chars();
     let (endian, rest) = match chars.next() {
         Some('<') => (Endianness::Little, chars.as_str()),
@@ -126,6 +129,5 @@ pub(super) fn parse_v2_string_dtype(s: &str, codecs: &[CodecSpec]) -> Result<Opt
 
 /// Parse a Zarr v3 `data_type` name such as `"float32"`.
 pub fn parse_v3_dtype(s: &str) -> Result<SampleType, ZarrError> {
-    SampleType::from_numpy_name(s)
-        .ok_or_else(|| ZarrError::UnsupportedSampleType(s.to_string()))
+    SampleType::from_numpy_name(s).ok_or_else(|| ZarrError::UnsupportedSampleType(s.to_string()))
 }

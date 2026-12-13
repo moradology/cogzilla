@@ -1,10 +1,10 @@
 //! TMS zoom-level estimation (`CrsModel` / `RpcModel` extension traits) on top of `pure-proj`.
 
-use cogzilla_raster::Affine2D;
 use crate::edge_bounds::{EdgeBoundsAcc, walk_edge_bounds};
+use cogzilla_raster::Affine2D;
+use pure_proj::CrsModel;
 use pure_proj::sensor::RpcModel;
 use pure_proj::tiles::{ORIGIN_SHIFT, lonlat_deg_to_mercator};
-use pure_proj::CrsModel;
 
 pub(crate) const CELL0_MERC: f64 = 156_543.033_928_040_97;
 pub(crate) const MAX_Z_MERC: u8 = 24;
@@ -133,7 +133,7 @@ impl CrsZoomExt for CrsModel {
 }
 
 fn tms_zoom_range(
-crs: &CrsModel,
+    crs: &CrsModel,
     pixel_to_crs: &Affine2D,
     width: u32,
     height: u32,
@@ -187,10 +187,7 @@ crs: &CrsModel,
         let lat_ok = tms != ZoomTms::WorldCrs84
             || (acc.is_valid() && acc.min_y.abs().max(acc.max_y.abs()) < 80.0);
 
-        if lat_ok
-            && let Some(diag) =
-                warped_diagonal_res(&acc, ul, lr, wf, hf, warped_min_res)
-        {
+        if lat_ok && let Some(diag) = warped_diagonal_res(&acc, ul, lr, wf, hf, warped_min_res) {
             diag
         } else {
             // For WebMercator, check if a pole lies inside the raster (e.g. Antarctic
@@ -250,26 +247,32 @@ crs: &CrsModel,
                     if local.is_finite() && local > warped_min_res {
                         local
                     } else {
-                        bounds_fallback_res(crs, BoundsFallbackParams {
+                        bounds_fallback_res(
+                            crs,
+                            BoundsFallbackParams {
+                                pixel_to_crs,
+                                width,
+                                height,
+                                wf,
+                                hf,
+                                tms,
+                                x_scale,
+                            },
+                        )
+                    }
+                } else {
+                    bounds_fallback_res(
+                        crs,
+                        BoundsFallbackParams {
                             pixel_to_crs,
                             width,
                             height,
                             wf,
                             hf,
                             tms,
-                            x_scale,
-                        })
-                    }
-                } else {
-                    bounds_fallback_res(crs, BoundsFallbackParams {
-                        pixel_to_crs,
-                        width,
-                        height,
-                        wf,
-                        hf,
-                        tms,
-                        x_scale: 1.0,
-                    })
+                            x_scale: 1.0,
+                        },
+                    )
                 };
                 (px_res, wf, hf)
             }
@@ -337,27 +340,22 @@ impl RpcZoomExt for RpcModel {
         };
 
         let acc = walk_edge_bounds(wf, hf, 16, ORIGIN_SHIFT, to_merc);
-        let (res, warp_w, warp_h) = warped_diagonal_res(
-            &acc,
-            to_merc(0.0, 0.0),
-            to_merc(wf, hf),
-            wf,
-            hf,
-            1e-3,
-        )
-        .unwrap_or_else(|| {
-            let (rx_deg, ry_deg) = self.deg_per_px_at_height(height_m).unwrap_or_else(|| {
-                let [w, s, e, n] = self
-                    .wgs84_bounds(width, height, height_m)
-                    .to_unwrapped_bounds()
-                    .to_array();
-                ((e - w) / wf, (n - s) / hf)
-            });
-            let lat_rad = self.coeffs().lat_off.clamp(-85.0, 85.0).to_radians();
-            let meters_per_deg = (ORIGIN_SHIFT / 180.0) / lat_rad.cos().max(0.05);
-            let res = (rx_deg.max(ry_deg) * meters_per_deg).max(1e-3);
-            (res, wf, hf)
-        });
+        let (res, warp_w, warp_h) =
+            warped_diagonal_res(&acc, to_merc(0.0, 0.0), to_merc(wf, hf), wf, hf, 1e-3)
+                .unwrap_or_else(|| {
+                    let (rx_deg, ry_deg) =
+                        self.deg_per_px_at_height(height_m).unwrap_or_else(|| {
+                            let [w, s, e, n] = self
+                                .wgs84_bounds(width, height, height_m)
+                                .to_unwrapped_bounds()
+                                .to_array();
+                            ((e - w) / wf, (n - s) / hf)
+                        });
+                    let lat_rad = self.coeffs().lat_off.clamp(-85.0, 85.0).to_radians();
+                    let meters_per_deg = (ORIGIN_SHIFT / 180.0) / lat_rad.cos().max(0.05);
+                    let res = (rx_deg.max(ry_deg) * meters_per_deg).max(1e-3);
+                    (res, wf, hf)
+                });
 
         zoom_range_from_res(res, warp_w, warp_h, CELL0_MERC, MAX_Z_MERC)
     }

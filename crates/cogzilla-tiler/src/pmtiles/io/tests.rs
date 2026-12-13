@@ -145,7 +145,10 @@ async fn pmtiles_open_isolates_distinct_cog_stores() {
         "distinct CogStore instances must not share cached OpenedPmTiles"
     );
     assert_eq!(
-        pmtiles_shared.metrics.archives_opened.load(Ordering::Relaxed),
+        pmtiles_shared
+            .metrics
+            .archives_opened
+            .load(Ordering::Relaxed),
         2
     );
 
@@ -154,7 +157,10 @@ async fn pmtiles_open_isolates_distinct_cog_stores() {
     let pmtiles_other = PmTilesState::new();
     assert_eq!(pmtiles_other.archive_cache.len(), 0);
     assert_eq!(
-        pmtiles_other.metrics.archives_opened.load(Ordering::Relaxed),
+        pmtiles_other
+            .metrics
+            .archives_opened
+            .load(Ordering::Relaxed),
         0
     );
     let arch_other = open_pmtiles(&store_a, &pmtiles_other, &path_str)
@@ -163,11 +169,17 @@ async fn pmtiles_open_isolates_distinct_cog_stores() {
     assert!(!Arc::ptr_eq(&arch_a1, &arch_other));
     assert_eq!(pmtiles_other.archive_cache.len(), 1);
     assert_eq!(
-        pmtiles_other.metrics.archives_opened.load(Ordering::Relaxed),
+        pmtiles_other
+            .metrics
+            .archives_opened
+            .load(Ordering::Relaxed),
         1
     );
     assert_eq!(
-        pmtiles_shared.metrics.archives_opened.load(Ordering::Relaxed),
+        pmtiles_shared
+            .metrics
+            .archives_opened
+            .load(Ordering::Relaxed),
         2
     );
 
@@ -324,8 +336,7 @@ async fn local_pmtiles_fd_identity_survives_atomic_rename_race() {
             uri: &str,
             offset: u64,
             len: u64,
-        ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend
-        {
+        ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend {
             self.inner.get_range(uri, offset, len)
         }
         fn get_suffix(
@@ -416,7 +427,10 @@ async fn memory_byte_store_and_unversioned_store_detect_replacement_with_ttl_zer
     let pmtiles = PmTilesState::new();
 
     let arch_a = open_pmtiles(&store, &pmtiles, uri).await.expect("open A");
-    assert!(matches!(arch_a.freshness, PmTilesFreshness::Revalidatable { .. }));
+    assert!(matches!(
+        arch_a.freshness,
+        PmTilesFreshness::Revalidatable { .. }
+    ));
     assert_eq!(arch_a.header.max_zoom, 0);
     assert!(
         lookup_tile_byte_range(&pmtiles, &arch_a, 1, 0, 0)
@@ -448,8 +462,7 @@ async fn memory_byte_store_and_unversioned_store_detect_replacement_with_ttl_zer
             uri: &str,
             offset: u64,
             len: u64,
-        ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend
-        {
+        ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend {
             let fut = self.0.get_range(uri, offset, len);
             async move {
                 let mut resp = fut.await?;
@@ -484,7 +497,10 @@ async fn memory_byte_store_and_unversioned_store_detect_replacement_with_ttl_zer
     let pmtiles_unv = PmTilesState::new();
 
     let u_a = open_pmtiles(&unv, &pmtiles_unv, uri).await.unwrap();
-    assert!(matches!(u_a.freshness, PmTilesFreshness::Unversioned { .. }));
+    assert!(matches!(
+        u_a.freshness,
+        PmTilesFreshness::Unversioned { .. }
+    ));
     assert_eq!(u_a.header.max_zoom, 0);
 
     unv_inner.insert(uri, bytes_b);
@@ -665,7 +681,9 @@ async fn point_query_source_changed_retry_recomputes_zoom_and_encoding_from_b() 
 
     let make_terrainrgb_png = |elev_m: f64| -> Vec<u8> {
         // TerrainRGB: elev = -10000 + (R*65536 + G*256 + B) * 0.1
-        let units = ((elev_m + 10_000.0) * 10.0).round().clamp(0.0, 16_777_215.0) as u32;
+        let units = ((elev_m + 10_000.0) * 10.0)
+            .round()
+            .clamp(0.0, 16_777_215.0) as u32;
         let r = ((units >> 16) & 0xFF) as u8;
         let g = ((units >> 8) & 0xFF) as u8;
         let b = (units & 0xFF) as u8;
@@ -705,7 +723,10 @@ async fn point_query_source_changed_retry_recomputes_zoom_and_encoding_from_b() 
     )
     .await
     .expect("point query should retry on SourceChanged and recompute zoom & encoding from B");
-    assert_eq!(sample.zoom, 1, "retry must recompute max_zoom from archive B");
+    assert_eq!(
+        sample.zoom, 1,
+        "retry must recompute max_zoom from archive B"
+    );
     assert!(
         (sample.elevation - 450.0).abs() < 0.25,
         "retry must decode with B's terrainrgb encoding (~450 m), got {}",
@@ -719,7 +740,9 @@ async fn open_pmtiles_root_dir_source_changed_retries_in_point_query_and_preserv
     use cogzilla_pmtiles::{PmTilesBuilder, encode_directory};
 
     let make_terrainrgb_png = |elev_m: f64| -> Vec<u8> {
-        let units = ((elev_m + 10_000.0) * 10.0).round().clamp(0.0, 16_777_215.0) as u32;
+        let units = ((elev_m + 10_000.0) * 10.0)
+            .round()
+            .clamp(0.0, 16_777_215.0) as u32;
         let r = ((units >> 16) & 0xFF) as u8;
         let g = ((units >> 8) & 0xFF) as u8;
         let b = (units & 0xFF) as u8;
@@ -792,11 +815,10 @@ async fn open_pmtiles_root_dir_source_changed_retries_in_point_query_and_preserv
 
     // Point query must catch SourceChanged raised inside open_pmtiles (root dir fetch),
     // retry once, and succeed with archive B.
-    let sample = sample_pmtiles_point_elevation(
-        &store, &pmtiles, uri, 0.0, 0.0, 0.0, 0.0, None, None, None,
-    )
-    .await
-    .expect("point query should retry SourceChanged from open_pmtiles root dir fetch");
+    let sample =
+        sample_pmtiles_point_elevation(&store, &pmtiles, uri, 0.0, 0.0, 0.0, 0.0, None, None, None)
+            .await
+            .expect("point query should retry SourceChanged from open_pmtiles root dir fetch");
     assert!(
         (sample.elevation - 625.0).abs() < 0.25,
         "expected ~625 m from archive B, got {}",

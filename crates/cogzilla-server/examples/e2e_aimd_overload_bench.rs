@@ -317,14 +317,21 @@ async fn main() {
     let cpu_on = make_engine(
         &tmp,
         false,
-        AimdLimiter::new(true, (cores * 4).clamp(16, 128), cores.clamp(4, 32), 4096, 100),
+        AimdLimiter::new(
+            true,
+            (cores * 4).clamp(16, 128),
+            cores.clamp(4, 32),
+            4096,
+            100,
+        ),
     );
     run_http_storm("CPU-only | AIMD ON  (128 cli)", cpu_on, &tiles, 128, dur).await;
 
     // 2. GPU overload (256 concurrent HTTP clients, target=100ms)
     #[cfg(feature = "gpu")]
     {
-        let probe = TileEngine::with_store_and_tile_cache(Arc::new(CogStore::new(64 * 1024 * 1024)), 0);
+        let probe =
+            TileEngine::with_store_and_tile_cache(Arc::new(CogStore::new(64 * 1024 * 1024)), 0);
         if probe.gpu.is_some() {
             drop(probe);
             println!("\n--- GPU Server (256 concurrent HTTP clients, target=100ms) ---");

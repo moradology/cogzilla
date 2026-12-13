@@ -96,24 +96,29 @@ pub fn write_tiled_f32_cog(
     val_at: impl Fn(u32, u32) -> f32,
     ovr: Option<(u32, u32, f32)>,
 ) {
-    let build_tiles = |w: u32, h: u32, tw: u32, th: u32, fill: &dyn Fn(u32, u32) -> f32| -> Vec<Vec<u8>> {
-        let (ntx, nty) = (w.div_ceil(tw), h.div_ceil(th));
-        let mut tiles = Vec::with_capacity((ntx * nty) as usize);
-        for ty in 0..nty {
-            for tx in 0..ntx {
-                let mut tile = Vec::with_capacity((tw * th * 4) as usize);
-                for py in 0..th {
-                    for px in 0..tw {
-                        let (gx, gy) = (tx * tw + px, ty * th + py);
-                        let v = if gx < w && gy < h { fill(gx, gy) } else { f32::NAN };
-                        tile.extend_from_slice(&v.to_le_bytes());
+    let build_tiles =
+        |w: u32, h: u32, tw: u32, th: u32, fill: &dyn Fn(u32, u32) -> f32| -> Vec<Vec<u8>> {
+            let (ntx, nty) = (w.div_ceil(tw), h.div_ceil(th));
+            let mut tiles = Vec::with_capacity((ntx * nty) as usize);
+            for ty in 0..nty {
+                for tx in 0..ntx {
+                    let mut tile = Vec::with_capacity((tw * th * 4) as usize);
+                    for py in 0..th {
+                        for px in 0..tw {
+                            let (gx, gy) = (tx * tw + px, ty * th + py);
+                            let v = if gx < w && gy < h {
+                                fill(gx, gy)
+                            } else {
+                                f32::NAN
+                            };
+                            tile.extend_from_slice(&v.to_le_bytes());
+                        }
                     }
+                    tiles.push(tile);
                 }
-                tiles.push(tile);
             }
-        }
-        tiles
-    };
+            tiles
+        };
 
     let (tile_w, tile_h) = tile_size;
     let mut b = GeoTiffBuilder::new(grid.width, grid.height)
@@ -121,7 +126,13 @@ pub fn write_tiled_f32_cog(
         .sample_format(3)
         .tiled(tile_w, tile_h)
         .geo_4326_xy(grid.origin_lon, grid.origin_lat, grid.px_w, grid.px_h)
-        .tiles_bytes(build_tiles(grid.width, grid.height, tile_w, tile_h, &val_at));
+        .tiles_bytes(build_tiles(
+            grid.width,
+            grid.height,
+            tile_w,
+            tile_h,
+            &val_at,
+        ));
     if let Some((ow, oh, ovr_val)) = ovr {
         let (otw, oth) = ((ow / 2).clamp(16, tile_w), (oh / 2).clamp(16, tile_h));
         b = b.overview(
@@ -136,11 +147,7 @@ pub fn write_tiled_f32_cog(
 }
 
 /// Write a tiled Float32 EPSG:4326 GeoTIFF sampled at pixel centers `(lon, lat)`.
-pub fn write_f32_cog_4326(
-    path: &Path,
-    grid: Grid4326,
-    val_at_center: impl Fn(f64, f64) -> f32,
-) {
+pub fn write_f32_cog_4326(path: &Path, grid: Grid4326, val_at_center: impl Fn(f64, f64) -> f32) {
     write_tiled_f32_cog(
         path,
         grid,

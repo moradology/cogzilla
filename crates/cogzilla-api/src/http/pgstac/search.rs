@@ -1,17 +1,20 @@
+use crate::http::Resp;
+use crate::http::pgstac::validation::{TmsTileAddr, parse_assets, parse_limits, parse_lookup};
+use crate::http::pgstac::{
+    Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, invalid_param, json_resp,
+    param_error,
+};
+use crate::http::request_helpers::read_limited_body_max;
+use crate::pgstac_http::mosaic_meta::resolve_asset_hrefs;
+use crate::pgstac_http::query_params::query_value;
+use crate::pgstac_http::query_params::{build_list_searches_response, parse_list_searches_query};
 use crate::pgstac_http::search_meta::register_links;
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, SampleGrid, SearchLimits, SearchRecord};
-use crate::pgstac_http::query_params::query_value;
 use cogzilla_tiler::TileCoord;
 use cogzilla_tiler::pgstac_ops::{tile_polygon_wgs84, tms_tile_polygon_wgs84};
-use crate::http::Resp;
-use crate::http::pgstac::{Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, invalid_param, json_resp, param_error};
-use crate::http::pgstac::validation::{TmsTileAddr, parse_assets, parse_limits, parse_lookup};
-use crate::http::request_helpers::read_limited_body_max;
 use hyper::{Request, StatusCode};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use crate::pgstac_http::mosaic_meta::resolve_asset_hrefs;
-use crate::pgstac_http::query_params::{build_list_searches_response, parse_list_searches_query};
 
 pub(super) fn tile_polygon(tile: TileCoord) -> Value {
     tile_polygon_wgs84(tile)
@@ -28,11 +31,14 @@ where
     B::Error: std::fmt::Display,
 {
     if !ctx.engine.allow_public_search_register()
-        && let Some(resp) = crate::http::dispatch::check_admin_auth(req.headers(), ctx.engine.admin_token())
+        && let Some(resp) =
+            crate::http::dispatch::check_admin_auth(req.headers(), ctx.engine.admin_token())
     {
         return resp;
     }
-    let body = match read_limited_body_max(req.into_body(), ctx.engine.max_search_register_bytes()).await {
+    let body = match read_limited_body_max(req.into_body(), ctx.engine.max_search_register_bytes())
+        .await
+    {
         Ok(b) => b,
         Err(e) => return engine_error(&e),
     };
@@ -43,11 +49,16 @@ where
         Ok(parts) => parts,
         Err(resp) => return resp,
     };
-    if let Err(e) = crate::http::mosaic_render::registered_output_dtype(metadata.pointer("/cogzilla/output_dtype")) {
+    if let Err(e) = crate::http::mosaic_render::registered_output_dtype(
+        metadata.pointer("/cogzilla/output_dtype"),
+    ) {
         return engine_error(&e);
     }
     match pg.register_search(&search, &metadata).await {
-        Ok(rec) => json_resp(StatusCode::OK, &json!({ "id": rec.hash, "links": register_links(ctx.host, &rec) })),
+        Ok(rec) => json_resp(
+            StatusCode::OK,
+            &json!({ "id": rec.hash, "links": register_links(ctx.host, &rec) }),
+        ),
         Err(e) => db_error(&e),
     }
 }
@@ -70,7 +81,10 @@ pub(super) async fn list(ctx: &Ctx<'_>, pg: &PgStac, pairs: &[(String, String)])
 pub(super) async fn find_search(pg: &PgStac, id: &str) -> Result<Arc<SearchRecord>, Resp> {
     match pg.get_search_cached(id).await {
         Ok(Some(rec)) => Ok(rec),
-        Ok(None) => Err(detail(StatusCode::NOT_FOUND, format!("SearchId `{id}` not found"))),
+        Ok(None) => Err(detail(
+            StatusCode::NOT_FOUND,
+            format!("SearchId `{id}` not found"),
+        )),
         Err(e) => Err(db_error(&e)),
     }
 }
@@ -84,7 +98,10 @@ pub(super) async fn geometry_assets(
     grid: Option<SampleGrid>,
 ) -> Resp {
     match listed_items(pg, source, &geometry, limits, pairs, grid).await {
-        Ok(items) => json_resp(StatusCode::OK, &Value::Array(items.iter().map(MosaicItem::to_json).collect())),
+        Ok(items) => json_resp(
+            StatusCode::OK,
+            &Value::Array(items.iter().map(MosaicItem::to_json).collect()),
+        ),
         Err(r) => r,
     }
 }
@@ -98,15 +115,30 @@ async fn listed_items(
     grid: Option<SampleGrid>,
 ) -> Result<Arc<Vec<MosaicItem>>, Resp> {
     let (lookup, names) = if parse_lookup(pairs)? == Lookup::Lean {
-        (Lookup::Lean, parse_assets(pairs)?.into_iter().map(|a| a.name).collect())
+        (
+            Lookup::Lean,
+            parse_assets(pairs)?.into_iter().map(|a| a.name).collect(),
+        )
     } else {
         (Lookup::Reference, Vec::new())
     };
-    PixelItemsQuery { geometry, source, limits, names: &names, grid, lookup }
-        .fetch(pg).await.map_err(|e| db_error(&e))
+    PixelItemsQuery {
+        geometry,
+        source,
+        limits,
+        names: &names,
+        grid,
+        lookup,
+    }
+    .fetch(pg)
+    .await
+    .map_err(|e| db_error(&e))
 }
 
-pub(super) fn tms_tile_polygon(tms_def: &cogzilla_tiler::TmsDef, addr: TmsTileAddr) -> Option<Value> {
+pub(super) fn tms_tile_polygon(
+    tms_def: &cogzilla_tiler::TmsDef,
+    addr: TmsTileAddr,
+) -> Option<Value> {
     tms_tile_polygon_wgs84(tms_def, addr.matrix, addr.x, addr.y)
 }
 
@@ -121,19 +153,30 @@ pub(super) async fn tile_assets_geom(
         Ok(l) => l,
         Err(r) => return r,
     };
-    let side = query_value(pairs, "tilesize").and_then(|v| v.parse::<u32>().ok()).unwrap_or(256);
+    let side = query_value(pairs, "tilesize")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(256);
     let grid = SampleGrid::for_image(side, side, mercator_rows);
     match listed_items(pg, source, geom, limits, pairs, grid).await {
-        Ok(items) => json_resp(StatusCode::OK, &Value::Array(items.iter().map(MosaicItem::to_json).collect())),
+        Ok(items) => json_resp(
+            StatusCode::OK,
+            &Value::Array(items.iter().map(MosaicItem::to_json).collect()),
+        ),
         Err(r) => r,
     }
 }
 
-pub(super) fn asset_hrefs<'a>(item: &MosaicItem, names: impl IntoIterator<Item = &'a str>) -> Result<Vec<String>, Resp> {
+pub(super) fn asset_hrefs<'a>(
+    item: &MosaicItem,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<String>, Resp> {
     resolve_asset_hrefs(item, names).map_err(param_error)
 }
 
-pub(super) fn collect_scenes(items: &[MosaicItem], names: &[String]) -> Result<Vec<Vec<String>>, Resp> {
+pub(super) fn collect_scenes(
+    items: &[MosaicItem],
+    names: &[String],
+) -> Result<Vec<Vec<String>>, Resp> {
     items
         .iter()
         .take(super::MAX_SCENES_PER_TILE)

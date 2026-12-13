@@ -70,10 +70,16 @@ impl RenderStyle {
             Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
             Self::ComplexCoherence { window, .. } => usize::from(window / 2),
             Self::ExprVm { prog, .. } => prog.halo_pixels(),
-            Self::ExprRgb { progs, .. } => progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0),
-            Self::ExprMulti { progs } => {
-                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
-            }
+            Self::ExprRgb { progs, .. } => progs
+                .iter()
+                .map(ExprProgram::halo_pixels)
+                .max()
+                .unwrap_or(0),
+            Self::ExprMulti { progs } => progs
+                .iter()
+                .map(ExprProgram::halo_pixels)
+                .max()
+                .unwrap_or(0),
             _ => 0,
         }
     }

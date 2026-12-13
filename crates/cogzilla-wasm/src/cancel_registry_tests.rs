@@ -10,34 +10,53 @@ fn immediate_cancel_same_tick_reuse_and_cancel_biased_select_1664() {
 
     // 1. Synchronous registration: cancel BEFORE first poll must return true and abort.
     let mut f_imm = Box::pin(
-        reg.start(1, futures_util::future::pending::<Result<u32, &'static str>>(), || "aborted")
-            .expect("initial registration must succeed"),
+        reg.start(
+            1,
+            futures_util::future::pending::<Result<u32, &'static str>>(),
+            || "aborted",
+        )
+        .expect("initial registration must succeed"),
     );
     assert_eq!(reg.active_len(), 1);
     assert!(reg.cancel(1), "cancel before first poll must succeed");
-    assert!(!reg.cancel(1), "second cancel for same id must return false");
+    assert!(
+        !reg.cancel(1),
+        "second cancel for same id must return false"
+    );
     assert_eq!(reg.active_len(), 0);
     assert_eq!(f_imm.as_mut().poll(&mut cx), Poll::Ready(Err("aborted")));
     drop(f_imm);
 
     // 2. Same-tick request_id reuse after cancel, BEFORE repolling the old future.
     let mut f1 = Box::pin(
-        reg.start(7, futures_util::future::pending::<Result<u32, &'static str>>(), || "aborted")
-            .unwrap(),
+        reg.start(
+            7,
+            futures_util::future::pending::<Result<u32, &'static str>>(),
+            || "aborted",
+        )
+        .unwrap(),
     );
     assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
     // Live duplicate must still be rejected.
     assert!(
-        reg.start(7, futures_util::future::pending::<Result<u32, &'static str>>(), || "aborted")
-            .is_err()
+        reg.start(
+            7,
+            futures_util::future::pending::<Result<u32, &'static str>>(),
+            || "aborted"
+        )
+        .is_err()
     );
     assert!(reg.cancel(7));
     assert!(!reg.cancel(7));
 
     // Reuse id 7 immediately without polling f1.
     let mut f2 = Box::pin(
-        reg.start(7, futures_util::future::pending::<Result<u32, &'static str>>(), || "aborted")
-            .expect("same-tick reuse after cancel must succeed"),
+        reg.start(
+            7,
+            futures_util::future::pending::<Result<u32, &'static str>>(),
+            || "aborted",
+        )
+        .expect("same-tick reuse after cancel must succeed"),
     );
     assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
     assert_eq!(reg.active_len(), 1);
@@ -53,8 +72,12 @@ fn immediate_cancel_same_tick_reuse_and_cancel_biased_select_1664() {
 
     // 3. Simultaneous readiness: cancel_fut must beat an already-ready render future.
     let mut f_ready = Box::pin(
-        reg.start(9, std::future::ready(Ok::<u32, &'static str>(42)), || "aborted")
-            .unwrap(),
+        reg.start(
+            9,
+            std::future::ready(Ok::<u32, &'static str>(42)),
+            || "aborted",
+        )
+        .unwrap(),
     );
     assert!(reg.cancel(9));
     assert_eq!(

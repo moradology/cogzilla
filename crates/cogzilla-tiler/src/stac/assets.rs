@@ -19,8 +19,15 @@ use crate::stac::item::{
 use crate::zarr::{OpenedZarrAsset, ZarrAssetOpenOpts, open_zarr_asset, zarr_zoom_range};
 
 /// Asset CRS, dimensions, WGS84 bounds, overview factor, optional EPSG, and optional native bounds.
-pub type AssetCrsAndBounds =
-    (cogzilla_proj::CrsModel, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>);
+pub type AssetCrsAndBounds = (
+    cogzilla_proj::CrsModel,
+    u32,
+    u32,
+    [f64; 4],
+    f64,
+    Option<u16>,
+    Option<[f64; 4]>,
+);
 
 /// Format-polymorphic raster handle resolved for STAC items (#715, #856).
 #[derive(Clone)]
@@ -116,13 +123,29 @@ impl<S: ByteStore> StacRasterAsset<S> {
                 let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
                     .max(full.height as f64 / coarsest.height.max(1) as f64);
                 let (nat_epsg, nat_bbox) = crate::geo::cog_native_epsg_and_bounds(cog);
-                Ok((crs, full.width, full.height, wgs84, ov_factor, nat_epsg, Some(nat_bbox)))
+                Ok((
+                    crs,
+                    full.width,
+                    full.height,
+                    wgs84,
+                    ov_factor,
+                    nat_epsg,
+                    Some(nat_bbox),
+                ))
             }
             #[cfg(feature = "zarr")]
             Self::Zarr(z) => {
                 let w = z.meta.shape[z.dims.x_axis] as u32;
                 let h = z.meta.shape[z.dims.y_axis] as u32;
-                Ok((z.geo.crs.model.clone(), w, h, z.wgs84_bounds, 1.0, z.geo.crs.epsg.and_then(|c| u16::try_from(c).ok()), Some(z.geo.bounds)))
+                Ok((
+                    z.geo.crs.model.clone(),
+                    w,
+                    h,
+                    z.wgs84_bounds,
+                    1.0,
+                    z.geo.crs.epsg.and_then(|c| u16::try_from(c).ok()),
+                    Some(z.geo.bounds),
+                ))
             }
             #[cfg(not(feature = "zarr"))]
             Self::_Phantom(_, never) => match *never {},
@@ -221,15 +244,21 @@ async fn load_rpb_sidecar_cached<S: CogBlockStore>(
     }
     #[cfg(not(target_arch = "wasm32"))]
     let pre_stamp = crate::context::local_file_stamp(rpb_href);
-    let bytes = ctx.store.get_bytes_capped(rpb_href, 256 * 1024).await.ok()?;
+    let bytes = ctx
+        .store
+        .get_bytes_capped(rpb_href, 256 * 1024)
+        .await
+        .ok()?;
     let rpc = cogzilla_tiff::rpc::parse_rpc_rpb(&String::from_utf8_lossy(&bytes))?;
     let rpc = Arc::new(rpc);
     #[cfg(not(target_arch = "wasm32"))]
     {
         let validator = crate::context::CacheValidator::from_pre_stamp(pre_stamp);
-        ctx.catalog_caches
-            .rpb_cache
-            .insert_with_validator(rpb_href.to_string(), Arc::clone(&rpc), validator);
+        ctx.catalog_caches.rpb_cache.insert_with_validator(
+            rpb_href.to_string(),
+            Arc::clone(&rpc),
+            validator,
+        );
     }
     #[cfg(target_arch = "wasm32")]
     ctx.catalog_caches
@@ -297,9 +326,15 @@ async fn open_one_asset_for<S: CogBlockStore, B: ByteStore>(
                 TilerError::Io(io) => asset_fetch_error(&meta.href, io),
                 other => other,
             })?;
-            let cog =
-                apply_cog_nodata_and_rpc(ctx, cog, meta.rpc.clone(), item_rpc, sidecar_href, nodata)
-                    .await;
+            let cog = apply_cog_nodata_and_rpc(
+                ctx,
+                cog,
+                meta.rpc.clone(),
+                item_rpc,
+                sidecar_href,
+                nodata,
+            )
+            .await;
             Ok(StacRasterAsset::Cog(cog))
         }
         AssetFormat::Zarr => {
@@ -311,11 +346,21 @@ async fn open_one_asset_for<S: CogBlockStore, B: ByteStore>(
                         .and_then(|kw| kw.get(key))
                         .and_then(|v| v.as_str())
                 };
-                let var_hint =
-                    slot_opt.variable.as_deref().or_else(|| kw_str("variable")).or(top_variable);
-                let grp_hint =
-                    slot_opt.group.as_deref().or_else(|| kw_str("group")).or(top_group);
-                let sel = if slot_opt.sel.is_empty() { top_sel } else { slot_opt.sel.as_slice() };
+                let var_hint = slot_opt
+                    .variable
+                    .as_deref()
+                    .or_else(|| kw_str("variable"))
+                    .or(top_variable);
+                let grp_hint = slot_opt
+                    .group
+                    .as_deref()
+                    .or_else(|| kw_str("group"))
+                    .or(top_group);
+                let sel = if slot_opt.sel.is_empty() {
+                    top_sel
+                } else {
+                    slot_opt.sel.as_slice()
+                };
                 let effective_cube_hint = if !meta.cube_data_variables.is_empty() {
                     Some(meta.cube_data_variables.as_slice())
                 } else {
@@ -340,7 +385,16 @@ async fn open_one_asset_for<S: CogBlockStore, B: ByteStore>(
             }
             #[cfg(not(feature = "zarr"))]
             {
-                let _ = (zarr_store, slot_opt, top_variable, top_group, top_sel, decode_times, require_pinned, cube_hint);
+                let _ = (
+                    zarr_store,
+                    slot_opt,
+                    top_variable,
+                    top_group,
+                    top_sel,
+                    decode_times,
+                    require_pinned,
+                    cube_hint,
+                );
                 Err(TilerError::NotImplemented(
                     "Zarr STAC assets require the `zarr` feature".into(),
                 ))
@@ -415,7 +469,8 @@ pub async fn open_stac_assets_with_store<S: CogBlockStore, B: ByteStore>(
         nodata,
     } = *opts;
     let names = select_stac_asset_names(item, requested_assets, expr_raw)?;
-    let cube_hint = (!item.cube_data_variables.is_empty()).then_some(item.cube_data_variables.as_slice());
+    let cube_hint =
+        (!item.cube_data_variables.is_empty()).then_some(item.cube_data_variables.as_slice());
     let default_slot = StacZarrSlotOpts::default();
     let mut metas = Vec::with_capacity(names.len());
     for (idx, name) in names.iter().enumerate() {
@@ -447,8 +502,14 @@ pub async fn open_stac_assets_with_store<S: CogBlockStore, B: ByteStore>(
         )
     }))
     .await?;
-    let rewritten_expr = expr_raw.map(|expr| rewrite_stac_expr(expr, &names)).transpose()?;
-    Ok((names, ResolvedAssets::from_vec(resolved_vec), rewritten_expr))
+    let rewritten_expr = expr_raw
+        .map(|expr| rewrite_stac_expr(expr, &names))
+        .transpose()?;
+    Ok((
+        names,
+        ResolvedAssets::from_vec(resolved_vec),
+        rewritten_expr,
+    ))
 }
 
 /// Concurrently open all selected COG/Zarr assets across `1..=4` epochs via `try_join_all`.
@@ -493,7 +554,8 @@ pub async fn open_multi_epoch_assets_with_store<S: CogBlockStore, B: ByteStore>(
                 sel.asset_name, sel.epoch_1based
             ))
         })?;
-        let cube_hint = (!item.cube_data_variables.is_empty()).then_some(item.cube_data_variables.as_slice());
+        let cube_hint =
+            (!item.cube_data_variables.is_empty()).then_some(item.cube_data_variables.as_slice());
         metas.push((
             meta,
             &sel.zarr_opts,
@@ -556,8 +618,12 @@ pub fn multi_epoch_slot_epochs<S: ByteStore>(
 
 /// Finalized multi-epoch expression assets, optional expanded slot bands, rewritten expression,
 /// and per-slot descriptions.
-pub type FinalizedMultiEpochExpr<S> =
-    (Vec<StacRasterAsset<S>>, Option<Vec<u16>>, Option<String>, Vec<String>);
+pub type FinalizedMultiEpochExpr<S> = (
+    Vec<StacRasterAsset<S>>,
+    Option<Vec<u16>>,
+    Option<String>,
+    Vec<String>,
+);
 
 /// Finalize slot expansion and exact `b1..bN` expression rewriting once all multi-epoch
 /// assets have been opened and their actual band counts are known.
@@ -582,7 +648,12 @@ pub fn finalize_multi_epoch_expr<S: ByteStore>(
             slot_bands.push(b);
         }
     }
-    Ok((expanded_assets, Some(slot_bands), bound.rewritten_expr, bound.slot_descriptions))
+    Ok((
+        expanded_assets,
+        Some(slot_bands),
+        bound.rewritten_expr,
+        bound.slot_descriptions,
+    ))
 }
 
 #[cfg(test)]

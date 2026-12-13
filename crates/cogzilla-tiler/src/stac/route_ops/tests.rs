@@ -90,7 +90,11 @@ fn clone_cog_with_index(
 ) -> Arc<OpenedCog> {
     let mut idx = (*base.index).clone();
     mutate(&mut idx);
-    Arc::new(OpenedCog::from_index(id, format!("{}_mut_{id}", base.uri), idx))
+    Arc::new(OpenedCog::from_index(
+        id,
+        format!("{}_mut_{id}", base.uri),
+        idx,
+    ))
 }
 
 fn rect_polygon(min_lon: f64, min_lat: f64, max_lon: f64, max_lat: f64) -> (PolygonMask, [f64; 4]) {
@@ -670,8 +674,18 @@ async fn check_stac_tile_bounds_native_multi_epoch_union_vs_intersection() {
 #[test]
 fn resolve_stac_header_assets_pgstac_override_single_and_multi_epoch() {
     let cache = BoundedStacCache::new(16);
-    let item1 = make_stac_item("item-1", Some([-10.0, 40.0, -9.0, 41.0]), None, &["red", "nir"]);
-    let item2 = make_stac_item("item-2", Some([-10.0, 40.0, -9.0, 41.0]), None, &["red", "nir"]);
+    let item1 = make_stac_item(
+        "item-1",
+        Some([-10.0, 40.0, -9.0, 41.0]),
+        None,
+        &["red", "nir"],
+    );
+    let item2 = make_stac_item(
+        "item-2",
+        Some([-10.0, 40.0, -9.0, 41.0]),
+        None,
+        &["red", "nir"],
+    );
 
     // 1. pgstac_item takes precedence over cache/urls.
     let pg_res = resolve_stac_header_assets(
@@ -687,16 +701,8 @@ fn resolve_stac_header_assets_pgstac_override_single_and_multi_epoch() {
     assert_eq!(pg_res, Some(vec!["red".to_string()]));
 
     // pgstac_item with empty assets and no expression returns None.
-    let pg_missing = resolve_stac_header_assets(
-        &cache,
-        Some(&item1),
-        &[],
-        &[],
-        &[],
-        &[],
-        &[],
-        None,
-    );
+    let pg_missing =
+        resolve_stac_header_assets(&cache, Some(&item1), &[], &[], &[], &[], &[], None);
     assert_eq!(pg_missing, None);
 
     // 2. Empty urls and no pgstac_item -> None.
@@ -772,16 +778,7 @@ fn resolve_stac_header_assets_pgstac_override_single_and_multi_epoch() {
     // Multi-epoch with invalid asset name -> None.
     let bad_specs = vec![AssetSpec::named("t1_missing")];
     assert_eq!(
-        resolve_stac_header_assets(
-            &cache,
-            None,
-            &[u1, u2],
-            &[],
-            &bad_specs,
-            &[],
-            &[],
-            None,
-        ),
+        resolve_stac_header_assets(&cache, None, &[u1, u2], &[], &bad_specs, &[], &[], None,),
         None
     );
 }
@@ -833,11 +830,15 @@ async fn finalize_multi_epoch_render_expr_rewriting_asset_as_band_and_clear_bidx
     let uri2 = "mem://fin_2band_b.tif";
     store.insert(
         uri1,
-        make_f32_cog(2, 8, 8, [-10.0, 40.0, -9.0, 41.0], 4326, |b, _, _| (b + 1) as f32),
+        make_f32_cog(2, 8, 8, [-10.0, 40.0, -9.0, 41.0], 4326, |b, _, _| {
+            (b + 1) as f32
+        }),
     );
     store.insert(
         uri2,
-        make_f32_cog(2, 8, 8, [-10.0, 40.0, -9.0, 41.0], 4326, |b, _, _| (b + 10) as f32),
+        make_f32_cog(2, 8, 8, [-10.0, 40.0, -9.0, 41.0], 4326, |b, _, _| {
+            (b + 10) as f32
+        }),
     );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let cog1 = ctx.open_cog(uri1).await.expect("open cog1");
@@ -860,17 +861,16 @@ async fn finalize_multi_epoch_render_expr_rewriting_asset_as_band_and_clear_bidx
         resolved: NativeResolvedAssets::AllCog(vec![Arc::clone(&cog1), Arc::clone(&cog2)]),
         plan: plan_expr,
     };
-    let exp_expr =
-        finalize_multi_epoch_render(raw_expr, Some(expr), false).expect("finalize expr");
-    assert!(exp_expr.clears_global_bidx(), "rewritten expression must clear global bidx");
+    let exp_expr = finalize_multi_epoch_render(raw_expr, Some(expr), false).expect("finalize expr");
+    assert!(
+        exp_expr.clears_global_bidx(),
+        "rewritten expression must clear global bidx"
+    );
     assert!(exp_expr.rewritten_expr.is_some());
     assert_eq!(exp_expr.assets.len(), 4);
     assert_eq!(exp_expr.slot_bands, Some(vec![1, 2, 1, 2]));
     assert_eq!(exp_expr.slot_epochs, vec![1, 1, 2, 2]);
-    assert_eq!(
-        exp_expr.slot_descriptions.as_ref().map(Vec::len),
-        Some(4)
-    );
+    assert_eq!(exp_expr.slot_descriptions.as_ref().map(Vec::len), Some(4));
 
     // Case B1: asset_as_band = true on multiband assets returns BadRequest.
     let specs = vec![AssetSpec::named("t1_rgb"), AssetSpec::named("t2_rgb")];
@@ -916,8 +916,7 @@ async fn finalize_multi_epoch_render_expr_rewriting_asset_as_band_and_clear_bidx
         resolved: NativeResolvedAssets::AllCog(vec![Arc::clone(&cog_1b), cog_1b]),
         plan: plan_aab,
     };
-    let exp_aab =
-        finalize_multi_epoch_render(raw_aab, None, true).expect("finalize asset_as_band");
+    let exp_aab = finalize_multi_epoch_render(raw_aab, None, true).expect("finalize asset_as_band");
     assert!(!exp_aab.clears_global_bidx());
     assert!(exp_aab.rewritten_expr.is_none());
     assert_eq!(exp_aab.assets.len(), 2);
@@ -948,7 +947,10 @@ async fn finalize_multi_epoch_render_expr_rewriting_asset_as_band_and_clear_bidx
     };
     let exp_bidx =
         finalize_multi_epoch_render(raw_bidx, None, false).expect("finalize explicit bidx");
-    assert!(exp_bidx.clears_global_bidx(), "explicit_bidx must clear global bidx");
+    assert!(
+        exp_bidx.clears_global_bidx(),
+        "explicit_bidx must clear global bidx"
+    );
     assert!(exp_bidx.rewritten_expr.is_none());
     assert_eq!(exp_bidx.selection_opts[0], (None, Some(vec![2])));
     assert_eq!(exp_bidx.selection_opts[1], (None, None));
@@ -997,8 +999,8 @@ fn assemble_asset_statistics_map_filters_and_skips_none() {
     let entry_opts = vec![
         (None, Some(vec![2])), // explicit entry_opt takes precedence over fallback
         (None, None),
-        (None, None),          // uses fallback_sel -> [1]
-        (None, None),          // fallback_sel returns None -> keeps all bands
+        (None, None), // uses fallback_sel -> [1]
+        (None, None), // fallback_sel returns None -> keeps all bands
     ];
     let fallback_bands: &[u16] = &[1];
     let out = assemble_asset_statistics_map(names, ordered, &entry_opts, |name| {
@@ -1012,7 +1014,10 @@ fn assemble_asset_statistics_map_filters_and_skips_none() {
     assert!(!obj.contains_key("skipped"));
     assert_eq!(obj["a"], json!({"b2": {"min": 2.0}}));
     assert_eq!(obj["b"], json!({"b1": {"min": 10.0}}));
-    assert_eq!(obj["c"], json!({"b1": {"min": 100.0}, "b2": {"min": 200.0}}));
+    assert_eq!(
+        obj["c"],
+        json!({"b1": {"min": 100.0}, "b2": {"min": 200.0}})
+    );
 }
 
 #[test]
@@ -1045,7 +1050,12 @@ fn mercator_bbox_to_wgs84_converts_and_normalizes() {
 #[test]
 fn build_stac_info_geojson_single_and_multi_epoch_fallbacks() {
     let custom_geom = json!({"type": "Point", "coordinates": [1.0, 2.0]});
-    let item_geom = make_stac_item("g", Some([0.0, 0.0, 1.0, 1.0]), Some(custom_geom.clone()), &[]);
+    let item_geom = make_stac_item(
+        "g",
+        Some([0.0, 0.0, 1.0, 1.0]),
+        Some(custom_geom.clone()),
+        &[],
+    );
     let item_bbox = make_stac_item("b", Some([10.0, 20.0, 30.0, 40.0]), None, &[]);
     let item_none = make_stac_item("n", None, None, &[]);
 
@@ -1146,8 +1156,8 @@ async fn stac_all_tms_zoom_entries_overrides_and_clamps() {
     let asset = NativeStacAsset::Cog(cog);
     let ortho = OrthoOptions::default();
 
-    let defaults = stac_all_tms_zoom_entries(&ctx, &asset, &ortho, None, None)
-        .expect("default zoom entries");
+    let defaults =
+        stac_all_tms_zoom_entries(&ctx, &asset, &ortho, None, None).expect("default zoom entries");
     assert_eq!(defaults.len(), cogzilla_tms::ALL_TMS.len());
     for (entry, tms) in defaults.iter().zip(cogzilla_tms::ALL_TMS.iter()) {
         assert_eq!(entry.0, tms.id);
@@ -1157,7 +1167,11 @@ async fn stac_all_tms_zoom_entries_overrides_and_clamps() {
     // Explicit minzoom > maxzoom clamps maxzoom to minzoom.
     let clamped = stac_all_tms_zoom_entries(&ctx, &asset, &ortho, Some(12), Some(5))
         .expect("clamped zoom entries");
-    assert!(clamped.iter().all(|&(_, zmin, zmax)| zmin == 12 && zmax == 12));
+    assert!(
+        clamped
+            .iter()
+            .all(|&(_, zmin, zmax)| zmin == 12 && zmax == 12)
+    );
 }
 
 #[cfg(feature = "mosaic")]

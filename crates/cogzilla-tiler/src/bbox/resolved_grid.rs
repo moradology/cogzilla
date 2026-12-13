@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use crate::PolygonMask;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_raster::DecodeMask;
 use cogzilla_tiff::PlanarConfig;
-use crate::PolygonMask;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -14,9 +14,9 @@ use crate::error::TilerError;
 use crate::plan::stack::BoundPlanes;
 
 use super::coord_map::BboxCoordMap;
-use crate::exact_f64::{decode_mask_for_ifd, fetch_blocks_for_mask_mode};
 use super::geom::{BboxGridGeomParams, build_bbox_grid_geom, select_ifd_for_bbox_with_affine};
 use super::grid::validate_multi_cog_grid;
+use crate::exact_f64::{decode_mask_for_ifd, fetch_blocks_for_mask_mode};
 
 #[derive(Debug)]
 pub struct ResolvedCogGrid {
@@ -54,7 +54,11 @@ impl ResolvedCogGrid {
         let so = if !apply_unscale {
             (1.0, 0.0)
         } else {
-            let so_idx = if self.bound_planes.single_cog { b0 } else { slot };
+            let so_idx = if self.bound_planes.single_cog {
+                b0
+            } else {
+                slot
+            };
             self.band_scale_offsets
                 .get(so_idx)
                 .copied()
@@ -112,14 +116,31 @@ pub(super) async fn resolve_grid_with_ortho<S: CogBlockStore>(
     req: &ResolveCogGridRequest<'_>,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<Option<ResolvedCogGrid>, TilerError> {
-    let ResolveCogGridRequest { bbox, dst_crs, w, h, poly_mask, resample, return_mask } = *req;
+    let ResolveCogGridRequest {
+        bbox,
+        dst_crs,
+        w,
+        h,
+        poly_mask,
+        resample,
+        return_mask,
+    } = *req;
     if cogs.is_empty() {
         return Ok(None);
     }
     let primary = &cogs[0];
     let rpc_ctx = crate::ortho::resolve_cog_rpc(primary, ortho)?;
-    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
-        select_ifd_for_bbox_with_affine(engine, primary, bbox, None, dst_crs, false, w, h, rpc_ctx.as_ref())?;
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) = select_ifd_for_bbox_with_affine(
+        engine,
+        primary,
+        bbox,
+        None,
+        dst_crs,
+        false,
+        w,
+        h,
+        rpc_ctx.as_ref(),
+    )?;
     if cogs.len() > 1 && validate_multi_cog_grid(cogs, ifd_idx).is_err() {
         return Ok(None);
     }
@@ -151,9 +172,16 @@ pub(super) async fn resolve_grid_with_ortho<S: CogBlockStore>(
     let ifd = &primary.index.ifds[ifd_idx];
     let bound_planes = BoundPlanes::bind(cogs, ifd_idx, src_bands_1based)?;
     let is_single_planar = bound_planes.is_single_planar;
-    let planar_bands: Vec<u16> = bound_planes.planar_bands.iter().map(|b| b.as_u16()).collect();
-    let multi_slot_bands: Vec<u16> =
-        bound_planes.slots.iter().map(|s| s.source_band.as_u16()).collect();
+    let planar_bands: Vec<u16> = bound_planes
+        .planar_bands
+        .iter()
+        .map(|b| b.as_u16())
+        .collect();
+    let multi_slot_bands: Vec<u16> = bound_planes
+        .slots
+        .iter()
+        .map(|s| s.source_band.as_u16())
+        .collect();
     let cog_tiles = fetch_bbox_cog_tiles(
         engine,
         cogs,
@@ -204,8 +232,11 @@ pub(super) async fn fetch_bbox_cog_tiles<S: CogBlockStore>(
     let grid_len = ((tx1 - tx0 + 1) * (ty1 - ty0 + 1)) as usize;
     let ifd = &cogs[0].index.ifds[ifd_idx];
     if cogs.len() == 1 {
-        let planned_blocks = grid_len
-            .saturating_mul(if is_single_planar { planar_bands.len().max(1) } else { 1 });
+        let planned_blocks = grid_len.saturating_mul(if is_single_planar {
+            planar_bands.len().max(1)
+        } else {
+            1
+        });
         if planned_blocks > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
             return Err(TilerError::BadRequest(format!(
                 "bbox request spans {planned_blocks} source blocks, exceeding limit ({})",
@@ -245,9 +276,11 @@ pub(super) async fn fetch_bbox_cog_tiles<S: CogBlockStore>(
         }
         per_cog_indices.push(indices);
     }
-    Ok(futures_util::future::try_join_all(cogs.iter().zip(per_cog_indices.iter()).map(
-        |(c, indices)| fetch_blocks_for_mask_mode(engine, c, ifd_idx, indices, return_mask),
-    ))
+    Ok(futures_util::future::try_join_all(
+        cogs.iter().zip(per_cog_indices.iter()).map(|(c, indices)| {
+            fetch_blocks_for_mask_mode(engine, c, ifd_idx, indices, return_mask)
+        }),
+    )
     .await?)
 }
 

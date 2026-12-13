@@ -17,11 +17,11 @@ mod points;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 mod remote;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_io::{PROJ_CDN_BASE, ProjGridStore};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use points::GeoidPlan;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use remote::RemoteGtg;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use cogzilla_io::{PROJ_CDN_BASE, ProjGridStore};
 
 fn bad(msg: impl std::fmt::Display) -> TilerError {
     TilerError::BadRequest(format!("GTG grid: {msg}"))
@@ -49,8 +49,13 @@ pub enum Blocks<'a> {
 impl Blocks<'_> {
     pub fn get(&self, off: u64, len: u64) -> Option<&[u8]> {
         match self {
-            Self::Whole(b) => b.get(usize::try_from(off).ok()?..usize::try_from(off.checked_add(len)?).ok()?),
-            Self::Fetched(m) => m.get(&off).map(|b| &b[..]).filter(|b| b.len() as u64 >= len),
+            Self::Whole(b) => {
+                b.get(usize::try_from(off).ok()?..usize::try_from(off.checked_add(len)?).ok()?)
+            }
+            Self::Fetched(m) => m
+                .get(&off)
+                .map(|b| &b[..])
+                .filter(|b| b.len() as u64 >= len),
         }
     }
 }
@@ -59,7 +64,12 @@ impl Blocks<'_> {
 #[derive(Clone, Copy, Debug)]
 enum Bands {
     /// Angular offsets: band indices and factors to east/north-positive degrees.
-    Angular { lat: usize, lon: usize, lat_k: f64, lon_k: f64 },
+    Angular {
+        lat: usize,
+        lon: usize,
+        lat_k: f64,
+        lon_k: f64,
+    },
     /// `easting_offset` / `northing_offset` in metres.
     Metres { east: usize, north: usize },
     /// `geoid_undulation` in metres.
@@ -83,7 +93,11 @@ impl Window {
     }
 
     fn cols(&self) -> usize {
-        if self.wraps() { self.w - self.x0 + self.x1 } else { self.x1 - self.x0 }
+        if self.wraps() {
+            self.w - self.x0 + self.x1
+        } else {
+            self.x1 - self.x0
+        }
     }
 
     /// Window column of grid column `gx`.
@@ -135,15 +149,33 @@ impl GtgHeader {
     /// Band metadata value of grid `g`, inheriting from the first grid when `g` has none.
     fn meta<'a>(&'a self, g: &'a GridIfd, b: usize, key: &str) -> Option<&'a str> {
         let find = |gi: &'a GridIfd| {
-            gi.index.band_metadata.get(b)?.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.trim())
+            gi.index
+                .band_metadata
+                .get(b)?
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.trim())
         };
         find(g).or_else(|| find(self.base()))
     }
 
     fn band(&self, g: &GridIfd, name: &str) -> Option<usize> {
-        let find = |gi: &GridIfd| gi.index.band_descriptions.iter().position(|d| d.trim().eq_ignore_ascii_case(name));
-        let own_named = g.index.band_descriptions.iter().any(|d| !d.trim().is_empty());
-        if own_named { find(g) } else { find(g).or_else(|| find(self.base())) }
+        let find = |gi: &GridIfd| {
+            gi.index
+                .band_descriptions
+                .iter()
+                .position(|d| d.trim().eq_ignore_ascii_case(name))
+        };
+        let own_named = g
+            .index
+            .band_descriptions
+            .iter()
+            .any(|d| !d.trim().is_empty());
+        if own_named {
+            find(g)
+        } else {
+            find(g).or_else(|| find(self.base()))
+        }
     }
 
     /// Band layout of grid `g`, checked against its own `SamplesPerPixel` (inherited band
@@ -157,7 +189,10 @@ impl GtgHeader {
             Bands::Geoid { band } => vec![band],
         };
         if used.iter().any(|&b| b >= n) {
-            return Err(bad(format!("a grid has {n} band(s) but its offsets are described on band {}", used.iter().max().map_or(0, |b| b + 1))));
+            return Err(bad(format!(
+                "a grid has {n} band(s) but its offsets are described on band {}",
+                used.iter().max().map_or(0, |b| b + 1)
+            )));
         }
         Ok(bands)
     }
@@ -166,45 +201,82 @@ impl GtgHeader {
         if want_geoid {
             return match self.band(g, "geoid_undulation") {
                 Some(band) => {
-                    match self.meta(g, band, "UNITTYPE").or_else(|| self.meta(g, band, "UNIT")).map(str::to_ascii_lowercase).as_deref() {
-                        None | Some("metre" | "metres" | "meter" | "meters" | "m") => Ok(Bands::Geoid { band }),
+                    match self
+                        .meta(g, band, "UNITTYPE")
+                        .or_else(|| self.meta(g, band, "UNIT"))
+                        .map(str::to_ascii_lowercase)
+                        .as_deref()
+                    {
+                        None | Some("metre" | "metres" | "meter" | "meters" | "m") => {
+                            Ok(Bands::Geoid { band })
+                        }
                         Some(other) => Err(bad(format!("unsupported undulation unit '{other}'"))),
                     }
                 }
                 None => Err(bad("no geoid_undulation band (not a vertical geoid grid)")),
             };
         }
-        if let (Some(east), Some(north)) = (self.band(g, "easting_offset"), self.band(g, "northing_offset")) {
+        if let (Some(east), Some(north)) = (
+            self.band(g, "easting_offset"),
+            self.band(g, "northing_offset"),
+        ) {
             for b in [east, north] {
-                match self.meta(g, b, "UNITTYPE").or_else(|| self.meta(g, b, "UNIT")).map(str::to_ascii_lowercase).as_deref() {
+                match self
+                    .meta(g, b, "UNITTYPE")
+                    .or_else(|| self.meta(g, b, "UNIT"))
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
                     None | Some("metre" | "metres" | "meter" | "meters" | "m") => {}
                     Some(other) => return Err(bad(format!("unsupported offset unit '{other}'"))),
                 }
             }
             return Ok(Bands::Metres { east, north });
         }
-        let (Some(lat), Some(lon)) = (self.band(g, "latitude_offset"), self.band(g, "longitude_offset")) else {
+        let (Some(lat), Some(lon)) = (
+            self.band(g, "latitude_offset"),
+            self.band(g, "longitude_offset"),
+        ) else {
             return Err(bad(
                 "no latitude_offset/longitude_offset or easting_offset/northing_offset bands (only horizontal offset grids are supported)",
             ));
         };
         let to_deg = |b: usize| -> Result<f64, TilerError> {
-            match self.meta(g, b, "UNITTYPE").or_else(|| self.meta(g, b, "UNIT")).map(str::to_ascii_lowercase).as_deref() {
+            match self
+                .meta(g, b, "UNITTYPE")
+                .or_else(|| self.meta(g, b, "UNIT"))
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
                 None | Some("arc-second" | "arc-seconds" | "arcsec") => Ok(1.0 / 3600.0),
                 Some("degree" | "degrees") => Ok(1.0),
                 Some("radian" | "radians") => Ok(1f64.to_degrees()),
                 Some(other) => Err(bad(format!("unsupported offset unit '{other}'"))),
             }
         };
-        let west = self.meta(g, lon, "positive_value").is_some_and(|v| v.eq_ignore_ascii_case("west"));
-        Ok(Bands::Angular { lat, lon, lat_k: to_deg(lat)?, lon_k: if west { -1.0 } else { 1.0 } * to_deg(lon)? })
+        let west = self
+            .meta(g, lon, "positive_value")
+            .is_some_and(|v| v.eq_ignore_ascii_case("west"));
+        Ok(Bands::Angular {
+            lat,
+            lon,
+            lat_k: to_deg(lat)?,
+            lon_k: if west { -1.0 } else { 1.0 } * to_deg(lon)?,
+        })
     }
 
     fn check_geometry(g: &GridIfd) -> Result<(), TilerError> {
         let ifd = &g.index.ifds[0];
         let t = ifd.pixel_to_crs;
-        if g.index.georef != cogzilla_tiff::Georef::Affine || t.b != 0.0 || t.d != 0.0 || t.a <= 0.0 || t.e >= 0.0 {
-            return Err(bad("needs a north-up ModelPixelScale/ModelTiepoint georeference"));
+        if g.index.georef != cogzilla_tiff::Georef::Affine
+            || t.b != 0.0
+            || t.d != 0.0
+            || t.a <= 0.0
+            || t.e >= 0.0
+        {
+            return Err(bad(
+                "needs a north-up ModelPixelScale/ModelTiepoint georeference",
+            ));
         }
         if g.index.geo_keys.model_type == Some(1) {
             return Err(bad("grid must be in a geographic CRS"));
@@ -221,7 +293,13 @@ impl GtgHeader {
         let ifd = &g.index.ifds[0];
         let (w, h) = (ifd.width as usize, ifd.height as usize);
         let Some([bw, bs, be, bn]) = bbox else {
-            return Some(Window { x0: 0, x1: w, y0: 0, y1: h, w });
+            return Some(Window {
+                x0: 0,
+                x1: w,
+                y0: 0,
+                y1: h,
+                w,
+            });
         };
         let t = ifd.pixel_to_crs;
         let rows = ((t.f - bn) / -t.e).floor() - 1.0..=((t.f - bs) / -t.e).ceil() + 1.0;
@@ -242,7 +320,10 @@ impl GtgHeader {
         if ranges.is_empty() {
             return None;
         }
-        let (tw, th) = (ifd.tile_width.max(1) as usize, ifd.tile_height.max(1) as usize);
+        let (tw, th) = (
+            ifd.tile_width.max(1) as usize,
+            ifd.tile_height.max(1) as usize,
+        );
         let align = |lo: f64, hi: f64, t: usize, n: usize| {
             let lo = (lo as usize / t) * t;
             let hi = ((hi as usize).div_ceil(t) * t).min(n);
@@ -258,7 +339,10 @@ impl GtgHeader {
         // A window across the seam of a 0..360 grid wraps from its last columns to its first.
         let periodic = (w as f64 * t.a - 360.0).abs() < 1e-6;
         let low = ranges.iter().find(|r| r.0 == 0.0).copied();
-        let high = ranges.iter().find(|r| r.1 == w as f64 && r.0 > 0.0).copied();
+        let high = ranges
+            .iter()
+            .find(|r| r.1 == w as f64 && r.0 > 0.0)
+            .copied();
         if periodic
             && let (Some(low), Some(high)) = (low, high)
             && low.1 < high.0
@@ -294,19 +378,31 @@ impl GtgHeader {
     /// Reject grids whose dataset-level `target_crs_epsg_code` / `target_crs_wkt` is not WGS84
     /// (or a WGS84-equivalent realisation); an absent target is accepted.
     fn check_target_crs(&self) -> Result<(), TilerError> {
-        let Some(xml) = self.base().gdal_metadata.as_deref() else { return Ok(()) };
+        let Some(xml) = self.base().gdal_metadata.as_deref() else {
+            return Ok(());
+        };
         if let Some(code) = dataset_item(xml, "target_crs_epsg_code") {
             return match code.trim().parse::<u32>() {
                 Ok(c) if Self::WGS84_TARGETS.contains(&c) => Ok(()),
-                _ => Err(bad(format!("unsupported target_crs_epsg_code '{}' (only WGS84 targets)", code.trim()))),
+                _ => Err(bad(format!(
+                    "unsupported target_crs_epsg_code '{}' (only WGS84 targets)",
+                    code.trim()
+                ))),
             };
         }
         if let Some(wkt) = dataset_item(xml, "target_crs_wkt") {
             let upper = wkt.to_ascii_uppercase();
-            let wgs84 = ["WGS 84", "WGS84", "WORLD GEODETIC SYSTEM 1984"].iter().any(|n| upper.contains(n))
-                || ["\"EPSG\",4326]", "\"EPSG\",4979]", "ID[\"EPSG\",4326", "ID[\"EPSG\",4979"]
-                    .iter()
-                    .any(|n| upper.replace(' ', "").contains(n));
+            let wgs84 = ["WGS 84", "WGS84", "WORLD GEODETIC SYSTEM 1984"]
+                .iter()
+                .any(|n| upper.contains(n))
+                || [
+                    "\"EPSG\",4326]",
+                    "\"EPSG\",4979]",
+                    "ID[\"EPSG\",4326",
+                    "ID[\"EPSG\",4979",
+                ]
+                .iter()
+                .any(|n| upper.replace(' ', "").contains(n));
             if !wgs84 {
                 return Err(bad("unsupported target_crs_wkt (only WGS84 targets)"));
             }
@@ -331,10 +427,16 @@ impl GtgHeader {
         let mut built = Vec::new();
         for g in &self.grids {
             Self::check_geometry(g)?;
-            let Some(win) = Self::window(g, bbox) else { continue };
+            let Some(win) = Self::window(g, bbox) else {
+                continue;
+            };
             let bands = self.bands(g, want_geoid)?;
             let planes = decode_window(blocks, g, win)?;
-            let nodata = g.index.nodata_f64.or(g.index.nodata.map(f64::from)).filter(|v| v.is_finite());
+            let nodata = g
+                .index
+                .nodata_f64
+                .or(g.index.nodata.map(f64::from))
+                .filter(|v| v.is_finite());
             let f32_samples = g.index.ifds[0].sample_type == SampleType::Float32;
             let scaled = |b: usize, plane: &[f64]| -> Vec<f64> {
                 let s = g.index.scales_f64.get(b).copied().unwrap_or(1.0);
@@ -342,13 +444,20 @@ impl GtgHeader {
                 plane
                     .iter()
                     .map(|&v| {
-                        let hole = nodata.is_some_and(|nd| v == nd || (f32_samples && (v as f32) == (nd as f32)));
+                        let hole = nodata.is_some_and(|nd| {
+                            v == nd || (f32_samples && (v as f32) == (nd as f32))
+                        });
                         if hole { f64::NAN } else { v * s + o }
                     })
                     .collect()
             };
-            let planes = planes.iter().enumerate().map(|(b, p)| scaled(b, p)).collect();
-            let grid = build(g, win, bands, planes).ok_or_else(|| bad("grid must be at least 2×2 with finite geometry"))?;
+            let planes = planes
+                .iter()
+                .enumerate()
+                .map(|(b, p)| scaled(b, p))
+                .collect();
+            let grid = build(g, win, bands, planes)
+                .ok_or_else(|| bad("grid must be at least 2×2 with finite geometry"))?;
             built.push(grid);
         }
         if built.is_empty() {
@@ -415,9 +524,20 @@ impl GtgHeader {
                 let (w, n, sx, sy, wd, ht, pip) = Self::geometry(g, win);
                 let lattice = GridLattice::new(w, n, sx, sy, wd, ht, pip).ok()?;
                 match bands {
-                    Bands::Angular { lat, lon, lat_k, lon_k } => {
-                        let dlat = std::mem::take(&mut planes[lat]).into_iter().map(|v| v * lat_k).collect();
-                        let dlon = std::mem::take(&mut planes[lon]).into_iter().map(|v| v * lon_k).collect();
+                    Bands::Angular {
+                        lat,
+                        lon,
+                        lat_k,
+                        lon_k,
+                    } => {
+                        let dlat = std::mem::take(&mut planes[lat])
+                            .into_iter()
+                            .map(|v| v * lat_k)
+                            .collect();
+                        let dlon = std::mem::take(&mut planes[lon])
+                            .into_iter()
+                            .map(|v| v * lon_k)
+                            .collect();
                         ShiftGrid::new(lattice, datum, dlon, dlat).ok()
                     }
                     Bands::Metres { east, north } => {
@@ -434,7 +554,11 @@ impl GtgHeader {
     }
 
     /// Geoid undulation grid (with subgrids) over `bbox`, or the whole file when `None`.
-    pub fn geoid(&self, bbox: Option<LonLatBox>, blocks: &Blocks<'_>) -> Result<Option<GeoidGrid>, TilerError> {
+    pub fn geoid(
+        &self,
+        bbox: Option<LonLatBox>,
+        blocks: &Blocks<'_>,
+    ) -> Result<Option<GeoidGrid>, TilerError> {
         // Order grids by cell size through a side table: GeoidGrid keeps its geometry private.
         self.assemble(
             bbox,
@@ -442,9 +566,13 @@ impl GtgHeader {
             true,
             |g, win, bands, mut planes| {
                 let (w, n, sx, sy, wd, ht, pip) = Self::geometry(g, win);
-                let Bands::Geoid { band } = bands else { return None };
+                let Bands::Geoid { band } = bands else {
+                    return None;
+                };
                 let lattice = GridLattice::new(w, n, sx, sy, wd, ht, pip).ok()?;
-                GeoidGrid::new(lattice, std::mem::take(&mut planes[band])).ok().map(|gg| (sx * sy, gg))
+                GeoidGrid::new(lattice, std::mem::take(&mut planes[band]))
+                    .ok()
+                    .map(|gg| (sx * sy, gg))
             },
             |(cell, _)| *cell,
             |(cell, root), subs| Ok((cell, root.with_subgrids(subs.into_iter().map(|(_, g)| g)))),
@@ -455,12 +583,24 @@ impl GtgHeader {
 
 /// Visit every block of `ifd` intersecting `win` as `(band0, offset, len)`.
 fn for_each_block(ifd: &IfdMeta, win: Window, mut f: impl FnMut(usize, u64, u64)) {
-    let (tw, th) = (ifd.tile_width.max(1) as usize, ifd.tile_height.max(1) as usize);
+    let (tw, th) = (
+        ifd.tile_width.max(1) as usize,
+        ifd.tile_height.max(1) as usize,
+    );
     let across = (ifd.tiles_across as usize).max(1);
     let per_plane = across * ifd.tiles_down as usize;
     let planar = ifd.planar_config == PlanarConfig::Planar;
-    for (k, (&off, &len)) in ifd.tile_offsets.iter().zip(ifd.tile_byte_counts.iter()).enumerate() {
-        let (band0, t) = if planar { (k / per_plane, k % per_plane) } else { (0, k % per_plane) };
+    for (k, (&off, &len)) in ifd
+        .tile_offsets
+        .iter()
+        .zip(ifd.tile_byte_counts.iter())
+        .enumerate()
+    {
+        let (band0, t) = if planar {
+            (k / per_plane, k % per_plane)
+        } else {
+            (0, k % per_plane)
+        };
         let (x0, y0) = ((t % across) * tw, (t / across) * th);
         if !win.touches(x0, y0, tw, th) || len == 0 {
             continue;
@@ -470,7 +610,11 @@ fn for_each_block(ifd: &IfdMeta, win: Window, mut f: impl FnMut(usize, u64, u64)
 }
 
 /// Decode the bands of grid `g` over `win` into row-major `f64` planes of the window size.
-fn decode_window(blocks: &Blocks<'_>, g: &GridIfd, win: Window) -> Result<Vec<Vec<f64>>, TilerError> {
+fn decode_window(
+    blocks: &Blocks<'_>,
+    g: &GridIfd,
+    win: Window,
+) -> Result<Vec<Vec<f64>>, TilerError> {
     let ifd = &g.index.ifds[0];
     let (w, h) = (ifd.width as usize, ifd.height as usize);
     let (ww, wh) = (win.cols(), win.y1 - win.y0);
@@ -480,30 +624,51 @@ fn decode_window(blocks: &Blocks<'_>, g: &GridIfd, win: Window) -> Result<Vec<Ve
     let per_plane = across * ifd.tiles_down as usize;
     let planar = ifd.planar_config == PlanarConfig::Planar;
     let mut planes = vec![vec![f64::NAN; ww * wh]; n_bands];
-    for (k, (&off, &len)) in ifd.tile_offsets.iter().zip(ifd.tile_byte_counts.iter()).enumerate() {
-        let (band0, t) = if planar { (k / per_plane, k % per_plane) } else { (0, k % per_plane) };
+    for (k, (&off, &len)) in ifd
+        .tile_offsets
+        .iter()
+        .zip(ifd.tile_byte_counts.iter())
+        .enumerate()
+    {
+        let (band0, t) = if planar {
+            (k / per_plane, k % per_plane)
+        } else {
+            (0, k % per_plane)
+        };
         let (x0, y0) = ((t % across) * tw, (t / across) * th);
         if !win.touches(x0, y0, tw, th) || y0 >= h || x0 >= w || len == 0 {
             continue;
         }
-        let rows = if ifd.is_stripped { (h - y0).min(th) } else { th };
-        let chunk = blocks.get(off, u64::from(len)).ok_or_else(|| bad("truncated file or missing block"))?;
-        let tile = cogzilla_codec::decode_tile_rows_exact(chunk, &ifd.layout, None, rows as u32).map_err(bad)?;
+        let rows = if ifd.is_stripped {
+            (h - y0).min(th)
+        } else {
+            th
+        };
+        let chunk = blocks
+            .get(off, u64::from(len))
+            .ok_or_else(|| bad("truncated file or missing block"))?;
+        let tile = cogzilla_codec::decode_tile_rows_exact(chunk, &ifd.layout, None, rows as u32)
+            .map_err(bad)?;
         for (bi, band) in tile.bands.iter().enumerate() {
-            let Some(plane) = planes.get_mut(band0 + bi) else { break };
-            let bw = band.width as usize;
-            let get: Box<dyn Fn(usize) -> f64> = match (band.data.as_f32_slice(), band.data.as_f64_slice()) {
-                (Some(s), _) => Box::new(move |i| f64::from(s[i])),
-                (_, Some(s)) => Box::new(move |i| s[i]),
-                _ => return Err(bad("unexpected decoded sample type")),
+            let Some(plane) = planes.get_mut(band0 + bi) else {
+                break;
             };
+            let bw = band.width as usize;
+            let get: Box<dyn Fn(usize) -> f64> =
+                match (band.data.as_f32_slice(), band.data.as_f64_slice()) {
+                    (Some(s), _) => Box::new(move |i| f64::from(s[i])),
+                    (_, Some(s)) => Box::new(move |i| s[i]),
+                    _ => return Err(bad("unexpected decoded sample type")),
+                };
             for r in 0..rows.min(h - y0).min(band.height as usize) {
                 let gy = y0 + r;
                 if gy < win.y0 || gy >= win.y1 {
                     continue;
                 }
                 for c in 0..bw.min(w - x0) {
-                    let Some(wx) = win.col_of(x0 + c) else { continue };
+                    let Some(wx) = win.col_of(x0 + c) else {
+                        continue;
+                    };
                     plane[(gy - win.y0) * ww + wx] = get(r * bw + c);
                 }
             }
@@ -519,15 +684,22 @@ fn decode_window(blocks: &Blocks<'_>, g: &GridIfd, win: Window) -> Result<Vec<Ve
 /// Angular offsets in arc-seconds (the default), degrees, or radians are normalised to
 /// east/north-positive degrees. `source_datum` overrides the datum recorded in the file (see
 /// [`GtgHeader::horizontal`]).
-pub fn load_gtg_horizontal_grid(bytes: &[u8], source_datum: Option<DatumCode>) -> Result<ShiftGrid, TilerError> {
+pub fn load_gtg_horizontal_grid(
+    bytes: &[u8],
+    source_datum: Option<DatumCode>,
+) -> Result<ShiftGrid, TilerError> {
     let header = GtgHeader::parse_whole(bytes)?;
-    header.horizontal(None, &Blocks::Whole(bytes), source_datum)?.ok_or_else(|| bad("no grids"))
+    header
+        .horizontal(None, &Blocks::Whole(bytes), source_datum)?
+        .ok_or_else(|| bad("no grids"))
 }
 
 /// Parse a whole in-memory vertical GTG file (`geoid_undulation`) into a [`GeoidGrid`].
 pub fn load_gtg_geoid_grid(bytes: &[u8]) -> Result<GeoidGrid, TilerError> {
     let header = GtgHeader::parse_whole(bytes)?;
-    header.geoid(None, &Blocks::Whole(bytes))?.ok_or_else(|| bad("no grids"))
+    header
+        .geoid(None, &Blocks::Whole(bytes))?
+        .ok_or_else(|| bad("no grids"))
 }
 
 /// Value of the default-domain, dataset-level (no `sample`) `GDAL_METADATA` item `name`.
@@ -549,7 +721,11 @@ fn dataset_item(xml: &str, name: &str) -> Option<String> {
         {
             let text = &body[..body.find("</Item>")?];
             return Some(
-                text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"),
+                text.replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&apos;", "'")
+                    .replace("&amp;", "&"),
             );
         }
         rest = body;
@@ -621,7 +797,8 @@ impl GridSources {
 const MAX_PREPARED: usize = if cfg!(test) { 8 } else { 1024 };
 /// Wait before refetching a grid window whose fetch failed.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-const PREPARE_RETRY: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 0 } else { 30 });
+const PREPARE_RETRY: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 30 });
 /// Fetches per preparation while the grid file keeps changing under them.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const PREPARE_ATTEMPTS: usize = 3;
@@ -644,10 +821,19 @@ enum FetchEnd {
 enum GridWindow {
     /// One fetch in flight; other opens wait on `tx` for its [`FetchEnd`].
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    Fetching { epoch: u64, tx: Arc<tokio::sync::watch::Sender<FetchEnd>> },
+    Fetching {
+        epoch: u64,
+        tx: Arc<tokio::sync::watch::Sender<FetchEnd>>,
+    },
     /// Fetched from grid `generation`; `None`: no coverage there.
-    #[cfg_attr(not(all(feature = "native-io", not(target_arch = "wasm32"))), allow(dead_code))]
-    Ready { generation: u64, grid: Option<Arc<ShiftGrid>> },
+    #[cfg_attr(
+        not(all(feature = "native-io", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    Ready {
+        generation: u64,
+        grid: Option<Arc<ShiftGrid>>,
+    },
     /// Last fetch failed; retried after [`PREPARE_RETRY`], never a final answer.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     Failed { at: std::time::Instant },
@@ -665,7 +851,10 @@ impl Prepared {
     /// The grid fetched for `cog_id` from `generation`, if any.
     fn ready(&self, cog_id: u64, generation: u64) -> Option<&Option<Arc<ShiftGrid>>> {
         match self.windows.get(&cog_id) {
-            Some(GridWindow::Ready { generation: g, grid }) if *g == generation => Some(grid),
+            Some(GridWindow::Ready {
+                generation: g,
+                grid,
+            }) if *g == generation => Some(grid),
             _ => None,
         }
     }
@@ -688,8 +877,12 @@ struct FetchGuard<'a> {
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl Drop for FetchGuard<'_> {
     fn drop(&mut self) {
-        let mut p = self.prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(p.windows.get(&self.cog_id), Some(GridWindow::Fetching { epoch, .. }) if *epoch == self.epoch) {
+        let mut p = self
+            .prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(p.windows.get(&self.cog_id), Some(GridWindow::Fetching { epoch, .. }) if *epoch == self.epoch)
+        {
             match self.outcome.take() {
                 Some(w) => p.windows.insert(self.cog_id, w),
                 None => p.windows.remove(&self.cog_id),
@@ -722,7 +915,10 @@ impl ShiftGridRegistry {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.grids.is_empty() && self.remote.is_empty() && !self.sources.network_enabled() && !self.sources.strict
+        self.grids.is_empty()
+            && self.remote.is_empty()
+            && !self.sources.network_enabled()
+            && !self.sources.strict
     }
 
     /// Grid sources in effect.
@@ -743,7 +939,13 @@ impl ShiftGridRegistry {
     /// Load each `(epsg, file)` entry, resolving relative files against `proj_data`. Entries
     /// that fail to read or parse are skipped and reported as messages.
     pub fn load(proj_data: Option<&Path>, entries: &[(u16, String)]) -> (Self, Vec<String>) {
-        Self::load_with(GridSources { proj_data: proj_data.map(Path::to_path_buf), ..GridSources::default() }, entries)
+        Self::load_with(
+            GridSources {
+                proj_data: proj_data.map(Path::to_path_buf),
+                ..GridSources::default()
+            },
+            entries,
+        )
     }
 
     /// [`Self::load`] with network and strictness settings. Explicit entries load from disk
@@ -751,9 +953,13 @@ impl ShiftGridRegistry {
     /// from `proj_data` when the file is there. Everything else is fetched lazily from the
     /// network store when one is configured, and never otherwise.
     pub fn load_with(sources: GridSources, entries: &[(u16, String)]) -> (Self, Vec<String>) {
-        let mut reg = Self { sources, ..Self::default() };
+        let mut reg = Self {
+            sources,
+            ..Self::default()
+        };
         let mut errors = Vec::new();
-        let mut wanted: Vec<(u16, String, bool)> = entries.iter().map(|(c, f)| (*c, f.clone(), true)).collect();
+        let mut wanted: Vec<(u16, String, bool)> =
+            entries.iter().map(|(c, f)| (*c, f.clone(), true)).collect();
         for code in [4267, 4277, 4149, 4283] {
             if !entries.iter().any(|(c, _)| *c == code)
                 && let Some(f) = default_grid_for(code)
@@ -772,7 +978,9 @@ impl ShiftGridRegistry {
                         });
                     match loaded {
                         Ok(grid) => reg.insert(epsg, Arc::new(grid)),
-                        Err(e) => errors.push(format!("EPSG:{epsg} grid '{}': {e}", path.display())),
+                        Err(e) => {
+                            errors.push(format!("EPSG:{epsg} grid '{}': {e}", path.display()))
+                        }
                     }
                 }
                 None if reg.sources.network_enabled() => {
@@ -804,12 +1012,22 @@ impl ShiftGridRegistry {
             .flatten()
             .copied()
             .find(|&c| has(c))
-            .or_else(|| codes.iter().flatten().filter_map(|&c| base_geographic(c)).find(|&c| has(c)))
+            .or_else(|| {
+                codes
+                    .iter()
+                    .flatten()
+                    .filter_map(|&c| base_geographic(c))
+                    .find(|&c| has(c))
+            })
     }
 
     /// The network grid file this dataset needs, when no local grid serves it.
     fn remote_code(&self, model: &CrsModel, gk: &GeoKeys) -> Option<u16> {
-        if !self.sources.network_enabled() || self.grid_code(model, gk, |c| self.grids.contains_key(&c)).is_some() {
+        if !self.sources.network_enabled()
+            || self
+                .grid_code(model, gk, |c| self.grids.contains_key(&c))
+                .is_some()
+        {
             return None;
         }
         self.grid_code(model, gk, |c| self.remote.contains_key(&c))
@@ -817,7 +1035,9 @@ impl ShiftGridRegistry {
 
     fn lock_prepared(&self) -> std::sync::MutexGuard<'_, Prepared> {
         // Every critical section leaves `Prepared` consistent, so a poisoned lock is still usable.
-        self.prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Fetch (over the network store) the grid window covering a dataset, once per dataset and
@@ -828,19 +1048,32 @@ impl ShiftGridRegistry {
         if cog.index.georef != cogzilla_tiff::Georef::Affine {
             return;
         }
-        let Ok(model) = CrsModel::from_geokeys(gk) else { return };
-        let Some(code) = self.remote_code(&model, gk) else { return };
-        let Some(network) = self.sources.network.as_ref() else { return };
+        let Ok(model) = CrsModel::from_geokeys(gk) else {
+            return;
+        };
+        let Some(code) = self.remote_code(&model, gk) else {
+            return;
+        };
+        let Some(network) = self.sources.network.as_ref() else {
+            return;
+        };
         let own_datum = own_datum_model(&model);
         let bbox = || dataset_lonlat_box(&cog.index, &own_datum, 0.25);
-        self.prepare_window(network, cog.id, &self.remote[&code], bbox).await;
+        self.prepare_window(network, cog.id, &self.remote[&code], bbox)
+            .await;
     }
 
     /// [`Self::prepare`] once the grid file is known; `bbox` (the window) is only computed by
     /// the open that fetches. Concurrent opens of one dataset share a single fetch, a waiter
     /// takes over when the fetching open is cancelled, and a [`Self::forget`] meanwhile sticks.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    async fn prepare_window(&self, network: &RemoteGtg, cog_id: u64, file: &str, bbox: impl Fn() -> Option<LonLatBox>) {
+    async fn prepare_window(
+        &self,
+        network: &RemoteGtg,
+        cog_id: u64,
+        file: &str,
+        bbox: impl Fn() -> Option<LonLatBox>,
+    ) {
         loop {
             let mut generation = network.generation();
             let lead = {
@@ -852,7 +1085,8 @@ impl ShiftGridRegistry {
                     _ => {
                         if p.windows.len() >= MAX_PREPARED && !p.windows.contains_key(&cog_id) {
                             // In-flight fetches keep their entries so their epochs still resolve.
-                            p.windows.retain(|_, w| matches!(w, GridWindow::Fetching { .. }));
+                            p.windows
+                                .retain(|_, w| matches!(w, GridWindow::Fetching { .. }));
                             if p.windows.len() >= MAX_PREPARED {
                                 return; // Every slot is mid-fetch; a later open retries.
                             }
@@ -860,7 +1094,13 @@ impl ShiftGridRegistry {
                         p.next_epoch += 1;
                         let epoch = p.next_epoch;
                         let tx = Arc::new(tokio::sync::watch::channel(FetchEnd::Pending).0);
-                        p.windows.insert(cog_id, GridWindow::Fetching { epoch, tx: Arc::clone(&tx) });
+                        p.windows.insert(
+                            cog_id,
+                            GridWindow::Fetching {
+                                epoch,
+                                tx: Arc::clone(&tx),
+                            },
+                        );
                         Ok((epoch, tx))
                     }
                 }
@@ -872,8 +1112,14 @@ impl ShiftGridRegistry {
                     _ => return,
                 },
             };
-            let mut guard =
-                FetchGuard { prepared: &self.prepared, cog_id, epoch, tx, outcome: None, end: FetchEnd::Cancelled };
+            let mut guard = FetchGuard {
+                prepared: &self.prepared,
+                cog_id,
+                epoch,
+                tx,
+                outcome: None,
+                end: FetchEnd::Cancelled,
+            };
             let Some(bbox) = bbox() else {
                 guard.end = FetchEnd::Done;
                 return;
@@ -885,8 +1131,13 @@ impl ShiftGridRegistry {
                 let after = network.generation();
                 if result.is_err() || after == generation || attempt == PREPARE_ATTEMPTS {
                     guard.outcome = Some(match result {
-                        Ok(g) => GridWindow::Ready { generation, grid: g.map(Arc::new) },
-                        Err(_) => GridWindow::Failed { at: std::time::Instant::now() },
+                        Ok(g) => GridWindow::Ready {
+                            generation,
+                            grid: g.map(Arc::new),
+                        },
+                        Err(_) => GridWindow::Failed {
+                            at: std::time::Instant::now(),
+                        },
                     });
                     break;
                 }
@@ -946,8 +1197,14 @@ impl ShiftGridRegistry {
         if self.is_empty() {
             return Ok(model);
         }
-        let local = self.grid_code(&model, gk, |c| self.grids.contains_key(&c)).and_then(|c| self.grids.get(&c).cloned());
-        let refuse = |reason: &str| CrsError::Unsupported { reason: format!("{reason} and COGZILLA_PROJ_STRICT_GRIDS=true forbids the Helmert fallback") };
+        let local = self
+            .grid_code(&model, gk, |c| self.grids.contains_key(&c))
+            .and_then(|c| self.grids.get(&c).cloned());
+        let refuse = |reason: &str| CrsError::Unsupported {
+            reason: format!(
+                "{reason} and COGZILLA_PROJ_STRICT_GRIDS=true forbids the Helmert fallback"
+            ),
+        };
         match local.or(fetched) {
             Some(g) if self.sources.strict => {
                 if let Some([w, s, e, n]) = footprint {
@@ -959,17 +1216,23 @@ impl ShiftGridRegistry {
                         })
                     });
                     if !covered {
-                        return Err(refuse("the datum shift grid does not cover the whole dataset"));
+                        return Err(refuse(
+                            "the datum shift grid does not cover the whole dataset",
+                        ));
                     }
                 }
                 model.with_shift_grid(g, GridFallback::Fail)
             }
             Some(g) => {
                 // Keep any Helmert shift as the fallback outside the grid.
-                let outside = model.helmert().map_or(GridFallback::Identity, |h| GridFallback::Helmert(*h));
+                let outside = model
+                    .helmert()
+                    .map_or(GridFallback::Identity, |h| GridFallback::Helmert(*h));
                 model.with_shift_grid(g, outside)
             }
-            None if self.sources.strict && matches!(model.datum_bridge(), DatumBridge::Helmert(_)) => {
+            None if self.sources.strict
+                && matches!(model.datum_bridge(), DatumBridge::Helmert(_)) =>
+            {
                 Err(refuse("no datum shift grid is available"))
             }
             None => Ok(model),
@@ -1004,11 +1267,20 @@ pub(crate) fn own_datum_model(model: &CrsModel) -> CrsModel {
 
 /// Lon/lat box (in the dataset's own datum, from `model`) of a dataset's footprint, widened by
 /// `margin` degrees.
-pub fn dataset_lonlat_box(index: &cogzilla_tiff::CogIndex, model: &CrsModel, margin: f64) -> Option<LonLatBox> {
+pub fn dataset_lonlat_box(
+    index: &cogzilla_tiff::CogIndex,
+    model: &CrsModel,
+    margin: f64,
+) -> Option<LonLatBox> {
     let ifd = index.ifds.first()?;
     let t = ifd.pixel_to_crs;
     let (w, h) = (f64::from(ifd.width), f64::from(ifd.height));
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut b = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
     for i in 0..=8 {
         for j in 0..=8 {
             let (px, py) = (w * f64::from(i) / 8.0, h * f64::from(j) / 8.0);
@@ -1019,7 +1291,8 @@ pub fn dataset_lonlat_box(index: &cogzilla_tiff::CogIndex, model: &CrsModel, mar
             }
         }
     }
-    b[0].is_finite().then_some([b[0] - margin, b[1] - margin, b[2] + margin, b[3] + margin])
+    b[0].is_finite()
+        .then_some([b[0] - margin, b[1] - margin, b[2] + margin, b[3] + margin])
 }
 
 #[cfg(test)]

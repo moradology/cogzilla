@@ -18,24 +18,42 @@ fn routes_that_offer_html() {
     ] {
         assert!(offers_html(path), "{path}");
     }
-    for path in ["/cog/tiles/WebMercatorQuad/1/2/3", "/cog/tiles/1/2/3.png", "/tiles", "/cog/info", "/cog/tiles/x.png"] {
+    for path in [
+        "/cog/tiles/WebMercatorQuad/1/2/3",
+        "/cog/tiles/1/2/3.png",
+        "/tiles",
+        "/cog/info",
+        "/cog/tiles/x.png",
+    ] {
         assert!(!offers_html(path), "{path}");
     }
     assert!(wants_html("url=a&f=html", None));
     assert!(wants_html("format=html", None));
-    assert!(!wants_html("url=a&f=json", Some("text/html,application/xhtml+xml,*/*;q=0.8")));
-    assert!(!wants_html("format=json", Some("text/html,application/xhtml+xml,*/*;q=0.8")));
+    assert!(!wants_html(
+        "url=a&f=json",
+        Some("text/html,application/xhtml+xml,*/*;q=0.8")
+    ));
+    assert!(!wants_html(
+        "format=json",
+        Some("text/html,application/xhtml+xml,*/*;q=0.8")
+    ));
     assert!(!wants_html("f=html&f=json", None));
     assert!(wants_html("f=json&f=html", None));
     assert!(wants_html("f=%68tml", None));
-    assert!(wants_html("", Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")));
+    assert!(wants_html(
+        "",
+        Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+    ));
     assert!(!wants_html("", Some("application/json")));
     assert!(!wants_html("", Some("*/*")));
     assert!(!wants_html("", Some("application/json, text/html;q=0.9")));
     assert!(!wants_html("", Some("application/*, text/html;q=0.5")));
     assert!(!wants_html("", Some("text/html;q=0.8, */*;q=0.9")));
     assert!(!wants_html("", Some("text/html;q=0, */*;q=0.8")));
-    assert!(wants_html("", Some("text/html;q=0.9, application/json;q=0.5")));
+    assert!(wants_html(
+        "",
+        Some("text/html;q=0.9, application/json;q=0.5")
+    ));
 }
 
 #[test]
@@ -47,12 +65,27 @@ fn colormap_accept_negotiation() {
     assert_eq!(negotiate_colormap_accept("image/jpeg"), Some("jpg"));
     assert_eq!(negotiate_colormap_accept("image/webp"), Some("webp"));
     assert_eq!(negotiate_colormap_accept("image/*"), Some("png"));
-    assert_eq!(negotiate_colormap_accept("image/png, */*;q=0.8"), Some("png"));
+    assert_eq!(
+        negotiate_colormap_accept("image/png, */*;q=0.8"),
+        Some("png")
+    );
     assert_eq!(negotiate_colormap_accept("image/png;q=0, */*"), None);
-    assert_eq!(negotiate_colormap_accept("image/png;q=0, image/*"), Some("jpg"));
-    assert_eq!(negotiate_colormap_accept("image/webp, image/png"), Some("webp"));
-    assert_eq!(negotiate_colormap_accept("image/png, text/html;q=0.5"), Some("png"));
-    assert_eq!(negotiate_colormap_accept("image/png;q=0.5, text/html;q=0.9"), None);
+    assert_eq!(
+        negotiate_colormap_accept("image/png;q=0, image/*"),
+        Some("jpg")
+    );
+    assert_eq!(
+        negotiate_colormap_accept("image/webp, image/png"),
+        Some("webp")
+    );
+    assert_eq!(
+        negotiate_colormap_accept("image/png, text/html;q=0.5"),
+        Some("png")
+    );
+    assert_eq!(
+        negotiate_colormap_accept("image/png;q=0.5, text/html;q=0.9"),
+        None
+    );
     // Browser page navigation prefers text/html over image/webp.
     assert_eq!(
         negotiate_colormap_accept(
@@ -87,6 +120,12 @@ fn a_page_of_a_document() {
     assert!(page.contains("<a href=\"../\">Home</a>"));
     assert!(page.contains("<a href=\"../cog\">Cog</a>"));
     // A templated link stays as it is.
-    assert_eq!(html_href("http://h/cog/tiles/WebMercatorQuad/{z}/{x}/{y}"), "http://h/cog/tiles/WebMercatorQuad/{z}/{x}/{y}");
-    assert_eq!(html_href("http://h/colorMaps/viridis"), "http://h/colorMaps/viridis?f=html");
+    assert_eq!(
+        html_href("http://h/cog/tiles/WebMercatorQuad/{z}/{x}/{y}"),
+        "http://h/cog/tiles/WebMercatorQuad/{z}/{x}/{y}"
+    );
+    assert_eq!(
+        html_href("http://h/colorMaps/viridis"),
+        "http://h/colorMaps/viridis?f=html"
+    );
 }

@@ -183,8 +183,14 @@ fn gpu_eligibility_guards_modes_scales_bands_scenes_formula_and_expr() {
         (ResampleMode::Cubic, GpuColormapMode::Cubic),
         (ResampleMode::Lanczos, GpuColormapMode::Lanczos3),
     ] {
-        assert_eq!(GpuEligibility::resample_widened(mode, &coords_1x), Ok(expected));
-        assert_eq!(GpuEligibility::resample_widened(mode, &coords_2x), Ok(expected));
+        assert_eq!(
+            GpuEligibility::resample_widened(mode, &coords_1x),
+            Ok(expected)
+        );
+        assert_eq!(
+            GpuEligibility::resample_widened(mode, &coords_2x),
+            Ok(expected)
+        );
     }
 
     // Fixed-tap shaders reject 2x widening for convolution modes while admitting Nearest.
@@ -203,7 +209,11 @@ fn gpu_eligibility_guards_modes_scales_bands_scenes_formula_and_expr() {
         GpuEligibility::resample_widened(ResampleMode::Nearest, &coords_5x),
         Ok(GpuColormapMode::Nearest)
     );
-    for mode in [ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::Lanczos] {
+    for mode in [
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::Lanczos,
+    ] {
         assert!(
             matches!(
                 GpuEligibility::resample_widened(mode, &coords_5x),
@@ -947,7 +957,10 @@ fn try_render_bbox_single_band_f32_matches_cpu_with_nodata_and_mask() {
             let off = (py * dst_w + px) * 4;
             let got = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
             if px == py {
-                assert!(got.is_nan(), "expected NaN at nodata ({px}, {py}), got {got}");
+                assert!(
+                    got.is_nan(),
+                    "expected NaN at nodata ({px}, {py}), got {got}"
+                );
             } else {
                 let expected = 10.0 + 2.0 * px as f32 + 5.0 * py as f32;
                 assert!(
@@ -1051,9 +1064,17 @@ fn try_render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
         for px in 0..16usize {
             let off = (py * 16 + px) * 4;
             if (px == 0 && py == 0) || (px == 15 && py == 15) {
-                assert_eq!(rgba[off + 3], 0, "nodata pixel ({px}, {py}) must have alpha 0");
+                assert_eq!(
+                    rgba[off + 3],
+                    0,
+                    "nodata pixel ({px}, {py}) must have alpha 0"
+                );
             } else {
-                assert_eq!(rgba[off + 3], 255, "valid pixel ({px}, {py}) must have alpha 255");
+                assert_eq!(
+                    rgba[off + 3],
+                    255,
+                    "valid pixel ({px}, {py}) must have alpha 255"
+                );
                 let ci = py * 16 + px;
                 for ch in 0..3 {
                     let diff = (i32::from(rgba[off + ch]) - i32::from(lut[ci][ch])).abs();
@@ -1081,7 +1102,10 @@ fn try_render_bbox_single_band_styled_rgba_and_stats_match_cpu() {
         )
         .and_then(GpuBboxResult::into_bytes)
         .expect("GPU styled PNG render should succeed");
-    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "expected valid PNG header");
+    assert!(
+        png.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "expected valid PNG header"
+    );
 
     // 3. Fused GPU Stats parity via try_render_bbox: values 1..=254 (254 valid pixels).
     let stats = gpu

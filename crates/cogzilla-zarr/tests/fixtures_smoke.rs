@@ -7,13 +7,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cogzilla_zarr::{
-    ArrayMeta, SampleType, Endianness, FsStore, OpenMode, ZarrHierarchy, ZarrStore,
-    ZarrVersion, decode_chunk_bytes, read_chunk_window, resolve_geo,
+    ArrayMeta, Endianness, FsStore, OpenMode, SampleType, ZarrHierarchy, ZarrStore, ZarrVersion,
+    decode_chunk_bytes, read_chunk_window, resolve_geo,
 };
 
 fn fixtures_dir() -> Option<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../benches/fixtures/zarr");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures/zarr");
     // Require a generated sentinel file rather than bare `dir.is_dir()` so an empty directory
     // never slips past the guard.
     if dir.join("v2_consolidated.zarr/.zmetadata").is_file() {
@@ -24,7 +23,9 @@ fn fixtures_dir() -> Option<PathBuf> {
         Some("true" | "1" | "TRUE")
     );
     let allow_missing = matches!(
-        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES").ok().as_deref(),
+        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES")
+            .ok()
+            .as_deref(),
         Some("true" | "1" | "TRUE")
     );
     if is_ci && !allow_missing {
@@ -97,17 +98,23 @@ fn zarr_fixtures_parse_with_array_meta() {
     }
 
     // v3 sharded vs unsharded
-    let sharded = ArrayMeta::from_v3(&fs::read(dir.join("v3_sharded.zarr/data/zarr.json")).unwrap())
-        .unwrap();
+    let sharded =
+        ArrayMeta::from_v3(&fs::read(dir.join("v3_sharded.zarr/data/zarr.json")).unwrap()).unwrap();
     assert!(sharded.codecs.iter().any(|c| c.name == "sharding_indexed"));
     let unsharded =
         ArrayMeta::from_v3(&fs::read(dir.join("v3_unsharded.zarr/data/zarr.json")).unwrap())
             .unwrap();
-    assert!(!unsharded.codecs.iter().any(|c| c.name == "sharding_indexed"));
+    assert!(
+        !unsharded
+            .codecs
+            .iter()
+            .any(|c| c.name == "sharding_indexed")
+    );
 
     // Big-endian v3 and v2
-    let be3 = ArrayMeta::from_v3(&fs::read(dir.join("big_endian_v3.zarr/f32_be/zarr.json")).unwrap())
-        .unwrap();
+    let be3 =
+        ArrayMeta::from_v3(&fs::read(dir.join("big_endian_v3.zarr/f32_be/zarr.json")).unwrap())
+            .unwrap();
     assert_eq!(be3.endianness, Endianness::Big);
     let be2 = ArrayMeta::from_v2(
         &fs::read(dir.join("big_endian_v2.zarr/f32_be/.zarray")).unwrap(),
@@ -197,11 +204,19 @@ async fn hierarchy_opens_generated_fixtures() {
         .unwrap();
     assert_eq!(ms.group(None).unwrap().subgroups(), vec!["0", "1"]);
     assert_eq!(
-        ms.group(Some("0")).unwrap().array("elevation").unwrap().shape,
+        ms.group(Some("0"))
+            .unwrap()
+            .array("elevation")
+            .unwrap()
+            .shape,
         vec![256, 256]
     );
     assert_eq!(
-        ms.group(Some("1")).unwrap().array("elevation").unwrap().shape,
+        ms.group(Some("1"))
+            .unwrap()
+            .array("elevation")
+            .unwrap()
+            .shape,
         vec![128, 128]
     );
 }
@@ -271,7 +286,10 @@ async fn codec_chain_decodes_v2_v3_and_big_endian_fixtures_identically() {
         let key = format!("f32_be/{}", meta.chunk_key(&[0, 0]));
         let raw = store.get(&key).await.unwrap().unwrap();
         let got = decode_chunk_bytes(meta, &raw, &key).unwrap();
-        assert_eq!(got, expected, "{store_name}/f32_be diverged from LE reference");
+        assert_eq!(
+            got, expected,
+            "{store_name}/f32_be diverged from LE reference"
+        );
     }
 }
 
@@ -450,17 +468,16 @@ async fn keystone_zarr_tile_is_byte_identical_to_geotiff_twin() {
     let tif_bytes = fs::read(dir.join("geotiff_twin.tif")).unwrap();
     let cog = cogzilla_tiff::parse_cog(&tif_bytes).unwrap();
     let ifd = &cog.ifds[0];
-    assert_eq!((ifd.width, ifd.height, ifd.tile_width, ifd.tile_height), (512, 512, 256, 256));
+    assert_eq!(
+        (ifd.width, ifd.height, ifd.tile_width, ifd.tile_height),
+        (512, 512, 256, 256)
+    );
     let mut tiff_decoded = Vec::with_capacity(4);
     for tidx in 0..4 {
         let off = ifd.tile_offsets[tidx] as usize;
         let len = ifd.tile_byte_counts[tidx] as usize;
-        let dt = cogzilla_codec::decode_tile(
-            &tif_bytes[off..off + len],
-            &ifd.layout,
-            cog.nodata,
-        )
-        .unwrap();
+        let dt = cogzilla_codec::decode_tile(&tif_bytes[off..off + len], &ifd.layout, cog.nodata)
+            .unwrap();
         tiff_decoded.push(dt);
     }
     let tiff_refs: Vec<Option<&cogzilla_codec::DecodedBand>> =
@@ -580,7 +597,11 @@ async fn v3_sharded_reads_identically_to_unsharded_via_ranged_reads() {
         .read_chunk_window(&mem)
         .await
         .unwrap();
-    assert_eq!(mem.get_count(), gets_before, "sharded reader must not issue whole-shard get()");
+    assert_eq!(
+        mem.get_count(),
+        gets_before,
+        "sharded reader must not issue whole-shard get()"
+    );
     assert_eq!(
         mem.range_count(),
         5,
@@ -621,7 +642,10 @@ async fn crs_and_geo_resolve_correctly_across_all_fixtures() {
     let cf_geo = resolve_geo(&cf_store, &cf_g, cf_g.array("band").unwrap())
         .await
         .unwrap();
-    assert!(matches!(cf_geo.crs.model.projection(), cogzilla_proj::Projection::TransverseMercator(_)));
+    assert!(matches!(
+        cf_geo.crs.model.projection(),
+        cogzilla_proj::Projection::TransverseMercator(_)
+    ));
     assert!((cf_geo.bounds[0] - 500_000.0).abs() < 1e-6);
     assert!((cf_geo.bounds[1] - 4_150_000.0).abs() < 1e-6);
     assert!((cf_geo.bounds[2] - 561_440.0).abs() < 1e-6);

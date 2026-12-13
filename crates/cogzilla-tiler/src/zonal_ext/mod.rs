@@ -12,16 +12,16 @@ pub mod stream;
 #[doc(hidden)]
 pub mod zones;
 
+#[cfg(feature = "zones")]
+pub use cogzilla_catalog::zones::SpatialFilter;
+pub use dataset::{compute_dataset_polygon_stats, compute_dataset_polygon_stats_with_mode};
+pub use native::burn_zones_to_geobox;
 #[cfg(feature = "mosaic")]
 pub use native::{MosaicFoldStatsParams, compute_native_exact_mosaic_fold_stats};
 pub use native::{
     MultiCogExprStatsParams, compute_native_exact_multi_cog_expr_stats,
     compute_native_exact_polygon_stats,
 };
-pub use dataset::{compute_dataset_polygon_stats, compute_dataset_polygon_stats_with_mode};
-pub use native::burn_zones_to_geobox;
-#[cfg(feature = "zones")]
-pub use cogzilla_catalog::zones::SpatialFilter;
 #[cfg(feature = "zones")]
 pub use stream::{
     ZoneStatsRecord, ZoneStreamOptions, collect_zone_stats, compute_dataset_zone_stats,

@@ -169,9 +169,8 @@ fn synth_rgba_satellite_opaque() -> Vec<u8> {
         for x in 0..W {
             let fx = f64::from(x) / 256.0;
             let fy = f64::from(y) / 256.0;
-            let base = 118.0
-                + 54.0 * (fx * 6.0 + fy * 4.0).sin()
-                + 28.0 * (fx * 15.0 - fy * 11.0).cos();
+            let base =
+                118.0 + 54.0 * (fx * 6.0 + fy * 4.0).sin() + 28.0 * (fx * 15.0 - fy * 11.0).cos();
             let grain = (((x.wrapping_mul(37) ^ y.wrapping_mul(91)) & 7) as f64) - 3.5;
             let r = (base * 0.92 + grain).round().clamp(0.0, 255.0) as u8;
             let g = (base * 1.04 + grain).round().clamp(0.0, 255.0) as u8;
@@ -191,7 +190,9 @@ fn synth_rgba_coastline_masked() -> Vec<u8> {
             if f64::from(x) < coast {
                 rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
             } else if f64::from(x) < coast + 6.0 {
-                let a = (((f64::from(x) - coast) / 6.0) * 255.0).round().clamp(1.0, 254.0) as u8;
+                let a = (((f64::from(x) - coast) / 6.0) * 255.0)
+                    .round()
+                    .clamp(1.0, 254.0) as u8;
                 rgba[idx + 3] = a;
             }
         }
@@ -210,9 +211,7 @@ fn main() {
     println!(
         "| Dataset (256x256) | Raw Bytes | JXL Bytes | JXL Med ms | DEFLATE (Pred 1 / Pred 2-3) | ZSTD (Pred 1 / Pred 2-3) | JXL vs Best DEFLATE | JXL vs Best ZSTD |"
     );
-    println!(
-        "|---|---:|---:|---:|---:|---:|---:|---:|"
-    );
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|");
 
     // 1. Uint16 1-band DEM
     {
@@ -220,14 +219,14 @@ fn main() {
         let f64_dem: Vec<f64> = u16_dem.iter().map(|&v| f64::from(v)).collect();
         let mut jxl_bytes = Vec::new();
         let (jxl_sz, jxl_med, _) = measure_ms(5, 35, || {
-            jxl_bytes =
-                encode_jxl_planes(
-                    JxlPlanes::U16(&[&u16_dem]),
-                    W,
-                    H,
-                    JxlBitDepth::Uint16,
-                    JxlEncodeOptions::lossless(),
-                ).unwrap();
+            jxl_bytes = encode_jxl_planes(
+                JxlPlanes::U16(&[&u16_dem]),
+                W,
+                H,
+                JxlBitDepth::Uint16,
+                JxlEncodeOptions::lossless(),
+            )
+            .unwrap();
             jxl_bytes.len()
         });
         let dec = decode_jxl_tile(&jxl_bytes, &jxl_layout(1, SampleType::Uint16), H, 1, None)
@@ -288,7 +287,8 @@ fn main() {
                 H,
                 JxlBitDepth::Uint16,
                 JxlEncodeOptions::lossless(),
-            ).unwrap();
+            )
+            .unwrap();
             jxl_bytes.len()
         });
         let dec = decode_jxl_tile(&jxl_bytes, &jxl_layout(4, SampleType::Uint16), H, 4, None)
@@ -341,20 +341,26 @@ fn main() {
     // 3. Float32 DEM (with NaN lake mask) & Float32 Coastal Bathy/Topo
     for (label, plane) in [
         ("`float32` 1m LiDAR DEM (+NaN)", synth_f32_dem_with_nan()),
-        ("`float32` Coastal Bathy/Topo", synth_f32_coastal_bathy_topo()),
-        ("`float32` Unquantized DEM (+NaN)", synth_f32_continuous_terrain()),
+        (
+            "`float32` Coastal Bathy/Topo",
+            synth_f32_coastal_bathy_topo(),
+        ),
+        (
+            "`float32` Unquantized DEM (+NaN)",
+            synth_f32_continuous_terrain(),
+        ),
     ] {
         let raw_le: Vec<u8> = plane.iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut jxl_bytes = Vec::new();
         let (jxl_sz, jxl_med, _) = measure_ms(3, 25, || {
-            jxl_bytes =
-                encode_jxl_planes(
-                    JxlPlanes::F32(&[&plane]),
-                    W,
-                    H,
-                    JxlBitDepth::Float32,
-                    JxlEncodeOptions::lossless(),
-                ).unwrap();
+            jxl_bytes = encode_jxl_planes(
+                JxlPlanes::F32(&[&plane]),
+                W,
+                H,
+                JxlBitDepth::Float32,
+                JxlEncodeOptions::lossless(),
+            )
+            .unwrap();
             jxl_bytes.len()
         });
         let dec = decode_jxl_tile(&jxl_bytes, &jxl_layout(1, SampleType::Float32), H, 1, None)
@@ -417,8 +423,16 @@ fn main() {
     println!("|---|---:|---:|---:|---:|---:|---:|");
 
     for (label, rgba, has_alpha) in [
-        ("Satellite RGB (opaque)", synth_rgba_satellite_opaque(), false),
-        ("Coastline RGBA (masked)", synth_rgba_coastline_masked(), true),
+        (
+            "Satellite RGB (opaque)",
+            synth_rgba_satellite_opaque(),
+            false,
+        ),
+        (
+            "Coastline RGBA (masked)",
+            synth_rgba_coastline_masked(),
+            true,
+        ),
     ] {
         let mut jxl_ll_bytes = bytes::Bytes::new();
         let (png_sz, png_ms, _) = measure_ms(3, 25, || {
@@ -428,13 +442,7 @@ fn main() {
             encode_rgba_output(256, 256, &rgba, OutputFormat::Webp { quality: None }, true).len()
         });
         let (jxl_ll_sz, jxl_ll_ms, _) = measure_ms(3, 25, || {
-            jxl_ll_bytes = encode_rgba_output(
-                256,
-                256,
-                &rgba,
-                OutputFormat::jxl(None, true),
-                true,
-            );
+            jxl_ll_bytes = encode_rgba_output(256, 256, &rgba, OutputFormat::jxl(None, true), true);
             jxl_ll_bytes.len()
         });
         // Verify bit-exact visual lossless decode via decode_jxl_tile.
@@ -494,14 +502,7 @@ fn main() {
             .len()
         });
         let (jxl_q75_sz, jxl_q75_ms, _) = measure_ms(3, 25, || {
-            encode_rgba_output(
-                256,
-                256,
-                &rgba,
-                OutputFormat::jxl(Some(75.0), false),
-                true,
-            )
-            .len()
+            encode_rgba_output(256, 256, &rgba, OutputFormat::jxl(Some(75.0), false), true).len()
         });
 
         println!(

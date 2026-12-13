@@ -161,8 +161,16 @@ fn proj_grid2d_rotated_utm_corner_sliver_preserves_every_valid_pixel() {
         matches!(plan, CoordPlan::Grid2D { .. }),
         "expected Grid2D at z=10, got {plan:?}"
     );
-    let (valid, invalid) =
-        verify_plan_against_exact_centers("rotated_utm_sliver", &crs, &c2p, 64, 64, tile, &plan, 0.15);
+    let (valid, invalid) = verify_plan_against_exact_centers(
+        "rotated_utm_sliver",
+        &crs,
+        &c2p,
+        64,
+        64,
+        tile,
+        &plan,
+        0.15,
+    );
     assert!(
         valid > 50 && invalid > 10_000,
         "rotated sliver must have both valid ({valid}) and invalid ({invalid}) regions"
@@ -200,8 +208,16 @@ fn proj_grid2d_single_valid_pixel_tile_vs_adjacent_near_miss() {
         matches!(plan, CoordPlan::Exact2D { .. }),
         "tiny 2x2 raster whose cell span exceeds Grid2D threshold should promote to Exact2D, got {plan:?}"
     );
-    let (valid, invalid) =
-        verify_plan_against_exact_centers("single_pixel_hit_exact2d", &crs, &c2p, 2, 2, tile, &plan, 0.10);
+    let (valid, invalid) = verify_plan_against_exact_centers(
+        "single_pixel_hit_exact2d",
+        &crs,
+        &c2p,
+        2,
+        2,
+        tile,
+        &plan,
+        0.10,
+    );
     assert_eq!(
         valid, 1,
         "expected exactly 1 unambiguous valid pixel, got {valid}"
@@ -262,7 +278,8 @@ fn proj_exact2d_polar_antimeridian_and_south_pole_partial_footprints() {
     let crs_s = CrsModel::from_epsg(3031).expect("EPSG:3031");
     let tile_s = TileCoord::new(2, 2, 3);
     let [smin_x, smin_y, smax_x, smax_y] = tile_bounds_3857(tile_s).to_array();
-    let (ssx, ssy) = cogzilla_proj::tiles::from_3857(&crs_s, 0.5 * (smin_x + smax_x), 0.5 * (smin_y + smax_y));
+    let (ssx, ssy) =
+        cogzilla_proj::tiles::from_3857(&crs_s, 0.5 * (smin_x + smax_x), 0.5 * (smin_y + smax_y));
     let px_ms = 20_000.0;
     let p2c_s = Affine2D {
         a: px_ms,

@@ -47,27 +47,90 @@ mod async_tests {
                 "multiscales": { "layout": [{ "asset": "0" }, { "asset": "1" }] }
             }))
             .group("0", json!({}))
-            .coord_f64("0/x", &[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5], json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}))
-            .coord_f64("0/y", &[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5], json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}))
-            .array_meta("0/temp", &[8, 8], &[8, 8], "<f4", &["y", "x"], json!(-9999.0), json!({"valid_min": -50.0, "valid_max": 60.0}))
+            .coord_f64(
+                "0/x",
+                &[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5],
+                json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}),
+            )
+            .coord_f64(
+                "0/y",
+                &[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5],
+                json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}),
+            )
+            .array_meta(
+                "0/temp",
+                &[8, 8],
+                &[8, 8],
+                "<f4",
+                &["y", "x"],
+                json!(-9999.0),
+                json!({"valid_min": -50.0, "valid_max": 60.0}),
+            )
             .group("1", json!({}))
-            .coord_f64("1/x", &[1.0, 3.0, 5.0, 7.0], json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}))
-            .coord_f64("1/y", &[7.0, 5.0, 3.0, 1.0], json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}))
-            .array_meta("1/temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!(-9999.0), json!({}));
+            .coord_f64(
+                "1/x",
+                &[1.0, 3.0, 5.0, 7.0],
+                json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}),
+            )
+            .coord_f64(
+                "1/y",
+                &[7.0, 5.0, 3.0, 1.0],
+                json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}),
+            )
+            .array_meta(
+                "1/temp",
+                &[4, 4],
+                &[4, 4],
+                "<f4",
+                &["y", "x"],
+                json!(-9999.0),
+                json!({}),
+            );
         insert_fixture(mem, base, b);
     }
 
     fn insert_3d_and_4d_store(mem: &MemoryByteStore, base: &str) {
-        let levels: Vec<u8> = [100_i64, 500, 850].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let levels: Vec<u8> = [100_i64, 500, 850]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
         let b = ZarrFixtureBuilder::v2()
             .consolidated(true)
             .group_attrs(json!({ "Conventions": "CF-1.8" }))
-            .coord_f64("time", &[0.0, 1.0, 2.0, 3.0], json!({"units": "days since 2024-01-01"}))
-            .array_meta("level", &[3], &[3], "<i8", &["level"], json!(null), json!({}))
+            .coord_f64(
+                "time",
+                &[0.0, 1.0, 2.0, 3.0],
+                json!({"units": "days since 2024-01-01"}),
+            )
+            .array_meta(
+                "level",
+                &[3],
+                &[3],
+                "<i8",
+                &["level"],
+                json!(null),
+                json!({}),
+            )
             .chunk("level", &[0], levels)
             .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
-            .array_meta("temp3d", &[4, 4, 4], &[4, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({"valid_min": 0.0, "valid_max": 100.0}))
-            .array_meta("temp4d", &[4, 3, 4, 4], &[4, 3, 4, 4], "<f4", &["time", "level", "y", "x"], json!(null), json!({}));
+            .array_meta(
+                "temp3d",
+                &[4, 4, 4],
+                &[4, 4, 4],
+                "<f4",
+                &["time", "y", "x"],
+                json!("NaN"),
+                json!({"valid_min": 0.0, "valid_max": 100.0}),
+            )
+            .array_meta(
+                "temp4d",
+                &[4, 3, 4, 4],
+                &[4, 3, 4, 4],
+                "<f4",
+                &["time", "level", "y", "x"],
+                json!(null),
+                json!({}),
+            );
         insert_fixture(mem, base, b);
     }
 
@@ -78,8 +141,9 @@ mod async_tests {
         insert_multiscale_store(&mem, base);
 
         let caches = Arc::new(ZarrCaches::new());
-        let (adapter, hierarchy, revision) =
-            open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
+        let (adapter, hierarchy, revision) = open_store_and_hierarchy_url(&mem, &caches, base)
+            .await
+            .expect("open");
 
         // Default multiscale resolves to finest level "0"; explicit group is preserved.
         assert_eq!(
@@ -106,7 +170,9 @@ mod async_tests {
         };
         assert!(format!("{fine_params:?}").contains("ZarrMultiscaleTileParams"));
         assert_eq!(
-            resolve_multiscale_group_for_tile(&fine_params).await.as_deref(),
+            resolve_multiscale_group_for_tile(&fine_params)
+                .await
+                .as_deref(),
             Some("0")
         );
 
@@ -115,7 +181,9 @@ mod async_tests {
             ..fine_params
         };
         assert_eq!(
-            resolve_multiscale_group_for_tile(&coarse_params).await.as_deref(),
+            resolve_multiscale_group_for_tile(&coarse_params)
+                .await
+                .as_deref(),
             Some("1")
         );
 
@@ -124,7 +192,9 @@ mod async_tests {
             ..fine_params
         };
         assert_eq!(
-            resolve_multiscale_group_for_tile(&explicit_params).await.as_deref(),
+            resolve_multiscale_group_for_tile(&explicit_params)
+                .await
+                .as_deref(),
             Some("1")
         );
     }
@@ -150,8 +220,9 @@ mod async_tests {
         insert_fixture(&mem, base, b);
 
         let caches = Arc::new(ZarrCaches::new());
-        let (adapter, hierarchy, revision) =
-            open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
+        let (adapter, hierarchy, revision) = open_store_and_hierarchy_url(&mem, &caches, base)
+            .await
+            .expect("open");
 
         // Default multiscale target selects root group "" and finest array "0".
         assert_eq!(
@@ -194,12 +265,16 @@ mod async_tests {
         insert_3d_and_4d_store(&mem, base);
 
         let caches = Arc::new(ZarrCaches::new());
-        let (adapter, hierarchy, revision) =
-            open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
+        let (adapter, hierarchy, revision) = open_store_and_hierarchy_url(&mem, &caches, base)
+            .await
+            .expect("open");
         let group = hierarchy.group(None).expect("root group");
 
         // Non-multiscale store returns None from resolve_default_multiscale_group.
-        assert_eq!(resolve_default_multiscale_group(&hierarchy, None, Some("temp3d")), None);
+        assert_eq!(
+            resolve_default_multiscale_group(&hierarchy, None, Some("temp3d")),
+            None
+        );
 
         let sel3d = select_variable(&hierarchy, None, Some("temp3d")).expect("temp3d");
         let geo3d = caches
@@ -217,7 +292,15 @@ mod async_tests {
 
         // 3D unpinned with show_times + decode_times.
         let (info, wgs84) = build_zarr_info_json(
-            &adapter, None, &sel3d, &group, &geo3d, &[], None, true, true,
+            &adapter,
+            None,
+            &sel3d,
+            &group,
+            &geo3d,
+            &[],
+            None,
+            true,
+            true,
         )
         .await
         .expect("info 3d");
@@ -235,7 +318,15 @@ mod async_tests {
 
         // show_times with decode_times = false returns raw numeric values.
         let (raw_info, _) = build_zarr_info_json(
-            &adapter, None, &sel3d, &group, &geo3d, &[], None, false, true,
+            &adapter,
+            None,
+            &sel3d,
+            &group,
+            &geo3d,
+            &[],
+            None,
+            false,
+            true,
         )
         .await
         .expect("info raw times");
@@ -262,14 +353,30 @@ mod async_tests {
 
         // Range syntax with valid temporal_op collapses count to 1; bogus op fails.
         let (info_op, _) = build_zarr_info_json(
-            &adapter, None, &sel3d, &group, &geo3d, &sel_range, Some("mean"), false, false,
+            &adapter,
+            None,
+            &sel3d,
+            &group,
+            &geo3d,
+            &sel_range,
+            Some("mean"),
+            false,
+            false,
         )
         .await
         .expect("info temporal_op");
         assert_eq!(info_op["count"], 1);
         assert!(
             build_zarr_info_json(
-                &adapter, None, &sel3d, &group, &geo3d, &[], Some("bogus_op"), false, false,
+                &adapter,
+                None,
+                &sel3d,
+                &group,
+                &geo3d,
+                &[],
+                Some("bogus_op"),
+                false,
+                false,
             )
             .await
             .is_err()
@@ -278,7 +385,15 @@ mod async_tests {
         // 4D variable: unpinned caps count at 1; fully pinned multiplies counts.
         let sel4d = select_variable(&hierarchy, None, Some("temp4d")).expect("temp4d");
         let (info4d_unpinned, _) = build_zarr_info_json(
-            &adapter, None, &sel4d, &group, &geo3d, &[], None, false, false,
+            &adapter,
+            None,
+            &sel4d,
+            &group,
+            &geo3d,
+            &[],
+            None,
+            false,
+            false,
         )
         .await
         .expect("info 4d unpinned");
@@ -292,7 +407,15 @@ mod async_tests {
             "level=500".to_string(),
         ];
         let (info4d_pinned, _) = build_zarr_info_json(
-            &adapter, None, &sel4d, &group, &geo3d, &sel4d_pinned, None, false, false,
+            &adapter,
+            None,
+            &sel4d,
+            &group,
+            &geo3d,
+            &sel4d_pinned,
+            None,
+            false,
+            false,
         )
         .await
         .expect("info 4d pinned");
@@ -306,14 +429,22 @@ mod async_tests {
         insert_3d_and_4d_store(&mem, base);
 
         let caches = Arc::new(ZarrCaches::new());
-        let (adapter, hierarchy, revision) =
-            open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
+        let (adapter, hierarchy, revision) = open_store_and_hierarchy_url(&mem, &caches, base)
+            .await
+            .expect("open");
         let group = hierarchy.group(None).expect("root group");
         let sel3d = select_variable(&hierarchy, None, Some("temp3d")).expect("temp3d");
 
         // Validate consolidated store.
         let val_json = build_zarr_validate_json(
-            &caches, Some(base), &revision, &adapter, &hierarchy, None, &sel3d, &group,
+            &caches,
+            Some(base),
+            &revision,
+            &adapter,
+            &hierarchy,
+            None,
+            &sel3d,
+            &group,
         )
         .await
         .expect("validate");
@@ -368,11 +499,35 @@ mod async_tests {
         // Unconsolidated v2 store with 2D lon/lat coordinates.
         let store = ZarrFixtureBuilder::v2()
             .consolidated(false)
-            .array_meta("lon", &[2, 2], &[2, 2], "<f8", &["y", "x"], json!(null), json!({"standard_name": "longitude"}))
+            .array_meta(
+                "lon",
+                &[2, 2],
+                &[2, 2],
+                "<f8",
+                &["y", "x"],
+                json!(null),
+                json!({"standard_name": "longitude"}),
+            )
             .chunk("lon", &[0, 0], f64_le(&[10.0, 11.0, 10.1, 11.1]))
-            .array_meta("lat", &[2, 2], &[2, 2], "<f8", &["y", "x"], json!(null), json!({"standard_name": "latitude"}))
+            .array_meta(
+                "lat",
+                &[2, 2],
+                &[2, 2],
+                "<f8",
+                &["y", "x"],
+                json!(null),
+                json!({"standard_name": "latitude"}),
+            )
             .chunk("lat", &[0, 0], f64_le(&[21.0, 21.0, 20.0, 20.0]))
-            .array_meta("sst", &[2, 2], &[2, 2], "<f4", &["y", "x"], json!("NaN"), json!({"coordinates": "lat lon"}))
+            .array_meta(
+                "sst",
+                &[2, 2],
+                &[2, 2],
+                "<f4",
+                &["y", "x"],
+                json!("NaN"),
+                json!({"coordinates": "lat lon"}),
+            )
             .build_memory();
 
         let caches = Arc::new(ZarrCaches::new());
@@ -409,9 +564,25 @@ mod async_tests {
     #[tokio::test]
     async fn masked_nan_and_out_of_range_time_coordinates_serialize_as_null() {
         let store = ZarrFixtureBuilder::v2()
-            .array_meta("x", &[2], &[2], "<f8", &["x"], json!(null), json!({"standard_name": "longitude"}))
+            .array_meta(
+                "x",
+                &[2],
+                &[2],
+                "<f8",
+                &["x"],
+                json!(null),
+                json!({"standard_name": "longitude"}),
+            )
             .chunk("x", &[0], f64_le(&[0.5, 1.5]))
-            .array_meta("y", &[2], &[2], "<f8", &["y"], json!(null), json!({"standard_name": "latitude"}))
+            .array_meta(
+                "y",
+                &[2],
+                &[2],
+                "<f8",
+                &["y"],
+                json!(null),
+                json!({"standard_name": "latitude"}),
+            )
             .chunk("y", &[0], f64_le(&[1.5, 0.5]))
             .array_meta(
                 "time",
@@ -422,7 +593,11 @@ mod async_tests {
                 json!(-999.0),
                 json!({"units": "seconds since 2000-01-01T00:00:01", "calendar": "standard"}),
             )
-            .chunk("time", &[0], f64_le(&[0.0, -999.0, f64::NAN, 2.0_f64.powi(63)]))
+            .chunk(
+                "time",
+                &[0],
+                f64_le(&[0.0, -999.0, f64::NAN, 2.0_f64.powi(63)]),
+            )
             .array_meta(
                 "temp",
                 &[4, 2, 2],
@@ -441,11 +616,10 @@ mod async_tests {
             .await
             .expect("geo");
 
-        let (info, _) = build_zarr_info_json(
-            &store, None, &sel, &group, &geo, &[], None, true, true,
-        )
-        .await
-        .expect("info json");
+        let (info, _) =
+            build_zarr_info_json(&store, None, &sel, &group, &geo, &[], None, true, true)
+                .await
+                .expect("info json");
         assert_eq!(
             info["times"],
             json!(["2000-01-01T00:00:01", null, null, null])

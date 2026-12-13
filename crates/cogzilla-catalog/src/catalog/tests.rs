@@ -9,7 +9,9 @@ fn spatial_index_prunes_100k_scenes_in_microseconds_and_preserves_priority() {
     let mut entries = Vec::with_capacity(100_003);
     let mut seed: u64 = 0x1234_5678_9abc_def0;
     let next_f64 = |s: &mut u64| -> f64 {
-        *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((*s >> 11) as f64) / ((1u64 << 53) as f64)
     };
     for i in 0..100_000usize {
@@ -59,7 +61,10 @@ fn spatial_index_prunes_100k_scenes_in_microseconds_and_preserves_priority() {
     assert!(total_hits >= 3_000);
     let avg_us = elapsed.as_secs_f64() * 1e6 / 1_000.0;
     eprintln!("InMemoryCatalog 100k-scene query avg: {avg_us:.3} µs");
-    assert!(avg_us < 50.0, "expected fast spatial query, got {avg_us:.2} µs");
+    assert!(
+        avg_us < 50.0,
+        "expected fast spatial query, got {avg_us:.2} µs"
+    );
 }
 
 #[test]
@@ -200,7 +205,9 @@ fn catalog_bounds_wgs84_returns_union_for_in_memory_and_mosaicjson() {
             priority: 2,
         },
     ]);
-    let b = cat.bounds_wgs84().expect("non-empty catalog must return bounds");
+    let b = cat
+        .bounds_wgs84()
+        .expect("non-empty catalog must return bounds");
     assert!((b[0] - (-122.5)).abs() < 1e-5);
     assert!((b[1] - 37.4).abs() < 1e-5);
     assert!((b[2] - (-122.0)).abs() < 1e-5);
@@ -217,7 +224,8 @@ fn catalog_bounds_wgs84_returns_union_for_in_memory_and_mosaicjson() {
 async fn datetime_range_and_in_memory_catalog_temporal_filtering() {
     // Closed/open intervals, timezone offsets, and leap-day boundaries
     let r_june = DatetimeRange::parse("2024-06-01/2024-06-30").unwrap();
-    let r_utc_equiv = DatetimeRange::parse("2024-06-01T00:00:00Z/2024-06-30T23:59:59.999999999Z").unwrap();
+    let r_utc_equiv =
+        DatetimeRange::parse("2024-06-01T00:00:00Z/2024-06-30T23:59:59.999999999Z").unwrap();
     assert_eq!(r_june.normalized_key(), r_utc_equiv.normalized_key());
 
     let t_tz = parse_iso_datetime_bounds_ns("2024-06-01T02:00:00+02:00").unwrap();
@@ -384,7 +392,10 @@ fn remote_mosaicjson_and_catalog_reject_local_file_targets() {
         .err()
         .expect("remote MosaicJSON pointing at file:// must fail");
     assert!(
-        matches!(err, crate::CatalogError::Io(cogzilla_io::IoError::Forbidden(_))),
+        matches!(
+            err,
+            crate::CatalogError::Io(cogzilla_io::IoError::Forbidden(_))
+        ),
         "{err:?}"
     );
     // Same MosaicJSON loaded from a local file is allowed.
@@ -403,7 +414,10 @@ fn remote_mosaicjson_and_catalog_reject_local_file_targets() {
         .err()
         .expect("remote MosaicJSON with local asset_prefix must fail");
     assert!(
-        matches!(err, crate::CatalogError::Io(cogzilla_io::IoError::Forbidden(_))),
+        matches!(
+            err,
+            crate::CatalogError::Io(cogzilla_io::IoError::Forbidden(_))
+        ),
         "{err:?}"
     );
 
@@ -420,7 +434,10 @@ fn remote_mosaicjson_and_catalog_reject_local_file_targets() {
         .err()
         .expect("remote STAC FeatureCollection pointing at file:// must fail");
     assert!(
-        matches!(err, crate::CatalogError::Io(cogzilla_io::IoError::Forbidden(_))),
+        matches!(
+            err,
+            crate::CatalogError::Io(cogzilla_io::IoError::Forbidden(_))
+        ),
         "{err:?}"
     );
     // Local catalog pointing at local file is allowed.
@@ -541,7 +558,10 @@ fn feature_collection_derives_bbox_from_all_geojson_geometry_types() {
         }]
     })
     .to_string();
-    assert_eq!(InMemoryCatalog::from_json_str(&fc_null_bbox).unwrap().len(), 1);
+    assert_eq!(
+        InMemoryCatalog::from_json_str(&fc_null_bbox).unwrap().len(),
+        1
+    );
 }
 
 #[test]
@@ -558,7 +578,9 @@ fn feature_collection_rejects_unusable_features_and_empty_catalogs() {
         }]
     })
     .to_string();
-    let err = InMemoryCatalog::from_json_str(&bad_bbox).unwrap_err().to_string();
+    let err = InMemoryCatalog::from_json_str(&bad_bbox)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("feature 0"), "missing index: {err}");
     assert!(err.contains("bad-bbox-scene"), "missing id: {err}");
 
@@ -581,13 +603,17 @@ fn feature_collection_rejects_unusable_features_and_empty_catalogs() {
         ]
     })
     .to_string();
-    let err = InMemoryCatalog::from_json_str(&empty_assets).unwrap_err().to_string();
+    let err = InMemoryCatalog::from_json_str(&empty_assets)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("feature 1"), "missing index: {err}");
     assert!(err.contains("empty-assets-1"), "missing id: {err}");
 
     // 3. Bare string in features -> error naming index.
     let bare_str = r#"{"type":"FeatureCollection","features":["not-a-feature"]}"#;
-    let err = InMemoryCatalog::from_json_str(bare_str).unwrap_err().to_string();
+    let err = InMemoryCatalog::from_json_str(bare_str)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("feature 0"), "missing index: {err}");
 
     // 4. Missing both bbox and geometry -> error naming index and id.
@@ -600,7 +626,9 @@ fn feature_collection_rejects_unusable_features_and_empty_catalogs() {
         }]
     })
     .to_string();
-    let err = InMemoryCatalog::from_json_str(&no_spatial).unwrap_err().to_string();
+    let err = InMemoryCatalog::from_json_str(&no_spatial)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("feature 0"), "missing index: {err}");
     assert!(err.contains("no-geom"), "missing id: {err}");
 
@@ -610,7 +638,9 @@ fn feature_collection_rejects_unusable_features_and_empty_catalogs() {
         .to_string();
     assert!(err.contains("no scenes"), "unexpected error: {err}");
 
-    let err = InMemoryCatalog::from_json_str("[]").unwrap_err().to_string();
+    let err = InMemoryCatalog::from_json_str("[]")
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("no scenes"), "unexpected error: {err}");
 }
 
@@ -633,7 +663,9 @@ fn feature_collection_asset_selection_prefers_rasters_and_rejects_thumbnail_only
         }]
     })
     .to_string();
-    let err = InMemoryCatalog::from_json_str(&thumb_only).unwrap_err().to_string();
+    let err = InMemoryCatalog::from_json_str(&thumb_only)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("feature 0"), "missing index: {err}");
     assert!(err.contains("thumb-only-scene"), "missing id: {err}");
 
@@ -708,7 +740,13 @@ fn mosaicjson_quadkey_roundtrip_zoom_bounds_and_validation() {
     // Quadkey encode/decode roundtrip across zoom levels.
     assert_eq!(tile_to_quadkey(0, 0, 0), "");
     assert_eq!(quadkey_to_tile(""), Some((0, 0)));
-    for (z, x, y) in [(1, 1, 0), (1, 0, 1), (4, 9, 6), (12, 655, 1583), (16, 12345, 54321)] {
+    for (z, x, y) in [
+        (1, 1, 0),
+        (1, 0, 1),
+        (4, 9, 6),
+        (12, 655, 1583),
+        (16, 12345, 54321),
+    ] {
         let qk = tile_to_quadkey(z, x, y);
         assert_eq!(qk.len(), z as usize);
         assert_eq!(quadkey_to_tile(&qk), Some((x, y)), "z={z} x={x} y={y}");
@@ -753,7 +791,10 @@ fn mosaicjson_quadkey_roundtrip_zoom_bounds_and_validation() {
         r#"not-json"#,
     ] {
         assert!(
-            matches!(MosaicJsonCatalog::from_json_str(bad), Err(crate::CatalogError::InvalidJson(_))),
+            matches!(
+                MosaicJsonCatalog::from_json_str(bad),
+                Err(crate::CatalogError::InvalidJson(_))
+            ),
             "expected InvalidJson for: {bad}"
         );
     }
@@ -813,7 +854,10 @@ fn mosaicjson_asset_prefix_multi_tile_dedup_and_deterministic_order() {
     assert!(mj.query_bbox_3857(100.0, 0.0, 50.0, 100.0).is_empty());
     assert!(mj.query_bbox_3857(0.0, 100.0, 100.0, 50.0).is_empty());
     assert!(mj.query_bbox_3857(f64::NAN, 0.0, 10.0, 10.0).is_empty());
-    assert!(mj.query_bbox_3857(f64::NEG_INFINITY, 0.0, 10.0, 10.0).is_empty());
+    assert!(
+        mj.query_bbox_3857(f64::NEG_INFINITY, 0.0, 10.0, 10.0)
+            .is_empty()
+    );
 
     // Very zoomed-out span (> 4096 tiles at quadkey_zoom=10) iterates indexed quadkeys
     // in deterministic lexicographic order, filtering out-of-bbox quadkeys and deduplicating.
@@ -894,7 +938,8 @@ fn mosaicjson_asset_prefix_joining_quadkey_zoom_inference_and_null_bounds() {
             }"#,
     )
     .unwrap();
-    let hits = mj_no_slash.query_bbox_3857(-ORIGIN_SHIFT, -ORIGIN_SHIFT, ORIGIN_SHIFT, ORIGIN_SHIFT);
+    let hits =
+        mj_no_slash.query_bbox_3857(-ORIGIN_SHIFT, -ORIGIN_SHIFT, ORIGIN_SHIFT, ORIGIN_SHIFT);
     assert_eq!(
         hits,
         vec![
@@ -942,7 +987,10 @@ fn mosaicjson_asset_prefix_joining_quadkey_zoom_inference_and_null_bounds() {
         r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":5,"bounds":[-10.0,20.0,30.0,40.0],"tiles":{}}"#,
     )
     .unwrap();
-    assert_eq!(explicit_bounds.bounds_wgs84(), Some([-10.0, 20.0, 30.0, 40.0]));
+    assert_eq!(
+        explicit_bounds.bounds_wgs84(),
+        Some([-10.0, 20.0, 30.0, 40.0])
+    );
 }
 
 #[test]
@@ -999,7 +1047,11 @@ fn in_memory_catalog_tiers_priority_ties_and_json_array_format() {
     // /c.tif derives nanosecond timestamp priority (> 15), then /b.tif (15), then /a.tif (5).
     assert_eq!(
         arr_hits,
-        vec!["/c.tif".to_string(), "/b.tif".to_string(), "/a.tif".to_string()]
+        vec![
+            "/c.tif".to_string(),
+            "/b.tif".to_string(),
+            "/a.tif".to_string()
+        ]
     );
 
     // Malformed array entries and unknown top-level objects are rejected.
@@ -1010,7 +1062,10 @@ fn in_memory_catalog_tiers_priority_ties_and_json_array_format() {
         r#"{"unexpected": true}"#,
     ] {
         assert!(
-            matches!(InMemoryCatalog::from_json_str(bad), Err(crate::CatalogError::InvalidJson(_))),
+            matches!(
+                InMemoryCatalog::from_json_str(bad),
+                Err(crate::CatalogError::InvalidJson(_))
+            ),
             "expected InvalidJson for: {bad}"
         );
     }
@@ -1030,12 +1085,18 @@ fn catalog_scene_asset_selection_and_resolve_hrefs() {
         assets,
     };
     assert_eq!(scene.primary_href(), Some("s3://b/vis.tif"));
-    assert_eq!(scene.resolve_hrefs(&[], false), Some(vec!["s3://b/vis.tif".into()]));
+    assert_eq!(
+        scene.resolve_hrefs(&[], false),
+        Some(vec!["s3://b/vis.tif".into()])
+    );
     assert_eq!(
         scene.resolve_hrefs(&["B08".into(), "B04".into()], false),
         Some(vec!["s3://b/nir.tif".into(), "s3://b/red.tif".into()])
     );
-    assert_eq!(scene.resolve_hrefs(&["B04".into(), "missing".into()], false), None);
+    assert_eq!(
+        scene.resolve_hrefs(&["B04".into(), "missing".into()], false),
+        None
+    );
 
     // Single-URI scene respects allow_flat_fallback.
     let flat = CatalogScene::from_single_uri("s3://b/single.tif".into());
@@ -1096,8 +1157,16 @@ fn wgs84_bbox_to_3857_antimeridian_shifted_and_polar_bounds() {
 #[tokio::test]
 async fn query_scenes_applies_scan_limit() {
     let mem = InMemoryCatalog::new(vec![
-        SceneEntry { uri: "/low.tif".into(), bbox_3857: [-100.0, -100.0, 100.0, 100.0], priority: 1 },
-        SceneEntry { uri: "/high.tif".into(), bbox_3857: [-100.0, -100.0, 100.0, 100.0], priority: 2 },
+        SceneEntry {
+            uri: "/low.tif".into(),
+            bbox_3857: [-100.0, -100.0, 100.0, 100.0],
+            priority: 1,
+        },
+        SceneEntry {
+            uri: "/high.tif".into(),
+            bbox_3857: [-100.0, -100.0, 100.0, 100.0],
+            priority: 2,
+        },
     ]);
     let q = CatalogQuery {
         bbox_3857: [-50.0, -50.0, 50.0, 50.0],

@@ -81,22 +81,27 @@ fn make_multiband_f32_cog(
         .bounds(bbox)
         .epsg(epsg)
         .extra_samples(extra_samples)
-        .build_raw(band_constants.len() as u16, GeoTiffSample::F32, layout, |buf| match layout {
-            GeoTiffLayout::Chunky => {
-                for _ in 0..(w * h) {
-                    for &v in band_constants {
-                        buf.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-            }
-            GeoTiffLayout::Planar => {
-                for &v in band_constants {
+        .build_raw(
+            band_constants.len() as u16,
+            GeoTiffSample::F32,
+            layout,
+            |buf| match layout {
+                GeoTiffLayout::Chunky => {
                     for _ in 0..(w * h) {
-                        buf.extend_from_slice(&v.to_le_bytes());
+                        for &v in band_constants {
+                            buf.extend_from_slice(&v.to_le_bytes());
+                        }
                     }
                 }
-            }
-        })
+                GeoTiffLayout::Planar => {
+                    for &v in band_constants {
+                        for _ in 0..(w * h) {
+                            buf.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
+            },
+        )
 }
 
 fn with_scales_offsets(cog: &OpenedCog, scales: Vec<f32>, offsets: Vec<f32>) -> Arc<OpenedCog> {
@@ -108,7 +113,12 @@ fn with_scales_offsets(cog: &OpenedCog, scales: Vec<f32>, offsets: Vec<f32>) -> 
     Arc::new(OpenedCog::from_index(cog.id, cog.uri.clone(), idx))
 }
 
-fn base_req<'a>(bbox: [f64; 4], dst_crs: &'a CrsModel, w: usize, h: usize) -> ResolveCogGridRequest<'a> {
+fn base_req<'a>(
+    bbox: [f64; 4],
+    dst_crs: &'a CrsModel,
+    w: usize,
+    h: usize,
+) -> ResolveCogGridRequest<'a> {
     ResolveCogGridRequest {
         bbox,
         dst_crs,
@@ -355,15 +365,8 @@ async fn resolve_empty_cogs_returns_none() {
 
 #[tokio::test]
 async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
-    let bytes = make_tiled_single_band_cog(
-        64,
-        64,
-        [0.0, 0.0, 64.0, 64.0],
-        4326,
-        Some(16),
-        true,
-        100.0,
-    );
+    let bytes =
+        make_tiled_single_band_cog(64, 64, [0.0, 0.0, 64.0, 64.0], 4326, Some(16), true, 100.0);
     let store = MemoryByteStore::new();
     store.insert("mem://ov64.tif", bytes);
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
@@ -396,11 +399,10 @@ async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
 
     // 2. Sub-bbox inside a single corner tile -> shrinks (tx0, ty0, grid_w, grid_h)
     let sub_req = base_req([2.0, 50.0, 12.0, 62.0], wgs84_ref(), 10, 12);
-    let sub_grid =
-        resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &sub_req)
-            .await
-            .expect("sub bbox resolve")
-            .expect("Some(sub_grid)");
+    let sub_grid = resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &sub_req)
+        .await
+        .expect("sub bbox resolve")
+        .expect("Some(sub_grid)");
     assert_eq!(sub_grid.ifd_idx, 0);
     assert_eq!((sub_grid.tx0, sub_grid.ty0), (0, 0));
     assert_eq!((sub_grid.grid_w, sub_grid.grid_h), (1, 1));
@@ -416,21 +418,19 @@ async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
         resample: ResampleMode::Bilinear,
         return_mask: false,
     };
-    let ov_grid =
-        resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &coarse_req)
-            .await
-            .expect("coarse resolve")
-            .expect("Some(ov_grid)");
+    let ov_grid = resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &coarse_req)
+        .await
+        .expect("coarse resolve")
+        .expect("Some(ov_grid)");
     assert!(ov_grid.ifd_idx > 0, "expected overview IFD");
     assert!(ov_grid.ifd_width < 64 && ov_grid.ifd_height < 64);
 
     // 4. Non-square aspect ratio (wide and tall)
     let wide_req = base_req([0.0, 0.0, 64.0, 64.0], wgs84_ref(), 64, 16);
-    let wide_grid =
-        resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &wide_req)
-            .await
-            .expect("wide resolve")
-            .expect("Some(wide_grid)");
+    let wide_grid = resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &wide_req)
+        .await
+        .expect("wide resolve")
+        .expect("Some(wide_grid)");
     match &wide_grid.coord_map {
         BboxCoordMap::Separable { u_cols, v_rows } => {
             assert_eq!((u_cols.len(), v_rows.len()), (64, 16));
@@ -439,11 +439,10 @@ async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
     }
 
     let tall_req = base_req([0.0, 0.0, 64.0, 64.0], wgs84_ref(), 16, 64);
-    let tall_grid =
-        resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &tall_req)
-            .await
-            .expect("tall resolve")
-            .expect("Some(tall_grid)");
+    let tall_grid = resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[1], &tall_req)
+        .await
+        .expect("tall resolve")
+        .expect("Some(tall_grid)");
     match &tall_grid.coord_map {
         BboxCoordMap::Separable { u_cols, v_rows } => {
             assert_eq!((u_cols.len(), v_rows.len()), (16, 64));
@@ -455,15 +454,8 @@ async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
 #[cfg(feature = "zonal")]
 #[tokio::test]
 async fn resolve_reprojected_crs_and_polygon_mask() {
-    let bytes = make_tiled_single_band_cog(
-        64,
-        64,
-        [0.0, 0.0, 64.0, 64.0],
-        4326,
-        Some(16),
-        false,
-        5.0,
-    );
+    let bytes =
+        make_tiled_single_band_cog(64, 64, [0.0, 0.0, 64.0, 64.0], 4326, Some(16), false, 5.0);
     let store = MemoryByteStore::new();
     store.insert("mem://reproj.tif", bytes);
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
@@ -486,7 +478,10 @@ async fn resolve_reprojected_crs_and_polygon_mask() {
         .expect("3857 resolve")
         .expect("Some(g3857)");
     assert!(g3857.grid_w >= 1 && g3857.grid_h >= 1);
-    assert_eq!(g3857.cog_tiles[0].len(), (g3857.grid_w * g3857.grid_h) as usize);
+    assert_eq!(
+        g3857.cog_tiles[0].len(),
+        (g3857.grid_w * g3857.grid_h) as usize
+    );
 
     // 2. Non-separable projected CRS (UTM 31N)
     let utm31n = CrsModel::from_epsg(32631).expect("UTM 31N");
@@ -529,8 +524,14 @@ async fn resolve_reprojected_crs_and_polygon_mask() {
     // Pixel (7, 7) -> lon=7.5, lat=56.5 (inside [2..12, 50..62]); pixel (50, 50) -> outside
     let (u_in, v_in) = gpoly.coord_map.uv(7, 7, 64, 64);
     let (u_out, v_out) = gpoly.coord_map.uv(50, 50, 64, 64);
-    assert!(u_in.is_finite() && v_in.is_finite(), "inside polygon should be finite");
-    assert!(u_out.is_nan() && v_out.is_nan(), "outside polygon should be NaN");
+    assert!(
+        u_in.is_finite() && v_in.is_finite(),
+        "inside polygon should be finite"
+    );
+    assert!(
+        u_out.is_nan() && v_out.is_nan(),
+        "outside polygon should be NaN"
+    );
 }
 
 #[tokio::test]
@@ -547,20 +548,29 @@ async fn resolve_single_planar_cog_deduplicates_bands_and_fetches_planes() {
     let store = MemoryByteStore::new();
     store.insert("mem://planar3.tif", bytes);
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let cog = ctx.open_cog("mem://planar3.tif").await.expect("open planar");
+    let cog = ctx
+        .open_cog("mem://planar3.tif")
+        .await
+        .expect("open planar");
     let cog = with_scales_offsets(&cog, vec![2.0, 4.0], vec![100.0]);
 
     let req = base_req([0.0, 0.0, 16.0, 16.0], wgs84_ref(), 16, 16);
-    let grid =
-        resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[3, 1, 3], &req)
-            .await
-            .expect("planar resolve")
-            .expect("Some(grid)");
+    let grid = resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog), &[3, 1, 3], &req)
+        .await
+        .expect("planar resolve")
+        .expect("Some(grid)");
 
     assert!(grid.bound_planes.single_cog);
     assert!(grid.bound_planes.is_single_planar);
     // Deduplicated in first-seen order: band 3 -> b0=2, band 1 -> b0=0
-    assert_eq!(grid.bound_planes.planar_bands.iter().map(|b| b.as_u16()).collect::<Vec<_>>(), [2, 0]);
+    assert_eq!(
+        grid.bound_planes
+            .planar_bands
+            .iter()
+            .map(|b| b.as_u16())
+            .collect::<Vec<_>>(),
+        [2, 0]
+    );
     assert_eq!(grid.src_bands_1based, vec![3, 1, 3]);
     assert_eq!(grid.band_scale_offsets, vec![(2.0, 100.0), (4.0, 0.0)]);
     let grid_len = (grid.grid_w * grid.grid_h) as usize;
@@ -647,15 +657,8 @@ async fn resolve_multi_cog_misaligned_returns_none() {
         make_tiled_single_band_cog(8, 8, [0.0, 0.0, 16.0, 16.0], 4326, None, false, 1.0);
     let diff_bbox =
         make_tiled_single_band_cog(16, 16, [1.0, 0.0, 17.0, 16.0], 4326, None, false, 1.0);
-    let diff_crs = make_tiled_single_band_cog(
-        16,
-        16,
-        [0.0, 0.0, 1000.0, 1000.0],
-        3857,
-        None,
-        false,
-        1.0,
-    );
+    let diff_crs =
+        make_tiled_single_band_cog(16, 16, [0.0, 0.0, 1000.0, 1000.0], 3857, None, false, 1.0);
 
     let store = MemoryByteStore::new();
     store.insert("mem://base.tif", base);
@@ -757,14 +760,9 @@ async fn resolve_band_out_of_range_errors_for_single_and_multi_cog() {
 
     // Single COG: band 0 and band 3 (dataset has 2 bands)
     for bad_band in [0u16, 3u16] {
-        let err = resolve_cog_grid_for_bbox(
-            &ctx,
-            std::slice::from_ref(&cog_a),
-            &[bad_band],
-            &req,
-        )
-        .await
-        .unwrap_err();
+        let err = resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&cog_a), &[bad_band], &req)
+            .await
+            .unwrap_err();
         match err {
             TilerError::BadRequest(msg) => assert!(msg.contains("out of range"), "{msg}"),
             other => panic!("expected BadRequest, got {other:?}"),
@@ -773,14 +771,10 @@ async fn resolve_band_out_of_range_errors_for_single_and_multi_cog() {
 
     // Multi-COG: second COG has invalid band 0 or 3
     for bad_band in [0u16, 3u16] {
-        let err = resolve_cog_grid_for_bbox(
-            &ctx,
-            &[cog_a.clone(), cog_b.clone()],
-            &[1, bad_band],
-            &req,
-        )
-        .await
-        .unwrap_err();
+        let err =
+            resolve_cog_grid_for_bbox(&ctx, &[cog_a.clone(), cog_b.clone()], &[1, bad_band], &req)
+                .await
+                .unwrap_err();
         match err {
             TilerError::BadRequest(msg) => assert!(msg.contains("out of range"), "{msg}"),
             other => panic!("expected BadRequest, got {other:?}"),
@@ -810,20 +804,18 @@ async fn resolve_exceeding_max_blocks_per_request_errors_single_planar_and_multi
     let req = base_req([0.0, 0.0, 384.0, 384.0], wgs84_ref(), 384, 384);
 
     // Single chunky COG exceeding limit
-    let err_single =
-        resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&big_a), &[1], &req)
-            .await
-            .unwrap_err();
+    let err_single = resolve_cog_grid_for_bbox(&ctx, std::slice::from_ref(&big_a), &[1], &req)
+        .await
+        .unwrap_err();
     match err_single {
         TilerError::BadRequest(msg) => assert!(msg.contains("exceeding limit"), "{msg}"),
         other => panic!("expected BadRequest, got {other:?}"),
     }
 
     // Multi-COG exceeding limit per asset
-    let err_multi =
-        resolve_cog_grid_for_bbox(&ctx, &[big_a.clone(), big_b], &[1, 1], &req)
-            .await
-            .unwrap_err();
+    let err_multi = resolve_cog_grid_for_bbox(&ctx, &[big_a.clone(), big_b], &[1, 1], &req)
+        .await
+        .unwrap_err();
     match err_multi {
         TilerError::BadRequest(msg) => {
             assert!(msg.contains("exceeding limit"), "{msg}");

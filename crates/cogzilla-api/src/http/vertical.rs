@@ -9,7 +9,9 @@
 use crate::engine::TileEngine;
 use crate::http::query::ParsedQuery;
 use bytes::Bytes;
-use cogzilla_tiler::vertical::{ElevationOutput, ShiftOptions, SourceHeights, dataset_heights, shift_elevation_output};
+use cogzilla_tiler::vertical::{
+    ElevationOutput, ShiftOptions, SourceHeights, dataset_heights, shift_elevation_output,
+};
 use cogzilla_tiler::{CrsModel, OpenedCog, OutputFormat, TilerError, VerticalDatum};
 use std::sync::Arc;
 
@@ -18,17 +20,26 @@ fn refuse(msg: &str) -> TilerError {
 }
 
 /// Which elevation output a tile request renders, or `400` when it renders something else.
-pub(super) fn tile_elevation_output(pq: &ParsedQuery, rf: &crate::http::format::RenderFormat) -> Result<ElevationOutput, TilerError> {
+pub(super) fn tile_elevation_output(
+    pq: &ParsedQuery,
+    rf: &crate::http::format::RenderFormat,
+) -> Result<ElevationOutput, TilerError> {
     use crate::http::format::RenderFormat;
     use cogzilla_tiler::algorithms::AlgorithmId;
     let unsupported = || {
-        refuse("applies to elevation outputs only: algorithm=terrarium|terrainrgb as .png, raw .tif / .npy tiles, and /point")
+        refuse(
+            "applies to elevation outputs only: algorithm=terrarium|terrainrgb as .png, raw .tif / .npy tiles, and /point",
+        )
     };
     let (fmt, ct) = match *rf {
         RenderFormat::Auto => return Err(unsupported()),
-        RenderFormat::Scientific { render_fmt, ct, .. } | RenderFormat::Image { render_fmt, ct } => (render_fmt, ct),
+        RenderFormat::Scientific { render_fmt, ct, .. }
+        | RenderFormat::Image { render_fmt, ct } => (render_fmt, ct),
     };
-    let alg = pq.algorithm.as_deref().map(|a| cogzilla_tiler::lookup_algorithm(a).map(|d| d.id));
+    let alg = pq
+        .algorithm
+        .as_deref()
+        .map(|a| cogzilla_tiler::lookup_algorithm(a).map(|d| d.id));
     match alg {
         Some(Some(AlgorithmId::Terrarium)) if ct == "image/png" => Ok(ElevationOutput::Terrarium),
         Some(Some(AlgorithmId::TerrainRgb)) if ct == "image/png" => Ok(ElevationOutput::TerrainRgb),
@@ -55,33 +66,58 @@ pub(super) struct Elevation {
 
 /// Identify the elevation band: one dataset, no band math, and one band (the only band, or
 /// the single `bidx`). Mixed or derived values would otherwise get the wrong correction.
-pub(super) fn elevation_band(pq: &ParsedQuery, cogs: &[Arc<OpenedCog>]) -> Result<Elevation, TilerError> {
+pub(super) fn elevation_band(
+    pq: &ParsedQuery,
+    cogs: &[Arc<OpenedCog>],
+) -> Result<Elevation, TilerError> {
     let [cog] = cogs else {
         return Err(refuse("needs exactly one dataset (one url)"));
     };
     if pq.expr_raw.is_some() {
-        return Err(refuse("cannot be combined with expression (the correction applies to a source band before band math)"));
+        return Err(refuse(
+            "cannot be combined with expression (the correction applies to a source band before band math)",
+        ));
     }
     let data_bands = crate::http::format::data_band_count(cog.index.full_res()) as usize;
     let band = match pq.bidx[..] {
         [] if data_bands == 1 => 0,
         [b] if b >= 1 && usize::from(b) <= data_bands => usize::from(b) - 1,
-        _ => return Err(refuse("needs a single elevation band: a one-band dataset, or bidx=<band>")),
+        _ => {
+            return Err(refuse(
+                "needs a single elevation band: a one-band dataset, or bidx=<band>",
+            ));
+        }
     };
     let heights = dataset_heights(&cog.index.geo_keys)?;
-    let scale = if pq.unscale { 1.0 } else { cog.index.scales_f64.get(band).copied().unwrap_or(1.0) };
+    let scale = if pq.unscale {
+        1.0
+    } else {
+        cog.index.scales_f64.get(band).copied().unwrap_or(1.0)
+    };
     if !scale.is_finite() || scale == 0.0 {
         return Err(refuse("the band's scale is zero or not finite"));
     }
-    Ok(Elevation { band, heights, per_metre: 1.0 / (heights.unit_m * scale) })
+    Ok(Elevation {
+        band,
+        heights,
+        per_metre: 1.0 / (heights.unit_m * scale),
+    })
 }
 
 /// Lon/lat of the centres of a `w`×`h` grid over `bbox` in `crs`, row-major.
 fn pixel_lonlats(crs: &CrsModel, bbox: [f64; 4], w: usize, h: usize) -> Vec<(f64, f64)> {
-    let (sx, sy) = ((bbox[2] - bbox[0]) / w as f64, (bbox[3] - bbox[1]) / h as f64);
+    let (sx, sy) = (
+        (bbox[2] - bbox[0]) / w as f64,
+        (bbox[3] - bbox[1]) / h as f64,
+    );
     (0..h)
         .flat_map(|r| (0..w).map(move |c| (c, r)))
-        .map(|(c, r)| crs.to_lonlat_deg(bbox[0] + (c as f64 + 0.5) * sx, bbox[3] - (r as f64 + 0.5) * sy))
+        .map(|(c, r)| {
+            crs.to_lonlat_deg(
+                bbox[0] + (c as f64 + 0.5) * sx,
+                bbox[3] - (r as f64 + 0.5) * sy,
+            )
+        })
         .collect()
 }
 
@@ -102,7 +138,12 @@ pub(super) async fn shift_tile(
     let crs = CrsModel::from_epsg(u32::from(epsg))?;
     let (w, h) = (w as usize, h as usize);
     let points = pixel_lonlats(&crs, bbox, w, h);
-    let Some(deltas) = engine.tiler.shift_grids().vertical_shift(elevation.heights, to, &points).await? else {
+    let Some(deltas) = engine
+        .tiler
+        .shift_grids()
+        .vertical_shift(elevation.heights, to, &points)
+        .await?
+    else {
         return Ok(data);
     };
     let k = elevation.per_metre;
@@ -119,7 +160,12 @@ pub(super) async fn shift_point(
     (lon, lat): (f64, f64),
     values: &mut [Option<f64>],
 ) -> Result<(), TilerError> {
-    let Some(deltas) = engine.tiler.shift_grids().vertical_shift(elevation.heights, to, &[(lon, lat)]).await? else {
+    let Some(deltas) = engine
+        .tiler
+        .shift_grids()
+        .vertical_shift(elevation.heights, to, &[(lon, lat)])
+        .await?
+    else {
         return Ok(());
     };
     if let Some(v) = values.get_mut(elevation.band) {

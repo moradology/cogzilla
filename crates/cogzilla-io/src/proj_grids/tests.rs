@@ -102,49 +102,52 @@ fn grid_requests_never_carry_gdal_credentials() {
 
 #[tokio::test]
 async fn get_range_guards_overflow_rejects_nonzero_200_and_validates_206_headers() {
-    let srv = MockHttpServer::spawn(|req| match req.path.as_str() {
-        "/ok200.tif" => MockResponse::ok("0123456789abcdef"),
-        "/ok206_no_cr.tif" => MockResponse::status(206, b"abcd".to_vec()),
-        "/ok206_star.tif" => MockResponse::status(206, b"wxyz".to_vec())
-            .header("Content-Range", "bytes 10-13/*"),
-        "/bad_cr.tif" => MockResponse::status(206, b"0123".to_vec())
-            .header("Content-Range", "bytes 0-3/100"),
-        "/plus_cr.tif" => MockResponse::status(206, b"0123".to_vec())
-            .header("Content-Range", "bytes +10-+13/+100"),
-        "/end_ge_total.tif" => MockResponse::status(206, b"0123".to_vec())
-            .header("Content-Range", "bytes 10-13/13"),
-        "/bad_total.tif" => MockResponse::status(206, b"0123".to_vec())
-            .header("Content-Range", "bytes 10-13/abc"),
-        "/non_ascii_cr.tif" => MockResponse::status(206, b"0123".to_vec())
-            .header("Content-Range", "bytes 10-13/100\u{00ff}"),
-        "/non_ascii_ct.tif" => MockResponse::status(206, b"0123".to_vec())
-            .header("Content-Type", "application/octet-stream\u{00ff}")
-            .header("Content-Range", "bytes 10-13/100"),
-        "/multipart.tif" => MockResponse::status(206, b"--xyz\r\n".to_vec())
-            .header("Content-Type", "multipart/byteranges; boundary=xyz")
-            .header("Content-Range", "bytes 10-13/100"),
-        "/dup_cr.tif" => MockResponse::status(206, b"0123".to_vec())
-            .header("Content-Range", "bytes 10-13/100")
-            .header("Content-Range", "bytes 0-3/100"),
-        "/comma_cr.tif" => MockResponse::status(206, b"0123".to_vec())
-            .header("Content-Range", "bytes 10-13/100, bytes 0-3/100"),
-        "/garbage_cr.tif" => MockResponse::status(206, b"0123".to_vec())
-            .header("Content-Range", "bytes 10-garbage"),
-        "/reversed_cr.tif" => MockResponse::status(206, b"0123".to_vec())
-            .header("Content-Range", "bytes 10-3/100"),
-        "/comma_ct.tif" => MockResponse::status(206, b"0123".to_vec())
-            .header(
-                "Content-Type",
-                "application/octet-stream, multipart/byteranges; boundary=xyz",
-            )
-            .header("Content-Range", "bytes 10-13/100"),
-        "/dup_ct.tif" => MockResponse::status(206, b"0123".to_vec())
-            .header("Content-Type", "application/octet-stream")
-            .header("Content-Type", "multipart/byteranges; boundary=xyz")
-            .header("Content-Range", "bytes 10-13/100"),
-        _ => MockResponse::status(404, []),
-    })
-    .await;
+    let srv =
+        MockHttpServer::spawn(|req| match req.path.as_str() {
+            "/ok200.tif" => MockResponse::ok("0123456789abcdef"),
+            "/ok206_no_cr.tif" => MockResponse::status(206, b"abcd".to_vec()),
+            "/ok206_star.tif" => {
+                MockResponse::status(206, b"wxyz".to_vec()).header("Content-Range", "bytes 10-13/*")
+            }
+            "/bad_cr.tif" => {
+                MockResponse::status(206, b"0123".to_vec()).header("Content-Range", "bytes 0-3/100")
+            }
+            "/plus_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+                .header("Content-Range", "bytes +10-+13/+100"),
+            "/end_ge_total.tif" => MockResponse::status(206, b"0123".to_vec())
+                .header("Content-Range", "bytes 10-13/13"),
+            "/bad_total.tif" => MockResponse::status(206, b"0123".to_vec())
+                .header("Content-Range", "bytes 10-13/abc"),
+            "/non_ascii_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+                .header("Content-Range", "bytes 10-13/100\u{00ff}"),
+            "/non_ascii_ct.tif" => MockResponse::status(206, b"0123".to_vec())
+                .header("Content-Type", "application/octet-stream\u{00ff}")
+                .header("Content-Range", "bytes 10-13/100"),
+            "/multipart.tif" => MockResponse::status(206, b"--xyz\r\n".to_vec())
+                .header("Content-Type", "multipart/byteranges; boundary=xyz")
+                .header("Content-Range", "bytes 10-13/100"),
+            "/dup_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+                .header("Content-Range", "bytes 10-13/100")
+                .header("Content-Range", "bytes 0-3/100"),
+            "/comma_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+                .header("Content-Range", "bytes 10-13/100, bytes 0-3/100"),
+            "/garbage_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+                .header("Content-Range", "bytes 10-garbage"),
+            "/reversed_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+                .header("Content-Range", "bytes 10-3/100"),
+            "/comma_ct.tif" => MockResponse::status(206, b"0123".to_vec())
+                .header(
+                    "Content-Type",
+                    "application/octet-stream, multipart/byteranges; boundary=xyz",
+                )
+                .header("Content-Range", "bytes 10-13/100"),
+            "/dup_ct.tif" => MockResponse::status(206, b"0123".to_vec())
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Type", "multipart/byteranges; boundary=xyz")
+                .header("Content-Range", "bytes 10-13/100"),
+            _ => MockResponse::status(404, []),
+        })
+        .await;
     let s = ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap();
 
     // 1. Range overflow fails before sending any HTTP request.

@@ -3,28 +3,27 @@
 use std::borrow::Cow;
 
 use bytes::Bytes;
-#[cfg(not(target_arch = "wasm32"))]
-use cogzilla_tiff::geotiff::{encode_geotiff_f32_with_options, write_geotiff_typed_f32_chw_with_options};
-use cogzilla_tiff::geotiff::{
-    GeoTiffWriteOptions, encode_geotiff_from_npy_with_options,
-    encode_geotiff_rgba_with_options,
-    write_geotiff_typed_f64_with_nodata_and_options,
-};
 use cogzilla_kernel::{
     BandSource, ColormapName, DemPlaneGrid, OutputFormat, ResampleMode, encode_npy_header,
     encode_npy_typed, encode_npy_typed_f64, encode_terrain_plane_rgba, eval_dem_scalar_plane,
     eval_shaded_relief_plane_rgba,
 };
 use cogzilla_raster::{ComplexMode, SampleType};
+use cogzilla_tiff::geotiff::{
+    GeoTiffWriteOptions, encode_geotiff_from_npy_with_options, encode_geotiff_rgba_with_options,
+    write_geotiff_typed_f64_with_nodata_and_options,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use cogzilla_tiff::geotiff::{
+    encode_geotiff_f32_with_options, write_geotiff_typed_f32_chw_with_options,
+};
 use cogzilla_zarr::{ArrayMeta, ZarrWindowBlocks};
 
 use crate::encode::encode_rgba_output;
 use crate::output::select::{JxlStyling, ScientificJxlKind, is_unstyled, scientific_jxl_kind};
 
 use super::grid_coords::{CorePlane, PaddedPlane, WindowLayout, ZarrExactInt64Plane};
-use super::selection::{
-    ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec,
-};
+use super::selection::{ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec};
 
 /// Returns `Some(SampleType::Int64 | SampleType::Uint64)` when a Zarr render should take the
 /// lossless 64-bit integer nearest-neighbor path (no float rounding above `±2^53`).
@@ -360,40 +359,40 @@ pub fn encode_zarr_raw_tif(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-    if kind == SampleType::Float32 && !opts.return_mask {
-        return encode_geotiff_f32_with_options(
-            out_w,
-            out_h,
-            raw_f32_le,
-            dst_bounds,
-            dst_epsg,
-            false,
-            opts.tiff_options,
-        );
-    }
-    let npix = (out_w as usize) * (out_h as usize);
-    let mut alpha = vec![0.0f32; npix];
-    for (i, chunk) in raw_f32_le.chunks_exact(4).enumerate().take(npix) {
-        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        if v.is_finite() {
-            alpha[i] = 255.0;
+        if kind == SampleType::Float32 && !opts.return_mask {
+            return encode_geotiff_f32_with_options(
+                out_w,
+                out_h,
+                raw_f32_le,
+                dst_bounds,
+                dst_epsg,
+                false,
+                opts.tiff_options,
+            );
         }
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        raw_f32_le,
-        kind,
-        opts.return_mask.then_some(alpha.as_slice()),
-        opts.nodata,
-        |v| v,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec {
-            width: out_w,
-            height: out_h,
-            bbox: dst_bounds,
-            epsg: dst_epsg,
-            return_mask: opts.return_mask,
-            options: opts.tiff_options,
-        },
-    )
+        let npix = (out_w as usize) * (out_h as usize);
+        let mut alpha = vec![0.0f32; npix];
+        for (i, chunk) in raw_f32_le.chunks_exact(4).enumerate().take(npix) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if v.is_finite() {
+                alpha[i] = 255.0;
+            }
+        }
+        write_geotiff_typed_f32_chw_with_options(
+            raw_f32_le,
+            kind,
+            opts.return_mask.then_some(alpha.as_slice()),
+            opts.nodata,
+            |v| v,
+            cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                width: out_w,
+                height: out_h,
+                bbox: dst_bounds,
+                epsg: dst_epsg,
+                return_mask: opts.return_mask,
+                options: opts.tiff_options,
+            },
+        )
     }
 }
 
@@ -488,8 +487,7 @@ fn eval_zarr_plane_with_halo<'a>(
             (0.0, 0.5)
         };
         let filtered = if let Ok(layout) = WindowLayout::new(w, h, halo)
-            && let Ok(padded) =
-                PaddedPlane::with_halo(plane, layout, filter_alg.halo_pixels())
+            && let Ok(padded) = PaddedPlane::with_halo(plane, layout, filter_alg.halo_pixels())
         {
             let mut core = CorePlane::new_nan(layout);
             cogzilla_kernel::speckle_filter_plane_into(
@@ -513,7 +511,13 @@ fn eval_zarr_plane_with_halo<'a>(
         Cow::Owned(
             linear_plane
                 .iter()
-                .map(|&v| if v.is_finite() { prog.eval(&[v]) } else { f32::NAN })
+                .map(|&v| {
+                    if v.is_finite() {
+                        prog.eval(&[v])
+                    } else {
+                        f32::NAN
+                    }
+                })
                 .collect(),
         )
     } else {
@@ -522,7 +526,10 @@ fn eval_zarr_plane_with_halo<'a>(
 
     let rgba_plane = |mut rgba: Vec<u8>| {
         if let Some(ref cf) = spec.color_formula {
-            cf.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+            cf.apply_rgba(
+                rgba.as_chunks_mut::<4>().0,
+                cogzilla_kernel::color_formula::Transparent::Skip,
+            );
         }
         ZarrEvaluatedPlane::Rgba(rgba)
     };
@@ -543,7 +550,10 @@ fn eval_zarr_plane_with_halo<'a>(
             default_rescale,
             default_cmap: None,
         },
-        Some(ZarrAlg::ShadedRelief { alg, default_rescale }) => {
+        Some(ZarrAlg::ShadedRelief {
+            alg,
+            default_rescale,
+        }) => {
             let (rmin, rmax) = opts.rescale.unwrap_or(default_rescale);
             let inv_range = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
             let cmap = if opts.colormap_explicit {
@@ -621,7 +631,9 @@ fn eval_zarr_plane_with_halo<'a>(
         }
         Some(ZarrAlg::Vector(_)) | None => ZarrEvaluatedPlane::Scalar {
             plane: base_plane,
-            default_rescale: opts.complex_mode.map_or(default_rescale, |cm| cm.default_rescale()),
+            default_rescale: opts
+                .complex_mode
+                .map_or(default_rescale, |cm| cm.default_rescale()),
             default_cmap: (opts.complex_mode == Some(ComplexMode::Phase)).then(|| {
                 cogzilla_kernel::parse_catalog_name("twilight").unwrap_or(ColormapName::Viridis)
             }),
@@ -674,7 +686,11 @@ pub fn zarr_scientific_jxl_kind(
     fmt: OutputFormat,
     is_temporal: bool,
 ) -> Result<Option<ScientificJxlKind>, cogzilla_zarr::ZarrError> {
-    if !is_unstyled(fmt, crate::encode::raster_content_type(fmt), zarr_jxl_styling(opts, spec)) {
+    if !is_unstyled(
+        fmt,
+        crate::encode::raster_content_type(fmt),
+        zarr_jxl_styling(opts, spec),
+    ) {
         return Ok(None);
     }
     match &spec.alg {
@@ -775,7 +791,9 @@ pub fn encode_zarr_plane_with_halo_typed(
         plane, out_w, out_h, halo, dst_bounds, dst_epsg, opts, spec,
     ) {
         ZarrEvaluatedPlane::Rgba(rgba) => {
-            return Ok(encode_rgba_for_format(&rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt));
+            return Ok(encode_rgba_for_format(
+                &rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt,
+            ));
         }
         ZarrEvaluatedPlane::Scalar {
             plane,

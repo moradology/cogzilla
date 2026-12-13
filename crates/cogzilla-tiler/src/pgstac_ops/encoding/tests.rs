@@ -35,9 +35,11 @@ fn mosaic_colormap_parse_handles_empty_invalid_overflow_and_every_byte() {
 #[test]
 fn mosaic_colormap_colour_discrete_and_intervals() {
     // Sparse discrete: integer <256, integer >=256 (extra), fractional -> NOTHING, scaled.
-    let sparse = MosaicColormap::parse(r#"{"1": [10, 20, 30, 255], "300": [40, 50, 60, 255], "255": [7, 8, 9, 255]}"#)
-        .unwrap()
-        .unwrap();
+    let sparse = MosaicColormap::parse(
+        r#"{"1": [10, 20, 30, 255], "300": [40, 50, 60, 255], "255": [7, 8, 9, 255]}"#,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(sparse.colour(1.0, None), [10, 20, 30, 255]);
     assert_eq!(sparse.colour(300.0, None), [40, 50, 60, 255]);
     assert_eq!(sparse.colour(1.5, None), [0, 0, 0, 0]);
@@ -57,11 +59,10 @@ fn mosaic_colormap_colour_discrete_and_intervals() {
     assert_eq!(full.colour(-1.0, None), [255, 1, 2, 255]);
 
     // Intervals: half-open [low, high), overlapping picks the last matching span.
-    let intervals = MosaicColormap::parse(
-        r#"[[[0, 10], [255, 0, 0, 255]], [[5, 20], [0, 255, 0, 255]]]"#,
-    )
-    .unwrap()
-    .unwrap();
+    let intervals =
+        MosaicColormap::parse(r#"[[[0, 10], [255, 0, 0, 255]], [[5, 20], [0, 255, 0, 255]]]"#)
+            .unwrap()
+            .unwrap();
     assert!(!intervals.every_byte);
     assert_eq!(intervals.colour(2.0, None), [255, 0, 0, 255]);
     assert_eq!(intervals.colour(7.0, None), [0, 255, 0, 255]);
@@ -100,7 +101,10 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     maf.colour(&mut rgba);
     let expected_level = maf.levels[128];
     let expected_rgb = ColormapName::Viridis.lut().rgb()[usize::from(expected_level)];
-    assert_eq!(&rgba[0..4], &[expected_rgb[0], expected_rgb[1], expected_rgb[2], 255]);
+    assert_eq!(
+        &rgba[0..4],
+        &[expected_rgb[0], expected_rgb[1], expected_rgb[2], 255]
+    );
     assert_eq!(&rgba[4..8], &[99, 88, 77, 0]);
 
     // RGB -> None and not one_grey_band.
@@ -125,7 +129,9 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
 
     let mut dem_terrarium = RenderStyle::Dem {
         band_1based: 1,
-        algorithm: DemAlgorithm::Terrarium { nodata_height: None },
+        algorithm: DemAlgorithm::Terrarium {
+            nodata_height: None,
+        },
         rescale: (0.0, 1.0),
         colormap: ColormapName::Plasma,
         math: None,
@@ -133,14 +139,20 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     assert!(MapAfterFormula::take(&formula, &mut dem_terrarium).is_none());
     assert!(!one_grey_band(&RenderStyle::Dem {
         band_1based: 1,
-        algorithm: DemAlgorithm::Terrarium { nodata_height: None },
+        algorithm: DemAlgorithm::Terrarium {
+            nodata_height: None
+        },
         rescale: (0.0, 1.0),
         colormap: ColormapName::Grayscale,
         math: None,
     }));
 
     // Speckle: SarRgb -> None; 3 bands post=None -> None; 1 band post=Db -> Some.
-    let lee = SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: false };
+    let lee = SpeckleAlgorithm::Lee {
+        window: 3,
+        looks: 1.0,
+        to_db: false,
+    };
     let mut speckle_sar = RenderStyle::Speckle {
         bands_1based: vec![1, 2],
         algorithm: lee,
@@ -182,9 +194,16 @@ fn paint_bands_covers_one_two_three_and_invalid_band_counts() {
         values: vec![0.0, 127.5, f32::NAN],
         bands: 1,
     };
-    let rgba_gray =
-        paint_bands(&sel1, 3, &[(0.0, 255.0)], (0.0, 1.0), ColormapName::Grayscale, None, None)
-            .unwrap();
+    let rgba_gray = paint_bands(
+        &sel1,
+        3,
+        &[(0.0, 255.0)],
+        (0.0, 1.0),
+        ColormapName::Grayscale,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(rgba_gray.len(), 12);
     assert_eq!(&rgba_gray[0..4], &[0, 0, 0, 255]);
     assert_eq!(rgba_gray[11], 0); // NaN -> transparent
@@ -290,7 +309,15 @@ fn paint_bands_covers_one_two_three_and_invalid_band_counts() {
         bands: 4,
     };
     assert_eq!(
-        paint_bands(&sel4, 1, &[], (0.0, 1.0), ColormapName::Grayscale, None, None),
+        paint_bands(
+            &sel4,
+            1,
+            &[],
+            (0.0, 1.0),
+            ColormapName::Grayscale,
+            None,
+            None
+        ),
         Err(4)
     );
 }

@@ -220,7 +220,10 @@ impl MultiscalePyramid {
     /// Maximum downsampling factor across the pyramid (analogous to COG `ov_factor`).
     pub fn max_downsample_factor(&self) -> f64 {
         self.levels
-            .iter().map(|l| l.downsample_factor).reduce(f64::max).unwrap_or(1.0)
+            .iter()
+            .map(|l| l.downsample_factor)
+            .reduce(f64::max)
+            .unwrap_or(1.0)
     }
 }
 

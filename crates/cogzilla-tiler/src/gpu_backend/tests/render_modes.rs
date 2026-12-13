@@ -1,7 +1,7 @@
 use super::super::*;
+use crate::ExprProgram;
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
 use cogzilla_kernel::{ColormapName, LuptonParams, RgbStyle, SpectralExpr};
-use crate::ExprProgram;
 
 #[test]
 fn raw_f32_single_dem_and_expr_match_cpu() {
@@ -16,10 +16,9 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
         let mut vals = vec![0u16; (w * h) as usize];
         for y in 0..h {
             for x in 0..w {
-                vals[(y * w + x) as usize] = (base
-                    + amp * (x as f32 * 0.04).sin()
-                    + (amp * 0.7) * (y as f32 * 0.05).cos())
-                    .max(1.0) as u16;
+                vals[(y * w + x) as usize] =
+                    (base + amp * (x as f32 * 0.04).sin() + (amp * 0.7) * (y as f32 * 0.05).cos())
+                        .max(1.0) as u16;
             }
         }
         DecodedBand {
@@ -45,8 +44,12 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
     let s1 = BandSource::new(w, h, w, h, 0, 0, 1, 1, &bl1);
 
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
-    let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
+    let u_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
+        .collect();
+    let v_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
+        .collect();
     let coords = BboxCoordSource::Separable {
         u: &u_coords,
         v: &v_coords,
@@ -66,7 +69,12 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
                 let off = (py * n + px) * 4;
                 let gv = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
                 let cv = cogzilla_kernel::sample_general_scaled(
-                    &s0, u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &s0,
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 max_err = max_err.max((gv - cv).abs());
             }
@@ -154,10 +162,38 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
         ),
         (DemAlgorithm::Tri { normalize: false }, 30.0, 45.0, 1e-3),
         (DemAlgorithm::Tri { normalize: true }, 30.0, 45.0, 1e-3),
-        (DemAlgorithm::Roughness { normalize: false }, 30.0, 45.0, 1e-3),
-        (DemAlgorithm::Roughness { normalize: true }, 30.0, 45.0, 1e-3),
-        (DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }, 30.0, 45.0, 1e-3),
-        (DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: true }, 30.0, 45.0, 1e-3),
+        (
+            DemAlgorithm::Roughness { normalize: false },
+            30.0,
+            45.0,
+            1e-3,
+        ),
+        (
+            DemAlgorithm::Roughness { normalize: true },
+            30.0,
+            45.0,
+            1e-3,
+        ),
+        (
+            DemAlgorithm::Tpi {
+                radius: 1,
+                radius_m: None,
+                normalize: false,
+            },
+            30.0,
+            45.0,
+            1e-3,
+        ),
+        (
+            DemAlgorithm::Tpi {
+                radius: 1,
+                radius_m: None,
+                normalize: true,
+            },
+            30.0,
+            45.0,
+            1e-3,
+        ),
     ];
     for &(alg, dx, dy, tol) in dem_cases {
         if let Some(raw) = gpu.try_render_bbox_dem_f32(
@@ -189,7 +225,8 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
             for py in (4..n - 4).step_by(29) {
                 for px in (4..n - 4).step_by(29) {
                     let off = (py * n + px) * 4;
-                    let gv = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                    let gv =
+                        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
                     let cv = cogzilla_kernel::eval_dem_stencil(
                         cogzilla_kernel::DemStencil3x3::new(
                             sample(px - 1, py - 1),
@@ -217,7 +254,10 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
                     }
                 }
             }
-            assert!(max_err <= tol, "DEM {alg:?} CPU/GPU max err {max_err} > {tol}");
+            assert!(
+                max_err <= tol,
+                "DEM {alg:?} CPU/GPU max err {max_err} > {tol}"
+            );
         }
     }
     // Multi-scale TPI (radius = 2..=32) now executes via 2-pass separable shared-memory WGSL on GPU.
@@ -260,10 +300,20 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
                 let off = (py * n + px) * 4;
                 let gv = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
                 let c0 = cogzilla_kernel::sample_general_scaled(
-                    &srcs[0], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[0],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let c1 = cogzilla_kernel::sample_general_scaled(
-                    &srcs[1], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[1],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let cv = (c0 - c1) / (c0 + c1);
                 max_err = max_err.max((gv - cv).abs());
@@ -287,10 +337,9 @@ fn spectral_indices_match_cpu() {
         let mut vals = vec![0u16; (w * h) as usize];
         for y in 0..h {
             for x in 0..w {
-                vals[(y * w + x) as usize] = (base
-                    + amp * (x as f32 * 0.03).sin()
-                    + (amp * 0.6) * (y as f32 * 0.04).cos())
-                    .max(10.0) as u16;
+                vals[(y * w + x) as usize] =
+                    (base + amp * (x as f32 * 0.03).sin() + (amp * 0.6) * (y as f32 * 0.04).cos())
+                        .max(10.0) as u16;
             }
         }
         DecodedBand {
@@ -324,8 +373,12 @@ fn spectral_indices_match_cpu() {
     ];
 
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
-    let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
+    let u_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
+        .collect();
+    let v_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
+        .collect();
 
     // Check Db (1-band), 2-band presets, Evi (3-band), and Bsi (4-band)
     for expr in [
@@ -358,11 +411,17 @@ fn spectral_indices_match_cpu() {
             for py in (8..n - 8).step_by(29) {
                 for px in (8..n - 8).step_by(29) {
                     let off = (py * n + px) * 4;
-                    let gv = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                    let gv =
+                        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
                     let mut vals = [0.0f32; 4];
                     for (b_i, slot) in vals[..expr.required_bands()].iter_mut().enumerate() {
                         *slot = cogzilla_kernel::sample_general_scaled(
-                            &all_srcs[b_i], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                            &all_srcs[b_i],
+                            u_coords[px],
+                            v_coords[py],
+                            1.0,
+                            1.0,
+                            ResampleMode::Lanczos,
                         );
                     }
                     let cv = expr.eval_slice(&vals[..expr.required_bands()]);
@@ -398,8 +457,9 @@ fn lupton_rgb_matches_cpu() {
             for x in 0..w {
                 // Spans 300 (dark water) to >15000 (bright glint/cloud) across the tile.
                 let t = (x as f32 / w as f32).powi(2);
-                vals[(y * w + x) as usize] =
-                    (bias + scale * (200.0 + 15_000.0 * t + 300.0 * (y as f32 * 0.05).sin())).clamp(0.0, 65000.0) as u16;
+                vals[(y * w + x) as usize] = (bias
+                    + scale * (200.0 + 15_000.0 * t + 300.0 * (y as f32 * 0.05).sin()))
+                .clamp(0.0, 65000.0) as u16;
             }
         }
         DecodedBand {
@@ -434,8 +494,12 @@ fn lupton_rgb_matches_cpu() {
         minimum: [100.0, 80.0, 50.0],
     };
     let n = 256usize;
-    let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
-    let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
+    let u_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
+        .collect();
+    let v_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
+        .collect();
     let cf = ColorFormula::parse("Saturation 1.25").unwrap();
     let key = GpuBackend::multiband_key(889, 0, DecodeMask::Apply, &[1, 2, 3], &srcs);
     if let Some(gpu_rgba) = gpu.try_render_bbox_lupton_rgb(
@@ -458,17 +522,35 @@ fn lupton_rgb_matches_cpu() {
         for py in 0..n {
             for px in 0..n {
                 let cr = cogzilla_kernel::sample_general_scaled(
-                    &srcs[0], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Bilinear,
+                    &srcs[0],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Bilinear,
                 );
                 let cg = cogzilla_kernel::sample_general_scaled(
-                    &srcs[1], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Bilinear,
+                    &srcs[1],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Bilinear,
                 );
                 let cb = cogzilla_kernel::sample_general_scaled(
-                    &srcs[2], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Bilinear,
+                    &srcs[2],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Bilinear,
                 );
                 let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(cr, cg, cb, &params);
                 let mut cpu_px = [ru, gu, bu, 255];
-                cf.apply_rgba(cpu_px.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+                cf.apply_rgba(
+                    cpu_px.as_chunks_mut::<4>().0,
+                    cogzilla_kernel::color_formula::Transparent::Skip,
+                );
                 let off = (py * n + px) * 4;
                 for c in 0..3 {
                     max_diff = max_diff.max((cpu_px[c] as i32 - gpu_rgba[off + c] as i32).abs());
@@ -476,7 +558,10 @@ fn lupton_rgb_matches_cpu() {
                 assert_eq!(gpu_rgba[off + 3], 255);
             }
         }
-        assert!(max_diff <= 1, "GPU vs CPU Lupton RGB max_diff={max_diff} > 1");
+        assert!(
+            max_diff <= 1,
+            "GPU vs CPU Lupton RGB max_diff={max_diff} > 1"
+        );
     }
 }
 
@@ -492,9 +577,8 @@ fn batched_single_band_tiles_match_single_render() {
     let mut vals = vec![0u16; (w * h) as usize];
     for y in 0..h {
         for x in 0..w {
-            vals[(y * w + x) as usize] = (800.0
-                + 500.0 * (x as f32 * 0.02).sin()
-                + 350.0 * (y as f32 * 0.03).cos()) as u16;
+            vals[(y * w + x) as usize] =
+                (800.0 + 500.0 * (x as f32 * 0.02).sin() + 350.0 * (y as f32 * 0.03).cos()) as u16;
         }
     }
     let b0 = DecodedBand {
@@ -522,8 +606,16 @@ fn batched_single_band_tiles_match_single_render() {
         for tx in 0..4 {
             let u0 = 8.0 + (tx as f32) * 120.0;
             let v0 = 8.0 + (ty as f32) * 120.0;
-            u_vecs.push((0..n).map(|i| u0 + (i as f32) * (116.0 / n as f32)).collect::<Vec<_>>());
-            v_vecs.push((0..n).map(|i| v0 + (i as f32) * (116.0 / n as f32)).collect::<Vec<_>>());
+            u_vecs.push(
+                (0..n)
+                    .map(|i| u0 + (i as f32) * (116.0 / n as f32))
+                    .collect::<Vec<_>>(),
+            );
+            v_vecs.push(
+                (0..n)
+                    .map(|i| v0 + (i as f32) * (116.0 / n as f32))
+                    .collect::<Vec<_>>(),
+            );
         }
     }
     let uvs: Vec<(&[f32], &[f32])> = u_vecs
@@ -568,7 +660,10 @@ fn batched_single_band_tiles_match_single_render() {
                     },
                 )
                 .expect("warm single tile should render on GPU");
-            assert_eq!(batch[idx], single, "batched tile {idx} differed from single render");
+            assert_eq!(
+                batch[idx], single,
+                "batched tile {idx} differed from single render"
+            );
         }
     }
 }
@@ -586,10 +681,9 @@ fn sar_rgb_and_color_formula_match_cpu() {
         let mut vals = vec![0u16; (w * h) as usize];
         for y in 0..h {
             for x in 0..w {
-                vals[(y * w + x) as usize] = (base
-                    + amp * (x as f32 * 0.03).sin()
-                    + (amp * 0.5) * (y as f32 * 0.04).cos())
-                    .max(5.0) as u16;
+                vals[(y * w + x) as usize] =
+                    (base + amp * (x as f32 * 0.03).sin() + (amp * 0.5) * (y as f32 * 0.04).cos())
+                        .max(5.0) as u16;
             }
         }
         DecodedBand {
@@ -617,8 +711,12 @@ fn sar_rgb_and_color_formula_match_cpu() {
     ];
 
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
-    let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
+    let u_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
+        .collect();
+    let v_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + (i as f32 / n as f32) * 246.0)
+        .collect();
     let style = RgbStyle {
         rescale_min: [15.0, 10.0, 0.0],
         rescale_max: [35.0, 30.0, 15.0],
@@ -652,16 +750,28 @@ fn sar_rgb_and_color_formula_match_cpu() {
         for py in (8..n - 8).step_by(23) {
             for px in (8..n - 8).step_by(23) {
                 let p0 = cogzilla_kernel::sample_general_scaled(
-                    &srcs[0], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[0],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let p1 = cogzilla_kernel::sample_general_scaled(
-                    &srcs[1], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[1],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let vv = 10.0 * p0.log10();
                 let vh = 10.0 * p1.log10();
-                let [cr, cg, cb] = cf.apply([((vv - style.rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8,
+                let [cr, cg, cb] = cf.apply([
+                    ((vv - style.rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8,
                     ((vh - style.rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8,
-                    (((vv - vh) - style.rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8,]);
+                    (((vv - vh) - style.rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8,
+                ]);
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba[off + 3], 255);
                 max_diff = max_diff
@@ -670,7 +780,10 @@ fn sar_rgb_and_color_formula_match_cpu() {
                     .max((cb as i32 - rgba[off + 2] as i32).abs());
             }
         }
-        assert!(max_diff <= 4, "SAR RGB + ColorFormula max channel diff {max_diff} > 4");
+        assert!(
+            max_diff <= 4,
+            "SAR RGB + ColorFormula max channel diff {max_diff} > 4"
+        );
     }
 }
 
@@ -693,12 +806,9 @@ fn color_formula_and_custom_lut_folding_match_cpu() {
         cogzilla_kernel::CustomColormap::from_rgba_palette(&entries),
         cogzilla_kernel::ColormapKeys::Rescaled,
     );
-    let folded = GpuBackend::resolve_styled_rgb_lut(
-        ColormapName::Viridis,
-        Some(&opaque_cmap),
-        Some(&cf),
-    )
-    .expect("opaque rescaled custom colormap + ColorFormula should fold");
+    let folded =
+        GpuBackend::resolve_styled_rgb_lut(ColormapName::Viridis, Some(&opaque_cmap), Some(&cf))
+            .expect("opaque rescaled custom colormap + ColorFormula should fold");
 
     let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU LUT formula test (no adapter)");
@@ -726,8 +836,12 @@ fn color_formula_and_custom_lut_folding_match_cpu() {
     let refs = [Some(&band)];
     let src = BandSource::new(w, h, w, h, 0, 0, 1, 1, &refs);
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + i as f32 * (246.0 / n as f32)).collect();
-    let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + i as f32 * (246.0 / n as f32)).collect();
+    let u_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + i as f32 * (246.0 / n as f32))
+        .collect();
+    let v_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + i as f32 * (246.0 / n as f32))
+        .collect();
     let style = SingleBandStyle {
         rescale_min: 100.0,
         rescale_max: 1400.0,
@@ -831,8 +945,12 @@ fn custom_expr_rgb_and_color_formula_match_cpu() {
         format: OutputFormat::RawRgba,
     };
     let n = 512usize;
-    let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + i as f32 * (246.0 / n as f32)).collect();
-    let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + i as f32 * (246.0 / n as f32)).collect();
+    let u_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + i as f32 * (246.0 / n as f32))
+        .collect();
+    let v_coords: Vec<f32> = (0..n)
+        .map(|i| 4.0 + i as f32 * (246.0 / n as f32))
+        .collect();
 
     if let Some(rgba) = gpu.try_render_bbox_expr_rgb(
         BboxCoordSource::Separable {
@@ -862,20 +980,37 @@ fn custom_expr_rgb_and_color_formula_match_cpu() {
         for py in (8..n - 8).step_by(29) {
             for px in (8..n - 8).step_by(29) {
                 let s0 = cogzilla_kernel::sample_general_scaled(
-                    &srcs[0], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[0],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let s1 = cogzilla_kernel::sample_general_scaled(
-                    &srcs[1], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[1],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let s2 = cogzilla_kernel::sample_general_scaled(
-                    &srcs[2], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                    &srcs[2],
+                    u_coords[px],
+                    v_coords[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Lanczos,
                 );
                 let vr = (s0 - s1) / (s0 + s1);
                 let vg = s1 * 0.001;
                 let vb = s2.sqrt() * 0.02;
-                let [cr, cg, cb] = cf.apply([((vr - style.rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8,
+                let [cr, cg, cb] = cf.apply([
+                    ((vr - style.rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8,
                     ((vg - style.rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8,
-                    ((vb - style.rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8,]);
+                    ((vb - style.rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8,
+                ]);
                 let off = (py * n + px) * 4;
                 assert_eq!(rgba[off + 3], 255);
                 max_diff = max_diff
@@ -1002,12 +1137,14 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                     let off = (py * dst_n + px) * 4;
                     if !cv.is_finite() {
                         assert_eq!(
-                            cm_rgba[off + 3], 0,
+                            cm_rgba[off + 3],
+                            0,
                             "colormap nodata alpha mismatch at ({px},{py}) scale={scale} mode={mode:?}"
                         );
                     } else {
                         assert_eq!(
-                            cm_rgba[off + 3], 255,
+                            cm_rgba[off + 3],
+                            255,
                             "colormap valid alpha mismatch at ({px},{py}) scale={scale} mode={mode:?}"
                         );
                         let ci = ((cv - 0.0) * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
@@ -1052,13 +1189,28 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                     let off = (py * dst_n + px) * 4;
                     let c = [
                         cogzilla_kernel::sample_general_scaled(
-                            s0, u_coords[px], v_coords[py], eff_scale, eff_scale, mode,
+                            s0,
+                            u_coords[px],
+                            v_coords[py],
+                            eff_scale,
+                            eff_scale,
+                            mode,
                         ),
                         cogzilla_kernel::sample_general_scaled(
-                            s1, u_coords[px], v_coords[py], eff_scale, eff_scale, mode,
+                            s1,
+                            u_coords[px],
+                            v_coords[py],
+                            eff_scale,
+                            eff_scale,
+                            mode,
                         ),
                         cogzilla_kernel::sample_general_scaled(
-                            s2, u_coords[px], v_coords[py], eff_scale, eff_scale, mode,
+                            s2,
+                            u_coords[px],
+                            v_coords[py],
+                            eff_scale,
+                            eff_scale,
+                            mode,
                         ),
                     ];
                     if c.iter().all(|v| !v.is_finite()) {
@@ -1096,7 +1248,8 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
                     ExprBands {
                         cache_key: GpuBackend::multiband_key(
                             9102,
-                            0, DecodeMask::Apply,
+                            0,
+                            DecodeMask::Apply,
                             &[1, 2],
                             &rgb_srcs[..2],
                         ),
@@ -1117,10 +1270,20 @@ fn gpu_widened_downsampling_matches_cpu_parity() {
             for py in 0..dst_n {
                 for px in 0..dst_n {
                     let v0 = cogzilla_kernel::sample_general_scaled(
-                        s0, u_coords[px], v_coords[py], eff_scale, eff_scale, mode,
+                        s0,
+                        u_coords[px],
+                        v_coords[py],
+                        eff_scale,
+                        eff_scale,
+                        mode,
                     );
                     let v1 = cogzilla_kernel::sample_general_scaled(
-                        s1, u_coords[px], v_coords[py], eff_scale, eff_scale, mode,
+                        s1,
+                        u_coords[px],
+                        v_coords[py],
+                        eff_scale,
+                        eff_scale,
+                        mode,
                     );
                     let cv = v0 - v1;
                     let off = (py * dst_n + px) * 4;
@@ -1241,7 +1404,11 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
         q: 8.0,
     };
 
-    for mode in [ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::Lanczos] {
+    for mode in [
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::Lanczos,
+    ] {
         // 1. tile.rs `try_render_single_band_batch` at scale=2.0 (widened batch_tile.wgsl)
         let batch_style = SingleBandStyle {
             rescale_min: 0.0,
@@ -1417,7 +1584,10 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
                 if cv.is_finite() {
                     expr_max_err = expr_max_err.max((gv - cv).abs());
                 } else {
-                    assert!(gv.is_nan(), "expr f32 nodata mismatch at ({px},{py}) ({mode:?})");
+                    assert!(
+                        gv.is_nan(),
+                        "expr f32 nodata mismatch at ({px},{py}) ({mode:?})"
+                    );
                 }
             }
         }
@@ -1465,5 +1635,3 @@ async fn gpu_widened_downsampling_tile_batch_and_f32_paths_match_cpu() {
         "batch scale > 4.0 must return None to fall back to CPU"
     );
 }
-
-

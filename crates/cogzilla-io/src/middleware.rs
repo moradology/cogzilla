@@ -21,11 +21,11 @@ use crate::allowlist::UrlAllowlist;
 use crate::byte_store::ByteStore;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use std::sync::Arc;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::disk_cache::DiskBlockCache;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::limiter::OriginLimiterPool;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use std::sync::Arc;
 
 mod allowlist;
 mod cache;

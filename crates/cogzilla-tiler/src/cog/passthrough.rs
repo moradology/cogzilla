@@ -6,8 +6,8 @@ use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{OutputFormat, empty_tile_bytes};
 use cogzilla_proj::{CrsModel, tile_bounds_3857};
-use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig};
 use cogzilla_raster::SampleType;
+use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig};
 
 use crate::block_store::CogBlockStore;
 use crate::error::TilerError;
@@ -50,8 +50,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         ifd: &IfdMeta,
         req: TileDispatch<'_>,
     ) -> Result<Option<(Bytes, crate::dispatch::ExecutionReceipt)>, TilerError> {
-        let Some((tx, ty)) =
-            aligned_passthrough_tile_coord::<N>(crs, ifd, cog.index.nodata, req)
+        let Some((tx, ty)) = aligned_passthrough_tile_coord::<N>(crs, ifd, cog.index.nodata, req)
         else {
             return Ok(None);
         };
@@ -75,7 +74,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         let out = self
             .fetch_passthrough_block(cog, ifd_idx, ifd, tx, ty, offset, byte_len)
             .await?;
-        Ok(Some((out, crate::dispatch::ExecutionReceipt::passthrough())))
+        Ok(Some((
+            out,
+            crate::dispatch::ExecutionReceipt::passthrough(),
+        )))
     }
 
     /// Try zero-decode JPEG passthrough for `TilerOutputFormat::Auto` on a WebMercator XYZ tile.
@@ -113,7 +115,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             return Ok(None);
         }
         let crs = self.get_or_build_crs_arc(cog)?;
-        let (target_rx, target_ry) = cogzilla_proj::target_resolution_for_tile(&crs, req.tile, N as u32);
+        let (target_rx, target_ry) =
+            cogzilla_proj::target_resolution_for_tile(&crs, req.tile, N as u32);
         let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
         let ifd = &cog.index.ifds[ifd_idx];
         if ifd.compression != Compression::Jpeg || ifd.gcp_poly.is_some() {
@@ -198,10 +201,7 @@ pub(super) fn aligned_passthrough_tile_coord<const N: usize>(
     if (col1 - col0 - nf).abs() > TOL || (row1 - row0 - nf).abs() > TOL {
         return None;
     }
-    if col0 < -TOL
-        || row0 < -TOL
-        || col1 > ifd.width as f64 + TOL
-        || row1 > ifd.height as f64 + TOL
+    if col0 < -TOL || row0 < -TOL || col1 > ifd.width as f64 + TOL || row1 > ifd.height as f64 + TOL
     {
         return None;
     }

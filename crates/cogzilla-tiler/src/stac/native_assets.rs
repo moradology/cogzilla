@@ -27,6 +27,5 @@ pub async fn load_stac_item_cached<S: ByteStore>(
     load_stac_item_with_cache(cache, store, uri).await
 }
 
-
 #[cfg(test)]
 mod tests;

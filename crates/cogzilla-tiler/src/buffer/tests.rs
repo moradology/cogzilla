@@ -8,21 +8,81 @@ fn slab(vals: &[f32]) -> AlignedF32Slab {
 }
 
 fn sample_geobox(w: u32, h: u32) -> GeoBox {
-    GeoBox::from_bbox([0.0, 0.0, f64::from(w), f64::from(h)], CrsModel::WGS84, w, h).unwrap()
+    GeoBox::from_bbox(
+        [0.0, 0.0, f64::from(w), f64::from(h)],
+        CrsModel::WGS84,
+        w,
+        h,
+    )
+    .unwrap()
 }
 
 #[test]
 fn raster_planes_sample_type_len_empty_and_slice_views() {
     let cases: Vec<(RasterPlanes, SampleType, usize, bool, bool)> = vec![
-        (RasterPlanes::Bool(vec![0, 1, 2]), SampleType::Bool, 3, false, true),
-        (RasterPlanes::U8(vec![10, 20]), SampleType::Uint8, 2, false, true),
-        (RasterPlanes::I8(vec![-5, 5]), SampleType::Int8, 2, false, false),
-        (RasterPlanes::U16(vec![100]), SampleType::Uint16, 1, false, false),
-        (RasterPlanes::I16(vec![-100]), SampleType::Int16, 1, false, false),
-        (RasterPlanes::U32(vec![1000]), SampleType::Uint32, 1, false, false),
-        (RasterPlanes::I32(vec![-1000]), SampleType::Int32, 1, false, false),
-        (RasterPlanes::U64(vec![10_000]), SampleType::Uint64, 1, false, false),
-        (RasterPlanes::I64(vec![-10_000]), SampleType::Int64, 1, false, false),
+        (
+            RasterPlanes::Bool(vec![0, 1, 2]),
+            SampleType::Bool,
+            3,
+            false,
+            true,
+        ),
+        (
+            RasterPlanes::U8(vec![10, 20]),
+            SampleType::Uint8,
+            2,
+            false,
+            true,
+        ),
+        (
+            RasterPlanes::I8(vec![-5, 5]),
+            SampleType::Int8,
+            2,
+            false,
+            false,
+        ),
+        (
+            RasterPlanes::U16(vec![100]),
+            SampleType::Uint16,
+            1,
+            false,
+            false,
+        ),
+        (
+            RasterPlanes::I16(vec![-100]),
+            SampleType::Int16,
+            1,
+            false,
+            false,
+        ),
+        (
+            RasterPlanes::U32(vec![1000]),
+            SampleType::Uint32,
+            1,
+            false,
+            false,
+        ),
+        (
+            RasterPlanes::I32(vec![-1000]),
+            SampleType::Int32,
+            1,
+            false,
+            false,
+        ),
+        (
+            RasterPlanes::U64(vec![10_000]),
+            SampleType::Uint64,
+            1,
+            false,
+            false,
+        ),
+        (
+            RasterPlanes::I64(vec![-10_000]),
+            SampleType::Int64,
+            1,
+            false,
+            false,
+        ),
         (
             RasterPlanes::F16(vec![half::f16::from_f32(1.5)]),
             SampleType::Float16,
@@ -30,8 +90,20 @@ fn raster_planes_sample_type_len_empty_and_slice_views() {
             false,
             false,
         ),
-        (RasterPlanes::F32(slab(&[1.0, 2.0])), SampleType::Float32, 2, true, false),
-        (RasterPlanes::F64(vec![3.5]), SampleType::Float64, 1, false, false),
+        (
+            RasterPlanes::F32(slab(&[1.0, 2.0])),
+            SampleType::Float32,
+            2,
+            true,
+            false,
+        ),
+        (
+            RasterPlanes::F64(vec![3.5]),
+            SampleType::Float64,
+            1,
+            false,
+            false,
+        ),
         (
             RasterPlanes::ComplexF32(vec![[3.0, 4.0]]),
             SampleType::CFloat32,
@@ -137,7 +209,10 @@ fn raster_planes_from_f32_planes_and_zero_copy_band_slice() {
     let b1 = [4.0f32, 5.0, 6.0];
     let packed = RasterPlanes::from_f32_planes(&[&b0, &b1]);
     assert_eq!(packed.len(), 6);
-    assert_eq!(packed.as_f32_slice(), Some(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0][..]));
+    assert_eq!(
+        packed.as_f32_slice(),
+        Some(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0][..])
+    );
     assert_eq!(packed.band_f32_slice(0, 3), Some(&b0[..]));
     assert_eq!(packed.band_f32_slice(1, 3), Some(&b1[..]));
     assert_eq!(packed.band_f32_slice(2, 3), None);
@@ -249,7 +324,8 @@ fn band_meta_default_and_raster_buffer_dimensions() {
         },
         RasterMask::AllValid,
         vec![meta.clone(), meta],
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(buf.width(), 4);
     assert_eq!(buf.height(), 2);
     assert_eq!(buf.pixels(), 8);
@@ -503,11 +579,17 @@ fn band_slice_and_typed_slice_views_cover_all_dtypes_and_bounds() {
     .unwrap();
     assert!(matches!(
         sar.band_slice(0),
-        Some(BandSlice::ComplexF32Planar { re: &[1.0, 2.0], im: &[3.0, 4.0] })
+        Some(BandSlice::ComplexF32Planar {
+            re: &[1.0, 2.0],
+            im: &[3.0, 4.0]
+        })
     ));
     assert!(matches!(
         sar.band_slice(1),
-        Some(BandSlice::ComplexF64Planar { re: &[5.0, 6.0], im: &[7.0, 8.0] })
+        Some(BandSlice::ComplexF64Planar {
+            re: &[5.0, 6.0],
+            im: &[7.0, 8.0]
+        })
     ));
     assert!(sar.band_slice(2).is_none());
 }

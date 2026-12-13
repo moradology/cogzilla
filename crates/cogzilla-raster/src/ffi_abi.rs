@@ -448,7 +448,9 @@ pub fn validate_arrow_c_array(
             }
             let raw = &values[i * width..(i + 1) * width];
             let key_ok = match format {
-                ArrowFormat::Int(1) => i8::from_le_bytes([raw[0]]) >= 0 && (raw[0] as usize) < dict_len,
+                ArrowFormat::Int(1) => {
+                    i8::from_le_bytes([raw[0]]) >= 0 && (raw[0] as usize) < dict_len
+                }
                 ArrowFormat::Int(2) => {
                     let v = i16::from_le_bytes([raw[0], raw[1]]);
                     v >= 0 && (v as usize) < dict_len
@@ -464,7 +466,9 @@ pub fn validate_arrow_c_array(
                     v >= 0 && usize::try_from(v).is_ok_and(|u| u < dict_len)
                 }
                 ArrowFormat::Uint(1) => usize::from(raw[0]) < dict_len,
-                ArrowFormat::Uint(2) => usize::from(u16::from_le_bytes([raw[0], raw[1]])) < dict_len,
+                ArrowFormat::Uint(2) => {
+                    usize::from(u16::from_le_bytes([raw[0], raw[1]])) < dict_len
+                }
                 ArrowFormat::Uint(4) => {
                     usize::try_from(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
                         .is_ok_and(|u| u < dict_len)
@@ -503,7 +507,9 @@ pub fn validate_arrow_c_array(
         }
         ArrowFormat::Utf8 | ArrowFormat::Binary => {
             let n_offsets = end_idx.checked_add(1).ok_or("offset count overflow")?;
-            let off_bytes = n_offsets.checked_mul(4).ok_or("i32 offset bytes overflow")?;
+            let off_bytes = n_offsets
+                .checked_mul(4)
+                .ok_or("i32 offset bytes overflow")?;
             if offsets.len() < off_bytes {
                 return Err("i32 offsets buffer too short");
             }
@@ -527,7 +533,9 @@ pub fn validate_arrow_c_array(
         }
         ArrowFormat::LargeUtf8 | ArrowFormat::LargeBinary => {
             let n_offsets = end_idx.checked_add(1).ok_or("offset count overflow")?;
-            let off_bytes = n_offsets.checked_mul(8).ok_or("i64 offset bytes overflow")?;
+            let off_bytes = n_offsets
+                .checked_mul(8)
+                .ok_or("i64 offset bytes overflow")?;
             if offsets.len() < off_bytes {
                 return Err("i64 offsets buffer too short");
             }

@@ -61,7 +61,15 @@ pub(super) fn write_geo_zarr_v3_grid(dir: &Path, xs: &[f64], ys: &[f64], vals: &
         .group_attrs(json!({"crs": "EPSG:4326"}))
         .coord_f64("x", xs, json!({}))
         .coord_f64("y", ys, json!({}))
-        .array_meta("band", &[ys.len() as u64, xs.len() as u64], &[ys.len() as u64, xs.len() as u64], "float32", &["y", "x"], json!("NaN"), json!({}))
+        .array_meta(
+            "band",
+            &[ys.len() as u64, xs.len() as u64],
+            &[ys.len() as u64, xs.len() as u64],
+            "float32",
+            &["y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("band", &[0, 0], band_bytes)
         .write_to_dir(dir);
     dir.to_string_lossy().to_string()
@@ -80,11 +88,27 @@ pub(super) fn write_temporal_zarr_v3(dir: &Path) -> String {
     ZarrFixtureBuilder::v3()
         .consolidated(true)
         .group_attrs(json!({"crs": "EPSG:4326"}))
-        .array_meta("time", &[2], &[2], "int64", &["time"], json!(0), json!({"units": "days since 2024-01-01"}))
+        .array_meta(
+            "time",
+            &[2],
+            &[2],
+            "int64",
+            &["time"],
+            json!(0),
+            json!({"units": "days since 2024-01-01"}),
+        )
         .chunk("time", &[0], t_bytes)
         .coord_f64("x", &[0.5, 1.5, 2.5, 3.5], json!({}))
         .coord_f64("y", &[3.5, 2.5, 1.5, 0.5], json!({}))
-        .array_meta("band", &[2, 4, 4], &[2, 4, 4], "float32", &["time", "y", "x"], json!("NaN"), json!({}))
+        .array_meta(
+            "band",
+            &[2, 4, 4],
+            &[2, 4, 4],
+            "float32",
+            &["time", "y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("band", &[0, 0, 0], vals)
         .write_to_dir(dir);
     dir.to_string_lossy().to_string()

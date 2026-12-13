@@ -123,10 +123,9 @@ impl ZarrRemoteChunkCache {
             |claim| match claim {
                 FlightClaim::Hit(hit) => RangeClaim::Hit(hit),
                 FlightClaim::Follower(rx) => RangeClaim::Follower(rx),
-                FlightClaim::Owner(owner) => RangeClaim::Owner(OwnedRangeFlight {
-                    owner,
-                    cache: self,
-                }),
+                FlightClaim::Owner(owner) => {
+                    RangeClaim::Owner(OwnedRangeFlight { owner, cache: self })
+                }
             },
         )
     }
@@ -135,7 +134,11 @@ impl ZarrRemoteChunkCache {
         self.inner.get(uri).map(|c| c.bytes)
     }
 
-    pub async fn get_or_fetch<F, Fut>(&self, key: &str, fetch: F) -> Result<Option<Vec<u8>>, ZarrError>
+    pub async fn get_or_fetch<F, Fut>(
+        &self,
+        key: &str,
+        fetch: F,
+    ) -> Result<Option<Vec<u8>>, ZarrError>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Option<Bytes>, ZarrError>>,
@@ -394,9 +397,12 @@ impl ZarrDecodedChunkCache {
             |k| self.get(k),
             |claim| match claim {
                 FlightClaim::Hit(entry) => cogzilla_zarr::DecodedChunkClaim::Hit(entry),
-                FlightClaim::Owner(owner) => cogzilla_zarr::DecodedChunkClaim::Owner(Box::new(
-                    OwnedDecodedFlight { owner, cache: self },
-                )),
+                FlightClaim::Owner(owner) => {
+                    cogzilla_zarr::DecodedChunkClaim::Owner(Box::new(OwnedDecodedFlight {
+                        owner,
+                        cache: self,
+                    }))
+                }
                 FlightClaim::Follower(mut rx) => {
                     cogzilla_zarr::DecodedChunkClaim::Follower(Box::pin(async move {
                         loop {

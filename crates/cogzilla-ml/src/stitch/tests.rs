@@ -39,7 +39,14 @@ fn hann_stitch_reconstructs_linear_ramp_across_borders_and_nodata() {
             patches.push(StitchPatch {
                 patch_id: format!("p_{px}_{py}"),
                 epsg: 32610,
-                affine: [10.0, 0.0, 500_000.0 + f64::from(px) * 10.0, 0.0, -10.0, 4_200_000.0 - f64::from(py) * 10.0],
+                affine: [
+                    10.0,
+                    0.0,
+                    500_000.0 + f64::from(px) * 10.0,
+                    0.0,
+                    -10.0,
+                    4_200_000.0 - f64::from(py) * 10.0,
+                ],
                 width: 32,
                 height: 32,
                 channels: 1,
@@ -72,11 +79,20 @@ fn hann_strips_sharing_one_weight_buffer_match_the_full_grid_blend() {
     let patch = |i: usize, (px, py): (u32, u32), (w, h): (u32, u32)| StitchPatch {
         patch_id: format!("p{i}"),
         epsg: 32610,
-        affine: [10.0, 0.0, f64::from(px) * 10.0, 0.0, -10.0, -f64::from(py) * 10.0],
+        affine: [
+            10.0,
+            0.0,
+            f64::from(px) * 10.0,
+            0.0,
+            -10.0,
+            -f64::from(py) * 10.0,
+        ],
         width: w,
         height: h,
         channels: 1,
-        data: (0..w * h).map(|k| (i * 100) as f32 + (k % w) as f32 + 10.0 * (k / w) as f32).collect(),
+        data: (0..w * h)
+            .map(|k| (i * 100) as f32 + (k % w) as f32 + 10.0 * (k / w) as f32)
+            .collect(),
         exact_i64: None,
         valid_mask: None,
     };
@@ -108,9 +124,22 @@ fn hann_strips_sharing_one_weight_buffer_match_the_full_grid_blend() {
     let mut hann_wx = Vec::new();
     let strips: Vec<f32> = (0..h)
         .step_by(2)
-        .flat_map(|row| blend_strip(&patches, &layout, row, 2, BlendMode::Hann, f32::NAN, &mut hann_wx))
+        .flat_map(|row| {
+            blend_strip(
+                &patches,
+                &layout,
+                row,
+                2,
+                BlendMode::Hann,
+                f32::NAN,
+                &mut hann_wx,
+            )
+        })
         .collect();
-    assert_eq!(full.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), strips.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    assert_eq!(
+        full.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        strips.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -122,14 +151,27 @@ fn center_crop_preserves_exact_discrete_class_ids() {
             for x in 0..32u32 {
                 let gx = px + x;
                 // Discrete classes: 1 on left half, 2 on right half, 3 on bottom stripe.
-                let cls = if y >= 20 { 3.0 } else if gx < 24 { 1.0 } else { 2.0 };
+                let cls = if y >= 20 {
+                    3.0
+                } else if gx < 24 {
+                    1.0
+                } else {
+                    2.0
+                };
                 data.push(cls);
             }
         }
         patches.push(StitchPatch {
             patch_id: format!("c_{px}"),
             epsg: 32610,
-            affine: [10.0, 0.0, 500_000.0 + f64::from(px) * 10.0, 0.0, -10.0, 4_200_000.0],
+            affine: [
+                10.0,
+                0.0,
+                500_000.0 + f64::from(px) * 10.0,
+                0.0,
+                -10.0,
+                4_200_000.0,
+            ],
             width: 32,
             height: 32,
             channels: 1,
@@ -141,7 +183,10 @@ fn center_crop_preserves_exact_discrete_class_ids() {
     let (grid, w, h, _, _, _) = stitch_to_f32_grid(&patches, BlendMode::CenterCrop, 0.0).unwrap();
     assert_eq!((w, h), (48, 32));
     for &v in &grid {
-        assert!(v == 1.0 || v == 2.0 || v == 3.0, "unexpected fractional class {v}");
+        assert!(
+            v == 1.0 || v == 2.0 || v == 3.0,
+            "unexpected fractional class {v}"
+        );
     }
 }
 
@@ -323,19 +368,35 @@ async fn center_crop_vector_and_cog_preserve_large_i32_class_ids_across_f32_boun
     let cog = dir.join("classes.tif");
     stitch_patches(
         &patches,
-        &StitchConfig { blend: BlendMode::CenterCrop, out: cog.clone(), ..Default::default() },
+        &StitchConfig {
+            blend: BlendMode::CenterCrop,
+            out: cog.clone(),
+            ..Default::default()
+        },
     )
     .unwrap();
     let store = MemoryByteStore::new();
     store.insert("mem://classes.tif", std::fs::read(cog).unwrap());
-    let reader =
-        CogReader::open(std::sync::Arc::new(TilerContext::new(store, 1 << 20)), "mem://classes.tif")
-            .await
-            .unwrap();
-    assert_eq!(reader.cog.index.full_res().sample_type, cogzilla_tiler::SampleType::Int32);
-    let tiles = reader.ctx.get_blocks(&reader.cog, 0, &[Some(0)]).await.unwrap();
+    let reader = CogReader::open(
+        std::sync::Arc::new(TilerContext::new(store, 1 << 20)),
+        "mem://classes.tif",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reader.cog.index.full_res().sample_type,
+        cogzilla_tiler::SampleType::Int32
+    );
+    let tiles = reader
+        .ctx
+        .get_blocks(&reader.cog, 0, &[Some(0)])
+        .await
+        .unwrap();
     let band = &tiles[0].as_ref().unwrap().bands[0].data;
-    assert_eq!([band.get_f64(0), band.get_f64(1)], [16_777_216.0, 16_777_217.0]);
+    assert_eq!(
+        [band.get_f64(0), band.get_f64(1)],
+        [16_777_216.0, 16_777_217.0]
+    );
 
     // Also verify out-of-precision I64 class ID (> 2^53) is rejected rather than silently merged.
     let mut overflow_patch = patches[0].clone();
@@ -545,9 +606,12 @@ fn load_stitch_patches_filters_modality_in_tar_and_rejects_unknown_ext() {
     {
         let f = std::fs::File::create(&tar_path).unwrap();
         let mut tw = TarWriter::new(f);
-        tw.write_entry("p0.image.safetensors", &make_st(11.0)).unwrap();
-        tw.write_entry("p0.dem.safetensors", &make_st(55.0)).unwrap();
-        tw.write_entry("p0.mask.safetensors", &make_st(1.0)).unwrap();
+        tw.write_entry("p0.image.safetensors", &make_st(11.0))
+            .unwrap();
+        tw.write_entry("p0.dem.safetensors", &make_st(55.0))
+            .unwrap();
+        tw.write_entry("p0.mask.safetensors", &make_st(1.0))
+            .unwrap();
         tw.finish().unwrap();
     }
 
@@ -575,8 +639,13 @@ fn vector_coordinates_apply_nad27_shift_and_isobands_report_limit() {
     let grid =
         ContourGrid::from_pixel_classes([-0.5, -0.5, 1.5, 1.5], 2, 2, vec![0.0, 300.0, 0.0, 300.0])
             .unwrap();
-    let cfg = StitchConfig { isoband_increment: Some(1.0), ..Default::default() };
-    let err = extract_vector_features(&grid, &CrsModel::WGS84, &cfg).err().unwrap();
+    let cfg = StitchConfig {
+        isoband_increment: Some(1.0),
+        ..Default::default()
+    };
+    let err = extract_vector_features(&grid, &CrsModel::WGS84, &cfg)
+        .err()
+        .unwrap();
     assert!(err.to_string().contains("302 thresholds, limit is 256"));
 }
 
@@ -664,6 +733,9 @@ fn vectorize_isobands_rejects_f64_step_overflow() {
         vec![1e308, 1e308, 1e308, 1e308],
     )
     .unwrap();
-    let cfg = StitchConfig { isoband_increment: Some(0.5), ..Default::default() };
+    let cfg = StitchConfig {
+        isoband_increment: Some(0.5),
+        ..Default::default()
+    };
     assert!(extract_vector_features(&grid, &CrsModel::WGS84, &cfg).is_err());
 }

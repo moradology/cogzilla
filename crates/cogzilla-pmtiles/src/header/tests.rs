@@ -106,10 +106,22 @@ fn tile_within_bounds_accepts_z30_with_tight_e7_bounds() {
     assert!(h.tile_within_bounds(30, x, y));
 
     // Adjacent boundary-touching tiles at z30 must be rejected.
-    assert!(!h.tile_within_bounds(30, x - 1, y), "west neighbor touches aw=0");
-    assert!(!h.tile_within_bounds(30, x + 1, y), "east neighbor starts past ae=3e-7");
-    assert!(!h.tile_within_bounds(30, x, y - 1), "north neighbor touches an=0");
-    assert!(!h.tile_within_bounds(30, x, y + 1), "south neighbor ends past as=-3e-7");
+    assert!(
+        !h.tile_within_bounds(30, x - 1, y),
+        "west neighbor touches aw=0"
+    );
+    assert!(
+        !h.tile_within_bounds(30, x + 1, y),
+        "east neighbor starts past ae=3e-7"
+    );
+    assert!(
+        !h.tile_within_bounds(30, x, y - 1),
+        "north neighbor touches an=0"
+    );
+    assert!(
+        !h.tile_within_bounds(30, x, y + 1),
+        "south neighbor ends past as=-3e-7"
+    );
 
     // Clearly out-of-bounds tiles at z30 must be rejected.
     assert!(!h.tile_within_bounds(30, 0, 0));
@@ -129,8 +141,14 @@ fn tile_within_bounds_rejects_low_zoom_boundary_touching_and_oob_tiles() {
 
     assert!(h.tile_within_bounds(1, 0, 0));
     // Exact boundary-touching neighbors at z1
-    assert!(!h.tile_within_bounds(1, 1, 0), "east neighbor touches lon=0");
-    assert!(!h.tile_within_bounds(1, 0, 1), "south neighbor touches lat=0");
+    assert!(
+        !h.tile_within_bounds(1, 1, 0),
+        "east neighbor touches lon=0"
+    );
+    assert!(
+        !h.tile_within_bounds(1, 0, 1),
+        "south neighbor touches lat=0"
+    );
     // Diagonal out-of-bounds tile
     assert!(!h.tile_within_bounds(1, 1, 1));
 
@@ -178,7 +196,10 @@ fn tile_within_bounds_accepts_low_zoom_parent_of_tiny_archive() {
 fn xyz_wgs84_bounds_handles_high_zoom_without_shift_overflow() {
     for z in [63u8, 64, 100, 255] {
         let b = xyz_wgs84_bounds(z, 0, 0);
-        assert!(b.iter().all(|v| v.is_finite()), "z={z} produced non-finite bounds: {b:?}");
+        assert!(
+            b.iter().all(|v| v.is_finite()),
+            "z={z} produced non-finite bounds: {b:?}"
+        );
         assert_eq!(b[0], -180.0);
         assert!(b[0] <= b[2], "z={z} inverted lon bounds: {b:?}");
         assert!(b[1] <= b[3], "z={z} inverted lat bounds: {b:?}");

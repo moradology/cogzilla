@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use cogzilla_codec::{DecodedBand, DecodedTile};
 use cogzilla_io::{
-    CogSource, EntryBudget, EvictTarget, IoError,
-    RangeResponse, RemoteValidator, SingleflightLruCache,
+    CogSource, EntryBudget, EvictTarget, IoError, RangeResponse, RemoteValidator,
+    SingleflightLruCache,
 };
 use cogzilla_pmtiles::{DirEntry, MAX_METADATA_BYTES, PmTilesHeader, PmTilesMetadata};
 use dashmap::DashMap;
@@ -49,9 +49,7 @@ pub enum PmTilesFreshness {
     },
     /// Generic `ByteStore` or remote backend without validators: reused only within
     /// `remote_cache_ttl()` and evicted/reopened once the TTL is zero or expired.
-    Unversioned {
-        opened_at: Instant,
-    },
+    Unversioned { opened_at: Instant },
     /// Explicitly immutable backend that never requires revalidation.
     Immutable,
 }
@@ -127,7 +125,10 @@ impl PmTilesBackend {
         }
     }
 
-    pub(crate) async fn revalidate_remote(&self, validator: &RemoteValidator) -> Result<bool, IoError> {
+    pub(crate) async fn revalidate_remote(
+        &self,
+        validator: &RemoteValidator,
+    ) -> Result<bool, IoError> {
         match self {
             Self::Native(src) => src.revalidate_remote(validator).await,
             Self::Generic(reader) => reader.revalidate(validator).await,
@@ -186,7 +187,10 @@ impl OpenedPmTiles {
         }
     }
 
-    pub async fn metadata(&self, pmtiles: &PmTilesState) -> Result<Arc<PmTilesMetadata>, TilerError> {
+    pub async fn metadata(
+        &self,
+        pmtiles: &PmTilesState,
+    ) -> Result<Arc<PmTilesMetadata>, TilerError> {
         let meta = self
             .metadata
             .get_or_try_init(|| async {
@@ -281,7 +285,9 @@ impl PmTilesArchiveCache {
         max_entries: usize,
     ) -> bool {
         self.epoch_gate
-            .publish_if(expected_epoch, || self.insert_and_evict(key, entry, max_entries))
+            .publish_if(expected_epoch, || {
+                self.insert_and_evict(key, entry, max_entries)
+            })
             .is_some()
     }
 
@@ -308,11 +314,7 @@ impl PmTilesArchiveCache {
             .is_some()
     }
 
-    pub(crate) async fn lock_inflight(
-        &self,
-        store_id: u64,
-        url: &str,
-    ) -> ArchiveFlightGuard<'_> {
+    pub(crate) async fn lock_inflight(&self, store_id: u64, url: &str) -> ArchiveFlightGuard<'_> {
         self.epoch_gate
             .lock_flight(&archive_cache_key(store_id, url))
             .await
@@ -524,9 +526,8 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
                 }
                 Err(e) => return Err(TilerError::Io(IoError::Fs(e))),
             };
-            let unchanged = meta.len() == *len
-                && meta.modified().ok() == *mtime
-                && file_inode(&meta) == *inode;
+            let unchanged =
+                meta.len() == *len && meta.modified().ok() == *mtime && file_inode(&meta) == *inode;
             if !unchanged {
                 pmtiles
                     .archive_cache
@@ -564,7 +565,8 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
             }
             match entry.backend.revalidate_remote(validator).await {
                 Ok(true) => {
-                    last_checked_ms.store(opened_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    last_checked_ms
+                        .store(opened_at.elapsed().as_millis() as u64, Ordering::Relaxed);
                     Ok(true)
                 }
                 Ok(false) => {

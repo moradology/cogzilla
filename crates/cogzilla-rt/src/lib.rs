@@ -93,7 +93,14 @@ mod tests {
         ] {
             assert!(!is_local_or_non_remote_uri(remote), "{remote}");
         }
-        for local in ["file:///etc/passwd", "/tmp/a.tif", "rel/a.tif", "ftp://x/a", "mem://a", "/vsicurl/file:///etc/passwd"] {
+        for local in [
+            "file:///etc/passwd",
+            "/tmp/a.tif",
+            "rel/a.tif",
+            "ftp://x/a",
+            "mem://a",
+            "/vsicurl/file:///etc/passwd",
+        ] {
             assert!(is_local_or_non_remote_uri(local), "{local}");
         }
     }

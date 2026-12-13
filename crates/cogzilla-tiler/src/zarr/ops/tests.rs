@@ -41,7 +41,12 @@ fn build_zarr_render_spec_validates_buffers_and_complex_mode() {
 
     let mut p = default_render_spec_params();
     p.complex_mode = Some(ComplexMode::Coherence);
-    assert!(build_zarr_render_spec(p).unwrap_err().to_string().contains("requires 2 bands"));
+    assert!(
+        build_zarr_render_spec(p)
+            .unwrap_err()
+            .to_string()
+            .contains("requires 2 bands")
+    );
 
     let mut p = default_render_spec_params();
     p.complex_mode = Some(ComplexMode::Amplitude);
@@ -96,16 +101,31 @@ fn build_zarr_render_spec_handles_algorithms_expressions_cmap_and_formula() {
     // Invalid custom colormap JSON rejected.
     let mut p = default_render_spec_params();
     p.custom_colormap_json = Some("not json");
-    assert!(build_zarr_render_spec(p).unwrap_err().to_string().contains("invalid colormap JSON"));
+    assert!(
+        build_zarr_render_spec(p)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid colormap JSON")
+    );
 
     let mut p = default_render_spec_params();
     p.custom_colormap_json = Some(r#"{"a":"zz"}"#);
-    assert!(build_zarr_render_spec(p).unwrap_err().to_string().contains("invalid colormap JSON"));
+    assert!(
+        build_zarr_render_spec(p)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid colormap JSON")
+    );
 
     // Invalid color formula rejected.
     let mut p = default_render_spec_params();
     p.color_formula = Some("NotARealOp RGB 1.0");
-    assert!(build_zarr_render_spec(p).unwrap_err().to_string().contains("invalid color_formula"));
+    assert!(
+        build_zarr_render_spec(p)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid color_formula")
+    );
 }
 
 #[test]
@@ -119,33 +139,43 @@ fn validate_point_query_spec_rejects_vector_alg_and_spatial_expr() {
         custom_cmap: None,
         color_formula: None,
     };
-    let err = validate_point_query_spec(&vec_spec).unwrap_err().to_string();
+    let err = validate_point_query_spec(&vec_spec)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("vector outputs"), "unexpected err: {err}");
 
     let mut p = default_render_spec_params();
     p.expression = Some("focal_mean(b1, 1)");
     let spatial_spec = build_zarr_render_spec(p).unwrap();
-    let err = validate_point_query_spec(&spatial_spec).unwrap_err().to_string();
+    let err = validate_point_query_spec(&spatial_spec)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("2D neighborhood"), "unexpected err: {err}");
 }
 
 #[test]
 fn compile_zarr_pointwise_expressions_and_max_band() {
-    assert!(compile_zarr_pointwise_expressions("   ;  ", 1)
-        .unwrap_err()
-        .to_string()
-        .contains("empty expression"));
+    assert!(
+        compile_zarr_pointwise_expressions("   ;  ", 1)
+            .unwrap_err()
+            .to_string()
+            .contains("empty expression")
+    );
 
     let too_many = (0..17).map(|_| "b1").collect::<Vec<_>>().join(";");
-    assert!(compile_zarr_pointwise_expressions(&too_many, 1)
-        .unwrap_err()
-        .to_string()
-        .contains("max 16"));
+    assert!(
+        compile_zarr_pointwise_expressions(&too_many, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("max 16")
+    );
 
-    assert!(compile_zarr_pointwise_expressions("focal_mean(b1, 1)", 1)
-        .unwrap_err()
-        .to_string()
-        .contains("2D neighborhood"));
+    assert!(
+        compile_zarr_pointwise_expressions("focal_mean(b1, 1)", 1)
+            .unwrap_err()
+            .to_string()
+            .contains("2D neighborhood")
+    );
 
     // Singular vs plural band error messages.
     let err1 = compile_zarr_pointwise_expressions("b2 + 1", 1)
@@ -210,11 +240,34 @@ fn eval_zarr_expr_plane_and_scalar_f64() {
 
 #[test]
 fn parse_lon_lat_pair_handles_valid_and_invalid_inputs() {
-    assert_eq!(parse_lon_lat_pair(" 12.5 , -34.25 ", "lon,lat").unwrap(), (12.5, -34.25));
-    assert!(parse_lon_lat_pair("12.5", "lon,lat").unwrap_err().to_string().contains("lon,lat"));
-    assert!(parse_lon_lat_pair("abc,10", "lon,lat").unwrap_err().to_string().contains("invalid coordinates"));
-    assert!(parse_lon_lat_pair("NaN,10", "lon,lat").unwrap_err().to_string().contains("finite"));
-    assert!(parse_lon_lat_pair("10,inf", "lon,lat").unwrap_err().to_string().contains("finite"));
+    assert_eq!(
+        parse_lon_lat_pair(" 12.5 , -34.25 ", "lon,lat").unwrap(),
+        (12.5, -34.25)
+    );
+    assert!(
+        parse_lon_lat_pair("12.5", "lon,lat")
+            .unwrap_err()
+            .to_string()
+            .contains("lon,lat")
+    );
+    assert!(
+        parse_lon_lat_pair("abc,10", "lon,lat")
+            .unwrap_err()
+            .to_string()
+            .contains("invalid coordinates")
+    );
+    assert!(
+        parse_lon_lat_pair("NaN,10", "lon,lat")
+            .unwrap_err()
+            .to_string()
+            .contains("finite")
+    );
+    assert!(
+        parse_lon_lat_pair("10,inf", "lon,lat")
+            .unwrap_err()
+            .to_string()
+            .contains("finite")
+    );
 }
 
 #[test]
@@ -231,7 +284,12 @@ fn bbox_reprojection_roundtrip_antimeridian_and_polar_cases() {
     let wm_b = reproject_bbox_between_crs(b, &geo, &wm).unwrap();
     let back = zarr_bbox_to_wgs84(wm_b, &wm).unwrap();
     for i in 0..4 {
-        assert!((back[i] - b[i]).abs() < 1e-4, "idx {i}: {} vs {}", back[i], b[i]);
+        assert!(
+            (back[i] - b[i]).abs() < 1e-4,
+            "idx {i}: {} vs {}",
+            back[i],
+            b[i]
+        );
     }
 
     // Antimeridian crossing in reproject_zarr_wgs84_bounds (e < w).
@@ -244,8 +302,8 @@ fn bbox_reprojection_roundtrip_antimeridian_and_polar_cases() {
 
     // Polar stereographic containing the North Pole expands to full [-180, 180] and max_lat=90.
     let nps = CrsModel::from_epsg(3413).expect("NSIDC North Polar Stereographic");
-    let pole_wgs = zarr_bbox_to_wgs84([-100_000.0, -100_000.0, 100_000.0, 100_000.0], &nps)
-        .unwrap();
+    let pole_wgs =
+        zarr_bbox_to_wgs84([-100_000.0, -100_000.0, 100_000.0, 100_000.0], &nps).unwrap();
     assert_eq!(pole_wgs[0], -180.0);
     assert_eq!(pole_wgs[2], 180.0);
     assert_eq!(pole_wgs[3], 90.0);
@@ -332,8 +390,7 @@ fn resolve_zarr_contours_and_feature_bounds() {
 
     // Explicit invalid bbox (miny >= maxy) rejected.
     assert!(
-        resolve_zarr_contours_bounds(&geo, Some([0.0, 5.0, 2.0, 5.0]), None, None, None)
-            .is_err()
+        resolve_zarr_contours_bounds(&geo, Some([0.0, 5.0, 2.0, 5.0]), None, None, None).is_err()
     );
 
     // Feature bounds resolution.
@@ -419,20 +476,53 @@ async fn resolve_zarr_profile_target_falls_back_or_selects_coarser_pyramid_level
         .consolidated(true)
         .group_attrs(json!({ "multiscales": { "layout": [{ "asset": "0" }, { "asset": "1" }] } }))
         .group("0", json!({}))
-        .coord_f64("0/x", &[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5], json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}))
-        .coord_f64("0/y", &[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5], json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}))
-        .array_meta("0/dem", &[8, 8], &[8, 8], "<f4", &["y", "x"], json!("NaN"), json!({}))
+        .coord_f64(
+            "0/x",
+            &[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5],
+            json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}),
+        )
+        .coord_f64(
+            "0/y",
+            &[7.5, 6.5, 5.5, 4.5, 3.5, 2.5, 1.5, 0.5],
+            json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}),
+        )
+        .array_meta(
+            "0/dem",
+            &[8, 8],
+            &[8, 8],
+            "<f4",
+            &["y", "x"],
+            json!("NaN"),
+            json!({}),
+        )
         .group("1", json!({}))
-        .coord_f64("1/x", &[1.0, 3.0, 5.0, 7.0], json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}))
-        .coord_f64("1/y", &[7.0, 5.0, 3.0, 1.0], json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}))
-        .array_meta("1/dem", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({}));
+        .coord_f64(
+            "1/x",
+            &[1.0, 3.0, 5.0, 7.0],
+            json!({"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"}),
+        )
+        .coord_f64(
+            "1/y",
+            &[7.0, 5.0, 3.0, 1.0],
+            json!({"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"}),
+        )
+        .array_meta(
+            "1/dem",
+            &[4, 4],
+            &[4, 4],
+            "<f4",
+            &["y", "x"],
+            json!("NaN"),
+            json!({}),
+        );
     for (k, v) in b.build_files() {
         mem.insert(format!("{base}/{k}"), v);
     }
 
     let caches = Arc::new(ZarrCaches::new());
-    let (adapter, hierarchy, revision) =
-        open_store_and_hierarchy_url(&mem, &caches, base).await.expect("open");
+    let (adapter, hierarchy, revision) = open_store_and_hierarchy_url(&mem, &caches, base)
+        .await
+        .expect("open");
     let sel_var = select_variable(&hierarchy, Some("0"), Some("dem")).expect("sel_var");
     let grp0 = hierarchy.group(Some("0")).expect("grp0");
     let base_geo = caches

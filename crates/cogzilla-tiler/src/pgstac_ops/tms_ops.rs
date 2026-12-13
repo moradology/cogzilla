@@ -69,7 +69,13 @@ pub fn tms_tile_polygon_wgs84(
     let wgs84 = if tms_def.epsg == 4326 {
         bbox
     } else {
-        tms_def.crs_model().ok()?.transformer_to(&cogzilla_proj::CrsModel::WGS84).bounds(cogzilla_proj::Bounds::from_array(bbox)).ok().map(cogzilla_proj::Bounds::to_array)?
+        tms_def
+            .crs_model()
+            .ok()?
+            .transformer_to(&cogzilla_proj::CrsModel::WGS84)
+            .bounds(cogzilla_proj::Bounds::from_array(bbox))
+            .ok()
+            .map(cogzilla_proj::Bounds::to_array)?
     };
     Some(wgs84_bbox_polygon(clamp_wgs84_bbox(wgs84)))
 }
@@ -88,7 +94,11 @@ pub fn tms_tilejson_extent(
         .iter()
         .filter_map(|m| m.id.parse::<i64>().ok())
         .fold((i64::MAX, i64::MIN), |(lo, hi), z| (lo.min(z), hi.max(z)));
-    let (tms_min, tms_max) = if tms_min <= tms_max { (tms_min, tms_max) } else { (0, 24) };
+    let (tms_min, tms_max) = if tms_min <= tms_max {
+        (tms_min, tms_max)
+    } else {
+        (0, 24)
+    };
     let minzoom = minzoom.clamp(tms_min, tms_max);
     let maxzoom = maxzoom.clamp(minzoom, tms_max);
     if !has_meta_bounds {
@@ -118,13 +128,21 @@ pub fn grid_extent_wgs84_mercator(
     height: f64,
     edge_pts: &[(f64, f64)],
 ) -> ([f64; 4], Option<[f64; 4]>, i64, i64) {
-    let lonlat: Vec<(f64, f64)> = edge_pts.iter().map(|&(x, y)| crs.to_lonlat_deg(x, y)).collect();
+    let lonlat: Vec<(f64, f64)> = edge_pts
+        .iter()
+        .map(|&(x, y)| crs.to_lonlat_deg(x, y))
+        .collect();
     let span = |pts: &[(f64, f64)]| -> Option<[f64; 4]> {
         if pts.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
             return None;
         }
         Some(pts.iter().fold(
-            [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
             |a, p| [a[0].min(p.0), a[1].min(p.1), a[2].max(p.0), a[3].max(p.1)],
         ))
     };
@@ -132,7 +150,10 @@ pub fn grid_extent_wgs84_mercator(
     let merc_pts: Vec<(f64, f64)> = if *crs == CrsModel::WEB_MERCATOR {
         edge_pts.to_vec()
     } else {
-        lonlat.iter().map(|&(lon, lat)| lonlat_deg_to_mercator(lon, lat)).collect()
+        lonlat
+            .iter()
+            .map(|&(lon, lat)| lonlat_deg_to_mercator(lon, lat))
+            .collect()
     };
     let mercator = span(&merc_pts);
     let pixel_to_crs = Affine2D {
@@ -160,7 +181,11 @@ pub fn rings_on_grid(
         (bounds[3] - bounds[1]) / height as f64,
     );
     let on_grid = |&[lon, lat]: &[f64; 2]| {
-        let (across, up) = if mercator { lonlat_deg_to_mercator(lon, lat) } else { (lon, lat) };
+        let (across, up) = if mercator {
+            lonlat_deg_to_mercator(lon, lat)
+        } else {
+            (lon, lat)
+        };
         ((across - bounds[0]) / dx, (bounds[3] - up) / dy)
     };
     GridShape {
@@ -169,7 +194,11 @@ pub fn rings_on_grid(
             .iter()
             .map(|p| p.iter().map(|r| r.iter().map(on_grid).collect()).collect())
             .collect(),
-        lines: mask.lines().iter().map(|l| l.iter().map(on_grid).collect()).collect(),
+        lines: mask
+            .lines()
+            .iter()
+            .map(|l| l.iter().map(on_grid).collect())
+            .collect(),
         points: mask.points().iter().map(on_grid).collect(),
     }
 }
@@ -201,7 +230,9 @@ pub fn burn_polygon_mask(
 /// Histogram options for a float32 band (matching numpy's float32 `linspace` edges).
 pub fn float32_bins(opts: &StatsOptions, band: &[f64]) -> Result<StatsOptions, TilerError> {
     let mut out = opts.clone();
-    let Bins::Count(count) = opts.bins else { return Ok(out) };
+    let Bins::Count(count) = opts.bins else {
+        return Ok(out);
+    };
     if count == 0 {
         return Ok(out);
     }
@@ -219,13 +250,16 @@ pub fn float32_bins(opts: &StatsOptions, band: &[f64]) -> Result<StatsOptions, T
     } else {
         None
     };
-    out.bins = Bins::Edges(cogzilla_zonal::histogram::bin_edges(
-        count,
-        None,
-        opts.range,
-        data_min_max,
-        cogzilla_zonal::HistDtype::Float32,
-    ).map_err(|e| TilerError::BadRequest(e.to_string()))?);
+    out.bins = Bins::Edges(
+        cogzilla_zonal::histogram::bin_edges(
+            count,
+            None,
+            opts.range,
+            data_min_max,
+            cogzilla_zonal::HistDtype::Float32,
+        )
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?,
+    );
     Ok(out)
 }
 
@@ -252,7 +286,10 @@ pub fn compute_band_statistics_from_planes(
             .map(|c| c as f32 / cells)
             .collect()
     } else {
-        inside.iter().map(|&c| if c > 0 { 1.0 } else { 0.0 }).collect()
+        inside
+            .iter()
+            .map(|&c| if c > 0 { 1.0 } else { 0.0 })
+            .collect()
     };
     let mut out = serde_json::Map::new();
     for (n, (band, description)) in canvas.iter_mut().zip(descriptions).enumerate() {
@@ -296,8 +333,12 @@ pub fn wants_planes_mosaic(
 
 /// Whether planes band math can parse every expression of the request.
 pub fn planes_read_all_exprs(expr_raw: Option<&String>, assets: &[AssetSpec]) -> bool {
-    let reads = |e: &String| Program::parse(e, usize::from(u16::MAX)).is_ok_and(|p| p.arithmetic_only());
-    expr_raw.is_none_or(reads) && assets.iter().all(|a| a.expression.as_ref().is_none_or(reads))
+    let reads =
+        |e: &String| Program::parse(e, usize::from(u16::MAX)).is_ok_and(|p| p.arithmetic_only());
+    expr_raw.is_none_or(reads)
+        && assets
+            .iter()
+            .all(|a| a.expression.as_ref().is_none_or(reads))
 }
 
 /// Validate single-pass renderer asset constraints and return `(override_expr, override_bidx)`.
@@ -307,9 +348,12 @@ pub fn validate_renderer_assets(
     assets: &[AssetSpec],
     max_assets_per_scene: usize,
 ) -> Result<(Option<String>, Option<Vec<u16>>), TilerError> {
-    let unsupported = |what: &str| TilerError::BadRequest(format!("{what} is not supported by the renderer"));
+    let unsupported =
+        |what: &str| TilerError::BadRequest(format!("{what} is not supported by the renderer"));
     if assets.len() > max_assets_per_scene {
-        return Err(unsupported(&format!("more than {max_assets_per_scene} assets per item")));
+        return Err(unsupported(&format!(
+            "more than {max_assets_per_scene} assets per item"
+        )));
     }
     if selection.is_some_and(Selection::by_last_band) {
         return Err(unsupported("pixel_selection by the last band"));
@@ -318,7 +362,9 @@ pub fn validate_renderer_assets(
         [one] => {
             if let Some(expression) = &one.expression {
                 if expr_raw.is_some() {
-                    return Err(unsupported("an `expression` on top of an asset's own expression"));
+                    return Err(unsupported(
+                        "an `expression` on top of an asset's own expression",
+                    ));
                 }
                 if expression.contains(';') {
                     return Err(unsupported("an asset expression with several results"));
@@ -329,7 +375,9 @@ pub fn validate_renderer_assets(
                     return Err(unsupported("an `expression` over bands chosen with `bidx`"));
                 }
                 if !matches!(indexes.len(), 1 | 3) {
-                    return Err(unsupported("`bidx` with a number of bands other than one or three"));
+                    return Err(unsupported(
+                        "`bidx` with a number of bands other than one or three",
+                    ));
                 }
                 Ok((None, Some(indexes.clone())))
             } else {
@@ -338,7 +386,9 @@ pub fn validate_renderer_assets(
         }
         several => {
             if !several.iter().all(is_plain_asset) {
-                return Err(unsupported("options other than `bidx=1` when several assets are given"));
+                return Err(unsupported(
+                    "options other than `bidx=1` when several assets are given",
+                ));
             }
             Ok((None, None))
         }
@@ -381,7 +431,9 @@ pub fn parse_tms_tile_addr(
 ) -> Result<Option<(&'static TileMatrixDef, u32, u32)>, &'static str> {
     let _z = zs.parse::<i32>().map_err(|_| "z")?;
     let x = xs.parse::<u32>().map_err(|_| "x")?;
-    let Some(m) = tms_def.matrix_by_id(zs) else { return Ok(None) };
+    let Some(m) = tms_def.matrix_by_id(zs) else {
+        return Ok(None);
+    };
     if (x as u64) >= m.matrix_width || (y as u64) >= m.matrix_height {
         return Ok(None);
     }
@@ -489,7 +541,10 @@ pub fn resolve_part_bboxes(
         }
     };
     if is_invalid_bbox(out_bbox) {
-        if has_mask && out_bbox.iter().all(|c| c.is_finite()) && (out_bbox[0] == out_bbox[2] || out_bbox[1] == out_bbox[3]) {
+        if has_mask
+            && out_bbox.iter().all(|c| c.is_finite())
+            && (out_bbox[0] == out_bbox[2] || out_bbox[1] == out_bbox[3])
+        {
             return Ok(None);
         }
         return Err(TilerError::BadRequest(
@@ -518,7 +573,11 @@ pub fn resolve_item_bbox_placed(
         bbox
     } else {
         let wgs_bbox = to_wgs84(bbox, &given_crs)?;
-        if drawn_epsg == 4326 { wgs_bbox } else { reproj_wgs84(wgs_bbox, &drawn_crs)? }
+        if drawn_epsg == 4326 {
+            wgs_bbox
+        } else {
+            reproj_wgs84(wgs_bbox, &drawn_crs)?
+        }
     };
     if is_invalid_bbox(bounds) {
         return None;
@@ -546,7 +605,11 @@ pub fn coords_in_degrees(
                 raw.to_ascii_lowercase()
             ))
         })?;
-        if epsg == 4326 { (x, y) } else { crs.to_lonlat_deg(x, y) }
+        if epsg == 4326 {
+            (x, y)
+        } else {
+            crs.to_lonlat_deg(x, y)
+        }
     } else {
         (x, y)
     };

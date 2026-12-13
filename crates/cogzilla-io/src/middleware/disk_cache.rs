@@ -282,7 +282,8 @@ impl<S: ByteStore> ByteStore for DiskCachedStore<S> {
             let mut stale_keys = Vec::new();
 
             for (idx, req) in reqs_owned.iter().enumerate() {
-                let key = DiskBlockCache::range_key_bytes(&uri_owned, req.offset, u64::from(req.len));
+                let key =
+                    DiskBlockCache::range_key_bytes(&uri_owned, req.offset, u64::from(req.len));
                 if let Some(raw) = store.cache.get_by_key(key).await {
                     if let Some(decoded) = decode_disk_range(raw) {
                         let valid = match val_owned.as_ref() {
@@ -369,8 +370,7 @@ impl<S: ByteStore> ByteStore for DiskCachedStore<S> {
         max_bytes: usize,
         validator: Option<&RemoteValidator>,
     ) -> impl Future<Output = Result<crate::ConditionalBytes, IoError>> + MaybeSend {
-        self.inner
-            .get_object_conditional(uri, max_bytes, validator)
+        self.inner.get_object_conditional(uri, max_bytes, validator)
     }
 
     fn is_unchanged(

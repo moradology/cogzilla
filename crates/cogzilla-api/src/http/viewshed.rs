@@ -14,7 +14,11 @@ use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::open_query_urls;
 
 /// Parse and validate every viewshed parameter, so bad or missing input is a 400 before any I/O.
-fn parse_viewshed_request(pq: &ParsedQuery, raw_query: &str, ext: Option<&str>) -> Result<ViewshedRequest, TilerError> {
+fn parse_viewshed_request(
+    pq: &ParsedQuery,
+    raw_query: &str,
+    ext: Option<&str>,
+) -> Result<ViewshedRequest, TilerError> {
     let (mut lon, mut lat, mut radius) = (None, None, None);
     let (mut observer, mut target, mut k) = (1.7, 0.0, 0.13);
     for (key, v) in raw_query.split('&').filter_map(|p| p.split_once('=')) {
@@ -37,9 +41,13 @@ fn parse_viewshed_request(pq: &ParsedQuery, raw_query: &str, ext: Option<&str>) 
         *slot = Some(number(&key, v)?);
     }
     if pq.urls.is_empty() {
-        return Err(TilerError::BadRequest("missing required parameter: url".into()));
+        return Err(TilerError::BadRequest(
+            "missing required parameter: url".into(),
+        ));
     }
-    let need = |v: Option<f64>, name: &str| v.ok_or_else(|| TilerError::BadRequest(format!("missing required parameter: {name}")));
+    let need = |v: Option<f64>, name: &str| {
+        v.ok_or_else(|| TilerError::BadRequest(format!("missing required parameter: {name}")))
+    };
     let req = ViewshedRequest {
         lon: need(lon, "lon")?,
         lat: need(lat, "lat")?,
@@ -74,6 +82,17 @@ pub(super) async fn handle_cog_viewshed(
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
     let bands = scalar_band_request_for_contours(pq, &cogs, None)?;
     let ortho = pq.ortho_options();
-    let bounds = cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, &cogs[0], &ortho)?;
-    compute_cog_viewshed(&engine.tiler, &cogs, &bands, pq.nodata, pq.unscale, &ortho, bounds, &req).await
+    let bounds =
+        cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, &cogs[0], &ortho)?;
+    compute_cog_viewshed(
+        &engine.tiler,
+        &cogs,
+        &bands,
+        pq.nodata,
+        pq.unscale,
+        &ortho,
+        bounds,
+        &req,
+    )
+    .await
 }

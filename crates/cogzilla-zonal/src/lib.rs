@@ -81,7 +81,9 @@ pub mod error;
 pub mod geom_util;
 pub mod segment;
 pub mod zone_types;
-pub use geom_util::{finite_points_bounds, ring_lon_shifts, ring_signed_area, visit_densified_lonlat};
+pub use geom_util::{
+    finite_points_bounds, ring_lon_shifts, ring_signed_area, visit_densified_lonlat,
+};
 pub use segment::{SegmentBoundary, visit_segment_cells};
 
 pub use exactcover::{histogram, wgs84};
@@ -96,20 +98,20 @@ pub use self::band_stats::{
 };
 pub use self::crs::{
     BurnMerge, BurnMode, BurnedLabels, DEFAULT_MAX_BURN_BYTES, GridDesc, GroundMapping,
-    PolygonMask, PolygonMaskCrsExt, ZonalGeom, ZonalGeomParts, burn_zone_iter_to_grid, burn_zones_to_grid,
-    cell_areas_in_crs, compute_exact_grid_polygon_stats, compute_exact_grid_polygon_stats_f64,
-    compute_exact_grid_polygon_stats_in_crs, compute_exact_grid_polygon_stats_in_crs_f64,
-    covered_areas_for_with, covered_areas_with, ec_affine, ec_grid, extract_geojson_crs,
-    geom_kind_for_mask, lon_period_px, lonlat_to_dataset_crs, project_mask_to_grid,
-    zone_geometry_to_geojson, zone_value_to_json,
+    PolygonMask, PolygonMaskCrsExt, ZonalGeom, ZonalGeomParts, burn_zone_iter_to_grid,
+    burn_zones_to_grid, cell_areas_in_crs, compute_exact_grid_polygon_stats,
+    compute_exact_grid_polygon_stats_f64, compute_exact_grid_polygon_stats_in_crs,
+    compute_exact_grid_polygon_stats_in_crs_f64, covered_areas_for_with, covered_areas_with,
+    ec_affine, ec_grid, extract_geojson_crs, geom_kind_for_mask, lon_period_px,
+    lonlat_to_dataset_crs, project_mask_to_grid, zone_geometry_to_geojson, zone_value_to_json,
 };
 pub use self::error::{ErrorKind, ZonalError, ZonalErrorExt};
 pub use self::zone_types::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
 pub use exactcover::histogram::{HistDtype, bin_edges, bin_of, unsorted_weighted_counts};
 pub use exactcover::{
     AreaWeights, CellAreas, CellAreasView, CellWeight, Coverage, CoveredAreas, GeomKind,
-    GeomMeasure, Grid, GridKind, Histogram, HistogramSpec, ProjectedMask, Sample, StreamingZonalAcc,
-    Weighting, Window, ZonalWeights, weighted_stats,
+    GeomMeasure, Grid, GridKind, Histogram, HistogramSpec, ProjectedMask, Sample,
+    StreamingZonalAcc, Weighting, Window, ZonalWeights, weighted_stats,
 };
 
 /// Maximum total vertices of one zone geometry.

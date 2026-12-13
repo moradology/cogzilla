@@ -1,6 +1,6 @@
-use cogzilla_zonal::PolygonMaskCrsExt;
 use super::*;
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
+use cogzilla_zonal::PolygonMaskCrsExt;
 
 fn make_f64_tile(width: u32, height: u32, values: &[f64]) -> Arc<DecodedTile> {
     Arc::new(DecodedTile {
@@ -44,17 +44,38 @@ fn stitch_tiles_f64_and_stats_preserve_wide_precision_and_nodata_1157() {
         "coordinates": [[[0.0, 0.0], [3.0, 0.0], [3.0, 2.0], [0.0, 2.0], [0.0, 0.0]]]
     });
     let (full_pm, _) = PolygonMask::from_geojson_in_crs(&full_json, None).unwrap();
-    let full_proj = project_mask_to_grid(&full_pm, &CrsModel::WGS84, &grid_desc(&full_ifd), true).unwrap();
-    let geom = ExactGeomContext::build(&full_proj, &CrsModel::WGS84, &full_ifd.pixel_to_crs, None).unwrap();
+    let full_proj =
+        project_mask_to_grid(&full_pm, &CrsModel::WGS84, &grid_desc(&full_ifd), true).unwrap();
+    let geom = ExactGeomContext::build(&full_proj, &CrsModel::WGS84, &full_ifd.pixel_to_crs, None)
+        .unwrap();
     let opts = StatsOptions {
         area_weighted: false,
         ..StatsOptions::default()
     };
 
     // 1. uint32 samples with nodata 16_777_216 (16_777_217 collides with 16_777_216 in f32).
-    let u32_vals = [16_777_217.0, 16_777_216.0, 16_777_219.0, 0.0, 17.0, 2_147_483_651.0];
+    let u32_vals = [
+        16_777_217.0,
+        16_777_216.0,
+        16_777_219.0,
+        0.0,
+        17.0,
+        2_147_483_651.0,
+    ];
     let tiles = vec![Some(make_f64_tile(3, 2, &u32_vals))];
-    let stitched = win.stitch_tiles_f64(&Default::default(), &tiles, StitchTileSpec { band_in_tile: 0, tile_w: 3, tile_h: 2, eff_nodata: Some(16_777_216.0), scale_off: None }).unwrap();
+    let stitched = win
+        .stitch_tiles_f64(
+            &Default::default(),
+            &tiles,
+            StitchTileSpec {
+                band_in_tile: 0,
+                tile_w: 3,
+                tile_h: 2,
+                eff_nodata: Some(16_777_216.0),
+                scale_off: None,
+            },
+        )
+        .unwrap();
     let stats = geom.stats_for_plane_f64(&stitched, "b1", &opts).unwrap();
     assert_eq!(stats["count"].as_f64(), Some(5.0));
     assert_eq!(stats["masked_pixels"].as_f64(), Some(1.0));
@@ -63,10 +84,31 @@ fn stitch_tiles_f64_and_stats_preserve_wide_precision_and_nodata_1157() {
     assert_eq!(stats["sum"].as_f64(), Some(2_181_038_104.0));
 
     // 2. int32 max 2_147_483_627 must not round up to 2_147_483_648.
-    let i32_vals = [-100.0, 0.0, 16_777_217.0, 16_777_219.0, 42.0, 2_147_483_627.0];
+    let i32_vals = [
+        -100.0,
+        0.0,
+        16_777_217.0,
+        16_777_219.0,
+        42.0,
+        2_147_483_627.0,
+    ];
     let tiles_i32 = vec![Some(make_f64_tile(3, 2, &i32_vals))];
-    let stitched_i32 = win.stitch_tiles_f64(&Default::default(), &tiles_i32, StitchTileSpec { band_in_tile: 0, tile_w: 3, tile_h: 2, eff_nodata: None, scale_off: None }).unwrap();
-    let stats_i32 = geom.stats_for_plane_f64(&stitched_i32, "b1", &opts).unwrap();
+    let stitched_i32 = win
+        .stitch_tiles_f64(
+            &Default::default(),
+            &tiles_i32,
+            StitchTileSpec {
+                band_in_tile: 0,
+                tile_w: 3,
+                tile_h: 2,
+                eff_nodata: None,
+                scale_off: None,
+            },
+        )
+        .unwrap();
+    let stats_i32 = geom
+        .stats_for_plane_f64(&stitched_i32, "b1", &opts)
+        .unwrap();
     assert_eq!(stats_i32["count"].as_f64(), Some(6.0));
     assert_eq!(stats_i32["masked_pixels"].as_f64(), Some(0.0));
     assert_eq!(stats_i32["min"].as_f64(), Some(-100.0));
@@ -83,8 +125,22 @@ fn stitch_tiles_f64_and_stats_preserve_wide_precision_and_nodata_1157() {
         1_000_000.000_6,
     ];
     let tiles_f64 = vec![Some(make_f64_tile(3, 2, &f64_vals))];
-    let stitched_f64 = win.stitch_tiles_f64(&Default::default(), &tiles_f64, StitchTileSpec { band_in_tile: 0, tile_w: 3, tile_h: 2, eff_nodata: None, scale_off: None }).unwrap();
-    let stats_f64 = geom.stats_for_plane_f64(&stitched_f64, "b1", &opts).unwrap();
+    let stitched_f64 = win
+        .stitch_tiles_f64(
+            &Default::default(),
+            &tiles_f64,
+            StitchTileSpec {
+                band_in_tile: 0,
+                tile_w: 3,
+                tile_h: 2,
+                eff_nodata: None,
+                scale_off: None,
+            },
+        )
+        .unwrap();
+    let stats_f64 = geom
+        .stats_for_plane_f64(&stitched_f64, "b1", &opts)
+        .unwrap();
     assert_eq!(stats_f64["count"].as_f64(), Some(6.0));
     assert_eq!(stats_f64["masked_pixels"].as_f64(), Some(0.0));
     assert_eq!(stats_f64["min"].as_f64(), Some(1_000_000.000_1));
@@ -97,12 +153,15 @@ fn gcp_full_cell_area_weights_follow_quadratic_longitude() {
     let mut ties = Vec::new();
     for r in [0.0, 1.0, 2.0] {
         for c in [0.0, 1.0, 2.0] {
-            ties.extend([c, r, 0.0, c + c*c, r, 0.0]);
+            ties.extend([c, r, 0.0, c + c * c, r, 0.0]);
         }
     }
     let fit = cogzilla_raster::fit_gcps(&ties, false).unwrap();
     let gcp_affine = *fit.affine();
-    let gcp_poly = fit.poly().expect("quadratic GCPs must produce a GcpPoly").clone();
+    let gcp_poly = fit
+        .poly()
+        .expect("quadratic GCPs must produce a GcpPoly")
+        .clone();
     let mut ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(2, 1)
         .sample_type(cogzilla_raster::SampleType::Float32)
         .pixel_to_crs(gcp_affine)
@@ -115,9 +174,17 @@ fn gcp_full_cell_area_weights_follow_quadratic_longitude() {
     });
     let (pm, _) = PolygonMask::from_geojson_in_crs(&poly_json, None).unwrap();
     let grid = project_mask_to_grid(&pm, &CrsModel::WGS84, &grid_desc(&ifd), true).unwrap();
-    let ctx = ExactGeomContext::build(&grid, &CrsModel::WGS84, &ifd.pixel_to_crs, ifd.gcp_poly.as_deref()).unwrap();
+    let ctx = ExactGeomContext::build(
+        &grid,
+        &CrsModel::WGS84,
+        &ifd.pixel_to_crs,
+        ifd.gcp_poly.as_deref(),
+    )
+    .unwrap();
     assert_eq!(ctx.cov(), [1.0, 1.0]);
-    let stats = ctx.stats_for_plane(&[0.0, 30.0], "b1", &StatsOptions::default()).unwrap();
+    let stats = ctx
+        .stats_for_plane(&[0.0, 30.0], "b1", &StatsOptions::default())
+        .unwrap();
     assert!((stats["mean"].as_f64().unwrap() - 20.0).abs() < 1e-10);
 }
 
@@ -140,7 +207,10 @@ fn gcp_nonlinear_warp_line_measurement_uses_gcp_poly_not_affine() {
     }
     let fit = cogzilla_raster::fit_gcps(&tiepoints, false).expect("fit nonlinear GCPs");
     let gcp_affine = *fit.affine();
-    let gcp_poly = fit.poly().expect("quadratic GCPs must produce a GcpPoly").clone();
+    let gcp_poly = fit
+        .poly()
+        .expect("quadratic GCPs must produce a GcpPoly")
+        .clone();
 
     let crs = CrsModel::from_epsg(32610).unwrap();
     // Interior segment along row = 50 from col = 10 (x = 500_105) to col = 30 (x = 500_345):

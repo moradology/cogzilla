@@ -1,8 +1,8 @@
 //! Final image/GeoTIFF output wrapping and staging option selection.
 
+use crate::shims::GeoTiffWriteOptions;
 use bytes::Bytes;
 use cogzilla_kernel::OutputFormat;
-use crate::shims::GeoTiffWriteOptions;
 
 use crate::TilerError;
 use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_auto_image};

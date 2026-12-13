@@ -86,7 +86,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 3. Sample asset values at the item center
     let pt = reader.point(-9.5, 40.5, &PointOpts::default()).await?;
-    println!("point(-9.5, 40.5): bands={:?} values={:?}", pt.band_names, pt.values);
+    println!(
+        "point(-9.5, 40.5): bands={:?} values={:?}",
+        pt.band_names, pt.values
+    );
 
     Ok(())
 }

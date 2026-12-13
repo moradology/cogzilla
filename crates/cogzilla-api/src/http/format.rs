@@ -1,10 +1,10 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::output::select`].
 
 use crate::http::array_type;
-use cogzilla_tiler::OutputFormat;
-use cogzilla_tiler::RenderStyle;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::has_embedded_palette;
+use cogzilla_tiler::OutputFormat;
+use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::output::select as core_format;
 
 pub(super) use core_format::target_grid_cog;
@@ -12,7 +12,6 @@ pub(super) use core_format::{
     GEOTIFF_CONTENT_TYPE, ScientificJxlKind, StacAssetLike, data_band_count, default_band_count,
     may_be_f32_array, try_wrap_geotiff_fmt, try_wrap_geotiff_fmt_with_nodata, widest_sample_type,
 };
-
 
 fn output_inputs<'a>(
     pq: &'a ParsedQuery,
@@ -134,7 +133,10 @@ pub(super) enum RenderFormat {
         ct: &'static str,
     },
     /// Visual image output (including 16-bit PNG).
-    Image { render_fmt: OutputFormat, ct: &'static str },
+    Image {
+        render_fmt: OutputFormat,
+        ct: &'static str,
+    },
 }
 
 impl FormatRequest {
@@ -143,7 +145,11 @@ impl FormatRequest {
         ext.is_none() && pq.format_param.is_none()
     }
 
-    pub(super) fn from_request(ext: Option<&str>, pq: &ParsedQuery, (fmt, ct): (OutputFormat, &'static str)) -> Self {
+    pub(super) fn from_request(
+        ext: Option<&str>,
+        pq: &ParsedQuery,
+        (fmt, ct): (OutputFormat, &'static str),
+    ) -> Self {
         if Self::is_auto_request(ext, pq) {
             Self::Auto
         } else if ext.is_none() && pq.negotiation.is_chosen() {
@@ -153,29 +159,56 @@ impl FormatRequest {
         }
     }
 
-    pub(super) fn resolve(self, src: &FormatSource<'_>) -> Result<RenderFormat, cogzilla_tiler::TilerError> {
+    pub(super) fn resolve(
+        self,
+        src: &FormatSource<'_>,
+    ) -> Result<RenderFormat, cogzilla_tiler::TilerError> {
         let (Self::Explicit { fmt, ct } | Self::Negotiated { fmt, ct }) = self else {
             return Ok(RenderFormat::Auto);
         };
-        let FormatSource { pq, source_cog, style, sample_type, allow_f64, will_retype } = *src;
+        let FormatSource {
+            pq,
+            source_cog,
+            style,
+            sample_type,
+            allow_f64,
+            will_retype,
+        } = *src;
         // Staging is idempotent: a parsed `.tif`/`.jxl`/`.npy` and one already staged by
         // `build_tile_request_for_tms` (`RawF32`/`Npy`) resolve to the same render format.
         let staged = geotiff_render_format(fmt, ct, pq, source_cog, style, sample_type, allow_f64);
         let jxl_kind = wants_scientific_jxl(staged, ct, pq, source_cog, style, sample_type)?;
         let scientific = ct == GEOTIFF_CONTENT_TYPE
             || jxl_kind.is_some()
-            || matches!(staged, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64);
+            || matches!(
+                staged,
+                OutputFormat::RawF32
+                    | OutputFormat::RawF64
+                    | OutputFormat::Npy
+                    | OutputFormat::NpyF64
+            );
         Ok(if scientific {
             RenderFormat::Scientific {
                 render_fmt: staged,
                 jxl_kind,
-                geotiff_opts: crate::http::array_resolve::geotiff_stage_options(pq, staged, ct, will_retype),
+                geotiff_opts: crate::http::array_resolve::geotiff_stage_options(
+                    pq,
+                    staged,
+                    ct,
+                    will_retype,
+                ),
                 ct,
             }
         } else if wants_u16_png(staged, ct, pq, source_cog, style, sample_type) {
-            RenderFormat::Image { render_fmt: core_format::u16_png_render_format(source_cog, pq.return_mask), ct }
+            RenderFormat::Image {
+                render_fmt: core_format::u16_png_render_format(source_cog, pq.return_mask),
+                ct,
+            }
         } else {
-            RenderFormat::Image { render_fmt: staged, ct }
+            RenderFormat::Image {
+                render_fmt: staged,
+                ct,
+            }
         })
     }
 }
@@ -196,22 +229,67 @@ impl RenderFormat {
     /// Encode rendered bytes into the response body and content type.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finalize(
-        &self, data: bytes::Bytes, out_w: u32, out_h: u32, bbox: [f64; 4], epsg: u16,
-        jpeg_quality: u8, return_mask: bool, nodata: Option<&str>,
+        &self,
+        data: bytes::Bytes,
+        out_w: u32,
+        out_h: u32,
+        bbox: [f64; 4],
+        epsg: u16,
+        jpeg_quality: u8,
+        return_mask: bool,
+        nodata: Option<&str>,
     ) -> Result<(bytes::Bytes, &'static str), cogzilla_tiler::TilerError> {
         use cogzilla_tiler::output::finalize::try_finalize_image_output_with_nodata as finalize;
         match self {
             Self::Auto => finalize(
-                data, "image/png", OutputFormat::RawRgba, None, true, out_w, out_h, bbox, epsg,
-                jpeg_quality, return_mask, nodata, Default::default(),
+                data,
+                "image/png",
+                OutputFormat::RawRgba,
+                None,
+                true,
+                out_w,
+                out_h,
+                bbox,
+                epsg,
+                jpeg_quality,
+                return_mask,
+                nodata,
+                Default::default(),
             ),
-            Self::Scientific { render_fmt, jxl_kind, geotiff_opts, ct } => finalize(
-                data, ct, *render_fmt, *jxl_kind, false, out_w, out_h, bbox, epsg,
-                jpeg_quality, return_mask, nodata, *geotiff_opts,
+            Self::Scientific {
+                render_fmt,
+                jxl_kind,
+                geotiff_opts,
+                ct,
+            } => finalize(
+                data,
+                ct,
+                *render_fmt,
+                *jxl_kind,
+                false,
+                out_w,
+                out_h,
+                bbox,
+                epsg,
+                jpeg_quality,
+                return_mask,
+                nodata,
+                *geotiff_opts,
             ),
             Self::Image { render_fmt, ct } => finalize(
-                data, ct, *render_fmt, None, false, out_w, out_h, bbox, epsg,
-                jpeg_quality, return_mask, nodata, Default::default(),
+                data,
+                ct,
+                *render_fmt,
+                None,
+                false,
+                out_w,
+                out_h,
+                bbox,
+                epsg,
+                jpeg_quality,
+                return_mask,
+                nodata,
+                Default::default(),
             ),
         }
     }

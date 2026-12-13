@@ -43,7 +43,7 @@ pub use cogzilla_raster::Affine2D;
 pub use error::{ErrorKind, TmsError};
 pub use geobox::{DEFAULT_MAX_GEOBOX_DIM, GeoBox, SUBPIXEL_TOLERANCE};
 pub use tms::{
-    ALL_TMS, TileMatrixDef, TileRangeIter, TmsDef, get_tms_def_json, lookup_tms,
-    lookup_tms_or_err, tile_origin_span,
+    ALL_TMS, TileMatrixDef, TileRangeIter, TmsDef, get_tms_def_json, lookup_tms, lookup_tms_or_err,
+    tile_origin_span,
 };
 pub use utm::auto_utm_epsg;

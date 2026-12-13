@@ -44,12 +44,28 @@ async fn uncached_mvt_response_receives_etag_and_304() {
     let resp_304 = to_http_response(&engine, Ok((payload.clone(), ct)), Some(&etag));
     assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(resp_304.headers().get(ETAG).unwrap(), etag.as_str());
-    assert!(resp_304.into_body().collect().await.unwrap().to_bytes().is_empty());
+    assert!(
+        resp_304
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
 
     let resp_star = to_http_response(&engine, Ok((payload, ct)), Some("*"));
     assert_eq!(resp_star.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(resp_star.headers().get(ETAG).unwrap(), etag.as_str());
-    assert!(resp_star.into_body().collect().await.unwrap().to_bytes().is_empty());
+    assert!(
+        resp_star
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -59,13 +75,32 @@ async fn if_none_match_wildcard_returns_304_without_etag() {
     let engine = TileEngine::new(1024 * 1024);
     let payload = Bytes::from_static(br#"{"type":"FeatureCollection","features":[]}"#);
 
-    let resp_star = to_http_response(&engine, Ok((payload.clone(), "application/geo+json")), Some(" * "));
+    let resp_star = to_http_response(
+        &engine,
+        Ok((payload.clone(), "application/geo+json")),
+        Some(" * "),
+    );
     assert_eq!(resp_star.status(), StatusCode::NOT_MODIFIED);
-    assert!(resp_star.into_body().collect().await.unwrap().to_bytes().is_empty());
+    assert!(
+        resp_star
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
 
-    let resp_miss = to_http_response(&engine, Ok((payload.clone(), "application/geo+json")), Some("\"other\""));
+    let resp_miss = to_http_response(
+        &engine,
+        Ok((payload.clone(), "application/geo+json")),
+        Some("\"other\""),
+    );
     assert_eq!(resp_miss.status(), StatusCode::OK);
-    assert_eq!(resp_miss.into_body().collect().await.unwrap().to_bytes(), payload);
+    assert_eq!(
+        resp_miss.into_body().collect().await.unwrap().to_bytes(),
+        payload
+    );
 }
 
 #[tokio::test]
@@ -81,7 +116,11 @@ async fn cached_tile_with_failed_assets_sets_no_store_and_omits_etag() {
     let partial_tile = engine
         .tile_cache
         .get_or_render("mosaic/partial".into(), || async move {
-            Ok((Bytes::from_static(b"PARTIAL_PNG"), "image/png", partial_headers))
+            Ok((
+                Bytes::from_static(b"PARTIAL_PNG"),
+                "image/png",
+                partial_headers,
+            ))
         })
         .await
         .unwrap();
@@ -118,7 +157,10 @@ async fn cached_tile_with_failed_assets_sets_no_store_and_omits_etag() {
     attach_cached_headers(&mut normal_resp, &ok_extra, ok_failed);
 
     assert_eq!(normal_resp.status(), StatusCode::OK);
-    assert_eq!(normal_resp.headers().get(CACHE_CONTROL).unwrap(), cache_control_header());
+    assert_eq!(
+        normal_resp.headers().get(CACHE_CONTROL).unwrap(),
+        cache_control_header()
+    );
     let etag = normal_resp
         .headers()
         .get(ETAG)
@@ -131,7 +173,10 @@ async fn cached_tile_with_failed_assets_sets_no_store_and_omits_etag() {
 
     let resp_304 = to_http_response_cached(&engine, Ok(normal_tile), Some(&etag));
     assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
-    assert_eq!(resp_304.headers().get(CACHE_CONTROL).unwrap(), cache_control_header());
+    assert_eq!(
+        resp_304.headers().get(CACHE_CONTROL).unwrap(),
+        cache_control_header()
+    );
     assert_eq!(resp_304.headers().get(ETAG).unwrap(), etag.as_str());
 }
 
@@ -154,10 +199,7 @@ fn work_error_maps_to_413_and_503_with_retry_after_1755() {
         limit: 256,
     }));
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        busy.headers().get(hyper::header::RETRY_AFTER).unwrap(),
-        "1"
-    );
+    assert_eq!(busy.headers().get(hyper::header::RETRY_AFTER).unwrap(), "1");
 }
 
 #[test]
@@ -174,7 +216,10 @@ fn tagged_binary_response_304_sets_vary_accept_encoding_for_compressible_types_o
     );
     assert_eq!(resp_bin.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(
-        resp_bin.headers().get(hyper::header::VARY).and_then(|v| v.to_str().ok()),
+        resp_bin
+            .headers()
+            .get(hyper::header::VARY)
+            .and_then(|v| v.to_str().ok()),
         Some("Accept-Encoding")
     );
 
@@ -197,7 +242,10 @@ fn tagged_binary_response_304_sets_vary_accept_encoding_for_compressible_types_o
     );
     assert_eq!(resp_wild_json.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(
-        resp_wild_json.headers().get(hyper::header::VARY).and_then(|v| v.to_str().ok()),
+        resp_wild_json
+            .headers()
+            .get(hyper::header::VARY)
+            .and_then(|v| v.to_str().ok()),
         Some("Accept-Encoding")
     );
 
@@ -232,9 +280,18 @@ async fn cached_tile_and_binary_responses_unify_etag_304_geo_and_partial_headers
     let mut ok = to_http_response_cached(&engine, Ok(tile.clone()), None);
     attach_geo_headers_formatted(&mut ok, [0.0, 10.0, 20.0, 30.0], Some(4326), false, true);
     assert_eq!(ok.status(), StatusCode::OK);
-    assert_eq!(ok.headers().get("content-bbox").unwrap(), "0.0,10.0,20.0,30.0");
-    assert_eq!(ok.headers().get("content-crs").unwrap(), "<http://www.opengis.net/def/crs/EPSG/0/4326>");
-    assert_eq!(ok.headers().get("x-assets").unwrap(), "https://example.com/a.tif");
+    assert_eq!(
+        ok.headers().get("content-bbox").unwrap(),
+        "0.0,10.0,20.0,30.0"
+    );
+    assert_eq!(
+        ok.headers().get("content-crs").unwrap(),
+        "<http://www.opengis.net/def/crs/EPSG/0/4326>"
+    );
+    assert_eq!(
+        ok.headers().get("x-assets").unwrap(),
+        "https://example.com/a.tif"
+    );
     assert_eq!(ok.headers().get(ETAG).unwrap(), "\"tile-etag\"");
 
     // Matching weak/list If-None-Match -> 304 without content-bbox/content-crs.
@@ -260,24 +317,82 @@ async fn cached_tile_and_binary_responses_unify_etag_304_geo_and_partial_headers
     assert_eq!(partial.status(), StatusCode::OK);
     assert_eq!(partial.headers().get(CACHE_CONTROL).unwrap(), "no-store");
     assert!(partial.headers().get(ETAG).is_none());
-    assert_eq!(partial.headers().get("x-failed-assets").unwrap(), "https://example.com/bad.tif");
+    assert_eq!(
+        partial.headers().get("x-failed-assets").unwrap(),
+        "https://example.com/bad.tif"
+    );
 
     // cached_binary_response respects custom cache-control, distinct keys, stored validator, and 304.
     let cc = HeaderValue::from_static("public, max-age=120");
-    let bin_v1 = cached_binary_response(Bytes::from_static(b"zarr"), "image/png", None, Some("v1"), cc.clone(), None);
-    let bin_v2 = cached_binary_response(Bytes::from_static(b"zarr"), "image/png", None, Some("v2"), cc.clone(), None);
+    let bin_v1 = cached_binary_response(
+        Bytes::from_static(b"zarr"),
+        "image/png",
+        None,
+        Some("v1"),
+        cc.clone(),
+        None,
+    );
+    let bin_v2 = cached_binary_response(
+        Bytes::from_static(b"zarr"),
+        "image/png",
+        None,
+        Some("v2"),
+        cc.clone(),
+        None,
+    );
     assert_eq!(bin_v1.status(), StatusCode::OK);
     assert_eq!(bin_v1.headers().get(CACHE_CONTROL).unwrap(), &cc);
-    let etag_v1 = bin_v1.headers().get(ETAG).unwrap().to_str().unwrap().to_owned();
-    let etag_v2 = bin_v2.headers().get(ETAG).unwrap().to_str().unwrap().to_owned();
+    let etag_v1 = bin_v1
+        .headers()
+        .get(ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let etag_v2 = bin_v2
+        .headers()
+        .get(ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
     assert_ne!(etag_v1, etag_v2);
-    let bin_miss = cached_binary_response(Bytes::from_static(b"zarr"), "image/png", None, Some("v1"), cc.clone(), Some(&etag_v2));
+    let bin_miss = cached_binary_response(
+        Bytes::from_static(b"zarr"),
+        "image/png",
+        None,
+        Some("v1"),
+        cc.clone(),
+        Some(&etag_v2),
+    );
     assert_eq!(bin_miss.status(), StatusCode::OK);
-    let bin_304 = cached_binary_response(Bytes::from_static(b"zarr"), "image/png", None, Some("v1"), cc.clone(), Some(&etag_v1));
+    let bin_304 = cached_binary_response(
+        Bytes::from_static(b"zarr"),
+        "image/png",
+        None,
+        Some("v1"),
+        cc.clone(),
+        Some(&etag_v1),
+    );
     assert_eq!(bin_304.status(), StatusCode::NOT_MODIFIED);
-    assert!(bin_304.into_body().collect().await.unwrap().to_bytes().is_empty());
+    assert!(
+        bin_304
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
     let stored = HeaderValue::from_static("\"stored-etag\"");
-    let bin_stored = cached_binary_response(Bytes::from_static(b"zarr"), "image/png", Some(stored), Some("v1"), cc, Some("\"stored-etag\""));
+    let bin_stored = cached_binary_response(
+        Bytes::from_static(b"zarr"),
+        "image/png",
+        Some(stored),
+        Some("v1"),
+        cc,
+        Some("\"stored-etag\""),
+    );
     assert_eq!(bin_stored.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(bin_stored.headers().get(ETAG).unwrap(), "\"stored-etag\"");
 
@@ -291,13 +406,27 @@ async fn cached_tile_and_binary_responses_unify_etag_304_geo_and_partial_headers
         extra_headers: Arc::from([]),
     };
     let mut stac_crs84 = to_http_response_cached(&engine, Ok(mk_tile("\"e1\"")), None);
-    attach_tile_geo_headers_opts(&mut stac_crs84, "WorldCRS84Quad", 0, 0, 0, None, TileGeoOpts::from_pq(&pq_empty));
-    assert_eq!(stac_crs84.headers().get("content-crs").unwrap(), "<http://www.opengis.net/def/crs/OGC/0/CRS84>");
+    attach_tile_geo_headers_opts(
+        &mut stac_crs84,
+        "WorldCRS84Quad",
+        0,
+        0,
+        0,
+        None,
+        TileGeoOpts::from_pq(&pq_empty),
+    );
+    assert_eq!(
+        stac_crs84.headers().get("content-crs").unwrap(),
+        "<http://www.opengis.net/def/crs/OGC/0/CRS84>"
+    );
     let mut pg_crs84 = to_http_response_cached(&engine, Ok(mk_tile("\"e2\"")), None);
     let mut pg_opts = TileGeoOpts::from_pq(&pq_empty);
     pg_opts.use_python_float = true;
     attach_tile_geo_headers_opts(&mut pg_crs84, "WorldCRS84Quad", 0, 0, 0, None, pg_opts);
-    assert_eq!(pg_crs84.headers().get("content-crs").unwrap(), "<http://www.opengis.net/def/crs/EPSG/0/4326>");
+    assert_eq!(
+        pg_crs84.headers().get("content-crs").unwrap(),
+        "<http://www.opengis.net/def/crs/EPSG/0/4326>"
+    );
 }
 
 #[test]
@@ -321,19 +450,27 @@ fn working_mem_rejections_emit_structured_warn_logs_for_tiler_and_zarr() {
             self.0.insert(field.name().to_string(), value.to_string());
         }
         fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            self.0.insert(field.name().to_string(), format!("{value:?}"));
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
         }
     }
 
     impl Subscriber for Capture {
-        fn enabled(&self, _: &Metadata<'_>) -> bool { true }
-        fn new_span(&self, _: &span::Attributes<'_>) -> Id { Id::from_u64(1) }
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
         fn record(&self, _: &Id, _: &span::Record<'_>) {}
         fn record_follows_from(&self, _: &Id, _: &Id) {}
         fn event(&self, event: &Event<'_>) {
             let mut v = MapVisitor(BTreeMap::new());
             event.record(&mut v);
-            self.0.lock().unwrap().push((*event.metadata().level(), v.0));
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), v.0));
         }
         fn enter(&self, _: &Id) {}
         fn exit(&self, _: &Id) {}
@@ -345,8 +482,12 @@ fn working_mem_rejections_emit_structured_warn_logs_for_tiler_and_zarr() {
     // callsites in `log_working_mem_rejection`.
     struct KeepMultiDispatch;
     impl Subscriber for KeepMultiDispatch {
-        fn enabled(&self, _: &Metadata<'_>) -> bool { false }
-        fn new_span(&self, _: &span::Attributes<'_>) -> Id { Id::from_u64(1) }
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
         fn record(&self, _: &Id, _: &span::Record<'_>) {}
         fn record_follows_from(&self, _: &Id, _: &Id) {}
         fn event(&self, _: &Event<'_>) {}
@@ -358,8 +499,15 @@ fn working_mem_rejections_emit_structured_warn_logs_for_tiler_and_zarr() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let subscriber = Capture(Arc::clone(&events));
     tracing::subscriber::with_default(subscriber, || {
-        let busy = cogzilla_tiler::WorkError::Busy { needed: 500, available: 100, limit: 1000 };
-        let too_large = cogzilla_tiler::WorkError::TooLarge { needed: 2000, limit: 1000 };
+        let busy = cogzilla_tiler::WorkError::Busy {
+            needed: 500,
+            available: 100,
+            limit: 1000,
+        };
+        let too_large = cogzilla_tiler::WorkError::TooLarge {
+            needed: 2000,
+            limit: 1000,
+        };
         // Ensure both callsites are registered and their interest cache rebuilt
         // after `has_just_one` is cleared (covers any concurrent registration
         // already in flight before `_multi_dispatch` + `subscriber` were active).
@@ -369,11 +517,22 @@ fn working_mem_rejections_emit_structured_warn_logs_for_tiler_and_zarr() {
         tracing::callsite::rebuild_interest_cache();
         events.lock().unwrap().clear();
 
-        assert_eq!(error_to_full_http_response(&TilerError::Work(busy.clone())).status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(error_to_full_http_response(&TilerError::Work(too_large)).status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(error_to_full_http_response(&TilerError::Work(cogzilla_tiler::WorkError::Cancelled)).status(), StatusCode::from_u16(499).unwrap());
         assert_eq!(
-            crate::http::zarr::zarr_error_to_response(&cogzilla_tiler::ZarrError::Work(busy)).status(),
+            error_to_full_http_response(&TilerError::Work(busy.clone())).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            error_to_full_http_response(&TilerError::Work(too_large)).status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            error_to_full_http_response(&TilerError::Work(cogzilla_tiler::WorkError::Cancelled))
+                .status(),
+            StatusCode::from_u16(499).unwrap()
+        );
+        assert_eq!(
+            crate::http::zarr::zarr_error_to_response(&cogzilla_tiler::ZarrError::Work(busy))
+                .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
     });
@@ -383,14 +542,44 @@ fn working_mem_rejections_emit_structured_warn_logs_for_tiler_and_zarr() {
     for (level, _) in recorded.iter() {
         assert_eq!(*level, tracing::Level::WARN);
     }
-    assert_eq!(recorded[0].1.get("reason").map(String::as_str), Some("busy"));
-    assert_eq!(recorded[0].1.get("needed_bytes").map(String::as_str), Some("500"));
-    assert_eq!(recorded[0].1.get("available_bytes").map(String::as_str), Some("100"));
-    assert_eq!(recorded[0].1.get("limit_bytes").map(String::as_str), Some("1000"));
-    assert_eq!(recorded[0].1.get("live_bytes").map(String::as_str), Some("900"));
-    assert_eq!(recorded[1].1.get("reason").map(String::as_str), Some("too_large"));
-    assert_eq!(recorded[1].1.get("needed_bytes").map(String::as_str), Some("2000"));
-    assert_eq!(recorded[1].1.get("limit_bytes").map(String::as_str), Some("1000"));
-    assert_eq!(recorded[2].1.get("reason").map(String::as_str), Some("busy"));
-    assert_eq!(recorded[2].1.get("live_bytes").map(String::as_str), Some("900"));
+    assert_eq!(
+        recorded[0].1.get("reason").map(String::as_str),
+        Some("busy")
+    );
+    assert_eq!(
+        recorded[0].1.get("needed_bytes").map(String::as_str),
+        Some("500")
+    );
+    assert_eq!(
+        recorded[0].1.get("available_bytes").map(String::as_str),
+        Some("100")
+    );
+    assert_eq!(
+        recorded[0].1.get("limit_bytes").map(String::as_str),
+        Some("1000")
+    );
+    assert_eq!(
+        recorded[0].1.get("live_bytes").map(String::as_str),
+        Some("900")
+    );
+    assert_eq!(
+        recorded[1].1.get("reason").map(String::as_str),
+        Some("too_large")
+    );
+    assert_eq!(
+        recorded[1].1.get("needed_bytes").map(String::as_str),
+        Some("2000")
+    );
+    assert_eq!(
+        recorded[1].1.get("limit_bytes").map(String::as_str),
+        Some("1000")
+    );
+    assert_eq!(
+        recorded[2].1.get("reason").map(String::as_str),
+        Some("busy")
+    );
+    assert_eq!(
+        recorded[2].1.get("live_bytes").map(String::as_str),
+        Some("900")
+    );
 }

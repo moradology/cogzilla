@@ -1,4 +1,6 @@
-use cogzilla_proj::{CoordPlan, CrsModel, RpcCoeffs, RpcModel, RpcPlanSpec, RpcZoomExt, TileCoord, fit_gcps};
+use cogzilla_proj::{
+    CoordPlan, CrsModel, RpcCoeffs, RpcModel, RpcPlanSpec, RpcZoomExt, TileCoord, fit_gcps,
+};
 
 fn unit_rpc() -> RpcCoeffs {
     let mut sample = [0.0; 20];

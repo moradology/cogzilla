@@ -632,7 +632,9 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
         && srcs[0].same_grid_as(&srcs[2])
         && st >= 2
         && row_rgb.len() >= N * 3
-        && st.checked_mul(6).is_some_and(|min_bytes| rgb0.len() >= min_bytes)
+        && st
+            .checked_mul(6)
+            .is_some_and(|min_bytes| rgb0.len() >= min_bytes)
     {
         let bc_f = bc as f32;
         let br_f = br as f32;

@@ -1,17 +1,17 @@
 use super::*;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::MemoryByteStore;
-#[cfg(feature = "writer")]
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{ColormapName, ResampleMode};
 use cogzilla_proj::CrsModel;
+#[cfg(feature = "writer")]
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
-use cogzilla_tiff::fixture::GeoTiffBuilder;
 use crate::buffer::{BandBuffer, BandMeta, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::TilerContext;
 use crate::cog_reader::CogReader;
 use crate::ortho::OrthoOptions;
 use crate::plan::TilerOutputFormat;
+use cogzilla_tiff::fixture::GeoTiffBuilder;
 
 fn make_sf_wgs84_cog_bytes() -> Vec<u8> {
     GeoTiffBuilder::new(32, 32)
@@ -59,16 +59,23 @@ async fn geotiff_utm_crs_tagging_via_cog_reader_and_encode_raster_buffer() {
     assert_eq!(parsed_render.geo_keys.geographic_type, None);
 
     // 2. Generic encode_raster_buffer -> GeoTIFF must also carry EPSG:32610
-    let buf = reader.read(&utm_geobox, &ReadOpts::default()).await.unwrap();
+    let buf = reader
+        .read(&utm_geobox, &ReadOpts::default())
+        .await
+        .unwrap();
     let encoded = encode_raster_buffer(&buf, &plan).unwrap();
     let parsed_generic = cogzilla_tiff::parse_cog(&encoded.bytes).unwrap();
     assert_eq!(parsed_generic.geo_keys.projected_cs_type, Some(32610));
     assert_eq!(parsed_generic.geo_keys.geographic_type, None);
 
     // 3. Explicit non-UTM projected EPSG via GeoBox::from_bbox_epsg (Albers EPSG:5070)
-    let albers_geobox =
-        GeoBox::from_bbox_epsg([-2_000_000.0, 1_500_000.0, -1_990_000.0, 1_510_000.0], 5070, 8, 8)
-            .unwrap();
+    let albers_geobox = GeoBox::from_bbox_epsg(
+        [-2_000_000.0, 1_500_000.0, -1_990_000.0, 1_510_000.0],
+        5070,
+        8,
+        8,
+    )
+    .unwrap();
     let mut slab = AlignedF32Slab::new_uninit(64);
     slab.as_mut_slice().fill(42.0);
     let albers_buf = RasterBuffer::try_new(
@@ -79,7 +86,8 @@ async fn geotiff_utm_crs_tagging_via_cog_reader_and_encode_raster_buffer() {
         },
         RasterMask::AllValid,
         vec![BandMeta::default()],
-    ).unwrap();
+    )
+    .unwrap();
     let albers_out = encode_raster_buffer(&albers_buf, &plan).unwrap();
     let parsed_albers = cogzilla_tiff::parse_cog(&albers_out.bytes).unwrap();
     assert_eq!(parsed_albers.geo_keys.projected_cs_type, Some(5070));
@@ -95,14 +103,16 @@ async fn geotiff_untaggable_crs_returns_error_instead_of_4326() {
     let reader = CogReader::open(ctx, "mem://sf.tif").await.unwrap();
 
     // Construct a custom Transverse Mercator GeoBox with no registered EPSG code.
-    let custom_tm = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::TransverseMercator(cogzilla_proj::TransverseMercator::new(
-        cogzilla_proj::Ellipsoid::WGS84,
-        12.345,
-        1.234,
-        0.9997,
-        123_456.0,
-        654_321.0,
-    )));
+    let custom_tm = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::TransverseMercator(
+        cogzilla_proj::TransverseMercator::new(
+            cogzilla_proj::Ellipsoid::WGS84,
+            12.345,
+            1.234,
+            0.9997,
+            123_456.0,
+            654_321.0,
+        ),
+    ));
     let untagged = GeoBox::from_bbox(
         [-2_000_000.0, 1_500_000.0, -1_990_000.0, 1_510_000.0],
         custom_tm,
@@ -136,7 +146,8 @@ async fn geotiff_untaggable_crs_returns_error_instead_of_4326() {
         },
         RasterMask::AllValid,
         vec![BandMeta::default()],
-    ).unwrap();
+    )
+    .unwrap();
     let encode_err = encode_raster_buffer(&buf, &plan);
     assert!(
         matches!(encode_err, Err(TilerError::BadRequest(_))),
@@ -160,7 +171,10 @@ async fn geotiff_roundtrip_preserves_coordinates_and_epsg_and_rejects_mismatch()
     let parsed = cogzilla_tiff::parse_cog(&rendered.bytes).unwrap();
     assert_eq!(parsed.epsg(), Some(32610));
     assert_eq!(parsed.full_res().pixel_to_crs, utm_geobox.affine);
-    assert_eq!((parsed.full_res().width, parsed.full_res().height), (16, 16));
+    assert_eq!(
+        (parsed.full_res().width, parsed.full_res().height),
+        (16, 16)
+    );
 
     // 2. Conflicting tag rejected at tagging boundary AND at GeoTIFF encode boundary
     assert!(matches!(
@@ -196,7 +210,8 @@ async fn geotiff_roundtrip_preserves_coordinates_and_epsg_and_rejects_mismatch()
         },
         RasterMask::AllValid,
         vec![BandMeta::default()],
-    ).unwrap();
+    )
+    .unwrap();
     let laea_out = encode_raster_buffer(&laea_buf, &plan).unwrap();
     let parsed_laea = cogzilla_tiff::parse_cog(&laea_out.bytes).unwrap();
     assert_eq!(parsed_laea.epsg(), Some(3035));
@@ -209,8 +224,7 @@ async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() 
     store.insert("mem://sf.tif", make_sf_wgs84_cog_bytes());
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
     let reader = CogReader::open(ctx, "mem://sf.tif").await.unwrap();
-    let geobox = GeoBox::from_bbox([-123.0, 37.0, -122.0, 38.0], CrsModel::WGS84, 8, 8)
-        .unwrap();
+    let geobox = GeoBox::from_bbox([-123.0, 37.0, -122.0, 38.0], CrsModel::WGS84, 8, 8).unwrap();
 
     let dem_plan = RenderPlan::new(
         RenderStyle::Dem {
@@ -240,18 +254,29 @@ async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() 
         "expected NotImplemented from encode_raster_buffer for Dem style, got {encode_err:?}"
     );
 
-    let mut bad_cases = vec![
-        (RenderStyle::MultiBand { bands_1based: vec![1] }, TilerOutputFormat::Raster(OutputFormat::Png)),
-    ];
+    let mut bad_cases = vec![(
+        RenderStyle::MultiBand {
+            bands_1based: vec![1],
+        },
+        TilerOutputFormat::Raster(OutputFormat::Png),
+    )];
     #[cfg(feature = "expr-vm")]
     bad_cases.push((
-        RenderStyle::ExprMulti { progs: vec![crate::ExprProgram::compile("b1").unwrap()] },
+        RenderStyle::ExprMulti {
+            progs: vec![crate::ExprProgram::compile("b1").unwrap()],
+        },
         TilerOutputFormat::Auto,
     ));
     for (style, fmt) in bad_cases {
         let bad = RenderPlan::new(style, fmt);
-        assert!(matches!(render_via_read(&reader, &geobox, &bad).await, Err(TilerError::BadRequest(_))));
-        assert!(matches!(encode_raster_buffer(&buf, &bad), Err(TilerError::BadRequest(_))));
+        assert!(matches!(
+            render_via_read(&reader, &geobox, &bad).await,
+            Err(TilerError::BadRequest(_))
+        ));
+        assert!(matches!(
+            encode_raster_buffer(&buf, &bad),
+            Err(TilerError::BadRequest(_))
+        ));
     }
 
     let two_band_buf = RasterBuffer::try_new(
@@ -262,17 +287,27 @@ async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() 
         },
         RasterMask::AllValid,
         vec![BandMeta::default(); 2],
-    ).unwrap();
+    )
+    .unwrap();
     let npy_plan = RenderPlan::new(
-        RenderStyle::MultiBand { bands_1based: vec![1, 2] },
+        RenderStyle::MultiBand {
+            bands_1based: vec![1, 2],
+        },
         TilerOutputFormat::Raster(OutputFormat::Npy),
     );
     let npy = encode_raster_buffer(&two_band_buf, &npy_plan).unwrap();
     assert_eq!(npy.content_type, raster_content_type(OutputFormat::Npy));
     assert!(npy.bytes.starts_with(b"\x93NUMPY"));
     let hdr_len = u16::from_le_bytes([npy.bytes[8], npy.bytes[9]]) as usize;
-    assert!(std::str::from_utf8(&npy.bytes[10..10 + hdr_len]).unwrap().contains("(2, 8, 8)"));
-    let vals: Vec<f32> = npy.bytes[10 + hdr_len..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    assert!(
+        std::str::from_utf8(&npy.bytes[10..10 + hdr_len])
+            .unwrap()
+            .contains("(2, 8, 8)")
+    );
+    let vals: Vec<f32> = npy.bytes[10 + hdr_len..]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
     assert_eq!(vals.len(), 128);
     assert!(vals[..64].iter().all(|&v| v == 1.5) && vals[64..].iter().all(|&v| v == 42.25));
 }
@@ -284,8 +319,7 @@ fn encode_raster_buffer_preserves_native_dtypes_and_rejects_unsupported() {
     use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
     use cogzilla_tiff::{Compression, Predictor};
 
-    let geobox = GeoBox::from_bbox([-123.0, 37.0, -122.0, 38.0], CrsModel::WGS84, 3, 2)
-        .unwrap();
+    let geobox = GeoBox::from_bbox([-123.0, 37.0, -122.0, 38.0], CrsModel::WGS84, 3, 2).unwrap();
     let plan = RenderPlan::new(
         RenderStyle::MultiBand {
             bands_1based: vec![1],
@@ -308,7 +342,8 @@ fn encode_raster_buffer_preserves_native_dtypes_and_rejects_unsupported() {
             },
             RasterMask::AllValid,
             vec![BandMeta::default()],
-        ).unwrap();
+        )
+        .unwrap();
         let out = encode_raster_buffer(&buf, &plan).unwrap();
         let parsed = cogzilla_tiff::parse_cog(&out.bytes).unwrap();
         assert_eq!(parsed.full_res().layout.sample_type, expected_type);
@@ -339,7 +374,8 @@ fn encode_raster_buffer_preserves_native_dtypes_and_rejects_unsupported() {
             },
             RasterMask::AllValid,
             vec![BandMeta::default()],
-        ).unwrap();
+        )
+        .unwrap();
         let err = encode_raster_buffer(&buf, &plan);
         assert!(
             matches!(err, Err(TilerError::BadRequest(_))),
@@ -372,7 +408,8 @@ fn encode_raster_buffer_preserves_rotated_sheared_affine() {
         },
         RasterMask::AllValid,
         vec![BandMeta::default()],
-    ).unwrap();
+    )
+    .unwrap();
     let plan = RenderPlan::new(
         RenderStyle::MultiBand {
             bands_1based: vec![1],
@@ -391,10 +428,10 @@ fn encode_raster_buffer_preserves_rotated_sheared_affine() {
 
 #[tokio::test]
 async fn raw_f64_and_npy_f64_preserve_f64_precision_through_cog_reader_and_encode_raster_buffer() {
-    use std::sync::Arc;
-    use cogzilla_io::MemoryByteStore;
     use crate::cog::TilerContext;
     use crate::cog_reader::CogReader;
+    use cogzilla_io::MemoryByteStore;
+    use std::sync::Arc;
 
     let precise = 1.0_f64 + 2.0_f64.powi(-40);
     assert_ne!(f64::from(precise as f32).to_bits(), precise.to_bits());
@@ -448,7 +485,8 @@ async fn raw_f64_and_npy_f64_preserve_f64_precision_through_cog_reader_and_encod
             storage,
             RasterMask::AllValid,
             vec![BandMeta::default()],
-        ).unwrap();
+        )
+        .unwrap();
 
         let raw_out = encode_raster_buffer(&buf, &raw_plan).unwrap();
         assert_eq!(raw_out.bytes.len(), 4 * 8);

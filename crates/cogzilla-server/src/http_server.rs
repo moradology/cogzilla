@@ -280,8 +280,14 @@ where
         graceful.shutdown().await;
         while connections.join_next().await.is_some() {}
     };
-    if tokio::time::timeout(Duration::from_secs(drain_secs), drain).await.is_err() {
-        tracing::warn!(timeout_secs = drain_secs, "graceful shutdown timed out; aborting connections");
+    if tokio::time::timeout(Duration::from_secs(drain_secs), drain)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            timeout_secs = drain_secs,
+            "graceful shutdown timed out; aborting connections"
+        );
         connections.shutdown().await;
     } else {
         tracing::info!("all in-flight connections drained");

@@ -284,7 +284,10 @@ fn build_auto_channels_default_single_two_three_and_four_band_selection() {
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].needed_stack_bands(), vec![1]);
-    assert_eq!(ch[0].fallback(), default_rescale_for_dtype(SampleType::Uint16, true));
+    assert_eq!(
+        ch[0].fallback(),
+        default_rescale_for_dtype(SampleType::Uint16, true)
+    );
 
     // Default 2-band -> single channel (band 1), is_three = false
     let (ch, is_three) = build_auto_channels(&default_query(), 2, SampleType::Uint8).unwrap();
@@ -299,7 +302,10 @@ fn build_auto_channels_default_single_two_three_and_four_band_selection() {
     assert_eq!(ch[0].needed_stack_bands(), vec![1]);
     assert_eq!(ch[1].needed_stack_bands(), vec![2]);
     assert_eq!(ch[2].needed_stack_bands(), vec![3]);
-    assert_eq!(ch[0].fallback(), default_rescale_for_dtype(SampleType::Uint16, false));
+    assert_eq!(
+        ch[0].fallback(),
+        default_rescale_for_dtype(SampleType::Uint16, false)
+    );
 
     // Explicit single band bidx=[3]
     let mut q = default_query();
@@ -308,7 +314,10 @@ fn build_auto_channels_default_single_two_three_and_four_band_selection() {
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
     assert_eq!(ch[0].needed_stack_bands(), vec![3]);
-    assert_eq!(ch[0].fallback(), default_rescale_for_dtype(SampleType::Float32, true));
+    assert_eq!(
+        ch[0].fallback(),
+        default_rescale_for_dtype(SampleType::Float32, true)
+    );
 
     // Explicit 3 bands bidx=[4, 3, 2]
     q.bidx = vec![4, 3, 2];
@@ -326,7 +335,10 @@ fn build_auto_channels_default_single_two_three_and_four_band_selection() {
     assert_eq!(ch.len(), 2);
     assert_eq!(ch[0].needed_stack_bands(), vec![2]);
     assert_eq!(ch[1].needed_stack_bands(), vec![5]);
-    assert_eq!(ch[0].fallback(), default_rescale_for_dtype(SampleType::Uint16, false));
+    assert_eq!(
+        ch[0].fallback(),
+        default_rescale_for_dtype(SampleType::Uint16, false)
+    );
 
     // Explicit 4 bands bidx=[1, 2, 3, 4] -> 4 Band channels, is_three = false
     q.bidx = vec![1, 2, 3, 4];
@@ -497,7 +509,10 @@ fn build_auto_channels_algorithms_and_dem_rejection() {
     let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Uint16).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
-    assert_eq!(ch[0].fallback(), default_rescale_for_dtype(SampleType::Uint16, true));
+    assert_eq!(
+        ch[0].fallback(),
+        default_rescale_for_dtype(SampleType::Uint16, true)
+    );
 
     // ceil/floor/cast with >= 3 bands -> 3 channels clamped to first 3, is_three = true
     let mut q = default_query();
@@ -534,7 +549,13 @@ fn build_auto_channels_algorithms_and_dem_rejection() {
     let (ch, is_three) = build_auto_channels(&q, 1, SampleType::Uint8).unwrap();
     assert!(!is_three);
     assert_eq!(ch.len(), 1);
-    assert!(matches!(ch[0], AutoChannel::Band { stack_band_1based: 1, .. }));
+    assert!(matches!(
+        ch[0],
+        AutoChannel::Band {
+            stack_band_1based: 1,
+            ..
+        }
+    ));
 }
 
 #[cfg(feature = "expr-vm")]
@@ -583,11 +604,19 @@ fn build_auto_channels_handles_4band_bsi_and_preset_default_rescale() {
         }
     ));
 
-    for (name, expected) in [("evi2", (-0.2, 0.8)), ("msavi", (-0.2, 0.8)), ("rvi", (0.0, 2.0))] {
+    for (name, expected) in [
+        ("evi2", (-0.2, 0.8)),
+        ("msavi", (-0.2, 0.8)),
+        ("rvi", (0.0, 2.0)),
+    ] {
         let mut q = default_query();
         q.expr_raw = Some(name.into());
         let (ch, _) = build_auto_channels(&q, 4, SampleType::Float32).unwrap();
-        assert_eq!(ch[0].fallback(), expected, "preset {name} fallback mismatch");
+        assert_eq!(
+            ch[0].fallback(),
+            expected,
+            "preset {name} fallback mismatch"
+        );
     }
 }
 
@@ -930,7 +959,14 @@ mod async_tests {
         store.with_sample(
             44,
             make_coarse_sample(vec![Some(make_tile_f64(
-                vec![vec![f64::NAN, 10.0, f64::INFINITY, 20.0, 30.0, f64::NEG_INFINITY]],
+                vec![vec![
+                    f64::NAN,
+                    10.0,
+                    f64::INFINITY,
+                    20.0,
+                    30.0,
+                    f64::NEG_INFINITY,
+                ]],
                 6,
                 1,
                 false,
@@ -985,14 +1021,7 @@ mod async_tests {
         let tile = make_tile_f64(vec![vec![10.0, 20.0, 30.0, 40.0]], 4, 1, false);
         store.with_sample(51, make_coarse_sample(vec![Some(tile)]));
 
-        let cog = synthetic_cog(
-            51,
-            1,
-            SampleType::Uint16,
-            vec![0.5],
-            vec![100.0],
-            None,
-        );
+        let cog = synthetic_cog(51, 1, SampleType::Uint16, vec![0.5], vec![100.0], None);
         let tiler = make_tiler(store.clone());
 
         // unscale = false -> raw [10, 40]
@@ -1128,9 +1157,19 @@ mod async_tests {
     async fn resolve_multi_cog_with_slot_bands_and_spectral_expr() {
         let store = MockBlockStore::default();
         // COG 71 has 2 bands; slot_bands selects band 2 (NIR = [30, 60, 90])
-        let tile1 = make_tile_f64(vec![vec![1.0, 1.0, 1.0], vec![30.0, 60.0, 90.0]], 3, 1, false);
+        let tile1 = make_tile_f64(
+            vec![vec![1.0, 1.0, 1.0], vec![30.0, 60.0, 90.0]],
+            3,
+            1,
+            false,
+        );
         // COG 72 has 2 bands; slot_bands selects band 1 (Red = [10, 20, 10])
-        let tile2 = make_tile_f64(vec![vec![10.0, 20.0, 10.0], vec![99.0, 99.0, 99.0]], 3, 1, false);
+        let tile2 = make_tile_f64(
+            vec![vec![10.0, 20.0, 10.0], vec![99.0, 99.0, 99.0]],
+            3,
+            1,
+            false,
+        );
         store.with_sample(71, make_coarse_sample(vec![Some(tile1)]));
         store.with_sample(72, make_coarse_sample(vec![Some(tile2)]));
 

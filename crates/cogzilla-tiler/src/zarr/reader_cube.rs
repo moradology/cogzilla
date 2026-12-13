@@ -49,7 +49,9 @@ impl<S: ByteStore> ZarrReader<S> {
         nodata: Option<f64>,
         unscale: bool,
     ) -> Result<TimeseriesPointsOutput, TilerError> {
-        let resolved = self.resolve_timeseries_axis(sel_params, decode_times).await?;
+        let resolved = self
+            .resolve_timeseries_axis(sel_params, decode_times)
+            .await?;
         let store_arc: Arc<dyn ZarrStore> = Arc::new(self.asset.store.clone());
         timeseries_at_points(ZarrPointsTimeseriesParams {
             store: store_arc,
@@ -80,7 +82,9 @@ impl<S: ByteStore> ZarrReader<S> {
         unscale: bool,
         stats_opts: &StatsOptions,
     ) -> Result<TimeseriesZonesOutput, TilerError> {
-        let resolved = self.resolve_timeseries_axis(sel_params, decode_times).await?;
+        let resolved = self
+            .resolve_timeseries_axis(sel_params, decode_times)
+            .await?;
         let store_arc: Arc<dyn ZarrStore> = Arc::new(self.asset.store.clone());
         timeseries_over_zones(ZarrZonesTimeseriesParams {
             store: store_arc,

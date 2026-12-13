@@ -12,7 +12,10 @@ async fn resp_json(resp: Resp) -> (StatusCode, Value) {
 #[test]
 fn item_picture_validation_precedes_renderer_selection() {
     for (method, rest) in [
-        (Method::GET, &["tiles", "WebMercatorQuad", "0", "0", "0.png"][..]),
+        (
+            Method::GET,
+            &["tiles", "WebMercatorQuad", "0", "0", "0.png"][..],
+        ),
         (Method::GET, &["bbox", "0,0,1,1.jpeg"]),
         (Method::POST, &["feature.webp"]),
         (Method::GET, &["preview", "16x16.tif"]),
@@ -20,13 +23,20 @@ fn item_picture_validation_precedes_renderer_selection() {
     ] {
         for (raw, expected) in [
             ("resampling=max", Some(StatusCode::UNPROCESSABLE_ENTITY)),
-            ("resampling=Bilinear", Some(StatusCode::UNPROCESSABLE_ENTITY)),
+            (
+                "resampling=Bilinear",
+                Some(StatusCode::UNPROCESSABLE_ENTITY),
+            ),
             ("rescale=p2,p98", Some(StatusCode::BAD_REQUEST)),
             ("rescale=0,", Some(StatusCode::BAD_REQUEST)),
             ("resampling=bilinear&rescale=0,10;20,30", None),
         ] {
             let q = crate::http::query::parse_searches_request(raw);
-            assert_eq!(item_path_error(&method, rest, &q.common, &q.pairs).map(|r| r.status()), expected, "{rest:?} {raw}");
+            assert_eq!(
+                item_path_error(&method, rest, &q.common, &q.pairs).map(|r| r.status()),
+                expected,
+                "{rest:?} {raw}"
+            );
         }
     }
 }
@@ -40,14 +50,21 @@ fn item_wmts_validates_embedded_tile_parameters() {
         ("resampling=bilinear&rescale=0,10&return_mask=false", None),
     ] {
         let q = crate::http::query::parse_searches_request(raw);
-        assert_eq!(item_path_error(&Method::GET, &["WMTSCapabilities.xml"], &q.common, &q.pairs).map(|r| r.status()), expected, "{raw}");
+        assert_eq!(
+            item_path_error(&Method::GET, &["WMTSCapabilities.xml"], &q.common, &q.pairs)
+                .map(|r| r.status()),
+            expected,
+            "{raw}"
+        );
     }
 }
 
 #[test]
 fn openapi_paths_contains_expected_pgstac_endpoints() {
     let paths = openapi_paths();
-    let obj = paths.as_object().expect("openapi_paths should return a JSON object");
+    let obj = paths
+        .as_object()
+        .expect("openapi_paths should return a JSON object");
     assert!(obj.contains_key("/searches/register"));
     assert!(obj.contains_key("/searches/list"));
     assert!(obj.contains_key("/searches/{search_id}/info"));
@@ -63,7 +80,11 @@ fn route_method_classifies_post_get_and_unknown_routes() {
         &["feature.png"][..],
         &["feature.tif", "extra"][..],
     ] {
-        assert_eq!(route_method(post_route), Some(Method::POST), "expected POST for {post_route:?}");
+        assert_eq!(
+            route_method(post_route),
+            Some(Method::POST),
+            "expected POST for {post_route:?}"
+        );
     }
 
     for get_route in [
@@ -81,7 +102,11 @@ fn route_method_classifies_post_get_and_unknown_routes() {
         &["bbox", "0,0,1,1", "256x256.png"][..],
         &["bbox", "0,0,1,1", "assets"][..],
     ] {
-        assert_eq!(route_method(get_route), Some(Method::GET), "expected GET for {get_route:?}");
+        assert_eq!(
+            route_method(get_route),
+            Some(Method::GET),
+            "expected GET for {get_route:?}"
+        );
     }
 
     for unknown in [
@@ -114,7 +139,10 @@ fn is_temporal_mosaic_route_matches_data_routes_and_excludes_metadata_and_assets
         &["feature", "256x256.png"][..],
         &["feature.png"][..],
     ] {
-        assert!(is_temporal_mosaic_route(temporal), "expected temporal=true for {temporal:?}");
+        assert!(
+            is_temporal_mosaic_route(temporal),
+            "expected temporal=true for {temporal:?}"
+        );
     }
 
     for non_temporal in [
@@ -130,7 +158,10 @@ fn is_temporal_mosaic_route_matches_data_routes_and_excludes_metadata_and_assets
         &["feature.png", "extra"][..],
         &["features"][..],
     ] {
-        assert!(!is_temporal_mosaic_route(non_temporal), "expected temporal=false for {non_temporal:?}");
+        assert!(
+            !is_temporal_mosaic_route(non_temporal),
+            "expected temporal=false for {non_temporal:?}"
+        );
     }
 }
 
@@ -154,7 +185,10 @@ async fn check_algorithm_params_handles_unread_json_and_algorithm_errors() {
     let (status, body) = resp_json(resp).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["detail"][0]["type"], "value_error");
-    assert_eq!(body["detail"][0]["loc"], json!(["query", "algorithm_params"]));
+    assert_eq!(
+        body["detail"][0]["loc"],
+        json!(["query", "algorithm_params"])
+    );
     assert_eq!(body["detail"][0]["input"], "{not-json");
 
     // Only algorithm_error set -> 400 Bad Request with error message
@@ -178,26 +212,42 @@ async fn item_path_error_checks_method_path_validation_and_algorithm_params() {
     assert!(item_path_error(&Method::GET, &["info"], &pq, &[]).is_none());
 
     // Wrong method on GET-only route -> 405 with Allow: GET
-    let resp = item_path_error(&Method::POST, &["info"], &pq, &[])
-        .expect("POST on info should be 405");
+    let resp =
+        item_path_error(&Method::POST, &["info"], &pq, &[]).expect("POST on info should be 405");
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(resp.headers().get("allow").and_then(|v| v.to_str().ok()), Some("GET"));
+    assert_eq!(
+        resp.headers().get("allow").and_then(|v| v.to_str().ok()),
+        Some("GET")
+    );
 
     // Wrong method on POST-only route -> 405 with Allow: POST
     let resp = item_path_error(&Method::GET, &["feature"], &pq, &[])
         .expect("GET on feature should be 405");
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(resp.headers().get("allow").and_then(|v| v.to_str().ok()), Some("POST"));
+    assert_eq!(
+        resp.headers().get("allow").and_then(|v| v.to_str().ok()),
+        Some("POST")
+    );
 
     // Invalid TMS in tile path -> 422
     let pairs = vec![("assets".to_string(), "visual".to_string())];
-    let resp = item_path_error(&Method::GET, &["tiles", "NotATms", "0", "0", "0"], &pq, &pairs)
-        .expect("invalid TMS should return param error");
+    let resp = item_path_error(
+        &Method::GET,
+        &["tiles", "NotATms", "0", "0", "0"],
+        &pq,
+        &pairs,
+    )
+    .expect("invalid TMS should return param error");
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     // Invalid y coordinate in tile path -> 422
-    let resp = item_path_error(&Method::GET, &["tiles", "WebMercatorQuad", "0", "0", "bad_y"], &pq, &pairs)
-        .expect("invalid y should return param error");
+    let resp = item_path_error(
+        &Method::GET,
+        &["tiles", "WebMercatorQuad", "0", "0", "bad_y"],
+        &pq,
+        &pairs,
+    )
+    .expect("invalid y should return param error");
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     // Algorithm params error applies to rendering routes, not metadata routes like info
@@ -214,7 +264,10 @@ async fn item_path_error_checks_method_path_validation_and_algorithm_params() {
     .expect("tile route should check algorithm params");
     let (status, body) = resp_json(resp).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(body["detail"][0]["loc"], json!(["query", "algorithm_params"]));
+    assert_eq!(
+        body["detail"][0]["loc"],
+        json!(["query", "algorithm_params"])
+    );
 }
 
 #[test]

@@ -79,7 +79,9 @@ impl IcechunkRef {
         };
         Ok(match self {
             Self::Default => zv::IcechunkRef::main(),
-            Self::Branch(b) => zv::IcechunkRef::Branch(zv::RefName::new(b.as_str()).map_err(invalid)?),
+            Self::Branch(b) => {
+                zv::IcechunkRef::Branch(zv::RefName::new(b.as_str()).map_err(invalid)?)
+            }
             Self::Tag(t) => zv::IcechunkRef::Tag(zv::RefName::new(t.as_str()).map_err(invalid)?),
             Self::Snapshot(s) => {
                 zv::IcechunkRef::Snapshot(zv::SnapshotId::new(s.as_str()).map_err(invalid)?)

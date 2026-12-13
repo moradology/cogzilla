@@ -800,9 +800,10 @@ async fn pinned_tail_reader_open_handles_not_found_and_min_file_size_on_suffix_f
     // 404 and Fs(NotFound) on get_suffix return Ok(None).
     for outcome in [SuffixOutcome::Http404, SuffixOutcome::FsNotFound] {
         let store = SuffixMockStore { outcome };
-        let opened = PinnedTailReader::open(&store, "https://ex/missing.parquet", 64, 12, None, None)
-            .await
-            .expect("NotFound should map to Ok(None)");
+        let opened =
+            PinnedTailReader::open(&store, "https://ex/missing.parquet", 64, 12, None, None)
+                .await
+                .expect("NotFound should map to Ok(None)");
         assert!(opened.is_none());
     }
 
@@ -839,7 +840,10 @@ async fn pinned_tail_reader_open_handles_not_found_and_min_file_size_on_suffix_f
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, IoError::InvalidZone(_)), "expected InvalidZone, got {err:?}");
+    assert!(
+        matches!(err, IoError::InvalidZone(_)),
+        "expected InvalidZone, got {err:?}"
+    );
     assert_eq!(budget.remaining(), 1022);
 
     // Valid object >= min_file_size opens via suffix fast path.

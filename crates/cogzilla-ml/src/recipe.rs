@@ -115,7 +115,11 @@ pub struct ModalitySpec {
     /// `"min"`, `"max"`, `"med"`, `"q1"`, `"q3"`, `"sum"`, or backwards-compatible aliases
     /// `"near"`, `"linear"`, `"cubicspline"`, `"avg"`, `"median"`). Accepts canonical
     /// `resampling` or legacy aliases `resample` / `reproject` (#973).
-    #[serde(default = "default_resample", alias = "resampling", alias = "reproject")]
+    #[serde(
+        default = "default_resample",
+        alias = "resampling",
+        alias = "reproject"
+    )]
     pub resample: String,
     /// Optional nodata override.
     #[serde(default)]
@@ -338,9 +342,7 @@ pub fn parse_simple_toml_recipe(src: &str) -> Result<DatasetRecipe, MlError> {
                         )));
                     };
                     if let Err(e) = ModalityKind::from_str(s) {
-                        return Err(MlError::InvalidArgument(format!(
-                            "{e} at line {lineno}"
-                        )));
+                        return Err(MlError::InvalidArgument(format!("{e} at line {lineno}")));
                     }
                 }
                 if matches!(key, "resample" | "resampling" | "reproject") {
@@ -350,9 +352,7 @@ pub fn parse_simple_toml_recipe(src: &str) -> Result<DatasetRecipe, MlError> {
                         )));
                     };
                     if let Err(e) = parse_resample_mode(s) {
-                        return Err(MlError::InvalidArgument(format!(
-                            "{e} at line {lineno}"
-                        )));
+                        return Err(MlError::InvalidArgument(format!("{e} at line {lineno}")));
                     }
                 }
                 m.insert(key.to_string(), val);
@@ -405,7 +405,8 @@ fn strip_toml_comment(line: &str) -> &str {
 }
 
 fn parse_toml_value(s: &str, lineno: usize) -> Result<serde_json::Value, MlError> {
-    if s.starts_with('"') || s.starts_with('[') || s.starts_with('{') || s == "true" || s == "false" {
+    if s.starts_with('"') || s.starts_with('[') || s.starts_with('{') || s == "true" || s == "false"
+    {
         return serde_json::from_str(s).map_err(|e| {
             MlError::InvalidArgument(format!("invalid TOML value at line {lineno}: {e}"))
         });

@@ -45,7 +45,10 @@ fn separable_and_masked_uv_and_for_each_parity() {
     for py in 0..3 {
         for px in 0..4 {
             let idx = py * 4 + px;
-            assert_uv_eq(masked.uv(px, py, 4, 3), (m_visited[idx].1, m_visited[idx].2));
+            assert_uv_eq(
+                masked.uv(px, py, 4, 3),
+                (m_visited[idx].1, m_visited[idx].2),
+            );
             if idx == 0 {
                 assert_uv_eq((m_visited[idx].1, m_visited[idx].2), (0.5, 1.0));
             } else if idx == 10 {
@@ -105,7 +108,15 @@ fn grid2d_and_masked_bilinear_interpolation_and_exact2d() {
     assert_uv_eq(exact.uv(1, 1, 2, 2), (4.0, 40.0));
     let mut seen_e = Vec::new();
     exact.for_each_uv(2, 2, |idx, u, v| seen_e.push((idx, u, v)));
-    assert_eq!(seen_e, vec![(0, 1.0, 10.0), (1, 2.0, 20.0), (2, 3.0, 30.0), (3, 4.0, 40.0)]);
+    assert_eq!(
+        seen_e,
+        vec![
+            (0, 1.0, 10.0),
+            (1, 2.0, 20.0),
+            (2, 3.0, 30.0),
+            (3, 4.0, 40.0)
+        ]
+    );
 }
 
 #[test]
@@ -114,7 +125,10 @@ fn cancellation_stops_sampling_at_the_next_scanline() {
     let probe = owner.probe();
     let mut owner = Some(owner);
     let mut visited = 0;
-    let map = BboxCoordMap::Separable { u_cols: vec![0.0; 8], v_rows: vec![0.0; 3] };
+    let map = BboxCoordMap::Separable {
+        u_cols: vec![0.0; 8],
+        v_rows: vec![0.0; 3],
+    };
     let result = map.for_each_uv_checked(&probe, 8, 3, |_, _, _| {
         visited += 1;
         drop(owner.take());

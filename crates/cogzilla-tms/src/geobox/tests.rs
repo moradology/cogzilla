@@ -19,7 +19,11 @@ fn from_tms_tile_matches_tile_bounds_across_grids() {
     let wm = lookup_tms("WebMercatorQuad").unwrap();
     let gb_wm = GeoBox::from_tms_tile(wm, 4, 3, 5, None).unwrap();
     assert_eq!((gb_wm.width, gb_wm.height), (256, 256));
-    assert_bounds_close(gb_wm.bounds(), wm.tile_bounds(4, 3, 5, 0.0, 256).unwrap(), 1e-9);
+    assert_bounds_close(
+        gb_wm.bounds(),
+        wm.tile_bounds(4, 3, 5, 0.0, 256).unwrap(),
+        1e-9,
+    );
 
     let gb_wm_2x = GeoBox::from_tms_tile(wm, 4, 3, 5, Some(512)).unwrap();
     assert_eq!((gb_wm_2x.width, gb_wm_2x.height), (512, 512));
@@ -162,8 +166,7 @@ fn bounds_handles_south_up_and_rotated_affines() {
 #[test]
 fn bounds_wgs84_handles_antimeridian_and_polar() {
     // Geographic antimeridian-crossing bbox
-    let gb_am =
-        GeoBox::from_bbox([170.0, -10.0, -170.0, 10.0], CrsModel::WGS84, 64, 64).unwrap();
+    let gb_am = GeoBox::from_bbox([170.0, -10.0, -170.0, 10.0], CrsModel::WGS84, 64, 64).unwrap();
     let wgs = gb_am.bounds_wgs84();
     assert!(wgs.iter().all(|v| v.is_finite()));
     assert!((wgs[1] - (-10.0)).abs() < 1e-6);
@@ -183,8 +186,7 @@ fn from_bbox_resolution_snap_origin_aligns_adjacent_grids() {
         GeoBox::from_bbox_resolution([103.2, 201.7, 248.9, 349.1], crs.clone(), 10.0, 10.0, true)
             .unwrap();
     let g2 =
-        GeoBox::from_bbox_resolution([248.9, 201.7, 391.4, 349.1], crs, 10.0, 10.0, true)
-            .unwrap();
+        GeoBox::from_bbox_resolution([248.9, 201.7, 391.4, 349.1], crs, 10.0, 10.0, true).unwrap();
 
     // Both origins snap to exact multiples of 10.0
     assert_eq!(g1.affine.c, 100.0);
@@ -229,19 +231,41 @@ fn from_bbox_resolution_snap_origin_aligns_adjacent_grids() {
     )
     .unwrap();
     assert_eq!((allowed.width, allowed.height), (70_000, 100));
-    assert_eq!(allowed.affine, crate::Affine2D::from_gdal([0.0, 1.0, 0.0, 100.0, 0.0, -1.0]));
+    assert_eq!(
+        allowed.affine,
+        crate::Affine2D::from_gdal([0.0, 1.0, 0.0, 100.0, 0.0, -1.0])
+    );
 
     // Zero max_dim and non-positive / non-finite resolutions are rejected.
     assert!(matches!(
-        GeoBox::from_bbox_resolution_capped([0.0, 0.0, 10.0, 10.0], CrsModel::WEB_MERCATOR, 1.0, 1.0, false, 0),
+        GeoBox::from_bbox_resolution_capped(
+            [0.0, 0.0, 10.0, 10.0],
+            CrsModel::WEB_MERCATOR,
+            1.0,
+            1.0,
+            false,
+            0
+        ),
         Err(TmsError::InvalidGeoBox(_))
     ));
     assert!(matches!(
-        GeoBox::from_bbox_resolution([0.0, 0.0, 10.0, 10.0], CrsModel::WEB_MERCATOR, 0.0, 1.0, false),
+        GeoBox::from_bbox_resolution(
+            [0.0, 0.0, 10.0, 10.0],
+            CrsModel::WEB_MERCATOR,
+            0.0,
+            1.0,
+            false
+        ),
         Err(TmsError::InvalidGeoBox(_))
     ));
     assert!(matches!(
-        GeoBox::from_bbox_resolution([0.0, 0.0, 10.0, 10.0], CrsModel::WEB_MERCATOR, f64::NAN, 1.0, false),
+        GeoBox::from_bbox_resolution(
+            [0.0, 0.0, 10.0, 10.0],
+            CrsModel::WEB_MERCATOR,
+            f64::NAN,
+            1.0,
+            false
+        ),
         Err(TmsError::InvalidGeoBox(_))
     ));
 }
@@ -317,8 +341,7 @@ fn epsg_identity_is_tracked_and_inferred() {
     assert_eq!(gb_pole.epsg(), Some(32661));
 
     // from_bbox_epsg preserves arbitrary EPSG codes
-    let gb_5070 =
-        GeoBox::from_bbox_epsg([0.0, 0.0, 1000.0, 1000.0], 5070, 32, 32).unwrap();
+    let gb_5070 = GeoBox::from_bbox_epsg([0.0, 0.0, 1000.0, 1000.0], 5070, 32, 32).unwrap();
     assert_eq!(gb_5070.epsg(), Some(5070));
 
     // from_bbox infers 3857, 4326, 3395, and WGS84 UTM North/South
@@ -368,7 +391,14 @@ fn epsg_identity_is_tracked_and_inferred() {
     let gb_5070_from_model =
         GeoBox::from_bbox([0.0, 0.0, 1000.0, 1000.0], albers_5070, 8, 8).unwrap();
     assert_eq!(gb_5070_from_model.epsg(), Some(5070));
-    assert_eq!(gb_5070_from_model.clone().try_with_epsg(5070).unwrap().epsg(), Some(5070));
+    assert_eq!(
+        gb_5070_from_model
+            .clone()
+            .try_with_epsg(5070)
+            .unwrap()
+            .epsg(),
+        Some(5070)
+    );
     assert!(matches!(
         gb_5070_from_model.try_with_epsg(4326),
         Err(TmsError::CrsMismatch {
@@ -378,20 +408,27 @@ fn epsg_identity_is_tracked_and_inferred() {
     ));
 
     let laea_3035 = CrsModel::from_epsg(3035).unwrap();
-    let gb_3035 = GeoBox::from_bbox([2_500_000.0, 1_500_000.0, 2_501_000.0, 1_501_000.0], laea_3035, 8, 8).unwrap();
+    let gb_3035 = GeoBox::from_bbox(
+        [2_500_000.0, 1_500_000.0, 2_501_000.0, 1_501_000.0],
+        laea_3035,
+        8,
+        8,
+    )
+    .unwrap();
     assert_eq!(gb_3035.epsg(), Some(3035));
 
     // Unregistered custom projection returns None rather than 4326, and rejects conflicting tags
-    let custom_crs = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::TransverseMercator(cogzilla_proj::TransverseMercator::new(
-        cogzilla_proj::Ellipsoid::WGS84,
-        12.345,
-        1.234,
-        0.9997,
-        123_456.0,
-        654_321.0,
-    )));
-    let gb_custom =
-        GeoBox::from_bbox([0.0, 0.0, 1000.0, 1000.0], custom_crs, 8, 8).unwrap();
+    let custom_crs = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::TransverseMercator(
+        cogzilla_proj::TransverseMercator::new(
+            cogzilla_proj::Ellipsoid::WGS84,
+            12.345,
+            1.234,
+            0.9997,
+            123_456.0,
+            654_321.0,
+        ),
+    ));
+    let gb_custom = GeoBox::from_bbox([0.0, 0.0, 1000.0, 1000.0], custom_crs, 8, 8).unwrap();
     assert_eq!(gb_custom.epsg(), None);
     assert!(matches!(
         gb_custom.try_with_epsg(4326),
@@ -469,7 +506,9 @@ fn window_of_rejects_crs_basis_fractional_and_out_of_parent() {
     ));
 
     // Conflicting EPSG tag even with same CrsModel (e.g. direct field mutation)
-    let mut wrong_epsg = parent.window(PixelWindow::new(0..5, 0..4).unwrap()).unwrap();
+    let mut wrong_epsg = parent
+        .window(PixelWindow::new(0..5, 0..4).unwrap())
+        .unwrap();
     wrong_epsg.epsg = Some(4326);
     assert!(matches!(
         parent.window_of(&wrong_epsg),
@@ -477,32 +516,14 @@ fn window_of_rejects_crs_basis_fractional_and_out_of_parent() {
     ));
 
     // Incompatible pixel basis (scale mismatch)
-    let wrong_scale = GeoBox::new(
-        crs.clone(),
-        Affine2D {
-            a: 10.1,
-            ..affine
-        },
-        5,
-        4,
-    )
-    .unwrap();
+    let wrong_scale = GeoBox::new(crs.clone(), Affine2D { a: 10.1, ..affine }, 5, 4).unwrap();
     assert!(matches!(
         parent.window_of(&wrong_scale),
         Err(TmsError::InvalidGeoBox(_))
     ));
 
     // Incompatible pixel basis (rotation/shear mismatch)
-    let wrong_rot = GeoBox::new(
-        crs.clone(),
-        Affine2D {
-            b: 3.1,
-            ..affine
-        },
-        5,
-        4,
-    )
-    .unwrap();
+    let wrong_rot = GeoBox::new(crs.clone(), Affine2D { b: 3.1, ..affine }, 5, 4).unwrap();
     assert!(matches!(
         parent.window_of(&wrong_rot),
         Err(TmsError::InvalidGeoBox(_))
@@ -626,7 +647,10 @@ fn from_bounds_and_from_bbox_edge_cases_and_invalid_bounds() {
     // Unknown EPSG rejected by from_bbox_epsg
     assert!(matches!(
         GeoBox::from_bbox_epsg([0.0, 0.0, 10.0, 10.0], 65534, 10, 10),
-        Err(TmsError::Proj(cogzilla_proj::CrsError::UnsupportedEpsg { .. } | cogzilla_proj::CrsError::Unsupported { .. }))
+        Err(TmsError::Proj(
+            cogzilla_proj::CrsError::UnsupportedEpsg { .. }
+                | cogzilla_proj::CrsError::Unsupported { .. }
+        ))
     ));
 
     // centered_utm invalid arguments
@@ -650,16 +674,28 @@ fn from_bounds_and_from_bbox_edge_cases_and_invalid_bounds() {
 
 #[test]
 fn pad_crop_snap_and_epsg_validation_edge_cases() {
-    let gb = GeoBox::from_bbox([103.2, 201.7, 248.9, 349.1], CrsModel::WEB_MERCATOR, 16, 16).unwrap();
+    let gb =
+        GeoBox::from_bbox([103.2, 201.7, 248.9, 349.1], CrsModel::WEB_MERCATOR, 16, 16).unwrap();
     assert_eq!(gb.pad_pixels(0).unwrap(), gb);
     assert_eq!(gb.crop_halo(0).unwrap(), gb);
-    assert!(matches!(gb.pad_pixels(u32::MAX), Err(TmsError::InvalidGeoBox(_))));
-    assert!(matches!(gb.crop_halo(u32::MAX), Err(TmsError::InvalidGeoBox(_))));
+    assert!(matches!(
+        gb.pad_pixels(u32::MAX),
+        Err(TmsError::InvalidGeoBox(_))
+    ));
+    assert!(matches!(
+        gb.crop_halo(u32::MAX),
+        Err(TmsError::InvalidGeoBox(_))
+    ));
 
     // Unsnapped from_bbox_resolution preserves exact [min_x, max_y] origin
-    let unsnapped =
-        GeoBox::from_bbox_resolution([103.2, 201.7, 248.9, 349.1], CrsModel::WEB_MERCATOR, 10.0, 10.0, false)
-            .unwrap();
+    let unsnapped = GeoBox::from_bbox_resolution(
+        [103.2, 201.7, 248.9, 349.1],
+        CrsModel::WEB_MERCATOR,
+        10.0,
+        10.0,
+        false,
+    )
+    .unwrap();
     assert_eq!(unsnapped.affine.c, 103.2);
     assert_eq!(unsnapped.affine.f, 349.1);
     assert_eq!((unsnapped.width, unsnapped.height), (15, 15));
@@ -685,14 +721,16 @@ fn pad_crop_snap_and_epsg_validation_edge_cases() {
         })
     ));
     // Unregistered custom CRS allows attaching an unknown custom EPSG code
-    let custom_crs = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::TransverseMercator(cogzilla_proj::TransverseMercator::new(
-        cogzilla_proj::Ellipsoid::WGS84,
-        12.345,
-        1.234,
-        0.9997,
-        123_456.0,
-        654_321.0,
-    )));
+    let custom_crs = cogzilla_proj::CrsModel::new(cogzilla_proj::Projection::TransverseMercator(
+        cogzilla_proj::TransverseMercator::new(
+            cogzilla_proj::Ellipsoid::WGS84,
+            12.345,
+            1.234,
+            0.9997,
+            123_456.0,
+            654_321.0,
+        ),
+    ));
     let custom_gb = GeoBox::from_bbox([0.0, 0.0, 100.0, 100.0], custom_crs, 10, 10)
         .unwrap()
         .try_with_epsg(65534)
@@ -703,9 +741,13 @@ fn pad_crop_snap_and_epsg_validation_edge_cases() {
 #[test]
 fn window_and_window_of_additional_error_paths() {
     let crs = CrsModel::from_epsg(32610).unwrap();
-    let parent =
-        GeoBox::from_bbox([500_000.0, 4_000_000.0, 501_000.0, 4_001_000.0], crs, 100, 100)
-            .unwrap();
+    let parent = GeoBox::from_bbox(
+        [500_000.0, 4_000_000.0, 501_000.0, 4_001_000.0],
+        crs,
+        100,
+        100,
+    )
+    .unwrap();
 
     // Row end out of bounds in window()
     assert!(matches!(
@@ -714,9 +756,14 @@ fn window_and_window_of_additional_error_paths() {
     ));
 
     // Window preserves EPSG identity
-    let sub = parent.window(PixelWindow::new(10..30, 20..50).unwrap()).unwrap();
+    let sub = parent
+        .window(PixelWindow::new(10..30, 20..50).unwrap())
+        .unwrap();
     assert_eq!(sub.epsg(), Some(32610));
-    assert_eq!(parent.window_of(&sub).unwrap(), PixelWindow::new(10..30, 20..50).unwrap());
+    assert_eq!(
+        parent.window_of(&sub).unwrap(),
+        PixelWindow::new(10..30, 20..50).unwrap()
+    );
 
     // Mutated zero-width child rejected by window_of
     let mut zero_child = sub.clone();

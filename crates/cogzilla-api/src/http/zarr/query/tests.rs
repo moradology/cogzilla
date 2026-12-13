@@ -94,7 +94,9 @@ fn zarr_query_distinguishes_omitted_vs_explicit_nearest_resample_and_wide_bidx()
 
     let to_zq = |qs: &str| {
         let req = parse_zarr_request(qs);
-        let FamilyParams::Zarr(zp) = req.family else { unreachable!() };
+        let FamilyParams::Zarr(zp) = req.family else {
+            unreachable!()
+        };
         ZarrQuery::from_parts(req.common, *zp)
     };
 
@@ -111,7 +113,11 @@ fn zarr_query_distinguishes_omitted_vs_explicit_nearest_resample_and_wide_bidx()
     assert!(last_wins.resample_explicit());
 
     let wide_bidx = to_zq("url=/tmp/a.zarr&bidx=70001");
-    assert!(wide_bidx.common.errors.is_empty(), "unexpected errors: {:?}", wide_bidx.common.errors);
+    assert!(
+        wide_bidx.common.errors.is_empty(),
+        "unexpected errors: {:?}",
+        wide_bidx.common.errors
+    );
     assert!(wide_bidx.common.bidx.is_empty());
     assert_eq!(wide_bidx.zp.bidx, vec![70_001]);
     assert!(wide_bidx.validate_single_band_bidx().is_ok());
@@ -128,13 +134,24 @@ fn zarr_query_distinguishes_omitted_vs_explicit_nearest_resample_and_wide_bidx()
     assert_eq!(wide_bidx_float.zp.bidx, vec![70_001]);
 
     let mixed_bidx = to_zq("url=/tmp/a.zarr&bidx=70001,1");
-    assert!(mixed_bidx.common.errors.is_empty(), "unexpected errors: {:?}", mixed_bidx.common.errors);
+    assert!(
+        mixed_bidx.common.errors.is_empty(),
+        "unexpected errors: {:?}",
+        mixed_bidx.common.errors
+    );
     assert_eq!(mixed_bidx.zp.bidx, vec![70_001, 1]);
     assert!(mixed_bidx.validate_single_band_bidx().is_err());
-    assert_eq!(mixed_bidx.to_open_opts(true, false).unwrap().bidx_0based, Some(70_000));
+    assert_eq!(
+        mixed_bidx.to_open_opts(true, false).unwrap().bidx_0based,
+        Some(70_000)
+    );
 
     let wide_multi = to_zq("url=/tmp/a.zarr&bidx=70001,70002");
-    assert!(wide_multi.common.errors.is_empty(), "unexpected errors: {:?}", wide_multi.common.errors);
+    assert!(
+        wide_multi.common.errors.is_empty(),
+        "unexpected errors: {:?}",
+        wide_multi.common.errors
+    );
     assert_eq!(wide_multi.zp.bidx, vec![70_001, 70_002]);
     assert!(wide_multi.validate_single_band_bidx().is_err());
 
@@ -157,16 +174,38 @@ async fn resolve_zarr_band_selections_labels_wide_bidx_accurately() {
     ));
     cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
         .consolidated(false)
-        .array_meta("data", &[70005, 2, 2], &[1, 2, 2], "float32", &["band", "y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
-        .coord_f64("y", &[1.5, 0.5], serde_json::json!({"standard_name": "latitude", "units": "degrees_north"}))
-        .coord_f64("x", &[0.5, 1.5], serde_json::json!({"standard_name": "longitude", "units": "degrees_east"}))
+        .array_meta(
+            "data",
+            &[70005, 2, 2],
+            &[1, 2, 2],
+            "float32",
+            &["band", "y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
+        .coord_f64(
+            "y",
+            &[1.5, 0.5],
+            serde_json::json!({"standard_name": "latitude", "units": "degrees_north"}),
+        )
+        .coord_f64(
+            "x",
+            &[0.5, 1.5],
+            serde_json::json!({"standard_name": "longitude", "units": "degrees_east"}),
+        )
         .write_to_dir(&dir);
 
     let qs = format!("url={}&variable=data&bidx=70001", dir.display());
     let req = parse_zarr_request(&qs);
-    let FamilyParams::Zarr(zp) = req.family else { unreachable!() };
+    let FamilyParams::Zarr(zp) = req.family else {
+        unreachable!()
+    };
     let q = ZarrQuery::from_parts(req.common, *zp);
-    assert!(q.common.errors.is_empty(), "unexpected errors: {:?}", q.common.errors);
+    assert!(
+        q.common.errors.is_empty(),
+        "unexpected errors: {:?}",
+        q.common.errors
+    );
 
     let engine = Arc::new(TileEngine::new(1024 * 1024));
     let reader = open_zarr_reader(&engine, &q, true, false).await.unwrap();
@@ -178,14 +217,18 @@ async fn resolve_zarr_band_selections_labels_wide_bidx_accurately() {
     // Mixed wide + narrow multi-band preserves wire order and rejects single-band routes.
     let qs_mixed = format!("url={}&variable=data&bidx=70001,1", dir.display());
     let req_mixed = parse_zarr_request(&qs_mixed);
-    let FamilyParams::Zarr(zp_mixed) = req_mixed.family else { unreachable!() };
+    let FamilyParams::Zarr(zp_mixed) = req_mixed.family else {
+        unreachable!()
+    };
     let q_mixed = ZarrQuery::from_parts(req_mixed.common, *zp_mixed);
     assert!(q_mixed.common.errors.is_empty());
     assert!(q_mixed.validate_single_band_bidx().is_err());
     let bands_mixed = resolve_zarr_band_selections(&reader, &q_mixed).unwrap();
     assert_eq!(bands_mixed.len(), 2);
     assert_eq!(bands_mixed[0].0, "b70001");
-    assert!(matches!(bands_mixed[0].1, ZarrBandSelection::Single(ref s) if s == &vec![(0, 70_000)]));
+    assert!(
+        matches!(bands_mixed[0].1, ZarrBandSelection::Single(ref s) if s == &vec![(0, 70_000)])
+    );
     assert_eq!(bands_mixed[1].0, "b1");
     assert!(matches!(bands_mixed[1].1, ZarrBandSelection::Single(ref s) if s == &vec![(0, 0)]));
 

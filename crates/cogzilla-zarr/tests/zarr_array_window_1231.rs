@@ -80,7 +80,14 @@ async fn exact_labels_preserve_adjacent_uint64_values() {
     let stored = [9_007_199_254_740_992_u64, 9_007_199_254_740_993];
     let store = ZarrFixtureBuilder::v3()
         .array_meta("", &[2], &[2], "uint64", &["time"], json!(0), json!({}))
-        .chunk("", &[0], stored.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>())
+        .chunk(
+            "",
+            &[0],
+            stored
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
         .build_memory();
     let tree = ZarrHierarchy::open(&store).await.unwrap();
     let coordinates = read_coord_1d_values(&store, "", tree.root_array().unwrap())
@@ -106,11 +113,40 @@ async fn select_coord_distinguishes_adjacent_uint64_planes_and_exposes_resolved_
     let plane1 = [20.0_f32, 21.0, 22.0, 23.0];
     let stored = [9_007_199_254_740_992_u64, 9_007_199_254_740_993];
     let store = ZarrFixtureBuilder::v3()
-        .array_meta("signal", &[2, 2, 2], &[1, 2, 2], "float32", &["time", "y", "x"], json!(0.0), json!({}))
-        .chunk("signal", &[0, 0, 0], plane0.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>())
-        .chunk("signal", &[1, 0, 0], plane1.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>())
+        .array_meta(
+            "signal",
+            &[2, 2, 2],
+            &[1, 2, 2],
+            "float32",
+            &["time", "y", "x"],
+            json!(0.0),
+            json!({}),
+        )
+        .chunk(
+            "signal",
+            &[0, 0, 0],
+            plane0
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .chunk(
+            "signal",
+            &[1, 0, 0],
+            plane1
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
         .array_meta("time", &[2], &[2], "uint64", &["time"], json!(0), json!({}))
-        .chunk("time", &[0], stored.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>())
+        .chunk(
+            "time",
+            &[0],
+            stored
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
         .build_memory();
 
     let array = ZarrArray::open(&store, "/signal").await.unwrap();
@@ -123,7 +159,11 @@ async fn select_coord_distinguishes_adjacent_uint64_planes_and_exposes_resolved_
     assert_eq!(p0.selected_index("time"), Some(0));
     assert_eq!(p0.selected_label("time"), Some("9007199254740992"));
     assert_eq!(
-        p0.read_window(window.clone()).await.unwrap().as_f32_slice().unwrap(),
+        p0.read_window(window.clone())
+            .await
+            .unwrap()
+            .as_f32_slice()
+            .unwrap(),
         &plane0
     );
 
@@ -134,7 +174,11 @@ async fn select_coord_distinguishes_adjacent_uint64_planes_and_exposes_resolved_
     assert_eq!(p1.selected_index("time"), Some(1));
     assert_eq!(p1.selected_label("time"), Some("9007199254740993"));
     assert_eq!(
-        p1.read_window(window).await.unwrap().as_f32_slice().unwrap(),
+        p1.read_window(window)
+            .await
+            .unwrap()
+            .as_f32_slice()
+            .unwrap(),
         &plane1
     );
 }
@@ -150,8 +194,23 @@ async fn raw_read_preserves_nonzero_fill_and_adjacent_uint64_samples() {
 
     let chunk = [written_a, fill_u64, written_b, 0_u64];
     let store = ZarrFixtureBuilder::v3()
-        .array_meta("", &[2, 4], &[2, 2], "uint64", &["y", "x"], json!(fill_u64), json!({"_FillValue": written_b}))
-        .chunk("", &[0, 0], chunk.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>())
+        .array_meta(
+            "",
+            &[2, 4],
+            &[2, 2],
+            "uint64",
+            &["y", "x"],
+            json!(fill_u64),
+            json!({"_FillValue": written_b}),
+        )
+        .chunk(
+            "",
+            &[0, 0],
+            chunk
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
         .build_memory();
 
     let array = ZarrArray::open(&store, "/").await.unwrap();
@@ -161,8 +220,7 @@ async fn raw_read_preserves_nonzero_fill_and_adjacent_uint64_samples() {
     assert_eq!(
         raw.as_u64_slice().unwrap(),
         &[
-            written_a, fill_u64, fill_u64, fill_u64,
-            written_b, 0,        fill_u64, fill_u64,
+            written_a, fill_u64, fill_u64, fill_u64, written_b, 0, fill_u64, fill_u64,
         ]
     );
     assert_eq!(raw.value(1, 0), Some(SampleValue::U64(fill_u64)));
@@ -186,8 +244,23 @@ async fn v2_cf_policy_masks_storage_fill_and_v3_cf_policy_scales_valid_samples()
     // while read_window keeps it as an ordinary raw value.
     let written = [0.0_f32, -9999.0, 5.0, 6.0];
     let v2_store = ZarrFixtureBuilder::v2()
-        .array_meta("", &[2, 4], &[2, 2], "<f4", &["y", "x"], json!(-9999.0), json!({}))
-        .chunk("", &[0, 0], written.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>())
+        .array_meta(
+            "",
+            &[2, 4],
+            &[2, 2],
+            "<f4",
+            &["y", "x"],
+            json!(-9999.0),
+            json!({}),
+        )
+        .chunk(
+            "",
+            &[0, 0],
+            written
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
         .build_memory();
     let window = PixelWindow::new(0..4, 0..2).unwrap();
     let v2_arr = ZarrArray::open(&v2_store, "/").await.unwrap();
@@ -204,8 +277,23 @@ async fn v2_cf_policy_masks_storage_fill_and_v3_cf_policy_scales_valid_samples()
     // Zarr v3 with scale_factor + add_offset + _FillValue:
     let chunk_i16 = [20_i16, -9999];
     let v3_store = ZarrFixtureBuilder::v3()
-        .array_meta("", &[1, 4], &[1, 2], "int16", &["y", "x"], json!(10), json!({"_FillValue": -9999, "scale_factor": 0.5, "add_offset": 100.0}))
-        .chunk("", &[0, 0], chunk_i16.into_iter().flat_map(i16::to_le_bytes).collect::<Vec<_>>())
+        .array_meta(
+            "",
+            &[1, 4],
+            &[1, 2],
+            "int16",
+            &["y", "x"],
+            json!(10),
+            json!({"_FillValue": -9999, "scale_factor": 0.5, "add_offset": 100.0}),
+        )
+        .chunk(
+            "",
+            &[0, 0],
+            chunk_i16
+                .into_iter()
+                .flat_map(i16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
         .build_memory();
     let win = PixelWindow::new(0..4, 0..1).unwrap();
     let v3_arr = ZarrArray::open(&v3_store, "/").await.unwrap();
@@ -241,11 +329,30 @@ async fn out_of_bounds_window_is_rejected() {
 }
 
 fn with_data_array(b: ZarrFixtureBuilder, path: &str, cf_nodata: bool) -> ZarrFixtureBuilder {
-    let attrs = if cf_nodata { json!({"_FillValue": -9999.0}) } else { json!({}) };
+    let attrs = if cf_nodata {
+        json!({"_FillValue": -9999.0})
+    } else {
+        json!({})
+    };
     let value = if cf_nodata { -9999.0 } else { 0.0 };
     let written = [9.0_f32, value, 3.0, 4.0];
-    b.array_meta(path, &[2, 2, 4], &[1, 2, 2], "float32", &["time", "y", "x"], json!(0.0), attrs)
-        .chunk(path, &[1, 0, 0], written.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>())
+    b.array_meta(
+        path,
+        &[2, 2, 4],
+        &[1, 2, 2],
+        "float32",
+        &["time", "y", "x"],
+        json!(0.0),
+        attrs,
+    )
+    .chunk(
+        path,
+        &[1, 0, 0],
+        written
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn zarr_fixture(cf_nodata: bool) -> cogzilla_zarr::MemoryStore {

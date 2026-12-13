@@ -44,16 +44,31 @@ impl GtgHeader {
         let mut lattices = Vec::with_capacity(self.grids.len());
         for g in &self.grids {
             Self::check_geometry(g)?;
-            let Bands::Geoid { band } = self.bands(g, true)? else { return Err(bad("not a geoid grid")) };
+            let Bands::Geoid { band } = self.bands(g, true)? else {
+                return Err(bad("not a geoid grid"));
+            };
             let ifd = &g.index.ifds[0];
-            let full = Window { x0: 0, x1: ifd.width as usize, y0: 0, y1: ifd.height as usize, w: ifd.width as usize };
+            let full = Window {
+                x0: 0,
+                x1: ifd.width as usize,
+                y0: 0,
+                y1: ifd.height as usize,
+                w: ifd.width as usize,
+            };
             let (w, n, sx, sy, wd, ht, pip) = Self::geometry(g, full);
-            lattices.push(GridLattice::new(w, n, sx, sy, wd, ht, pip).map_err(|_| bad("grid must be at least 2×2"))?);
+            lattices.push(
+                GridLattice::new(w, n, sx, sy, wd, ht, pip)
+                    .map_err(|_| bad("grid must be at least 2×2"))?,
+            );
             grids.push(Some(GridInfo {
                 band,
                 scale: g.index.scales_f64.get(band).copied().unwrap_or(1.0),
                 offset: g.index.offsets_f64.get(band).copied().unwrap_or(0.0),
-                nodata: g.index.nodata_f64.or(g.index.nodata.map(f64::from)).filter(|v| v.is_finite()),
+                nodata: g
+                    .index
+                    .nodata_f64
+                    .or(g.index.nodata.map(f64::from))
+                    .filter(|v| v.is_finite()),
                 f32_samples: ifd.sample_type == cogzilla_tiff::SampleType::Float32,
             }));
         }
@@ -65,29 +80,49 @@ impl GtgHeader {
         for &(lon, lat) in points {
             let mut c = Candidates::new();
             for &gi in &order {
-                let Some((nodes, w)) = lattices[gi].nodes(lon, lat) else { continue };
+                let Some((nodes, w)) = lattices[gi].nodes(lon, lat) else {
+                    continue;
+                };
                 c.push((gi, nodes, w));
                 for node in nodes {
                     if seen.insert((gi, node)) {
-                        let (off, len) = self.block_of(gi, node, grids[gi].map_or(0, |i| i.band))?;
-                        by_block.entry(off).or_insert_with(|| (len, Vec::new())).1.push((gi, node));
+                        let (off, len) =
+                            self.block_of(gi, node, grids[gi].map_or(0, |i| i.band))?;
+                        by_block
+                            .entry(off)
+                            .or_insert_with(|| (len, Vec::new()))
+                            .1
+                            .push((gi, node));
                     }
                 }
             }
             candidates.push(c);
         }
-        Ok(GeoidPlan { candidates, by_block, grids, values: HashMap::new() })
+        Ok(GeoidPlan {
+            candidates,
+            by_block,
+            grids,
+            values: HashMap::new(),
+        })
     }
 
     /// The block holding band `band` of node `node` of grid `gi`.
     fn block_of(&self, gi: usize, node: usize, band: usize) -> Result<BlockRef, TilerError> {
         let ifd = &self.grids[gi].index.ifds[0];
-        let (w, tw, th) = (ifd.width as usize, ifd.tile_width.max(1) as usize, ifd.tile_height.max(1) as usize);
+        let (w, tw, th) = (
+            ifd.width as usize,
+            ifd.tile_width.max(1) as usize,
+            ifd.tile_height.max(1) as usize,
+        );
         let (x, y) = (node % w, node / w);
         let across = (ifd.tiles_across as usize).max(1);
         let per_plane = across * ifd.tiles_down as usize;
         let tile = (y / th) * across + x / tw;
-        let k = if ifd.planar_config == PlanarConfig::Planar { band * per_plane + tile } else { tile };
+        let k = if ifd.planar_config == PlanarConfig::Planar {
+            band * per_plane + tile
+        } else {
+            tile
+        };
         match (ifd.tile_offsets.get(k), ifd.tile_byte_counts.get(k)) {
             (Some(&off), Some(&len)) if len > 0 => Ok((off, u64::from(len))),
             _ => Err(bad("missing block")),
@@ -110,21 +145,42 @@ impl GeoidPlan {
 
     /// Decode one block and keep the node values the points need.
     pub fn absorb(&mut self, header: &GtgHeader, off: u64, bytes: &[u8]) -> Result<(), TilerError> {
-        let Some((_, nodes)) = self.by_block.get(&off) else { return Ok(()) };
-        let Some(&(gi, _)) = nodes.first() else { return Ok(()) };
-        let Some(info) = self.grids[gi] else { return Ok(()) };
+        let Some((_, nodes)) = self.by_block.get(&off) else {
+            return Ok(());
+        };
+        let Some(&(gi, _)) = nodes.first() else {
+            return Ok(());
+        };
+        let Some(info) = self.grids[gi] else {
+            return Ok(());
+        };
         let ifd = &header.grids[gi].index.ifds[0];
         let (w, h) = (ifd.width as usize, ifd.height as usize);
-        let (tw, th) = (ifd.tile_width.max(1) as usize, ifd.tile_height.max(1) as usize);
+        let (tw, th) = (
+            ifd.tile_width.max(1) as usize,
+            ifd.tile_height.max(1) as usize,
+        );
         let (x0, y0) = {
             let (x, y) = (nodes[0].1 % w, nodes[0].1 / w);
             ((x / tw) * tw, (y / th) * th)
         };
-        let rows = if ifd.is_stripped { (h - y0).min(th) } else { th };
-        let tile = cogzilla_codec::decode_tile_rows_exact(bytes, &ifd.layout, None, rows as u32).map_err(bad)?;
+        let rows = if ifd.is_stripped {
+            (h - y0).min(th)
+        } else {
+            th
+        };
+        let tile = cogzilla_codec::decode_tile_rows_exact(bytes, &ifd.layout, None, rows as u32)
+            .map_err(bad)?;
         // Planar blocks hold one band; chunky blocks hold all.
-        let b = if ifd.planar_config == PlanarConfig::Planar { 0 } else { info.band };
-        let band = tile.bands.get(b).ok_or_else(|| bad("block lacks the undulation band"))?;
+        let b = if ifd.planar_config == PlanarConfig::Planar {
+            0
+        } else {
+            info.band
+        };
+        let band = tile
+            .bands
+            .get(b)
+            .ok_or_else(|| bad("block lacks the undulation band"))?;
         let bw = band.width as usize;
         let get = |i: usize| match (band.data.as_f32_slice(), band.data.as_f64_slice()) {
             (Some(s), _) => s.get(i).map(|&v| f64::from(v)),
@@ -134,8 +190,17 @@ impl GeoidPlan {
         for &(g, node) in nodes {
             let (x, y) = (node % w - x0, node / w - y0);
             let v = get(y * bw + x).unwrap_or(f64::NAN);
-            let hole = info.nodata.is_some_and(|nd| v == nd || (info.f32_samples && (v as f32) == (nd as f32)));
-            self.values.insert((g, node), if hole { f64::NAN } else { v * info.scale + info.offset });
+            let hole = info
+                .nodata
+                .is_some_and(|nd| v == nd || (info.f32_samples && (v as f32) == (nd as f32)));
+            self.values.insert(
+                (g, node),
+                if hole {
+                    f64::NAN
+                } else {
+                    v * info.scale + info.offset
+                },
+            );
         }
         Ok(())
     }

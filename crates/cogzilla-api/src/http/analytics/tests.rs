@@ -1,11 +1,9 @@
 use super::*;
 
-
-
 use cogzilla_catalog::catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
-use cogzilla_tiler::Selection;
 use cogzilla_proj::Affine2D;
 use cogzilla_tiler::SampleType;
+use cogzilla_tiler::Selection;
 
 use cogzilla_zarr::{MemoryStore, ZarrCrs, ZarrGrid};
 
@@ -17,7 +15,16 @@ use crate::http::test_support::TempTestFile;
 struct TempFile;
 impl TempFile {
     fn new_geotiff(bounds: [f64; 4], values: &[f64], bands: usize, w: u32, h: u32) -> TempTestFile {
-        TempTestFile::write_geotiff("analytics", 4326, bounds, bands, SampleType::Float32, values, w, h)
+        TempTestFile::write_geotiff(
+            "analytics",
+            4326,
+            bounds,
+            bands,
+            SampleType::Float32,
+            values,
+            w,
+            h,
+        )
     }
 
     fn new_json(value: &serde_json::Value) -> TempTestFile {
@@ -73,7 +80,14 @@ fn build_memory_zarr_fixture() -> (MemoryStore, ArrayMeta, ZarrGeo) {
     store.insert("temp/c/0/0", chunk_bytes);
 
     // North-up affine: x = -10 + col * 5, y = 10 - row * 5.
-    let affine = Affine2D { a: 5.0, b: 0.0, c: -10.0, d: 0.0, e: -5.0, f: 10.0 };
+    let affine = Affine2D {
+        a: 5.0,
+        b: 0.0,
+        c: -10.0,
+        d: 0.0,
+        e: -5.0,
+        f: 10.0,
+    };
     let geo = ZarrGeo {
         crs: ZarrCrs {
             model: CrsModel::WGS84,
@@ -118,8 +132,14 @@ fn parse_points_and_normalized_points_handle_crs_and_errors() {
     assert!((lonlat_m[0].1 - (-3.5)).abs() < 1e-5);
 
     // Malformed JSON and empty body are rejected with BadRequest.
-    assert!(matches!(parse_points_body(b"not-json"), Err(TilerError::BadRequest(_))));
-    assert!(matches!(parse_points_body(b"{}"), Err(TilerError::BadRequest(_))));
+    assert!(matches!(
+        parse_points_body(b"not-json"),
+        Err(TilerError::BadRequest(_))
+    ));
+    assert!(matches!(
+        parse_points_body(b"{}"),
+        Err(TilerError::BadRequest(_))
+    ));
 }
 
 #[test]
@@ -203,7 +223,9 @@ async fn handle_cog_points_and_profile_sample_synthetic_geotiff_offline() {
     }))
     .unwrap();
     let pq_expr = parse_query(Some(&format!("url={url}&expression=b2-b1")));
-    let (bytes, ct) = handle_cog_points(&engine, &pq_expr, &pts_body).await.unwrap();
+    let (bytes, ct) = handle_cog_points(&engine, &pq_expr, &pts_body)
+        .await
+        .unwrap();
     assert_eq!(ct, "application/json");
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let rows = json["values"].as_array().unwrap();
@@ -219,7 +241,9 @@ async fn handle_cog_points_and_profile_sample_synthetic_geotiff_offline() {
     }))
     .unwrap();
     let pq_3857 = parse_query(Some(&format!("url={url}&bidx=2&coord_crs=EPSG:3857")));
-    let (bytes_m, _) = handle_cog_points(&engine, &pq_3857, &merc_body).await.unwrap();
+    let (bytes_m, _) = handle_cog_points(&engine, &pq_3857, &merc_body)
+        .await
+        .unwrap();
     let json_m: serde_json::Value = serde_json::from_slice(&bytes_m).unwrap();
     assert_eq!(json_m["values"][0][0].as_f64(), Some(30.0));
 
@@ -231,8 +255,9 @@ async fn handle_cog_points_and_profile_sample_synthetic_geotiff_offline() {
     .unwrap();
     let q_samples = format!("url={url}&bidx=1&samples=4&resample=bilinear");
     let pq_samples = parse_query(Some(&q_samples));
-    let (prof_bytes, prof_ct) =
-        handle_cog_profile(&engine, &pq_samples, &q_samples, &line_body).await.unwrap();
+    let (prof_bytes, prof_ct) = handle_cog_profile(&engine, &pq_samples, &q_samples, &line_body)
+        .await
+        .unwrap();
     assert_eq!(prof_ct, "application/json");
     let prof_json: serde_json::Value = serde_json::from_slice(&prof_bytes).unwrap();
     assert_eq!(prof_json["values"].as_array().map(Vec::len), Some(4));
@@ -240,15 +265,20 @@ async fn handle_cog_points_and_profile_sample_synthetic_geotiff_offline() {
 
     let q_native = format!("url={url}&bidx=2&mode=native");
     let pq_native = parse_query(Some(&q_native));
-    let (nat_bytes, _) =
-        handle_cog_profile(&engine, &pq_native, &q_native, &line_body).await.unwrap();
+    let (nat_bytes, _) = handle_cog_profile(&engine, &pq_native, &q_native, &line_body)
+        .await
+        .unwrap();
     let nat_json: serde_json::Value = serde_json::from_slice(&nat_bytes).unwrap();
     assert!(nat_json["values"].as_array().is_some_and(|v| !v.is_empty()));
     assert_eq!(nat_json["values"][0][0].as_f64(), Some(30.0));
 
     // 4. Validation error on missing ?url= and malformed body.
     let pq_no_url = parse_query(None);
-    assert!(handle_cog_points(&engine, &pq_no_url, &pts_body).await.is_err());
+    assert!(
+        handle_cog_points(&engine, &pq_no_url, &pts_body)
+            .await
+            .is_err()
+    );
     assert!(matches!(
         handle_cog_points(&engine, &pq_expr, b"not-json").await,
         Err(TilerError::BadRequest(_))
@@ -276,10 +306,25 @@ async fn handle_stac_points_and_profile_cover_single_and_multi_epoch() {
 
     // Empty StacSource::Urls returns error.
     let pq_empty = parse_query(Some("assets=red"));
-    assert!(handle_stac_points(&engine, StacSource::Urls(vec![]), "/stac", &pq_empty, &pts_body).await.is_err());
+    assert!(
+        handle_stac_points(
+            &engine,
+            StacSource::Urls(vec![]),
+            "/stac",
+            &pq_empty,
+            &pts_body
+        )
+        .await
+        .is_err()
+    );
 
     // Single-epoch in-memory STAC item with NDVI expression.
-    let item1_val = stac_item_json("epoch-1", &red_e1.url(), &nir_e1.url(), "2024-06-01T00:00:00Z");
+    let item1_val = stac_item_json(
+        "epoch-1",
+        &red_e1.url(),
+        &nir_e1.url(),
+        "2024-06-01T00:00:00Z",
+    );
     let item1 = Arc::new(stac_item_from_json(&item1_val, "local://epoch-1.json"));
     let pq_ndvi = parse_query(Some("assets=red,nir&expression=(nir-red)/(nir%2Bred)"));
     let (bytes, ct) = handle_stac_points(
@@ -314,7 +359,12 @@ async fn handle_stac_points_and_profile_cover_single_and_multi_epoch() {
 
     // Multi-epoch STAC via two local JSON item files: points + non-native & native profiles.
     let item1_file = TempFile::new_json(&item1_val);
-    let item2_val = stac_item_json("epoch-2", &red_e2.url(), &nir_e2.url(), "2024-07-01T00:00:00Z");
+    let item2_val = stac_item_json(
+        "epoch-2",
+        &red_e2.url(),
+        &nir_e2.url(),
+        "2024-07-01T00:00:00Z",
+    );
     let item2_file = TempFile::new_json(&item2_val);
     let multi_urls = vec![item1_file.url(), item2_file.url()];
 
@@ -392,7 +442,9 @@ async fn handle_mosaic_catalog_points_and_profile_cover_in_and_out_of_bounds() {
     }))
     .unwrap();
     let pq = parse_query(None);
-    let (bytes, ct) = handle_mosaic_catalog_points(&engine, &catalog, &pq, &pts_body).await.unwrap();
+    let (bytes, ct) = handle_mosaic_catalog_points(&engine, &catalog, &pq, &pts_body)
+        .await
+        .unwrap();
     assert_eq!(ct, "application/json");
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(json["values"][0][0].as_f64(), Some(42.0));
@@ -404,24 +456,20 @@ async fn handle_mosaic_catalog_points_and_profile_cover_in_and_out_of_bounds() {
     }))
     .unwrap();
     let pq_samples = parse_query(Some("samples=4"));
-    let (p_bytes, _) = handle_mosaic_catalog_profile(
-        &engine,
-        &catalog,
-        &pq_samples,
-        "samples=4",
-        &line_in,
-    )
-    .await
-    .unwrap();
+    let (p_bytes, _) =
+        handle_mosaic_catalog_profile(&engine, &catalog, &pq_samples, "samples=4", &line_in)
+            .await
+            .unwrap();
     let p_json: serde_json::Value = serde_json::from_slice(&p_bytes).unwrap();
     assert_eq!(p_json["values"].as_array().map(Vec::len), Some(4));
     assert_eq!(p_json["values"][0][0].as_f64(), Some(42.0));
 
     // NativeGrid profile inside mosaic bounds.
     let pq_native = parse_query(Some("mode=native"));
-    let (nat_bytes, _) = handle_mosaic_catalog_profile(&engine, &catalog, &pq_native, "mode=native", &line_in)
-        .await
-        .unwrap();
+    let (nat_bytes, _) =
+        handle_mosaic_catalog_profile(&engine, &catalog, &pq_native, "mode=native", &line_in)
+            .await
+            .unwrap();
     let nat_json: serde_json::Value = serde_json::from_slice(&nat_bytes).unwrap();
     assert!(nat_json["values"].as_array().is_some_and(|v| !v.is_empty()));
     assert!((nat_json["values"][0][0].as_f64().unwrap() - 42.0).abs() < 1e-12);
@@ -432,9 +480,10 @@ async fn handle_mosaic_catalog_points_and_profile_cover_in_and_out_of_bounds() {
         "coordinates": [[50.0, 50.0], [55.0, 55.0]]
     }))
     .unwrap();
-    let err = handle_mosaic_catalog_profile(&engine, &catalog, &pq_native, "mode=native", &line_out)
-        .await
-        .unwrap_err();
+    let err =
+        handle_mosaic_catalog_profile(&engine, &catalog, &pq_native, "mode=native", &line_out)
+            .await
+            .unwrap_err();
     assert!(
         matches!(err, TilerError::NotFound(ref msg) if msg.contains("completely outside mosaic bounds")),
         "expected NotFound outside mosaic bounds, got {err:?}"
@@ -442,9 +491,10 @@ async fn handle_mosaic_catalog_points_and_profile_cover_in_and_out_of_bounds() {
 
     // Empty catalog also hits the mosaic-bounds NotFound branch directly.
     let empty_catalog = InMemoryCatalog::new(vec![]);
-    let empty_err = handle_mosaic_catalog_profile(&engine, &empty_catalog, &pq_native, "mode=native", &line_in)
-        .await
-        .unwrap_err();
+    let empty_err =
+        handle_mosaic_catalog_profile(&engine, &empty_catalog, &pq_native, "mode=native", &line_in)
+            .await
+            .unwrap_err();
     assert!(
         matches!(empty_err, TilerError::NotFound(ref msg) if msg.contains("completely outside mosaic bounds")),
         "expected NotFound outside mosaic bounds, got {empty_err:?}"
@@ -488,7 +538,8 @@ async fn zarr_points_and_profile_helpers_sample_memory_store_end_to_end() {
 
     // Invalid body fails before store access.
     assert!(matches!(
-        handle_zarr_points_from_parts(&src, None, ResampleMode::Nearest, false, None, None, b"bad").await,
+        handle_zarr_points_from_parts(&src, None, ResampleMode::Nearest, false, None, None, b"bad")
+            .await,
         Err(TilerError::BadRequest(_))
     ));
 
@@ -499,7 +550,10 @@ async fn zarr_points_and_profile_helpers_sample_memory_store_end_to_end() {
     }))
     .unwrap();
     let (prof_native, rs_native, ds_native) = prepare_zarr_profile(
-        ProfileParams { sampling: ProfileSampling::NativeGrid, resample: ResampleMode::Nearest },
+        ProfileParams {
+            sampling: ProfileSampling::NativeGrid,
+            resample: ResampleMode::Nearest,
+        },
         None,
         &geo,
         4,
@@ -509,12 +563,20 @@ async fn zarr_points_and_profile_helpers_sample_memory_store_end_to_end() {
     .unwrap();
     assert_eq!(rs_native, ResampleMode::Nearest);
     assert!(ds_native.is_none());
-    let res_native =
-        finish_zarr_profile(&src, &prof_native, rs_native, false, None, None).await.unwrap();
-    assert!(res_native["values"].as_array().is_some_and(|v| !v.is_empty()));
+    let res_native = finish_zarr_profile(&src, &prof_native, rs_native, false, None, None)
+        .await
+        .unwrap();
+    assert!(
+        res_native["values"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+    );
 
     let (prof_geo, rs_geo, ds_geo) = prepare_zarr_profile(
-        ProfileParams { sampling: ProfileSampling::FixedSamples(4), resample: ResampleMode::Nearest },
+        ProfileParams {
+            sampling: ProfileSampling::FixedSamples(4),
+            resample: ResampleMode::Nearest,
+        },
         None,
         &geo,
         4,
@@ -523,7 +585,9 @@ async fn zarr_points_and_profile_helpers_sample_memory_store_end_to_end() {
     )
     .unwrap();
     assert!(ds_geo.is_some_and(|d| d > 0.0));
-    let res_geo = finish_zarr_profile(&src, &prof_geo, rs_geo, false, None, None).await.unwrap();
+    let res_geo = finish_zarr_profile(&src, &prof_geo, rs_geo, false, None, None)
+        .await
+        .unwrap();
     assert_eq!(res_geo["values"].as_array().map(Vec::len), Some(4));
     assert_eq!(res_geo["values"][0][0].as_f64(), Some(1.0));
 }

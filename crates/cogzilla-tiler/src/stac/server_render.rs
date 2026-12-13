@@ -48,7 +48,10 @@ pub fn select_bbox_target(
 /// Attach computed `statistics` onto a GeoJSON Feature or wrap a bare Geometry in a Feature.
 pub fn attach_feature_statistics(mut geojson: Value, stats: Value) -> Value {
     if geojson.get("type").and_then(|v| v.as_str()) == Some("Feature") {
-        if let Some(props) = geojson.get_mut("properties").and_then(|v| v.as_object_mut()) {
+        if let Some(props) = geojson
+            .get_mut("properties")
+            .and_then(|v| v.as_object_mut())
+        {
             props.insert("statistics".into(), stats);
         } else if let Some(obj) = geojson.as_object_mut() {
             obj.insert("properties".into(), json!({"statistics": stats}));
@@ -85,7 +88,8 @@ pub fn select_multi_epoch_stats_grid(
     };
     let eval_bbox = reproject_wgs84_bounds(eval_wgs, &eval_crs)?;
     let (def_w, def_h) = crate::stac::server_helpers::aspect_preserving_dims(eval_bbox, max_size);
-    let (out_w, out_h) = crate::stac::server_helpers::resolve_query_dims(def_w, def_h, req_w, req_h);
+    let (out_w, out_h) =
+        crate::stac::server_helpers::resolve_query_dims(def_w, def_h, req_w, req_h);
     Ok((eval_crs, eval_bbox, out_w, out_h))
 }
 

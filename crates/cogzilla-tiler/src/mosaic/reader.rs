@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use cogzilla_catalog::{CatalogQuery, SceneCatalog, SceneUris, wgs84_bbox_to_3857};
-#[cfg(not(target_arch = "wasm32"))]
-use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
-use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_kernel::{OutputFormat};
 use crate::ExprProgram;
+use cogzilla_catalog::{CatalogQuery, SceneCatalog, SceneUris, wgs84_bbox_to_3857};
+use cogzilla_kernel::OutputFormat;
+use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
+#[cfg(not(target_arch = "wasm32"))]
+use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_tms::GeoBox;
 use futures_util::future::try_join_all;
 
@@ -23,9 +23,7 @@ use crate::cog_reader::CogReader;
 use crate::cog_reader::raster_buffer_to_statistics;
 use crate::encode::{encode_mosaic_rgba_format, raster_content_type};
 use crate::error::TilerError;
-use crate::mosaic::engine::{
-    MOSAIC_SCENES_AHEAD, is_skippable_scene_error, on_one_grid,
-};
+use crate::mosaic::engine::{MOSAIC_SCENES_AHEAD, is_skippable_scene_error, on_one_grid};
 use crate::mosaic::fold::{
     FirstAccumulator, FoldStep, OpenFold, SceneErrorTracker, initial_mosaic_ahead,
     ramp_mosaic_ahead,
@@ -55,8 +53,8 @@ mod render;
 
 pub use composite::{MosaicAssetPoint, MosaicQuery, MosaicReader, MosaicRenderReport};
 pub use diff::{MosaicDiffReader, MosaicWindowSpec};
-use query::*;
 use encoding::*;
+use query::*;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

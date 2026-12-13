@@ -26,10 +26,10 @@ use super::{
     PmTilesState, apply_expr_to_band, pmtiles_needs_dem_halo, pmtiles_needs_expr_halo,
     resolve_pmtiles_tile_size, web_mercator_buffered_3857_bbox,
 };
-use crate::plan::RenderStyle;
 use crate::engine_stats::EngineStats;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
+use crate::plan::RenderStyle;
 
 #[derive(Debug)]
 struct PmTilesGrid<T> {
@@ -169,7 +169,14 @@ where
     Valid: Fn(&T, u32) -> bool,
     SizeOf: Fn(&T) -> usize,
 {
-    let PmTilesGridCenter { center_w, center_h, x, y, n_tiles, needs_neighbors } = meta;
+    let PmTilesGridCenter {
+        center_w,
+        center_h,
+        x,
+        y,
+        n_tiles,
+        needs_neighbors,
+    } = meta;
     let tile_px = center_w.max(1);
     if center_h != tile_px {
         return Err(TilerError::BadRequest(format!(
@@ -352,9 +359,7 @@ where
             params,
             |nx, ny| {
                 let arch = Arc::clone(archive);
-                async move {
-                    fetch_grid_elevation(pmtiles, &arch, z, nx, ny, encoding, grid).await
-                }
+                async move { fetch_grid_elevation(pmtiles, &arch, z, nx, ny, encoding, grid).await }
             },
             |b, px| b.width == px && b.height == px,
             |b| b.data.byte_len(),
@@ -456,7 +461,11 @@ where
         center_w: center_tile.bands[0].width,
         center_h: center_tile.bands[0].height,
         needs_neighbors,
-        band_count: if n_channels == 4 { 3 } else { n_channels as u16 },
+        band_count: if n_channels == 4 {
+            3
+        } else {
+            n_channels as u16
+        },
         sample_type: SampleType::Uint8,
     };
     let PreparedPmTilesGrid {
@@ -495,8 +504,9 @@ where
         .as_ref()
         .is_some_and(|a| has_intermediate_alpha(a, 255.0));
 
-    let needs_post_rgba = (params.color_formula.is_some() || !params.return_mask || continuous_alpha)
-        && !matches!(eff_fmt, OutputFormat::RawF32 | OutputFormat::Npy);
+    let needs_post_rgba =
+        (params.color_formula.is_some() || !params.return_mask || continuous_alpha)
+            && !matches!(eff_fmt, OutputFormat::RawF32 | OutputFormat::Npy);
     let can_fast_n = params.custom_cmap.is_none()
         && pmtiles_supports_fixed_n_dim(out_dim)
         && !matches!(
@@ -526,9 +536,7 @@ where
         };
         if needs_post_rgba {
             let mut rgba = rendered.to_vec();
-            let alpha_f32 = if continuous_alpha
-                && let Some(ref a_src) = alpha_src
-            {
+            let alpha_f32 = if continuous_alpha && let Some(ref a_src) = alpha_src {
                 let a_plane = if out_dim == 256 {
                     render_alpha_plane_n::<256>(a_src, layout, params.resample)
                 } else {

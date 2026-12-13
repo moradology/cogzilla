@@ -24,7 +24,10 @@ pub fn point_expression(
         cogzilla_kernel::point_expr::apply(expression, &numbers, descriptions)
             .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     let names = (1..=results.len()).map(|i| format!("b{i}")).collect();
-    let values = results.into_iter().map(|v| v.map_or(Value::Null, |v| json!(v))).collect();
+    let values = results
+        .into_iter()
+        .map(|v| v.map_or(Value::Null, |v| json!(v)))
+        .collect();
     Ok((values, names, described))
 }
 
@@ -38,19 +41,32 @@ pub fn apply_point_asset_math(
     if specs.iter().all(|s| s.expression.is_none()) {
         return Ok(());
     }
-    let values: Vec<f64> =
-        doc["values"].as_array().into_iter().flatten().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect();
-    let descriptions: Vec<String> =
-        doc["band_descriptions"].as_array().into_iter().flatten().map(|d| d.as_str().unwrap_or_default().to_string()).collect();
+    let values: Vec<f64> = doc["values"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| v.as_f64().unwrap_or(f64::NAN))
+        .collect();
+    let descriptions: Vec<String> = doc["band_descriptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| d.as_str().unwrap_or_default().to_string())
+        .collect();
     if values.len() != descriptions.len() || chosen.len() != specs.len() {
         return Err(TilerError::BadRequest(format!(
             "point response has {} values for {} descriptions and {} selections for {} asset specs",
-            values.len(), descriptions.len(), chosen.len(), specs.len()
+            values.len(),
+            descriptions.len(),
+            chosen.len(),
+            specs.len()
         )));
     }
     let band_of = |name: &str, d: &str| -> Option<usize> {
         let k = d.strip_prefix(name)?.strip_prefix("_b")?;
-        (!k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())).then(|| k.parse().ok()).flatten()
+        (!k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| k.parse().ok())
+            .flatten()
     };
     let (mut out, mut described) = (Vec::new(), Vec::new());
     let mut at = 0;
@@ -60,7 +76,11 @@ pub fn apply_point_asset_math(
                 "':all:' cannot be used with per-asset expressions".into(),
             ));
         }
-        let n = descriptions[at..].iter().enumerate().take_while(|(i, d)| band_of(&spec.name, d) == Some(i + 1)).count();
+        let n = descriptions[at..]
+            .iter()
+            .enumerate()
+            .take_while(|(i, d)| band_of(&spec.name, d) == Some(i + 1))
+            .count();
         if n == 0 {
             return Err(TilerError::BadRequest(format!(
                 "could not match bands for asset '{}' in point response",
@@ -69,7 +89,14 @@ pub fn apply_point_asset_math(
         }
         let bands = &values[at..at + n];
         at += n;
-        let spec = AssetSpec { indexes: if spec.expression.is_some() { None } else { chosen }, ..spec.clone() };
+        let spec = AssetSpec {
+            indexes: if spec.expression.is_some() {
+                None
+            } else {
+                chosen
+            },
+            ..spec.clone()
+        };
         let (plan, names) = asset_bands(&spec, n, as_band)?;
         let mut results = Vec::new();
         plan.pixel(bands, &mut results);
@@ -81,7 +108,11 @@ pub fn apply_point_asset_math(
             "point response bands did not match requested assets".into(),
         ));
     }
-    doc["values"] = json!(out.iter().map(|v| if v.is_finite() { json!(v) } else { Value::Null }).collect::<Vec<_>>());
+    doc["values"] = json!(
+        out.iter()
+            .map(|v| if v.is_finite() { json!(v) } else { Value::Null })
+            .collect::<Vec<_>>()
+    );
     doc["band_names"] = json!((1..=out.len()).map(|i| format!("b{i}")).collect::<Vec<_>>());
     doc["band_descriptions"] = json!(described);
     Ok(())
@@ -102,10 +133,10 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
     nodata: Option<f64>,
     concurrency: usize,
 ) -> Result<Vec<Value>, crate::error::TilerError> {
-    use cogzilla_kernel::ResampleMode;
     use crate::error::TilerError;
     use crate::ortho::OrthoOptions;
     use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
+    use cogzilla_kernel::ResampleMode;
 
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
         return Ok(Vec::new());
@@ -123,7 +154,10 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
             let mut values = Vec::new();
             let mut descriptions = Vec::new();
             for (spec, href) in &hrefs {
-                let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
+                let cog = tiler
+                    .open_cog(href)
+                    .await
+                    .map(|c| tiler.store.with_nodata(&c, nodata))?;
                 let sampled = match sample_cog_points_at_ifd_with_ortho(
                     &tiler,
                     &cog,
@@ -155,7 +189,10 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
                 let (plan, described) = asset_bands(spec, bands.len(), as_band)?;
                 let mut out = Vec::new();
                 plan.pixel(&bands, &mut out);
-                values.extend(out.into_iter().map(|v| if v.is_nan() { Value::Null } else { json!(v) }));
+                values.extend(
+                    out.into_iter()
+                        .map(|v| if v.is_nan() { Value::Null } else { json!(v) }),
+                );
                 descriptions.extend(described);
             }
             let mut band_names: Vec<String> = (1..=values.len()).map(|i| format!("b{i}")).collect();
@@ -177,7 +214,11 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
         match joined {
             Ok(Ok((idx, entry))) => ordered[idx] = entry,
             Ok(Err(e)) => return Err(e),
-            Err(e) => return Err(TilerError::Upstream(format!("pgSTAC point task failed: {e}"))),
+            Err(e) => {
+                return Err(TilerError::Upstream(format!(
+                    "pgSTAC point task failed: {e}"
+                )));
+            }
         }
     }
     Ok(ordered.into_iter().flatten().collect())

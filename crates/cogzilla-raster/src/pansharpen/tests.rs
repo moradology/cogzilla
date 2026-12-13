@@ -28,16 +28,37 @@ fn from_weights_initializes_default_hpm_ratio_and_with_hpm_ratio_applies_positiv
 #[test]
 fn method_parsing_aliases_and_gpu_modes() {
     for method in PansharpenMethod::ALL {
-        assert_eq!(PansharpenMethod::from_str_opt(method.as_str()), Some(method));
+        assert_eq!(
+            PansharpenMethod::from_str_opt(method.as_str()),
+            Some(method)
+        );
         assert_eq!(method.to_string(), method.as_str());
     }
-    assert_eq!(PansharpenMethod::from_str_opt("BROVEY"), Some(PansharpenMethod::Brovey));
-    assert_eq!(PansharpenMethod::from_str_opt("Ihs"), Some(PansharpenMethod::Ihs));
-    assert_eq!(PansharpenMethod::from_str_opt("vey"), Some(PansharpenMethod::Weighted));
-    assert_eq!(PansharpenMethod::from_str_opt("VEY"), Some(PansharpenMethod::Weighted));
-    assert_eq!(PansharpenMethod::from_str_opt("HPM"), Some(PansharpenMethod::Hpm));
+    assert_eq!(
+        PansharpenMethod::from_str_opt("BROVEY"),
+        Some(PansharpenMethod::Brovey)
+    );
+    assert_eq!(
+        PansharpenMethod::from_str_opt("Ihs"),
+        Some(PansharpenMethod::Ihs)
+    );
+    assert_eq!(
+        PansharpenMethod::from_str_opt("vey"),
+        Some(PansharpenMethod::Weighted)
+    );
+    assert_eq!(
+        PansharpenMethod::from_str_opt("VEY"),
+        Some(PansharpenMethod::Weighted)
+    );
+    assert_eq!(
+        PansharpenMethod::from_str_opt("HPM"),
+        Some(PansharpenMethod::Hpm)
+    );
     assert_eq!(PansharpenMethod::from_str_opt(""), None);
-    assert_eq!(PansharpenMethod::from_str_opt("this_string_is_way_too_long"), None);
+    assert_eq!(
+        PansharpenMethod::from_str_opt("this_string_is_way_too_long"),
+        None
+    );
 
     assert_eq!(PansharpenMethod::Brovey.gpu_mode(), Some(0));
     assert_eq!(PansharpenMethod::Weighted.gpu_mode(), Some(0));
@@ -58,34 +79,82 @@ fn from_weights_normalization_and_validation_errors() {
     assert_eq!(rgbn.weights, [0.25, 0.25, 0.25, 0.25]);
 
     // Custom weights are normalized to sum to 1.0
-    let custom3 = PansharpenParams::from_weights(PansharpenMethod::Ihs, Some(&[2.0, 4.0, 4.0]), false).unwrap();
+    let custom3 =
+        PansharpenParams::from_weights(PansharpenMethod::Ihs, Some(&[2.0, 4.0, 4.0]), false)
+            .unwrap();
     assert!((custom3.weights[0] - 0.2).abs() < 1e-6);
     assert!((custom3.weights[1] - 0.4).abs() < 1e-6);
     assert!((custom3.weights[2] - 0.4).abs() < 1e-6);
     assert_eq!(custom3.weights[3], 0.0);
 
-    let custom4 = PansharpenParams::from_weights(PansharpenMethod::Weighted, Some(&[1.0, 2.0, 3.0, 4.0]), true).unwrap();
+    let custom4 = PansharpenParams::from_weights(
+        PansharpenMethod::Weighted,
+        Some(&[1.0, 2.0, 3.0, 4.0]),
+        true,
+    )
+    .unwrap();
     assert!((custom4.weights[0] - 0.1).abs() < 1e-6);
     assert!((custom4.weights[3] - 0.4).abs() < 1e-6);
 
     // Length mismatches
-    assert!(PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[1.0, 1.0]), false).is_err());
-    assert!(PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[1.0, 1.0, 1.0, 1.0]), false).is_err());
-    assert!(PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[1.0, 1.0, 1.0]), true).is_err());
+    assert!(
+        PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[1.0, 1.0]), false).is_err()
+    );
+    assert!(
+        PansharpenParams::from_weights(
+            PansharpenMethod::Brovey,
+            Some(&[1.0, 1.0, 1.0, 1.0]),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[1.0, 1.0, 1.0]), true)
+            .is_err()
+    );
 
     // Non-finite and non-positive sum
-    assert!(PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[f32::NAN, 1.0, 1.0]), false).is_err());
-    assert!(PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[f32::INFINITY, 1.0, 1.0]), false).is_err());
-    assert!(PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[0.0, 0.0, 0.0]), false).is_err());
-    assert!(PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[-2.0, 1.0, 1.0]), false).is_err());
-    assert!(PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[1e-7, 1e-7, 1e-7]), false).is_err());
+    assert!(
+        PansharpenParams::from_weights(
+            PansharpenMethod::Brovey,
+            Some(&[f32::NAN, 1.0, 1.0]),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        PansharpenParams::from_weights(
+            PansharpenMethod::Brovey,
+            Some(&[f32::INFINITY, 1.0, 1.0]),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[0.0, 0.0, 0.0]), false)
+            .is_err()
+    );
+    assert!(
+        PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[-2.0, 1.0, 1.0]), false)
+            .is_err()
+    );
+    assert!(
+        PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[1e-7, 1e-7, 1e-7]), false)
+            .is_err()
+    );
 }
 
 #[test]
 fn with_hpm_sigma_and_halo_radius_behaviour() {
     // Pointwise methods always have 0 halo/radius
-    for method in [PansharpenMethod::Brovey, PansharpenMethod::Ihs, PansharpenMethod::Weighted] {
-        let p = PansharpenParams::from_weights(method, None, false).unwrap().with_hpm_ratio(8.0);
+    for method in [
+        PansharpenMethod::Brovey,
+        PansharpenMethod::Ihs,
+        PansharpenMethod::Weighted,
+    ] {
+        let p = PansharpenParams::from_weights(method, None, false)
+            .unwrap()
+            .with_hpm_ratio(8.0);
         assert_eq!(p.hpm_radius(), 0);
         assert_eq!(p.hpm_halo(), 0);
     }

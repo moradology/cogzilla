@@ -25,7 +25,9 @@ pub enum ZarrError {
     Io { key: String, message: String },
     /// The metadata names a codec this build does not implement (HTTP 501), as opposed to
     /// malformed metadata ([`ZarrError::BadField`], HTTP 400).
-    #[error("metadata field {field} has an unsupported codec id {codec} (accepted ids: {supported})")]
+    #[error(
+        "metadata field {field} has an unsupported codec id {codec} (accepted ids: {supported})"
+    )]
     UnsupportedCodecId {
         field: &'static str,
         codec: String,
@@ -70,7 +72,9 @@ pub enum ZarrError {
     AmbiguousVariable { available: Vec<String> },
     #[error("invalid sel parameter: {detail}")]
     InvalidSel { detail: String },
-    #[error("sel value {requested:?} for dimension {dim:?} is outside available range [{min}, {max}]")]
+    #[error(
+        "sel value {requested:?} for dimension {dim:?} is outside available range [{min}, {max}]"
+    )]
     SelOutOfRange {
         dim: String,
         requested: String,

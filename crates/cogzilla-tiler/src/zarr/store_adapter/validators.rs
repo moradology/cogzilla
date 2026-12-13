@@ -2,7 +2,10 @@ use super::*;
 
 /// Encode observed HTTP/cloud `ETag` and `Last-Modified` validators into a single lossless
 /// string token for carrying across `cogzilla-zarr`'s `ZarrStore` boundary.
-pub(super) fn encode_remote_validator(etag: Option<&str>, last_modified: Option<&str>) -> Option<String> {
+pub(super) fn encode_remote_validator(
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> Option<String> {
     match (etag, last_modified) {
         (None, None) => None,
         (Some(e), None) => Some(format!("e:{e}")),
@@ -75,7 +78,12 @@ pub(super) fn scoped_cache_key(uri: &str, scope: Option<&str>) -> String {
     }
 }
 
-pub(super) fn scoped_range_cache_key(uri: &str, scope: Option<&str>, start: u64, end: u64) -> String {
+pub(super) fn scoped_range_cache_key(
+    uri: &str,
+    scope: Option<&str>,
+    start: u64,
+    end: u64,
+) -> String {
     match scope {
         Some(s) if !s.is_empty() => format!("{uri}\0gen:{s}#r:{start}-{end}"),
         _ => format!("{uri}#r:{start}-{end}"),

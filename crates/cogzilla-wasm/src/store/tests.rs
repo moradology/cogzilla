@@ -5,17 +5,26 @@ fn prefix_matching_respects_path_boundaries() {
     let p = normalize_reload_prefix("https://example.test/a.zarr/").unwrap();
     assert_eq!(p, "https://example.test/a.zarr");
     assert!(uri_matches_prefix("https://example.test/a.zarr", &p));
-    assert!(uri_matches_prefix("https://example.test/a.zarr/zarr.json", &p));
+    assert!(uri_matches_prefix(
+        "https://example.test/a.zarr/zarr.json",
+        &p
+    ));
     assert!(uri_matches_prefix(
         "https://example.test/a.zarr/temperature_2m/c/1/0/0?sig=abc",
         &p
     ));
-    assert!(uri_matches_prefix("https://example.test/a.zarr?sig=abc", &p));
+    assert!(uri_matches_prefix(
+        "https://example.test/a.zarr?sig=abc",
+        &p
+    ));
     assert!(!uri_matches_prefix(
         "https://example.test/a.zarr2/temperature_2m/c/1/0/0",
         &p
     ));
-    assert!(!uri_matches_prefix("https://example.test/a.zarr_backup/zarr.json", &p));
+    assert!(!uri_matches_prefix(
+        "https://example.test/a.zarr_backup/zarr.json",
+        &p
+    ));
 
     // Signed base URL normalizes cleanly to its path prefix.
     let p_signed = normalize_reload_prefix("https://example.test/a.zarr?sig=1").unwrap();

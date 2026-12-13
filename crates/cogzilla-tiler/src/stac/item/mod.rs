@@ -189,7 +189,11 @@ fn normalize_remote_path(base_dir: &str, href: &str) -> String {
         Some(idx) => (&href[..idx], &href[idx..]),
         None => (href, ""),
     };
-    let dir = if href_path.starts_with('/') { "" } else { base_dir };
+    let dir = if href_path.starts_with('/') {
+        ""
+    } else {
+        base_dir
+    };
     let norm = cogzilla_rt::text::normalize_path_segments(dir, href_path, true);
     if norm.is_empty() {
         format!("/{suffix}")
@@ -204,8 +208,7 @@ pub fn resolve_href(item_uri: &str, href: &str) -> String {
     if cogzilla_rt::uri::href_is_absolute(href) {
         return href.to_string();
     }
-    if let Some((origin, item_path)) = cogzilla_rt::uri::split_remote_origin_and_path(item_uri)
-    {
+    if let Some((origin, item_path)) = cogzilla_rt::uri::split_remote_origin_and_path(item_uri) {
         let base_dir = match item_path.rfind('/') {
             Some(idx) => &item_path[..=idx],
             None => "/",

@@ -8,9 +8,9 @@ use std::ffi::{CStr, c_void};
 use std::sync::Arc;
 
 pub use cogzilla_tiler::ffi_abi::{
-    DLDataType, DLDevice, DLManagedTensor, DLManagedTensorVersioned, DLPackVersion, DLTensor,
-    DLPACK_FLAG_BITMASK_IS_COPIED, DLPACK_FLAG_BITMASK_READ_ONLY, DLPACK_MAJOR_VERSION,
-    DLPACK_MINOR_VERSION, K_DL_BOOL, K_DL_COMPLEX, K_DL_CPU, K_DL_FLOAT, K_DL_INT, K_DL_UINT,
+    DLDataType, DLDevice, DLManagedTensor, DLManagedTensorVersioned, DLPACK_FLAG_BITMASK_IS_COPIED,
+    DLPACK_FLAG_BITMASK_READ_ONLY, DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION, DLPackVersion,
+    DLTensor, K_DL_BOOL, K_DL_COMPLEX, K_DL_CPU, K_DL_FLOAT, K_DL_INT, K_DL_UINT,
 };
 use cogzilla_tiler::ffi_abi::{
     compute_chw_shape_strides, sample_type_to_dlpack_dtype, validate_dlpack_dtype,
@@ -99,8 +99,7 @@ fn prepare_dl_tensor(buf: Arc<RasterBuffer>, force_copy: bool) -> Result<Prepare
     let c = buf.bands();
     let h = buf.height();
     let w = buf.width();
-    let (shape, strides, expected) =
-        compute_chw_shape_strides(c, h, w).map_err(str::to_string)?;
+    let (shape, strides, expected) = compute_chw_shape_strides(c, h, w).map_err(str::to_string)?;
 
     let (data_ptr, dtype, owner) = match buf.storage() {
         RasterStorage::ContiguousChw { data, .. } => {

@@ -253,7 +253,11 @@ async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch(
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
     };
-    for fmt in [OutputFormat::RawRgba, OutputFormat::Npy, OutputFormat::RawF32] {
+    for fmt in [
+        OutputFormat::RawRgba,
+        OutputFormat::Npy,
+        OutputFormat::RawF32,
+    ] {
         let bad_req = TileDispatch {
             tile,
             tile_size: 128,

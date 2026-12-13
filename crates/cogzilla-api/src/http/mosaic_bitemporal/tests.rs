@@ -61,14 +61,20 @@ fn parse_window_specs_validates_windows_expressions_and_errors() {
         "datetime_a=2024-01-01T00:00:00Z/2024-01-31T00:00:00Z&datetime_b=2024-06-01T00:00:00Z/2024-06-30T00:00:00Z",
     ));
     let err = parse_window_specs(&pq_no_expr).unwrap_err();
-    assert!(matches!(err, TilerError::BadRequest(_)), "expected BadRequest, got {err:?}");
+    assert!(
+        matches!(err, TilerError::BadRequest(_)),
+        "expected BadRequest, got {err:?}"
+    );
 
     // Invalid datetime string (missing datetime_b) is rejected.
     let pq_bad_dt = parse_query(Some(
         "datetime_a=2024-01-01T00:00:00Z/2024-01-31T00:00:00Z&expression=t2_b1-t1_b1",
     ));
     let err_dt = parse_window_specs(&pq_bad_dt).unwrap_err();
-    assert!(matches!(err_dt, TilerError::BadRequest(_)), "expected BadRequest, got {err_dt:?}");
+    assert!(
+        matches!(err_dt, TilerError::BadRequest(_)),
+        "expected BadRequest, got {err_dt:?}"
+    );
 }
 
 #[test]
@@ -92,7 +98,9 @@ fn temporal_raster_opts_requires_expression_and_forwards_fields() {
         "expected BadRequest mentioning ?expression=, got {err:?}"
     );
 
-    let pq = parse_query(Some("expression=t2_b1-t1_b1&bidx=1,2&unscale=true&nodata=-9999"));
+    let pq = parse_query(Some(
+        "expression=t2_b1-t1_b1&bidx=1,2&unscale=true&nodata=-9999",
+    ));
     let opts = temporal_raster_opts(&pq).expect("valid temporal raster opts");
     assert_eq!(opts.expr_raw, "t2_b1-t1_b1");
     assert_eq!(opts.bidx, &[1, 2]);
@@ -107,7 +115,10 @@ fn encode_temporal_selected_output_handles_raw_geotiff_npy_visual_and_invalid_ba
 
     // RawF32 -> raw f32 payload (4 pixels * 4 bytes = 16 bytes when return_mask=false).
     let pq_no_mask = parse_query(Some("return_mask=false&rescale=0,10"));
-    let sel_1b = Selected { bands: 1, values: vec![1.0, 2.0, 3.0, 4.0] };
+    let sel_1b = Selected {
+        bands: 1,
+        values: vec![1.0, 2.0, 3.0, 4.0],
+    };
     let (raw_bytes, raw_ct) = encode_temporal_selected_output(
         sel_1b.clone(),
         &test_spec(OutputFormat::RawF32, "application/octet-stream", false),
@@ -120,7 +131,11 @@ fn encode_temporal_selected_output_handles_raw_geotiff_npy_visual_and_invalid_ba
     // RawF32 with GEOTIFF_CONTENT_TYPE -> GeoTIFF bytes (TIFF magic header II*\0 or MM\0*).
     let (tif_bytes, tif_ct) = encode_temporal_selected_output(
         sel_1b.clone(),
-        &test_spec(OutputFormat::RawF32, crate::http::format::GEOTIFF_CONTENT_TYPE, false),
+        &test_spec(
+            OutputFormat::RawF32,
+            crate::http::format::GEOTIFF_CONTENT_TYPE,
+            false,
+        ),
         &pq,
     )
     .unwrap();
@@ -138,10 +153,16 @@ fn encode_temporal_selected_output_handles_raw_geotiff_npy_visual_and_invalid_ba
     )
     .unwrap();
     assert_eq!(npy_ct, "application/x-npy");
-    assert!(npy_bytes.starts_with(b"\x93NUMPY"), "expected NPY magic header");
+    assert!(
+        npy_bytes.starts_with(b"\x93NUMPY"),
+        "expected NPY magic header"
+    );
 
     // Unsupported band count (2 bands) for PNG visual output -> BadRequest.
-    let sel_2b = Selected { bands: 2, values: vec![1.0; 8] };
+    let sel_2b = Selected {
+        bands: 2,
+        values: vec![1.0; 8],
+    };
     let err = encode_temporal_selected_output(
         sel_2b,
         &test_spec(OutputFormat::Png, "image/png", false),
@@ -164,7 +185,10 @@ fn encode_temporal_selected_output_handles_raw_geotiff_npy_visual_and_invalid_ba
     assert!(png1.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     // 3-band RGB PNG output -> valid PNG signature.
-    let sel_3b = Selected { bands: 3, values: vec![5.0; 12] };
+    let sel_3b = Selected {
+        bands: 3,
+        values: vec![5.0; 12],
+    };
     let (png3, ct3) = encode_temporal_selected_output(
         sel_3b,
         &test_spec(OutputFormat::Png, "image/png", false),
@@ -282,7 +306,12 @@ async fn handle_catalog_subroute_rejects_unknown_route_bad_bbox_and_invalid_feat
     )
     .await;
     assert_eq!(resp_bad_bbox.status(), StatusCode::BAD_REQUEST);
-    let bbox_body = resp_bad_bbox.into_body().collect().await.unwrap().to_bytes();
+    let bbox_body = resp_bad_bbox
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     assert!(String::from_utf8_lossy(&bbox_body).contains("invalid bbox"));
 
     // Invalid JSON body on POST /feature -> 400 Bad Request.
@@ -305,7 +334,12 @@ async fn handle_catalog_subroute_rejects_unknown_route_bad_bbox_and_invalid_feat
     )
     .await;
     assert_eq!(resp_bad_feat.status(), StatusCode::BAD_REQUEST);
-    let feat_body = resp_bad_feat.into_body().collect().await.unwrap().to_bytes();
+    let feat_body = resp_bad_feat
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     assert!(String::from_utf8_lossy(&feat_body).contains("invalid GeoJSON"));
 
     // Regression test: valid 2-segment bitemporal bbox without explicit dimensions must not panic.
@@ -334,22 +368,36 @@ async fn handle_catalog_subroute_rejects_unknown_route_bad_bbox_and_invalid_feat
 #[test]
 fn validate_bitemporal_quality_selection_covers_all_combinations() {
     // Global median + window B quality_high without quality_expr -> error.
-    let pq = parse_query(Some("pixel_selection=median&pixel_selection_b=quality_high"));
+    let pq = parse_query(Some(
+        "pixel_selection=median&pixel_selection_b=quality_high",
+    ));
     assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
 
     // Global median + window B quality_high with quality_expr -> ok.
-    let pq = parse_query(Some("pixel_selection=median&pixel_selection_b=quality_high&quality_expr=b1"));
+    let pq = parse_query(Some(
+        "pixel_selection=median&pixel_selection_b=quality_high&quality_expr=b1",
+    ));
     assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
 
     // Global quality_high overridden on all active windows by first/median + quality_expr -> error
     // reporting the active window selections rather than the overridden global selection.
-    let pq = parse_query(Some("pixel_selection=quality_high&pixel_selection_a=first&pixel_selection_b=median&quality_expr=b1"));
+    let pq = parse_query(Some(
+        "pixel_selection=quality_high&pixel_selection_a=first&pixel_selection_b=median&quality_expr=b1",
+    ));
     let err = validate_bitemporal_quality_selection(&pq, 2).unwrap_err();
-    assert!(err.contains("first, median"), "expected active selections in error, got: {err}");
-    assert!(!err.contains("got quality_high"), "should not report overridden global selection: {err}");
+    assert!(
+        err.contains("first, median"),
+        "expected active selections in error, got: {err}"
+    );
+    assert!(
+        !err.contains("got quality_high"),
+        "should not report overridden global selection: {err}"
+    );
 
     // Global quality_high overridden on all active windows without quality_expr -> ok.
-    let pq = parse_query(Some("pixel_selection=quality_high&pixel_selection_a=first&pixel_selection_b=median"));
+    let pq = parse_query(Some(
+        "pixel_selection=quality_high&pixel_selection_a=first&pixel_selection_b=median",
+    ));
     assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
 
     // Unused window C quality_high is ignored when only 2 windows are present.
@@ -359,14 +407,18 @@ fn validate_bitemporal_quality_selection_covers_all_combinations() {
     assert!(validate_bitemporal_quality_selection(&pq, 3).is_err());
 
     // Unused window C quality_high does not justify quality_expr when only 2 windows are present.
-    let pq = parse_query(Some("pixel_selection=first&pixel_selection_c=quality_high&quality_expr=b1"));
+    let pq = parse_query(Some(
+        "pixel_selection=first&pixel_selection_c=quality_high&quality_expr=b1",
+    ));
     assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
     assert!(validate_bitemporal_quality_selection(&pq, 3).is_ok());
 
     // Plain non-quality selections without quality_expr -> ok; with quality_expr (including blank) -> error.
     let pq = parse_query(Some("pixel_selection=first&pixel_selection_b=median"));
     assert!(validate_bitemporal_quality_selection(&pq, 2).is_ok());
-    let pq = parse_query(Some("pixel_selection=first&pixel_selection_b=median&quality_expr=b1"));
+    let pq = parse_query(Some(
+        "pixel_selection=first&pixel_selection_b=median&quality_expr=b1",
+    ));
     assert!(validate_bitemporal_quality_selection(&pq, 2).is_err());
     let pq_blank = parse_query(Some("pixel_selection=first&quality_expr="));
     assert!(validate_bitemporal_quality_selection(&pq_blank, 2).is_err());
@@ -387,7 +439,10 @@ fn validate_bitemporal_quality_selection_covers_all_combinations() {
 #[test]
 fn encode_temporal_selected_output_applies_inline_custom_colormap() {
     let pq = parse_query(Some(r#"colormap={"1":[255,0,0,255],"2":[0,255,0,255]}"#));
-    let sel = Selected { bands: 1, values: vec![1.0, 2.0, 1.0, 2.0] };
+    let sel = Selected {
+        bands: 1,
+        values: vec![1.0, 2.0, 1.0, 2.0],
+    };
     let (rgba, ct) = encode_temporal_selected_output(
         sel,
         &test_spec(OutputFormat::RawRgba, "application/octet-stream", false),
@@ -398,10 +453,7 @@ fn encode_temporal_selected_output_applies_inline_custom_colormap() {
     assert_eq!(
         rgba.as_ref(),
         &[
-            255, 0, 0, 255,
-            0, 255, 0, 255,
-            255, 0, 0, 255,
-            0, 255, 0, 255,
+            255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255,
         ]
     );
 }

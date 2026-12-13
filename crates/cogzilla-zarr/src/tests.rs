@@ -243,7 +243,11 @@ fn v3_falls_back_to_array_dimensions_attribute_when_dimension_names_omitted() {
     let m_null = ArrayMeta::from_v3(src_null).unwrap();
     assert_eq!(
         m_null.dimension_names,
-        Some(vec![Some("time".into()), Some("y".into()), Some("x".into())])
+        Some(vec![
+            Some("time".into()),
+            Some("y".into()),
+            Some("x".into())
+        ])
     );
 
     // Explicit top-level `dimension_names` (including all-null `[null, null]`) wins in full.
@@ -256,7 +260,10 @@ fn v3_falls_back_to_array_dimensions_attribute_when_dimension_names_omitted() {
             "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]}
         }"#;
     let m2 = ArrayMeta::from_v3(src_explicit).unwrap();
-    assert_eq!(m2.dimension_names, Some(vec![Some("y".into()), Some("x".into())]));
+    assert_eq!(
+        m2.dimension_names,
+        Some(vec![Some("y".into()), Some("x".into())])
+    );
 
     let src_all_null = br#"{
             "zarr_format": 3, "shape": [4, 8, 8], "data_type": "float32",
@@ -288,7 +295,10 @@ fn v3_falls_back_to_array_dimensions_attribute_when_dimension_names_omitted() {
                 }}"#
         );
         let mb = ArrayMeta::from_v3(src_bad.as_bytes()).unwrap();
-        assert_eq!(mb.dimension_names, None, "bad _ARRAY_DIMENSIONS {bad_attr} must be ignored");
+        assert_eq!(
+            mb.dimension_names, None,
+            "bad _ARRAY_DIMENSIONS {bad_attr} must be ignored"
+        );
     }
 }
 
@@ -349,7 +359,10 @@ fn parses_string_coordinate_dtypes_and_refuses_bare_object() {
         None,
     )
     .unwrap_err();
-    assert!(matches!(bad_obj, ZarrError::UnsupportedSampleType(_)), "{bad_obj}");
+    assert!(
+        matches!(bad_obj, ZarrError::UnsupportedSampleType(_)),
+        "{bad_obj}"
+    );
 
     let v3_str = ArrayMeta::from_v3(
         br#"{"zarr_format":3,"shape":[3],"data_type":"string","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[3]}},"codecs":[{"name":"vlen-utf8"}]}"#,
@@ -361,10 +374,26 @@ fn parses_string_coordinate_dtypes_and_refuses_bare_object() {
 #[test]
 fn an_unreadable_dtype_is_refused_by_name() {
     for (raw, want_dt, want_endian) in [
-        (r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":"<c8"}"#, SampleType::CFloat32, Endianness::Little),
-        (r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":">c8"}"#, SampleType::CFloat32, Endianness::Big),
-        (r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":"<c16"}"#, SampleType::CFloat64, Endianness::Little),
-        (r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":">c16"}"#, SampleType::CFloat64, Endianness::Big),
+        (
+            r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":"<c8"}"#,
+            SampleType::CFloat32,
+            Endianness::Little,
+        ),
+        (
+            r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":">c8"}"#,
+            SampleType::CFloat32,
+            Endianness::Big,
+        ),
+        (
+            r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":"<c16"}"#,
+            SampleType::CFloat64,
+            Endianness::Little,
+        ),
+        (
+            r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":">c16"}"#,
+            SampleType::CFloat64,
+            Endianness::Big,
+        ),
     ] {
         let m = ArrayMeta::from_v2(raw.as_bytes(), None).unwrap();
         assert_eq!(m.dtype, want_dt);
@@ -449,10 +478,46 @@ fn v2_one_byte_array_widened_by_big_endian_astype_preserves_wire_endianness() {
 #[test]
 fn cf_unsigned_reinterprets_signed_integer_dtypes_and_sentinels() {
     for (v2_dtype, v3_dtype, want_dt, want_stored, neg_fill, want_fill, neg_miss, want_miss) in [
-        ("|i1", "int8", SampleType::Uint8, SampleType::Int8, -1_i64, 255.0, -128_i64, 128.0),
-        ("<i2", "int16", SampleType::Uint16, SampleType::Int16, -1, 65535.0, -32768, 32768.0),
-        ("<i4", "int32", SampleType::Uint32, SampleType::Int32, -1, 4_294_967_295.0, i64::from(i32::MIN), 2_147_483_648.0),
-        ("<i8", "int64", SampleType::Uint64, SampleType::Int64, -1, (u64::MAX) as f64, i64::MIN, 9_223_372_036_854_775_808.0),
+        (
+            "|i1",
+            "int8",
+            SampleType::Uint8,
+            SampleType::Int8,
+            -1_i64,
+            255.0,
+            -128_i64,
+            128.0,
+        ),
+        (
+            "<i2",
+            "int16",
+            SampleType::Uint16,
+            SampleType::Int16,
+            -1,
+            65535.0,
+            -32768,
+            32768.0,
+        ),
+        (
+            "<i4",
+            "int32",
+            SampleType::Uint32,
+            SampleType::Int32,
+            -1,
+            4_294_967_295.0,
+            i64::from(i32::MIN),
+            2_147_483_648.0,
+        ),
+        (
+            "<i8",
+            "int64",
+            SampleType::Uint64,
+            SampleType::Int64,
+            -1,
+            (u64::MAX) as f64,
+            i64::MIN,
+            9_223_372_036_854_775_808.0,
+        ),
     ] {
         let zarray = serde_json::json!({
             "zarr_format": 2,
@@ -516,7 +581,13 @@ fn cf_unsigned_reinterprets_signed_integer_dtypes_and_sentinels() {
     )
     .unwrap_err();
     assert!(
-        matches!(bad_f32, ZarrError::BadField { field: "_Unsigned", .. }),
+        matches!(
+            bad_f32,
+            ZarrError::BadField {
+                field: "_Unsigned",
+                ..
+            }
+        ),
         "{bad_f32}"
     );
 
@@ -526,7 +597,13 @@ fn cf_unsigned_reinterprets_signed_integer_dtypes_and_sentinels() {
     )
     .unwrap_err();
     assert!(
-        matches!(bad_val, ZarrError::BadField { field: "_Unsigned", .. }),
+        matches!(
+            bad_val,
+            ZarrError::BadField {
+                field: "_Unsigned",
+                ..
+            }
+        ),
         "{bad_val}"
     );
 }
@@ -638,7 +715,10 @@ fn v3_extension_and_v2_structured_dtypes_report_unsupported_data_type() {
     let listed = ArrayMeta::from_v3_value_listed(&v3_utf32).unwrap();
     assert!(listed.unreadable.is_some());
     assert_eq!(listed.dtype_label(), "fixed_length_utf32");
-    assert_eq!(listed.require_readable().unwrap_err().to_string(), err.to_string());
+    assert_eq!(
+        listed.require_readable().unwrap_err().to_string(),
+        err.to_string()
+    );
 
     // v3 numpy.datetime64
     let v3_dt64 = serde_json::json!({
@@ -793,7 +873,13 @@ fn base64_and_hex_float_fill_and_missing_values_decode_and_reject_garbage() {
         ))
         .unwrap_err();
         assert!(
-            matches!(err, ZarrError::BadField { field: "_FillValue", .. }),
+            matches!(
+                err,
+                ZarrError::BadField {
+                    field: "_FillValue",
+                    ..
+                }
+            ),
             "expected BadField(_FillValue) for {bad_val:?}, got {err:?}"
         );
     }
@@ -804,7 +890,13 @@ fn base64_and_hex_float_fill_and_missing_values_decode_and_reject_garbage() {
     ))
     .unwrap_err();
     assert!(
-        matches!(err_mv, ZarrError::BadField { field: "missing_value", .. }),
+        matches!(
+            err_mv,
+            ZarrError::BadField {
+                field: "missing_value",
+                ..
+            }
+        ),
         "{err_mv:?}"
     );
 }
@@ -814,7 +906,10 @@ fn zarr_error_kind_classifies_every_variant() {
     let json_err = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
     let cases: Vec<(ZarrError, ZarrErrorKind)> = vec![
         (ZarrError::Json(json_err), ZarrErrorKind::Corrupt),
-        (ZarrError::MissingField { field: "shape" }, ZarrErrorKind::Corrupt),
+        (
+            ZarrError::MissingField { field: "shape" },
+            ZarrErrorKind::Corrupt,
+        ),
         (
             ZarrError::BadField {
                 field: "chunks",
@@ -835,9 +930,7 @@ fn zarr_error_kind_classifies_every_variant() {
             ZarrErrorKind::InvalidInput,
         ),
         (
-            ZarrError::GroupNotFound {
-                path: "sub".into(),
-            },
+            ZarrError::GroupNotFound { path: "sub".into() },
             ZarrErrorKind::NotFound,
         ),
         (

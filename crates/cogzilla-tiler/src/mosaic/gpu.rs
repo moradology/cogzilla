@@ -4,7 +4,9 @@ use cogzilla_kernel::pixel_selection::{Fold, Selected};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::gpu::{MosaicCompositeInput, MosaicCompositeOutput, MosaicCompositeRequest, MosaicCompositeResult};
+use crate::gpu::{
+    MosaicCompositeInput, MosaicCompositeOutput, MosaicCompositeRequest, MosaicCompositeResult,
+};
 
 /// GPU compositing extension for [`Fold<f32>`] backed by [`TilerContext::gpu`].
 pub trait FoldGpuExt {

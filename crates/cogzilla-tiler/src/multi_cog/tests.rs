@@ -1,15 +1,12 @@
 use super::*;
-use crate::plan::{
-    BandSelection, PointOpts, ReadOpts, RenderPlan, RenderStyle,
-    TilerOutputFormat,
-};
 #[cfg(feature = "zonal")]
 use crate::plan::DatasetStatsOpts;
+use crate::plan::{BandSelection, PointOpts, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat};
 use crate::reader::DatasetReader;
 use cogzilla_io::MemoryByteStore;
-use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
+use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_tms::GeoBox;
 
 fn make_single_band_cog(val: f32) -> Vec<u8> {
@@ -80,7 +77,12 @@ async fn exercise_dataset_reader<R: DatasetReader>(reader: &R, geobox: &GeoBox) 
     {
         let rgba = decode_png_rgba_checked(&rendered.bytes, 8, 8);
         assert_all_opaque(&rgba, "exercise_dataset_reader rgb");
-        assert_rgb_close(rgba_pixel(&rgba, 8, 4, 4), [26, 51, 77], 1, "exercise_dataset_reader rgb center");
+        assert_rgb_close(
+            rgba_pixel(&rgba, 8, 4, 4),
+            [26, 51, 77],
+            1,
+            "exercise_dataset_reader rgb center",
+        );
     }
 
     let pt = reader
@@ -205,10 +207,17 @@ fn decode_png_rgba_checked(bytes: &[u8], expected_w: u32, expected_h: u32) -> Ve
         bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "expected PNG magic header"
     );
-    let (w, h, rgba) = cogzilla_codec::png::decode_png_rgba(bytes)
-        .expect("PNG bytes should decode cleanly");
-    assert_eq!((w, h), (expected_w, expected_h), "unexpected PNG dimensions");
-    assert_eq!(rgba.len(), (expected_w as usize) * (expected_h as usize) * 4);
+    let (w, h, rgba) =
+        cogzilla_codec::png::decode_png_rgba(bytes).expect("PNG bytes should decode cleanly");
+    assert_eq!(
+        (w, h),
+        (expected_w, expected_h),
+        "unexpected PNG dimensions"
+    );
+    assert_eq!(
+        rgba.len(),
+        (expected_w as usize) * (expected_h as usize) * 4
+    );
     rgba
 }
 
@@ -226,7 +235,8 @@ fn assert_all_opaque(rgba: &[u8], label: &str) {
 
 fn assert_all_grayscale(rgba: &[u8], label: &str) {
     assert!(
-        rgba.chunks_exact(4).all(|px| px[0] == px[1] && px[1] == px[2]),
+        rgba.chunks_exact(4)
+            .all(|px| px[0] == px[1] && px[1] == px[2]),
         "{label}: expected grayscale RGB (R == G == B)"
     );
 }
@@ -250,7 +260,9 @@ fn decode_terrarium_elev(px: [u8; 4]) -> f64 {
     (f64::from(px[0]) * 256.0 + f64::from(px[1]) + f64::from(px[2]) / 256.0) - 32768.0
 }
 
-async fn make_3857_stack(vals: &[f32]) -> (Arc<TilerContext<MemoryByteStore>>, Vec<Arc<OpenedCog>>) {
+async fn make_3857_stack(
+    vals: &[f32],
+) -> (Arc<TilerContext<MemoryByteStore>>, Vec<Arc<OpenedCog>>) {
     let store = MemoryByteStore::new();
     let bbox = test_tile_bbox_3857();
     let mut uris = Vec::with_capacity(vals.len());
@@ -324,7 +336,10 @@ async fn multi_cog_reader_debug_empty_info_and_try_info() {
     assert_eq!(info.width, 16);
     assert_eq!(info.height, 16);
     assert!(info.crs.is_some());
-    assert_eq!(info.band_descriptions, vec!["b1".to_string(), "b2".to_string()]);
+    assert_eq!(
+        info.band_descriptions,
+        vec!["b1".to_string(), "b2".to_string()]
+    );
     assert!(info.bounds_wgs84.iter().all(|v| v.is_finite()));
     assert!(info.bounds_wgs84[1] < info.bounds_wgs84[3]);
 }
@@ -335,11 +350,27 @@ async fn build_band_meta_handles_empty_in_range_zero_and_out_of_range() {
     let bbox = [-10.0, 40.0, -9.0, 41.0];
     store.insert(
         "mem://u8.tif",
-        make_single_band_cog_with(16, 16, bbox, 4326, SampleType::Uint8, Some(255.0), |_, _| 7.0),
+        make_single_band_cog_with(
+            16,
+            16,
+            bbox,
+            4326,
+            SampleType::Uint8,
+            Some(255.0),
+            |_, _| 7.0,
+        ),
     );
     store.insert(
         "mem://f32.tif",
-        make_single_band_cog_with(16, 16, bbox, 4326, SampleType::Float32, Some(-9999.0), |_, _| 3.5),
+        make_single_band_cog_with(
+            16,
+            16,
+            bbox,
+            4326,
+            SampleType::Float32,
+            Some(-9999.0),
+            |_, _| 3.5,
+        ),
     );
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
 
@@ -393,10 +424,16 @@ async fn empty_multi_cog_reader_rejects_read_render_point_and_statistics() {
     let err = empty.render(&geobox, &plan).await.unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("at least one COG")));
 
-    let err = empty.point(-9.5, 40.5, &PointOpts::default()).await.unwrap_err();
+    let err = empty
+        .point(-9.5, 40.5, &PointOpts::default())
+        .await
+        .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("at least one COG")));
 
-    let err = empty.statistics(&DatasetStatsOpts::default()).await.unwrap_err();
+    let err = empty
+        .statistics(&DatasetStatsOpts::default())
+        .await
+        .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(ref m) if m.contains("at least one COG")));
 }
 
@@ -431,7 +468,10 @@ async fn render_multi_cog_tile_rejects_empty_and_over_16_assets() {
     );
 
     let too_many: Vec<Arc<OpenedCog>> = (0..17).map(|_| Arc::clone(&cog)).collect();
-    let err = ctx.render_multi_cog_tile(&too_many, &req).await.unwrap_err();
+    let err = ctx
+        .render_multi_cog_tile(&too_many, &req)
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, TilerError::BadRequest(ref m) if m.contains("1..=16") && m.contains("got 17")),
         "unexpected error: {err:?}"
@@ -524,7 +564,10 @@ async fn render_multi_cog_tile_single_cog_delegates_and_outside_tile_short_circu
         format: OutputFormat::Png,
         unscale: false,
     };
-    let single_png = single_reader.render_tile(&req).await.expect("single cog delegate");
+    let single_png = single_reader
+        .render_tile(&req)
+        .await
+        .expect("single cog delegate");
     let single_rgba = decode_png_rgba_checked(&single_png, 256, 256);
     assert_all_opaque(&single_rgba, "single cog delegate");
     assert_all_grayscale(&single_rgba, "single cog delegate");
@@ -673,7 +716,10 @@ async fn render_multi_cog_tile_exact_raw_f64_and_npy_f64_paths() {
     assert!(npy_hetero.starts_with(b"\x93NUMPY"));
     let hdr_hetero = String::from_utf8_lossy(&npy_hetero[..128.min(npy_hetero.len())]);
     // Heterogeneous Uint8 + Float32 stack widens via wider_type -> <f4 (#1678)
-    assert!(hdr_hetero.contains("<f4"), "expected <f4 header, got: {hdr_hetero}");
+    assert!(
+        hdr_hetero.contains("<f4"),
+        "expected <f4 header, got: {hdr_hetero}"
+    );
 
     // Homogeneous UInt8 stack -> NpyF64 keeps |u1 dtype
     let homo = vec![u8_a, u8_b];
@@ -694,7 +740,10 @@ async fn render_multi_cog_tile_exact_raw_f64_and_npy_f64_paths() {
         .expect("npy f64 homo");
     assert!(npy_homo.starts_with(b"\x93NUMPY"));
     let hdr_homo = String::from_utf8_lossy(&npy_homo[..128.min(npy_homo.len())]);
-    assert!(hdr_homo.contains("|u1"), "expected |u1 header, got: {hdr_homo}");
+    assert!(
+        hdr_homo.contains("|u1"),
+        "expected |u1 header, got: {hdr_homo}"
+    );
 }
 
 #[tokio::test]
@@ -1211,7 +1260,9 @@ async fn render_multi_cog_tile_dem_terrain_and_speckle_with_and_without_math() {
     // 3. Terrain::Terrarium (math: None) -> decoded elevation matches dem1(sx, sy)
     let terr_none = render_png(RenderStyle::Terrain {
         band_1based: 1,
-        algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
+        algorithm: cogzilla_kernel::DemAlgorithm::Terrarium {
+            nodata_height: None,
+        },
         math: None,
     })
     .await;
@@ -1238,7 +1289,9 @@ async fn render_multi_cog_tile_dem_terrain_and_speckle_with_and_without_math() {
     // 4. Terrain::Terrarium (math: Some(b1 + b2)) -> decoded elevation matches dem1 + dem2
     let terr_math = render_png(RenderStyle::Terrain {
         band_1based: 1,
-        algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
+        algorithm: cogzilla_kernel::DemAlgorithm::Terrarium {
+            nodata_height: None,
+        },
         math: Some(add_prog),
     })
     .await;
@@ -1303,7 +1356,9 @@ async fn render_multi_cog_tile_dem_terrain_and_speckle_with_and_without_math() {
         },
         RenderStyle::Terrain {
             band_1based: 1,
-            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
+            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium {
+                nodata_height: None,
+            },
             math: Some(bad_prog),
         },
     ] {
@@ -1636,7 +1691,10 @@ async fn read_supports_indices_single_expr_expr_multi_speckle_pansharpen_and_nod
         .await
         .expect("nodata override read");
     let mask = buf_nd.mask.as_alpha_slice().expect("mask present");
-    assert!(mask.iter().all(|&m| m == 0), "all pixels should be masked by nodata_override");
+    assert!(
+        mask.iter().all(|&m| m == 0),
+        "all pixels should be masked by nodata_override"
+    );
 }
 
 #[tokio::test]
@@ -1657,7 +1715,10 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
             },
             TilerOutputFormat::GeoTiff(crate::shims::GeoTiffWriteOptions::default()),
         );
-        let gt = reader.render(&small_box, &gt_plan).await.expect("geotiff render");
+        let gt = reader
+            .render(&small_box, &gt_plan)
+            .await
+            .expect("geotiff render");
         assert_eq!(gt.content_type, "image/tiff; application=geotiff");
         assert!(gt.bytes.starts_with(b"II*\0") || gt.bytes.starts_with(b"MM\0*"));
     }
@@ -1672,7 +1733,10 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
         TilerOutputFormat::Auto,
     );
     auto_plan.buffer_px = 4;
-    let auto_out = reader.render(&small_box, &auto_plan).await.expect("auto+buffer render");
+    let auto_out = reader
+        .render(&small_box, &auto_plan)
+        .await
+        .expect("auto+buffer render");
     assert_eq!(auto_out.content_type, "image/png");
     assert!(auto_out.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     #[cfg(feature = "deflate")]
@@ -1697,7 +1761,10 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
         TilerOutputFormat::Raster(OutputFormat::Png),
     );
     let served_before = ctx.stats.tiles_served.load(Ordering::Relaxed);
-    let xyz_out = reader.render(&xyz_box, &xyz_plan).await.expect("xyz fast path render");
+    let xyz_out = reader
+        .render(&xyz_box, &xyz_plan)
+        .await
+        .expect("xyz fast path render");
     assert_eq!(xyz_out.content_type, "image/png");
     assert!(xyz_out.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     #[cfg(feature = "deflate")]
@@ -1770,7 +1837,10 @@ async fn render_vector_geojson_mvt_corner_lattice_math_and_format_errors() {
     let parsed: serde_json::Value = serde_json::from_slice(&gj.bytes).expect("valid json");
     assert_eq!(parsed["type"], "FeatureCollection");
     assert!(
-        !parsed["features"].as_array().expect("features array").is_empty(),
+        !parsed["features"]
+            .as_array()
+            .expect("features array")
+            .is_empty(),
         "contours GeoJSON should contain at least one feature"
     );
 
@@ -1794,7 +1864,10 @@ async fn render_vector_geojson_mvt_corner_lattice_math_and_format_errors() {
         .await
         .expect("isobands mvt");
     assert_eq!(mvt.content_type, TilerOutputFormat::Mvt.content_type());
-    assert!(!mvt.bytes.is_empty(), "isobands MVT bytes should be non-empty");
+    assert!(
+        !mvt.bytes.is_empty(),
+        "isobands MVT bytes should be non-empty"
+    );
 
     // Polygonize GeoJSON
     let poly = reader
@@ -1818,7 +1891,10 @@ async fn render_vector_geojson_mvt_corner_lattice_math_and_format_errors() {
     let poly_json: serde_json::Value = serde_json::from_slice(&poly.bytes).expect("valid json");
     assert_eq!(poly_json["type"], "FeatureCollection");
     assert!(
-        !poly_json["features"].as_array().expect("features array").is_empty(),
+        !poly_json["features"]
+            .as_array()
+            .expect("features array")
+            .is_empty(),
         "polygonize GeoJSON should contain at least one feature"
     );
 
@@ -1919,7 +1995,10 @@ async fn point_and_statistics_handle_oob_non_finite_and_nodata_override() {
         .await
         .expect("stats with nodata override");
     assert_eq!(stats.bands.len(), 2);
-    assert!(matches!(stats.bands["b1"].valid_pixels, cogzilla_zonal::StatCount::Int(0)));
+    assert!(matches!(
+        stats.bands["b1"].valid_pixels,
+        cogzilla_zonal::StatCount::Int(0)
+    ));
     assert!(stats.bands["b1"].mean.is_none());
     assert!((stats.bands["b2"].mean.unwrap() - 20.0).abs() < 1e-3);
 }
@@ -1939,28 +2018,56 @@ async fn multi_cog_render_vector_allows_axis_aligned_and_rejects_rotated() {
 
     let north_up = GeoBox::new(
         CrsModel::WGS84,
-        cogzilla_raster::Affine2D { a: 0.25, b: 0.0, c: -10.0, d: 0.0, e: -0.25, f: 41.0 },
+        cogzilla_raster::Affine2D {
+            a: 0.25,
+            b: 0.0,
+            c: -10.0,
+            d: 0.0,
+            e: -0.25,
+            f: 41.0,
+        },
         4,
         4,
     )
     .unwrap();
     let south_up = GeoBox::new(
         CrsModel::WGS84,
-        cogzilla_raster::Affine2D { a: 0.25, b: 0.0, c: -10.0, d: 0.0, e: 0.25, f: 40.0 },
+        cogzilla_raster::Affine2D {
+            a: 0.25,
+            b: 0.0,
+            c: -10.0,
+            d: 0.0,
+            e: 0.25,
+            f: 40.0,
+        },
         4,
         4,
     )
     .unwrap();
     let x_flipped = GeoBox::new(
         CrsModel::WGS84,
-        cogzilla_raster::Affine2D { a: -0.25, b: 0.0, c: -9.0, d: 0.0, e: -0.25, f: 41.0 },
+        cogzilla_raster::Affine2D {
+            a: -0.25,
+            b: 0.0,
+            c: -9.0,
+            d: 0.0,
+            e: -0.25,
+            f: 41.0,
+        },
         4,
         4,
     )
     .unwrap();
     let rotated = GeoBox::new(
         CrsModel::WGS84,
-        cogzilla_raster::Affine2D { a: 0.0, b: 0.25, c: -10.0, d: -0.25, e: 0.0, f: 41.0 },
+        cogzilla_raster::Affine2D {
+            a: 0.0,
+            b: 0.25,
+            c: -10.0,
+            d: -0.25,
+            e: 0.0,
+            f: 41.0,
+        },
         4,
         4,
     )
@@ -2000,7 +2107,10 @@ async fn multi_cog_render_vector_allows_axis_aligned_and_rejects_rotated() {
     }
 
     // Raster render now supports south-up grids on all-COG MultiCogReader.
-    let raster_plan = RenderPlan::new(RenderStyle::default(), TilerOutputFormat::Raster(OutputFormat::Png));
+    let raster_plan = RenderPlan::new(
+        RenderStyle::default(),
+        TilerOutputFormat::Raster(OutputFormat::Png),
+    );
     let png_out = reader.render(&south_up, &raster_plan).await.unwrap();
     assert!(png_out.bytes.starts_with(b"\x89PNG"));
 }
@@ -2016,12 +2126,16 @@ async fn multi_cog_south_up_and_rotated_geobox_parity_for_same_and_mixed_grids()
     let insert_ramp = |uri: &str, dim: u32, f: fn(usize, u32, u32) -> f64| {
         store.insert(
             uri,
-            GeoTiffBuilder::new(dim, dim).bounds(bounds).build_typed_f64_fn(SampleType::Float32, 1, f),
+            GeoTiffBuilder::new(dim, dim)
+                .bounds(bounds)
+                .build_typed_f64_fn(SampleType::Float32, 1, f),
         );
     };
     insert_ramp("mem://r4a.tif", 4, |_, c, r| (r * 10 + c) as f64);
     insert_ramp("mem://r4b.tif", 4, |_, c, r| (100 + r * 10 + c) as f64);
-    insert_ramp("mem://r8.tif", 8, |_, c, r| (100 + (r / 2) * 10 + (c / 2)) as f64);
+    insert_ramp("mem://r8.tif", 8, |_, c, r| {
+        (100 + (r / 2) * 10 + (c / 2)) as f64
+    });
 
     let ctx = Arc::new(TilerContext::new(store.clone(), 16 * 1024 * 1024));
     let c4a = ctx.open_cog("mem://r4a.tif").await.unwrap();
@@ -2034,34 +2148,67 @@ async fn multi_cog_south_up_and_rotated_geobox_parity_for_same_and_mixed_grids()
     let south_up = geobox_4x4(1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
     let rotated = geobox_4x4(0.0, 1.0, 0.0, -1.0, 0.0, 4.0);
     let nu_gb = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4, 4).unwrap();
-    let nearest = ReadOpts { resample: cogzilla_kernel::ResampleMode::Nearest, ..ReadOpts::default() };
-
-    let assert_two_bands = |buf: &crate::RasterBuffer, exp_at: fn(usize, usize) -> f32, tag: &str| {
-        let (b0, b1) = (buf.band_f32_slice(0).unwrap(), buf.band_f32_slice(1).unwrap());
-        for r in 0..4 {
-            for c in 0..4 {
-                let exp = exp_at(r, c);
-                assert!((b0[r * 4 + c] - exp).abs() < 1e-4, "{tag} b0 ({c},{r})");
-                assert!((b1[r * 4 + c] - (exp + 100.0)).abs() < 1e-4, "{tag} b1 ({c},{r})");
-            }
-        }
+    let nearest = ReadOpts {
+        resample: cogzilla_kernel::ResampleMode::Nearest,
+        ..ReadOpts::default()
     };
+
+    let assert_two_bands =
+        |buf: &crate::RasterBuffer, exp_at: fn(usize, usize) -> f32, tag: &str| {
+            let (b0, b1) = (
+                buf.band_f32_slice(0).unwrap(),
+                buf.band_f32_slice(1).unwrap(),
+            );
+            for r in 0..4 {
+                for c in 0..4 {
+                    let exp = exp_at(r, c);
+                    assert!((b0[r * 4 + c] - exp).abs() < 1e-4, "{tag} b0 ({c},{r})");
+                    assert!(
+                        (b1[r * 4 + c] - (exp + 100.0)).abs() < 1e-4,
+                        "{tag} b1 ({c},{r})"
+                    );
+                }
+            }
+        };
     let assert_affine_close = |got: Affine2D, exp: Affine2D, tag: &str| {
-        let diffs = [got.a - exp.a, got.b - exp.b, got.c - exp.c, got.d - exp.d, got.e - exp.e, got.f - exp.f];
-        assert!(diffs.iter().all(|d| d.abs() < 1e-6), "{tag}: expected {exp:?}, got {got:?}");
+        let diffs = [
+            got.a - exp.a,
+            got.b - exp.b,
+            got.c - exp.c,
+            got.d - exp.d,
+            got.e - exp.e,
+            got.f - exp.f,
+        ];
+        assert!(
+            diffs.iter().all(|d| d.abs() < 1e-6),
+            "{tag}: expected {exp:?}, got {got:?}"
+        );
     };
 
     let mut gt_plan = RenderPlan::new(
-        RenderStyle::MultiBand { bands_1based: vec![1, 2] },
+        RenderStyle::MultiBand {
+            bands_1based: vec![1, 2],
+        },
         TilerOutputFormat::GeoTiff(Default::default()),
     );
     gt_plan.resample = cogzilla_kernel::ResampleMode::Nearest;
 
-    for (label, cogs) in [("same_grid", vec![Arc::clone(&c4a), c4b]), ("mixed_grid", vec![c4a, c8])] {
+    for (label, cogs) in [
+        ("same_grid", vec![Arc::clone(&c4a), c4b]),
+        ("mixed_grid", vec![c4a, c8]),
+    ] {
         let reader = MultiCogReader::new(Arc::clone(&ctx), cogs);
         for (glabel, gb, expected_at) in [
-            ("south_up", &south_up, (|r, c| ((3 - r) * 10 + c) as f32) as fn(usize, usize) -> f32),
-            ("rotated", &rotated, (|r, c| (c * 10 + r) as f32) as fn(usize, usize) -> f32),
+            (
+                "south_up",
+                &south_up,
+                (|r, c| ((3 - r) * 10 + c) as f32) as fn(usize, usize) -> f32,
+            ),
+            (
+                "rotated",
+                &rotated,
+                (|r, c| (c * 10 + r) as f32) as fn(usize, usize) -> f32,
+            ),
         ] {
             let tag = format!("{label}/{glabel}");
             let buf = reader.read(gb, &nearest).await.unwrap();
@@ -2084,7 +2231,10 @@ async fn multi_cog_south_up_and_rotated_geobox_parity_for_same_and_mixed_grids()
         // >4096px GeoBox fails fast with BadRequest before I/O.
         let huge = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4097, 2).unwrap();
         let err = reader.read(&huge, &ReadOpts::default()).await.unwrap_err();
-        assert!(matches!(err, TilerError::BadRequest(_)), "{label}: got {err:?}");
+        assert!(
+            matches!(err, TilerError::BadRequest(_)),
+            "{label}: got {err:?}"
+        );
     }
 }
 

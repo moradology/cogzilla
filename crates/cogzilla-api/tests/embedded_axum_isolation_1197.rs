@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use cogzilla_api::{Api, ApiBody, TileEngine};
-use cogzilla_tiler::SampleType;
 use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+use cogzilla_tiler::SampleType;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, VARY};
 use hyper::{Method, Request, Response, StatusCode};

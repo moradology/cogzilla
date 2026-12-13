@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::PolygonMask;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::{ByteStore, MaybeSend};
 use cogzilla_kernel::{OutputFormat, ResampleMode};
@@ -14,15 +15,14 @@ use cogzilla_tms::GeoBox;
 use cogzilla_zarr::{
     GroupView, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, select_variable,
 };
-use crate::PolygonMask;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::StatsOptions;
 #[cfg(feature = "zonal")]
 use serde_json::Value;
 
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
-use crate::engine_stats::EngineStats;
 use crate::encode::raster_content_type;
+use crate::engine_stats::EngineStats;
 use crate::error::TilerError;
 use crate::gpu::{GpuBackend, GpuSlot};
 use crate::output::product::ValidatedProduct;
@@ -37,16 +37,15 @@ use crate::reader::DatasetReader;
 #[cfg(feature = "zonal")]
 use crate::reader::json_to_band_stats;
 
-use super::asset::{OpenedZarrAsset, ZarrOpenOpts};
 #[cfg(feature = "zonal")]
 use super::asset::compute_zarr_asset_stats_typed;
+use super::asset::{OpenedZarrAsset, ZarrOpenOpts};
 use super::cache::{ZarrCaches, ZarrGeoResolveParams, ZarrSourceRevision};
 use super::ctx::{ZarrExecCtx, ZarrVarCtx};
 use super::grid_coords::{CorePlane, PaddedPlane, ZarrRectCoordsParams, build_zarr_rect_coords};
 use super::grid_plan::{wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
 use super::metadata::{
-    ZarrMultiscaleTileParams, resolve_default_multiscale_target,
-    resolve_multiscale_target_for_tile,
+    ZarrMultiscaleTileParams, resolve_default_multiscale_target, resolve_multiscale_target_for_tile,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::ops::eval_scalar_plane_expr_f32;
@@ -58,11 +57,11 @@ use super::render::{
 use super::selection::{ZarrCoordCacheCtx, resolve_zarr_selection_with_pins_cached};
 use super::store_adapter::{ByteStoreZarrAdapter, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_with_ref;
+#[cfg(feature = "zonal")]
+use super::tile::compute_zarr_whole_stats_bands_with_ctx;
 use super::tile::{
     ZarrPointTarget, ZarrTileTarget, query_zarr_point_bands_with_ctx, render_zarr_tile_with_ctx,
 };
-#[cfg(feature = "zonal")]
-use super::tile::compute_zarr_whole_stats_bands_with_ctx;
 #[cfg(feature = "zonal")]
 use super::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_with_ctx};
 
@@ -77,7 +76,6 @@ fn finite_alpha_mask<T: Copy>(vals: &[T], is_finite: impl Fn(T) -> bool) -> Rast
         RasterMask::AlphaU8(alpha)
     }
 }
-
 
 /// High-level Zarr dataset reader implementing [`DatasetReader`],
 /// multidimensional Zarr reads, and chunk-amortized [`Self::timeseries_at_points`] /
@@ -430,7 +428,11 @@ impl<S: ByteStore> ZarrReader<S> {
         }
     }
 
-    async fn read_impl(&self, geobox: &GeoBox, opts: &ReadOpts) -> Result<RasterBuffer, TilerError> {
+    async fn read_impl(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> Result<RasterBuffer, TilerError> {
         let grid = ValidatedGrid::try_new(geobox)?;
         let north_up = grid.require_north_up("ZarrReader::read")?;
 
@@ -450,7 +452,11 @@ impl<S: ByteStore> ZarrReader<S> {
                     "ZarrReader::read does not support BandSelection::Pansharpen".into(),
                 ));
             }
-            BandSelection::Speckle { bands_1based, algorithm, post } => {
+            BandSelection::Speckle {
+                bands_1based,
+                algorithm,
+                post,
+            } => {
                 validate_zarr_speckle(bands_1based, *algorithm, *post)?;
             }
             BandSelection::All
@@ -462,12 +468,9 @@ impl<S: ByteStore> ZarrReader<S> {
         let out_w = grid.width();
         let out_h = grid.height();
         let halo = opts.bands.halo_pixels();
-        let pre_layout = crate::zarr::grid_coords::WindowLayout::new(
-            out_w as usize,
-            out_h as usize,
-            halo,
-        )
-        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+        let pre_layout =
+            crate::zarr::grid_coords::WindowLayout::new(out_w as usize, out_h as usize, halo)
+                .map_err(|e| TilerError::BadRequest(e.to_string()))?;
         let n_px = pre_layout.core_len();
         let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
             dst_crs: &geobox.crs,
@@ -619,41 +622,41 @@ impl<S: ByteStore> ZarrReader<S> {
         }
         #[cfg(feature = "vector")]
         {
-        let Some(vector) = crate::vector::extract_vector_spec(plan) else {
-            return Err(TilerError::BadRequest(
-                "render_vector_in_crs requires RenderStyle::Vector".into(),
-            ));
-        };
-        let sample_geobox = vector.sample_geobox(&target_geobox)?;
-        let (plane, render_spec, _) = self
-            .render_scalar_plane(
-                &sample_geobox.crs,
-                sample_geobox.bounds(),
-                sample_geobox.width,
-                sample_geobox.height,
-                &ZarrRenderOpts {
-                    unscale: plan.unscale,
-                    nodata: plan.nodata_override,
-                    resample: plan.resample,
-                    return_mask: plan.return_mask,
-                    ..ZarrRenderOpts::default()
-                },
-                ZarrRenderSpec {
-                    expr: vector.math.cloned(),
-                    ..ZarrRenderSpec::default()
-                },
-                None,
+            let Some(vector) = crate::vector::extract_vector_spec(plan) else {
+                return Err(TilerError::BadRequest(
+                    "render_vector_in_crs requires RenderStyle::Vector".into(),
+                ));
+            };
+            let sample_geobox = vector.sample_geobox(&target_geobox)?;
+            let (plane, render_spec, _) = self
+                .render_scalar_plane(
+                    &sample_geobox.crs,
+                    sample_geobox.bounds(),
+                    sample_geobox.width,
+                    sample_geobox.height,
+                    &ZarrRenderOpts {
+                        unscale: plan.unscale,
+                        nodata: plan.nodata_override,
+                        resample: plan.resample,
+                        return_mask: plan.return_mask,
+                        ..ZarrRenderOpts::default()
+                    },
+                    ZarrRenderSpec {
+                        expr: vector.math.cloned(),
+                        ..ZarrRenderSpec::default()
+                    },
+                    None,
+                )
+                .await
+                .map_err(TilerError::Zarr)?;
+            let vals = eval_scalar_plane_expr_f32(plane, &render_spec);
+            vector.encode(
+                vals,
+                &target_geobox,
+                geobox.bounds(),
+                &sample_geobox,
+                geojson_crs,
             )
-            .await
-            .map_err(TilerError::Zarr)?;
-        let vals = eval_scalar_plane_expr_f32(plane, &render_spec);
-        vector.encode(
-            vals,
-            &target_geobox,
-            geobox.bounds(),
-            &sample_geobox,
-            geojson_crs,
-        )
         }
     }
 
@@ -666,7 +669,8 @@ impl<S: ByteStore> ZarrReader<S> {
         plan: &RenderPlan,
         geojson_crs: &CrsModel,
     ) -> Result<EncodedOutput, TilerError> {
-        self.render_vector_impl(geobox, plan, Some(geojson_crs)).await
+        self.render_vector_impl(geobox, plan, Some(geojson_crs))
+            .await
     }
 
     async fn render_impl(
@@ -733,18 +737,23 @@ impl<S: ByteStore> ZarrReader<S> {
                 ..
             } => {
                 spec.expr = math.clone();
-                spec.alg = Some(if matches!(algorithm, cogzilla_kernel::DemAlgorithm::ShadedRelief { .. }) {
-                    ZarrAlg::ShadedRelief {
-                        alg: *algorithm,
-                        default_rescale: *rescale,
-                    }
-                } else {
-                    ZarrAlg::DemStencil {
-                        alg: *algorithm,
-                        default_rescale: *rescale,
-                        default_cmap: Some(*colormap),
-                    }
-                });
+                spec.alg = Some(
+                    if matches!(
+                        algorithm,
+                        cogzilla_kernel::DemAlgorithm::ShadedRelief { .. }
+                    ) {
+                        ZarrAlg::ShadedRelief {
+                            alg: *algorithm,
+                            default_rescale: *rescale,
+                        }
+                    } else {
+                        ZarrAlg::DemStencil {
+                            alg: *algorithm,
+                            default_rescale: *rescale,
+                            default_cmap: Some(*colormap),
+                        }
+                    },
+                );
                 opts.rescale = Some(*rescale);
                 opts.colormap = *colormap;
                 opts.colormap_explicit = true;
@@ -800,12 +809,26 @@ impl<S: ByteStore> ZarrReader<S> {
         let dst_epsg = if matches!(product, ValidatedProduct::GeoTiff(_)) {
             crate::reader::geobox_geotiff_epsg(&target_geobox)?
         } else {
-            crate::reader::geobox_geotiff_epsg(&target_geobox)
-                .unwrap_or_else(|_| if target_geobox.crs.is_geographic() { 4326 } else { 0 })
+            crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or_else(|_| {
+                if target_geobox.crs.is_geographic() {
+                    4326
+                } else {
+                    0
+                }
+            })
         };
         if matches!(product, ValidatedProduct::Numeric(OutputFormat::RawF32)) {
             let bytes = self
-                .render_raw_f32(&target_geobox.crs, dst_bounds, dst_epsg, out_w, out_h, None, &opts, spec)
+                .render_raw_f32(
+                    &target_geobox.crs,
+                    dst_bounds,
+                    dst_epsg,
+                    out_w,
+                    out_h,
+                    None,
+                    &opts,
+                    spec,
+                )
                 .await
                 .map_err(|e| match e {
                     ZarrError::NotFound { key } if key.contains("outside Zarr dataset bounds") => {
@@ -838,7 +861,16 @@ impl<S: ByteStore> ZarrReader<S> {
         };
 
         self.render_rect(
-            &target_geobox.crs, dst_bounds, dst_epsg, out_w, out_h, None, &opts, &spec, fmt, content_type,
+            &target_geobox.crs,
+            dst_bounds,
+            dst_epsg,
+            out_w,
+            out_h,
+            None,
+            &opts,
+            &spec,
+            fmt,
+            content_type,
         )
         .await
         .map_err(TilerError::Zarr)
@@ -1141,8 +1173,17 @@ impl<S: ByteStore> ZarrReader<S> {
         complex_mode: Option<ComplexMode>,
     ) -> Result<PointResult, ZarrError> {
         let single = [("b1".to_string(), self.selection.clone())];
-        self.point_zarr_bands(px, py, coord_crs, unscale, nodata, complex_mode, &single, None)
-            .await
+        self.point_zarr_bands(
+            px,
+            py,
+            coord_crs,
+            unscale,
+            nodata,
+            complex_mode,
+            &single,
+            None,
+        )
+        .await
     }
 
     /// Compute whole-array band statistics JSON (`{ "b1": ... }`) using the GPU reducer when
@@ -1304,4 +1345,3 @@ fn validate_zarr_speckle(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
-

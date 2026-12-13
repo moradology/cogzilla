@@ -4,7 +4,6 @@ use exactcover::Window;
 
 use super::super::*;
 
-
 #[test]
 fn rotated_ifd_longitude_wrap_reaches_bottom_row() {
     let ifd = test_ifd(2, 2, Affine2D::from_gdal([178.0, 0.1, 2.0, 2.0, 0.0, -1.0]));
@@ -18,7 +17,12 @@ fn rotated_ifd_longitude_wrap_reaches_bottom_row() {
 }
 
 fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> GridDesc<'static> {
-    GridDesc { width, height, pixel_to_crs: p2c, gcp_poly: None }
+    GridDesc {
+        width,
+        height,
+        pixel_to_crs: p2c,
+        gcp_poly: None,
+    }
 }
 
 #[test]
@@ -28,28 +32,55 @@ fn rasterize_all_touched_empty_oob_hole_and_bitset_parity() {
 
     // 1. Empty mask & zero dimensions
     let empty = PolygonMask::empty();
-    assert_eq!(empty.rasterize_all_touched_in_crs(4, 4, bbox, &geo), vec![false; 16]);
-    assert_eq!(empty.rasterize_all_touched_bits_in_crs(4, 4, bbox, &geo).1, 0);
-    assert!(empty.rasterize_all_touched_in_crs(0, 4, bbox, &geo).is_empty());
-    assert!(empty.rasterize_all_touched_in_crs(4, 0, bbox, &geo).is_empty());
+    assert_eq!(
+        empty.rasterize_all_touched_in_crs(4, 4, bbox, &geo),
+        vec![false; 16]
+    );
+    assert_eq!(
+        empty.rasterize_all_touched_bits_in_crs(4, 4, bbox, &geo).1,
+        0
+    );
+    assert!(
+        empty
+            .rasterize_all_touched_in_crs(0, 4, bbox, &geo)
+            .is_empty()
+    );
+    assert!(
+        empty
+            .rasterize_all_touched_in_crs(4, 0, bbox, &geo)
+            .is_empty()
+    );
 
     // 2. Out-of-bounds polygon leaves mask all false
-    let (oob, _) = PolygonMask::from_geojson_in_crs(&serde_json::json!({
-        "type": "Polygon",
-        "coordinates": [[[20.0, 20.0], [25.0, 20.0], [25.0, 25.0], [20.0, 25.0], [20.0, 20.0]]]
-    }), None)
+    let (oob, _) = PolygonMask::from_geojson_in_crs(
+        &serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[[20.0, 20.0], [25.0, 20.0], [25.0, 25.0], [20.0, 25.0], [20.0, 20.0]]]
+        }),
+        None,
+    )
     .unwrap();
-    assert!(oob.rasterize_all_touched_in_crs(10, 10, bbox, &geo).iter().all(|&b| !b));
-    assert_eq!(oob.rasterize_all_touched_bits_in_crs(10, 10, bbox, &geo).1, 0);
+    assert!(
+        oob.rasterize_all_touched_in_crs(10, 10, bbox, &geo)
+            .iter()
+            .all(|&b| !b)
+    );
+    assert_eq!(
+        oob.rasterize_all_touched_bits_in_crs(10, 10, bbox, &geo).1,
+        0
+    );
 
     // 3. Multi-ring polygon with hole: hole center is false, bitset matches bool mask bit-for-bit
-    let (donut, _) = PolygonMask::from_geojson_in_crs(&serde_json::json!({
-        "type": "Polygon",
-        "coordinates": [
-            [[1.0, 1.0], [9.0, 1.0], [9.0, 9.0], [1.0, 9.0], [1.0, 1.0]],
-            [[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0], [3.0, 3.0]]
-        ]
-    }), None)
+    let (donut, _) = PolygonMask::from_geojson_in_crs(
+        &serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [
+                [[1.0, 1.0], [9.0, 1.0], [9.0, 9.0], [1.0, 9.0], [1.0, 1.0]],
+                [[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0], [3.0, 3.0]]
+            ]
+        }),
+        None,
+    )
     .unwrap();
     let bools = donut.rasterize_all_touched_in_crs(10, 10, bbox, &geo);
     let (bits, covered) = donut.rasterize_all_touched_bits_in_crs(10, 10, bbox, &geo);
@@ -70,7 +101,7 @@ fn mask_from_geom(gtype: &str, coords: serde_json::Value) -> PolygonMask {
         None,
     )
     .unwrap()
-        .0
+    .0
 }
 
 fn touched_cells(mask: &[bool], width: usize) -> Vec<(usize, usize)> {
@@ -88,16 +119,23 @@ fn rasterize_all_touched_wraps_antimeridian_lines_and_points() {
     let pt = mask_from_geom("Point", serde_json::json!([-120.0, 35.0]));
     let pt_mask = pt.rasterize_all_touched_in_crs(60, 30, bbox_360, &geo);
     // lon=-120 + 360 = 240 => col 40; lat=35 => row 15
-    assert!(pt_mask[15 * 60 + 40], "point at -120° must wrap onto 240° in [200, 260]");
+    assert!(
+        pt_mask[15 * 60 + 40],
+        "point at -120° must wrap onto 240° in [200, 260]"
+    );
     assert_eq!(pt_mask.iter().filter(|&&b| b).count(), 1);
 
     // Full-period [0, 360] grid: point at 0° must burn only col 0 (not both col 0 and col 359).
     let prime_pt = mask_from_geom("Point", serde_json::json!([0.0, 0.0]));
-    let full_mask = prime_pt.rasterize_all_touched_in_crs(360, 180, [0.0, -90.0, 360.0, 90.0], &geo);
+    let full_mask =
+        prime_pt.rasterize_all_touched_in_crs(360, 180, [0.0, -90.0, 360.0, 90.0], &geo);
     assert_eq!(touched_cells(&full_mask, 360), vec![(0, 90)]);
 
     // Horizontal line at lat=35.5° (row 14) from -150° to -110° => cols 10..=50.
-    let line = mask_from_geom("LineString", serde_json::json!([[-150.0, 35.5], [-110.0, 35.5]]));
+    let line = mask_from_geom(
+        "LineString",
+        serde_json::json!([[-150.0, 35.5], [-110.0, 35.5]]),
+    );
     let line_mask = line.rasterize_all_touched_in_crs(60, 30, bbox_360, &geo);
     let expected: Vec<(usize, usize)> = (10..=50).map(|c| (c, 14)).collect();
     assert_eq!(touched_cells(&line_mask, 60), expected);
@@ -117,7 +155,10 @@ fn rasterize_all_touched_densifies_curved_crs_lines() {
     let max_y = y0.max(y1).max(ym) + 50_000.0;
     let (w, h) = (128, 128);
     let polar_bbox = [min_x, min_y, max_x, max_y];
-    let arc = mask_from_geom("LineString", serde_json::json!([[-30.0, 70.0], [30.0, 70.0]]));
+    let arc = mask_from_geom(
+        "LineString",
+        serde_json::json!([[-30.0, 70.0], [30.0, 70.0]]),
+    );
     let arc_mask = arc.rasterize_all_touched_in_crs(w, h, polar_bbox, &polar);
     let mc = (xm - min_x) / (max_x - min_x) * w as f64;
     let mr = (max_y - ym) / (max_y - min_y) * h as f64;

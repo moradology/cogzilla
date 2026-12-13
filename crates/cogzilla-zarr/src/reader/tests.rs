@@ -1,10 +1,17 @@
 use super::*;
-use std::collections::HashMap;
 use crate::fixture::ZarrFixtureBuilder;
-use serde_json::json;
 use crate::{ChunkKeyEncoding, Endianness, MemoryStore, ZarrVersion};
+use serde_json::json;
+use std::collections::HashMap;
 
-fn make_2d_meta(h: u64, w: u64, ch: u64, cw: u64, dtype: SampleType, fill: Option<f64>) -> ArrayMeta {
+fn make_2d_meta(
+    h: u64,
+    w: u64,
+    ch: u64,
+    cw: u64,
+    dtype: SampleType,
+    fill: Option<f64>,
+) -> ArrayMeta {
     ArrayMeta {
         version: ZarrVersion::V3,
         shape: vec![h, w],
@@ -37,7 +44,12 @@ fn window_reference_zstd_chunk(byte: u8, decoded_bytes: u32) -> Vec<u8> {
     encoded
 }
 
-async fn check_packed_validity(dtype: &str, attrs: serde_json::Value, bytes: Vec<u8>, expected: &[bool]) {
+async fn check_packed_validity(
+    dtype: &str,
+    attrs: serde_json::Value,
+    bytes: Vec<u8>,
+    expected: &[bool],
+) {
     let n = expected.len();
     let shape = [1, 1, n as u64];
     let fill = if dtype == "complex64" {
@@ -127,10 +139,28 @@ async fn int16_missing_value_must_be_exact_across_readers() {
 
 #[tokio::test]
 async fn overflowing_float_sentinel_keeps_stored_infinity_across_readers() {
-    let bytes = [f32::INFINITY, f32::NAN].into_iter().flat_map(f32::to_le_bytes).collect();
-    check_packed_validity("float32", json!({"missing_value": 1e39}), bytes, &[true, false]).await;
-    let bytes = [half::f16::INFINITY, half::f16::NAN].into_iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
-    check_packed_validity("float16", json!({"missing_value": 65520}), bytes, &[true, false]).await;
+    let bytes = [f32::INFINITY, f32::NAN]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    check_packed_validity(
+        "float32",
+        json!({"missing_value": 1e39}),
+        bytes,
+        &[true, false],
+    )
+    .await;
+    let bytes = [half::f16::INFINITY, half::f16::NAN]
+        .into_iter()
+        .flat_map(|v| v.to_bits().to_le_bytes())
+        .collect();
+    check_packed_validity(
+        "float16",
+        json!({"missing_value": 65520}),
+        bytes,
+        &[true, false],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -194,27 +224,64 @@ async fn temporal_thresholds_use_exact_packed_values_and_interval_days() {
         let mut store = MemoryStore::new();
         store.insert("v/c/0/0/0", first.to_le_bytes().to_vec());
         let dims = crate::select::arrange_dims(&meta).unwrap();
-        TemporalWindowRequest::new("v", &meta, &dims, op, &slices, PixelWindow::new(0..1, 0..1).unwrap())
-            .with_params(TemporalParams { threshold: Some(threshold), ..Default::default() })
-            .read_temporal_window(&store)
-            .await
-            .unwrap()
-            .sample_f64_checked(0, 0)
+        TemporalWindowRequest::new(
+            "v",
+            &meta,
+            &dims,
+            op,
+            &slices,
+            PixelWindow::new(0..1, 0..1).unwrap(),
+        )
+        .with_params(TemporalParams {
+            threshold: Some(threshold),
+            ..Default::default()
+        })
+        .read_temporal_window(&store)
+        .await
+        .unwrap()
+        .sample_f64_checked(0, 0)
     }
 
     let exact = 9_007_199_254_740_993;
-    assert_eq!(reduce(TemporalOp::CountAbove, 9_007_199_254_740_992., exact, exact, &[0.], 1.).await, 1.);
     assert_eq!(
-        reduce(TemporalOp::CountBelow, -9_007_199_254_740_992., -exact, -exact, &[0., 1.], 1.).await,
+        reduce(
+            TemporalOp::CountAbove,
+            9_007_199_254_740_992.,
+            exact,
+            exact,
+            &[0.],
+            1.
+        )
+        .await,
+        1.
+    );
+    assert_eq!(
+        reduce(
+            TemporalOp::CountBelow,
+            -9_007_199_254_740_992.,
+            -exact,
+            -exact,
+            &[0., 1.],
+            1.
+        )
+        .await,
         2.
     );
     // Descending interval starts [5, 2, 0] cover [3, 3, 2] days.
-    assert_eq!(reduce(TemporalOp::DegreeDays, 10., 14, 11, &[5., 2., 0.], 86400.).await, 17.);
+    assert_eq!(
+        reduce(TemporalOp::DegreeDays, 10., 14, 11, &[5., 2., 0.], 86400.).await,
+        17.
+    );
     let hourly: Vec<_> = (0..24).rev().map(f64::from).collect();
     let daily = reduce(TemporalOp::DegreeDays, 10., 11, 11, &[0.], 86400.).await;
     assert_eq!(daily, 1.);
-    assert_eq!(reduce(TemporalOp::DegreeDays, 10., 11, 11, &[0.], 1.).await, daily);
-    assert!((reduce(TemporalOp::DegreeDays, 10., 11, 11, &hourly, 3600.).await - daily).abs() < 1e-14);
+    assert_eq!(
+        reduce(TemporalOp::DegreeDays, 10., 11, 11, &[0.], 1.).await,
+        daily
+    );
+    assert!(
+        (reduce(TemporalOp::DegreeDays, 10., 11, 11, &hourly, 3600.).await - daily).abs() < 1e-14
+    );
 }
 
 #[tokio::test]
@@ -267,9 +334,8 @@ async fn window_read_matches_serial_reference() {
             "arr/{}",
             inner_meta.chunk_key(&[(slot / 4) as u64, (slot % 4) as u64])
         );
-        let raw = (slot != MISSING_SLOT).then(|| {
-            window_reference_zstd_chunk(0x40 + slot as u8, 4 * CHUNK_SIDE * CHUNK_SIDE)
-        });
+        let raw = (slot != MISSING_SLOT)
+            .then(|| window_reference_zstd_chunk(0x40 + slot as u8, 4 * CHUNK_SIDE * CHUNK_SIDE));
         reference.push(raw.as_ref().map(|raw| {
             let bytes = decode_chunk_bytes(&inner_meta, raw, &key).unwrap();
             bytes_to_decoded_band(
@@ -372,7 +438,9 @@ async fn edge_chunk_returns_truncated_dims_and_exact_stats() {
     let bytes: Vec<u8> = chunk.iter().flat_map(|v| v.to_le_bytes()).collect();
     store.insert("arr/c/1/1", bytes);
 
-    let wb = read_chunk_window(&store, "arr", &meta, 8, 8, 10, 10).await.unwrap();
+    let wb = read_chunk_window(&store, "arr", &meta, 8, 8, 10, 10)
+        .await
+        .unwrap();
     assert_eq!(wb.blocks.len(), 1);
     let blk = wb.blocks[0].as_ref().unwrap();
     assert_eq!((blk.width, blk.height), (2, 2));
@@ -413,7 +481,9 @@ async fn wide_dtype_int32_stays_exact_in_f64_band_data() {
     let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     store.insert("wide/c/0/0", bytes);
 
-    let wb = read_chunk_window(&store, "wide", &meta, 0, 0, 4, 4).await.unwrap();
+    let wb = read_chunk_window(&store, "wide", &meta, 0, 0, 4, 4)
+        .await
+        .unwrap();
     let blk = wb.blocks[0].as_ref().unwrap();
     assert!(matches!(blk.data, BandData::F64(_)));
     let refs = wb.block_refs();
@@ -439,7 +509,14 @@ async fn caps_refuse_oversized_fanout_before_first_fetch() {
         .await
         .expect_err("expected CapExceeded");
     assert!(
-        matches!(err, ZarrError::CapExceeded { computed: 4096, cap: 16, .. }),
+        matches!(
+            err,
+            ZarrError::CapExceeded {
+                computed: 4096,
+                cap: 16,
+                ..
+            }
+        ),
         "{err}"
     );
     assert_eq!(
@@ -461,10 +538,15 @@ async fn float16_fill_value_quantizes_to_binary16() {
     let bytes: Vec<u8> = bits.iter().flat_map(|v| v.to_le_bytes()).collect();
     store.insert("f16/c/0/0", bytes);
 
-    let wb = read_chunk_window(&store, "f16", &meta, 0, 0, 4, 4).await.unwrap();
+    let wb = read_chunk_window(&store, "f16", &meta, 0, 0, 4, 4)
+        .await
+        .unwrap();
     let refs = wb.block_refs();
     let src = wb.as_band_source(&refs);
-    assert!(src.sample_checked(0, 0).is_nan(), "binary16 -10000.0 must match fill_value -9999.0");
+    assert!(
+        src.sample_checked(0, 0).is_nan(),
+        "binary16 -10000.0 must match fill_value -9999.0"
+    );
     assert_eq!(src.sample_checked(1, 0), 10.0);
 }
 
@@ -488,7 +570,11 @@ async fn temporal_window_fetches_unique_chunks_once_handles_scale_and_enforces_c
         fill_value_typed: None,
         codecs: vec![],
         chunk_key: crate::ChunkKeyEncoding::Default { separator: '/' },
-        dimension_names: Some(vec![Some("time".into()), Some("y".into()), Some("x".into())]),
+        dimension_names: Some(vec![
+            Some("time".into()),
+            Some("y".into()),
+            Some("x".into()),
+        ]),
         attributes: attrs,
         unreadable: None,
         cf_unsigned: false,
@@ -561,7 +647,14 @@ async fn temporal_window_fetches_unique_chunks_once_handles_scale_and_enforces_c
     )
     .await
     .expect_err("3 time chunks exceed cap=2");
-    assert!(matches!(err, ZarrError::CapExceeded { computed: 3, cap: 2, .. }));
+    assert!(matches!(
+        err,
+        ZarrError::CapExceeded {
+            computed: 3,
+            cap: 2,
+            ..
+        }
+    ));
     assert_eq!(store.get_count(), 0, "cap refusal must not fetch chunks");
 
     // 2. Full 36-step temporal reduction reads ONLY 3 unique chunks total and yields F64 slope!
@@ -580,8 +673,15 @@ async fn temporal_window_fetches_unique_chunks_once_handles_scale_and_enforces_c
     )
     .await
     .unwrap();
-    assert_eq!(store.get_count(), 3, "must read each (tz, ty, tx) chunk exactly once");
-    assert!(wb.scale_offset.is_none(), "scale_offset must not be reapplied downstream");
+    assert_eq!(
+        store.get_count(),
+        3,
+        "must read each (tz, ty, tx) chunk exactly once"
+    );
+    assert!(
+        wb.scale_offset.is_none(),
+        "scale_offset must not be reapplied downstream"
+    );
     let refs = wb.block_refs();
     let src = wb.as_band_source(&refs);
     // Pixel (2, 0): pure linear 0.25/yr; pixel (0, 0) has winter NaN gaps; pixel (0, 1) has sinusoid.
@@ -886,9 +986,8 @@ async fn timeseries_chunk_plan_4d_and_active_slot_pruning_and_caps() {
     };
     let raw_slices: Vec<(usize, f64)> = (0..6).map(|i| (i, (i as f64) * 30.0)).collect();
     let slices = normalize_temporal_slices(&raw_slices, TrendUnit::Year, Some(&cf)).unwrap();
-    let plan = Arc::new(
-        TemporalChunkPlan::new(&meta, &dims, 0, &[(1, 2)], &slices, None, false).unwrap(),
-    );
+    let plan =
+        Arc::new(TemporalChunkPlan::new(&meta, &dims, 0, &[(1, 2)], &slices, None, false).unwrap());
 
     // 1. Cap refusal on max_timeseries_chunks stops BEFORE any GET!
     let tiny_caps = ZarrCaps {
@@ -1003,7 +1102,9 @@ async fn sharded_v3_fixedscaleoffset_and_holes_and_widening_zarr_caps() {
     let mut store = MemoryStore::new();
     store.insert("sh/c/0/0", shard_bytes);
 
-    let wb = read_chunk_window(&store, "sh", &meta, 0, 0, 4, 4).await.unwrap();
+    let wb = read_chunk_window(&store, "sh", &meta, 0, 0, 4, 4)
+        .await
+        .unwrap();
     let refs = wb.block_refs();
     let src = wb.as_band_source(&refs);
     for y in 0..4i32 {
@@ -1078,7 +1179,17 @@ async fn sharded_v3_fixedscaleoffset_and_holes_and_widening_zarr_caps() {
         .read_chunk_window(&empty_store)
         .await
         .expect_err("widening inner codec should exceed 100-byte ZarrCaps");
-    assert!(matches!(err, ZarrError::CapExceeded { computed: 128, cap: 100, .. }), "{err}");
+    assert!(
+        matches!(
+            err,
+            ZarrError::CapExceeded {
+                computed: 128,
+                cap: 100,
+                ..
+            }
+        ),
+        "{err}"
+    );
 
     // Sharded V3 inner chunks combining numcodecs.delta(i64 <- i32) + numcodecs.pcodec + zstd
     #[cfg(feature = "pcodec")]
@@ -1110,7 +1221,9 @@ async fn sharded_v3_fixedscaleoffset_and_holes_and_widening_zarr_caps() {
             .unwrap();
         let mut dp_store = MemoryStore::new();
         dp_store.insert("dp/c/0/0", dp_shard);
-        let dp_wb = read_chunk_window(&dp_store, "dp", &dp_meta, 0, 0, 4, 4).await.unwrap();
+        let dp_wb = read_chunk_window(&dp_store, "dp", &dp_meta, 0, 0, 4, 4)
+            .await
+            .unwrap();
         let dp_refs = dp_wb.block_refs();
         let dp_src = dp_wb.as_band_source(&dp_refs);
         for y in 0..4i32 {
@@ -1264,7 +1377,10 @@ async fn exact_uint64_above_2_pow_53_preserves_values_and_fill_mask() {
     assert_eq!(win.sample_u64_checked(1, 0), Some(9_007_199_254_740_993));
     assert_eq!(win.sample_u64_checked(0, 1), Some(9_007_199_254_740_995));
     assert_eq!(win.sample_u64_checked(1, 1), Some(u64::MAX));
-    assert_eq!(win.sample_nearest_u64(0.5_f64.next_down(), 1.0), Some(9_007_199_254_740_995));
+    assert_eq!(
+        win.sample_nearest_u64(0.5_f64.next_down(), 1.0),
+        Some(9_007_199_254_740_995)
+    );
     assert_eq!(win.sample_nearest_u64(0.5, 1.0), Some(u64::MAX));
 
     // 2. Standard BandData::F64 window must NOT falsely mask 9007199254740993 as nodata!
@@ -1295,15 +1411,24 @@ async fn exact_uint64_above_2_pow_53_preserves_values_and_fill_mask() {
     odd_store.insert("u64odd/zarr.json", odd_fill_json.to_vec());
     odd_store.insert(
         "u64odd/c/0/0",
-        samples.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        samples
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
     );
     let odd_win = ChunkWindowRequest::new("u64odd", &odd_meta, 0, 0, 2, 2)
         .read_chunk_window_exact_int64(&odd_store, None)
         .await
         .unwrap();
-    assert_eq!(odd_win.sample_u64_checked(0, 0), Some(9_007_199_254_740_992));
+    assert_eq!(
+        odd_win.sample_u64_checked(0, 0),
+        Some(9_007_199_254_740_992)
+    );
     assert_eq!(odd_win.sample_u64_checked(1, 0), None);
-    assert_eq!(odd_win.sample_u64_checked(0, 1), Some(9_007_199_254_740_995));
+    assert_eq!(
+        odd_win.sample_u64_checked(0, 1),
+        Some(9_007_199_254_740_995)
+    );
     assert_eq!(odd_win.sample_u64_checked(1, 1), Some(u64::MAX));
 
     // V2 `.zarray` odd storage fill_value fallback
@@ -1322,15 +1447,24 @@ async fn exact_uint64_above_2_pow_53_preserves_values_and_fill_mask() {
     v2_odd_store.insert("u64v2/.zarray", v2_odd_zarray.to_vec());
     v2_odd_store.insert(
         "u64v2/0.0",
-        samples.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        samples
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>(),
     );
     let v2_odd_win = ChunkWindowRequest::new("u64v2", &v2_odd_meta, 0, 0, 2, 2)
         .read_chunk_window_exact_int64(&v2_odd_store, None)
         .await
         .unwrap();
-    assert_eq!(v2_odd_win.sample_u64_checked(0, 0), Some(9_007_199_254_740_992));
+    assert_eq!(
+        v2_odd_win.sample_u64_checked(0, 0),
+        Some(9_007_199_254_740_992)
+    );
     assert_eq!(v2_odd_win.sample_u64_checked(1, 0), None);
-    assert_eq!(v2_odd_win.sample_u64_checked(0, 1), Some(9_007_199_254_740_995));
+    assert_eq!(
+        v2_odd_win.sample_u64_checked(0, 1),
+        Some(9_007_199_254_740_995)
+    );
     assert_eq!(v2_odd_win.sample_u64_checked(1, 1), Some(u64::MAX));
 }
 
@@ -1368,7 +1502,10 @@ async fn exact_int64_above_2_pow_53_preserves_values_and_fill_mask() {
     assert_eq!(win.sample_i64_checked(1, 0), Some(-9_007_199_254_740_993));
     assert_eq!(win.sample_i64_checked(0, 1), Some(-9_007_199_254_740_995));
     assert_eq!(win.sample_i64_checked(1, 1), Some(i64::MAX));
-    assert_eq!(win.sample_nearest_i64(0.5_f64.next_down(), 1.0), Some(-9_007_199_254_740_995));
+    assert_eq!(
+        win.sample_nearest_i64(0.5_f64.next_down(), 1.0),
+        Some(-9_007_199_254_740_995)
+    );
     assert_eq!(win.sample_nearest_i64(0.5, 1.0), Some(i64::MAX));
 
     // Standard BandData::F64 window must NOT falsely mask -9007199254740993 as nodata!
@@ -1554,9 +1691,24 @@ async fn missing_value_and_fill_value_both_mask_across_dtypes_and_temporal() {
         .collect();
     store.insert("t3d/c/0/0/0", t_raw);
     let slices = vec![
-        TemporalSlice { slice_idx: 0, t_val: 0.0, duration_days: 1.0, is_last: false },
-        TemporalSlice { slice_idx: 1, t_val: 1.0, duration_days: 1.0, is_last: false },
-        TemporalSlice { slice_idx: 2, t_val: 2.0, duration_days: 1.0, is_last: true },
+        TemporalSlice {
+            slice_idx: 0,
+            t_val: 0.0,
+            duration_days: 1.0,
+            is_last: false,
+        },
+        TemporalSlice {
+            slice_idx: 1,
+            t_val: 1.0,
+            duration_days: 1.0,
+            is_last: false,
+        },
+        TemporalSlice {
+            slice_idx: 2,
+            t_val: 2.0,
+            duration_days: 1.0,
+            is_last: true,
+        },
     ];
     let wb_t = read_temporal_window_with_caps(
         &store,
@@ -1847,8 +1999,14 @@ async fn nodata_override_adds_to_metadata_sentinels_at_decode_boundary_across_pa
         .await
         .unwrap();
     let i64_blk = i64_win.blocks[0].as_ref().unwrap();
-    assert!(i64_blk.data.get_f64(0).is_nan(), "CF _FillValue -9999 must be masked");
-    assert!(i64_blk.data.get_f64(1).is_nan(), "override -7 must be masked on ordinary Int64 window");
+    assert!(
+        i64_blk.data.get_f64(0).is_nan(),
+        "CF _FillValue -9999 must be masked"
+    );
+    assert!(
+        i64_blk.data.get_f64(1).is_nan(),
+        "override -7 must be masked on ordinary Int64 window"
+    );
     assert_eq!(i64_blk.data.get_f64(2), 10.0);
 
     let i64_sparse = SparseChunksRequest::new("i64w", &meta_i64, &[(0, 0)])
@@ -1885,8 +2043,14 @@ async fn nodata_override_adds_to_metadata_sentinels_at_decode_boundary_across_pa
         .await
         .unwrap();
     let u64_blk = u64_win.blocks[0].as_ref().unwrap();
-    assert!(u64_blk.data.get_f64(0).is_nan(), "CF _FillValue 9999 must be masked");
-    assert!(u64_blk.data.get_f64(1).is_nan(), "override 7 must be masked on ordinary Uint64 window");
+    assert!(
+        u64_blk.data.get_f64(0).is_nan(),
+        "CF _FillValue 9999 must be masked"
+    );
+    assert!(
+        u64_blk.data.get_f64(1).is_nan(),
+        "override 7 must be masked on ordinary Uint64 window"
+    );
     assert_eq!(u64_blk.data.get_f64(2), 10.0);
 
     let u64_sparse = SparseChunksRequest::new("u64w", &meta_u64, &[(0, 0)])
@@ -2001,8 +2165,19 @@ async fn decoded_chunk_cache_reuses_decoded_5d_chunk_across_distinct_slices() {
     let dims = crate::select::arrange_dims(&meta).unwrap();
 
     // Read 6 distinct (ensemble, time, level) slices from the SAME 5D chunk.
-    for (ens, t, lv) in [(0, 0, 0), (0, 1, 0), (0, 2, 1), (1, 0, 1), (1, 1, 0), (1, 2, 1)] {
-        let pinned = [(0usize, ens as u64), (1usize, t as u64), (2usize, lv as u64)];
+    for (ens, t, lv) in [
+        (0, 0, 0),
+        (0, 1, 0),
+        (0, 2, 1),
+        (1, 0, 1),
+        (1, 1, 0),
+        (1, 2, 1),
+    ] {
+        let pinned = [
+            (0usize, ens as u64),
+            (1usize, t as u64),
+            (2usize, lv as u64),
+        ];
         let wb = ChunkWindowRequest::new("cube5d", &meta, 0, 0, 4, 4)
             .with_slices(&dims, &pinned)
             .read_chunk_window(&store)
@@ -2077,7 +2252,10 @@ async fn decoded_chunk_cache_reuses_decoded_5d_chunk_across_distinct_slices() {
             .await
             .unwrap();
         let blk = wb.blocks[0].as_ref().expect("sharded 3D slice present");
-        assert_eq!(blk.data.get_f64(2 * 4 + 3), (t as u32 * 100 + 2 * 4 + 3) as f64);
+        assert_eq!(
+            blk.data.get_f64(2 * 4 + 3),
+            (t as u32 * 100 + 2 * 4 + 3) as f64
+        );
     }
     assert_eq!(
         sharded_store.gets.load(Ordering::SeqCst),
@@ -2163,7 +2341,10 @@ async fn nd_slice_pushdown_density_endian_transposed_and_whole_chunk_validity() 
             }),
         },
     ];
-    let mk_meta = |shape: Vec<u64>, endianness: Endianness, codecs: Vec<CodecSpec>, dim_names: Option<Vec<&str>>| ArrayMeta {
+    let mk_meta = |shape: Vec<u64>,
+                   endianness: Endianness,
+                   codecs: Vec<CodecSpec>,
+                   dim_names: Option<Vec<&str>>| ArrayMeta {
         version: ZarrVersion::V3,
         shape: shape.clone(),
         chunk_shape: shape,
@@ -2186,7 +2367,12 @@ async fn nd_slice_pushdown_density_endian_transposed_and_whole_chunk_validity() 
             .is_none(),
         "2-D dense plane must use bulk path"
     );
-    let meta_singleton = mk_meta(vec![1, 8, 8], Endianness::Little, dense_codecs.clone(), None);
+    let meta_singleton = mk_meta(
+        vec![1, 8, 8],
+        Endianness::Little,
+        dense_codecs.clone(),
+        None,
+    );
     assert!(
         PlaneSlicePlan::try_compile(
             &meta_singleton,
@@ -2526,7 +2712,10 @@ async fn window_read_does_not_mix_warm_and_cold_siblings_across_shard_replacemen
             self.decoded.lock().unwrap().insert(key.to_string(), entry);
         }
 
-        fn get<'a>(&'a self, _key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        fn get<'a>(
+            &'a self,
+            _key: &'a str,
+        ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
             Box::pin(async { Ok(None) })
         }
 
@@ -2534,10 +2723,8 @@ async fn window_read_does_not_mix_warm_and_cold_siblings_across_shard_replacemen
             &'a self,
             _key: &'a str,
             suffix_bytes: u64,
-        ) -> crate::BoxFuture<
-            'a,
-            Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>,
-        > {
+        ) -> crate::BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>>
+        {
             Box::pin(async move {
                 let (rev, bytes) = self.shard.lock().unwrap().clone();
                 let total = bytes.len() as u64;
@@ -2649,10 +2836,15 @@ async fn window_read_does_not_mix_warm_and_cold_siblings_across_shard_replacemen
         caps: &caps,
         nodata_override: None,
     };
-    let warm_blocks =
-        read_chunk_coords_with_slices_and_caps(&store, &req_warm, &dims, &[], &CancelProbe::default())
-            .await
-            .unwrap();
+    let warm_blocks = read_chunk_coords_with_slices_and_caps(
+        &store,
+        &req_warm,
+        &dims,
+        &[],
+        &CancelProbe::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         warm_blocks[0].as_ref().unwrap().data.as_f32_slice(),
         Some(&[1.0f32; 4][..])
@@ -2672,10 +2864,15 @@ async fn window_read_does_not_mix_warm_and_cold_siblings_across_shard_replacemen
         caps: &caps,
         nodata_override: None,
     };
-    let both_blocks =
-        read_chunk_coords_with_slices_and_caps(&store, &req_both, &dims, &[], &CancelProbe::default())
-            .await
-            .unwrap();
+    let both_blocks = read_chunk_coords_with_slices_and_caps(
+        &store,
+        &req_both,
+        &dims,
+        &[],
+        &CancelProbe::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         both_blocks[0].as_ref().unwrap().data.as_f32_slice(),
         Some(&[10.0f32; 4][..]),
@@ -2737,7 +2934,10 @@ async fn window_read_does_not_mix_two_warm_siblings_from_different_shard_revisio
             self.decoded.lock().unwrap().insert(key.to_string(), entry);
         }
 
-        fn get<'a>(&'a self, _key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        fn get<'a>(
+            &'a self,
+            _key: &'a str,
+        ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
             Box::pin(async { Ok(None) })
         }
 
@@ -2745,10 +2945,8 @@ async fn window_read_does_not_mix_two_warm_siblings_from_different_shard_revisio
             &'a self,
             _key: &'a str,
             suffix_bytes: u64,
-        ) -> crate::BoxFuture<
-            'a,
-            Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>,
-        > {
+        ) -> crate::BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>>
+        {
             Box::pin(async move {
                 let (rev, bytes) = self.shard.lock().unwrap().clone();
                 let total = bytes.len() as u64;
@@ -2859,10 +3057,14 @@ async fn window_read_does_not_mix_two_warm_siblings_from_different_shard_revisio
         caps: &caps,
         nodata_override: None,
     };
-    let b_a0 = read_chunk_coords_with_slices_and_caps(&store, &req0, &dims, &[], &CancelProbe::default())
-        .await
-        .unwrap();
-    assert_eq!(b_a0[0].as_ref().unwrap().data.as_f32_slice(), Some(&[1.0f32; 4][..]));
+    let b_a0 =
+        read_chunk_coords_with_slices_and_caps(&store, &req0, &dims, &[], &CancelProbe::default())
+            .await
+            .unwrap();
+    assert_eq!(
+        b_a0[0].as_ref().unwrap().data.as_f32_slice(),
+        Some(&[1.0f32; 4][..])
+    );
 
     // 2. Replace shard with rev-B, then warm chunk (1, 0) at rev-B.
     *store.shard.lock().unwrap() = ("rev-B".to_string(), build_two_chunk_shard(&b0, &b1));
@@ -2875,10 +3077,14 @@ async fn window_read_does_not_mix_two_warm_siblings_from_different_shard_revisio
         caps: &caps,
         nodata_override: None,
     };
-    let b_b1 = read_chunk_coords_with_slices_and_caps(&store, &req1, &dims, &[], &CancelProbe::default())
-        .await
-        .unwrap();
-    assert_eq!(b_b1[0].as_ref().unwrap().data.as_f32_slice(), Some(&[20.0f32; 4][..]));
+    let b_b1 =
+        read_chunk_coords_with_slices_and_caps(&store, &req1, &dims, &[], &CancelProbe::default())
+            .await
+            .unwrap();
+    assert_eq!(
+        b_b1[0].as_ref().unwrap().data.as_f32_slice(),
+        Some(&[20.0f32; 4][..])
+    );
 
     // 3. Now BOTH (0, 0) [rev-A] and (1, 0) [rev-B] are warm in the decoded cache.
     //    A window covering both must detect the validator mismatch and return [10, 20], not [1, 20].
@@ -2891,10 +3097,15 @@ async fn window_read_does_not_mix_two_warm_siblings_from_different_shard_revisio
         caps: &caps,
         nodata_override: None,
     };
-    let both_blocks =
-        read_chunk_coords_with_slices_and_caps(&store, &req_both, &dims, &[], &CancelProbe::default())
-            .await
-            .unwrap();
+    let both_blocks = read_chunk_coords_with_slices_and_caps(
+        &store,
+        &req_both,
+        &dims,
+        &[],
+        &CancelProbe::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         both_blocks[0].as_ref().unwrap().data.as_f32_slice(),
         Some(&[10.0f32; 4][..]),
@@ -2925,7 +3136,13 @@ fn chunk_window_u64_count_prevents_32bit_overflow_1687() {
     )
     .unwrap();
     let err = win.check_caps(&meta, &ZarrCaps::default()).unwrap_err();
-    assert!(matches!(err, ZarrError::CapExceeded { kind: "covering chunk count", .. }));
+    assert!(matches!(
+        err,
+        ZarrError::CapExceeded {
+            kind: "covering chunk count",
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
@@ -2976,7 +3193,10 @@ async fn valid_range_handles_exact_int64_cf_unsigned_f32_endpoint_and_cap_1857()
         vr_f32.accepts(endpoint),
         "inclusive 0.1f32 endpoint must be accepted"
     );
-    assert!(!vr_f32.accepts(next_up), "next f32 above 0.1 must be rejected");
+    assert!(
+        !vr_f32.accepts(next_up),
+        "next f32 above 0.1 must be rejected"
+    );
 
     // 4. `check_caps` accounts for U8 -> F32 promotion (4 bytes/sample) when valid_range is active.
     let u8_meta = ArrayMeta::from_v3(
@@ -2990,15 +3210,18 @@ async fn valid_range_handles_exact_int64_cf_unsigned_f32_endpoint_and_cap_1857()
     };
     assert!(matches!(
         win.check_caps(&u8_meta, &tight_caps),
-        Err(ZarrError::CapExceeded { kind: "decoded window bytes", computed: 64, cap: 32 })
+        Err(ZarrError::CapExceeded {
+            kind: "decoded window bytes",
+            computed: 64,
+            cap: 32
+        })
     ));
 }
 
 #[tokio::test]
 async fn zarr_v3_unwritten_chunk_materializes_valid_storage_fill_1878() {
-    let u16_bytes = |vals: &[u16]| -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    };
+    let u16_bytes =
+        |vals: &[u16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let build_shard = |inner_chunks: &[Option<&[u8]>]| -> Vec<u8> {
         let mut shard = Vec::new();
         let mut index = Vec::new();
@@ -3212,8 +3435,18 @@ async fn zarr_v3_unwritten_chunk_materializes_valid_storage_fill_1878() {
     explicit_3d.insert("t3/c/1/0/0", fill_chunk.clone());
 
     let slices = [
-        TemporalSlice { slice_idx: 0, t_val: 0.0, duration_days: 1.0, is_last: false },
-        TemporalSlice { slice_idx: 1, t_val: 1.0, duration_days: 1.0, is_last: true },
+        TemporalSlice {
+            slice_idx: 0,
+            t_val: 0.0,
+            duration_days: 1.0,
+            is_last: false,
+        },
+        TemporalSlice {
+            slice_idx: 1,
+            t_val: 1.0,
+            duration_days: 1.0,
+            is_last: true,
+        },
     ];
     let tr_sparse = TemporalWindowRequest::new(
         "t3",
@@ -3275,8 +3508,7 @@ async fn zarr_v3_unwritten_chunk_materializes_valid_storage_fill_1878() {
     let plan_valid =
         TemporalChunkPlan::new(&meta_3d_valid, &dims_3d, 0, &[], &slices, None, false).unwrap();
     let plan_masked =
-        TemporalChunkPlan::new(&meta_3d_masked, &dims_3d, 0, &[], &slices, None, false)
-            .unwrap();
+        TemporalChunkPlan::new(&meta_3d_masked, &dims_3d, 0, &[], &slices, None, false).unwrap();
     let idx_cache = ShardIndexCache::new();
     let slab_valid = read_timeseries_tz_slab(
         &sparse_3d,
@@ -3292,7 +3524,9 @@ async fn zarr_v3_unwritten_chunk_materializes_valid_storage_fill_1878() {
     )
     .await
     .unwrap();
-    let bytes = slab_valid.chunks[0].as_deref().expect("unwritten v3 slab chunk must materialize");
+    let bytes = slab_valid.chunks[0]
+        .as_deref()
+        .expect("unwritten v3 slab chunk must materialize");
     assert_eq!(plan_valid.decode_sample(bytes, 0, 0, 0), 7.0);
     let slab_masked = read_timeseries_tz_slab(
         &sparse_3d,
@@ -3308,7 +3542,10 @@ async fn zarr_v3_unwritten_chunk_materializes_valid_storage_fill_1878() {
     )
     .await
     .unwrap();
-    assert!(slab_masked.chunks[0].is_none(), "CF-masked unwritten v3 slab chunk must stay None");
+    assert!(
+        slab_masked.chunks[0].is_none(),
+        "CF-masked unwritten v3 slab chunk must stay None"
+    );
 
     // 4. Zarr v2 control: storage `fill_value: 7` IS nodata, so unwritten chunk stays masked.
     let meta_v2 = ArrayMeta::from_v2(
@@ -3447,14 +3684,28 @@ async fn unsharded_decoded_cache_rejects_mismatched_payload_len_and_refetches() 
         decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
     }
     impl ZarrStore for DecodedMapStore {
-        fn get<'a>(&'a self, key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
             self.inner.get(key)
         }
-        fn has_decoded_chunk_cache(&self) -> bool { true }
-        fn get_decoded_chunk_at(&self, key: &str, _token: crate::DecodedChunkToken) -> Option<Arc<crate::ValidatedChunkEntry>> {
+        fn has_decoded_chunk_cache(&self) -> bool {
+            true
+        }
+        fn get_decoded_chunk_at(
+            &self,
+            key: &str,
+            _token: crate::DecodedChunkToken,
+        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
             self.decoded.lock().unwrap().get(key).cloned()
         }
-        fn put_decoded_chunk_at(&self, key: &str, _token: crate::DecodedChunkToken, entry: Arc<crate::ValidatedChunkEntry>) {
+        fn put_decoded_chunk_at(
+            &self,
+            key: &str,
+            _token: crate::DecodedChunkToken,
+            entry: Arc<crate::ValidatedChunkEntry>,
+        ) {
             self.decoded.lock().unwrap().insert(key.to_string(), entry);
         }
     }
@@ -3516,7 +3767,10 @@ async fn large_nd_zstd_chunk_caches_plane_only_and_separates_slices() {
         decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
     }
     impl ZarrStore for CountingDecodedStore {
-        fn get<'a>(&'a self, key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
             self.gets.fetch_add(1, Ordering::Relaxed);
             self.inner.get(key)
         }
@@ -3618,7 +3872,10 @@ async fn large_nd_zstd_chunk_caches_plane_only_and_separates_slices() {
     )
     .await
     .unwrap();
-    assert_eq!(b0_warm[0].as_ref().unwrap().data.as_f32_slice().unwrap()[0], 1.0);
+    assert_eq!(
+        b0_warm[0].as_ref().unwrap().data.as_f32_slice().unwrap()[0],
+        1.0
+    );
     assert_eq!(store.gets.load(Ordering::Relaxed), 1);
 
     // Read band 5: distinct slice key, returns band 5 values without colliding with band 0.
@@ -3655,7 +3912,10 @@ async fn sharded_zstd_prefix_populates_plane_cache_and_saves_range_bytes() {
         *byte = (z ^ (z >> 31)) as u8;
     }
     let compressed = cogzilla_codec::compress_zstd(&raw_inner, 1).unwrap();
-    assert!(compressed.len() > 512 * 1024, "test inner chunk must exceed 512 KiB compressed");
+    assert!(
+        compressed.len() > 512 * 1024,
+        "test inner chunk must exceed 512 KiB compressed"
+    );
 
     let mut shard = compressed.clone();
     let mut index = Vec::with_capacity(20);
@@ -3671,14 +3931,18 @@ async fn sharded_zstd_prefix_populates_plane_cache_and_saves_range_bytes() {
         decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
     }
     impl ZarrStore for PrefixTrackingShardStore {
-        fn get<'a>(&'a self, _key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        fn get<'a>(
+            &'a self,
+            _key: &'a str,
+        ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
             Box::pin(async { Ok(Some(self.shard.clone())) })
         }
         fn get_suffix_with_size_and_validator<'a>(
             &'a self,
             _key: &'a str,
             suffix_bytes: u64,
-        ) -> crate::BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>> {
+        ) -> crate::BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>>
+        {
             let total = self.shard.len() as u64;
             let keep = (suffix_bytes as usize).min(self.shard.len());
             let tail = self.shard[self.shard.len() - keep..].to_vec();
@@ -3753,7 +4017,12 @@ async fn sharded_zstd_prefix_populates_plane_cache_and_saves_range_bytes() {
     let req = ChunkCoordsReadRequest {
         array_prefix: "",
         meta: &meta,
-        grid: ChunkGridDims { ifd_w: 128, ifd_h: 128, tile_w: 128, tile_h: 128 },
+        grid: ChunkGridDims {
+            ifd_w: 128,
+            ifd_h: 128,
+            tile_w: 128,
+            tile_h: 128,
+        },
         coords: &[(0, 0)],
         max_concurrency: 4,
         caps: &ZarrCaps::default(),
@@ -3770,7 +4039,16 @@ async fn sharded_zstd_prefix_populates_plane_cache_and_saves_range_bytes() {
     )
     .await
     .unwrap();
-    assert!(b0[0].as_ref().unwrap().data.as_f32_slice().unwrap().iter().all(|&v| v == 42.0));
+    assert!(
+        b0[0]
+            .as_ref()
+            .unwrap()
+            .data
+            .as_f32_slice()
+            .unwrap()
+            .iter()
+            .all(|&v| v == 42.0)
+    );
     let fetched = store.range_bytes.load(Ordering::Relaxed);
     assert!(
         fetched > 0 && fetched < (compressed.len() as u64) / 2,
@@ -3795,6 +4073,15 @@ async fn sharded_zstd_prefix_populates_plane_cache_and_saves_range_bytes() {
     )
     .await
     .unwrap();
-    assert!(b0_warm[0].as_ref().unwrap().data.as_f32_slice().unwrap().iter().all(|&v| v == 42.0));
+    assert!(
+        b0_warm[0]
+            .as_ref()
+            .unwrap()
+            .data
+            .as_f32_slice()
+            .unwrap()
+            .iter()
+            .all(|&v| v == 42.0)
+    );
     assert_eq!(store.range_bytes.load(Ordering::Relaxed), fetched);
 }

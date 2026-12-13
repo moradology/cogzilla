@@ -1,22 +1,27 @@
-
-use cogzilla_tiler::PolygonMaskCrsExt;
-use cogzilla_tiler::hash::fnv1a64;
-use cogzilla_tiler::TileCoord;
-use bytes::Bytes;
-use cogzilla_tiler::MosaicJsonCatalog;
-use cogzilla_tiler::CustomColormapLookup;
-use cogzilla_tiler::tile_bounds_3857;
-use cogzilla_tiler::RenderStyle;
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
-use crate::http::{Resp, RespBody};
 use crate::http::query::ParsedQuery;
+use crate::http::{Resp, RespBody};
 use crate::stats::PolygonMask;
+use bytes::Bytes;
+use cogzilla_tiler::CustomColormapLookup;
+use cogzilla_tiler::MosaicJsonCatalog;
+use cogzilla_tiler::PolygonMaskCrsExt;
+use cogzilla_tiler::RenderStyle;
+use cogzilla_tiler::TileCoord;
+use cogzilla_tiler::TilerError;
+use cogzilla_tiler::hash::fnv1a64;
+use cogzilla_tiler::tile_bounds_3857;
 use http_body_util::{BodyExt, Full};
-use hyper::{Response, StatusCode};
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
+use hyper::{Response, StatusCode};
 use std::sync::Arc;
-pub(super) fn web_mercator_buffered_3857_bbox(z: u8, x: u32, y: u32, buffer: f32, tile_size: u32) -> [f64; 4] {
+pub(super) fn web_mercator_buffered_3857_bbox(
+    z: u8,
+    x: u32,
+    y: u32,
+    buffer: f32,
+    tile_size: u32,
+) -> [f64; 4] {
     let [min_x, min_y, max_x, max_y] = tile_bounds_3857(TileCoord::new(z, x, y)).to_array();
     let ratio = buffer as f64 / tile_size as f64;
     let (pad_x, pad_y) = ((max_x - min_x) * ratio, (max_y - min_y) * ratio);
@@ -52,18 +57,26 @@ pub(super) fn build_tile_geobox(
             let padded = geobox.pad_pixels(buffer_px)?;
             (padded.width, padded.bounds())
         };
-        Ok(TileGridPlan { geobox, buffer_px, out_dim, out_bbox })
-    } else {
-        let out_bbox = tms_def.tile_bounds(z, x, y, buffer, tile_size).ok_or_else(oob)?;
-        let out_dim = (tile_size as f32 + 2.0 * buffer).round() as u32;
-        let geobox = cogzilla_tiler::GeoBox::from_bbox(
+        Ok(TileGridPlan {
+            geobox,
+            buffer_px,
+            out_dim,
             out_bbox,
-            tms_def.crs_model()?,
+        })
+    } else {
+        let out_bbox = tms_def
+            .tile_bounds(z, x, y, buffer, tile_size)
+            .ok_or_else(oob)?;
+        let out_dim = (tile_size as f32 + 2.0 * buffer).round() as u32;
+        let geobox =
+            cogzilla_tiler::GeoBox::from_bbox(out_bbox, tms_def.crs_model()?, out_dim, out_dim)?
+                .try_with_epsg(tms_def.epsg)?;
+        Ok(TileGridPlan {
+            geobox,
+            buffer_px: 0,
             out_dim,
-            out_dim,
-        )?
-        .try_with_epsg(tms_def.epsg)?;
-        Ok(TileGridPlan { geobox, buffer_px: 0, out_dim, out_bbox })
+            out_bbox,
+        })
     }
 }
 
@@ -75,9 +88,15 @@ pub(super) fn resolve_custom_lut_opt(
     if let Some(ref registered) = pq.registered_colormap {
         return Ok(Some(registered.clone().with_space(pq.colormap_space)));
     }
-    let kind = cogzilla_tiler::plan::dims::colormap_json_kind(pq.colormap_type_linear, pq.colormap_space);
+    let kind =
+        cogzilla_tiler::plan::dims::colormap_json_kind(pq.colormap_type_linear, pq.colormap_space);
     cogzilla_tiler::plan::dims::resolve_custom_lut(
-        pq.custom_colormap_json.as_deref(), !pq.rescale.is_empty(), kind, pq.colormap_explicit, cog, bands,
+        pq.custom_colormap_json.as_deref(),
+        !pq.rescale.is_empty(),
+        kind,
+        pq.colormap_explicit,
+        cog,
+        bands,
     )
 }
 
@@ -95,7 +114,11 @@ pub(super) fn has_embedded_palette(
     bands: &RenderStyle,
 ) -> bool {
     cogzilla_tiler::plan::dims::has_embedded_palette(
-        pq.custom_colormap_json.is_some() || pq.registered_colormap.is_some(), pq.colormap_explicit, !pq.rescale.is_empty(), cog, bands,
+        pq.custom_colormap_json.is_some() || pq.registered_colormap.is_some(),
+        pq.colormap_explicit,
+        !pq.rescale.is_empty(),
+        cog,
+        bands,
     )
 }
 
@@ -106,8 +129,10 @@ pub(super) fn plain_full_resp(
 ) -> Response<Full<Bytes>> {
     let mut resp = Response::new(Full::new(body.into()));
     *resp.status_mut() = status;
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     resp
 }
 
@@ -155,7 +180,10 @@ pub(super) async fn load_mosaicjson_with_hash(
         engine.mosaicjson_cache.remove(uri);
     }
     let pre_stamp = local_file_stamp(uri);
-    let bytes = engine.store.fetch_uri_bytes(uri, MAX_POST_BODY_BYTES).await?;
+    let bytes = engine
+        .store
+        .fetch_uri_bytes(uri, MAX_POST_BODY_BYTES)
+        .await?;
     let decoded_buf: Vec<u8>;
     let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         decoded_buf = cogzilla_tiler::decompress_gzip_limited(&bytes, MAX_POST_BODY_BYTES)
@@ -221,8 +249,15 @@ pub(super) fn preflight_geojson_bytes(
         Coordinates,
     }
     enum Frame {
-        Obj { expect_key: bool, pending: KeyHint },
-        Arr { is_features: bool, count: usize, expect_elem: bool },
+        Obj {
+            expect_key: bool,
+            pending: KeyHint,
+        },
+        Arr {
+            is_features: bool,
+            count: usize,
+            expect_elem: bool,
+        },
     }
     const MAX_JSON_DEPTH: usize = 128;
     let mut stack: Vec<Frame> = Vec::with_capacity(16);
@@ -240,7 +275,10 @@ pub(super) fn preflight_geojson_bytes(
         if matches!(b, b',' | b':') {
             if b == b',' {
                 match stack.last_mut() {
-                    Some(Frame::Obj { expect_key, pending }) => {
+                    Some(Frame::Obj {
+                        expect_key,
+                        pending,
+                    }) => {
                         *expect_key = true;
                         *pending = KeyHint::None;
                     }
@@ -262,7 +300,11 @@ pub(super) fn preflight_geojson_bytes(
         }
 
         // Entering a value in an array: count feature elements at the `"features"` array level.
-        if let Some(Frame::Arr { is_features, count, expect_elem }) = stack.last_mut()
+        if let Some(Frame::Arr {
+            is_features,
+            count,
+            expect_elem,
+        }) = stack.last_mut()
             && *expect_elem
         {
             *expect_elem = false;
@@ -297,7 +339,11 @@ pub(super) fn preflight_geojson_bytes(
                     i += 1;
                 }
                 let depth = stack.len();
-                if let Some(Frame::Obj { expect_key, pending }) = stack.last_mut() {
+                if let Some(Frame::Obj {
+                    expect_key,
+                    pending,
+                }) = stack.last_mut()
+                {
                     if *expect_key {
                         *expect_key = false;
                         // Match `"features"` only at root object depth (1) so nested
@@ -323,7 +369,10 @@ pub(super) fn preflight_geojson_bytes(
                 if let Some(Frame::Obj { pending, .. }) = stack.last_mut() {
                     *pending = KeyHint::None;
                 }
-                stack.push(Frame::Obj { expect_key: true, pending: KeyHint::None });
+                stack.push(Frame::Obj {
+                    expect_key: true,
+                    pending: KeyHint::None,
+                });
                 i += 1;
             }
             b'[' => {
@@ -341,7 +390,11 @@ pub(super) fn preflight_geojson_bytes(
                     _ => KeyHint::None,
                 };
                 let is_features = matches!(hint, KeyHint::Features);
-                stack.push(Frame::Arr { is_features, count: 0, expect_elem: true });
+                stack.push(Frame::Arr {
+                    is_features,
+                    count: 0,
+                    expect_elem: true,
+                });
                 if matches!(hint, KeyHint::Coordinates) && coords_depth.is_none() {
                     coords_depth = Some(stack.len());
                     coord_nums = 0;
@@ -400,7 +453,9 @@ pub(super) fn parse_bounded_geojson(body_bytes: &[u8]) -> Result<serde_json::Val
 pub(super) fn check_feature_collection_len(len: usize) -> Result<(), TilerError> {
     let cap = max_statistics_features();
     if cap > 0 && len > cap {
-        return Err(TilerError::BadRequest(format!("FeatureCollection exceeds max {cap} features (got {len})")));
+        return Err(TilerError::BadRequest(format!(
+            "FeatureCollection exceeds max {cap} features (got {len})"
+        )));
     }
     Ok(())
 }
@@ -428,7 +483,10 @@ fn wrap_feature_error(idx: usize, feat: &serde_json::Value, err: TilerError) -> 
     };
     match err {
         TilerError::BadRequest(msg) => TilerError::BadRequest(format!("{prefix}: {msg}")),
-        TilerError::Zonal(e) if cogzilla_tiler::ZonalErrorExt::error_kind(&e) == cogzilla_tiler::ErrorKind::InvalidInput => {
+        TilerError::Zonal(e)
+            if cogzilla_tiler::ZonalErrorExt::error_kind(&e)
+                == cogzilla_tiler::ErrorKind::InvalidInput =>
+        {
             TilerError::BadRequest(format!("{prefix}: {e}"))
         }
         other => other,
@@ -439,12 +497,19 @@ fn insert_feature_stats(feat: &mut serde_json::Value, stats: serde_json::Value) 
     if let Some(props) = feat.get_mut("properties").and_then(|v| v.as_object_mut()) {
         props.insert("statistics".into(), stats);
     } else if let Some(obj) = feat.as_object_mut() {
-        obj.insert("properties".into(), serde_json::json!({"statistics": stats}));
+        obj.insert(
+            "properties".into(),
+            serde_json::json!({"statistics": stats}),
+        );
     }
 }
 
 pub(super) fn fc_worker_count(n: usize) -> usize {
-    std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).clamp(2, 16).min(n)
+    std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4)
+        .clamp(2, 16)
+        .min(n)
 }
 
 pub(super) async fn run_feature_collection_stats<T, F, Fut>(
@@ -460,7 +525,9 @@ where
     let features = geojson
         .get_mut("features")
         .and_then(|v| v.as_array_mut())
-        .ok_or_else(|| TilerError::BadRequest("FeatureCollection missing 'features' array".into()))?;
+        .ok_or_else(|| {
+            TilerError::BadRequest("FeatureCollection missing 'features' array".into())
+        })?;
     check_feature_collection_len(features.len())?;
     let probe = cogzilla_tiler::cancellation::current_probe();
     let n_feats = features.len();
@@ -482,17 +549,30 @@ where
             let (mask, bbox) = parsed[idx].clone();
             let (fut, tracker) = (compute(mask, bbox), tracker.clone());
             async move {
-                cogzilla_tiler::cancellation::current_probe().check().map_err(|e| (Some(idx), TilerError::Work(e)))?;
+                cogzilla_tiler::cancellation::current_probe()
+                    .check()
+                    .map_err(|e| (Some(idx), TilerError::Work(e)))?;
                 cogzilla_tiler::maybe_scope_upstream_wait(tracker, fut)
                     .await
                     .map_err(|e| (Some(idx), e))
             }
         },
         |(_, err)| err.is_work_busy(),
-        |msg| (None, TilerError::BadRequest(format!("statistics worker failed: {msg}"))),
+        |msg| {
+            (
+                None,
+                TilerError::BadRequest(format!("statistics worker failed: {msg}")),
+            )
+        },
     )
     .await
-    .map_err(|(idx, err)| if let Some(i) = idx { wrap_feature_error(i, &features[i], err) } else { err })?;
+    .map_err(|(idx, err)| {
+        if let Some(i) = idx {
+            wrap_feature_error(i, &features[i], err)
+        } else {
+            err
+        }
+    })?;
 
     Ok(features
         .iter_mut()
@@ -518,11 +598,15 @@ where
         let mut out = bytes::BytesMut::new();
         tokio::pin!(body);
         while let Some(frame_res) = body.frame().await {
-            let frame = frame_res.map_err(|e| TilerError::BadRequest(format!("body read error: {e}")))?;
+            let frame =
+                frame_res.map_err(|e| TilerError::BadRequest(format!("body read error: {e}")))?;
             if let Ok(mut data) = frame.into_data() {
                 if out.len().saturating_add(data.remaining()) > max_bytes {
                     let msg = if max_bytes >= 1024 * 1024 && max_bytes.is_multiple_of(1024 * 1024) {
-                        format!("request body exceeds {} MiB limit", max_bytes / (1024 * 1024))
+                        format!(
+                            "request body exceeds {} MiB limit",
+                            max_bytes / (1024 * 1024)
+                        )
                     } else if max_bytes >= 1024 && max_bytes.is_multiple_of(1024) {
                         format!("request body exceeds {} KiB limit", max_bytes / 1024)
                     } else {
@@ -545,11 +629,18 @@ where
     } else {
         tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), read_fut)
             .await
-            .map_err(|_| TilerError::RequestTimeout(format!("request body read timed out after {timeout_secs}s")))?
+            .map_err(|_| {
+                TilerError::RequestTimeout(format!(
+                    "request body read timed out after {timeout_secs}s"
+                ))
+            })?
     }
 }
 
-pub(super) async fn read_limited_body_with_timeout<B>(body: B, timeout_secs: u64) -> Result<Bytes, TilerError>
+pub(super) async fn read_limited_body_with_timeout<B>(
+    body: B,
+    timeout_secs: u64,
+) -> Result<Bytes, TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
@@ -577,7 +668,9 @@ where
     let body_bytes = read_limited_body(body).await?;
     let geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| TilerError::BadRequest(format!("invalid GeoJSON: {e}")))?;
-    Ok(cogzilla_tiler::PolygonMask::from_geojson_in_crs(&geojson, coord_crs)?)
+    Ok(cogzilla_tiler::PolygonMask::from_geojson_in_crs(
+        &geojson, coord_crs,
+    )?)
 }
 
 #[cfg(feature = "pgstac")]
@@ -605,7 +698,8 @@ pub(super) async fn open_first_mosaic_cog(
             Err(e) => last_err = Some(crate::engine::asset_fetch_error(u, e)),
         }
     }
-    Err(last_err.unwrap_or_else(|| TilerError::Upstream("mosaic contains no readable scenes".into())))
+    Err(last_err
+        .unwrap_or_else(|| TilerError::Upstream("mosaic contains no readable scenes".into())))
 }
 
 #[derive(Clone, Copy)]
@@ -616,13 +710,25 @@ pub(super) enum CogSource<'a> {
 
 impl CogSource<'_> {
     pub(super) async fn open(
-        self, engine: &TileEngine, nodata: Option<f64>, nodata_i64: Option<i64>, nodata_u64: Option<u64>,
+        self,
+        engine: &TileEngine,
+        nodata: Option<f64>,
+        nodata_i64: Option<i64>,
+        nodata_u64: Option<u64>,
     ) -> Result<Vec<Arc<cogzilla_tiler::OpenedCog>>, TilerError> {
         match self {
-            Self::Urls(urls) => open_query_urls_exact(engine, urls, nodata, nodata_i64, nodata_u64).await,
+            Self::Urls(urls) => {
+                open_query_urls_exact(engine, urls, nodata, nodata_i64, nodata_u64).await
+            }
             Self::Registered(scene) => {
-                let cogs: Vec<_> = scene.iter()
-                    .map(|cog| engine.store.with_nodata_exact(cog, nodata, nodata_i64, nodata_u64)).collect();
+                let cogs: Vec<_> = scene
+                    .iter()
+                    .map(|cog| {
+                        engine
+                            .store
+                            .with_nodata_exact(cog, nodata, nodata_i64, nodata_u64)
+                    })
+                    .collect();
                 prepare_grids(engine, &cogs).await;
                 Ok(cogs)
             }
@@ -646,14 +752,23 @@ pub(super) async fn open_query_urls_exact(
     nodata_u64: Option<u64>,
 ) -> Result<Vec<Arc<cogzilla_tiler::OpenedCog>>, TilerError> {
     if urls.is_empty() {
-        return Err(TilerError::BadRequest("missing ?url=... query parameter".to_string()));
+        return Err(TilerError::BadRequest(
+            "missing ?url=... query parameter".to_string(),
+        ));
     }
     if urls.len() > 16 {
-        return Err(TilerError::BadRequest(format!("too many ?url= parameters ({}, maximum 16)", urls.len())));
+        return Err(TilerError::BadRequest(format!(
+            "too many ?url= parameters ({}, maximum 16)",
+            urls.len()
+        )));
     }
     if urls.len() == 1 {
         let cog = engine.store.open_uri(&urls[0]).await?;
-        let cogs = vec![engine.store.with_nodata_exact(&cog, nodata, nodata_i64, nodata_u64)];
+        let cogs = vec![
+            engine
+                .store
+                .with_nodata_exact(&cog, nodata, nodata_i64, nodata_u64),
+        ];
         prepare_grids(engine, &cogs).await;
         return Ok(cogs);
     }
@@ -671,7 +786,9 @@ pub(super) async fn open_query_urls_exact(
     let mut slots: Vec<Option<Arc<cogzilla_tiler::OpenedCog>>> = vec![None; urls.len()];
     while let Some(res) = js.join_next().await {
         let (idx, cog) = res.map_err(|e| {
-            TilerError::Io(cogzilla_tiler::IoError::Fs(std::io::Error::other(format!("open_uri task failed: {e}"))))
+            TilerError::Io(cogzilla_tiler::IoError::Fs(std::io::Error::other(format!(
+                "open_uri task failed: {e}"
+            ))))
         })??;
         slots[idx] = Some(cog);
     }
@@ -679,9 +796,13 @@ pub(super) async fn open_query_urls_exact(
         .into_iter()
         .map(|s| {
             let cog = s.ok_or_else(|| {
-                TilerError::Io(cogzilla_tiler::IoError::Fs(std::io::Error::other("missing opened COG slot")))
+                TilerError::Io(cogzilla_tiler::IoError::Fs(std::io::Error::other(
+                    "missing opened COG slot",
+                )))
             })?;
-            Ok(engine.store.with_nodata_exact(&cog, nodata, nodata_i64, nodata_u64))
+            Ok(engine
+                .store
+                .with_nodata_exact(&cog, nodata, nodata_i64, nodata_u64))
         })
         .collect::<Result<Vec<_>, TilerError>>()?;
     prepare_grids(engine, &cogs).await;
@@ -714,12 +835,17 @@ pub(crate) async fn ensure_sources_fresh_for_cache(
     for group in [uris, dem.as_slice()] {
         if !group.is_empty() {
             let freshness = engine.store.ensure_uris_fresh(group).await;
-            eviction = eviction.and_then(|evict| freshness.map(|state| evict || state != UriFreshness::Fresh));
+            eviction = eviction
+                .and_then(|evict| freshness.map(|state| evict || state != UriFreshness::Fresh));
         }
     }
     engine.sync_tile_cache_epoch();
     if !matches!(eviction, Ok(false)) {
-        let all: Vec<&str> = uris.iter().map(String::as_str).chain(distinct_dem).collect();
+        let all: Vec<&str> = uris
+            .iter()
+            .map(String::as_str)
+            .chain(distinct_dem)
+            .collect();
         engine.tile_cache.evict_for_unverified_uris(&all);
     }
     eviction.map(|_| ())
@@ -731,7 +857,12 @@ mod tests;
 /// Base `/point` JSON body `{coordinates, values, band_names, band_descriptions}` shared by the
 /// COG, STAC, PMTiles and mosaic point routes; callers add route-specific keys and apply
 /// `apply_point_filters`.
-pub(super) fn point_result_json<C, V, N, D>(coordinates: C, values: V, band_names: N, band_descriptions: D) -> serde_json::Value
+pub(super) fn point_result_json<C, V, N, D>(
+    coordinates: C,
+    values: V,
+    band_names: N,
+    band_descriptions: D,
+) -> serde_json::Value
 where
     C: serde::Serialize,
     V: serde::Serialize,

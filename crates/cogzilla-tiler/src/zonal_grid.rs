@@ -50,9 +50,9 @@ pub fn shape_cover_counts(
         .checked_mul(height)
         .ok_or_else(|| "grid width * height overflows usize".to_string())?;
     let mut counts = Vec::new();
-    counts
-        .try_reserve_exact(n_pixels)
-        .map_err(|e| format!("failed to allocate cover counts buffer for {n_pixels} pixels: {e}"))?;
+    counts.try_reserve_exact(n_pixels).map_err(|e| {
+        format!("failed to allocate cover counts buffer for {n_pixels} pixels: {e}")
+    })?;
     counts.resize(n_pixels, 0);
     if fw == 0 || fh == 0 {
         return Ok(counts);
@@ -60,8 +60,16 @@ pub fn shape_cover_counts(
     let too_much = || {
         "the polygon has too many vertices for this size and cover_scale; simplify it, or lower cover_scale".to_string()
     };
-    let segments: u64 = polygons.iter().flatten().map(|ring| ring.len() as u64).sum::<u64>()
-        + shape.lines.iter().map(|line| line.len() as u64).sum::<u64>();
+    let segments: u64 = polygons
+        .iter()
+        .flatten()
+        .map(|ring| ring.len() as u64)
+        .sum::<u64>()
+        + shape
+            .lines
+            .iter()
+            .map(|line| line.len() as u64)
+            .sum::<u64>();
     if segments.saturating_mul(fh as u64) > MAX_ROW_CHECKS {
         return Err(too_much());
     }

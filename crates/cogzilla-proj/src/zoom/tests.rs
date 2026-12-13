@@ -1,6 +1,5 @@
 use super::*;
 
-
 #[test]
 fn warped_diagonal_res_normal_web_mercator_and_wgs84() {
     // Web Mercator: 1000 x 500 px at 10 m/px.
@@ -53,48 +52,48 @@ fn warped_diagonal_res_rejects_failed_seam_missing_and_guards() {
     // !acc.all_ok -> None.
     let mut bad_acc = ok_acc;
     bad_acc.push_point(None);
-    assert!(warped_diagonal_res(
-        &bad_acc,
-        Some((0.0, 0.0)),
-        Some((10.0, 10.0)),
-        10.0,
-        10.0,
-        1e-9
-    )
-    .is_none());
+    assert!(
+        warped_diagonal_res(
+            &bad_acc,
+            Some((0.0, 0.0)),
+            Some((10.0, 10.0)),
+            10.0,
+            10.0,
+            1e-9
+        )
+        .is_none()
+    );
 
     // acc.crosses_seam -> None.
     let mut seam_acc = ok_acc;
     seam_acc.crosses_seam = true;
-    assert!(warped_diagonal_res(
-        &seam_acc,
-        Some((0.0, 0.0)),
-        Some((10.0, 10.0)),
-        10.0,
-        10.0,
-        1e-9
-    )
-    .is_none());
+    assert!(
+        warped_diagonal_res(
+            &seam_acc,
+            Some((0.0, 0.0)),
+            Some((10.0, 10.0)),
+            10.0,
+            10.0,
+            1e-9
+        )
+        .is_none()
+    );
 
     // diag <= min_diag -> None (zero diagonal and exact equality).
-    assert!(warped_diagonal_res(
-        &ok_acc,
-        Some((5.0, 5.0)),
-        Some((5.0, 5.0)),
-        10.0,
-        10.0,
-        1e-9
-    )
-    .is_none());
-    assert!(warped_diagonal_res(
-        &ok_acc,
-        Some((0.0, 0.0)),
-        Some((3.0, 4.0)),
-        10.0,
-        10.0,
-        5.0
-    )
-    .is_none());
+    assert!(
+        warped_diagonal_res(
+            &ok_acc,
+            Some((5.0, 5.0)),
+            Some((5.0, 5.0)),
+            10.0,
+            10.0,
+            1e-9
+        )
+        .is_none()
+    );
+    assert!(
+        warped_diagonal_res(&ok_acc, Some((0.0, 0.0)), Some((3.0, 4.0)), 10.0, 10.0, 5.0).is_none()
+    );
 }
 
 #[test]
@@ -102,15 +101,9 @@ fn warped_diagonal_res_clamps_warped_dimensions_to_at_least_one() {
     let mut single = EdgeBoundsAcc::new(180.0);
     single.push_point(Some((1.0, 2.0)));
 
-    let (res, ww, wh) = warped_diagonal_res(
-        &single,
-        Some((0.0, 0.0)),
-        Some((3.0, 4.0)),
-        3.0,
-        4.0,
-        1e-9,
-    )
-    .expect("valid diagonal with degenerate zero-extent acc");
+    let (res, ww, wh) =
+        warped_diagonal_res(&single, Some((0.0, 0.0)), Some((3.0, 4.0)), 3.0, 4.0, 1e-9)
+            .expect("valid diagonal with degenerate zero-extent acc");
     assert!((res - 1.0).abs() < 1e-12);
     assert_eq!(ww, 1.0);
     assert_eq!(wh, 1.0);
@@ -272,8 +265,7 @@ fn zoom_range_from_res_clamps_and_handles_degenerate_inputs() {
 
     // Ultra-fine resolution clamps maxzoom to max_z while overviews step down
     // from the actual resolution, still preserving minzoom <= maxzoom.
-    let (min_z, max_z) =
-        zoom_range_from_res(1e-9, 1024.0, 1024.0, CELL0_MERC, MAX_Z_MERC);
+    let (min_z, max_z) = zoom_range_from_res(1e-9, 1024.0, 1024.0, CELL0_MERC, MAX_Z_MERC);
     assert_eq!(max_z, MAX_Z_MERC);
     assert!(min_z <= max_z);
 

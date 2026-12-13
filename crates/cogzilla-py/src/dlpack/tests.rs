@@ -18,15 +18,18 @@ fn make_u16_buf(val: u16) -> (Arc<RasterBuffer>, *const c_void) {
     .unwrap();
     let data = vec![val; 2 * 3 * 4];
     let expected_ptr = data.as_ptr().cast::<c_void>();
-    let buf = Arc::new(RasterBuffer::try_new(
-        geobox,
-        RasterStorage::ContiguousChw {
-            bands: 2,
-            data: RasterPlanes::U16(data),
-        },
-        RasterMask::AllValid,
-        vec![BandMeta::default(); 2],
-    ).unwrap());
+    let buf = Arc::new(
+        RasterBuffer::try_new(
+            geobox,
+            RasterStorage::ContiguousChw {
+                bands: 2,
+                data: RasterPlanes::U16(data),
+            },
+            RasterMask::AllValid,
+            vec![BandMeta::default(); 2],
+        )
+        .unwrap(),
+    );
     (buf, expected_ptr)
 }
 
@@ -58,13 +61,7 @@ fn dlpack_versioned_zero_copy_readonly_and_copy_preserves_dtype() {
     assert_eq!(Arc::strong_count(&buf), 2);
     // SAFETY: `versioned` was just constructed by `build_dl_managed_tensor_versioned`.
     unsafe {
-        assert_eq!(
-            (*versioned).version,
-            DLPackVersion {
-                major: 1,
-                minor: 0
-            }
-        );
+        assert_eq!((*versioned).version, DLPackVersion { major: 1, minor: 0 });
         assert_eq!((*versioned).flags, DLPACK_FLAG_BITMASK_READ_ONLY);
         let t = &(*versioned).dl_tensor;
         assert_eq!(t.data, expected_ptr as *mut c_void);

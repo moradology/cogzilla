@@ -10,10 +10,10 @@ use bytes::Bytes;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::{CoordPlan, TileCoord};
 
-pub(crate) use render::TileSourceKind;
 pub(crate) use crate::context::TilerContext;
 #[doc(hidden)]
 pub use crate::engine_stats::EngineStats;
+pub(crate) use render::TileSourceKind;
 
 #[doc(hidden)]
 pub use compat::block_in_place_if_multithread;
@@ -83,11 +83,7 @@ pub fn draws_one_grey_band(bands: &crate::plan::RenderStyle) -> bool {
 pub fn format_float_tile(raw_f32: Bytes, bands: usize, tile_size: u32, fmt: OutputFormat) -> Bytes {
     match fmt {
         OutputFormat::Npy => cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
-            raw_f32,
-            bands,
-            tile_size,
-            tile_size,
-            true,
+            raw_f32, bands, tile_size, tile_size, true,
         ),
         OutputFormat::RawF64 => {
             let mut out = bytes::BytesMut::with_capacity(raw_f32.len() * 2);
@@ -210,11 +206,7 @@ pub(crate) fn tile_fetch_range_for_plan<const N: usize>(
     halo_out_px: usize,
     ifd: &cogzilla_tiff::IfdMeta,
 ) -> Option<(u32, u32, u32, u32)> {
-    if ifd.tile_width == 0
-        || ifd.tile_height == 0
-        || ifd.tiles_across == 0
-        || ifd.tiles_down == 0
-    {
+    if ifd.tile_width == 0 || ifd.tile_height == 0 || ifd.tiles_across == 0 || ifd.tiles_down == 0 {
         return None;
     }
     let (sx, sy) = if resample != ResampleMode::Nearest || halo_out_px > 0 {
@@ -236,13 +228,18 @@ pub(crate) fn tile_fetch_range_for_plan<const N: usize>(
             return None;
         }
         let d_tx0 = (c0.saturating_sub(extra_lo_x).max(0) as u32) / ifd.tile_width;
-        let d_tx1 = ((c1.saturating_add(extra_hi_x) as u32) / ifd.tile_width)
-            .min(ifd.tiles_across - 1);
+        let d_tx1 =
+            ((c1.saturating_add(extra_hi_x) as u32) / ifd.tile_width).min(ifd.tiles_across - 1);
         let d_ty0 = (r0.saturating_sub(extra_lo_y).max(0) as u32) / ifd.tile_height;
-        let d_ty1 = ((r1.saturating_add(extra_hi_y) as u32) / ifd.tile_height)
-            .min(ifd.tiles_down - 1);
+        let d_ty1 =
+            ((r1.saturating_add(extra_hi_y) as u32) / ifd.tile_height).min(ifd.tiles_down - 1);
         (d_tx0 <= d_tx1 && d_ty0 <= d_ty1).then_some((d_tx0, d_tx1, d_ty0, d_ty1))
     } else {
-        plan.src_tile_range(ifd.tile_width, ifd.tile_height, ifd.tiles_across, ifd.tiles_down)
+        plan.src_tile_range(
+            ifd.tile_width,
+            ifd.tile_height,
+            ifd.tiles_across,
+            ifd.tiles_down,
+        )
     }
 }

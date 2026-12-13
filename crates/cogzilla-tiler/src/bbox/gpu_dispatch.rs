@@ -2,20 +2,20 @@
 
 use std::cell::Cell;
 
-use bytes::Bytes;
 use crate::shims::ExprProgram;
+use bytes::Bytes;
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm,
-    OutputFormat, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
+    BandSource, ColorFormula, ColormapName, CustomColormapLookup, DemAlgorithm, OutputFormat,
+    RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
 };
 
-use crate::plan::RenderStyle;
 #[cfg(feature = "zonal")]
 use crate::gpu::ReducedBandStats;
 use crate::gpu::{
-    BboxCoordSource, DecodeMask, GpuBackend, GpuBboxBands, GpuBboxOutput,
-    GpuBboxResult, MultiBandCacheKey, PreparedGpuBboxJob, SlabCacheKey,
+    BboxCoordSource, DecodeMask, GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult,
+    MultiBandCacheKey, PreparedGpuBboxJob, SlabCacheKey,
 };
+use crate::plan::RenderStyle;
 
 use super::sampler::BboxSampler;
 
@@ -60,7 +60,13 @@ impl<'a> GpuBboxDispatcher<'a> {
     fn mb_key(&self, b1s: &[u16], srcs: &[BandSource<'_>]) -> Option<MultiBandCacheKey> {
         (self.sampler.num_cogs == 1)
             .then(|| {
-                GpuBackend::multiband_key(self.primary_id, self.ifd_idx, self.decode_mask, b1s, srcs)
+                GpuBackend::multiband_key(
+                    self.primary_id,
+                    self.ifd_idx,
+                    self.decode_mask,
+                    b1s,
+                    srcs,
+                )
             })
             .flatten()
     }
@@ -111,7 +117,14 @@ impl<'a> GpuBboxDispatcher<'a> {
 
     fn dispatch_expr(&self, prog: &ExprProgram, out: &GpuBboxOutput<'_>) -> Option<GpuBboxResult> {
         self.with_band_srcs(&prog.used_bands, |cache_key, srcs| {
-            self.render(&GpuBboxBands::Expr { cache_key, srcs, prog }, out)
+            self.render(
+                &GpuBboxBands::Expr {
+                    cache_key,
+                    srcs,
+                    prog,
+                },
+                out,
+            )
         })
     }
 
@@ -221,7 +234,14 @@ impl<'a> GpuBboxDispatcher<'a> {
         out: &GpuBboxOutput<'_>,
     ) -> Option<GpuBboxResult> {
         self.with_band_srcs(b1s, |cache_key, srcs| {
-            self.render(&GpuBboxBands::Spectral { cache_key, srcs, expr }, out)
+            self.render(
+                &GpuBboxBands::Spectral {
+                    cache_key,
+                    srcs,
+                    expr,
+                },
+                out,
+            )
         })
     }
 
@@ -293,14 +313,19 @@ impl<'a> GpuBboxDispatcher<'a> {
     }
 
     pub(super) fn try_prepare_f32(&self, bands: &RenderStyle) -> Option<PreparedGpuBboxJob> {
-        let f32_out = GpuBboxOutput::F32 { resample: self.sampler.resample };
+        let f32_out = GpuBboxOutput::F32 {
+            resample: self.sampler.resample,
+        };
         match bands {
-            RenderStyle::SingleBand { band_1based, .. } => self.with_single_src(*band_1based, |cache_key, src| {
-                self.prepare(&GpuBboxBands::Single { cache_key, src }, &f32_out)
-            }),
-            RenderStyle::Rgb { bands_1based, .. } => self.with_band_srcs(bands_1based, |cache_key, srcs| {
-                self.prepare(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
-            }),
+            RenderStyle::SingleBand { band_1based, .. } => self
+                .with_single_src(*band_1based, |cache_key, src| {
+                    self.prepare(&GpuBboxBands::Single { cache_key, src }, &f32_out)
+                }),
+            RenderStyle::Rgb { bands_1based, .. } => {
+                self.with_band_srcs(bands_1based, |cache_key, srcs| {
+                    self.prepare(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
+                })
+            }
             RenderStyle::MultiBand { bands_1based } if (1..=8).contains(&bands_1based.len()) => {
                 self.with_band_srcs(bands_1based, |cache_key, srcs| {
                     self.prepare(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
@@ -312,15 +337,31 @@ impl<'a> GpuBboxDispatcher<'a> {
 
     pub(super) fn try_prepare_rgba(&self, bands: &RenderStyle) -> Option<PreparedGpuBboxJob> {
         match bands {
-            RenderStyle::SingleBand { band_1based, rescale, colormap } => {
-                let rgb_lut = GpuBackend::resolve_styled_rgb_lut(*colormap, self.custom_lut, self.color_formula)?;
+            RenderStyle::SingleBand {
+                band_1based,
+                rescale,
+                colormap,
+            } => {
+                let rgb_lut = GpuBackend::resolve_styled_rgb_lut(
+                    *colormap,
+                    self.custom_lut,
+                    self.color_formula,
+                )?;
                 let style = self.single_style(*rescale, *colormap);
-                let out = GpuBboxOutput::StyledLut { style: &style, rgb_lut: &rgb_lut, return_mask: self.return_mask };
+                let out = GpuBboxOutput::StyledLut {
+                    style: &style,
+                    rgb_lut: &rgb_lut,
+                    return_mask: self.return_mask,
+                };
                 self.with_single_src(*band_1based, |cache_key, src| {
                     self.prepare(&GpuBboxBands::Single { cache_key, src }, &out)
                 })
             }
-            RenderStyle::Rgb { bands_1based, rescale_min, rescale_max } if self.custom_lut.is_none() => {
+            RenderStyle::Rgb {
+                bands_1based,
+                rescale_min,
+                rescale_max,
+            } if self.custom_lut.is_none() => {
                 let style = self.rgb_style(*rescale_min, *rescale_max);
                 let out = GpuBboxOutput::StyledRgb {
                     style: &style,
@@ -328,7 +369,13 @@ impl<'a> GpuBboxDispatcher<'a> {
                     return_mask: self.return_mask,
                 };
                 self.with_band_srcs(bands_1based, |cache_key, srcs| {
-                    self.prepare(&GpuBboxBands::Rgb { cache_key, srcs: srcs.try_into().ok()? }, &out)
+                    self.prepare(
+                        &GpuBboxBands::Rgb {
+                            cache_key,
+                            srcs: srcs.try_into().ok()?,
+                        },
+                        &out,
+                    )
                 })
             }
             _ => None,
@@ -342,7 +389,9 @@ impl<'a> GpuBboxDispatcher<'a> {
         stats_out: &GpuBboxOutput<'_>,
     ) -> Option<ReducedBandStats> {
         let res = match bands {
-            RenderStyle::SingleBand { band_1based, .. } => self.dispatch_single(*band_1based, stats_out),
+            RenderStyle::SingleBand { band_1based, .. } => {
+                self.dispatch_single(*band_1based, stats_out)
+            }
             RenderStyle::ExprVm { prog, .. } => self.dispatch_expr(prog, stats_out),
             RenderStyle::Dem {
                 band_1based,
@@ -351,7 +400,14 @@ impl<'a> GpuBboxDispatcher<'a> {
                 ..
             } => {
                 let dem = self.sampler.resolve_dem(*algorithm);
-                self.dispatch_dem(*band_1based, dem.algorithm, dem.dx_m, dem.dy_m, math.as_ref(), stats_out)
+                self.dispatch_dem(
+                    *band_1based,
+                    dem.algorithm,
+                    dem.dx_m,
+                    dem.dy_m,
+                    math.as_ref(),
+                    stats_out,
+                )
             }
             RenderStyle::Spectral {
                 expr, bands_1based, ..
@@ -377,7 +433,9 @@ impl<'a> GpuBboxDispatcher<'a> {
             resample: self.sampler.resample,
         };
         let res = match bands {
-            RenderStyle::SingleBand { band_1based, .. } => self.dispatch_single(*band_1based, &f32_out),
+            RenderStyle::SingleBand { band_1based, .. } => {
+                self.dispatch_single(*band_1based, &f32_out)
+            }
             RenderStyle::Dem {
                 band_1based,
                 algorithm,
@@ -405,7 +463,14 @@ impl<'a> GpuBboxDispatcher<'a> {
                         },
                     )
                 } else {
-                    self.dispatch_dem(*band_1based, dem.algorithm, dem.dx_m, dem.dy_m, math.as_ref(), &f32_out)
+                    self.dispatch_dem(
+                        *band_1based,
+                        dem.algorithm,
+                        dem.dx_m,
+                        dem.dy_m,
+                        math.as_ref(),
+                        &f32_out,
+                    )
                 }
             }
             RenderStyle::Terrain {
@@ -479,21 +544,22 @@ impl<'a> GpuBboxDispatcher<'a> {
     }
 
     pub(super) fn try_rgba(&self, bands: &RenderStyle) -> Option<Bytes> {
-        let with_lut = |rescale: (f32, f32),
-                        colormap: ColormapName,
-                        lut_cf: Option<&ColorFormula>,
-                        f: &dyn Fn(&GpuBboxOutput<'_>) -> Option<GpuBboxResult>| {
-            GpuBackend::resolve_styled_rgb_lut(colormap, self.custom_lut, lut_cf).and_then(
-                |rgb_lut| {
-                    let style = self.single_style(rescale, colormap);
-                    f(&GpuBboxOutput::StyledLut {
-                        style: &style,
-                        rgb_lut: &rgb_lut,
-                        return_mask: self.return_mask,
-                    })
-                },
-            )
-        };
+        let with_lut =
+            |rescale: (f32, f32),
+             colormap: ColormapName,
+             lut_cf: Option<&ColorFormula>,
+             f: &dyn Fn(&GpuBboxOutput<'_>) -> Option<GpuBboxResult>| {
+                GpuBackend::resolve_styled_rgb_lut(colormap, self.custom_lut, lut_cf).and_then(
+                    |rgb_lut| {
+                        let style = self.single_style(rescale, colormap);
+                        f(&GpuBboxOutput::StyledLut {
+                            style: &style,
+                            rgb_lut: &rgb_lut,
+                            return_mask: self.return_mask,
+                        })
+                    },
+                )
+            };
         let styled_rgb = |min: [f32; 3], max: [f32; 3]| {
             let style = self.rgb_style(min, max);
             move |f: &dyn Fn(&GpuBboxOutput<'_>) -> Option<GpuBboxResult>| {
@@ -522,7 +588,9 @@ impl<'a> GpuBboxDispatcher<'a> {
                 let dem = self.sampler.resolve_dem(*algorithm);
                 let resolved = dem.algorithm;
                 let (dx_m, dy_m) = (dem.dx_m, dem.dy_m);
-                let lut_cf = (!resolved.is_colorized_rgba()).then_some(self.color_formula).flatten();
+                let lut_cf = (!resolved.is_colorized_rgba())
+                    .then_some(self.color_formula)
+                    .flatten();
                 GpuBackend::resolve_styled_rgb_lut(*colormap, self.custom_lut, lut_cf).and_then(
                     |rgb_lut| {
                         let style = self.single_style(*rescale, *colormap);
@@ -555,16 +623,17 @@ impl<'a> GpuBboxDispatcher<'a> {
                 band_1based,
                 algorithm,
                 math,
-            } if self.custom_lut.is_none() && self.color_formula.is_none() => self.dispatch_terrain(
-                *band_1based,
-                *algorithm,
-                math.as_ref(),
-                &GpuBboxOutput::StyledTerrain {
-                    resample: self.sampler.resample,
-                    format: self.format,
-                    return_mask: self.return_mask,
-                },
-            ),
+            } if self.custom_lut.is_none() && self.color_formula.is_none() => self
+                .dispatch_terrain(
+                    *band_1based,
+                    *algorithm,
+                    math.as_ref(),
+                    &GpuBboxOutput::StyledTerrain {
+                        resample: self.sampler.resample,
+                        format: self.format,
+                        return_mask: self.return_mask,
+                    },
+                ),
             RenderStyle::ExprVm {
                 prog,
                 rescale,
@@ -583,26 +652,34 @@ impl<'a> GpuBboxDispatcher<'a> {
                 bands_1based,
                 rescale_min,
                 rescale_max,
-            } if self.custom_lut.is_none() => {
-                styled_rgb(*rescale_min, *rescale_max)(&|out| {
-                    self.with_band_srcs(bands_1based, |cache_key, srcs| {
-                        let arr: &[BandSource<'_>; 3] = srcs.try_into().ok()?;
-                        self.render(&GpuBboxBands::Rgb { cache_key, srcs: arr }, out)
-                    })
+            } if self.custom_lut.is_none() => styled_rgb(*rescale_min, *rescale_max)(&|out| {
+                self.with_band_srcs(bands_1based, |cache_key, srcs| {
+                    let arr: &[BandSource<'_>; 3] = srcs.try_into().ok()?;
+                    self.render(
+                        &GpuBboxBands::Rgb {
+                            cache_key,
+                            srcs: arr,
+                        },
+                        out,
+                    )
                 })
-            }
+            }),
             RenderStyle::SarRgb {
                 bands_1based,
                 rescale_min,
                 rescale_max,
-            } if self.custom_lut.is_none() => {
-                styled_rgb(*rescale_min, *rescale_max)(&|out| {
-                    self.with_band_srcs(bands_1based, |cache_key, srcs| {
-                        let arr: &[BandSource<'_>; 2] = srcs.try_into().ok()?;
-                        self.render(&GpuBboxBands::SarRgb { cache_key, srcs: arr }, out)
-                    })
+            } if self.custom_lut.is_none() => styled_rgb(*rescale_min, *rescale_max)(&|out| {
+                self.with_band_srcs(bands_1based, |cache_key, srcs| {
+                    let arr: &[BandSource<'_>; 2] = srcs.try_into().ok()?;
+                    self.render(
+                        &GpuBboxBands::SarRgb {
+                            cache_key,
+                            srcs: arr,
+                        },
+                        out,
+                    )
                 })
-            }
+            }),
             RenderStyle::LuptonRgb {
                 bands_1based,
                 params,
@@ -610,7 +687,10 @@ impl<'a> GpuBboxDispatcher<'a> {
                 self.with_band_srcs(bands_1based, |cache_key, srcs| {
                     let arr: &[BandSource<'_>; 3] = srcs.try_into().ok()?;
                     self.render(
-                        &GpuBboxBands::Rgb { cache_key, srcs: arr },
+                        &GpuBboxBands::Rgb {
+                            cache_key,
+                            srcs: arr,
+                        },
                         &GpuBboxOutput::StyledLuptonRgb {
                             params,
                             resample: self.sampler.resample,
@@ -639,8 +719,7 @@ impl<'a> GpuBboxDispatcher<'a> {
             } if !bands_1based.is_empty() && bands_1based.len() <= 8 => {
                 let out_3 = matches!(post, Some(SpectralExpr::SarRgb))
                     || (post.is_none() && bands_1based.len() >= 3);
-                let out_1 =
-                    post.is_some() && !out_3 || (post.is_none() && bands_1based.len() == 1);
+                let out_1 = post.is_some() && !out_3 || (post.is_none() && bands_1based.len() == 1);
                 if out_1 {
                     with_lut(
                         (rescale_min[0], rescale_max[0]),

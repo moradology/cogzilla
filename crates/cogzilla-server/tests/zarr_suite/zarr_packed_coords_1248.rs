@@ -29,12 +29,40 @@ async fn issue_1248_packed_longitude_point_and_unscale_independence() {
     // Variable `v_raw` has raw values [[11, 44, 77], [22, 55, 88]] without data scaling.
     ZarrFixtureBuilder::v2()
         .consolidated(true)
-        .array_meta("lon", &[3], &[3], "<i2", &["lon"], Value::Null, json!({"standard_name": "longitude", "units": "degrees_east", "scale_factor": 0.4}))
+        .array_meta(
+            "lon",
+            &[3],
+            &[3],
+            "<i2",
+            &["lon"],
+            Value::Null,
+            json!({"standard_name": "longitude", "units": "degrees_east", "scale_factor": 0.4}),
+        )
         .chunk("lon", &[0], i16_le(&[0, 2, 4]))
-        .coord_f64("lat", &[1.5, 0.5], json!({"standard_name": "latitude", "units": "degrees_north"}))
-        .array_meta("v", &[2, 3], &[2, 3], "<f4", &["lat", "lon"], json!("NaN"), json!({}))
+        .coord_f64(
+            "lat",
+            &[1.5, 0.5],
+            json!({"standard_name": "latitude", "units": "degrees_north"}),
+        )
+        .array_meta(
+            "v",
+            &[2, 3],
+            &[2, 3],
+            "<f4",
+            &["lat", "lon"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("v", &[0, 0], f32_le(&[11.0, 44.0, 77.0, 22.0, 55.0, 88.0]))
-        .array_meta("v_packed", &[2, 3], &[2, 3], "<i2", &["lat", "lon"], Value::Null, json!({"scale_factor": 2.0, "add_offset": 1.0}))
+        .array_meta(
+            "v_packed",
+            &[2, 3],
+            &[2, 3],
+            "<i2",
+            &["lat", "lon"],
+            Value::Null,
+            json!({"scale_factor": 2.0, "add_offset": 1.0}),
+        )
         .chunk("v_packed", &[0, 0], i16_le(&[11, 44, 77, 22, 55, 88]))
         .write_to_dir(&zdir);
 
@@ -53,7 +81,9 @@ async fn issue_1248_packed_longitude_point_and_unscale_independence() {
     // and still hits column 1 at lon=0.8 rather than column 0!).
     let body_raw = get_json(
         &engine,
-        &format!("/zarr/point/0.8,1.5?url={zurl}&variable=v_packed&resampling=nearest&unscale=false"),
+        &format!(
+            "/zarr/point/0.8,1.5?url={zurl}&variable=v_packed&resampling=nearest&unscale=false"
+        ),
     )
     .await;
     assert_eq!(body_raw["values"][0].as_f64().unwrap(), 44.0);
@@ -61,7 +91,9 @@ async fn issue_1248_packed_longitude_point_and_unscale_independence() {
     // With unscale=true, data band is unscaled (44 * 2 + 1 = 89) at the same unpacked lon=0.8.
     let body_unscaled = get_json(
         &engine,
-        &format!("/zarr/point/0.8,1.5?url={zurl}&variable=v_packed&resampling=nearest&unscale=true"),
+        &format!(
+            "/zarr/point/0.8,1.5?url={zurl}&variable=v_packed&resampling=nearest&unscale=true"
+        ),
     )
     .await;
     assert_eq!(body_unscaled["values"][0].as_f64().unwrap(), 89.0);
@@ -82,11 +114,35 @@ async fn issue_1248_packed_time_point_and_timeseries() {
     data.extend_from_slice(&[77.0; 4]);
     ZarrFixtureBuilder::v2()
         .consolidated(true)
-        .array_meta("time", &[3], &[3], "<i2", &["time"], Value::Null, json!({"units": "days since 2000-01-01", "scale_factor": 0.5}))
+        .array_meta(
+            "time",
+            &[3],
+            &[3],
+            "<i2",
+            &["time"],
+            Value::Null,
+            json!({"units": "days since 2000-01-01", "scale_factor": 0.5}),
+        )
         .chunk("time", &[0], i16_le(&[0, 2, 4]))
-        .coord_f64("lat", &[1.5, 0.5], json!({"standard_name": "latitude", "units": "degrees_north"}))
-        .coord_f64("lon", &[0.5, 1.5], json!({"standard_name": "longitude", "units": "degrees_east"}))
-        .array_meta("v", &[3, 2, 2], &[3, 2, 2], "<f4", &["time", "lat", "lon"], json!("NaN"), json!({}))
+        .coord_f64(
+            "lat",
+            &[1.5, 0.5],
+            json!({"standard_name": "latitude", "units": "degrees_north"}),
+        )
+        .coord_f64(
+            "lon",
+            &[0.5, 1.5],
+            json!({"standard_name": "longitude", "units": "degrees_east"}),
+        )
+        .array_meta(
+            "v",
+            &[3, 2, 2],
+            &[3, 2, 2],
+            "<f4",
+            &["time", "lat", "lon"],
+            json!("NaN"),
+            json!({}),
+        )
         .chunk("v", &[0, 0, 0], f32_le(&data))
         .write_to_dir(&zdir);
 

@@ -13,42 +13,88 @@
 use cogzilla_kernel::{ColorFormula, Colormap2dName, ColormapName, LuptonParams};
 pub use cogzilla_kernel::{formula_levels, rescale_byte};
 
-use cogzilla_kernel::pixel_selection::Selected;
 use crate::plan::RenderStyle;
+use cogzilla_kernel::pixel_selection::Selected;
 
 /// How the values a pixel selection leaves become colours: a [`RenderStyle`]'s rescaling
 /// and colour map, applied as the renderer applies them to a single scene.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Paint {
     /// Single-band rescale with a named colormap (or raw grayscale).
-    Gray { min: f32, max: f32, colormap: ColormapName },
+    Gray {
+        min: f32,
+        max: f32,
+        colormap: ColormapName,
+    },
     /// Three-band per-channel linear rescale to opaque RGB.
     Rgb { min: [f32; 3], max: [f32; 3] },
     /// Three-band Lupton asinh RGB stretch.
     Lupton(LuptonParams),
     /// Two-band `(x, y)` lookup in a 2D colormap, each axis rescaled on its own; a pixel is
     /// transparent where either band has no value.
-    Bivariate { min: [f32; 2], max: [f32; 2], colormap: Colormap2dName },
+    Bivariate {
+        min: [f32; 2],
+        max: [f32; 2],
+        colormap: Colormap2dName,
+    },
 }
 
 impl Paint {
     /// `None` for a [`RenderStyle`] whose pixels are not values put through a rescale (such as a terrain encoding).
     pub fn of(bands: &RenderStyle) -> Option<Self> {
         Some(match bands {
-            RenderStyle::SingleBand { rescale, colormap, .. }
-            | RenderStyle::Complex { rescale, colormap, .. }
-            | RenderStyle::ComplexCoherence { rescale, colormap, .. }
-            | RenderStyle::Spectral { rescale, colormap, .. }
-            | RenderStyle::ExprVm { rescale, colormap, .. } => Self::Gray { min: rescale.0, max: rescale.1, colormap: *colormap },
-            RenderStyle::Dem { algorithm, rescale, colormap, .. } => {
+            RenderStyle::SingleBand {
+                rescale, colormap, ..
+            }
+            | RenderStyle::Complex {
+                rescale, colormap, ..
+            }
+            | RenderStyle::ComplexCoherence {
+                rescale, colormap, ..
+            }
+            | RenderStyle::Spectral {
+                rescale, colormap, ..
+            }
+            | RenderStyle::ExprVm {
+                rescale, colormap, ..
+            } => Self::Gray {
+                min: rescale.0,
+                max: rescale.1,
+                colormap: *colormap,
+            },
+            RenderStyle::Dem {
+                algorithm,
+                rescale,
+                colormap,
+                ..
+            } => {
                 if algorithm.is_colorized_rgba() {
                     return None;
                 }
-                Self::Gray { min: rescale.0, max: rescale.1, colormap: *colormap }
+                Self::Gray {
+                    min: rescale.0,
+                    max: rescale.1,
+                    colormap: *colormap,
+                }
             }
-            RenderStyle::Rgb { rescale_min, rescale_max, .. }
-            | RenderStyle::SarRgb { rescale_min, rescale_max, .. }
-            | RenderStyle::Pansharpen { rescale_min, rescale_max, .. } => Self::Rgb { min: *rescale_min, max: *rescale_max },
+            RenderStyle::Rgb {
+                rescale_min,
+                rescale_max,
+                ..
+            }
+            | RenderStyle::SarRgb {
+                rescale_min,
+                rescale_max,
+                ..
+            }
+            | RenderStyle::Pansharpen {
+                rescale_min,
+                rescale_max,
+                ..
+            } => Self::Rgb {
+                min: *rescale_min,
+                max: *rescale_max,
+            },
             RenderStyle::LuptonRgb { params, .. } => Self::Lupton(*params),
             RenderStyle::Speckle {
                 post,
@@ -61,9 +107,16 @@ impl Paint {
                 if matches!(post, Some(cogzilla_kernel::SpectralExpr::SarRgb))
                     || (post.is_none() && bands_1based.len() >= 3)
                 {
-                    Self::Rgb { min: *rescale_min, max: *rescale_max }
+                    Self::Rgb {
+                        min: *rescale_min,
+                        max: *rescale_max,
+                    }
                 } else {
-                    Self::Gray { min: rescale_min[0], max: rescale_max[0], colormap: *colormap }
+                    Self::Gray {
+                        min: rescale_min[0],
+                        max: rescale_max[0],
+                        colormap: *colormap,
+                    }
                 }
             }
             RenderStyle::Terrain { .. }
@@ -111,7 +164,12 @@ impl Paint {
                 let (x, y) = selected.values.split_at(pixels);
                 let mut out = vec![0u8; pixels * 4];
                 cogzilla_kernel::colorize_bivariate_rgba(
-                    x, y, (min[0], max[0]), (min[1], max[1]), colormap.lut(), &mut out,
+                    x,
+                    y,
+                    (min[0], max[0]),
+                    (min[1], max[1]),
+                    colormap.lut(),
+                    &mut out,
                 );
                 return out;
             }
@@ -123,9 +181,19 @@ impl Paint {
                     .zip(blue)
                     .map(|((r, g), b)| {
                         // A band without a value among bands that have one is 0.
-                        let level = |k: usize, v: f32| if v.is_nan() { 0 } else { rescale_byte(v, min[k], max[k]) };
+                        let level = |k: usize, v: f32| {
+                            if v.is_nan() {
+                                0
+                            } else {
+                                rescale_byte(v, min[k], max[k])
+                            }
+                        };
                         let px = [level(0, *r), level(1, *g), level(2, *b), 255];
-                        if r.is_nan() && g.is_nan() && b.is_nan() { NOTHING } else { px }
+                        if r.is_nan() && g.is_nan() && b.is_nan() {
+                            NOTHING
+                        } else {
+                            px
+                        }
                     })
                     .collect()
             }
@@ -165,7 +233,11 @@ impl Paint {
                     values
                         .map(|v| {
                             let level = after(rescale_byte(*v, min, max));
-                            if v.is_nan() { NOTHING } else { [level, level, level, 255] }
+                            if v.is_nan() {
+                                NOTHING
+                            } else {
+                                [level, level, level, 255]
+                            }
                         })
                         .collect()
                 } else {
@@ -174,8 +246,14 @@ impl Paint {
                     let lut = colormap.lut();
                     values
                         .map(|v| {
-                            let colour = lut.rgba_u32()[usize::from(after(rescale_byte(*v, min, max)))] | OPAQUE;
-                            if v.is_nan() { NOTHING } else { colour.to_le_bytes() }
+                            let colour = lut.rgba_u32()
+                                [usize::from(after(rescale_byte(*v, min, max)))]
+                                | OPAQUE;
+                            if v.is_nan() {
+                                NOTHING
+                            } else {
+                                colour.to_le_bytes()
+                            }
                         })
                         .collect()
                 }
@@ -190,17 +268,36 @@ impl Paint {
 
 /// Paint a rendered 2-band `.npy` with its validity mask plane (`return_mask=true`, so
 /// `[x, y, mask]` band-major `f32`) through `paint`, as `pixels` RGBA8 pixels.
-pub fn paint_masked_npy(npy: &[u8], pixels: usize, paint: &Paint) -> Result<Vec<u8>, crate::TilerError> {
+pub fn paint_masked_npy(
+    npy: &[u8],
+    pixels: usize,
+    paint: &Paint,
+) -> Result<Vec<u8>, crate::TilerError> {
     let values = masked_npy_planes(npy, pixels)?;
     Ok(paint.rgba(&Selected { bands: 2, values }, pixels))
 }
 
 /// The two `pixels`-long channels of a 2-band masked `.npy`, `NaN` where the mask is unset.
 pub fn masked_npy_planes(npy: &[u8], pixels: usize) -> Result<Vec<f32>, crate::TilerError> {
-    let bad = || crate::TilerError::NotImplemented("2-band render did not produce a masked .npy".into());
+    let bad =
+        || crate::TilerError::NotImplemented("2-band render did not produce a masked .npy".into());
     let data_at = match npy.get(6) {
-        Some(1) => 10 + usize::from(u16::from_le_bytes(npy.get(8..10).ok_or_else(bad)?.try_into().map_err(|_| bad())?)),
-        Some(_) => 12 + u32::from_le_bytes(npy.get(8..12).ok_or_else(bad)?.try_into().map_err(|_| bad())?) as usize,
+        Some(1) => {
+            10 + usize::from(u16::from_le_bytes(
+                npy.get(8..10)
+                    .ok_or_else(bad)?
+                    .try_into()
+                    .map_err(|_| bad())?,
+            ))
+        }
+        Some(_) => {
+            12 + u32::from_le_bytes(
+                npy.get(8..12)
+                    .ok_or_else(bad)?
+                    .try_into()
+                    .map_err(|_| bad())?,
+            ) as usize
+        }
         None => return Err(bad()),
     };
     // Exactly `(3, pixels)` f32s: two channels plus the mask, so a size mismatch cannot shift planes.
@@ -234,27 +331,48 @@ pub fn paint_selected(
     let paint = match (Paint::of(bands), bands) {
         (Some(p @ (Paint::Rgb { .. } | Paint::Lupton(_))), _) if three => p,
         (Some(p @ Paint::Gray { .. }), _) if !three => p,
-        (_, RenderStyle::ExprRgb { rescale_min, rescale_max, .. }) if three => {
-            Paint::Rgb { min: *rescale_min, max: *rescale_max }
-        }
+        (
+            _,
+            RenderStyle::ExprRgb {
+                rescale_min,
+                rescale_max,
+                ..
+            },
+        ) if three => Paint::Rgb {
+            min: *rescale_min,
+            max: *rescale_max,
+        },
         (_, RenderStyle::MultiBand { .. }) if three && !rescales.is_empty() => {
             let r0 = rescales[0];
             let r1 = rescales.get(1).copied().unwrap_or(r0);
             let r2 = rescales.get(2).copied().unwrap_or(r0);
-            Paint::Rgb { min: [r0.0, r1.0, r2.0], max: [r0.1, r1.1, r2.1] }
+            Paint::Rgb {
+                min: [r0.0, r1.0, r2.0],
+                max: [r0.1, r1.1, r2.1],
+            }
         }
         (_, RenderStyle::MultiBand { .. }) if !three && !rescales.is_empty() => {
             let (min, max) = rescales[0];
             Paint::Gray { min, max, colormap }
         }
-        _ if three => Paint::Rgb { min: [0.0; 3], max: [255.0; 3] },
-        _ => Paint::Gray { min: 0.0, max: 255.0, colormap },
+        _ if three => Paint::Rgb {
+            min: [0.0; 3],
+            max: [255.0; 3],
+        },
+        _ => Paint::Gray {
+            min: 0.0,
+            max: 255.0,
+            colormap,
+        },
     };
     if three {
         selected.bands = 3;
         let mut rgba = paint.rgba(&selected, pixels);
         if let Some(f) = formula {
-            f.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+            f.apply_rgba(
+                rgba.as_chunks_mut::<4>().0,
+                cogzilla_kernel::color_formula::Transparent::Skip,
+            );
         }
         return rgba;
     }

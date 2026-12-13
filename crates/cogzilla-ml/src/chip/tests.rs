@@ -102,7 +102,10 @@ fn encode_modality_and_label_safetensors_roundtrip_all_variants() {
     assert_eq!(decoded.tensors["data"].1, vec![2, 4, 4]);
     assert_eq!(decoded.tensors["valid_mask"].0, SafeTensorDtype::U8);
     assert_eq!(decoded.tensors["valid_mask"].1, vec![4, 4]);
-    assert_eq!(decoded.tensors["valid_mask"].2, modality.valid_mask.as_slice());
+    assert_eq!(
+        decoded.tensors["valid_mask"].2,
+        modality.valid_mask.as_slice()
+    );
 
     // I32, U32, and FractionalF32 label variants.
     let lbl_i32 = BurnedLabels::I32 {
@@ -141,7 +144,10 @@ fn encode_modality_and_label_safetensors_roundtrip_all_variants() {
 fn write_patch_to_tar_and_sidecar_json_roundtrip_and_safety() {
     let ep = EvaluatedPatch {
         patch: dummy_patch("patch_000007"),
-        modalities: vec![dummy_modality("image", 2, 4, 4), dummy_modality("dem", 1, 4, 4)],
+        modalities: vec![
+            dummy_modality("image", 2, 4, 4),
+            dummy_modality("dem", 1, 4, 4),
+        ],
         label: Some(BurnedLabels::I32 {
             data: vec![1; 16],
             width: 4,
@@ -184,11 +190,24 @@ fn write_patch_to_tar_and_sidecar_json_roundtrip_and_safety() {
 async fn chip_geotiffs_keep_the_manifest_affine_for_modality_and_label() {
     let store = cogzilla_tiler::MemoryByteStore::new();
     let ctx = Arc::new(TilerContext::new(store.clone(), 1 << 20));
-    let label = BurnedLabels::I32 { data: vec![1, 2, 3, 4], width: 2, height: 2 };
+    let label = BurnedLabels::I32 {
+        data: vec![1, 2, 3, 4],
+        width: 2,
+        height: 2,
+    };
     let mut image = dummy_modality("image", 1, 2, 2);
     image.nodata = None;
-    for (i, affine) in [[1., 0., 0., 0., 1., 0.], [0., 1., 0., -1., 0., 2.]].into_iter().enumerate() {
-        let patch = ManifestPatch { width: 2, height: 2, epsg: 4326, affine, ..dummy_patch("p") };
+    for (i, affine) in [[1., 0., 0., 0., 1., 0.], [0., 1., 0., -1., 0., 2.]]
+        .into_iter()
+        .enumerate()
+    {
+        let patch = ManifestPatch {
+            width: 2,
+            height: 2,
+            epsg: 4326,
+            affine,
+            ..dummy_patch("p")
+        };
         for (name, tif) in [
             ("image", encode_modality_geotiff(&patch, &image)),
             ("label", encode_label_geotiff(&patch, &label)),
@@ -196,7 +215,10 @@ async fn chip_geotiffs_keep_the_manifest_affine_for_modality_and_label() {
             let uri = format!("mem://{name}_{i}.tif");
             store.insert(&uri, tif.unwrap().to_vec());
             let reader = CogReader::open(ctx.clone(), &uri).await.unwrap();
-            assert_eq!(reader.cog.index.full_res().pixel_to_crs, patch.to_geobox().unwrap().affine);
+            assert_eq!(
+                reader.cog.index.full_res().pixel_to_crs,
+                patch.to_geobox().unwrap().affine
+            );
         }
     }
 }
@@ -226,8 +248,14 @@ async fn exported_channels_and_dataset_mask_round_trip() {
         let reader = CogReader::open(ctx.clone(), &uri).await.unwrap();
         let ifd = reader.cog.index.full_res();
         assert_eq!(usize::from(ifd.samples_per_pixel), channels);
-        let opts = ReadOpts { resample: cogzilla_tiler::ResampleMode::Nearest, ..Default::default() };
-        let buf = reader.read(&patch.to_geobox().unwrap(), &opts).await.unwrap();
+        let opts = ReadOpts {
+            resample: cogzilla_tiler::ResampleMode::Nearest,
+            ..Default::default()
+        };
+        let buf = reader
+            .read(&patch.to_geobox().unwrap(), &opts)
+            .await
+            .unwrap();
         if width == 1 {
             for c in 0..channels {
                 assert_eq!(buf.band_to_f32(c).unwrap(), [(c + 1) as f32]);
@@ -235,7 +263,10 @@ async fn exported_channels_and_dataset_mask_round_trip() {
         } else {
             assert!(ifd.mask_ifd.is_some());
             assert!(matches!(buf.mask(), RasterMask::AlphaU8(v) if v[0] != 0 && v[1] == 0));
-            assert_eq!(buf.band_to_f32(channels - 1).unwrap()[0], 7.0 + (channels - 1) as f32);
+            assert_eq!(
+                buf.band_to_f32(channels - 1).unwrap()[0],
+                7.0 + (channels - 1) as f32
+            );
         }
     }
 }
@@ -255,7 +286,11 @@ async fn zarr_expression_reaches_chip_and_corpus_stats() {
         "v/.zarray":array(&[2,2]), "v/.zattrs":{"_ARRAY_DIMENSIONS":["lat","lon"]}
     }});
     store.insert(format!("{base}/.zmetadata"), meta.to_string().into_bytes());
-    for (key, values) in [("lon/0", &[0.5, 1.5][..]), ("lat/0", &[1.5, 0.5]), ("v/0.0", &[3.; 4])] {
+    for (key, values) in [
+        ("lon/0", &[0.5, 1.5][..]),
+        ("lat/0", &[1.5, 0.5]),
+        ("v/0.0", &[3.; 4]),
+    ] {
         store.insert(format!("{base}/{key}"), f32_slice_to_le_bytes(values));
     }
     let recipe: DatasetRecipe = serde_json::from_value(json!({"modalities":[{
@@ -271,10 +306,18 @@ async fn zarr_expression_reaches_chip_and_corpus_stats() {
         ..dummy_patch("p")
     };
     let ctx = Arc::new(TilerContext::new(store.clone(), 1 << 20));
-    let ep = evaluate_patch(ctx, Arc::default(), &patch, &recipe, None, 0.0).await.unwrap().unwrap();
+    let ep = evaluate_patch(ctx, Arc::default(), &patch, &recipe, None, 0.0)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(ep.modalities[0].data_f32, [6.0]);
-    let cfg = crate::stats::StatsConfig { recipe, ..Default::default() };
-    let stats = crate::stats::run_stats_with_store(store, &[patch], &cfg).await.unwrap();
+    let cfg = crate::stats::StatsConfig {
+        recipe,
+        ..Default::default()
+    };
+    let stats = crate::stats::run_stats_with_store(store, &[patch], &cfg)
+        .await
+        .unwrap();
     assert_eq!(stats.modalities["image"][0].mean, 6.0);
 }
 
@@ -330,7 +373,10 @@ async fn encode_modality_and_label_geotiff_produce_valid_readable_cogs() {
         store.insert(uri, tif.to_vec());
         let r = CogReader::open(ctx.clone(), uri).await.unwrap();
         let f = r.cog.index.full_res();
-        assert_eq!((f.width, f.height, f.samples_per_pixel), (4, 4, expected_bands));
+        assert_eq!(
+            (f.width, f.height, f.samples_per_pixel),
+            (4, 4, expected_bands)
+        );
     }
 }
 
@@ -353,15 +399,24 @@ fn resume_fingerprint_is_canonical_and_detects_mutations() {
     // Mutating format, shard_size, min_valid, seed, shuffle, shard, or manifest changes fingerprint.
     let mut cfg_fmt = cfg.clone();
     cfg_fmt.format = ChipFormat::SafeTensorsDir;
-    assert_ne!(build_resume_fingerprint(&patches, &cfg_fmt).unwrap(), fp_base);
+    assert_ne!(
+        build_resume_fingerprint(&patches, &cfg_fmt).unwrap(),
+        fp_base
+    );
 
     let mut cfg_seed = cfg.clone();
     cfg_seed.seed = 999;
-    assert_ne!(build_resume_fingerprint(&patches, &cfg_seed).unwrap(), fp_base);
+    assert_ne!(
+        build_resume_fingerprint(&patches, &cfg_seed).unwrap(),
+        fp_base
+    );
 
     let mut cfg_shard = cfg.clone();
     cfg_shard.shard = Some("0/2".into());
-    assert_ne!(build_resume_fingerprint(&patches, &cfg_shard).unwrap(), fp_base);
+    assert_ne!(
+        build_resume_fingerprint(&patches, &cfg_shard).unwrap(),
+        fp_base
+    );
 
     let fp_shorter = build_resume_fingerprint(&patches[..1], &cfg).unwrap();
     assert_ne!(fp_shorter.manifest_hash, fp_base.manifest_hash);
@@ -686,9 +741,14 @@ async fn run_pipe_with_store_honors_continue_on_error() {
     };
     let mut buf_fail = Vec::new();
     assert!(
-        run_pipe_with_store(store.clone(), &[bad.clone(), good.clone()], &cfg, &mut buf_fail)
-            .await
-            .is_err()
+        run_pipe_with_store(
+            store.clone(),
+            &[bad.clone(), good.clone()],
+            &cfg,
+            &mut buf_fail
+        )
+        .await
+        .is_err()
     );
 
     // With continue_on_error = true, the missing patch is recorded and valid patches still emit.
@@ -705,5 +765,8 @@ async fn run_pipe_with_store_honors_continue_on_error() {
 
     let entries = parse_tar_entries(&buf_ok).unwrap();
     let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, vec!["patch_good.image.safetensors", "patch_good.json"]);
+    assert_eq!(
+        names,
+        vec!["patch_good.image.safetensors", "patch_good.json"]
+    );
 }

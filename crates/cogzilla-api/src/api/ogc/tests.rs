@@ -48,8 +48,14 @@ fn build_ogc_tileset_json_filters_zooms_strips_crs_and_applies_prefix() {
         maxzoom: Some(4),
     });
     assert_eq!(doc["id"], "WebMercatorQuad");
-    assert_eq!(doc["boundingBox"]["lowerLeft"], serde_json::json!([-10.0, 20.0]));
-    assert_eq!(doc["boundingBox"]["upperRight"], serde_json::json!([10.0, 40.0]));
+    assert_eq!(
+        doc["boundingBox"]["lowerLeft"],
+        serde_json::json!([-10.0, 20.0])
+    );
+    assert_eq!(
+        doc["boundingBox"]["upperRight"],
+        serde_json::json!([10.0, 40.0])
+    );
 
     let limits = doc["tileMatrixSetLimits"].as_array().unwrap();
     assert_eq!(limits.len(), 3);

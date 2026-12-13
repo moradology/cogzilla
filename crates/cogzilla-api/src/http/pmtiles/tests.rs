@@ -90,11 +90,11 @@ fn pmtiles_error_to_response_preserves_lossless_io_and_tiler_statuses() {
 
 #[tokio::test]
 async fn pmtiles_info_and_geojson_bounds_and_crs_always_agree() {
-    use cogzilla_pmtiles::{PmTilesBuilder, TileType};
-    use cogzilla_tiler::CrsModel;
     use crate::engine::TileEngine;
     use crate::http::geo::reproject_wgs84_bounds;
     use crate::http::router::handle_request;
+    use cogzilla_pmtiles::{PmTilesBuilder, TileType};
+    use cogzilla_tiler::CrsModel;
     use http_body_util::{BodyExt, Full};
     use hyper::{Method, Request};
     use serde_json::{Value, json};
@@ -165,20 +165,48 @@ async fn pmtiles_info_and_geojson_bounds_and_crs_always_agree() {
     let expected_4326 = reproject_wgs84_bounds(expected_wgs84, &CrsModel::WGS84).unwrap();
 
     let cases: [(&str, &str, [f64; 4]); 3] = [
-        ("", "http://www.opengis.net/def/crs/OGC/1.3/CRS84", expected_wgs84),
-        ("&crs=EPSG:3857", "http://www.opengis.net/def/crs/EPSG/0/3857", expected_3857),
-        ("&crs=EPSG:4326", "http://www.opengis.net/def/crs/EPSG/0/4326", expected_4326),
+        (
+            "",
+            "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
+            expected_wgs84,
+        ),
+        (
+            "&crs=EPSG:3857",
+            "http://www.opengis.net/def/crs/EPSG/0/3857",
+            expected_3857,
+        ),
+        (
+            "&crs=EPSG:4326",
+            "http://www.opengis.net/def/crs/EPSG/0/4326",
+            expected_4326,
+        ),
     ];
 
     for (qs, expected_crs, expected_bounds) in cases {
         let info = get_json(format!("/pmtiles/info?url={url}{qs}")).await;
-        assert_eq!(info["crs"].as_str(), Some(expected_crs), "info crs for '{qs}'");
-        assert_bounds_close(parse_bounds(&info["bounds"]), expected_bounds, &format!("info bounds '{qs}'"));
-        assert_bounds_close(parse_bounds(&info["wgs84_bounds"]), expected_wgs84, &format!("info wgs84_bounds '{qs}'"));
+        assert_eq!(
+            info["crs"].as_str(),
+            Some(expected_crs),
+            "info crs for '{qs}'"
+        );
+        assert_bounds_close(
+            parse_bounds(&info["bounds"]),
+            expected_bounds,
+            &format!("info bounds '{qs}'"),
+        );
+        assert_bounds_close(
+            parse_bounds(&info["wgs84_bounds"]),
+            expected_wgs84,
+            &format!("info wgs84_bounds '{qs}'"),
+        );
 
         let gj = get_json(format!("/pmtiles/info.geojson?url={url}{qs}")).await;
         assert_eq!(gj["type"].as_str(), Some("Feature"));
-        assert_bounds_close(parse_bounds(&gj["bbox"]), expected_wgs84, &format!("geojson bbox '{qs}'"));
+        assert_bounds_close(
+            parse_bounds(&gj["bbox"]),
+            expected_wgs84,
+            &format!("geojson bbox '{qs}'"),
+        );
         let ring = gj["geometry"]["coordinates"][0].as_array().unwrap();
         assert_eq!(ring.len(), 5);
         assert_bounds_close(
@@ -191,7 +219,11 @@ async fn pmtiles_info_and_geojson_bounds_and_crs_always_agree() {
             expected_wgs84,
             &format!("geojson geometry '{qs}'"),
         );
-        assert_eq!(gj["properties"]["crs"].as_str(), Some(expected_crs), "geojson properties.crs for '{qs}'");
+        assert_eq!(
+            gj["properties"]["crs"].as_str(),
+            Some(expected_crs),
+            "geojson properties.crs for '{qs}'"
+        );
         assert_bounds_close(
             parse_bounds(&gj["properties"]["bounds"]),
             expected_bounds,
@@ -224,7 +256,9 @@ fn pmtiles_params_invalid_z_is_not_erased_by_subsequent_valid_encoding() {
         panic!("expected FamilyParams::PmTiles");
     };
     assert_eq!(pp_rev.z, Some(Ok(2)));
-    assert!(matches!(pp_rev.terrain_encoding, Some(Err(e)) if e.contains("unsupported encoding 'bogus'")));
+    assert!(
+        matches!(pp_rev.terrain_encoding, Some(Err(e)) if e.contains("unsupported encoding 'bogus'"))
+    );
 
     // Subsequent valid z overrides an earlier invalid z without affecting encoding.
     let parsed_fixed = parse_pmtiles_request("z=abc&z=2&encoding=terrarium");
@@ -288,8 +322,7 @@ async fn spawn_swapping_pmtiles_http_server(
                 && !swapped.swap(true, Ordering::SeqCst)
             {
                 if delay_first_412_ms > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_first_412_ms))
-                        .await;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_first_412_ms)).await;
                 }
                 *state.write().unwrap() = (bytes_b.clone(), etag_b.clone());
             }
@@ -387,17 +420,11 @@ async fn pmtiles_http_source_changed_retries_terrain_encoding_and_shared_singlef
 
     // 2. Swapping A -> B with two concurrent identical requests so one waiter receives
     //    `TilerError::Shared(IoError::SourceChanged)` from `TileCache` singleflight.
-    let (swap_url, swap_srv) = spawn_swapping_pmtiles_http_server(
-        bytes_a,
-        "\"v1\"",
-        Some((bytes_b, "\"v2\"")),
-        25,
-    )
-    .await;
+    let (swap_url, swap_srv) =
+        spawn_swapping_pmtiles_http_server(bytes_a, "\"v1\"", Some((bytes_b, "\"v2\"")), 25).await;
     let engine = Arc::new(TileEngine::new(0));
-    let uri = format!(
-        "/pmtiles/tiles/0/0/0.png?url={swap_url}&rescale=0,1000&colormap_name=viridis"
-    );
+    let uri =
+        format!("/pmtiles/tiles/0/0/0.png?url={swap_url}&rescale=0,1000&colormap_name=viridis");
     let mk_req = || {
         Request::builder()
             .method(Method::GET)
@@ -468,13 +495,8 @@ async fn pmtiles_http_source_changed_passthrough_png_to_jpeg_rechecks_format() {
     cold_srv.abort();
 
     // Swap A (PNG) -> B (JPEG) during .png passthrough attempt.
-    let (swap_url, swap_srv) = spawn_swapping_pmtiles_http_server(
-        bytes_a,
-        "\"v1\"",
-        Some((bytes_b, "\"v2\"")),
-        0,
-    )
-    .await;
+    let (swap_url, swap_srv) =
+        spawn_swapping_pmtiles_http_server(bytes_a, "\"v1\"", Some((bytes_b, "\"v2\"")), 0).await;
     let engine = Arc::new(TileEngine::new(0));
     let req = Request::builder()
         .method(Method::GET)
@@ -530,13 +552,8 @@ async fn pmtiles_http_point_source_changed_recomputes_zoom_and_encoding() {
     }
     let bytes_b = bb.build().unwrap();
 
-    let (swap_url, swap_srv) = spawn_swapping_pmtiles_http_server(
-        bytes_a,
-        "\"v1\"",
-        Some((bytes_b, "\"v2\"")),
-        0,
-    )
-    .await;
+    let (swap_url, swap_srv) =
+        spawn_swapping_pmtiles_http_server(bytes_a, "\"v1\"", Some((bytes_b, "\"v2\"")), 0).await;
     let engine = Arc::new(TileEngine::new(0));
     let req = Request::builder()
         .method(Method::GET)
@@ -561,8 +578,8 @@ async fn pmtiles_http_open_root_dir_source_changed_retries_tile_point_and_metada
     use crate::engine::TileEngine;
     use crate::http::router::handle_request;
     use cogzilla_pmtiles::{
-        Compression, DirEntry, PmTilesBuilder, PmTilesHeader, SPECULATIVE_OPEN_BYTES,
-        TileType, encode_directory,
+        Compression, DirEntry, PmTilesBuilder, PmTilesHeader, SPECULATIVE_OPEN_BYTES, TileType,
+        encode_directory,
     };
     use http_body_util::{BodyExt, Full};
     use hyper::{Method, Request};
@@ -647,8 +664,7 @@ async fn pmtiles_http_open_root_dir_source_changed_retries_tile_point_and_metada
     .unwrap();
     assert_eq!(resp_info.status(), StatusCode::OK);
     let info_json: Value =
-        serde_json::from_slice(&resp_info.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+        serde_json::from_slice(&resp_info.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(info_json["name"].as_str(), Some("archive-b"));
     srv_info.abort();
 
@@ -705,13 +721,8 @@ async fn pmtiles_http_open_root_dir_source_changed_retries_tile_point_and_metada
     srv_point.abort();
 
     // 4. Map HTML handler (/pmtiles/map.html) retries SourceChanged raised inside open_pmtiles.
-    let (url_map, srv_map) = spawn_swapping_pmtiles_http_server(
-        bytes_a,
-        "\"v1\"",
-        Some((bytes_b, "\"v2\"")),
-        0,
-    )
-    .await;
+    let (url_map, srv_map) =
+        spawn_swapping_pmtiles_http_server(bytes_a, "\"v1\"", Some((bytes_b, "\"v2\"")), 0).await;
     let resp_map = handle_request(
         Arc::new(TileEngine::new(0)),
         Request::builder()

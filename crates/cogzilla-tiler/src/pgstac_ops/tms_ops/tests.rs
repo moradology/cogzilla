@@ -31,8 +31,14 @@ fn mosaic_item_assets_to_catalog_scene_resolves_relative_hrefs() {
 #[test]
 fn parse_pixel_selection_with_quality_accepts_canonical_names_and_aliases() {
     assert_eq!(parse_pixel_selection_with_quality(None, None), Ok(None));
-    assert_eq!(parse_pixel_selection_with_quality(Some("first"), None), Ok(None));
-    assert_eq!(parse_pixel_selection_with_quality(Some("  FIRST  "), None), Ok(None));
+    assert_eq!(
+        parse_pixel_selection_with_quality(Some("first"), None),
+        Ok(None)
+    );
+    assert_eq!(
+        parse_pixel_selection_with_quality(Some("  FIRST  "), None),
+        Ok(None)
+    );
 
     let cases = [
         ("highest", Selection::Highest),
@@ -94,7 +100,11 @@ fn parse_pixel_selection_with_quality_enforces_quality_expr_pairing() {
         );
     }
 
-    for (raw, got) in [(None, "first"), (Some("first"), "first"), (Some("MEAN"), "mean")] {
+    for (raw, got) in [
+        (None, "first"),
+        (Some("first"), "first"),
+        (Some("MEAN"), "mean"),
+    ] {
         assert_eq!(
             parse_pixel_selection_with_quality(raw, Some("b1")),
             Err(PixelSelectionParamError::IncompatibleQualityExpr(format!(

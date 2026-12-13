@@ -13,8 +13,7 @@ fn intersect_dataset_and_query_bbox_handles_wgs84_projected_and_none() {
         SpatialFilter::Unrestricted
     );
 
-    let wgs =
-        intersect_dataset_and_query_bbox(ds, Some([-9.5, 40.2, -8.5, 40.8]), None).unwrap();
+    let wgs = intersect_dataset_and_query_bbox(ds, Some([-9.5, 40.2, -8.5, 40.8]), None).unwrap();
     assert_eq!(wgs, SpatialFilter::Bounds([-9.5, 40.2, -9.0, 40.8]));
     assert_eq!(
         intersect_dataset_and_query_bbox(ds, Some([5.0, 40.0, 6.0, 41.0]), None).unwrap(),
@@ -24,12 +23,10 @@ fn intersect_dataset_and_query_bbox_handles_wgs84_projected_and_none() {
     // Projected EPSG:3857 query bbox reprojects to WGS84 and intersects
     let (x0, y0) = cogzilla_proj::lonlat_deg_to_mercator(-9.8, 40.1);
     let (x1, y1) = cogzilla_proj::lonlat_deg_to_mercator(-9.2, 40.9);
-    let SpatialFilter::Bounds(proj) = intersect_dataset_and_query_bbox(
-        ds,
-        Some([x0, y0, x1, y1]),
-        Some(&CrsModel::WEB_MERCATOR),
-    )
-    .unwrap() else {
+    let SpatialFilter::Bounds(proj) =
+        intersect_dataset_and_query_bbox(ds, Some([x0, y0, x1, y1]), Some(&CrsModel::WEB_MERCATOR))
+            .unwrap()
+    else {
         panic!("expected intersecting SpatialFilter::Bounds");
     };
     assert!((proj[0] - (-9.8)).abs() < 1e-3);

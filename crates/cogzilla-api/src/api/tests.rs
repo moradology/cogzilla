@@ -2,20 +2,50 @@ use super::*;
 
 #[test]
 fn origin_normalization_bare_host_and_trailing_slashes() {
-    assert_eq!(normalize_http_origin("example.com:8080"), "http://example.com:8080");
-    assert_eq!(normalize_http_origin("localhost:8080/"), "http://localhost:8080");
-    assert_eq!(normalize_http_origin("localhost:8080///"), "http://localhost:8080");
+    assert_eq!(
+        normalize_http_origin("example.com:8080"),
+        "http://example.com:8080"
+    );
+    assert_eq!(
+        normalize_http_origin("localhost:8080/"),
+        "http://localhost:8080"
+    );
+    assert_eq!(
+        normalize_http_origin("localhost:8080///"),
+        "http://localhost:8080"
+    );
 }
 
 #[test]
 fn origin_normalization_preserves_http_and_https_schemes() {
-    assert_eq!(normalize_http_origin("http://example.com"), "http://example.com");
-    assert_eq!(normalize_http_origin("http://example.com/"), "http://example.com");
-    assert_eq!(normalize_http_origin("https://example.com/"), "https://example.com");
-    assert_eq!(normalize_http_origin("https://example.com///"), "https://example.com");
-    assert_eq!(normalize_http_origin("HTTP://example.com:8080/"), "HTTP://example.com:8080");
-    assert_eq!(normalize_http_origin("HTTPS://example.com/"), "HTTPS://example.com");
-    assert_eq!(normalize_http_origin("Http://example.com"), "Http://example.com");
+    assert_eq!(
+        normalize_http_origin("http://example.com"),
+        "http://example.com"
+    );
+    assert_eq!(
+        normalize_http_origin("http://example.com/"),
+        "http://example.com"
+    );
+    assert_eq!(
+        normalize_http_origin("https://example.com/"),
+        "https://example.com"
+    );
+    assert_eq!(
+        normalize_http_origin("https://example.com///"),
+        "https://example.com"
+    );
+    assert_eq!(
+        normalize_http_origin("HTTP://example.com:8080/"),
+        "HTTP://example.com:8080"
+    );
+    assert_eq!(
+        normalize_http_origin("HTTPS://example.com/"),
+        "HTTPS://example.com"
+    );
+    assert_eq!(
+        normalize_http_origin("Http://example.com"),
+        "Http://example.com"
+    );
 }
 
 #[test]
@@ -76,7 +106,9 @@ fn wms_and_renders_use_normalized_origin() {
     );
     assert_eq!(
         doc["links"][0]["href"].as_str(),
-        Some("https://tiles.example.com/tiles/stac/renders?url=https%3A%2F%2Fexample.com%2Fitem.json")
+        Some(
+            "https://tiles.example.com/tiles/stac/renders?url=https%3A%2F%2Fexample.com%2Fitem.json"
+        )
     );
 }
 

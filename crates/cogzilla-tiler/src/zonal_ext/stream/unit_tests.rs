@@ -1,21 +1,17 @@
 use super::*;
-use crate::zonal_ext::dataset::{compute_dataset_polygon_stats, estimate_dataset_zonal_working_bytes};
-use std::collections::BTreeMap;
+use crate::zonal_ext::dataset::{
+    compute_dataset_polygon_stats, estimate_dataset_zonal_working_bytes,
+};
+use cogzilla_catalog::zones::{ZoneGeometry, ZoneValue};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
-use cogzilla_catalog::zones::{ZoneGeometry, ZoneValue};
+use std::collections::BTreeMap;
 
 use crate::cog::TilerContext;
 use crate::cog_reader::CogReader;
 
 fn square_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> ZoneGeometry {
-    ZoneGeometry::Polygon(vec![vec![
-        [x0, y0],
-        [x1, y0],
-        [x1, y1],
-        [x0, y1],
-        [x0, y0],
-    ]])
+    ZoneGeometry::Polygon(vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]])
 }
 
 #[test]
@@ -40,7 +36,10 @@ fn zone_stats_record_geojson_and_ndjson_formatting() {
     assert_eq!(feat_with_geom["type"], "Feature");
     assert_eq!(feat_with_geom["id"], 42);
     assert_eq!(feat_with_geom["geometry"]["type"], "Point");
-    assert_eq!(feat_with_geom["properties"]["statistics"]["b1"]["mean"], 12.5);
+    assert_eq!(
+        feat_with_geom["properties"]["statistics"]["b1"]["mean"],
+        12.5
+    );
 
     let feat_no_geom = rec.into_geojson_feature(false);
     assert!(feat_no_geom["geometry"].is_null());
@@ -48,12 +47,26 @@ fn zone_stats_record_geojson_and_ndjson_formatting() {
 
 #[test]
 fn parse_crs_identifier_and_intersect_wgs84_bounds() {
-    assert!(parse_crs_identifier("EPSG:4326").unwrap().is_wgs84_degrees());
-    assert!(!parse_crs_identifier("EPSG:3857").unwrap().is_wgs84_degrees());
+    assert!(
+        parse_crs_identifier("EPSG:4326")
+            .unwrap()
+            .is_wgs84_degrees()
+    );
+    assert!(
+        !parse_crs_identifier("EPSG:3857")
+            .unwrap()
+            .is_wgs84_degrees()
+    );
     assert!(!parse_crs_identifier("3857").unwrap().is_wgs84_degrees());
-    assert!(matches!(parse_crs_identifier("NOT_A_CRS"), Err(TilerError::BadRequest(_))));
+    assert!(matches!(
+        parse_crs_identifier("NOT_A_CRS"),
+        Err(TilerError::BadRequest(_))
+    ));
 
-    assert_eq!(intersect_wgs84_bounds(None, None), SpatialFilter::Unrestricted);
+    assert_eq!(
+        intersect_wgs84_bounds(None, None),
+        SpatialFilter::Unrestricted
+    );
     assert_eq!(
         intersect_wgs84_bounds(Some([-10.0, 40.0, -9.0, 41.0]), None),
         SpatialFilter::Bounds([-10.0, 40.0, -9.0, 41.0])
@@ -118,8 +131,7 @@ fn resolve_zone_crs_and_bbox_covers_fgb_meta_and_edge_bboxes() {
     )
     .unwrap();
     assert_eq!(inv, SpatialFilter::Empty);
-    let (_, emp) =
-        resolve_zone_crs_and_bbox(None, None, SpatialFilter::Empty, None).unwrap();
+    let (_, emp) = resolve_zone_crs_and_bbox(None, None, SpatialFilter::Empty, None).unwrap();
     assert_eq!(emp, SpatialFilter::Empty);
 
     // Global-width bbox (>= 359 deg) skips spatial pruning
@@ -170,9 +182,10 @@ async fn process_zone_batch_evaluates_multiple_features_and_rejects_bad_srid() {
     let wgs84 = CrsModel::from_epsg(4326).unwrap();
     let (effective_crs, _) =
         resolve_zone_crs_and_bbox(Some(&wgs84), None, SpatialFilter::Unrestricted, None).unwrap();
-    let (records, assets) = process_zone_batch(batch.clone(), effective_crs.as_ref(), true, 2, &compute)
-        .await
-        .unwrap();
+    let (records, assets) =
+        process_zone_batch(batch.clone(), effective_crs.as_ref(), true, 2, &compute)
+            .await
+            .unwrap();
     assert!((records[0].statistics["width"].as_f64().unwrap() - 0.6).abs() < 1e-9);
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].id, serde_json::json!(1));
@@ -182,7 +195,9 @@ async fn process_zone_batch_evaluates_multiple_features_and_rejects_bad_srid() {
 
     let mut invalid = batch;
     invalid[1].geometry = ZoneGeometry::Point([f64::NAN, 0.0]);
-    let err = process_zone_batch(invalid, None, false, 1, &compute).await.unwrap_err();
+    let err = process_zone_batch(invalid, None, false, 1, &compute)
+        .await
+        .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(msg) if msg.starts_with("zone feature[1]: ")));
 
     // Unsupported EWKB SRID > u16::MAX returns BadRequest
@@ -192,15 +207,17 @@ async fn process_zone_batch_evaluates_multiple_features_and_rejects_bad_srid() {
         geometry: square_poly(0.0, 0.0, 1.0, 1.0),
         srid: Some(999_999),
     }];
-    let err = process_zone_batch(bad, None, false, 1, &compute).await.unwrap_err();
+    let err = process_zone_batch(bad, None, false, 1, &compute)
+        .await
+        .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(msg) if msg.contains("SRID")));
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn process_zone_batch_retries_busy_zones_sequentially_preserving_order_1904() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use cogzilla_rt::WorkingMemoryBudget;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // 4 zones that each need 12 MiB on a 16 MiB budget: each fits singly, but never 2 concurrently.
     let batch: Vec<ZoneFeature> = (0..4)
@@ -242,7 +259,10 @@ async fn process_zone_batch_retries_busy_zones_sequentially_preserving_order_190
                     )
                     .await;
                 }
-                Ok((serde_json::json!({ "x0": bbox[0] }), vec!["mem://z.tif".to_string()]))
+                Ok((
+                    serde_json::json!({ "x0": bbox[0] }),
+                    vec!["mem://z.tif".to_string()],
+                ))
             }
         }
     });
@@ -285,7 +305,8 @@ async fn compute_dataset_polygon_stats_covers_continuous_nodata_empty_and_catego
 
     // Continuous stats over full raster footprint (excludes NaN row)
     let (pm_full, bbox_full) =
-        PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None).unwrap();
+        PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None)
+            .unwrap();
     let cont = compute_dataset_polygon_stats(
         &reader,
         &pm_full,
@@ -301,7 +322,10 @@ async fn compute_dataset_polygon_stats_covers_continuous_nodata_empty_and_catego
     assert!(cont["b1"]["valid_percent"].as_f64().unwrap() < 99.0);
 
     // Categorical stats count distinct classes 1 and 2
-    let cat_opts = StatsOptions { categorical: true, ..StatsOptions::default() };
+    let cat_opts = StatsOptions {
+        categorical: true,
+        ..StatsOptions::default()
+    };
     let cat = compute_dataset_polygon_stats(
         &reader,
         &pm_full,
@@ -379,9 +403,8 @@ async fn compute_dataset_polygon_stats_enforces_working_mem_too_large_and_busy_1
     let store2 = MemoryByteStore::new();
     store2.insert("mem://ds_wm.tif", tif);
     let shared = Arc::new(WorkingMemoryBudget::new(80 * 1024 * 1024));
-    let ctx2 = Arc::new(
-        TilerContext::new(store2, 4 * 1024 * 1024).with_working_mem(Arc::clone(&shared)),
-    );
+    let ctx2 =
+        Arc::new(TilerContext::new(store2, 4 * 1024 * 1024).with_working_mem(Arc::clone(&shared)));
     let reader2 = CogReader::open(ctx2, "mem://ds_wm.tif").await.unwrap();
     let held = shared.try_acquire(32 * 1024 * 1024).unwrap();
     let err_busy = compute_dataset_polygon_stats(

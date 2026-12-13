@@ -27,9 +27,9 @@ use crate::block_store::CogBlockStore;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::cog::TilerContext;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use crate::plan::RenderStyle;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::ortho::OrthoOptions;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::plan::RenderStyle;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::stac::multi_asset::{
     render_mixed_raster_bbox_with_ortho, render_multi_asset_bbox_with_ortho,
@@ -100,7 +100,9 @@ pub fn expand_stac_asset_bidx_plan(
                 sel.clone()
             }
         };
-        let gives = own.as_deref().map_or(bands.len(), |o| expression_parts(o).count());
+        let gives = own
+            .as_deref()
+            .map_or(bands.len(), |o| expression_parts(o).count());
         if asset_as_band && gives != 1 {
             return Err(TilerError::BadRequest(format!(
                 "Can't use `asset_as_band` for multibands asset ('{name}' gives {gives} bands)"
@@ -111,7 +113,11 @@ pub fn expand_stac_asset_bidx_plan(
 
     let band_math_type = if options.iter().any(|(own, _)| own.is_some()) {
         let own: Vec<Option<String>> = options.iter().map(|(own, _)| own.clone()).collect();
-        ArrayRule::Math { unscale }.staged_kind(sample_types, &own, expr_raw.as_deref().unwrap_or(""))
+        ArrayRule::Math { unscale }.staged_kind(
+            sample_types,
+            &own,
+            expr_raw.as_deref().unwrap_or(""),
+        )
     } else {
         None
     };
@@ -145,7 +151,8 @@ pub fn expand_stac_asset_bidx_plan(
                             Some(&b) => Ok(Some(usize::from(b))),
                             None => Err(TilerError::BadRequest(format!(
                                 "band {k} out of range for asset '{}' ({} bands chosen)",
-                                names[0], sel.len()
+                                names[0],
+                                sel.len()
                             ))),
                         },
                     )?);
@@ -156,12 +163,22 @@ pub fn expand_stac_asset_bidx_plan(
             _ => {}
         }
         return Ok(StacAssetExpansionPlan {
-            expr_raw, query_edit, band_math_type, expanded_slots: None,
+            expr_raw,
+            query_edit,
+            band_math_type,
+            expanded_slots: None,
         });
     }
 
     let mut at = 0usize;
-    let offsets: Vec<usize> = picked.iter().map(|b| { let f = at; at += b.len(); f }).collect();
+    let offsets: Vec<usize> = picked
+        .iter()
+        .map(|b| {
+            let f = at;
+            at += b.len();
+            f
+        })
+        .collect();
     if options.iter().any(|(own, _)| own.is_some()) {
         if named {
             return Err(TilerError::BadRequest(
@@ -200,9 +217,7 @@ pub fn expand_stac_asset_bidx_plan(
             Some(request) => compose_over_results(&request, &results)?,
         });
         query_edit = AssetQueryEdit::ConsumeStackedAssetExpr;
-    } else if named
-        && let Some(expr) = original_expr
-    {
+    } else if named && let Some(expr) = original_expr {
         expr_raw = Some(rewrite_stac_expr_to(&expr, names, |asset, name, band| {
             let at = asset - 1;
             let place = match band {
@@ -220,7 +235,10 @@ pub fn expand_stac_asset_bidx_plan(
 
     if picked.iter().all(|bands| bands.as_slice() == [1]) {
         return Ok(StacAssetExpansionPlan {
-            expr_raw, query_edit, band_math_type, expanded_slots: None,
+            expr_raw,
+            query_edit,
+            band_math_type,
+            expanded_slots: None,
         });
     }
     let slots: usize = picked.iter().map(Vec::len).sum();
@@ -240,7 +258,10 @@ pub fn expand_stac_asset_bidx_plan(
         .flat_map(|(idx, bands)| bands.into_iter().map(move |b| (idx, b)))
         .collect();
     Ok(StacAssetExpansionPlan {
-        expr_raw, query_edit, band_math_type, expanded_slots: Some(expanded_slots),
+        expr_raw,
+        query_edit,
+        band_math_type,
+        expanded_slots: Some(expanded_slots),
     })
 }
 
@@ -275,12 +296,16 @@ pub fn describe_stac_stats_expr_parts(
                         let (mut seg_start, mut i) = (0usize, 0usize);
                         while i < bytes.len() {
                             let at_start = i == 0 || !is_ident(bytes[i - 1]);
-                            let matched = at_start.then(|| {
-                                sorted_names.iter().copied().find(|name| {
-                                    part[i..].starts_with(name)
-                                        && !bytes.get(i + name.len()).is_some_and(|&c| is_ident(c))
+                            let matched = at_start
+                                .then(|| {
+                                    sorted_names.iter().copied().find(|name| {
+                                        part[i..].starts_with(name)
+                                            && !bytes
+                                                .get(i + name.len())
+                                                .is_some_and(|&c| is_ident(c))
+                                    })
                                 })
-                            }).flatten();
+                                .flatten();
                             if let Some(name) = matched {
                                 out.push_str(&sub_tokens(&part[seg_start..i]));
                                 out.push_str(name);
@@ -305,7 +330,10 @@ pub fn describe_stac_stats_expr_parts(
         .enumerate()
         .map(|(idx, part)| {
             (
-                descriptions.get(idx).cloned().unwrap_or_else(|| (*part).to_string()),
+                descriptions
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| (*part).to_string()),
                 (*part).to_string(),
             )
         })
@@ -336,7 +364,13 @@ pub async fn render_stac_bbox_opt_with_ortho<S: CogBlockStore>(
     if let Some(ab) = slot_bands {
         render_multi_asset_bbox_with_ortho(tiler, cogs, ab, req).await
     } else if req.native_preview {
-        render_bbox_with_request(tiler, cogs, &req.native_preview().ortho(&crate::ortho::OrthoOptions::default())).await
+        render_bbox_with_request(
+            tiler,
+            cogs,
+            &req.native_preview()
+                .ortho(&crate::ortho::OrthoOptions::default()),
+        )
+        .await
     } else {
         render_bbox_with_request(tiler, cogs, req).await
     }
@@ -361,16 +395,30 @@ pub async fn eval_single_epoch_spatial_alg_stats_native<S: CogBlockStore>(
     alg_name: &str,
     stats_opts: &cogzilla_zonal::StatsOptions,
 ) -> Result<serde_json::Value, TilerError> {
-    let cogs: Option<Vec<Arc<OpenedCog>>> = all_cog
-        .then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect());
+    let cogs: Option<Vec<Arc<OpenedCog>>> =
+        all_cog.then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect());
     let default_ortho = OrthoOptions::default();
     let wgs84 = CrsModel::WGS84;
     let req = crate::stac::server_ops::raw_f32_stats_render_req(
-        bbox, &wgs84, true, (out_w, out_h), None,
-        bands, resample, nodata, unscale, &default_ortho,
+        bbox,
+        &wgs84,
+        true,
+        (out_w, out_h),
+        None,
+        bands,
+        resample,
+        nodata,
+        unscale,
+        &default_ortho,
     );
     crate::stac::server_ops::eval_spatial_alg_stats_core(
-        tiler, assets, cogs.as_deref(), dem_slots, alg_name, stats_opts, &req,
+        tiler,
+        assets,
+        cogs.as_deref(),
+        dem_slots,
+        alg_name,
+        stats_opts,
+        &req,
     )
     .await
 }

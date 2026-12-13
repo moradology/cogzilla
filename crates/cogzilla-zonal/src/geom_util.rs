@@ -8,7 +8,11 @@ pub fn ring_lon_shifts(ring: &[(f64, f64)], x_span: (f64, f64)) -> Vec<f64> {
     if ring.is_empty() {
         return vec![0.0];
     }
-    let (x_lo, x_hi) = if x_span.0 <= x_span.1 { x_span } else { (x_span.1, x_span.0) };
+    let (x_lo, x_hi) = if x_span.0 <= x_span.1 {
+        x_span
+    } else {
+        (x_span.1, x_span.0)
+    };
     let (mut r_lo, mut r_hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for &(lon, _) in ring {
         if lon.is_finite() {
@@ -48,7 +52,11 @@ pub fn visit_densified_lonlat(
         }
         return;
     }
-    let max_step_deg = if total_vertices_hint > 2048 { 0.1 } else { 0.01 };
+    let max_step_deg = if total_vertices_hint > 2048 {
+        0.1
+    } else {
+        0.01
+    };
     for i in 0..ring.len() {
         let (x0, y0) = ring[i];
         visit(x0, y0);
@@ -67,8 +75,15 @@ pub fn visit_densified_lonlat(
 }
 
 /// Bounding box of the finite points, in `[min_x, min_y, max_x, max_y]` order.
-pub fn finite_points_bounds<'a>(points: impl IntoIterator<Item = &'a (f64, f64)>) -> Option<[f64; 4]> {
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+pub fn finite_points_bounds<'a>(
+    points: impl IntoIterator<Item = &'a (f64, f64)>,
+) -> Option<[f64; 4]> {
+    let mut b = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
     let mut any = false;
     for &(x, y) in points {
         if x.is_finite() && y.is_finite() {

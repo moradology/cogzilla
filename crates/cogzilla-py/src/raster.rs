@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
-use cogzilla_tiler::{Compression, Predictor};
 use cogzilla_tiler::{
     BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage, RenderPlan, RenderStyle,
     TilerOutputFormat, encode_raster_buffer,
 };
+use cogzilla_tiler::{Compression, Predictor};
 use numpy::{PyArrayMethods, PyReadonlyArray3};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -79,15 +79,18 @@ impl PyRasterArray {
                 )));
             }
             let bands = dims[0];
-            Ok(PyRasterArray::from_buffer(RasterBuffer::try_new(
-                gbox,
-                RasterStorage::ContiguousChw {
-                    bands,
-                    data: to_planes(&arr),
-                },
-                RasterMask::AllValid,
-                vec![BandMeta::default(); bands],
-            ).map_err(|e| PyValueError::new_err(e.to_string()))?))
+            Ok(PyRasterArray::from_buffer(
+                RasterBuffer::try_new(
+                    gbox,
+                    RasterStorage::ContiguousChw {
+                        bands,
+                        data: to_planes(&arr),
+                    },
+                    RasterMask::AllValid,
+                    vec![BandMeta::default(); bands],
+                )
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            ))
         }
 
         let gbox = geobox.inner.clone();
@@ -95,7 +98,9 @@ impl PyRasterArray {
         macro_rules! try_extract {
             ($ty:ty, $variant:ident) => {
                 if let Ok(arr) = data.extract::<PyReadonlyArray3<'_, $ty>>() {
-                    return build_from_array(arr, gbox, |a| RasterPlanes::$variant(copy_chw_vec(a)));
+                    return build_from_array(arr, gbox, |a| {
+                        RasterPlanes::$variant(copy_chw_vec(a))
+                    });
                 }
             };
         }

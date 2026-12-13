@@ -16,7 +16,11 @@ use cogzilla_tiff::PlanarConfig;
 
 #[cfg(any(
     feature = "zarr",
-    all(feature = "pmtiles", feature = "native-io", not(target_arch = "wasm32"))
+    all(
+        feature = "pmtiles",
+        feature = "native-io",
+        not(target_arch = "wasm32")
+    )
 ))]
 pub(crate) const DEFAULT_MAX_OPEN_URIS: usize = 1024;
 
@@ -77,8 +81,7 @@ pub(crate) async fn generic_sample_coarse_blocks<S: ByteStore>(
     let ifd_idx = cog.index.ifds.len().saturating_sub(1);
     let ifd = &cog.index.ifds[ifd_idx];
     let planar = matches!(ifd.planar_config, PlanarConfig::Planar);
-    let tile_coords =
-        pick_strided_coords(ifd.tiles_across, ifd.tiles_down, max_tiles.clamp(1, 64));
+    let tile_coords = pick_strided_coords(ifd.tiles_across, ifd.tiles_down, max_tiles.clamp(1, 64));
     if tile_coords.is_empty() || bands_1based.is_empty() {
         return Ok(CoarseBlockSample {
             ifd_idx,
@@ -260,7 +263,10 @@ pub trait CogBlockStore: ByteStore {
     /// `CogStore` (preserving local mmap slices and HTTP ETag revalidation in PMTiles).
     /// Generic [`ByteStore`] implementations return `Ok(None)` and use `ByteStore::get_range_validated`.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    fn try_open_native_source(&self, _uri: &str) -> Result<Option<cogzilla_io::CogSource>, IoError> {
+    fn try_open_native_source(
+        &self,
+        _uri: &str,
+    ) -> Result<Option<cogzilla_io::CogSource>, IoError> {
         Ok(None)
     }
 
@@ -310,11 +316,7 @@ pub trait CogBlockStore: ByteStore {
     }
 
     /// Return a view of `cog` with an external RPC00B sensor model attached.
-    fn with_rpc(
-        &self,
-        cog: &Arc<OpenedCog>,
-        rpc: cogzilla_tiff::RpcCoeffs,
-    ) -> Arc<OpenedCog> {
+    fn with_rpc(&self, cog: &Arc<OpenedCog>, rpc: cogzilla_tiff::RpcCoeffs) -> Arc<OpenedCog> {
         if !cogzilla_tiff::rpc::rpc_is_valid(&rpc) {
             return Arc::clone(cog);
         }
@@ -462,11 +464,7 @@ impl<T: CogBlockStore> CogBlockStore for Arc<T> {
         (**self).with_nodata(cog, nodata)
     }
 
-    fn with_rpc(
-        &self,
-        cog: &Arc<OpenedCog>,
-        rpc: cogzilla_tiff::RpcCoeffs,
-    ) -> Arc<OpenedCog> {
+    fn with_rpc(&self, cog: &Arc<OpenedCog>, rpc: cogzilla_tiff::RpcCoeffs) -> Arc<OpenedCog> {
         (**self).with_rpc(cog, rpc)
     }
 
@@ -736,11 +734,7 @@ impl CogBlockStore for cogzilla_io::CogStore {
         cogzilla_io::CogStore::with_nodata(self, cog, nodata)
     }
 
-    fn with_rpc(
-        &self,
-        cog: &Arc<OpenedCog>,
-        rpc: cogzilla_tiff::RpcCoeffs,
-    ) -> Arc<OpenedCog> {
+    fn with_rpc(&self, cog: &Arc<OpenedCog>, rpc: cogzilla_tiff::RpcCoeffs) -> Arc<OpenedCog> {
         cogzilla_io::CogStore::with_rpc(self, cog, rpc)
     }
 

@@ -277,11 +277,7 @@ impl CogBlockStore for PyByteStore {
         dispatch_store!(cog_block self, s => with_nodata(cog, nodata))
     }
 
-    fn with_rpc(
-        &self,
-        cog: &Arc<OpenedCog>,
-        rpc: cogzilla_tiler::RpcCoeffs,
-    ) -> Arc<OpenedCog> {
+    fn with_rpc(&self, cog: &Arc<OpenedCog>, rpc: cogzilla_tiler::RpcCoeffs) -> Arc<OpenedCog> {
         dispatch_store!(cog_block self, s => with_rpc(cog, rpc))
     }
 }

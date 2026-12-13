@@ -8,9 +8,7 @@ use futures_util::stream::{self, StreamExt};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
-use crate::coalescer::wasm_impl::{
-    WasmRangeCoalescer, abort_controller, create_abort_controller,
-};
+use crate::coalescer::wasm_impl::{WasmRangeCoalescer, abort_controller, create_abort_controller};
 
 /// Abort handle exists only while pending, so aborting a settled flight is unrepresentable.
 enum FlightState<T> {
@@ -142,11 +140,7 @@ impl Backend {
     }
 }
 
-async fn read_blob_slice(
-    blob: &web_sys::Blob,
-    start: u64,
-    end: u64,
-) -> Result<Bytes, IoError> {
+async fn read_blob_slice(blob: &web_sys::Blob, start: u64, end: u64) -> Result<Bytes, IoError> {
     let total = blob.size().max(0.0) as u64;
     let s = start.min(total);
     let e = end.min(total);
@@ -247,7 +241,10 @@ impl WasmByteStore {
                 // and cancelled requests do not continue downloading (#1665).
                 let mut guard = self.in_flight.borrow_mut();
                 let map = (self.map_of)(&mut guard);
-                if map.get(&self.key).is_some_and(|cur| Rc::ptr_eq(cur, &self.entry)) {
+                if map
+                    .get(&self.key)
+                    .is_some_and(|cur| Rc::ptr_eq(cur, &self.entry))
+                {
                     map.remove(&self.key);
                 }
                 drop(guard);
@@ -434,7 +431,9 @@ impl ByteStore for WasmByteStore {
                     offset,
                     len,
                     validator_owned.as_ref().and_then(|v| v.etag.clone()),
-                    validator_owned.as_ref().and_then(|v| v.last_modified.clone()),
+                    validator_owned
+                        .as_ref()
+                        .and_then(|v| v.last_modified.clone()),
                 );
                 let uri_req = uri_owned.clone();
                 store
@@ -668,7 +667,9 @@ impl ByteStore for WasmByteStore {
                     "size",
                     |_| 0,
                     move |signal| async move {
-                        inner.get_size_with_signal(&uri_owned, signal.as_ref()).await
+                        inner
+                            .get_size_with_signal(&uri_owned, signal.as_ref())
+                            .await
                     },
                 )
                 .await

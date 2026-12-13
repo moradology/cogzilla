@@ -14,16 +14,31 @@ fn features_become_items() {
     let item = MosaicItem::from_feature(&f).unwrap();
     assert_eq!(item.id, "S2B_31TGJ_20241231_0_L2A");
     assert_eq!(item.bbox, Some([6.8, 44.1, 7.9, 45.1]));
-    assert_eq!(item.asset_href("visual").as_deref(), Some("https://example.test/TCI.tif"));
+    assert_eq!(
+        item.asset_href("visual").as_deref(),
+        Some("https://example.test/TCI.tif")
+    );
     assert_eq!(item.asset_href("missing"), None);
     // A relative href is relative to the item's own address, and to nothing without one.
     let mut relative = item.clone();
-    relative.assets.insert("visual".into(), serde_json::json!({ "href": "./data/TCI.tif" }));
+    relative.assets.insert(
+        "visual".into(),
+        serde_json::json!({ "href": "./data/TCI.tif" }),
+    );
     assert_eq!(relative.asset_href("visual"), None);
     relative.self_href = Some("https://example.test/c/items/i.json?x=1".into());
-    assert_eq!(relative.asset_href("visual").as_deref(), Some("https://example.test/c/items/data/TCI.tif"));
-    relative.assets.insert("visual".into(), serde_json::json!({ "href": "/data/TCI.tif" }));
-    assert_eq!(relative.asset_href("visual").as_deref(), Some("https://example.test/data/TCI.tif"));
+    assert_eq!(
+        relative.asset_href("visual").as_deref(),
+        Some("https://example.test/c/items/data/TCI.tif")
+    );
+    relative.assets.insert(
+        "visual".into(),
+        serde_json::json!({ "href": "/data/TCI.tif" }),
+    );
+    assert_eq!(
+        relative.asset_href("visual").as_deref(),
+        Some("https://example.test/data/TCI.tif")
+    );
     let back = item.to_json();
     assert_eq!(back["collection"], "sentinel-2-l2a");
     assert_eq!(back["assets"]["visual"]["type"], "image/tiff");
@@ -32,7 +47,10 @@ fn features_become_items() {
 #[test]
 fn three_dimensional_bbox_keeps_the_horizontal_extent() {
     let f = serde_json::json!({ "id": "a", "bbox": [1.0, 2.0, 0.0, 3.0, 4.0, 100.0] });
-    assert_eq!(MosaicItem::from_feature(&f).unwrap().bbox, Some([1.0, 2.0, 3.0, 4.0]));
+    assert_eq!(
+        MosaicItem::from_feature(&f).unwrap().bbox,
+        Some([1.0, 2.0, 3.0, 4.0])
+    );
     let f = serde_json::json!({ "id": "a", "bbox": [1.0, 2.0] });
     assert_eq!(MosaicItem::from_feature(&f).unwrap().bbox, None);
     assert!(MosaicItem::from_feature(&serde_json::json!({ "bbox": [] })).is_none());
@@ -48,7 +66,10 @@ fn item_cache_expires_and_stays_bounded() {
     assert!(cache.get("a").is_some());
     cache.put("c".into(), v.clone());
     assert_eq!(cache.len(), 2);
-    assert!(cache.get("a").is_some(), "hot entry must survive LRU eviction");
+    assert!(
+        cache.get("a").is_some(),
+        "hot entry must survive LRU eviction"
+    );
     assert!(cache.get("b").is_none(), "LRU entry must be evicted");
     assert!(cache.get("c").is_some());
     std::thread::sleep(Duration::from_millis(40));
@@ -57,8 +78,10 @@ fn item_cache_expires_and_stays_bounded() {
 
 #[test]
 fn keys_sort_like_jsonb() {
-    let mut keys: Vec<String> =
-        ["visual", "red", "aot-jp2", "nir", "blue", "aot"].iter().map(|s| s.to_string()).collect();
+    let mut keys: Vec<String> = ["visual", "red", "aot-jp2", "nir", "blue", "aot"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     jsonb_key_order(&mut keys);
     assert_eq!(keys, ["aot", "nir", "red", "blue", "visual", "aot-jp2"]);
 }
@@ -69,7 +92,15 @@ fn lean_lookup_is_on_for_the_lines_it_was_run_on() {
         assert!(lean_checked_version(version), "{version}");
     }
     // Not 0.8, not what comes after 0.10, and not a version that merely starts alike.
-    for version in ["0.8.6", "0.11.0", "0.90.1", "0.100.0", "1.0.0", "", "unreleased"] {
+    for version in [
+        "0.8.6",
+        "0.11.0",
+        "0.90.1",
+        "0.100.0",
+        "1.0.0",
+        "",
+        "unreleased",
+    ] {
         assert!(!lean_checked_version(version), "{version}");
     }
 }
@@ -77,7 +108,10 @@ fn lean_lookup_is_on_for_the_lines_it_was_run_on() {
 #[test]
 fn default_limits_match_titiler_pgstac() {
     let l = SearchLimits::default();
-    assert_eq!((l.scan_limit, l.items_limit, l.time_limit_secs), (10_000, 100, 5));
+    assert_eq!(
+        (l.scan_limit, l.items_limit, l.time_limit_secs),
+        (10_000, 100, 5)
+    );
     assert!(l.exitwhenfull && l.skipcovered);
 }
 
@@ -92,8 +126,12 @@ fn ttl_cache_clear_and_len() {
     let pg = PgStac::new(cfg).unwrap();
     let snap_a = pg.cache_snapshot().unwrap();
     assert_eq!(snap_a.collections.len(), 0);
-    snap_a.collections.put("k1".into(), Arc::new(serde_json::json!(1)));
-    snap_a.collections.put("k2".into(), Arc::new(serde_json::json!(2)));
+    snap_a
+        .collections
+        .put("k1".into(), Arc::new(serde_json::json!(1)));
+    snap_a
+        .collections
+        .put("k2".into(), Arc::new(serde_json::json!(2)));
     assert_eq!(pg.stats().cache_collections, 2);
     pg.clear_caches();
     assert_eq!(pg.stats().cache_collections, 0);
@@ -113,16 +151,20 @@ fn ttl_cache_lru_preserves_hot_working_set_above_capacity() {
     assert_eq!(cache.len(), 512);
     assert_eq!(cache.get("tile-0"), Some(0));
     assert_eq!(cache.get("tile-1"), None);
-    let survived = (2..512).filter(|i| cache.get(&format!("tile-{i}")).is_some()).count();
-    assert_eq!(survived, 510, "all 510 other live entries must remain cached");
+    let survived = (2..512)
+        .filter(|i| cache.get(&format!("tile-{i}")).is_some())
+        .count();
+    assert_eq!(
+        survived, 510,
+        "all 510 other live entries must remain cached"
+    );
 }
 
 #[tokio::test]
 async fn ttl_cache_singleflight_coalesces_concurrent_misses_and_handles_leader_cancel() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let cache =
-        Arc::new(TtlCache::<String, usize, ()>::new(Duration::from_secs(60), 64).unwrap());
+    let cache = Arc::new(TtlCache::<String, usize, ()>::new(Duration::from_secs(60), 64).unwrap());
     let loads = Arc::new(AtomicUsize::new(0));
 
     // 1. 64 concurrent misses on the same key must execute only 1 loader call.
@@ -146,7 +188,11 @@ async fn ttl_cache_singleflight_coalesces_concurrent_misses_and_handles_leader_c
     for h in handles {
         assert_eq!(h.await.unwrap(), 42);
     }
-    assert_eq!(loads.load(Ordering::SeqCst), 1, "64 concurrent misses must coalesce into 1 load");
+    assert_eq!(
+        loads.load(Ordering::SeqCst),
+        1,
+        "64 concurrent misses must coalesce into 1 load"
+    );
 
     // 2. Cancelling the leader mid-flight must wake the follower so it promotes and succeeds.
     let started = Arc::new(tokio::sync::Notify::new());
@@ -204,7 +250,11 @@ async fn ttl_cache_singleflight_shares_errors_and_none_without_caching() {
     for h in err_handles {
         assert_eq!(h.await.unwrap(), Err("db timeout".to_string()));
     }
-    assert_eq!(err_loads.load(Ordering::SeqCst), 1, "16 concurrent failures must share 1 load");
+    assert_eq!(
+        err_loads.load(Ordering::SeqCst),
+        1,
+        "16 concurrent failures must share 1 load"
+    );
     assert_eq!(err_cache.len(), 0, "errors must not be cached");
 
     // 2. Concurrent callers on a None miss in get_or_try_init_opt share None without caching.
@@ -230,7 +280,11 @@ async fn ttl_cache_singleflight_shares_errors_and_none_without_caching() {
     for h in opt_handles {
         assert_eq!(h.await.unwrap(), Ok(None));
     }
-    assert_eq!(opt_loads.load(Ordering::SeqCst), 1, "16 concurrent None misses must share 1 load");
+    assert_eq!(
+        opt_loads.load(Ordering::SeqCst),
+        1,
+        "16 concurrent None misses must share 1 load"
+    );
     assert_eq!(opt_cache.len(), 0, "None misses must not be cached");
 
     // A subsequent request after the flight finishes must execute a fresh load.
@@ -281,8 +335,10 @@ fn remote_pgstac_item_rejects_local_file_asset_href() {
 #[test]
 fn ttl_cache_from_config_honors_ttl_capacity_and_disable() {
     let lookup = |pairs: &[(&str, &str)]| {
-        let map: std::collections::HashMap<String, String> =
-            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         move |k: &str| map.get(k).cloned()
     };
 
@@ -321,7 +377,9 @@ fn ttl_cache_from_config_honors_ttl_capacity_and_disable() {
 
     // PgStac::new wires cache settings from PgStacConfig directly.
     let pg_enabled = PgStac::new(cfg).unwrap();
-    let enabled_caches = pg_enabled.cache_snapshot().expect("caches should be enabled");
+    let enabled_caches = pg_enabled
+        .cache_snapshot()
+        .expect("caches should be enabled");
     assert_eq!(enabled_caches.items.ttl, Duration::from_secs(12));
     assert_eq!(enabled_caches.items.max_entries, 3);
 
@@ -358,7 +416,10 @@ fn pgstac_error_kind_classifies_every_variant() {
 fn classify_sql_state_maps_postgres_codes() {
     use tokio_postgres::error::SqlState;
 
-    assert_eq!(classify_sql_state(&SqlState::QUERY_CANCELED), ErrorKind::Timeout);
+    assert_eq!(
+        classify_sql_state(&SqlState::QUERY_CANCELED),
+        ErrorKind::Timeout
+    );
     assert_eq!(
         classify_sql_state(&SqlState::INSUFFICIENT_PRIVILEGE),
         ErrorKind::Forbidden
@@ -438,7 +499,10 @@ fn is_remote_uri_accepts_remote_schemes_case_insensitively_and_rejects_local_or_
         "/vsizip//tmp/archive.zip/a.tif",
         "/vsimem/a.tif",
     ] {
-        assert!(!is_remote_uri(non_remote), "expected non-remote: {non_remote:?}");
+        assert!(
+            !is_remote_uri(non_remote),
+            "expected non-remote: {non_remote:?}"
+        );
     }
 }
 
@@ -450,28 +514,61 @@ fn mosaic_item_asset_href_and_remote_policy_edge_cases() {
         collection: None,
         bbox: None,
         assets: BTreeMap::from([
-            ("https".into(), serde_json::json!({ "href": "https://cdn.test/a.tif" })),
-            ("vsi".into(), serde_json::json!({ "href": "/vsis3/b/k.tif" })),
-            ("file".into(), serde_json::json!({ "href": "file:///data/a.tif" })),
-            ("root_local".into(), serde_json::json!({ "href": "/data/a.tif" })),
-            ("rel_dot".into(), serde_json::json!({ "href": "./sub/a.tif" })),
-            ("rel_plain".into(), serde_json::json!({ "href": "sub/a.tif" })),
-            ("no_href".into(), serde_json::json!({ "type": "image/tiff" })),
+            (
+                "https".into(),
+                serde_json::json!({ "href": "https://cdn.test/a.tif" }),
+            ),
+            (
+                "vsi".into(),
+                serde_json::json!({ "href": "/vsis3/b/k.tif" }),
+            ),
+            (
+                "file".into(),
+                serde_json::json!({ "href": "file:///data/a.tif" }),
+            ),
+            (
+                "root_local".into(),
+                serde_json::json!({ "href": "/data/a.tif" }),
+            ),
+            (
+                "rel_dot".into(),
+                serde_json::json!({ "href": "./sub/a.tif" }),
+            ),
+            (
+                "rel_plain".into(),
+                serde_json::json!({ "href": "sub/a.tif" }),
+            ),
+            (
+                "no_href".into(),
+                serde_json::json!({ "type": "image/tiff" }),
+            ),
             ("non_str_href".into(), serde_json::json!({ "href": 123 })),
         ]),
         self_href: None,
     };
-    assert_eq!(item.asset_href("https").as_deref(), Some("https://cdn.test/a.tif"));
+    assert_eq!(
+        item.asset_href("https").as_deref(),
+        Some("https://cdn.test/a.tif")
+    );
     assert_eq!(item.asset_href("vsi").as_deref(), Some("/vsis3/b/k.tif"));
-    assert_eq!(item.asset_href("file").as_deref(), Some("file:///data/a.tif"));
-    assert_eq!(item.asset_href("root_local").as_deref(), Some("/data/a.tif"));
+    assert_eq!(
+        item.asset_href("file").as_deref(),
+        Some("file:///data/a.tif")
+    );
+    assert_eq!(
+        item.asset_href("root_local").as_deref(),
+        Some("/data/a.tif")
+    );
     assert_eq!(item.asset_href("rel_dot"), None);
     assert_eq!(item.asset_href("rel_plain"), None);
     assert_eq!(item.asset_href("no_href"), None);
     assert_eq!(item.asset_href("non_str_href"), None);
     // No self_href => local policy allows local paths.
     assert!(item.check_asset_href_remote_policy("/data/a.tif").is_ok());
-    assert!(item.check_asset_href_remote_policy("file:///data/a.tif").is_ok());
+    assert!(
+        item.check_asset_href_remote_policy("file:///data/a.tif")
+            .is_ok()
+    );
 
     // With remote self_href carrying query + fragment: stripped before resolving relative paths.
     item.self_href = Some("https://stac.test/col/items/item-1.json?token=abc#frag".into());
@@ -518,14 +615,25 @@ fn mosaic_item_asset_href_and_remote_policy_edge_cases() {
         "/vsicurl/https://cdn.test/a.tif",
         "/vsis3/bucket/a.tif",
     ] {
-        assert!(item.check_asset_href_remote_policy(allowed).is_ok(), "{allowed}");
+        assert!(
+            item.check_asset_href_remote_policy(allowed).is_ok(),
+            "{allowed}"
+        );
     }
 
     // Local self_href (file://) does NOT trigger remote policy rejection.
     let mut local_self = item;
     local_self.self_href = Some("file:///catalog/items/item-1.json".into());
-    assert!(local_self.check_asset_href_remote_policy("file:///data/a.tif").is_ok());
-    assert!(local_self.check_asset_href_remote_policy("/data/a.tif").is_ok());
+    assert!(
+        local_self
+            .check_asset_href_remote_policy("file:///data/a.tif")
+            .is_ok()
+    );
+    assert!(
+        local_self
+            .check_asset_href_remote_policy("/data/a.tif")
+            .is_ok()
+    );
 }
 
 #[test]
@@ -562,7 +670,10 @@ fn mosaic_item_from_feature_links_bbox_and_to_json_edge_cases() {
         ]
     }))
     .unwrap();
-    assert_eq!(with_self.self_href.as_deref(), Some("s3://bucket/items/abs.json"));
+    assert_eq!(
+        with_self.self_href.as_deref(),
+        Some("s3://bucket/items/abs.json")
+    );
 }
 
 #[test]
@@ -575,23 +686,43 @@ fn sample_grid_for_image_and_jsonb_key_order_edge_cases() {
     // Oversampling factor thresholds: 5x (<=819), 3x (<=1365), 1x (<=4096), None (>4096).
     assert_eq!(
         SampleGrid::for_image(1, 1, false),
-        Some(SampleGrid { cols: 5, rows: 5, mercator_rows: false })
+        Some(SampleGrid {
+            cols: 5,
+            rows: 5,
+            mercator_rows: false
+        })
     );
     assert_eq!(
         SampleGrid::for_image(819, 100, true),
-        Some(SampleGrid { cols: 4095, rows: 500, mercator_rows: true })
+        Some(SampleGrid {
+            cols: 4095,
+            rows: 500,
+            mercator_rows: true
+        })
     );
     assert_eq!(
         SampleGrid::for_image(820, 100, true),
-        Some(SampleGrid { cols: 2460, rows: 300, mercator_rows: true })
+        Some(SampleGrid {
+            cols: 2460,
+            rows: 300,
+            mercator_rows: true
+        })
     );
     assert_eq!(
         SampleGrid::for_image(1365, 200, false),
-        Some(SampleGrid { cols: 4095, rows: 600, mercator_rows: false })
+        Some(SampleGrid {
+            cols: 4095,
+            rows: 600,
+            mercator_rows: false
+        })
     );
     assert_eq!(
         SampleGrid::for_image(1366, 200, false),
-        Some(SampleGrid { cols: 1366, rows: 200, mercator_rows: false })
+        Some(SampleGrid {
+            cols: 1366,
+            rows: 200,
+            mercator_rows: false
+        })
     );
     assert_eq!(
         SampleGrid::for_image(SampleGrid::MAX_SIDE, SampleGrid::MAX_SIDE, true),
@@ -663,7 +794,10 @@ fn search_types_stats_debug_and_server_message() {
     assert_eq!(PgStacError::Config("x".into()).server_message(), None);
     assert_eq!(PgStacError::Unavailable("x".into()).server_message(), None);
     assert_eq!(PgStacError::Shape("x".into()).server_message(), None);
-    assert_eq!(PgStacError::ForbiddenLocalAsset("x".into()).server_message(), None);
+    assert_eq!(
+        PgStacError::ForbiddenLocalAsset("x".into()).server_message(),
+        None
+    );
     let parse_err = "port=bad".parse::<tokio_postgres::Config>().unwrap_err();
     assert_eq!(PgStacError::Db(parse_err).server_message(), None);
 }
@@ -710,16 +844,24 @@ async fn issue_1704_ttl_cache_epoch_gates_singleflight_and_direct_fills_across_c
     // Post-clear loader B must NOT coalesce onto A and must publish B into snap_b.
     let b_res = snap_b
         .collections
-        .get_or_try_init("k".into(), || async { Ok(Arc::new(serde_json::json!("B"))) })
+        .get_or_try_init("k".into(), || async {
+            Ok(Arc::new(serde_json::json!("B")))
+        })
         .await
         .unwrap();
     assert_eq!(*b_res, serde_json::json!("B"));
-    assert_eq!(snap_b.collections.get("k").as_deref(), Some(&serde_json::json!("B")));
+    assert_eq!(
+        snap_b.collections.get("k").as_deref(),
+        Some(&serde_json::json!("B"))
+    );
 
     // Release pre-clear loader A last: A completes for its own caller, but cannot overwrite B.
     release_a.notify_one();
     assert_eq!(*task_a.await.unwrap(), serde_json::json!("A"));
-    assert_eq!(snap_b.collections.get("k").as_deref(), Some(&serde_json::json!("B")));
+    assert_eq!(
+        snap_b.collections.get("k").as_deref(),
+        Some(&serde_json::json!("B"))
+    );
 
     // 2. Direct fill path: hold snapshot A, clear_caches(), publish through A, verify fresh
     //    snapshot B does not observe A's write.
@@ -972,16 +1114,64 @@ fn issue_1704_w2_compiled_item_cache_keys_include_where_clause_and_orderby() {
     items.put(geom_desc.clone(), make_rows(&["new", "old"]));
     items.put(geom_asc.clone(), make_rows(&["old", "new"]));
     items.put(geom_where.clone(), make_rows(&["col-b-1"]));
-    assert_eq!(items.get(&geom_desc).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["new", "old"]);
-    assert_eq!(items.get(&geom_asc).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["old", "new"]);
-    assert_eq!(items.get(&geom_where).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["col-b-1"]);
+    assert_eq!(
+        items
+            .get(&geom_desc)
+            .unwrap()
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["new", "old"]
+    );
+    assert_eq!(
+        items
+            .get(&geom_asc)
+            .unwrap()
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["old", "new"]
+    );
+    assert_eq!(
+        items
+            .get(&geom_where)
+            .unwrap()
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["col-b-1"]
+    );
 
     items.put(pix_desc.clone(), make_rows(&["p-new", "p-old"]));
     items.put(pix_asc.clone(), make_rows(&["p-old", "p-new"]));
     items.put(pix_where.clone(), make_rows(&["p-col-b-1"]));
-    assert_eq!(items.get(&pix_desc).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["p-new", "p-old"]);
-    assert_eq!(items.get(&pix_asc).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["p-old", "p-new"]);
-    assert_eq!(items.get(&pix_where).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["p-col-b-1"]);
+    assert_eq!(
+        items
+            .get(&pix_desc)
+            .unwrap()
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p-new", "p-old"]
+    );
+    assert_eq!(
+        items
+            .get(&pix_asc)
+            .unwrap()
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p-old", "p-new"]
+    );
+    assert_eq!(
+        items
+            .get(&pix_where)
+            .unwrap()
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["p-col-b-1"]
+    );
 }
 
 #[tokio::test]
@@ -1010,11 +1200,24 @@ async fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_
         SqlState::TOO_MANY_CONNECTIONS,
         SqlState::CONNECTION_FAILURE,
     ] {
-        assert!(!lean_version_sql_state_is_permanent(&transient), "{transient:?}");
-        assert!(!pg.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&transient))).await);
-        assert_eq!(pg.lean_checked.get(), None, "{transient:?} must not latch lean_checked");
+        assert!(
+            !lean_version_sql_state_is_permanent(&transient),
+            "{transient:?}"
+        );
+        assert!(
+            !pg.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&transient)))
+                .await
+        );
+        assert_eq!(
+            pg.lean_checked.get(),
+            None,
+            "{transient:?} must not latch lean_checked"
+        );
     }
-    assert!(!pg.apply_lean_version_probe(Err(LeanProbeFailure::Transient)).await);
+    assert!(
+        !pg.apply_lean_version_probe(Err(LeanProbeFailure::Transient))
+            .await
+    );
     assert_eq!(pg.lean_checked.get(), None);
 
     // Once the transient failure clears, a valid pgSTAC version enables and latches lean path.
@@ -1031,9 +1234,16 @@ async fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_
         SqlState::UNDEFINED_OBJECT,
         SqlState::INVALID_SCHEMA_NAME,
     ] {
-        assert!(lean_version_sql_state_is_permanent(&permanent), "{permanent:?}");
+        assert!(
+            lean_version_sql_state_is_permanent(&permanent),
+            "{permanent:?}"
+        );
         let pg_perm = new_pg();
-        assert!(!pg_perm.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&permanent))).await);
+        assert!(
+            !pg_perm
+                .apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&permanent)))
+                .await
+        );
         assert_eq!(
             pg_perm.lean_checked.get(),
             Some(&false),
@@ -1045,7 +1255,11 @@ async fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_
 
     // Shape error also latches false.
     let pg_shape = new_pg();
-    assert!(!pg_shape.apply_lean_version_probe(Err(LeanProbeFailure::Shape)).await);
+    assert!(
+        !pg_shape
+            .apply_lean_version_probe(Err(LeanProbeFailure::Shape))
+            .await
+    );
     assert_eq!(pg_shape.lean_checked.get(), Some(&false));
 }
 
@@ -1061,65 +1275,92 @@ fn issue_1704_asset_href_resolves_host_only_nested_root_object_store_and_local_b
 
     // 1. Host-only HTTP(S) URL: must NOT corrupt into "https://tile.tif".
     assert_eq!(
-        make(Some("https://catalog.example"), "tile.tif").asset_href("a").as_deref(),
+        make(Some("https://catalog.example"), "tile.tif")
+            .asset_href("a")
+            .as_deref(),
         Some("https://catalog.example/tile.tif")
     );
     assert_eq!(
-        make(Some("https://catalog.example"), "./sub/tile.tif").asset_href("a").as_deref(),
+        make(Some("https://catalog.example"), "./sub/tile.tif")
+            .asset_href("a")
+            .as_deref(),
         Some("https://catalog.example/sub/tile.tif")
     );
     assert_eq!(
-        make(Some("https://catalog.example/"), "tile.tif").asset_href("a").as_deref(),
+        make(Some("https://catalog.example/"), "tile.tif")
+            .asset_href("a")
+            .as_deref(),
         Some("https://catalog.example/tile.tif")
     );
 
     // 2. Nested HTTP(S) URL with ../ and query/fragment preservation.
     assert_eq!(
-        make(Some("https://catalog.example/a/b/item.json?sig=old"), "../c/tile.tif?v=2#f")
-            .asset_href("a")
-            .as_deref(),
+        make(
+            Some("https://catalog.example/a/b/item.json?sig=old"),
+            "../c/tile.tif?v=2#f"
+        )
+        .asset_href("a")
+        .as_deref(),
         Some("https://catalog.example/a/c/tile.tif?v=2#f")
     );
     assert_eq!(
-        make(Some("https://catalog.example/a/item.json"), "../../../../tile.tif")
-            .asset_href("a")
-            .as_deref(),
+        make(
+            Some("https://catalog.example/a/item.json"),
+            "../../../../tile.tif"
+        )
+        .asset_href("a")
+        .as_deref(),
         Some("https://catalog.example/tile.tif")
     );
 
     // 3. Root-relative href against HTTP(S) base.
     assert_eq!(
-        make(Some("https://catalog.example/a/b/item.json"), "/x/y/../z.tif")
-            .asset_href("a")
-            .as_deref(),
+        make(
+            Some("https://catalog.example/a/b/item.json"),
+            "/x/y/../z.tif"
+        )
+        .asset_href("a")
+        .as_deref(),
         Some("https://catalog.example/x/z.tif")
     );
 
     // 4. Object-store URIs (s3://, gs://, az://): nested, bucket-only, ../, and root-relative.
     assert_eq!(
-        make(Some("s3://bucket/dir/sub/item.json"), "../tile.tif").asset_href("a").as_deref(),
+        make(Some("s3://bucket/dir/sub/item.json"), "../tile.tif")
+            .asset_href("a")
+            .as_deref(),
         Some("s3://bucket/dir/tile.tif")
     );
     assert_eq!(
-        make(Some("s3://bucket"), "tile.tif").asset_href("a").as_deref(),
+        make(Some("s3://bucket"), "tile.tif")
+            .asset_href("a")
+            .as_deref(),
         Some("s3://bucket/tile.tif")
     );
     assert_eq!(
-        make(Some("gs://bucket/prefix/item.json"), "/top/tile.tif").asset_href("a").as_deref(),
+        make(Some("gs://bucket/prefix/item.json"), "/top/tile.tif")
+            .asset_href("a")
+            .as_deref(),
         Some("gs://bucket/top/tile.tif")
     );
     assert_eq!(
-        make(Some("az://container/a/b/item.json"), "../../c.tif").asset_href("a").as_deref(),
+        make(Some("az://container/a/b/item.json"), "../../c.tif")
+            .asset_href("a")
+            .as_deref(),
         Some("az://container/c.tif")
     );
 
     // 5. Local filesystem base (both plain absolute path and file:// URI).
     assert_eq!(
-        make(Some("/mnt/stac/col/item.json"), "../data/tile.tif").asset_href("a").as_deref(),
+        make(Some("/mnt/stac/col/item.json"), "../data/tile.tif")
+            .asset_href("a")
+            .as_deref(),
         Some("/mnt/stac/data/tile.tif")
     );
     assert_eq!(
-        make(Some("/mnt/stac/col/item.json"), "/abs/tile.tif").asset_href("a").as_deref(),
+        make(Some("/mnt/stac/col/item.json"), "/abs/tile.tif")
+            .asset_href("a")
+            .as_deref(),
         Some("/abs/tile.tif")
     );
     assert_eq!(
@@ -1211,7 +1452,10 @@ fn issue_1704_w2_malformed_remote_self_link_fails_closed_and_mixed_case_enforces
         }))
         .unwrap();
         let resolved_root = item.asset_href("root_rel").unwrap();
-        assert!(resolved_root.ends_with("://example.com/tiles/1.tif"), "{resolved_root}");
+        assert!(
+            resolved_root.ends_with("://example.com/tiles/1.tif"),
+            "{resolved_root}"
+        );
         assert!(item.check_asset_href_remote_policy(&resolved_root).is_ok());
 
         let resolved_rel = item.asset_href("rel").unwrap();
@@ -1262,7 +1506,9 @@ fn issue_1704_w2_uri_resolution_preserves_empty_segments_and_query_only_refs() {
         Some("s3://bucket/a//b/qa//mask.tif")
     );
     assert_eq!(
-        make("/mnt/stac/a/item.json", "qa//mask.tif").asset_href("a").as_deref(),
+        make("/mnt/stac/a/item.json", "qa//mask.tif")
+            .asset_href("a")
+            .as_deref(),
         Some("/mnt/stac/a/qa//mask.tif")
     );
 
@@ -1275,17 +1521,24 @@ fn issue_1704_w2_uri_resolution_preserves_empty_segments_and_query_only_refs() {
         Some("https://catalog.example/a/b/item.json?token=1")
     );
     assert_eq!(
-        make("https://catalog.example/a/b/item.json?old=0#oldfrag", "?token=1")
-            .asset_href("a")
-            .as_deref(),
+        make(
+            "https://catalog.example/a/b/item.json?old=0#oldfrag",
+            "?token=1"
+        )
+        .asset_href("a")
+        .as_deref(),
         Some("https://catalog.example/a/b/item.json?token=1")
     );
     assert_eq!(
-        make("s3://bucket/dir/item.json", "?token=1").asset_href("a").as_deref(),
+        make("s3://bucket/dir/item.json", "?token=1")
+            .asset_href("a")
+            .as_deref(),
         Some("s3://bucket/dir/item.json?token=1")
     );
     assert_eq!(
-        make("/mnt/stac/col/item.json", "?token=1").asset_href("a").as_deref(),
+        make("/mnt/stac/col/item.json", "?token=1")
+            .asset_href("a")
+            .as_deref(),
         Some("/mnt/stac/col/item.json?token=1")
     );
     // Fragment-only reference preserves base path and base query.
@@ -1357,7 +1610,10 @@ async fn ttl_cache_clear_detaches_inflight_and_blocks_stale_v1_publish_1663() {
     // Release v1 last: both v1 and its pre-clear waiter receive v1 without hanging,
     // and the post-clear CacheSet value remains v2.
     v1_release.notify_one();
-    assert_eq!(h_v1.await.unwrap().as_deref(), Some(&serde_json::json!("v1")));
+    assert_eq!(
+        h_v1.await.unwrap().as_deref(),
+        Some(&serde_json::json!("v1"))
+    );
     assert_eq!(
         tokio::time::timeout(Duration::from_millis(200), h_wait)
             .await
@@ -1366,7 +1622,10 @@ async fn ttl_cache_clear_detaches_inflight_and_blocks_stale_v1_publish_1663() {
             .as_deref(),
         Some(&serde_json::json!("v1"))
     );
-    assert_eq!(snap_v2.collections.get("k").as_deref(), Some(&serde_json::json!("v2")));
+    assert_eq!(
+        snap_v2.collections.get("k").as_deref(),
+        Some(&serde_json::json!("v2"))
+    );
 }
 
 #[tokio::test]

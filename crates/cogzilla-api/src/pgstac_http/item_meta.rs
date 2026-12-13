@@ -2,8 +2,8 @@
 
 use serde_json::{Value, json};
 
-use cogzilla_pgstac::jsonb_key_order;
 use super::search_meta::{merge_asset_pipe_options, py_str, py_truthy, quote_plus, value_as_list};
+use cogzilla_pgstac::jsonb_key_order;
 
 /// The asset media types rio-tiler reads by default. An asset with no type is taken too.
 pub const READABLE_ASSET_TYPES: [&str; 12] = [
@@ -46,7 +46,11 @@ pub fn urlencode_doseq(obj: &serde_json::Map<String, Value>) -> String {
     for k in keys {
         match &obj[&k] {
             Value::Array(items) => {
-                out.extend(items.iter().map(|i| format!("{}={}", quote_plus(&k), quote_plus(&py_str(i)))));
+                out.extend(
+                    items
+                        .iter()
+                        .map(|i| format!("{}={}", quote_plus(&k), quote_plus(&py_str(i)))),
+                );
             }
             other => out.push(format!("{}={}", quote_plus(&k), quote_plus(&py_str(other)))),
         }
@@ -64,7 +68,10 @@ pub struct ItemRender {
 
 /// The renders in an item's properties, in jsonb key order.
 pub fn item_renders(item: &Value) -> Vec<ItemRender> {
-    let Some(renders) = item.pointer("/properties/renders").and_then(Value::as_object) else {
+    let Some(renders) = item
+        .pointer("/properties/renders")
+        .and_then(Value::as_object)
+    else {
         return Vec::new();
     };
     let mut names: Vec<String> = renders.keys().cloned().collect();
@@ -83,7 +90,11 @@ pub fn item_renders(item: &Value) -> Vec<ItemRender> {
             let merged = merge_asset_pipe_options(&assets, |key| params.remove(key));
             params.insert("assets".into(), merged);
         }
-        out.push(ItemRender { name, params, valid: !assets.is_empty() });
+        out.push(ItemRender {
+            name,
+            params,
+            valid: !assets.is_empty(),
+        });
     }
     out
 }
@@ -128,7 +139,9 @@ pub fn proj_crs_string(obj: &Value) -> Option<String> {
     if let Some(code) = obj.get("proj:code").and_then(Value::as_str) {
         return Some(code.to_string());
     }
-    obj.get("proj:epsg").and_then(Value::as_i64).map(|e| format!("EPSG:{e}"))
+    obj.get("proj:epsg")
+        .and_then(Value::as_i64)
+        .map(|e| format!("EPSG:{e}"))
 }
 
 pub fn proj_grid_of(obj: &Value) -> Option<ProjGrid> {
@@ -138,15 +151,23 @@ pub fn proj_grid_of(obj: &Value) -> Option<ProjGrid> {
         .iter()
         .map(Value::as_f64)
         .collect::<Option<_>>()?;
-    let shape: Vec<f64> =
-        obj.get("proj:shape")?.as_array()?.iter().map(Value::as_f64).collect::<Option<_>>()?;
+    let shape: Vec<f64> = obj
+        .get("proj:shape")?
+        .as_array()?
+        .iter()
+        .map(Value::as_f64)
+        .collect::<Option<_>>()?;
     if t.len() < 6 || shape.len() != 2 || t[0] == 0.0 || t[4] == 0.0 {
         return None;
     }
     let (height, width) = (shape[0], shape[1]);
     let (x0, y0) = (t[2], t[5]);
     let (x1, y1) = (x0 + t[0] * width, y0 + t[4] * height);
-    Some(ProjGrid { bounds: [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)], width, height })
+    Some(ProjGrid {
+        bounds: [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)],
+        width,
+        height,
+    })
 }
 
 /// The grid rio-tiler gives an item: the union of its assets' grids at the finest asset's resolution.
@@ -166,7 +187,9 @@ pub fn item_proj_grid(item: &Value, readable: &[String]) -> Option<ProjGrid> {
     }
     if !grids.is_empty() && crs_strings.iter().all(|c| c == &crs_strings[0]) {
         let fold = |i: usize, f: fn(f64, f64) -> f64, init: f64| {
-            grids.iter().fold(init, |acc, (g, _, _)| f(acc, g.bounds[i]))
+            grids
+                .iter()
+                .fold(init, |acc, (g, _, _)| f(acc, g.bounds[i]))
         };
         let bounds = [
             fold(0, f64::min, f64::INFINITY),
@@ -175,11 +198,17 @@ pub fn item_proj_grid(item: &Value, readable: &[String]) -> Option<ProjGrid> {
             fold(3, f64::max, f64::NEG_INFINITY),
         ];
         let (_, xres, yres) = grids.iter().copied().min_by(|a, b| {
-            (a.1.abs(), a.2.abs()).partial_cmp(&(b.1.abs(), b.2.abs())).unwrap_or(std::cmp::Ordering::Equal)
+            (a.1.abs(), a.2.abs())
+                .partial_cmp(&(b.1.abs(), b.2.abs()))
+                .unwrap_or(std::cmp::Ordering::Equal)
         })?;
         let height = ((bounds[3] - bounds[1]) / yres).floor().abs();
         let width = ((bounds[2] - bounds[0]) / xres).floor().abs();
-        return Some(ProjGrid { bounds, width, height });
+        return Some(ProjGrid {
+            bounds,
+            width,
+            height,
+        });
     }
     item_crs.as_ref()?;
     proj_grid_of(props)
@@ -199,83 +228,343 @@ pub fn edge_points(b: [f64; 4]) -> Vec<(f64, f64)> {
 /// The pgSTAC routes: path, method and summary.
 pub const OPENAPI_ROUTES: [(&str, &str, &str); 65] = [
     ("/searches/list", "get", "List registered pgSTAC searches"),
-    ("/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}", "get", "Render pgSTAC search mosaic tile, format from the pixels"),
-    ("/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}", "get", "Image of a pgSTAC search mosaic over a bounding box, at a size"),
-    ("/searches/{search_id}/feature", "post", "Image of a pgSTAC search mosaic clipped to a GeoJSON feature, format from the pixels"),
-    ("/searches/{search_id}/feature/{width}x{height}.{format}", "post", "Image of a pgSTAC search mosaic clipped to a GeoJSON feature, at a size"),
-    ("/collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}", "get", "Render pgSTAC collection mosaic tile, format from the pixels"),
-    ("/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}", "get", "Image of a pgSTAC collection mosaic over a bounding box, at a size"),
-    ("/collections/{collection_id}/feature", "post", "Image of a pgSTAC collection mosaic clipped to a GeoJSON feature, format from the pixels"),
-    ("/collections/{collection_id}/feature/{width}x{height}.{format}", "post", "Image of a pgSTAC collection mosaic clipped to a GeoJSON feature, at a size"),
-    ("/collections/{collection_id}/items/{item_id}/statistics", "post", "pgSTAC item statistics under GeoJSON features"),
-    ("/collections/{collection_id}/items/{item_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}", "get", "Render pgSTAC item tile, format from the pixels"),
-    ("/collections/{collection_id}/items/{item_id}/preview", "get", "pgSTAC item preview, format from the pixels"),
-    ("/collections/{collection_id}/items/{item_id}/preview/{width}x{height}.{format}", "get", "pgSTAC item preview, at a size"),
-    ("/collections/{collection_id}/items/{item_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}", "get", "pgSTAC item image for a bounding box, at a size"),
-    ("/collections/{collection_id}/items/{item_id}/feature", "post", "pgSTAC item image for a GeoJSON feature, format from the pixels"),
-    ("/collections/{collection_id}/items/{item_id}/feature/{width}x{height}.{format}", "post", "pgSTAC item image for a GeoJSON feature, at a size"),
-    ("/searches/{search_id}/statistics", "post", "Statistics of a pgSTAC search mosaic under GeoJSON features"),
-    ("/collections/{collection_id}/statistics", "post", "Statistics of a pgSTAC collection mosaic under GeoJSON features"),
-    ("/collections/{collection_id}/items/{item_id}/renders/{render_id}", "get", "One of a pgSTAC item's renders"),
-    ("/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}.{format}", "get", "Image of a pgSTAC search mosaic over a bounding box"),
-    ("/searches/{search_id}/feature.{format}", "post", "Image of a pgSTAC search mosaic clipped to a GeoJSON feature"),
-    ("/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}.{format}", "get", "Image of a pgSTAC collection mosaic over a bounding box"),
-    ("/collections/{collection_id}/feature.{format}", "post", "Image of a pgSTAC collection mosaic clipped to a GeoJSON feature"),
-    ("/searches/{search_id}/point/{lon},{lat}", "get", "Values of the items under a point"),
-    ("/collections/{collection_id}/point/{lon},{lat}", "get", "Values of the items under a point"),
-    ("/searches/{search_id}/WMTSCapabilities.xml", "get", "pgSTAC search WMTS capabilities"),
-    ("/collections/{collection_id}/WMTSCapabilities.xml", "get", "pgSTAC collection WMTS capabilities"),
-    ("/collections/{collection_id}/items/{item_id}/WMTSCapabilities.xml", "get", "pgSTAC item WMTS capabilities"),
-    ("/collections/{collection_id}/items/{item_id}/assets", "get", "Assets of a pgSTAC item"),
-    ("/collections/{collection_id}/items/{item_id}/info", "get", "pgSTAC item asset metadata"),
-    ("/collections/{collection_id}/items/{item_id}/info.geojson", "get", "pgSTAC item asset metadata as GeoJSON"),
-    ("/collections/{collection_id}/items/{item_id}/statistics", "get", "pgSTAC item statistics"),
-    ("/collections/{collection_id}/items/{item_id}/asset_statistics", "get", "pgSTAC item per-asset statistics"),
-    ("/collections/{collection_id}/items/{item_id}/tiles", "get", "pgSTAC item tilesets"),
-    ("/collections/{collection_id}/items/{item_id}/tiles/{tileMatrixSetId}", "get", "pgSTAC item tileset description"),
-    ("/collections/{collection_id}/items/{item_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}", "get", "Render pgSTAC item tile"),
-    ("/collections/{collection_id}/items/{item_id}/{tileMatrixSetId}/tilejson.json", "get", "pgSTAC item TileJSON 3.0"),
-    ("/collections/{collection_id}/items/{item_id}/{tileMatrixSetId}/map.html", "get", "pgSTAC item map viewer"),
-    ("/collections/{collection_id}/items/{item_id}/point/{lon},{lat}", "get", "pgSTAC item values at a point"),
-    ("/collections/{collection_id}/items/{item_id}/preview.{format}", "get", "pgSTAC item preview"),
-    ("/collections/{collection_id}/items/{item_id}/bbox/{minx},{miny},{maxx},{maxy}.{format}", "get", "pgSTAC item image for a bounding box"),
-    ("/collections/{collection_id}/items/{item_id}/feature.{format}", "post", "pgSTAC item image for a GeoJSON feature"),
-    ("/collections/{collection_id}/items/{item_id}/renders", "get", "pgSTAC item renders"),
+    (
+        "/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}",
+        "get",
+        "Render pgSTAC search mosaic tile, format from the pixels",
+    ),
+    (
+        "/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}",
+        "get",
+        "Image of a pgSTAC search mosaic over a bounding box, at a size",
+    ),
+    (
+        "/searches/{search_id}/feature",
+        "post",
+        "Image of a pgSTAC search mosaic clipped to a GeoJSON feature, format from the pixels",
+    ),
+    (
+        "/searches/{search_id}/feature/{width}x{height}.{format}",
+        "post",
+        "Image of a pgSTAC search mosaic clipped to a GeoJSON feature, at a size",
+    ),
+    (
+        "/collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}",
+        "get",
+        "Render pgSTAC collection mosaic tile, format from the pixels",
+    ),
+    (
+        "/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}",
+        "get",
+        "Image of a pgSTAC collection mosaic over a bounding box, at a size",
+    ),
+    (
+        "/collections/{collection_id}/feature",
+        "post",
+        "Image of a pgSTAC collection mosaic clipped to a GeoJSON feature, format from the pixels",
+    ),
+    (
+        "/collections/{collection_id}/feature/{width}x{height}.{format}",
+        "post",
+        "Image of a pgSTAC collection mosaic clipped to a GeoJSON feature, at a size",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/statistics",
+        "post",
+        "pgSTAC item statistics under GeoJSON features",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}",
+        "get",
+        "Render pgSTAC item tile, format from the pixels",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/preview",
+        "get",
+        "pgSTAC item preview, format from the pixels",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/preview/{width}x{height}.{format}",
+        "get",
+        "pgSTAC item preview, at a size",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}",
+        "get",
+        "pgSTAC item image for a bounding box, at a size",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/feature",
+        "post",
+        "pgSTAC item image for a GeoJSON feature, format from the pixels",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/feature/{width}x{height}.{format}",
+        "post",
+        "pgSTAC item image for a GeoJSON feature, at a size",
+    ),
+    (
+        "/searches/{search_id}/statistics",
+        "post",
+        "Statistics of a pgSTAC search mosaic under GeoJSON features",
+    ),
+    (
+        "/collections/{collection_id}/statistics",
+        "post",
+        "Statistics of a pgSTAC collection mosaic under GeoJSON features",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/renders/{render_id}",
+        "get",
+        "One of a pgSTAC item's renders",
+    ),
+    (
+        "/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}.{format}",
+        "get",
+        "Image of a pgSTAC search mosaic over a bounding box",
+    ),
+    (
+        "/searches/{search_id}/feature.{format}",
+        "post",
+        "Image of a pgSTAC search mosaic clipped to a GeoJSON feature",
+    ),
+    (
+        "/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}.{format}",
+        "get",
+        "Image of a pgSTAC collection mosaic over a bounding box",
+    ),
+    (
+        "/collections/{collection_id}/feature.{format}",
+        "post",
+        "Image of a pgSTAC collection mosaic clipped to a GeoJSON feature",
+    ),
+    (
+        "/searches/{search_id}/point/{lon},{lat}",
+        "get",
+        "Values of the items under a point",
+    ),
+    (
+        "/collections/{collection_id}/point/{lon},{lat}",
+        "get",
+        "Values of the items under a point",
+    ),
+    (
+        "/searches/{search_id}/WMTSCapabilities.xml",
+        "get",
+        "pgSTAC search WMTS capabilities",
+    ),
+    (
+        "/collections/{collection_id}/WMTSCapabilities.xml",
+        "get",
+        "pgSTAC collection WMTS capabilities",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/WMTSCapabilities.xml",
+        "get",
+        "pgSTAC item WMTS capabilities",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/assets",
+        "get",
+        "Assets of a pgSTAC item",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/info",
+        "get",
+        "pgSTAC item asset metadata",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/info.geojson",
+        "get",
+        "pgSTAC item asset metadata as GeoJSON",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/statistics",
+        "get",
+        "pgSTAC item statistics",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/asset_statistics",
+        "get",
+        "pgSTAC item per-asset statistics",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/tiles",
+        "get",
+        "pgSTAC item tilesets",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/tiles/{tileMatrixSetId}",
+        "get",
+        "pgSTAC item tileset description",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}",
+        "get",
+        "Render pgSTAC item tile",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/{tileMatrixSetId}/tilejson.json",
+        "get",
+        "pgSTAC item TileJSON 3.0",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/{tileMatrixSetId}/map.html",
+        "get",
+        "pgSTAC item map viewer",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/point/{lon},{lat}",
+        "get",
+        "pgSTAC item values at a point",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/preview.{format}",
+        "get",
+        "pgSTAC item preview",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/bbox/{minx},{miny},{maxx},{maxy}.{format}",
+        "get",
+        "pgSTAC item image for a bounding box",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/feature.{format}",
+        "post",
+        "pgSTAC item image for a GeoJSON feature",
+    ),
+    (
+        "/collections/{collection_id}/items/{item_id}/renders",
+        "get",
+        "pgSTAC item renders",
+    ),
     ("/searches/register", "post", "Register a pgSTAC search"),
     ("/searches/", "get", "List registered pgSTAC searches"),
-    ("/searches/{search_id}/info", "get", "pgSTAC search metadata"),
-    ("/searches/{search_id}/{tileMatrixSetId}/tilejson.json", "get", "pgSTAC search TileJSON 3.0"),
-    ("/searches/{search_id}/{tileMatrixSetId}/map.html", "get", "pgSTAC search map viewer"),
-    ("/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}", "get", "Render pgSTAC search mosaic tile"),
-    ("/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets", "get", "Items covering a tile"),
-    ("/searches/{search_id}/tiles", "get", "pgSTAC search tilesets"),
-    ("/searches/{search_id}/tiles/{tileMatrixSetId}", "get", "pgSTAC search tileset description"),
-    ("/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}/assets", "get", "Items intersecting a bounding box"),
-    ("/searches/{search_id}/point/{lon},{lat}/assets", "get", "Items covering a point"),
-    ("/collections/{collection_id}/info", "get", "pgSTAC collection mosaic metadata"),
-    ("/collections/{collection_id}/{tileMatrixSetId}/tilejson.json", "get", "pgSTAC collection TileJSON 3.0"),
-    ("/collections/{collection_id}/{tileMatrixSetId}/map.html", "get", "pgSTAC collection map viewer"),
-    ("/collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}", "get", "Render pgSTAC collection mosaic tile"),
-    ("/collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets", "get", "Items covering a tile"),
-    ("/collections/{collection_id}/tiles", "get", "pgSTAC collection tilesets"),
-    ("/collections/{collection_id}/tiles/{tileMatrixSetId}", "get", "pgSTAC collection tileset description"),
-    ("/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}/assets", "get", "Items intersecting a bounding box"),
-    ("/collections/{collection_id}/point/{lon},{lat}/assets", "get", "Items covering a point"),
-    ("/searches/{search_id}/wms", "get", "pgSTAC search OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)"),
-    ("/collections/{collection_id}/wms", "get", "pgSTAC collection OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)"),
+    (
+        "/searches/{search_id}/info",
+        "get",
+        "pgSTAC search metadata",
+    ),
+    (
+        "/searches/{search_id}/{tileMatrixSetId}/tilejson.json",
+        "get",
+        "pgSTAC search TileJSON 3.0",
+    ),
+    (
+        "/searches/{search_id}/{tileMatrixSetId}/map.html",
+        "get",
+        "pgSTAC search map viewer",
+    ),
+    (
+        "/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}",
+        "get",
+        "Render pgSTAC search mosaic tile",
+    ),
+    (
+        "/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets",
+        "get",
+        "Items covering a tile",
+    ),
+    (
+        "/searches/{search_id}/tiles",
+        "get",
+        "pgSTAC search tilesets",
+    ),
+    (
+        "/searches/{search_id}/tiles/{tileMatrixSetId}",
+        "get",
+        "pgSTAC search tileset description",
+    ),
+    (
+        "/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}/assets",
+        "get",
+        "Items intersecting a bounding box",
+    ),
+    (
+        "/searches/{search_id}/point/{lon},{lat}/assets",
+        "get",
+        "Items covering a point",
+    ),
+    (
+        "/collections/{collection_id}/info",
+        "get",
+        "pgSTAC collection mosaic metadata",
+    ),
+    (
+        "/collections/{collection_id}/{tileMatrixSetId}/tilejson.json",
+        "get",
+        "pgSTAC collection TileJSON 3.0",
+    ),
+    (
+        "/collections/{collection_id}/{tileMatrixSetId}/map.html",
+        "get",
+        "pgSTAC collection map viewer",
+    ),
+    (
+        "/collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}",
+        "get",
+        "Render pgSTAC collection mosaic tile",
+    ),
+    (
+        "/collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets",
+        "get",
+        "Items covering a tile",
+    ),
+    (
+        "/collections/{collection_id}/tiles",
+        "get",
+        "pgSTAC collection tilesets",
+    ),
+    (
+        "/collections/{collection_id}/tiles/{tileMatrixSetId}",
+        "get",
+        "pgSTAC collection tileset description",
+    ),
+    (
+        "/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}/assets",
+        "get",
+        "Items intersecting a bounding box",
+    ),
+    (
+        "/collections/{collection_id}/point/{lon},{lat}/assets",
+        "get",
+        "Items covering a point",
+    ),
+    (
+        "/searches/{search_id}/wms",
+        "get",
+        "pgSTAC search OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)",
+    ),
+    (
+        "/collections/{collection_id}/wms",
+        "get",
+        "pgSTAC collection OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)",
+    ),
 ];
 
 /// The parameters the shared parser checks that FastAPI validates on titiler-pgstac's routes.
 pub const CHECKED_PARAMS: [&str; 11] = [
-    "coord_crs", "dst_crs", "crs", "max_size", "width", "height", "nodata", "unscale",
-    "return_mask", "buffer", "padding",
+    "coord_crs",
+    "dst_crs",
+    "crs",
+    "max_size",
+    "width",
+    "height",
+    "nodata",
+    "unscale",
+    "return_mask",
+    "buffer",
+    "padding",
 ];
 
 /// Whether an `assets` option may be band math (`red|expression=b1*2`).
 pub fn asset_math_asked(pairs: &[(String, String)]) -> bool {
-    pairs
-        .iter()
-        .any(|(k, v)| k == "assets" && v.split('|').skip(1).any(|opt| opt.starts_with("expression=")))
+    pairs.iter().any(|(k, v)| {
+        k == "assets"
+            && v.split('|')
+                .skip(1)
+                .any(|opt| opt.starts_with("expression="))
+    })
 }
 
 /// Whether `rest` is an item preview route (`preview`, `preview.*`, `preview/...`).
@@ -291,7 +580,11 @@ pub fn item_preview_route(rest: &[&str]) -> bool {
 pub fn applies_algorithm(rest: &[&str]) -> bool {
     match rest {
         [.., "assets"] => false,
-        ["tiles", ..] | [_, "tilejson.json" | "map.html"] | ["WMTSCapabilities.xml"] | ["bbox", ..] | ["statistics"] => true,
+        ["tiles", ..]
+        | [_, "tilejson.json" | "map.html"]
+        | ["WMTSCapabilities.xml"]
+        | ["bbox", ..]
+        | ["statistics"] => true,
         [one, ..] => *one == "feature" || one.starts_with("feature."),
         _ => false,
     }
@@ -311,9 +604,19 @@ pub fn item_route_methods(rest: &[&str]) -> Option<(bool, bool)> {
     match rest {
         ["statistics"] => Some((true, true)),
         [first, ..] if *first == "feature" || first.starts_with("feature.") => Some((false, true)),
-        ["info" | "info.geojson" | "assets" | "asset_statistics" | "renders" | "WMTSCapabilities.xml" | "preview" | "tiles"] => Some((true, false)),
+        [
+            "info"
+            | "info.geojson"
+            | "assets"
+            | "asset_statistics"
+            | "renders"
+            | "WMTSCapabilities.xml"
+            | "preview"
+            | "tiles",
+        ] => Some((true, false)),
         [one] if one.starts_with("preview.") => Some((true, false)),
-        [_, "tilejson.json" | "map.html"] | ["preview" | "renders" | "tiles" | "point" | "bbox", _] => Some((true, false)),
+        [_, "tilejson.json" | "map.html"]
+        | ["preview" | "renders" | "tiles" | "point" | "bbox", _] => Some((true, false)),
         ["tiles", _, _, _, _] | ["bbox", _, _] => Some((true, false)),
         _ => None,
     }
@@ -325,10 +628,24 @@ pub fn item_route_reads(is_post: bool, rest: &[&str], name: &str) -> bool {
         return item_applies_algorithm(rest);
     }
     const TILE: [&str; 5] = ["nodata", "unscale", "return_mask", "buffer", "padding"];
-    const PICTURE: [&str; 8] = ["coord_crs", "dst_crs", "max_size", "width", "height", "nodata", "unscale", "return_mask"];
+    const PICTURE: [&str; 8] = [
+        "coord_crs",
+        "dst_crs",
+        "max_size",
+        "width",
+        "height",
+        "nodata",
+        "unscale",
+        "return_mask",
+    ];
     let reads = |list: &[&str]| list.contains(&name);
     let sized = |list: &[&str]| reads(list) && !matches!(name, "width" | "height");
-    let named = |seg: &str, route: &str| seg == route || seg.strip_prefix(route).is_some_and(|ext| ext.starts_with('.'));
+    let named = |seg: &str, route: &str| {
+        seg == route
+            || seg
+                .strip_prefix(route)
+                .is_some_and(|ext| ext.starts_with('.'))
+    };
     match rest {
         ["tiles", _, _, _, _] | [_, "tilejson.json" | "map.html"] => reads(&TILE),
         ["point", _] => matches!(name, "coord_crs" | "nodata" | "unscale"),
@@ -337,8 +654,13 @@ pub fn item_route_reads(is_post: bool, rest: &[&str], name: &str) -> bool {
         [one] if named(one, "feature") => reads(&PICTURE),
         ["preview", _] => sized(&PICTURE[1..]),
         [one] if named(one, "preview") => reads(&PICTURE[1..]),
-        ["statistics"] if is_post => matches!(name, "coord_crs" | "dst_crs" | "max_size" | "width" | "height" | "nodata" | "unscale"),
-        ["statistics" | "asset_statistics"] => matches!(name, "max_size" | "width" | "height" | "nodata" | "unscale"),
+        ["statistics"] if is_post => matches!(
+            name,
+            "coord_crs" | "dst_crs" | "max_size" | "width" | "height" | "nodata" | "unscale"
+        ),
+        ["statistics" | "asset_statistics"] => {
+            matches!(name, "max_size" | "width" | "height" | "nodata" | "unscale")
+        }
         _ => false,
     }
 }
@@ -350,7 +672,10 @@ pub fn item_route_needs_assets(rest: &[&str]) -> bool {
         ["point", _] | ["bbox", ..] | ["tiles", _, _, _, _] => true,
         [_, "tilejson.json" | "map.html"] => true,
         [first, ..] => {
-            *first == "preview" || first.starts_with("preview.") || *first == "feature" || first.starts_with("feature.")
+            *first == "preview"
+                || first.starts_with("preview.")
+                || *first == "feature"
+                || first.starts_with("feature.")
         }
         [] => false,
     }
@@ -358,16 +683,22 @@ pub fn item_route_needs_assets(rest: &[&str]) -> bool {
 
 /// Strip search-only query parameters (`pixel_selection`, `items_limit`, etc.) from an item query.
 pub fn without_search_options(raw_query: &str, key_norm: impl Fn(&str) -> String) -> String {
-    let algorithm = raw_query
-        .split('&')
-        .any(|part| part.split_once('=').is_some_and(|(k, _)| key_norm(k) == "algorithm"));
+    let algorithm = raw_query.split('&').any(|part| {
+        part.split_once('=')
+            .is_some_and(|(k, _)| key_norm(k) == "algorithm")
+    });
     raw_query
         .split('&')
         .filter(|part| {
             let name = key_norm(part.split('=').next().unwrap_or(part));
             !matches!(
                 name.as_str(),
-                "pixel_selection" | "items_limit" | "scan_limit" | "time_limit" | "exitwhenfull" | "skipcovered"
+                "pixel_selection"
+                    | "items_limit"
+                    | "scan_limit"
+                    | "time_limit"
+                    | "exitwhenfull"
+                    | "skipcovered"
             ) && (algorithm || name != "algorithm_params")
         })
         .collect::<Vec<_>>()
@@ -401,8 +732,18 @@ pub fn item_mosaic_item(
         })
         .unwrap_or_default();
     let bbox = doc["bbox"].as_array().and_then(|b| match b.len() {
-        4 => Some([b[0].as_f64()?, b[1].as_f64()?, b[2].as_f64()?, b[3].as_f64()?]),
-        6 => Some([b[0].as_f64()?, b[1].as_f64()?, b[3].as_f64()?, b[4].as_f64()?]),
+        4 => Some([
+            b[0].as_f64()?,
+            b[1].as_f64()?,
+            b[2].as_f64()?,
+            b[3].as_f64()?,
+        ]),
+        6 => Some([
+            b[0].as_f64()?,
+            b[1].as_f64()?,
+            b[3].as_f64()?,
+            b[4].as_f64()?,
+        ]),
         _ => None,
     });
     cogzilla_pgstac::MosaicItem {
@@ -438,7 +779,9 @@ pub fn validate_item_asset_bidx(
     pairs: &[(String, String)],
     readable: &[String],
 ) -> Result<(), super::query_params::ParamError> {
-    use super::query_params::{ParamError, asset_entries, parse_asset_bidx_entries, validate_explicit_asset_bidx};
+    use super::query_params::{
+        ParamError, asset_entries, parse_asset_bidx_entries, validate_explicit_asset_bidx,
+    };
     let by_name = parse_asset_bidx_entries(pairs)?;
     if by_name.is_empty() {
         return Ok(());
@@ -511,7 +854,11 @@ pub fn parse_preview_zero_dims(
     if (w != 0 && h != 0) || w > max_part_side || h > max_part_side {
         return None;
     }
-    Some(((w != 0).then_some(w), (h != 0).then_some(h), format!("preview.{ext}")))
+    Some((
+        (w != 0).then_some(w),
+        (h != 0).then_some(h),
+        format!("preview.{ext}"),
+    ))
 }
 
 /// Parse `content-bbox` and `content-crs` header strings for titiler-pgstac respelling.
@@ -522,7 +869,10 @@ pub fn parse_respelled_headers(bbox: &str, crs: &str) -> Option<([f64; 4], u16)>
         let rest = crs.split("EPSG/0/").nth(1)?;
         rest.trim_end_matches(['>', ' ']).parse::<u16>().ok()?
     };
-    let numbers: Vec<f64> = bbox.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let numbers: Vec<f64> = bbox
+        .split(',')
+        .filter_map(|n| n.trim().parse().ok())
+        .collect();
     match numbers[..] {
         [w, s, e, n] => Some(([w, s, e, n], epsg)),
         _ => None,
@@ -556,7 +906,10 @@ pub fn check_item_asset_options(
     if !dropped && specs.iter().all(|(_, indexes, _)| indexes.is_none()) {
         return Ok(None);
     }
-    let by_asset = matches!(rest, ["info" | "info.geojson" | "asset_statistics"] | ["point", _]);
+    let by_asset = matches!(
+        rest,
+        ["info" | "info.geojson" | "asset_statistics"] | ["point", _]
+    );
     if specs.len() > 1 && !by_asset {
         return Err(ParamError::BadRequest(
             "`|bidx=` on several assets is not supported on this item route yet".into(),
@@ -584,7 +937,11 @@ pub fn fixup_item_json_doc<E>(
     pairs: &[(String, String)],
     doc: &mut Value,
     apply_point_math: impl FnOnce(&mut Value, &[(String, String)]) -> Result<(), E>,
-    apply_point_expr: impl FnOnce(&str, &[Value], &[String]) -> Result<(Vec<Value>, Vec<String>, Vec<String>), E>,
+    apply_point_expr: impl FnOnce(
+        &str,
+        &[Value],
+        &[String],
+    ) -> Result<(Vec<Value>, Vec<String>, Vec<String>), E>,
 ) -> Result<(), E> {
     let strip = |assets: Option<&mut serde_json::Map<String, Value>>| {
         for info in assets.into_iter().flat_map(|m| m.values_mut()) {
@@ -622,7 +979,8 @@ pub fn fixup_item_json_doc<E>(
                     .flatten()
                     .filter_map(|d| d.as_str().map(str::to_string))
                     .collect();
-                let (values, names, described) = apply_point_expr(expression, &values, &descriptions)?;
+                let (values, names, described) =
+                    apply_point_expr(expression, &values, &descriptions)?;
                 doc["values"] = json!(values);
                 doc["band_names"] = json!(names);
                 doc["band_descriptions"] = json!(described);
@@ -687,7 +1045,9 @@ pub fn is_item_picture_by_asset(
     if matches!(format, Some("npy" | "tif" | "tiff")) {
         return true;
     }
-    let Ok(specs) = super::query_params::parse_assets_only_raw(pairs) else { return false };
+    let Ok(specs) = super::query_params::parse_assets_only_raw(pairs) else {
+        return false;
+    };
     specs.iter().any(|(_, _, expr)| expr.is_some())
         || (specs.len() > 1 && specs.iter().any(|(_, idx, _)| idx.is_some()))
 }

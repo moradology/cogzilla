@@ -146,8 +146,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         hrefs: &[U],
         geobox: &GeoBox,
         base_opts: &ReadOpts,
-    ) -> Result<(cogzilla_raster::AlignedF32Slab, usize, SampleType, DtypeRule, Option<f64>), TilerError>
-    {
+    ) -> Result<
+        (
+            cogzilla_raster::AlignedF32Slab,
+            usize,
+            SampleType,
+            DtypeRule,
+            Option<f64>,
+        ),
+        TilerError,
+    > {
         let w = geobox.width as usize;
         let h = geobox.height as usize;
         let n = w * h;
@@ -231,7 +239,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let opts = single_opts.clone();
             let uri = uri.as_ref();
             async move {
-                let reader = CogReader::open(ctx, uri).await.map_err(|e| open_error(uri, e))?;
+                let reader = CogReader::open(ctx, uri)
+                    .await
+                    .map_err(|e| open_error(uri, e))?;
                 let info = reader.info();
                 let st = info.sample_type;
                 let source_nodata = info.nodata;
@@ -243,7 +253,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 }
             }
         });
-        let bufs = try_join_all(futs).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let bufs = try_join_all(futs)
+            .await?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
         let nb = bufs.len();
         let st = bufs
             .first()
@@ -322,16 +335,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 ((w + 360.0).clamp(-180.0, 180.0), e.clamp(-180.0, 180.0))
             };
             let q1 = make_query([w1, s_min, 180.0, n_max]);
-            let mut out = self
-                .catalog
-                .lookup_scene_uris_3857(&q1)
-                .await?;
+            let mut out = self.catalog.lookup_scene_uris_3857(&q1).await?;
             let q2 = make_query([-180.0, s_min, e2, n_max]);
-            for sc in self
-                .catalog
-                .lookup_scene_uris_3857(&q2)
-                .await?
-            {
+            for sc in self.catalog.lookup_scene_uris_3857(&q2).await? {
                 if !out.contains(&sc) {
                     out.push(sc);
                 }
@@ -339,9 +345,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             out
         } else {
             let cq = make_query([w.min(e), s_min, w.max(e), n_max]);
-            self.catalog
-                .lookup_scene_uris_3857(&cq)
-                .await?
+            self.catalog.lookup_scene_uris_3857(&cq).await?
         };
 
         hrefs.truncate(self.query.max_scenes.max(1));
@@ -453,11 +457,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     let ctx = Arc::clone(&self.ctx);
                     let opts = scene_read_opts_ref.clone();
                     Some(async move {
-                        let res =
-                            TilerContext::<S>::scope_bulk_export(Self::read_scene_planes(
-                                &ctx, hrefs, geobox, &opts,
-                            ))
-                            .await;
+                        let res = TilerContext::<S>::scope_bulk_export(Self::read_scene_planes(
+                            &ctx, hrefs, geobox, &opts,
+                        ))
+                        .await;
                         (hrefs, res)
                     })
                 });
@@ -479,7 +482,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         // as they are; an expression's output does not.
                         let plain_round = |rule: DtypeRule| {
                             let whole = !opts.unscale && rule.is_all_integer();
-                            rule.resolve().and_then(|kind| SceneRounding::of(whole, kind, opts.resample))
+                            rule.resolve()
+                                .and_then(|kind| SceneRounding::of(whole, kind, opts.resample))
                         };
                         let expr_flat: Option<Vec<f32>> = if let Some(ref progs) = post_exprs {
                             if flat_raw.len() != raw_nb * n_px {
@@ -496,7 +500,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             // (mirrors `pgstac_ops::warp_math::band_math`), so NaN-aware `where(...)`
                             // cannot turn a scene's nodata pixel into a valid value that wins the fold.
                             // The bands as read then score the scene, rounded as read.
-                            let score_round = plain_round(scene_rule).filter(|_| method.accepts_quality_expr());
+                            let score_round =
+                                plain_round(scene_rule).filter(|_| method.accepts_quality_expr());
                             let mut any_valid = vec![false; n_px];
                             for plane in flat_raw.as_mut_slice().chunks_exact_mut(n_px) {
                                 for (v, valid) in plane.iter_mut().zip(&mut any_valid) {
@@ -520,19 +525,26 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         } else {
                             None
                         };
-                        let plain = matches!(scene_read_opts.bands, BandSelection::All | BandSelection::Indices(_));
-                        if let Some(r) = plain_round(scene_rule).filter(|_| plain && expr_flat.is_none()) {
+                        let plain = matches!(
+                            scene_read_opts.bands,
+                            BandSelection::All | BandSelection::Indices(_)
+                        );
+                        if let Some(r) =
+                            plain_round(scene_rule).filter(|_| plain && expr_flat.is_none())
+                        {
                             // A pass of its own vectorises; inside the fold's loop it cost about 3%.
                             for v in flat_raw.as_mut_slice() {
                                 *v = r.apply_to(*v);
                             }
                         }
-                        let flat_slice: &[f32] = expr_flat.as_deref().unwrap_or(flat_raw.as_slice());
-                        let (nb, flat_slice) = if method == Selection::Count && flat_slice.len() >= n_px {
-                            (1, &flat_slice[..n_px])
-                        } else {
-                            (nb, flat_slice)
-                        };
+                        let flat_slice: &[f32] =
+                            expr_flat.as_deref().unwrap_or(flat_raw.as_slice());
+                        let (nb, flat_slice) =
+                            if method == Selection::Count && flat_slice.len() >= n_px {
+                                (1, &flat_slice[..n_px])
+                            } else {
+                                (nb, flat_slice)
+                            };
                         let integer =
                             expr_flat.is_none() && !opts.unscale && scene_rule.is_all_integer();
                         let open = match fold_step.take() {
@@ -569,7 +581,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             }
                         };
                         if method.by_last_band() && nb != open.bands() {
-                            return Err(crate::mosaic::fold::inconsistent_last_band_layout(method, open.bands(), nb));
+                            return Err(crate::mosaic::fold::inconsistent_last_band_layout(
+                                method,
+                                open.bands(),
+                                nb,
+                            ));
                         }
                         if flat_slice.len() != open.bands() * n_px
                             || (expr_flat.is_some()
@@ -589,8 +605,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             "mosaic max_scenes or tile size",
                         )?;
                         let step = if method.by_last_band() {
-                            let absent = opts.nodata_override.or(source_nodata).unwrap_or(0.0) as f32;
-                            open.push_last_band_scene(flat_slice.iter().copied(), scene_rule, integer, absent, None)
+                            let absent =
+                                opts.nodata_override.or(source_nodata).unwrap_or(0.0) as f32;
+                            open.push_last_band_scene(
+                                flat_slice.iter().copied(),
+                                scene_rule,
+                                integer,
+                                absent,
+                                None,
+                            )
                         } else if expr_flat.is_some() && method.accepts_quality_expr() {
                             open.push_scene_with_score_planes(
                                 flat_slice.iter().copied(),

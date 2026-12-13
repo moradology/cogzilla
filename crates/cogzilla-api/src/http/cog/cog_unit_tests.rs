@@ -1,10 +1,6 @@
 use super::*;
 
-
-
 use cogzilla_tiler::SampleType;
-
-
 
 use crate::http::test_support::TempTestFile;
 
@@ -22,7 +18,8 @@ async fn send_req(
     body: &[u8],
     headers: &[(&str, &str)],
 ) -> (StatusCode, hyper::HeaderMap, Bytes) {
-    crate::http::test_support::send_req(engine, method, uri, headers, Bytes::copy_from_slice(body)).await
+    crate::http::test_support::send_req(engine, method, uri, headers, Bytes::copy_from_slice(body))
+        .await
 }
 
 #[tokio::test]
@@ -38,7 +35,10 @@ async fn effective_nodata_override_handles_empty_none_nan_and_mismatch() {
     assert_eq!(effective_nodata_override(&cogs, None), None);
     assert_eq!(effective_nodata_override(&cogs, Some(f64::NAN)), None);
     assert_eq!(effective_nodata_override(&cogs, Some(0.0)), Some(0.0));
-    assert_eq!(effective_nodata_override(&cogs, Some(-9999.0)), Some(-9999.0));
+    assert_eq!(
+        effective_nodata_override(&cogs, Some(-9999.0)),
+        Some(-9999.0)
+    );
 }
 
 #[tokio::test]
@@ -48,27 +48,65 @@ async fn cog_method_not_allowed_returns_405_with_allow_headers() {
     // /cog/statistics allows GET, POST, HEAD.
     let (status, hdrs, _) = send_req(&engine, Method::PUT, "/cog/statistics", b"", &[]).await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(hdrs.get(hyper::header::ALLOW).and_then(|v| v.to_str().ok()), Some("GET, POST, HEAD"));
+    assert_eq!(
+        hdrs.get(hyper::header::ALLOW).and_then(|v| v.to_str().ok()),
+        Some("GET, POST, HEAD")
+    );
 
     // POST-only endpoints reject GET with Allow: POST.
-    for uri in ["/cog/feature", "/cog/feature.png", "/cog/feature/8x8.png", "/cog/points", "/cog/profile"] {
+    for uri in [
+        "/cog/feature",
+        "/cog/feature.png",
+        "/cog/feature/8x8.png",
+        "/cog/points",
+        "/cog/profile",
+    ] {
         let (status, hdrs, _) = send_req(&engine, Method::GET, uri, b"", &[]).await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "GET {uri} should be 405");
-        assert_eq!(hdrs.get(hyper::header::ALLOW).and_then(|v| v.to_str().ok()), Some("POST"));
+        assert_eq!(
+            status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "GET {uri} should be 405"
+        );
+        assert_eq!(
+            hdrs.get(hyper::header::ALLOW).and_then(|v| v.to_str().ok()),
+            Some("POST")
+        );
     }
 
     // GET/HEAD-only endpoints reject POST with Allow: GET, HEAD.
     for uri in [
-        "/cog/info", "/cog/info.geojson", "/cog/bounds", "/cog/validate", "/cog/stac",
-        "/cog/tiles", "/cog/tiles/WebMercatorQuad", "/cog/tiles/0/0/0.png", "/cog/contours",
-        "/cog/point/0,0", "/cog/preview", "/cog/bbox/0,0,1,1.png", "/cog/map", "/cog/wms",
-        "/cog/viewer", "/cog/tilejson.json", "/cog/WebMercatorQuad/tilejson.json",
-        "/cog/map.html", "/cog/WebMercatorQuad/map.html",
-        "/cog/WMTSCapabilities.xml", "/cog/WebMercatorQuad/WMTSCapabilities.xml",
+        "/cog/info",
+        "/cog/info.geojson",
+        "/cog/bounds",
+        "/cog/validate",
+        "/cog/stac",
+        "/cog/tiles",
+        "/cog/tiles/WebMercatorQuad",
+        "/cog/tiles/0/0/0.png",
+        "/cog/contours",
+        "/cog/point/0,0",
+        "/cog/preview",
+        "/cog/bbox/0,0,1,1.png",
+        "/cog/map",
+        "/cog/wms",
+        "/cog/viewer",
+        "/cog/tilejson.json",
+        "/cog/WebMercatorQuad/tilejson.json",
+        "/cog/map.html",
+        "/cog/WebMercatorQuad/map.html",
+        "/cog/WMTSCapabilities.xml",
+        "/cog/WebMercatorQuad/WMTSCapabilities.xml",
     ] {
         let (status, hdrs, _) = send_req(&engine, Method::POST, uri, b"", &[]).await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "POST {uri} should be 405");
-        assert_eq!(hdrs.get(hyper::header::ALLOW).and_then(|v| v.to_str().ok()), Some("GET, HEAD"));
+        assert_eq!(
+            status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "POST {uri} should be 405"
+        );
+        assert_eq!(
+            hdrs.get(hyper::header::ALLOW).and_then(|v| v.to_str().ok()),
+            Some("GET, HEAD")
+        );
     }
 }
 
@@ -87,7 +125,10 @@ async fn cog_unknown_routes_and_tms_return_expected_errors() {
     ] {
         let (status, _, _) = send_req(&engine, Method::GET, uri, b"", &[]).await;
         assert!(
-            matches!(status, StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY),
+            matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
+            ),
             "GET {uri} expected 404 or 422, got {status}"
         );
     }
@@ -98,7 +139,14 @@ async fn cog_unknown_routes_and_tms_return_expected_errors() {
         Err(TilerError::NotFound(_))
     ));
     assert!(matches!(
-        handle_cog_wmts(&engine, &pq, "localhost", "url=dummy.tif", Some("NoSuchTMS")).await,
+        handle_cog_wmts(
+            &engine,
+            &pq,
+            "localhost",
+            "url=dummy.tif",
+            Some("NoSuchTMS")
+        )
+        .await,
         Err(TilerError::NotFound(_))
     ));
 }
@@ -110,22 +158,78 @@ async fn cog_request_validation_errors_return_400() {
     let url = tif.url();
 
     for (method, uri, body) in [
-        (Method::GET, format!("/cog/preview/bad_dims?url={url}"), &b""[..]),
-        (Method::GET, format!("/cog/bbox/not_a_bbox?url={url}"), &b""[..]),
-        (Method::GET, format!("/cog/bbox/not_a_bbox/8x8.png?url={url}"), &b""[..]),
-        (Method::GET, format!("/cog/bbox/0,0,1,1/bad_dims?url={url}"), &b""[..]),
-        (Method::POST, format!("/cog/feature/bad_dims?url={url}"), &b"{}"[..]),
-        (Method::POST, format!("/cog/feature.png?url={url}"), &b"not-json"[..]),
-        (Method::GET, format!("/cog/point/not_a_coord?url={url}"), &b""[..]),
-        (Method::GET, format!("/cog/tiles/WebMercatorQuad/notz/0/0.png?url={url}"), &b""[..]),
-        (Method::GET, format!("/cog/stac?url={url}&with_proj=maybe"), &b""[..]),
-        (Method::GET, format!("/cog/stac?url={url}&with_raster=nope"), &b""[..]),
-        (Method::GET, format!("/cog/stac?url={url}&with_eo=2"), &b""[..]),
-        (Method::GET, format!("/cog/statistics?url={url}&algorithm=shaded_relief"), &b""[..]),
-        (Method::POST, format!("/cog/statistics?url={url}&zones_url=zones.fgb"), &b"{}"[..]),
+        (
+            Method::GET,
+            format!("/cog/preview/bad_dims?url={url}"),
+            &b""[..],
+        ),
+        (
+            Method::GET,
+            format!("/cog/bbox/not_a_bbox?url={url}"),
+            &b""[..],
+        ),
+        (
+            Method::GET,
+            format!("/cog/bbox/not_a_bbox/8x8.png?url={url}"),
+            &b""[..],
+        ),
+        (
+            Method::GET,
+            format!("/cog/bbox/0,0,1,1/bad_dims?url={url}"),
+            &b""[..],
+        ),
+        (
+            Method::POST,
+            format!("/cog/feature/bad_dims?url={url}"),
+            &b"{}"[..],
+        ),
+        (
+            Method::POST,
+            format!("/cog/feature.png?url={url}"),
+            &b"not-json"[..],
+        ),
+        (
+            Method::GET,
+            format!("/cog/point/not_a_coord?url={url}"),
+            &b""[..],
+        ),
+        (
+            Method::GET,
+            format!("/cog/tiles/WebMercatorQuad/notz/0/0.png?url={url}"),
+            &b""[..],
+        ),
+        (
+            Method::GET,
+            format!("/cog/stac?url={url}&with_proj=maybe"),
+            &b""[..],
+        ),
+        (
+            Method::GET,
+            format!("/cog/stac?url={url}&with_raster=nope"),
+            &b""[..],
+        ),
+        (
+            Method::GET,
+            format!("/cog/stac?url={url}&with_eo=2"),
+            &b""[..],
+        ),
+        (
+            Method::GET,
+            format!("/cog/statistics?url={url}&algorithm=shaded_relief"),
+            &b""[..],
+        ),
+        (
+            Method::POST,
+            format!("/cog/statistics?url={url}&zones_url=zones.fgb"),
+            &b"{}"[..],
+        ),
     ] {
         let (status, _, _) = send_req(&engine, method.clone(), &uri, body, &[]).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri} should return 400");
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{method} {uri} should return 400"
+        );
     }
 }
 
@@ -135,12 +239,23 @@ async fn cog_html_tilesets_validate_tilejson_and_wmts_endpoints() {
     let tif = TempTif::create_wgs84([-10.0, -10.0, 10.0, 10.0], &[100.0; 16], 4, 4);
     let url = tif.url();
 
-    for uri in ["/cog/map.html?url=test", "/cog/WebMercatorQuad/map.html?url=test", "/cog/viewer?url=test"] {
+    for uri in [
+        "/cog/map.html?url=test",
+        "/cog/WebMercatorQuad/map.html?url=test",
+        "/cog/viewer?url=test",
+    ] {
         let (status, hdrs, body) = send_req(&engine, Method::GET, uri, b"", &[]).await;
         assert_eq!(status, StatusCode::OK, "GET {uri}");
-        assert_eq!(hdrs.get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("text/html; charset=utf-8"));
+        assert_eq!(
+            hdrs.get(hyper::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
         let html = std::str::from_utf8(&body).unwrap();
-        assert!(html.contains("/cog/WebMercatorQuad/tilejson.json?url=test"), "HTML missing tilejson URL for {uri}");
+        assert!(
+            html.contains("/cog/WebMercatorQuad/tilejson.json?url=test"),
+            "HTML missing tilejson URL for {uri}"
+        );
     }
 
     // /cog/tiles without url and with url
@@ -158,19 +273,30 @@ async fn cog_html_tilesets_validate_tilejson_and_wmts_endpoints() {
         &format!("/cog/tiles/WebMercatorQuad?url={url}&minzoom=2&maxzoom=6"),
         b"",
         &[],
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let ts: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(ts["tileMatrixSetLimits"].is_array());
 
     // /cog/validate
-    let (status, _, body) = send_req(&engine, Method::GET, &format!("/cog/validate?url={url}"), b"", &[]).await;
+    let (status, _, body) = send_req(
+        &engine,
+        Method::GET,
+        &format!("/cog/validate?url={url}"),
+        b"",
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(val.is_object());
 
     // /cog/tilejson.json & /cog/WebMercatorQuad/tilejson.json
-    for uri in [format!("/cog/tilejson.json?url={url}"), format!("/cog/WebMercatorQuad/tilejson.json?url={url}")] {
+    for uri in [
+        format!("/cog/tilejson.json?url={url}"),
+        format!("/cog/WebMercatorQuad/tilejson.json?url={url}"),
+    ] {
         let (status, _, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
         assert_eq!(status, StatusCode::OK);
         let tj: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -180,10 +306,17 @@ async fn cog_html_tilesets_validate_tilejson_and_wmts_endpoints() {
     }
 
     // WMTSCapabilities.xml (both multi-TMS root and explicit TMS)
-    for uri in [format!("/cog/WMTSCapabilities.xml?url={url}"), format!("/cog/WebMercatorQuad/WMTSCapabilities.xml?url={url}")] {
+    for uri in [
+        format!("/cog/WMTSCapabilities.xml?url={url}"),
+        format!("/cog/WebMercatorQuad/WMTSCapabilities.xml?url={url}"),
+    ] {
         let (status, hdrs, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(hdrs.get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("application/xml"));
+        assert_eq!(
+            hdrs.get(hyper::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/xml")
+        );
         let xml = std::str::from_utf8(&body).unwrap();
         assert!(xml.contains("Capabilities") && xml.contains("WebMercatorQuad"));
     }
@@ -199,14 +332,27 @@ async fn cog_stac_item_applies_query_overrides_and_returns_geojson() {
     );
     let (status, hdrs, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(hdrs.get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("application/geo+json"));
+    assert_eq!(
+        hdrs.get(hyper::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/geo+json")
+    );
     let stac: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(stac["type"], "Feature");
     assert_eq!(stac["id"], "item-42");
     assert_eq!(stac["collection"], "col-1");
     assert_eq!(stac["properties"]["datetime"], "2025-05-01T00:00:00Z");
-    assert_eq!(stac["assets"]["band"]["roles"], serde_json::json!(["data", "visual"]));
-    assert!(stac["stac_extensions"].as_array().unwrap().iter().any(|v| v == "https://example.com/ext"));
+    assert_eq!(
+        stac["assets"]["band"]["roles"],
+        serde_json::json!(["data", "visual"])
+    );
+    assert!(
+        stac["stac_extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "https://example.com/ext")
+    );
 }
 
 #[tokio::test]
@@ -216,7 +362,14 @@ async fn cog_point_and_statistics_support_etag_and_geojson_bodies() {
     let url = tif.url();
 
     // /cog/point/0,0
-    let (status, _, body) = send_req(&engine, Method::GET, &format!("/cog/point/0,0?url={url}"), b"", &[]).await;
+    let (status, _, body) = send_req(
+        &engine,
+        Method::GET,
+        &format!("/cog/point/0,0?url={url}"),
+        b"",
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let pt: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(pt["coordinates"], serde_json::json!([0.0, 0.0]));
@@ -230,18 +383,36 @@ async fn cog_point_and_statistics_support_etag_and_geojson_bodies() {
     let stats: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(stats["b1"]["min"], serde_json::json!(42.0));
     assert_eq!(stats["b1"]["max"], serde_json::json!(42.0));
-    let etag = hdrs.get(hyper::header::ETAG).and_then(|v| v.to_str().ok()).expect("ETag header").to_string();
-    let (status_304, _, _) = send_req(&engine, Method::GET, &stats_uri, b"", &[("if-none-match", &etag)]).await;
+    let etag = hdrs
+        .get(hyper::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("ETag header")
+        .to_string();
+    let (status_304, _, _) = send_req(
+        &engine,
+        Method::GET,
+        &stats_uri,
+        b"",
+        &[("if-none-match", &etag)],
+    )
+    .await;
     assert_eq!(status_304, StatusCode::NOT_MODIFIED);
 
     // POST /cog/statistics with raw Polygon geometry wraps into Feature with statistics.
     let poly = br#"{"type":"Polygon","coordinates":[[[-5,-5],[5,-5],[5,5],[-5,5],[-5,-5]]]}"#;
     let (status, hdrs, body) = send_req(&engine, Method::POST, &stats_uri, poly, &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(hdrs.get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("application/geo+json"));
+    assert_eq!(
+        hdrs.get(hyper::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/geo+json")
+    );
     let feat: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(feat["type"], "Feature");
-    assert_eq!(feat["properties"]["statistics"]["b1"]["min"], serde_json::json!(42.0));
+    assert_eq!(
+        feat["properties"]["statistics"]["b1"]["min"],
+        serde_json::json!(42.0)
+    );
 
     // POST /cog/statistics with FeatureCollection populates statistics on each feature.
     let fc = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"a"},"geometry":{"type":"Polygon","coordinates":[[[-5,-5],[5,-5],[5,5],[-5,5],[-5,-5]]]}}]}"#;
@@ -250,7 +421,10 @@ async fn cog_point_and_statistics_support_etag_and_geojson_bodies() {
     let fc_resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(fc_resp["type"], "FeatureCollection");
     assert_eq!(fc_resp["features"][0]["properties"]["name"], "a");
-    assert_eq!(fc_resp["features"][0]["properties"]["statistics"]["b1"]["max"], serde_json::json!(42.0));
+    assert_eq!(
+        fc_resp["features"][0]["properties"]["statistics"]["b1"]["max"],
+        serde_json::json!(42.0)
+    );
 }
 
 #[tokio::test]
@@ -269,26 +443,57 @@ async fn cog_preview_bbox_map_feature_render_png_and_oob_tile_returns_404() {
     ] {
         let (status, hdrs, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
         assert_eq!(status, StatusCode::OK, "GET {uri}");
-        assert_eq!(hdrs.get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
-        assert!(body.starts_with(PNG_MAGIC), "GET {uri} did not return PNG bytes");
+        assert_eq!(
+            hdrs.get(hyper::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert!(
+            body.starts_with(PNG_MAGIC),
+            "GET {uri} did not return PNG bytes"
+        );
     }
 
     let poly = br#"{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[-5,-5],[5,-5],[5,5],[-5,5],[-5,-5]]]}}"#;
-    let (status, hdrs, body) = send_req(&engine, Method::POST, &format!("/cog/feature.png?url={url}"), poly, &[]).await;
+    let (status, hdrs, body) = send_req(
+        &engine,
+        Method::POST,
+        &format!("/cog/feature.png?url={url}"),
+        poly,
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(hdrs.get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
+    assert_eq!(
+        hdrs.get(hyper::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
     assert!(body.starts_with(PNG_MAGIC));
 
     // Tile 5/0/0 is in the far northwest corner, completely outside [-10,-10,10,10].
-    let (status, _, body) = send_req(&engine, Method::GET, &format!("/cog/tiles/WebMercatorQuad/5/0/0.png?url={url}"), b"", &[]).await;
+    let (status, _, body) = send_req(
+        &engine,
+        Method::GET,
+        &format!("/cog/tiles/WebMercatorQuad/5/0/0.png?url={url}"),
+        b"",
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(std::str::from_utf8(&body).unwrap_or("").contains("outside dataset bounds"));
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap_or("")
+            .contains("outside dataset bounds")
+    );
 }
 
 #[tokio::test]
 async fn cog_viewshed_route_encodes_and_validates() {
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
-    let dem: Vec<f64> = (0..256).map(|i| f64::from((i % 16) * 3 + (i / 16) * 2)).collect();
+    let dem: Vec<f64> = (0..256)
+        .map(|i| f64::from((i % 16) * 3 + (i / 16) * 2))
+        .collect();
     let tif = TempTif::create_wgs84([9.9, 44.9, 10.1, 45.1], &dem, 16, 16);
     let url = tif.url();
     let get = |q: String| {
@@ -302,12 +507,17 @@ async fn cog_viewshed_route_encodes_and_validates() {
     assert_eq!(h["content-type"], "image/png");
     assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n");
 
-    let (s, h, body) = get(format!("/cog/viewshed.npy?{base}&max_distance=5000&observer_height=10")).await;
+    let (s, h, body) = get(format!(
+        "/cog/viewshed.npy?{base}&max_distance=5000&observer_height=10"
+    ))
+    .await;
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(h["content-type"], "application/x-binary");
     assert_eq!(&body[..6], b"\x93NUMPY");
     let data = &body[body.len() - 64 * 64..];
-    assert!(data.contains(&1) && data.contains(&255) && data.iter().all(|v| matches!(v, 0 | 1 | 255)));
+    assert!(
+        data.contains(&1) && data.contains(&255) && data.iter().all(|v| matches!(v, 0 | 1 | 255))
+    );
 
     let (s, _, body) = get(format!("/cog/viewshed.tif?{base}&radius=5000")).await;
     assert_eq!((s, &body[..2]), (StatusCode::OK, &b"II"[..]));
@@ -323,19 +533,40 @@ async fn cog_viewshed_route_encodes_and_validates() {
         "url=/missing.tif&lon=10&lat=45".to_string(),
     ] {
         let (s, _, body) = get(format!("/cog/viewshed.png?{q}")).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            s,
+            StatusCode::BAD_REQUEST,
+            "{q}: {}",
+            String::from_utf8_lossy(&body)
+        );
     }
 }
 
 #[tokio::test]
 async fn colormap_2d_paints_two_bands_and_plain_two_band_png_stays_400() {
     let values: Vec<f64> = (0..32).map(|i| f64::from(i % 16) * 6.0).collect();
-    let tif = TempTestFile::write_geotiff("bivariate", 4326, [-90.0, -45.0, 90.0, 45.0], 2, SampleType::Float32, &values, 4, 4);
+    let tif = TempTestFile::write_geotiff(
+        "bivariate",
+        4326,
+        [-90.0, -45.0, 90.0, 45.0],
+        2,
+        SampleType::Float32,
+        &values,
+        4,
+        4,
+    );
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
-    let base = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={}&bidx=1&bidx=2", tif.url());
+    let base = format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={}&bidx=1&bidx=2",
+        tif.url()
+    );
 
     let (status, _, _) = send_req(&engine, Method::GET, &base, b"", &[]).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "2-band PNG without colormap_2d");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "2-band PNG without colormap_2d"
+    );
 
     let uri = format!("{base}&colormap_2d=joshua_stevens&rescale=0,100&rescale=0,100");
     let (status, hdrs, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
@@ -346,36 +577,106 @@ async fn colormap_2d_paints_two_bands_and_plain_two_band_png_stays_400() {
     assert!(rgba.chunks_exact(4).any(|p| p[3] == 255) && rgba.chunks_exact(4).any(|p| p[3] == 0));
 
     for bad in ["colormap_2d=nope", "colormap_space=hsv"] {
-        let (status, _, body) = send_req(&engine, Method::GET, &format!("{base}&{bad}"), b"", &[]).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {}", String::from_utf8_lossy(&body));
+        let (status, _, body) =
+            send_req(&engine, Method::GET, &format!("{base}&{bad}"), b"", &[]).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {}",
+            String::from_utf8_lossy(&body)
+        );
     }
-    let one = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={}&bidx=1&colormap_2d=teal_magenta", tif.url());
-    assert_eq!(send_req(&engine, Method::GET, &one, b"", &[]).await.0, StatusCode::BAD_REQUEST);
+    let one = format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={}&bidx=1&colormap_2d=teal_magenta",
+        tif.url()
+    );
+    assert_eq!(
+        send_req(&engine, Method::GET, &one, b"", &[]).await.0,
+        StatusCode::BAD_REQUEST
+    );
 
     // A buffered tile is `(256 + 2·buffer)²`; the planes must split at that size.
-    let (status, _, body) = send_req(&engine, Method::GET, &format!("{base}&buffer=2&colormap_2d=joshua_stevens"), b"", &[]).await;
+    let (status, _, body) = send_req(
+        &engine,
+        Method::GET,
+        &format!("{base}&buffer=2&colormap_2d=joshua_stevens"),
+        b"",
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let (w, h, buffered) = cogzilla_codec::decode_png_rgba(&body).unwrap();
     assert_eq!((w, h), (260, 260));
-    let crop: Vec<u8> = buffered.chunks_exact(260 * 4).skip(2).take(256).flat_map(|row| &row[8..8 + 256 * 4]).copied().collect();
-    let (_, _, plain) = cogzilla_codec::decode_png_rgba(&send_req(&engine, Method::GET, &format!("{base}&colormap_2d=joshua_stevens"), b"", &[]).await.2).unwrap();
-    assert_eq!(crop, plain, "buffered tile interior matches the unbuffered tile");
+    let crop: Vec<u8> = buffered
+        .chunks_exact(260 * 4)
+        .skip(2)
+        .take(256)
+        .flat_map(|row| &row[8..8 + 256 * 4])
+        .copied()
+        .collect();
+    let (_, _, plain) = cogzilla_codec::decode_png_rgba(
+        &send_req(
+            &engine,
+            Method::GET,
+            &format!("{base}&colormap_2d=joshua_stevens"),
+            b"",
+            &[],
+        )
+        .await
+        .2,
+    )
+    .unwrap();
+    assert_eq!(
+        crop, plain,
+        "buffered tile interior matches the unbuffered tile"
+    );
 
-    let tif = format!("/cog/tiles/WebMercatorQuad/0/0/0.tif?url={}&bidx=1&bidx=2&colormap_2d=joshua_stevens&rescale=0,100", tif.url());
-    assert_eq!(send_req(&engine, Method::GET, &tif, b"", &[]).await.0, StatusCode::BAD_REQUEST);
+    let tif = format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0.tif?url={}&bidx=1&bidx=2&colormap_2d=joshua_stevens&rescale=0,100",
+        tif.url()
+    );
+    assert_eq!(
+        send_req(&engine, Method::GET, &tif, b"", &[]).await.0,
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
 async fn vector_field_algorithms_render_uv_tiles() {
     // U = 10 m/s and V = 0 everywhere: a uniform zonal wind.
     let values: Vec<f64> = (0..32).map(|i| if i < 16 { 10.0 } else { 0.0 }).collect();
-    let tif = TempTestFile::write_geotiff("uv", 4326, [-90.0, -45.0, 90.0, 45.0], 2, SampleType::Float32, &values, 4, 4);
+    let tif = TempTestFile::write_geotiff(
+        "uv",
+        4326,
+        [-90.0, -45.0, 90.0, 45.0],
+        2,
+        SampleType::Float32,
+        &values,
+        4,
+        4,
+    );
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
-    let tile = |ext: &str, q: &str| format!("/cog/tiles/WebMercatorQuad/0/0/0.{ext}?url={}&{q}", tif.url());
+    let tile = |ext: &str, q: &str| {
+        format!(
+            "/cog/tiles/WebMercatorQuad/0/0/0.{ext}?url={}&{q}",
+            tif.url()
+        )
+    };
     let ok = async |uri: String| {
         let (status, hdrs, body) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
-        assert_eq!(status, StatusCode::OK, "{uri}: {}", String::from_utf8_lossy(&body));
-        (hdrs[hyper::header::CONTENT_TYPE].to_str().unwrap().to_owned(), body)
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{uri}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        (
+            hdrs[hyper::header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            body,
+        )
     };
 
     for alg in ["divergence", "vorticity", "shear_strain"] {
@@ -391,19 +692,53 @@ async fn vector_field_algorithms_render_uv_tiles() {
     assert_eq!(w, 256);
     // Default range [-50, 50]: U = 10 → round(0.6 · 255) = 153, V = 0 → 128.
     assert!(rgba.chunks_exact(4).any(|p| p == [153, 128, 0, 255]));
-    assert!(rgba.chunks_exact(4).filter(|p| p[3] != 255).all(|p| p == [0, 0, 0, 0]));
+    assert!(
+        rgba.chunks_exact(4)
+            .filter(|p| p[3] != 255)
+            .all(|p| p == [0, 0, 0, 0])
+    );
     let (_, npy) = ok(tile("npy", "algorithm=wind_png")).await;
     let hdr = String::from_utf8_lossy(&npy[..128]);
-    assert!(hdr.contains("(3, 256, 256)") && hdr.contains("<f4"), "{hdr}");
+    assert!(
+        hdr.contains("(3, 256, 256)") && hdr.contains("<f4"),
+        "{hdr}"
+    );
 
-    let status = |uri: String| { let engine = &engine; async move { send_req(engine, Method::GET, &uri, b"", &[]).await.0 } };
-    assert_eq!(status(tile("png", "algorithm=vorticity&uv_frame=bogus")).await, StatusCode::UNPROCESSABLE_ENTITY);
-    let one = TempTestFile::write_geotiff("u_only", 4326, [-90.0, -45.0, 90.0, 45.0], 1, SampleType::Float32, &values[..16], 4, 4);
-    let one = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={}&algorithm=vorticity", one.url());
+    let status = |uri: String| {
+        let engine = &engine;
+        async move { send_req(engine, Method::GET, &uri, b"", &[]).await.0 }
+    };
+    assert_eq!(
+        status(tile("png", "algorithm=vorticity&uv_frame=bogus")).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let one = TempTestFile::write_geotiff(
+        "u_only",
+        4326,
+        [-90.0, -45.0, 90.0, 45.0],
+        1,
+        SampleType::Float32,
+        &values[..16],
+        4,
+        4,
+    );
+    let one = format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={}&algorithm=vorticity",
+        one.url()
+    );
     assert_eq!(status(one).await, StatusCode::BAD_REQUEST);
-    assert_eq!(status(tile("jpg", "algorithm=wind_png")).await, StatusCode::BAD_REQUEST);
-    assert_eq!(status(tile("tif", "algorithm=wind_png&rescale=-50,50")).await, StatusCode::BAD_REQUEST);
-    let utm = format!("/cog/tiles/UTM31WGS84Quad/1/0/0.png?url={}&algorithm=vorticity", tif.url());
+    assert_eq!(
+        status(tile("jpg", "algorithm=wind_png")).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        status(tile("tif", "algorithm=wind_png&rescale=-50,50")).await,
+        StatusCode::BAD_REQUEST
+    );
+    let utm = format!(
+        "/cog/tiles/UTM31WGS84Quad/1/0/0.png?url={}&algorithm=vorticity",
+        tif.url()
+    );
     assert_eq!(status(utm).await, StatusCode::BAD_REQUEST);
 }
 
@@ -412,25 +747,50 @@ async fn vector_field_grid_uv_rotates_by_source_convergence_in_a_projected_tms()
     // Grid-relative due "north" (U = 0, V = 10) in UTM 31N, rendered on that same UTM grid: earth
     // (East, North) differs by the source convergence, which is large far from the meridian.
     let values: Vec<f64> = (0..32).map(|i| if i < 16 { 0.0 } else { 10.0 }).collect();
-    let tif = TempTestFile::write_geotiff("uv_utm", 32631, [-500.0e3, 3.0e6, 1.5e6, 6.0e6], 2, SampleType::Float32, &values, 4, 4);
+    let tif = TempTestFile::write_geotiff(
+        "uv_utm",
+        32631,
+        [-500.0e3, 3.0e6, 1.5e6, 6.0e6],
+        2,
+        SampleType::Float32,
+        &values,
+        4,
+        4,
+    );
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
-    let uri = format!("/cog/tiles/UTM31WGS84Quad/1/0/0.npy?url={}&algorithm=wind_png&uv_frame=grid", tif.url());
+    let uri = format!(
+        "/cog/tiles/UTM31WGS84Quad/1/0/0.npy?url={}&algorithm=wind_png&uv_frame=grid",
+        tif.url()
+    );
     let (status, _, npy) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&npy));
     let data = 10 + u16::from_le_bytes([npy[8], npy[9]]) as usize;
-    let plane = |k: usize, p: usize| f32::from_le_bytes(npy[data + 4 * (k * 65536 + p)..][..4].try_into().unwrap());
+    let plane = |k: usize, p: usize| {
+        f32::from_le_bytes(npy[data + 4 * (k * 65536 + p)..][..4].try_into().unwrap())
+    };
 
     let source = cogzilla_tiler::CrsModel::from_epsg(32631).unwrap();
     let cell = 78140.3572602559;
     let mut checked = 0;
     for p in (0..65536).filter(|&p| plane(2, p) > 0.0) {
-        let (x, y) = (-9501965.72931276 + (p % 256) as f64 * cell + cell / 2.0, 20003931.4586255 - (p / 256) as f64 * cell - cell / 2.0);
+        let (x, y) = (
+            -9501965.72931276 + (p % 256) as f64 * cell + cell / 2.0,
+            20003931.4586255 - (p / 256) as f64 * cell - cell / 2.0,
+        );
         let gamma = source.local_frame(x, y).unwrap().grid_convergence_rad;
         let (eu, ev) = cogzilla_tiler::rotate_uv_grid_to_earth(0.0, 10.0, gamma);
-        assert!((plane(0, p) - eu).abs() < 0.05 && (plane(1, p) - ev).abs() < 0.05, "pixel {p}: ({}, {}) vs ({eu}, {ev})", plane(0, p), plane(1, p));
+        assert!(
+            (plane(0, p) - eu).abs() < 0.05 && (plane(1, p) - ev).abs() < 0.05,
+            "pixel {p}: ({}, {}) vs ({eu}, {ev})",
+            plane(0, p),
+            plane(1, p)
+        );
         checked += usize::from(eu.abs() > 1.0);
     }
-    assert!(checked > 0, "some pixels have a convergence large enough to tell the frames apart");
+    assert!(
+        checked > 0,
+        "some pixels have a convergence large enough to tell the frames apart"
+    );
 }
 
 #[tokio::test]
@@ -438,29 +798,89 @@ async fn wind_glyphs_render_on_cog_and_stac_and_are_refused_by_statistics() {
     // A 50 kt (25.72 m/s) westerly as one 2-band COG and as two 1-band STAC assets.
     let bounds = [-90.0, -45.0, 90.0, 45.0];
     let values: Vec<f64> = (0..32).map(|i| if i < 16 { 25.72 } else { 0.0 }).collect();
-    let uv = TempTestFile::write_geotiff("uv_glyph", 4326, bounds, 2, SampleType::Float32, &values, 4, 4);
-    let u = TempTestFile::write_geotiff("u_glyph", 4326, bounds, 1, SampleType::Float32, &values[..16], 4, 4);
-    let v = TempTestFile::write_geotiff("v_glyph", 4326, bounds, 1, SampleType::Float32, &values[16..], 4, 4);
+    let uv = TempTestFile::write_geotiff(
+        "uv_glyph",
+        4326,
+        bounds,
+        2,
+        SampleType::Float32,
+        &values,
+        4,
+        4,
+    );
+    let u = TempTestFile::write_geotiff(
+        "u_glyph",
+        4326,
+        bounds,
+        1,
+        SampleType::Float32,
+        &values[..16],
+        4,
+        4,
+    );
+    let v = TempTestFile::write_geotiff(
+        "v_glyph",
+        4326,
+        bounds,
+        1,
+        SampleType::Float32,
+        &values[16..],
+        4,
+        4,
+    );
     let asset = |f: &TempTestFile| serde_json::json!({ "href": f.path_str(), "type": "image/tiff; application=geotiff" });
-    let item = TempTestFile::write_json("uv_item", &serde_json::json!({
-        "type": "Feature", "stac_version": "1.0.0", "id": "uv",
-        "geometry": { "type": "Polygon", "coordinates": [[[-90.0, -45.0], [90.0, -45.0], [90.0, 45.0], [-90.0, 45.0], [-90.0, -45.0]]] },
-        "bbox": bounds, "properties": { "datetime": "2025-01-01T00:00:00Z" },
-        "assets": { "u": asset(&u), "v": asset(&v) },
-    }));
+    let item = TempTestFile::write_json(
+        "uv_item",
+        &serde_json::json!({
+            "type": "Feature", "stac_version": "1.0.0", "id": "uv",
+            "geometry": { "type": "Polygon", "coordinates": [[[-90.0, -45.0], [90.0, -45.0], [90.0, 45.0], [-90.0, 45.0], [-90.0, -45.0]]] },
+            "bbox": bounds, "properties": { "datetime": "2025-01-01T00:00:00Z" },
+            "assets": { "u": asset(&u), "v": asset(&v) },
+        }),
+    );
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
     let get = async |uri: String| send_req(&engine, Method::GET, &uri, b"", &[]).await;
     for alg in ["wind_barbs", "quiver"] {
-        let (st, hdrs, png) = get(format!("/cog/tiles/WebMercatorQuad/1/0/0.png?url={}&algorithm={alg}", uv.url())).await;
-        assert_eq!(st, StatusCode::OK, "{alg}: {}", String::from_utf8_lossy(&png));
+        let (st, hdrs, png) = get(format!(
+            "/cog/tiles/WebMercatorQuad/1/0/0.png?url={}&algorithm={alg}",
+            uv.url()
+        ))
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{alg}: {}",
+            String::from_utf8_lossy(&png)
+        );
         assert_eq!(hdrs[hyper::header::CONTENT_TYPE], "image/png");
         let (w, _, rgba) = cogzilla_codec::decode_png_rgba(&png).unwrap();
         assert_eq!(w, 256);
-        assert!(rgba.chunks_exact(4).any(|p| p == [0, 0, 0, 255]) && rgba.chunks_exact(4).any(|p| p == [0, 0, 0, 0]), "{alg}");
-        let (st, _, stac) = get(format!("/stac/tiles/WebMercatorQuad/1/0/0.png?url={}&assets=u&assets=v&algorithm={alg}", item.path_str())).await;
-        assert_eq!(st, StatusCode::OK, "{alg}: {}", String::from_utf8_lossy(&stac));
-        assert_eq!(cogzilla_codec::decode_png_rgba(&stac).unwrap().2, rgba, "{alg}: /stac draws what /cog draws");
-        let (st, _, webp) = get(format!("/cog/tiles/WebMercatorQuad/1/0/0.webp?url={}&algorithm={alg}", uv.url())).await;
+        assert!(
+            rgba.chunks_exact(4).any(|p| p == [0, 0, 0, 255])
+                && rgba.chunks_exact(4).any(|p| p == [0, 0, 0, 0]),
+            "{alg}"
+        );
+        let (st, _, stac) = get(format!(
+            "/stac/tiles/WebMercatorQuad/1/0/0.png?url={}&assets=u&assets=v&algorithm={alg}",
+            item.path_str()
+        ))
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{alg}: {}",
+            String::from_utf8_lossy(&stac)
+        );
+        assert_eq!(
+            cogzilla_codec::decode_png_rgba(&stac).unwrap().2,
+            rgba,
+            "{alg}: /stac draws what /cog draws"
+        );
+        let (st, _, webp) = get(format!(
+            "/cog/tiles/WebMercatorQuad/1/0/0.webp?url={}&algorithm={alg}",
+            uv.url()
+        ))
+        .await;
         assert_eq!((st, &webp[8..12]), (StatusCode::OK, &b"WEBP"[..]));
     }
     let tile = |q: &str| format!("/cog/tiles/WebMercatorQuad/1/0/0.png?url={}&{q}", uv.url());
@@ -468,14 +888,28 @@ async fn wind_glyphs_render_on_cog_and_stac_and_are_refused_by_statistics() {
         tile("algorithm=wind_barbs&algorithm_params=%7B%22spacing%22%3A4%7D"),
         tile("algorithm=wind_barbs&algorithm_params=%7B%22units%22%3A%22mph%22%7D"),
         tile("algorithm=quiver&algorithm_params=%7B%22uv_frame%22%3A%22sideways%22%7D"),
-        format!("/cog/tiles/WebMercatorQuad/1/0/0.npy?url={}&algorithm=wind_barbs", uv.url()),
-        format!("/cog/tiles/WebMercatorQuad/1/0/0.jpg?url={}&algorithm=quiver", uv.url()),
+        format!(
+            "/cog/tiles/WebMercatorQuad/1/0/0.npy?url={}&algorithm=wind_barbs",
+            uv.url()
+        ),
+        format!(
+            "/cog/tiles/WebMercatorQuad/1/0/0.jpg?url={}&algorithm=quiver",
+            uv.url()
+        ),
         format!("/cog/statistics?url={}&algorithm=wind_barbs", uv.url()),
         format!("/cog/statistics?url={}&algorithm=quiver", uv.url()),
-        format!("/stac/statistics?url={}&assets=u&assets=v&algorithm=wind_barbs", item.path_str()),
+        format!(
+            "/stac/statistics?url={}&assets=u&assets=v&algorithm=wind_barbs",
+            item.path_str()
+        ),
     ] {
         let (st, _, body) = get(bad.clone()).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "{bad}: {}",
+            String::from_utf8_lossy(&body)
+        );
     }
     let (st, _, _) = get(tile("algorithm=quiver&algorithm_params=%7B%22units%22%3A%22kt%22%2C%22spacing%22%3A64%2C%22scale%22%3A30%2C%22line_width%22%3A2%7D")).await;
     assert_eq!(st, StatusCode::OK);
@@ -486,39 +920,101 @@ async fn stac_vector_fields_read_the_selected_band_of_each_asset_and_refuse_mixe
     let bounds = [-90.0, -45.0, 90.0, 45.0];
     // Band 1 of each asset is a decoy (a 30 m/s southerly); band 2 is the wind (a 25.72 m/s westerly).
     let plane = |x: f64| vec![x; 16];
-    let uv = TempTestFile::write_geotiff("uv_ref", 4326, bounds, 2, SampleType::Float32, &[plane(25.72), plane(0.0)].concat(), 4, 4);
-    let u2 = TempTestFile::write_geotiff("u_two", 4326, bounds, 2, SampleType::Float32, &[plane(0.0), plane(25.72)].concat(), 4, 4);
-    let v2 = TempTestFile::write_geotiff("v_two", 4326, bounds, 2, SampleType::Float32, &[plane(30.0), plane(0.0)].concat(), 4, 4);
+    let uv = TempTestFile::write_geotiff(
+        "uv_ref",
+        4326,
+        bounds,
+        2,
+        SampleType::Float32,
+        &[plane(25.72), plane(0.0)].concat(),
+        4,
+        4,
+    );
+    let u2 = TempTestFile::write_geotiff(
+        "u_two",
+        4326,
+        bounds,
+        2,
+        SampleType::Float32,
+        &[plane(0.0), plane(25.72)].concat(),
+        4,
+        4,
+    );
+    let v2 = TempTestFile::write_geotiff(
+        "v_two",
+        4326,
+        bounds,
+        2,
+        SampleType::Float32,
+        &[plane(30.0), plane(0.0)].concat(),
+        4,
+        4,
+    );
     let item = |name: &str, u: &TempTestFile, v: &TempTestFile, b: [f64; 4]| {
         let asset = |f: &TempTestFile| serde_json::json!({ "href": f.path_str(), "type": "image/tiff; application=geotiff" });
-        TempTestFile::write_json(name, &serde_json::json!({
-            "type": "Feature", "stac_version": "1.0.0", "id": name,
-            "geometry": { "type": "Polygon", "coordinates": [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]], [b[0], b[1]]]] },
-            "bbox": b, "properties": { "datetime": "2025-01-01T00:00:00Z" },
-            "assets": { "u": asset(u), "v": asset(v) },
-        }))
+        TempTestFile::write_json(
+            name,
+            &serde_json::json!({
+                "type": "Feature", "stac_version": "1.0.0", "id": name,
+                "geometry": { "type": "Polygon", "coordinates": [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]], [b[0], b[1]]]] },
+                "bbox": b, "properties": { "datetime": "2025-01-01T00:00:00Z" },
+                "assets": { "u": asset(u), "v": asset(v) },
+            }),
+        )
     };
     let multi = item("uv_multi", &u2, &v2, bounds);
     let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
     let get = async |uri: String| send_req(&engine, Method::GET, &uri, b"", &[]).await;
     let png = |body: &Bytes| cogzilla_codec::decode_png_rgba(body).unwrap().2;
     for alg in ["wind_barbs", "quiver"] {
-        let (st, _, want) = get(format!("/cog/tiles/WebMercatorQuad/1/0/0.png?url={}&algorithm={alg}", uv.url())).await;
+        let (st, _, want) = get(format!(
+            "/cog/tiles/WebMercatorQuad/1/0/0.png?url={}&algorithm={alg}",
+            uv.url()
+        ))
+        .await;
         assert_eq!(st, StatusCode::OK);
-        let uri = format!("/stac/tiles/WebMercatorQuad/1/0/0.png?url={}&assets=u&assets=v&asset_bidx=u%7C2&asset_bidx=v%7C2&algorithm={alg}", multi.path_str());
+        let uri = format!(
+            "/stac/tiles/WebMercatorQuad/1/0/0.png?url={}&assets=u&assets=v&asset_bidx=u%7C2&asset_bidx=v%7C2&algorithm={alg}",
+            multi.path_str()
+        );
         let (st, _, got) = get(uri).await;
-        assert_eq!(st, StatusCode::OK, "{alg}: {}", String::from_utf8_lossy(&got));
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{alg}: {}",
+            String::from_utf8_lossy(&got)
+        );
         assert_eq!(png(&got), png(&want), "{alg}: band 2 of each asset");
     }
 
     // Grid-relative components from two UTM zones have no common basis to rotate.
     let utm = [400_000.0, 4_900_000.0, 600_000.0, 5_100_000.0];
-    let u31 = TempTestFile::write_geotiff("u31", 32631, utm, 1, SampleType::Float32, &plane(10.0), 4, 4);
-    let v32 = TempTestFile::write_geotiff("v32", 32632, utm, 1, SampleType::Float32, &plane(0.0), 4, 4);
+    let u31 = TempTestFile::write_geotiff(
+        "u31",
+        32631,
+        utm,
+        1,
+        SampleType::Float32,
+        &plane(10.0),
+        4,
+        4,
+    );
+    let v32 =
+        TempTestFile::write_geotiff("v32", 32632, utm, 1, SampleType::Float32, &plane(0.0), 4, 4);
     let mixed = item("uv_mixed", &u31, &v32, [-6.0, 40.0, 15.0, 50.0]);
-    let tile = |frame: &str| format!("/stac/tiles/WebMercatorQuad/3/4/2.png?url={}&assets=u&assets=v&algorithm=quiver&uv_frame={frame}", mixed.path_str());
+    let tile = |frame: &str| {
+        format!(
+            "/stac/tiles/WebMercatorQuad/3/4/2.png?url={}&assets=u&assets=v&algorithm=quiver&uv_frame={frame}",
+            mixed.path_str()
+        )
+    };
     let (st, _, body) = get(tile("grid")).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     let (st, _, body) = get(tile("earth")).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 }
@@ -531,9 +1027,21 @@ async fn colormaps_2d_routes_list_and_draw_legends() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["colormaps"].as_array().unwrap().len(), 4);
 
-    let (status, hdrs, body) = send_req(&engine, Method::GET, "/colorMaps2d/blue_orange.png?width=32", b"", &[]).await;
+    let (status, hdrs, body) = send_req(
+        &engine,
+        Method::GET,
+        "/colorMaps2d/blue_orange.png?width=32",
+        b"",
+        &[],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(hdrs[hyper::header::CONTENT_TYPE], "image/png");
     assert_eq!(cogzilla_codec::decode_png_rgba(&body).unwrap().0, 32);
-    assert_eq!(send_req(&engine, Method::GET, "/colorMaps2d/viridis.png", b"", &[]).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        send_req(&engine, Method::GET, "/colorMaps2d/viridis.png", b"", &[])
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
 }

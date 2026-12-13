@@ -40,7 +40,14 @@ impl MetricEntry {
         help: &'static str,
         value: u64,
     ) -> Self {
-        Self { json_key, prom_name, kind: MetricKind::Counter, help, value, ns_as_seconds: false }
+        Self {
+            json_key,
+            prom_name,
+            kind: MetricKind::Counter,
+            help,
+            value,
+            ns_as_seconds: false,
+        }
     }
 
     const fn gauge(
@@ -49,7 +56,14 @@ impl MetricEntry {
         help: &'static str,
         value: u64,
     ) -> Self {
-        Self { json_key, prom_name, kind: MetricKind::Gauge, help, value, ns_as_seconds: false }
+        Self {
+            json_key,
+            prom_name,
+            kind: MetricKind::Gauge,
+            help,
+            value,
+            ns_as_seconds: false,
+        }
     }
 
     const fn counter_seconds(
@@ -58,7 +72,14 @@ impl MetricEntry {
         help: &'static str,
         ns: u64,
     ) -> Self {
-        Self { json_key, prom_name, kind: MetricKind::Counter, help, value: ns, ns_as_seconds: true }
+        Self {
+            json_key,
+            prom_name,
+            kind: MetricKind::Counter,
+            help,
+            value: ns,
+            ns_as_seconds: true,
+        }
     }
 
     const fn gauge_seconds(
@@ -67,7 +88,14 @@ impl MetricEntry {
         help: &'static str,
         ns: u64,
     ) -> Self {
-        Self { json_key, prom_name, kind: MetricKind::Gauge, help, value: ns, ns_as_seconds: true }
+        Self {
+            json_key,
+            prom_name,
+            kind: MetricKind::Gauge,
+            help,
+            value: ns,
+            ns_as_seconds: true,
+        }
     }
 
     fn json_value(&self) -> serde_json::Value {
@@ -116,8 +144,12 @@ impl MetricsSnapshot {
     fn capture(engine: &TileEngine) -> Self {
         let aimd = engine.aimd.snapshot();
         let aimd_tile = engine.aimd.snapshot_class(crate::aimd::WorkloadClass::Tile);
-        let aimd_meta = engine.aimd.snapshot_class(crate::aimd::WorkloadClass::Metadata);
-        let aimd_heavy = engine.aimd.snapshot_class(crate::aimd::WorkloadClass::Heavy);
+        let aimd_meta = engine
+            .aimd
+            .snapshot_class(crate::aimd::WorkloadClass::Metadata);
+        let aimd_heavy = engine
+            .aimd
+            .snapshot_class(crate::aimd::WorkloadClass::Heavy);
         let core = [
             MetricEntry::counter(
                 "tiles_served",
@@ -213,13 +245,21 @@ impl MetricsSnapshot {
                 "remote_range_requests",
                 "cogzilla_remote_range_requests_total",
                 "Total remote HTTP/S3/GCS/Azure range requests.",
-                engine.store.metrics.remote_range_requests.load(Ordering::Relaxed),
+                engine
+                    .store
+                    .metrics
+                    .remote_range_requests
+                    .load(Ordering::Relaxed),
             ),
             MetricEntry::counter(
                 "remote_bytes_fetched",
                 "cogzilla_remote_bytes_fetched_total",
                 "Total remote bytes fetched.",
-                engine.store.metrics.remote_bytes_fetched.load(Ordering::Relaxed),
+                engine
+                    .store
+                    .metrics
+                    .remote_bytes_fetched
+                    .load(Ordering::Relaxed),
             ),
         ];
 
@@ -310,7 +350,11 @@ impl MetricsSnapshot {
                 "limit_bytes",
                 "cogzilla_working_memory_limit_bytes",
                 "Configured process-wide transient working-memory budget in bytes.",
-                if wm.limit_bytes == u64::MAX { 0 } else { wm.limit_bytes },
+                if wm.limit_bytes == u64::MAX {
+                    0
+                } else {
+                    wm.limit_bytes
+                },
             ),
             MetricEntry::gauge(
                 "live_bytes",
@@ -366,12 +410,42 @@ impl MetricsSnapshot {
             let s = dc.stats();
             DiskCacheSnapshot {
                 entries: [
-                    MetricEntry::counter("hits", "cogzilla_disk_cache_hits_total", "Local NVMe disk cache hits.", s.hits),
-                    MetricEntry::counter("misses", "cogzilla_disk_cache_misses_total", "Local NVMe disk cache misses.", s.misses),
-                    MetricEntry::gauge("bytes_used", "cogzilla_disk_cache_bytes", "Resident bytes in the local NVMe disk cache.", s.bytes_used),
-                    MetricEntry::counter("evictions", "cogzilla_disk_cache_evictions_total", "Total disk cache LRU evictions.", s.evictions),
-                    MetricEntry::counter("write_errors", "cogzilla_disk_cache_write_errors_total", "Total disk cache write errors.", s.write_errors),
-                    MetricEntry::counter("read_errors", "cogzilla_disk_cache_read_errors_total", "Total disk cache read errors.", s.read_errors),
+                    MetricEntry::counter(
+                        "hits",
+                        "cogzilla_disk_cache_hits_total",
+                        "Local NVMe disk cache hits.",
+                        s.hits,
+                    ),
+                    MetricEntry::counter(
+                        "misses",
+                        "cogzilla_disk_cache_misses_total",
+                        "Local NVMe disk cache misses.",
+                        s.misses,
+                    ),
+                    MetricEntry::gauge(
+                        "bytes_used",
+                        "cogzilla_disk_cache_bytes",
+                        "Resident bytes in the local NVMe disk cache.",
+                        s.bytes_used,
+                    ),
+                    MetricEntry::counter(
+                        "evictions",
+                        "cogzilla_disk_cache_evictions_total",
+                        "Total disk cache LRU evictions.",
+                        s.evictions,
+                    ),
+                    MetricEntry::counter(
+                        "write_errors",
+                        "cogzilla_disk_cache_write_errors_total",
+                        "Total disk cache write errors.",
+                        s.write_errors,
+                    ),
+                    MetricEntry::counter(
+                        "read_errors",
+                        "cogzilla_disk_cache_read_errors_total",
+                        "Total disk cache read errors.",
+                        s.read_errors,
+                    ),
                 ],
                 max_bytes: s.max_bytes,
             }
@@ -396,15 +470,45 @@ impl MetricsSnapshot {
                     ),
                 ],
                 slab_entries: [
-                    MetricEntry::counter("hits", "cogzilla_gpu_slab_cache_hits_total", "GPU single-band slab cache hits.", s.hits),
-                    MetricEntry::counter("misses", "cogzilla_gpu_slab_cache_misses_total", "GPU single-band slab cache misses.", s.misses),
-                    MetricEntry::gauge("bytes_used", "cogzilla_gpu_slab_cache_bytes", "Resident VRAM bytes in GPU single-band slab cache.", s.used_bytes as u64),
+                    MetricEntry::counter(
+                        "hits",
+                        "cogzilla_gpu_slab_cache_hits_total",
+                        "GPU single-band slab cache hits.",
+                        s.hits,
+                    ),
+                    MetricEntry::counter(
+                        "misses",
+                        "cogzilla_gpu_slab_cache_misses_total",
+                        "GPU single-band slab cache misses.",
+                        s.misses,
+                    ),
+                    MetricEntry::gauge(
+                        "bytes_used",
+                        "cogzilla_gpu_slab_cache_bytes",
+                        "Resident VRAM bytes in GPU single-band slab cache.",
+                        s.used_bytes as u64,
+                    ),
                 ],
                 slab_max_bytes: s.max_bytes as u64,
                 multi_slab_entries: [
-                    MetricEntry::counter("hits", "cogzilla_gpu_multi_slab_cache_hits_total", "GPU multi-band slab cache hits.", ms.hits),
-                    MetricEntry::counter("misses", "cogzilla_gpu_multi_slab_cache_misses_total", "GPU multi-band slab cache misses.", ms.misses),
-                    MetricEntry::gauge("bytes_used", "cogzilla_gpu_multi_slab_cache_bytes", "Resident VRAM bytes in GPU multi-band slab cache.", ms.used_bytes as u64),
+                    MetricEntry::counter(
+                        "hits",
+                        "cogzilla_gpu_multi_slab_cache_hits_total",
+                        "GPU multi-band slab cache hits.",
+                        ms.hits,
+                    ),
+                    MetricEntry::counter(
+                        "misses",
+                        "cogzilla_gpu_multi_slab_cache_misses_total",
+                        "GPU multi-band slab cache misses.",
+                        ms.misses,
+                    ),
+                    MetricEntry::gauge(
+                        "bytes_used",
+                        "cogzilla_gpu_multi_slab_cache_bytes",
+                        "Resident VRAM bytes in GPU multi-band slab cache.",
+                        ms.used_bytes as u64,
+                    ),
                 ],
                 multi_slab_max_bytes: ms.max_bytes as u64,
                 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -471,13 +575,7 @@ fn write_prom_header(out: &mut String, name: &str, help: &str, ty: &str) {
     let _ = writeln!(out, "# TYPE {name} {ty}");
 }
 
-fn write_prom_scalar_u64(
-    out: &mut String,
-    name: &str,
-    kind: MetricKind,
-    help: &str,
-    value: u64,
-) {
+fn write_prom_scalar_u64(out: &mut String, name: &str, kind: MetricKind, help: &str, value: u64) {
     write_prom_header(out, name, help, kind.as_str());
     let _ = writeln!(out, "{name} {value}");
 }
@@ -577,10 +675,10 @@ fn append_http_budget_origin_zarr_metrics(
 ) {
     use crate::aimd::{HTTP_DURATION_US_BOUNDS, WorkloadClass};
     use crate::engine::{HttpOutcome, OptionalDenialReason};
+    use cogzilla_tiler::WorkingMemorySite;
     use cogzilla_tiler::{
         UPSTREAM_PERMIT_WAIT_US_BOUNDS, UpstreamPermitTimeoutPhase, UpstreamPermitWaitOutcome,
     };
-    use cogzilla_tiler::WorkingMemorySite;
 
     let http = engine.http_telemetry.snapshot();
     write_prom_header(
@@ -591,7 +689,11 @@ fn append_http_budget_origin_zarr_metrics(
     );
     for class in WorkloadClass::ALL {
         for outcome in HttpOutcome::ALL {
-            let labels = format!("class=\"{}\",outcome=\"{}\"", class.as_str(), outcome.as_str());
+            let labels = format!(
+                "class=\"{}\",outcome=\"{}\"",
+                class.as_str(),
+                outcome.as_str()
+            );
             write_prom_histogram_us_series(
                 out,
                 "cogzilla_http_handler_duration_seconds",
@@ -653,8 +755,18 @@ fn append_http_budget_origin_zarr_metrics(
     );
     for site in WorkingMemorySite::ALL {
         let d = wm_denials.sites[site.index()];
-        let _ = writeln!(out, "cogzilla_working_memory_reservation_denials_total{{site=\"{}\",reason=\"busy\"}} {}", site.as_str(), d.busy);
-        let _ = writeln!(out, "cogzilla_working_memory_reservation_denials_total{{site=\"{}\",reason=\"too_large\"}} {}", site.as_str(), d.too_large);
+        let _ = writeln!(
+            out,
+            "cogzilla_working_memory_reservation_denials_total{{site=\"{}\",reason=\"busy\"}} {}",
+            site.as_str(),
+            d.busy
+        );
+        let _ = writeln!(
+            out,
+            "cogzilla_working_memory_reservation_denials_total{{site=\"{}\",reason=\"too_large\"}} {}",
+            site.as_str(),
+            d.too_large
+        );
     }
 
     write_prom_header(
@@ -707,10 +819,30 @@ fn append_http_budget_origin_zarr_metrics(
     write_prom_scalars(
         out,
         &[
-            ("cogzilla_zarr_decoded_chunk_cache_bytes", MetricKind::Gauge, "Resident bytes in the Zarr decoded chunk cache.", zarr_stats.decoded_chunk_cache_bytes),
-            ("cogzilla_zarr_shard_index_cache_bytes", MetricKind::Gauge, "Resident bytes in the Zarr shard index cache.", zarr_stats.shard_index_cache_bytes),
-            ("cogzilla_zarr_decoded_chunk_cache_max_bytes", MetricKind::Gauge, "Configured byte budget for the Zarr decoded chunk cache.", engine.tiler.zarr_caches.decoded_chunks.max_bytes()),
-            ("cogzilla_zarr_shard_index_cache_max_bytes", MetricKind::Gauge, "Configured byte budget for the Zarr shard index cache.", engine.tiler.zarr_caches.shard_indexes.max_bytes()),
+            (
+                "cogzilla_zarr_decoded_chunk_cache_bytes",
+                MetricKind::Gauge,
+                "Resident bytes in the Zarr decoded chunk cache.",
+                zarr_stats.decoded_chunk_cache_bytes,
+            ),
+            (
+                "cogzilla_zarr_shard_index_cache_bytes",
+                MetricKind::Gauge,
+                "Resident bytes in the Zarr shard index cache.",
+                zarr_stats.shard_index_cache_bytes,
+            ),
+            (
+                "cogzilla_zarr_decoded_chunk_cache_max_bytes",
+                MetricKind::Gauge,
+                "Configured byte budget for the Zarr decoded chunk cache.",
+                engine.tiler.zarr_caches.decoded_chunks.max_bytes(),
+            ),
+            (
+                "cogzilla_zarr_shard_index_cache_max_bytes",
+                MetricKind::Gauge,
+                "Configured byte budget for the Zarr shard index cache.",
+                engine.tiler.zarr_caches.shard_indexes.max_bytes(),
+            ),
         ],
     );
 }
@@ -763,8 +895,18 @@ fn append_gpu_extended_metrics(gpu: &GpuSnapshot, out: &mut String) {
     write_prom_scalars(
         out,
         &[
-            ("cogzilla_gpu_coalescer_staging_splits_total", MetricKind::Counter, "Coalesced GPU jobs deferred to a subsequent batch due to batch staging byte cap.", c.staging_splits),
-            ("cogzilla_gpu_coalescer_ring_full_waits_total", MetricKind::Counter, "Blocking ring drains triggered because no free or immediately ready ring frame was available.", c.ring_full_waits),
+            (
+                "cogzilla_gpu_coalescer_staging_splits_total",
+                MetricKind::Counter,
+                "Coalesced GPU jobs deferred to a subsequent batch due to batch staging byte cap.",
+                c.staging_splits,
+            ),
+            (
+                "cogzilla_gpu_coalescer_ring_full_waits_total",
+                MetricKind::Counter,
+                "Blocking ring drains triggered because no free or immediately ready ring frame was available.",
+                c.ring_full_waits,
+            ),
         ],
     );
     write_prom_enum_counter(
@@ -786,13 +928,48 @@ fn append_gpu_extended_metrics(gpu: &GpuSnapshot, out: &mut String) {
     write_prom_scalars(
         out,
         &[
-            ("cogzilla_gpu_coalescer_pending_jobs", MetricKind::Gauge, "Current reserved jobs in the GPU coalescer including in-flight work through reply.", c.pending_jobs as u64),
-            ("cogzilla_gpu_coalescer_pending_limit_jobs", MetricKind::Gauge, "Configured pending-job admission cap for the GPU coalescer.", c.pending_limit_jobs as u64),
-            ("cogzilla_gpu_coalescer_ring_depth", MetricKind::Gauge, "Effective GPU coalescer ring depth after clamping.", c.ring_depth as u64),
-            ("cogzilla_gpu_coalescer_ring_in_flight", MetricKind::Gauge, "Currently submitted GPU coalescer ring frames awaiting worker retirement.", c.ring_in_flight as u64),
-            ("cogzilla_gpu_coalescer_staging_bytes", MetricKind::Gauge, "Total allocated staging buffer capacity across GPU coalescer ring frames.", c.staging_bytes),
-            ("cogzilla_gpu_coalescer_staging_peak_bytes", MetricKind::Gauge, "High-water mark of total allocated GPU coalescer staging buffer capacity.", c.staging_peak_bytes),
-            ("cogzilla_gpu_coalescer_batch_staging_limit_bytes", MetricKind::Gauge, "Per-batch staging byte limit used for GPU coalescer admission and splitting.", c.batch_staging_limit_bytes),
+            (
+                "cogzilla_gpu_coalescer_pending_jobs",
+                MetricKind::Gauge,
+                "Current reserved jobs in the GPU coalescer including in-flight work through reply.",
+                c.pending_jobs as u64,
+            ),
+            (
+                "cogzilla_gpu_coalescer_pending_limit_jobs",
+                MetricKind::Gauge,
+                "Configured pending-job admission cap for the GPU coalescer.",
+                c.pending_limit_jobs as u64,
+            ),
+            (
+                "cogzilla_gpu_coalescer_ring_depth",
+                MetricKind::Gauge,
+                "Effective GPU coalescer ring depth after clamping.",
+                c.ring_depth as u64,
+            ),
+            (
+                "cogzilla_gpu_coalescer_ring_in_flight",
+                MetricKind::Gauge,
+                "Currently submitted GPU coalescer ring frames awaiting worker retirement.",
+                c.ring_in_flight as u64,
+            ),
+            (
+                "cogzilla_gpu_coalescer_staging_bytes",
+                MetricKind::Gauge,
+                "Total allocated staging buffer capacity across GPU coalescer ring frames.",
+                c.staging_bytes,
+            ),
+            (
+                "cogzilla_gpu_coalescer_staging_peak_bytes",
+                MetricKind::Gauge,
+                "High-water mark of total allocated GPU coalescer staging buffer capacity.",
+                c.staging_peak_bytes,
+            ),
+            (
+                "cogzilla_gpu_coalescer_batch_staging_limit_bytes",
+                MetricKind::Gauge,
+                "Per-batch staging byte limit used for GPU coalescer admission and splitting.",
+                c.batch_staging_limit_bytes,
+            ),
         ],
     );
     write_prom_gauge_f64(
@@ -827,10 +1004,30 @@ fn append_gpu_extended_metrics(gpu: &GpuSnapshot, out: &mut String) {
     write_prom_scalars(
         out,
         &[
-            ("cogzilla_gpu_slab_cache_evictions_total", MetricKind::Counter, "Total LRU evictions from the GPU single-band slab cache.", gpu.slab_evictions),
-            ("cogzilla_gpu_multi_slab_cache_evictions_total", MetricKind::Counter, "Total LRU evictions from the GPU multi-band slab cache.", gpu.multi_slab_evictions),
-            ("cogzilla_gpu_slab_cache_max_bytes", MetricKind::Gauge, "Configured VRAM byte budget for the GPU single-band slab cache.", gpu.slab_max_bytes),
-            ("cogzilla_gpu_multi_slab_cache_max_bytes", MetricKind::Gauge, "Configured VRAM byte budget for the GPU multi-band slab cache.", gpu.multi_slab_max_bytes),
+            (
+                "cogzilla_gpu_slab_cache_evictions_total",
+                MetricKind::Counter,
+                "Total LRU evictions from the GPU single-band slab cache.",
+                gpu.slab_evictions,
+            ),
+            (
+                "cogzilla_gpu_multi_slab_cache_evictions_total",
+                MetricKind::Counter,
+                "Total LRU evictions from the GPU multi-band slab cache.",
+                gpu.multi_slab_evictions,
+            ),
+            (
+                "cogzilla_gpu_slab_cache_max_bytes",
+                MetricKind::Gauge,
+                "Configured VRAM byte budget for the GPU single-band slab cache.",
+                gpu.slab_max_bytes,
+            ),
+            (
+                "cogzilla_gpu_multi_slab_cache_max_bytes",
+                MetricKind::Gauge,
+                "Configured VRAM byte budget for the GPU multi-band slab cache.",
+                gpu.multi_slab_max_bytes,
+            ),
         ],
     );
 }
@@ -953,12 +1150,18 @@ fn append_pmtiles_metrics(state: &cogzilla_tiler::pmtiles::PmTilesState, out: &m
 pub(super) fn render_stats_json(engine: &TileEngine) -> String {
     let snap = MetricsSnapshot::capture(engine);
     let mut root = serde_json::Map::new();
-    root.insert("version".into(), serde_json::Value::from(env!("CARGO_PKG_VERSION")));
+    root.insert(
+        "version".into(),
+        serde_json::Value::from(env!("CARGO_PKG_VERSION")),
+    );
     root.insert("git_sha".into(), serde_json::json!(super::build_git_sha()));
     for e in &snap.core {
         root.insert(e.json_key.to_string(), e.json_value());
     }
-    root.insert("aimd".into(), serde_json::Value::Object(entries_to_json_map(&snap.aimd)));
+    root.insert(
+        "aimd".into(),
+        serde_json::Value::Object(entries_to_json_map(&snap.aimd)),
+    );
     root.insert(
         "working_memory".into(),
         serde_json::Value::Object(entries_to_json_map(&snap.working_memory)),
@@ -974,11 +1177,20 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
     let gpu = snap.gpu.map(|g| {
         let mut m = entries_to_json_map(&g.top);
         let mut slab = entries_to_json_map(&g.slab_entries);
-        slab.insert("max_bytes".into(), serde_json::Value::from(g.slab_max_bytes));
+        slab.insert(
+            "max_bytes".into(),
+            serde_json::Value::from(g.slab_max_bytes),
+        );
         let mut multi_slab = entries_to_json_map(&g.multi_slab_entries);
-        multi_slab.insert("max_bytes".into(), serde_json::Value::from(g.multi_slab_max_bytes));
+        multi_slab.insert(
+            "max_bytes".into(),
+            serde_json::Value::from(g.multi_slab_max_bytes),
+        );
         m.insert("slab_cache".into(), serde_json::Value::Object(slab));
-        m.insert("multi_slab_cache".into(), serde_json::Value::Object(multi_slab));
+        m.insert(
+            "multi_slab_cache".into(),
+            serde_json::Value::Object(multi_slab),
+        );
         serde_json::Value::Object(m)
     });
     root.insert("gpu".into(), gpu.unwrap_or(serde_json::Value::Null));
@@ -999,8 +1211,14 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
     #[cfg(not(feature = "pgstac"))]
     let pgstac_val = serde_json::Value::Null;
     root.insert("pgstac".into(), pgstac_val);
-    root.insert("zarr".into(), super::zarr::zarr_stats_json(&engine.tiler.zarr_caches));
-    root.insert("pmtiles".into(), super::pmtiles::pmtiles_stats_json(&engine.tiler.pmtiles));
+    root.insert(
+        "zarr".into(),
+        super::zarr::zarr_stats_json(&engine.tiler.zarr_caches),
+    );
+    root.insert(
+        "pmtiles".into(),
+        super::pmtiles::pmtiles_stats_json(&engine.tiler.pmtiles),
+    );
 
     serde_json::Value::Object(root).to_string()
 }
@@ -1024,10 +1242,30 @@ pub(super) fn render_prometheus_metrics(engine: &TileEngine) -> String {
     #[cfg(feature = "pgstac")]
     if let Some(s) = &snap.pgstac {
         let pg_entries = [
-            MetricEntry::gauge("pool_size", "cogzilla_pgstac_pool_size", "Current pgSTAC connection pool size.", s.pool_size as u64),
-            MetricEntry::gauge("pool_available", "cogzilla_pgstac_pool_available", "Available idle pgSTAC connections.", s.pool_available as u64),
-            MetricEntry::gauge("pool_waiting", "cogzilla_pgstac_pool_waiting", "Tasks waiting for a pgSTAC connection.", s.pool_waiting as u64),
-            MetricEntry::gauge("cache_entries", "cogzilla_pgstac_cache_entries", "Total entries across pgSTAC TTL caches.", s.total_cache_entries() as u64),
+            MetricEntry::gauge(
+                "pool_size",
+                "cogzilla_pgstac_pool_size",
+                "Current pgSTAC connection pool size.",
+                s.pool_size as u64,
+            ),
+            MetricEntry::gauge(
+                "pool_available",
+                "cogzilla_pgstac_pool_available",
+                "Available idle pgSTAC connections.",
+                s.pool_available as u64,
+            ),
+            MetricEntry::gauge(
+                "pool_waiting",
+                "cogzilla_pgstac_pool_waiting",
+                "Tasks waiting for a pgSTAC connection.",
+                s.pool_waiting as u64,
+            ),
+            MetricEntry::gauge(
+                "cache_entries",
+                "cogzilla_pgstac_cache_entries",
+                "Total entries across pgSTAC TTL caches.",
+                s.total_cache_entries() as u64,
+            ),
         ];
         write_prom_entries(&mut out, &pg_entries);
     }

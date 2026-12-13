@@ -1,7 +1,12 @@
 use super::*;
 use crate::{ChunkKeyEncoding, CodecSpec};
 
-fn make_meta(shape: Vec<u64>, dtype: SampleType, endian: Endianness, codecs: Vec<CodecSpec>) -> ArrayMeta {
+fn make_meta(
+    shape: Vec<u64>,
+    dtype: SampleType,
+    endian: Endianness,
+    codecs: Vec<CodecSpec>,
+) -> ArrayMeta {
     ArrayMeta {
         version: ZarrVersion::V3,
         shape: shape.clone(),
@@ -34,26 +39,54 @@ fn v2_filters(dtype: &str, shape: &[u64], filters: Value) -> ArrayMeta {
 fn numcodecs_wire_dtypes_and_shuffle_default() {
     use serde_json::json;
     let shuffle = v2_filters("|u1", &[8], json!([{"id":"shuffle"}]));
-    assert_eq!(decode_chunk_bytes(&shuffle, &[1, 5, 2, 6, 3, 7, 4, 8], "0").unwrap(), [1, 2, 3, 4, 5, 6, 7, 8]);
-    let delta = v2_filters("<f2", &[3], json!([{"id":"delta","dtype":"<f2","astype":"<f4"}]));
-    let raw: Vec<_> = [0.25f32, 2048.0, -2048.0].into_iter().flat_map(f32::to_le_bytes).collect();
+    assert_eq!(
+        decode_chunk_bytes(&shuffle, &[1, 5, 2, 6, 3, 7, 4, 8], "0").unwrap(),
+        [1, 2, 3, 4, 5, 6, 7, 8]
+    );
+    let delta = v2_filters(
+        "<f2",
+        &[3],
+        json!([{"id":"delta","dtype":"<f2","astype":"<f4"}]),
+    );
+    let raw: Vec<_> = [0.25f32, 2048.0, -2048.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
     let got = decode_chunk_bytes(&delta, &raw, "0").unwrap();
-    let vals: Vec<_> = got.as_chunks::<2>().0.iter().map(|&b| half::f16::from_ne_bytes(b).to_f32()).collect();
+    let vals: Vec<_> = got
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| half::f16::from_ne_bytes(b).to_f32())
+        .collect();
     assert_eq!(vals, [0.25, 2048.0, 0.25]);
     let fixed = v2_filters(
         "|u1",
         &[1],
         json!([{"id":"fixedscaleoffset","dtype":"|u1","astype":"<i2","offset":10.0,"scale":0.09}]),
     );
-    assert_eq!(decode_chunk_bytes(&fixed, &(-1i16).to_le_bytes(), "0").unwrap(), [255]);
+    assert_eq!(
+        decode_chunk_bytes(&fixed, &(-1i16).to_le_bytes(), "0").unwrap(),
+        [255]
+    );
 
-    let bits = v2_filters("<f4", &[1], json!([{"id":"bitround","keepbits":8},{"id":"delta","dtype":"<i4"}]));
-    assert_eq!(decode_chunk_bytes(&bits, &0x3fa00000i32.to_le_bytes(), "0").unwrap(), 1.25f32.to_ne_bytes());
+    let bits = v2_filters(
+        "<f4",
+        &[1],
+        json!([{"id":"bitround","keepbits":8},{"id":"delta","dtype":"<i4"}]),
+    );
+    assert_eq!(
+        decode_chunk_bytes(&bits, &0x3fa00000i32.to_le_bytes(), "0").unwrap(),
+        1.25f32.to_ne_bytes()
+    );
     let v3 = make_meta(
         vec![1],
         SampleType::Uint8,
         Endianness::Little,
-        vec![CodecSpec { name: "bitround".into(), configuration: json!({"keepbits":3}) }],
+        vec![CodecSpec {
+            name: "bitround".into(),
+            configuration: json!({"keepbits":3}),
+        }],
     );
     assert_eq!(decode_chunk_bytes(&v3, &[0xc0], "c/0").unwrap(), [192]);
 }
@@ -63,13 +96,32 @@ fn crc32c_prefix_in_numeric_string_and_streamed_plane() {
     let filters = serde_json::json!([{"id":"crc32c","location":"start"}]);
     let numbers = v2_filters("|u1", &[3, 1, 3], filters.clone());
     let strings = v2_filters("|S9", &[1], filters);
-    let raw = [0x83, 0x92, 0x06, 0xe3, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9'];
-    assert_eq!(decode_chunk_bytes(&numbers, &raw, "0").unwrap(), b"123456789");
-    assert_eq!(decode_string_chunk(&strings, &raw, "0", 1).unwrap(), ["123456789"]);
-    let plan = PlaneSlicePlan::try_compile(&numbers, &numbers.shape, &numbers.codecs, 1, 2, &[(0, 1)], "0")
-        .unwrap()
-        .unwrap();
-    assert_eq!(plan.extract_plane_bytes(&raw, "0").unwrap().as_ref(), b"456");
+    let raw = [
+        0x83, 0x92, 0x06, 0xe3, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9',
+    ];
+    assert_eq!(
+        decode_chunk_bytes(&numbers, &raw, "0").unwrap(),
+        b"123456789"
+    );
+    assert_eq!(
+        decode_string_chunk(&strings, &raw, "0", 1).unwrap(),
+        ["123456789"]
+    );
+    let plan = PlaneSlicePlan::try_compile(
+        &numbers,
+        &numbers.shape,
+        &numbers.codecs,
+        1,
+        2,
+        &[(0, 1)],
+        "0",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        plan.extract_plane_bytes(&raw, "0").unwrap().as_ref(),
+        b"456"
+    );
     let mut bad = raw;
     bad[0] ^= 1;
     assert!(plan.extract_plane_bytes(&bad, "0").is_err());
@@ -77,7 +129,11 @@ fn crc32c_prefix_in_numeric_string_and_streamed_plane() {
 
 #[test]
 fn blosc_wrapped_gzip_has_variable_intermediate_length() {
-    let meta = v2_filters("|u1", &[1], serde_json::json!([{"id":"gzip"},{"id":"blosc"}]));
+    let meta = v2_filters(
+        "|u1",
+        &[1],
+        serde_json::json!([{"id":"gzip"},{"id":"blosc"}]),
+    );
     // Numcodecs 0.17.1 Blosc wrapping a 21-byte gzip stream.
     let raw = b64_decode("AgEzARUAAAAVAAAAJQAAAB+LCAAAAAAAAhPTAgBbJrkJAQAAAA==");
     assert_eq!(decode_chunk_bytes(&meta, &raw, "0").unwrap(), [42]);
@@ -170,14 +226,20 @@ fn zlib_and_lz4_block_and_frame_decode_cleanly() {
             configuration: Value::Null,
         }],
     );
-    assert_eq!(decode_chunk_bytes(&meta_lz4, &lz4_raw, "0.0").unwrap(), small);
+    assert_eq!(
+        decode_chunk_bytes(&meta_lz4, &lz4_raw, "0.0").unwrap(),
+        small
+    );
 
     // LZ4 frame with uncompressed block
     let mut lz4_frame = vec![0x04, 0x22, 0x4D, 0x18, 0x60, 0x40, 0x82];
     lz4_frame.extend_from_slice(&(0x8000_0000u32 | 16).to_le_bytes());
     lz4_frame.extend_from_slice(&small);
     lz4_frame.extend_from_slice(&0u32.to_le_bytes());
-    assert_eq!(decode_chunk_bytes(&meta_lz4, &lz4_frame, "0.0").unwrap(), small);
+    assert_eq!(
+        decode_chunk_bytes(&meta_lz4, &lz4_frame, "0.0").unwrap(),
+        small
+    );
 }
 
 #[test]
@@ -226,7 +288,12 @@ fn truncated_and_oversized_payloads_never_panic_or_overallocate() {
     assert!(decode_chunk_bytes(&meta_lz4, &hostile, "c/0/0").is_err());
 
     // Chunk shape exceeding MAX_DECODED_CHUNK_BYTES (e.g. 10000 x 10000 f32 = 400 MB)
-    let huge = make_meta(vec![10000, 10000], SampleType::Float32, Endianness::Little, vec![]);
+    let huge = make_meta(
+        vec![10000, 10000],
+        SampleType::Float32,
+        Endianness::Little,
+        vec![],
+    );
     let err = decode_chunk_bytes(&huge, &[], "c/0/0").unwrap_err();
     assert!(matches!(err, ZarrError::ChunkTooLarge { .. }), "{err}");
 }
@@ -262,11 +329,17 @@ fn zarr_v3_crc32c_codec_verifies_and_rejects_corrupt_or_truncated_payloads() {
     let mut bad = with_crc.clone();
     bad[0] ^= 0x01;
     let err = decode_chunk_bytes(&meta, &bad, "c/0/0").unwrap_err();
-    assert!(matches!(err, ZarrError::Codec { ref codec, .. } if codec == "crc32c"), "{err}");
+    assert!(
+        matches!(err, ZarrError::Codec { ref codec, .. } if codec == "crc32c"),
+        "{err}"
+    );
 
     // Truncated (< 4 bytes) -> Codec error
     let err_short = decode_chunk_bytes(&meta, &[1, 2, 3], "c/0/0").unwrap_err();
-    assert!(matches!(err_short, ZarrError::Codec { ref codec, .. } if codec == "crc32c"), "{err_short}");
+    assert!(
+        matches!(err_short, ZarrError::Codec { ref codec, .. } if codec == "crc32c"),
+        "{err_short}"
+    );
 }
 
 #[test]
@@ -324,11 +397,17 @@ fn hdf5_fletcher32_matches_spec_odd_even_multiblock_and_rejects_corruption() {
         }],
     );
     let err = decode_chunk_bytes(&meta_only_f, &corrupt_f, "c/0/0").unwrap_err();
-    assert!(matches!(err, ZarrError::Codec { ref codec, .. } if codec == "fletcher32"), "{err}");
+    assert!(
+        matches!(err, ZarrError::Codec { ref codec, .. } if codec == "fletcher32"),
+        "{err}"
+    );
 
     // Truncated (< 4 bytes) -> Codec error
     let err_short = decode_chunk_bytes(&meta_only_f, &[1, 2, 3], "c/0/0").unwrap_err();
-    assert!(matches!(err_short, ZarrError::Codec { ref codec, .. } if codec == "fletcher32"), "{err_short}");
+    assert!(
+        matches!(err_short, ZarrError::Codec { ref codec, .. } if codec == "fletcher32"),
+        "{err_short}"
+    );
     assert_eq!(with_trailer.len(), 1029);
 }
 
@@ -613,7 +692,12 @@ fn python_parity_fixedscaleoffset_nan_propagation_and_errors() {
         .collect();
     assert_eq!(
         bits,
-        [4622100592565682176, 9221120237041090560, 13838435755002691584, 0]
+        [
+            4622100592565682176,
+            9221120237041090560,
+            13838435755002691584,
+            0
+        ]
     );
 
     // scale == 0.0 -> ZarrError::Codec
@@ -627,7 +711,10 @@ fn python_parity_fixedscaleoffset_nan_propagation_and_errors() {
         }],
     );
     let err = decode_chunk_bytes(&zero_scale, &[0u8; 8], "c/0/0").unwrap_err();
-    assert!(matches!(err, ZarrError::Codec { ref codec, .. } if codec == "fixedscaleoffset"), "{err}");
+    assert!(
+        matches!(err, ZarrError::Codec { ref codec, .. } if codec == "fixedscaleoffset"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -698,7 +785,12 @@ fn python_parity_bitround_quantize_and_astype_v2_and_v3() {
         .collect();
     assert_eq!(
         v3_bits,
-        [4608237949962682368, 13890029238624452608, 4548688400202334208, 4631178160564600832]
+        [
+            4608237949962682368,
+            13890029238624452608,
+            4548688400202334208,
+            4631178160564600832
+        ]
     );
 
     // V2 quantize + bitround + zstd
@@ -712,7 +804,14 @@ fn python_parity_bitround_quantize_and_astype_v2_and_v3() {
         .collect();
     assert_eq!(
         v2_bits,
-        [0, 4596380816568745984, 4600884416196116480, 4603576020660912128, 4605379219730464768, 4607182418800017408]
+        [
+            0,
+            4596380816568745984,
+            4600884416196116480,
+            4603576020660912128,
+            4605379219730464768,
+            4607182418800017408
+        ]
     );
 
     // Invalid bitround keepbits > 23 for float32 -> Codec error
@@ -726,7 +825,10 @@ fn python_parity_bitround_quantize_and_astype_v2_and_v3() {
         }],
     );
     let err = decode_chunk_bytes(&bad_br, &[0u8; 16], "c/0/0").unwrap_err();
-    assert!(matches!(err, ZarrError::Codec { ref codec, .. } if codec == "bitround"), "{err}");
+    assert!(
+        matches!(err, ZarrError::Codec { ref codec, .. } if codec == "bitround"),
+        "{err}"
+    );
 
     // Invalid quantize on integer dtype -> Codec error
     let bad_q = make_meta(
@@ -739,7 +841,10 @@ fn python_parity_bitround_quantize_and_astype_v2_and_v3() {
         }],
     );
     let err_q = decode_chunk_bytes(&bad_q, &[0u8; 8], "c/0/0").unwrap_err();
-    assert!(matches!(err_q, ZarrError::Codec { ref codec, .. } if codec == "quantize"), "{err_q}");
+    assert!(
+        matches!(err_q, ZarrError::Codec { ref codec, .. } if codec == "quantize"),
+        "{err_q}"
+    );
 }
 
 #[test]
@@ -790,7 +895,10 @@ fn transpose_combined_with_fixedscaleoffset_tracks_wire_vs_logical_elem_size() {
         vec![t_codec.clone(), t_codec],
     );
     let raw = [0u8, 1, 2, 3, 4, 5];
-    assert_eq!(decode_chunk_bytes(&chained_meta, &raw, "c/0/0").unwrap(), raw);
+    assert_eq!(
+        decode_chunk_bytes(&chained_meta, &raw, "c/0/0").unwrap(),
+        raw
+    );
 }
 
 #[test]
@@ -839,7 +947,8 @@ fn python_parity_pcodec_all_dtypes_multichunk_v2_v3_and_fso() {
         .collect();
     assert_eq!(f32_be_got, [1.25_f32, -2.5, 3.75, 0.0]);
 
-    let f64_raw = b64_decode("cGNvIQMAAgEEAQYDAAAAQgDg///////d8gcAAAAAAABCFjAAAAAAAABmOWAAAAAAAAAAecAAYwAA");
+    let f64_raw =
+        b64_decode("cGNvIQMAAgEEAQYDAAAAQgDg///////d8gcAAAAAAABCFjAAAAAAAABmOWAAAAAAAAAAecAAYwAA");
     let f64_meta = ArrayMeta::from_v2(
         br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<f8","compressor":{"id":"pcodec","level":4}}"#,
         None,
@@ -919,7 +1028,9 @@ fn python_parity_pcodec_all_dtypes_multichunk_v2_v3_and_fso() {
     assert_eq!(u32_got, [0u32, 100_000, 5_000_000, 4_000_000_000]);
 
     // Multi-pco-chunk stream (10 elements across multiple pco chunks, V3 bare pcodec without bytes)
-    let mc_raw = b64_decode("cGNvIQMAgwIEAQUDAAAAEAD4///9AQEAAAAAAACAAAEAQEABAACABQIAAAAQAAAAAALGAAAAAAAAUAAAgAUCAAAAEAAAAIAHtgAAAAAAAAgAgAMA");
+    let mc_raw = b64_decode(
+        "cGNvIQMAgwIEAQUDAAAAEAD4///9AQEAAAAAAACAAAEAQEABAACABQIAAAAQAAAAAALGAAAAAAAAUAAAgAUCAAAAEAAAAIAHtgAAAAAAAAgAgAMA",
+    );
     let mc_meta = make_meta(
         vec![10],
         SampleType::Float32,
@@ -1027,7 +1138,10 @@ fn hostile_pcodec_oversized_counts_truncated_and_dtype_mismatch_fail_safely() {
         }],
     );
     let err_over = decode_chunk_bytes(&meta_2, &big_hint_pco, "c/0/0").unwrap_err();
-    assert!(matches!(err_over, ZarrError::Codec { ref codec, .. } if codec == "pcodec"), "{err_over}");
+    assert!(
+        matches!(err_over, ZarrError::Codec { ref codec, .. } if codec == "pcodec"),
+        "{err_over}"
+    );
 
     // Dtype mismatch (f32 stream decoded as i32)
     let meta_i32 = make_meta(
@@ -1040,11 +1154,17 @@ fn hostile_pcodec_oversized_counts_truncated_and_dtype_mismatch_fail_safely() {
         }],
     );
     let err_dt = decode_chunk_bytes(&meta_i32, &big_hint_pco, "c/0/0").unwrap_err();
-    assert!(matches!(err_dt, ZarrError::Codec { ref codec, .. } if codec == "pcodec"), "{err_dt}");
+    assert!(
+        matches!(err_dt, ZarrError::Codec { ref codec, .. } if codec == "pcodec"),
+        "{err_dt}"
+    );
 
     // Truncated header
     let err_trunc = decode_chunk_bytes(&meta_4, b"pco!", "c/0/0").unwrap_err();
-    assert!(matches!(err_trunc, ZarrError::Codec { ref codec, .. } if codec == "pcodec"), "{err_trunc}");
+    assert!(
+        matches!(err_trunc, ZarrError::Codec { ref codec, .. } if codec == "pcodec"),
+        "{err_trunc}"
+    );
 
     // Unsupported dtype (uint8)
     let meta_u8 = make_meta(
@@ -1057,5 +1177,8 @@ fn hostile_pcodec_oversized_counts_truncated_and_dtype_mismatch_fail_safely() {
         }],
     );
     let err_u8 = decode_chunk_bytes(&meta_u8, &[], "c/0").unwrap_err();
-    assert!(matches!(err_u8, ZarrError::Codec { ref codec, .. } if codec == "pcodec"), "{err_u8}");
+    assert!(
+        matches!(err_u8, ZarrError::Codec { ref codec, .. } if codec == "pcodec"),
+        "{err_u8}"
+    );
 }

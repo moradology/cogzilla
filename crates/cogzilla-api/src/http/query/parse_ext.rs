@@ -1,18 +1,24 @@
+use super::parse::{set_bool, set_opt_bool};
+use crate::http::parse_coord_crs_with_epsg;
+use crate::http::parsing::{
+    parse_ext_format, parse_pixel_selection, parse_u8_like, parse_u32_like, percent_decode,
+    percent_decode_opts,
+};
+use crate::http::query::types::{
+    ParsedQuery, QueryErrorKind, QueryParseError, RescaleSpec, parse_bool_encoded,
+    parse_histogram_bins_spec, parse_histogram_range_spec, parse_nodata_value, parse_resample_mode,
+    validate_stac_datetime_range,
+};
+use crate::http::query::{QueryDialect, decode_non_empty, push_sel_spec};
 use cogzilla_tiler::ColormapName;
 #[cfg(test)]
 use cogzilla_tiler::ResampleMode;
-use crate::http::parse_coord_crs_with_epsg;
-use crate::http::parsing::{parse_ext_format, parse_pixel_selection, parse_u32_like, parse_u8_like, percent_decode, percent_decode_opts};
-use crate::http::query::{QueryDialect, decode_non_empty, push_sel_spec};
-use crate::http::query::types::{ParsedQuery, QueryErrorKind, QueryParseError, RescaleSpec, parse_bool_encoded, parse_histogram_bins_spec, parse_histogram_range_spec, parse_nodata_value, parse_resample_mode, validate_stac_datetime_range};
-use super::parse::{set_bool, set_opt_bool};
 
 const EXPR_PLUS_MARKERS: &[&str] = &[
-    "%2b", "+-", "-+", "+*", "*+", "+/", "/+", "+^", "^+", "++", "+(", ")+", ",+",
-    "+%2f", "%2f+", "+%2a", "%2a+", "+%5e", "%5e+", "+%28", "%28+", "+%29", "%29+", "%2c+",
-    "+%3c", "%3c+", "+%3e", "%3e+", "+%3d", "%3d+", "+%21", "%21+", "+%3b", "%3b+",
-    "+<", "<+", "+>", ">+", "+=", "=+", "+!", "+;", ";+", "+&", "&+", "+|", "|+", "+~",
-    "+%26", "%26+", "+%7c", "%7c+", "+%7e",
+    "%2b", "+-", "-+", "+*", "*+", "+/", "/+", "+^", "^+", "++", "+(", ")+", ",+", "+%2f", "%2f+",
+    "+%2a", "%2a+", "+%5e", "%5e+", "+%28", "%28+", "+%29", "%29+", "%2c+", "+%3c", "%3c+", "+%3e",
+    "%3e+", "+%3d", "%3d+", "+%21", "%21+", "+%3b", "%3b+", "+<", "<+", "+>", ">+", "+=", "=+",
+    "+!", "+;", ";+", "+&", "&+", "+|", "|+", "+~", "+%26", "%26+", "+%7c", "%7c+", "+%7e",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -20,7 +26,11 @@ pub(super) enum ScaleTileSizeError {
     #[error("expected scale in 1..=4")]
     OutOfRange,
     #[error("scale={scale} produces tile size {tile_size} exceeding maximum {max_tile_size}")]
-    ExceedsMax { scale: u32, tile_size: u32, max_tile_size: u32 },
+    ExceedsMax {
+        scale: u32,
+        tile_size: u32,
+        max_tile_size: u32,
+    },
 }
 
 pub(super) fn checked_scale_tilesize(sc: u32, max_ts: u32) -> Result<u32, ScaleTileSizeError> {
@@ -40,7 +50,13 @@ pub(super) fn checked_scale_tilesize(sc: u32, max_ts: u32) -> Result<u32, ScaleT
 
 fn set_crs(dst: &mut Option<(cogzilla_tiler::CrsModel, u16)>, v: &str, bad: &mut impl FnMut(&str)) {
     match parse_coord_crs_with_epsg(&percent_decode(v)) {
-        Ok((crs, epsg)) => if let Ok(e) = u16::try_from(epsg) { *dst = Some((crs, e)); } else { bad("unsupported EPSG code"); }
+        Ok((crs, epsg)) => {
+            if let Ok(e) = u16::try_from(epsg) {
+                *dst = Some((crs, e));
+            } else {
+                bad("unsupported EPSG code");
+            }
+        }
         Err(msg) => bad(&msg),
     }
 }
@@ -55,10 +71,15 @@ pub(super) enum ColormapChoice {
 
 impl ColormapChoice {
     pub(super) fn apply(self, pq: &mut ParsedQuery) {
-        if pq.colormap_name_set { return; }
+        if pq.colormap_name_set {
+            return;
+        }
         match self {
             Self::Default => {}
-            Self::Named(name) => { pq.colormap = name; pq.colormap_explicit = true; }
+            Self::Named(name) => {
+                pq.colormap = name;
+                pq.colormap_explicit = true;
+            }
             Self::Custom(json) => pq.custom_colormap_json = Some(json),
         }
     }
@@ -91,14 +112,15 @@ pub(super) fn parse_extended_param(
                     continue;
                 };
                 let (a, b) = (a.trim(), b.trim());
-                if let (Some(pa), Some(pb)) = (
-                    a.strip_prefix(['p', 'P']),
-                    b.strip_prefix(['p', 'P']),
-                ) {
+                if let (Some(pa), Some(pb)) =
+                    (a.strip_prefix(['p', 'P']), b.strip_prefix(['p', 'P']))
+                {
                     match (pa.parse::<f32>(), pb.parse::<f32>()) {
                         (Ok(lo), Ok(hi))
-                            if lo.is_finite() && hi.is_finite()
-                                && (0.0..=100.0).contains(&lo) && (0.0..=100.0).contains(&hi) =>
+                            if lo.is_finite()
+                                && hi.is_finite()
+                                && (0.0..=100.0).contains(&lo)
+                                && (0.0..=100.0).contains(&hi) =>
                         {
                             pq.rescale.push(RescaleSpec::Percentile(lo, hi));
                         }
@@ -170,7 +192,11 @@ pub(super) fn parse_extended_param(
                     pq.nodata = Some(nd);
                     let trimmed = decoded.trim();
                     let int_tok = match trimmed.split_once('.') {
-                        Some((head, frac)) if !frac.is_empty() && frac.bytes().all(|b| b == b'0') => head,
+                        Some((head, frac))
+                            if !frac.is_empty() && frac.bytes().all(|b| b == b'0') =>
+                        {
+                            head
+                        }
                         _ => trimmed,
                     };
                     pq.nodata_i64 = int_tok.parse::<i64>().ok();
@@ -203,12 +229,28 @@ pub(super) fn parse_extended_param(
             Some(s) => pq.dem_url = Some(s),
             None => bad("expected non-empty DEM URI"),
         },
-        "id_field" => if let Some(s) = decode_non_empty(v) { pq.id_field = Some(s); },
-        "variable" => if let Some(s) = decode_non_empty(v) { pq.zarr_variable = Some(s); },
-        "filter" => if let Some(s) = decode_non_empty(v) { pq.filter = Some(s); },
+        "id_field" => {
+            if let Some(s) = decode_non_empty(v) {
+                pq.id_field = Some(s);
+            }
+        }
+        "variable" => {
+            if let Some(s) = decode_non_empty(v) {
+                pq.zarr_variable = Some(s);
+            }
+        }
+        "filter" => {
+            if let Some(s) = decode_non_empty(v) {
+                pq.filter = Some(s);
+            }
+        }
         "columns" => {
             let cols = pq.columns.get_or_insert_with(Vec::new);
-            for item in percent_decode(v).split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for item in percent_decode(v)
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if !cols.iter().any(|c| c == item) {
                     cols.push(item.to_string());
                 }
@@ -232,7 +274,11 @@ pub(super) fn parse_extended_param(
         "bbox-crs" | "bbox_crs" => set_crs(&mut pq.bbox_crs, v, &mut bad),
         "resample" | "resampling" | "reproject" => {
             let is_reproject = k == "reproject";
-            let dst = if is_reproject { &mut pq.reproject } else { &mut pq.resample };
+            let dst = if is_reproject {
+                &mut pq.reproject
+            } else {
+                &mut pq.resample
+            };
             let dec = percent_decode(v);
             match dialect.parse_resample(k, &dec) {
                 Some(m) => *dst = m,
@@ -241,7 +287,11 @@ pub(super) fn parse_extended_param(
                     // are enforced by route-local strict validators so 422 shapes and canonical
                     // `resampling` over `resample` alias precedence remain exact.
                     if parse_resample_mode(&dec.trim().to_ascii_lowercase()).is_none() {
-                        bad(if is_reproject { "unsupported reproject method" } else { "unsupported resampling method" });
+                        bad(if is_reproject {
+                            "unsupported reproject method"
+                        } else {
+                            "unsupported resampling method"
+                        });
                     }
                     *dst = super::spec::DEFAULT_RESAMPLE;
                 }
@@ -315,21 +365,36 @@ pub(super) fn parse_extended_param(
             _ => bad("expected padding in 0..=64"),
         },
         "minzoom" | "maxzoom" => match parse_u8_like(v) {
-            Some(z) if z <= 30 => if k == "minzoom" { pq.minzoom = Some(z); } else { pq.maxzoom = Some(z); },
+            Some(z) if z <= 30 => {
+                if k == "minzoom" {
+                    pq.minzoom = Some(z);
+                } else {
+                    pq.maxzoom = Some(z);
+                }
+            }
             _ => bad(&format!("expected {k} in 0..=30")),
         },
         "width" | "height" => match parse_u32_like(v) {
-            Some(n) if (1..=4096).contains(&n) => if k == "width" { pq.width = Some(n); } else { pq.height = Some(n); },
+            Some(n) if (1..=4096).contains(&n) => {
+                if k == "width" {
+                    pq.width = Some(n);
+                } else {
+                    pq.height = Some(n);
+                }
+            }
             _ => bad(&format!("expected {k} in 1..=4096")),
         },
         "tile_format" => {
             let fmt = super::types::decode_format_alias(v);
             if !fmt.is_empty()
-                && (parse_ext_format(&fmt, None, 85).is_ok() || matches!(fmt.as_str(), "mvt" | "pbf" | "geojson"))
+                && (parse_ext_format(&fmt, None, 85).is_ok()
+                    || matches!(fmt.as_str(), "mvt" | "pbf" | "geojson"))
             {
                 pq.tile_format = Some(fmt);
             } else {
-                bad("unsupported tile_format (use png, webp, jpg, avif, jxl, f32, npy, mvt, pbf, or geojson)");
+                bad(
+                    "unsupported tile_format (use png, webp, jpg, avif, jxl, f32, npy, mvt, pbf, or geojson)",
+                );
             }
         }
         "orientation" => match v.to_ascii_lowercase().as_str() {
@@ -338,7 +403,11 @@ pub(super) fn parse_extended_param(
             _ => bad("expected horizontal or vertical"),
         },
         "p" => {
-            for tok in percent_decode(v).split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for tok in percent_decode(v)
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 match tok.parse::<f64>() {
                     Ok(p) if p.is_finite() && (0.0..=100.0).contains(&p) => pq.percentiles.push(p),
                     _ => bad("expected percentile p in 0..=100"),
@@ -354,7 +423,11 @@ pub(super) fn parse_extended_param(
             Err(msg) => bad(msg),
         },
         "c" => {
-            for tok in percent_decode(v).split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for tok in percent_decode(v)
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 match tok.parse::<f64>() {
                     Ok(c) if c.is_finite() => pq.categories.push(c),
                     _ => bad("expected numeric category value"),
@@ -389,21 +462,21 @@ pub(super) fn parse_extended_param(
         _ if k.starts_with("pixel_selection_") => {
             bad("at most 4 temporal windows (pixel_selection_a..pixel_selection_d) are supported");
         }
-        "datetime" => if let Some(s) = decode_non_empty(v) {
-            pq.datetime = Some(s.clone());
-            pq.datetimes.push(s);
-        },
-        "datetime_a" | "datetime_b" | "datetime_c" | "datetime_d" => {
-            match decode_non_empty(v) {
-                Some(s) if validate_stac_datetime_range(&s) => match k {
-                    "datetime_a" => pq.datetime_a = Some(s),
-                    "datetime_b" => pq.datetime_b = Some(s),
-                    "datetime_c" => pq.datetime_c = Some(s),
-                    _ => pq.datetime_d = Some(s),
-                },
-                _ => bad("expected valid RFC3339 datetime or interval (e.g. 2025-07-01/2025-08-01)"),
+        "datetime" => {
+            if let Some(s) = decode_non_empty(v) {
+                pq.datetime = Some(s.clone());
+                pq.datetimes.push(s);
             }
         }
+        "datetime_a" | "datetime_b" | "datetime_c" | "datetime_d" => match decode_non_empty(v) {
+            Some(s) if validate_stac_datetime_range(&s) => match k {
+                "datetime_a" => pq.datetime_a = Some(s),
+                "datetime_b" => pq.datetime_b = Some(s),
+                "datetime_c" => pq.datetime_c = Some(s),
+                _ => pq.datetime_d = Some(s),
+            },
+            _ => bad("expected valid RFC3339 datetime or interval (e.g. 2025-07-01/2025-08-01)"),
+        },
         _ if k.starts_with("datetime_") => {
             bad("at most 4 temporal windows (datetime_a..datetime_d) are supported");
         }
@@ -433,7 +506,11 @@ pub(super) fn parse_extended_param(
         },
         "group" => pq.zarr_group = Some(percent_decode(v)),
         "sel" => push_sel_spec(&mut pq.zarr_sel, &percent_decode(v)),
-        "decode_times" => if let Some(b) = parse_bool_encoded(v) { pq.zarr_decode_times = b; },
+        "decode_times" => {
+            if let Some(b) = parse_bool_encoded(v) {
+                pq.zarr_decode_times = b;
+            }
+        }
         "rpc_height" => match percent_decode(v).trim().parse::<f64>() {
             Ok(h) if h.is_finite() => pq.rpc_height = Some(h),
             _ => bad("expected finite elevation in metres"),
@@ -444,7 +521,11 @@ pub(super) fn parse_extended_param(
         },
         "collections" => {
             pq.collections.extend(
-                percent_decode(v).split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                percent_decode(v)
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
             );
         }
         "filter-lang" | "filter_lang" => {
@@ -468,8 +549,12 @@ pub(super) fn parse_extended_param(
         "tiff_predictor" => match percent_decode(v).to_ascii_lowercase().as_str() {
             "auto" => pq.tiff_predictor = None,
             "1" | "none" => pq.tiff_predictor = Some(cogzilla_tiler::Predictor::None),
-            "2" | "horizontal" => pq.tiff_predictor = Some(cogzilla_tiler::Predictor::HorizontalInt),
-            "3" | "floating_point" | "fp" => pq.tiff_predictor = Some(cogzilla_tiler::Predictor::FloatingPoint),
+            "2" | "horizontal" => {
+                pq.tiff_predictor = Some(cogzilla_tiler::Predictor::HorizontalInt)
+            }
+            "3" | "floating_point" | "fp" => {
+                pq.tiff_predictor = Some(cogzilla_tiler::Predictor::FloatingPoint)
+            }
             _ => bad("expected auto, 1 (none), 2 (horizontal), or 3 (floating_point)"),
         },
         "tiff_tile_size" => match parse_u32_like(v) {

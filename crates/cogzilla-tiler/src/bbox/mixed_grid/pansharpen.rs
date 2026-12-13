@@ -4,11 +4,11 @@ use std::sync::Arc;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use std::sync::atomic::Ordering;
 
+use crate::PolygonMask;
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
-use crate::PolygonMask;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use futures_util::future::try_join;
 
@@ -19,12 +19,12 @@ use crate::bbox::grid::cogs_share_base_grid;
 use crate::bbox::resolved_grid::{ResolvedCogGrid, resolve_grid_with_ortho};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use crate::gpu::GpuBackend;
 use crate::ortho::OrthoOptions;
+use crate::plan::RenderStyle;
 
 use super::{inv3, le_bytes_to_f32_vec, pad_bbox_for_halo, slot_band_at, wrap_raw_or_npy};
 
@@ -37,8 +37,15 @@ fn build_band_source<'a>(
     nodata_override: Option<f64>,
 ) -> cogzilla_kernel::BandSource<'a> {
     cogzilla_kernel::BandSource::new(
-        grid.ifd_width, grid.ifd_height, grid.ifd_tile_width, grid.ifd_tile_height,
-        grid.tx0, grid.ty0, grid.grid_w, grid.grid_h, refs,
+        grid.ifd_width,
+        grid.ifd_height,
+        grid.ifd_tile_width,
+        grid.ifd_tile_height,
+        grid.tx0,
+        grid.ty0,
+        grid.grid_w,
+        grid.grid_h,
+        refs,
     )
     .with_nodata_override(nodata_override)
     .with_scale_offset(sc, off)
@@ -122,7 +129,10 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
         .iter()
         .map(|&b1| slot_band_at(asset_bands, b1))
         .collect();
-    let ms_cogs: Vec<Arc<OpenedCog>> = if ms_slot_cogs.iter().all(|c| Arc::ptr_eq(c, &ms_slot_cogs[0])) {
+    let ms_cogs: Vec<Arc<OpenedCog>> = if ms_slot_cogs
+        .iter()
+        .all(|c| Arc::ptr_eq(c, &ms_slot_cogs[0]))
+    {
         vec![ms_slot_cogs[0].clone()]
     } else if cogs_share_base_grid(&ms_slot_cogs) {
         ms_slot_cogs
@@ -149,7 +159,11 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
                 resample: ms_resample,
                 return_mask,
             },
-            if ms_cogs[0].index.rpc.is_some() { ortho } else { &affine },
+            if ms_cogs[0].index.rpc.is_some() {
+                ortho
+            } else {
+                &affine
+            },
         ),
         resolve_grid_with_ortho(
             ctx,
@@ -164,7 +178,11 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
                 resample: pan_resample,
                 return_mask,
             },
-            if pan_cogs[0].index.rpc.is_some() { ortho } else { &affine },
+            if pan_cogs[0].index.rpc.is_some() {
+                ortho
+            } else {
+                &affine
+            },
         ),
     )
     .await?;
@@ -292,10 +310,15 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
         && cogs.len() >= count
     {
         let ms_cog = &cogs[usize::from(bands_1based[0].saturating_sub(1)).min(cogs.len() - 1)];
-        let pan_cog = &cogs[usize::from(bands_1based[count - 1].saturating_sub(1)).min(cogs.len() - 1)];
-        if (ms_cog.index.geo_keys.projected_cs_type, ms_cog.index.geo_keys.geographic_type)
-            == (pan_cog.index.geo_keys.projected_cs_type, pan_cog.index.geo_keys.geographic_type)
-        {
+        let pan_cog =
+            &cogs[usize::from(bands_1based[count - 1].saturating_sub(1)).min(cogs.len() - 1)];
+        if (
+            ms_cog.index.geo_keys.projected_cs_type,
+            ms_cog.index.geo_keys.geographic_type,
+        ) == (
+            pan_cog.index.geo_keys.projected_cs_type,
+            pan_cog.index.geo_keys.geographic_type,
+        ) {
             let (ms_rx, ms_ry) = ms_cog.index.full_res().pixel_resolution();
             let (pan_rx, pan_ry) = pan_cog.index.full_res().pixel_resolution();
             let (ms_g, pan_g) = (0.5 * (ms_rx + ms_ry), 0.5 * (pan_rx + pan_ry));
@@ -305,7 +328,11 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
         }
     }
     let halo = eff_params.hpm_halo();
-    let strip_h = if w.saturating_mul(h) > 512 * 512 { 256 } else { h };
+    let strip_h = if w.saturating_mul(h) > 512 * 512 {
+        256
+    } else {
+        h
+    };
     let dly = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
     let is_float = matches!(
         format,
@@ -318,27 +345,29 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     // `count` bands) so per-strip sub-renders do not self-contend (#1759).
     let out_bytes = cogzilla_rt::checked_working_bytes(&[npix, if is_float { 12 } else { 4 }])
         .ok_or_else(|| {
-            TilerError::Work(ctx.working_mem.reject_too_large_at(
-                cogzilla_rt::WorkingMemorySite::Pansharpen,
-                u64::MAX,
-            ))
+            TilerError::Work(
+                ctx.working_mem
+                    .reject_too_large_at(cogzilla_rt::WorkingMemorySite::Pansharpen, u64::MAX),
+            )
         })?;
-    let strip_bytes = cogzilla_rt::checked_working_bytes(&[w, strip_h, count, 4, 2])
-        .ok_or_else(|| {
-            TilerError::Work(ctx.working_mem.reject_too_large_at(
-                cogzilla_rt::WorkingMemorySite::Pansharpen,
-                u64::MAX,
-            ))
+    let strip_bytes =
+        cogzilla_rt::checked_working_bytes(&[w, strip_h, count, 4, 2]).ok_or_else(|| {
+            TilerError::Work(
+                ctx.working_mem
+                    .reject_too_large_at(cogzilla_rt::WorkingMemorySite::Pansharpen, u64::MAX),
+            )
         })?;
     let pan_est_bytes = out_bytes.checked_add(strip_bytes).ok_or_else(|| {
-        TilerError::Work(ctx.working_mem.reject_too_large_at(
-            cogzilla_rt::WorkingMemorySite::Pansharpen,
-            u64::MAX,
-        ))
+        TilerError::Work(
+            ctx.working_mem
+                .reject_too_large_at(cogzilla_rt::WorkingMemorySite::Pansharpen, u64::MAX),
+        )
     })?;
     let _pan_lease = if pan_est_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-        ctx.working_mem
-            .try_acquire_at(cogzilla_rt::WorkingMemorySite::Pansharpen, crate::bbox::core::uncovered_scene_bytes(pan_est_bytes))?
+        ctx.working_mem.try_acquire_at(
+            cogzilla_rt::WorkingMemorySite::Pansharpen,
+            crate::bbox::core::uncovered_scene_bytes(pan_est_bytes),
+        )?
     } else {
         cogzilla_rt::WorkingMemoryLease::inert()
     };
@@ -348,7 +377,11 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     } else {
         [Vec::new(), Vec::new(), Vec::new()]
     };
-    let mut rgba = if is_float { Vec::new() } else { vec![0u8; npix * 4] };
+    let mut rgba = if is_float {
+        Vec::new()
+    } else {
+        vec![0u8; npix * 4]
+    };
     let (mut row_r, mut row_g, mut row_b) = (vec![0.0f32; w], vec![0.0f32; w], vec![0.0f32; w]);
     let (mut hpm_r, mut hpm_g, mut hpm_b) = (Vec::new(), Vec::new(), Vec::new());
 
@@ -400,7 +433,11 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
                     color_formula: None,
                     return_mask,
                     unscale,
-                    ortho: if single_cog[0].index.rpc.is_some() { ortho } else { &affine },
+                    ortho: if single_cog[0].index.rpc.is_some() {
+                        ortho
+                    } else {
+                        &affine
+                    },
                 },
                 None,
             ))
@@ -420,11 +457,20 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
                 pan_strip,
                 (w, sh, halo),
                 &eff_params,
-                [&mut hpm_r[..strip_px], &mut hpm_g[..strip_px], &mut hpm_b[..strip_px]],
+                [
+                    &mut hpm_r[..strip_px],
+                    &mut hpm_g[..strip_px],
+                    &mut hpm_b[..strip_px],
+                ],
             );
             write_pan_rgb_chunk(
-                is_float, &mut out_planes, &mut rgba, row0 * w,
-                [&hpm_r[..strip_px], &hpm_g[..strip_px], &hpm_b[..strip_px]], rescale_min, inv,
+                is_float,
+                &mut out_planes,
+                &mut rgba,
+                row0 * w,
+                [&hpm_r[..strip_px], &hpm_g[..strip_px], &hpm_b[..strip_px]],
+                rescale_min,
+                inv,
             );
         } else {
             for sy in 0..sh {
@@ -441,8 +487,13 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
                     [&mut row_r, &mut row_g, &mut row_b],
                 );
                 write_pan_rgb_chunk(
-                    is_float, &mut out_planes, &mut rgba, (row0 + sy) * w,
-                    [&row_r, &row_g, &row_b], rescale_min, inv,
+                    is_float,
+                    &mut out_planes,
+                    &mut rgba,
+                    (row0 + sy) * w,
+                    [&row_r, &row_g, &row_b],
+                    rescale_min,
+                    inv,
                 );
             }
         }
@@ -459,7 +510,10 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     }
 
     if let Some(cf) = color_formula {
-        cf.apply_rgba(rgba.as_chunks_mut::<4>().0, cogzilla_kernel::color_formula::Transparent::Skip);
+        cf.apply_rgba(
+            rgba.as_chunks_mut::<4>().0,
+            cogzilla_kernel::color_formula::Transparent::Skip,
+        );
     }
     Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
 }

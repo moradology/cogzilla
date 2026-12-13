@@ -113,7 +113,11 @@ async fn run_py_bytestore_conformance(
         .await
         .expect("full get_range should succeed");
     assert_eq!(full.bytes.as_ref(), expected, "full range bytes mismatch");
-    assert_eq!(full.total_size, Some(total), "full range total_size mismatch");
+    assert_eq!(
+        full.total_size,
+        Some(total),
+        "full range total_size mismatch"
+    );
 
     let interior = store
         .get_range(existing_uri, 13, 77)
@@ -424,7 +428,11 @@ async fn run_py_bytestore_conformance(
             .get_range(existing_uri, 17, 53)
             .await
             .expect("repeated cloned interior read should succeed");
-        assert_eq!(r1.bytes.as_ref(), expected, "round {round} full read drifted");
+        assert_eq!(
+            r1.bytes.as_ref(),
+            expected,
+            "round {round} full read drifted"
+        );
         assert_eq!(
             r2.bytes.as_ref(),
             &expected[17..70],
@@ -464,11 +472,17 @@ async fn run_py_zarr_and_block_store_conformance(
     }
 
     assert_eq!(
-        store.get_size(existing_uri).await.expect("get_size(existing)"),
+        store
+            .get_size(existing_uri)
+            .await
+            .expect("get_size(existing)"),
         Some(total)
     );
     assert_eq!(
-        store.get_size(missing_uri).await.expect("get_size(missing)"),
+        store
+            .get_size(missing_uri)
+            .await
+            .expect("get_size(missing)"),
         None
     );
 }
@@ -484,7 +498,10 @@ fn py_byte_store_memory_roundtrip() {
         );
         let range = store.get_range("memory://test.tif", 6, 8).await.unwrap();
         assert_eq!(&range.bytes[..], b"cogzilla");
-        let full = store.get_bytes_capped("memory://test.tif", 1024).await.unwrap();
+        let full = store
+            .get_bytes_capped("memory://test.tif", 1024)
+            .await
+            .unwrap();
         assert_eq!(full, payload);
     });
 }

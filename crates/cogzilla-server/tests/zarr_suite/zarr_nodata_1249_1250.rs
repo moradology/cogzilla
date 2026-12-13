@@ -18,7 +18,15 @@ fn write_zarr_v2_2x3_i16_store(root: &Path, attrs: Value, data: &[i16]) {
     ZarrFixtureBuilder::v2()
         .coord_f64("x", &[0.5, 1.5, 2.5], json!({}))
         .coord_f64("y", &[1.5, 0.5], json!({}))
-        .array_meta("v", &[2, 3], &[2, 3], "<i2", &["y", "x"], json!(-12345), attrs)
+        .array_meta(
+            "v",
+            &[2, 3],
+            &[2, 3],
+            "<i2",
+            &["y", "x"],
+            json!(-12345),
+            attrs,
+        )
         .chunk("v", &[0, 0], i16_le(data))
         .write_to_dir(root);
 }
@@ -52,8 +60,16 @@ async fn issue_1249_vector_missing_value_masks_all_entries_and_preserves_v3_fill
     assert_eq!(st, StatusCode::OK, "POST /zarr/points failed: {pts}");
     let vals = pts["values"].as_array().unwrap();
     assert_eq!(vals.len(), 3);
-    assert!(vals[0][0].is_null(), "expected -9999 masked, got {:?}", vals[0]);
-    assert!(vals[1][0].is_null(), "expected -32768 masked, got {:?}", vals[1]);
+    assert!(
+        vals[0][0].is_null(),
+        "expected -9999 masked, got {:?}",
+        vals[0]
+    );
+    assert!(
+        vals[1][0].is_null(),
+        "expected -32768 masked, got {:?}",
+        vals[1]
+    );
     assert_eq!(vals[2][0].as_f64(), Some(10.0));
 
     // 2) GET /zarr/point at north-row centers
@@ -91,7 +107,11 @@ async fn issue_1249_vector_missing_value_masks_all_entries_and_preserves_v3_fill
         &pts_body,
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "scaled POST /zarr/points failed: {pts_scaled}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "scaled POST /zarr/points failed: {pts_scaled}"
+    );
     let svals = pts_scaled["values"].as_array().unwrap();
     assert!(svals[0][0].is_null());
     assert!(svals[1][0].is_null());
@@ -112,7 +132,15 @@ async fn issue_1249_vector_missing_value_masks_all_entries_and_preserves_v3_fill
     ZarrFixtureBuilder::v3()
         .coord_f64("x", &[0.5, 1.5, 2.5], json!({"units": "degrees_east"}))
         .coord_f64("y", &[1.5, 0.5], json!({"units": "degrees_north"}))
-        .array_meta("v", &[2, 3], &[2, 3], "int16", &["y", "x"], json!(-12345), json!({"missing_value": [-9999, -32768]}))
+        .array_meta(
+            "v",
+            &[2, 3],
+            &[2, 3],
+            "int16",
+            &["y", "x"],
+            json!(-12345),
+            json!({"missing_value": [-9999, -32768]}),
+        )
         .chunk("v", &[0, 0], i16_le(&[-9999, -32768, -12345, 20, 30, 40]))
         .write_to_dir(&v3_path);
     let v3_url = format!("file://{}", v3_path.display());
@@ -134,10 +162,22 @@ async fn issue_1250_nodata_override_adds_to_sentinel_consistently_across_all_rou
     let dir = TempDir::new("zarr_1250_nodata_override");
     let store_path = dir.path().join("v3_3d.zarr");
     ZarrFixtureBuilder::v3()
-        .coord_f64("time", &[0.0, 1.0], json!({"units": "days since 2020-01-01"}))
+        .coord_f64(
+            "time",
+            &[0.0, 1.0],
+            json!({"units": "days since 2020-01-01"}),
+        )
         .coord_f64("x", &[0.5, 1.5, 2.5], json!({"units": "degrees_east"}))
         .coord_f64("y", &[1.5, 0.5], json!({"units": "degrees_north"}))
-        .array_meta("v", &[2, 2, 3], &[1, 2, 3], "int16", &["time", "y", "x"], json!(-9999), json!({"_FillValue": -9999}))
+        .array_meta(
+            "v",
+            &[2, 2, 3],
+            &[1, 2, 3],
+            "int16",
+            &["time", "y", "x"],
+            json!(-9999),
+            json!({"_FillValue": -9999}),
+        )
         .chunk("v", &[0, 0, 0], i16_le(&[-9999, -7, 10, 20, 30, 40]))
         .chunk("v", &[1, 0, 0], i16_le(&[-9999, -7, 11, 21, 31, 41]))
         .write_to_dir(&store_path);
@@ -165,9 +205,21 @@ async fn issue_1250_nodata_override_adds_to_sentinel_consistently_across_all_rou
     // behaviour: xarray decodes the sentinel, rio-tiler adds the override), so the north row is
     // [invalid (-9999), invalid (-7), valid (10)] on every route.
     // 1) Single-point GET /zarr/point
-    let pt0 = get_ok_json(&eng, &format!("/zarr/point/0.5,1.5?url={url}&variable=v&nodata=-7")).await;
-    let pt1 = get_ok_json(&eng, &format!("/zarr/point/1.5,1.5?url={url}&variable=v&nodata=-7")).await;
-    let pt2 = get_ok_json(&eng, &format!("/zarr/point/2.5,1.5?url={url}&variable=v&nodata=-7")).await;
+    let pt0 = get_ok_json(
+        &eng,
+        &format!("/zarr/point/0.5,1.5?url={url}&variable=v&nodata=-7"),
+    )
+    .await;
+    let pt1 = get_ok_json(
+        &eng,
+        &format!("/zarr/point/1.5,1.5?url={url}&variable=v&nodata=-7"),
+    )
+    .await;
+    let pt2 = get_ok_json(
+        &eng,
+        &format!("/zarr/point/2.5,1.5?url={url}&variable=v&nodata=-7"),
+    )
+    .await;
     assert!(pt0["values"][0].is_null());
     assert!(pt1["values"][0].is_null());
     assert_eq!(pt2["values"][0].as_f64(), Some(10.0));
@@ -197,7 +249,11 @@ async fn issue_1250_nodata_override_adds_to_sentinel_consistently_across_all_rou
     let prev = decode_npy_f32(&prev_resp.body);
     assert_eq!(prev.len(), 12);
     assert_eq!(prev[2], 10.0);
-    assert_eq!(&prev[6..9], &[f32::MIN, f32::MIN, f32::MAX], "preview north-row mask");
+    assert_eq!(
+        &prev[6..9],
+        &[f32::MIN, f32::MIN, f32::MAX],
+        "preview north-row mask"
+    );
 
     // 4) Bbox GET /zarr/bbox/0,0,3,2/3x2.npy with return_mask=true: exact validity [invalid, invalid, valid]
     let bbox_resp = get(
@@ -211,7 +267,11 @@ async fn issue_1250_nodata_override_adds_to_sentinel_consistently_across_all_rou
     let bbox = decode_npy_f32(&bbox_resp.body);
     assert_eq!(bbox.len(), 12);
     assert_eq!(bbox[2], 10.0);
-    assert_eq!(&bbox[6..9], &[f32::MIN, f32::MIN, f32::MAX], "bbox north-row mask");
+    assert_eq!(
+        &bbox[6..9],
+        &[f32::MIN, f32::MIN, f32::MAX],
+        "bbox north-row mask"
+    );
 
     // 5) Statistics GET /zarr/statistics
     let stats = get_ok_json(

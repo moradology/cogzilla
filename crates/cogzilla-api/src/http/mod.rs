@@ -40,15 +40,15 @@ mod responses;
 mod router;
 mod stac;
 mod statistics;
-mod vertical;
-mod viewshed;
-mod vector_field;
-mod wms;
-pub(crate) mod zarr;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
+mod vector_field;
+mod vertical;
+mod viewshed;
+mod wms;
+pub(crate) mod zarr;
 
 /// Short 7-character git commit SHA baked into container builds (`COGZILLA_GIT_SHA`), when set.
 fn build_git_sha() -> Option<String> {
@@ -149,9 +149,13 @@ impl hyper::body::Body for RespBody {
                 Poll::Pending => Poll::Pending,
             },
             Self::Stream(sb) => {
-                let Some(stream) = sb.stream.as_mut() else { return Poll::Ready(None) };
+                let Some(stream) = sb.stream.as_mut() else {
+                    return Poll::Ready(None);
+                };
                 let frame = match &sb.cancel {
-                    Some(guard) => cogzilla_tiler::cancellation::with_probe(guard.probe(), || stream.as_mut().poll_next(cx)),
+                    Some(guard) => cogzilla_tiler::cancellation::with_probe(guard.probe(), || {
+                        stream.as_mut().poll_next(cx)
+                    }),
                     None => stream.as_mut().poll_next(cx),
                 };
                 match frame {
@@ -165,7 +169,9 @@ impl hyper::body::Body for RespBody {
                         Poll::Ready(Some(Err(err)))
                     }
                     Poll::Ready(None) => {
-                        if let Some(guard) = sb.cancel.take() { guard.disarm(); }
+                        if let Some(guard) = sb.cancel.take() {
+                            guard.disarm();
+                        }
                         sb.stream = None;
                         if let Some(permit) = sb.permit.take() {
                             permit.finish_stream();
@@ -210,9 +216,9 @@ pub(super) struct RequestCtx<'a> {
     pub(super) if_none_match: Option<&'a str>,
 }
 
-pub use self::cog::bake::{BakeRequest, bake_cog_pmtiles};
-pub use self::router::{handle_bytes_request, handle_request};
 pub(crate) use self::band_request::to_auto_channel_query;
+pub use self::cog::bake::{BakeRequest, bake_cog_pmtiles};
 pub(crate) use self::geo::parse_coord_crs_with_epsg;
 pub(crate) use self::parsing::query_key;
 pub(crate) use self::responses::HttpErrorClass;
+pub use self::router::{handle_bytes_request, handle_request};

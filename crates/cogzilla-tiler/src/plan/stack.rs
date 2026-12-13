@@ -112,9 +112,11 @@ impl BoundPlanes {
         }
 
         if single_cog {
-            let ifd = cogs[0].index.ifds.get(ifd_idx).ok_or_else(|| {
-                TilerError::BadRequest(format!("IFD {ifd_idx} out of range"))
-            })?;
+            let ifd = cogs[0]
+                .index
+                .ifds
+                .get(ifd_idx)
+                .ok_or_else(|| TilerError::BadRequest(format!("IFD {ifd_idx} out of range")))?;
             let is_single_planar = ifd.planar_config == PlanarConfig::Planar;
             let mut planar_bands: Vec<Band0> = Vec::new();
             let mut slots = Vec::with_capacity(src_bands_1based.len());

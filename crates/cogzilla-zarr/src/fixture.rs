@@ -105,8 +105,16 @@ impl ZarrFixtureBuilder {
     /// Add standard 1D `y` (latitude, `degrees_north`) and `x` (longitude, `degrees_east`) coords.
     #[must_use]
     pub fn lat_lon_f64(self, y: &[f64], x: &[f64]) -> Self {
-        self.coord_f64("y", y, json!({"standard_name": "latitude", "units": "degrees_north"}))
-            .coord_f64("x", x, json!({"standard_name": "longitude", "units": "degrees_east"}))
+        self.coord_f64(
+            "y",
+            y,
+            json!({"standard_name": "latitude", "units": "degrees_north"}),
+        )
+        .coord_f64(
+            "x",
+            x,
+            json!({"standard_name": "longitude", "units": "degrees_east"}),
+        )
     }
 
     /// Add an array's metadata (`zarr.json` for v3, or `.zarray` + `.zattrs` for v2).
@@ -126,7 +134,11 @@ impl ZarrFixtureBuilder {
             Value::Object(m) => m,
             _ => Map::new(),
         };
-        let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
+        let prefix = if path.is_empty() {
+            String::new()
+        } else {
+            format!("{path}/")
+        };
         match self.format {
             ZarrFormat::V3 => {
                 let meta = json!({
@@ -168,7 +180,11 @@ impl ZarrFixtureBuilder {
     /// Add a raw chunk at `coords` under `array_path` (`c/i/j` for v3, `i.j` for v2).
     #[must_use]
     pub fn chunk(mut self, array_path: &str, coords: &[usize], bytes: impl Into<Vec<u8>>) -> Self {
-        let prefix = if array_path.is_empty() { String::new() } else { format!("{array_path}/") };
+        let prefix = if array_path.is_empty() {
+            String::new()
+        } else {
+            format!("{array_path}/")
+        };
         let key = match self.format {
             ZarrFormat::V3 => {
                 let suffix = coords
@@ -249,7 +265,10 @@ impl ZarrFixtureBuilder {
                         "zarr_consolidated_format": 1,
                         "metadata": self.meta_files,
                     });
-                    out.insert(".zmetadata".to_string(), serde_json::to_vec(&zmeta).unwrap());
+                    out.insert(
+                        ".zmetadata".to_string(),
+                        serde_json::to_vec(&zmeta).unwrap(),
+                    );
                 } else {
                     for (k, v) in self.meta_files {
                         out.insert(k, serde_json::to_vec(&v).unwrap());
@@ -414,11 +433,20 @@ pub fn build_icechunk_manifest(
                 })
                 .collect();
             let crefs_vec = fb.push_offset_vec(&cref_tabs);
-            fb.push_table(2, &[(0, FbField::Inline(node_id)), (1, FbField::Offset(crefs_vec))])
+            fb.push_table(
+                2,
+                &[
+                    (0, FbField::Inline(node_id)),
+                    (1, FbField::Offset(crefs_vec)),
+                ],
+            )
         })
         .collect();
     let arrs_vec = fb.push_offset_vec(&arr_tabs);
-    let root = fb.push_table(2, &[(0, FbField::Inline(&id)), (1, FbField::Offset(arrs_vec))]);
+    let root = fb.push_table(
+        2,
+        &[(0, FbField::Inline(&id)), (1, FbField::Offset(arrs_vec))],
+    );
     wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &fb.finish(root))
 }
 
@@ -431,7 +459,11 @@ pub fn build_icechunk_snapshot(
 ) -> Vec<u8> {
     use cogzilla_raster::flatbuffers::{FbBuilder, FbField};
     let mut fb = FbBuilder::new();
-    let (rp, rud, gt) = (fb.push_str("/"), fb.push_bytes(root_attrs_json), fb.push_table(1, &[]));
+    let (rp, rud, gt) = (
+        fb.push_str("/"),
+        fb.push_bytes(root_attrs_json),
+        fb.push_table(1, &[]),
+    );
     let mut node_tabs = vec![fb.push_table(
         5,
         &[
@@ -482,7 +514,10 @@ pub fn build_icechunk_snapshot(
                     .collect();
                 let ex_slices: Vec<&[u8]> = ex_bytes.iter().map(|b| b.as_slice()).collect();
                 let ex_vec = fb.push_struct_vec(&ex_slices);
-                fb.push_table(2, &[(0, FbField::Inline(mid)), (1, FbField::Offset(ex_vec))])
+                fb.push_table(
+                    2,
+                    &[(0, FbField::Inline(mid)), (1, FbField::Offset(ex_vec))],
+                )
             })
             .collect();
         let mr_vec = fb.push_offset_vec(&mr_tabs);
@@ -509,7 +544,13 @@ pub fn build_icechunk_snapshot(
     }
 
     let nodes_vec = fb.push_offset_vec(&node_tabs);
-    let snap_tab = fb.push_table(3, &[(0, FbField::Inline(&snap_id)), (2, FbField::Offset(nodes_vec))]);
+    let snap_tab = fb.push_table(
+        3,
+        &[
+            (0, FbField::Inline(&snap_id)),
+            (2, FbField::Offset(nodes_vec)),
+        ],
+    );
     wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, true, &fb.finish(snap_tab))
 }
 
@@ -529,14 +570,20 @@ pub fn build_icechunk_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> V
             let np = fb.push_str(name);
             fb.push_table(
                 2,
-                &[(0, FbField::Offset(np)), (1, FbField::Inline(&idx.to_le_bytes()))],
+                &[
+                    (0, FbField::Offset(np)),
+                    (1, FbField::Inline(&idx.to_le_bytes())),
+                ],
             )
         })
         .collect();
     let branch_vec = fb.push_offset_vec(&branch_tabs);
     let root = fb.push_table(
         5,
-        &[(2, FbField::Offset(branch_vec)), (4, FbField::Offset(snap_vec))],
+        &[
+            (2, FbField::Offset(branch_vec)),
+            (4, FbField::Offset(snap_vec)),
+        ],
     );
     wrap_icechunk_binary(FILE_TYPE_REPO, true, &fb.finish(root))
 }

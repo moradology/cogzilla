@@ -7,27 +7,27 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::DatasetReader;
+use cogzilla_tiler::ZarrError;
 use cogzilla_tiler::zarr::{
     ZarrBandSelection, compile_zarr_pointwise_expressions, resolve_zarr_feature_bounds,
     resolve_zarr_profile_target,
 };
-use cogzilla_tiler::ZarrError;
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Response, StatusCode};
 use serde_json::Value;
 
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
 use crate::stats::{PolygonMask, StatsOptions};
+use cogzilla_tiler::TilerError;
 
+use super::ServerZarrReader;
 use super::query::{
     ZarrQuery, open_zarr_reader, parse_output_format, resolve_zarr_band_selections,
     zarr_render_spec_from_query,
 };
 use super::render::{ZarrRenderGrid, render_zarr_via_reader, resolve_zarr_auto_rescale};
 use crate::http::responses::json_ok;
-use super::ServerZarrReader;
 
 fn parse_coord_crs_opt(code: Option<u16>) -> Result<Option<CrsModel>, ZarrError> {
     code.map(|c| {
@@ -80,8 +80,12 @@ pub(super) async fn handle_statistics(
     if let Some(raw_expr) = q.common.expr_raw.as_deref() {
         let _ = compile_zarr_pointwise_expressions(raw_expr, usize::MAX)?;
     }
-    let ndjson = super::super::statistics::wants_ndjson(accept_hdr, q.common.format_param.as_deref());
-    super::super::statistics::reject_zones_url_with_body(q.common.zones_url.as_deref(), &body_bytes)?;
+    let ndjson =
+        super::super::statistics::wants_ndjson(accept_hdr, q.common.format_param.as_deref());
+    super::super::statistics::reject_zones_url_with_body(
+        q.common.zones_url.as_deref(),
+        &body_bytes,
+    )?;
 
     let reader = open_zarr_reader(engine, q, true, true).await?;
     let bands = Arc::new(resolve_zarr_band_selections(&reader, q)?);
@@ -100,7 +104,11 @@ pub(super) async fn handle_statistics(
                 q.common.expr_raw.as_deref(),
             )
             .await?;
-        return Ok(crate::http::request_helpers::plain_resp(StatusCode::OK, Bytes::from(body.to_string()), "application/json"));
+        return Ok(crate::http::request_helpers::plain_resp(
+            StatusCode::OK,
+            Bytes::from(body.to_string()),
+            "application/json",
+        ));
     }
 
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
@@ -163,8 +171,12 @@ pub(super) async fn handle_post_points(
             geo: &reader.asset.geo,
             bands: &bands,
         },
-        coord_crs_model.as_ref(), q.zp.resample, q.common.unscale, q.common.nodata,
-        q.common.expr_raw.as_deref(), &body,
+        coord_crs_model.as_ref(),
+        q.zp.resample,
+        q.common.unscale,
+        q.common.nodata,
+        q.common.expr_raw.as_deref(),
+        &body,
     )
     .await?;
     Ok(json_ok(&doc, "application/json"))
@@ -194,7 +206,9 @@ pub(super) async fn handle_post_profile(
     let sel_var = reader.asset.selected_variable();
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
     let params = crate::api::parsing::profile_params_from_pairs(
-        q.zp.profile_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        q.zp.profile_pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str())),
         q.zp.resample,
         q.resample_explicit(),
     )?;
@@ -207,10 +221,22 @@ pub(super) async fn handle_post_profile(
         &body,
     )?;
     let target = resolve_zarr_profile_target(
-        &engine.tiler.zarr_caches, q.url(), &reader.asset.revision, &reader.asset.store,
-        &reader.hierarchy, q.zp.group.as_deref(), &sel_var, Arc::clone(&reader.asset.geo),
-        band_idx, &q.common.zarr_sel, q.zp.bidx.first().map(|&b| b - 1), q.zp.decode_times, q.zp.temporal_op.as_deref(),
-        q.zp.trend_unit.as_deref(), q.zp.threshold_explicit, ds_m,
+        &engine.tiler.zarr_caches,
+        q.url(),
+        &reader.asset.revision,
+        &reader.asset.store,
+        &reader.hierarchy,
+        q.zp.group.as_deref(),
+        &sel_var,
+        Arc::clone(&reader.asset.geo),
+        band_idx,
+        &q.common.zarr_sel,
+        q.zp.bidx.first().map(|&b| b - 1),
+        q.zp.decode_times,
+        q.zp.temporal_op.as_deref(),
+        q.zp.trend_unit.as_deref(),
+        q.zp.threshold_explicit,
+        ds_m,
     )
     .await;
     let bands: Vec<(String, Option<u64>)> = if selections.len() == 1 {
@@ -231,7 +257,10 @@ pub(super) async fn handle_post_profile(
             geo: &target.geo,
             bands: &bands,
         },
-        &prof, resample, q.common.unscale, q.common.nodata,
+        &prof,
+        resample,
+        q.common.unscale,
+        q.common.nodata,
         q.common.expr_raw.as_deref(),
     )
     .await?;
@@ -258,15 +287,26 @@ pub(super) async fn handle_post_feature(
         resolve_zarr_feature_bounds(&mask, wgs_bbox, q.coord_crs, q.dst_crs)?;
     let encoded = render_zarr_via_reader(
         &reader,
-        &ZarrRenderGrid { dst_crs: &dst_crs, dst_bounds, dst_epsg, out_w, out_h },
+        &ZarrRenderGrid {
+            dst_crs: &dst_crs,
+            dst_bounds,
+            dst_epsg,
+            out_w,
+            out_h,
+        },
         q.shape_mask.then_some(&mask),
-        &opts, spec, fmt, content_type,
+        &opts,
+        spec,
+        fmt,
+        content_type,
         q.common.custom_algorithm_invocation(),
     )
     .await?;
     let mut resp = Response::new(Full::new(encoded));
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     crate::http::responses::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
     Ok(resp)
 }

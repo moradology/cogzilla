@@ -4,8 +4,8 @@ use http_body_util::BodyExt;
 use std::collections::BTreeMap;
 
 fn lazy_pgstac() -> PgStac {
-    let cfg = PgStacConfig::from_connection_string("postgres://user:pass@127.0.0.1:1/pgstac")
-        .unwrap();
+    let cfg =
+        PgStacConfig::from_connection_string("postgres://user:pass@127.0.0.1:1/pgstac").unwrap();
     PgStac::new(cfg).unwrap()
 }
 
@@ -51,8 +51,14 @@ async fn resp_body_string(resp: Resp) -> String {
 #[test]
 fn build_window_scenes_preserves_selections_caps_items_and_handles_strict_and_forbidden() {
     let plans = vec![
-        make_plan("2024-01-01T00:00:00Z/2024-01-31T00:00:00Z", Selection::First),
-        make_plan("2024-06-01T00:00:00Z/2024-06-30T00:00:00Z", Selection::Median),
+        make_plan(
+            "2024-01-01T00:00:00Z/2024-01-31T00:00:00Z",
+            Selection::First,
+        ),
+        make_plan(
+            "2024-06-01T00:00:00Z/2024-06-30T00:00:00Z",
+            Selection::Median,
+        ),
     ];
     let w1 = Arc::new(vec![
         make_item("i1", &[("red", "https://example.com/r1.tif")], None),
@@ -66,8 +72,14 @@ fn build_window_scenes_preserves_selections_caps_items_and_handles_strict_and_fo
     let assets = vec!["red".to_string()];
 
     // Non-strict mode skips items missing the requested asset and caps each window to per_win_cap.
-    let scenes = build_window_scenes(&plans, &[Arc::clone(&w1), Arc::clone(&w2)], &assets, 2, false)
-        .unwrap();
+    let scenes = build_window_scenes(
+        &plans,
+        &[Arc::clone(&w1), Arc::clone(&w2)],
+        &assets,
+        2,
+        false,
+    )
+    .unwrap();
     assert_eq!(scenes.len(), 2);
     assert_eq!(scenes[0].selection, Selection::First);
     assert_eq!(scenes[0].scenes.len(), 2);
@@ -90,8 +102,8 @@ fn build_window_scenes_preserves_selections_caps_items_and_handles_strict_and_fo
         &[("red", "file:///etc/passwd")],
         Some("https://example.com/stac/item.json"),
     )]);
-    let err_forbidden = build_window_scenes(&plans[..1], &[forbidden_item], &assets, 5, false)
-        .unwrap_err();
+    let err_forbidden =
+        build_window_scenes(&plans[..1], &[forbidden_item], &assets, 5, false).unwrap_err();
     assert!(
         matches!(
             err_forbidden,
@@ -110,7 +122,10 @@ async fn resolve_pg_windows_validates_rescale_quality_expr_and_expression_before
     let raw = "datetime_a=2024-01-01/2024-01-31&datetime_b=2024-06-01/2024-06-30&assets=red&expression=t2_b1-t1_b1&rescale=auto";
     let pq = crate::http::query::parse_query(Some(raw));
     let pairs = super::super::query_pairs(raw);
-    let resp = resolve_pg_windows(&pg, &rec, &pq, &pairs).await.err().unwrap();
+    let resp = resolve_pg_windows(&pg, &rec, &pq, &pairs)
+        .await
+        .err()
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert!(resp_body_string(resp).await.contains("rescale=auto"));
 
@@ -118,7 +133,10 @@ async fn resolve_pg_windows_validates_rescale_quality_expr_and_expression_before
     let raw = "datetime_a=2024-01-01/2024-01-31&datetime_b=2024-06-01/2024-06-30&assets=red&expression=t2_b1-t1_b1&pixel_selection_b=quality_high";
     let pq = crate::http::query::parse_query(Some(raw));
     let pairs = super::super::query_pairs(raw);
-    let resp = resolve_pg_windows(&pg, &rec, &pq, &pairs).await.err().unwrap();
+    let resp = resolve_pg_windows(&pg, &rec, &pq, &pairs)
+        .await
+        .err()
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert!(resp_body_string(resp).await.contains("quality_expr"));
 
@@ -126,15 +144,25 @@ async fn resolve_pg_windows_validates_rescale_quality_expr_and_expression_before
     let raw = "datetime_a=2024-01-01/2024-01-31&datetime_b=2024-06-01/2024-06-30&assets=red";
     let pq = crate::http::query::parse_query(Some(raw));
     let pairs = super::super::query_pairs(raw);
-    let resp = resolve_pg_windows(&pg, &rec, &pq, &pairs).await.err().unwrap();
+    let resp = resolve_pg_windows(&pg, &rec, &pq, &pairs)
+        .await
+        .err()
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert!(resp_body_string(resp).await.contains("requires ?expression="));
+    assert!(
+        resp_body_string(resp)
+            .await
+            .contains("requires ?expression=")
+    );
 
     // 4. Out-of-range epoch reference in expression (t3_b1 with only 2 windows) is rejected.
     let raw = "datetime_a=2024-01-01/2024-01-31&datetime_b=2024-06-01/2024-06-30&assets=red&expression=t3_b1-t1_b1";
     let pq = crate::http::query::parse_query(Some(raw));
     let pairs = super::super::query_pairs(raw);
-    let resp = resolve_pg_windows(&pg, &rec, &pq, &pairs).await.err().unwrap();
+    let resp = resolve_pg_windows(&pg, &rec, &pq, &pairs)
+        .await
+        .err()
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -206,7 +234,12 @@ async fn handle_pgstac_temporal_mosaic_validates_routes_and_params_offline() {
     let r = dispatch(&["tiles", "WebMercatorQuad", "0", "0", "0.gif"], "", None).await;
     assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    let r = dispatch(&["tiles", "WebMercatorQuad", "badz", "0", "0.png"], "", None).await;
+    let r = dispatch(
+        &["tiles", "WebMercatorQuad", "badz", "0", "0.png"],
+        "",
+        None,
+    )
+    .await;
     assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     let r = dispatch(&["tiles", "WebMercatorQuad", "0", "99", "0.png"], "", None).await;
@@ -229,7 +262,11 @@ async fn handle_pgstac_temporal_mosaic_validates_routes_and_params_offline() {
     // Statistics route: non-4326 coord_crs -> 400; rescale=auto with colormap_name stripped -> 400.
     let r = dispatch(&["statistics"], "coord_crs=epsg:3857", None).await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-    assert!(resp_body_string(r).await.contains("not supported on pgSTAC mosaic routes"));
+    assert!(
+        resp_body_string(r)
+            .await
+            .contains("not supported on pgSTAC mosaic routes")
+    );
 
     let r = dispatch(
         &["statistics"],
@@ -274,7 +311,11 @@ async fn handle_pgstac_temporal_mosaic_rejects_algorithm_offline() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert!(resp_body_string(resp).await.contains("algorithm is not supported"));
+    assert!(
+        resp_body_string(resp)
+            .await
+            .contains("algorithm is not supported")
+    );
 }
 
 #[test]
@@ -282,8 +323,22 @@ fn temporal_tile_cache_key_salts_negotiated_format() {
     use crate::http::accept::Negotiation;
     let rest = ["tiles", "WebMercatorQuad", "1", "2", "3"];
     let key = |n: Negotiation| temporal_tile_cache_key("abc", &rest, "q=1", &n, "sig");
-    assert_eq!(key(Negotiation::Off), "pgstac_twin:abc:tiles/WebMercatorQuad/1/2/3?q=1|[sig]");
-    assert_eq!(key(Negotiation::Off), key(Negotiation::NoMatch { explicit_auto: false }));
-    assert_ne!(key(Negotiation::Chosen { fmt: "webp" }), key(Negotiation::Chosen { fmt: "png" }));
-    assert_ne!(key(Negotiation::Chosen { fmt: "png" }), key(Negotiation::Off));
+    assert_eq!(
+        key(Negotiation::Off),
+        "pgstac_twin:abc:tiles/WebMercatorQuad/1/2/3?q=1|[sig]"
+    );
+    assert_eq!(
+        key(Negotiation::Off),
+        key(Negotiation::NoMatch {
+            explicit_auto: false
+        })
+    );
+    assert_ne!(
+        key(Negotiation::Chosen { fmt: "webp" }),
+        key(Negotiation::Chosen { fmt: "png" })
+    );
+    assert_ne!(
+        key(Negotiation::Chosen { fmt: "png" }),
+        key(Negotiation::Off)
+    );
 }

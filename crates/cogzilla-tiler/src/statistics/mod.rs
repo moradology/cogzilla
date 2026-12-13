@@ -18,13 +18,14 @@ use cogzilla_zonal::{HistDtype, PolygonMask, PolygonMaskCrsExt, StatsOptions};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{
-    BboxRenderRequest, BboxStatsRequest, render_bbox_with_request, render_wgs84_bbox_stats_style_with_ortho,
+    BboxRenderRequest, BboxStatsRequest, render_bbox_with_request,
+    render_wgs84_bbox_stats_style_with_ortho,
 };
 use crate::block_store::CogBlockStore;
-use crate::plan::RenderStyle;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::geo::native_bbox_dims_in_crs;
+use crate::plan::RenderStyle;
 use crate::work::{
     acquire_lease_checked, exact_coverage_burn_bytes, exact_grid_stats_bytes,
     ifd_decoded_blocks_bytes,
@@ -55,14 +56,22 @@ pub(crate) fn band_hist_dtype(
     unscale: bool,
     f64_unscale: bool,
 ) -> HistDtype {
-    let st = if f64_unscale { cogzilla_raster::SampleType::Float64 } else { sample_type };
+    let st = if f64_unscale {
+        cogzilla_raster::SampleType::Float64
+    } else {
+        sample_type
+    };
     cogzilla_zonal::hist_dtype_for(st, unscale)
 }
 
 /// Estimate peak transient working memory (bytes) for `PolygonMask::rasterize_all_touched_bits`:
 /// `N` bytes bool mask + (`24*N + 8*H` bytes exact-coverage & scanline scratch when polygons are
 /// present, or `N.div_ceil(8)` packed bitset words while `bools` is live).
-pub(crate) fn estimate_all_touched_burn_bytes(w: usize, h: usize, has_polygons: bool) -> Option<u64> {
+pub(crate) fn estimate_all_touched_burn_bytes(
+    w: usize,
+    h: usize,
+    has_polygons: bool,
+) -> Option<u64> {
     let n = cogzilla_rt::checked_working_bytes(&[w, h])?;
     if has_polygons {
         n.checked_add(exact_coverage_burn_bytes(w, h)?)
@@ -259,7 +268,10 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 .unwrap_or(count as usize)
                 .max(1);
             let poly_est = exact_grid_stats_bytes(
-                out_w as usize, out_h as usize, est_bands, opts.area_weighted,
+                out_w as usize,
+                out_h as usize,
+                est_bands,
+                opts.area_weighted,
             );
             let _poly_lease = acquire_lease_checked(
                 &engine.working_mem,
@@ -283,12 +295,18 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     let raw = match render_bbox_with_request(
                         engine,
                         &cogs,
-                        &BboxRenderRequest::new(eff_bbox, out_w, out_h, &bands, OutputFormat::RawF32)
-                            .resample(ResampleMode::Nearest)
-                            .nodata(nodata_override)
-                            .return_mask(true)
-                            .unscale(unscale)
-                            .ortho(ortho),
+                        &BboxRenderRequest::new(
+                            eff_bbox,
+                            out_w,
+                            out_h,
+                            &bands,
+                            OutputFormat::RawF32,
+                        )
+                        .resample(ResampleMode::Nearest)
+                        .nodata(nodata_override)
+                        .return_mask(true)
+                        .unscale(unscale)
+                        .ortho(ortho),
                     )
                     .await
                     {
@@ -327,12 +345,18 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     let raw = match render_bbox_with_request(
                         engine,
                         &cogs,
-                        &BboxRenderRequest::new(eff_bbox, out_w, out_h, &bands_req, OutputFormat::RawF32)
-                            .resample(ResampleMode::Nearest)
-                            .nodata(nodata_override)
-                            .return_mask(true)
-                            .unscale(unscale)
-                            .ortho(ortho),
+                        &BboxRenderRequest::new(
+                            eff_bbox,
+                            out_w,
+                            out_h,
+                            &bands_req,
+                            OutputFormat::RawF32,
+                        )
+                        .resample(ResampleMode::Nearest)
+                        .nodata(nodata_override)
+                        .return_mask(true)
+                        .unscale(unscale)
+                        .ortho(ortho),
                     )
                     .await
                     {
@@ -346,9 +370,10 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     }
                 }
                 StatsOptions {
-                    hist_dtype: opts
-                        .hist_dtype
-                        .or(Some(cogzilla_zonal::hist_dtype_for(full.sample_type, unscale))),
+                    hist_dtype: opts.hist_dtype.or(Some(cogzilla_zonal::hist_dtype_for(
+                        full.sample_type,
+                        unscale,
+                    ))),
                     ..opts.clone()
                 }
             };
@@ -446,9 +471,10 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         let sel_bands = select_non_alpha_bands(&opts.bidx, count, &full.extra_samples);
         // Plain bands: numpy builds the histogram's edges in the band's own type.
         let band_opts = StatsOptions {
-            hist_dtype: opts
-                .hist_dtype
-                .or(Some(cogzilla_zonal::hist_dtype_for(full.sample_type, unscale))),
+            hist_dtype: opts.hist_dtype.or(Some(cogzilla_zonal::hist_dtype_for(
+                full.sample_type,
+                unscale,
+            ))),
             ..opts.clone()
         };
         for chunk in sel_bands.chunks(15) {

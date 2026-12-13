@@ -67,7 +67,11 @@ impl SpeckleAlgorithm {
             Self::Lee { looks, .. }
             | Self::GammaMap { looks, .. }
             | Self::RefinedLee { looks, .. } => {
-                if looks < 0.25 { 0.25 } else { looks }
+                if looks < 0.25 {
+                    0.25
+                } else {
+                    looks
+                }
             }
         }
     }
@@ -86,9 +90,21 @@ impl SpeckleAlgorithm {
     #[inline]
     pub const fn with_to_db(self, to_db: bool) -> Self {
         match self {
-            Self::Lee { window, looks, .. } => Self::Lee { window, looks, to_db },
-            Self::GammaMap { window, looks, .. } => Self::GammaMap { window, looks, to_db },
-            Self::RefinedLee { window, looks, .. } => Self::RefinedLee { window, looks, to_db },
+            Self::Lee { window, looks, .. } => Self::Lee {
+                window,
+                looks,
+                to_db,
+            },
+            Self::GammaMap { window, looks, .. } => Self::GammaMap {
+                window,
+                looks,
+                to_db,
+            },
+            Self::RefinedLee { window, looks, .. } => Self::RefinedLee {
+                window,
+                looks,
+                to_db,
+            },
         }
     }
 

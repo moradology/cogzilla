@@ -1,9 +1,9 @@
 //! Zarr tile coordinate plans, zoom-range estimation, footprint sampling, and multiscale helpers.
 
+use crate::PolygonMask;
 use cogzilla_proj::{CoordPlan, CrsModel, GRID_DIM, TileCoord};
 use cogzilla_tms::TmsDef;
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
-use crate::PolygonMask;
 
 use super::grid::{
     fill_adaptive_uv_grid, is_separable_crs_pair, map_separable_x_val, map_separable_y_val,
@@ -375,16 +375,13 @@ fn zoom_range_for_non_regular_zarr(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
 }
 
 /// Check whether `geo` overlaps `dst_bounds` in `dst_crs` without reading chunks.
-pub fn zarr_geo_covers_bbox(
-    geo: &ZarrGeo,
-    dst_crs: &CrsModel,
-    dst_bounds: [f64; 4],
-) -> bool {
+pub fn zarr_geo_covers_bbox(geo: &ZarrGeo, dst_crs: &CrsModel, dst_bounds: [f64; 4]) -> bool {
     let fw = geo.width as f64;
     let fh = geo.height as f64;
     let [min_x, min_y, max_x, max_y] = dst_bounds;
     if let ZarrGrid::Rectilinear1D(grid) = &geo.grid
-        && (*dst_crs == geo.crs.model || (dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees()))
+        && (*dst_crs == geo.crs.model
+            || (dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees()))
     {
         let overlaps = |lo, hi| min_x <= hi && max_x >= lo;
         let mut x_overlap = overlaps(grid.x.min_val, grid.x.max_val);

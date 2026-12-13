@@ -14,8 +14,7 @@ fn duplicate_half_cell_and_crossing_triangles_are_scale_invariant() {
         let b = polygon(vec![(0.0, 0.0), (w, 0.0), (w, h)]);
         let mut scratch = ClipScratch::default();
         for (polygons, expected) in [([half(), half()], 0.5), ([a, b], 0.75)] {
-            let frac =
-                cell_quad_coverage(corners, false, &polygons, 0, 0, &mut scratch).unwrap();
+            let frac = cell_quad_coverage(corners, false, &polygons, 0, 0, &mut scratch).unwrap();
             assert!(
                 (frac - expected).abs() < 1e-12,
                 "fraction {frac} for {w} x {h}"

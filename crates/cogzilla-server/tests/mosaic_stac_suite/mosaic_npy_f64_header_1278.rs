@@ -119,7 +119,8 @@ fn verify_npy_tile(label: &str, bytes: &[u8], expected: &ExpectedNpyTile<'_>) {
     );
 
     let plane_bytes = n_px * elem_sz;
-    let mask_plane = &npy.body[expected_data_bands * plane_bytes..(expected_data_bands + 1) * plane_bytes];
+    let mask_plane =
+        &npy.body[expected_data_bands * plane_bytes..(expected_data_bands + 1) * plane_bytes];
     let mut masked_count = 0usize;
     let mut valid_count = 0usize;
     for px in 0..n_px {
@@ -129,8 +130,15 @@ fn verify_npy_tile(label: &str, bytes: &[u8], expected: &ExpectedNpyTile<'_>) {
             None => panic!("{label}: unexpected mask value at px {px}"),
         }
     }
-    assert_eq!(masked_count, expected_masked_px, "{label}: masked pixel count mismatch");
-    assert_eq!(valid_count, n_px - expected_masked_px, "{label}: valid pixel count mismatch");
+    assert_eq!(
+        masked_count, expected_masked_px,
+        "{label}: masked pixel count mismatch"
+    );
+    assert_eq!(
+        valid_count,
+        n_px - expected_masked_px,
+        "{label}: valid pixel count mismatch"
+    );
 
     // Check first valid pixel (last pixel in tile) preserves exact value without f32 loss.
     let valid_px = n_px - 1;
@@ -138,7 +146,10 @@ fn verify_npy_tile(label: &str, bytes: &[u8], expected: &ExpectedNpyTile<'_>) {
         &npy.descr,
         &npy.body[valid_px * elem_sz..(valid_px + 1) * elem_sz],
     );
-    assert_eq!(b1_val, expected_b1_valid, "{label}: band 1 valid pixel value mismatch");
+    assert_eq!(
+        b1_val, expected_b1_valid,
+        "{label}: band 1 valid pixel value mismatch"
+    );
 
     if let Some(exp_b2) = expected_b2_valid {
         let b2_off = plane_bytes + valid_px * elem_sz;
@@ -181,7 +192,13 @@ fn write_2band_wide_cog(path: &Path, cog: &WideCogSpec) {
         .epsg(3857)
         .bounds([min_x, min_y, max_x, max_y])
         .build_typed_f64_fn(st, 2, |b, _, y| {
-            if y < masked_rows { nodata_val } else if b == 0 { b1_valid } else { b2_valid }
+            if y < masked_rows {
+                nodata_val
+            } else if b == 0 {
+                b1_valid
+            } else {
+                b2_valid
+            }
         });
     fs::write(path, bytes).expect("write wide cog");
 }
@@ -197,11 +214,51 @@ async fn mosaic_npy_with_nodata_preserves_header_bands_and_f64_precision_for_wid
 
     // Values chosen above 2^24 (16_777_216) so f32 quantization would corrupt them!
     let cases: &[(&str, GeoTiffSample, &str, &str, f64, f64, f64)] = &[
-        ("int32", GeoTiffSample::I32, "<i4", "-9999", -9999.0, 16_777_217.0, -33_554_435.0),
-        ("uint32", GeoTiffSample::U32, "<u4", "0", 0.0, 16_777_219.0, 4_000_000_001.0),
-        ("float64", GeoTiffSample::F64, "<f8", "-9999", -9999.0, 16_777_217.25, 1_000_000.125),
-        ("int64", GeoTiffSample::I64, "<i8", "-9999", -9999.0, 100_000_003.0, -200_000_007.0),
-        ("uint64", GeoTiffSample::U64, "<u8", "0", 0.0, 100_000_005.0, 5_000_000_009.0),
+        (
+            "int32",
+            GeoTiffSample::I32,
+            "<i4",
+            "-9999",
+            -9999.0,
+            16_777_217.0,
+            -33_554_435.0,
+        ),
+        (
+            "uint32",
+            GeoTiffSample::U32,
+            "<u4",
+            "0",
+            0.0,
+            16_777_219.0,
+            4_000_000_001.0,
+        ),
+        (
+            "float64",
+            GeoTiffSample::F64,
+            "<f8",
+            "-9999",
+            -9999.0,
+            16_777_217.25,
+            1_000_000.125,
+        ),
+        (
+            "int64",
+            GeoTiffSample::I64,
+            "<i8",
+            "-9999",
+            -9999.0,
+            100_000_003.0,
+            -200_000_007.0,
+        ),
+        (
+            "uint64",
+            GeoTiffSample::U64,
+            "<u8",
+            "0",
+            0.0,
+            100_000_005.0,
+            5_000_000_009.0,
+        ),
     ];
 
     let engine = test_engine();
@@ -385,8 +442,12 @@ async fn mosaic_tile_precision_scan_and_renderer_admit_the_same_scenes() {
     let dir = TempDir::new("mosaic_tile_admission_1804");
     let tile = TileCoord::new(9, 270, 173);
     let [west, south, east, north] = tile_bounds_3857(tile).to_array();
-    let builder = GeoTiffBuilder::new(16, 16).epsg(3857).bounds([west, south, east, north]);
-    let narrow = builder.clone().build_typed_f64_fn(SampleType::Uint8, 1, |_, _, _| 1.0);
+    let builder = GeoTiffBuilder::new(16, 16)
+        .epsg(3857)
+        .bounds([west, south, east, north]);
+    let narrow = builder
+        .clone()
+        .build_typed_f64_fn(SampleType::Uint8, 1, |_, _, _| 1.0);
     let wide = builder.build_typed_f64_fn(SampleType::Int32, 1, |_, _, _| 16_777_217.0);
     let mut urls: Vec<_> = (0..64)
         .map(|i| {
@@ -414,7 +475,12 @@ async fn mosaic_tile_precision_scan_and_renderer_admit_the_same_scenes() {
             ),
         )
         .await;
-        assert_eq!(response.status, StatusCode::OK, "{}", String::from_utf8_lossy(&response.body));
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
         let npy = parse_npy(&response.body);
         let sample = match npy.descr.as_str() {
             "|u1" => f64::from(npy.body[0]),

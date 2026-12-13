@@ -7,7 +7,10 @@ fn slab_arena_recycles_standard_block_allocations() {
     drop(s1);
     let s2 = AlignedF32Slab::new_uninit(256 * 256);
     let p2 = s2.as_slice().as_ptr();
-    assert_eq!(p1, p2, "expected 256x256 slab pointer to be recycled from free-list");
+    assert_eq!(
+        p1, p2,
+        "expected 256x256 slab pointer to be recycled from free-list"
+    );
 }
 
 #[test]
@@ -318,14 +321,21 @@ fn aligned_slab_empty_filled_alignment_and_debug() {
 #[test]
 fn band_data_metadata_accessors_and_get_f32_f64_i64_u64_agree() {
     // Empty band
-    let empty = BandData::U8 { data: Box::new([]), nodata: None };
+    let empty = BandData::U8 {
+        data: Box::new([]),
+        nodata: None,
+    };
     assert!(empty.is_empty());
     assert!(empty.validity().is_empty());
     assert_eq!(empty.byte_len(), 0);
 
     // RgbU8Channel with invalid channel >= 3 returns None from sample()
     let rgb: Arc<[u8]> = Arc::from([10u8, 20, 30, 40, 50, 60]);
-    let bad_ch = BandData::RgbU8Channel { rgb: rgb.clone(), channel: 3, nodata: None };
+    let bad_ch = BandData::RgbU8Channel {
+        rgb: rgb.clone(),
+        channel: 3,
+        nodata: None,
+    };
     assert_eq!(bad_ch.sample(0), None);
 
     // Build all 9 variants with 2 pixels: pixel 0 valid, pixel 1 nodata/masked/non-finite
@@ -339,8 +349,24 @@ fn band_data_metadata_accessors_and_get_f32_f64_i64_u64_agree() {
     let bands: Vec<(BandData, f64, usize, bool)> = vec![
         (BandData::F32(f32_slab), 12.5, 8, false),
         (BandData::F64(Box::new([12.5, f64::NAN])), 12.5, 16, false),
-        (BandData::U16 { data: Box::new([500, 0]), nodata: Some(0) }, 500.0, 4, false),
-        (BandData::U8 { data: Box::new([77, 255]), nodata: Some(255) }, 77.0, 2, false),
+        (
+            BandData::U16 {
+                data: Box::new([500, 0]),
+                nodata: Some(0),
+            },
+            500.0,
+            4,
+            false,
+        ),
+        (
+            BandData::U8 {
+                data: Box::new([77, 255]),
+                nodata: Some(255),
+            },
+            77.0,
+            2,
+            false,
+        ),
         (
             BandData::I64 {
                 data: Box::new([-99, 10]),
@@ -477,7 +503,11 @@ fn unsigned_promotion_matches_checked_reads() {
         check(BandData::U8 { data, nodata });
     }
     for nodata in [None, Some(0), Some(u16::MAX)] {
-        let data = [0, 255, 256, u16::MAX].into_iter().cycle().take(35).collect();
+        let data = [0, 255, 256, u16::MAX]
+            .into_iter()
+            .cycle()
+            .take(35)
+            .collect();
         check(BandData::U16 { data, nodata });
     }
 }

@@ -37,7 +37,9 @@ impl<S: ByteStore> std::fmt::Debug for ByteStoreZarrAdapter<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            Self::Local { fs, single_file, .. } => f
+            Self::Local {
+                fs, single_file, ..
+            } => f
                 .debug_struct("Local")
                 .field("root", &fs.root())
                 .field("single_file", single_file)

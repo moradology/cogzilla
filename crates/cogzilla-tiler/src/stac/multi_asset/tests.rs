@@ -2,10 +2,7 @@ use super::*;
 use crate::bbox::mixed_grid::FootprintCombine;
 use crate::stac::item::EpochFootprintMode;
 
-async fn resolve_expr_footprint_mask_with_mode<
-    S: CogBlockStore,
-    Z: cogzilla_io::ByteStore,
->(
+async fn resolve_expr_footprint_mask_with_mode<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
     prog: &ExprProgram,
@@ -17,10 +14,8 @@ async fn resolve_expr_footprint_mask_with_mode<
         EpochFootprintMode::Union => FootprintCombine::Union,
         EpochFootprintMode::Intersection => FootprintCombine::Intersection,
     };
-    crate::bbox::mixed_grid::resolve_expr_footprint_mask(
-        ctx, assets, prog, params, combine, cache,
-    )
-    .await
+    crate::bbox::mixed_grid::resolve_expr_footprint_mask(ctx, assets, prog, params, combine, cache)
+        .await
 }
 
 async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
@@ -31,7 +26,12 @@ async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: cogzilla_io::ByteStore
     cache: &mut Vec<(usize, Vec<bool>)>,
 ) -> Result<Vec<bool>, TilerError> {
     resolve_expr_footprint_mask_with_mode(
-        ctx, assets, prog, params, EpochFootprintMode::Union, cache,
+        ctx,
+        assets,
+        prog,
+        params,
+        EpochFootprintMode::Union,
+        cache,
     )
     .await
 }
@@ -55,13 +55,7 @@ fn make_const_cog_bytes(w: u32, h: u32, bbox: [f64; 4], band_vals: &[f32]) -> Ve
         .build_f32_const(band_vals)
 }
 
-fn make_split_cog_bytes(
-    w: u32,
-    h: u32,
-    bbox: [f64; 4],
-    left_val: f32,
-    right_val: f32,
-) -> Vec<u8> {
+fn make_split_cog_bytes(w: u32, h: u32, bbox: [f64; 4], left_val: f32, right_val: f32) -> Vec<u8> {
     let mut raw = Vec::with_capacity((w * h) as usize * 4);
     for _y in 0..h {
         for x in 0..w {
@@ -172,10 +166,7 @@ fn f32_planes_to_raster_buffer_all_valid_and_metadata() {
 fn f32_planes_to_raster_buffer_marks_non_finite_and_short_planes_invalid() {
     let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 1.0], CrsModel::WGS84, 4, 1).unwrap();
     // Pixel 0: finite in both; Pixel 1: NaN in band 0; Pixel 2: +Inf in band 1; Pixel 3: short plane
-    let planes = vec![
-        vec![1.0, f32::NAN, 3.0, 4.0],
-        vec![5.0, 6.0, f32::INFINITY],
-    ];
+    let planes = vec![vec![1.0, f32::NAN, 3.0, 4.0], vec![5.0, 6.0, f32::INFINITY]];
     let buf = f32_planes_to_raster_buffer(geobox.clone(), planes, Vec::new());
     match &buf.mask {
         RasterMask::AlphaU8(alpha) => assert_eq!(alpha, &[255, 0, 0, 0]),
@@ -214,7 +205,10 @@ fn eval_expr_on_planes_arithmetic_constant_nonfinite_and_where() {
     assert!(wprog.contains_where());
     let wout = eval_expr_on_planes(
         &wprog,
-        &[&[5.0, f32::NAN, -1.0, f32::NAN], &[99.0, 88.0, 77.0, f32::NAN]],
+        &[
+            &[5.0, f32::NAN, -1.0, f32::NAN],
+            &[99.0, 88.0, 77.0, f32::NAN],
+        ],
         4,
     )
     .unwrap();
@@ -249,8 +243,7 @@ fn push_checked_slots_validation_order_and_dedup() {
     assert_eq!(deduped, vec![1, 0, 2]);
 
     let mut err_out = Vec::new();
-    let err_zero =
-        push_checked_slots(&mut err_out, &[0], 2, false, "band index").unwrap_err();
+    let err_zero = push_checked_slots(&mut err_out, &[0], 2, false, "band index").unwrap_err();
     assert!(
         matches!(&err_zero, TilerError::BadRequest(msg) if msg.contains("band index") && msg.contains("b0")),
         "unexpected error: {err_zero:?}"
@@ -269,12 +262,17 @@ fn push_checked_slots_validation_order_and_dedup() {
 async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
     let bounds = [0.0, 0.0, 8.0, 8.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://twoband.tif", make_const_cog_bytes(8, 8, bounds, &[12.0, 34.0]));
-    store.insert("mem://split.tif", make_split_cog_bytes(8, 8, bounds, 5.0, 99.0));
-    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
-    let twoband = StacRasterAsset::<MemoryByteStore>::Cog(
-        ctx.open_cog("mem://twoband.tif").await.unwrap(),
+    store.insert(
+        "mem://twoband.tif",
+        make_const_cog_bytes(8, 8, bounds, &[12.0, 34.0]),
     );
+    store.insert(
+        "mem://split.tif",
+        make_split_cog_bytes(8, 8, bounds, 5.0, 99.0),
+    );
+    let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+    let twoband =
+        StacRasterAsset::<MemoryByteStore>::Cog(ctx.open_cog("mem://twoband.tif").await.unwrap());
     let split =
         StacRasterAsset::<MemoryByteStore>::Cog(ctx.open_cog("mem://split.tif").await.unwrap());
     let ortho = OrthoOptions::default();
@@ -323,8 +321,8 @@ async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
             None,
             None,
         )
-    .await
-    .unwrap();
+        .await
+        .unwrap();
     assert_eq!(p_b2.len(), 16);
     assert!(p_b2.iter().all(|&v| (v - 34.0).abs() < 1e-4));
 
@@ -394,8 +392,14 @@ async fn resolve_expr_footprint_mask_union_intersection_constant_and_cache() {
     //   cols 0..2 -> left only
     //   cols 2..4 -> overlap
     //   cols 4..6 -> right only
-    store.insert("mem://left.tif", make_const_cog_bytes(16, 16, [0.0, 0.0, 4.0, 4.0], &[10.0]));
-    store.insert("mem://right.tif", make_const_cog_bytes(16, 16, [2.0, 0.0, 6.0, 4.0], &[20.0]));
+    store.insert(
+        "mem://left.tif",
+        make_const_cog_bytes(16, 16, [0.0, 0.0, 4.0, 4.0], &[10.0]),
+    );
+    store.insert(
+        "mem://right.tif",
+        make_const_cog_bytes(16, 16, [2.0, 0.0, 6.0, 4.0], &[20.0]),
+    );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let assets: Vec<StacRasterAsset<MemoryByteStore>> = vec![
         StacRasterAsset::Cog(ctx.open_cog("mem://left.tif").await.unwrap()),
@@ -425,7 +429,10 @@ async fn resolve_expr_footprint_mask_union_intersection_constant_and_cache() {
         .await
         .unwrap();
     assert_eq!(union_mask.len(), 12);
-    assert!(union_mask.iter().all(|&v| v), "union should cover all 6 columns");
+    assert!(
+        union_mask.iter().all(|&v| v),
+        "union should cover all 6 columns"
+    );
     assert_eq!(cache.len(), 2, "both slots should be cached once");
 
     let inter_mask = resolve_expr_footprint_mask_with_mode(
@@ -468,10 +475,9 @@ async fn resolve_expr_footprint_mask_union_intersection_constant_and_cache() {
     let dup_prog = ExprProgram::compile("b1 + b1").unwrap();
     let custom_mask = vec![false; 12];
     let mut pre_cache = vec![(0usize, custom_mask.clone())];
-    let cached_out =
-        resolve_expr_footprint_mask(&ctx, &assets, &dup_prog, &params, &mut pre_cache)
-            .await
-            .unwrap();
+    let cached_out = resolve_expr_footprint_mask(&ctx, &assets, &dup_prog, &params, &mut pre_cache)
+        .await
+        .unwrap();
     assert_eq!(pre_cache.len(), 1);
     assert_eq!(cached_out, custom_mask);
 }
@@ -502,11 +508,21 @@ async fn read_mixed_raster_geobox_empty_assets_and_out_of_range_errors() {
         BandSelection::Indices(vec![3]),
         BandSelection::Speckle {
             bands_1based: vec![3],
-            algorithm: SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: false },
+            algorithm: SpeckleAlgorithm::Lee {
+                window: 3,
+                looks: 1.0,
+                to_db: false,
+            },
             post: None,
         },
-        BandSelection::Complex { band_1based: 3, mode: None },
-        BandSelection::ComplexCoherence { bands_1based: [1, 3], window: 3 },
+        BandSelection::Complex {
+            band_1based: 3,
+            mode: None,
+        },
+        BandSelection::ComplexCoherence {
+            bands_1based: [1, 3],
+            window: 3,
+        },
         BandSelection::Pansharpen {
             bands_1based: [1, 2, 3, 4, 0],
             band_count: 4,
@@ -520,7 +536,10 @@ async fn read_mixed_raster_geobox_empty_assets_and_out_of_range_errors() {
         ]),
     ];
     for sel in bad_selections {
-        let opts = ReadOpts { bands: sel, ..Default::default() };
+        let opts = ReadOpts {
+            bands: sel,
+            ..Default::default()
+        };
         let res = read_mixed_raster_geobox(&ctx, &assets, None, &[], &geobox, &opts).await;
         assert!(
             matches!(res, Err(TilerError::BadRequest(_))),
@@ -534,8 +553,14 @@ async fn read_mixed_raster_geobox_all_indices_slot_bands_and_names() {
     let bounds = [0.0, 0.0, 8.0, 8.0];
     let store = MemoryByteStore::new();
     // Mixed resolutions: 8x8 two-band COG + 4x4 single-band split COG
-    store.insert("mem://hi.tif", make_const_cog_bytes(8, 8, bounds, &[10.0, 75.0]));
-    store.insert("mem://lo.tif", make_split_cog_bytes(4, 4, bounds, 20.0, 99.0));
+    store.insert(
+        "mem://hi.tif",
+        make_const_cog_bytes(8, 8, bounds, &[10.0, 75.0]),
+    );
+    store.insert(
+        "mem://lo.tif",
+        make_split_cog_bytes(4, 4, bounds, 20.0, 99.0),
+    );
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let assets: Vec<StacRasterAsset<MemoryByteStore>> = vec![
         StacRasterAsset::Cog(ctx.open_cog("mem://hi.tif").await.unwrap()),
@@ -564,7 +589,11 @@ async fn read_mixed_raster_geobox_all_indices_slot_bands_and_names() {
     assert_eq!(buf.band_meta[0].name, "nir");
     assert_eq!(buf.band_meta[1].name, "b2");
     assert_eq!(buf.band_meta[0].source_sample_type, SampleType::Float32);
-    assert!(buffer_band_f32(&buf, 0).iter().all(|&v| (v - 75.0).abs() < 1e-4));
+    assert!(
+        buffer_band_f32(&buf, 0)
+            .iter()
+            .all(|&v| (v - 75.0).abs() < 1e-4)
+    );
 
     // BandSelection::Indices([2, 1]) reorders output and nodata_override masks 99.0 -> AlphaU8
     let opts_idx = ReadOpts {
@@ -625,7 +654,11 @@ async fn read_mixed_raster_geobox_expr_expr_multi_halo_and_reprojection() {
     .unwrap();
     assert_eq!(ndvi.band_meta.len(), 1);
     assert_eq!(ndvi.band_meta[0].name, "expr1");
-    assert!(buffer_band_f32(&ndvi, 0).iter().all(|&v| (v - 0.5).abs() < 1e-5));
+    assert!(
+        buffer_band_f32(&ndvi, 0)
+            .iter()
+            .all(|&v| (v - 0.5).abs() < 1e-5)
+    );
 
     // ExprMulti
     let multi = read_mixed_raster_geobox(
@@ -648,8 +681,16 @@ async fn read_mixed_raster_geobox_expr_expr_multi_halo_and_reprojection() {
     assert_eq!(multi.band_meta.len(), 2);
     assert_eq!(multi.band_meta[0].name, "expr1");
     assert_eq!(multi.band_meta[1].name, "expr2");
-    assert!(buffer_band_f32(&multi, 0).iter().all(|&v| (v - 40.0).abs() < 1e-4));
-    assert!(buffer_band_f32(&multi, 1).iter().all(|&v| (v - 20.0).abs() < 1e-4));
+    assert!(
+        buffer_band_f32(&multi, 0)
+            .iter()
+            .all(|&v| (v - 40.0).abs() < 1e-4)
+    );
+    assert!(
+        buffer_band_f32(&multi, 1)
+            .iter()
+            .all(|&v| (v - 20.0).abs() < 1e-4)
+    );
 
     // Focal halo Expr (`focal_mean(b1, 3)`) pads work_geobox and crops back to 4x4
     let halo_expr = read_mixed_raster_geobox(
@@ -672,13 +713,9 @@ async fn read_mixed_raster_geobox_expr_expr_multi_halo_and_reprojection() {
     assert!(halo_vals.iter().all(|&v| (v - 10.0).abs() < 1e-4));
 
     // Cross-CRS reprojection: read EPSG:4326 assets into an EPSG:3857 GeoBox
-    let merc_geobox = GeoBox::from_bbox_epsg(
-        [111_319.49, 111_325.14, 779_236.44, 781_200.0],
-        3857,
-        4,
-        4,
-    )
-    .unwrap();
+    let merc_geobox =
+        GeoBox::from_bbox_epsg([111_319.49, 111_325.14, 779_236.44, 781_200.0], 3857, 4, 4)
+            .unwrap();
     let merc_buf = read_mixed_raster_geobox(
         &ctx,
         &assets,
@@ -694,7 +731,11 @@ async fn read_mixed_raster_geobox_expr_expr_multi_halo_and_reprojection() {
     .await
     .unwrap();
     assert_eq!(merc_buf.geobox.crs, merc_geobox.crs);
-    assert!(buffer_band_f32(&merc_buf, 0).iter().all(|&v| (v - 40.0).abs() < 1e-4));
+    assert!(
+        buffer_band_f32(&merc_buf, 0)
+            .iter()
+            .all(|&v| (v - 40.0).abs() < 1e-4)
+    );
 }
 
 #[tokio::test]
@@ -719,11 +760,21 @@ async fn read_mixed_raster_geobox_rejects_unsupported_ops_with_zero_fetches() {
     let unsupported = vec![
         BandSelection::Speckle {
             bands_1based: vec![1],
-            algorithm: SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: false },
+            algorithm: SpeckleAlgorithm::Lee {
+                window: 3,
+                looks: 1.0,
+                to_db: false,
+            },
             post: None,
         },
-        BandSelection::Complex { band_1based: 1, mode: None },
-        BandSelection::ComplexCoherence { bands_1based: [1, 2], window: 3 },
+        BandSelection::Complex {
+            band_1based: 1,
+            mode: None,
+        },
+        BandSelection::ComplexCoherence {
+            bands_1based: [1, 2],
+            window: 3,
+        },
         BandSelection::Pansharpen {
             bands_1based: [1, 2, 3, 4, 0],
             band_count: 4,
@@ -745,8 +796,16 @@ async fn read_mixed_raster_geobox_rejects_unsupported_ops_with_zero_fetches() {
             "expected NotImplemented, got {res:?}"
         );
     }
-    assert_eq!(store.requests(), 0, "unsupported ops must fail before fetching any slot planes");
-    assert_eq!(store.bytes_read(), 0, "unsupported ops must read zero bytes");
+    assert_eq!(
+        store.requests(),
+        0,
+        "unsupported ops must fail before fetching any slot planes"
+    );
+    assert_eq!(
+        store.bytes_read(),
+        0,
+        "unsupported ops must read zero bytes"
+    );
 }
 
 #[tokio::test]
@@ -757,15 +816,19 @@ async fn read_mixed_raster_geobox_working_mem_limit_fails_fast() {
     // Budget (1 MiB) < est (2048 * 1024 * 1 * 4 * 2 = 16 MiB) > WORKING_MEM_RESERVE_THRESHOLD (8 MiB)
     let ctx = TilerContext::new(store, 4 * 1024 * 1024)
         .with_working_mem(Arc::new(WorkingMemoryBudget::new(1024 * 1024)));
-    let assets: Vec<StacRasterAsset<MemoryByteStore>> =
-        vec![StacRasterAsset::Cog(ctx.open_cog("mem://a1.tif").await.unwrap())];
+    let assets: Vec<StacRasterAsset<MemoryByteStore>> = vec![StacRasterAsset::Cog(
+        ctx.open_cog("mem://a1.tif").await.unwrap(),
+    )];
     let geobox = GeoBox::from_bbox(bounds, CrsModel::WGS84, 2048, 1024).unwrap();
 
     let err = read_mixed_raster_geobox(&ctx, &assets, None, &[], &geobox, &ReadOpts::default())
         .await
         .unwrap_err();
     assert!(
-        matches!(err, TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })),
+        matches!(
+            err,
+            TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })
+        ),
         "expected WorkError::TooLarge when working_mem budget is exceeded, got {err:?}"
     );
 }
@@ -774,7 +837,10 @@ async fn read_mixed_raster_geobox_working_mem_limit_fails_fast() {
 async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
     let bounds = [0.0, 0.0, 8.0, 8.0];
     let store = MemoryByteStore::new();
-    store.insert("mem://b1.tif", make_const_cog_bytes(8, 8, bounds, &[10.0, 50.0]));
+    store.insert(
+        "mem://b1.tif",
+        make_const_cog_bytes(8, 8, bounds, &[10.0, 50.0]),
+    );
     store.insert("mem://b2.tif", make_const_cog_bytes(4, 4, bounds, &[25.0]));
     let ctx = TilerContext::new(store, 4 * 1024 * 1024);
     let c1 = ctx.open_cog("mem://b1.tif").await.unwrap();
@@ -826,7 +892,11 @@ async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
     let raw_where = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { style: &style_where, native_preview: true, ..req },
+        &BboxRenderRequest {
+            style: &style_where,
+            native_preview: true,
+            ..req
+        },
         Some(&[1, 1]),
     )
     .await
@@ -844,7 +914,10 @@ async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
     let raw_multi = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { style: &style_multi, ..req },
+        &BboxRenderRequest {
+            style: &style_multi,
+            ..req
+        },
         Some(&[1, 1]),
     )
     .await
@@ -860,13 +933,20 @@ async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
     let err = render_mixed_raster_bbox_with_ortho(
         &tight_ctx,
         &assets,
-        &BboxRenderRequest { width: 1024, height: 1024, ..req },
+        &BboxRenderRequest {
+            width: 1024,
+            height: 1024,
+            ..req
+        },
         None,
     )
     .await
     .unwrap_err();
     assert!(
-        matches!(err, TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })),
+        matches!(
+            err,
+            TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })
+        ),
         "expected WorkError::TooLarge, got {err:?}"
     );
 }
@@ -967,7 +1047,11 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
     )
     .await
     .unwrap();
-    assert!(buffer_band_f32(&buf, 0).iter().all(|&v| (v - 35.0).abs() < 1e-4));
+    assert!(
+        buffer_band_f32(&buf, 0)
+            .iter()
+            .all(|&v| (v - 35.0).abs() < 1e-4)
+    );
 
     // 4. Mixed COG + Zarr render_mixed_raster_bbox_with_ortho (ExprVm + native_preview on Zarr)
     let style_add = RenderStyle::ExprVm {
@@ -992,7 +1076,9 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
         unscale: false,
         ortho: &ortho,
     };
-    let raw = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req, None).await.unwrap();
+    let raw = render_mixed_raster_bbox_with_ortho(&ctx, &assets, &req, None)
+        .await
+        .unwrap();
     let vals = le_bytes_to_f32_vec(&raw, 16);
     assert!(vals.iter().all(|&v| (v - 35.0).abs() < 1e-4));
 
@@ -1004,7 +1090,11 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
     let z_native = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &[zarr_asset],
-        &BboxRenderRequest { style: &style_single, native_preview: true, ..req },
+        &BboxRenderRequest {
+            style: &style_single,
+            native_preview: true,
+            ..req
+        },
         None,
     )
     .await
@@ -1024,7 +1114,10 @@ async fn zarr_and_mixed_cog_zarr_sampling_footprint_read_and_render() {
     let err = render_mixed_raster_bbox_with_ortho(
         &ctx,
         &assets,
-        &BboxRenderRequest { style: &style_pan, ..req },
+        &BboxRenderRequest {
+            style: &style_pan,
+            ..req
+        },
         None,
     )
     .await
@@ -1060,13 +1153,27 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
     let opts = ReadOpts::default();
     let names = vec!["b1".to_string(), "b2".to_string()];
     // All-COG stacks support south-up, x-flipped, and rotated GeoBoxes.
-    for (label, gb) in [("south_up", &south_up), ("x_flipped", &x_flipped), ("rotated", &rotated)] {
+    for (label, gb) in [
+        ("south_up", &south_up),
+        ("x_flipped", &x_flipped),
+        ("rotated", &rotated),
+    ] {
         let buf = read_mixed_raster_geobox(&ctx, &assets, None, &names, gb, &opts)
             .await
             .unwrap_or_else(|e| panic!("{label}: expected Ok for all-COG, got {e:?}"));
         assert_eq!(buf.geobox.affine, gb.affine);
-        assert!(buf.band_f32_slice(0).unwrap().iter().all(|&v| (v - 10.0).abs() < 1e-4));
-        assert!(buf.band_f32_slice(1).unwrap().iter().all(|&v| (v - 20.0).abs() < 1e-4));
+        assert!(
+            buf.band_f32_slice(0)
+                .unwrap()
+                .iter()
+                .all(|&v| (v - 10.0).abs() < 1e-4)
+        );
+        assert!(
+            buf.band_f32_slice(1)
+                .unwrap()
+                .iter()
+                .all(|&v| (v - 20.0).abs() < 1e-4)
+        );
     }
 
     // Mixed COG+Zarr stacks still reject non-north-up GeoBoxes before sampling.
@@ -1093,7 +1200,9 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
         .unwrap();
         let mixed = vec![assets[0].clone(), StacRasterAsset::Zarr(zarr)];
         for (label, gb) in [("south_up", &south_up), ("rotated", &rotated)] {
-            let err = read_mixed_raster_geobox(&ctx, &mixed, None, &names, gb, &opts).await.unwrap_err();
+            let err = read_mixed_raster_geobox(&ctx, &mixed, None, &names, gb, &opts)
+                .await
+                .unwrap_err();
             assert!(
                 matches!(err, TilerError::NotImplemented(_)),
                 "mixed COG+Zarr {label}: expected NotImplemented, got {err:?}"
@@ -1105,11 +1214,16 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
     let hstore = MemoryByteStore::new();
     hstore.insert(
         "mem://hramp.tif",
-        GeoTiffBuilder::new(4, 4)
-            .bounds(bounds)
-            .build_typed_f64_fn(SampleType::Float32, 1, |_, c, r| (r * 10 + c) as f64),
+        GeoTiffBuilder::new(4, 4).bounds(bounds).build_typed_f64_fn(
+            SampleType::Float32,
+            1,
+            |_, c, r| (r * 10 + c) as f64,
+        ),
     );
-    hstore.insert("mem://hleft.tif", make_const_cog_bytes(2, 4, [0.0, 0.0, 2.0, 4.0], &[5.0]));
+    hstore.insert(
+        "mem://hleft.tif",
+        make_const_cog_bytes(2, 4, [0.0, 0.0, 2.0, 4.0], &[5.0]),
+    );
     let hctx = TilerContext::new(hstore, 4 * 1024 * 1024);
     let hassets: Vec<StacRasterAsset<MemoryByteStore>> = vec![
         StacRasterAsset::Cog(hctx.open_cog("mem://hramp.tif").await.unwrap()),
@@ -1125,7 +1239,10 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
             for c in 0..4 {
                 let v = vals[r * 4 + c];
                 if r < 2 {
-                    assert!((v - 7.0).abs() < 1e-4, "{label} ({c},{r}) expected 7, got {v}");
+                    assert!(
+                        (v - 7.0).abs() < 1e-4,
+                        "{label} ({c},{r}) expected 7, got {v}"
+                    );
                 } else {
                     assert!(v.is_nan(), "{label} ({c},{r}) expected NaN, got {v}");
                 }
@@ -1137,7 +1254,11 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
     let rot_center = geobox(0.0, 1.0, 1.0, -1.0, 0.0, 3.0, 2, 2);
     let focal_prog = ExprProgram::compile("focal_mean(b1, 1)").unwrap();
     let focal_buf = read_mixed_raster_geobox(
-        &hctx, &hassets, None, &names, &rot_center,
+        &hctx,
+        &hassets,
+        None,
+        &names,
+        &rot_center,
         &nearest_bands(BandSelection::Expr(focal_prog.clone())),
     )
     .await
@@ -1146,7 +1267,11 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
     // In rotated coords, (c=0,r=0) -> source (col=1,row=1)=11; 3x3 mean around (1,1) is 11.0;
     // (c=1,r=0) -> source (1,2)=21 -> mean 21.0; (c=0,r=1) -> (2,1)=12 -> mean 12.0; (1,1) -> (2,2)=22.
     for (i, &exp) in [11.0f32, 21.0, 12.0, 22.0].iter().enumerate() {
-        assert!((got_focal[i] - exp).abs() < 1e-4, "rotated focal[{i}]: got {}, exp {exp}", got_focal[i]);
+        assert!(
+            (got_focal[i] - exp).abs() < 1e-4,
+            "rotated focal[{i}]: got {}, exp {exp}",
+            got_focal[i]
+        );
     }
 
     // Footprint mask for constant expr on partial-coverage rotated slot: only x in [0,2] -> rows 0..2 valid.
@@ -1187,7 +1312,11 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
     // Mixed-halo ExprMulti (`focal_mean(b1, 1)` + `focal_mean(b1, 2)`) must crop the radius-1
     // input instead of panicking on mismatched halo dimensions.
     let mixed_halo_buf = read_mixed_raster_geobox(
-        &hctx, &hassets, None, &names, &rot_center,
+        &hctx,
+        &hassets,
+        None,
+        &names,
+        &rot_center,
         &nearest_bands(BandSelection::ExprMulti(vec![
             focal_prog.clone(),
             ExprProgram::compile("focal_mean(b1, 2)").unwrap(),
@@ -1201,7 +1330,12 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
     // (and 2x upsample verifies [-0.5, size - 0.5) center-indexed bounds don't drop left/top edges).
     let const_opts = nearest_bands(BandSelection::Expr(const_prog));
     let read_const = read_mixed_raster_geobox(
-        &hctx, &hassets[1..2], None, &["b1".into()], &rotated, &const_opts,
+        &hctx,
+        &hassets[1..2],
+        None,
+        &["b1".into()],
+        &rotated,
+        &const_opts,
     )
     .await
     .unwrap();
@@ -1209,39 +1343,62 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
 
     let rot_2x = geobox(0.0, 0.5, 0.0, -0.5, 0.0, 4.0, 8, 4);
     let up_const = read_mixed_raster_geobox(
-        &hctx, &hassets[1..2], None, &["b1".into()], &rot_2x, &const_opts,
+        &hctx,
+        &hassets[1..2],
+        None,
+        &["b1".into()],
+        &rot_2x,
+        &const_opts,
     )
     .await
     .unwrap();
     assert!(
-        up_const.band_f32_slice(0).unwrap().iter().all(|&v| (v - 7.0).abs() < 1e-4),
+        up_const
+            .band_f32_slice(0)
+            .unwrap()
+            .iter()
+            .all(|&v| (v - 7.0).abs() < 1e-4),
         "2x upsampled constant expr must cover all 8x4 pixels inside [0,2]x[0,4]"
     );
 
     // 4096x1 target + halo=1 -> padded 4098 > 4096 must fail fast with BadRequest.
     let edge_4096 = GeoBox::from_bbox(bounds, CrsModel::WGS84, 4096, 1).unwrap();
     let err_halo = read_mixed_raster_geobox(
-        &hctx, &hassets, None, &names, &edge_4096,
-        &ReadOpts { bands: BandSelection::Expr(focal_prog), ..ReadOpts::default() },
+        &hctx,
+        &hassets,
+        None,
+        &names,
+        &edge_4096,
+        &ReadOpts {
+            bands: BandSelection::Expr(focal_prog),
+            ..ReadOpts::default()
+        },
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_halo, TilerError::BadRequest(_)), "expected BadRequest, got {err_halo:?}");
+    assert!(
+        matches!(err_halo, TilerError::BadRequest(_)),
+        "expected BadRequest, got {err_halo:?}"
+    );
 
     // Vector sampling allows axis-aligned grids (producing canonical north-up sample GeoBoxes)
     // and rejects rotated/sheared grids.
     use crate::plan::VectorExtractMode::{Contours, Polygonize};
     for (label, gb) in [("south_up", &south_up), ("x_flipped", &x_flipped)] {
         for corner_lattice in [false, true] {
-            let sampled = crate::vector::vector_sample_geobox(gb, Contours, corner_lattice).unwrap();
+            let sampled =
+                crate::vector::vector_sample_geobox(gb, Contours, corner_lattice).unwrap();
             assert!(
-                crate::plan::grid::ValidatedGrid::try_new(&sampled).unwrap().is_north_up(),
+                crate::plan::grid::ValidatedGrid::try_new(&sampled)
+                    .unwrap()
+                    .is_north_up(),
                 "{label} (corner_lattice={corner_lattice}): expected north-up sample GeoBox"
             );
         }
     }
     for corner_lattice in [false, true] {
-        let verr = crate::vector::vector_sample_geobox(&rotated, Contours, corner_lattice).unwrap_err();
+        let verr =
+            crate::vector::vector_sample_geobox(&rotated, Contours, corner_lattice).unwrap_err();
         assert!(
             matches!(verr, TilerError::NotImplemented(_)),
             "rotated (corner_lattice={corner_lattice}): expected NotImplemented, got {verr:?}"
@@ -1257,7 +1414,10 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
     assert_eq!(lattice.bounds(), [-0.25, -0.25, 4.25, 2.25]);
     for corner_lattice in [false, true] {
         let poly = crate::vector::vector_sample_geobox(&rect, Polygonize, corner_lattice).unwrap();
-        assert_eq!((poly.width, poly.height, poly.bounds()), (8, 4, rect.bounds()));
+        assert_eq!(
+            (poly.width, poly.height, poly.bounds()),
+            (8, 4, rect.bounds())
+        );
     }
     // Polygonize accepts a single-row grid, which needs no 2x2 marching-squares cell.
     let row = GeoBox::from_bbox([0.0, 0.0, 4.0, 1.0], CrsModel::WGS84, 4, 1).unwrap();
@@ -1270,7 +1430,12 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
                 grid_w: 4,
                 grid_h: 1,
                 mode: Polygonize,
-                spec: &crate::plan::ContourExtractSpec { increment: 1.0, minz: None, maxz: None, max_levels: 16 },
+                spec: &crate::plan::ContourExtractSpec {
+                    increment: 1.0,
+                    minz: None,
+                    maxz: None,
+                    max_levels: 16,
+                },
                 mvt_buffer: 0,
                 corner_lattice,
                 format: &crate::plan::TilerOutputFormat::GeoJson,
@@ -1279,6 +1444,10 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
         )
         .unwrap();
         let fc: serde_json::Value = serde_json::from_slice(&out.bytes).unwrap();
-        assert_eq!(fc["features"].as_array().unwrap().len(), 2, "corner_lattice={corner_lattice}");
+        assert_eq!(
+            fc["features"].as_array().unwrap().len(),
+            2,
+            "corner_lattice={corner_lattice}"
+        );
     }
 }

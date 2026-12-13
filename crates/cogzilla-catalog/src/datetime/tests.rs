@@ -28,7 +28,10 @@ fn civil_roundtrip_epoch_and_leap_day() {
     assert_eq!(civil_from_days(0), (1970, 1, 1));
     assert_eq!(civil_from_days(days_from_civil(2000, 2, 29)), (2000, 2, 29));
     assert_eq!(civil_from_days(days_from_civil(1600, 2, 29)), (1600, 2, 29));
-    assert_eq!(civil_from_days(days_from_civil(2024, 12, 31)), (2024, 12, 31));
+    assert_eq!(
+        civil_from_days(days_from_civil(2024, 12, 31)),
+        (2024, 12, 31)
+    );
 }
 
 #[test]
@@ -113,7 +116,11 @@ fn iso_bounds_and_rfc3339_accept_and_reject_same_date_and_datetime_set() {
         let rfc = parse_rfc3339_to_utc_ns(s);
         let iso = parse_iso_datetime_bounds_ns(s);
         assert_eq!(rfc.is_some(), expect_ok, "parse_rfc3339_to_utc_ns({s:?})");
-        assert_eq!(iso.is_ok(), expect_ok, "parse_iso_datetime_bounds_ns({s:?})");
+        assert_eq!(
+            iso.is_ok(),
+            expect_ok,
+            "parse_iso_datetime_bounds_ns({s:?})"
+        );
         if let (Some((ns, date_only)), Ok((lo, hi))) = (rfc, iso) {
             assert_eq!(lo, ns, "start mismatch for {s:?}");
             if date_only {
@@ -133,7 +140,10 @@ fn iso_bounds_year_and_year_month_widening() {
 
     let (m0, m1) = parse_iso_datetime_bounds_ns("2024-02").unwrap();
     assert_eq!(m0, days_from_civil(2024, 2, 1) as i128 * NS_PER_DAY);
-    assert_eq!(m1, (days_from_civil(2024, 2, 29) as i128 + 1) * NS_PER_DAY - 1);
+    assert_eq!(
+        m1,
+        (days_from_civil(2024, 2, 29) as i128 + 1) * NS_PER_DAY - 1
+    );
 
     assert!(parse_iso_datetime_bounds_ns("2024-00").is_err());
     assert!(parse_iso_datetime_bounds_ns("2024-13").is_err());
@@ -142,11 +152,20 @@ fn iso_bounds_year_and_year_month_widening() {
 #[test]
 fn format_and_normalize_preserve_subsecond_precision_and_roundtrip() {
     let cases = [
-        ("2024-06-30T23:59:59.999999999Z", "2024-06-30T23:59:59.999999999Z"),
-        ("2024-06-30T23:59:59.000000001Z", "2024-06-30T23:59:59.000000001Z"),
+        (
+            "2024-06-30T23:59:59.999999999Z",
+            "2024-06-30T23:59:59.999999999Z",
+        ),
+        (
+            "2024-06-30T23:59:59.000000001Z",
+            "2024-06-30T23:59:59.000000001Z",
+        ),
         ("2024-06-30T23:59:59.500000000Z", "2024-06-30T23:59:59.5Z"),
         ("2024-06-30T23:59:59.000Z", "2024-06-30T23:59:59Z"),
-        ("2024-01-01T00:00:00.123456+01:00", "2023-12-31T23:00:00.123456Z"),
+        (
+            "2024-01-01T00:00:00.123456+01:00",
+            "2023-12-31T23:00:00.123456Z",
+        ),
         ("1969-12-31T23:59:59.250Z", "1969-12-31T23:59:59.25Z"),
         ("2016-12-31T23:59:60Z", "2017-01-01T00:00:00Z"),
     ];
@@ -253,7 +272,10 @@ fn json_datetime_extraction_handles_stac_and_partition_forms() {
     let expected_range = DatetimeRange::parse("2024-06-01/2024-06-30").unwrap();
     assert_eq!(
         extract_json_datetime_bounds(part_meta.as_object().unwrap()),
-        Some((expected_range.start_ns.unwrap(), expected_range.end_ns.unwrap()))
+        Some((
+            expected_range.start_ns.unwrap(),
+            expected_range.end_ns.unwrap()
+        ))
     );
 
     let open_start = serde_json::json!({ "start_datetime": "2024-06-01T00:00:00Z" });
@@ -315,7 +337,10 @@ fn datetime_range_open_ended_inverted_and_boundary_intersections() {
         "2024-06-01/not-a-date",
     ] {
         assert!(
-            matches!(DatetimeRange::parse(bad), Err(crate::CatalogError::BadRequest(_))),
+            matches!(
+                DatetimeRange::parse(bad),
+                Err(crate::CatalogError::BadRequest(_))
+            ),
             "expected BadRequest for {bad:?}"
         );
     }
@@ -329,31 +354,61 @@ fn epoch_int_to_ns_scales_all_units_and_negative_epochs() {
     assert_eq!(epoch_int_to_ns(1_700_000_000), 1_700_000_000_000_000_000);
     assert_eq!(epoch_int_to_ns(-86_400), -86_400_000_000_000);
     // Milliseconds (1e11..1e14)
-    assert_eq!(epoch_int_to_ns(1_700_000_000_000), 1_700_000_000_000_000_000);
-    assert_eq!(epoch_int_to_ns(-1_700_000_000_000), -1_700_000_000_000_000_000);
+    assert_eq!(
+        epoch_int_to_ns(1_700_000_000_000),
+        1_700_000_000_000_000_000
+    );
+    assert_eq!(
+        epoch_int_to_ns(-1_700_000_000_000),
+        -1_700_000_000_000_000_000
+    );
     // Microseconds (1e14..1e17)
-    assert_eq!(epoch_int_to_ns(1_700_000_000_000_000), 1_700_000_000_000_000_000);
-    assert_eq!(epoch_int_to_ns(-1_700_000_000_000_000), -1_700_000_000_000_000_000);
+    assert_eq!(
+        epoch_int_to_ns(1_700_000_000_000_000),
+        1_700_000_000_000_000_000
+    );
+    assert_eq!(
+        epoch_int_to_ns(-1_700_000_000_000_000),
+        -1_700_000_000_000_000_000
+    );
     // Nanoseconds (>= 1e17)
-    assert_eq!(epoch_int_to_ns(1_700_000_000_000_000_123), 1_700_000_000_000_000_123);
-    assert_eq!(epoch_int_to_ns(-1_700_000_000_000_000_123), -1_700_000_000_000_000_123);
+    assert_eq!(
+        epoch_int_to_ns(1_700_000_000_000_000_123),
+        1_700_000_000_000_000_123
+    );
+    assert_eq!(
+        epoch_int_to_ns(-1_700_000_000_000_000_123),
+        -1_700_000_000_000_000_123
+    );
 }
 
 #[test]
 fn rfc3339_offsets_subsecond_truncation_and_json_extraction_variants() {
     // Offsets crossing year boundaries (both positive and negative) and compact ±HHMM.
     let (pos_yr, _) = parse_rfc3339_to_utc_ns("2024-01-01T00:30:00+02:00").unwrap();
-    assert_eq!(format_utc_ns_rfc3339(pos_yr).as_deref(), Some("2023-12-31T22:30:00Z"));
+    assert_eq!(
+        format_utc_ns_rfc3339(pos_yr).as_deref(),
+        Some("2023-12-31T22:30:00Z")
+    );
 
     let (neg_yr, _) = parse_rfc3339_to_utc_ns("2023-12-31T23:30:00-0200").unwrap();
-    assert_eq!(format_utc_ns_rfc3339(neg_yr).as_deref(), Some("2024-01-01T01:30:00Z"));
+    assert_eq!(
+        format_utc_ns_rfc3339(neg_yr).as_deref(),
+        Some("2024-01-01T01:30:00Z")
+    );
 
     // >9 fractional digits truncate cleanly to nanosecond precision.
     let (sub, _) = parse_rfc3339_to_utc_ns("2024-06-15T12:00:00.123456789999Z").unwrap();
-    assert_eq!(format_utc_ns_rfc3339(sub).as_deref(), Some("2024-06-15T12:00:00.123456789Z"));
+    assert_eq!(
+        format_utc_ns_rfc3339(sub).as_deref(),
+        Some("2024-06-15T12:00:00.123456789Z")
+    );
 
     // Pre-1970 subsecond negative nanoseconds format properly; negative year returns None.
-    assert_eq!(format_utc_ns_rfc3339(-1), Some("1969-12-31T23:59:59.999999999Z".into()));
+    assert_eq!(
+        format_utc_ns_rfc3339(-1),
+        Some("1969-12-31T23:59:59.999999999Z".into())
+    );
     let neg_year_ns = i128::from(days_from_civil(-1, 12, 31)) * NS_PER_DAY;
     assert_eq!(format_utc_ns_rfc3339(neg_year_ns), None);
 

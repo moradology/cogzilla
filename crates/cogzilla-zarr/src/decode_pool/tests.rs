@@ -34,8 +34,7 @@ fn setup_unwind_returns_unassigned_helpers() {
         return;
     }
     // A zero-sized input fits. Allocating one mutex slot per element overflows.
-    let result =
-        std::panic::catch_unwind(|| decode_parallel(vec![(); usize::MAX], LARGE, |()| ()));
+    let result = std::panic::catch_unwind(|| decode_parallel(vec![(); usize::MAX], LARGE, |()| ()));
     assert!(result.is_err());
     assert_eq!(decode_threads_in_use(), 0);
 }
@@ -135,7 +134,10 @@ fn concurrent_reads_never_hold_more_than_the_budget() {
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         while decode_threads_in_use() < budget - 1 {
-            assert!(Instant::now() < deadline, "the first read was lent no helpers");
+            assert!(
+                Instant::now() < deadline,
+                "the first read was lent no helpers"
+            );
             thread::yield_now();
         }
 
@@ -211,7 +213,11 @@ fn helpers_wanted_needs_enough_bytes_for_each_thread() {
     assert_eq!(wanted(&[codec("numcodecs.zlib")], 2, 256 * KIB, 1, 48), 1);
     assert_eq!(wanted(&plain, 4, 256 * KIB, 1, 48), 3);
     assert_eq!(wanted(&zstd, 4, 256 * KIB, 1, 48), 3);
-    assert_eq!(wanted(&zstd, 4, 128 * KIB - 1, 1, 48), 0, "under the threshold");
+    assert_eq!(
+        wanted(&zstd, 4, 128 * KIB - 1, 1, 48),
+        0,
+        "under the threshold"
+    );
 
     // Concurrent load-aware policy:
     // - Plain bytes-only decodes <= 4 MiB inline once > 2 callers are decoding.

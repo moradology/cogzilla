@@ -45,11 +45,9 @@ impl QueryDialect {
         match self {
             Self::StandardCogzilla => decoded.trim().parse::<ColormapName>().ok(),
             #[cfg(any(feature = "pgstac", test))]
-            Self::StrictTiTilerPgStac => {
-                (!decoded.chars().any(char::is_uppercase))
-                    .then(|| decoded.parse::<ColormapName>().ok())
-                    .flatten()
-            }
+            Self::StrictTiTilerPgStac => (!decoded.chars().any(char::is_uppercase))
+                .then(|| decoded.parse::<ColormapName>().ok())
+                .flatten(),
         }
     }
 
@@ -62,7 +60,10 @@ impl QueryDialect {
 
 /// Parameter-specific titiler-pgstac resampling allowlist (declared in [`super::spec`]).
 #[cfg(any(feature = "pgstac", test))]
-pub(in crate::http) fn parse_resample_mode_strict(parameter: &str, method: &str) -> Option<ResampleMode> {
+pub(in crate::http) fn parse_resample_mode_strict(
+    parameter: &str,
+    method: &str,
+) -> Option<ResampleMode> {
     super::spec::parse_strict(parameter, method)
 }
 
@@ -100,9 +101,13 @@ pub(in crate::http) fn strict_render_error(
             && !matches!(map.trim(), "NaN" | "Infinity" | "-Infinity")
             && serde_json::from_str::<Value>(map).map_or(true, |v| v.is_string())
         {
-            return Some(ParamError::BadRequest("Could not parse the colormap value.".into()));
+            return Some(ParamError::BadRequest(
+                "Could not parse the colormap value.".into(),
+            ));
         }
-        if let Some(err) = validate_colormap_name(pairs, |n| dialect.parse_colormap_name(n).is_some()) {
+        if let Some(err) =
+            validate_colormap_name(pairs, |n| dialect.parse_colormap_name(n).is_some())
+        {
             return Some(err);
         }
     }
@@ -123,25 +128,47 @@ pub(in crate::http) fn strict_render_error(
                 .parse_resample("reproject", value)
                 .is_none()
                 .then_some(("reproject", "Input should be a resampling method")),
-            "pixel_selection" => Selection::parse(value)
-                .is_none()
-                .then_some(("pixel_selection", "Input should be a pixel selection method")),
+            "pixel_selection" => Selection::parse(value).is_none().then_some((
+                "pixel_selection",
+                "Input should be a pixel selection method",
+            )),
             "color_formula" => (value.is_empty()
                 || value.starts_with(char::is_whitespace)
                 || (cogzilla_tiler::ColorFormula::parse(value).is_err()
                     && !value.split_whitespace().next().is_some_and(|op| {
-                        matches!(op.to_ascii_lowercase().as_str(), "gamma" | "sigmoidal" | "saturation")
+                        matches!(
+                            op.to_ascii_lowercase().as_str(),
+                            "gamma" | "sigmoidal" | "saturation"
+                        )
                     })))
             .then_some(("color_formula", "Input should be a colour formula")),
-            "nodata" => py_number(value).is_none().then_some(("nodata", "Input should be a valid number")),
-            "unscale" => parse_bool_strict(value).is_none().then_some(("unscale", "Input should be a valid boolean")),
-            "return_mask" => parse_bool_strict(value).is_none().then_some(("return_mask", "Input should be a valid boolean")),
-            "asset_as_band" => parse_bool_strict(value).is_none().then_some(("asset_as_band", "Input should be a valid boolean")),
-            "exitwhenfull" => parse_bool_strict(value).is_none().then_some(("exitwhenfull", "Input should be a valid boolean")),
-            "skipcovered" => parse_bool_strict(value).is_none().then_some(("skipcovered", "Input should be a valid boolean")),
-            "items_limit" => (!py_whole(value)).then_some(("items_limit", "Input should be a valid integer")),
-            "time_limit" => (!py_whole(value)).then_some(("time_limit", "Input should be a valid integer")),
-            "scan_limit" => (!py_whole(value)).then_some(("scan_limit", "Input should be a valid integer")),
+            "nodata" => py_number(value)
+                .is_none()
+                .then_some(("nodata", "Input should be a valid number")),
+            "unscale" => parse_bool_strict(value)
+                .is_none()
+                .then_some(("unscale", "Input should be a valid boolean")),
+            "return_mask" => parse_bool_strict(value)
+                .is_none()
+                .then_some(("return_mask", "Input should be a valid boolean")),
+            "asset_as_band" => parse_bool_strict(value)
+                .is_none()
+                .then_some(("asset_as_band", "Input should be a valid boolean")),
+            "exitwhenfull" => parse_bool_strict(value)
+                .is_none()
+                .then_some(("exitwhenfull", "Input should be a valid boolean")),
+            "skipcovered" => parse_bool_strict(value)
+                .is_none()
+                .then_some(("skipcovered", "Input should be a valid boolean")),
+            "items_limit" => {
+                (!py_whole(value)).then_some(("items_limit", "Input should be a valid integer"))
+            }
+            "time_limit" => {
+                (!py_whole(value)).then_some(("time_limit", "Input should be a valid integer"))
+            }
+            "scan_limit" => {
+                (!py_whole(value)).then_some(("scan_limit", "Input should be a valid integer"))
+            }
             "algorithm" => crate::stats::get_algorithm_json(value)
                 .is_err()
                 .then_some(("algorithm", "Input should be the name of an algorithm")),
@@ -165,11 +192,14 @@ pub(in crate::http) fn is_valid_strict_rescale(value: &str) -> bool {
     use serde_json::Value;
 
     let pair = |v: &Value| {
-        v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(Value::is_number))
+        v.as_array()
+            .is_some_and(|a| a.len() == 2 && a.iter().all(Value::is_number))
     };
     if value.trim_start().starts_with('[') {
         serde_json::from_str::<Value>(value).is_ok_and(|v| {
-            pair(&v) || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(pair))
+            pair(&v)
+                || v.as_array()
+                    .is_some_and(|a| !a.is_empty() && a.iter().all(pair))
         })
     } else {
         let parts: Vec<&str> = value.split(',').collect();
@@ -197,15 +227,22 @@ pub(in crate::http) fn normalize_pgstac_part(part: &str) -> Option<std::borrow::
         return None;
     }
     let written = match key.as_ref() {
-        "tilesize" | "padding" | "items_limit" | "scan_limit" | "time_limit" | "width" | "height" | "max_size"
+        "tilesize" | "padding" | "items_limit" | "scan_limit" | "time_limit" | "width"
+        | "height" | "max_size"
             if py_whole(&value) =>
         {
             py_number(&value).and_then(|n| {
-                let n = if key.as_ref() == "padding" { n.min(64.0) } else { n };
+                let n = if key.as_ref() == "padding" {
+                    n.min(64.0)
+                } else {
+                    n
+                };
                 (n.abs() < 1e15).then(|| format!("{}", n as i64))
             })
         }
-        "buffer" => py_number(&value).filter(|n| n.is_finite()).map(|n| format!("{n}")),
+        "buffer" => py_number(&value)
+            .filter(|n| n.is_finite())
+            .map(|n| format!("{n}")),
         _ => None,
     };
     match written {

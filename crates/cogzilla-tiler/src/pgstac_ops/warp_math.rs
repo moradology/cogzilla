@@ -1,9 +1,9 @@
 //! Pure GDAL-parity warp math, asset band selection, and pixel-selection limits.
 
-use cogzilla_kernel::pixel_selection::{Fold, Sample, Selection};
-use cogzilla_kernel::point_expr::NumexprProgram as Program;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
+use cogzilla_kernel::pixel_selection::{Fold, Sample, Selection};
+use cogzilla_kernel::point_expr::NumexprProgram as Program;
 use cogzilla_proj::CrsModel;
 use cogzilla_proj::lonlat_deg_to_mercator;
 use cogzilla_raster::SampleType;
@@ -28,7 +28,11 @@ pub enum PartSize {
     /// `{width}x{height}` in the path.
     Exact(u32, u32),
     /// From the query string; whatever is missing follows the data's own resolution.
-    Query { max_size: Option<u32>, width: Option<u32>, height: Option<u32> },
+    Query {
+        max_size: Option<u32>,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
 }
 
 /// Output size of a part of a raster, by rio-tiler's rules. `res` is the raster's
@@ -39,10 +43,18 @@ pub fn part_dims(size: PartSize, bbox: [f64; 4], res: f64) -> (u64, u64) {
     let ratio = native_h / native_w;
     let (w, h) = match size {
         PartSize::Exact(w, h) => (f64::from(w), f64::from(h)),
-        PartSize::Query { width: Some(w), height: Some(h), .. } => (f64::from(w), f64::from(h)),
+        PartSize::Query {
+            width: Some(w),
+            height: Some(h),
+            ..
+        } => (f64::from(w), f64::from(h)),
         PartSize::Query { width: Some(w), .. } => (f64::from(w), (f64::from(w) * ratio).ceil()),
-        PartSize::Query { height: Some(h), .. } => ((f64::from(h) / ratio).ceil(), f64::from(h)),
-        PartSize::Query { max_size: Some(m), .. } if native_w.max(native_h) >= f64::from(m) => {
+        PartSize::Query {
+            height: Some(h), ..
+        } => ((f64::from(h) / ratio).ceil(), f64::from(h)),
+        PartSize::Query {
+            max_size: Some(m), ..
+        } if native_w.max(native_h) >= f64::from(m) => {
             if ratio > 1.0 {
                 ((f64::from(m) / ratio).ceil(), f64::from(m))
             } else {
@@ -74,11 +86,18 @@ pub enum AssetBands {
 }
 
 /// The bands an asset with `bands` bands contributes, and how TiTiler describes them.
-pub fn asset_bands(spec: &AssetSpec, bands: usize, as_band: bool) -> Result<(AssetBands, Vec<String>), TilerError> {
+pub fn asset_bands(
+    spec: &AssetSpec,
+    bands: usize,
+    as_band: bool,
+) -> Result<(AssetBands, Vec<String>), TilerError> {
     let (out, mut descriptions) = if let Some(expression) = &spec.expression {
-        let program = Program::parse(expression, bands).map_err(|e| TilerError::BadRequest(e.to_string()))?;
-        let descriptions: Vec<String> =
-            program.outputs().map(|part| format!("{}_{}", spec.name, part.source())).collect();
+        let program =
+            Program::parse(expression, bands).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+        let descriptions: Vec<String> = program
+            .outputs()
+            .map(|part| format!("{}_{}", spec.name, part.source()))
+            .collect();
         (AssetBands::Math(program), descriptions)
     } else {
         let picked: Vec<usize> = match &spec.indexes {
@@ -86,18 +105,24 @@ pub fn asset_bands(spec: &AssetSpec, bands: usize, as_band: bool) -> Result<(Ass
             Some(indexes) => indexes
                 .iter()
                 .map(|&i| {
-                    usize::from(i).checked_sub(1).filter(|i| *i < bands).ok_or_else(|| {
-                        let known: Vec<String> = (1..=bands).map(|b| b.to_string()).collect();
-                        let tail = if bands == 1 { "," } else { "" };
-                        TilerError::BadRequest(format!(
-                            "band index {i} out of range (not in ({}{tail}))",
-                            known.join(", ")
-                        ))
-                    })
+                    usize::from(i)
+                        .checked_sub(1)
+                        .filter(|i| *i < bands)
+                        .ok_or_else(|| {
+                            let known: Vec<String> = (1..=bands).map(|b| b.to_string()).collect();
+                            let tail = if bands == 1 { "," } else { "" };
+                            TilerError::BadRequest(format!(
+                                "band index {i} out of range (not in ({}{tail}))",
+                                known.join(", ")
+                            ))
+                        })
                 })
                 .collect::<Result<_, _>>()?,
         };
-        let descriptions = picked.iter().map(|i| format!("{}_b{}", spec.name, i + 1)).collect();
+        let descriptions = picked
+            .iter()
+            .map(|i| format!("{}_b{}", spec.name, i + 1))
+            .collect();
         (AssetBands::Pick(picked), descriptions)
     };
     if as_band {
@@ -114,9 +139,10 @@ pub fn asset_bands(spec: &AssetSpec, bands: usize, as_band: bool) -> Result<(Ass
 impl AssetBands {
     pub(crate) fn planes_typed<T: Copy + Into<f64>>(&self, bands: &[Vec<T>]) -> Vec<Vec<f64>> {
         match self {
-            AssetBands::Pick(picked) => {
-                picked.iter().map(|&i| bands[i].iter().map(|&v| v.into()).collect()).collect()
-            }
+            AssetBands::Pick(picked) => picked
+                .iter()
+                .map(|&i| bands[i].iter().map(|&v| v.into()).collect())
+                .collect(),
             AssetBands::Math(program) => {
                 let len = bands.first().map_or(0, Vec::len);
                 let outputs: Vec<_> = program.outputs().collect();
@@ -167,7 +193,8 @@ fn band_math_typed<T: Copy + Into<f64>>(
     nan: T,
     from_finite: impl Fn(f64) -> T,
 ) -> Result<Vec<Vec<T>>, TilerError> {
-    let program = Program::parse(expression, bands.len()).map_err(|e| TilerError::BadRequest(e.to_string()))?;
+    let program = Program::parse(expression, bands.len())
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
     if !program.arithmetic_only() {
         return Err(TilerError::BadRequest(format!(
             "expression '{expression}' is read on points and statistics; pictures and arrays take arithmetic and the functions of one argument"
@@ -199,7 +226,9 @@ fn band_math_typed<T: Copy + Into<f64>>(
 
 /// Band math over whole planes, in double precision; a result that is not a number is no data.
 pub fn band_math(expression: &str, bands: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, TilerError> {
-    band_math_typed(expression, bands, f32::NAN, |v| cogzilla_kernel::band_math_nan_to_num(v as f32))
+    band_math_typed(expression, bands, f32::NAN, |v| {
+        cogzilla_kernel::band_math_nan_to_num(v as f32)
+    })
 }
 
 /// `f64` twin of [`band_math`], preserving full double precision for wide rasters.
@@ -284,9 +313,13 @@ pub(crate) fn create_fold<T: Sample>(
     let name = method.name();
     if Fold::<T>::held_bytes(method, scenes, bands, pixels) > MAX_HELD_BYTES {
         return Err(TilerError::BadRequest(if of_a_tile {
-            format!("{scenes} items are too many for pixel_selection={name} at this tile size; narrow the search or lower items_limit")
+            format!(
+                "{scenes} items are too many for pixel_selection={name} at this tile size; narrow the search or lower items_limit"
+            )
         } else {
-            format!("{scenes} items are too many for pixel_selection={name} at this size; narrow the search, lower items_limit or pass max_size")
+            format!(
+                "{scenes} items are too many for pixel_selection={name} at this size; narrow the search, lower items_limit or pass max_size"
+            )
         }));
     }
     let working = Fold::<T>::working_bytes(method, bands, pixels);
@@ -305,7 +338,8 @@ pub(crate) fn create_fold<T: Sample>(
 pub fn check_working_bytes(bytes: usize) -> Result<(), TilerError> {
     if bytes > MAX_WORKING_BYTES {
         return Err(TilerError::BadRequest(
-            "the image is too large for this pixel_selection; pass max_size, or width and height".into(),
+            "the image is too large for this pixel_selection; pass max_size, or width and height"
+                .into(),
         ));
     }
     Ok(())
@@ -327,17 +361,38 @@ pub fn nodata_fits(named: f64, kind: SampleType) -> bool {
 }
 
 /// Whether the tile engine gathers too little of a raster for this method at this zoom.
-pub fn engine_gathers_too_little(crs: &CrsModel, cog: &OpenedCog, resample: ResampleMode, zoom: u8) -> bool {
+pub fn engine_gathers_too_little(
+    crs: &CrsModel,
+    cog: &OpenedCog,
+    resample: ResampleMode,
+    zoom: u8,
+) -> bool {
     if !matches!(
         resample,
-        ResampleMode::Average | ResampleMode::Mode | ResampleMode::Gauss | ResampleMode::Rms | ResampleMode::Min
-            | ResampleMode::Max | ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3 | ResampleMode::Sum
+        ResampleMode::Average
+            | ResampleMode::Mode
+            | ResampleMode::Gauss
+            | ResampleMode::Rms
+            | ResampleMode::Min
+            | ResampleMode::Max
+            | ResampleMode::Med
+            | ResampleMode::Q1
+            | ResampleMode::Q3
+            | ResampleMode::Sum
     ) {
         return false;
     }
     let full = cog.index.full_res();
-    let coarsest = cog.index.ifds.iter().map(|ifd| ifd.width).min().unwrap_or(full.width).max(1);
-    let covered = warped_resolution(crs, cog, true).map(|res| res * f64::from(full.width) / f64::from(coarsest));
+    let coarsest = cog
+        .index
+        .ifds
+        .iter()
+        .map(|ifd| ifd.width)
+        .min()
+        .unwrap_or(full.width)
+        .max(1);
+    let covered = warped_resolution(crs, cog, true)
+        .map(|res| res * f64::from(full.width) / f64::from(coarsest));
     let of_tile = 40_075_016.685_578_49 / (256.0 * f64::from(1u32 << u32::from(zoom).min(30)));
     covered.is_none_or(|covered| of_tile > 2.0 * covered)
 }
@@ -368,7 +423,11 @@ pub fn warped_resolution_crs(crs: &CrsModel, cog: &OpenedCog, dst_crs: &CrsModel
 
 /// A raster's resolution on a grid in degrees, or in Web Mercator metres.
 pub fn warped_resolution(crs: &CrsModel, cog: &OpenedCog, mercator: bool) -> Option<f64> {
-    let dst = if mercator { CrsModel::WEB_MERCATOR } else { CrsModel::WGS84 };
+    let dst = if mercator {
+        CrsModel::WEB_MERCATOR
+    } else {
+        CrsModel::WGS84
+    };
     warped_resolution_crs(crs, cog, &dst)
 }
 
@@ -392,7 +451,11 @@ pub fn warped_grid(crs: &CrsModel, cog: &OpenedCog, mercator: bool) -> Option<Wg
         for (col, row) in [(f * w, 0.0), (f * w, h), (0.0, f * h), (w, f * h)] {
             let (x, y) = full.pixel_to_crs.forward(col, row);
             let (lon, lat) = crs.to_lonlat_deg(x, y);
-            let (across, up) = if mercator { lonlat_deg_to_mercator(lon, lat) } else { (lon, lat) };
+            let (across, up) = if mercator {
+                lonlat_deg_to_mercator(lon, lat)
+            } else {
+                (lon, lat)
+            };
             if across.is_finite() && up.is_finite() {
                 west = west.min(across);
                 north = north.max(up);
@@ -411,7 +474,11 @@ impl Wgs84Grid {
     pub fn align(&self, [w, s, e, n]: [f64; 4]) -> [f64; 4] {
         let snap = |v: f64| {
             let r = v.round();
-            if (v - r).abs() <= 1e-11 * r.abs().max(1.0) { r } else { v }
+            if (v - r).abs() <= 1e-11 * r.abs().max(1.0) {
+                r
+            } else {
+                v
+            }
         };
         let col0 = snap((w - self.west) / self.res).floor();
         let col1 = snap((e - self.west) / self.res).ceil();
@@ -434,7 +501,8 @@ pub fn gdal_overview_level(sizes: &[(u32, u32)], native: (u64, u64), out: (usize
     let wanted = (native.0 as f64 / out.0.max(1) as f64).min(native.1 as f64 / out.1.max(1) as f64);
     let (mut best, mut best_factor) = (0usize, 0f64);
     for (level, &(w, h)) in sizes.iter().enumerate().skip(1) {
-        let factor = (f64::from(full_w) / f64::from(w.max(1))).min(f64::from(full_h) / f64::from(h.max(1)));
+        let factor =
+            (f64::from(full_w) / f64::from(w.max(1))).min(f64::from(full_h) / f64::from(h.max(1)));
         if factor < wanted * 1.2 && factor > best_factor {
             (best, best_factor) = (level, factor);
         }
@@ -443,7 +511,11 @@ pub fn gdal_overview_level(sizes: &[(u32, u32)], native: (u64, u64), out: (usize
 }
 
 /// GDAL's approximate transformer along one output row.
-pub fn approx_scanline(exact: &impl Fn(usize) -> (f64, f64), out: &mut [(f64, f64)], tolerance: f64) {
+pub fn approx_scanline(
+    exact: &impl Fn(usize) -> (f64, f64),
+    out: &mut [(f64, f64)],
+    tolerance: f64,
+) {
     let mut todo = vec![(0usize, out.len())];
     while let Some((lo, hi)) = todo.pop() {
         let points = hi - lo;
@@ -474,7 +546,11 @@ pub fn approx_scanline(exact: &impl Fn(usize) -> (f64, f64), out: &mut [(f64, f6
 }
 
 /// Quadratic scanline interpolation with quarter/three-quarter checks and jump detection.
-pub fn curved_scanline(exact: &impl Fn(usize) -> (f64, f64), out: &mut [(f64, f64)], tolerance: f64) {
+pub fn curved_scanline(
+    exact: &impl Fn(usize) -> (f64, f64),
+    out: &mut [(f64, f64)],
+    tolerance: f64,
+) {
     if out.len() <= 9 {
         for (k, slot) in out.iter_mut().enumerate() {
             *slot = exact(k);
@@ -512,9 +588,17 @@ pub fn curved_scanline(exact: &impl Fn(usize) -> (f64, f64), out: &mut [(f64, f6
         };
         let (quarter, three_quarters) = (middle / 2, middle + (last - middle) / 2);
         let (q1, q3) = (exact(lo + quarter), exact(lo + three_quarters));
-        let (first, second) = ((at(quarter).0 - q1.0, at(quarter).1 - q1.1), (at(three_quarters).0 - q3.0, at(three_quarters).1 - q3.1));
+        let (first, second) = (
+            (at(quarter).0 - q1.0, at(quarter).1 - q1.1),
+            (at(three_quarters).0 - q3.0, at(three_quarters).1 - q3.1),
+        );
         let finite = (first.0 + first.1 + second.0 + second.1).is_finite();
-        let error = first.0.abs().max(first.1.abs()).max(second.0.abs()).max(second.1.abs());
+        let error = first
+            .0
+            .abs()
+            .max(first.1.abs())
+            .max(second.0.abs())
+            .max(second.1.abs());
         let lopsided = (first.0 + second.0).abs().max((first.1 + second.1).abs());
         if finite && error <= tolerance && lopsided <= tolerance / 8.0 {
             for (k, slot) in out[lo..=hi].iter_mut().enumerate() {
@@ -538,7 +622,12 @@ pub fn near_pixel_edge(p: f64) -> bool {
 }
 
 /// Where every column of one row of the grid reads from, a stretch of `block` columns at a time.
-pub fn row_source_positions(exact: &impl Fn(usize) -> (f64, f64), block: usize, every_pixel: bool, out: &mut [(f64, f64)]) {
+pub fn row_source_positions(
+    exact: &impl Fn(usize) -> (f64, f64),
+    block: usize,
+    every_pixel: bool,
+    out: &mut [(f64, f64)],
+) {
     let block = block.max(1);
     for (n, stretch) in out.chunks_mut(block).enumerate() {
         if every_pixel {
@@ -561,12 +650,18 @@ pub fn source_cell(
     let inside = |u: f64, v: f64| u >= 0.0 && v >= 0.0 && u + 1e-10 <= w && v + 1e-10 <= h;
     let (mut u, mut v) = drawn;
     if (!inside(u, v) && u > -1.0 && v > -1.0 && u < w + 1.0 && v < h + 1.0)
-        || (every_pixel && u.is_finite() && v.is_finite() && (near_pixel_edge(u) || near_pixel_edge(v)))
+        || (every_pixel
+            && u.is_finite()
+            && v.is_finite()
+            && (near_pixel_edge(u) || near_pixel_edge(v)))
     {
         (u, v) = exact();
     }
     (u.is_finite() && v.is_finite() && inside(u, v)).then(|| {
-        (((u + 1e-10).floor() as i32).min(width as i32 - 1), ((v + 1e-10).floor() as i32).min(height as i32 - 1))
+        (
+            ((u + 1e-10).floor() as i32).min(width as i32 - 1),
+            ((v + 1e-10).floor() as i32).min(height as i32 - 1),
+        )
     })
 }
 
@@ -579,12 +674,18 @@ pub enum WarpPath {
 
 /// Little-endian `f32` values as the renderer hands them over.
 pub fn f32s(raw: &[u8]) -> Vec<f32> {
-    raw.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])).collect()
+    raw.chunks_exact(4)
+        .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+        .collect()
 }
 
 /// Little-endian `f64` values as the renderer hands them over.
 pub fn f64s(raw: &[u8]) -> Vec<f64> {
-    raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)).collect()
+    raw.as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&c| f64::from_le_bytes(c))
+        .collect()
 }
 
 fn in_raster_type_typed<T: Copy>(
@@ -604,17 +705,33 @@ fn in_raster_type_typed<T: Copy>(
 }
 
 /// Planes read with a resampling that makes values between the raster's own, clamped to the raster's type.
-pub fn in_raster_type(planes: Vec<Vec<f32>>, sample_type: SampleType, unscale: bool) -> Vec<Vec<f32>> {
-    in_raster_type_typed(planes, sample_type, unscale, |v, lo, hi| v.round().clamp(lo as f32, hi as f32))
+pub fn in_raster_type(
+    planes: Vec<Vec<f32>>,
+    sample_type: SampleType,
+    unscale: bool,
+) -> Vec<Vec<f32>> {
+    in_raster_type_typed(planes, sample_type, unscale, |v, lo, hi| {
+        v.round().clamp(lo as f32, hi as f32)
+    })
 }
 
 /// `f64` twin of [`in_raster_type`], preserving full precision for wide integer rasters.
-pub fn in_raster_type_f64(planes: Vec<Vec<f64>>, sample_type: SampleType, unscale: bool) -> Vec<Vec<f64>> {
-    in_raster_type_typed(planes, sample_type, unscale, |v, lo, hi| v.round().clamp(lo, hi))
+pub fn in_raster_type_f64(
+    planes: Vec<Vec<f64>>,
+    sample_type: SampleType,
+    unscale: bool,
+) -> Vec<Vec<f64>> {
+    in_raster_type_typed(planes, sample_type, unscale, |v, lo, hi| {
+        v.round().clamp(lo, hi)
+    })
 }
 
 /// A plane brought to another size by taking, for each pixel, the one its centre falls in.
-pub fn resize_nearest<T: Copy>(plane: Vec<T>, (w, h): (usize, usize), (out_w, out_h): (usize, usize)) -> Vec<T> {
+pub fn resize_nearest<T: Copy>(
+    plane: Vec<T>,
+    (w, h): (usize, usize),
+    (out_w, out_h): (usize, usize),
+) -> Vec<T> {
     if (w, h) == (out_w, out_h) {
         return plane;
     }
@@ -630,8 +747,13 @@ pub fn resize_nearest<T: Copy>(plane: Vec<T>, (w, h): (usize, usize), (out_w, ou
 pub fn posted_geojson_3857_to_4326(body: &[u8]) -> Option<Vec<u8>> {
     use serde_json::{Value, json};
     fn turn(coordinates: &mut Value) {
-        let Some(list) = coordinates.as_array_mut() else { return };
-        match (list.first().and_then(Value::as_f64), list.get(1).and_then(Value::as_f64)) {
+        let Some(list) = coordinates.as_array_mut() else {
+            return;
+        };
+        match (
+            list.first().and_then(Value::as_f64),
+            list.get(1).and_then(Value::as_f64),
+        ) {
             (Some(x), Some(y)) => {
                 let (lon, lat) = cogzilla_proj::mercator_to_lonlat_deg(x, y);
                 (list[0], list[1]) = (json!(lon), json!(lat));
@@ -649,7 +771,10 @@ pub fn posted_geojson_3857_to_4326(body: &[u8]) -> Option<Vec<u8>> {
     }
     let mut doc = serde_json::from_slice::<Value>(body).ok()?;
     match doc.get_mut("features").and_then(Value::as_array_mut) {
-        Some(features) => features.iter_mut().filter_map(|f| f.get_mut("geometry")).for_each(geometry),
+        Some(features) => features
+            .iter_mut()
+            .filter_map(|f| f.get_mut("geometry"))
+            .for_each(geometry),
         None => {
             if let Some(g) = doc.get_mut("geometry") {
                 geometry(g);

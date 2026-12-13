@@ -76,7 +76,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicDiffReader<S, C> {
             )));
         }
         let expr = expression.into();
-        let (footprint_mode, referenced_epochs) = inspect_temporal_window_expr(&expr, windows.len())?;
+        let (footprint_mode, referenced_epochs) =
+            inspect_temporal_window_expr(&expr, windows.len())?;
         Ok(Self {
             ctx,
             catalog,
@@ -123,7 +124,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
     }
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
-        mosaic_try_info(self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()), self.info())
+        mosaic_try_info(
+            self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()),
+            self.info(),
+        )
     }
 
     fn read(
@@ -157,8 +161,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
                 q.datetime = Some(win.datetime.clone());
                 q.pixel_selection = win.pixel_selection;
                 q.quality_expr = win.quality_expr.clone();
-                let reader =
-                    MosaicReader::new(Arc::clone(&self.ctx), Arc::clone(&self.catalog), q);
+                let reader = MosaicReader::new(Arc::clone(&self.ctx), Arc::clone(&self.catalog), q);
                 let gb = geobox.clone();
                 let ro = window_read_opts.clone();
                 async move { reader.read(&gb, &ro).await }

@@ -215,7 +215,9 @@ fn aligned_passthrough_codec_photometric_and_bounds_checks() {
 
     // WebP accepts both photometric=2 (RGB) and photometric=6 (YCbCr), rejects photometric=1
     let webp_req = TileDispatch {
-        format: OutputFormat::Webp { quality: Some(80.0) },
+        format: OutputFormat::Webp {
+            quality: Some(80.0),
+        },
         ..jpeg_req
     };
     let webp_rgb = make_aligned_ifd(tile, Compression::Webp, 2, 256, 3, 3);
@@ -237,7 +239,12 @@ fn aligned_passthrough_codec_photometric_and_bounds_checks() {
     // Uncompressed/Deflate IFD rejected even with JPEG output format
     let deflate_ifd = make_aligned_ifd(tile, Compression::Deflate, 6, 256, 3, 3);
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::WEB_MERCATOR, &deflate_ifd, None, jpeg_req),
+        aligned_passthrough_tile_coord::<256>(
+            &CrsModel::WEB_MERCATOR,
+            &deflate_ifd,
+            None,
+            jpeg_req
+        ),
         None
     );
 
@@ -358,14 +365,22 @@ async fn try_zero_decode_passthrough_splices_tables_and_handles_sparse_tiles() {
     let ctx = TilerContext::new(store, 1024 * 1024);
 
     let (out, receipt) = ctx
-        .try_zero_decode_passthrough::<256>(&cog, &CrsModel::WEB_MERCATOR, 0, &cog.index.ifds[0], req)
+        .try_zero_decode_passthrough::<256>(
+            &cog,
+            &CrsModel::WEB_MERCATOR,
+            0,
+            &cog.index.ifds[0],
+            req,
+        )
         .await
         .expect("passthrough ok")
         .expect("expected Some(bytes)");
     assert_eq!(receipt, crate::dispatch::ExecutionReceipt::passthrough());
     assert_eq!(
         out.as_ref(),
-        &[0xFF, 0xD8, 0xFF, 0xDB, 0x11, 0x22, 0xFF, 0xC0, 0x33, 0x44, 0xFF, 0xD9]
+        &[
+            0xFF, 0xD8, 0xFF, 0xDB, 0x11, 0x22, 0xFF, 0xC0, 0x33, 0x44, 0xFF, 0xD9
+        ]
     );
     assert_eq!(ctx.stats.passthrough_hits.load(Ordering::Relaxed), 1);
 

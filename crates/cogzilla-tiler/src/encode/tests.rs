@@ -18,14 +18,33 @@ fn a_mosaic_fills_clear_pixels_only_when_nodata_height_is_asked() {
     assert_eq!(raw[..], half[..]);
 
     // Asked: the clear pixel is that height, as data; data pixels are untouched.
-    assert_eq!(style(Some(250.0)).terrain_nodata_fill(), Some([128, 250, 0, 255]));
-    let raw = encode_mosaic_rgba_output(&style(Some(250.0)), 4, 4, &half, OutputFormat::RawRgba, true);
+    assert_eq!(
+        style(Some(250.0)).terrain_nodata_fill(),
+        Some([128, 250, 0, 255])
+    );
+    let raw = encode_mosaic_rgba_output(
+        &style(Some(250.0)),
+        4,
+        4,
+        &half,
+        OutputFormat::RawRgba,
+        true,
+    );
     assert_eq!(raw[..8], [133, 20, 7, 255, 128, 250, 0, 255]);
     assert!(raw.chunks_exact(4).skip(2).all(|p| p == data));
 
     // Not an elevation encoding: nothing to fill.
-    let contours = DemAlgorithm::Contours { increment: 10.0, thickness: 1, minz: 0.0, maxz: 100.0 };
-    let contours = RenderStyle::Terrain { band_1based: 1, algorithm: contours, math: None };
+    let contours = DemAlgorithm::Contours {
+        increment: 10.0,
+        thickness: 1,
+        minz: 0.0,
+        maxz: 100.0,
+    };
+    let contours = RenderStyle::Terrain {
+        band_1based: 1,
+        algorithm: contours,
+        math: None,
+    };
     assert_eq!(contours.terrain_nodata_fill(), None);
 
     // Out-of-bounds / empty tiles honour nodata_height across RGBA and raw float formats.
@@ -39,7 +58,12 @@ fn a_mosaic_fills_clear_pixels_only_when_nodata_height_is_asked() {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    assert_eq!(vals, vec![128.0, 128.0, 128.0, 128.0, 250.0, 250.0, 250.0, 250.0, 0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(
+        vals,
+        vec![
+            128.0, 128.0, 128.0, 128.0, 250.0, 250.0, 250.0, 250.0, 0.0, 0.0, 0.0, 0.0
+        ]
+    );
 }
 
 #[cfg(feature = "writer")]
@@ -57,17 +81,38 @@ fn npy_as_geotiff_and_as_geotiff_match_canonical_geotiff_writer() {
     let via_helper = npy_as_geotiff(&npy, bounds, 4326, true, opts).unwrap();
     assert_eq!(via_helper, direct);
 
-    let (wrapped, ct) = as_geotiff((npy.clone(), "application/x-binary"), true, bounds, 4326, true, opts);
+    let (wrapped, ct) = as_geotiff(
+        (npy.clone(), "application/x-binary"),
+        true,
+        bounds,
+        4326,
+        true,
+        opts,
+    );
     assert_eq!(ct, GEOTIFF_CONTENT_TYPE);
     assert_eq!(wrapped, direct);
 
     // When tiff=false or already GeoTIFF or non-NPY payload, input passes through verbatim.
     assert_eq!(
-        as_geotiff((npy.clone(), "application/x-binary"), false, bounds, 4326, true, opts),
+        as_geotiff(
+            (npy.clone(), "application/x-binary"),
+            false,
+            bounds,
+            4326,
+            true,
+            opts
+        ),
         (npy, "application/x-binary")
     );
     assert_eq!(
-        as_geotiff((wrapped.clone(), GEOTIFF_CONTENT_TYPE), true, bounds, 4326, true, opts),
+        as_geotiff(
+            (wrapped.clone(), GEOTIFF_CONTENT_TYPE),
+            true,
+            bounds,
+            4326,
+            true,
+            opts
+        ),
         (wrapped, GEOTIFF_CONTENT_TYPE)
     );
     let png = grey_png(&[10, 10, 10, 255, 20, 20, 20, 255], 2, 1, false);
@@ -88,7 +133,9 @@ fn encode_raw_f32_or_npy_preserves_rectangular_height_width_1670() {
 #[cfg(all(feature = "mosaic", feature = "zonal"))]
 #[test]
 fn pgstac_ops_encoding_reexports_produce_exact_same_bytes() {
-    let rgba = vec![10u8, 20, 30, 255, 40, 50, 60, 0, 70, 80, 90, 255, 100, 110, 120, 255];
+    let rgba = vec![
+        10u8, 20, 30, 255, 40, 50, 60, 0, 70, 80, 90, 255, 100, 110, 120, 255,
+    ];
     let opts = EncodePictureOptions {
         two_band: false,
         formula: None,
@@ -106,13 +153,28 @@ fn pgstac_ops_encoding_reexports_produce_exact_same_bytes() {
         rgba_to_npy_u8(&rgba, 2, 2, false, true)
     );
     let vals = [100.0f32, 200.0, 300.0, 400.0];
-    let npy_a = crate::pgstac_ops::encoding::npy_array(&vals, 1, 2, 2, SampleType::Float32, true, None);
+    let npy_a =
+        crate::pgstac_ops::encoding::npy_array(&vals, 1, 2, 2, SampleType::Float32, true, None);
     let npy_b = npy_array(&vals, 1, 2, 2, SampleType::Float32, true, None);
     assert_eq!(npy_a, npy_b);
     let gt_opts = GeoTiffWriteOptions::default();
     assert_eq!(
-        crate::pgstac_ops::encoding::as_geotiff((npy_a.clone(), "application/x-binary"), true, [0.0, 0.0, 1.0, 1.0], 4326, true, gt_opts),
-        as_geotiff((npy_b, "application/x-binary"), true, [0.0, 0.0, 1.0, 1.0], 4326, true, gt_opts)
+        crate::pgstac_ops::encoding::as_geotiff(
+            (npy_a.clone(), "application/x-binary"),
+            true,
+            [0.0, 0.0, 1.0, 1.0],
+            4326,
+            true,
+            gt_opts
+        ),
+        as_geotiff(
+            (npy_b, "application/x-binary"),
+            true,
+            [0.0, 0.0, 1.0, 1.0],
+            4326,
+            true,
+            gt_opts
+        )
     );
 }
 
@@ -149,8 +211,7 @@ fn encode_f32_plane_rgba_and_png_match_render_f32_array() {
                 format: OutputFormat::Png,
                 ..style_rgba
             };
-            let expected_png =
-                cogzilla_kernel::render_f32_array(&data, 4, 2, &style_png).unwrap();
+            let expected_png = cogzilla_kernel::render_f32_array(&data, 4, 2, &style_png).unwrap();
             let actual_png = encode_f32_plane_png(&data, 4, 2, min, max, cmap).unwrap();
             assert_eq!(actual_png, expected_png);
         }
@@ -164,13 +225,19 @@ fn encode_raw_f32_or_npy_writes_chw_shape_for_rectangular_rasters() {
     assert_eq!(&npy[..6], b"\x93NUMPY");
     let hdr_len = u16::from_le_bytes([npy[8], npy[9]]) as usize;
     let hdr = std::str::from_utf8(&npy[10..10 + hdr_len]).unwrap();
-    assert!(hdr.contains("'shape': (1, 2, 3)"), "unexpected NPY header: {hdr}");
+    assert!(
+        hdr.contains("'shape': (1, 2, 3)"),
+        "unexpected NPY header: {hdr}"
+    );
     assert_eq!(npy.len(), 10 + hdr_len + values.len() * 4);
 
     let npy_masked = encode_raw_f32_or_npy(&values, 1, 3, 2, true, true);
     let hdr_len_m = u16::from_le_bytes([npy_masked[8], npy_masked[9]]) as usize;
     let hdr_m = std::str::from_utf8(&npy_masked[10..10 + hdr_len_m]).unwrap();
-    assert!(hdr_m.contains("'shape': (2, 2, 3)"), "unexpected masked NPY header: {hdr_m}");
+    assert!(
+        hdr_m.contains("'shape': (2, 2, 3)"),
+        "unexpected masked NPY header: {hdr_m}"
+    );
     assert_eq!(npy_masked.len(), 10 + hdr_len_m + 2 * values.len() * 4);
 }
 
