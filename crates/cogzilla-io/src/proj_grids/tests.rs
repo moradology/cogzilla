@@ -99,3 +99,104 @@ fn grid_requests_never_carry_gdal_credentials() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[tokio::test]
+async fn get_range_guards_overflow_rejects_nonzero_200_and_validates_206_headers() {
+    let srv = MockHttpServer::spawn(|req| match req.path.as_str() {
+        "/ok200.tif" => MockResponse::ok("0123456789abcdef"),
+        "/ok206_no_cr.tif" => MockResponse::status(206, b"abcd".to_vec()),
+        "/ok206_star.tif" => MockResponse::status(206, b"wxyz".to_vec())
+            .header("Content-Range", "bytes 10-13/*"),
+        "/bad_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+            .header("Content-Range", "bytes 0-3/100"),
+        "/plus_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+            .header("Content-Range", "bytes +10-+13/+100"),
+        "/end_ge_total.tif" => MockResponse::status(206, b"0123".to_vec())
+            .header("Content-Range", "bytes 10-13/13"),
+        "/bad_total.tif" => MockResponse::status(206, b"0123".to_vec())
+            .header("Content-Range", "bytes 10-13/abc"),
+        "/non_ascii_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+            .header("Content-Range", "bytes 10-13/100\u{00ff}"),
+        "/non_ascii_ct.tif" => MockResponse::status(206, b"0123".to_vec())
+            .header("Content-Type", "application/octet-stream\u{00ff}")
+            .header("Content-Range", "bytes 10-13/100"),
+        "/multipart.tif" => MockResponse::status(206, b"--xyz\r\n".to_vec())
+            .header("Content-Type", "multipart/byteranges; boundary=xyz")
+            .header("Content-Range", "bytes 10-13/100"),
+        "/dup_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+            .header("Content-Range", "bytes 10-13/100")
+            .header("Content-Range", "bytes 0-3/100"),
+        "/comma_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+            .header("Content-Range", "bytes 10-13/100, bytes 0-3/100"),
+        "/garbage_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+            .header("Content-Range", "bytes 10-garbage"),
+        "/reversed_cr.tif" => MockResponse::status(206, b"0123".to_vec())
+            .header("Content-Range", "bytes 10-3/100"),
+        "/comma_ct.tif" => MockResponse::status(206, b"0123".to_vec())
+            .header(
+                "Content-Type",
+                "application/octet-stream, multipart/byteranges; boundary=xyz",
+            )
+            .header("Content-Range", "bytes 10-13/100"),
+        "/dup_ct.tif" => MockResponse::status(206, b"0123".to_vec())
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Type", "multipart/byteranges; boundary=xyz")
+            .header("Content-Range", "bytes 10-13/100"),
+        _ => MockResponse::status(404, []),
+    })
+    .await;
+    let s = ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap();
+
+    // 1. Range overflow fails before sending any HTTP request.
+    assert!(matches!(
+        s.get_range("ok200.tif", u64::MAX, 1).await,
+        Err(crate::IoError::InvalidUri(_))
+    ));
+    assert!(matches!(
+        s.get_range("ok200.tif", u64::MAX - 5, 10).await,
+        Err(crate::IoError::InvalidUri(_))
+    ));
+    assert_eq!(s.request_count(), 0);
+
+    // 2. 200 OK at offset 0 succeeds; 200 OK at offset > 0 is rejected with RangeNotSupported.
+    let prefix = s.get_range("ok200.tif", 0, 4).await.unwrap();
+    assert_eq!(&prefix.bytes[..], b"0123");
+    assert!(matches!(
+        s.get_range("ok200.tif", 4, 4).await,
+        Err(crate::IoError::RangeNotSupported { .. })
+    ));
+
+    // 3. 206 with mismatched Content-Range, non-ASCII headers, or multipart/byteranges is rejected;
+    // missing Content-Range follows validate_content_range_headers parity.
+    assert_eq!(
+        &s.get_range("ok206_no_cr.tif", 10, 4).await.unwrap().bytes[..],
+        b"abcd"
+    );
+    assert_eq!(
+        &s.get_range("ok206_star.tif", 10, 4).await.unwrap().bytes[..],
+        b"wxyz"
+    );
+    for path in [
+        "bad_cr.tif",
+        "plus_cr.tif",
+        "end_ge_total.tif",
+        "bad_total.tif",
+        "non_ascii_cr.tif",
+        "non_ascii_ct.tif",
+        "multipart.tif",
+        "dup_cr.tif",
+        "comma_cr.tif",
+        "garbage_cr.tif",
+        "reversed_cr.tif",
+        "comma_ct.tif",
+        "dup_ct.tif",
+    ] {
+        assert!(
+            matches!(
+                s.get_range(path, 10, 4).await,
+                Err(crate::IoError::RangeNotSupported { .. })
+            ),
+            "expected RangeNotSupported for {path}"
+        );
+    }
+}
