@@ -447,7 +447,7 @@ impl PmTilesHeader {
 
 /// WGS84 `[min_lon, min_lat, max_lon, max_lat]` of WebMercator XYZ tile `(z, x, y)`.
 pub fn xyz_wgs84_bounds(z: u8, x: u32, y: u32) -> [f64; 4] {
-    let n = (1u64 << z) as f64;
+    let n = 2.0_f64.powi(i32::from(z));
     // Evaluate each shared grid edge from its integer index, including the equator and dateline.
     let lon = |col: f64| 360.0 * (col / n) - 180.0;
     let lat = |row: f64| ((1.0 - 2.0 * row / n) * std::f64::consts::PI).sinh().atan().to_degrees();

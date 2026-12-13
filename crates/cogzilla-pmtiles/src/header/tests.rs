@@ -173,3 +173,18 @@ fn tile_within_bounds_accepts_low_zoom_parent_of_tiny_archive() {
     assert!(!h.tile_within_bounds(1, 1, 0));
     assert!(!h.tile_within_bounds(1, 0, 0));
 }
+
+#[test]
+fn xyz_wgs84_bounds_handles_high_zoom_without_shift_overflow() {
+    for z in [63u8, 64, 100, 255] {
+        let b = xyz_wgs84_bounds(z, 0, 0);
+        assert!(b.iter().all(|v| v.is_finite()), "z={z} produced non-finite bounds: {b:?}");
+        assert_eq!(b[0], -180.0);
+        assert!(b[0] <= b[2], "z={z} inverted lon bounds: {b:?}");
+        assert!(b[1] <= b[3], "z={z} inverted lat bounds: {b:?}");
+    }
+    // z=64 must be a tiny sliver near (-180, +85.0511), not wrapped to z=0 ([-180, -85.05, 180, 85.05]).
+    let b64 = xyz_wgs84_bounds(64, 0, 0);
+    assert!(b64[2] < -179.999_999, "z=64 wrapped to z=0: {b64:?}");
+    assert!(b64[1] > 85.0, "z=64 wrapped to z=0: {b64:?}");
+}
