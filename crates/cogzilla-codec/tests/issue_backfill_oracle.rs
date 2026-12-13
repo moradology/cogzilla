@@ -1,4 +1,6 @@
-//! Ignored differential oracle cases surfacing #2837 (`cogzilla-codec`).
+//! Regression test for #2837 (`cogzilla-codec` concatenated RFC 1952 gzip members).
+
+#![cfg(feature = "deflate")]
 
 use cogzilla_codec::CompressionCodec;
 
