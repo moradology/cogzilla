@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cogzilla_codec::jxl::decode_jxl_tile;
 use cogzilla_codec::jxl_encode::{
-    JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_empty_rgba8, encode_jxl_gray_alpha8,
-    encode_jxl_planes, encode_jxl_rgb8, encode_jxl_rgba8,
+    AlphaMode, JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_empty_rgba8,
+    encode_jxl_gray_alpha8, encode_jxl_planes, encode_jxl_rgb8, encode_jxl_rgba8,
 };
 use cogzilla_codec::{BandData, BlockLayout, ByteOrder, Compression, DecodedBand, PlanarConfig, Predictor};
 use cogzilla_raster::SampleType;
@@ -346,7 +346,7 @@ pub fn run(data: &[u8]) {
                     JxlEncodeOptions {
                         quality,
                         lossless,
-                        has_alpha: false,
+                        alpha: AlphaMode::None,
                     },
                 )
                 .expect("encode_jxl_gray8");
@@ -384,7 +384,11 @@ pub fn run(data: &[u8]) {
                 .collect();
             let refs: Vec<&[u8]> = planes.iter().map(Vec::as_slice).collect();
             let mut opts = JxlEncodeOptions::lossless();
-            opts.has_alpha = has_alpha;
+            opts.alpha = if has_alpha {
+                AlphaMode::Trailing
+            } else {
+                AlphaMode::None
+            };
             let jxl = encode_jxl_planes(JxlPlanes::U8(&refs), w, h, JxlBitDepth::Uint8, opts)
                 .expect("encode_jxl_u8_planes");
             verify_djxl(&jxl, &format!("u8_planes {w}x{h} bands={n_bands} alpha={has_alpha}"));
@@ -416,7 +420,11 @@ pub fn run(data: &[u8]) {
                 .collect();
             let refs: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
             let mut opts = JxlEncodeOptions::lossless();
-            opts.has_alpha = has_alpha;
+            opts.alpha = if has_alpha {
+                AlphaMode::Trailing
+            } else {
+                AlphaMode::None
+            };
             let jxl = if is_u12 {
                 encode_jxl_planes(JxlPlanes::U16(&refs), w, h, JxlBitDepth::Uint12, opts)
             } else {

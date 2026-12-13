@@ -149,12 +149,12 @@ dependencies = [
 [[package]]
 name = "blosc-decode"
 version = "0.1.0"
-source = "git+https://github.com/moradology/blosc-decode?rev=86eef47a172ae6d7da7d82faed42d5bdc1a47566#86eef47a172ae6d7da7d82faed42d5bdc1a47566"
+source = "git+https://github.com/moradology/blosc-decode?rev=5abe97fa3b7c2e59965449ce2bdf873904232d51#5abe97fa3b7c2e59965449ce2bdf873904232d51"
 
 [[package]]
 name = "blosc-decode"
 version = "0.1.0"
-source = "git+https://github.com/moradology/blosc-decode?rev=a71c812f7e24b325c602f597e3d2262e1bc3aeb5#a71c812f7e24b325c602f597e3d2262e1bc3aeb5"
+source = "git+https://github.com/moradology/blosc-decode?rev=86eef47a172ae6d7da7d82faed42d5bdc1a47566#86eef47a172ae6d7da7d82faed42d5bdc1a47566"
 
 [[package]]
 name = "brotli"
@@ -255,19 +255,20 @@ dependencies = [
 [[package]]
 name = "cmaps"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#e4df83fcc7b0c216f60c65b87b96cf3842fe32c3"
+source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#06e2e828fc104f42c407dc141b23c7d52015ceda"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "cog-header"
 version = "0.2.0"
-source = "git+ssh://git@github.com/moradology/cog-header.git?rev=cef9f25c6d38660847d1d38fcd9869a3dad8456b#cef9f25c6d38660847d1d38fcd9869a3dad8456b"
+source = "git+ssh://git@github.com/moradology/cog-header.git?rev=2e82612d8204d2cd1bc19b2a0fd0aa9e38e1166c#2e82612d8204d2cd1bc19b2a0fd0aa9e38e1166c"
 dependencies = [
  "libm",
- "pure-proj-core",
- "pure-proj-sensor",
+ "pure-proj-core 0.1.0 (git+ssh://git@github.com/moradology/pure-proj.git?rev=b73d35ace3811904d16e057e76d87d188f38970e)",
+ "pure-proj-sensor 0.1.0 (git+ssh://git@github.com/moradology/pure-proj.git?rev=b73d35ace3811904d16e057e76d87d188f38970e)",
  "thiserror 2.0.21",
 ]
 
@@ -427,15 +428,15 @@ version = "0.15.0"
 dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
- "pure-proj",
+ "pure-proj 0.1.0 (git+ssh://git@github.com/moradology/pure-proj.git?rev=b73d35ace3811904d16e057e76d87d188f38970e)",
 ]
 
 [[package]]
 name = "cogzilla-raster"
 version = "0.15.0"
 dependencies = [
- "pure-proj-core",
- "pure-proj-sensor",
+ "pure-proj-core 0.1.0 (git+ssh://git@github.com/moradology/pure-proj.git?rev=b73d35ace3811904d16e057e76d87d188f38970e)",
+ "pure-proj-sensor 0.1.0 (git+ssh://git@github.com/moradology/pure-proj.git?rev=b73d35ace3811904d16e057e76d87d188f38970e)",
  "serde_json",
 ]
 
@@ -499,7 +500,7 @@ name = "cogzilla-zarr"
 version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
- "blosc-decode 0.1.0 (git+https://github.com/moradology/blosc-decode?rev=a71c812f7e24b325c602f597e3d2262e1bc3aeb5)",
+ "blosc-decode 0.1.0 (git+https://github.com/moradology/blosc-decode?rev=5abe97fa3b7c2e59965449ce2bdf873904232d51)",
  "bytes",
  "cogzilla-codec",
  "cogzilla-proj",
@@ -606,7 +607,7 @@ dependencies = [
 [[package]]
 name = "deltiff"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/deltiff.git?branch=main#545b9e3afb1ae3e304df5457c778ce399a12300f"
+source = "git+ssh://git@github.com/moradology/deltiff.git?branch=main#32f7ce8a1837773c4049dcfd1d1681ad041f7a7a"
 
 [[package]]
 name = "deranged"
@@ -704,10 +705,10 @@ dependencies = [
 [[package]]
 name = "exactcover"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/exactcover.git?rev=2391e0fa70136102bc7b7d3856064e51436aa7a3#2391e0fa70136102bc7b7d3856064e51436aa7a3"
+source = "git+ssh://git@github.com/moradology/exactcover.git?rev=b71c38f4f56472c0516a979c5d0f5fc76a9819ed#b71c38f4f56472c0516a979c5d0f5fc76a9819ed"
 dependencies = [
  "isoline",
- "pure-proj",
+ "pure-proj 0.1.0 (git+ssh://git@github.com/moradology/pure-proj.git?rev=635134fea599241382cda512db0f0da07c91bf15)",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -1151,7 +1152,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "isoline"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#4bf565b245401cccae12ecaa34d759d853b5b70a"
+source = "git+ssh://git@github.com/moradology/isoline.git?branch=main#3eb3daa44e57e393366b3377658f3e6ecc388664"
 
 [[package]]
 name = "itertools"
@@ -1374,7 +1375,7 @@ dependencies = [
 [[package]]
 name = "jxlite"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/jxlite.git?branch=main#d1f6551f37ea22654e95da3f82441d448e3827c1"
+source = "git+ssh://git@github.com/moradology/jxlite.git?branch=main#7e02b043cfe919c49d8b41730d264ce2f7ae3f9b"
 
 [[package]]
 name = "lerc-core"
@@ -1653,7 +1654,7 @@ dependencies = [
 [[package]]
 name = "parqour"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/parqour.git?branch=main#a8a0b27d57cab1fff2011f3c031d5f057c3b03ad"
+source = "git+ssh://git@github.com/moradology/parqour.git?branch=main#7d61ef54cbcd36271497b1c45afeafd8075a5b8a"
 dependencies = [
  "blosc-decode 0.1.0 (git+https://github.com/moradology/blosc-decode?rev=86eef47a172ae6d7da7d82faed42d5bdc1a47566)",
  "brotli",
@@ -1701,7 +1702,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "pnjet"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/pnjet.git?branch=main#d67b301bbfbac0210ea08a78e113c49550c1d65a"
+source = "git+ssh://git@github.com/moradology/pnjet.git?branch=main#a61b2c35fc95d6322077be5be5e84effadc4415c"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1766,8 +1767,18 @@ name = "pure-proj"
 version = "0.1.0"
 source = "git+ssh://git@github.com/moradology/pure-proj.git?rev=635134fea599241382cda512db0f0da07c91bf15#635134fea599241382cda512db0f0da07c91bf15"
 dependencies = [
- "pure-proj-core",
- "pure-proj-sensor",
+ "pure-proj-core 0.1.0 (git+ssh://git@github.com/moradology/pure-proj.git?rev=635134fea599241382cda512db0f0da07c91bf15)",
+ "pure-proj-sensor 0.1.0 (git+ssh://git@github.com/moradology/pure-proj.git?rev=635134fea599241382cda512db0f0da07c91bf15)",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "pure-proj"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?rev=b73d35ace3811904d16e057e76d87d188f38970e#b73d35ace3811904d16e057e76d87d188f38970e"
+dependencies = [
+ "pure-proj-core 0.1.0 (git+ssh://git@github.com/moradology/pure-proj.git?rev=b73d35ace3811904d16e057e76d87d188f38970e)",
+ "pure-proj-sensor 0.1.0 (git+ssh://git@github.com/moradology/pure-proj.git?rev=b73d35ace3811904d16e057e76d87d188f38970e)",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -1781,12 +1792,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "pure-proj-core"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?rev=b73d35ace3811904d16e057e76d87d188f38970e#b73d35ace3811904d16e057e76d87d188f38970e"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "pure-proj-sensor"
 version = "0.1.0"
 source = "git+ssh://git@github.com/moradology/pure-proj.git?rev=635134fea599241382cda512db0f0da07c91bf15#635134fea599241382cda512db0f0da07c91bf15"
 dependencies = [
  "libm",
- "pure-proj-core",
+ "pure-proj-core 0.1.0 (git+ssh://git@github.com/moradology/pure-proj.git?rev=635134fea599241382cda512db0f0da07c91bf15)",
+]
+
+[[package]]
+name = "pure-proj-sensor"
+version = "0.1.0"
+source = "git+ssh://git@github.com/moradology/pure-proj.git?rev=b73d35ace3811904d16e057e76d87d188f38970e#b73d35ace3811904d16e057e76d87d188f38970e"
+dependencies = [
+ "libm",
+ "pure-proj-core 0.1.0 (git+ssh://git@github.com/moradology/pure-proj.git?rev=b73d35ace3811904d16e057e76d87d188f38970e)",
 ]
 
 [[package]]
@@ -1943,7 +1971,7 @@ dependencies = [
 [[package]]
 name = "rastermath"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/rastermath.git?branch=main#00fbd9cf3ec54e68f10347ff8bd82e6205cce5b4"
+source = "git+ssh://git@github.com/moradology/rastermath.git?branch=main#26af5b8eaffae2ec0425d6ab9a50f520a3c190cd"
 
 [[package]]
 name = "rav1e"
@@ -2386,7 +2414,7 @@ dependencies = [
 [[package]]
 name = "tifflzw"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/tifflzw.git?branch=main#9334cad7b26ea698bcf0cfb1a850315f5b1ff2b9"
+source = "git+ssh://git@github.com/moradology/tifflzw.git?branch=main#dfbf4d6c1bf0d344060bfc5da493f1d9a2baf777"
 
 [[package]]
 name = "time"
@@ -2903,7 +2931,7 @@ dependencies = [
 [[package]]
 name = "zarr-virtual"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/zarr-virtual.git?branch=main#1ab846bc27dae603be6b9ad8024643f46e3f4969"
+source = "git+ssh://git@github.com/moradology/zarr-virtual.git?branch=main#81d8ff1ee4c325219742e92b8c63d4586f8129c3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
