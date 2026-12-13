@@ -404,3 +404,69 @@ fn high_zoom_projected_bbox_does_not_blow_up_to_full_grid() {
     assert!(min_x > 0 || max_x + 1 < m.matrix_width);
     assert!(min_y > 0 || max_y + 1 < m.matrix_height);
 }
+
+#[test]
+fn global_grids_index_prime_meridian_and_equator_consistently_across_all_zooms() {
+    for id in [
+        "WorldCRS84Quad",
+        "WGS1984Quad",
+        "GNOSISGlobalGrid",
+        "CDB1GlobalGrid",
+        "WebMercatorQuad",
+        "WorldMercatorWGS84Quad",
+    ] {
+        let tms = TmsDef::by_id(id).unwrap();
+        for m in tms.matrices {
+            let Ok(z) = m.id.parse::<u8>() else {
+                continue;
+            };
+            let expected_x = if m.matrix_width.is_multiple_of(2) {
+                (m.matrix_width / 2) as u32
+            } else {
+                0
+            };
+            let expected_y = if m.matrix_height.is_multiple_of(2) {
+                (m.matrix_height / 2) as u32
+            } else {
+                0
+            };
+            let (x, y) = tms
+                .tile_at(0.0, 0.0, z)
+                .unwrap_or_else(|| panic!("{id} z={z}: tile_at(0, 0) returned None"));
+            assert_eq!(
+                (x, y),
+                (expected_x, expected_y),
+                "{id} z={z}: prime meridian / equator mis-indexed"
+            );
+            let [min_x, min_y, max_x, max_y] = tms.tile_bounds(z, x, y, 0.0, 256).unwrap();
+            assert!(
+                min_x <= 0.0 && 0.0 <= max_x && min_y <= 0.0 && 0.0 <= max_y,
+                "{id} z={z}: tile ({x}, {y}) bounds [{min_x}, {min_y}, {max_x}, {max_y}] do not contain (0, 0)"
+            );
+        }
+    }
+}
+
+#[test]
+fn half_open_coverage_distinguishes_exact_boundary_from_small_positive_overlap() {
+    let tms = TmsDef::by_id("WorldCRS84Quad").unwrap();
+    // Exact boundary at lon=0.0 has zero positive overlap with the east tile (1, 0).
+    let exact: Vec<_> = tms
+        .tiles_covering_wgs84([-1.0, -1.0, 0.0, 1.0], 0)
+        .unwrap()
+        .collect();
+    assert_eq!(exact, vec![(0, 0)]);
+
+    // Any positive crossing beyond lon=0.0 includes the east tile (1, 0).
+    for eps in [1e-12, 1e-10, 1e-8] {
+        let crossing: Vec<_> = tms
+            .tiles_covering_wgs84([-1.0, -1.0, eps, 1.0], 0)
+            .unwrap()
+            .collect();
+        assert_eq!(
+            crossing,
+            vec![(0, 0), (1, 0)],
+            "eps={eps}: expected both z=0 columns"
+        );
+    }
+}
