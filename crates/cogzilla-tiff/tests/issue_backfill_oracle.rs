@@ -26,7 +26,6 @@ fn build_f32_npy(shape: [usize; 3], val: f32) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "tracks #2835: encode_geotiff_from_f32_npy silently clamps uncompressed strip width/height to 4096"]
 fn encode_geotiff_from_f32_npy_does_not_clamp_dims_to_4096_2835() {
     let npy = build_f32_npy([1, 2, 5000], 1.5);
     let tiff = encode_geotiff_from_f32_npy(&npy, [0.0, 0.0, 5000.0, 2.0], 4326, false)
@@ -39,7 +38,6 @@ fn encode_geotiff_from_f32_npy_does_not_clamp_dims_to_4096_2835() {
 }
 
 #[test]
-#[ignore = "tracks #2835: encode_geotiff_f32 silently caps band count at 15"]
 fn encode_geotiff_f32_preserves_more_than_15_bands_2835() {
     let bands = 20usize;
     let raw = vec![0u8; bands * 2 * 2 * 4];

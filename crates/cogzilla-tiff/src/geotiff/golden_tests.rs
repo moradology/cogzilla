@@ -261,27 +261,11 @@ fn cases() -> Vec<(&'static str, Bytes)> {
         true,
     );
     rgba_case("rgba empty buffer", 2, 2, &[], MERC, 3857, true);
-    // Dimensions clamp to 1..=4096.
+    // Zero dimensions clamp to 1; dimensions > 4096 are preserved.
     rgba_case("rgba zero width", 0, 4, &colour, MERC, 3857, false);
     rgba_case("rgba zero size mask", 0, 0, &colour, GEO, 4326, true);
-    rgba_case(
-        "rgba 5000x2 clamps to 4096",
-        5000,
-        2,
-        &colour,
-        MERC,
-        3857,
-        true,
-    );
-    rgba_case(
-        "rgba 2x5000 clamps to 4096",
-        2,
-        5000,
-        &gray,
-        GEO,
-        4326,
-        false,
-    );
+    rgba_case("rgba 5000x2 preserved", 5000, 2, &colour, MERC, 3857, true);
+    rgba_case("rgba 2x5000 preserved", 2, 5000, &gray, GEO, 4326, false);
     rgba_case(
         "rgba degenerate bbox",
         8,
@@ -358,26 +342,10 @@ fn cases() -> Vec<(&'static str, Bytes)> {
     let five = f32_chw(16, 4, 4, 5, true);
     f32_case("f32 5 bands 4x4 3857", 4, 4, &five, MERC, 3857, false);
     f32_case("f32 5 bands 4x4 3857 mask", 4, 4, &five, MERC, 3857, true);
-    // More than 15 planes: the band count clamps to 15.
+    // More than 15 planes: all 17 data bands are preserved.
     let many = f32_chw(17, 2, 2, 17, false);
-    f32_case(
-        "f32 17 bands 2x2 clamps to 15",
-        2,
-        2,
-        &many,
-        MERC,
-        3857,
-        false,
-    );
-    f32_case(
-        "f32 17 bands 2x2 clamps to 15 mask",
-        2,
-        2,
-        &many,
-        MERC,
-        3857,
-        true,
-    );
+    f32_case("f32 17 bands 2x2", 2, 2, &many, MERC, 3857, false);
+    f32_case("f32 17 bands 2x2 mask", 2, 2, &many, MERC, 3857, true);
     // Buffer shorter than one plane: one band, NaN-padded.
     f32_case("f32 short buffer", 8, 8, &one[..100], MERC, 3857, false);
     f32_case(
@@ -420,11 +388,11 @@ fn cases() -> Vec<(&'static str, Bytes)> {
         false,
     );
     f32_case("f32 2.5 planes mask", 4, 8, &two[..320], MERC, 3857, true);
-    // Dimensions clamp to 1..=4096.
+    // Zero dimensions clamp to 1; dimensions > 4096 are preserved.
     f32_case("f32 zero width", 0, 4, &one, MERC, 3857, false);
     f32_case("f32 zero size mask", 0, 0, &one, GEO, 4326, true);
-    f32_case("f32 5000x1 clamps to 4096", 5000, 1, &one, MERC, 3857, true);
-    f32_case("f32 1x5000 clamps to 4096", 1, 5000, &one, GEO, 4326, false);
+    f32_case("f32 5000x1 preserved", 5000, 1, &one, MERC, 3857, true);
+    f32_case("f32 1x5000 preserved", 1, 5000, &one, GEO, 4326, false);
     f32_case(
         "f32 degenerate bbox",
         8,
@@ -467,8 +435,8 @@ const GOLDEN: &[(&str, usize, u128)] = &[
     ("rgba empty buffer", 310, 0xaa88dbae3e02844be81b95f5a3674e63),
     ("rgba zero width", 292, 0xd385a0fd37e237113d972b6fdff74d24),
     ("rgba zero size mask", 298, 0x1c3546afc2f5571eed355c28ee240086),
-    ("rgba 5000x2 clamps to 4096", 33062, 0x37a63c2171ea4e25e7c3486ea9dbbd1a),
-    ("rgba 2x5000 clamps to 4096", 8466, 0x91a0617ef64144c3b603af220996a770),
+    ("rgba 5000x2 preserved", 40294, 0xc6de34271d1d8eeef428832ff4434ae1),
+    ("rgba 2x5000 preserved", 10274, 0xa67f8209bfa891ca7cb1902a51657f76),
     ("rgba degenerate bbox", 472, 0x3355ba441ba3ada133eafe2c30eba037),
     ("f32 1 band 8x8 3857", 554, 0xdde4d748674ef2bc81d021240a98ebcf),
     ("f32 1 band 8x8 3857 mask", 822, 0x08db91822f415632d017d03b0bdf0c44),
@@ -487,8 +455,8 @@ const GOLDEN: &[(&str, usize, u128)] = &[
     ("f32 4 bands 3x9 3857 mask", 878, 0x5cb9dbbfdb3238bd60657adf68bcb841),
     ("f32 5 bands 4x4 3857", 658, 0x205b3b62431759c71f590198d3831d3c),
     ("f32 5 bands 4x4 3857 mask", 728, 0x74f1828bfabd673cde86a4fc34f5d3ed),
-    ("f32 17 bands 2x2 clamps to 15", 638, 0x2a738330881c87d8e93c49f6ade4e1e8),
-    ("f32 17 bands 2x2 clamps to 15 mask", 660, 0x61e6dcc95dccf30856b256f2c8cc804a),
+    ("f32 17 bands 2x2", 682, 0x9630905cfdd0ddfc6b3de7f4ac2cd57f),
+    ("f32 17 bands 2x2 mask", 704, 0xb324250938dec73a2b909fea8dc3288a),
     ("f32 short buffer", 554, 0x1be98b50444e6b34ec3b712059699c72),
     ("f32 short ragged buffer", 554, 0x1be98b50444e6b34ec3b712059699c72),
     ("f32 short buffer mask", 822, 0xdafcc46b7bc612559c77c3783340626a),
@@ -497,10 +465,10 @@ const GOLDEN: &[(&str, usize, u128)] = &[
     ("f32 2.5 planes", 554, 0x0b296f29fb92d4025d623bdc68dca791),
     ("f32 1 band ragged tail", 554, 0x0b296f29fb92d4025d623bdc68dca791),
     ("f32 2.5 planes mask", 706, 0x15259173be79ae4d8dcd26193187e3ac),
-    ("f32 zero width", 638, 0xe1a00199c0d3744b183d8994904236e8),
-    ("f32 zero size mask", 468, 0x9a8bb8bbb1d3f5199de9019207180a83),
-    ("f32 5000x1 clamps to 4096", 33078, 0xd67aadf53f8cbde3572bd480f11453c9),
-    ("f32 1x5000 clamps to 4096", 16682, 0xc2d46d38acc6ae0e082da46b4bf4970b),
+    ("f32 zero width", 660, 0x8a1fc8cfa9957e5878b7a32babb66a69),
+    ("f32 zero size mask", 958, 0x0fd48a9a9b8bd84c2a8b0f98c5e2ae8b),
+    ("f32 5000x1 preserved", 40310, 0x650cfc2145104347d874dd23c5f2f796),
+    ("f32 1x5000 preserved", 20298, 0xcc0299c9be858b6ebf053439b5f02732),
     ("f32 degenerate bbox", 554, 0x3b22078a2854a2e35ee1684eeb246636),
 ];
 
