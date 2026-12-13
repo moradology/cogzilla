@@ -818,6 +818,9 @@ impl<V> SingleflightLruCache<V> {
 
     pub fn put(&self, key: Arc<str>, value: V, bytes: u64) {
         if bytes == 0 || bytes > self.max_entry_bytes || bytes > self.budget.max_bytes() {
+            // Evict any previously cached entry for this key so a newer uncacheable value
+            // never leaves a stale smaller entry behind.
+            self.remove(&key);
             return;
         }
         let reservation = self.budget.reserve(bytes);

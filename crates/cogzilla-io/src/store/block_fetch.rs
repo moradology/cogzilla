@@ -34,7 +34,11 @@ impl CogStore {
         ifd_idx: usize,
         tile_indices: &[Option<u32>],
     ) -> Result<Option<Vec<Option<Arc<DecodedTile>>>>, IoError> {
-        let ifd = &cog.index.ifds[ifd_idx];
+        let ifd = cog
+            .index
+            .ifds
+            .get(ifd_idx)
+            .ok_or_else(|| IoError::Tiff(TiffError::Corrupt("IFD index out of range")))?;
         let mut out = Vec::with_capacity(tile_indices.len());
         let mut single_local_miss: Option<(usize, u32, BlockKey, u64, u32)> = None;
 
@@ -92,16 +96,17 @@ impl CogStore {
                     let guard = self.cache.guard_for_source(key, cog.source_id, flight);
                     let rows = ifd.block_height(tile_idx);
                     let decode_res: Result<DecodedTile, IoError> = (|| {
-                        let mut decoded = with_local_block_bytes(cog_src, offset, count, |bytes| {
-                            Ok(decode_tile_rows_for_mode::<true>(
-                                bytes,
-                                ifd,
-                                cog.index.byte_order,
-                                cog_tile_nodata(&cog.index),
-                                Some(tile_idx),
-                                rows,
-                            )?)
-                        })?;
+                        let mut decoded =
+                            with_local_block_bytes(cog_src, offset, count, |bytes| {
+                                Ok(decode_tile_rows_for_mode::<true>(
+                                    bytes,
+                                    ifd,
+                                    cog.index.byte_order,
+                                    cog_tile_nodata(&cog.index),
+                                    Some(tile_idx),
+                                    rows,
+                                )?)
+                            })?;
                         let mut decoded_mask_cache = FxHashMap::default();
                         apply_local_sidecar_to_tile(
                             &mut decoded,
@@ -242,7 +247,11 @@ impl CogStore {
         ifd_idx: usize,
         tile_indices: &[Option<u32>],
     ) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
-        let ifd = &cog.index.ifds[ifd_idx];
+        let ifd = cog
+            .index
+            .ifds
+            .get(ifd_idx)
+            .ok_or_else(|| IoError::Tiff(TiffError::Corrupt("IFD index out of range")))?;
         validate_block_request_caps(ifd, tile_indices.iter().flatten().copied())?;
 
         // Fast path: if local or already warm in cache, zero async overhead!
@@ -296,7 +305,11 @@ impl CogStore {
         ifd_idx: usize,
         tile_indices: &[Option<u32>],
     ) -> Result<BlockProbeOutcome, IoError> {
-        let ifd = &cog.index.ifds[ifd_idx];
+        let ifd = cog
+            .index
+            .ifds
+            .get(ifd_idx)
+            .ok_or_else(|| IoError::Tiff(TiffError::Corrupt("IFD index out of range")))?;
         let mut results: Vec<Option<Arc<DecodedTile>>> = vec![None; tile_indices.len()];
         let mut owned: Vec<OwnedBlockSlot> = Vec::new();
         let mut waiters: Vec<BlockWaiter> = Vec::new();
