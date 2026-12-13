@@ -517,7 +517,7 @@ async fn alb_event_forwards_query_headers_and_base64_body() {
             "headers": {
                 "content-type": "application/json"
             },
-            "body": "eyJtb3NhaWNqc29uIjoiMC4wLjMiLCJtaW56b29tIjowLCJtYXh6b29tIjo0LCJxdWFka2V5X3pvb20iOjAsInRpbGVzIjp7IjAiOlsiYS50aWYiXX19",
+            "body": "eyJtb3NhaWNqc29uIjoiMC4wLjMiLCJtaW56b29tIjowLCJtYXh6b29tIjo0LCJxdWFka2V5X3pvb20iOjAsInRpbGVzIjp7IiI6WyJhLnRpZiJdfX0=",
             "isBase64Encoded": true
         }"#;
     let post_req = lambda_http::request::from_str(alb_post).expect("valid ALB POST event");
