@@ -161,7 +161,6 @@ fn parse_aws_json_credentials_decodes_unicode_escapes_2807() {
 }
 
 #[tokio::test]
-#[ignore = "tracks #2804: CogStore::try_get_blocks_sync panics on out-of-bounds ifd_idx instead of returning Err"]
 async fn cog_store_try_get_blocks_sync_rejects_oob_ifd_idx_2804() {
     let raw: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
         .iter()
