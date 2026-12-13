@@ -753,13 +753,24 @@ mod async_tests {
             assert_f64_close(whole_b1["min"].as_f64(), expected, &format!("{label} whole min"));
             assert_f64_close(whole_b1["max"].as_f64(), expected, &format!("{label} whole max"));
             assert_f64_close(whole_b1["mean"].as_f64(), expected, &format!("{label} whole mean"));
-            let whole_hist_sum: f64 = whole_b1["histogram"][0]
-                .as_array()
-                .expect("whole histogram counts")
-                .iter()
-                .map(|v| v.as_f64().unwrap())
-                .sum();
-            assert_eq!(whole_hist_sum, 8.0, "{label} whole histogram count sum");
+            if expected.abs() < (1u64 << 53) as f64 {
+                let whole_hist_sum: f64 = whole_b1["histogram"][0]
+                    .as_array()
+                    .expect("whole histogram counts")
+                    .iter()
+                    .map(|v| v.as_f64().unwrap())
+                    .sum();
+                assert_eq!(whole_hist_sum, 8.0, "{label} whole histogram count sum");
+            } else {
+                // Constant values with |v| >= 2^53 cannot be widened by ±0.5 in f64; matches numpy.histogram.
+                let err = whole_b1["histogram"]["error"]
+                    .as_str()
+                    .expect("expected histogram error string for unwidenable constant f64");
+                assert!(
+                    err.contains("distinct histogram bins cannot be represented"),
+                    "{label} unexpected histogram error: {err}"
+                );
+            }
 
             // 2. Polygon temporal statistics with area_weighted = false (#1880).
             let poly = compute_zarr_mask_stats_bands_with_ctx(
@@ -788,13 +799,23 @@ mod async_tests {
             assert_f64_close(poly_b1["min"].as_f64(), expected, &format!("{label} poly min"));
             assert_f64_close(poly_b1["max"].as_f64(), expected, &format!("{label} poly max"));
             assert_f64_close(poly_b1["mean"].as_f64(), expected, &format!("{label} poly mean"));
-            let poly_hist_sum: f64 = poly_b1["histogram"][0]
-                .as_array()
-                .expect("poly histogram counts")
-                .iter()
-                .map(|v| v.as_f64().unwrap())
-                .sum();
-            assert_eq!(poly_hist_sum, 8.0, "{label} poly histogram count sum");
+            if expected.abs() < (1u64 << 53) as f64 {
+                let poly_hist_sum: f64 = poly_b1["histogram"][0]
+                    .as_array()
+                    .expect("poly histogram counts")
+                    .iter()
+                    .map(|v| v.as_f64().unwrap())
+                    .sum();
+                assert_eq!(poly_hist_sum, 8.0, "{label} poly histogram count sum");
+            } else {
+                let err = poly_b1["histogram"]["error"]
+                    .as_str()
+                    .expect("expected poly histogram error string for unwidenable constant f64");
+                assert!(
+                    err.contains("distinct histogram bins cannot be represented"),
+                    "{label} unexpected poly histogram error: {err}"
+                );
+            }
         }
     }
 }

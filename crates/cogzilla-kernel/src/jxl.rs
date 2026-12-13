@@ -65,7 +65,7 @@ mod imp {
 
     use bytes::Bytes;
     use cogzilla_codec::jxl_encode::{
-        JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_empty_rgba8, encode_jxl_gray_alpha8,
+        AlphaMode, JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_empty_rgba8, encode_jxl_gray_alpha8,
         encode_jxl_planes, encode_jxl_rgb8, encode_jxl_rgba8,
     };
 
@@ -120,7 +120,7 @@ mod imp {
             JxlEncodeOptions {
                 quality,
                 lossless,
-                has_alpha: false,
+                alpha: AlphaMode::None,
             },
         )
         .map_or_else(|_| Bytes::new(), Bytes::from)

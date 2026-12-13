@@ -1,7 +1,7 @@
 //! Integer scientific JXL data and straight alpha from band-major f32 planes.
 
 use cogzilla_codec::CodecError;
-use cogzilla_codec::jxl_encode::{JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes};
+use cogzilla_codec::jxl_encode::{AlphaMode, JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes};
 
 pub(crate) enum IntegerDepth {
     U8,
@@ -66,7 +66,9 @@ fn convert<T: Copy>(
         };
         if return_mask {
             mask.push(pack(a));
-            opts.has_alpha |= a < max;
+            if a < max {
+                opts.alpha = AlphaMode::Trailing;
+            }
         }
         for (src, dst) in bands.iter().zip(&mut data) {
             let v = src[i];
@@ -77,7 +79,7 @@ fn convert<T: Copy>(
             });
         }
     }
-    if opts.has_alpha {
+    if opts.alpha == AlphaMode::Trailing {
         data.push(mask);
     }
     (data, opts)
@@ -95,7 +97,7 @@ mod tests {
         ];
         let alpha = [127.5, 255.0, 255.0, 255.0, f32::NAN];
         let (planes, opts) = convert(bands, Some(&alpha), true, 42.5, u16::MAX, |v| v);
-        assert!(opts.has_alpha);
+        assert_eq!(opts.alpha, AlphaMode::Trailing);
         assert_eq!(planes[0], [2, 0, 65535, 43, 43]);
         assert_eq!(planes[1], [43, 3, 4, 43, 43]);
         assert_eq!(planes[2], [32768, 65535, 65535, 0, 0]);

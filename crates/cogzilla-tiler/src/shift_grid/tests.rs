@@ -422,13 +422,13 @@ mod review_fixes {
         if let Ok(m) = CrsModel::from_epsg(32118) {
             assert!(reg.attach_for(m, &ny, None, None).unwrap().shift_grid().is_none());
         }
-        // NAD27 / UTM 23N is NAD27.
-        let z23 = {
+        // NAD27 / UTM 22N is NAD27 (EPSG:26701..=26722; zone 23 does not exist in NAD27).
+        let z22 = {
             let mut gk = GeoKeys::default();
-            gk.projected_cs_type = Some(26723);
+            gk.projected_cs_type = Some(26722);
             gk
         };
-        assert!(reg.attach_for(CrsModel::from_epsg(26723).unwrap(), &z23, None, None).unwrap().shift_grid().is_some());
+        assert!(reg.attach_for(CrsModel::from_epsg(26722).unwrap(), &z22, None, None).unwrap().shift_grid().is_some());
     }
 
     #[test]

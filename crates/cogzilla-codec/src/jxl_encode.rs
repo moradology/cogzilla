@@ -2,7 +2,7 @@
 
 use crate::CodecError;
 
-pub use jxlite::{JxlBitDepth, JxlEncodeOptions, JxlPlanes};
+pub use jxlite::{AlphaMode, JxlBitDepth, JxlEncodeOptions, JxlPlanes};
 
 fn map_err(e: jxlite::Error) -> CodecError {
     match e {

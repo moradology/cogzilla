@@ -944,7 +944,7 @@ mod compat {
     ) -> Result<Bytes, TilerError> {
         use cogzilla_codec::CodecError;
         use cogzilla_codec::jxl_encode::{
-            JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
+            AlphaMode, JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
         };
 
         let jxl_err = |msg: String| TilerError::Io(CodecError::Jxl(msg).into());
@@ -1035,7 +1035,7 @@ mod compat {
                                 *av = a;
                             }
                             let total_planes = if any_non_opaque {
-                                opts.has_alpha = true;
+                                opts.alpha = AlphaMode::Trailing;
                                 n_bands + 1
                             } else {
                                 n_bands

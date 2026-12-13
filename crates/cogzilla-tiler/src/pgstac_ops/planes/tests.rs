@@ -1209,7 +1209,8 @@ async fn planes_tile_routes_scientific_jxl_for_u16_f32_and_rejects_wide_types() 
         .await
         .expect("PlanesTile 2-band Uint16 scientific JXL");
     assert_eq!(ct_u16, "image/jxl");
-    assert_eq!(&jxl_u16[..2], &[0xFF, 0x0A]);
+    // 16-bit scientific JXL exceeds Level 5 (>12-bit) and is wrapped in a Level 10 ISOBMFF container.
+    assert_eq!(&jxl_u16[..8], &[0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ']);
     let dec_u16 = cogzilla_codec::jxl::decode_jxl_tile(
         &jxl_u16,
         &make_layout(4, 4, 2, SampleType::Uint16),
