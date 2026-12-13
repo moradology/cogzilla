@@ -371,9 +371,11 @@ pub fn validate_content_range_headers(
     expected_start: u64,
 ) -> bool {
     if content_type.is_some_and(|s| {
-        s.trim_start()
-            .to_ascii_lowercase()
-            .starts_with("multipart/byteranges")
+        s.split(',').any(|part| {
+            part.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("multipart/byteranges")
+        })
     }) {
         return false;
     }
@@ -385,10 +387,33 @@ pub fn validate_content_range_headers(
         return false;
     }
     let rest = s[6..].trim_start();
-    let Some((start_str, _)) = rest.split_once('-') else {
+    let Some((start_str, after_dash)) = rest.split_once('-') else {
         return false;
     };
-    start_str.trim().parse::<u64>().ok() == Some(expected_start)
+    let Some((end_str, total_str)) = after_dash.split_once('/') else {
+        return false;
+    };
+    let parse_ascii_u64 = |raw: &str| -> Option<u64> {
+        let t = raw.trim();
+        (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| t.parse::<u64>().ok())
+            .flatten()
+    };
+    let Some(start) = parse_ascii_u64(start_str) else {
+        return false;
+    };
+    let Some(end) = parse_ascii_u64(end_str) else {
+        return false;
+    };
+    if start != expected_start || end < start {
+        return false;
+    }
+    let total = total_str.trim();
+    if total == "*" {
+        true
+    } else {
+        parse_ascii_u64(total).is_some_and(|t| end < t)
+    }
 }
 
 /// Extract the total object length from a `Content-Range: bytes <start>-<end>/<total>` string.

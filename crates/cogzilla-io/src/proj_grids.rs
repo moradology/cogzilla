@@ -124,21 +124,57 @@ impl ProjGridStore {
                 validator: None,
             });
         }
+        let end_inclusive = offset
+            .checked_add(len)
+            .ok_or_else(|| IoError::InvalidUri(format!("byte range overflow for {url}")))?
+            - 1;
+        let want = usize::try_from(len)
+            .map_err(|_| IoError::InvalidUri(format!("byte range too large for {url}")))?;
         self.requests.fetch_add(1, Ordering::Relaxed);
         let mut resp = self
             .client
             .get(&url)
             .header(
                 reqwest::header::RANGE,
-                format!("bytes={offset}-{}", offset + len - 1),
+                format!("bytes={offset}-{end_inclusive}"),
             )
             .send()
             .await?;
         let status = resp.status().as_u16();
-        // A full `200` reply is only usable from the start of the file.
-        let skip = match status {
-            206 => 0,
-            200 => offset,
+        let header = |name: reqwest::header::HeaderName| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let strict_header = |name: reqwest::header::HeaderName| -> Result<Option<String>, IoError> {
+            let mut vals = resp.headers().get_all(name).iter();
+            let Some(first) = vals.next() else {
+                return Ok(None);
+            };
+            if vals.next().is_some() {
+                return Err(IoError::RangeNotSupported { url: url.clone() });
+            }
+            first
+                .to_str()
+                .map(|s| Some(s.to_string()))
+                .map_err(|_| IoError::RangeNotSupported { url: url.clone() })
+        };
+        match status {
+            206 => {
+                let content_type = strict_header(reqwest::header::CONTENT_TYPE)?;
+                let content_range = strict_header(reqwest::header::CONTENT_RANGE)?;
+                if !crate::error::validate_content_range_headers(
+                    content_type.as_deref(),
+                    content_range.as_deref(),
+                    offset,
+                ) {
+                    return Err(IoError::RangeNotSupported { url });
+                }
+            }
+            // A full `200` reply is only usable from the start of the file.
+            200 if offset == 0 => {}
+            200 => return Err(IoError::RangeNotSupported { url }),
             416 => {
                 return Ok(GridRange {
                     bytes: Bytes::new(),
@@ -146,18 +182,9 @@ impl ProjGridStore {
                 });
             }
             _ => return Err(IoError::HttpStatus { status, url }),
-        };
-        let header = |name: reqwest::header::HeaderName| {
-            resp.headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        };
+        }
         let validator =
             header(reqwest::header::ETAG).or_else(|| header(reqwest::header::LAST_MODIFIED));
-        // Read no more than the range (plus any skipped prefix of a `200`).
-        let want = usize::try_from(skip.saturating_add(len))
-            .map_err(|_| IoError::InvalidUri(url.clone()))?;
         let mut buf = BytesMut::new();
         while buf.len() < want {
             match resp.chunk().await? {
@@ -165,10 +192,8 @@ impl ProjGridStore {
                 None => break,
             }
         }
-        let bytes = buf.freeze();
-        let start = usize::try_from(skip).unwrap_or(usize::MAX).min(bytes.len());
         Ok(GridRange {
-            bytes: bytes.slice(start..),
+            bytes: buf.freeze(),
             validator,
         })
     }
