@@ -751,7 +751,7 @@ async fn handle_request_post_strips_cache_control_and_etag() {
         "maxzoom": 4,
         "quadkey_zoom": 0,
         "bounds": [-180.0, -85.0, 180.0, 85.0],
-        "tiles": { "0": ["https://example.com/a.tif"] }
+        "tiles": { "": ["https://example.com/a.tif"] }
     });
     let validate = handle_bytes_request(
         Arc::clone(&engine),

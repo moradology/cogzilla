@@ -10,7 +10,7 @@ fn temp_json(contents: &str) -> TempTestFile {
     TempTestFile::write_bytes("mosaicjson_mod", "json", contents.as_bytes())
 }
 
-const SAMPLE_MOSAICJSON: &str = r#"{"mosaicjson":"0.0.3","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["https://example.com/a.tif"]}}"#;
+const SAMPLE_MOSAICJSON: &str = r#"{"mosaicjson":"0.0.3","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"":["https://example.com/a.tif"]}}"#;
 
 fn engine_with_catalog(name: &str) -> Arc<TileEngine> {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
