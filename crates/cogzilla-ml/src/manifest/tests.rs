@@ -384,3 +384,36 @@ fn write_atomic_concurrent_writers_do_not_collide_or_leak_temps() {
     );
     assert_eq!(sorted_entry_names(tmp.path()), vec!["shared.jsonl"]);
 }
+
+#[test]
+fn decode_manifest_geoparquet_rejects_corrupt_scene_ids() {
+    let bb = [-122.5, 37.7, -122.4, 37.8];
+    let geo = GeoParquetSpec::default()
+        .with_geometry_types(["Polygon"])
+        .with_bbox(bb);
+    let cols = vec![
+        WriteColumn::required("patch_id", WriteColumnData::Utf8(vec![Some("p0".into())])),
+        WriteColumn::required("epsg", WriteColumnData::Int32(vec![Some(32610)])),
+        WriteColumn::required(
+            "affine",
+            WriteColumnData::Utf8(vec![Some("[10,0,500000,0,-10,4200000]".into())]),
+        ),
+        WriteColumn::required("width", WriteColumnData::Int32(vec![Some(64)])),
+        WriteColumn::required("height", WriteColumnData::Int32(vec![Some(64)])),
+        WriteColumn::required("bbox", WriteColumnData::BboxStruct(vec![bb])),
+        WriteColumn::optional(
+            "scene_ids",
+            WriteColumnData::Utf8(vec![Some("{not-a-json-array".into())]),
+        ),
+        WriteColumn::required(
+            "geometry",
+            WriteColumnData::Binary(vec![Some(encode_wkb_bbox_polygon(bb))]),
+        ),
+    ];
+    let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+    let err = decode_manifest_geoparquet(&bytes).unwrap_err().to_string();
+    assert!(
+        err.contains("scene_ids"),
+        "expected scene_ids parse error, got: {err}"
+    );
+}

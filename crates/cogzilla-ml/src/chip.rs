@@ -196,7 +196,7 @@ pub async fn preload_labels<S: ByteStore + Clone>(
     Ok(Some(Arc::new((feats, crs, spec.clone()))))
 }
 
-type MosaicCatalogCache =
+pub(crate) type MosaicCatalogCache =
     std::sync::Mutex<std::collections::HashMap<String, Arc<dyn SceneCatalog>>>;
 
 /// Evaluate all modalities (concurrently) + optional burned labels for a single [`ManifestPatch`].
@@ -224,7 +224,7 @@ where
     .await
 }
 
-async fn evaluate_patch_inner<S>(
+pub(crate) async fn evaluate_patch_inner<S>(
     ctx: Arc<TilerContext<S>>,
     zarr_caches: Arc<ZarrCaches>,
     mosaic_catalogs: Option<Arc<MosaicCatalogCache>>,
@@ -533,11 +533,23 @@ fn burn_labels_for_geobox(
             merge: BurnMerge::Last,
         },
         "fractional" | "exact_fractional" => {
-            let usize_map = spec.class_map.as_ref().map(|m| {
-                m.iter()
-                    .filter_map(|(k, &v)| usize::try_from(v).ok().map(|u| (k.clone(), u)))
-                    .collect()
-            });
+            let usize_map = spec
+                .class_map
+                .as_ref()
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, &v)| {
+                            usize::try_from(v)
+                                .map(|u| (k.clone(), u))
+                                .map_err(|_| {
+                                    MlError::InvalidArgument(format!(
+                                        "fractional label class_map entry {k:?} has negative class index {v} (must be >= 0)"
+                                    ))
+                                })
+                        })
+                        .collect::<Result<std::collections::HashMap<String, usize>, MlError>>()
+                })
+                .transpose()?;
             // Burn with local map inside match branch
             return Ok(burn_zones_to_grid(
                 &gbox.crs,

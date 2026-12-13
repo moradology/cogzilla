@@ -70,12 +70,25 @@ where
     let full = idx.full_res();
     let gt = full.pixel_to_crs;
 
-    let native_bounds = [
-        gt.c.min(gt.c + gt.a * f64::from(full.width)),
-        (gt.f + gt.e * f64::from(full.height)).min(gt.f),
-        gt.c.max(gt.c + gt.a * f64::from(full.width)),
-        (gt.f + gt.e * f64::from(full.height)).max(gt.f),
+    let w = f64::from(full.width);
+    let h = f64::from(full.height);
+    let corners = [
+        (gt.c, gt.f),
+        (gt.c + gt.a * w, gt.f + gt.d * w),
+        (gt.c + gt.b * h, gt.f + gt.e * h),
+        (gt.c + gt.a * w + gt.b * h, gt.f + gt.d * w + gt.e * h),
     ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (x, y) in corners {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let native_bounds = [min_x, min_y, max_x, max_y];
 
     let epsg = idx
         .geo_keys

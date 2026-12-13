@@ -9,19 +9,18 @@ use cogzilla_ml::tensor::{
 };
 
 #[test]
-#[ignore = "tracks #2846: parse_simple_toml_recipe delegates {...} to serde_json and rejects valid TOML inline tables"]
 fn toml_recipe_accepts_inline_table_class_map_2846() {
     let toml = r#"
-[dataset]
-name = "demo"
-patch_size = 64
-resolution = 10.0
-crs = "EPSG:32610"
+version = 1
 
 [[modalities]]
-name = "labels"
-kind = "geoparquet_label"
-source = "labels.parquet"
+name = "rgb"
+uri = "rgb.tif"
+
+[labels]
+uri = "labels.parquet"
+mode = "class_id"
+attribute = "class"
 class_map = { forest = 1, water = 2 }
 "#;
     let res = parse_simple_toml_recipe(toml);
@@ -29,15 +28,15 @@ class_map = { forest = 1, water = 2 }
         res.is_ok(),
         "valid TOML inline table class_map must parse, got {res:?}"
     );
+    let rec = res.unwrap();
+    let cmap = rec.labels.unwrap().class_map.unwrap();
+    assert_eq!(cmap.get("forest"), Some(&1));
+    assert_eq!(cmap.get("water"), Some(&2));
 }
 
 #[test]
-#[ignore = "tracks #2846: stitching fallback selects valid_mask as prediction tensor when prediction name sorts after valid_mask"]
 fn load_stitch_patches_skips_valid_mask_as_prediction_tensor_2846() {
-    let dir = std::env::temp_dir().join(format!(
-        "cogzilla_ml_oracle_2846_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("cogzilla_ml_oracle_2846_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
