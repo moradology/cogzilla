@@ -740,3 +740,120 @@ async fn get_ranges_rejects_known_total_truncation_and_honors_eof_1685() {
         Err(IoError::Transport(_))
     ));
 }
+
+#[tokio::test]
+async fn pinned_tail_reader_open_handles_not_found_and_min_file_size_on_suffix_fast_path() {
+    #[derive(Clone)]
+    enum SuffixOutcome {
+        Ok(RangeResponse),
+        Http404,
+        FsNotFound,
+        Http500,
+    }
+
+    #[derive(Clone)]
+    struct SuffixMockStore {
+        outcome: SuffixOutcome,
+    }
+
+    impl ByteStore for SuffixMockStore {
+        async fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _len: u64,
+        ) -> Result<RangeResponse, IoError> {
+            unreachable!("suffix fast path should not fall back to get_range")
+        }
+
+        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+            unreachable!("suffix fast path should not fall back to get_size")
+        }
+
+        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
+            unreachable!("suffix fast path should not call get_bytes_capped")
+        }
+
+        async fn get_suffix(
+            &self,
+            uri: &str,
+            _suffix_len: u64,
+        ) -> Result<Option<RangeResponse>, IoError> {
+            match &self.outcome {
+                SuffixOutcome::Ok(rr) => Ok(Some(rr.clone())),
+                SuffixOutcome::Http404 => Err(IoError::HttpStatus {
+                    status: 404,
+                    url: uri.to_string(),
+                }),
+                SuffixOutcome::FsNotFound => Err(IoError::Fs(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing",
+                ))),
+                SuffixOutcome::Http500 => Err(IoError::HttpStatus {
+                    status: 500,
+                    url: uri.to_string(),
+                }),
+            }
+        }
+    }
+
+    // 404 and Fs(NotFound) on get_suffix return Ok(None).
+    for outcome in [SuffixOutcome::Http404, SuffixOutcome::FsNotFound] {
+        let store = SuffixMockStore { outcome };
+        let opened = PinnedTailReader::open(&store, "https://ex/missing.parquet", 64, 12, None, None)
+            .await
+            .expect("NotFound should map to Ok(None)");
+        assert!(opened.is_none());
+    }
+
+    // Non-404 errors still propagate.
+    let store_500 = SuffixMockStore {
+        outcome: SuffixOutcome::Http500,
+    };
+    assert!(matches!(
+        PinnedTailReader::open(&store_500, "https://ex/err.parquet", 64, 12, None, None).await,
+        Err(IoError::HttpStatus { status: 500, .. })
+    ));
+
+    // Too-small object on get_suffix fast path returns InvalidZone instead of Ok(Some(...)),
+    // and charges ReadBudget for the fetched bytes.
+    let small_store = SuffixMockStore {
+        outcome: SuffixOutcome::Ok(RangeResponse {
+            bytes: Bytes::from_static(b"ab"),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            total_size: Some(2),
+        }),
+    };
+    let mut budget = ReadBudget {
+        max_bytes: 1024,
+        ..Default::default()
+    };
+    let err = PinnedTailReader::open(
+        &small_store,
+        "https://ex/small.parquet",
+        64,
+        12,
+        None,
+        Some(&mut budget),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, IoError::InvalidZone(_)), "expected InvalidZone, got {err:?}");
+    assert_eq!(budget.remaining(), 1022);
+
+    // Valid object >= min_file_size opens via suffix fast path.
+    let ok_store = SuffixMockStore {
+        outcome: SuffixOutcome::Ok(RangeResponse {
+            bytes: Bytes::from_static(b"0123456789abcdefghij"),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            total_size: Some(20),
+        }),
+    };
+    let reader = PinnedTailReader::open(&ok_store, "https://ex/ok.parquet", 64, 12, None, None)
+        .await
+        .unwrap()
+        .expect("valid object should open");
+    assert_eq!(reader.file_size, 20);
+}
