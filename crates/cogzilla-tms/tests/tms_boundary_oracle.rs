@@ -30,7 +30,6 @@ fn world_crs84_quad_small_crossing_includes_east_tile_2847() {
 }
 
 #[test]
-#[ignore = "tracks #2847: to_ogc_json emits GoogleMapsCompatible for non-Mercator TMSs"]
 fn ogc_json_does_not_emit_google_maps_scale_set_for_canadian_lcc_2847() {
     let tms = TmsDef::by_id("CanadianNAD83_LCC").unwrap();
     let json = tms.to_ogc_json();

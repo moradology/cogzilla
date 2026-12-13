@@ -147,6 +147,8 @@ pub struct TmsDef {
     pub ordered_axes: [&'static str; 2],
     /// Whether OGC JSON `pointOfOrigin` swaps `(origin_x, origin_y)` to `[origin_y, origin_x]`.
     pub invert_axis: bool,
+    /// Optional OGC Well-Known Scale Set URI emitted in OGC JSON (`wellKnownScaleSet`).
+    pub well_known_scale_set: Option<&'static str>,
     /// Ordered slice of tile matrices (zoom levels) belonging to this TileMatrixSet.
     pub matrices: &'static [TileMatrixDef],
     zoom_index: [Option<usize>; MAX_INDEXED_ZOOM + 1],
@@ -581,16 +583,16 @@ pub const ALL_TMS: &[TmsDef] = &[
     TmsDef::new("CDB1GlobalGrid", "CDB 1 Global Grid", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_CDB1GLOBALGRID),
     TmsDef::new("CanadianNAD83_LCC", "Lambert conformal conic NAD83 for Canada", "http://www.opengis.net/def/crs/EPSG/0/3978", 3978, ["E", "N"], false, MATRICES_CANADIANNAD83_LCC),
     TmsDef::new("EuropeanETRS89_LAEAQuad", "Lambert Azimuthal Equal Area ETRS89 for Europe", "http://www.opengis.net/def/crs/EPSG/0/3035", 3035, ["Y", "X"], true, MATRICES_EUROPEANETRS89_LAEAQUAD),
-    TmsDef::new("GNOSISGlobalGrid", "GNOSIS Global Grid", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_GNOSISGLOBALGRID),
+    TmsDef::new("GNOSISGlobalGrid", "GNOSIS Global Grid", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_GNOSISGLOBALGRID).with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad"),
     TmsDef::new("LINZAntarticaMapTilegrid", "LINZ Antarctic Map Tile Grid (Ross Sea Region)", "urn:ogc:def:crs:EPSG::5482", 5482, ["Y", "X"], true, MATRICES_LINZANTARTICAMAPTILEGRID),
     TmsDef::new("NZTM2000Quad", "LINZ NZTM2000Quad Map Tile Grid", "urn:ogc:def:crs:EPSG::2193", 2193, ["Y", "X"], true, MATRICES_NZTM2000QUAD),
     TmsDef::new("UPSAntarcticWGS84Quad", "Universal Polar Stereographic WGS 84 Quad for Antarctic", "http://www.opengis.net/def/crs/EPSG/0/5042", 5042, ["E", "N"], false, MATRICES_UPS_WGS84_QUAD),
     TmsDef::new("UPSArcticWGS84Quad", "Universal Polar Stereographic WGS 84 Quad for Arctic", "http://www.opengis.net/def/crs/EPSG/0/5041", 5041, ["E", "N"], false, MATRICES_UPS_WGS84_QUAD),
     TmsDef::new("UTM31WGS84Quad", "Universal Transverse Mercator Zone 31 WGS84 Quad", "http://www.opengis.net/def/crs/EPSG/0/32631", 32631, ["E", "N"], false, MATRICES_UTM31WGS84QUAD),
-    TmsDef::new("WGS1984Quad", "EPSG:4326 for the World", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_GEOGRAPHIC_WGS84_QUAD),
-    TmsDef::new("WebMercatorQuad", "Google Maps Compatible for the World", "http://www.opengis.net/def/crs/EPSG/0/3857", 3857, ["X", "Y"], false, MATRICES_WEBMERCATORQUAD),
-    TmsDef::new("WorldCRS84Quad", "CRS84 for the World", "http://www.opengis.net/def/crs/OGC/1.3/CRS84", 4326, ["Lon", "Lat"], false, MATRICES_GEOGRAPHIC_WGS84_QUAD),
-    TmsDef::new("WorldMercatorWGS84Quad", "World Mercator WGS84 (ellipsoid)", "http://www.opengis.net/def/crs/EPSG/0/3395", 3395, ["E", "N"], false, MATRICES_WORLDMERCATORWGS84QUAD),
+    TmsDef::new("WGS1984Quad", "EPSG:4326 for the World", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_GEOGRAPHIC_WGS84_QUAD).with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad"),
+    TmsDef::new("WebMercatorQuad", "Google Maps Compatible for the World", "http://www.opengis.net/def/crs/EPSG/0/3857", 3857, ["X", "Y"], false, MATRICES_WEBMERCATORQUAD).with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/GoogleMapsCompatible"),
+    TmsDef::new("WorldCRS84Quad", "CRS84 for the World", "http://www.opengis.net/def/crs/OGC/1.3/CRS84", 4326, ["Lon", "Lat"], false, MATRICES_GEOGRAPHIC_WGS84_QUAD).with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad"),
+    TmsDef::new("WorldMercatorWGS84Quad", "World Mercator WGS84 (ellipsoid)", "http://www.opengis.net/def/crs/EPSG/0/3395", 3395, ["E", "N"], false, MATRICES_WORLDMERCATORWGS84QUAD).with_well_known_scale_set("http://www.opengis.net/def/wkss/OGC/1.0/WorldMercatorWGS84"),
 ];
 
 /// Look up a built-in OGC TileMatrixSet by its canonical identifier, returning `None` if unknown.
@@ -893,9 +895,16 @@ impl TmsDef {
             epsg,
             ordered_axes,
             invert_axis,
+            well_known_scale_set: None,
             matrices,
             zoom_index: build_zoom_index(matrices),
         }
+    }
+
+    /// Attach an OGC Well-Known Scale Set URI to this TileMatrixSet definition.
+    pub const fn with_well_known_scale_set(mut self, well_known_scale_set: &'static str) -> Self {
+        self.well_known_scale_set = Some(well_known_scale_set);
+        self
     }
 
     /// Resolve this TileMatrixSet's [`CrsModel`] from [`Self::epsg`].
@@ -1183,21 +1192,18 @@ impl TmsDef {
                 matrix
             })
             .collect();
-        let wkss = match self.id {
-            "WebMercatorQuad" => "http://www.opengis.net/def/wkss/OGC/1.0/GoogleMapsCompatible",
-            "WorldCRS84Quad" => "http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad",
-            "WorldMercatorWGS84Quad" => "http://www.opengis.net/def/wkss/OGC/1.0/WorldMercatorWGS84",
-            _ => "http://www.opengis.net/def/wkss/OGC/1.0/GoogleMapsCompatible",
-        };
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "id": self.id,
             "title": self.title,
             "uri": format!("http://www.opengis.net/def/tilematrixset/OGC/1.0/{}", self.id),
-            "wellKnownScaleSet": wkss,
             "crs": self.crs_uri,
             "orderedAxes": self.ordered_axes,
             "tileMatrices": matrices,
-        })
+        });
+        if let Some(wkss) = self.well_known_scale_set {
+            obj["wellKnownScaleSet"] = serde_json::json!(wkss);
+        }
+        obj
     }
 }
 

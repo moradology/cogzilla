@@ -326,25 +326,39 @@ fn all_tms_matrix_bounds_out_of_range_coords_and_ogc_json() {
         ));
     }
 
-    // Verify wellKnownScaleSet mapping on key OGC grids
-    assert!(
-        lookup_tms("WebMercatorQuad").unwrap().to_ogc_json()["wellKnownScaleSet"]
-            .as_str()
-            .unwrap()
-            .ends_with("GoogleMapsCompatible")
-    );
-    assert!(
-        lookup_tms("WorldCRS84Quad").unwrap().to_ogc_json()["wellKnownScaleSet"]
-            .as_str()
-            .unwrap()
-            .ends_with("GoogleCRS84Quad")
-    );
-    assert!(
-        lookup_tms("WorldMercatorWGS84Quad").unwrap().to_ogc_json()["wellKnownScaleSet"]
-            .as_str()
-            .unwrap()
-            .ends_with("WorldMercatorWGS84")
-    );
+    // Verify wellKnownScaleSet mapping across all 13 built-in OGC grids
+    const GOOGLE_MAPS: &str = "http://www.opengis.net/def/wkss/OGC/1.0/GoogleMapsCompatible";
+    const GOOGLE_CRS84: &str = "http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad";
+    const WORLD_MERCATOR: &str = "http://www.opengis.net/def/wkss/OGC/1.0/WorldMercatorWGS84";
+    let expected_wkss = [
+        ("CDB1GlobalGrid", None),
+        ("CanadianNAD83_LCC", None),
+        ("EuropeanETRS89_LAEAQuad", None),
+        ("GNOSISGlobalGrid", Some(GOOGLE_CRS84)),
+        ("LINZAntarticaMapTilegrid", None),
+        ("NZTM2000Quad", None),
+        ("UPSAntarcticWGS84Quad", None),
+        ("UPSArcticWGS84Quad", None),
+        ("UTM31WGS84Quad", None),
+        ("WGS1984Quad", Some(GOOGLE_CRS84)),
+        ("WebMercatorQuad", Some(GOOGLE_MAPS)),
+        ("WorldCRS84Quad", Some(GOOGLE_CRS84)),
+        ("WorldMercatorWGS84Quad", Some(WORLD_MERCATOR)),
+    ];
+    assert_eq!(expected_wkss.len(), ALL_TMS.len());
+    for (id, expected) in expected_wkss {
+        let tms = lookup_tms(id).unwrap();
+        assert_eq!(
+            tms.well_known_scale_set, expected,
+            "{id}: metadata mismatch"
+        );
+        let json = tms.to_ogc_json();
+        let got = json.get("wellKnownScaleSet").and_then(|v| v.as_str());
+        assert_eq!(
+            got, expected,
+            "{id}: to_ogc_json wellKnownScaleSet mismatch"
+        );
+    }
 }
 
 #[test]
