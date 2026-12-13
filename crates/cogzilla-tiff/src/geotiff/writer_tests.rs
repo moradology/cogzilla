@@ -634,3 +634,230 @@ fn extended_shifted_geographic_fiji_antimeridian_geokeys_and_scale() {
         "expected GeographicTypeGeoKey=4720, got {pairs:?}"
     );
 }
+
+#[test]
+fn large_dimensions_preserve_pixel_layout_without_4096_clamping_2835() {
+    use cogzilla_raster::{BandIndex, SampleValue};
+
+    // 1. encode_geotiff_from_f32_npy with width = 5000, height = 2 and distinct per-pixel values
+    let (w, h) = (5000usize, 2usize);
+    let mut f32_body = Vec::with_capacity(w * h * 4);
+    for row in 0..h {
+        for col in 0..w {
+            let v = (row as f32) * 10_000.0 + (col as f32);
+            f32_body.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let mut npy = test_encode_npy_header("<f4", &[1, h, w]);
+    npy.extend_from_slice(&f32_body);
+    let tiff = super::encode_geotiff_from_f32_npy(&npy, [0.0, 0.0, 5000.0, 2.0], 4326, false)
+        .expect("5000x2 f32 NPY must encode");
+
+    let ifd = read_ifd(&tiff);
+    assert_eq!(ifd.longs(256), vec![5000]);
+    assert_eq!(ifd.longs(257), vec![2]);
+    assert_eq!(ifd.shorts(258), vec![32]);
+    assert_eq!(ifd.shorts(277), vec![1]);
+    assert_eq!(ifd.shorts(339), vec![3]);
+    assert_eq!(ifd.longs(279), vec![(w * h * 4) as u32]);
+    assert_eq!(ifd.longs(273)[0] as usize + w * h * 4, tiff.len());
+
+    let idx = parse_cog(&tiff).unwrap();
+    let decoded = idx
+        .block(0, (0, 0), BandIndex::new(1).unwrap())
+        .unwrap()
+        .unwrap()
+        .decode_from_slice(&tiff)
+        .unwrap();
+    for (row, col) in [
+        (0, 0),
+        (0, 4095),
+        (0, 4096),
+        (0, 4999),
+        (1, 0),
+        (1, 4096),
+        (1, 4999),
+    ] {
+        let expected = (row as f32) * 10_000.0 + (col as f32);
+        let sample = decoded.sample(row * w + col).unwrap();
+        assert!(sample.valid);
+        assert_eq!(sample.value, SampleValue::F32(expected));
+    }
+
+    // 2. encode_geotiff_rgba with width = 5000, height = 2 preserves pixels past column 4096
+    let mut rgba = vec![0u8; w * h * 4];
+    for row in 0..h {
+        for col in 0..w {
+            let off = (row * w + col) * 4;
+            rgba[off] = (col % 251) as u8;
+            rgba[off + 1] = ((col / 251) % 251) as u8;
+            rgba[off + 2] = (row * 100 + 7) as u8;
+            rgba[off + 3] = 255;
+        }
+    }
+    let rgba_tif = super::encode_geotiff_rgba(
+        w as u32,
+        h as u32,
+        &rgba,
+        [0.0, 0.0, 5000.0, 2.0],
+        4326,
+        false,
+    );
+    let rgba_idx = parse_cog(&rgba_tif).unwrap();
+    assert_eq!(rgba_idx.full_res().width, 5000);
+    assert_eq!(rgba_idx.full_res().height, 2);
+    let r_band = rgba_idx
+        .block(0, (0, 0), BandIndex::new(1).unwrap())
+        .unwrap()
+        .unwrap()
+        .decode_from_slice(&rgba_tif)
+        .unwrap();
+    let b_band = rgba_idx
+        .block(0, (0, 0), BandIndex::new(3).unwrap())
+        .unwrap()
+        .unwrap()
+        .decode_from_slice(&rgba_tif)
+        .unwrap();
+    assert_eq!(
+        r_band.sample(w + 4999).unwrap().value,
+        SampleValue::U8((4999 % 251) as u8)
+    );
+    assert_eq!(b_band.sample(w + 4999).unwrap().value, SampleValue::U8(107));
+}
+
+#[test]
+fn wide_band_counts_preserve_all_tags_and_decoded_pixels_2835() {
+    use cogzilla_raster::{BandIndex, SampleValue};
+
+    // 1. encode_geotiff_f32 with 20 bands (both without and with mask)
+    let (w, h, bands) = (3usize, 2usize, 20usize);
+    let mut raw = Vec::with_capacity(bands * w * h * 4);
+    for b in 0..bands {
+        for px in 0..(w * h) {
+            let v = (b as f32) * 100.0 + (px as f32) + 0.5;
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let tif =
+        super::encode_geotiff_f32(w as u32, h as u32, &raw, [0.0, 0.0, 3.0, 2.0], 4326, false);
+    let ifd = read_ifd(&tif);
+    assert_eq!(ifd.shorts(277), vec![20]);
+    assert_eq!(ifd.shorts(258), vec![32; 20]);
+    assert_eq!(ifd.shorts(339), vec![3; 20]);
+    assert_eq!(ifd.shorts(338), vec![0; 19]);
+    assert_eq!(ifd.longs(279), vec![(w * h * bands * 4) as u32]);
+    assert_eq!(ifd.longs(273)[0] as usize + w * h * bands * 4, tif.len());
+
+    let idx = parse_cog(&tif).unwrap();
+    assert_eq!(idx.full_res().samples_per_pixel, 20);
+    for b in 0..bands {
+        let dec = idx
+            .block(0, (0, 0), BandIndex::new((b + 1) as u16).unwrap())
+            .unwrap()
+            .unwrap()
+            .decode_from_slice(&tif)
+            .unwrap();
+        for px in 0..(w * h) {
+            let expected = (b as f32) * 100.0 + (px as f32) + 0.5;
+            assert_eq!(dec.sample(px).unwrap().value, SampleValue::F32(expected));
+        }
+    }
+
+    let tif_mask =
+        super::encode_geotiff_f32(w as u32, h as u32, &raw, [0.0, 0.0, 3.0, 2.0], 4326, true);
+    let ifd_m = read_ifd(&tif_mask);
+    assert_eq!(ifd_m.shorts(277), vec![21]);
+    assert_eq!(ifd_m.shorts(258), vec![32; 21]);
+    assert_eq!(ifd_m.shorts(339), vec![3; 21]);
+    let mut expected_extra = vec![0u16; 19];
+    expected_extra.push(2);
+    assert_eq!(ifd_m.shorts(338), expected_extra);
+
+    // 2. try_write_geotiff_typed_f32_chw_affine_with_options with 20 bands
+    let typed = super::try_write_geotiff_typed_f32_chw_affine_with_options(
+        &raw,
+        SampleType::Float32,
+        None,
+        None,
+        |v| v,
+        super::GeoTiffGridSpec {
+            width: w as u32,
+            height: h as u32,
+            bbox: [0.0, 0.0, 3.0, 2.0],
+            epsg: 4326,
+            return_mask: false,
+            options: super::GeoTiffWriteOptions::default(),
+        },
+        [1.0, 0.0, 0.0, 0.0, -1.0, 2.0],
+    )
+    .unwrap();
+    let typed_idx = parse_cog(&typed).unwrap();
+    assert_eq!(typed_idx.full_res().samples_per_pixel, 20);
+    let band20 = typed_idx
+        .block(0, (0, 0), BandIndex::new(20).unwrap())
+        .unwrap()
+        .unwrap()
+        .decode_from_slice(&typed)
+        .unwrap();
+    assert_eq!(band20.sample(5).unwrap().value, SampleValue::F32(1905.5));
+
+    // 3. encode_geotiff_from_npy_with_options with > 64 bands (70-band Uint16 planar)
+    let npy_bands = 70usize;
+    let mut u16_body = Vec::with_capacity(npy_bands * 2 * 2 * 2);
+    for b in 0..npy_bands {
+        for px in 0..4usize {
+            let v = (b as u16) * 10 + (px as u16) + 1;
+            u16_body.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let mut u16_npy = test_encode_npy_header("<u2", &[npy_bands, 2, 2]);
+    u16_npy.extend_from_slice(&u16_body);
+    let u16_tif = super::encode_geotiff_from_npy_with_options(
+        &u16_npy,
+        [0.0, 0.0, 2.0, 2.0],
+        4326,
+        false,
+        super::GeoTiffWriteOptions::default(),
+    )
+    .expect("70-band u16 NPY must encode");
+    let u16_ifd = read_ifd(&u16_tif);
+    assert_eq!(u16_ifd.shorts(277), vec![70]);
+    assert_eq!(u16_ifd.shorts(258), vec![16; 70]);
+    assert_eq!(u16_ifd.shorts(339), vec![1; 70]);
+    assert_eq!(u16_ifd.shorts(338), vec![0; 69]);
+    assert_eq!(u16_ifd.longs(273).len(), 70);
+    assert_eq!(u16_ifd.longs(279), vec![8; 70]);
+    let u16_idx = parse_cog(&u16_tif).unwrap();
+    let band70 = u16_idx
+        .block(0, (0, 0), BandIndex::new(70).unwrap())
+        .unwrap()
+        .unwrap()
+        .decode_from_slice(&u16_tif)
+        .unwrap();
+    assert_eq!(band70.sample(3).unwrap().value, SampleValue::U16(694));
+}
+
+#[test]
+fn checked_geotiff_writer_rejects_invalid_dimensions_and_extra_samples_2835() {
+    // Zero-dimension NPY must return None rather than clamping 0 -> 1.
+    let zero_npy = test_encode_npy_header("<f4", &[1, 0, 5000]);
+    assert!(
+        super::encode_geotiff_from_f32_npy(&zero_npy, [0.0, 0.0, 1.0, 1.0], 4326, false).is_none()
+    );
+
+    // Zero width/height/bands and mismatched ExtraSamples return explicit errors.
+    let bad_zero_width = GeoTiffSpec {
+        width: 0,
+        ..planar(GeoTiffSample::U8, 1, GeoTiffPhotometric::MinIsBlack, &[])
+    };
+    assert!(matches!(
+        super::try_write_geotiff(&bad_zero_width, |_| {}),
+        Err(cogzilla_codec::CodecError::Unsupported(_))
+    ));
+
+    let bad_extra = planar(GeoTiffSample::F32, 3, GeoTiffPhotometric::MinIsBlack, &[0]);
+    assert!(matches!(
+        super::try_write_geotiff(&bad_extra, |_| {}),
+        Err(cogzilla_codec::CodecError::Unsupported(_))
+    ));
+}

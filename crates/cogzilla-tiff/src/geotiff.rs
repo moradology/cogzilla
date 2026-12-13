@@ -1210,16 +1210,58 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
         ));
     }
 
+    if spec.width == 0 || spec.height == 0 || spec.bands == 0 {
+        return Err(cogzilla_codec::CodecError::Unsupported(format!(
+            "geotiff dimensions and band count must be non-zero (width={}, height={}, bands={})",
+            spec.width, spec.height, spec.bands
+        )));
+    }
+    let photo_bands: usize = match spec.photometric {
+        GeoTiffPhotometric::Rgb => 3,
+        GeoTiffPhotometric::MinIsBlack => 1,
+    };
+    let bands = usize::from(spec.bands);
+    if bands < photo_bands {
+        return Err(cogzilla_codec::CodecError::Unsupported(format!(
+            "geotiff band count ({bands}) is smaller than photometric band count ({photo_bands})"
+        )));
+    }
+    let expected_extra = bands - photo_bands;
+    if !spec.extra_samples.is_empty() && spec.extra_samples.len() != expected_extra {
+        return Err(cogzilla_codec::CodecError::Unsupported(format!(
+            "geotiff ExtraSamples length ({}) does not match bands - photometric ({expected_extra})",
+            spec.extra_samples.len()
+        )));
+    }
+
     let validated_tile_size = options.tile_size.map(validate_tile_size).transpose()?;
 
-    let bands = spec.bands as usize;
-    let pixel_bytes = spec.pixel_bytes();
+    let pixels = (spec.width as usize)
+        .checked_mul(spec.height as usize)
+        .ok_or_else(|| {
+            cogzilla_codec::CodecError::Unsupported(format!(
+                "geotiff pixel count overflows usize (width={}, height={})",
+                spec.width, spec.height
+            ))
+        })?;
+    let pixel_bytes = pixels
+        .checked_mul(bands)
+        .and_then(|n| n.checked_mul(spec.sample.byte_width()))
+        .ok_or_else(|| {
+            cogzilla_codec::CodecError::Unsupported(format!(
+                "geotiff pixel byte count overflows usize (width={}, height={}, bands={}, bw={})",
+                spec.width,
+                spec.height,
+                spec.bands,
+                spec.sample.byte_width()
+            ))
+        })?;
     let planar = spec.layout == GeoTiffLayout::Planar && bands > 1;
-    let pixels = (spec.width as usize) * (spec.height as usize);
     let internal_mask = internal_mask.filter(|m| m.len() == pixels);
+    let est_ifd_bytes = u64::from(spec.bands) * 16 + 512;
     let fast_uncompressed_strip = options.is_uncompressed_strip()
         && internal_mask.is_none()
-        && !should_use_bigtiff(spec, options, 512);
+        && !should_use_bigtiff(spec, options, est_ifd_bytes);
 
     // Zero-scratch fast path for default uncompressed Classic single-strip TIFFs.
     if fast_uncompressed_strip {
@@ -2995,12 +3037,35 @@ fn try_write_geotiff_typed_f32_chw_placed_with_options(
     } = grid;
     let width = width.max(1);
     let height = height.max(1);
-    let pixels = (width as usize) * (height as usize);
-    let data_spp: u16 = if pixels > 0 && raw_f32_chw.len() >= pixels * 4 {
-        (raw_f32_chw.len() / (pixels * 4)).clamp(1, 15) as u16
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| {
+            cogzilla_codec::CodecError::Unsupported(format!(
+                "geotiff pixel count overflows usize (width={width}, height={height})"
+            ))
+        })?;
+    let plane_bytes = pixels.checked_mul(4).ok_or_else(|| {
+        cogzilla_codec::CodecError::Unsupported(format!(
+            "geotiff f32 plane byte count overflows usize (width={width}, height={height})"
+        ))
+    })?;
+    let raw_bands = if raw_f32_chw.len() >= plane_bytes {
+        raw_f32_chw.len() / plane_bytes
     } else {
         1
     };
+    let max_data_bands =
+        if MaskPlacement::new(return_mask, geotiff_sample(kind)) == MaskPlacement::AlphaBand {
+            usize::from(u16::MAX - 1)
+        } else {
+            usize::from(u16::MAX)
+        };
+    if raw_bands > max_data_bands {
+        return Err(cogzilla_codec::CodecError::Unsupported(format!(
+            "geotiff band count ({raw_bands}, return_mask={return_mask}) exceeds TIFF u16 SamplesPerPixel limit"
+        )));
+    }
+    let data_spp = raw_bands as u16;
     let TypedGeoTiffSpecParts {
         sample,
         placement: mask_placement,
@@ -3129,8 +3194,8 @@ pub fn encode_geotiff_rgba(
     return_mask: bool,
 ) -> Bytes {
     encode_geotiff_rgba_with_options(
-        width.clamp(1, 4096),
-        height.clamp(1, 4096),
+        width,
+        height,
         rgba,
         bbox,
         epsg,
@@ -3151,7 +3216,9 @@ pub fn encode_geotiff_rgba_with_options(
 ) -> Bytes {
     let width = width.max(1);
     let height = height.max(1);
-    let n_px = (width as usize) * (height as usize);
+    let Some(n_px) = (width as usize).checked_mul(height as usize) else {
+        panic!("geotiff rgba pixel count overflows usize (width={width}, height={height})");
+    };
     let mut has_opaque = false;
     let mut all_gray = true;
     for px in rgba.chunks_exact(4).take(n_px) {
@@ -3290,8 +3357,8 @@ pub fn encode_geotiff_f32_with_alpha_mask(
         raw_f32_chw,
         alpha_mask,
         GeoTiffGridSpec {
-            width: width.clamp(1, 4096),
-            height: height.clamp(1, 4096),
+            width,
+            height,
             bbox,
             epsg,
             return_mask,
@@ -3315,14 +3382,36 @@ pub fn encode_geotiff_f32_with_alpha_mask_options(
     } = grid;
     let width = width.max(1);
     let height = height.max(1);
-    let n_px = (width as usize) * (height as usize);
-    let data_spp: u16 = if n_px > 0 && raw_f32_chw.len() >= n_px * 4 {
-        (raw_f32_chw.len() / (n_px * 4)).clamp(1, 15) as u16
+    let Some(n_px) = (width as usize).checked_mul(height as usize) else {
+        panic!("geotiff f32 pixel count overflows usize (width={width}, height={height})");
+    };
+    let Some(plane_bytes) = n_px.checked_mul(4) else {
+        panic!("geotiff f32 plane byte count overflows usize (width={width}, height={height})");
+    };
+    let raw_bands = if raw_f32_chw.len() >= plane_bytes {
+        raw_f32_chw.len() / plane_bytes
     } else {
         1
     };
+    let max_data_bands = if return_mask {
+        usize::from(u16::MAX - 1)
+    } else {
+        usize::from(u16::MAX)
+    };
+    assert!(
+        raw_bands <= max_data_bands,
+        "geotiff f32 band count ({raw_bands}, return_mask={return_mask}) exceeds TIFF u16 SamplesPerPixel limit"
+    );
+    let data_spp = raw_bands as u16;
     let spp: u16 = if return_mask { data_spp + 1 } else { data_spp };
-    let pixel_bytes = n_px * (spp as usize) * 4;
+    let Some(pixel_bytes) = n_px
+        .checked_mul(usize::from(spp))
+        .and_then(|n| n.checked_mul(4))
+    else {
+        panic!(
+            "geotiff f32 byte count overflows usize (width={width}, height={height}, bands={spp})"
+        );
+    };
     let photometric = GeoTiffPhotometric::MinIsBlack;
     let extra_samples_count: u16 = spp.saturating_sub(1);
     let mut extra_samples = Vec::with_capacity(extra_samples_count as usize);
@@ -3438,20 +3527,21 @@ pub fn encode_geotiff_from_npy_with_nodata_and_options(
     let strip = width
         .checked_mul(height)?
         .checked_mul(sample.byte_width())?;
-    if bands == 0 || bands > 64 || strip == 0 || data.len() != strip.checked_mul(bands)? {
+    if bands == 0 || strip == 0 || data.len() != strip.checked_mul(bands)? {
         return None;
     }
     let has_mask_plane = mask && bands > 1;
     let mask_placement = MaskPlacement::new(has_mask_plane, sample);
     let data_bands = bands - usize::from(has_mask_plane);
     let out_bands = mask_placement.out_bands(data_bands);
+    let out_bands_u16 = u16::try_from(out_bands).ok()?;
     let is_u8 = matches!(sample, GeoTiffSample::U8);
     let (photometric, extra) =
         derive_photometric_and_extra(u16::try_from(data_bands).ok()?, is_u8, mask_placement);
     let spec = GeoTiffSpec {
         width: u32::try_from(width).ok()?,
         height: u32::try_from(height).ok()?,
-        bands: out_bands as u16,
+        bands: out_bands_u16,
         sample,
         sample_format_tag: true,
         layout: GeoTiffLayout::Planar,
@@ -3541,21 +3631,19 @@ pub fn encode_geotiff_from_f32_npy_with_options(
     };
     let n_px = height.checked_mul(width)?;
     let body = npy.get(start..)?;
-    if planes == 0 || body.len() != planes.checked_mul(n_px)?.checked_mul(4)? {
+    if planes == 0 || n_px == 0 || body.len() != planes.checked_mul(n_px)?.checked_mul(4)? {
         return None;
     }
-    let w = if options.is_uncompressed_strip() {
-        (width as u32).clamp(1, 4096)
+    let w = u32::try_from(width).ok()?;
+    let h = u32::try_from(height).ok()?;
+    let out_bands = if return_mask && planes == 1 {
+        2
     } else {
-        (width as u32).max(1)
+        planes
     };
-    let h = if options.is_uncompressed_strip() {
-        (height as u32).clamp(1, 4096)
-    } else {
-        (height as u32).max(1)
-    };
+    u16::try_from(out_bands).ok()?;
     if return_mask && planes >= 2 {
-        let data_bytes = (planes - 1) * n_px * 4;
+        let data_bytes = (planes - 1).checked_mul(n_px)?.checked_mul(4)?;
         let raw_data = &body[..data_bytes];
         let alpha_plane: Vec<f32> = body[data_bytes..]
             .chunks_exact(4)
