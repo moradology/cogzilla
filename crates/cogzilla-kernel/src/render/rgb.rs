@@ -46,13 +46,23 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
 ) where
     F: Fn(T) -> f32,
 {
+    let min_len = r_slice.len().min(g_slice.len()).min(b_slice.len());
+    assert!(
+        stride >= 2
+            && stride <= i32::MAX as usize
+            && min_len >= 2 * stride
+            && (min_len / stride) <= i32::MAX as usize
+            && row_rgb.len() >= N * 3,
+        "bilinear_rgb_single_block_row precondition violated (stride={stride}, min_len={min_len}, row_rgb_len={})",
+        row_rgb.len()
+    );
     let bc = base_col as f32;
     let br = base_row as f32;
     let r_ptr = r_slice.as_ptr();
     let g_ptr = g_slice.as_ptr();
     let b_ptr = b_slice.as_ptr();
     let max_x = (stride as i32 - 2).max(0);
-    let max_y = ((r_slice.len().min(g_slice.len()).min(b_slice.len()) / stride) as i32 - 2).max(0);
+    let max_y = ((min_len / stride) as i32 - 2).max(0);
 
     let start_px = {
         #[cfg(any(
@@ -620,6 +630,9 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
         && std::ptr::eq(rgb0.as_ptr(), rgb2.as_ptr())
         && srcs[0].same_grid_as(&srcs[1])
         && srcs[0].same_grid_as(&srcs[2])
+        && st >= 2
+        && row_rgb.len() >= N * 3
+        && st.checked_mul(6).is_some_and(|min_bytes| rgb0.len() >= min_bytes)
     {
         let bc_f = bc as f32;
         let br_f = br as f32;
