@@ -146,3 +146,57 @@ fn single_pixel_footprint_averages_to_the_pixel_and_sums_by_overlap_area() {
     let (_, i) = sample_complex_pair_scaled(&src, 0.0, 0.0, 0.25, 0.25, ResampleMode::Average);
     assert_eq!(i.to_bits(), 0.0f32.to_bits());
 }
+
+#[test]
+fn coherence_sliding_window_resists_vertical_corner_and_signed_cancellation() {
+    let big = (1u64 << 30) as f32;
+
+    // 1) Vertical cancellation: out_w=1, out_h=2, halo=1 -> padded 3x4.
+    // Row 0 has `big`, rows 1..4 are all 1.0 -> y=1 window is all 1.0, coherence = 1.0.
+    let re_v = vec![
+        big, big, big, //
+        1.0, 1.0, 1.0, //
+        1.0, 1.0, 1.0, //
+        1.0, 1.0, 1.0,
+    ];
+    let im_v = vec![0.0f32; 12];
+    let out_v = eval_coherence_plane(&re_v, &im_v, &re_v, &im_v, 1, 2, 1);
+    assert!(
+        (out_v[1] - 1.0).abs() < 1e-4,
+        "vertical cancellation: expected ~1.0, got {}",
+        out_v[1]
+    );
+
+    // 2) Single bright corner pixel at (0, 0) in 4x4 padded (out 2x2, halo=1):
+    // pixels (1,0), (0,1), (1,1) exclude (0,0) and must all be 1.0.
+    let mut re_c = vec![1.0f32; 16];
+    re_c[0] = big;
+    let im_c = vec![0.0f32; 16];
+    let out_c = eval_coherence_plane(&re_c, &im_c, &re_c, &im_c, 2, 2, 1);
+    for (idx, &g) in out_c.iter().enumerate() {
+        assert!(
+            (g - 1.0).abs() < 1e-4,
+            "corner spike idx {idx}: expected ~1.0, got {g}"
+        );
+    }
+
+    // 3) Signed cross-product cancellation: col 0 has opposite signs in band 1 vs band 2,
+    // followed by identical unit pixels -> x=1 window must recover coherence = 1.0.
+    let re1_s = vec![
+        big, 1.0, 1.0, 1.0, //
+        big, 1.0, 1.0, 1.0, //
+        big, 1.0, 1.0, 1.0,
+    ];
+    let re2_s = vec![
+        -big, 1.0, 1.0, 1.0, //
+        -big, 1.0, 1.0, 1.0, //
+        -big, 1.0, 1.0, 1.0,
+    ];
+    let im_s = vec![0.0f32; 12];
+    let out_s = eval_coherence_plane(&re1_s, &im_s, &re2_s, &im_s, 2, 1, 1);
+    assert!(
+        (out_s[1] - 1.0).abs() < 1e-4,
+        "signed cancellation: expected ~1.0, got {}",
+        out_s[1]
+    );
+}

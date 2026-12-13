@@ -3,7 +3,6 @@
 use cogzilla_kernel::eval_coherence_plane;
 
 #[test]
-#[ignore = "tracks #2844: sliding-window complex coherence loses signal to catastrophic cancellation"]
 fn eval_coherence_plane_resists_sliding_window_cancellation_2844() {
     // out_w=2, out_h=1, halo=1 -> padded 4x3.
     // Identical bands with [2^30, 1, 1, 1] on every row:
