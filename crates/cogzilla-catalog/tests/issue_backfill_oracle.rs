@@ -40,7 +40,6 @@ fn cql2_wkt_rejects_non_finite_coordinates_2828() {
 }
 
 #[test]
-#[ignore = "tracks #2831: RFC 8142 GeoJSONSeq parser rejects multiline pretty-printed records"]
 fn geojson_seq_accepts_multiline_rfc8142_records_2831() {
     let rfc8142 = "\u{001e}{\n  \"type\": \"Point\",\n  \"coordinates\": [1.0, 2.0]\n}\n\u{001e}{\n  \"type\": \"Point\",\n  \"coordinates\": [3.0, 4.0]\n}\n";
     let features = geojson_str_to_zone_features(rfc8142, None)
