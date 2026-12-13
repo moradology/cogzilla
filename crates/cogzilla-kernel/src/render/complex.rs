@@ -336,7 +336,42 @@ pub fn sample_complex_f64_general_scaled(
     project_complex_f64(re, im, complex_mode)
 }
 
+/// Relative magnitude threshold below which a sliding-window running sum is
+/// recomputed locally to prevent catastrophic cancellation from an earlier
+/// high-magnitude element (losing at most ~20 of 53 `f64` significand bits
+/// before refreshing, well above `f32`'s 24-bit precision).
+const BOX_SUM_CANCEL_THRESHOLD: f64 = 1e-6;
+
+/// Neumaier compensated sum over a single window, returning `(sum, peak_abs)`.
+#[inline]
+fn neumaier_sum_with_peak(iter: impl Iterator<Item = f64>) -> (f64, f64) {
+    let mut sum = 0.0f64;
+    let mut comp = 0.0f64;
+    let mut peak = 0.0f64;
+    for v in iter {
+        let av = v.abs();
+        if av > peak {
+            peak = av;
+        }
+        let t = sum + v;
+        if sum.abs() >= av {
+            comp += (sum - t) + v;
+        } else {
+            comp += (v - t) + sum;
+        }
+        sum = t;
+    }
+    let total = sum + comp;
+    (total, peak.max(total.abs()))
+}
+
 /// Separable $O(1)/\text{px}$ box-sum helper over a halo-padded `(out_w + 2*halo) x (out_h + 2*halo)` plane.
+///
+/// Tracks the peak magnitude touched by each running sum and refreshes the
+/// current window via [`neumaier_sum_with_peak`] only when the running sum's
+/// magnitude drops below [`BOX_SUM_CANCEL_THRESHOLD`] of that peak, preventing
+/// catastrophic cancellation on high-dynamic-range inputs while staying $O(1)/\text{px}$
+/// on ordinary rasters.
 fn box_sum_halo(
     src: &[f64],
     out_w: usize,
@@ -350,25 +385,31 @@ fn box_sum_halo(
     for y in 0..inter_h {
         let srow = y * pw;
         let drow = y * out_w;
-        let mut acc = 0.0f64;
-        for dx in 0..win {
-            acc += src[srow + dx];
-        }
+        let (mut acc, mut peak) = neumaier_sum_with_peak(src[srow..srow + win].iter().copied());
         h_sum[drow] = acc;
         for x in 1..out_w {
-            acc += src[srow + x + win - 1] - src[srow + x - 1];
+            let enter = src[srow + x + win - 1];
+            let leave = src[srow + x - 1];
+            acc += enter - leave;
+            peak = peak.max(enter.abs()).max(leave.abs()).max(acc.abs());
+            if acc.abs() < peak * BOX_SUM_CANCEL_THRESHOLD {
+                (acc, peak) = neumaier_sum_with_peak(src[srow + x..srow + x + win].iter().copied());
+            }
             h_sum[drow + x] = acc;
         }
     }
     let mut out = vec![0.0f64; out_w * out_h];
     for x in 0..out_w {
-        let mut vs = 0.0f64;
-        for y in 0..win {
-            vs += h_sum[y * out_w + x];
-        }
+        let (mut vs, mut peak) = neumaier_sum_with_peak((0..win).map(|y| h_sum[y * out_w + x]));
         out[x] = vs;
         for y in 1..out_h {
-            vs += h_sum[(y + win - 1) * out_w + x] - h_sum[(y - 1) * out_w + x];
+            let enter = h_sum[(y + win - 1) * out_w + x];
+            let leave = h_sum[(y - 1) * out_w + x];
+            vs += enter - leave;
+            peak = peak.max(enter.abs()).max(leave.abs()).max(vs.abs());
+            if vs.abs() < peak * BOX_SUM_CANCEL_THRESHOLD {
+                (vs, peak) = neumaier_sum_with_peak((y..y + win).map(|ry| h_sum[ry * out_w + x]));
+            }
             out[y * out_w + x] = vs;
         }
     }
