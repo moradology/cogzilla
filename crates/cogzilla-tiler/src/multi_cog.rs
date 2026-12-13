@@ -203,12 +203,18 @@ impl<S: CogBlockStore> TilerContext<S> {
 
         let [bx0, _, bx1, _] = tile_bounds_3857(req.tile).to_array();
         let tile_pixel_size_m = (bx1 - bx0) / N as f64;
-        let tile_range @ (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
+        let Some(tile_range @ (tx0, tx1, ty0, ty1)) = tile_fetch_range_for_plan(
             &plan,
             req.resample,
             req.style.halo_out_px_for_pixel_size(tile_pixel_size_m),
             ifd,
-        );
+        ) else {
+            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+            return Ok((
+                empty_tile_bytes(N as u32, req.format, req.style.output_bands()),
+                RenderPath::FusedCpu,
+            ));
+        };
         let grid_w = tx1 - tx0 + 1;
         let grid_h = ty1 - ty0 + 1;
         let mut indices = Vec::with_capacity((grid_w * grid_h) as usize);

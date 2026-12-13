@@ -438,7 +438,9 @@ fn build_rpc_low_zoom_off_tile_dem_fallback_and_overview_scale() {
     let (c0, c1, r0, r1) = low_plan.src_pixel_bounds();
     assert!(c0 >= 0 && c0 <= c1 && c1 < 2048);
     assert!(r0 >= 0 && r0 <= r1 && r1 < 2048);
-    let (tx0, tx1, ty0, ty1) = low_plan.src_tile_range(256, 256, 8, 8);
+    let (tx0, tx1, ty0, ty1) = low_plan
+        .src_tile_range(256, 256, 8, 8)
+        .expect("valid tile grid yields a non-empty tile range");
     assert!(tx0 <= tx1 && tx1 < 8 && ty0 <= ty1 && ty1 < 8);
 
     // Nodata DEM falls back to RpcPlanSpec::rpc_height identically to dem = None
@@ -528,4 +530,50 @@ fn coord_plan_debug_variants_and_zero_size_adaptive_grid() {
     };
     let bounds = fill_adaptive_grid(&cfg, |_, _| (0.0, 0.0), |_, _, _, _| false, &mut [], &mut []);
     assert!(!bounds.any_in);
+}
+
+#[test]
+fn checked_src_bounds_handles_large_dimensions_and_src_tile_range_guards_zero() {
+    // Dimensions >= 2^31 must not overflow `i32` or collapse valid start-of-raster windows.
+    for huge_dim in [2_147_483_648u32, 2_147_483_649u32, u32::MAX] {
+        assert_eq!(
+            checked_src_bounds(0.0, 10.0, 0.0, 10.0, huge_dim, 256),
+            Some((0, 11, 0, 11))
+        );
+        assert_eq!(
+            checked_src_bounds(0.0, 10.0, 0.0, 10.0, 256, huge_dim),
+            Some((0, 11, 0, 11))
+        );
+        assert!(src_window_all_in_bounds(0.0, 10.0, 0.0, 10.0, huge_dim, 256));
+        assert!(src_window_all_in_bounds(0.0, 10.0, 0.0, 10.0, 256, huge_dim));
+    }
+
+    // Coordinates beyond i32::MAX cleanly return None rather than truncating.
+    assert_eq!(checked_src_bounds(0.0, 3.0e9, 0.0, 10.0, u32::MAX, 256), None);
+
+    // Zero dimensions and non-finite coordinates return None / false.
+    assert_eq!(checked_src_bounds(0.0, 10.0, 0.0, 10.0, 0, 256), None);
+    assert_eq!(checked_src_bounds(0.0, 10.0, 0.0, 10.0, 256, 0), None);
+    assert_eq!(checked_src_bounds(f32::NAN, 10.0, 0.0, 10.0, 256, 256), None);
+    assert_eq!(checked_src_bounds(0.0, f32::INFINITY, 0.0, 10.0, 256, 256), None);
+    assert!(!src_window_all_in_bounds(0.0, -2.0, 0.0, 0.0, 0, 256));
+    assert!(!src_window_all_in_bounds(f32::NAN, 10.0, 0.0, 10.0, 256, 256));
+
+    // CoordPlan::src_tile_range handles zero tile sizes, empty tile grids, and out-of-range windows.
+    let plan = CoordPlan::<2>::Separable1D {
+        u: Box::new([512.0, 600.0]),
+        v: Box::new([256.0, 300.0]),
+        src_min_col: 512,
+        src_max_col: 601,
+        src_min_row: 256,
+        src_max_row: 301,
+        all_in_bounds: true,
+    };
+    assert_eq!(plan.src_tile_range(0, 256, 8, 8), None);
+    assert_eq!(plan.src_tile_range(256, 0, 8, 8), None);
+    assert_eq!(plan.src_tile_range(256, 256, 0, 8), None);
+    assert_eq!(plan.src_tile_range(256, 256, 8, 0), None);
+    // Pixel range 512..=601 starts at tile column 2, outside a 2-tile-wide grid (0..=1).
+    assert_eq!(plan.src_tile_range(256, 256, 2, 8), None);
+    assert_eq!(plan.src_tile_range(256, 256, 4, 4), Some((2, 2, 1, 1)));
 }

@@ -701,12 +701,18 @@ impl<S: CogBlockStore> TilerContext<S> {
 
         let [bx0, _, bx1, _] = tile_bounds_3857(req.tile).to_array();
         let tile_pixel_size_m = (bx1 - bx0) / N as f64;
-        let tile_range = tile_fetch_range_for_plan(
+        let Some(tile_range) = tile_fetch_range_for_plan(
             &plan,
             req.resample,
             req.style.halo_out_px_for_pixel_size(tile_pixel_size_m),
             ifd,
-        );
+        ) else {
+            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+            return Ok((
+                crate::encode::empty_tile_for_style(N as u32, req.format, req.style),
+                ExecutionReceipt::synthesized_empty(),
+            ));
+        };
         self.dispatch_tile_style::<N>(
             TileSourceKind::Single { cog, ifd_idx, tile_range },
             &plan,
@@ -1127,7 +1133,12 @@ impl<S: CogBlockStore> TilerContext<S> {
             slab.as_mut_slice().fill(f32::NAN);
             return Ok(Some((slab, lease)));
         };
-        let tile_range = tile_fetch_range_for_plan(&plan, resample, 0, ifd);
+        let Some(tile_range) = tile_fetch_range_for_plan(&plan, resample, 0, ifd) else {
+            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+            let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(total);
+            slab.as_mut_slice().fill(f32::NAN);
+            return Ok(Some((slab, lease)));
+        };
         let fetched = self
             .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, true, false)
             .await?;

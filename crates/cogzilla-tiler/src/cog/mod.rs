@@ -209,7 +209,14 @@ pub(crate) fn tile_fetch_range_for_plan<const N: usize>(
     resample: ResampleMode,
     halo_out_px: usize,
     ifd: &cogzilla_tiff::IfdMeta,
-) -> (u32, u32, u32, u32) {
+) -> Option<(u32, u32, u32, u32)> {
+    if ifd.tile_width == 0
+        || ifd.tile_height == 0
+        || ifd.tiles_across == 0
+        || ifd.tiles_down == 0
+    {
+        return None;
+    }
     let (sx, sy) = if resample != ResampleMode::Nearest || halo_out_px > 0 {
         cogzilla_kernel::coord_plan_scale(plan)
     } else {
@@ -225,13 +232,16 @@ pub(crate) fn tile_fetch_range_for_plan<const N: usize>(
         let extra_lo_y = pad_lo_y;
         let extra_hi_y = (pad_hi_y - 1).max(0);
         let (c0, c1, r0, r1) = plan.src_pixel_bounds();
+        if c1 < 0 || r1 < 0 || c0 > c1 || r0 > r1 {
+            return None;
+        }
         let d_tx0 = (c0.saturating_sub(extra_lo_x).max(0) as u32) / ifd.tile_width;
-        let d_tx1 = ((c1.saturating_add(extra_hi_x).max(0) as u32) / ifd.tile_width)
-            .min(ifd.tiles_across.saturating_sub(1));
+        let d_tx1 = ((c1.saturating_add(extra_hi_x) as u32) / ifd.tile_width)
+            .min(ifd.tiles_across - 1);
         let d_ty0 = (r0.saturating_sub(extra_lo_y).max(0) as u32) / ifd.tile_height;
-        let d_ty1 = ((r1.saturating_add(extra_hi_y).max(0) as u32) / ifd.tile_height)
-            .min(ifd.tiles_down.saturating_sub(1));
-        (d_tx0, d_tx1, d_ty0, d_ty1)
+        let d_ty1 = ((r1.saturating_add(extra_hi_y) as u32) / ifd.tile_height)
+            .min(ifd.tiles_down - 1);
+        (d_tx0 <= d_tx1 && d_ty0 <= d_ty1).then_some((d_tx0, d_tx1, d_ty0, d_ty1))
     } else {
         plan.src_tile_range(ifd.tile_width, ifd.tile_height, ifd.tiles_across, ifd.tiles_down)
     }
