@@ -511,7 +511,7 @@ async fn in_memory_catalog_conformance() {
         backend: "InMemoryCatalog",
         expected_len: 2,
         supports_sync_query: true,
-        supports_named_assets: false,
+        supports_named_assets: true,
         inside_bbox_3857: wgs84_bbox_to_3857([-122.45, 37.70, -122.35, 37.80]),
         expected_inside_uris: &[
             "https://cdn.example/sept.tif",
@@ -848,7 +848,7 @@ async fn scene_catalog_cross_backend_in_memory_and_mosaic_agreement() {
     let mosaic = build_shared_mosaic_json_catalog(&scenes);
 
     let inmem_west =
-        verify_shared_fixture_backend(&inmem, "InMemoryCatalog", 4, true, true, false, false).await;
+        verify_shared_fixture_backend(&inmem, "InMemoryCatalog", 4, true, true, false, true).await;
     let mosaic_west =
         verify_shared_fixture_backend(&mosaic, "MosaicJsonCatalog", 2, true, false, false, false)
             .await;
@@ -1201,7 +1201,7 @@ mod geoparquet_conformance {
             open_geoparquet_from_rows("https://cdn.example/shared/scenes.parquet", &[rows]).await;
 
         let inmem_west =
-            verify_shared_fixture_backend(&inmem, "InMemoryCatalog", 4, true, true, false, false)
+            verify_shared_fixture_backend(&inmem, "InMemoryCatalog", 4, true, true, false, true)
                 .await;
         let mosaic_west = verify_shared_fixture_backend(
             &mosaic,

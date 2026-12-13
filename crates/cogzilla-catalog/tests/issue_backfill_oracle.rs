@@ -48,7 +48,6 @@ fn geojson_seq_accepts_multiline_rfc8142_records_2831() {
 }
 
 #[test]
-#[ignore = "tracks #2833: InMemoryCatalog inherits supports_named_assets() == false despite storing named assets"]
 fn in_memory_catalog_reports_named_assets_2833() {
     let fc = r#"{
         "type": "FeatureCollection",
@@ -75,7 +74,6 @@ fn in_memory_catalog_reports_named_assets_2833() {
 }
 
 #[test]
-#[ignore = "tracks #2833: MosaicJsonCatalog silently drops quadkeys whose length != quadkey_zoom"]
 fn mosaic_json_rejects_mismatched_length_quadkey_2833() {
     let mosaic = r#"{
         "mosaicjson": "0.0.3",
@@ -95,7 +93,6 @@ fn mosaic_json_rejects_mismatched_length_quadkey_2833() {
 }
 
 #[test]
-#[ignore = "tracks #2833: tile_to_quadkey panics on z > 32 due to shift overflow"]
 fn tile_to_quadkey_does_not_panic_for_z_gt_32_2833() {
     let qk = tile_to_quadkey(33, 0, 0);
     assert!(!qk.is_empty());
