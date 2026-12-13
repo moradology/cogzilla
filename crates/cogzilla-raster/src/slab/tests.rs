@@ -582,3 +582,56 @@ fn slab_pool_survives_fork_while_parent_holds_mutex() {
         "child failed or deadlocked under held slab mutex (raw status={status})"
     );
 }
+
+#[test]
+#[should_panic(expected = "validity mask length")]
+fn make_f32_mut_panics_on_short_i64_valid_mask() {
+    let mut band = BandData::I64 {
+        data: vec![1, 2, 3, 4].into_boxed_slice(),
+        nodata: None,
+        valid: Some(vec![1].into_boxed_slice()),
+    };
+    let _ = band.make_f32_mut();
+}
+
+#[test]
+#[should_panic(expected = "validity mask length")]
+fn make_f32_mut_panics_on_short_u64_valid_mask() {
+    let mut band = BandData::U64 {
+        data: vec![1, 2, 3, 4].into_boxed_slice(),
+        nodata: None,
+        valid: Some(vec![1, 1].into_boxed_slice()),
+    };
+    let _ = band.make_f32_mut();
+}
+
+#[test]
+#[should_panic(expected = "im length")]
+fn make_f32_mut_panics_on_short_complex_f32_im() {
+    let mut band = BandData::ComplexF32 {
+        re: AlignedF32Slab::filled(3, 1.0),
+        im: AlignedF32Slab::filled(1, 4.0),
+    };
+    let _ = band.make_f32_mut();
+}
+
+#[test]
+#[should_panic(expected = "im length")]
+fn make_f32_mut_panics_on_short_complex_f64_im() {
+    let mut band = BandData::ComplexF64 {
+        re: vec![1.0, 2.0, 3.0].into_boxed_slice(),
+        im: vec![4.0].into_boxed_slice(),
+    };
+    let _ = band.make_f32_mut();
+}
+
+#[test]
+#[should_panic(expected = "out of range 0..3")]
+fn make_f32_mut_panics_on_invalid_rgb_channel() {
+    let mut band = BandData::RgbU8Channel {
+        rgb: Arc::from([10u8, 20, 30, 40, 50, 60]),
+        channel: 3,
+        nodata: None,
+    };
+    let _ = band.make_f32_mut();
+}
