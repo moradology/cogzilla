@@ -654,7 +654,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cmaps"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#06e2e828fc104f42c407dc141b23c7d52015ceda"
+source = "git+ssh://git@github.com/moradology/cmaps.git?branch=main#33c1475a9c98270d0cbc6621497ca2daa44c0ff7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2447,7 +2447,7 @@ dependencies = [
 [[package]]
 name = "jxlite"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/jxlite.git?branch=main#7e02b043cfe919c49d8b41730d264ce2f7ae3f9b"
+source = "git+ssh://git@github.com/moradology/jxlite.git?branch=main#0c2831f951b4b3422f82437839217d82b0888335"
 
 [[package]]
 name = "khronos-egl"
@@ -3203,7 +3203,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "pnjet"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/pnjet.git?branch=main#a61b2c35fc95d6322077be5be5e84effadc4415c"
+source = "git+ssh://git@github.com/moradology/pnjet.git?branch=main#6e569bf29bb4976fa6a3c898ea895a6ffb209925"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3654,7 +3654,7 @@ checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
 [[package]]
 name = "rastermath"
 version = "0.1.0"
-source = "git+ssh://git@github.com/moradology/rastermath.git?branch=main#26af5b8eaffae2ec0425d6ab9a50f520a3c190cd"
+source = "git+ssh://git@github.com/moradology/rastermath.git?branch=main#fd4bbdcbdae122c2cbc73d687b7e9131adbf45c5"
 
 [[package]]
 name = "rav1e"
