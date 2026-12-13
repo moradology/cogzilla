@@ -69,6 +69,14 @@ impl PmTilesMetadata {
         let encoding = get_str("encoding").or_else(|| get_str("terrain_encoding"));
         let terrain_encoding = encoding.as_deref().and_then(TerrainEncoding::parse);
 
+        let parse_csv_f64s = |s: &str| -> Option<Vec<f64>> {
+            let nums = s
+                .split(',')
+                .map(|p| p.trim().parse::<f64>().ok())
+                .collect::<Option<Vec<f64>>>()?;
+            nums.iter().all(|x| x.is_finite()).then_some(nums)
+        };
+
         let bounds = obj.get("bounds").and_then(|v| {
             if let Some(arr) = v.as_array()
                 && arr.len() == 4
@@ -81,12 +89,8 @@ impl PmTilesMetadata {
                 ];
                 b.iter().all(|x| x.is_finite()).then_some(b)
             } else if let Some(s) = v.as_str() {
-                let nums: Vec<f64> = s
-                    .split(',')
-                    .filter_map(|p| p.trim().parse::<f64>().ok())
-                    .collect();
-                (nums.len() == 4 && nums.iter().all(|x| x.is_finite()))
-                    .then(|| [nums[0], nums[1], nums[2], nums[3]])
+                let nums = parse_csv_f64s(s)?;
+                (nums.len() == 4).then(|| [nums[0], nums[1], nums[2], nums[3]])
             } else {
                 None
             }
@@ -94,18 +98,19 @@ impl PmTilesMetadata {
 
         let center = obj.get("center").and_then(|v| {
             if let Some(arr) = v.as_array()
-                && arr.len() >= 2
+                && (2..=3).contains(&arr.len())
             {
                 let lon = arr[0].as_f64()?;
                 let lat = arr[1].as_f64()?;
-                let z = arr.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                let z = match arr.get(2) {
+                    Some(v) => v.as_f64()?,
+                    None => 0.0,
+                };
                 (lon.is_finite() && lat.is_finite() && z.is_finite()).then_some([lon, lat, z])
             } else if let Some(s) = v.as_str() {
-                let nums: Vec<f64> = s
-                    .split(',')
-                    .filter_map(|p| p.trim().parse::<f64>().ok())
-                    .collect();
-                (nums.len() >= 2 && nums.iter().all(|x| x.is_finite()))
+                let nums = parse_csv_f64s(s)?;
+                (2..=3)
+                    .contains(&nums.len())
                     .then(|| [nums[0], nums[1], nums.get(2).copied().unwrap_or(0.0)])
             } else {
                 None
