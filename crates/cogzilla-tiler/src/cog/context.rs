@@ -396,7 +396,9 @@ impl<S: CogBlockStore> TilerContext<S> {
             (ifd_idx, plan, alpha_idx)
         };
         let ifd = &cog.index.ifds[ifd_idx];
-        let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(&plan, resample, 0, ifd);
+        let Some((tx0, tx1, ty0, ty1)) = tile_fetch_range_for_plan(&plan, resample, 0, ifd) else {
+            return Ok(AlphaTileSample::OutOfBounds);
+        };
         let grid_w = tx1 - tx0 + 1;
         let grid_h = ty1 - ty0 + 1;
         let fetch_band = match ifd.planar_config {
@@ -506,7 +508,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 req_idx: usize,
             ) -> Option<(TileRange, BatchItem)> {
                 if let CoordPlan::Separable1D { u, v, .. } = &plan {
-                    let range = tile_fetch_range_for_plan(&plan, resample, 0, ifd);
+                    let range = tile_fetch_range_for_plan(&plan, resample, 0, ifd)?;
                     Some((range, BatchItem { req_idx, u: u.to_vec(), v: v.to_vec() }))
                 } else {
                     None

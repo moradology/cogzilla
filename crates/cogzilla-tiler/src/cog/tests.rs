@@ -207,7 +207,7 @@ fn tile_fetch_range_for_plan_pads_large_footprint() {
     };
     let ifd = make_aligned_ifd(TileCoord::new(8, 0, 0), Compression::None, 256, 32, 32);
     let (tx0, _tx1, ty0, _ty1) =
-        tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &ifd);
+        tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &ifd).unwrap();
     assert_eq!(tx0, 0, "footprint sx=16 at u=260 must fetch left neighbor tile 0");
     assert_eq!(ty0, 0, "footprint sy=16 at v=260 must fetch top neighbor tile 0");
 
@@ -228,9 +228,19 @@ fn tile_fetch_range_for_plan_pads_large_footprint() {
         all_in_bounds: true,
     };
     let (tpi_tx0, _, tpi_ty0, _) =
-        tile_fetch_range_for_plan(&plan2, ResampleMode::Bilinear, 16, &ifd);
+        tile_fetch_range_for_plan(&plan2, ResampleMode::Bilinear, 16, &ifd).unwrap();
     assert_eq!(tpi_tx0, 0, "TPI r=16 scale=2.0 at u=265 must fetch left neighbor tile 0");
     assert_eq!(tpi_ty0, 0, "TPI r=16 scale=2.0 at v=265 must fetch top neighbor tile 0");
+
+    // Zero tile dimensions or empty tile grid return None across both widened and default paths.
+    let mut zero_tw = ifd.clone();
+    zero_tw.tile_width = 0;
+    assert_eq!(tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &zero_tw), None);
+    assert_eq!(tile_fetch_range_for_plan(&plan, ResampleMode::Nearest, 0, &zero_tw), None);
+    let mut empty_grid = ifd.clone();
+    empty_grid.tiles_across = 0;
+    assert_eq!(tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &empty_grid), None);
+    assert_eq!(tile_fetch_range_for_plan(&plan, ResampleMode::Nearest, 0, &empty_grid), None);
 }
 
 #[cfg(feature = "expr-vm")]

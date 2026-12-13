@@ -73,13 +73,13 @@ fn wrap_rad_pi(d: f64) -> f64 {
 }
 
 #[inline]
-fn bilinear_high_tap(max_coord: f32) -> i32 {
-    (max_coord.floor() as i32).saturating_add(1)
+fn bilinear_high_tap_i64(max_coord: f32) -> i64 {
+    (max_coord.floor() as i64).saturating_add(1)
 }
 
 /// Clamp a source `u/v` extent to the raster's pixel window, padded by one pixel on the
 /// high side for bilinear taps. Returns `(min_col, max_col, min_row, max_row)`, or `None`
-/// when the clamped window is empty.
+/// when the clamped window is empty or exceeds `i32::MAX`.
 #[inline(always)]
 #[doc(hidden)]
 pub fn checked_src_bounds(
@@ -90,11 +90,28 @@ pub fn checked_src_bounds(
     ifd_w: u32,
     ifd_h: u32,
 ) -> Option<(i32, i32, i32, i32)> {
-    let c0 = (min_u.floor() as i32).max(0);
-    let c1 = bilinear_high_tap(max_u).min(ifd_w as i32 - 1);
-    let r0 = (min_v.floor() as i32).max(0);
-    let r1 = bilinear_high_tap(max_v).min(ifd_h as i32 - 1);
-    (c0 <= c1 && r0 <= r1).then_some((c0, c1, r0, r1))
+    if ifd_w == 0
+        || ifd_h == 0
+        || !min_u.is_finite()
+        || !max_u.is_finite()
+        || !min_v.is_finite()
+        || !max_v.is_finite()
+    {
+        return None;
+    }
+    let c0 = (min_u.floor() as i64).max(0);
+    let c1 = bilinear_high_tap_i64(max_u).min(i64::from(ifd_w) - 1);
+    let r0 = (min_v.floor() as i64).max(0);
+    let r1 = bilinear_high_tap_i64(max_v).min(i64::from(ifd_h) - 1);
+    if c0 > c1 || r0 > r1 {
+        return None;
+    }
+    Some((
+        i32::try_from(c0).ok()?,
+        i32::try_from(c1).ok()?,
+        i32::try_from(r0).ok()?,
+        i32::try_from(r1).ok()?,
+    ))
 }
 
 /// Whether the source `u/v` extent, including the `+1` bilinear tap, lies wholly inside the
@@ -109,10 +126,16 @@ pub fn src_window_all_in_bounds(
     ifd_w: u32,
     ifd_h: u32,
 ) -> bool {
-    min_u >= 0.0
+    ifd_w > 0
+        && ifd_h > 0
+        && min_u.is_finite()
+        && max_u.is_finite()
+        && min_v.is_finite()
+        && max_v.is_finite()
+        && min_u >= 0.0
         && min_v >= 0.0
-        && bilinear_high_tap(max_u) < ifd_w as i32
-        && bilinear_high_tap(max_v) < ifd_h as i32
+        && bilinear_high_tap_i64(max_u) < i64::from(ifd_w)
+        && bilinear_high_tap_i64(max_v) < i64::from(ifd_h)
 }
 
 /// `(min_u, max_u, min_v, max_v)` over the `u/v` a `Grid2D` plan actually samples: every
@@ -1392,7 +1415,8 @@ impl<const N: usize> CoordPlan<N> {
         cogzilla_raster::PixelWindow::new(col_start..col_end, row_start..row_end)
     }
 
-    /// Inclusive internal COG tile coordinate range `(tx_min..=tx_max, ty_min..=ty_max)`.
+    /// Inclusive internal COG tile coordinate range `(tx_min..=tx_max, ty_min..=ty_max)`,
+    /// or `None` when the tile dimensions, tile grid, or clamped pixel window are empty.
     #[inline(always)]
     pub fn src_tile_range(
         &self,
@@ -1400,13 +1424,19 @@ impl<const N: usize> CoordPlan<N> {
         tile_h: u32,
         tiles_across: u32,
         tiles_down: u32,
-    ) -> (u32, u32, u32, u32) {
+    ) -> Option<(u32, u32, u32, u32)> {
+        if tile_w == 0 || tile_h == 0 || tiles_across == 0 || tiles_down == 0 {
+            return None;
+        }
         let (c0, c1, r0, r1) = self.src_pixel_bounds();
+        if c1 < 0 || r1 < 0 || c0 > c1 || r0 > r1 {
+            return None;
+        }
         let tx0 = (c0.max(0) as u32) / tile_w;
-        let tx1 = ((c1.max(0) as u32) / tile_w).min(tiles_across.saturating_sub(1));
+        let tx1 = ((c1 as u32) / tile_w).min(tiles_across - 1);
         let ty0 = (r0.max(0) as u32) / tile_h;
-        let ty1 = ((r1.max(0) as u32) / tile_h).min(tiles_down.saturating_sub(1));
-        (tx0, tx1, ty0, ty1)
+        let ty1 = ((r1 as u32) / tile_h).min(tiles_down - 1);
+        (tx0 <= tx1 && ty0 <= ty1).then_some((tx0, tx1, ty0, ty1))
     }
 }
 
