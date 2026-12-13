@@ -1,20 +1,25 @@
-
-use bytes::Bytes;
 use crate::engine::TileEngine;
-use cogzilla_tiler::TilerError;
-use crate::http::{Resp, RespBody};
 use crate::http::array_resolve::attach_x_assets;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{plain_full_resp, plain_resp, web_mercator_buffered_3857_bbox};
+use crate::http::{Resp, RespBody};
+use bytes::Bytes;
+use cogzilla_tiler::TilerError;
 use http_body_util::Full;
 #[cfg(feature = "pgstac")]
 use hyper::Method;
+use hyper::header::{
+    ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderName, HeaderValue,
+};
 use hyper::{Response, StatusCode};
-use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderName, HeaderValue};
 #[cfg(feature = "pgstac")]
 pub(super) fn pgstac_cacheable(mut resp: Resp, method: &Method) -> Resp {
-    if *method == Method::GET && resp.status().is_success() && !resp.headers().contains_key(CACHE_CONTROL) {
-        resp.headers_mut().insert(CACHE_CONTROL, cache_control_header().clone());
+    if *method == Method::GET
+        && resp.status().is_success()
+        && !resp.headers().contains_key(CACHE_CONTROL)
+    {
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, cache_control_header().clone());
     }
     resp
 }
@@ -35,7 +40,11 @@ pub(super) fn fastapi_detail_resp(
         entry["ctx"] = ctx;
     }
     let body = serde_json::json!({ "detail": [entry] });
-    plain_resp(StatusCode::UNPROCESSABLE_ENTITY, body.to_string(), "application/json")
+    plain_resp(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        body.to_string(),
+        "application/json",
+    )
 }
 
 pub(super) fn cache_control_header() -> &'static HeaderValue {
@@ -48,10 +57,23 @@ pub(super) fn etag_matches(if_none_match: &str, etag: &str) -> bool {
         return true;
     }
     let target = etag.strip_prefix("W/").unwrap_or(etag);
-    trimmed.split(',').any(|part| {
-        let p = part.trim();
-        p.strip_prefix("W/").unwrap_or(p) == target
-    })
+    let mut in_quotes = false;
+    let mut start = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                let p = trimmed[start..idx].trim();
+                if p == "*" || p.strip_prefix("W/").unwrap_or(p) == target {
+                    return true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let p = trimmed[start..].trim();
+    p == "*" || p.strip_prefix("W/").unwrap_or(p) == target
 }
 
 pub(super) fn attach_geo_headers<B>(
@@ -79,20 +101,31 @@ pub(in crate::http) fn attach_geo_headers_formatted<B>(
         format!("{},{},{},{}", bbox[0], bbox[1], bbox[2], bbox[3])
     };
     if let Ok(hv) = HeaderValue::from_str(&bbox_str) {
-        resp.headers_mut().insert(HeaderName::from_static("content-bbox"), hv);
+        resp.headers_mut()
+            .insert(HeaderName::from_static("content-bbox"), hv);
     }
     let crs_hv = if is_crs84 {
-        Some(HeaderValue::from_static("<http://www.opengis.net/def/crs/OGC/0/CRS84>"))
+        Some(HeaderValue::from_static(
+            "<http://www.opengis.net/def/crs/OGC/0/CRS84>",
+        ))
     } else {
         match epsg {
-            Some(3857) => Some(HeaderValue::from_static("<http://www.opengis.net/def/crs/EPSG/0/3857>")),
-            Some(4326) => Some(HeaderValue::from_static("<http://www.opengis.net/def/crs/EPSG/0/4326>")),
-            Some(other) => HeaderValue::from_str(&format!("<http://www.opengis.net/def/crs/EPSG/0/{other}>")).ok(),
+            Some(3857) => Some(HeaderValue::from_static(
+                "<http://www.opengis.net/def/crs/EPSG/0/3857>",
+            )),
+            Some(4326) => Some(HeaderValue::from_static(
+                "<http://www.opengis.net/def/crs/EPSG/0/4326>",
+            )),
+            Some(other) => {
+                HeaderValue::from_str(&format!("<http://www.opengis.net/def/crs/EPSG/0/{other}>"))
+                    .ok()
+            }
             None => None,
         }
     };
     if let Some(hv) = crs_hv {
-        resp.headers_mut().insert(HeaderName::from_static("content-crs"), hv);
+        resp.headers_mut()
+            .insert(HeaderName::from_static("content-crs"), hv);
     }
 }
 
@@ -140,14 +173,21 @@ pub(super) fn attach_tile_geo_headers_opts<B>(
         return;
     }
     let eff_ts = |base: u32| {
-        scale_opt.map(|sc| sc.saturating_mul(base)).unwrap_or(if opts.has_explicit_ts { opts.tile_size } else { base })
+        scale_opt
+            .map(|sc| sc.saturating_mul(base))
+            .unwrap_or(if opts.has_explicit_ts {
+                opts.tile_size
+            } else {
+                base
+            })
     };
     if tms == "WebMercatorQuad" {
         let bbox = web_mercator_buffered_3857_bbox(z, x, y, opts.buffer, eff_ts(256));
         attach_geo_headers_formatted(resp, bbox, Some(3857), false, opts.use_python_float);
     } else if let Some(tms_def) = cogzilla_tiler::lookup_tms(tms)
         && let Some(m) = tms_def.matrix(z)
-        && let Some(bbox) = tms_def.tile_bounds(z, x, y, opts.buffer, eff_ts(m.tile_width.clamp(64, 4096)))
+        && let Some(bbox) =
+            tms_def.tile_bounds(z, x, y, opts.buffer, eff_ts(m.tile_width.clamp(64, 4096)))
     {
         attach_geo_headers_formatted(
             resp,
@@ -200,7 +240,10 @@ pub(super) fn finish_mosaic_response(
     resp
 }
 
-pub(super) fn json_full_ok(val: &impl serde::Serialize, content_type: &'static str) -> Response<Full<Bytes>> {
+pub(super) fn json_full_ok(
+    val: &impl serde::Serialize,
+    content_type: &'static str,
+) -> Response<Full<Bytes>> {
     let body = serde_json::to_vec(val).unwrap_or_default();
     let mut resp = plain_full_resp(StatusCode::OK, Bytes::from(body), content_type);
     super::html::append_vary_accept(resp.headers_mut());
@@ -212,7 +255,9 @@ pub(super) fn json_ok(val: &serde_json::Value, content_type: &'static str) -> Re
 }
 
 #[inline]
-pub(super) fn json_payload_ok(body: serde_json::Value) -> Result<(Bytes, &'static str), TilerError> {
+pub(super) fn json_payload_ok(
+    body: serde_json::Value,
+) -> Result<(Bytes, &'static str), TilerError> {
     Ok((Bytes::from(body.to_string()), "application/json"))
 }
 
@@ -242,18 +287,41 @@ pub(in crate::http) fn tagged_binary_response(
         *resp.status_mut() = StatusCode::NOT_MODIFIED;
         resp.headers_mut().insert(ETAG, etag);
         resp.headers_mut().insert(CACHE_CONTROL, cache_control);
-        resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        resp.headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
         if crate::http::router::is_compressible_content_type(content_type) {
             crate::http::router::append_vary_accept_encoding(resp.headers_mut());
         }
         return resp;
     }
     let mut resp = Response::new(Full::new(body));
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     resp.headers_mut().insert(ETAG, etag);
     resp.headers_mut().insert(CACHE_CONTROL, cache_control);
-    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp.headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     resp
+}
+
+pub(super) fn to_http_response_tagged(
+    res: Result<(Bytes, &'static str), TilerError>,
+    if_none_match: Option<&str>,
+) -> Resp {
+    match res {
+        Ok((bytes, content_type)) => {
+            let etag = crate::tile_cache::compute_tile_etag(None, &bytes);
+            tagged_binary_response(
+                bytes,
+                content_type,
+                etag,
+                cache_control_header().clone(),
+                if_none_match,
+            )
+            .map(RespBody::Full)
+        }
+        Err(e) => error_to_http_response(&e),
+    }
 }
 
 pub(super) fn to_http_response(
@@ -301,7 +369,8 @@ fn binary_or_plain_response(
         if if_none_match.is_some_and(|inm| inm.trim() == "*") {
             let mut resp = Response::new(RespBody::empty());
             *resp.status_mut() = StatusCode::NOT_MODIFIED;
-            resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            resp.headers_mut()
+                .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             if crate::http::router::is_compressible_content_type(content_type) {
                 crate::http::router::append_vary_accept_encoding(resp.headers_mut());
             }
@@ -309,12 +378,22 @@ fn binary_or_plain_response(
         }
         return plain_resp(StatusCode::OK, bytes, content_type);
     };
-    tagged_binary_response(bytes, content_type, etag_hv, cache_control_header().clone(), if_none_match)
-        .map(RespBody::Full)
+    tagged_binary_response(
+        bytes,
+        content_type,
+        etag_hv,
+        cache_control_header().clone(),
+        if_none_match,
+    )
+    .map(RespBody::Full)
 }
 
 fn json_error_full_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
-    plain_full_resp(status, Bytes::from(serde_json::json!({ "detail": msg }).to_string()), "application/json")
+    plain_full_resp(
+        status,
+        Bytes::from(serde_json::json!({ "detail": msg }).to_string()),
+        "application/json",
+    )
 }
 
 pub(super) fn json_error_resp(status: StatusCode, msg: &str) -> Resp {
@@ -384,9 +463,15 @@ pub(crate) fn classify_io_error(io_e: &cogzilla_tiler::IoError) -> HttpErrorClas
     use cogzilla_tiler::IoError;
     match io_e.root() {
         IoError::Tiff(e) => classify_tiff_error(e),
-        IoError::Fs(e) if e.kind() == std::io::ErrorKind::PermissionDenied => HttpErrorClass::Internal,
-        IoError::RangeNotSupported { .. } | IoError::ResponseTooLarge { .. } => HttpErrorClass::UpstreamFault,
-        IoError::Codec(e) if !matches!(e, CodecError::Unsupported(_)) => HttpErrorClass::UpstreamFault,
+        IoError::Fs(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            HttpErrorClass::Internal
+        }
+        IoError::RangeNotSupported { .. } | IoError::ResponseTooLarge { .. } => {
+            HttpErrorClass::UpstreamFault
+        }
+        IoError::Codec(e) if !matches!(e, CodecError::Unsupported(_)) => {
+            HttpErrorClass::UpstreamFault
+        }
         other => HttpErrorClass::from_kind(other.kind()),
     }
 }
@@ -425,7 +510,8 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
         TilerError::Empty => {
             let mut resp = Response::new(Full::new(Bytes::new()));
             *resp.status_mut() = StatusCode::NO_CONTENT;
-            resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            resp.headers_mut()
+                .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             resp
         }
         TilerError::NotFound(msg)
@@ -435,16 +521,18 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
         | TilerError::LimitExceeded(msg) => {
             json_error_full_resp(HttpErrorClass::from_kind(err.kind()).status(), msg)
         }
-        TilerError::Zonal(_) | TilerError::Catalog(_) => {
-            json_error_full_resp(HttpErrorClass::from_kind(err.kind()).status(), &err.to_string())
-        }
+        TilerError::Zonal(_) | TilerError::Catalog(_) => json_error_full_resp(
+            HttpErrorClass::from_kind(err.kind()).status(),
+            &err.to_string(),
+        ),
         TilerError::RequestTimeout(msg) => json_error_full_resp(StatusCode::REQUEST_TIMEOUT, msg),
         TilerError::Work(work_err) => {
             log_working_mem_rejection(work_err);
             match work_err {
-                cogzilla_tiler::WorkError::Cancelled => {
-                    json_error_full_resp(HttpErrorClass::ClientClosed.status(), &work_err.to_string())
-                }
+                cogzilla_tiler::WorkError::Cancelled => json_error_full_resp(
+                    HttpErrorClass::ClientClosed.status(),
+                    &work_err.to_string(),
+                ),
                 cogzilla_tiler::WorkError::TooLarge { .. } => {
                     json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, &work_err.to_string())
                 }
@@ -466,22 +554,31 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
                 key.reason, key.projected, key.geographic, key.coord_trans
             ),
         ),
-        TilerError::Proj(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
+        TilerError::Proj(e) => {
+            json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string())
+        }
         TilerError::Tms(e @ cogzilla_tiler::TmsError::UnknownTileMatrixSet(_)) => {
             json_error_full_resp(HttpErrorClass::NotFound.status(), &e.to_string())
         }
-        TilerError::Tms(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
+        TilerError::Tms(e) => {
+            json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string())
+        }
         TilerError::Zarr(e) => super::zarr::zarr_error_to_response(e),
         TilerError::Io(io_e) => {
             let class = classify_io_error(io_e);
             let status = class.status();
             match io_e.root() {
-                cogzilla_tiler::IoError::HttpStatus { status: code @ (401 | 403), url } => {
-                    json_error_full_resp(status, &format!("origin refused access (HTTP {code}) fetching {url}"))
-                }
+                cogzilla_tiler::IoError::HttpStatus {
+                    status: code @ (401 | 403),
+                    url,
+                } => json_error_full_resp(
+                    status,
+                    &format!("origin refused access (HTTP {code}) fetching {url}"),
+                ),
                 e @ cogzilla_tiler::IoError::SourceChanged { .. } => {
                     let mut r = json_error_full_resp(status, &e.to_string());
-                    r.headers_mut().insert("x-cogzilla-retry", HeaderValue::from_static("1"));
+                    r.headers_mut()
+                        .insert("x-cogzilla-retry", HeaderValue::from_static("1"));
                     r
                 }
                 e @ cogzilla_tiler::IoError::Http(req_err) => {

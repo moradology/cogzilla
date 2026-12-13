@@ -34,7 +34,6 @@ impl Drop for TempCog {
 }
 
 #[tokio::test]
-#[ignore = "tracks #2838: OGC Coverages Accept uses raw substring matching and ignores q=0 exclusions"]
 async fn coverages_accept_respects_q_zero_exclusion_2838() {
     let cog = TempCog::new("2838_accept");
     let url = cog.0.to_string_lossy();
@@ -60,7 +59,6 @@ async fn coverages_accept_respects_q_zero_exclusion_2838() {
 }
 
 #[tokio::test]
-#[ignore = "tracks #2838: OGC Coverages Accept substring match falsely treats image/apng as image/png"]
 async fn coverages_accept_does_not_match_apng_as_png_2838() {
     let cog = TempCog::new("2838_apng");
     let url = cog.0.to_string_lossy();
@@ -85,7 +83,6 @@ async fn coverages_accept_does_not_match_apng_as_png_2838() {
 }
 
 #[tokio::test]
-#[ignore = "tracks #2839: HTTP compression serves identity even when Accept-Encoding forbids identity;q=0"]
 async fn accept_encoding_forbidding_all_returns_406_2839() {
     let api = Api::new(Arc::new(TileEngine::new(8 * 1024 * 1024)));
     let req = Request::builder()
@@ -105,7 +102,6 @@ async fn accept_encoding_forbidding_all_returns_406_2839() {
 }
 
 #[tokio::test]
-#[ignore = "tracks #2839: repeated If-None-Match headers only check the first header line"]
 async fn repeated_if_none_match_headers_return_304_2839() {
     let api = Api::new(Arc::new(TileEngine::new(8 * 1024 * 1024)));
     let first = Request::builder()

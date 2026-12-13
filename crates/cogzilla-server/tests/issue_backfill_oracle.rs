@@ -3,7 +3,6 @@
 use std::process::Command;
 
 #[test]
-#[ignore = "tracks #2826: --print-config omits active HTTP ServerLimits env vars"]
 fn print_config_includes_server_limits_2826() {
     let output = Command::new(env!("CARGO_BIN_EXE_cogzilla-server"))
         .arg("--print-config")
