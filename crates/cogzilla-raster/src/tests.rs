@@ -176,6 +176,14 @@ fn dem_algorithm_and_pixel_selection_wire_codes() {
     assert_eq!(DemAlgorithm::Terrarium { nodata_height: None }.halo_pixels(), 0);
     assert_eq!(DemAlgorithm::Slope { z_factor: 1.0 }.output_channels(), 1);
     assert!(DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.uses_ground_meters());
+    assert!(DemAlgorithm::Tri { normalize: true }.uses_ground_meters());
+    assert!(!DemAlgorithm::Tri { normalize: false }.uses_ground_meters());
+    assert!(DemAlgorithm::Roughness { normalize: true }.uses_ground_meters());
+    assert!(!DemAlgorithm::Roughness { normalize: false }.uses_ground_meters());
+    assert!(DemAlgorithm::Tpi { radius: 4, radius_m: None, normalize: true }.uses_ground_meters());
+    assert!(DemAlgorithm::Tpi { radius: 1, radius_m: Some(100.0), normalize: true }.uses_ground_meters());
+    assert!(DemAlgorithm::Tpi { radius: 1, radius_m: Some(100.0), normalize: false }.uses_ground_meters());
+    assert!(!DemAlgorithm::Tpi { radius: 4, radius_m: None, normalize: false }.uses_ground_meters());
     assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.uses_ground_meters());
     assert!(!DemAlgorithm::Aspect.uses_ground_meters());
     assert_eq!(

@@ -361,18 +361,11 @@ impl BandAlgorithm {
 
     /// Whether the algorithm operates in physical ground metres rather than raw CRS units.
     pub fn uses_ground_meters(&self) -> bool {
-        self.as_kernel_dem().is_some_and(|(alg, _, _)| {
-            alg.uses_ground_meters()
-                || matches!(
-                    alg,
-                    DemAlgorithm::Tri { normalize: true }
-                        | DemAlgorithm::Roughness { normalize: true }
-                        | DemAlgorithm::Tpi { normalize: true, .. }
-                )
-        }) || matches!(
-            self,
-            Self::ShadedRelief { cast_shadows, ambient_svf, .. } if *cast_shadows || *ambient_svf > 0.0
-        )
+        self.as_kernel_dem().is_some_and(|(alg, _, _)| alg.uses_ground_meters())
+            || matches!(
+                self,
+                Self::ShadedRelief { cast_shadows, ambient_svf, .. } if *cast_shadows || *ambient_svf > 0.0
+            )
     }
 
     /// Whether the values are float32, as rio-tiler's statistics then count them.

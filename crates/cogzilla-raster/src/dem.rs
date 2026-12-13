@@ -394,6 +394,9 @@ impl DemAlgorithm {
             | Self::Svf { .. }
             | Self::Openness { .. }
             | Self::Shadows { .. }
+            | Self::Tri { normalize: true }
+            | Self::Roughness { normalize: true }
+            | Self::Tpi { normalize: true, .. }
             | Self::Tpi { radius_m: Some(_), .. } => true,
             Self::ShadedRelief {
                 cast_shadows,
