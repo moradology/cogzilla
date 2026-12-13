@@ -30,6 +30,7 @@ struct SwapOnValidatedFetchStore {
     uri: String,
     bytes_b: Bytes,
     swapped: Arc<std::sync::atomic::AtomicBool>,
+    initial_max_len: Option<u64>,
 }
 
 impl SwapOnValidatedFetchStore {
@@ -41,7 +42,13 @@ impl SwapOnValidatedFetchStore {
             uri: uri.to_string(),
             bytes_b: Bytes::from(bytes_b),
             swapped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            initial_max_len: None,
         }
+    }
+
+    fn with_initial_max_len(mut self, max_len: u64) -> Self {
+        self.initial_max_len = Some(max_len);
+        self
     }
 }
 
@@ -64,7 +71,17 @@ impl ByteStore for SwapOnValidatedFetchStore {
         if validator.is_some() && !self.swapped.swap(true, Ordering::SeqCst) {
             self.inner.insert(self.uri.clone(), self.bytes_b.clone());
         }
-        self.inner.get_range_validated(uri, offset, len, validator)
+        let req_len = if validator.is_none()
+            && offset == 0
+            && !self.swapped.load(Ordering::SeqCst)
+            && let Some(cap) = self.initial_max_len
+        {
+            len.min(cap)
+        } else {
+            len
+        };
+        self.inner
+            .get_range_validated(uri, offset, req_len, validator)
     }
     fn get_suffix(
         &self,
@@ -79,34 +96,13 @@ impl CogBlockStore for SwapOnValidatedFetchStore {}
 
 #[tokio::test]
 async fn pmtiles_open_isolates_distinct_cog_stores() {
-    let header = PmTilesHeader {
-        root_dir_offset: PMTILES_HEADER_LEN as u64,
-        root_dir_bytes: 1,
-        json_metadata_offset: 0,
-        json_metadata_bytes: 0,
-        leaf_dirs_offset: 0,
-        leaf_dirs_bytes: 0,
-        tile_data_offset: (PMTILES_HEADER_LEN + 1) as u64,
-        tile_data_bytes: 0,
-        addressed_tiles_count: 0,
-        tile_entries_count: 0,
-        tile_contents_count: 0,
-        clustered: true,
-        internal_compression: Compression::None,
-        tile_compression: Compression::None,
-        tile_type: TileType::Png,
-        min_zoom: 0,
-        max_zoom: 0,
-        min_lon_e7: -180_0000000,
-        min_lat_e7: -85_0000000,
-        max_lon_e7: 180_0000000,
-        max_lat_e7: 85_0000000,
-        center_zoom: 0,
-        center_lon_e7: 0,
-        center_lat_e7: 0,
-    };
-    let mut bytes = header.encode().to_vec();
-    bytes.push(0); // empty root directory (num_entries = 0)
+    let mut builder = cogzilla_pmtiles::PmTilesBuilder::new(TileType::Png)
+        .with_internal_compression(Compression::None)
+        .with_tile_compression(Compression::None);
+    builder
+        .add_tile(0, 0, 0, vec![0x89, 0x50, 0x4e, 0x47])
+        .unwrap();
+    let bytes = builder.build().unwrap();
 
     let tmp = std::env::temp_dir().join(format!(
         "cogzilla_pmtiles_iso_{}_{}.pmtiles",
@@ -145,7 +141,10 @@ async fn pmtiles_open_isolates_distinct_cog_stores() {
         "distinct CogStore instances must not share cached OpenedPmTiles"
     );
     assert_eq!(
-        pmtiles_shared.metrics.archives_opened.load(Ordering::Relaxed),
+        pmtiles_shared
+            .metrics
+            .archives_opened
+            .load(Ordering::Relaxed),
         2
     );
 
@@ -154,7 +153,10 @@ async fn pmtiles_open_isolates_distinct_cog_stores() {
     let pmtiles_other = PmTilesState::new();
     assert_eq!(pmtiles_other.archive_cache.len(), 0);
     assert_eq!(
-        pmtiles_other.metrics.archives_opened.load(Ordering::Relaxed),
+        pmtiles_other
+            .metrics
+            .archives_opened
+            .load(Ordering::Relaxed),
         0
     );
     let arch_other = open_pmtiles(&store_a, &pmtiles_other, &path_str)
@@ -163,11 +165,17 @@ async fn pmtiles_open_isolates_distinct_cog_stores() {
     assert!(!Arc::ptr_eq(&arch_a1, &arch_other));
     assert_eq!(pmtiles_other.archive_cache.len(), 1);
     assert_eq!(
-        pmtiles_other.metrics.archives_opened.load(Ordering::Relaxed),
+        pmtiles_other
+            .metrics
+            .archives_opened
+            .load(Ordering::Relaxed),
         1
     );
     assert_eq!(
-        pmtiles_shared.metrics.archives_opened.load(Ordering::Relaxed),
+        pmtiles_shared
+            .metrics
+            .archives_opened
+            .load(Ordering::Relaxed),
         2
     );
 
@@ -324,8 +332,7 @@ async fn local_pmtiles_fd_identity_survives_atomic_rename_race() {
             uri: &str,
             offset: u64,
             len: u64,
-        ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend
-        {
+        ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend {
             self.inner.get_range(uri, offset, len)
         }
         fn get_suffix(
@@ -416,7 +423,10 @@ async fn memory_byte_store_and_unversioned_store_detect_replacement_with_ttl_zer
     let pmtiles = PmTilesState::new();
 
     let arch_a = open_pmtiles(&store, &pmtiles, uri).await.expect("open A");
-    assert!(matches!(arch_a.freshness, PmTilesFreshness::Revalidatable { .. }));
+    assert!(matches!(
+        arch_a.freshness,
+        PmTilesFreshness::Revalidatable { .. }
+    ));
     assert_eq!(arch_a.header.max_zoom, 0);
     assert!(
         lookup_tile_byte_range(&pmtiles, &arch_a, 1, 0, 0)
@@ -448,8 +458,7 @@ async fn memory_byte_store_and_unversioned_store_detect_replacement_with_ttl_zer
             uri: &str,
             offset: u64,
             len: u64,
-        ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend
-        {
+        ) -> impl Future<Output = Result<RangeResponse, IoError>> + cogzilla_io::MaybeSend {
             let fut = self.0.get_range(uri, offset, len);
             async move {
                 let mut resp = fut.await?;
@@ -484,7 +493,10 @@ async fn memory_byte_store_and_unversioned_store_detect_replacement_with_ttl_zer
     let pmtiles_unv = PmTilesState::new();
 
     let u_a = open_pmtiles(&unv, &pmtiles_unv, uri).await.unwrap();
-    assert!(matches!(u_a.freshness, PmTilesFreshness::Unversioned { .. }));
+    assert!(matches!(
+        u_a.freshness,
+        PmTilesFreshness::Unversioned { .. }
+    ));
     assert_eq!(u_a.header.max_zoom, 0);
 
     unv_inner.insert(uri, bytes_b);
@@ -665,7 +677,9 @@ async fn point_query_source_changed_retry_recomputes_zoom_and_encoding_from_b() 
 
     let make_terrainrgb_png = |elev_m: f64| -> Vec<u8> {
         // TerrainRGB: elev = -10000 + (R*65536 + G*256 + B) * 0.1
-        let units = ((elev_m + 10_000.0) * 10.0).round().clamp(0.0, 16_777_215.0) as u32;
+        let units = ((elev_m + 10_000.0) * 10.0)
+            .round()
+            .clamp(0.0, 16_777_215.0) as u32;
         let r = ((units >> 16) & 0xFF) as u8;
         let g = ((units >> 8) & 0xFF) as u8;
         let b = (units & 0xFF) as u8;
@@ -705,7 +719,10 @@ async fn point_query_source_changed_retry_recomputes_zoom_and_encoding_from_b() 
     )
     .await
     .expect("point query should retry on SourceChanged and recompute zoom & encoding from B");
-    assert_eq!(sample.zoom, 1, "retry must recompute max_zoom from archive B");
+    assert_eq!(
+        sample.zoom, 1,
+        "retry must recompute max_zoom from archive B"
+    );
     assert!(
         (sample.elevation - 450.0).abs() < 0.25,
         "retry must decode with B's terrainrgb encoding (~450 m), got {}",
@@ -716,10 +733,12 @@ async fn point_query_source_changed_retry_recomputes_zoom_and_encoding_from_b() 
 #[tokio::test]
 async fn open_pmtiles_root_dir_source_changed_retries_in_point_query_and_preserves_b() {
     use cogzilla_kernel::OutputFormat;
-    use cogzilla_pmtiles::{PmTilesBuilder, encode_directory};
+    use cogzilla_pmtiles::PmTilesBuilder;
 
     let make_terrainrgb_png = |elev_m: f64| -> Vec<u8> {
-        let units = ((elev_m + 10_000.0) * 10.0).round().clamp(0.0, 16_777_215.0) as u32;
+        let units = ((elev_m + 10_000.0) * 10.0)
+            .round()
+            .clamp(0.0, 16_777_215.0) as u32;
         let r = ((units >> 16) & 0xFF) as u8;
         let g = ((units >> 8) & 0xFF) as u8;
         let b = (units & 0xFF) as u8;
@@ -730,54 +749,14 @@ async fn open_pmtiles_root_dir_source_changed_retries_in_point_query_and_preserv
         crate::encode_rgba_output(4, 4, &px, OutputFormat::Png, true).to_vec()
     };
 
-    // Archive A: root directory sits past SPECULATIVE_OPEN_BYTES (16 KiB) so `open_pmtiles`
-    // must issue a second validated fetch for the root directory.
-    let tile_a = make_terrainrgb_png(100.0);
-    let root_dir_a = encode_directory(
-        &[DirEntry {
-            tile_id: 0,
-            offset: 0,
-            length: tile_a.len() as u64,
-            run_length: 1,
-        }],
-        Compression::None,
-    )
-    .unwrap();
-    let meta_a = br#"{"encoding":"terrainrgb"}"#;
-    let root_dir_offset_a = SPECULATIVE_OPEN_BYTES + 4096;
-    let meta_offset_a = root_dir_offset_a + root_dir_a.len() as u64;
-    let tile_offset_a = meta_offset_a + meta_a.len() as u64;
-    let header_a = PmTilesHeader {
-        root_dir_offset: root_dir_offset_a,
-        root_dir_bytes: root_dir_a.len() as u64,
-        json_metadata_offset: meta_offset_a,
-        json_metadata_bytes: meta_a.len() as u64,
-        leaf_dirs_offset: 0,
-        leaf_dirs_bytes: 0,
-        tile_data_offset: tile_offset_a,
-        tile_data_bytes: tile_a.len() as u64,
-        addressed_tiles_count: 1,
-        tile_entries_count: 1,
-        tile_contents_count: 1,
-        clustered: true,
-        internal_compression: Compression::None,
-        tile_compression: Compression::None,
-        tile_type: TileType::Png,
-        min_zoom: 0,
-        max_zoom: 0,
-        min_lon_e7: -180_0000000,
-        min_lat_e7: -85_0000000,
-        max_lon_e7: 180_0000000,
-        max_lat_e7: 85_0000000,
-        center_zoom: 0,
-        center_lon_e7: 0,
-        center_lat_e7: 0,
-    };
-    let mut bytes_a = header_a.encode().to_vec();
-    bytes_a.resize(root_dir_offset_a as usize, 0);
-    bytes_a.extend_from_slice(&root_dir_a);
-    bytes_a.extend_from_slice(meta_a);
-    bytes_a.extend_from_slice(&tile_a);
+    // Archive A: valid archive whose initial speculative GET is capped to the 127-byte header,
+    // forcing `open_pmtiles` to issue a second validated fetch for the root directory.
+    let mut ba = PmTilesBuilder::new(TileType::Png)
+        .with_internal_compression(Compression::None)
+        .with_tile_compression(Compression::None)
+        .with_metadata(serde_json::json!({ "encoding": "terrainrgb" }));
+    ba.add_tile(0, 0, 0, make_terrainrgb_png(100.0)).unwrap();
+    let bytes_a = ba.build().unwrap();
 
     // Archive B: normal archive with 625 m elevation.
     let mut bb = PmTilesBuilder::new(TileType::Png)
@@ -787,16 +766,16 @@ async fn open_pmtiles_root_dir_source_changed_retries_in_point_query_and_preserv
     bb.add_tile(0, 0, 0, make_terrainrgb_png(625.0)).unwrap();
     let bytes_b = bb.build().unwrap();
     let uri = "mem://terrain/root-dir-swap.pmtiles";
-    let store = SwapOnValidatedFetchStore::new(uri, bytes_a, bytes_b);
+    let store = SwapOnValidatedFetchStore::new(uri, bytes_a, bytes_b)
+        .with_initial_max_len(PMTILES_HEADER_LEN as u64);
     let pmtiles = PmTilesState::new();
 
     // Point query must catch SourceChanged raised inside open_pmtiles (root dir fetch),
     // retry once, and succeed with archive B.
-    let sample = sample_pmtiles_point_elevation(
-        &store, &pmtiles, uri, 0.0, 0.0, 0.0, 0.0, None, None, None,
-    )
-    .await
-    .expect("point query should retry SourceChanged from open_pmtiles root dir fetch");
+    let sample =
+        sample_pmtiles_point_elevation(&store, &pmtiles, uri, 0.0, 0.0, 0.0, 0.0, None, None, None)
+            .await
+            .expect("point query should retry SourceChanged from open_pmtiles root dir fetch");
     assert!(
         (sample.elevation - 625.0).abs() < 0.25,
         "expected ~625 m from archive B, got {}",
@@ -997,7 +976,8 @@ async fn sample_pmtiles_point_rgb_rgba_terrain_and_mvt() {
     // 3. MVT vector archive -> BadRequest.
     let mut mvt_builder = PmTilesBuilder::new(TileType::Mvt)
         .with_internal_compression(Compression::None)
-        .with_tile_compression(Compression::None);
+        .with_tile_compression(Compression::None)
+        .with_metadata(serde_json::json!({"vector_layers": [{"id": "test", "fields": {}}]}));
     mvt_builder.add_tile(0, 0, 0, vec![0x1a, 0x00]).unwrap();
     let mvt_uri = "mem://pmtiles/vec.pmtiles";
     store.insert(mvt_uri, mvt_builder.build().unwrap());

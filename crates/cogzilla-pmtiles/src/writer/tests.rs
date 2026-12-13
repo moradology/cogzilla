@@ -28,11 +28,16 @@ fn build_rejects_empty_archive_duplicate_tiles_and_invalid_coords() {
 
 #[test]
 fn build_rejects_empty_stored_payload() {
-    let mut b = PmTilesBuilder::new(TileType::Mvt).with_tile_compression(Compression::None);
+    let mvt_meta = serde_json::json!({"vector_layers": [{"id": "test", "fields": {}}]});
+    let mut b = PmTilesBuilder::new(TileType::Mvt)
+        .with_tile_compression(Compression::None)
+        .with_metadata(mvt_meta.clone());
     b.add_tile(0, 0, 0, vec![]).unwrap();
     assert!(matches!(b.build(), Err(PmTilesError::InvalidDirectory(_))));
 
-    let mut b = PmTilesBuilder::new(TileType::Mvt).with_tile_compression(Compression::Gzip);
+    let mut b = PmTilesBuilder::new(TileType::Mvt)
+        .with_tile_compression(Compression::Gzip)
+        .with_metadata(mvt_meta);
     b.add_tile(0, 0, 0, vec![]).unwrap();
     let hdr = PmTilesHeader::parse(&b.build().unwrap()).unwrap();
     assert!(hdr.tile_data_bytes > 0);
@@ -58,9 +63,15 @@ fn polar_tile_bounds_round_outwards_and_center_rounds_to_nearest_e7() {
     let mut b = PmTilesBuilder::new(TileType::Png);
     b.add_tile(30, 0, 0, vec![1]).unwrap();
     let hdr = PmTilesHeader::parse(&b.build().unwrap()).unwrap();
-    assert_eq!((hdr.min_lon_e7, hdr.max_lon_e7), (-1_800_000_000, -1_799_999_996));
+    assert_eq!(
+        (hdr.min_lon_e7, hdr.max_lon_e7),
+        (-1_800_000_000, -1_799_999_996)
+    );
     assert_eq!((hdr.min_lat_e7, hdr.max_lat_e7), (850_511_287, 850_511_288));
-    assert_eq!((hdr.center_lon_e7, hdr.center_lat_e7), (-1_799_999_998, 850_511_288));
+    assert_eq!(
+        (hdr.center_lon_e7, hdr.center_lat_e7),
+        (-1_799_999_998, 850_511_288)
+    );
 }
 
 #[test]
@@ -131,7 +142,11 @@ fn unsorted_insertion_sorts_by_hilbert_and_populates_header_and_metadata() {
     let mut b = PmTilesBuilder::new(TileType::Mvt)
         .with_internal_compression(Compression::Gzip)
         .with_tile_compression(Compression::Gzip)
-        .with_metadata(serde_json::json!({"name": "multi-zoom", "format": "pbf"}));
+        .with_metadata(serde_json::json!({
+            "name": "multi-zoom",
+            "format": "pbf",
+            "vector_layers": [{"id": "roads", "fields": {}}]
+        }));
 
     let tiles = [
         (4u8, 10u32, 6u32, b"tile-4-10-6".to_vec()),
@@ -177,7 +192,8 @@ fn small_max_root_bytes_clamps_and_splits_into_valid_leaf_directories() {
         .with_max_root_bytes(0); // clamps to 16
 
     for i in 0..32u32 {
-        b.add_tile(5, i, i % 8, vec![i as u8, (i * 3) as u8]).unwrap();
+        b.add_tile(5, i, i % 8, vec![i as u8, (i * 3) as u8])
+            .unwrap();
     }
     let archive = b.build().unwrap();
     let hdr = PmTilesHeader::parse(&archive).unwrap();
@@ -191,7 +207,10 @@ fn small_max_root_bytes_clamps_and_splits_into_valid_leaf_directories() {
             .unwrap()
             .expect("tile in leaf directory");
         let stored = &archive[desc.range().start as usize..desc.range().end as usize];
-        assert_eq!(desc.decode_payload(stored, 64).unwrap(), vec![i as u8, (i * 3) as u8]);
+        assert_eq!(
+            desc.decode_payload(stored, 64).unwrap(),
+            vec![i as u8, (i * 3) as u8]
+        );
     }
 }
 
@@ -213,20 +232,36 @@ fn stream_writer_rejects_out_of_order_and_empty_archives() {
     w.add_tile(5, b"a").unwrap();
     w.add_tile(6, b"a").unwrap(); // extends the run 5..=6
     for bad in [6, 5, 0] {
-        assert!(matches!(w.add_tile(bad, b"b"), Err(PmTilesError::InvalidTileCoord(_))));
+        assert!(matches!(
+            w.add_tile(bad, b"b"),
+            Err(PmTilesError::InvalidTileCoord(_))
+        ));
     }
     w.add_tile(7, b"b").unwrap();
     assert_eq!(w.addressed_tiles(), 3);
 
-    let empty = PmTilesStreamWriter::new(Vec::new(), std::io::Cursor::new(Vec::new()), TileType::Png);
-    assert!(matches!(empty.finish(), Err(PmTilesError::InvalidHeader(_))));
+    let empty =
+        PmTilesStreamWriter::new(Vec::new(), std::io::Cursor::new(Vec::new()), TileType::Png);
+    assert!(matches!(
+        empty.finish(),
+        Err(PmTilesError::InvalidHeader(_))
+    ));
 }
 
 #[test]
 fn stream_writer_matches_builder_byte_for_byte_with_dedup_and_leaf_dirs() {
     // Every 3rd tile repeats one payload so dedup and run merging both trigger.
     let tiles: Vec<(u64, Vec<u8>)> = (0..zoom_base_tile_id_for(6))
-        .map(|id| (id, if id % 3 == 0 { b"same".to_vec() } else { id.to_le_bytes().to_vec() }))
+        .map(|id| {
+            (
+                id,
+                if id % 3 == 0 {
+                    b"same".to_vec()
+                } else {
+                    id.to_le_bytes().to_vec()
+                },
+            )
+        })
         .collect();
     for max_root in [14_336, 64] {
         let mut b = PmTilesBuilder::new(TileType::Png)
@@ -242,14 +277,22 @@ fn stream_writer_matches_builder_byte_for_byte_with_dedup_and_leaf_dirs() {
         assert_eq!(PmTilesHeader::parse(&archive).unwrap(), hdr);
         assert_eq!(hdr.leaf_dirs_bytes > 0, max_root == 64);
         assert_eq!(hdr.addressed_tiles_count, tiles.len() as u64);
-        assert_eq!(hdr.tile_contents_count, tiles.len() as u64 - tiles.len().div_ceil(3) as u64 + 1);
+        assert_eq!(
+            hdr.tile_contents_count,
+            tiles.len() as u64 - tiles.len().div_ceil(3) as u64 + 1
+        );
         for (id, data) in &tiles {
             let (z, x, y) = crate::hilbert::tile_id_to_zxy(*id).unwrap();
             let t = hdr
-                .find_tile(TileCoord::new(z, x, y), |r| Ok(&archive[r.start as usize..r.end as usize]))
+                .find_tile(TileCoord::new(z, x, y), |r| {
+                    Ok(&archive[r.start as usize..r.end as usize])
+                })
                 .unwrap()
                 .unwrap();
-            assert_eq!(&archive[t.range().start as usize..t.range().end as usize], data);
+            assert_eq!(
+                &archive[t.range().start as usize..t.range().end as usize],
+                data
+            );
         }
     }
 }
@@ -263,7 +306,10 @@ fn stream_writer_freezes_tile_compression_after_first_tile() {
     let w = PmTilesStreamWriter::new(Vec::new(), std::io::Cursor::new(Vec::new()), TileType::Png);
     let mut w = w.with_tile_compression(Compression::Gzip).unwrap();
     w.add_tile(0, b"a").unwrap();
-    assert!(matches!(w.with_tile_compression(Compression::None), Err(PmTilesError::InvalidHeader(_))));
+    assert!(matches!(
+        w.with_tile_compression(Compression::None),
+        Err(PmTilesError::InvalidHeader(_))
+    ));
 }
 
 /// Spill that fails its `fail_at`-th write.
@@ -300,7 +346,11 @@ impl std::io::Seek for FlakySpill {
 
 #[test]
 fn stream_writer_is_poisoned_by_a_spill_write_error() {
-    let spill = FlakySpill { inner: std::io::Cursor::new(Vec::new()), writes: 0, fail_at: 2 };
+    let spill = FlakySpill {
+        inner: std::io::Cursor::new(Vec::new()),
+        writes: 0,
+        fail_at: 2,
+    };
     let mut w = PmTilesStreamWriter::new(Vec::new(), spill, TileType::Png);
     w.add_tile(0, b"a").unwrap();
     assert!(matches!(w.add_tile(1, b"b"), Err(PmTilesError::Io(_))));
@@ -310,7 +360,8 @@ fn stream_writer_is_poisoned_by_a_spill_write_error() {
 
 #[test]
 fn stream_writer_dedup_verifies_bytes_on_hash_hit() {
-    let mut w = PmTilesStreamWriter::new(Vec::new(), std::io::Cursor::new(Vec::new()), TileType::Png);
+    let mut w =
+        PmTilesStreamWriter::new(Vec::new(), std::io::Cursor::new(Vec::new()), TileType::Png);
     w.add_tile(0, b"aaaa").unwrap();
     // Forge a colliding key for different bytes of the same length: must not alias.
     let forged = (content_hash(b"bbbb"), 4);
@@ -322,10 +373,52 @@ fn stream_writer_dedup_verifies_bytes_on_hash_hit() {
     let read = |id: u64| {
         let (z, x, y) = crate::hilbert::tile_id_to_zxy(id).unwrap();
         let t = hdr
-            .find_tile(TileCoord::new(z, x, y), |r| Ok(&archive[r.start as usize..r.end as usize]))
+            .find_tile(TileCoord::new(z, x, y), |r| {
+                Ok(&archive[r.start as usize..r.end as usize])
+            })
             .unwrap()
             .unwrap();
         archive[t.range().start as usize..t.range().end as usize].to_vec()
     };
-    assert_eq!((read(0), read(1), read(2)), (b"aaaa".to_vec(), b"bbbb".to_vec(), b"aaaa".to_vec()));
+    assert_eq!(
+        (read(0), read(1), read(2)),
+        (b"aaaa".to_vec(), b"bbbb".to_vec(), b"aaaa".to_vec())
+    );
+}
+
+#[test]
+fn writers_reject_non_object_metadata_and_invalid_mvt_vector_layers() {
+    for bad_meta in [
+        serde_json::json!([1, 2, 3]),
+        serde_json::json!("not-an-object"),
+        serde_json::json!(42),
+        serde_json::json!(null),
+    ] {
+        let mut b = PmTilesBuilder::new(TileType::Png).with_metadata(bad_meta.clone());
+        b.add_tile(0, 0, 0, vec![1]).unwrap();
+        assert!(matches!(b.build(), Err(PmTilesError::InvalidMetadata(_))));
+
+        let mut w =
+            PmTilesStreamWriter::new(Vec::new(), std::io::Cursor::new(Vec::new()), TileType::Png)
+                .with_metadata(bad_meta);
+        w.add_tile(0, b"a").unwrap();
+        assert!(matches!(w.finish(), Err(PmTilesError::InvalidMetadata(_))));
+    }
+
+    for bad_mvt_meta in [
+        serde_json::json!({}),
+        serde_json::json!({"vector_layers": null}),
+        serde_json::json!({"vector_layers": "roads"}),
+        serde_json::json!({"vector_layers": {}}),
+    ] {
+        let mut b = PmTilesBuilder::new(TileType::Mvt).with_metadata(bad_mvt_meta.clone());
+        b.add_tile(0, 0, 0, vec![0x1a, 0x00]).unwrap();
+        assert!(matches!(b.build(), Err(PmTilesError::InvalidMetadata(_))));
+
+        let mut w =
+            PmTilesStreamWriter::new(Vec::new(), std::io::Cursor::new(Vec::new()), TileType::Mvt)
+                .with_metadata(bad_mvt_meta);
+        w.add_tile(0, &[0x1a, 0x00]).unwrap();
+        assert!(matches!(w.finish(), Err(PmTilesError::InvalidMetadata(_))));
+    }
 }

@@ -244,6 +244,30 @@ fn read_i32_le(buf: &[u8], off: usize) -> i32 {
     i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
+/// Validate that the root directory span is non-empty, does not overlap the 127-byte header,
+/// does not overflow `u64`, and fits within the 16 KiB initial speculative read window.
+pub(crate) fn check_root_dir_span(offset: u64, bytes: u64) -> Result<(), PmTilesError> {
+    if bytes == 0 {
+        return Err(PmTilesError::InvalidHeader(
+            "root_dir_bytes must be > 0".into(),
+        ));
+    }
+    if offset < PMTILES_HEADER_LEN as u64 {
+        return Err(PmTilesError::InvalidHeader(format!(
+            "root_dir offset {offset} overlaps 127-byte PMTiles header"
+        )));
+    }
+    let end = offset.checked_add(bytes).ok_or_else(|| {
+        PmTilesError::InvalidHeader(format!("root_dir span ({offset} + {bytes}) overflows u64"))
+    })?;
+    if end > SPECULATIVE_OPEN_BYTES {
+        return Err(PmTilesError::InvalidHeader(format!(
+            "root directory ({offset}..{end}) exceeds {SPECULATIVE_OPEN_BYTES}-byte initial read window"
+        )));
+    }
+    Ok(())
+}
+
 impl PmTilesHeader {
     /// Parse and validate a PMTiles v3 127-byte header from the leading bytes of an archive.
     pub fn parse(buf: &[u8]) -> Result<Self, PmTilesError> {
@@ -284,16 +308,10 @@ impl PmTilesHeader {
             }
             Ok(())
         };
-        check_span("root_dir", root_dir_offset, root_dir_bytes)?;
+        check_root_dir_span(root_dir_offset, root_dir_bytes)?;
         check_span("json_metadata", json_metadata_offset, json_metadata_bytes)?;
         check_span("leaf_dirs", leaf_dirs_offset, leaf_dirs_bytes)?;
         check_span("tile_data", tile_data_offset, tile_data_bytes)?;
-
-        if root_dir_bytes == 0 {
-            return Err(PmTilesError::InvalidHeader(
-                "root_dir_bytes must be > 0".into(),
-            ));
-        }
 
         let min_zoom = buf[100];
         let max_zoom = buf[101];
@@ -397,7 +415,11 @@ impl PmTilesHeader {
             ]
         } else {
             let b = self.wgs84_bounds();
-            [0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3]), self.min_zoom as f64]
+            [
+                0.5 * (b[0] + b[2]),
+                0.5 * (b[1] + b[3]),
+                self.min_zoom as f64,
+            ]
         }
     }
 
@@ -450,7 +472,12 @@ pub fn xyz_wgs84_bounds(z: u8, x: u32, y: u32) -> [f64; 4] {
     let n = 2.0_f64.powi(i32::from(z));
     // Evaluate each shared grid edge from its integer index, including the equator and dateline.
     let lon = |col: f64| 360.0 * (col / n) - 180.0;
-    let lat = |row: f64| ((1.0 - 2.0 * row / n) * std::f64::consts::PI).sinh().atan().to_degrees();
+    let lat = |row: f64| {
+        ((1.0 - 2.0 * row / n) * std::f64::consts::PI)
+            .sinh()
+            .atan()
+            .to_degrees()
+    };
     let (x, y) = (f64::from(x), f64::from(y));
     [lon(x), lat(y + 1.0), lon(x + 1.0), lat(y)]
 }
