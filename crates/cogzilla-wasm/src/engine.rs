@@ -1583,14 +1583,28 @@ impl WasmEngine {
         var_opt: Option<&str>,
         open_opts: &ZarrOpenOpts,
     ) -> Result<Arc<ZarrReader<WasmByteStore>>, WasmError> {
+        let (group_opt, leaf_var) = match var_opt {
+            Some(v) => {
+                if v.split('/').any(|seg| seg.is_empty()) {
+                    return Err(WasmError::bad_request(format!(
+                        "invalid Zarr variable path '{v}'"
+                    )));
+                }
+                match v.rsplit_once('/') {
+                    Some((grp, var)) => (Some(grp), Some(var)),
+                    None => (None, Some(v)),
+                }
+            }
+            None => (None, None),
+        };
         ZarrReader::open(
             store,
             caches,
             cogzilla_tiler::GpuSlot::none(),
             Some(Arc::clone(&self.ctx.stats)),
             base_url,
-            var_opt,
-            None,
+            leaf_var,
+            group_opt,
             open_opts,
         )
         .await
@@ -1764,12 +1778,18 @@ impl WasmEngine {
                     },
                 )
                 .await?;
-            let group = base_reader.hierarchy.group(None).map_err(|e| {
-                WasmError::new(
-                    WasmError::classify_zarr(&e),
-                    format!("failed to open Zarr root group: {e}"),
-                )
-            })?;
+            let group = base_reader
+                .hierarchy
+                .group(base_reader.asset.group_path.as_deref())
+                .map_err(|e| {
+                    WasmError::new(
+                        WasmError::classify_zarr(&e),
+                        format!(
+                            "failed to open Zarr group '{}': {e}",
+                            base_reader.asset.group_path.as_deref().unwrap_or("/")
+                        ),
+                    )
+                })?;
             for (dim, is_latest) in parsed_sel
                 .latest_dims
                 .iter()
@@ -1958,13 +1978,19 @@ impl WasmEngine {
         }
 
         let info = reader.info();
+        let variable = match reader.asset.group_path.as_deref().filter(|g| !g.is_empty()) {
+            Some(grp) if !reader.asset.variable.is_empty() => {
+                format!("{grp}/{}", reader.asset.variable)
+            }
+            _ => reader.asset.variable.clone(),
+        };
         let meta = ZarrMetadata {
             bounds: info.bounds_wgs84,
             minzoom: info.minzoom,
             maxzoom: info.maxzoom,
             width: info.width,
             height: info.height,
-            variable: reader.asset.variable.clone(),
+            variable,
             dtype: reader.asset.meta.dtype_label(),
             time_steps,
             selected_time_idx,

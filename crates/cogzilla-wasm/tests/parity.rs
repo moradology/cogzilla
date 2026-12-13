@@ -560,6 +560,121 @@ async fn zarr_v3_open_shorthands_and_render_parity() {
     assert_eq!(engine.cache_stats().tiles_rendered, 1);
 }
 
+#[cfg(feature = "zarr")]
+#[tokio::test]
+async fn zarr_v3_subgroup_shorthands_resolve_in_asset_group_path() {
+    let store = WasmByteStore::new();
+    let base = "https://example.test/subgroup.zarr";
+    let (lat_json, lon_json) = zarr_v3_lat_lon_jsons();
+    let var_json = zarr_v3_array_json(
+        "[2,4,4]",
+        "[1,4,4]",
+        r#"["init_time","latitude","longitude"]"#,
+        r#""data_type":"float32","fill_value":"NaN","codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}"#,
+    );
+    let time_json = zarr_v3_array_json(
+        "[2]",
+        "[2]",
+        r#"["init_time"]"#,
+        r#""data_type":"int64","fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{"units":"seconds since 1970-01-01T00:00:00Z"}"#,
+    );
+    let subgroup_json = r#"{"zarr_format":3,"node_type":"group","attributes":{}}"#;
+    let root_json = format!(
+        r#"{{"zarr_format":3,"node_type":"group","attributes":{{}},"consolidated_metadata":{{"kind":"inline","must_understand":false,"metadata":{{"subgroup":{subgroup_json},"subgroup/temperature_2m":{var_json},"subgroup/latitude":{lat_json},"subgroup/longitude":{lon_json},"subgroup/init_time":{time_json}}}}}}}"#
+    );
+    store.insert_remote(format!("{base}/zarr.json"), Bytes::from(root_json));
+    let lats: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let lons: Vec<u8> = [-120.0_f64, -40.0, 40.0, 120.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let times: Vec<u8> = [1_700_000_000_i64, 1_700_021_600_i64]
+        .into_iter()
+        .flat_map(i64::to_le_bytes)
+        .collect();
+    let chunk0: Vec<u8> = (0..16)
+        .map(|i| 5.0_f32 + i as f32)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let chunk1: Vec<u8> = (0..16)
+        .map(|i| 20.0_f32 + i as f32)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    store.insert_remote(format!("{base}/subgroup/latitude/c/0"), Bytes::from(lats));
+    store.insert_remote(format!("{base}/subgroup/longitude/c/0"), Bytes::from(lons));
+    store.insert_remote(format!("{base}/subgroup/init_time/c/0"), Bytes::from(times));
+    store.insert_remote(
+        format!("{base}/subgroup/temperature_2m/c/0/0/0"),
+        Bytes::from(chunk0),
+    );
+    store.insert_remote(
+        format!("{base}/subgroup/temperature_2m/c/1/0/0"),
+        Bytes::from(chunk1),
+    );
+
+    let engine = WasmEngine::new(store);
+    let meta_latest = engine
+        .open_zarr(base, "subgroup/temperature_2m", &["init_time=latest".into()])
+        .await
+        .unwrap();
+    assert_eq!(meta_latest.variable, "subgroup/temperature_2m");
+    assert_eq!(meta_latest.selected_time_idx, 1);
+    assert_eq!(meta_latest.time_steps, 2);
+    assert_eq!(meta_latest.selection["init_time"].index, 1);
+    assert_eq!(
+        meta_latest.selection["init_time"].label,
+        "2023-11-15T04:13:20"
+    );
+
+    let meta_first = engine
+        .open_zarr(base, "subgroup/temperature_2m", &["init_time=first".into()])
+        .await
+        .unwrap();
+    assert_eq!(meta_first.variable, "subgroup/temperature_2m");
+    assert_eq!(meta_first.selected_time_idx, 0);
+    assert_eq!(meta_first.selection["init_time"].index, 0);
+    assert_eq!(
+        meta_first.selection["init_time"].label,
+        "2023-11-14T22:13:20"
+    );
+
+    let render = |sel: &str| ZarrRenderOptions {
+        variable: meta_latest.variable.clone(),
+        sel: vec![sel.into()],
+        colormap_name: Some("rdylbu_r".into()),
+        rescale: Some([-25.0, 40.0]),
+        reproject: Some("bilinear".into()),
+        tms: None,
+        ..Default::default()
+    };
+    let png_latest = engine
+        .render_zarr_tile(base, 0, 0, 0, &render("init_time=latest"))
+        .await
+        .unwrap();
+    let png_explicit = engine
+        .render_zarr_tile(base, 0, 0, 0, &render("init_time=nearest::2023-11-15T04:13:20Z"))
+        .await
+        .unwrap();
+    let png_first = engine
+        .render_zarr_tile(base, 0, 0, 0, &render("init_time=first"))
+        .await
+        .unwrap();
+    assert_eq!(png_latest, png_explicit);
+    assert_ne!(png_latest, png_first);
+
+    // Malformed variable paths with empty segments must be rejected.
+    for bad_var in ["/", "/temperature_2m", "subgroup/", "subgroup//temperature_2m"] {
+        let err = engine
+            .open_zarr(base, bad_var, &["init_time=latest".into()])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, WasmError::BAD_REQUEST, "for '{bad_var}': {err:?}");
+    }
+}
+
 #[tokio::test]
 async fn validation_rejects_unknown_keys_and_enums_and_supports_aliases_and_clear_caches() {
     // 1. Unknown option keys are rejected rather than silently ignored (#971).
