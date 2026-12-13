@@ -130,7 +130,9 @@ impl BakeArgs {
 }
 
 async fn run_bake(args: BakeArgs) {
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     let req = args.into_request(cores);
     let engine = cogzilla_server::TileEngine::boot(Config::global().engine_boot_config());
     match bake_cog_pmtiles(&engine, &req).await {
@@ -204,10 +206,8 @@ fn format_print_config(
     for (var, val, source) in library_entries {
         let _ = writeln!(out, "{var}={val} ({source})");
     }
-    let mut stderr_warnings: Vec<String> = warnings
-        .iter()
-        .map(|w| format!("warning: {w}"))
-        .collect();
+    let mut stderr_warnings: Vec<String> =
+        warnings.iter().map(|w| format!("warning: {w}")).collect();
     if let Some(noop) = cfg.disk_cache_noop_warning() {
         stderr_warnings.push(format!("warning: {noop}"));
     }
@@ -261,9 +261,10 @@ async fn async_main() {
     if args.print_config {
         let (env_cfg, warnings) = Config::from_env();
         let effective_cfg = env_cfg.with_cli_overrides(&overrides);
-        let library_entries = cogzilla_server::config::library_entries_with_sources();
+        let mut extra_entries = cogzilla_server::config::library_entries_with_sources();
+        extra_entries.extend(cogzilla_server::http_server::ServerLimits::entries_with_sources());
         let (stdout, stderr_warnings) =
-            format_print_config(&effective_cfg, &warnings, &library_entries);
+            format_print_config(&effective_cfg, &warnings, &extra_entries);
         print!("{stdout}");
         for w in &stderr_warnings {
             eprintln!("{w}");
@@ -322,7 +323,11 @@ async fn async_main() {
         };
         match engine.register_local_scene(name, &paths) {
             Ok(cogs) => {
-                tracing::info!(scene = name, assets = cogs.len(), "registered multi-COG scene");
+                tracing::info!(
+                    scene = name,
+                    assets = cogs.len(),
+                    "registered multi-COG scene"
+                );
             }
             Err(e) => {
                 eprintln!("Failed to open scene '{name}': {e}");

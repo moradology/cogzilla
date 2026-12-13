@@ -2,9 +2,9 @@ use super::*;
 use clap::error::ErrorKind;
 use cogzilla_server::config::{
     CACHE_MB_ENV, DEFAULT_CACHE_MB, DEFAULT_DISABLE_HTML_UI, DEFAULT_DISK_CACHE_MB,
-    DEFAULT_TILE_CACHE_MB, DEFAULT_TRUST_PROXY_HEADERS, DISABLE_HTML_UI_ENV,
-    DISK_CACHE_DIR_ENV, DISK_CACHE_MB_ENV, MOSAIC_ENV, PUBLIC_URL_ENV, TILE_CACHE_MB_ENV,
-    TRUST_PROXY_HEADERS_ENV, normalize_public_url,
+    DEFAULT_TILE_CACHE_MB, DEFAULT_TRUST_PROXY_HEADERS, DISABLE_HTML_UI_ENV, DISK_CACHE_DIR_ENV,
+    DISK_CACHE_MB_ENV, MOSAIC_ENV, PUBLIC_URL_ENV, TILE_CACHE_MB_ENV, TRUST_PROXY_HEADERS_ENV,
+    normalize_public_url,
 };
 
 #[test]
@@ -80,11 +80,15 @@ fn print_config_reflects_cli_overrides_and_sources() {
         "COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST" => Some("512".into()),
         "COGZILLA_RANGE_GAP_KB" => Some("64".into()),
         "COGZILLA_GPU_POLICY" => Some("never".into()),
+        "COGZILLA_MAX_CONNECTIONS" => Some("2048".into()),
         _ => None,
     };
     let (env_cfg, warnings) = Config::from_lookup(&lookup);
-    let library_entries =
+    let mut library_entries =
         cogzilla_server::config::library_entries_with_sources_from_lookup(&lookup);
+    library_entries.extend(
+        cogzilla_server::http_server::ServerLimits::entries_with_sources_from_lookup(&lookup),
+    );
     let args = Args::try_parse_from([
         "cogzilla-server",
         "--print-config",
@@ -96,12 +100,20 @@ fn print_config_reflects_cli_overrides_and_sources() {
     .unwrap();
     assert!(args.print_config);
     let effective = env_cfg.with_cli_overrides(&args.cli_overrides());
-    let (stdout, stderr_warnings) =
-        format_print_config(&effective, &warnings, &library_entries);
+    let (stdout, stderr_warnings) = format_print_config(&effective, &warnings, &library_entries);
 
-    assert!(stdout.contains("COGZILLA_CACHE_MB=768 (flag)\n"), "{stdout}");
-    assert!(stdout.contains("COGZILLA_TILE_CACHE_MB=32 (env)\n"), "{stdout}");
-    assert!(stdout.contains("COGZILLA_DISK_CACHE_MB=0 (default)\n"), "{stdout}");
+    assert!(
+        stdout.contains("COGZILLA_CACHE_MB=768 (flag)\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("COGZILLA_TILE_CACHE_MB=32 (env)\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("COGZILLA_DISK_CACHE_MB=0 (default)\n"),
+        "{stdout}"
+    );
     assert!(
         stdout.contains("COGZILLA_DISK_CACHE_DIR=/tmp/cogzilla-cache (flag)\n"),
         "{stdout}"
@@ -116,6 +128,14 @@ fn print_config_reflects_cli_overrides_and_sources() {
     );
     assert!(
         stdout.contains("COGZILLA_RANGE_GAP_KB=64 (env)\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("COGZILLA_MAX_CONNECTIONS=2048 (env)\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("COGZILLA_RESPONSE_WRITE_TIMEOUT_SECS=30 (default)\n"),
         "{stdout}"
     );
     #[cfg(feature = "gpu")]
@@ -163,7 +183,12 @@ fn bind_flag_parses_ipv4_ipv6_and_rejects_invalid() {
     let v6 = Args::try_parse_from(["cogzilla-server", "--bind", "[::1]:8443"]).unwrap();
     assert_eq!(v6.bind, "[::1]:8443".parse::<SocketAddr>().unwrap());
 
-    for bad in ["localhost:8080", "127.0.0.1", "127.0.0.1:99999", "not-an-addr"] {
+    for bad in [
+        "localhost:8080",
+        "127.0.0.1",
+        "127.0.0.1:99999",
+        "not-an-addr",
+    ] {
         let err = Args::try_parse_from(["cogzilla-server", "--bind", bad]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValueValidation, "input: {bad}");
     }
@@ -473,15 +498,43 @@ fn server_flags_still_parse_without_a_subcommand() {
 #[test]
 fn bake_subcommand_parses_into_a_request() {
     let args = Args::try_parse_from([
-        "cogzilla-server", "bake", "input.tif", "--output", "out.pmtiles", "--min-zoom", "0",
-        "--max-zoom", "2",
+        "cogzilla-server",
+        "bake",
+        "input.tif",
+        "--output",
+        "out.pmtiles",
+        "--min-zoom",
+        "0",
+        "--max-zoom",
+        "2",
     ])
     .unwrap();
-    let Some(Commands::Bake(bake)) = args.command else { panic!("expected bake") };
+    let Some(Commands::Bake(bake)) = args.command else {
+        panic!("expected bake")
+    };
     let req = bake.into_request(8);
-    assert_eq!((req.input.as_str(), req.min_zoom, req.max_zoom), ("input.tif", 0, 2));
+    assert_eq!(
+        (req.input.as_str(), req.min_zoom, req.max_zoom),
+        ("input.tif", 0, 2)
+    );
     assert_eq!(req.output, PathBuf::from("out.pmtiles"));
-    assert_eq!((req.format.as_str(), req.concurrency, req.query), ("png", 8, None));
+    assert_eq!(
+        (req.format.as_str(), req.concurrency, req.query),
+        ("png", 8, None)
+    );
     // Server flags conflict with the subcommand rather than being silently ignored.
-    assert!(Args::try_parse_from(["cogzilla-server", "--bind", "0.0.0.0:1", "bake", "a.tif", "-o", "b", "--max-zoom", "1"]).is_err());
+    assert!(
+        Args::try_parse_from([
+            "cogzilla-server",
+            "--bind",
+            "0.0.0.0:1",
+            "bake",
+            "a.tif",
+            "-o",
+            "b",
+            "--max-zoom",
+            "1"
+        ])
+        .is_err()
+    );
 }
