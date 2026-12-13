@@ -5,10 +5,29 @@ use serde_json::Value;
 
 use crate::PmTilesError;
 use crate::directory::decompress_pmtiles_bytes;
-use crate::header::Compression;
+use crate::header::{Compression, TileType};
 
 /// Hard cap on decompressed PMTiles JSON metadata blob (4 MiB).
 pub const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
+
+/// Validate PMTiles v3 JSON metadata before writing it into an archive.
+///
+/// Enforces that metadata is a JSON object and, for [`TileType::Mvt`] archives,
+/// that it includes a `vector_layers` JSON array per the PMTiles v3 specification.
+pub(crate) fn validate_archive_metadata(
+    metadata: &Value,
+    tile_type: TileType,
+) -> Result<(), PmTilesError> {
+    let obj = metadata.as_object().ok_or_else(|| {
+        PmTilesError::InvalidMetadata("PMTiles JSON metadata must be a JSON object".into())
+    })?;
+    if tile_type == TileType::Mvt && !obj.get("vector_layers").is_some_and(Value::is_array) {
+        return Err(PmTilesError::InvalidMetadata(
+            "MVT PMTiles archives require a 'vector_layers' array in JSON metadata".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Parsed PMTiles v3 JSON metadata payload.
 #[derive(Clone, Debug, Default)]

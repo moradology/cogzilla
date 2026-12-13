@@ -415,6 +415,9 @@ fn find_tile_and_find_tile_async_cover_hits_misses_errors_and_leaf_depth() {
     let mut b = PmTilesBuilder::new(TileType::Mvt)
         .with_internal_compression(Compression::None)
         .with_tile_compression(Compression::Gzip)
+        .with_metadata(serde_json::json!({
+            "vector_layers": [{"id": "test", "fields": {}}]
+        }))
         .with_max_root_bytes(16);
     for x in 0..8u32 {
         for y in 0..4u32 {

@@ -80,7 +80,6 @@ fn lookup_entry_finds_u64_max_tile_id_2809() {
 }
 
 #[test]
-#[ignore = "tracks #2810: PmTilesBuilder accepts non-object JSON metadata"]
 fn builder_rejects_non_object_metadata_2810() {
     let mut b = PmTilesBuilder::new(TileType::Png).with_metadata(serde_json::json!([1, 2, 3]));
     b.add_tile(0, 0, 0, vec![0x89, 0x50, 0x4e, 0x47]).unwrap();
@@ -92,7 +91,6 @@ fn builder_rejects_non_object_metadata_2810() {
 }
 
 #[test]
-#[ignore = "tracks #2810: PmTilesBuilder allows MVT archive without required vector_layers metadata"]
 fn builder_rejects_mvt_without_vector_layers_2810() {
     let mut b = PmTilesBuilder::new(TileType::Mvt);
     b.add_tile(0, 0, 0, vec![0x1a, 0x00]).unwrap();
