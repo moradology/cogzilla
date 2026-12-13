@@ -9,6 +9,27 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && cargo install cargo-chef --locked --version 0.1.78
 
+# Optional BuildKit secret (`private_crates_token`) rewrites moradology/* git URLs
+# to HTTPS for private breakout crates without persisting credentials in any layer.
+RUN printf '%s\n' \
+    '#!/bin/sh' \
+    'set -eu' \
+    'if [ -r /run/secrets/private_crates_token ]; then' \
+    '    token="$(tr -d '\''\r\n'\'' < /run/secrets/private_crates_token)"' \
+    '    if [ -n "$token" ]; then' \
+    '        target="https://x-access-token:${token}@github.com/moradology/"' \
+    '        export CARGO_NET_GIT_FETCH_WITH_CLI=true' \
+    '        export GIT_CONFIG_COUNT=2' \
+    '        export GIT_CONFIG_KEY_0="url.${target}.insteadOf"' \
+    '        export GIT_CONFIG_VALUE_0="ssh://git@github.com/moradology/"' \
+    '        export GIT_CONFIG_KEY_1="url.${target}.insteadOf"' \
+    '        export GIT_CONFIG_VALUE_1="https://github.com/moradology/"' \
+    '    fi' \
+    'fi' \
+    'exec "$@"' \
+    > /usr/local/bin/with-private-crates-git \
+    && chmod +x /usr/local/bin/with-private-crates-git
+
 FROM chef AS planner
 COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
@@ -26,18 +47,22 @@ ARG CARGO_PROFILE="release"
 COPY --from=planner /src/recipe.json recipe.json
 # Build and cache third-party dependencies in an exportable Docker layer so
 # source edits do not recompile the dependency graph.
-RUN cargo chef cook --profile "${CARGO_PROFILE}" --locked --package cogzilla-server --recipe-path recipe.json
+RUN --mount=type=secret,id=private_crates_token \
+    with-private-crates-git cargo chef cook --profile "${CARGO_PROFILE}" --locked --package cogzilla-server --recipe-path recipe.json
 
 COPY . .
-RUN cargo build --profile "${CARGO_PROFILE}" --locked -p cogzilla-server \
-    && mkdir -p /out-bin /out-lib /out-doc \
-    && cp "/src/target/${CARGO_PROFILE}/cogzilla-server" /out-bin/cogzilla-server \
-    && cp -a /usr/lib/*-linux-gnu/libvulkan.so.1* /out-lib/ \
-    && cp LICENSE NOTICE /out-doc/ \
-    && cp /usr/share/doc/libvulkan1/copyright /out-doc/libvulkan1.copyright \
-    && python3 scripts/generate_third_party_licenses.py \
-        --package cogzilla-server \
-        --output /out-doc/THIRD-PARTY-LICENSES.txt
+RUN --mount=type=secret,id=private_crates_token \
+    with-private-crates-git sh -ec ' \
+        cargo build --profile "${CARGO_PROFILE}" --locked -p cogzilla-server \
+        && mkdir -p /out-bin /out-lib /out-doc \
+        && cp "/src/target/${CARGO_PROFILE}/cogzilla-server" /out-bin/cogzilla-server \
+        && cp -a /usr/lib/*-linux-gnu/libvulkan.so.1* /out-lib/ \
+        && cp LICENSE NOTICE /out-doc/ \
+        && cp /usr/share/doc/libvulkan1/copyright /out-doc/libvulkan1.copyright \
+        && python3 scripts/generate_third_party_licenses.py \
+            --package cogzilla-server \
+            --output /out-doc/THIRD-PARTY-LICENSES.txt \
+    '
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 ARG GIT_SHA=""
