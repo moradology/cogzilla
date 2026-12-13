@@ -210,18 +210,12 @@ fn decompress_deflate_capped(
     max_bytes: usize,
     wrapper: DeflateWrapper,
 ) -> Result<Vec<u8>, CodecError> {
+    if matches!(wrapper, DeflateWrapper::Gzip) {
+        return decompress_gzip_capped(src, max_bytes);
+    }
     validate_deflate_header(src, wrapper)?;
     let max_initial = src.len().saturating_mul(16).max(65_536);
-    let hint = if matches!(wrapper, DeflateWrapper::Gzip) {
-        u32::from_le_bytes([
-            src[src.len() - 4],
-            src[src.len() - 3],
-            src[src.len() - 2],
-            src[src.len() - 1],
-        ]) as usize
-    } else {
-        src.len().saturating_mul(4)
-    };
+    let hint = src.len().saturating_mul(4);
     let min_cap = 4096usize.min(max_bytes);
     let cap = hint
         .min(max_initial)
@@ -235,8 +229,9 @@ fn decompress_deflate_capped(
 
 #[cfg(any(
     feature = "brotli",
+    feature = "deflate",
     all(
-        any(feature = "deflate", feature = "zstd"),
+        feature = "zstd",
         not(all(feature = "c-codecs", not(target_arch = "wasm32")))
     )
 ))]
@@ -262,6 +257,24 @@ fn read_to_vec_capped(
     }
 }
 
+/// Decompress one or more concatenated RFC 1952 gzip members with a cumulative output cap.
+#[cfg(feature = "deflate")]
+fn decompress_gzip_capped(src: &[u8], max_bytes: usize) -> Result<Vec<u8>, CodecError> {
+    validate_deflate_header(src, DeflateWrapper::Gzip)?;
+    let on_err = |e| CodecError::Deflate(format!("flate2 gzip error: {e}"));
+    let on_limit = |got| CodecError::SizeMismatch {
+        expected: max_bytes,
+        got,
+    };
+    read_to_vec_capped(
+        &mut flate2::bufread::MultiGzDecoder::new(src),
+        src.len(),
+        max_bytes,
+        on_err,
+        on_limit,
+    )
+}
+
 #[cfg(all(
     feature = "deflate",
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
@@ -271,6 +284,9 @@ fn decompress_deflate_capped(
     max_bytes: usize,
     wrapper: DeflateWrapper,
 ) -> Result<Vec<u8>, CodecError> {
+    if matches!(wrapper, DeflateWrapper::Gzip) {
+        return decompress_gzip_capped(src, max_bytes);
+    }
     validate_deflate_header(src, wrapper)?;
     let on_err = |e| CodecError::Deflate(format!("flate2 {} error: {e}", wrapper.label()));
     let on_limit = |got| CodecError::SizeMismatch {
@@ -278,13 +294,7 @@ fn decompress_deflate_capped(
         got,
     };
     match wrapper {
-        DeflateWrapper::Gzip => read_to_vec_capped(
-            &mut flate2::read::GzDecoder::new(src),
-            src.len(),
-            max_bytes,
-            on_err,
-            on_limit,
-        ),
+        DeflateWrapper::Gzip => unreachable!("handled above"),
         DeflateWrapper::Zlib => read_to_vec_capped(
             &mut flate2::read::ZlibDecoder::new(src),
             src.len(),
@@ -1062,6 +1072,34 @@ pub fn validate_zstd_header(src: &[u8], _max_out: usize) -> Result<(), CodecErro
     Ok(())
 }
 
+#[cfg(feature = "deflate")]
+fn inflate_gzip_into(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
+    use std::io::Read;
+    validate_deflate_header(src, DeflateWrapper::Gzip)?;
+    let mut r = flate2::bufread::MultiGzDecoder::new(src);
+    let mut total = 0usize;
+    while total < dst.len() {
+        let n = r
+            .read(&mut dst[total..])
+            .map_err(|e| CodecError::Deflate(format!("flate2 gzip error: {e}")))?;
+        if n == 0 {
+            return Ok(total);
+        }
+        total += n;
+    }
+    let mut extra = [0u8; 1];
+    if r.read(&mut extra)
+        .map_err(|e| CodecError::Deflate(format!("flate2 gzip error: {e}")))?
+        > 0
+    {
+        return Err(CodecError::SizeMismatch {
+            expected: dst.len(),
+            got: dst.len().saturating_add(1),
+        });
+    }
+    Ok(total)
+}
+
 /// Decompress a gzip, zlib, or raw-deflate payload directly into `dst`.
 ///
 /// Enforces the caller's exact `dst.len()` bound without growing or over-allocating.
@@ -1071,11 +1109,14 @@ pub fn inflate_into(
     dst: &mut [u8],
     wrapper: DeflateWrapper,
 ) -> Result<usize, CodecError> {
+    if matches!(wrapper, DeflateWrapper::Gzip) {
+        return inflate_gzip_into(src, dst);
+    }
     validate_deflate_header(src, wrapper)?;
     CODEC_STATE.with(|cell| {
         let mut state = cell.borrow_mut();
         let res = match wrapper {
-            DeflateWrapper::Gzip => state.deflate.gzip_decompress(src, dst),
+            DeflateWrapper::Gzip => unreachable!("handled above"),
             DeflateWrapper::Zlib => state.deflate.zlib_decompress(src, dst),
             DeflateWrapper::Raw => state.deflate.deflate_decompress(src, dst),
         };
@@ -1092,33 +1133,12 @@ pub fn inflate_into(
     dst: &mut [u8],
     wrapper: DeflateWrapper,
 ) -> Result<usize, CodecError> {
+    if matches!(wrapper, DeflateWrapper::Gzip) {
+        return inflate_gzip_into(src, dst);
+    }
     validate_deflate_header(src, wrapper)?;
     match wrapper {
-        DeflateWrapper::Gzip => {
-            use std::io::Read;
-            let mut r = flate2::read::GzDecoder::new(src);
-            let mut total = 0usize;
-            while total < dst.len() {
-                let n = r
-                    .read(&mut dst[total..])
-                    .map_err(|e| CodecError::Deflate(format!("flate2 gzip error: {e}")))?;
-                if n == 0 {
-                    return Ok(total);
-                }
-                total += n;
-            }
-            let mut extra = [0u8; 1];
-            if r.read(&mut extra)
-                .map_err(|e| CodecError::Deflate(format!("flate2 gzip error: {e}")))?
-                > 0
-            {
-                return Err(CodecError::SizeMismatch {
-                    expected: dst.len(),
-                    got: dst.len().saturating_add(1),
-                });
-            }
-            Ok(total)
-        }
+        DeflateWrapper::Gzip => unreachable!("handled above"),
         DeflateWrapper::Zlib | DeflateWrapper::Raw => {
             let zlib_header = matches!(wrapper, DeflateWrapper::Zlib);
             let mut dec = flate2::Decompress::new(zlib_header);
