@@ -300,3 +300,13 @@ fn multi_band_defaults_to_npy_and_with_colormap_clears_custom() {
         .with_colormap(ColormapName::Viridis);
     assert!(plan.custom_colormap.is_none());
 }
+
+#[test]
+fn expr_str_compiles_and_rejects_bad_expressions() {
+    let plan = RenderPlan::expr_str("b1 + b2").unwrap();
+    assert!(matches!(plan.style, RenderStyle::ExprVm { .. }));
+    assert!(matches!(
+        RenderPlan::expr_str("b1 +* (").unwrap_err(),
+        TilerError::BadRequest(_)
+    ));
+}

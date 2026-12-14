@@ -84,6 +84,42 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
         }
     }
 
+    /// Render a 256×256 `WebMercatorQuad` PNG tile at `(x, y, z)` with `rio-tiler`-style defaults:
+    /// RGB bands `[1, 2, 3]` when the dataset has at least 3 bands, otherwise grayscale band 1.
+    ///
+    /// `z` is a `u8` so an `(x, y, z)` vs `(z, x, y)` mix-up fails to compile for large values.
+    /// Use [`Self::tile_with`] to control rescaling, colormaps, or output format.
+    fn tile(
+        &self,
+        x: u32,
+        y: u32,
+        z: u8,
+    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
+        async move {
+            let plan = if self.try_info()?.band_count >= 3 {
+                RenderPlan::rgb([1, 2, 3])
+            } else {
+                RenderPlan::single_band(1)
+            };
+            self.tile_with(x, y, z, &plan).await
+        }
+    }
+
+    /// Render a 256×256 `WebMercatorQuad` tile at `(x, y, z)` with an explicit [`RenderPlan`].
+    fn tile_with(
+        &self,
+        x: u32,
+        y: u32,
+        z: u8,
+        plan: &RenderPlan,
+    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
+        async move {
+            let tms = cogzilla_tms::TmsDef::by_id("WebMercatorQuad")?;
+            let target = Target::tile(tms, cogzilla_proj::TileCoord { z, x, y }, 256);
+            self.render_target(&target, plan).await
+        }
+    }
+
     /// Sample exact dataset values at WGS84 `(lon, lat)`.
     fn point(
         &self,

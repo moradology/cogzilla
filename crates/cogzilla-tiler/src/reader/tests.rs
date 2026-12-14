@@ -572,3 +572,48 @@ fn json_to_band_stats_rejects_invalid_histogram_counts_and_edges() {
         );
     }
 }
+
+/// Z=0 WebMercatorQuad tile fully covering a world-spanning dataset.
+async fn world_reader(bands: usize) -> CogReader<MemoryByteStore> {
+    let store = MemoryByteStore::new();
+    let bytes = GeoTiffBuilder::new(32, 32)
+        .bounds([-170.0, -80.0, 170.0, 80.0])
+        .build_f32_fn(bands, |b, x, y| (b as f32 + 1.0) * 10.0 + (x + y) as f32);
+    store.insert("mem://world.tif", bytes);
+    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+    CogReader::open(ctx, "mem://world.tif").await.unwrap()
+}
+
+#[tokio::test]
+async fn tile_auto_selects_rgb_for_three_bands_and_gray_for_one() {
+    const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+    for bands in [1usize, 3] {
+        let reader = world_reader(bands).await;
+        let auto = reader.tile(0, 0, 0).await.unwrap();
+        assert!(auto.bytes.starts_with(PNG_MAGIC));
+        assert_eq!(auto.content_type, "image/png");
+        let expected = if bands >= 3 {
+            RenderPlan::rgb([1, 2, 3])
+        } else {
+            RenderPlan::single_band(1)
+        };
+        let explicit = reader.tile_with(0, 0, 0, &expected).await.unwrap();
+        assert_eq!(auto.bytes, explicit.bytes, "bands={bands}");
+    }
+}
+
+#[tokio::test]
+async fn tile_with_delegates_to_custom_plan() {
+    let reader = world_reader(3).await;
+    let rgb = reader.tile(0, 0, 0).await.unwrap();
+    let plan = RenderPlan::single_band(2).with_rescale(0.0, 100.0);
+    let custom = reader.tile_with(0, 0, 0, &plan).await.unwrap();
+    assert_ne!(rgb.bytes, custom.bytes);
+    let target = Target::tile(
+        cogzilla_tms::TmsDef::by_id("WebMercatorQuad").unwrap(),
+        cogzilla_proj::TileCoord { z: 0, x: 0, y: 0 },
+        256,
+    );
+    let direct = reader.render_target(&target, &plan).await.unwrap();
+    assert_eq!(custom.bytes, direct.bytes);
+}

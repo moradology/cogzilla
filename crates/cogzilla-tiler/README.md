@@ -80,7 +80,7 @@ async fn demo() -> Result<(), cogzilla_tiler::TilerError> {
     let ctx = Arc::new(TilerContext::from_cog_store(store));
     let reader = CogReader::open(ctx, "https://example.com/scene.tif").await?;
     let info = reader.try_info()?;
-    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 256, 256).unwrap();
+    let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::WGS84, 256, 256).unwrap();
     let buf = reader.read(&geobox, &ReadOpts::default()).await?;
     println!("read {} bands ({}x{})", buf.bands(), buf.width(), buf.height());
     let tile = reader.render(&geobox, &RenderPlan::default()).await?;
