@@ -76,13 +76,20 @@ fn prepare_gpu_zonal_weights(
 }
 
 #[derive(Debug, Clone, Copy)]
+enum HistogramSource<'a> {
+    Band(&'a [f32]),
+    Expression(&'a crate::ExprProgram, &'a [(u16, Vec<f32>)]),
+}
+
+#[derive(Debug, Clone, Copy)]
 struct WeightedGpuStatsFormat<'a> {
     area_scale: f64,
     total_poly_area_px: Option<f64>,
     description: &'a str,
     opts: &'a StatsOptions,
     dtype: HistDtype,
-    values: Option<(&'a [f32], &'a [f64])>,
+    source: HistogramSource<'a>,
+    cov: &'a [f64],
 }
 
 fn weighted_gpu_stats_to_json(
@@ -95,20 +102,27 @@ fn weighted_gpu_stats_to_json(
         description,
         opts,
         dtype,
-        values,
+        source,
+        cov,
     } = fmt;
     let edges = opts.histogram_bin_edges(Some((gs.min, gs.max)), dtype);
     let histogram = BandHistogram::from_edges(edges, |edges| {
-        let counts = match values {
-            Some((v, cov)) => unsorted_weighted_counts(v, cov, COV_EPS, &edges),
-            None if gs.min == gs.max => {
+        let counts = match source {
+            HistogramSource::Band(v) => unsorted_weighted_counts(v, cov, COV_EPS, &edges),
+            HistogramSource::Expression(..) if gs.min == gs.max => {
                 let mut c = vec![0.0f64; edges.len().saturating_sub(1)];
                 if let Some(b) = bin_of(&edges, gs.min) {
                     c[b] = gs.count_cov;
                 }
                 c
             }
-            None => gs.hist_counts.clone(),
+            // GPU thresholds can differ from the dtype-rounded CPU edges. Never
+            // relabel counts when a boundary sample could move to another bin.
+            HistogramSource::Expression(..) if gs.hist_edges == edges => gs.hist_counts.clone(),
+            HistogramSource::Expression(prog, bands) => {
+                let values = crate::zonal_native::eval_zonal_expr_plane(prog, bands, cov);
+                unsorted_weighted_counts(&values, cov, COV_EPS, &edges)
+            }
         };
         BandHistogram::NumericFloat(counts, edges)
     });
@@ -196,7 +210,8 @@ pub fn try_gpu_weighted_polygon_bands(
                         description: desc,
                         opts,
                         dtype,
-                        values: Some((values, cov)),
+                        source: HistogramSource::Band(values),
+                        cov,
                     },
                 )
             })
@@ -272,7 +287,7 @@ pub fn try_gpu_weighted_polygon_exprs(
         gs_list
             .iter()
             .zip(exprs.iter())
-            .map(|(gs, (desc, _))| {
+            .map(|(gs, (desc, prog))| {
                 let dtype = opts
                     .hist_dtype
                     .unwrap_or(HistDtype::for_expression(desc, band_dtype));
@@ -284,7 +299,8 @@ pub fn try_gpu_weighted_polygon_exprs(
                         description: desc,
                         opts,
                         dtype,
-                        values: None,
+                        source: HistogramSource::Expression(prog, band_bufs),
+                        cov,
                     },
                 )
             })

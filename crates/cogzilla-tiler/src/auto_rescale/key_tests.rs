@@ -22,8 +22,7 @@ fn zarr_cache_key_separates_none_and_some_zero_nodata() {
         false,
         None,
         None,
-        None,
-        0.0,
+        &ZarrRenderSpec::default(),
         None,
     );
     let k_zero = zarr_rescale_cache_key(
@@ -34,8 +33,7 @@ fn zarr_cache_key_separates_none_and_some_zero_nodata() {
         false,
         Some(0.0),
         None,
-        None,
-        0.0,
+        &ZarrRenderSpec::default(),
         None,
     );
     assert_ne!(k_none, k_zero);
@@ -54,8 +52,7 @@ fn zarr_cache_key_separates_complex_modes() {
             false,
             None,
             None,
-            None,
-            0.0,
+            &ZarrRenderSpec::default(),
             m,
         )
     };
@@ -131,8 +128,7 @@ async fn zarr_sketch_preserves_near_nodata_and_samples_late_chunks() {
             0.0,
             if six_chunks { 98.0 } else { 100.0 },
             None,
-            None,
-            0.0,
+            &ZarrRenderSpec::default(),
             false,
             (!six_chunks).then_some(0.0),
             None,
@@ -166,4 +162,88 @@ fn range_from_sketch_widens_when_f64_spread_collapses_in_f32() {
     let (lo, hi) = range_from_sketch(&sorted, 2.0, 98.0, (0.0, 1.0));
     assert!(lo.is_finite() && hi.is_finite());
     assert!(hi > lo, "expected non-degenerate range, got ({lo}, {hi})");
+}
+
+#[cfg(all(feature = "zarr", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn zarr_speckle_sketch_matches_rendered_percentiles() {
+    use crate::zarr::{ZarrRenderOpts, encode_zarr_plane_raw_f32};
+    let values: Vec<f32> = (1..=25).map(|i| i as f32 / 100.0).collect();
+    let store = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .array_meta(
+            "sar",
+            &[5, 5],
+            &[5, 5],
+            "<f4",
+            &["y", "x"],
+            serde_json::json!(null),
+            serde_json::json!({}),
+        )
+        .chunk(
+            "sar",
+            &[0, 0],
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .build_memory();
+    let hierarchy = ZarrHierarchy::open(&store).await.unwrap();
+    let var = cogzilla_zarr::select_variable(&hierarchy, None, Some("sar")).unwrap();
+    let cache = AutoRescaleCache::new();
+    for (window, looks, to_db, expression) in [
+        (3, 1.0, false, None),
+        (3, 1.0, true, None),
+        (5, 1.0, true, None),
+        (5, 12.0, true, None),
+        (3, 1.0, true, Some("b1 * 2")),
+    ] {
+        let spec = ZarrRenderSpec {
+            alg: Some(ZarrAlg::Speckle(crate::SpeckleAlgorithm::Lee {
+                window,
+                looks,
+                to_db,
+            })),
+            expr: expression.map(|s| ZarrRenderSpec::compile_single_band_expr(s).unwrap()),
+            ..Default::default()
+        };
+        let raw = encode_zarr_plane_raw_f32(
+            &values,
+            5,
+            5,
+            0,
+            [0., 0., 5., 5.],
+            4326,
+            &ZarrRenderOpts::default(),
+            &spec,
+        );
+        let mut rendered: Vec<_> = raw
+            .chunks_exact(4)
+            .map(|v| f64::from(f32::from_le_bytes(v.try_into().unwrap())))
+            .collect();
+        rendered.sort_by(f64::total_cmp);
+        let expected = range_from_sketch(&rendered, 2., 98., (0., 1000.));
+        let (lo, hi, _) = resolve_zarr_rescale(
+            &cache,
+            &store,
+            &hierarchy,
+            &var,
+            None,
+            Some("sar"),
+            None,
+            2.,
+            98.,
+            expression,
+            &spec,
+            false,
+            None,
+            None,
+            "same-source",
+        )
+        .await
+        .unwrap();
+        assert_eq!((lo, hi), expected, "{spec:?}");
+    }
+    assert_eq!(cache.len(), 5);
 }

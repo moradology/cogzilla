@@ -475,13 +475,8 @@ fn eval_zarr_plane_with_halo<'a>(
     let w = out_w as usize;
     let h = out_h as usize;
 
-    let (linear_plane, default_rescale) = if let Some(ZarrAlg::Speckle(alg)) = spec.alg {
-        let filter_alg = if spec.expr.is_some() && alg.to_db() {
-            alg.with_to_db(false)
-        } else {
-            alg
-        };
-        let def_r = if alg.to_db() || spec.expr.is_some() {
+    let (linear_plane, default_rescale) = if let Some(filter_alg) = spec.speckle_filter() {
+        let def_r = if filter_alg.to_db() || spec.expr.is_some() {
             (-25.0, 0.0)
         } else {
             (0.0, 0.5)

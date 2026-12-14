@@ -11,15 +11,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 #[cfg(feature = "zarr")]
-use crate::ExprProgram;
+use crate::zarr::{ZarrAlg, ZarrRenderSpec};
 #[cfg(feature = "zarr")]
 use cogzilla_zarr::{
     MultiscalePyramid, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore,
     read_strided_chunk_sample_with_nodata_and_probe,
 };
 
-#[cfg(feature = "zarr")]
-use crate::algorithms::{AlgorithmId, lookup_algorithm};
 use crate::error::TilerError;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::BroadcastClaim;
@@ -336,20 +334,30 @@ fn zarr_rescale_cache_key(
     unscale: bool,
     nodata: Option<f64>,
     expression: Option<&str>,
-    algorithm: Option<&str>,
-    threshold: f32,
+    spec: &ZarrRenderSpec,
     complex_mode: Option<cogzilla_raster::ComplexMode>,
 ) -> String {
-    let alg_key = algorithm.unwrap_or("");
+    let alg_key = match &spec.alg {
+        Some(ZarrAlg::Speckle(alg)) => format!(
+            "{}:{}:{:08x}:{}",
+            alg.name(),
+            alg.window(),
+            alg.looks().to_bits(),
+            alg.to_db()
+        ),
+        Some(ZarrAlg::Bitonal { threshold }) => format!("bitonal:{:08x}", threshold.to_bits()),
+        Some(ZarrAlg::Ceil) => "ceil".into(),
+        Some(ZarrAlg::Floor) => "floor".into(),
+        _ => String::new(),
+    };
     format!(
-        "zarr:{validator}:{}:{}:b{}:u{}:nd{}:ex{}:alg{alg_key}:th{:08x}:cx{}",
+        "zarr:{validator}:{}:{}:b{}:u{}:nd{}:ex{}:alg{alg_key}:cx{}",
         sample_group.unwrap_or(""),
         var_name,
         band_idx.unwrap_or(0),
         u8::from(unscale),
         nodata_key_fragment(nodata),
         expression.unwrap_or(""),
-        threshold.to_bits(),
         complex_mode.map_or("", cogzilla_raster::ComplexMode::as_str),
     )
 }
@@ -424,39 +432,21 @@ pub async fn resolve_zarr_rescale(
     p_lo: f64,
     p_hi: f64,
     expression: Option<&str>,
-    algorithm: Option<&str>,
-    threshold: f32,
+    spec: &ZarrRenderSpec,
     unscale: bool,
     nodata: Option<f64>,
     complex_mode: Option<cogzilla_raster::ComplexMode>,
     validator: &str,
 ) -> Result<(f32, f32, String), ZarrError> {
-    let zarr_alg_id = if let Some(alg_name) = algorithm {
-        if let Some(def) = lookup_algorithm(alg_name) {
-            if def.rejects_percentile_rescale() {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!(
-                        "rescale=auto / percentile rescale is not supported with DEM algorithm '{}'",
-                        def.name
-                    ),
-                });
-            }
-            Some(def.id)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let expr_prog: Option<ExprProgram> = if let Some(raw) = expression {
-        Some(
-            ExprProgram::compile(raw.trim())
-                .map_err(|detail| ZarrError::InvalidSelection { detail })?,
-        )
-    } else {
-        None
-    };
-
+    if matches!(
+        spec.alg,
+        Some(ZarrAlg::DemStencil { .. } | ZarrAlg::ShadedRelief { .. } | ZarrAlg::TerrainRgb(_))
+    ) {
+        return Err(ZarrError::InvalidSelection {
+            detail: "rescale=auto / percentile rescale is not supported with DEM algorithms".into(),
+        });
+    }
+    let speckle = spec.speckle_filter();
     let mut sample_group = group_path.map(str::to_string);
     let mut sample_var_name = variable.map(str::to_string);
     if group_path.is_none()
@@ -483,15 +473,13 @@ pub async fn resolve_zarr_rescale(
         unscale,
         nodata,
         expression,
-        algorithm,
-        threshold,
+        spec,
         complex_mode,
     );
 
     let caps = ZarrCaps::from_env();
     let sample_prefix = target_var.store_prefix.clone();
     let sample_meta = target_var.meta.clone();
-    let expr_for_sample = expr_prog.clone();
 
     let sketch = cache
         .get_or_sample(key, || async move {
@@ -530,33 +518,46 @@ pub async fn resolve_zarr_rescale(
                 } else {
                     vw
                 };
+                let source = |x, y| {
+                    let raw = sample_block_value(&b.data, y * row_stride + x, complex_mode);
+                    if b.data.is_complex() || !raw.is_finite() {
+                        raw
+                    } else {
+                        apply_unscale_val(raw, unscale, sc, off)
+                    }
+                };
+                // Sampled chunks may be disjoint. Filter each valid rectangle before
+                // decimating so the kernel sees real neighbors, never row padding.
+                let filtered = speckle.map(|alg| {
+                    let plane: Vec<f32> = (0..vh)
+                        .flat_map(|y| (0..vw).map(move |x| source(x, y) as f32))
+                        .collect();
+                    cogzilla_kernel::speckle_filter_unpadded(&plane, vw, vh, alg)
+                });
                 for ly in 0..vh {
-                    let row_base = ly * row_stride;
                     for lx in 0..vw {
                         let idx = counter;
                         counter += 1;
                         if !idx.is_multiple_of(stride) {
                             continue;
                         }
-                        let raw = sample_block_value(&b.data, row_base + lx, complex_mode);
-                        if !raw.is_finite() {
+                        let val = match &filtered {
+                            Some(plane) => f64::from(plane[ly * vw + lx]),
+                            None => source(lx, ly),
+                        };
+                        if !val.is_finite() {
                             continue;
                         }
-                        let val = if b.data.is_complex() {
-                            raw
-                        } else {
-                            apply_unscale_val(raw, unscale, sc, off)
-                        };
-                        let mut final_v = if let Some(ref prog) = expr_for_sample {
+                        let mut final_v = if let Some(prog) = &spec.expr {
                             f64::from(prog.eval(&[val as f32]))
                         } else {
                             val
                         };
                         if final_v.is_finite() {
-                            final_v = match zarr_alg_id {
-                                Some(AlgorithmId::Ceil) => final_v.ceil(),
-                                Some(AlgorithmId::Floor) => final_v.floor(),
-                                Some(AlgorithmId::Bitonal) => {
+                            final_v = match spec.alg {
+                                Some(ZarrAlg::Ceil) => final_v.ceil(),
+                                Some(ZarrAlg::Floor) => final_v.floor(),
+                                Some(ZarrAlg::Bitonal { threshold }) => {
                                     if final_v > f64::from(threshold) {
                                         255.0
                                     } else {
