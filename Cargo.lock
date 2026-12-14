@@ -448,11 +448,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "566692285a0d034bc9894095327f2980330b33ba6cc52b5f9862781075d85472"
 
 [[package]]
-name = "blosc-decode"
-version = "0.1.0"
-source = "git+https://github.com/moradology/blosc-decode?rev=4aafdf6d97aebee3b665d9a90696f8f41db3e91b#4aafdf6d97aebee3b665d9a90696f8f41db3e91b"
-
-[[package]]
 name = "borsh"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -655,7 +650,8 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cmaps"
 version = "0.1.0"
-source = "git+https://github.com/moradology/cmaps.git?rev=ffb2f4f38dcd0a314543cb86b911cfa7707311ed#ffb2f4f38dcd0a314543cb86b911cfa7707311ed"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf36c7e9694c82a741b54c296bf62b3462968df3cd453d27931463428fd1f531"
 dependencies = [
  "serde",
  "serde_json",
@@ -680,11 +676,12 @@ dependencies = [
 [[package]]
 name = "cog-header"
 version = "0.2.0"
-source = "git+https://github.com/moradology/cog-header.git?rev=6fb5436bf3f14e8cd9372446b607a5a3f1a1a350#6fb5436bf3f14e8cd9372446b607a5a3f1a1a350"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7abd125bcfdb62fd8f2a402d2fcecf48e224e3c5ce6f4fb33c1cba70104aa7d"
 dependencies = [
  "libm",
- "pure-proj-core 0.1.0 (git+https://github.com/moradology/pure-proj.git?rev=4497613498048ed65542d8e87c6b8580b9129b0c)",
- "pure-proj-sensor 0.1.0 (git+https://github.com/moradology/pure-proj.git?rev=4497613498048ed65542d8e87c6b8580b9129b0c)",
+ "pure-proj-core",
+ "pure-proj-sensor",
  "thiserror 2.0.21",
 ]
 
@@ -867,7 +864,7 @@ dependencies = [
  "cogzilla-raster",
  "flate2",
  "image-webp",
- "isoline 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "isoline",
  "jpeg-encoder",
  "libwebp-sys",
  "mozjpeg",
@@ -951,7 +948,7 @@ version = "0.15.0"
 dependencies = [
  "cogzilla-raster",
  "cogzilla-rt",
- "pure-proj 0.1.0 (git+https://github.com/moradology/pure-proj.git?rev=af7118b53705704644aced741b52bebc7c37722c)",
+ "pure-proj",
 ]
 
 [[package]]
@@ -977,8 +974,8 @@ dependencies = [
 name = "cogzilla-raster"
 version = "0.15.0"
 dependencies = [
- "pure-proj-core 0.1.0 (git+https://github.com/moradology/pure-proj.git?rev=af7118b53705704644aced741b52bebc7c37722c)",
- "pure-proj-sensor 0.1.0 (git+https://github.com/moradology/pure-proj.git?rev=af7118b53705704644aced741b52bebc7c37722c)",
+ "pure-proj-core",
+ "pure-proj-sensor",
  "serde_json",
 ]
 
@@ -1100,7 +1097,7 @@ name = "cogzilla-zarr"
 version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
- "blosc-decode 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "blosc-decode",
  "bytes",
  "cogzilla-codec",
  "cogzilla-kernel",
@@ -1330,7 +1327,8 @@ dependencies = [
 [[package]]
 name = "deltiff"
 version = "0.1.0"
-source = "git+https://github.com/moradology/deltiff.git?rev=f7c58c70050c0c01ee669ede3d058ad4ef1683f1#f7c58c70050c0c01ee669ede3d058ad4ef1683f1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "468b48e178f1b3a2cc7e91191c34a7a4e54c61a3d1fa4d647ae583d17047be15"
 
 [[package]]
 name = "der"
@@ -1475,10 +1473,11 @@ dependencies = [
 [[package]]
 name = "exactcover"
 version = "0.1.0"
-source = "git+https://github.com/moradology/exactcover.git?rev=1ae35ce82d93a13a61bb82fb3e33560dab75108f#1ae35ce82d93a13a61bb82fb3e33560dab75108f"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6d98523bb6b4d1f0f8c3ba1fb25eb4f9e9b0247a29d0b43fcfc34de256311f0"
 dependencies = [
- "isoline 0.1.0 (git+https://github.com/moradology/isoline.git?rev=6c6df4084968c2781e323273b786a0d9d13a57ad)",
- "pure-proj 0.1.0 (git+https://github.com/moradology/pure-proj.git?rev=4497613498048ed65542d8e87c6b8580b9129b0c)",
+ "isoline",
+ "pure-proj",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -2201,11 +2200,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5f93fa0a46e885a5e2a57df39ed710c041f8b955784546fe28a3e30f7ae1448"
 
 [[package]]
-name = "isoline"
-version = "0.1.0"
-source = "git+https://github.com/moradology/isoline.git?rev=6c6df4084968c2781e323273b786a0d9d13a57ad#6c6df4084968c2781e323273b786a0d9d13a57ad"
-
-[[package]]
 name = "itertools"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2454,7 +2448,8 @@ dependencies = [
 [[package]]
 name = "jxlite"
 version = "0.1.0"
-source = "git+https://github.com/moradology/jxlite.git?rev=5d365be3ecd94bf7c78e975e0685959a4e4a2a19#5d365be3ecd94bf7c78e975e0685959a4e4a2a19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c20d9da6b07ecc1f45a5af17b719bf32a568dcffac42e71bec81fed8fee577a"
 
 [[package]]
 name = "khronos-egl"
@@ -3104,9 +3099,10 @@ dependencies = [
 [[package]]
 name = "parqour"
 version = "0.1.0"
-source = "git+https://github.com/moradology/parqour.git?rev=eb0465559a298b7a232de5f44b2e6e9c3f300c64#eb0465559a298b7a232de5f44b2e6e9c3f300c64"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c23f5cc86c9b3e35d6035fd3144c4dd1cb0c3526f345a55a5da19e27af5ba35"
 dependencies = [
- "blosc-decode 0.1.0 (git+https://github.com/moradology/blosc-decode?rev=4aafdf6d97aebee3b665d9a90696f8f41db3e91b)",
+ "blosc-decode",
  "brotli",
  "serde_json",
  "snap",
@@ -3210,7 +3206,8 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "pnjet"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pnjet.git?rev=c51e94a634999dcb798693df5b4c3639752c8687#c51e94a634999dcb798693df5b4c3639752c8687"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "149881161b133264a12b2cdd6dc25a44566c494627d5cfbff440b2093637d898"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -3359,20 +3356,11 @@ dependencies = [
 [[package]]
 name = "pure-proj"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj.git?rev=4497613498048ed65542d8e87c6b8580b9129b0c#4497613498048ed65542d8e87c6b8580b9129b0c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7d981238424872226f837f697eb3c2c3e172759d8a58568709d5fee5a606815"
 dependencies = [
- "pure-proj-core 0.1.0 (git+https://github.com/moradology/pure-proj.git?rev=4497613498048ed65542d8e87c6b8580b9129b0c)",
- "pure-proj-sensor 0.1.0 (git+https://github.com/moradology/pure-proj.git?rev=4497613498048ed65542d8e87c6b8580b9129b0c)",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "pure-proj"
-version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj.git?rev=af7118b53705704644aced741b52bebc7c37722c#af7118b53705704644aced741b52bebc7c37722c"
-dependencies = [
- "pure-proj-core 0.1.0 (git+https://github.com/moradology/pure-proj.git?rev=af7118b53705704644aced741b52bebc7c37722c)",
- "pure-proj-sensor 0.1.0 (git+https://github.com/moradology/pure-proj.git?rev=af7118b53705704644aced741b52bebc7c37722c)",
+ "pure-proj-core",
+ "pure-proj-sensor",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -3380,15 +3368,8 @@ dependencies = [
 [[package]]
 name = "pure-proj-core"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj.git?rev=4497613498048ed65542d8e87c6b8580b9129b0c#4497613498048ed65542d8e87c6b8580b9129b0c"
-dependencies = [
- "libm",
-]
-
-[[package]]
-name = "pure-proj-core"
-version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj.git?rev=af7118b53705704644aced741b52bebc7c37722c#af7118b53705704644aced741b52bebc7c37722c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d79f0e4a22b24ce3afa4b09f55754394e232d4525015f1742de37b98e300eab"
 dependencies = [
  "libm",
 ]
@@ -3396,19 +3377,11 @@ dependencies = [
 [[package]]
 name = "pure-proj-sensor"
 version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj.git?rev=4497613498048ed65542d8e87c6b8580b9129b0c#4497613498048ed65542d8e87c6b8580b9129b0c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b0277b5ad6f5bb9729a67992881e6a8a64cac5314440d077aa6a152fa65f5ef"
 dependencies = [
  "libm",
- "pure-proj-core 0.1.0 (git+https://github.com/moradology/pure-proj.git?rev=4497613498048ed65542d8e87c6b8580b9129b0c)",
-]
-
-[[package]]
-name = "pure-proj-sensor"
-version = "0.1.0"
-source = "git+https://github.com/moradology/pure-proj.git?rev=af7118b53705704644aced741b52bebc7c37722c#af7118b53705704644aced741b52bebc7c37722c"
-dependencies = [
- "libm",
- "pure-proj-core 0.1.0 (git+https://github.com/moradology/pure-proj.git?rev=af7118b53705704644aced741b52bebc7c37722c)",
+ "pure-proj-core",
 ]
 
 [[package]]
@@ -4344,7 +4317,8 @@ dependencies = [
 [[package]]
 name = "tifflzw"
 version = "0.1.0"
-source = "git+https://github.com/moradology/tifflzw.git?rev=d43f48423ab813e4e52397418e66e19852317983#d43f48423ab813e4e52397418e66e19852317983"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1dc5fac907117242805cb863718772c04ece72e0533b666b9e6696fc49153120"
 
 [[package]]
 name = "time"

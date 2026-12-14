@@ -135,17 +135,17 @@ needless_range_loop = "allow"
 [workspace.dependencies]
 # Extracted external crates (moradology/*).
 isoline = "0.1"
-cmaps = { version = "0.1", git = "https://github.com/moradology/cmaps.git", rev = "ffb2f4f38dcd0a314543cb86b911cfa7707311ed" }
+cmaps = "0.1"
 zarr-virtual = "0.1"
-cog-header = { version = "0.2", git = "https://github.com/moradology/cog-header.git", rev = "6fb5436bf3f14e8cd9372446b607a5a3f1a1a350" }
-deltiff = { version = "0.1", git = "https://github.com/moradology/deltiff.git", rev = "f7c58c70050c0c01ee669ede3d058ad4ef1683f1" }
-tifflzw = { version = "0.1", git = "https://github.com/moradology/tifflzw.git", rev = "d43f48423ab813e4e52397418e66e19852317983" }
-jxlite = { version = "0.1", git = "https://github.com/moradology/jxlite.git", rev = "5d365be3ecd94bf7c78e975e0685959a4e4a2a19" }
-pnjet = { version = "0.1", git = "https://github.com/moradology/pnjet.git", rev = "c51e94a634999dcb798693df5b4c3639752c8687", default-features = false }
-pure-proj = { version = "0.1", git = "https://github.com/moradology/pure-proj.git", rev = "af7118b53705704644aced741b52bebc7c37722c" }
-pure-proj-core = { version = "0.1", git = "https://github.com/moradology/pure-proj.git", rev = "af7118b53705704644aced741b52bebc7c37722c", features = ["std"] }
-pure-proj-sensor = { version = "0.1", git = "https://github.com/moradology/pure-proj.git", rev = "af7118b53705704644aced741b52bebc7c37722c", features = ["std"] }
-exactcover = { version = "0.1", git = "https://github.com/moradology/exactcover.git", rev = "1ae35ce82d93a13a61bb82fb3e33560dab75108f", default-features = false }
+cog-header = "0.2"
+deltiff = "0.1"
+tifflzw = "0.1"
+jxlite = "0.1"
+pnjet = { version = "0.1", default-features = false }
+pure-proj = "0.1"
+pure-proj-core = { version = "0.1", features = ["std"] }
+pure-proj-sensor = { version = "0.1", features = ["std"] }
+exactcover = { version = "0.1", default-features = false }
 rastermath = "0.1"
 # Internal publishable workspace crates (lockstep version with [workspace.package]).
 # Crates with default features set `default-features = false` here so members can
@@ -161,7 +161,7 @@ cogzilla-tms = { version = "0.15.0", path = "crates/cogzilla-tms" }
 cogzilla-kernel = { version = "0.15.0", path = "crates/cogzilla-kernel", default-features = false }
 cogzilla-gpu = { version = "0.15.0", path = "crates/cogzilla-gpu" }
 cogzilla-io = { version = "0.15.0", path = "crates/cogzilla-io", default-features = false }
-parqour = { version = "0.1", git = "https://github.com/moradology/parqour.git", rev = "eb0465559a298b7a232de5f44b2e6e9c3f300c64", default-features = false, features = ["snappy", "gzip", "zstd", "geoparquet"] }
+parqour = { version = "0.1", default-features = false, features = ["snappy", "gzip", "zstd", "geoparquet"] }
 cogzilla-zarr = { version = "0.15.0", path = "crates/cogzilla-zarr", default-features = false }
 cogzilla-zonal = { version = "0.15.0", path = "crates/cogzilla-zonal", default-features = false }
 cogzilla-pmtiles = { version = "0.15.0", path = "crates/cogzilla-pmtiles", default-features = false }
