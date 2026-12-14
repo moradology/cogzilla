@@ -819,27 +819,20 @@ mod tests {
             }
         }
 
-        fn get_suffix(
+        async fn get_suffix(
             &self,
             _uri: &str,
             _suffix_len: u64,
-        ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
-            async { Ok(None) }
+        ) -> Result<Option<RangeResponse>, IoError> {
+            Ok(None)
         }
 
-        fn get_size(
-            &self,
-            _uri: &str,
-        ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-            async { Ok(Some(1024)) }
+        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+            Ok(Some(1024))
         }
 
-        fn get_bytes_capped(
-            &self,
-            _uri: &str,
-            _max_bytes: usize,
-        ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-            async { Err(IoError::Transport("unexpected unconditional read".into())) }
+        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
+            Err(IoError::Transport("unexpected unconditional read".into()))
         }
 
         fn get_object_conditional(
