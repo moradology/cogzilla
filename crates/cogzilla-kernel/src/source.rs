@@ -13,7 +13,9 @@ fn is_wide(data: &BandData) -> bool {
 
 // Test integer overrides before even converting to f64. Without scaling, cast
 // directly to the destination to avoid double rounding at f32 midpoints.
-#[inline(always)]
+// Keep out-of-line so 64-bit integer/float dispatch is not duplicated at every
+// `sample_at`/`sample_quad_inbounds` call site (preserving WASM binary size).
+#[inline(never)]
 fn native_sample<F: CopyFloat>(
     data: &BandData,
     idx: usize,
@@ -61,7 +63,9 @@ pub(crate) fn transform_wide(v: f64, nd: Option<f64>, scale: Option<(f64, f64)>)
     apply_float_transform(v, nd, scale, false) as f32
 }
 
-#[inline(always)]
+// Keep out-of-line so `BandData::get_f32` and `native_sample` dispatches are
+// not replicated at every `sample_quad_inbounds` / fallback-loop call site.
+#[inline(never)]
 pub(crate) fn sample_at(
     data: &BandData,
     idx: usize,
