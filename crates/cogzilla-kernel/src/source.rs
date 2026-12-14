@@ -13,7 +13,9 @@ fn is_wide(data: &BandData) -> bool {
 
 // Test integer overrides before even converting to f64. Without scaling, cast
 // directly to the destination to avoid double rounding at f32 midpoints.
-#[inline(always)]
+// Outline on wasm32 to avoid duplicating the wide-dtype branches at every caller.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn native_sample<F: CopyFloat>(
     data: &BandData,
     idx: usize,
@@ -61,7 +63,8 @@ pub(crate) fn transform_wide(v: f64, nd: Option<f64>, scale: Option<(f64, f64)>)
     apply_float_transform(v, nd, scale, false) as f32
 }
 
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(crate) fn sample_at(
     data: &BandData,
     idx: usize,
