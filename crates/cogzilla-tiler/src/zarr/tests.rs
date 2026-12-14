@@ -1509,3 +1509,65 @@ async fn zarr_v3_unwritten_storage_fill_matches_written_fill_1878() {
         assert_eq!(cst_e.bands["b1"].mean, Some(2.5));
     }
 }
+
+#[tokio::test]
+async fn zarr_v2_null_fill_sparse_axes_and_data_3006() {
+    // zarr-python 3.4.2, format 2, fill_value=None, compressors=None.
+    // Default write_empty_chunks=False omits time/0, lat/0, lon/0 and temp/0.0.0.
+    let mem = MemoryByteStore::new();
+    let base = "mem://sparse.zarr";
+    let fixture = ZarrFixtureBuilder::v2()
+        .consolidated(true)
+        .array_meta("time", &[3], &[1], "<f8", &["time"], json!(null), json!({}))
+        .chunk("time", &[1], f64_le_bytes(&[12.0]))
+        .chunk("time", &[2], f64_le_bytes(&[22.0]))
+        .array_meta("lat", &[2], &[1], ">i2", &["lat"], json!(null), json!({}))
+        .chunk("lat", &[1], 1i16.to_be_bytes().to_vec())
+        .array_meta("lon", &[2], &[1], "<u8", &["lon"], json!(null), json!({}))
+        .chunk("lon", &[1], 1u64.to_le_bytes().to_vec())
+        .array_meta(
+            "temp",
+            &[3, 2, 2],
+            &[1, 2, 2],
+            "<f4",
+            &["time", "lat", "lon"],
+            json!(null),
+            json!({}),
+        )
+        .chunk("temp", &[1, 0, 0], f32_le_bytes(&[12., 0., 12., 12.]))
+        .chunk("temp", &[2, 0, 0], f32_le_bytes(&[24.; 4]));
+    insert_fixture(&mem, base, fixture);
+    let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
+    for (time, lon, expected) in [(0, 0., 0.), (12, 0., 12.), (12, 1., 0.), (22, 0., 24.)] {
+        let opts = ZarrOpenOpts {
+            sel: vec![format!("time={time}")],
+            ..ZarrOpenOpts::default_pinned()
+        };
+        let reader = ctx
+            .open_zarr(base, Some("temp"), None, &opts)
+            .await
+            .unwrap();
+        let pt = reader.point(lon, 0., &PointOpts::default()).await.unwrap();
+        assert_eq!(pt.values[0], Some(expected), "time={time} lon={lon}");
+    }
+    let reader = ctx
+        .open_zarr(base, Some("temp"), None, &ZarrOpenOpts::default_pinned())
+        .await
+        .unwrap();
+    let pts = reader
+        .timeseries_at_points(&[], true, &[(0., 0.)], None, false)
+        .await
+        .unwrap();
+    assert_eq!(pts.series[0].values, vec![Some(0.), Some(12.), Some(24.)]);
+    let opts = ZarrOpenOpts {
+        temporal_op: Some("mean".into()),
+        ..ZarrOpenOpts::default_pinned()
+    };
+    let mean = ctx
+        .open_zarr(base, Some("temp"), None, &opts)
+        .await
+        .unwrap();
+    let geobox = GeoBox::from_bbox([-0.5, -0.5, 1.5, 1.5], CrsModel::WGS84, 2, 2).unwrap();
+    let buf = mean.read(&geobox, &ReadOpts::default()).await.unwrap();
+    assert_eq!(buf.band_f32_slice(0).unwrap(), &[12., 12., 12., 8.]);
+}

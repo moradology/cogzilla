@@ -4088,3 +4088,121 @@ async fn sharded_zstd_prefix_populates_plane_cache_and_saves_range_bytes() {
     );
     assert_eq!(store.range_bytes.load(Ordering::Relaxed), fetched);
 }
+
+#[tokio::test]
+async fn v2_null_fill_numeric_zero_3006() {
+    // zarr-python 3.4.2: create_array(..., zarr_format=2, fill_value=None,
+    // chunks=(1, 1)) omits all-zero chunks and reads them back as unmasked
+    // zeros. Compare to an explicitly stored zero across all v2 numeric types.
+    for dtype in [
+        "|b1", "|i1", "|u1", "<i2", ">i2", "<i4", ">i4", "<i8", ">i8", "<u2", ">u2", "<u4", ">u4",
+        "<u8", ">u8", "<f2", ">f2", "<f4", ">f4", "<f8", ">f8", "<c8", ">c8", "<c16", ">c16",
+    ] {
+        let width = dtype[2..].parse::<usize>().unwrap();
+        let store = ZarrFixtureBuilder::v2()
+            .array_meta(
+                "a",
+                &[1, 2],
+                &[1, 1],
+                dtype,
+                &["y", "x"],
+                json!(null),
+                json!({}),
+            )
+            .chunk("a", &[0, 1], vec![0; width])
+            .array_meta("t", &[1], &[1], dtype, &["t"], json!(null), json!({}))
+            .build_memory();
+        let array = crate::ZarrArray::open(&store, "a").await.unwrap();
+        let meta = array.meta();
+        assert!(!meta.has_fill_value());
+        assert_eq!(meta.effective_nodata(), None);
+        let cf = array
+            .read_cf_window(PixelWindow::new(0..2, 0..1).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(cf.validity().unwrap(), &[true, true], "{dtype}");
+        assert_eq!(cf.value(0, 0), cf.value(1, 0), "{dtype}");
+        let wb = read_chunk_window(&store, "a", meta, 0, 0, 2, 1)
+            .await
+            .unwrap();
+        let refs = wb.block_refs();
+        let src = wb.as_band_source(&refs);
+        assert_eq!(src.sample_checked(0, 0), 0., "{dtype}");
+        assert_eq!(src.sample_checked(1, 0), 0., "{dtype}");
+
+        if matches!(meta.dtype, SampleType::Int64 | SampleType::Uint64) {
+            let exact = ChunkWindowRequest::new("a", meta, 0, 0, 2, 1)
+                .read_chunk_window_exact_int64(&store, None)
+                .await
+                .unwrap();
+            if meta.dtype == SampleType::Int64 {
+                assert_eq!(exact.sample_i64_checked(0, 0), Some(0));
+            } else {
+                assert_eq!(exact.sample_u64_checked(0, 0), Some(0));
+            }
+        }
+
+        let hierarchy = crate::ZarrHierarchy::open(&store).await.unwrap();
+        let axis = crate::read_coord_1d(&store, "t", hierarchy.array("t").unwrap()).await;
+        if meta.dtype.is_complex() {
+            assert!(matches!(axis, Err(ZarrError::UnsupportedSampleType(_))));
+        } else {
+            assert_eq!(axis.unwrap(), [0.], "{dtype}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn v2_null_fill_respects_cf_masks_3006() {
+    for attrs in [
+        json!({"_FillValue":0}),
+        json!({"missing_value":0}),
+        json!({"valid_range":[1,10]}),
+    ] {
+        let store = ZarrFixtureBuilder::v2()
+            .array_meta(
+                "a",
+                &[1, 2],
+                &[1, 1],
+                ">i2",
+                &["y", "x"],
+                json!(null),
+                attrs,
+            )
+            .chunk("a", &[0, 1], vec![0; 2])
+            .build_memory();
+        let array = crate::ZarrArray::open(&store, "a").await.unwrap();
+        let cf = array
+            .read_cf_window(PixelWindow::new(0..2, 0..1).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(cf.validity().unwrap(), &[false, false]);
+        let wb = read_chunk_window(&store, "a", array.meta(), 0, 0, 2, 1)
+            .await
+            .unwrap();
+        let refs = wb.block_refs();
+        let src = wb.as_band_source(&refs);
+        assert!(src.sample_checked(0, 0).is_nan());
+        assert!(src.sample_checked(1, 0).is_nan());
+    }
+}
+
+#[tokio::test]
+async fn v2_null_fill_does_not_invent_string_labels_3006() {
+    for dtype in ["|S3", "<U3", "|O"] {
+        let meta = ArrayMeta::from_v2_value(
+            &json!({
+                "zarr_format":2, "shape":[1], "chunks":[1], "dtype":dtype,
+                "compressor":null, "order":"C", "fill_value":null,
+                "filters":if dtype == "|O" {json!([{"id":"vlen-utf8"}])} else {json!(null)}
+            }),
+            None,
+        )
+        .unwrap();
+        let result = crate::read_coord_1d_values(&MemoryStore::new(), "t", &meta).await;
+        assert!(
+            matches!(result, Err(ZarrError::MissingChunk { .. })),
+            "{dtype}: {result:?}"
+        );
+    }
+}

@@ -2,7 +2,7 @@
 //!
 //! Fetches covering chunks concurrently through [`ZarrStore`], decodes them into
 //! [`cogzilla_codec::DecodedBand`] with exact edge dimensions and [`BlockStats`], and maps
-//! unwritten chunks (when `fill_value` is present) to `None` so downstream kernel consumers can
+//! unwritten chunks with explicit v2 fill to `None` so downstream kernel consumers can
 //! construct a `BandSource` with sparse all-nodata fast paths.
 
 use std::borrow::Cow;
@@ -866,7 +866,7 @@ impl<'a> ChunkWindowRequest<'a> {
         let effective_override = nodata_override.or(self.nodata_override);
         // The override is masked in addition to the declared sentinels.
         let req = self.coords_read_request(&window, &coords, effective_override);
-        let mut fill_probe = LazyV3FillProbe::new(self.meta, dtype, window.tile_w);
+        let mut fill_probe = LazyFillProbe::new(self.meta, dtype, window.tile_w);
         let blocks = read_chunk_coords_with_slices_and_caps_map(
             store,
             &req,
@@ -934,14 +934,14 @@ impl<'a> ChunkWindowRequest<'a> {
 
 type ResolvedWindow<'a> = (&'a ArrangedDims, &'a [(usize, u64)], ChunkWindow);
 
-struct LazyV3FillProbe<'a, T> {
+struct LazyFillProbe<'a, T> {
     meta: &'a ArrayMeta,
     dtype: SampleType,
     tile_w: u32,
     cached: Option<Option<T>>,
 }
 
-impl<'a, T> LazyV3FillProbe<'a, T> {
+impl<'a, T> LazyFillProbe<'a, T> {
     fn new(meta: &'a ArrayMeta, dtype: SampleType, tile_w: u32) -> Self {
         Self {
             meta,
@@ -959,10 +959,7 @@ impl<'a, T> LazyV3FillProbe<'a, T> {
         repeat: impl FnOnce(&T, usize, u32, u32) -> T,
     ) -> Option<T> {
         let probe = self.cached.get_or_insert_with(|| {
-            if self.meta.version != ZarrVersion::V3 {
-                return None;
-            }
-            let (buf, len) = encode_storage_fill_sample_bytes(self.meta, self.dtype)?;
+            let (buf, len) = unwritten_data_sample(self.meta, self.dtype)?;
             decode_1x1(
                 &buf[..len],
                 ChunkBlockDims {
@@ -1346,13 +1343,13 @@ async fn read_chunk_coords_with_slices_and_caps(
     let validity = PackedValidity::from_meta(req.meta, req.nodata_override);
     let tile_w = req.grid.tile_w;
     let tile_h = req.grid.tile_h;
-    // In Zarr v3, `zarr.json`'s storage `fill_value` supplies valid samples for unwritten chunks
+    // V3 storage fill and v2 implicit zero supply valid samples for unwritten chunks
     // (and missing inner chunks in a shard) unless masked by CF `_FillValue`/`missing_value`,
     // `valid_range`, `nodata_override`, or `NaN` (#1878). Probe a 1x1 sample lazily (only when an
     // absent chunk is actually encountered) and repeat the single decoded sample to the minimum
     // strided buffer length `(valid_h - 1) * tile_w + valid_w` (avoiding padded `tile_w * tile_h`
     // allocations on partial/edge chunks).
-    let mut fill_probe = LazyV3FillProbe::new(req.meta, dtype, tile_w);
+    let mut fill_probe = LazyFillProbe::new(req.meta, dtype, tile_w);
     Box::pin(read_chunk_coords_with_slices_and_caps_map(
         store,
         req,
@@ -1405,13 +1402,24 @@ fn shard_key_for_inner(
     }
 }
 
+// Explicit v2 fills are nodata in raster and temporal reads. Coordinates still
+// need the actual sample for CF decoding, so they call the encoder directly.
+fn unwritten_data_sample(meta: &ArrayMeta, dtype: SampleType) -> Option<([u8; 16], usize)> {
+    if meta.version == ZarrVersion::V2 && meta.has_fill_value() {
+        return None;
+    }
+    encode_storage_fill_sample_bytes(meta, dtype)
+}
+
 /// Encode `meta`'s storage `fill_value` into native-endian bytes for a single sample of `dtype`.
 pub(crate) fn encode_storage_fill_sample_bytes(
     meta: &ArrayMeta,
     dtype: SampleType,
 ) -> Option<([u8; 16], usize)> {
     if !meta.has_fill_value() {
-        return None;
+        return meta
+            .can_fill_missing_chunk()
+            .then_some(([0; 16], dtype.bytes_per_sample()));
     }
     let fv = meta
         .fill_value_typed
@@ -1778,7 +1786,7 @@ where
         local_non_spatial,
     } = resolve_non_spatial_pins(meta, dims, pinned, effective_chunk_shape, None)?;
 
-    let has_fill = meta.has_fill_value();
+    let has_fill = meta.can_fill_missing_chunk();
     let prefix = array_prefix.trim_matches('/');
     let concurrency = max_concurrency.max(1);
     let index_cache = Arc::new(ShardIndexCache::new());
@@ -2516,7 +2524,7 @@ where
     }
 
     // Materialize unwritten chunks (both unsharded absent keys and missing sharded inner chunks)
-    // lazily when the caller determines that Zarr v3's storage `fill_value` is valid data (#1878).
+    // lazily when the caller determines that the fill is valid data (#1878, #3006).
     if blocks.iter().any(Option::is_none) {
         for (slot, &(tx, ty)) in coords.iter().enumerate() {
             if blocks[slot].is_none() {
@@ -2781,7 +2789,7 @@ impl TemporalChunkPlan {
             dtype,
             validity: PackedValidity::from_meta(meta, nodata_override),
             scale_offset_f64,
-            has_fill: meta.has_fill_value(),
+            has_fill: meta.can_fill_missing_chunk(),
             tz_groups,
         })
     }
@@ -2963,10 +2971,8 @@ pub async fn read_timeseries_tz_slab_with_probe(
         }
     }
 
-    // Materialize unwritten Zarr v3 chunks when storage `fill_value` is valid data (#1878).
-    if meta.version == ZarrVersion::V3
-        && chunks.iter().any(Option::is_none)
-        && let Some((buf, len)) = encode_storage_fill_sample_bytes(meta, plan.dtype)
+    if chunks.iter().any(Option::is_none)
+        && let Some((buf, len)) = unwritten_data_sample(meta, plan.dtype)
     {
         let sample = &buf[..len];
         let y = plan.sample_at(sample, 0).as_f64();
@@ -3423,11 +3429,11 @@ impl<'a> TemporalWindowRequest<'a> {
         let omega = params.harmonic_omega.unwrap_or(2.0 * std::f64::consts::PI);
         let is_harmonic = op.is_harmonic();
 
-        // In Zarr v3, unwritten chunks (unsharded or missing sharded inner chunks) supply the
-        // declared storage `fill_value` unless masked by CF nodata, `valid_range`, override, or
+        // Unwritten chunks supply the v3 storage fill or v2 implicit zero
+        // unless masked by CF nodata, `valid_range`, override, or
         // `NaN` (#1878). Probe lazily on the first absent chunk so present-only reads do zero
         // extra work, and stream the constant value directly without allocating an N-D buffer.
-        let mut v3_unwritten_fill_y: Option<Option<TemporalSample>> = None;
+        let mut unwritten_fill_y: Option<Option<TemporalSample>> = None;
 
         while let Some(res) = in_flight.next().await {
             probe.check()?;
@@ -3456,14 +3462,11 @@ impl<'a> TemporalWindowRequest<'a> {
                     }
                     Some(bytes) => Samples::Decoded(bytes),
                     None => {
-                        let Some(fill) = *v3_unwritten_fill_y.get_or_insert_with(|| {
-                            (meta.version == ZarrVersion::V3)
-                                .then(|| encode_storage_fill_sample_bytes(meta, plan.dtype))
-                                .flatten()
-                                .and_then(|(buf, len)| {
-                                    let y = plan.sample_at(&buf[..len], 0);
-                                    y.as_f64().is_finite().then_some(y)
-                                })
+                        let Some(fill) = *unwritten_fill_y.get_or_insert_with(|| {
+                            unwritten_data_sample(meta, plan.dtype).and_then(|(buf, len)| {
+                                let y = plan.sample_at(&buf[..len], 0);
+                                y.as_f64().is_finite().then_some(y)
+                            })
                         }) else {
                             continue;
                         };
