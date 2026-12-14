@@ -878,4 +878,44 @@ fn wide_complex_native_pair_override() {
     assert_eq!(src.sample_complex_inbounds(2, 0), (0., 33_554_432.));
     assert_eq!(src.sample_complex_inbounds(3, 0), (-2., 0.));
     assert!(src.sample_inbounds(0, 0).is_nan());
+
+    // Overflow beyond f32::MAX on either component must normalize to (NaN, NaN).
+    let overflow_c64 = DecodedBand {
+        width: 2,
+        height: 1,
+        data: BandData::ComplexF64 {
+            re: Box::new([1e300, 2.0]),
+            im: Box::new([1.0, 1e300]),
+        },
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: 0.,
+            max: f32::INFINITY,
+        },
+    };
+    let blocks = [Some(&overflow_c64)];
+    let src = BandSource::new(2, 1, 2, 1, 0, 0, 1, 1, &blocks);
+    for x in [0, 1] {
+        let (re, im) = src.sample_complex_inbounds(x, 0);
+        assert!(re.is_nan() && im.is_nan(), "x={x}: ({re}, {im})");
+    }
+
+    let overflow_f64 = DecodedBand {
+        width: 2,
+        height: 1,
+        data: BandData::F64(Box::new([1e300, -1e300])),
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: f32::NEG_INFINITY,
+            max: f32::INFINITY,
+        },
+    };
+    let blocks = [Some(&overflow_f64)];
+    let src = BandSource::new(2, 1, 2, 1, 0, 0, 1, 1, &blocks);
+    for x in [0, 1] {
+        let (re, im) = src.sample_complex_inbounds(x, 0);
+        assert!(re.is_nan() && im.is_nan(), "x={x}: ({re}, {im})");
+    }
 }

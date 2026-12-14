@@ -663,7 +663,12 @@ impl<'a> BandSource<'a> {
         }
         if is_wide(&blk.data) {
             let (re, im) = self.complex_at(&blk.data, pidx);
-            return (re as f32, im as f32);
+            let (re, im) = (re as f32, im as f32);
+            return if re.is_finite() && im.is_finite() {
+                (re, im)
+            } else {
+                (f32::NAN, f32::NAN)
+            };
         }
         let (re, im) = blk.data.get_complex_f32(pidx);
         if !re.is_finite() || !im.is_finite() {
