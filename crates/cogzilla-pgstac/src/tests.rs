@@ -1919,3 +1919,23 @@ async fn issue_2955_deployment_faults_are_upstream_and_hide_their_text() {
         }
     }
 }
+
+#[test]
+fn pool_backend_error_is_unavailable_without_leaking_detail() {
+    let e = "port=bad".parse::<tokio_postgres::Config>().unwrap_err();
+    let msg = e.to_string();
+    let mapped = map_pool_error(deadpool::managed::PoolError::Backend(e));
+    match mapped {
+        PgStacError::Unavailable(m) => assert!(!m.contains(&msg)),
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+}
+
+#[test]
+fn lean_transport_and_timeout_failures_skip_fallback() {
+    let transport = "port=bad".parse::<tokio_postgres::Config>().unwrap_err();
+    assert!(!lean_failure_allows_fallback(&PgStacError::Db(transport)));
+    assert!(lean_failure_allows_fallback(&PgStacError::Shape(
+        "x".into()
+    )));
+}

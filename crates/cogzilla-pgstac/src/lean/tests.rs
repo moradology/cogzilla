@@ -396,3 +396,29 @@ async fn issue_2955_a_cached_plan_lists_chunks_afresh_on_every_walk() {
     }
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
+
+#[test]
+fn self_href_lookup_runs_for_file_and_local_vsi_hrefs() {
+    // Only genuinely remote schemes skip the `self` link lookup; `file://` and `/vsimem/`
+    // must reach the remote-item policy instead of leaving `self_href` NULL.
+    assert!(!SELF_HREF_WHEN_RELATIVE.contains("file"));
+    assert!(SELF_HREF_WHEN_RELATIVE.contains("'^/vsi(s3|gs|az|curl)/'"));
+    assert!(!SELF_HREF_WHEN_RELATIVE.contains("'^/vsi'"));
+}
+
+#[test]
+fn remote_item_rejects_lone_file_and_vsimem_assets() {
+    let item = MosaicItem {
+        id: "i".into(),
+        collection: None,
+        bbox: None,
+        assets: Default::default(),
+        self_href: Some("https://stac.test/c/items/i.json".into()),
+    };
+    for href in ["file:///etc/passwd", "/vsimem/x.tif"] {
+        assert!(matches!(
+            item.check_asset_href_remote_policy(href),
+            Err(PgStacError::ForbiddenLocalAsset(_))
+        ));
+    }
+}
