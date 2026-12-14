@@ -1398,4 +1398,28 @@ mod modality_selection {
         }
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn literal_unsuffixed_primary_modality_does_not_collide_with_unnamed_sentinel() {
+        let root = std::env::temp_dir().join(format!(
+            "cogzilla_ml_test_stitch_literal_sentinel_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.json"), chip_sidecar(0.0, &["s1"], false)).unwrap();
+        std::fs::write(root.join("a.safetensors"), tensor_c(1.0, 1)).unwrap();
+        std::fs::write(
+            root.join("b.json"),
+            chip_sidecar(2.0, &["<unsuffixed>"], false),
+        )
+        .unwrap();
+        std::fs::write(root.join("b.safetensors"), tensor_c(2.0, 1)).unwrap();
+        let err = load_stitch_patches(&root, None, None).unwrap_err();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            err.to_string().contains("--modality"),
+            "expected mixed-modality error for s1 vs literal <unsuffixed>, got: {err}"
+        );
+    }
 }
