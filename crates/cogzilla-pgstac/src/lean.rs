@@ -44,13 +44,17 @@ const SELF_HREF_WHEN_RELATIVE: &str = "CASE WHEN EXISTS ( \
         FROM jsonb_array_elements(COALESCE(content->'links', '[]'::jsonb)) AS l \
         WHERE l->>'rel' = 'self' LIMIT 1) END";
 
-/// What a search compiles to, and the time chunks its items are walked in.
+/// One of pgSTAC's time chunks: start, end, and whether any partition had a row in it.
+type Chunk = (Bound, Bound, bool);
+
+/// What a search compiles to. The compiled SQL is cached with the plan; the time chunks
+/// are not, because a partition created after the plan was made must be walked too.
 pub(crate) struct Plan {
     sql: String,
-    /// pgSTAC's chunks in walk order: start, end, and whether any partition had a row in
-    /// it when the plan was made. `None` when the search does not sort by time: one
-    /// query, no bounds.
-    chunks: Option<Vec<(Bound, Bound, bool)>>,
+    /// The query listing pgSTAC's chunks in walk order, run once per walk with
+    /// `where_clause`. `None` when the search does not sort by time: one query, no bounds.
+    chunker: Option<String>,
+    where_clause: String,
     /// The walk runs from the newest chunk to the oldest.
     descending: bool,
 }
@@ -302,7 +306,6 @@ impl Plan {
         client: &mut tokio_postgres::Client,
         search: &SearchRecord,
     ) -> Result<Self, PgStacError> {
-        let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
         let (where_clause, orderby) = resolve_where_orderby(client, search).await?;
         // `partition_queries` chooses by the same prefix test.
         let lead = orderby.trim_start().to_ascii_lowercase();
@@ -311,38 +314,21 @@ impl Plan {
             _ if lead.starts_with("datetime a") => Some("ASC"),
             _ => None,
         };
-        let chunks = match direction {
-            Some(direction) => {
-                // `chunker` cuts time at every partition boundary, which leaves chunks no
-                // partition has rows in (the month after the newest, always). Those are not
-                // worth a query of their own, so each is marked and read along with a
-                // neighbour. The check for a row is one index probe per chunk and does not
-                // run the search's filter.
-                let rows = client
-                    .query(
-                        &format!(
-                            "SELECT c.s, c.e, EXISTS (SELECT 1 FROM items WHERE datetime >= c.s AND datetime < c.e) \
-                             FROM chunker($1::text) c ORDER BY 1 {direction}"
-                        ),
-                        &[&where_clause],
-                    )
-                    .await?;
-                let mut chunks = Vec::with_capacity(rows.len());
-                for row in rows {
-                    chunks.push((
-                        row.try_get(0).map_err(shape)?,
-                        row.try_get(1).map_err(shape)?,
-                        row.try_get(2).map_err(shape)?,
-                    ));
-                }
-                Some(chunks)
-            }
-            None => None,
-        };
+        // `chunker` cuts time at every partition boundary, which leaves chunks no
+        // partition has rows in (the month after the newest, always). Those are not
+        // worth a query of their own, so each is marked and read along with a
+        // neighbour. The check for a row is one index probe per chunk and does not
+        // run the search's filter.
+        let chunker = direction.map(|direction| {
+            format!(
+                "SELECT c.s, c.e, EXISTS (SELECT 1 FROM items WHERE datetime >= c.s AND datetime < c.e) \
+                 FROM chunker($1::text) c ORDER BY 1 {direction}"
+            )
+        });
         // The filter is put together as `geometrysearch` and `partition_queries` do,
         // parenthesis for parenthesis. Without chunks the two times are not bounds, and are
         // compared with each other only so that both statements take the same parameters.
-        let bounds = if chunks.is_some() {
+        let bounds = if chunker.is_some() {
             "datetime >= $5 AND datetime < $6 AND "
         } else {
             "$5::timestamptz <= $6::timestamptz AND "
@@ -361,9 +347,33 @@ impl Plan {
         );
         Ok(Self {
             sql,
-            chunks,
+            chunker,
+            where_clause,
             descending: direction == Some("DESC"),
         })
+    }
+
+    /// pgSTAC's chunks as of now, in walk order; `None` when the search does not sort by
+    /// time. Asked afresh on every walk, so a newly created partition is walked at once.
+    pub(crate) async fn chunks(
+        &self,
+        client: &tokio_postgres::Client,
+    ) -> Result<Option<Vec<Chunk>>, PgStacError> {
+        let Some(chunker) = &self.chunker else {
+            return Ok(None);
+        };
+        let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
+        let rows = client.query(chunker, &[&self.where_clause]).await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.try_get(0).map_err(shape)?,
+                    row.try_get(1).map_err(shape)?,
+                    row.try_get(2).map_err(shape)?,
+                ))
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
     }
 
     /// The items of the search that add to `geometry`, in the search's order.
@@ -412,8 +422,10 @@ impl Plan {
         // chunks are read in runs of one, two, four and so on, each run one query over its
         // whole stretch of time: the rows come in the same order, a tile that fills early
         // costs one small query, and one that never fills costs a handful, not one per chunk.
+        let chunks = self.chunks(client).await?;
         let mut runs = Runs {
-            plan: self,
+            chunks: chunks.as_deref().unwrap_or(UNBOUNDED),
+            descending: self.descending,
             next: 0,
             span: 1,
         };
@@ -421,10 +433,10 @@ impl Plan {
         // pgSTAC gives its first chunk the whole scan limit and every later one what its
         // counter, which starts at one, leaves of it: one fewer. A first run that opens
         // with a chunk no partition has rows in takes its rows from a later chunk.
-        // That chunk is known empty only as of when the plan was made. If a row has come
-        // to it since, pgSTAC gives it the whole limit; the difference shows only when the
+        // That chunk is known empty only as of when the chunks were listed. If a row has
+        // come to it since, pgSTAC gives it the whole limit; the difference shows only when the
         // walk reads as many rows as it was allowed, and then the reference path answers.
-        let opens_empty = runs.chunks().first().is_some_and(|c| !c.2);
+        let opens_empty = runs.chunks.first().is_some_and(|c| !c.2);
         let first_limit = walk.scan_limit - i64::from(opens_empty);
         if let Some((start, end)) = runs.next()
             && first_limit > 0
@@ -564,32 +576,32 @@ fn deterministic_orderby(orderby: &str) -> String {
     out
 }
 
-/// The runs of a plan's chunks: one chunk with rows, then two, then four, each with the
+/// The one "chunk" of a search that does not sort by time: its bounds are not used.
+const UNBOUNDED: &[Chunk] = &[(
+    Timestamp::Value(SystemTime::UNIX_EPOCH),
+    Timestamp::Value(SystemTime::UNIX_EPOCH),
+    true,
+)];
+
+/// The runs of a walk's chunks: one chunk with rows, then two, then four, each with the
 /// empty chunks around it. An empty chunk costs a run nothing and is still read, so a row
-/// that has arrived in one since the plan was made is not missed.
+/// that has arrived in one since the chunks were listed is not missed.
 struct Runs<'a> {
-    plan: &'a Plan,
+    chunks: &'a [Chunk],
+    /// The walk runs from the newest chunk to the oldest.
+    descending: bool,
     next: usize,
     span: usize,
 }
 
 impl<'a> Runs<'a> {
-    fn chunks(&self) -> &'a [(Bound, Bound, bool)] {
-        const UNBOUNDED: &[(Bound, Bound, bool)] = &[(
-            Timestamp::Value(SystemTime::UNIX_EPOCH),
-            Timestamp::Value(SystemTime::UNIX_EPOCH),
-            true,
-        )];
-        self.plan.chunks.as_deref().unwrap_or(UNBOUNDED)
-    }
-
     fn more(&self) -> bool {
-        self.next < self.chunks().len()
+        self.next < self.chunks.len()
     }
 
     /// The time bounds of the next run.
     fn next(&mut self) -> Option<(&'a Bound, &'a Bound)> {
-        let chunks = self.chunks();
+        let chunks = self.chunks;
         let from = self.next;
         let mut with_rows = 0;
         while self.next < chunks.len() && (with_rows < self.span || !chunks[self.next].2) {
@@ -599,7 +611,7 @@ impl<'a> Runs<'a> {
         self.span *= 2;
         // Chunks follow one another in time, so a run's bounds are its two ends'.
         let (first, last) = (chunks.get(from)?, &chunks[self.next - 1]);
-        Some(if self.plan.descending {
+        Some(if self.descending {
             (&last.0, &first.1)
         } else {
             (&first.0, &last.1)

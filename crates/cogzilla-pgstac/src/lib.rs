@@ -219,9 +219,23 @@ pub enum PgStacError {
     ForbiddenLocalAsset(String),
 }
 
+/// Whether `code` says the database is not set up for pgSTAC (no `pgstac` schema on the
+/// `search_path`, a missing table or function) rather than that the request was bad.
+fn is_deployment_fault(code: &tokio_postgres::error::SqlState) -> bool {
+    use tokio_postgres::error::SqlState;
+    matches!(
+        *code,
+        SqlState::UNDEFINED_TABLE
+            | SqlState::UNDEFINED_FUNCTION
+            | SqlState::UNDEFINED_OBJECT
+            | SqlState::INVALID_SCHEMA_NAME
+    )
+}
+
 fn classify_sql_state(code: &tokio_postgres::error::SqlState) -> ErrorKind {
     use tokio_postgres::error::SqlState;
     match *code {
+        _ if is_deployment_fault(code) => ErrorKind::Upstream,
         SqlState::QUERY_CANCELED => ErrorKind::Timeout,
         SqlState::INSUFFICIENT_PRIVILEGE
         | SqlState::INVALID_AUTHORIZATION_SPECIFICATION
@@ -250,9 +264,12 @@ impl PgStacError {
     }
 
     /// The message Postgres itself raised, when the failure came from the server (a bad
-    /// filter, an unknown queryable). These describe the request, not the deployment.
+    /// filter, an unknown queryable). These describe the request, not the deployment, so
+    /// a fault in the deployment (a missing schema, table or function) has none.
     pub fn server_message(&self) -> Option<&str> {
-        self.as_db_error().map(|d| d.message())
+        self.as_db_error()
+            .filter(|d| !is_deployment_fault(d.code()))
+            .map(|d| d.message())
     }
 
     /// The error Postgres raised, plain or shared between coalesced requests.

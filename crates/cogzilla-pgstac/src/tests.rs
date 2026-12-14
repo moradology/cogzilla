@@ -1859,3 +1859,63 @@ fn issue_2827_search_pages_end_in_a_hash_tie_breaker() {
         "ORDER BY metadata->>($3::text) ASC, usecount DESC, metadata->>($4::text) DESC, hash ASC"
     );
 }
+
+#[tokio::test]
+async fn issue_2955_deployment_faults_are_upstream_and_hide_their_text() {
+    for (code, message, kind) in [
+        (
+            "42P01",
+            "relation \"items\" does not exist",
+            ErrorKind::Upstream,
+        ),
+        (
+            "42883",
+            "function chunker(text) does not exist",
+            ErrorKind::Upstream,
+        ),
+        (
+            "42704",
+            "type \"pgstac.x\" does not exist",
+            ErrorKind::Upstream,
+        ),
+        (
+            "3F000",
+            "no schema has been selected to create in",
+            ErrorKind::Upstream,
+        ),
+        (
+            "42601",
+            "syntax error at or near \"(\"",
+            ErrorKind::InvalidInput,
+        ),
+        (
+            "42703",
+            "column \"nope\" does not exist",
+            ErrorKind::InvalidInput,
+        ),
+        (
+            "22P02",
+            "invalid input syntax for type json",
+            ErrorKind::InvalidInput,
+        ),
+        (
+            "42501",
+            "permission denied for table items",
+            ErrorKind::Forbidden,
+        ),
+        (
+            "57014",
+            "canceling statement due to statement timeout",
+            ErrorKind::Timeout,
+        ),
+    ] {
+        let exposed = (kind != ErrorKind::Upstream).then_some(message);
+        for err in [
+            PgStacError::Db(server_error(code, message).await),
+            PgStacError::SharedDb(Arc::new(server_error(code, message).await)),
+        ] {
+            assert_eq!(err.kind(), kind, "{code}: {err:?}");
+            assert_eq!(err.server_message(), exposed, "{code}");
+        }
+    }
+}
