@@ -269,6 +269,17 @@ impl<S: DatasetStore> DatasetReader for Dataset<S> {
         dispatch_dataset!(self, r => r.try_info())
     }
 
+    #[cfg(feature = "polygon-stats")]
+    async fn native_stats_dims(
+        &self,
+        bounds: [f64; 4],
+        width: Option<u32>,
+        height: Option<u32>,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<(u32, u32), TilerError> {
+        dispatch_dataset!(self, r => r.native_stats_dims(bounds, width, height, ortho).await)
+    }
+
     fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         dispatch_dataset!(self, r => r.working_mem())
     }
@@ -310,6 +321,19 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
         (**self).try_info()
+    }
+
+    #[cfg(feature = "polygon-stats")]
+    async fn native_stats_dims(
+        &self,
+        bounds: [f64; 4],
+        width: Option<u32>,
+        height: Option<u32>,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<(u32, u32), TilerError> {
+        (**self)
+            .native_stats_dims(bounds, width, height, ortho)
+            .await
     }
 
     fn read(

@@ -903,8 +903,9 @@ async fn issue_3015_temporal_native_window_errors_and_tolerance() {
         make_window("2024-02", Selection::First),
         make_window("2024-08", Selection::First),
     ];
-    let query = async |catalog: &TemporalTestCatalog, tolerate| {
+    let query = async |catalog: &TemporalTestCatalog, tolerate, quality_expr| {
         let mut opts = make_default_opts("t2_b1 - t1_b1");
+        opts.quality_expr = quality_expr;
         opts.tolerate_asset_failure = tolerate;
         composite_temporal_for_bbox(
             &ctx,
@@ -921,8 +922,10 @@ async fn issue_3015_temporal_native_window_errors_and_tolerance() {
         .await
     };
     let empty = TemporalTestCatalog::new(vec![]);
-    assert!(matches!(query(&empty, false).await,
+    assert!(matches!(query(&empty, false, None).await,
         Err(TilerError::NotFound(msg)) if msg == "no matching scenes in temporal windows"));
+    assert!(matches!(query(&empty, false, Some("b1")).await,
+        Err(TilerError::BadRequest(msg)) if msg.contains("quality_expr")));
     let scene = |uri: &str, date: &str| TimedScene {
         uri: uri.into(),
         bbox_3857: wgs84_bbox_to_3857(bbox),
@@ -934,10 +937,10 @@ async fn issue_3015_temporal_native_window_errors_and_tolerance() {
         scene(good, "2024-08-01T00:00:00Z"),
     ]);
     assert!(matches!(
-        query(&catalog, false).await,
+        query(&catalog, false, None).await,
         Err(TilerError::Io(_))
     ));
-    let (_, w, h) = query(&catalog, true).await.unwrap();
+    let (_, w, h) = query(&catalog, true, None).await.unwrap();
     assert_eq!((w, h), (8, 8));
 }
 

@@ -874,7 +874,7 @@ async fn issue_3015_partial_overlap() {
 async fn issue_3015_mosaic_and_polygon_native_grid() {
     let ctx = issue_3015_context();
     let bounds = [15., 45., 15.1, 45.1];
-    let catalog = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+    let catalog: Arc<dyn SceneCatalog> = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
         uri: "mem://scene/red.tif".into(),
         bbox_3857: wgs84_bbox_to_3857(bounds),
         priority: 1,
@@ -899,6 +899,18 @@ async fn issue_3015_mosaic_and_polygon_native_grid() {
             .await
             .unwrap();
     assert!((mosaic_stats["b1"]["count"].as_f64().unwrap() - 32.).abs() < 1e-6);
+    let dataset = cogzilla_tiler::Dataset::Mosaic(Arc::new(mosaic));
+    let wrapped =
+        compute_dataset_polygon_stats(&dataset, &poly, bbox, 0, &ReadOpts::default(), &opts.stats)
+            .await
+            .unwrap();
+    assert_eq!(wrapped["b1"]["count"], mosaic_stats["b1"]["count"]);
+    let erased = cogzilla_tiler::Dataset::<MemoryByteStore>::custom(dataset);
+    let custom =
+        compute_dataset_polygon_stats(&erased, &poly, bbox, 0, &ReadOpts::default(), &opts.stats)
+            .await
+            .unwrap();
+    assert_eq!(custom["b1"]["count"], mosaic_stats["b1"]["count"]);
     let stats =
         compute_dataset_polygon_stats(&reader, &poly, bbox, 0, &ReadOpts::default(), &opts.stats)
             .await
