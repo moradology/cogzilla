@@ -14,16 +14,16 @@ fn make_geotiff(width: u32, height: u32, fill: u8) -> Vec<u8> {
 fn zonal_stats_honours_exact_and_resample() {
     Python::initialize();
     let raw_tif = make_geotiff(16, 16, 50);
-    // Right triangle covering half of [0, 0, 16, 16]: exact area = 128.0 px on 16x16 grid,
-    // while pixel-center containment excludes the 16 diagonal boundary pixels (or includes a
-    // strictly integer count different from the fractional triangle area when slightly skewed).
+    // Right trapezoid covering [0, 0, 16, 16] with top edge [10.3, 16.0]:
+    // exact area = 0.5 * (16.0 + 5.7) * 16.0 = 173.6 px (strictly fractional),
+    // while pixel-center containment returns an integer count.
     let geojson = r#"{
             "type": "Feature",
             "id": "tri",
             "properties": {},
             "geometry": {
                 "type": "Polygon",
-                "coordinates": [[[0.0, 0.0], [16.0, 0.0], [16.0, 15.6], [0.0, 0.0]]]
+                "coordinates": [[[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [10.3, 16.0], [0.0, 0.0]]]
             }
         }"#;
 

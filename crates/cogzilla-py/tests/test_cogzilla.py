@@ -621,7 +621,7 @@ def test_zonal_stats_exact_vs_non_exact_and_resample():
         "properties": {},
         "geometry": {
             "type": "Polygon",
-            "coordinates": [[[0.0, 0.0], [16.0, 0.0], [16.0, 15.6], [0.0, 0.0]]],
+            "coordinates": [[[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [10.3, 16.0], [0.0, 0.0]]],
         },
     }
     exact_row = cogzilla.zonal_stats(
