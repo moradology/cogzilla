@@ -12,8 +12,9 @@ pub use cogzilla_raster::ComplexMode;
 use crate::source::BandSource;
 
 use super::{
-    ResampleFloat, ResampleMode, SingleBandStyle, coord_plan_scale, empty_tile_bytes,
-    for_each_pixel_in_row, kernel_widens, nearest_index, render_plane_single,
+    ResampleFloat, ResampleMode, SingleBandStyle, coord_plan_scale, cubic_weights,
+    empty_tile_bytes, for_each_pixel_in_row, kernel_widens, nearest_index, render_plane_single,
+    widened::{WIDE_MAX_TAPS, widened_axis_taps_f64, widened_scale},
 };
 
 /// Project a single interpolated `(re, im)` pair to the requested scalar [`ComplexMode`].
@@ -176,107 +177,213 @@ fn sample_pair_f64(
     if !u.is_finite() || !v.is_finite() {
         return (f64::NAN, f64::NAN);
     }
-    let radius = match mode {
+    match mode {
         ResampleMode::Average | ResampleMode::Mode | ResampleMode::Rms | ResampleMode::Sum => {
-            return eval_footprint_pair(src, u, v, scale_x, scale_y, mode);
+            eval_footprint_pair(src, u, v, scale_x, scale_y, mode)
         }
         ResampleMode::Min
         | ResampleMode::Max
         | ResampleMode::Med
         | ResampleMode::Q1
-        | ResampleMode::Q3 => {
-            return (f64::NAN, f64::NAN);
+        | ResampleMode::Q3 => (f64::NAN, f64::NAN),
+        _ if !src.contains_sample_f64(f64::from(u), f64::from(v)) => (f64::NAN, f64::NAN),
+        ResampleMode::Nearest => src.sample_complex_f64_checked(nearest_index(u), nearest_index(v)),
+        _ if kernel_widens(mode, scale_x, scale_y) => {
+            pair_widened(src, f64::from(u), f64::from(v), scale_x, scale_y, mode)
         }
-        ResampleMode::Nearest if src.contains_sample(u, v) => {
-            return src.sample_complex_f64_checked(nearest_index(u), nearest_index(v));
-        }
-        ResampleMode::Nearest => return (f64::NAN, f64::NAN),
-        ResampleMode::Bilinear | ResampleMode::Gauss => 1.0,
-        ResampleMode::Cubic | ResampleMode::CubicSpline => 2.0,
-        ResampleMode::Lanczos => 3.0,
-    };
-    let widened = kernel_widens(mode, scale_x, scale_y);
-    if !widened && !src.contains_sample(u, v) {
-        return (f64::NAN, f64::NAN);
+        _ => pair_unwidened(src, f64::from(u), f64::from(v), mode),
     }
-    let (sx, sy) = if widened {
-        (
-            f64::from(scale_x.abs().max(1.0)),
-            f64::from(scale_y.abs().max(1.0)),
-        )
-    } else {
-        (1.0, 1.0)
-    };
-    let rx = (radius * sx).ceil() as i32;
-    let ry = (radius * sy).ceil() as i32;
-    let (cx, cy) = if mode == ResampleMode::Gauss {
-        (u.round() as i32, v.round() as i32)
-    } else {
-        (u.floor() as i32, v.floor() as i32)
-    };
-    let (sample_x, sample_y) = (f64::from(u), f64::from(v));
-    let weight_fn = |d: f64| -> f64 {
-        let ad = d.abs();
-        match mode {
-            ResampleMode::Bilinear => (1.0 - ad).max(0.0),
-            ResampleMode::Cubic => {
-                if ad < 1.0 {
-                    (1.5 * ad - 2.5) * ad * ad + 1.0
-                } else if ad < 2.0 {
-                    ((-0.5 * ad + 2.5) * ad - 4.0) * ad + 2.0
-                } else {
-                    0.0
-                }
-            }
-            ResampleMode::CubicSpline => {
-                if ad < 1.0 {
-                    (3.0 * ad * ad * ad - 6.0 * ad * ad + 4.0) / 6.0
-                } else if ad < 2.0 {
-                    let omt = 2.0 - ad;
-                    (omt * omt * omt) / 6.0
-                } else {
-                    0.0
-                }
-            }
-            ResampleMode::Lanczos => f64::lanczos3_weight(ad),
-            ResampleMode::Gauss => (-(8.0 / 9.0) * d * d).exp(),
-            _ => unreachable!(),
+}
+
+/// Weighted `(re, im)` accumulator mirroring the scalar samplers' `(sum, valid_weight)` pair.
+#[derive(Default)]
+struct PairAcc {
+    re: f64,
+    im: f64,
+    wsum: f64,
+}
+
+impl PairAcc {
+    #[inline(always)]
+    fn add(&mut self, src: &BandSource<'_>, x: i32, y: i32, w: f64) {
+        let (re, im) = src.sample_complex_f64_checked(x, y);
+        if re.is_finite() && im.is_finite() {
+            self.re += re * w;
+            self.im += im * w;
+            self.wsum += w;
         }
-    };
-    let mut sre = 0.0f64;
-    let mut sim = 0.0f64;
-    let mut wsum = 0.0f64;
-    let mut wtot = 0.0f64;
-    for j in -ry..=ry {
-        let py = cy + j;
-        let wy = weight_fn((py as f64 - sample_y) / sy);
-        if wy == 0.0 {
-            continue;
-        }
-        for i in -rx..=rx {
-            let px = cx + i;
-            let wx = weight_fn((px as f64 - sample_x) / sx);
-            if wx == 0.0 {
-                continue;
-            }
+    }
+
+    #[inline(always)]
+    fn normalized(&self) -> (f64, f64) {
+        (self.re / self.wsum, self.im / self.wsum)
+    }
+}
+
+#[inline(always)]
+fn in_raster(src: &BandSource<'_>, x: i32, y: i32) -> bool {
+    (0..src.ifd_w()).contains(&x) && (0..src.ifd_h()).contains(&y)
+}
+
+/// `(re, im)` twin of the scalar `f64` bilinear stencil: at least half the in-raster weight must
+/// be valid, so interior nodata collars do not bloat while raster corners stay intact.
+fn pair_bilinear(src: &BandSource<'_>, u: f64, v: f64) -> (f64, f64) {
+    let (x0, y0) = (u.floor(), v.floor());
+    let (fx, fy) = (u - x0, v - y0);
+    let (x0, y0) = (x0 as i32, y0 as i32);
+    let mut acc = PairAcc::default();
+    let mut in_wtot = 0.0f64;
+    for (dy, wy) in [1.0 - fy, fy].into_iter().enumerate() {
+        for (dx, wx) in [1.0 - fx, fx].into_iter().enumerate() {
+            let (x, y) = (x0 + dx as i32, y0 + dy as i32);
             let w = wx * wy;
-            wtot += w;
-            let (re, im) = src.sample_complex_f64_checked(px, py);
-            if re.is_finite() && im.is_finite() {
-                sre += re * w;
-                sim += im * w;
-                wsum += w;
-            } else if mode == ResampleMode::Cubic && !widened {
-                return sample_pair_f64(src, u, v, 1.0, 1.0, ResampleMode::Bilinear);
+            if w != 0.0 && in_raster(src, x, y) {
+                in_wtot += w;
+                acc.add(src, x, y, w);
             }
         }
     }
-    if wsum > 1e-12 && ((!widened && mode == ResampleMode::Bilinear) || wsum >= 0.5 * wtot) {
-        (sre / wsum, sim / wsum)
-    } else if mode == ResampleMode::Lanczos && !widened {
-        sample_pair_f64(src, u, v, 1.0, 1.0, ResampleMode::Bilinear)
+    if acc.wsum >= 0.5 * in_wtot && acc.wsum > f64::POINT_WEIGHT_EPS {
+        acc.normalized()
     } else {
         (f64::NAN, f64::NAN)
+    }
+}
+
+/// `(re, im)` twin of `sample_general_unwidened_impl::<f64>` for the fixed point kernels.
+fn pair_unwidened(src: &BandSource<'_>, u: f64, v: f64, mode: ResampleMode) -> (f64, f64) {
+    let (x0, y0) = (u.floor() as i32, v.floor() as i32);
+    let (fx, fy) = (u - u.floor(), v - v.floor());
+    let mut acc = PairAcc::default();
+    let mut in_wtot = 0.0f64;
+    match mode {
+        ResampleMode::Bilinear => pair_bilinear(src, u, v),
+        ResampleMode::Cubic => {
+            // Unnormalised Catmull–Rom; any missing or out-of-raster tap falls back to bilinear.
+            let (wx, wy) = (cubic_weights(fx), cubic_weights(fy));
+            for (dy, wy) in wy.into_iter().enumerate() {
+                if wy == 0.0 {
+                    continue;
+                }
+                for (dx, wx) in wx.into_iter().enumerate() {
+                    if wx == 0.0 {
+                        continue;
+                    }
+                    let (x, y) = (x0 + dx as i32 - 1, y0 + dy as i32 - 1);
+                    let (re, im) = src.sample_complex_f64_checked(x, y);
+                    if !(re.is_finite() && im.is_finite()) {
+                        return pair_bilinear(src, u, v);
+                    }
+                    acc.re += re * (wx * wy);
+                    acc.im += im * (wx * wy);
+                }
+            }
+            (acc.re, acc.im)
+        }
+        ResampleMode::CubicSpline => {
+            let (wx, wy) = (f64::cubic_spline_weights(fx), f64::cubic_spline_weights(fy));
+            for (j, wyj) in wy.into_iter().enumerate() {
+                for (i, wxi) in wx.into_iter().enumerate() {
+                    let (x, y) = (x0 + i as i32 - 1, y0 + j as i32 - 1);
+                    if in_raster(src, x, y) {
+                        in_wtot += wxi * wyj;
+                        acc.add(src, x, y, wxi * wyj);
+                    }
+                }
+            }
+            if acc.wsum >= 0.5 * in_wtot && acc.wsum > f64::POINT_WEIGHT_EPS {
+                acc.normalized()
+            } else {
+                (f64::NAN, f64::NAN)
+            }
+        }
+        ResampleMode::Lanczos => {
+            let lanczos = |f: f64| {
+                std::array::from_fn::<f64, 6, _>(|k| f64::lanczos3_weight(k as f64 - 2.0 - f))
+            };
+            let (wx, wy) = (lanczos(fx), lanczos(fy));
+            for (j, wyj) in wy.into_iter().enumerate() {
+                for (i, wxi) in wx.into_iter().enumerate() {
+                    let w = wxi * wyj;
+                    if w != 0.0 {
+                        acc.add(src, x0 + i as i32 - 2, y0 + j as i32 - 2, w);
+                    }
+                }
+            }
+            // Lanczos weights sum to ~1, so like the scalar sampler this needs half the full
+            // kernel weight on valid pixels and otherwise falls back to bilinear.
+            if acc.wsum >= 0.5 {
+                acc.normalized()
+            } else {
+                pair_bilinear(src, u, v)
+            }
+        }
+        ResampleMode::Gauss => {
+            let (cx, cy) = (u.round() as i32, v.round() as i32);
+            for y in cy - 1..=cy + 1 {
+                for x in cx - 1..=cx + 1 {
+                    if in_raster(src, x, y) {
+                        let (dx, dy) = (f64::from(x) - u, f64::from(y) - v);
+                        let w = (f64::GAUSS_NEG_COEFF * (dx * dx + dy * dy)).exp();
+                        in_wtot += w;
+                        acc.add(src, x, y, w);
+                    }
+                }
+            }
+            if acc.wsum >= 0.5 * in_wtot && acc.wsum > f64::POINT_WEIGHT_EPS {
+                acc.normalized()
+            } else {
+                (f64::NAN, f64::NAN)
+            }
+        }
+        _ => (f64::NAN, f64::NAN),
+    }
+}
+
+/// `(re, im)` twin of the `f64` widened convolution sampler: GDAL kernel scale capped at
+/// `WIDE_MAX_TAPS`, positive kernels (`Bilinear`, `CubicSpline`) need half the in-raster weight,
+/// and negative-lobe kernels (`Cubic`, `Lanczos`) need half the full kernel weight or fall back to
+/// the widened tent.
+fn pair_widened(
+    src: &BandSource<'_>,
+    u: f64,
+    v: f64,
+    scale_x: f32,
+    scale_y: f32,
+    mode: ResampleMode,
+) -> (f64, f64) {
+    let mut wx = [0.0f64; WIDE_MAX_TAPS];
+    let mut wy = [0.0f64; WIDE_MAX_TAPS];
+    let (x0, nx) = widened_axis_taps_f64(mode, u, widened_scale(mode, scale_x), &mut wx);
+    let (y0, ny) = widened_axis_taps_f64(mode, v, widened_scale(mode, scale_y), &mut wy);
+    let (wx, wy) = (&wx[..nx], &wy[..ny]);
+    let wtot = wx.iter().sum::<f64>() * wy.iter().sum::<f64>();
+    let in_axis = |start: i32, w: &[f64], lim: i32| -> f64 {
+        w.iter()
+            .enumerate()
+            .filter(|&(i, _)| (0..lim).contains(&(start + i as i32)))
+            .map(|(_, &w)| w)
+            .sum()
+    };
+    let in_wtot = in_axis(x0, wx, src.ifd_w()) * in_axis(y0, wy, src.ifd_h());
+    let mut acc = PairAcc::default();
+    for (j, &wyj) in wy.iter().enumerate() {
+        let y = y0 + j as i32;
+        if !(0..src.ifd_h()).contains(&y) {
+            continue;
+        }
+        for (i, &wxi) in wx.iter().enumerate() {
+            acc.add(src, x0 + i as i32, y, wxi * wyj);
+        }
+    }
+    let positive = matches!(mode, ResampleMode::Bilinear | ResampleMode::CubicSpline);
+    let need = if positive { in_wtot } else { wtot };
+    if acc.wsum >= 0.5 * need && acc.wsum > 1e-6 {
+        acc.normalized()
+    } else if positive {
+        (f64::NAN, f64::NAN)
+    } else {
+        pair_widened(src, u, v, scale_x, scale_y, ResampleMode::Bilinear)
     }
 }
 

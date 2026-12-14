@@ -200,3 +200,140 @@ fn coherence_sliding_window_resists_vertical_corner_and_signed_cancellation() {
         out_s[1]
     );
 }
+
+fn f64_band(data: BandData, w: u32, h: u32) -> DecodedBand {
+    DecodedBand {
+        data,
+        width: w,
+        height: h,
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: false,
+            min: -100.0,
+            max: 100.0,
+        },
+    }
+}
+
+/// Differential oracle: complex `(re, im)` resampling must equal the scalar `f64` sampler run
+/// independently on the `re` and `im` planes, for every point kernel, unwidened and widened
+/// (including scales far past `WIDE_MAX_TAPS`), across interior nodata holes, raster corners
+/// and border strips.
+#[test]
+fn complex_pair_resampling_matches_scalar_f64_oracle_per_component() {
+    let (w, h) = (13u32, 11u32);
+    let n = (w * h) as usize;
+    let hole = |x: u32, y: u32| (5..=6).contains(&x) && (4..=5).contains(&y) || (x, y) == (0, 7);
+    let field = |x: u32, y: u32, k: f64| {
+        if hole(x, y) {
+            f64::NAN
+        } else {
+            (f64::from(x) * 0.7 + k).sin() * 10.0 + f64::from(y) * k
+        }
+    };
+    let re: Vec<f64> = (0..n)
+        .map(|i| field(i as u32 % w, i as u32 / w, 1.3))
+        .collect();
+    let im: Vec<f64> = (0..n)
+        .map(|i| field(i as u32 % w, i as u32 / w, -0.6))
+        .collect();
+    let zeros: Vec<f64> = re
+        .iter()
+        .map(|v| if v.is_nan() { f64::NAN } else { 0.0 })
+        .collect();
+    let complex = |re: &[f64], im: &[f64]| {
+        f64_band(
+            BandData::ComplexF64 {
+                re: re.to_vec().into_boxed_slice(),
+                im: im.to_vec().into_boxed_slice(),
+            },
+            w,
+            h,
+        )
+    };
+    let scalar = |v: &[f64]| f64_band(BandData::F64(v.to_vec().into_boxed_slice()), w, h);
+    // (complex band, scalar oracle for re, scalar oracle for im)
+    let cases = [
+        (complex(&re, &zeros), scalar(&re), scalar(&zeros)),
+        (complex(&zeros, &im), scalar(&zeros), scalar(&im)),
+        (complex(&re, &im), scalar(&re), scalar(&im)),
+    ];
+    // Raster corners, border strips, the area around the interior hole and generic points.
+    let mut pts = vec![];
+    for &u in &[-0.5, -0.3, 0.0, 0.4, 4.3, 4.6, 5.5, 7.2, 11.8, 12.0, 12.5] {
+        for &v in &[-0.5, -0.2, 0.0, 3.4, 4.5, 6.3, 6.9, 9.7, 10.0, 10.5] {
+            pts.push((u as f32, v as f32));
+        }
+    }
+    let close =
+        |a: f64, b: f64| (a.is_nan() && b.is_nan()) || (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+    let mut checked = 0usize;
+    for (cband, rband, iband) in &cases {
+        let ptrs = [[Some(cband)], [Some(rband)], [Some(iband)]];
+        let [csrc, rsrc, isrc] = ptrs.each_ref().map(|p| make_complex_src(p, w, h));
+        for mode in [
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+            ResampleMode::CubicSpline,
+            ResampleMode::Lanczos,
+            ResampleMode::Gauss,
+        ] {
+            for scale in [1.0f32, 2.5, 4.0, 500.0] {
+                for &(u, v) in &pts {
+                    let (got_re, got_im) = sample_pair_f64(&csrc, u, v, scale, scale, mode);
+                    let (u64_, v64) = (f64::from(u), f64::from(v));
+                    let s = f64::from(scale);
+                    let want_re = crate::render::sample_f64_scaled(&rsrc, u64_, v64, s, s, mode);
+                    let want_im = crate::render::sample_f64_scaled(&isrc, u64_, v64, s, s, mode);
+                    // A pair is valid only when both components are; the oracle's NaN masks agree
+                    // because `re` and `im` share one nodata mask.
+                    assert!(
+                        close(got_re, want_re) && close(got_im, want_im),
+                        "{mode:?} scale={scale} at ({u},{v}): got ({got_re},{got_im}) want ({want_re},{want_im})"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 3 * 5 * 4 * 110);
+}
+
+#[test]
+fn complex_pair_upper_bound_matches_f64_on_large_raster_width() {
+    // 8_388_609.5 rounds to 8_388_610.0 in f32; f64 bounds must reject u = 8_388_610.0
+    // even when widened Bilinear / CubicSpline / Gauss would reach the last column.
+    let tile_w = 10u32;
+    let ifd_w = 8_388_610u32;
+    let ifd_h = 10u32;
+    let gx = (ifd_w - 1) / tile_w;
+    let block = DecodedBand {
+        width: tile_w,
+        height: ifd_h,
+        data: BandData::ComplexF64 {
+            re: vec![7.0; (tile_w * ifd_h) as usize].into_boxed_slice(),
+            im: vec![3.0; (tile_w * ifd_h) as usize].into_boxed_slice(),
+        },
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: 0.0,
+            max: 10.0,
+        },
+    };
+    let blocks = [Some(&block)];
+    let src = BandSource::new(ifd_w, ifd_h, tile_w, ifd_h, gx, 0, 1, 1, &blocks);
+    let u = 8_388_610.0f32;
+    let v = 4.0f32;
+    for (mode, sx) in [
+        (ResampleMode::Bilinear, 2.0f32),
+        (ResampleMode::CubicSpline, 1.0f32),
+        (ResampleMode::Gauss, 1.0f32),
+    ] {
+        let (re, im) = sample_pair_f64(&src, u, v, sx, 1.0, mode);
+        assert!(
+            re.is_nan() && im.is_nan(),
+            "{mode:?} sx={sx} at ({u},{v}) should be out-of-bounds NaN, got ({re},{im})"
+        );
+    }
+}
