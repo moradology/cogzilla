@@ -9,8 +9,6 @@ use cogzilla_kernel::{
     RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
 };
 
-#[cfg(feature = "zonal")]
-use crate::gpu::ReducedBandStats;
 use crate::gpu::{
     BboxCoordSource, DecodeMask, GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult,
     MultiBandCacheKey, PreparedGpuBboxJob, SlabCacheKey,
@@ -380,52 +378,6 @@ impl<'a> GpuBboxDispatcher<'a> {
             }
             _ => None,
         }
-    }
-
-    #[cfg(feature = "zonal")]
-    pub(super) fn try_stats(
-        &self,
-        bands: &RenderStyle,
-        stats_out: &GpuBboxOutput<'_>,
-    ) -> Option<ReducedBandStats> {
-        let res = match bands {
-            RenderStyle::SingleBand { band_1based, .. } => {
-                self.dispatch_single(*band_1based, stats_out)
-            }
-            RenderStyle::ExprVm { prog, .. } => self.dispatch_expr(prog, stats_out),
-            RenderStyle::Dem {
-                band_1based,
-                algorithm,
-                math,
-                ..
-            } => {
-                let dem = self.sampler.resolve_dem(*algorithm);
-                self.dispatch_dem(
-                    *band_1based,
-                    dem.algorithm,
-                    dem.dx_m,
-                    dem.dy_m,
-                    math.as_ref(),
-                    stats_out,
-                )
-            }
-            RenderStyle::Spectral {
-                expr, bands_1based, ..
-            } => self.dispatch_spectral(*expr, &bands_1based[..expr.required_bands()], stats_out),
-            RenderStyle::Speckle {
-                bands_1based,
-                algorithm,
-                post,
-                ..
-            } if bands_1based.len() <= 8
-                && !matches!(post, Some(SpectralExpr::SarRgb))
-                && (post.is_some() || bands_1based.len() == 1) =>
-            {
-                self.dispatch_speckle(bands_1based, *algorithm, *post, stats_out)
-            }
-            _ => None,
-        };
-        res.and_then(GpuBboxResult::into_stats)
     }
 
     pub(super) fn try_f32(&self, bands: &RenderStyle) -> Option<Bytes> {

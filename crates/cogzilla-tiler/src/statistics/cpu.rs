@@ -1,17 +1,13 @@
 //! CPU per-band statistics aggregation over decoded COG tiles.
 
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{BandSource, ResampleMode};
 use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions, TileStrideWindow, TileTransformParams};
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize, gpu_band_stats_to_json};
 
-use super::expr::{
-    ExprStatsParams, build_stats_separable_coords, compute_expression_statistics_cpu,
-    stats_band_blocks,
-};
+use super::expr::{ExprStatsParams, compute_expression_statistics_cpu};
 use super::tiles::StatsTiles;
-use super::{band_hist_dtype, band_unscale_needs_f64, scale_offset_needs_f64};
+use super::{band_hist_dtype, band_unscale_needs_f64};
 
 pub(super) struct CpuStatsParams<'a> {
     pub(super) cog: &'a OpenedCog,
@@ -23,81 +19,6 @@ pub(super) struct CpuStatsParams<'a> {
     pub(super) sample_dims: Option<(usize, usize)>,
     pub(super) opts: &'a StatsOptions,
     pub(super) gpu: Option<&'a crate::gpu::GpuBackend>,
-}
-
-pub(super) fn build_full_ifd_band_source<'a>(
-    ifd: &cogzilla_tiff::IfdMeta,
-    blocks: &'a [Option<&'a cogzilla_codec::DecodedBand>],
-    nodata_override: Option<f64>,
-    scale: f64,
-    offset: f64,
-) -> BandSource<'a> {
-    BandSource::new(
-        ifd.width,
-        ifd.height,
-        ifd.tile_width,
-        ifd.tile_height,
-        0,
-        0,
-        ifd.tiles_across,
-        ifd.tiles_down,
-        blocks,
-    )
-    .with_nodata_override(nodata_override)
-    .with_scale_offset_f64(scale, offset)
-}
-
-pub(super) fn run_parallel_gpu_stats<T: Sync>(
-    items: &[T],
-    eval: impl Fn(usize, &T) -> Option<(String, serde_json::Value)> + Sync,
-) -> Option<serde_json::Value> {
-    let results: Vec<Option<(String, serde_json::Value)>> = if items.len() <= 1 {
-        items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| eval(i, item))
-            .collect()
-    } else {
-        let max_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(items.len());
-        let chunk_size = items.len().div_ceil(max_threads);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = items
-                .chunks(chunk_size)
-                .enumerate()
-                .map(|(ci, chunk)| {
-                    let base = ci * chunk_size;
-                    let len = chunk.len();
-                    let eval_ref = &eval;
-                    (
-                        len,
-                        s.spawn(move || {
-                            chunk
-                                .iter()
-                                .enumerate()
-                                .map(|(j, item)| eval_ref(base + j, item))
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|(len, h)| h.join().unwrap_or_else(|_| vec![None; len]))
-                .collect()
-        })
-    };
-    if results.iter().all(Option::is_some) {
-        let mut gpu_out = serde_json::Map::new();
-        for item in results.into_iter().flatten() {
-            gpu_out.insert(item.0, item.1);
-        }
-        Some(serde_json::Value::Object(gpu_out))
-    } else {
-        None
-    }
 }
 
 pub(super) fn finalize_acc_with_optional_gpu(
@@ -320,88 +241,6 @@ pub(super) fn compute_statistics_checked(
         let b1 = (b + 1) as u16;
         selected_bands.map_or(Some(b) != alpha_idx, |sel| sel.contains(&b1))
     };
-
-    // 1-pass fused GPU fast path for unmasked float/int `/cog/statistics`:
-    // skips CPU pixel extraction and per-band Vec<f32> allocations completely, and
-    // submits multi-band requests concurrently so GpuCoalescer packs all bands into 1 submit.
-    {
-        let tile_masks_none = match &fetched {
-            StatsTiles::Chunky { tile_masks, .. } | StatsTiles::Planar { tile_masks, .. } => {
-                tile_masks.is_none()
-            }
-        };
-        if poly_mask.is_none()
-            && tile_masks_none
-            && !opts.categorical
-            && opts.histogram_edges.is_none()
-            && !matches!(
-                ifd.sample_type,
-                cogzilla_raster::SampleType::Uint8
-                    | cogzilla_raster::SampleType::Uint12
-                    | cogzilla_raster::SampleType::Uint16
-            )
-            && !ifd.sample_type.needs_f64()
-            && let Some(gpu_ref) = gpu
-        {
-            let sel_bands: Vec<usize> = (0..count).filter(|&b| is_selected_band(b)).collect();
-            let (u_cols, v_rows) = build_stats_separable_coords(ifd, step, &tile_xs, &tile_ys);
-            if !sel_bands.is_empty()
-                && u_cols.len().saturating_mul(v_rows.len()) == total_pixels
-                && !u_cols.is_empty()
-                && !v_rows.is_empty()
-            {
-                let coords = crate::gpu::BboxCoordSource::Separable {
-                    u: &u_cols,
-                    v: &v_rows,
-                };
-                let hist_bins = opts.histogram_bins.clamp(1, 1000);
-                let n_tiles = (ifd.tiles_across * ifd.tiles_down) as usize;
-                if let Some(gpu_val) = run_parallel_gpu_stats(&sel_bands, |_, &b| {
-                    let blocks = stats_band_blocks(&fetched, n_tiles, b);
-                    let (sc, off) = if unscale {
-                        let sc_f64 = cog.index.band_scale_f64(b);
-                        let off_f64 = cog.index.band_offset_f64(b);
-                        if scale_offset_needs_f64(sc_f64, off_f64) {
-                            return None;
-                        }
-                        (sc_f64, off_f64)
-                    } else {
-                        (1.0, 0.0)
-                    };
-                    let src = build_full_ifd_band_source(ifd, &blocks, nodata_override, sc, off);
-                    let gs = gpu_ref
-                        .try_render_bbox(
-                            coords,
-                            &crate::gpu::GpuBboxBands::Single {
-                                cache_key: crate::gpu::GpuBackend::cog_slab_key(
-                                    cog.id,
-                                    ifd_idx,
-                                    cogzilla_raster::DecodeMask::Apply,
-                                    b as u16,
-                                    &src,
-                                ),
-                                src: &src,
-                            },
-                            &crate::gpu::GpuBboxOutput::Stats {
-                                resample: ResampleMode::Nearest,
-                                num_bins: hist_bins,
-                                hist_range: opts.histogram_range,
-                                percentiles: &opts.percentiles,
-                            },
-                        )
-                        .and_then(crate::gpu::GpuBboxResult::into_stats)?;
-                    let bname = format!("b{}", b + 1);
-                    let dtype = cogzilla_zonal::hist_dtype_for(ifd.sample_type, unscale);
-                    Some((
-                        bname.clone(),
-                        gpu_band_stats_to_json(&gs, total_pixels, &bname, opts, dtype, None)?,
-                    ))
-                }) {
-                    return Ok(gpu_val);
-                }
-            }
-        }
-    }
 
     let mut per_band: Vec<BandStatsAcc> = (0..count)
         .map(|b| {

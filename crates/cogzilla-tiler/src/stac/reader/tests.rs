@@ -549,6 +549,12 @@ mod async_tests {
             .unwrap();
         assert!((buf.band_to_f32(0).unwrap()[0] - 0.5).abs() < 1e-4);
 
+        // Point applies the same rewritten expression as `read`: (300 - 100) / (300 + 100).
+        let pt = reader.point(1.5, 1.0, &PointOpts::default()).await.unwrap();
+        assert_eq!(pt.band_names, vec!["b1"]);
+        assert_eq!(pt.values.len(), 1);
+        assert!((pt.values[0].unwrap() - 0.5).abs() < 1e-4);
+
         // Single-band COGs without slot_bands key statistics directly by asset name.
         let stats = reader
             .statistics(&DatasetStatsOpts::default())

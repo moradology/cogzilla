@@ -92,7 +92,6 @@ async fn render_bbox_stats_core<S: CogBlockStore>(
     ))
     .await?
     {
-        BboxRenderOutput::Stats(val) => Ok(val),
         BboxRenderOutput::F32Slab(slab, _) => {
             let pixels = &slab.as_slice()[..n_px.min(slab.len())];
             Ok(compute_f32_band_stats_with_context(
