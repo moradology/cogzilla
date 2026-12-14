@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
 fn parse_s3_uri_rejects_ssrf_and_invalid_buckets() {
@@ -890,4 +891,90 @@ async fn s3_mixed_case_and_unparseable_range_headers_reject_200_1901() {
     }
 
     assert_eq!(srv.hits(), 2);
+}
+
+#[test]
+fn aws_china_regions_use_cn_dns_suffix() {
+    assert_eq!(aws_dns_suffix("cn-north-1"), "amazonaws.com.cn");
+    assert_eq!(aws_dns_suffix("cn-northwest-1"), "amazonaws.com.cn");
+    assert_eq!(aws_dns_suffix("us-east-1"), "amazonaws.com");
+    let cfg = S3Config::default();
+    let (url, host, _) = build_s3_endpoint("bkt", "a.tif", "cn-north-1", &cfg);
+    assert_eq!(host, "bkt.s3.cn-north-1.amazonaws.com.cn");
+    assert_eq!(url, "https://bkt.s3.cn-north-1.amazonaws.com.cn/a.tif");
+    let (_, host, _) = build_s3_endpoint("my.bkt", "a.tif", "cn-north-1", &cfg);
+    assert_eq!(host, "s3.cn-north-1.amazonaws.com.cn");
+    let (_, host, _) = build_s3_endpoint("bkt", "a.tif", "us-west-2", &cfg);
+    assert_eq!(host, "bkt.s3.us-west-2.amazonaws.com");
+    assert_eq!(
+        sts_endpoint_url(None, Some("regional"), Some("cn-north-1")),
+        "https://sts.cn-north-1.amazonaws.com.cn"
+    );
+}
+
+#[tokio::test]
+async fn failed_refresh_keeps_still_valid_credential() {
+    let cache: crate::cloud::SingleflightExpiringCache<AwsCredentials> = Default::default();
+    let creds = |ttl: u64| AwsCredentials {
+        access_key: "AK".into(),
+        secret_key: "SK".into(),
+        session_token: None,
+        expires_at: Some(Instant::now() + Duration::from_secs(ttl)),
+    };
+    let fresh = |c: &AwsCredentials| !c.is_expired_soon();
+    let usable = |c: &AwsCredentials| !c.is_expired();
+    // Within 60s of expiry -> needs refresh, but still usable.
+    let first = cache
+        .get_or_refresh("t", fresh, usable, || async { Ok(Some(creds(30))) })
+        .await
+        .unwrap();
+    assert_eq!(first.access_key, "AK");
+    // Failed refresh (Err) keeps the cached credential.
+    let calls = AtomicUsize::new(0);
+    let got = cache
+        .get_or_refresh("t", fresh, usable, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(CredentialError::new("t", "x", "boom"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(got.access_key, "AK");
+    // Retry is scheduled: a second call within backoff doesn't refetch.
+    cache
+        .get_or_refresh("t", fresh, usable, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(creds(3600)))
+        })
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(cache.last_error().is_none());
+
+    // Ok(None) also keeps it.
+    let cache2: crate::cloud::SingleflightExpiringCache<AwsCredentials> = Default::default();
+    cache2
+        .get_or_refresh("t", fresh, usable, || async { Ok(Some(creds(30))) })
+        .await
+        .unwrap();
+    let got = cache2
+        .get_or_refresh("t", fresh, usable, || async { Ok(None) })
+        .await
+        .unwrap();
+    assert_eq!(got.access_key, "AK");
+
+    // Truly expired credential is not served after a failed refresh.
+    let cache3: crate::cloud::SingleflightExpiringCache<AwsCredentials> = Default::default();
+    cache3
+        .get_or_refresh("t", fresh, usable, || async {
+            Ok(Some(AwsCredentials {
+                expires_at: Some(Instant::now() - Duration::from_secs(1)),
+                ..creds(0)
+            }))
+        })
+        .await
+        .unwrap();
+    let res = cache3
+        .get_or_refresh("t", fresh, usable, || async { Ok(None) })
+        .await;
+    assert!(res.is_err());
 }

@@ -112,6 +112,11 @@ impl AwsCredentials {
         Ok(self)
     }
 
+    /// True once the credential has actually expired (no refresh margin).
+    pub fn is_expired(&self) -> bool {
+        self.expires_at.is_some_and(|exp| exp <= Instant::now())
+    }
+
     pub fn is_expired_soon(&self) -> bool {
         match self.expires_at {
             Some(exp) => Instant::now() + Duration::from_secs(60) >= exp,
@@ -371,6 +376,7 @@ impl DynamicCredsCache {
             .get_or_refresh(
                 "AWS dynamic credential",
                 |c| !c.is_expired_soon(),
+                |c| !c.is_expired(),
                 || async {
                     let mut last_error: Option<CredentialError> = None;
 
@@ -478,6 +484,15 @@ pub async fn fetch_ecs_credentials(
         .ensure_valid("aws-ecs")
 }
 
+/// AWS DNS suffix for a region: China regions (`cn-*`) use `amazonaws.com.cn`.
+pub(crate) fn aws_dns_suffix(region: &str) -> &'static str {
+    if region.starts_with("cn-") {
+        "amazonaws.com.cn"
+    } else {
+        "amazonaws.com"
+    }
+}
+
 /// Resolve the AWS STS endpoint URL for `AssumeRoleWithWebIdentity`, honouring
 /// `AWS_ENDPOINT_URL_STS` and `AWS_STS_REGIONAL_ENDPOINTS` (`regional` vs `legacy`).
 fn sts_endpoint_url(
@@ -492,7 +507,7 @@ fn sts_endpoint_url(
         .map(str::trim)
         .is_some_and(|s| s.eq_ignore_ascii_case("legacy"));
     if !is_legacy && let Some(r) = region.map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("https://sts.{r}.amazonaws.com");
+        return format!("https://sts.{r}.{}", aws_dns_suffix(r));
     }
     "https://sts.amazonaws.com".to_string()
 }
@@ -942,7 +957,7 @@ pub fn build_s3_endpoint(
     } else if cfg.force_path_style || bucket_needs_path_style {
         // Dotted, underscored, or uppercase AWS bucket names fail wildcard TLS validation or
         // SigV4 host normalization under virtual-hosted addressing, so automatically use path-style.
-        let host = format!("s3.{region}.amazonaws.com");
+        let host = format!("s3.{region}.{}", aws_dns_suffix(region));
         let canonical_uri = format!("/{bucket}{encoded_key}");
         (
             format!("https://{host}{canonical_uri}"),
@@ -950,7 +965,7 @@ pub fn build_s3_endpoint(
             canonical_uri,
         )
     } else {
-        let host = format!("{bucket}.s3.{region}.amazonaws.com");
+        let host = format!("{bucket}.s3.{region}.{}", aws_dns_suffix(region));
         (format!("https://{host}{encoded_key}"), host, encoded_key)
     }
 }

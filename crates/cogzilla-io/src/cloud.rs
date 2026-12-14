@@ -413,7 +413,12 @@ pub async fn exchange_gcs_service_account_token(
 const CREDENTIAL_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(5);
 
 enum CachedExpiring<T> {
-    Value(T),
+    /// A credential. `retry_after` is set after a failed refresh while the value is still usable:
+    /// the value keeps being served until then (and until its real expiry).
+    Value {
+        value: T,
+        retry_after: Option<Instant>,
+    },
     /// Negative-cache failed metadata/SA/IMDS probes so non-cloud hosts don't serialize
     /// every public range request behind a metadata timeout.
     Unavailable {
@@ -466,10 +471,19 @@ impl<T: Clone> SingleflightExpiringCache<T> {
     fn check_cached(
         &self,
         is_fresh: &impl Fn(&T) -> bool,
+        is_usable: &impl Fn(&T) -> bool,
     ) -> Option<Result<T, Option<CredentialError>>> {
         let lock = self.cached.lock();
         match lock.as_ref() {
-            Some(CachedExpiring::Value(val)) if is_fresh(val) => Some(Ok(val.clone())),
+            Some(CachedExpiring::Value { value, retry_after }) => {
+                if is_fresh(value) {
+                    return Some(Ok(value.clone()));
+                }
+                match retry_after {
+                    Some(t) if Instant::now() < *t && is_usable(value) => Some(Ok(value.clone())),
+                    _ => None,
+                }
+            }
             Some(CachedExpiring::Unavailable {
                 retry_after,
                 last_error,
@@ -478,29 +492,49 @@ impl<T: Clone> SingleflightExpiringCache<T> {
         }
     }
 
+    /// After a failed refresh: if the cached value is still usable, keep it and schedule a short
+    /// retry instead of replacing it with `Unavailable`.
+    fn keep_usable(&self, is_usable: &impl Fn(&T) -> bool) -> Option<T> {
+        let mut lock = self.cached.lock();
+        if let Some(CachedExpiring::Value { value, retry_after }) = lock.as_mut()
+            && is_usable(value)
+        {
+            *retry_after = Some(Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF);
+            return Some(value.clone());
+        }
+        None
+    }
+
     pub(crate) async fn get_or_refresh<F, Fut>(
         &self,
         provider_label: &str,
         is_fresh: impl Fn(&T) -> bool,
+        is_usable: impl Fn(&T) -> bool,
         fetch: F,
     ) -> Result<T, Option<CredentialError>>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Option<T>, CredentialError>>,
     {
-        if let Some(hit) = self.check_cached(&is_fresh) {
+        if let Some(hit) = self.check_cached(&is_fresh, &is_usable) {
             return hit;
         }
         let _refresh_guard = self.refresh_lock.lock().await;
-        if let Some(hit) = self.check_cached(&is_fresh) {
+        if let Some(hit) = self.check_cached(&is_fresh, &is_usable) {
             return hit;
         }
         match fetch().await {
             Ok(Some(val)) => {
-                *self.cached.lock() = Some(CachedExpiring::Value(val.clone()));
+                *self.cached.lock() = Some(CachedExpiring::Value {
+                    value: val.clone(),
+                    retry_after: None,
+                });
                 Ok(val)
             }
             Ok(None) => {
+                if let Some(v) = self.keep_usable(&is_usable) {
+                    return Ok(v);
+                }
                 *self.cached.lock() = Some(CachedExpiring::Unavailable {
                     retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
                     last_error: None,
@@ -512,6 +546,9 @@ impl<T: Clone> SingleflightExpiringCache<T> {
                     "cogzilla-io: warning: {provider_label} lookup failed ({err}); backing off for {}s",
                     CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
                 );
+                if let Some(v) = self.keep_usable(&is_usable) {
+                    return Ok(v);
+                }
                 *self.cached.lock() = Some(CachedExpiring::Unavailable {
                     retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
                     last_error: Some(err.clone()),
@@ -549,6 +586,7 @@ impl SingleflightTokenCache {
             .get_or_refresh(
                 provider_label,
                 |(_, exp)| Instant::now() + Duration::from_secs(60) < *exp,
+                |(_, exp)| Instant::now() < *exp,
                 || async {
                     Ok(fetch()
                         .await?
@@ -925,6 +963,10 @@ impl GcsConfig {
 #[derive(Clone)]
 pub struct AzureConfig {
     pub endpoint_override: Option<String>,
+    /// Storage account the endpoint override (and its credentials) belong to
+    /// (`AZURE_STORAGE_ACCOUNT` or the connection string `AccountName`). When set, the override
+    /// is only used for targets naming this account; other accounts are rejected.
+    pub account: Option<String>,
     pub no_sign: bool,
     pub sas_token: Option<String>,
     pub bearer_token: Option<String>,
@@ -936,6 +978,7 @@ impl Default for AzureConfig {
     fn default() -> Self {
         Self {
             endpoint_override: None,
+            account: None,
             no_sign: false,
             sas_token: None,
             bearer_token: None,
@@ -969,6 +1012,11 @@ impl AzureConfig {
             .map(|s| s.trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| conn.resolved_endpoint());
+        let account = std::env::var("AZURE_STORAGE_ACCOUNT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| conn.account_name.clone());
         let no_sign = crate::env_parse::env_truthy("AZURE_NO_SIGN_REQUEST");
         let sas_token = std::env::var("AZURE_STORAGE_SAS_TOKEN")
             .ok()
@@ -987,6 +1035,7 @@ impl AzureConfig {
         let max_retries = crate::retry::RetryPolicy::from_env().max_retries;
         Self {
             endpoint_override,
+            account,
             no_sign,
             sas_token,
             bearer_token,
@@ -1295,10 +1344,8 @@ async fn list_azure_page(
         metrics,
         limiter,
     } = *ctx;
-    let base = cfg
-        .endpoint_override
-        .clone()
-        .unwrap_or_else(|| format!("https://{}.blob.core.windows.net", target.account));
+    let base = azure_base_url(cfg, target)?;
+    let path_prefix = azure_endpoint_path_prefix(cfg);
     let clean_url = format!("{base}/{}", target.container);
     let marker_query = marker
         .map(|marker| format!("&marker={}", encode_query_value(marker)))
@@ -1333,7 +1380,7 @@ async fn list_azure_page(
                     })?;
                     let canon_hdrs = format!("x-ms-date:{date_hdr}\nx-ms-version:{AZURE_API_VERSION}\n");
                     let canon_res = format!(
-                        "/{}/{}\ncomp:list{marker_resource}\nmaxresults:{capped}\nprefix:{}\nrestype:container",
+                        "/{}{path_prefix}/{}\ncomp:list{marker_resource}\nmaxresults:{capped}\nprefix:{}\nrestype:container",
                         target.account, target.container, target.blob
                     );
                     let sts = format!("GET\n\n\n\n\n\n\n\n\n\n\n\n{canon_hdrs}{canon_res}");
@@ -1627,6 +1674,8 @@ pub(crate) async fn fetch_gcs_object_capped_with_meta(
 
 struct AzureSharedKeySignRequest<'a> {
     account: &'a str,
+    /// Path prefix of a path-style endpoint (`/devstoreaccount1`), or `""`.
+    path_prefix: &'a str,
     container: &'a str,
     blob: &'a str,
     range_hdr: &'a str,
@@ -1648,6 +1697,7 @@ pub fn sign_azure_shared_key(
 ) -> Option<String> {
     sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
         account,
+        path_prefix: "",
         container,
         blob,
         range_hdr,
@@ -1662,6 +1712,7 @@ pub fn sign_azure_shared_key(
 fn sign_azure_shared_key_with_conditionals(req: &AzureSharedKeySignRequest<'_>) -> Option<String> {
     let AzureSharedKeySignRequest {
         account,
+        path_prefix,
         container,
         blob,
         range_hdr,
@@ -1674,7 +1725,7 @@ fn sign_azure_shared_key_with_conditionals(req: &AzureSharedKeySignRequest<'_>) 
     let key_bytes = STANDARD.decode(access_key_b64.trim()).ok()?;
     // CanonicalizedHeaders (sorted lowercase) + CanonicalizedResource
     let canonical_headers = format!("x-ms-date:{x_ms_date}\nx-ms-version:{AZURE_API_VERSION}\n");
-    let canonical_resource = format!("/{account}/{container}/{}", encode_path(blob));
+    let canonical_resource = format!("/{account}{path_prefix}/{container}/{}", encode_path(blob));
     // Azure Blob SharedKey StringToSign (GET, empty Content-Length, conditional headers in slots 7..=9, Range in slot 11):
     // VERB\nContent-Encoding\nContent-Language\nContent-Length\nContent-MD5\nContent-Type\nDate\nIf-Modified-Since\nIf-Match\nIf-None-Match\nIf-Unmodified-Since\nRange\nCanonicalizedHeaders + CanonicalizedResource
     let string_to_sign = format!(
@@ -1730,11 +1781,40 @@ pub(crate) async fn fetch_azure_range_with_meta(
     fetch_azure_inner_with_header(ctx, target, Some((start, end)), None, None, validator).await
 }
 
-fn build_azure_blob_urls(cfg: &AzureConfig, target: &AzureTarget) -> (String, String) {
-    let base = cfg
-        .endpoint_override
-        .clone()
-        .unwrap_or_else(|| format!("https://{}.blob.core.windows.net", target.account));
+/// Resolve the service base URL for `target`. The endpoint override (and the credentials that go
+/// with it) is only valid for the configured account; a different account is an error rather than
+/// silently reading the configured account's data.
+fn azure_base_url(cfg: &AzureConfig, target: &AzureTarget) -> Result<String, IoError> {
+    match &cfg.endpoint_override {
+        Some(ep) => {
+            if let Some(acct) = cfg.account.as_deref()
+                && acct != target.account
+            {
+                return Err(IoError::InvalidUri(format!(
+                    "Azure endpoint override is configured for account '{acct}' but the URI names account '{}'",
+                    target.account
+                )));
+            }
+            Ok(ep.clone())
+        }
+        None => Ok(format!("https://{}.blob.core.windows.net", target.account)),
+    }
+}
+
+/// Path prefix of a path-style endpoint (e.g. `/devstoreaccount1` for Azurite), or `""`.
+fn azure_endpoint_path_prefix(cfg: &AzureConfig) -> String {
+    cfg.endpoint_override
+        .as_deref()
+        .and_then(|ep| reqwest::Url::parse(ep).ok())
+        .map(|u| u.path().trim_end_matches('/').to_string())
+        .unwrap_or_default()
+}
+
+fn build_azure_blob_urls(
+    cfg: &AzureConfig,
+    target: &AzureTarget,
+) -> Result<(String, String), IoError> {
+    let base = azure_base_url(cfg, target)?;
     let clean_url = format!(
         "{}/{}/{}",
         base,
@@ -1748,7 +1828,7 @@ fn build_azure_blob_urls(cfg: &AzureConfig, target: &AzureTarget) -> (String, St
         url.push('?');
         url.push_str(sas);
     }
-    (clean_url, url)
+    Ok((clean_url, url))
 }
 
 fn apply_azure_blob_auth_headers(
@@ -1767,6 +1847,7 @@ fn apply_azure_blob_auth_headers(
             req = req.header("x-ms-date", &date_hdr);
             let Some(auth) = sign_azure_shared_key_with_conditionals(&AzureSharedKeySignRequest {
                 account: &target.account,
+                path_prefix: &azure_endpoint_path_prefix(cfg),
                 container: &target.container,
                 blob: &target.blob,
                 range_hdr,
@@ -1796,7 +1877,7 @@ pub(crate) async fn revalidate_azure_object(
     if validator.etag.is_none() && validator.last_modified.is_none() {
         return Ok(false);
     }
-    let (clean_url, url) = build_azure_blob_urls(ctx.cfg, target);
+    let (clean_url, url) = build_azure_blob_urls(ctx.cfg, target)?;
     let (managed_bearer, fallback_error) =
         resolve_azure_managed_bearer(ctx.client, ctx.cfg, ctx.token_cache).await;
     execute_cloud_revalidate(
@@ -2007,7 +2088,7 @@ async fn fetch_azure_inner_with_header(
     max_bytes: Option<usize>,
     validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
-    let (clean_url, url) = build_azure_blob_urls(ctx.cfg, target);
+    let (clean_url, url) = build_azure_blob_urls(ctx.cfg, target)?;
     let (managed_bearer, fallback_error) =
         resolve_azure_managed_bearer(ctx.client, ctx.cfg, ctx.token_cache).await;
     execute_cloud_get(

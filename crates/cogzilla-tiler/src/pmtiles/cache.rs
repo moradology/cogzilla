@@ -99,7 +99,7 @@ pub(crate) trait PmTilesRangeReader: Send + Sync + 'static {
 /// revalidation; generic [`cogzilla_io::ByteStore`] implementations (such as `MemoryByteStore`)
 /// use the type-erased [`PmTilesRangeReader`] variant.
 pub(crate) enum PmTilesBackend {
-    Native(CogSource),
+    Native(Box<CogSource>),
     Generic(Arc<dyn PmTilesRangeReader>),
 }
 

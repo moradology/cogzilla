@@ -281,7 +281,7 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                 Ok(Arc::new(OpenedPmTiles {
                     store_id,
                     url: url.to_string(),
-                    backend: PmTilesBackend::Native(source),
+                    backend: PmTilesBackend::Native(Box::new(source)),
                     header,
                     root_dir,
                     metadata: cell,
@@ -307,7 +307,7 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                 open_speculative_pmtiles(
                     store_id,
                     url,
-                    PmTilesBackend::Native(source),
+                    PmTilesBackend::Native(Box::new(source)),
                     scheme_tag,
                     "remote",
                     pmtiles,
