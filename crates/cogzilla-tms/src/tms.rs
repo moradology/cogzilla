@@ -1,8 +1,10 @@
-//! All 13 OGC TileMatrixSet 2.0 definitions matching TiTiler 2.4 / `morecantile`.
-//! Auto-generated from `morecantile` so every matrix's `scaleDenominator`, `cellSize`,
-//! `pointOfOrigin`, `matrixWidth`, and `matrixHeight` matches TiTiler bit-for-bit, except
-//! `GNOSISGlobalGrid` `cellSize`, which is the exact power of two `0.3515625 / 2^z` that the
-//! published decimals round, so tile footprints tile the globe without drift.
+//! The 13 OGC TileMatrixSet 2.0 definitions used by TiTiler 2.4, based on `morecantile`.
+//!
+//! For `CDB1GlobalGrid` and `GNOSISGlobalGrid`, we use exact dyadic cell sizes
+//! (`2^(-10-z)` and `0.3515625 / 2^z` degrees respectively). The rounded OGC
+//! `cellSize` values used by `morecantile` can shift tile footprints at high zoom.
+//! `WGS1984Quad`, `WorldCRS84Quad` and `WorldMercatorWGS84Quad` also use cell sizes
+//! derived from their full extents so matrix metadata agrees with tile bounds.
 
 use cogzilla_proj::edge_bounds::EdgeBoundsAcc;
 use cogzilla_proj::{CrsModel, CrsZoomExt, Projection};
@@ -454,7 +456,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "4",
         scale_denominator: 24265.723265135322_f64,
-        cell_size: 6.10351562e-05_f64,
+        cell_size: 6.103515625e-05_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -466,7 +468,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "5",
         scale_denominator: 12132.861632567661_f64,
-        cell_size: 3.05175781e-05_f64,
+        cell_size: 3.0517578125e-05_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -478,7 +480,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "6",
         scale_denominator: 6066.430816283831_f64,
-        cell_size: 1.52587891e-05_f64,
+        cell_size: 1.52587890625e-05_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -490,7 +492,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "7",
         scale_denominator: 3033.2154081419153_f64,
-        cell_size: 7.6293945e-06_f64,
+        cell_size: 7.62939453125e-06_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -502,7 +504,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "8",
         scale_denominator: 1516.6077040709577_f64,
-        cell_size: 3.8146973e-06_f64,
+        cell_size: 3.814697265625e-06_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -514,7 +516,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "9",
         scale_denominator: 758.3038520354788_f64,
-        cell_size: 1.9073486e-06_f64,
+        cell_size: 1.9073486328125e-06_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -526,7 +528,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "10",
         scale_denominator: 379.1519260177394_f64,
-        cell_size: 9.536743e-07_f64,
+        cell_size: 9.5367431640625e-07_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -538,7 +540,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "11",
         scale_denominator: 189.5759630088697_f64,
-        cell_size: 4.768372e-07_f64,
+        cell_size: 4.76837158203125e-07_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -550,7 +552,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "12",
         scale_denominator: 94.7879815044349_f64,
-        cell_size: 2.384186e-07_f64,
+        cell_size: 2.384185791015625e-07_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -562,7 +564,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "13",
         scale_denominator: 47.3939907522174_f64,
-        cell_size: 1.192093e-07_f64,
+        cell_size: 1.1920928955078125e-07_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -574,7 +576,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "14",
         scale_denominator: 23.6969953761087_f64,
-        cell_size: 5.96046e-08_f64,
+        cell_size: 5.960464477539063e-08_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -586,7 +588,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "15",
         scale_denominator: 11.8484976880544_f64,
-        cell_size: 2.98023e-08_f64,
+        cell_size: 2.9802322387695312e-08_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -598,7 +600,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "16",
         scale_denominator: 5.9242488440272_f64,
-        cell_size: 1.49012e-08_f64,
+        cell_size: 1.4901161193847656e-08_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -610,7 +612,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "17",
         scale_denominator: 2.9621244220136_f64,
-        cell_size: 7.4506e-09_f64,
+        cell_size: 7.450580596923828e-09_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -622,7 +624,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "18",
         scale_denominator: 1.4810622110068_f64,
-        cell_size: 3.7253e-09_f64,
+        cell_size: 3.725290298461914e-09_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -634,7 +636,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "19",
         scale_denominator: 0.7405311055034_f64,
-        cell_size: 1.8626e-09_f64,
+        cell_size: 1.862645149230957e-09_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -646,7 +648,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "20",
         scale_denominator: 0.3702655527517_f64,
-        cell_size: 9.313e-10_f64,
+        cell_size: 9.313225746154785e-10_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -658,7 +660,7 @@ const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef {
         id: "21",
         scale_denominator: 0.1851327763758_f64,
-        cell_size: 4.657e-10_f64,
+        cell_size: 4.656612873077393e-10_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 1024,
@@ -2634,7 +2636,7 @@ const MATRICES_GEOGRAPHIC_WGS84_QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "14",
         scale_denominator: 17061.8366707982_f64,
-        cell_size: 4.29153442382812e-05_f64,
+        cell_size: 4.291534423828125e-05_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
@@ -2645,7 +2647,7 @@ const MATRICES_GEOGRAPHIC_WGS84_QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "15",
         scale_denominator: 8530.91833539913_f64,
-        cell_size: 2.14576721191406e-05_f64,
+        cell_size: 2.1457672119140625e-05_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
@@ -2656,7 +2658,7 @@ const MATRICES_GEOGRAPHIC_WGS84_QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "16",
         scale_denominator: 4265.45916769956_f64,
-        cell_size: 1.07288360595703e-05_f64,
+        cell_size: 1.0728836059570312e-05_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
@@ -2667,7 +2669,7 @@ const MATRICES_GEOGRAPHIC_WGS84_QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "17",
         scale_denominator: 2132.72958384978_f64,
-        cell_size: 5.36441802978515e-06_f64,
+        cell_size: 5.364418029785156e-06_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
@@ -2678,7 +2680,7 @@ const MATRICES_GEOGRAPHIC_WGS84_QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "18",
         scale_denominator: 1066.36479192489_f64,
-        cell_size: 2.68220901489258e-06_f64,
+        cell_size: 2.682209014892578e-06_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
@@ -2689,7 +2691,7 @@ const MATRICES_GEOGRAPHIC_WGS84_QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "19",
         scale_denominator: 533.182395962445_f64,
-        cell_size: 1.34110450744629e-06_f64,
+        cell_size: 1.341104507446289e-06_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
@@ -2700,7 +2702,7 @@ const MATRICES_GEOGRAPHIC_WGS84_QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "20",
         scale_denominator: 266.591197981222_f64,
-        cell_size: 6.7055225372314e-07_f64,
+        cell_size: 6.705522537231445e-07_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
@@ -2711,7 +2713,7 @@ const MATRICES_GEOGRAPHIC_WGS84_QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "21",
         scale_denominator: 133.295598990611_f64,
-        cell_size: 3.3527612686157e-07_f64,
+        cell_size: 3.3527612686157227e-07_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
@@ -2722,7 +2724,7 @@ const MATRICES_GEOGRAPHIC_WGS84_QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "22",
         scale_denominator: 66.6477994953056_f64,
-        cell_size: 1.6763806343079e-07_f64,
+        cell_size: 1.6763806343078613e-07_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
@@ -2733,7 +2735,7 @@ const MATRICES_GEOGRAPHIC_WGS84_QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "23",
         scale_denominator: 33.3238997476528_f64,
-        cell_size: 8.381903171539e-08_f64,
+        cell_size: 8.381903171539307e-08_f64,
         origin_x: -180.0_f64,
         origin_y: 90.0_f64,
         tile_width: 256,
@@ -3025,7 +3027,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "0",
         scale_denominator: 559082264.028717_f64,
-        cell_size: 156543.033928041_f64,
+        cell_size: 156543.03392804062_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3036,7 +3038,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "1",
         scale_denominator: 279541132.014358_f64,
-        cell_size: 78271.5169640204_f64,
+        cell_size: 78271.51696402031_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3047,7 +3049,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "2",
         scale_denominator: 139770566.007179_f64,
-        cell_size: 39135.7584820102_f64,
+        cell_size: 39135.758482010155_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3058,7 +3060,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "3",
         scale_denominator: 69885283.0035897_f64,
-        cell_size: 19567.8792410051_f64,
+        cell_size: 19567.879241005077_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3069,7 +3071,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "4",
         scale_denominator: 34942641.5017948_f64,
-        cell_size: 9783.93962050256_f64,
+        cell_size: 9783.939620502539_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3080,7 +3082,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "5",
         scale_denominator: 17471320.7508974_f64,
-        cell_size: 4891.96981025128_f64,
+        cell_size: 4891.969810251269_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3091,7 +3093,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "6",
         scale_denominator: 8735660.37544871_f64,
-        cell_size: 2445.98490512564_f64,
+        cell_size: 2445.9849051256347_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3102,7 +3104,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "7",
         scale_denominator: 4367830.18772435_f64,
-        cell_size: 1222.99245256282_f64,
+        cell_size: 1222.9924525628173_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3113,7 +3115,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "8",
         scale_denominator: 2183915.09386217_f64,
-        cell_size: 611.49622628141_f64,
+        cell_size: 611.4962262814087_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3124,7 +3126,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "9",
         scale_denominator: 1091957.54693108_f64,
-        cell_size: 305.748113140704_f64,
+        cell_size: 305.74811314070433_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3135,7 +3137,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "10",
         scale_denominator: 545978.773465544_f64,
-        cell_size: 152.874056570352_f64,
+        cell_size: 152.87405657035217_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3146,7 +3148,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "11",
         scale_denominator: 272989.386732772_f64,
-        cell_size: 76.4370282851762_f64,
+        cell_size: 76.43702828517608_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3157,7 +3159,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "12",
         scale_denominator: 136494.693366386_f64,
-        cell_size: 38.2185141425881_f64,
+        cell_size: 38.21851414258804_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3168,7 +3170,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "13",
         scale_denominator: 68247.346683193_f64,
-        cell_size: 19.109257071294_f64,
+        cell_size: 19.10925707129402_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3179,7 +3181,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "14",
         scale_denominator: 34123.6733415964_f64,
-        cell_size: 9.55462853564703_f64,
+        cell_size: 9.55462853564701_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3190,7 +3192,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "15",
         scale_denominator: 17061.8366707982_f64,
-        cell_size: 4.77731426782351_f64,
+        cell_size: 4.777314267823505_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3201,7 +3203,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "16",
         scale_denominator: 8530.91833539913_f64,
-        cell_size: 2.38865713391175_f64,
+        cell_size: 2.3886571339117526_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3212,7 +3214,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "17",
         scale_denominator: 4265.45916769956_f64,
-        cell_size: 1.19432856695587_f64,
+        cell_size: 1.1943285669558763_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3223,7 +3225,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "18",
         scale_denominator: 2132.72958384978_f64,
-        cell_size: 0.597164283477939_f64,
+        cell_size: 0.5971642834779382_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3234,7 +3236,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "19",
         scale_denominator: 1066.36479192489_f64,
-        cell_size: 0.29858214173897_f64,
+        cell_size: 0.2985821417389691_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3245,7 +3247,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "20",
         scale_denominator: 533.182395962445_f64,
-        cell_size: 0.149291070869485_f64,
+        cell_size: 0.14929107086948454_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3256,7 +3258,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "21",
         scale_denominator: 266.591197981222_f64,
-        cell_size: 0.0746455354347424_f64,
+        cell_size: 0.07464553543474227_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3267,7 +3269,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "22",
         scale_denominator: 133.295598990611_f64,
-        cell_size: 0.0373227677173712_f64,
+        cell_size: 0.037322767717371134_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3278,7 +3280,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "23",
         scale_denominator: 66.6477994953056_f64,
-        cell_size: 0.0186613838586856_f64,
+        cell_size: 0.018661383858685567_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,
@@ -3289,7 +3291,7 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef {
         id: "24",
         scale_denominator: 33.3238997476528_f64,
-        cell_size: 0.0093306919293428_f64,
+        cell_size: 0.009330691929342784_f64,
         origin_x: -20037508.3427892_f64,
         origin_y: 20037508.3427892_f64,
         tile_width: 256,

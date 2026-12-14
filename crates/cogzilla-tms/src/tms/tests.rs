@@ -518,3 +518,40 @@ fn half_open_coverage_distinguishes_exact_boundary_from_small_positive_overlap()
         );
     }
 }
+
+#[test]
+fn tile_origin_span_matches_bounds_at_every_builtin_level() {
+    fn check(tms: &TmsDef, m: &TileMatrixDef, x: u32, y: u32) {
+        let (left, top, width, height) = tile_origin_span(m, x, y).unwrap();
+        let bounds = match m.id.parse::<u8>() {
+            Ok(z) => tms.tile_bounds(z, x, y, 0.0, m.tile_width),
+            // CDB1 also defines negative matrix IDs.
+            Err(_) => tms.tile_bounds_for_matrix(m, x, y, 0.0, m.tile_width),
+        };
+        assert_eq!(
+            bounds,
+            Some([left, top - height, left + width, top]),
+            "{} z{} ({x}, {y})",
+            tms.id,
+            m.id
+        );
+    }
+
+    for (id, z, x, y) in [
+        ("CDB1GlobalGrid", 21, 100_000_000, 100_000_000),
+        ("GNOSISGlobalGrid", 22, 1_070_529, 6_204_171),
+    ] {
+        let tms = lookup_tms(id).unwrap();
+        check(tms, tms.matrix(z).unwrap(), x, y);
+    }
+
+    for tms in ALL_TMS {
+        for m in tms.matrices {
+            let w = u32::try_from(m.matrix_width).unwrap();
+            let h = u32::try_from(m.matrix_height).unwrap();
+            for (x, y) in [(0, 0), (w / 2, h / 2), (w - 1, h - 1)] {
+                check(tms, m, x, y);
+            }
+        }
+    }
+}
