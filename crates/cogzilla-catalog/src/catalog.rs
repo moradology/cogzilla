@@ -1262,17 +1262,20 @@ impl InMemoryCatalog {
         if dt_range.is_some() && !self.has_datetimes {
             return Ok(Vec::new());
         }
+        let limit = q.scan_limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let [min_x, min_y, max_x, max_y] = q.bbox_3857;
         let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
-        let limit = q.scan_limit.unwrap_or(usize::MAX);
         let mut hit_slice = hits.finish();
+        if hit_slice.is_empty() {
+            return Ok(Vec::new());
+        }
         let sorted;
         if let Some(v) = self.datetime_order(hit_slice, q) {
             sorted = v;
             hit_slice = &sorted;
-        }
-        if hit_slice.is_empty() || limit == 0 {
-            return Ok(Vec::new());
         }
         let mut out = Vec::with_capacity(hit_slice.len().min(limit));
         for &idx in hit_slice {
@@ -1337,17 +1340,20 @@ impl InMemoryCatalog {
         if dt_range.is_some() && !self.has_datetimes {
             return Ok(Vec::new());
         }
+        let limit = q.scan_limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let [min_x, min_y, max_x, max_y] = q.bbox_3857;
         let mut hits = self.query_hits_3857(min_x, min_y, max_x, max_y);
-        let limit = q.scan_limit.unwrap_or(usize::MAX);
         let mut hit_slice = hits.finish();
+        if hit_slice.is_empty() {
+            return Ok(Vec::new());
+        }
         let sorted;
         if let Some(v) = self.datetime_order(hit_slice, q) {
             sorted = v;
             hit_slice = &sorted;
-        }
-        if hit_slice.is_empty() || limit == 0 {
-            return Ok(Vec::new());
         }
         // Hot fast path: no datetime filter and either no named assets requested or flat catalog.
         if dt_range.is_none() && (q.assets.is_empty() || self.named_assets.is_empty()) {
