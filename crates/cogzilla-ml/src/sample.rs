@@ -18,7 +18,7 @@ use crate::manifest::{ManifestPatch, write_manifest};
 use crate::morton::{SplitMix64, patch_morton_key};
 use crate::zones_loader::{load_wgs84_zones, wgs84_bbox_to_crs};
 use cogzilla_tiler::geo::wgs84_bboxes_intersect;
-use cogzilla_tiler::zones::ZoneFeature;
+use cogzilla_tiler::zones::{ZoneFeature, ZoneGeometry};
 
 /// Configuration for [`sample_patches_with_store`].
 #[derive(Debug, Clone)]
@@ -120,6 +120,7 @@ where
     };
 
     // 2. Discover scenes from GeoParquet catalog or single COG URI.
+    let mut direct_cog = None;
     let scenes = if is_geoparquet_path(&cfg.catalog) {
         query_geoparquet_extents(
             &store,
@@ -132,6 +133,11 @@ where
         let ctx = Arc::new(TilerContext::new(store.clone(), 16 * 1024 * 1024));
         let reader = CogReader::open(ctx, &cfg.catalog).await?;
         let info = reader.info();
+        // RPC/GCP datasets have no regular native grid. Keep their WGS84 footprint.
+        if let (Some(crs), Some(affine)) = (info.crs, info.native_affine) {
+            let grid = GeoBox::new(crs, affine, info.width, info.height)?;
+            direct_cog = Some((grid, canonical_bbox(info.bounds_wgs84)?.0));
+        }
         let scene = SceneExtent {
             id: cfg.catalog.clone(),
             bbox: info.bounds_wgs84,
@@ -177,6 +183,9 @@ where
     // 3. Resolve target metric CRS (`auto-utm` or explicit `EPSG:XXXX`).
     let epsg = resolve_target_epsg(&cfg.crs, span.midpoint(), south.midpoint(north))?;
     let target_crs = CrsModel::from_epsg(u32::from(epsg))?;
+    let footprint = direct_cog
+        .as_ref()
+        .and_then(|(grid, scene_span)| CogFootprint::in_crs(grid, &target_crs, *scene_span));
 
     let label_data = if let Some(uri) = &cfg.labels {
         Some(
@@ -191,11 +200,19 @@ where
         None
     };
     let mut candidates = Vec::new();
-    let crossing = span.parts().count() == 2;
+    // An explicit bbox or AOI still sets the grid origin, even if only part of
+    // it overlaps the COG. Catalog scenes provide only WGS84 extents.
+    let grids = match &footprint {
+        Some(cog) if aoi_union.is_none() => vec![cog.bounds],
+        _ => span
+            .parts()
+            .map(|(west, east)| wgs84_bbox_to_crs(&target_crs, [west, south, east, north]))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    let crossing = grids.len() > 1;
     let mut seen = HashSet::new();
     let res = cfg.resolution;
-    for (west, east) in span.parts() {
-        let native = wgs84_bbox_to_crs(&target_crs, [west, south, east, north])?;
+    for native in grids {
         for (g_col, g_row_top) in snapped_origins(native, cfg) {
             let xmin = (g_col as f64) * res;
             let ymax = (g_row_top as f64) * res;
@@ -221,7 +238,11 @@ where
             let mut matching_scenes = Vec::new();
             let mut timestamp = None;
             for sc in &scenes {
-                if wgs84_bboxes_intersect(sc.bbox, patch_wgs) {
+                let intersects = match &footprint {
+                    Some(cog) => cog.intersects(&gbox)?,
+                    None => wgs84_bboxes_intersect(sc.bbox, patch_wgs),
+                };
+                if intersects {
                     matching_scenes.push(sc.id.clone());
                     if timestamp.is_none() {
                         timestamp = sc.timestamp.clone();
@@ -359,6 +380,88 @@ fn catalog_envelope((span, s, n): (LonSpan, f64, f64)) -> [f64; 4] {
         .next()
         .expect("a longitude span has at least one part");
     [w, s, parts.next().map_or(e, |p| p.1), n]
+}
+
+/// A direct COG's extent in the sampling CRS. Reprojecting its WGS84
+/// envelope back to UTM would expand both axes and shift the patch grid.
+struct CogFootprint {
+    bounds: [f64; 4],
+    outline: Option<ZoneFeature>,
+}
+
+impl CogFootprint {
+    fn in_crs(grid: &GeoBox, target: &CrsModel, span: LonSpan) -> Option<Self> {
+        let same_crs = grid.crs == *target;
+        let bounds = grid.bounds();
+        // Keep the split WGS84 grid for wrapped longitudes and projections
+        // across the seam, where one planar envelope can span the world.
+        if (grid.crs.is_geographic() && (bounds[0] < -180.0 || bounds[2] > 180.0))
+            || (!same_crs && (span.parts().count() > 1 || span.width() >= 180.0))
+        {
+            return None;
+        }
+        if same_crs && grid.affine.is_axis_aligned() {
+            return Some(Self {
+                bounds,
+                outline: None,
+            });
+        }
+
+        // Trace the actual outer pixel edges, including rotation. Subdivide
+        // curved edges as in Transformer::bounds before taking their envelope.
+        let transform = grid.crs.transformer_to(target);
+        let steps = if same_crs { 1 } else { 16 };
+        let (w, h) = (f64::from(grid.width), f64::from(grid.height));
+        let corners = [(0., 0.), (w, 0.), (w, h), (0., h), (0., 0.)];
+        let mut ring = Vec::new();
+        for edge in corners.windows(2) {
+            let ((x, y), (end_x, end_y)) = (edge[0], edge[1]);
+            for i in 0..steps {
+                let t = f64::from(i) / f64::from(steps);
+                let (sx, sy) = grid
+                    .affine
+                    .forward(x + t * (end_x - x), y + t * (end_y - y));
+                let (dx, dy) = transform.point(sx, sy).ok()?;
+                ring.push([dx, dy]);
+            }
+        }
+        ring.push(ring[0]);
+        let geometry = ZoneGeometry::Polygon(vec![ring]);
+        Some(Self {
+            bounds: geometry.bbox()?,
+            outline: Some(ZoneFeature::new(geometry)),
+        })
+    }
+
+    fn intersects(&self, patch: &GeoBox) -> Result<bool, MlError> {
+        let [west, south, east, north] = self.bounds;
+        let bounds @ [left, bottom, right, top] = patch.bounds();
+        // Sharing an edge does not cover any pixels.
+        if right <= west || left >= east || top <= south || bottom >= north {
+            return Ok(false);
+        }
+        let Some(outline) = &self.outline else {
+            return Ok(true);
+        };
+        // Measure positive area in a single cell covering the patch. The
+        // reader's out-of-bounds check allows a half-pixel resampling margin.
+        let cell = GeoBox::from_bbox(bounds, patch.crs.clone(), 1, 1)?;
+        let burned = burn_zones_to_grid(
+            &cell.crs,
+            cell.affine,
+            1,
+            1,
+            std::slice::from_ref(outline),
+            &cell.crs,
+            BurnMode::ExactFractional {
+                attribute: None,
+                num_classes: 1,
+                class_map: None,
+                max_bytes: None,
+            },
+        )?;
+        Ok(matches!(burned, BurnedLabels::FractionalF32 { data, .. } if data[0] > 0.0))
+    }
 }
 
 fn snapped_origins(bb: [f64; 4], cfg: &SampleConfig) -> impl Iterator<Item = (i64, i64)> {

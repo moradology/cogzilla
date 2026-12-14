@@ -7,6 +7,39 @@ use cogzilla_io::MemoryByteStore;
 use cogzilla_proj::tile_bounds_3857;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 
+#[tokio::test]
+async fn bilinear_identity_utm_i16_3017() {
+    // Rasterio bilinear reprojection to the source transform preserves every sample.
+    let src: [i16; 16] = [
+        2103, 821, 66, -1382, -300, 0, 100, 500, 12, -900, 37, 800, -22, 73, 400, -1000,
+    ];
+    let (x, y) = (611_335.5, 5_157_500.0);
+    for res in [0.5, 10.0] {
+        let bounds = [x, y - 4.0 * res, x + 4.0 * res, y];
+        let store = MemoryByteStore::new();
+        store.insert(
+            "mem://utm.tif",
+            GeoTiffBuilder::new(4, 4)
+                .bounds(bounds)
+                .epsg(32633)
+                .build_typed_f64(SampleType::Int16, 1, &src.map(f64::from)),
+        );
+        let ctx = Arc::new(TilerContext::new(store, 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://utm.tif").await.unwrap();
+        let grid = GeoBox::from_bbox_epsg(bounds, 32633, 4, 4).unwrap();
+        let info = reader.try_info().unwrap();
+        assert_eq!(info.sample_type, SampleType::Int16);
+        assert_eq!(info.native_affine, Some(grid.affine));
+        let opts = ReadOpts {
+            resample: ResampleMode::Bilinear,
+            ..Default::default()
+        };
+        let buf = reader.read(&grid, &opts).await.unwrap();
+        assert!(buf.mask().is_all_valid());
+        assert_eq!(buf.band_to_f32(0).unwrap(), src.map(f32::from), "{res} m");
+    }
+}
+
 fn make_3857_tile_cog_bytes(tc: TileCoord, nodata: Option<f64>) -> Vec<u8> {
     let [min_x, min_y, max_x, max_y] = tile_bounds_3857(tc).to_array();
     GeoTiffBuilder::new(64, 64)
