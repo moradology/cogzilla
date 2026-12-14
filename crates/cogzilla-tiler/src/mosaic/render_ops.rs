@@ -11,6 +11,7 @@ use cogzilla_kernel::{
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::array_type::{DtypeRule, SceneRounding, wider_type_many};
 use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
@@ -99,36 +100,28 @@ async fn open_scene_cogs_with_headers<S: CogBlockStore>(
         .map_err(|e| asset_fetch_error(href, e))?;
         return Ok(vec![store.with_nodata(&cog, nodata)]);
     }
-    let mut js = tokio::task::JoinSet::new();
+    // Poll concurrent opens in the render task so its COG read scope sees every asset.
+    let mut opens = FuturesUnordered::new();
     for (idx, url) in scene.iter().enumerate() {
-        let cached = headers.and_then(|headers| headers.get(url));
-        let store = store.clone();
-        let url = url.clone();
-        js.spawn(async move {
-            let result = match cached {
+        opens.push(async move {
+            let result = match headers.and_then(|headers| headers.get(url)) {
                 Some(result) => result,
-                None => store.open_cog(&url, next_block_store_cog_id()).await,
+                None => store.open_cog(url, next_block_store_cog_id()).await,
             }
-            .map_err(|e| asset_fetch_error(&url, e));
+            .map_err(|e| asset_fetch_error(url, e));
             (idx, result)
         });
     }
     let mut slots: Vec<Option<Arc<OpenedCog>>> = vec![None; scene.len()];
     let mut first_err: Option<(usize, TilerError)> = None;
-    while let Some(res) = js.join_next().await {
-        match res {
-            Ok((idx, Ok(cog))) => slots[idx] = Some(store.with_nodata(&cog, nodata)),
-            Ok((_, Err(e))) if e.is_fatal() => return Err(e),
-            Ok((idx, Err(e))) => {
+    while let Some((idx, result)) = opens.next().await {
+        match result {
+            Ok(cog) => slots[idx] = Some(store.with_nodata(&cog, nodata)),
+            Err(e) if e.is_fatal() => return Err(e),
+            Err(e) => {
                 if first_err.as_ref().is_none_or(|(best, _)| idx < *best) {
                     first_err = Some((idx, e));
                 }
-            }
-            Err(e) => {
-                first_err.get_or_insert((
-                    usize::MAX,
-                    TilerError::Upstream(format!("scene open task failed: {e}")),
-                ));
             }
         }
     }

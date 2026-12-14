@@ -2,6 +2,7 @@ use crate::engine::TileEngine;
 use crate::http::query::ParsedQuery;
 use crate::http::{Resp, RespBody};
 use crate::stats::PolygonMask;
+use crate::tile_cache::{CachedTile, RenderedTile, SourceValidator};
 use bytes::Bytes;
 use cogzilla_tiler::CustomColormapLookup;
 use cogzilla_tiler::MosaicJsonCatalog;
@@ -815,6 +816,41 @@ pub(super) async fn prepare_grids(engine: &TileEngine, cogs: &[Arc<cogzilla_tile
     for cog in cogs {
         engine.tiler.prepare_grids(cog).await;
     }
+}
+
+/// Validate the COGs actually opened by the render, including fallback scenes and DEMs.
+pub(super) async fn cached_mosaic_tile<F, Fut, Product>(
+    engine: &TileEngine,
+    key: String,
+    track_reads: bool,
+    render: F,
+) -> Result<CachedTile, TilerError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Product, TilerError>>,
+    Product: Into<RenderedTile>,
+{
+    engine.sync_tile_cache_epoch();
+    if !track_reads || engine.tile_cache.max_bytes() == 0 {
+        return engine.tile_cache.get_or_render(key, render).await;
+    }
+    let validate: &SourceValidator<'_> = &|sources| {
+        Box::pin(async move {
+            let fresh = engine.store.revalidate_cog_sources(&sources).await;
+            engine.sync_tile_cache_epoch();
+            fresh
+        })
+    };
+    engine
+        .tile_cache
+        .get_or_render_with_sources(key, validate, || async {
+            let (result, sources) = engine.store.capture_cog_reads(render()).await;
+            engine.sync_tile_cache_epoch();
+            let tile = result?.into();
+            let sources = sources.filter(|sources| engine.store.cog_sources_are_current(sources));
+            Ok((tile, sources))
+        })
+        .await
 }
 
 /// Validate freshness of cached source URIs plus any optional `?dem_url=` before a

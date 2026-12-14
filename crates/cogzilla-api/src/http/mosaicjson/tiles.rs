@@ -28,7 +28,7 @@ use crate::http::ogc::{
 use crate::http::parsing::parse_tile_path;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{
-    TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache,
+    TileGridPlan, build_tile_geobox, cached_mosaic_tile, ensure_sources_fresh_for_cache,
 };
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
 use crate::http::statistics::FailedAssetSink;
@@ -38,7 +38,7 @@ use bytes::Bytes;
 use cogzilla_tiler::SampleType;
 use cogzilla_tiler::TileCoord;
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::mosaic::catalog_ops::{ResolvedMosaic, flatten_grouped_hrefs};
+use cogzilla_tiler::mosaic::catalog_ops::ResolvedMosaic;
 use cogzilla_tiler::mosaic::catalog_ops::{empty_mosaic_tile_bytes, empty_mosaic_tile_error};
 use cogzilla_tiler::mosaic::engine::MAX_MOSAIC_SCENES_PER_TILE;
 use cogzilla_tiler::mosaic::render_ops::MosaicHeaders;
@@ -310,12 +310,6 @@ pub(super) async fn render_mosaic_endpoint_tile(
             Ok(res) => res,
             Err(e) => return to_http_response(engine, Err(e), if_none_match),
         };
-        let _ = ensure_sources_fresh_for_cache(
-            engine,
-            &flatten_grouped_hrefs(&scenes),
-            pq.dem_url.as_deref(),
-        )
-        .await;
         MosaicTilePlan::OtherTms {
             epsg: u16::try_from(tms_def.epsg).unwrap_or(0),
             dst_crs: Box::new(dst_crs),
@@ -336,12 +330,6 @@ pub(super) async fn render_mosaic_endpoint_tile(
         };
         let allow_fast = scenes.len() <= MAX_MOSAIC_SCENES_PER_TILE;
         scenes.truncate(MAX_MOSAIC_SCENES_PER_TILE);
-        let _ = ensure_sources_fresh_for_cache(
-            engine,
-            &flatten_grouped_hrefs(&scenes),
-            pq.dem_url.as_deref(),
-        )
-        .await;
         MosaicTilePlan::WebMercator { scenes, allow_fast }
     };
 
@@ -353,7 +341,17 @@ pub(super) async fn render_mosaic_endpoint_tile(
         None => format!("{path}?{raw_query}{source_id}"),
     };
 
-    let cached = engine.tile_cache.get_or_render(cache_key, || Box::pin(async {
+    if pq.dem_url.is_some() {
+        let _ = ensure_sources_fresh_for_cache(engine, &[], pq.dem_url.as_deref()).await;
+    }
+
+    // Empty tiles depend only on the catalog revision already in the key.
+    let empty = match &plan {
+        MosaicTilePlan::WebMercator { scenes, .. } | MosaicTilePlan::OtherTms { scenes, .. } => {
+            scenes.is_empty()
+        }
+    };
+    let cached = cached_mosaic_tile(engine, cache_key, !empty, || Box::pin(async {
         let TileGridPlan { geobox, out_dim, out_bbox, .. } = grid;
         match plan {
             MosaicTilePlan::OtherTms { epsg, dst_crs, wgs, scenes } => {
@@ -475,8 +473,6 @@ pub(super) async fn render_mosaic_endpoint_tile(
                         unpruned_scenes.truncate(MAX_MOSAIC_SCENES_PER_TILE);
                         if unpruned_scenes != cur_scenes {
                             allow_fast = unpruned_allows_fast;
-                            let hrefs = flatten_grouped_hrefs(&unpruned_scenes);
-                            let _ = Box::pin(ensure_sources_fresh_for_cache(engine, &hrefs, pq.dem_url.as_deref())).await;
                             cur_scenes = unpruned_scenes;
                             continue;
                         }

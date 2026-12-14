@@ -333,3 +333,98 @@ async fn geoparquet_first_valid_impl() {
         "scene B (20.0) must fill scene A's left-half holes before scene C (30.0); got count_20={count_20}, count_30={count_30}"
     );
 }
+
+#[test]
+fn geoparquet_first_valid_revalidates_cached_rear_scene() {
+    run_on_large_stack(async {
+        use std::fs;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, SystemTime};
+
+        let dir = common::TempDir::new("rear_scene");
+        let front = dir.join("a.tif");
+        let rear = dir.join("b.tif");
+        let catalog = dir.join("ab.parquet");
+        let bbox = [-2.0, -2.0, 48.0, 44.0];
+        fs::write(&front, mk_quadrant_cog(bbox, 64, 64, true)).unwrap();
+        let replace_rear = |value: f32, version: u64| {
+            let tmp = dir.join("next.tif");
+            let bytes = common::GeoTiffBuilder::new(64, 64)
+                .geo_4326_bbox(bbox)
+                .pixels_f32(&vec![value; 64 * 64])
+                .build();
+            fs::write(&tmp, bytes).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&tmp)
+                .unwrap()
+                .set_modified(
+                    SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + version * 10),
+                )
+                .unwrap();
+            fs::rename(tmp, &rear).unwrap();
+        };
+        replace_rear(VAL_B, 1);
+        let (bytes, _) = build_custom_stac_geoparquet(&[
+            (bbox, front.to_str().unwrap()),
+            (bbox, rear.to_str().unwrap()),
+        ]);
+        fs::write(&catalog, bytes).unwrap();
+        let engine = Arc::new(cogzilla_server::TileEngine::with_store_and_tile_cache(
+            Arc::new(cogzilla_io::CogStore::new(8 * 1024 * 1024)),
+            8 * 1024 * 1024,
+        ));
+        let (status, _) = Box::pin(post_json(
+            &engine,
+            "/mosaic/register",
+            &json!({"name": "rear", "geoparquet_url": catalog, "assets": ["visual"]}),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let uri =
+            "/mosaic/rear/tiles/WebMercatorQuad/3/4/3.npy?resampling=nearest&pixel_selection=first";
+        let check = |resp: &common::TestResp, rear_value: f32| {
+            assert_eq!(resp.status, StatusCode::OK);
+            let (data, mask) = decode_npy_f32_2band(&resp.body, 256, 256);
+            // Tile 3/4/3 spans 45 degrees of Mercator Y. A ends at latitude 21.
+            for row in 0..256 {
+                let y = 45.0 * (255.5 - row as f64) / 256.0;
+                let lat = y.to_radians().sinh().atan().to_degrees();
+                let expected = if lat > 21.0 { VAL_A } else { rear_value };
+                for col in 0..256 {
+                    let i = row * 256 + col;
+                    assert!(mask[i] > 0.0);
+                    assert_eq!(data[i], expected, "pixel ({row}, {col})");
+                }
+            }
+        };
+        // Prime B metadata so even the legacy fallback freshness check sees a known URI.
+        engine.store.open_uri(rear.to_str().unwrap()).await.unwrap();
+        let first = Box::pin(get(&engine, uri)).await;
+        check(&first, VAL_B);
+        let etag1 = first.etag().unwrap();
+        let conditional =
+            async |etag: &str| common::get_hdrs(&engine, uri, &[("if-none-match", etag)]).await;
+        let hits = || engine.tile_cache.hits.load(Ordering::Relaxed);
+        let before = hits();
+        assert_eq!(
+            Box::pin(conditional(etag1)).await.status,
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(hits(), before + 1);
+
+        replace_rear(42.0, 2);
+        let second = Box::pin(conditional(etag1)).await;
+        check(&second, 42.0);
+        let etag2 = second.etag().unwrap();
+        assert_ne!(etag1, etag2);
+        assert_eq!(
+            Box::pin(conditional(etag2)).await.status,
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(hits(), before + 2);
+
+        replace_rear(71.0, 3);
+        check(&Box::pin(get(&engine, uri)).await, 71.0);
+    });
+}

@@ -1,4 +1,3 @@
-use crate::engine::TileEngine;
 use crate::http::Resp;
 use crate::http::array_type::ArrayRule;
 use crate::http::band_request::to_style_inputs;
@@ -15,9 +14,8 @@ use crate::http::pgstac::{
     placed, placed_as, source_identity,
 };
 use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::cached_mosaic_tile;
 use crate::http::responses::to_http_response_cached;
-use crate::tile_cache::{CachedTile, SourceValidator};
-use bytes::Bytes;
 use cogzilla_pgstac::PgStac;
 use cogzilla_tiler::SampleType;
 use cogzilla_tiler::Selection;
@@ -29,7 +27,6 @@ use cogzilla_tiler::pgstac_ops::{
 use cogzilla_tiler::{OutputFormat, ResampleMode};
 use cogzilla_tiler::{TileCoord, tile_bounds_3857};
 use hyper::StatusCode;
-use std::future::Future;
 
 /// Validate request-derived `@scale` (`1..=8`) and compute the tile side in pixels without
 /// overflow or wraparound, enforcing `max_ts` (`COGZILLA_MAX_TILESIZE`).
@@ -152,35 +149,6 @@ pub(super) async fn render_non_mercator_tms_tile(
     }
 }
 
-async fn cached_first_tile<F, Fut>(
-    engine: &TileEngine,
-    key: String,
-    render: F,
-) -> Result<CachedTile, TilerError>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<(Bytes, &'static str), TilerError>>,
-{
-    engine.sync_tile_cache_epoch();
-    let validate: &SourceValidator<'_> = &|sources| {
-        Box::pin(async move {
-            let fresh = engine.store.revalidate_cog_sources(&sources).await;
-            engine.sync_tile_cache_epoch();
-            fresh
-        })
-    };
-    engine
-        .tile_cache
-        .get_or_render_with_sources(key, validate, || async {
-            let (result, sources) = engine.store.capture_cog_reads(render()).await;
-            engine.sync_tile_cache_epoch();
-            let (bytes, content_type) = result?;
-            let sources = sources.filter(|sources| engine.store.cog_sources_are_current(sources));
-            Ok((bytes, content_type, sources))
-        })
-        .await
-}
-
 pub(super) async fn tile(
     ctx: &Ctx<'_>,
     pg: &PgStac,
@@ -265,11 +233,7 @@ pub(super) async fn tile(
             };
             render_web_mercator_mosaic_tile(&engine.tiler, &params).await
         };
-        let made = if validate_read_sources {
-            cached_first_tile(engine, cache_key, render).await
-        } else {
-            engine.tile_cache.get_or_render(cache_key, render).await
-        }.map_err(|e| engine_error(&e))?;
+        let made = cached_mosaic_tile(engine, cache_key, validate_read_sources, render).await.map_err(|e| engine_error(&e))?;
         let [west, south, east, north] = tile_bounds_3857(tile).to_array();
         Ok(placed(to_http_response_cached(engine, Ok(made), ctx.if_none_match), [west, south, east, north], 3857))
     }.await;
