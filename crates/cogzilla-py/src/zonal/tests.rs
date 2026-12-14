@@ -408,3 +408,30 @@ fn zonal_stats_resolved_id_is_not_overwritten_by_id_property() {
     };
     assert_eq!(flatten_zone_record(rec, None).get("id"), Some(&json!(17)));
 }
+
+#[test]
+fn fractional_class_map_preserves_indices() {
+    assert_eq!(
+        parse_fractional_class_map(HashMap::new()).unwrap(),
+        HashMap::new()
+    );
+    let large = i64::from(i32::MAX) + 1;
+    let map = HashMap::from([("zero".into(), 0), ("large".into(), large)]);
+    assert_eq!(
+        parse_fractional_class_map(map).unwrap(),
+        HashMap::from([("zero".into(), 0), ("large".into(), 2_147_483_648)])
+    );
+}
+
+#[test]
+fn fractional_class_map_rejects_negative_indices() {
+    for value in [-1, i64::MIN] {
+        for map in [
+            HashMap::from([("water".into(), value)]),
+            HashMap::from([("water".into(), value), ("land".into(), 0)]),
+        ] {
+            let error = parse_fractional_class_map(map).unwrap_err();
+            assert!(error.contains("water") && error.contains(&value.to_string()));
+        }
+    }
+}

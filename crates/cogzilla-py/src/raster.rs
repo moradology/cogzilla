@@ -19,6 +19,14 @@ use crate::error::tiler_err;
 use crate::ffi_buffer::{raster_band_to_numpy, raster_buffer_to_numpy, raster_mask_to_numpy};
 use crate::geobox::{PyGeoBox, format_geobox_crs};
 
+fn cog_band_indices(band_count: usize) -> Result<Vec<u16>, String> {
+    let count = u16::try_from(band_count)
+        .ok()
+        .filter(|&n| n != 0)
+        .ok_or_else(|| format!("COG band count must be in 1..=65535, got {band_count}"))?;
+    Ok((1..=count).collect())
+}
+
 /// `(C, H, W)` raster cube returned by Cogzilla readers.
 #[pyclass(name = "RasterArray")]
 #[derive(Clone)]
@@ -268,7 +276,7 @@ impl PyRasterArray {
             ..GeoTiffWriteOptions::default()
         };
         let buf = Arc::clone(&self.buf);
-        let bands: Vec<u16> = (1..=buf.bands().max(1) as u16).collect();
+        let bands = cog_band_indices(buf.bands()).map_err(PyValueError::new_err)?;
         let mut plan = RenderPlan::new(
             RenderStyle::MultiBand {
                 bands_1based: bands,

@@ -183,6 +183,10 @@ def test_burn_zones_and_zonal_stats_arrow_c_stream():
     assert labels.shape == (16, 16)
     assert labels.dtype == np.int32
     assert labels.flags["OWNDATA"] is False
+    signed = cogzilla.burn_zones(
+        gbox, geojson, attribute="name", mode="class_id", class_map={"zone_a": -1}
+    )
+    assert int(signed[8, 8]) == -1
     assert int(labels[8, 8]) == 7
     assert int(labels[0, 0]) == 0
 
@@ -890,3 +894,22 @@ def test_to_cog_bytes_rejects_non_multiple_of_16_tile_size():
     assert len(arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=16, overviews=False)) > 0
     assert len(arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=32, overviews=False)) > 0
     assert len(arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=None, overviews=False)) > 0
+
+
+@pytest.mark.parametrize("mode", ["fractional", "exact_fractional"])
+@pytest.mark.parametrize("index", [-1, -(2**63)])
+def test_burn_zones_rejects_negative_fractional_indices(mode, index):
+    gbox = cogzilla.GeoBox.from_bbox([0, 0, 1, 1], crs="EPSG:4326", width=1, height=1)
+    zones = {"type": "FeatureCollection", "features": []}
+    with pytest.raises(ValueError, match=rf"class_map.*water.*{index}"):
+        cogzilla.burn_zones(
+            gbox, zones, attribute="cover", mode=mode, class_map={"water": index, "land": 0}
+        )
+
+
+@pytest.mark.parametrize("count", [65536, 65537])
+def test_to_cog_bytes_rejects_excess_bands(count):
+    gbox = cogzilla.GeoBox.from_bbox([0, 0, 1, 1], crs="EPSG:4326", width=1, height=1)
+    raster = cogzilla.RasterArray.from_numpy(np.zeros((count, 1, 1), dtype=np.uint8), gbox)
+    with pytest.raises(ValueError, match=rf"band count.*{count}"):
+        raster.to_cog_bytes()

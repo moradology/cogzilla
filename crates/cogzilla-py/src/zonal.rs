@@ -72,6 +72,17 @@ fn resolve_batch_srid(
     }
 }
 
+fn parse_fractional_class_map(map: HashMap<String, i64>) -> Result<HashMap<String, usize>, String> {
+    map.into_iter()
+        .map(|(key, value)| {
+            let index = usize::try_from(value).map_err(|_| {
+                format!("fractional class_map[{key:?}] must be a non-negative usize, got {value}")
+            })?;
+            Ok((key, index))
+        })
+        .collect()
+}
+
 /// Burn vector zones onto a `GeoBox` grid, returning a read-only NumPy array backed by the
 /// Rust `BurnedLabels` buffer (`(H, W)` `int32`/`uint32` or `(K, H, W)` `float32`).
 #[pyfunction]
@@ -99,10 +110,19 @@ pub fn burn_zones(
     background: i32,
     fill_value: i32,
     num_classes: usize,
-    class_map: Option<HashMap<String, i32>>,
+    class_map: Option<&Bound<'_, PyAny>>,
     source_crs: Option<&str>,
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyAny>> {
+    let mode_lower = mode.to_ascii_lowercase();
+    let (frac_class_map, class_map) = match (mode_lower.as_str(), class_map) {
+        ("fractional" | "exact_fractional", Some(map)) => (
+            Some(parse_fractional_class_map(map.extract()?).map_err(PyValueError::new_err)?),
+            None,
+        ),
+        (_, Some(map)) => (None, Some(map.extract::<HashMap<String, i32>>()?)),
+        (_, None) => (None, None),
+    };
     let explicit_crs = source_crs.map(parse_crs).transpose()?;
     let (features, detected_crs): (Vec<ZoneFeature>, Option<CrsModel>) = if zones
         .hasattr("__arrow_c_stream__")?
@@ -199,14 +219,7 @@ pub fn burn_zones(
 
     let src_crs = explicit_crs.or(detected_crs).unwrap_or(CrsModel::WGS84);
     let gbox = geobox.inner.clone();
-    let mode_lower = mode.to_ascii_lowercase();
     let attr_owned = attribute.clone();
-    let frac_class_map: Option<HashMap<String, usize>> = class_map.as_ref().map(|m| {
-        m.iter()
-            .filter_map(|(k, &v)| usize::try_from(v).ok().map(|u| (k.clone(), u)))
-            .collect()
-    });
-
     let burned = py
         .detach(move || {
             let burn_mode = match mode_lower.as_str() {

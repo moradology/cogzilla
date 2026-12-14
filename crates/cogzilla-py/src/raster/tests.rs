@@ -95,3 +95,18 @@ fn raster_array_crs_matches_geobox_crs_for_utm() {
     assert_eq!(arr.crs(), "EPSG:32615");
     assert_eq!(arr.crs(), arr.geobox().crs_string());
 }
+
+#[test]
+fn cog_band_indices_match_one_based_range() {
+    for n in [0, 1, 2, 3, 255, 65535, 65536, 65537, usize::MAX] {
+        let result = cog_band_indices(n);
+        if (1..=65535).contains(&n) {
+            assert!(
+                result.unwrap().into_iter().map(usize::from).eq(1..=n),
+                "n={n}"
+            );
+        } else {
+            assert!(result.unwrap_err().contains(&n.to_string()));
+        }
+    }
+}
