@@ -47,7 +47,16 @@ pub(super) enum PreferredEncoding {
     NotAcceptable,
 }
 
+#[cfg(test)]
 pub(super) fn negotiate_encoding<'a>(vals: impl IntoIterator<Item = &'a str>) -> PreferredEncoding {
+    negotiate_encoding_with_identity(vals).0
+}
+
+/// Like [`negotiate_encoding`], also returning whether the unencoded (`identity`) representation
+/// stays acceptable (`false` for `identity;q=0`, or `*;q=0` without an explicit `identity` entry).
+pub(super) fn negotiate_encoding_with_identity<'a>(
+    vals: impl IntoIterator<Item = &'a str>,
+) -> (PreferredEncoding, bool) {
     let (mut br_q, mut gzip_q, mut identity_q, mut star_q) = (None, None, None, None);
     let upd = |slot: &mut Option<f32>, q: f32| *slot = Some(slot.map_or(q, |p| p.max(q)));
     for val in vals {
@@ -91,7 +100,7 @@ pub(super) fn negotiate_encoding<'a>(vals: impl IntoIterator<Item = &'a str>) ->
     let eff_gzip = gzip_q.or(star_q).unwrap_or(0.0);
     let eff_identity = identity_q.or(star_q).unwrap_or(1.0);
     let best = eff_br.max(eff_gzip);
-    if best <= 0.0 {
+    let enc = if best <= 0.0 {
         if eff_identity <= 0.0 {
             PreferredEncoding::NotAcceptable
         } else {
@@ -103,7 +112,31 @@ pub(super) fn negotiate_encoding<'a>(vals: impl IntoIterator<Item = &'a str>) ->
         PreferredEncoding::Brotli
     } else {
         PreferredEncoding::Gzip
+    };
+    (enc, eff_identity > 0.0)
+}
+
+/// Finalizes a compressible 200 response that leaves without `Content-Encoding`: always adds
+/// `Vary: Accept-Encoding` unless `skip_vary` (representation never varies), and returns `false`
+/// when the client forbade `identity` so the caller must answer `406 Not Acceptable` instead.
+fn finish_unencoded(
+    headers: &mut hyper::HeaderMap,
+    identity_allowed: bool,
+    skip_vary: bool,
+) -> bool {
+    if !skip_vary {
+        append_vary_accept_encoding(headers);
     }
+    identity_allowed
+}
+
+fn not_acceptable_encoding_resp() -> Resp {
+    let mut r = crate::http::responses::json_error_resp(
+        StatusCode::NOT_ACCEPTABLE,
+        "no acceptable content-encoding (supported: br, gzip, identity)",
+    );
+    append_vary_accept_encoding(r.headers_mut());
+    r
 }
 
 const COMPRESSIBLE_TYPES: &[&str] = &[
@@ -380,7 +413,7 @@ where
     let upstream_wait = aimd_permit
         .as_mut()
         .map(crate::aimd::AimdPermit::track_upstream_waits);
-    let preferred_enc = negotiate_encoding(
+    let (preferred_enc, identity_allowed) = negotiate_encoding_with_identity(
         req.headers()
             .get_all(hyper::header::ACCEPT_ENCODING)
             .iter()
@@ -429,12 +462,7 @@ where
     });
     let mut resp =
         if preferred_enc == PreferredEncoding::NotAcceptable && req_method != Method::OPTIONS {
-            let mut r = crate::http::responses::json_error_resp(
-                StatusCode::NOT_ACCEPTABLE,
-                "no acceptable content-encoding (supported: br, gzip, identity)",
-            );
-            append_vary_accept_encoding(r.headers_mut());
-            r
+            not_acceptable_encoding_resp()
         } else {
             let mut r = match upstream_wait.clone() {
                 Some(t) => {
@@ -693,14 +721,24 @@ where
                     parts.headers.insert(hyper::header::CONTENT_LENGTH, hv);
                 }
                 resp = Response::from_parts(parts, RespBody::Full(Full::new(enc_bytes)));
-            } else {
-                if !already_compressed_tiff {
-                    append_vary_accept_encoding(&mut parts.headers);
-                }
+            } else if finish_unencoded(
+                &mut parts.headers,
+                identity_allowed,
+                already_compressed_tiff,
+            ) {
                 resp = Response::from_parts(parts, RespBody::Full(Full::new(raw)));
+            } else {
+                resp = not_acceptable_encoding_resp();
             }
-        } else if !is_tiff {
-            append_vary_accept_encoding(resp.headers_mut());
+        } else {
+            let already_encoded = resp.headers().contains_key(hyper::header::CONTENT_ENCODING);
+            if !finish_unencoded(
+                resp.headers_mut(),
+                identity_allowed || already_encoded,
+                false,
+            ) {
+                resp = not_acceptable_encoding_resp();
+            }
         }
     }
 

@@ -24,6 +24,7 @@ fn zarr_cache_key_separates_none_and_some_zero_nodata() {
         None,
         None,
         0.0,
+        None,
     );
     let k_zero = zarr_rescale_cache_key(
         "etag-1",
@@ -35,8 +36,53 @@ fn zarr_cache_key_separates_none_and_some_zero_nodata() {
         None,
         None,
         0.0,
+        None,
     );
     assert_ne!(k_none, k_zero);
+}
+
+#[cfg(feature = "zarr")]
+#[test]
+fn zarr_cache_key_separates_complex_modes() {
+    use cogzilla_raster::ComplexMode;
+    let key = |m| {
+        zarr_rescale_cache_key(
+            "etag-1",
+            Some("0"),
+            "sar",
+            Some(0),
+            false,
+            None,
+            None,
+            None,
+            0.0,
+            m,
+        )
+    };
+    assert_ne!(
+        key(Some(ComplexMode::Amplitude)),
+        key(Some(ComplexMode::Phase))
+    );
+    assert_ne!(key(None), key(Some(ComplexMode::Db)));
+}
+
+#[cfg(feature = "zarr")]
+#[test]
+fn sample_block_value_projects_complex_mode() {
+    use cogzilla_raster::{BandData, ComplexMode};
+    let band = BandData::ComplexF64 {
+        re: vec![0.0f64, 3.0].into(),
+        im: vec![2.0f64, 4.0].into(),
+    };
+    let v = |m| sample_block_value(&band, 0, m);
+    assert!((v(Some(ComplexMode::Phase)) - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+    assert_eq!(v(Some(ComplexMode::Imag)), 2.0);
+    assert_eq!(v(Some(ComplexMode::Real)), 0.0);
+    assert_eq!(
+        sample_block_value(&band, 1, Some(ComplexMode::Intensity)),
+        25.0
+    );
+    assert_eq!(sample_block_value(&band, 1, None), 5.0);
 }
 
 #[cfg(all(feature = "zarr", not(target_arch = "wasm32")))]
@@ -89,6 +135,7 @@ async fn zarr_sketch_preserves_near_nodata_and_samples_late_chunks() {
             0.0,
             false,
             (!six_chunks).then_some(0.0),
+            None,
             "test",
         )
         .await

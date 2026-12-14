@@ -338,10 +338,11 @@ fn zarr_rescale_cache_key(
     expression: Option<&str>,
     algorithm: Option<&str>,
     threshold: f32,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
 ) -> String {
     let alg_key = algorithm.unwrap_or("");
     format!(
-        "zarr:{validator}:{}:{}:b{}:u{}:nd{}:ex{}:alg{alg_key}:th{:08x}",
+        "zarr:{validator}:{}:{}:b{}:u{}:nd{}:ex{}:alg{alg_key}:th{:08x}:cx{}",
         sample_group.unwrap_or(""),
         var_name,
         band_idx.unwrap_or(0),
@@ -349,7 +350,35 @@ fn zarr_rescale_cache_key(
         nodata_key_fragment(nodata),
         expression.unwrap_or(""),
         threshold.to_bits(),
+        complex_mode.map_or("", cogzilla_raster::ComplexMode::as_str),
     )
+}
+
+/// Read sample `idx` of a block as `f64`. Complex bands are projected with `complex_mode`
+/// (default magnitude when `None`) so the sketch matches what the renderer displays.
+#[cfg(feature = "zarr")]
+fn sample_block_value(
+    data: &cogzilla_raster::BandData,
+    idx: usize,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
+) -> f64 {
+    if let Some(mode) = complex_mode {
+        if let Some((re, im)) = data.as_complex_f32() {
+            return match (re.get(idx), im.get(idx)) {
+                (Some(&r), Some(&i)) => {
+                    cogzilla_kernel::project_complex_f64(f64::from(r), f64::from(i), mode)
+                }
+                _ => f64::NAN,
+            };
+        }
+        if let Some((re, im)) = data.as_complex_f64() {
+            return match (re.get(idx), im.get(idx)) {
+                (Some(&r), Some(&i)) => cogzilla_kernel::project_complex_f64(r, i, mode),
+                _ => f64::NAN,
+            };
+        }
+    }
+    data.get_f64(idx)
 }
 
 /// Compute a safe, non-degenerate `(lo, hi)` f32 rescale range from a sorted quantile sketch,
@@ -399,6 +428,7 @@ pub async fn resolve_zarr_rescale(
     threshold: f32,
     unscale: bool,
     nodata: Option<f64>,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
     validator: &str,
 ) -> Result<(f32, f32, String), ZarrError> {
     let zarr_alg_id = if let Some(alg_name) = algorithm {
@@ -455,6 +485,7 @@ pub async fn resolve_zarr_rescale(
         expression,
         algorithm,
         threshold,
+        complex_mode,
     );
 
     let caps = ZarrCaps::from_env();
@@ -507,11 +538,15 @@ pub async fn resolve_zarr_rescale(
                         if !idx.is_multiple_of(stride) {
                             continue;
                         }
-                        let raw = b.data.get_f64(row_base + lx);
+                        let raw = sample_block_value(&b.data, row_base + lx, complex_mode);
                         if !raw.is_finite() {
                             continue;
                         }
-                        let val = apply_unscale_val(raw, unscale, sc, off);
+                        let val = if b.data.is_complex() {
+                            raw
+                        } else {
+                            apply_unscale_val(raw, unscale, sc, off)
+                        };
                         let mut final_v = if let Some(ref prog) = expr_for_sample {
                             f64::from(prog.eval(&[val as f32]))
                         } else {

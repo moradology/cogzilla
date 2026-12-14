@@ -976,3 +976,36 @@ async fn stream_guard_distinguishes_eof_error_and_drop() {
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(probe.check(), Err(cogzilla_tiler::WorkError::Cancelled));
 }
+
+#[test]
+fn negotiate_encoding_reports_identity_allowed() {
+    let id = |v: &'static str| negotiate_encoding_with_identity([v]).1;
+    assert!(id("gzip"));
+    assert!(id(""));
+    assert!(id("gzip, identity;q=0.5"));
+    assert!(!id("gzip, identity;q=0"));
+    assert!(!id("*;q=0"));
+    assert!(id("*;q=0, identity"));
+    assert_eq!(
+        negotiate_encoding_with_identity(["gzip, identity;q=0"]),
+        (PreferredEncoding::Gzip, false)
+    );
+}
+
+#[test]
+fn finish_unencoded_sets_vary_and_rejects_forbidden_identity() {
+    // Uncompressed TIFF (no Accept-Encoding sent): Vary must still be present.
+    let mut h = hyper::HeaderMap::new();
+    assert!(finish_unencoded(&mut h, true, false));
+    assert_eq!(h.get(VARY).unwrap(), "Accept-Encoding");
+    // Already-compressed TIFF never varies by encoding.
+    let mut h = hyper::HeaderMap::new();
+    assert!(finish_unencoded(&mut h, true, true));
+    assert!(h.get(VARY).is_none());
+    // identity;q=0 with nothing to compress -> caller must answer 406.
+    let mut h = hyper::HeaderMap::new();
+    assert!(!finish_unencoded(&mut h, false, false));
+    let r = not_acceptable_encoding_resp();
+    assert_eq!(r.status(), StatusCode::NOT_ACCEPTABLE);
+    assert!(r.headers().get(VARY).is_some());
+}

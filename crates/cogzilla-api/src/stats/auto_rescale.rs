@@ -68,6 +68,7 @@ pub(crate) struct ZarrRescaleRequest<'a> {
     pub(crate) threshold: f32,
     pub(crate) unscale: bool,
     pub(crate) nodata: Option<f64>,
+    pub(crate) complex_mode: Option<cogzilla_tiler::ComplexMode>,
     pub(crate) revision: &'a cogzilla_tiler::zarr::ZarrSourceRevision,
 }
 
@@ -98,6 +99,7 @@ pub(crate) async fn resolve_zarr_rescale(
         req.threshold,
         req.unscale,
         req.nodata,
+        req.complex_mode,
         &rev_key,
     )
     .await?;
