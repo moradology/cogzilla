@@ -105,6 +105,26 @@ pub(crate) fn encode_compute_pass(
     pass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
 }
 
+/// Validate a compute dispatch against `max_compute_workgroups_per_dimension`.
+///
+/// An over-limit dispatch is a wgpu validation error that is reported through the uncaptured
+/// error handler and permanently poisons [`GpuHealth`], so callers must reject it up front with a
+/// recoverable [`GpuError::InvalidDimensions`] instead.
+pub(crate) fn check_dispatch_workgroups(
+    label: &str,
+    workgroups: (u32, u32, u32),
+    max_per_dim: u32,
+) -> Result<(u32, u32, u32), GpuError> {
+    let (x, y, z) = workgroups;
+    if x > max_per_dim || y > max_per_dim || z > max_per_dim {
+        return Err(GpuError::InvalidDimensions(format!(
+            "{label} dispatch ({x}, {y}, {z}) exceeds max_compute_workgroups_per_dimension \
+             ({max_per_dim})"
+        )));
+    }
+    Ok(workgroups)
+}
+
 /// Create an unmapped `wgpu::Buffer` with the given byte size and usage.
 #[inline]
 pub(crate) fn create_buf(

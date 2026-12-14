@@ -134,6 +134,11 @@ fn stats_reduce_pass1(
     if (lid.x == 0u) { partials[wgid.x] = sh_stats[0]; }
 }
 
+fn inv_positive_span(span: f32) -> f32 {
+    let inv = 1.0 / span;
+    return select(0.0, inv, span > 0.0 && is_finite_f32(inv));
+}
+
 @compute @workgroup_size(256, 1, 1)
 fn stats_finalize_pass1(@builtin(local_invocation_id) lid: vec3<u32>) {
     let tid = lid.x;
@@ -151,19 +156,22 @@ fn stats_finalize_pass1(@builtin(local_invocation_id) lid: vec3<u32>) {
             let mx = sh_stats[0].max_val;
             let sm = sh_stats[0].sum;
             let avg = sm / f32(vc);
-            let p_span = max(mx - mn, 1e-12);
+            // Use the observed span (as the host reconstructs with it) instead of an absolute
+            // floor, which mis-binned tiny ranges such as [0, 1e-15] (#2841). Degenerate spans
+            // (constant data, non-finite reciprocal) get a zero inverse and bin everything to 0.
+            let p_inv_span = inv_positive_span(mx - mn);
             let hm0 = select(mn, params.h_min, params.has_hist_range != 0u);
             let hm1 = select(mx, params.h_max, params.has_hist_range != 0u);
-            let h_span = max(hm1 - hm0, 1e-12);
+            let h_inv_span = inv_positive_span(hm1 - hm0);
             resolved = ResolvedStats(
                 mn,
                 mx,
                 sm,
                 avg,
-                1.0 / p_span,
+                p_inv_span,
                 hm0,
                 hm1,
-                1.0 / h_span,
+                h_inv_span,
                 vc,
                 sh_stats[0].anchor,
                 0u,
@@ -223,7 +231,9 @@ fn stats_hist_pass2(
                 var hbin = u32(clamp(hf, 0.0, f32(max_bin)));
                 // Match numpy.histogram (`edges[i] <= v < edges[i + 1]`, last bin closed):
                 // correct 1-ULP rounding of `1.0 / (h_max - h_min)` at exact inner bin edges (#626).
-                if (hbin < max_bin && v >= f32(hbin + 1u) * h_step + h_min) {
+                if (h_inv <= 0.0) {
+                    hbin = 0u;
+                } else if (hbin < max_bin && v >= f32(hbin + 1u) * h_step + h_min) {
                     hbin = hbin + 1u;
                 } else if (hbin > 0u && v < f32(hbin) * h_step + h_min) {
                     hbin = hbin - 1u;

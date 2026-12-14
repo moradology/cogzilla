@@ -318,6 +318,12 @@ fn temporal_welford_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let s_idx = params.state_base + py * params.state_row_stride + px;
+    // The non-rectangular fallback dispatch (`width * height > total`) launches trailing
+    // threads past the end of the exactly-sized grid buffers; cull them so they cannot race
+    // on (clamped) out-of-bounds writes to the last element.
+    if (s_idx >= arrayLength(&out_f32) || s_idx >= arrayLength(&states)) {
+        return;
+    }
     let st = states[s_idx];
     let n = st.n;
 

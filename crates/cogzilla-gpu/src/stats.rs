@@ -593,7 +593,9 @@ pub fn decode_stats_readback(
         })
         .collect();
     let (h_min, h_max) = hist_range.unwrap_or((min_v, max_v));
-    let h_span = (h_max - h_min).max(1e-12);
+    // Mirror the shader: bins span the observed `[h_min, h_max]` exactly; only a degenerate
+    // (constant) range falls back to a tiny positive width so the edges stay increasing.
+    let h_span = if h_max > h_min { h_max - h_min } else { 1e-12 };
     let hist_edges: Vec<f64> = (0..=n_bins)
         .map(|i| h_min + h_span * (i as f64 / n_bins as f64))
         .collect();
@@ -647,8 +649,11 @@ pub fn decode_stats_readback(
 }
 
 fn cdf_percentile(cdf: &[u64], total: u64, min_v: f64, max_v: f64, p: f64) -> f64 {
-    if total == 0 || max_v <= min_v {
+    if total == 0 || max_v <= min_v || p <= 0.0 {
         return min_v;
+    }
+    if p >= 100.0 {
+        return max_v;
     }
     let rank = (((p.clamp(0.0, 100.0) / 100.0) * total as f64).ceil() as u64).saturating_sub(1);
     let mut acc = 0u64;

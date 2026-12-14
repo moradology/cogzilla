@@ -94,6 +94,78 @@ impl std::fmt::Debug for GpuTileBatcher {
     }
 }
 
+/// Validated buffer sizes and dispatch geometry for [`GpuTileBatcher::render_batch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BatchLayout {
+    tile_w: u32,
+    tile_h: u32,
+    words_per_row: usize,
+    u_total: usize,
+    v_total: usize,
+    total_words: usize,
+    out_bytes: u64,
+    workgroups: (u32, u32, u32),
+}
+
+/// Compute batch buffer sizes with checked arithmetic and validate the `(wg_x, wg_y, batch)`
+/// dispatch against `max_workgroups_per_dim`, so oversize requests surface as a recoverable
+/// [`GpuError::InvalidDimensions`] rather than an uncaptured wgpu error that poisons health.
+fn batch_layout(
+    tile_w: usize,
+    tile_h: usize,
+    batch_size: usize,
+    output: GpuPixelOutput,
+    max_workgroups_per_dim: u32,
+) -> Result<BatchLayout, GpuError> {
+    let overflow = |what: &str| {
+        GpuError::InvalidDimensions(format!(
+            "batch {what} overflows ({batch_size} tiles of {tile_w}x{tile_h})"
+        ))
+    };
+    let to_u32 = |v: usize, what: &str| u32::try_from(v).map_err(|_| overflow(what));
+    let words_per_row = match output {
+        GpuPixelOutput::Rgba8 => tile_w,
+        GpuPixelOutput::IndexedU8 => tile_w.div_ceil(4),
+    };
+    let total_words = words_per_row
+        .checked_mul(tile_h)
+        .and_then(|tw| tw.checked_mul(batch_size))
+        .ok_or_else(|| overflow("output size"))?;
+    let out_bytes = total_words
+        .checked_mul(std::mem::size_of::<u32>())
+        .and_then(|b| u64::try_from(b).ok())
+        .ok_or_else(|| overflow("output byte size"))?;
+    let u_total = tile_w
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(batch_size))
+        .ok_or_else(|| overflow("u coordinate size"))?;
+    let v_total = tile_h
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(batch_size))
+        .ok_or_else(|| overflow("v coordinate size"))?;
+    let tile_w_u32 = to_u32(tile_w, "tile width")?;
+    let tile_h_u32 = to_u32(tile_h, "tile height")?;
+    let workgroups = crate::wgpu_util::check_dispatch_workgroups(
+        "batch render",
+        (
+            to_u32(words_per_row, "row words")?.div_ceil(16),
+            tile_h_u32.div_ceil(16),
+            to_u32(batch_size, "batch size")?,
+        ),
+        max_workgroups_per_dim,
+    )?;
+    Ok(BatchLayout {
+        tile_w: tile_w_u32,
+        tile_h: tile_h_u32,
+        words_per_row,
+        u_total,
+        v_total,
+        total_words,
+        out_bytes,
+        workgroups,
+    })
+}
+
 impl GpuTileBatcher {
     pub fn new(ctx: &GpuContext) -> Self {
         let device = Arc::clone(&ctx.device);
@@ -234,15 +306,22 @@ impl GpuTileBatcher {
             }
         }
 
-        let words_per_row = match output {
-            GpuPixelOutput::Rgba8 => tile_w,
-            GpuPixelOutput::IndexedU8 => tile_w.div_ceil(4),
-        };
-        let tile_words = words_per_row * tile_h;
-        let total_words = tile_words * batch_size;
-
-        let u_total = (tile_w + 1) * batch_size;
-        let v_total = (tile_h + 1) * batch_size;
+        let BatchLayout {
+            tile_w: tile_w_u32,
+            tile_h: tile_h_u32,
+            words_per_row,
+            u_total,
+            v_total,
+            total_words,
+            out_bytes,
+            workgroups,
+        } = batch_layout(
+            tile_w,
+            tile_h,
+            batch_size,
+            output,
+            self.device.limits().max_compute_workgroups_per_dimension,
+        )?;
 
         self.u_scratch.clear();
         self.v_scratch.clear();
@@ -275,9 +354,9 @@ impl GpuTileBatcher {
             src_w: slab.width,
             src_h: slab.height,
             src_stride: slab.stride,
-            tile_w: tile_w as u32,
-            tile_h: tile_h as u32,
-            batch_size: batch_size as u32,
+            tile_w: tile_w_u32,
+            tile_h: tile_h_u32,
+            batch_size: workgroups.2,
             mode: mode.as_u32(),
             nodata_merged: if output == GpuPixelOutput::IndexedU8 {
                 crate::colormap::nodata_merged(lut_rgba_u32)
@@ -315,20 +394,11 @@ impl GpuTileBatcher {
             ],
         );
 
-        let (pipeline, wg_x, wg_y) = match output {
-            GpuPixelOutput::Rgba8 => (
-                &self.rgba8_pipeline,
-                (tile_w as u32).div_ceil(16),
-                (tile_h as u32).div_ceil(16),
-            ),
-            GpuPixelOutput::IndexedU8 => (
-                &self.indexed_pipeline,
-                (words_per_row as u32).div_ceil(16),
-                (tile_h as u32).div_ceil(16),
-            ),
+        let pipeline = match output {
+            GpuPixelOutput::Rgba8 => &self.rgba8_pipeline,
+            GpuPixelOutput::IndexedU8 => &self.indexed_pipeline,
         };
 
-        let out_bytes = (total_words * std::mem::size_of::<u32>()) as u64;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -339,7 +409,7 @@ impl GpuTileBatcher {
             "cogzilla-batch-pass",
             pipeline,
             &bind_group,
-            (wg_x, wg_y, batch_size as u32),
+            workgroups,
         );
         encoder.copy_buffer_to_buffer(
             &self.out.get().output,

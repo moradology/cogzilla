@@ -89,11 +89,15 @@ fn cdf_percentile_returns_min_for_constant_range() {
 fn cdf_percentile_interpolates_within_single_bin() {
     // 4 bins over [0.0, 4.0] => bin_w = 1.0; all 4 samples in bin 1 ([1.0, 2.0)).
     let cdf = [0u64, 4, 0, 0];
-    assert!((cdf_percentile(&cdf, 4, 0.0, 4.0, 0.0) - 1.0).abs() < 1e-12);
+    // p = 25% => rank = ceil(0.25 * 4) - 1 = 0, at the start of the bin
+    assert!((cdf_percentile(&cdf, 4, 0.0, 4.0, 25.0) - 1.0).abs() < 1e-12);
     // p = 50% => rank = ceil(0.5 * 4) - 1 = 1, one quarter into the bin
     assert!((cdf_percentile(&cdf, 4, 0.0, 4.0, 50.0) - 1.25).abs() < 1e-12);
-    // p = 100% => rank = 3.0 => frac = 3.0 / 4 = 0.75 => 1.75
-    assert!((cdf_percentile(&cdf, 4, 0.0, 4.0, 100.0) - 1.75).abs() < 1e-12);
+    // p = 99% => rank = 3 => frac = 3 / 4 = 0.75 => 1.75
+    assert!((cdf_percentile(&cdf, 4, 0.0, 4.0, 99.0) - 1.75).abs() < 1e-12);
+    // p0 / p100 are the observed extrema (#2841).
+    assert_eq!(cdf_percentile(&cdf, 4, 0.0, 4.0, 0.0), 0.0);
+    assert_eq!(cdf_percentile(&cdf, 4, 0.0, 4.0, 100.0), 4.0);
 }
 
 #[test]
@@ -465,5 +469,138 @@ fn gpu_histogram_inner_bin_edge_ties_match_numpy() {
             stats.hist_counts, expected,
             "GPU histogram bin-edge mismatch for [{lo}, {hi}] with {n_bins} bins"
         );
+    }
+}
+
+// --- #2841: tiny numeric ranges must use the observed span, not a 1e-12 floor ---
+
+#[test]
+fn cdf_percentile_returns_observed_extrema_for_p0_and_p100() {
+    let mut cdf = vec![0u64; CDF_BINS];
+    cdf[0] = 1;
+    cdf[CDF_BINS - 1] = 1;
+    assert_eq!(cdf_percentile(&cdf, 2, 0.0, 1e-15, 0.0), 0.0);
+    assert_eq!(cdf_percentile(&cdf, 2, 0.0, 1e-15, 50.0), 0.0);
+    assert_eq!(cdf_percentile(&cdf, 2, 0.0, 1e-15, 100.0), 1e-15);
+    // Even a CDF whose top sample was mis-binned (the pre-fix 1e-12 floor put 1e-15 into bin
+    // 1) must report p100 as the observed max instead of ~9.77e-19.
+    let mut floored = vec![0u64; CDF_BINS];
+    floored[0] = 1;
+    floored[1] = 1;
+    assert_eq!(cdf_percentile(&floored, 2, 0.0, 1e-15, 100.0), 1e-15);
+    assert_eq!(cdf_percentile(&floored, 2, 0.0, 1e-15, 0.0), 0.0);
+}
+
+#[test]
+fn decode_stats_readback_tiny_range_edges_use_observed_span() {
+    let max = 1e-15f32;
+    let res = ResolvedStats {
+        min_val: 0.0,
+        max_val: max,
+        sum: max,
+        valid_count: 2,
+        ..Zeroable::zeroed()
+    };
+    let mut cdf = vec![0u32; CDF_BINS];
+    cdf[0] = 1;
+    cdf[CDF_BINS - 1] = 1;
+    let bytes = pack_stats_readback(res, &[1, 1], &cdf, &[0.0]);
+    let stats = decode_stats_readback(&bytes, 2, 2, None, &[0.0, 50.0, 100.0]);
+    let max = f64::from(max);
+    assert_eq!(
+        stats.percentiles,
+        vec![(0.0, Some(0.0)), (50.0, Some(0.0)), (100.0, Some(max))]
+    );
+    assert_eq!(stats.hist_edges, vec![0.0, max / 2.0, max]);
+}
+
+#[test]
+fn stats_wgsl_has_no_absolute_span_floor() {
+    let src = crate::shaders::STATS_WGSL;
+    assert!(
+        !src.contains("1e-12"),
+        "stats.wgsl must not clamp spans to 1e-12"
+    );
+}
+
+#[test]
+fn gpu_stats_tiny_range_percentiles_and_histogram() {
+    let Some(ctx) =
+        crate::context::test_gpu_context("gpu_stats_tiny_range_percentiles_and_histogram")
+    else {
+        return;
+    };
+    let mut reducer = GpuStatsReducer::new(&ctx);
+    let max = 1e-15f32;
+    let stats = reducer
+        .reduce_f32(&[0.0, max], None, 2, None, &[0.0, 50.0, 100.0])
+        .expect("gpu stats");
+    let max = f64::from(max);
+    assert_eq!(stats.min, Some(0.0));
+    assert_eq!(stats.max, Some(max));
+    assert_eq!(
+        stats.percentiles,
+        vec![(0.0, Some(0.0)), (50.0, Some(0.0)), (100.0, Some(max))]
+    );
+    assert_eq!(stats.median, Some(0.0));
+    assert_eq!(stats.hist_counts, vec![1, 1]);
+    assert_eq!(stats.hist_edges, vec![0.0, max / 2.0, max]);
+
+    // Many samples spread over [0, 1e-15]: percentiles must track the CPU quantile.
+    let n = 1001usize;
+    let data: Vec<f32> = (0..n).map(|i| (i as f32) * 1e-18).collect();
+    let stats = reducer
+        .reduce_f32(&data, None, 4, None, &[0.0, 25.0, 50.0, 100.0])
+        .expect("gpu stats");
+    let span = f64::from(data[n - 1]);
+    let p = |q: f64| {
+        stats
+            .percentiles
+            .iter()
+            .find(|(k, _)| *k == q)
+            .unwrap()
+            .1
+            .unwrap()
+    };
+    assert_eq!(p(0.0), 0.0);
+    assert_eq!(p(100.0), span);
+    assert!(
+        (p(25.0) - span * 0.25).abs() < span * 0.005,
+        "p25 {}",
+        p(25.0)
+    );
+    assert!(
+        (p(50.0) - span * 0.5).abs() < span * 0.005,
+        "p50 {}",
+        p(50.0)
+    );
+    assert_eq!(stats.hist_counts.iter().sum::<u64>(), n as u64);
+    assert!(
+        stats.hist_counts.iter().all(|&c| (245..=256).contains(&c)),
+        "{:?}",
+        stats.hist_counts
+    );
+}
+
+#[test]
+fn gpu_stats_constant_array_bins_to_first_bucket() {
+    let Some(ctx) = crate::context::test_gpu_context("gpu_stats_constant_array_bins_to_first")
+    else {
+        return;
+    };
+    let mut reducer = GpuStatsReducer::new(&ctx);
+    for c in [0.0f32, 3.5, -1e-20, 1e30] {
+        let stats = reducer
+            .reduce_f32(&[c; 37], None, 4, None, &[0.0, 50.0, 100.0])
+            .expect("gpu stats");
+        let c = f64::from(c);
+        assert_eq!(stats.min, Some(c));
+        assert_eq!(stats.max, Some(c));
+        assert_eq!(
+            stats.percentiles,
+            vec![(0.0, Some(c)), (50.0, Some(c)), (100.0, Some(c))]
+        );
+        assert_eq!(stats.hist_counts, vec![37, 0, 0, 0], "constant {c}");
+        assert_eq!(stats.unique_bins, 1);
     }
 }

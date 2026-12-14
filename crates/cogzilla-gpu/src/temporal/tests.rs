@@ -661,3 +661,148 @@ fn isolated_per_request_grids_compute_independent_means() {
     assert_eq!(out_a, vec![20.0, 30.0, 40.0, 50.0]);
     assert_eq!(out_b, vec![100.0, 200.0, 300.0, 400.0]);
 }
+
+// --- #2840: finish_grid_buf empty grid, OOB fallback dispatch, workgroup limits ---
+
+#[test]
+fn finalize_dispatch_empty_grid_is_none() {
+    assert_eq!(finalize_dispatch(0, 0, 65_535).unwrap(), None);
+    assert_eq!(finalize_dispatch(0, 16, 65_535).unwrap(), None);
+}
+
+#[test]
+fn finalize_dispatch_uses_exact_rectangle_when_divisible() {
+    let d = finalize_dispatch(64, 8, 65_535).unwrap().unwrap();
+    assert_eq!((d.width, d.height), (8, 8));
+    assert_eq!(d.workgroups, (1, 1, 1));
+    assert_eq!(d.copy_bytes, 256);
+    // tw == 0 is treated as 1.
+    let d = finalize_dispatch(5, 0, 65_535).unwrap().unwrap();
+    assert_eq!((d.width, d.height), (1, 5));
+}
+
+#[test]
+fn finalize_dispatch_fallback_overcovers_non_multiple_totals() {
+    // 70_000 % 3 != 0 -> fallback 65_535 x 2 = 131_070 threads > 70_000; the shader's
+    // arrayLength guard must cull the trailing threads.
+    let d = finalize_dispatch(70_000, 3, 65_535).unwrap().unwrap();
+    assert_eq!((d.width, d.height), (65_535, 2));
+    assert!(u64::from(d.width) * u64::from(d.height) > 70_000);
+    assert_eq!(d.copy_bytes, 280_000);
+}
+
+#[test]
+fn finalize_dispatch_rejects_over_limit_workgroups() {
+    // tw = 1 on a divisible total -> 1 x total; total / 16 > 65_535 workgroups in y.
+    let total = 65_535 * 16 + 16;
+    let err = finalize_dispatch(total, 1, 65_535).unwrap_err();
+    assert!(
+        matches!(err, GpuError::InvalidDimensions(ref m) if m.contains("max_compute_workgroups_per_dimension"))
+    );
+    assert!(finalize_dispatch(65_535 * 16, 1, 65_535).is_ok());
+    // A lower device limit is honored.
+    assert!(finalize_dispatch(16 * 9, 1, 8).is_err());
+}
+
+#[test]
+fn finalize_dispatch_rejects_u32_overflow() {
+    if usize::BITS > 32 {
+        let err = finalize_dispatch(u32::MAX as usize + 1, 1, u32::MAX).unwrap_err();
+        assert!(matches!(err, GpuError::InvalidDimensions(ref m) if m.contains("overflows")));
+    }
+}
+
+#[test]
+fn temporal_finalize_wgsl_guards_against_array_length() {
+    let src = crate::shaders::TEMPORAL_WELFORD_WGSL;
+    let start = src.find("fn temporal_welford_finalize").unwrap();
+    let body = &src[start..];
+    let guard = body.find("arrayLength(&out_f32)").expect("out_f32 guard");
+    let first_read = body.find("states[s_idx]").unwrap();
+    assert!(
+        guard < first_read,
+        "OOB guard must precede the first state read"
+    );
+}
+
+#[test]
+fn finish_grid_buf_empty_grid_returns_empty_without_panicking() {
+    let Some(ctx) = crate::context::test_gpu_context("finish_grid_buf_empty_grid_returns_empty")
+    else {
+        return;
+    };
+    let mut reducer = GpuTemporalReducer::new(&ctx);
+    let mut grid = reducer.create_grid(4).unwrap();
+    grid.total_state_elems = 0;
+    let out = reducer
+        .finish_grid_buf(&mut grid, TemporalOp::Mean, 0)
+        .unwrap();
+    assert!(out.is_empty());
+    assert!(ctx.is_healthy());
+}
+
+#[test]
+fn finish_grid_buf_non_multiple_total_over_65535_is_exact() {
+    let Some(ctx) =
+        crate::context::test_gpu_context("finish_grid_buf_non_multiple_total_over_65535_is_exact")
+    else {
+        return;
+    };
+    const N: usize = 70_000;
+    let mut reducer = GpuTemporalReducer::new(&ctx);
+    let mut grid = reducer.create_grid(N).unwrap();
+    let slices: Vec<f32> = (0..N).map(|i| i as f32).collect();
+    reducer
+        .push_grid_batch(
+            &grid,
+            TemporalSlotBatch {
+                state_base: 0,
+                state_row_stride: N as u32,
+                width: N as u32,
+                height: 1,
+                slices_f32: &slices,
+                t_vals: &[0.0],
+                is_last: &[true],
+                merge: false,
+            },
+        )
+        .unwrap();
+    let out = reducer
+        .finish_grid_buf(&mut grid, TemporalOp::Max, 3)
+        .unwrap();
+    assert_eq!(out.len(), N);
+    for (i, &v) in out.iter().enumerate() {
+        assert_eq!(v, i as f32, "pixel {i}");
+    }
+    assert!(ctx.is_healthy());
+}
+
+#[test]
+fn finish_grid_buf_rejects_over_limit_dispatch_without_poisoning_health() {
+    let Some(ctx) = crate::context::test_gpu_context(
+        "finish_grid_buf_rejects_over_limit_dispatch_without_poisoning_health",
+    ) else {
+        return;
+    };
+    let mut reducer = GpuTemporalReducer::new(&ctx);
+    let max_wg = ctx.device.limits().max_compute_workgroups_per_dimension as usize;
+    let total = (max_wg + 1) * 16;
+    if total > reducer.max_grid_state_elems() {
+        return;
+    }
+    let mut grid = reducer.create_grid(total).unwrap();
+    let err = reducer
+        .finish_grid_buf(&mut grid, TemporalOp::Mean, 1)
+        .unwrap_err();
+    assert!(matches!(err, GpuError::InvalidDimensions(_)));
+    assert!(
+        ctx.is_healthy(),
+        "rejected dispatch must not poison GpuHealth"
+    );
+    // A valid row width on the same grid still finalizes.
+    let out = reducer
+        .finish_grid_buf(&mut grid, TemporalOp::Mean, 16)
+        .unwrap();
+    assert_eq!(out.len(), total);
+    assert!(out.iter().all(|v| v.is_nan()));
+}
