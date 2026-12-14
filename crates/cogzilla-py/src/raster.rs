@@ -47,6 +47,27 @@ impl PyRasterArray {
     }
 }
 
+/// Nodata sentinel shared by every band, or `None` when any band lacks one or bands disagree
+/// (NaN sentinels compare equal to each other).
+fn shared_nodata(meta: &[BandMeta]) -> Option<f64> {
+    let first = meta.first()?.nodata?;
+    meta.iter()
+        .all(|m| {
+            m.nodata
+                .is_some_and(|nd| nd == first || (nd.is_nan() && first.is_nan()))
+        })
+        .then_some(first)
+}
+
+/// Row-major per-pixel validity (`alpha != 0`, as the tiler's readers treat it) when
+/// at least one pixel is invalid; `None` for all-valid rasters.
+fn nontrivial_valid_mask(mask: &RasterMask, pixels: usize) -> Option<Vec<bool>> {
+    let alpha = mask.as_alpha_slice()?.get(..pixels)?;
+    alpha
+        .contains(&0)
+        .then(|| alpha.iter().map(|&a| a != 0).collect())
+}
+
 /// Copy a 3D `(C, H, W)` NumPy array into a contiguous C-order `Vec<T>`.
 ///
 /// Takes the fast slice copy when the input is already standard-layout
@@ -338,7 +359,19 @@ impl PyRasterArray {
     /// Axis-aligned grids (`b == 0 && d == 0`) emit 1-D `x` and `y` dimension coordinates;
     /// rotated or sheared grids (`b != 0 || d != 0`) emit 2-D `xc(y, x)` and `yc(y, x)` pixel-center
     /// coordinate arrays preserving the full 6-parameter affine transform.
-    fn to_xarray(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    ///
+    /// Validity: when at least one pixel is invalid, a boolean `valid_mask(y, x)` coordinate
+    /// (`True` = valid) is attached; all-valid rasters get no such coordinate. With the default
+    /// `mask=False` the sample values are exported untouched (zero-copy for contiguous
+    /// storage), so invalid pixels keep whatever fill value the buffer holds. `mask=True`
+    /// returns `da.where(da.valid_mask)` instead: invalid pixels become `NaN` (integer data is
+    /// promoted to floating point, which copies); it is a no-op for all-valid rasters.
+    ///
+    /// Nodata: `attrs["nodata"]` is set only when every band shares the same sentinel. When
+    /// bands disagree, the scalar attribute is omitted and a float64 `band_nodata(band)`
+    /// coordinate carries each band's sentinel (`NaN` where a band has none).
+    #[pyo3(signature = (mask=false))]
+    fn to_xarray(&self, py: Python<'_>, mask: bool) -> PyResult<Py<PyAny>> {
         let xr = py.import("xarray")?;
         let np = py.import("numpy")?;
         let data = self.data(py)?;
@@ -369,12 +402,25 @@ impl PyRasterArray {
             coords.set_item("yc", (("y", "x"), yc_arr))?;
             coords.set_item("xc", (("y", "x"), xc_arr))?;
         }
+        let valid = nontrivial_valid_mask(self.buf.mask(), self.buf.pixels());
+        let has_valid_mask = valid.is_some();
+        if let Some(valid) = valid {
+            let valid_arr = numpy::PyArray1::from_vec(py, valid).reshape([h, w])?;
+            coords.set_item("valid_mask", (("y", "x"), valid_arr))?;
+        }
 
         let attrs = PyDict::new(py);
         attrs.set_item("crs", self.crs())?;
         attrs.set_item("transform", self.transform())?;
-        if let Some(nd) = self.nodata() {
+        let band_meta = self.buf.band_meta();
+        if let Some(nd) = shared_nodata(band_meta) {
             attrs.set_item("nodata", nd)?;
+        } else if band_meta.iter().any(|m| m.nodata.is_some()) {
+            let per_band: Vec<f64> = band_meta
+                .iter()
+                .map(|m| m.nodata.unwrap_or(f64::NAN))
+                .collect();
+            coords.set_item("band_nodata", ("band", per_band))?;
         }
 
         let kwargs = PyDict::new(py);
@@ -382,6 +428,10 @@ impl PyRasterArray {
         kwargs.set_item("coords", coords)?;
         kwargs.set_item("attrs", attrs)?;
         let da = xr.call_method("DataArray", (data,), Some(&kwargs))?;
+        if mask && has_valid_mask {
+            let valid = da.getattr("coords")?.get_item("valid_mask")?;
+            return Ok(da.call_method1("where", (valid,))?.unbind());
+        }
         Ok(da.unbind())
     }
 
