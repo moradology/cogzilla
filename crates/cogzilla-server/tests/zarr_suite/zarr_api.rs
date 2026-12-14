@@ -1059,7 +1059,7 @@ async fn issue_729_zarr_temporal_welford_trend_anomaly_and_caps() {
         ),
     )
     .await;
-    assert_eq!(st_cap, StatusCode::BAD_REQUEST);
+    assert_eq!(st_cap, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(
         cap_body.to_string().contains("exceeds configured cap"),
         "{cap_body}"
@@ -1962,7 +1962,7 @@ async fn zarr_scientific_codecs_http_v2_v3_sharded_and_errors() {
             && (v2_stats["b1"]["max"].as_f64().unwrap() - 17.5).abs() < 1e-9
     );
 
-    // 3. Invalid fixedscaleoffset (scale == 0.0) returns 502 Bad Gateway.
+    // 3. Invalid fixedscaleoffset (scale == 0.0) returns 400 Bad Request.
     ZarrFixtureBuilder::v2()
         .consolidated(true)
         .coord_f64("y", &ys, json!({}))
@@ -1985,7 +1985,7 @@ async fn zarr_scientific_codecs_http_v2_v3_sharded_and_errors() {
         )
         .await
         .status,
-        StatusCode::BAD_GATEWAY
+        StatusCode::BAD_REQUEST
     );
 }
 
