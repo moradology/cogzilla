@@ -8,6 +8,7 @@
 //! - Discrete polygonization (`ContourGrid::polygonize`) & isobands (`ContourGrid::isobands`) to GeoParquet v1.1
 //!   (`.parquet`), GeoJSONSeq (`.geojsonl`), or GeoJSON (`.geojson`).
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -135,6 +136,31 @@ pub fn hann_weight_1d(i: usize, n: usize) -> f64 {
 ///
 /// When `modality_filter` is `Some(name)` (e.g. `"image"` or `"pred"`), only entries matching
 /// `*.<name>.safetensors` are loaded (useful for multi-modal WebDataset archives).
+///
+/// # Patch ID resolution
+///
+/// Patch IDs may contain periods, so a file stem (the name without `.safetensors`) is never
+/// split blindly. Directory and TAR inputs resolve every stem against the `<patch_id>.json`
+/// sidecars found next to it, in this order:
+///
+/// 1. `<stem>.json` exists: the file is the unsuffixed tensor of patch `<stem>`
+///    (`field.2025.safetensors` pairs with `field.2025.json`, never with `field.json`).
+///    It is an error if another sidecar also lists the rest of the stem as one of its
+///    `modalities` (or as its label `mask`), because the file then has two owners.
+/// 2. Otherwise, a sidecar `<patch_id>.json` whose `modalities` list (or `has_label`, for
+///    `mask`) names the rest of the stem owns the file. Two such sidecars are an error.
+/// 3. Otherwise the stem is split at its last period into `<patch_id>.<modality>`, and
+///    `<patch_id>.json` is used unless its `modalities` list excludes that modality.
+/// 4. Otherwise the file has no sidecar: georeferencing comes from the SafeTensors
+///    `__metadata__`, and with a `modality_filter` the patch ID is the stem without the
+///    trailing `.<filter>`, without one it is the whole stem.
+///
+/// A sidecar without a `modalities` list cannot tell the modality `2025` of patch `field`
+/// apart from an unsuffixed patch `field.2025` that lost its sidecar; rule 3 then reads
+/// `field.2025.safetensors` as the former.
+///
+/// The filter is applied after resolution: `Some(name)` keeps files whose resolved modality
+/// is `name`, `None` keeps everything, and label `mask` files are always skipped.
 pub fn load_stitch_patches(
     input: &Path,
     tensor_name: Option<&str>,
@@ -154,7 +180,7 @@ pub fn load_stitch_patches(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
         {
-            let sidecar = load_optional_sidecar(&input.with_extension("json"));
+            let sidecar = load_optional_sidecar(&input.with_extension("json"))?;
             let pid = input
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -189,13 +215,16 @@ pub fn load_stitch_patches(
             load_patches_from_tar_bytes(&raw, tensor_name, modality_filter, &mut patches)?;
         } else if ext.eq_ignore_ascii_case("safetensors") {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("patch");
-            let Some(base_id) = filter_patch_stem(stem, modality_filter) else {
+            let Some((patch_id, sidecar)) =
+                select_patch_stem(stem, modality_filter, false, |id| {
+                    load_optional_sidecar(&input.join(format!("{id}.json")))
+                })?
+            else {
                 continue;
             };
-            let sidecar = load_optional_sidecar(&input.join(format!("{base_id}.json")));
             let raw = std::fs::read(&path)?;
             patches.push(decode_patch_safetensors(
-                base_id,
+                patch_id,
                 &raw,
                 sidecar.as_ref(),
                 tensor_name,
@@ -206,21 +235,122 @@ pub fn load_stitch_patches(
     Ok(patches)
 }
 
-fn filter_patch_stem<'a>(stem: &'a str, modality_filter: Option<&str>) -> Option<&'a str> {
-    if stem.ends_with(".mask") {
-        return None;
-    }
-    if let Some(mf) = modality_filter
-        && !stem.strip_suffix(mf).is_some_and(|s| s.ends_with('.'))
+/// Modality suffix of label tensors, which are never prediction patches.
+const LABEL_MODALITY: &str = "mask";
+
+/// Whether `sidecar` lists `modality` as a suffixed tensor of its patch: `None` when the
+/// sidecar carries no `modalities` list to consult (except `has_label: true` for `"mask"`).
+///
+/// In directory outputs (`primary_is_suffixed = false`), the primary modality (`modalities[0]`)
+/// is written unsuffixed (`<id>.safetensors`), so only secondary modalities (`modalities[1..]`)
+/// and `"mask"` claim `<id>.<modality>.safetensors`. In TAR outputs (`primary_is_suffixed = true`),
+/// every modality is written suffixed.
+fn sidecar_declares(sidecar: &Value, modality: &str, primary_is_suffixed: bool) -> Option<bool> {
+    if modality == LABEL_MODALITY && sidecar.get("has_label").and_then(Value::as_bool) == Some(true)
     {
-        return None;
+        return Some(true);
     }
-    Some(stem.split('.').next().unwrap_or(stem))
+    let listed = sidecar.get("modalities")?.as_array()?;
+    let start = if primary_is_suffixed { 0 } else { 1 };
+    Some(
+        listed
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .any(|m| m.get("name").and_then(Value::as_str) == Some(modality)),
+    )
 }
 
-fn load_optional_sidecar(path: &Path) -> Option<Value> {
-    let raw = std::fs::read(path).ok()?;
-    serde_json::from_slice(&raw).ok()
+/// Resolve a `.safetensors` stem to `(patch_id, modality, sidecar)` by the rules on
+/// [`load_stitch_patches`]. `sidecar_for(id)` returns the parsed `<id>.json`, if any, or an
+/// error if a matching candidate sidecar exists but is malformed JSON.
+/// A stem no sidecar accounts for comes back whole, with no modality and no sidecar.
+fn resolve_patch_stem<V: Borrow<Value>>(
+    stem: &str,
+    primary_is_suffixed: bool,
+    sidecar_for: impl Fn(&str) -> Result<Option<V>, MlError>,
+) -> Result<(&str, Option<&str>, Option<V>), MlError> {
+    let ambiguous = |a: &str, b: &str| {
+        MlError::InvalidArgument(format!(
+            "ambiguous patch file {stem}.safetensors: both {a}.json and {b}.json claim it"
+        ))
+    };
+    let base_start = stem.rfind('/').map_or(0, |i| i + 1);
+    let mut declared: Option<(&str, &str, V)> = None;
+    let mut last_split: Option<(&str, &str, V)> = None;
+    for (rel_dot, _) in stem[base_start..].match_indices('.') {
+        let dot = base_start + rel_dot;
+        let (id, modality) = (&stem[..dot], &stem[dot + 1..]);
+        if id[base_start..].is_empty() || modality.is_empty() {
+            continue;
+        }
+        let Some(sidecar) = sidecar_for(id)? else {
+            continue;
+        };
+        match sidecar_declares(sidecar.borrow(), modality, primary_is_suffixed) {
+            Some(true) => {
+                if let Some((other, _, _)) = declared {
+                    return Err(ambiguous(other, id));
+                }
+                declared = Some((id, modality, sidecar));
+            }
+            None if !modality.contains('.') => last_split = Some((id, modality, sidecar)),
+            _ => {}
+        }
+    }
+    if let Some(exact) = sidecar_for(stem)? {
+        if let Some((other, _, _)) = declared {
+            return Err(ambiguous(stem, other));
+        }
+        return Ok((stem, None, Some(exact)));
+    }
+    Ok(match declared.or(last_split) {
+        Some((id, modality, sidecar)) => (id, Some(modality), Some(sidecar)),
+        None => (stem, None, None),
+    })
+}
+
+/// Resolve `stem` and apply the modality filter: `Some((patch_id, sidecar))` when the file
+/// should be loaded as a prediction patch, `None` when it is filtered out.
+fn select_patch_stem<'a, V: Borrow<Value>>(
+    stem: &'a str,
+    modality_filter: Option<&str>,
+    primary_is_suffixed: bool,
+    sidecar_for: impl Fn(&str) -> Result<Option<V>, MlError>,
+) -> Result<Option<(&'a str, Option<V>)>, MlError> {
+    let wanted = |modality: &str| {
+        modality != LABEL_MODALITY && modality_filter.is_none_or(|mf| mf == modality)
+    };
+    let (patch_id, modality, sidecar) = resolve_patch_stem(stem, primary_is_suffixed, sidecar_for)?;
+    let base_start = stem.rfind('/').map_or(0, |i| i + 1);
+    let selected = match (modality, &sidecar, modality_filter) {
+        (Some(modality), _, _) => wanted(modality).then_some(patch_id),
+        // An unsuffixed tensor is no named modality.
+        (None, Some(_), mf) => mf.is_none().then_some(patch_id),
+        // No sidecar knows this file: the filter, if any, names the basename suffix to strip.
+        (None, None, Some(mf)) if !mf.is_empty() && !mf.contains('/') => stem
+            .strip_suffix(mf)
+            .and_then(|s| s.strip_suffix('.'))
+            .filter(|id| id.len() > base_start && wanted(mf)),
+        (None, None, Some(_)) => None,
+        (None, None, None) => stem[base_start..]
+            .rsplit_once('.')
+            .is_none_or(|(_, last)| wanted(last))
+            .then_some(stem),
+    };
+    Ok(selected.map(|id| (id, sidecar)))
+}
+
+fn load_optional_sidecar(path: &Path) -> Result<Option<Value>, MlError> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(MlError::Io(e)),
+    };
+    let val = serde_json::from_slice(&raw).map_err(|e| {
+        MlError::InvalidArgument(format!("malformed sidecar JSON {}: {e}", path.display()))
+    })?;
+    Ok(Some(val))
 }
 
 fn load_patches_from_tar_bytes(
@@ -230,26 +360,32 @@ fn load_patches_from_tar_bytes(
     out: &mut Vec<StitchPatch>,
 ) -> Result<(), MlError> {
     let entries = parse_tar_entries(raw)?;
-    let mut jsons: BTreeMap<String, Value> = BTreeMap::new();
-    let mut tensors: Vec<(String, String, Vec<u8>)> = Vec::new();
+    let mut jsons: BTreeMap<String, Result<Value, String>> = BTreeMap::new();
+    let mut tensors: Vec<(String, Vec<u8>)> = Vec::new();
 
     for (name, data) in entries {
         if let Some(stem) = name.strip_suffix(".json") {
-            if let Ok(v) = serde_json::from_slice::<Value>(&data) {
-                jsons.insert(stem.to_string(), v);
-            }
+            let parsed = serde_json::from_slice::<Value>(&data).map_err(|e| e.to_string());
+            jsons.insert(stem.to_string(), parsed);
         } else if let Some(stem) = name.strip_suffix(".safetensors") {
-            let Some(base) = filter_patch_stem(stem, modality_filter) else {
-                continue;
-            };
-            tensors.push((base.to_string(), name, data));
+            tensors.push((stem.to_string(), data));
         }
     }
 
-    for (base, _full_name, data) in tensors {
-        let sidecar = jsons.get(&base);
+    for (stem, data) in tensors {
+        let Some((patch_id, sidecar)) =
+            select_patch_stem(&stem, modality_filter, true, |id| match jsons.get(id) {
+                None => Ok(None),
+                Some(Ok(v)) => Ok(Some(v)),
+                Some(Err(e)) => Err(MlError::InvalidArgument(format!(
+                    "malformed sidecar JSON {id}.json: {e}"
+                ))),
+            })?
+        else {
+            continue;
+        };
         out.push(decode_patch_safetensors(
-            &base,
+            patch_id,
             &data,
             sidecar,
             tensor_name,
