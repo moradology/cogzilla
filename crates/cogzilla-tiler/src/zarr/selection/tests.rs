@@ -769,6 +769,146 @@ mod async_tests {
         assert_eq!(discrete.time_labels[&3], json!(3.0));
     }
 
+    fn integer_cube(dtype: &str, coords: &[i128], depth: u64) -> MemoryStore {
+        let len = coords.len() as u64;
+        let width = dtype[2..].parse::<usize>().unwrap();
+        let bytes: Vec<_> = coords
+            .iter()
+            .flat_map(|v| v.to_le_bytes().into_iter().take(width))
+            .collect();
+        ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .array_meta(
+                "time",
+                &[len],
+                &[len],
+                dtype,
+                &["time"],
+                Value::Null,
+                json!({}),
+            )
+            .chunk("time", &[0], bytes)
+            .array_meta(
+                "temp",
+                &[depth, 2, 2],
+                &[1, 2, 2],
+                "<f4",
+                &["time", "y", "x"],
+                json!("NaN"),
+                json!({}),
+            )
+            .build_memory()
+    }
+
+    #[tokio::test]
+    async fn integer_range_oracle_2948() {
+        const B: i128 = 1 << 53;
+        const SCALE: i128 = 10_000_000_000;
+        for (dtype, first, count) in [
+            ("<i8", B, 5),
+            ("<u8", B, 5),
+            ("<i8", i64::MIN as i128, 4),
+            ("<i8", i64::MAX as i128 - 3, 4),
+            ("<u8", u64::MAX as i128 - 3, 4),
+            ("<i4", i32::MAX as i128 - 3, 4),
+            ("<u4", u32::MAX as i128 - 3, 4),
+        ] {
+            let mut coords: Vec<_> = (first..first + count).collect();
+            for descending in [false, true] {
+                if descending {
+                    coords.reverse();
+                }
+                let store = integer_cube(dtype, &coords, count as u64);
+                let h = ZarrHierarchy::open(&store).await.unwrap();
+                let g = h.group(None).unwrap();
+                let sv = select_variable(&h, None, Some("temp")).unwrap();
+                // Compare fixed-point integers directly, independent of decimal parsing and rounding.
+                for &n in &coords {
+                    let exact = n * SCALE;
+                    let step = n.signum();
+                    let next = n + step;
+                    let half = exact + step * SCALE / 2;
+                    let tiny = exact + step;
+                    let (a, b) = (n.min(next), n.max(next));
+                    for (range, lo, hi) in [
+                        (format!("{n}..{n}"), exact, exact),
+                        (format!("{n}.."), exact, i128::MAX),
+                        (format!("..{n}"), i128::MIN, exact),
+                        (format!("{n}.5.."), half, i128::MAX),
+                        (format!("..{n}.5"), i128::MIN, half),
+                        (
+                            format!("{a}.5..{b}.5"),
+                            a * SCALE + step * SCALE / 2,
+                            b * SCALE + step * SCALE / 2,
+                        ),
+                        (format!("{n}.0000000001.."), tiny, i128::MAX),
+                    ] {
+                        let expected: Vec<_> = coords
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, v)| (lo..=hi).contains(&(v * SCALE)).then_some(i))
+                            .collect();
+                        let result = resolve_temporal_axis_and_slices(
+                            &store,
+                            &h,
+                            &g,
+                            &sv,
+                            &[format!("time={range}")],
+                            false,
+                            true,
+                        )
+                        .await;
+                        let actual: Vec<_> = match result {
+                            Ok(axis) => axis.raw_slices.iter().map(|p| p.0).collect(),
+                            Err(ZarrError::SelOutOfRange { .. }) => vec![],
+                            Err(err) => panic!("{range}: {err}"),
+                        };
+                        assert_eq!(actual, expected, "{dtype} {coords:?} {range}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinate_length_mismatch_2948() {
+        for len in [3, 5] {
+            let store = integer_cube("<i8", &[10, 20, 30, 40, 50][..len], 4);
+            let h = ZarrHierarchy::open(&store).await.unwrap();
+            let g = h.group(None).unwrap();
+            let sv = select_variable(&h, None, Some("temp")).unwrap();
+            let check = |err: ZarrError| {
+                assert!(
+                    matches!(&err, ZarrError::BadField{field:"shape",detail} if detail.contains("time") && detail.contains(&len.to_string()) && detail.contains('4')),
+                    "{err}"
+                );
+            };
+            check(
+                resolve_zarr_selection(&ZarrSelectionParams {
+                    store: &store,
+                    hierarchy: &h,
+                    group: &g,
+                    sel_var: &sv,
+                    sel_params: &["time=20".into()],
+                    bidx_0based: None,
+                    decode_times: false,
+                    temporal_op: None,
+                    trend_unit: None,
+                    threshold_explicit: None,
+                })
+                .await
+                .unwrap_err(),
+            );
+            for sel in [vec![], vec!["time=20".into()], vec!["time=10..".into()]] {
+                check(
+                    resolve_temporal_axis_and_slices(&store, &h, &g, &sv, &sel, false, false)
+                        .await
+                        .unwrap_err(),
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn resolve_temporal_axis_int64_uint64_string_and_unlabeled_coords() {
         // Int64 & Uint64 coordinate arrays.

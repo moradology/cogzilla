@@ -485,7 +485,7 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
     threshold_explicit: Option<f64>,
     ds_m: Option<f64>,
 ) -> ResolvedProfileTarget<'a> {
-    let mut out = ResolvedProfileTarget {
+    let base = ResolvedProfileTarget {
         store_prefix: sel_var.store_prefix.clone(),
         meta: sel_var.meta,
         x_axis: sel_var.dims.x_axis,
@@ -502,7 +502,7 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
                 group_path: explicit_group,
                 variable: Some(&sel_var.name),
                 base_array_prefix: &sel_var.store_prefix,
-                base_geo: &out.geo,
+                base_geo: &base.geo,
                 ds_m: d,
             })
         && let Ok(lvl_var) = select_variable(hierarchy, Some(&lvl.group_path), Some(&lvl.variable))
@@ -518,13 +518,7 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
                 meta: lvl_var.meta,
             })
             .await
-    {
-        out.store_prefix = lvl_var.store_prefix.clone();
-        out.meta = lvl_var.meta;
-        out.x_axis = lvl_var.dims.x_axis;
-        out.y_axis = lvl_var.dims.y_axis;
-        out.geo = lvl_geo;
-        if let Ok(sel_res @ ZarrBandSelection::Single(_)) =
+        && let Ok(sel_res @ ZarrBandSelection::Single(_)) =
             resolve_zarr_selection(&ZarrSelectionParams {
                 store,
                 hierarchy,
@@ -538,11 +532,17 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
                 threshold_explicit,
             })
             .await
-        {
-            out.band_idx = sel_res.single_band_idx();
-        }
+    {
+        return ResolvedProfileTarget {
+            store_prefix: lvl_var.store_prefix,
+            meta: lvl_var.meta,
+            x_axis: lvl_var.dims.x_axis,
+            y_axis: lvl_var.dims.y_axis,
+            geo: lvl_geo,
+            band_idx: sel_res.single_band_idx(),
+        };
     }
-    out
+    base
 }
 
 /// Attach computed statistics JSON to a single GeoJSON `Feature` or wrap a bare Geometry.

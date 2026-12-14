@@ -13,7 +13,7 @@ use cogzilla_zarr::{
     SelectedVariable, TemporalOp, TemporalParams, TemporalSlice, TrendUnit, ZarrError,
     ZarrHierarchy, ZarrStore, harmonic_angular_freq, normalize_temporal_slices, parse_sel_params,
     parse_temporal_op, read_coord_1d_values, resolve_sel_indices_values,
-    resolve_sel_range_indices_values, resolve_trend_unit,
+    resolve_sel_range_indices_for_array, resolve_trend_unit,
 };
 use serde_json::{Value, json};
 
@@ -388,12 +388,27 @@ pub(crate) struct ZarrCoordCacheCtx<'a> {
     pub(crate) revision: &'a crate::zarr::cache::ZarrSourceRevision,
 }
 
+fn validate_coord_shape(meta: &ArrayMeta, dim: &str, len: u64) -> Result<(), ZarrError> {
+    if meta.shape != [len] {
+        return Err(ZarrError::BadField {
+            field: "shape",
+            detail: format!(
+                "coordinate {dim:?} has shape {:?}, expected [{len}] to match the variable axis",
+                meta.shape
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn resolve_pinned_dim_index<Z: ZarrStore>(
     store: &Z,
     hierarchy: &ZarrHierarchy,
     group: &GroupView<'_>,
     spec: &cogzilla_zarr::SelDimSpec,
     decode_times: bool,
+    axis_len: u64,
     multi_err_suffix: &str,
     cache_ctx: Option<ZarrCoordCacheCtx<'_>>,
 ) -> Result<u64, ZarrError> {
@@ -405,6 +420,7 @@ async fn resolve_pinned_dim_index<Z: ZarrStore>(
             spec.values
         ),
     })?;
+    validate_coord_shape(coord_meta, dim, axis_len)?;
     let vals = match cache_ctx {
         Some(ctx) => {
             ctx.caches
@@ -519,7 +535,10 @@ pub(crate) async fn resolve_non_spatial_slices_with_pins_cached<Z: ZarrStore>(
 
     enum DimPlan<'a> {
         Fixed(usize, u64),
-        Resolve(usize, &'a cogzilla_zarr::SelDimSpec),
+        Resolve(
+            &'a cogzilla_zarr::NonSpatialAxis,
+            &'a cogzilla_zarr::SelDimSpec,
+        ),
     }
     let mut plans = Vec::with_capacity(dims.non_spatial.len());
     let mut missing: Vec<(String, u64)> = Vec::new();
@@ -544,7 +563,7 @@ pub(crate) async fn resolve_non_spatial_slices_with_pins_cached<Z: ZarrStore>(
             .as_deref()
             .and_then(|d| specs.iter().find(|s| s.dim == d))
         {
-            plans.push(DimPlan::Resolve(ns.axis, spec));
+            plans.push(DimPlan::Resolve(ns, spec));
         } else if rank == 3 {
             plans.push(DimPlan::Fixed(ns.axis, bidx_0based.unwrap_or(0)));
         } else if ns.len == 1 {
@@ -573,18 +592,19 @@ pub(crate) async fn resolve_non_spatial_slices_with_pins_cached<Z: ZarrStore>(
     let resolved = futures_util::future::try_join_all(plans.into_iter().map(|plan| async move {
         match plan {
             DimPlan::Fixed(axis, idx) => Ok::<_, ZarrError>((axis, idx)),
-            DimPlan::Resolve(axis, spec) => {
+            DimPlan::Resolve(ns, spec) => {
                 let idx = resolve_pinned_dim_index(
                     store,
                     hierarchy,
                     group,
                     spec,
                     decode_times,
+                    ns.len,
                     "via 'sel'; single-band raster operation requires a single pinned value",
                     cache_ctx,
                 )
                 .await?;
-                Ok((axis, idx))
+                Ok((ns.axis, idx))
             }
         }
     }))
@@ -716,6 +736,7 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                 group,
                 spec,
                 decode_times,
+                ns.len,
                 "via sel=; non-temporal dimensions require a single pinned value",
                 None,
             )
@@ -756,6 +777,7 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
 
     let mut time_labels = HashMap::new();
     let (raw_slices, cf_time) = if let Some(cm) = coord_meta {
+        validate_coord_shape(cm, &time_dim_name, time_ns.len)?;
         let vals = read_coord_1d_values(store, &coord_prefix, cm).await?;
         match &vals {
             CoordValues::String(strs) => {
@@ -799,7 +821,7 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                 let pairs = if let Some(spec) =
                     matching_spec.filter(|spec| spec.values.iter().any(|v| v.contains("..")))
                 {
-                    resolve_sel_range_indices_values(spec, &vals, cf.as_ref())?
+                    resolve_sel_range_indices_for_array(spec, &vals, cm, cf.as_ref())?
                 } else {
                     let fnums: std::borrow::Cow<'_, [f64]> = match &vals {
                         CoordValues::Numeric(nums) => std::borrow::Cow::Borrowed(nums),
