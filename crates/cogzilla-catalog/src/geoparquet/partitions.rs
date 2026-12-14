@@ -124,13 +124,18 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
 
     let tail_clone = tail_reader.tail.clone();
     let file_size = tail_reader.file_size;
-    let file = ParquetFile::open_with(&tail_clone, file_size, |range| {
+    let file = ParquetFile::open_with(&tail_clone, file_size, |ranges| {
         let reader = &mut tail_reader;
         async move {
-            reader
-                .fetch_range(io, range.start(), range.len(), None)
-                .await
-                .map_err(CatalogError::from)
+            let mut bufs = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                let buf = reader
+                    .fetch_range(io, range.start, range.end - range.start, None)
+                    .await
+                    .map_err(CatalogError::from)?;
+                bufs.push(buf);
+            }
+            Ok(bufs)
         }
     })
     .await

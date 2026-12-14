@@ -353,14 +353,21 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             // follow-up range reads do not send an unverified `If-Match` and `revalidate_refs()`
             // conservatively evicts it on revalidation.
             let range_validator_ref = suffix_validator.as_deref();
-            let file = ParquetFile::open_with(&tail, file_size, |range| async move {
-                self.inner
-                    .get_range_validated(cand, range.start(), range.end(), range_validator_ref)
-                    .await?
-                    .ok_or_else(|| ZarrError::Io {
-                        key: cand.clone(),
-                        message: "Parquet file disappeared while reading extended footer".into(),
-                    })
+            let file = ParquetFile::open_with(&tail, file_size, |ranges| async move {
+                let mut bufs = Vec::with_capacity(ranges.len());
+                for range in ranges {
+                    bufs.push(
+                        self.inner
+                            .get_range_validated(cand, range.start, range.end, range_validator_ref)
+                            .await?
+                            .ok_or_else(|| ZarrError::Io {
+                                key: cand.clone(),
+                                message: "Parquet file disappeared while reading extended footer"
+                                    .into(),
+                            })?,
+                    );
+                }
+                Ok(bufs)
             })
             .await
             .map_err(|e| match e {

@@ -228,13 +228,19 @@ async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, Ml
         .ok_or_else(|| MlError::InvalidArgument(format!("unable to determine size of {uri:?}")))?;
     let total_size = tail_reader.file_size;
     let tail_clone = tail_reader.tail.clone();
-    let file = ParquetFile::open_with(&tail_clone, total_size, |range| {
+    let file = ParquetFile::open_with(&tail_clone, total_size, |ranges| {
         let reader = &mut tail_reader;
         async move {
-            reader
-                .fetch_range(store, range.start(), range.len(), None)
-                .await
-                .map_err(MlError::from)
+            let mut bufs = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                bufs.push(
+                    reader
+                        .fetch_range(store, range.start, range.end - range.start, None)
+                        .await
+                        .map_err(MlError::from)?,
+                );
+            }
+            Ok(bufs)
         }
     })
     .await

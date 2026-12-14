@@ -161,7 +161,7 @@ cogzilla-tms = { version = "0.15.0", path = "crates/cogzilla-tms" }
 cogzilla-kernel = { version = "0.15.0", path = "crates/cogzilla-kernel", default-features = false }
 cogzilla-gpu = { version = "0.15.0", path = "crates/cogzilla-gpu" }
 cogzilla-io = { version = "0.15.0", path = "crates/cogzilla-io", default-features = false }
-parqour = { version = "0.1", git = "https://github.com/moradology/parqour.git", rev = "8eeddde7c708e89ba34428778510554065b83d53", default-features = false, features = ["snappy", "gzip", "zstd", "geoparquet"] }
+parqour = { version = "0.1", git = "https://github.com/moradology/parqour.git", rev = "71447ce5a843fc0a80208cd0e9f776576fcb9f2d", default-features = false, features = ["snappy", "gzip", "zstd", "geoparquet"] }
 cogzilla-zarr = { version = "0.15.0", path = "crates/cogzilla-zarr", default-features = false }
 cogzilla-zonal = { version = "0.15.0", path = "crates/cogzilla-zonal", default-features = false }
 cogzilla-pmtiles = { version = "0.15.0", path = "crates/cogzilla-pmtiles", default-features = false }
