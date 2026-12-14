@@ -327,11 +327,11 @@ fn select_patch_stem<'a, V: Borrow<Value>>(
         (Some(modality), _, _) => wanted(modality).then_some(patch_id),
         // An unsuffixed tensor is no named modality.
         (None, Some(_), mf) => mf.is_none().then_some(patch_id),
-        // No sidecar knows this file: the filter, if any, names the suffix to strip.
-        (None, None, Some(mf)) if !mf.is_empty() => stem
+        // No sidecar knows this file: the filter, if any, names the basename suffix to strip.
+        (None, None, Some(mf)) if !mf.is_empty() && !mf.contains('/') => stem
             .strip_suffix(mf)
             .and_then(|s| s.strip_suffix('.'))
-            .filter(|id| !id[base_start..].is_empty() && wanted(mf)),
+            .filter(|id| id.len() > base_start && wanted(mf)),
         (None, None, Some(_)) => None,
         (None, None, None) => stem[base_start..]
             .rsplit_once('.')

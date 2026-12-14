@@ -1237,5 +1237,10 @@ mod dotted_patch_ids {
         assert_eq!(patches[0].patch_id, "region.v1/field");
         assert_eq!(patches[0].affine[2], 100.0);
         assert_eq!(patches[0].data[0], 5.0);
+
+        // Filtered fallback must match basename only and never panic on a slash-bearing filter.
+        let mut filtered = Vec::new();
+        load_patches_from_tar_bytes(&tar, None, Some("v1/field"), &mut filtered).unwrap();
+        assert!(filtered.is_empty());
     }
 }
