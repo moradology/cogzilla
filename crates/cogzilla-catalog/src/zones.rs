@@ -94,8 +94,9 @@ pub enum GeometryType {
 }
 
 impl GeometryType {
-    fn from_u8(v: u8) -> Self {
-        match v {
+    fn from_u8(v: u8) -> Result<Self, FbError> {
+        Ok(match v {
+            0 => Self::Unknown,
             1 => Self::Point,
             2 => Self::LineString,
             3 => Self::Polygon,
@@ -103,8 +104,12 @@ impl GeometryType {
             5 => Self::MultiLineString,
             6 => Self::MultiPolygon,
             7 => Self::GeometryCollection,
-            _ => Self::Unknown,
-        }
+            _ => {
+                return Err(FbError::new(format!(
+                    "unsupported FlatGeobuf geometry type {v}"
+                )));
+            }
+        })
     }
 }
 
@@ -219,7 +224,7 @@ fn parse_columns(tables: &[FbTable<'_>]) -> Result<Vec<ZoneColumn>, FbError> {
     let mut cols = Vec::with_capacity(tables.len());
     for t in tables {
         let name = t.get_string(0)?.unwrap_or_default();
-        let col_type = t.get_u8(1, ColumnType::String as u8)?;
+        let col_type = t.get_u8(1, ColumnType::Byte as u8)?;
         cols.push(ZoneColumn { name, col_type });
     }
     Ok(cols)
@@ -237,7 +242,7 @@ fn parse_header_bytes(
             let env_vec = tbl.get_f64_vec(1)?;
             let envelope =
                 (env_vec.len() >= 4).then(|| [env_vec[0], env_vec[1], env_vec[2], env_vec[3]]);
-            let geometry_type = GeometryType::from_u8(tbl.get_u8(2, 0)?);
+            let geometry_type = GeometryType::from_u8(tbl.get_u8(2, GeometryType::Unknown as u8)?)?;
             let _has_z = tbl.get_bool(3, false)?;
             let _has_m = tbl.get_bool(4, false)?;
             let _has_t = tbl.get_bool(5, false)?;
@@ -497,13 +502,12 @@ fn parse_geometry(
             "FlatGeobuf nested geometry depth exceeds limit".into(),
         ));
     }
-    let gtype = {
-        let raw_t = tbl.get_u8(6, 0).map_err(fb_to_io)?;
-        if raw_t == 0 {
-            default_type
-        } else {
-            GeometryType::from_u8(raw_t)
-        }
+    let raw_type = tbl
+        .get_u8(6, GeometryType::Unknown as u8)
+        .map_err(fb_to_io)?;
+    let gtype = match GeometryType::from_u8(raw_type).map_err(fb_to_io)? {
+        GeometryType::Unknown => default_type,
+        ty => ty,
     };
     let ends = tbl.get_u32_vec(0).map_err(fb_to_io)?;
     let xy = tbl.get_f64_vec(1).map_err(fb_to_io)?;
