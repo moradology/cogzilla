@@ -881,12 +881,15 @@ dependencies = [
 name = "cogzilla-lambda"
 version = "0.15.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "cogzilla-api",
  "lambda_http",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
