@@ -650,16 +650,17 @@ fn parse_properties_rejects_truncated_binary_payload() {
 // ------------------------------------------------------------------------
 
 #[test]
-fn split_xy_pairs_ignores_trailing_odd_coordinate() {
+fn split_xy_pairs_requires_complete_pairs() {
     assert_eq!(
-        split_xy_pairs(&[1.0, 2.0, 3.0, 4.0, 5.0]),
+        split_xy_pairs(&[1.0, 2.0, 3.0, 4.0]).unwrap(),
         vec![[1.0, 2.0], [3.0, 4.0]]
     );
+    assert!(split_xy_pairs(&[1., 2., 3., 4., 5.]).is_err());
 }
 
 #[test]
 fn split_rings_empty_ends_wraps_all_points_into_single_ring() {
-    let rings = split_rings(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0], &[]).unwrap();
+    let rings = split_rings(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], &[]).unwrap();
     assert_eq!(rings, vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]]);
     assert!(split_rings(&[], &[]).unwrap().is_empty());
 }
@@ -667,7 +668,7 @@ fn split_rings_empty_ends_wraps_all_points_into_single_ring() {
 #[test]
 fn split_rings_splits_multiple_rings_by_cumulative_ends() {
     let xy = [0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 1.0, 1.0, 2.0, 1.0, 2.0, 2.0];
-    let rings = split_rings(&xy, &[3, 6]).unwrap();
+    let rings = split_rings(split_xy_pairs(&xy).unwrap(), &[3, 6]).unwrap();
     assert_eq!(rings.len(), 2);
     assert_eq!(rings[0], vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]]);
     assert_eq!(rings[1], vec![[1.0, 1.0], [2.0, 1.0], [2.0, 2.0]]);
@@ -677,7 +678,7 @@ fn split_rings_splits_multiple_rings_by_cumulative_ends() {
 fn split_rings_rejects_decreasing_ring_end() {
     let xy = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
     assert!(matches!(
-        split_rings(&xy, &[3, 2]),
+        split_rings(split_xy_pairs(&xy).unwrap(), &[3, 2]),
         Err(IoError::InvalidZone(_))
     ));
 }
@@ -686,7 +687,7 @@ fn split_rings_rejects_decreasing_ring_end() {
 fn split_rings_rejects_ring_end_past_point_count() {
     let xy = [0.0, 0.0, 1.0, 0.0];
     assert!(matches!(
-        split_rings(&xy, &[3]),
+        split_rings(split_xy_pairs(&xy).unwrap(), &[3]),
         Err(IoError::InvalidZone(_))
     ));
 }
@@ -1081,4 +1082,38 @@ fn parse_feature_bytes_per_feature_columns_override_header_columns() {
     assert_eq!(feat.id, Some(ZoneValue::Int(99)));
     assert_eq!(feat.properties.get("local_id"), Some(&ZoneValue::Int(99)));
     assert!(!feat.properties.contains_key("header_col"));
+}
+
+#[test]
+fn malformed_geometry_rejects_odd_xy() {
+    for ty in [
+        GeometryType::Polygon,
+        GeometryType::MultiPoint,
+        GeometryType::LineString,
+        GeometryType::Point,
+    ] {
+        let buf = build_geom_fb(ty as u8, &[0., 0., 1., 1., 2.], &[]);
+        assert!(
+            matches!(
+                parse_geometry(FbTable::root(&buf).unwrap(), GeometryType::Unknown, 0),
+                Err(IoError::InvalidZone(_))
+            ),
+            "{ty:?}"
+        );
+    }
+}
+
+#[test]
+fn malformed_geometry_requires_complete_increasing_ends() {
+    let xy = [0., 0., 1., 0., 1., 1., 0., 1., 0., 0., 2., 2.];
+    for ends in [&[5][..], &[4, 3, 6], &[3, 3, 6], &[7]] {
+        let buf = build_geom_fb(GeometryType::Polygon as u8, &xy, ends);
+        assert!(
+            matches!(
+                parse_geometry(FbTable::root(&buf).unwrap(), GeometryType::Unknown, 0),
+                Err(IoError::InvalidZone(_))
+            ),
+            "{ends:?}"
+        );
+    }
 }

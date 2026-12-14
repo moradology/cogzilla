@@ -2373,14 +2373,10 @@ impl MosaicJsonCatalog {
         let qz = self.quadkey_zoom;
         let n = (1u64 << qz) as f64;
         let tile_span = WORLD_SPAN / n;
-        // Shrink slightly inward so adjacent-tile shared edges don't pull neighboring quadkeys,
-        // while still allowing degenerate point queries (`min_x == max_x && min_y == max_y`).
+        // Allow one micrometre for roundoff at shared Web Mercator tile edges.
+        // Cap the inset for tiny boxes and leave point queries unchanged.
         let min_span = (max_x - min_x).min(max_y - min_y);
-        let eps = if min_span > 0.0 {
-            (min_span * 1e-6).max(1e-6).min(min_span * 0.25)
-        } else {
-            0.0
-        };
+        let eps = (min_span * 0.25).min(1e-6);
         let max_idx = (1i64 << qz) - 1;
         let x0 = if min_x == max_x && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x) {
             max_idx

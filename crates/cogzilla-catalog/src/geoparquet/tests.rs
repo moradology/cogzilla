@@ -3916,3 +3916,113 @@ async fn temporal_filters_keep_offset_equivalents_open_intervals_and_null_dateti
         [Some("interval")]
     );
 }
+
+#[tokio::test]
+async fn utf8_datetime_manifest_matches_row_only_and_utc_oracle() {
+    // Milliseconds relative to midnight UTC, independent of the catalog parser.
+    let instants = [
+        ("2025-01-01T00:00:00Z", 0),
+        ("2025-01-01T00:00:00.500Z", 500),
+        ("2025-01-01T00:00:00+00:00", 0),
+        ("2025-01-01T02:00:00+02:00", 0),
+        ("2025-01-01T01:00:00+02:00", -3_600_000),
+    ];
+    for (datetime, actual) in instants {
+        let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+        store.insert(
+            "mem://time/items.parquet",
+            build_parity_stac_geoparquet(&[vec![ParityRow {
+                id: "row",
+                bbox: [0., 0., 1., 1.],
+                datetime: Some(datetime),
+                start_datetime: None,
+                end_datetime: None,
+                assets_json: r#"{"visual":{"href":"https://example.org/hit.tif"}}"#,
+            }]]),
+        );
+        let manifest = serde_json::json!({"partitions":[{"href":"items.parquet","num_rows":1,"properties_bounds":{"datetime":datetime}}]});
+        store.insert(
+            "mem://time/manifest.json",
+            serde_json::to_vec(&manifest).unwrap(),
+        );
+        let direct = GeoparquetCatalog::open(
+            store.clone(),
+            "mem://time/items.parquet",
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let indexed =
+            GeoparquetCatalog::open(store, "mem://time/manifest.json", Default::default())
+                .await
+                .unwrap();
+        for (literal, target) in instants {
+            for (op, expected) in [
+                (">", actual > target),
+                ("<", actual < target),
+                ("<=", actual <= target),
+                (">=", actual >= target),
+                ("=", actual == target),
+            ] {
+                let q = CatalogQuery {
+                    filter: Some(format!("datetime {op} '{literal}'")),
+                    ..Default::default()
+                };
+                let mut counts = Vec::new();
+                for cat in [&direct, &indexed] {
+                    counts.push(
+                        cat.query_scenes_wgs84_with_opts([0., 0., 1., 1.], None, &q)
+                            .await
+                            .unwrap()
+                            .len(),
+                    );
+                }
+                assert_eq!(
+                    counts,
+                    [usize::from(expected); 2],
+                    "{datetime} {op} {literal}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn utf8_datetime_lexical_ranges_cannot_exclude_utc_matches() {
+    use crate::parquet_fixture::writer::{
+        ParquetWriterOptions, WriteColumn as Col, WriteColumnData::*, write_parquet,
+    };
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    let times = ["2025-01-01T01:00:00+02:00", "2025-01-01T02:00:00+02:00"];
+    let cols = [
+        Col::required("bbox", BboxStruct(vec![[0., 0., 1., 1.]; 2])),
+        Col::required(
+            "href",
+            Utf8(vec![Some("https://example.org/hit.tif".into()); 2]),
+        ),
+        Col::required("datetime", Utf8(times.map(|s| Some(s.into())).to_vec())),
+    ];
+    store.insert(
+        "mem://time/items.parquet",
+        write_parquet(&cols, &ParquetWriterOptions::default()).unwrap(),
+    );
+    let manifest = serde_json::json!({"partitions":[{"href":"items.parquet","num_rows":2,"properties_bounds":{"datetime":times}}]});
+    store.insert(
+        "mem://time/manifest.json",
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    let q = CatalogQuery {
+        filter: Some("datetime < '2025-01-01T00:00:00Z'".into()),
+        ..Default::default()
+    };
+    for uri in ["mem://time/items.parquet", "mem://time/manifest.json"] {
+        let cat = GeoparquetCatalog::open(store.clone(), uri, Default::default())
+            .await
+            .unwrap();
+        let hits = cat
+            .query_scenes_wgs84_with_opts([0., 0., 1., 1.], None, &q)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{uri}");
+    }
+}

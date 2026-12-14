@@ -1386,3 +1386,13 @@ async fn in_memory_sort_by_datetime_orders_newest_first_before_scan_limit() {
     let scenes = mem.query_scenes_3857_async(&newest).await.unwrap();
     assert_eq!(scenes[0].primary_href(), Some("/c.tif"));
 }
+
+#[test]
+fn mosaicjson_wide_query_preserves_meter_overlap() {
+    let cat = load_catalog_json_str(r#"{"mosaicjson":"0.0.3","minzoom":1,"maxzoom":1,"quadkey_zoom":1,"tiles":{"0":["/west.tif"]}}"#).unwrap();
+    // Key 0 is west of x=0 and north of y=0. Touching alone is insufficient.
+    for west in [0., -1.] {
+        let hits = cat.query_bbox_3857(west, 1_000_000., 10_000_000., 11_000_000.);
+        assert_eq!(hits.len(), usize::from(west < 0.), "west={west}");
+    }
+}
