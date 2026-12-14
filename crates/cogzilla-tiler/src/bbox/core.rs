@@ -194,8 +194,6 @@ pub(crate) async fn render_same_grid_bbox_with_ortho<S: CogBlockStore>(
     {
         BboxRenderOutput::Bytes(b, _) => Ok(b),
         BboxRenderOutput::F32Slab(..) => unreachable!("output_target is Encoded"),
-        #[cfg(feature = "zonal")]
-        BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
 
@@ -221,8 +219,6 @@ pub(crate) async fn render_same_grid_bbox_with_ortho_and_affine<S: CogBlockStore
     {
         BboxRenderOutput::Bytes(b, receipt) => Ok((b, receipt)),
         BboxRenderOutput::F32Slab(..) => unreachable!("output_target is Encoded"),
-        #[cfg(feature = "zonal")]
-        BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
 
@@ -251,8 +247,6 @@ pub(crate) async fn render_same_grid_bbox_to_slab_with_ortho_and_affine<S: CogBl
     {
         BboxRenderOutput::F32Slab(slab, receipt) => Ok((slab, receipt)),
         BboxRenderOutput::Bytes(..) => unreachable!("output_target is F32Slab"),
-        #[cfg(feature = "zonal")]
-        BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
 
@@ -281,8 +275,6 @@ pub(crate) async fn render_same_grid_bbox_to_slab_preleased<S: CogBlockStore>(
     {
         BboxRenderOutput::F32Slab(slab, _) => Ok(slab),
         BboxRenderOutput::Bytes(..) => unreachable!("output_target is F32Slab"),
-        #[cfg(feature = "zonal")]
-        BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
 
@@ -307,8 +299,6 @@ pub(crate) async fn render_same_grid_bbox_preleased<S: CogBlockStore>(
     {
         BboxRenderOutput::Bytes(b, _) => Ok(b),
         BboxRenderOutput::F32Slab(..) => unreachable!("output_target is Encoded"),
-        #[cfg(feature = "zonal")]
-        BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
 

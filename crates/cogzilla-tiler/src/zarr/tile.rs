@@ -3,7 +3,6 @@
 
 use bytes::Bytes;
 #[cfg(any(test, feature = "zonal"))]
-use cogzilla_kernel::ResampleMode;
 use cogzilla_kernel::{
     ColormapName, OutputFormat, SingleBandStyle, render_complex_tile, render_single_band,
 };
@@ -18,9 +17,7 @@ use cogzilla_zonal::{StatsOptions, compute_f64_band_stats};
 use serde_json::Value;
 
 #[cfg(feature = "zonal")]
-use crate::band_stats::{compute_f32_band_stats_with_gpu, gpu_band_stats_to_json};
-#[cfg(feature = "zonal")]
-use crate::gpu::{BboxCoordSource, GpuBboxBands, GpuBboxOutput, GpuBboxResult};
+use crate::band_stats::compute_f32_band_stats_with_gpu;
 use crate::plan::{PointResult, RenderPath};
 use crate::point_batch::ZarrPointProjection;
 use crate::shims::DEFAULT_CONTOUR_MAX_SIZE;
@@ -574,64 +571,8 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
             }
             compute_f64_band_stats(&pixels, &sel_var.name, &f64_opts)
         } else {
-            let gpu_b1 = if !opts.categorical
-                && opts.histogram_edges.is_none()
-                && let Some(gpu) = ctx.gpu
-                && ifd_w > 0
-                && ifd_h > 0
-            {
-                let u_cols: Vec<f32> = (0..ifd_w).map(|c| c as f32).collect();
-                let v_rows: Vec<f32> = (0..ifd_h).map(|r| r as f32).collect();
-                let coords = BboxCoordSource::Separable {
-                    u: &u_cols,
-                    v: &v_rows,
-                };
-                let cache_key = make_zarr_slab_key(
-                    ctx.store_url,
-                    ctx.revision,
-                    &sel_var.store_prefix,
-                    selection,
-                    unscale,
-                    false,
-                    nodata,
-                    &src,
-                );
-                let hist_bins = opts.histogram_bins.clamp(1, 1000);
-                gpu.try_render_bbox(
-                    coords,
-                    &GpuBboxBands::Single {
-                        cache_key,
-                        src: &src,
-                    },
-                    &GpuBboxOutput::Stats {
-                        resample: ResampleMode::Nearest,
-                        num_bins: hist_bins,
-                        hist_range: opts.histogram_range,
-                        percentiles: &opts.percentiles,
-                    },
-                )
-                .and_then(GpuBboxResult::into_stats)
-                .and_then(|gs| {
-                    ctx.record_gpu_dispatch();
-                    let dtype = if selection.is_temporal() {
-                        HistDtype::Float64
-                    } else {
-                        cogzilla_zonal::hist_dtype_for(
-                            sel_var.meta.dtype,
-                            unscale && src.scale_offset().is_some(),
-                        )
-                    };
-                    gpu_band_stats_to_json(&gs, n_pix, &sel_var.name, opts, dtype, None)
-                })
-            } else {
-                None
-            };
-            if let Some(val) = gpu_b1 {
-                val
-            } else {
-                let pixels = sample_window_f32(&src, 0, 0, ifd_w as usize, ifd_h as usize);
-                compute_f32_band_stats_with_gpu(ctx.gpu, &pixels, &sel_var.name, opts)
-            }
+            let pixels = sample_window_f32(&src, 0, 0, ifd_w as usize, ifd_h as usize);
+            compute_f32_band_stats_with_gpu(ctx.gpu, &pixels, &sel_var.name, opts)
         };
         out.insert(label.clone(), band_stat);
     }

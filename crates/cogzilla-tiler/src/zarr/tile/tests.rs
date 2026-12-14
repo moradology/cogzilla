@@ -1,4 +1,5 @@
 use super::*;
+use cogzilla_kernel::ResampleMode;
 use cogzilla_zonal::PolygonMaskCrsExt;
 
 #[test]
