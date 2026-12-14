@@ -208,6 +208,129 @@ async fn inspect_cog_geoparquet_and_stac_item() {
 }
 
 #[tokio::test]
+async fn sample_chip_exact_utm_windows_3017() {
+    let store = MemoryByteStore::new();
+    let cfg = SampleConfig {
+        catalog: "mem://utm.tif".into(),
+        patch_size: 4,
+        stride: 4,
+        resolution: 30.0,
+        crs: "EPSG:32633".into(),
+        ..Default::default()
+    };
+    let pixels: Vec<f32> = (0..48 * 48).map(|i| (i % 251) as f32).collect();
+    let cog = write_geotiff_typed_f32_chw_with_options(
+        &f32_slice_to_le_bytes(&pixels),
+        SampleType::Uint8,
+        None,
+        None,
+        |v| v,
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: 48,
+            height: 48,
+            bbox: [339_690.0, 7_531_620.0, 341_130.0, 7_533_060.0],
+            epsg: 32633,
+            return_mask: false,
+            options: GeoTiffWriteOptions {
+                tile_size: Some(16),
+                ..Default::default()
+            },
+        },
+    );
+    store.insert(&cfg.catalog, cog.to_vec());
+    let patches = sample_patches_with_store(store.clone(), &cfg)
+        .await
+        .unwrap();
+    assert_eq!(patches.len(), 144);
+
+    let chip = ChipConfig {
+        recipe: parse_simple_toml_recipe(
+            r#"[[modalities]]
+            name = "image"
+            uri = "mem://utm.tif"
+            resample = "nearest""#,
+        )
+        .unwrap(),
+        format: ChipFormat::SafeTensorsDir,
+        out_dir: temp_dir("utm_3017"),
+        ..Default::default()
+    };
+    let summary = run_chip_with_store(store.clone(), &patches, &chip)
+        .await
+        .unwrap();
+    assert_eq!(summary.patches_emitted, 144);
+    assert_eq!(summary.patches_failed, 0);
+
+    // Rasterio Window(col, row, 4, 4) on the source grid, independent of Morton order.
+    let mut windows = HashSet::new();
+    for patch in patches {
+        let [a, b, x, d, e, y] = patch.affine;
+        assert_eq!([a, b, d, e], [30.0, 0.0, 0.0, -30.0]);
+        assert_eq!((patch.epsg, patch.width, patch.height), (32633, 4, 4));
+        assert_eq!(patch.scene_ids, [cfg.catalog.as_str()]);
+        let col = (x - 339_690.0) / 30.0;
+        let row = (7_533_060.0 - y) / 30.0;
+        for offset in [col, row] {
+            assert!((0.0..48.0).contains(&offset) && offset % 4.0 == 0.0);
+        }
+        let (col, row) = (col as usize, row as usize);
+        assert!(windows.insert((col, row)));
+        let path = chip.out_dir.join(format!("{}.safetensors", patch.patch_id));
+        let bytes = std::fs::read(path).unwrap();
+        let tensors = decode_safetensors(&bytes).unwrap().tensors;
+        assert_eq!(tensors["valid_mask"].2, &[1; 16]);
+        let expected: Vec<_> = (row..row + 4)
+            .flat_map(|r| &pixels[r * 48 + col..r * 48 + col + 4])
+            .copied()
+            .collect();
+        assert_eq!(tensors["data"].2, f32_slice_to_le_bytes(&expected));
+    }
+    std::fs::remove_dir_all(chip.out_dir).unwrap();
+
+    // Rasterio transform_bounds gives a snapped origin of (339330, 7533330).
+    // The two edge columns only touch the scene. The first and last rows
+    // overlap it by three pixels and one pixel respectively.
+    let expanded = SampleConfig {
+        bbox: Some([11.18, 67.85, 11.23, 67.87]),
+        ..cfg.clone()
+    };
+    let partial = sample_patches_with_store(store.clone(), &expanded)
+        .await
+        .unwrap();
+    assert_eq!(partial.len(), 12 * 13);
+    for patch in partial {
+        let [left, bottom, right, top] = patch.native_bounds();
+        assert!(left >= 339_690.0 && right <= 341_130.0);
+        assert!(bottom < 7_533_060.0 && top > 7_531_620.0);
+        assert_eq!((7_533_330.0 - top) % 120.0, 0.0);
+    }
+
+    // Rasterio transform_bounds(32633, 32634, *src.bounds) snaps to
+    // (88650, 7560870). Transforming the 120 m windows back to 32633
+    // gives these inclusive column ranges with positive source overlap.
+    let projected = SampleConfig {
+        crs: "EPSG:32634".into(),
+        ..cfg
+    };
+    let patches = sample_patches_with_store(store, &projected).await.unwrap();
+    assert_eq!(patches.len(), 172);
+    for row in 0..14 {
+        let cols = match row {
+            0 => 1..=9,
+            1 => 1..=13,
+            2 | 3 => 0..=13,
+            13 => 8..=12,
+            _ => 0..=12,
+        };
+        for col in cols {
+            let x = 88_650.0 + f64::from(col * 120);
+            let y = 7_560_870.0 - f64::from(row * 120);
+            assert!(patches.iter().any(|p| p.affine[2] == x && p.affine[5] == y));
+        }
+    }
+}
+
+#[tokio::test]
 async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
     let work = temp_dir("e2e");
     let origin_x = 550_000.0;
@@ -646,6 +769,77 @@ async fn stac_recipe_routes_through_stac_reader() {
     assert_eq!(ndvi.channels, 1);
     assert!((ndvi.data_f32[0] - 0.5).abs() < 1e-5);
     assert!(ndvi.valid_mask.iter().all(|&v| v == 1));
+}
+
+#[tokio::test]
+async fn chip_distinguishes_mosaic_misses_from_failed_reads_3017() {
+    let store = MemoryByteStore::new();
+    let bbox = [0.0, 0.0, 4.0, 4.0];
+    store.insert("mem://hit.tif", build_const_geo_cog(bbox, 4, 4, 7.0));
+    store.insert(
+        "mem://miss.tif",
+        build_const_geo_cog([8.0, 0.0, 12.0, 4.0], 4, 4, 9.0),
+    );
+    let mut patch = ManifestPatch {
+        patch_id: "mixed".into(),
+        epsg: 4326,
+        affine: [1.0, 0.0, 0.0, 0.0, -1.0, 4.0],
+        width: 4,
+        height: 4,
+        bbox,
+        scene_ids: vec!["mem://miss.tif".into(), "mem://hit.tif".into()],
+        timestamp: None,
+    };
+    let mut cfg = ChipConfig {
+        recipe: parse_simple_toml_recipe(
+            r#"[[modalities]]
+            name = "image"
+            kind = "mosaic"
+            uri = ""
+            resample = "nearest""#,
+        )
+        .unwrap(),
+        ..Default::default()
+    };
+    let ctx = Arc::new(TilerContext::new(store.clone(), 1024 * 1024));
+    let zc = Arc::new(ZarrCaches::default());
+    let hit = evaluate_patch(ctx.clone(), zc.clone(), &patch, &cfg.recipe, None, 1.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.modalities[0].data_f32, [7.0; 16]);
+
+    patch.scene_ids.pop();
+    let empty = evaluate_patch(ctx, zc, &patch, &cfg.recipe, None, 0.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty.modalities[0].valid_mask, [0; 16]);
+    cfg.min_valid = 0.01;
+    let patches = [patch];
+    let summary = run_pipe_with_store(store.clone(), &patches, &cfg, std::io::sink())
+        .await
+        .unwrap();
+    assert_eq!(summary.patches_skipped_valid, 1);
+    assert_eq!(summary.patches_failed, 0);
+
+    // A required COG outside the patch and a missing file are still failures.
+    cfg.recipe.modalities[0].kind = ModalityKind::Cog;
+    for uri in ["mem://miss.tif", "mem://missing.tif"] {
+        cfg.recipe.modalities[0].uri = uri.into();
+        cfg.continue_on_error = false;
+        assert!(
+            run_pipe_with_store(store.clone(), &patches, &cfg, std::io::sink())
+                .await
+                .is_err()
+        );
+        cfg.continue_on_error = true;
+        let summary = run_pipe_with_store(store.clone(), &patches, &cfg, std::io::sink())
+            .await
+            .unwrap();
+        assert_eq!(summary.patches_failed, 1);
+        assert_eq!(summary.patches_skipped_valid, 0);
+    }
 }
 
 #[tokio::test]
