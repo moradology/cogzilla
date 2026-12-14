@@ -316,14 +316,25 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         }
         let tail_clone = tail.tail.clone();
         let file_size = tail.file_size;
-        let file = ParquetFile::open_with(&tail_clone, file_size, |range| {
+        let file = ParquetFile::open_with(&tail_clone, file_size, |ranges| {
             let store = &store;
             let tail_ref = &mut tail;
             let budget_ref = &mut budget;
             async move {
-                tail_ref
-                    .fetch_range(store, range.start(), range.len(), Some(budget_ref))
-                    .await
+                let mut bufs = Vec::with_capacity(ranges.len());
+                for range in ranges {
+                    bufs.push(
+                        tail_ref
+                            .fetch_range(
+                                store,
+                                range.start,
+                                range.end - range.start,
+                                Some(&mut *budget_ref),
+                            )
+                            .await?,
+                    );
+                }
+                Ok(bufs)
             }
         })
         .await

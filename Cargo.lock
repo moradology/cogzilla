@@ -444,6 +444,12 @@ dependencies = [
 [[package]]
 name = "blosc-decode"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "566692285a0d034bc9894095327f2980330b33ba6cc52b5f9862781075d85472"
+
+[[package]]
+name = "blosc-decode"
+version = "0.1.0"
 source = "git+https://github.com/moradology/blosc-decode?rev=4aafdf6d97aebee3b665d9a90696f8f41db3e91b#4aafdf6d97aebee3b665d9a90696f8f41db3e91b"
 
 [[package]]
@@ -1094,7 +1100,7 @@ name = "cogzilla-zarr"
 version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
- "blosc-decode",
+ "blosc-decode 0.1.0 (git+https://github.com/moradology/blosc-decode?rev=4aafdf6d97aebee3b665d9a90696f8f41db3e91b)",
  "bytes",
  "cogzilla-codec",
  "cogzilla-kernel",
@@ -3092,9 +3098,9 @@ dependencies = [
 [[package]]
 name = "parqour"
 version = "0.1.0"
-source = "git+https://github.com/moradology/parqour.git?rev=8eeddde7c708e89ba34428778510554065b83d53#8eeddde7c708e89ba34428778510554065b83d53"
+source = "git+https://github.com/moradology/parqour.git?rev=71447ce5a843fc0a80208cd0e9f776576fcb9f2d#71447ce5a843fc0a80208cd0e9f776576fcb9f2d"
 dependencies = [
- "blosc-decode",
+ "blosc-decode 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "brotli",
  "serde_json",
  "snap",
