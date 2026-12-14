@@ -259,24 +259,56 @@ fn check_pixel_limit(width: u32, height: u32, max_pixels: Option<u64>) -> Result
     Ok(())
 }
 
+// Match the TIFF writer's pyramid_dims. Each edge tile occupies a full
+// square, and compression cannot be assumed to reduce the payload.
+fn encoded_pixels(mut width: u32, mut height: u32, options: GeoTiffWriteOptions) -> Option<u64> {
+    let Some(tile) = options.tile_size else {
+        return Some(u64::from(width) * u64::from(height));
+    };
+    let mut total = 0u64;
+    loop {
+        let padded_width = u64::from(width.div_ceil(tile)) * u64::from(tile);
+        let padded_height = u64::from(height.div_ceil(tile)) * u64::from(tile);
+        total = total.checked_add(padded_width.checked_mul(padded_height)?)?;
+        if !options.overviews || width.max(height) <= tile {
+            return Some(total);
+        }
+        width = width.div_ceil(2);
+        height = height.div_ceil(2);
+    }
+}
+
 fn check_export_budget(
-    pixels: u64,
+    width: u32,
+    height: u32,
     bands: usize,
     out_bytes_per_sample: usize,
     derived: bool,
+    options: GeoTiffWriteOptions,
+    include_mask: bool,
 ) -> Result<(), WasmError> {
-    // F32 read slab, typed output, optional derived RawF32 bytes, plus one
-    // reusable band's worth of f64 scratch and a byte mask per pixel.
+    let pixels = u64::from(width) * u64::from(height);
     let estimate = || {
+        // The planar writer appends alpha at the data sample width. Reserve
+        // it for automatic masks until validity is known after reading.
+        let encoded_bands = u16::try_from(bands)
+            .ok()?
+            .checked_add(u16::from(include_mask))?;
+        let payload = encoded_pixels(width, height, options)?
+            .checked_mul(u64::from(encoded_bands))?
+            .checked_mul(out_bytes_per_sample as u64)?;
+
+        // F32 read slab, typed output, optional derived RawF32 bytes, plus one
+        // reusable band's worth of f64 scratch and a byte mask per pixel.
         let samples = pixels.checked_mul(bands as u64)?;
         let bytes_per_sample =
             (out_bytes_per_sample as u64).checked_add(if derived { 8 } else { 4 })?;
         samples
             .checked_mul(bytes_per_sample)?
-            .checked_add(pixels.checked_mul(9)?)
+            .checked_add(pixels.checked_mul(9)?)?
+            .checked_add(payload)
     };
-    if bands > u16::MAX as usize || estimate().is_none_or(|bytes| bytes > MAX_EXPORT_WORKING_BYTES)
-    {
+    if estimate().is_none_or(|bytes| bytes > MAX_EXPORT_WORKING_BYTES) {
         return Err(WasmError::new(
             WasmError::OUTPUT_LIMIT_EXCEEDED,
             format!(
@@ -536,13 +568,22 @@ pub fn encode_cog_buffer(
         .checked_mul(spec.height as usize)
         .ok_or_else(|| WasmError::bad_request("pixel count overflow"))?;
     let bands = spec.bands as usize;
-    check_export_budget(pixels as u64, bands, sample_type.bytes_per_sample(), false)?;
+    let return_mask = mask_bytes.is_some_and(|mask| mask.contains(&0));
+    check_export_budget(
+        spec.width,
+        spec.height,
+        bands,
+        sample_type.bytes_per_sample(),
+        false,
+        gt_opts,
+        return_mask,
+    )?;
     let total_samples = bands
         .checked_mul(pixels)
         .ok_or_else(|| WasmError::bad_request("sample count overflow"))?;
 
     let planes = bytes_to_raster_planes(raw_bytes, sample_type, total_samples)?;
-    let (mask, return_mask) = match mask_bytes {
+    let mask = match mask_bytes {
         Some(m) => {
             if m.len() != pixels {
                 return Err(WasmError::bad_request(format!(
@@ -551,11 +592,9 @@ pub fn encode_cog_buffer(
                 )));
             }
             let alpha: Vec<u8> = m.iter().map(|&v| if v != 0 { 255 } else { 0 }).collect();
-            let pm = RasterMask::AlphaU8(alpha);
-            let has_masked = !pm.is_all_valid();
-            (pm, has_masked)
+            RasterMask::AlphaU8(alpha)
         }
-        None => (RasterMask::AllValid, false),
+        None => RasterMask::AllValid,
     };
 
     let effective_nodata = spec.nodata.or_else(|| {
@@ -603,14 +642,18 @@ fn build_crop_read_opts(
     cog: &OpenedCog,
     resample: ResampleMode,
     geobox: &GeoBox,
+    gt_opts: GeoTiffWriteOptions,
     retype_to: Option<SampleType>,
 ) -> Result<ReadOpts, WasmError> {
     let bands = resolve_export_bands(req, cog);
     check_export_budget(
-        u64::from(geobox.width) * u64::from(geobox.height),
+        geobox.width,
+        geobox.height,
         bands.len(),
         retype_to.unwrap_or(SampleType::Float32).bytes_per_sample(),
         false,
+        gt_opts,
+        req.include_mask.unwrap_or(true),
     )?;
     Ok(ReadOpts {
         bands: BandSelection::Indices(bands),
@@ -765,7 +808,15 @@ fn encode_derived_raw_f32_cog(
         )));
     }
     let bands = raw_f32.len() / plane_bytes;
-    check_export_budget(pixels as u64, bands, 4, true)?;
+    check_export_budget(
+        geobox.width,
+        geobox.height,
+        bands,
+        4,
+        true,
+        gt_opts,
+        include_mask.unwrap_or(true),
+    )?;
     let total_samples = bands * pixels;
     let mut slab = AlignedF32Slab::new_uninit(total_samples);
     for (dst, chunk) in slab.as_mut_slice().iter_mut().zip(raw_f32.chunks_exact(4)) {
@@ -814,10 +865,13 @@ async fn render_derived_export(
     let mut plan =
         build_render_plan(&req.render, band_count, asset_count).map_err(WasmError::bad_request)?;
     check_export_budget(
-        u64::from(geobox.width) * u64::from(geobox.height),
+        geobox.width,
+        geobox.height,
         plan.style.output_bands(),
         4,
         true,
+        gt_opts,
+        req.include_mask.unwrap_or(true),
     )?;
     plan.format = TilerOutputFormat::Raster(OutputFormat::RawF32);
     plan.return_mask = false;
@@ -908,7 +962,8 @@ impl WasmEngine {
                     Selection::First | Selection::Lowest | Selection::Highest
                 );
             let retype_to = uniform_int_dtype.then_some(primary_st);
-            let read_opts = build_crop_read_opts(req, primary, resample, &geobox, retype_to)?;
+            let read_opts =
+                build_crop_read_opts(req, primary, resample, &geobox, gt_opts, retype_to)?;
             let buf = mosaic
                 .read(&geobox, &read_opts)
                 .await
@@ -964,7 +1019,8 @@ impl WasmEngine {
 
         // Plain crop: read RasterBuffer and encode preserving native SampleType (when not unscaled).
         let retype_to = (!req.render.unscale).then(|| reader.cog.index.full_res().sample_type);
-        let read_opts = build_crop_read_opts(req, &reader.cog, resample, &geobox, retype_to)?;
+        let read_opts =
+            build_crop_read_opts(req, &reader.cog, resample, &geobox, gt_opts, retype_to)?;
         let buf = reader
             .read(&geobox, &read_opts)
             .await

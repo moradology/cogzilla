@@ -324,13 +324,62 @@ async fn repeated_band_budget_fails_before_reading_blocks() {
 }
 
 #[test]
+fn standalone_export_budget_rejects_padded_tiles_before_encoding() {
+    let spec = EncodeCogSpec {
+        width: 4096,
+        height: 1,
+        bands: 128,
+        dtype: "float64".into(),
+        epsg: 3857,
+        bounds: Some([0.0, 0.0, 4096.0, 1.0]),
+        affine: None,
+        nodata: None,
+        max_pixels: None,
+        write: CogWriteOptions {
+            compression: "none".into(),
+            tile_size: Some(1024),
+            overviews: false,
+            ..Default::default()
+        },
+    };
+    // Four full tiles per band would emit 4 GiB. Empty input proves the
+    // budget rejects the request even before validating the sample bytes.
+    let err = encode_cog_buffer(&[], None, &spec).unwrap_err();
+    assert_eq!(err.code, WasmError::OUTPUT_LIMIT_EXCEEDED);
+}
+
+#[tokio::test]
+async fn crop_budget_counts_padded_overviews_and_alpha_before_reading() {
+    let engine = WasmEngine::default();
+    let url = "local://padded.tif";
+    engine.register_local_cog(url.into(), make_test_u16_cog(64, 64, None));
+    let mut req = CogExportRequest {
+        width: Some(4096),
+        height: Some(1),
+        include_mask: Some(true),
+        write: CogWriteOptions {
+            tile_size: Some(1024),
+            overviews: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // 4 + 2 + 1 tiles at 2 MiB each. Alpha takes 73 bands to 74.
+    req.render.bidx = Some(crate::options::BandIndexInput::Multiple(vec![1; 73]));
+    let err = engine.export_cog(url, &req).await.unwrap_err();
+    assert_eq!(err.code, WasmError::OUTPUT_LIMIT_EXCEEDED);
+    assert_eq!(engine.ctx.cache_stats().block_cache_misses, 0);
+}
+
+#[test]
 fn export_budget_counts_derived_bytes_and_rejects_overflow() {
-    let pixels = 2048 * 2048;
-    check_export_budget(pixels, 30, 4, false).unwrap();
+    let opts = GeoTiffWriteOptions::default();
+    // Including the strip payload, 20 bands cost 996 MiB or 1316 MiB with RawF32.
+    check_export_budget(2048, 2048, 20, 4, false, opts, false).unwrap();
     for result in [
-        check_export_budget(pixels, 30, 4, true),
-        check_export_budget(1, 65536, 1, false),
-        check_export_budget(u64::MAX, 2, 4, false),
+        check_export_budget(2048, 2048, 20, 4, true, opts, false),
+        check_export_budget(1, 1, 65536, 1, false, opts, false),
+        check_export_budget(u32::MAX, u32::MAX, 2, 4, false, opts, false),
     ] {
         assert_eq!(result.unwrap_err().code, WasmError::OUTPUT_LIMIT_EXCEEDED);
     }
