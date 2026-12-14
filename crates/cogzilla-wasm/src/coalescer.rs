@@ -61,6 +61,30 @@ impl Default for CoalescerConfig {
     }
 }
 
+impl CoalescerConfig {
+    /// Apply batching settings independently of the streaming toggle.
+    pub fn with_user_settings(
+        self,
+        enabled: bool,
+        window_ms: u32,
+        max_gap_bytes: u32,
+        max_span_bytes: u32,
+    ) -> Self {
+        let mut cfg = Self {
+            enabled,
+            window_ms,
+            max_gap_bytes: u64::from(max_gap_bytes),
+            streaming: self.streaming,
+            ..Self::default()
+        };
+        if max_span_bytes > 0 {
+            cfg.max_span_bytes = u64::from(max_span_bytes);
+            cfg.early_flush_bytes = cfg.early_flush_bytes.max(cfg.max_span_bytes);
+        }
+        cfg
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wasm_impl {
     use super::*;

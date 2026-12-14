@@ -348,3 +348,25 @@ fn coalescing_near_u64_max_does_not_wrap_or_panic_1665() {
     assert_eq!(spans[0].end, u64::MAX);
     assert_eq!(spans[0].items.len(), 2);
 }
+
+#[test]
+fn user_settings_preserve_streaming_and_recompute_flush_threshold() {
+    let cfg = CoalescerConfig {
+        streaming: false,
+        ..Default::default()
+    }
+    .with_user_settings(false, 3, 123, 8 * 1024 * 1024);
+    assert!(!cfg.streaming);
+    assert!(!cfg.enabled);
+    assert_eq!(cfg.window_ms, 3);
+    assert_eq!(cfg.max_gap_bytes, 123);
+    assert_eq!(cfg.early_flush_bytes, 8 * 1024 * 1024);
+
+    let small = cfg.with_user_settings(true, 0, 0, 1024);
+    assert_eq!(small.max_span_bytes, 1024);
+    assert_eq!(small.early_flush_bytes, 2 * 1024 * 1024);
+    let reset = cfg.with_user_settings(true, 0, 0, 0);
+    assert!(!reset.streaming);
+    assert_eq!(reset.max_span_bytes, 2 * 1024 * 1024);
+    assert_eq!(reset.early_flush_bytes, 2 * 1024 * 1024);
+}

@@ -37,8 +37,15 @@ use crate::options::{
 /// linear memory bounded by default. Callers may raise this up to [`HARD_MAX_EXPORT_PIXELS`].
 pub const DEFAULT_MAX_EXPORT_PIXELS: u64 = 4_194_304;
 
-/// Absolute hard ceiling on output raster pixels (`8192 × 8192 = 67,108,864` pixels).
+/// Absolute pixel ceiling for all exports. Standalone [`encode_cog_buffer`] bypasses the
+/// tiler reader and can exceed [`MAX_EXPORT_AXIS`] within this pixel and working memory budget.
 pub const HARD_MAX_EXPORT_PIXELS: u64 = 67_108_864;
+
+/// Largest dimension the tiler bbox reader accepts without silently clamping the grid.
+pub const MAX_EXPORT_AXIS: u32 = 4096;
+
+/// Maximum estimated working memory for one export (1 GiB).
+pub const MAX_EXPORT_WORKING_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Maximum allowed internal TIFF tile dimension (`1024 × 1024`) to bound scratch allocations.
 pub const MAX_EXPORT_TILE_SIZE: u32 = 1024;
@@ -252,6 +259,34 @@ fn check_pixel_limit(width: u32, height: u32, max_pixels: Option<u64>) -> Result
     Ok(())
 }
 
+fn check_export_budget(
+    pixels: u64,
+    bands: usize,
+    out_bytes_per_sample: usize,
+    derived: bool,
+) -> Result<(), WasmError> {
+    // F32 read slab, typed output, optional derived RawF32 bytes, plus one
+    // reusable band's worth of f64 scratch and a byte mask per pixel.
+    let estimate = || {
+        let samples = pixels.checked_mul(bands as u64)?;
+        let bytes_per_sample =
+            (out_bytes_per_sample as u64).checked_add(if derived { 8 } else { 4 })?;
+        samples
+            .checked_mul(bytes_per_sample)?
+            .checked_add(pixels.checked_mul(9)?)
+    };
+    if bands > u16::MAX as usize || estimate().is_none_or(|bytes| bytes > MAX_EXPORT_WORKING_BYTES)
+    {
+        return Err(WasmError::new(
+            WasmError::OUTPUT_LIMIT_EXCEEDED,
+            format!(
+                "export of {pixels} pixels across {bands} bands exceeds the band or working memory limit"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_export_geobox(cog: &OpenedCog, req: &CogExportRequest) -> Result<GeoBox, WasmError> {
     let (native_epsg, native_bounds) = cog_native_epsg_and_bounds(cog);
     let (dst_epsg, dst_crs) = parse_epsg_str(req.crs.as_deref().unwrap_or("native"), native_epsg)?;
@@ -382,6 +417,12 @@ fn resolve_export_geobox(cog: &OpenedCog, req: &CogExportRequest) -> Result<GeoB
     };
 
     check_pixel_limit(width, height, req.max_pixels)?;
+    if width > MAX_EXPORT_AXIS || height > MAX_EXPORT_AXIS {
+        return Err(WasmError::new(
+            WasmError::OUTPUT_LIMIT_EXCEEDED,
+            format!("export grid {width}x{height} exceeds the {MAX_EXPORT_AXIS} pixel axis limit"),
+        ));
+    }
     let mut gb = GeoBox::from_bbox(final_bounds, dst_crs, width, height)
         .map_err(|e| WasmError::bad_request(format!("invalid export geobox: {e}")))?;
     gb.epsg = Some(dst_epsg);
@@ -495,6 +536,7 @@ pub fn encode_cog_buffer(
         .checked_mul(spec.height as usize)
         .ok_or_else(|| WasmError::bad_request("pixel count overflow"))?;
     let bands = spec.bands as usize;
+    check_export_budget(pixels as u64, bands, sample_type.bytes_per_sample(), false)?;
     let total_samples = bands
         .checked_mul(pixels)
         .ok_or_else(|| WasmError::bad_request("sample count overflow"))?;
@@ -560,15 +602,24 @@ fn build_crop_read_opts(
     req: &CogExportRequest,
     cog: &OpenedCog,
     resample: ResampleMode,
-) -> ReadOpts {
-    ReadOpts {
-        bands: BandSelection::Indices(resolve_export_bands(req, cog)),
+    geobox: &GeoBox,
+    retype_to: Option<SampleType>,
+) -> Result<ReadOpts, WasmError> {
+    let bands = resolve_export_bands(req, cog);
+    check_export_budget(
+        u64::from(geobox.width) * u64::from(geobox.height),
+        bands.len(),
+        retype_to.unwrap_or(SampleType::Float32).bytes_per_sample(),
+        false,
+    )?;
+    Ok(ReadOpts {
+        bands: BandSelection::Indices(bands),
         resample,
         nodata_override: req.render.nodata,
         unscale: req.render.unscale,
         return_mask: true,
         ..ReadOpts::default()
-    }
+    })
 }
 
 fn finish_crop_export(
@@ -606,18 +657,14 @@ fn retype_buffer_to_sample_type(
     let pixels = buf.pixels();
     let total = bands * pixels;
     let alpha = buf.mask().as_alpha_slice();
-    let mut f64_planes: Vec<Vec<f64>> = Vec::with_capacity(bands);
-    for b in 0..bands {
-        match buf.band_to_f64(b) {
-            Some(p) => f64_planes.push(p),
-            None => return Ok(buf),
-        }
-    }
 
     macro_rules! convert_int {
         ($ty:ty, $variant:ident) => {{
             let mut out = Vec::with_capacity(total);
-            for (b, plane) in f64_planes.iter().enumerate() {
+            for b in 0..bands {
+                let Some(plane) = buf.band_to_f64(b) else {
+                    return Ok(buf);
+                };
                 let nd = buf
                     .band_meta()
                     .get(b)
@@ -647,7 +694,10 @@ fn retype_buffer_to_sample_type(
         SampleType::Int32 => convert_int!(i32, I32),
         SampleType::Float64 => {
             let mut out = Vec::with_capacity(total);
-            for plane in &f64_planes {
+            for b in 0..bands {
+                let Some(plane) = buf.band_to_f64(b) else {
+                    return Ok(buf);
+                };
                 out.extend_from_slice(&plane[..pixels.min(plane.len())]);
             }
             RasterPlanes::F64(out)
@@ -715,6 +765,7 @@ fn encode_derived_raw_f32_cog(
         )));
     }
     let bands = raw_f32.len() / plane_bytes;
+    check_export_budget(pixels as u64, bands, 4, true)?;
     let total_samples = bands * pixels;
     let mut slab = AlignedF32Slab::new_uninit(total_samples);
     for (dst, chunk) in slab.as_mut_slice().iter_mut().zip(raw_f32.chunks_exact(4)) {
@@ -762,6 +813,12 @@ async fn render_derived_export(
 ) -> Result<Bytes, WasmError> {
     let mut plan =
         build_render_plan(&req.render, band_count, asset_count).map_err(WasmError::bad_request)?;
+    check_export_budget(
+        u64::from(geobox.width) * u64::from(geobox.height),
+        plan.style.output_bands(),
+        4,
+        true,
+    )?;
     plan.format = TilerOutputFormat::Raster(OutputFormat::RawF32);
     plan.return_mask = false;
     let raw = reader
@@ -841,11 +898,6 @@ impl WasmEngine {
                 .await;
             }
 
-            let read_opts = build_crop_read_opts(req, primary, resample);
-            let buf = mosaic
-                .read(&geobox, &read_opts)
-                .await
-                .map_err(WasmError::from)?;
             let primary_st = primary.index.full_res().sample_type;
             let uniform_int_dtype = !req.render.unscale
                 && opened_cogs
@@ -855,13 +907,13 @@ impl WasmEngine {
                     method,
                     Selection::First | Selection::Lowest | Selection::Highest
                 );
-            return finish_crop_export(
-                buf,
-                req,
-                gt_opts,
-                uniform_int_dtype.then_some(primary_st),
-                &mut on_progress,
-            );
+            let retype_to = uniform_int_dtype.then_some(primary_st);
+            let read_opts = build_crop_read_opts(req, primary, resample, &geobox, retype_to)?;
+            let buf = mosaic
+                .read(&geobox, &read_opts)
+                .await
+                .map_err(WasmError::from)?;
+            return finish_crop_export(buf, req, gt_opts, retype_to, &mut on_progress);
         }
 
         // 2. Multi-COG derived expression / `sar_rgb` export (`extra_urls` without `pixel_selection`).
@@ -911,12 +963,12 @@ impl WasmEngine {
         }
 
         // Plain crop: read RasterBuffer and encode preserving native SampleType (when not unscaled).
-        let read_opts = build_crop_read_opts(req, &reader.cog, resample);
+        let retype_to = (!req.render.unscale).then(|| reader.cog.index.full_res().sample_type);
+        let read_opts = build_crop_read_opts(req, &reader.cog, resample, &geobox, retype_to)?;
         let buf = reader
             .read(&geobox, &read_opts)
             .await
             .map_err(WasmError::from)?;
-        let retype_to = (!req.render.unscale).then(|| reader.cog.index.full_res().sample_type);
         finish_crop_export(buf, req, gt_opts, retype_to, &mut on_progress)
     }
 }
