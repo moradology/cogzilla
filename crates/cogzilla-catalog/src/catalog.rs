@@ -924,15 +924,19 @@ fn normalize_wgs84_lon_intervals(w: f64, e: f64) -> ((f64, f64), Option<(f64, f6
     if (-180.0..=180.0).contains(&w) && (-180.0..=180.0).contains(&e) {
         return ((w, e), None);
     }
-    // Shift by whole 360-degree turns so `w_norm` lands in `[-180, 180)`.
+    // Shift both endpoints independently by whole 360-degree turns so `w_norm` lands in
+    // `[-180, 180)` without losing 1-ULP excursions past `±180` to span subtraction.
     let turns = ((w + 180.0) / 360.0).floor();
-    let mut w_norm = w - turns * 360.0;
+    let mut shift = turns * 360.0;
+    let mut w_norm = w - shift;
     if w_norm >= 180.0 {
-        w_norm -= 360.0;
+        shift += 360.0;
+        w_norm = w - shift;
     } else if w_norm < -180.0 {
-        w_norm += 360.0;
+        shift -= 360.0;
+        w_norm = w - shift;
     }
-    let e_norm = w_norm + span;
+    let e_norm = e - shift;
     if e_norm <= 180.0 {
         (
             (w_norm.clamp(-180.0, 180.0), e_norm.clamp(-180.0, 180.0)),
@@ -1294,13 +1298,14 @@ impl InMemoryCatalog {
         hits
     }
 
-    /// Hits for a [`CatalogQuery`]: when its WGS84 bbox crosses the antimeridian, probe each
-    /// side separately (clipped to `bbox_3857`) instead of the full-span rectangle.
+    /// Hits for a [`CatalogQuery`]: when `wgs84_bbox` is provided, probe its normalized
+    /// 3857 footprint part(s) (clipped to `bbox_3857`) so antimeridian-crossing and shifted
+    /// queries do not fall back to a full-span rectangle.
     fn query_hits_for(&self, q: &CatalogQuery) -> SmallHits {
         let [min_x, min_y, max_x, max_y] = q.bbox_3857;
-        if let Some((east, Some(west))) = q.wgs84_bbox.map(wgs84_bbox_to_3857_parts) {
+        if let Some((first, second)) = q.wgs84_bbox.map(wgs84_bbox_to_3857_parts) {
             let mut hits = SmallHits::new();
-            for part in [east, west] {
+            for part in std::iter::once(first).chain(second) {
                 let (x0, x1) = (part[0].max(min_x), part[2].min(max_x));
                 if x0 <= x1 {
                     self.push_hits_3857(&mut hits, x0, min_y, x1, max_y);

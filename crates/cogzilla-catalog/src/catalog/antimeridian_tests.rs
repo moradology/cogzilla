@@ -105,13 +105,16 @@ fn oracle_lon_intervals(w: f64, e: f64) -> Vec<(f64, f64)> {
     if (-180.0..=180.0).contains(&w) && (-180.0..=180.0).contains(&e) {
         return vec![(w, e)];
     }
-    let mut wn = w - ((w + 180.0) / 360.0).floor() * 360.0;
+    let mut shift = ((w + 180.0) / 360.0).floor() * 360.0;
+    let mut wn = w - shift;
     if wn >= 180.0 {
-        wn -= 360.0;
+        shift += 360.0;
+        wn = w - shift;
     } else if wn < -180.0 {
-        wn += 360.0;
+        shift -= 360.0;
+        wn = w - shift;
     }
-    let en = wn + span;
+    let en = e - shift;
     if en <= 180.0 {
         vec![(wn, en)]
     } else {
@@ -121,7 +124,8 @@ fn oracle_lon_intervals(w: f64, e: f64) -> Vec<(f64, f64)> {
 
 #[test]
 fn shifted_and_ulp_excursion_longitudes_do_not_consume_greenwich_scan_limit() {
-    let one_ulp_past_180 = f64::from_bits(180.0_f64.to_bits() + 1);
+    let one_ulp_past_pos180 = f64::from_bits(180.0_f64.to_bits() + 1);
+    let one_ulp_past_neg180 = -one_ulp_past_pos180;
     let shifted_cases: &[([f64; 4], [f64; 4])] = &[
         ([550.0, -10.0, 560.0, 10.0], [-165.0, 0.0, -165.0, 0.0]),
         ([-560.0, -10.0, -550.0, 10.0], [165.0, 0.0, 165.0, 0.0]),
@@ -129,8 +133,12 @@ fn shifted_and_ulp_excursion_longitudes_do_not_consume_greenwich_scan_limit() {
         ([-190.0, -10.0, -180.0, 10.0], [175.0, 0.0, 175.0, 0.0]),
         ([530.0, -10.0, 550.0, 10.0], [175.0, 0.0, 175.0, 0.0]),
         (
-            [one_ulp_past_180, -10.0, one_ulp_past_180, 10.0],
+            [one_ulp_past_pos180, -10.0, one_ulp_past_pos180, 10.0],
             [-180.0, -10.0, -179.0, 10.0],
+        ),
+        (
+            [one_ulp_past_neg180, -10.0, one_ulp_past_neg180, 10.0],
+            [179.0, -10.0, 180.0, 10.0],
         ),
     ];
 
@@ -153,20 +161,61 @@ fn shifted_and_ulp_excursion_longitudes_do_not_consume_greenwich_scan_limit() {
         );
     }
 
-    // Boundary check: [180, 190] normalizes to [-180, -170], NOT [180, 180].
-    let cat = catalog(&[(
+    // 1-ULP excursion on a wide box [-100, 180 + 1 ULP] must keep the western sliver at -180.
+    let ulp_wide = catalog(&[(
+        "/ulp_wide.tif".into(),
+        [-100.0, -10.0, one_ulp_past_pos180, 10.0],
+        10,
+        None,
+    )]);
+    assert_eq!(
+        run(&ulp_wide, &query([-180.0, 0.0, -180.0, 0.0], Some(1), None)),
+        ["/ulp_wide.tif"]
+    );
+
+    // Shifted query [550, 560] must normalize to [-170, -160] and not match Greenwich.
+    let shifted_q_cat = catalog(&[
+        ("/greenwich.tif".into(), [-5.0, -10.0, 5.0, 10.0], 10, None),
+        ("/target.tif".into(), [-170.0, -10.0, -160.0, 10.0], 1, None),
+    ]);
+    assert_eq!(
+        run(
+            &shifted_q_cat,
+            &query([550.0, -10.0, 560.0, 10.0], Some(1), None)
+        ),
+        ["/target.tif"]
+    );
+
+    // Boundary checks: [180, 190] -> [-180, -170] (no +180 sliver), and
+    // [-190, -180] -> [170, 180] (no -180 sliver).
+    let cat_pos = catalog(&[(
         "/shifted_east.tif".into(),
         [180.0, -10.0, 190.0, 10.0],
         10,
         None,
     )]);
     assert_eq!(
-        run(&cat, &query([-180.0, 0.0, -180.0, 0.0], Some(1), None)),
+        run(&cat_pos, &query([-180.0, 0.0, -180.0, 0.0], Some(1), None)),
         ["/shifted_east.tif"]
     );
     assert!(
-        run(&cat, &query([180.0, 0.0, 180.0, 0.0], Some(1), None)).is_empty(),
+        run(&cat_pos, &query([180.0, 0.0, 180.0, 0.0], Some(1), None)).is_empty(),
         "[180, 190] should normalize to [-180, -170] without a degenerate [180, 180] sliver"
+    );
+
+    let cat_neg = catalog(&[(
+        "/shifted_west.tif".into(),
+        [-190.0, -10.0, -180.0, 10.0],
+        10,
+        None,
+    )]);
+    assert_eq!(
+        run(&cat_neg, &query([180.0, 0.0, 180.0, 0.0], Some(1), None)),
+        ["/shifted_west.tif"]
+    );
+    assert!(
+        run(&cat_neg, &query([-180.0, 0.0, -180.0, 0.0], Some(1), None)).is_empty(),
+        "[-190, -180] should normalize to [170, 180] without a degenerate [-180, -180] sliver"
     );
 }
 
