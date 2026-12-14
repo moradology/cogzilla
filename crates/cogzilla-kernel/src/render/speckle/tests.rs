@@ -584,3 +584,66 @@ fn apply_speckle_post_planes_evaluates_4band_bsi() {
     assert!((out[0][0] - SpectralExpr::Bsi.eval4(0.4, 0.3, 0.2, 0.1)).abs() < 1e-6);
     assert!(out[0][1].is_nan());
 }
+
+#[test]
+fn two_band_speckle_rejects_visual_formats_but_keeps_raw() {
+    use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
+
+    const N: usize = 4;
+    let mk = || DecodedBand {
+        width: 8,
+        height: 8,
+        data: BandData::F32(AlignedF32Slab::filled(64, 1.0)),
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: 1.0,
+            max: 1.0,
+        },
+    };
+    let (b0, b1) = (mk(), mk());
+    let r0 = [Some(&b0)];
+    let r1 = [Some(&b1)];
+    let s0 = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r0);
+    let s1 = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r1);
+    let plan = CoordPlan::<N>::Separable1D {
+        u: Box::new(std::array::from_fn(|i| i as f32 + 0.5)),
+        v: Box::new(std::array::from_fn(|i| i as f32 + 0.5)),
+        src_min_col: 0,
+        src_max_col: 7,
+        src_min_row: 0,
+        src_max_row: 7,
+        all_in_bounds: true,
+    };
+    let alg = SpeckleAlgorithm::Lee {
+        window: 3,
+        looks: 1.0,
+        to_db: false,
+    };
+    let style = |format| SingleBandStyle {
+        rescale_min: 0.0,
+        rescale_max: 1.0,
+        colormap: crate::colormap::ColormapName::Grayscale,
+        resample: crate::ResampleMode::Nearest,
+        format,
+    };
+    for fmt in [
+        OutputFormat::Png,
+        OutputFormat::Webp { quality: None },
+        OutputFormat::Jpeg { quality: 80 },
+    ] {
+        let err = render_speckle_tile::<N>(&plan, &[&s0, &s1], alg, None, &style(fmt), None)
+            .expect_err("2-band visual speckle must be rejected");
+        assert!(err.contains("band count 2"), "{err}");
+    }
+    let raw = render_speckle_tile::<N>(
+        &plan,
+        &[&s0, &s1],
+        alg,
+        None,
+        &style(OutputFormat::RawF32),
+        None,
+    )
+    .unwrap();
+    assert_eq!(raw.len(), N * N * 4 * 2);
+}

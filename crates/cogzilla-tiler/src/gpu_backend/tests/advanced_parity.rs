@@ -207,7 +207,8 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
             .await
             .expect("GPU must run 1-band Speckle RawF32");
         let cpu_sp =
-            cogzilla_kernel::render_speckle_tile::<N>(&plan, &[&src_vv], alg, None, &style1, None);
+            cogzilla_kernel::render_speckle_tile::<N>(&plan, &[&src_vv], alg, None, &style1, None)
+                .unwrap();
         assert_eq!(gpu_sp.len(), cpu_sp.len());
         let mut max_rel_err = 0.0f64;
         for (gc, cc) in gpu_sp.chunks_exact(4).zip(cpu_sp.chunks_exact(4)) {
@@ -272,7 +273,8 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
             format: OutputFormat::RawRgba,
         },
         Some(&sar_style),
-    );
+    )
+    .unwrap();
     let max_sar_diff = gpu_sar_rgba
         .iter()
         .zip(cpu_sar_rgba.iter())
@@ -309,7 +311,8 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
             format: OutputFormat::RawF32,
         },
         None,
-    );
+    )
+    .unwrap();
     let mut max_nd_err = 0.0f32;
     for (gc, cc) in gpu_nd_f32.chunks_exact(4).zip(cpu_nd_f32.chunks_exact(4)) {
         let gv = f32::from_le_bytes([gc[0], gc[1], gc[2], gc[3]]);

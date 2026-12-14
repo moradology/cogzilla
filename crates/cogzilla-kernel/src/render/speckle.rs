@@ -896,7 +896,7 @@ pub fn render_speckle_tile<const N: usize>(
     post: Option<SpectralExpr>,
     single_style: &SingleBandStyle,
     rgb_style: Option<&RgbStyle>,
-) -> Bytes {
+) -> Result<Bytes, String> {
     if srcs.is_empty() || srcs.iter().all(|s| s.all_nodata()) {
         let out_bands =
             if matches!(post, Some(SpectralExpr::SarRgb)) || (post.is_none() && srcs.len() >= 3) {
@@ -904,7 +904,7 @@ pub fn render_speckle_tile<const N: usize>(
             } else {
                 1
             };
-        return empty_tile_bytes(N as u32, single_style.format, out_bands);
+        return Ok(empty_tile_bytes(N as u32, single_style.format, out_bands));
     }
 
     // Never apply dB before SarRgb / Db / multi-band ratio compositing.
@@ -925,16 +925,21 @@ pub fn render_speckle_tile<const N: usize>(
     };
 
     if outputs.len() == 1 {
-        return render_plane_single::<N>(&outputs[0], single_style);
+        return Ok(render_plane_single::<N>(&outputs[0], single_style));
     }
 
     let fmt = rgb_style.map_or(single_style.format, |s| s.format);
-    if outputs.len() >= 3
-        && !matches!(
-            fmt,
-            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
-        )
-    {
+    let is_raw = matches!(
+        fmt,
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+    );
+    if outputs.len() == 2 && !is_raw {
+        return Err(format!(
+            "unsupported band count {} for visual speckle image output (expected 1 or 3; use expression=sar_rgb, .tif, or .npy)",
+            outputs.len()
+        ));
+    }
+    if outputs.len() >= 3 && !is_raw {
         let fallback_style = RgbStyle {
             rescale_min: [single_style.rescale_min; 3],
             rescale_max: [single_style.rescale_max; 3],
@@ -942,7 +947,12 @@ pub fn render_speckle_tile<const N: usize>(
             format: fmt,
         };
         let style = rgb_style.unwrap_or(&fallback_style);
-        return encode_rgb_planes::<N>(&outputs[0], &outputs[1], &outputs[2], style);
+        return Ok(encode_rgb_planes::<N>(
+            &outputs[0],
+            &outputs[1],
+            &outputs[2],
+            style,
+        ));
     }
 
     let npix = N * N;
@@ -952,7 +962,7 @@ pub fn render_speckle_tile<const N: usize>(
             out.put_slice(&v.to_le_bytes());
         }
     }
-    out.freeze()
+    Ok(out.freeze())
 }
 
 #[cfg(test)]

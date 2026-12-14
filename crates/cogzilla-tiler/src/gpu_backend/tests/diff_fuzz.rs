@@ -1258,7 +1258,8 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
             resample: ResampleMode::Nearest,
             format: OutputFormat::RawF32,
         };
-        let cpu_raw = render_speckle_tile::<DEM_N>(&plan, &[&src_cpu], alg, None, &style, None);
+        let cpu_raw =
+            render_speckle_tile::<DEM_N>(&plan, &[&src_cpu], alg, None, &style, None).unwrap();
         let gv = decode_f32_le(&gpu_raw);
         let cv = decode_f32_le(&cpu_raw);
         let (abs_tol, rel_tol) = match alg {
