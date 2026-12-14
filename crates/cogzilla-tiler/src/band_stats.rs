@@ -146,7 +146,7 @@ fn gpu_band_stats_to_json_impl(
         BandHistogram::NumericInt(counts, edges)
     });
     let valid_percent = if denom_pixels > 0 {
-        ((gs.valid_pixels as f64 / denom_pixels as f64) * 100.0 * 100.0).round() / 100.0
+        ((gs.valid_pixels as f64 / denom_pixels as f64) * 100.0 * 100.0).round_ties_even() / 100.0
     } else {
         0.0
     };

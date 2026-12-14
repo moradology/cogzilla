@@ -26,6 +26,24 @@ pub fn aspect_preserving_dims(bbox: [f64; 4], max_size: u32) -> (u32, u32) {
     }
 }
 
+/// Output `(width, height)` of a `width × height` raster read under `max_size`, as rio-tiler's
+/// `_get_width_height` has it: the long side becomes `max_size` and the short side is
+/// `ceil`ed from the `height / width` ratio. A raster already within `max_size` keeps its size.
+pub fn max_size_dims(width: u32, height: u32, max_size: u32) -> (u32, u32) {
+    let (width, height, max_size) = (width.max(1), height.max(1), max_size.max(1));
+    if width.max(height) <= max_size {
+        return (width, height);
+    }
+    let max_s = f64::from(max_size);
+    let ratio = f64::from(height) / f64::from(width);
+    let short = |side: f64| side.ceil().clamp(1.0, max_s) as u32;
+    if ratio > 1.0 {
+        (short(max_s / ratio), max_size)
+    } else {
+        (max_size, short(max_s * ratio))
+    }
+}
+
 /// Fold GDAL `scale`/`offset` into rescale bounds when unscaling is enabled (zero per-pixel cost!).
 #[doc(hidden)]
 pub fn apply_unscale_cogs<A: StacAssetLike>(
@@ -74,19 +92,7 @@ fn capped_native_bbox_dims<S: CogBlockStore>(
     };
     let (nat_w, nat_h) =
         native_bbox_dims_in_crs(cog.index.full_res(), &crs, dst_crs, wgs_bbox, dst_bbox);
-    if nat_w.max(nat_h) <= cap {
-        (nat_w.max(1), nat_h.max(1))
-    } else if nat_w >= nat_h {
-        let h = ((nat_h as f64 / nat_w as f64) * cap as f64)
-            .ceil()
-            .clamp(1.0, cap as f64) as u32;
-        (cap, h)
-    } else {
-        let w = ((nat_w as f64 / nat_h as f64) * cap as f64)
-            .ceil()
-            .clamp(1.0, cap as f64) as u32;
-        (w, cap)
-    }
+    max_size_dims(nat_w.max(1), nat_h.max(1), cap)
 }
 
 /// Resolve output `(width, height)` for a target `dst_bbox` in `dst_crs` capped at `max_dim`,

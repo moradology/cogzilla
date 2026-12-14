@@ -459,7 +459,11 @@ impl BandStats {
             majority: stats.majority,
             minority: stats.minority,
             unique: stats.unique.unwrap_or(StatCount::Int(0)),
-            valid_percent: stats.valid_percent,
+            valid_percent: valid_percent_half_even(
+                stats.valid_percent,
+                stats.valid_pixels,
+                stats.masked_pixels,
+            ),
             masked_pixels: stats.masked_pixels,
             valid_pixels: stats.valid_pixels,
             percentiles: stats.percentiles,
@@ -609,7 +613,11 @@ impl BandStats {
             majority: stats.majority,
             minority: stats.minority,
             unique: stats.unique.unwrap_or(StatCount::Int(0)),
-            valid_percent: stats.valid_percent,
+            valid_percent: valid_percent_half_even(
+                stats.valid_percent,
+                stats.valid_pixels,
+                stats.masked_pixels,
+            ),
             masked_pixels: stats.masked_pixels,
             valid_pixels: stats.valid_pixels,
             percentiles: stats.percentiles.clone(),
@@ -778,6 +786,23 @@ pub fn empty_band_stats_json(
 // ---------------------------------------------------------------------------------------------
 
 pub use exactcover::support::{quantile_linear_type7, quantile_linear_type7_f32, quantile_rank};
+
+/// `valid_percent` rounded half to even at two decimals, as Python's `round(x, 2)` (TiTiler).
+///
+/// `exactcover` rounds half away from zero (`78.125 -> 78.13`). Where whole pixel counts
+/// reproduce its figure, the percentage is rounded again from them; a coverage-weighted
+/// figure, which the counts do not reproduce, is kept as it is.
+fn valid_percent_half_even(reported: f64, valid: StatCount, masked: StatCount) -> f64 {
+    if let (StatCount::Int(valid), StatCount::Int(masked)) = (valid, masked)
+        && valid + masked > 0
+    {
+        let hundredths = (valid as f64 / (valid + masked) as f64) * 100.0 * 100.0;
+        if hundredths.round() / 100.0 == reported {
+            return hundredths.round_ties_even() / 100.0;
+        }
+    }
+    reported
+}
 
 // ---------------------------------------------------------------------------------------------
 // Dense / weighted-step entry points

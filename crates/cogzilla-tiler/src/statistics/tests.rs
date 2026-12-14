@@ -405,3 +405,80 @@ async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904()
     assert!((ok["b1"]["mean"].as_f64().unwrap() - 42.0).abs() < 1e-4);
     assert_eq!(shared.snapshot().live_bytes, 0);
 }
+
+/// #3005: the `max_size` grid is rio-tiler's `_get_width_height`, whose short side is rounded up.
+#[tokio::test]
+async fn statistics_max_size_and_single_dimension_round_the_derived_side_up() {
+    let stats = |ctx, cog, max_size, opts: StatsOptions| async move {
+        let json = compute_statistics_with_options(&ctx, &cog, max_size, None, false, None, &opts)
+            .await
+            .unwrap();
+        json["b1"].clone()
+    };
+    let px = |b1: &serde_json::Value| b1["valid_pixels"].as_u64();
+
+    // 47x27 at max_size=32 -> 32 x ceil(32 * 27 / 47) = 32x19 = 608 pixels (rounding gave 32x18).
+    let vals: Vec<u8> = (0..47 * 27).map(|i| (i % 251) as u8).collect();
+    let (ctx, cog) = open_u8_cog("mem://stats_47x27.tif", 47, 27, &vals, None).await;
+    let b1 = stats(ctx, cog, 32, StatsOptions::default()).await;
+    assert_eq!(px(&b1), Some(608));
+    // A lone `width` / `height` derives the other side the same way: 32x19 and 34x19.
+    for (width, height, expected) in [(Some(32), None, 608), (None, Some(19), 646)] {
+        let (ctx, cog) = open_u8_cog("mem://stats_47x27.tif", 47, 27, &vals, None).await;
+        let opts = StatsOptions {
+            width,
+            height,
+            ..StatsOptions::default()
+        };
+        assert_eq!(px(&stats(ctx, cog, 1024, opts).await), Some(expected));
+    }
+
+    // 2x22 at max_size=16 -> ceil(16 / 11) x 16 = 2x16: both columns are sampled, 32 pixels.
+    // Each row holds (r, 45 - r), so any set of whole rows has mean 22.5; one column would not.
+    let vals: Vec<u8> = (0..22u8).flat_map(|r| [r, 45 - r]).collect();
+    let (ctx, cog) = open_u8_cog("mem://stats_2x22.tif", 2, 22, &vals, None).await;
+    let b1 = stats(ctx, cog, 16, StatsOptions::default()).await;
+    assert_eq!(b1["count"].as_f64(), Some(32.0));
+    assert_eq!(b1["mean"].as_f64(), Some(22.5));
+}
+
+/// #3005: `valid_percent` rounds half to even at two decimals, as Python's `round(x, 2)` does.
+#[tokio::test]
+async fn statistics_valid_percent_rounds_half_to_even() {
+    // (width, height, valid pixels, expected): 78.125 -> 78.12, 79.925 -> 79.92, 78.135 -> 78.14.
+    let cases = [
+        (8u32, 4u32, 25usize, 78.12),
+        (80, 50, 3197, 79.92),
+        (200, 100, 15627, 78.14),
+    ];
+    for (w, h, valid, expected) in cases {
+        // A constant band and a varying one take different reductions.
+        for constant in [true, false] {
+            let vals: Vec<u8> = (0..(w * h) as usize)
+                .map(|i| match (i < valid, constant) {
+                    (false, _) => 0,
+                    (true, true) => 7,
+                    (true, false) => 1 + (i % 200) as u8,
+                })
+                .collect();
+            let (ctx, cog) = open_u8_cog("mem://stats_pct.tif", w, h, &vals, Some("0")).await;
+            let json = compute_statistics_with_options(
+                &ctx,
+                &cog,
+                1024,
+                None,
+                false,
+                None,
+                &StatsOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                json["b1"]["valid_percent"].as_f64(),
+                Some(expected),
+                "{valid} of {} valid, constant={constant}",
+                w * h
+            );
+        }
+    }
+}

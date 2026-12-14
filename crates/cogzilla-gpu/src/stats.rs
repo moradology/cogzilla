@@ -657,7 +657,7 @@ pub fn decode_stats_readback(
     };
     let masked_pixels = total_pixels.saturating_sub(valid_px);
     let valid_percent = if total_pixels > 0 {
-        ((valid_px as f64 / total_pixels as f64) * 100.0 * 100.0).round() / 100.0
+        ((valid_px as f64 / total_pixels as f64) * 100.0 * 100.0).round_ties_even() / 100.0
     } else {
         0.0
     };
