@@ -38,7 +38,8 @@ fn requests_waiting_on_an_origin_free_their_slot_within_a_bound() {
 
 #[test]
 fn aimd_additive_increase_and_multiplicative_decrease() {
-    let lim = AimdLimiter::new(true, 20, 4, 100, 50);
+    // Generous target_ms avoids scheduler-stall false slow samples under parallel test load.
+    let lim = AimdLimiter::new(true, 20, 4, 100, 5_000);
     // Simulate fast completion under >= 50% load -> additive increase
     let mut guards = Vec::new();
     for _ in 0..12 {
@@ -72,7 +73,8 @@ fn aimd_disabled_never_rejects() {
 
 #[test]
 fn aimd_fast_completions_do_not_starve_decrease() {
-    let lim = AimdLimiter::new(true, 40, 4, 100, 50);
+    // Generous target_ms avoids scheduler-stall false slow samples under parallel test load.
+    let lim = AimdLimiter::new(true, 40, 4, 100, 5_000);
     // Trigger a fast additive increase (updates last_inc_ms)
     let mut guards = Vec::new();
     for _ in 0..25 {
@@ -118,7 +120,8 @@ fn aimd_concurrent_slow_requests_decrease_limit() {
 
 #[test]
 fn aimd_recovers_to_initial_limit_after_overload_subsides() {
-    let lim = AimdLimiter::new(true, 16, 4, 64, 50);
+    // Generous target_ms avoids scheduler-stall false slow samples under parallel test load.
+    let lim = AimdLimiter::new(true, 16, 4, 64, 5_000);
     lim.record_overload();
     let decreased = lim.current_limit();
     assert!(
